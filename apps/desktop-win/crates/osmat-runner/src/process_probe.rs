@@ -6,7 +6,7 @@ use crate::config::read_candidate_local_web_tokens;
 use serde::Serialize;
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -24,6 +24,7 @@ pub struct DetectedRunnerProcess {
 #[serde(rename_all = "camelCase")]
 pub struct RunnerHttpStatusProbe {
     pub reachable: bool,
+    pub port_occupied_by_other: bool,
     pub status_code: Option<u16>,
     pub remote_connected: Option<bool>,
     pub remote_enabled: Option<bool>,
@@ -38,6 +39,7 @@ pub struct RunnerHttpStatusProbe {
 pub struct LocalRunnerLiveProbe {
     pub port: u16,
     pub http_reachable: bool,
+    pub port_occupied_by_other: bool,
     pub remote_connected: Option<bool>,
     pub remote_enabled: Option<bool>,
     pub remote_endpoint: Option<String>,
@@ -75,20 +77,30 @@ pub fn classify_runner_executable(path: &Path) -> &'static str {
     "unknown"
 }
 
-fn decode_http_body(raw: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(raw);
-    let (headers, body) = text
-        .split_once("\r\n\r\n")
-        .or_else(|| text.split_once("\n\n"))?;
-    let is_chunked = headers
-        .lines()
-        .any(|l| l.to_ascii_lowercase().contains("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+pub(crate) fn decode_http_body(raw: &[u8]) -> Option<String> {
+    let (headers_bytes, body_bytes) = if let Some(idx) = find_subslice(raw, b"\r\n\r\n") {
+        (&raw[..idx], &raw[idx + 4..])
+    } else {
+        let idx = find_subslice(raw, b"\n\n")?;
+        (&raw[..idx], &raw[idx + 2..])
+    };
+    let headers = String::from_utf8_lossy(headers_bytes);
+    let is_chunked = headers.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.contains("transfer-encoding:") && lower.contains("chunked")
+    });
     if !is_chunked {
-        return Some(body.trim().to_string());
+        return Some(String::from_utf8_lossy(body_bytes).trim().to_string());
     }
-    let mut out = String::new();
-    let mut rest = body;
-    while let Some((size_line, after)) = rest.split_once("\r\n") {
+    let mut out = Vec::with_capacity(body_bytes.len());
+    let mut rest = body_bytes;
+    while let Some(line_end) = find_subslice(rest, b"\r\n") {
+        let size_line = String::from_utf8_lossy(&rest[..line_end]);
+        let after = &rest[line_end + 2..];
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
             break;
@@ -96,10 +108,84 @@ fn decode_http_body(raw: &[u8]) -> Option<String> {
         if chunk_len == 0 || after.len() < chunk_len {
             break;
         }
-        out.push_str(&after[..chunk_len]);
-        rest = after[chunk_len..].strip_prefix("\r\n").unwrap_or(&after[chunk_len..]);
+        out.extend_from_slice(&after[..chunk_len]);
+        rest = after[chunk_len..]
+            .strip_prefix(b"\r\n")
+            .unwrap_or(&after[chunk_len..]);
     }
-    Some(out.trim().to_string())
+    Some(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+pub fn format_port_conflict_message(port: u16) -> String {
+    format!(
+        "端口 127.0.0.1:{port} 已被其他非 Runner 服务占用，无法启动或复用 osmat-runner；请释放该端口或通过 OSMAT_RUNNER_PORT 指定其他端口。"
+    )
+}
+
+fn has_json_content_type(raw: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(raw);
+    let headers = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))
+        .map(|(h, _)| h)
+        .unwrap_or(&text);
+    headers.lines().any(|line| {
+        line.to_ascii_lowercase()
+            .strip_prefix("content-type:")
+            .map(|val| val.contains("application/json"))
+            .unwrap_or(false)
+    })
+}
+
+fn is_runner_daemon_starting_json(val: &serde_json::Value) -> bool {
+    val.get("type").and_then(|v| v.as_str()) == Some("error")
+        && val
+            .get("result")
+            .and_then(|v| v.as_object())
+            .and_then(|obj| obj.get("code"))
+            .and_then(|v| v.as_str())
+            == Some("daemon_starting")
+}
+
+fn is_runner_status_json(val: &serde_json::Value, result: &serde_json::Value) -> bool {
+    val.get("type").and_then(|v| v.as_str()) == Some("status")
+        || result.get("type").and_then(|v| v.as_str()) == Some("status")
+        || result.get("host_generation").and_then(|v| v.as_str()).is_some()
+        || result.get("remote_connected").and_then(|v| v.as_bool()).is_some()
+        || result.get("remote_enabled").and_then(|v| v.as_bool()).is_some()
+        || result.get("workspaces").and_then(|v| v.as_array()).is_some()
+}
+
+fn is_runner_auth_error_json(raw: &[u8]) -> bool {
+    if !has_json_content_type(raw) {
+        return false;
+    }
+    let Some(body) = decode_http_body(raw) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return false;
+    };
+    matches!(
+        val.get("error").and_then(|v| v.as_str()),
+        Some("unauthorized" | "csrf_required")
+    )
+}
+
+fn is_timeout_io_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+fn is_possible_http_prefix(raw: &[u8]) -> bool {
+    const HTTP_PREFIX: &[u8] = b"HTTP/";
+    if raw.len() <= HTTP_PREFIX.len() {
+        HTTP_PREFIX.starts_with(raw)
+    } else {
+        raw.starts_with(HTTP_PREFIX)
+    }
 }
 
 pub fn probe_runner_http_api_status(
@@ -123,13 +209,29 @@ pub fn probe_runner_http_api_status(
     let req = format!(
         "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\n{auth_header}Connection: close\r\n\r\n"
     );
-    if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
-        return RunnerHttpStatusProbe::default();
+    if let Err(err) = stream.write_all(req.as_bytes()).and_then(|()| stream.flush()) {
+        return if is_timeout_io_error(&err) {
+            RunnerHttpStatusProbe::default()
+        } else {
+            RunnerHttpStatusProbe {
+                port_occupied_by_other: true,
+                ..RunnerHttpStatusProbe::default()
+            }
+        };
     }
     let mut raw = Vec::with_capacity(2048);
-    let _ = (&mut stream).take(32 * 1024).read_to_end(&mut raw);
+    let read_timed_out = matches!(
+        (&mut stream).take(32 * 1024).read_to_end(&mut raw),
+        Err(ref err) if is_timeout_io_error(err)
+    );
     if raw.len() < 12 {
-        return RunnerHttpStatusProbe::default();
+        if read_timed_out && is_possible_http_prefix(&raw) {
+            return RunnerHttpStatusProbe::default();
+        }
+        return RunnerHttpStatusProbe {
+            port_occupied_by_other: true,
+            ..RunnerHttpStatusProbe::default()
+        };
     }
 
     let head = String::from_utf8_lossy(&raw[..raw.len().min(256)]);
@@ -138,53 +240,91 @@ pub fn probe_runner_http_api_status(
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok());
-    let reachable = matches!(code, Some(200 | 401 | 403));
     let mut probe = RunnerHttpStatusProbe {
-        reachable,
+        reachable: false,
+        port_occupied_by_other: false,
         status_code: code,
         ..RunnerHttpStatusProbe::default()
     };
 
-    if code != Some(200) {
-        return probe;
+    match code {
+        Some(200) => {
+            let Some(body) = decode_http_body(&raw) else {
+                if !read_timed_out {
+                    probe.port_occupied_by_other = true;
+                }
+                return probe;
+            };
+            if !has_json_content_type(&raw) {
+                probe.port_occupied_by_other = true;
+                return probe;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
+                if !read_timed_out {
+                    probe.port_occupied_by_other = true;
+                }
+                return probe;
+            };
+            if !val.is_object() {
+                probe.port_occupied_by_other = true;
+                return probe;
+            }
+            if is_runner_daemon_starting_json(&val) {
+                return probe;
+            }
+            let result = val
+                .get("result")
+                .filter(|v| v.is_object())
+                .unwrap_or(&val);
+            if !is_runner_status_json(&val, result) {
+                probe.port_occupied_by_other = true;
+                return probe;
+            }
+            probe.reachable = true;
+            probe.remote_connected = result.get("remote_connected").and_then(|v| v.as_bool());
+            probe.remote_enabled = result.get("remote_enabled").and_then(|v| v.as_bool());
+            probe.remote_endpoint = result
+                .get("remote_endpoint")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            probe.remote_transport = result
+                .get("remote_transport")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            probe.host_generation = result
+                .get("host_generation")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(arr) = result.get("workspaces").and_then(|v| v.as_array()) {
+                probe.advertised_workspaces = arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+            }
+            probe
+        }
+        Some(401 | 403) => {
+            if is_runner_auth_error_json(&raw) {
+                probe.reachable = true;
+            } else if !(read_timed_out && decode_http_body(&raw).is_none()) {
+                probe.port_occupied_by_other = true;
+            }
+            probe
+        }
+        _ => {
+            probe.port_occupied_by_other = true;
+            probe
+        }
     }
-    let Some(body) = decode_http_body(&raw) else {
-        return probe;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
-        return probe;
-    };
-    let result = val.get("result").unwrap_or(&val);
-    probe.remote_connected = result.get("remote_connected").and_then(|v| v.as_bool());
-    probe.remote_enabled = result.get("remote_enabled").and_then(|v| v.as_bool());
-    probe.remote_endpoint = result
-        .get("remote_endpoint")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    probe.remote_transport = result
-        .get("remote_transport")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    probe.host_generation = result
-        .get("host_generation")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    if let Some(arr) = result.get("workspaces").and_then(|v| v.as_array()) {
-        probe.advertised_workspaces = arr
-            .iter()
-            .filter_map(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect();
-    }
-    probe
 }
 
 #[cfg(windows)]
@@ -409,6 +549,23 @@ pub fn backup_and_disable_legacy_startup_files(
     Ok(moved)
 }
 
+/// Disables legacy Startup launchers only after `osmat-runner` has started successfully.
+/// Leaves legacy Startup files untouched when `start_ok` or `disable_legacy_autostart` is false.
+pub fn disable_legacy_startup_after_start(
+    start_ok: bool,
+    disable_legacy_autostart: bool,
+    startup_dir: Option<&Path>,
+    backup_dir: &Path,
+) -> Result<Vec<String>, String> {
+    if !start_ok || !disable_legacy_autostart {
+        return Ok(Vec::new());
+    }
+    let Some(dir) = startup_dir else {
+        return Ok(Vec::new());
+    };
+    backup_and_disable_legacy_startup_files(dir, backup_dir)
+}
+
 pub fn probe_local_runner_live(
     port: u16,
     osmat_dir: &Path,
@@ -442,6 +599,7 @@ pub fn probe_local_runner_live(
     LocalRunnerLiveProbe {
         port,
         http_reachable: http.reachable,
+        port_occupied_by_other: http.port_occupied_by_other && running_pid.is_none(),
         remote_connected: http.remote_connected,
         remote_enabled: http.remote_enabled,
         remote_endpoint: http.remote_endpoint,
@@ -454,5 +612,127 @@ pub fn probe_local_runner_live(
         running_exe_path,
         running_kind,
         legacy_autostart_entries,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::probe_runner_http_api_status;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    fn serve_bytes_once(
+        payload: &'static [u8],
+        delay_before_close_ms: u64,
+    ) -> super::RunnerHttpStatusProbe {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                let _ = stream.read(&mut req);
+                if !payload.is_empty() {
+                    let _ = stream.write_all(payload);
+                    let _ = stream.flush();
+                }
+                if delay_before_close_ms > 0 {
+                    thread::sleep(Duration::from_millis(delay_before_close_ms));
+                }
+            }
+        });
+        let probe = probe_runner_http_api_status(port, None, 150);
+        let _ = srv.join();
+        probe
+    }
+
+    #[test]
+    fn treats_read_timeout_without_non_http_data_as_probe_timeout() {
+        let silent = serve_bytes_once(b"", 250);
+        assert!(!silent.reachable);
+        assert!(!silent.port_occupied_by_other);
+        assert_eq!(silent.status_code, None);
+
+        let partial_prefix = serve_bytes_once(b"HTTP/1.1", 250);
+        assert!(!partial_prefix.reachable);
+        assert!(!partial_prefix.port_occupied_by_other);
+        assert_eq!(partial_prefix.status_code, None);
+
+        let partial_headers = serve_bytes_once(b"HTTP/1.1 200 OK\r\n", 250);
+        assert!(!partial_headers.reachable);
+        assert!(!partial_headers.port_occupied_by_other);
+        assert_eq!(partial_headers.status_code, Some(200));
+
+        let partial_json_body = serve_bytes_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"type\":\"sta",
+            250,
+        );
+        assert!(!partial_json_body.reachable);
+        assert!(!partial_json_body.port_occupied_by_other);
+        assert_eq!(partial_json_body.status_code, Some(200));
+    }
+
+    #[test]
+    fn marks_immediate_close_and_short_non_http_banner_as_occupied() {
+        let immediate_eof = serve_bytes_once(b"", 0);
+        assert!(!immediate_eof.reachable);
+        assert!(immediate_eof.port_occupied_by_other);
+        assert_eq!(immediate_eof.status_code, None);
+
+        let short_closed = serve_bytes_once(b"HELLO\r\n", 0);
+        assert!(!short_closed.reachable);
+        assert!(short_closed.port_occupied_by_other);
+        assert_eq!(short_closed.status_code, None);
+
+        let short_open_timeout = serve_bytes_once(b"HELLO\r\n", 250);
+        assert!(!short_open_timeout.reachable);
+        assert!(short_open_timeout.port_occupied_by_other);
+        assert_eq!(short_open_timeout.status_code, None);
+    }
+
+    #[test]
+    fn classifies_daemon_starting_as_not_reachable_and_not_occupied() {
+        let bare = serve_bytes_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 49\r\n\r\n{\"type\":\"error\",\"result\":{\"code\":\"daemon_starting\"}}",
+            0,
+        );
+        assert!(!bare.reachable);
+        assert!(!bare.port_occupied_by_other);
+        assert_eq!(bare.status_code, Some(200));
+
+        let enriched = serve_bytes_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 78\r\n\r\n{\"type\":\"error\",\"result\":{\"code\":\"daemon_starting\",\"remote_transport\":\"relay\"}}",
+            0,
+        );
+        assert!(!enriched.reachable);
+        assert!(!enriched.port_occupied_by_other);
+        assert_eq!(enriched.status_code, Some(200));
+    }
+
+    #[test]
+    fn keeps_other_errors_and_generic_json_occupied_and_genuine_status_reachable() {
+        let other_err = serve_bytes_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 45\r\n\r\n{\"type\":\"error\",\"result\":{\"code\":\"other_err\"}}",
+            0,
+        );
+        assert!(!other_err.reachable);
+        assert!(other_err.port_occupied_by_other);
+
+        let generic_ok = serve_bytes_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+            0,
+        );
+        assert!(!generic_ok.reachable);
+        assert!(generic_ok.port_occupied_by_other);
+
+        let status = serve_bytes_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 54\r\n\r\n{\"type\":\"status\",\"result\":{\"host_generation\":\"gen-7\"}}",
+            0,
+        );
+        assert!(status.reachable);
+        assert!(!status.port_occupied_by_other);
+        assert_eq!(status.host_generation.as_deref(), Some("gen-7"));
     }
 }

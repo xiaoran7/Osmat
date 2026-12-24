@@ -23,17 +23,28 @@ import { OsmatRemoteTimeline } from '../src/components/OsmatRemoteTimeline';
 import { I18nProvider } from '../src/i18n/messages';
 import { formatCompactToolDetail } from '../src/lib/liveTurnProgress';
 import {
-  buildRemoteArchiveKeys, syncRemoteArchives, syncMirroredArchives,
+  buildRemoteArchiveKeys,
+  getActiveArchiveScope,
   isRemoteItemArchived,
+  popArchiveUndoForScope,
+  pushArchiveUndo,
   readArchivedRemoteSessionKeys,
   resetArchivedRemoteSessionCacheForTests,
+  syncMirroredArchives,
+  syncRemoteArchives,
   writeArchivedRemoteSessionKeys,
+  type ArchiveUndoEntry,
 } from '../src/state/archivedSessionsStore';
 import {
   resetAndroidLoopbackTokenCacheForTest,
   resolveLoopbackStreamAuthHeaders,
   setDesktopHubToken,
 } from '../src/state/productAndroidBridge';
+import {
+  createSidebarArchiveController,
+  type SidebarArchiveDeps,
+} from '../src/state/sidebarArchiveController';
+import type { AgentHubSidebarItem } from '../src/lib/agenthubSessionTree';
 import type { OsmatProductStore } from '../src/types/product';
 
 function installMemoryLocalStorage() {
@@ -291,6 +302,265 @@ describe('Osmat v2.7.4 — Running Session Separation, Separate User Media DOM, 
     await Promise.resolve();
     expect(received).toEqual([['session', false], ['session', false]]);
     expect(sent).toHaveLength(1);
+  });
+
+  it('preserves ABA re-archive under interleaved rev 2 restore and stale rev 1 ack without duplicate resends', async () => {
+    const scope = 'aba-account';
+    const key = 'p:desk:aba-session';
+    const sent: Record<string, boolean>[] = [];
+    let releaseRev1!: () => void;
+    const pauseRev1 = new Promise<void>((done) => { releaseRev1 = done; });
+    const send = async (sc: string, changes: Record<string, boolean>) => {
+      sent.push(changes);
+      if (sent.length === 1) {
+        await pauseRev1;
+        return { scope: sc, revision: 1, keys: [key] };
+      }
+      const keys = Object.entries(changes).filter(([, v]) => v).map(([k]) => k);
+      return { scope: sc, revision: 3, keys };
+    };
+    await syncRemoteArchives({ scope, revision: 0, keys: [] }, [{ id: 'desk' }], send);
+    // Archive (rev 1 in-flight), then remote rev 2 restore arrives, then user toggles off & back on (ABA).
+    writeArchivedRemoteSessionKeys(new Set([key]));
+    await syncRemoteArchives({ scope, revision: 2, keys: [] }, [{ id: 'desk' }], send);
+    writeArchivedRemoteSessionKeys(new Set());
+    writeArchivedRemoteSessionKeys(new Set([key]));
+    releaseRev1();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect([...readArchivedRemoteSessionKeys()]).toEqual([key]);
+    expect(sent).toEqual([{ [key]: true }, { [key]: true }]);
+    // Confirming again with no new edits must never resend confirmed operations.
+    await syncRemoteArchives({ scope, revision: 3, keys: [key] }, [{ id: 'desk' }], send);
+    expect(sent).toHaveLength(2);
+    expect(JSON.parse(localStorage.getItem(`osmat.archivedRemoteSessions.v1.${scope}.pending`) || '{}')).toEqual({});
+  });
+
+  it('migrates legacy boolean pending maps and flushes offline batch archives across restart once', async () => {
+    const scope = 'legacy-batch';
+    const legacyPendingKey = `osmat.archivedRemoteSessions.v1.${scope}.pending`;
+    localStorage.setItem('osmat.archivedRemoteSessions.v1.scope', JSON.stringify(scope));
+    localStorage.setItem(legacyPendingKey, JSON.stringify({ 'p:r1:old': true, 'p:r1:drop': false }));
+    resetArchivedRemoteSessionCacheForTests();
+    const sent: Record<string, boolean>[] = [];
+    const offline = async () => { throw new Error('offline'); };
+    await syncRemoteArchives({ scope, revision: 0, keys: ['p:r1:drop'] }, [{ id: 'r1' }], offline);
+    // Offline batch archive adds two more items and survives restart.
+    const next = readArchivedRemoteSessionKeys();
+    next.add('p:r1:b1');
+    next.add('p:r1:b2');
+    writeArchivedRemoteSessionKeys(next);
+    resetArchivedRemoteSessionCacheForTests();
+    expect([...readArchivedRemoteSessionKeys()].sort()).toEqual(['p:r1:b1', 'p:r1:b2', 'p:r1:old']);
+    const send = async (sc: string, changes: Record<string, boolean>) => {
+      sent.push(changes);
+      const keys = Object.entries(changes).filter(([, v]) => v).map(([k]) => k).sort();
+      return { scope: sc, revision: 1, keys };
+    };
+    await syncRemoteArchives({ scope, revision: 0, keys: ['p:r1:drop'] }, [{ id: 'r1' }], send);
+    expect(sent).toEqual([{ 'p:r1:old': true, 'p:r1:drop': false, 'p:r1:b1': true, 'p:r1:b2': true }]);
+    expect([...readArchivedRemoteSessionKeys()].sort()).toEqual(['p:r1:b1', 'p:r1:b2', 'p:r1:old']);
+    // Second sync after confirmation sends zero duplicate patches.
+    await syncRemoteArchives({ scope, revision: 1, keys: ['p:r1:b1', 'p:r1:b2', 'p:r1:old'] }, [{ id: 'r1' }], send);
+    expect(sent).toHaveLength(1);
+  });
+
+  it('guards async mirror callbacks by account scope so switching accounts never leaks state', async () => {
+    const send = async (scope: string, changes: Record<string, boolean>) => ({
+      scope, revision: 1, keys: Object.keys(changes).filter((k) => changes[k]),
+    });
+    const rows = [{
+      kind: 'local',
+      session: { sessionId: 'shared-id', archived: false },
+      mirror: { runnerId: 'desk', providerSessionId: 'osmat_shared-id' },
+    }] as Parameters<typeof syncMirroredArchives>[0];
+    await syncRemoteArchives({ scope: 'acct-a', revision: 1, keys: ['p:desk:osmat_shared-id'] }, [{ id: 'desk' }], send);
+    let resolveA!: (saved: boolean) => void;
+    const pauseA = new Promise<boolean>((done) => { resolveA = done; });
+    syncMirroredArchives(rows, readArchivedRemoteSessionKeys(), () => pauseA);
+    // Switch to account B while account A's mirror write is still in flight.
+    await syncRemoteArchives({ scope: 'acct-b', revision: 1, keys: ['p:desk:osmat_shared-id'] }, [{ id: 'desk' }], send);
+    const bApplied: Array<[string, boolean | undefined]> = [];
+    syncMirroredArchives(rows, readArchivedRemoteSessionKeys(), async (id, archived) => {
+      bApplied.push([id, archived]);
+      return true;
+    });
+    await Promise.resolve();
+    expect(bApplied).toEqual([['shared-id', true]]);
+    // Resolving account A's stale callback after switching to B must not write acct-a.native.
+    resolveA(true);
+    await Promise.resolve();
+    expect(localStorage.getItem('osmat.archivedRemoteSessions.v1.acct-a.native')).toBeNull();
+    expect(JSON.parse(localStorage.getItem('osmat.archivedRemoteSessions.v1.acct-b.native') || '[]')).toEqual(['shared-id']);
+  });
+
+  it('reverses single and batch archive undo entries in LIFO order, preserves uniqueness, and no-ops after account switch', async () => {
+    const send = async (scope: string, changes: Record<string, boolean>) => ({
+      scope, revision: 1, keys: Object.keys(changes).filter((k) => changes[k]),
+    });
+    await syncRemoteArchives({ scope: 'acct-undo', revision: 0, keys: [] }, [{ id: 'r1' }], send);
+    const scope = getActiveArchiveScope();
+    const stack: ArchiveUndoEntry[] = [];
+    const s1 = { runnerId: 'r1', providerSessionId: 'u1' };
+    const s2 = { runnerId: 'r1', providerSessionId: 'u2' };
+    // Push single archive (s1), then mixed batch archive (s2 + duplicate s2 + local l1, l2).
+    pushArchiveUndo(stack, { scope, targetArchived: false, remoteRefs: [s1], localSessionIds: [] });
+    pushArchiveUndo(stack, { scope, targetArchived: false, remoteRefs: [s2, s2], localSessionIds: ['l1', 'l2', 'l1'] });
+    const firstUndo = popArchiveUndoForScope(stack, getActiveArchiveScope());
+    expect(firstUndo).toEqual({ scope, targetArchived: false, remoteRefs: [s2], localSessionIds: ['l1', 'l2'] });
+    // Switching account must cause remaining undo entries from the old scope to no-op safely.
+    await syncRemoteArchives({ scope: 'acct-other', revision: 0, keys: [] }, [{ id: 'r1' }], send);
+    expect(popArchiveUndoForScope(stack, getActiveArchiveScope())).toBeNull();
+    expect(stack).toHaveLength(0);
+  });
+
+  it('routes single local archive and restore through the LIFO sidebar undo stack with scope guard and idempotent undo', async () => {
+    const send = async (scope: string, changes: Record<string, boolean>) => ({
+      scope, revision: 1, keys: Object.keys(changes).filter((k) => changes[k]),
+    });
+    await syncRemoteArchives({ scope: 'acct-a', revision: 0, keys: [] }, [{ id: 'r1' }], send);
+    const undoStack: ArchiveUndoEntry[] = [];
+    const archivedRemote = new Set<string>();
+    const localCalls: Array<[string, boolean | undefined, boolean | undefined]> = [];
+    const selectedIds: string[] = [];
+    const toasts: Array<{ msg: string; actionLabel?: string; onAction?: () => void }> = [];
+    let activeSessionId = 'local-1';
+    let archiveResult = true;
+
+    const remoteItem = {
+      key: 'bound:r1:h1',
+      kind: 'bound',
+      runnerId: 'r1',
+      runnerLabel: 'PC',
+      hubSessionId: 'h1',
+      providerSessionId: 'p1',
+      agent: 'codex',
+      title: 'Remote Session',
+      workspacePath: '/repo',
+      canOpen: true,
+      pendingCount: 0,
+      status: { dotClass: 'idle', badgeKind: 'none', badgeLabel: '' },
+    } as unknown as AgentHubSidebarItem;
+
+    const deps: SidebarArchiveDeps = {
+      showArchived: false,
+      isEn: false,
+      archiveLocation: '',
+      get activeSessionId() { return activeSessionId; },
+      isRemoteArchived: (ref) => archivedRemote.has(buildRemoteArchiveKeys(ref).join('|')),
+      archiveOne: (ref) => {
+        const k = buildRemoteArchiveKeys(ref).join('|');
+        if (archivedRemote.has(k)) return false;
+        archivedRemote.add(k);
+        return true;
+      },
+      unarchiveOne: (ref) => archivedRemote.delete(buildRemoteArchiveKeys(ref).join('|')),
+      archiveMany: (refs) => refs.reduce((n, r) => n + (deps.archiveOne(r) ? 1 : 0), 0),
+      unarchiveMany: (refs) => refs.reduce((n, r) => n + (deps.unarchiveOne(r) ? 1 : 0), 0),
+      archiveLocalSession: async (id, archived, fromMirror) => {
+        localCalls.push([id, archived, fromMirror]);
+        return archiveResult;
+      },
+      selectSession: (id) => {
+        activeSessionId = id;
+        selectedIds.push(id);
+      },
+      pushToast: (msg, actionLabel, onAction) => {
+        toasts.push({ msg, actionLabel, onAction });
+      },
+    };
+
+    const controller = createSidebarArchiveController(undoStack, () => deps);
+
+    // 1. Archive a remote session, then archive a single local session (interleaved).
+    controller.toggleRemoteArchive(remoteItem);
+    expect(await controller.archiveLocalSession('local-1', true)).toBe(true);
+    expect(localCalls).toEqual([['local-1', true, true]]);
+    expect(selectedIds).toEqual(['']);
+    expect(undoStack).toHaveLength(2);
+
+    // First Undo pops the single local archive (LIFO), leaving the remote session archived.
+    expect(toasts[1]?.actionLabel).toBe('撤销');
+    toasts[1]?.onAction?.();
+    await Promise.resolve();
+    expect(localCalls).toEqual([['local-1', true, true], ['local-1', false, true]]);
+    expect(deps.isRemoteArchived(remoteItem)).toBe(true);
+    expect(undoStack).toHaveLength(1);
+
+    // Second Undo pops the earlier remote archive; third Undo is an idempotent no-op.
+    await controller.runLatestUndo();
+    expect(deps.isRemoteArchived(remoteItem)).toBe(false);
+    expect(undoStack).toHaveLength(0);
+    await controller.runLatestUndo();
+    expect(localCalls).toHaveLength(2);
+
+    // 2. Single local restore emits a toast with a working Undo action that re-archives and clears active session.
+    activeSessionId = 'local-1';
+    expect(await controller.archiveLocalSession('local-1', false)).toBe(true);
+    const restoreToast = toasts[toasts.length - 1]!;
+    expect(restoreToast.msg).toBe('已恢复对话');
+    expect(restoreToast.actionLabel).toBe('撤销');
+    restoreToast.onAction?.();
+    await Promise.resolve();
+    expect(localCalls[localCalls.length - 1]).toEqual(['local-1', true, true]);
+    expect(activeSessionId).toBe('');
+
+    // Double-clicking the same restore Undo button is idempotent.
+    const callsBeforeDoubleClick = localCalls.length;
+    restoreToast.onAction?.();
+    await Promise.resolve();
+    expect(localCalls).toHaveLength(callsBeforeDoubleClick);
+
+    // 3. Switching account scope blocks stale local undo entries.
+    expect(await controller.archiveLocalSession('local-2', true)).toBe(true);
+    const staleToast = toasts[toasts.length - 1]!;
+    const callsBeforeSwitch = localCalls.length;
+    await syncRemoteArchives({ scope: 'acct-b', revision: 0, keys: [] }, [{ id: 'r1' }], send);
+    staleToast.onAction?.();
+    await Promise.resolve();
+    expect(localCalls).toHaveLength(callsBeforeSwitch);
+    expect(undoStack).toHaveLength(0);
+
+    // 4. Failed store.archiveSession emits an error toast without Undo and does not push onto undoStack.
+    archiveResult = false;
+    expect(await controller.archiveLocalSession('local-3', true)).toBe(false);
+    const failToast = toasts[toasts.length - 1]!;
+    expect(failToast.actionLabel).toBeUndefined();
+    expect(undoStack).toHaveLength(0);
+  });
+
+  it('drops stale undo entry and toast when account scope switches while single local archive is in flight', async () => {
+    const send = async (scope: string, changes: Record<string, boolean>) => ({
+      scope, revision: 1, keys: Object.keys(changes).filter((k) => changes[k]),
+    });
+    await syncRemoteArchives({ scope: 'acct-flight-a', revision: 0, keys: [] }, [{ id: 'r1' }], send);
+    const undoStack: ArchiveUndoEntry[] = [];
+    const toasts: string[] = [];
+    let selected = 'local-flight';
+    let finishArchive!: (ok: boolean) => void;
+    const inflight = new Promise<boolean>((resolve) => { finishArchive = resolve; });
+
+    const controller = createSidebarArchiveController(undoStack, () => ({
+      showArchived: false,
+      isEn: true,
+      archiveLocation: '',
+      activeSessionId: selected,
+      isRemoteArchived: () => false,
+      archiveOne: () => false,
+      unarchiveOne: () => false,
+      archiveMany: () => 0,
+      unarchiveMany: () => 0,
+      archiveLocalSession: () => inflight,
+      selectSession: (id) => { selected = id; },
+      pushToast: (msg) => { toasts.push(msg); },
+    }));
+
+    const pending = controller.archiveLocalSession('local-flight', true);
+    await syncRemoteArchives({ scope: 'acct-flight-b', revision: 0, keys: [] }, [{ id: 'r1' }], send);
+    finishArchive(true);
+    expect(await pending).toBe(true);
+    expect(undoStack).toHaveLength(0);
+    expect(toasts).toHaveLength(0);
+    expect(selected).toBe('local-flight');
   });
 
   it('persists single and batch remote session archive state non-destructively across restarts', () => {

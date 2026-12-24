@@ -1,9 +1,24 @@
 import type {
-  CompactionPayload, ContextEditPayload, SessionTreeEntry, TodoChecklistItem, WireConversationMessage,
-  WireProtocol, WireTokenUsage, WireToolSchema,
+  CompactionPayload, ContextEditPayload, RunStreamSseEvent, SessionTreeEntry, TodoChecklistItem,
+  WireConversationMessage, WireProtocol, WireTokenUsage, WireToolSchema,
 } from '@osmat/protocol';
-import { buildStructuredCompactionSummary, estimateTranscriptTokens, findFirstKeptEntryId, messagesFromProjection } from './agent-loop-helpers.js';
+import {
+  buildStructuredCompactionSummary,
+  estimateTranscriptTokens,
+  findAssistantCutEntryId,
+  findFirstKeptEntryId,
+  isCountedUserTurnEntry,
+  isManualCompactMetaEntry,
+  messagesFromProjection,
+} from './agent-loop-helpers.js';
 import { estimateEntryTokens, projectBranchEntries, sessionBranch } from './pi-sovereign.js';
+import {
+  compactSingleLine,
+  extractAgedCheckpointSignals,
+  normalizeCompactionDoneItems,
+  selectBoundedDoneItems,
+  selectBoundedKeyDecisions,
+} from './checkpoint-extractor.js';
 
 export interface CheckpointRequest {
   trigger: CompactionPayload['trigger'];
@@ -12,6 +27,14 @@ export interface CheckpointRequest {
   keepRecentTurns: number;
   foldOnly?: boolean;
   nextSteps?: string[];
+  keyDecisions?: string[];
+}
+
+const MEMORY_MANAGE_TOOL_RE = /^(?:extra__)?memory_manage(?:__[a-z0-9_-]+)?$/i;
+
+function isMemoryManageToolName(toolName?: string): boolean {
+  const clean = toolName?.trim();
+  return Boolean(clean && MEMORY_MANAGE_TOOL_RE.test(clean));
 }
 
 export function recallSession(entries: SessionTreeEntry[], leaf: string | null, query: string) {
@@ -19,7 +42,7 @@ export function recallSession(entries: SessionTreeEntry[], leaf: string | null, 
   const matches = [];
   for (const entry of sessionBranch(entries, leaf).reverse()) {
     if (entry.kind !== 'user' && entry.kind !== 'assistant' && entry.kind !== 'tool_result') continue;
-    if (entry.toolName === 'context_checkpoint' || !entry.content) continue;
+    if (entry.toolName === 'context_checkpoint' || isMemoryManageToolName(entry.toolName) || !entry.content) continue;
     const index = entry.content.toLowerCase().indexOf(term);
     if (index < 0) continue;
     matches.push({ id: entry.id, role: entry.kind, tool: entry.toolName,
@@ -29,39 +52,155 @@ export function recallSession(entries: SessionTreeEntry[], leaf: string | null, 
   return matches;
 }
 
+export function hasUsageMetrics(usage: WireTokenUsage): boolean {
+  return usage.reported !== false && (
+    usage.inputTokens > 0 || usage.outputTokens > 0 || (usage.totalInputTokens ?? 0) > 0 ||
+    (usage.cacheInputTokens ?? 0) > 0 || usage.cacheReadTokens > 0 || usage.cacheWriteTokens > 0
+  );
+}
+
 export function accumulateUsage(total: WireTokenUsage, turn: WireTokenUsage) {
+  const prevInputTokens = total.inputTokens;
   total.inputTokens += turn.inputTokens;
   total.outputTokens += turn.outputTokens;
   total.cacheReadTokens += turn.cacheReadTokens;
   total.cacheWriteTokens += turn.cacheWriteTokens;
-  if (turn.cacheInputTokens !== undefined) total.cacheInputTokens = (total.cacheInputTokens ?? 0) + turn.cacheInputTokens;
+  if (turn.totalInputTokens !== undefined) {
+    total.totalInputTokens = (total.totalInputTokens ?? Math.max(0, prevInputTokens)) + turn.totalInputTokens;
+  } else if (total.totalInputTokens !== undefined) {
+    total.totalInputTokens += turn.inputTokens;
+  }
+  if (turn.cacheInputTokens !== undefined) {
+    total.cacheInputTokens = (total.cacheInputTokens ?? 0) + turn.cacheInputTokens;
+  }
+  if (turn.reported === true) {
+    total.reported = true;
+  } else if (turn.reported === false && total.reported === undefined) {
+    total.reported = false;
+  }
 }
 
 export function contextMeter(system: string[], tools: WireToolSchema[], messages: WireConversationMessage[],
   window: number, usage: WireTokenUsage, protocol: WireProtocol) {
   const estimatedTokens = estimateTranscriptTokens(system, messages, protocol) + Math.ceil(JSON.stringify(tools).length / 4);
-  return { estimatedTokens, window, ...(usage.cacheInputTokens
-    ? { cacheReadTokens: usage.cacheReadTokens, cacheInputTokens: usage.cacheInputTokens } : {}) };
+  return {
+    estimatedTokens,
+    window,
+    ...(usage.cacheInputTokens
+      ? {
+          cacheReadTokens: usage.cacheReadTokens,
+          cacheInputTokens: usage.cacheInputTokens,
+          ...(usage.cacheWriteTokens > 0 ? { cacheWriteTokens: usage.cacheWriteTokens } : {}),
+        }
+      : {}),
+    ...(usage.reported !== undefined ? { usageReported: usage.reported } : {}),
+  };
 }
 
-// Rebuild from original results so a later page replaces the previous cursor, even across repeated folds.
-function pcSessionNotes(branch: SessionTreeEntry[]) {
-  const notes: string[] = [];
-  const sessions = new Set<string>();
-  for (let i = branch.length - 1; i >= 0 && sessions.size < 3; i--) {
-    const entry = branch[i]!;
-    if (entry.kind !== 'tool_result' || entry.toolName !== 'pc_control' || !entry.content) continue;
-    let data;
-    try { data = JSON.parse(entry.content)?.data; } catch { continue; }
-    if (!data?.runnerId || !data.hubSessionId || !Number.isSafeInteger(data.cursor)) continue;
-    const { runnerId, hubSessionId, cursor, status, state, code } = data;
-    const key = JSON.stringify([runnerId, hubSessionId]);
-    if (sessions.has(key)) continue;
-    sessions.add(key);
-    const commandId = data.local ? undefined : data.commandId;
-    notes.push(`pc_control read_session: ${JSON.stringify({ runnerId, hubSessionId, commandId, after: cursor, status, state, code })}`);
+const UNRESOLVED_COMMAND_STATUSES = new Set(['queued', 'indeterminate', 'pending']);
+const MAX_RETAINED_PC_SESSIONS = 8;
+
+function isUnresolvedCommandStatus(status?: string): boolean {
+  return !status || UNRESOLVED_COMMAND_STATUSES.has(status.toLowerCase());
+}
+
+interface PcSessionState {
+  runnerId: string;
+  hubSessionId: string;
+  cursor: number;
+  commandId?: string;
+  status?: string;
+  state?: string;
+  code?: string;
+}
+
+function isPriorityPcSession(session: PcSessionState): boolean {
+  return (Boolean(session.commandId) && isUnresolvedCommandStatus(session.status)) ||
+    session.state?.toLowerCase() === 'running';
+}
+
+function selectRetainedPcSessions(all: PcSessionState[], cap = MAX_RETAINED_PC_SESSIONS): PcSessionState[] {
+  if (all.length <= cap) return all;
+  const kept = new Set<number>();
+  const priority: number[] = [];
+  const other: number[] = [];
+  all.forEach((session, idx) => {
+    if (isPriorityPcSession(session)) priority.push(idx);
+    else other.push(idx);
+  });
+  if (priority.length >= cap) {
+    for (const idx of priority.slice(-cap)) kept.add(idx);
+  } else {
+    for (const idx of priority) kept.add(idx);
+    for (const idx of other.slice(-(cap - priority.length))) kept.add(idx);
   }
-  return notes;
+  return all.filter((_, idx) => kept.has(idx));
+}
+
+// Rebuild chronologically per (runnerId, hubSessionId) with reset-aware cursor tracking and unresolved commandId retention.
+function pcSessionNotes(branch: SessionTreeEntry[]) {
+  const sessions = new Map<string, PcSessionState>();
+  for (const entry of branch) {
+    if (entry.kind !== 'tool_result' || entry.toolName !== 'pc_control' || !entry.content) continue;
+    let data: Record<string, unknown> | undefined;
+    try { data = JSON.parse(entry.content)?.data; } catch { continue; }
+    const runnerId = typeof data?.runnerId === 'string' ? data.runnerId.trim() : '';
+    const hubSessionId = typeof data?.hubSessionId === 'string' ? data.hubSessionId.trim() : '';
+    if (
+      !runnerId ||
+      !hubSessionId ||
+      typeof data?.cursor !== 'number' || !Number.isSafeInteger(data.cursor) || data.cursor < 0
+    ) continue;
+    const key = JSON.stringify([runnerId, hubSessionId]);
+    const prev = sessions.get(key);
+    const isReset = data.reset === true;
+    const cursor = prev && !isReset ? Math.max(prev.cursor, data.cursor) : data.cursor;
+    const isLocal = data.local === true;
+    const incomingCommandId = typeof data.commandId === 'string' && data.commandId.trim() ? data.commandId.trim() : undefined;
+    const incomingStatus = typeof data.status === 'string' && data.status.trim() ? data.status.trim() : undefined;
+    const incomingState = typeof data.state === 'string' && data.state.trim() ? data.state.trim() : undefined;
+    const incomingCode = typeof data.code === 'string' && data.code.trim() ? data.code.trim() : undefined;
+
+    let commandId: string | undefined;
+    let status: string | undefined;
+    let code: string | undefined;
+    if (isLocal) {
+      commandId = undefined;
+      status = incomingStatus;
+      code = incomingCode;
+    } else if (incomingCommandId) {
+      commandId = incomingCommandId;
+      const sameCmd = prev?.commandId === incomingCommandId;
+      status = incomingStatus ?? (sameCmd ? prev?.status : undefined);
+      code = incomingCode ?? (sameCmd && !incomingStatus ? prev?.code : undefined);
+    } else if (incomingStatus && !isUnresolvedCommandStatus(incomingStatus)) {
+      commandId = undefined;
+      status = incomingStatus;
+      code = incomingCode;
+    } else if (prev?.commandId && isUnresolvedCommandStatus(prev.status)) {
+      commandId = prev.commandId;
+      status = incomingStatus ?? prev.status;
+      code = incomingCode ?? prev.code;
+    } else {
+      commandId = undefined;
+      status = incomingStatus;
+      code = incomingCode;
+    }
+
+    sessions.delete(key);
+    sessions.set(key, {
+      runnerId,
+      hubSessionId,
+      cursor,
+      commandId,
+      status,
+      state: incomingState ?? prev?.state,
+      code,
+    });
+  }
+  return selectRetainedPcSessions(Array.from(sessions.values())).reverse().map(({ runnerId, hubSessionId, cursor, commandId, status, state, code }) =>
+    `pc_control read_session: ${JSON.stringify({ runnerId, hubSessionId, commandId, after: cursor, status, state, code })}`,
+  );
 }
 
 // A checkpoint is a view of the active branch. Original tool outputs remain searchable.
@@ -84,56 +223,177 @@ export function prepareCheckpoint(params: {
   const branch = sessionBranch(entries, leaf);
   const { activeEntries } = projectBranchEntries(branch);
   const previous = activeEntries.findLast(entry => entry.kind === 'compaction');
-  const history = activeEntries.filter(entry => entry.kind !== 'compaction');
-  const keep = request.trigger === 'manual' ? request.keepRecentTurns + 1 : request.keepRecentTurns;
+  const history = activeEntries.filter(entry => entry.kind !== 'compaction' && !isManualCompactMetaEntry(entry));
   const firstKeptEntryId = request.foldOnly ? history[0]?.id ?? null
-    : findFirstKeptEntryId(history, keep, params.keepRecentTokens);
-  const cut = Math.max(0, history.findIndex(entry => entry.id === firstKeptEntryId));
-  const kept = history.slice(cut);
-  const old = history.slice(0, cut);
-  const first = branch.find(entry => entry.kind === 'user');
-  const notes = old.filter(entry => entry.id !== first?.id && (entry.kind === 'user' || entry.kind === 'assistant') && entry.content)
-    .slice(-6).map(entry => `${entry.kind}: ${entry.content!.slice(0, 180)}`);
-  const prior = previous?.compaction?.done.join('\n') ?? previous?.content;
-  const details = [...new Set([prior?.slice(-1200), ...notes, request.summary, ...request.nextSteps ?? []].filter(Boolean))];
-  const resume = pcSessionNotes(branch);
-  if (first?.content && first.id !== firstKeptEntryId) resume.unshift(`Initial request: ${first.content.slice(0, 220)}`);
-  const summary = buildStructuredCompactionSummary({
-    goal: request.goal, customSummary: [...resume, ...details].join('\n'),
-    readFiles: params.readFiles, modifiedFiles: params.modifiedFiles, todos: params.todos,
-  });
+    : findFirstKeptEntryId(history, request.keepRecentTurns, params.keepRecentTokens);
+  const first = branch.find(isCountedUserTurnEntry) ?? branch.find(entry => entry.kind === 'user' && !isManualCompactMetaEntry(entry));
+  const primaryGoal = first?.content?.trim() || previous?.compaction?.goal?.trim() || request.goal.trim() || 'Continue the current task';
+  const effectiveGoal = request.trigger === 'model-self-checkpoint' && request.goal.trim() ? request.goal.trim() : primaryGoal;
+  const trimmedSummary = request.summary.trim();
+  const focusNote = request.trigger === 'manual' && trimmedSummary ? `Focus: ${compactSingleLine(trimmedSummary, 220)}` : '';
+  const selfCheckpointNote = request.trigger === 'model-self-checkpoint' && trimmedSummary
+    ? `checkpoint: ${compactSingleLine(trimmedSummary, 240)}`
+    : '';
+  const priorDone = normalizeCompactionDoneItems(previous?.compaction?.done, previous?.compaction ? undefined : previous?.content);
+  const inProgress = [
+    ...new Set(params.todos.filter((t) => t.status === 'in_progress').map((t) => t.title.trim()).filter(Boolean)),
+  ];
+  const nextSteps = [...new Set((request.nextSteps ?? []).map((s) => s.trim()).filter(Boolean))];
+  const baseResume = pcSessionNotes(branch);
+  const tokensBefore = estimateTranscriptTokens(system, messages, protocol);
 
-  // Never split an assistant batch, including Gemini thought signatures and Anthropic signed blocks.
-  let protectedStart = kept.length;
-  let batches = 0;
-  for (let i = kept.length - 1; i >= 0; i--) {
-    if (kept[i]!.kind === 'assistant' && ++batches === request.keepRecentTurns) {
-      protectedStart = i;
-      break;
+  const stageForCut = (cutEntryId: string | null) => {
+    const cut = Math.max(0, history.findIndex(entry => entry.id === cutEntryId));
+    const kept = history.slice(cut);
+    const old = history.slice(0, cut);
+    const aged = extractAgedCheckpointSignals({ oldEntries: old, branch, firstUserId: first?.id });
+    const done = selectBoundedDoneItems({
+      priorDone,
+      pinnedNew: [...aged.pinnedDone, ...(selfCheckpointNote ? [selfCheckpointNote] : [])],
+      genericNew: aged.genericNotes,
+    });
+    const keyDecisions = selectBoundedKeyDecisions({
+      priorDecisions: previous?.compaction?.keyDecisions,
+      newDecisions: [
+        ...aged.keyDecisions,
+        ...(focusNote ? [focusNote] : []),
+        ...(request.keyDecisions ?? []).map((item) => compactSingleLine(item, 220)).filter(Boolean),
+      ],
+    });
+    const mergedModifiedFiles = [
+      ...new Set([...(previous?.compaction?.modifiedFiles ?? []), ...params.modifiedFiles, ...aged.modifiedFiles]),
+    ];
+    const resume = baseResume.slice();
+    if (first?.content && first.id !== cutEntryId) resume.unshift(`Initial request: ${compactSingleLine(first.content, 220)}`);
+    const summary = buildStructuredCompactionSummary({
+      goal: effectiveGoal,
+      keyDecisions,
+      done,
+      inProgress,
+      nextSteps,
+      resumeState: resume,
+      readFiles: params.readFiles,
+      modifiedFiles: mergedModifiedFiles,
+      todos: params.todos,
+    });
+
+    // Never split an assistant batch, including Gemini thought signatures and Anthropic signed blocks.
+    let protectedStart = kept.length;
+    let batches = 0;
+    for (let i = kept.length - 1; i >= 0; i--) {
+      if (kept[i]!.kind === 'assistant' && ++batches === request.keepRecentTurns) {
+        protectedStart = i;
+        break;
+      }
+    }
+    if (batches < request.keepRecentTurns) protectedStart = 0;
+    const edits: ContextEditPayload[] = [];
+    for (let index = 0; index < protectedStart; index++) {
+      const entry = kept[index]!;
+      if (entry.kind !== 'tool_result' || entry.isError || entry.toolStatus === 'failed') continue;
+      if (!entry.images?.length && (entry.content?.length ?? 0) <= 240) continue;
+      const foldedSummary = `[Folded by context_checkpoint: ${request.summary.slice(0, 140)}]`;
+      edits.push({ targetEntryId: entry.id, action: 'fold', foldedSummary,
+        savedTokens: Math.max(0, estimateEntryTokens(entry) - Math.ceil(foldedSummary.length / 4)) });
+      kept[index] = { ...entry, content: foldedSummary, images: undefined };
+    }
+    const current = kept.findIndex(entry => entry.id === params.currentPromptId);
+    if (current >= 0) kept[current] = { ...kept[current]!, content: params.currentPrompt };
+    const projected = messagesFromProjection(kept, false);
+    projected.unshift({ role: 'user', content: `[Context Checkpoint Summary]\n${summary}` });
+    const tokensAfter = estimateTranscriptTokens(system, projected, protocol);
+    const compaction: CompactionPayload = {
+      trigger: request.trigger, goal: effectiveGoal, constraints: params.constraints,
+      done, inProgress, keyDecisions, nextSteps,
+      readFiles: [...params.readFiles], modifiedFiles: mergedModifiedFiles,
+      tokensBefore, tokensAfter, firstKeptEntryId: cutEntryId,
+    };
+    return { projected, edits, summary, compaction };
+  };
+
+  const staged = stageForCut(firstKeptEntryId);
+  if (
+    (request.trigger === 'overflow-recovery' || request.trigger === 'threshold') &&
+    !request.foldOnly &&
+    staged.compaction.tokensAfter >= staged.compaction.tokensBefore
+  ) {
+    const assistantCutId = findAssistantCutEntryId(history, request.keepRecentTurns, params.keepRecentTokens);
+    const initialCutIdx = Math.max(0, history.findIndex(entry => entry.id === firstKeptEntryId));
+    const assistantCutIdx = assistantCutId ? history.findIndex(entry => entry.id === assistantCutId) : -1;
+    if (assistantCutId && assistantCutIdx > initialCutIdx) {
+      return stageForCut(assistantCutId);
     }
   }
-  if (batches < request.keepRecentTurns) protectedStart = 0;
-  const edits: ContextEditPayload[] = [];
-  for (let index = 0; index < protectedStart; index++) {
-    const entry = kept[index]!;
-    if (entry.kind !== 'tool_result' || entry.isError || entry.toolStatus === 'failed') continue;
-    if (!entry.images?.length && (entry.content?.length ?? 0) <= 240) continue;
-    const foldedSummary = `[Folded by context_checkpoint: ${request.summary.slice(0, 140)}]`;
-    edits.push({ targetEntryId: entry.id, action: 'fold', foldedSummary,
-      savedTokens: Math.max(0, estimateEntryTokens(entry) - Math.ceil(foldedSummary.length / 4)) });
-    kept[index] = { ...entry, content: foldedSummary, images: undefined };
-  }
-  const current = kept.findIndex(entry => entry.id === params.currentPromptId);
-  if (current >= 0) kept[current] = { ...kept[current]!, content: params.currentPrompt };
-  const projected = messagesFromProjection(kept);
-  projected.unshift({ role: 'user', content: `[Context Checkpoint Summary]\n${summary}` });
-  const tokensBefore = estimateTranscriptTokens(system, messages, protocol);
-  const tokensAfter = estimateTranscriptTokens(system, projected, protocol);
-  const compaction: CompactionPayload = {
-    trigger: request.trigger, goal: request.goal, constraints: params.constraints,
-    done: [details.join('\n')], inProgress: [], keyDecisions: [], nextSteps: request.nextSteps ?? [],
-    readFiles: [...params.readFiles], modifiedFiles: params.modifiedFiles,
-    tokensBefore, tokensAfter, firstKeptEntryId,
+  return staged;
+}
+
+export type StagedCheckpoint = ReturnType<typeof prepareCheckpoint>;
+
+export function evaluateContextCheckpointCall(params: {
+  input: Record<string, unknown>;
+  entries: SessionTreeEntry[];
+  leaf: string | null;
+  prompt: string;
+  keepRecentTurns: number;
+  hasPending: boolean;
+  meter: () => unknown;
+}): { content: string; queuedCheckpoint?: CheckpointRequest } {
+  const { input, entries, leaf, prompt, keepRecentTurns, hasPending, meter } = params;
+  const { action, query, summary, goal, nextSteps, keyDecisions } = input;
+  if (action === 'inspect') return { content: JSON.stringify(meter()) };
+  if (action === 'recall') return { content: JSON.stringify(recallSession(entries, leaf, String(query))) };
+  if (hasPending) return { content: JSON.stringify({ queued: false, reason: 'checkpoint_already_queued' }) };
+  const parsedKeyDecisions = Array.isArray(keyDecisions)
+    ? keyDecisions.map((item) => String(item).trim()).filter(Boolean)
+    : undefined;
+  return {
+    content: JSON.stringify({ queued: true }),
+    queuedCheckpoint: {
+      trigger: 'model-self-checkpoint',
+      summary: String(summary).trim(),
+      goal: String(goal || prompt),
+      foldOnly: action === 'fold_outputs',
+      keepRecentTurns: Number(input.keepRecentTurns ?? (action === 'fold_outputs' ? 1 : keepRecentTurns)),
+      nextSteps: Array.isArray(nextSteps) ? nextSteps.map(String) : [],
+      ...(parsedKeyDecisions && parsedKeyDecisions.length > 0 ? { keyDecisions: parsedKeyDecisions } : {}),
+    },
   };
-  return { projected, edits, summary, compaction };
+}
+
+export function canCommitStagedCompaction(staged: StagedCheckpoint, signal?: AbortSignal): boolean {
+  return !signal?.aborted && staged.compaction.tokensAfter < staged.compaction.tokensBefore;
+}
+
+export function commitStagedCompaction(params: {
+  staged: StagedCheckpoint;
+  signal?: AbortSignal;
+  sessionId: string;
+  messages: WireConversationMessage[];
+  appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
+  onLoopEvent?: (event: RunStreamSseEvent) => void;
+  onCommitted: () => void;
+}): CompactionPayload | undefined {
+  if (!canCommitStagedCompaction(params.staged, params.signal)) return undefined;
+  const { projected, edits, summary, compaction } = params.staged;
+  const { trigger, tokensBefore, tokensAfter } = compaction;
+  for (const edit of edits) params.appendEntry({ kind: 'context_edit', contextEdit: edit, tokenEstimate: 0 });
+  params.appendEntry({
+    kind: 'compaction',
+    title: `Context Checkpoint (${tokensBefore} -> ${tokensAfter} tokens)`,
+    content: summary,
+    compaction,
+  });
+  params.messages.splice(0, params.messages.length, ...projected);
+  params.onLoopEvent?.({
+    type: 'compaction_done',
+    sessionId: params.sessionId,
+    trigger,
+    tokensBefore,
+    tokensAfter,
+    summary,
+    compaction,
+    edits,
+  });
+  params.onCommitted();
+  return compaction;
 }

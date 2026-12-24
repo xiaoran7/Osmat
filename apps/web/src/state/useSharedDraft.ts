@@ -1,138 +1,535 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { requestRemoteV3Json, type RemoteSessionInfo } from '../lib/agenthubRemoteClient';
-import { remoteQueuePath } from './useRemotePromptQueue';
+import { readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
 import { readLocalJson, writeLocalJson } from './productAndroidBridge';
+import { remoteQueuePath } from './useRemotePromptQueue';
 
-type Draft = { revision: number; text: string };
+export type SharedDraftSnapshot = { revision: number; text: string };
 type Sync = { revision: number; dirty: boolean };
 
-export function draftAction(local: string, remote: Draft, sync: Sync | null) {
+export interface DraftScopeIdentity {
+  endpoint?: string;
+  account?: string;
+  explicitAccount?: boolean;
+}
+
+export type DraftEndpointCapability = 'unknown' | 'supported' | 'unsupported';
+export type SharedDraftErrorKind = 'unsupported' | 'conflict' | 'auth' | 'network' | 'server';
+export type SharedDraftStatus = 'disabled' | 'idle' | 'syncing' | 'synced' | 'conflict' | 'unsupported' | 'error';
+
+export interface ClassifiedDraftError {
+  kind: SharedDraftErrorKind;
+  status?: number;
+  code: string;
+  remoteDraft?: SharedDraftSnapshot;
+}
+
+const DEFAULT_ENDPOINT_SCOPE = 'default';
+const ANONYMOUS_ACCOUNT_SCOPE = 'anonymous';
+const DRAFT_POLL_INTERVAL_MS = 20_000;
+const DRAFT_DEBOUNCE_MS = 650;
+const DRAFT_TIMEOUT_MS = 12_000;
+const BUSINESS_NOT_FOUND_RE = /(?:^|_)(?:session|device|runner)_not_found$/i;
+const UNSUPPORTED_CODE_RE = /^(HTTP_(404|405|501)|not_found|route_not_found|method_not_allowed|not_implemented|unsupported|draft_unsupported|capability_unsupported|unknown_action|invalid_action)$/i;
+
+export function normalizeDraftEndpoint(endpoint?: string): string {
+  const raw = (endpoint ?? '').trim().replace(/\/+$/, '');
+  if (!raw) return DEFAULT_ENDPOINT_SCOPE;
+  try {
+    const parsed = new URL(raw);
+    const pathname = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${pathname}`;
+  } catch {
+    return raw.toLowerCase();
+  }
+}
+
+export function normalizeDraftAccount(account?: string): string {
+  const raw = (account ?? '').trim();
+  return raw || ANONYMOUS_ACCOUNT_SCOPE;
+}
+
+export function hasExplicitDraftAccount(scope?: DraftScopeIdentity): boolean {
+  if (typeof scope?.explicitAccount === 'boolean') return scope.explicitAccount;
+  const normalized = normalizeDraftAccount(scope?.account);
+  return normalized !== ANONYMOUS_ACCOUNT_SCOPE && normalized !== 'local';
+}
+
+export function buildDraftStorageKey(path: string, scope?: DraftScopeIdentity): string {
+  return `osmat.draft-sync:${JSON.stringify([
+    normalizeDraftEndpoint(scope?.endpoint),
+    normalizeDraftAccount(scope?.account),
+    path,
+  ])}`;
+}
+
+export function legacySessionDraftScopeKey(session: Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'>): string {
+  return `ah:${session.runnerId}::${session.hubSessionId}`;
+}
+
+export function buildSessionDraftScopeKey(
+  session: Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'>,
+  scope?: DraftScopeIdentity,
+): string {
+  return `ah:${JSON.stringify([
+    normalizeDraftEndpoint(scope?.endpoint),
+    normalizeDraftAccount(scope?.account),
+    session.runnerId,
+    session.hubSessionId,
+  ])}`;
+}
+
+export function readScopedSessionDraft(
+  session: Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'>,
+  scope?: DraftScopeIdentity,
+): string {
+  const scoped = readSessionDraft(buildSessionDraftScopeKey(session, scope));
+  if (scoped) return scoped;
+  if (hasExplicitDraftAccount(scope)) return '';
+  return readSessionDraft(legacySessionDraftScopeKey(session));
+}
+
+export function clearScopedSessionDraft(
+  session: Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'>,
+  scope?: DraftScopeIdentity,
+  expectedText?: string,
+): void {
+  const scopedKey = buildSessionDraftScopeKey(session, scope);
+  const scoped = readSessionDraft(scopedKey);
+  if (expectedText !== undefined && scoped && scoped !== expectedText) return;
+  writeSessionDraft(scopedKey, '');
+  if (!hasExplicitDraftAccount(scope)) {
+    writeSessionDraft(legacySessionDraftScopeKey(session), '');
+  }
+}
+
+const endpointCapabilities = new Map<string, DraftEndpointCapability>();
+const capabilityListeners = new Set<() => void>();
+
+function notifyDraftCapabilityListeners(): void {
+  for (const listener of capabilityListeners) listener();
+}
+
+export function getDraftEndpointCapability(endpoint?: string): DraftEndpointCapability {
+  return endpointCapabilities.get(normalizeDraftEndpoint(endpoint)) ?? 'unknown';
+}
+
+export function setDraftEndpointCapability(endpoint: string | undefined, capability: DraftEndpointCapability): void {
+  const key = normalizeDraftEndpoint(endpoint);
+  if (endpointCapabilities.get(key) === capability) return;
+  endpointCapabilities.set(key, capability);
+  notifyDraftCapabilityListeners();
+}
+
+export function resetDraftEndpointCapabilities(): void {
+  if (endpointCapabilities.size === 0) return;
+  endpointCapabilities.clear();
+  notifyDraftCapabilityListeners();
+}
+
+export function subscribeDraftEndpointCapability(listener: () => void): () => void {
+  capabilityListeners.add(listener);
+  return () => { capabilityListeners.delete(listener); };
+}
+
+export function useDraftEndpointCapability(endpoint?: string): DraftEndpointCapability {
+  const normalized = normalizeDraftEndpoint(endpoint);
+  const getSnapshot = () => getDraftEndpointCapability(normalized);
+  return useSyncExternalStore(subscribeDraftEndpointCapability, getSnapshot, getSnapshot);
+}
+
+function extractDraftSnapshot(payload?: Record<string, unknown>): SharedDraftSnapshot | undefined {
+  if (!payload) return undefined;
+  const candidate = payload.draft && typeof payload.draft === 'object'
+    ? (payload.draft as Record<string, unknown>)
+    : payload;
+  if (typeof candidate.text === 'string' && typeof candidate.revision === 'number' && Number.isFinite(candidate.revision)) {
+    return { text: candidate.text, revision: candidate.revision };
+  }
+  return undefined;
+}
+
+export function classifyDraftError(error: unknown): ClassifiedDraftError {
+  const errObj = error && typeof error === 'object'
+    ? (error as { status?: unknown; code?: unknown; message?: unknown; name?: unknown; payload?: unknown })
+    : null;
+  const message = typeof errObj?.message === 'string' ? errObj.message : String(error ?? '');
+  const code = (typeof errObj?.code === 'string' && errObj.code.trim()) || message;
+  const statusFromMsg = /^HTTP_(\d{3})$/i.exec(code)?.[1];
+  const status = typeof errObj?.status === 'number' ? errObj.status : (statusFromMsg ? Number(statusFromMsg) : undefined);
+  const payload = errObj?.payload && typeof errObj.payload === 'object'
+    ? (errObj.payload as Record<string, unknown>)
+    : undefined;
+  const remoteDraft = extractDraftSnapshot(payload);
+
+  // Business 404s (e.g. an unbound session/device) must NEVER mark the whole gateway unsupported.
+  if (BUSINESS_NOT_FOUND_RE.test(code)) {
+    return { kind: 'server', status, code };
+  }
+  if (status === 404 || status === 405 || status === 501 || UNSUPPORTED_CODE_RE.test(code)) {
+    return { kind: 'unsupported', status, code };
+  }
+  if (status === 409 || /^(HTTP_409|conflict|draft_conflict|revision_conflict|version_conflict|stale_revision)$/i.test(code)) {
+    return { kind: 'conflict', status, code, remoteDraft };
+  }
+  if (status === 401 || status === 403 || code === 'authentication_required') {
+    return { kind: 'auth', status, code };
+  }
+  if (
+    error instanceof TypeError ||
+    errObj?.name === 'AbortError' ||
+    errObj?.name === 'TimeoutError' ||
+    /network|fetch|timeout|abort|offline/i.test(code)
+  ) {
+    return { kind: 'network', status, code };
+  }
+  return { kind: 'server', status, code };
+}
+
+export function draftAction(local: string, remote: SharedDraftSnapshot, sync: Sync | null) {
   if (local === remote.text) return 'match';
   if (!sync) return !local ? 'pull' : !remote.revision ? 'push' : 'conflict';
   if (sync.revision === remote.revision) return sync.dirty ? 'push' : 'pull';
   return sync.dirty ? 'conflict' : 'pull';
 }
 
-export function useSharedDraft(session: RemoteSessionInfo, enabled: boolean, text: string, setText: (value: string) => void) {
-  const path = remoteQueuePath(session);
-  const storage = `osmat.draft-sync:${path}`;
-  const [conflict, setConflict] = useState<Draft | null>(null);
-  const conflictRef = useRef<Draft | null>(null);
-  conflictRef.current = conflict;
-  const latest = useRef(text);
-  const sync = useRef<Sync | null>(null);
-  const syncLoadedKey = useRef('');
-  const save = useRef<() => void>(() => {});
-  const refreshFromStorage = useCallback((): Sync | null => {
-    const next = readLocalJson<Sync | null>(storage, null);
-    syncLoadedKey.current = storage;
-    sync.current = next;
-    return next;
-  }, [storage]);
-  const remember = useCallback((revision: number, dirty: boolean) => {
-    const prev = sync.current;
-    if (prev && prev.revision === revision && prev.dirty === dirty) return;
-    sync.current = { revision, dirty };
-    writeLocalJson(storage, sync.current);
-  }, [storage]);
-  useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-    const onStorage = (e: StorageEvent) => {
-      if (e.key !== null && e.key !== storage) return;
-      syncLoadedKey.current = '';
-      sync.current = null;
-    };
-    window.addEventListener('storage', onStorage);
-    return () => window.removeEventListener('storage', onStorage);
-  }, [storage]);
-  useEffect(() => {
-    if (enabled || syncLoadedKey.current !== storage) refreshFromStorage();
-    if (!enabled) {
-      latest.current = text;
-      setConflict(null);
+export interface SharedDraftSyncEngineOptions {
+  path: string;
+  storageKey: string;
+  endpoint: string;
+  getText: () => string;
+  setText: (value: string) => void;
+  isInputActive?: () => boolean;
+  onConflict: (draft: SharedDraftSnapshot | null) => void;
+  onStatus: (status: SharedDraftStatus, errorKind: SharedDraftErrorKind | null) => void;
+  requestFn?: (path: string, body: object) => Promise<SharedDraftSnapshot>;
+  pollIntervalMs?: number;
+  debounceMs?: number;
+}
+
+export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
+  const {
+    path, storageKey, endpoint, getText, setText, isInputActive, onConflict, onStatus,
+    pollIntervalMs = DRAFT_POLL_INTERVAL_MS, debounceMs = DRAFT_DEBOUNCE_MS,
+  } = opts;
+  const request = opts.requestFn
+    ?? ((reqPath: string, body: object) =>
+      requestRemoteV3Json<SharedDraftSnapshot>(reqPath, body, undefined, undefined, AbortSignal.timeout(DRAFT_TIMEOUT_MS)));
+
+  let active = true;
+  let busy = false;
+  let blocked = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let deferredPullTimer: ReturnType<typeof setTimeout> | null = null;
+  let interval: ReturnType<typeof setInterval> | null = null;
+  let sync: Sync | null = null;
+  let syncLoaded = false;
+
+  const refreshFromStorage = (): Sync | null => {
+    sync = readLocalJson<Sync | null>(storageKey, null);
+    syncLoaded = true;
+    return sync;
+  };
+  const remember = (revision: number, dirty: boolean) => {
+    if (sync && sync.revision === revision && sync.dirty === dirty) return;
+    sync = { revision, dirty };
+    syncLoaded = true;
+    writeLocalJson(storageKey, sync);
+  };
+  const clearDeferredPull = () => {
+    if (deferredPullTimer !== null) { clearTimeout(deferredPullTimer); deferredPullTimer = null; }
+  };
+  const clearTimers = () => {
+    if (timer !== null) { clearTimeout(timer); timer = null; }
+    clearDeferredPull();
+    if (interval !== null) { clearInterval(interval); interval = null; }
+  };
+  const resetPollInterval = () => {
+    if (!active || blocked || getDraftEndpointCapability(endpoint) === 'unsupported') return;
+    if (interval !== null) clearInterval(interval);
+    interval = setInterval(refresh, pollIntervalMs);
+  };
+  const schedule = () => {
+    if (!active || blocked || getDraftEndpointCapability(endpoint) === 'unsupported') return;
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(() => { timer = null; void reconcile(); }, debounceMs);
+  };
+  const scheduleDeferredPull = () => {
+    if (!active || blocked || getDraftEndpointCapability(endpoint) === 'unsupported') return;
+    clearDeferredPull();
+    deferredPullTimer = setTimeout(() => {
+      deferredPullTimer = null;
+      if (!active || blocked) return;
+      if (isInputActive?.()) {
+        scheduleDeferredPull();
+        return;
+      }
+      void reconcile();
+    }, debounceMs);
+  };
+  const handleConflictSnapshot = (remote: SharedDraftSnapshot, initial: string) => {
+    if (remote.text === initial) {
+      remember(remote.revision, getText() !== initial);
+      onConflict(null);
+      onStatus('synced', null);
       return;
     }
-    let active = true;
-    let busy = false;
-    let blocked = false;
-    let timer = 0;
-    const request = (body: object) => requestRemoteV3Json<Draft>(path, body, undefined, undefined, AbortSignal.timeout(12_000));
-    const schedule = () => {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => void reconcile(), 650);
-    };
-    const reconcile = async () => {
-      if (busy || !active || blocked || document.hidden) return;
-      busy = true;
-      const initial = latest.current;
-      try {
-        const remote = await request({ action: 'draft' });
-        if (!active || initial !== latest.current) return;
-        const action = draftAction(initial, remote, refreshFromStorage());
-        if (action === 'conflict') {
-          blocked = true;
-          setConflict(remote);
+    blocked = true;
+    onConflict(remote);
+    onStatus('conflict', null);
+  };
+
+  const reconcile = async () => {
+    if (busy || !active || blocked) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (getDraftEndpointCapability(endpoint) === 'unsupported') {
+      blocked = true;
+      clearTimers();
+      onStatus('unsupported', 'unsupported');
+      return;
+    }
+    busy = true;
+    clearDeferredPull();
+    onStatus('syncing', null);
+    const initial = getText();
+    const currentSync = refreshFromStorage();
+    let deferPull = false;
+    try {
+      if (currentSync !== null && currentSync.dirty) {
+        const saved = await request(path, { action: 'save_draft', text: initial, revision: currentSync.revision });
+        if (!active) return;
+        setDraftEndpointCapability(endpoint, 'supported');
+        if (typeof saved.text === 'string' && saved.text !== initial) {
+          handleConflictSnapshot(saved, initial);
           return;
         }
-        if (action === 'pull') {
-          latest.current = remote.text;
-          setText(remote.text);
-        }
-        if (action === 'push') {
-          const saved = await request({ action: 'save_draft', text: initial, revision: remote.revision });
-          if (active) remember(saved.revision, latest.current !== initial);
-        } else remember(remote.revision, false);
-      } catch {
+        remember(saved.revision, getText() !== initial);
+        resetPollInterval();
+        onConflict(null);
+        onStatus('synced', null);
         return;
-      } finally {
-        busy = false;
-        if (active && initial !== latest.current) schedule();
       }
-    };
-    save.current = () => {
-      blocked = false;
-      setConflict(null);
-      schedule();
-    };
-    const refresh = () => void reconcile();
-    refresh();
-    const interval = window.setInterval(refresh, 20000);
-    document.addEventListener('visibilitychange', refresh);
-    return () => {
-      active = false;
-      save.current = () => {};
-      window.clearTimeout(timer);
-      window.clearInterval(interval);
-      document.removeEventListener('visibilitychange', refresh);
-    };
-  }, [enabled, path, refreshFromStorage, remember, storage]);
-  const change = useCallback((value: string) => {
-    latest.current = value;
-    const currentSync = syncLoadedKey.current === storage ? sync.current : refreshFromStorage();
-    if (!enabled) {
-      if (currentSync) remember(currentSync.revision, true);
+
+      const remote = await request(path, { action: 'draft' });
+      if (!active) return;
+      setDraftEndpointCapability(endpoint, 'supported');
+      if (initial !== getText()) return;
+      const action = draftAction(initial, remote, refreshFromStorage());
+      if (action === 'conflict') {
+        blocked = true;
+        onConflict(remote);
+        onStatus('conflict', null);
+        return;
+      }
+      if (action === 'pull') {
+        if (isInputActive?.()) {
+          deferPull = true;
+          onStatus('idle', null);
+          return;
+        }
+        setText(remote.text);
+        remember(remote.revision, false);
+        onConflict(null);
+        onStatus('synced', null);
+        return;
+      }
+      if (action === 'push') {
+        const saved = await request(path, { action: 'save_draft', text: initial, revision: remote.revision });
+        if (!active) return;
+        if (typeof saved.text === 'string' && saved.text !== initial) {
+          handleConflictSnapshot(saved, initial);
+          return;
+        }
+        remember(saved.revision, getText() !== initial);
+        onConflict(null);
+        onStatus('synced', null);
+        return;
+      }
+      remember(remote.revision, false);
+      onConflict(null);
+      onStatus('synced', null);
+    } catch (error) {
+      if (!active) return;
+      const classified = classifyDraftError(error);
+      if (classified.kind === 'unsupported') {
+        setDraftEndpointCapability(endpoint, 'unsupported');
+        blocked = true;
+        clearTimers();
+        onConflict(null);
+        onStatus('unsupported', 'unsupported');
+        return;
+      }
+      if (classified.kind === 'conflict') {
+        if (classified.remoteDraft) {
+          handleConflictSnapshot(classified.remoteDraft, initial);
+          return;
+        }
+        try {
+          const remote = await request(path, { action: 'draft' });
+          if (!active) return;
+          handleConflictSnapshot(remote, initial);
+        } catch (followUp) {
+          if (!active) return;
+          const next = classifyDraftError(followUp);
+          onStatus(next.kind === 'unsupported' ? 'unsupported' : 'error', next.kind);
+        }
+        return;
+      }
+      onStatus('error', classified.kind);
+    } finally {
+      busy = false;
+      if (active && !blocked) {
+        if (initial !== getText()) schedule();
+        else if (deferPull) scheduleDeferredPull();
+      }
+    }
+  };
+
+  const refresh = () => { void reconcile(); };
+  const onStorage = (e: StorageEvent) => {
+    if (e.key !== null && e.key !== storageKey) return;
+    syncLoaded = false;
+    sync = null;
+  };
+  const start = () => {
+    refreshFromStorage();
+    if (getDraftEndpointCapability(endpoint) === 'unsupported') {
+      blocked = true;
+      onStatus('unsupported', 'unsupported');
       return;
     }
-    remember(currentSync?.revision ?? 0, true);
-    if (!conflictRef.current) save.current();
-  }, [enabled, refreshFromStorage, remember, storage]);
+    refresh();
+    interval = setInterval(refresh, pollIntervalMs);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', refresh);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', refresh);
+      window.addEventListener('storage', onStorage);
+    }
+  };
+  const notifyLocalChange = (hasConflict: boolean) => {
+    clearDeferredPull();
+    const current = syncLoaded ? sync : refreshFromStorage();
+    remember(current?.revision ?? 0, true);
+    if (!hasConflict && !blocked) schedule();
+  };
+  const resolveKeepLocal = (revision: number) => {
+    clearDeferredPull();
+    remember(revision, true);
+    blocked = false;
+    onConflict(null);
+    schedule();
+  };
+  const resolveUseRemote = (remote: SharedDraftSnapshot) => {
+    clearDeferredPull();
+    setText(remote.text);
+    remember(remote.revision, false);
+    blocked = false;
+    onConflict(null);
+    onStatus('synced', null);
+  };
+  const stop = () => {
+    active = false;
+    clearTimers();
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', refresh);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', refresh);
+      window.removeEventListener('storage', onStorage);
+    }
+  };
+
+  return { start, stop, reconcile, notifyLocalChange, resolveKeepLocal, resolveUseRemote };
+}
+
+export function useSharedDraft(
+  session: RemoteSessionInfo,
+  enabled: boolean,
+  text: string,
+  setText: (value: string) => void,
+  scope?: DraftScopeIdentity,
+  isInputActive?: () => boolean,
+) {
+  const path = remoteQueuePath(session);
+  const endpoint = normalizeDraftEndpoint(scope?.endpoint);
+  const capability = useDraftEndpointCapability(endpoint);
+  const storage = buildDraftStorageKey(path, scope);
+  const [conflict, setConflict] = useState<SharedDraftSnapshot | null>(null);
+  const [status, setStatus] = useState<SharedDraftStatus>(() =>
+    !enabled ? 'disabled' : capability === 'unsupported' ? 'unsupported' : 'idle',
+  );
+  const [errorKind, setErrorKind] = useState<SharedDraftErrorKind | null>(null);
+  const conflictRef = useRef<SharedDraftSnapshot | null>(null);
+  conflictRef.current = conflict;
+  const latest = useRef(text);
+  const setTextRef = useRef(setText);
+  setTextRef.current = setText;
+  const isInputActiveRef = useRef(isInputActive);
+  isInputActiveRef.current = isInputActive;
+  const engineRef = useRef<ReturnType<typeof createSharedDraftSync> | null>(null);
+
+  useEffect(() => {
+    if (!enabled) {
+      engineRef.current = null;
+      latest.current = text;
+      setConflict(null);
+      setStatus('disabled');
+      setErrorKind(null);
+      return;
+    }
+    const engine = createSharedDraftSync({
+      path,
+      storageKey: storage,
+      endpoint,
+      getText: () => latest.current,
+      setText: (next) => { latest.current = next; setTextRef.current(next); },
+      isInputActive: () => Boolean(isInputActiveRef.current?.()),
+      onConflict: setConflict,
+      onStatus: (nextStatus, nextErrorKind) => { setStatus(nextStatus); setErrorKind(nextErrorKind); },
+    });
+    engineRef.current = engine;
+    engine.start();
+    return () => {
+      engine.stop();
+      if (engineRef.current === engine) engineRef.current = null;
+    };
+  }, [enabled, endpoint, path, storage]);
+
+  const change = useCallback((value: string) => {
+    latest.current = value;
+    const engine = engineRef.current;
+    if (!enabled || !engine) {
+      const existing = readLocalJson<Sync | null>(storage, null);
+      if (existing) {
+        if (!existing.dirty) writeLocalJson(storage, { revision: existing.revision, dirty: true });
+      } else if (enabled) {
+        writeLocalJson(storage, { revision: 0, dirty: true });
+      }
+      return;
+    }
+    engine.notifyLocalChange(Boolean(conflictRef.current));
+  }, [enabled, storage]);
+
   useEffect(() => {
     if (latest.current !== text) change(text);
   }, [change, text]);
+
   const clear = useCallback(() => change(''), [change]);
   const keepLocal = useCallback(() => {
     const cur = conflictRef.current;
-    if (!cur) return;
-    remember(cur.revision, true);
-    save.current();
-  }, [remember]);
+    if (cur) engineRef.current?.resolveKeepLocal(cur.revision);
+  }, []);
   const useRemote = useCallback(() => {
     const cur = conflictRef.current;
-    if (!cur) return;
-    latest.current = cur.text;
-    setText(cur.text);
-    remember(cur.revision, false);
-    save.current();
-  }, [remember, setText]);
-  return useMemo(() => ({ conflict, clear, keepLocal, useRemote }), [conflict, clear, keepLocal, useRemote]);
+    if (cur) engineRef.current?.resolveUseRemote(cur);
+  }, []);
+
+  const effectiveStatus: SharedDraftStatus = !enabled
+    ? 'disabled'
+    : capability === 'unsupported'
+      ? 'unsupported'
+      : status;
+
+  return useMemo(
+    () => ({ conflict, status: effectiveStatus, capability, errorKind, clear, keepLocal, useRemote }),
+    [conflict, effectiveStatus, capability, errorKind, clear, keepLocal, useRemote],
+  );
 }

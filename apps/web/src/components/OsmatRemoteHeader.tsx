@@ -78,9 +78,9 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
   const lastCompEndRef = useRef<number | null>(null);
   const cancellingRenameRef = useRef<boolean>(false);
 
-  const remoteSession = primaryStage === 'local' ? agentHub?.activeSession ?? null : null;
-  const inDovet = primaryStage === 'dovet' && !remoteSession;
-  const inMagpie = primaryStage === 'magpie' && !remoteSession;
+  const inDovet = primaryStage === 'dovet' && Boolean(dovetPlugin?.config.enabled);
+  const inMagpie = primaryStage === 'magpie' && Boolean(magpiePlugin?.config.enabled);
+  const remoteSession = !inDovet && !inMagpie ? agentHub?.activeSession ?? null : null;
   const activeSession = remoteSession || inDovet || inMagpie ? null : store.activeSession;
   const sessionCheckpointCount = activeSession
     ? store.checkpoints.filter((c) => c.sessionId === activeSession.sessionId).length
@@ -315,7 +315,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
             </button>
           ) : null}
 
-          {magpiePlugin?.config.enabled || store.magpieConnected ? (
+          {magpiePlugin?.config.enabled ? (
             <button
               type="button"
               className={`mp-header-icon-btn${inMagpie ? ' active' : ''}`}
@@ -326,7 +326,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
               onClick={() => onSwitchStage(inMagpie ? 'local' : 'magpie')}
             >
               <IconMagpie size={17} />
-              {magpiePlugin?.statusline?.ok || store.magpieConnected ? (
+              {magpiePlugin.statusline?.ok && !magpiePlugin.statuslineError && !magpiePlugin.dashboardError ? (
                 <span className="mp-header-status-dot" aria-hidden="true" />
               ) : null}
             </button>
@@ -425,10 +425,26 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
             type="button"
             className="remote-mobile-attention-btn"
             onClick={() => {
-              const el = document.getElementById('osmat-approval-banner');
-              if (el) {
-                el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                el.focus();
+              const targetSid = store.pendingApproval?.sessionId;
+              const needsSwitch =
+                primaryStage !== 'local' ||
+                Boolean(remoteSession) ||
+                (Boolean(targetSid) && targetSid !== store.activeSession?.sessionId);
+              if (needsSwitch) {
+                onSwitchStage('local', { clearRemote: true });
+                if (targetSid) store.selectSession(targetSid);
+              }
+              const focusBanner = () => {
+                const el = document.getElementById('osmat-approval-banner');
+                if (el) {
+                  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                  el.focus();
+                }
+              };
+              if (needsSwitch) {
+                window.requestAnimationFrame(() => window.requestAnimationFrame(focusBanner));
+              } else {
+                focusBanner();
               }
             }}
           >

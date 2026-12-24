@@ -10,14 +10,22 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
-  rmdirSync,
+  realpathSync,
   statSync,
   symlinkSync,
   unlinkSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import type { WorktreeSlotRecord, WorktreeSlotStatus } from '@osmat/protocol';
-import { normalizeCollabRelPath } from '@osmat/harness';
+import { dirname, isAbsolute, join } from 'node:path';
+import type {
+  FileChangeLedgerEntry,
+  WorkspaceDecisionRecord,
+  WorktreeConflictIntent,
+  WorktreeSlotRecord,
+  WorktreeSlotStatus,
+} from '@osmat/protocol';
+import { matchesCollabGlob, normalizeCollabRelPath } from '@osmat/harness';
+import type { SqliteDatabaseLike } from './product-sqlite-schema.js';
+import { createProtectedDataDirContext, resolveJailedWorkspacePath } from './workspace-jail.js';
 
 const DEFAULT_INCLUDE_FILES = ['.env', '.env.local'];
 const MAX_INCLUDE_FILE_BYTES = 2 * 1024 * 1024;
@@ -59,28 +67,25 @@ export function sha256FileSafe(filePath: string): string | null {
 }
 
 export function safeUnlinkJunctionOrSymlink(targetPath: string): void {
-  try {
-    if (!existsSync(targetPath)) return;
-    const lst = lstatSync(targetPath);
-    if (!lst.isSymbolicLink()) return;
-    try {
-      unlinkSync(targetPath);
-    } catch {
-      rmdirSync(targetPath);
-    }
-  } catch { /* ignore */ }
+  const lst = lstatSync(targetPath, { throwIfNoEntry: false });
+  if (!lst?.isSymbolicLink()) return;
+  unlinkSync(targetPath);
 }
 
-export function parsePorcelainPaths(raw: string): string[] {
+export function parsePorcelainPaths(raw: string, opts?: { unstagedOnly?: boolean }): string[] {
   const out = new Set<string>();
-  for (const line of raw.split(/\r?\n/)) {
-    if (line.length < 4) continue;
-    let filePart = line.slice(3).trim();
-    const arrow = filePart.indexOf(' -> ');
-    if (arrow !== -1) filePart = filePart.slice(arrow + 4).trim();
-    if (filePart.startsWith('"') && filePart.endsWith('"')) filePart = filePart.slice(1, -1);
-    const norm = normalizeCollabRelPath(filePart);
-    if (norm) out.add(norm);
+  const tokens = raw.split('\0');
+  for (let i = 0; i < tokens.length; i += 1) {
+    const entry = tokens[i]!;
+    if (entry.length < 4) continue;
+    const x = entry[0];
+    const y = entry[1];
+    const isRenameOrCopy = x === 'R' || x === 'C' || y === 'R' || y === 'C';
+    const orig = isRenameOrCopy ? tokens[i + 1] : undefined;
+    if (orig !== undefined) i += 1;
+    if (opts?.unstagedOnly && y === ' ') continue;
+    out.add(entry.slice(3));
+    if (orig && (!opts?.unstagedOnly || y === 'R' || y === 'C')) out.add(orig);
   }
   return Array.from(out);
 }
@@ -109,33 +114,39 @@ export function sanitizeBranchSlug(raw: string): string {
 }
 
 export function copyWorktreeIncludes(mainRepoPath: string, worktreePath: string): string[] {
-  const includeFile = join(mainRepoPath, '.worktreeinclude');
+  let realMainRepo: string;
+  let realWorktree: string;
+  try {
+    realMainRepo = realpathSync.native(mainRepoPath);
+    realWorktree = realpathSync.native(worktreePath);
+  } catch {
+    return [];
+  }
+  const dataDirCtx = createProtectedDataDirContext();
   let candidates: string[] = [...DEFAULT_INCLUDE_FILES];
-  if (existsSync(includeFile)) {
-    try {
+  try {
+    const { absPath: includeFile } = resolveJailedWorkspacePath(realMainRepo, '.worktreeinclude', dataDirCtx);
+    const includeLst = lstatSync(includeFile, { throwIfNoEntry: false });
+    if (includeLst?.isFile() && includeLst.size <= MAX_INCLUDE_FILE_BYTES) {
       const raw = readFileSync(includeFile, 'utf8');
       const custom = raw
         .split(/\r?\n/)
         .map((l) => l.trim())
         .filter((l) => l.length > 0 && !l.startsWith('#'));
       if (custom.length > 0) candidates = custom;
-    } catch { /* fallback */ }
-  }
+    }
+  } catch { /* fallback */ }
+
   const copied: string[] = [];
   for (const relRaw of candidates) {
     const cleanRel = normalizeCollabRelPath(relRaw);
-    if (!cleanRel || cleanRel.includes('..') || cleanRel.startsWith('.git/') || cleanRel === '.git' || isAbsolute(cleanRel)) {
-      continue;
-    }
-    const src = resolve(mainRepoPath, cleanRel);
-    const relCheck = relative(mainRepoPath, src);
-    if (!relCheck || relCheck.startsWith('..') || isAbsolute(relCheck)) continue;
-    if (!existsSync(src)) continue;
+    if (!cleanRel || cleanRel.includes('..') || isAbsolute(cleanRel)) continue;
     try {
-      const lst = lstatSync(src);
-      if (lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_INCLUDE_FILE_BYTES) continue;
-      const dst = resolve(worktreePath, cleanRel);
-      if (existsSync(dst)) continue;
+      const { absPath: src } = resolveJailedWorkspacePath(realMainRepo, cleanRel, dataDirCtx);
+      const lst = lstatSync(src, { throwIfNoEntry: false });
+      if (!lst || lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_INCLUDE_FILE_BYTES) continue;
+      const { absPath: dst } = resolveJailedWorkspacePath(realWorktree, cleanRel, dataDirCtx);
+      if (lstatSync(dst, { throwIfNoEntry: false })) continue;
       mkdirSync(dirname(dst), { recursive: true });
       copyFileSync(src, dst);
       copied.push(cleanRel);
@@ -187,12 +198,58 @@ export const SLOTS_DDL_SQL = `
     additions INTEGER NOT NULL DEFAULT 0,
     deletions INTEGER NOT NULL DEFAULT 0,
     conflict_files_json TEXT NOT NULL DEFAULT '[]',
+    conflict_intents_json TEXT NOT NULL DEFAULT '[]',
     last_error TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_worktree_slots_repo ON worktree_slots(repo_key, status, created_at DESC);
 `;
+
+export function ensureSlotsSchema(db: SqliteDatabaseLike): void {
+  db.exec(SLOTS_DDL_SQL);
+  const cols = db.prepare('PRAGMA table_info(worktree_slots)').all();
+  if (!cols.some((col) => String(col.name ?? '') === 'conflict_intents_json')) {
+    db.exec("ALTER TABLE worktree_slots ADD COLUMN conflict_intents_json TEXT NOT NULL DEFAULT '[]'");
+  }
+}
+
+export interface ConflictIntentSource {
+  listRecentChanges(repoKey: string, relPath?: string, limit?: number): FileChangeLedgerEntry[];
+  listDecisions(repoKey: string, limit?: number): WorkspaceDecisionRecord[];
+}
+
+export function collectConflictIntents(
+  conflictFiles: readonly string[],
+  slot: Pick<WorktreeSlotRecord, 'repoKey' | 'agentId' | 'taskTitle' | 'intentSummary'>,
+  source: ConflictIntentSource,
+): WorktreeConflictIntent[] {
+  const decisions = source.listDecisions(slot.repoKey, 24);
+  const caseInsensitive = process.platform === 'win32';
+  const currentSummary = `[${slot.agentId || 'osmat'}: ${slot.taskTitle}] ${slot.intentSummary}`.trim();
+
+  return conflictFiles.map((relPath) => {
+    const summaries: string[] = [];
+    const seen = new Set<string>();
+    const addSummary = (raw: string) => {
+      const clean = raw.trim();
+      if (!clean || seen.has(clean)) return;
+      seen.add(clean);
+      summaries.push(clean);
+    };
+
+    for (const dec of decisions) {
+      if (dec.scopeGlobs.some((glob) => matchesCollabGlob(relPath, glob, caseInsensitive))) {
+        addSummary(dec.summary);
+      }
+    }
+    for (const entry of source.listRecentChanges(slot.repoKey, relPath, 3)) {
+      addSummary(`[${entry.authorLabel}: ${entry.taskTitle}] ${entry.intentSummary}`);
+    }
+    addSummary(currentSummary);
+    return { relPath, summaries };
+  });
+}
 
 function parseStrArray(raw: unknown): string[] {
   if (typeof raw !== 'string' || !raw.trim()) return [];
@@ -204,8 +261,30 @@ function parseStrArray(raw: unknown): string[] {
   }
 }
 
+function parseConflictIntents(raw: unknown): WorktreeConflictIntent[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: WorktreeConflictIntent[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const obj = item as { relPath?: unknown; summaries?: unknown };
+      const relPath = typeof obj.relPath === 'string' ? obj.relPath.trim() : '';
+      const summaries = Array.isArray(obj.summaries)
+        ? obj.summaries.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        : [];
+      if (relPath && summaries.length > 0) out.push({ relPath, summaries });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export function rowToSlot(row: Record<string, unknown>): WorktreeSlotRecord {
   const conflictFiles = parseStrArray(row.conflict_files_json);
+  const conflictIntents = parseConflictIntents(row.conflict_intents_json);
   return {
     slotId: String(row.slot_id),
     repoKey: String(row.repo_key),
@@ -226,6 +305,7 @@ export function rowToSlot(row: Record<string, unknown>): WorktreeSlotRecord {
     additions: Number(row.additions ?? 0),
     deletions: Number(row.deletions ?? 0),
     ...(conflictFiles.length > 0 ? { conflictFiles } : {}),
+    ...(conflictIntents.length > 0 ? { conflictIntents } : {}),
     ...(typeof row.last_error === 'string' && row.last_error ? { lastError: row.last_error } : {}),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),

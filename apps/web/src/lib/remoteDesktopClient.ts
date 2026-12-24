@@ -11,8 +11,41 @@ import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiCl
 export interface FetchDeviceTelemetryResult {
   ok: boolean;
   snapshot: DeviceSystemSnapshot | null;
+  receivedAtMs?: number;
   unsupported?: boolean;
+  aborted?: boolean;
+  timedOut?: boolean;
   error?: string;
+}
+
+const TELEMETRY_TIMEOUT_MS = 10_000;
+export const DEFAULT_TELEMETRY_STALE_AFTER_MS = 30_000;
+
+export interface TelemetryFreshness {
+  sampledAtMs: number | null;
+  ageMs: number | null;
+  staleAfterMs: number;
+  isStale: boolean;
+  cached: boolean;
+}
+
+function composeTelemetrySignal(signal?: AbortSignal): { deadline: AbortSignal; reqSignal: AbortSignal } {
+  const deadline = AbortSignal.timeout(TELEMETRY_TIMEOUT_MS);
+  return { deadline, reqSignal: signal ? AbortSignal.any([signal, deadline]) : deadline };
+}
+
+function classifyTelemetryCatch(
+  err: unknown,
+  fallbackError: string,
+  signal?: AbortSignal,
+  deadline?: AbortSignal,
+): FetchDeviceTelemetryResult {
+  if (signal?.aborted) return { ok: false, snapshot: null, aborted: true };
+  if (deadline?.aborted || (err instanceof Error && err.name === 'TimeoutError')) {
+    return { ok: false, snapshot: null, timedOut: true, error: '读取设备状态超时（10s），请检查工作站连接后重试' };
+  }
+  if (err instanceof Error && err.name === 'AbortError') return { ok: false, snapshot: null, aborted: true };
+  return { ok: false, snapshot: null, error: err instanceof Error ? err.message : fallbackError };
 }
 
 export interface RunnerDesktopScreenInfo {
@@ -68,6 +101,7 @@ export interface RunnerDesktopRpcResult<T> {
   unsupported?: boolean;
   offline?: boolean;
   status?: number;
+  errorCode?: string;
   error?: string;
 }
 
@@ -123,6 +157,7 @@ async function callRunnerDesktopRpc<T extends Record<string, unknown>>(
       unsupported,
       offline,
       status: res.status,
+      ...(errCode ? { errorCode: errCode } : {}),
       error: desktopErrors[errCode] || fallbackMessage,
     };
   } catch (err) {
@@ -185,8 +220,9 @@ export async function fetchRunnerDesktopWindows(
 export async function focusRunnerDesktopWindow(
   runnerId: string,
   hwnd: number,
+  signal?: AbortSignal,
 ): Promise<RunnerDesktopRpcResult<{ focused: boolean }>> {
-  const res = await callRunnerDesktopRpc<Record<string, unknown>>(runnerId, { action: 'focus_window', hwnd });
+  const res = await callRunnerDesktopRpc<Record<string, unknown>>(runnerId, { action: 'focus_window', hwnd }, signal);
   if (!res.ok) return { ...res, data: undefined };
   if (res.data?.focused !== true) return { ok: false, error: '工作站未确认窗口焦点' };
   return { ok: true, status: res.status, data: { focused: true } };
@@ -234,11 +270,16 @@ export async function captureRunnerDesktopFrame(
 export async function sendRunnerDesktopInput(
   runnerId: string,
   input: RunnerDesktopInputPayload,
+  signal?: AbortSignal,
 ): Promise<RunnerDesktopRpcResult<{ applied: boolean }>> {
-  const res = await callRunnerDesktopRpc<Record<string, unknown>>(runnerId, {
-    action: 'input',
-    ...input,
-  });
+  const res = await callRunnerDesktopRpc<Record<string, unknown>>(
+    runnerId,
+    {
+      action: 'input',
+      ...input,
+    },
+    signal,
+  );
   if (!res.ok) return { ...res, data: undefined };
   if ((res.data?.dispatched ?? res.data?.applied) !== true) {
     return { ok: false, status: res.status, error: '工作站未确认输入，请核对电脑上的内容' };
@@ -275,43 +316,137 @@ export async function writeRunnerDesktopClipboard(
   return { ok: true, status: res.status, data: { written: Boolean(res.data?.written ?? true) } };
 }
 
-export async function fetchLocalDesktopSystemStatus(force = false): Promise<FetchDeviceTelemetryResult> {
+const optNonNeg = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+const optPct = (v: unknown): number | null => {
+  const n = optNonNeg(v);
+  return n === null ? null : Math.min(100, n);
+};
+
+export function sanitizeDeviceSystemSnapshot(
+  raw: unknown,
+  defaultSource: DeviceSystemSnapshot['source'] = 'agenthub-runner',
+): DeviceSystemSnapshot | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const candidate = raw as Partial<DeviceSystemSnapshot>;
+  if (candidate.ok === false || !candidate.cpu || typeof candidate.cpu !== 'object') return null;
+  const mem = candidate.memory ?? ({} as Partial<DeviceSystemSnapshot['memory']>);
+  const disk = candidate.disk ?? ({} as Partial<DeviceSystemSnapshot['disk']>);
+  const memTotal = optNonNeg(mem.totalBytes);
+  const hasMem = memTotal !== null && memTotal > 0;
+  const diskTotal = optNonNeg(disk.totalBytes);
+  const hasDisk = diskTotal !== null && diskTotal > 0;
+  const rawSampledAt = typeof candidate.sampledAt === 'string' ? candidate.sampledAt.trim() : '';
+  const sampledAt = rawSampledAt && Number.isFinite(Date.parse(rawSampledAt)) ? rawSampledAt : '';
+  const staleAfterMs = optNonNeg(candidate.staleAfterMs);
+  const source: DeviceSystemSnapshot['source'] =
+    candidate.source === 'osmat-win-driver' || candidate.source === 'osmat-node' || candidate.source === 'agenthub-runner'
+      ? candidate.source
+      : defaultSource;
+  return {
+    ...candidate,
+    ok: true,
+    source,
+    hostname: typeof candidate.hostname === 'string' ? candidate.hostname : '',
+    osName: typeof candidate.osName === 'string' ? candidate.osName : '',
+    osVersion: typeof candidate.osVersion === 'string' ? candidate.osVersion : '',
+    arch: typeof candidate.arch === 'string' ? candidate.arch : '',
+    activityState: candidate.activityState === 'active' || candidate.activityState === 'idle' ? candidate.activityState : 'unknown',
+    idleSeconds: optNonNeg(candidate.idleSeconds),
+    power: candidate.power ?? { source: 'unknown', batteryPct: null, charging: null },
+    cpu: {
+      model: typeof candidate.cpu.model === 'string' ? candidate.cpu.model : '',
+      logicalCores: typeof candidate.cpu.logicalCores === 'number' && candidate.cpu.logicalCores >= 1 ? Math.round(candidate.cpu.logicalCores) : 1,
+      ...(typeof candidate.cpu.physicalCores === 'number' && candidate.cpu.physicalCores >= 1 ? { physicalCores: Math.round(candidate.cpu.physicalCores) } : {}),
+      usagePct: optPct(candidate.cpu.usagePct),
+    },
+    memory: {
+      totalBytes: hasMem ? memTotal : null,
+      availableBytes: hasMem ? optNonNeg(mem.availableBytes) : null,
+      usedBytes: hasMem ? optNonNeg(mem.usedBytes) : null,
+      usedPct: hasMem ? optPct(mem.usedPct) : null,
+    },
+    disk: {
+      mount: typeof disk.mount === 'string' ? disk.mount : '',
+      totalBytes: hasDisk ? diskTotal : null,
+      freeBytes: hasDisk ? optNonNeg(disk.freeBytes) : null,
+      usedBytes: hasDisk ? optNonNeg(disk.usedBytes) : null,
+      usedPct: hasDisk ? optPct(disk.usedPct) : null,
+    },
+    version: candidate.version ?? { component: defaultSource === 'agenthub-runner' ? 'agenthub-runner' : 'osmat-server', currentVersion: '' },
+    sampledAt,
+    ...(typeof candidate.cached === 'boolean' ? { cached: candidate.cached } : {}),
+    ...(staleAfterMs !== null && staleAfterMs > 0 ? { staleAfterMs } : {}),
+  };
+}
+
+export function getTelemetryFreshness(
+  snapshot: Pick<DeviceSystemSnapshot, 'sampledAt' | 'cached' | 'staleAfterMs'>,
+  nowMs = Date.now(),
+  receivedAtMs?: number | null,
+): TelemetryFreshness {
+  const staleAfterMs =
+    typeof snapshot.staleAfterMs === 'number' && Number.isFinite(snapshot.staleAfterMs) && snapshot.staleAfterMs > 0
+      ? snapshot.staleAfterMs
+      : DEFAULT_TELEMETRY_STALE_AFTER_MS;
+  const parsed = snapshot.sampledAt ? Date.parse(snapshot.sampledAt) : Number.NaN;
+  const sampledAtMs = Number.isFinite(parsed) ? parsed : null;
+  const hasReceipt = typeof receivedAtMs === 'number' && Number.isFinite(receivedAtMs);
+  const ageMs = hasReceipt ? Math.max(0, nowMs - receivedAtMs) : null;
+  return {
+    sampledAtMs,
+    ageMs,
+    staleAfterMs,
+    isStale: ageMs === null || ageMs >= staleAfterMs,
+    cached: Boolean(snapshot.cached),
+  };
+}
+
+export function formatSampledAtLabel(sampledAt: string): string {
+  const ms = sampledAt ? Date.parse(sampledAt) : Number.NaN;
+  if (!Number.isFinite(ms)) return '--';
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+export async function fetchLocalDesktopSystemStatus(
+  force = false,
+  signal?: AbortSignal,
+): Promise<FetchDeviceTelemetryResult> {
+  const { deadline, reqSignal } = composeTelemetrySignal(signal);
   try {
     const url = resolveHubApiUrl(`/v1/desktop/system-status${force ? '?force=1' : ''}`);
-    const res = await fetch(url, withAndroidLoopbackAuth(url));
-    const data = (await res.json().catch(() => null)) as DeviceSystemSnapshot | { ok?: boolean; error?: string; message?: string } | null;
-    if (res.ok && data && 'cpu' in data && data.ok) {
-      return { ok: true, snapshot: data };
+    const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: reqSignal }));
+    const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (res.ok && data) {
+      const snapshot = sanitizeDeviceSystemSnapshot(data, 'osmat-node');
+      if (snapshot) return { ok: true, snapshot, receivedAtMs: Date.now() };
     }
     return {
       ok: false,
       snapshot: null,
       unsupported: res.status === 501 || res.status === 404,
-      error: (data && 'message' in data && data.message) || `无法读取本机状态 (HTTP ${res.status})`,
+      error: (data && typeof data.message === 'string' && data.message) || `无法读取本机状态 (HTTP ${res.status})`,
     };
   } catch (err) {
-    return {
-      ok: false,
-      snapshot: null,
-      error: err instanceof Error ? err.message : '无法连接本机状态服务',
-    };
+    return classifyTelemetryCatch(err, '无法连接本机状态服务', signal, deadline);
   }
 }
 
 export async function fetchRemoteRunnerSystemStatus(
   runnerId: string,
   force = false,
+  signal?: AbortSignal,
 ): Promise<FetchDeviceTelemetryResult> {
+  const { deadline, reqSignal } = composeTelemetrySignal(signal);
   try {
     const path = `/v3/remote/runners/${encodeURIComponent(runnerId)}/system${force ? '?force=1' : ''}`;
     const url = resolveHubApiUrl(path);
-    const res = await fetch(url, withAndroidLoopbackAuth(url));
+    const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: reqSignal }));
     const raw = (await res.json().catch(() => null)) as Record<string, unknown> | null;
     if (res.ok && raw) {
-      const candidate = (raw.system ?? raw) as DeviceSystemSnapshot;
-      if (candidate && typeof candidate === 'object' && 'cpu' in candidate && candidate.cpu) {
-        return { ok: true, snapshot: { ...candidate, ok: true } };
-      }
+      const snapshot = sanitizeDeviceSystemSnapshot(raw.system ?? raw, 'agenthub-runner');
+      if (snapshot) return { ok: true, snapshot, receivedAtMs: Date.now() };
     }
     const errCode = typeof raw?.error === 'string' ? raw.error : '';
     const unsupported =
@@ -329,21 +464,19 @@ export async function fetchRemoteRunnerSystemStatus(
         : (typeof raw?.message === 'string' ? raw.message : errCode || `查询失败 (HTTP ${res.status})`),
     };
   } catch (err) {
-    return {
-      ok: false,
-      snapshot: null,
-      error: err instanceof Error ? err.message : '网络异常，无法读取设备状态',
-    };
+    return classifyTelemetryCatch(err, '网络异常，无法读取设备状态', signal, deadline);
   }
 }
 
-export function formatStorageBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+export function formatStorageBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return '--';
+  if (bytes === 0) return '0 B';
   const tb = 1024 ** 4;
   const gb = 1024 ** 3;
   const mb = 1024 ** 2;
   if (bytes >= tb) return `${(bytes / tb).toFixed(1)} TB`;
   if (bytes >= gb) return `${(bytes / gb).toFixed(1)} GB`;
   if (bytes >= mb) return `${Math.round(bytes / mb)} MB`;
-  return `${Math.round(bytes / 1024)} KB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${Math.round(bytes)} B`;
 }

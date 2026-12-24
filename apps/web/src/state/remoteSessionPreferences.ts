@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from 'react';
 import {
   parseSharedComposer, requestRemoteV3Json, type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
@@ -6,65 +7,350 @@ import { composerKey } from './composerPreferences';
 import { readLocalJson, writeLocalJson } from './productAndroidBridge';
 
 type Patch = Partial<RemoteComposerChoice>;
+type PatchField = keyof Patch;
 type Session = Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId' | 'composer'>;
 type Saved = Patch & { revision?: number };
-const pendingKey = composerKey('pending');
+type FieldTokens = Partial<Record<PatchField, number>>;
+
+interface PendingEntry {
+  patch: Patch;
+  tokens: FieldTokens;
+}
+
+interface PendingStore {
+  seq: number;
+  entries: Record<string, PendingEntry>;
+}
+
+export interface RemotePreferenceScope {
+  endpoint?: string;
+  account?: string;
+  gatewayEndpoint?: string;
+  accountId?: string;
+  explicitAccount?: boolean;
+}
+
+export type ComposerSyncStatus = 'unknown' | 'supported' | 'unsupported';
+
+const PATCH_FIELDS: readonly PatchField[] = ['model', 'custom', 'effort', 'permissionMode'];
+const BUSINESS_NOT_FOUND_RE = /(?:^|_)(?:session|device|runner)_not_found$/i;
+const UNSUPPORTED_CODE_RE = /^(?:HTTP_(?:404|405|501)|not_found|route_not_found|method_not_allowed|not_implemented|unsupported|unsupported_endpoint|capability_unsupported)$/i;
+
+let activeScopeKey = 'default';
+let activeExplicitAccount = false;
+const scopeListeners = new Set<() => void>();
 const inFlight = new Set<string>();
-const readPending = () => readLocalJson<Record<string, Patch>>(pendingKey, {}) ?? {};
-const keyOf = (session: Session) => composerKey('session', session.runnerId, session.hubSessionId);
+const capabilityByScope = new Map<string, ComposerSyncStatus>();
+const capabilityListeners = new Set<() => void>();
 
-export function sessionChoice(session: Session): Saved {
-  const key = keyOf(session);
-  const local = readLocalJson<Saved>(key, {});
+function notifyCapabilityListeners() {
+  for (const listener of capabilityListeners) listener();
+}
+
+function setRemoteComposerCapability(scopeKey: string, status: ComposerSyncStatus) {
+  if (capabilityByScope.get(scopeKey) === status) return;
+  capabilityByScope.set(scopeKey, status);
+  notifyCapabilityListeners();
+}
+
+function resolveExplicitAccount(scope?: RemotePreferenceScope | string): boolean {
+  if (!scope) return false;
+  if (typeof scope === 'string') {
+    const trimmed = scope.trim();
+    if (!trimmed || trimmed === 'default') return false;
+    const sep = trimmed.lastIndexOf('::');
+    const account = (sep >= 0 ? trimmed.slice(sep + 2) : trimmed).trim().toLowerCase();
+    return Boolean(account && account !== 'anonymous' && account !== 'local');
+  }
+  if (typeof scope.explicitAccount === 'boolean') return scope.explicitAccount;
+  const account = (scope.account ?? scope.accountId ?? '').trim().toLowerCase();
+  return Boolean(account && account !== 'anonymous' && account !== 'local');
+}
+
+function notifyScopeListeners() {
+  for (const listener of scopeListeners) listener();
+}
+
+export function normalizePreferenceScopeKey(scope?: RemotePreferenceScope | string): string {
+  if (typeof scope === 'string') return scope.trim() || 'default';
+  if (!scope) return activeScopeKey;
+  const endpoint = (scope.endpoint ?? scope.gatewayEndpoint ?? '').trim().replace(/\/+$/, '').toLowerCase();
+  const account = (scope.account ?? scope.accountId ?? '').trim();
+  if (!endpoint && !account) return 'default';
+  return `${endpoint}::${account}`;
+}
+
+export function getRemotePreferenceScope(): string {
+  return activeScopeKey;
+}
+
+export function hasExplicitRemotePreferenceAccount(): boolean {
+  return activeExplicitAccount;
+}
+
+export function setRemotePreferenceScope(scope?: RemotePreferenceScope | string): string {
+  const nextScopeKey = normalizePreferenceScopeKey(scope);
+  const nextExplicit = scope === undefined ? activeExplicitAccount : resolveExplicitAccount(scope);
+  const scopeKeyChanged = nextScopeKey !== activeScopeKey;
+  const explicitChanged = nextExplicit !== activeExplicitAccount;
+  activeScopeKey = nextScopeKey;
+  activeExplicitAccount = nextExplicit;
+  if (scopeKeyChanged || explicitChanged) notifyScopeListeners();
+  if (scopeKeyChanged) notifyCapabilityListeners();
+  return activeScopeKey;
+}
+
+export function subscribeRemotePreferenceScope(listener: () => void): () => void {
+  scopeListeners.add(listener);
+  return () => { scopeListeners.delete(listener); };
+}
+
+const getRemotePreferenceScopeSnapshot = () => `${activeScopeKey}\0${activeExplicitAccount ? '1' : '0'}`;
+
+export function useRemotePreferenceScope(): string {
+  useSyncExternalStore(
+    subscribeRemotePreferenceScope,
+    getRemotePreferenceScopeSnapshot,
+    getRemotePreferenceScopeSnapshot,
+  );
+  return activeScopeKey;
+}
+
+export function getRemoteComposerSyncStatus(scope?: RemotePreferenceScope | string): ComposerSyncStatus {
+  const scopeKey = scope === undefined ? activeScopeKey : normalizePreferenceScopeKey(scope);
+  return capabilityByScope.get(scopeKey) ?? 'unknown';
+}
+
+export function subscribeRemoteComposerSyncStatus(listener: () => void): () => void {
+  capabilityListeners.add(listener);
+  return () => { capabilityListeners.delete(listener); };
+}
+
+export function useRemoteComposerSyncStatus(scope?: RemotePreferenceScope | string): ComposerSyncStatus {
+  const scopeKey = scope === undefined ? undefined : normalizePreferenceScopeKey(scope);
+  const getSnapshot = () => getRemoteComposerSyncStatus(scopeKey);
+  return useSyncExternalStore(subscribeRemoteComposerSyncStatus, getSnapshot, getSnapshot);
+}
+
+export function resetRemotePreferenceStateForTest() {
+  const scopeChanged = activeScopeKey !== 'default' || activeExplicitAccount !== false;
+  const capabilityChanged = activeScopeKey !== 'default' || capabilityByScope.size > 0;
+  activeScopeKey = 'default';
+  activeExplicitAccount = false;
+  inFlight.clear();
+  capabilityByScope.clear();
+  if (scopeChanged) notifyScopeListeners();
+  if (capabilityChanged) notifyCapabilityListeners();
+}
+
+const pendingStorageKey = (scopeKey: string) => composerKey('pending', scopeKey);
+const sessionStorageKey = (scopeKey: string, runnerId: string, hubSessionId: string) =>
+  composerKey('session', scopeKey, runnerId, hubSessionId);
+const pendingEntryId = (runnerId: string, hubSessionId: string) => `${runnerId}::${hubSessionId}`;
+
+function sanitizePatch(raw: unknown): Patch {
+  if (!raw || typeof raw !== 'object') return {};
+  const src = raw as Record<string, unknown>;
+  const out: Patch = {};
+  if (typeof src.model === 'string') out.model = src.model;
+  if (typeof src.custom === 'boolean') out.custom = src.custom;
+  if (typeof src.effort === 'string') out.effort = src.effort;
+  if (src.permissionMode === 'auto' || src.permissionMode === 'bypassPermissions') {
+    out.permissionMode = src.permissionMode;
+  }
+  return out;
+}
+
+function readPendingStore(scopeKey: string): PendingStore {
+  const raw = readLocalJson<unknown>(pendingStorageKey(scopeKey), null);
+  if (!raw || typeof raw !== 'object') return { seq: 0, entries: {} };
+  const record = raw as { seq?: unknown; entries?: unknown };
+  if (typeof record.seq !== 'number' || !record.entries || typeof record.entries !== 'object') {
+    return { seq: 0, entries: {} };
+  }
+  const entries: Record<string, PendingEntry> = {};
+  let maxSeq = Number.isSafeInteger(record.seq) && record.seq >= 0 ? record.seq : 0;
+  for (const [id, value] of Object.entries(record.entries as Record<string, unknown>)) {
+    if (!value || typeof value !== 'object') continue;
+    const item = value as { patch?: unknown; tokens?: Record<string, unknown> };
+    const patch = sanitizePatch(item.patch);
+    if (!Object.keys(patch).length) continue;
+    const tokens: FieldTokens = {};
+    for (const field of PATCH_FIELDS) {
+      if (patch[field] === undefined) continue;
+      const tok = item.tokens?.[field];
+      if (typeof tok === 'number' && Number.isSafeInteger(tok) && tok > 0) {
+        tokens[field] = tok;
+        if (tok > maxSeq) maxSeq = tok;
+      } else {
+        maxSeq += 1;
+        tokens[field] = maxSeq;
+      }
+    }
+    entries[id] = { patch, tokens };
+  }
+  return { seq: maxSeq, entries };
+}
+
+function writePendingStore(scopeKey: string, store: PendingStore) {
+  writeLocalJson(pendingStorageKey(scopeKey), store);
+}
+
+export function isUnsupportedComposerGatewayError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { status?: unknown; code?: unknown; message?: unknown };
+  const status = typeof err.status === 'number' ? err.status : undefined;
+  const code = (typeof err.code === 'string' && err.code.trim())
+    || (typeof err.message === 'string' ? err.message.trim() : '');
+  // Business 404s (e.g. a single unbound session/device) must NEVER blacklist the whole gateway.
+  if (BUSINESS_NOT_FOUND_RE.test(code)) return false;
+  if (status === 405 || status === 501) return true;
+  if (status === 404) return true;
+  return UNSUPPORTED_CODE_RE.test(code);
+}
+
+export function getPendingPreferenceCount(scope?: RemotePreferenceScope | string): number {
+  const scopeKey = scope === undefined ? activeScopeKey : normalizePreferenceScopeKey(scope);
+  return Object.keys(readPendingStore(scopeKey).entries).length;
+}
+
+export function sessionChoice(session: Session, scope?: RemotePreferenceScope | string): Saved {
+  const scopeKey = scope === undefined ? activeScopeKey : normalizePreferenceScopeKey(scope);
+  const local = readLocalJson<Saved>(sessionStorageKey(scopeKey, session.runnerId, session.hubSessionId), {}) ?? {};
+  const pendingPatch = readPendingStore(scopeKey).entries[pendingEntryId(session.runnerId, session.hubSessionId)]?.patch;
   const shared = session.composer;
-  if (!shared || (local?.revision ?? 0) > shared.revision) return local;
-  return { ...local, ...shared, ...readPending()[key] };
+  if (!shared || shared.revision < (local.revision ?? 0)) {
+    return pendingPatch ? { ...local, ...pendingPatch } : local;
+  }
+  return { ...local, ...shared, ...pendingPatch };
 }
 
-export function rememberRemoteSession(runnerId: string, hubSessionId: string, choice: RemoteComposerChoice, patch: Patch = choice) {
-  const key = keyOf({ runnerId, hubSessionId });
-  writeLocalJson(key, { ...choice, revision: readLocalJson<Saved>(key, {})?.revision });
-  const pending = readPending();
-  pending[key] = { ...pending[key], ...patch };
-  writeLocalJson(pendingKey, pending);
+export interface RememberRemoteSessionOptions {
+  scope?: RemotePreferenceScope | string;
+  composer?: SharedComposer | null;
+  observeCapability?: boolean;
 }
 
-export async function syncSessionChoice(session: Session, onFailure?: () => void) {
-  const key = keyOf(session);
-  if (session.composer === undefined || inFlight.has(key)) return;
-  const patch = readPending()[key];
-  if (!patch) return;
-  inFlight.add(key);
+export function rememberRemoteSession(
+  runnerId: string,
+  hubSessionId: string,
+  choice: RemoteComposerChoice,
+  patch: Patch = choice,
+  options?: RememberRemoteSessionOptions,
+) {
+  const scopeKey = options?.scope === undefined ? activeScopeKey : normalizePreferenceScopeKey(options.scope);
+  const key = sessionStorageKey(scopeKey, runnerId, hubSessionId);
+  const existing = readLocalJson<Saved>(key, {}) ?? {};
+  writeLocalJson(key, { ...choice, revision: existing.revision });
+
+  if (options?.observeCapability) {
+    setRemoteComposerCapability(scopeKey, options.composer === undefined ? 'unsupported' : 'supported');
+  }
+  if (capabilityByScope.get(scopeKey) === 'unsupported') return;
+
+  const cleanPatch = sanitizePatch(patch);
+  if (!Object.keys(cleanPatch).length) return;
+  const store = readPendingStore(scopeKey);
+  const entryId = pendingEntryId(runnerId, hubSessionId);
+  const entry: PendingEntry = store.entries[entryId] ?? { patch: {}, tokens: {} };
+  for (const field of PATCH_FIELDS) {
+    const val = cleanPatch[field];
+    if (val === undefined) continue;
+    store.seq += 1;
+    (entry.patch as Record<string, unknown>)[field] = val;
+    entry.tokens[field] = store.seq;
+  }
+  store.entries[entryId] = entry;
+  writePendingStore(scopeKey, store);
+}
+
+export async function syncSessionChoice(
+  session: Session,
+  onFailure?: () => void,
+  scope?: RemotePreferenceScope | string,
+) {
+  const scopeKey = scope === undefined ? activeScopeKey : normalizePreferenceScopeKey(scope);
+  const entryId = pendingEntryId(session.runnerId, session.hubSessionId);
+  const lockKey = `${scopeKey}::${entryId}`;
+  if (session.composer === undefined) {
+    setRemoteComposerCapability(scopeKey, 'unsupported');
+    return;
+  }
+  setRemoteComposerCapability(scopeKey, 'supported');
+  if (inFlight.has(lockKey)) return;
+  const initialEntry = readPendingStore(scopeKey).entries[entryId];
+  if (!initialEntry || !Object.keys(initialEntry.patch).length) return;
+  const sentPatch: Patch = { ...initialEntry.patch };
+  const sentTokens: FieldTokens = { ...initialEntry.tokens };
+  inFlight.add(lockKey);
   try {
     const path = `/sessions/${encodeURIComponent(session.runnerId)}/${encodeURIComponent(session.hubSessionId)}/composer`;
-    const result = await requestRemoteV3Json<{ composer: SharedComposer }>(path, patch, undefined, undefined, AbortSignal.timeout(12_000));
+    const result = await requestRemoteV3Json<{ composer: SharedComposer }>(
+      path, sentPatch, undefined, undefined, AbortSignal.timeout(12_000),
+    );
     const shared = parseSharedComposer(result.composer);
     if (!shared) throw new Error('invalid_composer');
-    const pending = readPending();
-    const remaining = pending[key] ?? {};
-    if (patch.model === remaining.model && patch.custom === remaining.custom) {
-      delete remaining.model;
-      delete remaining.custom;
+    const store = readPendingStore(scopeKey);
+    const currentEntry = store.entries[entryId];
+    if (currentEntry) {
+      const modelMatched = sentTokens.model !== undefined
+        && currentEntry.tokens.model === sentTokens.model
+        && (sentTokens.custom === undefined || currentEntry.tokens.custom === sentTokens.custom);
+      if (modelMatched) {
+        delete currentEntry.patch.model;
+        delete currentEntry.tokens.model;
+        delete currentEntry.patch.custom;
+        delete currentEntry.tokens.custom;
+      } else if (sentTokens.custom !== undefined && sentTokens.model === undefined && currentEntry.tokens.custom === sentTokens.custom) {
+        delete currentEntry.patch.custom;
+        delete currentEntry.tokens.custom;
+      }
+      for (const field of ['effort', 'permissionMode'] as const) {
+        if (sentTokens[field] !== undefined && currentEntry.tokens[field] === sentTokens[field]) {
+          delete currentEntry.patch[field];
+          delete currentEntry.tokens[field];
+        }
+      }
+      if (!Object.keys(currentEntry.patch).length) delete store.entries[entryId];
+      writePendingStore(scopeKey, store);
     }
-    for (const field of ['effort', 'permissionMode'] as const) {
-      if (patch[field] === remaining[field]) delete remaining[field];
+    const remainingPatch = store.entries[entryId]?.patch;
+    const storageKey = sessionStorageKey(scopeKey, session.runnerId, session.hubSessionId);
+    const cached = readLocalJson<Saved>(storageKey, {}) ?? {};
+    const base = shared.revision < (cached.revision ?? 0) ? cached : { ...cached, ...shared };
+    writeLocalJson(storageKey, remainingPatch ? { ...base, ...remainingPatch } : base);
+  } catch (error) {
+    if (isUnsupportedComposerGatewayError(error)) {
+      setRemoteComposerCapability(scopeKey, 'unsupported');
+      const store = readPendingStore(scopeKey);
+      if (store.entries[entryId]) {
+        delete store.entries[entryId];
+        writePendingStore(scopeKey, store);
+      }
+      return;
     }
-    if (!Object.keys(remaining).length) delete pending[key];
-    writeLocalJson(pendingKey, pending);
-    writeLocalJson(key, { ...sessionChoice(session), ...shared, ...remaining });
-  } catch {
     onFailure?.();
     return;
   } finally {
-    inFlight.delete(key);
+    inFlight.delete(lockKey);
   }
-  if (readPending()[key]) await syncSessionChoice(session, onFailure);
+  if (readPendingStore(scopeKey).entries[entryId]) {
+    await syncSessionChoice(session, onFailure, scopeKey);
+  }
 }
 
-export function syncPendingChoices(sessions: readonly RemoteSessionInfo[]) {
-  const pending = readPending();
-  if (!Object.keys(pending).length) return;
+export function syncPendingChoices(sessions: readonly RemoteSessionInfo[], scope?: RemotePreferenceScope | string) {
+  const scopeKey = scope === undefined ? activeScopeKey : normalizePreferenceScopeKey(scope);
+  if (sessions.length > 0) {
+    const anySupported = sessions.some((session) => session.composer !== undefined);
+    setRemoteComposerCapability(scopeKey, anySupported ? 'supported' : 'unsupported');
+    if (!anySupported) return;
+  }
+  const { entries } = readPendingStore(scopeKey);
+  if (!Object.keys(entries).length) return;
   for (const session of sessions) {
-    if (session.composer !== undefined && pending[keyOf(session)]) void syncSessionChoice(session);
+    if (session.composer !== undefined && entries[pendingEntryId(session.runnerId, session.hubSessionId)]) {
+      void syncSessionChoice(session, undefined, scopeKey);
+    }
   }
 }

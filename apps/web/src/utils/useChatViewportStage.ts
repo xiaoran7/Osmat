@@ -1,6 +1,14 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import {
-  computeAwayFromBottomState, prefersReducedMotion, resolveReadingTop, scrollToAsync,
+  computeAwayFromBottomState,
+  DETAIL_SCROLL_SELECTOR,
+  isBrowserShrinkClamp,
+  prefersReducedMotion,
+  resolveBottomEpsilon,
+  resolveReadingTop,
+  scrollToAsync,
+  shouldPauseFollowForClick,
+  shouldPauseFollowForInnerScroll,
 } from './chatViewportStage';
 import { getActiveCssZoom } from './tauriHostBridge';
 import { readMessageAnchor, readScrollPosition, saveScrollPosition } from './experienceContinuity';
@@ -53,18 +61,24 @@ export function useOsmatChatViewportStage({
     // Layout and stream callbacks can run before the pending native scroll event.
     const top = host.scrollTop;
     const maxTop = host.scrollHeight - host.clientHeight;
-    let saved = resolveReadingTop(readingTop.current, lastTop.current, top, maxTop);
-    // A snapshot or a width change can move a row even when scrollTop stays put.
-    if (saved !== null && top === lastTop.current) {
+    const zoom = getActiveCssZoom();
+    const epsilon = resolveBottomEpsilon(zoom);
+    const shrinkClamped = isBrowserShrinkClamp(lastTop.current, top, maxTop, epsilon);
+    let saved = resolveReadingTop(readingTop.current, lastTop.current, top, maxTop, epsilon);
+    // A snapshot, width change, or shrink clamp can move a row without user scroll.
+    if (saved !== null && (top === lastTop.current || shrinkClamped)) {
       const anchor = readMessageAnchor(sessionScopeKey);
       const card = anchor && host.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(String(anchor.id))}"]`);
       if (anchor && card?.offsetHeight) {
         const offset = card.getBoundingClientRect().top - host.getBoundingClientRect().top;
-        saved = Math.max(0, top + offset / getActiveCssZoom() - anchor.offset);
+        const restoredTop = Math.max(0, top + offset / zoom - anchor.offset);
+        saved = shrinkClamped && restoredTop >= maxTop - epsilon ? null : restoredTop;
+      } else if (shrinkClamped && saved > maxTop && host.querySelector('[data-message-id]')) {
+        saved = null;
       }
     }
     const target = saved === null ? maxTop : Math.min(saved, maxTop);
-    if (Math.abs(top - target) > 1) host.scrollTop = target;
+    if (Math.abs(top - target) > epsilon) host.scrollTop = target;
     remember(saved);
     lastTop.current = host.scrollTop;
     const distFromBottom = maxTop - lastTop.current;
@@ -96,26 +110,35 @@ export function useOsmatChatViewportStage({
       remember(lastTop.current);
       notifyStreamingFrame();
     };
-    const readDetails = (event: Event) => {
-      const target = event.target;
-      if (target === host || !(target instanceof Element) || !target.closest(
-        'summary, button[aria-expanded], .ah-activity-unified, .cds-thinking, .md-code-card, .remote-bg-tasks-block',
-      )) return;
-      // Reading a disclosure or scrolling its output pauses follow even at the live edge.
+    const pauseAtCurrentTop = (event: Event) => {
       interrupt(event);
       lastTop.current = host.scrollTop;
       remember(host.scrollTop);
     };
-    host.addEventListener('click', readDetails, true);
-    host.addEventListener('scroll', readDetails, true);
+    const readDetailsClick = (event: Event) => {
+      const target = event.target;
+      if (target === host || !(target instanceof Element) || !shouldPauseFollowForClick(target)) return;
+      // Reading a disclosure pauses follow even at the live edge.
+      pauseAtCurrentTop(event);
+    };
+    const readDetailsScroll = (event: Event) => {
+      const target = event.target;
+      if (target === host || !(target instanceof Element) || !target.closest(DETAIL_SCROLL_SELECTOR)) return;
+      // Scrolling vertically overflowing output pauses follow even at the live edge;
+      // ignore pure horizontal scrolls on non-vertically-overflowing blocks.
+      if (!shouldPauseFollowForInnerScroll(target)) return;
+      pauseAtCurrentTop(event);
+    };
+    host.addEventListener('click', readDetailsClick, true);
+    host.addEventListener('scroll', readDetailsScroll, true);
     host.addEventListener('scroll', notifyStreamingFrame, { passive: true });
     host.addEventListener('wheel', interrupt, { passive: true });
     host.addEventListener('pointerdown', interrupt, { passive: true });
     return () => {
       host.style.overflowAnchor = '';
       observer?.disconnect();
-      host.removeEventListener('click', readDetails, true);
-      host.removeEventListener('scroll', readDetails, true);
+      host.removeEventListener('click', readDetailsClick, true);
+      host.removeEventListener('scroll', readDetailsScroll, true);
       host.removeEventListener('scroll', notifyStreamingFrame);
       host.removeEventListener('wheel', interrupt);
       host.removeEventListener('pointerdown', interrupt);
@@ -134,7 +157,7 @@ export function useOsmatChatViewportStage({
   }, [contentVersion, getScrollHost, historyStart, notifyStreamingFrame, ready, remember, sessionScopeKey, submission]);
 
   // Capture the visible row before mounting earlier turns, including short conversations at the live edge.
-  const keepHistoryPosition = (start: number) => {
+  const keepHistoryPosition = (start?: number) => {
     const host = getScrollHost();
     if (!host) return;
     lastTop.current = host.scrollTop;

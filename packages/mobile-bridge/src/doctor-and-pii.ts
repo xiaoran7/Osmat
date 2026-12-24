@@ -54,8 +54,9 @@ const PHONE_CN_OR_E164_PATTERN =
 const CN_DELIVERY_ADDRESS_PATTERN =
   /(?:[\u4e00-\u9fa5]{2,8}(?:省|自治区|特别行政区))?[\u4e00-\u9fa5]{2,8}(?:市|州|盟)[\u4e00-\u9fa5]{1,8}(?:区|县|旗)[\u4e00-\u9fa5A-Za-z0-9\-]{2,24}(?:路|街|道|巷|弄|胡同|镇|乡|村|花园|小区|大厦|广场|号楼|栋|单元|室|号)[A-Za-z0-9\u4e00-\u9fa5\-#号栋单元室]{0,16}/g;
 
-const HIGH_RISK_CREDENTIAL_PATTERN =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|(?:助记词|支付密码|银行卡密码|\bmnemonic\b|\bseed\s+phrase\b)\s*[：:=]\s*\S+/gi;
+const HIGH_RISK_CREDENTIAL =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)|(?:支付密码|银行卡密码)\s*[：:=]\s*\S+|(?:助记词|\bmnemonic\b|\bseed\s+phrase\b)\s*[：:=]\s*[^.;!?。；！？]+/i;
+const ALL_HIGH_RISK_CREDENTIALS = new RegExp(HIGH_RISK_CREDENTIAL.source, 'gi');
 
 function hasAsciiDigit(text: string): boolean {
   for (let i = 0; i < text.length; i += 1) {
@@ -109,9 +110,8 @@ function scrubEmailsLinear(input: string, field: string, findings: PiiFinding[])
         }
       }
       if (matchEnd !== -1) {
-        const fullMatch = input.slice(localStart, matchEnd);
         const replacement = '[REDACTED_EMAIL]';
-        findings.push({ field, category: 'email', originalSnippet: fullMatch, replacement });
+        findings.push({ field, category: 'email', originalSnippet: '', replacement });
         out += input.slice(lastEmit, localStart) + replacement;
         lastEmit = matchEnd;
         matchedAny = true;
@@ -238,21 +238,16 @@ function scrubFreeText(
   findings: PiiFinding[],
 ): string {
   if (input.length === 0) return input;
-  let current = input;
-
-  if (current.includes('-----BEGIN ') || HIGH_RISK_CREDENTIAL_PATTERN.test(current)) {
-    HIGH_RISK_CREDENTIAL_PATTERN.lastIndex = 0;
-    current = current.replace(HIGH_RISK_CREDENTIAL_PATTERN, (fullMatch: string) => {
-      const replacement = '[BLOCKED_HIGH_RISK_CREDENTIAL]';
-      findings.push({ field, category: 'url_secret_token', originalSnippet: fullMatch, replacement });
-      return replacement;
-    });
-  }
+  let current = input.replace(ALL_HIGH_RISK_CREDENTIALS, () => {
+    const replacement = '[BLOCKED_HIGH_RISK_CREDENTIAL]';
+    findings.push({ field, category: 'url_secret_token', originalSnippet: '', replacement });
+    return replacement;
+  });
 
   if (current.includes('://') && current.includes('@')) {
-    current = current.replace(BASIC_AUTH_URL_PATTERN, (fullMatch: string, proto: string) => {
+    current = current.replace(BASIC_AUTH_URL_PATTERN, (_match: string, proto: string) => {
       const replacement = `${proto}[REDACTED_SECRET]@`;
-      findings.push({ field, category: 'url_secret_token', originalSnippet: fullMatch, replacement });
+      findings.push({ field, category: 'url_secret_token', originalSnippet: '', replacement });
       return replacement;
     });
   }
@@ -260,12 +255,12 @@ function scrubFreeText(
   if (current.indexOf('=') !== -1 || current.indexOf(':') !== -1) {
     current = current.replace(
       URL_OR_INLINE_SECRET_PATTERN,
-      (fullMatch: string, secretKey: string) => {
+      (_match: string, secretKey: string) => {
         const replacement = `${secretKey}=[REDACTED_SECRET]`;
         findings.push({
           field,
           category: 'url_secret_token',
-          originalSnippet: fullMatch,
+          originalSnippet: '',
           replacement,
         });
         return replacement;
@@ -275,13 +270,13 @@ function scrubFreeText(
 
   current = current.replace(
     STANDALONE_API_TOKEN_PATTERN,
-    (fullMatch: string, ...groups: unknown[]) => {
+    (_match: string, ...groups: unknown[]) => {
       const prefix = groups.slice(0, 6).find((g) => typeof g === 'string' && g.length > 0) as string | undefined;
       const replacement = `${prefix ?? 'token'}=[REDACTED_SECRET]`;
       findings.push({
         field,
         category: 'url_secret_token',
-        originalSnippet: fullMatch,
+        originalSnippet: '',
         replacement,
       });
       return replacement;
@@ -291,35 +286,35 @@ function scrubFreeText(
   current = scrubEmailsLinear(current, field, findings);
 
   if (hasAsciiDigit(current)) {
-    current = current.replace(CN_RESIDENT_ID_PATTERN, (fullMatch: string) => {
+    current = current.replace(CN_RESIDENT_ID_PATTERN, () => {
       const replacement = '[REDACTED_ID]';
       findings.push({
         field,
         category: 'address_or_id',
-        originalSnippet: fullMatch,
+        originalSnippet: '',
         replacement,
       });
       return replacement;
     });
 
-    current = current.replace(PHONE_CN_OR_E164_PATTERN, (fullMatch: string) => {
+    current = current.replace(PHONE_CN_OR_E164_PATTERN, () => {
       const replacement = '[REDACTED_PHONE]';
       findings.push({
         field,
         category: 'phone_cn',
-        originalSnippet: fullMatch,
+        originalSnippet: '',
         replacement,
       });
       return replacement;
     });
   }
 
-  current = current.replace(CN_DELIVERY_ADDRESS_PATTERN, (fullMatch: string) => {
+  current = current.replace(CN_DELIVERY_ADDRESS_PATTERN, () => {
     const replacement = '[REDACTED_ADDRESS]';
     findings.push({
       field,
       category: 'address_or_id',
-      originalSnippet: fullMatch,
+      originalSnippet: '',
       replacement,
     });
     return replacement;
@@ -337,27 +332,21 @@ export function scrubSkillForSharing(
   params: ScrubSkillForSharingParams,
 ): SkillShareBundle {
   const findings: PiiFinding[] = [];
-  const testHighRisk = (text: string): boolean => {
-    HIGH_RISK_CREDENTIAL_PATTERN.lastIndex = 0;
-    return HIGH_RISK_CREDENTIAL_PATTERN.test(text);
-  };
-  const blockedHighRisk =
-    testHighRisk(params.rawNotes) ||
-    testHighRisk(params.skillName) ||
-    params.entryTexts.some((t) => testHighRisk(t));
+  const blockedHighRisk = [params.rawNotes, params.skillName, params.appPackage, ...params.entryTexts]
+    .some(text => HIGH_RISK_CREDENTIAL.test(text));
 
   const sanitizedSkillName = scrubFreeText(params.skillName, 'skillName', findings);
 
   const rawPackage = params.appPackage.trim();
   const shouldMaskPackage =
-    Boolean(params.maskPrivatePackage) || INTERNAL_PACKAGE_PREFIX.test(rawPackage);
+    Boolean(params.maskPrivatePackage) || INTERNAL_PACKAGE_PREFIX.test(rawPackage) || HIGH_RISK_CREDENTIAL.test(rawPackage);
   let exportedPackage = rawPackage;
   if (shouldMaskPackage && rawPackage !== 'category:private_app') {
     exportedPackage = 'category:private_app';
     findings.push({
       field: 'appPackage',
       category: 'private_package',
-      originalSnippet: rawPackage,
+      originalSnippet: '',
       replacement: 'category:private_app',
     });
   }
@@ -375,7 +364,7 @@ export function scrubSkillForSharing(
     findings.push({
       field: `entryTexts[${index}]`,
       category: 'contact_handle',
-      originalSnippet: trimmed,
+      originalSnippet: '',
       replacement: '[STRIPPED_ENTRY_TEXT]',
     });
   });

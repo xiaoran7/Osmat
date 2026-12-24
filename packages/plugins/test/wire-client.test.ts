@@ -10,6 +10,7 @@ import {
   consumeSseStream,
   getBuiltinModelCatalog,
   parseAnthropicMessagesSse,
+  parseGeminiGenerateContentSse,
   parseOpenAiCompletionsSse,
   parseOpenAiResponsesSse,
   resolveWireEndpointUrl,
@@ -93,7 +94,7 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
       Authorization: 'Bearer magpie-osmat',
-      'User-Agent': 'osmat/2.10.5',
+      'User-Agent': 'osmat/2.10.7',
       'X-Magpie-Session': 'sess_anth_1',
       'anthropic-version': '2023-06-01',
       'x-api-key': 'magpie-osmat',
@@ -288,7 +289,15 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
     expect(result.text).toBe('Running workspace verification.');
     expect(result.toolCalls).toHaveLength(1);
     expect(result.toolCalls[0]).toMatchObject({ id: 'call_codex_1', name: 'exec_shell', input: { command: 'git status' } });
-    expect(result.usage).toEqual({ inputTokens: 260, outputTokens: 48, cacheReadTokens: 192, cacheInputTokens: 260, cacheWriteTokens: 0 });
+    expect(result.usage).toEqual({
+      inputTokens: 260,
+      outputTokens: 48,
+      totalInputTokens: 260,
+      cacheReadTokens: 192,
+      cacheInputTokens: 260,
+      cacheWriteTokens: 0,
+      reported: true,
+    });
     expect(result.resolvedModel).toBe('cloud/codex/gpt-6.2-codex-2026');
   });
 
@@ -565,4 +574,217 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
       globalThis.fetch = origFetch;
     }
   });
+  it('keeps sparse and late indices attached to their call ids and emits each call once', async () => {
+    const chunks = [
+      { id: 'a', function: { name: 'read', arguments: '{"x":' } },
+      { id: 'b', index: 2, function: { name: 'other', arguments: '{"x":' } },
+      { function: { arguments: '2}' } },
+      { id: 'c', function: { name: 'get', arguments: '{"x":' } },
+      { id: 'a', index: 7, function: { name: 'read_file' } },
+      { index: 7, function: { arguments: '1}' } },
+      { id: 'c', function: { name: 'getter' } },
+      { function: { arguments: '3}' } },
+    ];
+    const frames = chunks.map(call => sseFrame({ choices: [{ delta: { tool_calls: [call] } }] }));
+    const events: WireStreamEvent[] = [];
+    const stream = new Response(frames.join('') + sseFrame('[DONE]')).body!;
+    const result = await parseOpenAiCompletionsSse(stream, {
+      markFirstDelta() {}, onEvent: event => events.push(event), tools: [{ name: 'getgetter' }],
+    });
+    expect(result.toolCalls.map(call => [call.id, call.name, call.input.x])).toEqual([
+      ['a', 'read_file', 1], ['b', 'other', 2], ['c', 'getgetter', 3],
+    ]);
+    expect(events.filter(event => event.type === 'tool_call_ready')).toHaveLength(3);
+  });
+
+  it('redacts apiKey and URL credentials across HTTP 401/403, non-SSE 200, SSE error frames, and network errors', async () => {
+    const fixtureKey = 'sk-test-fixture-redaction-0001';
+    const sonnet = getBuiltinModelCatalog().find((m) => m.id === 'anthropic/claude-sonnet-4-6')!;
+    const baseReq = {
+      endpointBase: 'https://api.example.com',
+      apiKey: fixtureKey,
+      sessionId: 'sess_redact',
+      model: sonnet,
+      systemBlocks: [],
+      messages: [{ role: 'user' as const, content: 'Hi' }],
+      tools: [],
+    };
+
+    const cases: Array<{ name: string; fetchImpl: typeof fetch; expectMatch: RegExp }> = [
+      {
+        name: 'HTTP 401 JSON',
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                message: `Invalid key ${fixtureKey} via https://alice:s3cr3t@proxy.example/v1?api_key=q_secret_9`,
+              },
+            }),
+            { status: 401, headers: { 'content-type': 'application/json' } },
+          ),
+        expectMatch: /HTTP 401/,
+      },
+      {
+        name: 'HTTP 403 text',
+        fetchImpl: async () =>
+          new Response(`Forbidden for token ${fixtureKey} (?token=tok_leak_1)`, {
+            status: 403,
+            headers: { 'content-type': 'text/plain' },
+          }),
+        expectMatch: /HTTP 403/,
+      },
+      {
+        name: 'non-SSE HTTP 200',
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ message: `Rejected ${fixtureKey}` }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        expectMatch: /Unexpected HTTP 200 Content-Type/,
+      },
+      {
+        name: 'SSE error frame',
+        fetchImpl: async () =>
+          new Response(
+            sseFrame({ type: 'error', error: { message: `Stream denied for ${fixtureKey}` } }, 'error'),
+            { status: 200, headers: { 'content-type': 'text/event-stream' } },
+          ),
+        expectMatch: /Stream denied for \*\*\*/,
+      },
+      {
+        name: 'network exception',
+        fetchImpl: async () => {
+          throw new Error(`Dial failed with ${fixtureKey} at https://bob:pw99@gw.example/v1?secret=s99`);
+        },
+        expectMatch: /Wire network error/,
+      },
+    ];
+
+    for (const tc of cases) {
+      const errEvents: string[] = [];
+      const res = await streamWireModelTurn({
+        ...baseReq,
+        fetchImpl: tc.fetchImpl,
+        onEvent: (ev) => {
+          if (ev.type === 'error') errEvents.push(ev.message);
+        },
+      });
+      expect(res.ok, tc.name).toBe(false);
+      expect(res.errorMessage, tc.name).toMatch(tc.expectMatch);
+      expect(res.errorMessage, tc.name).not.toContain(fixtureKey);
+      expect(res.errorMessage, tc.name).not.toContain('alice:s3cr3t');
+      expect(res.errorMessage, tc.name).not.toContain('q_secret_9');
+      expect(res.errorMessage, tc.name).not.toContain('tok_leak_1');
+      expect(res.errorMessage, tc.name).not.toContain('bob:pw99');
+      expect(res.errorMessage, tc.name).not.toContain('s99');
+      expect(res.errorMessage, tc.name).toContain('***');
+      expect(errEvents.length, tc.name).toBeGreaterThan(0);
+      for (const msg of errEvents) {
+        expect(msg, tc.name).not.toContain(fixtureKey);
+      }
+    }
+  });
+
+  it('handles CR-only, split CRLF chunks, UTF-8 BOM, coalesced data: lines, and multi-line JSON', async () => {
+    const enc = new TextEncoder();
+    const toStream = (parts: Array<string | Uint8Array>) =>
+      new ReadableStream<Uint8Array>({
+        start(c) { parts.forEach((p) => c.enqueue(typeof p === 'string' ? enc.encode(p) : p)); c.close(); },
+      });
+    const ctx = { markFirstDelta() {} };
+
+    // UTF-8 BOM + CR-only Anthropic stream
+    const crRes = await parseAnthropicMessagesSse(
+      toStream([
+        new Uint8Array([0xef, 0xbb, 0xbf]),
+        'event: message_start\rdata: {"type":"message_start","message":{"usage":{"input_tokens":8}}}\r\r' +
+          'event: content_block_delta\rdata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"cr-ok"}}\r\r' +
+          'event: message_stop\rdata: {"type":"message_stop"}\r\r',
+      ]),
+      ctx,
+    );
+    expect(crRes.streamError).toBeUndefined();
+    expect(crRes.text).toBe('cr-ok');
+    expect(crRes.usage.inputTokens).toBe(8);
+
+    // Split CRLF across Uint8Array boundaries must not double-flush
+    const rawFrames: Array<{ event?: string; data: string }> = [];
+    await consumeSseStream(toStream(['data: a\r', '\n\r', '\ndata: b\r', '\n\r\n']), (f) => rawFrames.push(f));
+    expect(rawFrames).toEqual([{ event: undefined, data: 'a' }, { event: undefined, data: 'b' }]);
+
+    // Coalesced data: lines across Completions (+[DONE]), Responses, Anthropic, Gemini, and pretty JSON
+    const coalChat = await parseOpenAiCompletionsSse(
+      toStream(['data: {"choices":[{"delta":{"content":"hi "}}]}\ndata: {"choices":[{"delta":{"content":"all"}}]}\ndata: [DONE]\n\n']),
+      ctx,
+    );
+    expect([coalChat.streamError, coalChat.text]).toEqual([undefined, 'hi all']);
+
+    const coalResp = await parseOpenAiResponsesSse(
+      toStream(['data: {"type":"response.output_text.delta","delta":"r1"}\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n']),
+      ctx,
+    );
+    expect([coalResp.streamError, coalResp.text]).toEqual([undefined, 'r1']);
+
+    const coalAnthropic = await parseAnthropicMessagesSse(
+      toStream(['event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a1"}}\ndata: {"type":"message_stop"}\n\n']),
+      ctx,
+    );
+    expect([coalAnthropic.streamError, coalAnthropic.text]).toEqual([undefined, 'a1']);
+
+    const coalGemini = await parseGeminiGenerateContentSse(
+      toStream(['data: {"candidates":[{"content":{"parts":[{"text":"g1"}]}}]}\ndata: {"candidates":[{"content":{"parts":[{"text":"g2"}]},"finishReason":"STOP"}]}\n\n']),
+      ctx,
+    );
+    expect([coalGemini.streamError, coalGemini.text]).toEqual([undefined, 'g1g2']);
+
+    const pretty = await parseOpenAiCompletionsSse(
+      toStream(['data: {\ndata:   "choices": [{"delta": {"content": "pretty"}, "finish_reason": "stop"}]\ndata: }\n\n']),
+      ctx,
+    );
+    expect([pretty.streamError, pretty.text]).toEqual([undefined, 'pretty']);
+  });
+
+  it('preserves Anthropic thinking block index order when content_block_stop is omitted', async () => {
+    const stream = new Response(
+      sseFrame({ type: 'message_start', message: { usage: { input_tokens: 5 } } }, 'message_start') +
+        sseFrame({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }, 'content_block_start') +
+        sseFrame({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'plan' } }, 'content_block_delta') +
+        sseFrame({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig0' } }, 'content_block_delta') +
+        sseFrame({ type: 'content_block_start', index: 1, content_block: { type: 'redacted_thinking', data: 'red1' } }, 'content_block_start') +
+        sseFrame({ type: 'message_stop' }, 'message_stop'),
+    ).body!;
+    const res = await parseAnthropicMessagesSse(stream, { markFirstDelta() {} });
+    expect(res.streamError).toBeUndefined();
+    expect(res.thinkingBlocks).toEqual([
+      { type: 'thinking', thinking: 'plan', signature: 'sig0' },
+      { type: 'redacted_thinking', data: 'red1' },
+    ]);
+    expect(res.thinkingSignature).toBe('sig0');
+  });
+
+  it('normalizes invalid cross-provider Anthropic tool IDs deterministically without collisions', () => {
+    const sonnet = getBuiltinModelCatalog().find((m) => m.id === 'anthropic/claude-sonnet-4-6')!;
+    const rawIds = ['toolu_valid-1', 'a_b', 'functions.read_file:0', 'a.b', 'a:b'];
+    const body = buildAnthropicMessagesBody({
+      endpointBase: 'https://api.anthropic.com',
+      apiKey: 'k',
+      sessionId: 's1',
+      model: sonnet,
+      systemBlocks: [],
+      tools: [],
+      messages: [
+        { role: 'user', content: 'run' },
+        { role: 'assistant', content: '', toolCalls: rawIds.map((id, i) => ({ id, name: `t${i}`, inputJson: '{}', input: {} })) },
+        ...rawIds.map((toolCallId, i) => ({ role: 'tool_result' as const, toolCallId, content: `r${i}` })),
+      ],
+    });
+    const msgs = body.messages as Array<{ content: Array<Record<string, unknown>> }>;
+    const useIds = msgs[1]!.content.map((b) => String(b.id));
+    const resIds = msgs[2]!.content.map((b) => String(b.tool_use_id));
+    expect(useIds.slice(0, 2)).toEqual(['toolu_valid-1', 'a_b']);
+    expect(useIds).toEqual(resIds);
+    expect(new Set(useIds).size).toBe(useIds.length);
+    for (const id of useIds) expect(id).toMatch(/^[a-zA-Z0-9_-]+$/);
+  });
+
 });

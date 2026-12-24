@@ -8,7 +8,7 @@
  * Author: Tanner
  */
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type {
@@ -18,12 +18,12 @@ import type {
   WorktreeSlotDiffPayload,
   WorktreeSlotRecord,
 } from '@osmat/protocol';
-import { normalizeCollabRelPath } from '@osmat/harness';
 import { tryLoadNodeSqlite, type SqliteDatabaseLike } from './product-sqlite-schema.js';
 import { resolveCanonicalRepoIdentity, type RepoArbiter } from './repo-arbiter.js';
 import {
-  SLOTS_DDL_SQL,
+  collectConflictIntents,
   copyWorktreeIncludes,
+  ensureSlotsSchema,
   execGit,
   parseNumstatTotals,
   parsePorcelainPaths,
@@ -92,7 +92,7 @@ export class WorktreeSlotManager {
     if (this.dbPath !== ':memory:') {
       try { chmodSync(this.dbPath, 0o600); } catch { /* Windows */ }
     }
-    this.db.exec(SLOTS_DDL_SQL);
+    ensureSlotsSchema(this.db);
   }
 
   close(): void {
@@ -107,10 +107,11 @@ export class WorktreeSlotManager {
         slot_id, repo_key, main_repo_path, worktree_path, branch_name, base_branch,
         task_title, intent_summary, owner_run_id, owner_session_id, agent_id, status,
         port_offset, linked_node_modules, copied_includes_json, changed_files_json,
-        additions, deletions, conflict_files_json, last_error, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        additions, deletions, conflict_files_json, conflict_intents_json, last_error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(slot_id) DO UPDATE SET
         status = excluded.status,
+        linked_node_modules = excluded.linked_node_modules,
         owner_run_id = excluded.owner_run_id,
         owner_session_id = excluded.owner_session_id,
         agent_id = excluded.agent_id,
@@ -118,6 +119,7 @@ export class WorktreeSlotManager {
         additions = excluded.additions,
         deletions = excluded.deletions,
         conflict_files_json = excluded.conflict_files_json,
+        conflict_intents_json = excluded.conflict_intents_json,
         last_error = excluded.last_error,
         updated_at = excluded.updated_at
     `).run(
@@ -140,6 +142,7 @@ export class WorktreeSlotManager {
       slot.additions,
       slot.deletions,
       JSON.stringify(slot.conflictFiles ?? []),
+      JSON.stringify(slot.conflictIntents ?? []),
       slot.lastError ?? null,
       slot.createdAt,
       slot.updatedAt,
@@ -149,6 +152,17 @@ export class WorktreeSlotManager {
   getSlot(slotId: string): WorktreeSlotRecord | null {
     const row = this.db.prepare('SELECT * FROM worktree_slots WHERE slot_id = ?').get(slotId.trim());
     return row ? rowToSlot(row) : null;
+  }
+
+  isRunnableSlot(slot: WorktreeSlotRecord | null | undefined): slot is WorktreeSlotRecord {
+    if (!slot) return false;
+    if (slot.status !== 'active' && slot.status !== 'conflict') return false;
+    return existsSync(slot.worktreePath) && existsSync(join(slot.worktreePath, '.git'));
+  }
+
+  getActiveSlot(slotId: string): WorktreeSlotRecord | null {
+    const slot = this.getSlot(slotId);
+    return this.isRunnableSlot(slot) ? slot : null;
   }
 
   findSlotByWorktreePath(rawPath: string): WorktreeSlotRecord | null {
@@ -280,47 +294,37 @@ export class WorktreeSlotManager {
 
   async inspectSlotChanges(slot: WorktreeSlotRecord): Promise<WorktreeSlotRecord> {
     if (!existsSync(slot.worktreePath)) {
-      const updated: WorktreeSlotRecord = {
-        ...slot,
-        status: slot.status === 'merged' ? 'merged' : 'removed',
-        updatedAt: new Date().toISOString(),
-      };
-      this.saveSlot(updated);
-      return updated;
+      this.db
+        .prepare("UPDATE worktree_slots SET status = 'removed', updated_at = ? WHERE slot_id = ? AND status NOT IN ('merged', 'removed')")
+        .run(new Date().toISOString(), slot.slotId);
+      return this.getSlot(slot.slotId) ?? { ...slot, status: slot.status === 'merged' ? 'merged' : 'removed' };
     }
 
     const [porcelain, diffNames, numstatCommit, numstatWork] = await Promise.all([
-      execGit(slot.worktreePath, ['status', '--porcelain=v1']),
-      execGit(slot.worktreePath, ['diff', '--name-only', `${slot.baseBranch}...HEAD`]),
+      execGit(slot.worktreePath, ['status', '--porcelain=v1', '-z', '--untracked-files=all']),
+      execGit(slot.worktreePath, ['diff', '--name-only', '--no-renames', '-z', `${slot.baseBranch}...HEAD`]),
       execGit(slot.worktreePath, ['diff', '--numstat', `${slot.baseBranch}...HEAD`]),
       execGit(slot.worktreePath, ['diff', '--numstat', 'HEAD']),
     ]);
 
-    const files = new Set<string>();
-    if (porcelain.ok) {
-      for (const f of parsePorcelainPaths(porcelain.stdout)) {
-        // Ignore our own junction symlink if untracked
-        if (slot.linkedNodeModules && (f === 'node_modules' || f.startsWith('node_modules/'))) continue;
-        files.add(f);
-      }
+    const failed = [porcelain, diffNames, numstatCommit, numstatWork].find((result) => !result.ok);
+    if (failed) throw new Error(failed.stderr.trim());
+    const files = new Set(diffNames.stdout.split('\0').filter(Boolean));
+    for (const f of parsePorcelainPaths(porcelain.stdout)) {
+      if (slot.linkedNodeModules && (f === 'node_modules' || f.startsWith('node_modules/'))) continue;
+      files.add(f);
     }
-    if (diffNames.ok) {
-      for (const line of diffNames.stdout.split(/\r?\n/)) {
-        const norm = normalizeCollabRelPath(line);
-        if (norm) files.add(norm);
-      }
-    }
-    const cTot = numstatCommit.ok ? parseNumstatTotals(numstatCommit.stdout) : { additions: 0, deletions: 0 };
-    const wTot = numstatWork.ok ? parseNumstatTotals(numstatWork.stdout) : { additions: 0, deletions: 0 };
-    const updated: WorktreeSlotRecord = {
-      ...slot,
-      changedFiles: Array.from(files).sort(),
-      additions: cTot.additions + wTot.additions,
-      deletions: cTot.deletions + wTot.deletions,
-      updatedAt: new Date().toISOString(),
-    };
-    this.saveSlot(updated);
-    return updated;
+    const cTot = parseNumstatTotals(numstatCommit.stdout);
+    const wTot = parseNumstatTotals(numstatWork.stdout);
+    const changedFiles = Array.from(files).sort();
+    const additions = cTot.additions + wTot.additions;
+    const deletions = cTot.deletions + wTot.deletions;
+    this.db
+      .prepare(
+        "UPDATE worktree_slots SET changed_files_json = ?, additions = ?, deletions = ?, updated_at = ? WHERE slot_id = ? AND status NOT IN ('merged', 'removed')",
+      )
+      .run(JSON.stringify(changedFiles), additions, deletions, new Date().toISOString(), slot.slotId);
+    return this.getSlot(slot.slotId) ?? { ...slot, changedFiles, additions, deletions };
   }
 
   async getSlotDiff(slotId: string): Promise<{ ok: boolean; diff?: WorktreeSlotDiffPayload; error?: string }> {
@@ -353,8 +357,9 @@ export class WorktreeSlotManager {
   }
 
   async scanMainDirtyFiles(repoRoot: string): Promise<string[]> {
-    const res = await execGit(repoRoot, ['status', '--porcelain=v1']);
-    return res.ok ? parsePorcelainPaths(res.stdout) : [];
+    const res = await execGit(repoRoot, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+    if (!res.ok) throw new Error(res.stderr.trim());
+    return parsePorcelainPaths(res.stdout);
   }
 
   async scanOverlapRadar(repoPath: string): Promise<{
@@ -377,12 +382,11 @@ export class WorktreeSlotManager {
 
     const byFile = new Map<string, OverlapConflictHolder[]>();
     const addHolder = (relPath: string, holder: OverlapConflictHolder) => {
-      const norm = normalizeCollabRelPath(relPath);
-      if (!norm) return;
-      const list = byFile.get(norm) ?? [];
+      if (!relPath) return;
+      const list = byFile.get(relPath) ?? [];
       if (!list.some((h) => h.kind === holder.kind && h.id === holder.id)) {
         list.push(holder);
-        byFile.set(norm, list);
+        byFile.set(relPath, list);
       }
     };
 
@@ -447,10 +451,9 @@ export class WorktreeSlotManager {
     const prev = this.mergeQueues.get(repoKey) ?? Promise.resolve();
     const next = prev.catch(() => undefined).then(task);
     this.mergeQueues.set(repoKey, next);
-    void next.finally(() => {
+    return next.finally(() => {
       if (this.mergeQueues.get(repoKey) === next) this.mergeQueues.delete(repoKey);
     });
-    return next;
   }
 
   async mergeSlot(
@@ -473,12 +476,63 @@ export class WorktreeSlotManager {
       return { ok: false, slotId, cleanedUp: false, code: 'SLOT_NOT_FOUND', error: `Slot "${slotId}" does not exist on disk.` };
     }
     if (slot.status === 'merged') {
-      return { ok: false, slotId, cleanedUp: true, code: 'ALREADY_MERGED', error: 'Slot is already merged.' };
+      return { ok: false, slotId, cleanedUp: false, code: 'ALREADY_MERGED', error: 'Slot is already merged.' };
     }
 
+    let result: WorktreeMergeResult | undefined;
+    try {
+      result = await this.commitAndMerge(slot, opts);
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      result = { ok: false, slotId, cleanedUp: false, code: 'SLOT_MERGE_ERROR', error };
+    } finally {
+      const keep = !result?.ok || opts?.cleanupAfterMerge === false;
+      if (keep && !restoreSlotLink(slot)) {
+        const error = [result?.error, 'Failed to restore node_modules link. Check dependencies and lockfile.'].filter(Boolean).join(' ');
+        result = { ...result, ok: false, slotId, cleanedUp: false, code: 'LINK_RESTORE_FAILED', error };
+      }
+    }
+    if (!result.ok) {
+      if (result.code !== 'MAIN_BRANCH_MISMATCH' && result.code !== 'MAIN_WORKING_TREE_DIRTY') {
+        const conflict = result.code === 'REBASE_CONFLICT' || result.code === 'MERGE_FAILED';
+        this.saveSlot({
+          ...this.getSlot(slotId)!,
+          status: result.code === 'SLOT_DIRTY' ? 'active' : conflict ? 'conflict' : 'error',
+          linkedNodeModules: slot.linkedNodeModules,
+          conflictFiles: result.conflictFiles,
+          conflictIntents: result.conflictIntents,
+          lastError: result.error,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+      return result;
+    }
+    if (opts?.cleanupAfterMerge !== false) {
+      const removed = await this.removeSlotSerialized(slotId, { markStatus: 'merged' });
+      if (!removed.ok) return { ...result, ok: false, code: 'SLOT_CLEANUP_FAILED', error: removed.error };
+      return { ...result, cleanedUp: true };
+    }
+    this.saveSlot({
+      ...this.getSlot(slotId)!,
+      status: 'merged',
+      conflictFiles: [],
+      conflictIntents: [],
+      lastError: undefined,
+      updatedAt: new Date().toISOString(),
+    });
+    if (slot.ownerRunId) this.arbiter.releaseLease(slot.ownerRunId);
+    return result;
+  }
+
+  private async commitAndMerge(
+    slot: WorktreeSlotRecord,
+    opts?: { autoCommitSlot?: boolean; recordDecision?: boolean },
+  ): Promise<WorktreeMergeResult> {
+    const { slotId } = slot;
     // 1. Require main repo on baseBranch and clean working tree
     const mainBranchRes = await execGit(slot.mainRepoPath, ['rev-parse', '--abbrev-ref', 'HEAD']);
-    const currentMainBranch = mainBranchRes.ok ? mainBranchRes.stdout.trim() : '';
+    if (!mainBranchRes.ok) throw new Error(mainBranchRes.stderr.trim());
+    const currentMainBranch = mainBranchRes.stdout.trim();
     if (slot.baseBranch && currentMainBranch && currentMainBranch !== slot.baseBranch) {
       return {
         ok: false,
@@ -505,13 +559,12 @@ export class WorktreeSlotManager {
     this.saveSlot({ ...slot, status: 'merging', lastError: undefined, updatedAt: new Date().toISOString() });
 
     // 2. Stage & commit dirty changes inside the slot (skipping linked node_modules!)
-    const slotPorcelain = await execGit(slot.worktreePath, ['status', '--porcelain=v1']);
-    const dirtyInSlot = slotPorcelain.ok
-      ? parsePorcelainPaths(slotPorcelain.stdout).filter((f) => !(slot.linkedNodeModules && (f === 'node_modules' || f.startsWith('node_modules/'))))
-      : [];
+    const slotPorcelain = await execGit(slot.worktreePath, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+    if (!slotPorcelain.ok) throw new Error(slotPorcelain.stderr.trim());
+    const include = (file: string) => !(slot.linkedNodeModules && (file === 'node_modules' || file.startsWith('node_modules/')));
+    const dirtyInSlot = parsePorcelainPaths(slotPorcelain.stdout).filter(include);
     if (dirtyInSlot.length > 0) {
       if (opts?.autoCommitSlot === false) {
-        this.saveSlot({ ...slot, status: 'active', updatedAt: new Date().toISOString() });
         return {
           ok: false,
           slotId,
@@ -521,70 +574,60 @@ export class WorktreeSlotManager {
         };
       }
       // Temporarily unlink node_modules junction so `git add` can never touch it
-      if (slot.linkedNodeModules) safeUnlinkJunctionOrSymlink(join(slot.worktreePath, 'node_modules'));
-      const addRes = await execGit(slot.worktreePath, ['add', '--', ...dirtyInSlot]);
-      if (!addRes.ok) {
-        if (slot.linkedNodeModules) tryLinkNodeModules(slot.mainRepoPath, slot.worktreePath);
-        this.saveSlot({ ...slot, status: 'error', lastError: addRes.stderr.trim(), updatedAt: new Date().toISOString() });
-        return { ok: false, slotId, cleanedUp: false, code: 'SLOT_STAGE_FAILED', error: addRes.stderr.trim() };
+      if (slot.linkedNodeModules) {
+        safeUnlinkJunctionOrSymlink(join(slot.worktreePath, 'node_modules'));
+      }
+      const pathsToStage = parsePorcelainPaths(slotPorcelain.stdout, { unstagedOnly: true })
+        .filter(include);
+      if (pathsToStage.length > 0) {
+        const addRes = await execGit(slot.worktreePath, ['--literal-pathspecs', 'add', '--', ...pathsToStage]);
+        if (!addRes.ok) {
+          return { ok: false, slotId, cleanedUp: false, code: 'SLOT_STAGE_FAILED', error: addRes.stderr.trim() };
+        }
       }
       const commitRes = await execGit(slot.worktreePath, [
         '-c', 'user.name=Tanner',
         '-c', 'user.email=tanner@osmat.local',
         'commit', '-m', `feat(slot): ${slot.taskTitle}`,
       ]);
-      if (!commitRes.ok && !/nothing to commit/i.test(commitRes.stdout + commitRes.stderr)) {
-        if (slot.linkedNodeModules) tryLinkNodeModules(slot.mainRepoPath, slot.worktreePath);
-        this.saveSlot({ ...slot, status: 'error', lastError: commitRes.stderr.trim(), updatedAt: new Date().toISOString() });
+      if (!commitRes.ok) {
         return { ok: false, slotId, cleanedUp: false, code: 'SLOT_COMMIT_FAILED', error: commitRes.stderr.trim() };
       }
     }
 
-    const freshSlot = await this.inspectSlotChanges(slot);
+    const freshSlot = await this.inspectSlotChanges({ ...slot, status: 'merging' });
     const aheadRes = await execGit(slot.worktreePath, ['rev-list', '--count', `${slot.baseBranch}..HEAD`]);
-    const aheadCount = aheadRes.ok ? Number.parseInt(aheadRes.stdout.trim(), 10) || 0 : 0;
-    if (aheadCount === 0) {
-      let cleanedUp = false;
-      if (opts?.cleanupAfterMerge !== false) {
-        const rm = await this.removeSlot(slotId, { markStatus: 'merged' });
-        cleanedUp = rm.ok;
-      }
-      return { ok: true, slotId, baseBranch: slot.baseBranch, cleanedUp };
+    if (!aheadRes.ok || !/^\d+$/.test(aheadRes.stdout.trim())) {
+      throw new Error(aheadRes.stderr.trim() || 'Invalid git rev-list count.');
+    }
+    if (aheadRes.stdout.trim() === '0') {
+      return { ok: true, slotId, baseBranch: slot.baseBranch, cleanedUp: false };
     }
 
-    // 3. Rebase slot branch onto latest baseBranch inside the slot (never corrupting main!)
-    const rebaseRes = await execGit(slot.worktreePath, ['rebase', slot.baseBranch]);
-    if (!rebaseRes.ok) {
-      const unmergedRes = await execGit(slot.worktreePath, ['diff', '--name-only', '--diff-filter=U']);
-      const conflictFiles = unmergedRes.ok
-        ? unmergedRes.stdout.split(/\r?\n/).map(normalizeCollabRelPath).filter(Boolean)
-        : freshSlot.changedFiles;
-      await execGit(slot.worktreePath, ['rebase', '--abort']);
-      if (slot.linkedNodeModules) tryLinkNodeModules(slot.mainRepoPath, slot.worktreePath);
+    // 3. Rebase slot branch onto latest baseBranch unless baseBranch is already an ancestor of HEAD (e.g. after `git merge <baseBranch>`)
+    const ancestorRes = await execGit(slot.worktreePath, ['merge-base', '--is-ancestor', slot.baseBranch, 'HEAD']);
+    if (!ancestorRes.ok) {
+      const rebaseRes = await execGit(slot.worktreePath, ['rebase', slot.baseBranch]);
+      if (!rebaseRes.ok) {
+        const unmergedRes = await execGit(slot.worktreePath, ['diff', '--name-only', '-z', '--diff-filter=U']);
+        const conflictFiles = unmergedRes.ok
+          ? unmergedRes.stdout.split('\0').filter(Boolean)
+          : freshSlot.changedFiles;
+        const aborted = await execGit(slot.worktreePath, ['rebase', '--abort']);
+        if (!aborted.ok) throw new Error(`${rebaseRes.stderr.trim()} ${aborted.stderr.trim()}`);
 
-      const conflictIntents = conflictFiles.map((relPath) => {
-        const recent = this.arbiter.listRecentChanges(slot.repoKey, relPath, 3);
-        const summaries = recent.map((e) => `[${e.authorLabel}: ${e.taskTitle}] ${e.intentSummary}`);
-        summaries.push(`[${slot.agentId || 'osmat'}: ${slot.taskTitle}] ${slot.intentSummary}`);
-        return { relPath, summaries };
-      });
-      this.saveSlot({
-        ...freshSlot,
-        status: 'conflict',
-        conflictFiles,
-        lastError: `Rebase conflict on ${conflictFiles.join(', ')}`,
-        updatedAt: new Date().toISOString(),
-      });
-      return {
-        ok: false,
-        slotId,
-        baseBranch: slot.baseBranch,
-        conflictFiles,
-        conflictIntents,
-        cleanedUp: false,
-        code: 'REBASE_CONFLICT',
-        error: `Rebase onto ${slot.baseBranch} conflicted on: ${conflictFiles.join(', ')}. Aborted safely without touching main.`,
-      };
+        const conflictIntents = collectConflictIntents(conflictFiles, slot, this.arbiter);
+        return {
+          ok: false,
+          slotId,
+          baseBranch: slot.baseBranch,
+          conflictFiles,
+          conflictIntents,
+          cleanedUp: false,
+          code: 'REBASE_CONFLICT',
+          error: `Rebase onto ${slot.baseBranch} conflicted on: ${conflictFiles.join(', ')}. Aborted safely without touching main.`,
+        };
+      }
     }
 
     // 4. Merge rebased slot branch into main (--no-ff preserves clear task boundary & atomic revert)
@@ -594,8 +637,8 @@ export class WorktreeSlotManager {
       'merge', '--no-ff', slot.branchName, '-m', `Merge slot ${slot.slotId}: ${slot.taskTitle}`,
     ]);
     if (!mergeRes.ok) {
-      await execGit(slot.mainRepoPath, ['merge', '--abort']);
-      this.saveSlot({ ...freshSlot, status: 'conflict', lastError: mergeRes.stderr.trim(), updatedAt: new Date().toISOString() });
+      const aborted = await execGit(slot.mainRepoPath, ['merge', '--abort']);
+      if (!aborted.ok) throw new Error(`${mergeRes.stderr.trim()} ${aborted.stderr.trim()}`);
       return {
         ok: false,
         slotId,
@@ -607,7 +650,8 @@ export class WorktreeSlotManager {
     }
 
     const headHashRes = await execGit(slot.mainRepoPath, ['rev-parse', '--short', 'HEAD']);
-    const mergedCommit = headHashRes.ok ? headHashRes.stdout.trim() : undefined;
+    if (!headHashRes.ok) throw new Error(headHashRes.stderr.trim());
+    const mergedCommit = headHashRes.stdout.trim();
 
     // 5. Record permanent `doNotRevert` decision so subsequent agents preserve merged intent
     const decisionRecorded =
@@ -616,32 +660,25 @@ export class WorktreeSlotManager {
         : this.arbiter.addDecision({
             repoKey: slot.repoKey,
             scopeGlobs: freshSlot.changedFiles,
-            summary: `[Merged ${mergedCommit ?? slot.slotId}] ${slot.taskTitle} — ${slot.intentSummary}`,
+            summary: `[Merged ${mergedCommit}] ${slot.taskTitle} — ${slot.intentSummary}`,
             doNotRevert: true,
             authorRunId: slot.ownerRunId,
             authorLabel: slot.agentId || 'osmat',
           });
 
-    let cleanedUp = false;
-    if (opts?.cleanupAfterMerge !== false) {
-      const rm = await this.removeSlot(slotId, { markStatus: 'merged' });
-      cleanedUp = rm.ok;
-    } else {
-      this.saveSlot({ ...freshSlot, status: 'merged', conflictFiles: [], lastError: undefined, updatedAt: new Date().toISOString() });
-      if (slot.ownerRunId) this.arbiter.releaseLease(slot.ownerRunId);
-    }
-
-    return {
-      ok: true,
-      slotId,
-      mergedCommit,
-      baseBranch: slot.baseBranch,
-      decisionRecorded,
-      cleanedUp,
-    };
+    return { ok: true, slotId, mergedCommit, baseBranch: slot.baseBranch, decisionRecorded, cleanedUp: false };
   }
 
   async removeSlot(
+    slotId: string,
+    opts?: { markStatus?: 'removed' | 'merged' },
+  ): Promise<{ ok: boolean; error?: string }> {
+    const initial = this.getSlot(slotId);
+    if (!initial) return { ok: false, error: `Slot "${slotId}" not found.` };
+    return this.runQueuedPerRepo(initial.repoKey, () => this.removeSlotSerialized(slotId, opts));
+  }
+
+  private async removeSlotSerialized(
     slotId: string,
     opts?: { markStatus?: 'removed' | 'merged' },
   ): Promise<{ ok: boolean; error?: string }> {
@@ -650,22 +687,16 @@ export class WorktreeSlotManager {
 
     try {
       await this.onBeforeRemoveSlot?.(slot.worktreePath);
-    } catch { /* best effort process teardown */ }
-
-    // CRITICAL Windows safety: unlink node_modules junction BEFORE touching the worktree directory!
-    safeUnlinkJunctionOrSymlink(join(slot.worktreePath, 'node_modules'));
-
-    if (existsSync(slot.worktreePath)) {
-      const rmWt = await execGit(slot.mainRepoPath, ['worktree', 'remove', '--force', slot.worktreePath]);
-      if (!rmWt.ok && existsSync(slot.worktreePath)) {
-        try {
-          rmSync(slot.worktreePath, { recursive: true, force: true });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.saveSlot({ ...slot, status: 'error', lastError: msg, updatedAt: new Date().toISOString() });
-          return { ok: false, error: `Failed to remove worktree directory: ${msg}` };
-        }
+      if (existsSync(slot.worktreePath)) {
+        safeUnlinkJunctionOrSymlink(join(slot.worktreePath, 'node_modules'));
+        const removed = await execGit(slot.mainRepoPath, ['worktree', 'remove', '--force', slot.worktreePath]);
+        if (!removed.ok) throw new Error(removed.stderr.trim());
       }
+    } catch (err) {
+      let error = err instanceof Error ? err.message : String(err);
+      if (!restoreSlotLink(slot)) error += ' Failed to restore node_modules link.';
+      this.saveSlot({ ...slot, status: 'error', lastError: error, updatedAt: new Date().toISOString() });
+      return { ok: false, error };
     }
     await execGit(slot.mainRepoPath, ['worktree', 'prune']);
 
@@ -676,13 +707,22 @@ export class WorktreeSlotManager {
       this.arbiter.releaseLease(slot.ownerRunId);
     }
 
+    const nextStatus = opts?.markStatus ?? (slot.status === 'merged' ? 'merged' : 'removed');
     this.saveSlot({
       ...slot,
-      status: opts?.markStatus ?? 'removed',
+      status: nextStatus,
       conflictFiles: [],
+      conflictIntents: [],
       lastError: undefined,
       updatedAt: new Date().toISOString(),
     });
     return { ok: true };
   }
+}
+
+function restoreSlotLink(slot: WorktreeSlotRecord): boolean {
+  if (!slot.linkedNodeModules || !existsSync(slot.worktreePath)) return true;
+  if (existsSync(join(slot.worktreePath, 'node_modules'))) return true;
+  slot.linkedNodeModules = tryLinkNodeModules(slot.mainRepoPath, slot.worktreePath);
+  return slot.linkedNodeModules;
 }

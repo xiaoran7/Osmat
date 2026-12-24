@@ -4,18 +4,32 @@
  * whenever an AgentHub workstation/agent target is selected — matching AgentHub Web parity.
  * Author: Tanner
  */
-import { useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import {
   formatRemoteModelTriggerLabel,
   type RemoteAgentModelChoice,
 } from '../lib/agenthubWorkspaceFormat';
-import { useComposerPopoverStyle } from './ComposerModelPopover';
+import { useComposerPopoverFocus, useComposerPopoverStyle } from './ComposerModelPopover';
 import { ComposerModelControl } from './ComposerEffortOptions';
+import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { IconCheck, IconClose, IconImage, IconPaperclip, IconSearch, IconSlash, IconSpark, IconStop } from './Icons';
 import { ComposerPermissionButton } from './ComposerToolbar';
 import { ModelVendorIcon } from './ModelVendorIcon';
 import { COMPOSER_PERMISSIONS, type ComposerPermission } from '../lib/composerPermissions';
+
+function navigateMenu(event: KeyboardEvent<HTMLDivElement>) {
+  if (event.nativeEvent.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+  const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role^="menuitem"]:enabled'));
+  const index = items.findIndex(item => item === event.target);
+  if (index < 0) return;
+  event.preventDefault();
+  const step = event.key === 'ArrowDown' ? 1 : -1;
+  if (event.key === 'Home') items[0]?.focus();
+  else if (event.key === 'End') items.at(-1)?.focus();
+  else items[(index + step + items.length) % items.length]?.focus();
+}
 
 function RemoteModelList({
   options,
@@ -33,6 +47,8 @@ function RemoteModelList({
   onClose: () => void;
 }) {
   const [query, setQuery] = useState('');
+  const menu = useRef<HTMLDivElement>(null);
+  const imeGuard = useImeCompositionGuard({ scopeKey: agentLabel });
 
   const trimmed = query.trim();
   const filtered = useMemo(() => {
@@ -56,9 +72,17 @@ function RemoteModelList({
         <input
           type="search"
           value={query}
+          {...imeGuard.inputProps}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing) return;
+            if (imeGuard.isComposingKeyEvent(e)) return;
+            if (e.key === 'ArrowDown') {
+              const first = menu.current?.querySelector<HTMLButtonElement>('button:enabled');
+              if (first) {
+                e.preventDefault();
+                first.focus();
+              }
+            }
             if (e.key === 'Enter' && trimmed) {
               e.preventDefault();
               const pick = filtered[0]?.id ?? trimmed;
@@ -75,7 +99,7 @@ function RemoteModelList({
           </button>
         ) : null}
       </div>
-      <div className="composer-ws-list" role="menu" aria-label={agentLabel}>
+      <div ref={menu} className="composer-ws-list" role="menu" aria-label={agentLabel} onKeyDown={navigateMenu}>
         {filtered.map((opt) => {
           const active = selectedModelId === opt.id;
           return (
@@ -108,6 +132,8 @@ function RemoteModelList({
         {canOfferCustom ? (
           <button
             type="button"
+            role="menuitemradio"
+            aria-checked={false}
             className="composer-ws-item"
             onClick={() => {
               onSelectModel(trimmed);
@@ -195,21 +221,32 @@ export function ComposerRemoteLaunchPermissionControl({
   onCloseMenu: () => void;
 }) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const isOpen = openMenu === 'remote-permission';
   const boxStyle = useComposerPopoverStyle({
-    open: openMenu === 'remote-permission', anchorRef: wrapRef, composerCardRef,
+    open: isOpen, anchorRef: wrapRef, composerCardRef,
     isMobile, desiredDesktopWidth: 252, align: 'end',
+  });
+  useComposerPopoverFocus({
+    open: isOpen,
+    ready: Boolean(boxStyle),
+    containerRef: popoverRef,
+    triggerRef: wrapRef,
+    onEscape: onCloseMenu,
   });
 
   return (
     <div ref={wrapRef} className="composer-tier-wrap" data-composer-popover="remote-perm-trigger">
-      <ComposerPermissionButton mode={permissionMode} isEn={isEn} open={openMenu === 'remote-permission'}
+      <ComposerPermissionButton mode={permissionMode} isEn={isEn} open={isOpen}
         onClick={() => onToggleMenu('remote-permission')} />
-      {openMenu === 'remote-permission' && typeof document !== 'undefined'
+      {isOpen && typeof document !== 'undefined'
         ? createPortal(
             <div
+              ref={popoverRef}
               data-composer-popover="remote-permission"
               className="remote-attach-popover composer-ws-popover is-portaled"
               role="menu"
+              onKeyDown={navigateMenu}
               aria-label={isEn ? 'Permission mode' : '权限模式'}
               style={boxStyle ?? { position: 'fixed', left: 12, right: 12, bottom: 92, visibility: 'hidden' }}
             >
@@ -250,6 +287,7 @@ export function ComposerRemoteLaunchPermissionControl({
 export function AgentHubComposerPopover({
   openPopover,
   popoverRef,
+  triggerRef,
   popoverStyle,
   isEn,
   permissionMode,
@@ -262,6 +300,7 @@ export function AgentHubComposerPopover({
 }: {
   openPopover: 'attach' | 'perm' | null;
   popoverRef: RefObject<HTMLDivElement | null>;
+  triggerRef?: RefObject<HTMLElement | null>;
   popoverStyle: CSSProperties | null;
   isEn: boolean;
   permissionMode: ComposerPermission;
@@ -272,6 +311,14 @@ export function AgentHubComposerPopover({
   onSelectPermission: (next: ComposerPermission) => void;
   onClose: () => void;
 }) {
+  useComposerPopoverFocus({
+    open: Boolean(openPopover),
+    ready: Boolean(popoverStyle),
+    containerRef: popoverRef,
+    triggerRef,
+    focusKey: openPopover,
+    onEscape: onClose,
+  });
   if (!openPopover || typeof document === 'undefined') return null;
   const fallbackPos: CSSProperties = { position: 'fixed', left: 12, right: 12, bottom: 92, visibility: 'hidden' };
 
@@ -282,6 +329,7 @@ export function AgentHubComposerPopover({
         data-ah-composer-popover="attach"
         className="ah-composer-popover is-portaled"
         role="menu"
+        onKeyDown={navigateMenu}
         aria-label={isEn ? 'Attachments and commands' : '附件与快捷入口'}
         style={popoverStyle ?? fallbackPos}
       >
@@ -308,6 +356,7 @@ export function AgentHubComposerPopover({
         data-ah-composer-popover="perm"
         className="ah-composer-popover is-portaled"
         role="menu"
+        onKeyDown={navigateMenu}
         aria-label={isEn ? 'Permission mode' : '权限模式'}
         style={popoverStyle ?? fallbackPos}
       >

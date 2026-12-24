@@ -62,6 +62,31 @@ internal object SessionStoreSupport {
     private val entrySeq = AtomicLong(1L)
     private val json = Json { ignoreUnknownKeys = true }
     private val PLACEHOLDER_TITLES = setOf("New Session", "新建对话", "Untitled", "Mobile Session")
+    private val WHITESPACE_REGEX = Regex("\\s+")
+
+    fun retainSessions(
+        records: List<SecureConfigStore.StoredSessionRecord>,
+        maxSessions: Int = MAX_SESSIONS,
+    ): List<SecureConfigStore.StoredSessionRecord> {
+        val pinned = records.filter { it.pinned }.sortedByDescending { it.updatedAt }
+        val remainingSlots = maxOf(0, maxSessions - pinned.size)
+        if (remainingSlots == 0) return pinned
+        val unpinnedActive = records.filter { !it.pinned && !it.archived }.sortedByDescending { it.updatedAt }
+        val unpinnedArchived = records.filter { !it.pinned && it.archived }.sortedByDescending { it.updatedAt }
+        val retainedUnpinned = (unpinnedActive + unpinnedArchived).take(remainingSlots)
+        return pinned + retainedUnpinned
+    }
+
+    internal fun deriveLastPreview(record: SecureConfigStore.StoredSessionRecord): String {
+        for (i in record.messages.lastIndex downTo 0) {
+            val msg = record.messages[i]
+            if ((msg.role == "assistant" || msg.role == "user") && msg.content.isNotEmpty()) {
+                val collapsed = msg.content.replace(WHITESPACE_REGEX, " ").trim()
+                if (collapsed.isNotEmpty()) return collapsed.take(140)
+            }
+        }
+        return ""
+    }
 
     fun isPlaceholderTitle(title: String) = title.isBlank() || title in PLACEHOLDER_TITLES
 
@@ -84,17 +109,44 @@ internal object SessionStoreSupport {
     fun trimMessagesAtTurnBoundary(
         messages: List<SecureConfigStore.StoredSessionMessage>,
         maxMessages: Int = MAX_STRUCTURED_MESSAGES_PER_SESSION,
+        activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
     ): List<SecureConfigStore.StoredSessionMessage> {
         if (messages.size <= maxMessages) return messages
         val checkpoint = messages.indexOfLast { it.role == "compaction" }
         var start = messages.size - maxMessages
-        // Reserve room for an older checkpoint before choosing a complete recent turn.
+        // Keep the last checkpoint even when snapping forward to a newer user turn.
         if (checkpoint in 0 until start) start++
-        val user = (start until messages.size).firstOrNull { messages[it].role == "user" }
-        if (user != null && user < messages.lastIndex) start = user
-        else while (start < messages.size && isToolRole(messages[start].role)) start++
+        val user = (start until messages.lastIndex).firstOrNull { messages[it].role == "user" }
+        var anchor = checkpoint
+        if (user != null) start = user
+        else if (checkpoint < 0) {
+            // No full user turn fits. Pin the request that owns the retained assistant batches.
+            anchor = (start - 1 downTo 0).firstOrNull { messages[it].role == "user" } ?: -1
+            if (anchor >= 0) start++
+        }
+        while (start < messages.size && isToolRole(messages[start].role)) start++
+        if (checkpoint in 0 until start) {
+            val tail = messages.drop(start)
+            val anchorMsg = if (PcSessionContextSupport.hasFoldablePcControl(messages, checkpoint + 1, start, activeAccount)) {
+                PcSessionContextSupport.foldDroppedPcControlAnchor(messages[checkpoint], messages, checkpoint + 1, start, activeAccount)
+            } else {
+                messages[checkpoint]
+            }
+            return listOf(anchorMsg) + tail
+        }
+        if (checkpoint < 0 && maxMessages > 1 && PcSessionContextSupport.hasFoldablePcControl(messages, 0, start, activeAccount)) {
+            if (messages.size - start >= maxMessages) {
+                var nextStart = (messages.size - maxMessages + 1).coerceAtLeast(start + 1)
+                val nextUser = (nextStart until messages.lastIndex).firstOrNull { messages[it].role == "user" }
+                if (nextUser != null) nextStart = nextUser
+                while (nextStart < messages.size && isToolRole(messages[nextStart].role)) nextStart++
+                start = nextStart
+            }
+            val compactAnchor = PcSessionContextSupport.foldDroppedPcControlAnchor(null, messages, 0, start, activeAccount)
+            return listOf(compactAnchor) + messages.drop(start)
+        }
         val tail = messages.drop(start)
-        return if (checkpoint in 0 until start) listOf(messages[checkpoint]) + tail else tail
+        return if (anchor in 0 until start) listOf(messages[anchor]) + tail else tail
     }
 
     fun appendStructuredMessagesToList(
@@ -104,6 +156,7 @@ internal object SessionStoreSupport {
         newMessages: List<SecureConfigStore.StoredSessionMessage>,
         todos: List<SecureConfigStore.StoredTodoItem>? = null,
         titleHint: String? = null,
+        activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
     ): Pair<SecureConfigStore.StoredSessionRecord, List<SecureConfigStore.StoredSessionRecord>> {
         val now = System.currentTimeMillis()
         val mutable = existing.toMutableList()
@@ -126,7 +179,7 @@ internal object SessionStoreSupport {
                 merged.add(msg)
             }
         }
-        val trimmedMsgs = trimMessagesAtTurnBoundary(merged, MAX_STRUCTURED_MESSAGES_PER_SESSION)
+        val trimmedMsgs = trimMessagesAtTurnBoundary(merged, MAX_STRUCTURED_MESSAGES_PER_SESSION, activeAccount)
 
         val currentTitle = current?.title?.trim().orEmpty()
         val shouldDeriveTitle = isPlaceholderTitle(currentTitle)
@@ -137,7 +190,7 @@ internal object SessionStoreSupport {
         } else {
             currentTitle.ifEmpty { "Mobile Session" }
         }
-        val latestTs = maxOf(now, normalizedIncoming.lastOrNull()?.timestampMs ?: now)
+        val latestTs = maxOf(now, current?.updatedAt ?: 0L, normalizedIncoming.lastOrNull()?.timestampMs ?: now)
         val resolvedModel = modelId.trim().ifEmpty { current?.modelId.orEmpty() }
         val updated = SecureConfigStore.StoredSessionRecord(
             id = sessionId,
@@ -155,7 +208,7 @@ internal object SessionStoreSupport {
             todos = todos ?: current?.todos.orEmpty(),
         )
         if (idx >= 0) mutable[idx] = updated else mutable.add(0, updated)
-        val sorted = mutable.sortedByDescending { it.updatedAt }.take(MAX_SESSIONS)
+        val sorted = retainSessions(mutable)
         return updated to sorted
     }
 
@@ -183,10 +236,11 @@ internal object SessionStoreSupport {
             modelId = modelId?.trim()?.ifEmpty { defaultModelId } ?: defaultModelId,
             createdAt = now, updatedAt = now,
         )
+        val nextUpdatedAt = if (archived == true) base.updatedAt else maxOf(now, base.updatedAt)
         val updated = base.copy(
             title = cleanTitle ?: base.title,
             modelId = modelId?.trim()?.takeIf { current != null || it.isNotEmpty() } ?: base.modelId,
-            updatedAt = now,
+            updatedAt = nextUpdatedAt,
             pinned = pinned ?: base.pinned,
             archived = archived ?: base.archived,
             harnessMode = harnessMode?.trim()?.ifEmpty { base.harnessMode } ?: base.harnessMode,
@@ -196,7 +250,7 @@ internal object SessionStoreSupport {
             todos = todos ?: base.todos,
         )
         if (idx >= 0) mutable[idx] = updated else mutable.add(0, updated)
-        val sorted = mutable.sortedByDescending { it.updatedAt }.take(MAX_SESSIONS)
+        val sorted = retainSessions(mutable)
         return updated to sorted
     }
 
@@ -372,7 +426,7 @@ internal object SessionStoreSupport {
         val mutable = existing.toMutableList()
         val dupIdx = mutable.indexOfFirst { it.id == id }
         if (dupIdx >= 0) mutable[dupIdx] = branched else mutable.add(0, branched)
-        val sorted = mutable.sortedByDescending { it.updatedAt }.take(MAX_SESSIONS)
+        val sorted = retainSessions(mutable)
         return branched to sorted
     }
 
@@ -431,6 +485,9 @@ internal object SessionStoreSupport {
             put("entries", buildSessionTreeEntriesJson(record))
         } else {
             put("summary", true)
+            put("summaryOnly", true)
+            put("entryCount", projectEntries(record, collectJson = null).size)
+            put("lastPreview", deriveLastPreview(record))
             put("entries", buildJsonArray {})
         }
     }
@@ -646,5 +703,93 @@ internal object SessionStoreSupport {
                 buildJsonObject { put("ok", false); put("error", err.message ?: "memory_limit_exceeded"); put("chars", current.length); put("maxChars", cap) }
             },
         )
+    }
+
+    data class SessionSearchHit(
+        val sessionId: String,
+        val title: String,
+        val updatedAt: String,
+        val snippet: String,
+        val entryId: String? = null,
+    ) {
+        fun toJson(): JsonObject = buildJsonObject {
+            put("sessionId", sessionId)
+            put("title", title)
+            put("updatedAt", updatedAt)
+            put("snippet", snippet)
+            if (!entryId.isNullOrBlank()) put("entryId", entryId)
+        }
+    }
+
+    fun extractSearchSnippet(raw: String, query: String, maxLen: Int = 180): String {
+        val cleaned = raw.replace(Regex("\\s+"), " ").trim()
+        if (cleaned.length <= maxLen) return cleaned
+        val idx = cleaned.indexOf(query, ignoreCase = true)
+        if (idx < 0) return cleaned.take(maxLen - 1).trimEnd() + "…"
+        val halfBefore = (maxLen - query.length).coerceAtLeast(0) / 3
+        val start = (idx - halfBefore).coerceAtLeast(0)
+        val end = (start + maxLen).coerceAtMost(cleaned.length)
+        val adjustedStart = (end - maxLen).coerceAtLeast(0)
+        val prefix = if (adjustedStart > 0) "…" else ""
+        val suffix = if (end < cleaned.length) "…" else ""
+        return prefix + cleaned.substring(adjustedStart, end).trim() + suffix
+    }
+
+    fun searchSessions(
+        sessions: List<SecureConfigStore.StoredSessionRecord>,
+        query: String,
+        limit: Int = 20,
+        offset: Int = 0,
+    ): List<SessionSearchHit> {
+        val clean = query.trim()
+        if (clean.isEmpty()) return emptyList()
+        val capped = limit.coerceIn(1, 100)
+        val safeOffset = offset.coerceAtLeast(0)
+        val allHits = ArrayList<SessionSearchHit>()
+
+        for (record in sessions) {
+            val updatedIso = Instant.ofEpochMilli(record.updatedAt).toString()
+            var matchedMessage = false
+            var projectedByMsgIdx: Map<Int, String>? = null
+            for (idx in record.messages.indices.reversed()) {
+                val msg = record.messages[idx]
+                val body = when {
+                    msg.content.contains(clean, ignoreCase = true) -> msg.content
+                    extractEffectiveThinking(msg).contains(clean, ignoreCase = true) -> extractEffectiveThinking(msg)
+                    else -> null
+                } ?: continue
+                if (projectedByMsgIdx == null) {
+                    val refs = projectEntries(record)
+                    projectedByMsgIdx = refs
+                        .groupBy { it.messageIndex }
+                        .mapValues { (_, list) ->
+                            list.firstOrNull { it.kind != "tool_call" }?.entryId ?: list.first().entryId
+                        }
+                }
+                val entryId = projectedByMsgIdx[idx] ?: msg.entryId.ifBlank { "${record.id}_msg_$idx" }
+                allHits.add(
+                    SessionSearchHit(
+                        sessionId = record.id,
+                        title = record.title,
+                        updatedAt = updatedIso,
+                        snippet = extractSearchSnippet(body, clean),
+                        entryId = entryId,
+                    ),
+                )
+                matchedMessage = true
+            }
+            if (!matchedMessage && record.title.contains(clean, ignoreCase = true)) {
+                allHits.add(
+                    SessionSearchHit(
+                        sessionId = record.id,
+                        title = record.title,
+                        updatedAt = updatedIso,
+                        snippet = extractSearchSnippet(record.title, clean),
+                        entryId = null,
+                    ),
+                )
+            }
+        }
+        return allHits.drop(safeOffset).take(capped)
     }
 }

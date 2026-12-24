@@ -133,14 +133,14 @@ export interface MagpieUsageBucket {
 export interface MagpieUsageSummaryResponse {
   ok: boolean;
   window: string;
-  requests: number;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-  totalTokens: number;
-  costUsd: number;
-  errors: number;
+  requests: number | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens: number | null;
+  cacheWriteTokens: number | null;
+  totalTokens: number | null;
+  costUsd: number | null;
+  errors: number | null;
   byModel: MagpieUsageBucket[];
   byProvider: MagpieUsageBucket[];
   byAccount: MagpieUsageBucket[];
@@ -174,8 +174,8 @@ export interface MagpieUsageLedgerPage {
 
 export interface MagpieConcurrencyResponse {
   ok: boolean;
-  active: number;
-  waiting: number;
+  active: number | null;
+  waiting: number | null;
   requests: Array<Record<string, unknown>>;
   keys: Array<Record<string, unknown>>;
   tools: Array<Record<string, unknown>>;

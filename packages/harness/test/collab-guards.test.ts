@@ -10,6 +10,7 @@ import {
   evaluateWriteScope,
   formatStaleConflictFeedback,
   formatWorkspaceDecisionsDelta,
+  normalizeCollabRelPath,
   parseOsc7501Status,
   recommendCollabDispatchMode,
 } from '../src/collab-guards.js';
@@ -37,6 +38,47 @@ describe('Multi-Agent Collaboration Guardrails (isomorphic)', () => {
     expect(evaluateWriteScope('package.json', { allowGlobs: ['package.json'] }).allowed).toBe(true);
     // Explicit allowHotspots opt-in permits wildcard edits
     expect(evaluateWriteScope('package.json', { allowGlobs: ['**'], allowHotspots: true }).allowed).toBe(true);
+  });
+
+  it('collapses dot and parent segments lexically and fails closed on root-escaping paths', () => {
+    expect(normalizeCollabRelPath('packages/harness/./src/./collab-guards.ts')).toBe('packages/harness/src/collab-guards.ts');
+    expect(normalizeCollabRelPath('packages/harness/src/../src/collab-guards.ts')).toBe('packages/harness/src/collab-guards.ts');
+    expect(normalizeCollabRelPath('packages\\harness\\..\\..\\package.json')).toBe('package.json');
+    expect(normalizeCollabRelPath('../outside.ts')).toBe('');
+    expect(normalizeCollabRelPath('packages/../../outside.ts')).toBe('');
+    expect(normalizeCollabRelPath('a/..')).toBe('');
+    expect(normalizeCollabRelPath('.')).toBe('');
+    expect(normalizeCollabRelPath('.env')).toBe('.env');
+    expect(normalizeCollabRelPath('src/foo..bar.ts')).toBe('src/foo..bar.ts');
+
+    const scope = { allowGlobs: ['packages/harness/**'] };
+    expect(evaluateWriteScope('packages/harness/./src/collab-guards.ts', scope).allowed).toBe(true);
+    expect(evaluateWriteScope('packages/harness/src/../src/collab-guards.ts', scope).allowed).toBe(true);
+
+    const escapedScope = evaluateWriteScope('packages/harness/../../package.json', scope);
+    expect(escapedScope.allowed).toBe(false);
+    expect(escapedScope.code).toBe('OUT_OF_SCOPE');
+
+    const escapedHotspot = evaluateWriteScope('packages/harness/../../package.json', { allowGlobs: ['**'] });
+    expect(escapedHotspot.allowed).toBe(false);
+    expect(escapedHotspot.code).toBe('HOTSPOT_PROTECTED');
+
+    const rootEscape = evaluateWriteScope('../outside.ts', { allowGlobs: ['**'], allowHotspots: true });
+    expect(rootEscape.allowed).toBe(false);
+    expect(rootEscape.code).toBe('OUT_OF_SCOPE');
+  });
+
+  it('rejects absolute paths and does not collapse wildcard parents into broader scopes', () => {
+    for (const path of ['/etc/file', '\\root', 'C:\\file', 'c:file', '//host/share', 'src/file\0']) {
+      expect(normalizeCollabRelPath(path)).toBe('');
+    }
+    const malformed = { allowGlobs: ['src/**/../*.ts'] };
+    expect(evaluateWriteScope('src/a.ts', malformed).allowed).toBe(false);
+    expect(doWriteScopesOverlap(malformed, { allowGlobs: ['src/**'] })).toBe(false);
+    const scope = { allowGlobs: ['src\\lib\\..\\features\\**\\a?.ts'] };
+    expect(evaluateWriteScope('src/features/sub/ab.ts', scope).allowed).toBe(true);
+    expect(doWriteScopesOverlap(scope, { allowGlobs: ['src/features/sub'] })).toBe(true);
+    expect(doWriteScopesOverlap(scope, { allowGlobs: ['src/other'] })).toBe(false);
   });
 
   it('detects overlapping vs disjoint WriteScopes accurately', () => {
@@ -97,6 +139,244 @@ describe('Multi-Agent Collaboration Guardrails (isomorphic)', () => {
     expect(detectDestructiveGitCommand('git add -A && git commit -m "slot"', 'isolated_worktree').blocked).toBe(false);
     expect(detectDestructiveGitCommand('git push origin main', 'isolated_worktree').blocked).toBe(true);
     expect(detectDestructiveGitCommand('git checkout main', 'isolated_worktree').blocked).toBe(true);
+  });
+
+  it('blocks non-git shell mutations in readonly mode with READONLY_MODE while preserving safe reads and tests', () => {
+    for (const cmd of [
+      'echo x > src/ui.ts',
+      'echo x >> src/ui.ts',
+      'printf hi | tee src/ui.ts',
+      'rm src/ui.ts',
+      'mv src/ui.ts src/ui2.ts',
+      'cp src/auth.ts src/ui.ts',
+      "sed -i 's/a/b/' src/ui.ts",
+      "perl -pi -e 's/a/b/' src/ui.ts",
+      'touch src/new.ts',
+      'mkdir -p src/newdir',
+      'chmod 644 src/ui.ts',
+      'chown root src/ui.ts',
+      'ln -s src/auth.ts src/link.ts',
+      'truncate -s 0 src/ui.ts',
+      'dd if=/dev/zero of=src/ui.ts bs=1 count=1',
+      'install src/auth.ts src/ui.ts',
+      'node -e "require(\'fs\').writeFileSync(\'src/ui.ts\', \'x\')"',
+      'python3 -c "open(\'src/ui.ts\', \'w\').write(\'x\')"',
+      'sh -c "echo x > src/ui.ts"',
+      'echo $(rm src/ui.ts)',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('READONLY_MODE');
+    }
+
+    // Mutating git commands in readonly keep DESTRUCTIVE_GIT_BLOCKED
+    expect(detectDestructiveGitCommand('git commit -m "x"', 'readonly').code).toBe('DESTRUCTIVE_GIT_BLOCKED');
+
+    // Safe read and test commands remain allowed
+    for (const cmd of [
+      'cat src/auth.ts',
+      'ls -la src',
+      'rg "login" src/',
+      'git status --short',
+      'git diff src/auth.ts',
+      'npm test',
+      'npx vitest run 2>&1',
+      'vitest run >/dev/null 2>&1',
+      'rg "foo > bar" src/ 2>/dev/null',
+      "sed -n '1,20p' src/auth.ts",
+      'node -e "console.log(1)"',
+      'sh -c "git status"',
+    ]) {
+      expect(detectDestructiveGitCommand(cmd, 'readonly').blocked, cmd).toBe(false);
+    }
+  });
+
+  it('enforces writeScope, protected hotspots, and fail-closed dynamic targets in scoped_shared mode', () => {
+    const authScope = { allowGlobs: ['src/auth.ts', 'src/auth/**'] };
+    const wildcardScope = { allowGlobs: ['**'] };
+
+    // In-scope mutations are allowed
+    for (const cmd of [
+      'echo x > src/auth.ts',
+      'echo x >> src/auth/helper.ts',
+      'printf hi | tee src/auth.ts',
+      "sed -i 's/v1/v2/' src/auth.ts",
+      'git mv src/auth.ts src/auth/main.ts',
+      'git rm src/auth/old.ts',
+      'cp src/ui.ts src/auth/copy.ts',
+      'rm src/auth/temp.ts',
+      'cat src/ui.ts 2>&1 >/dev/null',
+    ]) {
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', authScope).blocked, cmd).toBe(false);
+    }
+
+    // Out-of-scope mutations return OUT_OF_SCOPE
+    for (const cmd of [
+      'git mv src/ui.ts src/ui-renamed.ts',
+      'git mv src/auth.ts src/ui.ts',
+      'git rm src/ui.ts',
+      'echo x > src/ui.ts',
+      'echo x >> src/ui.ts',
+      'printf hi | tee src/ui.ts',
+      'rm src/ui.ts',
+      'mv src/ui.ts src/ui2.ts',
+      "sed -i 's/v1/v2/' src/ui.ts",
+      'cd src && rm ui.ts',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared', authScope);
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('OUT_OF_SCOPE');
+    }
+
+    // Protected hotspots under wildcard scope return HOTSPOT_PROTECTED
+    for (const cmd of [
+      'echo "{}" > package.json',
+      'git rm package.json',
+      'git mv src/auth.ts package.json',
+      "sed -i 's/1/2/' CHANGELOG.md",
+      'rm packages/protocol/src/collaboration.ts',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared', wildcardScope);
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('HOTSPOT_PROTECTED');
+    }
+
+    // Unparseable / dynamic / inline-script targets fail closed with OUT_OF_SCOPE
+    for (const cmd of [
+      'echo x > "$TARGET"',
+      'rm $FILE',
+      'mv $(echo src/ui.ts) src/auth.ts',
+      'git rm src/*.ts',
+      'sh -c "$CMD"',
+      'node -e "require(\'fs\').writeFileSync(\'src/ui.ts\', \'x\')"',
+      'python3 -c "open(\'src/ui.ts\', \'w\').write(\'x\')"',
+      'find src | xargs rm',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared', authScope);
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('OUT_OF_SCOPE');
+    }
+  });
+
+  it('blocks Windows PowerShell/CMD mutators and nested interpreters in readonly and scoped_shared modes', () => {
+    const authScope = { allowGlobs: ['src/auth.ts'] };
+    const wildcardScope = { allowGlobs: ['**'] };
+
+    // Readonly blocks PowerShell/CMD file mutations, nested scripts, and .NET IO calls
+    for (const cmd of [
+      'Set-Content src/auth.ts "hack"',
+      'Add-Content -Path src\\auth.ts -Value "line"',
+      'Clear-Content src/auth.ts',
+      'echo hi | Out-File src/auth.ts',
+      'echo hi | Tee-Object -FilePath src/auth.ts',
+      'Remove-Item src/auth.ts -Force',
+      'Copy-Item src/a.ts -Destination src/auth.ts',
+      'Move-Item src/auth.ts src/other.ts',
+      'Rename-Item src/auth.ts other.ts',
+      'New-Item -Path src -Name auth.ts -ItemType File',
+      '[IO.File]::WriteAllText("src/auth.ts", "x")',
+      '[System.IO.File]::Delete("src/auth.ts")',
+      'New-Object System.IO.StreamWriter("src/auth.ts")',
+      'powershell -NoProfile -Command "Set-Content src/auth.ts hi"',
+      'pwsh -c "Remove-Item src/auth.ts"',
+      'powershell.exe -EncodedCommand UwBlAHQALQBDAG8AbgB0AGUAbgB0AA==',
+      'powershell -File scripts/mutate.ps1',
+      'cmd /c del /f /q src\\auth.ts',
+      'cmd.exe /c "echo hi > src\\auth.ts"',
+      'Invoke-Expression $script',
+      'Invoke-WebRequest https://example.com -OutFile src/auth.ts',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('READONLY_MODE');
+    }
+
+    // Safe PowerShell read-only commands and $null redirections stay allowed
+    for (const cmd of [
+      'Get-Content src/auth.ts',
+      'Get-ChildItem src',
+      'Select-String -Pattern foo src/auth.ts',
+      'npm test 2>$null',
+      'echo hi | Tee-Object -Variable captured',
+      'powershell -NoProfile -Command "Get-Content src/auth.ts"',
+      'cmd /c "dir src"',
+      'echo "[IO.File]::WriteAllText(\'a\',\'b\')"',
+    ]) {
+      expect(detectDestructiveGitCommand(cmd, 'readonly').blocked, cmd).toBe(false);
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', authScope).blocked, cmd).toBe(false);
+    }
+
+    // scoped_shared allows in-scope PowerShell/CMD writes
+    for (const cmd of [
+      'Set-Content -Path src\\auth.ts -Value "ok"',
+      'Out-File -FilePath src/auth.ts',
+      'Copy-Item src/base.ts -Destination src/auth.ts',
+      'New-Item -Path src -Name auth.ts -ItemType File',
+      'powershell -Command "Set-Content src/auth.ts ok"',
+      'cmd /c del src\\auth.ts',
+    ]) {
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', authScope).blocked, cmd).toBe(false);
+    }
+
+    // scoped_shared blocks out-of-scope, hotspot, and unparseable/dynamic Windows writes
+    for (const cmd of [
+      'Set-Content src/other.ts "bad"',
+      'Add-Content -Path src\\other.ts -Value "bad"',
+      'Remove-Item src/auth.ts,src/other.ts',
+      'Move-Item src/auth.ts src/other.ts',
+      'Rename-Item src/auth.ts other.ts',
+      'Copy-Item -Destination src/other.ts -Path src/auth.ts',
+      'pwsh -Command "Out-File src/other.ts"',
+      'cmd /c del /q src\\other.ts',
+      'cmd /c del %TARGET%',
+      '[IO.File]::WriteAllText("src/auth.ts", "x")',
+      'powershell -EncodedCommand UwBlAHQALQBDAG8AbgB0AGUAbgB0AA==',
+      'powershell -File scripts/edit.ps1',
+      'Set-Content -Value "missing-path"',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared', authScope);
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('OUT_OF_SCOPE');
+    }
+
+    for (const cmd of [
+      'Set-Content package.json "{}"',
+      'powershell -Command "Out-File package.json"',
+      'cmd /c del package.json',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared', wildcardScope);
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('HOTSPOT_PROTECTED');
+    }
+  });
+
+  it('resolves relative shell targets against caller cwd in scoped_shared mode', () => {
+    const harnessScope = { allowGlobs: ['packages/harness/**'] };
+    const rootIndexScope = { allowGlobs: ['index.ts'] };
+    const wildcardScope = { allowGlobs: ['**'] };
+
+    // Inside packages/harness, writing index.ts maps to packages/harness/index.ts
+    expect(detectDestructiveGitCommand('echo x > index.ts', 'scoped_shared', harnessScope, 'packages/harness').blocked).toBe(false);
+    expect(
+      detectDestructiveGitCommand('powershell -Command "Set-Content index.ts x"', 'scoped_shared', harnessScope, 'packages\\harness').blocked,
+    ).toBe(false);
+
+    // Same command fails when writeScope only allows repo-root index.ts
+    const misScoped = detectDestructiveGitCommand('echo x > index.ts', 'scoped_shared', rootIndexScope, 'packages/harness');
+    expect(misScoped.blocked).toBe(true);
+    expect(misScoped.code).toBe('OUT_OF_SCOPE');
+
+    // Traversal from subdir to repo-root hotspot package.json is caught as HOTSPOT_PROTECTED
+    const hotspot = detectDestructiveGitCommand('echo "{}" > ../../package.json', 'scoped_shared', wildcardScope, 'packages/harness');
+    expect(hotspot.blocked).toBe(true);
+    expect(hotspot.code).toBe('HOTSPOT_PROTECTED');
+
+    // Escaping or absolute cwd fails closed
+    for (const badCwd of ['../outside', '/etc', 'C:\\Windows']) {
+      const res = detectDestructiveGitCommand('echo x > index.ts', 'scoped_shared', harnessScope, badCwd);
+      expect(res.blocked, badCwd).toBe(true);
+      expect(res.code, badCwd).toBe('OUT_OF_SCOPE');
+    }
   });
 
   it('formats Intent-CAS anti-revert feedback and tail decision deltas cleanly', () => {

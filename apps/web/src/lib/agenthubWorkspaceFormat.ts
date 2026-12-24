@@ -1,6 +1,6 @@
 /**
  * Osmat — AgentHub Workspace Normalization, Error Banner Formatting & Explicit Remote Agent Helpers.
- * - Transforms opaque runner workspace IDs (`ws-Example-App-...`) + `workspace_labels` into clean,
+ * - Transforms opaque runner workspace IDs (`ws-Agent-Nexus-...`) + `workspace_labels` into clean,
  *   deduplicated, human-readable folder names and paths while retaining wire IDs for command dispatch.
  * - Filters out synthetic temporary / empty `ws-*` workspaces lacking readable paths.
  * - Resolves concrete launchable Agents per runner (never `auto`) with persistent user memory.
@@ -9,6 +9,7 @@
  */
 import { supportedReasoningEffort } from '@osmat/protocol';
 import { MESSAGES } from '../i18n/messages';
+import { getRemotePreferenceScope, hasExplicitRemotePreferenceAccount } from '../state/remoteSessionPreferences';
 import { safeGetStorage, safeSetStorage } from '../utils/experienceContinuity';
 import type { RemoteRunnerInfo } from './agenthubRemoteFold';
 import { getAgentBrandMeta, normalizeAgentProviderId } from './agenthubSessionTree';
@@ -17,7 +18,7 @@ import { isPlatformGatewayBuild } from './platformGateway';
 export interface CleanRunnerWorkspace {
   /** Exact wire workspace ID or path expected by runner `fs_guard` / `connect` command. */
   wireWorkspaceId: string;
-  /** Human-readable folder basename (e.g. `Example-App`). Never an opaque `ws-*` ID. */
+  /** Human-readable folder basename (e.g. `Agent-Nexus`). Never an opaque `ws-*` ID. */
   name: string;
   /** Human-readable normalized directory path (e.g. `D:/Workspace/Project/Example-App`). */
   displayPath: string;
@@ -243,15 +244,21 @@ export function formatRemoteAgentDisplayName(agentId: string | undefined, runner
   return getAgentBrandMeta(raw).label;
 }
 
+const scopedRemoteAgentKey = (runnerId: string) =>
+  `${LS_REMOTE_AGENT_KEY}.${JSON.stringify([getRemotePreferenceScope(), runnerId])}`;
+
 export function readRememberedRemoteAgent(runnerId: string): string {
-  const agent = safeGetStorage('local', `${LS_REMOTE_AGENT_KEY}.${runnerId}`)?.trim();
-  return agent && agent.toLowerCase() !== 'auto' ? agent : '';
+  const scoped = safeGetStorage('local', scopedRemoteAgentKey(runnerId))?.trim();
+  if (scoped && scoped.toLowerCase() !== 'auto') return scoped;
+  if (hasExplicitRemotePreferenceAccount()) return '';
+  const legacy = safeGetStorage('local', `${LS_REMOTE_AGENT_KEY}.${runnerId}`)?.trim();
+  return legacy && legacy.toLowerCase() !== 'auto' ? legacy : '';
 }
 
 export function writeRememberedRemoteAgent(runnerId: string, agentId: string): void {
   const clean = agentId.trim();
   if (!clean || clean.toLowerCase() === 'auto') return;
-  safeSetStorage('local', `${LS_REMOTE_AGENT_KEY}.${runnerId}`, clean);
+  safeSetStorage('local', scopedRemoteAgentKey(runnerId), clean);
 }
 
 /**
@@ -346,6 +353,12 @@ export function formatAgentHubBannerError(rawError: string, isEn = false): Forma
   if (lower.includes('401') || lower.includes('403') || lower.includes('unauthorized') || lower.includes('auth')) {
     return {
       summary: isEn ? `${brand} sign-in expired` : `${brand} 登录已失效，请重新登录`,
+      detail,
+    };
+  }
+  if (lower.includes('429') || lower.includes('rate_limit') || lower.includes('rate limit') || lower.includes('too many requests')) {
+    return {
+      summary: isEn ? `${brand} Gateway rate-limited · retrying…` : `${brand} 网关请求过于频繁，正在退避重试`,
       detail,
     };
   }

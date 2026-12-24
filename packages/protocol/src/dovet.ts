@@ -84,6 +84,7 @@ export interface DovetMessageMeta {
   workspace?: string;
   summary?: string;
   sessionId?: string;
+  clientMessageId?: string;
   role?: string;
   round?: number;
   replyTo?: number;

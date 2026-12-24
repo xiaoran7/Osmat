@@ -1,13 +1,14 @@
-import { memo, useRef, type PointerEvent } from 'react';
+import { memo } from 'react';
 import { useI18n } from '../i18n/messages';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import type { PrimaryStageId } from '../utils/experienceContinuity';
 import { formatLocalizedConnectionLabel } from '../utils/copyLabels';
-import { getActiveCssZoom, handleDesktopDragMouseDown, isTauriDesktopHost } from '../utils/tauriHostBridge';
+import { handleDesktopDragMouseDown, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import { intentPreloadHandlers, preloadCommandPalette, preloadSettingsPage } from '../utils/viewPreloader';
 import { BrandLogo } from './BrandLogo';
 import { IconClose, IconPlus, IconSearch, IconShieldKey, IconSidebarLeft, IconSliders } from './Icons';
+import { SidebarResizer } from './SidebarResizer';
 import { SidebarAgentHubPanel } from './SidebarAgentHubPanel';
 
 export interface OsmatRemoteSidebarProps {
@@ -25,7 +26,6 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
   store, agentHub, primaryStage = 'local', onSwitchStage, onOpenRemoteSession, isMobile,
 }: OsmatRemoteSidebarProps) {
   const { locale, t } = useI18n();
-  const sidebar = useRef<HTMLElement | null>(null);
   const hidden = isMobile ? !store.drawerOpen : store.sidebarCollapsed;
   const width = hidden ? 0 : clampWidth(store.sidebarWidth);
   const isPlatformGateway = store.connectionMode === 'platform-gateway';
@@ -45,10 +45,12 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
     else store.openWelcome();
     if (isMobile) store.setDrawerOpen(false);
   };
-  const resize = (event: PointerEvent<HTMLDivElement>) => {
-    if (!event.currentTarget.hasPointerCapture(event.pointerId) || !sidebar.current) return;
-    const next = `${clampWidth(event.clientX / getActiveCssZoom())}px`;
-    Object.assign(sidebar.current.style, { width: next, minWidth: next, maxWidth: next });
+  const openLocalEntry = (sessionId: string, entryId?: string, query?: string) => {
+    if (onSwitchStage) onSwitchStage('local', { clearRemote: true });
+    else agentHub.clearRemoteTarget();
+    if (store.jumpToSessionEntry) void store.jumpToSessionEntry(sessionId, entryId, query);
+    else store.selectSession(sessionId);
+    if (isMobile) store.setDrawerOpen(false);
   };
 
   return (
@@ -57,7 +59,7 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
         <div className={`remote-drawer-backdrop ${store.drawerOpen ? 'open' : ''}`} aria-hidden="true"
           onClick={() => store.setDrawerOpen(false)} />
       ) : null}
-      <aside ref={sidebar} id="osmat-remote-sidebar" aria-label={t.defaultChatGroup}
+      <aside id="osmat-remote-sidebar" aria-label={t.defaultChatGroup}
         className={`remote-sidebar${isMobile ? ` is-drawer${hidden ? '' : ' drawer-open'}` : hidden ? ' collapsed' : ''}`}
         aria-hidden={hidden || undefined} inert={hidden || undefined}
         style={isMobile ? undefined : { width }}>
@@ -94,6 +96,10 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
               <div className="remote-attention-item-title">{approval.title}</div>
               <div className="remote-attention-item-desc">{approval.detail}</div>
               <div className="remote-attention-actions">
+                {approval.sessionId && approval.sessionId !== store.activeSession?.sessionId ? (
+                  <button type="button" className="remote-attention-decline"
+                    onClick={() => openLocal(approval.sessionId)}>{locale === 'en' ? 'Review' : '查看审批'}</button>
+                ) : null}
                 <button type="button" className="remote-attention-decline" disabled={!!approval.submitting}
                   onClick={() => void store.resolvePendingApproval(false)}>{t.decline}</button>
                 <button type="button" className="remote-attention-approve" disabled={!!approval.submitting}
@@ -103,7 +109,7 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
           </section>
         ) : null}
         <SidebarAgentHubPanel store={store} agentHub={agentHub} isMobile={isMobile}
-          onOpenLocalSession={openLocal} onOpenRemoteSession={onOpenRemoteSession} />
+          onOpenLocalSession={openLocal} onOpenLocalSessionEntry={openLocalEntry} onOpenRemoteSession={onOpenRemoteSession} />
         <div className="remote-sidebar-footer">
           <div className="sidebar-footer-row">
             <button type="button" className="sidebar-quiet-status"
@@ -118,23 +124,8 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
             </button>
           </div>
         </div>
+        {!isMobile && !hidden && <SidebarResizer side="left" width={width} onResize={store.setSidebarWidth} />}
       </aside>
-      {!isMobile && !hidden ? (
-        <div role="separator" tabIndex={0} aria-orientation="vertical"
-          aria-label={locale === 'en' ? 'Resize sidebar' : '调整侧栏宽度'} aria-valuemin={248} aria-valuemax={400}
-          aria-valuenow={store.sidebarWidth} className="remote-sidebar-resizer"
-          title={locale === 'en' ? 'Drag to resize, double-click to reset' : '拖动调整宽度，双击恢复默认宽度'}
-          onPointerDown={event => { event.preventDefault(); event.currentTarget.setPointerCapture(event.pointerId); }}
-          onPointerMove={resize}
-          onPointerUp={event => store.setSidebarWidth(clampWidth(event.clientX / getActiveCssZoom()))}
-          onPointerCancel={() => { if (sidebar.current) Object.assign(sidebar.current.style, { width: `${width}px`, minWidth: `${width}px`, maxWidth: `${width}px` }); }}
-          onDoubleClick={() => store.setSidebarWidth(280)}
-          onKeyDown={event => {
-            if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
-            event.preventDefault();
-            store.setSidebarWidth(clampWidth(width + (event.key === 'ArrowLeft' ? -16 : 16)));
-          }} />
-      ) : null}
     </>
   );
 });

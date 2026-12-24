@@ -24,14 +24,18 @@ import java.time.format.DateTimeFormatter
  */
 internal object PhoneWireGeminiAndPayloads {
 
-    val RETRYABLE_STATUS_CODES: Set<Int> = setOf(429, 502, 503, 504, 529)
+    val RETRYABLE_STATUS_CODES: Set<Int> = setOf(429, 502, 503, 504, 520, 522, 524, 529)
     const val MAX_RETRIES: Int = 2
     val RETRY_DELAYS_MS: LongArray = longArrayOf(600L, 1500L)
+    private const val MAX_RETRY_AFTER_MS: Long = 60_000L
 
     private val CLEAN_BASE_V1BETA_REGEX = Regex("/v1beta$", RegexOption.IGNORE_CASE)
     private val GEMINI_NAME_PREFIX = Regex("^(?:(?:google|gemini)/)?(?:models/)?", RegexOption.IGNORE_CASE)
     private val CLEAN_BASE_V1_REGEX = Regex("/v1(?:/(?:models|chat/completions|responses|messages))?$", RegexOption.IGNORE_CASE)
     private val ANTHROPIC_THINKING_MODEL_REGEX = Regex("claude-(?:3[.-]7|[45]|opus-[45]|sonnet-[45]|haiku-[45])", RegexOption.IGNORE_CASE)
+    private val ANTHROPIC_TOOL_ID_REGEX = Regex("^[a-zA-Z0-9_-]+$")
+    private val ANTHROPIC_TOOL_ID_INVALID_CHARS_REGEX = Regex("[^a-zA-Z0-9_-]+")
+    private const val ANTHROPIC_TOOL_ID_BASE_MAX_LEN = 48
     private val GEMINI_MODEL_REGEX = Regex("(?:^|/)gemini-", RegexOption.IGNORE_CASE)
     private val OPENAI_REASONING_MODEL_REGEX = Regex("^(?:o1|o3|o4|gpt-5|deepseek-r1|qwq)", RegexOption.IGNORE_CASE)
 
@@ -51,24 +55,39 @@ internal object PhoneWireGeminiAndPayloads {
         protocol: PhoneDirectWireClient.WireProtocol,
         modelId: String,
     ): String {
-        if (protocol != PhoneDirectWireClient.WireProtocol.GEMINI) return validatedBaseUrl + protocol.endpointPath
+        val trimmedBase = validatedBaseUrl.trimEnd('/')
+        if (protocol == PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS && trimmedBase.endsWith("/openai", ignoreCase = true)) {
+            return "$trimmedBase/chat/completions"
+        }
+        if (protocol != PhoneDirectWireClient.WireProtocol.GEMINI) return trimmedBase + protocol.endpointPath
         // Keep gateway routes intact, including the first path segment.
         val name = modelId.trim().replaceFirst(GEMINI_NAME_PREFIX, "")
         val encodedModel = URLEncoder.encode(name, "UTF-8").replace("+", "%20")
-        return "$validatedBaseUrl/v1beta/models/$encodedModel:streamGenerateContent?alt=sse"
+        return "$trimmedBase/v1beta/models/$encodedModel:streamGenerateContent?alt=sse"
     }
 
-    fun parseRetryAfterMs(headerVal: String?, fallbackMs: Long): Long {
+    fun parseRetryAfterMs(
+        headerVal: String?,
+        fallbackMs: Long,
+        retryAfterMsHeader: String? = null,
+    ): Long {
+        val rawMs = retryAfterMsHeader?.trim().orEmpty()
+        if (rawMs.isNotEmpty()) {
+            val ms = rawMs.toDoubleOrNull()
+            if (ms != null && ms.isFinite() && ms >= 0.0) {
+                return Math.round(ms).coerceIn(100L, MAX_RETRY_AFTER_MS)
+            }
+        }
         val trimmed = headerVal?.trim().orEmpty()
         if (trimmed.isEmpty()) return fallbackMs
         val secs = trimmed.toDoubleOrNull()
         if (secs != null && secs.isFinite() && secs >= 0.0) {
-            return (secs * 1000.0).toLong().coerceIn(100L, 5_000L)
+            return Math.round(secs * 1000.0).coerceIn(100L, MAX_RETRY_AFTER_MS)
         }
         val parsedMs = runCatching {
             ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
         }.getOrNull()
-        return if (parsedMs != null) (parsedMs - System.currentTimeMillis()).coerceIn(100L, 5_000L) else fallbackMs
+        return if (parsedMs != null) (parsedMs - System.currentTimeMillis()).coerceIn(100L, MAX_RETRY_AFTER_MS) else fallbackMs
     }
 
     fun isRetryableTransportError(err: Throwable): Boolean =
@@ -148,9 +167,56 @@ internal object PhoneWireGeminiAndPayloads {
 
     private class AnthropicTurn(val role: String, var textOnly: String?, val blocks: MutableList<JsonObject>)
 
+    private fun createAnthropicToolIdNormalizer(
+        messages: List<PhoneDirectWireClient.AgentMessage>,
+    ): (String) -> String {
+        val mapped = HashMap<String, String>()
+        val used = HashSet<String>()
+        for (msg in messages) {
+            when (msg) {
+                is PhoneDirectWireClient.AgentMessage.Assistant -> {
+                    for (tc in msg.toolCalls) {
+                        if (ANTHROPIC_TOOL_ID_REGEX.matches(tc.id)) {
+                            mapped[tc.id] = tc.id
+                            used.add(tc.id)
+                        }
+                    }
+                }
+                is PhoneDirectWireClient.AgentMessage.ToolResult -> {
+                    if (ANTHROPIC_TOOL_ID_REGEX.matches(msg.toolCallId)) {
+                        mapped[msg.toolCallId] = msg.toolCallId
+                        used.add(msg.toolCallId)
+                    }
+                }
+                else -> Unit
+            }
+        }
+        return { rawId ->
+            mapped[rawId] ?: if (ANTHROPIC_TOOL_ID_REGEX.matches(rawId)) {
+                mapped[rawId] = rawId
+                used.add(rawId)
+                rawId
+            } else {
+                val cleaned = rawId
+                    .replace(ANTHROPIC_TOOL_ID_INVALID_CHARS_REGEX, "_")
+                    .trim('_')
+                    .take(ANTHROPIC_TOOL_ID_BASE_MAX_LEN)
+                val base = cleaned.ifEmpty { "tool" }
+                var candidate = base
+                var suffix = 2
+                while (!used.add(candidate)) {
+                    candidate = "${base}_${suffix++}"
+                }
+                mapped[rawId] = candidate
+                candidate
+            }
+        }
+    }
+
     private fun buildAnthropicPayload(req: PhoneDirectWireClient.AgentWireRequest): String {
         val budgetTokens = resolveAnthropicThinkingBudget(req)
         val safeMaxTokens = if (budgetTokens > 0) maxOf(req.maxOutputTokens, budgetTokens + 4096) else req.maxOutputTokens
+        val normalizeToolId = createAnthropicToolIdNormalizer(req.messages)
 
         val turns = ArrayList<AnthropicTurn>(req.messages.size)
         fun pushTextOrBlocks(role: String, text: String?, blocks: List<JsonObject>?) {
@@ -197,7 +263,7 @@ internal object PhoneWireGeminiAndPayloads {
                         if (msg.content.isNotEmpty()) blocks.add(buildJsonObject { put("type", "text"); put("text", msg.content) })
                         for (tc in msg.toolCalls) {
                             blocks.add(buildJsonObject {
-                                put("type", "tool_use"); put("id", tc.id); put("name", tc.name)
+                                put("type", "tool_use"); put("id", normalizeToolId(tc.id)); put("name", tc.name)
                                 put("input", if (tc.parseError != null) buildJsonObject {} else tc.arguments)
                             })
                         }
@@ -212,10 +278,10 @@ internal object PhoneWireGeminiAndPayloads {
                     while (i < req.messages.size && req.messages[i] is PhoneDirectWireClient.AgentMessage.ToolResult) {
                         val tr = req.messages[i++] as PhoneDirectWireClient.AgentMessage.ToolResult
                         resultBlocks.add(buildJsonObject {
-                            put("type", "tool_result"); put("tool_use_id", tr.toolCallId)
+                            put("type", "tool_result"); put("tool_use_id", normalizeToolId(tr.toolCallId))
                             if (tr.images.isNotEmpty()) {
                                 put("content", buildJsonArray {
-                                    add(buildJsonObject { put("type", "text"); put("text", tr.content) })
+                                    if (tr.content.isNotEmpty()) add(buildJsonObject { put("type", "text"); put("text", tr.content) })
                                     tr.images.forEach { add(toAnthropicImageBlock(it)) }
                                 })
                             } else {
@@ -231,6 +297,7 @@ internal object PhoneWireGeminiAndPayloads {
 
         turns.lastOrNull()?.takeIf { it.role == "user" }?.let { tail ->
             tail.textOnly?.let { text ->
+                if (text.isEmpty()) return@let
                 tail.blocks.add(buildJsonObject { put("type", "text"); put("text", text) })
                 tail.textOnly = null
             }
@@ -298,8 +365,9 @@ internal object PhoneWireGeminiAndPayloads {
                 put("input", firstUser.content)
             } else {
                 put("input", buildJsonArray {
-                    req.messages.forEach { msg ->
-                        when (msg) {
+                    var i = 0
+                    while (i < req.messages.size) {
+                        when (val msg = req.messages[i]) {
                             is PhoneDirectWireClient.AgentMessage.User -> {
                                 if (msg.images.isNotEmpty()) {
                                     add(buildJsonObject {
@@ -314,6 +382,7 @@ internal object PhoneWireGeminiAndPayloads {
                                 } else {
                                     add(buildJsonObject { put("role", "user"); put("content", msg.content) })
                                 }
+                                i++
                             }
                             is PhoneDirectWireClient.AgentMessage.Assistant -> {
                                 if (msg.content.isNotEmpty()) add(buildJsonObject { put("role", "assistant"); put("content", msg.content) })
@@ -323,19 +392,25 @@ internal object PhoneWireGeminiAndPayloads {
                                         put("arguments", if (tc.parseError != null) "{}" else tc.argumentsJson)
                                     })
                                 }
+                                i++
                             }
                             is PhoneDirectWireClient.AgentMessage.ToolResult -> {
-                                add(buildJsonObject { put("type", "function_call_output"); put("call_id", msg.toolCallId); put("output", msg.content) })
-                                if (msg.images.isNotEmpty()) {
-                                    val label = msg.toolName.ifBlank { "tool" }
+                                val deferredVisualParts = ArrayList<JsonObject>()
+                                while (i < req.messages.size && req.messages[i] is PhoneDirectWireClient.AgentMessage.ToolResult) {
+                                    val tr = req.messages[i++] as PhoneDirectWireClient.AgentMessage.ToolResult
+                                    add(buildJsonObject { put("type", "function_call_output"); put("call_id", tr.toolCallId); put("output", tr.content) })
+                                    if (tr.images.isNotEmpty()) {
+                                        val label = tr.toolName.ifBlank { "tool" }
+                                        deferredVisualParts.add(buildJsonObject { put("type", "input_text"); put("text", "[Visual output from tool $label]") })
+                                        tr.images.forEach { img ->
+                                            deferredVisualParts.add(buildJsonObject { put("type", "input_image"); put("image_url", "data:${img.mediaType};base64,${img.dataBase64}") })
+                                        }
+                                    }
+                                }
+                                if (deferredVisualParts.isNotEmpty()) {
                                     add(buildJsonObject {
                                         put("role", "user")
-                                        put("content", buildJsonArray {
-                                            add(buildJsonObject { put("type", "input_text"); put("text", "[Visual output from tool $label]") })
-                                            msg.images.forEach { img ->
-                                                add(buildJsonObject { put("type", "input_image"); put("image_url", "data:${img.mediaType};base64,${img.dataBase64}") })
-                                            }
-                                        })
+                                        put("content", JsonArray(deferredVisualParts))
                                     })
                                 }
                             }
@@ -349,11 +424,15 @@ internal object PhoneWireGeminiAndPayloads {
     private fun buildChatCompletionsPayload(req: PhoneDirectWireClient.AgentWireRequest): String {
         val effort = openAiEffort(req)
         val allowReasoningContent = supportsOpenAiReasoningContent(req.modelId, req.baseUrl)
+        val isReasoningModel = OPENAI_REASONING_MODEL_REGEX.containsMatchIn(stripProviderPrefix(req.modelId))
         return buildJsonObject {
             put("model", req.modelId)
             put("stream", true)
             put("stream_options", buildJsonObject { put("include_usage", true) })
             if (effort != null) put("reasoning_effort", effort)
+            if (req.maxOutputTokens > 0) {
+                put(if (isReasoningModel) "max_completion_tokens" else "max_tokens", req.maxOutputTokens)
+            }
             if (req.tools.isNotEmpty()) {
                 put("tools", buildJsonArray {
                     req.tools.forEach { t ->
@@ -462,15 +541,23 @@ internal object PhoneWireGeminiAndPayloads {
         else -> element
     }
 
-    private class GeminiContentTurn(val role: String, val parts: MutableList<JsonObject>)
+    private class GeminiContentTurn(
+        val role: String,
+        val parts: MutableList<JsonObject>,
+        val isFunctionResponse: Boolean = false,
+    )
 
     internal fun buildGeminiPayload(req: PhoneDirectWireClient.AgentWireRequest): String {
         val contents = ArrayList<GeminiContentTurn>(req.messages.size)
         val pendingImages = mutableListOf<JsonObject>()
-        fun pushOrMerge(role: String, parts: List<JsonObject>) {
+        fun pushOrMerge(role: String, parts: List<JsonObject>, isFunctionResponse: Boolean = false) {
             if (parts.isEmpty()) return
             val prev = contents.lastOrNull()
-            if (prev != null && prev.role == role) prev.parts.addAll(parts) else contents.add(GeminiContentTurn(role, parts.toMutableList()))
+            if (prev != null && prev.role == role && prev.isFunctionResponse == isFunctionResponse) {
+                prev.parts.addAll(parts)
+            } else {
+                contents.add(GeminiContentTurn(role, parts.toMutableList(), isFunctionResponse))
+            }
         }
 
         for ((index, msg) in req.messages.withIndex()) {
@@ -485,8 +572,35 @@ internal object PhoneWireGeminiAndPayloads {
                     pushOrMerge("user", parts)
                 }
                 is PhoneDirectWireClient.AgentMessage.Assistant -> {
-                    val parts = ArrayList<JsonObject>(msg.toolCalls.size + 1)
-                    if (msg.content.isNotEmpty()) parts.add(buildJsonObject { put("text", msg.content) })
+                    val parts = ArrayList<JsonObject>(msg.thinkingBlocks.size + msg.toolCalls.size + 1)
+                    val trailingTextSigs = ArrayDeque<String>()
+                    msg.thinkingBlocks.forEach { tb ->
+                        if (tb.redactedData.isEmpty() && tb.signature.isNotBlank()) {
+                            if (tb.thinking.isNotEmpty()) {
+                                parts.add(buildJsonObject {
+                                    put("thought", true)
+                                    put("text", tb.thinking)
+                                    put("thoughtSignature", tb.signature)
+                                })
+                            } else {
+                                trailingTextSigs.addLast(tb.signature)
+                            }
+                        }
+                    }
+                    if (msg.content.isNotEmpty()) {
+                        val textSig = trailingTextSigs.removeFirstOrNull()
+                        parts.add(buildJsonObject {
+                            put("text", msg.content)
+                            if (textSig != null) put("thoughtSignature", textSig)
+                        })
+                    }
+                    while (trailingTextSigs.isNotEmpty()) {
+                        val sig = trailingTextSigs.removeFirst()
+                        parts.add(buildJsonObject {
+                            put("text", "")
+                            put("thoughtSignature", sig)
+                        })
+                    }
                     msg.toolCalls.forEach { tc ->
                         parts.add(buildJsonObject {
                             put("functionCall", buildJsonObject { put("id", tc.id); put("name", tc.name); put("args", if (tc.parseError != null) buildJsonObject {} else tc.arguments) })
@@ -496,22 +610,25 @@ internal object PhoneWireGeminiAndPayloads {
                     pushOrMerge("model", parts)
                 }
                 is PhoneDirectWireClient.AgentMessage.ToolResult -> {
-                    val parts = ArrayList<JsonObject>(msg.images.size + 1)
-                    parts.add(buildJsonObject {
+                    val toolName = msg.toolName.ifBlank { "tool" }
+                    val fnPart = buildJsonObject {
                         put("functionResponse", buildJsonObject {
                             put("id", msg.toolCallId)
-                            put("name", msg.toolName.ifBlank { "tool" })
+                            put("name", toolName)
                             put("response", buildJsonObject { if (msg.isError) put("error", msg.content) else put("result", msg.content) })
                         })
-                    })
-                    msg.images.forEach { img ->
-                        pendingImages.add(buildJsonObject { put("inlineData", buildJsonObject { put("mimeType", img.mediaType); put("data", img.dataBase64) }) })
                     }
-                    if (req.messages.getOrNull(index + 1) !is PhoneDirectWireClient.AgentMessage.ToolResult) {
-                        parts.addAll(pendingImages)
+                    pushOrMerge("user", listOf(fnPart), isFunctionResponse = true)
+                    if (msg.images.isNotEmpty()) {
+                        pendingImages.add(buildJsonObject { put("text", "[Visual output from tool $toolName]") })
+                        msg.images.forEach { img ->
+                            pendingImages.add(buildJsonObject { put("inlineData", buildJsonObject { put("mimeType", img.mediaType); put("data", img.dataBase64) }) })
+                        }
+                    }
+                    if (req.messages.getOrNull(index + 1) !is PhoneDirectWireClient.AgentMessage.ToolResult && pendingImages.isNotEmpty()) {
+                        pushOrMerge("user", pendingImages.toList(), isFunctionResponse = false)
                         pendingImages.clear()
                     }
-                    pushOrMerge("user", parts)
                 }
             }
         }
@@ -553,105 +670,5 @@ internal object PhoneWireGeminiAndPayloads {
                 })
             }
         }.toString()
-    }
-
-    internal class ThinkingAccumulator(val text: StringBuilder = StringBuilder(), val signature: StringBuilder = StringBuilder())
-
-    internal class ToolAccumulator(
-        var id: String = "",
-        var name: String = "",
-        val args: StringBuilder = StringBuilder(),
-        val fallbackObj: JsonObject? = null,
-        val initialArgs: String = "",
-        val keys: List<String> = emptyList(),
-    )
-
-    internal class SseParseState(
-        val onFirstDelta: () -> Unit,
-        val onThinkingDelta: (String) -> Unit,
-        val onTextDelta: (String) -> Unit,
-        val finalizeCall: (id: String, name: String, rawArgs: String, fallbackObj: JsonObject?, thoughtSignature: String) -> Unit,
-    ) {
-        val thinkingBuf = StringBuilder()
-        val reasoningBuf = StringBuilder()
-        val textBuf = StringBuilder()
-        val thinkingBlocks = ArrayList<PhoneDirectWireClient.AgentThinkingBlock>(2)
-        val activeThinking = LinkedHashMap<String, ThinkingAccumulator>()
-        val toolAccumulators = LinkedHashMap<String, ToolAccumulator>()
-        val pendingResponses = LinkedHashMap<String, ToolAccumulator>()
-        val responsesFallbackIds = HashMap<Int, String>()
-        val emittedCalls = ArrayList<PhoneDirectWireClient.AgentToolCall>(4)
-        var streamError: String? = null
-        var explicitStopReason: String? = null
-        var inTokens = 0
-        var outTokens = 0
-        var cacheReported = false
-        var cacheReadTokens = 0
-            set(value) {
-                field = value
-                cacheReported = true
-            }
-        var cacheWriteTokens = 0
-        var sawAnthropicStart = false
-        var sawAnthropicTerminal = false
-        var sawResponsesStart = false
-        var sawResponsesTerminal = false
-        var sawAnyChatChoice = false
-        var sawChatFinishOrDone = false
-        var sawAnyGeminiCandidate = false
-        var sawGeminiFinish = false
-        var geminiCallSeq = 0
-
-        fun emitThinking(delta: String, trackReasoning: Boolean = false) {
-            if (delta.isEmpty()) return
-            onFirstDelta()
-            thinkingBuf.append(delta)
-            if (trackReasoning) reasoningBuf.append(delta)
-            onThinkingDelta(delta)
-        }
-
-        fun emitText(delta: String) {
-            if (delta.isEmpty()) return
-            onFirstDelta()
-            textBuf.append(delta)
-            onTextDelta(delta)
-        }
-
-        fun resolvePendingResponseTool(itemId: String?, outputIdx: Int?): ToolAccumulator? {
-            if (!itemId.isNullOrBlank()) pendingResponses[itemId]?.let { return it }
-            if (outputIdx != null) pendingResponses["idx_$outputIdx"]?.let { return it }
-            val unique = pendingResponses.values.distinct()
-            return if (unique.size == 1) unique[0] else null
-        }
-    }
-
-    internal fun processGeminiPayload(st: SseParseState, payload: JsonObject) {
-        payload["error"]?.let { e -> st.streamError = e.objOrNull()?.get("message").strOrNull() ?: e.strOrNull() ?: "Gemini SSE stream error" }
-        val cand = payload["candidates"].arrOrNull()?.firstOrNull().objOrNull()
-        if (cand != null) st.sawAnyGeminiCandidate = true
-        cand?.get("content").objOrNull()?.get("parts").arrOrNull()?.forEach { rawPart ->
-            val part = rawPart.objOrNull() ?: return@forEach
-            part["text"].strOrNull()?.takeIf { it.isNotEmpty() }?.let { txt ->
-                if (part["thought"].boolOrNull() == true) st.emitThinking(txt, trackReasoning = true) else st.emitText(txt)
-            }
-            val fc = part["functionCall"].objOrNull()
-            val fcName = fc?.get("name").strOrNull()
-            if (fc != null && !fcName.isNullOrBlank()) {
-                st.onFirstDelta()
-                st.geminiCallSeq += 1
-                val callId = fc["id"].strOrNull()?.takeIf { it.isNotBlank() } ?: "gemini_call_${st.geminiCallSeq}"
-                val argsObj = fc["args"].objOrNull() ?: buildJsonObject {}
-                val thoughtSig = part["thoughtSignature"].strOrNull() ?: part["thought_signature"].strOrNull() ?: ""
-                st.finalizeCall(callId, fcName, argsObj.toString(), argsObj, thoughtSig)
-            }
-        }
-        cand?.get("finishReason").strOrNull()?.takeIf { it.isNotEmpty() }?.let { fr ->
-            st.sawGeminiFinish = true
-            st.explicitStopReason = if (fr == "MAX_TOKENS") "length" else if (st.emittedCalls.isNotEmpty()) "tool_use" else "end_turn"
-        }
-        val u = payload["usageMetadata"].objOrNull()
-        u?.get("promptTokenCount").intOrNull()?.let { st.inTokens = it }
-        u?.get("candidatesTokenCount").intOrNull()?.let { st.outTokens = it }
-        u?.get("cachedContentTokenCount").intOrNull()?.let { st.cacheReadTokens = it }
     }
 }

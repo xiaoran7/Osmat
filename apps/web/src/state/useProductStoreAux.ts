@@ -4,10 +4,12 @@
  * - Skills, Declarative Memory, Built-in Terminal & Android Privilege/Media sub-hook
  * Author: Tanner
  */
-import { useCallback, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { composerKey } from './composerPreferences';
 import { safeSetStorage } from '../utils/experienceContinuity';
+import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import type {
+  CompiledSystemPrompt,
   DeclarativeMemoryState,
   EmbeddedAgentDescriptor,
   MemoryMutationResult,
@@ -23,7 +25,9 @@ import type {
   WorkspaceDirectoryEntry,
 } from '@osmat/protocol';
 import type {
+  ConnectionRuntimeMode,
   ProductToast,
+  RightSidebarTabId,
   ScopedQueuedPrompt,
   ShizukuControlAction,
   TerminalHistoryItem,
@@ -35,6 +39,7 @@ import {
   deleteProductSkill,
   execProductTerminal,
   fetchAgentHubOverview,
+  fetchHubSessionSummaries,
   fetchProductAndroidStatus,
   fetchProductWorkspaceFiles,
   fetchProductWorkspaceGit,
@@ -44,11 +49,26 @@ import {
   mutateProductMemory,
   patchProductSkill,
   readProductWorkspaceFile,
+  resolveHubApiUrl,
   selectProductWorkspace,
+  sortSessionsList,
   toggleProductSkill,
   updateProductSession,
 } from './productApiClient';
-import { EMPTY_DECLARATIVE_MEMORY } from './productSseClient';
+import {
+  EMPTY_DECLARATIVE_MEMORY,
+  LS_PRODUCT_KEYS,
+  type AndroidSessionOverlay,
+  mapAndroidRecordToSession,
+  readLocalJson,
+  setDesktopHubToken,
+  withAndroidLoopbackAuth,
+} from './productSseClient';
+import { fetchProductSkills } from './productSkillsApi';
+import { createBranchSwitcher, type BranchSwitcherHooks } from './productBranchSwitcher';
+import { pruneCachedSessionEntries, recordHydratedSession } from './productSessionTree';
+
+export { createBranchSwitcher, pruneCachedSessionEntries, recordHydratedSession, type BranchSwitcherHooks };
 
 export const SIDEBAR_WIDTH_KEY = 'osmat-sidebar-width';
 export const SIDEBAR_COLLAPSED_KEY = 'osmat-sidebar-collapsed';
@@ -118,6 +138,63 @@ export function resolveActiveQueuedPrompt(
   return entry.text;
 }
 
+export interface LocalSessionRestoreResolution {
+  session: PersistentChatSession | null;
+  source: 'query' | 'persisted' | null;
+  keepPending: boolean;
+}
+
+export function resolveBootstrapLocalSession(params: {
+  sessions: readonly PersistentChatSession[];
+  querySessionId?: string | null;
+  pendingSessionId?: string | null;
+  deletedSessionIds?: ReadonlySet<string>;
+  connectionMode: ConnectionRuntimeMode;
+  sessionsUnavailable?: boolean;
+}): LocalSessionRestoreResolution {
+  const { sessions, deletedSessionIds, connectionMode, sessionsUnavailable } = params;
+  const queryId = params.querySessionId?.trim() || '';
+  const pendingId = params.pendingSessionId?.trim() || '';
+  const isDeleted = (id: string) => Boolean(deletedSessionIds?.has(id));
+  const deferred = Boolean(sessionsUnavailable) || connectionMode === 'browser-local';
+  if (queryId && !isDeleted(queryId)) {
+    const found = sessions.find((s) => s.sessionId === queryId);
+    if (found) return { session: found, source: 'query', keepPending: false };
+    if (deferred) return { session: null, source: null, keepPending: Boolean(pendingId) };
+  }
+  if (pendingId && !isDeleted(pendingId)) {
+    const found = sessions.find((s) => s.sessionId === pendingId);
+    if (found) {
+      return found.archived
+        ? { session: null, source: null, keepPending: false }
+        : { session: found, source: 'persisted', keepPending: false };
+    }
+    if (deferred) return { session: null, source: null, keepPending: true };
+  }
+  return { session: null, source: null, keepPending: false };
+}
+
+export function useDesktopLocalHubWakeup(
+  connectionMode: ConnectionRuntimeMode,
+  refreshBootstrap: () => Promise<void>,
+): void {
+  useEffect(() => {
+    if (!isTauriDesktopHost() || connectionMode !== 'browser-local') return;
+    let cancelled = false;
+    const wakeAndRefresh = async () => {
+      const st = await ensureDesktopLocalHub();
+      const tok = st?.apiToken || st?.api_token;
+      if (tok) setDesktopHubToken(tok);
+      if (!cancelled) await refreshBootstrap();
+    };
+    const timers = [400, 1_100, 2_400, 4_800].map((delay) => window.setTimeout(() => { void wakeAndRefresh(); }, delay));
+    return () => {
+      cancelled = true;
+      for (const id of timers) window.clearTimeout(id);
+    };
+  }, [connectionMode, refreshBootstrap]);
+}
+
 export function upsertDeduplicatedToast(
   prev: readonly ProductToast[],
   incoming: ProductToast,
@@ -162,13 +239,18 @@ export function mergeBootstrapSessionsPreservingEntries(
   let anyChanged = prev.length !== incoming.length;
   const merged = incoming.map((item, idx) => {
     const existing = prevById.get(item.sessionId);
-    const nextItem =
-      item.entries.length === 0 && existing && existing.entries.length > 0
-        ? { ...item, entries: existing.entries }
-        : item;
+    const canPreserveEntries =
+      item.entries.length === 0 &&
+      Boolean(existing) &&
+      existing!.entries.length > 0 &&
+      existing!.updatedAt === item.updatedAt &&
+      existing!.activeLeafId === item.activeLeafId &&
+      (!item.activeLeafId || existing!.entries.some((e) => e.id === item.activeLeafId));
+    const nextItem = canPreserveEntries ? { ...item, entries: existing!.entries } : item;
     if (
       existing &&
       existing.title === nextItem.title &&
+      existing.activeLeafId === nextItem.activeLeafId &&
       existing.updatedAt === nextItem.updatedAt &&
       existing.pinned === nextItem.pinned &&
       existing.archived === nextItem.archived &&
@@ -190,153 +272,132 @@ export function mergeBootstrapSessionsPreservingEntries(
   return anyChanged ? merged : prev;
 }
 
-const MAX_RETAINED_SESSION_ENTRIES = 10;
-
-/** Records a session as recently opened/hydrated (mutates caller-owned ref array outside React state updaters). */
-export function recordHydratedSession(lruOrder: string[], sessionId: string): void {
-  const idx = lruOrder.indexOf(sessionId);
-  if (idx >= 0) lruOrder.splice(idx, 1);
-  lruOrder.push(sessionId);
-  if (lruOrder.length > 64) lruOrder.splice(0, lruOrder.length - 64);
+export async function fetchWakeSessionSummaries(
+  connectionMode: ConnectionRuntimeMode,
+): Promise<PersistentChatSession[] | null> {
+  if (connectionMode === 'server-hub') return fetchHubSessionSummaries();
+  if (connectionMode !== 'android-standalone') return null;
+  const url = resolveHubApiUrl('/v1/sessions?summary=1');
+  try {
+    const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: AbortSignal.timeout(3_500) }));
+    if (!res.ok || !(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) return null;
+    const data = (await res.json()) as { sessions?: unknown };
+    if (!Array.isArray(data?.sessions)) return null;
+    const overlay = readLocalJson<Record<string, AndroidSessionOverlay>>(LS_PRODUCT_KEYS.androidOverlay, {});
+    return sortSessionsList(
+      data.sessions.map((record) => mapAndroidRecordToSession(record as Record<string, unknown>, overlay)),
+    );
+  } catch {
+    return null;
+  }
 }
 
-/** Pure helper keeping full message arrays for the active, streaming, and 10 most recent hydrated sessions (metadata preserved). */
-export function pruneCachedSessionEntries(
-  lruOrder: readonly string[],
-  sessions: PersistentChatSession[],
-  activeId: string,
-  streamingId: string | null,
-  enabled: boolean,
-): PersistentChatSession[] {
-  if (!enabled || sessions.length <= MAX_RETAINED_SESSION_ENTRIES) return sessions;
-  const hydratedById = new Map<string, PersistentChatSession>();
-  for (const s of sessions) if (s.entries.length > 0) hydratedById.set(s.sessionId, s);
-  if (hydratedById.size <= MAX_RETAINED_SESSION_ENTRIES) return sessions;
-  const keep = new Set<string>([activeId]);
-  if (streamingId) keep.add(streamingId);
-  for (let i = lruOrder.length - 1; i >= 0 && keep.size < MAX_RETAINED_SESSION_ENTRIES; i -= 1) {
-    const sid = lruOrder[i]!;
-    if (hydratedById.has(sid)) keep.add(sid);
+export function shouldReloadActiveSessionOnWake(
+  before: PersistentChatSession | undefined,
+  incoming: PersistentChatSession | undefined,
+  current: PersistentChatSession | undefined,
+): boolean {
+  const target = current ?? before;
+  if (!incoming) return Boolean(target && target.entries.length === 0);
+  if (!before) return incoming.entries.length === 0;
+  if (before.updatedAt !== incoming.updatedAt || before.activeLeafId !== incoming.activeLeafId) {
+    return incoming.entries.length === 0;
   }
-  if (keep.size < MAX_RETAINED_SESSION_ENTRIES) {
-    for (const s of sessions) {
-      if (keep.size >= MAX_RETAINED_SESSION_ENTRIES) break;
-      if (s.entries.length > 0) keep.add(s.sessionId);
-    }
-  }
-  let changed = false;
-  const pruned = sessions.map((s) => {
-    if (s.entries.length === 0 || keep.has(s.sessionId)) return s;
-    changed = true;
-    return { ...s, entries: [] };
-  });
-  return changed ? pruned : sessions;
+  if (!target || target.entries.length === 0) return true;
+  if (incoming.activeLeafId && !target.entries.some((e) => e.id === incoming.activeLeafId)) return true;
+  return false;
 }
 
-export interface ExecuteSelectWorkspacePathParams {
-  path: string;
-  selectWorkspaceSeqRef: MutableRefObject<number>;
+export function registerWakeFreshnessListeners(params: {
+  connectionMode: ConnectionRuntimeMode;
+  sessionsRef: MutableRefObject<PersistentChatSession[]>;
   activeSessionIdRef: MutableRefObject<string>;
-  workspaceExplicitlyClearedRef?: MutableRefObject<boolean>;
-  setSelectedWorkspacePathState: Dispatch<SetStateAction<string>>;
-  setTerminalCwd: Dispatch<SetStateAction<string>>;
-  setWorkspaces: Dispatch<SetStateAction<WorkspaceDirectoryEntry[]>>;
+  streamingRunRef: MutableRefObject<unknown>;
+  startingRunRef: MutableRefObject<boolean>;
+  deletedSessionIdsRef: MutableRefObject<Set<string>>;
   setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
-  pushToast: (message: string, actionLabel?: string, onAction?: () => void) => void;
-  selectWorkspaceApi?: typeof selectProductWorkspace;
-  updateSessionApi?: typeof updateProductSession;
-}
-
-export async function executeSelectWorkspacePath(
-  params: ExecuteSelectWorkspacePathParams,
-): Promise<{ ok: boolean; error?: string }> {
-  const {
-    path,
-    selectWorkspaceSeqRef,
-    activeSessionIdRef,
-    workspaceExplicitlyClearedRef,
-    setSelectedWorkspacePathState,
-    setTerminalCwd,
-    setWorkspaces,
-    setSessions,
-    pushToast,
-    selectWorkspaceApi = selectProductWorkspace,
-    updateSessionApi = updateProductSession,
-  } = params;
-  const seq = ++selectWorkspaceSeqRef.current;
-  const targetSessionId = activeSessionIdRef.current;
-  const clean = path.trim();
-  if (!clean) {
-    if (workspaceExplicitlyClearedRef) workspaceExplicitlyClearedRef.current = true;
-    setSelectedWorkspacePathState('');
-    safeSetStorage('local', composerKey('workspace'), '');
-    if (targetSessionId) {
-      setSessions((prev) => prev.map((s) => (s.sessionId === targetSessionId ? { ...s, workspacePath: '', workspaceLabel: '' } : s)));
-      const updated = await updateSessionApi(targetSessionId, { workspacePath: '', workspaceLabel: '' }).catch(() => null);
-      if (seq !== selectWorkspaceSeqRef.current) return { ok: false, error: '已取消过期的目录切换请求' };
-      if (!updated) {
-        pushToast('已切换为不使用工作区，但保存会话工作区失败');
-        return { ok: true };
-      }
-    }
-    pushToast('已切换为不使用工作区');
-    return { ok: true };
+  reattachActiveSessionRun: (sessionId: string) => Promise<boolean>;
+  loadHistory: (sessionId: string) => Promise<unknown>;
+}): () => void {
+  if (typeof window === 'undefined' || (params.connectionMode !== 'server-hub' && params.connectionMode !== 'android-standalone')) {
+    return () => {};
   }
-  const res = await selectWorkspaceApi(clean);
-  if (seq !== selectWorkspaceSeqRef.current) {
-    return { ok: false, error: '已取消过期的目录切换请求' };
-  }
-  if (!res.ok || !res.workspace) {
-    const errMsg = res.error ?? '目录不可用';
-    pushToast(errMsg);
-    return { ok: false, error: errMsg };
-  }
-  if (activeSessionIdRef.current === targetSessionId) {
-    if (workspaceExplicitlyClearedRef) workspaceExplicitlyClearedRef.current = false;
-    setSelectedWorkspacePathState(res.workspace.path);
-    safeSetStorage('local', composerKey('workspace'), res.workspace.path);
-    setTerminalCwd(res.workspace.path);
-  }
-  if (res.workspaces) setWorkspaces(res.workspaces);
-  let sessionSyncFailed = false;
-  if (targetSessionId) {
-    setSessions((prev) => prev.map((s) => (s.sessionId === targetSessionId ? { ...s, workspacePath: res.workspace!.path, workspaceLabel: res.workspace!.label } : s)));
-    const updated = await updateSessionApi(targetSessionId, {
-      workspacePath: res.workspace.path,
-      workspaceLabel: res.workspace.label,
-    }).catch(() => null);
-    if (seq !== selectWorkspaceSeqRef.current) {
-      return { ok: false, error: '已取消过期的目录切换请求' };
-    }
-    if (!updated) sessionSyncFailed = true;
-  }
-  const gitSuffix = res.workspace.gitBranch ? ` (${res.workspace.gitBranch})` : '';
-  pushToast(
-    sessionSyncFailed
-      ? `已切换工作区：${res.workspace.label}${gitSuffix}，但同步会话工作区失败`
-      : res.created
-        ? `已自动创建并切换工作区：${res.workspace.label}${gitSuffix}`
-        : `已切换工作区：${res.workspace.label}${gitSuffix}`,
-  );
-  return { ok: true };
+  let refreshing = false;
+  let disposed = false;
+  let lastWakeAt = 0;
+  const onWake = (ev?: Event) => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const now = Date.now();
+    if (ev?.type !== 'online' && now - lastWakeAt < 1_000) return;
+    lastWakeAt = now;
+    const sid = params.activeSessionIdRef.current;
+    const reattachPromise = sid && !params.streamingRunRef.current
+      ? params.reattachActiveSessionRun(sid)
+      : Promise.resolve(Boolean(params.streamingRunRef.current));
+    if (refreshing) return;
+    refreshing = true;
+    const before = params.sessionsRef.current;
+    const beforeActive = sid ? before.find((s) => s.sessionId === sid) : undefined;
+    void fetchWakeSessionSummaries(params.connectionMode)
+      .finally(() => { refreshing = false; })
+      .then(async (rows) => {
+        if (disposed) return;
+        if (rows) {
+          params.setSessions((prev) => (prev === before && !params.streamingRunRef.current
+            ? mergeBootstrapSessionsPreservingEntries(prev, rows)
+            : prev));
+        }
+        const attached = await reattachPromise;
+        if (disposed || attached || !sid || params.activeSessionIdRef.current !== sid || params.deletedSessionIdsRef.current.has(sid)) return;
+        if (params.streamingRunRef.current || params.startingRunRef.current) return;
+        const incomingActive = rows?.find((s) => s.sessionId === sid);
+        const currentActive = params.sessionsRef.current.find((s) => s.sessionId === sid);
+        if (shouldReloadActiveSessionOnWake(beforeActive, incomingActive, currentActive)) {
+          void params.loadHistory(sid);
+        }
+      });
+  };
+  window.addEventListener('focus', onWake);
+  window.addEventListener('online', onWake);
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onWake);
+  return () => {
+    disposed = true;
+    window.removeEventListener('focus', onWake);
+    window.removeEventListener('online', onWake);
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onWake);
+  };
 }
 
 export function useProductStoreAux(params: {
+  connectionMode: ConnectionRuntimeMode;
+  bootstrapSeq?: number;
   selectedWorkspacePath: string;
   setSelectedWorkspacePathState: Dispatch<SetStateAction<string>>;
   workspaceExplicitlyClearedRef?: MutableRefObject<boolean>;
   setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
   activeSessionIdRef: MutableRefObject<string>;
+  setCompiledPrompt?: Dispatch<SetStateAction<CompiledSystemPrompt | null>>;
+  refreshCompiledPromptRef?: MutableRefObject<(invalidate?: boolean, overrideLeafId?: string | null) => Promise<void>>;
   setHostCapabilities: Dispatch<SetStateAction<ProductHostCapabilities>>;
   addQuote: (label: string, text: string) => void;
   pushToast: (message: string, actionLabel?: string, onAction?: () => void) => void;
 }) {
   const {
-    selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
-    setSessions, activeSessionIdRef, setHostCapabilities, addQuote, pushToast,
+    connectionMode, bootstrapSeq = 0, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
+    setSessions, activeSessionIdRef, setCompiledPrompt, refreshCompiledPromptRef,
+    setHostCapabilities, addQuote, pushToast,
   } = params;
 
   const [agents, setAgents] = useState<EmbeddedAgentDescriptor[]>([]);
+  const switchSessionBranchLeaf = useMemo(
+    () =>
+      createBranchSwitcher(setSessions, pushToast, {
+        activeSessionIdRef,
+        setCompiledPrompt,
+        refreshCompiledPrompt: (invalidate, overrideLeafId) => refreshCompiledPromptRef?.current(invalidate, overrideLeafId),
+      }),
+    [setSessions, pushToast, activeSessionIdRef, setCompiledPrompt, refreshCompiledPromptRef],
+  );
   const [workspaces, setWorkspaces] = useState<WorkspaceDirectoryEntry[]>([]);
   const [memory, setMemory] = useState<DeclarativeMemoryState>(EMPTY_DECLARATIVE_MEMORY);
   const [skills, setSkills] = useState<SkillDocument[]>([]);
@@ -346,41 +407,75 @@ export function useProductStoreAux(params: {
   const [terminalHistory, setTerminalHistory] = useState<TerminalHistoryItem[]>([]);
   const [commandHistoryRing, setCommandHistoryRing] = useState<string[]>([]);
   const [androidStatus, setAndroidStatus] = useState<Record<string, unknown> | null>(null);
+  const terminalAbortRef = useRef<AbortController | null>(null);
+  const terminalExecSeqRef = useRef(0);
+
+  const cancelTerminalCommand = useCallback(() => {
+    terminalAbortRef.current?.abort();
+  }, []);
+
+  useEffect(() => () => {
+    terminalAbortRef.current?.abort();
+  }, []);
 
   const refreshAgentHub = useCallback(async (force = false) => {
     const ov = await fetchAgentHubOverview(force);
     if (ov) { setAgents(ov.agents); setWorkspaces(ov.workspaces); }
   }, []);
 
-  const selectWorkspaceSeqRef = useRef(0);
-
-  const selectWorkspacePath = useCallback(
-    (path: string): Promise<{ ok: boolean; error?: string }> =>
-      executeSelectWorkspacePath({
-        path,
-        selectWorkspaceSeqRef,
-        activeSessionIdRef,
-        ...(workspaceExplicitlyClearedRef ? { workspaceExplicitlyClearedRef } : {}),
-        setSelectedWorkspacePathState,
-        setTerminalCwd,
-        setWorkspaces,
-        setSessions,
-        pushToast,
-      }),
-    [activeSessionIdRef, pushToast, setSelectedWorkspacePathState, setSessions, workspaceExplicitlyClearedRef],
-  );
+  const selection = useRef(0);
+  const selectWorkspacePath = useCallback(async (path: string, signal?: AbortSignal) => {
+    const seq = ++selection.current;
+    const sid = activeSessionIdRef.current;
+    const clean = path.trim();
+    if (!clean) {
+      cancelTerminalCommand();
+      if (workspaceExplicitlyClearedRef) workspaceExplicitlyClearedRef.current = true;
+      setSelectedWorkspacePathState('');
+      setTerminalCwd('');
+      safeSetStorage('local', composerKey('workspace'), '');
+      if (sid) {
+        setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, workspacePath: '', workspaceLabel: '' } : s)));
+        void updateProductSession(sid, { workspacePath: '', workspaceLabel: '' });
+      }
+      pushToast('已切换为不使用工作区');
+      return { ok: true };
+    }
+    const res = await selectProductWorkspace(clean, signal);
+    if (seq !== selection.current || sid !== activeSessionIdRef.current || signal?.aborted) return { ok: false };
+    if (!res.ok || !res.workspace) {
+      const error = res.error ?? '目录不可用';
+      pushToast(error);
+      return { ok: false, error };
+    }
+    cancelTerminalCommand();
+    if (workspaceExplicitlyClearedRef) workspaceExplicitlyClearedRef.current = false;
+    setSelectedWorkspacePathState(res.workspace.path);
+    safeSetStorage('local', composerKey('workspace'), res.workspace.path);
+    setTerminalCwd(res.workspace.path);
+    if (res.workspaces) setWorkspaces(res.workspaces);
+    if (sid) {
+      setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, workspacePath: res.workspace!.path, workspaceLabel: res.workspace!.label } : s)));
+      void updateProductSession(sid, { workspacePath: res.workspace.path, workspaceLabel: res.workspace.label });
+    }
+    const gitSuffix = res.workspace.gitBranch ? ` (${res.workspace.gitBranch})` : '';
+    pushToast(
+      res.created
+        ? `已自动创建并切换工作区：${res.workspace.label}${gitSuffix}`
+        : `已切换工作区：${res.workspace.label}${gitSuffix}`,
+    );
+    return { ok: true };
+  }, [activeSessionIdRef, cancelTerminalCommand, pushToast, setSelectedWorkspacePathState, setSessions, workspaceExplicitlyClearedRef]);
 
   const refreshWorkspaceGit = useCallback(async (path?: string) => {
     const target = (path ?? selectedWorkspacePath).trim();
     if (!target) return null;
     const updated = await fetchProductWorkspaceGit(target, true);
     if (updated) {
-      const isWinPath = /^[a-zA-Z]:[/\\]/.test(updated.path);
       setWorkspaces((prev) => {
-        const idx = prev.findIndex((w) => (
-          w.id === updated.id ||
-          (isWinPath ? w.path.toLowerCase() === updated.path.toLowerCase() : w.path === updated.path)
-        ));
+        const windows = /^[a-z]:[/\\]/i.test(updated.path);
+        const idx = prev.findIndex((w) => w.id === updated.id ||
+          (windows ? w.path.toLowerCase() === updated.path.toLowerCase() : w.path === updated.path));
         if (idx === -1) return [updated, ...prev];
         return prev.map((w, i) => (i === idx ? updated : w));
       });
@@ -390,15 +485,21 @@ export function useProductStoreAux(params: {
 
   const browseWorkspaceDir = useCallback((path?: string) => browseProductDirectory(path), []);
   const listWorkspaceTree = useCallback(
-    (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string }) =>
+    (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void; signal?: AbortSignal; throwOnError?: boolean }) =>
       fetchProductWorkspaceFiles(
-        opts?.workspacePath !== undefined ? opts.workspacePath : (selectedWorkspacePath || undefined),
+        opts?.workspacePath !== undefined ? opts.workspacePath : selectedWorkspacePath,
         subPath,
         opts?.recursive,
+        opts?.onTruncated,
+        opts?.signal,
+        opts?.throwOnError,
       ),
     [selectedWorkspacePath],
   );
-  const readWorkspaceFile = useCallback((relPath: string) => readProductWorkspaceFile(selectedWorkspacePath || undefined, relPath), [selectedWorkspacePath]);
+  const readWorkspaceFile = useCallback(
+    (relPath: string, signal?: AbortSignal) => readProductWorkspaceFile(selectedWorkspacePath, relPath, signal),
+    [selectedWorkspacePath],
+  );
 
   const mutateMemory = useCallback(
     async (input: {
@@ -415,43 +516,75 @@ export function useProductStoreAux(params: {
     [pushToast],
   );
 
+  const skillsSyncSeqRef = useRef(0);
+  useEffect(() => {
+    if (connectionMode !== 'server-hub') return;
+    const seq = ++skillsSyncSeqRef.current;
+    const ctrl = new AbortController();
+    void fetchProductSkills(selectedWorkspacePath || undefined, ctrl.signal).then((scoped) => {
+      if (seq !== skillsSyncSeqRef.current || ctrl.signal.aborted || !scoped) return;
+      setSkills(scoped);
+    });
+    return () => {
+      skillsSyncSeqRef.current += 1;
+      ctrl.abort();
+    };
+  }, [connectionMode, selectedWorkspacePath, bootstrapSeq]);
+
+  const syncScopedSkillsAfterMutation = useCallback(
+    async (fallbackSkills: SkillDocument[]) => {
+      const ws = selectedWorkspacePath.trim();
+      if (connectionMode === 'server-hub' && ws) {
+        const seq = ++skillsSyncSeqRef.current;
+        const scoped = await fetchProductSkills(ws);
+        if (seq !== skillsSyncSeqRef.current) return;
+        if (scoped) {
+          setSkills(scoped);
+          return;
+        }
+      }
+      setSkills(fallbackSkills);
+    },
+    [connectionMode, selectedWorkspacePath],
+  );
+
   const toggleSkill = useCallback(
     async (id: string, enabled: boolean) => {
-      setSkills((prev) => prev.map((s) => (s.id === id ? { ...s, enabled } : s)));
       const res = await toggleProductSkill(id, enabled);
-      setSkills(res.skills);
+      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
       if (!res.ok && res.error) pushToast(res.error);
     },
-    [pushToast],
+    [pushToast, syncScopedSkillsAfterMutation],
   );
 
   const createSkill = useCallback(
     async (input: { name: string; category: SkillCategory; summary: string; content: string; autoLoad?: boolean }) => {
       const res = await createProductSkill(input);
-      setSkills(res.skills);
+      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
       pushToast(res.ok ? `已添加技能 "${input.name}"` : (res.error ?? '技能内容未通过安全检查'));
       return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
     },
-    [pushToast],
+    [pushToast, syncScopedSkillsAfterMutation],
   );
 
   const patchSkill = useCallback(
     async (id: string, patch: Partial<SkillDocument>) => {
       const res = await patchProductSkill(id, patch);
-      setSkills(res.skills);
+      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
       if (!res.ok && res.error) pushToast(res.error);
       return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
     },
-    [pushToast],
+    [pushToast, syncScopedSkillsAfterMutation],
   );
 
   const deleteSkill = useCallback(
     async (id: string) => {
       const res = await deleteProductSkill(id);
-      setSkills(res.skills);
+      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
       pushToast(res.ok ? '已删除自定义技能' : (res.error ?? '删除失败'));
+      return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
     },
-    [pushToast],
+    [pushToast, syncScopedSkillsAfterMutation],
   );
 
   const execTerminalCommand = useCallback(
@@ -461,35 +594,47 @@ export function useProductStoreAux(params: {
       if (!clean) {
         return { ok: false, engine, cwd: terminalCwd, exitCode: 0, stdout: '', stderr: '', durationMs: 0, timedOut: false };
       }
+      terminalAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      terminalAbortRef.current = ctrl;
+      const seq = ++terminalExecSeqRef.current;
+      const startedCwd = terminalCwd;
       setTerminalBusy(true);
       setCommandHistoryRing((prev) => (prev[0] === clean ? prev : [clean, ...prev].slice(0, 50)));
       try {
         const res = await execProductTerminal({
           engine,
           command: clean,
-          cwd: terminalCwd,
+          cwd: startedCwd,
           workspacePath: selectedWorkspacePath || undefined,
           sessionId: activeSessionIdRef.current || 'default',
+          signal: ctrl.signal,
         });
-        if (res.cwd) setTerminalCwd(res.cwd);
-        setTerminalHistory((prev) => [
-          ...prev.slice(-99),
-          {
-            id: `term_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-            engine: res.engine,
-            command: clean,
-            cwd: res.cwd || terminalCwd,
-            exitCode: res.exitCode,
-            stdout: res.stdout,
-            stderr: res.stderr,
-            durationMs: res.durationMs,
-            timedOut: res.timedOut,
-            timestamp: new Date().toISOString(),
-          },
-        ]);
+        const isCurrent = seq === terminalExecSeqRef.current;
+        if (isCurrent && !ctrl.signal.aborted && res.cwd) setTerminalCwd(res.cwd);
+        if (isCurrent) {
+          setTerminalHistory((prev) => [
+            ...prev.slice(-99),
+            {
+              id: `term_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+              engine: res.engine,
+              command: clean,
+              cwd: res.cwd || startedCwd,
+              exitCode: res.exitCode,
+              stdout: res.stdout,
+              stderr: res.stderr,
+              durationMs: res.durationMs,
+              timedOut: res.timedOut,
+              timestamp: new Date().toISOString(),
+            },
+          ]);
+        }
         return res;
       } finally {
-        setTerminalBusy(false);
+        if (terminalAbortRef.current === ctrl) {
+          terminalAbortRef.current = null;
+          setTerminalBusy(false);
+        }
       }
     },
     [terminalEngine, terminalCwd, selectedWorkspacePath, activeSessionIdRef],
@@ -545,11 +690,101 @@ export function useProductStoreAux(params: {
   const invokeMediaAction = useCallback(async (action: string) => invokeProductMedia(action), []);
 
   return {
-    agents, setAgents, workspaces, setWorkspaces,
+    agents, setAgents, workspaces, setWorkspaces, switchSessionBranchLeaf,
     refreshAgentHub, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
     memory, setMemory, mutateMemory, skills, setSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
     terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
-    commandHistoryRing, execTerminalCommand, clearTerminalHistory, sendTerminalToChat,
+    commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat,
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
   };
+}
+
+export function useProductLayoutState() {
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readInitialSidebarCollapsed);
+  const [sidebarWidth, setSidebarWidthState] = useState<number>(readInitialSidebarWidth);
+  const [rightSidebarOpen, setRightSidebarOpenState] = useState<boolean>(readInitialRightSidebarOpen);
+  const [rightSidebarWidth, setRightSidebarWidthState] = useState<number>(readInitialRightSidebarWidth);
+  const [rightSidebarTab, setRightSidebarTab] = useState<RightSidebarTabId>('overview');
+  const sidebarCollapsedRef = useRef<boolean>(sidebarCollapsed);
+  sidebarCollapsedRef.current = sidebarCollapsed;
+
+  const setRightSidebarOpen = useCallback((open: boolean) => {
+    setRightSidebarOpenState(open);
+    try { localStorage.setItem(RIGHT_SIDEBAR_OPEN_KEY, String(open)); } catch { /* ignore */ }
+  }, []);
+  const openContextSidebar = useCallback((tab?: RightSidebarTabId) => {
+    if (tab) setRightSidebarTab(tab);
+    setRightSidebarOpen(true);
+  }, [setRightSidebarOpen]);
+  const setSidebarWidth = useCallback((width: number) => {
+    const clamped = Math.min(400, Math.max(248, Math.round(width)));
+    setSidebarWidthState(clamped);
+    try { localStorage.setItem(SIDEBAR_WIDTH_KEY, String(clamped)); } catch { /* ignore */ }
+  }, []);
+  const setRightSidebarWidth = useCallback((width: number) => {
+    const clamped = clampRightSidebarWidth(width);
+    setRightSidebarWidthState(clamped);
+    try { localStorage.setItem(RIGHT_SIDEBAR_WIDTH_KEY, String(clamped)); } catch { /* ignore */ }
+  }, []);
+  const toggleSidebarCollapsed = useCallback(() => {
+    const next = !sidebarCollapsedRef.current;
+    sidebarCollapsedRef.current = next;
+    setSidebarCollapsed(next);
+    try { localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(next)); } catch { /* ignore */ }
+  }, []);
+
+  return {
+    sidebarCollapsed, toggleSidebarCollapsed, sidebarWidth, setSidebarWidth,
+    rightSidebarOpen, setRightSidebarOpen, rightSidebarWidth, setRightSidebarWidth,
+    rightSidebarTab, setRightSidebarTab, openContextSidebar,
+  };
+}
+
+export function useProductToasts() {
+  const [toasts, setToasts] = useState<ProductToast[]>([]);
+  const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const liveToastIdsRef = useRef<Set<string>>(new Set());
+  const toastsRef = useRef<ProductToast[]>([]);
+  toastsRef.current = toasts;
+
+  const dismissToast = useCallback((id: string) => {
+    liveToastIdsRef.current.delete(id);
+    const t = toastTimersRef.current.get(id);
+    if (t) { clearTimeout(t); toastTimersRef.current.delete(id); }
+    const next = toastsRef.current.filter((item) => item.id !== id);
+    toastsRef.current = next;
+    setToasts(next);
+  }, []);
+  const pauseToast = useCallback((id: string) => {
+    const t = toastTimersRef.current.get(id);
+    if (t) { clearTimeout(t); toastTimersRef.current.delete(id); }
+  }, []);
+  const resumeToast = useCallback((id: string) => {
+    if (!liveToastIdsRef.current.has(id) || toastTimersRef.current.has(id)) return;
+    toastTimersRef.current.set(id, setTimeout(() => dismissToast(id), 1_800));
+  }, [dismissToast]);
+  const pushToast = useCallback((message: string, actionLabel?: string, onAction?: () => void) => {
+    const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const incoming: ProductToast = { id, message, ...(actionLabel ? { actionLabel } : {}), ...(onAction ? { onAction } : {}) };
+    const { next, activeId, evictedIds } = upsertDeduplicatedToast(toastsRef.current, incoming, 3);
+    for (const evictedId of evictedIds) {
+      liveToastIdsRef.current.delete(evictedId);
+      const et = toastTimersRef.current.get(evictedId);
+      if (et) { clearTimeout(et); toastTimersRef.current.delete(evictedId); }
+    }
+    const existingTimer = toastTimersRef.current.get(activeId);
+    if (existingTimer) { clearTimeout(existingTimer); toastTimersRef.current.delete(activeId); }
+    liveToastIdsRef.current.add(activeId);
+    toastsRef.current = next;
+    setToasts(next);
+    toastTimersRef.current.set(activeId, setTimeout(() => dismissToast(activeId), actionLabel ? 5_500 : 3_400));
+  }, [dismissToast]);
+
+  useEffect(() => () => {
+    for (const timer of toastTimersRef.current.values()) clearTimeout(timer);
+    toastTimersRef.current.clear();
+    liveToastIdsRef.current.clear();
+  }, []);
+
+  return { toasts, pushToast, dismissToast, pauseToast, resumeToast };
 }

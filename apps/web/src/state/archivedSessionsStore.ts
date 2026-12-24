@@ -1,17 +1,34 @@
 /** Account-scoped archive keys. The original session files stay on the workstation. */
 import { readLocalJson, writeLocalJson } from './productAndroidBridge';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import type { Conversation } from '../lib/conversationList';
 import type { OsmatProductStore } from '../types/product';
 
 const LEGACY_KEY = 'osmat.archivedRemoteSessions.v1';
+const BUSINESS_NOT_FOUND_RE = /(?:^|_)(?:session|device|runner)_not_found$/i;
+const UNSUPPORTED_CODE_RE = /^(?:HTTP_(?:404|405|501)|not_found|route_not_found|method_not_allowed|not_implemented|unsupported|unsupported_endpoint|capability_unsupported)$/i;
+
 export interface ArchiveSnapshot {
   scope: string;
   revision: number;
   keys: string[];
 }
+export type ArchiveSyncCapabilityStatus = 'unknown' | 'supported' | 'unsupported';
+export type ArchiveFlushStatus = 'synced' | 'noop' | 'failed' | 'unsupported';
+export type ArchiveFailureKind = 'failed' | 'unsupported';
+export interface ArchiveSyncCapability {
+  scope: string;
+  status: ArchiveSyncCapabilityStatus;
+  localOnly: boolean;
+  reason?: string;
+}
 
 type Changes = Record<string, boolean>;
+interface PendingEntry {
+  archived: boolean;
+  seq: number;
+}
+type PendingMap = Record<string, PendingEntry>;
 type SendPatch = (scope: string, changes: Changes) => Promise<ArchiveSnapshot>;
 
 const LAST_SCOPE = LEGACY_KEY + '.scope';
@@ -22,14 +39,154 @@ const cachedKey = () => {
 let storageKey = cachedKey();
 let shared: ArchiveSnapshot | undefined;
 let sendPatch: SendPatch | undefined;
-let onFailure: (() => void) | undefined;
+let onFailure: ((kind?: ArchiveFailureKind) => void) | undefined;
+let activeGatewayOrigin = '';
 const sending = new Set<string>();
 let failed = false;
 const applying = new Set<string>();
 let retryMirror = false;
+let nextMutationSeq = 0;
+const capabilityByScope = new Map<string, { status: ArchiveSyncCapabilityStatus; reason?: string }>();
+const unsupportedNotifiedScopes = new Set<string>();
+const capabilityListeners = new Set<() => void>();
 const pendingKey = () => storageKey + '.pending';
-const pending = () => readLocalJson<Changes>(pendingKey(), {});
 const MAX_STORED_KEYS = 4000;
+const MAX_UNDO_STACK = 20;
+
+function normalizeGatewayOrigin(origin?: string): string {
+  return origin?.trim().replace(/\/+$/, '').toLowerCase() ?? '';
+}
+
+function capabilityScopeKey(scope: string, origin = activeGatewayOrigin): string {
+  return origin ? `${origin}::${scope}` : scope;
+}
+
+function activeCapabilityKey(): string {
+  return shared ? capabilityScopeKey(shared.scope) : '';
+}
+
+function buildCapabilitySnapshot(): ArchiveSyncCapability {
+  const key = activeCapabilityKey();
+  const entry = key ? capabilityByScope.get(key) : undefined;
+  const status: ArchiveSyncCapabilityStatus = entry?.status ?? 'unknown';
+  const localOnly = storageKey === LEGACY_KEY || status === 'unsupported';
+  const reason = status === 'unsupported'
+    ? entry?.reason ?? 'unsupported_endpoint'
+    : storageKey === LEGACY_KEY
+      ? 'disconnected'
+      : undefined;
+  return { scope: storageKey, status, localOnly, ...(reason ? { reason } : {}) };
+}
+
+let cachedCapabilitySnapshot: ArchiveSyncCapability = buildCapabilitySnapshot();
+
+function refreshCapabilitySnapshot(notify = true): void {
+  const next = buildCapabilitySnapshot();
+  const prev = cachedCapabilitySnapshot;
+  if (
+    prev.scope === next.scope
+    && prev.status === next.status
+    && prev.localOnly === next.localOnly
+    && prev.reason === next.reason
+  ) {
+    return;
+  }
+  cachedCapabilitySnapshot = next;
+  if (!notify) return;
+  for (const fn of capabilityListeners) {
+    try {
+      fn();
+    } catch {
+      /* ignore listener errors */
+    }
+  }
+}
+
+function setScopeCapability(capKey: string, status: ArchiveSyncCapabilityStatus, reason?: string): void {
+  if (!capKey) return;
+  const prev = capabilityByScope.get(capKey);
+  if (prev?.status === status && prev?.reason === reason) return;
+  capabilityByScope.set(capKey, reason ? { status, reason } : { status });
+  refreshCapabilitySnapshot(true);
+}
+
+function extractErrorCodes(error: unknown): { status?: number; codes: string[] } {
+  if (!error || typeof error !== 'object') return { codes: [] };
+  const err = error as { status?: unknown; code?: unknown; message?: unknown; payload?: unknown };
+  const status = typeof err.status === 'number' ? err.status : undefined;
+  const codes: string[] = [];
+  const push = (value: unknown) => {
+    if (typeof value === 'string' && value.trim()) codes.push(value.trim());
+  };
+  push(err.code);
+  push(err.message);
+  if (err.payload && typeof err.payload === 'object') {
+    const payload = err.payload as { code?: unknown; error?: unknown };
+    push(payload.code);
+    push(payload.error);
+  }
+  return { status, codes };
+}
+
+export function isUnsupportedArchiveGatewayError(error: unknown): boolean {
+  const { status, codes } = extractErrorCodes(error);
+  if (codes.some((code) => BUSINESS_NOT_FOUND_RE.test(code))) return false;
+  if (status === 404 || status === 405 || status === 501) return true;
+  return codes.some((code) => UNSUPPORTED_CODE_RE.test(code));
+}
+
+export function formatArchiveSyncFailureToast(kind?: ArchiveFailureKind): string {
+  return kind === 'unsupported'
+    ? '当前网关不支持跨设备归档同步，归档仅保存在本机'
+    : '归档已保存在本机，稍后重试同步';
+}
+
+export function getArchiveSyncCapability(): ArchiveSyncCapability {
+  return cachedCapabilitySnapshot;
+}
+
+export function subscribeArchiveSyncCapability(listener: () => void): () => void {
+  capabilityListeners.add(listener);
+  return () => { capabilityListeners.delete(listener); };
+}
+
+export function useArchiveSyncCapability(): ArchiveSyncCapability {
+  return useSyncExternalStore(
+    subscribeArchiveSyncCapability,
+    getArchiveSyncCapability,
+    getArchiveSyncCapability,
+  );
+}
+
+function readPendingMap(key = pendingKey()): PendingMap {
+  const raw = readLocalJson<Record<string, unknown>>(key, {});
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result: PendingMap = {};
+  let maxSeq = nextMutationSeq;
+  for (const [k, entry] of Object.entries(raw)) {
+    if (typeof entry === 'boolean') {
+      result[k] = { archived: entry, seq: 0 };
+    } else if (entry && typeof entry === 'object' && typeof (entry as PendingEntry).archived === 'boolean') {
+      const seq = Number.isSafeInteger((entry as PendingEntry).seq) && (entry as PendingEntry).seq >= 0
+        ? (entry as PendingEntry).seq
+        : 0;
+      result[k] = { archived: (entry as PendingEntry).archived, seq };
+      if (seq > maxSeq) maxSeq = seq;
+    }
+  }
+  if (maxSeq > nextMutationSeq) nextMutationSeq = maxSeq;
+  return result;
+}
+
+function allocateSeq(existing?: PendingMap): number {
+  if (existing) {
+    for (const entry of Object.values(existing)) {
+      if (entry.seq > nextMutationSeq) nextMutationSeq = entry.seq;
+    }
+  }
+  nextMutationSeq += 1;
+  return nextMutationSeq;
+}
 
 export interface RemoteArchivableRef {
   runnerId: string;
@@ -70,10 +227,15 @@ export function readArchivedRemoteSessionKeys(): Set<string> {
 }
 
 export function writeArchivedRemoteSessionKeys(next: ReadonlySet<string>): void {
+  const activeCapKey = activeCapabilityKey();
+  if (activeCapKey && capabilityByScope.get(activeCapKey)?.status === 'unsupported') {
+    cacheKeys(next);
+    return;
+  }
   const previous = readArchivedRemoteSessionKeys();
-  const changes = pending();
-  for (const key of previous) if (!next.has(key)) changes[key] = false;
-  for (const key of next) if (!previous.has(key)) changes[key] = true;
+  const changes = readPendingMap();
+  for (const key of previous) if (!next.has(key)) changes[key] = { archived: false, seq: allocateSeq(changes) };
+  for (const key of next) if (!previous.has(key)) changes[key] = { archived: true, seq: allocateSeq(changes) };
   if (storageKey !== LEGACY_KEY) writeLocalJson(pendingKey(), changes);
   cacheKeys(next);
   void flushArchiveChanges();
@@ -99,56 +261,94 @@ function applyShared(snapshot: ArchiveSnapshot) {
   // A delayed acknowledgement can retire an optimistic mark after a newer snapshot arrived.
   if (!shared || snapshot.revision >= shared.revision) shared = snapshot;
   const keys = new Set(shared.keys);
-  for (const [key, archived] of Object.entries(pending())) {
-    if (archived) keys.add(key);
+  for (const [key, entry] of Object.entries(readPendingMap())) {
+    if (entry.archived) keys.add(key);
     else keys.delete(key);
   }
   const current = readArchivedRemoteSessionKeys();
   if (keys.size !== current.size || [...keys].some(key => !current.has(key))) cacheKeys(keys);
 }
 
-export async function flushArchiveChanges(): Promise<void> {
-  if (!shared || !sendPatch || sending.has(shared.scope)) return;
+export async function flushArchiveChanges(): Promise<ArchiveFlushStatus> {
+  if (!shared || !sendPatch || sending.has(shared.scope)) return 'noop';
   const scope = shared.scope;
+  const capKey = capabilityScopeKey(scope);
   const keyForUpload = pendingKey();
-  const changes = pending();
-  if (!Object.keys(changes).length) return;
+  if (capabilityByScope.get(capKey)?.status === 'unsupported') {
+    if (Object.keys(readPendingMap(keyForUpload)).length > 0) writeLocalJson(keyForUpload, {});
+    return 'unsupported';
+  }
+  const dispatched = readPendingMap(keyForUpload);
+  const entries = Object.entries(dispatched);
+  if (!entries.length) return 'noop';
+  const wireChanges: Changes = {};
+  for (const [key, entry] of entries) wireChanges[key] = entry.archived;
   sending.add(scope);
   try {
-    const result = await sendPatch(scope, changes);
+    const result = await sendPatch(scope, wireChanges);
     if (result.scope !== scope || !Array.isArray(result.keys) || !Number.isSafeInteger(result.revision)) throw new Error('invalid_archive_response');
-    const remaining = readLocalJson<Changes>(keyForUpload, {});
-    for (const [key, value] of Object.entries(changes)) {
-      if (remaining[key] === value) delete remaining[key];
+    const remaining = readPendingMap(keyForUpload);
+    for (const [key, entry] of entries) {
+      if (remaining[key]?.seq === entry.seq) delete remaining[key];
     }
     writeLocalJson(keyForUpload, remaining);
-    if (scope !== shared?.scope) return;
+    setScopeCapability(capKey, 'supported');
+    if (scope !== shared?.scope || capKey !== activeCapabilityKey()) return 'synced';
     applyShared(result);
     failed = false;
-  } catch {
-    if (scope !== shared?.scope) return;
-    if (!failed) onFailure?.();
+  } catch (error) {
+    if (scope !== shared?.scope || capKey !== activeCapabilityKey()) return 'noop';
+    if (isUnsupportedArchiveGatewayError(error)) {
+      const { status, codes } = extractErrorCodes(error);
+      const reason = codes[0] || (status ? `HTTP_${status}` : 'unsupported_endpoint');
+      writeLocalJson(keyForUpload, {});
+      setScopeCapability(capKey, 'unsupported', reason);
+      if (!unsupportedNotifiedScopes.has(capKey)) {
+        unsupportedNotifiedScopes.add(capKey);
+        onFailure?.('unsupported');
+      }
+      return 'unsupported';
+    }
+    if (!failed) onFailure?.('failed');
     failed = true;
-    return;
+    return 'failed';
   } finally {
     sending.delete(scope);
   }
   await flushArchiveChanges();
+  return 'synced';
 }
 
 export function syncRemoteArchives(
-  snapshot: ArchiveSnapshot | null, runners: readonly { id: string }[], send: SendPatch, warn?: () => void,
-) {
+  snapshot: ArchiveSnapshot | null,
+  runners: readonly { id: string }[],
+  send: SendPatch,
+  warn?: (kind?: ArchiveFailureKind) => void,
+  gatewayOrigin?: string,
+): Promise<ArchiveFlushStatus> | void {
   if (snapshot === null) return disconnectArchiveSync();
   if (!snapshot?.scope || !Array.isArray(snapshot.keys) || !Number.isSafeInteger(snapshot.revision)) return;
+  const nextOrigin = normalizeGatewayOrigin(gatewayOrigin);
+  const originChanged = nextOrigin !== activeGatewayOrigin;
+  const scopeChanged = shared?.scope !== snapshot.scope;
   sendPatch = send;
   onFailure = warn;
-  if (shared?.scope !== snapshot.scope) {
-    writeLocalJson(LAST_SCOPE, snapshot.scope);
-    storageKey = LEGACY_KEY + '.' + snapshot.scope;
-    memoryCache = null;
+  activeGatewayOrigin = nextOrigin;
+  if (scopeChanged || originChanged) {
+    if (scopeChanged) {
+      writeLocalJson(LAST_SCOPE, snapshot.scope);
+      storageKey = LEGACY_KEY + '.' + snapshot.scope;
+      memoryCache = null;
+    }
     failed = false;
     shared = undefined;
+  }
+  const capKey = capabilityScopeKey(snapshot.scope, nextOrigin);
+  if (capabilityByScope.get(capKey)?.status === 'unsupported') {
+    shared = snapshot;
+    if (Object.keys(readPendingMap()).length > 0) writeLocalJson(pendingKey(), {});
+    refreshCapabilitySnapshot(true);
+    return Promise.resolve('unsupported');
   }
   // Import only legacy marks belonging to a runner in this account.
   const legacy = readLocalJson<string[]>(LEGACY_KEY, []);
@@ -156,34 +356,102 @@ export function syncRemoteArchives(
     const imported = legacy.filter(key => typeof key === 'string' &&
       runners.some(r => key.startsWith('h:' + r.id + ':') || key.startsWith('p:' + r.id + ':')));
     if (imported.length) {
-      const changes = pending();
-      for (const key of imported) changes[key] ??= true;
+      const changes = readPendingMap();
+      for (const key of imported) {
+        if (!changes[key]) changes[key] = { archived: true, seq: allocateSeq(changes) };
+      }
       writeLocalJson(pendingKey(), changes);
       writeLocalJson(LEGACY_KEY, legacy.filter(key => !imported.includes(key)));
     }
   }
   const initial = !shared;
   applyShared(snapshot);
+  refreshCapabilitySnapshot(true);
   if (initial || retryMirror) notifyAll();
   retryMirror = false;
   return flushArchiveChanges();
 }
 
 export function disconnectArchiveSync(): void {
-  if (storageKey === LEGACY_KEY) return;
+  const prevCapKey = activeCapabilityKey();
+  if (prevCapKey) {
+    capabilityByScope.delete(prevCapKey);
+    unsupportedNotifiedScopes.delete(prevCapKey);
+  }
+  activeGatewayOrigin = '';
+  if (storageKey === LEGACY_KEY) {
+    shared = undefined;
+    sendPatch = undefined;
+    refreshCapabilitySnapshot(true);
+    return;
+  }
   shared = undefined;
   sendPatch = undefined;
   writeLocalJson(LAST_SCOPE, '');
   storageKey = LEGACY_KEY;
   memoryCache = null;
+  refreshCapabilitySnapshot(true);
   notifyAll();
 }
 
 export function resetArchivedRemoteSessionCacheForTests(): void {
   shared = undefined;
   sendPatch = undefined;
+  onFailure = undefined;
+  activeGatewayOrigin = '';
   storageKey = cachedKey();
   memoryCache = null;
+  failed = false;
+  retryMirror = false;
+  nextMutationSeq = 0;
+  sending.clear();
+  applying.clear();
+  capabilityByScope.clear();
+  unsupportedNotifiedScopes.clear();
+  refreshCapabilitySnapshot(false);
+}
+
+export interface ArchiveUndoEntry {
+  scope: string;
+  targetArchived: boolean;
+  remoteRefs: RemoteArchivableRef[];
+  localSessionIds: string[];
+}
+
+export function getActiveArchiveScope(): string {
+  return storageKey;
+}
+
+export function pushArchiveUndo(stack: ArchiveUndoEntry[], entry: ArchiveUndoEntry): void {
+  const seenRemote = new Set<string>();
+  const remoteRefs = entry.remoteRefs.filter((ref) => {
+    const keys = buildRemoteArchiveKeys(ref);
+    if (keys.length === 0) return false;
+    const sig = keys.join('|');
+    if (seenRemote.has(sig)) return false;
+    seenRemote.add(sig);
+    return true;
+  });
+  const localSessionIds = [...new Set(entry.localSessionIds.filter(Boolean))];
+  if (remoteRefs.length === 0 && localSessionIds.length === 0) return;
+  stack.push({
+    scope: entry.scope,
+    targetArchived: entry.targetArchived,
+    remoteRefs,
+    localSessionIds,
+  });
+  if (stack.length > MAX_UNDO_STACK) stack.splice(0, stack.length - MAX_UNDO_STACK);
+}
+
+export function popArchiveUndoForScope(stack: ArchiveUndoEntry[], currentScope: string): ArchiveUndoEntry | null {
+  if (stack.length === 0) return null;
+  const top = stack[stack.length - 1]!;
+  if (top.scope !== currentScope) {
+    stack.length = 0;
+    return null;
+  }
+  stack.pop();
+  return top;
 }
 
 // A native row and its workstation mirror are one conversation. On first contact import
@@ -192,6 +460,7 @@ export function syncMirroredArchives(
   items: readonly Conversation[], keys: ReadonlySet<string>, archiveSession: OsmatProductStore['archiveSession'],
 ) {
   if (!shared) return;
+  const scope = shared.scope;
   const previousKey = storageKey + '.native';
   const previous = new Set(readLocalJson<string[]>(previousKey, []));
   const next = new Set(keys);
@@ -199,7 +468,8 @@ export function syncMirroredArchives(
   for (const item of items) {
     if (item.kind !== 'local' || !item.mirror) continue;
     const id = item.session.sessionId;
-    if (applying.has(id)) continue;
+    const applyingKey = `${scope}:${id}`;
+    if (applying.has(applyingKey)) continue;
     const local = Boolean(item.session.archived);
     const remote = isRemoteItemArchived(item.mirror, keys);
     const localChanged = local !== previous.has(id);
@@ -209,9 +479,10 @@ export function syncMirroredArchives(
         else next.delete(key);
       }
     } else if (local !== remote) {
-      applying.add(id);
+      applying.add(applyingKey);
       void archiveSession(id, remote, true).then(saved => {
-        applying.delete(id);
+        applying.delete(applyingKey);
+        if (shared?.scope !== scope) return;
         if (!saved) {
           retryMirror = true;
           return;
@@ -220,6 +491,9 @@ export function syncMirroredArchives(
         if (remote) confirmed.add(id);
         else confirmed.delete(id);
         writeLocalJson(previousKey, [...confirmed]);
+      }).catch(() => {
+        applying.delete(applyingKey);
+        if (shared?.scope === scope) retryMirror = true;
       });
       continue;
     } else continue;
@@ -234,6 +508,7 @@ export function syncMirroredArchives(
 
 export function useArchivedRemoteSessions() {
   const [archivedKeys, setArchivedKeys] = useState<ReadonlySet<string>>(() => readArchivedRemoteSessionKeys());
+  const capability = useArchiveSyncCapability();
 
   useEffect(() => {
     const sync = () => setArchivedKeys(readArchivedRemoteSessionKeys());
@@ -303,7 +578,10 @@ export function useArchivedRemoteSessions() {
 
   return {
     archivedKeys,
-    localOnly: storageKey === LEGACY_KEY,
+    scope: storageKey,
+    localOnly: capability.localOnly,
+    syncStatus: capability.status,
+    localOnlyReason: capability.reason,
     isArchived,
     archiveOne,
     unarchiveOne,

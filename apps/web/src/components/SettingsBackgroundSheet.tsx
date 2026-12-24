@@ -24,6 +24,7 @@ import {
   type DynamicPresetId,
   type MotionSpeedKind,
   type OsmatUiPreferences,
+  type UpdateUiPrefsFn,
 } from '../state/uiPreferences';
 import { IconClose, IconPlus } from './Icons';
 import { BottomSheet, SegmentedControl } from './Primitives';
@@ -45,6 +46,7 @@ export function RangeSliderRow({
   step,
   value,
   onChange,
+  disabled = false,
 }: {
   label: string;
   valueText: string;
@@ -53,6 +55,7 @@ export function RangeSliderRow({
   step: number;
   value: number;
   onChange: (next: number) => void;
+  disabled?: boolean;
 }) {
   return (
     <label className="ht-range-row">
@@ -67,15 +70,19 @@ export function RangeSliderRow({
         max={max}
         step={step}
         value={value}
+        disabled={disabled}
         aria-valuetext={valueText}
         style={
           {
             '--attr-min': min,
             '--attr-max': max,
             '--control-value': value,
+            cursor: disabled ? 'not-allowed' : undefined,
           } as CSSProperties
         }
-        onChange={(e) => onChange(Number(e.target.value))}
+        onChange={(e) => {
+          if (!disabled) onChange(Number(e.target.value));
+        }}
       />
     </label>
   );
@@ -97,20 +104,55 @@ export function SettingsBackgroundSheet({
   resolvedTheme?: 'light' | 'dark';
   onClose: () => void;
   prefs: OsmatUiPreferences;
-  updateUiPrefs: (fn: (prev: OsmatUiPreferences) => OsmatUiPreferences) => void;
+  updateUiPrefs: UpdateUiPrefsFn;
   customMediaObjectUrl: string;
   setCustomMediaObjectUrl: (url: string) => void;
   onToast: (msg: string) => void;
 }) {
   const { locale, t } = useI18n();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null);
   const [urlDraft, setUrlDraft] = useState<string>(prefs.background.mediaExternalUrl);
+  const [failedMediaSrc, setFailedMediaSrc] = useState<string>('');
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      : false,
+  );
 
   useEffect(() => {
     setUrlDraft(prefs.background.mediaExternalUrl);
   }, [prefs.background.mediaExternalUrl]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    setPrefersReducedMotion(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setPrefersReducedMotion(e.matches);
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange);
+      return () => mq.removeEventListener('change', onChange);
+    }
+    if (typeof mq.addListener === 'function') {
+      mq.addListener(onChange);
+      return () => mq.removeListener(onChange);
+    }
+  }, []);
+
   const bg = prefs.background;
+  const validExternalUrl = isValidExternalMediaUrl(bg.mediaExternalUrl) ? bg.mediaExternalUrl.trim() : '';
+  const activeMediaPreview = customMediaObjectUrl || validExternalUrl;
+  const mediaLoadFailed = Boolean(bg.mode === 'media' && activeMediaPreview && failedMediaSrc === activeMediaPreview);
+
+  useEffect(() => {
+    setFailedMediaSrc('');
+  }, [activeMediaPreview]);
+
+  useEffect(() => {
+    if (prefersReducedMotion) {
+      previewVideoRef.current?.pause();
+    }
+  }, [prefersReducedMotion, activeMediaPreview]);
   const transparencyPct = Math.min(100, Math.max(0, Math.round((1 - bg.glassAlpha) * 100)));
   const activeSurface: 'solid' | 'acrylic' = prefs.surfaceStyle === 'solid' ? 'solid' : 'acrylic';
 
@@ -167,6 +209,7 @@ export function SettingsBackgroundSheet({
       );
       return;
     }
+    setFailedMediaSrc('');
     setCustomMediaObjectUrl(URL.createObjectURL(file));
     updateUiPrefs((prev) => ({
       ...prev,
@@ -195,6 +238,7 @@ export function SettingsBackgroundSheet({
       return;
     }
     const isVideo = /\.(mp4|webm|mov)(\?.*)?$/i.test(clean);
+    setFailedMediaSrc('');
     void clearCustomBackdropBlob();
     setCustomMediaObjectUrl('');
     updateUiPrefs((prev) => ({
@@ -213,6 +257,7 @@ export function SettingsBackgroundSheet({
   };
 
   const handleClearMedia = async () => {
+    setFailedMediaSrc('');
     await clearCustomBackdropBlob();
     setCustomMediaObjectUrl('');
     setUrlDraft('');
@@ -229,8 +274,8 @@ export function SettingsBackgroundSheet({
     }));
   };
 
-  const validExternalUrl = isValidExternalMediaUrl(bg.mediaExternalUrl) ? bg.mediaExternalUrl.trim() : '';
-  const activeMediaPreview = customMediaObjectUrl || validExternalUrl;
+  const isVideoPreview =
+    bg.mediaKind === 'video' || /\.(mp4|webm|mov)(\?.*)?$/i.test(activeMediaPreview);
   const isDarkDom = resolvedTheme
     ? resolvedTheme === 'dark'
     : typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark';
@@ -269,20 +314,23 @@ export function SettingsBackgroundSheet({
               }}
             />
           </picture>
-        ) : bg.mode === 'media' && activeMediaPreview ? (
-          bg.mediaKind === 'video' ? (
+        ) : bg.mode === 'media' && activeMediaPreview && !mediaLoadFailed ? (
+          isVideoPreview ? (
             <video
+              ref={previewVideoRef}
               src={activeMediaPreview}
-              autoPlay
-              loop
+              autoPlay={!prefersReducedMotion}
+              loop={!prefersReducedMotion}
               muted
               playsInline
+              onError={() => setFailedMediaSrc(activeMediaPreview)}
               style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover' }}
             />
           ) : (
             <img
               src={activeMediaPreview}
               alt=""
+              onError={() => setFailedMediaSrc(activeMediaPreview)}
               style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover' }}
             />
           )
@@ -300,6 +348,39 @@ export function SettingsBackgroundSheet({
           Osmat · {surfaceBadgeLabel}
         </div>
       </div>
+
+      {mediaLoadFailed ? (
+        <div
+          role="alert"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            padding: '9px 12px',
+            borderRadius: 12,
+            border: '1px solid var(--warn-ink)',
+            background: 'var(--warn-tint)',
+            color: 'var(--remote-ink)',
+            fontSize: '0.8125rem',
+            lineHeight: 1.45,
+          }}
+        >
+          <span style={{ fontWeight: 500 }}>
+            {locale === 'en'
+              ? 'Custom media failed to load. Check the URL or reset.'
+              : '自定义背景媒体加载失败，请检查链接或一键移除。'}
+          </span>
+          <button
+            type="button"
+            className="btn btn-subtle btn-compact"
+            style={{ flexShrink: 0 }}
+            onClick={() => void handleClearMedia()}
+          >
+            {t.clearMediaBtn}
+          </button>
+        </div>
+      ) : null}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
         <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--remote-secondary)' }}>{t.rowSurface}</span>
@@ -335,16 +416,19 @@ export function SettingsBackgroundSheet({
             step={1}
             value={transparencyPct}
             onChange={(pct) =>
-              updateUiPrefs((p) => ({
-                ...p,
-                background: { ...p.background, glassAlpha: Number(((100 - pct) / 100).toFixed(2)), glassSchemaVer: CURRENT_GLASS_SCHEMA_VER },
-              }))
+              updateUiPrefs(
+                (p) => ({
+                  ...p,
+                  background: { ...p.background, glassAlpha: Number(((100 - pct) / 100).toFixed(2)), glassSchemaVer: CURRENT_GLASS_SCHEMA_VER },
+                }),
+                { debounce: true },
+              )
             }
           />
         )}
       </div>
 
-      <div style={{ opacity: bg.mode === 'none' ? 0.42 : 1, pointerEvents: bg.mode === 'none' ? 'none' : 'auto', transition: 'opacity 0.16s ease' }}>
+      <div style={{ opacity: bg.mode === 'none' ? 0.42 : 1, transition: 'opacity 0.16s ease' }}>
         <RangeSliderRow
           label={t.backdropVeil}
           valueText={`${bg.veilPct}%`}
@@ -352,11 +436,15 @@ export function SettingsBackgroundSheet({
           max={75}
           step={1}
           value={bg.veilPct}
+          disabled={bg.mode === 'none'}
           onChange={(veil) =>
-            updateUiPrefs((p) => ({
-              ...p,
-              background: { ...p.background, veilPct: veil },
-            }))
+            updateUiPrefs(
+              (p) => ({
+                ...p,
+                background: { ...p.background, veilPct: veil },
+              }),
+              { debounce: true },
+            )
           }
         />
       </div>
@@ -443,7 +531,9 @@ export function SettingsBackgroundSheet({
                   <input
                     type="color"
                     value={bg.diyColorA}
-                    onChange={(e) => updateUiPrefs((p) => ({ ...p, background: { ...p.background, diyColorA: e.target.value } }))}
+                    onChange={(e) =>
+                      updateUiPrefs((p) => ({ ...p, background: { ...p.background, diyColorA: e.target.value } }), { debounce: true })
+                    }
                   />
                   <span>{t.diyColorA}</span>
                 </label>
@@ -451,7 +541,9 @@ export function SettingsBackgroundSheet({
                   <input
                     type="color"
                     value={bg.diyColorB}
-                    onChange={(e) => updateUiPrefs((p) => ({ ...p, background: { ...p.background, diyColorB: e.target.value } }))}
+                    onChange={(e) =>
+                      updateUiPrefs((p) => ({ ...p, background: { ...p.background, diyColorB: e.target.value } }), { debounce: true })
+                    }
                   />
                   <span>{t.diyColorB}</span>
                 </label>
@@ -459,7 +551,9 @@ export function SettingsBackgroundSheet({
                   <input
                     type="color"
                     value={bg.diyColorC}
-                    onChange={(e) => updateUiPrefs((p) => ({ ...p, background: { ...p.background, diyColorC: e.target.value } }))}
+                    onChange={(e) =>
+                      updateUiPrefs((p) => ({ ...p, background: { ...p.background, diyColorC: e.target.value } }), { debounce: true })
+                    }
                   />
                   <span>{t.diyColorC}</span>
                 </label>
@@ -496,7 +590,7 @@ export function SettingsBackgroundSheet({
                   ref={fileInputRef}
                   type="file"
                   accept="image/*,video/mp4,video/webm"
-                  className="visually-hidden"
+                  hidden
                   onChange={(e) => void handleFileChange(e)}
                 />
                 <div style={{ display: 'flex', gap: 8 }}>
@@ -521,6 +615,7 @@ export function SettingsBackgroundSheet({
                     <input
                       type="url"
                       className="field-input mono"
+                      aria-label={locale === 'en' ? 'Background media URL' : '背景媒体链接'}
                       placeholder={t.mediaUrlPlaceholder}
                       value={urlDraft}
                       onChange={(e) => setUrlDraft(e.target.value)}

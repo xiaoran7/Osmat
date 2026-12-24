@@ -11,7 +11,7 @@ import type {
   WireToolCall,
   WireToolSchema,
 } from '@osmat/protocol';
-import { projectSessionBranch } from './pi-sovereign.js';
+import { ESTIMATED_TOKENS_PER_IMAGE, estimateEntryTokens, projectSessionBranch } from './pi-sovereign.js';
 
 /**
  * Pure isomorphic helper routines for `runAdaptiveAgentLoop`:
@@ -59,7 +59,7 @@ export function estimateTranscriptTokens(
   for (const msg of messages) {
     chars += msg.content.length + 16;
     if (msg.role !== 'assistant') {
-      chars += (msg.images?.length ?? 0) * 4096;
+      chars += (msg.images?.length ?? 0) * ESTIMATED_TOKENS_PER_IMAGE * 4;
       continue;
     }
     const signed = protocol === 'anthropic-messages' || protocol === 'gemini-generate-content';
@@ -206,7 +206,7 @@ export function seedPriorMessages(
   return messagesFromProjection(projectSessionBranch(priorEntries, leafId).activeEntries);
 }
 
-export function messagesFromProjection(activeEntries: SessionTreeEntry[]): WireConversationMessage[] {
+export function messagesFromProjection(activeEntries: SessionTreeEntry[], ensureLeadingUser = true): WireConversationMessage[] {
   const seeded: WireConversationMessage[] = [];
   let pendingCallIds = new Map<string, string>(); // callId -> toolName
 
@@ -243,6 +243,10 @@ export function messagesFromProjection(activeEntries: SessionTreeEntry[]): WireC
   };
 
   for (const entry of orderedEntries) {
+    if (isManualCompactMetaEntry(entry)) {
+      continue;
+    }
+
     if (entry.kind === 'compaction' && entry.content) {
       flushDanglingToolCalls();
       seeded.push({ role: 'user', content: `[Context Checkpoint Summary]\n${entry.content}` });
@@ -311,7 +315,7 @@ export function messagesFromProjection(activeEntries: SessionTreeEntry[]): WireC
   }
 
   flushDanglingToolCalls();
-  if (seeded.length > 0 && seeded[0]?.role === 'assistant') {
+  if (ensureLeadingUser && seeded[0]?.role === 'assistant') {
     seeded.unshift({ role: 'user', content: '[Continued session context]' });
   }
   return seeded;
@@ -390,6 +394,9 @@ export function validateToolCallArguments(call: WireToolCall, schema?: WireToolS
     }
     if (spec.type === 'number' && (typeof val !== 'number' || !Number.isFinite(val))) {
       return `Argument "${key}" for tool "${call.name}" must be a finite number.`;
+    }
+    if (spec.type === 'integer' && (typeof val !== 'number' || !Number.isInteger(val))) {
+      return `Argument "${key}" for tool "${call.name}" must be an integer.`;
     }
     if (spec.type === 'boolean' && typeof val !== 'boolean') {
       return `Argument "${key}" for tool "${call.name}" must be a boolean.`;
@@ -523,23 +530,117 @@ export function buildStructuredCompactionSummary(params: {
   modifiedFiles: string[];
   todos: TodoChecklistItem[];
   customSummary?: string;
+  keyDecisions?: string[];
+  done?: string[];
+  inProgress?: string[];
+  nextSteps?: string[];
+  resumeState?: string[];
 }): string {
   const parts: string[] = [];
-  if (params.customSummary?.trim()) parts.push(params.customSummary.trim());
   parts.push(`Goal: ${params.goal.slice(0, 220)}`);
+  const decisions = (params.keyDecisions ?? []).map((item) => item.trim()).filter(Boolean);
+  if (decisions.length > 0) {
+    parts.push(`Key decisions:\n${decisions.map((item) => `- ${item}`).join('\n')}`);
+  }
+  const doneItems = (params.done ?? []).map((item) => item.trim()).filter(Boolean);
+  if (doneItems.length > 0) {
+    parts.push(`Completed findings:\n${doneItems.map((item) => `- ${item}`).join('\n')}`);
+  }
+  if (params.customSummary?.trim()) parts.push(params.customSummary.trim());
+
+  const inProgressItems = params.inProgress !== undefined
+    ? params.inProgress.map((item) => item.trim()).filter(Boolean)
+    : params.todos.filter((t) => t.status === 'in_progress').map((t) => t.title.trim()).filter(Boolean);
+  if (inProgressItems.length > 0) {
+    parts.push(`In progress: ${inProgressItems.join('; ')}`);
+  }
+  const pendingTodos = params.todos.filter((t) => t.status !== 'completed' && t.status !== 'in_progress');
+  if (pendingTodos.length > 0) {
+    parts.push(`Pending tasks: ${pendingTodos.map((t) => `${t.title} (${t.status})`).join('; ')}`);
+  }
+  const nextSteps = (params.nextSteps ?? []).map((item) => item.trim()).filter(Boolean);
+  if (nextSteps.length > 0) {
+    parts.push(`Next steps: ${nextSteps.join('; ')}`);
+  }
   const readArr = Array.from(params.readFiles).slice(0, 12);
   if (readArr.length > 0) parts.push(`Read files: ${readArr.join(', ')}`);
   if (params.modifiedFiles.length > 0) parts.push(`Modified files: ${params.modifiedFiles.join(', ')}`);
-  const openTodos = params.todos.filter((t) => t.status !== 'completed');
-  if (openTodos.length > 0) {
-    parts.push(`Pending tasks: ${openTodos.map((t) => `${t.title} (${t.status})`).join('; ')}`);
+  const resumeState = (params.resumeState ?? []).map((item) => item.trim()).filter(Boolean);
+  if (resumeState.length > 0) {
+    parts.push(`Resume state:\n${resumeState.join('\n')}`);
   }
   return parts.join('\n');
 }
 
+export function isManualCompactUserEntry(entry: SessionTreeEntry): boolean {
+  return entry.kind === 'user' && /^\/compact(?:\s|$)/i.test((entry.content ?? '').trim());
+}
+
+export function isManualCompactMetaEntry(entry: SessionTreeEntry): boolean {
+  return isManualCompactUserEntry(entry) || (entry.kind === 'assistant' && entry.title === 'Manual Compaction');
+}
+
+export function isCountedUserTurnEntry(entry: SessionTreeEntry): boolean {
+  return (
+    entry.kind === 'user' &&
+    entry.title !== 'Live Steer Instruction' &&
+    entry.title !== 'Owner Approval Note' &&
+    !isManualCompactUserEntry(entry)
+  );
+}
+
+function scopeEntriesForCut(entries: SessionTreeEntry[], activeLeafId?: string | null): SessionTreeEntry[] {
+  if (entries.length === 0) return [];
+  if (activeLeafId === undefined) return entries;
+  const leafId = resolveEffectiveLeafId(entries, activeLeafId);
+  return leafId === null ? [] : projectSessionBranch(entries, leafId).activeEntries;
+}
+
+function isCuttableAssistantEntry(entry: SessionTreeEntry): boolean {
+  return entry.kind === 'assistant' && entry.toolStatus !== 'failed' && Boolean(entry.content || entry.toolCalls?.length);
+}
+
+function estimateCutEntryTokens(entry: SessionTreeEntry): number {
+  return typeof entry.tokenEstimate === 'number' && entry.tokenEstimate > 0
+    ? entry.tokenEstimate
+    : estimateEntryTokens(entry);
+}
+
 /**
- * Picks a safe `firstKeptEntryId` snapped to a clean `user` turn boundary, respecting
- * either Pi's `keepRecentTokens` token budget or a minimum number of recent user exchanges.
+ * Find the latest complete assistant-batch boundary that keeps at least
+ * `keepExchanges` assistant batches (or `keepRecentTokens`) while leaving at
+ * least one older cuttable assistant batch before the cut.
+ */
+export function findAssistantCutEntryId(
+  entries: SessionTreeEntry[],
+  keepExchanges = 4,
+  keepRecentTokens?: number,
+  activeLeafId?: string | null,
+): string | null {
+  const scopedEntries = scopeEntriesForCut(entries, activeLeafId);
+  if (scopedEntries.length === 0) return null;
+  let keptAssistants = 0;
+  let assistantCut: string | undefined;
+  let accumTokens = 0;
+  const enough = (count: number) =>
+    keepRecentTokens && keepRecentTokens > 0 ? accumTokens >= keepRecentTokens : count >= keepExchanges;
+
+  for (let i = scopedEntries.length - 1; i >= 0; i -= 1) {
+    const e = scopedEntries[i]!;
+    if (isManualCompactMetaEntry(e)) continue;
+    accumTokens += estimateCutEntryTokens(e);
+    if (isCuttableAssistantEntry(e)) {
+      if (assistantCut) return assistantCut;
+      keptAssistants += 1;
+      if (enough(keptAssistants)) assistantCut = e.id;
+    }
+  }
+  return null;
+}
+
+/**
+ * Prefer complete user exchanges. Within a long autonomous run, cut before a
+ * retained assistant batch so its signatures and tool results stay together.
  */
 export function findFirstKeptEntryId(
   entries: SessionTreeEntry[],
@@ -547,32 +648,33 @@ export function findFirstKeptEntryId(
   keepRecentTokens?: number,
   activeLeafId?: string | null,
 ): string | null {
-  if (entries.length === 0) return null;
-  const scopedEntries =
-    activeLeafId !== undefined
-      ? (() => {
-          const leafId = resolveEffectiveLeafId(entries, activeLeafId);
-          return leafId === null ? [] : projectSessionBranch(entries, leafId).activeEntries;
-        })()
-      : entries;
+  const scopedEntries = scopeEntriesForCut(entries, activeLeafId);
   if (scopedEntries.length === 0) return null;
   let keptUsers = 0;
+  let keptAssistants = 0;
+  let assistantCut: string | undefined;
+  let hasOlderAssistant = false;
   let accumTokens = 0;
   let lastUserCandidate: string | null = null;
+  const enough = (count: number) => keepRecentTokens && keepRecentTokens > 0
+    ? accumTokens >= keepRecentTokens : count >= keepExchanges;
 
   for (let i = scopedEntries.length - 1; i >= 0; i -= 1) {
     const e = scopedEntries[i]!;
-    accumTokens += typeof e.tokenEstimate === 'number' && e.tokenEstimate > 0 ? e.tokenEstimate : Math.max(12, Math.ceil((e.content?.length ?? 0) / 4));
-    if (e.kind === 'user' && e.title !== 'Live Steer Instruction' && e.title !== 'Owner Approval Note') {
+    if (isManualCompactMetaEntry(e)) continue;
+    accumTokens += estimateCutEntryTokens(e);
+    if (isCuttableAssistantEntry(e)) {
+      if (assistantCut) hasOlderAssistant = true;
+      keptAssistants++;
+      if (!assistantCut && enough(keptAssistants)) assistantCut = e.id;
+    }
+    if (isCountedUserTurnEntry(e)) {
       keptUsers += 1;
       lastUserCandidate = e.id;
-      if (keepRecentTokens && keepRecentTokens > 0) {
-        if (accumTokens >= keepRecentTokens) return e.id;
-      } else if (keptUsers >= keepExchanges) {
-        return e.id;
-      }
+      if (enough(keptUsers) && (i > 0 || keptUsers > 1)) return e.id;
     }
   }
+  if (assistantCut && hasOlderAssistant) return assistantCut;
   return lastUserCandidate ?? scopedEntries[0]?.id ?? null;
 }
 

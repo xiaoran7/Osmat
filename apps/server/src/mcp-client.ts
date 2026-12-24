@@ -1,21 +1,48 @@
 /**
  * Osmat Local MCP Client (`mcp-client.ts`):
- * Standard `mcpServers` JSON loader (`~/.Osmat/mcp.json` or `OSMAT_MCP_CONFIG`) supporting
- * both local `stdio` JSON-RPC 2.0 servers (`windowsHide: true`, bounded timeout & tree cleanup)
- * and remote Streamable HTTP MCP servers (`application/json` & `text/event-stream`).
+ * Layered `mcpServers` JSON loader (`OSMAT_MCP_CONFIG` / `<osmatHomeDir>/mcp.json` + `<workspaceRoot>/.Osmat/mcp.json`)
+ * supporting persistent pooled or one-shot `stdio` JSON-RPC 2.0 servers (`windowsHide: true`, bounded timeout & tree cleanup)
+ * and Streamable HTTP MCP servers (`application/json` & `text/event-stream`) with `notifications/initialized`,
+ * cached `mcp-session-id` reuse, single-flight initialization, and bounded `DELETE` session teardown.
  *
  * Author: Tanner
  */
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { WireToolSchema } from '@osmat/protocol';
+import {
+  acquireStdioConnection,
+  armHttpSessionIdleTimer,
+  buildMcpServerSignature,
+  configureLocalMcpPool,
+  deleteHttpSessionEntry,
+  disposeLocalMcpPool,
+  getHttpSessionPool,
+  getLocalMcpPoolStats,
+  reconcileMcpPoolScope,
+  setHttpSessionEntry,
+  terminateMcpChildTree,
+  type CachedHttpSession,
+  type McpInvokeResult,
+} from './mcp-pool.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
+
+export { configureLocalMcpPool, disposeLocalMcpPool, getLocalMcpPoolStats };
+
+export type LocalMcpConfigSource = 'env' | 'home' | 'project';
+
+export interface LocalMcpLoadOptions {
+  configPath?: string;
+  osmatHomeDir?: string | null;
+  workspaceRoot?: string | null;
+}
 
 export interface LocalMcpServerConfig {
   name: string;
   transport: 'stdio' | 'http';
+  source?: LocalMcpConfigSource;
   disabled?: boolean;
   command?: string;
   args?: string[];
@@ -49,55 +76,131 @@ function toStringRecord(raw: unknown): Record<string, string> | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-export function resolveLocalMcpConfigPath(homeDirOverride?: string): string {
+export function resolveLocalMcpConfigPath(input?: string | LocalMcpLoadOptions): string {
+  const opts: LocalMcpLoadOptions = typeof input === 'string' ? { osmatHomeDir: input } : (input ?? {});
+  const explicitPath = opts.configPath?.trim();
+  if (explicitPath) return explicitPath;
   const envPath = (process.env.OSMAT_MCP_CONFIG ?? '').trim();
   if (envPath) return envPath;
-  return join(homeDirOverride?.trim() || resolveDefaultOsmatHomeDir(), 'mcp.json');
+  const wsRoot = opts.workspaceRoot?.trim();
+  if (wsRoot) {
+    const projectPath = join(wsRoot, '.Osmat', 'mcp.json');
+    if (existsSync(projectPath)) return projectPath;
+  }
+  const homeDir = opts.osmatHomeDir?.trim();
+  if (homeDir) return join(homeDir, 'mcp.json');
+  return join(resolveDefaultOsmatHomeDir(), 'mcp.json');
 }
 
-export function loadLocalMcpServers(configPathOverride?: string): LocalMcpServerConfig[] {
-  const filePath = configPathOverride ?? resolveLocalMcpConfigPath();
-  if (!existsSync(filePath)) return [];
+function readRawMcpServerEntries(filePath: string): Record<string, unknown> | null {
+  if (!filePath || !existsSync(filePath)) return null;
   try {
     const raw = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
     const parsed = JSON.parse(raw) as unknown;
-    if (!isPlainRecord(parsed)) return [];
-    const mapRaw = isPlainRecord(parsed.mcpServers) ? parsed.mcpServers : parsed;
-    const servers: LocalMcpServerConfig[] = [];
-    for (const [rawName, val] of Object.entries(mapRaw)) {
-      const name = rawName.trim();
-      if (!name || !isPlainRecord(val) || val.disabled === true || val.enabled === false) continue;
-      const command = typeof val.command === 'string' ? val.command.trim() : '';
-      const url = typeof val.url === 'string' ? val.url.trim() : '';
-      const timeoutMs =
-        typeof val.timeoutMs === 'number' && Number.isFinite(val.timeoutMs)
-          ? Math.max(2_000, Math.min(MAX_MCP_TIMEOUT_MS, Math.round(val.timeoutMs)))
-          : DEFAULT_MCP_TIMEOUT_MS;
-      if (command) {
-        const args = Array.isArray(val.args) ? val.args.filter((a): a is string => typeof a === 'string') : [];
-        servers.push({
-          name,
-          transport: 'stdio',
-          command,
-          args,
-          env: toStringRecord(val.env),
-          cwd: typeof val.cwd === 'string' && val.cwd.trim() ? val.cwd.trim() : undefined,
-          timeoutMs,
-        });
-      } else if (/^https?:\/\//i.test(url)) {
-        servers.push({
-          name,
-          transport: 'http',
-          url,
-          headers: toStringRecord(val.headers),
-          timeoutMs,
-        });
-      }
-    }
-    return servers;
+    if (!isPlainRecord(parsed)) return null;
+    return isPlainRecord(parsed.mcpServers) ? parsed.mcpServers : parsed;
   } catch {
-    return [];
+    return null;
   }
+}
+
+function parseSingleMcpServer(
+  name: string,
+  val: Record<string, unknown>,
+  source: LocalMcpConfigSource,
+  workspaceRoot?: string,
+): LocalMcpServerConfig | null {
+  const command = typeof val.command === 'string' ? val.command.trim() : '';
+  const url = typeof val.url === 'string' ? val.url.trim() : '';
+  const timeoutMs =
+    typeof val.timeoutMs === 'number' && Number.isFinite(val.timeoutMs)
+      ? Math.max(2_000, Math.min(MAX_MCP_TIMEOUT_MS, Math.round(val.timeoutMs)))
+      : DEFAULT_MCP_TIMEOUT_MS;
+  if (command) {
+    const args = Array.isArray(val.args) ? val.args.filter((a): a is string => typeof a === 'string') : [];
+    const rawCwd = typeof val.cwd === 'string' ? val.cwd.trim() : '';
+    const cwd =
+      source === 'project' && workspaceRoot
+        ? (rawCwd ? resolve(workspaceRoot, rawCwd) : resolve(workspaceRoot))
+        : (rawCwd || undefined);
+    return {
+      name,
+      transport: 'stdio',
+      source,
+      command,
+      args,
+      env: toStringRecord(val.env),
+      cwd,
+      timeoutMs,
+    };
+  }
+  if (/^https?:\/\//i.test(url)) {
+    return {
+      name,
+      transport: 'http',
+      source,
+      url,
+      headers: toStringRecord(val.headers),
+      timeoutMs,
+    };
+  }
+  return null;
+}
+
+function mergeMcpConfigLayer(
+  merged: Map<string, LocalMcpServerConfig>,
+  filePath: string,
+  source: LocalMcpConfigSource,
+  workspaceRoot?: string,
+): void {
+  const mapRaw = readRawMcpServerEntries(filePath);
+  if (!mapRaw) return;
+  for (const [rawName, val] of Object.entries(mapRaw)) {
+    const name = rawName.trim();
+    if (!name || !isPlainRecord(val)) continue;
+    if (val.disabled === true || val.enabled === false) {
+      merged.delete(name);
+      continue;
+    }
+    const parsed = parseSingleMcpServer(name, val, source, workspaceRoot);
+    if (parsed) merged.set(name, parsed);
+  }
+}
+
+export function loadLocalMcpServers(input?: string | LocalMcpLoadOptions): LocalMcpServerConfig[] {
+  const opts: LocalMcpLoadOptions = typeof input === 'string' ? { configPath: input } : (input ?? {});
+  const merged = new Map<string, LocalMcpServerConfig>();
+
+  const explicitPath = opts.configPath?.trim();
+  const envPath = (process.env.OSMAT_MCP_CONFIG ?? '').trim();
+  const homeDir = opts.osmatHomeDir?.trim();
+  let baseFile = '';
+  let baseSource: LocalMcpConfigSource = 'home';
+  if (explicitPath) {
+    baseFile = explicitPath;
+    baseSource = 'env';
+  } else if (envPath) {
+    baseFile = envPath;
+    baseSource = 'env';
+  } else if (homeDir) {
+    baseFile = join(homeDir, 'mcp.json');
+    baseSource = 'home';
+  } else {
+    baseFile = join(resolveDefaultOsmatHomeDir(), 'mcp.json');
+    baseSource = 'home';
+  }
+  if (baseFile) mergeMcpConfigLayer(merged, baseFile, baseSource);
+
+  const wsRoot = opts.workspaceRoot?.trim();
+  const projectFile = wsRoot ? join(wsRoot, '.Osmat', 'mcp.json') : '';
+  if (projectFile && (!baseFile || resolve(projectFile) !== resolve(baseFile))) {
+    mergeMcpConfigLayer(merged, projectFile, 'project', wsRoot);
+  }
+
+  const servers = Array.from(merged.values());
+  const scopeKey = JSON.stringify([baseFile ? resolve(baseFile) : '', projectFile ? resolve(projectFile) : '']);
+  reconcileMcpPoolScope(scopeKey, servers.map((s) => buildMcpServerSignature(s)));
+  return servers;
 }
 
 function extractMcpTextContent(result: unknown): string {
@@ -134,13 +237,14 @@ function parseSseJsonRpcMessages(rawSse: string): Record<string, unknown>[] {
   return out;
 }
 
-async function invokeStdioMcp(
+async function invokeOneShotStdioMcp(
   cfg: LocalMcpServerConfig,
   method: 'tools/list' | 'tools/call',
   params: Record<string, unknown>,
   signal?: AbortSignal,
-): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+): Promise<McpInvokeResult> {
   if (!cfg.command) return { ok: false, error: 'Missing stdio MCP command.' };
+  if (signal?.aborted) return { ok: false, error: 'MCP stdio request aborted.' };
   const timeoutMs = cfg.timeoutMs ?? DEFAULT_MCP_TIMEOUT_MS;
   return new Promise((resolveDone) => {
     let settled = false;
@@ -148,6 +252,7 @@ async function invokeStdioMcp(
       cwd: cfg.cwd,
       env: cfg.env ? { ...process.env, ...cfg.env } : process.env,
       windowsHide: true,
+      detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
@@ -158,20 +263,15 @@ async function invokeStdioMcp(
     const cleanup = () => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
-      try { child.stdin?.end(); } catch { /* ignore */ }
-      try { child.kill(); } catch { /* ignore */ }
+      terminateMcpChildTree(child);
     };
-    const finish = (res: { ok: boolean; result?: unknown; error?: string }) => {
+    const finish = (res: McpInvokeResult) => {
       if (settled) return;
       settled = true;
       cleanup();
       resolveDone(res);
     };
     const onAbort = () => finish({ ok: false, error: 'MCP stdio request aborted.' });
-    if (signal?.aborted) {
-      onAbort();
-      return;
-    }
     signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
       finish({ ok: false, error: `MCP stdio server "${cfg.name}" timed out after ${timeoutMs}ms.` });
@@ -182,7 +282,6 @@ async function invokeStdioMcp(
       if (!child.stdin || child.stdin.destroyed) return;
       child.stdin.write(`${JSON.stringify(obj)}\n`);
     };
-
     const requestRpc = (id: number, rpcMethod: string, rpcParams: Record<string, unknown>): Promise<Record<string, unknown>> =>
       new Promise((res) => {
         pending.set(id, res);
@@ -210,7 +309,6 @@ async function invokeStdioMcp(
         nl = stdoutBuf.indexOf('\n');
       }
     });
-
     child.stderr?.on('data', (chunk: Buffer) => {
       stderrTail = `${stderrTail}${chunk.toString('utf8')}`.slice(-2000);
     });
@@ -251,14 +349,75 @@ async function invokeStdioMcp(
   });
 }
 
+async function invokeStdioMcp(
+  cfg: LocalMcpServerConfig,
+  method: 'tools/list' | 'tools/call',
+  params: Record<string, unknown>,
+  signal?: AbortSignal,
+  pooled = true,
+): Promise<McpInvokeResult> {
+  if (!cfg.command) return { ok: false, error: 'Missing stdio MCP command.' };
+  if (signal?.aborted) return { ok: false, error: 'MCP stdio request aborted.' };
+  if (!pooled) return invokeOneShotStdioMcp(cfg, method, params, signal);
+  const timeoutMs = cfg.timeoutMs ?? DEFAULT_MCP_TIMEOUT_MS;
+  const conn = acquireStdioConnection(cfg);
+  return conn.call(method, params, timeoutMs, signal);
+}
+
+async function sendBoundedHttpSessionDelete(
+  fn: typeof fetch,
+  url: string,
+  baseHeaders: Record<string, string> | undefined,
+  sessionId: string,
+  timeoutMs: number,
+): Promise<void> {
+  const teardownTimeoutMs = Math.min(timeoutMs, 3_000);
+  const teardownHeaders: Record<string, string> = {
+    ...(baseHeaders ?? {}),
+    'mcp-session-id': sessionId,
+  };
+  try {
+    const delRes = await fn(url, {
+      method: 'DELETE',
+      headers: teardownHeaders,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(teardownTimeoutMs),
+    });
+    await delRes.body?.cancel().catch(() => undefined);
+  } catch {
+    /* best-effort bounded session teardown */
+  }
+}
+
+function awaitWithCallerAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new Error('MCP HTTP request aborted.'));
+  return new Promise<T>((resolveOut, rejectOut) => {
+    const onAbort = () => rejectOut(new Error('MCP HTTP request aborted.'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolveOut(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        rejectOut(err);
+      },
+    );
+  });
+}
+
 async function invokeHttpMcp(
   cfg: LocalMcpServerConfig,
   method: 'tools/list' | 'tools/call',
   params: Record<string, unknown>,
   fetchImpl?: typeof fetch,
   signal?: AbortSignal,
-): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+  pooled = true,
+): Promise<McpInvokeResult> {
   if (!cfg.url) return { ok: false, error: 'Missing HTTP MCP url.' };
+  if (signal?.aborted) return { ok: false, error: 'MCP HTTP request aborted.' };
   const fn = createProxyAwareServerFetch(fetchImpl);
   const timeoutMs = cfg.timeoutMs ?? DEFAULT_MCP_TIMEOUT_MS;
   const baseHeaders: Record<string, string> = {
@@ -270,9 +429,10 @@ async function invokeHttpMcp(
   const postRpc = async (
     payload: Record<string, unknown>,
     sessionId?: string,
-  ): Promise<{ ok: boolean; msg?: Record<string, unknown>; sessionId?: string; error?: string }> => {
+    callSignal?: AbortSignal,
+  ): Promise<{ ok: boolean; status?: number; msg?: Record<string, unknown>; sessionId?: string; error?: string }> => {
     const timeoutSig = AbortSignal.timeout(timeoutMs);
-    const mergedSig = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
+    const mergedSig = callSignal ? AbortSignal.any([callSignal, timeoutSig]) : timeoutSig;
     const headers = sessionId ? { ...baseHeaders, 'mcp-session-id': sessionId } : baseHeaders;
     const res = await fn(cfg.url!, {
       method: 'POST',
@@ -283,35 +443,31 @@ async function invokeHttpMcp(
     });
     if (res.status >= 300 && res.status < 400) {
       await res.body?.cancel().catch(() => undefined);
-      return { ok: false, error: `HTTP ${res.status}: Redirect blocked for MCP server "${cfg.name}".` };
+      return { ok: false, status: res.status, error: `HTTP ${res.status}: Redirect blocked for MCP server "${cfg.name}".` };
     }
     const nextSessionId = res.headers.get('mcp-session-id') || sessionId;
     const text = await res.text().catch(() => '');
     if (!res.ok) {
-      return { ok: false, error: `HTTP ${res.status}: ${text.trim().slice(0, 300) || res.statusText}` };
+      return { ok: false, status: res.status, error: `HTTP ${res.status}: ${text.trim().slice(0, 300) || res.statusText}` };
     }
     const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+    const isNotification = payload.id === undefined;
     if (ct.includes('text/event-stream')) {
       const msgs = parseSseJsonRpcMessages(text);
       const target = msgs.find((m) => m.id === payload.id) ?? msgs[msgs.length - 1];
-      return target ? { ok: true, msg: target, sessionId: nextSessionId } : { ok: false, error: 'Empty SSE MCP response.' };
+      if (target) return { ok: true, status: res.status, msg: target, sessionId: nextSessionId };
+      return isNotification
+        ? { ok: true, status: res.status, sessionId: nextSessionId }
+        : { ok: false, status: res.status, error: 'Empty SSE MCP response.' };
     }
-    if (!text.trim()) return { ok: true, sessionId: nextSessionId };
+    if (!text.trim()) return { ok: true, status: res.status, sessionId: nextSessionId };
     const parsed = JSON.parse(text);
     return isPlainRecord(parsed)
-      ? { ok: true, msg: parsed, sessionId: nextSessionId }
-      : { ok: false, error: 'Malformed JSON-RPC response from HTTP MCP server.' };
+      ? { ok: true, status: res.status, msg: parsed, sessionId: nextSessionId }
+      : { ok: false, status: res.status, error: 'Malformed JSON-RPC response from HTTP MCP server.' };
   };
 
-  try {
-    const init = await postRpc({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'initialize',
-      params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'osmat', version: '2.6.8' } },
-    });
-    if (!init.ok) return { ok: false, error: init.error };
-    const call = await postRpc({ jsonrpc: '2.0', id: 2, method, params }, init.sessionId);
+  const finalizeCall = (call: { ok: boolean; msg?: Record<string, unknown>; error?: string }): McpInvokeResult => {
     if (!call.ok) return { ok: false, error: call.error };
     if (call.msg && isPlainRecord(call.msg.error)) {
       return { ok: false, error: String(call.msg.error.message ?? JSON.stringify(call.msg.error)) };
@@ -319,6 +475,131 @@ async function invokeHttpMcp(
     const result = call.msg?.result;
     const isToolErr = isPlainRecord(result) && result.isError === true;
     return { ok: !isToolErr, result, ...(isToolErr ? { error: extractMcpTextContent(result) } : {}) };
+  };
+
+  if (!pooled) {
+    let activeSessionId: string | undefined;
+    try {
+      const init = await postRpc({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'osmat', version: '2.6.8' } },
+      }, undefined, signal);
+      if (init.sessionId) activeSessionId = init.sessionId;
+      if (!init.ok) return { ok: false, error: init.error };
+      if (init.msg && isPlainRecord(init.msg.error)) {
+        return { ok: false, error: String(init.msg.error.message ?? JSON.stringify(init.msg.error)) };
+      }
+      const initialized = await postRpc(
+        { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
+        activeSessionId,
+        signal,
+      );
+      if (initialized.sessionId) activeSessionId = initialized.sessionId;
+      if (!initialized.ok) return { ok: false, error: initialized.error };
+      const call = await postRpc({ jsonrpc: '2.0', id: 2, method, params }, activeSessionId, signal);
+      if (call.sessionId) activeSessionId = call.sessionId;
+      return finalizeCall(call);
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      if (activeSessionId) {
+        await sendBoundedHttpSessionDelete(fn, cfg.url!, cfg.headers, activeSessionId, timeoutMs);
+      }
+    }
+  }
+
+  const pool = getHttpSessionPool(fetchImpl);
+  const key = buildMcpServerSignature(cfg);
+  const teardown = (sid: string) => {
+    void sendBoundedHttpSessionDelete(fn, cfg.url!, cfg.headers, sid, timeoutMs);
+  };
+
+  // Single-flight HTTP initialization decoupled from any individual caller's AbortSignal.
+  const initializeSession = (): Promise<{ ok: boolean; session?: CachedHttpSession; error?: string }> => {
+    const existing = pool.inFlightInit.get(key);
+    if (existing) return existing;
+    const startEpoch = pool.epoch;
+    let task!: Promise<{ ok: boolean; session?: CachedHttpSession; error?: string }>;
+    task = (async () => {
+      let activeSessionId: string | undefined;
+      try {
+        const init = await postRpc({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'osmat', version: '2.6.8' } },
+        });
+        if (init.sessionId) activeSessionId = init.sessionId;
+        if (!init.ok) return { ok: false, error: init.error };
+        if (init.msg && isPlainRecord(init.msg.error)) {
+          if (activeSessionId) teardown(activeSessionId);
+          return { ok: false, error: String(init.msg.error.message ?? JSON.stringify(init.msg.error)) };
+        }
+        const initialized = await postRpc(
+          { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
+          activeSessionId,
+        );
+        if (initialized.sessionId) activeSessionId = initialized.sessionId;
+        if (!initialized.ok) {
+          if (activeSessionId) teardown(activeSessionId);
+          return { ok: false, error: initialized.error };
+        }
+        if (pool.epoch !== startEpoch || pool.inFlightInit.get(key) !== task) {
+          if (activeSessionId) teardown(activeSessionId);
+          return { ok: false, error: `MCP HTTP session invalidated during initialization for "${cfg.name}".` };
+        }
+        const session = setHttpSessionEntry(pool.sessions, key, activeSessionId, teardown);
+        return { ok: true, session };
+      } catch (err) {
+        if (activeSessionId) teardown(activeSessionId);
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    })().finally(() => {
+      if (pool.inFlightInit.get(key) === task) pool.inFlightInit.delete(key);
+    });
+    pool.inFlightInit.set(key, task);
+    return task;
+  };
+
+  try {
+    let session = pool.sessions.get(key);
+    let usedWarmSession = false;
+    if (session) {
+      usedWarmSession = true;
+      pool.sessions.delete(key);
+      pool.sessions.set(key, session);
+      armHttpSessionIdleTimer(pool.sessions, key, session);
+    } else {
+      const initRes = await awaitWithCallerAbort(initializeSession(), signal);
+      if (!initRes.ok || !initRes.session) return { ok: false, error: initRes.error };
+      session = initRes.session;
+    }
+
+    const sentSessionId = session.sessionId;
+    let call = await postRpc({ jsonrpc: '2.0', id: session.nextId++, method, params }, sentSessionId, signal);
+    // Streamable HTTP spec: HTTP 404 when a session ID was sent means the session expired.
+    // Never retry non-idempotent tools/call on HTTP 400 (bad request / validation / double-write risk).
+    if (!call.ok && call.status === 404 && sentSessionId) {
+      if (pool.sessions.get(key) === session) {
+        deleteHttpSessionEntry(pool.sessions, key, false);
+      }
+      if (usedWarmSession) {
+        const reinit = await awaitWithCallerAbort(initializeSession(), signal);
+        if (!reinit.ok || !reinit.session) return { ok: false, error: reinit.error };
+        session = reinit.session;
+        call = await postRpc({ jsonrpc: '2.0', id: session.nextId++, method, params }, session.sessionId, signal);
+        if (!call.ok && call.status === 404 && session.sessionId && pool.sessions.get(key) === session) {
+          deleteHttpSessionEntry(pool.sessions, key, false);
+        }
+      }
+    }
+    if (call.ok && call.sessionId && pool.sessions.get(key) === session) {
+      session.sessionId = call.sessionId;
+      armHttpSessionIdleTimer(pool.sessions, key, session);
+    }
+    return finalizeCall(call);
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -328,23 +609,32 @@ export async function invokeLocalMcpServer(
   cfg: LocalMcpServerConfig,
   method: 'tools/list' | 'tools/call',
   params: Record<string, unknown>,
-  options?: { fetchImpl?: typeof fetch; signal?: AbortSignal },
-): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+  options?: { fetchImpl?: typeof fetch; signal?: AbortSignal; pooled?: boolean },
+): Promise<McpInvokeResult> {
+  const pooled = options?.pooled !== false;
   return cfg.transport === 'stdio'
-    ? invokeStdioMcp(cfg, method, params, options?.signal)
-    : invokeHttpMcp(cfg, method, params, options?.fetchImpl, options?.signal);
+    ? invokeStdioMcp(cfg, method, params, options?.signal, pooled)
+    : invokeHttpMcp(cfg, method, params, options?.fetchImpl, options?.signal, pooled);
 }
 
 export function buildLocalMcpToolsRuntime(options?: {
   configPath?: string;
+  osmatHomeDir?: string | null;
+  workspaceRoot?: string | null;
   servers?: LocalMcpServerConfig[];
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
+  pooled?: boolean;
 }): {
+  runtimeId: string;
   tools: WireToolSchema[];
   execute: (call: { name: string; input: Record<string, unknown> }) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
 } | null {
-  const servers = options?.servers ?? loadLocalMcpServers(options?.configPath);
+  const servers = options?.servers ?? loadLocalMcpServers({
+    configPath: options?.configPath,
+    osmatHomeDir: options?.osmatHomeDir,
+    workspaceRoot: options?.workspaceRoot,
+  });
   if (servers.length === 0) return null;
   const byName = new Map(servers.map((s) => [s.name, s]));
   const names = servers.map((s) => s.name);
@@ -356,7 +646,7 @@ export function buildLocalMcpToolsRuntime(options?: {
       inputSchema: {
         type: 'object',
         properties: {
-          server: { type: 'string', enum: names, description: 'Configured MCP server name from ~/.Osmat/mcp.json.' },
+          server: { type: 'string', enum: names, description: 'Configured MCP server name.' },
           action: { type: 'string', enum: ['list_tools', 'call_tool'], description: 'list_tools or call_tool (default call_tool).' },
           tool: { type: 'string', description: 'MCP tool name when action=call_tool.' },
           arguments: { type: 'object', description: 'JSON object arguments for the MCP tool.' },
@@ -375,7 +665,11 @@ export function buildLocalMcpToolsRuntime(options?: {
     }
     const action = typeof call.input.action === 'string' ? call.input.action.trim() : 'call_tool';
     if (action === 'list_tools') {
-      const res = await invokeLocalMcpServer(cfg, 'tools/list', {}, { fetchImpl: options?.fetchImpl, signal: options?.signal });
+      const res = await invokeLocalMcpServer(cfg, 'tools/list', {}, {
+        fetchImpl: options?.fetchImpl,
+        signal: options?.signal,
+        pooled: options?.pooled,
+      });
       const rawTools = isPlainRecord(res.result) && Array.isArray(res.result.tools) ? res.result.tools : [];
       const compact: LocalMcpToolDescriptor[] = rawTools
         .filter(isPlainRecord)
@@ -388,7 +682,11 @@ export function buildLocalMcpToolsRuntime(options?: {
       return {
         ok: res.ok,
         isError: !res.ok,
-        content: JSON.stringify(res.ok ? { ok: true, server: cfg.name, transport: cfg.transport, tools: compact } : { ok: false, server: cfg.name, error: res.error }).slice(0, 16_000),
+        content: JSON.stringify(
+          res.ok
+            ? { ok: true, server: cfg.name, ...(cfg.source ? { source: cfg.source } : {}), transport: cfg.transport, tools: compact }
+            : { ok: false, server: cfg.name, ...(cfg.source ? { source: cfg.source } : {}), error: res.error },
+        ).slice(0, 16_000),
       };
     }
     const toolName = typeof call.input.tool === 'string' ? call.input.tool.trim() : '';
@@ -396,7 +694,11 @@ export function buildLocalMcpToolsRuntime(options?: {
       return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: 'tool name is required for action=call_tool' }) };
     }
     const args = isPlainRecord(call.input.arguments) ? call.input.arguments : {};
-    const res = await invokeLocalMcpServer(cfg, 'tools/call', { name: toolName, arguments: args }, { fetchImpl: options?.fetchImpl, signal: options?.signal });
+    const res = await invokeLocalMcpServer(cfg, 'tools/call', { name: toolName, arguments: args }, {
+      fetchImpl: options?.fetchImpl,
+      signal: options?.signal,
+      pooled: options?.pooled,
+    });
     return {
       ok: res.ok,
       isError: !res.ok,
@@ -404,5 +706,5 @@ export function buildLocalMcpToolsRuntime(options?: {
     };
   };
 
-  return { tools, execute };
+  return { runtimeId: 'local_mcp', tools, execute };
 }

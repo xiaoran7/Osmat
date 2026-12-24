@@ -5,6 +5,7 @@
  * Author: Tanner
  */
 import { createContext, createElement, useContext, useMemo, type ReactNode } from 'react';
+import { MODAL_MESSAGES_EN, MODAL_MESSAGES_ZH } from './modalMessages';
 
 export type OsmatLocale = 'zh' | 'en';
 
@@ -61,6 +62,9 @@ export const MESSAGES = {
     greetAfternoon: '下午好，有什么可以帮你？',
     greetEvening: '晚上好，准备推进哪项工作？',
     setupGatewayBanner: '尚未连接模型服务，点击前往设置完成连接',
+    noModelErrorToast: '尚未配置可用模型，请前往模型设置填写接口地址或密钥',
+    noModelErrorMessage: '尚未配置可用模型。请前往「设置 → 连接与模型」配置 API 接口或密钥后再试。',
+    openModelSettingsAction: '前往模型设置',
     cardFilesTitle: '项目文件',
     cardFilesDesc: '浏览工作目录源码与文档，一键引用片段进入对话',
     cardTerminalTitle: '内置终端',
@@ -191,6 +195,9 @@ export const MESSAGES = {
     accentRose: '樱粉',
     rowPureBlack: '纯黑深色底板',
     rowPureBlackDetail: '选择纯色背景后，深色模式使用纯黑底色',
+    pureBlackNeedsDark: '已开启，切换深色模式后生效',
+    pureBlackNeedsSolid: '已开启，将背景切换为纯色后生效',
+    pureBlackNeedsDarkAndSolid: '已开启，切换深色模式并将背景设为纯色后生效',
     rowTextSize: '字体大小',
     sizeSmall: '小',
     sizeDefault: '标准',
@@ -305,6 +312,7 @@ export const MESSAGES = {
     clearMediaBtn: '移除壁纸',
     mediaUrlPlaceholder: '或粘贴图片 / 视频直链地址…',
     applyUrlBtn: '应用链接',
+    ...MODAL_MESSAGES_ZH,
   },
   en: {
     // Shell & Sidebar
@@ -358,6 +366,9 @@ export const MESSAGES = {
     greetAfternoon: 'Good afternoon, how can I help?',
     greetEvening: 'Good evening, what are we tackling next?',
     setupGatewayBanner: 'Model service not connected yet — tap to configure in Settings',
+    noModelErrorToast: 'No model configured yet. Open Model Settings to add an API endpoint or key.',
+    noModelErrorMessage: 'No model is configured yet. Open Settings → Connection & Models to configure an API endpoint or key, then try again.',
+    openModelSettingsAction: 'Model Settings',
     cardFilesTitle: 'Workspace Files',
     cardFilesDesc: 'Browse source files and quote snippets straight into chat',
     cardTerminalTitle: 'Built-in Terminal',
@@ -488,6 +499,9 @@ export const MESSAGES = {
     accentRose: 'Rose',
     rowPureBlack: 'Pure Black Dark Mode',
     rowPureBlackDetail: 'Use true black in dark mode when the background is set to Solid',
+    pureBlackNeedsDark: 'Enabled — takes effect in Dark Mode',
+    pureBlackNeedsSolid: 'Enabled — takes effect after switching Background to Solid',
+    pureBlackNeedsDarkAndSolid: 'Enabled — takes effect in Dark Mode with a Solid background',
     rowTextSize: 'Text Size',
     sizeSmall: 'Small',
     sizeDefault: 'Default',
@@ -602,6 +616,7 @@ export const MESSAGES = {
     clearMediaBtn: 'Remove Media',
     mediaUrlPlaceholder: 'Or paste direct image / video URL…',
     applyUrlBtn: 'Apply URL',
+    ...MODAL_MESSAGES_EN,
   },
 } as const;
 

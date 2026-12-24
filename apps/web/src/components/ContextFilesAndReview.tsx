@@ -7,10 +7,8 @@
  * Author: Tanner
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { WorkspaceTreeFileItem } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
-import { registerOverlayBackHandler } from './Primitives';
-import { fetchSessionFiles, type RemoteSessionInfo } from '../lib/agenthubRemoteClient';
+import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import {
   isOpaqueWorkspaceId,
   normalizeReadableWorkspacePath,
@@ -22,39 +20,20 @@ import {
   parseAllUnifiedDiffs,
   type ParsedDiffStats,
 } from '../lib/universalDiffParser';
-import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
+import {
+  fetchWorkspaceGitDiff,
+  type WorkspaceGitDiffPayload,
+} from '../lib/workspaceGitDiffClient';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
-import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { OsmatProductStore } from '../types/product';
 import {
   IconChevronRight,
-  IconClose,
   IconFileText,
   IconLayers,
   IconRefresh,
-  IconSend,
 } from './Icons';
 import { UnifiedDiffViewer } from './UnifiedDiffViewer';
-
-interface WorkspaceGitFileDiff {
-  filePath: string;
-  status: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked';
-  added: number;
-  removed: number;
-  patch: string;
-  truncated?: boolean;
-}
-
-interface WorkspaceGitDiffPayload {
-  ok?: boolean;
-  workspacePath?: string;
-  isGitRepo?: boolean;
-  branch?: string;
-  totalAdded?: number;
-  totalRemoved?: number;
-  files?: WorkspaceGitFileDiff[];
-  truncatedFiles?: number;
-}
+import { useCheckpointDiffs } from '../state/useCheckpointDiffs';
 
 function statusBadgeLabel(status: string, isEn: boolean): string {
   switch (status) {
@@ -84,6 +63,9 @@ export function ContextReviewPanel({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [gitLoading, setGitLoading] = useState<boolean>(false);
   const [gitDiff, setGitDiff] = useState<WorkspaceGitDiffPayload | null>(null);
+  const [gitError, setGitError] = useState<string | null>(null);
+  const gitAbortRef = useRef<AbortController | null>(null);
+  const gitReqSeqRef = useRef<number>(0);
 
   const activeRemote = agentHub?.activeSession ?? null;
   const activeRunner =
@@ -106,33 +88,68 @@ export function ContextReviewPanel({
     ).trim();
   }, [activeRemote, activeRunner, store.activeSession?.workspacePath, store.hostCapabilities.workspaceRoot, store.selectedWorkspacePath]);
 
+  const activeSessionKey = activeRemote
+    ? `rem:${activeRemote.runnerId}:${activeRemote.hubSessionId}`
+    : `loc:${store.activeSession?.sessionId ?? ''}`;
+  const canInspectGit = Boolean(targetWorkspacePath && store.connectionMode !== 'android-standalone');
+
   const loadGitDiff = useCallback(async () => {
+    gitAbortRef.current?.abort();
+    const seq = ++gitReqSeqRef.current;
     if (!targetWorkspacePath || store.connectionMode === 'android-standalone') {
+      gitAbortRef.current = null;
       setGitDiff(null);
+      setGitError(null);
+      setGitLoading(false);
       return;
     }
+    const controller = new AbortController();
+    gitAbortRef.current = controller;
     setGitLoading(true);
+    setGitError(null);
     try {
-      const url = resolveHubApiUrl(`/v1/workspaces/diff?workspacePath=${encodeURIComponent(targetWorkspacePath)}`);
-      const res = await fetch(url, withAndroidLoopbackAuth(url));
-      if (!res.ok) {
+      const outcome = await fetchWorkspaceGitDiff(targetWorkspacePath, controller.signal, isEn);
+      if (controller.signal.aborted || seq !== gitReqSeqRef.current || (!outcome.ok && outcome.aborted)) return;
+      if (!outcome.ok) {
         setGitDiff(null);
+        setGitError(outcome.error);
         return;
       }
-      const data = (await res.json().catch(() => null)) as WorkspaceGitDiffPayload | null;
-      setGitDiff(data && data.ok ? data : null);
-    } catch {
-      setGitDiff(null);
+      setGitDiff(outcome.data);
+      setGitError(null);
     } finally {
-      setGitLoading(false);
+      if (!controller.signal.aborted && seq === gitReqSeqRef.current) {
+        setGitLoading(false);
+      }
     }
-  }, [store.connectionMode, targetWorkspacePath]);
+  }, [isEn, store.connectionMode, targetWorkspacePath]);
 
   useEffect(() => {
-    if (sourceTab === 'git') {
+    gitAbortRef.current?.abort();
+    gitAbortRef.current = null;
+    gitReqSeqRef.current += 1;
+    setExpandedId(null);
+    setGitDiff(null);
+    setGitError(null);
+    setGitLoading(false);
+  }, [activeSessionKey, targetWorkspacePath]);
+
+  useEffect(() => {
+    if (!canInspectGit) {
+      setSourceTab('session');
+    }
+  }, [canInspectGit]);
+
+  useEffect(() => {
+    if (sourceTab === 'git' && canInspectGit) {
       void loadGitDiff();
     }
-  }, [loadGitDiff, sourceTab]);
+    return () => {
+      gitAbortRef.current?.abort();
+      gitAbortRef.current = null;
+      gitReqSeqRef.current += 1;
+    };
+  }, [activeSessionKey, canInspectGit, loadGitDiff, sourceTab]);
 
   // 1. AgentHub remote session diffs (ALL agents: Claude / Codex / Antigravity / Gemini / OpenCode / Cursor / Qwen / ACP / Osmat)
   const remoteSessionDiffs = useMemo<ParsedDiffStats[]>(() => {
@@ -148,6 +165,9 @@ export function ContextReviewPanel({
         : store.checkpoints,
     [store.activeSession, store.checkpoints],
   );
+
+  const diffs = useCheckpointDiffs(osmatCheckpoints, store.activeSession?.sessionId ?? '',
+    !activeRemote && sourceTab === 'session' && osmatCheckpoints.some(cp => cp.checkpointId === expandedId && cp.diffDeferred));
 
   const osmatFallbackToolDiffs = useMemo<ParsedDiffStats[]>(() => {
     if (activeRemote || !store.activeSession) return [];
@@ -175,7 +195,6 @@ export function ContextReviewPanel({
     ? remoteSessionDiffs.length
     : osmatCheckpoints.length + osmatFallbackToolDiffs.length;
   const gitFiles = gitDiff?.files ?? [];
-  const canInspectGit = Boolean(targetWorkspacePath && store.connectionMode !== 'android-standalone');
 
   const sessionTotals = useMemo(() => {
     if (activeRemote) {
@@ -237,11 +256,26 @@ export function ContextReviewPanel({
       </div>
 
       {sourceTab === 'git' ? (
-        gitLoading && !gitDiff ? (
+        gitError ? (
+          <div className="ctx-empty-box" role="alert">
+            <strong>{isEn ? 'Failed to load Git diff' : '无法读取 Git 变更'}</strong>
+            <p>{gitError}</p>
+            <div className="ctx-review-error-actions">
+              <button
+                type="button"
+                className="remote-card-mini-copy"
+                disabled={gitLoading}
+                onClick={() => void loadGitDiff()}
+              >
+                <span>{isEn ? 'Retry' : '重试'}</span>
+              </button>
+            </div>
+          </div>
+        ) : !gitDiff ? (
           <div className="ctx-muted-meta" style={{ padding: '12px 4px' }}>
             {isEn ? 'Reading workspace Git diff…' : '正在读取工作区 Git 变更…'}
           </div>
-        ) : !gitDiff?.isGitRepo ? (
+        ) : !gitDiff.isGitRepo ? (
           <div className="ctx-empty-box">
             <strong>{isEn ? 'Not a Git workspace' : '当前目录未启用 Git 仓库'}</strong>
             <p>{isEn ? 'Switch to a Git repository workspace to inspect working-tree diffs.' : '切换到 Git 项目目录后，可在此实时查看工作区与暂存区的全部代码差异。'}</p>
@@ -267,6 +301,13 @@ export function ContextReviewPanel({
                 {(gitDiff.totalRemoved ?? 0) > 0 ? <span className="ah-diff-del">-{gitDiff.totalRemoved}</span> : null}
               </span>
             </div>
+            {(gitDiff.truncatedFiles ?? 0) > 0 ? (
+              <div className="ctx-review-truncation-notice">
+                {isEn
+                  ? `${gitDiff.truncatedFiles} more files not shown (60-file display limit)`
+                  : `另有 ${gitDiff.truncatedFiles} 个文件未显示（最多展示 60 个）`}
+              </div>
+            ) : null}
             {gitFiles.map((file) => {
               const id = `git:${file.filePath}`;
               const open = expandedId === id;
@@ -277,12 +318,27 @@ export function ContextReviewPanel({
                     <button
                       type="button"
                       className="ctx-file-trigger"
+                      aria-expanded={open}
                       onClick={() => setExpandedId(open ? null : id)}
                     >
                       <span className={`ctx-diff-status-badge is-${file.status}`}>
                         {statusBadgeLabel(file.status, isEn)}
                       </span>
-                      <span className="ctx-file-name mono" title={file.filePath}>{file.filePath}</span>
+                      <span className="ctx-review-file-meta">
+                        <span className="ctx-review-file-main">
+                          <span className="ctx-file-name mono" title={file.filePath}>{file.filePath}</span>
+                          {file.truncated ? (
+                            <span className="ctx-review-truncated-tag">
+                              {isEn ? 'Truncated' : '已截断'}
+                            </span>
+                          ) : null}
+                        </span>
+                        {file.oldPath ? (
+                          <span className="ctx-review-old-path mono" title={file.oldPath}>
+                            {isEn ? `from ${file.oldPath}` : `原路径 ${file.oldPath}`}
+                          </span>
+                        ) : null}
+                      </span>
                     </button>
                     <span className="remote-diff-badge tabular">
                       {file.added > 0 ? <span className="diff-add">+{file.added}</span> : null}
@@ -383,7 +439,8 @@ export function ContextReviewPanel({
           </div>
           {osmatCheckpoints.map((cp) => {
             const open = expandedId === cp.checkpointId;
-            const parsed = open && cp.diffPatch ? (parseAllUnifiedDiffs(cp.diffPatch, cp.filePath)[0] ?? null) : null;
+            const patch = diffs.patch(cp);
+            const parsed = open && patch ? (parseAllUnifiedDiffs(patch, cp.filePath)[0] ?? null) : null;
             return (
               <div key={cp.checkpointId} className="ctx-card">
                 <div className="ctx-card-row">
@@ -428,12 +485,17 @@ export function ContextReviewPanel({
                 {open && parsed ? (
                   <UnifiedDiffViewer
                     lines={parsed.lines}
-                    patch={cp.diffPatch}
+                    patch={patch}
                     maxInitialLines={140}
                     isEn={isEn}
                     showCopy
                     compact
                   />
+                ) : open && cp.diffDeferred && !patch ? (
+                  diffs.loading ? <span role="status">{isEn ? 'Loading diff…' : '正在加载差异…'}</span> :
+                    <button type="button" className="btn btn-compact" onClick={diffs.retry}>
+                      {isEn ? 'Diff unavailable. Retry' : '差异加载失败，点击重试'}
+                    </button>
                 ) : null}
               </div>
             );
@@ -478,210 +540,4 @@ export function ContextReviewPanel({
   );
 }
 
-export function ContextWorkspaceFilesPanel({
-  store,
-  dovetPlugin,
-  remote,
-  workspaceName,
-  refresh,
-}: {
-  store: OsmatProductStore;
-  dovetPlugin?: DovetPluginStore;
-  remote?: RemoteSessionInfo | null;
-  workspaceName?: string;
-  refresh?: number;
-}) {
-  const [subPath, setSubPath] = useState<string>('');
-  const [files, setFiles] = useState<Omit<WorkspaceTreeFileItem, 'updatedAt'>[]>([]);
-  const [error, setError] = useState('');
-  const [truncated, setTruncated] = useState(false);
-  const previewRequest = useRef<AbortController | null>(null);
-  const [loading, setLoading] = useState<boolean>(false);
-  const [preview, setPreview] = useState<{ path: string; content: string; truncated: boolean } | null>(null);
-  const { listWorkspaceTree, selectedWorkspacePath } = store;
-  const runnerId = remote?.runnerId;
-  const hubSessionId = remote?.hubSessionId;
-  const isRemote = Boolean(remote);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    setLoading(true);
-    setError('');
-    setPreview(null);
-    setTruncated(false);
-    const load = async () => {
-      if (!isRemote) {
-        const items = await listWorkspaceTree(subPath || undefined);
-        if (!signal.aborted) setFiles(items);
-        return;
-      }
-      if (!runnerId || !hubSessionId) throw new Error('远端会话尚未连接');
-      const listing = await fetchSessionFiles(runnerId, hubSessionId, 'list', subPath, signal);
-      if (!Array.isArray(listing.entries)) throw new Error('工作站未返回目录列表');
-      if (!signal.aborted) {
-        setFiles(listing.entries);
-        setTruncated(listing.truncated);
-      }
-    };
-    void load().catch(err => {
-      if (!signal.aborted) setError(err instanceof Error ? err.message : '无法读取目录');
-    }).finally(() => { if (!signal.aborted) setLoading(false); });
-    return () => {
-      controller.abort();
-      previewRequest.current?.abort();
-    };
-  }, [isRemote, runnerId, hubSessionId, listWorkspaceTree, selectedWorkspacePath, subPath, refresh]);
-
-  const openFile = async (path: string) => {
-    previewRequest.current?.abort();
-    const request = new AbortController();
-    previewRequest.current = request;
-    setPreview(null);
-    try {
-      if (isRemote) {
-        if (!runnerId || !hubSessionId) throw new Error('远端会话尚未连接');
-        const result = await fetchSessionFiles(runnerId, hubSessionId, 'read', path, request.signal);
-        if (typeof result.content !== 'string') throw new Error('工作站未返回文件内容');
-        if (!request.signal.aborted) setPreview({ path, content: result.content, truncated: result.truncated });
-      } else {
-        const result = await store.readWorkspaceFile(path);
-        if (!result.ok) throw new Error(result.content);
-        if (!request.signal.aborted) setPreview(result);
-      }
-    } catch (err) {
-      if (!request.signal.aborted) store.pushToast(err instanceof Error ? err.message : '无法读取文件');
-    }
-  };
-
-  const goParent = () => {
-    previewRequest.current?.abort();
-    if (preview) {
-      setPreview(null);
-      return;
-    }
-    const parts = subPath.split(/[\\/]/).filter(Boolean);
-    parts.pop();
-    setSubPath(parts.join('/'));
-  };
-  useEffect(() => {
-    if (store.rightSidebarOpen && store.rightSidebarTab === 'files' && !store.settingsOpen && (preview || subPath)) {
-      return registerOverlayBackHandler(goParent);
-    }
-  }, [store.rightSidebarOpen, store.rightSidebarTab, store.settingsOpen, preview, subPath]);
-
-  return (
-    <div className="ctx-panel-stack">
-      <div className="ctx-path-bar">
-        <span className="ctx-path-text" title={remote ? workspaceName : selectedWorkspacePath || store.hostCapabilities.workspaceRoot}>
-          {workspaceName || '当前目录'}
-          {subPath ? ` / ${subPath}` : ''}
-        </span>
-        {subPath || preview ? (
-          <button type="button" className="remote-card-mini-copy" onClick={goParent}>
-            <span>上一级</span>
-          </button>
-        ) : null}
-      </div>
-
-      {preview ? (
-        <div className="ctx-card">
-          <div className="ctx-card-row">
-            <strong style={{ fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {preview.path}
-            </strong>
-            <div style={{ display: 'inline-flex', gap: 6, flexShrink: 0 }}>
-              {dovetPlugin?.config.enabled ? (
-                <button
-                  type="button"
-                  className="remote-card-mini-copy"
-                  disabled={dovetPlugin.sending}
-                  onClick={() => void dovetPlugin.deliverFile(preview.path, { workspacePath: store.selectedWorkspacePath || undefined })}
-                >
-                  <IconSend size={11} />
-                  <span>发到 Dovet</span>
-                </button>
-              ) : null}
-              {!isRemote ? <button
-                type="button"
-                className="remote-card-mini-copy"
-                onClick={() => {
-                  store.addQuote(preview.path, preview.content.slice(0, 1200));
-                  store.pushToast(`已引用 ${preview.path}`);
-                }}
-              >
-                <span>引用到对话</span>
-              </button> : null}
-              <button type="button" className="remote-search-clear" onClick={() => setPreview(null)} aria-label="关闭文件预览">
-                <IconClose size={12} />
-              </button>
-            </div>
-          </div>
-          <pre className="ctx-file-preview">{preview.content}</pre>
-          {preview.truncated ? <span className="ctx-muted-meta">文件较大，仅显示开头部分</span> : null}
-        </div>
-      ) : null}
-
-      {loading ? (
-        <div className="ctx-muted-meta" style={{ padding: '12px 4px' }}>正在读取目录…</div>
-      ) : error ? (
-        <div className="ctx-empty-box" role="alert"><strong>{error}</strong></div>
-      ) : files.length === 0 ? (
-        <div className="ctx-empty-box">
-          <strong>当前目录为空</strong>
-          <p>{isRemote ? '工作站中没有可显示的文件。' : '可在对话输入框下方切换其他项目文件夹。'}</p>
-        </div>
-      ) : (
-        <div className="ctx-file-list">
-          {files.map((item) => (
-            <div key={item.path} className="ctx-file-item" style={{ cursor: 'default' }}>
-              <button
-                type="button"
-                className="ctx-file-trigger"
-                style={{ flex: 1 }}
-                onClick={() => {
-                  if (item.isDir) {
-                    setPreview(null);
-                    setSubPath(item.path);
-                  } else {
-                    void openFile(item.path);
-                  }
-                }}
-              >
-                <span className="ctx-file-item-left">
-                  {item.isDir ? (
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                    </svg>
-                  ) : (
-                    <IconFileText size={14} />
-                  )}
-                  <span className="ctx-file-name">{item.name}</span>
-                </span>
-                <span className="ctx-muted-meta tabular" style={{ flexShrink: 0 }}>
-                  {item.isDir ? <IconChevronRight size={13} /> : `${Math.max(1, Math.round(item.sizeBytes / 1024))} KB`}
-                </span>
-              </button>
-              {!item.isDir && dovetPlugin?.config.enabled ? (
-                <button
-                  type="button"
-                  className="remote-card-mini-copy"
-                  style={{ flexShrink: 0 }}
-                  title="直接交付到 Dovet"
-                  disabled={dovetPlugin.sending}
-                  onClick={() => {
-                    void dovetPlugin.deliverFile(item.path, { workspacePath: store.selectedWorkspacePath || undefined });
-                  }}
-                >
-                  <IconSend size={11} />
-                  <span>Dovet</span>
-                </button>
-              ) : null}
-            </div>
-          ))}
-          {truncated ? <span className="ctx-muted-meta">目录较大，仅显示部分文件</span> : null}
-        </div>
-      )}
-    </div>
-  );
-}
+export { ContextWorkspaceFilesPanel } from './ContextWorkspaceFilesPanel';

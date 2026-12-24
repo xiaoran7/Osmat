@@ -303,6 +303,11 @@ export async function listConnectedAdbDevicesFast(
   return parsed.map((d) => ({ ...d }));
 }
 
+export function redactAdbSerial(rawSerial: string): string {
+  const digest = createHash('sha256').update(rawSerial).digest('hex').slice(0, 8);
+  return `usb-${digest}`;
+}
+
 export async function probeConnectedAdbDevices(
   options: Pick<AndroidApkInspectorOptions, 'skipAdbProbe' | 'adbBinPath' | 'adbRunner'> = {},
 ): Promise<ConnectedAdbDeviceInfo[]> {
@@ -315,10 +320,11 @@ export async function probeConnectedAdbDevices(
 
   await Promise.all(parsed.map(async (dev) => {
     if (dev.state !== 'device') return;
+    const rawSerial = dev.serial;
     const [modelRes, relRes, pkgRes] = await Promise.all([
-      execReadOnlyAdb(adbCmd, ['-s', dev.serial, 'shell', 'getprop', 'ro.product.model'], options.adbRunner),
-      execReadOnlyAdb(adbCmd, ['-s', dev.serial, 'shell', 'getprop', 'ro.build.version.release'], options.adbRunner),
-      execReadOnlyAdb(adbCmd, ['-s', dev.serial, 'shell', 'pm', 'list', 'packages', 'dev.tanner'], options.adbRunner),
+      execReadOnlyAdb(adbCmd, ['-s', rawSerial, 'shell', 'getprop', 'ro.product.model'], options.adbRunner),
+      execReadOnlyAdb(adbCmd, ['-s', rawSerial, 'shell', 'getprop', 'ro.build.version.release'], options.adbRunner),
+      execReadOnlyAdb(adbCmd, ['-s', rawSerial, 'shell', 'pm', 'list', 'packages', 'dev.tanner'], options.adbRunner),
     ]);
     const model = modelRes.exitCode === 0 ? modelRes.stdout.trim() : '';
     const androidRelease = relRes.exitCode === 0 ? relRes.stdout.trim() : '';
@@ -331,7 +337,7 @@ export async function probeConnectedAdbDevices(
     }
   }));
 
-  return parsed;
+  return parsed.map((dev) => ({ ...dev, serial: redactAdbSerial(dev.serial) }));
 }
 
 export async function inspectAndroidEdgeBuild(options: AndroidApkInspectorOptions = {}): Promise<AndroidEdgeBuildReport> {
@@ -361,5 +367,6 @@ export async function inspectAndroidEdgeBuild(options: AndroidApkInspectorOption
     embeddedTermuxBundled,
     purifiedModules: [...PURIFIED_ANDROID_EDGE_MODULES],
     connectedDevices,
+    sampledAt: new Date().toISOString(),
   };
 }

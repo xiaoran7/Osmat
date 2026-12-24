@@ -21,6 +21,7 @@ export function DetailHelpToggletip({
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const popRef = useRef<HTMLDivElement | null>(null);
   const timerRef = useRef<number>(undefined);
+  const pointerDownRef = useRef(false);
   const dismissOnTapRef = useRef(false);
   const [open, setOpen] = useState(false);
 
@@ -47,7 +48,7 @@ export function DetailHelpToggletip({
     const unregisterBack = registerOverlayBackHandler(() => toggleTip(false));
     if (popRef.current?.togglePopover) return unregisterBack;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') toggleTip(false);
+      if (e.key === 'Escape' && !e.isComposing) toggleTip(false);
     };
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
@@ -78,13 +79,14 @@ export function DetailHelpToggletip({
         className="ht-detail-help-trigger"
         style={triggerAnchorStyle}
         popoverTarget={tipId}
-        popoverTargetAction="show"
+        popoverTargetAction="toggle"
         aria-label={ariaLabel}
         aria-expanded={open}
         aria-describedby={open ? tipId : undefined}
         onPointerDown={(e) => {
           e.stopPropagation();
-          dismissOnTapRef.current = e.pointerType === 'touch' && open;
+          pointerDownRef.current = true;
+          dismissOnTapRef.current = open;
         }}
         onPointerEnter={(e) => {
           if (e.pointerType !== 'touch') {
@@ -93,19 +95,23 @@ export function DetailHelpToggletip({
           }
         }}
         onPointerLeave={(e) => {
-          if (e.pointerType !== 'touch') scheduleTip(false);
+          if (e.pointerType !== 'touch') {
+            pointerDownRef.current = false;
+            scheduleTip(false);
+          }
         }}
         onFocus={() => toggleTip(true)}
-        onBlur={() => scheduleTip(false)}
+        onBlur={() => {
+          pointerDownRef.current = false;
+          scheduleTip(false);
+        }}
         onClick={(e) => {
           e.stopPropagation();
-          if (dismissOnTapRef.current) {
-            e.preventDefault();
-            dismissOnTapRef.current = false;
-            toggleTip(false);
-            return;
-          }
-          toggleTip(true);
+          e.preventDefault();
+          const shouldDismiss = pointerDownRef.current ? dismissOnTapRef.current : open;
+          pointerDownRef.current = false;
+          dismissOnTapRef.current = false;
+          toggleTip(!shouldDismiss);
         }}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {

@@ -23,17 +23,27 @@ import type {
   MagpieUsageSummaryResponse,
 } from '@osmat/protocol';
 import { classifyMagpieModel, type RawMagpieModel } from './magpie-plugin.js';
-import { describeFetchError, fetchWithIdempotentRetry, sanitizeUrlForError } from './http-resilience.js';
+import {
+  OSMAT_FRESH_SOCKET_SYMBOL,
+  computeRetryDelayMs,
+  delayWithAbort,
+  describeFetchError,
+  fetchWithIdempotentRetry,
+  sanitizeUrlForError,
+} from './http-resilience.js';
 import {
   asNum,
   asObj,
   asOptNum,
   asStr,
+  clampQueryLimit,
+  extractMcpRpcError,
   nonEmptyStr,
   normalizeBucketList,
   normalizeQuotaCard,
   normalizeRequestRow,
   parseMcpRpcResponse,
+  resolveUsageTotalTokens,
   summarizeUsageWindowFromSeries,
 } from './magpie-cloud-normalizers.js';
 
@@ -133,6 +143,7 @@ export class MagpieCloudClient {
   private readonly cfClientId: string;
   private readonly cfClientSecret: string;
   private readonly timeoutMs: number;
+  private readonly hasExplicitTimeout: boolean;
   private readonly maxRetries: number;
   private readonly retryBaseDelayMs: number;
   private readonly fetchImpl: typeof fetch;
@@ -148,8 +159,9 @@ export class MagpieCloudClient {
     this.cfClientId = (options.cfClientId ?? '').trim();
     this.cfClientSecret = (options.cfClientSecret ?? '').trim();
     this.timeoutMs = options.timeoutMs ?? 10_000;
-    this.maxRetries = options.maxRetries ?? 1;
-    this.retryBaseDelayMs = options.retryBaseDelayMs ?? 200;
+    this.hasExplicitTimeout = options.timeoutMs !== undefined;
+    this.maxRetries = typeof options.maxRetries === 'number' && Number.isFinite(options.maxRetries) ? options.maxRetries : 1;
+    this.retryBaseDelayMs = typeof options.retryBaseDelayMs === 'number' && Number.isFinite(options.retryBaseDelayMs) ? options.retryBaseDelayMs : 200;
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
@@ -160,7 +172,7 @@ export class MagpieCloudClient {
   private buildHeaders(extra?: Record<string, string>): Record<string, string> {
     const headers: Record<string, string> = {
       Accept: 'application/json',
-      'User-Agent': 'osmat-magpie-plugin/2.10.5',
+      'User-Agent': 'osmat-magpie-plugin/2.10.7',
       ...extra,
     };
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
@@ -174,63 +186,116 @@ export class MagpieCloudClient {
   private async requestRaw(
     method: 'GET' | 'POST',
     path: string,
-    opts?: { body?: unknown; headers?: Record<string, string>; timeoutMs?: number },
+    opts?: {
+      body?: unknown;
+      headers?: Record<string, string>;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      responseMode?: 'json' | 'text' | 'mcp';
+    },
   ): Promise<{ status: number; contentType: string; text: string; json: unknown | null }> {
     const url = `${this.baseUrl}${path.startsWith('/') ? path : `/${path}`}`;
     const timeoutMs = opts?.timeoutMs ?? this.timeoutMs;
+    const responseMode = opts?.responseMode ?? 'json';
     const headers = this.buildHeaders({
       ...(opts?.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...opts?.headers,
     });
-    let res: Response;
-    try {
-      res = await fetchWithIdempotentRetry({
-        fetchImpl: this.fetchImpl,
-        url,
-        init: {
-          method,
-          headers,
-          ...(opts?.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-        },
-        timeoutMs,
-        maxRetries: this.maxRetries,
-        retryBaseDelayMs: this.retryBaseDelayMs,
-      });
-    } catch (err) {
+    const toUnreachable = (err: unknown): MagpieCloudError => {
+      if (opts?.signal?.aborted) {
+        return new MagpieCloudError(
+          502,
+          'MAGPIE_REQUEST_ABORTED',
+          `Magpie Gateway request aborted (${sanitizeUrlForError(url)})`,
+          'ABORT_ERR',
+        );
+      }
       const info = describeFetchError(err, timeoutMs);
-      throw new MagpieCloudError(
+      return new MagpieCloudError(
         502,
         'MAGPIE_GATEWAY_UNREACHABLE',
         `Magpie Gateway unreachable (${sanitizeUrlForError(url)}): ${info.detail}`,
         info.code,
       );
+    };
+    const isGet = method === 'GET';
+    const maxBodyRetries = isGet ? Math.max(0, Math.min(3, Math.floor(this.maxRetries))) : 0;
+
+    for (let bodyAttempt = 0; ; bodyAttempt += 1) {
+      const reqInit: RequestInit & Record<symbol, unknown> = {
+        method,
+        headers,
+        ...(opts?.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+      };
+      if (bodyAttempt > 0) reqInit[OSMAT_FRESH_SOCKET_SYMBOL] = true;
+      let res: Response;
+      try {
+        res = await fetchWithIdempotentRetry({
+          fetchImpl: this.fetchImpl,
+          url,
+          init: reqInit,
+          timeoutMs,
+          externalSignal: opts?.signal,
+          maxRetries: bodyAttempt === 0 ? this.maxRetries : 0,
+          retryBaseDelayMs: this.retryBaseDelayMs,
+        });
+      } catch (err) {
+        throw toUnreachable(err);
+      }
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+        await res.body?.cancel().catch(() => undefined);
+        throw new MagpieCloudError(
+          502,
+          'MAGPIE_REDIRECT_BLOCKED',
+          `Magpie Gateway returned redirect HTTP ${res.status}; auto-redirects are blocked for security.`,
+        );
+      }
+      const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+      let text: string;
+      try {
+        text = await res.text();
+      } catch (err) {
+        const info = describeFetchError(err, timeoutMs);
+        if (isGet && !opts?.signal?.aborted && info.retryable && bodyAttempt < maxBodyRetries && (!info.timedOut || bodyAttempt === 0)) {
+          const waitMs = computeRetryDelayMs(bodyAttempt, this.retryBaseDelayMs);
+          if (waitMs > 0) {
+            try { await delayWithAbort(waitMs, opts?.signal); } catch (abortErr) { throw toUnreachable(abortErr); }
+          }
+          continue;
+        }
+        throw toUnreachable(err);
+      }
+      const trimmed = text.trim();
+      let parsed: unknown | null = null;
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try { parsed = JSON.parse(trimmed) as unknown; } catch { parsed = null; }
+      }
+      if (!res.ok) {
+        const obj = asObj(parsed);
+        const errObj = asObj(obj.error);
+        const errCode = nonEmptyStr(errObj.code) || nonEmptyStr(obj.code) || nonEmptyStr(obj.error) || `HTTP_${res.status}`;
+        const errMsg = nonEmptyStr(errObj.message) || nonEmptyStr(obj.message) || `Magpie Gateway returned HTTP ${res.status}`;
+        throw new MagpieCloudError(res.status, errCode, errMsg);
+      }
+      const hasJsonObject = parsed !== null && typeof parsed === 'object';
+      if (!hasJsonObject) {
+        const isHtml = contentType.includes('html') || /^<(?:!doctype\s+html|html\b)/i.test(trimmed);
+        const allowPlainText = responseMode === 'text' && contentType.startsWith('text/') && !isHtml && trimmed.length > 0;
+        const allowMcpSse = responseMode === 'mcp' && contentType.includes('text/event-stream');
+        if (!allowPlainText && !allowMcpSse) {
+          throw new MagpieCloudError(
+            502,
+            'MAGPIE_INVALID_RESPONSE',
+            `Magpie Gateway returned non-JSON response (${contentType || 'unknown content-type'}) for ${sanitizeUrlForError(url)}.`,
+          );
+        }
+      }
+      return { status: res.status, contentType, text, json: parsed };
     }
-    if (res.status >= 300 && res.status < 400) {
-      await res.body?.cancel().catch(() => undefined);
-      throw new MagpieCloudError(
-        502,
-        'MAGPIE_REDIRECT_BLOCKED',
-        `Magpie Gateway returned redirect HTTP ${res.status}; auto-redirects are blocked for security.`,
-      );
-    }
-    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
-    const text = await res.text();
-    let parsed: unknown | null = null;
-    if (text.trim().startsWith('{') || text.trim().startsWith('[')) {
-      try { parsed = JSON.parse(text) as unknown; } catch { parsed = null; }
-    }
-    if (!res.ok) {
-      const obj = asObj(parsed);
-      const errObj = asObj(obj.error);
-      const errCode = nonEmptyStr(errObj.code) || nonEmptyStr(obj.code) || nonEmptyStr(obj.error) || `HTTP_${res.status}`;
-      const errMsg = nonEmptyStr(errObj.message) || nonEmptyStr(obj.message) || `Magpie Gateway returned HTTP ${res.status}`;
-      throw new MagpieCloudError(res.status, errCode, errMsg);
-    }
-    return { status: res.status, contentType, text, json: parsed };
   }
 
-  public async probeHello(): Promise<MagpieHelloPayload> {
-    const res = await this.requestRaw('GET', '/api/hello', { timeoutMs: Math.min(this.timeoutMs, 6_000) });
+  public async probeHello(signal?: AbortSignal): Promise<MagpieHelloPayload> {
+    const res = await this.requestRaw('GET', '/api/hello', { timeoutMs: Math.min(this.timeoutMs, 6_000), signal });
     const o = asObj(res.json);
     return {
       ok: true,
@@ -242,13 +307,14 @@ export class MagpieCloudClient {
     };
   }
 
-  public async listModels(opts?: { includeDrawers?: boolean; includePrices?: boolean; timeoutMs?: number }) {
+  public async listModels(opts?: { includeDrawers?: boolean; includePrices?: boolean; timeoutMs?: number; signal?: AbortSignal }) {
     const res = await this.requestRaw('GET', '/v1/models', {
       headers: {
         ...(opts?.includePrices !== false ? { 'X-Magpie-Prices': '1' } : {}),
         ...(opts?.includeDrawers !== false ? { 'X-Magpie-Drawers': '1' } : {}),
       },
       timeoutMs: opts?.timeoutMs ?? Math.min(this.timeoutMs, 8_000),
+      signal: opts?.signal,
     });
     const o = asObj(res.json);
     const list = Array.isArray(o.data) ? (o.data as RawMagpieModel[]) : [];
@@ -257,11 +323,17 @@ export class MagpieCloudClient {
       .map((raw) => classifyMagpieModel(raw));
   }
 
-  public async getStatusline(): Promise<MagpieStatuslinePayload> {
-    const res = await this.requestRaw('GET', '/v1/magpie/statusline?format=json', { timeoutMs: Math.min(this.timeoutMs, 6_000) });
+  public async getStatusline(signal?: AbortSignal): Promise<MagpieStatuslinePayload> {
+    const res = await this.requestRaw('GET', '/v1/magpie/statusline?format=json', {
+      timeoutMs: Math.min(this.timeoutMs, 6_000),
+      signal,
+      responseMode: 'text',
+    });
     const o = asObj(res.json);
-    const text = asStr(o.text ?? o.line ?? o.summary) || res.text.trim();
-    const compact = asStr(o.compact ?? o.short) || text.slice(0, 64);
+    const text = res.json !== null
+      ? nonEmptyStr(o.text) || nonEmptyStr(o.line) || nonEmptyStr(o.summary)
+      : res.text.trim();
+    const compact = nonEmptyStr(o.compact) || nonEmptyStr(o.short) || text.slice(0, 64);
     return {
       ok: true,
       text,
@@ -274,8 +346,8 @@ export class MagpieCloudClient {
     };
   }
 
-  public async getQuotaCards(): Promise<MagpieQuotaCardsResponse> {
-    const res = await this.requestRaw('GET', '/v1/magpie/quotas/cards');
+  public async getQuotaCards(signal?: AbortSignal): Promise<MagpieQuotaCardsResponse> {
+    const res = await this.requestRaw('GET', '/v1/magpie/quotas/cards', { signal });
     const rawList = Array.isArray(res.json)
       ? res.json
       : Array.isArray(asObj(res.json).cards)
@@ -296,8 +368,8 @@ export class MagpieCloudClient {
     return this.getQuotaCards();
   }
 
-  public async getAccounts(): Promise<MagpieAccountEntry[]> {
-    const res = await this.requestRaw('GET', '/v1/magpie/accounts');
+  public async getAccounts(signal?: AbortSignal): Promise<MagpieAccountEntry[]> {
+    const res = await this.requestRaw('GET', '/v1/magpie/accounts', { signal });
     const rawList = Array.isArray(res.json)
       ? res.json
       : Array.isArray(asObj(res.json).accounts)
@@ -321,9 +393,9 @@ export class MagpieCloudClient {
     });
   }
 
-  public async getUsage(window = '24h'): Promise<MagpieUsageSummaryResponse> {
+  public async getUsage(window = '24h', signal?: AbortSignal): Promise<MagpieUsageSummaryResponse> {
     const qs = `?window=${encodeURIComponent(window)}`;
-    const res = await this.requestRaw('GET', `/v1/magpie/usage${qs}`);
+    const res = await this.requestRaw('GET', `/v1/magpie/usage${qs}`, { signal });
     const o = asObj(res.json);
     const windowed = summarizeUsageWindowFromSeries(o, window);
     if (windowed) {
@@ -331,7 +403,6 @@ export class MagpieCloudClient {
         ok: true,
         window,
         ...windowed,
-        byAccount: normalizeBucketList(o.by_account ?? o.byAccount ?? o.accounts).slice(0, 20),
       };
     }
     const totals = asObj(o.totals ?? o.summary ?? o);
@@ -347,7 +418,7 @@ export class MagpieCloudClient {
       outputTokens: output,
       cacheReadTokens: cacheRead,
       cacheWriteTokens: cacheWrite,
-      totalTokens: asNum(totals.total_tokens ?? totals.totalTokens ?? totals.tokens, input + output + cacheRead + cacheWrite),
+      totalTokens: resolveUsageTotalTokens(totals, input, output, cacheRead, cacheWrite),
       costUsd: asNum(totals.cost_usd ?? totals.costUsd ?? totals.cost),
       errors: asNum(totals.errors),
       byModel: normalizeBucketList(o.by_model ?? o.byModel ?? o.models).slice(0, 24),
@@ -356,12 +427,12 @@ export class MagpieCloudClient {
     };
   }
 
-  public async getUsageRequests(params?: { limit?: number; cursor?: string; model?: string }): Promise<MagpieUsageLedgerPage> {
+  public async getUsageRequests(params?: { limit?: number; cursor?: string; model?: string; signal?: AbortSignal }): Promise<MagpieUsageLedgerPage> {
     const qs = new URLSearchParams();
-    qs.set('limit', String(Math.max(1, Math.min(100, params?.limit ?? 30))));
+    qs.set('limit', String(clampQueryLimit(params?.limit)));
     if (params?.cursor) qs.set('cursor', params.cursor);
     if (params?.model) qs.set('model', params.model);
-    const res = await this.requestRaw('GET', `/v1/magpie/usage/requests?${qs.toString()}`);
+    const res = await this.requestRaw('GET', `/v1/magpie/usage/requests?${qs.toString()}`, { signal: params?.signal });
     const o = asObj(res.json);
     const rawList = Array.isArray(res.json)
       ? res.json
@@ -404,8 +475,8 @@ export class MagpieCloudClient {
     };
   }
 
-  public async getConcurrency(): Promise<MagpieConcurrencyResponse> {
-    const res = await this.requestRaw('GET', '/v1/magpie/concurrency');
+  public async getConcurrency(signal?: AbortSignal): Promise<MagpieConcurrencyResponse> {
+    const res = await this.requestRaw('GET', '/v1/magpie/concurrency', { signal });
     const o = asObj(res.json);
     const activeItems = Array.isArray(o.active)
       ? (o.active as Array<Record<string, unknown>>)
@@ -425,8 +496,8 @@ export class MagpieCloudClient {
     };
   }
 
-  public async getKeyLimit(): Promise<MagpieKeyLimitResponse> {
-    const res = await this.requestRaw('GET', '/v1/magpie/limit');
+  public async getKeyLimit(signal?: AbortSignal): Promise<MagpieKeyLimitResponse> {
+    const res = await this.requestRaw('GET', '/v1/magpie/limit', { signal });
     const o = asObj(res.json);
     return {
       ok: true,
@@ -463,8 +534,8 @@ export class MagpieCloudClient {
     };
   }
 
-  public async getTrace(limit = 30): Promise<MagpieTraceResponse> {
-    const res = await this.requestRaw('GET', `/v1/magpie/trace?limit=${Math.max(1, Math.min(100, limit))}`);
+  public async getTrace(limit = 30, signal?: AbortSignal): Promise<MagpieTraceResponse> {
+    const res = await this.requestRaw('GET', `/v1/magpie/trace?limit=${clampQueryLimit(limit)}`, { signal });
     const o = asObj(res.json);
     const rawList = Array.isArray(res.json)
       ? res.json
@@ -494,8 +565,8 @@ export class MagpieCloudClient {
     return { ok: true, entries, raw: o };
   }
 
-  public async listMcpServers(): Promise<MagpieMcpServerInfo[]> {
-    const res = await this.requestRaw('GET', '/v1/magpie/mcp');
+  public async listMcpServers(signal?: AbortSignal): Promise<MagpieMcpServerInfo[]> {
+    const res = await this.requestRaw('GET', '/v1/magpie/mcp', { signal });
     const o = asObj(res.json);
     const rawList = Array.isArray(res.json)
       ? res.json
@@ -542,11 +613,19 @@ export class MagpieCloudClient {
     const res = await this.requestRaw('POST', `/v1/magpie/mcp/${encodeURIComponent(cleanServer)}`, {
       body: payload,
       headers: { Accept: 'application/json, text/event-stream' },
-      timeoutMs: 10_000,
+      timeoutMs: this.timeoutMs,
+      responseMode: 'mcp',
     });
     const rpcObj = parseMcpRpcResponse(res, payload.id);
-    if (rpcObj.error) {
-      return { ok: false, server: cleanServer, tools: [], error: asStr(asObj(rpcObj.error).message, 'MCP tools/list error') };
+    if (!('result' in rpcObj) && !('error' in rpcObj)) {
+      throw new MagpieCloudError(
+        502,
+        'MAGPIE_INVALID_RESPONSE',
+        `Magpie MCP server "${cleanServer}" returned an invalid JSON-RPC envelope for tools/list.`,
+      );
+    }
+    if (rpcObj.error !== undefined && rpcObj.error !== null) {
+      return { ok: false, server: cleanServer, tools: [], error: extractMcpRpcError(rpcObj.error, 'MCP tools/list error') };
     }
     const resultObj = asObj(rpcObj.result);
     const rawTools = Array.isArray(resultObj.tools) ? resultObj.tools : [];
@@ -579,12 +658,19 @@ export class MagpieCloudClient {
     const res = await this.requestRaw('POST', `/v1/magpie/mcp/${encodeURIComponent(cleanServer)}`, {
       body: payload,
       headers: { Accept: 'application/json, text/event-stream' },
-      timeoutMs: 15_000,
+      timeoutMs: this.hasExplicitTimeout ? this.timeoutMs : Math.max(this.timeoutMs, 15_000),
+      responseMode: 'mcp',
     });
     const rpcObj = parseMcpRpcResponse(res, payload.id);
-    if (rpcObj.error) {
-      const errObj = asObj(rpcObj.error);
-      return { ok: false, server: cleanServer, tool: toolName, contentText: '', error: asStr(errObj.message, 'MCP error'), raw: rpcObj };
+    if (!('result' in rpcObj) && !('error' in rpcObj)) {
+      throw new MagpieCloudError(
+        502,
+        'MAGPIE_INVALID_RESPONSE',
+        `Magpie MCP server "${cleanServer}" returned an invalid JSON-RPC envelope for tools/call.`,
+      );
+    }
+    if (rpcObj.error !== undefined && rpcObj.error !== null) {
+      return { ok: false, server: cleanServer, tool: toolName, contentText: '', error: extractMcpRpcError(rpcObj.error, 'MCP error'), raw: rpcObj };
     }
     const resultObj = asObj(rpcObj.result);
     const contentArr = Array.isArray(resultObj.content) ? resultObj.content : [];
@@ -606,7 +692,7 @@ export class MagpieCloudClient {
   /**
    * Aggregates read-only telemetry for the Osmat Magpie plugin drawer with automatic `gateway_key_held` downgrade.
    */
-  public async fetchDashboardSnapshot(window = '24h'): Promise<MagpieDashboardSnapshot> {
+  public async fetchDashboardSnapshot(window = '24h', signal?: AbortSignal): Promise<MagpieDashboardSnapshot> {
     let heldKeyMode = false;
     const degradedEndpoints: string[] = [];
     let firstFailureMsg = '';
@@ -626,23 +712,25 @@ export class MagpieCloudClient {
 
     const [hello, limit, statusline, quotas, accounts, usage, recentPage, concurrency, traceRes, mcpServers] =
       await Promise.all([
-        capture('hello', () => this.probeHello()),
-        capture('limit', () => this.getKeyLimit()),
-        capture('statusline', () => this.getStatusline()),
-        capture('quotas', () => this.getQuotaCards()),
-        capture('accounts', () => this.getAccounts()),
-        capture('usage', () => this.getUsage(window)),
-        capture('usage_requests', () => this.getUsageRequests({ limit: 25 })),
-        capture('concurrency', () => this.getConcurrency()),
-        capture('trace', () => this.getTrace(25)),
-        capture('mcp', () => this.listMcpServers()),
+        capture('hello', () => this.probeHello(signal)),
+        capture('limit', () => this.getKeyLimit(signal)),
+        capture('statusline', () => this.getStatusline(signal)),
+        capture('quotas', () => this.getQuotaCards(signal)),
+        capture('accounts', () => this.getAccounts(signal)),
+        capture('usage', () => this.getUsage(window, signal)),
+        capture('usage_requests', () => this.getUsageRequests({ limit: 25, signal })),
+        capture('concurrency', () => this.getConcurrency(signal)),
+        capture('trace', () => this.getTrace(25, signal)),
+        capture('mcp', () => this.listMcpServers(signal)),
       ]);
 
     if (limit && (limit.held || limit.full === false)) {
       heldKeyMode = true;
     }
 
-    const anyReachable = Boolean(hello || limit || statusline || quotas || usage || recentPage || mcpServers);
+    const anyReachable = Boolean(
+      hello || limit || statusline || quotas || accounts || usage || recentPage || concurrency || traceRes || mcpServers,
+    );
     const recentItems = recentPage?.items ?? [];
     const slimQuotas = quotas
       ? {

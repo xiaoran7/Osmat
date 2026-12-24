@@ -38,6 +38,7 @@ class DovetGatewayClient(
     private val configStore: SecureConfigStore,
     private val json: Json = Json { ignoreUnknownKeys = true },
 ) {
+    private val sendDedup = DovetSendDeduplicator()
     data class DovetConfig(
         val enabled: Boolean = false,
         val serverUrl: String = DEFAULT_SERVER_URL,
@@ -108,12 +109,12 @@ class DovetGatewayClient(
         enableAgentTools: Boolean? = null,
         notifyOnDeliver: Boolean? = null,
     ): DovetConfig {
-        val prevUrl = configStore.getSecret(KEY_SERVER_URL)?.trim().orEmpty()
+        val prevEffectiveUrl = configStore.getSecret(KEY_SERVER_URL)?.trim()?.ifEmpty { DEFAULT_SERVER_URL } ?: DEFAULT_SERVER_URL
         val nextUrl = serverUrl?.let { DovetGuards.normalizeBaseUrl(it) }
-        val originChanged = nextUrl != null &&
-            prevUrl.isNotEmpty() &&
-            nextUrl.isNotEmpty() &&
-            !HttpOriginGuard.isSameOrigin(prevUrl, nextUrl)
+        val nextEffectiveUrl = nextUrl?.ifEmpty { DEFAULT_SERVER_URL }
+        val originChanged = nextEffectiveUrl != null &&
+            prevEffectiveUrl != nextEffectiveUrl &&
+            !HttpOriginGuard.isSameOrigin(prevEffectiveUrl, nextEffectiveUrl)
 
         val effectiveAuthCode = authCode?.takeUnless { LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
         enabled?.let { configStore.putSecret(KEY_ENABLED, if (it) "true" else "false") }
@@ -386,6 +387,7 @@ class DovetGatewayClient(
         senderOverride: String? = null,
         senderNameOverride: String? = null,
         allowSidecar: Boolean = false,
+        clientMessageId: String? = null,
     ): CallResult {
         val cfg = getConfig()
         if (!cfg.enabled) return errorResult(409, "DOVET_PLUGIN_DISABLED", "Dovet 插件未启用。")
@@ -403,24 +405,28 @@ class DovetGatewayClient(
         val senderId = DovetGuards.normalizeSenderId(senderOverride, cfg.senderId)
         val senderName = senderNameOverride?.trim()?.ifEmpty { null } ?: cfg.senderName
         val cleanSummary = summary?.trim()?.take(64).orEmpty()
-        val metaJson = buildJsonObject {
-            put("kind", "delivery")
-            put("source", "osmat-android")
-            if (cleanSummary.isNotEmpty()) put("summary", cleanSummary)
-        }.toString()
-        val (st, body) = DovetHttpTransport.uploadChunkedStream(
-            json, base, cfg.authCode, targetRoom, senderId, senderName, metaJson, safeName, bytes.size.toLong(),
-        ) { consumer ->
-            var offset = 0
-            while (offset < bytes.size) {
-                val end = (offset + CHUNK_SIZE_BYTES).coerceAtMost(bytes.size)
-                val err = consumer(bytes.copyOfRange(offset, end))
-                if (err != null) return@uploadChunkedStream err
-                offset = end
+        val normClientMsgId = DovetSendDeduplicator.normalizeClientMessageId(clientMessageId)
+        val metaJson = DovetSendDeduplicator.buildDeliveryMetaJson(cleanSummary, clientMessageId = normClientMsgId)
+        val runUpload = {
+            val (st, body) = DovetHttpTransport.uploadChunkedStream(
+                json, base, cfg.authCode, targetRoom, senderId, senderName, metaJson, safeName, bytes.size.toLong(),
+            ) { consumer ->
+                var offset = 0
+                while (offset < bytes.size) {
+                    val end = (offset + CHUNK_SIZE_BYTES).coerceAtMost(bytes.size)
+                    val err = consumer(bytes.copyOfRange(offset, end))
+                    if (err != null) return@uploadChunkedStream err
+                    offset = end
+                }
+                null
             }
-            null
+            CallResult(st in 200..299, st, body)
         }
-        return CallResult(st in 200..299, st, body)
+        if (normClientMsgId == null) return runUpload()
+        return sendDedup.executeWithInboxReconcile(
+            DovetSendDeduplicator.Key(base, targetRoom, "upload", normClientMsgId),
+            json, "file", targetRoom, senderId, senderName, fetchInbox = { listMessages(targetRoom, limit = 30) }, action = runUpload,
+        )
     }
 
     fun deliver(
@@ -431,6 +437,7 @@ class DovetGatewayClient(
         room: String? = null,
         senderNameOverride: String? = null,
         allowSidecar: Boolean = false,
+        clientMessageId: String? = null,
     ): CallResult {
         val cfg = getConfig()
         if (!cfg.enabled) return errorResult(409, "DOVET_PLUGIN_DISABLED", "Dovet 插件未启用。")
@@ -446,12 +453,8 @@ class DovetGatewayClient(
             ?: return errorResult(400, "DOVET_INVALID_ROOM", "房间标识格式无效。")
 
         val senderName = senderNameOverride?.trim()?.ifEmpty { null } ?: cfg.senderName
-        val metaJson = buildJsonObject {
-            put("kind", "delivery")
-            put("source", "osmat-android")
-            put("workspace", workspaceRoot.name.ifBlank { "workspace" })
-            if (cleanSummary.isNotEmpty()) put("summary", cleanSummary)
-        }.toString()
+        val normClientMsgId = DovetSendDeduplicator.normalizeClientMessageId(clientMessageId)
+        val wsName = workspaceRoot.name.ifBlank { "workspace" }
 
         var targetFile: File? = null
         if (cleanPath.isNotEmpty()) {
@@ -476,49 +479,73 @@ class DovetGatewayClient(
         var textMsgId: Int? = null
         var textUrl: String? = null
         if (cleanText.isNotEmpty()) {
-            val resp = httpRequest(
-                "POST",
-                DovetGuards.withRoom(baseUrl, "/text", targetRoom),
-                headers = buildHeaders(cfg.authCode, cfg.senderId, senderName, "text/plain; charset=utf-8", metaJson),
-                bodyBytes = cleanText.toByteArray(StandardCharsets.UTF_8),
-            )
-            val (envObj, envErr) = parseEnvelope(resp, "发送文本到 Dovet 失败")
-            if (envErr != null) return envErr
-            val resObj = envObj?.get("result").objOrNull()
-            textMsgId = resObj?.get("id").intOrNull()
-            textUrl = resObj?.get("url").strOrNull()
+            val textKeyId = normClientMsgId?.let { if (targetFile != null) DovetSendDeduplicator.derivePartClientMessageId(it, ":text") else it }
+            val textMetaJson = DovetSendDeduplicator.buildDeliveryMetaJson(cleanSummary, wsName, textKeyId)
+            val sendTextAction = {
+                val resp = httpRequest(
+                    "POST", DovetGuards.withRoom(baseUrl, "/text", targetRoom),
+                    headers = buildHeaders(cfg.authCode, cfg.senderId, senderName, "text/plain; charset=utf-8", textMetaJson),
+                    bodyBytes = cleanText.toByteArray(StandardCharsets.UTF_8),
+                )
+                val (envObj, envErr) = parseEnvelope(resp, "发送文本到 Dovet 失败")
+                if (envErr != null) {
+                    envErr
+                } else {
+                    val resObj = envObj?.get("result").objOrNull()
+                    val payload = DovetSendDeduplicator.buildTextDeliverPayload(
+                        targetRoom, cfg.senderId, senderName, resObj?.get("id").intOrNull(), resObj?.get("url").strOrNull(),
+                    )
+                    CallResult(true, 200, payload)
+                }
+            }
+            val textRes = if (textKeyId != null) {
+                sendDedup.executeWithInboxReconcile(
+                    DovetSendDeduplicator.Key(baseUrl, targetRoom, "text", textKeyId),
+                    json, "text", targetRoom, cfg.senderId, senderName, fetchInbox = { listMessages(targetRoom, limit = 30) }, action = sendTextAction,
+                )
+            } else {
+                sendTextAction()
+            }
+            if (!textRes.ok || targetFile == null) return textRes
+            val parsedText = json.parseObjectOrNull(textRes.bodyJson)
+            textMsgId = parsedText?.get("textMessageId").intOrNull()
+            textUrl = parsedText?.get("textUrl").strOrNull()
         }
 
-        if (targetFile != null) {
-            val safeName = DovetGuards.sanitizeFileName(targetFile.name)
+        val file = targetFile ?: return errorResult(400, "DOVET_EMPTY_PAYLOAD", "至少需要提供文件路径 (path) 或文本内容 (text)。")
+        val committedTextMsgId = textMsgId
+        val committedTextUrl = textUrl
+        val safeName = DovetGuards.sanitizeFileName(file.name)
+        val fileKeyId = normClientMsgId?.let { if (cleanText.isNotEmpty()) DovetSendDeduplicator.derivePartClientMessageId(it, ":file") else it }
+        val fileMetaJson = DovetSendDeduplicator.buildDeliveryMetaJson(cleanSummary, wsName, fileKeyId)
+        val uploadFileAction = {
             val (st, body) = DovetHttpTransport.uploadChunkedStream(
-                json, baseUrl, cfg.authCode, targetRoom, cfg.senderId, senderName, metaJson, safeName, targetFile.length(),
-                extraTextMsgId = textMsgId,
+                json, baseUrl, cfg.authCode, targetRoom, cfg.senderId, senderName, fileMetaJson, safeName, file.length(),
+                extraTextMsgId = committedTextMsgId,
             ) { consumer ->
                 val buf = ByteArray(CHUNK_SIZE_BYTES)
-                targetFile.inputStream().use { input ->
+                file.inputStream().use { input ->
                     while (true) {
                         val read = input.read(buf)
                         if (read <= 0) break
-                        val slice = if (read == buf.size) buf else buf.copyOf(read)
-                        val err = consumer(slice)
+                        val err = consumer(if (read == buf.size) buf else buf.copyOf(read))
                         if (err != null) return@uploadChunkedStream err
                     }
                 }
                 null
             }
-            return CallResult(st in 200..299, st, body)
+            val finalBody = if (st !in 200..299 && committedTextMsgId != null) {
+                DovetSendDeduplicator.attachPartialTextReceipt(json, body, committedTextMsgId, committedTextUrl)
+            } else {
+                body
+            }
+            CallResult(st in 200..299, st, finalBody)
         }
-
-        val payload = buildJsonObject {
-            put("ok", true)
-            put("room", targetRoom)
-            put("sender", cfg.senderId)
-            put("senderName", senderName)
-            textMsgId?.let { put("textMessageId", it) }
-            textUrl?.let { put("textUrl", it); put("url", it) }
-        }.toString()
-        return CallResult(true, 200, payload)
+        if (fileKeyId == null) return uploadFileAction()
+        return sendDedup.executeWithInboxReconcile(
+            DovetSendDeduplicator.Key(baseUrl, targetRoom, "deliver-workspace-file", fileKeyId),
+            json, "file", targetRoom, cfg.senderId, senderName, committedTextMsgId, fetchInbox = { listMessages(targetRoom, limit = 30) }, action = uploadFileAction,
+        )
     }
 
     fun pullFile(

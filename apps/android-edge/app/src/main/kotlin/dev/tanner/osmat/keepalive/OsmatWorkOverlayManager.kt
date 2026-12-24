@@ -1,16 +1,21 @@
 package dev.tanner.osmat.keepalive
 
 import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import dev.tanner.osmat.MainActivity
 import dev.tanner.osmat.R
 import dev.tanner.osmat.agenthub.AgentHubGatewayClient
 import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
+import dev.tanner.osmat.push.OsmatPushManager
 import dev.tanner.osmat.security.SessionStoreSupport
 import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
@@ -51,6 +56,7 @@ object OsmatWorkOverlayManager {
     private val json = Json { ignoreUnknownKeys = true }
     private val mainHandler: Handler? by lazy { runCatching { Looper.getMainLooper()?.let(::Handler) }.getOrNull() }
     private val stealthHideDepth = AtomicInteger(0)
+    @Volatile private var fileChooserHidden = false
     private var appContext: Context? = null
     private var activity = WeakReference<MainActivity>(null)
     @Volatile private var sessionWindow: FloatingSessionWindow? = null
@@ -58,8 +64,10 @@ object OsmatWorkOverlayManager {
     private var colors: OverlayColors? = null
     @Volatile internal var showingSession = false
         private set
+    private var lastDockEdge = OsmatWorkOverlayView.Dock.RIGHT
     private var showTools = true
     private val localRuns = linkedMapOf<String, OverlaySnapshot>()
+    private var screenStateReceiver: BroadcastReceiver? = null
     private val remote = RemoteWorkMonitor(
         onChange = { updateHandle() },
         onFinish = { work ->
@@ -73,7 +81,133 @@ object OsmatWorkOverlayManager {
                 }
             }
         },
+        isScreenInteractive = ::isScreenInteractiveNow,
+        isFcmActive = ::isAgentHubFcmActiveNow,
+        isPersistentKeepAlive = ::isPersistentKeepAliveNow,
+        isOverlayVisible = { hasSessionWindow },
+        onApproval = { work, approval ->
+            val ctx = appContext
+            ctx != null && handlePolledApproval(ctx, work, approval) != PolledApprovalResult.RETRY
+        },
     )
+
+    internal enum class PolledApprovalResult {
+        NOTIFIED,
+        DEDUPED,
+        RETRY,
+    }
+
+    internal fun handlePolledApproval(
+        ctx: Context,
+        work: RemoteWork,
+        approval: WorkApproval,
+        shouldNotify: (Context) -> Boolean = { OsmatNotificationHelper.shouldNotifyTask(it, approval = true) },
+        isForeground: (String?) -> Boolean = OsmatNotificationHelper::isSessionInForeground,
+        playSound: (Context) -> Boolean = OsmatNotificationHelper::playAlertSound,
+        postNotification: (Context, Int, String, String, String?) -> Boolean = { context, notifId, title, body, sessionKey ->
+            AgentHubFcmPayloadHandler.postNotification(
+                context = context,
+                notifId = notifId,
+                title = title,
+                body = body,
+                sessionKey = sessionKey,
+                isIntervention = true,
+            )
+        },
+    ): PolledApprovalResult {
+        val approvalId = approval.id.trim()
+        if (approvalId.isEmpty()) return PolledApprovalResult.RETRY
+        if (AgentHubFcmPayloadHandler.isCanceledTombstone("approval", approvalId)) return PolledApprovalResult.DEDUPED
+        if (!shouldNotify(ctx)) return PolledApprovalResult.RETRY
+        if (AgentHubFcmPayloadHandler.duplicateApproval(approvalId)) return PolledApprovalResult.DEDUPED
+        val delivered = if (isForeground(work.key)) {
+            playSound(ctx)
+        } else {
+            val title = work.title.ifBlank {
+                runCatching { ctx.getString(R.string.work_remote) }.getOrNull().orEmpty().ifBlank { "AgentHub 等待审批放行" }
+            }
+            val detail = listOfNotNull(
+                approval.tool.takeIf { it.isNotBlank() }?.let(::humanizeOverlayTool),
+                approval.target.takeIf { it.isNotBlank() },
+                approval.reason.takeIf { it.isNotBlank() },
+            ).joinToString(" · ").take(160)
+            val body = detail.ifBlank {
+                runCatching { ctx.getString(R.string.work_waiting) }.getOrNull().orEmpty().ifBlank { "等待你确认" }
+            }
+            val notifId = AgentHubFcmPayloadHandler.approvalNotificationId(approvalId)
+            postNotification(ctx, notifId, title, body, work.key)
+        }
+        if (!delivered) {
+            AgentHubFcmPayloadHandler.clearApprovalDedup(approvalId)
+            return PolledApprovalResult.RETRY
+        }
+        return PolledApprovalResult.NOTIFIED
+    }
+
+    internal fun isScreenInteractiveNow(): Boolean {
+        val ctx = appContext ?: activity.get()?.applicationContext ?: return true
+        val pm = ctx.getSystemService(PowerManager::class.java) ?: return true
+        return runCatching { pm.isInteractive }.getOrDefault(true)
+    }
+
+    private fun isAgentHubFcmActiveNow(): Boolean {
+        val ctx = appContext ?: return false
+        return OsmatPushManager.isConfigured() &&
+            OsmatPushManager.isAgentHubFcmSyncEnabled(ctx) &&
+            OsmatPushManager.getCachedToken(ctx).isNotEmpty()
+    }
+
+    private fun isPersistentKeepAliveNow(): Boolean {
+        val ctx = appContext ?: return OsmatNotificationHelper.DEFAULT_PERSISTENT_KEEPALIVE
+        return OsmatNotificationHelper.isPersistentKeepAliveEnabled(ctx)
+    }
+
+    internal fun shouldCloseSessionWindowOnScreenChange(
+        interactive: Boolean,
+        hasSessionWindow: Boolean,
+    ): Boolean = !interactive && hasSessionWindow
+
+    internal fun onScreenInteractiveChanged(
+        interactive: Boolean,
+        hasOverlay: () -> Boolean = ::hasSessionWindow,
+        closeOverlay: () -> Unit = ::closeSessionWindow,
+        pauseStoppedWebView: () -> Unit = { activity.get()?.pauseWebViewIfStopped() },
+        notifyRemote: (Boolean) -> Unit = remote::onScreenInteractiveChanged,
+    ) {
+        if (shouldCloseSessionWindowOnScreenChange(interactive, hasOverlay())) {
+            closeOverlay()
+            pauseStoppedWebView()
+        }
+        notifyRemote(interactive)
+    }
+
+    private fun registerScreenStateReceiver(context: Context) {
+        if (screenStateReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val interactive = when (intent?.action) {
+                    Intent.ACTION_SCREEN_ON -> true
+                    Intent.ACTION_SCREEN_OFF -> false
+                    else -> return
+                }
+                mainHandler?.post { onScreenInteractiveChanged(interactive) }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(context.applicationContext, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            screenStateReceiver = receiver
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        val receiver = screenStateReceiver ?: return
+        screenStateReceiver = null
+        appContext?.let { ctx -> runCatching { ctx.unregisterReceiver(receiver) } }
+    }
 
     internal fun attachActivity(owner: MainActivity) {
         activity = WeakReference(owner)
@@ -85,23 +219,80 @@ object OsmatWorkOverlayManager {
         activity.clear()
     }
 
+    internal fun shouldOpenSessionWindow(
+        hasExistingWindow: Boolean,
+        floatingSessionKey: String,
+        enabled: Boolean,
+        overlayPermissionGranted: Boolean,
+        keyguardLocked: Boolean,
+        fileChooserHidden: Boolean = false,
+        screenInteractive: Boolean = true,
+    ): Boolean = !fileChooserHidden &&
+        !hasExistingWindow &&
+        floatingSessionKey.isNotBlank() &&
+        enabled &&
+        overlayPermissionGranted &&
+        !keyguardLocked &&
+        screenInteractive
+
+    internal fun resolveInitialDockEdge(dock: OsmatWorkOverlayView.Dock = lastDockEdge): OsmatWorkOverlayView.Dock =
+        if (dock == OsmatWorkOverlayView.Dock.LEFT) {
+            OsmatWorkOverlayView.Dock.LEFT
+        } else {
+            OsmatWorkOverlayView.Dock.RIGHT
+        }
+
     private fun openSessionWindow() {
         val owner = activity.get() ?: return
-        if (sessionWindow != null || owner.floatingSessionKey.isBlank() || !isEnabled(owner) ||
-            !isOverlayPermissionGranted(owner) || owner.getSystemService(KeyguardManager::class.java).isKeyguardLocked) return
+        val keyguardLocked = owner.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+        if (!shouldOpenSessionWindow(
+                hasExistingWindow = sessionWindow != null,
+                floatingSessionKey = owner.floatingSessionKey,
+                enabled = isEnabled(owner),
+                overlayPermissionGranted = isOverlayPermissionGranted(owner),
+                keyguardLocked = keyguardLocked,
+                fileChooserHidden = fileChooserHidden,
+                screenInteractive = isScreenInteractiveNow(),
+            )
+        ) return
         val browser = owner.floatingBrowser() ?: return
-        val window = FloatingSessionWindow(owner, browser, colors ?: OverlayColors.system(owner),
-            onExpanded = { showingSession = it }, onClose = ::closeSessionWindow)
+        val initialDock = resolveInitialDockEdge()
+        val window = FloatingSessionWindow(
+            owner = owner,
+            browser = browser,
+            palette = colors ?: OverlayColors.system(owner),
+            initialDock = initialDock,
+            onExpanded = { showingSession = it },
+            onDockChanged = { edge ->
+                if (edge == OsmatWorkOverlayView.Dock.LEFT || edge == OsmatWorkOverlayView.Dock.RIGHT) {
+                    lastDockEdge = edge
+                }
+            },
+            onClose = ::closeSessionWindow,
+        )
         sessionWindow = window
-        showingSession = true
+        showingSession = false
         try {
-            window.show(stealthHideDepth.get() > 0)
+            window.show(isOverlayHiddenNow())
             updateHandle()
         } catch (error: RuntimeException) {
             android.util.Log.w("OsmatOverlay", "Unable to show conversation", error)
             closeSessionWindow()
         }
     }
+
+    internal fun setFileChooserHidden(hidden: Boolean) {
+        fileChooserHidden = hidden
+        val shouldHide = isOverlayHiddenNow()
+        val restoreFocus = !hidden && !shouldHide
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            sessionWindow?.hideForCapture(shouldHide, restoreFocus = restoreFocus)
+        } else {
+            mainHandler?.post { sessionWindow?.hideForCapture(isOverlayHiddenNow(), restoreFocus = restoreFocus) }
+        }
+    }
+
+    internal fun isOverlayHiddenNow(): Boolean = stealthHideDepth.get() > 0 || fileChooserHidden
 
     internal fun closeSessionWindow() {
         val window = sessionWindow ?: return
@@ -154,14 +345,23 @@ object OsmatWorkOverlayManager {
     }.getOrDefault(false)
 
     internal fun bind(context: Context, gateway: AgentHubGatewayClient) {
-        appContext = context.applicationContext
+        val appCtx = context.applicationContext
+        appContext = appCtx
+        registerScreenStateReceiver(appCtx)
         remote.bind(gateway)
     }
 
     internal fun release() {
+        unregisterScreenStateReceiver()
         localRuns.clear()
         remote.bind(null)
         closeSessionWindow()
+    }
+
+    internal fun resetRemoteAccountState() {
+        val handler = mainHandler
+        if (handler != null) handler.post { remote.resetForAccountSwitch() }
+        else remote.resetForAccountSwitch()
     }
 
     fun onAppForegroundChanged(context: Context, inForeground: Boolean) {
@@ -241,6 +441,17 @@ object OsmatWorkOverlayManager {
 
     fun onRemotePushFinished(key: String, turnId: String, sentAtMs: Long) {
         mainHandler?.post { remote.finishFromPush(key, turnId, sentAtMs) }
+    }
+
+    fun onRemoteApprovalCancelled(approvalId: String, sessionKey: String? = null) {
+        val cleanId = approvalId.trim()
+        if (cleanId.isEmpty()) return
+        val handler = mainHandler
+        if (handler != null) {
+            handler.post { remote.cancelApprovalFromPush(cleanId, sessionKey) }
+        } else {
+            remote.cancelApprovalFromPush(cleanId, sessionKey)
+        }
     }
 
     fun onNetworkChanged(available: Boolean) {
@@ -363,6 +574,6 @@ object OsmatWorkOverlayManager {
     }
 
     private fun setCaptureVisibility(hidden: Boolean) {
-        sessionWindow?.hideForCapture(hidden)
+        sessionWindow?.hideForCapture(hidden || fileChooserHidden)
     }
 }

@@ -25,6 +25,7 @@ import {
 } from './notificationsBridge';
 
 import { triggerTactileFeedback as triggerOsmatHaptic } from '../utils/interactionPhysics';
+import { LEGACY_GATEWAY_LOCALE_KEY, UI_PREFS_STORAGE_KEY, isPlainObject, readStoredLocale, syncDocumentLanguage } from '../utils/useDocumentMetadata';
 
 export {
   dispatchOsmatNotification,
@@ -138,7 +139,18 @@ export interface OsmatUiPreferences {
   crossDevice?: OsmatCrossDevicePrefs;
 }
 
-const PREFS_STORAGE_KEY = 'osmat.v24.ui-prefs';
+export interface UpdateUiPrefsOptions {
+  /** Debounce localStorage writes (150 ms) for continuous controls; flushed on page lifecycle exit. */
+  debounce?: boolean;
+}
+
+export type UpdateUiPrefsFn = (
+  updater: (prev: OsmatUiPreferences) => OsmatUiPreferences,
+  options?: UpdateUiPrefsOptions,
+) => void;
+
+const PREFS_STORAGE_KEY = UI_PREFS_STORAGE_KEY;
+const PREFS_DEBOUNCE_MS = 150;
 const IDB_NAME = 'osmat_media_store_v1';
 const IDB_STORE = 'wallpapers';
 const IDB_KEY = 'custom_backdrop_blob';
@@ -174,7 +186,7 @@ export const ACCENT_PALETTES: Record<
   },
   amber: {
     swatch: '#c25e0e',
-    lightFill: '#c25e0e', lightInk: '#9a4706', lightHover: '#853c05', lightSoft: 'rgba(194, 94, 14, 0.12)', lightBubble: '#fcf0e3', lightBubbleBorder: '#f0d4b6',
+    lightFill: '#b8590d', lightInk: '#9a4706', lightHover: '#853c05', lightSoft: 'rgba(194, 94, 14, 0.12)', lightBubble: '#fcf0e3', lightBubbleBorder: '#f0d4b6',
     darkFill: '#f59e0b', darkInk: '#fcd34d', darkHover: '#fbbf24', darkSoft: 'rgba(245, 158, 11, 0.16)', darkBubble: '#302312', darkBubbleBorder: '#523b1c',
   },
   rose: {
@@ -303,17 +315,25 @@ export function getCachedHapticsEnabled(): boolean {
   return enabled;
 }
 
+function readFallbackUiPrefs(): OsmatUiPreferences {
+  cachedHapticsEnabled = DEFAULT_UI_PREFS.notifications.haptics;
+  setCachedHapticsEnabled(DEFAULT_UI_PREFS.notifications.haptics);
+  const fallbackLocale = readStoredLocale();
+  return fallbackLocale === DEFAULT_UI_PREFS.locale ? DEFAULT_UI_PREFS : { ...DEFAULT_UI_PREFS, locale: fallbackLocale };
+}
+
 export function readStoredUiPrefs(): OsmatUiPreferences {
   if (typeof window === 'undefined') return DEFAULT_UI_PREFS;
+  let parsedRaw: unknown = null;
   try {
     const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
-    if (!raw) {
-      cachedHapticsEnabled = DEFAULT_UI_PREFS.notifications.haptics;
-      setCachedHapticsEnabled(DEFAULT_UI_PREFS.notifications.haptics);
-      return DEFAULT_UI_PREFS;
-    }
-    const parsed = JSON.parse(raw) as Partial<OsmatUiPreferences>;
-    const rawBg: Partial<OsmatBackgroundPrefs> = parsed.background ?? {};
+    parsedRaw = raw ? JSON.parse(raw) : null;
+  } catch {
+    return readFallbackUiPrefs();
+  }
+  if (!isPlainObject(parsedRaw)) return readFallbackUiPrefs();
+  const parsed = parsedRaw as Partial<OsmatUiPreferences>;
+  const rawBg: Partial<OsmatBackgroundPrefs> = isPlainObject(parsed.background) ? parsed.background : {};
     const schemaVer = typeof rawBg.glassSchemaVer === 'number' ? rawBg.glassSchemaVer : 0;
     const cleanMediaUrl =
       typeof rawBg.mediaExternalUrl === 'string' && isValidExternalMediaUrl(rawBg.mediaExternalUrl)
@@ -336,7 +356,7 @@ export function readStoredUiPrefs(): OsmatUiPreferences {
       schemaVer < 6 && surfaceStyle !== 'solid' && (typeof rawBg.acrylicBlurPx !== 'number' || rawBg.acrylicBlurPx < 18)
         ? (surfaceStyle === 'liquid' ? 20 : DEFAULT_UI_PREFS.background.acrylicBlurPx)
         : (typeof rawBg.acrylicBlurPx === 'number' ? rawBg.acrylicBlurPx : DEFAULT_UI_PREFS.background.acrylicBlurPx);
-    const rawNotif: Partial<OsmatNotificationPrefs> = parsed.notifications ?? {};
+    const rawNotif: Partial<OsmatNotificationPrefs> = isPlainObject(parsed.notifications) ? parsed.notifications : {};
     const prevNotifVer = typeof rawNotif.notifSchemaVer === 'number' ? rawNotif.notifSchemaVer : 0;
     const mergedNotif: OsmatNotificationPrefs = {
       ...DEFAULT_UI_PREFS.notifications,
@@ -355,10 +375,10 @@ export function readStoredUiPrefs(): OsmatUiPreferences {
     const migratedAccent: AccentPresetId =
       prevPaletteVer < CURRENT_PALETTE_VER && (!parsed.accent || parsed.accent === 'forest')
         ? 'osmanthus'
-        : parsed.accent && parsed.accent in ACCENT_PALETTES
-          ? parsed.accent
+        : typeof parsed.accent === 'string' && Object.prototype.hasOwnProperty.call(ACCENT_PALETTES, parsed.accent)
+          ? (parsed.accent as AccentPresetId)
           : 'osmanthus';
-    const rawChat: Partial<OsmatChatUiPrefs> = parsed.chat ?? {};
+    const rawChat: Partial<OsmatChatUiPrefs> = isPlainObject(parsed.chat) ? parsed.chat : {};
     const wrapCode: unknown = rawChat.wrapCode;
     const prevChatVer = typeof rawChat.chatSchemaVer === 'number' ? rawChat.chatSchemaVer : 0;
     const chat: OsmatChatUiPrefs = {
@@ -370,7 +390,7 @@ export function readStoredUiPrefs(): OsmatUiPreferences {
       chatSchemaVer: CURRENT_CHAT_SCHEMA_VER,
     };
     return {
-      locale: parsed.locale === 'en' ? 'en' : 'zh',
+      locale: parsed.locale === 'en' || parsed.locale === 'zh' ? parsed.locale : readStoredLocale(),
       surfaceStyle,
       accent: migratedAccent,
       paletteVer: CURRENT_PALETTE_VER,
@@ -390,11 +410,8 @@ export function readStoredUiPrefs(): OsmatUiPreferences {
       },
       notifications,
       chat,
-      crossDevice: { ...DEFAULT_UI_PREFS.crossDevice!, ...(parsed.crossDevice ?? {}) },
+      crossDevice: { ...DEFAULT_UI_PREFS.crossDevice!, ...(isPlainObject(parsed.crossDevice) ? parsed.crossDevice : {}) },
     };
-  } catch {
-    return DEFAULT_UI_PREFS;
-  }
 }
 
 function writeStoredUiPrefs(prefs: OsmatUiPreferences): void {
@@ -403,7 +420,71 @@ function writeStoredUiPrefs(prefs: OsmatUiPreferences): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    window.localStorage.removeItem(LEGACY_GATEWAY_LOCALE_KEY);
   } catch { /* ignore */ }
+}
+
+export function createUiPrefsPersister(debounceMs: number = PREFS_DEBOUNCE_MS) {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let pendingSnapshot: OsmatUiPreferences | null = null;
+
+  const cancelTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const flush = () => {
+    cancelTimer();
+    const snapshot = pendingSnapshot;
+    if (!snapshot) return;
+    pendingSnapshot = null;
+    writeStoredUiPrefs(snapshot);
+  };
+
+  const persistImmediate = (prefs: OsmatUiPreferences) => {
+    cancelTimer();
+    pendingSnapshot = null;
+    writeStoredUiPrefs(prefs);
+  };
+
+  const persistDebounced = (prefs: OsmatUiPreferences) => {
+    pendingSnapshot = prefs;
+    cancelTimer();
+    timer = setTimeout(() => {
+      timer = null;
+      const snapshot = pendingSnapshot;
+      if (!snapshot) return;
+      pendingSnapshot = null;
+      writeStoredUiPrefs(snapshot);
+    }, debounceMs);
+  };
+
+  const bindLifecycleFlush = (): (() => void) => {
+    if (typeof window === 'undefined') return flush;
+    const handleFlush = () => flush();
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        flush();
+      }
+    };
+    window.addEventListener('pagehide', handleFlush);
+    window.addEventListener('beforeunload', handleFlush);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    return () => {
+      window.removeEventListener('pagehide', handleFlush);
+      window.removeEventListener('beforeunload', handleFlush);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      flush();
+    };
+  };
+
+  return { persistImmediate, persistDebounced, flush, bindLifecycleFlush };
 }
 
 const TEXT_SCALE_RATIO: Record<TextScaleStop, number> = {
@@ -431,7 +512,7 @@ export function computeEffectiveGlassBlurPx(bg: Pick<OsmatUiPreferences['backgro
 export function applyUiPrefsToDom(prefs: OsmatUiPreferences): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
-  root.lang = prefs.locale === 'en' ? 'en' : 'zh-CN';
+  syncDocumentLanguage(prefs.locale);
   root.dataset.surface = prefs.surfaceStyle;
   root.dataset.glassActive = prefs.surfaceStyle !== 'solid' ? 'true' : 'false';
   root.dataset.pureBlack = prefs.pureBlack && prefs.background.mode === 'none' ? 'true' : 'false';
@@ -449,7 +530,9 @@ export function applyUiPrefsToDom(prefs: OsmatUiPreferences): void {
     prefs.background.mode === 'default' &&
     clampedAlpha < 0.36 &&
     clampedVeil < 0.35;
-  const pal = ACCENT_PALETTES[prefs.accent] ?? ACCENT_PALETTES.osmanthus;
+  const pal = typeof prefs.accent === 'string' && Object.prototype.hasOwnProperty.call(ACCENT_PALETTES, prefs.accent)
+    ? ACCENT_PALETTES[prefs.accent]
+    : ACCENT_PALETTES.osmanthus;
   root.style.setProperty('--osmat-light-clay-ink', pal.lightInk);
   root.style.setProperty('--osmat-light-clay-soft', pal.lightSoft);
   root.style.setProperty('--cds-clay', isDark ? pal.darkFill : pal.lightFill);
@@ -465,7 +548,9 @@ export function applyUiPrefsToDom(prefs: OsmatUiPreferences): void {
 
   // Respect OS text-scale (`<meta name="text-scale" content="scale">`): never lock `:root` font-size in px
   // Do NOT multiply by `zoomPct` here — zoom is applied once via WebView2 `set_zoom` or `html.style.zoom`
-  const scaleRatio = TEXT_SCALE_RATIO[prefs.textSize] ?? 1;
+  const scaleRatio = typeof prefs.textSize === 'string' && Object.prototype.hasOwnProperty.call(TEXT_SCALE_RATIO, prefs.textSize)
+    ? TEXT_SCALE_RATIO[prefs.textSize]
+    : 1;
   root.style.setProperty('--osmat-font-scale', scaleRatio.toFixed(4));
   root.dataset.ultraGlass = isUltraGlass ? 'true' : 'false';
   root.dataset.glassBlurZero = effectiveBlur <= 0 ? 'true' : 'false';
@@ -573,8 +658,30 @@ export async function clearCustomBackdropBlob(): Promise<void> {
 export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
   const [prefs, setPrefs] = useState<OsmatUiPreferences>(readStoredUiPrefs);
   const [customMediaObjectUrl, setCustomMediaObjectUrlState] = useState<string>('');
+  const latestPrefsRef = useRef<OsmatUiPreferences>(prefs);
+  latestPrefsRef.current = prefs;
+  const persisterRef = useRef<ReturnType<typeof createUiPrefsPersister> | null>(null);
+  if (!persisterRef.current) {
+    persisterRef.current = createUiPrefsPersister(PREFS_DEBOUNCE_MS);
+  }
   const currentObjectUrlRef = useRef<string>('');
   const loadSeqRef = useRef<number>(0);
+
+  const flushPendingUiPrefs = useCallback(() => {
+    persisterRef.current?.flush();
+  }, []);
+
+  const updateUiPrefs = useCallback<UpdateUiPrefsFn>((updater, options) => {
+    const next = updater(latestPrefsRef.current);
+    if (Object.is(next, latestPrefsRef.current)) return;
+    latestPrefsRef.current = next;
+    setPrefs(next);
+    if (options?.debounce) {
+      persisterRef.current?.persistDebounced(next);
+    } else {
+      persisterRef.current?.persistImmediate(next);
+    }
+  }, []);
 
   const setCustomMediaObjectUrl = useCallback((nextUrl: string) => {
     loadSeqRef.current += 1;
@@ -593,7 +700,7 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
       const qPreset = params.get('bg') as DynamicPresetId | null;
       const qAlpha = params.get('alpha');
       if (qLang === 'en' || qLang === 'zh' || qSurface === 'acrylic' || qSurface === 'liquid' || qSurface === 'solid' || qPreset || qAlpha) {
-        setPrefs((prev) => {
+        updateUiPrefs((prev) => {
           let next: OsmatUiPreferences = {
             ...prev,
             ...(qLang === 'en' || qLang === 'zh' ? { locale: qLang } : {}),
@@ -614,17 +721,14 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
         });
       }
     } catch { /* ignore */ }
-  }, []);
+  }, [updateUiPrefs]);
 
   useEffect(() => {
     applyOsmatTheme(themeMode);
     applyUiPrefsToDom(prefs);
   }, [prefs, themeMode]);
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => writeStoredUiPrefs(prefs), 150);
-    return () => window.clearTimeout(timer);
-  }, [prefs]);
+  useEffect(() => persisterRef.current?.bindLifecycleFlush(), []);
 
   useEffect(() => {
     if (prefs.background.mode === 'media' && prefs.background.hasStoredBlob) {
@@ -634,7 +738,7 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
         if (seq !== loadSeqRef.current) return;
         if (!blob) {
           if (!isValidExternalMediaUrl(prefs.background.mediaExternalUrl)) {
-            setPrefs((prev) =>
+            updateUiPrefs((prev) =>
               prev.background.mode === 'media' && prev.background.hasStoredBlob
                 ? {
                     ...prev,
@@ -661,7 +765,7 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
     } else if (currentObjectUrlRef.current) {
       setCustomMediaObjectUrl('');
     }
-  }, [prefs.background.mode, prefs.background.hasStoredBlob, prefs.background.mediaExternalUrl, setCustomMediaObjectUrl]);
+  }, [prefs.background.mode, prefs.background.hasStoredBlob, prefs.background.mediaExternalUrl, setCustomMediaObjectUrl, updateUiPrefs]);
 
   useEffect(
     () => () => {
@@ -673,10 +777,6 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
     },
     [],
   );
-
-  const updateUiPrefs = useCallback((updater: (prev: OsmatUiPreferences) => OsmatUiPreferences) => {
-    setPrefs((prev) => updater(prev));
-  }, []);
 
   const resetAppearance = useCallback(async () => {
     await clearCustomBackdropBlob();
@@ -693,5 +793,5 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
     }));
   }, [setCustomMediaObjectUrl, updateUiPrefs]);
 
-  return { prefs, updateUiPrefs, resetAppearance, customMediaObjectUrl, setCustomMediaObjectUrl };
+  return { prefs, updateUiPrefs, flushPendingUiPrefs, resetAppearance, customMediaObjectUrl, setCustomMediaObjectUrl };
 }

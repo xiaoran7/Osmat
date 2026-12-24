@@ -4,6 +4,7 @@
  * opaque `ws-*` workspace IDs with raw OS paths (which Cloud `parseRemoteCommand` rejects with `400 invalid_field`).
  * Author: Tanner
  */
+import { createHash } from 'node:crypto';
 import { readReasoningEfforts } from '@osmat/protocol';
 import type { ProductStore } from './product-store.js';
 
@@ -24,6 +25,35 @@ export function unwrapDaemonResult(raw: unknown): Record<string, unknown> | null
 
 export function isRemoteWorkspaceId(value: unknown): value is string {
   return typeof value === 'string' && REMOTE_WORKSPACE_ID_RE.test(value.trim());
+}
+
+// Mirrors vendor/agenthub/crates/runner/src/privacy.rs (workspace_id_for_path).
+function fingerprintPath(raw: string) {
+  const path = raw.trim().replace(/[/\\]+$/, '').replace(/\\/g, '/').replace(/^\/\/\?\//, '');
+  return process.platform === 'win32' || path[1] === ':' ? path.toLowerCase() : path;
+}
+
+export function runnerWorkspaceId(raw: string) {
+  const path = fingerprintPath(raw);
+  const home = process.env.USERPROFILE || process.env.HOME;
+  const leaf = raw.trim().split(/[/\\]+/).filter(Boolean).at(-1) || 'unknown-project';
+  const display = home && path === fingerprintPath(home) ? 'home' : leaf;
+  const slug = Array.from(display).slice(0, 24).join('').replace(/[^a-zA-Z0-9_-]/gu, '_');
+  const hash = createHash('sha256').update('agenthub_workspace_v1:' + path).digest('hex');
+  return 'ws-' + slug + '-' + hash.slice(0, 16);
+}
+
+export function localWorkspaces(raw: unknown) {
+  const ids = new Set<string>();
+  const workspaceLabels: Record<string, string> = {};
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (typeof item !== 'string' || !item.trim()) continue;
+    const value = item.trim();
+    const id = isRemoteWorkspaceId(value) ? value : runnerWorkspaceId(value);
+    ids.add(id);
+    if (id !== value) workspaceLabels[id] = normalizePathSlashes(value);
+  }
+  return { workspaces: [...ids], workspaceLabels };
 }
 
 export function normalizePathSlashes(raw: string): string {
@@ -197,6 +227,67 @@ export function buildLiveOsmatCandidates(productStore: ProductStore): Array<Reco
   }));
 }
 
+function normalizeProviderSessionKey(value: unknown): string {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+function readActivityAtMs(entry: Record<string, unknown> | null | undefined): number {
+  if (!entry) return 0;
+  const b = asObj(entry.binding);
+  const nested = typeof b?.last_activity_at_ms === 'number' && Number.isFinite(b.last_activity_at_ms)
+    ? b.last_activity_at_ms
+    : 0;
+  const top = typeof entry.last_activity_at_ms === 'number' && Number.isFinite(entry.last_activity_at_ms)
+    ? entry.last_activity_at_ms
+    : 0;
+  return Math.max(nested, top);
+}
+
+function pickPreferredCandidateTitle(
+  preferred: Record<string, unknown>,
+  fallback: Record<string, unknown>,
+): string | undefined {
+  const prefTitle = typeof preferred.title === 'string' ? preferred.title : '';
+  const fallTitle = typeof fallback.title === 'string' ? fallback.title : '';
+  if (prefTitle.trim() && !prefTitle.trimStart().startsWith('[附件')) return prefTitle;
+  if (fallTitle.trim() && !fallTitle.trimStart().startsWith('[附件')) return fallTitle;
+  return prefTitle || fallTitle || undefined;
+}
+
+function mergeCandidateRecord(
+  prev: Record<string, unknown> | undefined,
+  item: Record<string, unknown>,
+  pathToWsId: ReadonlyMap<string, string>,
+): Record<string, unknown> {
+  const wsPath = resolvePreferredWorkspacePath(prev?.workspace_path, item.workspace_path, pathToWsId);
+  if (!prev) {
+    return wsPath ? { ...item, workspace_path: wsPath } : item;
+  }
+  const prevTs = readActivityAtMs(prev);
+  const itemTs = readActivityAtMs(item);
+  // Treat incoming as stale ONLY when both sides carry a valid timestamp and incoming is older.
+  const incomingStale = prevTs > 0 && itemTs > 0 && itemTs < prevTs;
+  const merged = incomingStale ? { ...item, ...prev } : { ...prev, ...item };
+  const title = incomingStale
+    ? pickPreferredCandidateTitle(prev, item)
+    : pickPreferredCandidateTitle(item, prev);
+  const maxTs = Math.max(prevTs, itemTs);
+  const preferredSubs = incomingStale ? prev.subagents : item.subagents;
+  const fallbackSubs = incomingStale ? item.subagents : prev.subagents;
+  const subagents = Array.isArray(preferredSubs) && preferredSubs.length > 0
+    ? preferredSubs
+    : Array.isArray(fallbackSubs) && fallbackSubs.length > 0
+      ? fallbackSubs
+      : undefined;
+  return {
+    ...merged,
+    ...(maxTs > 0 ? { last_activity_at_ms: maxTs } : {}),
+    ...(title !== undefined ? { title } : {}),
+    ...(wsPath ? { workspace_path: wsPath } : {}),
+    ...(subagents ? { subagents } : {}),
+  };
+}
+
 export function mergeDiscoveryCandidates(
   cloudCandidates: Array<Record<string, unknown>>,
   localCandidates: Array<Record<string, unknown>>,
@@ -204,53 +295,99 @@ export function mergeDiscoveryCandidates(
   pathToWsId: ReadonlyMap<string, string> = new Map(),
 ): Array<Record<string, unknown>> {
   const byId = new Map<string, Record<string, unknown>>();
-  for (const item of cloudCandidates) {
-    const pid = typeof item.provider_session_id === 'string' ? item.provider_session_id : '';
-    if (pid) byId.set(pid, item);
+  for (const list of [cloudCandidates, localCandidates, osmatCandidates]) {
+    for (const item of list) {
+      const key = normalizeProviderSessionKey(item.provider_session_id);
+      if (!key) continue;
+      byId.set(key, mergeCandidateRecord(byId.get(key), item, pathToWsId));
+    }
   }
-  for (const item of localCandidates) {
-    const pid = typeof item.provider_session_id === 'string' ? item.provider_session_id : '';
-    if (!pid) continue;
-    const prev = byId.get(pid);
-    const wsPath = resolvePreferredWorkspacePath(prev?.workspace_path, item.workspace_path, pathToWsId);
-    byId.set(pid, {
-      ...(prev ?? {}),
-      ...item,
-      ...(typeof prev?.title === 'string' && prev.title.trim() && !prev.title.trimStart().startsWith('[附件') &&
-        (!item.title || String(item.title).trimStart().startsWith('[附件')) ? { title: prev.title } : {}),
-      ...(wsPath ? { workspace_path: wsPath } : {}),
-    });
-  }
-  for (const item of osmatCandidates) {
-    const pid = typeof item.provider_session_id === 'string' ? item.provider_session_id : '';
-    if (!pid) continue;
-    const prev = byId.get(pid);
-    const wsPath = resolvePreferredWorkspacePath(prev?.workspace_path, item.workspace_path, pathToWsId);
-    byId.set(pid, {
-      ...(prev ?? {}),
-      ...item,
-      ...(wsPath ? { workspace_path: wsPath } : {}),
-    });
-  }
-  return Array.from(byId.values()).sort((a, b) => {
-    const ta = typeof a.last_activity_at_ms === 'number' ? a.last_activity_at_ms : 0;
-    const tb = typeof b.last_activity_at_ms === 'number' ? b.last_activity_at_ms : 0;
-    return tb - ta;
-  });
+  return Array.from(byId.values()).sort((a, b) => readActivityAtMs(b) - readActivityAtMs(a));
+}
+
+export function buildLocalDirectDiscovery(
+  cloudDiscovery: Record<string, unknown> | null,
+  live: { candidates: Array<Record<string, unknown>> | null; discoveryPartial: boolean; codexGoal: boolean },
+  mergedCandidates: Array<Record<string, unknown>> | undefined,
+): Record<string, unknown> {
+  const localComplete = live.candidates !== null && !live.discoveryPartial;
+  return {
+    ...(cloudDiscovery ?? {}),
+    candidates: mergedCandidates,
+    has_more: !localComplete,
+    ...(localComplete ? { truncated: false } : {}),
+    codex_goal: live.codexGoal,
+  };
+}
+
+const GENERIC_PROVIDER_HINTS = new Set(['agent', 'unknown', 'remote']);
+const CODEX_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function normalizeProviderHint(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const clean = raw.trim();
+  return clean && !GENERIC_PROVIDER_HINTS.has(clean.toLowerCase()) ? clean : '';
+}
+
+export function inferFallbackConversationAgent(provider: string, providerSessionId: string): string {
+  const explicit = normalizeProviderHint(provider);
+  if (explicit) return explicit.toLowerCase();
+  const pid = providerSessionId.trim();
+  if (pid.startsWith('claude_') || pid.startsWith('cl_')) return 'claude_code';
+  if (pid.startsWith('ag_') || pid.startsWith('antigravity_')) return 'antigravity';
+  if (pid.startsWith('osmat_')) return 'osmat';
+  if (CODEX_UUID_RE.test(pid)) return 'codex';
+  return 'antigravity';
+}
+
+export function projectLocalRunnerCapabilities(codexTurnSteer?: boolean): Record<string, unknown> {
+  return {
+    remote_fs: true,
+    connect_initial_prompt: true,
+    universal_preview: true,
+    codex_session_control: true,
+    session_release: true,
+    attach_running: true,
+    ...(typeof codexTurnSteer === 'boolean' ? { codex_turn_steer: codexTurnSteer } : {}),
+  };
+}
+
+export function mergeLocalRunnerHelloCapabilities(
+  prevHello: Record<string, unknown> | null,
+  codexTurnSteer?: boolean,
+): Record<string, unknown> {
+  const caps = projectLocalRunnerCapabilities(codexTurnSteer);
+  const prevCaps = asObj(prevHello?.capabilities);
+  return {
+    ...prevHello,
+    ...caps,
+    ...(prevCaps ? { capabilities: { ...prevCaps, ...caps } } : {}),
+  };
 }
 
 export function inferProviderFromBinding(binding: Record<string, unknown>): string {
-  const explicit = typeof binding.provider === 'string' && binding.provider.trim()
-    ? binding.provider.trim()
-    : typeof binding.agent === 'string' && binding.agent.trim()
-      ? binding.agent.trim()
-      : '';
+  const explicit = normalizeProviderHint(binding.provider) || normalizeProviderHint(binding.agent);
   if (explicit) return explicit;
-  const pid = typeof binding.provider_session_id === 'string' ? binding.provider_session_id : '';
+  const pid = typeof binding.provider_session_id === 'string' ? binding.provider_session_id.trim() : '';
   if (pid.startsWith('claude_') || pid.startsWith('cl_')) return 'claude_code';
   if (pid.startsWith('ag_') || pid.startsWith('antigravity_')) return 'antigravity';
   if (pid.startsWith('osmat_')) return 'osmat';
   return 'codex';
+}
+
+function resolveMergedDesktopActive(
+  prev: Record<string, unknown>,
+  prevBinding: Record<string, unknown>,
+  binding: Record<string, unknown>,
+  controlConnected: unknown,
+  incomingStale: boolean,
+): boolean | undefined {
+  if (controlConnected === true) return false;
+  if (!incomingStale && typeof binding.desktop_active === 'boolean') return binding.desktop_active;
+  if (typeof prevBinding.desktop_active === 'boolean') return prevBinding.desktop_active;
+  if (typeof prev.desktop_active === 'boolean') return prev.desktop_active;
+  if (typeof binding.desktop_active === 'boolean') return binding.desktop_active;
+  return undefined;
 }
 
 function remoteSessionPriorityScore(entry: Record<string, unknown>): number {
@@ -287,7 +424,7 @@ export function mergeDedupedRemoteSessions(
     const b = asObj(s.binding);
     const rid = String(s.runner_id ?? s.runnerId ?? '');
     const hid = String(b?.hub_session_id ?? s.hub_session_id ?? s.hubSessionId ?? '');
-    const pid = String(b?.provider_session_id ?? s.provider_session_id ?? '').trim().toLowerCase();
+    const pid = normalizeProviderSessionKey(b?.provider_session_id ?? s.provider_session_id);
     const hubKey = rid && hid ? `${rid}::${hid}` : '';
     const provKey = rid && pid ? `${rid}::${pid}` : '';
 
@@ -296,7 +433,13 @@ export function mergeDedupedRemoteSessions(
       (provKey ? sessionIdxByProviderKey.get(provKey) : undefined);
 
     if (existingIdx !== undefined) {
-      if (remoteSessionPriorityScore(s) > remoteSessionPriorityScore(merged[existingIdx]!)) {
+      const existing = merged[existingIdx]!;
+      const nextScore = remoteSessionPriorityScore(s);
+      const prevScore = remoteSessionPriorityScore(existing);
+      if (
+        nextScore > prevScore ||
+        (nextScore === prevScore && readActivityAtMs(s) > readActivityAtMs(existing))
+      ) {
         merged[existingIdx] = s;
         if (hubKey) sessionIdxByKey.set(hubKey, existingIdx);
         if (provKey) sessionIdxByProviderKey.set(provKey, existingIdx);
@@ -309,37 +452,103 @@ export function mergeDedupedRemoteSessions(
     if (provKey) sessionIdxByProviderKey.set(provKey, nextIdx);
   }
 
+  const trimmedRunnerId = liveRunnerId.trim();
+  const liveHostGen = liveHostGeneration.trim();
+  const matchedBaseIndices = new Set<number>();
   for (const binding of liveSessions) {
     const hid = typeof binding.hub_session_id === 'string' ? binding.hub_session_id : '';
     if (!hid) continue;
-    const pid = typeof binding.provider_session_id === 'string' ? binding.provider_session_id.trim().toLowerCase() : '';
-    const hubKey = `${liveRunnerId}::${hid}`;
-    const provKey = pid ? `${liveRunnerId}::${pid}` : '';
+    const pid = normalizeProviderSessionKey(binding.provider_session_id);
+    const hubKey = `${trimmedRunnerId}::${hid}`;
+    const provKey = pid ? `${trimmedRunnerId}::${pid}` : '';
     const provider = inferProviderFromBinding(binding);
     const existingIdx =
       sessionIdxByKey.get(hubKey) ??
       (provKey ? sessionIdxByProviderKey.get(provKey) : undefined);
     if (existingIdx !== undefined) {
+      if (existingIdx >= 0) matchedBaseIndices.add(existingIdx);
       const prev = getAt(existingIdx);
       const prevBinding = asObj(prev.binding) ?? {};
+      const sameHubId = (prevBinding.hub_session_id ?? prev.hub_session_id) === hid;
       const safeWsPath = resolvePreferredWorkspacePath(
         prevBinding.workspace_path ?? prev.workspace_path,
         binding.workspace_path,
         pathToWsId,
       );
+      const prevActivityMs = readActivityAtMs(prev);
+      const incomingActivityMs = readActivityAtMs(binding);
+      // Treat live local snapshot as stale ONLY when it carries an explicit older timestamp.
+      const incomingStale = prevActivityMs > 0 && incomingActivityMs > 0 && incomingActivityMs < prevActivityMs;
+      const maxActivityMs = Math.max(prevActivityMs, incomingActivityMs);
+      if (
+        !sameHubId &&
+        (incomingStale ||
+          remoteSessionPriorityScore({ ...binding, online: true }) < remoteSessionPriorityScore(prev))
+      ) {
+        const prevControlConnected = Boolean(prevBinding.control_connected ?? prev.control_connected);
+        const clearPrevDesktopActive =
+          prevControlConnected && (prev.desktop_active === true || prevBinding.desktop_active === true);
+        setAt(existingIdx, {
+          ...prev,
+          provider: typeof prev.provider === 'string' && prev.provider ? prev.provider : provider,
+          online: true,
+          ...(clearPrevDesktopActive ? { desktop_active: false } : {}),
+          ...(liveHostGen ? { host_generation: liveHostGen } : {}),
+          ...(maxActivityMs > 0 ? { last_activity_at_ms: maxActivityMs } : {}),
+          ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
+          binding: {
+            ...prevBinding,
+            ...(clearPrevDesktopActive ? { desktop_active: false } : {}),
+            ...(liveHostGen ? { host_generation: liveHostGen } : {}),
+            ...(maxActivityMs > 0 ? { last_activity_at_ms: maxActivityMs } : {}),
+            ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
+          },
+        });
+        sessionIdxByKey.set(hubKey, existingIdx);
+        if (provKey) sessionIdxByProviderKey.set(provKey, existingIdx);
+        continue;
+      }
+      const freshExecState = prevBinding.execution_state ?? prev.execution_state;
+      const freshControl = prevBinding.control_connected ?? prev.control_connected;
+      const freshTurnId = prevBinding.current_turn_id !== undefined ? prevBinding.current_turn_id : prev.current_turn_id;
+      const resolvedControlConnected = incomingStale
+        ? (prev.control_connected ?? prevBinding.control_connected ?? binding.control_connected)
+        : (binding.control_connected ?? prev.control_connected);
+      const resolvedDesktopActive = resolveMergedDesktopActive(
+        prev,
+        prevBinding,
+        binding,
+        resolvedControlConnected,
+        incomingStale,
+      );
       setAt(existingIdx, {
         ...prev,
-        gateway_history: prev.gateway_history === true && (prevBinding.hub_session_id ?? prev.hub_session_id) === hid,
+        gateway_history: prev.gateway_history === true && sameHubId,
         hub_session_id: hid,
         provider: typeof prev.provider === 'string' && prev.provider ? prev.provider : provider,
         online: true,
-        host_generation: liveHostGeneration,
-        execution_state: binding.execution_state ?? prev.execution_state,
-        control_connected: binding.control_connected ?? prev.control_connected,
+        ...(liveHostGen ? { host_generation: liveHostGen } : {}),
+        execution_state: incomingStale
+          ? (prev.execution_state ?? prevBinding.execution_state ?? binding.execution_state)
+          : (binding.execution_state ?? prev.execution_state),
+        control_connected: resolvedControlConnected,
+        ...(resolvedDesktopActive !== undefined ? { desktop_active: resolvedDesktopActive } : {}),
+        ...(incomingStale && freshTurnId !== undefined
+          ? { current_turn_id: freshTurnId }
+          : !incomingStale && binding.current_turn_id !== undefined
+            ? { current_turn_id: binding.current_turn_id }
+            : {}),
+        ...(maxActivityMs > 0 ? { last_activity_at_ms: maxActivityMs } : {}),
         ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
         binding: {
           ...prevBinding,
           ...binding,
+          ...(liveHostGen ? { host_generation: liveHostGen } : {}),
+          ...(incomingStale && freshExecState !== undefined ? { execution_state: freshExecState } : {}),
+          ...(incomingStale && freshControl !== undefined ? { control_connected: freshControl } : {}),
+          ...(resolvedDesktopActive !== undefined ? { desktop_active: resolvedDesktopActive } : {}),
+          ...(incomingStale && freshTurnId !== undefined ? { current_turn_id: freshTurnId } : {}),
+          ...(maxActivityMs > 0 ? { last_activity_at_ms: maxActivityMs } : {}),
           ...(prevBinding.title ? { title: prevBinding.title } : {}),
           ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
         },
@@ -348,8 +557,14 @@ export function mergeDedupedRemoteSessions(
       if (provKey) sessionIdxByProviderKey.set(provKey, existingIdx);
     } else {
       const safeWsPath = resolvePreferredWorkspacePath(undefined, binding.workspace_path, pathToWsId) ?? '';
+      const localControlConnected = Boolean(binding.control_connected);
+      const localDesktopActive = localControlConnected
+        ? false
+        : typeof binding.desktop_active === 'boolean'
+          ? binding.desktop_active
+          : undefined;
       const negIdx = -(prepended.push({
-        runner_id: liveRunnerId,
+        runner_id: trimmedRunnerId,
         hub_session_id: hid,
         provider,
         online: true,
@@ -357,14 +572,37 @@ export function mergeDedupedRemoteSessions(
         host_generation: liveHostGeneration,
         workspace_path: safeWsPath,
         execution_state: binding.execution_state ?? 'idle',
-        control_connected: Boolean(binding.control_connected),
+        control_connected: localControlConnected,
+        ...(localDesktopActive !== undefined ? { desktop_active: localDesktopActive } : {}),
         binding: {
           ...binding,
+          ...(localDesktopActive !== undefined ? { desktop_active: localDesktopActive } : {}),
+          ...(liveHostGen ? { host_generation: liveHostGen } : {}),
           ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
         },
       }));
       sessionIdxByKey.set(hubKey, negIdx);
       if (provKey) sessionIdxByProviderKey.set(provKey, negIdx);
+    }
+  }
+
+  if (trimmedRunnerId) {
+    const reconciled = {
+      execution_state: 'idle',
+      control_connected: false,
+      current_turn_id: null,
+      ...(liveHostGen ? { host_generation: liveHostGen } : {}),
+    };
+    for (let i = 0; i < merged.length; i++) {
+      if (matchedBaseIndices.has(i)) continue;
+      const entry = merged[i]!;
+      if (String(entry.runner_id ?? entry.runnerId ?? '') !== trimmedRunnerId) continue;
+      const binding = asObj(entry.binding);
+      merged[i] = {
+        ...entry,
+        ...reconciled,
+        ...(binding ? { binding: { ...binding, ...reconciled } } : {}),
+      };
     }
   }
 

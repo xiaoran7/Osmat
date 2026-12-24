@@ -4,15 +4,17 @@ import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.OutputStream
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Dispatcher for Osmat Android Edge v2.6.5 Session, Detached Run Stream, Active Run Replay,
@@ -25,10 +27,9 @@ internal class LoopbackSessionAndRunRoutes(
     private val configStore: SecureConfigStore,
     private val agentRunner: OnDeviceAgentRunner,
     private val runRegistry: AndroidRunRegistry,
-    private val runCounter: AtomicLong,
     private val onRunWakeAcquire: (() -> Unit)?,
     private val onRunWakeRelease: (() -> Unit)?,
-    private val onInlineApprovalNeeded: ((approvalId: String, summary: String) -> Unit)? = null,
+    private val onInlineApprovalNeeded: ((approvalId: String, summary: String, sessionId: String?) -> Unit)? = null,
 ) {
 
     fun tryHandle(
@@ -53,7 +54,11 @@ internal class LoopbackSessionAndRunRoutes(
         when {
             method == "GET" && path == "/v1/sessions" -> {
                 val summary = req.query["summary"] == "1" || req.query["summary"].equals("true", ignoreCase = true)
+                val includeArchived = req.query["includeArchived"] == "1" ||
+                    req.query["includeArchived"].equals("true", ignoreCase = true)
                 val list = configStore.listSessions()
+                    .let { records -> if (includeArchived) records else records.filterNot { it.archived } }
+                    .sortedWith(compareByDescending<SecureConfigStore.StoredSessionRecord> { it.pinned }.thenByDescending { it.updatedAt })
                 respond(
                     200,
                     buildJsonObject {
@@ -71,10 +76,10 @@ internal class LoopbackSessionAndRunRoutes(
                 }
                 val id = body["id"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
                     ?: body["sessionId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: "sess-${System.currentTimeMillis()}"
+                    ?: generateSessionId()
                 val title = body["title"].strOrNull()?.trim()?.ifEmpty { "New Session" } ?: "New Session"
                 val modelId = body["modelId"].strOrNull() ?: configStore.getGatewayConfig().defaultModel
-                val saved = configStore.upsertSession(
+                val saved = configStore.createSessionIfAbsent(
                     SecureConfigStore.StoredSessionRecord(
                         id = id,
                         title = title,
@@ -85,7 +90,38 @@ internal class LoopbackSessionAndRunRoutes(
                         effort = body["effort"].strOrNull()?.trim().orEmpty(),
                     ),
                 )
+                if (saved == null) {
+                    respond(
+                        409,
+                        buildJsonObject {
+                            put("ok", false)
+                            put("code", "SESSION_ALREADY_EXISTS")
+                            put("error", "SESSION_ALREADY_EXISTS")
+                            put("message", "Session \"$id\" already exists.")
+                        }.toString(),
+                    )
+                    return true
+                }
                 respond(200, buildJsonObject { put("ok", true); put("session", saved.toJson()) }.toString())
+                return true
+            }
+
+            method == "GET" && path == "/v1/sessions/search" -> {
+                val q = req.query["q"]?.trim().orEmpty()
+                val limit = req.query["limit"]?.toIntOrNull()?.coerceIn(1, 100) ?: 20
+                val offset = req.query["offset"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                val hits = configStore.searchSessions(q, limit, offset)
+                respond(
+                    200,
+                    buildJsonObject {
+                        put("ok", true)
+                        put("query", q)
+                        put("hits", buildJsonArray { hits.forEach { add(it.toJson()) } })
+                        put("count", hits.size)
+                        put("offset", offset)
+                        put("limit", limit)
+                    }.toString(),
+                )
                 return true
             }
 
@@ -127,11 +163,28 @@ internal class LoopbackSessionAndRunRoutes(
                     respond(400, """{"ok":false,"error":"invalid_json"}""")
                     return true
                 }
-                val approved = body["approved"].boolOrNull()
-                    ?: (body["decision"].strOrNull()?.equals("approved", ignoreCase = true) == true)
+                val approvedPrim = body["approved"] as? JsonPrimitive
+                val approved = if (approvedPrim != null && !approvedPrim.isString) approvedPrim.booleanOrNull else null
+                if (approved == null) {
+                    respond(400, """{"ok":false,"error":"invalid_approval_payload","message":"Request body must include boolean approved."}""")
+                    return true
+                }
                 val allowInSession = body["allowInSession"].boolOrNull() == true
                 val reason = body["reason"].strOrNull()
-                val res = runRegistry.resolveApproval(approvalId, approved, allowInSession, reason)
+                val scopeSessionId = body["sessionId"].strOrNull()
+                val scopeRunId = body["runId"].strOrNull()
+                val res = runRegistry.resolveApproval(approvalId, approved, allowInSession, reason, scopeSessionId, scopeRunId)
+                if (res.conflict != null) {
+                    respond(
+                        409,
+                        buildJsonObject {
+                            put("ok", false)
+                            put("error", res.conflict)
+                            put("message", res.message ?: "Approval $approvalId scope conflict.")
+                        }.toString(),
+                    )
+                    return true
+                }
                 if (!res.found) {
                     respond(404, """{"ok":false,"error":"not_found","message":"Approval $approvalId not found."}""")
                     return true
@@ -387,7 +440,7 @@ internal class LoopbackSessionAndRunRoutes(
             ?.value?.removePrefix("Bearer ")?.trim()
             ?.takeIf { it.isNotEmpty() && !LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
         val requestedRunId = body["runId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
-            ?: "run-${runCounter.getAndIncrement()}"
+            ?: generateRunId()
         val sessionId = body["sessionId"].strOrNull()?.trim()?.ifEmpty { "default" } ?: "default"
         val maxTurns = body["maxTurns"].intOrNull() ?: OnDeviceAgentRunner.DEFAULT_MAX_TURNS
         val truncateBeforeEntryId = body["truncateBeforeEntryId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
@@ -445,7 +498,9 @@ internal class LoopbackSessionAndRunRoutes(
                             code = code,
                             reason = reason,
                             risk = risk,
-                            onInlineNotify = onInlineApprovalNeeded,
+                            onInlineNotify = onInlineApprovalNeeded?.let { cb ->
+                                { approvalId, summary -> cb(approvalId, summary, sessionId) }
+                            },
                         )
                     }
                 } else {
@@ -535,5 +590,11 @@ internal class LoopbackSessionAndRunRoutes(
 
     companion object {
         private val SSE_PING_BYTES = ": ping\n\n".toByteArray(StandardCharsets.UTF_8)
+
+        internal fun generateRunId(): String =
+            "run-${System.currentTimeMillis()}-${UUID.randomUUID().toString().replace("-", "").take(8)}"
+
+        internal fun generateSessionId(): String =
+            "sess-${System.currentTimeMillis()}-${UUID.randomUUID().toString().replace("-", "").take(8)}"
     }
 }

@@ -35,6 +35,7 @@ export interface CodemodeJournalEntry {
   replaySafety: 'safe' | 'unsafe';
   durationMs: number;
   resultPreview: string;
+  diffStat?: { additions: number; deletions: number };
 }
 
 export type CodemodePresetId = 'sku_unit_price_compare' | 'vscreen_scroll_anchor' | 'typo_proxy_guard';
@@ -142,6 +143,7 @@ export interface AndroidDoctorReport {
 export interface PiiFinding {
   field: string;
   category: 'phone_cn' | 'email' | 'url_secret_token' | 'contact_handle' | 'private_package' | 'address_or_id';
+  /** Kept empty on export so diagnostics cannot restore redacted data. */
   originalSnippet: string;
   replacement: string;
 }
@@ -195,6 +197,11 @@ export interface KibitzerMemoryEvaluation {
   injectedLinesCount: number;
   within200LineCap: boolean;
   humanRuleImmutable: boolean;
-  rejectionReason?: 'imperative_command_detected' | 'second_person_address_detected' | 'exceeds_200_line_cap' | 'human_agreement_mutation_blocked';
+  rejectionReason?:
+    | 'empty_nudge_text'
+    | 'imperative_command_detected'
+    | 'second_person_address_detected'
+    | 'exceeds_200_line_cap'
+    | 'human_agreement_mutation_blocked';
   rewrittenSuggestion?: string;
 }

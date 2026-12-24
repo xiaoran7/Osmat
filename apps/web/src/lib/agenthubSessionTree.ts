@@ -21,6 +21,12 @@ import {
   isOpaqueWorkspaceId,
   normalizeReadableWorkspacePath,
 } from './agenthubWorkspaceFormat';
+import {
+  nestSubagentSidebarItems,
+  sidebarItemMatchesQuery,
+  type AgentHubSidebarSubItem,
+} from './agenthubSubagentTree';
+export type { AgentHubSidebarSubItem };
 
 export interface AgentBrandMeta {
   id: string;
@@ -43,6 +49,7 @@ export interface AgentHubSidebarItem {
   runnerOnline: boolean;
   hubSessionId?: string;
   providerSessionId?: string;
+  parentProviderSessionId?: string;
   title: string;
   agent: string;
   normalizedAgent: string;
@@ -58,6 +65,7 @@ export interface AgentHubSidebarItem {
   pendingCount: number;
   status: SessionLiveStatus;
   subagents: RemoteSubagentInfo[];
+  childItems?: AgentHubSidebarSubItem[];
   boundSession?: RemoteSessionInfo;
   candidate?: RemoteDiscoveryCandidate;
 }
@@ -92,10 +100,10 @@ export function isTerminalExecutionState(state: string): boolean {
 }
 
 export function preserveFinishedCodexTurn(previous: RemoteSessionInfo | undefined, incoming: RemoteSessionInfo) {
-  if (previous?.agent !== 'codex' || !previous.controlConnected || !incoming.controlConnected ||
+  if (!previous || !previous.controlConnected || !incoming.controlConnected ||
       previous.hostGeneration !== incoming.hostGeneration || previous.providerSessionId !== incoming.providerSessionId ||
       previous.currentTurnId !== null || incoming.currentTurnId !== null ||
-      !isTerminalExecutionState(previous.executionState) || incoming.executionState !== 'running') return incoming;
+      !isTerminalExecutionState(previous.executionState) || !isLiveRunningExecutionState(incoming.executionState)) return incoming;
   return { ...incoming, executionState: previous.executionState, bindingStateAtMs: previous.bindingStateAtMs };
 }
 
@@ -267,7 +275,7 @@ export function getAgentBrandMeta(rawAgent: string | undefined): AgentBrandMeta 
     case 'grok':
       return { id: 'grok', label: 'Grok', iconSrc: publicAssetUrl('icons/models/grok.svg'), mono: true };
     case 'osmat':
-      return { id: 'osmat', label: 'Osmat', iconSrc: publicAssetUrl('icons/osma-icon-64.png'), mono: false };
+      return { id: 'osmat', label: 'Osmat', iconSrc: publicAssetUrl('icons/osma-icon-128.png'), mono: false };
     case 'opencode':
       return { id: 'opencode', label: 'OpenCode', iconSrc: null, mono: true };
     default:
@@ -347,10 +355,10 @@ export function deriveAgentHubSessionStatus(params: {
   const { executionState = '', controlConnected = false, desktopActive = false, online = true, pendingCount = 0, isEn = false } = params;
   const st = executionState.trim().toLowerCase();
 
-  if (pendingCount > 0 || st === 'awaiting_permission' || st === 'waiting_approval') {
+  if (pendingCount > 0 || (online && (st === 'awaiting_permission' || st === 'waiting_approval'))) {
     return { dotClass: 'waiting', badgeLabel: isEn ? 'Approval' : '待审批', badgeKind: 'waiting' };
   }
-  if (st === 'awaiting_input' || st === 'waiting_input') {
+  if (online && (st === 'awaiting_input' || st === 'waiting_input')) {
     return { dotClass: 'waiting', badgeLabel: isEn ? 'Input' : '待输入', badgeKind: 'waiting' };
   }
   if (isRemoteSessionRunning({ online, executionState: st, desktopActive, controlConnected })) {
@@ -362,7 +370,7 @@ export function deriveAgentHubSessionStatus(params: {
   if (st === 'releasing_control') {
     return { dotClass: 'reconnecting', badgeLabel: isEn ? 'Releasing' : '正在归还', badgeKind: 'reconnecting' };
   }
-  if (st === 'reconnecting' || st === 'connecting') {
+  if (online && (st === 'reconnecting' || st === 'connecting')) {
     return { dotClass: 'reconnecting', badgeLabel: isEn ? 'Syncing' : '连接中', badgeKind: 'reconnecting' };
   }
   return { dotClass: 'idle', badgeLabel: '', badgeKind: 'none' };
@@ -429,7 +437,8 @@ export function enrichSessionsWithRunners(
       (candidateAt ?? 0) >= (sess.lastActivityAtMs ?? 0);
     // Codex reports unknown after closing a thread. Its catalog timestamp may predate the release.
     const idlePreview = rawState === 'unknown' && !controlConnected && currentTurnId === null && !sess.desktopActive &&
-      cand?.provider === 'codex' && cand.desktopActive === false && candState === 'idle';
+      cand?.provider === 'codex' && cand.desktopActive === false &&
+      (candState === '' || candState === 'idle' || candIsTerminal);
     if (finishedControlledTurn || idlePreview) {
       resolvedState = 'idle';
     } else if (candCanDriveStatus && candExplicitlySettled
@@ -464,6 +473,7 @@ export function enrichSessionsWithRunners(
       lastActivityAtMs: resolvedLastActivityAtMs,
       desktopActive: resolvedDesktopActive,
       desktopSessionId: livePreview ? pid : undefined,
+      parentProviderSessionId: sess.parentProviderSessionId ?? cand?.parentProviderSessionId,
       subagents: sess.subagents ?? cand?.subagents,
       hasExplicitTitle: Boolean(named),
     };
@@ -485,7 +495,6 @@ export function buildAgentHubSidebarModel(params: {
   selectedAgentId: string;
   searchQuery: string;
   pendingCountForSession: (runnerId: string, hubSessionId: string) => number;
-  activeTarget?: { runnerId: string; hubSessionId: string } | null;
   isEn?: boolean;
 }): {
   effectiveRunnerId: string;
@@ -502,7 +511,6 @@ export function buildAgentHubSidebarModel(params: {
     selectedAgentId,
     searchQuery,
     pendingCountForSession,
-    activeTarget = null,
     isEn = false,
   } = params;
   const onlineRunners = runners.filter((r) => r.online);
@@ -532,23 +540,12 @@ export function buildAgentHubSidebarModel(params: {
   }
 
   const isBetterBoundItem = (candidateItem: AgentHubSidebarItem, existingItem: AgentHubSidebarItem): boolean => {
-    const candIsActive = Boolean(
-      activeTarget &&
-        candidateItem.runnerId === activeTarget.runnerId &&
-        candidateItem.hubSessionId === activeTarget.hubSessionId,
-    );
-    const existIsActive = Boolean(
-      activeTarget &&
-        existingItem.runnerId === activeTarget.runnerId &&
-        existingItem.hubSessionId === activeTarget.hubSessionId,
-    );
-    if (candIsActive !== existIsActive) return candIsActive;
     const activityDiff = (candidateItem.lastActivityAtMs ?? 0) - (existingItem.lastActivityAtMs ?? 0);
     if (activityDiff !== 0) return activityDiff > 0;
     const priDiff = statusPriority(candidateItem) - statusPriority(existingItem);
     if (priDiff !== 0) return priDiff > 0;
     if (candidateItem.controlConnected !== existingItem.controlConnected) return candidateItem.controlConnected;
-    return (candidateItem.lastActivityAtMs ?? 0) > (existingItem.lastActivityAtMs ?? 0);
+    return false;
   };
 
   for (const sess of sessions) {
@@ -587,6 +584,7 @@ export function buildAgentHubSidebarModel(params: {
       runnerOnline: Boolean(runner?.online ?? sess.online),
       hubSessionId: sess.hubSessionId,
       providerSessionId: sess.providerSessionId,
+      parentProviderSessionId: sess.parentProviderSessionId,
       title: sess.title,
       agent: sess.agent,
       normalizedAgent,
@@ -658,6 +656,7 @@ export function buildAgentHubSidebarModel(params: {
         runnerLabel: runner.deviceName || runner.id,
         runnerOnline: runner.online,
         providerSessionId: cand.providerSessionId,
+        parentProviderSessionId: cand.parentProviderSessionId,
         title: sanitizeSessionTitle(firstPromptTitle(cand.title), fallback),
         agent: cand.provider,
         normalizedAgent,
@@ -678,23 +677,25 @@ export function buildAgentHubSidebarModel(params: {
     }
   }
 
+  const nested = nestSubagentSidebarItems(combined, runners, isEn);
+
   // Sort: live waiting/running sessions pinned strictly at top, then newest activity descending
-  combined.sort((a, b) => {
+  nested.sort((a, b) => {
     const priDiff = statusPriority(b) - statusPriority(a);
     if (priDiff !== 0) return priDiff;
     const actDiff = (b.lastActivityAtMs ?? 0) - (a.lastActivityAtMs ?? 0);
     if (actDiff !== 0) return actDiff;
     if (a.kind !== b.kind) return a.kind === 'bound' ? -1 : 1;
-    return a.title.localeCompare(b.title);
+    return (a.title ?? '').localeCompare(b.title ?? '') || a.key.localeCompare(b.key);
   });
 
   // Build available Agent dropdown options with counts
   const agentCounts = new Map<string, number>();
-  for (const item of combined) {
+  for (const item of nested) {
     agentCounts.set(item.normalizedAgent, (agentCounts.get(item.normalizedAgent) ?? 0) + 1);
   }
   const agentOptions: AgentHubAgentOption[] = [
-    { id: 'all', label: isEn ? 'All Agents' : '全部 Agent', iconSrc: null, mono: false, count: combined.length },
+    { id: 'all', label: isEn ? 'All Agents' : '全部 Agent', iconSrc: null, mono: false, count: nested.length },
     ...Array.from(agentCounts.entries())
       .sort((a, b) => b[1] - a[1])
       .map(([id, count]) => {
@@ -704,12 +705,9 @@ export function buildAgentHubSidebarModel(params: {
   ];
 
   const q = searchQuery.trim().toLowerCase();
-  const filtered = combined.filter((item) => {
+  const filtered = nested.filter((item) => {
     if (selectedAgentId !== 'all' && item.normalizedAgent !== selectedAgentId) return false;
-    if (!q) return true;
-    return `${item.title} ${item.workspaceLeaf} ${item.workspacePath} ${item.agent} ${item.model ?? ''} ${item.runnerLabel}`
-      .toLowerCase()
-      .includes(q);
+    return sidebarItemMatchesQuery(item, q);
   });
 
   const activeCount = filtered.filter(
@@ -722,6 +720,6 @@ export function buildAgentHubSidebarModel(params: {
     agentOptions,
     items: filtered,
     activeCount,
-    totalUnfilteredCount: combined.length,
+    totalUnfilteredCount: nested.length,
   };
 }

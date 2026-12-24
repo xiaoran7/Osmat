@@ -38,26 +38,26 @@ pub struct DevicePowerTelemetry {
 pub struct DeviceCpuTelemetry {
     pub model: String,
     pub logical_cores: usize,
-    pub usage_pct: f64,
+    pub usage_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceMemoryTelemetry {
-    pub total_bytes: u64,
-    pub available_bytes: u64,
-    pub used_bytes: u64,
-    pub used_pct: f64,
+    pub total_bytes: Option<u64>,
+    pub available_bytes: Option<u64>,
+    pub used_bytes: Option<u64>,
+    pub used_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceDiskTelemetry {
     pub mount: String,
-    pub total_bytes: u64,
-    pub free_bytes: u64,
-    pub used_bytes: u64,
-    pub used_pct: f64,
+    pub total_bytes: Option<u64>,
+    pub free_bytes: Option<u64>,
+    pub used_bytes: Option<u64>,
+    pub used_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -201,27 +201,27 @@ fn filetime_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }
 
-fn sample_cpu_usage_pct() -> f64 {
+fn sample_cpu_usage_pct() -> Option<f64> {
     unsafe {
         let (mut idle1, mut kernel1, mut user1) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
         if GetSystemTimes(Some(&mut idle1), Some(&mut kernel1), Some(&mut user1)).is_err() {
-            return 0.0;
+            return None;
         }
         thread::sleep(Duration::from_millis(180));
         let (mut idle2, mut kernel2, mut user2) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
         if GetSystemTimes(Some(&mut idle2), Some(&mut kernel2), Some(&mut user2)).is_err() {
-            return 0.0;
+            return None;
         }
         let d_idle = filetime_to_u64(idle2).saturating_sub(filetime_to_u64(idle1));
         let d_kernel = filetime_to_u64(kernel2).saturating_sub(filetime_to_u64(kernel1));
         let d_user = filetime_to_u64(user2).saturating_sub(filetime_to_u64(user1));
         let total = d_kernel.saturating_add(d_user);
         if total == 0 {
-            return 0.0;
+            return None;
         }
         let busy = total.saturating_sub(d_idle);
         let pct = (busy as f64 / total as f64) * 100.0;
-        (pct.clamp(0.0, 100.0) * 10.0).round() / 10.0
+        Some((pct.clamp(0.0, 100.0) * 10.0).round() / 10.0)
     }
 }
 
@@ -233,10 +233,10 @@ fn sample_memory() -> DeviceMemoryTelemetry {
         };
         if GlobalMemoryStatusEx(&mut mem).is_err() || mem.ullTotalPhys == 0 {
             return DeviceMemoryTelemetry {
-                total_bytes: 0,
-                available_bytes: 0,
-                used_bytes: 0,
-                used_pct: 0.0,
+                total_bytes: None,
+                available_bytes: None,
+                used_bytes: None,
+                used_pct: None,
             };
         }
         let total = mem.ullTotalPhys;
@@ -244,10 +244,10 @@ fn sample_memory() -> DeviceMemoryTelemetry {
         let used = total.saturating_sub(avail);
         let used_pct = ((used as f64 / total as f64) * 1000.0).round() / 10.0;
         DeviceMemoryTelemetry {
-            total_bytes: total,
-            available_bytes: avail,
-            used_bytes: used,
-            used_pct,
+            total_bytes: Some(total),
+            available_bytes: Some(avail),
+            used_bytes: Some(used),
+            used_pct: Some(used_pct),
         }
     }
 }
@@ -278,10 +278,10 @@ fn sample_disk() -> DeviceDiskTelemetry {
         {
             return DeviceDiskTelemetry {
                 mount,
-                total_bytes: 0,
-                free_bytes: 0,
-                used_bytes: 0,
-                used_pct: 0.0,
+                total_bytes: None,
+                free_bytes: None,
+                used_bytes: None,
+                used_pct: None,
             };
         }
         let free = free_avail.min(total);
@@ -289,10 +289,10 @@ fn sample_disk() -> DeviceDiskTelemetry {
         let used_pct = ((used as f64 / total as f64) * 1000.0).round() / 10.0;
         DeviceDiskTelemetry {
             mount,
-            total_bytes: total,
-            free_bytes: free,
-            used_bytes: used,
-            used_pct,
+            total_bytes: Some(total),
+            free_bytes: Some(free),
+            used_bytes: Some(used),
+            used_pct: Some(used_pct),
         }
     }
 }
@@ -390,6 +390,61 @@ fn find_openuu_binary() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+const BLOCKED_PUBLIC_RELAY_SUFFIXES: &[&str] = &[
+    "1kb.ren",
+    "openuu.org",
+    "iroh.network",
+    "iroh.link",
+    "iroh.computer",
+    "n0.computer",
+    "stun.l.google.com",
+    "stun.cloudflare.com",
+];
+
+pub fn sanitize_openuu_endpoint_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let scheme_end = if lower.starts_with("https://") {
+        8
+    } else if lower.starts_with("http://") {
+        7
+    } else if lower.starts_with("wss://") {
+        6
+    } else if lower.starts_with("ws://") {
+        5
+    } else {
+        return None;
+    };
+    let no_query = trimmed.split(&['?', '#'][..]).next().unwrap_or(trimmed);
+    let rest = &no_query[scheme_end..];
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return None;
+    }
+    let host_only = if let Some(inner) = authority.strip_prefix('[') {
+        let (host, after) = inner.split_once(']')?;
+        if !after.is_empty() && !after.starts_with(':') {
+            return None;
+        }
+        host
+    } else {
+        authority.split(':').next().unwrap_or("")
+    }
+    .to_ascii_lowercase();
+    let host_clean = host_only.trim_end_matches('.');
+    if host_clean.is_empty()
+        || BLOCKED_PUBLIC_RELAY_SUFFIXES
+            .iter()
+            .any(|b| host_clean == *b || host_clean.ends_with(&format!(".{b}")))
+    {
+        return None;
+    }
+    Some(no_query.trim_end_matches('/').to_string())
+}
+
 fn read_non_secret_openuu_meta(paths: &[PathBuf]) -> (Option<String>, Option<String>, Option<String>) {
     let mut device_code = None;
     let mut coord_url = None;
@@ -414,16 +469,14 @@ fn read_non_secret_openuu_meta(paths: &[PathBuf]) -> (Option<String>, Option<Str
                 .get("coord_url")
                 .or_else(|| val.get("coordUrl"))
                 .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+                .and_then(|s| sanitize_openuu_endpoint_url(Some(s)));
         }
         if relay_url.is_none() {
             relay_url = val
                 .get("relay_url")
                 .or_else(|| val.get("relayUrl"))
                 .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+                .and_then(|s| sanitize_openuu_endpoint_url(Some(s)));
         }
     }
     (device_code, coord_url, relay_url)
@@ -475,7 +528,7 @@ fn probe_remote_desktop_hosts() -> DeviceRemoteDesktopHostInfo {
             device_code,
             coord_url,
             relay_url,
-            binary_path: binary.map(|p| p.to_string_lossy().to_string()),
+            binary_path: None,
         },
         sunshine_detected,
         rdp_enabled,
@@ -550,9 +603,27 @@ mod tests {
         assert_eq!(snap.os_name, "Windows");
         assert!(!snap.hostname.is_empty());
         assert!(snap.cpu.logical_cores >= 1);
-        assert!(snap.cpu.usage_pct >= 0.0 && snap.cpu.usage_pct <= 100.0);
-        assert!(snap.memory.total_bytes > 0);
-        assert!(snap.disk.total_bytes > 0);
+        if let Some(pct) = snap.cpu.usage_pct {
+            assert!((0.0..=100.0).contains(&pct));
+        }
+        assert!(snap.memory.total_bytes.is_some_and(|v| v > 0));
+        assert!(snap.disk.total_bytes.is_some_and(|v| v > 0));
+    }
+
+    #[test]
+    fn nullable_metrics_serialize_as_json_null() {
+        let cpu = DeviceCpuTelemetry { model: "Test CPU".to_string(), logical_cores: 4, usage_pct: None };
+        let mem = DeviceMemoryTelemetry { total_bytes: None, available_bytes: None, used_bytes: None, used_pct: None };
+        let disk = DeviceDiskTelemetry { mount: "C:\\".to_string(), total_bytes: None, free_bytes: None, used_bytes: None, used_pct: None };
+        let cpu_json: serde_json::Value = serde_json::to_value(&cpu).unwrap();
+        let mem_json: serde_json::Value = serde_json::to_value(&mem).unwrap();
+        let disk_json: serde_json::Value = serde_json::to_value(&disk).unwrap();
+        assert!(cpu_json.get("usagePct").is_some_and(|v| v.is_null()));
+        assert!(mem_json.get("totalBytes").is_some_and(|v| v.is_null()));
+        assert!(mem_json.get("usedPct").is_some_and(|v| v.is_null()));
+        assert!(disk_json.get("totalBytes").is_some_and(|v| v.is_null()));
+        assert!(disk_json.get("freeBytes").is_some_and(|v| v.is_null()));
+        assert!(disk_json.get("usedPct").is_some_and(|v| v.is_null()));
     }
 
     #[test]
@@ -580,7 +651,67 @@ mod tests {
         let serialized = serde_json::to_string(&discovery).unwrap();
         assert!(serialized.contains("123456789"));
         assert!(!serialized.contains("SUPER_SECRET_999"));
+        assert!(!serialized.contains("binaryPath"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_openuu_endpoint_url_enforces_blocklist_credentials_and_formats() {
+        assert_eq!(
+            sanitize_openuu_endpoint_url(Some("https://coord.example.com/")),
+            Some("https://coord.example.com".to_string())
+        );
+        assert_eq!(
+            sanitize_openuu_endpoint_url(Some("http://100.64.0.42:3340/?token=leak#frag")),
+            Some("http://100.64.0.42:3340".to_string())
+        );
+        assert_eq!(
+            sanitize_openuu_endpoint_url(Some("WSS://[::1]:8443/ws/")),
+            Some("WSS://[::1]:8443/ws".to_string())
+        );
+        for blocked in [
+            "https://1kb.ren",
+            "https://relay.1kb.ren:443/",
+            "https://openuu.org",
+            "https://sub.openuu.org/api",
+            "https://iroh.network",
+            "https://n1.iroh.link",
+            "https://node.iroh.computer",
+            "https://relay.n0.computer",
+            "https://stun.l.google.com:19302",
+            "https://edge.stun.cloudflare.com",
+            "HTTPS://RELAY.1KB.REN.",
+            "https://user:pass@coord.example.com",
+            "http://token@100.64.0.42:3340",
+            "file:///C:/Windows/System32",
+            "http://[::1",
+        ] {
+            assert_eq!(sanitize_openuu_endpoint_url(Some(blocked)), None, "should reject {blocked}");
+        }
+        let too_long = format!("https://coord.example.com/{}", "a".repeat(240));
+        assert_eq!(sanitize_openuu_endpoint_url(Some(&too_long)), None);
+    }
+
+    #[test]
+    fn openuu_meta_reader_filters_blocked_and_credentialed_urls() {
+        let dir = env::temp_dir().join(format!("osmat-openuu-filter-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let cfg = dir.join("config.json");
+        let _ = fs::write(
+            &cfg,
+            r#"{"device_code":"987654321","coord_url":"https://user:pass@relay.1kb.ren/?k=1","relay_url":"https://sub.iroh.link/r"}"#,
+        );
+        let (code, coord, relay) = read_non_secret_openuu_meta(&[cfg]);
+        assert_eq!(code.as_deref(), Some("987654321"));
+        assert_eq!(coord, None);
+        assert_eq!(relay, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_remote_desktop_hosts_omits_binary_path() {
+        let info = probe_remote_desktop_hosts();
+        assert_eq!(info.openuu.binary_path, None);
     }
 
     #[test]

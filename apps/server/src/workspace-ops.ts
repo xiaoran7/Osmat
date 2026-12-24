@@ -2,19 +2,28 @@
  * Jailed Local Workspace Operations (`v0.4.0` M1 Server Core).
  * Author: Tanner
  */
+import { killProcessTreeSafe } from './process-tree.js';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import type {
   WorkspaceEditInput, WorkspaceEditResult, WorkspaceFileEntry,
   WorkspaceOperations, WorkspaceReadResult, WorkspaceShellResult, WorkspaceWriteResult,
 } from '@osmat/protocol';
 import { buildUnifiedDiffPatch, computeLineHash2, formatHashlinesText, verifyAndApplyHashlineEdit } from '@osmat/harness';
 import { applySmartEdit, checkPostEditSyntaxAndLines, computeContentReadToken } from './code-intel-and-edit.js';
+import { canonicalizeSegment, isPathInsideRoot, isRelativeEscape } from './workspace-path-guard.js';
+import {
+  createProtectedDataDirContext,
+  hasForbiddenSegment,
+  isProtectedDataPath,
+  MAX_READ_FILE_BYTES,
+  type ProtectedDataDirContext,
+  resolveJailedWorkspacePath,
+} from './workspace-jail.js';
 
-const MAX_READ_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_READ_LINES = 2_000;
 const MAX_SLICE_BYTES = 50 * 1024;
 const MAX_CHECKPOINT_READ_BYTES = 8 * 1024 * 1024;
@@ -24,65 +33,10 @@ const MAX_READ_TOKEN_CACHE = 4_096;
 const MAX_LINE_COUNT_CACHE = 8_192;
 const MAX_WORKSPACE_FILES = 20_000;
 const IO_CONCURRENCY = 24;
-const FORBIDDEN_SEGMENTS = new Set(['.git', '.osmat', '.osmat-data', '.ssh']);
 const IGNORED_DIRS = new Set([
   '.git', '.ssh', 'node_modules', '.osmat', '.osmat-data',
   'target', 'dist', 'build', '.gradle', '.next', '.turbo', 'out', '__pycache__',
 ]);
-
-function canonicalizeSegment(seg: string): string {
-  return seg.trim().replace(/[. ]+$/, '').toLowerCase();
-}
-
-function hasNtfsAdsColon(rawPath: string): boolean {
-  if (!rawPath || !rawPath.includes(':')) return false;
-  const trimmed = rawPath.trim();
-  const parts = trimmed.split(/[/\\]+/).filter(Boolean);
-  for (let i = 0; i < parts.length; i += 1) {
-    const p = parts[i]!;
-    if (i === 0 && /^[a-zA-Z]:$/.test(p) && /^[a-zA-Z]:(?:[/\\]|$)/.test(trimmed)) continue;
-    if (p.includes(':')) return true;
-  }
-  return false;
-}
-
-function hasForbiddenSegment(relOrPath: string): boolean {
-  if (!relOrPath) return false;
-  const parts = relOrPath.split(/[/\\]+/);
-  for (let i = 0; i < parts.length; i += 1) {
-    if (FORBIDDEN_SEGMENTS.has(canonicalizeSegment(parts[i]!))) return true;
-  }
-  return false;
-}
-
-function isRelativeEscape(rel: string): boolean {
-  return rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel);
-}
-
-function isPathWithin(baseDir: string, targetPath: string): boolean {
-  const normBase = process.platform === 'win32' ? baseDir.toLowerCase() : baseDir;
-  const normTarget = process.platform === 'win32' ? targetPath.toLowerCase() : targetPath;
-  const rel = relative(normBase, normTarget);
-  return rel === '' || !isRelativeEscape(rel);
-}
-
-function resolveRealPathOrAncestor(targetPath: string): string {
-  const abs = resolve(targetPath);
-  const tailSegments: string[] = [];
-  let probe = abs;
-  while (!existsSync(probe)) {
-    const parent = dirname(probe);
-    if (parent === probe) return abs;
-    tailSegments.unshift(relative(parent, probe));
-    probe = parent;
-  }
-  try {
-    const realBase = realpathSync(probe);
-    return tailSegments.length > 0 ? join(realBase, ...tailSegments) : realBase;
-  } catch {
-    return abs;
-  }
-}
 const ANCHOR_RE = /^\s*(\d+)#([A-Za-z]{2})(?:\|.*)?$/;
 const ECHOED_PREFIX_RE = /^\s*\d+#[A-Za-z]{2}\|/;
 
@@ -91,6 +45,12 @@ const SEED_README = `# Osmat Jailed Workspace (.osmat-workspace)\n\nIsolated loc
 const emptyDiff = () => ({ additions: 0, deletions: 0, patch: '' });
 const toLf = (raw: string) => (raw.indexOf('\r') === -1 ? raw : raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n'));
 const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+const BINARY_CHECK_BYTES = 8_192;
+
+function isBinaryBuffer(buf: Buffer): boolean {
+  return buf.subarray(0, Math.min(BINARY_CHECK_BYTES, buf.length)).includes(0);
+}
 
 /** Count lines directly over raw UTF-8 Buffer bytes without decoding or regex splitting; returns undefined if binary (NUL byte). */
 function countLinesInBuffer(buf: Buffer): number | undefined {
@@ -141,8 +101,9 @@ class TailByteRing {
   }
 }
 
-const failRead = (path: string, error: string): WorkspaceReadResult => ({
+const failRead = (path: string, error: string, notFound?: boolean): WorkspaceReadResult => ({
   ok: false, path, content: '', totalLines: 0, returnedLines: 0, startLine: 1, endLine: 0, truncated: false, lineEnding: 'LF', readToken: '', error,
+  ...(notFound ? { notFound: true } : {}),
 });
 const failWrite = (path: string, error: string, lineEnding: 'LF' | 'CRLF' = 'LF', nextReadToken = ''): WorkspaceWriteResult => ({
   ok: false, path, bytesWritten: 0, created: false, lineEnding, diffStat: emptyDiff(), nextReadToken, error,
@@ -179,27 +140,9 @@ function tailSliceString(raw: string, maxLines: number, maxBytes: number): { tex
   return { text, truncated };
 }
 
-async function killChildProcessTree(pid: number | undefined): Promise<void> {
-  if (!pid || pid <= 0) return;
-  if (process.platform === 'win32') {
-    await new Promise<void>((done) => {
-      const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-      const guard = setTimeout(() => { try { killer.kill(); } catch { /* ignore */ } done(); }, 3_000);
-      guard.unref();
-      const finish = () => { clearTimeout(guard); done(); };
-      killer.once('close', finish);
-      killer.once('error', finish);
-    });
-    return;
-  }
-  try { process.kill(-pid, 'SIGKILL'); } catch { /* ignore */ }
-  try { process.kill(pid, 'SIGKILL'); } catch { /* already dead */ }
-}
-
 export class NodeWorkspaceOperations implements WorkspaceOperations {
   readonly rootDir: string;
-  private readonly protectedDataDir: string | null;
-  private readonly protectedDataDirReal: string | null;
+  readonly protectedDataDirCtx: ProtectedDataDirContext;
   private readonly protectedDataInsideRoot: boolean;
   private readonly fileLocks = new Map<string, Promise<unknown>>();
   private readonly latestReadTokens = new Map<string, string>();
@@ -209,11 +152,10 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
   constructor(rootDir: string, options?: { dataDir?: string | null }) {
     mkdirSync(rootDir, { recursive: true });
     this.rootDir = realpathSync(rootDir);
-    this.protectedDataDir = options?.dataDir?.trim() ? resolve(options.dataDir.trim()) : null;
-    this.protectedDataDirReal = this.protectedDataDir ? resolveRealPathOrAncestor(this.protectedDataDir) : null;
+    this.protectedDataDirCtx = createProtectedDataDirContext(options?.dataDir);
     this.protectedDataInsideRoot = Boolean(
-      (this.protectedDataDir && isPathWithin(this.rootDir, this.protectedDataDir)) ||
-      (this.protectedDataDirReal && isPathWithin(this.rootDir, this.protectedDataDirReal)),
+      (this.protectedDataDirCtx.protectedDataDir && isPathInsideRoot(this.rootDir, this.protectedDataDirCtx.protectedDataDir)) ||
+      (this.protectedDataDirCtx.protectedDataDirReal && isPathInsideRoot(this.rootDir, this.protectedDataDirCtx.protectedDataDirReal)),
     );
   }
 
@@ -222,16 +164,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
   }
 
   private isProtectedDataPath(absOrReal: string, skipRealpathFallback = false): boolean {
-    if (!this.protectedDataDir) return false;
-    if (isPathWithin(this.protectedDataDir, absOrReal)) return true;
-    if (this.protectedDataDirReal && isPathWithin(this.protectedDataDirReal, absOrReal)) return true;
-    if (skipRealpathFallback) return false;
-    try {
-      if (this.protectedDataDirReal && existsSync(absOrReal)) {
-        return isPathWithin(this.protectedDataDirReal, realpathSync(absOrReal));
-      }
-    } catch { /* ignore */ }
-    return false;
+    return isProtectedDataPath(this.protectedDataDirCtx, absOrReal, skipRealpathFallback);
   }
 
   private setReadToken(relPath: string, token: string): void {
@@ -251,55 +184,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
   }
 
   private resolveJailedPath(rawPath: string, allowRoot = false): { absPath: string; relPath: string } {
-    if (typeof rawPath !== 'string' || rawPath.includes('\0')) {
-      throw new Error('WorkspaceBoundaryError: invalid or null-byte path rejected.');
-    }
-    const trimmed = rawPath.trim();
-    if (!trimmed) {
-      if (allowRoot) return { absPath: this.rootDir, relPath: '' };
-      throw new Error('WorkspaceBoundaryError: empty path rejected.');
-    }
-    if (trimmed.startsWith('\\\\') || trimmed.startsWith('//')) {
-      throw new Error(`WorkspaceBoundaryError: UNC path "${trimmed}" rejected.`);
-    }
-    if (hasNtfsAdsColon(trimmed)) {
-      throw new Error(`WorkspaceBoundaryError: NTFS alternate data stream ":" in "${rawPath}" rejected.`);
-    }
-    const candidate = isAbsolute(trimmed) || /^[a-zA-Z]:/.test(trimmed)
-      ? resolve(trimmed)
-      : resolve(this.rootDir, trimmed);
-    const rel = relative(this.rootDir, candidate);
-    if (isRelativeEscape(rel) || (!allowRoot && rel === '')) {
-      throw new Error(`WorkspaceBoundaryError: path "${rawPath}" escapes workspace root.`);
-    }
-    if (rel !== '' && hasForbiddenSegment(rel)) {
-      throw new Error(`WorkspaceBoundaryError: access to protected directory in "${rawPath}" is forbidden.`);
-    }
-    if ((rel !== '' || !allowRoot) && this.isProtectedDataPath(candidate)) {
-      throw new Error(`WorkspaceBoundaryError: access to Osmat dataDir via "${rawPath}" is forbidden.`);
-    }
-
-    let probe = candidate;
-    while (!existsSync(probe)) {
-      if (lstatSync(probe, { throwIfNoEntry: false })?.isSymbolicLink()) {
-        throw new Error(`WorkspaceBoundaryError: broken symlink "${rawPath}" rejected.`);
-      }
-      const parent = dirname(probe);
-      if (parent === probe) break;
-      probe = parent;
-    }
-    const probeReal = realpathSync(probe);
-    const relReal = relative(this.rootDir, probeReal);
-    if (isRelativeEscape(relReal)) {
-      throw new Error(`WorkspaceBoundaryError: symlink target for "${rawPath}" escapes workspace root.`);
-    }
-    if (relReal !== '' && hasForbiddenSegment(relReal)) {
-      throw new Error(`WorkspaceBoundaryError: symlink target for "${rawPath}" enters protected directory.`);
-    }
-    if ((relReal !== '' || !allowRoot) && this.isProtectedDataPath(probeReal)) {
-      throw new Error(`WorkspaceBoundaryError: symlink target for "${rawPath}" enters Osmat dataDir.`);
-    }
-    return { absPath: candidate, relPath: rel.replaceAll('\\', '/') };
+    return resolveJailedWorkspacePath(this.rootDir, rawPath, this.protectedDataDirCtx, allowRoot);
   }
 
   private async withFileLock<T>(relPath: string, task: () => Promise<T>): Promise<T> {
@@ -313,7 +198,8 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
     }
   }
 
-  private async atomicWrite(absPath: string, rawContent: string): Promise<void> {
+  private async atomicWrite(absPath: string, rawContent: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     const parent = dirname(absPath);
     await mkdir(parent, { recursive: true });
     const realParent = realpathSync(parent);
@@ -332,7 +218,8 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
     }
     const tmpPath = `${writeTarget}.osmat-${randomUUID().slice(0, 8)}.tmp`;
     try {
-      await writeFile(tmpPath, rawContent, 'utf8');
+      await writeFile(tmpPath, rawContent, { encoding: 'utf8', signal });
+      signal?.throwIfAborted();
       await rename(tmpPath, writeTarget);
     } catch (err) {
       await rm(tmpPath, { force: true }).catch(() => undefined);
@@ -443,7 +330,14 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
             startLine: 1, endLine: 0, truncated: true, lineEnding: 'LF', readToken: existingToken,
           };
         }
-        const raw = await readFile(resolved.absPath, 'utf8');
+        const rawBuf = await readFile(resolved.absPath);
+        if (isBinaryBuffer(rawBuf)) {
+          return {
+            ok: true, path: resolved.relPath, content: '', totalLines: 0, returnedLines: 0,
+            startLine: 1, endLine: 0, truncated: true, lineEnding: 'LF', readToken: existingToken,
+          };
+        }
+        const raw = rawBuf.toString('utf8');
         const lineEnding: 'LF' | 'CRLF' = raw.includes('\r\n') ? 'CRLF' : 'LF';
         const content = toLf(raw);
         let totalLines = content.length === 0 ? 0 : 1;
@@ -462,7 +356,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
         return failRead(resolved.relPath, `File "${resolved.relPath}" (${Math.round(st.size / (1024 * 1024))} MiB) exceeds 16 MiB text read limit.`);
       }
       const rawBuf = await readFile(resolved.absPath);
-      if (rawBuf.subarray(0, Math.min(8192, rawBuf.length)).includes(0)) {
+      if (isBinaryBuffer(rawBuf)) {
         return failRead(resolved.relPath, `File "${resolved.relPath}" appears to be binary (contains NUL bytes) and cannot be read as UTF-8 text.`);
       }
       const raw = rawBuf.toString('utf8');
@@ -506,11 +400,12 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
         lineEnding, readToken, hashlineFormatted,
       };
     } catch (err) {
-      return failRead(resolved.relPath, errMsg(err));
+      const code = typeof err === 'object' && err !== null && 'code' in err ? (err as { code?: unknown }).code : undefined;
+      return failRead(resolved.relPath, errMsg(err), code === 'ENOENT');
     }
   }
 
-  async writeFile(params: { path: string; content: string; readToken?: string }): Promise<WorkspaceWriteResult> {
+  async writeFile(params: Parameters<WorkspaceOperations['writeFile']>[0]): Promise<WorkspaceWriteResult> {
     let resolved: { absPath: string; relPath: string };
     try { resolved = this.resolveJailedPath(params.path); } catch (err) { return failWrite(params.path, errMsg(err)); }
     return this.withFileLock(resolved.relPath, async () => {
@@ -528,7 +423,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
         const prevLf = toLf(prevRaw);
         const nextLf = toLf(params.content);
         const finalRaw = lineEnding === 'CRLF' ? nextLf.replace(/\n/g, '\r\n') : nextLf;
-        await this.atomicWrite(resolved.absPath, finalRaw);
+        await this.atomicWrite(resolved.absPath, finalRaw, params.signal);
         if (!existed) this.invalidateFilePathsCache();
         const nextReadToken = computeContentReadToken(finalRaw);
         this.latestReadTokens.set(resolved.relPath, nextReadToken);
@@ -548,7 +443,15 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
     return this.withFileLock(resolved.relPath, async () => {
       try {
         if (!existsSync(resolved.absPath)) return failEdit(resolved.relPath, `File not found: ${resolved.relPath}`);
+        const st = await stat(resolved.absPath);
+        if (!st.isFile()) return failEdit(resolved.relPath, `Not a regular file: "${resolved.relPath}"`);
+        if (st.size > MAX_READ_FILE_BYTES) {
+          return failEdit(resolved.relPath, `File "${resolved.relPath}" (${Math.round(st.size / (1024 * 1024))} MiB) exceeds 16 MiB text edit limit.`);
+        }
         const prevBuf = await readFile(resolved.absPath);
+        if (isBinaryBuffer(prevBuf)) {
+          return failEdit(resolved.relPath, `File "${resolved.relPath}" appears to be binary (contains NUL bytes) and cannot be edited as UTF-8 text.`);
+        }
         const prevRaw = prevBuf.toString('utf8');
         const origEnding: 'LF' | 'CRLF' = prevRaw.includes('\r\n') ? 'CRLF' : 'LF';
         if (input.readToken !== undefined) {
@@ -591,7 +494,9 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
             if (eLine < sLine || eLine > lines.length || computeLineHash2(lines[eLine - 1]!) !== eHash) {
               return failEdit(resolved.relPath, `Hashline mismatch at ${input.endAnchor}.`, origEnding, buildHashWindow(lines, eLine));
             }
-            const cleaned = toLf(newTextVal).split('\n').map((s) => (ECHOED_PREFIX_RE.test(s) ? s.replace(ECHOED_PREFIX_RE, '') : s));
+            const cleaned = newTextVal === ''
+              ? []
+              : toLf(newTextVal).split('\n').map((s) => (ECHOED_PREFIX_RE.test(s) ? s.replace(ECHOED_PREFIX_RE, '') : s));
             nextLf = [...lines.slice(0, sLine - 1), ...cleaned, ...lines.slice(eLine)].join('\n');
           }
         } else if (Array.isArray(input.edits) && input.edits.length > 0) {
@@ -609,7 +514,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
         }
 
         const finalRaw = origEnding === 'CRLF' ? nextLf.replace(/\n/g, '\r\n') : nextLf;
-        await this.atomicWrite(resolved.absPath, finalRaw);
+        await this.atomicWrite(resolved.absPath, finalRaw, input.signal);
         const nextReadToken = computeContentReadToken(finalRaw);
         this.latestReadTokens.set(resolved.relPath, nextReadToken);
         const diagnostics = checkPostEditSyntaxAndLines(resolved.relPath, nextLf);
@@ -668,7 +573,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
             if (readToken !== undefined && readToken !== computeContentReadToken(rawBuf)) {
               return { ok: false, path: resolved.relPath, existedBefore: true, beforeContent: '', error: `Stale readToken for "${resolved.relPath}": re-read before deleting.` };
             }
-            if (rawBuf.subarray(0, Math.min(8192, rawBuf.length)).includes(0)) {
+            if (isBinaryBuffer(rawBuf)) {
               checkpointSkipped = true;
               checkpointSkippedReason = 'binary_file_checkpoint_skipped';
             } else {
@@ -715,6 +620,9 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
       }
     }
     const timeoutMs = Math.max(50, Math.min(Math.floor(params.timeoutMs ?? 30_000), 600_000));
+    if (params.signal?.aborted) {
+      return { ok: false, command, exitCode: 130, stdout: '', stderr: '', truncated: false, durationMs: 0, timedOut: false, treeKilled: false, windowsHideApplied: true, error: 'Aborted' };
+    }
     const isWin = process.platform === 'win32';
     const winScript =
       `$__u8 = [System.Text.UTF8Encoding]::new($false); [Console]::InputEncoding = $__u8; [Console]::OutputEncoding = $__u8; $OutputEncoding = $__u8; $global:LASTEXITCODE = 0\n${command}\n$__ec = if ($global:LASTEXITCODE -ne 0) { [int]$global:LASTEXITCODE } elseif ($?) { 0 } else { 1 }\nexit $__ec`;
@@ -746,6 +654,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
         settled = true;
         clearTimeout(timer);
         params.signal?.removeEventListener('abort', onAbort);
+        this.invalidateFilePathsCache();
         const stdoutBuf = stdoutRing.toUtf8();
         const stderrBuf = stderrRing.toUtf8();
         const half = Math.floor(MAX_SLICE_BYTES / 2);
@@ -764,20 +673,23 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
         if (settled || treeKilled) return;
         if (isTimeout) timedOut = true;
         treeKilled = true;
-        void killChildProcessTree(child.pid).finally(() => {
+        void killProcessTreeSafe(child.pid ?? null, child).then(() => {
           child.stdout?.destroy();
           child.stderr?.destroy();
           finish(isTimeout ? 124 : 130, isTimeout ? `Shell command timed out after ${timeoutMs}ms` : 'Aborted');
+        }, (err: Error) => {
+          treeKilled = false;
+          finish(1, err.message);
         });
       };
 
       const onAbort = () => terminateTree(false);
-      if (params.signal?.aborted) { terminateTree(false); return; }
-      params.signal?.addEventListener('abort', onAbort, { once: true });
       const timer = setTimeout(() => terminateTree(true), timeoutMs);
       timer.unref();
       child.once('error', (e) => finish(1, e.message));
       child.once('close', (code) => { if (!treeKilled) finish(code ?? 1); });
+      if (params.signal?.aborted) { terminateTree(false); return; }
+      params.signal?.addEventListener('abort', onAbort, { once: true });
     });
   }
 }

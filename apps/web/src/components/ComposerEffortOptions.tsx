@@ -3,7 +3,8 @@ import { createPortal } from 'react-dom';
 import { Infinity as InfinityIcon } from 'lucide-react';
 import { MESSAGES } from '../i18n/messages';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
-import { useComposerPopoverStyle } from './ComposerModelPopover';
+import { useComposerPopoverFocus, useComposerPopoverStyle } from './ComposerModelPopover';
+import { HoverTooltip, useHoverTooltip } from './HoverTooltip';
 import { IconArrowLeft, IconChevronRight } from './Icons';
 import { registerOverlayBackHandler } from './Primitives';
 
@@ -39,12 +40,36 @@ export function ComposerModelControl<Level extends string>({
   const text = MESSAGES[isEn ? 'en' : 'zh'];
   const { name, label } = composerEffortCopy(value, isEn);
   const title = `${text.selectModel} · ${name}`;
+  const selection = supported?.length ? `${modelLabel} · ${label}` : modelLabel;
   const style = useComposerPopoverStyle({
     open: open || visible, anchorRef: isMobile ? composerCardRef : anchorRef, composerCardRef,
     isMobile, desiredDesktopWidth: 292, align: isMobile ? 'center' : 'start',
   });
   const showModels = models || !supported?.length;
   const back = () => setModels(false);
+  const prevModelsRef = useRef(false);
+  const onToggleRef = useRef(onToggle);
+  onToggleRef.current = onToggle;
+
+  useEffect(() => {
+    const wasModels = prevModelsRef.current;
+    prevModelsRef.current = models;
+    if (open && wasModels && !models && !supported?.length) {
+      onToggleRef.current();
+    }
+  }, [open, models, supported?.length]);
+
+  useComposerPopoverFocus({
+    open,
+    ready: Boolean(style),
+    containerRef: panel,
+    triggerRef: anchorRef,
+    focusKey: showModels ? 'models' : 'effort',
+    onEscape: () => {
+      if (models && supported?.length) back();
+      else onToggleRef.current();
+    },
+  });
 
   useEffect(() => {
     const shortcut = (event: KeyboardEvent) => {
@@ -98,8 +123,8 @@ export function ComposerModelControl<Level extends string>({
   return (
     <div className="composer-tier-wrap is-model-wrap" data-composer-popover="model-trigger">
       <button ref={anchorRef} type="button" className="composer-tool-btn is-model" aria-expanded={open}
-        aria-haspopup="dialog" aria-label={title} aria-description={`${modelLabel} · ${label}`}
-        title={`${modelLabel} · ${label}  Ctrl+Shift+M`} aria-keyshortcuts="Control+Shift+M" onClick={onToggle}>
+        aria-haspopup="dialog" aria-label={`${title} · ${selection}`}
+        title="Ctrl+Shift+M" aria-keyshortcuts="Control+Shift+M" onClick={onToggle}>
         <span className="composer-model-label">{modelLabel}</span>
         {!!supported?.length && <span key={value} className="composer-effort-label" data-level={value}>{label}</span>}
       </button>
@@ -167,6 +192,7 @@ export function ComposerEffortOptions<Level extends string>({
   const style = { '--effort-progress': `${continuous ? 100 : last ? position / last * 100 : 0}%` } as CSSProperties;
   const { name, label, hint } = composerEffortCopy(levels[Math.round(position)]!, isEn);
   const [persistentLabel, persistentHint] = text.effortLevels.persistent;
+  const persistentTip = useHoverTooltip({ disabled: !persistent });
   const switchModel = `${text.switchModel} · ${modelLabel}`;
   const commit = (level: Level | '') => {
     setDrag(null);
@@ -177,7 +203,9 @@ export function ComposerEffortOptions<Level extends string>({
 
   return (
     <div className="ah-effort-picker" style={style} data-level={current} data-persistent={Boolean(persistent)}>
-      <button type="button" className="ah-effort-model" onClick={onOpenModel} title={switchModel} aria-label={switchModel}>
+      <button type="button" className="ah-effort-model" onClick={onOpenModel}
+        aria-label={`${switchModel} · ${continuous ? persistentLabel : label}`}
+        aria-description={continuous ? persistentHint : undefined}>
         <strong className="ah-effort-level" key={current}>{continuous ? persistentLabel : label}</strong>
         <span><span>{continuous ? persistentHint : modelLabel}</span>{!continuous && <IconChevronRight size={13} />}</span>
       </button>
@@ -208,14 +236,21 @@ export function ComposerEffortOptions<Level extends string>({
             onPointerCancel={() => setDrag(null)}
           />}
           {persistent && (
-            <button type="button" className="ah-effort-infinity" autoFocus={continuous || !last}
-              aria-label={persistentLabel} aria-description={persistentHint} aria-pressed={continuous}
-              onClick={() => {
-                if (!continuous) previous.current = levels[selected]!;
-                commit(continuous ? previous.current : persistent);
-              }}>
-              <InfinityIcon size={19} aria-hidden="true" />
-            </button>
+            <>
+              <button type="button" className="ah-effort-infinity" autoFocus={continuous || !last}
+                aria-label={persistentLabel} aria-description={persistentHint} aria-pressed={continuous}
+                {...persistentTip.triggerProps}
+                onClick={() => {
+                  persistentTip.closeImmediately();
+                  if (!continuous) previous.current = levels[selected]!;
+                  commit(continuous ? previous.current : persistent);
+                }}>
+                <InfinityIcon size={19} aria-hidden="true" />
+              </button>
+              <HoverTooltip open={persistentTip.open} tooltipProps={persistentTip.tooltipProps} className="ah-effort-infinity-tip">
+                {persistentLabel}
+              </HoverTooltip>
+            </>
           )}
         </div>
       ) : <div className="ah-effort-fixed">{supported ? text.effortFixed : text.effortMissing}</div>}

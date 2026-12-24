@@ -20,8 +20,157 @@ import {
   stopDesktopOsmatRunner,
   takeoverDesktopLegacyRunner,
   type DesktopOsmatRunnerStatus,
+  type DesktopRunnerActionOutcome,
 } from '../utils/tauriHostBridge';
 import { IconAlertFence, IconCheck, IconMonitor, IconPlay, IconRefresh, IconStop } from './Icons';
+
+export function normalizeGatewayUrl(raw: string | null | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const protocol = parsed.protocol.toLowerCase();
+    const host = parsed.host.toLowerCase();
+    const path = parsed.pathname.replace(/\/+$/, '');
+    return `${protocol}//${host}${path}${parsed.search}`.replace(/\/+$/, '');
+  } catch {
+    return trimmed.toLowerCase().replace(/\/+$/, '');
+  }
+}
+
+export function isGatewayMismatch(
+  boundGateway: string | null | undefined,
+  configuredBaseUrl: string | null | undefined,
+): boolean {
+  const bound = normalizeGatewayUrl(boundGateway);
+  const configured = normalizeGatewayUrl(configuredBaseUrl);
+  return Boolean(bound && configured && bound !== configured);
+}
+
+export function resolveRunnerStateBadge(status: DesktopOsmatRunnerStatus | null): { cls: string; label: string } {
+  if (status?.state === 'managed_running') {
+    if (status.remoteConnected === false) {
+      return { cls: 'pill-warn', label: '本地运行 · 远程离线' };
+    }
+    return { cls: 'pill-ok', label: '内置运行中' };
+  }
+  if (status?.state === 'external_running') {
+    if (status.remoteConnected === false) {
+      return { cls: 'pill-warn', label: '外部运行 · 远程离线' };
+    }
+    return { cls: 'pill-warn', label: '检测到外部独立 Runner' };
+  }
+  if (status?.state === 'stopped') {
+    return { cls: 'pill-muted', label: '已内置 · 待启动' };
+  }
+  return { cls: 'pill-danger', label: '未检测到 osmat-runner' };
+}
+
+export interface RunnerBindActionState {
+  forceRebind: boolean;
+  idleLabel: string;
+  busyLabel: string;
+}
+
+export function resolveRunnerBindAction(
+  status: DesktopOsmatRunnerStatus | null,
+  hasAgentHubAuth: boolean | undefined,
+  configuredBaseUrl: string | null | undefined,
+): RunnerBindActionState | null {
+  if (!hasAgentHubAuth || !status) return null;
+  if (!status.boundGateway) {
+    return { forceRebind: false, idleLabel: '复用平台账号一键绑定', busyLabel: '绑定中…' };
+  }
+  if (isGatewayMismatch(status.boundGateway, configuredBaseUrl) || status.remoteConnected === false) {
+    return { forceRebind: true, idleLabel: '重新绑定当前网关', busyLabel: '重新绑定中…' };
+  }
+  return null;
+}
+
+export async function requestAutoBindRunner(
+  forceRebind: boolean,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{
+  ok: boolean;
+  statusCode: number;
+  status?: DesktopOsmatRunnerStatus;
+  message?: string;
+  error?: string;
+}> {
+  const url = resolveHubApiUrl('/v1/desktop/osmat-runner/auto-bind');
+  const res = await fetchImpl(
+    url,
+    withAndroidLoopbackAuth(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(forceRebind ? { forceRebind: true } : {}),
+    }),
+  );
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    status?: DesktopOsmatRunnerStatus;
+    message?: string;
+    error?: string;
+  };
+  return {
+    ok: res.ok && data.ok !== false,
+    statusCode: res.status,
+    status: data.status,
+    message: data.message,
+    error: data.error,
+  };
+}
+
+export interface AutoBindRunnerDeps {
+  inTauri: boolean;
+  currentStatus: DesktopOsmatRunnerStatus | null;
+  workspacePath?: string;
+  forceRebind: boolean;
+  startDesktopRunner: (workspacePath?: string) => Promise<DesktopRunnerActionOutcome | null>;
+  requestAutoBind: (forceRebind: boolean) => Promise<Awaited<ReturnType<typeof requestAutoBindRunner>>>;
+  setStatus: (status: DesktopOsmatRunnerStatus) => void;
+  loadStatus: () => Promise<void>;
+  pushToast: (message: string) => void;
+}
+
+export async function executeAutoBindRunner(deps: AutoBindRunnerDeps): Promise<void> {
+  const {
+    inTauri,
+    currentStatus,
+    workspacePath,
+    forceRebind,
+    startDesktopRunner,
+    requestAutoBind,
+    setStatus,
+    loadStatus,
+    pushToast,
+  } = deps;
+  if (inTauri && !currentStatus?.running) {
+    const started = await startDesktopRunner(workspacePath);
+    if (started?.status) setStatus(started.status);
+    if (!started || !started.ok || !started.status.running) {
+      pushToast(started?.message || started?.error || '启动 osmat-runner 失败');
+      return;
+    }
+  }
+  const data = await requestAutoBind(forceRebind);
+  if (inTauri) {
+    await loadStatus();
+  } else if (data.status) {
+    setStatus(data.status);
+  } else {
+    await loadStatus();
+  }
+  pushToast(
+    data.message ??
+      data.error ??
+      (data.ok
+        ? forceRebind
+          ? '已重新绑定本机 osmat-runner 至当前平台网关'
+          : '已复用平台账号绑定本机 osmat-runner'
+        : `绑定失败 (HTTP ${data.statusCode})`),
+  );
+}
 
 export function AgentHubRunnerSidecarCard({
   store,
@@ -79,9 +228,12 @@ export function AgentHubRunnerSidecarCard({
     }
   }, [inTauri, isAndroidStandalone]);
 
+  const agentHubAuthFingerprint = store.settings.agentHubAuthFingerprint ?? '';
+  const agentHubBaseUrl = store.settings.agentHubBaseUrl ?? '';
+
   useEffect(() => {
     void loadStatus();
-  }, [loadStatus]);
+  }, [loadStatus, agentHubAuthFingerprint, agentHubBaseUrl]);
 
   const triggerAction = async (action: 'start' | 'stop') => {
     setActionBusy(true);
@@ -126,27 +278,20 @@ export function AgentHubRunnerSidecarCard({
     }
   };
 
-  const handleAutoBindRunner = async () => {
+  const handleAutoBindRunner = async (forceRebind = false) => {
     setActionBusy(true);
     try {
-      const url = resolveHubApiUrl('/v1/desktop/osmat-runner/auto-bind');
-      const res = await fetch(
-        url,
-        withAndroidLoopbackAuth(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({}),
-        }),
-      );
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        status?: DesktopOsmatRunnerStatus;
-        message?: string;
-        error?: string;
-      };
-      if (data.status) setStatus(data.status);
-      else await loadStatus();
-      store.pushToast(data.message ?? data.error ?? (res.ok ? '已复用平台账号绑定本机 osmat-runner' : `绑定失败 (HTTP ${res.status})`));
+      await executeAutoBindRunner({
+        inTauri,
+        currentStatus: status,
+        workspacePath: store.selectedWorkspacePath || undefined,
+        forceRebind,
+        startDesktopRunner: startDesktopOsmatRunner,
+        requestAutoBind: requestAutoBindRunner,
+        setStatus,
+        loadStatus,
+        pushToast: store.pushToast,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       store.pushToast(`复用平台账号绑定失败：${msg || '无法连接本机服务'}`);
@@ -183,13 +328,16 @@ export function AgentHubRunnerSidecarCard({
   };
 
   const handleToggleAutoStart = async (next: boolean) => {
-    if (!inTauri) return;
+    if (!inTauri || actionBusy) return;
     setActionBusy(true);
     try {
-      const updated = await setDesktopRunnerAutoStart(next);
-      if (updated) {
-        setStatus(updated);
-        store.pushToast(next ? '已开启：随 Osmat 启动自动拉起 osmat-runner' : '已关闭自动拉起，可随时手动启动');
+      const res = await setDesktopRunnerAutoStart(next);
+      if (res.ok && res.status) {
+        setStatus(res.status);
+        const applied = res.status.autoStartWithOsmat !== false;
+        store.pushToast(applied ? '已开启：随 Osmat 启动自动拉起 osmat-runner' : '已关闭自动拉起，可随时手动启动');
+      } else {
+        store.pushToast(`更新自动启动配置失败：${res.error || '桌面端调用异常'}`);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -200,16 +348,20 @@ export function AgentHubRunnerSidecarCard({
   };
 
   const handleToggleLoginAutostart = async (next: boolean) => {
-    if (!inTauri) return;
+    if (!inTauri || actionBusy) return;
     setActionBusy(true);
     try {
-      const applied = await setDesktopLaunchAtLogin(next);
-      setStatus((prev) => (prev ? { ...prev, launchAtLogin: applied } : prev));
-      store.pushToast(
-        applied
-          ? '已开启开机静默进入托盘（自动保持工作站在线，< 20 MB 内存）'
-          : '已取消开机自启',
-      );
+      const res = await setDesktopLaunchAtLogin(next);
+      if (res.ok) {
+        setStatus((prev) => (prev ? { ...prev, launchAtLogin: res.enabled } : prev));
+        store.pushToast(
+          res.enabled
+            ? '已开启开机静默进入托盘（自动保持工作站在线，< 20 MB 内存）'
+            : '已取消开机自启',
+        );
+      } else {
+        store.pushToast(`更新开机自启设置失败：${res.error || '桌面端调用异常'}`);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       store.pushToast(`更新开机自启设置失败：${msg || '桌面端调用异常'}`);
@@ -246,14 +398,14 @@ export function AgentHubRunnerSidecarCard({
     );
   }
 
-  const stateBadge =
-    status?.state === 'managed_running'
-      ? { cls: 'pill-ok', label: '内置运行中' }
-      : status?.state === 'external_running'
-        ? { cls: 'pill-warn', label: '检测到外部独立 Runner' }
-        : status?.state === 'stopped'
-          ? { cls: 'pill-muted', label: '已内置 · 待启动' }
-          : { cls: 'pill-danger', label: '未检测到 osmat-runner' };
+  const stateBadge = resolveRunnerStateBadge(status);
+  const gatewayMismatch = isGatewayMismatch(status?.boundGateway, store.settings.agentHubBaseUrl);
+  const configuredGateway = normalizeGatewayUrl(store.settings.agentHubBaseUrl);
+  const bindAction = resolveRunnerBindAction(
+    status,
+    store.settings.hasAgentHubAuth,
+    store.settings.agentHubBaseUrl,
+  );
 
   const configSourceText =
     status?.configSource === 'osmat-home'
@@ -270,7 +422,11 @@ export function AgentHubRunnerSidecarCard({
             <strong style={{ fontSize: 13.5 }}>本机内置执行器 (osmat-runner)</strong>
             {status ? (
               <span className={`pill ${stateBadge.cls}`}>
-                {status.running ? <IconCheck size={11} /> : null}
+                {status.running && stateBadge.cls === 'pill-ok' ? (
+                  <IconCheck size={11} />
+                ) : stateBadge.cls === 'pill-warn' ? (
+                  <IconAlertFence size={11} />
+                ) : null}
                 <span>{stateBadge.label}</span>
               </span>
             ) : null}
@@ -282,7 +438,7 @@ export function AgentHubRunnerSidecarCard({
         </div>
 
         {errorMsg ? (
-          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, color: 'var(--danger-ink)', fontSize: 12.5, minWidth: 0 }}>
+          <div role="alert" style={{ display: 'flex', alignItems: 'flex-start', gap: 6, color: 'var(--danger-ink)', fontSize: 12.5, minWidth: 0 }}>
             <IconAlertFence size={13} style={{ flexShrink: 0, marginTop: 2 }} />
             <span style={{ minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{errorMsg}</span>
           </div>
@@ -298,6 +454,14 @@ export function AgentHubRunnerSidecarCard({
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
                 <span className="muted-text" style={{ flexShrink: 0 }}>绑定网关</span>
                 <span className="mono" style={{ minWidth: 0, overflowWrap: 'anywhere', textAlign: 'right' }}>{status.boundGateway}</span>
+              </div>
+            ) : null}
+            {gatewayMismatch ? (
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, color: 'var(--warn-ink)', fontSize: 12, minWidth: 0 }}>
+                <IconAlertFence size={13} style={{ flexShrink: 0, marginTop: 2 }} />
+                <span style={{ minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                  当前平台网关（{configuredGateway}）与已绑定网关不一致，请点击下方按钮重新绑定。
+                </span>
               </div>
             ) : null}
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
@@ -378,14 +542,14 @@ export function AgentHubRunnerSidecarCard({
               <span>{actionBusy ? '停止中…' : '停止托管 Runner'}</span>
             </button>
           ) : null}
-          {store.settings.hasAgentHubAuth && status && !status.boundGateway ? (
+          {bindAction && status ? (
             <button
               type="button"
               className="btn btn-compact btn-primary"
-              disabled={actionBusy || !status.binaryFound}
-              onClick={() => void handleAutoBindRunner()}
+              disabled={actionBusy || (!status.running && !status.binaryFound)}
+              onClick={() => void handleAutoBindRunner(bindAction.forceRebind)}
             >
-              <span>{actionBusy ? '绑定中…' : '复用平台账号一键绑定'}</span>
+              <span>{actionBusy ? bindAction.busyLabel : bindAction.idleLabel}</span>
             </button>
           ) : null}
           {status?.legacyMigrationAvailable ? (

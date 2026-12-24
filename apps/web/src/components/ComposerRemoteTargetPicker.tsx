@@ -6,7 +6,7 @@
  *   and syncs Agent choices immediately into the composer bar with unmistakable feedback.
  * Author: Tanner
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
 import {
@@ -19,7 +19,7 @@ import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
-import { useComposerPopoverStyle } from './ComposerModelPopover';
+import { useComposerPopoverFocus, useComposerPopoverStyle } from './ComposerModelPopover';
 import {
   IconCheck,
   IconClose,
@@ -37,7 +37,7 @@ export interface RemoteLaunchTarget {
   workspacePath: string;
   /** Human-readable normalized path (`D:/Workspace/Project/Example-App`). */
   displayPath?: string;
-  /** Clean folder basename (`Example-App`). */
+  /** Clean folder basename (`Agent-Nexus`). */
   label: string;
   /** Explicit wire agent ID (e.g. `claude_code`, `codex`, `antigravity`, `osmat`). Never `auto`. */
   agentType: string;
@@ -101,10 +101,18 @@ export function ComposerRemoteTargetPicker({
     () => currentTarget?.agentType || resolveEffectiveRemoteAgent(undefined, activeRunner, { excludeOsmat }),
   );
 
-  const effectiveAgent = useMemo(
-    () => pickedAgent || resolveEffectiveRemoteAgent(undefined, activeRunner, { excludeOsmat }),
-    [activeRunner, excludeOsmat, pickedAgent],
-  );
+  const effectiveAgent = useMemo(() => {
+    if (pickedAgent && agentChoices.some((choice) => choice.id === pickedAgent && choice.launchable)) {
+      return pickedAgent;
+    }
+    return resolveEffectiveRemoteAgent(undefined, activeRunner, { excludeOsmat });
+  }, [activeRunner, agentChoices, excludeOsmat, pickedAgent]);
+
+  useEffect(() => {
+    if (pickedAgent !== effectiveAgent) {
+      setPickedAgent(effectiveAgent);
+    }
+  }, [effectiveAgent, pickedAgent]);
 
   const effectiveAgentChoice = useMemo(
     () => agentChoices.find((choice) => choice.id === effectiveAgent && choice.launchable),
@@ -152,6 +160,7 @@ export function ComposerRemoteTargetPicker({
   }
 
   if (!activeRunner) {
+    const isPlatformGateway = store.connectionMode === 'platform-gateway';
     return (
       <div className="composer-remote-empty">
         <span className="composer-remote-empty-icon" aria-hidden="true">
@@ -163,6 +172,21 @@ export function ComposerRemoteTargetPicker({
             ? 'Start Osmat on your PC to bring osmat-runner online; this list updates automatically.'
             : '在电脑端启动 Osmat（自动随启 osmat-runner）后将自动出现在此列表。'}
         </p>
+        <button
+          type="button"
+          className="btn btn-compact btn-primary"
+          onClick={() => {
+            onClose();
+            onOpenGatewaySettings();
+          }}
+        >
+          <IconSliders size={13} />
+          <span>
+            {isPlatformGateway
+              ? (isEn ? 'Pair a Computer' : '前往绑定电脑设备')
+              : (isEn ? 'Open Workstation Settings' : '前往工作站设置')}
+          </span>
+        </button>
         <span className="remote-session-shimmer-label">
           {isEn ? 'Auto-syncing workstations…' : '正在后台自动同步工作站…'}
         </span>
@@ -394,6 +418,8 @@ export function ComposerRemoteAgentPopover({
   anchorRef,
   onSelectRemote,
   onSelectLocal,
+  onOpenWorkstationSettings,
+  onClose,
 }: {
   runners: readonly RemoteRunnerInfo[];
   localAgents: OsmatProductStore['agents'];
@@ -406,14 +432,36 @@ export function ComposerRemoteAgentPopover({
   anchorRef: RefObject<HTMLElement | null>;
   onSelectRemote: (runner: RemoteRunnerInfo, choice: RemoteAgentChoice) => void;
   onSelectLocal: (id: string) => void;
+  onOpenWorkstationSettings?: () => void;
+  onClose?: () => void;
 }) {
+  const autoId = useId();
+  const listboxId = `osmat-remote-agent-lb-${autoId}`;
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const boxStyle = useComposerPopoverStyle({ anchorRef, isMobile, desiredDesktopWidth: 298 });
+  useComposerPopoverFocus({
+    open: true,
+    ready: Boolean(boxStyle),
+    containerRef: popoverRef,
+    triggerRef: anchorRef,
+    onEscape: onClose,
+  });
   const devices = [...runners].sort((left, right) =>
     Number(Boolean(right.localDirect)) - Number(Boolean(left.localDirect)) || Number(right.online) - Number(left.online));
+  const runnerGroups = devices.flatMap((runner) => {
+    const choices = resolveRunnerRemoteAgents(runner, { excludeOsmat: desktop && runner.localDirect, includeUnavailable: true });
+    if (!choices.length && runner.localDirect) return [];
+    return [{ runner, choices, offline: !runner.online ? (isEn ? 'Device offline' : '设备离线') : undefined }];
+  });
+  const populatedRunners = runnerGroups.filter((group) => group.choices.length > 0);
+  const emptyRunners = runnerGroups.filter((group) => group.choices.length === 0);
+  const hasLocalOptions = !hideLocalAgents && localAgents.length > 0;
+  const hasAnyOptions = hasLocalOptions || populatedRunners.length > 0;
+
   const option = (id: string, label: string, reason: string | undefined, select: () => void, runnerId?: string) => {
     const selected = runnerId === currentRunnerId && currentAgentId === id;
     return (
-      <button key={id} type="button" role="option" aria-selected={selected} disabled={!!reason}
+      <button key={id} id={`${listboxId}-opt-${runnerId ?? 'local'}-${id}`} type="button" role="option" aria-selected={selected} disabled={!!reason}
         className="composer-tier-option" onClick={select}>
         <span className="composer-tier-option-main is-model-row">
           <AgentHubBrandIcon agent={id} size={16} />
@@ -426,37 +474,66 @@ export function ComposerRemoteAgentPopover({
 
   const panel = (
     <div
+      ref={popoverRef}
+      tabIndex={-1}
       data-composer-popover="remote-agent"
       className={`composer-model-popover composer-remote-agent-popover${typeof document !== 'undefined' ? ' is-portaled' : ''}`}
       style={boxStyle ?? (typeof document !== 'undefined' ? { position: 'fixed', left: 12, right: 12, bottom: 92, visibility: 'hidden' } : undefined)}
-      role="listbox"
+      role="dialog"
       aria-label={isEn ? 'Choose agent' : '选择 Agent'}
     >
-      <div className="composer-tier-list">
-        {!hideLocalAgents ? (
-          <>
-            <div className="composer-tier-section-label">{isEn ? 'This device' : '本机'}</div>
-            {localAgents.map(agent => option(agent.id, agent.label,
-              agent.available ? undefined : (isEn ? 'Unavailable' : '暂不可用'), () => onSelectLocal(agent.id)))}
-          </>
-        ) : null}
-        {devices.length === 0 && hideLocalAgents ? (
-          <div className="composer-ctx-empty">{isEn ? 'No workstations bound yet' : '尚未绑定在线工作站'}</div>
-        ) : null}
-        {devices.map(runner => {
-          const choices = resolveRunnerRemoteAgents(runner, { excludeOsmat: desktop && runner.localDirect, includeUnavailable: true });
-          if (!choices.length && runner.localDirect) return null;
-          const offline = !runner.online ? (isEn ? 'Device offline' : '设备离线') : undefined;
-          return (
-            <div key={runner.id} role="group" aria-label={runner.deviceName}>
-              {!runner.localDirect ? <div className="composer-tier-section-label">{runner.deviceName || runner.id}</div> : null}
-              {choices.map(choice => option(choice.id, choice.label, offline ?? unavailableReason(choice, isEn),
-                () => onSelectRemote(runner, choice), runner.id))}
-              {!choices.length ? <div className="composer-ctx-empty">{offline ?? (isEn ? 'No agents reported' : '尚未获取到 Agent 列表')}</div> : null}
+      {hasAnyOptions ? (
+        <div className="composer-tier-list" role="listbox" aria-label={isEn ? 'Choose agent' : '选择 Agent'}>
+          {hasLocalOptions ? (
+            <div role="group" aria-labelledby={`${listboxId}-grp-local`}>
+              <div id={`${listboxId}-grp-local`} className="composer-tier-section-label" role="presentation">{isEn ? 'This device' : '本机'}</div>
+              {localAgents.map(agent => option(agent.id, agent.label,
+                agent.available ? undefined : (isEn ? 'Unavailable' : '暂不可用'), () => onSelectLocal(agent.id)))}
             </div>
-          );
-        })}
-      </div>
+          ) : null}
+          {populatedRunners.map(({ runner, choices, offline }) => {
+            const labelId = `${listboxId}-grp-${runner.id}`;
+            return (
+              <div
+                key={runner.id}
+                role="group"
+                aria-labelledby={!runner.localDirect ? labelId : undefined}
+                aria-label={runner.localDirect ? (runner.deviceName || runner.id) : undefined}
+              >
+                {!runner.localDirect ? <div id={labelId} className="composer-tier-section-label" role="presentation">{runner.deviceName || runner.id}</div> : null}
+                {choices.map(choice => option(choice.id, choice.label, offline ?? unavailableReason(choice, isEn),
+                  () => onSelectRemote(runner, choice), runner.id))}
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+      {emptyRunners.map(({ runner, offline }) => (
+        <div key={`empty-${runner.id}`} className="composer-tier-list">
+          {!runner.localDirect ? <div className="composer-tier-section-label">{runner.deviceName || runner.id}</div> : null}
+          <div className="composer-ctx-empty">{offline ?? (isEn ? 'No agents reported' : '尚未获取到 Agent 列表')}</div>
+        </div>
+      ))}
+      {devices.length === 0 && hideLocalAgents ? (
+        <div className="composer-remote-empty">
+          <strong>{isEn ? 'No workstations bound yet' : '尚未绑定在线工作站'}</strong>
+          <p>
+            {isEn
+              ? 'Pair a computer in Settings to choose an online workstation and agent.'
+              : '在设置中绑定电脑设备后，即可选择在线工作站与 Agent。'}
+          </p>
+          {onOpenWorkstationSettings ? (
+            <button
+              type="button"
+              className="btn btn-compact btn-primary"
+              onClick={onOpenWorkstationSettings}
+            >
+              <IconSliders size={13} />
+              <span>{isEn ? 'Pair a Computer' : '前往绑定电脑设备'}</span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 

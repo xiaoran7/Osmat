@@ -7,6 +7,7 @@ import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
 import { openOsmatHomeFolder } from '../state/productConfigActions';
 import type { OsmatUiPreferences, RunningSendMode } from '../state/uiPreferences';
+import { useDraftEndpointCapability } from '../state/useSharedDraft';
 import type { OsmatProductStore } from '../types/product';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
 import {
@@ -40,15 +41,18 @@ export function SettingsChatPanel({
   updateUiPrefs,
   settingsOpen = true,
   isMobile = false,
+  draftEndpoint,
 }: {
   store: OsmatProductStore;
   prefs: OsmatUiPreferences;
   updateUiPrefs: (fn: (prev: OsmatUiPreferences) => OsmatUiPreferences) => void;
   settingsOpen?: boolean;
   isMobile?: boolean;
+  draftEndpoint?: string;
 }) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
+  const draftCapability = useDraftEndpointCapability(draftEndpoint);
   const isPlatformGateway = store.connectionMode === 'platform-gateway';
   const showMobileOnly = isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
   const [subView, setSubView] = useState<ChatSubView>('main');
@@ -185,6 +189,7 @@ export function SettingsChatPanel({
             <textarea
               className="settings-input"
               rows={3}
+              aria-label={isEn ? 'Global System Instruction' : '全局系统指令'}
               value={instructionDraft}
               onChange={(e) => setInstructionDraft(e.target.value)}
               placeholder={isEn ? 'e.g. Answer concisely in Chinese, verify edits with tests...' : '例如：默认用中文简洁回答，修改代码后自动运行测试验证…'}
@@ -338,6 +343,15 @@ export function SettingsChatPanel({
           checked={prefs.chat.syncDrafts === true}
           onChange={on => updateUiPrefs(p => ({ ...p, chat: { ...p.chat, syncDrafts: on } }))}
         />
+        {draftCapability === 'unsupported' ? (
+          <div className="ht-row ht-row-wrap" role="status" data-draft-capability="unsupported" style={{ paddingTop: 0 }}>
+            <span className="ht-row-detail" style={{ color: 'var(--remote-ink)' }}>
+              {isEn
+                ? 'Active gateway does not support shared drafts · Drafts stay on this device'
+                : '当前网关不支持草稿同步，草稿仅保存在本机'}
+            </span>
+          </div>
+        ) : null}
         <SettingsDivider />
         <SettingsFieldRow title={t.rowRunningSend} detail={t.rowRunningSendDetail}>
           <SegmentedControl<RunningSendMode>

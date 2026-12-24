@@ -9,51 +9,28 @@
  * Adheres to `ui-design` Rules 1, 10, 11 and `modern-web-guidance` accessible `tabs` pattern.
  * Author: Tanner
  */
-import { useId, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import type { MagpieQuotaCard, MagpieQuotaWindow } from '@osmat/protocol';
+import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import '../styles/magpie-plugin.css';
 import { formatCompactTokens, formatUsd } from '../lib/agenthubRemoteClient';
+import {
+  cardAccountIdentity,
+  cleanMagpieCardTitle,
+  formatMagpieHttpStatus,
+  formatMagpieMcpTestOutput,
+  formatMagpieOptionalCount,
+  formatMagpieOptionalTokens,
+  formatMagpieOptionalUsd,
+  formatMagpieProbedAt,
+  formatMagpieResetTime,
+  getMagpieQuotaTone,
+  getMagpieQuotaWidthPct,
+  partitionMagpieQuotaCards,
+  resolveMagpieQuotaRemainingPct,
+  selectMagpieDisplayWindows,
+} from '../lib/magpieStageHelpers';
 import type { MagpiePluginStore, MagpieUsageWindow } from '../state/useMagpiePluginStore';
 import { IconAlertFence, IconCheck, IconChevronRight, IconRefresh, IconSliders } from './Icons';
 import { BottomSheet, SegmentedControl } from './Primitives';
-
-function formatQuotaResetTime(iso?: string): string {
-  if (!iso) return '';
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return iso;
-  try {
-    return new Intl.DateTimeFormat('zh-CN', {
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).format(dt);
-  } catch {
-    return iso;
-  }
-}
-
-function isCardUnreadPlaceholder(card: MagpieQuotaCard): boolean {
-  return Boolean(card.notReadYet || (card.error && /not read yet/i.test(card.error)));
-}
-
-function cleanCardTitle(card: MagpieQuotaCard): string {
-  return card.label.replace(/\s*·\s*Remote magpie$/i, '').trim() || card.provider;
-}
-
-function cardAccountIdentity(card: MagpieQuotaCard): string {
-  return (card.alias || card.account || '').trim();
-}
-
-function quotaTone(remain: number): 'low' | 'mid' | 'ok' {
-  return remain <= 15 ? 'low' : remain <= 40 ? 'mid' : 'ok';
-}
-
-function selectDisplayWindows(card: MagpieQuotaCard): MagpieQuotaWindow[] {
-  if (card.windows.length === 0) return [];
-  const primary = card.windows.filter((w) => !w.aside);
-  return (primary.length > 0 ? primary : card.windows).slice(0, 3);
-}
 
 type MagpieTabId = 'quotas' | 'usage' | 'trace' | 'mcp';
 
@@ -79,8 +56,32 @@ export function MagpieTelemetrySheet({
   const [activeTab, setActiveTab] = useState<MagpieTabId>('quotas');
   const [mcpTestOutput, setMcpTestOutput] = useState<string>('');
   const [testingServer, setTestingServer] = useState<string | null>(null);
+  const mcpProbeAbortRef = useRef<AbortController | null>(null);
+  const mcpProbeSeqRef = useRef<number>(0);
 
-  const { config, dashboard, loadingDashboard, refreshingQuotas, window: win } = magpiePlugin;
+  const { config, dashboard, loadingDashboard, refreshingQuotas, savingConfig, window: win } = magpiePlugin;
+  const refreshError = magpiePlugin.dashboardError || magpiePlugin.statuslineError || null;
+  const isConnected = Boolean(dashboard?.ok) && !refreshError;
+  const errorMessage = refreshError || dashboard?.error || null;
+
+  useEffect(() => {
+    mcpProbeSeqRef.current += 1;
+    mcpProbeAbortRef.current?.abort();
+    mcpProbeAbortRef.current = null;
+    setTestingServer(null);
+    setMcpTestOutput('');
+  }, [config.enabled, config.effectiveBaseUrl]);
+
+  useEffect(() => () => {
+    mcpProbeSeqRef.current += 1;
+    mcpProbeAbortRef.current?.abort();
+    mcpProbeAbortRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (!inline || !config.enabled) return;
+    void magpiePlugin.refreshDashboard(win);
+  }, [inline, config.enabled, config.effectiveBaseUrl, win, magpiePlugin.refreshDashboard]);
 
   const handleTabKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, idx: number) => {
     let nextIdx: number | null = null;
@@ -96,34 +97,29 @@ export function MagpieTelemetrySheet({
   };
 
   const handleQuickMcpPing = async (serverName: string) => {
+    if (!config.enabled || !config.effectiveBaseUrl) return;
+    const seq = ++mcpProbeSeqRef.current;
+    mcpProbeAbortRef.current?.abort();
+    const controller = new AbortController();
+    mcpProbeAbortRef.current = controller;
     setTestingServer(serverName);
     setMcpTestOutput('');
     try {
-      const res = await magpiePlugin.listMcpTools(serverName);
-      if (res.ok) {
-        const names = res.tools.map((t) => t.name).join(', ');
-        setMcpTestOutput(
-          res.tools.length > 0
-            ? `[${serverName}] 已发现 ${res.tools.length} 个工具：${names}`
-            : `[${serverName}] 已连通（tools/list 返回 0 个工具）`,
-        );
-      } else {
-        setMcpTestOutput(`[${serverName}] tools/list 失败：${res.error || '请检查网关鉴权'}`);
-      }
+      const res = await magpiePlugin.listMcpTools(serverName, { signal: controller.signal });
+      if (seq !== mcpProbeSeqRef.current || controller.signal.aborted) return;
+      setMcpTestOutput(formatMagpieMcpTestOutput(serverName, res));
     } finally {
-      setTestingServer(null);
+      if (seq === mcpProbeSeqRef.current) {
+        if (mcpProbeAbortRef.current === controller) mcpProbeAbortRef.current = null;
+        setTestingServer(null);
+      }
     }
   };
 
   const cards = dashboard?.quotas?.cards ?? [];
-  const unreadCards = cards.filter(isCardUnreadPlaceholder);
-  const activeQuotaCards = cards.filter(
-    (c) => !isCardUnreadPlaceholder(c) && (Boolean(c.balance) || c.windows.length > 0 || c.remainingPct !== undefined),
-  );
-  const issueCards = cards.filter(
-    (c) => !isCardUnreadPlaceholder(c) && !c.balance && c.windows.length === 0 && c.remainingPct === undefined,
-  );
+  const { unreadCards, activeQuotaCards, issueCards } = partitionMagpieQuotaCards(cards);
   const unreadProviders = Array.from(new Set(unreadCards.map((c) => c.provider)));
+  const degradedSet = new Set(dashboard?.degradedEndpoints ?? []);
   const usage = dashboard?.usage ?? null;
   const requests = dashboard?.recentRequests ?? [];
   const concurrency = dashboard?.concurrency ?? null;
@@ -131,22 +127,31 @@ export function MagpieTelemetrySheet({
   const traces = dashboard?.trace ?? [];
   const mcpServers = dashboard?.mcpServers ?? [];
   const limit = dashboard?.limit ?? null;
+  const usageHealthy = Boolean(dashboard && usage && usage.ok !== false && !degradedSet.has('usage'));
+  const concurrencyHealthy = Boolean(dashboard && concurrency && concurrency.ok !== false && !degradedSet.has('concurrency'));
+  const accountsHealthy = Boolean(dashboard && !degradedSet.has('accounts'));
+  const usageWindowMismatch = Boolean(usage?.window && usage.window !== win);
+  const usageMismatchSuffix = usageWindowMismatch ? ` (${usage!.window} · 旧快照)` : '';
 
   const telemetryBody = (
       <div className="mp-telemetry-shell">
         {/* Top Meta Bar */}
         <div className="mp-telemetry-top">
           <div className="mp-telemetry-host">
-            <span className={`remote-status-dot ${dashboard?.ok ? 'online' : ''}`} />
+            <span className={`remote-status-dot ${isConnected ? 'online' : ''}`} />
             <span className="mono">{config.effectiveBaseUrl || '未配置地址'}</span>
+            {refreshError ? (
+              <span className="pill pill-warn">{dashboard ? '数据过期' : '同步失败'}</span>
+            ) : null}
             {dashboard?.hello?.version ? <span className="pill pill-muted mono">v{dashboard.hello.version}</span> : null}
+            {dashboard?.probedAt ? <span className="muted-text tabular" style={{ fontSize: 11.5 }}>同步于 {formatMagpieProbedAt(dashboard.probedAt)}</span> : null}
           </div>
           <div className="mp-telemetry-top-actions">
             <button
               type="button"
               className="btn btn-compact btn-subtle"
               disabled={loadingDashboard}
-              onClick={() => void magpiePlugin.refreshDashboard()}
+              onClick={() => void magpiePlugin.refreshDashboard(win, { forceRefresh: true })}
             >
               <IconRefresh size={13} />
               <span>{loadingDashboard ? '同步中…' : '刷新'}</span>
@@ -165,13 +170,27 @@ export function MagpieTelemetrySheet({
           </div>
         </div>
 
-        {/* Held Key Notice */}
+        {/* Held Key / Error / Degraded Notices */}
         {dashboard?.heldKeyMode ? (
-          <div className="mp-held-banner">
+          <div className="mp-held-banner" role="status">
             <IconAlertFence size={15} />
             <span>
               当前 Caller Key 处于受限只读模式（gateway_key_held），已自动降级为展示个人预算与自有请求账本。
             </span>
+          </div>
+        ) : null}
+
+        {errorMessage ? (
+          <div className="mp-notice is-warn" role="alert">
+            <IconAlertFence size={14} />
+            <span>{errorMessage}</span>
+          </div>
+        ) : null}
+
+        {dashboard?.degradedEndpoints && dashboard.degradedEndpoints.length > 0 ? (
+          <div className="mp-notice is-warn" role="alert">
+            <IconAlertFence size={14} />
+            <span>部分只读接口降级：{dashboard.degradedEndpoints.join(', ')}</span>
           </div>
         ) : null}
 
@@ -187,6 +206,7 @@ export function MagpieTelemetrySheet({
                 role="tab"
                 tabIndex={selected ? 0 : -1}
                 aria-selected={selected}
+                aria-controls={`${baseId}-panel-${tab.id}`}
                 className="mp-tab-btn"
                 onClick={() => setActiveTab(tab.id)}
                 onKeyDown={(e) => handleTabKeyDown(e, idx)}
@@ -200,6 +220,7 @@ export function MagpieTelemetrySheet({
         {/* Locked-Height Panel Viewport (`ui-design` Rule 10: Zero Layout Shift in drawer; natural height inline) */}
         <div
           role="tabpanel"
+          id={`${baseId}-panel-${activeTab}`}
           aria-labelledby={`${baseId}-tab-${activeTab}`}
           className={`mp-tabpanel-locked${inline ? ' is-inline' : ''}`}
         >
@@ -235,10 +256,10 @@ export function MagpieTelemetrySheet({
                   {(limit.dailyBudgetUsd !== undefined || limit.monthlyBudgetUsd !== undefined || limit.rpmLimit !== undefined) ? (
                     <div className="mp-kpi-strip tabular">
                       {limit.dailyBudgetUsd !== undefined ? (
-                        <span>日耗：{formatUsd(limit.dailySpentUsd ?? 0)} / {formatUsd(limit.dailyBudgetUsd)}</span>
+                        <span>日耗：{formatMagpieOptionalUsd(limit.dailySpentUsd)} / {formatUsd(limit.dailyBudgetUsd)}</span>
                       ) : null}
                       {limit.monthlyBudgetUsd !== undefined ? (
-                        <span>月耗：{formatUsd(limit.monthlySpentUsd ?? 0)} / {formatUsd(limit.monthlyBudgetUsd)}</span>
+                        <span>月耗：{formatMagpieOptionalUsd(limit.monthlySpentUsd)} / {formatUsd(limit.monthlyBudgetUsd)}</span>
                       ) : null}
                       {limit.rpmLimit !== undefined ? <span>RPM：{limit.rpmLimit}</span> : null}
                     </div>
@@ -260,13 +281,16 @@ export function MagpieTelemetrySheet({
                     <div className="mp-quota-grid">
                       {activeQuotaCards.map((card) => {
                         const accountId = cardAccountIdentity(card);
-                        const wins = selectDisplayWindows(card);
-                        const fallbackRemain = card.remainingPct !== undefined ? Math.round(card.remainingPct) : null;
+                        const wins = selectMagpieDisplayWindows(card);
+                        const fallbackRemain = resolveMagpieQuotaRemainingPct(card.remainingPct, card.usedPct);
                         return (
                           <div key={card.id} className="mp-card">
                             <div className="mp-row-between">
-                              <strong className="mp-card-title">{cleanCardTitle(card)}</strong>
-                              <span className="pill pill-muted">{card.provider}</span>
+                              <strong className="mp-card-title">{cleanMagpieCardTitle(card)}</strong>
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                {card.stale ? <span className="pill pill-warn">数据过期</span> : null}
+                                <span className="pill pill-muted">{card.provider}</span>
+                              </span>
                             </div>
                             {accountId || card.plan ? (
                               <div className="mp-card-identity">
@@ -285,24 +309,22 @@ export function MagpieTelemetrySheet({
                             {wins.length > 0 ? (
                               <div className="mp-windows-list">
                                 {wins.map((w, wIdx) => {
-                                  const wRemain = w.remainingPct !== undefined ? Math.round(w.remainingPct) : null;
-                                  const resetLabel = formatQuotaResetTime(w.resetsAt);
+                                  const wRemain = resolveMagpieQuotaRemainingPct(w.remainingPct, w.usedPct);
+                                  const resetLabel = formatMagpieResetTime(w.resetsAt);
                                   return (
                                     <div key={`${card.id}-w-${wIdx}`} className="mp-window-item">
                                       <div className="mp-window-head">
                                         <span className="mp-window-name">{w.label || '配额窗口'}</span>
-                                        {wRemain !== null ? (
-                                          <span className="mp-progress-val tabular">剩余 {wRemain}%</span>
-                                        ) : null}
+                                        <span className="mp-progress-val tabular">
+                                          {wRemain !== null ? `剩余 ${wRemain}%` : '--'}
+                                        </span>
                                       </div>
-                                      {wRemain !== null ? (
-                                        <div className="mp-progress-track">
-                                          <div
-                                            className={`mp-progress-fill tone-${quotaTone(wRemain)}`}
-                                            style={{ width: `${Math.max(2, Math.min(100, wRemain))}%` }}
-                                          />
-                                        </div>
-                                      ) : null}
+                                      <div className="mp-progress-track">
+                                        <div
+                                          className={`mp-progress-fill tone-${getMagpieQuotaTone(wRemain)}`}
+                                          style={{ width: `${getMagpieQuotaWidthPct(wRemain)}%` }}
+                                        />
+                                      </div>
                                       {w.display || resetLabel ? (
                                         <div className="mp-window-meta tabular">
                                           {w.display ? <span>{w.display}</span> : null}
@@ -317,8 +339,8 @@ export function MagpieTelemetrySheet({
                               <div className="mp-progress-wrap">
                                 <div className="mp-progress-track">
                                   <div
-                                    className={`mp-progress-fill tone-${quotaTone(fallbackRemain)}`}
-                                    style={{ width: `${Math.max(2, Math.min(100, fallbackRemain))}%` }}
+                                    className={`mp-progress-fill tone-${getMagpieQuotaTone(fallbackRemain)}`}
+                                    style={{ width: `${getMagpieQuotaWidthPct(fallbackRemain)}%` }}
                                   />
                                 </div>
                                 <span className="mp-progress-val tabular">剩余 {fallbackRemain}%</span>
@@ -327,7 +349,7 @@ export function MagpieTelemetrySheet({
 
                             {wins.length === 0 && card.resetsAt ? (
                               <div className="mp-card-sub tabular">
-                                <span>重置：{formatQuotaResetTime(card.resetsAt)}</span>
+                                <span>重置：{formatMagpieResetTime(card.resetsAt)}</span>
                               </div>
                             ) : null}
                           </div>
@@ -343,7 +365,7 @@ export function MagpieTelemetrySheet({
                         return (
                           <div key={card.id} className="mp-card mp-card-issue">
                             <div className="mp-row-between">
-                              <strong className="mp-card-title">{cleanCardTitle(card)}</strong>
+                              <strong className="mp-card-title">{cleanMagpieCardTitle(card)}</strong>
                               <span className="pill pill-danger">状态异常</span>
                             </div>
                             {accountId ? (
@@ -376,7 +398,7 @@ export function MagpieTelemetrySheet({
                       </summary>
                       <div className="mp-unread-list">
                         {unreadCards.map((card) => {
-                          const accountId = cardAccountIdentity(card) || cleanCardTitle(card);
+                          const accountId = cardAccountIdentity(card) || cleanMagpieCardTitle(card);
                           return (
                             <div key={card.id} className="mp-unread-row">
                               <span className="mp-unread-account" title={accountId}>{accountId}</span>
@@ -409,26 +431,24 @@ export function MagpieTelemetrySheet({
                 />
               </div>
 
-              {usage ? (
-                <div className="mp-kpi-grid tabular">
-                  <div className="mp-kpi-tile">
-                    <span className="mp-kpi-label">请求数</span>
-                    <strong className="mp-kpi-num">{usage.requests}</strong>
-                  </div>
-                  <div className="mp-kpi-tile">
-                    <span className="mp-kpi-label">总 Token</span>
-                    <strong className="mp-kpi-num">{formatCompactTokens(usage.totalTokens)}</strong>
-                  </div>
-                  <div className="mp-kpi-tile">
-                    <span className="mp-kpi-label">估算费用</span>
-                    <strong className="mp-kpi-num">{formatUsd(usage.costUsd)}</strong>
-                  </div>
-                  <div className="mp-kpi-tile">
-                    <span className="mp-kpi-label">缓存命中</span>
-                    <strong className="mp-kpi-num">{formatCompactTokens(usage.cacheReadTokens)}</strong>
-                  </div>
+              <div className="mp-kpi-grid tabular">
+                <div className="mp-kpi-tile">
+                  <span className="mp-kpi-label">请求数{usageMismatchSuffix}</span>
+                  <strong className="mp-kpi-num">{formatMagpieOptionalCount(usageHealthy ? usage?.requests : null)}</strong>
                 </div>
-              ) : null}
+                <div className="mp-kpi-tile">
+                  <span className="mp-kpi-label">总 Token{usageMismatchSuffix}</span>
+                  <strong className="mp-kpi-num">{formatMagpieOptionalTokens(usageHealthy ? usage?.totalTokens : null)}</strong>
+                </div>
+                <div className="mp-kpi-tile">
+                  <span className="mp-kpi-label">估算费用</span>
+                  <strong className="mp-kpi-num">{formatMagpieOptionalUsd(usageHealthy ? usage?.costUsd : null)}</strong>
+                </div>
+                <div className="mp-kpi-tile">
+                  <span className="mp-kpi-label">缓存命中</span>
+                  <strong className="mp-kpi-num">{formatMagpieOptionalTokens(usageHealthy ? usage?.cacheReadTokens : null)}</strong>
+                </div>
+              </div>
 
               <div className="mp-list-section">
                 <div className="mp-subhead">最近请求账本 ({requests.length})</div>
@@ -442,13 +462,16 @@ export function MagpieTelemetrySheet({
                           <strong className="mono" style={{ fontSize: 12.5 }}>{row.model}</strong>
                           <span className="tabular muted-text" style={{ fontSize: 12 }}>
                             {formatCompactTokens(row.inputTokens + row.outputTokens)} tok
+                            {typeof row.cacheReadTokens === 'number' && row.cacheReadTokens > 0
+                              ? ` · 缓存读 ${formatCompactTokens(row.cacheReadTokens)}`
+                              : ''}
                             {row.costUsd !== undefined ? ` · ${formatUsd(row.costUsd)}` : ''}
                           </span>
                         </div>
                         <div className="mp-card-sub tabular">
                           {row.provider ? <span>{row.provider}</span> : null}
                           {row.latencyMs !== undefined ? <span>{Math.round(row.latencyMs)} ms</span> : null}
-                          {row.status ? <span>HTTP {row.status}</span> : null}
+                          <span>{row.status ? `HTTP ${row.status}` : '--'}</span>
                         </div>
                       </div>
                     ))}
@@ -463,15 +486,15 @@ export function MagpieTelemetrySheet({
               <div className="mp-kpi-grid tabular">
                 <div className="mp-kpi-tile">
                   <span className="mp-kpi-label">在途并发</span>
-                  <strong className="mp-kpi-num">{concurrency?.active ?? 0}</strong>
+                  <strong className="mp-kpi-num">{formatMagpieOptionalCount(concurrencyHealthy ? concurrency?.active : null)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
                   <span className="mp-kpi-label">排队等待</span>
-                  <strong className="mp-kpi-num">{concurrency?.waiting ?? 0}</strong>
+                  <strong className="mp-kpi-num">{formatMagpieOptionalCount(concurrencyHealthy ? concurrency?.waiting : null)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
                   <span className="mp-kpi-label">上游账号</span>
-                  <strong className="mp-kpi-num">{accounts.length}</strong>
+                  <strong className="mp-kpi-num">{accountsHealthy ? accounts.length : '--'}</strong>
                 </div>
               </div>
 
@@ -491,22 +514,25 @@ export function MagpieTelemetrySheet({
                   <div className="mp-empty">暂无最近路由追踪记录。</div>
                 ) : (
                   <div className="mp-ledger-list">
-                    {traces.slice(0, 20).map((tr) => (
-                      <div key={tr.id} className="mp-ledger-row">
-                        <div className="mp-row-between">
-                          <strong className="mono" style={{ fontSize: 12.5 }}>{tr.model || tr.path || tr.id}</strong>
-                          <span className={`pill ${tr.status && tr.status >= 400 ? 'pill-danger' : 'pill-muted'} tabular`}>
-                            {tr.status ? `HTTP ${tr.status}` : 'OK'}
-                            {tr.ttftMs !== undefined ? ` · TTFT ${Math.round(tr.ttftMs)}ms` : ''}
-                          </span>
+                    {traces.slice(0, 20).map((tr) => {
+                      const st = formatMagpieHttpStatus(tr.status, 'HTTP ');
+                      return (
+                        <div key={tr.id} className="mp-ledger-row">
+                          <div className="mp-row-between">
+                            <strong className="mono" style={{ fontSize: 12.5 }}>{tr.model || tr.path || tr.id}</strong>
+                            <span className={`pill ${st.pillClass} tabular`}>
+                              {st.label}
+                              {tr.ttftMs !== undefined ? ` · TTFT ${Math.round(tr.ttftMs)}ms` : ''}
+                            </span>
+                          </div>
+                          <div className="mp-card-sub">
+                            {tr.provider ? <span>{tr.provider}</span> : null}
+                            {tr.account ? <span>{tr.account}</span> : null}
+                            {tr.latencyMs !== undefined ? <span className="tabular">{Math.round(tr.latencyMs)} ms</span> : null}
+                          </div>
                         </div>
-                        <div className="mp-card-sub">
-                          {tr.provider ? <span>{tr.provider}</span> : null}
-                          {tr.account ? <span>{tr.account}</span> : null}
-                          {tr.latencyMs !== undefined ? <span className="tabular">{Math.round(tr.latencyMs)} ms</span> : null}
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -549,6 +575,7 @@ export function MagpieTelemetrySheet({
                           <button
                             type="button"
                             className={`btn btn-compact ${enabled ? 'btn-subtle' : 'btn-primary'}`}
+                            disabled={savingConfig}
                             onClick={() => void magpiePlugin.toggleMcpServer(srv.name)}
                           >
                             <span>{enabled ? '关闭' : '启用'}</span>

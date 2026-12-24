@@ -48,6 +48,10 @@
   border-color: var(--remote-accent);
 }
 
+.dovet-field input[aria-invalid="true"] {
+  border-color: color-mix(in oklab, var(--danger-ink) 72%, transparent);
+}
+
 .dovet-config-meta-strip {
   display: flex;
   align-items: center;
@@ -207,9 +211,10 @@ dialog.dovet-native-dialog::backdrop {
   padding-top: 6px;
 }
 
-.dovet-btn-danger {
+.btn.dovet-btn-danger,
+.btn.dovet-btn-danger:hover:not(:disabled) {
   background: var(--danger-ink);
-  color: #ffffff;
+  color: var(--cds-on-danger);
   border-color: transparent;
 }
 

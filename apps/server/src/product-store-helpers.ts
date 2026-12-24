@@ -3,7 +3,7 @@
  * Extracted from `product-store.ts` to keep every source module clean and below 800 lines.
  * Author: Tanner
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { basename, resolve } from 'node:path';
 import { isReasoningEffort } from '@osmat/protocol';
 import type {
@@ -11,7 +11,8 @@ import type {
   PersistentChatSession, RunStreamSseEvent, SessionTreeEntry, SkillDocument, ToolApprovalDecision, WireUserMessage,
 } from '@osmat/protocol';
 import { getBuiltinSkills } from '@osmat/harness';
-import type { SessionSummaryRow } from './product-sqlite.js';
+import type { SessionSearchHit, SessionSummaryRow } from './product-sqlite.js';
+import { extractRawSnippet } from './product-sqlite-schema.js';
 
 export const DEFAULT_SIDEBAR_PAGES = ['chat', 'terminal', 'prompts', 'devices'] as const;
 export const VALID_MODES = new Set<HarnessMode>(['auto', 'pi-sovereign', 'omo-guarded', 'omo-dag']);
@@ -31,6 +32,9 @@ export interface ProductSettings {
   agentHubCfClientId: string;
   agentHubCfClientSecret: string;
   sidebarPages: string[];
+  smartPcActiveMute: boolean;
+  fcmEnabled: boolean;
+  notificationsEnabled: boolean;
 }
 
 export interface PublicProductSettings extends Omit<ProductSettings, 'upstreamApiKey' | 'agentHubToken' | 'agentHubCookie' | 'agentHubCfClientSecret'> {
@@ -42,6 +46,7 @@ export interface PublicProductSettings extends Omit<ProductSettings, 'upstreamAp
   agentHubCfClientSecret: '';
   hasAgentHubAuth: boolean;
   agentHubTokenMasked: string;
+  agentHubAuthFingerprint: string;
   hasAgentHubCfSecret: boolean;
 }
 
@@ -92,6 +97,7 @@ export type CreateSessionInput = Partial<Pick<
   'sessionId' | 'title' | 'workspaceLabel' | 'workspacePath' | 'agentId' | 'strengthProfile'
   | 'modelId' | 'effort' | 'harnessMode' | 'executionPlane'
   | 'pinned' | 'archived' | 'entries' | 'todos' | 'parentSessionId' | 'branchedFromEntryId'
+  | 'activeLeafId' | 'allowedTools'
 >>;
 
 export type UpdateSessionPatch = Partial<Pick<
@@ -152,6 +158,7 @@ export const cloneSession = (s: PersistentChatSession): PersistentChatSession =>
   ...s,
   entries: s.entries.map(cloneEntry),
   todos: s.todos.map((t) => ({ ...t })),
+  ...(s.allowedTools ? { allowedTools: [...s.allowedTools] } : {}),
 });
 
 export function derivePreview(entries: readonly SessionTreeEntry[]): string {
@@ -245,23 +252,66 @@ export function sliceEntriesUpToBranch(entries: SessionTreeEntry[], entryId?: st
   return entries.slice(0, targetIdx + 1).map(cloneEntry);
 }
 
-export function mergeSeedSkills(persisted: SkillDocument[] | null): SkillDocument[] {
+function parseIsoTimestampMs(raw: string | undefined): number {
+  if (!raw) return 0;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function mergeSeedSkills(
+  persisted: SkillDocument[] | null,
+  diskSkills?: SkillDocument[] | null,
+  options?: { hasDiskSkillsDir?: boolean },
+): SkillDocument[] {
   const builtins = getBuiltinSkills();
-  if (!persisted || !Array.isArray(persisted) || persisted.length === 0) return builtins;
-  const byId = new Map(builtins.map((b) => [b.id, b]));
-  for (const item of persisted) {
-    if (!item || typeof item.id !== 'string') continue;
-    const existingBuiltin = byId.get(item.id);
-    if (existingBuiltin?.builtin) {
-      byId.set(item.id, {
-        ...existingBuiltin,
-        enabled: typeof item.enabled === 'boolean' ? item.enabled : existingBuiltin.enabled,
-        autoLoad: typeof item.autoLoad === 'boolean' ? item.autoLoad : existingBuiltin.autoLoad,
-      });
-    } else if (!item.builtin) {
-      byId.set(item.id, item);
+  const byId = new Map<string, SkillDocument>(builtins.map((b) => [b.id, { ...b, source: 'builtin' }]));
+  const persistedCustom = new Map<string, SkillDocument>();
+
+  if (Array.isArray(persisted)) {
+    for (const item of persisted) {
+      if (!item || typeof item.id !== 'string') continue;
+      const existingBuiltin = byId.get(item.id);
+      if (existingBuiltin?.builtin) {
+        byId.set(item.id, {
+          ...existingBuiltin,
+          source: 'builtin',
+          enabled: typeof item.enabled === 'boolean' ? item.enabled : existingBuiltin.enabled,
+          autoLoad: typeof item.autoLoad === 'boolean' ? item.autoLoad : existingBuiltin.autoLoad,
+        });
+      } else if (!item.builtin && item.source !== 'project') {
+        persistedCustom.set(item.id, { ...item, builtin: false, source: 'global' });
+      }
     }
   }
+
+  if (diskSkills !== undefined && diskSkills !== null) {
+    const diskById = new Map<string, SkillDocument>();
+    for (const ds of diskSkills) {
+      if (!ds || typeof ds.id !== 'string' || ds.builtin) continue;
+      if (byId.get(ds.id)?.builtin) continue;
+      diskById.set(ds.id, { ...ds, builtin: false, source: 'global' });
+    }
+    for (const [id, disk] of diskById) {
+      const saved = persistedCustom.get(id);
+      if (!saved) {
+        byId.set(id, disk);
+      } else {
+        const diskMs = parseIsoTimestampMs(disk.updatedAt);
+        const savedMs = parseIsoTimestampMs(saved.updatedAt);
+        byId.set(id, diskMs > savedMs ? disk : saved);
+      }
+    }
+    if (!options?.hasDiskSkillsDir) {
+      for (const [id, saved] of persistedCustom) {
+        if (!byId.has(id)) byId.set(id, saved);
+      }
+    }
+  } else {
+    for (const [id, saved] of persistedCustom) {
+      byId.set(id, saved);
+    }
+  }
+
   return Array.from(byId.values());
 }
 
@@ -289,6 +339,9 @@ export function normalizeProductSettings(base: ProductSettings, patch: Partial<P
     agentHubCfClientId: typeof patch.agentHubCfClientId === 'string' ? stripCredentialCrLf(patch.agentHubCfClientId) : base.agentHubCfClientId,
     agentHubCfClientSecret: typeof patch.agentHubCfClientSecret === 'string' ? stripCredentialCrLf(patch.agentHubCfClientSecret) : base.agentHubCfClientSecret,
     sidebarPages: pages,
+    smartPcActiveMute: typeof patch.smartPcActiveMute === 'boolean' ? patch.smartPcActiveMute : base.smartPcActiveMute,
+    fcmEnabled: typeof patch.fcmEnabled === 'boolean' ? patch.fcmEnabled : base.fcmEnabled,
+    notificationsEnabled: typeof patch.notificationsEnabled === 'boolean' ? patch.notificationsEnabled : base.notificationsEnabled,
   };
 }
 
@@ -319,8 +372,18 @@ export function buildDefaultProductSettings(magpieUrl?: string): {
       agentHubCfClientId: stripCredentialCrLf(process.env.AGENTHUB_CF_CLIENT_ID || ''),
       agentHubCfClientSecret: stripCredentialCrLf(process.env.AGENTHUB_CF_CLIENT_SECRET || ''),
       sidebarPages: [...DEFAULT_SIDEBAR_PAGES],
+      smartPcActiveMute: true,
+      fcmEnabled: true,
+      notificationsEnabled: true,
     },
   };
+}
+
+export function computeAgentHubAuthFingerprint(agentHubToken: string, agentHubCookie: string): string {
+  const token = stripCredentialCrLf(agentHubToken);
+  const cookie = stripCredentialCrLf(agentHubCookie);
+  if (!token && !cookie) return '';
+  return createHash('sha256').update(`${token}\0${cookie}`).digest('hex').slice(0, 16);
 }
 
 export function toPublicProductSettings(settings: ProductSettings): PublicProductSettings {
@@ -336,6 +399,7 @@ export function toPublicProductSettings(settings: ProductSettings): PublicProduc
     agentHubCfClientSecret: '',
     hasAgentHubAuth: agentHubToken.trim().length > 0 || agentHubCookie.trim().length > 0,
     agentHubTokenMasked: maskSecretKey(agentHubToken || agentHubCookie),
+    agentHubAuthFingerprint: computeAgentHubAuthFingerprint(agentHubToken, agentHubCookie),
     hasAgentHubCfSecret: agentHubCfClientSecret.trim().length > 0,
   };
 }
@@ -374,6 +438,11 @@ export function applyOriginSafeSettingsPatch(
     }
   }
 
+  const nextToken = typeof sanitizedPatch.agentHubToken === 'string' ? stripCredentialCrLf(sanitizedPatch.agentHubToken) : '';
+  const nextCookie = typeof sanitizedPatch.agentHubCookie === 'string' ? stripCredentialCrLf(sanitizedPatch.agentHubCookie) : '';
+  if (nextToken) sanitizedPatch.agentHubCookie = '';
+  else if (nextCookie) sanitizedPatch.agentHubToken = '';
+
   return normalizeProductSettings(current, sanitizedPatch);
 }
 
@@ -385,6 +454,16 @@ export function buildNewSessionRecord(
   const now = new Date().toISOString();
   const cleanWsPath = input.workspacePath?.trim() || undefined;
   const derivedLabel = input.workspaceLabel?.trim() || (cleanWsPath ? basename(resolve(cleanWsPath)) || cleanWsPath : defaults.workspaceLabel);
+  const entries = (input.entries ?? []).map(cloneEntry);
+  const normalizedAllowedTools = Array.isArray(input.allowedTools)
+    ? Array.from(new Set(input.allowedTools.map((t) => String(t).trim()).filter(Boolean)))
+    : [];
+  const resolvedActiveLeafId: string | null | undefined =
+    input.activeLeafId === null
+      ? null
+      : typeof input.activeLeafId === 'string' && input.activeLeafId.trim()
+        ? input.activeLeafId.trim()
+        : undefined;
   return {
     sessionId,
     title: input.title?.trim() || '新建对话',
@@ -400,10 +479,12 @@ export function buildNewSessionRecord(
     executionPlane: input.executionPlane && VALID_PLANES.has(input.executionPlane) ? input.executionPlane : defaults.settings.defaultExecutionPlane,
     createdAt: now,
     updatedAt: now,
-    entries: (input.entries ?? []).map(cloneEntry),
+    entries,
     todos: (input.todos ?? []).map((t) => ({ ...t })),
     ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
     ...(input.branchedFromEntryId ? { branchedFromEntryId: input.branchedFromEntryId } : {}),
+    ...(resolvedActiveLeafId !== undefined ? { activeLeafId: resolvedActiveLeafId } : {}),
+    ...(normalizedAllowedTools.length > 0 ? { allowedTools: normalizedAllowedTools } : {}),
   };
 }
 
@@ -497,39 +578,51 @@ export function applySessionMetaPatch(
   return { changed, invalidateCache };
 }
 
-export interface SessionExtRecord {
-  activeLeafId?: string | null;
-  allowedTools?: string[];
-}
-
-export function hydrateSessionExtFromRecord(
-  extRecord: Record<string, SessionExtRecord> | null,
-  extMap: Map<string, SessionExtRecord>,
-  metas: readonly SessionSummaryRow[],
-): void {
-  if (extRecord) {
-    for (const [sid, ext] of Object.entries(extRecord)) {
-      if (ext && typeof ext === 'object') extMap.set(sid, ext);
+export function searchHotSessionsInMemory(
+  sessions: Iterable<PersistentChatSession>,
+  query: string,
+  limit = 20,
+  offset = 0,
+): SessionSearchHit[] {
+  const clean = query.trim();
+  if (!clean) return [];
+  const capped = Math.max(1, Math.min(100, Math.trunc(Number.isFinite(limit) ? limit : 20)));
+  const safeOffset = Math.max(0, Math.trunc(Number.isFinite(offset) ? offset : 0));
+  const lower = clean.toLowerCase();
+  const ordered = Array.from(sessions).sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    const byTime = b.updatedAt.localeCompare(a.updatedAt);
+    return byTime !== 0 ? byTime : a.sessionId.localeCompare(b.sessionId);
+  });
+  const hits: SessionSearchHit[] = [];
+  for (const s of ordered) {
+    let matchedEntry: SessionTreeEntry | undefined;
+    for (let i = s.entries.length - 1; i >= 0; i -= 1) {
+      const e = s.entries[i]!;
+      if ((e.content ?? '').toLowerCase().includes(lower)) {
+        matchedEntry = e;
+        break;
+      }
     }
+    if (matchedEntry) {
+      hits.push({
+        sessionId: s.sessionId,
+        title: s.title,
+        updatedAt: s.updatedAt,
+        entryId: matchedEntry.id,
+        snippet: extractRawSnippet(matchedEntry.content ?? '', clean, 180),
+      });
+    } else if (s.title.toLowerCase().includes(lower)) {
+      hits.push({
+        sessionId: s.sessionId,
+        title: s.title,
+        updatedAt: s.updatedAt,
+        snippet: extractRawSnippet(s.title, clean, 180),
+      });
+    }
+    if (hits.length >= safeOffset + capped) break;
   }
-  for (const meta of metas) {
-    const ext = extMap.get(meta.sessionId);
-    if (ext && ext.activeLeafId !== undefined) meta.activeLeafId = ext.activeLeafId;
-    if (Array.isArray(ext?.allowedTools) && ext.allowedTools.length > 0) meta.allowedTools = [...ext.allowedTools];
-  }
-}
-
-export function syncSessionExtMapEntry(
-  extMap: Map<string, SessionExtRecord>,
-  sessionId: string,
-  meta: SessionSummaryRow,
-): Record<string, SessionExtRecord> {
-  const next: SessionExtRecord = {};
-  if (meta.activeLeafId !== undefined) next.activeLeafId = meta.activeLeafId;
-  if (meta.allowedTools && meta.allowedTools.length > 0) next.allowedTools = [...meta.allowedTools];
-  if (next.activeLeafId !== undefined || next.allowedTools) extMap.set(sessionId, next);
-  else extMap.delete(sessionId);
-  return Object.fromEntries(extMap.entries());
+  return hits.slice(safeOffset, safeOffset + capped);
 }
 
 export function formatSessionExportMarkdown(session: PersistentChatSession): { markdown: string; filename: string } {

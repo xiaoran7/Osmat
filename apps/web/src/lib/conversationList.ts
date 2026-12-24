@@ -4,6 +4,7 @@ import {
   deriveAgentHubSessionStatus, getAgentBrandMeta, normalizeAgentProviderId,
   type AgentHubSidebarItem,
 } from './agenthubSessionTree';
+import { subItemMatchesQuery } from './agenthubSubagentTree';
 
 export const LOCAL_DEVICE = 'local:';
 
@@ -67,8 +68,65 @@ export function combineConversations(
     match.pendingCount = Math.max(match.pendingCount, item.pendingCount);
     match.lastActivityAtMs = Math.max(match.lastActivityAtMs ?? 0, item.lastActivityAtMs ?? 0);
   }
-  return items.sort((left, right) => priority(right) - priority(left) ||
-    (right.lastActivityAtMs ?? 0) - (left.lastActivityAtMs ?? 0));
+  return items.sort(
+    (left, right) =>
+      priority(right) - priority(left) ||
+      (right.lastActivityAtMs ?? 0) - (left.lastActivityAtMs ?? 0) ||
+      (left.title ?? '').localeCompare(right.title ?? '') ||
+      left.key.localeCompare(right.key),
+  );
+}
+
+export function resolveDeviceFilter(params: {
+  selectedRunnerId: string;
+  runners: readonly Pick<RemoteRunnerInfo, 'id' | 'localDirect'>[];
+  hasSeparateLocal: boolean;
+  lastLocalRunnerId?: string;
+}): string {
+  const { selectedRunnerId, runners, hasSeparateLocal, lastLocalRunnerId } = params;
+  if (!selectedRunnerId || selectedRunnerId === 'all') return 'all';
+  const localRunner = runners.find(runner => runner.localDirect);
+  if (selectedRunnerId === LOCAL_DEVICE) {
+    return localRunner?.id ?? LOCAL_DEVICE;
+  }
+  if (runners.some(runner => runner.id === selectedRunnerId)) {
+    return selectedRunnerId;
+  }
+  if (!localRunner && hasSeparateLocal && lastLocalRunnerId && selectedRunnerId === lastLocalRunnerId) {
+    return LOCAL_DEVICE;
+  }
+  return selectedRunnerId;
+}
+
+export function conversationSelectionKey(item: Conversation): string {
+  return item.kind !== 'local' && item.providerSessionId
+    ? [item.runnerId, item.providerSessionId.toLowerCase()].join('/')
+    : item.key;
+}
+
+export function partitionConversationsByTab(
+  items: readonly Conversation[],
+  isRemoteArchived: (item: AgentHubSidebarItem) => boolean,
+): { active: Conversation[]; pinned: Conversation[]; archived: Conversation[] } {
+  const active: Conversation[] = [];
+  const pinned: Conversation[] = [];
+  const archived: Conversation[] = [];
+  for (const item of items) {
+    if (item.kind === 'local' ? item.session.archived : isRemoteArchived(item)) {
+      archived.push(item);
+    } else {
+      active.push(item);
+      if (item.kind === 'local' && item.session.pinned) pinned.push(item);
+    }
+  }
+  return { active, pinned, archived };
+}
+
+export function pickVisibleBatchItems(
+  visibleItems: readonly Conversation[],
+  selectedKeys: ReadonlySet<string>,
+): Conversation[] {
+  return visibleItems.filter((item) => selectedKeys.has(conversationSelectionKey(item)));
 }
 
 export function filterConversations(items: readonly Conversation[], device: string, agent: string, query: string, isEn: boolean) {
@@ -86,7 +144,8 @@ export function filterConversations(items: readonly Conversation[], device: stri
     items: pool.filter(item => {
       if (agent !== 'all' && agent !== item.normalizedAgent) return false;
       return !search || [item.title, item.workspaceLeaf, item.workspacePath, item.runnerLabel, item.agent,
-        getAgentBrandMeta(item.agent).label, item.model].join(' ').toLowerCase().includes(search);
+        getAgentBrandMeta(item.agent).label, item.model].join(' ').toLowerCase().includes(search) ||
+        (item.kind !== 'local' && Boolean(item.childItems?.some(sub => subItemMatchesQuery(sub, search))));
     }),
   };
 }

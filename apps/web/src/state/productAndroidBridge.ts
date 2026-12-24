@@ -5,7 +5,7 @@
  * Author: Tanner
  */
 import { classifyMagpieModel, type RawMagpieModel } from '@osmat/plugins';
-import { isHarnessMode, isModelStrengthProfile, isReasoningEffort } from '@osmat/protocol';
+import { isHarnessMode, isModelStrengthProfile, isReasoningEffort, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane, FileCheckpointRecord,
   HarnessMode, ModelDescriptor, ModelStrengthProfile, NativeShizukuLiveStatus,
@@ -36,7 +36,16 @@ export interface ProductBootstrapPayload {
   osmatHome?: OsmatHomeMetadata | null;
 }
 
-const BOOTSTRAP_SWR_KEY = 'osmat.v25.bootstrap-swr';
+export {
+  BOOTSTRAP_SWR_KEY,
+  bumpBootstrapSwrScopeEpoch,
+  clearBootstrapSwrSnapshot,
+  getBootstrapSwrScopeEpoch,
+  readBootstrapSwrSnapshot,
+  resolveBootstrapSwrScopeKey,
+  setBootstrapSwrTenantScope,
+  writeBootstrapSwrSnapshot,
+} from './bootstrapSwrCache';
 
 export const LS_PRODUCT_KEYS = {
   settings: 'osmat.v2.settings',
@@ -62,14 +71,49 @@ export interface AndroidSessionOverlay {
   todos?: TodoChecklistItem[];
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function matchesFallbackShape(parsed: unknown, fallback: unknown): boolean {
+  if (fallback === null || fallback === undefined) return true;
+  if (Array.isArray(fallback)) return Array.isArray(parsed);
+  if (typeof fallback === 'object') return isPlainObject(parsed);
+  return typeof parsed === typeof fallback;
+}
+
 export function readLocalJson<T>(key: string, fallback: T): T {
   if (typeof window === 'undefined') return fallback;
+  let raw: string | null = null;
   try {
-    const raw = window.localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
+    raw = window.localStorage.getItem(key);
   } catch {
     return fallback;
   }
+  if (!raw) return fallback;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!matchesFallbackShape(parsed, fallback)) {
+      console.warn(`[osmat] Ignored malformed localStorage shape for "${key}"`);
+      return fallback;
+    }
+    return parsed as T;
+  } catch {
+    console.warn(`[osmat] Ignored invalid localStorage JSON for "${key}"`);
+    return fallback;
+  }
+}
+
+export function sortSessionsList(list: PersistentChatSession[]): PersistentChatSession[] {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((item): item is PersistentChatSession => isPlainObject(item) && typeof item.sessionId === 'string')
+    .sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      const aUpdated = typeof a.updatedAt === 'string' ? a.updatedAt : '';
+      const bUpdated = typeof b.updatedAt === 'string' ? b.updatedAt : '';
+      return bUpdated > aUpdated ? 1 : bUpdated < aUpdated ? -1 : 0;
+    });
 }
 
 export function writeLocalJson(key: string, value: unknown): void {
@@ -397,23 +441,13 @@ export function sliceEntriesByTruncateOpts(
   entries: SessionTreeEntry[],
   opts: { keepCount?: number; beforeEntryId?: string; afterEntryId?: string },
 ): SessionTreeEntry[] {
-  let nextLen = entries.length;
-  if (typeof opts.keepCount === 'number') {
-    nextLen = Math.max(0, Math.min(entries.length, Math.floor(opts.keepCount)));
-  } else if (opts.beforeEntryId) {
-    const i = entries.findIndex((e) => e.id === opts.beforeEntryId);
-    if (i !== -1) nextLen = i;
-  } else if (opts.afterEntryId) {
-    const i = entries.findIndex((e) => e.id === opts.afterEntryId);
-    if (i !== -1) nextLen = i + 1;
-  }
-  return entries.slice(0, nextLen);
+  return truncateSessionTreeEntries(entries, opts)?.entries ?? entries.slice();
 }
 
 export function mapAndroidRecordToSession(
   raw: Record<string, unknown>,
   overlay: Record<string, AndroidSessionOverlay>,
-): PersistentChatSession {
+): PersistentChatSession & { entryCount?: number; lastPreview?: string; summaryOnly?: boolean } {
   const sessionId = String(raw.id ?? raw.sessionId ?? `sess_${Date.now()}`);
   const meta = overlay[sessionId] ?? {};
   const createdMs = typeof raw.createdAt === 'number' ? raw.createdAt : Date.now();
@@ -435,7 +469,8 @@ export function mapAndroidRecordToSession(
     ...(typeof m.thinking === 'string' && m.thinking ? { thinking: m.thinking } : {}),
     content: String(m.content ?? ''),
   }));
-  const entries = raw.summary === true
+  const isSummary = raw.summaryOnly === true || raw.summary === true;
+  const entries = isSummary
     ? []
     : structuredEntries.length > 0
       ? structuredEntries
@@ -451,21 +486,32 @@ export function mapAndroidRecordToSession(
   const rawTitle = typeof raw.title === 'string' ? raw.title.trim() : '';
   const metaTitle = typeof meta.title === 'string' ? meta.title.trim() : '';
   const isDefaultTitle = (t: string) => !t || t === '新建对话' || t === 'New Session';
-  const title = !isDefaultTitle(rawTitle) && isDefaultTitle(metaTitle)
+  const title = !isDefaultTitle(rawTitle)
     ? rawTitle
-    : (metaTitle || rawTitle || '新建对话');
+    : (!isDefaultTitle(metaTitle) ? metaTitle : (rawTitle || metaTitle || '新建对话'));
 
   const rawModelId = typeof raw.modelId === 'string' ? raw.modelId.trim() : '';
-  const modelId = (typeof meta.modelId === 'string' && meta.modelId.trim()) || rawModelId;
+  const metaModelId = typeof meta.modelId === 'string' ? meta.modelId.trim() : '';
+  const modelId = rawModelId || metaModelId;
   const rawHarness = isHarnessMode(raw.harnessMode) ? raw.harnessMode : undefined;
   const rawPlane = typeof raw.executionPlane === 'string' && VALID_EXEC_PLANES.has(raw.executionPlane as ExecutionPlane)
     ? (raw.executionPlane as ExecutionPlane) : undefined;
   const rawProfile = isModelStrengthProfile(raw.strengthProfile) ? raw.strengthProfile : undefined;
   const strengthProfile = rawProfile ?? meta.strengthProfile;
+  const agentId =
+    (typeof raw.agentId === 'string' && raw.agentId.trim()) ||
+    (typeof meta.agentId === 'string' && meta.agentId.trim()) ||
+    undefined;
+  const activeLeafId = raw.activeLeafId === null
+    ? null
+    : (typeof raw.activeLeafId === 'string' && raw.activeLeafId.trim() ? raw.activeLeafId.trim() : undefined);
   const workspacePath =
     (typeof raw.workspacePath === 'string' && raw.workspacePath.trim()) ||
     (typeof meta.workspacePath === 'string' && meta.workspacePath.trim()) ||
     undefined;
+
+  const entryCount = typeof raw.entryCount === 'number' && Number.isFinite(raw.entryCount) ? raw.entryCount : undefined;
+  const lastPreview = typeof raw.lastPreview === 'string' ? raw.lastPreview : undefined;
 
   return {
     sessionId,
@@ -474,7 +520,9 @@ export function mapAndroidRecordToSession(
     archived: typeof raw.archived === 'boolean' ? raw.archived : Boolean(meta.archived),
     workspaceLabel: (typeof raw.workspaceLabel === 'string' && raw.workspaceLabel) || (meta.workspaceLabel ?? ''),
     ...(workspacePath ? { workspacePath } : {}),
+    ...(agentId ? { agentId } : {}),
     ...(strengthProfile ? { strengthProfile } : {}),
+    ...(activeLeafId !== undefined ? { activeLeafId } : {}),
     ...(typeof raw.parentSessionId === 'string' && raw.parentSessionId ? { parentSessionId: raw.parentSessionId } : {}),
     ...(typeof raw.branchedFromEntryId === 'string' && raw.branchedFromEntryId ? { branchedFromEntryId: raw.branchedFromEntryId } : {}),
     modelId,
@@ -485,6 +533,9 @@ export function mapAndroidRecordToSession(
     updatedAt: toIsoTimestamp(raw.updatedAt, updatedMs),
     entries,
     todos,
+    ...(entryCount !== undefined ? { entryCount } : {}),
+    ...(lastPreview !== undefined ? { lastPreview } : {}),
+    ...(isSummary ? { summaryOnly: true } : {}),
   };
 }
 
@@ -496,6 +547,7 @@ export function syncAndroidSessionOverlay(session: PersistentChatSession): void 
     title: session.title,
     pinned: session.pinned,
     archived: session.archived,
+    ...(session.agentId ? { agentId: session.agentId } : {}),
     ...(session.modelId ? { modelId: session.modelId } : {}),
     harnessMode: session.harnessMode,
     executionPlane: session.executionPlane,
@@ -611,74 +663,50 @@ export function formatAndroidTerminalExecResult(
   };
 }
 
-export function readBootstrapSwrSnapshot(deps: {
-  normalizeSettings: (raw: Partial<ProductSettingsState>) => ProductSettingsState;
-  defaultCaps: ProductHostCapabilities;
-  defaultAgents: EmbeddedAgentDescriptor[];
-}): ProductBootstrapPayload | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.localStorage.getItem(BOOTSTRAP_SWR_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<ProductBootstrapPayload> & { cachedAt?: number };
-    if (!parsed || !Array.isArray(parsed.sessions) || !parsed.settings) return null;
-    if (typeof parsed.cachedAt === 'number' && Date.now() - parsed.cachedAt > 86_400_000) return null;
-    return {
-      serverVersion: typeof parsed.serverVersion === 'string' ? parsed.serverVersion : '',
-      connectionMode: parsed.connectionMode === 'server-hub' || parsed.connectionMode === 'android-standalone' ? parsed.connectionMode : 'browser-local',
-      connectionLabel: typeof parsed.connectionLabel === 'string' ? parsed.connectionLabel : '已从缓存恢复…',
-      sessions: parsed.sessions,
-      memory: parsed.memory ?? {
-        memoryEntries: [], userEntries: [], memoryChars: 0, memoryLimit: 2200, userChars: 0, userLimit: 1375, updatedAt: '',
-      },
-      skills: Array.isArray(parsed.skills) ? parsed.skills : [],
-      checkpoints: Array.isArray(parsed.checkpoints) ? parsed.checkpoints : [],
-      settings: deps.normalizeSettings(parsed.settings),
-      hostCapabilities: parsed.hostCapabilities ?? deps.defaultCaps,
-      models: Array.isArray(parsed.models) ? parsed.models : [],
-      magpieConnected: Boolean(parsed.magpieConnected),
-      androidStatus: null,
-      agents: Array.isArray(parsed.agents) && parsed.agents.length > 0 ? parsed.agents : deps.defaultAgents,
-      workspaces: Array.isArray(parsed.workspaces) ? parsed.workspaces : [],
-    };
-  } catch {
-    return null;
-  }
+export function abortedTerminalExecResult(engine: TerminalEngineKind, cwd: string): TerminalExecResult {
+  return { ok: false, engine, cwd, exitCode: 130, stdout: '', stderr: '命令已取消。', durationMs: 0, timedOut: false };
 }
 
-let lastBootstrapSwrBody = '';
-let lastBootstrapSwrAt = 0;
-const BOOTSTRAP_SWR_REFRESH_MS = 60 * 60 * 1000;
+export interface ProductTerminalExecParams {
+  engine: TerminalEngineKind;
+  command: string;
+  cwd?: string;
+  workspacePath?: string;
+  sessionId?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
 
-export function writeBootstrapSwrSnapshot(
-  payload: ProductBootstrapPayload,
-  sanitizeSettings: (settings: ProductSettingsState) => ProductSettingsState,
-): void {
-  if (typeof window === 'undefined') return;
-  try {
-    const slimSessions = payload.sessions.slice(0, 64).map((s) => ({ ...s, entries: [] }));
-    const slimCheckpoints = payload.checkpoints.slice(0, 32).map((c) => ({
-      ...c, beforeContent: '', afterContent: '', diffPatch: '',
-    }));
-    const body = JSON.stringify({
-      serverVersion: payload.serverVersion,
-      connectionMode: payload.connectionMode,
-      connectionLabel: payload.connectionLabel,
-      sessions: slimSessions,
-      memory: payload.memory,
-      skills: payload.skills.slice(0, 40),
-      checkpoints: slimCheckpoints,
-      settings: sanitizeSettings(payload.settings),
-      hostCapabilities: payload.hostCapabilities,
-      models: payload.models.slice(0, 120),
-      magpieConnected: payload.magpieConnected,
-      agents: payload.agents,
-      workspaces: payload.workspaces.slice(0, 32),
-    });
-    const now = Date.now();
-    if (body === lastBootstrapSwrBody && now - lastBootstrapSwrAt < BOOTSTRAP_SWR_REFRESH_MS && window.localStorage.getItem(BOOTSTRAP_SWR_KEY)) return;
-    window.localStorage.setItem(BOOTSTRAP_SWR_KEY, `{"cachedAt":${now},${body.slice(1)}`);
-    lastBootstrapSwrBody = body;
-    lastBootstrapSwrAt = now;
-  } catch { /* ignore quota errors */ }
+export async function runProductTerminalExec(
+  params: ProductTerminalExecParams,
+  deps: {
+    mode: ConnectionRuntimeMode;
+    resolveHubApiUrl: (path: string) => string;
+    resolveAndroidNativeUrl: (path: string) => string | null;
+    fetchJson: (url: string, init?: RequestInit, timeoutMs?: number) => Promise<{ ok: boolean; status: number; data: Record<string, unknown> | null }>;
+    jsonPost: (method: string, body: unknown) => RequestInit;
+  },
+): Promise<TerminalExecResult> {
+  const { signal, ...payload } = params;
+  const abortedResult = () => abortedTerminalExecResult(params.engine, params.cwd ?? '');
+  if (signal?.aborted) return abortedResult();
+  const reqInit = (body: unknown): RequestInit => (signal ? { ...deps.jsonPost('POST', body), signal } : deps.jsonPost('POST', body));
+  if (deps.mode === 'server-hub') {
+    const res = await deps.fetchJson(deps.resolveHubApiUrl('/v1/terminal/exec'), reqInit(payload), params.timeoutMs ?? 25_000);
+    if (signal?.aborted) return abortedResult();
+    if (res.data && typeof res.data.exitCode === 'number') return res.data as unknown as TerminalExecResult;
+  }
+  const androidTarget = deps.resolveAndroidNativeUrl(params.engine === 'termux' ? '/v1/android/termux/exec' : '/v1/android/terminal/exec');
+  if (androidTarget) {
+    const body = params.engine === 'termux'
+      ? { command: params.command, workdir: params.cwd, timeoutMs: params.timeoutMs }
+      : { command: params.command, sessionId: params.sessionId ?? 'default', engine: params.engine === 'shizuku-shell' ? 'shizuku-shell' : 'posix', timeoutMs: params.timeoutMs };
+    const res = await deps.fetchJson(androidTarget, reqInit(body), params.timeoutMs ?? 25_000);
+    if (signal?.aborted) return abortedResult();
+    if (res.data) return formatAndroidTerminalExecResult(params.engine, params.cwd ?? '', res.data);
+  }
+  return {
+    ok: false, engine: params.engine, cwd: params.cwd || '', exitCode: 127, stdout: '',
+    stderr: '尚未连接本机服务或手机端服务，无法执行命令。', durationMs: 0, timedOut: false,
+  };
 }

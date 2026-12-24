@@ -8,6 +8,7 @@ export {
 } from './adaptive-router.js';
 
 export {
+  ESTIMATED_TOKENS_PER_IMAGE,
   buildPiSovereignSections,
   buildPiSystemDelta,
   estimateEntryTokens,
@@ -29,9 +30,11 @@ export {
   advanceDagFrontier,
   cloneDagNodes,
   escalateDagNode,
+  finalizeDagNodes,
   parseEscalationSignal,
   planFrontierDag,
   resolveModelForDagCategory,
+  unskipDownstreamDagNodes,
 } from './omo-dag.js';
 
 export {
@@ -58,11 +61,12 @@ export {
 export type { CustomCodemodeOptions } from './codemode-custom.js';
 
 export {
+  DurableParkError,
   parkRunOnSignal,
   resumeParkedRunWithSignal,
   sliceTranscriptWithGap,
 } from './durable-park.js';
-export type { ParkRunParams } from './durable-park.js';
+export type { DurableParkErrorCode, ParkRunParams } from './durable-park.js';
 
 export {
   AGENTS_MD_MAX_CHARS,
@@ -71,8 +75,11 @@ export {
   SessionPromptCache,
   compileThreeTierSystemPrompt,
   computeDeterministicPrefixHash,
+  computePromptConfigurationHash,
   estimatePromptTokens,
   formatShanghaiDate,
+  peekSessionPromptCache,
+  previewSessionPrompt,
   resolvePromptTierArchitecture,
   truncateAgentsMdSmart,
 } from './system-prompt-engine.js';
@@ -111,6 +118,7 @@ export {
   stableJson,
 } from './agent-tools.js';
 export type { BuildToolSchemaOptions } from './agent-tools.js';
+export { initializeLoopToolSurface } from './agent-loop-tool-surface.js';
 
 export {
   estimateTranscriptTokens,
@@ -135,6 +143,7 @@ export {
   formatStaleConflictFeedback,
   formatWorkspaceDecisionsDelta,
   matchesCollabGlob,
+  normalizeCollabGlob,
   normalizeCollabRelPath,
   parseOsc7501Status,
   recommendCollabDispatchMode,

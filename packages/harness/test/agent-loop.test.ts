@@ -1,4 +1,4 @@
-import { seedPriorMessages } from '../src/agent-loop-helpers.js';
+import { findFirstKeptEntryId, seedPriorMessages } from '../src/agent-loop-helpers.js';
 import { performance } from 'node:perf_hooks';
 import { describe, expect, it } from 'vitest';
 import type {
@@ -323,6 +323,62 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
     },
   );
 
+  it('refreshes only the prompt tail when Git state and active guards change', () => {
+    const cache = new SessionPromptCache();
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('inspect'), diy, 'omo-guarded');
+    const compile = (gitDirtyCount: number) => cache.getOrCompile('dynamic', {
+      model: FRONTIER_MODEL, decision, diy, conversationDate: '2026-12-21',
+      capabilities: { platform: 'windows', workspaceRoot: '/repo', gitBranch: 'main', gitDirtyCount },
+    });
+    const initial = compile(0).prompt;
+    expect(compile(0).fromCache).toBe(true);
+    const dirty = compile(3).prompt;
+    expect(dirty.systemBlocks[2]).toContain('gitDirtyFiles=3');
+    decision.enabledGuards = ['financial-checkout-fence'];
+    const guarded = compile(3).prompt;
+    expect(guarded.systemBlocks[2]).toContain('activeGuards=financial-checkout-fence');
+    for (const prompt of [dirty, guarded]) {
+      expect(prompt.systemBlocks.slice(0, 2)).toEqual(initial.systemBlocks.slice(0, 2));
+      expect(prompt.stablePrefixHash).toBe(initial.stablePrefixHash);
+    }
+  });
+
+  it('retries overflow at a signed assistant boundary and replays the same checkpoint after restart', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('inspect'), diy, 'pi-sovereign');
+    const { workspace } = createMemoryWorkspace({ 'last.txt': 'last' });
+    const batch = [
+      { ...makeCall('read', 'read_file', { path: 'last.txt' }), thoughtSignature: 'gemini' },
+      makeCall('second', 'read_file', { path: 'last.txt' }),
+    ];
+    const { requests, streamTurn } = createScriptedStream([
+      () => ({ toolCalls: [makeCall('huge', 'large_error', {})] }),
+      () => ({ toolCalls: batch, thinkingBlocks: [{ type: 'thinking', thinking: 'plan', signature: 'claude' }] }),
+      () => ({ ok: false, stopReason: 'error', errorMessage: 'maximum context length exceeded' }),
+      () => ({ text: 'done' }),
+    ]);
+    const result = await runAdaptiveAgentLoop({
+      sessionId: 'long', prompt: 'inspect', model: FRONTIER_MODEL, decision, workspace, diy, streamTurn,
+      contextPolicy: { thresholdPct: 0 }, extraTools: [{ name: 'large_error', description: '', inputSchema: { type: 'object', properties: {} } }],
+      extraToolExecutor: async () => ({ ok: false, content: 'huge error'.repeat(3000) }),
+    });
+    expect(result.ok).toBe(true);
+    const marker = result.entries.find(e => e.kind === 'compaction')!;
+    const history = result.entries.slice(0, result.entries.indexOf(marker));
+    expect(marker.compaction?.trigger).toBe('overflow-recovery');
+    expect(marker.compaction?.firstKeptEntryId).toBe(findFirstKeptEntryId(history, 2, 10));
+    expect(findFirstKeptEntryId(history, 2)).toBe(history[0]?.id);
+    const retry = requests[3]!.messages;
+    expect(retry).toMatchObject([
+      { role: 'user', content: expect.stringContaining('[Context Checkpoint Summary]') },
+      { role: 'assistant', toolCalls: batch, thinkingBlocks: [{ signature: 'claude' }] },
+      { role: 'tool_result', toolCallId: 'read' }, { role: 'tool_result', toolCallId: 'second' },
+    ]);
+    expect(seedPriorMessages(result.entries).slice(0, -1)).toEqual(retry);
+    expect(history.find(e => e.toolCallId === 'huge' && e.kind === 'tool_result')?.content).toHaveLength(30000);
+  });
+
   it('restores discoveries and the last PC cursor from the selected branch after repeated local compaction', async () => {
     const diy = makeDiy();
     const { workspace } = createMemoryWorkspace();
@@ -340,17 +396,21 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
       () => ({ toolCalls: [makeCall('get', 'pc_control', { action: 'read_session', ...task, after: 3 })] }),
       () => ({ text: 'waiting' }),
     ]);
-    const original = await runAdaptiveAgentLoop({ ...common, prompt: 'verify the import', streamTurn: dispatch.streamTurn,
+    const original = await runAdaptiveAgentLoop({ ...common, prompt: 'verify the import ' + 'details '.repeat(60), streamTurn: dispatch.streamTurn,
       extraToolExecutor: async call => {
         const status = call.id === 'send' ? { status: 'queued', cursor: 3 }
-          : { status: 'accepted', cursor: 18, replies: [{ text: 'private output' }] };
+          : { status: 'accepted', cursor: 18, replies: [{ text: 'private output ' + 'log '.repeat(60) }] };
         return { ok: true, content: JSON.stringify({ ok: true, data: { ...task, ...status } }) };
       },
     });
-    const first = await runAdaptiveAgentLoop({ ...common, priorEntries: original.entries,
+    const followUp = await runAdaptiveAgentLoop({ ...common, priorEntries: original.entries,
+      prompt: 'check follow-up', streamTurn: createScriptedStream([() => ({ text: 'still waiting' })]).streamTurn });
+    const first = await runAdaptiveAgentLoop({ ...common, priorEntries: followUp.entries,
       prompt: '/compact focus', streamTurn: createScriptedStream([]).streamTurn });
     const second = await runAdaptiveAgentLoop({ ...common, priorEntries: first.entries,
       prompt: '/compact verify', streamTurn: createScriptedStream([]).streamTurn });
+    expect(first.compactionsTriggered).toBe(1);
+    expect(second.compactionsTriggered).toBe(0);
     const resume = createScriptedStream([() => ({ text: 'ready' })]);
     await runAdaptiveAgentLoop({ ...common, priorEntries: second.entries, promptCache: new SessionPromptCache(),
       prompt: 'resume', streamTurn: resume.streamTurn });
@@ -360,6 +420,7 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
     expect(restored.messages[0]?.content).toContain('verify the import');
     expect(restored.messages[0]?.content).toContain('"commandId":"cmd","after":18');
     expect(restored.messages[0]?.content).not.toContain('"after":3');
+    expect(JSON.stringify(restored.messages)).toContain('check follow-up');
     expect(JSON.stringify(restored.messages)).not.toContain('private output');
     const sibling = createScriptedStream([() => ({ text: 'other' })]);
     await runAdaptiveAgentLoop({ ...common, priorEntries: second.entries, activeLeafId: original.entries[0]!.id,
@@ -459,6 +520,62 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
     expect(failRes.errorMessage).toBe('Upstream 502 Bad Gateway');
   });
 
+  it('allows up to 8 consecutive identical pc_control(read_session) polls before tripping repeat-call-circuit-breaker and forwards AbortSignal to extraToolExecutor', async () => {
+    const diy = makeDiy({ forcedGuards: ['repeat-call-circuit-breaker'] });
+    const decision = routeTaskAndModel(WEAK_MODEL, analyzeTaskPrompt('轮询远端任务', 'desktop'), diy, 'omo-guarded');
+    const { workspace } = createMemoryWorkspace();
+    const extraTools = [{
+      name: 'pc_control',
+      description: 'PC control',
+      inputSchema: {
+        type: 'object' as const,
+        properties: {
+          runnerId: { type: 'string' },
+          action: { type: 'string' },
+          hubSessionId: { type: 'string' },
+          after: { type: 'integer' },
+        },
+        required: ['runnerId', 'action'],
+      },
+    }];
+
+    let pollExecutions = 0;
+    let receivedSignal: AbortSignal | undefined;
+    const pollCall = { runnerId: 'pc-1', action: 'read_session', hubSessionId: 'hub-1', after: 10 };
+    const { streamTurn } = createScriptedStream([
+      ...Array.from({ length: 9 }, (_, i) => () => ({
+        toolCalls: [makeCall(`p${i + 1}`, 'pc_control', pollCall)],
+      })),
+      () => ({ text: '已停止重复轮询。' }),
+    ]);
+
+    const ac = new AbortController();
+    const res = await runAdaptiveAgentLoop({
+      prompt: '轮询远端任务',
+      sessionId: 'sess-read-poll-guard',
+      model: WEAK_MODEL,
+      decision,
+      diy,
+      streamTurn,
+      workspace,
+      maxTurns: 12,
+      tieredTools: false,
+      extraTools,
+      signal: ac.signal,
+      extraToolExecutor: async (_call, opts) => {
+        pollExecutions += 1;
+        receivedSignal = opts?.signal;
+        return { ok: true, content: JSON.stringify({ ok: true, data: { cursor: 10, state: 'running', replies: [] } }) };
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(pollExecutions).toBe(8);
+    expect(receivedSignal).toBeDefined();
+    expect(receivedSignal?.aborted).toBe(false);
+    expect(res.guardsTriggered).toContain('repeat-call-circuit-breaker');
+  });
+
   it('enforces write-barrier ordering, CRLF grep $, cashier pre-check, session tier switch, prior-error filtering, and blind write_file lock', async () => {
     const diy = makeDiy();
     const { workspace } = createMemoryWorkspace({ 'existing.ts': 'export const oldVal = 1;\r\n' });
@@ -488,6 +605,7 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
       diy,
       promptCache,
       workspace,
+      hostCapabilities: { platform: 'windows', workspaceRoot: '/mock/ws', adbDevicesCount: 1 },
       phoneScreenAct: async () => { hostActCalled = true; return { ok: true }; },
       streamTurn: barrierStream,
     });
@@ -575,5 +693,103 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
     expect(started).toEqual(['a.ts', 'b.ts', 'c.ts']);
     expect(elapsedMs).toBeLessThan(165);
     expect(emitted).toEqual(['c1', 'c2', 'c3']);
+  });
+
+  it('merges reported flag, totalInputTokens (preserving prior turns without totalInputTokens), and cold-cache writes in agent-context', async () => {
+    const { accumulateUsage, contextMeter } = await import('../src/agent-context.js');
+    const total: import('@osmat/protocol').WireTokenUsage = {
+      inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+    };
+    accumulateUsage(total, { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reported: false });
+    expect(total.reported).toBe(false);
+
+    accumulateUsage(total, {
+      inputTokens: 1200,
+      outputTokens: 50,
+      totalInputTokens: 6120,
+      cacheInputTokens: 6120,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 4920,
+      reported: true,
+    });
+    expect(total).toEqual({
+      inputTokens: 1200,
+      outputTokens: 50,
+      totalInputTokens: 6120,
+      cacheInputTokens: 6120,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 4920,
+      reported: true,
+    });
+    const meter = contextMeter(['sys'], [], [{ role: 'user', content: 'hi' }], 200_000, total, 'anthropic-messages');
+    expect(meter.cacheInputTokens).toBe(6120);
+    expect(meter.cacheWriteTokens).toBe(4920);
+    expect(meter.usageReported).toBe(true);
+
+    // First turn omits totalInputTokens; second turn provides totalInputTokens -> must preserve first turn inputTokens
+    const mixed: import('@osmat/protocol').WireTokenUsage = {
+      inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+    };
+    accumulateUsage(mixed, { inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, reported: true });
+    expect(mixed.totalInputTokens).toBeUndefined();
+    accumulateUsage(mixed, { inputTokens: 50, outputTokens: 10, totalInputTokens: 500, cacheInputTokens: 500, cacheReadTokens: 450, cacheWriteTokens: 0, reported: true });
+    expect(mixed.totalInputTokens).toBe(600);
+    accumulateUsage(mixed, { inputTokens: 80, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0, reported: true });
+    expect(mixed.totalInputTokens).toBe(680);
+  });
+
+  it('reports failed verification accurately in claim-receipt nudge and re-nudges after a second edit to the same file', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(WEAK_MODEL, analyzeTaskPrompt('修复 src/retry.ts', 'desktop'), diy, 'omo-guarded');
+    const { workspace, shellCalls } = createMemoryWorkspace({ 'src/retry.ts': 'export const n = 1;\n' });
+    let shellRun = 0;
+    workspace.execShell = async ({ command }) => {
+      shellCalls.push(command);
+      shellRun += 1;
+      const failFirst = shellRun === 1;
+      return {
+        ok: !failFirst, command, exitCode: failFirst ? 1 : 0,
+        stdout: failFirst ? '' : 'PASS', stderr: failFirst ? 'FAIL retry' : '',
+        truncated: false, durationMs: 5, timedOut: false, treeKilled: false, windowsHideApplied: true,
+      };
+    };
+
+    const h1 = computeLineHash2('export const n = 1;');
+    const h2 = computeLineHash2('export const n = 2;');
+    const { streamTurn } = createScriptedStream([
+      () => ({ toolCalls: [makeCall('n1', 'read_file', { path: 'src/retry.ts' })] }),
+      () => ({ toolCalls: [makeCall('n2', 'edit_file', { path: 'src/retry.ts', startAnchor: `1#${h1}`, newText: 'export const n = 2;' })] }),
+      () => ({ toolCalls: [makeCall('n3', 'exec_shell', { command: 'npx vitest run retry' })] }),
+      () => ({ text: '修改已完成，测试通过！' }),
+      (req) => {
+        const nudge = String(req.messages.at(-1)?.content ?? '');
+        expect(nudge).toContain('[GUARD:claim-receipt-verifier]');
+        expect(nudge).toContain('npx vitest run retry');
+        expect(nudge).toContain('exit=1');
+        expect(nudge).toContain('src/retry.ts');
+        expect(nudge).not.toContain('尚未运行');
+        expect(nudge).not.toContain('no verification command');
+        return { toolCalls: [makeCall('n4', 'exec_shell', { command: 'npx vitest run retry' })] };
+      },
+      () => ({ toolCalls: [makeCall('n5a', 'read_file', { path: 'src/retry.ts' }), makeCall('n5', 'edit_file', { path: 'src/retry.ts', startAnchor: `1#${h2}`, newText: 'export const n = 3;' })] }),
+      () => ({ text: '再次修改已完成！' }),
+      (req) => {
+        const nudge = String(req.messages.at(-1)?.content ?? '');
+        expect(nudge).toContain('[GUARD:claim-receipt-verifier]');
+        expect(nudge).toContain('尚未运行');
+        expect(nudge).toContain('src/retry.ts');
+        return { toolCalls: [makeCall('n6', 'exec_shell', { command: 'npx vitest run retry' })] };
+      },
+      () => ({ text: '全部测试通过！' }),
+    ]);
+
+    const res = await runAdaptiveAgentLoop({
+      prompt: '修复 src/retry.ts', sessionId: 'sess-nudge-reedit', model: WEAK_MODEL, decision, diy, streamTurn, workspace, maxTurns: 10,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.turnsExecuted).toBe(9);
+    expect(shellCalls).toHaveLength(3);
+    expect(res.entries.filter((e) => e.title === 'Claim-Receipt Verification Gate')).toHaveLength(2);
+    expect(res.entries.at(-1)?.receiptCheck?.passed).toBe(true);
   });
 });

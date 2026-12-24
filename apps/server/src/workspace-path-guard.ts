@@ -3,7 +3,6 @@
  * Author: Tanner
  */
 import { createHash } from 'node:crypto';
-import { lstatSync, realpathSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, parse, relative, resolve } from 'node:path';
 
@@ -11,6 +10,7 @@ export const FORBIDDEN_PATH_SEGMENTS = new Set([
   '.git',
   '.osmat',
   '.osmat-data',
+  '.agenthub',
   '.ssh',
   '.aws',
   '.gnupg',
@@ -19,22 +19,9 @@ export const FORBIDDEN_PATH_SEGMENTS = new Set([
   '.azure',
 ]);
 
-export const IGNORED_TREE_DIRS = new Set([
-  'node_modules',
-  '.git',
-  '.ssh',
-  '.aws',
-  '.gnupg',
-  '.kube',
-  'target',
-  'dist',
-  'build',
-  '.gradle',
-  '.osmat',
-  '.osmat-data',
-]);
+export const IGNORED_TREE_DIRS = new Set(['node_modules', 'target', 'dist', 'build', '.gradle', ...FORBIDDEN_PATH_SEGMENTS]);
 
-export const SENSITIVE_PREVIEW_BASENAMES: readonly RegExp[] = [
+const SENSITIVE_PREVIEW_BASENAMES: readonly RegExp[] = [
   /^(?:\.env(?:\..+)?|.+\.env)$/i,
   /^\.dev\.vars(?:\..+)?$/i,
   /^id_(?:rsa|dsa|ecdsa|ed25519|ed25519_sk)$/i,
@@ -49,16 +36,15 @@ const POSIX_PROTECTED_SYSTEM_DIRS: readonly string[] = [
   '/sys',
   '/dev',
   '/boot',
-  '/root',
   '/sbin',
-  '/usr/sbin',
+  '/usr',
   '/bin',
-  '/usr/bin',
   '/lib',
   '/lib64',
   '/run',
   '/var/run',
   '/System',
+  '/system',
   '/Library',
   '/private/etc',
   '/private/var/db',
@@ -68,27 +54,11 @@ export function canonicalizeSegment(seg: string): string {
   return seg.trim().replace(/[. ]+$/, '').toLowerCase();
 }
 
-export function hasNtfsAdsColon(rawPath: string): boolean {
-  if (!rawPath || !rawPath.includes(':')) return false;
-  const trimmed = rawPath.trim();
-  const parts = trimmed.split(/[/\\]+/).filter(Boolean);
-  for (let i = 0; i < parts.length; i += 1) {
-    const p = parts[i]!;
-    if (i === 0 && /^[a-zA-Z]:$/.test(p) && /^[a-zA-Z]:(?:[/\\]|$)/.test(trimmed)) continue;
-    if (p.includes(':')) return true;
-  }
-  return false;
-}
-
 export function hasForbiddenPathSegment(rawPath: string): boolean {
-  if (!rawPath) return false;
-  if (hasNtfsAdsColon(rawPath)) return true;
-  const parts = rawPath.split(/[/\\]+/);
-  for (let i = 0; i < parts.length; i += 1) {
-    const seg = canonicalizeSegment(parts[i]!);
-    if (FORBIDDEN_PATH_SEGMENTS.has(seg)) return true;
-  }
-  return false;
+  // The drive prefix is the only permitted colon (NTFS alternate data streams).
+  if (rawPath.trim().replace(/^[a-z]:(?=[/\\]|$)/i, '').includes(':')) return true;
+  if (/(?:^|[/\\])\.config[/\\]gcloud(?:[/\\]|$)/i.test(rawPath)) return true;
+  return rawPath.split(/[/\\]+/).some(part => FORBIDDEN_PATH_SEGMENTS.has(canonicalizeSegment(part)));
 }
 
 export function isSensitivePreviewFile(filePath: string): boolean {
@@ -104,27 +74,15 @@ export function makeWorkspaceId(absPath: string): string {
   return `ws-${slug}-${hash}`;
 }
 
-export function safeRealpath(target: string): string | null {
-  try {
-    return realpathSync(target);
-  } catch {
-    return null;
-  }
-}
-
-export function safeLstat(target: string): Stats | null {
-  try {
-    return lstatSync(target);
-  } catch {
-    return null;
-  }
+export function isRelativeEscape(rel: string): boolean {
+  return rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel);
 }
 
 export function isPathInsideRoot(realRoot: string, realTarget: string): boolean {
   const normRoot = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
   const normTarget = process.platform === 'win32' ? realTarget.toLowerCase() : realTarget;
   const rel = relative(normRoot, normTarget);
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  return !isRelativeEscape(rel);
 }
 
 export function expandHomeDir(rawPath: string): string {
@@ -154,26 +112,16 @@ export function hasInvalidPathChars(rawPath: string): boolean {
   return false;
 }
 
-export function isFilesystemRootPath(absPath: string): boolean {
-  const clean = resolve(absPath);
-  const root = parse(clean).root;
-  return Boolean(root) && clean === root;
-}
-
 export function isProtectedSystemPath(absPath: string): boolean {
   const clean = resolve(absPath);
-  const home = homedir();
-  if (home && isPathInsideRoot(resolve(home, '.config', 'gcloud'), clean)) {
-    return true;
-  }
   if (process.platform === 'win32') {
     const sysRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
     const drive = parse(sysRoot).root || 'C:\\';
     const winProtected = [
       sysRoot,
-      join(drive, 'Program Files'),
-      join(drive, 'Program Files (x86)'),
-      join(drive, 'ProgramData'),
+      process.env.ProgramFiles || join(drive, 'Program Files'),
+      process.env['ProgramFiles(x86)'] || join(drive, 'Program Files (x86)'),
+      process.env.ProgramData || join(drive, 'ProgramData'),
       join(drive, 'System Volume Information'),
       join(drive, '$Recycle.Bin'),
     ];

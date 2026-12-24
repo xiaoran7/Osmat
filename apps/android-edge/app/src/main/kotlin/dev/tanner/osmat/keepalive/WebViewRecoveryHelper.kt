@@ -3,6 +3,7 @@ package dev.tanner.osmat.keepalive
 import android.os.Handler
 import android.os.Looper
 import android.webkit.WebView
+import androidx.lifecycle.Lifecycle
 import kotlinx.serialization.json.JsonPrimitive
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -15,28 +16,100 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 internal object WebViewRecoveryHelper {
 
-    private const val RECOVERY_COOLDOWN_MS = 2_500L
-    private const val MAX_CONSECUTIVE_RECOVERIES = 4
+    internal const val RECOVERY_COOLDOWN_MS = 2_500L
+    internal const val MAX_CONSECUTIVE_RECOVERIES = 4
+    internal const val RECOVERY_WINDOW_RESET_MS = 120_000L
+    internal const val FALLBACK_BASE_URL = "http://127.0.0.1/"
     private const val RESUME_PROBE_TIMEOUT_MS = 1_800L
+
+    fun isHealthyLoopbackUrl(
+        url: String?,
+        loadedLoopbackPort: Int,
+        loopbackHost: String = LoopbackControlServer.LOOPBACK_HOST,
+    ): Boolean {
+        if (loadedLoopbackPort <= 0) return false
+        val raw = url?.trim() ?: return false
+        val expectedOrigin = "http://$loopbackHost:$loadedLoopbackPort"
+        return raw == expectedOrigin || raw.startsWith("$expectedOrigin/")
+    }
 
     fun shouldHotSyncTokenInsteadOfReload(
         boundPort: Int,
         loadedLoopbackPort: Int,
         currentUrl: String?,
         loopbackHost: String = LoopbackControlServer.LOOPBACK_HOST,
+    ): Boolean = boundPort > 0 && loadedLoopbackPort == boundPort &&
+        isHealthyLoopbackUrl(currentUrl, loadedLoopbackPort, loopbackHost)
+
+    fun isRetryAllowedOrigin(
+        currentUrl: String?,
+        loadedLoopbackPort: Int,
+        boundPort: Int = 0,
+        loopbackHost: String = LoopbackControlServer.LOOPBACK_HOST,
     ): Boolean {
-        if (boundPort <= 0 || loadedLoopbackPort != boundPort) return false
-        val expectedPrefix = "http://$loopbackHost:$boundPort/"
-        return currentUrl != null && currentUrl.startsWith(expectedPrefix)
+        val raw = currentUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        val activePort = boundPort.takeIf { it > 0 } ?: loadedLoopbackPort
+        if (WebViewSecurityPolicy.isTrustedBridgeOrigin(raw, activePort, loopbackHost)) return true
+        return loadedLoopbackPort == 0 && (raw == "http://$loopbackHost/" || raw == "http://$loopbackHost")
     }
+
+    fun effectiveConsecutiveRecoveries(
+        nowMs: Long,
+        lastRecoveryAtMs: Long,
+        consecutiveRecoveries: Int,
+    ): Int {
+        if (consecutiveRecoveries <= 0) return 0
+        if (lastRecoveryAtMs > 0L && (nowMs - lastRecoveryAtMs) >= RECOVERY_WINDOW_RESET_MS) return 0
+        return consecutiveRecoveries
+    }
+
+    fun nextConsecutiveRecoveries(
+        nowMs: Long,
+        lastRecoveryAtMs: Long,
+        consecutiveRecoveries: Int,
+    ): Int = effectiveConsecutiveRecoveries(nowMs, lastRecoveryAtMs, consecutiveRecoveries) + 1
 
     fun shouldAttemptAutoRecovery(
         nowMs: Long,
         lastRecoveryAtMs: Long,
         consecutiveRecoveries: Int,
     ): Boolean {
-        if (consecutiveRecoveries >= MAX_CONSECUTIVE_RECOVERIES) return false
+        val effectiveCount = effectiveConsecutiveRecoveries(nowMs, lastRecoveryAtMs, consecutiveRecoveries)
+        if (effectiveCount >= MAX_CONSECUTIVE_RECOVERIES) return false
         return lastRecoveryAtMs <= 0L || (nowMs - lastRecoveryAtMs) >= RECOVERY_COOLDOWN_MS
+    }
+
+    fun resolveRecoverySessionKey(
+        pendingDeepLinkSessionKey: String?,
+        floatingSessionKey: String?,
+        activeSessionKey: String?,
+    ): String? = listOf(pendingDeepLinkSessionKey, floatingSessionKey, activeSessionKey)
+        .firstNotNullOfOrNull { it?.trim()?.takeIf(String::isNotEmpty) }
+
+    fun shouldPauseRecoveredWebView(
+        lifecycleState: Lifecycle.State,
+        showingFloatingSession: Boolean,
+    ): Boolean = !lifecycleState.isAtLeast(Lifecycle.State.STARTED) && !showingFloatingSession
+
+    fun buildFallbackHtml(serverVersion: String = LoopbackControlServer.SERVER_VERSION): String {
+        val safeVer = serverVersion
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+            .replace("'", "&#39;")
+        return "<!doctype html><html style='color-scheme:light dark;font-family:system-ui'>" +
+            "<style>" +
+            "html{background:#F7F9FC;color:#121821}" +
+            "button{margin-top:16px;padding:10px 18px;border:0;border-radius:10px;background:#1F6F54;color:#FFFFFF;font:500 14px/1.2 system-ui;cursor:pointer}" +
+            "button:active{opacity:.85}" +
+            "@media(prefers-color-scheme:dark){html{background:#0E121B;color:#EEF2F8}button{background:#217A5C;color:#FFFFFF}}" +
+            "</style>" +
+            "<body style='margin:24px'>" +
+            "<h3 style='margin:0 0 8px;font-weight:600'>Osmat Edge v$safeVer</h3>" +
+            "<p style='margin:0;opacity:.82'>本地服务暂时不可用或正在启动，请点击重试重新连接。</p>" +
+            "<button type='button' id='osmat-retry-btn' onclick='window.OsmatAndroidBridge&&window.OsmatAndroidBridge.retryWorkbenchLoad&&window.OsmatAndroidBridge.retryWorkbenchLoad()'>重新连接</button>" +
+            "</body></html>"
     }
 
     fun buildSyncLoopbackTokenJs(token: String): String {

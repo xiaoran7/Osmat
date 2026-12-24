@@ -167,12 +167,16 @@ export class DovetPluginStore {
       }
     }
 
+    const hasCustomServerOverride = Boolean(this.config.serverUrl.trim());
+    const canUseUnpairedAuth =
+      !hasCustomServerOverride &&
+      (serverUrl === DOVET_DEFAULT_SERVER_URL || hasSameUrlOrigin(serverUrl, DOVET_DEFAULT_SERVER_URL));
     let authCode = this.config.authCode.trim();
     if (!authCode) {
-      if (envAuth && (!envUrl || hasSameUrlOrigin(serverUrl, envUrl))) {
+      if (envAuth && (envUrl ? hasSameUrlOrigin(serverUrl, envUrl) : canUseUnpairedAuth)) {
         authCode = envAuth;
         if (configSource === 'default') configSource = 'env';
-      } else if (local?.authCode && (!local.serverUrl || hasSameUrlOrigin(serverUrl, local.serverUrl))) {
+      } else if (local?.authCode && (local.serverUrl ? hasSameUrlOrigin(serverUrl, local.serverUrl) : canUseUnpairedAuth)) {
         authCode = local.authCode;
         if (configSource === 'default') configSource = 'local-file';
       }

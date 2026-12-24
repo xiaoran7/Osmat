@@ -2,6 +2,7 @@
 // Osmat v2.6.5 — Per-Launch Hub Auth Token, Graceful WAL Shutdown, Watchdog, Driver Lookup & Desktop Notifications
 
 use crate::host_runtime::{ensure_local_hub_online, generate_csprng_hex_token, is_local_hub_healthy};
+use crate::power_wake::{global_wake, PowerWakeSignal};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -119,6 +120,46 @@ pub fn request_graceful_hub_shutdown(port: u16, api_token: &str, shutdown_token:
     http_status_is_200(&buf)
 }
 
+fn run_hub_watchdog_loop<P, R>(
+    stop_flag: &AtomicBool,
+    wake: &PowerWakeSignal,
+    mut probe_healthy: P,
+    mut recover_hub: R,
+) where
+    P: FnMut() -> bool,
+    R: FnMut(),
+{
+    let mut consecutive_failures = 0u32;
+    let mut healthy_streak = 0u32;
+    loop {
+        let wait_secs = if healthy_streak >= 3 {
+            30
+        } else if healthy_streak >= 1 {
+            15
+        } else {
+            5
+        };
+        let _ = wake.wait_or_wake(Duration::from_secs(wait_secs));
+        if stop_flag.load(Ordering::SeqCst) {
+            break;
+        }
+        if probe_healthy() {
+            consecutive_failures = 0;
+            healthy_streak = healthy_streak.saturating_add(1);
+            continue;
+        }
+        healthy_streak = 0;
+        consecutive_failures = consecutive_failures.saturating_add(1);
+        if consecutive_failures > 5 {
+            let _ = wake.wait_or_wake(Duration::from_secs(15));
+            if stop_flag.load(Ordering::SeqCst) {
+                return;
+            }
+        }
+        recover_hub();
+    }
+}
+
 pub fn spawn_hub_watchdog_once(stop_flag: &'static AtomicBool) {
     if HUB_WATCHDOG_STARTED
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -129,33 +170,17 @@ pub fn spawn_hub_watchdog_once(stop_flag: &'static AtomicBool) {
     let _ = thread::Builder::new()
         .name("osmat-hub-watchdog".to_string())
         .spawn(move || {
-            let mut consecutive_failures = 0u32;
-            let mut healthy_streak = 0u32;
-            loop {
-                let wait_secs = if healthy_streak >= 3 { 30 } else if healthy_streak >= 1 { 15 } else { 5 };
-                thread::sleep(Duration::from_secs(wait_secs));
-                if stop_flag.load(Ordering::SeqCst) {
-                    break;
-                }
-                if is_local_hub_healthy(600)
-                    && verify_local_hub_token_accepted(4390, local_hub_api_token(), 600)
-                {
-                    consecutive_failures = 0;
-                    healthy_streak = healthy_streak.saturating_add(1);
-                    continue;
-                }
-                healthy_streak = 0;
-                consecutive_failures = consecutive_failures.saturating_add(1);
-                if consecutive_failures > 5 {
-                    for _ in 0..15 {
-                        thread::sleep(Duration::from_secs(1));
-                        if stop_flag.load(Ordering::SeqCst) {
-                            return;
-                        }
-                    }
-                }
-                let _ = ensure_local_hub_online();
-            }
+            run_hub_watchdog_loop(
+                stop_flag,
+                global_wake(),
+                || {
+                    is_local_hub_healthy(600)
+                        && verify_local_hub_token_accepted(4390, local_hub_api_token(), 600)
+                },
+                || {
+                    let _ = ensure_local_hub_online();
+                },
+            );
         });
 }
 
@@ -208,5 +233,54 @@ mod tests {
         });
         assert!(!verify_local_hub_token_accepted(port2, "wrong", 500));
         let _ = handle2.join();
+    }
+
+    #[test]
+    fn watchdog_wakes_under_100ms_on_power_resume_instead_of_sleeping_30s() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(PowerWakeSignal::new(Duration::from_millis(5)));
+        let probes = Arc::new(AtomicUsize::new(0));
+
+        let stop_t = Arc::clone(&stop);
+        let wake_t = Arc::clone(&wake);
+        let probes_t = Arc::clone(&probes);
+
+        let handle = thread::spawn(move || {
+            run_hub_watchdog_loop(
+                &stop_t,
+                &wake_t,
+                || {
+                    probes_t.fetch_add(1, Ordering::SeqCst);
+                    true
+                },
+                || {},
+            );
+        });
+
+        for expected in 1..=4 {
+            thread::sleep(Duration::from_millis(12));
+            let triggered = Instant::now();
+            assert!(wake.notify_resume());
+            while probes.load(Ordering::SeqCst) < expected {
+                assert!(
+                    triggered.elapsed() < Duration::from_millis(100),
+                    "watchdog did not wake within 100ms on resume #{expected}"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        let stop_at = Instant::now();
+        wake.notify_immediate();
+        handle.join().expect("watchdog should exit cleanly");
+        assert!(
+            stop_at.elapsed() < Duration::from_millis(100),
+            "watchdog did not exit within 100ms on stop signal"
+        );
     }
 }

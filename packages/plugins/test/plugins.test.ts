@@ -171,4 +171,174 @@ describe('@osmat/plugins', () => {
     expect(protoPruned.profile.tierOverrides['model-a']).toBe('workhorse');
     expect(Object.prototype.hasOwnProperty.call(protoPruned.profile.tierOverrides, '__proto__')).toBe(false);
   });
+
+  it('preserves base profile collections when all incoming leaves are pruned, while honoring explicit empty overrides', () => {
+    const baseProfile = {
+      ...DEFAULT_DIY_PROFILE,
+      tierOverrides: { 'gpt-5.4': 'frontier' as const },
+    };
+
+    const badGuards = parseAndPruneDiyJsonc('{"forcedGuards": ["nonexistent-guard"]}', baseProfile);
+    expect(badGuards.profile.forcedGuards).toEqual(baseProfile.forcedGuards);
+    expect(badGuards.diagnostics).toEqual([
+      expect.objectContaining({ path: 'forcedGuards[0]', action: 'pruned_invalid_leaf' }),
+    ]);
+
+    const badPlugins = parseAndPruneDiyJsonc('{"enabledPlugins": ["INVALID PLUGIN!"]}', baseProfile);
+    expect(badPlugins.profile.enabledPlugins).toEqual(baseProfile.enabledPlugins);
+    expect(badPlugins.diagnostics).toEqual([
+      expect.objectContaining({ path: 'enabledPlugins[0]', action: 'pruned_invalid_leaf' }),
+    ]);
+
+    const badSameKeyTier = parseAndPruneDiyJsonc('{"tierOverrides": {"gpt-5.4": "bogus-tier"}}', baseProfile);
+    expect(badSameKeyTier.profile.tierOverrides).toEqual({ 'gpt-5.4': 'frontier' });
+    expect(badSameKeyTier.diagnostics).toEqual([
+      expect.objectContaining({ path: 'tierOverrides.gpt-5.4', action: 'pruned_invalid_leaf' }),
+    ]);
+
+    const badOtherKeyTier = parseAndPruneDiyJsonc('{"tierOverrides": {"other-model": "bogus-tier"}}', baseProfile);
+    expect(badOtherKeyTier.profile.tierOverrides).toEqual({ 'gpt-5.4': 'frontier' });
+    expect(badOtherKeyTier.diagnostics).toEqual([
+      expect.objectContaining({ path: 'tierOverrides.other-model', action: 'pruned_invalid_leaf' }),
+    ]);
+
+    const explicitEmpty = parseAndPruneDiyJsonc(
+      '{"forcedGuards": [], "enabledPlugins": [], "tierOverrides": {}}',
+      baseProfile,
+    );
+    expect(explicitEmpty.profile.forcedGuards).toEqual([]);
+    expect(explicitEmpty.profile.enabledPlugins).toEqual([]);
+    expect(explicitEmpty.profile.tierOverrides).toEqual({});
+    expect(explicitEmpty.diagnostics).toEqual([]);
+
+    const mixed = parseAndPruneDiyJsonc(
+      JSON.stringify({
+        forcedGuards: ['read-before-write-lock', 'bad-guard'],
+        enabledPlugins: ['magpie', 'BAD!'],
+        tierOverrides: {
+          'gpt-5.4': 'bogus-tier',
+          'local/qwen3-8b-termux': 'workhorse',
+        },
+      }),
+      baseProfile,
+    );
+    expect(mixed.profile.forcedGuards).toEqual(['read-before-write-lock']);
+    expect(mixed.profile.enabledPlugins).toEqual(['magpie']);
+    expect(mixed.profile.tierOverrides).toEqual({
+      'gpt-5.4': 'frontier',
+      'local/qwen3-8b-termux': 'workhorse',
+    });
+    expect(mixed.diagnostics.map((d) => d.path)).toEqual([
+      'tierOverrides.gpt-5.4',
+      'forcedGuards[1]',
+      'enabledPlugins[1]',
+    ]);
+  });
+
+  it('rejects URLs with embedded credentials or :3430 control port, omits empty magpie_price, guards capacity, and supports hermes alias', () => {
+    const baseProfile = {
+      ...DEFAULT_DIY_PROFILE,
+      selfHostedSiteUrl: 'https://hub.example.com',
+      liveApiEndpoint: 'https://api.example.com/v1',
+    };
+
+    const credentialedUrls = [
+      'https://user:secret@api.example.com/v1',
+      'https://user@api.example.com/v1',
+      'https://:secret@api.example.com/v1',
+    ];
+
+    for (const badUrl of credentialedUrls) {
+      const liveRes = parseAndPruneDiyJsonc(JSON.stringify({ liveApiEndpoint: badUrl }), baseProfile);
+      expect(liveRes.profile.liveApiEndpoint).toBe(baseProfile.liveApiEndpoint);
+      expect(liveRes.diagnostics).toHaveLength(1);
+      expect(liveRes.diagnostics[0]).toMatchObject({
+        path: 'liveApiEndpoint',
+        action: 'pruned_invalid_leaf',
+      });
+      expect(liveRes.diagnostics[0]?.message).toContain('embedded credentials');
+
+      const siteRes = parseAndPruneDiyJsonc(JSON.stringify({ selfHostedSiteUrl: badUrl }), baseProfile);
+      expect(siteRes.profile.selfHostedSiteUrl).toBe(baseProfile.selfHostedSiteUrl);
+      expect(siteRes.diagnostics).toHaveLength(1);
+      expect(siteRes.diagnostics[0]).toMatchObject({
+        path: 'selfHostedSiteUrl',
+        action: 'pruned_invalid_leaf',
+      });
+      expect(siteRes.diagnostics[0]?.message).toContain('embedded credentials');
+    }
+
+    const controlPortPruned = parseAndPruneDiyJsonc('{"liveApiEndpoint": "http://127.0.0.1:3430"}');
+    expect(controlPortPruned.profile.liveApiEndpoint).toBe('');
+    expect(controlPortPruned.diagnostics.some((d) => d.path === 'liveApiEndpoint')).toBe(true);
+
+    const emptyPrice = classifyMagpieModel({
+      id: 'openai/unknown-meta',
+      magpie_price: {},
+      context_window: 0,
+      max_output_tokens: -1,
+    });
+    expect(emptyPrice.price).toBeUndefined();
+    expect(emptyPrice.contextWindow).toBe(128_000);
+    expect(emptyPrice.maxOutputTokens).toBe(8_192);
+
+    const freeModel = classifyMagpieModel({
+      id: 'local/free-model',
+      magpie_price: { input: 0, output: 0 },
+    });
+    expect(freeModel.price).toEqual({ input: 0, output: 0 });
+
+    const hermesAlias = getDefaultPluginManifests(['hermes']);
+    expect(hermesAlias.find((m) => m.id === 'hermes-cloud')?.enabled).toBe(true);
+  });
+
+  it('normalizes capitalized owned_by for wire protocol and never demotes frontier models via display_name speed labels', () => {
+    const anthropicCap = classifyMagpieModel({
+      id: 'anthropic/claude-opus-4-6',
+      display_name: 'Claude Opus 4.6 Fast',
+      owned_by: 'Anthropic',
+      reasoning: true,
+      supported_reasoning_levels: [{ effort: 'high' }, { effort: 'xhigh' }],
+      context_window: 1_000_000,
+      max_output_tokens: 64_000,
+      magpie_price: { input: 5, output: 25 },
+    });
+    expect(anthropicCap.preferredWireApi).toBe('anthropic-messages');
+    expect(anthropicCap.tier).toBe('frontier');
+    expect(anthropicCap.tierScore).toBeGreaterThanOrEqual(75);
+
+    const edgeDisplay = classifyMagpieModel({
+      id: 'openai/gpt-5.4-pro',
+      display_name: 'GPT-5.4 Pro Edge',
+      owned_by: 'OpenAI',
+      reasoning: true,
+      supported_reasoning_levels: [{ effort: 'high' }, { effort: 'xhigh' }],
+      context_window: 400_000,
+      max_output_tokens: 64_000,
+      native_endpoints: ['/v1/responses'],
+      magpie_price: { input: 10, output: 40 },
+    });
+    expect(edgeDisplay.tier).toBe('frontier');
+
+    const googleCap = classifyMagpieModel({
+      id: 'google/gemini-2.5-pro',
+      display_name: 'Gemini 2.5 Pro',
+      owned_by: 'Google',
+      reasoning: true,
+    });
+    expect(googleCap.preferredWireApi).toBe('gemini-generate-content');
+
+    const slugDemoted = classifyMagpieModel({
+      id: 'openai/gpt-5-mini',
+      display_name: 'GPT-5 Mini',
+      owned_by: 'OpenAI',
+      reasoning: false,
+      context_window: 128_000,
+      max_output_tokens: 16_384,
+      magpie_price: { input: 0.15, output: 0.6 },
+      native_endpoints: ['/v1/responses'],
+    });
+    expect(slugDemoted.tier).toBe('fast_weak');
+    expect(slugDemoted.tierReasons.some((r) => r.includes('fast-weak-tokens(mini)'))).toBe(true);
+  });
 });

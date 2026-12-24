@@ -5,11 +5,12 @@
  * Author: Tanner
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ArbiterWorkspaceOps, RepoArbiter, resolveCanonicalRepoIdentity } from '../src/repo-arbiter.js';
+import { copyWorktreeIncludes } from '../src/worktree-git-helpers.js';
 import { WorktreeSlotManager } from '../src/worktree-slot-manager.js';
 import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
@@ -188,6 +189,204 @@ describe('RepoArbiter & ArbiterWorkspaceOps (Anti-Clobber & Anti-Revert Kernel)'
     const lock3 = arbiter.acquireResourceLock({ repoKey, resourceName: 'vitest', holderRunId: 'run-3' });
     expect(lock3.ok).toBe(true);
   });
+
+  it('enforces readonly non-git and scoped_shared writeScope/hotspot shell guards via RepoArbiter', async () => {
+    const repo = initRealGitRepo();
+    const arbiter = new RepoArbiter();
+    activeClosables.push(arbiter);
+    const { repoKey } = resolveCanonicalRepoIdentity(repo);
+    const sharedOps = new NodeWorkspaceOperations(repo);
+
+    arbiter.acquireLease({
+      runId: 'run-ro', repoKey, workspacePath: repo, mode: 'readonly',
+      agentLabel: 'RO', taskTitle: 'Inspect', writeScope: { allowGlobs: [] },
+    });
+    const roOps = new ArbiterWorkspaceOps(sharedOps, { arbiter, runId: 'run-ro', repoKey });
+    expect((await roOps.execShell({ command: 'echo leak > src/auth.ts' })).error).toContain('READONLY_MODE');
+    expect((await roOps.execShell({ command: 'cat src/auth.ts 2>&1' })).ok).toBe(true);
+
+    arbiter.acquireLease({
+      runId: 'run-sc', repoKey, workspacePath: repo, mode: 'scoped_shared',
+      agentLabel: 'SC', taskTitle: 'Auth only', writeScope: { allowGlobs: ['src/auth.ts'] },
+    });
+    const scOps = new ArbiterWorkspaceOps(sharedOps, { arbiter, runId: 'run-sc', repoKey });
+    expect((await scOps.execShell({ command: 'git mv src/shared.ts src/shared2.ts' })).error).toContain('OUT_OF_SCOPE');
+    expect((await scOps.execShell({ command: 'echo leak > src/shared.ts' })).error).toContain('OUT_OF_SCOPE');
+    expect((await scOps.execShell({ command: 'echo ok >> src/auth.ts' })).ok).toBe(true);
+    expect(readFileSync(join(repo, 'src', 'shared.ts'), 'utf8')).toContain('VERSION = 1');
+
+    arbiter.releaseLease('run-sc');
+    arbiter.acquireLease({
+      runId: 'run-wild', repoKey, workspacePath: repo, mode: 'scoped_shared',
+      agentLabel: 'Wild', taskTitle: 'Wildcard', writeScope: { allowGlobs: ['**'] },
+    });
+    const wildCheck = arbiter.checkShellCommand({ runId: 'run-wild', repoKey, command: 'echo "{}" > package.json' });
+    expect(wildCheck.allowed).toBe(false);
+    expect(wildCheck.code).toBe('HOTSPOT_PROTECTED');
+  });
+
+  function setupSharedPair(prefix: string, taskA: [string, string], taskB: [string, string]) {
+    const repo = initRealGitRepo();
+    const dataDir = makeTempDir(prefix);
+    const arbiter = new RepoArbiter(dataDir);
+    activeClosables.push(arbiter);
+    const { repoKey } = resolveCanonicalRepoIdentity(repo);
+    const sharedOps = new NodeWorkspaceOperations(repo, { dataDir });
+    arbiter.acquireLease({
+      runId: 'run-a', repoKey, workspacePath: repo, mode: 'scoped_shared',
+      agentLabel: 'Agent-A', taskTitle: taskA[0], intentSummary: taskA[1],
+      writeScope: { allowGlobs: ['src/**'] }, force: true,
+    });
+    arbiter.acquireLease({
+      runId: 'run-b', repoKey, workspacePath: repo, mode: 'scoped_shared',
+      agentLabel: 'Agent-B', taskTitle: taskB[0], intentSummary: taskB[1],
+      writeScope: { allowGlobs: ['src/**'] }, force: true,
+    });
+    return {
+      repo, arbiter, repoKey, sharedOps,
+      opsA: new ArbiterWorkspaceOps(sharedOps, { arbiter, runId: 'run-a', repoKey }),
+      opsB: new ArbiterWorkspaceOps(sharedOps, { arbiter, runId: 'run-b', repoKey }),
+    };
+  }
+
+  it('serializes concurrent writeFile/new-file/editFile on same path with winner intent and avoids generic Stale readToken', async () => {
+    const { repo, opsA, opsB } = setupSharedPair(
+      'osmat-arbiter-race-a-',
+      ['Auth Refresh', 'Preserve alpha auth refresh'],
+      ['Auth Logging', 'Preserve beta auth logging'],
+    );
+    await Promise.all([opsA.readFile({ path: 'src/auth.ts' }), opsB.readFile({ path: 'src/auth.ts' })]);
+    const [resA, resB] = await Promise.all([
+      opsA.writeFile({ path: './src/auth.ts', content: 'export function login() {\n  return "alpha";\n}\n' }),
+      opsB.writeFile({ path: 'src\\auth.ts', content: 'export function login() {\n  return "beta";\n}\n' }),
+    ]);
+    expect([resA.ok, resB.ok].filter(Boolean)).toHaveLength(1);
+    const loser = resA.ok ? resB : resA;
+    expect(loser.error).toContain('STALE_READ_CONFLICT');
+    expect(loser.error).toContain(resA.ok ? 'Auth Refresh' : 'Auth Logging');
+    expect(loser.error).toContain(resA.ok ? 'Preserve alpha auth refresh' : 'Preserve beta auth logging');
+    expect(readFileSync(join(repo, 'src', 'auth.ts'), 'utf8')).toContain(resA.ok ? '"alpha"' : '"beta"');
+
+    // Concurrent new-file creation
+    const [nA, nB] = await Promise.all([
+      opsA.writeFile({ path: 'src/cache.ts', content: 'export const CACHE = "alpha";\n' }),
+      opsB.writeFile({ path: 'src/cache.ts', content: 'export const CACHE = "beta";\n' }),
+    ]);
+    expect([nA.ok, nB.ok].filter(Boolean)).toHaveLength(1);
+    const nLoser = nA.ok ? nB : nA;
+    expect(nLoser.error).toContain('STALE_READ_CONFLICT');
+    expect(nLoser.error).toContain(nA.ok ? 'Preserve alpha auth refresh' : 'Preserve beta auth logging');
+
+    // Shared readToken on concurrent writeFile and editFile
+    const [r1A, r1B] = await Promise.all([opsA.readFile({ path: 'src/auth.ts' }), opsB.readFile({ path: 'src/auth.ts' })]);
+    const [wA, wB] = await Promise.all([
+      opsA.writeFile({ path: 'src/auth.ts', content: 'export function login() {\n  return "w-a";\n}\n', readToken: r1A.readToken }),
+      opsB.writeFile({ path: 'src/auth.ts', content: 'export function login() {\n  return "w-b";\n}\n', readToken: r1B.readToken }),
+    ]);
+    expect([wA.ok, wB.ok].filter(Boolean)).toHaveLength(1);
+    const wLoser = wA.ok ? wB : wA;
+    expect(wLoser.error).toContain('STALE_READ_CONFLICT');
+    expect(wLoser.error).not.toContain('Stale readToken');
+
+    const [r2A, r2B] = await Promise.all([opsA.readFile({ path: 'src/shared.ts' }), opsB.readFile({ path: 'src/shared.ts' })]);
+    const [eA, eB] = await Promise.all([
+      opsA.editFile({ path: 'src/shared.ts', oldText: 'MODE = "base"', newText: 'MODE = "edit-a"', readToken: r2A.readToken }),
+      opsB.editFile({ path: 'src/shared.ts', oldText: 'MODE = "base"', newText: 'MODE = "edit-b"', readToken: r2B.readToken }),
+    ]);
+    expect([eA.ok, eB.ok].filter(Boolean)).toHaveLength(1);
+    const eLoser = eA.ok ? eB : eA;
+    expect(eLoser.error).toContain('STALE_READ_CONFLICT');
+    expect(eLoser.error).not.toContain('Stale readToken');
+  });
+
+  it('serializes deleteFile vs writeFile in both orderings and allows recreating historical deleted files once deleter lease ends', async () => {
+    const { repo, arbiter, repoKey, sharedOps, opsA, opsB } = setupSharedPair(
+      'osmat-arbiter-race-d-',
+      ['Remove Legacy File', 'Delete deprecated module'],
+      ['Patch Legacy File', 'Update legacy module export'],
+    );
+    await Promise.all([opsA.readFile({ path: 'src/auth.ts' }), opsB.readFile({ path: 'src/auth.ts' })]);
+    const [del1, wr1] = await Promise.all([
+      opsA.deleteFile({ path: 'src/auth.ts' }),
+      opsB.writeFile({ path: 'src/auth.ts', content: 'export function login() {\n  return "resurrected";\n}\n' }),
+    ]);
+    expect([del1.ok, wr1.ok].filter(Boolean)).toHaveLength(1);
+    const loser1 = del1.ok ? wr1 : del1;
+    expect(loser1.error).toContain('STALE_READ_CONFLICT');
+    expect(loser1.error).toContain(del1.ok ? 'Delete deprecated module' : 'Update legacy module export');
+    expect(existsSync(join(repo, 'src', 'auth.ts'))).toBe(!del1.ok);
+
+    await Promise.all([opsA.readFile({ path: 'src/shared.ts' }), opsB.readFile({ path: 'src/shared.ts' })]);
+    const [wr2, del2] = await Promise.all([
+      opsB.writeFile({ path: 'src/shared.ts', content: 'export const VERSION = 99;\n' }),
+      opsA.deleteFile({ path: 'src/shared.ts' }),
+    ]);
+    expect([wr2.ok, del2.ok].filter(Boolean)).toHaveLength(1);
+    const loser2 = wr2.ok ? del2 : wr2;
+    expect(loser2.error).toContain('STALE_READ_CONFLICT');
+    expect(existsSync(join(repo, 'src', 'shared.ts'))).toBe(wr2.ok);
+
+    // Ensure src/obsolete.ts is deleted by active run-a: unread run-c is blocked while run-a holds active lease,
+    // and can rebuild src/obsolete.ts without livelock once run-a releases its lease!
+    const created = await opsA.writeFile({ path: 'src/obsolete.ts', content: 'export const OLD = 1;\n' });
+    expect(created.ok).toBe(true);
+    const removed = await opsA.deleteFile({ path: 'src/obsolete.ts' });
+    expect(removed.ok).toBe(true);
+    arbiter.acquireLease({
+      runId: 'run-c', repoKey, workspacePath: repo, mode: 'scoped_shared',
+      agentLabel: 'Agent-C', taskTitle: 'Rebuild Module', intentSummary: 'Recreate obsolete module',
+      writeScope: { allowGlobs: ['src/**'] }, force: true,
+    });
+    const opsC = new ArbiterWorkspaceOps(sharedOps, { arbiter, runId: 'run-c', repoKey });
+    const blockedWhileActive = await opsC.writeFile({ path: 'src/obsolete.ts', content: 'export const NEW = 2;\n' });
+    expect(blockedWhileActive.ok).toBe(false);
+    expect(blockedWhileActive.error).toContain('STALE_READ_CONFLICT');
+
+    arbiter.releaseLease('run-a');
+    const rebuiltAfterRelease = await opsC.writeFile({ path: 'src/obsolete.ts', content: 'export const NEW = 2;\n' });
+    expect(rebuiltAfterRelease.ok).toBe(true);
+    expect(readFileSync(join(repo, 'src', 'obsolete.ts'), 'utf8')).toContain('NEW = 2');
+  });
+
+  it('keeps disjoint files parallel and releases path locks after thrown errors', async () => {
+    const repo = initRealGitRepo();
+    const arbiter = new RepoArbiter();
+    activeClosables.push(arbiter);
+    const { repoKey } = resolveCanonicalRepoIdentity(repo);
+    const realOps = new NodeWorkspaceOperations(repo);
+
+    let enteredCount = 0;
+    let releaseBoth!: () => void;
+    const bothEntered = new Promise<void>((resolveBarrier) => { releaseBoth = resolveBarrier; });
+    const delayedInner: typeof realOps = Object.create(realOps);
+    delayedInner.writeFile = async (params) => {
+      enteredCount += 1;
+      if (enteredCount === 2) releaseBoth();
+      await Promise.race([
+        bothEntered,
+        new Promise<void>((_, reject) => setTimeout(() => reject(new Error('Disjoint files were unexpectedly serialized')), 500)),
+      ]);
+      return realOps.writeFile(params);
+    };
+    const [dA, dB] = await Promise.all([
+      new ArbiterWorkspaceOps(delayedInner, { arbiter, runId: 'run-a', repoKey }).writeFile({ path: 'src/disjoint-a.ts', content: 'export const A = 1;\n' }),
+      new ArbiterWorkspaceOps(delayedInner, { arbiter, runId: 'run-b', repoKey }).writeFile({ path: 'src/disjoint-b.ts', content: 'export const B = 2;\n' }),
+    ]);
+    expect(dA.ok && dB.ok).toBe(true);
+    expect(enteredCount).toBe(2);
+
+    let shouldThrow = true;
+    const flakyInner: typeof realOps = Object.create(realOps);
+    flakyInner.writeFile = async (params) => {
+      if (shouldThrow) { shouldThrow = false; throw new Error('Simulated disk I/O failure'); }
+      return realOps.writeFile(params);
+    };
+    const flakyOps = new ArbiterWorkspaceOps(flakyInner, { arbiter, runId: 'run-f', repoKey });
+    await expect(flakyOps.writeFile({ path: 'src/auth.ts', content: 'export const BROKEN = 1;\n' })).rejects.toThrow('Simulated disk I/O failure');
+    const recovered = await flakyOps.writeFile({ path: 'src/auth.ts', content: 'export const RECOVERED = 2;\n' });
+    expect(recovered.ok).toBe(true);
+    expect(readFileSync(join(repo, 'src', 'auth.ts'), 'utf8')).toContain('RECOVERED = 2');
+  });
 });
 
 describe('WorktreeSlotManager (Real Git Worktree, Junction Safety, Radar & Sequential Merge)', () => {
@@ -270,9 +469,219 @@ describe('WorktreeSlotManager (Real Git Worktree, Junction Safety, Radar & Seque
 
     await mgr.removeSlot(s3.slotId);
   });
+
+  it('handles UTF-8 filenames and git mv renames via NUL-delimited porcelain and diff queries', async () => {
+    const repo = initRealGitRepo();
+    const worktreesRoot = makeTempDir('osmat-wt-utf8-');
+    const arbiter = new RepoArbiter();
+    activeClosables.push(arbiter);
+    const mgr = new WorktreeSlotManager({ arbiter, worktreesRoot });
+    activeClosables.push(mgr);
+
+    // Main dirty scan must return unescaped UTF-8 paths
+    const mainUtf8 = join(repo, 'src', '临时草稿.ts');
+    writeFileSync(mainUtf8, 'export const DRAFT = true;\n', 'utf8');
+    expect(await mgr.scanMainDirtyFiles(repo)).toContain('src/临时草稿.ts');
+    rmSync(mainUtf8, { force: true });
+
+    const slot = (await mgr.createSlot({ repoPath: repo, taskTitle: 'UTF8 Rename Test', intentSummary: 'Add UTF-8 file and rename tracked file' })).slot!;
+    writeFileSync(join(slot.worktreePath, 'src', '中文 配置.ts'), 'export const LOCALE = "zh-CN";\n', 'utf8');
+    execFileSync('git', ['mv', 'src/auth.ts', 'src/登录 服务.ts'], { cwd: slot.worktreePath, windowsHide: true, stdio: 'pipe' });
+
+    const inspected = await mgr.inspectSlotChanges(slot);
+    expect(inspected.changedFiles).toContain('src/中文 配置.ts');
+    expect(inspected.changedFiles).toContain('src/auth.ts');
+    expect(inspected.changedFiles).toContain('src/登录 服务.ts');
+    execFileSync('git', ['commit', '-m', 'rename'], { cwd: slot.worktreePath, windowsHide: true, stdio: 'pipe' });
+    const sibling = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Old path' })).slot!;
+    writeFileSync(join(sibling.worktreePath, 'src/auth.ts'), 'edited');
+    const radar = await mgr.scanOverlapRadar(repo);
+    expect(radar.slots.find((item) => item.slotId === slot.slotId)?.changedFiles)
+      .toEqual(expect.arrayContaining(['src/auth.ts', 'src/登录 服务.ts']));
+    expect(radar.overlaps.some((item) => item.relPath === 'src/auth.ts')).toBe(true);
+    await mgr.removeSlot(sibling.slotId);
+
+    const merged = await mgr.mergeSlot(slot.slotId);
+    expect(merged.ok).toBe(true);
+    expect(merged.cleanedUp).toBe(true);
+    expect(existsSync(join(repo, 'src', '中文 配置.ts'))).toBe(true);
+    expect(existsSync(join(repo, 'src', '登录 服务.ts'))).toBe(true);
+    expect(existsSync(join(repo, 'src', 'auth.ts'))).toBe(false);
+  });
+
+  function linkedFixture() {
+    const repo = initRealGitRepo();
+    const git = (args: string[]) => execFileSync('git', args, { cwd: repo, windowsHide: true, stdio: 'pipe' });
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n');
+    writeFileSync(join(repo, 'package-lock.json'), '{}');
+    git(['add', '.']);
+    git(['commit', '-m', 'lockfile']);
+    mkdirSync(join(repo, 'node_modules'));
+    writeFileSync(join(repo, 'node_modules/sentinel'), 'keep');
+    const arbiter = new RepoArbiter();
+    const mgr = new WorktreeSlotManager({ arbiter, worktreesRoot: makeTempDir('osmat-wt-restore-') });
+    activeClosables.push(arbiter, mgr);
+    const rejectMerge = () => {
+      const hook = join(repo, '.git/hooks/pre-merge-commit');
+      writeFileSync(hook, '#!/bin/sh\nexit 1\n');
+      chmodSync(hook, 0o755);
+      git(['config', 'core.hooksPath', join(repo, '.git/hooks')]);
+    };
+    return { repo, mgr, arbiter, rejectMerge };
+  }
+
+  it('restores only previously linked dependencies on retained worktrees and failed merges', async () => {
+    const { repo, mgr, rejectMerge } = linkedFixture();
+    for (const linkNodeModules of [true, false]) {
+      const taskTitle = linkNodeModules ? 'linked' : 'unlinked';
+      const slot = (await mgr.createSlot({ repoPath: repo, taskTitle, linkNodeModules })).slot!;
+      writeFileSync(join(slot.worktreePath, taskTitle), 'changed');
+      expect(await mgr.mergeSlot(slot.slotId, { cleanupAfterMerge: false })).toMatchObject({ ok: true, cleanedUp: false });
+      expect(mgr.getSlot(slot.slotId)?.status).toBe('merged');
+      expect(existsSync(join(slot.worktreePath, 'node_modules/sentinel'))).toBe(linkNodeModules);
+    }
+    const slot = (await mgr.createSlot({ repoPath: repo, taskTitle: 'rejected' })).slot!;
+    writeFileSync(join(slot.worktreePath, 'rejected'), 'blocked');
+    rejectMerge();
+    expect(await mgr.mergeSlot(slot.slotId)).toMatchObject({ ok: false, code: 'MERGE_FAILED' });
+    expect(mgr.getSlot(slot.slotId)?.status).toBe('conflict');
+    expect(existsSync(join(slot.worktreePath, 'node_modules/sentinel'))).toBe(true);
+    expect(await mgr.scanMainDirtyFiles(repo)).toEqual([]);
+  });
+
+  it('keeps the slot and lease on Git query or link restoration failure', async () => {
+    const { repo, mgr, arbiter, rejectMerge } = linkedFixture();
+    const slot = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Change lockfile', ownerRunId: 'query' })).slot!;
+    const gitFile = join(slot.worktreePath, '.git');
+    const saved = join(slot.worktreePath, 'saved-gitdir');
+    renameSync(gitFile, saved);
+    expect((await mgr.mergeSlot(slot.slotId)).ok).toBe(false);
+    expect(arbiter.getLease('query')).toBeTruthy();
+    renameSync(saved, gitFile);
+
+    writeFileSync(join(slot.worktreePath, 'package-lock.json'), '{"updated":true}');
+    rejectMerge();
+    expect(await mgr.mergeSlot(slot.slotId)).toMatchObject({ ok: false, code: 'LINK_RESTORE_FAILED' });
+    expect(mgr.getSlot(slot.slotId)).toMatchObject({ status: 'error', linkedNodeModules: false });
+    expect(arbiter.getLease('query')).toBeTruthy();
+    expect(existsSync(slot.worktreePath)).toBe(true);
+  });
+
+  it('finalizes a retained slot with zero commits and releases its lease', async () => {
+    const { repo, mgr, arbiter } = linkedFixture();
+    const slot = (await mgr.createSlot({ repoPath: repo, taskTitle: 'No changes', ownerRunId: 'noop' })).slot!;
+    expect(arbiter.getLease('noop')).toBeTruthy();
+    expect(await mgr.mergeSlot(slot.slotId, { cleanupAfterMerge: false })).toMatchObject({ ok: true, cleanedUp: false });
+    expect(mgr.getSlot(slot.slotId)?.status).toBe('merged');
+    expect(arbiter.getLease('noop')).toBeNull();
+    expect(existsSync(join(slot.worktreePath, 'node_modules/sentinel'))).toBe(true);
+  });
+
+  it('blocks source/destination symlink directory escapes and dangling destination symlinks in copyWorktreeIncludes', () => {
+    const repo = makeTempDir('osmat-inc-src-');
+    const worktree = makeTempDir('osmat-inc-dst-');
+    const outsideSrc = makeTempDir('osmat-inc-out-src-');
+    const outsideDst = makeTempDir('osmat-inc-out-dst-');
+    writeFileSync(join(outsideSrc, 'secret.txt'), 'TOP_SECRET', 'utf8');
+    writeFileSync(join(repo, '.env'), 'SAFE_ENV=1\n', 'utf8');
+    mkdirSync(join(repo, 'sub'), { recursive: true });
+    writeFileSync(join(repo, 'sub', 'payload.env'), 'PAYLOAD=1\n', 'utf8');
+    writeFileSync(join(repo, 'dangling.env'), 'DANGLING=1\n', 'utf8');
+    writeFileSync(join(repo, '.worktreeinclude'), '.env\nconfig/secret.txt\nsub/payload.env\ndangling.env\n', 'utf8');
+
+    symlinkSync(outsideSrc, join(repo, 'config'), 'junction');
+    symlinkSync(outsideDst, join(worktree, 'sub'), 'junction');
+    symlinkSync(join(outsideDst, 'dangling-target.env'), join(worktree, 'dangling.env'));
+
+    const copied = copyWorktreeIncludes(repo, worktree);
+    expect(copied).toEqual(['.env']);
+    expect(readFileSync(join(worktree, '.env'), 'utf8')).toBe('SAFE_ENV=1\n');
+    expect(existsSync(join(worktree, 'config', 'secret.txt'))).toBe(false);
+    expect(existsSync(join(outsideDst, 'payload.env'))).toBe(false);
+    expect(existsSync(join(outsideDst, 'dangling-target.env'))).toBe(false);
+  });
+
+  it('guards merged status against stale inspectSlotChanges and serializes concurrent removeSlot with mergeSlot', async () => {
+    const repo = initRealGitRepo();
+    const worktreesRoot = makeTempDir('osmat-wt-guard-');
+    const arbiter = new RepoArbiter();
+    const mgr = new WorktreeSlotManager({ arbiter, worktreesRoot });
+    activeClosables.push(arbiter, mgr);
+
+    // 1. Stale inspectSlotChanges must not clobber merged status (retained or removed worktree)
+    const s1 = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Retained Merge' })).slot!;
+    writeFileSync(join(s1.worktreePath, 'src', 'retained.ts'), 'export const R = 1;\n', 'utf8');
+    expect((await mgr.mergeSlot(s1.slotId, { cleanupAfterMerge: false })).ok).toBe(true);
+    expect(mgr.getSlot(s1.slotId)?.status).toBe('merged');
+    expect((await mgr.inspectSlotChanges(s1)).status).toBe('merged');
+    expect(mgr.getSlot(s1.slotId)?.status).toBe('merged');
+
+    // Removing a kept merged worktree preserves merged status, and stale inspect on missing path preserves it too
+    expect((await mgr.removeSlot(s1.slotId)).ok).toBe(true);
+    expect(mgr.getSlot(s1.slotId)?.status).toBe('merged');
+    expect((await mgr.inspectSlotChanges(s1)).status).toBe('merged');
+    expect(mgr.getSlot(s1.slotId)?.status).toBe('merged');
+
+    // 2. Concurrent mergeSlot + removeSlot serialize cleanly without deadlock or status clobber
+    const s2 = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Concurrent Merge Remove' })).slot!;
+    writeFileSync(join(s2.worktreePath, 'src', 'race-a.ts'), 'export const A = 1;\n', 'utf8');
+    const [mergeFirst, removeSecond] = await Promise.all([mgr.mergeSlot(s2.slotId), mgr.removeSlot(s2.slotId)]);
+    expect(mergeFirst.ok).toBe(true);
+    expect(removeSecond.ok).toBe(true);
+    expect(mgr.getSlot(s2.slotId)?.status).toBe('merged');
+    expect(existsSync(join(repo, 'src', 'race-a.ts'))).toBe(true);
+
+    const s3 = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Concurrent Remove Merge' })).slot!;
+    writeFileSync(join(s3.worktreePath, 'src', 'race-b.ts'), 'export const B = 1;\n', 'utf8');
+    const [removeFirst, mergeSecond] = await Promise.all([mgr.removeSlot(s3.slotId), mgr.mergeSlot(s3.slotId)]);
+    expect(removeFirst.ok).toBe(true);
+    expect(mergeSecond).toMatchObject({ ok: false, code: 'SLOT_NOT_FOUND' });
+    expect(mgr.getSlot(s3.slotId)?.status).toBe('removed');
+  });
 });
 
 describe('HTTP /v1/collab/* and /v1/arbiter/* Routes', () => {
+  it('shares file boundaries and canonical read snapshots across HTTP and local edits', async () => {
+    const repo = initRealGitRepo();
+    const dataDir = join(repo, 'private-data');
+    const server = createOsmatServer({ port: 0, workspaceDir: repo, dataDir, autoStartRunner: false, skipAdbProbe: true });
+    activeServers.push(server);
+    const { url } = await server.start(0, '127.0.0.1');
+    const { repoKey } = resolveCanonicalRepoIdentity(repo);
+    const ops = new ArbiterWorkspaceOps(server.workspace, { arbiter: server.collab.arbiter, runId: 'internal', repoKey });
+    const post = async (action: string, relPath: string, hash?: string) => {
+      const res = await fetch(`${url}/v1/arbiter/${action}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ relPath, runId: 'hook', readHash: hash, currentDiskHash: hash, nextHash: hash }),
+      });
+      return { status: res.status, body: await res.json() as { relPath?: string } };
+    };
+    symlinkSync(join(repo, 'src'), join(repo, 'alias'), 'junction');
+    symlinkSync(makeTempDir('outside-'), join(repo, 'escape'), 'junction');
+    symlinkSync(join(repo, 'missing'), join(repo, 'broken'), 'junction');
+    const huge = join(repo, 'huge');
+    writeFileSync(huge, '');
+    truncateSync(huge, 16 * 1024 * 1024 + 1);
+    for (const [path, expected] of [
+      ['../outside', 400], ['/etc/passwd', 400], ['C:\\outside', 400], ['src', 400],
+      ['.git/config', 403], ['.ssh/key', 403], ['private-data/token', 403],
+      ['escape/file', 403], ['broken/file', 403], ['huge', 413],
+    ] as const) {
+      for (const action of ['read', 'check', 'record']) {
+        for (const hash of [undefined, 'supplied']) {
+          expect((await post(action, path, hash)).status, `${action} ${path} ${hash}`).toBe(expected);
+        }
+      }
+      expect(await ops.writeFile({ path, content: 'invalid' })).toMatchObject({ ok: false, nextReadToken: '' });
+    }
+    truncateSync(huge, 16 * 1024 * 1024);
+    expect((await post('read', 'huge')).status).toBe(200);
+    expect((await post('read', 'alias\\nested\\..\\auth.ts')).body.relPath).toBe('src/auth.ts');
+    expect((await ops.editFile({ path: 'alias/auth.ts', oldText: 'v1', newText: 'v2' })).ok).toBe(true);
+    expect((await post('check', 'src/auth.ts')).status).toBe(409);
+    expect((await ops.deleteFile({ path: 'huge/child' })).ok).toBe(false);
+  });
+
   it('serves overview, slot lifecycle, decisions, and external arbiter gate while blocking unregistered paths', async () => {
     const repo = initRealGitRepo();
     const dataDir = makeTempDir('osmat-http-collab-');

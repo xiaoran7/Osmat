@@ -1,0 +1,487 @@
+/**
+ * Composite intervention keys, wire frame reducers, snapshot reconciliation,
+ * and stale-intervention filtering for AgentHub remote approvals and questions.
+ * Preserves 2.10.7 question delivery guarantees (`deliveredQuestionId`, `questionKey`,
+ * `questionAttemptKey`, `removeQuestion`) while isolating approvals by composite key.
+ * Author: Tanner
+ */
+import {
+  deliveredQuestionId,
+  mapCoreApproval,
+  mapCoreQuestion,
+  type RemoteCommandRecord,
+  type RemotePendingApproval,
+  type RemotePendingQuestion,
+  type RemoteRunnerInfo,
+  type RemoteSessionInfo,
+} from '../lib/agenthubRemoteClient';
+import { isTerminalExecutionState } from '../lib/agenthubSessionTree';
+import { clearQuestionDraftsForResolved, clearQuestionDraftsForTurn } from './questionDraftStore';
+
+export interface GlobalRemoteApproval extends RemotePendingApproval {
+  runnerId: string;
+  sessionTitle?: string;
+}
+
+export interface GlobalRemoteQuestion extends RemotePendingQuestion {
+  runnerId: string;
+  sessionTitle?: string;
+}
+
+export function interventionKey(runnerId: string, hubSessionId: string, id: string): string {
+  return JSON.stringify([runnerId, hubSessionId, id]);
+}
+
+export function questionKey(runnerId: string, q: Pick<RemotePendingQuestion, 'hubSessionId' | 'questionId'>): string {
+  return JSON.stringify([runnerId, q.hubSessionId, q.questionId]);
+}
+
+export function questionAttemptKey(runnerId: string, q: RemotePendingQuestion): string {
+  return JSON.stringify([runnerId, q.hubSessionId, q.questionId, q.hostGeneration, q.turnId]);
+}
+
+export function removeQuestion(
+  prev: Record<string, GlobalRemoteQuestion>, runnerId: string, questionId: string,
+  matches: (q: GlobalRemoteQuestion) => boolean,
+) {
+  // Some Runner receipts carry no session ID. Only resolve an unambiguous match.
+  const candidates = Object.entries(prev).filter(([, q]) =>
+    q.runnerId === runnerId && q.questionId === questionId && matches(q));
+  if (candidates.length !== 1) return prev;
+  const next = { ...prev };
+  delete next[candidates[0]![0]];
+  return next;
+}
+
+export function removeApprovalFromMap(
+  prev: Record<string, GlobalRemoteApproval>,
+  key: string,
+  runnerId: string,
+  hubSessionId: string,
+  turnId: string | undefined,
+): Record<string, GlobalRemoteApproval> {
+  const current = prev[key];
+  if (
+    current?.runnerId !== runnerId ||
+    current.hubSessionId !== hubSessionId ||
+    (current.turnId && turnId && current.turnId !== turnId)
+  ) {
+    return prev;
+  }
+  const copy = { ...prev };
+  delete copy[key];
+  return copy;
+}
+
+export function deleteScopedIntervention<T extends { runnerId: string; hubSessionId: string }>(
+  prev: Record<string, T>,
+  runnerId: string,
+  hubSessionId: string,
+  bareId: string,
+  getBareId: (item: T) => string,
+): Record<string, T> {
+  if (runnerId && hubSessionId) {
+    const key = interventionKey(runnerId, hubSessionId, bareId);
+    if (!(key in prev)) return prev;
+    const copy = { ...prev };
+    delete copy[key];
+    return copy;
+  }
+  const matches = Object.entries(prev).filter(
+    ([, item]) =>
+      (!runnerId || item.runnerId === runnerId) &&
+      (!hubSessionId || item.hubSessionId === hubSessionId) &&
+      getBareId(item) === bareId,
+  );
+  if (matches.length !== 1) return prev;
+  const copy = { ...prev };
+  delete copy[matches[0]![0]];
+  return copy;
+}
+
+export function reconcileSnapshotInterventions<T extends { runnerId: string; hostGeneration?: string }>(
+  prev: Record<string, T>,
+  prevRunners: ReadonlyArray<RemoteRunnerInfo>,
+  incomingRunners: ReadonlyArray<RemoteRunnerInfo>,
+  nextRunners: ReadonlyArray<RemoteRunnerInfo>,
+  opts: { snapshotStale: boolean; gatewayPartial: boolean },
+  extractEntries: (runner: RemoteRunnerInfo) => Array<[string, T]>,
+): Record<string, T> {
+  const prevById = new Map(prevRunners.map((r) => [r.id, r]));
+  const rawById = new Map(incomingRunners.map((r) => [r.id, r]));
+  const nextById = new Map(nextRunners.map((r) => [r.id, r]));
+  const authoritative = new Set<string>();
+  const clearRunner = new Set<string>();
+  for (const runner of nextRunners) {
+    const prevR = prevById.get(runner.id);
+    const rawR = rawById.get(runner.id);
+    const genChanged = Boolean(prevR?.hostGeneration && runner.hostGeneration && prevR.hostGeneration !== runner.hostGeneration);
+    if (genChanged || (!opts.gatewayPartial && !runner.online)) clearRunner.add(runner.id);
+    else if (!opts.snapshotStale && !opts.gatewayPartial && rawR?.hasFullDiscovery) authoritative.add(runner.id);
+  }
+  const next: Record<string, T> = {};
+  for (const [key, item] of Object.entries(prev)) {
+    const nextR = nextById.get(item.runnerId);
+    if (!nextR && !opts.gatewayPartial) continue;
+    if (clearRunner.has(item.runnerId) || authoritative.has(item.runnerId)) continue;
+    if (item.hostGeneration && nextR?.hostGeneration && item.hostGeneration !== nextR.hostGeneration) continue;
+    next[key] = item;
+  }
+  for (const runner of nextRunners) {
+    if ((!runner.online && !opts.gatewayPartial) || clearRunner.has(runner.id)) continue;
+    const rawR = rawById.get(runner.id);
+    if (!rawR) continue;
+    for (const [key, entry] of extractEntries(rawR)) {
+      if (authoritative.has(runner.id) || !(key in next)) next[key] = entry;
+    }
+  }
+  return next;
+}
+
+export function parseRawApproval(
+  raw: Record<string, unknown>,
+  runnerId: string,
+  fallbackHubId = '',
+): GlobalRemoteApproval | null {
+  const base = mapCoreApproval(raw, fallbackHubId);
+  return base ? { ...base, runnerId } : null;
+}
+
+export function parseRawQuestion(
+  raw: Record<string, unknown>,
+  runnerId: string,
+  fallbackHubId = '',
+): GlobalRemoteQuestion | null {
+  const base = mapCoreQuestion(raw, fallbackHubId);
+  return base ? { ...base, runnerId } : null;
+}
+
+export function extractInitialGlobalInterventions(
+  runners: ReadonlyArray<RemoteRunnerInfo>,
+): {
+  approvals: Record<string, GlobalRemoteApproval>;
+  questions: Record<string, GlobalRemoteQuestion>;
+} {
+  const approvals: Record<string, GlobalRemoteApproval> = {};
+  const questions: Record<string, GlobalRemoteQuestion> = {};
+  for (const runner of runners) {
+    for (const app of runner.pendingApprovals ?? []) {
+      approvals[interventionKey(runner.id, app.hubSessionId, app.approvalId)] = { ...app, runnerId: runner.id };
+    }
+    for (const q of runner.pendingQuestions ?? []) {
+      questions[questionKey(runner.id, q)] = { ...q, runnerId: runner.id };
+    }
+  }
+  return { approvals, questions };
+}
+
+export function isRemoteFrameForSession(
+  frame: { runner_id?: string; runnerId?: string; payload?: Record<string, unknown> },
+  target: { runnerId: string; hubSessionId: string },
+): boolean {
+  const payload = frame.payload ?? {};
+  const native = payload.event && typeof payload.event === 'object' ? (payload.event as Record<string, unknown>) : null;
+  const binding = native?.binding && typeof native.binding === 'object' ? (native.binding as Record<string, unknown>) : null;
+  const receipt = payload.receipt && typeof payload.receipt === 'object' ? (payload.receipt as Record<string, unknown>) : null;
+  const receiptResult =
+    receipt?.result && typeof receipt.result === 'object' ? (receipt.result as Record<string, unknown>) : null;
+  const receiptBinding =
+    receiptResult?.binding && typeof receiptResult.binding === 'object'
+      ? (receiptResult.binding as Record<string, unknown>)
+      : null;
+
+  const frameRunnerId =
+    frame.runner_id ||
+    frame.runnerId ||
+    (typeof binding?.runner_id === 'string' ? binding.runner_id : '') ||
+    (typeof payload.runner_id === 'string' ? payload.runner_id : '');
+  if (frameRunnerId && frameRunnerId !== target.runnerId) {
+    return false;
+  }
+
+  const frameHubSessionId =
+    (typeof binding?.hub_session_id === 'string' && binding.hub_session_id) ||
+    (typeof native?.hub_session_id === 'string' && native.hub_session_id) ||
+    (typeof receipt?.hub_session_id === 'string' && receipt.hub_session_id) ||
+    (typeof receiptBinding?.hub_session_id === 'string' && receiptBinding.hub_session_id) ||
+    (typeof receiptResult?.hub_session_id === 'string' && receiptResult.hub_session_id) ||
+    (typeof payload.hub_session_id === 'string' && payload.hub_session_id) ||
+    '';
+  if (frameHubSessionId && frameHubSessionId !== target.hubSessionId) {
+    return false;
+  }
+  return true;
+}
+
+export function applyGlobalStreamFrameToInterventions(
+  frame: { runner_id: string; payload?: Record<string, unknown> },
+  setApprovals: (
+    updater: (prev: Record<string, GlobalRemoteApproval>) => Record<string, GlobalRemoteApproval>,
+  ) => void,
+  setQuestions: (
+    updater: (prev: Record<string, GlobalRemoteQuestion>) => Record<string, GlobalRemoteQuestion>,
+  ) => void,
+  onWarnHaptic: () => void,
+): void {
+  const payload = frame.payload ?? {};
+  const frameRunner = frame.runner_id || (typeof payload.runner_id === 'string' ? payload.runner_id : '');
+
+  if (payload.type === 'host_lost' && frameRunner) {
+    setApprovals((prev) => {
+      const next: Record<string, GlobalRemoteApproval> = {};
+      let changed = false;
+      for (const [id, item] of Object.entries(prev)) {
+        if (item.runnerId === frameRunner) changed = true;
+        else next[id] = item;
+      }
+      return changed ? next : prev;
+    });
+    setQuestions((prev) => {
+      const next: Record<string, GlobalRemoteQuestion> = {};
+      let changed = false;
+      for (const [id, item] of Object.entries(prev)) {
+        if (item.runnerId === frameRunner) changed = true;
+        else next[id] = item;
+      }
+      return changed ? next : prev;
+    });
+    return;
+  }
+
+  if (payload.type === 'ready') {
+    if (Array.isArray(payload.pending_approvals)) {
+      const incoming = payload.pending_approvals as Array<Record<string, unknown>>;
+      setApprovals((prev) => {
+        const next: Record<string, GlobalRemoteApproval> = {};
+        if (frameRunner) {
+          for (const [id, item] of Object.entries(prev)) {
+            if (item.runnerId !== frameRunner) next[id] = item;
+          }
+        }
+        for (const raw of incoming) {
+          const parsed = parseRawApproval(raw, String(raw.runner_id ?? frameRunner));
+          if (parsed) next[interventionKey(parsed.runnerId, parsed.hubSessionId, parsed.approvalId)] = parsed;
+        }
+        return next;
+      });
+    }
+    if (Array.isArray(payload.pending_questions)) {
+      const incoming = payload.pending_questions as Array<Record<string, unknown>>;
+      setQuestions((prev) => {
+        const next: Record<string, GlobalRemoteQuestion> = {};
+        if (frameRunner) {
+          for (const [id, item] of Object.entries(prev)) {
+            if (item.runnerId !== frameRunner) next[id] = item;
+          }
+        }
+        for (const raw of incoming) {
+          const parsed = parseRawQuestion(raw, String(raw.runner_id ?? frameRunner));
+          if (parsed) next[questionKey(parsed.runnerId, parsed)] = parsed;
+        }
+        return next;
+      });
+    }
+  }
+
+  const receipt = payload.receipt as Record<string, unknown> | undefined;
+  if (receipt?.result && typeof receipt.result === 'object') {
+    const resObj = receipt.result as Record<string, unknown>;
+    const receiptBinding = resObj.binding && typeof resObj.binding === 'object' ? (resObj.binding as Record<string, unknown>) : null;
+    const receiptHubSid =
+      (typeof receipt.hub_session_id === 'string' && receipt.hub_session_id) ||
+      (typeof receiptBinding?.hub_session_id === 'string' && receiptBinding.hub_session_id) ||
+      (typeof resObj.hub_session_id === 'string' && resObj.hub_session_id) ||
+      (typeof payload.hub_session_id === 'string' ? payload.hub_session_id : '');
+    if (typeof resObj.approval_id === 'string' && receipt.status === 'accepted' && resObj.response_sent !== false) {
+      const id = resObj.approval_id;
+      setApprovals((prev) => deleteScopedIntervention(prev, frameRunner, receiptHubSid, id, (item) => item.approvalId));
+    }
+    const id = deliveredQuestionId(receipt.status, resObj);
+    if (id && frameRunner) {
+      const generation = receiptBinding?.host_generation ?? resObj.host_generation ?? receipt.host_generation ?? payload.host_generation;
+      const turn = receiptBinding?.current_turn_id ?? resObj.turn_id ?? (resObj.turn as { id?: string } | undefined)?.id ?? receipt.turn_id;
+      setQuestions(prev => removeQuestion(prev, frameRunner, id, q => isRemoteFrameForSession(frame, q) &&
+        (!generation || generation === q.hostGeneration) && (!turn || turn === q.turnId)));
+      clearQuestionDraftsForResolved(
+        frameRunner,
+        receiptHubSid,
+        id,
+        typeof generation === 'string' ? generation : undefined,
+        typeof turn === 'string' ? turn : undefined,
+      );
+    }
+  }
+
+  const native = payload.event as Record<string, unknown> | undefined;
+  if (!native) return;
+  const binding = native.binding as Record<string, unknown> | undefined;
+  const hubSid =
+    (typeof binding?.hub_session_id === 'string' && binding.hub_session_id) ||
+    (typeof native.hub_session_id === 'string' ? native.hub_session_id : '');
+  const evRunnerId = frameRunner || (typeof binding?.runner_id === 'string' ? binding.runner_id : '');
+  const kind = String(native.kind ?? '');
+
+  if (kind === 'approval_requested' && native.approval && typeof native.approval === 'object') {
+    const parsed = parseRawApproval(native.approval as Record<string, unknown>, evRunnerId, hubSid);
+    if (parsed) {
+      setApprovals((prev) => ({ ...prev, [interventionKey(parsed.runnerId, parsed.hubSessionId, parsed.approvalId)]: parsed }));
+    }
+  } else if (kind === 'approval_resolved' && typeof native.approval_id === 'string') {
+    const id = native.approval_id;
+    setApprovals((prev) => deleteScopedIntervention(prev, evRunnerId, hubSid, id, (item) => item.approvalId));
+  } else if (kind === 'question_requested' && native.question && typeof native.question === 'object') {
+    const parsed = parseRawQuestion(native.question as Record<string, unknown>, evRunnerId, hubSid);
+    if (parsed) {
+      onWarnHaptic();
+      setQuestions((prev) => ({ ...prev, [questionKey(evRunnerId, parsed)]: parsed }));
+    }
+  } else if (kind === 'question_resolved' && typeof native.question_id === 'string') {
+    const id = native.question_id;
+    setQuestions(prev => removeQuestion(prev, evRunnerId, id, q => (!hubSid || q.hubSessionId === hubSid) &&
+      (!binding?.host_generation || binding.host_generation === q.hostGeneration) &&
+      (!binding?.current_turn_id || binding.current_turn_id === q.turnId)));
+    clearQuestionDraftsForResolved(
+      evRunnerId,
+      hubSid,
+      id,
+      typeof binding?.host_generation === 'string' ? binding.host_generation : undefined,
+      typeof binding?.current_turn_id === 'string' ? binding.current_turn_id : undefined,
+    );
+  } else if (kind === 'turn/completed' && hubSid) {
+    const raw = native.raw as { params?: { turn?: { id?: string } } } | undefined;
+    const turn = raw?.params?.turn?.id ?? native.turn_id;
+    clearQuestionDraftsForTurn(
+      evRunnerId,
+      hubSid,
+      typeof turn === 'string' ? turn : undefined,
+      typeof binding?.host_generation === 'string' ? binding.host_generation : undefined,
+    );
+    setApprovals((prev) => {
+      const next: Record<string, GlobalRemoteApproval> = {};
+      let changed = false;
+      for (const [id, item] of Object.entries(prev)) {
+        if (
+          item.hubSessionId === hubSid &&
+          (!evRunnerId || item.runnerId === evRunnerId) &&
+          (!turn || item.turnId === turn) &&
+          (!binding?.host_generation || item.hostGeneration === binding.host_generation)
+        ) changed = true;
+        else next[id] = item;
+      }
+      return changed ? next : prev;
+    });
+    setQuestions((prev) => {
+      const next: Record<string, GlobalRemoteQuestion> = {};
+      let changed = false;
+      for (const [id, item] of Object.entries(prev)) {
+        if (item.hubSessionId === hubSid && item.runnerId === evRunnerId &&
+            (!turn || item.turnId === turn) && (!binding?.host_generation || item.hostGeneration === binding.host_generation)) changed = true;
+        else next[id] = item;
+      }
+      return changed ? next : prev;
+    });
+  }
+}
+
+export function isStaleIntervention(
+  session: RemoteSessionInfo | undefined,
+  turnId: string | undefined,
+  hostGeneration: string | undefined,
+): boolean {
+  return Boolean(
+    session && (
+      (session.currentTurnId && turnId && session.currentTurnId !== turnId) ||
+      (session.hostGeneration && hostGeneration && session.hostGeneration !== hostGeneration) ||
+      isTerminalExecutionState(session.executionState) ||
+      session.executionState === 'idle'
+    ),
+  );
+}
+
+export function mergeGlobalPendingApprovals(
+  globalApprovals: Record<string, GlobalRemoteApproval>,
+  activeTarget: { runnerId: string; hubSessionId: string } | null,
+  activePendingApprovals: ReadonlyArray<RemotePendingApproval>,
+  sessionTitleMap: ReadonlyMap<string, string>,
+  commands: readonly RemoteCommandRecord[] = [],
+  sessions: readonly RemoteSessionInfo[] = [],
+): GlobalRemoteApproval[] {
+  const merged = new Map<string, GlobalRemoteApproval>();
+  for (const app of Object.values(globalApprovals)) {
+    const session = sessions.find(item => item.runnerId === app.runnerId && item.hubSessionId === app.hubSessionId);
+    if (isStaleIntervention(session, app.turnId, app.hostGeneration)) continue;
+    merged.set(interventionKey(app.runnerId, app.hubSessionId, app.approvalId), {
+      ...app,
+      sessionTitle: sessionTitleMap.get(`${app.runnerId}::${app.hubSessionId}`),
+    });
+  }
+  if (activeTarget) {
+    for (const app of activePendingApprovals) {
+      const key = interventionKey(activeTarget.runnerId, app.hubSessionId, app.approvalId);
+      const live = merged.get(key);
+      if (live && live.runnerId === activeTarget.runnerId && live.hubSessionId === app.hubSessionId &&
+          live.turnId === app.turnId && live.hostGeneration === app.hostGeneration) {
+        merged.set(key, { ...app, ...live });
+      }
+    }
+    for (const { command, receipt } of commands) {
+      const action = command.command;
+      if (action.action !== 'resolve_approval' || command.hub_session_id !== activeTarget.hubSessionId) continue;
+      const key = interventionKey(activeTarget.runnerId, command.hub_session_id, action.approval_id);
+      const app = merged.get(key);
+      if (!app || app.runnerId !== activeTarget.runnerId || app.hubSessionId !== command.hub_session_id ||
+        (command.host_generation && app.hostGeneration && command.host_generation !== app.hostGeneration)) continue;
+      if (receipt?.status === 'accepted' && !(receipt.result && 'response_sent' in receipt.result && receipt.result.response_sent === false)) {
+        merged.delete(key);
+      } else {
+        app.decision = {
+          approved: action.approved,
+          status: !receipt || receipt.status === 'indeterminate' ? 'pending' : 'failed',
+        };
+      }
+    }
+  }
+  return Array.from(merged.values());
+}
+
+export function mergeGlobalPendingQuestions(
+  globalQuestions: Record<string, GlobalRemoteQuestion>,
+  activeTarget: { runnerId: string; hubSessionId: string } | null,
+  activePendingQuestions: ReadonlyArray<RemotePendingQuestion>,
+  sessionTitleMap: ReadonlyMap<string, string>,
+  commands: readonly RemoteCommandRecord[] = [],
+  sessions: readonly RemoteSessionInfo[] = [],
+): GlobalRemoteQuestion[] {
+  const merged = new Map<string, GlobalRemoteQuestion>();
+  for (const q of Object.values(globalQuestions)) {
+    const session = sessions.find(item => item.runnerId === q.runnerId && item.hubSessionId === q.hubSessionId);
+    if (isStaleIntervention(session, q.turnId, q.hostGeneration)) continue;
+    merged.set(questionKey(q.runnerId, q), q);
+  }
+  if (activeTarget) {
+    for (const q of activePendingQuestions) {
+      if (q.hubSessionId !== activeTarget.hubSessionId) continue;
+      const key = questionKey(activeTarget.runnerId, q);
+      const live = merged.get(key);
+      if (live && live.runnerId === activeTarget.runnerId && live.hubSessionId === q.hubSessionId &&
+          live.turnId === q.turnId && live.hostGeneration === q.hostGeneration) {
+        merged.set(key, { ...q, ...live });
+      }
+    }
+    for (const { command, receipt } of commands) {
+      const action = command.command;
+      if (action.action !== 'answer_question' || command.hub_session_id !== activeTarget.hubSessionId) continue;
+      const questionId = deliveredQuestionId(receipt?.status, receipt?.result);
+      if (!questionId || questionId !== action.question_id) continue;
+      const key = questionKey(activeTarget.runnerId, { hubSessionId: command.hub_session_id, questionId });
+      const current = merged.get(key);
+      const turn = receipt?.result?.turn?.id;
+      if (!current || current.hostGeneration !== command.host_generation || (turn && turn !== current.turnId)) continue;
+      const replay = activePendingQuestions.find(q => q.questionId === questionId && q.hubSessionId === current.hubSessionId);
+      if (!replay || replay.turnId === current.turnId) merged.delete(key);
+    }
+  }
+  return Array.from(merged.values(), q => ({
+    ...q, sessionTitle: sessionTitleMap.get(`${q.runnerId}::${q.hubSessionId}`),
+  }));
+}

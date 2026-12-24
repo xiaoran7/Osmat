@@ -3,15 +3,28 @@
  * Author: Tanner
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ModelDescriptor, PersistentChatSession } from '@osmat/protocol';
+import {
+  applyBootstrapModelReconciliation,
+  applySelectedAgentChange,
+  composerKey,
+  localComposerDefaults,
+  reconcileModelAndEffort,
+  rememberLocalModel,
+  resolveSelectedModelEffort,
+} from '../src/state/composerPreferences';
+import { lastUsageBySession } from '../src/state/ephemeralStores';
 import { fetchProductBootstrap } from '../src/state/productApiClient';
 import {
   createDeduplicatedToastPusher,
+  createModelProbeGuard,
   extractModelsFromProbePayload,
   isMaskedApiKeyPlaceholder,
   normalizeModelEndpointBase,
   probeEndpointModels,
   signInAgentHubGateway,
 } from '../src/state/productConfigActions';
+import { createBranchSwitcher } from '../src/state/useProductStoreAux';
 
 describe('Web model-fetch pipeline & toast deduplication (Issue #2)', () => {
   const originalFetch = globalThis.fetch;
@@ -41,11 +54,11 @@ describe('Web model-fetch pipeline & toast deduplication (Issue #2)', () => {
   }
 
   it('normalizes trailing slashes, /v1, /v1/models, and /v1/chat/completions consistently', () => {
-    expect(normalizeModelEndpointBase('https://cpa.example.org/v1')).toBe('https://cpa.example.org');
-    expect(normalizeModelEndpointBase('https://cpa.example.org/v1/')).toBe('https://cpa.example.org');
-    expect(normalizeModelEndpointBase('https://cpa.example.org/v1///')).toBe('https://cpa.example.org');
-    expect(normalizeModelEndpointBase('https://cpa.example.org/v1/models')).toBe('https://cpa.example.org');
-    expect(normalizeModelEndpointBase('https://cpa.example.org/v1/chat/completions/')).toBe('https://cpa.example.org');
+    expect(normalizeModelEndpointBase('https://cpa.example.com/v1')).toBe('https://cpa.example.com');
+    expect(normalizeModelEndpointBase('https://cpa.example.com/v1/')).toBe('https://cpa.example.com');
+    expect(normalizeModelEndpointBase('https://cpa.example.com/v1///')).toBe('https://cpa.example.com');
+    expect(normalizeModelEndpointBase('https://cpa.example.com/v1/models')).toBe('https://cpa.example.com');
+    expect(normalizeModelEndpointBase('https://cpa.example.com/v1/chat/completions/')).toBe('https://cpa.example.com');
     expect(normalizeModelEndpointBase('https://api.example.com/proxy/v1/')).toBe('https://api.example.com/proxy');
   });
 
@@ -122,7 +135,7 @@ describe('Web model-fetch pipeline & toast deduplication (Issue #2)', () => {
 
     // 1. Unsaved URL + API key works immediately via POST /v1/models/probe
     const okRes = await probeEndpointModels({
-      baseUrl: 'https://cpa.example.org/v1/',
+      baseUrl: 'https://cpa.example.com/v1/',
       apiKey: 'sk-unsaved-android-key',
     });
     expect(okRes.ok).toBe(true);
@@ -130,18 +143,18 @@ describe('Web model-fetch pipeline & toast deduplication (Issue #2)', () => {
     expect(calls[0]?.method).toBe('POST');
     expect(calls[0]?.token).toBe('android-tok-1');
     expect(JSON.parse(calls[0]?.body ?? '{}')).toEqual({
-      baseUrl: 'https://cpa.example.org',
+      baseUrl: 'https://cpa.example.com',
       apiKey: 'sk-unsaved-android-key',
     });
 
     // 2. Masked placeholder omits apiKey so Android loopback falls back to saved key
     await probeEndpointModels({
-      baseUrl: 'https://cpa.example.org/v1',
+      baseUrl: 'https://cpa.example.com/v1',
       apiKey: 'sk-u••••-key',
       savedMaskedKey: 'sk-u••••-key',
     });
     expect(JSON.parse(calls[1]?.body ?? '{}')).toEqual({
-      baseUrl: 'https://cpa.example.org',
+      baseUrl: 'https://cpa.example.com',
     });
 
     // 3. Non-200 gateway error surfaces real message instead of misleading "请先保存有效地址与密钥"
@@ -154,7 +167,7 @@ describe('Web model-fetch pipeline & toast deduplication (Issue #2)', () => {
         }),
         { status: 502, headers: { 'Content-Type': 'application/json' } },
       );
-    const failRes = await probeEndpointModels({ baseUrl: 'https://cpa.example.org/v1' });
+    const failRes = await probeEndpointModels({ baseUrl: 'https://cpa.example.com/v1' });
     expect(failRes.ok).toBe(false);
     expect(failRes.error).toContain('HTTP 401');
     expect(failRes.error).not.toContain('请先保存有效地址与密钥');
@@ -243,7 +256,7 @@ describe('Web model-fetch pipeline & toast deduplication (Issue #2)', () => {
       const url = String(input);
       if (url.includes('/v1/config')) {
         return new Response(
-          JSON.stringify({ ok: true, apiBaseUrl: 'https://cpa.example.org', hasApiKey: true, defaultModel: '' }),
+          JSON.stringify({ ok: true, apiBaseUrl: 'https://cpa.example.com', hasApiKey: true, defaultModel: '' }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
@@ -284,5 +297,231 @@ describe('Web model-fetch pipeline & toast deduplication (Issue #2)', () => {
     expect(timeoutRes.ok).toBe(false);
     expect(timeoutRes.message).toContain('超时');
     expect(timeoutRes.message).not.toContain('无法连接本机 Osmat 登录代理');
+  });
+
+  it('aborts in-flight probeEndpointModels via caller AbortSignal and rejects stale out-of-order probes', async () => {
+    mockWindow({ androidBridge: true });
+    let capturedSignal: AbortSignal | null | undefined;
+    globalThis.fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/v1/android/status')) {
+        return new Response(
+          JSON.stringify({ ok: true, version: '2.10.7', config: { apiBaseUrl: '', hasApiKey: false }, terminal: { workspaceRoot: '/ws' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/v1/sessions') || url.endsWith('/v1/sessions?includeArchived=1&summary=1')) {
+        return new Response(JSON.stringify({ ok: true, sessions: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.endsWith('/v1/memory')) {
+        return new Response(JSON.stringify({ ok: true, memoryMd: '', userMd: '' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.endsWith('/v1/skills')) {
+        return new Response(JSON.stringify({ ok: true, skills: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.endsWith('/v1/models/probe')) {
+        capturedSignal = init?.signal;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const err = new Error('The operation was aborted.');
+            err.name = 'AbortError';
+            reject(err);
+          }, { once: true });
+        });
+      }
+      return new Response('{}', { status: 404, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    await fetchProductBootstrap();
+
+    const guard = createModelProbeGuard();
+    const first = guard.start();
+    const firstProbe = probeEndpointModels({ baseUrl: 'https://provider-a.example.com', signal: first.signal });
+    await Promise.resolve();
+    expect(capturedSignal?.aborted).toBe(false);
+
+    // Editing URL/key or starting a newer probe invalidates and aborts the previous probe
+    const second = guard.start();
+    expect(first.signal.aborted).toBe(true);
+    expect(guard.isCurrent(first.seq, first.signal)).toBe(false);
+    expect(guard.finish(first.seq)).toBe(false);
+    expect(guard.isCurrent(second.seq, second.signal)).toBe(true);
+
+    const firstOutcome = await firstProbe;
+    expect(firstOutcome.ok).toBe(false);
+    expect(firstOutcome.aborted).toBe(true);
+
+    // Closing settings / editing inputs calls invalidate() and aborts active probe
+    guard.invalidate();
+    expect(second.signal.aborted).toBe(true);
+    expect(guard.isCurrent(second.seq, second.signal)).toBe(false);
+    expect(guard.finish(second.seq)).toBe(false);
+  });
+
+  it('reconciles model/effort, clears lastUsageBySession on model/agent change and confirmed branch switch', async () => {
+    mockWindow({ androidBridge: false });
+    const makeModel = (id: string, supportedEfforts: ModelDescriptor['supportedEfforts']): ModelDescriptor => ({
+      id,
+      displayName: id,
+      provider: 'openai',
+      tier: 'frontier',
+      tierScore: 90,
+      tierReasons: [],
+      contextWindow: 128_000,
+      maxOutputTokens: 8_192,
+      reasoning: supportedEfforts.length > 0,
+      supportedEfforts,
+      modalities: { input: ['text'], output: ['text'] },
+      preferredWireApi: 'openai-responses',
+    });
+
+    const fallbackWithHigh = makeModel('openai/gpt-5.4', ['low', 'high']);
+    const noReasoningModel = makeModel('openai/gpt-4.1-mini', []);
+
+    // 1. localComposerDefaults validates saved effort against resolved fallback model when no model was saved,
+    //    and clears stale effort when a previously saved model is removed from the catalog
+    rememberLocalModel('osmat', '', 'high');
+    const defaultsWithHigh = localComposerDefaults({
+      models: [fallbackWithHigh],
+      agents: [{ id: 'osmat', name: 'Osmat', available: true, kind: 'builtin', description: '' }],
+      settings: { defaultModelId: 'openai/gpt-5.4', defaultHarnessMode: 'auto' } as never,
+      workspaces: [],
+      hostCapabilities: { workspaceRoot: '/ws' } as never,
+    });
+    expect(defaultsWithHigh.modelId).toBe('openai/gpt-5.4');
+    expect(defaultsWithHigh.effort).toBe('high');
+
+    rememberLocalModel('osmat', 'openai/removed-model', 'high');
+    const defaultsFromRemoved = localComposerDefaults({
+      models: [fallbackWithHigh],
+      agents: [{ id: 'osmat', name: 'Osmat', available: true, kind: 'builtin', description: '' }],
+      settings: { defaultModelId: 'openai/gpt-5.4', defaultHarnessMode: 'auto' } as never,
+      workspaces: [],
+      hostCapabilities: { workspaceRoot: '/ws' } as never,
+    });
+    expect(defaultsFromRemoved.modelId).toBe('openai/gpt-5.4');
+    expect(defaultsFromRemoved.effort).toBe('');
+
+    rememberLocalModel('osmat', '', 'high');
+    const defaultsWithoutHigh = localComposerDefaults({
+      models: [noReasoningModel],
+      agents: [{ id: 'osmat', name: 'Osmat', available: true, kind: 'builtin', description: '' }],
+      settings: { defaultModelId: 'openai/gpt-4.1-mini', defaultHarnessMode: 'auto' } as never,
+      workspaces: [],
+      hostCapabilities: { workspaceRoot: '/ws' } as never,
+    });
+    expect(defaultsWithoutHigh.modelId).toBe('openai/gpt-4.1-mini');
+    expect(defaultsWithoutHigh.effort).toBe('');
+
+    // 2. reconcileModelAndEffort & resolveSelectedModelEffort drop unsupported effort after catalog refresh
+    expect(
+      reconcileModelAndEffort({
+        models: [noReasoningModel],
+        selectedModelId: 'openai/gpt-5.4',
+        effortLevel: 'high',
+        fallbackModelId: 'openai/gpt-4.1-mini',
+      }),
+    ).toEqual({
+      modelId: 'openai/gpt-4.1-mini',
+      effort: '',
+      modelChanged: true,
+      effortChanged: true,
+    });
+    expect(resolveSelectedModelEffort([fallbackWithHigh, noReasoningModel], 'openai/gpt-5.4', 'high')).toBe('high');
+    expect(resolveSelectedModelEffort([fallbackWithHigh, noReasoningModel], 'openai/gpt-4.1-mini', 'high')).toBe('');
+
+    // 3. applyBootstrapModelReconciliation persists updated model/effort and clears stale session usage
+    lastUsageBySession.set('sess_1', { inputTokens: 1000, outputTokens: 200, cacheReadTokens: 800, cacheWriteTokens: 0, cacheInputTokens: 1000 });
+    const composerRef = { current: { agentId: 'osmat', modelId: 'openai/gpt-5.4', effort: 'high' as const } };
+    let nextModel = 'openai/gpt-5.4';
+    let nextEffort = 'high';
+    applyBootstrapModelReconciliation({
+      models: [noReasoningModel],
+      fallbackModelId: 'openai/gpt-4.1-mini',
+      composerRef,
+      activeSessionId: 'sess_1',
+      lastUsageBySession,
+      setSelectedModelIdState: (m) => { nextModel = m; },
+      setEffortLevelState: (e) => { nextEffort = e; },
+    });
+    expect(nextModel).toBe('openai/gpt-4.1-mini');
+    expect(nextEffort).toBe('');
+    expect(lastUsageBySession.has('sess_1')).toBe(false);
+    expect(window.localStorage.getItem(composerKey('model', 'osmat'))).toBe('openai/gpt-4.1-mini');
+    expect(window.localStorage.getItem(composerKey('effort', 'osmat'))).toBe('');
+
+    // 4. applySelectedAgentChange clears lastUsageBySession when switching agent changes active model, and keeps it when unchanged
+    rememberLocalModel('codex', 'openai/gpt-5.4', 'high');
+    rememberLocalModel('osmat', 'openai/gpt-4.1-mini', '');
+    lastUsageBySession.set('sess_agent', { inputTokens: 500, outputTokens: 80, cacheReadTokens: 400, cacheWriteTokens: 0, cacheInputTokens: 500 });
+    const agentComposerRef = { current: { agentId: 'osmat', modelId: 'openai/gpt-4.1-mini', effort: '' as const } };
+    const agentCatalog = {
+      models: [fallbackWithHigh, noReasoningModel],
+      agents: [
+        { id: 'osmat', name: 'Osmat', available: true, kind: 'builtin' as const, description: '' },
+        { id: 'codex', name: 'Codex', available: true, kind: 'cli' as const, description: '' },
+      ],
+      settings: { defaultModelId: 'openai/gpt-4.1-mini', defaultHarnessMode: 'auto' as const } as never,
+      workspaces: [],
+      hostCapabilities: { workspaceRoot: '/ws' } as never,
+    };
+    const restored: Array<{ agentId: string; modelId: string }> = [];
+    applySelectedAgentChange({
+      catalog: agentCatalog,
+      agentId: 'osmat',
+      workspacePath: '/ws',
+      composerRef: agentComposerRef,
+      activeSessionId: 'sess_agent',
+      lastUsageBySession,
+      restoreComposer: (n) => restored.push({ agentId: n.agentId, modelId: n.modelId }),
+    });
+    expect(lastUsageBySession.has('sess_agent')).toBe(true);
+    applySelectedAgentChange({
+      catalog: agentCatalog,
+      agentId: 'codex',
+      workspacePath: '/ws',
+      composerRef: agentComposerRef,
+      activeSessionId: 'sess_agent',
+      lastUsageBySession,
+      restoreComposer: (n) => restored.push({ agentId: n.agentId, modelId: n.modelId }),
+    });
+    expect(lastUsageBySession.has('sess_agent')).toBe(false);
+    expect(agentComposerRef.current.modelId).toBe('openai/gpt-5.4');
+
+    // 5. createBranchSwitcher clears lastUsageBySession only after server-confirmed PATCH succeeds
+    globalThis.fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/v1/sessions/sess_branch') && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body ?? '{}')) as { activeLeafId?: string };
+        if (body.activeLeafId === 'leaf_fail') {
+          return new Response(JSON.stringify({ ok: false }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(
+          JSON.stringify({ session: { sessionId: 'sess_branch', activeLeafId: body.activeLeafId, entries: [] } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, sessions: [], memory: {}, skills: [], settings: {} }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+    await fetchProductBootstrap();
+
+    let sessions = [{ sessionId: 'sess_branch', activeLeafId: 'leaf_a', entries: [] } as unknown as PersistentChatSession];
+    const toast = vi.fn();
+    const switchLeaf = createBranchSwitcher((upd) => {
+      sessions = typeof upd === 'function' ? upd(sessions) : upd;
+    }, toast);
+
+    lastUsageBySession.set('sess_branch', { inputTokens: 800, outputTokens: 100, cacheReadTokens: 600, cacheWriteTokens: 0, cacheInputTokens: 800 });
+    await switchLeaf('sess_branch', 'leaf_fail');
+    expect(sessions[0]?.activeLeafId).toBe('leaf_a');
+    expect(lastUsageBySession.has('sess_branch')).toBe(true);
+    expect(toast).toHaveBeenCalledTimes(1);
+
+    await switchLeaf('sess_branch', 'leaf_b');
+    expect(sessions[0]?.activeLeafId).toBe('leaf_b');
+    expect(lastUsageBySession.has('sess_branch')).toBe(false);
   });
 });

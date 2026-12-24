@@ -3,15 +3,16 @@
  * Extracted from `OsmatRemoteTimeline.tsx` for strict single-file hygiene and isolated leaf memoization.
  * Author: Tanner
  */
-import { memo, useMemo, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { SessionTreeEntry, TodoChecklistItem } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { normalizePlanStepStatus, type PlanStepEntry } from '../lib/liveTurnProgress';
-import { extractAllToolDiffs } from '../lib/universalDiffParser';
+import { extractAllToolDiffs, type ParsedDiffStats } from '../lib/universalDiffParser';
+import { prefersReducedMotion } from '../utils/interactionPhysics';
 import { IconCheck, IconChevronRight, IconCopy } from './Icons';
 import { inferToolCategory, ToolActivityGroup, ToolCodeSection, ToolGlyph, toolPreview, type ToolCategory } from './ToolActivitySummary';
+import { createCopyFeedbackController } from './AgentHubMessageCard';
 import { formatFriendlyToolLabel } from './AgentHubToolCard';
-import { copyTextUniversal } from './MarkdownView';
 import { AgentHubThinkingAccordion } from './AgentHubThinkingAccordion';
 import { UnifiedDiffViewer } from './UnifiedDiffViewer';
 
@@ -120,10 +121,58 @@ function isThinkingOnlyAssistant(entry: SessionTreeEntry): boolean {
   return entry.kind === 'assistant' && !(entry.content ?? '').trim() && Boolean((entry.thinking ?? '').trim());
 }
 
+const EMPTY_TOOL_ITEMS: MergedToolItem[] = [];
+const EMPTY_THINKING_SEGMENTS: string[] = [];
+
+function sameDiffStat(
+  a?: MergedToolItem['diffStat'],
+  b?: MergedToolItem['diffStat'],
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.additions === b.additions && a.deletions === b.deletions && a.patch === b.patch;
+}
+
+function sameMergedToolItem(a: MergedToolItem, b: MergedToolItem): boolean {
+  return (
+    a === b ||
+    (a.id === b.id &&
+      a.toolName === b.toolName &&
+      a.category === b.category &&
+      a.argSummary === b.argSummary &&
+      a.rawInput === b.rawInput &&
+      a.outputText === b.outputText &&
+      a.status === b.status &&
+      sameDiffStat(a.diffStat, b.diffStat))
+  );
+}
+
+function sameStringArray(a?: readonly string[], b?: readonly string[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameToolGroupBlock(
+  prev: Extract<TimelineBlock, { kind: 'tool_group' }>,
+  next: Extract<TimelineBlock, { kind: 'tool_group' }>,
+): boolean {
+  if (prev.id !== next.id || prev.items.length !== next.items.length) return false;
+  if (!sameStringArray(prev.thinkingSegments, next.thinkingSegments)) return false;
+  for (let i = 0; i < next.items.length; i += 1) {
+    if (!sameMergedToolItem(prev.items[i]!, next.items[i]!)) return false;
+  }
+  return true;
+}
+
 export function buildTimelineBlocks(
   entries: SessionTreeEntry[],
   isStreamingSession: boolean,
   mergeAdjacentTools = true,
+  previousBlocks?: ReadonlyArray<TimelineBlock>,
 ): TimelineBlock[] {
   let lastUserIdx = -1;
   let lastAssistantAfterUserIdx = -1;
@@ -213,6 +262,21 @@ export function buildTimelineBlocks(
     blocks.push({ kind: 'entry', entry: cur });
     idx += 1;
   }
+  if (!previousBlocks || previousBlocks.length === 0) return blocks;
+  const prevToolGroups = new Map<string, Extract<TimelineBlock, { kind: 'tool_group' }>>();
+  for (let i = 0; i < previousBlocks.length; i += 1) {
+    const prev = previousBlocks[i];
+    if (prev?.kind === 'tool_group') prevToolGroups.set(prev.id, prev);
+  }
+  if (prevToolGroups.size === 0) return blocks;
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i];
+    if (block?.kind !== 'tool_group') continue;
+    const prev = prevToolGroups.get(block.id);
+    if (prev && sameToolGroupBlock(prev, block)) {
+      blocks[i] = prev;
+    }
+  }
   return blocks;
 }
 
@@ -247,9 +311,166 @@ export const ThinkingBlock = memo(function ThinkingBlock({ title, text, isLive =
   return <AgentHubThinkingAccordion title={title} text={text} isLive={isLive} isEn={locale === 'en'} />;
 });
 
+const STATUS_LABELS_EN = { blocked: 'Blocked', failed: 'Failed', running: 'Running', completed: 'Done' } as const;
+const STATUS_LABELS_ZH = { blocked: '已拦截', failed: '失败', running: '执行中', completed: '已完成' } as const;
+
+const describeMergedToolItem = (item: MergedToolItem) => ({ name: item.toolName, detail: item.argSummary });
+
+function NativeToolRowBody({
+  item,
+  firstDiff,
+  isEn,
+  copyBtn,
+  copiedBtn,
+  quoteBtn,
+  onQuote,
+}: {
+  item: MergedToolItem;
+  firstDiff: ParsedDiffStats | undefined;
+  isEn: boolean;
+  copyBtn: string;
+  copiedBtn: string;
+  quoteBtn: string;
+  onQuote?: (label: string, text: string) => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const copyCtrlRef = useRef<ReturnType<typeof createCopyFeedbackController> | null>(null);
+  useEffect(() => {
+    const ctrl = createCopyFeedbackController(setCopied);
+    copyCtrlRef.current = ctrl;
+    return () => {
+      ctrl.dispose();
+      if (copyCtrlRef.current === ctrl) copyCtrlRef.current = null;
+    };
+  }, []);
+
+  const { shell, inputJson, payload } = useMemo(() => {
+    const commandKey = typeof item.rawInput?.command === 'string' ? 'command' : 'cmd';
+    const nextShell = item.category === 'command' && typeof item.rawInput?.[commandKey] === 'string'
+      ? item.rawInput[commandKey]
+      : undefined;
+    const input = { ...item.rawInput };
+    if (typeof nextShell === 'string') delete input[commandKey];
+    const nextInputJson = Object.keys(input).length ? JSON.stringify(input, null, 2) : '';
+    const patch = firstDiff?.patch ?? '';
+    const nextPayload = patch || item.outputText || (typeof nextShell === 'string' && !nextInputJson ? nextShell :
+      item.rawInput && JSON.stringify(item.rawInput, null, 2));
+    return { shell: nextShell, inputJson: nextInputJson, payload: nextPayload };
+  }, [item, firstDiff]);
+
+  return (
+    <div className="ah-tool-body">
+      {typeof shell === 'string' && <ToolCodeSection label={isEn ? 'Command' : '命令'} text={shell} />}
+      {inputJson && !firstDiff && <ToolCodeSection label={isEn ? 'Parameters' : '参数'} text={inputJson} />}
+      {firstDiff ? (
+        <UnifiedDiffViewer lines={firstDiff.lines} patch={firstDiff.patch} maxInitialLines={240} isEn={isEn} compact />
+      ) : item.outputText ? (
+        <ToolCodeSection label={isEn ? 'Output' : '输出'} text={item.outputText} output />
+      ) : null}
+      {payload && (
+        <div className="ah-tool-foot-actions">
+          <button type="button" className="remote-card-mini-copy" onClick={() => { void copyCtrlRef.current?.copy(payload, item.toolName); }}>
+            <IconCopy size={14} /><span>{copied ? copiedBtn : copyBtn}</span>
+          </button>
+          <button type="button" className="remote-card-mini-copy" onClick={() => onQuote?.(item.toolName, payload.slice(0, 800))}>
+            <span>{quoteBtn}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const NativeToolRow = memo(function NativeToolRow({
+  item,
+  isEn,
+  copyBtn,
+  copiedBtn,
+  quoteBtn,
+  onQuote,
+}: {
+  item: MergedToolItem;
+  isEn: boolean;
+  copyBtn: string;
+  copiedBtn: string;
+  quoteBtn: string;
+  onQuote?: (label: string, text: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [hasOpened, setHasOpened] = useState(false);
+  useEffect(() => {
+    if (!open && hasOpened && prefersReducedMotion()) setHasOpened(false);
+  }, [open, hasOpened]);
+
+  const firstDiff = useMemo(() => extractAllToolDiffs(item)?.diffs[0], [item]);
+  const hasBody = Boolean(firstDiff || item.outputText || (item.rawInput && Object.keys(item.rawInput).length > 0));
+  const isFailed = item.status === 'failed' || item.status === 'blocked';
+  const statusLabels = isEn ? STATUS_LABELS_EN : STATUS_LABELS_ZH;
+
+  return (
+    <div
+      data-message-id={`tool:${item.id}`}
+      className={`remote-tool ah-tool-card is-compact status-${isFailed ? 'failed' : item.status}`}
+    >
+      <button
+        type="button"
+        className="ah-tool-head"
+        disabled={!hasBody}
+        aria-expanded={hasBody ? open : undefined}
+        onClick={() => { if (!open) setHasOpened(true); setOpen(!open); }}
+      >
+        <span className="ah-tool-icon" aria-hidden="true"><ToolGlyph category={item.category} size={16} /></span>
+        <span className="ah-tool-label">
+          <span className="ah-tool-kind-chip" title={item.toolName}>{formatFriendlyToolLabel(item.toolName, isEn)}</span>
+          {item.argSummary && <span className="ah-tool-cmd-preview mono" title={item.argSummary}>{toolPreview(item.toolName, item.argSummary)}</span>}
+        </span>
+        {(firstDiff || item.diffStat) && (
+          <span className="ah-diff-stat-pair tabular">
+            <span className="ah-diff-add">+{firstDiff?.added ?? item.diffStat?.additions}</span>
+            <span className="ah-diff-del">-{firstDiff?.removed ?? item.diffStat?.deletions}</span>
+          </span>
+        )}
+        {item.status === 'completed' ? (
+          <span className="ah-tool-state-icon is-done" aria-label={statusLabels.completed} title={statusLabels.completed}>
+            <IconCheck size={13} />
+          </span>
+        ) : (
+          <span className={`ah-tool-status ${isFailed ? 'pill-danger' : 'pill-ok'}`}>{statusLabels[item.status]}</span>
+        )}
+        {hasBody ? (
+          <span className={`ah-tool-chev${open ? ' is-open' : ''}`} aria-hidden="true"><IconChevronRight size={13} /></span>
+        ) : null}
+      </button>
+
+      {(open || hasOpened) && hasBody ? (
+        <div
+          className={`osmat-disclosure-body${open ? ' is-open' : ''}`}
+          aria-hidden={!open}
+          inert={!open}
+          onTransitionEnd={(e) => {
+            if (!open && e.target === e.currentTarget && e.propertyName === 'grid-template-rows') setHasOpened(false);
+          }}
+        >
+          <div className="osmat-disclosure-inner">
+            <NativeToolRowBody
+              item={item}
+              firstDiff={firstDiff}
+              isEn={isEn}
+              copyBtn={copyBtn}
+              copiedBtn={copiedBtn}
+              quoteBtn={quoteBtn}
+              onQuote={onQuote}
+            />
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+});
+
 export const ToolGroupCard = memo(function ToolGroupCard({
   items,
-  thinkingSegments = [],
+  thinkingSegments = EMPTY_THINKING_SEGMENTS,
   showReasoning = true,
   showToolActivity = true,
   defaultExpanded = false,
@@ -265,79 +486,32 @@ export const ToolGroupCard = memo(function ToolGroupCard({
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
   const visibleThinking = useMemo(
-    () => (showReasoning ? thinkingSegments.map((s) => s.trim()).filter(Boolean) : []),
+    () => (showReasoning ? thinkingSegments.map((s) => s.trim()).filter(Boolean) : EMPTY_THINKING_SEGMENTS),
     [showReasoning, thinkingSegments],
   );
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const statusLabels = isEn
-    ? { blocked: 'Blocked', failed: 'Failed', running: 'Running', completed: 'Done' }
-    : { blocked: '已拦截', failed: '失败', running: '执行中', completed: '已完成' };
+  const renderTool = useCallback(
+    (item: MergedToolItem) => (
+      <NativeToolRow
+        key={item.id}
+        item={item}
+        isEn={isEn}
+        copyBtn={t.copyBtn}
+        copiedBtn={t.copiedBtn}
+        quoteBtn={t.quoteBtn}
+        onQuote={onQuote}
+      />
+    ),
+    [isEn, t.copyBtn, t.copiedBtn, t.quoteBtn, onQuote],
+  );
   return (
-    <ToolActivityGroup tools={showToolActivity ? items : []} thoughts={visibleThinking} isEn={isEn}
-      includeBlocked defaultExpanded={defaultExpanded}
-      describe={item => ({ name: item.toolName, detail: item.argSummary })}
-      renderTool={item => {
-        const commandKey = typeof item.rawInput?.command === 'string' ? 'command' : 'cmd';
-        const shell = item.category === 'command' ? item.rawInput?.[commandKey] : undefined;
-        const input = { ...item.rawInput };
-        if (typeof shell === 'string') delete input[commandKey];
-        const inputJson = Object.keys(input).length ? JSON.stringify(input, null, 2) : '';
-        const firstDiff = extractAllToolDiffs(item)?.diffs[0];
-        const patch = firstDiff?.patch ?? '';
-        const payload = patch || item.outputText || (typeof shell === 'string' && !inputJson ? shell :
-          item.rawInput && JSON.stringify(item.rawInput, null, 2));
-        const isFailed = item.status === 'failed' || item.status === 'blocked';
-        return (
-          <details key={item.id} data-message-id={`tool:${item.id}`}
-            className={`remote-tool ah-tool-card is-compact status-${isFailed ? 'failed' : item.status}`}>
-            <summary className="ah-tool-head">
-              <span className="ah-tool-icon" aria-hidden="true"><ToolGlyph category={item.category} size={16} /></span>
-              <span className="ah-tool-label">
-                <span className="ah-tool-kind-chip" title={item.toolName}>{formatFriendlyToolLabel(item.toolName, isEn)}</span>
-                {item.argSummary && <span className="ah-tool-cmd-preview mono" title={item.argSummary}>{toolPreview(item.toolName, item.argSummary)}</span>}
-              </span>
-              {(firstDiff || item.diffStat) && (
-                <span className="ah-diff-stat-pair tabular">
-                  <span className="ah-diff-add">+{firstDiff?.added ?? item.diffStat?.additions}</span>
-                  <span className="ah-diff-del">-{firstDiff?.removed ?? item.diffStat?.deletions}</span>
-                </span>
-              )}
-              {item.status === 'completed' ? (
-                <span className="ah-tool-state-icon is-done" aria-label={statusLabels.completed} title={statusLabels.completed}>
-                  <IconCheck size={13} />
-                </span>
-              ) : (
-                <span className={`ah-tool-status ${isFailed ? 'pill-danger' : 'pill-ok'}`}>{statusLabels[item.status]}</span>
-              )}
-              <span className="ah-tool-chev"><IconChevronRight size={13} /></span>
-            </summary>
-            <div className="ah-tool-body">
-              {typeof shell === 'string' && <ToolCodeSection label={isEn ? 'Command' : '命令'} text={shell} />}
-              {inputJson && !firstDiff && <ToolCodeSection label={isEn ? 'Parameters' : '参数'} text={inputJson} />}
-              {firstDiff ? (
-                <UnifiedDiffViewer lines={firstDiff.lines} patch={firstDiff.patch} maxInitialLines={240} isEn={isEn} compact />
-              ) : item.outputText ? (
-                <ToolCodeSection label={isEn ? 'Output' : '输出'} text={item.outputText} output />
-              ) : null}
-              {payload && (
-                <div className="ah-tool-foot-actions">
-                  <button type="button" className="remote-card-mini-copy" onClick={async () => {
-                    if (await copyTextUniversal(payload)) {
-                      setCopiedId(item.id);
-                      window.setTimeout(() => setCopiedId(null), 1500);
-                    }
-                  }}>
-                    <IconCopy size={14} /><span>{copiedId === item.id ? t.copiedBtn : t.copyBtn}</span>
-                  </button>
-                  <button type="button" className="remote-card-mini-copy" onClick={() => onQuote(item.toolName, payload.slice(0, 800))}>
-                    <span>{t.quoteBtn}</span>
-                  </button>
-                </div>
-              )}
-            </div>
-          </details>
-        );
-      }}
+    <ToolActivityGroup
+      tools={showToolActivity ? items : EMPTY_TOOL_ITEMS}
+      thoughts={visibleThinking}
+      isEn={isEn}
+      includeBlocked
+      defaultExpanded={defaultExpanded}
+      describe={describeMergedToolItem}
+      renderTool={renderTool}
     />
   );
 });

@@ -4,7 +4,7 @@
  * create folders, and authorize remote workspaces on a connected Runner.
  * Author: Tanner
  */
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import {
   browseRemoteFsDirs,
   createRemoteFsDir,
@@ -12,8 +12,13 @@ import {
   type RemoteFsDirsResponse,
 } from '../lib/agenthubRemoteClient';
 import { extractWorkspaceBasename, normalizeReadableWorkspacePath } from '../lib/agenthubWorkspaceFormat';
+import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { IconAlertFence, IconArrowLeft, IconCheck, IconFolder, IconPlus, IconRefresh } from './Icons';
 import { BottomSheet } from './Primitives';
+
+function requestError(error: unknown) {
+  return error instanceof Error && error.name === 'TimeoutError' ? '请求超时，请刷新目录后重试' : '网络连接失败，请稍后重试';
+}
 
 function folderError(code: string | undefined, fallback: string) {
   switch (code) {
@@ -22,14 +27,9 @@ function folderError(code: string | undefined, fallback: string) {
     case 'already_exists':
     case 'folder_already_exists': return '同名文件或目录已存在';
     case 'workspace_path_forbidden':
-    case 'forbidden_workspace_path':
     case 'permission_denied': return '没有权限访问该目录';
-    case 'broken_symlink': return '目标路径包含失效的符号链接';
     case 'runner_offline': return '工作站已离线，请重新连接';
     case 'path_not_found': return '目录不存在，请刷新后重试';
-    case 'TIMEOUT': return '请求超时，请检查网络连接后重试';
-    case 'NETWORK_ERROR': return '网络连接失败，请稍后重试';
-    case 'INVALID_JSON': return '网关返回了无效响应，请稍后重试';
     default: return code ? `${fallback}（${code}）` : fallback;
   }
 }
@@ -56,113 +56,108 @@ export function AgentHubRemoteFolderModal({
   const [errorMsg, setErrorMsg] = useState('');
   const [listing, setListing] = useState<RemoteFsDirsResponse | null>(null);
   const [newDirName, setNewDirName] = useState('');
-  const loadSeqRef = useRef(0);
-  const loadAbortRef = useRef<AbortController | null>(null);
-  const actionBusyRef = useRef(false);
+
+  const pending = useRef<AbortController | null>(null);
+  const imeGuard = useImeCompositionGuard({ scopeKey: open ? runnerId : 'closed' });
+  const canAct = !loading && !busy && Boolean(listing?.current_path);
 
   const loadDir = useCallback(async (targetPath?: string) => {
     if (!runnerId) return;
-    loadAbortRef.current?.abort();
-    const ctrl = new AbortController();
-    loadAbortRef.current = ctrl;
-    const seq = ++loadSeqRef.current;
+    pending.current?.abort();
+    const request = new AbortController();
+    pending.current = request;
+    setBusy(false);
     setLoading(true);
     setErrorMsg('');
     try {
-      const res = await browseRemoteFsDirs(runnerId, targetPath, ctrl.signal);
-      if (seq !== loadSeqRef.current || ctrl.signal.aborted) return;
+      const res = await browseRemoteFsDirs(runnerId, targetPath, request.signal);
+      if (request.signal.aborted) return;
       if (!res.ok || !res.data || res.data.ok === false) {
-        setListing(null);
-        setErrorMsg(folderError(res.data?.error ?? res.errorCode, res.errorMessage || '无法读取远端目录'));
+        setErrorMsg(folderError(res.data?.error ?? res.errorCode, '无法读取远端目录'));
         return;
       }
       setListing(res.data);
-    } catch (err) {
-      if (seq !== loadSeqRef.current || ctrl.signal.aborted) return;
-      setListing(null);
-      const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
-      setErrorMsg(folderError(isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR', '无法读取远端目录'));
+    } catch (error) {
+      if (!request.signal.aborted) setErrorMsg(requestError(error));
     } finally {
-      if (seq === loadSeqRef.current) setLoading(false);
+      if (!request.signal.aborted) {
+        pending.current = null;
+        setLoading(false);
+      }
     }
   }, [runnerId]);
 
-  useEffect(() => {
-    loadAbortRef.current?.abort();
-    loadAbortRef.current = null;
-    loadSeqRef.current += 1;
+  useLayoutEffect(() => {
     setListing(null);
-    setErrorMsg('');
     setNewDirName('');
+    setErrorMsg('');
+    setBusy(false);
     setLoading(false);
-    if (open && runnerId) {
-      void loadDir(undefined);
-    }
+    if (open) void loadDir();
     return () => {
-      loadAbortRef.current?.abort();
-      loadAbortRef.current = null;
-      loadSeqRef.current += 1;
+      pending.current?.abort();
+      pending.current = null;
     };
-  }, [open, runnerId, loadDir]);
+  }, [open, loadDir]);
 
   const handleMkdir = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (actionBusyRef.current || loading || Boolean(errorMsg)) return;
+    if (!canAct || pending.current) return;
+    imeGuard.reset();
+    setErrorMsg('');
     const cleanName = newDirName.trim();
     const current = listing?.current_path;
     if (!cleanName || !current || cleanName.includes('/') || cleanName.includes('\\') || cleanName === '.' || cleanName === '..') {
       onToast('请输入合法的文件夹名称');
       return;
     }
-    actionBusyRef.current = true;
-    setBusy(true);
-    try {
-      const res = await createRemoteFsDir(runnerId, current, cleanName);
-      if (res.ok && res.data?.ok !== false) {
+    await runAction(async (signal) => {
+      const res = await createRemoteFsDir(runnerId, current, cleanName, signal);
+      if (signal.aborted) return;
+      if (res.ok && res.data?.ok) {
         onToast(`已新建目录 ${cleanName}`);
         setNewDirName('');
-        await loadDir(res.data?.created_path || current);
+        void loadDir(res.data.created_path || current);
       } else {
-        const msg = folderError(res.data?.error ?? res.errorCode, res.errorMessage || '创建目录失败');
-        onToast(msg);
+        onToast(folderError(res.data?.error ?? res.errorCode, '创建目录失败'));
       }
-    } catch (err) {
-      const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
-      onToast(folderError(isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR', '创建目录失败'));
-    } finally {
-      actionBusyRef.current = false;
-      setBusy(false);
-    }
+    });
   };
 
   const handleAuthorizeCurrent = async () => {
-    if (actionBusyRef.current || loading || Boolean(errorMsg)) return;
     const current = listing?.current_path;
-    if (!current) return;
-    actionBusyRef.current = true;
-    setBusy(true);
-    try {
-      const res = await selectRemoteFsWorkspace(runnerId, current);
-      if (res.ok && res.data?.ok !== false) {
-        const wsId = res.data?.workspace_id || current;
-        const displayPath = normalizeReadableWorkspacePath(res.data?.display_path || current);
-        const label = extractWorkspaceBasename(displayPath) || res.data?.label || displayPath || current;
+    if (!current || !canAct || pending.current) return;
+    setErrorMsg('');
+    await runAction(async (signal) => {
+      const res = await selectRemoteFsWorkspace(runnerId, current, signal);
+      if (signal.aborted) return;
+      if (res.ok && res.data?.ok && res.data.workspace_id) {
+        const displayPath = normalizeReadableWorkspacePath(res.data.display_path || current);
+        const label = extractWorkspaceBasename(displayPath) || res.data.label || displayPath;
         onToast(`已授权工作目录：${label}`);
-        onSelected({ workspacePath: wsId, displayPath, label });
+        onSelected({ workspacePath: res.data.workspace_id, displayPath, label });
         onClose();
       } else {
-        onToast(folderError(res.data?.error ?? res.errorCode, res.errorMessage || '授权工作目录失败'));
+        onToast(folderError(res.data?.error ?? res.errorCode, '授权工作目录失败'));
       }
-    } catch (err) {
-      const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
-      onToast(folderError(isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR', '授权工作目录失败'));
-    } finally {
-      actionBusyRef.current = false;
-      setBusy(false);
-    }
+    });
   };
 
-  const canActOnCurrentDir = !busy && !loading && !errorMsg && Boolean(listing?.current_path);
+  async function runAction(action: (signal: AbortSignal) => Promise<void>) {
+    const request = new AbortController();
+    pending.current = request;
+    setBusy(true);
+    try {
+      await action(request.signal);
+    } catch (error) {
+      if (!request.signal.aborted) onToast(requestError(error));
+    } finally {
+      if (!request.signal.aborted) {
+        pending.current = null;
+        setBusy(false);
+      }
+    }
+  }
 
   return (
     <BottomSheet
@@ -193,19 +188,21 @@ export function AgentHubRemoteFolderModal({
             <span>上一级</span>
           </button>
           <span className="mono muted-text" style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>
-            {listing?.display_path || listing?.current_path || (loading ? '加载中…' : errorMsg ? '目录不可用' : '加载中…')}
+            {listing?.display_path || listing?.current_path || (loading ? '加载中…' : '目录不可用')}
           </span>
-          <button type="button" className="btn btn-compact btn-subtle" disabled={loading || busy} onClick={() => void loadDir(listing?.current_path)}>
+          <button type="button" className="btn btn-compact btn-subtle" aria-label="刷新目录" disabled={loading || busy} onClick={() => void loadDir(listing?.current_path)}>
             <IconRefresh size={13} />
           </button>
         </div>
 
         {errorMsg ? (
-          <div className="stat-tile" style={{ gap: 6, minWidth: 0, overflow: 'hidden' }}>
+          <div className="stat-tile" role="alert" style={{ gap: 6, minWidth: 0, overflow: 'hidden' }}>
             <span className="pill pill-danger"><IconAlertFence size={12} /><span>目录读取受限</span></span>
             <span className="muted-text mono" style={{ fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{errorMsg}</span>
           </div>
-        ) : (
+        ) : null}
+
+        {listing || !errorMsg ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 240, overflowY: 'auto' }}>
             {(listing?.entries ?? []).length === 0 ? (
               <div className="muted-text" style={{ fontSize: 12.5, padding: '12px 4px' }}>
@@ -217,7 +214,7 @@ export function AgentHubRemoteFolderModal({
                   key={entry.path}
                   type="button"
                   className="ctx-file-item"
-                  disabled={busy}
+                  disabled={busy || loading}
                   onClick={() => void loadDir(entry.path)}
                 >
                   <span className="ctx-file-item-left">
@@ -228,19 +225,26 @@ export function AgentHubRemoteFolderModal({
               ))
             )}
           </div>
-        )}
+        ) : null}
 
         <form onSubmit={(e) => void handleMkdir(e)} style={{ display: 'flex', gap: 6 }}>
           <input
             type="text"
             className="field-input"
             style={{ flex: 1, minWidth: 0 }}
+            aria-label="新文件夹名称"
             placeholder="在当前位置新建文件夹…"
-            disabled={!canActOnCurrentDir}
+            disabled={!canAct}
             value={newDirName}
             onChange={(e) => setNewDirName(e.target.value)}
+            {...imeGuard.inputProps}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && imeGuard.isComposingKeyEvent(e)) {
+                e.preventDefault();
+              }
+            }}
           />
-          <button type="submit" className="btn btn-compact btn-subtle" disabled={!canActOnCurrentDir || !newDirName.trim()}>
+          <button type="submit" className="btn btn-compact btn-subtle" disabled={!canAct || !newDirName.trim()}>
             <IconPlus size={13} />
             <span>新建</span>
           </button>
@@ -250,7 +254,7 @@ export function AgentHubRemoteFolderModal({
           type="button"
           className="btn btn-primary"
           style={{ width: '100%' }}
-          disabled={!canActOnCurrentDir}
+          disabled={!canAct}
           onClick={() => void handleAuthorizeCurrent()}
         >
           <IconCheck size={14} />

@@ -5,7 +5,16 @@
  */
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createCopyFeedbackController } from '../src/components/AgentHubMessageCard';
+import {
+  CheckpointsModal,
+  CommandPaletteModal,
+  MAX_LOCAL_SESSION_RESULTS,
+  MAX_REMOTE_SESSION_RESULTS,
+  filterPaletteEntries,
+  type PaletteEntry,
+} from '../src/components/CommandPaletteAndCheckpoints';
 import {
   resetComposerDraftScopeForTest,
   syncComposerDraftScope,
@@ -13,14 +22,22 @@ import {
 import { computeContextUsageBreakdown } from '../src/components/ComposerContextRing';
 import { computeComposerPopoverBounds } from '../src/components/ComposerModelPopover';
 import { DesktopWindowControls } from '../src/components/DesktopWindowControls';
-import { I18nProvider } from '../src/i18n/messages';
+import { FencedCodeBlock } from '../src/components/MarkdownCodeAndBlocks';
+import { UnifiedDiffViewer } from '../src/components/UnifiedDiffViewer';
+import { I18nProvider, MESSAGES } from '../src/i18n/messages';
 import {
   deriveGatewayPhase,
   mergeOptimisticTranscript,
   transitionControlFsm,
 } from '../src/state/agentHubFsm';
 import { setStreamingDeltaSnapshot } from '../src/state/ephemeralStores';
-import { DEFAULT_UI_PREFS, applyUiPrefsToDom } from '../src/state/uiPreferences';
+import {
+  DEFAULT_UI_PREFS,
+  applyUiPrefsToDom,
+  createUiPrefsPersister,
+  getCachedHapticsEnabled,
+  readStoredUiPrefs,
+} from '../src/state/uiPreferences';
 import type { OsmatProductStore } from '../src/types/product';
 import {
   createIdempotencyGuard,
@@ -227,12 +244,14 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
     writePersistedStageState({
       stage: 'local',
       lastRemoteTarget: { runnerId: 'pc-1', hubSessionId: 'hub-9' },
+      lastLocalSessionId: null,
     });
     expect(readPersistedStageState()).toEqual({
       stage: 'local',
       lastRemoteTarget: { runnerId: 'pc-1', hubSessionId: 'hub-9' },
+      lastLocalSessionId: null,
     });
-    writePersistedStageState({ stage: 'magpie', hubSubView: 'workstations', lastRemoteTarget: null });
+    writePersistedStageState({ stage: 'magpie', lastRemoteTarget: null, lastLocalSessionId: null });
     expect(readPersistedStageState().stage).toBe('magpie');
 
     writeSessionDraft('local:sess-1', 'Unsent draft text');
@@ -333,5 +352,444 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
     expect(controlsHtml).toContain('win-caption-group');
     expect(controlsHtml).toContain('最小化窗口');
     expect(controlsHtml).toContain('关闭窗口');
+  });
+
+  it('persists discrete UI prefs synchronously, flushes debounced slider edits on lifecycle exit, and preserves legacy osmat.v24.ui-prefs compatibility', () => {
+    vi.useFakeTimers();
+    try {
+      const store = new Map<string, string>();
+      let setItemCalls = 0;
+      const winListeners = new Map<string, Set<() => void>>();
+      const docListeners = new Map<string, Set<() => void>>();
+      const docMock: { visibilityState: string; addEventListener: (t: string, cb: () => void) => void; removeEventListener: (t: string, cb: () => void) => void } = {
+        visibilityState: 'visible',
+        addEventListener: (t, cb) => {
+          const set = docListeners.get(t) ?? new Set();
+          set.add(cb);
+          docListeners.set(t, set);
+        },
+        removeEventListener: (t, cb) => {
+          docListeners.get(t)?.delete(cb);
+        },
+      };
+      (globalThis as { window?: unknown }).window = {
+        localStorage: {
+          getItem: (k: string) => store.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            setItemCalls += 1;
+            store.set(k, v);
+          },
+          removeItem: (k: string) => { store.delete(k); },
+        },
+        addEventListener: (t: string, cb: () => void) => {
+          const set = winListeners.get(t) ?? new Set();
+          set.add(cb);
+          winListeners.set(t, set);
+        },
+        removeEventListener: (t: string, cb: () => void) => {
+          winListeners.get(t)?.delete(cb);
+        },
+      };
+      (globalThis as { document?: unknown }).document = docMock;
+
+      const persister = createUiPrefsPersister(150);
+      const unbind = persister.bindLifecycleFlush();
+
+      // 1. Discrete preference change persists synchronously and updates haptics cache immediately
+      const discrete = {
+        ...DEFAULT_UI_PREFS,
+        pureBlack: true,
+        accent: 'blue' as const,
+        notifications: { ...DEFAULT_UI_PREFS.notifications, haptics: false },
+      };
+      persister.persistImmediate(discrete);
+      expect(setItemCalls).toBe(1);
+      expect(JSON.parse(store.get('osmat.v24.ui-prefs')!).pureBlack).toBe(true);
+      expect(JSON.parse(store.get('osmat.v24.ui-prefs')!).accent).toBe('blue');
+      expect(getCachedHapticsEnabled()).toBe(false);
+
+      // 2. Debounced slider drags coalesce within 150 ms and flush on pagehide
+      persister.persistDebounced({ ...discrete, background: { ...discrete.background, glassAlpha: 0.5 } });
+      persister.persistDebounced({ ...discrete, background: { ...discrete.background, glassAlpha: 0.36, veilPct: 42 } });
+      expect(setItemCalls).toBe(1);
+      winListeners.get('pagehide')?.forEach((cb) => cb());
+      expect(setItemCalls).toBe(2);
+      expect(JSON.parse(store.get('osmat.v24.ui-prefs')!).background.glassAlpha).toBe(0.36);
+      expect(JSON.parse(store.get('osmat.v24.ui-prefs')!).background.veilPct).toBe(42);
+      // Advancing timers after flush must NOT double-write
+      vi.advanceTimersByTime(200);
+      expect(setItemCalls).toBe(2);
+
+      // 3. Debounced edit flushes on beforeunload
+      persister.persistDebounced({ ...discrete, background: { ...discrete.background, diyColorA: '#123456' } });
+      expect(setItemCalls).toBe(2);
+      winListeners.get('beforeunload')?.forEach((cb) => cb());
+      expect(setItemCalls).toBe(3);
+      expect(JSON.parse(store.get('osmat.v24.ui-prefs')!).background.diyColorA).toBe('#123456');
+
+      // 4. visibilitychange flushes only when hidden, not when visible
+      persister.persistDebounced({ ...discrete, background: { ...discrete.background, diyColorB: '#abcdef' } });
+      docMock.visibilityState = 'visible';
+      docListeners.get('visibilitychange')?.forEach((cb) => cb());
+      expect(setItemCalls).toBe(3);
+      docMock.visibilityState = 'hidden';
+      docListeners.get('visibilitychange')?.forEach((cb) => cb());
+      expect(setItemCalls).toBe(4);
+      expect(JSON.parse(store.get('osmat.v24.ui-prefs')!).background.diyColorB).toBe('#abcdef');
+
+      // 5. Discrete immediate write cancels pending debounced timer so stale slider values cannot overwrite it
+      persister.persistDebounced({ ...discrete, pureBlack: true, background: { ...discrete.background, veilPct: 60 } });
+      persister.persistImmediate({ ...discrete, pureBlack: false });
+      expect(setItemCalls).toBe(5);
+      vi.advanceTimersByTime(200);
+      expect(setItemCalls).toBe(5);
+      expect(JSON.parse(store.get('osmat.v24.ui-prefs')!).pureBlack).toBe(false);
+
+      // 6. Unmount cleanup flushes pending debounced write and removes listeners
+      persister.persistDebounced({ ...discrete, background: { ...discrete.background, diyColorC: '#fedcba' } });
+      unbind();
+      expect(setItemCalls).toBe(6);
+      expect(JSON.parse(store.get('osmat.v24.ui-prefs')!).background.diyColorC).toBe('#fedcba');
+      expect(winListeners.get('pagehide')?.size ?? 0).toBe(0);
+      expect(winListeners.get('beforeunload')?.size ?? 0).toBe(0);
+      expect(docListeners.get('visibilitychange')?.size ?? 0).toBe(0);
+
+      // 7. Legacy osmat.v24.ui-prefs schema payload migrates cleanly via readStoredUiPrefs
+      store.set(
+        'osmat.v24.ui-prefs',
+        JSON.stringify({
+          accent: 'forest',
+          pureBlack: true,
+          surfaceStyle: 'acrylic',
+          background: { mode: 'default', glassAlpha: 0.72, acrylicBlurPx: 22, veilPct: 14, specularPct: 64 },
+          chat: { wrapCode: true, showReasoning: true },
+        }),
+      );
+      const migrated = readStoredUiPrefs();
+      expect(migrated.pureBlack).toBe(true);
+      expect(migrated.accent).toBe('osmanthus');
+      expect(migrated.surfaceStyle).toBe('solid');
+      expect(migrated.background.mode).toBe('none');
+      expect(migrated.chat.wrapCode).toBe('always');
+      expect(migrated.chat.showReasoning).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves reported/totalInputTokens and infers reported:false for Android empty usage payloads in productSseClient run_done', async () => {
+    const { normalizeIncomingFrame } = await import('../src/state/productSseClient');
+    const events: Array<Record<string, unknown>> = [];
+    normalizeIncomingFrame(
+      'run_done',
+      {
+        runId: 'r1',
+        sessionId: 's1',
+        turnsExecuted: 1,
+        resolvedModel: 'claude-sonnet-4-6',
+        usage: {
+          inputTokens: 1200,
+          outputTokens: 50,
+          totalInputTokens: 6120,
+          cacheInputTokens: 6120,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 4920,
+          reported: true,
+        },
+      },
+      's1',
+      'claude-sonnet-4-6',
+      (ev) => events.push(ev as unknown as Record<string, unknown>),
+    );
+    expect(events[0]?.usage).toEqual({
+      inputTokens: 1200,
+      outputTokens: 50,
+      totalInputTokens: 6120,
+      cacheInputTokens: 6120,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 4920,
+      reported: true,
+    });
+
+    normalizeIncomingFrame(
+      'run_done',
+      {
+        runId: 'r2',
+        sessionId: 's1',
+        turnsExecuted: 1,
+        usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reported: false },
+      },
+      's1',
+      'gpt-5',
+      (ev) => events.push(ev as unknown as Record<string, unknown>),
+    );
+    expect((events[1]?.usage as { reported?: boolean }).reported).toBe(false);
+
+    // Android #142 omits null usage keys -> empty usage object infers reported: false
+    normalizeIncomingFrame(
+      'run_done',
+      {
+        runId: 'r3',
+        sessionId: 's1',
+        turnsExecuted: 1,
+        usage: {},
+      },
+      's1',
+      'gpt-5',
+      (ev) => events.push(ev as unknown as Record<string, unknown>),
+    );
+    expect((events[2]?.usage as { reported?: boolean }).reported).toBe(false);
+
+    // Android / legacy payload with numeric usage fields but no reported flag does not mark reported: false
+    normalizeIncomingFrame(
+      'run_done',
+      {
+        runId: 'r4',
+        sessionId: 's1',
+        turnsExecuted: 1,
+        usage: { inputTokens: 200, outputTokens: 40 },
+      },
+      's1',
+      'gpt-5',
+      (ev) => events.push(ev as unknown as Record<string, unknown>),
+    );
+    expect((events[3]?.usage as { reported?: boolean }).reported).toBeUndefined();
+  });
+
+  it('filters full local and remote sessions before applying display caps and localizes CommandPaletteModal & CheckpointsModal (including deferred diffs)', () => {
+    const entries: PaletteEntry[] = [
+      { id: 'ah-sidebar', group: 'sessions', label: 'Open all conversations', keywords: 'conversations 全部对话', run: () => {} },
+      ...Array.from({ length: 12 }, (_, idx): PaletteEntry => {
+        const n = String(idx + 1).padStart(2, '0');
+        return {
+          id: `ah-sess-r1-h${n}`,
+          group: 'remote',
+          capBucket: 'remoteSessions',
+          label: `Remote session: RemoteSession-${n}`,
+          keywords: `remote session 远端 会话 RemoteSession-${n}`,
+          run: () => {},
+        };
+      }),
+      ...Array.from({ length: 20 }, (_, idx): PaletteEntry => {
+        const n = String(idx + 1).padStart(2, '0');
+        return {
+          id: `sess-local-${n}`,
+          group: 'sessions',
+          capBucket: 'localSessions',
+          label: `AuditSession-${n}`,
+          keywords: `AuditSession-${n} session 会话`,
+          run: () => {},
+        };
+      }),
+    ];
+
+    const defaultFiltered = filterPaletteEntries(entries, '');
+    expect(defaultFiltered.filter((e) => e.capBucket === 'remoteSessions')).toHaveLength(MAX_REMOTE_SESSION_RESULTS);
+    expect(defaultFiltered.filter((e) => e.capBucket === 'localSessions')).toHaveLength(MAX_LOCAL_SESSION_RESULTS);
+    expect(defaultFiltered.some((e) => e.id === 'ah-sidebar')).toBe(true);
+    const groupRuns = defaultFiltered.reduce<string[]>((acc, item) => {
+      if (acc[acc.length - 1] !== item.group) acc.push(item.group);
+      return acc;
+    }, []);
+    expect(groupRuns).toEqual(['remote', 'sessions']);
+    expect(defaultFiltered[MAX_REMOTE_SESSION_RESULTS]?.id).toBe('ah-sidebar');
+    expect(defaultFiltered[MAX_REMOTE_SESSION_RESULTS + 1]?.id).toBe('sess-local-01');
+
+    expect(filterPaletteEntries(entries, 'AuditSession-20').map((e) => e.id)).toEqual(['sess-local-20']);
+    expect(filterPaletteEntries(entries, 'RemoteSession-12').map((e) => e.id)).toEqual(['ah-sess-r1-h12']);
+    expect(filterPaletteEntries(entries, 'AuditSession')).toHaveLength(MAX_LOCAL_SESSION_RESULTS);
+    expect(filterPaletteEntries(entries, 'RemoteSession')).toHaveLength(MAX_REMOTE_SESSION_RESULTS);
+
+    const mockStore = {
+      connectionMode: 'local-hub',
+      hostCapabilities: { platform: 'desktop-web' },
+      commandPaletteOpen: true,
+      checkpointsModalOpen: true,
+      setCommandPaletteOpen: () => {},
+      setCheckpointsModalOpen: () => {},
+      openContextSidebar: () => {},
+      openWelcome: () => {},
+      setStrengthProfile: () => {},
+      refreshBootstrap: async () => {},
+      setSettingsOpen: () => {},
+      setFindInChatOpen: () => {},
+      exportSessionMarkdown: async () => {},
+      selectSession: () => {},
+      setActivePage: () => {},
+      toggleSkill: async () => {},
+      rollbackCheckpoint: async () => {},
+      activeSession: { sessionId: 'sess-1' },
+      sessions: [
+        { sessionId: 'sess-1', title: 'AuditSession-01', modelId: 'openai/gpt-5', pinned: true, archived: false },
+        { sessionId: 'sess-2', title: 'AuditSession-02', modelId: 'openai/gpt-5', pinned: false, archived: true },
+      ],
+      skills: [
+        { id: 'sk-1', name: 'CodeReview', summary: 'Review diffs', category: 'dev', enabled: true },
+        { id: 'sk-2', name: 'DocGen', summary: 'Generate docs', category: 'docs', enabled: false },
+      ],
+      checkpoints: [
+        { checkpointId: 'cp-1', sessionId: 'sess-1', filePath: 'src/app.ts', additions: 3, deletions: 1, rolledBack: false, diffPatch: '+const x = 1;' },
+        { checkpointId: 'cp-2', sessionId: 'sess-1', filePath: 'src/deferred.ts', additions: 2, deletions: 0, rolledBack: false, diffPatch: '', diffDeferred: true },
+        { checkpointId: 'cp-3', sessionId: 'sess-2', filePath: 'src/old.ts', additions: 1, deletions: 0, rolledBack: true, diffPatch: '' },
+      ],
+    } as unknown as OsmatProductStore;
+
+    const mockAgentHub = {
+      runners: [{ id: 'r1', deviceName: 'Workstation-A' }],
+      sessions: [{ runnerId: 'r1', hubSessionId: 'h1', title: 'RemoteBuild-01', agent: 'codex', workspacePath: '/repo' }],
+      refreshSnapshot: async () => {},
+    } as unknown as Parameters<typeof CommandPaletteModal>[0]['agentHub'];
+
+    const renderModals = (locale: 'en' | 'zh') => ({
+      paletteHtml: renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale, setLocale: () => {} },
+          createElement(CommandPaletteModal, {
+            store: mockStore,
+            localChatId: 'sess-1',
+            agentHub: mockAgentHub,
+            themeMode: 'light',
+            onOpenAgentHubSidebar: () => {},
+            onOpenSettingsUsage: () => {},
+            onOpenSettingsRunner: () => {},
+            onOpenRemoteSession: () => {},
+            onToggleQuickTheme: () => {},
+          }),
+        ),
+      ),
+      checkpointsHtml: renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale, setLocale: () => {} },
+          createElement(CheckpointsModal, { store: mockStore }),
+        ),
+      ),
+    });
+
+    const extractGroupLabels = (html: string) =>
+      Array.from(html.matchAll(/<div[^>]*\bclass="cmdk-group-label"[^>]*>([^<]+)<\/div>/g), (m) => m[1]);
+
+    const en = renderModals('en');
+    const enGroups = extractGroupLabels(en.paletteHtml);
+    expect(enGroups).toEqual(['AgentHub', 'Pages', 'Actions', 'Sessions', 'Skills']);
+    expect(new Set(enGroups).size).toBe(enGroups.length);
+    expect(en.paletteHtml).not.toMatch(/[\u4e00-\u9fff]/);
+    expect(en.paletteHtml).toContain('Command Palette');
+    expect(en.paletteHtml).toContain('Remote session: RemoteBuild-01');
+    expect(en.paletteHtml).toContain('Sessions');
+    expect(en.paletteHtml).toContain('Pinned');
+    expect(en.paletteHtml).toContain('Archived');
+    expect(en.paletteHtml).toContain('Disable skill: CodeReview');
+    expect(en.checkpointsHtml).not.toMatch(/[\u4e00-\u9fff]/);
+    expect(en.checkpointsHtml).toContain('File Checkpoints &amp; Rollback');
+    expect(en.checkpointsHtml).toContain('Current session (2)');
+    expect(en.checkpointsHtml).toContain('All checkpoints (3)');
+    expect(en.checkpointsHtml).toContain('Loading file diffs…');
+    expect(en.checkpointsHtml).toContain('Rollback file');
+    expect(MESSAGES.en.checkpointsDiffRetry).toBe('Failed to load diffs. Click to retry.');
+
+    const zh = renderModals('zh');
+    const zhGroups = extractGroupLabels(zh.paletteHtml);
+    expect(zhGroups).toEqual(['AgentHub', '页面', '操作', '会话', '技能']);
+    expect(new Set(zhGroups).size).toBe(zhGroups.length);
+    expect(zh.paletteHtml).toContain('全局命令面板');
+    expect(zh.paletteHtml).toContain('远端会话：RemoteBuild-01');
+    expect(zh.paletteHtml).toContain('已置顶');
+    expect(zh.paletteHtml).toContain('已归档');
+    expect(zh.checkpointsHtml).toContain('文件检查点与回滚');
+    expect(zh.checkpointsHtml).toContain('当前会话 (2)');
+    expect(zh.checkpointsHtml).toContain('全部检查点 (3)');
+    expect(zh.checkpointsHtml).toContain('正在加载文件差异…');
+    expect(zh.checkpointsHtml).toContain('一键回滚文件');
+    expect(MESSAGES.zh.checkpointsDiffRetry).toBe('差异加载失败，点击重试');
+
+    const emptySessionsHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(CommandPaletteModal, {
+          store: { ...mockStore, sessions: [] } as unknown as OsmatProductStore,
+          agentHub: mockAgentHub,
+          themeMode: 'light',
+          onOpenAgentHubSidebar: () => {},
+          onOpenSettingsUsage: () => {},
+          onOpenSettingsRunner: () => {},
+          onOpenRemoteSession: () => {},
+          onToggleQuickTheme: () => {},
+        }),
+      ),
+    );
+    expect(extractGroupLabels(emptySessionsHtml)).toEqual(['AgentHub', 'Pages', 'Actions', 'Skills']);
+    expect(emptySessionsHtml).toContain('Alt+1');
+  });
+
+  it('renders fenced diff code blocks with verbatim text length (no extra trailing newline) and cleans up copy feedback timers', async () => {
+    const extractCodeText = (code: string) => {
+      const html = renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'en', setLocale: () => {} },
+          createElement(FencedCodeBlock, { lang: 'diff', code, isStreaming: false, findQuery: '' }),
+        ),
+      );
+      const inner = /<code>([\s\S]*?)<\/code>/.exec(html)?.[1] ?? '';
+      return inner.replace(/<[^>]+>/g, '');
+    };
+
+    const multiLine = '@@ -1,2 +1,2 @@\n-const a = 1;\n+const a = 2;';
+    const singleLine = '+only one line';
+    const emptyFence = '';
+
+    expect(extractCodeText(multiLine)).toBe(multiLine);
+    expect(extractCodeText(multiLine).length).toBe(multiLine.length);
+    expect(extractCodeText(singleLine)).toBe(singleLine);
+    expect(extractCodeText(emptyFence)).toBe(emptyFence);
+
+    const viewerHtml = renderToStaticMarkup(
+      createElement(UnifiedDiffViewer, {
+        lines: [{ kind: 'add', text: '+ok', newLine: 1 }],
+        patch: '+ok',
+        isEn: true,
+        showCopy: true,
+      }),
+    );
+    expect(viewerHtml).toContain('Copy diff');
+
+    vi.useFakeTimers();
+    try {
+      const states: boolean[] = [];
+      let resolveSecond: ((ok: boolean) => void) | null = null;
+      const copyFn = vi
+        .fn<(text: string, label: string) => Promise<boolean>>()
+        .mockResolvedValueOnce(true)
+        .mockResolvedValueOnce(true)
+        .mockImplementationOnce(() => new Promise<boolean>((resolve) => { resolveSecond = resolve; }));
+
+      const ctrl = createCopyFeedbackController((v) => states.push(v), copyFn, 1500);
+      await ctrl.copy('patch-1', 'diff');
+      expect(states).toEqual([true]);
+
+      // Rapid second click at 1000ms resets the 1500ms window instead of letting the first timer clear early
+      vi.advanceTimersByTime(1000);
+      await ctrl.copy('patch-2', 'diff');
+      expect(states).toEqual([true, true]);
+
+      vi.advanceTimersByTime(1000);
+      expect(states).toEqual([true, true]);
+
+      vi.advanceTimersByTime(500);
+      expect(states).toEqual([true, true, false]);
+
+      // Unmount disposal cancels pending timers and ignores late async copy resolution
+      const pending = ctrl.copy('patch-3', 'diff');
+      ctrl.dispose();
+      resolveSecond?.(true);
+      expect(await pending).toBe(false);
+      vi.advanceTimersByTime(2000);
+      expect(states).toEqual([true, true, false]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -134,7 +134,7 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
     const wsDir = makeDir('osmat-dovet-ws-');
     const localCfgDir = makeDir('osmat-dovet-local-');
     const localCfgPath = join(localCfgDir, 'config.json');
-    writeFileSync(localCfgPath, JSON.stringify({ server_url: 'https://clip-local.example.org', auth_code: 'local-dovet-secret-999' }), 'utf8');
+    writeFileSync(localCfgPath, JSON.stringify({ server_url: 'https://clip-local.example.com', auth_code: 'local-dovet-secret-999' }), 'utf8');
 
     writeFileSync(join(wsDir, 'release-app.apk'), 'fake-apk-binary', 'utf8');
     writeFileSync(join(wsDir, 'SHA256SUMS.txt'), 'deadbeef release-app.apk', 'utf8');
@@ -157,7 +157,7 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
     expect(initCfgRes.status).toBe(200);
     const initCfgJson = (await initCfgRes.json()) as { config: Record<string, unknown> };
     expect(initCfgJson.config.enabled).toBe(false);
-    expect(initCfgJson.config.effectiveServerUrl).toBe('https://clip-local.example.org');
+    expect(initCfgJson.config.effectiveServerUrl).toBe('https://clip-local.example.com');
     expect(initCfgJson.config.hasAuthCode).toBe(true);
     expect(initCfgJson.config.configSource).toBe('local-file');
     expect(JSON.stringify(initCfgJson)).not.toContain('local-dovet-secret-999');
@@ -166,7 +166,7 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
     const patchRes = await fetch(`${url}/v1/plugins/dovet/config`, {
       method: 'PATCH',
       headers: JSON_HEADERS,
-      body: JSON.stringify({ enabled: true, serverUrl: 'https://clip-a.example.org', authCode: 'saved-secret-777' }),
+      body: JSON.stringify({ enabled: true, serverUrl: 'https://clip-a.example.com', authCode: 'saved-secret-777' }),
     });
     expect(patchRes.status).toBe(200);
     const patchJson = (await patchRes.json()) as { config: Record<string, unknown> };
@@ -334,7 +334,7 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
     await fetch(`${url}/v1/plugins/dovet/config`, {
       method: 'PATCH',
       headers: JSON_HEADERS,
-      body: JSON.stringify({ enabled: true, serverUrl: 'https://clip.example.org', authCode: 'tok-1' }),
+      body: JSON.stringify({ enabled: true, serverUrl: 'https://clip.example.com', authCode: 'tok-1' }),
     });
 
     for (const forbiddenTarget of [
@@ -368,7 +368,7 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
 
     // DovetPluginStore strips CR/LF and wipes stored authCode when serverUrl is cleared to ""
     const dvStore = new DovetPluginStore({ localConfigPaths: [], env: {} });
-    dvStore.updateConfig({ serverUrl: 'https://clip-custom.example.org', authCode: 'dv-sec\r\n1' });
+    dvStore.updateConfig({ serverUrl: 'https://clip-custom.example.com', authCode: 'dv-sec\r\n1' });
     expect(dvStore.getRawConfig().authCode).toBe('dv-sec1');
     dvStore.updateConfig({ serverUrl: '' });
     expect(dvStore.getRawConfig().authCode).toBe('');
@@ -398,14 +398,14 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
     await fetch(`${url}/v1/plugins/dovet/config`, {
       method: 'PATCH',
       headers: JSON_HEADERS,
-      body: JSON.stringify({ enabled: true, serverUrl: 'https://clip-r2.example.org', authCode: 'saved-secret-999' }),
+      body: JSON.stringify({ enabled: true, serverUrl: 'https://clip-r2.example.com', authCode: 'saved-secret-999' }),
     });
 
     seenAuths.length = 0;
     const clearProbe = await fetch(`${url}/v1/plugins/dovet/probe`, {
       method: 'POST',
       headers: JSON_HEADERS,
-      body: JSON.stringify({ serverUrl: 'https://clip-r2.example.org', clearAuthCode: true }),
+      body: JSON.stringify({ serverUrl: 'https://clip-r2.example.com', clearAuthCode: true }),
     });
     expect(clearProbe.status).toBe(200);
     const probeJson = (await clearProbe.json()) as { ok: boolean; error?: string };
@@ -444,7 +444,7 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
     await fetch(`${wsUrl}/v1/plugins/dovet/config`, {
       method: 'PATCH',
       headers: JSON_HEADERS,
-      body: JSON.stringify({ enabled: true, serverUrl: 'https://clip-r2.example.org', authCode: 'bad-code' }),
+      body: JSON.stringify({ enabled: true, serverUrl: 'https://clip-r2.example.com', authCode: 'bad-code' }),
     });
 
     (globalThis as unknown as { WebSocket: unknown }).WebSocket = FakeForbiddenWebSocket;

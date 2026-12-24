@@ -1,183 +1,73 @@
-/**
- * Local-First Direct Remote Filesystem Handler (`/v3/remote/runners/:id/fs/*`) (`local-runner-fs.ts`).
- * Serves `fs/dirs`, `fs/mkdir`, and `fs/select` directly for the local `osmat-runner`
- * while enforcing the same path security fences as `RegisteredWorkspaceBrowser`.
- * Author: Tanner
- */
-import { existsSync, mkdirSync, statSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, join } from 'node:path';
 import type { LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
+import { runnerWorkspaceId } from './local-runner-merge.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
-import {
-  canonicalizeSegment,
-  expandHomeDir,
-  FORBIDDEN_PATH_SEGMENTS,
-  hasForbiddenPathSegment,
-  hasInvalidPathChars,
-  isAbsoluteWorkspacePath,
-  isProtectedSystemPath,
-  safeLstat,
-  safeRealpath,
-} from './workspace-path-guard.js';
-
-function isValidFolderName(name: string): boolean {
-  if (!name || name === '.' || name === '..') return false;
-  if (name.includes('/') || name.includes('\\')) return false;
-  if (hasInvalidPathChars(name)) return false;
-  if (FORBIDDEN_PATH_SEGMENTS.has(canonicalizeSegment(name))) return false;
-  return true;
-}
 
 export async function tryHandleLocalRunnerFsRoute(
-  req: IncomingMessage,
-  res: ServerResponse,
-  method: string,
-  safePath: string,
-  reqUrl: URL,
-  localDirect: LocalOsmatRunnerDirectClient | undefined,
-  workspaceBrowser: RegisteredWorkspaceBrowser,
+  req: IncomingMessage, res: ServerResponse, method: string, safePath: string, url: URL,
+  direct: LocalOsmatRunnerDirectClient, browser: RegisteredWorkspaceBrowser,
 ): Promise<boolean> {
-  if (!localDirect) return false;
-  const fsMatch = /^\/v3\/remote\/runners\/([^/]+)\/fs\/(dirs|mkdir|select)$/.exec(safePath);
-  if (!fsMatch) return false;
-  const targetRunnerId = decodeURIComponent(fsMatch[1]!);
-  const action = fsMatch[2]!;
-  if (!(await localDirect.matchesLocalRunnerId(targetRunnerId))) return false;
+  const match = /^\/v3\/remote\/runners\/([^/]+)\/fs\/(dirs|mkdir|select)$/.exec(safePath);
+  if (!match) return false;
+  const runnerId = decodeURIComponent(match[1]!);
+  const action = match[2];
+  if (method !== (action === 'dirs' ? 'GET' : 'POST') || !(await direct.matchesLocalRunnerId(runnerId))) return false;
 
-  if (action === 'dirs' && method === 'GET') {
-    const rawPath = reqUrl.searchParams.get('path') ?? undefined;
-    const browse = workspaceBrowser.browseDirectory(rawPath);
-    if (!browse.ok) {
-      const code = browse.error === 'forbidden_workspace_path' ? 'workspace_path_forbidden' : (browse.error ?? 'path_not_found');
-      sendJson(res, code === 'workspace_path_forbidden' ? 403 : 400, {
-        ok: false,
-        local_direct: true,
-        error: code,
-        message: browse.message,
-      });
-      return true;
-    }
+  function fail(reason: string) {
+    const error = reason === 'forbidden_workspace_path' ? 'workspace_path_forbidden' : reason;
+    const status: Record<string, number> = {
+      workspace_path_forbidden: 403, permission_denied: 403, path_not_found: 404,
+      already_exists: 409, runner_offline: 503, authorize_workspace_failed: 502,
+    };
+    sendJson(res, Object.hasOwn(status, error) ? status[error]! : 400, { ok: false, local_direct: true, error });
+    return true;
+  }
+
+  if (action === 'dirs') {
+    const result = await browser.browseDirectory(url.searchParams.get('path') || homedir());
+    if (!result.ok) return fail(result.error ?? 'path_not_found');
     sendJson(res, 200, {
-      ok: true,
-      local_direct: true,
-      current_path: browse.currentPath,
-      display_path: browse.currentPath,
-      parent_path: browse.parentPath,
-      home_path: homedir(),
-      roots: browse.roots,
-      entries: browse.entries.map((entry) => ({
-        name: entry.name,
-        path: entry.path,
-        has_children: entry.hasChildren,
-      })),
+      ok: true, local_direct: true, current_path: result.currentPath, display_path: result.currentPath,
+      parent_path: result.parentPath, home_path: homedir(), roots: result.roots,
+      entries: result.entries.map(({ name, path, hasChildren }) => ({ name, path, has_children: hasChildren })),
     });
     return true;
   }
 
-  if (action === 'mkdir' && method === 'POST') {
-    const body = await readJsonBody(req);
-    const rawParent = typeof body.path === 'string' ? body.path.trim() : '';
-    const rawName = typeof body.name === 'string' ? body.name.trim() : '';
-    if (!rawParent || !isValidFolderName(rawName)) {
-      sendJson(res, 400, { ok: false, local_direct: true, error: 'invalid_folder_name' });
-      return true;
+  const body = await readJsonBody(req);
+  if (typeof body.path !== 'string' || !body.path.trim()) return fail('invalid_body');
+  const checked = await browser.checkDirectory(body.path, false);
+  if (checked.error) return fail(checked.error);
+
+  if (action === 'mkdir') {
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    if (!name || name.length > 120 || /[/\\:<>"|?*\p{Cc}]|\.$/u.test(name) ||
+        /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(name)) {
+      return fail('invalid_folder_name');
     }
-    const expandedParent = expandHomeDir(rawParent);
-    if (hasInvalidPathChars(expandedParent) || !isAbsoluteWorkspacePath(expandedParent)) {
-      sendJson(res, 400, { ok: false, local_direct: true, error: 'invalid_body' });
-      return true;
-    }
-    const parentAbs = resolve(expandedParent);
-    if (workspaceBrowser.isProtectedWorkspacePath(parentAbs, true)) {
-      sendJson(res, 403, { ok: false, local_direct: true, error: 'workspace_path_forbidden' });
-      return true;
-    }
-    const parentLstat = safeLstat(parentAbs);
-    if (!parentLstat) {
-      sendJson(res, 404, { ok: false, local_direct: true, error: 'path_not_found' });
-      return true;
-    }
-    if (parentLstat.isSymbolicLink() && !existsSync(parentAbs)) {
-      sendJson(res, 400, { ok: false, local_direct: true, error: 'broken_symlink' });
-      return true;
-    }
+    const target = join(checked.real, name);
+    if (browser.isProtectedPath(target)) return fail('workspace_path_forbidden');
     try {
-      if (!statSync(parentAbs).isDirectory()) {
-        sendJson(res, 400, { ok: false, local_direct: true, error: 'path_not_found' });
-        return true;
-      }
-    } catch {
-      sendJson(res, 403, { ok: false, local_direct: true, error: 'permission_denied' });
-      return true;
+      await mkdir(target);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') return fail('already_exists');
+      if (code === 'ENOENT') return fail('path_not_found');
+      return fail(code === 'EACCES' || code === 'EPERM' ? 'permission_denied' : 'mkdir_failed');
     }
-    const realParent = safeRealpath(parentAbs);
-    if (!realParent || hasForbiddenPathSegment(realParent) || isProtectedSystemPath(realParent)) {
-      sendJson(res, 403, { ok: false, local_direct: true, error: 'workspace_path_forbidden' });
-      return true;
-    }
-    const targetDir = join(parentAbs, rawName);
-    if (workspaceBrowser.isProtectedWorkspacePath(targetDir, false)) {
-      sendJson(res, 403, { ok: false, local_direct: true, error: 'workspace_path_forbidden' });
-      return true;
-    }
-    if (safeLstat(targetDir) !== null) {
-      sendJson(res, 409, { ok: false, local_direct: true, error: 'already_exists' });
-      return true;
-    }
-    try {
-      mkdirSync(targetDir);
-      sendJson(res, 200, { ok: true, local_direct: true, created_path: targetDir });
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      const errCode = code === 'EEXIST' ? 'already_exists' : code === 'EACCES' || code === 'EPERM' ? 'permission_denied' : 'mkdir_failed';
-      sendJson(res, errCode === 'already_exists' ? 409 : errCode === 'permission_denied' ? 403 : 400, {
-        ok: false,
-        local_direct: true,
-        error: errCode,
-        message: err instanceof Error ? err.message : String(err),
-      });
-    }
+    sendJson(res, 200, { ok: true, local_direct: true, created_path: target });
     return true;
   }
 
-  if (action === 'select' && method === 'POST') {
-    const body = await readJsonBody(req);
-    const rawPath = typeof body.path === 'string' ? body.path.trim() : '';
-    if (!rawPath) {
-      sendJson(res, 400, { ok: false, local_direct: true, error: 'invalid_body' });
-      return true;
-    }
-    const selected = await workspaceBrowser.selectWorkspaceDetailed(rawPath);
-    if (!selected.ok || !selected.workspace) {
-      const code = selected.error === 'forbidden_workspace_path' ? 'workspace_path_forbidden' : (selected.error ?? 'path_not_found');
-      sendJson(res, code === 'workspace_path_forbidden' ? 403 : 400, {
-        ok: false,
-        local_direct: true,
-        error: code,
-        message: selected.message,
-      });
-      return true;
-    }
-    const auth = await localDirect.authorizeWorkspaceDirect(targetRunnerId, selected.workspace.path);
-    if (!auth.handled || auth.status >= 400) {
-      sendJson(res, auth.handled ? auth.status : 503, auth.handled ? auth.body : { ok: false, error: 'runner_offline' });
-      return true;
-    }
-    const workspaceId = typeof auth.body.workspace === 'string' && auth.body.workspace.trim()
-      ? auth.body.workspace.trim()
-      : selected.workspace.path;
-    sendJson(res, 200, {
-      ok: true,
-      local_direct: true,
-      workspace_id: workspaceId,
-      display_path: selected.workspace.path,
-      label: basename(selected.workspace.path) || selected.workspace.path,
-    });
-    return true;
-  }
-
-  return false;
+  const auth = await direct.authorizeWorkspaceDirect(runnerId, checked.real);
+  if (!auth.workspace) return fail(auth.error ?? 'authorize_workspace_failed');
+  sendJson(res, 200, {
+    ok: true, local_direct: true, workspace_id: runnerWorkspaceId(auth.workspace),
+    display_path: auth.workspace, label: basename(auth.workspace) || auth.workspace,
+  });
+  return true;
 }

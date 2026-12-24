@@ -8,6 +8,7 @@
  * Author: Tanner
  */
 import type {
+  ArbiterConflictCode,
   CollabDispatchMode,
   CollabRecommendation,
   CollabWriteLease,
@@ -18,6 +19,7 @@ import type {
   WorkspaceDecisionRecord,
   WriteScopeSpec,
 } from '@osmat/protocol';
+import { detectShellMutationGuard } from './collab-shell-guard.js';
 
 export const DEFAULT_PROTECTED_HOTSPOTS: readonly string[] = [
   'package.json',
@@ -33,9 +35,28 @@ export const DEFAULT_PROTECTED_HOTSPOTS: readonly string[] = [
 ];
 
 export function normalizeCollabRelPath(raw: string): string {
-  const slashed = (raw ?? '').trim().replaceAll('\\', '/').replace(/\/+/g, '/');
-  const stripped = slashed.replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '');
-  return stripped;
+  const slashed = (raw ?? '').trim().replaceAll('\\', '/');
+  if (!slashed || slashed.includes('\0') || slashed.startsWith('/')) return '';
+  const stack: string[] = [];
+  for (const seg of slashed.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length === 0) return '';
+      stack.pop();
+      continue;
+    }
+    if (stack.length === 0 && /^[a-z]:/i.test(seg)) return '';
+    stack.push(seg);
+  }
+  return stack.join('/');
+}
+
+// A wildcard can span several directories. Never cancel it with a parent segment.
+export function normalizeCollabGlob(raw: string): string {
+  const parts = raw.trim().replaceAll('\\', '/').split('/');
+  const firstWildcard = parts.findIndex(isWildcardPattern);
+  if (firstWildcard >= 0 && parts.indexOf('..', firstWildcard) >= 0) return '';
+  return normalizeCollabRelPath(raw);
 }
 
 function isWildcardPattern(pattern: string): boolean {
@@ -43,8 +64,9 @@ function isWildcardPattern(pattern: string): boolean {
 }
 
 export function compileCollabGlob(pattern: string): RegExp {
-  const norm = normalizeCollabRelPath(pattern);
-  if (!norm || norm === '.' || norm === '*' || norm === '**') {
+  const norm = normalizeCollabGlob(pattern);
+  if (!norm) return /^(?!)/;
+  if (norm === '*' || norm === '**') {
     return /^.*$/;
   }
   let regex = '^';
@@ -80,7 +102,7 @@ export function compileCollabGlob(pattern: string): RegExp {
 
 export function matchesCollabGlob(relPath: string, pattern: string, caseInsensitive = false): boolean {
   const normPath = normalizeCollabRelPath(relPath);
-  const normPattern = normalizeCollabRelPath(pattern);
+  const normPattern = normalizeCollabGlob(pattern);
   if (!normPath || !normPattern) return false;
   const effectivePath = caseInsensitive ? normPath.toLowerCase() : normPath;
   const effectivePattern = caseInsensitive ? normPattern.toLowerCase() : normPattern;
@@ -90,9 +112,9 @@ export function matchesCollabGlob(relPath: string, pattern: string, caseInsensit
   return compileCollabGlob(effectivePattern).test(effectivePath);
 }
 
-function extractStaticPrefix(pattern: string): string {
-  const norm = normalizeCollabRelPath(pattern).toLowerCase();
-  if (!norm || norm === '.' || norm === '*' || norm === '**') return '';
+function extractStaticPrefix(pattern: string): string | null {
+  const norm = normalizeCollabGlob(pattern).toLowerCase();
+  if (!norm) return null;
   const wildcardIdx = norm.search(/[*?]/);
   if (wildcardIdx === -1) return norm;
   const before = norm.slice(0, wildcardIdx).replace(/\/+$/, '');
@@ -110,9 +132,10 @@ export function doWriteScopesOverlap(a: WriteScopeSpec, b: WriteScopeSpec): bool
   if (a.allowGlobs.length === 0 || b.allowGlobs.length === 0) return false;
   for (const pa of a.allowGlobs) {
     const preA = extractStaticPrefix(pa);
+    if (preA === null) continue;
     for (const pb of b.allowGlobs) {
       const preB = extractStaticPrefix(pb);
-      if (prefixesOverlap(preA, preB)) return true;
+      if (preB !== null && prefixesOverlap(preA, preB)) return true;
     }
   }
   return false;
@@ -151,7 +174,7 @@ export function evaluateWriteScope(
     if (hitHotspot) {
       // Allow ONLY when the caller explicitly named the exact non-wildcard file in allowGlobs
       const explicitlyPinned = matchedAllowed.some((pat) => {
-        const clean = normalizeCollabRelPath(pat);
+        const clean = normalizeCollabGlob(pat);
         if (isWildcardPattern(clean)) return false;
         return caseInsensitive ? clean.toLowerCase() === normPath.toLowerCase() : clean === normPath;
       });
@@ -240,33 +263,41 @@ const WORKTREE_MAIN_MUTATION_RULES: ReadonlyArray<{ id: string; re: RegExp; reas
 export function detectDestructiveGitCommand(
   command: string,
   mode: CollabDispatchMode,
-): { blocked: boolean; matchedRule?: string; reason?: string } {
+  writeScope?: WriteScopeSpec,
+  cwd?: string,
+): { blocked: boolean; code?: ArbiterConflictCode; matchedRule?: string; reason?: string } {
   const clean = (command ?? '').trim();
-  if (!clean || !/\bgit\b/i.test(clean)) return { blocked: false };
+  if (!clean) return { blocked: false };
+
+  const hasGit = /\bgit\b/i.test(clean);
 
   if (mode === 'readonly') {
-    if (READONLY_GIT_MUTATION_RE.test(clean)) {
+    if (hasGit && READONLY_GIT_MUTATION_RE.test(clean)) {
       return {
         blocked: true,
+        code: 'DESTRUCTIVE_GIT_BLOCKED',
         matchedRule: 'readonly_git_mutation',
         reason: 'This agent is running in readonly mode; mutating git commands are blocked.',
       };
     }
-    return { blocked: false };
+    return detectShellMutationGuard(clean, mode, writeScope, evaluateWriteScope, 0, cwd);
   }
 
   if (mode === 'scoped_shared') {
-    for (const rule of SHARED_DESTRUCTIVE_GIT_RULES) {
-      if (rule.re.test(clean)) {
-        return { blocked: true, matchedRule: rule.id, reason: rule.reason };
+    if (hasGit) {
+      for (const rule of SHARED_DESTRUCTIVE_GIT_RULES) {
+        if (rule.re.test(clean)) {
+          return { blocked: true, code: 'DESTRUCTIVE_GIT_BLOCKED', matchedRule: rule.id, reason: rule.reason };
+        }
       }
     }
-    return { blocked: false };
+    return detectShellMutationGuard(clean, mode, writeScope, evaluateWriteScope, 0, cwd);
   }
 
+  if (!hasGit) return { blocked: false };
   for (const rule of WORKTREE_MAIN_MUTATION_RULES) {
     if (rule.re.test(clean)) {
-      return { blocked: true, matchedRule: rule.id, reason: rule.reason };
+      return { blocked: true, code: 'DESTRUCTIVE_GIT_BLOCKED', matchedRule: rule.id, reason: rule.reason };
     }
   }
   return { blocked: false };

@@ -10,6 +10,8 @@ import { existsSync, readdirSync, readFileSync, statfsSync } from 'node:fs';
 import { arch, cpus, freemem, homedir, hostname, platform, release, totalmem } from 'node:os';
 import { join } from 'node:path';
 import type {
+  DeviceDiskTelemetry,
+  DeviceMemoryTelemetry,
   DevicePowerTelemetry,
   DeviceRemoteDesktopHostInfo,
   DeviceSystemSnapshot,
@@ -17,22 +19,34 @@ import type {
 import type { DesktopNativeBridge } from './desktop-bridge.js';
 
 const CACHE_TTL_MS = 2_500;
+export const DEFAULT_TELEMETRY_STALE_AFTER_MS = 30_000;
+
+export interface SystemTelemetryProbes {
+  cpus?: typeof cpus;
+  statfsSync?: typeof statfsSync;
+  totalmem?: typeof totalmem;
+  freemem?: typeof freemem;
+}
 
 export interface SystemTelemetryCollectorOptions {
   desktopBridge?: DesktopNativeBridge;
   serverVersion: string;
   openUuConfigPaths?: string[];
+  probes?: SystemTelemetryProbes;
 }
 
 function round1(val: number): number {
   return Math.round(Math.max(0, Math.min(100, val)) * 10) / 10;
 }
 
-async function sampleNodeCpuUsagePct(delayMs = 150): Promise<number> {
+export async function sampleNodeCpuUsagePct(
+  delayMs = 150,
+  readCpus: typeof cpus = cpus,
+): Promise<number | null> {
   const snap = () => {
     let idle = 0;
     let total = 0;
-    for (const c of cpus()) {
+    for (const c of readCpus()) {
       idle += c.times.idle;
       total += c.times.user + c.times.nice + c.times.sys + c.times.irq + c.times.idle;
     }
@@ -43,32 +57,45 @@ async function sampleNodeCpuUsagePct(delayMs = 150): Promise<number> {
   const b = snap();
   const dTotal = Math.max(0, b.total - a.total);
   const dIdle = Math.max(0, b.idle - a.idle);
-  if (dTotal === 0) return 0;
+  if (dTotal === 0) return null;
   return round1(((dTotal - dIdle) / dTotal) * 100);
 }
 
-function sampleNodeDisk(): {
-  mount: string;
-  totalBytes: number;
-  freeBytes: number;
-  usedBytes: number;
-  usedPct: number;
-} {
+export function sampleNodeDisk(readStatfs: typeof statfsSync = statfsSync): DeviceDiskTelemetry {
   const mount =
     process.platform === 'win32'
       ? `${(process.env.SystemDrive || 'C:').replace(/\\+$/, '')}\\`
       : '/';
   try {
-    const st = statfsSync(mount);
+    const st = readStatfs(mount);
     const bsize = Number(st.bsize || 0);
-    const totalBytes = Math.max(0, Number(st.blocks || 0) * bsize);
-    const freeBytes = Math.max(0, Number(st.bavail || st.bfree || 0) * bsize);
-    const usedBytes = Math.max(0, totalBytes - freeBytes);
-    const usedPct = totalBytes > 0 ? round1((usedBytes / totalBytes) * 100) : 0;
+    const totalBytes = Number(st.blocks || 0) * bsize;
+    if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+      return { mount, totalBytes: null, freeBytes: null, usedBytes: null, usedPct: null };
+    }
+    const rawFree = Number(st.bavail || st.bfree || 0) * bsize;
+    const freeBytes = Number.isFinite(rawFree) ? Math.max(0, Math.min(totalBytes, rawFree)) : null;
+    const usedBytes = freeBytes !== null ? Math.max(0, totalBytes - freeBytes) : null;
+    const usedPct = usedBytes !== null ? round1((usedBytes / totalBytes) * 100) : null;
     return { mount, totalBytes, freeBytes, usedBytes, usedPct };
   } catch {
-    return { mount, totalBytes: 0, freeBytes: 0, usedBytes: 0, usedPct: 0 };
+    return { mount, totalBytes: null, freeBytes: null, usedBytes: null, usedPct: null };
   }
+}
+
+function sampleNodeMemory(
+  readTotalMem: typeof totalmem = totalmem,
+  readFreeMem: typeof freemem = freemem,
+): DeviceMemoryTelemetry {
+  const totalMem = readTotalMem();
+  if (!Number.isFinite(totalMem) || totalMem <= 0) {
+    return { totalBytes: null, availableBytes: null, usedBytes: null, usedPct: null };
+  }
+  const rawFree = readFreeMem();
+  const availMem = Number.isFinite(rawFree) ? Math.max(0, Math.min(rawFree, totalMem)) : null;
+  const usedMem = availMem !== null ? Math.max(0, totalMem - availMem) : null;
+  const usedPct = usedMem !== null ? round1((usedMem / totalMem) * 100) : null;
+  return { totalBytes: totalMem, availableBytes: availMem, usedBytes: usedMem, usedPct };
 }
 
 function sampleLinuxPower(): DevicePowerTelemetry {
@@ -123,7 +150,7 @@ const BLOCKED_OPENUU_RELAY_HOSTS = [
   'stun.cloudflare.com',
 ];
 
-function normalizeHttpUrl(raw: unknown): string | null {
+export function normalizeHttpUrl(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 256) return null;
@@ -188,7 +215,7 @@ export function probeOpenUuConfigMetadata(candidatePaths?: string[]): DeviceRemo
     deviceCode,
     coordUrl,
     relayUrl,
-    binaryPath,
+    binaryPath: null,
   };
 }
 
@@ -243,14 +270,19 @@ function friendlyOsName(): string {
 export class DesktopSystemTelemetryService {
   private cached: { at: number; snapshot: DeviceSystemSnapshot } | null = null;
   private inFlight: Promise<DeviceSystemSnapshot> | null = null;
+  private forcedInFlight: Promise<DeviceSystemSnapshot> | null = null;
+  private collectSeq = 0;
+  private cachedSeq = 0;
   private readonly desktopBridge?: DesktopNativeBridge;
   private readonly serverVersion: string;
   private readonly openUuConfigPaths?: string[];
+  private readonly probes?: SystemTelemetryProbes;
 
   constructor(options: SystemTelemetryCollectorOptions) {
     this.desktopBridge = options.desktopBridge;
     this.serverVersion = options.serverVersion;
     this.openUuConfigPaths = options.openUuConfigPaths;
+    this.probes = options.probes;
   }
 
   /** Fast synchronous read-only remote-control host metadata without spawning driver subprocesses. */
@@ -264,13 +296,34 @@ export class DesktopSystemTelemetryService {
   async getSnapshot(force = false): Promise<DeviceSystemSnapshot> {
     const now = Date.now();
     if (!force && this.cached && now - this.cached.at < CACHE_TTL_MS) {
-      return this.cached.snapshot;
+      return {
+        ...this.cached.snapshot,
+        cached: true,
+        staleAfterMs: this.cached.snapshot.staleAfterMs ?? DEFAULT_TELEMETRY_STALE_AFTER_MS,
+      };
+    }
+    if (force) {
+      if (this.forcedInFlight) {
+        return this.forcedInFlight;
+      }
+      const seq = ++this.collectSeq;
+      const run = this.collectFreshSnapshot(seq).finally(() => {
+        if (this.forcedInFlight === run) {
+          this.forcedInFlight = null;
+        }
+      });
+      this.forcedInFlight = run;
+      return run;
+    }
+    if (this.forcedInFlight) {
+      return this.forcedInFlight;
     }
     if (this.inFlight) {
       return this.inFlight;
     }
 
-    const run = this.collectFreshSnapshot().finally(() => {
+    const seq = ++this.collectSeq;
+    const run = this.collectFreshSnapshot(seq).finally(() => {
       if (this.inFlight === run) {
         this.inFlight = null;
       }
@@ -279,7 +332,15 @@ export class DesktopSystemTelemetryService {
     return run;
   }
 
-  private async collectFreshSnapshot(): Promise<DeviceSystemSnapshot> {
+  private recordSnapshot(seq: number, snapshot: DeviceSystemSnapshot): DeviceSystemSnapshot {
+    if (seq >= this.cachedSeq) {
+      this.cachedSeq = seq;
+      this.cached = { at: Date.now(), snapshot };
+    }
+    return snapshot;
+  }
+
+  private async collectFreshSnapshot(seq: number): Promise<DeviceSystemSnapshot> {
     if (process.platform === 'win32' && this.desktopBridge) {
       const nativeSnap = await this.desktopBridge.systemStatus().catch(() => null);
       if (nativeSnap && nativeSnap.ok) {
@@ -291,18 +352,18 @@ export class DesktopSystemTelemetryService {
             latestVersion: null,
             upToDate: null,
           },
+          cached: false,
+          staleAfterMs: nativeSnap.staleAfterMs ?? DEFAULT_TELEMETRY_STALE_AFTER_MS,
         };
-        this.cached = { at: Date.now(), snapshot: merged };
-        return merged;
+        return this.recordSnapshot(seq, merged);
       }
     }
 
-    const cpuList = cpus();
-    const cpuUsagePct = await sampleNodeCpuUsagePct(140);
-    const totalMem = totalmem();
-    const availMem = Math.min(freemem(), totalMem);
-    const usedMem = Math.max(0, totalMem - availMem);
-    const disk = sampleNodeDisk();
+    const readCpus = this.probes?.cpus ?? cpus;
+    const cpuList = readCpus();
+    const cpuUsagePct = await sampleNodeCpuUsagePct(140, readCpus);
+    const memory = sampleNodeMemory(this.probes?.totalmem ?? totalmem, this.probes?.freemem ?? freemem);
+    const disk = sampleNodeDisk(this.probes?.statfsSync ?? statfsSync);
     const power = sampleLinuxPower();
     const openuu = probeOpenUuConfigMetadata(this.openUuConfigPaths);
 
@@ -321,12 +382,7 @@ export class DesktopSystemTelemetryService {
         logicalCores: Math.max(1, cpuList.length),
         usagePct: cpuUsagePct,
       },
-      memory: {
-        totalBytes: totalMem,
-        availableBytes: availMem,
-        usedBytes: usedMem,
-        usedPct: totalMem > 0 ? round1((usedMem / totalMem) * 100) : 0,
-      },
+      memory,
       disk,
       version: {
         component: 'osmat-server',
@@ -338,8 +394,9 @@ export class DesktopSystemTelemetryService {
         openuu,
       },
       sampledAt: new Date().toISOString(),
+      cached: false,
+      staleAfterMs: DEFAULT_TELEMETRY_STALE_AFTER_MS,
     };
-    this.cached = { at: Date.now(), snapshot };
-    return snapshot;
+    return this.recordSnapshot(seq, snapshot);
   }
 }

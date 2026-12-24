@@ -6,10 +6,12 @@
  * Author: Tanner
  */
 import { memo, Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type UIEvent } from 'react';
+import '../styles/settings-page.css';
 import { createPortal } from 'react-dom';
 import { useI18n } from '../i18n/messages';
 import { usePlatformGateway } from '../lib/platformGateway';
-import type { OsmatUiPreferences } from '../state/uiPreferences';
+import { getStoredGatewayBaseUrl } from '../state/productApiClient';
+import type { OsmatUiPreferences, UpdateUiPrefsFn } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
@@ -71,7 +73,7 @@ export interface OsmatSettingsPageProps {
   themeMode: OsmatThemeMode;
   onThemeModeChange: (mode: OsmatThemeMode) => void;
   prefs: OsmatUiPreferences;
-  updateUiPrefs: (fn: (prev: OsmatUiPreferences) => OsmatUiPreferences) => void;
+  updateUiPrefs: UpdateUiPrefsFn;
   resetAppearance: () => Promise<void>;
   customMediaObjectUrl: string;
   setCustomMediaObjectUrl: (url: string) => void;
@@ -119,8 +121,28 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
   const [headerScrolled, setHeaderScrolled] = useState<boolean>(false);
   const pageRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const detailInnerRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const focusRafRef = useRef<number | null>(null);
   const wasOpenRef = useRef<boolean>(false);
   const prevFocusRef = useRef<HTMLElement | null>(null);
+
+  const scheduleFocus = useCallback((resolveTarget: () => HTMLElement | null) => {
+    if (typeof window === 'undefined') return;
+    if (focusRafRef.current !== null) window.cancelAnimationFrame(focusRafRef.current);
+    focusRafRef.current = window.requestAnimationFrame(() => {
+      focusRafRef.current = null;
+      const target = resolveTarget();
+      if (target?.isConnected) target.focus({ preventScroll: true });
+    });
+  }, []);
+
+  useEffect(() => () => {
+    if (focusRafRef.current !== null) {
+      window.cancelAnimationFrame(focusRafRef.current);
+      focusRafRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     if (isOpen && !wasOpenRef.current) {
@@ -136,6 +158,10 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
     }
     if (!isOpen && wasOpenRef.current) {
       wasOpenRef.current = false;
+      if (focusRafRef.current !== null) {
+        window.cancelAnimationFrame(focusRafRef.current);
+        focusRafRef.current = null;
+      }
       setConnSubTarget({ seq: 0 });
       setPluginSubTarget({ seq: 0 });
       setUsageView('root');
@@ -160,6 +186,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
 
   useEffect(() => {
     if (!externalNavTarget || externalNavTarget.seq <= 0) return;
+    searchOrigin.current = '';
     setActiveCategory(externalNavTarget.category);
     setSearchQuery('');
     setDrillDir(isMobile ? 'forward' : 'none');
@@ -182,20 +209,31 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
     setUsageView(view);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
     setHeaderScrolled(false);
-  }, []);
+    scheduleFocus(() => detailInnerRef.current);
+  }, [scheduleFocus]);
   const back = useRef<() => void>(() => {});
   back.current = () => {
-    if (searchQuery) { setDrillDir('none'); setSearchQuery(''); }
+    if (searchQuery) {
+      searchOrigin.current = '';
+      setDrillDir('none');
+      setSearchQuery('');
+      scheduleFocus(() => searchInputRef.current);
+    }
     else if (usageDetail) navigateUsage('root');
     else if (searchOrigin.current) {
       setSearchQuery(searchOrigin.current);
       searchOrigin.current = '';
       setDrillDir('back');
       setMobileDrillOpen(false);
+      scheduleFocus(() => searchInputRef.current);
     }
     else if (isMobile && mobileDrillOpen) {
+      const catId = activeCategory;
       setDrillDir('back');
       setMobileDrillOpen(false);
+      scheduleFocus(() =>
+        pageRef.current?.querySelector<HTMLElement>(`[data-settings-cat="${catId}"]`) ?? null,
+      );
     }
     else store.setSettingsOpen(false);
   };
@@ -203,8 +241,8 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
     if (isOpen) return registerOverlayBackHandler(() => back.current());
   }, [isOpen]);
 
-  const handleSelectCategory = useCallback((id: SettingsCategoryId) => {
-    searchOrigin.current = searchQuery;
+  const handleSelectCategory = useCallback((id: SettingsCategoryId, fromSearch = false) => {
+    searchOrigin.current = fromSearch ? searchQuery : '';
     setDrillDir(isMobile ? 'forward' : 'none');
     setActiveCategory(id);
     setConnSubTarget({ seq: 0 });
@@ -214,7 +252,8 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
     if (isMobile) setMobileDrillOpen(true);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
     setHeaderScrolled(false);
-  }, [isMobile, searchQuery]);
+    if (isMobile || fromSearch) scheduleFocus(() => detailInnerRef.current);
+  }, [isMobile, scheduleFocus, searchQuery]);
 
   const handleScroll = useCallback((e: UIEvent<HTMLDivElement>) => {
     const next = e.currentTarget.scrollTop > 8;
@@ -224,6 +263,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
   const localizedConn = formatLocalizedConnectionLabel(store, locale, t);
   const isPlatformGateway = store.connectionMode === 'platform-gateway';
   const platformCtx = usePlatformGateway();
+  const activeDraftEndpoint = agentHub?.draftScope?.endpoint || getStoredGatewayBaseUrl();
   const showMobileOnly = !isPlatformGateway && isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
 
   const onlineRunnersCount = (agentHub?.runners ?? []).filter((r) => r.online).length;
@@ -371,7 +411,10 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
           return (
             <PlatformAccountPanel
               store={store}
-              onWorkspaceSwitched={() => void agentHub?.refreshSnapshot({ forceHello: true })}
+              onWorkspaceSwitched={() => {
+                agentHub?.clearRemoteTarget();
+                void agentHub?.refreshSnapshot({ forceHello: true });
+              }}
             />
           );
         case 'plugins':
@@ -385,7 +428,16 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
             </div>
           );
         case 'chat':
-          return <SettingsChatPanel store={store} prefs={prefs} updateUiPrefs={updateUiPrefs} settingsOpen={isOpen} isMobile={isMobile} />;
+          return (
+            <SettingsChatPanel
+              store={store}
+              prefs={prefs}
+              updateUiPrefs={updateUiPrefs}
+              settingsOpen={isOpen}
+              isMobile={isMobile}
+              draftEndpoint={activeDraftEndpoint}
+            />
+          );
         case 'notifications':
           return <PlatformNotificationsPanel store={store} prefs={prefs} updateUiPrefs={updateUiPrefs} />;
         case 'appearance':
@@ -399,7 +451,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
               setCustomMediaObjectUrl={setCustomMediaObjectUrl}
               onToast={store.pushToast}
               settingsOpen={isOpen}
-              isMobile={false}
+              isMobile={isMobile}
             />
           );
         case 'system':
@@ -452,7 +504,16 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
           />
         );
       case 'chat':
-        return <SettingsChatPanel store={store} prefs={prefs} updateUiPrefs={updateUiPrefs} settingsOpen={isOpen} isMobile={isMobile} />;
+        return (
+          <SettingsChatPanel
+            store={store}
+            prefs={prefs}
+            updateUiPrefs={updateUiPrefs}
+            settingsOpen={isOpen}
+            isMobile={isMobile}
+            draftEndpoint={activeDraftEndpoint}
+          />
+        );
       case 'notifications':
         return <SettingsNotificationsPanel store={store} prefs={prefs} updateUiPrefs={updateUiPrefs} settingsOpen={isOpen} isMobile={isMobile} />;
       case 'plugins':
@@ -522,14 +583,25 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
               <IconSearch size={14} style={{ color: 'var(--remote-muted)', flexShrink: 0 }} />
               <label htmlFor={`${baseId}-search`} className="visually-hidden">{t.settingsSearchPlaceholder}</label>
               <input
+                ref={searchInputRef}
                 id={`${baseId}-search`}
                 type="search"
                 placeholder={t.settingsSearchPlaceholder}
                 value={searchQuery}
-                onChange={(e) => { setDrillDir('none'); setSearchQuery(e.target.value); }}
+                onChange={(e) => { searchOrigin.current = ''; setDrillDir('none'); setSearchQuery(e.target.value); }}
               />
               {searchQuery ? (
-                <button type="button" className="remote-search-clear" aria-label="Clear" onClick={() => { setDrillDir('none'); setSearchQuery(''); }}>
+                <button
+                  type="button"
+                  className="remote-search-clear"
+                  aria-label={isEn ? 'Clear search' : '清除搜索'}
+                  onClick={() => {
+                    searchOrigin.current = '';
+                    setDrillDir('none');
+                    setSearchQuery('');
+                    searchInputRef.current?.focus({ preventScroll: true });
+                  }}
+                >
                   <IconClose size={12} />
                 </button>
               ) : null}
@@ -550,7 +622,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
                   type="button"
                   className={`settings-md-nav-item${selected ? ' active' : ''}`}
                   aria-current={selected ? 'page' : undefined}
-                  onClick={() => handleSelectCategory(cat.id)}
+                  onClick={() => handleSelectCategory(cat.id, false)}
                 >
                   <span className="settings-md-nav-icon">{cat.icon}</span>
                   <span className="settings-md-nav-label">{cat.label}</span>
@@ -562,6 +634,8 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
 
         <div ref={scrollRef} className="settings-md-detail" onScroll={handleScroll}>
           <div
+            ref={detailInnerRef}
+            tabIndex={-1}
             key={showMobileIndex ? 'index' : q ? 'search' : `${activeCategory}:${usageView}`}
             className="settings-md-detail-inner"
             data-dir={drillDir}
@@ -579,7 +653,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
                       <button
                         type="button"
                         className="ht-row ht-row-interactive"
-                        onClick={() => handleSelectCategory(cat.id)}
+                        onClick={() => handleSelectCategory(cat.id, true)}
                       >
                         <span className="ht-icon-tile">{cat.icon}</span>
                         <span className="ht-row-main">
@@ -601,8 +675,9 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
                     {idx > 0 ? <div className="ht-divider" /> : null}
                     <button
                       type="button"
+                      data-settings-cat={cat.id}
                       className="ht-row ht-row-interactive"
-                      onClick={() => handleSelectCategory(cat.id)}
+                      onClick={() => handleSelectCategory(cat.id, false)}
                     >
                       <span className="ht-icon-tile">{cat.icon}</span>
                       <span className="ht-row-main">

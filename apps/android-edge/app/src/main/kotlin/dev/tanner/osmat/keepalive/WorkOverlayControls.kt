@@ -81,6 +81,7 @@ internal class WorkOverlayControls(
         val r = dp(15).toFloat()
         handleSurface.cornerRadii = if (right) floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
             else floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
+        handle.invalidate()
     }
 
     fun applyColors(colors: OverlayColors, active: Boolean) {
