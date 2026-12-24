@@ -1,0 +1,207 @@
+/**
+ * Focused regression tests for atomic legacy runner JSON validation and exact `OSMAT_RUNNER_DIR` propagation.
+ * Author: Tanner
+ */
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  migrateLegacyRunnerConfigToDir,
+  readRunnerGatewayHintFromDir,
+  syncRunnerGatewayHintToDir,
+} from '../src/osmat-home.js';
+import { AgentHubRunnerSidecarManager, createOsmatServer } from '../src/index.js';
+
+describe('@osmat/server atomic legacy runner JSON validation and exact OSMAT_RUNNER_DIR propagation', () => {
+  const tempDirs: string[] = [];
+  const makeTmp = (prefix: string): string => {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    tempDirs.push(dir);
+    return dir;
+  };
+
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  const writeWithMtime = (filePath: string, content: string, offsetMs: number): void => {
+    writeFileSync(filePath, content, 'utf8');
+    const ts = new Date(Date.now() + offsetMs);
+    utimesSync(filePath, ts, ts);
+  };
+
+  it('never overwrites an existing valid identity.json with newer truncated or conflicting legacy JSON, while still refreshing newer valid device.json and binding.json atomically', async () => {
+    const root = makeTmp('osmat-atomic-id-');
+    const osmatRunnerDir = join(root, '.Osmat', 'runner');
+    const legacyDir = join(root, '.agenthub');
+    mkdirSync(osmatRunnerDir, { recursive: true });
+    mkdirSync(legacyDir, { recursive: true });
+
+    writeFileSync(join(osmatRunnerDir, 'identity.json'), JSON.stringify({ device_id: 'dev-canonical-1' }), 'utf8');
+    writeFileSync(join(osmatRunnerDir, 'device.json'), JSON.stringify({ device_name: 'Old-PC' }), 'utf8');
+    writeFileSync(join(osmatRunnerDir, 'binding.json'), JSON.stringify({ server: 'https://old.example.test' }), 'utf8');
+
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: root,
+      osmatRunnerDir,
+      agentHubHomeDir: legacyDir,
+      fetchImpl: (async () => {
+        throw new Error('port closed');
+      }) as typeof fetch,
+    });
+
+    // 1. Newer truncated / non-object legacy JSON must be rejected and never trigger legacyMigrationAvailable
+    writeWithMtime(join(legacyDir, 'identity.json'), '{"device_id":', 5_000);
+    writeWithMtime(join(legacyDir, 'device.json'), '[]', 5_000);
+    writeWithMtime(join(legacyDir, 'binding.json'), '   \n', 5_000);
+
+    const statusCorrupt = await sidecar.getStatus(true);
+    expect(statusCorrupt.deviceId).toBe('dev-canonical-1');
+    expect(statusCorrupt.deviceName).toBe('Old-PC');
+    expect(statusCorrupt.boundGateway).toBe('https://old.example.test');
+    expect(statusCorrupt.unifiedHomeActive).toBe(true);
+    expect(statusCorrupt.legacyMigrationAvailable).toBe(false);
+
+    const migCorrupt = sidecar.migrateLegacyConfig();
+    expect(migCorrupt.migratedFiles).toEqual([]);
+    expect(migCorrupt.skippedFiles).toEqual(['identity.json', 'device.json', 'binding.json']);
+    expect(JSON.parse(readFileSync(join(osmatRunnerDir, 'identity.json'), 'utf8'))).toEqual({
+      device_id: 'dev-canonical-1',
+    });
+
+    // 2. Newer valid legacy identity.json with a DIFFERENT device_id must STILL never overwrite canonical identity.json
+    writeWithMtime(join(legacyDir, 'identity.json'), JSON.stringify({ device_id: 'dev-other-2' }), 10_000);
+    const statusConflict = await sidecar.getStatus(true);
+    expect(statusConflict.deviceId).toBe('dev-canonical-1');
+    expect(statusConflict.legacyMigrationAvailable).toBe(false);
+
+    const migConflict = sidecar.migrateLegacyConfig();
+    expect(migConflict.migratedFiles).toEqual([]);
+    expect(migConflict.skippedFiles).toContain('identity.json');
+    expect(JSON.parse(readFileSync(join(osmatRunnerDir, 'identity.json'), 'utf8'))).toEqual({
+      device_id: 'dev-canonical-1',
+    });
+
+    // 3. Newer valid device.json and binding.json still refresh atomically and preserve status reporting
+    writeWithMtime(join(legacyDir, 'device.json'), JSON.stringify({ device_name: 'Renamed-PC' }), 15_000);
+    writeWithMtime(join(legacyDir, 'binding.json'), JSON.stringify({ server: 'https://new.example.test' }), 15_000);
+
+    const statusDrifted = await sidecar.getStatus(true);
+    expect(statusDrifted.deviceId).toBe('dev-canonical-1');
+    expect(statusDrifted.deviceName).toBe('Renamed-PC');
+    expect(statusDrifted.boundGateway).toBe('https://new.example.test');
+    expect(statusDrifted.legacyMigrationAvailable).toBe(true);
+
+    const migRefreshed = sidecar.migrateLegacyConfig();
+    expect(migRefreshed.migratedFiles).toEqual(['device.json', 'binding.json']);
+    expect(migRefreshed.skippedFiles).toEqual(['identity.json']);
+    expect(readdirSync(osmatRunnerDir).some((name) => name.includes('.tmp.'))).toBe(false);
+
+    const statusSynced = await sidecar.getStatus(true);
+    expect(statusSynced.deviceId).toBe('dev-canonical-1');
+    expect(statusSynced.deviceName).toBe('Renamed-PC');
+    expect(statusSynced.boundGateway).toBe('https://new.example.test');
+    expect(statusSynced.legacyMigrationAvailable).toBe(false);
+  });
+
+  it('stores all migrated files and gateway-sync.json inside a custom OSMAT_RUNNER_DIR whose basename is not runner without creating a sibling runner/ directory', async () => {
+    const root = makeTmp('osmat-custom-dir-');
+    const customRunnerDir = join(root, 'isolated-state');
+    const siblingRunnerDir = join(root, 'runner');
+    const legacyDir = join(root, '.agenthub');
+    mkdirSync(legacyDir, { recursive: true });
+
+    writeFileSync(join(legacyDir, 'identity.json'), JSON.stringify({ device_id: 'dev-custom-42' }), 'utf8');
+    writeFileSync(join(legacyDir, 'device.json'), JSON.stringify({ device_name: 'Custom-Host' }), 'utf8');
+    writeFileSync(
+      join(legacyDir, 'binding.json'),
+      JSON.stringify({ server: 'https://custom.example.test', device_id: 'dev-custom-42', registered: true }),
+      'utf8',
+    );
+
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: root,
+      osmatRunnerDir: customRunnerDir,
+      agentHubHomeDir: legacyDir,
+      fetchImpl: (async () => {
+        throw new Error('port closed');
+      }) as typeof fetch,
+    });
+
+    const migrated = sidecar.migrateLegacyConfig();
+    expect(migrated.targetDir).toBe(customRunnerDir);
+    expect(migrated.migratedFiles).toEqual(['identity.json', 'device.json', 'binding.json']);
+
+    sidecar.syncGatewayHint('https://custom.example.test/', 'fp-custom-1234');
+    expect(readRunnerGatewayHintFromDir(customRunnerDir)).toEqual({
+      gatewayUrl: 'https://custom.example.test',
+      authFingerprint: 'fp-custom-1234',
+    });
+
+    const confirmed = sidecar.hasConfirmedBindingFor('https://custom.example.test', 'fp-custom-1234');
+    expect(confirmed.bound).toBe(true);
+    expect(confirmed.deviceId).toBe('dev-custom-42');
+
+    for (const file of ['identity.json', 'device.json', 'binding.json', 'gateway-sync.json']) {
+      expect(existsSync(join(customRunnerDir, file))).toBe(true);
+    }
+    expect(existsSync(siblingRunnerDir)).toBe(false);
+
+    // Direct helper round-trip check
+    const directRes = migrateLegacyRunnerConfigToDir(customRunnerDir, legacyDir);
+    expect(directRes.targetDir).toBe(customRunnerDir);
+    expect(directRes.migratedFiles).toEqual([]);
+    syncRunnerGatewayHintToDir(customRunnerDir, 'https://direct.example.test', 'fp-direct');
+    expect(readRunnerGatewayHintFromDir(customRunnerDir)?.gatewayUrl).toBe('https://direct.example.test');
+    expect(existsSync(siblingRunnerDir)).toBe(false);
+  });
+
+  it('createOsmatServer({ dataDir }) honors process.env.OSMAT_RUNNER_DIR ahead of join(dataDir, runner)', async () => {
+    const root = makeTmp('osmat-server-env-dir-');
+    const dataDir = join(root, 'server-data');
+    const wsDir = join(root, 'workspace');
+    const envRunnerDir = join(root, 'custom-runner-home');
+    const legacyDir = join(root, 'empty-legacy');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(wsDir, { recursive: true });
+    mkdirSync(envRunnerDir, { recursive: true });
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(join(envRunnerDir, 'identity.json'), JSON.stringify({ device_id: 'dev-from-env-dir' }), 'utf8');
+
+    vi.stubEnv('OSMAT_RUNNER_DIR', envRunnerDir);
+    let server: ReturnType<typeof createOsmatServer> | null = null;
+    try {
+      server = createOsmatServer({
+        dataDir,
+        workspaceDir: wsDir,
+        agentHubHomeDir: legacyDir,
+        autoStartRunner: false,
+        skipAdbProbe: true,
+        fetchImpl: (async () => {
+          throw new Error('port closed');
+        }) as typeof fetch,
+      });
+      const { url } = await server.start(0, '127.0.0.1');
+      const res = await fetch(`${url}/v1/desktop/osmat-runner/status`);
+      expect(res.ok).toBe(true);
+      const body = (await res.json()) as {
+        ok: boolean;
+        runner: { deviceId: string | null; configDir: string; unifiedHomeActive: boolean };
+      };
+      expect(body.ok).toBe(true);
+      expect(body.runner.deviceId).toBe('dev-from-env-dir');
+      expect(body.runner.configDir).toBe(envRunnerDir);
+      expect(body.runner.unifiedHomeActive).toBe(true);
+      expect(existsSync(join(dataDir, 'runner', 'identity.json'))).toBe(false);
+      expect(existsSync(join(root, 'runner'))).toBe(false);
+    } finally {
+      await server?.shutdown();
+      vi.unstubAllEnvs();
+    }
+  });
+});

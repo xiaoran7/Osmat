@@ -11,14 +11,13 @@ import type {
   MagpieMcpServerInfo,
   MagpiePluginConfigPatch,
   MagpieQuotaCard,
-  MagpieQuotaWindow,
   MagpieSessionRouteResponse,
   MagpieStatuslinePayload,
   MagpieTraceEntry,
   MagpieUsageRequestRow,
   PublicMagpiePluginConfig,
 } from '@osmat/protocol';
-import { resolveUsageTotalTokens } from '@osmat/plugins';
+import { normalizeQuotaWindow, resolveUsageTotalTokens } from '@osmat/plugins';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
 
 export interface MagpieRequestOptions {
@@ -104,38 +103,8 @@ function asOptNum(v: unknown): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
-function normalizeQuotaWindow(raw: unknown): MagpieQuotaWindow {
-  const o = asObj(raw);
-  const rawUsed = asOptNum(o.used);
-  const amount = asOptNum(o.amount);
-  const limit = asOptNum(o.limit ?? o.total);
-  const display = typeof o.display === 'string' && o.display ? o.display : undefined;
-  const resetsAt = typeof o.resetsAt === 'string' ? o.resetsAt : typeof o.resets_at === 'string' ? o.resets_at : typeof o.reset_at === 'string' ? o.reset_at : undefined;
-  const resetInSec = asOptNum(o.resetInSec ?? o.reset_in_sec ?? o.resetSecs);
-  const explicitUsedPct = asOptNum(o.usedPct ?? o.used_pct ?? o.percent_used);
-  const explicitRemPct = asOptNum(o.remainingPct ?? o.remaining_pct ?? o.percent_remaining);
-  const usedPct =
-    explicitUsedPct ??
-    (rawUsed !== undefined && limit !== undefined && limit > 0 && amount === undefined
-      ? Math.max(0, Math.min(100, (rawUsed / limit) * 100))
-      : rawUsed !== undefined && rawUsed >= 0 && rawUsed <= 100
-        ? rawUsed
-        : undefined);
-  const remainingPct = explicitRemPct ?? (usedPct !== undefined ? Math.max(0, Math.min(100, 100 - usedPct)) : undefined);
-  return {
-    label: typeof o.label === 'string' && o.label ? o.label : typeof o.name === 'string' && o.name ? o.name : typeof o.window === 'string' && o.window ? o.window : undefined,
-    usedPct,
-    remainingPct,
-    used: amount ?? rawUsed,
-    amount,
-    limit,
-    display,
-    unit: typeof o.unit === 'string' && o.unit ? o.unit : undefined,
-    resetsAt,
-    runsOutAt: typeof o.runsOutAt === 'string' ? o.runsOutAt : typeof o.runs_out_at === 'string' ? o.runs_out_at : undefined,
-    resetInSec,
-    aside: o.aside === true ? true : undefined,
-  };
+function nonEmptyStr(v: unknown): string {
+  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : '';
 }
 
 function normalizeQuotaCards(raw: unknown): MagpieQuotaCard[] {
@@ -155,46 +124,68 @@ function normalizeQuotaCards(raw: unknown): MagpieQuotaCard[] {
         : topWins;
     const windows = mergedRawWins.map(normalizeQuotaWindow);
     const primaryWin = windows.find((w) => !w.aside) ?? windows[0];
-    const usedPct = asOptNum(o.usedPct ?? o.used_pct) ?? primaryWin?.usedPct;
+    const explicitCardUsedPct = asOptNum(o.usedPct ?? o.used_pct);
+    const explicitCardRemPct = asOptNum(o.remainingPct ?? o.remaining_pct);
+    const usedPct = explicitCardUsedPct ?? primaryWin?.usedPct;
     const remainingPct =
-      asOptNum(o.remainingPct ?? o.remaining_pct) ??
-      primaryWin?.remainingPct ??
-      (usedPct !== undefined ? Math.max(0, Math.min(100, 100 - usedPct)) : undefined);
-    const provider = String(o.provider ?? rawCard.provider ?? o.kind ?? rawCard.kind ?? 'unknown');
-    const alias =
-      typeof o.alias === 'string' && o.alias ? o.alias
-      : typeof rawCard.alias === 'string' && rawCard.alias ? rawCard.alias : undefined;
+      explicitCardRemPct ??
+      (explicitCardUsedPct !== undefined
+        ? Math.max(0, Math.min(100, 100 - explicitCardUsedPct))
+        : primaryWin?.remainingPct ??
+          (usedPct !== undefined ? Math.max(0, Math.min(100, 100 - usedPct)) : undefined));
+    const provider =
+      nonEmptyStr(o.provider) ||
+      nonEmptyStr(rawCard.provider) ||
+      nonEmptyStr(o.kind) ||
+      nonEmptyStr(rawCard.kind) ||
+      nonEmptyStr(o.vendor) ||
+      nonEmptyStr(rawCard.vendor) ||
+      'unknown';
+    const alias = nonEmptyStr(o.alias) || nonEmptyStr(rawCard.alias) || undefined;
     const account =
-      typeof o.account === 'string' && o.account ? o.account
-      : typeof o.email === 'string' && o.email ? o.email
-      : typeof o.user === 'string' && o.user ? o.user
-      : typeof rawCard.account === 'string' && rawCard.account ? rawCard.account
-      : typeof rawCard.email === 'string' && rawCard.email ? rawCard.email
-      : typeof rawCard.user === 'string' && rawCard.user ? rawCard.user : undefined;
-    const kind =
-      typeof o.kind === 'string' && o.kind ? o.kind
-      : typeof rawCard.kind === 'string' && rawCard.kind ? rawCard.kind : undefined;
-    const balance =
-      typeof o.balance === 'string' && o.balance ? o.balance
-      : typeof rawCard.balance === 'string' && rawCard.balance ? rawCard.balance : undefined;
-    const error =
-      typeof o.error === 'string' && o.error ? o.error
-      : typeof rawCard.error === 'string' && rawCard.error ? rawCard.error : undefined;
+      nonEmptyStr(o.account) ||
+      nonEmptyStr(o.email) ||
+      nonEmptyStr(o.account_name) ||
+      nonEmptyStr(o.user) ||
+      nonEmptyStr(rawCard.account) ||
+      nonEmptyStr(rawCard.email) ||
+      nonEmptyStr(rawCard.account_name) ||
+      nonEmptyStr(rawCard.user) ||
+      undefined;
+    const kind = nonEmptyStr(o.kind) || nonEmptyStr(rawCard.kind) || undefined;
+    const balance = nonEmptyStr(o.balance) || nonEmptyStr(rawCard.balance) || undefined;
+    const error = nonEmptyStr(o.error) || nonEmptyStr(rawCard.error) || undefined;
     const notReadYet = o.notReadYet === true || Boolean(error && /not read yet/i.test(error));
     return {
-      id: String(o.id ?? o.key ?? `${provider}_${alias ?? account ?? idx}_${kind ?? 'card'}_${idx}`),
+      id:
+        nonEmptyStr(o.id) ||
+        nonEmptyStr(o.key) ||
+        nonEmptyStr(o.account_id) ||
+        nonEmptyStr(rawCard.id) ||
+        nonEmptyStr(rawCard.key) ||
+        `${provider}_${alias ?? account ?? idx}_${kind ?? 'card'}_${idx}`,
       provider,
       account,
       alias,
-      label: String(o.label ?? o.title ?? o.name ?? rawCard.name ?? alias ?? account ?? provider ?? `配额 #${idx + 1}`),
-      plan: typeof o.plan === 'string' ? o.plan : typeof o.tier === 'string' ? o.tier : typeof rawCard.plan === 'string' ? rawCard.plan : undefined,
+      label:
+        nonEmptyStr(o.label) ||
+        nonEmptyStr(o.title) ||
+        nonEmptyStr(o.name) ||
+        nonEmptyStr(rawCard.label) ||
+        nonEmptyStr(rawCard.title) ||
+        nonEmptyStr(rawCard.name) ||
+        alias ||
+        account ||
+        provider ||
+        `配额 #${idx + 1}`,
+      plan: nonEmptyStr(o.plan) || nonEmptyStr(o.tier) || nonEmptyStr(rawCard.plan) || nonEmptyStr(rawCard.tier) || undefined,
       kind,
       balance,
-      from: typeof o.from === 'string' && o.from ? o.from : typeof rawCard.from === 'string' && rawCard.from ? rawCard.from : undefined,
-      status: typeof o.status === 'string' ? o.status : undefined,
+      from: nonEmptyStr(o.from) || nonEmptyStr(rawCard.from) || undefined,
+      status: nonEmptyStr(o.status) || nonEmptyStr(o.state) || undefined,
       usedPct,
       remainingPct,
-      resetsAt: (typeof o.resetsAt === 'string' ? o.resetsAt : typeof o.resets_at === 'string' ? o.resets_at : undefined) ?? primaryWin?.resetsAt,
+      resetsAt: (nonEmptyStr(o.resetsAt) || nonEmptyStr(o.resets_at) || undefined) ?? primaryWin?.resetsAt,
       windows,
       stale: Boolean(o.stale),
       notReadYet: notReadYet || undefined,

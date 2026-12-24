@@ -119,7 +119,7 @@ export interface AcquireLeaseInput {
 export interface AcquireLeaseOutcome {
   ok: boolean;
   lease?: CollabWriteLease;
-  code?: 'LEASE_SCOPE_OVERLAP';
+  code?: 'LEASE_SCOPE_OVERLAP' | 'INVALID_WORKTREE_SLOT';
   reason?: string;
   conflictingLeases?: CollabWriteLease[];
 }
@@ -381,6 +381,15 @@ export class RepoArbiter {
       allowGlobs: input.mode === 'readonly' ? [] : ['**'],
     };
 
+    const cleanSlotId = input.slotId?.trim() || undefined;
+    if (input.mode === 'isolated_worktree' && !cleanSlotId) {
+      return {
+        ok: false,
+        code: 'INVALID_WORKTREE_SLOT',
+        reason: 'INVALID_WORKTREE_SLOT: isolated_worktree lease requires a non-empty active worktree slotId.',
+      };
+    }
+
     if (input.mode === 'scoped_shared' && !input.force) {
       const siblingShared = this.listActiveLeases(input.repoKey).filter(
         (l) => l.runId !== cleanRunId && l.mode === 'scoped_shared',
@@ -425,7 +434,7 @@ export class RepoArbiter {
       input.sessionId ?? null,
       input.repoKey,
       input.workspacePath,
-      input.slotId ?? null,
+      cleanSlotId ?? null,
       input.mode,
       input.agentLabel.trim() || 'osmat',
       taskTitle,

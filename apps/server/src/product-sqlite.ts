@@ -631,20 +631,18 @@ export class ProductSqliteEngine {
       if (ftsQuery) {
         try {
           const rows = this.stSearchFts.all(ftsQuery, capped, safeOffset);
-          if (rows.length > 0) {
-            return rows.map((r) => {
-              const title = String(r.title ?? '');
-              const isTitleHit = typeof r.entry_id !== 'string' || !r.entry_id || r.entry_id === '__title__';
-              const rawText = isTitleHit ? title : extractEntryContent(r.payload_json) || title;
-              return {
-                sessionId: String(r.session_id),
-                title,
-                updatedAt: String(r.updated_at ?? ''),
-                ...(!isTitleHit ? { entryId: String(r.entry_id) } : {}),
-                snippet: extractRawSnippet(rawText, clean, 180),
-              };
-            });
-          }
+          return rows.map((r) => {
+            const title = String(r.title ?? '');
+            const isTitleHit = typeof r.entry_id !== 'string' || !r.entry_id || r.entry_id === '__title__';
+            const rawText = isTitleHit ? title : extractEntryContent(r.payload_json) || title;
+            return {
+              sessionId: String(r.session_id),
+              title,
+              updatedAt: String(r.updated_at ?? ''),
+              ...(!isTitleHit ? { entryId: String(r.entry_id) } : {}),
+              snippet: extractRawSnippet(rawText, clean, 180),
+            };
+          });
         } catch { /* fallback to LIKE */ }
       }
     }

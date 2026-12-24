@@ -17,21 +17,29 @@ import {
   type RemoteTranscriptItem,
 } from '../lib/agenthubRemoteClient';
 import { releaseSessionControl, takeOverIdleCodex, type ControlProgress } from '../lib/codexTakeover';
+import { applyConfirmedControlToSessions, resolveControlPhaseAfterCancel } from '../lib/codexControlView';
 import {
   applyAcceptedTurnStartToSessions,
   applyDispatchOutcomeToOptimisticPrompt,
   buildLaunchWorkspaceCommands,
   buildSendPromptCommand,
   canApplyTurnStart,
+  canInterruptAfterStart,
+  executeUnknownOutcomeRetry,
+  getOrCreateApprovalCmdId,
+  hasPendingAsyncStart,
+  isUnknownOutcomeError,
+  retainUnreconciled,
+  settleApprovalDispatch,
+} from '../lib/remoteCommandRetry';
+import {
   createOptimisticCandidateSession,
   executeCandidateConnect,
-  executeUnknownOutcomeRetry,
-  isUnknownOutcomeError,
+  prunePendingCandidateSessions,
   resolvePendingCandidatePlan,
-  retainUnreconciled,
   upsertCandidateSession,
   type PendingCandidateConnect,
-} from '../lib/remoteCommandRetry';
+} from '../lib/remoteCandidateConnect';
 import { resolveWireWorkspaceId } from '../lib/agenthubSessionTree';
 import { findRemoteModel, resolveRemoteAgentModelOptions, resolveRemoteEffort } from '../lib/agenthubWorkspaceFormat';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
@@ -140,6 +148,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   const [commands, setCommands] = useState<PendingCommand[]>([]);
   const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
   const retryingPromptIdsRef = useRef<Set<string>>(new Set());
+  const approvalCmdIdsRef = useRef<Map<string, string>>(new Map());
   const candidateCmdIdsRef = useRef<Map<string, PendingCandidateConnect>>(new Map());
   const fallbackConnectionEpochRef = useRef<number>(0);
   const activeConnectionEpochRef = connectionEpochRef ?? fallbackConnectionEpochRef;
@@ -151,8 +160,12 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     setResolvingIds((prev) => (prev.size === 0 ? prev : new Set()));
     setLaunchingKey(null);
     retryingPromptIdsRef.current.clear();
-    candidateCmdIdsRef.current.clear();
-  }, []);
+    approvalCmdIdsRef.current.clear();
+    if (candidateCmdIdsRef.current.size > 0) {
+      sessionsRef.current = prunePendingCandidateSessions(sessionsRef.current, candidateCmdIdsRef.current);
+      candidateCmdIdsRef.current.clear();
+    }
+  }, [sessionsRef]);
   const dispatch = useCallback((...args: Parameters<typeof dispatchRemoteCommand>) => {
     const [runnerId, hubSessionId, , command, id] = args;
     const epoch = activeConnectionEpochRef.current;
@@ -391,13 +404,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       signal.throwIfAborted();
       if (epoch !== navigationEpochRef.current) return;
       const ownerId = confirmed.hubSessionId;
-      const observedAt = Date.now();
-      setSessions(prev => prev.map(item => {
-        if (item.runnerId !== runnerId || item.hubSessionId !== ownerId || item.hostGeneration !== confirmed.hostGeneration ||
-            item.providerSessionId !== confirmed.providerSessionId || item.currentTurnId) return item;
-        return { ...item, controlConnected: confirmed.controlConnected, executionState: confirmed.executionState,
-          currentTurnId: confirmed.currentTurnId, bindingStateAtMs: observedAt, desktopActive: false };
-      }));
+      setSessions(prev => applyConfirmedControlToSessions(prev, runnerId, confirmed, Date.now()));
       if (ownerId !== hubSessionId) {
         // An idle sibling can already own this native thread. Keep unsent messages, drafts, and attachments.
         flushDraft?.();
@@ -412,8 +419,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       return ownerId;
     } catch (error) {
       if (epoch === navigationEpochRef.current) {
-        const current = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId);
-        setControlPhase(current?.controlConnected ? 'controlled' : 'readonly');
+        setControlPhase(resolveControlPhaseAfterCancel(sessionsRef.current, runnerId, hubSessionId));
       }
       throw error;
     } finally {
@@ -428,9 +434,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const { runnerId, hubSessionId, currentTurnId } = activeSession;
       const interrupt = action === 'interrupt';
       const liveSession = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId) ?? activeSession;
-      const startingSent = liveSession.executionState === 'connecting' && optimisticPrompts.some(
-        p => p.runnerId === runnerId && p.hubSessionId === hubSessionId && p.status === 'sent',
-      );
+      const startingSent = hasPendingAsyncStart(liveSession, optimisticPrompts);
       if (interrupt && (liveSession.executionState === 'releasing_control' || (!liveSession.controlConnected && !start && !startingSent))) {
         return false;
       }
@@ -457,7 +461,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           const started = await start.request;
           if (connEpoch !== activeConnectionEpochRef.current) return false;
           const current = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId);
-          if (!started.ok || (current && !canApplyTurnStart(current, hostGen, requestedAt, started.data?.receipt?.result?.turn?.id))) {
+          if (!canInterruptAfterStart(current, hostGen, requestedAt, started)) {
             if (epoch === navigationEpochRef.current) setControlPhase(current?.controlConnected ? 'controlled' : 'readonly');
             return false;
           }
@@ -662,6 +666,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const guardKey = `approval:${key}`;
       if (!idempotencyRef.current.tryAcquire(guardKey)) return false;
 
+      const clientCmdId = getOrCreateApprovalCmdId(approvalCmdIdsRef.current, key, approved, makeClientCmdId);
       setResolvingIds((prev) => new Set(prev).add(key));
       const epoch = activeConnectionEpochRef.current;
       let succeeded = false;
@@ -670,32 +675,20 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           action: 'resolve_approval',
           approval_id: approval.approvalId,
           approved,
-        });
+        }, clientCmdId);
         if (epoch !== activeConnectionEpochRef.current) return false;
         timersRef.current.schedule(`approval:${rid}`, () => {
           void refreshSnapshot({ silent: true, forceHello: true });
           void refreshActiveHistory(false, { background: true });
         }, 500);
-        if (res.ok || res.errorCode === 'approval_not_pending' || res.errorCode === 'command_outcome_unknown') {
-          succeeded = true;
-          const removeApproval = () => setGlobalApprovals((prev) =>
-            removeApprovalFromMap(prev, key, rid, approval.hubSessionId, approval.turnId));
-          if (res.errorCode === 'approval_not_pending') {
-            triggerTactileFeedback('light');
-            removeApproval();
-            onToastRef.current('该审批已在其他端处理或已失效');
-            return 'already_resolved';
-          }
-          if (res.data?.receipt?.status !== 'accepted') {
-            triggerTactileFeedback('tick');
-            return 'pending';
-          }
-          triggerTactileFeedback(approved ? 'confirm' : 'light');
-          removeApproval();
-          return 'confirmed';
+        const settled = settleApprovalDispatch(approvalCmdIdsRef.current, key, approved, res);
+        succeeded = settled.succeeded;
+        triggerTactileFeedback(settled.tactile);
+        if (settled.removeApproval) {
+          setGlobalApprovals((prev) => removeApprovalFromMap(prev, key, rid, approval.hubSessionId, approval.turnId));
         }
-        triggerTactileFeedback('reject');
-        return false;
+        if (settled.toast) onToastRef.current(settled.toast);
+        return settled.outcome;
       } finally {
         if (epoch === activeConnectionEpochRef.current) {
           idempotencyRef.current.release(guardKey, succeeded);

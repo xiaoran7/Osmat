@@ -56,6 +56,25 @@ export class ProductRunRegistry {
     } catch { /* ignore */ }
   }
 
+  private getGuardedActiveRun(runId: string, expectedCtrl?: ActiveRunController): ActiveRunController | undefined {
+    const ctrl = this.activeRuns.get(runId.trim());
+    if (!ctrl || (expectedCtrl && ctrl !== expectedCtrl)) return undefined;
+    return ctrl;
+  }
+
+  private appendBufferedEvent(ctrl: ActiveRunController, seq: number, event: RunStreamSseEvent): void {
+    ctrl.events.push({ seq, event });
+    while (ctrl.events.length > MAX_BUFFERED_EVENTS_PER_RUN) {
+      const deltaIdx = ctrl.events.findIndex(
+        (item) =>
+          item.event.type === 'tool_output_delta' ||
+          item.event.type === 'text_delta' ||
+          item.event.type === 'thinking_delta',
+      );
+      ctrl.events.splice(deltaIdx >= 0 ? deltaIdx : 0, 1);
+    }
+  }
+
   private terminateRunWithError(ctrl: ActiveRunController, reason: string): void {
     this.cancelPendingApproval(ctrl, reason);
     ctrl.abortController.abort();
@@ -67,10 +86,7 @@ export class ProductRunRegistry {
     };
     ctrl.lastSeq += 1;
     const seq = ctrl.lastSeq;
-    ctrl.events.push({ seq, event: errEv });
-    if (ctrl.events.length > MAX_BUFFERED_EVENTS_PER_RUN) {
-      ctrl.events.splice(0, ctrl.events.length - MAX_BUFFERED_EVENTS_PER_RUN);
-    }
+    this.appendBufferedEvent(ctrl, seq, errEv);
     ctrl.status = 'failed';
     ctrl.steerQueue.length = 0;
     ctrl.finishedAtMs = Date.now();
@@ -113,30 +129,12 @@ export class ProductRunRegistry {
     return ctrl;
   }
 
-  pushRunEvent(runId: string, event: RunStreamSseEvent): number {
-    const ctrl = this.activeRuns.get(runId.trim());
+  pushRunEvent(runId: string, event: RunStreamSseEvent, expectedCtrl?: ActiveRunController): number {
+    const ctrl = this.getGuardedActiveRun(runId, expectedCtrl);
     if (!ctrl) return 0;
     ctrl.lastSeq += 1;
     const seq = ctrl.lastSeq;
-    // Coalesce consecutive tool_output_delta chunks for the same call/stream inside the replay buffer
-    // so noisy shell output never evicts critical lifecycle events (run_start, tool_start, approval_needed).
-    const lastBuffered = ctrl.events[ctrl.events.length - 1];
-    if (
-      event.type === 'tool_output_delta' &&
-      lastBuffered &&
-      lastBuffered.event.type === 'tool_output_delta' &&
-      lastBuffered.event.toolCallId === event.toolCallId &&
-      lastBuffered.event.stream === event.stream &&
-      lastBuffered.event.delta.length + event.delta.length <= 4096
-    ) {
-      lastBuffered.seq = seq;
-      lastBuffered.event = { ...lastBuffered.event, delta: lastBuffered.event.delta + event.delta };
-    } else {
-      ctrl.events.push({ seq, event });
-      if (ctrl.events.length > MAX_BUFFERED_EVENTS_PER_RUN) {
-        ctrl.events.splice(0, ctrl.events.length - MAX_BUFFERED_EVENTS_PER_RUN);
-      }
-    }
+    this.appendBufferedEvent(ctrl, seq, event);
     if (event.type === 'run_done') ctrl.status = 'completed';
     else if (event.type === 'run_error') ctrl.status = 'failed';
     for (const sub of [...ctrl.subscribers]) {
@@ -173,8 +171,8 @@ export class ProductRunRegistry {
     };
   }
 
-  setPendingApproval(runId: string, pending: PendingRunApprovalState): void {
-    const ctrl = this.activeRuns.get(runId.trim());
+  setPendingApproval(runId: string, pending: PendingRunApprovalState, expectedCtrl?: ActiveRunController): void {
+    const ctrl = this.getGuardedActiveRun(runId, expectedCtrl);
     if (!ctrl) return;
     ctrl.pendingApproval = pending;
     ctrl.status = 'awaiting_approval';
@@ -250,8 +248,8 @@ export class ProductRunRegistry {
 
   finishRun(runId: string, expectedCtrl?: ActiveRunController): void {
     const key = runId.trim();
-    const ctrl = this.activeRuns.get(key);
-    if (!ctrl || (expectedCtrl && ctrl !== expectedCtrl)) return;
+    const ctrl = this.getGuardedActiveRun(key, expectedCtrl);
+    if (!ctrl) return;
     this.activeRuns.delete(key);
     this.cancelPendingApproval(ctrl, 'Run finished.');
     if (this.activeRunsBySession.get(ctrl.sessionId) === ctrl) {
@@ -289,8 +287,8 @@ export class ProductRunRegistry {
     return { queuedCount: ctrl.steerQueue.length, sessionId: ctrl.sessionId };
   }
 
-  drainSteer(runId: string): WireUserMessage[] {
-    const ctrl = this.activeRuns.get(runId.trim());
+  drainSteer(runId: string, expectedCtrl?: ActiveRunController): WireUserMessage[] {
+    const ctrl = this.getGuardedActiveRun(runId, expectedCtrl);
     return ctrl && ctrl.steerQueue.length > 0 ? ctrl.steerQueue.splice(0, ctrl.steerQueue.length) : [];
   }
 
