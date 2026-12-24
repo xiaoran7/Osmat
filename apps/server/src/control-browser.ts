@@ -613,6 +613,7 @@ export class ControlBrowser {
         const { currentIndex, entries } = await cdp.send('Page.getNavigationHistory').finally(() => cdp.detach());
         if (!entries[currentIndex + (action === 'back' ? -1 : 1)]) throw invalidInput(action === 'back' ? '没有可以后退的页面。' : '没有可以前进的页面。');
         await (action === 'back' ? page.goBack({ waitUntil: 'domcontentloaded' }) : page.goForward({ waitUntil: 'domcontentloaded' }));
+        actionDispatched = true;
       } catch (error) {
         // The history entry may already have changed; going again would skip one.
         if (isTimeoutError(error)) throw indeterminateReceipt(action, page, error);

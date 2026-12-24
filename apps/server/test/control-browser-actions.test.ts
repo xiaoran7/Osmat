@@ -49,6 +49,27 @@ it('rejects invalid input before touching a page', async () => {
   }
 });
 
+/** A browser whose only tab is `page`; nothing is launched. */
+function withPage(page: Record<string, unknown>) {
+  const mocked = new ControlBrowser();
+  const state = mocked as unknown as { context: unknown; tabs: Map<number, unknown> };
+  state.context = { browser: () => ({ isConnected: () => true }) };
+  state.tabs.set(1, { isClosed: () => false, url: () => 'http://127.0.0.1/', ariaSnapshot: async () => '', title: async () => '', ...page });
+  return mocked;
+}
+const DO_NOT_REPLAY = { code: 'ACTION_RECEIPT_INDETERMINATE', actionDispatched: true, doNotReplay: true };
+
+it('does not invite a second jump when the page cannot be read after going back', async () => {
+  let jumps = 0;
+  const cdp = { send: async () => ({ currentIndex: 1, entries: [{}, {}] }), detach: async () => undefined };
+  const mocked = withPage({
+    context: () => ({ newCDPSession: async () => cdp }), goBack: async () => { jumps += 1; return null; },
+    ariaSnapshot: async () => { throw new Error('Execution context was destroyed'); },
+  });
+  await expect(mocked.run({ action: 'back', tabId: 1 })).rejects.toMatchObject(DO_NOT_REPLAY);
+  expect(jumps).toBe(1);
+});
+
 describe.runIf(hasBrowser)('in a real browser', () => {
   let url = '';
   let page: Record<string, unknown>;
