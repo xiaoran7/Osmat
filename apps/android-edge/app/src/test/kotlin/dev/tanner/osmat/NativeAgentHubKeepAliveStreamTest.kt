@@ -582,8 +582,9 @@ class NativeAgentHubKeepAliveStreamTest {
                         out.flush()
                     }
                     3 -> {
+                        // RFC-1123 has 1-second resolution (truncates sub-second ms); +2200ms guarantees >= 1201ms delay.
                         val rfcDate = DateTimeFormatter.RFC_1123_DATE_TIME.format(
-                            Instant.ofEpochMilli(System.currentTimeMillis() + 1_500L).atZone(ZoneOffset.UTC),
+                            Instant.ofEpochMilli(System.currentTimeMillis() + 2_200L).atZone(ZoneOffset.UTC),
                         )
                         out.write("HTTP/1.1 503 Service Unavailable\r\nRetry-After: $rfcDate\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".toByteArray(StandardCharsets.UTF_8))
                         out.flush()
