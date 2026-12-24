@@ -42,6 +42,8 @@ export interface DesktopSnapshotBundle {
   source: DesktopTelemetrySource;
   hostStatus: DesktopHostDoctorReport | null;
   windows: LiveDesktopWindowInfo[];
+  windowsOk: boolean;
+  windowsError?: string;
 }
 
 interface ControlProbe {
@@ -60,6 +62,46 @@ export async function probeDesktopControl(target?: { runnerId: string; hubSessio
     return { ...report, ok: report.ok };
   }
   return { ok: false, error: '无法连接本机控制组件，请重试。' };
+}
+
+type TauriCandidateOutcome<T> =
+  | { kind: 'ok'; value: T }
+  | { kind: 'error'; error: string }
+  | { kind: 'unavailable' };
+
+function formatUnknownError(err: unknown): string | undefined {
+  if (typeof err === 'string') return asNonEmptyString(err);
+  if (err instanceof Error) return asNonEmptyString(err.message);
+  if (err && typeof err === 'object') {
+    const bag = err as Record<string, unknown>;
+    return asNonEmptyString(bag.error) ?? asNonEmptyString(bag.message);
+  }
+  return undefined;
+}
+
+function isTauriCommandMissingError(message: string | undefined): boolean {
+  if (!message) return false;
+  return /\bcommand\b.*\bnot found\b|\bunknown command\b/i.test(message);
+}
+
+async function tryTauriCandidatesDetailed<T>(
+  commands: readonly string[],
+  args?: Record<string, unknown>,
+): Promise<TauriCandidateOutcome<T>> {
+  if (!isTauriDesktopHost()) return { kind: 'unavailable' };
+  for (const cmd of commands) {
+    try {
+      const res = await invokeTauriCommand<T>(cmd, args);
+      if (res !== undefined && res !== null) return { kind: 'ok', value: res };
+    } catch (err) {
+      const msg = formatUnknownError(err);
+      if (isTauriCommandMissingError(msg)) {
+        continue;
+      }
+      return { kind: 'error', error: msg ?? `Tauri 命令 ${cmd} 执行失败。` };
+    }
+  }
+  return { kind: 'unavailable' };
 }
 
 async function tryTauriCandidates<T>(
@@ -158,43 +200,108 @@ function unwrapHostStatus(raw: unknown): DesktopHostDoctorReport | null {
   return null;
 }
 
-function unwrapWindowsList(raw: unknown): LiveDesktopWindowInfo[] | null {
-  if (Array.isArray(raw)) return raw as LiveDesktopWindowInfo[];
+interface ParsedWindowsResult {
+  ok: boolean;
+  windows: LiveDesktopWindowInfo[];
+  error?: string;
+}
+
+function unwrapWindowsResult(
+  raw: unknown,
+  httpOk = true,
+  fallbackError?: string,
+): ParsedWindowsResult | null {
+  if (Array.isArray(raw)) {
+    return httpOk
+      ? { ok: true, windows: raw as LiveDesktopWindowInfo[] }
+      : { ok: false, windows: [], error: fallbackError ?? '桌面窗口列表获取失败。' };
+  }
   if (!raw || typeof raw !== 'object') return null;
   const bag = raw as Record<string, unknown>;
   const list = bag.windows ?? bag.items ?? bag.data;
-  return Array.isArray(list) ? (list as LiveDesktopWindowInfo[]) : null;
+  const hasList = Array.isArray(list);
+  const rawError = asNonEmptyString(bag.error) ?? asNonEmptyString(bag.detail) ?? asNonEmptyString(bag.message);
+  const explicitFailed = bag.ok === false || !httpOk;
+  if (explicitFailed) {
+    if (!hasList && !rawError && bag.ok !== false) return null;
+    return {
+      ok: false,
+      windows: [],
+      error: extractDesktopError(bag, fallbackError ?? '桌面窗口列表获取失败。'),
+    };
+  }
+  if (hasList) {
+    return {
+      ok: true,
+      windows: list as LiveDesktopWindowInfo[],
+    };
+  }
+  if (rawError) {
+    return {
+      ok: false,
+      windows: [],
+      error: extractDesktopError(bag, fallbackError ?? rawError),
+    };
+  }
+  return null;
 }
 
 export async function fetchDesktopSnapshot(): Promise<DesktopSnapshotBundle> {
   const ipcHost = unwrapHostStatus(
     await tryTauriCandidates(['osmat_desktop_host_status', 'osmat_host_doctor']),
   );
-  const ipcWins = unwrapWindowsList(
-    await tryTauriCandidates(['osmat_desktop_windows', 'osmat_list_windows']),
-  );
+  const ipcWinsOutcome = await tryTauriCandidatesDetailed<unknown>([
+    'osmat_desktop_windows',
+    'osmat_list_windows',
+  ]);
+  const ipcWins: ParsedWindowsResult | null =
+    ipcWinsOutcome.kind === 'ok'
+      ? unwrapWindowsResult(ipcWinsOutcome.value, true)
+      : ipcWinsOutcome.kind === 'error'
+        ? { ok: false, windows: [], error: ipcWinsOutcome.error }
+        : null;
+
   if (ipcHost && ipcWins) {
-    return { source: 'tauri-ipc', hostStatus: ipcHost, windows: ipcWins };
+    return {
+      source: 'tauri-ipc',
+      hostStatus: ipcHost,
+      windows: ipcWins.ok ? ipcWins.windows : [],
+      windowsOk: ipcWins.ok,
+      ...(ipcWins.error ? { windowsError: ipcWins.error } : {}),
+    };
   }
 
   const [httpHostRes, httpWinsRes] = await Promise.all([
-    fetchDesktopJson('/v1/desktop/host-status'),
-    fetchDesktopJson('/v1/desktop/windows'),
+    ipcHost ? Promise.resolve(null) : fetchDesktopJson('/v1/desktop/host-status'),
+    ipcWins ? Promise.resolve(null) : fetchDesktopJson('/v1/desktop/windows'),
   ]);
-  const httpHost = unwrapHostStatus(httpHostRes.data);
-  const httpWins = unwrapWindowsList(httpWinsRes.data);
-  if (httpHost || httpWins) {
+  const httpHost = httpHostRes ? unwrapHostStatus(httpHostRes.data) : null;
+  const httpWins = httpWinsRes
+    ? unwrapWindowsResult(httpWinsRes.data, httpWinsRes.ok, httpWinsRes.error)
+    : null;
+  const resolvedHost = ipcHost ?? httpHost;
+  const resolvedWins = ipcWins ?? httpWins;
+
+  if (resolvedHost || resolvedWins) {
+    const windowsOk = resolvedWins ? resolvedWins.ok : false;
+    const windowsError = resolvedWins
+      ? resolvedWins.error
+      : (httpWinsRes?.error ?? '无法获取桌面窗口列表。');
     return {
       source: isTauriDesktopHost() ? 'tauri-ipc' : 'http-hub',
-      hostStatus: ipcHost ?? httpHost,
-      windows: ipcWins ?? httpWins ?? [],
+      hostStatus: resolvedHost,
+      windows: windowsOk && resolvedWins ? resolvedWins.windows : [],
+      windowsOk,
+      ...(!windowsOk && windowsError ? { windowsError } : {}),
     };
   }
 
   return {
     source: 'disconnected',
-    hostStatus: ipcHost ?? null,
-    windows: ipcWins ?? [],
+    hostStatus: null,
+    windows: [],
+    windowsOk: false,
+    ...(httpWinsRes?.error ? { windowsError: httpWinsRes.error } : {}),
   };
 }
 

@@ -34,6 +34,7 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
   const [source, setSource] = useState<DesktopTelemetrySource>('disconnected');
   const [hostStatus, setHostStatus] = useState<DesktopHostDoctorReport | null>(null);
   const [windows, setWindows] = useState<LiveDesktopWindowInfo[]>([]);
+  const [windowsError, setWindowsError] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(!isNonWindowsHost);
   const [floorBusy, setFloorBusy] = useState<boolean>(false);
   const [floorReceipt, setFloorReceipt] = useState<FloorJobVerificationResult | null>(null);
@@ -45,11 +46,17 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
     try {
       const bundle = await fetchDesktopSnapshot();
       const disconnected = bundle.source === 'disconnected' || bundle.hostStatus?.driverAvailable === false;
+      const listFailed = bundle.windowsOk === false;
       setSource(bundle.source);
       setHostStatus(bundle.hostStatus);
-      setWindows(bundle.windows);
+      setWindows(listFailed ? [] : bundle.windows);
+      setWindowsError(
+        !disconnected && listFailed
+          ? (bundle.windowsError?.trim() || '无法获取桌面窗口列表，请稍后重试。')
+          : null,
+      );
       setReceipt((prev) => {
-        if (!prev || disconnected) return null;
+        if (!prev || disconnected || listFailed) return null;
         return bundle.windows.some((w) => w.hwnd === prev.hwnd) ? prev : null;
       });
       if (disconnected) {
@@ -107,12 +114,18 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
           />
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <span className={`pill ${source === 'disconnected' || hostStatus?.driverAvailable === false ? 'pill-danger' : 'pill-ok'}`}>
+          <span className={`pill ${source === 'disconnected' || hostStatus?.driverAvailable === false || windowsError ? 'pill-danger' : 'pill-ok'}`}>
             <span className="pulse-dot" />
             <span>
               {hostStatus?.driverAvailable === false
                 ? '桌面组件未就绪'
-                : formatDesktopSourceLabel(source)}
+                : windowsError
+                  ? (windowsError.includes('DESKTOP_LOCKED')
+                      ? '桌面已锁屏'
+                      : windowsError.includes('DESKTOP_DISCONNECTED')
+                        ? '桌面会话已断开'
+                        : '窗口扫描受阻')
+                  : formatDesktopSourceLabel(source)}
             </span>
           </span>
           <button type="button" className="btn btn-compact btn-subtle" disabled={loading} onClick={() => void refreshSnapshot()}>
@@ -123,17 +136,40 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
       </div>
 
       {windows.length === 0 ? (
-        <div className="muted-text" style={{ fontSize: 13 }}>
-          {hostStatus && !hostStatus.driverAvailable
-            ? (hostStatus.error && !/crates\/win-driver|osmat-win-driver/i.test(hostStatus.error)
-                ? hostStatus.error
-                : '桌面协同组件尚未就绪，请使用完整版 Windows 桌面客户端或重启应用后再试。')
-            : isNonWindowsHost
-              ? `当前服务端运行在 ${hostPlatform} 平台，桌面 UIA 窗口巡检仅在 Windows 桌面宿主上可用。`
-              : source === 'disconnected'
-                ? '当前未连接本机桌面驱动，启动桌面端或本机服务后即可枚举实时桌面窗口。'
-                : '当前未检出可协同的可见桌面窗口。'}
-        </div>
+        hostStatus && !hostStatus.driverAvailable ? (
+          <div className="muted-text" style={{ fontSize: 13 }}>
+            {hostStatus.error && !/crates\/win-driver|osmat-win-driver/i.test(hostStatus.error)
+              ? hostStatus.error
+              : '桌面协同组件尚未就绪，请使用完整版 Windows 桌面客户端或重启应用后再试。'}
+          </div>
+        ) : isNonWindowsHost ? (
+          <div className="muted-text" style={{ fontSize: 13 }}>
+            {`当前服务端运行在 ${hostPlatform} 平台，桌面 UIA 窗口巡检仅在 Windows 桌面宿主上可用。`}
+          </div>
+        ) : source === 'disconnected' ? (
+          <div className="muted-text" style={{ fontSize: 13 }}>
+            当前未连接本机桌面驱动，启动桌面端或本机服务后即可枚举实时桌面窗口。
+          </div>
+        ) : windowsError ? (
+          <div
+            role="alert"
+            style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              gap: 6,
+              fontSize: 13,
+              color: 'var(--danger-ink)',
+              overflowWrap: 'anywhere',
+            }}
+          >
+            <IconAlertFence size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+            <span>{windowsError}</span>
+          </div>
+        ) : (
+          <div className="muted-text" style={{ fontSize: 13 }}>
+            当前未检出可协同的可见桌面窗口。
+          </div>
+        )
       ) : (
         <div
           tabIndex={0}

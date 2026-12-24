@@ -342,6 +342,51 @@ describe('desktopDriverClient structured failure handling', () => {
     expect(probe.ok).toBe(false);
     expect(probe.error).toBe('not_ready');
   });
+
+  it('preserves ok:false and DESKTOP_LOCKED error on HTTP 200 /v1/desktop/windows', async () => {
+    const host = makeHostStatus();
+    const lockMsg = 'DESKTOP_LOCKED: 请在电脑上解锁 Windows 后重试。';
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/v1/desktop/host-status')) return jsonResponse({ ...host, report: host });
+      if (url.includes('/v1/desktop/windows')) {
+        return jsonResponse({ ok: false, driverAvailable: true, windows: [], error: lockMsg });
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    const snap = await fetchDesktopSnapshot();
+    expect(snap.source).toBe('http-hub');
+    expect(snap.hostStatus?.driverAvailable).toBe(true);
+    expect(snap.windows).toEqual([]);
+    expect(snap.windowsOk).toBe(false);
+    expect(snap.windowsError).toBe(lockMsg);
+  });
+
+  it('preserves Tauri IPC native rejection errors without falling back to HTTP', async () => {
+    const host = makeHostStatus();
+    const lockMsg = 'DESKTOP_LOCKED: 请在电脑上解锁 Windows 后重试。';
+    const invokeMock = vi.fn(async (cmd: string) => {
+      if (cmd === 'osmat_desktop_host_status') throw new Error('Command osmat_desktop_host_status not found');
+      if (cmd === 'osmat_host_doctor') return host;
+      if (cmd === 'osmat_desktop_windows') throw lockMsg;
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+    const fetchMock = vi.fn(async () => new Response('', { status: 500 }));
+    globalThis.fetch = fetchMock as typeof fetch;
+    (globalThis as { window?: Record<string, unknown> }).window = {
+      ...(globalThis as { window?: Record<string, unknown> }).window,
+      __TAURI_INTERNALS__: { invoke: invokeMock },
+    };
+
+    const snap = await fetchDesktopSnapshot();
+    expect(snap.source).toBe('tauri-ipc');
+    expect(snap.hostStatus?.driverAvailable).toBe(true);
+    expect(snap.windows).toEqual([]);
+    expect(snap.windowsOk).toBe(false);
+    expect(snap.windowsError).toBe(lockMsg);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });
 
 describe('WindowsLiveDriverCard receipt ok-gating and stale receipt clearing', () => {
@@ -528,5 +573,96 @@ describe('WindowsLiveDriverCard receipt ok-gating and stale receipt clearing', (
     view = renderCard();
     expect(view.html).not.toContain('窗口元素 · notepad.exe');
     expect(view.html).not.toContain('检验失败');
+  });
+
+  it('renders unlock alert instead of empty-window copy on HTTP 200 and Tauri IPC DESKTOP_LOCKED receipts', async () => {
+    const notepad = makeWindow({ hwnd: 101, exeName: 'notepad.exe' });
+    const host = makeHostStatus();
+    const lockMsg = 'DESKTOP_LOCKED: 请在电脑上解锁 Windows 后重试。';
+
+    let windowsPayload: Record<string, unknown> = {
+      ok: true,
+      driverAvailable: true,
+      windows: [notepad],
+    };
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/v1/desktop/host-status')) return jsonResponse({ ...host, report: host });
+      if (url.includes('/v1/desktop/windows')) return jsonResponse(windowsPayload);
+      if (url.includes('/v1/desktop/inspect-uia')) {
+        return jsonResponse({
+          ok: true,
+          hwnd: 101,
+          epoch: 1,
+          foregroundUnchanged: true,
+          nodeCount: 1,
+          nodes: [{
+            refId: '@e1',
+            epoch: 1,
+            name: '编辑器',
+            controlType: 'Document',
+            automationId: 'Editor',
+            rect: { left: 0, top: 0, width: 400, height: 300 },
+            supportsInvoke: false,
+            supportsValue: true,
+            isPassword: false,
+          }],
+        } satisfies DesktopUiaInspectionResult);
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    // Initial unlocked render + UIA receipt
+    let view = renderCard();
+    for (const fx of hookState.effects) fx();
+    await flushMicrotasks();
+    view = renderCard();
+    expect(view.html).toContain('notepad.exe');
+    await clickButton(view.tree, '读取元素');
+    view = renderCard();
+    expect(view.html).toContain('窗口元素 · notepad.exe');
+
+    // Lock screen via HTTP 200 { ok: false, driverAvailable: true, windows: [], error: DESKTOP_LOCKED }
+    windowsPayload = { ok: false, driverAvailable: true, windows: [], error: lockMsg };
+    await clickButton(view.tree, '刷新窗口');
+    view = renderCard();
+    expect(view.html).toContain('pill-danger');
+    expect(view.html).toContain('桌面已锁屏');
+    expect(view.html).toContain('role="alert"');
+    expect(view.html).toContain(lockMsg);
+    expect(view.html).not.toContain('当前未检出可协同的可见桌面窗口');
+    expect(view.html).not.toContain('notepad.exe');
+    expect(view.html).not.toContain('窗口元素 · notepad.exe');
+
+    // Unlock with 0 visible windows clears the lock alert and restores normal empty copy
+    windowsPayload = { ok: true, driverAvailable: true, windows: [] };
+    await clickButton(view.tree, '刷新窗口');
+    view = renderCard();
+    expect(view.html).toContain('当前未检出可协同的可见桌面窗口。');
+    expect(view.html).not.toContain('role="alert"');
+    expect(view.html).not.toContain('DESKTOP_LOCKED');
+
+    // Tauri IPC native rejection surfaces DESKTOP_LOCKED without HTTP fallback
+    const fetchMock = vi.fn(async () => new Response('', { status: 500 }));
+    globalThis.fetch = fetchMock as typeof fetch;
+    (globalThis as { window?: Record<string, unknown> }).window = {
+      ...(globalThis as { window?: Record<string, unknown> }).window,
+      __TAURI_INTERNALS__: {
+        invoke: vi.fn(async (cmd: string) => {
+          if (cmd === 'osmat_desktop_host_status') return host;
+          if (cmd === 'osmat_desktop_windows') throw lockMsg;
+          throw new Error(`Command ${cmd} not found`);
+        }),
+      },
+    };
+    await clickButton(view.tree, '刷新窗口');
+    view = renderCard();
+    expect(view.html).toContain('pill-danger');
+    expect(view.html).toContain('桌面已锁屏');
+    expect(view.html).toContain('role="alert"');
+    expect(view.html).toContain(lockMsg);
+    expect(view.html).not.toContain('当前未检出可协同的可见桌面窗口');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
