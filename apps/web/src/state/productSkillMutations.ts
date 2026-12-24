@@ -57,6 +57,7 @@ export interface ProductSkillMutations {
 interface PendingToggleOverride {
   enabled: boolean;
   token: number;
+  baseline: { enabled: boolean };
 }
 
 const DEFAULT_TOGGLE_ERROR = '技能更新失败，请检查服务连接';
@@ -145,11 +146,11 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
     setSkills(overlayPendingToggles(confirmed, pendingToggles));
   };
 
-  const rollbackToggle = (id: string, token: number, fallbackEnabled: boolean, errorMessage: string) => {
+  const rollbackToggle = (id: string, token: number, errorMessage: string) => {
     const pending = pendingToggles.get(id);
     if (pending?.token === token) {
       pendingToggles.delete(id);
-      const restored = lastConfirmedSkills?.find((item) => item.id === id)?.enabled ?? fallbackEnabled;
+      const restored = lastConfirmedSkills?.find((item) => item.id === id)?.enabled ?? pending.baseline.enabled;
       setSkills((prev) =>
         overlayPendingToggles(
           prev.map((item) => (item.id === id ? { ...item, enabled: restored } : item)),
@@ -163,12 +164,15 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
   const toggleSkill = (id: string, enabled: boolean): Promise<void> => {
     const capturedScope = syncExternalScope();
     const token = ++nextToggleToken;
-    pendingToggles.set(id, { enabled, token });
+    const existingPending = pendingToggles.get(id);
+    const baseline = existingPending?.baseline ?? { enabled: !enabled };
+    pendingToggles.set(id, { enabled, token, baseline });
 
-    let priorEnabled = !enabled;
     setSkills((prev) => {
-      const current = prev.find((item) => item.id === id);
-      if (current) priorEnabled = current.enabled;
+      if (!existingPending) {
+        const current = prev.find((item) => item.id === id);
+        if (current) baseline.enabled = current.enabled;
+      }
       return prev.map((item) => (item.id === id ? { ...item, enabled } : item));
     });
 
@@ -179,7 +183,7 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
         res = await api.toggleSkill(id, enabled);
       } catch (err) {
         if (isScopeCurrent(capturedScope)) {
-          rollbackToggle(id, token, priorEnabled, toErrorMessage(err, DEFAULT_TOGGLE_ERROR));
+          rollbackToggle(id, token, toErrorMessage(err, DEFAULT_TOGGLE_ERROR));
         }
         return;
       }
@@ -190,7 +194,7 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
         });
         return;
       }
-      rollbackToggle(id, token, priorEnabled, res.error ?? DEFAULT_TOGGLE_ERROR);
+      rollbackToggle(id, token, res.error ?? DEFAULT_TOGGLE_ERROR);
     });
   };
 

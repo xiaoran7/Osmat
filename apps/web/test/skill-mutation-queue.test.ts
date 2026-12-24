@@ -405,4 +405,70 @@ describe('createProductSkillMutations FIFO queue', () => {
     await p2;
     expect(h.getSkills()[0]?.enabled).toBe(true);
   });
+
+  it('restores the initial confirmed state when consecutive rapid toggles on the same skill both fail', async () => {
+    const first = createDeferred<SkillMutationResult>();
+    const second = createDeferred<SkillMutationResult>();
+    const calls: boolean[] = [];
+
+    const h = setupHarness({
+      initialSkills: [makeSkill('a', false)],
+      api: {
+        toggleSkill: vi.fn((_id, enabled) => {
+          calls.push(enabled);
+          return calls.length === 1 ? first.promise : second.promise;
+        }),
+      },
+    });
+
+    const p1 = h.mutations.toggleSkill('a', true);
+    expect(h.getSkills()[0]?.enabled).toBe(true);
+
+    const p2 = h.mutations.toggleSkill('a', false);
+    expect(h.getSkills()[0]?.enabled).toBe(false);
+
+    first.resolve({ ok: false, skills: [], error: '首次切换失败' });
+    await p1;
+    // Second toggle is still pending; do not roll back yet
+    expect(h.getSkills()[0]?.enabled).toBe(false);
+
+    second.resolve({ ok: false, skills: [], error: '二次切换失败' });
+    await p2;
+
+    // Both failed while lastConfirmedSkills was still null: must restore pre-unconfirmed baseline (false)
+    expect(calls).toEqual([true, false]);
+    expect(h.getSkills()[0]?.enabled).toBe(false);
+    expect(h.toasts).toEqual(['首次切换失败', '二次切换失败']);
+  });
+
+  it('restores the confirmed state from the first toggle when first succeeds and second fails', async () => {
+    const first = createDeferred<SkillMutationResult>();
+    const second = createDeferred<SkillMutationResult>();
+    let call = 0;
+
+    const h = setupHarness({
+      initialSkills: [makeSkill('a', false)],
+      api: {
+        toggleSkill: vi.fn(() => {
+          call += 1;
+          return call === 1 ? first.promise : second.promise;
+        }),
+      },
+    });
+
+    const p1 = h.mutations.toggleSkill('a', true);
+    const p2 = h.mutations.toggleSkill('a', false);
+    expect(h.getSkills()[0]?.enabled).toBe(false);
+
+    first.resolve({ ok: true, skills: [makeSkill('a', true)] });
+    await p1;
+    // Still false optimistically because p2 is pending
+    expect(h.getSkills()[0]?.enabled).toBe(false);
+
+    second.resolve({ ok: false, skills: [], error: '第二次失败' });
+    await p2;
+    // Must restore to true (confirmed by first toggle), not initial false
+    expect(h.getSkills()[0]?.enabled).toBe(true);
+    expect(h.toasts).toEqual(['第二次失败']);
+  });
 });
