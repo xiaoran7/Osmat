@@ -5,7 +5,7 @@
  * Author: Tanner
  */
 import type { RemoteSessionInfo, RemoteSessionsSnapshot } from '../lib/agenthubRemoteFold';
-import { isLiveRunningExecutionState } from '../lib/agenthubSessionTree';
+import { isAnyLiveExecutionState } from '../lib/agenthubSessionTree';
 
 export type GatewayState = 'pending' | 'unavailable' | 'partial';
 
@@ -43,7 +43,7 @@ export function retainMissingSessions(current: SessionList, previous: SessionLis
     if (!fresh) {
       sessions.push(offline ? {
         ...old, online: false, controlConnected: false, desktopActive: false,
-        ...(isLiveRunningExecutionState(old.executionState) ? { executionState: 'idle', currentTurnId: null } : {}),
+        ...(isAnyLiveExecutionState(old.executionState) ? { executionState: 'idle', currentTurnId: null } : {}),
       } : old);
       continue;
     }
@@ -180,24 +180,16 @@ export function resolveGatewaySnapshotFeedback(
       cacheCursor: currentGlobalCursor,
     };
   }
+  const nextGlobalCursor = Math.max(currentGlobalCursor, incomingCursor);
+  const nextSnapshotCursor = Math.max(currentSnapshotCursor, incomingCursor);
   return {
     pending: false,
     offline: false,
     authError: false,
     nextBackoffAttempt: 0,
     nextError: '',
-    nextGlobalCursor: incomingCursor,
-    nextSnapshotCursor: incomingCursor,
-    cacheCursor: incomingCursor,
-  };
-}
-
-export function subscribeHubTokenReady(onReady: () => void): () => void {
-  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
-    return () => {};
-  }
-  window.addEventListener('osmat:hub-token-ready', onReady);
-  return () => {
-    window.removeEventListener('osmat:hub-token-ready', onReady);
+    nextGlobalCursor,
+    nextSnapshotCursor,
+    cacheCursor: nextGlobalCursor,
   };
 }

@@ -5,6 +5,7 @@
  * Author: Tanner
  */
 import type { ClipboardEvent } from 'react';
+import type { WireImageAttachment } from '@osmat/protocol';
 import type { ComposerPermission } from './composerPermissions';
 import { resolveWireWorkspaceId } from './agenthubSessionTree';
 import type { RemoteRunnerInfo } from './agenthubRemoteClient';
@@ -45,7 +46,56 @@ export function createSerializedAttachmentQueue(): SerializedAttachmentQueue {
   };
 }
 
+const ALLOWED_IMAGE_MIME = new Set<WireImageAttachment['mediaType']>(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const UNSUPPORTED_IMAGE_EXT_RE = /\.(heic|heif|svg|bmp|tiff?|ico|avif|jxl|psd|raw|cr2|nef|arw|dng)$/i;
+
+/**
+ * Infers a supported raster image MIME type from `file.type` (normalizing `image/jpg`)
+ * or falls back to the filename extension when `file.type` is empty (e.g. Android SAF / desktop drops).
+ */
+export function inferImageMediaType(file: Pick<File, 'name' | 'type'>): WireImageAttachment['mediaType'] | null {
+  const raw = (file.type || '').toLowerCase();
+  if (raw === 'image/jpg') return 'image/jpeg';
+  if (ALLOWED_IMAGE_MIME.has(raw as WireImageAttachment['mediaType'])) return raw as WireImageAttachment['mediaType'];
+  const lower = (file.name || '').toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  return null;
+}
+
+const remoteAttachmentClientIds = new WeakMap<object, string>();
+let nextRemoteAttachmentClientId = 1;
+
+/**
+ * Returns a stable client-only ID for a staged remote attachment without mutating
+ * or extending the wire `RemoteAttachmentPayload` object shape.
+ */
+export function getRemoteAttachmentClientId(attachment: RemoteAttachmentWireItem): string {
+  const existing = remoteAttachmentClientIds.get(attachment);
+  if (existing) return existing;
+  const id = `att_${nextRemoteAttachmentClientId++}`;
+  remoteAttachmentClientIds.set(attachment, id);
+  return id;
+}
+
+export function removeRemoteAttachmentByClientId<T extends RemoteAttachmentWireItem>(
+  attachments: readonly T[],
+  clientId: string,
+): T[] {
+  const next = attachments.filter((attachment) => getRemoteAttachmentClientId(attachment) !== clientId);
+  return next.length === attachments.length ? (attachments as T[]) : next;
+}
+
+export function syncRemoveRemoteAttachmentById<T extends RemoteAttachmentWireItem>(
+  attachmentsRef: { current: T[] },
+  setAttachments: (updater: (prev: T[]) => T[]) => void,
+  clientId: string,
+): void {
+  attachmentsRef.current = removeRemoteAttachmentByClientId(attachmentsRef.current, clientId);
+  setAttachments((prev) => removeRemoteAttachmentByClientId(prev, clientId));
+}
 
 /**
  * Returns true for image formats that are NOT in the allowed raster set

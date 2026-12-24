@@ -200,6 +200,59 @@ describe('AgentHub structured cloud error metadata & gateway feedback', () => {
     });
   });
 
+  it('clamps nextGlobalCursor, nextSnapshotCursor, and cacheCursor monotonically when a healthy snapshot lags behind SSE cursor', () => {
+    const laggingBehindSse = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 2,
+      currentGlobalCursor: 150,
+      currentSnapshotCursor: 80,
+      incomingCursor: 100,
+    });
+    expect(laggingBehindSse).toEqual({
+      pending: false,
+      offline: false,
+      authError: false,
+      nextBackoffAttempt: 0,
+      nextError: '',
+      nextGlobalCursor: 150,
+      nextSnapshotCursor: 100,
+      cacheCursor: 150,
+    });
+
+    const outOfOrderSnapshot = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 150,
+      currentSnapshotCursor: 120,
+      incomingCursor: 100,
+    });
+    expect(outOfOrderSnapshot).toEqual({
+      pending: false,
+      offline: false,
+      authError: false,
+      nextBackoffAttempt: 0,
+      nextError: '',
+      nextGlobalCursor: 150,
+      nextSnapshotCursor: 120,
+      cacheCursor: 150,
+    });
+
+    const afterReset = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 0,
+      currentSnapshotCursor: 0,
+      incomingCursor: 12,
+    });
+    expect(afterReset).toEqual({
+      pending: false,
+      offline: false,
+      authError: false,
+      nextBackoffAttempt: 0,
+      nextError: '',
+      nextGlobalCursor: 12,
+      nextSnapshotCursor: 12,
+      cacheCursor: 12,
+    });
+  });
+
   it('wires resolveGatewaySnapshotFeedback into useAgentHubStore.ts', () => {
     const src = readFileSync(resolve(import.meta.dirname, '../src/state/useAgentHubStore.ts'), 'utf8');
     expect(src).toContain("import { resolveGatewaySnapshotFeedback } from './agentHubGatewayFeedback'");

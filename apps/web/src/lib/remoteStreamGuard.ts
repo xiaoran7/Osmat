@@ -9,8 +9,125 @@ import { dispatchPlatformAuthExpired, isPlatformGatewayBuild } from './platformG
 
 const STREAM_CONNECT_TIMEOUT_MS = 25_000;
 const AUTH_RETRY_WAIT_MS = 45_000;
+export const HUB_TOKEN_READY_EVENT = 'osmat:hub-token-ready';
 
 type AuthWaitOutcome = 'abort' | 'token-ready' | 'timeout';
+
+export interface AuthPauseGuard {
+  isPaused: () => boolean;
+  setPaused: (paused: boolean) => void;
+  subscribe: (listener: () => void) => () => void;
+  bindTokenReady: (onResume: () => void) => () => void;
+}
+
+export function createAuthPauseGuard(): AuthPauseGuard {
+  let paused = false;
+  const listeners = new Set<() => void>();
+  const notify = () => {
+    for (const listener of [...listeners]) listener();
+  };
+  return {
+    isPaused: () => paused,
+    setPaused(next: boolean) {
+      if (paused === next) return;
+      paused = next;
+      notify();
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    bindTokenReady(onResume: () => void) {
+      if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+        return () => {};
+      }
+      const onTokenReady = () => {
+        if (!paused) return;
+        paused = false;
+        onResume();
+        notify();
+      };
+      window.addEventListener(HUB_TOKEN_READY_EVENT, onTokenReady);
+      return () => {
+        window.removeEventListener(HUB_TOKEN_READY_EVENT, onTokenReady);
+      };
+    },
+  };
+}
+
+export function startAuthGuardedPoller(
+  guard: AuthPauseGuard,
+  opts: {
+    getDelayMs: () => number;
+    isBackground: () => boolean;
+    onPoll: () => Promise<unknown>;
+  },
+): () => void {
+  let disposed = false;
+  let inFlight = false;
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearTimer = () => {
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  };
+  const scheduleNext = () => {
+    if (disposed || inFlight || pollTimer !== null || guard.isPaused()) return;
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      if (disposed || guard.isPaused()) return;
+      if (opts.isBackground()) {
+        scheduleNext();
+        return;
+      }
+      inFlight = true;
+      void opts.onPoll().finally(() => {
+        inFlight = false;
+        scheduleNext();
+      });
+    }, opts.getDelayMs());
+  };
+  const unsub = guard.subscribe(() => {
+    if (guard.isPaused()) clearTimer();
+    else scheduleNext();
+  });
+  scheduleNext();
+  return () => {
+    disposed = true;
+    unsub();
+    clearTimer();
+  };
+}
+
+export function startAuthGuardedInterval(
+  guard: AuthPauseGuard,
+  intervalMs: number,
+  onTick: () => void,
+): () => void {
+  let timer: ReturnType<typeof setInterval> | null = null;
+  const sync = () => {
+    if (guard.isPaused()) {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+      return;
+    }
+    if (timer !== null) return;
+    timer = setInterval(() => {
+      if (!guard.isPaused()) onTick();
+    }, intervalMs);
+  };
+  const unsub = guard.subscribe(sync);
+  sync();
+  return () => {
+    unsub();
+    if (timer !== null) clearInterval(timer);
+  };
+}
 
 function createAbortError(signal?: AbortSignal | null, fallbackMessage = 'Stream aborted'): Error {
   if (signal?.reason instanceof Error) return signal.reason;

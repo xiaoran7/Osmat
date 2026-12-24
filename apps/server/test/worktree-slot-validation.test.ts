@@ -1,0 +1,306 @@
+/**
+ * Regression tests for fail-fast worktree slot validation and isolated_worktree lease guards.
+ * Author: Tanner
+ */
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { WireStreamFn } from '@osmat/protocol';
+import { OsmatAcpServer } from '../src/acp-server.js';
+import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
+import { RepoArbiter, resolveCanonicalRepoIdentity } from '../src/repo-arbiter.js';
+import { WorktreeSlotManager } from '../src/worktree-slot-manager.js';
+
+const tempDirs: string[] = [];
+const closables: Array<{ close: () => void }> = [];
+const servers: OsmatServerHandle[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function initGitRepo(): string {
+  const repo = makeTempDir('osmat-slot-guard-repo-');
+  const git = (args: string[]) => execFileSync('git', args, { cwd: repo, windowsHide: true, stdio: 'pipe' });
+  git(['init']);
+  git(['config', 'user.email', 'test@osmat.dev']);
+  git(['config', 'user.name', 'Osmat Test']);
+  mkdirSync(join(repo, 'src'), { recursive: true });
+  writeFileSync(join(repo, 'src', 'app.ts'), 'export const version = 1;\n', 'utf8');
+  writeFileSync(join(repo, 'package.json'), '{"name":"slot-guard-test"}\n', 'utf8');
+  git(['add', '.']);
+  git(['commit', '-m', 'init']);
+  return repo;
+}
+
+const okStreamTurn: WireStreamFn = async (req) => ({
+  ok: true,
+  protocolUsed: 'anthropic-messages',
+  stopReason: 'end_turn',
+  thinking: '',
+  text: 'ok',
+  resolvedModel: req.model.id,
+  resolvedProvider: 'anthropic',
+  ttftMs: 1,
+  usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  toolCalls: [],
+});
+
+afterEach(async () => {
+  for (const s of servers.splice(0)) await s.shutdown();
+  for (const c of closables.splice(0)) c.close();
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe('WorktreeSlotManager.getActiveSlot and RepoArbiter lease guard', () => {
+  it('returns runnable on-disk slots from getActiveSlot while preserving getSlot for closed records', async () => {
+    const repo = initGitRepo();
+    const arbiter = new RepoArbiter();
+    const worktreesRoot = makeTempDir('osmat-slot-wt-');
+    const mgr = new WorktreeSlotManager({ arbiter, worktreesRoot });
+    closables.push(arbiter, mgr);
+
+    const active = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Active Slot' })).slot!;
+    expect(mgr.getActiveSlot(active.slotId)?.slotId).toBe(active.slotId);
+    expect(mgr.getActiveSlot('slot_unknown')).toBeNull();
+
+    // Remove .git pointer on disk -> no longer runnable
+    const removedDotGit = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Broken Git Slot' })).slot!;
+    rmSync(join(removedDotGit.worktreePath, '.git'), { force: true });
+    expect(mgr.getSlot(removedDotGit.slotId)?.status).toBe('active');
+    expect(mgr.getActiveSlot(removedDotGit.slotId)).toBeNull();
+
+    // Removed slot -> getSlot still returns closed record, getActiveSlot returns null
+    const removed = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Removed Slot' })).slot!;
+    await mgr.removeSlot(removed.slotId);
+    expect(mgr.getSlot(removed.slotId)?.status).toBe('removed');
+    expect(mgr.getActiveSlot(removed.slotId)).toBeNull();
+    expect(existsSync(removed.worktreePath)).toBe(false);
+
+    // Merged slot (even when retained on disk) -> getActiveSlot returns null
+    const merged = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Merged Slot' })).slot!;
+    writeFileSync(join(merged.worktreePath, 'src', 'merged.ts'), 'export const m = 1;\n', 'utf8');
+    expect((await mgr.mergeSlot(merged.slotId, { cleanupAfterMerge: false })).ok).toBe(true);
+    expect(mgr.getSlot(merged.slotId)?.status).toBe('merged');
+    expect(mgr.getActiveSlot(merged.slotId)).toBeNull();
+  });
+
+  it('rejects isolated_worktree leases in RepoArbiter.acquireLease when slotId is missing or blank', () => {
+    const repo = initGitRepo();
+    const arbiter = new RepoArbiter();
+    closables.push(arbiter);
+    const { repoKey } = resolveCanonicalRepoIdentity(repo);
+
+    for (const slotId of [undefined, '', '   ']) {
+      const outcome = arbiter.acquireLease({
+        runId: `run-${slotId ?? 'none'}`,
+        repoKey,
+        workspacePath: repo,
+        slotId,
+        mode: 'isolated_worktree',
+        agentLabel: 'osmat',
+        taskTitle: 'Unbacked worktree lease',
+        force: true,
+      });
+      expect(outcome.ok).toBe(false);
+      expect(outcome.code).toBe('INVALID_WORKTREE_SLOT');
+    }
+    expect(arbiter.listActiveLeases(repoKey)).toEqual([]);
+  });
+});
+
+describe('HTTP /v1/runs/stream and CollabRuntime fail-fast slot validation', () => {
+  it('rejects removed, merged, unknown, and unbacked isolated_worktree requests without recreating directories', async () => {
+    const repo = initGitRepo();
+    const dataDir = makeTempDir('osmat-http-slot-guard-');
+    const server = createOsmatServer({
+      port: 0,
+      workspaceDir: repo,
+      dataDir,
+      autoStartRunner: false,
+      skipAdbProbe: true,
+      streamTurnOverride: okStreamTurn,
+    });
+    servers.push(server);
+    const { url } = await server.start(0, '127.0.0.1');
+
+    const removedSlot = (await server.collab.slots.createSlot({ repoPath: repo, taskTitle: 'To Remove' })).slot!;
+    await server.collab.slots.removeSlot(removedSlot.slotId);
+    expect(existsSync(removedSlot.worktreePath)).toBe(false);
+
+    const mergedSlot = (await server.collab.slots.createSlot({ repoPath: repo, taskTitle: 'To Merge' })).slot!;
+    writeFileSync(join(mergedSlot.worktreePath, 'src', 'feature.ts'), 'export const f = 1;\n', 'utf8');
+    expect((await server.collab.slots.mergeSlot(mergedSlot.slotId)).ok).toBe(true);
+    expect(existsSync(mergedSlot.worktreePath)).toBe(false);
+
+    // Hold a scoped_shared lease on main repo to verify unbacked isolated_worktree cannot bypass it
+    const { repoKey } = resolveCanonicalRepoIdentity(repo);
+    const sharedLease = server.collab.arbiter.acquireLease({
+      runId: 'holder-run',
+      repoKey,
+      workspacePath: repo,
+      mode: 'scoped_shared',
+      agentLabel: 'holder',
+      taskTitle: 'Main repo owner',
+      writeScope: { allowGlobs: ['src/**'], allowHotspots: false },
+    });
+    expect(sharedLease.ok).toBe(true);
+
+    // Direct CollabRuntime.prepareRunWorkspace checks
+    for (const badInput of [
+      { slotId: removedSlot.slotId },
+      { slotId: mergedSlot.slotId },
+      { slotId: 'slot_does_not_exist' },
+      { collabMode: 'isolated_worktree' as const },
+    ]) {
+      const prep = server.collab.prepareRunWorkspace({
+        runId: 'direct-check',
+        sessionId: 'sess-check',
+        workspaceRoot: repo,
+        baseWorkspace: server.workspace,
+        agentLabel: 'osmat',
+        taskTitle: 'Bad slot check',
+        ...badInput,
+      });
+      expect(prep.ok).toBe(false);
+      expect(prep.code).toBe('INVALID_WORKTREE_SLOT');
+    }
+
+    // HTTP /v1/runs/stream checks
+    const streamPost = async (extra: Record<string, unknown>) => {
+      const res = await fetch(`${url}/v1/runs/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: 'Edit package.json',
+          modelId: 'anthropic/claude-opus-4-6',
+          executionPlane: 'phone-direct-api',
+          disableApprovals: true,
+          ...extra,
+        }),
+      });
+      return res.text();
+    };
+
+    expect(await streamPost({ slotId: removedSlot.slotId })).toContain('INVALID_WORKTREE_SLOT');
+    expect(existsSync(removedSlot.worktreePath)).toBe(false);
+
+    expect(await streamPost({ slotId: mergedSlot.slotId })).toContain('INVALID_WORKTREE_SLOT');
+    expect(existsSync(mergedSlot.worktreePath)).toBe(false);
+
+    expect(await streamPost({ slotId: 'slot_unknown_123' })).toContain('INVALID_WORKTREE_SLOT');
+    expect(await streamPost({ collabMode: 'isolated_worktree' })).toContain('INVALID_WORKTREE_SLOT');
+
+    // Only the original holder lease should exist
+    expect(server.collab.arbiter.listActiveLeases(repoKey).map((l) => l.runId)).toEqual(['holder-run']);
+
+    // Valid active slot succeeds in isolated_worktree mode
+    const activeSlot = (await server.collab.slots.createSlot({ repoPath: repo, taskTitle: 'Valid Active' })).slot!;
+    const okSse = await streamPost({ slotId: activeSlot.slotId, collabMode: 'isolated_worktree' });
+    expect(okSse).not.toContain('INVALID_WORKTREE_SLOT');
+    expect(okSse).toContain('run_done');
+  });
+});
+
+describe('ACP session/prompt slot forwarding and fail-fast validation', () => {
+  it('rejects unbacked isolated_worktree and closed/unknown slotIds with -32602, and runs valid slots in their worktree', async () => {
+    const repo = initGitRepo();
+    const dataDir = makeTempDir('osmat-acp-slot-guard-');
+    const server = createOsmatServer({
+      port: 0,
+      workspaceDir: repo,
+      dataDir,
+      autoStartRunner: false,
+      skipAdbProbe: true,
+    });
+    servers.push(server);
+
+    const removedSlot = (await server.collab.slots.createSlot({ repoPath: repo, taskTitle: 'ACP Removed' })).slot!;
+    await server.collab.slots.removeSlot(removedSlot.slotId);
+    expect(existsSync(removedSlot.worktreePath)).toBe(false);
+
+    const activeSlot = (await server.collab.slots.createSlot({ repoPath: repo, taskTitle: 'ACP Active' })).slot!;
+
+    let writeAttempted = false;
+    const writeStreamTurn: WireStreamFn = async (req) => {
+      const done = req.messages.some((m) => m.role === 'tool_result');
+      if (!done) writeAttempted = true;
+      const input = { path: 'src/acp-isolated.ts', content: 'export const acpIsolated = true;\n' };
+      return {
+        ok: true,
+        protocolUsed: 'anthropic-messages',
+        stopReason: done ? 'end_turn' : 'tool_use',
+        thinking: '',
+        text: done ? 'written' : '',
+        resolvedModel: req.model.id,
+        resolvedProvider: 'anthropic',
+        ttftMs: 1,
+        usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        toolCalls: done ? [] : [{ name: 'write_file', id: 'w1', input, inputJson: JSON.stringify(input) }],
+      };
+    };
+
+    const acp = new OsmatAcpServer(undefined, { dataDir, streamTurn: writeStreamTurn });
+    const createdMain = await acp.handleRpcLine(JSON.stringify({ id: 1, method: 'session/new', params: { cwd: repo } }));
+    const mainSessionId = JSON.parse(createdMain[0]!).result.sessionId as string;
+
+    // Unbacked isolated_worktree on main repo -> JSON-RPC -32602
+    const unbackedOut = await acp.handleRpcLine(JSON.stringify({
+      id: 2,
+      method: 'session/prompt',
+      params: { sessionId: mainSessionId, prompt: 'Edit file', collabMode: 'isolated_worktree' },
+    }));
+    const unbackedResp = JSON.parse(unbackedOut.at(-1)!);
+    expect(unbackedResp.error?.code).toBe(-32602);
+    expect(unbackedResp.error?.message).toContain('INVALID_WORKTREE_SLOT');
+    expect(writeAttempted).toBe(false);
+
+    // Removed slotId -> JSON-RPC -32602 and no ghost directory recreated
+    const removedOut = await acp.handleRpcLine(JSON.stringify({
+      id: 3,
+      method: 'session/prompt',
+      params: { sessionId: mainSessionId, prompt: 'Edit file', slotId: removedSlot.slotId },
+    }));
+    const removedResp = JSON.parse(removedOut.at(-1)!);
+    expect(removedResp.error?.code).toBe(-32602);
+    expect(removedResp.error?.message).toContain('INVALID_WORKTREE_SLOT');
+    expect(existsSync(removedSlot.worktreePath)).toBe(false);
+
+    // Unknown slotId -> JSON-RPC -32602
+    const unknownOut = await acp.handleRpcLine(JSON.stringify({
+      id: 4,
+      method: 'session/prompt',
+      params: { sessionId: mainSessionId, prompt: 'Edit file', slotId: 'slot_missing' },
+    }));
+    expect(JSON.parse(unknownOut.at(-1)!).error?.code).toBe(-32602);
+
+    // Valid active slotId from main-repo session -> succeeds and writes inside worktree, NOT main repo
+    const validBySlotOut = await acp.handleRpcLine(JSON.stringify({
+      id: 5,
+      method: 'session/prompt',
+      params: { sessionId: mainSessionId, prompt: 'Write file', slotId: activeSlot.slotId, collabMode: 'isolated_worktree' },
+    }));
+    const validBySlotResp = JSON.parse(validBySlotOut.at(-1)!);
+    expect(validBySlotResp.error).toBeUndefined();
+    expect(validBySlotResp.result?.stopReason).toBe('end_turn');
+    expect(existsSync(join(activeSlot.worktreePath, 'src', 'acp-isolated.ts'))).toBe(true);
+    expect(readFileSync(join(activeSlot.worktreePath, 'src', 'acp-isolated.ts'), 'utf8')).toContain('acpIsolated = true');
+    expect(existsSync(join(repo, 'src', 'acp-isolated.ts'))).toBe(false);
+
+    // Valid active worktree cwd without explicit slotId -> succeeds in isolated_worktree mode
+    const createdWt = await acp.handleRpcLine(JSON.stringify({ id: 6, method: 'session/new', params: { cwd: activeSlot.worktreePath } }));
+    const wtSessionId = JSON.parse(createdWt[0]!).result.sessionId as string;
+    const validByCwdOut = await acp.handleRpcLine(JSON.stringify({
+      id: 7,
+      method: 'session/prompt',
+      params: { sessionId: wtSessionId, prompt: 'Write again', collabMode: 'isolated_worktree' },
+    }));
+    const validByCwdResp = JSON.parse(validByCwdOut.at(-1)!);
+    expect(validByCwdResp.error).toBeUndefined();
+    expect(validByCwdResp.result?.stopReason).toBe('end_turn');
+  });
+});

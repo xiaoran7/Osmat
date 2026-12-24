@@ -13,6 +13,9 @@ import { mergeTranscriptEvents } from '../src/lib/agenthubRemoteClient';
 import { buildTurnRenderBlocks } from '../src/lib/agenthubTurnBlocks';
 import { AgentHubActivityGroup } from '../src/components/AgentHubActivityGroup';
 import { AgentHubMessageCard } from '../src/components/AgentHubMessageCard';
+import { ToolGroupCard, type MergedToolItem } from '../src/components/TimelineToolGroupCard';
+import { I18nProvider } from '../src/i18n/messages';
+import { extractAllToolDiffs, type DiffableToolItem } from '../src/lib/universalDiffParser';
 import {
   createTimerBag,
   getComposerText,
@@ -177,5 +180,179 @@ describe('@osmat/web v2.5.0 Rendering Isolation & Hot-Path Performance', () => {
       }),
     );
     expect(activityHtml).toContain('src/app.ts');
+  });
+
+  it('caches extractAllToolDiffs per immutable tool reference across repeated ToolActivityPanel appends', () => {
+    const samplePatch = [
+      '--- a/src/cache-target.ts',
+      '+++ b/src/cache-target.ts',
+      '@@ -1,2 +1,3 @@',
+      ' export const a = 1;',
+      '-export const b = 2;',
+      '+export const b = 3;',
+      '+export const c = 4;',
+    ].join('\n');
+
+    let diffStatReads = 0;
+    const diffItem: MergedToolItem = {
+      id: 't-diff-1',
+      toolName: 'edit_file',
+      category: 'edit',
+      argSummary: 'src/cache-target.ts',
+      outputText: 'Updated',
+      status: 'completed',
+      get diffStat() {
+        diffStatReads += 1;
+        return { additions: 2, deletions: 1, patch: samplePatch };
+      },
+    };
+
+    let cmdOutputReads = 0;
+    const cmdItem: DiffableToolItem & { id: string; toolName: string; category: 'command'; argSummary: string; status: 'completed' } = {
+      id: 't-cmd-1',
+      toolName: 'exec_shell',
+      category: 'command',
+      argSummary: 'npm test',
+      status: 'completed',
+      get outputText() {
+        cmdOutputReads += 1;
+        return 'all tests passed';
+      },
+    };
+
+    const first = extractAllToolDiffs(diffItem);
+    const readsAfterFirstDiff = diffStatReads;
+    const second = extractAllToolDiffs(diffItem);
+    expect(first).not.toBeNull();
+    expect(second).toBe(first);
+    expect(diffStatReads).toBe(readsAfterFirstDiff);
+
+    expect(extractAllToolDiffs(cmdItem)).toBeNull();
+    const readsAfterFirstCmd = cmdOutputReads;
+    expect(extractAllToolDiffs(cmdItem)).toBeNull();
+    expect(cmdOutputReads).toBe(readsAfterFirstCmd);
+
+    // Repeated ToolActivityPanel renders appending new tools must not re-parse earlier cached items
+    const renderNative = (items: MergedToolItem[]) =>
+      renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'en', setLocale: () => {} },
+          createElement(ToolGroupCard, { items, defaultExpanded: true, onQuote: () => {} }),
+        ),
+      );
+
+    renderNative([diffItem, cmdItem as MergedToolItem]);
+    renderNative([
+      diffItem,
+      cmdItem as MergedToolItem,
+      { id: 't-cmd-2', toolName: 'exec_shell', category: 'command', argSummary: 'ls', outputText: 'ok', status: 'completed' },
+    ]);
+    expect(diffStatReads).toBe(readsAfterFirstDiff);
+
+    // A fresh object reference with updated patch re-parses cleanly
+    const updatedItem: MergedToolItem = {
+      ...diffItem,
+      diffStat: {
+        additions: 1,
+        deletions: 0,
+        patch: '--- a/src/cache-target.ts\n+++ b/src/cache-target.ts\n@@ -1,1 +1,2 @@\n export const a = 1;\n+export const d = 5;',
+      },
+    };
+    const updated = extractAllToolDiffs(updatedItem);
+    expect(updated).not.toBe(first);
+    expect(updated?.diffs[0]?.added).toBe(1);
+    expect(updated?.diffs[0]?.removed).toBe(0);
+  });
+
+  it('keeps Changed files tab badge visible while lazy-unmounting .ah-diff-file-list and closed native .ah-tool-body', () => {
+    const patch = [
+      '--- a/src/lazy-demo.ts',
+      '+++ b/src/lazy-demo.ts',
+      '@@ -1,2 +1,3 @@',
+      ' const x = 1;',
+      '-const y = 2;',
+      '+const y = 20;',
+      '+const z = 30;',
+    ].join('\n');
+
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+    try {
+      const nativeHtml = renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'en', setLocale: () => {} },
+          createElement(ToolGroupCard, {
+            defaultExpanded: true,
+            onQuote: () => {},
+            items: [
+              {
+                id: 'n-edit-1',
+                toolName: 'edit_file',
+                category: 'edit',
+                argSummary: 'src/lazy-demo.ts',
+                rawInput: { path: 'src/lazy-demo.ts', old_string: 'const y = 2;', new_string: 'const y = 20;' },
+                outputText: 'ok',
+                status: 'completed',
+                diffStat: { additions: 2, deletions: 1, patch },
+              },
+              {
+                id: 'n-cmd-1',
+                toolName: 'exec_shell',
+                category: 'command',
+                argSummary: 'npm run test',
+                rawInput: { command: 'npm run test', cwd: '/repo' },
+                outputText: 'PASS',
+                status: 'completed',
+              },
+            ],
+          }),
+        ),
+      );
+
+      // Changed files tab count and +N/-M badges remain visible on Steps tab
+      expect(nativeHtml).toContain('Changed files (1)');
+      expect(nativeHtml).toContain('+2');
+      expect(nativeHtml).toContain('-1');
+      expect(nativeHtml).toContain('lazy-demo.ts');
+      expect(nativeHtml).toContain('data-message-id="tool:n-edit-1"');
+      expect(nativeHtml).toContain('aria-expanded="false"');
+      // Hidden diff tabpanel and closed row bodies stay unmounted
+      expect(nativeHtml).not.toContain('ah-diff-file-list');
+      expect(nativeHtml).not.toContain('ah-diff-viewer-wrap');
+      expect(nativeHtml).not.toContain('ah-tool-body');
+      expect(nativeHtml).not.toContain('remote-card-mini-copy');
+      // Closed native rows defer JSON.stringify formatting
+      expect(stringifySpy).not.toHaveBeenCalled();
+
+      // Remote AgentHubActivityGroup also keeps Changed files badge while unmounting .ah-diff-file-list on Steps tab
+      const remoteHtml = renderToStaticMarkup(
+        createElement(AgentHubActivityGroup, {
+          isEn: true,
+          defaultExpanded: true,
+          entries: [
+            {
+              type: 'tool',
+              item: {
+                id: 'r-edit-1',
+                kind: 'tool',
+                title: 'edit_file: src/lazy-demo.ts',
+                text: '',
+                diff: patch,
+                status: 'completed',
+              },
+            },
+          ],
+        }),
+      );
+      expect(remoteHtml).toContain('Changed files (1)');
+      expect(remoteHtml).toContain('+2');
+      expect(remoteHtml).toContain('-1');
+      expect(remoteHtml).not.toContain('ah-diff-file-list');
+      expect(remoteHtml).not.toContain('ah-diff-viewer-wrap');
+      expect(remoteHtml).not.toContain('ah-tool-body');
+    } finally {
+      stringifySpy.mockRestore();
+    }
   });
 });

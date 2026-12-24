@@ -63,7 +63,7 @@ export function reconcileSessionSnapshot(
   if (
     old &&
     old.hostGeneration === incoming.hostGeneration &&
-    old.providerSessionId === incoming.providerSessionId
+    (old.providerSessionId === incoming.providerSessionId || !incoming.providerSessionId)
   ) {
     if (resolveEffectiveBindingStateAtMs(old) > snapshotStartedAt) {
       return old;

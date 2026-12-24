@@ -1,6 +1,7 @@
 // Author: Tanner
 // Pure cooldown-and-reset watchdog state machine for Osmat desktop `osmat-runner` supervision.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const FAST_BACKOFFS_MS: [u64; 4] = [2_000, 5_000, 15_000, 30_000];
@@ -40,6 +41,42 @@ pub fn sleep_interruptible(
         }
         std::thread::sleep(remaining.min(step));
     }
+    true
+}
+
+/// Disarms the watchdog and records a user stop request unless the active runner
+/// is an externally started process (`external_running`), which must stay protected
+/// without losing future automatic takeover once it exits.
+pub fn try_disarm_watchdog_for_stop(
+    state: &str,
+    stop_requested: &AtomicBool,
+    watchdog_armed: &AtomicBool,
+) -> bool {
+    if state == "external_running" {
+        return false;
+    }
+    stop_requested.store(true, Ordering::SeqCst);
+    watchdog_armed.store(false, Ordering::SeqCst);
+    true
+}
+
+/// Arms the watchdog after a failed auto-start boot so transient errors
+/// (`RUNNER_START_TIMEOUT`, `RUNNER_PORT_CONFLICT`, `RUNNER_SPAWN_FAILED`, etc.)
+/// enter bounded backoff recovery instead of leaving the runner permanently stopped.
+pub fn try_arm_watchdog_after_failed_boot(
+    error_code: Option<&str>,
+    shutting_down: &AtomicBool,
+    stop_requested: &AtomicBool,
+    watchdog_armed: &AtomicBool,
+) -> bool {
+    if shutting_down.load(Ordering::SeqCst)
+        || stop_requested.load(Ordering::SeqCst)
+        || error_code == Some("RUNNER_BINARY_NOT_FOUND")
+    {
+        return false;
+    }
+    stop_requested.store(false, Ordering::SeqCst);
+    watchdog_armed.store(true, Ordering::SeqCst);
     true
 }
 
@@ -341,5 +378,72 @@ mod tests {
         let _ = handle.join();
         assert!(woke);
         assert!(elapsed < Duration::from_secs(2), "cooldown sleep must wake promptly: {elapsed:?}");
+    }
+
+    #[test]
+    fn external_runner_stop_rejection_preserves_watchdog_and_stop_flags() {
+        let stop_requested = AtomicBool::new(false);
+        let watchdog_armed = AtomicBool::new(true);
+
+        assert!(!try_disarm_watchdog_for_stop(
+            "external_running",
+            &stop_requested,
+            &watchdog_armed
+        ));
+        assert!(!stop_requested.load(Ordering::SeqCst));
+        assert!(watchdog_armed.load(Ordering::SeqCst));
+
+        assert!(try_disarm_watchdog_for_stop(
+            "managed_running",
+            &stop_requested,
+            &watchdog_armed
+        ));
+        assert!(stop_requested.load(Ordering::SeqCst));
+        assert!(!watchdog_armed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn failed_auto_start_arms_watchdog_only_for_transient_errors() {
+        let shutting_down = AtomicBool::new(false);
+        let stop_requested = AtomicBool::new(false);
+        let watchdog_armed = AtomicBool::new(false);
+
+        assert!(!try_arm_watchdog_after_failed_boot(
+            Some("RUNNER_BINARY_NOT_FOUND"),
+            &shutting_down,
+            &stop_requested,
+            &watchdog_armed
+        ));
+        assert!(!watchdog_armed.load(Ordering::SeqCst));
+
+        stop_requested.store(true, Ordering::SeqCst);
+        assert!(!try_arm_watchdog_after_failed_boot(
+            Some("RUNNER_START_TIMEOUT"),
+            &shutting_down,
+            &stop_requested,
+            &watchdog_armed
+        ));
+        assert!(!watchdog_armed.load(Ordering::SeqCst));
+        assert!(stop_requested.load(Ordering::SeqCst));
+
+        stop_requested.store(false, Ordering::SeqCst);
+        shutting_down.store(true, Ordering::SeqCst);
+        assert!(!try_arm_watchdog_after_failed_boot(
+            Some("RUNNER_PORT_CONFLICT"),
+            &shutting_down,
+            &stop_requested,
+            &watchdog_armed
+        ));
+        assert!(!watchdog_armed.load(Ordering::SeqCst));
+
+        shutting_down.store(false, Ordering::SeqCst);
+        assert!(try_arm_watchdog_after_failed_boot(
+            Some("RUNNER_START_TIMEOUT"),
+            &shutting_down,
+            &stop_requested,
+            &watchdog_armed
+        ));
+        assert!(watchdog_armed.load(Ordering::SeqCst));
+        assert!(!stop_requested.load(Ordering::SeqCst));
     }
 }

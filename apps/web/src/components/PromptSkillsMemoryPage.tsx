@@ -9,7 +9,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { analyzeTaskPrompt, buildHarnessToolSchemas, routeTaskAndModel } from '@osmat/harness';
 import { DEFAULT_DIY_PROFILE, classifyMagpieModel } from '@osmat/plugins';
-import type { CompiledPromptToolDescriptor, SkillCategory } from '@osmat/protocol';
+import type { CompiledPromptToolDescriptor, SkillCategory, SkillDocument } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { loadSkillForEdit, updateProductSession } from '../state/productApiClient';
 import type { OsmatProductStore } from '../types/product';
@@ -22,7 +22,7 @@ import {
   IconFileText,
   IconPlus,
 } from './Icons';
-import { ModernSwitch, ZeroShiftTabs, type TabSpec } from './Primitives';
+import { ModernSwitch, ZeroShiftTabs, registerOverlayBackHandler, type TabSpec } from './Primitives';
 
 type HubTabId = 'skills' | 'tools';
 
@@ -108,6 +108,12 @@ function classifyToolGroup(name: string): string {
   return '能力与上下文';
 }
 
+function formatSkillScope(skill: Pick<SkillDocument, 'source' | 'builtin'>, isEn: boolean): { label: string; className: string } {
+  if (skill.source === 'project') return { label: isEn ? 'Project' : '项目', className: 'pill pill-ok' };
+  if (skill.builtin || skill.source === 'builtin') return { label: isEn ? 'Built-in' : '内置', className: 'pill pill-muted' };
+  return { label: isEn ? 'Global' : '全局', className: 'pill pill-muted' };
+}
+
 export interface PromptSkillsMemoryPageProps {
   store: OsmatProductStore;
   isMobile?: boolean;
@@ -130,6 +136,7 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   const [editContent, setEditContent] = useState<string>('');
   const [editAutoLoad, setEditAutoLoad] = useState<boolean>(false);
   const [savingEdit, setSavingEdit] = useState<boolean>(false);
+  const [deletingSkill, setDeletingSkill] = useState<boolean>(false);
   const [editError, setEditError] = useState<string>('');
   const isAndroidStandalone = store.connectionMode === 'android-standalone';
   const showMobileOnly = isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
@@ -145,8 +152,12 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   const [creatingSkill, setCreatingSkill] = useState<boolean>(false);
 
   useEffect(() => {
-    if (!store.compiledPrompt) void store.refreshCompiledPrompt(false);
-  }, [store.compiledPrompt, store.refreshCompiledPrompt]);
+    if (activeTab !== 'tools' && !store.compiledPrompt) void store.refreshCompiledPrompt(false);
+  }, [activeTab, store.compiledPrompt, store.refreshCompiledPrompt]);
+
+  useEffect(() => {
+    if (activeTab === 'tools') void store.refreshCompiledPrompt(true);
+  }, [activeTab, store.refreshCompiledPrompt]);
 
   const handleCreateSkill = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -211,6 +222,7 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
     setEditingId(null);
     setLoadingEdit(false);
     setSavingEdit(false);
+    setDeletingSkill(false);
     setEditError('');
     return () => editRequest.current?.abort();
   }, [activeTab, selectedSkillId, store.connectionMode, store.gatewayBaseUrl]);
@@ -224,6 +236,22 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
     () => (selectedSkillId ? visibleSkills.find((s) => s.id === selectedSkillId) ?? null : null),
     [selectedSkillId, visibleSkills],
   );
+
+  useEffect(() => {
+    if (!creatingMode && !selectedSkill) return;
+    return registerOverlayBackHandler(() => {
+      if (editingSkill) {
+        editRequest.current?.abort();
+        setEditingId(null);
+        setEditError('');
+      } else if (selectedSkill) {
+        setSelectedSkillId(null);
+      } else if (creatingMode) {
+        setCreatingMode(false);
+        setSkillError('');
+      }
+    });
+  }, [creatingMode, editingSkill, selectedSkill]);
 
   const displayedTools = useMemo(
     () =>
@@ -331,10 +359,14 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                         </div>
                       ) : null}
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: '0.8125rem', cursor: 'pointer' }}>
-                          <input type="checkbox" role="switch" checked={skillAutoLoad} onChange={(e) => setSkillAutoLoad(e.target.checked)} />
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: '0.8125rem' }}>
+                          <ModernSwitch
+                            checked={skillAutoLoad}
+                            onChange={setSkillAutoLoad}
+                            ariaLabel={isEn ? 'Auto-load in every conversation' : '每次对话自动加载'}
+                          />
                           <span>{isEn ? 'Auto-load in every conversation' : '每次对话自动加载'}</span>
-                        </label>
+                        </div>
                         <button type="submit" className="btn btn-primary btn-compact" disabled={creatingSkill || !skillName.trim() || !skillContent.trim()}>
                           <IconPlus size={13} /><span>{creatingSkill ? (isEn ? 'Saving…' : '保存中…') : (isEn ? 'Save Skill' : '保存技能')}</span>
                         </button>
@@ -395,29 +427,33 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                   }
                 };
 
+                const isProjectSkill = selectedSkill.source === 'project';
+                const scopeBadge = formatSkillScope(selectedSkill, isEn);
+
                 return (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                     <div className="settings-sub-back-bar" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
-                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                         <button type="button" className="btn btn-compact btn-subtle" onClick={() => setSelectedSkillId(null)}>
                           <IconArrowLeft size={14} />
                           <span>{isEn ? 'Back to Skills' : '返回技能列表'}</span>
                         </button>
                         <strong>{selectedSkill.name}</strong>
+                        <span className={scopeBadge.className}>{scopeBadge.label}</span>
                       </div>
                       <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
                         <ModernSwitch
                           checked={selectedSkill.enabled}
-                          disabled={selectedSkill.scanStatus === 'blocked'}
+                          disabled={selectedSkill.scanStatus === 'blocked' || isProjectSkill}
                           ariaLabel={selectedSkill.name}
                           onChange={(on) => { void store.toggleSkill(selectedSkill.id, on).then(() => store.refreshCompiledPrompt(true)); }}
                         />
-                        {!selectedSkill.builtin ? (
+                        {!selectedSkill.builtin && !isProjectSkill ? (
                           <>
                             <button
                               type="button"
                               className="btn btn-compact btn-subtle"
-                              disabled={loadingEdit || savingEdit}
+                              disabled={loadingEdit || savingEdit || deletingSkill}
                               onClick={() => (editingSkill ? setEditingId(null) : void startEditCustomSkill())}
                             >
                               {loadingEdit ? (isEn ? 'Loading…' : '加载中…') : editingSkill ? (isEn ? 'Cancel' : '取消编辑') : (isEn ? 'Edit' : '编辑')}
@@ -425,20 +461,30 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                             <button
                               type="button"
                               className="btn btn-compact btn-danger"
-                              onClick={() => {
-                                void store.deleteSkill(selectedSkill.id).then(() => store.refreshCompiledPrompt(true));
-                                setEditingId(null);
-                                setSelectedSkillId(null);
+                              disabled={deletingSkill || loadingEdit || savingEdit}
+                              onClick={async () => {
+                                if (deletingSkill) return;
+                                setDeletingSkill(true);
+                                try {
+                                  const res = await store.deleteSkill(selectedSkill.id);
+                                  if (res.ok) {
+                                    setEditingId(null);
+                                    setSelectedSkillId(null);
+                                    void store.refreshCompiledPrompt(true);
+                                  }
+                                } finally {
+                                  setDeletingSkill(false);
+                                }
                               }}
                             >
-                              {isEn ? 'Delete' : '删除'}
+                              {deletingSkill ? (isEn ? 'Deleting…' : '删除中…') : (isEn ? 'Delete' : '删除')}
                             </button>
                           </>
                         ) : null}
                       </div>
                     </div>
 
-                    {editingSkill && !selectedSkill.builtin ? (
+                    {editingSkill && !selectedSkill.builtin && !isProjectSkill ? (
                       <form onSubmit={(e) => void submitEditCustomSkill(e)} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                         <div className="field-shell">
                           <label htmlFor={`${baseId}-edit-name`} className="visually-hidden">{isEn ? 'Skill name' : '技能名称'}</label>
@@ -458,19 +504,34 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                           </div>
                         ) : null}
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: '0.8125rem', cursor: 'pointer' }}>
-                            <input type="checkbox" role="switch" checked={editAutoLoad} onChange={(e) => setEditAutoLoad(e.target.checked)} />
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: '0.8125rem' }}>
+                            <ModernSwitch
+                              checked={editAutoLoad}
+                              onChange={setEditAutoLoad}
+                              ariaLabel={isEn ? 'Auto-load in every conversation' : '每次对话自动加载'}
+                            />
                             <span>{isEn ? 'Auto-load in every conversation' : '每次对话自动加载'}</span>
-                          </label>
+                          </div>
                           <button type="submit" className="btn btn-primary btn-compact" disabled={savingEdit || !editName.trim() || !editContent.trim()}>
                             <span>{savingEdit ? (isEn ? 'Saving…' : '保存中…') : (isEn ? 'Save Changes' : '保存修改')}</span>
                           </button>
                         </div>
                       </form>
                     ) : (
-                      <p className="muted-text" style={{ margin: 0, fontSize: '0.84375rem', lineHeight: 1.55 }}>
-                        {selectedSkill.summary}
-                      </p>
+                      <>
+                        <p className="muted-text" style={{ margin: 0, fontSize: '0.84375rem', lineHeight: 1.55 }}>
+                          {selectedSkill.summary}
+                        </p>
+                        {isProjectSkill ? (
+                          <div className="stat-tile" style={{ fontSize: '0.78125rem' }}>
+                            <span className="muted-text">
+                              {isEn
+                                ? 'Project-scoped skill (read-only). Edit .Osmat/skills/ directly in the workspace.'
+                                : '项目级技能为只读，请在当前工作区 .Osmat/skills/ 目录中直接编辑。'}
+                            </span>
+                          </div>
+                        ) : null}
+                      </>
                     )}
 
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -510,7 +571,9 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
               return (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                   <div className="ht-section-card">
-                    {visibleSkills.map((skill, idx) => (
+                    {visibleSkills.map((skill, idx) => {
+                      const scopeBadge = formatSkillScope(skill, isEn);
+                      return (
                       <div key={skill.id}>
                         {idx > 0 ? <div className="ht-divider" /> : null}
                         <div className="ht-row" style={{ padding: 0, gap: 0 }}>
@@ -524,7 +587,10 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                               <IconFileText size={15} />
                             </span>
                             <span className="ht-row-main">
-                              <span className="ht-row-title">{skill.name}</span>
+                              <span className="ht-row-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                <span>{skill.name}</span>
+                                <span className={scopeBadge.className}>{scopeBadge.label}</span>
+                              </span>
                               <span className="ht-row-detail">{skill.summary}</span>
                             </span>
                             <span className="ht-row-end">
@@ -534,14 +600,15 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                           <div style={{ display: 'inline-flex', alignItems: 'center', paddingRight: 16, flexShrink: 0 }}>
                             <ModernSwitch
                               checked={skill.enabled}
-                              disabled={skill.scanStatus === 'blocked'}
+                              disabled={skill.scanStatus === 'blocked' || skill.source === 'project'}
                               ariaLabel={`${isEn ? 'Enable' : '启用'} ${skill.name}`}
                               onChange={(on) => { void store.toggleSkill(skill.id, on).then(() => store.refreshCompiledPrompt(true)); }}
                             />
                           </div>
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
 
                   <div style={{ display: 'flex', justifyContent: 'flex-end' }}>

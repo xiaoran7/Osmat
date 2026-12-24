@@ -129,6 +129,11 @@ const reactHarness = vi.hoisted(() => {
         pendingEffects.push({ idx, fn, deps });
       }
     },
+    useSyncExternalStore<T>(subscribe: (onStoreChange: () => void) => () => void, getSnapshot: () => T): T {
+      const snap = getSnapshot();
+      this.useEffect(() => subscribe(() => scheduleRender()), [subscribe]);
+      return snap;
+    },
   };
 });
 
@@ -155,6 +160,7 @@ vi.mock('react', async (importOriginal) => {
     useCallback: reactHarness.useCallback.bind(reactHarness),
     useEffect: reactHarness.useEffect.bind(reactHarness),
     useLayoutEffect: reactHarness.useEffect.bind(reactHarness),
+    useSyncExternalStore: reactHarness.useSyncExternalStore.bind(reactHarness),
     useContext: (ctx: { _currentValue?: unknown }) => ctx._currentValue,
   };
 });
@@ -178,11 +184,20 @@ vi.mock('../src/state/agentHubWake', () => ({
   },
 }));
 
+const streamSpy = vi.hoisted(() => ({
+  onEvent: null as ((env: Record<string, unknown>) => void) | null,
+}));
+
 vi.mock('../src/lib/agenthubRemoteClient', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/lib/agenthubRemoteClient')>();
   return {
     ...actual,
-    subscribeRemoteStream: () => () => {},
+    subscribeRemoteStream: (_after: number, onEvent: (env: Record<string, unknown>) => void) => {
+      streamSpy.onEvent = onEvent;
+      return () => {
+        if (streamSpy.onEvent === onEvent) streamSpy.onEvent = null;
+      };
+    },
     reviveRemoteStreams: vi.fn(() => true),
   };
 });
@@ -301,12 +316,18 @@ describe('useAgentHubStore auth-expired polling pause', () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(sessionFetchCount).toBe(2);
 
-    // Re-authentication via osmat:hub-token-ready immediately resumes and clears error
+    // Re-authentication via osmat:hub-token-ready immediately resumes ONCE and clears error
     mode = '200';
+    mockWin.dispatchEvent(new Event('osmat:hub-token-ready'));
     mockWin.dispatchEvent(new Event('osmat:hub-token-ready'));
     await vi.advanceTimersByTimeAsync(0);
     expect(sessionFetchCount).toBe(3);
     expect(mounted.get().error).toBe('');
+
+    // Additional token-ready events while unpaused do not trigger redundant refreshes
+    mockWin.dispatchEvent(new Event('osmat:hub-token-ready'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionFetchCount).toBe(3);
 
     // After recovery, preloader.resync() interval resumes
     await vi.advanceTimersByTimeAsync(4_000);
@@ -380,5 +401,108 @@ describe('useAgentHubStore auth-expired polling pause', () => {
 
       mounted.unmount();
     }
+  });
+
+  it('preserves pending-receipt waiting and active history loading on accepted receipt frames', async () => {
+    vi.useFakeTimers();
+    setupBrowserGlobals();
+
+    let detailFetches = 0;
+    let hasHistoryEvent = false;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/v3/remote/events')) {
+        return Response.json({
+          ok: true,
+          next_cursor: hasHistoryEvent ? 12 : 10,
+          has_more: false,
+          events: hasHistoryEvent
+            ? [{
+              cursor: 12,
+              runner_id: 'r1',
+              payload: {
+                event: {
+                  kind: 'item/agentMessage/delta',
+                  hub_session_id: 'hub-1',
+                  raw: { params: { delta: 'hello' } },
+                },
+              },
+            }]
+            : [],
+        }, { status: 200 });
+      }
+      if (url.includes('/v3/remote/sessions/r1/hub-1')) {
+        detailFetches += 1;
+        return Response.json({
+          ok: true,
+          cursor: hasHistoryEvent ? 12 : 10,
+          binding: {
+            runner_id: 'r1',
+            hub_session_id: 'hub-1',
+            provider_session_id: 'prov-1',
+            execution_state: 'running',
+            control_connected: true,
+          },
+          commands: hasHistoryEvent
+            ? [{
+              command: { client_cmd_id: 'cmd-1', status: 'executed', command: { action: 'send_prompt', text: 'hi' } },
+              receipt: { status: 'accepted', client_cmd_id: 'cmd-1' },
+            }]
+            : [{
+              command: { client_cmd_id: 'cmd-1', status: 'pending', command: { action: 'send_prompt', text: 'hi' } },
+              receipt: null,
+            }],
+        }, { status: 200 });
+      }
+      if (url.includes('/v3/remote/sessions')) {
+        return Response.json({
+          ok: true,
+          cursor: 10,
+          runners: [{ id: 'r1', online: true, host_generation: 'g1', device_name: 'PC', has_full_discovery: true, models: [] }],
+          sessions: [{
+            runner_id: 'r1',
+            hub_session_id: 'hub-1',
+            provider_session_id: 'prov-1',
+            online: true,
+            control_connected: true,
+            execution_state: 'running',
+          }],
+        }, { status: 200 });
+      }
+      return Response.json({ ok: true }, { status: 200 });
+    }));
+
+    const mounted = reactHarness.mount(() => useAgentHubStore({
+      agentHubBaseUrl: 'https://hub.example.test',
+      hasAgentHubAuth: true,
+      initialTarget: { runnerId: 'r1', hubSessionId: 'hub-1' },
+      onToast: () => {},
+    }));
+
+    // Initial mount loads snapshot and session detail; pending command keeps loadingHistory true
+    await vi.advanceTimersByTimeAsync(0);
+    expect(detailFetches).toBeGreaterThanOrEqual(1);
+    expect(mounted.get().loadingHistory).toBe(true);
+
+    // Accepted receipt frame triggers background history reload and settles loadingHistory to false
+    hasHistoryEvent = true;
+    const beforeReceiptFetches = detailFetches;
+    streamSpy.onEvent?.({
+      cursor: 11,
+      runner_id: 'r1',
+      payload: {
+        receipt: {
+          client_cmd_id: 'cmd-1',
+          hub_session_id: 'hub-1',
+          status: 'accepted',
+        },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(detailFetches).toBeGreaterThan(beforeReceiptFetches);
+    expect(mounted.get().loadingHistory).toBe(false);
+    expect(mounted.get().historyFailed).toBe(false);
+
+    mounted.unmount();
   });
 });
