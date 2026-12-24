@@ -30,7 +30,7 @@ import {
 } from './agentHubFsm';
 import {
   clearCachedRemoteSessionEvents, createRemotePreloader, flushTaggedRemoteFrames,
-  getCachedRemoteSessionEvents, peekRemoteSession, remoteSessionCacheKey, setCachedRemoteSessionEvents,
+  getCachedRemoteSessionEvents, peekRemoteSession, remoteSessionCacheKey, setActiveRemoteCacheKey, setCachedRemoteSessionEvents,
   type TaggedRemoteFrame,
 } from './agentHubPreload';
 import {
@@ -628,6 +628,7 @@ export function useAgentHubStore(params: {
   }, [applyBindings, configured, endpointKey, hydrateRunnerHello, network.online, preloader, refreshActiveHistory, refreshSnapshot]);
 
   useEffect(() => {
+    setActiveRemoteCacheKey(activeTarget ? remoteSessionCacheKey(activeTarget.runnerId, activeTarget.hubSessionId) : null);
     setHistoryOwner(activeTarget);
     if (pendingHistoryRetryRef.current.key) timersRef.current.cancel(`pending-hist:${pendingHistoryRetryRef.current.key}`);
     pendingHistoryRetryRef.current = { key: '', count: 0 };
