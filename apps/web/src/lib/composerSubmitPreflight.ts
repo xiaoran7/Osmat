@@ -70,6 +70,7 @@ export interface RemoteLaunchPayloadCheckResult {
 }
 
 export interface RemoteEnvelopeBudgetTracker {
+  canFitBase64Bytes(name: string, mediaType: string, rawBytes: number): boolean;
   tryAppend(attachment: RemoteAttachmentWireItem): boolean;
 }
 
@@ -203,15 +204,19 @@ function buildRemoteEnvelopeCommand(
   };
 }
 
+function base64AttachmentWireItemUtf8Bytes(name: string, mediaType: string, dataLength: number): number {
+  const shell = JSON.stringify({
+    name,
+    media_type: mediaType,
+    encoding: 'base64',
+    data: '',
+  });
+  return utf8ByteLength(shell) + dataLength;
+}
+
 function attachmentWireItemUtf8Bytes(att: RemoteAttachmentWireItem): number {
   if (att.encoding === 'base64') {
-    const shell = JSON.stringify({
-      name: att.name,
-      media_type: att.media_type,
-      encoding: att.encoding,
-      data: '',
-    });
-    return utf8ByteLength(shell) + att.data.length;
+    return base64AttachmentWireItemUtf8Bytes(att.name, att.media_type, att.data.length);
   }
   return utf8ByteLength(JSON.stringify(att));
 }
@@ -268,6 +273,11 @@ export function createRemoteEnvelopeBudgetTracker(
     }
   }
   return {
+    canFitBase64Bytes(name: string, mediaType: string, rawBytes: number): boolean {
+      const base64Length = 4 * Math.ceil(Math.max(0, rawBytes) / 3);
+      const nextBytes = totalBytes + base64AttachmentWireItemUtf8Bytes(name, mediaType, base64Length) + (count > 0 ? 1 : 0);
+      return nextBytes <= maxBytes;
+    },
     tryAppend(attachment: RemoteAttachmentWireItem): boolean {
       const nextBytes = totalBytes + attachmentWireItemUtf8Bytes(attachment) + (count > 0 ? 1 : 0);
       if (nextBytes > maxBytes) return false;
