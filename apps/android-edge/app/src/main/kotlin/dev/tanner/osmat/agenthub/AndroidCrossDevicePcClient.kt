@@ -117,7 +117,9 @@ internal class AndroidCrossDevicePcClient(
                 if (returnedCursor == null || returnedCursor !in 0L..9_007_199_254_740_991L) {
                     return false to """{"ok":false,"code":"GATEWAY_INVALID_CURSOR","message":"Gateway returned an invalid session cursor."}"""
                 }
-                if (returnedCursor < after) {
+                val resetPrim = receipt["reset"] as? JsonPrimitive
+                val isReset = resetPrim != null && !resetPrim.isString && resetPrim.content == "true"
+                if (returnedCursor < after && !isReset) {
                     return false to """{"ok":false,"code":"CURSOR_REGRESSION","message":"Gateway returned regressive session cursor $returnedCursor < $after."}"""
                 }
                 if (commandId.isNotEmpty()) {

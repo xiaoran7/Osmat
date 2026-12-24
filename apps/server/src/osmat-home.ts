@@ -6,7 +6,8 @@
  * Author: Tanner
  */
 import { execFile } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync } from 'node:fs';
+import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { createConnection } from 'node:net';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
@@ -279,24 +280,61 @@ export async function liveCodexEndpoint(legacyDir: string): Promise<string | nul
   });
 }
 
-export function migrateLegacyRunnerConfig(
-  osmatHomeDir: string,
+export function readValidRunnerJson(
+  filePath: string,
+  requireDeviceId = false,
+): { raw: string; data: Record<string, unknown> } | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    const raw = readFileSync(filePath, 'utf8');
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const data = parsed as Record<string, unknown>;
+    if (requireDeviceId && (typeof data.device_id !== 'string' || !data.device_id.trim())) {
+      return null;
+    }
+    return { raw, data };
+  } catch {
+    return null;
+  }
+}
+
+export function migrateLegacyRunnerConfigToDir(
+  runnerDir: string,
   legacyAgentHubDir = join(homedir(), '.agenthub'),
 ): LegacyRunnerMigrationResult {
-  const targetDir = join(resolve(osmatHomeDir), 'runner');
+  const targetDir = resolve(runnerDir);
+  const legacyDir = resolve(legacyAgentHubDir);
   mkdirSync(targetDir, { recursive: true });
   const migratedFiles: string[] = [];
   const skippedFiles: string[] = [];
   for (const name of ['identity.json', 'device.json', 'binding.json']) {
-    const src = join(resolve(legacyAgentHubDir), name);
+    const src = join(legacyDir, name);
     const dst = join(targetDir, name);
     if (!existsSync(src)) continue;
-    if (existsSync(dst) && !isFileStrictlyNewer(src, dst)) {
+    if (src === dst) {
+      skippedFiles.push(name);
+      continue;
+    }
+    const isIdentity = name === 'identity.json';
+    const validSrc = readValidRunnerJson(src, isIdentity);
+    if (!validSrc) {
+      skippedFiles.push(name);
+      continue;
+    }
+    const validDst = readValidRunnerJson(dst, isIdentity);
+    if (isIdentity && validDst) {
+      skippedFiles.push(name);
+      continue;
+    }
+    if (!isIdentity && validDst && !isFileStrictlyNewer(src, dst)) {
       skippedFiles.push(name);
       continue;
     }
     try {
-      copyFileSync(src, dst);
+      writeAtomicUtf8Sync(dst, validSrc.raw, false);
       try {
         const srcStat = statSync(src);
         const dstStat = statSync(dst);
@@ -314,19 +352,26 @@ export function migrateLegacyRunnerConfig(
   return { ok: true, targetDir, migratedFiles, skippedFiles };
 }
 
+export function migrateLegacyRunnerConfig(
+  osmatHomeDir: string,
+  legacyAgentHubDir = join(homedir(), '.agenthub'),
+): LegacyRunnerMigrationResult {
+  return migrateLegacyRunnerConfigToDir(join(resolve(osmatHomeDir), 'runner'), legacyAgentHubDir);
+}
+
 /**
- * Persists strictly non-secret gateway endpoint alignment into `~/.Osmat/runner/gateway-sync.json`
+ * Persists strictly non-secret gateway endpoint alignment into `<runnerDir>/gateway-sync.json`
  * after Osmat signs in so `osmat-runner` stays aware of the active cloud relay without double login.
  */
-export function syncRunnerGatewayHint(osmatHomeDir: string, gatewayUrl: string, authFingerprint?: string): void {
+export function syncRunnerGatewayHintToDir(runnerDir: string, gatewayUrl: string, authFingerprint?: string): void {
   const cleanUrl = gatewayUrl.trim().replace(/\/+$/, '');
   if (!cleanUrl) return;
   const cleanFp = authFingerprint?.trim() ?? '';
   try {
-    const runnerDir = join(resolve(osmatHomeDir), 'runner');
-    mkdirSync(runnerDir, { recursive: true });
+    const targetDir = resolve(runnerDir);
+    mkdirSync(targetDir, { recursive: true });
     writeAtomicUtf8Sync(
-      join(runnerDir, 'gateway-sync.json'),
+      join(targetDir, 'gateway-sync.json'),
       `${JSON.stringify({ gatewayUrl: cleanUrl, ...(cleanFp ? { authFingerprint: cleanFp } : {}), source: 'osmat-login', syncedAt: new Date().toISOString() }, null, 2)}\n`,
       false,
     );
@@ -335,13 +380,21 @@ export function syncRunnerGatewayHint(osmatHomeDir: string, gatewayUrl: string, 
   }
 }
 
-export function readRunnerGatewayHint(osmatHomeDir: string): { gatewayUrl?: string; authFingerprint?: string } | null {
-  const raw = readJsonFileSafe<Record<string, unknown>>(join(resolve(osmatHomeDir), 'runner', 'gateway-sync.json'));
+export function syncRunnerGatewayHint(osmatHomeDir: string, gatewayUrl: string, authFingerprint?: string): void {
+  syncRunnerGatewayHintToDir(join(resolve(osmatHomeDir), 'runner'), gatewayUrl, authFingerprint);
+}
+
+export function readRunnerGatewayHintFromDir(runnerDir: string): { gatewayUrl?: string; authFingerprint?: string } | null {
+  const raw = readJsonFileSafe<Record<string, unknown>>(join(resolve(runnerDir), 'gateway-sync.json'));
   if (!raw || typeof raw !== 'object') return null;
   return {
     gatewayUrl: typeof raw.gatewayUrl === 'string' ? raw.gatewayUrl.trim() : undefined,
     authFingerprint: typeof raw.authFingerprint === 'string' ? raw.authFingerprint.trim() : undefined,
   };
+}
+
+export function readRunnerGatewayHint(osmatHomeDir: string): { gatewayUrl?: string; authFingerprint?: string } | null {
+  return readRunnerGatewayHintFromDir(join(resolve(osmatHomeDir), 'runner'));
 }
 
 export function openOsmatHomeInExplorer(rootDir: string): Promise<{ ok: boolean; error?: string }> {
@@ -432,11 +485,22 @@ function parseSkillMarkdownFile(
   };
 }
 
+function isRelativeSubpath(skillsRootReal: string, targetReal: string): boolean {
+  const rel = relative(skillsRootReal, targetReal);
+  return rel === '' || (rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\') && !isAbsolute(rel));
+}
+
 function isWithinSkillsRoot(skillsRootReal: string, targetPath: string): boolean {
   try {
-    const targetReal = realpathSync(targetPath);
-    const rel = relative(skillsRootReal, targetReal);
-    return rel === '' || (rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\') && !isAbsolute(rel));
+    return isRelativeSubpath(skillsRootReal, realpathSync(targetPath));
+  } catch {
+    return false;
+  }
+}
+
+async function isWithinSkillsRootAsync(skillsRootReal: string, targetPath: string): Promise<boolean> {
+  try {
+    return isRelativeSubpath(skillsRootReal, await realpath(targetPath));
   } catch {
     return false;
   }
@@ -492,6 +556,52 @@ export function computeDiskSkillsSignature(skillsDir: string): string {
   return parts.length > 0 ? parts.join('\n') : 'empty';
 }
 
+async function collectDiskSkillCandidatesAsync(
+  skillsDir: string,
+): Promise<{ rootReal: string; candidates: DiskSkillCandidate[] } | null> {
+  if (!skillsDir) return null;
+  let rootReal: string;
+  try {
+    rootReal = await realpath(skillsDir);
+  } catch {
+    return null;
+  }
+  const candidates: DiskSkillCandidate[] = [];
+  try {
+    const entries = (await readdir(skillsDir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      if (ent.name.startsWith('.') || ent.isSymbolicLink()) continue;
+      if (ent.isFile() && ent.name.toLowerCase().endsWith('.md') && ent.name.toLowerCase() !== 'readme.md') {
+        const filePath = join(skillsDir, ent.name);
+        if (await isWithinSkillsRootAsync(rootReal, filePath)) {
+          candidates.push({ filePath, fallbackId: basename(ent.name, '.md'), isNested: false });
+        }
+      } else if (ent.isDirectory()) {
+        const nested = join(skillsDir, ent.name, 'SKILL.md');
+        if (await isWithinSkillsRootAsync(rootReal, nested)) {
+          candidates.push({ filePath: nested, fallbackId: ent.name, isNested: true });
+        }
+      }
+    }
+  } catch { /* ignore */ }
+  return { rootReal, candidates };
+}
+
+/** Async stat-only signature for detecting disk skill additions, edits, and deletions without blocking the event loop. */
+export async function computeDiskSkillsSignatureAsync(skillsDir: string): Promise<string> {
+  const collected = await collectDiskSkillCandidatesAsync(skillsDir);
+  if (!collected || collected.candidates.length === 0) return 'empty';
+  const parts: string[] = [];
+  for (const cand of collected.candidates) {
+    try {
+      const st = await stat(cand.filePath);
+      if (!st.isFile() || st.size === 0 || st.size > 256 * 1024) continue;
+      parts.push(`${cand.filePath}|${st.size}|${st.mtimeMs}`);
+    } catch { /* ignore */ }
+  }
+  return parts.length > 0 ? parts.join('\n') : 'empty';
+}
+
 function resolveExistingSkillFilePath(skillsDir: string, skillId: string): string | null {
   if (!skillsDir || !existsSync(skillsDir)) return null;
   let rootReal: string;
@@ -533,6 +643,30 @@ export function loadDiskSkillsFromOsmatHome(
       const st = statSync(cand.filePath);
       if (!st.isFile() || st.size === 0 || st.size > 256 * 1024) continue;
       const parsed = parseSkillMarkdownFile(readFileSync(cand.filePath, 'utf8'), cand.fallbackId, st.mtime.toISOString(), source);
+      if (parsed && !seen.has(parsed.id)) {
+        seen.add(parsed.id);
+        out.push(parsed);
+      }
+    } catch { /* ignore unreadable skill file */ }
+  }
+  return out;
+}
+
+/** Async loader for custom Markdown playbooks from `<skillsDir>/<name>.md` and `<skillsDir>/<name>/SKILL.md`. */
+export async function loadDiskSkillsFromOsmatHomeAsync(
+  skillsDir: string,
+  source: 'global' | 'project' = 'global',
+): Promise<SkillDocument[]> {
+  const collected = await collectDiskSkillCandidatesAsync(skillsDir);
+  if (!collected) return [];
+  const out: SkillDocument[] = [];
+  const seen = new Set<string>();
+  for (const cand of collected.candidates) {
+    try {
+      const st = await stat(cand.filePath);
+      if (!st.isFile() || st.size === 0 || st.size > 256 * 1024) continue;
+      const raw = await readFile(cand.filePath, 'utf8');
+      const parsed = parseSkillMarkdownFile(raw, cand.fallbackId, st.mtime.toISOString(), source);
       if (parsed && !seen.has(parsed.id)) {
         seen.add(parsed.id);
         out.push(parsed);

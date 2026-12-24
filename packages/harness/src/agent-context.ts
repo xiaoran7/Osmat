@@ -11,6 +11,13 @@ import {
   messagesFromProjection,
 } from './agent-loop-helpers.js';
 import { estimateEntryTokens, projectBranchEntries, sessionBranch } from './pi-sovereign.js';
+import {
+  compactSingleLine,
+  extractAgedCheckpointSignals,
+  normalizeCompactionDoneItems,
+  selectBoundedDoneItems,
+  selectBoundedKeyDecisions,
+} from './checkpoint-extractor.js';
 
 export interface CheckpointRequest {
   trigger: CompactionPayload['trigger'];
@@ -19,6 +26,7 @@ export interface CheckpointRequest {
   keepRecentTurns: number;
   foldOnly?: boolean;
   nextSteps?: string[];
+  keyDecisions?: string[];
 }
 
 export function recallSession(entries: SessionTreeEntry[], leaf: string | null, query: string) {
@@ -82,6 +90,7 @@ export function contextMeter(system: string[], tools: WireToolSchema[], messages
 }
 
 const UNRESOLVED_COMMAND_STATUSES = new Set(['queued', 'indeterminate', 'pending']);
+const MAX_RETAINED_PC_SESSIONS = 8;
 
 function isUnresolvedCommandStatus(status?: string): boolean {
   return !status || UNRESOLVED_COMMAND_STATUSES.has(status.toLowerCase());
@@ -97,7 +106,30 @@ interface PcSessionState {
   code?: string;
 }
 
-// Rebuild chronologically per (runnerId, hubSessionId) with monotonic max(cursor) and unresolved commandId retention.
+function isPriorityPcSession(session: PcSessionState): boolean {
+  return (Boolean(session.commandId) && isUnresolvedCommandStatus(session.status)) ||
+    session.state?.toLowerCase() === 'running';
+}
+
+function selectRetainedPcSessions(all: PcSessionState[], cap = MAX_RETAINED_PC_SESSIONS): PcSessionState[] {
+  if (all.length <= cap) return all;
+  const kept = new Set<number>();
+  const priority: number[] = [];
+  const other: number[] = [];
+  all.forEach((session, idx) => {
+    if (isPriorityPcSession(session)) priority.push(idx);
+    else other.push(idx);
+  });
+  if (priority.length >= cap) {
+    for (const idx of priority.slice(-cap)) kept.add(idx);
+  } else {
+    for (const idx of priority) kept.add(idx);
+    for (const idx of other.slice(-(cap - priority.length))) kept.add(idx);
+  }
+  return all.filter((_, idx) => kept.has(idx));
+}
+
+// Rebuild chronologically per (runnerId, hubSessionId) with reset-aware cursor tracking and unresolved commandId retention.
 function pcSessionNotes(branch: SessionTreeEntry[]) {
   const sessions = new Map<string, PcSessionState>();
   for (const entry of branch) {
@@ -113,7 +145,8 @@ function pcSessionNotes(branch: SessionTreeEntry[]) {
     ) continue;
     const key = JSON.stringify([runnerId, hubSessionId]);
     const prev = sessions.get(key);
-    const cursor = prev ? Math.max(prev.cursor, data.cursor) : data.cursor;
+    const isReset = data.reset === true;
+    const cursor = prev && !isReset ? Math.max(prev.cursor, data.cursor) : data.cursor;
     const isLocal = data.local === true;
     const incomingCommandId = typeof data.commandId === 'string' && data.commandId.trim() ? data.commandId.trim() : undefined;
     const incomingStatus = typeof data.status === 'string' && data.status.trim() ? data.status.trim() : undefined;
@@ -157,7 +190,7 @@ function pcSessionNotes(branch: SessionTreeEntry[]) {
       code,
     });
   }
-  return Array.from(sessions.values()).slice(-3).reverse().map(({ runnerId, hubSessionId, cursor, commandId, status, state, code }) =>
+  return selectRetainedPcSessions(Array.from(sessions.values())).reverse().map(({ runnerId, hubSessionId, cursor, commandId, status, state, code }) =>
     `pc_control read_session: ${JSON.stringify({ runnerId, hubSessionId, commandId, after: cursor, status, state, code })}`,
   );
 }
@@ -191,17 +224,45 @@ export function prepareCheckpoint(params: {
   const first = branch.find(isCountedUserTurnEntry) ?? branch.find(entry => entry.kind === 'user' && !isManualCompactMetaEntry(entry));
   const primaryGoal = first?.content?.trim() || previous?.compaction?.goal?.trim() || request.goal.trim() || 'Continue the current task';
   const effectiveGoal = request.trigger === 'model-self-checkpoint' && request.goal.trim() ? request.goal.trim() : primaryGoal;
-  const focusSummary = request.trigger === 'manual' && request.summary.trim() ? `Focus: ${request.summary.trim()}` : request.summary.trim();
-  const notes = old
-    .filter(entry => entry.id !== first?.id && !isManualCompactMetaEntry(entry) && (entry.kind === 'user' || entry.kind === 'assistant') && entry.content)
-    .slice(-6).map(entry => `${entry.kind}: ${entry.content!.slice(0, 180)}`);
-  const prior = previous?.compaction?.done.join('\n') ?? previous?.content;
-  const details = [...new Set([prior?.slice(-1200), ...notes, focusSummary, ...request.nextSteps ?? []].filter(Boolean))];
+  const trimmedSummary = request.summary.trim();
+  const focusNote = request.trigger === 'manual' && trimmedSummary ? `Focus: ${compactSingleLine(trimmedSummary, 220)}` : '';
+  const selfCheckpointNote = request.trigger === 'model-self-checkpoint' && trimmedSummary
+    ? `checkpoint: ${compactSingleLine(trimmedSummary, 240)}`
+    : '';
+  const aged = extractAgedCheckpointSignals({ oldEntries: old, branch, firstUserId: first?.id });
+  const priorDone = normalizeCompactionDoneItems(previous?.compaction?.done, previous?.compaction ? undefined : previous?.content);
+  const done = selectBoundedDoneItems({
+    priorDone,
+    pinnedNew: [...aged.pinnedDone, ...(selfCheckpointNote ? [selfCheckpointNote] : [])],
+    genericNew: aged.genericNotes,
+  });
+  const keyDecisions = selectBoundedKeyDecisions({
+    priorDecisions: previous?.compaction?.keyDecisions,
+    newDecisions: [
+      ...aged.keyDecisions,
+      ...(focusNote ? [focusNote] : []),
+      ...(request.keyDecisions ?? []).map((item) => compactSingleLine(item, 220)).filter(Boolean),
+    ],
+  });
+  const inProgress = [
+    ...new Set(params.todos.filter((t) => t.status === 'in_progress').map((t) => t.title.trim()).filter(Boolean)),
+  ];
+  const nextSteps = [...new Set((request.nextSteps ?? []).map((s) => s.trim()).filter(Boolean))];
+  const mergedModifiedFiles = [
+    ...new Set([...(previous?.compaction?.modifiedFiles ?? []), ...params.modifiedFiles, ...aged.modifiedFiles]),
+  ];
   const resume = pcSessionNotes(branch);
-  if (first?.content && first.id !== firstKeptEntryId) resume.unshift(`Initial request: ${first.content.slice(0, 220)}`);
+  if (first?.content && first.id !== firstKeptEntryId) resume.unshift(`Initial request: ${compactSingleLine(first.content, 220)}`);
   const summary = buildStructuredCompactionSummary({
-    goal: effectiveGoal, customSummary: [...resume, ...details].join('\n'),
-    readFiles: params.readFiles, modifiedFiles: params.modifiedFiles, todos: params.todos,
+    goal: effectiveGoal,
+    keyDecisions,
+    done,
+    inProgress,
+    nextSteps,
+    resumeState: resume,
+    readFiles: params.readFiles,
+    modifiedFiles: mergedModifiedFiles,
+    todos: params.todos,
   });
 
   // Never split an assistant batch, including Gemini thought signatures and Anthropic signed blocks.
@@ -232,8 +293,8 @@ export function prepareCheckpoint(params: {
   const tokensAfter = estimateTranscriptTokens(system, projected, protocol);
   const compaction: CompactionPayload = {
     trigger: request.trigger, goal: effectiveGoal, constraints: params.constraints,
-    done: [details.join('\n')], inProgress: [], keyDecisions: [], nextSteps: request.nextSteps ?? [],
-    readFiles: [...params.readFiles], modifiedFiles: params.modifiedFiles,
+    done, inProgress, keyDecisions, nextSteps,
+    readFiles: [...params.readFiles], modifiedFiles: mergedModifiedFiles,
     tokensBefore, tokensAfter, firstKeptEntryId,
   };
   return { projected, edits, summary, compaction };
@@ -251,10 +312,13 @@ export function evaluateContextCheckpointCall(params: {
   meter: () => unknown;
 }): { content: string; queuedCheckpoint?: CheckpointRequest } {
   const { input, entries, leaf, prompt, keepRecentTurns, hasPending, meter } = params;
-  const { action, query, summary, goal, nextSteps } = input;
+  const { action, query, summary, goal, nextSteps, keyDecisions } = input;
   if (action === 'inspect') return { content: JSON.stringify(meter()) };
   if (action === 'recall') return { content: JSON.stringify(recallSession(entries, leaf, String(query))) };
   if (hasPending) return { content: JSON.stringify({ queued: false, reason: 'checkpoint_already_queued' }) };
+  const parsedKeyDecisions = Array.isArray(keyDecisions)
+    ? keyDecisions.map((item) => String(item).trim()).filter(Boolean)
+    : undefined;
   return {
     content: JSON.stringify({ queued: true }),
     queuedCheckpoint: {
@@ -264,6 +328,7 @@ export function evaluateContextCheckpointCall(params: {
       foldOnly: action === 'fold_outputs',
       keepRecentTurns: Number(input.keepRecentTurns ?? (action === 'fold_outputs' ? 1 : keepRecentTurns)),
       nextSteps: Array.isArray(nextSteps) ? nextSteps.map(String) : [],
+      ...(parsedKeyDecisions && parsedKeyDecisions.length > 0 ? { keyDecisions: parsedKeyDecisions } : {}),
     },
   };
 }

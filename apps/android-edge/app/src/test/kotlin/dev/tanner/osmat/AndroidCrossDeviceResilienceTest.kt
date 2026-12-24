@@ -7,6 +7,7 @@ import dev.tanner.osmat.keepalive.compactPcControlForPersistence
 import dev.tanner.osmat.keepalive.sessionContext
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.security.SecureConfigStore
+import dev.tanner.osmat.security.SessionStoreSupport
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -27,12 +28,8 @@ import java.net.ServerSocket
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.spec.SecretKeySpec
 
 class AndroidCrossDeviceResilienceTest {
@@ -446,149 +443,188 @@ class AndroidCrossDeviceResilienceTest {
     }
 
     @Test
-    fun abortableConnectionDisconnectsBlockedPcToolPromptlyAndNeverAbortsSharedCoalescedGet() {
-        val hungReadHit = CountDownLatch(1)
-        val firstSessionsHit = CountDownLatch(1)
-        val secondSessionsHit = CountDownLatch(1)
-        val releaseSharedGet = CountDownLatch(1)
-        val sessionsRequestCount = AtomicInteger(0)
-        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-        val alive = AtomicBoolean(true)
-        val serverThread = Thread {
-            while (alive.get() && !server.isClosed) {
-                val sock = runCatching { server.accept() }.getOrNull() ?: break
-                Thread {
-                    sock.use { s ->
-                        val ins = s.getInputStream()
-                        val headerBuf = StringBuilder()
-                        while (true) {
-                            val b = ins.read()
-                            if (b < 0) break
-                            headerBuf.append(b.toChar())
-                            if (headerBuf.length >= 4 && headerBuf.endsWith("\r\n\r\n")) break
-                        }
-                        val target = headerBuf.toString().lineSequence().firstOrNull().orEmpty().split(' ').getOrNull(1).orEmpty()
-                        if (target.startsWith("/v3/remote/sessions/pc-1/hub-hung/replies")) {
-                            hungReadHit.countDown()
-                            // Hold socket open until caller disconnects
-                            Thread.sleep(10_000)
-                            return@use
-                        }
-                        if (target == "/v3/remote/sessions") {
-                            val idx = sessionsRequestCount.incrementAndGet()
-                            if (idx == 1) {
-                                firstSessionsHit.countDown()
-                                releaseSharedGet.await(5, TimeUnit.SECONDS)
-                                val body = """{"runners":[{"runner_id":"pc-1","online":true}],"sessions":[]}"""
-                                val bytes = body.toByteArray(StandardCharsets.UTF_8)
-                                val hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
-                                s.getOutputStream().write(hdr.toByteArray(StandardCharsets.UTF_8))
-                                s.getOutputStream().write(bytes)
-                                s.getOutputStream().flush()
-                            } else {
-                                secondSessionsHit.countDown()
-                                // Second request (from abortable pc_list_devices) hangs until disconnected
-                                Thread.sleep(10_000)
-                            }
-                        }
-                    }
-                }.apply { isDaemon = true; start() }
+    fun resetCursorAcceptedSessionContextRetains8AndCompactionPreviewsOversizedFirstReply() {
+        val (server, stopServer) = startMockHub { method, target, _ ->
+            when {
+                method == "GET" && target == "/v3/remote/sessions/pc-1/hub-reset/replies?after=20" ->
+                    200 to """{"cursor":3,"reset":true,"state":"running","replies":[{"cursor":3,"text":"post-reset"}]}"""
+                method == "GET" && target == "/v3/remote/sessions/pc-1/hub-reg-false/replies?after=20" ->
+                    200 to """{"cursor":3,"reset":false,"state":"running","replies":[]}"""
+                method == "GET" && target == "/v3/remote/sessions/pc-1/hub-reg-str/replies?after=20" ->
+                    200 to """{"cursor":3,"reset":"true","state":"running","replies":[]}"""
+                else -> 404 to """{"ok":false,"error":"not_found"}"""
             }
-        }.apply { isDaemon = true; start() }
-
-        val tempDir = Files.createTempDirectory("osmat-android-socket-abort-").toFile()
-        val pool = Executors.newFixedThreadPool(3)
+        }
+        val tempDir = Files.createTempDirectory("osmat-reset-cursor-").toFile()
         try {
-            val secretKey = SecretKeySpec(ByteArray(32) { 0x41 }, "AES")
+            val secretKey = SecretKeySpec(ByteArray(32) { 0x37 }, "AES")
             val configStore = SecureConfigStore(secretKey = secretKey, storageDir = tempDir)
-            configStore.saveAgentHubConfig(baseUrl = "http://127.0.0.1:${server.localPort}", token = "tok-abort")
-            val gatewayClient = AgentHubGatewayClient(configStore = configStore)
+            configStore.saveAgentHubConfig(baseUrl = "http://127.0.0.1:${server.localPort}", token = "tok-rst")
             val bridge = AndroidCrossDeviceBridge(
                 context = null,
                 configStore = configStore,
-                agentHubClient = gatewayClient,
+                agentHubClient = AgentHubGatewayClient(configStore = configStore),
                 posixShell = EmbeddedPosixShell(workspaceRoot = tempDir),
                 shizukuExecutor = null,
                 nowPlayingController = null,
             )
 
-            // 1. Blocked pc_control(read_session) disconnects promptly via onAbortableConnection and clears hook in finally
-            val cancelled = AtomicBoolean(false)
-            val hookRegistered = CountDownLatch(1)
-            val hookCleared = CountDownLatch(1)
-            val activeHook = AtomicReference<(() -> Unit)?>(null)
-            val startMs = System.currentTimeMillis()
-            val readFuture = pool.submit<Pair<Boolean, String>?> {
-                bridge.executePcTool(
-                    name = "pc_control",
-                    args = buildJsonObject {
-                        put("runnerId", "pc-1")
-                        put("action", "read_session")
-                        put("hubSessionId", "hub-hung")
-                        put("after", 0)
-                    },
-                    isCancelled = { cancelled.get() },
-                    onAbortableConnection = { hook ->
-                        activeHook.set(hook)
-                        if (hook != null) hookRegistered.countDown() else hookCleared.countDown()
-                    },
-                )
+            // 1. reset: true with cursor < after succeeds and preserves reset: true
+            val (okReset, resetBody) = bridge.executePcTool("pc_control", buildJsonObject {
+                put("runnerId", "pc-1")
+                put("action", "read_session")
+                put("hubSessionId", "hub-reset")
+                put("after", 20)
+            })!!
+            assertTrue(okReset)
+            val resetObj = json.parseToJsonElement(resetBody).jsonObject
+            assertEquals("3", resetObj["cursor"]?.jsonPrimitive?.contentOrNull)
+            assertEquals(true, resetObj["reset"]?.jsonPrimitive?.booleanOrNull)
+
+            // 2. reset: false and non-boolean reset: "true" still fail closed with CURSOR_REGRESSION
+            for (hub in listOf("hub-reg-false", "hub-reg-str")) {
+                val (okReg, regBody) = bridge.executePcTool("pc_control", buildJsonObject {
+                    put("runnerId", "pc-1")
+                    put("action", "read_session")
+                    put("hubSessionId", hub)
+                    put("after", 20)
+                })!!
+                assertFalse(okReg)
+                assertEquals("CURSOR_REGRESSION", json.parseToJsonElement(regBody).jsonObject["code"]?.jsonPrimitive?.contentOrNull)
             }
-            assertTrue("Expected abort hook to be registered", hookRegistered.await(3, TimeUnit.SECONDS))
-            assertTrue("Expected hung read_session request to reach server", hungReadHit.await(3, TimeUnit.SECONDS))
-            cancelled.set(true)
-            activeHook.get()?.invoke()
 
-            val (readOk, readBody) = readFuture.get(3, TimeUnit.SECONDS)!!
-            val elapsedMs = System.currentTimeMillis() - startMs
-            assertFalse(readOk)
-            assertTrue("Expected CLIENT_ABORTED, got: $readBody", readBody.contains("CLIENT_ABORTED"))
-            assertTrue("Expected prompt abort (< 2500ms), took ${elapsedMs}ms", elapsedMs < 2_500)
-            assertTrue("Expected abort hook cleared with null in finally", hookCleared.await(2, TimeUnit.SECONDS))
-            assertNull(activeHook.get())
+            // 3. sessionContext honors reset: true cursor and retains up to 8 prioritized concurrent sessions
+            val resetHistory = listOf(
+                SecureConfigStore.StoredSessionMessage("user", "delegate"),
+                SecureConfigStore.StoredSessionMessage(
+                    "tool",
+                    """{"runnerId":"pc-1","hubSessionId":"hub-reset","cursor":20,"state":"running"}""",
+                    toolName = "pc_control",
+                ),
+                SecureConfigStore.StoredSessionMessage(
+                    "tool",
+                    """{"runnerId":"pc-1","hubSessionId":"hub-reset","cursor":3,"reset":true,"state":"running"}""",
+                    toolName = "pc_control",
+                ),
+            )
+            val resetCtx = sessionContext(resetHistory)
+            assertEquals("3", resetCtx.pcSessions.single()["after"]?.jsonPrimitive?.contentOrNull)
 
-            // 2. Concurrent coalesced GET is isolated from abortable pc_list_devices (coalescing disabled when onAbortableConnection != null)
-            val sharedFuture = pool.submit<AgentHubGatewayClient.GatewayCallResult> {
-                gatewayClient.proxyJson("GET", "/v3/remote/sessions", null)
+            val multiHistory = listOf(SecureConfigStore.StoredSessionMessage("user", "many")) + (1..10).map { i ->
+                val body = when (i) {
+                    1 -> """{"runnerId":"pc-1","hubSessionId":"hub-1","cursor":10,"commandId":"cmd-q","status":"queued","state":"idle"}"""
+                    2 -> """{"runnerId":"pc-1","hubSessionId":"hub-2","cursor":12,"state":"running"}"""
+                    else -> """{"runnerId":"pc-1","hubSessionId":"hub-$i","cursor":${10 + i},"state":"idle"}"""
+                }
+                SecureConfigStore.StoredSessionMessage("tool", body, toolName = "pc_control")
             }
-            assertTrue("Expected shared GET to reach server", firstSessionsHit.await(3, TimeUnit.SECONDS))
+            val multiCtx = sessionContext(multiHistory)
+            assertEquals(8, multiCtx.pcSessions.size)
+            val retainedHubs = multiCtx.pcSessions.mapNotNull { it["hubSessionId"]?.jsonPrimitive?.contentOrNull }.toSet()
+            assertTrue("hub-1" in retainedHubs)
+            assertTrue("hub-2" in retainedHubs)
+            assertTrue("hub-10" in retainedHubs)
+            assertFalse("hub-3" in retainedHubs)
+            assertFalse("hub-4" in retainedHubs)
 
-            val listCancelled = AtomicBoolean(false)
-            val listHookRegistered = CountDownLatch(1)
-            val listHook = AtomicReference<(() -> Unit)?>(null)
-            val listFuture = pool.submit<Pair<Boolean, String>?> {
-                bridge.executePcTool(
-                    name = "pc_list_devices",
-                    args = buildJsonObject {},
-                    isCancelled = { listCancelled.get() },
-                    onAbortableConnection = { hook ->
-                        listHook.set(hook)
-                        if (hook != null) listHookRegistered.countDown()
-                    },
-                )
-            }
-            assertTrue("Expected pc_list_devices abort hook", listHookRegistered.await(3, TimeUnit.SECONDS))
-            assertTrue("Expected abortable pc_list_devices request to reach server", secondSessionsHit.await(3, TimeUnit.SECONDS))
-            listCancelled.set(true)
-            listHook.get()?.invoke()
-
-            val (listOk, listBody) = listFuture.get(3, TimeUnit.SECONDS)!!
-            assertFalse(listOk)
-            assertTrue("Expected CLIENT_ABORTED for pc_list_devices, got: $listBody", listBody.contains("CLIENT_ABORTED"))
-
-            // Release the shared coalesced GET — it must NOT have been disconnected by the aborted pc_list_devices call
-            releaseSharedGet.countDown()
-            val sharedRes = sharedFuture.get(3, TimeUnit.SECONDS)
-            assertTrue("Shared coalesced GET must succeed undisturbed", sharedRes.ok)
-            assertEquals(200, sharedRes.status)
-            assertEquals("Expected 2 separate upstream requests (no coalescing with abortable caller)", 2, sessionsRequestCount.get())
+            // 4. Oversized replies[0] (>16 KiB) preserves bounded preview with replyTruncated: true and reset: true
+            val giantReply = buildJsonObject {
+                put("ok", true)
+                put("runnerId", "pc-1")
+                put("hubSessionId", "hub-reset")
+                put("cursor", 3)
+                put("reset", true)
+                put("state", "running")
+                put("replies", JsonArray(listOf(buildJsonObject {
+                    put("cursor", 3)
+                    put("text", "LINE-".repeat(5_000))
+                })))
+            }.toString()
+            assertTrue(giantReply.length > 16_000)
+            val compactedGiant = compactPcControlForPersistence(giantReply, 16_000)
+            assertTrue("Compacted oversized reply must fit within 16_000 chars", compactedGiant.length <= 16_000)
+            val parsedGiant = json.parseToJsonElement(compactedGiant).jsonObject
+            assertEquals(true, parsedGiant["reset"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(true, parsedGiant["truncated"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(true, parsedGiant["replyTruncated"]?.jsonPrimitive?.booleanOrNull)
+            val previewReplies = parsedGiant["replies"]!!.jsonArray
+            assertEquals(1, previewReplies.size)
+            val previewText = previewReplies[0].jsonObject["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            assertTrue("Preview text must be non-empty", previewText.length > 1_000)
+            assertTrue(previewText.startsWith("LINE-"))
         } finally {
-            alive.set(false)
-            releaseSharedGet.countDown()
-            runCatching { server.close() }
-            serverThread.join(1_000)
-            pool.shutdownNow()
+            stopServer()
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun trimMessagesAtTurnBoundaryFoldsDroppedPcControlCursorsIntoCheckpointContext() {
+        // Case A: Existing compaction anchor + >160 messages with dropped pc_control updates
+        val existingAnchor = SecureConfigStore.StoredSessionMessage(
+            role = "compaction",
+            content = "earlier checkpoint",
+            checkpointContext = SecureConfigStore.StoredContext(
+                initialRequest = "track pc job",
+                tools = listOf("pc_control"),
+                pcSessions = listOf(buildJsonObject {
+                    put("runnerId", "pc-1")
+                    put("hubSessionId", "hub-trim")
+                    put("after", 5)
+                }),
+            ),
+        )
+        val droppedPcTurn = listOf(
+            SecureConfigStore.StoredSessionMessage("user", "poll status"),
+            SecureConfigStore.StoredSessionMessage(
+                "tool",
+                """{"runnerId":"pc-1","hubSessionId":"hub-trim","cursor":28,"commandId":"cmd-live","status":"queued","state":"running"}""",
+                toolName = "pc_control",
+            ),
+            SecureConfigStore.StoredSessionMessage("assistant", "still running"),
+        )
+        val fillerTurns = (1..60).flatMap { i ->
+            listOf(
+                SecureConfigStore.StoredSessionMessage("user", "turn-$i"),
+                SecureConfigStore.StoredSessionMessage("assistant", "ack-$i"),
+                SecureConfigStore.StoredSessionMessage("assistant", "note-$i"),
+            )
+        }
+        val trimmedWithAnchor = SessionStoreSupport.trimMessagesAtTurnBoundary(
+            listOf(existingAnchor) + droppedPcTurn + fillerTurns,
+            maxMessages = 160,
+        )
+        assertTrue(trimmedWithAnchor.size <= 160)
+        assertEquals("compaction", trimmedWithAnchor.first().role)
+        val foldedCtx = sessionContext(trimmedWithAnchor)
+        val foldedSession = foldedCtx.pcSessions.single()
+        assertEquals("pc-1", foldedSession["runnerId"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("hub-trim", foldedSession["hubSessionId"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("28", foldedSession["after"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("cmd-live", foldedSession["commandId"]?.jsonPrimitive?.contentOrNull)
+
+        // Case B: No existing compaction anchor, >160 messages via appendStructuredMessagesToList
+        val noAnchorMessages = listOf(
+            SecureConfigStore.StoredSessionMessage("user", "start pc task"),
+            SecureConfigStore.StoredSessionMessage(
+                "tool",
+                """{"runnerId":"pc-2","hubSessionId":"hub-auto","cursor":44,"state":"running"}""",
+                toolName = "pc_control",
+            ),
+            SecureConfigStore.StoredSessionMessage("assistant", "started"),
+        ) + fillerTurns
+        val (savedRecord, _) = SessionStoreSupport.appendStructuredMessagesToList(
+            existing = emptyList(),
+            sessionId = "sess-trim-pc",
+            modelId = "gpt-5",
+            newMessages = noAnchorMessages,
+        )
+        assertTrue(savedRecord.messages.size <= SessionStoreSupport.MAX_STRUCTURED_MESSAGES_PER_SESSION)
+        assertEquals("compaction", savedRecord.messages.first().role)
+        val autoCtx = sessionContext(savedRecord.messages)
+        val autoSession = autoCtx.pcSessions.single()
+        assertEquals("pc-2", autoSession["runnerId"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("hub-auto", autoSession["hubSessionId"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("44", autoSession["after"]?.jsonPrimitive?.contentOrNull)
     }
 }

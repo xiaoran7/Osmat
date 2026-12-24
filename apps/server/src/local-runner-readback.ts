@@ -11,7 +11,7 @@ import { validateAndEnrichReadSessionPage } from './cross-device-session-helpers
 import { asObj, unwrapDaemonResult } from './local-runner-merge.js';
 import {
   extractFrameHubSessionId,
-  mapLocalFallbackEventFrames,
+  translateLocalEventsResponse,
   translateLocalExecuteResponse,
   type LocalDirectHttpResult,
   type LocalExecuteTranslation,
@@ -368,17 +368,22 @@ export async function readSessionDirect(params: {
     };
   }
 
+  const eventsTranslated = eventsRes.ok
+    ? translateLocalEventsResponse(eventsRes.json, runnerId, after, limit, cleanHub)
+    : null;
   const eventsObj = eventsRes.ok ? unwrapDaemonResult(eventsRes.json) : null;
   const snapObj = snapRes.ok ? unwrapDaemonResult(snapRes.json) : null;
   const rawEvents = Array.isArray(eventsObj?.events) ? eventsObj.events : [];
-  const hasMore = eventsObj?.has_more === true || rawEvents.length >= limit;
+  const hasMore = eventsTranslated?.body.has_more === true;
 
   const sessions = Array.isArray(snapObj?.sessions)
     ? snapObj.sessions.map(asObj).filter((s): s is Record<string, unknown> => Boolean(s))
     : [];
   const binding = sessions.find((s) => String(s.hub_session_id ?? '') === cleanHub) ?? null;
 
-  const frames = mapLocalFallbackEventFrames(rawEvents, runnerId, cleanHub);
+  const frames = Array.isArray(eventsTranslated?.body.events)
+    ? (eventsTranslated.body.events as Array<{ cursor: number; payload: Record<string, unknown> }>)
+    : [];
   const { replies, inferredState } = collectRepliesAndLatestState(frames);
 
   let receiptMatch: { status: LocalReceiptStatus; code?: string } | null = null;
@@ -417,7 +422,12 @@ export async function readSessionDirect(params: {
     };
   }
 
-  const eventsCursor = typeof eventsObj?.cursor === 'number' && Number.isSafeInteger(eventsObj.cursor) ? eventsObj.cursor : null;
+  const eventsCursor =
+    eventsTranslated?.body.truncated === true && typeof eventsTranslated.body.cursor === 'number' && Number.isSafeInteger(eventsTranslated.body.cursor)
+      ? eventsTranslated.body.cursor
+      : typeof eventsObj?.cursor === 'number' && Number.isSafeInteger(eventsObj.cursor)
+        ? eventsObj.cursor
+        : null;
   const snapCursor = typeof snapObj?.cursor === 'number' && Number.isSafeInteger(snapObj.cursor) ? snapObj.cursor : null;
   let maxRawCursor: number | null = null;
   for (const raw of rawEvents) {

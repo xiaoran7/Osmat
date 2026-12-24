@@ -490,5 +490,81 @@ describe('Desktop local-direct readback, receipt reconciliation, has_more, and A
     const detail = await localDirect.fetchLocalSessionDetailFallback(LOCAL_UNBOUND_RUNNER_ID, 'hub-hang');
     const cmds = detail.body.commands as Array<Record<string, unknown>>;
     expect(cmds.some((c) => c.client_cmd_id === abortedCmdId && c.status === 'indeterminate')).toBe(true);
+
+    // 4. fetchLocalEventsFallback honors pre-send and mid-flight AbortSignal promptly
+    const evPreAc = new AbortController();
+    evPreAc.abort();
+    const evPreRes = await localDirect.fetchLocalEventsFallback(LOCAL_UNBOUND_RUNNER_ID, 0, 10, 'hub-hang', evPreAc.signal);
+    expect(evPreRes).toMatchObject({ handled: true, status: 499, body: { ok: false, code: 'CLIENT_ABORTED', pre_send_abort: true } });
+
+    const evMidAc = new AbortController();
+    const evMidTimer = setTimeout(() => evMidAc.abort(), 80);
+    const evMidStart = Date.now();
+    const evMidRes = await localDirect.fetchLocalEventsFallback(LOCAL_UNBOUND_RUNNER_ID, 0, 10, 'hub-hang', evMidAc.signal);
+    clearTimeout(evMidTimer);
+    expect(Date.now() - evMidStart).toBeLessThan(1_500);
+    expect(evMidRes).toMatchObject({ handled: true, status: 499, body: { ok: false, code: 'CLIENT_ABORTED' } });
+  });
+
+  it('honors explicit has_more=false and snapshot_required via unified translateLocalEventsResponse in both fallback and readSessionDirect', async () => {
+    const runnerId = 'runner-explicit-has-more';
+    let mode: 'explicit_false' | 'snapshot_required' = 'explicit_false';
+    const { port } = await startServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/api/events') {
+        res.writeHead(200, JSON_HEADERS);
+        if (mode === 'snapshot_required') {
+          res.end(JSON.stringify({
+            type: 'events',
+            result: { status: 'snapshot_required', snapshot: { cursor: 42, sessions: [] } },
+          }));
+          return;
+        }
+        res.end(JSON.stringify({
+          type: 'events',
+          result: {
+            status: 'events',
+            cursor: 2,
+            has_more: false,
+            events: [
+              { cursor: 1, payload: { type: 'event', event: { kind: 'turn/started', hub_session_id: 'hub-hm' } } },
+              { cursor: 2, payload: { type: 'event', event: { kind: 'reply', hub_session_id: 'hub-hm', text: 'done' } } },
+            ],
+          },
+        }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/snapshot') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({
+          type: 'snapshot',
+          result: { cursor: 42, sessions: [{ hub_session_id: 'hub-hm', execution_state: 'idle' }], pending_approvals: [], pending_questions: [] },
+        }));
+        return;
+      }
+      res.writeHead(404, JSON_HEADERS);
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+
+    const client = makeLocalDirectClient(port, runnerId);
+
+    // Explicit has_more=false must not be overridden to true even when rawEvents.length === limit
+    const evExplicitFalse = await client.fetchLocalEventsFallback(runnerId, 0, 2, 'hub-hm');
+    expect(evExplicitFalse.status).toBe(200);
+    expect(evExplicitFalse.body.has_more).toBe(false);
+
+    const readExplicitFalse = await client.readSessionDirect(runnerId, 'hub-hm', 0);
+    expect(readExplicitFalse.status).toBe(200);
+    expect(readExplicitFalse.body).toMatchObject({ cursor: 2, has_more: false });
+
+    // snapshot_required maps to truncated:true, has_more:false, and advances cursor to snapshot.cursor
+    mode = 'snapshot_required';
+    const evSnapReq = await client.fetchLocalEventsFallback(runnerId, 10, 200, 'hub-hm');
+    expect(evSnapReq.status).toBe(200);
+    expect(evSnapReq.body).toMatchObject({ truncated: true, has_more: false, cursor: 42, events: [] });
+
+    const readSnapReq = await client.readSessionDirect(runnerId, 'hub-hm', 10);
+    expect(readSnapReq.status).toBe(200);
+    expect(readSnapReq.body).toMatchObject({ cursor: 42, has_more: false });
   });
 });

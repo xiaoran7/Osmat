@@ -341,12 +341,18 @@ export class OsmatHubStore {
   saveParkedRun(ticket: ParkedRunTicket): ParkedRunTicket {
     this.parksById.set(ticket.parkId, ticket);
     const run = this.runsById.get(ticket.runId);
+    const transition =
+      ticket.status === 'parked'
+        ? { runStatus: 'parked' as const, eventType: 'run.parked' }
+        : ticket.status === 'resumed'
+          ? { runStatus: 'completed' as const, eventType: 'run.resumed' }
+          : { runStatus: 'failed' as const, eventType: 'run.expired' };
     if (run) {
-      run.status = ticket.status === 'parked' ? 'parked' : 'completed';
+      run.status = transition.runStatus;
       run.updatedAt = ticket.resumedAt ?? ticket.parkedAt;
     }
     this.persistence?.scheduleSave();
-    this.publishEvent(ticket.status === 'parked' ? 'run.parked' : 'run.resumed', ticket);
+    this.publishEvent(transition.eventType, ticket);
     return ticket;
   }
 

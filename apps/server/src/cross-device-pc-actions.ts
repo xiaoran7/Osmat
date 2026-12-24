@@ -396,11 +396,20 @@ export async function executePcControlAction(params: {
       signal ? { signal } : {},
     );
     if (res.ok) return { ok: true, data: res.body.system ?? res.body };
-    if (res.status === 404 || res.status === 501) {
+    if (res.status === 501) {
       return {
         ok: false,
         code: 'UNSUPPORTED_GATEWAY_FEATURE',
-        message: 'Gateway or target runner does not expose /v3/remote/runners/:id/system yet.',
+        status: 501,
+        message: String(res.body.message ?? 'Gateway or target runner does not expose /v3/remote/runners/:id/system yet.'),
+      };
+    }
+    if (res.status === 404) {
+      return {
+        ok: false,
+        code: res.code ?? 'RUNNER_NOT_FOUND',
+        status: 404,
+        message: String(res.body.message ?? `Target runner "${runnerId}" was not found.`),
       };
     }
     return {

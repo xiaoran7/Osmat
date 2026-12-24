@@ -38,7 +38,6 @@ import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Local-only HTTP/1.1 + SSE v2.0.0 control server bound strictly to `127.0.0.1` (`port = 4391` or `0`).
@@ -108,7 +107,6 @@ class LoopbackControlServer(
 
     private val json = Json { ignoreUnknownKeys = true }
     private val running = AtomicBoolean(false)
-    private val runCounter = AtomicLong(1L)
     private val runs: MutableMap<String, String> = Collections.synchronizedMap(
         object : LinkedHashMap<String, String>(64, 0.75f, false) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
@@ -159,7 +157,7 @@ class LoopbackControlServer(
     )
     private val sessionAndRunRoutes = LoopbackSessionAndRunRoutes(
         json = json, configStore = configStore, agentRunner = agentRunner,
-        runRegistry = runRegistry, runCounter = runCounter,
+        runRegistry = runRegistry,
         onRunWakeAcquire = onRunWakeAcquire, onRunWakeRelease = onRunWakeRelease,
         onInlineApprovalNeeded = onInlineApprovalNeeded,
     )
@@ -168,6 +166,7 @@ class LoopbackControlServer(
         shizukuManager = shizukuManager, shizukuExecutor = shizukuExecutor,
         nowPlayingController = nowPlayingController, agentHubClient = agentHubClient,
         nativeAgentHubStream = nativeAgentHubStream, crossDeviceBridge = crossDeviceBridge,
+        magpieClient = magpieClient,
     )
 
     private val connectionPool = ThreadPoolExecutor(
@@ -599,7 +598,7 @@ class LoopbackControlServer(
 
         val canReuseStoredKey = explicitBaseUrl == null ||
             HttpOriginGuard.isSameOrigin(explicitBaseUrl, storedCfg.apiBaseUrl)
-        val wireName = payloadObj["wireProtocol"].strOrNull() ?: storedCfg.wireProtocol
+        val wireName = payloadObj["wireProtocol"].strOrNull()?.takeIf { it.isNotBlank() } ?: storedCfg.wireProtocol.takeIf { canReuseStoredKey }
         val bearer = headers.entries.firstOrNull { it.key.equals("authorization", ignoreCase = true) }
             ?.value?.removePrefix("Bearer ")?.trim()
             ?.takeIf { it.isNotEmpty() && !LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
@@ -609,7 +608,7 @@ class LoopbackControlServer(
         val asyncBackground = payloadObj["async"].boolOrNull() == true ||
             payloadObj["async"].strOrNull() == "true"
 
-        val runId = "run-${runCounter.getAndIncrement()}"
+        val runId = LoopbackSessionAndRunRoutes.generateRunId()
         val startSeq = streamHub.publish(
             "run.started",
             buildJsonObject {
@@ -627,7 +626,7 @@ class LoopbackControlServer(
                         apiKey = bearer,
                         modelId = modelId,
                         prompt = prompt,
-                        protocol = PhoneDirectWireClient.WireProtocol.fromWireName(wireName),
+                        protocol = PhoneDirectWireClient.WireProtocol.resolveEffectiveProtocol(wireName, magpieUrl, modelId),
                     ),
                 ) { delta ->
                     streamHub.publish(

@@ -156,7 +156,8 @@ class AndroidCrossDeviceBridge(
                     put("ok", false); put("code", "SHIZUKU_UNAVAILABLE"); put("message", "Shizuku executor unavailable.")
                 }
                 val includeShot = params["includeScreenshot"].asBooleanOrNull() == true
-                CrossDeviceUrlSanitizer.redactIfFenceBlocked(runBlocking { exec.observeScreen(includeShot) })
+                val mode = (params["displayMode"] ?: params["display_mode"]).asStringOrNull()
+                CrossDeviceUrlSanitizer.redactIfFenceBlocked(runBlocking { exec.observeScreen(includeShot, displayMode = mode) })
             }
             "launch" -> {
                 val exec = shizukuExecutor ?: return buildJsonObject {

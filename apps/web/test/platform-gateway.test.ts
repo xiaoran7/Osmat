@@ -19,7 +19,11 @@ import {
   platformAccountErrorMessage,
   platformFetch,
   publicAssetUrl,
+  shouldLoadRemoteWebFonts,
 } from '../src/lib/platformGateway';
+import { BrandLogo } from '../src/components/BrandLogo';
+import { getAgentBrandMeta } from '../src/lib/agenthubSessionTree';
+import { scheduleIdlePreloads } from '../src/utils/viewPreloader';
 import { clearPlatformTenantCaches, isRemoteComposerStorageKey, isTenantScopedDynamicKey } from '../src/lib/platformCacheReset';
 import {
   OSMAT_OPEN_REMOTE_SESSION_MESSAGE,
@@ -594,6 +598,29 @@ describe('Osmat platform-gateway helpers', () => {
     );
     expect(enAudit).toContain('aria-label="Refresh audit log"');
     expect(zhAudit).toContain('aria-label="刷新审计记录"');
+  });
+
+  it('consolidates brand icons and disables remote webfonts by default in gateway mode', () => {
+    vi.stubEnv('VITE_OSMAT_PLATFORM_MODE', 'gateway');
+    expect(renderToStaticMarkup(createElement(BrandLogo, { size: 50 }))).toContain('src="/icons/osma-icon-128.png"');
+    expect(renderToStaticMarkup(createElement(BrandLogo, { size: 26, variant: 'mark' }))).toContain('src="/icons/osma-icon-128.png"');
+    expect(getAgentBrandMeta('osmat').iconSrc).toBe('/icons/osma-icon-128.png');
+
+    vi.stubGlobal('document', {});
+    vi.stubGlobal('navigator', { onLine: true });
+    const setTimeoutSpy = vi.fn();
+    const addEventListenerSpy = vi.fn();
+    vi.stubGlobal('window', {
+      location: { protocol: 'https:' },
+      setTimeout: setTimeoutSpy,
+      addEventListener: addEventListenerSpy,
+      removeEventListener: vi.fn(),
+    });
+    expect(shouldLoadRemoteWebFonts()).toBe(false);
+    const stop = scheduleIdlePreloads();
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
+    expect(addEventListenerSpy).toHaveBeenCalledWith('pointerdown', expect.any(Function), { once: true, passive: true });
+    stop();
   });
 });
 

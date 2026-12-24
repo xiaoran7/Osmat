@@ -87,8 +87,9 @@ export function useMagpiePluginStore(params: {
   connectionMode: string;
   primaryBaseUrl: string;
   onToast: (message: string) => void;
+  onToolsChanged?: () => void;
 }): MagpiePluginStore {
-  const { connectionMode, primaryBaseUrl, onToast } = params;
+  const { connectionMode, primaryBaseUrl, onToast, onToolsChanged } = params;
   const [config, setConfig] = useState<PublicMagpiePluginConfig>(DEFAULT_MAGPIE_PUBLIC_CONFIG);
   const [statusline, setStatusline] = useState<MagpieStatuslinePayload | null>(null);
   const [dashboard, setDashboard] = useState<MagpieDashboardSnapshot | null>(null);
@@ -100,6 +101,8 @@ export function useMagpiePluginStore(params: {
 
   const onToastRef = useRef(onToast);
   onToastRef.current = onToast;
+  const onToolsChangedRef = useRef(onToolsChanged);
+  onToolsChangedRef.current = onToolsChanged;
   const windowRef = useRef<MagpieUsageWindow>(windowVal);
   windowRef.current = windowVal;
   const configRef = useRef<PublicMagpiePluginConfig>(config);
@@ -255,6 +258,14 @@ export function useMagpiePluginStore(params: {
       }
       if (!updated.enabled) {
         setSheetOpen(false);
+      }
+      if (
+        patch.enabled !== undefined ||
+        patch.enabledMcpServers !== undefined ||
+        patch.baseUrl !== undefined ||
+        patch.reusePrimaryEndpoint !== undefined
+      ) {
+        onToolsChangedRef.current?.();
       }
       return true;
     } finally {

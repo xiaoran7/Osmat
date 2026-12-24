@@ -3,7 +3,7 @@
  * Root shows clean core theme/accent/font controls; Background & Translucent Material drills into an inline sub-page (zero popups).
  * Author: Tanner
  */
-import { useEffect, useState, type CSSProperties } from 'react';
+import { useEffect, useId, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { useI18n, type OsmatLocale } from '../i18n/messages';
 import {
   ACCENT_PALETTES,
@@ -60,6 +60,7 @@ export function SettingsAppearanceSection({
 }) {
   const { locale, t, setLocale } = useI18n();
   const isEn = locale === 'en';
+  const accentGroupId = useId().replace(/:/g, '');
   const [subView, setSubView] = useState<'root' | 'background'>('root');
   const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>(() => resolveOsmatTheme(themeMode));
 
@@ -119,6 +120,25 @@ export function SettingsAppearanceSection({
       ? ({ none: t.bgSummaryNone, default: t.bgSummaryDefault, media: t.bgSummaryMedia, diy: t.bgSummaryDiy, preset: t.bgSummaryPreset })[prefs.background.mode]
       : `${t.surfaceAcrylic} · ${transparencyPct}%`;
 
+  const accentSwatchId = (id: AccentPresetId) => `${accentGroupId}-swatch-${id}`;
+  const activeAccentIdx = ACCENT_ITEMS.findIndex((item) => item.id === prefs.accent);
+  const rovingAccentIdx = activeAccentIdx >= 0 ? activeAccentIdx : 0;
+
+  const handleAccentKeyDown = (idx: number, e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % ACCENT_ITEMS.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + ACCENT_ITEMS.length) % ACCENT_ITEMS.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = ACCENT_ITEMS.length - 1;
+    if (nextIdx < 0) return;
+    const next = ACCENT_ITEMS[nextIdx];
+    if (next) {
+      e.preventDefault();
+      updateUiPrefs((p) => ({ ...p, accent: next.id }));
+      document.getElementById(accentSwatchId(next.id))?.focus();
+    }
+  };
+
   return (
     <div id="sec-appearance" className="settings-pane-stack">
       <SettingsSection title={t.secAppearance}>
@@ -154,21 +174,24 @@ export function SettingsAppearanceSection({
 
         <SettingsFieldRow title={t.rowAccent}>
           <div className="ht-swatch-row" role="radiogroup" aria-label={t.rowAccent}>
-            {ACCENT_ITEMS.map((item) => {
+            {ACCENT_ITEMS.map((item, idx) => {
               const selected = prefs.accent === item.id;
               const label = isEn ? item.en : item.zh;
               const swatch = ACCENT_PALETTES[item.id].swatch;
               return (
                 <button
                   key={item.id}
+                  id={accentSwatchId(item.id)}
                   type="button"
                   role="radio"
                   aria-checked={selected}
                   aria-label={label}
                   title={label}
+                  tabIndex={idx === rovingAccentIdx ? 0 : -1}
                   className={`ht-swatch-btn${selected ? ' active' : ''}`}
                   style={{ '--swatch-color': swatch } as CSSProperties}
                   onClick={() => updateUiPrefs((p) => ({ ...p, accent: item.id }))}
+                  onKeyDown={(e) => handleAccentKeyDown(idx, e)}
                 >
                   <span className="ht-swatch-core" />
                 </button>
