@@ -25,7 +25,7 @@ export function getUnconnectedAgentHubFleet(): AgentHubFleetDescriptor {
       schema_version: 1,
       id: 'osmat',
       name: 'Osmat Adaptive Agent',
-      version: '2.10.7',
+      version: '2.10.9',
       author: 'Tanner',
       session_prefix: 'osmat_',
       description:
@@ -43,7 +43,7 @@ export function createAgentHubPluginManifest(enabled = true): OsmatPluginManifes
   return {
     id: 'agenthub-remote-v3',
     name: 'AgentHub Remote v3 Gateway Client',
-    version: '2.10.7',
+    version: '2.10.9',
     category: 'workstation-fleet',
     enabled,
     status: enabled ? 'ready' : 'disabled',

@@ -35,6 +35,7 @@ export interface CollabWriteLease {
 export interface FileChangeLedgerEntry {
   id: string;
   repoKey: string;
+  workspacePath?: string;
   relPath: string;
   prevHash: string;
   nextHash: string;

@@ -71,14 +71,14 @@ export function useProductStore(options?: {
     setModals(m => m.find === open ? m : { ...m, find: open });
   }, []);
 
-  // Route legacy page switches (`terminal` / `prompts` / `devices`) smoothly into the Right Context Sidebar
+  // Route legacy page switches (`prompts` / `devices`; retired `terminal` -> `overview`) into the Right Context Sidebar
   const setActivePage = useCallback((page: MainPageId) => {
     if (page === 'chat') {
       setActivePageState('chat');
       return;
     }
     setActivePageState('chat');
-    setRightSidebarTab(page);
+    setRightSidebarTab(page === 'terminal' ? 'overview' : page);
     setRightSidebarOpen(true);
   }, [setRightSidebarOpen]);
 

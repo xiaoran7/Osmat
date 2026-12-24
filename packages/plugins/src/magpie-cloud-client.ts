@@ -172,7 +172,7 @@ export class MagpieCloudClient {
   private buildHeaders(extra?: Record<string, string>): Record<string, string> {
     const headers: Record<string, string> = {
       Accept: 'application/json',
-      'User-Agent': 'osmat-magpie-plugin/2.10.7',
+      'User-Agent': 'osmat-magpie-plugin/2.10.9',
       ...extra,
     };
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;

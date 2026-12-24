@@ -44,7 +44,7 @@ function walk(dir) {
       warnings.push(`${rel}: ${lines} lines (near limit ${HARD_LIMIT})`);
     }
     if (hasCr) {
-      warnings.push(`${rel}: contains CRLF (prefer LF)`);
+      violations.push(`${rel}: contains CRLF (must use LF)`);
     }
   }
 }
@@ -62,4 +62,4 @@ if (violations.length > 0) {
   process.exit(1);
 }
 
-console.log(`[OK] Checked ${checked} files — all <= ${HARD_LIMIT} lines.`);
+console.log(`[OK] Checked ${checked} files — all <= ${HARD_LIMIT} lines and LF-only.`);

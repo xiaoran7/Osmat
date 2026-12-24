@@ -546,13 +546,26 @@ export async function handleCollabRoute(
     const id = resolveCanonicalRepoIdentity(authWs);
     const { relPath, hash } = disk;
     if (action === 'read') {
-      if (hash) runtime.arbiter.recordReadSnapshot({ runId, repoKey: id.repoKey, relPath, readHash: hash });
+      if (hash) {
+        runtime.arbiter.recordReadSnapshot({
+          runId,
+          repoKey: id.repoKey,
+          workspacePath: authWs,
+          relPath,
+          readHash: hash,
+        });
+      }
       sendJson(res, 200, { ok: true, repoKey: id.repoKey, relPath, readHash: hash });
       return true;
     }
     if (action === 'check') {
       const result = runtime.arbiter.checkWriteAllowed({
-        runId, repoKey: id.repoKey, relPath, fileExists: disk.exists, currentDiskHash: hash || undefined,
+        runId,
+        repoKey: id.repoKey,
+        workspacePath: authWs,
+        relPath,
+        fileExists: disk.exists,
+        currentDiskHash: hash || undefined,
         expectedReadHash: typeof body.expectedReadHash === 'string' ? body.expectedReadHash : undefined,
       });
       sendJson(res, result.allowed ? 200 : 409, { ok: result.allowed, ...result });
@@ -560,6 +573,7 @@ export async function handleCollabRoute(
     }
     const entry = runtime.arbiter.recordFileChange({
       repoKey: id.repoKey,
+      workspacePath: authWs,
       relPath,
       prevHash: typeof body.prevHash === 'string' ? body.prevHash : '',
       nextHash: hash,
