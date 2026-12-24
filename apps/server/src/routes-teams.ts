@@ -28,7 +28,7 @@ export function createTeamService(store: OsmatHubStore, options: OsmatProductRou
     run: (sessionId, runId, prompt, workspacePath) => executeHeadlessRun(store, options, {
       runId, sessionId, prompt, workspacePath, permissionPolicy: unattendedPolicy(productStore.getSession(sessionId)?.harnessMode),
     }),
-    abort: (sessionId) => { productStore.abortSessionRun(sessionId); },
+    abort: (sessionId) => { productStore.abortRun(sessionId); },
   }, dataDir);
 }
 
