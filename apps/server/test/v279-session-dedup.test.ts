@@ -466,4 +466,259 @@ describe('mergeDedupedRemoteSessions', () => {
     expect(merged[0]?.host_generation).toBe('gen-2');
     expect((merged[0]?.binding as Record<string, unknown>)?.host_generation).toBe('gen-2');
   });
+
+  it('reconciles absent liveRunnerId cloud sessions to idle/disconnected while preserving history and leaving matched or other-runner rows untouched', () => {
+    const cloudSessions = [
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-absent-running',
+        provider_session_id: 'codex_absent_1',
+        provider: 'codex',
+        gateway_history: true,
+        workspace_path: 'ws-proj-0123456789abcdef',
+        title: 'Released task',
+        online: true,
+        host_generation: 'gen-old',
+        control_connected: true,
+        execution_state: 'running',
+        current_turn_id: 'turn-stale-1',
+        last_activity_at_ms: 1_700_000_030_000,
+        binding: {
+          hub_session_id: 'hub-absent-running',
+          provider_session_id: 'codex_absent_1',
+          workspace_path: 'ws-proj-0123456789abcdef',
+          title: 'Released task',
+          host_generation: 'gen-old',
+          control_connected: true,
+          execution_state: 'running',
+          current_turn_id: 'turn-stale-1',
+          last_activity_at_ms: 1_700_000_030_000,
+        },
+      },
+      {
+        runnerId: 'dev_1',
+        hub_session_id: 'hub-absent-flat',
+        provider_session_id: 'codex_absent_2',
+        provider: 'codex',
+        host_generation: 'gen-old',
+        control_connected: true,
+        execution_state: 'awaiting_permission',
+        current_turn_id: 'turn-stale-2',
+        last_activity_at_ms: 1_700_000_020_000,
+      },
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-matched-live',
+        provider_session_id: 'codex_live_1',
+        provider: 'codex',
+        host_generation: 'gen-old',
+        control_connected: false,
+        execution_state: 'idle',
+        current_turn_id: null,
+        last_activity_at_ms: 1_700_000_010_000,
+        binding: {
+          hub_session_id: 'hub-matched-live',
+          provider_session_id: 'codex_live_1',
+          host_generation: 'gen-old',
+          control_connected: false,
+          execution_state: 'idle',
+          current_turn_id: null,
+          last_activity_at_ms: 1_700_000_010_000,
+        },
+      },
+      {
+        runner_id: 'dev_2',
+        hub_session_id: 'hub-other-runner',
+        provider_session_id: 'codex_other_1',
+        provider: 'codex',
+        host_generation: 'gen-other',
+        control_connected: true,
+        execution_state: 'running',
+        current_turn_id: 'turn-other',
+        last_activity_at_ms: 1_700_000_040_000,
+        binding: {
+          hub_session_id: 'hub-other-runner',
+          provider_session_id: 'codex_other_1',
+          host_generation: 'gen-other',
+          control_connected: true,
+          execution_state: 'running',
+          current_turn_id: 'turn-other',
+          last_activity_at_ms: 1_700_000_040_000,
+        },
+      },
+    ];
+    const liveSessions = [
+      {
+        hub_session_id: 'hub-matched-live',
+        provider_session_id: 'codex_live_1',
+        provider: 'codex',
+        control_connected: true,
+        execution_state: 'running',
+        current_turn_id: 'turn-active',
+        last_activity_at_ms: 1_700_000_080_000,
+      },
+    ];
+
+    const merged = mergeDedupedRemoteSessions(cloudSessions, 'dev_1', 'gen-new', liveSessions, new Map());
+    expect(merged).toHaveLength(4);
+
+    const absent = merged.find(s => s.hub_session_id === 'hub-absent-running');
+    expect(absent).toMatchObject({
+      gateway_history: true,
+      hub_session_id: 'hub-absent-running',
+      workspace_path: 'ws-proj-0123456789abcdef',
+      title: 'Released task',
+      last_activity_at_ms: 1_700_000_030_000,
+      execution_state: 'idle',
+      control_connected: false,
+      current_turn_id: null,
+      host_generation: 'gen-new',
+    });
+    expect(absent?.binding).toMatchObject({
+      hub_session_id: 'hub-absent-running',
+      workspace_path: 'ws-proj-0123456789abcdef',
+      title: 'Released task',
+      last_activity_at_ms: 1_700_000_030_000,
+      execution_state: 'idle',
+      control_connected: false,
+      current_turn_id: null,
+      host_generation: 'gen-new',
+    });
+
+    const absentFlat = merged.find(s => s.hub_session_id === 'hub-absent-flat');
+    expect(absentFlat).toMatchObject({
+      execution_state: 'idle',
+      control_connected: false,
+      current_turn_id: null,
+      host_generation: 'gen-new',
+    });
+    expect(absentFlat?.binding).toBeUndefined();
+
+    const matched = merged.find(s => s.hub_session_id === 'hub-matched-live');
+    expect(matched).toMatchObject({
+      execution_state: 'running',
+      control_connected: true,
+      current_turn_id: 'turn-active',
+      host_generation: 'gen-new',
+    });
+
+    const other = merged.find(s => s.hub_session_id === 'hub-other-runner');
+    expect(other).toMatchObject({
+      execution_state: 'running',
+      control_connected: true,
+      current_turn_id: 'turn-other',
+      host_generation: 'gen-other',
+    });
+    expect(other?.binding).toMatchObject({
+      execution_state: 'running',
+      control_connected: true,
+      current_turn_id: 'turn-other',
+      host_generation: 'gen-other',
+    });
+  });
+
+  it('skips absent-session reconciliation when liveRunnerId is empty', () => {
+    const cloudSessions = [
+      {
+        runner_id: '',
+        hub_session_id: 'hub-missing-rid',
+        provider_session_id: 'codex_no_rid',
+        host_generation: 'gen-old',
+        control_connected: true,
+        execution_state: 'running',
+        current_turn_id: 'turn-1',
+        binding: {
+          hub_session_id: 'hub-missing-rid',
+          host_generation: 'gen-old',
+          control_connected: true,
+          execution_state: 'running',
+          current_turn_id: 'turn-1',
+        },
+      },
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-dev-1',
+        provider_session_id: 'codex_dev_1',
+        host_generation: 'gen-old',
+        control_connected: true,
+        execution_state: 'running',
+        current_turn_id: 'turn-2',
+      },
+    ];
+
+    const merged = mergeDedupedRemoteSessions(cloudSessions, '', 'gen-new', [], new Map());
+    expect(merged).toHaveLength(2);
+    expect(merged[0]).toMatchObject({
+      execution_state: 'running',
+      control_connected: true,
+      current_turn_id: 'turn-1',
+      host_generation: 'gen-old',
+    });
+    expect(merged[0]?.binding).toMatchObject({
+      execution_state: 'running',
+      control_connected: true,
+      current_turn_id: 'turn-1',
+      host_generation: 'gen-old',
+    });
+    expect(merged[1]).toMatchObject({
+      execution_state: 'running',
+      control_connected: true,
+      current_turn_id: 'turn-2',
+      host_generation: 'gen-old',
+    });
+
+    const whitespaceOnly = mergeDedupedRemoteSessions(cloudSessions, '   ', 'gen-new', [], new Map());
+    expect(whitespaceOnly[1]).toMatchObject({
+      execution_state: 'running',
+      control_connected: true,
+      current_turn_id: 'turn-2',
+      host_generation: 'gen-old',
+    });
+  });
+
+  it('trims liveRunnerId consistently across live matching and absent-session reconciliation', () => {
+    const cloudSessions = [
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-live',
+        provider_session_id: 'codex_live',
+        execution_state: 'idle',
+        control_connected: false,
+      },
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-absent',
+        provider_session_id: 'codex_absent',
+        execution_state: 'running',
+        control_connected: true,
+        current_turn_id: 'turn-stale',
+        host_generation: 'gen-old',
+      },
+    ];
+    const liveSessions = [
+      {
+        hub_session_id: 'hub-live',
+        provider_session_id: 'codex_live',
+        provider: 'codex',
+        execution_state: 'running',
+        control_connected: true,
+        current_turn_id: 'turn-active',
+      },
+    ];
+
+    const merged = mergeDedupedRemoteSessions(cloudSessions, '  dev_1  ', 'gen-new', liveSessions, new Map());
+    expect(merged).toHaveLength(2);
+    expect(merged.find(s => s.hub_session_id === 'hub-live')).toMatchObject({
+      execution_state: 'running',
+      control_connected: true,
+      current_turn_id: 'turn-active',
+      host_generation: 'gen-new',
+    });
+    expect(merged.find(s => s.hub_session_id === 'hub-absent')).toMatchObject({
+      execution_state: 'idle',
+      control_connected: false,
+      current_turn_id: null,
+      host_generation: 'gen-new',
+    });
+  });
 });

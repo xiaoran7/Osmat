@@ -214,8 +214,9 @@ function findElement(
     const rendered = (el.type as (props: Record<string, unknown>) => ReactNode)(el.props);
     return findElement(rendered, predicate);
   }
-  if (predicate(el)) return el;
-  return findElement(el.props?.children as ReactNode, predicate);
+  if (el.props && predicate(el)) return el;
+  const portalChildren = (el as unknown as { children?: ReactNode }).children;
+  return findElement(el.props?.children as ReactNode, predicate) ?? findElement(portalChildren, predicate);
 }
 
 const mouseEvent = { pointerType: 'mouse' } as never;
@@ -383,6 +384,95 @@ describe('WCAG 2.2 SC 1.4.13 composer hover tooltip primitive', () => {
     (triggerOpen.props.onPointerEnter as (e: unknown) => void)(mouseEvent);
     tree = renderBtn(true);
     expect(findElement(tree, (el) => el.props.role === 'tooltip')).toBeNull();
+  });
+
+  it('ContextUsageButton wires triggerRef and panelRef for keyboard open, popover focus entry, and focus restore on close while preserving useHoverTooltip', () => {
+    const body = { tagName: 'BODY', nodeType: 1 } as unknown as HTMLElement;
+    const docEl = { tagName: 'HTML', style: { zoom: '' } } as unknown as HTMLElement;
+    const fakeDoc: {
+      body: HTMLElement;
+      documentElement: HTMLElement;
+      activeElement: Element | null;
+      addEventListener: () => void;
+      removeEventListener: () => void;
+    } = {
+      body,
+      documentElement: docEl,
+      activeElement: body,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    vi.stubGlobal('document', fakeDoc);
+    const triggerNode = {
+      tagName: 'BUTTON',
+      isConnected: true,
+      disabled: false,
+      matches: (sel: string) => sel.includes('button') || sel === ':focus-visible',
+      focus: vi.fn(() => { fakeDoc.activeElement = triggerNode as unknown as Element; }),
+    } as unknown as HTMLButtonElement;
+    const panelNode = {
+      hasAttribute: (name: string) => name === 'tabindex',
+      querySelectorAll: () => [],
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      contains: (node: Node | null) => node === (panelNode as unknown as Node),
+      focus: vi.fn(() => { fakeDoc.activeElement = panelNode as unknown as Element; }),
+    } as unknown as HTMLDivElement;
+    const cardRef = {
+      current: {
+        closest: () => null,
+        getBoundingClientRect: () => ({ left: 100, right: 620, top: 700, bottom: 760, width: 520, height: 60 }),
+      } as unknown as HTMLElement,
+    };
+
+    const onToggle = vi.fn();
+    const renderBtn = (open: boolean) =>
+      renderWithHooks(() => {
+        const tree = ContextUsageButton({
+          open,
+          onToggle,
+          isEn: true,
+          isMobile: false,
+          card: cardRef,
+          value: '42k / 200k',
+          pct: 21,
+          footnote: 'Estimated',
+          children: null,
+        });
+        const trigger = findElement(tree, (el) => el.type === 'button' && el.props.className === 'ctx-ring-btn');
+        const refObj = trigger?.props.ref as { current: HTMLButtonElement | null } | undefined;
+        if (refObj && !refObj.current) refObj.current = triggerNode;
+        const portal = findElement(tree, (el) => el.props['data-composer-popover'] === 'context');
+        const panelRefObj = portal?.props.ref as { current: HTMLDivElement | null } | undefined;
+        if (panelRefObj) panelRefObj.current = open ? panelNode : null;
+        return tree;
+      });
+
+    // 1. Keyboard focus on trigger opens tooltip; Escape dismisses tooltip cleanly
+    let tree = renderBtn(false);
+    const trigger = findElement(tree, (el) => el.type === 'button' && el.props.className === 'ctx-ring-btn')!;
+    fakeDoc.activeElement = triggerNode as unknown as Element;
+    (trigger.props.onFocus as (e: unknown) => void)(focusVisibleEvent);
+    tree = renderBtn(false);
+    expect(findElement(tree, (el) => el.props.role === 'tooltip')).not.toBeNull();
+    dispatchKeyDown({ key: 'Escape' });
+    tree = renderBtn(false);
+    expect(findElement(tree, (el) => el.props.role === 'tooltip')).toBeNull();
+
+    // 2. Keyboard open (click) closes tooltip and moves focus into portaled dialog once positioned
+    (trigger.props.onClick as () => void)();
+    expect(onToggle).toHaveBeenCalledTimes(1);
+    tree = renderBtn(true);
+    // Second render applies computed popover style from useLayoutEffect so ready=true
+    tree = renderBtn(true);
+    expect(findElement(tree, (el) => el.props.role === 'tooltip')).toBeNull();
+    expect(panelNode.focus).toHaveBeenCalledTimes(1);
+    expect(fakeDoc.activeElement).toBe(panelNode);
+
+    // 3. Closing dialog (e.g. via Escape) restores focus to trigger button
+    renderBtn(false);
+    expect(triggerNode.focus).toHaveBeenCalledTimes(1);
+    expect(fakeDoc.activeElement).toBe(triggerNode);
   });
 
   it('ComposerEffortOptions renders real role="tooltip" for .ah-effort-infinity and Escape preserves parent effort dialog', () => {
