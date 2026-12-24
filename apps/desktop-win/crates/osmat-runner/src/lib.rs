@@ -12,11 +12,11 @@ pub mod watchdog;
 pub use config::{
     build_unified_runner_launch_spec, configured_runner_port, default_user_home_dir,
     discover_osmat_runner_binary_full, discover_osmat_runner_binary_in,
-    ensure_runner_identity_initialized, inspect_runner_meta, is_ephemeral_workspace_path,
-    legacy_agenthub_home_dir, load_runner_prefs_from, migrate_legacy_config_between,
-    migrate_legacy_runtime_state_between, osmat_home_root, osmat_runner_home_dir,
-    read_freshest_local_web_token, save_runner_prefs_to, OsmatRunnerPrefs, RunnerPublicMeta,
-    UnifiedRunnerLaunchSpec, DEFAULT_RUNNER_PORT,
+    ensure_runner_identity_initialized, has_valid_runner_identity, inspect_runner_meta,
+    is_ephemeral_workspace_path, legacy_agenthub_home_dir, load_runner_prefs_from,
+    migrate_legacy_config_between, migrate_legacy_runtime_state_between, osmat_home_root,
+    osmat_runner_home_dir, read_freshest_local_web_token, save_runner_prefs_to, OsmatRunnerPrefs,
+    RunnerPublicMeta, UnifiedRunnerLaunchSpec, DEFAULT_RUNNER_PORT,
 };
 pub use discovery::{
     discover_local_agent_providers, file_modified_epoch_ms, filter_clean_workspaces,
@@ -353,5 +353,105 @@ mod tests {
         assert!(runner_200.reachable);
         assert!(!runner_200.port_occupied_by_other);
         assert_eq!(runner_200.host_generation.as_deref(), Some("gen-1"));
+    }
+
+    #[test]
+    fn rejects_corrupt_legacy_json_preserves_valid_identity_and_honors_osmat_runner_dir() {
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => env::set_var(self.key, v),
+                    None => env::remove_var(self.key),
+                }
+            }
+        }
+
+        let base = env::temp_dir().join(format!("osmat-runner-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let osmat_dir = base.join("custom-state");
+        let legacy_dir = base.join(".agenthub");
+        fs::create_dir_all(&osmat_dir).unwrap();
+        fs::create_dir_all(&legacy_dir).unwrap();
+
+        let _env_guard = EnvGuard {
+            key: "OSMAT_RUNNER_DIR",
+            prev: env::var_os("OSMAT_RUNNER_DIR"),
+        };
+        env::set_var("OSMAT_RUNNER_DIR", &osmat_dir);
+        assert_eq!(osmat_runner_home_dir(), osmat_dir);
+
+        // Seed a valid canonical Osmat identity and device config
+        fs::write(osmat_dir.join("identity.json"), r#"{"device_id":"dev-canonical-1"}"#).unwrap();
+        fs::write(osmat_dir.join("device.json"), r#"{"device_name":"Canonical-PC"}"#).unwrap();
+        fs::write(osmat_dir.join("local-web.token"), "valid-tok\n").unwrap();
+
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        let write_newer = |path: &Path, content: &str| {
+            fs::write(path, content).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(future)
+                .unwrap();
+        };
+
+        // Newer truncated/corrupt legacy identity + device + empty token must be rejected
+        write_newer(&legacy_dir.join("identity.json"), r#"{"device_id":"#);
+        write_newer(&legacy_dir.join("device.json"), "[]");
+        write_newer(&legacy_dir.join("local-web.token"), "   \n");
+
+        let meta_corrupt = inspect_runner_meta(&osmat_dir, &legacy_dir);
+        assert_eq!(meta_corrupt.device_id.as_deref(), Some("dev-canonical-1"));
+        assert_eq!(meta_corrupt.device_name.as_deref(), Some("Canonical-PC"));
+        assert!(!meta_corrupt.legacy_migration_available);
+        assert!(meta_corrupt.unified_home_active);
+
+        let (migrated, skipped) = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, false);
+        assert!(migrated.is_empty());
+        assert!(skipped.contains(&"identity.json".to_string()));
+        assert!(skipped.contains(&"device.json".to_string()));
+        assert_eq!(
+            fs::read_to_string(osmat_dir.join("identity.json")).unwrap(),
+            r#"{"device_id":"dev-canonical-1"}"#
+        );
+        assert_eq!(
+            fs::read_to_string(osmat_dir.join("local-web.token")).unwrap(),
+            "valid-tok\n"
+        );
+
+        // Newer valid legacy identity with a DIFFERENT device_id must STILL never overwrite canonical identity.json
+        write_newer(&legacy_dir.join("identity.json"), r#"{"device_id":"dev-other-2"}"#);
+        let meta_conflict = inspect_runner_meta(&osmat_dir, &legacy_dir);
+        assert_eq!(meta_conflict.device_id.as_deref(), Some("dev-canonical-1"));
+        assert!(!meta_conflict.legacy_migration_available);
+
+        let (migrated_conflict, skipped_conflict) = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
+        assert!(migrated_conflict.is_empty());
+        assert!(skipped_conflict.contains(&"identity.json".to_string()));
+        assert_eq!(
+            fs::read_to_string(osmat_dir.join("identity.json")).unwrap(),
+            r#"{"device_id":"dev-canonical-1"}"#
+        );
+
+        // Newer valid legacy device.json still refreshes atomically without leaving temp files
+        write_newer(&legacy_dir.join("device.json"), r#"{"device_name":"Updated-PC"}"#);
+        let (migrated_dev, _) = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
+        assert_eq!(migrated_dev, vec!["device.json".to_string()]);
+        assert_eq!(
+            fs::read_to_string(osmat_dir.join("device.json")).unwrap(),
+            r#"{"device_name":"Updated-PC"}"#
+        );
+        let leftover_tmp = fs::read_dir(&osmat_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!leftover_tmp);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -20,6 +20,35 @@ import {
   sanitizeDovetFileName,
 } from '@osmat/plugins';
 
+import type { ArbiterWorkspaceOps } from './arbiter-workspace-ops.js';
+
+export interface DovetWorkspaceWriteGuard {
+  preflight?: (relPath: string) => Promise<void>;
+  write: <T>(
+    relPath: string,
+    writeFn: () => Promise<{ bytes: Uint8Array; result: T }>,
+    changedSummary?: string,
+  ) => Promise<T>;
+}
+
+export function createArbiterDovetWriteGuard(ops: ArbiterWorkspaceOps): DovetWorkspaceWriteGuard {
+  return {
+    async preflight(relPath) {
+      const check = await ops.checkBinaryWrite(relPath);
+      if (!check.allowed) {
+        throw new DovetRelayError(check.code, check.error, check.status);
+      }
+    },
+    async write(relPath, writeFn, changedSummary) {
+      const outcome = await ops.writeBinaryGuarded({ path: relPath, changedSummary, write: writeFn });
+      if (!outcome.ok) {
+        throw new DovetRelayError(outcome.code, outcome.error, outcome.status);
+      }
+      return outcome.result;
+    },
+  };
+}
+
 const MAX_TEXT_PREVIEW_BYTES = 32 * 1024;
 const FORBIDDEN_WORKSPACE_PULL_SEGMENTS = new Set(['.git', '.osmat-data', '.ssh']);
 const TEXT_PREVIEW_EXTS = new Set([
@@ -179,6 +208,7 @@ export async function pullDovetFileToWorkspace(params: {
   room?: string;
   targetPath?: string;
   dataDir?: string | null;
+  writeGuard?: DovetWorkspaceWriteGuard;
 }): Promise<DovetPullWorkspaceResult> {
   if (!Number.isFinite(params.messageId) || params.messageId < 0) {
     throw new DovetRelayError('DOVET_INVALID_MESSAGE_ID', '请提供有效的消息 ID。', 400);
@@ -239,34 +269,50 @@ export async function pullDovetFileToWorkspace(params: {
     assertNotInProtectedDataDir(probeReal, params.dataDir);
   }
 
+  const relDestPosix = relDest.replaceAll('\\', '/');
+  if (params.writeGuard?.preflight) {
+    await params.writeGuard.preflight(relDestPosix);
+  }
+
   const downloaded = await params.client.downloadFileBytes(item.cache, item.name);
 
-  await mkdir(dirname(destAbs), { recursive: true });
-  const parentReal = realpathSync(dirname(destAbs));
-  if (!isInsideOrEqualPath(rootReal, parentReal)) {
-    throw new DovetRelayError('DOVET_SYMLINK_ESCAPE', '目标目录符号链接越界，已拒绝写入。', 403);
-  }
-  const relRealParent = relative(rootReal, parentReal);
-  assertSafeDovetRelativeSegments(relRealParent);
-  assertNotInProtectedDataDir(parentReal, params.dataDir);
-  const resolvedDestReal = resolve(parentReal, basename(destAbs));
-  if (!isStrictlyInsidePath(rootReal, resolvedDestReal)) {
-    throw new DovetRelayError('DOVET_PATH_OUTSIDE_WORKSPACE', '保存目标路径超出工作区边界。', 403);
-  }
-  assertSafeDovetRelativeSegments(relative(rootReal, resolvedDestReal));
-  assertNotInProtectedDataDir(resolvedDestReal, params.dataDir);
-  assertDestIsNotSymlink(destAbs);
-  assertDestIsNotSymlink(resolvedDestReal);
-
-  const tmp = `${resolvedDestReal}.dovet.tmp-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
-  try {
-    await writeFile(tmp, downloaded.bytes);
+  const commitWrite = async (): Promise<{ bytes: Uint8Array; result: string }> => {
+    await mkdir(dirname(destAbs), { recursive: true });
+    const parentReal = realpathSync(dirname(destAbs));
+    if (!isInsideOrEqualPath(rootReal, parentReal)) {
+      throw new DovetRelayError('DOVET_SYMLINK_ESCAPE', '目标目录符号链接越界，已拒绝写入。', 403);
+    }
+    const relRealParent = relative(rootReal, parentReal);
+    assertSafeDovetRelativeSegments(relRealParent);
+    assertNotInProtectedDataDir(parentReal, params.dataDir);
+    const resolvedDestReal = resolve(parentReal, basename(destAbs));
+    if (!isStrictlyInsidePath(rootReal, resolvedDestReal)) {
+      throw new DovetRelayError('DOVET_PATH_OUTSIDE_WORKSPACE', '保存目标路径超出工作区边界。', 403);
+    }
+    assertSafeDovetRelativeSegments(relative(rootReal, resolvedDestReal));
+    assertNotInProtectedDataDir(resolvedDestReal, params.dataDir);
+    assertDestIsNotSymlink(destAbs);
     assertDestIsNotSymlink(resolvedDestReal);
-    await rename(tmp, resolvedDestReal);
-  } catch (err) {
-    await rm(tmp, { force: true }).catch(() => undefined);
-    throw err;
-  }
+
+    const tmp = `${resolvedDestReal}.dovet.tmp-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    try {
+      await writeFile(tmp, downloaded.bytes);
+      assertDestIsNotSymlink(resolvedDestReal);
+      await rename(tmp, resolvedDestReal);
+    } catch (err) {
+      await rm(tmp, { force: true }).catch(() => undefined);
+      throw err;
+    }
+    return { bytes: downloaded.bytes, result: resolvedDestReal };
+  };
+
+  const resolvedDestReal = params.writeGuard
+    ? await params.writeGuard.write(
+        relDestPosix,
+        commitWrite,
+        `dovet_pull #${item.id} (${safeName}, ${downloaded.bytes.byteLength} bytes)`,
+      )
+    : (await commitWrite()).result;
 
   const ext = extname(safeName).toLowerCase();
   let textPreview: string | undefined;

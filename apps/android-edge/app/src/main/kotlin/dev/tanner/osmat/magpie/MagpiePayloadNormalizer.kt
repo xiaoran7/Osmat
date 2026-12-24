@@ -34,6 +34,39 @@ import kotlin.math.abs
 internal object MagpiePayloadNormalizer {
 
     private const val DAY_MS = 86_400_000L
+    private val HTML_PREFIX_REGEX = Regex("^<(?:!doctype\\s+html|html\\b)", RegexOption.IGNORE_CASE)
+
+    fun validateSuccessBody(
+        json: Json,
+        rawText: String,
+        contentType: String,
+        allowMcpSse: Boolean,
+    ): MagpieCloudGatewayClient.GatewayCallResult? {
+        val trimmed = rawText.trim()
+        val parsed = if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            runCatching { json.parseToJsonElement(trimmed) }.getOrNull()
+        } else {
+            null
+        }
+        if (parsed is JsonObject || parsed is JsonArray) return null
+        val ct = contentType.lowercase()
+        val isHtml = ct.contains("html") || HTML_PREFIX_REGEX.containsMatchIn(trimmed)
+        val validMcpSse = allowMcpSse && !isHtml &&
+            (ct.contains("text/event-stream") || (ct.isBlank() && "data:" in trimmed))
+        if (validMcpSse) return null
+        return MagpieCloudGatewayClient.GatewayCallResult(
+            ok = false,
+            status = 502,
+            bodyJson = buildJsonObject {
+                put("ok", false)
+                put("error", "MAGPIE_INVALID_RESPONSE")
+                put("code", "MAGPIE_INVALID_RESPONSE")
+                put("message", "Magpie Gateway returned non-JSON response (${ct.ifBlank { "unknown content-type" }}).")
+            }.toString(),
+            errorCode = "MAGPIE_INVALID_RESPONSE",
+            rawText = rawText,
+        )
+    }
 
     private data class MutableUsageBucket(
         val key: String,
@@ -161,13 +194,89 @@ internal object MagpiePayloadNormalizer {
         }
     }
 
+    fun normalizeMcpToolsResult(
+        json: Json,
+        server: String,
+        res: MagpieCloudGatewayClient.GatewayCallResult,
+    ): MagpieCloudGatewayClient.GatewayCallResult {
+        if (!res.ok) {
+            return MagpieCloudGatewayClient.GatewayCallResult(
+                ok = false,
+                status = res.status,
+                bodyJson = buildJsonObject {
+                    put("ok", false)
+                    put("server", server)
+                    put("tools", JsonArray(emptyList()))
+                    put("error", res.errorCode ?: "HTTP_${res.status}")
+                }.toString(),
+                errorCode = res.errorCode,
+            )
+        }
+        val rpcObj = parseMcpRpcEnvelope(json, res.rawText.ifBlank { res.bodyJson })
+        if (rpcObj == null || (!rpcObj.containsKey("result") && !rpcObj.containsKey("error"))) {
+            return MagpieCloudGatewayClient.GatewayCallResult(
+                ok = false,
+                status = 502,
+                bodyJson = buildJsonObject {
+                    put("ok", false)
+                    put("server", server)
+                    put("tools", JsonArray(emptyList()))
+                    put("error", "MAGPIE_INVALID_RESPONSE")
+                    put("code", "MAGPIE_INVALID_RESPONSE")
+                }.toString(),
+                errorCode = "MAGPIE_INVALID_RESPONSE",
+            )
+        }
+        val errEl = rpcObj["error"]
+        val errMsg = errEl.objOrNull()?.get("message").strOrNull() ?: errEl.strOrNull()
+        if (errMsg != null) {
+            return MagpieCloudGatewayClient.GatewayCallResult(
+                ok = false,
+                status = 502,
+                bodyJson = buildJsonObject {
+                    put("ok", false)
+                    put("server", server)
+                    put("tools", JsonArray(emptyList()))
+                    put("error", errMsg)
+                }.toString(),
+                errorCode = "MCP_RPC_ERROR",
+            )
+        }
+        val toolsArr = rpcObj["result"].objOrNull()?.get("tools").arrOrNull() ?: JsonArray(emptyList())
+        return MagpieCloudGatewayClient.GatewayCallResult(
+            ok = true,
+            status = 200,
+            bodyJson = buildJsonObject {
+                put("ok", true)
+                put("server", server)
+                put("tools", toolsArr)
+            }.toString(),
+        )
+    }
+
     fun normalizeMcpCallResult(
         server: String,
         tool: String,
         rpcObj: JsonObject?,
         fallbackBody: String,
     ): MagpieCloudGatewayClient.GatewayCallResult {
-        val errEl = rpcObj?.get("error")
+        if (rpcObj == null || (!rpcObj.containsKey("result") && !rpcObj.containsKey("error"))) {
+            return MagpieCloudGatewayClient.GatewayCallResult(
+                ok = false,
+                status = 502,
+                bodyJson = buildJsonObject {
+                    put("ok", false)
+                    put("server", server)
+                    put("tool", tool)
+                    put("contentText", "")
+                    put("error", "MAGPIE_INVALID_RESPONSE")
+                    put("code", "MAGPIE_INVALID_RESPONSE")
+                    put("message", "Magpie MCP server \"$server\" returned an invalid JSON-RPC envelope for tools/call.")
+                }.toString(),
+                errorCode = "MAGPIE_INVALID_RESPONSE",
+            )
+        }
+        val errEl = rpcObj["error"]
         val errMsg = errEl.objOrNull()?.get("message").strOrNull() ?: errEl.strOrNull()
         if (errMsg != null) {
             return MagpieCloudGatewayClient.GatewayCallResult(
@@ -183,7 +292,7 @@ internal object MagpiePayloadNormalizer {
                 errorCode = "MCP_RPC_ERROR",
             )
         }
-        val resultEl = rpcObj?.get("result")
+        val resultEl = rpcObj["result"]
         val resultObj = resultEl.objOrNull()
         val contentArr = resultObj?.get("content").arrOrNull()
         val joined = contentArr?.mapNotNull { it.objOrNull()?.get("text").strOrNull() }
@@ -226,10 +335,13 @@ internal object MagpiePayloadNormalizer {
                 .filter { it.startsWith("data:") }
                 .map { it.removePrefix("data:").trim() }
                 .toList()
+            var fallback: JsonObject? = null
             for (i in lines.indices.reversed()) {
-                val parsed = json.parseObjectOrNull(lines[i])
-                if (parsed != null) return parsed
+                val parsed = json.parseObjectOrNull(lines[i]) ?: continue
+                if (parsed.containsKey("result") || parsed.containsKey("error")) return parsed
+                if (fallback == null) fallback = parsed
             }
+            return fallback
         }
         return null
     }
@@ -268,6 +380,7 @@ internal object MagpiePayloadNormalizer {
         fun parseEl(raw: String): JsonElement? = runCatching { json.parseToJsonElement(raw.trim()) }.getOrNull()
 
         val anyOk = hello.ok || limit.ok || statusline.ok || quotas.ok || usage.ok || requests.ok || mcp.ok
+        val invalidResponse = !anyOk && resMap.values.any { it.errorCode == "MAGPIE_INVALID_RESPONSE" }
         val snapshot = buildJsonObject {
             put("ok", anyOk)
             put("configured", true)
@@ -276,7 +389,13 @@ internal object MagpiePayloadNormalizer {
             put("effectiveBaseUrl", baseUrl)
             put("heldKeyMode", heldKeyMode)
             put("degradedEndpoints", buildJsonArray { degraded.forEach { add(JsonPrimitive(it)) } })
-            if (!anyOk) put("error", "Unable to reach Magpie Gateway endpoints.")
+            if (invalidResponse) {
+                put("error", "MAGPIE_INVALID_RESPONSE")
+                put("code", "MAGPIE_INVALID_RESPONSE")
+                put("message", "Magpie Gateway returned non-JSON response.")
+            } else if (!anyOk) {
+                put("error", "Unable to reach Magpie Gateway endpoints.")
+            }
             if (hello.ok) parseEl(hello.bodyJson)?.let { put("hello", it) }
             if (limitObj != null) put("limit", limitObj)
             if (statusline.ok) parseEl(statusline.bodyJson)?.let { put("statusline", it) }
@@ -288,7 +407,17 @@ internal object MagpiePayloadNormalizer {
             if (trace.ok) parseEl(trace.bodyJson)?.let { put("traceRaw", it) }
             if (mcp.ok) parseEl(mcp.bodyJson)?.let { put("mcpRaw", it) }
         }
-        return MagpieCloudGatewayClient.GatewayCallResult(true, 200, snapshot.toString(), heldKeyMode) to anyOk
+        return if (invalidResponse) {
+            MagpieCloudGatewayClient.GatewayCallResult(
+                ok = false,
+                status = 502,
+                bodyJson = snapshot.toString(),
+                heldKey = heldKeyMode,
+                errorCode = "MAGPIE_INVALID_RESPONSE",
+            ) to false
+        } else {
+            MagpieCloudGatewayClient.GatewayCallResult(true, 200, snapshot.toString(), heldKeyMode) to anyOk
+        }
     }
 
     private fun summarizeUsageWindowFromSeries(

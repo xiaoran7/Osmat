@@ -1,0 +1,339 @@
+/**
+ * Regression tests for local-direct snapshot_required event recovery,
+ * paginated has_more propagation, and verified host_generation reconciliation.
+ * Author: Tanner
+ */
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it } from 'vitest';
+import { fetchSessionEventsSince } from '@xiaoran7/agenthub-remote-core';
+import { LocalOsmatRunnerDirectClient } from '../src/local-runner-direct.js';
+import {
+  detectBindingHostGenerationMismatch,
+  translateLocalEventsResponse,
+} from '../src/local-runner-protocol.js';
+
+const JSON_HEADERS = { 'Content-Type': 'application/json' };
+
+describe('local-runner-protocol event & host_generation helpers', () => {
+  it('translates EventsAfter::SnapshotRequired to truncated:true and propagates has_more accurately', () => {
+    const snapReq = translateLocalEventsResponse(
+      { type: 'events', result: { status: 'snapshot_required', snapshot: { cursor: 120, sessions: [] } } },
+      'runner_1',
+      40,
+      200,
+      'hub_1',
+    );
+    expect(snapReq).toEqual({
+      handled: true,
+      status: 200,
+      body: {
+        ok: true,
+        local_direct: true,
+        truncated: true,
+        events: [],
+        cursor: 120,
+        server_cursor: 120,
+        has_more: false,
+      },
+    });
+
+    const snapReqTopCursor = translateLocalEventsResponse(
+      { status: 'snapshot_required', cursor: 88 },
+      'runner_1',
+      40,
+      200,
+    );
+    expect(snapReqTopCursor.body).toMatchObject({
+      truncated: true,
+      events: [],
+      cursor: 88,
+      server_cursor: 88,
+      has_more: false,
+    });
+
+    const saturated = translateLocalEventsResponse(
+      {
+        status: 'events',
+        cursor: 12,
+        events: [
+          { cursor: 11, payload: { type: 'event', event: { kind: 'item/delta', hub_session_id: 'hub_1' } } },
+          { cursor: 12, payload: { type: 'event', event: { kind: 'item/delta', hub_session_id: 'hub_1' } } },
+        ],
+      },
+      'runner_1',
+      10,
+      2,
+      'hub_1',
+    );
+    expect(saturated.body.has_more).toBe(true);
+    expect(saturated.body.truncated).toBeUndefined();
+
+    const explicitMore = translateLocalEventsResponse(
+      { status: 'events', cursor: 11, has_more: true, events: [{ cursor: 11, payload: { type: 'ready' } }] },
+      'runner_1',
+      10,
+      200,
+    );
+    expect(explicitMore.body.has_more).toBe(true);
+
+    const partial = translateLocalEventsResponse(
+      { status: 'events', cursor: 11, events: [{ cursor: 11, payload: { type: 'ready' } }] },
+      'runner_1',
+      10,
+      200,
+    );
+    expect(partial.body.has_more).toBe(false);
+  });
+
+  it('detects host_generation mismatches between cached status and live snapshot bindings', () => {
+    expect(detectBindingHostGenerationMismatch('gen-1', [])).toBe(false);
+    expect(detectBindingHostGenerationMismatch('gen-1', [{ hub_session_id: 'hub_1', host_generation: '  ' }])).toBe(false);
+    expect(detectBindingHostGenerationMismatch('gen-1', [{ hub_session_id: 'hub_1', host_generation: 'gen-1' }])).toBe(false);
+    expect(
+      detectBindingHostGenerationMismatch('gen-1', [
+        { hub_session_id: 'hub_1', host_generation: 'gen-1' },
+        { hub_session_id: 'hub_2', host_generation: 'gen-2' },
+      ]),
+    ).toBe(true);
+    expect(
+      detectBindingHostGenerationMismatch('gen-2', [
+        { hub_session_id: 'hub_old', host_generation: 'gen-1' },
+        { hub_session_id: 'hub_new', host_generation: 'gen-2' },
+      ]),
+    ).toBe(true);
+  });
+});
+
+describe('LocalOsmatRunnerDirectClient event recovery and verified host_generation reconciliation', () => {
+  const servers: Array<ReturnType<typeof createServer>> = [];
+
+  afterEach(async () => {
+    await Promise.all(
+      servers.splice(0).map(
+        (srv) =>
+          new Promise<void>((resolve) => {
+            srv.close(() => resolve());
+          }),
+      ),
+    );
+  });
+
+  it('recovers from snapshot_required and drains saturated event pages without stalling or dropping events', async () => {
+    const runnerId = 'runner_events_recovery';
+    const seenAfter: number[] = [];
+
+    const mockRunner = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === '/api/events') {
+        const after = Number(url.searchParams.get('after') ?? '0');
+        seenAfter.push(after);
+        res.writeHead(200, JSON_HEADERS);
+        if (after === 50) {
+          res.end(JSON.stringify({
+            type: 'events',
+            result: { status: 'snapshot_required', snapshot: { cursor: 100, sessions: [] } },
+          }));
+          return;
+        }
+        if (after === 0) {
+          res.end(JSON.stringify({
+            type: 'events',
+            result: {
+              status: 'events',
+              cursor: 2,
+              events: [
+                { cursor: 1, payload: { type: 'event', event: { kind: 'turn/started', hub_session_id: 'hub_1' } } },
+                { cursor: 2, payload: { type: 'event', event: { kind: 'item/delta', hub_session_id: 'hub_1', delta: 'a' } } },
+              ],
+            },
+          }));
+          return;
+        }
+        res.end(JSON.stringify({
+          type: 'events',
+          result: {
+            status: 'events',
+            cursor: 3,
+            events: [
+              { cursor: 3, payload: { type: 'event', event: { kind: 'turn/completed', hub_session_id: 'hub_1' } } },
+            ],
+          },
+        }));
+        return;
+      }
+      res.writeHead(404, JSON_HEADERS);
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+    servers.push(mockRunner);
+    await new Promise<void>((done) => mockRunner.listen(0, '127.0.0.1', () => done()));
+    const port = (mockRunner.address() as AddressInfo).port;
+
+    const client = new LocalOsmatRunnerDirectClient({
+      runnerSidecar: {
+        getStatus: async () => ({ running: true, port, deviceId: runnerId, hostGeneration: 'gen-2' }),
+        getCandidateLocalWebTokens: () => [],
+      } as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'],
+      productStore: {} as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['productStore'],
+    });
+
+    let accumulated: Array<{ cursor: number; payload: Record<string, unknown> }> = [];
+    const syncRes = await fetchSessionEventsSince({
+      startCursor: 50,
+      pageLimit: 200,
+      getAccumulated: () => accumulated as never,
+      setAccumulated: (next) => { accumulated = next as never; },
+      requestPage: async (pageAfter) => {
+        const res = await client.fetchLocalEventsFallback(runnerId, pageAfter, 2, 'hub_1');
+        return {
+          events: (res.body.events as Array<{ cursor: number; payload: Record<string, unknown> }>) ?? [],
+          truncated: res.body.truncated === true,
+          has_more: res.body.has_more === true,
+        } as never;
+      },
+    });
+
+    expect(syncRes.truncatedReset).toBe(true);
+    expect(syncRes.nextHttpCursor).toBe(3);
+    expect(seenAfter).toEqual([50, 0, 2]);
+    expect(accumulated.map((e) => e.cursor)).toEqual([1, 2, 3]);
+  });
+
+  it('prefers the latest verified runner status across true restarts, mixed old/new bindings, and unchanged refreshes', async () => {
+    const runnerId = 'runner_gen_reconcile';
+    let cachedGen = 'gen-1';
+    let liveVerifiedGen: string | null = 'gen-2';
+    let snapshotSessions: Array<Record<string, unknown>> = [];
+    let invalidateCount = 0;
+    const forceCalls: boolean[] = [];
+
+    const mockRunner = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === '/api/snapshot') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({
+          cursor: 15,
+          sessions: snapshotSessions,
+          pending_approvals: [],
+          pending_questions: [],
+        }));
+        return;
+      }
+      res.writeHead(404, JSON_HEADERS);
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+    servers.push(mockRunner);
+    await new Promise<void>((done) => mockRunner.listen(0, '127.0.0.1', () => done()));
+    const port = (mockRunner.address() as AddressInfo).port;
+
+    const client = new LocalOsmatRunnerDirectClient({
+      runnerSidecar: {
+        invalidateStatusCache: () => {
+          invalidateCount += 1;
+        },
+        getStatus: async (force = false) => {
+          forceCalls.push(force);
+          if (force) {
+            if (!liveVerifiedGen) {
+              return { running: false, port, deviceId: runnerId, deviceName: 'Dev PC', hostGeneration: '' };
+            }
+            cachedGen = liveVerifiedGen;
+          }
+          return { running: true, port, deviceId: runnerId, deviceName: 'Dev PC', hostGeneration: cachedGen };
+        },
+        getCandidateLocalWebTokens: () => [],
+      } as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'],
+      productStore: {} as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['productStore'],
+    });
+
+    const makeSession = (hubId: string, gen: string) => ({
+      hub_session_id: hubId,
+      agent: 'codex',
+      provider_session_id: `01950000-0000-7000-8000-${hubId.slice(-12).padStart(12, '0')}`,
+      host_generation: gen,
+      execution_state: 'idle',
+      control_connected: false,
+    });
+
+    // 1. True restart: stale cached gen-1 + live binding gen-2 -> force refresh verifies gen-2
+    cachedGen = 'gen-1';
+    liveVerifiedGen = 'gen-2';
+    snapshotSessions = [makeSession('hub_codex_1', 'gen-2')];
+    const restarted = await client.enrichRemoteSessionsResponse(
+      200,
+      { ok: true, runners: [{ runner_id: runnerId, online: true, hello: { host_generation: 'gen-1' } }], sessions: [] },
+      false,
+    );
+    expect(restarted.status).toBe(200);
+    const restartedRunner = (restarted.body.runners as Array<Record<string, unknown>>)[0]!;
+    const restartedSession = (restarted.body.sessions as Array<Record<string, unknown>>)[0]!;
+    expect(restartedRunner.host_generation).toBe('gen-2');
+    expect((restartedRunner.hello as Record<string, unknown>).host_generation).toBe('gen-2');
+    expect((restartedSession.binding as Record<string, unknown>).host_generation).toBe('gen-2');
+    expect(invalidateCount).toBe(1);
+    expect(forceCalls).toEqual([false, true]);
+
+    // 2. Mixed old/new bindings while runner is already gen-2: old gen-1 listed first must NOT downgrade runner to gen-1
+    cachedGen = 'gen-2';
+    liveVerifiedGen = 'gen-2';
+    snapshotSessions = [makeSession('hub_old_1', 'gen-1'), makeSession('hub_new_2', 'gen-2')];
+    forceCalls.length = 0;
+    client.invalidateAccountCaches();
+    const mixedAlreadyNew = await client.enrichRemoteSessionsResponse(
+      200,
+      { ok: true, runners: [{ runner_id: runnerId, online: true, hello: { host_generation: 'gen-2' } }], sessions: [] },
+      false,
+    );
+    const mixedNewRunner = (mixedAlreadyNew.body.runners as Array<Record<string, unknown>>)[0]!;
+    expect(mixedNewRunner.host_generation).toBe('gen-2');
+    expect((mixedNewRunner.hello as Record<string, unknown>).host_generation).toBe('gen-2');
+    expect(forceCalls).toEqual([false, true]);
+
+    // 3. Mixed old/new bindings after true restart (stale cached gen-1): force refresh advances runner to gen-2
+    cachedGen = 'gen-1';
+    liveVerifiedGen = 'gen-2';
+    snapshotSessions = [makeSession('hub_old_1', 'gen-1'), makeSession('hub_new_2', 'gen-2')];
+    forceCalls.length = 0;
+    client.invalidateAccountCaches();
+    const mixedRestarted = await client.enrichRemoteSessionsResponse(
+      200,
+      { ok: true, runners: [{ runner_id: runnerId, online: true, hello: { host_generation: 'gen-1' } }], sessions: [] },
+      false,
+    );
+    const mixedRestartedRunner = (mixedRestarted.body.runners as Array<Record<string, unknown>>)[0]!;
+    expect(mixedRestartedRunner.host_generation).toBe('gen-2');
+    expect((mixedRestartedRunner.hello as Record<string, unknown>).host_generation).toBe('gen-2');
+    expect(forceCalls).toEqual([false, true]);
+
+    // 4. Refresh confirms generation unchanged (runner is gen-2, only stale gen-1 binding present): stays gen-2
+    cachedGen = 'gen-2';
+    liveVerifiedGen = 'gen-2';
+    snapshotSessions = [makeSession('hub_stale_only', 'gen-1')];
+    forceCalls.length = 0;
+    client.invalidateAccountCaches();
+    const unchanged = await client.enrichRemoteSessionsResponse(
+      200,
+      { ok: true, runners: [{ runner_id: runnerId, online: true, hello: { host_generation: 'gen-2' } }], sessions: [] },
+      false,
+    );
+    const unchangedRunner = (unchanged.body.runners as Array<Record<string, unknown>>)[0]!;
+    expect(unchangedRunner.host_generation).toBe('gen-2');
+    expect((unchangedRunner.hello as Record<string, unknown>).host_generation).toBe('gen-2');
+    expect(forceCalls).toEqual([false, true]);
+
+    // 5. Refresh fails to verify live status (returns null): keeps last verified status gen-2 instead of stale binding gen-1
+    cachedGen = 'gen-2';
+    liveVerifiedGen = null;
+    snapshotSessions = [makeSession('hub_stale_only', 'gen-1')];
+    forceCalls.length = 0;
+    client.invalidateAccountCaches();
+    const refreshUnavailable = await client.enrichRemoteSessionsResponse(
+      200,
+      { ok: true, runners: [{ runner_id: runnerId, online: true, hello: { host_generation: 'gen-2' } }], sessions: [] },
+      false,
+    );
+    const unavailableRunner = (refreshUnavailable.body.runners as Array<Record<string, unknown>>)[0]!;
+    expect(unavailableRunner.host_generation).toBe('gen-2');
+    expect(forceCalls).toEqual([false, true]);
+  });
+});

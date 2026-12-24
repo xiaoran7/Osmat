@@ -22,20 +22,25 @@ import {
   applyAcceptedTurnStartToSessions,
   applyDispatchOutcomeToOptimisticPrompt,
   buildLaunchWorkspaceCommands,
-  buildResolvedCandidateSession,
   buildSendPromptCommand,
   canApplyTurnStart,
   canInterruptAfterStart,
-  createOptimisticCandidateSession,
   executeUnknownOutcomeRetry,
+  getOrCreateApprovalCmdId,
   hasPendingAsyncStart,
   isUnknownOutcomeError,
-  reconcileUnknownCandidateConnect,
-  resolveCandidateConnectCommand,
   retainUnreconciled,
-  upsertCandidateSession,
+  settleApprovalDispatch,
 } from '../lib/remoteCommandRetry';
-import { resolveCandidateConnectPlan, resolveWireWorkspaceId } from '../lib/agenthubSessionTree';
+import {
+  createOptimisticCandidateSession,
+  executeCandidateConnect,
+  prunePendingCandidateSessions,
+  resolvePendingCandidatePlan,
+  upsertCandidateSession,
+  type PendingCandidateConnect,
+} from '../lib/remoteCandidateConnect';
+import { resolveWireWorkspaceId } from '../lib/agenthubSessionTree';
 import { findRemoteModel, resolveRemoteAgentModelOptions, resolveRemoteEffort } from '../lib/agenthubWorkspaceFormat';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { rememberSentImages } from './remotePromptImages';
@@ -108,7 +113,7 @@ export interface UseAgentHubActionsParams {
   refreshSnapshot: (opts?: { silent?: boolean; forceHello?: boolean }) => Promise<void>;
   refreshActiveHistory: (forceFull?: boolean, opts?: { background?: boolean }) => Promise<void>;
   idempotencyRef: MutableRefObject<ReturnType<typeof createIdempotencyGuard>>;
-  timersRef: MutableRefObject<ReturnType<typeof createTimerBag>>;
+  timersRef: MutableRefObject<Pick<ReturnType<typeof createTimerBag>, 'schedule' | 'clearAll'>>;
   onToastRef: MutableRefObject<(message: string) => void>;
   migrateAttachments?: (fromTarget: ActiveRemoteTarget, toTarget: ActiveRemoteTarget) => void;
   draftScope?: DraftScopeIdentity;
@@ -143,7 +148,8 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   const [commands, setCommands] = useState<PendingCommand[]>([]);
   const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
   const retryingPromptIdsRef = useRef<Set<string>>(new Set());
-  const candidateCmdIdsRef = useRef<Map<string, string>>(new Map());
+  const approvalCmdIdsRef = useRef<Map<string, string>>(new Map());
+  const candidateCmdIdsRef = useRef<Map<string, PendingCandidateConnect>>(new Map());
   const fallbackConnectionEpochRef = useRef<number>(0);
   const activeConnectionEpochRef = connectionEpochRef ?? fallbackConnectionEpochRef;
   const activeCommands = commands.filter(item =>
@@ -154,8 +160,12 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     setResolvingIds((prev) => (prev.size === 0 ? prev : new Set()));
     setLaunchingKey(null);
     retryingPromptIdsRef.current.clear();
-    candidateCmdIdsRef.current.clear();
-  }, []);
+    approvalCmdIdsRef.current.clear();
+    if (candidateCmdIdsRef.current.size > 0) {
+      sessionsRef.current = prunePendingCandidateSessions(sessionsRef.current, candidateCmdIdsRef.current);
+      candidateCmdIdsRef.current.clear();
+    }
+  }, [sessionsRef]);
   const dispatch = useCallback((...args: Parameters<typeof dispatchRemoteCommand>) => {
     const [runnerId, hubSessionId, , command, id] = args;
     const epoch = activeConnectionEpochRef.current;
@@ -295,13 +305,14 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       cand: RemoteDiscoveryCandidate,
       opts?: { onOptimisticOpen?: (runnerId: string, hubSessionId: string) => void },
     ) => {
-      const plan = resolveCandidateConnectPlan({
+      const { candPidLower, candCmdKey, pending, plan } = resolvePendingCandidatePlan({
         runner,
-        candidate: cand,
+        cand,
         sessions: sessionsRef.current,
-        makeFallbackHubId: () => makeClientCmdId(),
+        pendingMap: candidateCmdIdsRef.current,
       });
       if (plan.kind === 'existing') {
+        if (candCmdKey) candidateCmdIdsRef.current.delete(candCmdKey);
         navigationEpochRef.current += 1;
         setActiveTarget({ runnerId: runner.id, hubSessionId: plan.hubSessionId });
         opts?.onOptimisticOpen?.(runner.id, plan.hubSessionId);
@@ -314,65 +325,58 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const guardKey = `resume:${runner.id}:${cand.providerSessionId}`;
       if (!idempotencyRef.current.tryAcquire(guardKey)) return null;
       const connEpoch = activeConnectionEpochRef.current;
-      const navEpoch = ++navigationEpochRef.current;
       const targetHubId = plan.hubSessionId;
-      const candPidLower = cand.providerSessionId.trim().toLowerCase();
+      const updateSessions = (fn: (prev: RemoteSessionInfo[]) => RemoteSessionInfo[]) => {
+        sessionsRef.current = fn(sessionsRef.current);
+        setSessions((prev) => {
+          const next = fn(prev);
+          sessionsRef.current = next;
+          return next;
+        });
+      };
+      const scheduleSnap = () => timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 700);
       setLaunchingKey(cand.providerSessionId);
 
       // Immediately switch main stage into loading state (zero sidebar "正在打开…" delay)
       const initialOptimisticSession = createOptimisticCandidateSession(runner, cand, targetHubId);
-      setSessions((prev) => upsertCandidateSession(prev, initialOptimisticSession, targetHubId, candPidLower));
+      updateSessions((prev) => upsertCandidateSession(prev, initialOptimisticSession, targetHubId, candPidLower));
+      const prevEpoch = navigationEpochRef.current;
       setActiveTarget({ runnerId: runner.id, hubSessionId: targetHubId });
       opts?.onOptimisticOpen?.(runner.id, targetHubId);
+      const navEpoch = navigationEpochRef.current === prevEpoch ? ++navigationEpochRef.current : navigationEpochRef.current;
 
       let succeeded = false;
-      const candCmdKey = `${runner.id}::${targetHubId}`;
-      const connectCmdId = candidateCmdIdsRef.current.get(candCmdKey) ?? makeClientCmdId();
-      candidateCmdIdsRef.current.set(candCmdKey, connectCmdId);
       try {
-        const res = await dispatchRemoteCommand(
-          runner.id, targetHubId, runner.hostGeneration,
-          resolveCandidateConnectCommand(plan.command, cand, runner),
-          connectCmdId,
-        );
-        if (connEpoch !== activeConnectionEpochRef.current) return null;
-        const reconciled = !res.ok && isUnknownOutcomeError(res.errorCode)
-          ? await reconcileUnknownCandidateConnect({ runnerId: runner.id, hubSessionId: targetHubId, clientCmdId: connectCmdId })
-          : null;
-        if (connEpoch !== activeConnectionEpochRef.current) return null;
-        if (res.ok || reconciled?.status === 'reconciled') {
-          candidateCmdIdsRef.current.delete(candCmdKey);
+        const outcome = await executeCandidateConnect({
+          runner, cand, targetHubId, planCommand: plan.command, initialSession: initialOptimisticSession,
+          candCmdKey, pending, pendingMap: candidateCmdIdsRef.current,
+          isStaleConnection: () => connEpoch !== activeConnectionEpochRef.current,
+        });
+        if (!outcome) return null;
+        if (outcome.status === 'connected') {
           succeeded = true;
           triggerTactileFeedback('confirm');
-          const { authoritativeHubId, resolvedSession } = buildResolvedCandidateSession({
-            initial: initialOptimisticSession,
-            runner,
-            cand,
-            targetHubId,
-            receiptBinding: reconciled?.status === 'reconciled' ? reconciled.binding : res.data?.receipt?.result?.binding,
-            responseHubSessionId: res.data?.hub_session_id,
-          });
-          setSessions((prev) => upsertCandidateSession(prev, resolvedSession, targetHubId, candPidLower));
-          if (navEpoch !== navigationEpochRef.current) {
-            timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 700);
-            return null;
-          }
-          if (authoritativeHubId !== targetHubId) {
-            setActiveTarget({ runnerId: runner.id, hubSessionId: authoritativeHubId });
-            opts?.onOptimisticOpen?.(runner.id, authoritativeHubId);
+          updateSessions((prev) => upsertCandidateSession(prev, outcome.resolvedSession, targetHubId, candPidLower));
+          scheduleSnap();
+          if (navEpoch !== navigationEpochRef.current) return null;
+          if (outcome.authoritativeHubId !== targetHubId) {
+            setActiveTarget({ runnerId: runner.id, hubSessionId: outcome.authoritativeHubId });
+            opts?.onOptimisticOpen?.(runner.id, outcome.authoritativeHubId);
           } else {
             void refreshActiveHistory(false, { background: false });
           }
-          timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 700);
-          return authoritativeHubId;
+          return outcome.authoritativeHubId;
         }
-        if (!isUnknownOutcomeError(res.errorCode) || reconciled?.status === 'failed') candidateCmdIdsRef.current.delete(candCmdKey);
-        setSessions((prev) => prev.filter((s) => !(s.runnerId === runner.id && s.hubSessionId === targetHubId)));
-        if (navEpoch === navigationEpochRef.current) {
-          setActiveTarget((prev) => (prev && prev.runnerId === runner.id && prev.hubSessionId === targetHubId ? null : prev));
+        if (outcome.status === 'unknown') {
+          scheduleSnap();
+        } else {
+          updateSessions((prev) => prev.filter((s) => !(s.runnerId === runner.id && s.hubSessionId === targetHubId)));
+          if (navEpoch === navigationEpochRef.current) {
+            setActiveTarget((prev) => (prev && prev.runnerId === runner.id && prev.hubSessionId === targetHubId ? null : prev));
+          }
         }
         triggerTactileFeedback('reject');
-        onToastRef.current(res.errorMessage ?? '打开远端会话失败');
+        onToastRef.current(outcome.errorMessage);
         return null;
       } finally {
         if (connEpoch === activeConnectionEpochRef.current) {
@@ -662,6 +666,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const guardKey = `approval:${key}`;
       if (!idempotencyRef.current.tryAcquire(guardKey)) return false;
 
+      const clientCmdId = getOrCreateApprovalCmdId(approvalCmdIdsRef.current, key, approved, makeClientCmdId);
       setResolvingIds((prev) => new Set(prev).add(key));
       const epoch = activeConnectionEpochRef.current;
       let succeeded = false;
@@ -670,32 +675,20 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           action: 'resolve_approval',
           approval_id: approval.approvalId,
           approved,
-        });
+        }, clientCmdId);
         if (epoch !== activeConnectionEpochRef.current) return false;
         timersRef.current.schedule(`approval:${rid}`, () => {
           void refreshSnapshot({ silent: true, forceHello: true });
           void refreshActiveHistory(false, { background: true });
         }, 500);
-        if (res.ok || res.errorCode === 'approval_not_pending' || res.errorCode === 'command_outcome_unknown') {
-          succeeded = true;
-          const removeApproval = () => setGlobalApprovals((prev) =>
-            removeApprovalFromMap(prev, key, rid, approval.hubSessionId, approval.turnId));
-          if (res.errorCode === 'approval_not_pending') {
-            triggerTactileFeedback('light');
-            removeApproval();
-            onToastRef.current('该审批已在其他端处理或已失效');
-            return 'already_resolved';
-          }
-          if (res.data?.receipt?.status !== 'accepted') {
-            triggerTactileFeedback('tick');
-            return 'pending';
-          }
-          triggerTactileFeedback(approved ? 'confirm' : 'light');
-          removeApproval();
-          return 'confirmed';
+        const settled = settleApprovalDispatch(approvalCmdIdsRef.current, key, approved, res);
+        succeeded = settled.succeeded;
+        triggerTactileFeedback(settled.tactile);
+        if (settled.removeApproval) {
+          setGlobalApprovals((prev) => removeApprovalFromMap(prev, key, rid, approval.hubSessionId, approval.turnId));
         }
-        triggerTactileFeedback('reject');
-        return false;
+        if (settled.toast) onToastRef.current(settled.toast);
+        return settled.outcome;
       } finally {
         if (epoch === activeConnectionEpochRef.current) {
           idempotencyRef.current.release(guardKey, succeeded);
