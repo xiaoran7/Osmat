@@ -5,7 +5,7 @@
  *   above the virtual keyboard when `更多偏好` is expanded.
  * Author: Tanner
  */
-import { useCallback, useLayoutEffect, useState, type CSSProperties, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import type { ModelStrengthProfile } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
@@ -273,6 +273,147 @@ export function useComposerPopoverStyle({
   }, [anchorRef, composerCardRef, isMobile, desiredDesktopWidth, align]);
   useComposerReflow(open, anchorRef, composerCardRef, measure);
   return open ? style : null;
+}
+
+function isHiddenInPopover(el: HTMLElement, container: HTMLElement): boolean {
+  let node: HTMLElement | null = el;
+  while (node && node !== container) {
+    if (node.hidden) return true;
+    const parent: HTMLElement | null = node.parentElement;
+    if (parent && parent.tagName === 'DETAILS' && !(parent as HTMLDetailsElement).open && node.tagName !== 'SUMMARY') {
+      return true;
+    }
+    node = parent;
+  }
+  return false;
+}
+
+function queryVisiblePopoverElement(container: HTMLElement, selector: string): HTMLElement | null {
+  for (const el of container.querySelectorAll<HTMLElement>(selector)) {
+    if (!isHiddenInPopover(el, container)) return el;
+  }
+  return null;
+}
+
+export function findInitialPopoverFocusTarget(container: HTMLElement): HTMLElement | null {
+  return (
+    queryVisiblePopoverElement(container, 'input[type="search"]:not(:disabled)') ??
+    queryVisiblePopoverElement(
+      container,
+      'button[aria-checked="true"]:not(:disabled), button[aria-selected="true"]:not(:disabled), button[aria-pressed="true"]:not(:disabled)',
+    ) ??
+    queryVisiblePopoverElement(container, 'input[type="range"]:not(:disabled)') ??
+    queryVisiblePopoverElement(container, 'button:not(:disabled)')
+  );
+}
+
+function resolveTriggerElement(trigger: HTMLElement | null | undefined): HTMLElement | null {
+  if (!trigger) return null;
+  if (trigger.tagName === 'BUTTON' || trigger.tabIndex >= 0) return trigger;
+  return trigger.querySelector<HTMLElement>('button:not(:disabled)') ?? trigger;
+}
+
+export interface ComposerPopoverFocusOptions {
+  open: boolean;
+  ready?: boolean;
+  containerRef: RefObject<HTMLElement | null>;
+  triggerRef?: RefObject<HTMLElement | null>;
+  focusKey?: string | number | boolean | null;
+  onEscape?: () => void;
+}
+
+export function useComposerPopoverFocus({
+  open,
+  ready = true,
+  containerRef,
+  triggerRef,
+  focusKey,
+  onEscape,
+}: ComposerPopoverFocusOptions): void {
+  const onEscapeRef = useRef(onEscape);
+  onEscapeRef.current = onEscape;
+  const triggerRefLatest = useRef(triggerRef);
+  triggerRefLatest.current = triggerRef;
+  const keyboardDismissRef = useRef(false);
+  const pointerOutsideRef = useRef(false);
+  const fallbackTriggerRef = useRef<HTMLElement | null>(null);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    keyboardDismissRef.current = false;
+    pointerOutsideRef.current = false;
+    fallbackTriggerRef.current = typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      const container = containerRef.current;
+      pointerOutsideRef.current = Boolean(target && container && !container.contains(target));
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('pointerdown', onPointerDown, true);
+    }
+
+    return () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('pointerdown', onPointerDown, true);
+      }
+      const container = containerRef.current;
+      const active = typeof document !== 'undefined' ? document.activeElement : null;
+      const focusInside = Boolean(container && active && container.contains(active));
+      const shouldRestore = keyboardDismissRef.current || (focusInside && !pointerOutsideRef.current);
+      keyboardDismissRef.current = false;
+      pointerOutsideRef.current = false;
+      if (!shouldRestore) return;
+      const trigger = resolveTriggerElement(triggerRefLatest.current?.current) ?? fallbackTriggerRef.current;
+      if (trigger && trigger.isConnected !== false && !(trigger as HTMLButtonElement).disabled) {
+        trigger.focus();
+      }
+    };
+  }, [open, containerRef]);
+
+  useLayoutEffect(() => {
+    if (!open || !ready) return;
+    const container = containerRef.current;
+    if (!container) return;
+    keyboardDismissRef.current = false;
+    findInitialPopoverFocusTarget(container)?.focus();
+  }, [open, ready, focusKey, containerRef]);
+
+  useEffect(() => {
+    if (!open || !ready) return;
+    const container = containerRef.current;
+    if (!container) return;
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Escape') {
+        keyboardDismissRef.current = true;
+        pointerOutsideRef.current = false;
+        if (onEscapeRef.current) {
+          event.preventDefault();
+          onEscapeRef.current();
+        }
+        return;
+      }
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+      const target = event.target as HTMLElement | null;
+      if (!target || target.tagName !== 'BUTTON') return;
+      const items = Array.from(container.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'))
+        .filter((item) => !isHiddenInPopover(item, container));
+      const index = items.indexOf(target as HTMLButtonElement);
+      if (index < 0) return;
+      event.preventDefault();
+      if (event.key === 'Home') items[0]?.focus();
+      else if (event.key === 'End') items.at(-1)?.focus();
+      else items[(index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
+    };
+
+    container.addEventListener('keydown', onKeyDown);
+    return () => container.removeEventListener('keydown', onKeyDown);
+  }, [open, ready, containerRef]);
 }
 
 export function ComposerModelList({

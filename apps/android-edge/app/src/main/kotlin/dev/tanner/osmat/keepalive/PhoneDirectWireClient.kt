@@ -405,6 +405,8 @@ open class PhoneDirectWireClient(
 
         fun processParsedPayload(payload: JsonObject, frameEvent: String?) {
             val evType = payload["type"].strOrNull() ?: frameEvent.orEmpty()
+            if (protocol == WireProtocol.MESSAGES && evType == "ping") return
+            st.sawAnyFrame = true
 
             when (protocol) {
                 WireProtocol.MESSAGES -> when (evType) {
@@ -468,7 +470,16 @@ open class PhoneDirectWireClient(
                     "message_delta" -> {
                         payload["delta"].objOrNull()?.get("stop_reason").strOrNull()?.let { sr ->
                             st.sawAnthropicTerminal = true
-                            st.explicitStopReason = when (sr) { "max_tokens" -> "length"; "tool_use" -> "tool_use"; else -> "end_turn" }
+                            if (sr == "refusal") {
+                                if (st.streamError == null) st.streamError = "Anthropic stream refused response (stop_reason: refusal)"
+                                st.explicitStopReason = "error"
+                            } else {
+                                st.explicitStopReason = when (sr) {
+                                    "max_tokens", "model_context_window_exceeded" -> "length"
+                                    "tool_use" -> "tool_use"
+                                    else -> "end_turn"
+                                }
+                            }
                         }
                         val u = payload["usage"].objOrNull()
                         u?.get("input_tokens").intOrNull()?.let { st.inTokens = it }
@@ -493,6 +504,7 @@ open class PhoneDirectWireClient(
                     if (delta != null) {
                         (delta["reasoning_content"].strOrNull() ?: delta["reasoning"].strOrNull())?.let { st.emitThinking(it, trackReasoning = true) }
                         delta["content"].strOrNull()?.let(st::emitText)
+                        delta["refusal"].strOrNull()?.let(st::emitText)
                         val calls = delta["tool_calls"].arrOrNull()
                         calls?.forEachIndexed { arrPos, tcEl ->
                             val tcObj = tcEl.objOrNull() ?: return@forEachIndexed
@@ -532,10 +544,15 @@ open class PhoneDirectWireClient(
                     }
                     firstChoice?.get("finish_reason").strOrNull()?.takeIf { it.isNotEmpty() }?.let { fr ->
                         st.sawChatFinishOrDone = true
-                        st.explicitStopReason = when (fr) {
-                            "length" -> "length"
-                            "tool_calls", "function_call" -> "tool_use"
-                            else -> if (st.toolAccumulators.isNotEmpty() || st.emittedCalls.isNotEmpty()) "tool_use" else "end_turn"
+                        if (fr == "content_filter") {
+                            if (st.streamError == null) st.streamError = "Chat Completions stream blocked by content_filter"
+                            st.explicitStopReason = "error"
+                        } else {
+                            st.explicitStopReason = when (fr) {
+                                "length" -> "length"
+                                "tool_calls", "function_call" -> "tool_use"
+                                else -> if (st.toolAccumulators.isNotEmpty() || st.emittedCalls.isNotEmpty()) "tool_use" else "end_turn"
+                            }
                         }
                     }
                     val u = payload["usage"].objOrNull()
@@ -568,6 +585,7 @@ open class PhoneDirectWireClient(
             val frameEvent = currentEvent
             dataLines.clear()
             currentEvent = null
+            if (protocol == WireProtocol.MESSAGES && frameEvent == "ping") return
             val rawData = (if (snapshot.size == 1) snapshot[0] else snapshot.joinToString("\n")).trim()
             if (rawData.isEmpty()) return
             if (rawData == "[DONE]") {
@@ -578,7 +596,6 @@ open class PhoneDirectWireClient(
             }
             val joined = json.parseObjectOrNull(rawData)
             if (joined != null) {
-                st.sawAnyFrame = true
                 processParsedPayload(joined, frameEvent)
                 return
             }
@@ -593,7 +610,6 @@ open class PhoneDirectWireClient(
                         continue
                     }
                     json.parseObjectOrNull(item)?.let {
-                        st.sawAnyFrame = true
                         processParsedPayload(it, frameEvent)
                     }
                 }
@@ -653,10 +669,12 @@ open class PhoneDirectWireClient(
                 }
             }
         }
-        st.toolAccumulators.entries
-            .sortedWith(compareBy<Map.Entry<String, PhoneWireSseProcessors.ToolAccumulator>> { it.key.toIntOrNull() ?: Int.MAX_VALUE }.thenBy { it.key })
-            .forEach { (_, acc) -> finalizeCall(acc.id, acc.name, acc.args.toString(), acc.fallbackObj) }
-        remainingResponses.forEach { finalizeCall(it.id, it.name, it.doneArgs.ifEmpty { it.args.toString().ifEmpty { it.initialArgs } }, it.fallbackObj) }
+        if (st.streamError == null) {
+            st.toolAccumulators.entries
+                .sortedWith(compareBy<Map.Entry<String, PhoneWireSseProcessors.ToolAccumulator>> { it.key.toIntOrNull() ?: Int.MAX_VALUE }.thenBy { it.key })
+                .forEach { (_, acc) -> finalizeCall(acc.id, acc.name, acc.args.toString(), acc.fallbackObj) }
+            remainingResponses.forEach { finalizeCall(it.id, it.name, it.doneArgs.ifEmpty { it.args.toString().ifEmpty { it.initialArgs } }, it.fallbackObj) }
+        }
 
         val totalInput = when {
             protocol == WireProtocol.MESSAGES && (st.inTokens != null || st.cacheReadTokens != null || st.cacheWriteTokens != null) ->

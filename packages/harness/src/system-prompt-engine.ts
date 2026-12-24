@@ -369,6 +369,8 @@ function buildVolatileLayer(
 const PI_STRONG_CORE_TOOL_SET = new Set<string>(PI_STRONG_CORE_TOOLS);
 const OMO_WEAK_GUARDED_TOOL_SET = new Set<string>(OMO_WEAK_GUARDED_TOOLS);
 const MAX_PROMPT_CACHE_SESSIONS = 1024;
+const DEFAULT_MAX_BRANCHES_PER_SESSION = 16;
+const DEFAULT_BRANCH_KEY = '__default__';
 
 export function compileThreeTierSystemPrompt(
   params: CompileSystemPromptParams,
@@ -459,9 +461,10 @@ export function peekSessionPromptCache(
   cache: PromptCachePort,
   sessionId: string,
   params: CompileSystemPromptParams,
+  branchKey?: string,
 ): { configurationHash: string; prompt?: CompiledSystemPrompt; fromCache: boolean } {
   const configurationHash = computePromptConfigurationHash(params);
-  const cached = cache.get(sessionId);
+  const cached = cache.get(sessionId, branchKey);
   if (cached?.configurationHash === configurationHash) {
     return { configurationHash, prompt: cached, fromCache: true };
   }
@@ -473,15 +476,16 @@ function compileForSessionCache(
   sessionId: string,
   params: CompileSystemPromptParams,
   configurationHash: string,
+  branchKey?: string,
 ): CompiledSystemPrompt {
-  const cached = cache.get(sessionId);
+  const cached = cache.get(sessionId, branchKey);
   const memory = cached?.frozenMemorySnapshot
     ? snapshotFrozenMemory(cached.frozenMemorySnapshot)
     : params.memory;
   const prompt = compileThreeTierSystemPrompt({
     ...params,
     memory,
-    previousStablePrefixHash: params.previousStablePrefixHash ?? cache.getLastPrefixHash?.(sessionId),
+    previousStablePrefixHash: params.previousStablePrefixHash ?? cache.getLastPrefixHash?.(sessionId, branchKey),
   });
   prompt.configurationHash = configurationHash;
   return prompt;
@@ -491,56 +495,162 @@ export function previewSessionPrompt(
   cache: PromptCachePort,
   sessionId: string,
   params: CompileSystemPromptParams,
+  branchKey?: string,
 ): { prompt: CompiledSystemPrompt; fromCache: boolean } {
-  const peeked = peekSessionPromptCache(cache, sessionId, params);
+  const peeked = peekSessionPromptCache(cache, sessionId, params, branchKey);
   if (peeked.fromCache && peeked.prompt) return { prompt: peeked.prompt, fromCache: true };
-  const prompt = compileForSessionCache(cache, sessionId, params, peeked.configurationHash);
+  const prompt = compileForSessionCache(cache, sessionId, params, peeked.configurationHash, branchKey);
   return { prompt, fromCache: false };
 }
 
 // Memory stays session-frozen until compaction or explicit refresh; active skills & Git snapshot are hashed.
-export function getOrCompileSessionPrompt(cache: PromptCachePort, sessionId: string, params: CompileSystemPromptParams) {
-  const peeked = peekSessionPromptCache(cache, sessionId, params);
+export function getOrCompileSessionPrompt(
+  cache: PromptCachePort,
+  sessionId: string,
+  params: CompileSystemPromptParams,
+  branchKey?: string,
+) {
+  const peeked = peekSessionPromptCache(cache, sessionId, params, branchKey);
   if (peeked.fromCache && peeked.prompt) return { prompt: peeked.prompt, fromCache: true };
-  const prompt = compileForSessionCache(cache, sessionId, params, peeked.configurationHash);
-  cache.set(sessionId, prompt);
+  const prompt = compileForSessionCache(cache, sessionId, params, peeked.configurationHash, branchKey);
+  cache.set(sessionId, prompt, branchKey);
   return { prompt, fromCache: false };
 }
 
 /**
- * Session-scoped prompt cache ensuring mid-session `MEMORY.md` / `USER.md` or skill
- * mutations do NOT alter the live system prompt until compression or explicit reset.
+ * Branch-lineage-aware session prompt cache ensuring mid-session `MEMORY.md` / `USER.md` or skill
+ * mutations do NOT alter the live system prompt until compression or explicit reset, while keeping
+ * sibling branches isolated in bounded per-session LRU slots.
  */
 export class SessionPromptCache implements PromptCachePort {
-  private readonly cache = new Map<string, CompiledSystemPrompt>();
-  private readonly lastPrefixHashes = new Map<string, string>();
+  private readonly cache = new Map<string, Map<string, CompiledSystemPrompt>>();
+  private readonly lastPrefixHashes = new Map<string, Map<string, string>>();
+  private readonly sessionLastPrefixHashes = new Map<string, string>();
+  private readonly maxBranchesPerSession: number;
 
-  public get(sessionId: string): CompiledSystemPrompt | undefined {
-    return this.cache.get(sessionId);
+  constructor(options?: { maxBranchesPerSession?: number }) {
+    const rawCap = options?.maxBranchesPerSession ?? DEFAULT_MAX_BRANCHES_PER_SESSION;
+    this.maxBranchesPerSession = Math.max(1, Math.floor(Number.isFinite(rawCap) ? rawCap : DEFAULT_MAX_BRANCHES_PER_SESSION));
   }
 
-  public set(sessionId: string, prompt: CompiledSystemPrompt): void {
-    if (!this.cache.has(sessionId) && this.cache.size >= MAX_PROMPT_CACHE_SESSIONS) {
-      const oldest = this.cache.keys().next().value;
-      if (oldest !== undefined) {
-        this.cache.delete(oldest);
-        this.lastPrefixHashes.delete(oldest);
-      }
+  private normalizeBranchKey(branchKey?: string): string {
+    const trimmed = branchKey?.trim();
+    return trimmed ? trimmed : DEFAULT_BRANCH_KEY;
+  }
+
+  private touchSession(sessionId: string, branchMap: Map<string, CompiledSystemPrompt>): void {
+    this.cache.delete(sessionId);
+    this.cache.set(sessionId, branchMap);
+  }
+
+  private evictOverflowBranches(sessionId: string, branchMap: Map<string, CompiledSystemPrompt>): void {
+    const prefixMap = this.lastPrefixHashes.get(sessionId);
+    while (branchMap.size > this.maxBranchesPerSession) {
+      const oldestKey = branchMap.keys().next().value;
+      if (oldestKey === undefined) break;
+      branchMap.delete(oldestKey);
+      prefixMap?.delete(oldestKey);
     }
-    this.cache.set(sessionId, prompt);
-    this.lastPrefixHashes.set(sessionId, prompt.stablePrefixHash);
   }
 
-  public has(sessionId: string): boolean {
-    return this.cache.has(sessionId);
+  public get(sessionId: string, branchKey?: string): CompiledSystemPrompt | undefined {
+    const branchMap = this.cache.get(sessionId);
+    if (!branchMap || branchMap.size === 0) return undefined;
+    if (branchKey !== undefined) {
+      const key = this.normalizeBranchKey(branchKey);
+      const found = branchMap.get(key);
+      if (!found) return undefined;
+      branchMap.delete(key);
+      branchMap.set(key, found);
+      this.touchSession(sessionId, branchMap);
+      return found;
+    }
+    const defaultPrompt = branchMap.get(DEFAULT_BRANCH_KEY);
+    if (defaultPrompt) return defaultPrompt;
+    let latest: CompiledSystemPrompt | undefined;
+    for (const prompt of branchMap.values()) latest = prompt;
+    return latest;
   }
 
-  public getLastPrefixHash(sessionId: string): string | undefined {
-    return this.lastPrefixHashes.get(sessionId);
+  public set(sessionId: string, prompt: CompiledSystemPrompt, branchKey?: string): void {
+    let branchMap = this.cache.get(sessionId);
+    if (!branchMap) {
+      if (this.cache.size >= MAX_PROMPT_CACHE_SESSIONS) {
+        const oldest = this.cache.keys().next().value;
+        if (oldest !== undefined) {
+          this.cache.delete(oldest);
+          this.lastPrefixHashes.delete(oldest);
+          this.sessionLastPrefixHashes.delete(oldest);
+        }
+      }
+      branchMap = new Map<string, CompiledSystemPrompt>();
+      this.cache.set(sessionId, branchMap);
+    } else {
+      this.touchSession(sessionId, branchMap);
+    }
+    const key = this.normalizeBranchKey(branchKey);
+    branchMap.delete(key);
+    branchMap.set(key, prompt);
+    let prefixMap = this.lastPrefixHashes.get(sessionId);
+    if (!prefixMap) {
+      prefixMap = new Map<string, string>();
+      this.lastPrefixHashes.set(sessionId, prefixMap);
+    }
+    prefixMap.set(key, prompt.stablePrefixHash);
+    this.sessionLastPrefixHashes.set(sessionId, prompt.stablePrefixHash);
+    this.evictOverflowBranches(sessionId, branchMap);
   }
 
-  public invalidate(sessionId: string): boolean {
-    return this.cache.delete(sessionId);
+  public has(sessionId: string, branchKey?: string): boolean {
+    const branchMap = this.cache.get(sessionId);
+    if (!branchMap || branchMap.size === 0) return false;
+    if (branchKey === undefined) return true;
+    return branchMap.has(this.normalizeBranchKey(branchKey));
+  }
+
+  public getLastPrefixHash(sessionId: string, branchKey?: string): string | undefined {
+    if (branchKey !== undefined) {
+      const found = this.lastPrefixHashes.get(sessionId)?.get(this.normalizeBranchKey(branchKey));
+      if (found !== undefined) return found;
+    }
+    return this.sessionLastPrefixHashes.get(sessionId);
+  }
+
+  public advanceBranchKey(
+    sessionId: string,
+    fromBranchKey: string,
+    toBranchKey: string,
+    opts?: { keepFrom?: boolean },
+  ): boolean {
+    const fromKey = this.normalizeBranchKey(fromBranchKey);
+    const toKey = this.normalizeBranchKey(toBranchKey);
+    if (fromKey === toKey) return false;
+    const branchMap = this.cache.get(sessionId);
+    const existing = branchMap?.get(fromKey);
+    if (!branchMap || !existing) return false;
+    branchMap.delete(toKey);
+    branchMap.set(toKey, existing);
+    const prefixMap = this.lastPrefixHashes.get(sessionId);
+    const existingPrefix = prefixMap?.get(fromKey) ?? existing.stablePrefixHash;
+    if (prefixMap) prefixMap.set(toKey, existingPrefix);
+    if (!opts?.keepFrom) {
+      branchMap.delete(fromKey);
+      prefixMap?.delete(fromKey);
+    }
+    this.touchSession(sessionId, branchMap);
+    this.evictOverflowBranches(sessionId, branchMap);
+    return true;
+  }
+
+  public invalidate(sessionId: string, branchKey?: string): boolean {
+    const branchMap = this.cache.get(sessionId);
+    if (!branchMap) return false;
+    if (branchKey === undefined) {
+      return this.cache.delete(sessionId);
+    }
+    const deleted = branchMap.delete(this.normalizeBranchKey(branchKey));
+    if (branchMap.size === 0) this.cache.delete(sessionId);
+    return deleted;
   }
 
   public invalidateAll(): void {
@@ -550,19 +660,22 @@ export class SessionPromptCache implements PromptCachePort {
   public clear(): void {
     this.cache.clear();
     this.lastPrefixHashes.clear();
+    this.sessionLastPrefixHashes.clear();
   }
 
   public peek(
     sessionId: string,
     params: CompileSystemPromptParams,
+    branchKey?: string,
   ): { configurationHash: string; prompt?: CompiledSystemPrompt; fromCache: boolean } {
-    return peekSessionPromptCache(this, sessionId, params);
+    return peekSessionPromptCache(this, sessionId, params, branchKey);
   }
 
   public getOrCompile(
     sessionId: string,
     params: CompileSystemPromptParams,
+    branchKey?: string,
   ): { prompt: CompiledSystemPrompt; fromCache: boolean } {
-    return getOrCompileSessionPrompt(this, sessionId, params);
+    return getOrCompileSessionPrompt(this, sessionId, params, branchKey);
   }
 }

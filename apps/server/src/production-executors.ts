@@ -21,6 +21,7 @@ import type {
   TerminalExecRequest,
   TerminalExecResult,
   WireStreamFn,
+  WorkspaceOperations,
 } from '@osmat/protocol';
 import { globToRegExp } from '@osmat/harness';
 import { streamWireModelTurn } from '@osmat/plugins';
@@ -37,7 +38,6 @@ import { extractCodeOutlineFromText, searchWorkspaceSymbols } from './code-intel
 import { createProxyAwareServerFetch } from './outbound-http.js';
 import { killProcessTreeSafe } from './process-tree.js';
 import { executeSafeWebFetch, executeSafeWebSearch, stripHtmlToCleanText, validateSafePublicUrl } from './ssrf-fetch.js';
-import type { NodeWorkspaceOperations } from './workspace-ops.js';
 
 export { executeSafeWebFetch, executeSafeWebSearch, stripHtmlToCleanText, validateSafePublicUrl };
 
@@ -229,8 +229,13 @@ function resolveInitialSessionCwd(
   return clampCwdToWorkspace(workspaceRoot, target);
 }
 
+export type ServerHostToolWorkspace = Pick<WorkspaceOperations, 'readFile'> & {
+  readonly rootDir: string;
+  listFilePaths(subPath?: string): Promise<string[]>;
+};
+
 export interface InteractiveTerminalContext {
-  workspace: NodeWorkspaceOperations;
+  workspace: Pick<ServerHostToolWorkspace, 'rootDir'>;
   shellError?: (command: string) => string | undefined;
   sessionCwds: Map<string, string>;
   skipAdbProbe?: boolean;
@@ -398,7 +403,7 @@ export async function executeInteractiveTerminal(
 }
 
 export interface ServerHostToolHandlerOptions extends Partial<ExtendedHostToolHandlers> {
-  workspace: NodeWorkspaceOperations;
+  workspace: ServerHostToolWorkspace;
   shellError?: (command: string) => string | undefined;
   desktopBridge?: DesktopNativeBridge;
   sessionId?: string;

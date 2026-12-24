@@ -20,8 +20,9 @@ import {
   IconMoreHorizontal,
   IconRefresh,
 } from './Icons';
+import { createCopyFeedbackController } from './AgentHubMessageCard';
 import { LiveTurnProgress } from './LiveTurnProgress';
-import { MarkdownView, copyTextUniversal } from './MarkdownView';
+import { MarkdownView } from './MarkdownView';
 import { ThinkingBlock } from './TimelineToolGroupCard';
 
 function mapLiveTodosToPlanSteps(todos: ReadonlyArray<TodoChecklistItem>): PlanStepEntry[] {
@@ -116,18 +117,17 @@ export function MessageMoreMenu({ isEn, align, buttonClass, timestampLabel, mode
   );
 }
 
-export const MessageActionRow = memo(function MessageActionRow({
-  content, quoteLabel: _quoteLabel, entryId: _entryId, onQuote: _onQuote, onBranchEntry: _onBranchEntry,
-  onSendToDovet: _onSendToDovet, onRegenerate, onEditResend: _onEditResend, onRetry,
-  branchSiblingInfo, onSwitchBranch, align = 'start', timestampLabel, modelLabel, retryDisabled = false, compact = false,
-}: {
-  content: string; quoteLabel: string; entryId: string;
+interface MessageActionRowProps {
+  content: string;
+  quoteLabel: string;
+  entryId: string;
   onQuote?: (label: string, text: string) => void;
   onBranchEntry?: (entryId: string) => void;
   onSendToDovet?: () => Promise<boolean>;
   onRegenerate?: () => void;
   onEditResend?: () => void;
   onRetry?: () => void;
+  onRetryEntry?: (entryId: string, content: string) => void;
   branchSiblingInfo?: BranchSiblingInfo | null;
   onSwitchBranch?: (leafId: string) => void;
   align?: 'start' | 'end';
@@ -135,13 +135,59 @@ export const MessageActionRow = memo(function MessageActionRow({
   timestampLabel?: string;
   modelLabel?: string;
   retryDisabled?: boolean;
-}) {
+}
+
+function sameRenderedBranchInfo(a?: BranchSiblingInfo | null, b?: BranchSiblingInfo | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.index === b.index && a.total === b.total && a.prevLeafId === b.prevLeafId && a.nextLeafId === b.nextLeafId;
+}
+
+function areMessageActionRowPropsEqual(prev: MessageActionRowProps, next: MessageActionRowProps): boolean {
+  return (
+    prev.content === next.content &&
+    prev.quoteLabel === next.quoteLabel &&
+    prev.entryId === next.entryId &&
+    prev.onQuote === next.onQuote &&
+    prev.onBranchEntry === next.onBranchEntry &&
+    prev.onSendToDovet === next.onSendToDovet &&
+    prev.onRegenerate === next.onRegenerate &&
+    prev.onEditResend === next.onEditResend &&
+    prev.onRetry === next.onRetry &&
+    prev.onRetryEntry === next.onRetryEntry &&
+    prev.onSwitchBranch === next.onSwitchBranch &&
+    prev.align === next.align &&
+    prev.compact === next.compact &&
+    prev.timestampLabel === next.timestampLabel &&
+    prev.modelLabel === next.modelLabel &&
+    prev.retryDisabled === next.retryDisabled &&
+    sameRenderedBranchInfo(prev.branchSiblingInfo, next.branchSiblingInfo)
+  );
+}
+
+export const MessageActionRow = memo(function MessageActionRow({
+  content, quoteLabel, entryId, onQuote: _onQuote, onBranchEntry: _onBranchEntry,
+  onSendToDovet: _onSendToDovet, onRegenerate, onEditResend: _onEditResend, onRetry, onRetryEntry,
+  branchSiblingInfo, onSwitchBranch, align = 'start', timestampLabel, modelLabel, retryDisabled = false, compact = false,
+}: MessageActionRowProps) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
   const [copied, setCopied] = useState(false);
+  const copyCtrlRef = useRef<ReturnType<typeof createCopyFeedbackController> | null>(null);
+  useEffect(() => {
+    const ctrl = createCopyFeedbackController(setCopied);
+    copyCtrlRef.current = ctrl;
+    return () => {
+      ctrl.dispose();
+      if (copyCtrlRef.current === ctrl) copyCtrlRef.current = null;
+    };
+  }, []);
 
   const hasContent = /\S/.test(content);
-  const retryHandler = onRetry ?? onRegenerate;
+  const retryHandler = useMemo(() => {
+    if (onRetryEntry) return () => onRetryEntry(entryId, content);
+    return onRetry ?? onRegenerate;
+  }, [onRetryEntry, onRetry, onRegenerate, entryId, content]);
   const hasMeta = Boolean(timestampLabel || modelLabel);
   const showMoreMenu = Boolean(retryHandler || hasMeta || compact);
   const actions = (
@@ -180,7 +226,7 @@ export const MessageActionRow = memo(function MessageActionRow({
           className={compact ? 'msg-more-item' : `msg-action-btn is-icon-only${copied ? ' is-copied' : ''}`}
           aria-label={copied ? t.copiedBtn : t.copyBtn}
           title={copied ? t.copiedBtn : t.copyBtn}
-          onClick={() => void copyTextUniversal(content).then((ok) => { if (ok) { setCopied(true); window.setTimeout(() => setCopied(false), 1500); } })}
+          onClick={() => { void copyCtrlRef.current?.copy(content, quoteLabel); }}
         >
           {copied ? <IconCheck size={15} /> : <IconCopy size={15} />}
           {compact && (copied ? t.copiedBtn : t.copyBtn)}
@@ -199,7 +245,7 @@ export const MessageActionRow = memo(function MessageActionRow({
       ) : null}
     </div>
   );
-});
+}, areMessageActionRowPropsEqual);
 
 export function buildLiveToolSnapshots(
   activeTools: ActiveStreamingRun['activeTools'],

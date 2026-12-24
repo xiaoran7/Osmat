@@ -109,12 +109,12 @@ class DovetGatewayClient(
         enableAgentTools: Boolean? = null,
         notifyOnDeliver: Boolean? = null,
     ): DovetConfig {
-        val prevUrl = configStore.getSecret(KEY_SERVER_URL)?.trim().orEmpty()
+        val prevEffectiveUrl = configStore.getSecret(KEY_SERVER_URL)?.trim()?.ifEmpty { DEFAULT_SERVER_URL } ?: DEFAULT_SERVER_URL
         val nextUrl = serverUrl?.let { DovetGuards.normalizeBaseUrl(it) }
-        val originChanged = nextUrl != null &&
-            prevUrl.isNotEmpty() &&
-            nextUrl.isNotEmpty() &&
-            !HttpOriginGuard.isSameOrigin(prevUrl, nextUrl)
+        val nextEffectiveUrl = nextUrl?.ifEmpty { DEFAULT_SERVER_URL }
+        val originChanged = nextEffectiveUrl != null &&
+            prevEffectiveUrl != nextEffectiveUrl &&
+            !HttpOriginGuard.isSameOrigin(prevEffectiveUrl, nextEffectiveUrl)
 
         val effectiveAuthCode = authCode?.takeUnless { LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
         enabled?.let { configStore.putSecret(KEY_ENABLED, if (it) "true" else "false") }

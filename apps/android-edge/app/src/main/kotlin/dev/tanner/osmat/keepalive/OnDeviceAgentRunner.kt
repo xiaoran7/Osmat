@@ -543,7 +543,7 @@ class OnDeviceAgentRunner(
                 Thread.currentThread().isInterrupted
         }
         val (ok, rawOut) = if (call.name == "pc_list_devices" || call.name == "pc_control") {
-            crossDeviceBridge?.executePcTool(call.name, call.arguments, isCancelled)
+            crossDeviceBridge?.executePcTool(call.name, call.arguments, isCancelled, runControl?.onAbortableConnection)
                 ?: (false to """{"ok":false,"code":"CROSS_DEVICE_UNAVAILABLE","error":"Cross-device PC control bridge unavailable."}""")
         } else {
             OnDeviceAgentHelpers.executeOnDeviceTool(

@@ -16,8 +16,15 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
-import type { WorktreeSlotRecord, WorktreeSlotStatus } from '@osmat/protocol';
-import { normalizeCollabRelPath } from '@osmat/harness';
+import type {
+  FileChangeLedgerEntry,
+  WorkspaceDecisionRecord,
+  WorktreeConflictIntent,
+  WorktreeSlotRecord,
+  WorktreeSlotStatus,
+} from '@osmat/protocol';
+import { matchesCollabGlob, normalizeCollabRelPath } from '@osmat/harness';
+import type { SqliteDatabaseLike } from './product-sqlite-schema.js';
 import { createProtectedDataDirContext, resolveJailedWorkspacePath } from './workspace-jail.js';
 
 const DEFAULT_INCLUDE_FILES = ['.env', '.env.local'];
@@ -191,12 +198,58 @@ export const SLOTS_DDL_SQL = `
     additions INTEGER NOT NULL DEFAULT 0,
     deletions INTEGER NOT NULL DEFAULT 0,
     conflict_files_json TEXT NOT NULL DEFAULT '[]',
+    conflict_intents_json TEXT NOT NULL DEFAULT '[]',
     last_error TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_worktree_slots_repo ON worktree_slots(repo_key, status, created_at DESC);
 `;
+
+export function ensureSlotsSchema(db: SqliteDatabaseLike): void {
+  db.exec(SLOTS_DDL_SQL);
+  const cols = db.prepare('PRAGMA table_info(worktree_slots)').all();
+  if (!cols.some((col) => String(col.name ?? '') === 'conflict_intents_json')) {
+    db.exec("ALTER TABLE worktree_slots ADD COLUMN conflict_intents_json TEXT NOT NULL DEFAULT '[]'");
+  }
+}
+
+export interface ConflictIntentSource {
+  listRecentChanges(repoKey: string, relPath?: string, limit?: number): FileChangeLedgerEntry[];
+  listDecisions(repoKey: string, limit?: number): WorkspaceDecisionRecord[];
+}
+
+export function collectConflictIntents(
+  conflictFiles: readonly string[],
+  slot: Pick<WorktreeSlotRecord, 'repoKey' | 'agentId' | 'taskTitle' | 'intentSummary'>,
+  source: ConflictIntentSource,
+): WorktreeConflictIntent[] {
+  const decisions = source.listDecisions(slot.repoKey, 24);
+  const caseInsensitive = process.platform === 'win32';
+  const currentSummary = `[${slot.agentId || 'osmat'}: ${slot.taskTitle}] ${slot.intentSummary}`.trim();
+
+  return conflictFiles.map((relPath) => {
+    const summaries: string[] = [];
+    const seen = new Set<string>();
+    const addSummary = (raw: string) => {
+      const clean = raw.trim();
+      if (!clean || seen.has(clean)) return;
+      seen.add(clean);
+      summaries.push(clean);
+    };
+
+    for (const dec of decisions) {
+      if (dec.scopeGlobs.some((glob) => matchesCollabGlob(relPath, glob, caseInsensitive))) {
+        addSummary(dec.summary);
+      }
+    }
+    for (const entry of source.listRecentChanges(slot.repoKey, relPath, 3)) {
+      addSummary(`[${entry.authorLabel}: ${entry.taskTitle}] ${entry.intentSummary}`);
+    }
+    addSummary(currentSummary);
+    return { relPath, summaries };
+  });
+}
 
 function parseStrArray(raw: unknown): string[] {
   if (typeof raw !== 'string' || !raw.trim()) return [];
@@ -208,8 +261,30 @@ function parseStrArray(raw: unknown): string[] {
   }
 }
 
+function parseConflictIntents(raw: unknown): WorktreeConflictIntent[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: WorktreeConflictIntent[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const obj = item as { relPath?: unknown; summaries?: unknown };
+      const relPath = typeof obj.relPath === 'string' ? obj.relPath.trim() : '';
+      const summaries = Array.isArray(obj.summaries)
+        ? obj.summaries.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        : [];
+      if (relPath && summaries.length > 0) out.push({ relPath, summaries });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export function rowToSlot(row: Record<string, unknown>): WorktreeSlotRecord {
   const conflictFiles = parseStrArray(row.conflict_files_json);
+  const conflictIntents = parseConflictIntents(row.conflict_intents_json);
   return {
     slotId: String(row.slot_id),
     repoKey: String(row.repo_key),
@@ -230,6 +305,7 @@ export function rowToSlot(row: Record<string, unknown>): WorktreeSlotRecord {
     additions: Number(row.additions ?? 0),
     deletions: Number(row.deletions ?? 0),
     ...(conflictFiles.length > 0 ? { conflictFiles } : {}),
+    ...(conflictIntents.length > 0 ? { conflictIntents } : {}),
     ...(typeof row.last_error === 'string' && row.last_error ? { lastError: row.last_error } : {}),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),

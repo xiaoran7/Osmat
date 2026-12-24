@@ -444,3 +444,20 @@
   font-size: 13px;
   color: var(--remote-muted);
 }
+
+@media (pointer: coarse), (max-width: 700px) {
+  .mp-header-pill {
+    min-height: 44px;
+    height: auto;
+  }
+  .mp-tab-btn {
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 700px) {
+  .mp-header-pill {
+    max-width: 128px;
+    padding: 0 9px;
+  }
+}

@@ -6,9 +6,9 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { composerKey } from './composerPreferences';
-import { clearSessionRunUsage } from './ephemeralStores';
 import { safeSetStorage } from '../utils/experienceContinuity';
 import type {
+  CompiledSystemPrompt,
   DeclarativeMemoryState,
   EmbeddedAgentDescriptor,
   MemoryMutationResult,
@@ -63,6 +63,9 @@ import {
   withAndroidLoopbackAuth,
 } from './productSseClient';
 import { fetchProductSkills } from './productSkillsApi';
+import { createBranchSwitcher, type BranchSwitcherHooks } from './productBranchSwitcher';
+
+export { createBranchSwitcher, type BranchSwitcherHooks };
 
 export const SIDEBAR_WIDTH_KEY = 'osmat-sidebar-width';
 export const SIDEBAR_COLLAPSED_KEY = 'osmat-sidebar-collapsed';
@@ -348,31 +351,6 @@ export function pruneCachedSessionEntries(
   return changed ? pruned : sessions;
 }
 
-// Serialize PATCH requests for each session so the last selection also wins on the server.
-export function createBranchSwitcher(
-  setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>, pushToast: (message: string) => void,
-) {
-  const pending = new Map<string, Promise<void>>();
-  return async (sessionId: string, leafId: string) => {
-    const sid = sessionId.trim(), leaf = leafId.trim();
-    if (!sid || !leaf) return;
-    const save = async () => {
-      const updated = await updateProductSession(sid, { activeLeafId: leaf }).catch(() => null);
-      if (!updated || updated.sessionId !== sid || updated.activeLeafId !== leaf) {
-        pushToast('切换分支失败，请重试');
-        return;
-      }
-      clearSessionRunUsage(sid);
-      setSessions(prev => prev.map(s => s.sessionId === sid ? { ...s, activeLeafId: leaf } : s));
-    };
-    const previous = pending.get(sid);
-    const request = previous ? previous.then(save) : save();
-    pending.set(sid, request);
-    await request;
-    if (pending.get(sid) === request) pending.delete(sid);
-  };
-}
-
 export function useProductStoreAux(params: {
   connectionMode: ConnectionRuntimeMode;
   bootstrapSeq?: number;
@@ -381,17 +359,28 @@ export function useProductStoreAux(params: {
   workspaceExplicitlyClearedRef?: MutableRefObject<boolean>;
   setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
   activeSessionIdRef: MutableRefObject<string>;
+  setCompiledPrompt?: Dispatch<SetStateAction<CompiledSystemPrompt | null>>;
+  refreshCompiledPromptRef?: MutableRefObject<(invalidate?: boolean, overrideLeafId?: string | null) => Promise<void>>;
   setHostCapabilities: Dispatch<SetStateAction<ProductHostCapabilities>>;
   addQuote: (label: string, text: string) => void;
   pushToast: (message: string, actionLabel?: string, onAction?: () => void) => void;
 }) {
   const {
     connectionMode, bootstrapSeq = 0, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
-    setSessions, activeSessionIdRef, setHostCapabilities, addQuote, pushToast,
+    setSessions, activeSessionIdRef, setCompiledPrompt, refreshCompiledPromptRef,
+    setHostCapabilities, addQuote, pushToast,
   } = params;
 
   const [agents, setAgents] = useState<EmbeddedAgentDescriptor[]>([]);
-  const switchSessionBranchLeaf = useMemo(() => createBranchSwitcher(setSessions, pushToast), [setSessions, pushToast]);
+  const switchSessionBranchLeaf = useMemo(
+    () =>
+      createBranchSwitcher(setSessions, pushToast, {
+        activeSessionIdRef,
+        setCompiledPrompt,
+        refreshCompiledPrompt: (invalidate, overrideLeafId) => refreshCompiledPromptRef?.current(invalidate, overrideLeafId),
+      }),
+    [setSessions, pushToast, activeSessionIdRef, setCompiledPrompt, refreshCompiledPromptRef],
+  );
   const [workspaces, setWorkspaces] = useState<WorkspaceDirectoryEntry[]>([]);
   const [memory, setMemory] = useState<DeclarativeMemoryState>(EMPTY_DECLARATIVE_MEMORY);
   const [skills, setSkills] = useState<SkillDocument[]>([]);

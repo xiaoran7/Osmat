@@ -7,10 +7,11 @@ import type {
   OsmatDiyProfile,
   ResolvedHarnessMode,
   SessionTreeEntry,
+  SkillsRegistryPort,
   WireStreamFn,
 } from '@osmat/protocol';
 import { isReasoningEffort, parseContextPolicy } from '@osmat/protocol';
-import { analyzeTaskPrompt, routeTaskAndModel, runAdaptiveAgentLoop, DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry } from '@osmat/harness';
+import { analyzeTaskPrompt, routeTaskAndModel, runAdaptiveAgentLoop, DeclarativeMemoryStore, SessionPromptCache } from '@osmat/harness';
 import {
   DEFAULT_DIY_PROFILE,
   classifyMagpieModel,
@@ -35,7 +36,7 @@ import { buildBgProcessToolsRuntime } from './bg-process-manager.js';
 import { bootstrapScopedAgentContext, type ScopedAgentContext } from './context-bootstrap.js';
 import { DesktopNativeBridge } from './desktop-bridge.js';
 import { composeExtraToolRuntimes } from './dovet-agent-tools.js';
-import { buildLocalMcpToolsRuntime } from './mcp-client.js';
+import { buildLocalMcpToolsRuntime, disposeLocalMcpPool } from './mcp-client.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { createMultiProtocolWireStreamer, createServerHostToolHandlers } from './production-executors.js';
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
@@ -86,7 +87,7 @@ export interface AcpSessionState {
   history: AcpHistoryItem[];
   entries: SessionTreeEntry[];
   memoryStore: DeclarativeMemoryStore;
-  skillsRegistry: SkillsRegistry;
+  skillsRegistry: SkillsRegistryPort;
   context: ScopedAgentContext;
 }
 
@@ -209,6 +210,11 @@ export class OsmatAcpServer {
       }
     }
     return abortedCount;
+  }
+
+  dispose(): void {
+    this.abortAllActiveRuns();
+    disposeLocalMcpPool();
   }
 
   async handleRpcLine(line: string, onEmit?: (jsonLine: string) => void): Promise<string[]> {
@@ -552,7 +558,7 @@ export class OsmatAcpServer {
       const refreshed = session.context.refreshWorkspaceContext();
       const hostHandlers = createServerHostToolHandlers({
         shellError: prep.shellError,
-        workspace: runWorkspace,
+        workspace: prep.workspace,
         desktopBridge: this.desktopBridge,
         sessionId: session.sessionId,
         sessionCwds: this.sessionCwds,
@@ -565,11 +571,11 @@ export class OsmatAcpServer {
       const acpExtras = composeExtraToolRuntimes([
         buildLocalMcpToolsRuntime({
           osmatHomeDir: session.context.osmatHomeDir,
-          workspaceRoot: runWorkspace.rootDir,
+          workspaceRoot: prep.effectiveRoot,
           signal: abort.signal,
         }),
         buildBgProcessToolsRuntime({
-          workspaceRoot: runWorkspace.rootDir, shellError: prep.shellError, readonly: prep.mode === 'readonly',
+          workspaceRoot: prep.effectiveRoot, shellError: prep.shellError, readonly: prep.mode === 'readonly',
         }),
       ]);
       const loopRes = await runAdaptiveAgentLoop({
@@ -758,5 +764,5 @@ const isAcpMain =
 
 if (isAcpMain) {
   const acp = new OsmatAcpServer(undefined, { dataDir: process.env.OSMAT_DATA_DIR?.trim() || resolveDefaultOsmatHomeDir() });
-  attachAcpStdioServer(acp);
+  attachAcpStdioServer(acp, process.stdin, process.stdout, { registerSignals: true });
 }
