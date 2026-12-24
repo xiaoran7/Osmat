@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 修复 Codex 交接折叠作用域分隔符、释放后本机直连轮询与无 ID JSONL 尾部守卫
+
+- 修复 `foldRemoteEvents`（`apps/web/src/lib/agenthubRemoteFold.ts`）构造 `scope` 缺少末尾 `::` 分隔符导致历史条目 ID 拼成 `pc::hub-1user:turn-1`、无法命中核心 `::` 别名去重而在快照切实时流时重复渲染用户消息的问题。
+- 抽离纯函数 `shouldPreferLocalBackgroundPoll`（`apps/web/src/state/agentHubHistory.ts`）并接入 `useAgentHubStore.ts`，使本机直连（`localDirect`）Runner 上已释放或预览态的 Codex 会话在桌面端运行中及已有历史 `final_answer` 后均启用 `preferLocal=true` 后台轮询，持续同步桌面端新轮次。
+- 修复 `shouldRejectRegressiveBackgroundSnapshot`（`apps/web/src/state/agentHubSnapshotGuard.ts`）校验 `afterLatestMessageId` 时跳过无 ID JSONL 尾部消息而误匹配旧 ID 的问题：改为检查实际末尾消息条目，放行包含新无 ID JSONL 尾部的递增快照，同时保留对真正回退前缀与末尾旧 ID 快照的拦截。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。

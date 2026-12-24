@@ -12,7 +12,7 @@ import {
 import {
   applyTitlesToRunners, buildConnectingSessionPlaceholder, buildSessionTitleMap, computeAgentHubBackoffMs,
   includePendingLaunches, isStaleHelloResponse, mergeHelloRunners, mergeSlimRunnersWithoutFlash, reconcileRunnerInterventions,
-  finalAnswerTurn, resolveInitialStreamAfterCursor, sanitizeColdCachedRunners, sanitizeColdCachedSessions,
+  resolveInitialStreamAfterCursor, sanitizeColdCachedRunners, sanitizeColdCachedSessions,
   stabilizeCommands, stabilizeEvents, stabilizeRecordMap, stabilizeRunners, stabilizeSessions, stabilizeTranscriptItems,
   type AgentHubGlobalStore,
 } from './agentHubDiff';
@@ -35,7 +35,7 @@ import {
 } from './agentHubPreload';
 import {
   applyHistoryRetryDecision, hasLoadedHistory, isAcceptedReceiptForTarget, reconcileHistoryRefresh,
-  readRemoteHistory, resolveFailedHistoryRetry, resolveLoadedHistoryRetry,
+  readRemoteHistory, resolveFailedHistoryRetry, resolveLoadedHistoryRetry, shouldPreferLocalBackgroundPoll,
   type HistoryRetryDecision,
 } from './agentHubHistory';
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
@@ -669,11 +669,13 @@ export function useAgentHubStore(params: {
     const needsCatchUp = activeSessionRunning && (!activeSession.controlConnected || streamState !== 'connected' || historyState === 'failed');
     const id = window.setInterval(() => {
       if (inBackground() && !androidWorkBridge()?.isRemoteWorkVisible?.(activeTarget.runnerId, activeTarget.hubSessionId)) return;
-      const preferLocal = !activeSessionRunning && activeSession.agent === 'codex' && !finalAnswerTurn(activeEventsRef.current);
+      const preferLocal = shouldPreferLocalBackgroundPoll({
+        session: activeSession, runner: activeRunner, activeSessionRunning, events: activeEventsRef.current,
+      });
       void refreshActiveHistory(false, { background: true, preferLocal });
     }, needsCatchUp ? 3_500 : VISIBLE_SYNC_INTERVAL_MS);
     return () => window.clearInterval(id);
-  }, [activeSession?.agent, activeSession?.controlConnected, activeSession?.online, activeSessionRunning, activeTarget, historyState, network.online, refreshActiveHistory, streamState]);
+  }, [activeRunner?.localDirect, activeSession?.agent, activeSession?.controlConnected, activeSession?.online, activeSessionRunning, activeTarget, historyState, network.online, refreshActiveHistory, streamState]);
 
   const activeContext = useMemo(() => {
     if (!activeSession) return null;
