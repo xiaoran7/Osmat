@@ -12,6 +12,31 @@
 - 修复锁屏后已展开悬浮窗滞留后台并抑制任务提醒的问题：`OsmatWorkOverlayManager` 新增 `shouldCloseSessionWindowOnScreenChange` 并在收到 `ACTION_SCREEN_OFF` 时于主线程关闭 `sessionWindow`，归还并暂停 WebView、复位 `showingSession` 以恢复任务完成与审批通知。
 - `AndroidManifest.xml` 为 `MainActivity` 补齐 `smallestScreenSize` 配置变更声明，避免折叠屏展开/折叠或分屏缩放触发 Activity 重建导致当前对话与听写中断。
 
+- 加固 Android 内置 Termux 引导安装（`EmbeddedTermuxBootstrap`）：新增 `isAndroidOsAvailable()` 与 `Os.chmod`/`Os.symlink` 后置校验，避免 JVM 桩静默返回导致跳过 Java/NIO 回退；将 `usr` 先删后换替换为基于 `usr-backup` 的可回滚交换协议并支持启动期自动恢复遗留备份；交换前强制校验 `stagingDir` 中可执行 `bin/bash`/`bin/sh`，缺失时清理临时目录、保留既有 `usr` 并输出含归档名、ABI 与前缀路径的 `FAILED` 诊断；加固 `repairPackageScripts` 以安全解析 `cache` 目录、支持含空格/中文/Windows 盘符与冒号拼接多段路径的脚本重写（保留已加引号与用户自定义脚本）并捕获 `AtomicMoveNotSupportedException` 回退 `REPLACE_EXISTING`；补齐 `EmbeddedTermuxBootstrapEdgeCasesTest` 隔离临时目录回归单测。
+
+- 隔离浏览器控制加固（`control-browser`）：`probe()` 在复用在线上下文时排除临时探测页注册并在 `finally` 安全关闭，避免污染 `tabs` 与跳过标签页 ID；`tabs` 按标签页隔离已关闭与导航中异常（断连仍抛 `BROWSER_DISCONNECTED`）；`close`、`scroll(deltaY)` 与 `screenshot` 统一归类为结构化 `ControlBrowserError`（`ACTION_TIMEOUT` / `TAB_UNAVAILABLE` / `BROWSER_DISCONNECTED`）。
+
+- 修复移动端轨迹编译器（`packages/mobile-bridge/src/trace-compiler.ts`）支付围栏截断与软键盘识别：命中首个支付标签事件后立即中止后续轨迹编译，确保 `checkout_handoff_fence` 始终为终态步骤且零支付后动作泄漏；收紧软键盘判定（校验显式 IME 标签、`isSoftKeyboard` 标记与输入框聚焦态，支持中英文软键盘提交键复位聚焦，并将键盘区扩展至 `0.60 <= yNorm <= 1.00`），保留低位具名按钮为常规锚点，并将单次、慢速及底行软键盘敲击全部折叠为 `replay_allowed: false` 的 `type_parameter` 步骤。
+
+- 修复 Windows 原生 Runner 诊断探测本机 Osmat Hub 时固定访问 `4390` 端口且未携带鉴权头的问题：`osmat-runner` 改为按 `OSMAT_LOCAL_HUB_URL`、`OSMAT_LOCAL_HUB_TOKEN`、`OSMAT_API_TOKEN` 与 `local-hub-runtime.json` 发现回环端点和令牌（落实同源凭据隔离与显式 `OSMAT_DATA_DIR` 目录隔离，并兼容 `localhost` IPv6 `[::1]` 回退），附带 `X-Osmat-Token` 请求头、校验 HTTP `200` 状态码、复用分块响应解码并将读取上限提升至 1 MiB。
+
+- 2026-12-23 修复工作区回滚快照缓存失效与检查点截断守卫：可写 `delegate_subagent`、`extraToolExecutor`、`termux_exec`、`exec_shell` 与 `codemode` 执行后统一在 `finally` 中清空 `lastKnownContentByPath` 与 `readTokensByPath`（`codemode` 仅保留本次更新的读令牌并按原型/自有属性无损恢复 `Map` 方法）；`WorkspaceReadResult` 新增 `notFound` 标识，仅 `ENOENT` 将 `write_file` 视为新建文件，二进制或不可读文件继续受 `read-before-write-lock` 保护并跳过残缺检查点；`edit_file` 在后读截断或超过 8 MiB 时跳过生成空 `afterContent` 检查点；`read_file` 限制 8 MiB 缓存上限并将并发只读预取中的缓存驱逐传播回主循环。
+
+- 2026-12-23 修复 `@osmat/harness` 自定义 Codemode 沙箱在脚本超时挂起时未释放全局函数原型 `constructor` 锁的问题：在 `executeCustomCodemodeScript` 中通过一次性 `releaseLock` 守卫包裹 `runWithTimeout`（覆盖崩溃回放干跑与主执行路径），超时后立即恢复四类函数原型构造器并防止迟到任务重复递减并发锁深度；同时将 `AbortSignal`/`AbortController` 加入静态禁用列表与全局遮蔽列表封堵超时后定时唤醒逃逸窗口，并在 `runWithTimeout` 中吸收超时落败 `workPromise` 的迟到拒绝。
+- 修复 `mergeDedupedRemoteSessions` 合并本机 runner 快照时未对账缺失会话的问题：当 `liveRunnerId` 非空且 Cloud 列表中的本机 runner 会话未出现在 `liveSessions` 中（如 runner 重启或会话释放）时，保留原行及 `gateway_history` 元数据，同时将顶层与嵌套 `binding` 同步收敛为 `execution_state: 'idle'`、`control_connected: false`、`current_turn_id: null` 并更新 `host_generation`，其他 runner、已匹配会话及空 `liveRunnerId` 保持不变。
+- 修复 Web 端 `createAgentHubWakeController`（`apps/web/src/state/agentHubWake.ts`）在页面处于后台时丢弃 `online` 事件的问题：新增 `onlineWhileHidden` 锁存标志，后台发生网络恢复后即使在 3 秒内切回前台也立即以 `forceRevive: true`、`staleThresholdMs = 0` 复活远端 SSE 流（含 1 秒冷却尾随唤醒与二次隐藏合并），正常无断网短切后台仍保持 `20_000 ms` 阈值。
+- 修复原生运行流 `productRunStreamProcessor` 在 `approval_resolved` 省略 `approvalId`（或 `toolCallId` 为空）时因 `undefined === undefined` 误清除无关 `pendingApproval` 横幅的问题，并补充行为级回归测试。
+
+### 2026-12-23 · 组合框与浮层无障碍 Hook
+
+- 新增共享无障碍工具 `apps/web/src/utils/useAccessibleOverlay.ts`（`useComboboxAria`、`isImeComposingEvent`）并统一复用于 `#253` 的 `useComposerPopoverFocus` 焦点管理（补齐 `ContextUsageButton`、容器 `tabIndex={-1}` 回退及 IME 组合态守卫），补齐 `CommandPaletteModal`、`CheckpointsModal`、`ComposerSlashAndFileMenu`、本机与 AgentHub 远端双轨输入框及 Agent 选择器 `role="listbox"` 的 WCAG 2.2 组合框语义、分组结构与 `aria-pressed` 状态，并补充行为单元测试。
+
+### 2026-12-23 · AgentHub 跨账号隔离加固（代次守卫、长轮询即时中断与指纹校验）
+
+- Android `MobileNodeRelayWorker` 接入 `resetGeneration` 执行前/上报前双重代次守卫，复用 `AgentHubGatewayClient.proxyJson()` 的 `onAbortableConnection` 注册与清理机制在切号/停止时即时断开对应 socket，并新增有界 `command_id` 去重缓存（切号原子清空）。
+- Android `PcSessionContextSupport` 统一入口在折叠与 8 会话保留上限前先按 AgentHub `origin` 与 `authFingerprint` 过滤（含旧账号标签与无标签历史、兼容 `reset: true` 重置游标），`OnDeviceAgentRunner` 写入 `pc_control` 账号标签，`OnDeviceContextTools`、`SessionStoreSupport` 与 `OnDeviceAgentHelpers` 全链路透传账号域。
+- Desktop `/v1/product/settings` 在 AgentHub 网关地址或凭据变更时同步失效 `localRunnerDirect` 与 `runnerSidecar` 缓存；`index.ts` Tailnet 路由查询与 `routes-agenthub-v3.ts` `/hello` 绑定校验统一传入 `expectedAuthFingerprint`。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
@@ -26,6 +51,11 @@
 - 修复远端消息未知回执重试沿用工作站重启前旧 `hostGeneration` 导致首击 409 `host_generation_mismatch` 的问题：`retryOptimisticPrompt` 与 `executeUnknownOutcomeRetry` 改为从同一 Runner 的在线快照解析最新 `hostGeneration`，保留原 `clientCmdId` 幂等去重、对账成功 `onReconciled` 收尾与确认回执后的匹配草稿清理（校验原会话与账号作用域避免跨会话误清），并在 202/再次未知回执/网络异常时刷新持久化 `retryCommand.hostGeneration`。
 
 - Magpie 配置校验与模型发现缓存加固：在 `MagpiePluginStore.updateConfig` 与 `/v1/plugins/magpie/config`（`PATCH`/`PUT`/`POST`）复用 `validateMagpieEndpoint`，拒绝 `:3430` 控制面、非 HTTP(S) 协议、公网明文 HTTP、非 HTTPS 下 Cloudflare Access 头及内嵌 URL 凭据（返回 HTTP `400`），保存归一化地址并在 `load`/`getPublicConfig` 中剥离历史配置内嵌凭据；将模型发现与按 `OsmatHubStore` 隔离的 `WeakMap` 仅正向缓存抽离至 `magpie-model-discovery.ts`（守住 `routes-v2.ts` 800 行门禁），缓存键纳入 `extraHeaders` 确定性摘要并按超时档位隔离在途去重，同时在 Magpie 插件配置保存成功后同步触发 `ctx.onConfigChanged` 以同时失效模型发现缓存与工具预览缓存。
+
+### 2026-12-23 · 欢迎页远端发起清理与未知回执重试围栏修复
+
+- 欢迎页远端发起草稿清理与导航解耦：`LaunchWorkspaceOptions` 新增 `onPromptDispatched` 回调，将 `submitRemoteWorkspaceLaunch` 的草稿、引用与图片清理抽离为单次幂等 helper 并在派发 `send_prompt` 或原子 `connect` 成功后触发（`onOpen` 仅负责会话跳转），复用 `clearQuotes(scope, onlyIds)` 与 `clearImageAttachments(scope, onlyIds)` 按已提交 ID 与作用域精准清理（保留点击发送后、受理前同作用域或切换后新增的引用、图片与草稿），且旧连接回调不清理新会话输入，保持 `connect` 失败时输入不丢失。
+- 未知回执重试代次、离线与目标围栏：`executeUnknownOutcomeRetry` 同时保留连接代次检查、离线拦截与对账成功回调 `onReconciled`，新增 `isConnectionCurrent` 与 `canRefreshActiveHistory` 围栏回调，并在 `retryOptimisticPrompt` 中校验 `activeConnectionEpochRef`、`navigationEpochRef` 与 `activeTargetRef`，防止重试期间切换会话误刷目标会话历史或在连接重置后写入过期状态。
 
 ### 2026-12-23 · 远端启动偏好按网关/账号作用域隔离与响应式重载
 
