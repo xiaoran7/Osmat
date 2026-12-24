@@ -8,6 +8,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { MagpieSessionRouteResponse } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { buildSiblingBranchIndex, getSessionActiveBranchEntries } from '../state/productSessionTree';
+import { isMissingModelErrorText } from '../state/productRunStreamProcessor';
 import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
@@ -42,12 +43,14 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   dovetPlugin: _dovetPlugin,
   isMobile,
   chatPrefs,
+  onOpenModelSettings,
 }: {
   store: OsmatProductStore;
   magpiePlugin?: MagpiePluginStore;
   dovetPlugin?: DovetPluginStore;
   isMobile: boolean;
   chatPrefs?: OsmatChatUiPrefs;
+  onOpenModelSettings?: () => void;
 }) {
   const { locale, t } = useI18n();
   const timelineRef = useRef<HTMLDivElement | null>(null);
@@ -307,6 +310,13 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
             <ThinkingBlock title={locale === 'en' ? 'Reasoning' : '思考过程'} text={entry.thinking} />
           ) : null}
           {bodyText.trim() ? <MarkdownView content={bodyText} findQuery={findQuery} keyPrefix={entry.id} /> : null}
+          {onOpenModelSettings && isMissingModelErrorText(bodyText) ? (
+            <div style={{ display: 'flex', justifyContent: 'flex-start', marginTop: 8 }}>
+              <button type="button" className="btn btn-compact btn-primary" onClick={onOpenModelSettings}>
+                {t.openModelSettingsAction}
+              </button>
+            </div>
+          ) : null}
           {entry.dagSnapshot && entry.dagSnapshot.length > 0 ? (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
               {entry.dagSnapshot.map((node) => <span key={node.id} className="pill">{labelDagCategory(node.category)} · {node.title} · {labelDagStatus(node.status)}</span>)}

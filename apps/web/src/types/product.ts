@@ -169,6 +169,7 @@ export interface OsmatProductStore {
   osmatHome?: OsmatHomeMetadata | null;
   models: ModelDescriptor[];
   magpieConnected: boolean;
+  bootstrapped?: boolean;
   refreshBootstrap: () => Promise<void>;
   agents: EmbeddedAgentDescriptor[];
   selectedAgentId: string;

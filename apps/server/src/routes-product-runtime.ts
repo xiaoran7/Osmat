@@ -555,6 +555,7 @@ export async function handleProductRuntimeRoute(
           type: 'run_error',
           sessionId: session.sessionId,
           turn: 0,
+          code: 'no_model',
           message: 'No model selected or discovered. Configure an API endpoint or select a model in Settings.',
         });
         return true;
