@@ -323,12 +323,9 @@ export function initializeLoopToolSurface(params: {
   const baseTools = buildHarnessToolSchemas(decision, {
     tiered, surface, adbConnected, subagentDepth, readonlyOnly: readonlySubagent,
   });
-  const rawFullSurfaceTools = tiered && !readonlySubagent
+  const fullSurfaceTools = tiered && !readonlySubagent
     ? buildHarnessToolSchemas(decision, { surface, adbConnected, subagentDepth })
     : [];
-  const fullSurfaceTools = surface === 'android'
-    ? rawFullSurfaceTools.filter((s) => s.name !== 'desktop_inspect' && s.name !== 'desktop_act')
-    : rawFullSurfaceTools;
   const deferredToolPool: WireToolSchema[] = fullSurfaceTools.filter(
     (s) => !baseTools.some((bt) => bt.name === s.name),
   );

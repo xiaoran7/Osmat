@@ -73,6 +73,19 @@ const READONLY_SUBAGENT_TOOLS = new Set([
   'phone_screen_observe',
 ]);
 
+const PHONE_ONLY_TOOLS = new Set([
+  'termux_exec',
+  'phone_screen_launch',
+  'phone_screen_observe',
+  'phone_screen_act',
+  'android_media_control',
+]);
+
+const DESKTOP_ONLY_TOOLS = new Set([
+  'desktop_inspect',
+  'desktop_act',
+]);
+
 const HARNESS_TOOL_SCHEMA_CACHE = new Map<string, WireToolSchema[]>();
 
 export function buildHarnessToolSchemas(
@@ -80,12 +93,17 @@ export function buildHarnessToolSchemas(
   options?: BuildToolSchemaOptions,
 ): WireToolSchema[] {
   const tiered = Boolean(options?.tiered);
+  const hostFilterActive =
+    options?.surface !== undefined ||
+    options?.adbConnected !== undefined ||
+    options?.tiered !== undefined ||
+    options?.readonlyOnly !== undefined;
   const isPiStrong = decision.resolvedMode === 'pi-sovereign';
   const onAndroid = options?.surface === 'android' || decision.executionPlane === 'phone-direct-api';
   const keepPhoneTools = onAndroid || options?.adbConnected === true;
   const subDepth = options?.subagentDepth ?? 0;
   const readonlyOnly = Boolean(options?.readonlyOnly);
-  const cacheKey = `${decision.hashlineEnabled ? 1 : 0}|${decision.selfCompactionEnabled ? 1 : 0}|${tiered ? 1 : 0}|${decision.resolvedMode}|${onAndroid ? 1 : 0}|${keepPhoneTools ? 1 : 0}|${subDepth > 0 ? 1 : 0}|${readonlyOnly ? 1 : 0}`;
+  const cacheKey = `${decision.hashlineEnabled ? 1 : 0}|${decision.selfCompactionEnabled ? 1 : 0}|${tiered ? 1 : 0}|${hostFilterActive ? 1 : 0}|${decision.resolvedMode}|${onAndroid ? 1 : 0}|${keepPhoneTools ? 1 : 0}|${subDepth > 0 ? 1 : 0}|${readonlyOnly ? 1 : 0}`;
   const cached = HARNESS_TOOL_SCHEMA_CACHE.get(cacheKey);
   // Return stable frozen reference so downstream wire-client WeakMap caches hit across runs!
   if (cached) return cached;
@@ -234,10 +252,17 @@ export function buildHarnessToolSchemas(
   }
 
   // A parent's CodeMode host closes over its live memory and tool handlers.
-  const baseList = subDepth > 0 ? schemas.filter(s => s.name !== 'delegate_subagent' && s.name !== 'codemode') : schemas;
+  const baseList = schemas.filter((s) => {
+    if (subDepth > 0 && (s.name === 'delegate_subagent' || s.name === 'codemode')) return false;
+    if (!hostFilterActive) return true;
+    if (!keepPhoneTools && PHONE_ONLY_TOOLS.has(s.name)) return false;
+    if (onAndroid && DESKTOP_ONLY_TOOLS.has(s.name)) return false;
+    if (decision.resolvedMode === 'omo-guarded' && s.name === 'codemode') return false;
+    return true;
+  });
   if (readonlyOnly) {
     const ro = Object.freeze(
-      baseList.filter((s) => READONLY_SUBAGENT_TOOLS.has(s.name) && (!onAndroid || s.name !== 'desktop_inspect')),
+      baseList.filter((s) => READONLY_SUBAGENT_TOOLS.has(s.name)),
     ) as unknown as WireToolSchema[];
     HARNESS_TOOL_SCHEMA_CACHE.set(cacheKey, ro);
     return ro;
@@ -259,12 +284,7 @@ export function buildHarnessToolSchemas(
     filtered = baseList.filter(schema => core.has(schema.name));
     filtered.push(buildToolSearchSchema());
   } else {
-    const omittedOnOmo = new Set<string>(decision.resolvedMode === 'omo-guarded' ? ['codemode'] : []);
-    if (onAndroid) {
-      omittedOnOmo.add('desktop_inspect');
-      omittedOnOmo.add('desktop_act');
-    }
-    filtered = baseList.filter((s) => !omittedOnOmo.has(s.name));
+    filtered = baseList;
   }
   const frozenFiltered = Object.freeze(filtered) as unknown as WireToolSchema[];
   HARNESS_TOOL_SCHEMA_CACHE.set(cacheKey, frozenFiltered);

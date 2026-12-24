@@ -605,6 +605,7 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
       diy,
       promptCache,
       workspace,
+      hostCapabilities: { platform: 'windows', workspaceRoot: '/mock/ws', adbDevicesCount: 1 },
       phoneScreenAct: async () => { hostActCalled = true; return { ok: true }; },
       streamTurn: barrierStream,
     });
