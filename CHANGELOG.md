@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 启动本地存储形状守卫与引导错误恢复
+
+- 加固 `readLocalJson()` 运行时类型校验（按 `fallback` 区分数组、非空纯对象、原始类型与允许 `null` 的调用方），遇损坏 JSON 或类型不匹配时打印带键名的 `console.warn` 并回退默认值，读取期间不删除或覆盖原始 `localStorage` 条目。
+- 加固 `normalizeProductSettings()` 非对象输入与逐字段叶级校验（含 `sidebarPages`、`startInstruction`、`defaultExecutionPlane`、`defaultModelId` 及掩码凭据字段），单个字段损坏时仅回退该字段默认值并保留其余有效同级配置。
+- 将 `sortSessionsList()` 下沉至 `productAndroidBridge.ts` 并从 `productApiClient.ts` 重导出（保持 `productApiClient.ts` 远低于 800 行门禁），补充 `Array.isArray` 与合法 `sessionId` 元素过滤；为 `useProductStore.ts` 中 `refreshBootstrap()` 增加 `try/catch` 兜底，失败时回退 `browser-local`、更新连接文案并通过 `pushToast()` 提示用户，避免启动停留在连接中状态。
+
 ### 2026-12-23 · 工具 Diff 缓存与折叠 DOM 按需挂载优化
 
 - 为 `extractAllToolDiffs` 增加按不可变 `DiffableToolItem` 引用的 `WeakMap` 缓存，消除长工具轮次中 `ToolActivityPanel`、`ToolGroupCard` 与 `AgentHubToolCard` 的 `O(N^2)` 重复 diff 解析。

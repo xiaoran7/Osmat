@@ -19,7 +19,7 @@ import {
   getAndroidLoopbackToken, getDesktopHubToken, isAndroidLoopbackHostRuntime,
   isAndroidLoopbackRequestUrl, mapAndroidRecordToSession, parseAndroidProbedModels,
   patchAndroidSessionOverlay, readBootstrapSwrSnapshot, readLocalJson, removeAndroidSessionOverlay,
-  resetAndroidLoopbackTokenCacheForTest, resolveLoopbackStreamAuthHeaders, setDesktopHubToken, syncAndroidSessionOverlay,
+  resetAndroidLoopbackTokenCacheForTest, resolveLoopbackStreamAuthHeaders, setDesktopHubToken, sortSessionsList, syncAndroidSessionOverlay,
   withAndroidLoopbackAuth, writeBootstrapSwrSnapshot, writeLocalJson,
 } from './productAndroidBridge';
 import {
@@ -38,6 +38,7 @@ export {
   isAndroidLoopbackRequestUrl,
   resetAndroidLoopbackTokenCacheForTest,
   resolveLoopbackStreamAuthHeaders,
+  sortSessionsList,
   withAndroidLoopbackAuth,
   type ProductBootstrapPayload,
 };
@@ -126,9 +127,6 @@ const fetchJson = fetchProductJson;
 export const jsonPost = (method: string, body: unknown): RequestInit => ({
   method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
 });
-
-export const sortSessionsList = (list: PersistentChatSession[]): PersistentChatSession[] =>
-  [...list].sort((a, b) => (a.pinned !== b.pinned ? (a.pinned ? -1 : 1) : b.updatedAt > a.updatedAt ? 1 : b.updatedAt < a.updatedAt ? -1 : 0));
 
 export const persistLocalSessionTurn = (
   sessionId: string, incomingEntries: SessionTreeEntry[], todos?: TodoChecklistItem[], autoTitle?: string,

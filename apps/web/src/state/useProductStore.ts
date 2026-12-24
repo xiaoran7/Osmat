@@ -241,7 +241,8 @@ export function useProductStore(): OsmatProductStore {
   }, []);
 
   const refreshBootstrap = useCallback(async () => {
-    const boot = await fetchProductBootstrap();
+    try {
+      const boot = await fetchProductBootstrap();
     setServerVersion(boot.serverVersion);
     setConnectionMode(boot.connectionMode); setConnectionLabel(boot.connectionLabel);
     setSessionsUnavailable(Boolean(boot.sessionsUnavailable));
@@ -326,7 +327,13 @@ export function useProductStore(): OsmatProductStore {
         setSelectedWorkspacePathState((prev) => prev || defaultWs);
       }
     }
-  }, [loadHistory, restoreComposer, setActiveSessionId]);
+    } catch (err) {
+      console.warn('[osmat] Failed to refresh bootstrap:', err);
+      setConnectionMode('browser-local');
+      setConnectionLabel('未连接本机服务');
+      pushToast('初始化连接失败，已切换到本地模式');
+    }
+  }, [loadHistory, pushToast, restoreComposer, setActiveSessionId]);
   useEffect(() => { void refreshBootstrap(); }, [refreshBootstrap]);
   useEffect(() => {
     if (!isTauriDesktopHost() || connectionMode !== 'browser-local') return;
