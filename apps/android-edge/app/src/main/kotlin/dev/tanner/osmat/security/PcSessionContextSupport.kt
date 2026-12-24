@@ -1,5 +1,6 @@
 package dev.tanner.osmat.security
 
+import dev.tanner.osmat.keepalive.HttpOriginGuard
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -8,18 +9,35 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /**
- * Pure `pc_control` session-state merging, reset-cursor tracking, active-session
- * prioritization (up to 8 concurrent sessions), and dropped-turn folding helpers shared
- * by [SessionStoreSupport] and `OnDeviceContextTools`.
+ * Pure `pc_control` session-state account filtering, merging, reset-cursor tracking,
+ * active-session prioritization (up to 8 concurrent sessions), and dropped-turn folding
+ * helpers shared by [SessionStoreSupport], `OnDeviceContextTools`, and `OnDeviceAgentHelpers`.
  *
  * Author: Tanner
  */
 internal object PcSessionContextSupport {
 
     const val MAX_RETAINED_PC_SESSIONS = 8
+    const val PC_SESSION_ORIGIN_KEY = "agentHubOrigin"
+    const val PC_SESSION_AUTH_FP_KEY = "agentHubAuthFingerprint"
 
     private val json = Json { ignoreUnknownKeys = true }
     private val UNRESOLVED_COMMAND_STATUSES = setOf("queued", "indeterminate", "pending")
+
+    data class AgentHubAccountScope(
+        val origin: String,
+        val authFingerprint: String,
+    ) {
+        val isConfigured: Boolean get() = origin.isNotEmpty() && authFingerprint.isNotEmpty()
+
+        companion object {
+            fun fromConfig(cfg: SecureConfigStore.AgentHubGatewayConfig): AgentHubAccountScope =
+                AgentHubAccountScope(
+                    origin = HttpOriginGuard.extractNormalizedOrigin(cfg.baseUrl),
+                    authFingerprint = SecureConfigStore.computeAgentHubAuthFingerprint(cfg.token, cfg.cookie),
+                )
+        }
+    }
 
     data class MergeResult(
         val sessions: List<JsonObject>,
@@ -34,7 +52,36 @@ internal object PcSessionContextSupport {
         val status: String? = null,
         val state: String? = null,
         val code: String? = null,
+        val agentHubOrigin: String? = null,
+        val agentHubAuthFingerprint: String? = null,
     )
+
+    fun pcSessionMatchesAccount(entry: JsonObject, activeAccount: AgentHubAccountScope): Boolean {
+        if (!activeAccount.isConfigured) return false
+        val savedOrigin = HttpOriginGuard.extractNormalizedOrigin(entry[PC_SESSION_ORIGIN_KEY].strOrNull())
+        val savedFp = entry[PC_SESSION_AUTH_FP_KEY].strOrNull()?.trim().orEmpty()
+        return savedOrigin.isNotEmpty() && savedOrigin == activeAccount.origin &&
+            savedFp.isNotEmpty() && savedFp == activeAccount.authFingerprint
+    }
+
+    fun filterPcSessionsForAccount(
+        pcSessions: List<JsonObject>,
+        activeAccount: AgentHubAccountScope?,
+    ): List<JsonObject> {
+        if (activeAccount == null) return pcSessions
+        if (!activeAccount.isConfigured) return emptyList()
+        return pcSessions.filter { pcSessionMatchesAccount(it, activeAccount) }
+    }
+
+    fun tagPcControlOutputForAccount(rawJson: String, account: AgentHubAccountScope?): String {
+        if (account == null || !account.isConfigured) return rawJson
+        val obj = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull() ?: return rawJson
+        return buildJsonObject {
+            for ((k, v) in obj) put(k, v)
+            put(PC_SESSION_ORIGIN_KEY, account.origin)
+            put(PC_SESSION_AUTH_FP_KEY, account.authFingerprint)
+        }.toString()
+    }
 
     private fun isUnresolvedCommandStatus(status: String?): Boolean =
         status.isNullOrBlank() || status.lowercase() in UNRESOLVED_COMMAND_STATUSES
@@ -58,9 +105,13 @@ internal object PcSessionContextSupport {
         return !prim.isString && prim.content == "true"
     }
 
-    private fun parsePcControlObject(msg: SecureConfigStore.StoredSessionMessage): JsonObject? {
+    private fun parsePcControlObject(
+        msg: SecureConfigStore.StoredSessionMessage,
+        activeAccount: AgentHubAccountScope? = null,
+    ): JsonObject? {
         if (!SessionStoreSupport.isToolRole(msg.role) || msg.toolName != "pc_control") return null
         val obj = runCatching { json.parseToJsonElement(msg.content) as? JsonObject }.getOrNull() ?: return null
+        if (activeAccount != null && !pcSessionMatchesAccount(obj, activeAccount)) return null
         val runner = obj["runnerId"].strOrNull()?.trim().orEmpty()
         val hub = obj["hubSessionId"].strOrNull()?.trim().orEmpty()
         val cursor = obj["cursor"].nonNegativeLongOrNull() ?: return null
@@ -72,11 +123,12 @@ internal object PcSessionContextSupport {
         messages: List<SecureConfigStore.StoredSessionMessage>,
         fromIndex: Int,
         toIndex: Int,
+        activeAccount: AgentHubAccountScope? = null,
     ): Boolean {
         val safeFrom = fromIndex.coerceAtLeast(0)
         val safeTo = toIndex.coerceAtMost(messages.size)
         for (i in safeFrom until safeTo) {
-            if (parsePcControlObject(messages[i]) != null) return true
+            if (parsePcControlObject(messages[i], activeAccount) != null) return true
         }
         return false
     }
@@ -85,9 +137,10 @@ internal object PcSessionContextSupport {
         seed: List<JsonObject>,
         messages: List<SecureConfigStore.StoredSessionMessage>,
         cap: Int = MAX_RETAINED_PC_SESSIONS,
+        activeAccount: AgentHubAccountScope? = null,
     ): MergeResult {
         val sessionMap = LinkedHashMap<Pair<String, String>, PcSessionMergeState>()
-        for (saved in seed) {
+        for (saved in filterPcSessionsForAccount(seed, activeAccount)) {
             val runner = saved["runnerId"].strOrNull()?.trim().orEmpty()
             val hub = saved["hubSessionId"].strOrNull()?.trim().orEmpty()
             val cursor = (saved["after"] ?: saved["cursor"]).nonNegativeLongOrNull() ?: continue
@@ -102,12 +155,14 @@ internal object PcSessionContextSupport {
                 status = saved["status"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() },
                 state = saved["state"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() },
                 code = saved["code"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() },
+                agentHubOrigin = saved[PC_SESSION_ORIGIN_KEY].strOrNull()?.trim()?.takeIf { it.isNotEmpty() },
+                agentHubAuthFingerprint = saved[PC_SESSION_AUTH_FP_KEY].strOrNull()?.trim()?.takeIf { it.isNotEmpty() },
             )
         }
 
         var sawPcControl = false
         for (entry in messages) {
-            val page = parsePcControlObject(entry) ?: continue
+            val page = parsePcControlObject(entry, activeAccount) ?: continue
             val runner = page["runnerId"].strOrNull()?.trim().orEmpty()
             val hub = page["hubSessionId"].strOrNull()?.trim().orEmpty()
             val rawCursor = page["cursor"].nonNegativeLongOrNull() ?: continue
@@ -122,6 +177,8 @@ internal object PcSessionContextSupport {
             val incomingStatus = page["status"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
             val incomingState = page["state"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
             val incomingCode = page["code"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            val incomingOrigin = page[PC_SESSION_ORIGIN_KEY].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            val incomingFp = page[PC_SESSION_AUTH_FP_KEY].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
 
             val mergedCommandId: String?
             val mergedStatus: String?
@@ -164,6 +221,8 @@ internal object PcSessionContextSupport {
                 status = mergedStatus,
                 state = incomingState ?: prev?.state,
                 code = mergedCode,
+                agentHubOrigin = incomingOrigin ?: prev?.agentHubOrigin,
+                agentHubAuthFingerprint = incomingFp ?: prev?.agentHubAuthFingerprint,
             )
         }
 
@@ -176,6 +235,12 @@ internal object PcSessionContextSupport {
                 s.status?.let { put("status", it) }
                 s.state?.let { put("state", it) }
                 s.code?.let { put("code", it) }
+                val outOrigin = if (activeAccount != null && activeAccount.isConfigured) activeAccount.origin else s.agentHubOrigin
+                val outFp = if (activeAccount != null && activeAccount.isConfigured) activeAccount.authFingerprint else s.agentHubAuthFingerprint
+                if (!outOrigin.isNullOrEmpty() && !outFp.isNullOrEmpty()) {
+                    put(PC_SESSION_ORIGIN_KEY, outOrigin)
+                    put(PC_SESSION_AUTH_FP_KEY, outFp)
+                }
             }
         }
         return MergeResult(retained, sawPcControl)
@@ -206,10 +271,11 @@ internal object PcSessionContextSupport {
         messages: List<SecureConfigStore.StoredSessionMessage>,
         droppedFrom: Int,
         droppedTo: Int,
+        activeAccount: AgentHubAccountScope? = null,
     ): SecureConfigStore.StoredSessionMessage {
         val prevCtx = existingAnchor?.checkpointContext
         val dropped = messages.subList(droppedFrom.coerceAtLeast(0), droppedTo.coerceAtMost(messages.size))
-        val merged = mergePcSessions(prevCtx?.pcSessions.orEmpty(), dropped)
+        val merged = mergePcSessions(prevCtx?.pcSessions.orEmpty(), dropped, activeAccount = activeAccount)
         val initialRequest = prevCtx?.initialRequest?.takeIf { it.isNotEmpty() }
             ?: messages.firstOrNull { it.role == "user" }?.content?.take(220).orEmpty()
         val tools = (prevCtx?.tools.orEmpty() + "pc_control").distinct()
