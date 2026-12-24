@@ -7,6 +7,7 @@
  * Author: Tanner
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { killProcessTreeSafe } from './process-tree.js';
 
 export interface McpPoolServerConfig {
   name: string;
@@ -87,6 +88,11 @@ function setChildRefState(child: ChildProcess, active: boolean): void {
   }
 }
 
+export function terminateMcpChildTree(child: ChildProcess): void {
+  try { child.stdin?.end(); } catch { /* ignore */ }
+  void killProcessTreeSafe(child.pid ?? null, child).catch(() => undefined);
+}
+
 export class PooledStdioConnection {
   readonly key: string;
   readonly serverName: string;
@@ -110,6 +116,7 @@ export class PooledStdioConnection {
       cwd: cfg.cwd,
       env: cfg.env ? { ...process.env, ...cfg.env } : process.env,
       windowsHide: true,
+      detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
@@ -332,8 +339,7 @@ export class PooledStdioConnection {
     const waiters = [...this.pending.values()];
     this.pending.clear();
     for (const w of waiters) w.reject(err);
-    try { this.child.stdin?.end(); } catch { /* ignore */ }
-    try { this.child.kill(); } catch { /* ignore */ }
+    terminateMcpChildTree(this.child);
   }
 
   dispose(): void {
@@ -342,12 +348,19 @@ export class PooledStdioConnection {
 }
 
 const stdioPool = new Map<string, PooledStdioConnection>();
+const scopeSignatures = new Map<string, Set<string>>();
 let exitHookRegistered = false;
 
 function ensureProcessExitCleanup(): void {
   if (exitHookRegistered) return;
   exitHookRegistered = true;
   process.once('exit', () => {
+    if (process.platform === 'win32') {
+      for (const conn of [...stdioPool.values()]) {
+        try { conn.child.stdin?.end(); } catch { /* ignore */ }
+        try { conn.child.kill(); } catch { /* ignore */ }
+      }
+    }
     disposeLocalMcpPool();
   });
 }
@@ -392,12 +405,13 @@ export interface CachedHttpSession {
 }
 
 export interface HttpSessionPool {
+  epoch: number;
   sessions: Map<string, CachedHttpSession>;
   inFlightInit: Map<string, Promise<{ ok: boolean; session?: CachedHttpSession; error?: string }>>;
 }
 
 function createHttpSessionPool(): HttpSessionPool {
-  return { sessions: new Map(), inFlightInit: new Map() };
+  return { epoch: 0, sessions: new Map(), inFlightInit: new Map() };
 }
 
 const defaultHttpSessionPool = createHttpSessionPool();
@@ -464,13 +478,56 @@ export function setHttpSessionEntry(
 }
 
 function clearHttpPool(pool: HttpSessionPool): void {
+  pool.epoch += 1;
   for (const key of [...pool.sessions.keys()]) {
     deleteHttpSessionEntry(pool.sessions, key, true);
   }
   pool.inFlightInit.clear();
 }
 
+function isSignatureReferencedByOtherScope(sig: string, excludeScopeKey: string): boolean {
+  for (const [otherKey, sigs] of scopeSignatures) {
+    if (otherKey !== excludeScopeKey && sigs.has(sig)) return true;
+  }
+  return false;
+}
+
+function evictSignatureFromPools(sig: string): void {
+  const conn = stdioPool.get(sig);
+  if (conn) conn.dispose();
+
+  defaultHttpSessionPool.inFlightInit.delete(sig);
+  deleteHttpSessionEntry(defaultHttpSessionPool.sessions, sig, true);
+
+  for (const ref of [...activeCustomPoolRefs]) {
+    const pool = ref.deref();
+    if (!pool) {
+      activeCustomPoolRefs.delete(ref);
+      continue;
+    }
+    pool.inFlightInit.delete(sig);
+    deleteHttpSessionEntry(pool.sessions, sig, true);
+  }
+}
+
+export function reconcileMcpPoolScope(scopeKey: string, activeSignatures: Iterable<string>): void {
+  const prev = scopeSignatures.get(scopeKey);
+  const next = new Set(activeSignatures);
+  if (next.size > 0) {
+    scopeSignatures.set(scopeKey, next);
+  } else {
+    scopeSignatures.delete(scopeKey);
+  }
+  if (!prev) return;
+  for (const sig of prev) {
+    if (!next.has(sig) && !isSignatureReferencedByOtherScope(sig, scopeKey)) {
+      evictSignatureFromPools(sig);
+    }
+  }
+}
+
 export function disposeLocalMcpPool(): void {
+  scopeSignatures.clear();
   for (const conn of [...stdioPool.values()]) conn.dispose();
   stdioPool.clear();
   clearHttpPool(defaultHttpSessionPool);

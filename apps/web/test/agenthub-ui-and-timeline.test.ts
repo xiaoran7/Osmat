@@ -771,5 +771,15 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
     );
     expect(busyUserHtml).toContain('请先释放桌面端控制权。');
     expect(busyUserHtml).toContain('去远控释放');
+
+    const closedNativeHtml = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en', setLocale: () => {} },
+        createElement(AgentHubActivityGroup, {
+          isEn: true, defaultExpanded: true,
+          entries: [{ type: 'tool', item: { id: 't-lazy', kind: 'tool', title: 'edit_file', diff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b', text: '', status: 'completed' } }],
+        })),
+    );
+    expect(closedNativeHtml).toContain('Changed files (1)');
+    expect(closedNativeHtml).not.toContain('ah-diff-file-list');
   });
 });
