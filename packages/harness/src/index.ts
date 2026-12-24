@@ -164,6 +164,7 @@ export {
   findFirstKeptEntryId,
   isContextOverflowError,
   rehydratePriorReadState,
+  resolveEffectiveLeafId,
   resolvePermissionPolicy,
   seedPriorMessages,
   validateToolCallArguments,

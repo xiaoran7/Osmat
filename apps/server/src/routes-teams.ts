@@ -3,7 +3,8 @@
  * Author: Tanner
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { LEAD_TOOLS } from '@osmat/harness';
+import { LEAD_TOOLS, resolveEffectiveLeafId, sessionBranch } from '@osmat/harness';
+import type { SessionTreeEntry } from '@osmat/protocol';
 import type { ExtraToolRuntime } from './dovet-agent-tools.js';
 import { executeHeadlessRun, unattendedPolicy } from './headless-run.js';
 import type { OsmatProductRouteOptions } from './routes-product.js';
@@ -19,6 +20,18 @@ export function leadRunLimits(service: TeamService | undefined, sessionId: strin
   return own?.team.leadOnly && own.member.role === 'coordinator' ? { context: LEAD_CONTEXT, toolNames: LEAD_TOOLS } : null;
 }
 
+const MAX_REPLY_CHARS = 8_000;
+const clipReply = (reply: string): string => reply.length <= MAX_REPLY_CHARS ? reply
+  : `${reply.slice(0, MAX_REPLY_CHARS)}\n[Truncated: ${reply.length - MAX_REPLY_CHARS} more characters. Ask the member for the rest.]`;
+
+/** Answers on the conversation's current branch, without progress notes beside tool calls and failed turns. */
+export function finalReplies(session: { entries: SessionTreeEntry[]; activeLeafId?: string | null } | null | undefined, limit: number): string[] {
+  if (!session) return [];
+  return sessionBranch(session.entries, resolveEffectiveLeafId(session.entries, session.activeLeafId))
+    .filter((entry) => entry.kind === 'assistant' && entry.content?.trim() && !entry.toolCalls?.length && entry.toolStatus !== 'failed')
+    .slice(-limit).map((entry) => entry.content!.trim());
+}
+
 export function createTeamService(store: OsmatHubStore, options: OsmatProductRouteOptions, dataDir: string | null): TeamService {
   const { productStore } = options;
   return new TeamService({
@@ -30,9 +43,7 @@ export function createTeamService(store: OsmatHubStore, options: OsmatProductRou
       }).sessionId;
     },
     sessionExists: (sessionId) => Boolean(productStore.getSession(sessionId)),
-    replies: (sessionId, limit) => (productStore.getSession(sessionId)?.entries ?? [])
-      .filter((entry) => entry.kind === 'assistant' && entry.content?.trim())
-      .slice(-limit).map((entry) => entry.content!.trim()),
+    replies: (sessionId, limit) => finalReplies(productStore.getSession(sessionId), limit),
     sessionState: (sessionId) => {
       const run = productStore.getActiveRun(sessionId);
       return !run ? 'idle' : run.status === 'awaiting_approval' ? 'awaiting_approval' : 'running';
@@ -131,7 +142,7 @@ export function buildTeamToolsRuntime(
             result = { status, runsLeft, members: members.map(({ name, role, state }) => ({ name, role, state })), posts };
             break;
           }
-          case 'transcript': result = { replies: service.replies(member().team.id, text('name'), 3).map((reply) => reply.slice(0, 8_000)) }; break;
+          case 'transcript': result = { replies: service.replies(member().team.id, text('name'), 3).map(clipReply) }; break;
           case 'stop': service.stopMember(coordinator(), text('name')); result = {}; break;
           case 'end': service.end(coordinator()); result = {}; break;
           default: throw new TeamError(`不支持的操作 "${String(input.action)}"。`);

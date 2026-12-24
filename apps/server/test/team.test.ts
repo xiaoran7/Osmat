@@ -2,10 +2,10 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AgentTeam, WireStreamFn } from '@osmat/protocol';
+import type { AgentTeam, SessionTreeEntry, WireStreamFn } from '@osmat/protocol';
 import type { HeadlessRunResult } from '../src/headless-run.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
-import { buildTeamToolsRuntime, leadRunLimits } from '../src/routes-teams.js';
+import { buildTeamToolsRuntime, finalReplies, leadRunLimits } from '../src/routes-teams.js';
 import { TeamService, type TeamHost } from '../src/team-service.js';
 
 let dir: string;
@@ -268,6 +268,19 @@ describe('TeamService', () => {
 });
 
 describe('lead mode', () => {
+  it('reads only final answers on the current branch of a member conversation', () => {
+    const entry = (id: string, parentId: string | null, content: string, extra: Partial<SessionTreeEntry> = {}): SessionTreeEntry =>
+      ({ id, parentId, timestamp: '', kind: 'assistant', harnessMode: 'pi-sovereign', content, ...extra });
+    const entries = [
+      entry('u', null, '任务', { kind: 'user' }),
+      entry('p', 'u', '我先看看', { toolCalls: [{ id: 'c', name: 'read_file', input: {} }] }),
+      entry('a', 'p', '答复'),
+      entry('e', 'a', '模型报错', { toolStatus: 'failed' }),
+      entry('old', 'u', '另一分支'),
+    ];
+    expect(finalReplies({ entries, activeLeafId: 'e' }, 3)).toEqual(['答复']);
+  });
+
   it('limits only the coordinator, and only while it is switched on', async () => {
     const h = harness();
     const service = h.open();
