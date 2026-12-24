@@ -258,3 +258,121 @@
   .settings-md-detail { padding: 14px calc(14px + var(--safe-right)) calc(32px + var(--safe-bottom)) calc(14px + var(--safe-left)); }
   .settings-two-col { grid-template-columns: 1fr; }
 }
+
+.local-mcp-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.84375rem;
+  line-height: 1.5;
+  color: var(--remote-secondary);
+}
+.local-mcp-server-row {
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.local-mcp-server-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.local-mcp-server-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.local-mcp-server-name {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--remote-ink);
+  overflow-wrap: anywhere;
+}
+.local-mcp-error-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--danger-tint);
+  border: 1px solid var(--danger-border);
+  color: var(--danger-ink);
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.local-mcp-valid-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8125rem;
+  color: var(--remote-green);
+}
+.local-mcp-tools-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.local-mcp-tools-toggle {
+  align-self: flex-start;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: var(--cds-clay-ink);
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+.local-mcp-tools-toggle:hover {
+  text-decoration: underline;
+}
+.local-mcp-tools-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 2px;
+}
+.local-mcp-tool-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--remote-hover);
+  font-size: 0.78125rem;
+  line-height: 1.45;
+}
+.local-mcp-tool-item code {
+  font-weight: 600;
+  color: var(--remote-ink);
+  overflow-wrap: anywhere;
+}
+.local-mcp-editor-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.local-mcp-path-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.local-mcp-path-code {
+  font-size: 0.78125rem;
+  color: var(--remote-secondary);
+  overflow-wrap: anywhere;
+}
+.local-mcp-json-textarea {
+  min-height: 220px;
+  line-height: 1.5;
+  font-size: 0.8125rem;
+  resize: vertical;
+}

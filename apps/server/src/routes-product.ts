@@ -27,6 +27,7 @@ import { resolveWorkspaceSkillsAsync } from './skill-sync.js';
 import { openOsmatHomeInExplorer, resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { connectLocalIntegration, discoverLocalIntegrations } from './local-integrations.js';
 import { getOrCreateWorkspaceOps, handleProductRuntimeRoute, probeHostCapabilities } from './routes-product-runtime.js';
+import { handleLocalMcpRoute } from './routes-local-mcp.js';
 import {
   discoverMagpieModelsReadOnly,
   hasSameUrlOrigin,
@@ -781,6 +782,8 @@ export async function handleOsmatProductRoute(
       return true;
     }
   }
+
+  if (await handleLocalMcpRoute(req, res, reqUrl, options)) return true;
 
   return handleProductRuntimeRoute(req, res, pathname, method, store, options);
 }
