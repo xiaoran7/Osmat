@@ -12,6 +12,7 @@ import {
   type RemoteFsDirsResponse,
 } from '../lib/agenthubRemoteClient';
 import { extractWorkspaceBasename, normalizeReadableWorkspacePath } from '../lib/agenthubWorkspaceFormat';
+import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { IconAlertFence, IconArrowLeft, IconCheck, IconFolder, IconPlus, IconRefresh } from './Icons';
 import { BottomSheet } from './Primitives';
 
@@ -57,7 +58,8 @@ export function AgentHubRemoteFolderModal({
   const [newDirName, setNewDirName] = useState('');
 
   const pending = useRef<AbortController | null>(null);
-  const canAct = !loading && !busy && !errorMsg && Boolean(listing?.current_path);
+  const imeGuard = useImeCompositionGuard({ scopeKey: open ? runnerId : 'closed' });
+  const canAct = !loading && !busy && Boolean(listing?.current_path);
 
   const loadDir = useCallback(async (targetPath?: string) => {
     if (!runnerId) return;
@@ -101,6 +103,8 @@ export function AgentHubRemoteFolderModal({
   const handleMkdir = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!canAct || pending.current) return;
+    imeGuard.reset();
+    setErrorMsg('');
     const cleanName = newDirName.trim();
     const current = listing?.current_path;
     if (!cleanName || !current || cleanName.includes('/') || cleanName.includes('\\') || cleanName === '.' || cleanName === '..') {
@@ -123,6 +127,7 @@ export function AgentHubRemoteFolderModal({
   const handleAuthorizeCurrent = async () => {
     const current = listing?.current_path;
     if (!current || !canAct || pending.current) return;
+    setErrorMsg('');
     await runAction(async (signal) => {
       const res = await selectRemoteFsWorkspace(runnerId, current, signal);
       if (signal.aborted) return;
@@ -195,7 +200,9 @@ export function AgentHubRemoteFolderModal({
             <span className="pill pill-danger"><IconAlertFence size={12} /><span>目录读取受限</span></span>
             <span className="muted-text mono" style={{ fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{errorMsg}</span>
           </div>
-        ) : (
+        ) : null}
+
+        {listing || !errorMsg ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 240, overflowY: 'auto' }}>
             {(listing?.entries ?? []).length === 0 ? (
               <div className="muted-text" style={{ fontSize: 12.5, padding: '12px 4px' }}>
@@ -218,7 +225,7 @@ export function AgentHubRemoteFolderModal({
               ))
             )}
           </div>
-        )}
+        ) : null}
 
         <form onSubmit={(e) => void handleMkdir(e)} style={{ display: 'flex', gap: 6 }}>
           <input
@@ -230,6 +237,12 @@ export function AgentHubRemoteFolderModal({
             disabled={!canAct}
             value={newDirName}
             onChange={(e) => setNewDirName(e.target.value)}
+            {...imeGuard.inputProps}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && imeGuard.isComposingKeyEvent(e)) {
+                e.preventDefault();
+              }
+            }}
           />
           <button type="submit" className="btn btn-compact btn-subtle" disabled={!canAct || !newDirName.trim()}>
             <IconPlus size={13} />

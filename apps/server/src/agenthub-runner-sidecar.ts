@@ -100,6 +100,8 @@ export class AgentHubRunnerSidecarManager {
   private statusInFlight: Promise<DesktopRunnerStatus> | null = null;
   private startInFlight: Promise<RunnerActionResult> | null = null;
   private bindInFlight: Promise<RunnerBindOutcome> | null = null;
+  private shuttingDown = false;
+  private lifecycleGen = 0;
 
   constructor(options: AgentHubRunnerSidecarOptions) {
     this.explicitBinPath = options.runnerBinPath?.trim() || undefined;
@@ -377,21 +379,47 @@ export class AgentHubRunnerSidecarManager {
     return { ...(await run) };
   }
 
-  public async start(workspaceDir?: string): Promise<{ ok: boolean; statusCode: number; status: DesktopRunnerStatus; error?: string; message?: string }> {
+  private isStartCancelled(gen: number): boolean {
+    return this.shuttingDown || this.lifecycleGen !== gen;
+  }
+
+  private async reapManagedChild(target: ChildProcess | null = this.managedChild): Promise<void> {
+    if (target && target.exitCode === null) {
+      await killProcessTreeSafe(target.pid ?? null, target);
+    }
+    if (target && this.managedChild === target) this.managedChild = null;
+    this.cachedStatus = null;
+  }
+
+  private async abortCancelledStart(child: ChildProcess | null = null): Promise<RunnerActionResult> {
+    if (child) await this.reapManagedChild(child);
+    const status = await this.getStatus(true);
+    if (this.shuttingDown) {
+      return { ok: false, statusCode: 503, status, error: 'RUNNER_SHUTTING_DOWN', message: '服务正在关闭，已中止启动本机 osmat-runner' };
+    }
+    return { ok: false, statusCode: 409, status, error: 'RUNNER_START_CANCELLED', message: '本机 osmat-runner 启动已取消' };
+  }
+
+  public async start(workspaceDir?: string): Promise<RunnerActionResult> {
+    if (this.shuttingDown) {
+      return this.abortCancelledStart();
+    }
     if (this.startInFlight) {
       return this.startInFlight;
     }
-    const task = this.doStart(workspaceDir).finally(() => {
+    const gen = this.lifecycleGen;
+    const task = this.doStart(workspaceDir, gen).finally(() => {
       if (this.startInFlight === task) this.startInFlight = null;
     });
     this.startInFlight = task;
     return task;
   }
 
-  private async doStart(workspaceDir?: string): Promise<{ ok: boolean; statusCode: number; status: DesktopRunnerStatus; error?: string; message?: string }> {
+  private async doStart(workspaceDir: string | undefined, gen: number): Promise<RunnerActionResult> {
     this.cachedStatus = null;
     this.cachedBinPath = null;
     const current = await this.getStatus(true);
+    if (this.isStartCancelled(gen)) return this.abortCancelledStart();
     if (current.state === 'managed_running') {
       return { ok: true, statusCode: 200, status: current, message: 'Osmat 托管的 osmat-runner 已在运行' };
     }
@@ -471,6 +499,7 @@ export class AgentHubRunnerSidecarManager {
       '--hide-console', 'true', '--db', osmatDbPath, '--workspace', ws,
     ];
     const sharedCodex = await liveCodexEndpoint(this.agentHubHomeDir);
+    if (this.isStartCancelled(gen)) return this.abortCancelledStart();
     if (sharedCodex) spawnArgs.push('--codex-remote', sharedCodex);
     const child = spawn(current.binaryPath, spawnArgs, {
       cwd: ws, env: spawnEnv, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'], detached: process.platform !== 'win32',
@@ -493,25 +522,27 @@ export class AgentHubRunnerSidecarManager {
 
     const deadline = Date.now() + this.startupTimeoutMs;
     while (Date.now() < deadline) {
+      if (this.isStartCancelled(gen)) return this.abortCancelledStart(child);
       if (!this.isManagedAlive()) break;
       if (await this.probeLocalStatus(600)) {
+        if (this.isStartCancelled(gen)) return this.abortCancelledStart(child);
         const next = await this.getStatus(true);
+        if (this.isStartCancelled(gen)) return this.abortCancelledStart(child);
         return { ok: true, statusCode: 200, status: next, message: '本机 osmat-runner 已启动' };
       }
       await new Promise((r) => setTimeout(r, 120));
     }
 
+    if (this.isStartCancelled(gen)) return this.abortCancelledStart(child);
     if (await this.probeLocalStatus(600)) {
+      if (this.isStartCancelled(gen)) return this.abortCancelledStart(child);
       const readyStatus = await this.getStatus(true);
+      if (this.isStartCancelled(gen)) return this.abortCancelledStart(child);
       return { ok: true, statusCode: 200, status: readyStatus, message: '本机 osmat-runner 已启动' };
     }
 
     // Health probe timed out or process died — kill any lingering spawned child to prevent orphan leaks!
-    this.cachedStatus = null;
-    if (child.exitCode === null && !child.killed) {
-      await killProcessTreeSafe(child.pid ?? null, child);
-    }
-    if (this.managedChild === child) this.managedChild = null;
+    await this.reapManagedChild(child);
     const finalStatus = await this.getStatus(true);
     const errMsg = this.lastError || stderrTail.trim() || 'agenthub-runner 启动后未在预期时间内就绪';
     this.lastError = errMsg;
@@ -525,9 +556,15 @@ export class AgentHubRunnerSidecarManager {
   }
 
   public async stop(): Promise<RunnerActionResult> {
-    const child = this.managedChild;
-    if (!child || !this.isManagedAlive()) {
-      const current = await this.getStatus();
+    this.lifecycleGen += 1;
+    const hadManaged = this.isManagedAlive() || Boolean(this.startInFlight);
+    await this.reapManagedChild();
+    if (this.startInFlight) {
+      await this.startInFlight.catch(() => undefined);
+      await this.reapManagedChild();
+    }
+    if (!hadManaged) {
+      const current = await this.getStatus(true);
       if (current.state === 'external_running') {
         return {
           ok: false,
@@ -540,9 +577,6 @@ export class AgentHubRunnerSidecarManager {
       return { ok: true, statusCode: 200, status: current, message: '本机托管 Runner 未在运行' };
     }
 
-    await killProcessTreeSafe(child.pid ?? null, child);
-    if (this.managedChild === child) this.managedChild = null;
-    this.cachedStatus = null;
     const next = await this.getStatus(true);
     return { ok: true, statusCode: 200, status: next, message: '已停止 Osmat 托管的 osmat-runner' };
   }
@@ -742,8 +776,12 @@ export class AgentHubRunnerSidecarManager {
   }
 
   public async shutdown(): Promise<void> {
-    const child = this.managedChild;
-    if (child && child.exitCode === null) await killProcessTreeSafe(child.pid ?? null, child);
-    if (this.managedChild === child) this.managedChild = null;
+    this.shuttingDown = true;
+    this.lifecycleGen += 1;
+    await this.reapManagedChild();
+    if (this.startInFlight) {
+      await this.startInFlight.catch(() => undefined);
+      await this.reapManagedChild();
+    }
   }
 }

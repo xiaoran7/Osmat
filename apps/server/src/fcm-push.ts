@@ -124,6 +124,32 @@ export function buildSignedGoogleJwtAssertion(sa: {
   return `${signingInput}.${signature}`;
 }
 
+type FcmPushType = 'reply' | 'approval' | 'cancel_approval' | 'test' | 'alert';
+
+function buildDeterministicEventId(params: {
+  type: Exclude<FcmPushType, 'test'>;
+  approvalId: string;
+  runId: string;
+  sessionId: string;
+  title: string;
+  body: string;
+}): string {
+  if (params.approvalId) {
+    return `osmat:${params.type}:${params.approvalId}`;
+  }
+  if (params.runId) {
+    const scope = params.sessionId ? `${params.sessionId}:${params.runId}` : params.runId;
+    return `osmat:${params.type}:${scope}`;
+  }
+  const digest = createHash('sha256')
+    .update(`${params.type}|${params.sessionId}|${params.title}|${params.body}`)
+    .digest('hex')
+    .slice(0, 16);
+  return params.sessionId
+    ? `osmat:${params.type}:${params.sessionId}:${digest}`
+    : `osmat:${params.type}:${digest}`;
+}
+
 export class FcmPushService {
   private readonly devicesFile: string | null;
   private readonly explicitPath?: string;
@@ -355,16 +381,22 @@ export class FcmPushService {
   }
 
   public async sendNotification(input: {
-    title: string;
-    body: string;
-    type?: 'reply' | 'approval' | 'test' | 'alert';
+    title?: string;
+    body?: string;
+    type?: FcmPushType;
     sessionId?: string;
     runId?: string;
     approvalId?: string;
     deviceId?: string;
     suppressWhenPcActive?: boolean;
   }): Promise<FcmPushSendResult> {
-    if (input.suppressWhenPcActive && input.type !== 'test' && this.pcActivityProvider) {
+    const pushType: FcmPushType = input.type ?? 'alert';
+    const isCancelApproval = pushType === 'cancel_approval';
+    const cleanSessionId = input.sessionId?.trim() || '';
+    const cleanRunId = input.runId?.trim() || '';
+    const cleanApprovalId = input.approvalId?.trim() || '';
+
+    if (input.suppressWhenPcActive && pushType !== 'test' && !isCancelApproval && this.pcActivityProvider) {
       try {
         const state = await this.pcActivityProvider();
         if (state === 'active') {
@@ -382,14 +414,19 @@ export class FcmPushService {
         /* ignore telemetry errors and proceed with push delivery */
       }
     }
-    const cleanTitle = input.title.trim().slice(0, 120) || 'Osmat';
-    const cleanBody = input.body.trim().slice(0, 480);
-    if (!cleanBody) {
+    const cleanTitle = (input.title ?? '').trim().slice(0, 120) || 'Osmat';
+    const cleanBody = (input.body ?? '').trim().slice(0, 480);
+    if (isCancelApproval && !cleanApprovalId) {
+      return { ok: false, sent: 0, failed: 0, pruned: 0, error: 'MISSING_APPROVAL_ID', message: '取消审批推送缺少 approvalId。' };
+    }
+    if (!cleanBody && !isCancelApproval) {
       return { ok: false, sent: 0, failed: 0, pruned: 0, error: 'EMPTY_BODY', message: '推送内容不能为空。' };
     }
-    if (input.type !== 'test') {
+    if (pushType !== 'test') {
       const normalizedBody = cleanBody.replace(/\s+/g, ' ').trim();
-      const dedupKey = `${input.type ?? 'alert'}|${input.sessionId?.trim() || ''}|${input.runId?.trim() || ''}|${input.approvalId?.trim() || ''}|${cleanTitle}|${normalizedBody}`;
+      const dedupKey = isCancelApproval
+        ? `cancel_approval|${cleanApprovalId}`
+        : `${pushType}|${cleanSessionId}|${cleanRunId}|${cleanApprovalId}|${cleanTitle}|${normalizedBody}`;
       if (this.isDuplicateDispatch(dedupKey)) {
         return {
           ok: true,
@@ -448,18 +485,44 @@ export class FcmPushService {
     let pruned = 0;
     let lastErr = '';
 
+    const eventId =
+      pushType !== 'test'
+        ? buildDeterministicEventId({
+            type: pushType,
+            approvalId: cleanApprovalId,
+            runId: cleanRunId,
+            sessionId: cleanSessionId,
+            title: cleanTitle,
+            body: cleanBody,
+          })
+        : '';
+
+    const data: Record<string, string> = isCancelApproval
+      ? {
+          type: 'cancel_approval',
+          channelId: OSMAT_FCM_CHANNEL_ID,
+          approvalId: cleanApprovalId,
+          approval_id: cleanApprovalId,
+          event_id: eventId,
+          ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
+          ...(cleanRunId ? { turn_id: cleanRunId } : {}),
+        }
+      : {
+          title: cleanTitle,
+          body: cleanBody,
+          type: pushType,
+          channelId: OSMAT_FCM_CHANNEL_ID,
+          ...(eventId ? { event_id: eventId } : {}),
+          ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
+          ...(cleanRunId ? { turn_id: cleanRunId } : {}),
+          ...(cleanApprovalId ? { approvalId: cleanApprovalId, approval_id: cleanApprovalId } : {}),
+        };
+
     for (const dev of targets) {
       const payload = {
         message: {
           token: dev.token,
-          data: {
-            title: cleanTitle,
-            body: cleanBody,
-            type: input.type ?? 'alert',
-            channelId: OSMAT_FCM_CHANNEL_ID,
-            ...(input.sessionId?.trim() ? { sessionId: input.sessionId.trim() } : {}),
-            ...(input.approvalId?.trim() ? { approvalId: input.approvalId.trim() } : {}),
-          },
+          data,
           android: {
             priority: 'HIGH',
             ttl: '3600s',
