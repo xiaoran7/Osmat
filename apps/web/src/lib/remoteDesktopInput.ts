@@ -72,6 +72,95 @@ export function isImeComposingEnterEvent(
   );
 }
 
+export const WHEEL_DELTA_LINE_UNITS = 40;
+export const WHEEL_DELTA_PAGE_UNITS = 360;
+export const WHEEL_DELTA_PAGE_MAX = 1200;
+
+export interface WheelDeltaEventLike {
+  deltaX: number;
+  deltaY: number;
+  deltaMode?: number;
+}
+
+export function normalizeWheelAxisDelta(delta: number, deltaMode = 0): number {
+  if (!Number.isFinite(delta) || delta === 0) return 0;
+  let scaled: number;
+  if (deltaMode === 1) {
+    scaled = -Math.round(delta * WHEEL_DELTA_LINE_UNITS);
+  } else if (deltaMode === 2) {
+    const raw = -Math.round(delta * WHEEL_DELTA_PAGE_UNITS);
+    scaled = Math.max(-WHEEL_DELTA_PAGE_MAX, Math.min(WHEEL_DELTA_PAGE_MAX, raw));
+  } else {
+    scaled = -Math.round(delta);
+  }
+  return scaled === 0 ? 0 : scaled;
+}
+
+export function normalizeWheelEventDeltas(event: WheelDeltaEventLike): { deltaX: number; deltaY: number } {
+  const mode = event.deltaMode ?? 0;
+  return {
+    deltaX: normalizeWheelAxisDelta(event.deltaX, mode),
+    deltaY: normalizeWheelAxisDelta(event.deltaY, mode),
+  };
+}
+
+export interface PendingDesktopWheel {
+  x: number;
+  y: number;
+  deltaX: number;
+  deltaY: number;
+}
+
+export function coalesceDesktopWheel(
+  pending: PendingDesktopWheel | null,
+  x: number,
+  y: number,
+  deltaX: number,
+  deltaY: number,
+): PendingDesktopWheel {
+  if (!pending) return { x, y, deltaX, deltaY };
+  return {
+    x,
+    y,
+    deltaX: pending.deltaX + deltaX,
+    deltaY: pending.deltaY + deltaY,
+  };
+}
+
+export interface PendingStageWheel {
+  hwnd: number | null;
+  epoch: number;
+  payload: RunnerDesktopInputPayload;
+}
+
+export function coalesceStageWheelInput(
+  pending: PendingStageWheel | null,
+  input: RunnerDesktopInputPayload,
+  hwnd: number | null,
+  epoch: number,
+): { entry: PendingStageWheel; merged: boolean } {
+  const dx = input.delta_x ?? 0;
+  const dy = input.delta_y ?? 0;
+  if (pending && pending.hwnd === hwnd && pending.epoch === epoch) {
+    pending.payload = {
+      ...pending.payload,
+      x: input.x ?? pending.payload.x,
+      y: input.y ?? pending.payload.y,
+      delta_x: (pending.payload.delta_x ?? 0) + dx,
+      delta_y: (pending.payload.delta_y ?? 0) + dy,
+    };
+    return { entry: pending, merged: true };
+  }
+  return {
+    entry: {
+      hwnd,
+      epoch,
+      payload: { ...input, delta_x: dx, delta_y: dy },
+    },
+    merged: false,
+  };
+}
+
 export function mapDomButtonToRunner(domButton: number): RunnerMouseButton {
   if (domButton === 2) return 'right';
   if (domButton === 1) return 'middle';
@@ -258,6 +347,7 @@ export interface PendingTouchDispatch {
   wheelDeltaY: number;
   wheelClient: { clientX: number; clientY: number } | null;
   moveNorm: { x: number; y: number } | null;
+  moveClient: { clientX: number; clientY: number; button: RunnerMouseButton } | null;
 }
 
 export function computeContainContentRect(
@@ -310,7 +400,17 @@ export function createPendingTouchDispatch(): PendingTouchDispatch {
     wheelDeltaY: 0,
     wheelClient: null,
     moveNorm: null,
+    moveClient: null,
   };
+}
+
+export function hasPendingTouchDispatch(pending: PendingTouchDispatch): boolean {
+  return (
+    pending.wheelDeltaX !== 0 ||
+    pending.wheelDeltaY !== 0 ||
+    pending.moveNorm !== null ||
+    pending.moveClient !== null
+  );
 }
 
 export function coalesceTouchActions(
@@ -325,6 +425,8 @@ export function coalesceTouchActions(
       pending.wheelClient = { clientX: act.clientX, clientY: act.clientY };
     } else if (act.kind === 'mouse_norm' && act.phase === 'move') {
       pending.moveNorm = { x: act.x, y: act.y };
+    } else if (act.kind === 'mouse_client' && act.phase === 'move') {
+      pending.moveClient = { clientX: act.clientX, clientY: act.clientY, button: act.button };
     } else {
       passthrough.push(act);
     }
@@ -360,6 +462,17 @@ export function drainPendingTouchActions(
       button: 'left',
     });
     pending.moveNorm = null;
+  }
+
+  if (pending.moveClient) {
+    actions.push({
+      kind: 'mouse_client',
+      clientX: pending.moveClient.clientX,
+      clientY: pending.moveClient.clientY,
+      phase: 'move',
+      button: pending.moveClient.button,
+    });
+    pending.moveClient = null;
   }
   return actions;
 }

@@ -59,12 +59,18 @@ export function dispatchSkillTool(params: {
       return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: true, count: skills.length, skills }) };
     }
     if (action === 'create') {
+      const requiresTools = Array.isArray(input.requiresTools)
+        ? input.requiresTools.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        : undefined;
       const res = skillsRegistry.create({
         id: typeof input.id === 'string' ? input.id : undefined,
         name: String(input.name ?? input.id ?? 'Custom Skill'),
         category: typeof input.category === 'string' ? (input.category as SkillCategory) : 'custom',
         summary: String(input.summary ?? input.name ?? ''),
         content: String(input.content ?? ''),
+        ...(typeof input.autoLoad === 'boolean' ? { autoLoad: input.autoLoad } : {}),
+        ...(typeof input.enabled === 'boolean' ? { enabled: input.enabled } : {}),
+        ...(requiresTools ? { requiresTools } : {}),
       });
       if (res.ok) hostHandlers?.onSkillMutated?.(skillsRegistry.list());
       return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(res) };
