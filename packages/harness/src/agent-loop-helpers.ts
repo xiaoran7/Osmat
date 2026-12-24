@@ -395,6 +395,9 @@ export function validateToolCallArguments(call: WireToolCall, schema?: WireToolS
     if (spec.type === 'number' && (typeof val !== 'number' || !Number.isFinite(val))) {
       return `Argument "${key}" for tool "${call.name}" must be a finite number.`;
     }
+    if (spec.type === 'integer' && (typeof val !== 'number' || !Number.isInteger(val))) {
+      return `Argument "${key}" for tool "${call.name}" must be an integer.`;
+    }
     if (spec.type === 'boolean' && typeof val !== 'boolean') {
       return `Argument "${key}" for tool "${call.name}" must be a boolean.`;
     }
@@ -586,6 +589,55 @@ export function isCountedUserTurnEntry(entry: SessionTreeEntry): boolean {
   );
 }
 
+function scopeEntriesForCut(entries: SessionTreeEntry[], activeLeafId?: string | null): SessionTreeEntry[] {
+  if (entries.length === 0) return [];
+  if (activeLeafId === undefined) return entries;
+  const leafId = resolveEffectiveLeafId(entries, activeLeafId);
+  return leafId === null ? [] : projectSessionBranch(entries, leafId).activeEntries;
+}
+
+function isCuttableAssistantEntry(entry: SessionTreeEntry): boolean {
+  return entry.kind === 'assistant' && entry.toolStatus !== 'failed' && Boolean(entry.content || entry.toolCalls?.length);
+}
+
+function estimateCutEntryTokens(entry: SessionTreeEntry): number {
+  return typeof entry.tokenEstimate === 'number' && entry.tokenEstimate > 0
+    ? entry.tokenEstimate
+    : estimateEntryTokens(entry);
+}
+
+/**
+ * Find the latest complete assistant-batch boundary that keeps at least
+ * `keepExchanges` assistant batches (or `keepRecentTokens`) while leaving at
+ * least one older cuttable assistant batch before the cut.
+ */
+export function findAssistantCutEntryId(
+  entries: SessionTreeEntry[],
+  keepExchanges = 4,
+  keepRecentTokens?: number,
+  activeLeafId?: string | null,
+): string | null {
+  const scopedEntries = scopeEntriesForCut(entries, activeLeafId);
+  if (scopedEntries.length === 0) return null;
+  let keptAssistants = 0;
+  let assistantCut: string | undefined;
+  let accumTokens = 0;
+  const enough = (count: number) =>
+    keepRecentTokens && keepRecentTokens > 0 ? accumTokens >= keepRecentTokens : count >= keepExchanges;
+
+  for (let i = scopedEntries.length - 1; i >= 0; i -= 1) {
+    const e = scopedEntries[i]!;
+    if (isManualCompactMetaEntry(e)) continue;
+    accumTokens += estimateCutEntryTokens(e);
+    if (isCuttableAssistantEntry(e)) {
+      if (assistantCut) return assistantCut;
+      keptAssistants += 1;
+      if (enough(keptAssistants)) assistantCut = e.id;
+    }
+  }
+  return null;
+}
+
 /**
  * Prefer complete user exchanges. Within a long autonomous run, cut before a
  * retained assistant batch so its signatures and tool results stay together.
@@ -596,14 +648,7 @@ export function findFirstKeptEntryId(
   keepRecentTokens?: number,
   activeLeafId?: string | null,
 ): string | null {
-  if (entries.length === 0) return null;
-  const scopedEntries =
-    activeLeafId !== undefined
-      ? (() => {
-          const leafId = resolveEffectiveLeafId(entries, activeLeafId);
-          return leafId === null ? [] : projectSessionBranch(entries, leafId).activeEntries;
-        })()
-      : entries;
+  const scopedEntries = scopeEntriesForCut(entries, activeLeafId);
   if (scopedEntries.length === 0) return null;
   let keptUsers = 0;
   let keptAssistants = 0;
@@ -617,8 +662,8 @@ export function findFirstKeptEntryId(
   for (let i = scopedEntries.length - 1; i >= 0; i -= 1) {
     const e = scopedEntries[i]!;
     if (isManualCompactMetaEntry(e)) continue;
-    accumTokens += typeof e.tokenEstimate === 'number' && e.tokenEstimate > 0 ? e.tokenEstimate : estimateEntryTokens(e);
-    if (e.kind === 'assistant' && e.toolStatus !== 'failed' && (e.content || e.toolCalls?.length)) {
+    accumTokens += estimateCutEntryTokens(e);
+    if (isCuttableAssistantEntry(e)) {
       if (assistantCut) hasOlderAssistant = true;
       keptAssistants++;
       if (!assistantCut && enough(keptAssistants)) assistantCut = e.id;

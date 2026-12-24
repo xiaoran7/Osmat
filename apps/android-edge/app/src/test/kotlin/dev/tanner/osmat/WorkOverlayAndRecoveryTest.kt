@@ -1,5 +1,6 @@
 package dev.tanner.osmat
 
+import androidx.lifecycle.Lifecycle
 import dev.tanner.osmat.keepalive.OsmatWorkOverlayManager
 import dev.tanner.osmat.keepalive.OsmatWorkOverlayView
 import dev.tanner.osmat.keepalive.OsmatWorkOverlayView.Dock
@@ -725,5 +726,41 @@ class WorkOverlayAndRecoveryTest {
         monitor.onScreenInteractiveChanged(true)
         assertEquals(RemoteWorkMonitor.STATUS_CHECK_MS, monitor.currentPollIntervalMs())
         assertEquals(5_000L, monitor.advancePollInterval())
+    }
+
+    @Test
+    fun `recovery session key preserves pending deep link before falling back to floating and active keys`() {
+        assertEquals(
+            "ah:pc::hub-deep",
+            WebViewRecoveryHelper.resolveRecoverySessionKey(" ah:pc::hub-deep ", "local-1", "local-2"),
+        )
+        assertEquals(
+            "local-1",
+            WebViewRecoveryHelper.resolveRecoverySessionKey("   ", " local-1 ", "local-2"),
+        )
+        assertEquals(
+            "ah:pc::hub-active",
+            WebViewRecoveryHelper.resolveRecoverySessionKey(null, "", "ah:pc::hub-active"),
+        )
+        assertNull(WebViewRecoveryHelper.resolveRecoverySessionKey(null, " ", ""))
+    }
+
+    @Test
+    fun `background recovery pauses recreated WebView only when activity is stopped without floating session`() {
+        assertTrue(WebViewRecoveryHelper.shouldPauseRecoveredWebView(Lifecycle.State.CREATED, showingFloatingSession = false))
+        assertTrue(WebViewRecoveryHelper.shouldPauseRecoveredWebView(Lifecycle.State.INITIALIZED, showingFloatingSession = false))
+        assertTrue(WebViewRecoveryHelper.shouldPauseRecoveredWebView(Lifecycle.State.DESTROYED, showingFloatingSession = false))
+        assertFalse(WebViewRecoveryHelper.shouldPauseRecoveredWebView(Lifecycle.State.CREATED, showingFloatingSession = true))
+        assertFalse(WebViewRecoveryHelper.shouldPauseRecoveredWebView(Lifecycle.State.STARTED, showingFloatingSession = false))
+        assertFalse(WebViewRecoveryHelper.shouldPauseRecoveredWebView(Lifecycle.State.RESUMED, showingFloatingSession = false))
+        assertFalse(WebViewRecoveryHelper.shouldPauseRecoveredWebView(Lifecycle.State.RESUMED, showingFloatingSession = true))
+    }
+
+    @Test
+    fun `screen off closes open floating session window while screen on leaves overlay untouched`() {
+        assertTrue(OsmatWorkOverlayManager.shouldCloseSessionWindowOnScreenChange(interactive = false, hasSessionWindow = true))
+        assertFalse(OsmatWorkOverlayManager.shouldCloseSessionWindowOnScreenChange(interactive = false, hasSessionWindow = false))
+        assertFalse(OsmatWorkOverlayManager.shouldCloseSessionWindowOnScreenChange(interactive = true, hasSessionWindow = true))
+        assertFalse(OsmatWorkOverlayManager.shouldCloseSessionWindowOnScreenChange(interactive = true, hasSessionWindow = false))
     }
 }

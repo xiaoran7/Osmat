@@ -3,8 +3,8 @@
 // Delegates config, unified launch spec, live process probing & migration to `osmat-runner` workspace crate.
 
 use osmat_runner::{
-    backup_and_disable_legacy_startup_files, build_unified_runner_launch_spec,
-    configured_runner_port, default_windows_startup_dir, discover_osmat_runner_binary_full,
+    build_unified_runner_launch_spec, configured_runner_port, default_windows_startup_dir,
+    disable_legacy_startup_after_start, discover_osmat_runner_binary_full,
     ensure_runner_identity_initialized, format_cooldown_last_error, format_port_conflict_message,
     has_valid_runner_identity, inspect_runner_meta, is_ephemeral_workspace_path,
     legacy_agenthub_home_dir,
@@ -618,14 +618,19 @@ pub fn takeover_legacy_runner(disable_legacy_autostart: bool) -> RunnerActionOut
         thread::sleep(Duration::from_millis(120));
     }
 
-    if disable_legacy_autostart {
-        if let Some(startup_dir) = default_windows_startup_dir() {
-            let backup_dir = osmat_dir.join("legacy-startup-backup");
-            let _ = backup_and_disable_legacy_startup_files(&startup_dir, &backup_dir);
+    let mut outcome = start_osmat_runner_locked(None, false);
+    if outcome.ok && disable_legacy_autostart {
+        let startup_dir = default_windows_startup_dir();
+        let backup_dir = osmat_dir.join("legacy-startup-backup");
+        if let Err(err) = disable_legacy_startup_after_start(true, true, startup_dir.as_deref(), &backup_dir) {
+            return runner_err_refresh(
+                "LEGACY_STARTUP_BACKUP_FAILED",
+                format!("osmat-runner 已启动，但禁用旧版自启动项失败: {err}"),
+            );
         }
+        outcome.status = get_osmat_runner_status();
     }
-
-    start_osmat_runner_locked(None, false)
+    outcome
 }
 
 pub fn stop_osmat_runner_interactive() -> RunnerActionOutcome {

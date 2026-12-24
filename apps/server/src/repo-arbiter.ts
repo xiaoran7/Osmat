@@ -654,7 +654,7 @@ export class RepoArbiter {
     };
   }
 
-  checkShellCommand(params: { runId: string; repoKey: string; command: string }): ArbiterWriteCheckResult {
+  checkShellCommand(params: { runId: string; repoKey: string; command: string; cwd?: string }): ArbiterWriteCheckResult {
     const lease = this.getLease(params.runId);
     let effectiveMode: CollabDispatchMode | null = lease?.mode ?? null;
     if (!effectiveMode) {
@@ -666,11 +666,11 @@ export class RepoArbiter {
     if (!effectiveMode) return { allowed: true };
 
     // Only enforce shared-tree git guards when either readonly, isolated_worktree, or active concurrency/explicit scope
-    const check = detectDestructiveGitCommand(params.command, effectiveMode);
+    const check = detectDestructiveGitCommand(params.command, effectiveMode, lease?.writeScope, params.cwd);
     if (!check.blocked) return { allowed: true };
     return {
       allowed: false,
-      code: 'DESTRUCTIVE_GIT_BLOCKED',
+      code: check.code ?? 'DESTRUCTIVE_GIT_BLOCKED',
       reason: check.reason,
       recoveryInstruction: check.reason,
     };
