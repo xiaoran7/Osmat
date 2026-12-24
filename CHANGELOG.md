@@ -8,6 +8,37 @@
 
 - 修复 Windows Tauri 一键绑定 `osmat-runner` 时被 Node Hub 状态覆盖的问题：停止态自动绑定前先经 Rust `startDesktopOsmatRunner` 拉起并在失败时中止，绑定后统一通过 Tauri IPC `loadStatus()` 刷新权威状态；服务端将端口冲突与宿主托管预检抽离至 `runner-status-probe.ts`，`autoStartIfAvailable`/`start`/`autoBindToGateway` 与 `POST /v1/desktop/osmat-runner/auto-bind` 在端口被占用或宿主托管未启动时于申请绑定码前快速返回 `409 RUNNER_PORT_CONFLICT` / `RUNNER_NOT_RUNNING`（零轮询、零重复拉起、零浪费绑定码）；对齐右侧栏 `ContextHostTelemetryCard` 本机执行器就绪灯（保留卸载取消信号守卫），区分确认在线（`remoteConnected === true` 绿灯"供手机直连"）、已绑定但远端状态未知（`remoteConnected` 为 `null`/`undefined` 琥珀灯）与本地仅运行/未连网关。
 
+- Codex 单写入互斥门控：在 `codexControlView.ts` 集中计算 `desktopOccupied`、`canDeliverNow`、`canEnqueuePrompt`、`retryBlocked`、`canContinueStep`、`interventionsBlocked` 与中英文 `writeBlockedReason`，并贯通至 `AgentHubMainStage`、`AgentHubComposerDock`、`AgentHubComposer`、`AgentHubApprovalCard` 与 `AgentHubQuestionCard`；桌面端占用或释放控制权期间统一阻断直发、入队、重试、继续这一步与审批/提问提交，同时保持输入框可编辑并完整保留草稿与附件。
+
+- Web 远端切号快照中止与代次围栏：`useAgentHubEndpoint` 的 `writeCache` 改为绑定闭包捕获的 `{ hub, account: stableAccount }` 端点身份，并在既有 `useLayoutEffect` 切号时同步触发连接代次递增与快照中止；将快照请求中止与连接代次检查收拢至 `agentHubSnapshot.ts` 的 `createSnapshotRequestRunner`，同时在 `resetConnection` 复位 `loading` 避免未配置网关停留在加载态，杜绝账号/工作区切换窗口内的跨账号串台与缓存污染。
+
+### 2026-12-23 · 浮层焦点管理、模型切换关闭与预选权限保持
+
+- 新增共用浮层焦点钩子 `useComposerPopoverFocus`（`ComposerModelPopover.tsx`）并接入本地与远端 6 处 Portal 输入框浮层（`ComposerRemoteLaunchPermissionControl`、`AgentHubComposerPopover`、`ComposerAddMenuPopover`、`ComposerPermissionPopover`、`ComposerModelControl`、`ComposerRemoteAgentPopover`），打开时自动聚焦搜索框/选中项/首个可用按钮（跳过折叠 `<details>` 内隐藏项），支持方向键/Home/End 移动并在 `Escape` 关闭时恢复焦点至触发按钮。
+- `RemoteModelList` 接入共用 `useImeCompositionGuard`，修复 WebKit/Safari 组合输入结束后的尾随 `Enter` 误选模型。
+- 修复 `ComposerModelControl` 从支持思考强度的模型切换至不支持思考强度的模型后浮层卡在打开状态的问题。
+- 修复 `useRemoteComposerPreferences` 在尚未选择工作区目录前切换模型或思考强度时丢失待持久化 `permissionMode`（误回跳为 `bypassPermissions`）的问题。
+
+### 2026-12-23 · Magpie 状态、错误、ARIA 与触控热区加固
+
+- Web Magpie 遥测状态与并发保存加固：`useMagpiePluginStore` 显式追踪 `statuslineError`/`dashboardError` 并在隐藏标签页挂载时按 `document.visibilityState` + `visibilitychange` 延后首轮拉取，新增 `saveSeqRef` 序守卫与 `configRef.current` 读取并配合 `MagpieStage`/`MagpieTelemetrySheet` 在保存期间禁用云端 MCP 开关。
+- 诚实可空指标、ARIA 与触控热区：`magpiePluginClient` 对缺失或降级的 `usage`/`concurrency` 字段保留可空语义，界面在未加载或 `quotas`/`usage`/`concurrency`/`accounts` 降级时显示 `--`、刷新失败退出绿色连通态并标注跨窗口旧快照；补齐 `aria-controls`、`tabpanel` `id`、`role="status"` 与 `role="alert"`，并在 `@media (pointer: coarse)` 与 `<= 700px` 下将 `.mp-header-icon-btn`、`.mp-stage-tab`、`.mp-header-pill`、`.mp-tab-btn` 扩展至 `>= 44px`。
+
+- 协作仲裁补齐 `dovet_pull` 写盘守卫：`ArbiterWorkspaceOps` 新增受锁二进制写入守卫，代理工具 `dovet_pull` 下载前先校验只读、写域、受保护热点与 Intent-CAS 冲突，放行写入纳入路径锁并写入 `file_change_ledger`，同时保持手动 UI 拉取路由不受影响。
+
+- 修复本机流式插话（`steerActiveRun`）受理前误清草稿/引用/图片及流结算竞态丢消息问题，并在受理回执时按已提交的引用/图片 ID 精确清理，保留延迟受理期间同会话新增的引用与图片；补齐远端 `AgentHubComposer` 发送前 10 MiB 信封预算预检；按提交作用域与已提交 ID 隔离远端工作区启动 `onOpen` 清理，避免跨会话或同会话延迟受理误清。
+
+- 修复 Web 远端多页历史加载在首页渐进渲染后、后续分页失败（如 HTTP 502）时提前写入已验证游标与缓存新鲜时间戳导致静默截断的问题：`onPage` 写入缓存改为 `preserveHttpCursor: true`，在未中止的后续分页失败时自动调度有界后台重试（最多 5 次，抽离 `planHistoryRetry` / `resolveFailedHistoryRetry` / `resolveLoadedHistoryRetry` / `applyHistoryRetryDecision` 保持 `useAgentHubStore.ts <= 800` 行），重试耗尽后转为 `historyFailed` 保留已渲染首页内容且支持手动重载恢复；切换会话或手动重载时显式取消旧会话待执行的 `pending-hist:` 重试计时器，并保留首次快照加载失败的错误出口。
+
+- 首次启动引导与无模型错误恢复：`server-hub` 首次引导完成后若未发现模型且未配置上游地址/密钥，欢迎页展示 `.welcome-gateway-banner` 并直达「设置 → 连接与模型」；`run_error` 新增可选 `code: "no_model"`，前端缺失模型报错切换为中英双语提示并在 Toast 与时间线消息内提供一键前往模型设置入口。
+
+- 修复隔离 Worktree 槽位顺序合并冲突恢复与冲突意图持久化：`WorktreeSlotManager.commitAndMerge` 在 `<baseBranch>` 已是槽位 `HEAD` 祖先时跳过重复 `git rebase` 直接 `git merge --no-ff` 并清理槽位；冲突意图合并 `workspace_decisions`（按 `matchesCollabGlob` 匹配并去重）并持久化至 `worktree_slots.conflict_intents_json`（附幂等旧库迁移）；`ContextCollabPanel` 保留 HTTP 409 与刷新后的 `conflictIntents` 并在原生 `<details>` 中展示冲突意图及 `git merge <baseBranch>` 恢复提示。
+
+### 2026-12-23 · Windows 桌面端窗口销毁串行化与二次启动前台移交
+
+- Windows 宿主抽离 `apps/desktop-win/src-tauri/src/window_lifecycle.rs`：新增有界 `WindowDestroyGate`（上限 `1500ms`）与 UI 线程守卫（`register_ui_thread` / `is_ui_thread`），确保销毁等待仅在后台工作线程执行而不阻塞 Win32 UI 事件循环，在 `release_main_webview` 持有 `window_create_lock()` 期间等待 `WindowEvent::Destroyed` 完成，消除关闭到托盘后立即点击托盘图标重开时的窗口销毁/重建竞态。
+- 扩展已鉴权单实例 IPC 回执为 `OSMAT_ACK <host_pid>`（向下兼容无 PID 的旧版 `OSMAT_ACK`），二次非静默启动先经 `PING` 验权获取运行中宿主 PID，调用 `AllowSetForegroundWindow(host_pid)`（旧版回执回退 `ASFW_ANY`）后再发送 `SHOW`，解决 Windows 11 二次启动仅闪烁任务栏而非置前的问题。
+
 - 修复 Osmat ACP 插件桥与独立 ACP stdio 服务的三项并发/生命周期故障：在保持 `capabilities.approvals: false` 与不放宽审批护栏的前提下，桥接流收到 `approval_needed` 时通过 `POST /v1/approvals/:approvalId` 自动拒绝（容忍良性 404/409）以避免 `auto`/`strict` 策略死锁；将全局串行 `chain` 替换为按会话串行 `session/prompt` 与并发派发探活/跨会话请求；补充 `rl.on('close')`（含 `OsmatAcpServer.abortAllActiveRuns()`）在 stdin 关闭时中止全部活跃运行并清理待审批，避免孤儿运行残留。
 
 - 修复远端共享草稿在活跃输入（CJK IME 组合、语音听写、非空选区）期间被拉取覆盖的问题，改为延后至输入结束后再对账；修复发送途中切会话卸载 `AgentHubComposerDock` 后 `sharedDraft.clear()` 漏写 `dirty: true` 导致已发提示复活，以及匿名/本机作用域清空草稿时遗留旧键（`ah:<runnerId>::<hubSessionId>`）的问题。
@@ -253,6 +284,7 @@
 
 - 修复手机端切换"全部设备"与"全部 Agent"时 Antigravity 等批量子代理平铺为左栏同级会话的问题：抽离 `apps/web/src/lib/agenthubSubagentTree.ts`，完整解析 Runner `/hello` `DiscoverySubagent` 字段（`id`/`description`/`kind`/`depth`/`execution_state`）与可选 `parentProviderSessionId`，并在同设备（`runnerId`）与账号作用域内严格按可信父子 ID（含 `claude_sub_<parent>__<id>`）将子代理嵌套至父会话下，绝不按标题合并或删数据；父项迟到/缺失、同名独立会话、解绑重连与历史会话均完整可找回。
 - 左栏父会话支持按需展开/收起子代理列表、查看运行中进度与待审批聚合、定位当前选中子代理及搜索命中自动展开；`AgentHubSwarmPanel` 接入 `resolveRemoteSubagentFamily`，手机/远端 Runner 查看子代理时可直接展示同族状态并一键"返回主会话"；同步修复 `agentHubDiff.ts` 子代理状态字段深比较与 `local-runner-merge.ts` 合并候选保留非空 `subagents`。
+>>>>>>> origin/main
 >>>>>>> origin/main
 >>>>>>> origin/main
 

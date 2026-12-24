@@ -19,7 +19,7 @@ import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
-import { useComposerPopoverStyle } from './ComposerModelPopover';
+import { useComposerPopoverFocus, useComposerPopoverStyle } from './ComposerModelPopover';
 import {
   IconCheck,
   IconClose,
@@ -419,6 +419,7 @@ export function ComposerRemoteAgentPopover({
   onSelectRemote,
   onSelectLocal,
   onOpenWorkstationSettings,
+  onClose,
 }: {
   runners: readonly RemoteRunnerInfo[];
   localAgents: OsmatProductStore['agents'];
@@ -432,8 +433,17 @@ export function ComposerRemoteAgentPopover({
   onSelectRemote: (runner: RemoteRunnerInfo, choice: RemoteAgentChoice) => void;
   onSelectLocal: (id: string) => void;
   onOpenWorkstationSettings?: () => void;
+  onClose?: () => void;
 }) {
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const boxStyle = useComposerPopoverStyle({ anchorRef, isMobile, desiredDesktopWidth: 298 });
+  useComposerPopoverFocus({
+    open: true,
+    ready: Boolean(boxStyle),
+    containerRef: popoverRef,
+    triggerRef: anchorRef,
+    onEscape: onClose,
+  });
   const devices = [...runners].sort((left, right) =>
     Number(Boolean(right.localDirect)) - Number(Boolean(left.localDirect)) || Number(right.online) - Number(left.online));
   const option = (id: string, label: string, reason: string | undefined, select: () => void, runnerId?: string) => {
@@ -452,6 +462,7 @@ export function ComposerRemoteAgentPopover({
 
   const panel = (
     <div
+      ref={popoverRef}
       data-composer-popover="remote-agent"
       className={`composer-model-popover composer-remote-agent-popover${typeof document !== 'undefined' ? ' is-portaled' : ''}`}
       style={boxStyle ?? (typeof document !== 'undefined' ? { position: 'fixed', left: 12, right: 12, bottom: 92, visibility: 'hidden' } : undefined)}
