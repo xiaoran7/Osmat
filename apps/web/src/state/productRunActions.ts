@@ -399,9 +399,20 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     if (!cleanId || (connectionMode !== 'server-hub' && connectionMode !== 'android-standalone') || streamingRunRef.current || startingRunRef.current) return false;
     if (deletedSessionIdsRef.current.has(cleanId)) return false;
     const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
-    const activeRuns = await fetchActiveProductRuns(base, cleanId);
+    let activeRuns: ActiveRunDescriptor[];
+    try {
+      activeRuns = await fetchActiveProductRuns(base, cleanId, true);
+    } catch {
+      return false;
+    }
     const live = activeRuns.find((r) => r.sessionId === cleanId && !r.finished);
-    if (!live || activeSessionIdRef.current !== cleanId || streamingRunRef.current || startingRunRef.current || deletedSessionIdsRef.current.has(cleanId)) return false;
+    if (!live) {
+      if (!streamingRunRef.current && !startingRunRef.current) {
+        setPendingApproval((prev) => (prev?.sessionId === cleanId ? null : prev));
+      }
+      return false;
+    }
+    if (activeSessionIdRef.current !== cleanId || streamingRunRef.current || startingRunRef.current || deletedSessionIdsRef.current.has(cleanId)) return false;
 
     const myEpoch = ++runEpochRef.current;
     const abortCtrl = new AbortController();
