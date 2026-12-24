@@ -301,13 +301,16 @@ export function AgentHubRunnerSidecarCard({
   };
 
   const handleToggleAutoStart = async (next: boolean) => {
-    if (!inTauri) return;
+    if (!inTauri || actionBusy) return;
     setActionBusy(true);
     try {
-      const updated = await setDesktopRunnerAutoStart(next);
-      if (updated) {
-        setStatus(updated);
-        store.pushToast(next ? '已开启：随 Osmat 启动自动拉起 osmat-runner' : '已关闭自动拉起，可随时手动启动');
+      const res = await setDesktopRunnerAutoStart(next);
+      if (res.ok && res.status) {
+        setStatus(res.status);
+        const applied = res.status.autoStartWithOsmat !== false;
+        store.pushToast(applied ? '已开启：随 Osmat 启动自动拉起 osmat-runner' : '已关闭自动拉起，可随时手动启动');
+      } else {
+        store.pushToast(`更新自动启动配置失败：${res.error || '桌面端调用异常'}`);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -318,16 +321,20 @@ export function AgentHubRunnerSidecarCard({
   };
 
   const handleToggleLoginAutostart = async (next: boolean) => {
-    if (!inTauri) return;
+    if (!inTauri || actionBusy) return;
     setActionBusy(true);
     try {
-      const applied = await setDesktopLaunchAtLogin(next);
-      setStatus((prev) => (prev ? { ...prev, launchAtLogin: applied } : prev));
-      store.pushToast(
-        applied
-          ? '已开启开机静默进入托盘（自动保持工作站在线，< 20 MB 内存）'
-          : '已取消开机自启',
-      );
+      const res = await setDesktopLaunchAtLogin(next);
+      if (res.ok) {
+        setStatus((prev) => (prev ? { ...prev, launchAtLogin: res.enabled } : prev));
+        store.pushToast(
+          res.enabled
+            ? '已开启开机静默进入托盘（自动保持工作站在线，< 20 MB 内存）'
+            : '已取消开机自启',
+        );
+      } else {
+        store.pushToast(`更新开机自启设置失败：${res.error || '桌面端调用异常'}`);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       store.pushToast(`更新开机自启设置失败：${msg || '桌面端调用异常'}`);
