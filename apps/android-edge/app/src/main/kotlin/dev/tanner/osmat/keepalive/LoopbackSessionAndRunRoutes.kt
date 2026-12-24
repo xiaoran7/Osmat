@@ -343,7 +343,7 @@ internal class LoopbackSessionAndRunRoutes(
             method == "GET" && subAction == "events" -> {
                 val afterRaw = req.query["after"]
                     ?: safeHeaders.entries.firstOrNull { it.key.equals("last-event-id", ignoreCase = true) }?.value
-                val afterSeq = afterRaw?.toLongOrNull() ?: 0L
+                val afterSeq = (afterRaw?.toLongOrNull() ?: 0L).coerceAtLeast(0L)
                 val pendingFrames = FailFastSseQueue<RunStreamSignal>(
                     ArrayBlockingQueue(RUN_EVENT_QUEUE_CAPACITY),
                     RunStreamSignal.Close,
@@ -353,6 +353,11 @@ internal class LoopbackSessionAndRunRoutes(
                 }
                 if (!sub.found) {
                     respond(404, """{"ok":false,"error":"run_not_found","message":"Run not found or expired."}""")
+                    return true
+                }
+                if (sub.replayGap) {
+                    sub.unsubscribe()
+                    respond(410, buildReplayGapErrorJson(runId, afterSeq, sub))
                     return true
                 }
                 sock.soTimeout = 0
@@ -521,6 +526,11 @@ internal class LoopbackSessionAndRunRoutes(
         val sub = runRegistry.subscribe(runId, 0L) { frame ->
             pendingFrames.offerEvent(RunStreamSignal.Frame(frame))
         }
+        if (sub.replayGap) {
+            sub.unsubscribe()
+            respond(410, buildReplayGapErrorJson(runId, 0L, sub))
+            return
+        }
         sock.soTimeout = 0
         LoopbackHttpCodec.writeSseStreamHeaders(
             output,
@@ -546,11 +556,16 @@ internal class LoopbackSessionAndRunRoutes(
         output: OutputStream,
     ) {
         try {
-            var lastSentSeq = afterSeq
+            var lastSentSeq = afterSeq.coerceAtLeast(0L)
             var sawTerminal = false
             var wroteReplay = false
+            if (sub.replayGap) return
             for (missed in sub.replay) {
                 if (missed.seq > lastSentSeq) {
+                    if (NativeAgentHubStreamPolicy.hasSequenceGap(lastSentSeq, missed.seq, requireFromZero = true)) {
+                        if (wroteReplay) output.flush()
+                        return
+                    }
                     LoopbackHttpCodec.writeSseEventWithId(output, missed.seq, missed.event, missed.dataJson, flush = false)
                     lastSentSeq = missed.seq
                     wroteReplay = true
@@ -613,6 +628,24 @@ internal class LoopbackSessionAndRunRoutes(
             sub.unsubscribe()
         }
     }
+
+    private fun buildReplayGapErrorJson(
+        runId: String,
+        afterSeq: Long,
+        sub: AndroidRunRegistry.SubscriptionResult,
+    ): String = buildJsonObject {
+        put("ok", false)
+        put("error", "replay_gap")
+        put("resyncRequired", true)
+        put("runId", runId)
+        put("afterSeq", afterSeq)
+        sub.oldestRetainedSeq?.let { put("oldestRetainedSeq", it) }
+        put("latestSeq", sub.latestSeq)
+        put(
+            "message",
+            "Requested cursor $afterSeq was evicted from run replay buffer; resync session state.",
+        )
+    }.toString()
 
     private fun isTerminalEvent(event: String): Boolean = event == "run_done" || event == "run_error"
 

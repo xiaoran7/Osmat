@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 加固 Android 回环 SSE 中继的队列溢出与序号连续性守卫：在 `NativeAgentHubStreamPolicy.kt` 抽离共享的 `FailFastSseQueue` 与 `hasSequenceGap`，将 `NativeAgentHubKeepAliveStream.serveClientStream` 及 `LoopbackSessionAndRunRoutes`（`GET /v1/runs/:runId/events`、`POST /v1/runs/stream`）的丢弃最旧帧（drop-oldest）改为溢出即置位原子闩锁、清空待发队列、入队关闭哨兵并拒绝后续写入，同时在写回循环中拦截 `localSeq` / `seq` 跳号，确保背压断连不推进客户端游标并由重连完整补齐缺失帧。
+- 加固 Android 回环 SSE 中继的队列溢出与序号连续性守卫：在 `NativeAgentHubStreamPolicy.kt` 抽离共享的 `FailFastSseQueue` 与 `hasSequenceGap`，将 `NativeAgentHubKeepAliveStream.serveClientStream` 及 `LoopbackSessionAndRunRoutes`（`GET /v1/runs/:runId/events`、`POST /v1/runs/stream`）的丢弃最旧帧（drop-oldest）改为溢出即置位原子闩锁、清空待发队列、入队关闭哨兵并拒绝后续写入，同时在回放与实时写回循环中拦截 `localSeq` / `seq` 跳号；在 `AndroidRunRegistry.subscribe` 标记超过 1024 帧缓冲淘汰导致的 `replayGap` 并由 `LoopbackSessionAndRunRoutes` 返回 HTTP `410`（`replay_gap` + `resyncRequired: true`），避免静默跨缺口推进游标或触发无限重连。
 
 ### 2026-12-24 · Stitch Batch 6 审查整合
 

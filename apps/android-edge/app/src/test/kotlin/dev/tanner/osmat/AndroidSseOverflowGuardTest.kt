@@ -444,4 +444,153 @@ class AndroidSseOverflowGuardTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun runEventsRouteOver1024FramesReturns410ReplayGapAndContiguousBoundaryReplays() {
+        val (tempDir, configStore) = newTestStore("osmat-run-evicted-gap-")
+        val runRegistry = AndroidRunRegistry()
+        val routes = newRunRoutes(tempDir, configStore, runRegistry)
+        try {
+            val firstPublished = CountDownLatch(1)
+            val allowBurst = CountDownLatch(1)
+            val burstDone = CountDownLatch(1)
+            val runId = runRegistry.startDetachedRun(runId = "run-evict-1300", sessionId = "sess-evict") { handle ->
+                handle.publishEvent("run_start", """{"type":"run_start","seq":1}""")
+                firstPublished.countDown()
+                allowBurst.await(5, TimeUnit.SECONDS)
+                for (seq in 2..1299) {
+                    handle.publishEvent("delta", """{"type":"delta","seq":$seq}""")
+                }
+                handle.publishEvent("run_done", """{"type":"run_done","ok":true}""")
+                burstDone.countDown()
+            }
+            assertTrue(firstPublished.await(5, TimeUnit.SECONDS))
+
+            val stalledAtFlush = CountDownLatch(1)
+            val releaseFlush = CountDownLatch(1)
+            val stalledOut = FlushBlockingOutputStream(
+                blockOnFlushNumber = 2,
+                reachedBlock = stalledAtFlush,
+                releaseBlock = releaseFlush,
+            )
+            val initialReq = LoopbackHttpCodec.ParsedHttpRequest(
+                method = "GET",
+                path = "/v1/runs/$runId/events",
+                query = emptyMap(),
+                rawHeaders = emptyMap(),
+                body = "",
+                rawQuery = "",
+            )
+            val routeDone = CountDownLatch(1)
+            val dummySocket = Socket()
+            Thread {
+                routes.tryHandle(dummySocket, initialReq, emptyMap(), stalledOut, "127.0.0.1", 4391)
+                routeDone.countDown()
+            }.apply { isDaemon = true; start() }
+
+            assertTrue("stalled after seq=1", stalledAtFlush.await(5, TimeUnit.SECONDS))
+            allowBurst.countDown()
+            assertTrue("run finished 1300 frames", burstDone.await(5, TimeUnit.SECONDS))
+
+            releaseFlush.countDown()
+            assertTrue("stalled stream closed on overflow", routeDone.await(5, TimeUnit.SECONDS))
+            assertEquals(listOf(1L), extractSseIds(stalledOut.asUtf8()))
+
+            // Reconnecting with ?after=1 must NOT emit seq=277..1300; it must return HTTP 410 replay_gap.
+            val gapOut = ByteArrayOutputStream()
+            val gapReq = LoopbackHttpCodec.ParsedHttpRequest(
+                method = "GET",
+                path = "/v1/runs/$runId/events",
+                query = mapOf("after" to "1"),
+                rawHeaders = emptyMap(),
+                body = "",
+                rawQuery = "after=1",
+            )
+            assertTrue(routes.tryHandle(dummySocket, gapReq, emptyMap(), gapOut, "127.0.0.1", 4391))
+            val gapResp = gapOut.toString(StandardCharsets.UTF_8.name())
+            assertTrue("expected HTTP 410 Gone, got: $gapResp", gapResp.startsWith("HTTP/1.1 410 Gone\r\n"))
+            assertTrue("expected replay_gap error code", gapResp.contains("\"error\":\"replay_gap\""))
+            assertTrue("expected resyncRequired flag", gapResp.contains("\"resyncRequired\":true"))
+            assertTrue("expected oldestRetainedSeq=277", gapResp.contains("\"oldestRetainedSeq\":277"))
+            assertTrue("expected latestSeq=1300", gapResp.contains("\"latestSeq\":1300"))
+            assertEquals("must not emit any SSE ids on replay gap", emptyList<Long>(), extractSseIds(gapResp))
+
+            // ?after=0 is also evicted (oldestRetainedSeq=277 > 1) and must return HTTP 410 replay_gap.
+            val zeroOut = ByteArrayOutputStream()
+            val zeroReq = LoopbackHttpCodec.ParsedHttpRequest(
+                method = "GET",
+                path = "/v1/runs/$runId/events",
+                query = mapOf("after" to "0"),
+                rawHeaders = emptyMap(),
+                body = "",
+                rawQuery = "after=0",
+            )
+            assertTrue(routes.tryHandle(dummySocket, zeroReq, emptyMap(), zeroOut, "127.0.0.1", 4391))
+            assertTrue(zeroOut.toString(StandardCharsets.UTF_8.name()).startsWith("HTTP/1.1 410 Gone\r\n"))
+
+            // Boundary cursor ?after=276 has next expected frame 277 == oldestRetainedSeq -> contiguous replay succeeds.
+            val boundaryOut = ByteArrayOutputStream()
+            val boundaryReq = LoopbackHttpCodec.ParsedHttpRequest(
+                method = "GET",
+                path = "/v1/runs/$runId/events",
+                query = mapOf("after" to "276"),
+                rawHeaders = emptyMap(),
+                body = "",
+                rawQuery = "after=276",
+            )
+            assertTrue(routes.tryHandle(dummySocket, boundaryReq, emptyMap(), boundaryOut, "127.0.0.1", 4391))
+            val boundaryResp = boundaryOut.toString(StandardCharsets.UTF_8.name())
+            assertTrue(boundaryResp.startsWith("HTTP/1.1 200 OK\r\n"))
+            assertEquals((277L..1300L).toList(), extractSseIds(boundaryResp))
+            assertTrue(boundaryResp.contains("event: run_done"))
+        } finally {
+            runRegistry.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun streamSubscribedRunBreaksBeforeWritingOnReplaySequenceGap() {
+        val (tempDir, configStore) = newTestStore("osmat-run-replay-gap-")
+        val runRegistry = AndroidRunRegistry()
+        val routes = newRunRoutes(tempDir, configStore, runRegistry)
+        try {
+            val pending = FailFastSseQueue<LoopbackSessionAndRunRoutes.RunStreamSignal>(
+                ArrayBlockingQueue(8),
+                LoopbackSessionAndRunRoutes.RunStreamSignal.Close,
+            )
+            // First replay frame skips 2..276 after cursor=1 -> must write nothing.
+            val leadingGapSub = AndroidRunRegistry.SubscriptionResult(
+                found = true,
+                finished = true,
+                replay = listOf(
+                    AndroidRunRegistry.BufferedRunEvent(seq = 277L, event = "delta", dataJson = """{"n":277}"""),
+                    AndroidRunRegistry.BufferedRunEvent(seq = 278L, event = "run_done", dataJson = """{"n":278}"""),
+                ),
+                unsubscribe = {},
+            )
+            val leadingGapOut = ByteArrayOutputStream()
+            routes.streamSubscribedRun(leadingGapSub, pending, afterSeq = 1L, output = leadingGapOut)
+            assertEquals(0, leadingGapOut.size())
+
+            // Mid-replay gap: seq=1 is contiguous, seq=3 skips seq=2 -> must emit only seq=1.
+            val midGapSub = AndroidRunRegistry.SubscriptionResult(
+                found = true,
+                finished = true,
+                replay = listOf(
+                    AndroidRunRegistry.BufferedRunEvent(seq = 1L, event = "delta", dataJson = """{"n":1}"""),
+                    AndroidRunRegistry.BufferedRunEvent(seq = 3L, event = "run_done", dataJson = """{"n":3}"""),
+                ),
+                unsubscribe = {},
+            )
+            val midGapOut = ByteArrayOutputStream()
+            routes.streamSubscribedRun(midGapSub, pending, afterSeq = 0L, output = midGapOut)
+            val midWritten = midGapOut.toString(StandardCharsets.UTF_8.name())
+            assertEquals(listOf(1L), extractSseIds(midWritten))
+            assertFalse(midWritten.contains("run_done"))
+        } finally {
+            runRegistry.close()
+            tempDir.deleteRecursively()
+        }
+    }
 }
