@@ -36,7 +36,7 @@ import {
   writePersistedStageState,
   type PrimaryStageId,
 } from './utils/experienceContinuity';
-import { resolveGlobalShortcutAction } from './utils/globalShortcutGuard';
+import { handleGlobalEscapePrecheck, resolveGlobalShortcutAction } from './utils/globalShortcutGuard';
 import { createHysteresisLatch, triggerTactileFeedback } from './utils/interactionPhysics';
 import {
   isMobilePlatformContext,
@@ -419,14 +419,7 @@ export function App() {
       const s = storeRef.current;
 
       if (event.key === 'Escape') {
-        if (event.defaultPrevented || event.isComposing) return;
-        if (consumeTopOverlayBack()) {
-          event.preventDefault();
-          return;
-        }
-        if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) {
-          return;
-        }
+        if (handleGlobalEscapePrecheck(event, consumeTopOverlayBack)) return;
         if (s.commandPaletteOpen) {
           event.preventDefault();
           s.setCommandPaletteOpen(false);
