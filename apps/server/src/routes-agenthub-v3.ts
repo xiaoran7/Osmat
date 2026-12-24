@@ -645,7 +645,14 @@ export async function handleEmbeddedAgentHubRoute(
           return true;
         }
         if (isLocalRunner) {
-          const localEv = await localDirect.fetchLocalEventsFallback(reqRunner, afterCur, limit, reqHub || undefined);
+          const localEv = await localDirect.fetchLocalEventsFallback(
+            reqRunner,
+            afterCur,
+            limit,
+            reqHub || undefined,
+            clientAbort.signal,
+          );
+          if (clientAbort.signal.aborted || localEv.status === 499) return true;
           const localEvents = Array.isArray(localEv.body?.events) ? localEv.body.events : [];
           if (localEv.handled && (localEvents.length > 0 || localEv.body?.truncated === true || afterCur > 0)) {
             if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, localEv.status, localEv.body);

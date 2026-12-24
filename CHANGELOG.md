@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 本机直连回读、AbortSignal 穿透与 Android Socket 即时中止
+
+- Desktop 服务端抽离 `local-runner-readback.ts`，为离线本机 `osmat-runner` 补齐 `pc_control(read_session)`（经 `GET /api/events` + `GET /api/snapshot` 构建、统一经 `translateLocalEventsResponse` 与 `validateAndEnrichReadSessionPage` 校验）与 `pc_control(system_status)`（经 `GET /api/status`，缺遥测诚实返回 `501 UNSUPPORTED_GATEWAY_FEATURE`）；新增有界本地指令回执环形缓冲用于 `commandId` 对账及 `fetchLocalSessionDetailFallback` `commands` 填充，`translateLocalEventsResponse` 准确尊重显式 `has_more: false` 与 `snapshot_required`；全链路透传 `AbortSignal` 至 `requestLocalApi` 与 `fetchLocalEventsFallback`（发送前快速失败 `499 CLIENT_ABORTED`，POST 在途取消保留 `COMMAND_OUTCOME_UNKNOWN` 与 `commandId`）。
+- Android 端抽离 `AgentHubHttpCancelSupport.kt`，将 `onAbortableConnection` 从 `OnDeviceAgentRunner.runGuardedToolCall` 经 `AndroidCrossDeviceBridge` 与 `AndroidCrossDevicePcClient` 透传至 `AgentHubGatewayClient.proxyJson`，在 `openConnection` 后立即注册 `conn.disconnect()` 并在 `finally` 清理，且在携带 `onAbortableConnection` 时跳过 `inFlightGets` 合并以避免误伤共享 GET。
+
 - 多协议 SSE 异常流与 Gemini 预算加固：TS 与 Android SSE 解析器在 `streamError`/意外 EOF 后不再冲刷未完成工具调用，修复 Anthropic 纯 `ping` 空流漏判与 Chat Completions 字符串 `error` 字段，准确透出 `model_context_window_exceeded`/`refusal`/`content_filter` 终止原因与拒答文本，并确保 TS Gemini `maxOutputTokens` 严格高于 `thinkingBudget`。
 
 ### 2026-12-23 · 远程桌面画布键盘焦点退出无障碍增强
