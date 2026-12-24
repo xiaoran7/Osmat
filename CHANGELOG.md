@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 主题启动脚本、偏好水合与 Android 系统栏对比度加固
+
+- 加固 `apps/web/public/theme-boot.js`：将 `localStorage` 读写、`osmat.v24.ui-prefs`/`osmat.v26.ui-prefs` 与 Android 安全区 `getSafeAreaInsetsJson` 的 JSON 解析逐项隔离，受限 WebView 抛出 `SecurityError`/`QuotaExceededError` 或 `v24` 损坏时仍稳定应用 `?theme`、`?lang`、`color-scheme`、`v26` 语言回退与系统栏外观，并阻断 `fontScaleMap` 原型键泄漏及非对象 `background` 污染。
+- 加固 `apps/web/src/state/uiPreferences.ts` 与 `apps/web/src/utils/useDocumentMetadata.ts`：新增共享 `isPlainObject` 守卫，`readStoredUiPrefs` 在 `v24` 损坏或为非对象 JSON 时回退 `v26` 语言并重置 `cachedHapticsEnabled`，阻止嵌套字段（`background`/`notifications`/`chat`/`crossDevice`）展开非对象与 `ACCENT_PALETTES`/`TEXT_SCALE_RATIO` 原型键越界；`persistStoredLocale` 隔离旧 JSON 解析以便损坏后安全覆写并清理 `osmat.v26.ui-prefs`。
+- 修复 `apps/web/src/components/Primitives.tsx`：`applyOsmatTheme` 优先调用 `OsmatAndroidBridge.setSystemBarAppearance(isDark, darkTopBackdrop)`（依据 `dataset.backdropKind === "default"` 保留深顶壁纸状态栏对比度），仅在缺失时回退 `setSystemBarTheme`；`readStoredOsmatTheme` 隔离 `localStorage.setItem` 异常以保留 URL `?theme` 覆盖。
+
 - 修复 `apps/web/src/App.tsx` 全局键盘快捷键在模态对话框打开时穿透触发的问题：抽离纯函数守卫 `apps/web/src/utils/globalShortcutGuard.ts`，当 `settingsOpen`、`commandPaletteOpen`、`checkpointsModalOpen` 或任意原生 `dialog[open]` 处于打开态时拦截 `Alt+1`/`Alt+2`/`Alt+3`、`Ctrl+B`、`Ctrl+I` 与 `Ctrl+F`；仅在无其他模态框（`dialog[open]:not(.cmdk-dialog)`、`checkpointsModalOpen`、`settingsOpen`）打开时保留 `Ctrl+K`/`Cmd+K` 开关命令面板，避免背景侧边栏在遮罩后被折叠或展开。
 
 - 修复 `AgentHubRemoteCard` 同名远端工作站无区分标识且刷新异常清空已缓存会话的问题：复用 `agenthubRunnerLabels` 构建 `buildRunnerDisplayLabelMap`（同名工作站追加 6 位尾部 ID 后缀，尾部冲突时回退完整 ID，唯一名称保持原样），同步覆盖快捷选目录按钮、活跃会话行、历史恢复候选与 `AgentHubRemoteFolderModal`；将「工作站会话」异常态改为顶部非独占 `role="alert"` 横幅并附带行内「重试」按钮（`loading` 时禁用、无 `agentHub` 时省略），在报错期间继续保留已缓存的在线工作站、活跃会话与可恢复候选，并在空列表报错时隐藏矛盾的已连接空态文案。
