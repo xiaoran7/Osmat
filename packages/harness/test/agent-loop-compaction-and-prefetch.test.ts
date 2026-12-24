@@ -462,3 +462,238 @@ describe('@osmat/harness — Bounded Prefetch Drain (#43), Usage Separation (#82
     expect(capRes.compactionsTriggered).toBe(2);
   });
 });
+
+describe('@osmat/harness — Claim-Receipt Full-Branch Scan & Subagent diffStat', () => {
+  it('blocks unverified completion after writable delegate_subagent edit and aggregates child diffStat', async () => {
+    const diy = makeDiy({ forcedGuards: ['claim-receipt-verifier'] });
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('Delegate edit and verify', 'desktop'), diy, 'pi-sovereign');
+    const { workspace } = createMemoryWorkspace();
+    let parentTurn = 0;
+    let subTurn = 0;
+
+    const res = await runAdaptiveAgentLoop({
+      sessionId: 'sess-parent-diffstat',
+      prompt: 'Delegate creating src/feature.ts',
+      model: FRONTIER_MODEL, decision, diy, workspace,
+      streamTurn: async (req) => {
+        if (req.sessionId.includes('-sub-')) {
+          subTurn += 1;
+          if (subTurn === 1) {
+            return {
+              ok: true, protocolUsed: 'anthropic-messages', stopReason: 'tool_use', text: '', thinking: '',
+              toolCalls: [makeCall('sub_w1', 'write_file', { path: 'src/feature.ts', content: 'export const a = 1;\nexport const b = 2;\n' })],
+              resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+              usage: { inputTokens: 40, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 },
+            };
+          }
+          return {
+            ok: true, protocolUsed: 'anthropic-messages', stopReason: 'end_turn', text: 'Wrote src/feature.ts.', thinking: '', toolCalls: [],
+            resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+            usage: { inputTokens: 40, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          };
+        }
+        parentTurn += 1;
+        if (parentTurn === 1) {
+          return {
+            ok: true, protocolUsed: 'anthropic-messages', stopReason: 'tool_use', text: '', thinking: '',
+            toolCalls: [makeCall('del_1', 'delegate_subagent', { role: 'Implementer', task: 'Create src/feature.ts', readonly: false })],
+            resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+            usage: { inputTokens: 50, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          };
+        }
+        if (parentTurn === 2) {
+          return {
+            ok: true, protocolUsed: 'anthropic-messages', stopReason: 'end_turn', text: 'Fix complete.', thinking: '', toolCalls: [],
+            resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+            usage: { inputTokens: 50, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          };
+        }
+        if (parentTurn === 3) {
+          return {
+            ok: true, protocolUsed: 'anthropic-messages', stopReason: 'tool_use', text: '', thinking: '',
+            toolCalls: [makeCall('chk_1', 'exec_shell', { command: 'npm test' })],
+            resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+            usage: { inputTokens: 50, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          };
+        }
+        return {
+          ok: true, protocolUsed: 'anthropic-messages', stopReason: 'end_turn', text: 'Done! All tests pass.', thinking: '', toolCalls: [],
+          resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+          usage: { inputTokens: 50, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+
+    const subToolResult = res.entries.find((e) => e.kind === 'tool_result' && e.toolCallId === 'del_1');
+    expect(subToolResult?.diffStat).toEqual({ additions: 2, deletions: 0 });
+    expect(res.guardsTriggered).toContain('claim-receipt-verifier');
+    const checkedAssistants = res.entries.filter((e) => e.kind === 'assistant' && e.receiptCheck);
+    expect(checkedAssistants[0]?.receiptCheck?.passed).toBe(false);
+    expect(checkedAssistants[checkedAssistants.length - 1]?.receiptCheck?.passed).toBe(true);
+  });
+
+  it('attaches diffStat and blocks completion even when a writable subagent fails mid-run after writing', async () => {
+    const diy = makeDiy({ forcedGuards: ['claim-receipt-verifier'] });
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('Delegate partial write', 'desktop'), diy, 'pi-sovereign');
+    const { workspace } = createMemoryWorkspace();
+    let parentTurn = 0;
+    let subTurn = 0;
+
+    const res = await runAdaptiveAgentLoop({
+      sessionId: 'sess-parent-partial-fail',
+      prompt: 'Delegate creating src/partial.ts',
+      model: FRONTIER_MODEL, decision, diy, workspace,
+      streamTurn: async (req) => {
+        if (req.sessionId.includes('-sub-')) {
+          subTurn += 1;
+          if (subTurn === 1) {
+            return {
+              ok: true, protocolUsed: 'anthropic-messages', stopReason: 'tool_use', text: '', thinking: '',
+              toolCalls: [makeCall('sub_pf1', 'write_file', { path: 'src/partial.ts', content: 'export const partial = true;\n' })],
+              resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+              usage: { inputTokens: 40, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 },
+            };
+          }
+          return {
+            ok: false, protocolUsed: 'anthropic-messages', stopReason: 'error', text: '', thinking: '', toolCalls: [],
+            resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+            usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+            errorMessage: 'upstream subagent stream error',
+          };
+        }
+        parentTurn += 1;
+        if (parentTurn === 1) {
+          return {
+            ok: true, protocolUsed: 'anthropic-messages', stopReason: 'tool_use', text: '', thinking: '',
+            toolCalls: [makeCall('del_fail', 'delegate_subagent', { role: 'Implementer', task: 'Create src/partial.ts', readonly: false })],
+            resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+            usage: { inputTokens: 50, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          };
+        }
+        return {
+          ok: true, protocolUsed: 'anthropic-messages', stopReason: 'end_turn', text: 'Fix complete.', thinking: '', toolCalls: [],
+          resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+          usage: { inputTokens: 50, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+
+    const subToolResult = res.entries.find((e) => e.kind === 'tool_result' && e.toolCallId === 'del_fail');
+    expect(subToolResult?.toolStatus).toBe('failed');
+    expect(subToolResult?.diffStat).toEqual({ additions: 1, deletions: 0 });
+    expect(res.guardsTriggered).toContain('claim-receipt-verifier');
+    const checkedAssistant = res.entries.find((e) => e.kind === 'assistant' && e.receiptCheck);
+    expect(checkedAssistant?.receiptCheck?.passed).toBe(false);
+  });
+
+  it('emits no diffStat for read-only delegate_subagent and avoids false blocks', async () => {
+    const diy = makeDiy({ forcedGuards: ['claim-receipt-verifier'] });
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('Readonly inspection', 'desktop'), diy, 'pi-sovereign');
+    const { workspace } = createMemoryWorkspace({ 'README.md': '# Demo\n' });
+    let parentTurn = 0;
+
+    const res = await runAdaptiveAgentLoop({
+      sessionId: 'sess-parent-readonly',
+      prompt: 'Inspect README via readonly subagent',
+      model: FRONTIER_MODEL, decision, diy, workspace,
+      streamTurn: async (req) => {
+        if (req.sessionId.includes('-sub-')) {
+          return {
+            ok: true, protocolUsed: 'anthropic-messages', stopReason: 'end_turn', text: 'README inspected.', thinking: '', toolCalls: [],
+            resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+            usage: { inputTokens: 30, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          };
+        }
+        parentTurn += 1;
+        if (parentTurn === 1) {
+          return {
+            ok: true, protocolUsed: 'anthropic-messages', stopReason: 'tool_use', text: '', thinking: '',
+            toolCalls: [makeCall('del_ro', 'delegate_subagent', { role: 'Explorer', task: 'Read README.md', readonly: true })],
+            resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+            usage: { inputTokens: 40, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          };
+        }
+        return {
+          ok: true, protocolUsed: 'anthropic-messages', stopReason: 'end_turn', text: 'Fix complete.', thinking: '', toolCalls: [],
+          resolvedModel: FRONTIER_MODEL.id, resolvedProvider: FRONTIER_MODEL.provider, ttftMs: 1,
+          usage: { inputTokens: 40, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+
+    const subToolResult = res.entries.find((e) => e.kind === 'tool_result' && e.toolCallId === 'del_ro');
+    expect(subToolResult?.diffStat).toBeUndefined();
+    expect(res.guardsTriggered).not.toContain('claim-receipt-verifier');
+    const lastAssistant = [...res.entries].reverse().find((e) => e.kind === 'assistant');
+    expect(lastAssistant?.receiptCheck?.claimDetected).toBe(true);
+    expect(lastAssistant?.receiptCheck?.passed).toBe(true);
+  });
+
+  it('scans full active branch across compaction for both pre-compaction edits and passing verifications while isolating sibling branches', async () => {
+    const diy = makeDiy({ forcedGuards: ['claim-receipt-verifier'] });
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('Post-compaction claim checks', 'desktop'), diy, 'pi-sovereign');
+    const { workspace } = createMemoryWorkspace();
+
+    // Case 1: Pre-compaction write_file without verification still blocks completion after compaction drops it from activeEntries
+    const unverifiedPrior: SessionTreeEntry[] = [
+      { id: 'u1', parentId: null, timestamp: '', kind: 'user', harnessMode: 'pi-sovereign', content: 'Edit src/app.ts' },
+      { id: 'tc1', parentId: 'u1', timestamp: '', kind: 'tool_call', harnessMode: 'pi-sovereign', toolCallId: 'w1', toolName: 'write_file', toolInput: { path: 'src/app.ts' }, toolStatus: 'completed' },
+      { id: 'tr1', parentId: 'tc1', timestamp: '', kind: 'tool_result', harnessMode: 'pi-sovereign', toolCallId: 'w1', toolName: 'write_file', toolStatus: 'completed', diffStat: { additions: 3, deletions: 0 }, content: '{"ok":true}' },
+      { id: 'u2', parentId: 'tr1', timestamp: '', kind: 'user', harnessMode: 'pi-sovereign', content: 'Continue' },
+      { id: 'cmp1', parentId: 'u2', timestamp: '', kind: 'compaction', harnessMode: 'pi-sovereign', content: 'Compacted summary', compaction: { firstKeptEntryId: 'u2', tokensBefore: 5000, summary: 'Compacted summary', preservedGoals: [], readFiles: [], modifiedFiles: ['src/app.ts'] } },
+    ];
+    const unverifiedRes = await runAdaptiveAgentLoop({
+      sessionId: 'sess-pre-cmp-edit', prompt: 'Summarize completion', model: FRONTIER_MODEL, decision, diy, workspace,
+      priorEntries: unverifiedPrior, activeLeafId: 'cmp1',
+      streamTurn: createScriptedStream([
+        () => ({ text: 'Fix complete.' }),
+        () => ({ toolCalls: [makeCall('v1', 'exec_shell', { command: 'npm test' })] }),
+        () => ({ text: 'Verified and all tests pass.' }),
+      ]).streamTurn,
+    });
+    expect(unverifiedRes.guardsTriggered).toContain('claim-receipt-verifier');
+    const unverifiedAssistants = unverifiedRes.entries.filter((e) => e.kind === 'assistant');
+    expect(unverifiedAssistants[0]?.receiptCheck?.passed).toBe(false);
+    expect(unverifiedAssistants[unverifiedAssistants.length - 1]?.receiptCheck?.passed).toBe(true);
+
+    // Case 2: Pre-compaction passing exec_shell verification remains valid after compaction
+    const verifiedPrior: SessionTreeEntry[] = [
+      { id: 'vu1', parentId: null, timestamp: '', kind: 'user', harnessMode: 'pi-sovereign', content: 'Edit and test src/app.ts' },
+      { id: 'vtc1', parentId: 'vu1', timestamp: '', kind: 'tool_call', harnessMode: 'pi-sovereign', toolCallId: 'vw1', toolName: 'write_file', toolInput: { path: 'src/app.ts' }, toolStatus: 'completed' },
+      { id: 'vtr1', parentId: 'vtc1', timestamp: '', kind: 'tool_result', harnessMode: 'pi-sovereign', toolCallId: 'vw1', toolName: 'write_file', toolStatus: 'completed', diffStat: { additions: 3, deletions: 0 }, content: '{"ok":true}' },
+      { id: 'vtc2', parentId: 'vtr1', timestamp: '', kind: 'tool_call', harnessMode: 'pi-sovereign', toolCallId: 'vs1', toolName: 'exec_shell', toolInput: { command: 'npm test' }, toolStatus: 'completed' },
+      { id: 'vtr2', parentId: 'vtc2', timestamp: '', kind: 'tool_result', harnessMode: 'pi-sovereign', toolCallId: 'vs1', toolName: 'exec_shell', toolStatus: 'completed', content: '{"ok":true,"exitCode":0,"stdout":"ok"}' },
+      { id: 'vu2', parentId: 'vtr2', timestamp: '', kind: 'user', harnessMode: 'pi-sovereign', content: 'Wrap up' },
+      { id: 'vcmp1', parentId: 'vu2', timestamp: '', kind: 'compaction', harnessMode: 'pi-sovereign', content: 'Compacted summary', compaction: { firstKeptEntryId: 'vu2', tokensBefore: 5000, summary: 'Compacted summary', preservedGoals: [], readFiles: [], modifiedFiles: ['src/app.ts'] } },
+    ];
+    const verifiedRes = await runAdaptiveAgentLoop({
+      sessionId: 'sess-pre-cmp-verify', prompt: 'Give final status', model: FRONTIER_MODEL, decision, diy, workspace,
+      priorEntries: verifiedPrior, activeLeafId: 'vcmp1',
+      streamTurn: createScriptedStream([
+        () => ({ text: 'Done! All tests pass.' }),
+      ]).streamTurn,
+    });
+    expect(verifiedRes.guardsTriggered).not.toContain('claim-receipt-verifier');
+    const verifiedAssistant = verifiedRes.entries.find((e) => e.kind === 'assistant');
+    expect(verifiedAssistant?.receiptCheck?.passed).toBe(true);
+    expect(verifiedAssistant?.receiptCheck?.lastVerifyExitCode).toBe(0);
+
+    // Case 3: Sibling branch isolation — unverified edit on sibling branch does not block active clean branch
+    const siblingPrior: SessionTreeEntry[] = [
+      { id: 'root', parentId: null, timestamp: '', kind: 'user', harnessMode: 'pi-sovereign', content: 'Start' },
+      { id: 'sib_tc', parentId: 'root', timestamp: '', kind: 'tool_call', harnessMode: 'pi-sovereign', toolCallId: 'sw1', toolName: 'write_file', toolInput: { path: 'src/other.ts' }, toolStatus: 'completed' },
+      { id: 'sib_tr', parentId: 'sib_tc', timestamp: '', kind: 'tool_result', harnessMode: 'pi-sovereign', toolCallId: 'sw1', toolName: 'write_file', toolStatus: 'completed', diffStat: { additions: 5, deletions: 0 }, content: '{"ok":true}' },
+      { id: 'clean_u', parentId: 'root', timestamp: '', kind: 'user', harnessMode: 'pi-sovereign', content: 'Answer question on clean branch' },
+    ];
+    const siblingRes = await runAdaptiveAgentLoop({
+      sessionId: 'sess-sibling-isolation', prompt: 'Confirm status', model: FRONTIER_MODEL, decision, diy, workspace,
+      priorEntries: siblingPrior, activeLeafId: 'clean_u',
+      streamTurn: createScriptedStream([
+        () => ({ text: 'Fix complete.' }),
+      ]).streamTurn,
+    });
+    expect(siblingRes.guardsTriggered).not.toContain('claim-receipt-verifier');
+    expect(siblingRes.entries.find((e) => e.kind === 'assistant')?.receiptCheck?.claimDetected).toBe(true);
+    expect(siblingRes.entries.find((e) => e.kind === 'assistant')?.receiptCheck?.passed).toBe(true);
+  });
+});

@@ -45,10 +45,10 @@ export const OsmatWelcome = memo(function OsmatWelcome({
     Boolean(store.settings.hasUpstreamApiKey);
   const needsConnectionSetup =
     !isPlatformGateway &&
+    Boolean(store.bootstrapped) &&
     ((store.connectionMode === 'browser-local' && !store.magpieConnected) ||
       (store.connectionMode === 'android-standalone' && !hasConfiguredUpstream) ||
       (store.connectionMode === 'server-hub' &&
-        Boolean(store.bootstrapped) &&
         store.models.length === 0 &&
         !hasConfiguredUpstream));
   const needsWorkstationSetup =

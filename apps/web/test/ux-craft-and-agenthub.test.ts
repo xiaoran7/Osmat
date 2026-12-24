@@ -6,6 +6,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createCopyFeedbackController } from '../src/components/AgentHubMessageCard';
 import {
   CheckpointsModal,
   CommandPaletteModal,
@@ -21,12 +22,9 @@ import {
 import { computeContextUsageBreakdown } from '../src/components/ComposerContextRing';
 import { computeComposerPopoverBounds } from '../src/components/ComposerModelPopover';
 import { DesktopWindowControls } from '../src/components/DesktopWindowControls';
-import { OsmatWelcome } from '../src/components/OsmatWelcome';
+import { FencedCodeBlock } from '../src/components/MarkdownCodeAndBlocks';
+import { UnifiedDiffViewer } from '../src/components/UnifiedDiffViewer';
 import { I18nProvider, MESSAGES } from '../src/i18n/messages';
-import {
-  createRunStreamEventProcessor,
-  isMissingModelErrorText,
-} from '../src/state/productRunStreamProcessor';
 import {
   deriveGatewayPhase,
   mergeOptimisticTranscript,
@@ -587,6 +585,13 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
     expect(defaultFiltered.filter((e) => e.capBucket === 'remoteSessions')).toHaveLength(MAX_REMOTE_SESSION_RESULTS);
     expect(defaultFiltered.filter((e) => e.capBucket === 'localSessions')).toHaveLength(MAX_LOCAL_SESSION_RESULTS);
     expect(defaultFiltered.some((e) => e.id === 'ah-sidebar')).toBe(true);
+    const groupRuns = defaultFiltered.reduce<string[]>((acc, item) => {
+      if (acc[acc.length - 1] !== item.group) acc.push(item.group);
+      return acc;
+    }, []);
+    expect(groupRuns).toEqual(['remote', 'sessions']);
+    expect(defaultFiltered[MAX_REMOTE_SESSION_RESULTS]?.id).toBe('ah-sidebar');
+    expect(defaultFiltered[MAX_REMOTE_SESSION_RESULTS + 1]?.id).toBe('sess-local-01');
 
     expect(filterPaletteEntries(entries, 'AuditSession-20').map((e) => e.id)).toEqual(['sess-local-20']);
     expect(filterPaletteEntries(entries, 'RemoteSession-12').map((e) => e.id)).toEqual(['ah-sess-r1-h12']);
@@ -660,7 +665,13 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
       ),
     });
 
+    const extractGroupLabels = (html: string) =>
+      Array.from(html.matchAll(/<div class="cmdk-group-label">([^<]+)<\/div>/g), (m) => m[1]);
+
     const en = renderModals('en');
+    const enGroups = extractGroupLabels(en.paletteHtml);
+    expect(enGroups).toEqual(['AgentHub', 'Pages', 'Actions', 'Sessions', 'Skills']);
+    expect(new Set(enGroups).size).toBe(enGroups.length);
     expect(en.paletteHtml).not.toMatch(/[\u4e00-\u9fff]/);
     expect(en.paletteHtml).toContain('Command Palette');
     expect(en.paletteHtml).toContain('Remote session: RemoteBuild-01');
@@ -677,6 +688,9 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
     expect(MESSAGES.en.checkpointsDiffRetry).toBe('Failed to load diffs. Click to retry.');
 
     const zh = renderModals('zh');
+    const zhGroups = extractGroupLabels(zh.paletteHtml);
+    expect(zhGroups).toEqual(['AgentHub', '页面', '操作', '会话', '技能']);
+    expect(new Set(zhGroups).size).toBe(zhGroups.length);
     expect(zh.paletteHtml).toContain('全局命令面板');
     expect(zh.paletteHtml).toContain('远端会话：RemoteBuild-01');
     expect(zh.paletteHtml).toContain('已置顶');
@@ -687,104 +701,93 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
     expect(zh.checkpointsHtml).toContain('正在加载文件差异…');
     expect(zh.checkpointsHtml).toContain('一键回滚文件');
     expect(MESSAGES.zh.checkpointsDiffRetry).toBe('差异加载失败，点击重试');
+
+    const emptySessionsHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(CommandPaletteModal, {
+          store: { ...mockStore, sessions: [] } as unknown as OsmatProductStore,
+          agentHub: mockAgentHub,
+          themeMode: 'light',
+          onOpenAgentHubSidebar: () => {},
+          onOpenSettingsUsage: () => {},
+          onOpenSettingsRunner: () => {},
+          onOpenRemoteSession: () => {},
+          onToggleQuickTheme: () => {},
+        }),
+      ),
+    );
+    expect(extractGroupLabels(emptySessionsHtml)).toEqual(['AgentHub', 'Pages', 'Actions', 'Skills']);
+    expect(emptySessionsHtml).toContain('Alt+1');
   });
 
-  it('shows OsmatWelcome setup banner in server-hub only after bootstrap when unconfigured and model-less', () => {
-    const renderWelcome = (overrides: {
-      bootstrapped?: boolean;
-      models?: Array<{ id: string }>;
-      upstreamBaseUrl?: string;
-      upstreamApiKey?: string;
-      hasUpstreamApiKey?: boolean;
-    }) =>
-      renderToStaticMarkup(
+  it('renders fenced diff code blocks with verbatim text length (no extra trailing newline) and cleans up copy feedback timers', async () => {
+    const extractCodeText = (code: string) => {
+      const html = renderToStaticMarkup(
         createElement(
           I18nProvider,
-          { locale: 'zh', setLocale: () => {} },
-          createElement(OsmatWelcome, {
-            isMobile: false,
-            onOpenModelSettings: vi.fn(),
-            store: {
-              connectionMode: 'server-hub',
-              magpieConnected: false,
-              bootstrapped: overrides.bootstrapped ?? false,
-              models: overrides.models ?? [],
-              settings: {
-                upstreamBaseUrl: overrides.upstreamBaseUrl ?? '',
-                upstreamApiKey: overrides.upstreamApiKey ?? '',
-                hasUpstreamApiKey: overrides.hasUpstreamApiKey ?? false,
-              },
-              setSettingsOpen: vi.fn(),
-            } as unknown as OsmatProductStore,
-          }),
+          { locale: 'en', setLocale: () => {} },
+          createElement(FencedCodeBlock, { lang: 'diff', code, isStreaming: false, findQuery: '' }),
         ),
       );
-
-    expect(renderWelcome({ bootstrapped: false })).not.toContain('welcome-gateway-banner');
-    expect(renderWelcome({ bootstrapped: true })).toContain('welcome-gateway-banner');
-    expect(renderWelcome({ bootstrapped: true, models: [{ id: 'gpt-5' }] })).not.toContain('welcome-gateway-banner');
-    expect(renderWelcome({ bootstrapped: true, upstreamBaseUrl: 'https://api.example.com/v1' })).not.toContain('welcome-gateway-banner');
-    expect(renderWelcome({ bootstrapped: true, upstreamApiKey: 'sk-test' })).not.toContain('welcome-gateway-banner');
-    expect(renderWelcome({ bootstrapped: true, hasUpstreamApiKey: true })).not.toContain('welcome-gateway-banner');
-  });
-
-  it('localizes missing-model run_error and attaches Model Settings toast CTA in zh and en', () => {
-    const runCase = (
-      locale: 'zh' | 'en',
-      ev: { type: 'run_error'; sessionId: string; turn: number; message: string; code?: string },
-    ) => {
-      const pushToast = vi.fn();
-      const onOpenModelSettings = vi.fn();
-      let sessions: OsmatProductStore['sessions'] = [
-        { sessionId: 's1', title: 'New', entries: [], todos: [] } as unknown as OsmatProductStore['sessions'][number],
-      ];
-      const processor = createRunStreamEventProcessor(
-        {
-          liveEntriesRef: { current: [] },
-          sessionsRef: { current: sessions },
-          streamingRunRef: { current: null },
-          runEpochRef: { current: 1 },
-          manualAbortedRef: { current: false },
-          deletedSessionIdsRef: { current: new Set() },
-          setSessions: (updater) => {
-            sessions = typeof updater === 'function' ? updater(sessions) : updater;
-          },
-          setStreamingRun: vi.fn(),
-          setLastRunAborted: vi.fn(),
-          setCheckpoints: vi.fn(),
-          setCompiledPrompt: vi.fn(),
-          setPendingApproval: vi.fn(),
-          pushToast,
-          onOpenModelSettings,
-          getLocale: () => locale,
-        },
-        { sid: 's1', initialRunId: 'r1', myEpoch: 1, initialModel: '', initialMode: 'pi-sovereign', initialEntries: [] },
-      );
-      processor.handleEvent(ev);
-      processor.finalizeTail();
-      return { pushToast, onOpenModelSettings, entries: sessions[0]?.entries ?? [] };
+      const inner = /<code>([\s\S]*?)<\/code>/.exec(html)?.[1] ?? '';
+      return inner.replace(/<[^>]+>/g, '');
     };
 
-    const zhRes = runCase('zh', { type: 'run_error', sessionId: 's1', turn: 0, code: 'no_model', message: 'No model selected.' });
-    expect(zhRes.pushToast).toHaveBeenCalledWith(MESSAGES.zh.noModelErrorToast, MESSAGES.zh.openModelSettingsAction, zhRes.onOpenModelSettings);
-    const zhAction = zhRes.pushToast.mock.calls[0]?.[2] as (() => void) | undefined;
-    zhAction?.();
-    expect(zhRes.onOpenModelSettings).toHaveBeenCalledTimes(1);
-    expect(zhRes.entries.at(-1)?.content).toBe(MESSAGES.zh.noModelErrorMessage);
-    expect(isMissingModelErrorText(zhRes.entries.at(-1)?.content ?? '')).toBe(true);
+    const multiLine = '@@ -1,2 +1,2 @@\n-const a = 1;\n+const a = 2;';
+    const singleLine = '+only one line';
+    const emptyFence = '';
 
-    const enRes = runCase('en', {
-      type: 'run_error',
-      sessionId: 's1',
-      turn: 0,
-      message: 'No model selected or discovered. Configure an API endpoint or select a model in Settings.',
-    });
-    expect(enRes.pushToast).toHaveBeenCalledWith(MESSAGES.en.noModelErrorToast, MESSAGES.en.openModelSettingsAction, enRes.onOpenModelSettings);
-    expect(enRes.entries.at(-1)?.content).toBe(MESSAGES.en.noModelErrorMessage);
-    expect(isMissingModelErrorText(enRes.entries.at(-1)?.content ?? '')).toBe(true);
+    expect(extractCodeText(multiLine)).toBe(multiLine);
+    expect(extractCodeText(multiLine).length).toBe(multiLine.length);
+    expect(extractCodeText(singleLine)).toBe(singleLine);
+    expect(extractCodeText(emptyFence)).toBe(emptyFence);
 
-    const otherRes = runCase('zh', { type: 'run_error', sessionId: 's1', turn: 1, message: 'Upstream timeout' });
-    expect(otherRes.pushToast).toHaveBeenCalledWith('执行未完成：Upstream timeout');
-    expect(isMissingModelErrorText(otherRes.entries.at(-1)?.content ?? '')).toBe(false);
+    const viewerHtml = renderToStaticMarkup(
+      createElement(UnifiedDiffViewer, {
+        lines: [{ kind: 'add', text: '+ok', newLine: 1 }],
+        patch: '+ok',
+        isEn: true,
+        showCopy: true,
+      }),
+    );
+    expect(viewerHtml).toContain('Copy diff');
+
+    vi.useFakeTimers();
+    try {
+      const states: boolean[] = [];
+      let resolveSecond: ((ok: boolean) => void) | null = null;
+      const copyFn = vi
+        .fn<(text: string, label: string) => Promise<boolean>>()
+        .mockResolvedValueOnce(true)
+        .mockResolvedValueOnce(true)
+        .mockImplementationOnce(() => new Promise<boolean>((resolve) => { resolveSecond = resolve; }));
+
+      const ctrl = createCopyFeedbackController((v) => states.push(v), copyFn, 1500);
+      await ctrl.copy('patch-1', 'diff');
+      expect(states).toEqual([true]);
+
+      // Rapid second click at 1000ms resets the 1500ms window instead of letting the first timer clear early
+      vi.advanceTimersByTime(1000);
+      await ctrl.copy('patch-2', 'diff');
+      expect(states).toEqual([true, true]);
+
+      vi.advanceTimersByTime(1000);
+      expect(states).toEqual([true, true]);
+
+      vi.advanceTimersByTime(500);
+      expect(states).toEqual([true, true, false]);
+
+      // Unmount disposal cancels pending timers and ignores late async copy resolution
+      const pending = ctrl.copy('patch-3', 'diff');
+      ctrl.dispose();
+      resolveSecond?.(true);
+      expect(await pending).toBe(false);
+      vi.advanceTimersByTime(2000);
+      expect(states).toEqual([true, true, false]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

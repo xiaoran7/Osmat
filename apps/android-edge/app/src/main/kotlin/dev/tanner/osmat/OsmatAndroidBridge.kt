@@ -243,6 +243,8 @@ class OsmatAndroidBridge(
     @JavascriptInterface fun openAlertChannelSettings(): Boolean { activity.runOnUiThread { OsmatNotificationHelper.openAlertChannelSettings(activity) }; return true }
     @JavascriptInterface fun setNativeAlertsEnabled(enabled: Boolean): Boolean = OsmatNotificationHelper.setAlertsEnabled(appContext, enabled)
     @JavascriptInterface fun postAlertNotification(title: String, body: String): Boolean = OsmatNotificationHelper.postAlertNotification(activity, title, body)
+    @JavascriptInterface fun postAlertNotification(title: String, body: String, sessionId: String?): Boolean =
+        OsmatNotificationHelper.postAlertNotification(activity, title, body, sessionId)
     @JavascriptInterface fun playAlertSound(): Boolean = OsmatNotificationHelper.playAlertSound(activity)
     @JavascriptInterface fun isPersistentKeepAliveEnabled(): Boolean = OsmatNotificationHelper.isPersistentKeepAliveEnabled(appContext)
 
@@ -279,8 +281,12 @@ class OsmatAndroidBridge(
 
     @JavascriptInterface
     fun setFloatingSessionKey(key: String) {
+        val clean = key.trim()
         activity.floatingSessionKey = key
-        OsmatNotificationHelper.activeSessionKey = key.trim()
+        OsmatNotificationHelper.activeSessionKey = clean
+        if (clean.isNotEmpty()) {
+            OsmatNotificationHelper.cancelSessionNotifications(appContext, clean)
+        }
         OsmatWorkOverlayManager.onSessionChanged(activity)
     }
 

@@ -25,8 +25,8 @@ import {
 import { HelpTip } from './Primitives';
 
 type ActiveReceipt =
-  | { kind: 'uia'; exeName: string; data: DesktopUiaInspectionResult }
-  | { kind: 'capture'; exeName: string; data: DesktopPrintWindowResult };
+  | { kind: 'uia'; hwnd: number; exeName: string; data: DesktopUiaInspectionResult }
+  | { kind: 'capture'; hwnd: number; exeName: string; data: DesktopPrintWindowResult };
 
 export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string } = {}) {
   const isNonWindowsHost = Boolean(hostPlatform && hostPlatform !== 'win32' && hostPlatform !== 'windows' && hostPlatform !== 'browser');
@@ -44,9 +44,17 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
     setLoading(true);
     try {
       const bundle = await fetchDesktopSnapshot();
+      const disconnected = bundle.source === 'disconnected' || bundle.hostStatus?.driverAvailable === false;
       setSource(bundle.source);
       setHostStatus(bundle.hostStatus);
       setWindows(bundle.windows);
+      setReceipt((prev) => {
+        if (!prev || disconnected) return null;
+        return bundle.windows.some((w) => w.hwnd === prev.hwnd) ? prev : null;
+      });
+      if (disconnected) {
+        setFloorReceipt(null);
+      }
     } finally {
       setLoading(false);
     }
@@ -71,7 +79,7 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
     setBusyHwnd(win.hwnd);
     try {
       const data = await inspectDesktopWindowUia(win);
-      if (data) setReceipt({ kind: 'uia', exeName: win.exeName, data });
+      setReceipt({ kind: 'uia', hwnd: win.hwnd, exeName: win.exeName, data });
     } finally {
       setBusyHwnd(null);
     }
@@ -81,7 +89,7 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
     setBusyHwnd(win.hwnd);
     try {
       const data = await captureDesktopWindowPrint(win);
-      if (data) setReceipt({ kind: 'capture', exeName: win.exeName, data });
+      setReceipt({ kind: 'capture', hwnd: win.hwnd, exeName: win.exeName, data });
     } finally {
       setBusyHwnd(null);
     }
@@ -192,13 +200,34 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
             <span style={{ fontWeight: 600, fontSize: '0.85rem' }}>
               {receipt.kind === 'uia' ? `窗口元素 · ${receipt.exeName}` : `后台截图 · ${receipt.exeName}`}
             </span>
-            <span className={`pill ${receipt.data.foregroundUnchanged ? 'pill-ok' : 'pill-danger'}`}>
-              <IconCheck size={12} />
-              <span>{receipt.data.foregroundUnchanged ? '未打断当前焦点' : '焦点已变更'}</span>
-            </span>
+            {receipt.data.ok === true ? (
+              <span className={`pill ${receipt.data.foregroundUnchanged ? 'pill-ok' : 'pill-danger'}`}>
+                {receipt.data.foregroundUnchanged ? <IconCheck size={12} /> : <IconAlertFence size={12} />}
+                <span>{receipt.data.foregroundUnchanged ? '未打断当前焦点' : '焦点已变更'}</span>
+              </span>
+            ) : (
+              <span className="pill pill-danger">
+                <IconAlertFence size={12} />
+                <span>{receipt.kind === 'uia' ? '读取失败' : '截图失败'}</span>
+              </span>
+            )}
           </div>
 
-          {receipt.kind === 'uia' ? (
+          {receipt.data.ok !== true ? (
+            <div
+              role="alert"
+              className="mono"
+              style={{
+                fontSize: '0.8rem',
+                color: 'var(--danger-ink)',
+                paddingTop: 6,
+                borderTop: '1px solid var(--remote-line)',
+                overflowWrap: 'anywhere',
+              }}
+            >
+              {receipt.data.error || (receipt.kind === 'uia' ? '窗口元素读取失败' : '后台截图失败')}
+            </div>
+          ) : receipt.kind === 'uia' ? (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
               {receipt.data.nodes.map((node, idx) => (
                 <div key={node.refId} className="uia-node-chip">
@@ -233,9 +262,16 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
                 <span className="pill pill-ok">{hostStatus.dpiAwareness}</span>
                 <span className="pill tabular">自身进程：{hostStatus.selfSetPids.length} 项</span>
                 {floorReceipt ? (
-                  <span className={`pill tabular ${floorReceipt.survivingProcessesAfterClose === 0 ? 'pill-ok' : 'pill-danger'}`}>
-                    残留子进程：{floorReceipt.survivingProcessesAfterClose}
-                  </span>
+                  floorReceipt.ok === true ? (
+                    <span className={`pill tabular ${floorReceipt.survivingProcessesAfterClose === 0 ? 'pill-ok' : 'pill-danger'}`}>
+                      残留子进程：{floorReceipt.survivingProcessesAfterClose}
+                    </span>
+                  ) : (
+                    <span className="pill pill-danger">
+                      <IconAlertFence size={12} />
+                      <span>检验失败</span>
+                    </span>
+                  )
                 ) : null}
               </div>
               <button type="button" className="btn btn-compact btn-subtle" disabled={floorBusy} onClick={() => void handleFloorJobVerify()}>
@@ -243,6 +279,15 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
                 <span>{floorBusy ? '正在检验…' : '检验零残留'}</span>
               </button>
             </div>
+            {floorReceipt && floorReceipt.ok !== true ? (
+              <div
+                role="alert"
+                className="mono"
+                style={{ fontSize: '0.8rem', color: 'var(--danger-ink)', overflowWrap: 'anywhere' }}
+              >
+                {floorReceipt.detail || '桌面进程清理自检失败'}
+              </div>
+            ) : null}
           </div>
         </details>
       ) : null}
