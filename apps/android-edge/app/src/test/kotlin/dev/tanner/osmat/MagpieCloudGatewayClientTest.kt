@@ -698,7 +698,7 @@ class MagpieCloudGatewayClientTest {
             store.saveGatewayConfig(apiBaseUrl = "https://other.example.com", apiKey = "sk-primary-other")
             store.saveMagpiePluginConfig(
                 enabled = true,
-                reusePrimaryEndpoint = true,
+                reusePrimaryEndpoint = false,
                 baseUrl = url1,
                 apiKey = "sk-test-fixture-redaction-0001",
                 cfClientId = "cf-id-fixture",

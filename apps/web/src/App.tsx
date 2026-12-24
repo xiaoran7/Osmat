@@ -36,6 +36,7 @@ import {
   writePersistedStageState,
   type PrimaryStageId,
 } from './utils/experienceContinuity';
+import { resolveGlobalShortcutAction } from './utils/globalShortcutGuard';
 import { createHysteresisLatch, triggerTactileFeedback } from './utils/interactionPhysics';
 import {
   isMobilePlatformContext,
@@ -89,7 +90,10 @@ export function App() {
   const settingsNavSeqRef = useRef(0);
 
   const openModelSettingsRef = useRef<() => void>(() => {});
-  const store = useProductStore({ onOpenModelSettings: () => openModelSettingsRef.current() });
+  const store = useProductStore({
+    onOpenModelSettings: () => openModelSettingsRef.current(),
+    initialLocalSessionId: initialStage.lastLocalSessionId,
+  });
   const inTauriHost = isTauriDesktopHost();
   const agentHub = useAgentHubStore({
     native: inTauriHost && localPageUrl(new URL(resolveHubApiUrl('/'), window.location.href).href) ? store : undefined,
@@ -207,8 +211,9 @@ export function App() {
     writePersistedStageState({
       stage: primaryStage,
       lastRemoteTarget: agentHub.activeTarget,
+      lastLocalSessionId: store.persistedLocalSessionId ?? null,
     });
-  }, [primaryStage, agentHub.activeTarget]);
+  }, [primaryStage, agentHub.activeTarget, store.persistedLocalSessionId]);
 
   useDocumentMetadata({
     locale: prefs.locale,
@@ -412,8 +417,6 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const s = storeRef.current;
-      const mod = event.ctrlKey || event.metaKey;
-      const key = event.key.toLowerCase();
 
       if (event.key === 'Escape') {
         if (event.defaultPrevented || event.isComposing) return;
@@ -447,45 +450,31 @@ export function App() {
         return;
       }
 
-      if (s.settingsOpen) {
-        return;
-      }
+      const action = resolveGlobalShortcutAction(event, {
+        settingsOpen: s.settingsOpen,
+        commandPaletteOpen: s.commandPaletteOpen,
+        checkpointsModalOpen: s.checkpointsModalOpen,
+        dovetEnabled: dovetEnabledRef.current,
+        hasLocalChat: Boolean(localChatId),
+      });
+      if (!action) return;
 
-      if (event.altKey && !mod && (key === '1' || key === '2')) {
-        event.preventDefault();
+      event.preventDefault();
+      if (action === 'toggle-command-palette') {
+        s.setCommandPaletteOpen(!s.commandPaletteOpen);
+      } else if (action === 'focus-sidebar-search') {
         if (isMobile) s.setDrawerOpen(true);
         else if (s.sidebarCollapsed) s.toggleSidebarCollapsed();
         window.requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.ah-sb-search-box input')?.focus());
-        return;
-      }
-      if (event.altKey && !mod && key === '3' && dovetEnabledRef.current) {
-        event.preventDefault();
+      } else if (action === 'open-dovet') {
         switchStageRef.current('dovet');
         window.requestAnimationFrame(() => document.getElementById('osmat-main-content')?.focus({ preventScroll: true }));
-        return;
-      }
-
-      if (mod && !event.shiftKey && !event.altKey && key === 'k') {
-        event.preventDefault();
-        s.setCommandPaletteOpen(!s.commandPaletteOpen);
-        return;
-      }
-
-      if (mod && !event.shiftKey && !event.altKey && key === 'b') {
-        event.preventDefault();
+      } else if (action === 'toggle-left-sidebar') {
         if (isMobile) s.setDrawerOpen(!s.drawerOpen);
         else s.toggleSidebarCollapsed();
-        return;
-      }
-
-      if (mod && !event.shiftKey && !event.altKey && key === 'i') {
-        event.preventDefault();
+      } else if (action === 'toggle-right-sidebar') {
         s.setRightSidebarOpen(!s.rightSidebarOpen);
-        return;
-      }
-
-      if (mod && !event.altKey && key === 'f' && localChatId && !s.commandPaletteOpen) {
-        event.preventDefault();
+      } else if (action === 'toggle-find-in-chat') {
         s.setFindInChatOpen(!s.findInChatOpen);
       }
     };

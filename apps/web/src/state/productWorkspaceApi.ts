@@ -101,14 +101,18 @@ export async function fetchProductWorkspaceFiles(
   recursive = false,
   onTruncated?: (truncated: boolean) => void,
   signal?: AbortSignal,
+  throwOnError = false,
 ): Promise<WorkspaceTreeFileItem[]> {
   const mode = getActiveConnectionInfo().mode;
-  if (
-    workspacePath === '' ||
-    (workspacePath !== undefined && !workspacePath.trim()) ||
-    (mode !== 'server-hub' && mode !== 'android-standalone')
-  ) {
+  if (workspacePath === '' || (workspacePath !== undefined && !workspacePath.trim())) {
     onTruncated?.(false);
+    return [];
+  }
+  if (mode !== 'server-hub' && mode !== 'android-standalone') {
+    onTruncated?.(false);
+    if (throwOnError) {
+      throw new Error('本机服务未连接，无法读取工作区目录');
+    }
     return [];
   }
   const params = new URLSearchParams();

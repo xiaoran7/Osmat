@@ -137,6 +137,7 @@ export const DovetStage = memo(function DovetStage({
   const page = dovetPlugin.roomPages.get(activeRoom);
   const rawMessages = page?.items ?? [];
   const hasMore = page?.hasMore;
+  const loadingOlder = Boolean(dovetPlugin.loadingOlderRooms?.has(activeRoom));
 
   const messages = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -168,11 +169,11 @@ export const DovetStage = memo(function DovetStage({
     firstCard.current = node ? { node, offset: node.offsetTop } : null;
   }, [activeRoom, messages[0]?.id, hasMore]);
 
-  useOsmatChatViewportStage({
+  const { keepHistoryPosition } = useOsmatChatViewportStage({
     getScrollHost, sessionScopeKey: dovetPlugin.roomScopeKey,
     hasItems: rawMessages.length > 0, isLoading: false, isSearchActive: Boolean(search.trim()),
     contentVersion: rawMessages.length, submission,
-  });
+  }) ?? {};
 
   const handleSubmitText = async (e?: FormEvent) => {
     e?.preventDefault();
@@ -430,8 +431,18 @@ export const DovetStage = memo(function DovetStage({
           <div className="dovet-stream-body">
           {hasMore ? (
             <div className="dovet-load-more">
-              <button type="button" className="btn btn-compact btn-subtle" onClick={() => void dovetPlugin.loadOlderMessages(activeRoom)}>
-                {isEn ? 'Load earlier messages' : '加载更早记录'}
+              <button
+                type="button"
+                className="btn btn-compact btn-subtle"
+                disabled={loadingOlder}
+                onClick={() => {
+                  keepHistoryPosition?.();
+                  void dovetPlugin.loadOlderMessages(activeRoom);
+                }}
+              >
+                {loadingOlder
+                  ? (isEn ? 'Loading earlier…' : '加载中…')
+                  : (isEn ? 'Load earlier messages' : '加载更早记录')}
               </button>
             </div>
           ) : null}
