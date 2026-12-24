@@ -720,7 +720,7 @@ class LoopbackControlServer(
         private const val LOG_TAG = "OsmatLoopback"
         const val LOOPBACK_HOST = "127.0.0.1"
         const val DEFAULT_PORT = 4391
-        const val SERVER_VERSION = "2.10.7"
+        const val SERVER_VERSION = "2.10.8"
         private const val MAX_STORED_RUNS = 200
         private const val MAX_KEEPALIVE_REQUESTS = 100
         private const val KEEPALIVE_IDLE_TIMEOUT_MS = 12_000

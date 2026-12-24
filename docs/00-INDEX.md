@@ -1,7 +1,7 @@
 # Osmat 架构规范总索引与不变量
 
 - **项目标识**：Osmat（`dev.tanner.osmat`，作者：Tanner / Tangwg）
-- **当前架构基线**：`v2.10.7`（同构核心四包 + Node 22+ 控制面 + React 19 工作台 + Windows Tauri v2/Win32 宿主、随包 `node.exe`/`osmat-hub.mjs` 与 `vendor/agenthub` 锁定的 `osmat-runner` + Android 内置 Termux 边缘端）
+- **当前架构基线**：`v2.10.8`（同构核心四包 + Node 22+ 控制面 + React 19 工作台 + Windows Tauri v2/Win32 宿主、随包 `node.exe`/`osmat-hub.mjs` 与 `vendor/agenthub` 锁定的 `osmat-runner` + Android 内置 Termux 边缘端）
 
 ---
 
