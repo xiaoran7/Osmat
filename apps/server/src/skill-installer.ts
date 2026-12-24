@@ -246,6 +246,7 @@ export class SkillInstaller {
     try {
       const root = join(dir, 'repo');
       const cloned = await this.git(dir, repo, ['clone', '--quiet', '--depth', '1', '--no-tags', '--no-recurse-submodules', '--', this.cloneUrl(repo), root], CLONE_TIMEOUT_MS);
+      if (/ENOENT/.test(cloned.stderr)) throw new SkillInstallError('这台机器没有安装 Git，安装后才能从仓库安装技能。');
       if (!cloned.ok) throw new SkillInstallError(`无法下载仓库：${cloned.stderr.trim().split('\n').at(-1)?.slice(0, 300) || '未知错误'}`);
       const head = await execGit(root, ['rev-parse', 'HEAD']);
       if (!head.ok) throw new SkillInstallError('仓库是空的。');
