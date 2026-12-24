@@ -518,7 +518,7 @@ describe('ACP bridge approval auto-denial, per-session concurrency & stdin EOF c
     const scriptPath = join(dataDir, 'bridge.mjs');
     await writeFile(scriptPath, buildOsmatAcpBridgeScript(SERVER_VERSION, dataDir), 'utf8');
 
-    // Scenario 1: overlapping stdin EOF + SIGTERM with active run A, queued prompt A2, and pre-header run B
+    // Scenario 1: overlapping stdin EOF + SIGTERM on POSIX; stdin EOF on Windows (where child.kill('SIGTERM') terminates without running JS signal handlers)
     const br1 = spawnBridgeClient(scriptPath, hubUrl, dataDir);
     cleanups.push(() => stopBridgeClient(br1));
 
@@ -528,15 +528,22 @@ describe('ACP bridge approval auto-denial, per-session concurrency & stdin EOF c
     await Promise.all([aHeadersSent, bStreamArrived]);
     expect(requestedRunIdB).toMatch(/^run_acp_/);
 
+    const supportsPosixSignals = process.platform !== 'win32';
     const startedShutdownAt = Date.now();
     br1.child.stdin.end();
-    await new Promise((r) => setTimeout(r, 10));
-    br1.child.kill('SIGTERM');
-    const exitCode1 = await br1.waitForExit(3000);
+    if (supportsPosixSignals) {
+      await new Promise((r) => setTimeout(r, 10));
+      br1.child.kill('SIGTERM');
+    }
+    const exitCode1 = await br1.waitForExit(supportsPosixSignals ? 3000 : 5000);
     const shutdownElapsedMs = Date.now() - startedShutdownAt;
 
-    expect(exitCode1).toBe(143);
-    expect(shutdownElapsedMs).toBeLessThan(1300);
+    if (supportsPosixSignals) {
+      expect(exitCode1).toBe(143);
+      expect(shutdownElapsedMs).toBeLessThan(1300);
+    } else {
+      expect(exitCode1).toBe(0);
+    }
     expect(abortCalls.filter((id) => id === 'run_sig_a')).toHaveLength(1);
     expect(abortCalls.filter((id) => id === requestedRunIdB)).toHaveLength(1);
     expect(streamPromptsBySession.get('sess_sig_a')).toEqual(['A1']);
@@ -565,5 +572,5 @@ describe('ACP bridge approval auto-denial, per-session concurrency & stdin EOF c
     expect(exitCode2).toBe(0);
     expect(abortCalls.filter((id) => id === 'run_eof_c')).toHaveLength(1);
     expect(streamPromptsBySession.get('sess_eof_c')).toEqual(['C1']);
-  });
+  }, 15000);
 });
