@@ -41,7 +41,7 @@ import { createRunnerHelloTracker } from './agentHubHelloTracker';
 import { useAgentHubEndpoint } from './useAgentHubEndpoint';
 import { androidWorkBridge } from './notificationsBridge';
 import { useStablePendingCount, useVisibleApprovals } from './useVisibleApprovals';
-import { titleKey, useRemoteSessionTitles } from './remoteSessionTitles';
+import { titleKey, usePromptTitleVersion, useRemoteSessionTitles } from './remoteSessionTitles';
 import { useRemotePromptQueue } from './useRemotePromptQueue';
 import { latestContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
 import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
@@ -635,12 +635,12 @@ export function useAgentHubStore(params: {
     return () => { historyRequest.current?.abort(); historyRequest.current = null; };
   }, [activeTarget, endpointKey, refreshActiveHistory]);
 
-  const activePromptTitle = activeTarget && peekRemoteSession(activeTarget)?.promptTitle;
+  const promptTitleVersion = usePromptTitleVersion();
   const titles = useRemoteSessionTitles(endpointKey, sessions, runners, configured && !fromCache && network.online, peekRemoteSession);
   const titledRunners = useMemo(() => applyTitlesToRunners(runners, titles, titleKey), [runners, titles]);
   const hydratedSessions = useMemo(() => includePendingLaunches(enrichSessionsWithRunners(sessions, runners,
     session => peekRemoteSession(session)?.promptTitle ?? titles.get(titleKey(session.runnerId, session.providerSessionId ?? ''))),
-    optimisticPrompts, runners), [runners, sessions, optimisticPrompts, activePromptTitle, titles]);
+    optimisticPrompts, runners), [runners, sessions, optimisticPrompts, promptTitleVersion, titles]);
   useEffect(() => {
     if (!configured || !network.online || fromCache) return preloader.clear();
     preloader.update(hydratedSessions.filter(item => !nativeSessionId(nativeIds, localId, item)), activeTarget);
