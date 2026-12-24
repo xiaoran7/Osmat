@@ -7,6 +7,7 @@
 ## [Unreleased]
 
 - 修复 `AgentHubGatewayClient` 在 Tailnet 路由响应头返回后立即清空 `retryAt` 冷却并将 `response.text()` 留在路由循环外读取导致的体部重置放大与卡顿问题：新增路由内体部缓冲（`sendRemoteText`）与有界体部超时（`TAILNET_BODY_TIMEOUT_MS`，按调用方 `timeoutMs` 折半夹紧），仅在 `response.text()` 完整读完后清除 `retryAt`；`GET` 遇体部 TCP 重置/提前 EOF/体部超时时取消残余流、标记 60 秒冷却并单次切换至公网网关，`401`/`403`（含体部断连）与 `3xx` 绝不绕过回落，非幂等写请求（`POST`/`PUT`/`PATCH`/`DELETE`）仅标记后续冷却并抛出错误（零重复写），调用方主动取消立即返回 `499 CLIENT_ABORTED` 且不误拉黑路由；`proxySseStream` 保持原有流式路径不变。
+- 修复插件停用后主舞台滞留及 Magpie/Dovet 配置表单状态缺陷：`App.tsx` 经 `pluginStageGuard.ts` 派生 `effectivePrimaryStage`，在 `useMagpiePluginStore` / `useDovetPluginStore` 确认插件停用（含 `true -> false` 切换与初始配置加载确认停用，保留已启用插件刷新还原）时重置 `primaryStage` 至 `'local'` 并清理 `stageTrail`，同步在 `OsmatRemoteHeader` 校验插件启用态以恢复本地会话顶栏、`document.title` 与 `Ctrl+F`；`MagpiePluginSheet` 在编辑连接字段时中止在途探测并清空过期结果、取消复用主网关时隐藏主模型 Key 掩码并新增 `clearApiKey` 清除控制（透传至 `saveConfig` 与 `MagpieProbeDraft`）；`DovetPluginSheet` 补齐 `<form noValidate>`、`dirtyRef`/`wasOpenRef` 防后台重载覆盖、经 `probeDovetPlugin`/`useDovetPluginStore` 透传 `AbortSignal` 的探测取消与序号守卫，以及失败探测 `role="alert"` 播报。
 
 - 修复 `@file` 工作区文件补全缓存竞态与离线缓存毒化问题：`createWorkspaceFilesCacheController` 拆分 `workspaceEpoch`、`rootReqSeq`、`inFlightRootKey` 与按子目录隔离的 `subDirSeqs` 并在根扫描完成时按 `path` 合并去重，防止首扫期间快速输入 `@dir/` 丢弃根目录文件树或重复发起根扫描；`fetchProductWorkspaceFiles` 与 `listWorkspaceTree` 新增可选 `throwOnError` 选项（默认 `false` 保持既有调用方兼容），`useComposerAutocompleteController` 将 `store.connectionMode` 纳入 `cacheKey`，使离线/超时不锁定空缓存且重连后自动重新加载。
 
