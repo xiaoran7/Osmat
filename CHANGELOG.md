@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `POST /v1/checkpoints/:id/rollback` 在异常捕获外调用 `getCheckpoint` 导致损坏压缩快照返回 HTTP 500 及缺失 SQLite `checkpoint_blobs` 行或外置 JSON 快照文件时静默回退空串覆盖工作区文件的问题：新增仅读元数据的 `ProductStore.getCheckpointMeta` 供路由做存在性与工作区鉴权，在 `ProductSqliteEngine.getCheckpointWithBlobs` 对非截断（`truncated !== 1`）缺失 blob 行快速抛错，在 `loadPersistedCheckpoints` 中对缺失/损坏外置 JSON 快照标记 `blobCorrupt` 并阻止 SQLite 迁移或异步落盘伪造空快照，统一返回 HTTP 409 `rollback_failed` 且不改写工作区文件。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。

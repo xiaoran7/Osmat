@@ -14,7 +14,10 @@ import type {
   SkillDocument,
   TodoChecklistItem,
 } from '@osmat/protocol';
-import { loadPersistedCheckpoints, loadPersistedSessions, readJsonFileSafe } from './product-store-io.js';
+import {
+  loadPersistedCheckpoints, loadPersistedSessions, readJsonFileSafe,
+  type PersistedCheckpointRecord,
+} from './product-store-io.js';
 
 export interface SqliteStatementLike {
   run: (...params: unknown[]) => { changes?: number | bigint; lastInsertRowid?: number | bigint };
@@ -493,7 +496,7 @@ export interface LegacyJsonMigrationPayload {
   hasAnyLegacy: boolean;
   legacySessionsExists: boolean;
   sessions: PersistentChatSession[];
-  checkpoints: FileCheckpointRecord[];
+  checkpoints: PersistedCheckpointRecord[];
   settings: Record<string, unknown> | null;
   skills: SkillDocument[] | null;
 }

@@ -42,6 +42,7 @@ import {
 import {
   ProductStoreAsyncWriter, loadPersistedCheckpoints, loadPersistedSessions,
   readJsonFileSafe, writeAtomicUtf8Sync,
+  type PersistedCheckpointRecord,
 } from './product-store-io.js';
 import { DiskSkillSynchronizer } from './skill-sync.js';
 import type { NodeWorkspaceOperations } from './workspace-ops.js';
@@ -128,12 +129,14 @@ export class ProductStore {
         const meta = stripCheckpointBlobs(rec);
         this.checkpointsMeta.push(meta);
         this.checkpointsMetaById.set(rec.checkpointId, meta);
-        this.memoryCheckpointBlobs.set(rec.checkpointId, { beforeContent: rec.beforeContent, afterContent: rec.afterContent });
+        if (!rec.blobCorrupt) {
+          this.memoryCheckpointBlobs.set(rec.checkpointId, { beforeContent: rec.beforeContent, afterContent: rec.afterContent });
+        }
       }
       this.writer = new ProductStoreAsyncWriter(this.dataDir, {
         getSession: (id) => this.hotSessions.get(id),
-        getCheckpoint: (id) => this.materializeCheckpoint(id),
-        getAllCheckpoints: () => this.checkpointsMeta.map((m) => this.materializeCheckpoint(m.checkpointId) ?? m),
+        getCheckpoint: (id) => ((this.checkpointsMetaById.get(id) as PersistedCheckpointRecord | undefined)?.blobCorrupt ? undefined : this.materializeCheckpoint(id)),
+        getAllCheckpoints: () => this.checkpointsMeta,
         getSettings: () => this.settings,
         getSkills: () => this.skillsRegistry.list(),
       });
@@ -265,7 +268,13 @@ export class ProductStore {
     if (this.sqlite) return this.sqlite.getCheckpointWithBlobs(checkpointId);
     const meta = this.checkpointsMetaById.get(checkpointId);
     if (!meta) return undefined;
+    if ((meta as PersistedCheckpointRecord).blobCorrupt === true) {
+      throw new Error(`Checkpoint "${checkpointId}" has a missing or corrupt externalized blob; workspace restore aborted.`);
+    }
     const blob = this.memoryCheckpointBlobs.get(checkpointId);
+    if (!blob && (meta as { truncated?: boolean }).truncated !== true) {
+      throw new Error(`Missing in-memory checkpoint blob for "${checkpointId}"; workspace restore aborted.`);
+    }
     return {
       ...meta,
       beforeContent: blob?.beforeContent ?? '',
@@ -618,6 +627,12 @@ export class ProductStore {
     return out;
   }
 
+  /** Lightweight metadata-only lookup (never loads or inflates blobs). */
+  getCheckpointMeta(checkpointId: string): FileCheckpointRecord | undefined {
+    const meta = this.checkpointsMetaById.get(checkpointId.trim());
+    return meta ? { ...meta } : undefined;
+  }
+
   /** On-demand full checkpoint fetch (loads compressed blob from SQLite only when requested). */
   getCheckpoint(checkpointId: string): FileCheckpointRecord | undefined {
     return this.materializeCheckpoint(checkpointId.trim());
@@ -632,6 +647,9 @@ export class ProductStore {
     if (!meta) return { ok: false, error: `Checkpoint "${checkpointId}" not found.` };
     if ((meta as { truncated?: boolean }).truncated === true) {
       return { ok: false, error: `Checkpoint "${checkpointId}" exceeded 8 MiB capture limit and cannot be rolled back.` };
+    }
+    if ((meta as PersistedCheckpointRecord).blobCorrupt === true) {
+      return { ok: false, error: `Checkpoint "${checkpointId}" has a missing or corrupt externalized blob; workspace restore aborted.` };
     }
     let target: FileCheckpointRecord | undefined;
     try {
