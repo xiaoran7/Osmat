@@ -31,7 +31,7 @@ afterEach(async () => {
   while (activeServers.length > 0) {
     const srv = activeServers.pop()!;
     try {
-      await srv.close();
+      await srv.shutdown();
     } catch { /* ignore */ }
   }
   while (tempDirs.length > 0) {
