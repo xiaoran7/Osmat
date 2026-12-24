@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `@osmat/harness` 延迟工具激活顺序、兜底 `extraToolExecutor` 回退与分级工具模式一致性：`agent-loop.ts` 改为通过 `resolveToolSchemaForCall` 联合 `toolSchemaMap` 与 `deferredToolPool` 完成权限与参数校验，仅在重复调用、JSON 解析、参数校验与审批门控全部通过后再调用 `maybeAutoActivateDeferredTool`，避免畸形或被拒调用污染 `activeTools` 与 `system_delta`；`executeExtraToolSafely` 新增 `allowFallthrough` 与 `'fallthrough'` 返回态，使兜底 `extraToolExecutor` 对内置工具返回 `null` 时正常回退至 `dispatchWorkspaceOrCodemodeTool`（显式 `extraTools` 返回 `null` 仍按无处理器失败）；`initializeLoopToolSurface` 统一使用 `tiered` 标志替代硬编码 `pi-sovereign`，使 `omo-guarded`/`omo-dag` 分级会话首轮延迟加载 `extraTools` 并在恢复时仅重放有效发现（跳过 `blocked`/`failed` 条目）。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。

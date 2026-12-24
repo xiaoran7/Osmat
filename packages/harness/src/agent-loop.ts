@@ -52,6 +52,7 @@ import {
   initializeLoopToolSurface,
   maybeAutoActivateDeferredTool,
   planConcurrentReadonlyPrefetch,
+  resolveToolSchemaForCall,
   skipRemainingBatchToolCalls,
   type PostTurnGuardState,
   type PrefetchedToolMap,
@@ -563,12 +564,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       if (signal?.aborted) break;
       const call = turnRes.toolCalls[callIdx]!;
 
-      maybeAutoActivateDeferredTool({
-        callName: call.name, toolSchemaMap, deferredToolPool, activeTools, nextSections, appendEntry,
-      });
-
       const prefetch = {
-        callIdx, toolCalls: turnRes.toolCalls, toolSchemaMap, decision, permissionPolicy, sessionAllowedTools,
+        callIdx, toolCalls: turnRes.toolCalls, toolSchemaMap, deferredToolPool, decision, permissionPolicy, sessionAllowedTools,
         lastCallName, lastCallSig, lastCallInput, consecutiveRepeats, signal: batchAbort.signal,
       };
       planConcurrentReadonlyPrefetch({
@@ -603,7 +600,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         continue;
       }
 
-      if (!toolSchemaMap.has(call.name) && !hasCatchAllExtraExecutor) {
+      const resolvedToolSchema = resolveToolSchemaForCall(call.name, toolSchemaMap, deferredToolPool);
+      if (!resolvedToolSchema && !hasCatchAllExtraExecutor) {
         const unauthMsg = `[UNAUTHORIZED_TOOL] Tool "${call.name}" is not enabled in this runtime profile${readonlySubagent ? ' (readonly subagent)' : ''}.`;
         emitToolExchange(call, 'blocked', unauthMsg, true);
         emitToolEnd(turn, call, 'blocked', true, unauthMsg, toolStartMs);
@@ -617,7 +615,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         continue;
       }
 
-      const validationErr = validateToolCallArguments(call, toolSchemaMap.get(call.name));
+      const validationErr = validateToolCallArguments(call, resolvedToolSchema);
       if (validationErr) {
         emitToolExchange(call, 'failed', `[VALIDATION_ERROR] ${validationErr}`, true);
         emitToolEnd(turn, call, 'failed', true, `[VALIDATION_ERROR] ${validationErr}`, toolStartMs, true);
@@ -631,6 +629,10 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       });
       if (signal?.aborted || approvalOutcome === 'aborted') break;
       if (approvalOutcome === 'blocked') continue;
+
+      maybeAutoActivateDeferredTool({
+        callName: call.name, toolSchemaMap, deferredToolPool, activeTools, nextSections, appendEntry,
+      });
 
       let pauseForApproval: { code: string; reason: string } | undefined;
       if (call.name === 'tool_search') {
@@ -672,64 +674,69 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         const st = pauseForApproval ? 'blocked' : subOutcome.ok ? 'completed' : 'failed';
         emitToolExchange(call, st, subOutcome.content, !subOutcome.ok, subOutcome.diffStat);
         emitToolEnd(turn, call, st, !subOutcome.ok, subOutcome.content, toolStartMs);
-      } else if (options.extraToolExecutor && (extraToolNames.has(call.name) || hasCatchAllExtraExecutor)) {
-        const originalExtraName = extraToolAliases.get(call.name);
-        const executor: NonNullable<LiveAgentLoopOptions['extraToolExecutor']> = originalExtraName
-          ? (c, opts) => options.extraToolExecutor!({ ...c, name: originalExtraName }, opts)
-          : options.extraToolExecutor;
-        await executeExtraToolSafely({
-          call, executor, signal,
-          emitToolExchange: (c, st, msg, isErr) => emitToolExchange(c, st, msg, isErr),
-          emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
-        });
       } else {
-        let outcome: Awaited<ReturnType<typeof dispatchWorkspaceOrCodemodeTool>>;
-        if (prefetchedEntry) {
-          consumedToolIndices.add(callIdx);
-          const prefetchedRes = await prefetchedEntry.promise;
-          if (!prefetchedRes.ok) throw prefetchedRes.error;
-          outcome = prefetchedRes.outcome;
-          for (const [k, v] of prefetchedEntry.stagedReadTokens) readTokensByPath.set(k, v);
-          for (const [k, v] of prefetchedEntry.stagedLastKnown) lastKnownContentByPath.set(k, v);
-        } else {
-          outcome = await dispatchWorkspaceOrCodemodeTool({
-            call, decision, workspace, codemodeRunner, readTokensByPath, lastKnownContentByPath,
-            sessionId, nextCheckpointId: () => `${sessionId}-cp-${String(++checkpointSeq).padStart(2, '0')}`,
-            hostHandlers, memoryStore, skillsRegistry, signal,
-            onShellOutputDelta: (stream, delta) => {
-              onLoopEvent?.({ type: 'tool_output_delta', sessionId, turn, toolCallId: call.id, toolName: call.name, stream, delta });
-            },
-          });
+        let extraHandled = false;
+        if (options.extraToolExecutor && (extraToolNames.has(call.name) || hasCatchAllExtraExecutor)) {
+          const originalExtraName = extraToolAliases.get(call.name);
+          const executor: NonNullable<LiveAgentLoopOptions['extraToolExecutor']> = originalExtraName
+            ? (c, opts) => options.extraToolExecutor!({ ...c, name: originalExtraName }, opts)
+            : options.extraToolExecutor;
+          extraHandled = (await executeExtraToolSafely({
+            call, executor, signal,
+            allowFallthrough: hasCatchAllExtraExecutor && !extraToolNames.has(call.name) && toolSchemaMap.has(call.name),
+            emitToolExchange: (c, st, msg, isErr) => emitToolExchange(c, st, msg, isErr),
+            emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
+          })) !== 'fallthrough';
         }
+        if (!extraHandled) {
+          let outcome: Awaited<ReturnType<typeof dispatchWorkspaceOrCodemodeTool>>;
+          if (prefetchedEntry) {
+            consumedToolIndices.add(callIdx);
+            const prefetchedRes = await prefetchedEntry.promise;
+            if (!prefetchedRes.ok) throw prefetchedRes.error;
+            outcome = prefetchedRes.outcome;
+            for (const [k, v] of prefetchedEntry.stagedReadTokens) readTokensByPath.set(k, v);
+            for (const [k, v] of prefetchedEntry.stagedLastKnown) lastKnownContentByPath.set(k, v);
+          } else {
+            outcome = await dispatchWorkspaceOrCodemodeTool({
+              call, decision, workspace, codemodeRunner, readTokensByPath, lastKnownContentByPath,
+              sessionId, nextCheckpointId: () => `${sessionId}-cp-${String(++checkpointSeq).padStart(2, '0')}`,
+              hostHandlers, memoryStore, skillsRegistry, signal,
+              onShellOutputDelta: (stream, delta) => {
+                onLoopEvent?.({ type: 'tool_output_delta', sessionId, turn, toolCallId: call.id, toolName: call.name, stream, delta });
+              },
+            });
+          }
 
-        if (outcome.recoverable) {
-          lastCallName = '';
-          lastCallInput = null;
-          lastCallSig = null;
-          consecutiveRepeats = 0;
-        }
+          if (outcome.recoverable) {
+            lastCallName = '';
+            lastCallInput = null;
+            lastCallSig = null;
+            consecutiveRepeats = 0;
+          }
 
-        if (outcome.guardTriggered) recordGuard(outcome.guardTriggered);
-        if (outcome.readPath) readFilesSet.add(outcome.readPath);
-        if (outcome.modifiedPath) recordModified(outcome.modifiedPath);
-        if (outcome.modifiedPaths) {
-          for (const mp of outcome.modifiedPaths) recordModified(mp);
-        }
-        if (outcome.checkpoint) {
-          checkpoints.push(outcome.checkpoint);
-          const sseCheckpoint = { ...outcome.checkpoint, beforeContent: '', afterContent: '' };
-          onLoopEvent?.({ type: 'checkpoint_created', sessionId, checkpoint: sseCheckpoint });
-        }
-        if (outcome.todosUpdated) {
-          postTurnGuardState.activeRunTodosUpdated = true;
-          todos = outcome.todosUpdated;
-          onLoopEvent?.({ type: 'todo_update', sessionId, todos });
-        }
+          if (outcome.guardTriggered) recordGuard(outcome.guardTriggered);
+          if (outcome.readPath) readFilesSet.add(outcome.readPath);
+          if (outcome.modifiedPath) recordModified(outcome.modifiedPath);
+          if (outcome.modifiedPaths) {
+            for (const mp of outcome.modifiedPaths) recordModified(mp);
+          }
+          if (outcome.checkpoint) {
+            checkpoints.push(outcome.checkpoint);
+            const sseCheckpoint = { ...outcome.checkpoint, beforeContent: '', afterContent: '' };
+            onLoopEvent?.({ type: 'checkpoint_created', sessionId, checkpoint: sseCheckpoint });
+          }
+          if (outcome.todosUpdated) {
+            postTurnGuardState.activeRunTodosUpdated = true;
+            todos = outcome.todosUpdated;
+            onLoopEvent?.({ type: 'todo_update', sessionId, todos });
+          }
 
-        emitToolExchange(call, outcome.toolStatus, outcome.content, outcome.isError, outcome.diffStat, outcome.images);
-        emitToolEnd(turn, call, outcome.toolStatus, outcome.isError, outcome.content, toolStartMs, outcome.recoverable);
+          emitToolExchange(call, outcome.toolStatus, outcome.content, outcome.isError, outcome.diffStat, outcome.images);
+          emitToolEnd(turn, call, outcome.toolStatus, outcome.isError, outcome.content, toolStartMs, outcome.recoverable);
 
-        pauseForApproval = outcome.pauseForApproval;
+          pauseForApproval = outcome.pauseForApproval;
+        }
       }
 
       if (pauseForApproval) {
