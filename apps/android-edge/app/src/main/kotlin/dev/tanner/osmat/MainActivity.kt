@@ -35,6 +35,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.fragment.app.FragmentActivity
+import dev.tanner.osmat.keepalive.FloatingFileChooserCoordinator
 import dev.tanner.osmat.keepalive.LoopbackControlServer
 import dev.tanner.osmat.keepalive.OsmatKeepAliveService
 import dev.tanner.osmat.keepalive.OsmatNotificationHelper
@@ -74,7 +75,9 @@ class MainActivity : FragmentActivity() {
     @Volatile internal var floatingSessionKey = ""
     @Volatile private var currentMainFrameUrl: String? = null
     private var backPressedCallback: OnBackPressedCallback? = null
-    private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
+    private val fileChooser = FloatingFileChooserCoordinator { hidden ->
+        OsmatWorkOverlayManager.setFileChooserHidden(hidden)
+    }
     @Volatile private var safeTopDp: Int = 0
     @Volatile private var safeBottomDp: Int = 0
     @Volatile private var safeLeftDp: Int = 0
@@ -108,21 +111,7 @@ class MainActivity : FragmentActivity() {
 
     private val fileChooserLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-            val cb = pendingFileCallback
-            pendingFileCallback = null
-            if (cb == null) return@registerForActivityResult
-            val data = result.data
-            if (result.resultCode != RESULT_OK || data == null) {
-                cb.onReceiveValue(null)
-                return@registerForActivityResult
-            }
-            val uris = buildList {
-                data.clipData?.let { clip ->
-                    for (i in 0 until clip.itemCount) clip.getItemAt(i)?.uri?.let(::add)
-                }
-                if (isEmpty()) data.data?.let(::add)
-            }
-            cb.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+            fileChooser.onActivityResult(result.resultCode, result.data)
         }
 
     internal val secureStore by lazy { SecureConfigStore.getInstance(applicationContext) }
@@ -286,6 +275,7 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         OsmatNotificationHelper.isForegroundVisible = true
+        fileChooser.onActivityResumed()
         OsmatWorkOverlayManager.onAppForegroundChanged(applicationContext, true)
         dictation.onResume()
         backPressedCallback?.isEnabled = true
@@ -350,8 +340,7 @@ class MainActivity : FragmentActivity() {
         dictation.cancel()
         OsmatProactivePermissionCoordinator.onActivityDestroyed()
         OsmatPushManager.setOnTokenReadyListener(null)
-        pendingFileCallback?.onReceiveValue(null)
-        pendingFileCallback = null
+        fileChooser.onDestroy()
         if (serviceBound) {
             runCatching { unbindService(serviceConnection) }
             serviceBound = false
@@ -548,11 +537,9 @@ class MainActivity : FragmentActivity() {
                 filePathCallback: ValueCallback<Array<Uri>>?,
                 fileChooserParams: FileChooserParams?,
             ): Boolean {
-                pendingFileCallback?.onReceiveValue(null)
-                pendingFileCallback = filePathCallback
                 val accept = fileChooserParams?.acceptTypes?.filter { it.isNotBlank() }.orEmpty()
                 val multiple = fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
-                return runCatching {
+                return fileChooser.start(filePathCallback) {
                     val intent = if (accept.singleOrNull() == "image/*") {
                         val request = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                         if (multiple) ActivityResultContracts.PickMultipleVisualMedia().createIntent(this@MainActivity, request)
@@ -564,11 +551,6 @@ class MainActivity : FragmentActivity() {
                         if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                     }
                     fileChooserLauncher.launch(intent)
-                    true
-                }.getOrElse {
-                    pendingFileCallback?.onReceiveValue(null)
-                    pendingFileCallback = null
-                    false
                 }
             }
         }

@@ -493,7 +493,7 @@
 
 /* 4. Minimalist AgentHub Welcome Canvas (replaces bloated dashboard wall) */
 .ah-stage-scroll.is-ah-minimal-centered {
-  justify-content: center;
+  justify-content: safe center;
 }
 .ah-minimal-welcome-wrap {
   width: 100%;
@@ -672,3 +672,74 @@
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
+
+/* Nested subagent tree under parent sessions */
+.ah-tree-row.has-selected-child {
+  background: color-mix(in oklab, var(--cds-clay-soft) 45%, transparent);
+}
+.ah-tree-tag.is-sub-live {
+  background: var(--cds-clay-soft);
+  color: var(--cds-clay-ink);
+  font-weight: 500;
+}
+.ah-tree-sub-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--remote-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.ah-tree-sub-toggle:hover { background: var(--remote-hover); color: var(--remote-ink); }
+.ah-tree-sub-caret { transition: transform 0.14s ease; }
+.ah-tree-sub-toggle.is-open .ah-tree-sub-caret { transform: rotate(90deg); }
+.ah-tree-sublist {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 4px 18px;
+  padding-left: 10px;
+  border-left: 1px solid var(--remote-line);
+}
+.ah-tree-subrow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 30px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--remote-ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.ah-tree-subrow:hover:not(:disabled) { background: var(--remote-hover); }
+.ah-tree-subrow.selected { background: var(--cds-clay-soft); font-weight: 600; }
+.ah-tree-subrow:disabled { opacity: 0.55; cursor: default; }
+.ah-tree-subdot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--remote-muted);
+}
+.ah-tree-subdot.is-running { background: var(--cds-clay); box-shadow: 0 0 0 2px var(--cds-clay-soft); }
+.ah-tree-subdot.is-waiting { background: var(--remote-green); }
+.ah-tree-subcopy { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.ah-tree-subtitle {
+  font-size: 12px;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ah-tree-submeta { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
