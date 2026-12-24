@@ -40,18 +40,41 @@ open class PhoneDirectWireClient(
                 else -> CHAT_COMPLETIONS
             }
 
-            fun resolveEffectiveProtocol(rawProtocol: String?, baseUrl: String): WireProtocol {
+            private val OPENAI_RESPONSES_MODEL_REGEX = Regex("^(?:gpt-5|o[134](?:$|[-._]))")
+
+            fun resolveEffectiveProtocol(
+                rawProtocol: String?,
+                baseUrl: String,
+                modelId: String? = null,
+            ): WireProtocol {
                 when (rawProtocol?.trim()?.lowercase().orEmpty()) {
                     "messages", "anthropic", "anthropic-messages", "/v1/messages" -> return MESSAGES
                     "responses", "openai-responses", "/v1/responses" -> return RESPONSES
                     "gemini", "gemini-generate-content", "/v1beta", "google" -> return GEMINI
                 }
                 val cleanBase = baseUrl.trim().lowercase().trimEnd('/')
-                val host = runCatching { URI.create(cleanBase).host?.lowercase().orEmpty() }.getOrDefault("")
-                if ((host == "generativelanguage.googleapis.com" && !cleanBase.endsWith("/openai")) || cleanBase.endsWith("/v1beta")) {
+                val parsed = runCatching { URI.create(cleanBase) }.getOrNull()
+                val host = parsed?.host?.lowercase().orEmpty()
+                val path = parsed?.path?.lowercase()?.trimEnd('/') ?: cleanBase
+                if (path.endsWith("/openai") || path.contains("/openai/")) {
+                    return CHAT_COMPLETIONS
+                }
+                if (host == "generativelanguage.googleapis.com" || path.endsWith("/v1beta")) {
                     return GEMINI
                 }
                 if (host == "api.anthropic.com") return MESSAGES
+                return resolveProtocolForModel(modelId)
+            }
+
+            private fun resolveProtocolForModel(modelId: String?): WireProtocol {
+                val lower = modelId?.trim()?.lowercase().orEmpty()
+                if (lower.isEmpty()) return CHAT_COMPLETIONS
+                if (lower.startsWith("anthropic/") || lower.contains("claude")) return MESSAGES
+                if (lower.startsWith("google/") || lower.contains("gemini")) return GEMINI
+                val bare = lower.substringAfterLast('/')
+                if (OPENAI_RESPONSES_MODEL_REGEX.containsMatchIn(bare) || bare.contains("codex")) {
+                    return RESPONSES
+                }
                 return CHAT_COMPLETIONS
             }
         }

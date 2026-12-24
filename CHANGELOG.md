@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Android 线协议按模型推断与切源重置
+
+- Android 独立运行协议解析加固：`SecureConfigStore.saveGatewayConfig` 在 `apiBaseUrl` 切换源且未显式传入 `wireProtocol` 时重置 `KEY_WIRE_PROTOCOL` 为默认值；`PhoneDirectWireClient.WireProtocol.resolveEffectiveProtocol` 扩展可选 `modelId` 参数，在保留显式协议覆盖、`/openai` 兼容后缀及直连域名规则的前提下按模型家族（Claude/Anthropic → `MESSAGES`、Gemini/Google → `GEMINI`、GPT-5/o1/o3/o4/codex → `RESPONSES`）选择原生线协议；`OnDeviceAgentRunner.runStreaming` 与 `LoopbackControlServer` `/v1/runs` 统一按 `canReuseStoredKey` 隔离跨源存储协议并传入 `modelId` 解析。
+
 - Android 会话持久化加固：移除 `LoopbackControlServer`/`LoopbackSessionAndRunRoutes` 内存自增 `runCounter`，改用时间戳加随机 UUID 后缀生成默认 `runId`/`sessionId`；新增 `SecureConfigStore.createSessionIfAbsent` 并在 `POST /v1/sessions` 重复创建时返回 `409 SESSION_ALREADY_EXISTS` 保留既有记录；`OnDeviceAgentRunner.flushPersistedMessages` 改为落盘成功后再清理已提交批次，最终落盘失败时显式派发 `run_error`（`SESSION_PERSIST_FAILED`）并返回 `ok: false`。
 
 - 修复 Android 单机模式（`android-standalone`）会话覆盖层同步竞态与陈旧覆盖：`createProductSession`、`updateProductSession`、`deleteProductSession` 与 `truncateProductSessionEntries` 改为仅在服务端确认后更新 `localStorage` 覆盖层，移除 `PATCH` 失败时回退 `fetchProductSession` 的静默兜底以确保失败即回滚并提示；`mapAndroidRecordToSession` 改为以服务端 `title`、`modelId`、`activeLeafId`（区分显式 `null` 与缺省）及 `agentId` 为准，并在 `syncAndroidSessionOverlay` 中持久化 `agentId`。

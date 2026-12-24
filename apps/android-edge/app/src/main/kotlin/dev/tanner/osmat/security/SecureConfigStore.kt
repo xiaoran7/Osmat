@@ -377,7 +377,8 @@ class SecureConfigStore private constructor(
         val effKey = unmaskedSecret(apiKey)
         apiBaseUrl?.let { putSecret(KEY_API_BASE_URL, it.trim()) }
         updateSecretField(KEY_API_KEY, effKey, clearApiKey || (originChanged && effKey.isNullOrBlank()))
-        wireProtocol?.let { putSecret(KEY_WIRE_PROTOCOL, it.trim().ifEmpty { DEFAULT_WIRE_PROTOCOL }) }
+        if (wireProtocol != null) putSecret(KEY_WIRE_PROTOCOL, wireProtocol.trim().ifEmpty { DEFAULT_WIRE_PROTOCOL })
+        else if (originChanged) putSecret(KEY_WIRE_PROTOCOL, DEFAULT_WIRE_PROTOCOL)
         defaultModel?.let { putSecret(KEY_DEFAULT_MODEL, it.trim().ifEmpty { DEFAULT_MODEL_ID }) }
         startInstruction?.let { putSecret(KEY_START_INSTRUCTION, it.take(4_000)) }
         return getGatewayConfig()
