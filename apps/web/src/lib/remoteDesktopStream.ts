@@ -142,6 +142,9 @@ export class DesktopStream {
   private ackInFlight = false;
   private ackTimer: number | undefined;
   private lastSeq = 0;
+  /** Travel time of the newest record, relative to the first one because the clocks differ. */
+  private travelMs = 0;
+  private clockOffsetMs: number | null = null;
   private ackedSeq = 0;
   private decoder: VideoDecoder | null = null;
   private decoderConfig: VideoDecoderConfig | null = null;
@@ -254,6 +257,7 @@ export class DesktopStream {
       this.streamId = '';
       this.inputs = [];
       this.lastSeq = 0;
+      this.clockOffsetMs = null;
       this.ackedSeq = 0;
       this.closeDecoder();
       connection.abort();
@@ -266,6 +270,9 @@ export class DesktopStream {
       return this.acceptMeta(JSON.parse(new TextDecoder().decode(record.data)) as Record<string, unknown>);
     }
     this.lastSeq = record.seq;
+    const travel = performance.now() - record.captureUs / 1000;
+    this.clockOffsetMs ??= travel;
+    this.travelMs = Math.round(travel - this.clockOffsetMs);
     this.scheduleAck();
     this.decode(record);
     return null;
@@ -385,7 +392,7 @@ export class DesktopStream {
     this.ackInFlight = true;
     this.ackedSeq = this.lastSeq;
     const started = performance.now();
-    if (await this.post({ ack: this.ackedSeq })) this.rttMs = Math.round(performance.now() - started);
+    if (await this.post({ ack: this.ackedSeq, travel_ms: this.travelMs })) this.rttMs = Math.round(performance.now() - started);
     this.ackInFlight = false;
     if (this.streamId && this.lastSeq !== this.ackedSeq) this.scheduleAck();
   }
