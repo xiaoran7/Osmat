@@ -435,6 +435,7 @@ export class LocalOsmatRunnerDirectClient {
     cloudStatus: number,
     cloudBody: Record<string, unknown>,
     mode: boolean | 'live' | 'catalog' = false,
+    cloudRetryAfterMs?: number,
   ): Promise<{ status: number; body: Record<string, unknown> }> {
     const cloudOk = cloudStatus >= 200 && cloudStatus < 300;
     const baseRunners = cloudOk && Array.isArray(cloudBody.runners)
@@ -526,6 +527,9 @@ export class LocalOsmatRunnerDirectClient {
               gateway_error: String(cloudBody.error ?? ''),
               ...(gatewayMessage ? { gateway_message: gatewayMessage } : {}),
               gateway_auth_error: cloudStatus === 401 || cloudStatus === 403,
+              ...(typeof cloudRetryAfterMs === 'number' && Number.isFinite(cloudRetryAfterMs) && cloudRetryAfterMs >= 0
+                ? { gateway_retry_after_ms: Math.round(cloudRetryAfterMs) }
+                : {}),
             }
           : { cursor: cloudCursor }),
         runners: baseRunners,

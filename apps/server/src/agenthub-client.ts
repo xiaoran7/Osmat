@@ -11,7 +11,7 @@
  * Author: Tanner
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { computeRetryDelayMs, delayWithAbort, RETRYABLE_TRANSIENT_HTTP_STATUSES } from '@osmat/plugins';
+import { computeRetryDelayMs, delayWithAbort, parseRetryAfterMs, RETRYABLE_TRANSIENT_HTTP_STATUSES } from '@osmat/plugins';
 import {
   type AgentHubProxyResponse,
   type BufferedRemoteResponse,
@@ -23,6 +23,7 @@ import {
   parseJsonObject,
   readResponseTextWithSignal,
   safeHostLabel,
+  sanitizeRetryAfterHeader,
   stripOsmatTokenFromSearch,
   tailnetOrigin,
   validateAgentHubBaseUrl,
@@ -300,7 +301,7 @@ export class AgentHubGatewayClient {
       await fallback.body?.cancel().catch(() => undefined);
       return { ok: fallback.ok, status: fallback.status, retryAfter: null, text: '' };
     }
-    if (request.skipRetryableBody && RETRYABLE_GATEWAY_STATUSES.has(fallback.status)) {
+    if (request.skipRetryableBody && fallback.status !== 429 && RETRYABLE_GATEWAY_STATUSES.has(fallback.status)) {
       const retryAfter = fallback.headers.get('retry-after');
       await fallback.body?.cancel().catch(() => undefined);
       return { ok: fallback.ok, status: fallback.status, retryAfter, text: '' };
@@ -545,16 +546,20 @@ export class AgentHubGatewayClient {
           if (response.status >= 300 && response.status < 400) {
             return this.fail(502, 'AGENTHUB_REDIRECT_BLOCKED', 'Refusing to follow HTTP redirect on AgentHub proxy request.');
           }
-          if (method === 'GET' && RETRYABLE_GATEWAY_STATUSES.has(response.status) && attempt < maxRetries) {
+          if (method === 'GET' && response.status !== 429 && RETRYABLE_GATEWAY_STATUSES.has(response.status) && attempt < maxRetries) {
             const waitMs = computeRetryDelayMs(attempt, baseDelayMs, response.retryAfter);
             if (waitMs > 0) await delayWithAbort(waitMs, options.signal);
             continue;
           }
           const parsed = parseJsonObject(response.text, 1024);
+          const retryAfter = sanitizeRetryAfterHeader(response.retryAfter);
+          const retryAfterMs = retryAfter ? (parseRetryAfterMs(retryAfter) ?? undefined) : undefined;
           return {
             ok: response.ok,
             status: response.status,
             code: response.ok ? undefined : (typeof parsed.error === 'string' ? parsed.error : `HTTP_${response.status}`),
+            ...(retryAfter ? { retryAfter } : {}),
+            ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
             body: response.ok ? { ok: true, ...parsed } : { ok: false, ...parsed },
           };
         } catch (err) {
@@ -628,7 +633,13 @@ export class AgentHubGatewayClient {
       }
       if (!upstream.ok || !upstream.body) {
         const text = await upstream.text().catch(() => '');
-        writeSseJsonError(res, upstream.status || 502, { ok: false, error: `HTTP_${upstream.status}`, message: text.slice(0, 400) || `AgentHub stream returned HTTP ${upstream.status}` });
+        const retryAfter = sanitizeRetryAfterHeader(upstream.headers.get('retry-after'));
+        writeSseJsonError(
+          res,
+          upstream.status || 502,
+          { ok: false, error: `HTTP_${upstream.status}`, message: text.slice(0, 400) || `AgentHub stream returned HTTP ${upstream.status}` },
+          retryAfter ? { 'Retry-After': retryAfter } : undefined,
+        );
         return;
       }
 

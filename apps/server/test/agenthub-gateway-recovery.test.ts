@@ -366,6 +366,7 @@ describe('AgentHub multi-route reads', () => {
       gateway_error: 'rate_limited',
       gateway_message: 'Slow down',
       gateway_auth_error: false,
+      gateway_retry_after_ms: 0,
       sessions: [{ hub_session_id: 'local-chat' }],
     });
     expect(limited.cursor).toBeUndefined();

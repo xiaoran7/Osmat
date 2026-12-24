@@ -42,9 +42,10 @@ import { createRafBatcher, createTimerBag } from './ephemeralStores';
 import { canReadLocalRunner, createSnapshotRequestRunner } from './agentHubSnapshot';
 import { resolveGatewaySnapshotFeedback } from './agentHubGatewayFeedback';
 import { createAuthPauseGuard, startAuthGuardedInterval, startAuthGuardedPoller } from '../lib/remoteStreamGuard';
+import { createRateLimitCooldownTracker, resolveRateLimitedPollDelayMs, syncRateLimitFromFeedback } from '../lib/rateLimitCooldown';
 import { createRunnerHelloTracker } from './agentHubHelloTracker';
 import { useAgentHubEndpoint } from './useAgentHubEndpoint';
-import { androidWorkBridge } from './notificationsBridge';
+import { androidWorkBridge, isAppInBackground } from './notificationsBridge';
 import { useStablePendingCount, useVisibleApprovals } from './useVisibleApprovals';
 import { titleKey, usePromptTitleVersion, useRemoteSessionTitles } from './remoteSessionTitles';
 import { useRemotePromptQueue } from './useRemotePromptQueue';
@@ -65,10 +66,6 @@ export type {
 
 const VISIBLE_SYNC_INTERVAL_MS = 20_000;
 
-function inBackground(): boolean {
-  return (typeof document !== 'undefined' && document.hidden) || androidWorkBridge()?.isAppInForeground?.() === false;
-}
-
 export function useAgentHubStore(params: {
   native?: Pick<OsmatProductStore, 'sessions' | 'selectSession'>;
   gatewayBaseUrl?: string;
@@ -84,11 +81,13 @@ export function useAgentHubStore(params: {
   const helloEpochRef = useRef<number>(0);
   const snapshotRunner = useRef(createSnapshotRequestRunner(() => connectionEpochRef.current));
   const authGuardRef = useRef(createAuthPauseGuard());
+  const rateLimitRef = useRef(createRateLimitCooldownTracker());
   const { initial, endpointKey, draftScope, writeCache } = useAgentHubEndpoint(params, () => {
     connectionEpochRef.current += 1;
     helloEpochRef.current += 1;
     snapshotRunner.current.abort();
     authGuardRef.current.setPaused(false);
+    rateLimitRef.current.clear();
   });
   const draftScopeRef = useRef(draftScope); draftScopeRef.current = draftScope;
   const cached = initial.cache;
@@ -197,6 +196,7 @@ export function useAgentHubStore(params: {
     setLoading(false);
     setError('');
     authGuardRef.current.setPaused(false);
+    rateLimitRef.current.clear();
     setRunners([]);
     setSessions([]);
     setActiveEvents([]);
@@ -282,6 +282,7 @@ export function useAgentHubStore(params: {
       if (feedback.nextError !== null) {
         backoffAttemptRef.current = feedback.nextBackoffAttempt;
         authGuardRef.current.setPaused(feedback.authError);
+        syncRateLimitFromFeedback(rateLimitRef.current, endpointKey, feedback);
         setError(feedback.nextError);
       }
       if (snap.archives !== undefined) {
@@ -346,7 +347,7 @@ export function useAgentHubStore(params: {
         void hydrateRunnerHello(needHelloIds, forceHello, pending || offline);
       }
     }, () => setLoading(false));
-  }, [hydrateRunnerHello, resetConnection, writeCache]);
+  }, [endpointKey, hydrateRunnerHello, resetConnection, writeCache]);
 
   const applyBindings = useCallback((updates: Parameters<typeof applyBindingUpdatesToSessions>[1], observedAtMs?: number) => {
     setSessions((prev) => {
@@ -472,9 +473,9 @@ export function useAgentHubStore(params: {
   useEffect(() => {
     if (!configured || !network.online) return;
     return startAuthGuardedPoller(authGuardRef.current, {
-      getDelayMs: () => (Boolean(errorRef.current) || streamStateRef.current !== 'connected' ? computeAgentHubBackoffMs(backoffAttemptRef.current) : VISIBLE_SYNC_INTERVAL_MS),
-      isBackground: inBackground,
-      onPoll: () => refreshSnapshot({ silent: true }),
+      getDelayMs: () => resolveRateLimitedPollDelayMs(rateLimitRef.current, endpointKey, Boolean(errorRef.current) || streamStateRef.current !== 'connected' ? computeAgentHubBackoffMs(backoffAttemptRef.current) : VISIBLE_SYNC_INTERVAL_MS),
+      isBackground: isAppInBackground,
+      onPoll: () => (rateLimitRef.current.isCoolingDown(endpointKey) ? Promise.resolve() : refreshSnapshot({ silent: true })),
     });
   }, [configured, endpointKey, error, network.online, refreshSnapshot, streamState]);
 
@@ -482,6 +483,7 @@ export function useAgentHubStore(params: {
     if (!configured || !network.online) return;
     return authGuardRef.current.bindTokenReady(() => {
       backoffAttemptRef.current = 0;
+      rateLimitRef.current.clear();
       void refreshSnapshot({ silent: true, forceHello: true });
     });
   }, [configured, network.online, refreshSnapshot]);
@@ -535,7 +537,7 @@ export function useAgentHubStore(params: {
         }
       },
       () => {
-        if (disposed) return;
+        if (disposed || rateLimitRef.current.isCoolingDown(endpointKey)) return;
         preloader.resync();
         void refreshSnapshot({ silent: true, forceHello: true });
         if (activeTargetRef.current) {
@@ -594,9 +596,9 @@ export function useAgentHubStore(params: {
     );
 
     const detachWake = createAgentHubWakeController({
-      isHidden: inBackground,
+      isHidden: isAppInBackground,
       onWake: ({ staleThresholdMs }) => {
-        if (disposed || authGuardRef.current.isPaused()) return;
+        if (disposed || authGuardRef.current.isPaused() || rateLimitRef.current.isCoolingDown(endpointKey)) return;
         backoffAttemptRef.current = 0;
         reviveRemoteStreams(staleThresholdMs);
         preloader.resync();
@@ -651,9 +653,9 @@ export function useAgentHubStore(params: {
   useEffect(() => {
     if (!configured || !network.online) return;
     return startAuthGuardedInterval(authGuardRef.current, streamState === 'connected' ? VISIBLE_SYNC_INTERVAL_MS : 3_500, () => {
-      if (!inBackground()) preloader.resync();
+      if (!isAppInBackground() && !rateLimitRef.current.isCoolingDown(endpointKey)) preloader.resync();
     });
-  }, [configured, network.online, preloader, streamState]);
+  }, [configured, endpointKey, network.online, preloader, streamState]);
   const activeSession = useMemo<RemoteSessionInfo | null>(() => !activeTarget ? null
     : hydratedSessions.find((s) => s.runnerId === activeTarget.runnerId && s.hubSessionId === activeTarget.hubSessionId) ??
       buildConnectingSessionPlaceholder(activeTarget, titledRunners), [activeTarget, hydratedSessions, titledRunners]);
@@ -677,7 +679,7 @@ export function useAgentHubStore(params: {
     if (!activeTarget || !activeSession?.online || !network.online) return;
     const needsCatchUp = activeSessionRunning && (!activeSession.controlConnected || streamState !== 'connected' || historyState === 'failed');
     const id = window.setInterval(() => {
-      if (inBackground() && !androidWorkBridge()?.isRemoteWorkVisible?.(activeTarget.runnerId, activeTarget.hubSessionId)) return;
+      if (isAppInBackground() && !androidWorkBridge()?.isRemoteWorkVisible?.(activeTarget.runnerId, activeTarget.hubSessionId)) return;
       const preferLocal = shouldPreferLocalBackgroundPoll({
         session: activeSession, runner: activeRunner, activeSessionRunning, events: activeEventsRef.current,
       });

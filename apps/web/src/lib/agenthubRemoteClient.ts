@@ -212,7 +212,14 @@ export async function fetchRemoteSessionsSnapshot(
       runners: [],
       sessions: [],
       error: res.errorMessage ?? res.errorCode ?? '无法拉取远端会话',
-      gateway: { state: 'unavailable', status: res.status, error: res.errorCode, message: res.errorMessage, authError: res.status === 401 || res.status === 403 },
+      gateway: {
+        state: 'unavailable',
+        status: res.status,
+        error: res.errorCode,
+        message: res.errorMessage,
+        authError: res.status === 401 || res.status === 403,
+        ...(res.retryAfterMs !== undefined ? { retryAfterMs: res.retryAfterMs } : {}),
+      },
     };
   }
   const raw = res.data;
