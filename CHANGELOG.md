@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Windows 桌面宿主 `osmat-runner` 看门狗在冷启动瞬态失败后未启用、拒绝停止外部 Runner（`EXTERNAL_RUNNER_PROTECTED`）时误清看门狗与停止标记的问题；将 `runner_runtime.rs` 看门狗接入既有 `power_wake::global_wake()` 唤醒信号，并在托盘恢复与单实例 `SHOW` 时异步复查 `osmat-runner` 在线状态（无窗口/托盘模式下的系统电源恢复广播依赖上游任务 `06cff9d6`）。
+
 - Windows 宿主改用进程级 `PowerRegisterSuspendResumeNotification`（`DEVICE_NOTIFY_CALLBACK`）监听系统休眠恢复，替代依赖主窗口子类的 `WM_POWERBROADCAST`，确保托盘模式（零 WebView2 进程）与 `--headless-tray` 模式休眠唤醒后立即唤醒 `osmat-hub-watchdog`（退出时幂等注销句柄）。
 
 - Windows 宿主窗口恢复与主线程显窗加固：`window_state.rs` 新增 `APPLYING_SAVED_PLACEMENT` 与 `should_skip_window_event_update` 守卫，防止初始 `set_position`/`set_size` 及待恢复期间的未最大化事件覆盖已持久化的 `maximized: true`（并在未显窗前释放时保留最大化状态）；`uncloak_and_reveal_main` 改为在单一 `run_on_main_thread` 闭包内按序执行 `unminimize -> maximize -> show -> uncloak -> focus`，非聚焦显窗同样保留最大化恢复。
