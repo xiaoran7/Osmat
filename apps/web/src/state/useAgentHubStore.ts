@@ -293,18 +293,23 @@ export function useAgentHubStore(params: {
       const prevRunners = runnersRef.current;
       const merged = mergeSlimRunnersWithoutFlash(prevRunners, snap.runners);
       const nextRunners = stabilizeRunners(prevRunners, merged);
-      const nextSessions = stabilizeSessions(sessionsRef.current, snap.sessions, snapshotStartedAt);
+      const prevSessions = sessionsRef.current;
+      const previewSessions = stabilizeSessions(prevSessions, snap.sessions, snapshotStartedAt);
       const runnersChanged = nextRunners !== prevRunners;
-      const sessionsChanged = nextSessions !== sessionsRef.current;
+      let sessionsChanged = previewSessions !== prevSessions;
+      let committedSessions = previewSessions;
       if (runnersChanged) {
         runnersRef.current = nextRunners;
         setRunners(nextRunners);
         pruneQuestionDraftsForRunners(nextRunners);
       }
-      if (sessionsChanged) {
-        sessionsRef.current = nextSessions;
-        setSessions(nextSessions);
-      }
+      setSessions((prev) => {
+        const next = prev === prevSessions ? previewSessions : stabilizeSessions(prev, snap.sessions, snapshotStartedAt);
+        if (next !== prev) sessionsChanged = true;
+        committedSessions = next;
+        sessionsRef.current = next;
+        return next;
+      });
 
       const snapOpts = { snapshotStale: snap.cursor < globalCursorRef.current, gatewayPartial: Boolean(snap.gateway) };
       setGlobalApprovals((prev) => stabilizeRecordMap(prev, reconcileSnapshotInterventions(prev, prevRunners, snap.runners, nextRunners, snapOpts,
@@ -323,7 +328,7 @@ export function useAgentHubStore(params: {
       if (runnersChanged || sessionsChanged || fromCacheRef.current) {
         writeCache({
           cachedAt: now, configured: snap.configured, cursor: feedback.cacheCursor,
-          runners: nextRunners, sessions: nextSessions,
+          runners: nextRunners, sessions: committedSessions,
         });
       }
       if (!snap.gateway && nextRunners.some((r) => r.online)) {
