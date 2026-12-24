@@ -613,3 +613,93 @@ describe('Async start interrupt helpers', () => {
     expect(renderDock({ ...baseSession, executionState: 'releasing_control' }, [{ id: 'opt_1', kind: 'user', text: 'run', optimisticStatus: 'sent' }])).not.toMatch(stopButton);
   });
 });
+
+describe('Remote prompt queue FIFO serialization and retryMap preservation', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const jsonRes = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+  it('serializes overlapping enqueue/remove/steer in FIFO order, cancels on scope switch, and preserves retryMap prior to dispatch', async () => {
+    const path = remoteQueuePath(target);
+    const key = JSON.stringify(['ep', path]);
+    const scope: RemoteQueueScope = { key, revision: 'rev-0', loading: false, writing: false };
+    let serverRev = 0;
+    let serverItems: RemoteQueueEntry[] = [];
+    let currentScope = true;
+    const seen: Array<{ action: string; id?: string; revision?: string }> = [];
+    const mutatingEvents: boolean[] = [];
+    let releaseFirst!: () => void;
+    const firstStarted = new Promise<void>(resolve => {
+      vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+        const p = JSON.parse(String(init?.body ?? '{}')) as { action: string; id?: string; revision?: string; command?: { text: string } };
+        seen.push({ action: p.action, id: p.id, revision: p.revision });
+        if (p.action === 'enqueue' && p.id === 'q-1') {
+          resolve();
+          await new Promise<void>(r => { releaseFirst = r; });
+        }
+        if (p.revision !== `rev-${serverRev}`) return jsonRes({ error: 'queue_conflict' }, 409);
+        serverRev += 1;
+        if (p.action === 'enqueue' && p.id && p.command) {
+          serverItems = [...serverItems, { id: p.id, state: 'waiting', command: { text: p.command.text } }];
+        } else if (p.action === 'remove' || p.action === 'steer') {
+          serverItems = serverItems.filter(i => i.id !== p.id);
+        }
+        return jsonRes({ revision: `rev-${serverRev}`, items: serverItems });
+      }));
+    });
+    const retryMap = new Map<string, { body: string; id: string }>();
+    const submit = (body: Parameters<typeof executeRemoteQueueRequest>[2]) =>
+      executeRemoteQueueRequest(path, scope, body, {
+        isCurrentScope: () => currentScope,
+        onSnapshot: () => {},
+        onMutatingChange: (w) => mutatingEvents.push(w),
+        toast: () => {},
+      });
+
+    const p1 = enqueueRemoteQueueDraft({ prompt: 'first' }, key, retryMap, submit, () => 'q-1');
+    await firstStarted;
+    const p2 = enqueueRemoteQueueDraft({ prompt: 'second' }, key, retryMap, submit, () => 'q-2');
+    const p3 = submit({ action: 'remove', id: 'q-1' });
+    const p4 = submit({ action: 'steer', id: 'q-2', turn: 'turn-1' });
+    releaseFirst();
+    const [r1, r2, r3, r4] = await Promise.all([p1, p2, p3, p4]);
+    expect([r1.ok, r2.ok, r3, r4]).toEqual([true, true, true, true]);
+    expect(seen).toEqual([
+      { action: 'enqueue', id: 'q-1', revision: 'rev-0' },
+      { action: 'enqueue', id: 'q-2', revision: 'rev-1' },
+      { action: 'remove', id: 'q-1', revision: 'rev-2' },
+      { action: 'steer', id: 'q-2', revision: 'rev-3' },
+    ]);
+    expect(mutatingEvents).toEqual([true, false]);
+    expect(scope.writing).toBe(false);
+
+    // Scope-switch cancellation preserves prior failed retryMap entry and skips dispatch
+    seen.length = 0;
+    retryMap.set(key, { body: JSON.stringify({ action: 'send_prompt', text: 'failed-before' }), id: 'cmd-failed-prev' });
+    let releaseHold!: () => void;
+    const holdStarted = new Promise<void>(resolve => {
+      vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+        const p = JSON.parse(String(init?.body ?? '{}')) as { action: string; id?: string };
+        seen.push({ action: p.action, id: p.id });
+        if (p.id === 'hold-1') {
+          resolve();
+          await new Promise<void>(r => { releaseHold = r; });
+        }
+        return jsonRes({ revision: 'rev-5', items: [] });
+      }));
+    });
+    const hold = submit({ action: 'remove', id: 'hold-1' });
+    await holdStarted;
+    const cancelled = enqueueRemoteQueueDraft({ prompt: 'other-draft' }, key, retryMap, submit, () => 'cmd-never-sent');
+    currentScope = false;
+    releaseHold();
+    expect(await hold).toBe(true);
+    expect(await cancelled).toEqual({ ok: false, id: '' });
+    expect(seen).toEqual([{ action: 'remove', id: 'hold-1' }]);
+    expect(retryMap.get(key)?.id).toBe('cmd-failed-prev');
+    expect(scope.writing).toBe(false);
+  });
+});

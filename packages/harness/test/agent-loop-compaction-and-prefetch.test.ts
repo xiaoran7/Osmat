@@ -103,6 +103,7 @@ function createScriptedStream(
       stopReason: out.stopReason ?? (out.toolCalls?.length ? 'tool_use' : 'end_turn'),
       text: out.text ?? '',
       thinking: out.thinking ?? '',
+      ...(out.thinkingBlocks ? { thinkingBlocks: out.thinkingBlocks } : {}),
       toolCalls: out.toolCalls ?? [],
       resolvedModel: out.resolvedModel ?? FRONTIER_MODEL.id,
       resolvedProvider: out.resolvedProvider ?? FRONTIER_MODEL.provider,
@@ -746,5 +747,35 @@ describe('@osmat/harness — Claim-Receipt Full-Branch Scan & Subagent diffStat'
     expect(siblingRes.guardsTriggered).not.toContain('claim-receipt-verifier');
     expect(siblingRes.entries.find((e) => e.kind === 'assistant')?.receiptCheck?.claimDetected).toBe(true);
     expect(siblingRes.entries.find((e) => e.kind === 'assistant')?.receiptCheck?.passed).toBe(true);
+  });
+
+  it('falls back to latest complete signed assistant batch on Turn 2 overflow with failed tool steps', async () => {
+    const diy = makeDiy({ compactionThresholdPct: 0 });
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('debug build', 'desktop'), diy, 'pi-sovereign');
+    const { workspace } = createMemoryWorkspace({ 'last.txt': 'ok' });
+    const signedBatch = [{ ...makeCall('r2', 'read_file', { path: 'last.txt' }), thoughtSignature: 'gemini-fb' }];
+    const t2Stream = createScriptedStream([
+      () => ({ toolCalls: [makeCall('e1', 'huge_fail', {})] }),
+      () => ({ toolCalls: signedBatch, thinkingBlocks: [{ type: 'thinking', thinking: 'plan', signature: 'claude-fb' }] }),
+      () => ({ ok: false, stopReason: 'error', errorMessage: '400 maximum context length exceeded' }),
+      () => ({ text: 'recovered' }),
+    ]);
+    const t2Res = await runAdaptiveAgentLoop({
+      sessionId: 'sess-t2-ovf', prompt: 'debug failing build', model: FRONTIER_MODEL, decision, workspace, diy,
+      priorEntries: [
+        { id: 'u1', parentId: null, timestamp: '', kind: 'user', harnessMode: 'pi-sovereign', content: 'hi' },
+        { id: 'a1', parentId: 'u1', timestamp: '', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'hello' },
+      ],
+      contextPolicy: { thresholdPct: 0, keepRecentTurns: 2 }, streamTurn: t2Stream.streamTurn,
+      extraTools: [{ name: 'huge_fail', description: '', inputSchema: { type: 'object', properties: {} } }],
+      extraToolExecutor: async () => ({ ok: false, content: 'ERR '.repeat(4000) }),
+    });
+    expect(t2Res.ok).toBe(true);
+    expect(t2Res.compactionsTriggered).toBe(1);
+    expect(t2Stream.requests[3]?.messages).toMatchObject([
+      { role: 'user', content: expect.stringContaining('[Context Checkpoint Summary]') },
+      { role: 'assistant', toolCalls: signedBatch, thinkingBlocks: [{ signature: 'claude-fb' }] },
+      { role: 'tool_result', toolCallId: 'r2' },
+    ]);
   });
 });
