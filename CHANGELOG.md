@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Android WebView 回退与回环重启恢复：移除 `MainActivity.loadAssetFallback()` 中会触发 `file://` 模块脚本白屏的 `assets/web/index.html` 分支与死常量，统一直接渲染 `WebViewRecoveryHelper.buildFallbackHtml()` 恢复页；为 `OsmatKeepAliveService` 新增幂等线程安全的 `ensureLoopbackServerStarted()`，并在 `retryWorkbenchLoadFromBridge()` 通过来源校验且 `boundPort == 0` 时于非 UI 线程尝试重启回环服务再重载工作台。
+
 - Android 屏幕自动化实时分辨率与显示路由修复：`ShizukuStepExecutor` 每次实时抓取前重新查询 `backend.displaySize(displayId)`，归一化 `tap x y`、`scroll` 与文本回退均使用最新 `currentScreen` 宽高，并在 `tap #id` 过期校验中纳入分辨率变更检测；统一 `observeScreen` 与 `executeActions` 的显示目标路由（默认跟随活跃 `VirtualDisplay`、显式 `main_screen` 强制主屏 Display 0、无会话时显式 `virtual_display` 快速返回 `VIRTUAL_DISPLAY_UNAVAILABLE`），并在 `phone_screen_observe` 与跨设备 `observe` 入口透传可选 `display_mode`/`displayMode`。
 
 - Android 内联审批与 FCM 回执对齐：`OsmatKeepAliveService` 为内联"允许执行"操作启用 `setAuthenticationRequired(true)`（锁屏点击触发系统解锁提示，保留"拒绝"锁屏直达与 `ApprovalActionReceiver` 锁屏兜底阻断）；`RemoteWorkMonitor` 新增 `RemoteWork.matchesSessionKey` 兼容缺 `runner_id` 的 `ah::<hubSessionId>` 取消审批与完成推送，并拒绝跨不同非空 `runner_id` 误匹配。

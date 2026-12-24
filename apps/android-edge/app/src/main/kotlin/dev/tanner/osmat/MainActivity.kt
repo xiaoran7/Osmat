@@ -602,22 +602,14 @@ class MainActivity : FragmentActivity() {
 
     private fun loadAssetFallback(wv: WebView) {
         loadedLoopbackPort = 0
-        val hasPackagedIndex = runCatching {
-            assets.open("web/index.html").use { true }
-        }.getOrDefault(false)
-        if (hasPackagedIndex) {
-            currentMainFrameUrl = ASSET_WORKBENCH_URL
-            wv.loadUrl(ASSET_WORKBENCH_URL)
-        } else {
-            currentMainFrameUrl = WebViewRecoveryHelper.FALLBACK_BASE_URL
-            wv.loadDataWithBaseURL(
-                WebViewRecoveryHelper.FALLBACK_BASE_URL,
-                WebViewRecoveryHelper.buildFallbackHtml(LoopbackControlServer.SERVER_VERSION),
-                "text/html",
-                "utf-8",
-                WebViewRecoveryHelper.FALLBACK_BASE_URL,
-            )
-        }
+        currentMainFrameUrl = WebViewRecoveryHelper.FALLBACK_BASE_URL
+        wv.loadDataWithBaseURL(
+            WebViewRecoveryHelper.FALLBACK_BASE_URL,
+            WebViewRecoveryHelper.buildFallbackHtml(LoopbackControlServer.SERVER_VERSION),
+            "text/html",
+            "utf-8",
+            WebViewRecoveryHelper.FALLBACK_BASE_URL,
+        )
     }
 
     private fun resolveActiveWebViewUrl(): String? = if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -635,18 +627,33 @@ class MainActivity : FragmentActivity() {
     internal fun retryWorkbenchLoadFromBridge(): Boolean {
         if (isFinishing || isDestroyed) return false
         val activeUrl = resolveActiveWebViewUrl()
-        val boundPort = keepAliveService?.boundPort ?: 0
+        val service = keepAliveService
+        val boundPort = service?.boundPort ?: 0
         if (!WebViewRecoveryHelper.isRetryAllowedOrigin(activeUrl, loadedLoopbackPort, boundPort)) return false
-        runOnUiThread {
-            if (isFinishing || isDestroyed) return@runOnUiThread
-            consecutiveRecoveries = 0
-            lastRecoveryAtMs = 0L
-            val portNow = keepAliveService?.boundPort ?: 0
-            if (!serviceBound) {
-                runCatching { bindService(Intent(this, OsmatKeepAliveService::class.java), serviceConnection, Context.BIND_AUTO_CREATE) }
-                if (portNow == 0) return@runOnUiThread
+        val reloadOnUi: (Int) -> Unit = { resolvedPort ->
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                consecutiveRecoveries = 0
+                lastRecoveryAtMs = 0L
+                val portNow = resolvedPort.takeIf { it > 0 } ?: (keepAliveService?.boundPort ?: 0)
+                if (!serviceBound) {
+                    runCatching { bindService(Intent(this, OsmatKeepAliveService::class.java), serviceConnection, Context.BIND_AUTO_CREATE) }
+                    if (portNow == 0) return@runOnUiThread
+                }
+                loadWorkbenchSurface(portNow, keepAliveService?.loopbackToken)
             }
-            loadWorkbenchSurface(portNow, keepAliveService?.loopbackToken)
+        }
+        if (boundPort == 0 && service != null) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                Thread({ reloadOnUi(service.ensureLoopbackServerStarted()) }, "osmat-loopback-retry").apply {
+                    isDaemon = true
+                    start()
+                }
+            } else {
+                reloadOnUi(service.ensureLoopbackServerStarted())
+            }
+        } else {
+            reloadOnUi(boundPort)
         }
         return true
     }
@@ -753,7 +760,6 @@ class MainActivity : FragmentActivity() {
         const val BRIDGE_NAME = "OsmatAndroidBridge"
         private const val STATE_NOTIF_PERM_REQUESTED = "osmat_notif_perm_requested"
         private const val STATE_PENDING_DEEP_LINK = "osmat_pending_deep_link"
-        private const val ASSET_WORKBENCH_URL = "file:///android_asset/web/index.html"
         private val OSMAT_MINT_BG_COLOR = 0xFFF7F9FC.toInt()
         private val OSMAT_DARK_BG_COLOR = 0xFF0E121B.toInt()
     }
