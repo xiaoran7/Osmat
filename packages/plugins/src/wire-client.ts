@@ -16,6 +16,7 @@ import {
   parseGeminiGenerateContentSse,
   resolveGeminiStreamUrl,
 } from './wire-gemini.js';
+import { createAnthropicToolIdNormalizer } from './wire-protocol-helpers.js';
 import {
   describeFetchError,
   OSMAT_FRESH_SOCKET_SYMBOL,
@@ -153,6 +154,14 @@ function toAnthropicBlocks(content: string | Array<Record<string, unknown>>): Ar
 function formatAnthropicMessages(
   messages: WireConversationMessage[],
 ): Array<Record<string, unknown>> {
+  const rawToolIds: string[] = [];
+  for (const msg of messages) {
+    if (msg.role === 'tool_result') rawToolIds.push(msg.toolCallId);
+    else if (msg.role === 'assistant' && msg.toolCalls) {
+      for (const tc of msg.toolCalls) rawToolIds.push(tc.id);
+    }
+  }
+  const normalizeToolId = createAnthropicToolIdNormalizer(rawToolIds);
   const out: Array<{ role: 'user' | 'assistant'; content: string | Array<Record<string, unknown>> }> = [];
 
   const pushOrMerge = (role: 'user' | 'assistant', content: string | Array<Record<string, unknown>>): void => {
@@ -180,7 +189,7 @@ function formatAnthropicMessages(
         const imgBlocks = toAnthropicImageBlocks(tr.images);
         blocks.push({
           type: 'tool_result',
-          tool_use_id: tr.toolCallId,
+          tool_use_id: normalizeToolId(tr.toolCallId),
           content:
             imgBlocks.length > 0
               ? [...(tr.content.trim().length > 0 ? [{ type: 'text', text: tr.content }] : []), ...imgBlocks]
@@ -225,7 +234,7 @@ function formatAnthropicMessages(
         for (const tc of msg.toolCalls ?? []) {
           blocks.push({
             type: 'tool_use',
-            id: tc.id,
+            id: normalizeToolId(tc.id),
             name: tc.name,
             input: tc.parseError ? {} : (tc.input ?? {}),
           });

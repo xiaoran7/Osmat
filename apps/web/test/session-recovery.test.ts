@@ -347,6 +347,10 @@ describe('Remote session recovery', () => {
     const { items } = foldRemoteEvents(events, 'hub', commands, 'new');
     expect(items.map(item => item.kind)).toEqual(['user', 'user', 'tool']);
     expect(items.slice(0, 2).map(item => item.turnId)).toEqual(['old', 'new']);
+    expect(items.slice(0, 2).map(item => item.id)).toEqual(['pc::hub::prior', 'pc::hub::entry']);
+    const aliasSnap = { ...events[0]!, payload: { type: 'event', event: { kind: 'history/snapshot', hub_session_id: 'hub-1', raw: { params: { items: [{ ...user, id: 'user:turn-1', turn_id: 'turn-1' }] } } } } };
+    const aliasLive = { ...events[1]!, payload: { type: 'event', event: { kind: 'item/completed', hub_session_id: 'hub-1', raw: { params: { turnId: 'turn-1', item: { type: 'userMessage', id: 'native', text: user.text } } } } } };
+    expect(foldRemoteEvents([aliasSnap, aliasLive], 'hub-1', [], 'turn-1').items.map(item => item.id)).toEqual(['pc::hub-1::user:turn-1']);
   });
 
   it('restores only the current acknowledged prompt on reentry before the transcript arrives', () => {

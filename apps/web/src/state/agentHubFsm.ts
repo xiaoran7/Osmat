@@ -10,7 +10,7 @@ import type { RemoteEvent } from '@xiaoran7/agenthub-remote-core/fold';
 import { promptWithFiles, restorePromptImages, sentImages } from './remotePromptImages';
 import { codexDisplayItem } from '../lib/codexTranscript';
 import { preserveFinishedCodexTurn, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
-import { isActiveSessionState } from './sessionStateFence';
+import { isActiveSessionState, resolveEffectiveBindingStateAtMs } from './sessionStateFence';
 import type { ComposerPermission } from '../lib/composerPermissions';
 import { promptWithReceipt } from '../lib/remoteCommandRetry';
 import type {
@@ -431,15 +431,24 @@ export function applyBindingUpdatesToSessions(
       || cur.controlConnected !== nextCtrl || cur.hostGeneration !== nextHostGen;
     // A completed release is reported as unknown. Fence out older reads even though the execution state is empty.
     const controlChanged = cur.controlConnected !== nextCtrl || cur.executionState === 'releasing_control';
+    const curBindingAt = resolveEffectiveBindingStateAtMs(cur);
     const isActiveOwned =
       isActiveSessionState({ executionState: resolvedExec, currentTurnId: nextTurnId }) &&
       (nextCtrl || Boolean(nextTurnId?.trim()));
     const effectiveObservedAtMs = observedAtMs ?? (isActiveOwned || controlChanged ? Date.now() : undefined);
+    const sameBindingIdentity =
+      cur.hostGeneration === nextHostGen &&
+      (cur.providerSessionId === nextProviderSid || !nextProviderSid);
+    if (effectiveObservedAtMs !== undefined && sameBindingIdentity && curBindingAt > effectiveObservedAtMs) {
+      continue;
+    }
     const shouldStamp =
       effectiveObservedAtMs !== undefined &&
       ((stateChanged && (nextExec !== 'unknown' || controlChanged)) ||
         (cur.bindingStateAtMs === undefined && isActiveOwned && nextExec !== 'unknown'));
-    const bindingStateAtMs = shouldStamp ? effectiveObservedAtMs : cur.bindingStateAtMs;
+    const bindingStateAtMs = shouldStamp
+      ? Math.max(curBindingAt, effectiveObservedAtMs)
+      : cur.bindingStateAtMs;
     if (
       cur.executionState !== resolvedExec ||
       cur.controlConnected !== nextCtrl ||

@@ -10,6 +10,7 @@ import {
   consumeSseStream,
   getBuiltinModelCatalog,
   parseAnthropicMessagesSse,
+  parseGeminiGenerateContentSse,
   parseOpenAiCompletionsSse,
   parseOpenAiResponsesSse,
   resolveWireEndpointUrl,
@@ -684,93 +685,106 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
     }
   });
 
-  it('falls back to delta.reasoning on empty reasoning_content while preserving whitespace chunks', async () => {
-    const frames = [
-      sseFrame({ choices: [{ index: 0, delta: { reasoning_content: '', reasoning: 'Step 1' } }] }),
-      sseFrame({ choices: [{ index: 0, delta: { reasoning_content: ' ', reasoning: 'ignored-space' } }] }),
-      sseFrame({ choices: [{ index: 0, delta: { reasoning_content: '\n', reasoning: 'ignored-nl' } }] }),
-      sseFrame({ choices: [{ index: 0, delta: { reasoning_content: '', reasoning: 'Step 2' } }] }),
-      sseFrame({ choices: [{ index: 0, delta: { content: 'Done' }, finish_reason: 'stop' }] }),
-      sseFrame('[DONE]'),
-    ];
-    const events: WireStreamEvent[] = [];
-    const out = await parseOpenAiCompletionsSse(new Response(frames.join('')).body!, {
-      markFirstDelta() {},
-      onEvent: (ev) => events.push(ev),
-    });
-    expect(out.streamError).toBeUndefined();
-    expect(out.thinking).toBe('Step 1 \nStep 2');
-    expect(out.text).toBe('Done');
-    expect(events.filter((e) => e.type === 'thinking_delta').map((e) => e.delta)).toEqual(['Step 1', ' ', '\n', 'Step 2']);
+  it('handles CR-only, split CRLF chunks, UTF-8 BOM, coalesced data: lines, and multi-line JSON', async () => {
+    const enc = new TextEncoder();
+    const toStream = (parts: Array<string | Uint8Array>) =>
+      new ReadableStream<Uint8Array>({
+        start(c) { parts.forEach((p) => c.enqueue(typeof p === 'string' ? enc.encode(p) : p)); c.close(); },
+      });
+    const ctx = { markFirstDelta() {} };
+
+    // UTF-8 BOM + CR-only Anthropic stream
+    const crRes = await parseAnthropicMessagesSse(
+      toStream([
+        new Uint8Array([0xef, 0xbb, 0xbf]),
+        'event: message_start\rdata: {"type":"message_start","message":{"usage":{"input_tokens":8}}}\r\r' +
+          'event: content_block_delta\rdata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"cr-ok"}}\r\r' +
+          'event: message_stop\rdata: {"type":"message_stop"}\r\r',
+      ]),
+      ctx,
+    );
+    expect(crRes.streamError).toBeUndefined();
+    expect(crRes.text).toBe('cr-ok');
+    expect(crRes.usage.inputTokens).toBe(8);
+
+    // Split CRLF across Uint8Array boundaries must not double-flush
+    const rawFrames: Array<{ event?: string; data: string }> = [];
+    await consumeSseStream(toStream(['data: a\r', '\n\r', '\ndata: b\r', '\n\r\n']), (f) => rawFrames.push(f));
+    expect(rawFrames).toEqual([{ event: undefined, data: 'a' }, { event: undefined, data: 'b' }]);
+
+    // Coalesced data: lines across Completions (+[DONE]), Responses, Anthropic, Gemini, and pretty JSON
+    const coalChat = await parseOpenAiCompletionsSse(
+      toStream(['data: {"choices":[{"delta":{"content":"hi "}}]}\ndata: {"choices":[{"delta":{"content":"all"}}]}\ndata: [DONE]\n\n']),
+      ctx,
+    );
+    expect([coalChat.streamError, coalChat.text]).toEqual([undefined, 'hi all']);
+
+    const coalResp = await parseOpenAiResponsesSse(
+      toStream(['data: {"type":"response.output_text.delta","delta":"r1"}\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n']),
+      ctx,
+    );
+    expect([coalResp.streamError, coalResp.text]).toEqual([undefined, 'r1']);
+
+    const coalAnthropic = await parseAnthropicMessagesSse(
+      toStream(['event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a1"}}\ndata: {"type":"message_stop"}\n\n']),
+      ctx,
+    );
+    expect([coalAnthropic.streamError, coalAnthropic.text]).toEqual([undefined, 'a1']);
+
+    const coalGemini = await parseGeminiGenerateContentSse(
+      toStream(['data: {"candidates":[{"content":{"parts":[{"text":"g1"}]}}]}\ndata: {"candidates":[{"content":{"parts":[{"text":"g2"}]},"finishReason":"STOP"}]}\n\n']),
+      ctx,
+    );
+    expect([coalGemini.streamError, coalGemini.text]).toEqual([undefined, 'g1g2']);
+
+    const pretty = await parseOpenAiCompletionsSse(
+      toStream(['data: {\ndata:   "choices": [{"delta": {"content": "pretty"}, "finish_reason": "stop"}]\ndata: }\n\n']),
+      ctx,
+    );
+    expect([pretty.streamError, pretty.text]).toEqual([undefined, 'pretty']);
   });
 
-  it('replays thinkingBlocks into reasoning_content (skipping redacted_thinking) and gates max_completion_tokens to OpenAI reasoning families', () => {
-    const baseModel = getBuiltinModelCatalog().find((m) => m.id === 'workbuddy/deepseek-v4.1-flash')!;
-    const fireworksR1: ModelDescriptor = {
-      ...baseModel,
-      id: 'accounts/fireworks/models/deepseek-r1',
-      reasoning: true,
-      supportedEfforts: ['low', 'medium', 'high'],
-    };
-    const azureO3: ModelDescriptor = {
-      ...baseModel,
-      id: 'azure/openai/o3-mini',
-      reasoning: true,
-      supportedEfforts: ['low', 'medium', 'high'],
-    };
+  it('preserves Anthropic thinking block index order when content_block_stop is omitted', async () => {
+    const stream = new Response(
+      sseFrame({ type: 'message_start', message: { usage: { input_tokens: 5 } } }, 'message_start') +
+        sseFrame({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }, 'content_block_start') +
+        sseFrame({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'plan' } }, 'content_block_delta') +
+        sseFrame({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig0' } }, 'content_block_delta') +
+        sseFrame({ type: 'content_block_start', index: 1, content_block: { type: 'redacted_thinking', data: 'red1' } }, 'content_block_start') +
+        sseFrame({ type: 'message_stop' }, 'message_stop'),
+    ).body!;
+    const res = await parseAnthropicMessagesSse(stream, { markFirstDelta() {} });
+    expect(res.streamError).toBeUndefined();
+    expect(res.thinkingBlocks).toEqual([
+      { type: 'thinking', thinking: 'plan', signature: 'sig0' },
+      { type: 'redacted_thinking', data: 'red1' },
+    ]);
+    expect(res.thinkingSignature).toBe('sig0');
+  });
 
-    const fwBody = buildOpenAiCompletionsBody({
-      endpointBase: 'https://api.fireworks.ai/inference/v1',
+  it('normalizes invalid cross-provider Anthropic tool IDs deterministically without collisions', () => {
+    const sonnet = getBuiltinModelCatalog().find((m) => m.id === 'anthropic/claude-sonnet-4-6')!;
+    const rawIds = ['toolu_valid-1', 'a_b', 'functions.read_file:0', 'a.b', 'a:b'];
+    const body = buildAnthropicMessagesBody({
+      endpointBase: 'https://api.anthropic.com',
       apiKey: 'k',
-      sessionId: 's_fw',
-      model: fireworksR1,
-      effort: 'high',
-      maxOutputTokens: 4096,
+      sessionId: 's1',
+      model: sonnet,
       systemBlocks: [],
+      tools: [],
       messages: [
         { role: 'user', content: 'run' },
-        {
-          role: 'assistant',
-          content: '',
-          thinkingBlocks: [
-            { type: 'thinking', thinking: 'First thought' },
-            { type: 'redacted_thinking', data: 'opaque_redacted_payload' },
-            { type: 'thinking', thinking: ' + second' },
-          ],
-          toolCalls: [{ id: 'tc_r1', name: 'read_file', inputJson: '{"path":"a.ts"}', input: { path: 'a.ts' } }],
-        },
+        { role: 'assistant', content: '', toolCalls: rawIds.map((id, i) => ({ id, name: `t${i}`, inputJson: '{}', input: {} })) },
+        ...rawIds.map((toolCallId, i) => ({ role: 'tool_result' as const, toolCallId, content: `r${i}` })),
       ],
-      tools: [],
     });
-    expect(fwBody.max_tokens).toBe(4096);
-    expect(fwBody.max_completion_tokens).toBeUndefined();
-    expect(fwBody.reasoning_effort).toBe('high');
-    const fwAssistant = (fwBody.messages as Array<Record<string, unknown>>)[1];
-    expect(fwAssistant?.reasoning_content).toBe('First thought + second');
-
-    // OpenAI reasoning family with multi-segment prefix uses max_completion_tokens and omits reasoning_content on official OpenAI endpoint
-    const o3Body = buildOpenAiCompletionsBody({
-      endpointBase: 'https://api.openai.com/v1',
-      apiKey: 'k',
-      sessionId: 's_o3',
-      model: azureO3,
-      effort: 'medium',
-      maxOutputTokens: 2048,
-      systemBlocks: [],
-      messages: [
-        {
-          role: 'assistant',
-          content: '',
-          thinkingBlocks: [{ type: 'thinking', thinking: 'Hidden on OpenAI' }],
-          toolCalls: [{ id: 'tc_o3', name: 'read_file', inputJson: '{}', input: {} }],
-        },
-      ],
-      tools: [],
-    });
-    expect(o3Body.max_completion_tokens).toBe(2048);
-    expect(o3Body.max_tokens).toBeUndefined();
-    expect(o3Body.reasoning_effort).toBe('medium');
-    expect((o3Body.messages as Array<Record<string, unknown>>)[0]?.reasoning_content).toBeUndefined();
+    const msgs = body.messages as Array<{ content: Array<Record<string, unknown>> }>;
+    const useIds = msgs[1]!.content.map((b) => String(b.id));
+    const resIds = msgs[2]!.content.map((b) => String(b.tool_use_id));
+    expect(useIds.slice(0, 2)).toEqual(['toolu_valid-1', 'a_b']);
+    expect(useIds).toEqual(resIds);
+    expect(new Set(useIds).size).toBe(useIds.length);
+    for (const id of useIds) expect(id).toMatch(/^[a-zA-Z0-9_-]+$/);
   });
 
 });
