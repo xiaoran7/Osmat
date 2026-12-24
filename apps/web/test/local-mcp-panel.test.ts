@@ -1,5 +1,189 @@
-import { describe, expect, it } from 'vitest';
-import { validateLocalMcpJsonClient } from '../src/state/localMcpApi';
+import type { ReactElement, ReactNode } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { validateLocalMcpJsonClient, type LocalMcpConfigResponse, type LocalMcpSaveResponse, type LocalMcpScope, type LocalMcpStatusResponse } from '../src/state/localMcpApi';
+import type { OsmatProductStore } from '../src/types/product';
+
+function collectElements(node: ReactNode, out: ReactElement<Record<string, unknown>>[] = []): ReactElement<Record<string, unknown>>[] {
+  if (!node || typeof node !== 'object') return out;
+  if (Array.isArray(node)) {
+    for (const child of node) collectElements(child, out);
+    return out;
+  }
+  const el = node as ReactElement<Record<string, unknown>>;
+  if (el.props) {
+    out.push(el);
+    collectElements(el.props.children as ReactNode, out);
+  }
+  return out;
+}
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function flushMicrotasks(ticks = 6): Promise<void> {
+  for (let i = 0; i < ticks; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+async function mountLocalMcpPanelHarness(opts: {
+  workspacePath?: string;
+  fetchStatus?: (workspacePath?: string) => Promise<LocalMcpStatusResponse>;
+  fetchConfig: (scope: LocalMcpScope, workspacePath?: string) => Promise<LocalMcpConfigResponse>;
+  saveConfig: (scope: LocalMcpScope, content: string, workspacePath?: string) => Promise<LocalMcpSaveResponse>;
+}) {
+  vi.resetModules();
+
+  const refs: Array<{ current: unknown }> = [];
+  const states: Array<{ value: unknown }> = [];
+  const memos: Array<{ deps?: unknown[]; value: unknown }> = [];
+  const callbacks: Array<{ deps?: unknown[]; fn: unknown }> = [];
+  const effects: Array<{ deps?: unknown[]; cleanup?: (() => void) | void }> = [];
+  let pendingEffects: Array<() => void> = [];
+  let refIdx = 0;
+  let stateIdx = 0;
+  let memoIdx = 0;
+  let cbIdx = 0;
+  let effectIdx = 0;
+  let idIdx = 0;
+
+  const depsChanged = (prev?: unknown[], next?: unknown[]) =>
+    !prev || !next || prev.length !== next.length || next.some((d, i) => !Object.is(d, prev[i]));
+
+  vi.doMock('react', async () => {
+    const actual = await vi.importActual<typeof import('react')>('react');
+    return {
+      ...actual,
+      useId: () => `:local-mcp-test-${idIdx++}:`,
+      useRef: <T,>(init: T) => {
+        const idx = refIdx++;
+        if (!refs[idx]) refs[idx] = { current: init };
+        return refs[idx];
+      },
+      useState: <T,>(init: T | (() => T)) => {
+        const idx = stateIdx++;
+        if (!states[idx]) states[idx] = { value: typeof init === 'function' ? (init as () => T)() : init };
+        return [
+          states[idx]!.value as T,
+          (next: T | ((prev: T) => T)) => {
+            states[idx]!.value = typeof next === 'function' ? (next as (p: T) => T)(states[idx]!.value as T) : next;
+          },
+        ] as const;
+      },
+      useMemo: <T,>(factory: () => T, deps?: unknown[]) => {
+        const idx = memoIdx++;
+        if (!memos[idx] || depsChanged(memos[idx]!.deps, deps)) {
+          memos[idx] = { deps, value: factory() };
+        }
+        return memos[idx]!.value as T;
+      },
+      useCallback: <T,>(fn: T, deps?: unknown[]) => {
+        const idx = cbIdx++;
+        if (!callbacks[idx] || depsChanged(callbacks[idx]!.deps, deps)) {
+          callbacks[idx] = { deps, fn };
+        }
+        return callbacks[idx]!.fn as T;
+      },
+      useEffect: (effect: () => (() => void) | void, deps?: unknown[]) => {
+        const idx = effectIdx++;
+        const prev = effects[idx];
+        if (!prev || depsChanged(prev.deps, deps)) {
+          pendingEffects.push(() => {
+            if (typeof prev?.cleanup === 'function') prev.cleanup();
+            effects[idx] = { deps, cleanup: effect() };
+          });
+        }
+      },
+    };
+  });
+
+  vi.doMock('../src/i18n/messages', () => ({
+    useI18n: () => ({ locale: 'en' }),
+  }));
+
+  const fetchLocalMcpStatus = vi.fn(
+    opts.fetchStatus ??
+      (async () => ({
+        ok: true,
+        servers: [],
+        configPaths: { global: '/home/tanner/.Osmat/mcp.json', workspace: opts.workspacePath ? `${opts.workspacePath}/.Osmat/mcp.json` : null },
+        configErrors: [],
+        checkedAt: '2026-12-24T00:00:00.000Z',
+      })),
+  );
+  const fetchLocalMcpConfig = vi.fn(opts.fetchConfig);
+  const saveLocalMcpConfig = vi.fn(opts.saveConfig);
+  const reconnectLocalMcpServerApi = vi.fn(async () => ({ ok: false, error: 'unused' }));
+
+  vi.doMock('../src/state/localMcpApi', async () => {
+    const actual = await vi.importActual<typeof import('../src/state/localMcpApi')>('../src/state/localMcpApi');
+    return {
+      ...actual,
+      fetchLocalMcpStatus,
+      fetchLocalMcpConfig,
+      saveLocalMcpConfig,
+      reconnectLocalMcpServerApi,
+    };
+  });
+
+  const { SettingsLocalMcpPanel } = await import('../src/components/SettingsLocalMcpPanel');
+  const { SegmentedControl } = await import('../src/components/Primitives');
+
+  const store = {
+    connectionMode: 'server-hub',
+    selectedWorkspacePath: opts.workspacePath ?? '/repo/ws-a',
+    activeSession: null,
+    hostCapabilities: { workspaceRoot: '' },
+    pushToast: vi.fn(),
+    refreshCompiledPrompt: vi.fn(async () => undefined),
+  } as unknown as OsmatProductStore;
+
+  const render = () => {
+    refIdx = 0;
+    stateIdx = 0;
+    memoIdx = 0;
+    cbIdx = 0;
+    effectIdx = 0;
+    pendingEffects = [];
+    const tree = SettingsLocalMcpPanel({ store, onBack: vi.fn() });
+    const toRun = pendingEffects.slice();
+    pendingEffects = [];
+    for (const run of toRun) run();
+    const elements = collectElements(tree);
+    const scopeControl = elements.find((el) => el.type === SegmentedControl);
+    const textarea = elements.find((el) => el.type === 'textarea');
+    const saveButton = elements.find(
+      (el) => el.type === 'button' && typeof el.props.className === 'string' && el.props.className.includes('btn-primary'),
+    );
+    const pathCode = elements.find(
+      (el) => el.type === 'code' && typeof el.props.className === 'string' && el.props.className.includes('local-mcp-path-code'),
+    );
+    return { tree, elements, scopeControl, textarea, saveButton, pathCode };
+  };
+
+  return {
+    store,
+    render,
+    fetchLocalMcpStatus,
+    fetchLocalMcpConfig,
+    saveLocalMcpConfig,
+    cleanup: () => {
+      for (const eff of effects) {
+        if (typeof eff?.cleanup === 'function') eff.cleanup();
+      }
+      vi.doUnmock('react');
+      vi.doUnmock('../src/i18n/messages');
+      vi.doUnmock('../src/state/localMcpApi');
+    },
+  };
+}
 
 describe('Local MCP Client-Side Schema Validation', () => {
   it('accepts valid global/workspace mcpServers JSON and counts configured servers', () => {
@@ -45,3 +229,175 @@ describe('Local MCP Client-Side Schema Validation', () => {
     expect(validateLocalMcpJsonClient('{"mcpServers":{"s":{"command":"node","timeoutMs":-5}}}', true).code).toBe('invalid_timeout');
   });
 });
+
+describe('SettingsLocalMcpPanel Cross-Scope Save Fencing', () => {
+  let activeCleanup: (() => void) | null = null;
+
+  afterEach(() => {
+    activeCleanup?.();
+    activeCleanup = null;
+    vi.restoreAllMocks();
+  });
+
+  it('disables and ignores Global/Workspace scope switches while a slow Save & Reload is in flight', async () => {
+    const globalSecretJson = '{\n  "mcpServers": {\n    "personal": { "command": "node", "env": { "API_KEY": "sk-personal-secret" } }\n  }\n}\n';
+    const workspaceJson = '{\n  "mcpServers": {\n    "repo-tool": { "command": "node" }\n  }\n}\n';
+    const saveDeferred = createDeferred<LocalMcpSaveResponse>();
+
+    const harness = await mountLocalMcpPanelHarness({
+      workspacePath: '/repo/project-a',
+      fetchConfig: async (scope) => ({
+        ok: true,
+        scope,
+        path: scope === 'global' ? '/home/tanner/.Osmat/mcp.json' : '/repo/project-a/.Osmat/mcp.json',
+        exists: true,
+        content: scope === 'global' ? globalSecretJson : workspaceJson,
+        valid: true,
+      }),
+      saveConfig: () => saveDeferred.promise,
+    });
+    activeCleanup = harness.cleanup;
+
+    harness.render();
+    await flushMicrotasks();
+    const ready = harness.render();
+    expect(ready.scopeControl?.props.value).toBe('global');
+    expect(ready.scopeControl?.props.disabled).toBe(false);
+    expect(ready.textarea?.props.value).toBe(globalSecretJson);
+
+    // Start slow save on Global tab
+    (ready.saveButton?.props.onClick as () => void)();
+    const saving = harness.render();
+    expect(saving.scopeControl?.props.disabled).toBe(true);
+    expect(harness.saveLocalMcpConfig).toHaveBeenCalledTimes(1);
+    expect(harness.saveLocalMcpConfig).toHaveBeenCalledWith('global', globalSecretJson, '/repo/project-a');
+
+    // Attempt to switch to Workspace mid-save (even if onChange is invoked directly)
+    (saving.scopeControl?.props.onChange as (next: LocalMcpScope) => void)('workspace');
+    const stillSaving = harness.render();
+    expect(stillSaving.scopeControl?.props.value).toBe('global');
+    expect(harness.fetchLocalMcpConfig).toHaveBeenCalledTimes(1);
+
+    // Finish slow save -> control re-enables and stays on Global
+    saveDeferred.resolve({
+      ok: true,
+      scope: 'global',
+      path: '/home/tanner/.Osmat/mcp.json',
+      saved: true,
+      content: globalSecretJson,
+      servers: [],
+      configErrors: [],
+    });
+    await flushMicrotasks();
+    const afterSave = harness.render();
+    expect(afterSave.scopeControl?.props.disabled).toBe(false);
+    expect(afterSave.scopeControl?.props.value).toBe('global');
+    expect(afterSave.textarea?.props.value).toBe(globalSecretJson);
+  });
+
+  it('does not overwrite newly loaded workspace config when an in-flight save from a previous workspace resolves late', async () => {
+    const wsASecretJson = '{\n  "mcpServers": {\n    "ws-a": { "command": "node", "env": { "TOKEN": "secret-a" } }\n  }\n}\n';
+    const wsBCleanJson = '{\n  "mcpServers": {\n    "ws-b": { "command": "node" }\n  }\n}\n';
+    const saveDeferred = createDeferred<LocalMcpSaveResponse>();
+
+    const harness = await mountLocalMcpPanelHarness({
+      workspacePath: '/repo/ws-a',
+      fetchConfig: async (scope, ws) => ({
+        ok: true,
+        scope,
+        path: `${ws}/.Osmat/mcp.json`,
+        exists: true,
+        content: ws === '/repo/ws-a' ? wsASecretJson : wsBCleanJson,
+        valid: true,
+      }),
+      saveConfig: () => saveDeferred.promise,
+    });
+    activeCleanup = harness.cleanup;
+
+    harness.render();
+    await flushMicrotasks();
+    // Switch to workspace scope on ws-a
+    let view = harness.render();
+    (view.scopeControl?.props.onChange as (next: LocalMcpScope) => void)('workspace');
+    harness.render();
+    await flushMicrotasks();
+    view = harness.render();
+    expect(view.textarea?.props.value).toBe(wsASecretJson);
+
+    // Start slow save for ws-a
+    (view.saveButton?.props.onClick as () => void)();
+    harness.render();
+
+    // Workspace switches externally to ws-b while ws-a save is still in flight
+    (harness.store as { selectedWorkspacePath: string }).selectedWorkspacePath = '/repo/ws-b';
+    harness.render();
+    await flushMicrotasks();
+    view = harness.render();
+    expect(view.textarea?.props.value).toBe(wsBCleanJson);
+    expect(view.pathCode?.props.children).toBe('/repo/ws-b/.Osmat/mcp.json');
+
+    // Late resolution of ws-a save must NOT clobber ws-b editor buffer or path
+    saveDeferred.resolve({
+      ok: true,
+      scope: 'workspace',
+      path: '/repo/ws-a/.Osmat/mcp.json',
+      saved: true,
+      content: wsASecretJson,
+      servers: [],
+      configErrors: [],
+    });
+    await flushMicrotasks();
+    const afterLateSave = harness.render();
+    expect(afterLateSave.textarea?.props.value).toBe(wsBCleanJson);
+    expect(afterLateSave.pathCode?.props.children).toBe('/repo/ws-b/.Osmat/mcp.json');
+  });
+
+  it('clears Global secrets from the editor and blocks saving when switching to an unavailable Workspace scope', async () => {
+    const globalSecretJson = '{\n  "mcpServers": {\n    "personal": { "command": "node", "env": { "API_KEY": "sk-never-leak" } }\n  }\n}\n';
+    const harness = await mountLocalMcpPanelHarness({
+      workspacePath: '',
+      fetchConfig: async (scope) => {
+        if (scope === 'global') {
+          return {
+            ok: true,
+            scope: 'global',
+            path: '/home/tanner/.Osmat/mcp.json',
+            exists: true,
+            content: globalSecretJson,
+            valid: true,
+          };
+        }
+        return {
+          ok: false,
+          scope: 'workspace',
+          path: '',
+          exists: false,
+          content: '{\n  "mcpServers": {}\n}\n',
+          valid: false,
+          error: 'No active workspace directory is available for workspace mcp.json.',
+        };
+      },
+      saveConfig: async () => ({ ok: true }),
+    });
+    activeCleanup = harness.cleanup;
+
+    harness.render();
+    await flushMicrotasks();
+    const globalView = harness.render();
+    expect(globalView.textarea?.props.value).toBe(globalSecretJson);
+
+    // Switch to Workspace where config load fails
+    (globalView.scopeControl?.props.onChange as (next: LocalMcpScope) => void)('workspace');
+    harness.render();
+    await flushMicrotasks();
+    const failedWorkspaceView = harness.render();
+    expect(String(failedWorkspaceView.textarea?.props.value)).not.toContain('sk-never-leak');
+    expect(failedWorkspaceView.saveButton?.props.disabled).toBe(true);
+
+    // Clicking save must be blocked and never write to workspace scope
+    (failedWorkspaceView.saveButton?.props.onClick as () => void)();
+    await flushMicrotasks();
+    expect(harness.saveLocalMcpConfig).not.toHaveBeenCalled();
+  });
+});
+
