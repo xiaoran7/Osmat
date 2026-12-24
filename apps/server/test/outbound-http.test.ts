@@ -235,6 +235,11 @@ describe('outbound-http: CONNECT TLS host verification and proxy redirect handli
         res.end();
         return;
       }
+      if (parsed.pathname === '/redirect-308') {
+        res.writeHead(308, { Location: '/echo' });
+        res.end();
+        return;
+      }
       if (parsed.pathname === '/echo') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ method: req.method, headers: req.headers, body }));
@@ -432,5 +437,70 @@ describe('outbound-http: CONNECT TLS host verification and proxy redirect handli
     expect(echo307.method).toBe('POST');
     expect(echo307.body).toBe('{"keep":true}');
     expect(echo307.headers['content-type']).toBe('application/json');
+  });
+
+  it('preserves Request body through proxy and replays it across 307/308 redirects with explicit redirect: follow', async () => {
+    const serverFetch = createProxyAwareServerFetch();
+
+    // Direct POST via Request with explicit redirect: 'follow'
+    const directReq = new Request('http://origin-a.test/echo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: 'payload',
+    });
+    const directRes = await serverFetch(directReq, { redirect: 'follow' });
+    const directEcho = (await directRes.json()) as { method: string; headers: Record<string, string>; body: string };
+    expect(directEcho.method).toBe('POST');
+    expect(directEcho.body).toBe('payload');
+    expect(directEcho.headers['content-type']).toBe('text/plain');
+    expect(directReq.bodyUsed).toBe(true);
+
+    // 307 and 308 redirects via Request with explicit redirect: 'follow' replay body & method
+    for (const path of ['/redirect-307', '/redirect-308']) {
+      proxyLog = [];
+      const req = new Request(`http://origin-a.test${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{"requestBody":true}',
+      });
+      const res = await serverFetch(req, { redirect: 'follow' });
+      const echo = (await res.json()) as { method: string; headers: Record<string, string>; body: string };
+      expect(echo.method).toBe('POST');
+      expect(echo.body).toBe('{"requestBody":true}');
+      expect(echo.headers['content-type']).toBe('application/json');
+      expect(proxyLog.map((e) => e.url)).toEqual([`http://origin-a.test${path}`, 'http://origin-a.test/echo']);
+      expect(proxyLog[0]?.body).toBe('{"requestBody":true}');
+      expect(proxyLog[1]?.body).toBe('{"requestBody":true}');
+    }
+
+    // init.body overrides Request.body (including null clearing the body)
+    const overriddenReq = new Request('http://origin-a.test/echo', { method: 'POST', body: 'original' });
+    const overriddenRes = await serverFetch(overriddenReq, { body: 'override', redirect: 'follow' });
+    const overriddenEcho = (await overriddenRes.json()) as { method: string; body: string };
+    expect(overriddenEcho.method).toBe('POST');
+    expect(overriddenEcho.body).toBe('override');
+
+    const clearedReq = new Request('http://origin-a.test/echo', { method: 'POST', body: 'original' });
+    const clearedRes = await serverFetch(clearedReq, { body: null, redirect: 'follow' });
+    const clearedEcho = (await clearedRes.json()) as { method: string; body: string };
+    expect(clearedEcho.method).toBe('POST');
+    expect(clearedEcho.body).toBe('');
+
+    // Already-used or locked Request bodies reject with TypeError instead of sending an empty POST
+    const usedReq = new Request('http://origin-a.test/echo', { method: 'POST', body: 'spent' });
+    await usedReq.text();
+    await expect(serverFetch(usedReq, { redirect: 'follow' })).rejects.toThrow(TypeError);
+
+    const lockedReq = new Request('http://origin-a.test/echo', { method: 'POST', body: 'locked' });
+    const reader = lockedReq.body!.getReader();
+    try {
+      await expect(serverFetch(lockedReq, { redirect: 'follow' })).rejects.toThrow(TypeError);
+    } finally {
+      reader.releaseLock();
+    }
+
+    // Overriding a Request-with-body to GET rejects with TypeError
+    const postReq = new Request('http://origin-a.test/echo', { method: 'POST', body: 'payload' });
+    await expect(serverFetch(postReq, { method: 'GET', redirect: 'follow' })).rejects.toThrow(TypeError);
   });
 });

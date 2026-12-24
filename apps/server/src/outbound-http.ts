@@ -294,6 +294,37 @@ function normalizeNodeBody(rawBody: RequestInit['body']): { supported: true; bod
   return { supported: false };
 }
 
+async function resolveNormalizedBody(
+  input: string | URL | Request,
+  init: RequestInit | undefined,
+  method: string,
+  signal: AbortSignal | undefined,
+  headers: Headers,
+): Promise<{ supported: true; body?: string | Uint8Array } | { supported: false }> {
+  if (init !== undefined && init.body !== undefined) {
+    if (init.body instanceof Blob) {
+      if (init.body.type && !headers.has('content-type')) {
+        headers.set('content-type', init.body.type);
+      }
+      return { supported: true, body: new Uint8Array(await init.body.arrayBuffer()) };
+    }
+    return normalizeNodeBody(init.body);
+  }
+  if (!(input instanceof Request) || input.body === null) {
+    return { supported: true, body: undefined };
+  }
+  if (method === 'GET' || method === 'HEAD') {
+    throw new TypeError('Request with GET/HEAD method cannot have body.');
+  }
+  if (input.bodyUsed || input.body.locked) {
+    throw new TypeError('Cannot fetch a Request whose body has already been used or locked.');
+  }
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new DOMException('Request aborted', 'AbortError');
+  }
+  return { supported: true, body: new Uint8Array(await input.arrayBuffer()) };
+}
+
 function headersToRecord(headers: Headers): Record<string, string> {
   const record: Record<string, string> = {};
   headers.forEach((v, k) => {
@@ -330,10 +361,6 @@ export function createProxyAwareServerFetch(override?: typeof fetch): typeof fet
     if (!initialProxyUrl && !forceFresh) {
       return NATIVE_GLOBAL_FETCH(input, init);
     }
-    const normalizedBody = normalizeNodeBody(init?.body);
-    if (!normalizedBody.supported) {
-      return NATIVE_GLOBAL_FETCH(input, init);
-    }
 
     const redirectMode = init?.redirect ?? (input instanceof Request ? input.redirect : 'follow');
     const currentHeaders = new Headers(input instanceof Request ? input.headers : undefined);
@@ -343,8 +370,12 @@ export function createProxyAwareServerFetch(override?: typeof fetch): typeof fet
     }
     let currentUrl = parsed;
     let currentMethod = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
-    let currentBody = normalizedBody.body;
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const normalizedBody = await resolveNormalizedBody(input, init, currentMethod, signal, currentHeaders);
+    if (!normalizedBody.supported) {
+      return NATIVE_GLOBAL_FETCH(input, init);
+    }
+    let currentBody = normalizedBody.body;
     const isSse = (currentHeaders.get('accept') ?? '').toLowerCase().includes('text/event-stream');
 
     for (let hops = 0; ; hops += 1) {
