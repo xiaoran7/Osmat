@@ -202,37 +202,96 @@ export function appendLoopEntriesToAcpHistory(params: {
 export interface AcpStdioHandler {
   handleRpcLine(line: string, onEmit?: (jsonLine: string) => void): Promise<string[]>;
   abortAllActiveRuns(): number;
-  dispose?: () => void;
+  dispose?: () => void | Promise<void>;
 }
+
+export interface AttachAcpStdioOptions {
+  registerSignals?: boolean;
+  exit?: (code: number) => void;
+  shutdownTimeoutMs?: number;
+}
+
+const DEFAULT_ACP_SHUTDOWN_TIMEOUT_MS = 3_000;
 
 /**
  * Attaches a non-blocking newline-delimited JSON-RPC 2.0 stdio loop to `OsmatAcpServer`.
  * `OsmatAcpServer.handleRpcLine` synchronously captures cancel generations and sequences
  * `session/prompt` per session via `sessionLocks`, allowing non-prompt RPCs and other sessions
- * to run concurrently. Closing `input` aborts all active runs and disposes MCP resources.
+ * to run concurrently. Closing `input` or receiving `SIGINT`/`SIGTERM` runs idempotent async
+ * disposal with a bounded exit deadline before terminating.
  */
 export function attachAcpStdioServer(
   acp: AcpStdioHandler,
   input: NodeJS.ReadableStream = process.stdin,
   output: NodeJS.WritableStream = process.stdout,
-  options?: { registerSignals?: boolean },
+  options?: AttachAcpStdioOptions,
 ): Interface {
   const rl = createInterface({ input, crlfDelay: Infinity });
-  let closed = false;
+  const exitFn = options?.exit ?? ((code: number) => process.exit(code));
+  const timeoutMs =
+    typeof options?.shutdownTimeoutMs === 'number' &&
+    Number.isFinite(options.shutdownTimeoutMs) &&
+    options.shutdownTimeoutMs >= 0
+      ? options.shutdownTimeoutMs
+      : DEFAULT_ACP_SHUTDOWN_TIMEOUT_MS;
+  let rlClosed = false;
+  let disposePromise: Promise<void> | null = null;
+  let exitScheduled = false;
+  let signalsRegistered = false;
+
   const writeLine = (outLine: string): void => {
     if (output.writable) output.write(`${outLine}\n`);
   };
-  const onSigInt = (): void => {
-    rl.close();
-    process.exit(130);
+
+  const unregisterSignals = (): void => {
+    if (!signalsRegistered) return;
+    signalsRegistered = false;
+    process.off('SIGINT', onSigInt);
+    process.off('SIGTERM', onSigTerm);
   };
-  const onSigTerm = (): void => {
-    rl.close();
-    process.exit(143);
+
+  const shutdown = (exitCode?: number): void => {
+    if (!rlClosed) {
+      rlClosed = true;
+      rl.close();
+    }
+    if (!disposePromise) {
+      try {
+        const res = acp.dispose ? acp.dispose() : acp.abortAllActiveRuns();
+        disposePromise = Promise.resolve(res).then(
+          () => undefined,
+          () => undefined,
+        );
+      } catch {
+        disposePromise = Promise.resolve();
+      }
+      void disposePromise.finally(() => {
+        if (!exitScheduled) unregisterSignals();
+      });
+    }
+    if (typeof exitCode === 'number' && !exitScheduled) {
+      exitScheduled = true;
+      let exited = false;
+      const finishExit = (): void => {
+        if (exited) return;
+        exited = true;
+        clearTimeout(timer);
+        unregisterSignals();
+        exitFn(exitCode);
+      };
+      const timer = setTimeout(finishExit, timeoutMs);
+      timer.unref?.();
+      void disposePromise.finally(finishExit);
+    }
   };
+
+  const onSigInt = (): void => shutdown(130);
+  const onSigTerm = (): void => shutdown(143);
+
   if (options?.registerSignals) {
-    process.once('SIGINT', onSigInt);
-    process.once('SIGTERM', onSigTerm);
+    signalsRegistered = true;
+    process.on('SIGINT', onSigInt);
+    process.on('SIGTERM', onSigTerm);
   }
   rl.on('line', (line) => {
     const trimmed = line.trim();
@@ -242,15 +301,6 @@ export function attachAcpStdioServer(
       writeLine(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32603, message: msg } }));
     });
   });
-  rl.on('close', () => {
-    if (closed) return;
-    closed = true;
-    if (options?.registerSignals) {
-      process.off('SIGINT', onSigInt);
-      process.off('SIGTERM', onSigTerm);
-    }
-    if (acp.dispose) acp.dispose();
-    else acp.abortAllActiveRuns();
-  });
+  rl.on('close', () => shutdown());
   return rl;
 }

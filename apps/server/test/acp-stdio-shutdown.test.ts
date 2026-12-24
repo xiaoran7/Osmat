@@ -1,0 +1,413 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { afterEach, describe, expect, it } from 'vitest';
+import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
+import { OsmatAcpServer } from '../src/acp-server.js';
+import { attachAcpStdioServer, type AcpStdioHandler } from '../src/acp-session-helpers.js';
+import { sharedBgProcessManager, stopAllBackgroundProcesses } from '../src/bg-process-manager.js';
+import { disposeLocalMcpPool, invokeLocalMcpServer, type LocalMcpServerConfig } from '../src/mcp-client.js';
+
+const tempDirs: string[] = [];
+const spawnedPids = new Set<number>();
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function assertPidExited(pid: number): void {
+  let errCode: string | undefined;
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    errCode = (err as NodeJS.ErrnoException).code;
+  }
+  expect(errCode).toBe('ESRCH');
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function writeHoldScript(dir: string, filename = 'hold.mjs'): string {
+  const scriptPath = join(dir, filename);
+  writeFileSync(
+    scriptPath,
+    [
+      "import { writeFileSync } from 'node:fs';",
+      'const pidFile = process.argv[2];',
+      "if (pidFile) writeFileSync(pidFile, String(process.pid), 'utf8');",
+      'setInterval(() => {}, 10_000);',
+    ].join('\n'),
+    'utf8',
+  );
+  return scriptPath;
+}
+
+function writeStdioMcpScript(dir: string, filename = 'mcp-hold.mjs'): string {
+  const scriptPath = join(dir, filename);
+  writeFileSync(
+    scriptPath,
+    [
+      "import { createInterface } from 'node:readline';",
+      'const rl = createInterface({ input: process.stdin });',
+      "rl.on('line', (line) => {",
+      '  if (!line.trim()) return;',
+      '  const msg = JSON.parse(line);',
+      "  if (msg.method === 'initialize') {",
+      "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } } }) + '\\n');",
+      "  } else if (msg.method === 'tools/call') {",
+      "    const payload = { pid: process.pid };",
+      "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify(payload) }] } }) + '\\n');",
+      '  }',
+      '});',
+      'setInterval(() => {}, 10_000);',
+    ].join('\n'),
+    'utf8',
+  );
+  return scriptPath;
+}
+
+async function waitForPidFile(pidFile: string, timeoutMs = 5_000): Promise<number> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(pidFile)) {
+      const raw = readFileSync(pidFile, 'utf8').trim();
+      const pid = Number(raw);
+      if (Number.isInteger(pid) && pid > 0) return pid;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error(`Timed out waiting for PID file ${pidFile}`);
+}
+
+interface ActiveAcpWorkload {
+  acp: OsmatAcpServer;
+  projDir: string;
+  bgPid: number;
+  mcpPid: number;
+  shellPid: number;
+  promptPromise?: Promise<string[]>;
+  input?: PassThrough;
+  output?: PassThrough;
+}
+
+async function startActiveAcpWorkload(mode: 'direct' | 'stdio'): Promise<ActiveAcpWorkload> {
+  const root = makeTempDir('osmat-acp-shutdown-');
+  const homeDir = join(root, 'home');
+  const projDir = join(root, 'proj');
+  mkdirSync(homeDir, { recursive: true });
+  mkdirSync(projDir, { recursive: true });
+
+  const holdScript = writeHoldScript(root);
+  const mcpScript = writeStdioMcpScript(root);
+  const bgPidFile = join(root, 'bg.pid');
+  const shellPidFile = join(root, 'shell.pid');
+
+  // 1) Start a real background task in sharedBgProcessManager
+  const bgRes = sharedBgProcessManager.startTask({
+    workspaceRoot: projDir,
+    command: `"${process.execPath}" "${holdScript}" "${bgPidFile}"`,
+    label: 'acp-shutdown-bg',
+  });
+  expect(bgRes.ok).toBe(true);
+  const bgPid = await waitForPidFile(bgPidFile);
+  spawnedPids.add(bgPid);
+  if (bgRes.task?.pid) spawnedPids.add(bgRes.task.pid);
+
+  // 2) Warm a real pooled stdio MCP server
+  const mcpCfg: LocalMcpServerConfig = {
+    name: 'acp-shutdown-mcp',
+    transport: 'stdio',
+    command: process.execPath,
+    args: [mcpScript],
+  };
+  const mcpRes = await invokeLocalMcpServer(mcpCfg, 'tools/call', { name: 'probe', arguments: {} });
+  expect(mcpRes.ok).toBe(true);
+  const mcpText = (mcpRes.result as { content?: { text?: string }[] } | undefined)?.content?.[0]?.text ?? '{}';
+  const mcpPid = (JSON.parse(mcpText) as { pid: number }).pid;
+  expect(mcpPid).toBeGreaterThan(0);
+  spawnedPids.add(mcpPid);
+
+  // 3) Launch an active shell via OsmatAcpServer session/prompt -> exec_shell
+  let turnCount = 0;
+  const acp = new OsmatAcpServer(DEFAULT_DIY_PROFILE, {
+    dataDir: homeDir,
+    streamTurn: async () => {
+      turnCount += 1;
+      if (turnCount === 1) {
+        return {
+          ok: true,
+          protocolUsed: 'openai-responses',
+          stopReason: 'tool_use',
+          text: '',
+          thinking: '',
+          toolCalls: [
+            {
+              id: 'tc-shell-hold',
+              name: 'exec_shell',
+              input: {
+                command: `"${process.execPath}" "${holdScript}" "${shellPidFile}"`,
+              },
+            },
+          ],
+          resolvedModel: 'anthropic/claude-opus-4-6',
+          resolvedProvider: 'anthropic',
+          ttftMs: 1,
+          usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      }
+      return {
+        ok: true,
+        protocolUsed: 'openai-responses',
+        stopReason: 'end_turn',
+        text: 'done',
+        thinking: '',
+        toolCalls: [],
+        resolvedModel: 'anthropic/claude-opus-4-6',
+        resolvedProvider: 'anthropic',
+        ttftMs: 1,
+        usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      };
+    },
+  });
+
+  if (mode === 'direct') {
+    const newRes = await acp.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: projDir } }),
+    );
+    const sid = (JSON.parse(newRes[0]!) as { result: { sessionId: string } }).result.sessionId;
+    const promptPromise = acp.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: sid, prompt: 'run shell' } }),
+    );
+    const shellPid = await waitForPidFile(shellPidFile);
+    spawnedPids.add(shellPid);
+    expect(isPidAlive(bgPid)).toBe(true);
+    expect(isPidAlive(mcpPid)).toBe(true);
+    expect(isPidAlive(shellPid)).toBe(true);
+    return { acp, projDir, bgPid, mcpPid, shellPid, promptPromise };
+  }
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  return { acp, projDir, bgPid, mcpPid, shellPid: 0, input, output };
+}
+
+async function startStdioPromptShell(
+  input: PassThrough,
+  output: PassThrough,
+  projDir: string,
+  shellPidFile: string,
+): Promise<number> {
+  const outChunks: string[] = [];
+  output.on('data', (c: Buffer) => outChunks.push(c.toString('utf8')));
+  input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: projDir } })}\n`);
+  const deadline = Date.now() + 5_000;
+  let sid = '';
+  while (Date.now() < deadline && !sid) {
+    const firstLine = outChunks.join('').split('\n').find((l) => l.trim());
+    if (firstLine) sid = (JSON.parse(firstLine) as { result?: { sessionId?: string } }).result?.sessionId ?? '';
+    if (!sid) await new Promise((r) => setTimeout(r, 20));
+  }
+  expect(sid).toBeTruthy();
+  input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: sid, prompt: 'run shell' } })}\n`);
+  const shellPid = await waitForPidFile(shellPidFile);
+  spawnedPids.add(shellPid);
+  return shellPid;
+}
+
+afterEach(async () => {
+  await Promise.allSettled([stopAllBackgroundProcesses(), disposeLocalMcpPool()]);
+  for (const pid of spawnedPids) {
+    try { process.kill(pid, 'SIGKILL'); } catch { /* already dead */ }
+  }
+  spawnedPids.clear();
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+});
+
+describe('ACP async disposal and bounded stdio shutdown', () => {
+  it('OsmatAcpServer.dispose() is idempotent and awaits bg process, stdio MCP server, and active interactive shell termination', async () => {
+    const workload = await startActiveAcpWorkload('direct');
+    const p1 = workload.acp.dispose();
+    const p2 = workload.acp.dispose();
+    expect(p1).toBe(p2);
+    await p1;
+    await workload.promptPromise;
+
+    assertPidExited(workload.bgPid);
+    assertPidExited(workload.mcpPid);
+    assertPidExited(workload.shellPid);
+  });
+
+  it('reaps bg process, stdio MCP server, and active interactive shell on stdin EOF', async () => {
+    const workload = await startActiveAcpWorkload('stdio');
+    const shellPidFile = join(workload.projDir, '..', 'shell.pid');
+    const rl = attachAcpStdioServer(workload.acp, workload.input!, workload.output!);
+    try {
+      const shellPid = await startStdioPromptShell(workload.input!, workload.output!, workload.projDir, shellPidFile);
+      expect(isPidAlive(workload.bgPid)).toBe(true);
+      expect(isPidAlive(workload.mcpPid)).toBe(true);
+      expect(isPidAlive(shellPid)).toBe(true);
+
+      workload.input!.end();
+      await expect.poll(() => isPidAlive(workload.bgPid), { timeout: 4_000 }).toBe(false);
+      await expect.poll(() => isPidAlive(workload.mcpPid), { timeout: 4_000 }).toBe(false);
+      await expect.poll(() => isPidAlive(shellPid), { timeout: 4_000 }).toBe(false);
+      assertPidExited(workload.bgPid);
+      assertPidExited(workload.mcpPid);
+      assertPidExited(shellPid);
+    } finally {
+      rl.close();
+    }
+  });
+
+  it.each([
+    { signal: 'SIGTERM' as const, expectedCode: 143 },
+    { signal: 'SIGINT' as const, expectedCode: 130 },
+  ])('awaits full child-tree disposal before calling exit($expectedCode) on $signal', async ({ signal, expectedCode }) => {
+    const workload = await startActiveAcpWorkload('stdio');
+    const shellPidFile = join(workload.projDir, '..', 'shell.pid');
+    const exitCodes: number[] = [];
+    let exitedBeforeResolve: { bg: boolean; mcp: boolean; shell: boolean } | null = null;
+    let resolveExit!: () => void;
+    const exitCalled = new Promise<void>((r) => { resolveExit = r; });
+
+    let shellPid = 0;
+    const rl = attachAcpStdioServer(workload.acp, workload.input!, workload.output!, {
+      registerSignals: true,
+      shutdownTimeoutMs: 3_000,
+      exit: (code) => {
+        exitCodes.push(code);
+        exitedBeforeResolve = {
+          bg: !isPidAlive(workload.bgPid),
+          mcp: !isPidAlive(workload.mcpPid),
+          shell: !isPidAlive(shellPid),
+        };
+        resolveExit();
+      },
+    });
+    try {
+      shellPid = await startStdioPromptShell(workload.input!, workload.output!, workload.projDir, shellPidFile);
+      expect(isPidAlive(workload.bgPid)).toBe(true);
+      expect(isPidAlive(workload.mcpPid)).toBe(true);
+      expect(isPidAlive(shellPid)).toBe(true);
+
+      process.emit(signal);
+      await exitCalled;
+
+      expect(exitCodes).toEqual([expectedCode]);
+      expect(exitedBeforeResolve).toEqual({ bg: true, mcp: true, shell: true });
+      assertPidExited(workload.bgPid);
+      assertPidExited(workload.mcpPid);
+      assertPidExited(shellPid);
+    } finally {
+      rl.close();
+    }
+  });
+
+  it('runs dispose once and exits once when repeated signals or SIGTERM arrive during stdin EOF teardown', async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let disposeCalls = 0;
+    let releaseDispose!: () => void;
+    const disposeGate = new Promise<void>((r) => { releaseDispose = r; });
+    const exitCodes: number[] = [];
+    let resolveExit!: () => void;
+    const exitCalled = new Promise<void>((r) => { resolveExit = r; });
+
+    const fakeAcp: AcpStdioHandler = {
+      handleRpcLine: async () => [],
+      abortAllActiveRuns: () => 0,
+      dispose: () => {
+        disposeCalls += 1;
+        return disposeGate;
+      },
+    };
+
+    const rl = attachAcpStdioServer(fakeAcp, input, output, {
+      registerSignals: true,
+      shutdownTimeoutMs: 3_000,
+      exit: (code) => {
+        exitCodes.push(code);
+        resolveExit();
+      },
+    });
+    try {
+      input.end();
+      await expect.poll(() => disposeCalls, { timeout: 1_000 }).toBe(1);
+
+      // SIGTERM followed by duplicate SIGINT while stdin EOF disposal is still in flight
+      process.emit('SIGTERM');
+      process.emit('SIGINT');
+      expect(disposeCalls).toBe(1);
+      expect(exitCodes).toEqual([]);
+
+      releaseDispose();
+      await exitCalled;
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(disposeCalls).toBe(1);
+      expect(exitCodes).toEqual([143]);
+    } finally {
+      rl.close();
+    }
+  });
+
+  it('forces exit after shutdownTimeoutMs when dispose() stalls', async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let disposeCalls = 0;
+    let releaseStalledDispose!: () => void;
+    const stalledDispose = new Promise<void>((r) => { releaseStalledDispose = r; });
+    const exitCodes: number[] = [];
+    let resolveExit!: () => void;
+    const exitCalled = new Promise<void>((r) => { resolveExit = r; });
+
+    const fakeAcp: AcpStdioHandler = {
+      handleRpcLine: async () => [],
+      abortAllActiveRuns: () => 0,
+      dispose: () => {
+        disposeCalls += 1;
+        return stalledDispose;
+      },
+    };
+
+    const rl = attachAcpStdioServer(fakeAcp, input, output, {
+      registerSignals: true,
+      shutdownTimeoutMs: 120,
+      exit: (code) => {
+        exitCodes.push(code);
+        resolveExit();
+      },
+    });
+    try {
+      const startedAt = Date.now();
+      process.emit('SIGTERM');
+      await exitCalled;
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(disposeCalls).toBe(1);
+      expect(exitCodes).toEqual([143]);
+      expect(elapsedMs).toBeGreaterThanOrEqual(80);
+      expect(elapsedMs).toBeLessThan(1_500);
+
+      // Resolving dispose after timeout must not invoke exit a second time
+      releaseStalledDispose();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(exitCodes).toEqual([143]);
+    } finally {
+      rl.close();
+    }
+  });
+});
