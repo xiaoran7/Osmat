@@ -608,10 +608,11 @@ export class ControlBrowser {
       }
     } else if (action === 'back' || action === 'forward') {
       this.snapshots.delete(page);
-      const from = page.url();
       try {
-        const response = await (action === 'back' ? page.goBack({ waitUntil: 'domcontentloaded' }) : page.goForward({ waitUntil: 'domcontentloaded' }));
-        if (!response && page.url() === from) throw invalidInput(action === 'back' ? '没有可以后退的页面。' : '没有可以前进的页面。');
+        const cdp = await page.context().newCDPSession(page);
+        const { currentIndex, entries } = await cdp.send('Page.getNavigationHistory').finally(() => cdp.detach());
+        if (!entries[currentIndex + (action === 'back' ? -1 : 1)]) throw invalidInput(action === 'back' ? '没有可以后退的页面。' : '没有可以前进的页面。');
+        await (action === 'back' ? page.goBack({ waitUntil: 'domcontentloaded' }) : page.goForward({ waitUntil: 'domcontentloaded' }));
       } catch (error) {
         this.rethrowActionError(action, page, error);
       }
