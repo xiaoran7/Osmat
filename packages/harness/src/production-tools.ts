@@ -1,6 +1,5 @@
 import type {
   AndroidMediaControlAction,
-  CodeOutlineSymbol,
   DeclarativeMemoryStorePort,
   DesktopActAction,
   DesktopInspectAction,
@@ -18,6 +17,12 @@ import type {
   WireToolCall,
   WorkspaceOperations,
 } from '@osmat/protocol';
+import {
+  extractRegexCodeOutline,
+  isCodeOutlinePath,
+  matchesSymbolQueryPrefilter,
+  splitSymbolQueryTokens,
+} from './code-outline.js';
 import { checkNoSleepPollingCommand } from './omo-guards.js';
 import { globToRegExp } from './production-tool-schemas.js';
 import { dispatchSkillTool } from './skill-tools.js';
@@ -54,32 +59,36 @@ export interface ToolDispatchOutcome {
   invalidateFileCaches?: boolean;
 }
 
-const ISO_OUTLINE_LINE_RE =
-  /^\s*(export\s+(?:default\s+)?)?(?:async\s+)?(?:(function|class|interface|type|enum|const|struct|trait|impl|fn|def)\s+([A-Za-z_][A-Za-z0-9_]*))/;
+const VALID_SCREENSHOT_MIMES = new Set<WireImageAttachment['mediaType']>([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+]);
 
-function extractIsomorphicOutline(content: string): CodeOutlineSymbol[] {
-  const lines = content.replace(/\r\n/g, '\n').split('\n');
-  const symbols: CodeOutlineSymbol[] = [];
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!;
-    const m = ISO_OUTLINE_LINE_RE.exec(line);
-    if (!m) continue;
-    const rawKind = m[2]!;
-    const name = m[3]!;
-    const kind: CodeOutlineSymbol['kind'] =
-      rawKind === 'fn' || rawKind === 'def'
-        ? 'function'
-        : (rawKind as CodeOutlineSymbol['kind']);
-    symbols.push({
-      name,
-      kind,
-      line: i + 1,
-      exported: Boolean(m[1]) || /^\s*pub(?:\([^)]*\))?\s+/.test(line),
-      signature: line.trim().slice(0, 140),
-    });
-    if (symbols.length >= 200) break;
+function resolveScreenshotMime(
+  base64: string,
+  fallbackMime?: unknown,
+): WireImageAttachment['mediaType'] {
+  const head = base64.trimStart().slice(0, 12);
+  if (head.startsWith('iVBOR')) return 'image/png';
+  if (head.startsWith('/9j/')) return 'image/jpeg';
+  if (head.startsWith('UklGR')) return 'image/webp';
+  if (head.startsWith('R0lGOD')) return 'image/gif';
+  if (typeof fallbackMime === 'string') {
+    const normalized = fallbackMime.trim().toLowerCase();
+    if (VALID_SCREENSHOT_MIMES.has(normalized as WireImageAttachment['mediaType'])) {
+      return normalized as WireImageAttachment['mediaType'];
+    }
   }
-  return symbols;
+  return 'image/png';
+}
+
+function screenshotExtForMime(mediaType: WireImageAttachment['mediaType']): string {
+  if (mediaType === 'image/jpeg') return 'jpg';
+  if (mediaType === 'image/webp') return 'webp';
+  if (mediaType === 'image/gif') return 'gif';
+  return 'png';
 }
 
 const RECOVERABLE_PHONE_ACT_CODES = new Set([
@@ -432,11 +441,18 @@ export async function dispatchExtendedProductionTool(params: {
     if (!readRes.ok) {
       return { toolStatus: 'failed', isError: true, content: JSON.stringify({ ok: false, path: rawPath, symbols: [], error: readRes.error ?? 'Read failed' }) };
     }
-    const symbols = extractIsomorphicOutline(readRes.content);
+    const outlined = extractRegexCodeOutline(readRes.path, readRes.content);
     return {
       toolStatus: 'completed',
       isError: false,
-      content: JSON.stringify({ ok: true, path: readRes.path, totalLines: readRes.totalLines, count: symbols.length, symbols }),
+      content: JSON.stringify({
+        ok: true,
+        path: readRes.path,
+        language: outlined.language,
+        totalLines: readRes.totalLines,
+        count: outlined.symbols.length,
+        symbols: outlined.symbols,
+      }),
     };
   }
 
@@ -450,14 +466,16 @@ export async function dispatchExtendedProductionTool(params: {
       return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(res) };
     }
     const lowerQ = query.toLowerCase();
+    const queryTokens = splitSymbolQueryTokens(query);
     const files = await workspace.listFiles(subPath);
     const hits: SymbolSearchHit[] = [];
     let truncated = false;
     for (const f of files) {
-      if (!/\.(?:ts|tsx|js|jsx|mjs|cjs|rs|py|kt|java|go)$/i.test(f.path)) continue;
+      if (!isCodeOutlinePath(f.path)) continue;
       const readRes = await workspace.readFile({ path: f.path, offsetLine: 1, limitLines: 2500, withHashlines: false });
       if (!readRes.ok) continue;
-      for (const sym of extractIsomorphicOutline(readRes.content)) {
+      if (!matchesSymbolQueryPrefilter(readRes.content, queryTokens)) continue;
+      for (const sym of extractRegexCodeOutline(f.path, readRes.content).symbols) {
         if (sym.name.toLowerCase().includes(lowerQ)) {
           hits.push({ path: f.path, name: sym.name, kind: sym.kind, line: sym.line, exported: sym.exported, signature: sym.signature });
           if (hits.length >= maxResults) {
@@ -549,7 +567,8 @@ export async function dispatchExtendedProductionTool(params: {
           const b64 = rawRes.screenshotBase64;
           delete rawRes.screenshotBase64;
           rawRes.screenshotAttached = true;
-          images = [{ mediaType: 'image/png', dataBase64: b64, name: 'phone-screen.png' }];
+          const mediaType = resolveScreenshotMime(b64, 'screenshotMime' in rawRes ? rawRes.screenshotMime : undefined);
+          images = [{ mediaType, dataBase64: b64, name: `phone-screen.${screenshotExtForMime(mediaType)}` }];
         }
       }
       return {

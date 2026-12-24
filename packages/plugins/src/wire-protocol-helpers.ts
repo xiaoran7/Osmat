@@ -96,3 +96,56 @@ export function createAnthropicToolIdNormalizer(
     return candidate;
   };
 }
+
+export function isOpenAiCompatEndpointBase(endpointBase: string): boolean {
+  return /\/openai(?:\/|$)/i.test(endpointBase.trim());
+}
+
+export function isAnthropicEndpointBase(endpointBase: string): boolean {
+  const clean = endpointBase.trim().toLowerCase().replace(/\/+$/, '');
+  if (!clean || isOpenAiCompatEndpointBase(clean)) return false;
+  try {
+    return new URL(clean).hostname.toLowerCase() === 'api.anthropic.com';
+  } catch {
+    return clean.includes('api.anthropic.com');
+  }
+}
+
+export function isGeminiEndpointBase(endpointBase: string): boolean {
+  const clean = endpointBase.trim().toLowerCase().replace(/\/+$/, '');
+  if (isOpenAiCompatEndpointBase(clean)) return false;
+  return clean.includes('generativelanguage.googleapis.com') || clean.endsWith('/v1beta');
+}
+
+export function supportsOpenAiReasoningContentField(
+  modelId: string,
+  endpointBase: string,
+  defaultEndpointBase: string,
+): boolean {
+  if (isOpenAiCompatEndpointBase(endpointBase)) return false;
+  if (/(?:^|\/)gemini-/i.test(modelId)) return false;
+  try {
+    const host = new URL(endpointBase.trim() || defaultEndpointBase).hostname.toLowerCase();
+    if (
+      host === 'api.openai.com' ||
+      host === 'generativelanguage.googleapis.com' ||
+      host.endsWith('.openai.azure.com')
+    ) {
+      return false;
+    }
+  } catch {
+    // Non-URL base string: fall through to allow Magpie / OpenAI-compatible gateways.
+  }
+  return true;
+}
+
+export function isOpenAiReasoningModel(modelId: string): boolean {
+  const slash = modelId.lastIndexOf('/');
+  const bare = slash >= 0 ? modelId.slice(slash + 1) : modelId;
+  return /^(o1|o3|o4|gpt-5)/i.test(bare.trim());
+}
+
+export function supportsAnthropicExtendedThinking(modelId: string): boolean {
+  return /claude-(?:3[.-]7|[45]|opus-[45]|sonnet-[45]|haiku-[45])/i.test(modelId);
+}
+

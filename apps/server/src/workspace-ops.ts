@@ -46,6 +46,12 @@ const emptyDiff = () => ({ additions: 0, deletions: 0, patch: '' });
 const toLf = (raw: string) => (raw.indexOf('\r') === -1 ? raw : raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n'));
 const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
+const BINARY_CHECK_BYTES = 8_192;
+
+function isBinaryBuffer(buf: Buffer): boolean {
+  return buf.subarray(0, Math.min(BINARY_CHECK_BYTES, buf.length)).includes(0);
+}
+
 /** Count lines directly over raw UTF-8 Buffer bytes without decoding or regex splitting; returns undefined if binary (NUL byte). */
 function countLinesInBuffer(buf: Buffer): number | undefined {
   const len = buf.length;
@@ -324,7 +330,14 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
             startLine: 1, endLine: 0, truncated: true, lineEnding: 'LF', readToken: existingToken,
           };
         }
-        const raw = await readFile(resolved.absPath, 'utf8');
+        const rawBuf = await readFile(resolved.absPath);
+        if (isBinaryBuffer(rawBuf)) {
+          return {
+            ok: true, path: resolved.relPath, content: '', totalLines: 0, returnedLines: 0,
+            startLine: 1, endLine: 0, truncated: true, lineEnding: 'LF', readToken: existingToken,
+          };
+        }
+        const raw = rawBuf.toString('utf8');
         const lineEnding: 'LF' | 'CRLF' = raw.includes('\r\n') ? 'CRLF' : 'LF';
         const content = toLf(raw);
         let totalLines = content.length === 0 ? 0 : 1;
@@ -343,7 +356,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
         return failRead(resolved.relPath, `File "${resolved.relPath}" (${Math.round(st.size / (1024 * 1024))} MiB) exceeds 16 MiB text read limit.`);
       }
       const rawBuf = await readFile(resolved.absPath);
-      if (rawBuf.subarray(0, Math.min(8192, rawBuf.length)).includes(0)) {
+      if (isBinaryBuffer(rawBuf)) {
         return failRead(resolved.relPath, `File "${resolved.relPath}" appears to be binary (contains NUL bytes) and cannot be read as UTF-8 text.`);
       }
       const raw = rawBuf.toString('utf8');
@@ -430,7 +443,15 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
     return this.withFileLock(resolved.relPath, async () => {
       try {
         if (!existsSync(resolved.absPath)) return failEdit(resolved.relPath, `File not found: ${resolved.relPath}`);
+        const st = await stat(resolved.absPath);
+        if (!st.isFile()) return failEdit(resolved.relPath, `Not a regular file: "${resolved.relPath}"`);
+        if (st.size > MAX_READ_FILE_BYTES) {
+          return failEdit(resolved.relPath, `File "${resolved.relPath}" (${Math.round(st.size / (1024 * 1024))} MiB) exceeds 16 MiB text edit limit.`);
+        }
         const prevBuf = await readFile(resolved.absPath);
+        if (isBinaryBuffer(prevBuf)) {
+          return failEdit(resolved.relPath, `File "${resolved.relPath}" appears to be binary (contains NUL bytes) and cannot be edited as UTF-8 text.`);
+        }
         const prevRaw = prevBuf.toString('utf8');
         const origEnding: 'LF' | 'CRLF' = prevRaw.includes('\r\n') ? 'CRLF' : 'LF';
         if (input.readToken !== undefined) {
@@ -473,7 +494,9 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
             if (eLine < sLine || eLine > lines.length || computeLineHash2(lines[eLine - 1]!) !== eHash) {
               return failEdit(resolved.relPath, `Hashline mismatch at ${input.endAnchor}.`, origEnding, buildHashWindow(lines, eLine));
             }
-            const cleaned = toLf(newTextVal).split('\n').map((s) => (ECHOED_PREFIX_RE.test(s) ? s.replace(ECHOED_PREFIX_RE, '') : s));
+            const cleaned = newTextVal === ''
+              ? []
+              : toLf(newTextVal).split('\n').map((s) => (ECHOED_PREFIX_RE.test(s) ? s.replace(ECHOED_PREFIX_RE, '') : s));
             nextLf = [...lines.slice(0, sLine - 1), ...cleaned, ...lines.slice(eLine)].join('\n');
           }
         } else if (Array.isArray(input.edits) && input.edits.length > 0) {
@@ -550,7 +573,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
             if (readToken !== undefined && readToken !== computeContentReadToken(rawBuf)) {
               return { ok: false, path: resolved.relPath, existedBefore: true, beforeContent: '', error: `Stale readToken for "${resolved.relPath}": re-read before deleting.` };
             }
-            if (rawBuf.subarray(0, Math.min(8192, rawBuf.length)).includes(0)) {
+            if (isBinaryBuffer(rawBuf)) {
               checkpointSkipped = true;
               checkpointSkippedReason = 'binary_file_checkpoint_skipped';
             } else {
@@ -631,6 +654,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
         settled = true;
         clearTimeout(timer);
         params.signal?.removeEventListener('abort', onAbort);
+        this.invalidateFilePathsCache();
         const stdoutBuf = stdoutRing.toUtf8();
         const stderrBuf = stderrRing.toUtf8();
         const half = Math.floor(MAX_SLICE_BYTES / 2);

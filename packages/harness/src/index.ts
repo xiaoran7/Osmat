@@ -98,6 +98,14 @@ export {
 } from './memory-and-skills.js';
 
 export {
+  extractRegexCodeOutline,
+  isCodeOutlinePath,
+  matchesSymbolQueryPrefilter,
+  splitSymbolQueryTokens,
+} from './code-outline.js';
+export type { CodeOutlineResult } from './code-outline.js';
+
+export {
   PRODUCTION_CODEMODE_DTS,
   buildExtendedDeviceAndStateSchemas,
   buildSearchToolSchemas,
@@ -118,7 +126,7 @@ export {
   stableJson,
 } from './agent-tools.js';
 export type { BuildToolSchemaOptions } from './agent-tools.js';
-export { initializeLoopToolSurface } from './agent-loop-turn-helpers.js';
+export { initializeLoopToolSurface } from './agent-loop-tool-surface.js';
 
 export {
   estimateTranscriptTokens,
@@ -150,6 +158,7 @@ export {
 } from './collab-guards.js';
 
 export {
+  CATASTROPHIC_SHELL_RE,
   evaluateToolApprovalRequirement,
   findFirstKeptEntryId,
   isContextOverflowError,

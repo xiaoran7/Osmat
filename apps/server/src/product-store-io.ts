@@ -166,8 +166,10 @@ export function loadPersistedSessions(
   return Array.from(byId.values());
 }
 
-export function loadPersistedCheckpoints(dataDir: string, maxCheckpoints: number): FileCheckpointRecord[] {
-  const loaded = readJsonFileSafe<Array<FileCheckpointRecord & { blobExternalized?: boolean }>>(
+export type PersistedCheckpointRecord = FileCheckpointRecord & { blobCorrupt?: boolean };
+
+export function loadPersistedCheckpoints(dataDir: string, maxCheckpoints: number): PersistedCheckpointRecord[] {
+  const loaded = readJsonFileSafe<Array<FileCheckpointRecord & { blobExternalized?: boolean; truncated?: boolean }>>(
     join(dataDir, 'product-checkpoints.json'),
   );
   if (!Array.isArray(loaded)) return [];
@@ -175,17 +177,30 @@ export function loadPersistedCheckpoints(dataDir: string, maxCheckpoints: number
   return loaded.slice(-maxCheckpoints).map((raw) => {
     if (!raw.blobExternalized) return raw;
     const blob =
-      readJsonFileSafe<{ beforeContent?: string; afterContent?: string }>(
+      readJsonFileSafe<{ beforeContent?: unknown; afterContent?: unknown }>(
         join(blobsDir, `${safeFileSlug(raw.checkpointId)}.json`),
       ) ??
-      readJsonFileSafe<{ beforeContent?: string; afterContent?: string }>(
+      readJsonFileSafe<{ beforeContent?: unknown; afterContent?: unknown }>(
         join(blobsDir, `${legacyFileSlug(raw.checkpointId)}.json`),
       );
     const { blobExternalized: _ignored, ...rest } = raw;
+    const isValidBlob =
+      blob !== null &&
+      typeof blob === 'object' &&
+      !Array.isArray(blob) &&
+      typeof blob.beforeContent === 'string';
+    if (!isValidBlob) {
+      return {
+        ...rest,
+        beforeContent: '',
+        afterContent: '',
+        ...(rest.truncated === true ? {} : { blobCorrupt: true }),
+      };
+    }
     return {
       ...rest,
-      beforeContent: blob?.beforeContent ?? rest.beforeContent ?? '',
-      afterContent: blob?.afterContent ?? rest.afterContent ?? '',
+      beforeContent: blob.beforeContent as string,
+      afterContent: typeof blob.afterContent === 'string' ? blob.afterContent : (rest.afterContent ?? ''),
     };
   });
 }
@@ -338,6 +353,7 @@ export class ProductStoreAsyncWriter {
         // so legacy inline checkpoints never lose beforeContent/afterContent when stripped in metadata!
         if (writeCpMeta) {
           for (const cp of this.providers.getAllCheckpoints()) {
+            if ((cp as PersistedCheckpointRecord).blobCorrupt === true) continue;
             const cid = cp.checkpointId;
             if (!this.writtenCheckpointBlobs.has(cid) && !batchDirtyBlobs.includes(cid)) {
               const newBlobPath = join(blobsDir, `${safeFileSlug(cid)}.json`);
@@ -354,7 +370,7 @@ export class ProductStoreAsyncWriter {
         const blobTasks: Array<Promise<void>> = [];
         for (const cid of batchDirtyBlobs) {
           const cp = this.providers.getCheckpoint(cid);
-          if (cp) {
+          if (cp && (cp as PersistedCheckpointRecord).blobCorrupt !== true) {
             blobTasks.push(
               writeAtomicAsync(
                 join(blobsDir, `${safeFileSlug(cid)}.json`),
@@ -403,12 +419,15 @@ export class ProductStoreAsyncWriter {
         }
 
         if (writeCpMeta) {
-          const meta = this.providers.getAllCheckpoints().map((cp) => ({
-            ...cp,
-            beforeContent: '',
-            afterContent: '',
-            blobExternalized: true,
-          }));
+          const meta = this.providers.getAllCheckpoints().map((cp) => {
+            const { blobCorrupt: _ignoredCorrupt, ...clean } = cp as PersistedCheckpointRecord;
+            return {
+              ...clean,
+              beforeContent: '',
+              afterContent: '',
+              blobExternalized: true,
+            };
+          });
           tasks.push(writeAtomicAsync(join(dataDir, 'product-checkpoints.json'), JSON.stringify(meta)));
         }
 

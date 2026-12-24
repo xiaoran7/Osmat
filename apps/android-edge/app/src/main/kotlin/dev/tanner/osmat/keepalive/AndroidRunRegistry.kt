@@ -1,5 +1,6 @@
 package dev.tanner.osmat.keepalive
 
+import dev.tanner.osmat.privilege.ProcessTreeReaper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -129,8 +130,10 @@ class AndroidRunRegistry(
 
         fun setActiveProcess(proc: Process?) {
             entry.activeProcess = proc
-            if (proc != null && entry.cancelled.get()) {
-                runCatching { if (proc.isAlive) proc.destroyForcibly() }
+            if (proc != null && entry.cancelled.get() && proc.isAlive) {
+                ProcessTreeReaper.submitTermination {
+                    if (proc.isAlive) ProcessTreeReaper.terminateProcessTree(proc)
+                }
             }
         }
 
@@ -518,8 +521,13 @@ class AndroidRunRegistry(
             pending.deferred.complete(ApprovalDecision(approved = false, reason = reason))
         }
         runCatching { entry.abortConnectionHook?.invoke() }
-        runCatching { entry.activeProcess?.takeIf { it.isAlive }?.destroyForcibly() }
+        val activeProc = entry.activeProcess
         entry.job?.cancel(CancellationException(reason))
+        if (activeProc != null && activeProc.isAlive) {
+            ProcessTreeReaper.submitTermination {
+                if (activeProc.isAlive) ProcessTreeReaper.terminateProcessTree(activeProc)
+            }
+        }
     }
 
     private fun clearPendingApproval(entry: ActiveRunEntry, approvalId: String) {

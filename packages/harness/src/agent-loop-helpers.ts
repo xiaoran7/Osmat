@@ -1,15 +1,17 @@
-import type {
-  ExtendedHostToolHandlers,
-  HarnessDecision,
-  LiveAgentLoopOptions,
-  PermissionPolicy,
-  SessionTreeEntry,
-  TodoChecklistItem,
-  ToolApprovalRequest,
-  WireConversationMessage,
-  WireProtocol,
-  WireToolCall,
-  WireToolSchema,
+import {
+  resolveBranchTodos,
+  type ExtendedHostToolHandlers,
+  type HarnessDecision,
+  type LiveAgentLoopOptions,
+  type LiveAgentLoopResult,
+  type PermissionPolicy,
+  type SessionTreeEntry,
+  type TodoChecklistItem,
+  type ToolApprovalRequest,
+  type WireConversationMessage,
+  type WireProtocol,
+  type WireToolCall,
+  type WireToolSchema,
 } from '@osmat/protocol';
 import { ESTIMATED_TOKENS_PER_IMAGE, estimateEntryTokens, projectSessionBranch } from './pi-sovereign.js';
 
@@ -24,8 +26,8 @@ import { ESTIMATED_TOKENS_PER_IMAGE, estimateEntryTokens, projectSessionBranch }
 
 const FOLD_CHAR_THRESHOLD = 240;
 
-const CATASTROPHIC_SHELL_RE =
-  /(?:\b(?:format-volume|diskpart|mkfs(?:\.[a-z0-9]+)?|shutdown\s+\/[sr]|bcdedit|cipher\s+\/w)\b|\brm\s+(?:-[a-z]*[rf][a-z]*\s+-[a-z]*[rf][a-z]*|-[a-z]*(?:rf|fr)[a-z]*|--recursive\s+--force|--force\s+--recursive)\s+(?:\/(?:\s|$|\*)|\*|[a-z]:\\?(?:\s|$))|\bdel\s+(?:\/[fsq]\s+){2,}[a-z]:\\|\bremove-item\b[^\n]*(?:-recurse[^\n]*[a-z]:\\|[a-z]:\\[^\n]*-recurse))/i;
+export const CATASTROPHIC_SHELL_RE =
+  /(?:\b(?:format-volume|diskpart|mkfs(?:\.[a-z0-9]+)?|shutdown\s+(?:\/[sr]|-[hr])|reboot|poweroff|reg\s+delete\s+hklm|bcdedit|cipher\s+\/w)\b|\bformat\s+[a-z]:|\brm\s+(?:-[a-z]*[rf][a-z]*\s+-[a-z]*[rf][a-z]*|-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*|--recursive\s+--force|--force\s+--recursive)\s+(?:\/(?:\s|$|\*)|\*|[a-z]:\\?(?:\s|$))|\bdel\s+(?:\/[fsq]\s+){2,}[a-z]:\\|\bremove-item\b[^\n]*(?:-recurse[^\n]*[a-z]:\\|[a-z]:\\[^\n]*-recurse))/i;
 
 const HIGH_RISK_SHELL_RE =
   /(?:\b(?:rm\s+-[a-z]*r|remove-item\b[^\n]*-recurse|del\s+\/s|rmdir\s+\/s|git\s+push\b|git\s+reset\s+--hard\b|git\s+clean\s+-[a-z]*f|reg\s+(?:add|delete)|sc(?:\.exe)?\s+(?:stop|delete|config)|stop-process\b|taskkill\b|netsh\b|icacls\b|takeown\b|schtasks\b|curl\b[^\n]*(?:-X\s*(?:POST|PUT|DELETE|PATCH)|--data|-d\s)|invoke-webrequest\b[^\n]*-method\s+(?:post|put|delete|patch))\b)/i;
@@ -395,6 +397,9 @@ export function validateToolCallArguments(call: WireToolCall, schema?: WireToolS
     if (spec.type === 'number' && (typeof val !== 'number' || !Number.isFinite(val))) {
       return `Argument "${key}" for tool "${call.name}" must be a finite number.`;
     }
+    if (spec.type === 'integer' && (typeof val !== 'number' || !Number.isInteger(val))) {
+      return `Argument "${key}" for tool "${call.name}" must be an integer.`;
+    }
     if (spec.type === 'boolean' && typeof val !== 'boolean') {
       return `Argument "${key}" for tool "${call.name}" must be a boolean.`;
     }
@@ -458,7 +463,14 @@ export function evaluateToolApprovalRequirement(params: {
   sessionAllowedTools: Set<string>;
 }): Omit<ToolApprovalRequest, 'toolCallId' | 'toolName' | 'input'> | null {
   const { call, policy, sessionAllowedTools } = params;
-  const cmd = call.name === 'exec_shell' || call.name === 'termux_exec' ? String(call.input.command ?? '') : '';
+  const isBgStart =
+    call.name === 'bg_process' &&
+    typeof call.input.action === 'string' &&
+    call.input.action.trim() === 'start';
+  const cmd =
+    call.name === 'exec_shell' || call.name === 'termux_exec' || isBgStart
+      ? String(call.input.command ?? '')
+      : '';
 
   if (cmd && CATASTROPHIC_SHELL_RE.test(cmd)) {
     return {
@@ -586,6 +598,55 @@ export function isCountedUserTurnEntry(entry: SessionTreeEntry): boolean {
   );
 }
 
+function scopeEntriesForCut(entries: SessionTreeEntry[], activeLeafId?: string | null): SessionTreeEntry[] {
+  if (entries.length === 0) return [];
+  if (activeLeafId === undefined) return entries;
+  const leafId = resolveEffectiveLeafId(entries, activeLeafId);
+  return leafId === null ? [] : projectSessionBranch(entries, leafId).activeEntries;
+}
+
+function isCuttableAssistantEntry(entry: SessionTreeEntry): boolean {
+  return entry.kind === 'assistant' && entry.toolStatus !== 'failed' && Boolean(entry.content || entry.toolCalls?.length);
+}
+
+function estimateCutEntryTokens(entry: SessionTreeEntry): number {
+  return typeof entry.tokenEstimate === 'number' && entry.tokenEstimate > 0
+    ? entry.tokenEstimate
+    : estimateEntryTokens(entry);
+}
+
+/**
+ * Find the latest complete assistant-batch boundary that keeps at least
+ * `keepExchanges` assistant batches (or `keepRecentTokens`) while leaving at
+ * least one older cuttable assistant batch before the cut.
+ */
+export function findAssistantCutEntryId(
+  entries: SessionTreeEntry[],
+  keepExchanges = 4,
+  keepRecentTokens?: number,
+  activeLeafId?: string | null,
+): string | null {
+  const scopedEntries = scopeEntriesForCut(entries, activeLeafId);
+  if (scopedEntries.length === 0) return null;
+  let keptAssistants = 0;
+  let assistantCut: string | undefined;
+  let accumTokens = 0;
+  const enough = (count: number) =>
+    keepRecentTokens && keepRecentTokens > 0 ? accumTokens >= keepRecentTokens : count >= keepExchanges;
+
+  for (let i = scopedEntries.length - 1; i >= 0; i -= 1) {
+    const e = scopedEntries[i]!;
+    if (isManualCompactMetaEntry(e)) continue;
+    accumTokens += estimateCutEntryTokens(e);
+    if (isCuttableAssistantEntry(e)) {
+      if (assistantCut) return assistantCut;
+      keptAssistants += 1;
+      if (enough(keptAssistants)) assistantCut = e.id;
+    }
+  }
+  return null;
+}
+
 /**
  * Prefer complete user exchanges. Within a long autonomous run, cut before a
  * retained assistant batch so its signatures and tool results stay together.
@@ -596,14 +657,7 @@ export function findFirstKeptEntryId(
   keepRecentTokens?: number,
   activeLeafId?: string | null,
 ): string | null {
-  if (entries.length === 0) return null;
-  const scopedEntries =
-    activeLeafId !== undefined
-      ? (() => {
-          const leafId = resolveEffectiveLeafId(entries, activeLeafId);
-          return leafId === null ? [] : projectSessionBranch(entries, leafId).activeEntries;
-        })()
-      : entries;
+  const scopedEntries = scopeEntriesForCut(entries, activeLeafId);
   if (scopedEntries.length === 0) return null;
   let keptUsers = 0;
   let keptAssistants = 0;
@@ -617,8 +671,8 @@ export function findFirstKeptEntryId(
   for (let i = scopedEntries.length - 1; i >= 0; i -= 1) {
     const e = scopedEntries[i]!;
     if (isManualCompactMetaEntry(e)) continue;
-    accumTokens += typeof e.tokenEstimate === 'number' && e.tokenEstimate > 0 ? e.tokenEstimate : estimateEntryTokens(e);
-    if (e.kind === 'assistant' && e.toolStatus !== 'failed' && (e.content || e.toolCalls?.length)) {
+    accumTokens += estimateCutEntryTokens(e);
+    if (isCuttableAssistantEntry(e)) {
       if (assistantCut) hasOlderAssistant = true;
       keptAssistants++;
       if (!assistantCut && enough(keptAssistants)) assistantCut = e.id;
@@ -654,5 +708,31 @@ export function mergeLoopHostHandlers(options: LiveAgentLoopOptions): ExtendedHo
     onMemoryMutated: n.onMemoryMutated ?? options.onMemoryMutated,
     onSkillMutated: n.onSkillMutated ?? options.onSkillMutated,
     drainSteerMessages: n.drainSteerMessages ?? options.drainSteerMessages,
+  };
+}
+
+export const ABORTED_LOOP_MESSAGE = '已停止当前生成';
+
+export function buildEarlyAbortedLoopResult(
+  options: LiveAgentLoopOptions,
+  message = ABORTED_LOOP_MESSAGE,
+): LiveAgentLoopResult {
+  return {
+    ok: false,
+    usedLiveWire: false,
+    protocolUsed: options.model.preferredWireApi,
+    turnsExecuted: 0,
+    resolvedModel: options.model.id,
+    resolvedProvider: options.model.provider,
+    ttftMs: 0,
+    totalUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    entries: [...(options.priorEntries ?? [])],
+    compactionsTriggered: 0,
+    guardsTriggered: [],
+    workspaceFilesModified: [],
+    todos: resolveBranchTodos(options.priorEntries ?? [], options.activeLeafId, options.initialTodos),
+    checkpoints: [],
+    ...(options.memoryStore ? { memoryState: options.memoryStore.getState() } : {}),
+    errorMessage: message,
   };
 }

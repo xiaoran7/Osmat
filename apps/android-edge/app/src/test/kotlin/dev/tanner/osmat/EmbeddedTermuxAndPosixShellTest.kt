@@ -430,12 +430,20 @@ class EmbeddedTermuxAndPosixShellTest {
 
             val diagRes = shell.execute("dumpsys battery", engine = "shizuku-shell")
             assertTrue("Expected diagnostic dumpsys battery allowed while disarmed", diagRes.ok)
+            val diagTimeoutRes = shell.execute("dumpsys -T 5000 activity activities", engine = "shizuku-shell")
+            assertTrue("Expected diagnostic dumpsys -T 5000 activity allowed while disarmed", diagTimeoutRes.ok)
 
-            // 4. Sensitive dumpsys targets are rejected while disarmed, locked, and armed
+            // 4. Sensitive dumpsys targets (including -T/-t/--timeout/unknown flag forms) are rejected
             val sensitiveDumpsys = listOf(
                 "dumpsys",
                 "dumpsys notification --noredact",
                 "dumpsys -t 5 notification --noredact",
+                "dumpsys -T 5000 notification",
+                "dumpsys -T 5000 clipboard",
+                "dumpsys -T5000 notification",
+                "dumpsys --timeout 5 notification",
+                "dumpsys --unknown 5000 notification",
+                "dumpsys 5000 notification",
                 "dumpsys clipboard",
                 "dumpsys autofill",
                 "dumpsys account",

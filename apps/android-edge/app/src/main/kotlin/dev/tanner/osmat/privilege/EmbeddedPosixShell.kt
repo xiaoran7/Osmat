@@ -395,17 +395,6 @@ class EmbeddedPosixShell(
             "package",
             "diskstats",
         )
-        private val SENSITIVE_DUMPSYS_SERVICES: Set<String> = setOf(
-            "notification",
-            "clipboard",
-            "autofill",
-            "account",
-            "credential",
-            "trust",
-            "sms",
-            "telecom",
-            "iphonesubinfo",
-        )
         private val DUMPSYS_MUTATING_ARGS: Set<String> = setOf(
             "set",
             "reset",
@@ -491,8 +480,8 @@ class EmbeddedPosixShell(
                 }
             }
             if (bin == "dumpsys") {
-                val service = extractDumpsysService(tokens)
-                require(service != null && service !in SENSITIVE_DUMPSYS_SERVICES) {
+                val service = ShizukuShellUserService.extractDumpsysService(tokens)
+                require(service != null && service !in ShizukuShellUserService.SENSITIVE_DUMPSYS_SERVICES) {
                     "Disallowed `dumpsys ${service ?: "<all>"}` in shizuku-shell."
                 }
             }
@@ -509,21 +498,8 @@ class EmbeddedPosixShell(
             else -> false
         }
 
-        private fun extractDumpsysService(tokens: List<String>): String? {
-            var i = 1
-            while (i < tokens.size) {
-                val tok = tokens[i]
-                when {
-                    tok == "-t" || tok == "--priority" || tok == "--skip" -> i += 2
-                    tok.startsWith("-") -> i += 1
-                    else -> return tok.lowercase(Locale.US)
-                }
-            }
-            return null
-        }
-
         private fun isReadOnlyDumpsysTokens(tokens: List<String>): Boolean {
-            val service = extractDumpsysService(tokens) ?: return false
+            val service = ShizukuShellUserService.extractDumpsysService(tokens) ?: return false
             if (service !in READONLY_DUMPSYS_SERVICES) return false
             for (i in 1 until tokens.size) {
                 val arg = tokens[i].lowercase(Locale.US).trimStart('-')
