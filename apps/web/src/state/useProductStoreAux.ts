@@ -352,16 +352,20 @@ export function useProductStoreAux(params: {
 
   const browseWorkspaceDir = useCallback((path?: string) => browseProductDirectory(path), []);
   const listWorkspaceTree = useCallback(
-    (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void }) =>
+    (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void; signal?: AbortSignal }) =>
       fetchProductWorkspaceFiles(
-        opts?.workspacePath !== undefined ? opts.workspacePath : (selectedWorkspacePath || undefined),
+        opts?.workspacePath !== undefined ? opts.workspacePath : selectedWorkspacePath,
         subPath,
         opts?.recursive,
         opts?.onTruncated,
+        opts?.signal,
       ),
     [selectedWorkspacePath],
   );
-  const readWorkspaceFile = useCallback((relPath: string) => readProductWorkspaceFile(selectedWorkspacePath || undefined, relPath), [selectedWorkspacePath]);
+  const readWorkspaceFile = useCallback(
+    (relPath: string, signal?: AbortSignal) => readProductWorkspaceFile(selectedWorkspacePath, relPath, signal),
+    [selectedWorkspacePath],
+  );
 
   const mutateMemory = useCallback(
     async (input: {
