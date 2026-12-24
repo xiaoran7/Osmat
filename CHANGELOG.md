@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 完善 `OsmatErrorBoundary` 双语（中/英）异常恢复界面与一键诊断复制（`apps/web/src/components/OsmatErrorBoundary.tsx`）：在 `try/catch` 内安全解析 `localStorage`、`document.documentElement.lang` 与 `navigator.language` 语种并保留原有 220ms 自动恢复、手动"立即恢复/Recover"与"刷新页面/Reload"行为；在 `componentDidCatch` 捕获并脱敏保存 `error.message`、`error.stack` 与 `info.componentStack`（过滤查询参数密钥、Bearer/JWT/API Key/回环令牌）；新增可折叠"技术详情/Technical Details"面板与"复制诊断报告/Copy Diagnostic Report"按钮（采用 Lucide 图标），当 `navigator.clipboard` 不可用或被拒绝时自动展开可选中只读文本框兜底，并补充单元测试（`apps/web/test/osmat-error-boundary.test.ts`）。
 - 修复 `ProductStore.branchSession` 在省略或空白 `entryId` 时忽略 `source.activeLeafId`、复制全部兄弟分支条目并将 `branchedFromEntryId`/`activeLeafId` 错设为数组末项的问题（显式 `activeLeafId: null` 分支返回空记录且保持 `activeLeafId: null`，失效叶节点平滑回退为空分支）；同时收紧 `branchSession` 的 `resolveBranchTodos` 回退守卫（仅在 `source.activeLeafId !== null` 且分叉目标等价于当前有效叶节点时才透传 `source.todos`，避免空根分支、历史节点或失效叶节点分叉泄漏主干待办），并为 `ProductStore.getSessionPage` 与 `GET /v1/sessions/:id?branch=active&limit=...` 补齐 `activeBranchOnly` 过滤（含冷 SQLite 会话按父指针解析活跃分支与准确 `totalEntries`），消除分页响应中的兄弟分支泄漏。
 - 加固 `NodeWorkspaceOperations`（`apps/server/src/workspace-ops.ts`）：抽离共享 `isBinaryBuffer`（检查前 8192 字节 NUL 字节）统一覆盖 `readFile({ forCheckpoint: true })`、常规 `readFile`、`editFile` 与 `deleteFile`，二进制检查点改为返回 `truncated: true` 哨兵以保留 `read-before-write-lock` 存在性语义并避免 U+FFFD 损坏；`editFile` 补齐 `stat` 常规文件与 16 MiB 上限校验；修复 `startAnchor`..`endAnchor` 传入空 `newText` 时多插入空行的问题；`execShell` 在 `finish` 所有退出/超时/中止/异常路径无条件失效 `filePathsCache`，确保紧随其后的 `listFilePaths()` 立即反映文件变更。
 
