@@ -38,6 +38,7 @@ export function ContextWorkspaceFilesPanel({
   const [loading, setLoading] = useState<boolean>(false);
   const [preview, setPreview] = useState<{ path: string; content: string; truncated: boolean } | null>(null);
   const [previewLoadingPath, setPreviewLoadingPath] = useState<string | null>(null);
+  const [retryCount, setRetryCount] = useState<number>(0);
   const { listWorkspaceTree, selectedWorkspacePath } = store;
   const runnerId = remote?.runnerId;
   const hubSessionId = remote?.hubSessionId;
@@ -96,7 +97,7 @@ export function ContextWorkspaceFilesPanel({
       previewRequest.current?.abort();
       previewRequest.current = null;
     };
-  }, [isRemote, hasLocalWorkspace, runnerId, hubSessionId, listWorkspaceTree, selectedWorkspacePath, subPath, refresh]);
+  }, [isRemote, hasLocalWorkspace, runnerId, hubSessionId, listWorkspaceTree, selectedWorkspacePath, subPath, refresh, retryCount]);
 
   const openFile = async (path: string) => {
     previewRequest.current?.abort();
@@ -205,7 +206,20 @@ export function ContextWorkspaceFilesPanel({
       {loading ? (
         <div className="ctx-muted-meta" style={{ padding: '12px 4px' }}>正在读取目录…</div>
       ) : error ? (
-        <div className="ctx-empty-box" role="alert"><strong>{error}</strong></div>
+        <div className="ctx-empty-box" role="alert">
+          <strong>无法读取目录</strong>
+          <p>{error}</p>
+          <div className="ctx-review-error-actions">
+            <button
+              type="button"
+              className="remote-card-mini-copy"
+              disabled={loading}
+              onClick={() => setRetryCount((count) => count + 1)}
+            >
+              <span>重试</span>
+            </button>
+          </div>
+        </div>
       ) : !isRemote && !hasLocalWorkspace ? (
         <div className="ctx-empty-box">
           <strong>未选择工作区</strong>
