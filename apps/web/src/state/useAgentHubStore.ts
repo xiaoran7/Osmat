@@ -284,7 +284,10 @@ export function useAgentHubStore(params: {
       if (snap.archives !== undefined) {
         void syncRemoteArchives(snap.archives, snap.runners,
           (archiveScope, changes) => requestRemoteV3Json('/archives', { scope: archiveScope, changes }, undefined, undefined, AbortSignal.timeout(12_000)),
-          () => onToastRef.current('归档已保存在本机，稍后重试同步'));
+          (kind) => onToastRef.current(kind === 'unsupported'
+            ? '当前网关不支持跨设备归档同步，归档仅保存在本机'
+            : '归档已保存在本机，稍后重试同步'),
+          scope.endpoint);
       }
       if (!snap.gateway) syncPendingChoices(snap.sessions, scope);
       const prevRunners = runnersRef.current;

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复旧版网关 `POST /v3/remote/archives` 返回 HTTP `404`/`405`/`501` 时 `archivedSessionsStore` 无限后台重试与错误提示的问题：新增 `isUnsupportedArchiveGatewayError`（显式排除 `session_not_found`/`device_not_found`/`runner_not_found` 等业务 `404`）、按网关源与账号作用域追踪 `ArchiveSyncCapability` 并通过 `useSyncExternalStore` 响应式暴露 `localOnly`；首次确认网关不支持后清空该作用域待发送队列、保留本机归档并停止后续轮询重试，`useAgentHubStore` 改为一次性提示当前网关仅本机归档，切换账号/网关或断连重连后自动重置探测。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
