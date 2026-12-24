@@ -174,18 +174,19 @@ describe('@osmat/server atomic legacy runner JSON validation and exact OSMAT_RUN
     writeFileSync(join(envRunnerDir, 'identity.json'), JSON.stringify({ device_id: 'dev-from-env-dir' }), 'utf8');
 
     vi.stubEnv('OSMAT_RUNNER_DIR', envRunnerDir);
-    const server = createOsmatServer({
-      dataDir,
-      workspaceDir: wsDir,
-      agentHubHomeDir: legacyDir,
-      autoStartRunner: false,
-      skipAdbProbe: true,
-      fetchImpl: (async () => {
-        throw new Error('port closed');
-      }) as typeof fetch,
-    });
-    const { url } = await server.start(0, '127.0.0.1');
+    let server: ReturnType<typeof createOsmatServer> | null = null;
     try {
+      server = createOsmatServer({
+        dataDir,
+        workspaceDir: wsDir,
+        agentHubHomeDir: legacyDir,
+        autoStartRunner: false,
+        skipAdbProbe: true,
+        fetchImpl: (async () => {
+          throw new Error('port closed');
+        }) as typeof fetch,
+      });
+      const { url } = await server.start(0, '127.0.0.1');
       const res = await fetch(`${url}/v1/desktop/osmat-runner/status`);
       expect(res.ok).toBe(true);
       const body = (await res.json()) as {
@@ -199,7 +200,8 @@ describe('@osmat/server atomic legacy runner JSON validation and exact OSMAT_RUN
       expect(existsSync(join(dataDir, 'runner', 'identity.json'))).toBe(false);
       expect(existsSync(join(root, 'runner'))).toBe(false);
     } finally {
-      await server.close();
+      await server?.shutdown();
+      vi.unstubAllEnvs();
     }
   });
 });
