@@ -86,16 +86,17 @@ function isWsCode(cc: number): boolean {
 }
 
 /**
- * Strips `//` and `/* ... *\/` comments and trailing commas while preserving
- * string literals (such as `http://127.0.0.1:4390`), in a single zero-copy span pass.
+ * Strips a leading UTF-8 BOM (`\uFEFF`), `//` and `/* ... *\/` comments, and trailing commas
+ * while preserving string literals (such as `http://127.0.0.1:4390`), in a single zero-copy span pass.
  */
 export function stripJsoncToCleanJson(rawJsonc: string): string {
+  const start = rawJsonc.charCodeAt(0) === 0xfeff ? 1 : 0;
   const len = rawJsonc.length;
   const chunks: string[] = [];
-  let spanStart = 0;
+  let spanStart = start;
   let inString = false;
   let escaped = false;
-  let i = 0;
+  let i = start;
 
   while (i < len) {
     const cc = rawJsonc.charCodeAt(i);
@@ -165,7 +166,7 @@ export function stripJsoncToCleanJson(rawJsonc: string): string {
     i += 1;
   }
 
-  if (chunks.length === 0 && spanStart === 0) return rawJsonc;
+  if (chunks.length === 0 && spanStart === start) return start === 0 ? rawJsonc : rawJsonc.slice(start);
   if (spanStart < len) chunks.push(rawJsonc.slice(spanStart));
   return chunks.join('');
 }

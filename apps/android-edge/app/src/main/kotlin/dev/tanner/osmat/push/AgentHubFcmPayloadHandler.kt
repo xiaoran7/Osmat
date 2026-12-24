@@ -351,6 +351,7 @@ internal object AgentHubFcmPayloadHandler {
         sentAtMs: Long = 0L,
         onRemotePushFinished: (String, String, Long) -> Unit = OsmatWorkOverlayManager::onRemotePushFinished,
         deliverNotification: (Context, Int, String, String, String?, String, Boolean) -> Boolean = ::postNotification,
+        onRemoteQuestionCancelled: (String, String?, String) -> Unit = OsmatWorkOverlayManager::onRemoteQuestionCancelled,
     ): Boolean {
         val type = data["type"]?.trim()?.lowercase()
         val completion = type == "reply" || type == "desktop_idle" || type == "error"
@@ -366,8 +367,9 @@ internal object AgentHubFcmPayloadHandler {
             is ParsedAction.Cancel -> {
                 recordCancelTombstone(action.kind, action.targetId)
                 untrackActiveInterventionNotification(action.notifId)
-                if (action.kind == "approval") {
-                    OsmatWorkOverlayManager.onRemoteApprovalCancelled(action.targetId, action.sessionKey)
+                when (action.kind) {
+                    "approval" -> OsmatWorkOverlayManager.onRemoteApprovalCancelled(action.targetId, action.sessionKey)
+                    "question" -> onRemoteQuestionCancelled(action.targetId, action.sessionKey, turnId)
                 }
                 runCatching {
                     val nm = OsmatNotificationHelper.ensureAlertChannel(context)

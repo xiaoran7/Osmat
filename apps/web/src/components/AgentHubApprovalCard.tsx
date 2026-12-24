@@ -3,6 +3,7 @@ import type { RemotePendingApproval, RemoteSessionInfo } from '../lib/agenthubRe
 import { interventionKey } from '../state/agentHubFsm';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { IconCheck, IconClose, IconShieldKey } from './Icons';
+import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 
 type Choice = 'allow' | 'decline' | 'cancel';
 type FeedbackStatus = 'submitting' | 'pending' | 'confirmed' | 'already_resolved' | 'failed';
@@ -91,8 +92,8 @@ export function AgentHubApprovalCard({ approval, session, agentHub, isEn, busy: 
       <div className="approval-details">
         {approval.description ? <p className="ah-approval-desc">{approval.description}</p> : null}
         {approval.path && approval.path !== approval.commandPreview ? <code>{approval.path}</code> : null}
-        {preview ? <pre className="ah-code-pre mono">{preview}</pre> : null}
-        {approval.diff ? <details><summary>{isEn ? 'View changes' : '查看修改内容'}</summary><pre className="ah-output-pre mono">{approval.diff}</pre></details> : null}
+        {preview ? <ScrollableCodeRegion className="ah-code-pre mono" aria-label={isEn ? 'Command preview' : '命令预览'}>{preview}</ScrollableCodeRegion> : null}
+        {approval.diff ? <details><summary>{isEn ? 'View changes' : '查看修改内容'}</summary><ScrollableCodeRegion className="ah-output-pre mono" aria-label={isEn ? 'Change diff preview' : '修改差异预览'}>{approval.diff}</ScrollableCodeRegion></details> : null}
       </div>
       {offline || status === 'pending' ? (
         <div className="ah-approval-actions">

@@ -1,9 +1,9 @@
 /**
- * Osmat — Behavioral WCAG 2.2 SC 1.4.13 tests for `HoverTooltip`, `ContextUsageButton`,
- * and `ComposerEffortOptions` (`.ah-effort-infinity`).
+ * Osmat — Behavioral WCAG 2.2 SC 1.4.13 tests for `HoverTooltip`, `HelpTip`,
+ * `ContextUsageButton`, and `ComposerEffortOptions` (`.ah-effort-infinity`).
  * Verifies Dismissible (capture-phase Escape + IME guard + parent overlay preservation),
  * Hoverable (pointer transfer across close grace window), Persistent (no auto-hide),
- * and touch-pointer guards.
+ * touch-pointer guards, click toggle, outside pointerdown, and Android back dismissal.
  * Author: Tanner
  */
 import type { ReactElement, ReactNode } from 'react';
@@ -120,13 +120,17 @@ vi.mock('react', async () => {
         harness.pendingEffects.push(idx);
       }
     },
+    useId: () => {
+      const idx = harness.hookIndex++;
+      return `test-id-${idx}`;
+    },
   };
 });
 
 import { ContextUsageButton } from '../src/components/ComposerContextRing';
 import { ComposerEffortOptions } from '../src/components/ComposerEffortOptions';
 import { HoverTooltip, useHoverTooltip } from '../src/components/HoverTooltip';
-import { consumeTopOverlayBack, registerOverlayBackHandler } from '../src/components/Primitives';
+import { HelpTip, consumeTopOverlayBack, registerOverlayBackHandler } from '../src/components/Primitives';
 
 interface WindowListener {
   type: string;
@@ -538,5 +542,200 @@ describe('WCAG 2.2 SC 1.4.13 composer hover tooltip primitive', () => {
     expect(el?.props.role).toBe('tooltip');
     expect(el?.props.className).toBe('demo');
     expect(el?.props.children).toBe('Tip');
+  });
+
+  it('useHoverTooltip.toggle clears Escape reopen suppression and respects disabled', () => {
+    let tip = renderWithHooks(() => useHoverTooltip());
+    tip.triggerProps.onPointerEnter(mouseEvent);
+    tip = renderWithHooks(() => useHoverTooltip());
+    expect(tip.open).toBe(true);
+
+    // Escape dismisses and suppresses hover reopen
+    dispatchKeyDown({ key: 'Escape' });
+    tip = renderWithHooks(() => useHoverTooltip());
+    expect(tip.open).toBe(false);
+    tip.triggerProps.onPointerEnter(mouseEvent);
+    tip = renderWithHooks(() => useHoverTooltip());
+    expect(tip.open).toBe(false);
+
+    // Explicit toggle clears suppression and reopens immediately, then closes on second toggle
+    tip.toggle();
+    tip = renderWithHooks(() => useHoverTooltip());
+    expect(tip.open).toBe(true);
+    tip.toggle();
+    tip = renderWithHooks(() => useHoverTooltip());
+    expect(tip.open).toBe(false);
+
+    // Disabled tooltip ignores toggle
+    let disabledTip = renderWithHooks(() => useHoverTooltip({ disabled: true }));
+    disabledTip.toggle();
+    disabledTip = renderWithHooks(() => useHoverTooltip({ disabled: true }));
+    expect(disabledTip.open).toBe(false);
+  });
+
+  it('HelpTip satisfies WCAG 2.2 SC 1.4.13 (hoverable, persistent, capture-phase Escape, IME guard, reopen suppression)', () => {
+    const parentClose = vi.fn();
+    const unregisterParent = registerOverlayBackHandler(parentClose);
+    const parentEscape = vi.fn((event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing && event.keyCode !== 229) {
+        consumeTopOverlayBack();
+      }
+    });
+    window.addEventListener('keydown', parentEscape);
+
+    const renderHelpTip = () =>
+      renderWithHooks(() => HelpTip({ label: 'Shizuku 说明', content: '帮助详情' }));
+
+    try {
+      let tree = renderHelpTip();
+      const trigger = () => findElement(tree, (el) => el.type === 'button' && el.props.className === 'helptip-trigger')!;
+      const popover = () => findElement(tree, (el) => el.props.className === 'helptip-popover');
+
+      expect(trigger().props['aria-label']).toBe('Shizuku 说明');
+      expect(trigger().props['aria-expanded']).toBe(false);
+      expect(trigger().props['aria-describedby']).toBeUndefined();
+      expect(popover()).toBeNull();
+
+      // Mouse hover opens after 150ms delay and links via aria-describedby + role="tooltip"
+      (trigger().props.onPointerEnter as (e: unknown) => void)(mouseEvent);
+      vi.advanceTimersByTime(149);
+      tree = renderHelpTip();
+      expect(popover()).toBeNull();
+      vi.advanceTimersByTime(1);
+      tree = renderHelpTip();
+      const pop = popover()!;
+      expect(pop).not.toBeNull();
+      expect(pop.props.role).toBe('tooltip');
+      expect(trigger().props['aria-expanded']).toBe(true);
+      expect(trigger().props['aria-describedby']).toBe(pop.props.id);
+
+      // Moving pointer from trigger onto .helptip-popover within 220ms keeps it persistent
+      (trigger().props.onPointerLeave as (e: unknown) => void)(mouseEvent);
+      vi.advanceTimersByTime(180);
+      (pop.props.onPointerEnter as (e: unknown) => void)(mouseEvent);
+      vi.advanceTimersByTime(5_000);
+      tree = renderHelpTip();
+      expect(popover()).not.toBeNull();
+
+      // Leaving popover closes after 220ms
+      (popover()!.props.onPointerLeave as (e: unknown) => void)(mouseEvent);
+      vi.advanceTimersByTime(220);
+      tree = renderHelpTip();
+      expect(popover()).toBeNull();
+
+      // Keyboard :focus-visible opens immediately; mouse focus is ignored
+      (trigger().props.onFocus as (e: unknown) => void)(focusMouseEvent);
+      tree = renderHelpTip();
+      expect(popover()).toBeNull();
+      (trigger().props.onFocus as (e: unknown) => void)(focusVisibleEvent);
+      tree = renderHelpTip();
+      expect(popover()).not.toBeNull();
+
+      // IME composing Escape does not dismiss HelpTip
+      dispatchKeyDown({ key: 'Escape', isComposing: true });
+      dispatchKeyDown({ key: 'Escape', keyCode: 229 });
+      tree = renderHelpTip();
+      expect(popover()).not.toBeNull();
+
+      // Capture-phase Escape closes HelpTip, stops propagation, preserves parent overlay, and suppresses reopen
+      parentEscape.mockClear();
+      const esc = dispatchKeyDown({ key: 'Escape' });
+      expect(esc.defaultPrevented).toBe(true);
+      expect(esc.propagationStopped).toBe(true);
+      tree = renderHelpTip();
+      expect(popover()).toBeNull();
+      expect(parentClose).not.toHaveBeenCalled();
+      expect(parentEscape).not.toHaveBeenCalled();
+
+      // Hover while still focused stays suppressed until focus + hover leave
+      (trigger().props.onPointerEnter as (e: unknown) => void)(mouseEvent);
+      vi.advanceTimersByTime(200);
+      tree = renderHelpTip();
+      expect(popover()).toBeNull();
+
+      // Explicit click toggle reopens even while suppressed
+      const stopPropagation = vi.fn();
+      (trigger().props.onClick as (e: { stopPropagation: () => void }) => void)({ stopPropagation });
+      expect(stopPropagation).toHaveBeenCalledTimes(1);
+      tree = renderHelpTip();
+      expect(popover()).not.toBeNull();
+
+      // Second Escape after HelpTip closes propagates to parent overlay
+      dispatchKeyDown({ key: 'Escape' });
+      tree = renderHelpTip();
+      expect(popover()).toBeNull();
+      dispatchKeyDown({ key: 'Escape' });
+      expect(parentClose).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener('keydown', parentEscape);
+      unregisterParent();
+    }
+  });
+
+  it('HelpTip supports touch click toggle, outside pointerdown dismissal, and Android back dismissal', () => {
+    class FakeNode {}
+    const insideNode = new FakeNode();
+    const outsideNode = new FakeNode();
+    const docListeners: Array<{ type: string; fn: (e: PointerEvent) => void }> = [];
+    vi.stubGlobal('Node', FakeNode);
+    vi.stubGlobal('document', {
+      addEventListener: (type: string, fn: (e: PointerEvent) => void) => docListeners.push({ type, fn }),
+      removeEventListener: (type: string, fn: (e: PointerEvent) => void) => {
+        const idx = docListeners.findIndex((item) => item.type === type && item.fn === fn);
+        if (idx !== -1) docListeners.splice(idx, 1);
+      },
+    });
+    const dispatchPointerDown = (target: FakeNode) => {
+      for (const listener of [...docListeners]) {
+        if (listener.type === 'pointerdown') listener.fn({ target } as unknown as PointerEvent);
+      }
+    };
+    const wrapNode = { contains: (node: unknown) => node === insideNode };
+    const renderHelpTip = () =>
+      renderWithHooks(() => {
+        const tree = HelpTip({ label: '说明', content: '移动端说明' });
+        const wrapRef = tree.props.ref as { current: unknown } | undefined;
+        if (wrapRef) wrapRef.current = wrapNode;
+        return tree;
+      });
+
+    let tree = renderHelpTip();
+    const trigger = () => findElement(tree, (el) => el.type === 'button' && el.props.className === 'helptip-trigger')!;
+    const popover = () => findElement(tree, (el) => el.props.className === 'helptip-popover');
+
+    // Touch pointerEnter is ignored; tap (onClick) opens
+    (trigger().props.onPointerEnter as (e: unknown) => void)(touchEvent);
+    vi.advanceTimersByTime(200);
+    tree = renderHelpTip();
+    expect(popover()).toBeNull();
+
+    (trigger().props.onClick as (e: { stopPropagation: () => void }) => void)({ stopPropagation: () => {} });
+    tree = renderHelpTip();
+    expect(popover()).not.toBeNull();
+
+    // Inside pointerdown keeps it open; outside pointerdown closes it
+    dispatchPointerDown(insideNode);
+    tree = renderHelpTip();
+    expect(popover()).not.toBeNull();
+
+    dispatchPointerDown(outsideNode);
+    tree = renderHelpTip();
+    expect(popover()).toBeNull();
+
+    // Reopen via tap and close via Android overlay back without closing parent
+    const parentBack = vi.fn();
+    const unregisterParent = registerOverlayBackHandler(parentBack);
+    try {
+      (trigger().props.onClick as (e: { stopPropagation: () => void }) => void)({ stopPropagation: () => {} });
+      tree = renderHelpTip();
+      expect(popover()).not.toBeNull();
+
+      expect(consumeTopOverlayBack()).toBe(true);
+      tree = renderHelpTip();
+      expect(popover()).toBeNull();
+      expect(parentBack).not.toHaveBeenCalled();
+    } finally {
+      unregisterParent();
+    }
   });
 });

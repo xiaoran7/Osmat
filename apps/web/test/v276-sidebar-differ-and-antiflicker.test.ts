@@ -7,7 +7,7 @@ import {
   extractSessionDiffsFromItems,
 } from '../src/lib/universalDiffParser';
 import { computeStatusLabelTransitionDelayMs } from '../src/components/LiveTurnProgress';
-import { enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
+import { buildAgentHubSidebarModel, enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
 import {
   buildConnectingSessionPlaceholder,
   mergeSlimRunnersWithoutFlash,
@@ -782,5 +782,17 @@ describe('Discovery metadata preservation, offline badge clearing, and hello TTL
     expect(tracker.finishAttempt('r3', fast2.token, true, t0 + 30)).toBe(true);
     expect(tracker.finishAttempt('r3', slow2.token, true, t0 + 10_000)).toBe(false);
     expect(tracker.isStale('r3', t0 + 30 + HELLO_TTL_MS)).toBe(true);
+  });
+
+  it('prioritizes live controlled bindings over newer idle duplicates and breaks ties deterministically', () => {
+    const runner: RemoteRunnerInfo = { id: 'ws-1', online: true, hostGeneration: 'g1', workspaces: ['/ws'], workspaceLabels: {}, remoteFsSupported: false, candidates: [] };
+    const idle: RemoteSessionInfo = { runnerId: 'ws-1', hubSessionId: 'hub-a', providerSessionId: 'p1', title: 'T', agent: 'codex', workspacePath: '/ws', online: true, controlConnected: false, executionState: 'idle', hostGeneration: 'g1', lastActivityAtMs: 2000 };
+    const live: RemoteSessionInfo = { ...idle, hubSessionId: 'hub-live', controlConnected: true, executionState: 'running', lastActivityAtMs: 1000 };
+    const tieB: RemoteSessionInfo = { ...idle, hubSessionId: 'hub-b' };
+    const pick = (sessions: RemoteSessionInfo[]) => buildAgentHubSidebarModel({ runners: [runner], sessions, selectedRunnerId: 'ws-1', selectedAgentId: 'all', searchQuery: '', pendingCountForSession: (_r, h) => (h === 'hub-live' ? 1 : 0) }).items[0]?.hubSessionId;
+    expect(pick([live, idle])).toBe('hub-live');
+    expect(pick([idle, live])).toBe('hub-live');
+    expect(pick([idle, tieB])).toBe('hub-a');
+    expect(pick([tieB, idle])).toBe('hub-a');
   });
 });

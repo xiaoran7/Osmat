@@ -501,7 +501,7 @@ export class ProductSqliteEngine {
     }
   }
 
-  private writeCheckpointSync(cp: FileCheckpointRecord, maxCheckpoints: number): void {
+  private writeCheckpointSync(cp: FileCheckpointRecord & { blobCorrupt?: boolean }, maxCheckpoints: number): void {
     const isTruncated = (cp as { truncated?: boolean }).truncated === true ? 1 : 0;
     this.stInsertCheckpoint.run(
       cp.checkpointId,
@@ -516,9 +516,11 @@ export class ProductSqliteEngine {
       cp.rolledBack ? 1 : 0,
       isTruncated,
     );
-    const bEnc = encodeBlob(cp.beforeContent ?? '');
-    const aEnc = encodeBlob(cp.afterContent ?? '');
-    this.stUpsertCheckpointBlob.run(cp.checkpointId, bEnc.data, bEnc.compressed, aEnc.data, aEnc.compressed);
+    if (!cp.blobCorrupt) {
+      const bEnc = encodeBlob(cp.beforeContent ?? '');
+      const aEnc = encodeBlob(cp.afterContent ?? '');
+      this.stUpsertCheckpointBlob.run(cp.checkpointId, bEnc.data, bEnc.compressed, aEnc.data, aEnc.compressed);
+    }
     this.stPruneCheckpoints.run(maxCheckpoints);
   }
 
@@ -727,10 +729,14 @@ export class ProductSqliteEngine {
     if (!row) return undefined;
     const base = rowToCheckpointMeta(row);
     const blob = this.stSelectCheckpointBlob.get(base.checkpointId);
-    if (blob) {
-      base.beforeContent = decodeBlob(blob.before_content, Number(blob.before_compressed ?? 0), this.dbPath);
-      base.afterContent = decodeBlob(blob.after_content, Number(blob.after_compressed ?? 0), this.dbPath);
+    if (!blob) {
+      if (Number(row.truncated) === 1) return base;
+      throw new Error(
+        `Missing checkpoint blob row for "${base.checkpointId}" in "${this.dbPath}"; workspace restore aborted.`,
+      );
     }
+    base.beforeContent = decodeBlob(blob.before_content, Number(blob.before_compressed ?? 0), this.dbPath);
+    base.afterContent = decodeBlob(blob.after_content, Number(blob.after_compressed ?? 0), this.dbPath);
     return base;
   }
 
