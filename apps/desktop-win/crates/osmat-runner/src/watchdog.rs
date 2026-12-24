@@ -138,6 +138,25 @@ pub fn try_disarm_watchdog_for_stop(
     true
 }
 
+/// Verifies under `runner_lock` that the watchdog is still allowed to reap the exact
+/// managed child PID that failed HTTP liveness probing.
+pub fn should_reap_unresponsive_managed_pid(
+    probed_pid: u32,
+    current_managed_pid: Option<u32>,
+    shutting_down: bool,
+    stop_requested: bool,
+    watchdog_armed: bool,
+    auto_start_enabled: bool,
+    epoch_changed: bool,
+) -> bool {
+    !shutting_down
+        && !stop_requested
+        && watchdog_armed
+        && auto_start_enabled
+        && !epoch_changed
+        && current_managed_pid == Some(probed_pid)
+}
+
 /// Arms the watchdog after a failed auto-start boot so transient errors
 /// (`RUNNER_START_TIMEOUT`, `RUNNER_PORT_CONFLICT`, `RUNNER_SPAWN_FAILED`, etc.)
 /// enter bounded backoff recovery instead of leaving the runner permanently stopped.
@@ -652,5 +671,78 @@ mod tests {
         );
         assert!(healthy_err.is_none());
         assert!(clear_healthy);
+    }
+
+    #[test]
+    fn watchdog_reap_guard_requires_matching_pid_epoch_and_active_supervision() {
+        assert!(should_reap_unresponsive_managed_pid(
+            100,
+            Some(100),
+            false,
+            false,
+            true,
+            true,
+            false
+        ));
+        // Concurrent Start/Restart replaced PID or bumped reset epoch -> must NOT reap new child
+        assert!(!should_reap_unresponsive_managed_pid(
+            100,
+            Some(200),
+            false,
+            false,
+            true,
+            true,
+            false
+        ));
+        assert!(!should_reap_unresponsive_managed_pid(
+            100,
+            Some(100),
+            false,
+            false,
+            true,
+            true,
+            true
+        ));
+        // Managed child already exited -> nothing to reap
+        assert!(!should_reap_unresponsive_managed_pid(
+            100, None, false, false, true, true, false
+        ));
+        // Shutdown, manual stop, disarmed watchdog, or auto-start disabled -> must NOT reap
+        assert!(!should_reap_unresponsive_managed_pid(
+            100,
+            Some(100),
+            true,
+            false,
+            true,
+            true,
+            false
+        ));
+        assert!(!should_reap_unresponsive_managed_pid(
+            100,
+            Some(100),
+            false,
+            true,
+            true,
+            true,
+            false
+        ));
+        assert!(!should_reap_unresponsive_managed_pid(
+            100,
+            Some(100),
+            false,
+            false,
+            false,
+            true,
+            false
+        ));
+        assert!(!should_reap_unresponsive_managed_pid(
+            100,
+            Some(100),
+            false,
+            false,
+            true,
+            false,
+            false
+        ));
     }
 }

@@ -146,7 +146,7 @@ export function classifyManagedRunnerStatus(input: {
   return {
     state,
     running: state === 'managed_running' || state === 'external_running',
-    managedByOsmat: state === 'managed_running',
+    managedByOsmat: managedAlive,
     portConflict,
     runnerStarting,
     lastError,

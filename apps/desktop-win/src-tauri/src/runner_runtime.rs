@@ -10,10 +10,10 @@ use osmat_runner::{
     inspect_runner_meta, is_ephemeral_workspace_path, legacy_agenthub_home_dir,
     load_runner_prefs_from, migrate_legacy_config_between, migrate_legacy_runtime_state_between,
     osmat_runner_home_dir, probe_local_runner_live, probe_runner_http_api_status,
-    resolve_runner_status_last_error, save_runner_prefs_to, terminate_verified_legacy_runner,
-    try_arm_watchdog_after_failed_boot, try_arm_watchdog_and_clear_stop,
-    try_clear_stop_on_auto_start, try_disarm_watchdog_for_stop, OsmatRunnerPrefs,
-    RunnerWatchdogState, MANAGED_UNRESPONSIVE_LAST_ERROR_MSG,
+    resolve_runner_status_last_error, save_runner_prefs_to, should_reap_unresponsive_managed_pid,
+    terminate_verified_legacy_runner, try_arm_watchdog_after_failed_boot,
+    try_arm_watchdog_and_clear_stop, try_clear_stop_on_auto_start, try_disarm_watchdog_for_stop,
+    OsmatRunnerPrefs, RunnerWatchdogState, MANAGED_UNRESPONSIVE_LAST_ERROR_MSG,
 };
 use osmat_win_driver::FloorJobCage;
 use serde::Serialize;
@@ -257,7 +257,7 @@ fn build_osmat_runner_status() -> (OsmatRunnerStatus, bool) {
     let status = OsmatRunnerStatus {
         state: state.to_string(),
         running: state == "managed_running" || state == "external_running",
-        managed_by_osmat: state == "managed_running",
+        managed_by_osmat: managed_pid.is_some(),
         supervised_by: "tauri-host".to_string(),
         binary_found: bin.is_some(),
         binary_name: bin.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()),
@@ -315,7 +315,7 @@ fn spawn_runner_watchdog_once() {
                 wd.record_idle();
                 continue;
             }
-            if is_managed_runner_alive().is_some() {
+            if let Some(probed_pid) = is_managed_runner_alive() {
                 let port = configured_runner_port();
                 if probe_runner_http_status(port, 1_500) {
                     if wd.record_healthy(Instant::now(), true)
@@ -328,16 +328,37 @@ fn spawn_runner_watchdog_once() {
                 if !wd.record_managed_probe_failure() {
                     continue;
                 }
-                if APP_SHUTTING_DOWN.load(Ordering::SeqCst)
-                    || RUNNER_STOP_REQUESTED.load(Ordering::SeqCst)
-                    || wd.sync_reset_epoch(WATCHDOG_RESET_GEN.load(Ordering::SeqCst), Instant::now())
-                {
-                    continue;
-                }
-                set_last_error(Some(MANAGED_UNRESPONSIVE_LAST_ERROR_MSG.to_string()));
-                {
+                let reaped = {
                     let _guard = runner_lock().lock().unwrap_or_else(|e| e.into_inner());
-                    reap_managed_runner_locked();
+                    let epoch_changed =
+                        wd.sync_reset_epoch(WATCHDOG_RESET_GEN.load(Ordering::SeqCst), Instant::now());
+                    let current_pid = is_managed_runner_alive();
+                    if !should_reap_unresponsive_managed_pid(
+                        probed_pid,
+                        current_pid,
+                        APP_SHUTTING_DOWN.load(Ordering::SeqCst),
+                        RUNNER_STOP_REQUESTED.load(Ordering::SeqCst),
+                        WATCHDOG_ARMED.load(Ordering::SeqCst),
+                        load_runner_prefs().auto_start_with_osmat,
+                        epoch_changed,
+                    ) {
+                        if current_pid != Some(probed_pid) { wd.record_unmanaged_check(); }
+                        false
+                    } else if probe_runner_http_status(port, 500) {
+                        if wd.record_healthy(Instant::now(), true)
+                            || get_last_error().as_deref() == Some(MANAGED_UNRESPONSIVE_LAST_ERROR_MSG)
+                        {
+                            set_last_error(None);
+                        }
+                        false
+                    } else {
+                        set_last_error(Some(MANAGED_UNRESPONSIVE_LAST_ERROR_MSG.to_string()));
+                        reap_managed_runner_locked();
+                        true
+                    }
+                };
+                if !reaped {
+                    continue;
                 }
             }
             wd.record_unmanaged_check();

@@ -82,7 +82,7 @@ describe('@osmat/server managed runner HTTP liveness & hung-child recovery', () 
     expect(hung).toEqual({
       state: 'stopped',
       running: false,
-      managedByOsmat: false,
+      managedByOsmat: true,
       portConflict: false,
       runnerStarting: false,
       lastError: MANAGED_RUNNER_UNRESPONSIVE_ERROR,
@@ -98,7 +98,7 @@ describe('@osmat/server managed runner HTTP liveness & hung-child recovery', () 
     expect(starting).toEqual({
       state: 'stopped',
       running: false,
-      managedByOsmat: false,
+      managedByOsmat: true,
       portConflict: false,
       runnerStarting: true,
       lastError: null,
@@ -201,7 +201,7 @@ describe('@osmat/server managed runner HTTP liveness & hung-child recovery', () 
     const hungStatus = await sidecar.getStatus(true);
     expect(hungStatus.state).toBe('stopped');
     expect(hungStatus.running).toBe(false);
-    expect(hungStatus.managedByOsmat).toBe(false);
+    expect(hungStatus.managedByOsmat).toBe(true);
     expect(hungStatus.pid).toBe(firstPid);
     expect(hungStatus.lastError).toBe(MANAGED_RUNNER_UNRESPONSIVE_ERROR);
 
@@ -256,11 +256,16 @@ describe('@osmat/server managed runner HTTP liveness & hung-child recovery', () 
     expect(started.ok).toBe(true);
     const hungPid = started.status.pid!;
 
-    // Hang the managed child, then stop() must reap it
+    // Hang the managed child, then stop() must reap it even when auto-start is not used
     probeMode = 'down';
-    expect((await sidecar.getStatus(true)).state).toBe('stopped');
+    const hungBeforeStop = await sidecar.getStatus(true);
+    expect(hungBeforeStop.state).toBe('stopped');
+    expect(hungBeforeStop.running).toBe(false);
+    expect(hungBeforeStop.managedByOsmat).toBe(true);
+    expect(hungBeforeStop.pid).toBe(hungPid);
     const stopped = await sidecar.stop();
     expect(stopped.ok).toBe(true);
+    expect(stopped.status.managedByOsmat).toBe(false);
     expect(stopped.status.pid).toBeNull();
     expect(stopped.status.lastError).toBeNull();
     expect(await waitForPidExit(hungPid)).toBe(true);
