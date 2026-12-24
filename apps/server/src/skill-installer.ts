@@ -241,8 +241,8 @@ export class SkillInstaller {
 
   private async withClone<T>(repo: string, use: (root: string, commit: string) => Promise<T>): Promise<T> {
     if (busy) throw new SkillInstallError('正在处理另一个仓库，请稍后再试。');
-    busy = true;
     const dir = mkdtempSync(join(tmpdir(), 'osmat-skill-'));
+    busy = true;
     try {
       const root = join(dir, 'repo');
       const cloned = await this.git(dir, repo, ['clone', '--quiet', '--depth', '1', '--no-tags', '--no-recurse-submodules', '--', this.cloneUrl(repo), root], CLONE_TIMEOUT_MS);
