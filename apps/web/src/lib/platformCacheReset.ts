@@ -23,6 +23,7 @@ const TENANT_SESSION_STORAGE_KEYS: readonly string[] = [
 const COMPOSER_KEY_PREFIX = 'osmat.composer.';
 const DRAFT_SYNC_KEY_PREFIX = 'osmat.draft-sync:';
 const ARCHIVED_REMOTE_KEY_PREFIX = 'osmat.archivedRemoteSessions.v1';
+const REMOTE_LAUNCH_AGENT_KEY_PREFIX = 'osmat.v26.remote-launch-agent.';
 const REMOTE_COMPOSER_SCOPES = new Set(['target', 'pending', 'session', 'remote', 'permission']);
 
 export function isRemoteComposerStorageKey(key: string): boolean {
@@ -38,6 +39,7 @@ export function isRemoteComposerStorageKey(key: string): boolean {
 export function isTenantScopedDynamicKey(key: string): boolean {
   return (
     isRemoteComposerStorageKey(key) ||
+    key.startsWith(REMOTE_LAUNCH_AGENT_KEY_PREFIX) ||
     key.startsWith(DRAFT_SYNC_KEY_PREFIX) ||
     key.startsWith(ARCHIVED_REMOTE_KEY_PREFIX)
   );

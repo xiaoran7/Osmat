@@ -234,7 +234,7 @@ describe('New conversation preferences', () => {
     );
     expect(afterFolder.choice.permissionMode).toBe('auto');
     expect(afterFolder.nextPending).toBeNull();
-    expect(window.localStorage.getItem(composerKey('permission', 'pc-online', 'codex', workspacePath))).toBe('auto');
+    expect(window.localStorage.getItem(composerKey('permission', 'default', 'pc-online', 'codex', workspacePath))).toBe('auto');
 
     const afterDotFolder = reconcilePendingRemotePermission(
       { runnerId: 'pc-online', agent: 'codex', workspacePath: 'ws-other-2' }, '.', {
@@ -242,7 +242,7 @@ describe('New conversation preferences', () => {
       },
     );
     expect(afterDotFolder.choice.permissionMode).toBe('auto');
-    expect(window.localStorage.getItem(composerKey('permission', 'pc-online', 'codex', 'ws-other-2'))).toBe('auto');
+    expect(window.localStorage.getItem(composerKey('permission', 'default', 'pc-online', 'codex', 'ws-other-2'))).toBe('auto');
 
     const switchedAgent = reconcilePendingRemotePermission(
       { runnerId: 'pc-online', agent: 'claude_code', workspacePath }, '', pending,
