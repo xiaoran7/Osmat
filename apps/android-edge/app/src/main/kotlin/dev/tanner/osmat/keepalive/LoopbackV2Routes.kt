@@ -57,6 +57,7 @@ internal class LoopbackV2Routes(
     private fun cleanupAgentHubAccountState(
         previousHubConfig: SecureConfigStore.AgentHubGatewayConfig? = null,
     ) {
+        agentHubClient.disconnectActiveSseStreams()
         if (previousHubConfig != null) {
             OsmatPushManager.unregisterCachedTokenBestEffort(context, previousHubConfig)
         }

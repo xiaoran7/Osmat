@@ -5,6 +5,7 @@
  * - Pauses 401/403 retry loops (both cookie-auth and token-auth) until `osmat:hub-token-ready` fires, auth headers change, or bounded wait elapses.
  * Author: Tanner
  */
+import { parseRetryAfterMs } from '@osmat/plugins';
 import { dispatchPlatformAuthExpired, isPlatformGatewayBuild } from './platformGateway';
 
 const STREAM_CONNECT_TIMEOUT_MS = 25_000;
@@ -134,7 +135,7 @@ function createAbortError(signal?: AbortSignal | null, fallbackMessage = 'Stream
   return new DOMException(fallbackMessage, 'AbortError');
 }
 
-function waitForAuthChangeOrAbort(signal?: AbortSignal | null): Promise<AuthWaitOutcome> {
+function waitForAuthChangeOrAbort(signal?: AbortSignal | null, waitMs = AUTH_RETRY_WAIT_MS): Promise<AuthWaitOutcome> {
   if (signal?.aborted) return Promise.resolve('abort');
   return new Promise<AuthWaitOutcome>((resolve) => {
     let settled = false;
@@ -150,7 +151,7 @@ function waitForAuthChangeOrAbort(signal?: AbortSignal | null): Promise<AuthWait
     };
     const onAbort = () => finish('abort');
     const onTokenReady = () => finish('token-ready');
-    const timer = setTimeout(() => finish('timeout'), AUTH_RETRY_WAIT_MS);
+    const timer = setTimeout(() => finish('timeout'), waitMs);
     signal?.addEventListener('abort', onAbort, { once: true });
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('osmat:hub-token-ready', onTokenReady, { once: true });
@@ -187,6 +188,8 @@ export function createGuardedStreamFetch(
   baseFetch: typeof fetch = (...args) => globalThis.fetch(...args),
 ): GuardedStreamFetch {
   let blockedAuthSig: string | null = null;
+  let rateLimitUntilMs = 0;
+  let rateLimitAuthSig: string | null = null;
   let lastAttemptAt = 0;
 
   const guardedFetch = (async (input, init) => {
@@ -199,6 +202,27 @@ export function createGuardedStreamFetch(
       blockedAuthSig = null;
       if (outcome === 'token-ready') {
         throw init?.signal?.aborted ? createAbortError(init.signal) : new DOMException('Stream auth refreshed', 'AbortError');
+      }
+    }
+    if (rateLimitAuthSig !== null && rateLimitAuthSig !== sig) {
+      rateLimitUntilMs = 0;
+      rateLimitAuthSig = null;
+    }
+    if (rateLimitUntilMs > 0) {
+      const remainingMs = rateLimitUntilMs - Date.now();
+      if (remainingMs > 0) {
+        const outcome = await waitForAuthChangeOrAbort(init?.signal, remainingMs);
+        if (outcome === 'abort') {
+          throw createAbortError(init?.signal);
+        }
+        rateLimitUntilMs = 0;
+        rateLimitAuthSig = null;
+        if (outcome === 'token-ready') {
+          throw init?.signal?.aborted ? createAbortError(init.signal) : new DOMException('Stream auth refreshed', 'AbortError');
+        }
+      } else {
+        rateLimitUntilMs = 0;
+        rateLimitAuthSig = null;
       }
     }
     if (init?.signal?.aborted) {
@@ -226,9 +250,23 @@ export function createGuardedStreamFetch(
       const res = await baseFetch(input, { ...init, credentials: init?.credentials ?? 'same-origin', signal: mergedSignal });
       if (res.status === 401 || res.status === 403) {
         blockedAuthSig = sig;
+        rateLimitUntilMs = 0;
+        rateLimitAuthSig = null;
         if (res.status === 401 && isPlatformGatewayBuild()) dispatchPlatformAuthExpired();
+      } else if (res.status === 429) {
+        blockedAuthSig = null;
+        const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
+        if (retryAfterMs !== null && retryAfterMs > 0) {
+          rateLimitUntilMs = Date.now() + retryAfterMs;
+          rateLimitAuthSig = sig;
+        } else {
+          rateLimitUntilMs = 0;
+          rateLimitAuthSig = null;
+        }
       } else {
         blockedAuthSig = null;
+        rateLimitUntilMs = 0;
+        rateLimitAuthSig = null;
       }
       return res;
     } finally {
@@ -238,6 +276,8 @@ export function createGuardedStreamFetch(
 
   guardedFetch.resetAuthBlock = () => {
     blockedAuthSig = null;
+    rateLimitUntilMs = 0;
+    rateLimitAuthSig = null;
     lastAttemptAt = 0;
   };
 
