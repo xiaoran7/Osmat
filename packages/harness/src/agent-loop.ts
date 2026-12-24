@@ -9,20 +9,21 @@ import {
   type CheckpointRequest,
   type StagedCheckpoint,
 } from './agent-context.js';
-import type {
-  DagNodeState,
-  FileCheckpointRecord,
-  LiveAgentLoopOptions,
-  LiveAgentLoopResult,
-  ModelDescriptor,
-  SessionTreeEntry,
-  TodoChecklistItem,
-  WireConversationMessage,
-  WireImageAttachment,
-  WireProtocol,
-  WireTokenUsage,
-  WireToolCall,
-  WireUserMessage,
+import {
+  resolveBranchTodos,
+  type DagNodeState,
+  type FileCheckpointRecord,
+  type LiveAgentLoopOptions,
+  type LiveAgentLoopResult,
+  type ModelDescriptor,
+  type SessionTreeEntry,
+  type TodoChecklistItem,
+  type WireConversationMessage,
+  type WireImageAttachment,
+  type WireProtocol,
+  type WireTokenUsage,
+  type WireToolCall,
+  type WireUserMessage,
 } from '@osmat/protocol';
 import {
   isContextOverflowError,
@@ -57,8 +58,9 @@ import {
 } from './agent-loop-turn-helpers.js';
 import { dispatchWorkspaceOrCodemodeTool } from './agent-tools.js';
 import { DeclarativeMemoryStore, SkillsRegistry } from './memory-and-skills.js';
-import { cloneDagNodes } from './omo-dag.js';
+import { cloneDagNodes, finalizeDagNodes } from './omo-dag.js';
 import { buildPiSystemDelta, estimateEntryTokens } from './pi-sovereign.js';
+import { createBranchPromptSlotTracker } from './prompt-branch-slot.js';
 import { getOrCompileSessionPrompt, SessionPromptCache } from './system-prompt-engine.js';
 
 export { estimateTranscriptTokens, runCompressionCommitFence, type CompressionCommitOutcome } from './agent-loop-helpers.js';
@@ -88,7 +90,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   const memoryStore = options.memoryStore ?? new DeclarativeMemoryStore(options.initialMemory);
   const skillsRegistry = options.skillsRegistry ?? new SkillsRegistry(options.initialSkills);
 
-  let todos: TodoChecklistItem[] = [...(options.initialTodos ?? [])];
+  let todos: TodoChecklistItem[] = resolveBranchTodos(options.priorEntries ?? [], options.activeLeafId, options.initialTodos);
   const checkpoints: FileCheckpointRecord[] = [];
   let checkpointSeq = 0;
 
@@ -140,13 +142,14 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     promptCache.invalidate(sessionId);
     baseOnSkillMutated?.(nextSkills);
   };
+  const branchSlot = createBranchPromptSlotTracker({ promptCache, sessionId, entries, startLeafId: lastEntryId });
   const resolveSystemPrompt = () => getOrCompileSessionPrompt(promptCache, sessionId, {
     model: activeModel, decision, diy, strengthProfile: options.strengthProfile,
     capabilities: options.hostCapabilities ?? { platform: 'browser', workspaceRoot: workspace.rootDir },
     agentsMdContent: options.agentsMdContent, skills: frozenSkills, memory: frozenMemory,
     startInstruction: options.startInstruction, activeToolNames: currentToolNames(),
     conversationDate: options.conversationDate,
-  });
+  }, branchSlot.currentKey());
 
   onLoopEvent?.({
     type: 'run_start',
@@ -211,7 +214,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   let lastCallSig: string | null = null;
   let consecutiveRepeats = 0;
   const postTurnGuardState: PostTurnGuardState = {
-    receiptNudgeSent: false,
+    lastReceiptNudgeKey: null,
     activeRunTodosUpdated: false,
     todoContinuationNudgesUsed: 0,
     lastIncompleteTodoCount: -1,
@@ -321,7 +324,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         frozenMemory = memoryStore.getState();
         frozenSkills = skillsRegistry.list();
         skillsDirty = false;
-        promptCache.invalidate(sessionId);
+        branchSlot.detachForCompaction(entries, lastEntryId);
         const refreshed = resolveSystemPrompt();
         activePrompt = refreshed.prompt;
         onLoopEvent?.({ type: 'prompt_compiled', sessionId, prompt: activePrompt, fromCache: refreshed.fromCache });
@@ -329,12 +332,9 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     });
   const compact = (request: CheckpointRequest) => commitCompaction(stageCompaction(request));
 
-  const buildResult = (
-    ok: boolean,
-    usedLiveWire: boolean,
-    errorMessage?: string,
-    pausedForApproval?: LiveAgentLoopResult['pausedForApproval'],
-  ): LiveAgentLoopResult => ({
+  const buildResult = (ok: boolean, usedLiveWire: boolean, errorMessage?: string, pausedForApproval?: LiveAgentLoopResult['pausedForApproval']): LiveAgentLoopResult => {
+    branchSlot.finalize(entries, lastEntryId);
+    return {
     ok,
     usedLiveWire,
     protocolUsed,
@@ -353,7 +353,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     memoryState: memoryStore.getState(),
     ...(pausedForApproval ? { pausedForApproval } : {}),
     ...(errorMessage ? { errorMessage } : {}),
-  });
+  };
+  };
 
   const emitRunDone = (turns: number): void => {
     onLoopEvent?.({
@@ -362,7 +363,15 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     });
   };
 
+  const finalizeLiveDag = (outcome: 'completed' | 'failed' | 'aborted', entry?: SessionTreeEntry): void => {
+    if (!liveDagNodes) return;
+    liveDagNodes = finalizeDagNodes(liveDagNodes, outcome);
+    if (entry) entry.dagSnapshot = cloneDagNodes(liveDagNodes);
+    onLoopEvent?.({ type: 'dag_update', sessionId, nodes: cloneDagNodes(liveDagNodes) });
+  };
+
   const finishAborted = (turn: number) => {
+    finalizeLiveDag('aborted');
     const message = '已停止当前生成';
     onLoopEvent?.({ type: 'run_error', sessionId, turn, message, aborted: true });
     return buildResult(false, turnsExecuted > 0, message);
@@ -410,9 +419,9 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
 
     onLoopEvent?.({ type: 'turn_start', sessionId, turn });
     const toolsChanged = wireTools.length !== activeTools.length;
-    const cacheInvalidated = !promptCache.has(sessionId);
+    const cacheInvalidated = !branchSlot.hasCurrent();
     if (toolsChanged || skillsDirty || cacheInvalidated) {
-      if (toolsChanged) wireTools = activeTools.slice();
+      if (toolsChanged) { wireTools = activeTools.slice(); branchSlot.detachForToolChange(entries, lastEntryId); }
       frozenSkills = skillsRegistry.list();
       skillsDirty = false;
       const refreshed = resolveSystemPrompt();
@@ -470,7 +479,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     if (signal?.aborted) return finishAborted(turn);
     if (!turnRes.ok) {
       const errMsg = turnRes.errorMessage ?? 'Wire stream turn failed.';
-      appendEntry({ kind: 'assistant', title: `Turn #${turn} Error`, content: errMsg, modelId: resolvedModel, toolStatus: 'failed' });
+      const errEntry = appendEntry({ kind: 'assistant', title: `Turn #${turn} Error`, content: errMsg, modelId: resolvedModel, toolStatus: 'failed' });
+      finalizeLiveDag('failed', errEntry);
       onLoopEvent?.({ type: 'run_error', sessionId, turn, message: errMsg });
       return buildResult(false, turnsExecuted > 1, errMsg);
     }
@@ -518,15 +528,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       ) {
         continue;
       }
-      if (liveDagNodes) {
-        liveDagNodes = liveDagNodes.map((n) =>
-          n.status === 'escalated' || n.status === 'failed' || n.status === 'skipped'
-            ? n
-            : { ...n, status: 'completed', residency: 'persisted_only' },
-        );
-        assistantEntry.dagSnapshot = cloneDagNodes(liveDagNodes);
-        onLoopEvent?.({ type: 'dag_update', sessionId, nodes: cloneDagNodes(liveDagNodes) });
-      }
+      finalizeLiveDag('completed', assistantEntry);
       emitRunDone(turnsExecuted);
       return buildResult(true, true);
     }
@@ -589,16 +591,12 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       const repeatCheck = evaluateRepeatCallStep({
         call, lastCallName, lastCallInput, lastCallSig, consecutiveRepeats, enabledGuards: decision.enabledGuards,
       });
-      lastCallSig = repeatCheck.lastCallSig;
-      const recordCall = () => {
-        consecutiveRepeats = repeatCheck.candidateRepeats;
-        lastCallName = call.name;
-        lastCallInput = call.input;
-        lastCallSig = repeatCheck.currentSig;
-      };
+      consecutiveRepeats = repeatCheck.candidateRepeats;
+      lastCallName = call.name;
+      lastCallInput = call.input;
+      lastCallSig = repeatCheck.currentSig;
 
       if (repeatCheck.blocked && repeatCheck.blockedMessage) {
-        recordCall();
         recordGuard('repeat-call-circuit-breaker');
         emitToolExchange(call, 'blocked', repeatCheck.blockedMessage, true);
         emitToolEnd(turn, call, 'blocked', true, repeatCheck.blockedMessage, toolStartMs);
@@ -636,14 +634,12 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
 
       let pauseForApproval: { code: string; reason: string } | undefined;
       if (call.name === 'tool_search') {
-        recordCall();
         const payload = executeProgressiveToolSearch({
           call, deferredToolPool, activeTools, toolSchemaMap, nextSections, appendEntry,
         });
         emitToolExchange(call, 'completed', payload, false);
         emitToolEnd(turn, call, 'completed', false, payload, toolStartMs);
       } else if (call.name === 'context_checkpoint') {
-        recordCall();
         const cp = evaluateContextCheckpointCall({
           input: call.input, entries, leaf: lastEntryId, prompt, keepRecentTurns,
           hasPending: Boolean(pendingCheckpoint), meter,
@@ -652,7 +648,6 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         emitToolExchange(call, 'completed', cp.content, false);
         emitToolEnd(turn, call, 'completed', false, cp.content, toolStartMs);
       } else if (call.name === 'delegate_subagent') {
-        recordCall();
         if (prefetchedSub) consumedSubagentIndices.add(callIdx);
         const subOutcome = prefetchedSub
           ? await prefetchedSub.promise
@@ -675,19 +670,18 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         }
         if (signal?.aborted) break;
         const st = pauseForApproval ? 'blocked' : subOutcome.ok ? 'completed' : 'failed';
-        emitToolExchange(call, st, subOutcome.content, !subOutcome.ok);
+        emitToolExchange(call, st, subOutcome.content, !subOutcome.ok, subOutcome.diffStat);
         emitToolEnd(turn, call, st, !subOutcome.ok, subOutcome.content, toolStartMs);
       } else if (options.extraToolExecutor && (extraToolNames.has(call.name) || hasCatchAllExtraExecutor)) {
         const originalExtraName = extraToolAliases.get(call.name);
         const executor: NonNullable<LiveAgentLoopOptions['extraToolExecutor']> = originalExtraName
           ? (c, opts) => options.extraToolExecutor!({ ...c, name: originalExtraName }, opts)
           : options.extraToolExecutor;
-        const ranExtra = await executeExtraToolSafely({
+        await executeExtraToolSafely({
           call, executor, signal,
           emitToolExchange: (c, st, msg, isErr) => emitToolExchange(c, st, msg, isErr),
           emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
         });
-        if (ranExtra) recordCall();
       } else {
         let outcome: Awaited<ReturnType<typeof dispatchWorkspaceOrCodemodeTool>>;
         if (prefetchedEntry) {
@@ -713,8 +707,6 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
           lastCallInput = null;
           lastCallSig = null;
           consecutiveRepeats = 0;
-        } else {
-          recordCall();
         }
 
         if (outcome.guardTriggered) recordGuard(outcome.guardTriggered);
@@ -791,6 +783,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     if (turn < maxTurns) applyPendingSteerMessages(turn);
   }
 
+  finalizeLiveDag('failed');
   const maxTurnMsg = `Reached maxTurns (${maxTurns}) before model produced a final response.`;
   onLoopEvent?.({ type: 'run_error', sessionId, turn: maxTurns, message: maxTurnMsg });
   return buildResult(false, turnsExecuted > 0, maxTurnMsg);

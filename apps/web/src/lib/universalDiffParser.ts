@@ -159,6 +159,21 @@ export function annotateUnifiedLines(rawLines: readonly string[]): {
   return { lines, added, removed };
 }
 
+function extractDiffHeaderPath(headerLine: string): string {
+  const raw = headerLine.slice(4);
+  const tabIdx = raw.indexOf('\t');
+  const pathPart = (tabIdx >= 0 ? raw.slice(0, tabIdx) : raw).trim();
+  if (
+    pathPart.length >= 2 &&
+    ((pathPart.startsWith('"') && pathPart.endsWith('"')) ||
+      (pathPart.startsWith("'") && pathPart.endsWith("'")) ||
+      (pathPart.startsWith('`') && pathPart.endsWith('`')))
+  ) {
+    return pathPart.slice(1, -1).trim();
+  }
+  return pathPart;
+}
+
 function buildParsedFromUnified(rawPatch: string, fallbackTitle = ''): ParsedDiffStats | null {
   const trimmed = rawPatch.trim();
   if (!trimmed) return null;
@@ -169,17 +184,19 @@ function buildParsedFromUnified(rawPatch: string, fallbackTitle = ''): ParsedDif
   let oldPath = '';
   let newPath = '';
   for (const line of rawLines) {
-    if (line.startsWith('--- ')) oldPath = line.slice(4).trim();
-    else if (line.startsWith('+++ ')) newPath = line.slice(4).trim();
+    if (line.startsWith('--- ')) oldPath = extractDiffHeaderPath(line);
+    else if (line.startsWith('+++ ')) newPath = extractDiffHeaderPath(line);
     if (oldPath && newPath) break;
   }
+  const isOldNull = oldPath === '/dev/null' || oldPath === 'dev/null';
+  const isNewNull = newPath === '/dev/null' || newPath === 'dev/null';
   const status: ParsedDiffStatus =
-    oldPath === '/dev/null'
+    isOldNull
       ? 'added'
-      : newPath === '/dev/null'
+      : isNewNull
         ? 'deleted'
         : 'modified';
-  const filePath = cleanFilePath(newPath !== '/dev/null' ? newPath : oldPath, fallbackTitle);
+  const filePath = cleanFilePath(!isNewNull && newPath ? newPath : oldPath, fallbackTitle);
   const { lines, added, removed } = annotateUnifiedLines(rawLines);
   if (lines.length === 0) return null;
 
@@ -597,10 +614,9 @@ function extractDiffsFromTextBlob(raw: string | undefined, toolTitle = ''): Pars
   return [];
 }
 
-/**
- * Extracts all file diffs from any AgentHub or Osmat tool item across ALL supported agents.
- */
-export function extractAllToolDiffs(item: DiffableToolItem): ExtractedToolDiffResult | null {
+const toolDiffCache = new WeakMap<DiffableToolItem, ExtractedToolDiffResult | null>();
+
+function computeAllToolDiffs(item: DiffableToolItem): ExtractedToolDiffResult | null {
   const title = item.title || item.toolName || '';
 
   if (item.diffStat?.patch) {
@@ -641,6 +657,19 @@ export function extractAllToolDiffs(item: DiffableToolItem): ExtractedToolDiffRe
   }
 
   return null;
+}
+
+/**
+ * Extracts all file diffs from any AgentHub or Osmat tool item across ALL supported agents.
+ * Results (including `null` for non-diff items) are cached per immutable `DiffableToolItem` reference.
+ */
+export function extractAllToolDiffs(item: DiffableToolItem): ExtractedToolDiffResult | null {
+  if (toolDiffCache.has(item)) {
+    return toolDiffCache.get(item) ?? null;
+  }
+  const result = computeAllToolDiffs(item);
+  toolDiffCache.set(item, result);
+  return result;
 }
 
 /**

@@ -6,6 +6,7 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { openContentStream } from '@xiaoran7/agenthub-remote-core/transport';
+import { subscribeRemoteStream } from '../src/lib/agenthubRemoteClient';
 import { createGuardedStreamFetch } from '../src/lib/remoteStreamGuard';
 import { PLATFORM_AUTH_EXPIRED_EVENT } from '../src/lib/platformGateway';
 
@@ -287,5 +288,57 @@ describe('createGuardedStreamFetch', () => {
     const res3 = await guarded('/v3/remote/stream', { headers: { authorization: 'Bearer probe' } });
     expect(res3.status).toBe(200);
     expect(observedCredentials[2]).toBe('same-origin');
+  });
+
+  it('subscribeRemoteStream cookie-auth reconnects in under 100ms on osmat:hub-token-ready instead of stalling 45s', async () => {
+    vi.useFakeTimers();
+    const mockWin = {
+      ...createMockWindow(),
+      location: { hostname: 'osmat.example.test', protocol: 'https:', origin: 'https://osmat.example.test', port: '', pathname: '/' },
+    };
+    vi.stubGlobal('window', mockWin);
+
+    let authRestored = false;
+    let fetchCalls = 0;
+    const receivedCursors: number[] = [];
+    const baseFetch = vi.fn<typeof fetch>(async () => {
+      fetchCalls += 1;
+      if (!authRestored) {
+        return new Response('Unauthorized', { status: 401 });
+      }
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode('id: 11\nevent: message\ndata: {"cursor":11,"runner_id":"r1","payload":{"ok":true}}\n\n'),
+          );
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', baseFetch);
+
+    const unsub = subscribeRemoteStream(0, (env) => {
+      receivedCursors.push(env.cursor);
+    });
+
+    // Attempt 1 hits 401 in cookie-auth mode (sig === '\0') and enters backoff -> Attempt 2 pauses in waitForAuthChangeOrAbort.
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(fetchCalls).toBe(1);
+    // Listener 1 is subscribeRemoteStream's onTokenReady; Listener 2 is waitForAuthChangeOrAbort's once listener.
+    expect(mockWin.listenerCount('osmat:hub-token-ready')).toBe(2);
+
+    // User re-authenticates in cookie-auth mode (sig still '\0'): must reconnect in < 100ms, not 45,000ms.
+    authRestored = true;
+    const startedAt = Date.now();
+    mockWin.dispatchEvent(new Event('osmat:hub-token-ready'));
+    await vi.advanceTimersByTimeAsync(99);
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(elapsedMs).toBeLessThan(100);
+    expect(fetchCalls).toBe(2);
+    expect(receivedCursors).toEqual([11]);
+
+    unsub();
+    expect(mockWin.listenerCount('osmat:hub-token-ready')).toBe(0);
   });
 });

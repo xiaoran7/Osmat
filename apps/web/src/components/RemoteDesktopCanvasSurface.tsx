@@ -4,18 +4,24 @@
  * `POST /v3/remote/runners/:id/desktop` (`action: "input"`), triggering an immediate frame burst after input.
  * Author: Tanner
  */
-import { useCallback, useEffect, useImperativeHandle, useRef, useState, type RefObject, type TouchEvent as ReactTouchEvent } from 'react';
+import { useCallback, useEffect, useId, useImperativeHandle, useRef, useState, type RefObject, type TouchEvent as ReactTouchEvent } from 'react';
 import type { RunnerDesktopInputPayload } from '../lib/remoteDesktopClient';
 import {
   advanceTouchMove,
   buildCanvasKeyInputPayload,
+  coalesceDesktopWheel,
   coalesceTouchActions,
   computeContainContentRect,
+  createPendingTouchDispatch,
   createTouchGestureState,
   drainPendingTouchActions,
   finishTouchGesture,
+  hasPendingTouchDispatch,
+  isCanvasFocusReleaseShortcut,
   mapClientToContainNorm,
   mapDomButtonToRunner,
+  normalizeWheelEventDeltas,
+  type PendingDesktopWheel,
   type PendingTouchDispatch,
   type RunnerMouseButton,
   type TouchGestureAction,
@@ -25,6 +31,7 @@ import {
 } from '../lib/remoteDesktopInput';
 
 export interface RemoteDesktopSurfaceHandle {
+  cancelPendingInputs: () => void;
   releaseAllInputs: () => void;
   sendMouse: (action: VirtualMouseAction) => void;
 }
@@ -35,6 +42,7 @@ export interface RemoteDesktopCanvasSurfaceProps {
   gestureMode: TouchGestureMode;
   isEn: boolean;
   onSendInput: (input: RunnerDesktopInputPayload) => void;
+  onReleaseFocus?: () => void;
 }
 
 const TOUCH_THROTTLE_MS = 55;
@@ -45,17 +53,19 @@ export function RemoteDesktopCanvasSurface({
   gestureMode,
   isEn,
   onSendInput,
+  onReleaseFocus,
 }: RemoteDesktopCanvasSurfaceProps) {
+  const focusHintId = useId();
   const multiTouchRef = useRef(false);
   const draggingRef = useRef(false);
   const dragButtonRef = useRef<RunnerMouseButton>('left');
   const lastNormPtRef = useRef<{ x: number; y: number } | null>(null);
   const lastMoveSentAtRef = useRef(0);
-  const pendingWheelDeltaXRef = useRef(0);
-  const pendingWheelDeltaYRef = useRef(0);
-  const pendingWheelClientRef = useRef<{ clientX: number; clientY: number } | null>(null);
-  const pendingMoveNormRef = useRef<{ x: number; y: number } | null>(null);
+  const pendingTouchRef = useRef<PendingTouchDispatch>(createPendingTouchDispatch());
   const trailingFlushTimerRef = useRef<number | null>(null);
+  const lastDesktopWheelSentAtRef = useRef(0);
+  const pendingDesktopWheelRef = useRef<PendingDesktopWheel | null>(null);
+  const desktopWheelTimerRef = useRef<number | null>(null);
   const trackpadNormRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
   const [trackpadDot, setTrackpadDot] = useState<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
   const touchStateRef = useRef<TouchGestureState>(createTouchGestureState());
@@ -130,30 +140,55 @@ export function RemoteDesktopCanvasSurface({
     }
   }, []);
 
+  const clearDesktopWheelTimer = useCallback(() => {
+    if (desktopWheelTimerRef.current !== null) {
+      window.clearTimeout(desktopWheelTimerRef.current);
+      desktopWheelTimerRef.current = null;
+    }
+  }, []);
+
+  const resetPendingDesktopWheel = useCallback(() => {
+    clearDesktopWheelTimer();
+    pendingDesktopWheelRef.current = null;
+  }, [clearDesktopWheelTimer]);
+
+  const flushPendingDesktopWheel = useCallback(() => {
+    clearDesktopWheelTimer();
+    const pending = pendingDesktopWheelRef.current;
+    pendingDesktopWheelRef.current = null;
+    if (!pending || (pending.deltaX === 0 && pending.deltaY === 0)) return;
+    lastDesktopWheelSentAtRef.current = performance.now();
+    onSendInput({
+      kind: 'wheel',
+      x: pending.x,
+      y: pending.y,
+      delta_x: pending.deltaX,
+      delta_y: pending.deltaY,
+    });
+  }, [clearDesktopWheelTimer, onSendInput]);
+
+  const scheduleDesktopWheelFlush = useCallback(
+    (delayMs: number) => {
+      if (desktopWheelTimerRef.current !== null) return;
+      desktopWheelTimerRef.current = window.setTimeout(() => {
+        desktopWheelTimerRef.current = null;
+        flushPendingDesktopWheel();
+      }, Math.max(1, Math.ceil(delayMs)));
+    },
+    [flushPendingDesktopWheel],
+  );
+
   const resetPendingTouchState = useCallback(() => {
     clearTrailingTouchTimer();
-    pendingWheelDeltaXRef.current = 0;
-    pendingWheelDeltaYRef.current = 0;
-    pendingWheelClientRef.current = null;
-    pendingMoveNormRef.current = null;
+    pendingTouchRef.current = createPendingTouchDispatch();
   }, [clearTrailingTouchTimer]);
 
   const flushPendingTouchActions = useCallback(() => {
     clearTrailingTouchTimer();
-    const pending: PendingTouchDispatch = {
-      wheelDeltaX: pendingWheelDeltaXRef.current,
-      wheelDeltaY: pendingWheelDeltaYRef.current,
-      wheelClient: pendingWheelClientRef.current,
-      moveNorm: pendingMoveNormRef.current,
-    };
-    const actions = drainPendingTouchActions(pending, {
+    const actions = drainPendingTouchActions(pendingTouchRef.current, {
       clientX: touchStateRef.current.startX,
       clientY: touchStateRef.current.startY,
     });
-    pendingWheelDeltaXRef.current = 0;
-    pendingWheelDeltaYRef.current = 0;
-    pendingWheelClientRef.current = null;
-    pendingMoveNormRef.current = null;
     if (actions.length > 0) {
       lastMoveSentAtRef.current = performance.now();
       dispatchTouchActions(actions);
@@ -184,8 +219,13 @@ export function RemoteDesktopCanvasSurface({
     dispatchTouchActions(actions);
   }, [dispatchTouchActions]);
 
-  const releaseAllInputs = useCallback(() => {
+  const cancelPendingInputs = useCallback(() => {
+    resetPendingDesktopWheel();
     resetPendingTouchState();
+  }, [resetPendingDesktopWheel, resetPendingTouchState]);
+
+  const releaseAllInputs = useCallback(() => {
+    cancelPendingInputs();
     if (draggingRef.current) {
       draggingRef.current = false;
       if (lastNormPtRef.current) {
@@ -198,7 +238,7 @@ export function RemoteDesktopCanvasSurface({
       }
     }
     flushDirectTouchDrag();
-  }, [flushDirectTouchDrag, onSendInput, resetPendingTouchState]);
+  }, [cancelPendingInputs, flushDirectTouchDrag, onSendInput]);
 
   const releaseAllInputsRef = useRef(releaseAllInputs);
   releaseAllInputsRef.current = releaseAllInputs;
@@ -236,16 +276,18 @@ export function RemoteDesktopCanvasSurface({
     window.addEventListener('blur', onBlur);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      clearDesktopWheelTimer();
       clearTrailingTouchTimer();
       window.removeEventListener('mouseup', onMouseUp);
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [clearTrailingTouchTimer, onSendInput, releaseAllInputs]);
+  }, [clearDesktopWheelTimer, clearTrailingTouchTimer, onSendInput, releaseAllInputs]);
 
   useImperativeHandle(
     surfaceControlRef,
     () => ({
+      cancelPendingInputs,
       releaseAllInputs,
       sendMouse: (action) => {
         const point = trackpadNormRef.current;
@@ -256,7 +298,7 @@ export function RemoteDesktopCanvasSurface({
         }
       },
     }),
-    [onSendInput, releaseAllInputs],
+    [cancelPendingInputs, onSendInput, releaseAllInputs],
   );
 
   const handleTouchStart = (e: ReactTouchEvent<HTMLCanvasElement>) => {
@@ -289,36 +331,19 @@ export function RemoteDesktopCanvasSurface({
       trackpadNormRef.current = nextTrackpadNorm;
       setTrackpadDot(nextTrackpadNorm);
     }
-    const pending: PendingTouchDispatch = {
-      wheelDeltaX: pendingWheelDeltaXRef.current,
-      wheelDeltaY: pendingWheelDeltaYRef.current,
-      wheelClient: pendingWheelClientRef.current,
-      moveNorm: pendingMoveNormRef.current,
-    };
-    const immediateActions = coalesceTouchActions(pending, actions);
-    pendingWheelDeltaXRef.current = pending.wheelDeltaX;
-    pendingWheelDeltaYRef.current = pending.wheelDeltaY;
-    pendingWheelClientRef.current = pending.wheelClient;
-    pendingMoveNormRef.current = pending.moveNorm;
-
+    const immediateActions = coalesceTouchActions(pendingTouchRef.current, actions);
     const now = performance.now();
     const elapsed = now - lastMoveSentAtRef.current;
-    const hasPending =
-      pendingWheelDeltaXRef.current !== 0 ||
-      pendingWheelDeltaYRef.current !== 0 ||
-      pendingMoveNormRef.current !== null;
 
-    if (hasPending) {
+    if (immediateActions.length > 0) {
+      dispatchTouchActions(immediateActions);
+    }
+    if (hasPendingTouchDispatch(pendingTouchRef.current)) {
       if (elapsed >= TOUCH_THROTTLE_MS) {
         flushPendingTouchActions();
       } else {
         scheduleTrailingTouchFlush(TOUCH_THROTTLE_MS - elapsed);
       }
-    }
-    if (immediateActions.length > 0) {
-      if (elapsed < TOUCH_THROTTLE_MS && immediateActions.length < 2) return;
-      lastMoveSentAtRef.current = now;
-      dispatchTouchActions(immediateActions);
     }
   };
 
@@ -368,6 +393,7 @@ export function RemoteDesktopCanvasSurface({
         ref={canvasRef}
         className="rd-canvas"
         aria-label={isEn ? 'Remote desktop' : '远程桌面'}
+        aria-describedby={focusHintId}
         tabIndex={0}
         onContextMenu={(e) => e.preventDefault()}
         onPointerDown={(e) => {
@@ -375,6 +401,7 @@ export function RemoteDesktopCanvasSurface({
           canvasRef.current?.focus();
           const pt = mapClientToNorm(e.clientX, e.clientY);
           if (!pt) return;
+          flushPendingDesktopWheel();
           const btn = mapDomButtonToRunner(e.button);
           lastNormPtRef.current = pt;
           draggingRef.current = true;
@@ -393,7 +420,9 @@ export function RemoteDesktopCanvasSurface({
           onSendInput({ kind: 'move', x: pt.x, y: pt.y });
         }}
         onPointerUp={(e) => {
-          if (e.pointerType === 'touch' || !draggingRef.current) return;
+          if (e.pointerType === 'touch') return;
+          flushPendingDesktopWheel();
+          if (!draggingRef.current) return;
           const pt = mapClientToNorm(e.clientX, e.clientY);
           const btn = mapDomButtonToRunner(e.button);
           draggingRef.current = false;
@@ -405,16 +434,24 @@ export function RemoteDesktopCanvasSurface({
         onWheel={(e) => {
           const pt = mapClientToNorm(e.clientX, e.clientY);
           if (!pt) return;
-          onSendInput({
-            kind: 'wheel',
-            x: pt.x,
-            y: pt.y,
-            delta_x: -Math.round(e.deltaX),
-            delta_y: -Math.round(e.deltaY),
-          });
+          const { deltaX, deltaY } = normalizeWheelEventDeltas(e);
+          if (deltaX === 0 && deltaY === 0) return;
+          pendingDesktopWheelRef.current = coalesceDesktopWheel(
+            pendingDesktopWheelRef.current,
+            pt.x,
+            pt.y,
+            deltaX,
+            deltaY,
+          );
+          const elapsed = performance.now() - lastDesktopWheelSentAtRef.current;
+          if (elapsed >= TOUCH_THROTTLE_MS) {
+            flushPendingDesktopWheel();
+          } else {
+            scheduleDesktopWheelFlush(TOUCH_THROTTLE_MS - elapsed);
+          }
         }}
         onKeyDown={(e) => {
-          const payload = buildCanvasKeyInputPayload({
+          const keyEvent = {
             key: e.key,
             code: e.code,
             ctrlKey: e.ctrlKey,
@@ -422,9 +459,22 @@ export function RemoteDesktopCanvasSurface({
             shiftKey: e.shiftKey,
             metaKey: e.metaKey,
             isComposing: e.nativeEvent.isComposing,
-          });
+          };
+          if (isCanvasFocusReleaseShortcut(keyEvent)) {
+            e.preventDefault();
+            e.stopPropagation();
+            releaseAllInputs();
+            if (onReleaseFocus) {
+              onReleaseFocus();
+            } else {
+              canvasRef.current?.blur();
+            }
+            return;
+          }
+          const payload = buildCanvasKeyInputPayload(keyEvent);
           if (!payload) return;
           e.preventDefault();
+          flushPendingDesktopWheel();
           onSendInput(payload);
         }}
         onTouchStart={handleTouchStart}
@@ -432,6 +482,9 @@ export function RemoteDesktopCanvasSurface({
         onTouchEnd={handleTouchEnd}
         onTouchCancel={handleTouchCancel}
       />
+      <span id={focusHintId} className="rd-focus-hint">
+        {isEn ? 'Press Ctrl+Alt+Esc to leave remote desktop' : '按 Ctrl+Alt+Esc 退出远程桌面焦点'}
+      </span>
       {gestureMode === 'trackpad' ? (
         <span
           aria-hidden="true"

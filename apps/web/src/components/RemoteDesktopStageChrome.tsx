@@ -3,7 +3,7 @@
  * Zero Tailnet configuration, zero device code / PIN forms — auto-connects over the authenticated `osmat-runner` channel.
  * Author: Tanner
  */
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import { Keyboard, Mouse, RotateCw, Touchpad } from 'lucide-react';
 import type { RunnerDesktopInputPayload, RunnerDesktopWindow } from '../lib/remoteDesktopClient';
 import {
@@ -27,6 +27,7 @@ export interface RemoteDesktopTopbarProps {
   onSendShortcut: (shortcut: 'esc' | 'win') => void;
   onSyncClipboard: () => void;
   onClose: () => void;
+  closeButtonRef?: RefObject<HTMLButtonElement | null>;
 }
 
 export function RemoteDesktopTopbar({
@@ -42,6 +43,7 @@ export function RemoteDesktopTopbar({
   onSendShortcut,
   onSyncClipboard,
   onClose,
+  closeButtonRef,
 }: RemoteDesktopTopbarProps) {
   return (
     <header className={`rd-topbar${isMobile ? ' is-mobile' : ''}`}>
@@ -94,7 +96,7 @@ export function RemoteDesktopTopbar({
             </button>
           </>
         ) : null}
-        <button type="button" className="rd-dock-btn is-danger" onClick={onClose}>
+        <button ref={closeButtonRef} type="button" className="rd-dock-btn is-danger" onClick={onClose}>
           <IconClose size={14} />
           <span>{isEn ? 'Close' : '退出'}</span>
         </button>
@@ -253,6 +255,16 @@ export function RemoteDesktopMobileDock({
   const [sending, setSending] = useState(false);
   const composingRef = useRef(false);
   const lastCompEndRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (panel !== 'keys') {
+      composingRef.current = false;
+      lastCompEndRef.current = null;
+    }
+    return () => {
+      composingRef.current = false;
+      lastCompEndRef.current = null;
+    };
+  }, [panel]);
   const gesture = isEn ? { scroll: 'Scroll', direct: 'Touch', trackpad: 'Pad' } : { scroll: '滚动', direct: '直触', trackpad: '触控板' };
   return (
     <div className="rd-mobile-tools">
@@ -280,6 +292,10 @@ export function RemoteDesktopMobileDock({
               onCompositionEnd={(event) => {
                 composingRef.current = false;
                 lastCompEndRef.current = event.timeStamp;
+              }}
+              onBlur={() => {
+                composingRef.current = false;
+                lastCompEndRef.current = null;
               }}
               onKeyDown={(event) => {
                 if (

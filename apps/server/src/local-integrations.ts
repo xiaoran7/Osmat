@@ -465,7 +465,7 @@ export async function connectLocalIntegration(params: {
       upstreamBaseUrl: endpointUrl,
       ...(pickedModel ? { defaultModelId: pickedModel } : {}),
     });
-    invalidateMagpieDiscoveryCache();
+    invalidateMagpieDiscoveryCache(params.store);
 
     let magpiePluginEnabled = false;
     if (params.enableMagpiePlugin !== false && params.magpiePluginStore) {
@@ -539,7 +539,7 @@ export async function connectLocalIntegration(params: {
       ...(chosen.apiKey ? { upstreamApiKey: chosen.apiKey } : {}),
       ...(pickedModel ? { defaultModelId: pickedModel } : {}),
     });
-    invalidateMagpieDiscoveryCache();
+    invalidateMagpieDiscoveryCache(params.store);
 
     return {
       ok: true,
@@ -565,7 +565,7 @@ export async function connectLocalIntegration(params: {
     upstreamBaseUrl: ccsProxyUrl,
     ...(pickedModel ? { defaultModelId: pickedModel } : {}),
   });
-  invalidateMagpieDiscoveryCache();
+  invalidateMagpieDiscoveryCache(params.store);
 
   return {
     ok: true,

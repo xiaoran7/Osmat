@@ -5,6 +5,7 @@
  * (`osmat.v24.ui-prefs`, `osmat-theme`, sidebar layout keys).
  * Author: Tanner
  */
+import { clearBootstrapSwrSnapshot, LS_PRODUCT_KEYS } from '../state/productAndroidBridge';
 import { resetScrollPositionMemory } from '../utils/experienceContinuity';
 
 const TENANT_LOCAL_STORAGE_KEYS: readonly string[] = [
@@ -12,6 +13,7 @@ const TENANT_LOCAL_STORAGE_KEYS: readonly string[] = [
   'osmat.v25.stage-state',
   'osmat.v25.session-drafts',
   'osmat.v26.remote-launch-agent',
+  ...Object.values(LS_PRODUCT_KEYS),
 ];
 
 const TENANT_SESSION_STORAGE_KEYS: readonly string[] = [
@@ -21,6 +23,7 @@ const TENANT_SESSION_STORAGE_KEYS: readonly string[] = [
 const COMPOSER_KEY_PREFIX = 'osmat.composer.';
 const DRAFT_SYNC_KEY_PREFIX = 'osmat.draft-sync:';
 const ARCHIVED_REMOTE_KEY_PREFIX = 'osmat.archivedRemoteSessions.v1';
+const REMOTE_LAUNCH_AGENT_KEY_PREFIX = 'osmat.v26.remote-launch-agent.';
 const REMOTE_COMPOSER_SCOPES = new Set(['target', 'pending', 'session', 'remote', 'permission']);
 
 export function isRemoteComposerStorageKey(key: string): boolean {
@@ -36,6 +39,7 @@ export function isRemoteComposerStorageKey(key: string): boolean {
 export function isTenantScopedDynamicKey(key: string): boolean {
   return (
     isRemoteComposerStorageKey(key) ||
+    key.startsWith(REMOTE_LAUNCH_AGENT_KEY_PREFIX) ||
     key.startsWith(DRAFT_SYNC_KEY_PREFIX) ||
     key.startsWith(ARCHIVED_REMOTE_KEY_PREFIX)
   );
@@ -66,6 +70,7 @@ function collectTenantDynamicKeys(storage: Storage | undefined): string[] {
 
 export function clearPlatformTenantCaches(): void {
   resetScrollPositionMemory();
+  clearBootstrapSwrSnapshot();
   if (typeof window === 'undefined') return;
   const local = (() => {
     try { return window.localStorage; } catch { return undefined; }

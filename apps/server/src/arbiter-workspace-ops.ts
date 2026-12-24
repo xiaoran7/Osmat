@@ -55,6 +55,10 @@ export interface ArbiterWorkspaceOpsOptions {
   intentSummary?: string;
 }
 
+export type ArbiterBinaryWriteOutcome<T> =
+  | { ok: true; relPath: string; nextHash: string; result: T }
+  | { ok: false; relPath: string; code: string; status: number; error: string };
+
 export class ArbiterWorkspaceOps implements WorkspaceOperations {
   readonly rootDir: string;
 
@@ -75,7 +79,17 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
 
   private async checkWrite(path: string, expectedReadHash?: string) {
     const disk = await probeArbiterFile(this.rootDir, path, this.inner.protectedDataDirCtx);
-    if (!disk.ok) return { allowed: false, relPath: path, error: disk.message, hash: '', exists: false };
+    if (!disk.ok) {
+      return {
+        allowed: false,
+        relPath: path,
+        code: disk.error,
+        status: disk.status,
+        error: disk.message,
+        hash: '',
+        exists: false,
+      };
+    }
     const gate = this.opts.arbiter.checkWriteAllowed({
       runId: this.opts.runId,
       repoKey: this.opts.repoKey,
@@ -84,11 +98,62 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
       currentDiskHash: disk.hash,
       expectedReadHash,
     });
-    return { ...disk, allowed: gate.allowed, error: gate.recoveryInstruction || gate.reason };
+    return {
+      ...disk,
+      allowed: gate.allowed,
+      code: gate.code ?? 'WRITE_BLOCKED',
+      status: gate.code === 'STALE_READ_CONFLICT' ? 409 : 403,
+      error: gate.recoveryInstruction || gate.reason || 'Write blocked by RepoArbiter.',
+    };
+  }
+
+  async checkBinaryWrite(
+    path: string,
+  ): Promise<{ allowed: true; relPath: string } | { allowed: false; relPath: string; code: string; status: number; error: string }> {
+    const disk = await this.checkWrite(path);
+    if (!disk.allowed) {
+      return { allowed: false, relPath: disk.relPath, code: disk.code, status: disk.status, error: disk.error };
+    }
+    return { allowed: true, relPath: disk.relPath };
+  }
+
+  async writeBinaryGuarded<T>(params: {
+    path: string;
+    changedSummary?: string;
+    write: () => Promise<{ bytes: Uint8Array; result: T }>;
+  }): Promise<ArbiterBinaryWriteOutcome<T>> {
+    const lockPath = this.resolveLockRelPath(params.path);
+    return this.opts.arbiter.withRepoPathLock(this.opts.repoKey, lockPath, async () => {
+      const disk = await this.checkWrite(params.path);
+      if (!disk.allowed) {
+        return { ok: false, relPath: disk.relPath, code: disk.code, status: disk.status, error: disk.error };
+      }
+
+      const { bytes, result } = await params.write();
+      const nextHash = computeContentReadToken(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+      this.opts.arbiter.recordFileChange({
+        repoKey: this.opts.repoKey,
+        relPath: disk.relPath,
+        prevHash: disk.hash,
+        nextHash,
+        authorRunId: this.opts.runId,
+        authorLabel: this.opts.authorLabel,
+        taskTitle: this.opts.taskTitle,
+        intentSummary: this.opts.intentSummary,
+        additions: 0,
+        deletions: 0,
+        changedSummary: params.changedSummary,
+      });
+      return { ok: true, relPath: disk.relPath, nextHash, result };
+    });
   }
 
   listFiles(subPath?: string, options?: { includeLineCounts?: boolean }): Promise<WorkspaceFileEntry[]> {
     return this.inner.listFiles(subPath, options);
+  }
+
+  listFilePaths(subPath?: string): Promise<string[]> {
+    return this.inner.listFilePaths(subPath);
   }
 
   async readFile(params: {

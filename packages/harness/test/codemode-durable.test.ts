@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { CodemodeJournalEntry, ParkedRunTicket, SessionTreeEntry } from '@osmat/protocol';
+import * as codemodeModule from '../src/codemode.js';
 import {
+  DurableParkError,
   compileToolsToTypeDeclarations,
   createGuardedToolsProxy,
   executeCodemodePreset,
@@ -223,43 +225,106 @@ describe('@osmat/harness — Custom Codemode Sandbox, Crash Replay & Security Gu
     expect(hungReplay.errorHint).toContain('TimeoutError');
     assertHostConstructorsRestored();
 
-    // Concurrent overlapping runs: when one times out, prototypes stay locked until the active run completes.
-    const slowEscapeAttempt = [
-      "await new Promise((resolve) => AbortSignal.timeout(90).addEventListener('abort', resolve, { once: true }));",
-      "const k = 'con' + 'structor';",
-      "return (() => {})[k]('return 1')();",
-    ].join('\n');
-    const [timedOutConcurrent, activeConcurrent] = await Promise.all([
-      executeCustomCodemodeScript('await new Promise(() => {});', { timeoutMs: 25 }),
-      executeCustomCodemodeScript(slowEscapeAttempt, { timeoutMs: 400 }),
-    ]);
-    expect(timedOutConcurrent.ok).toBe(false);
-    expect(timedOutConcurrent.errorHint).toContain('TimeoutError');
-    expect(activeConcurrent.ok).toBe(false);
-    expect(activeConcurrent.errorHint).toContain('SecurityError');
-    assertHostConstructorsRestored();
+    // Use a controlled deferred tool callback instead of ambient timers so concurrent and late-settling tests are deterministic.
+    const createDeferred = () => {
+      let resolve!: (value: unknown) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<unknown>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
 
-    // Late-settling timed-out runner must not double-decrement lock depth while a subsequent run is active.
-    const lateSettlingScript = [
-      "await new Promise((resolve) => AbortSignal.timeout(80).addEventListener('abort', resolve, { once: true }));",
-      "return 'late';",
-    ].join('\n');
-    const lateTimedOut = await executeCustomCodemodeScript(lateSettlingScript, { timeoutMs: 20 });
-    expect(lateTimedOut.ok).toBe(false);
-    expect(lateTimedOut.errorHint).toContain('TimeoutError');
-    assertHostConstructorsRestored();
+    const originalBuildHandlers = codemodeModule.buildDefaultCodemodeHandlers;
+    const controlledGates = new Map<string, Promise<unknown>>();
+    const handlerSpy = vi.spyOn(codemodeModule, 'buildDefaultCodemodeHandlers').mockImplementation(() => {
+      const base = originalBuildHandlers();
+      return {
+        ...base,
+        read_file: (args) => {
+          const gate = controlledGates.get(String(args.path ?? ''));
+          if (gate) return { result: gate, durationMs: 1 };
+          return base.read_file!(args);
+        },
+      };
+    });
 
-    const activeDuringLateSettle = await executeCustomCodemodeScript(
-      [
-        "await new Promise((resolve) => AbortSignal.timeout(120).addEventListener('abort', resolve, { once: true }));",
+    try {
+      // Concurrent overlapping runs: when one times out, prototypes stay locked until the active run completes.
+      const concurrentGate = createDeferred();
+      controlledGates.set('gate-concurrent', concurrentGate.promise);
+      const slowEscapeAttempt = [
+        "await tools.read_file({ path: 'gate-concurrent' });",
         "const k = 'con' + 'structor';",
-        "return (async () => {})[k]('return 1')();",
-      ].join('\n'),
-      { timeoutMs: 500 },
-    );
-    expect(activeDuringLateSettle.ok).toBe(false);
-    expect(activeDuringLateSettle.errorHint).toContain('SecurityError');
-    assertHostConstructorsRestored();
+        "return (() => {})[k]('return 1')();",
+      ].join('\n');
+      const activeConcurrentPromise = executeCustomCodemodeScript(slowEscapeAttempt, { timeoutMs: 400 });
+      const timedOutConcurrent = await executeCustomCodemodeScript('await new Promise(() => {});', { timeoutMs: 25 });
+      expect(timedOutConcurrent.ok).toBe(false);
+      expect(timedOutConcurrent.errorHint).toContain('TimeoutError');
+      concurrentGate.resolve({ content: 'ok', totalLines: 1 });
+      const activeConcurrent = await activeConcurrentPromise;
+      expect(activeConcurrent.ok).toBe(false);
+      expect(activeConcurrent.errorHint).toContain('SecurityError');
+      assertHostConstructorsRestored();
+
+      // Late-settling timed-out runner must not double-decrement lock depth while a subsequent run is active.
+      const lateSettleGate = createDeferred();
+      const activeRunGate = createDeferred();
+      controlledGates.set('gate-late-settle', lateSettleGate.promise);
+      controlledGates.set('gate-active-run', activeRunGate.promise);
+      const lateTimedOut = await executeCustomCodemodeScript(
+        "await tools.read_file({ path: 'gate-late-settle' }); return 'late';",
+        { timeoutMs: 20 },
+      );
+      expect(lateTimedOut.ok).toBe(false);
+      expect(lateTimedOut.errorHint).toContain('TimeoutError');
+      assertHostConstructorsRestored();
+
+      const activeDuringLateSettlePromise = executeCustomCodemodeScript(
+        [
+          "await tools.read_file({ path: 'gate-active-run' });",
+          "const k = 'con' + 'structor';",
+          "return (async () => {})[k]('return 1')();",
+        ].join('\n'),
+        { timeoutMs: 500 },
+      );
+      // Settle the previously timed-out runner while the new run is active, then let the active run proceed.
+      lateSettleGate.resolve({ content: 'late', totalLines: 1 });
+      await Promise.resolve();
+      await Promise.resolve();
+      activeRunGate.resolve({ content: 'active', totalLines: 1 });
+      const activeDuringLateSettle = await activeDuringLateSettlePromise;
+      expect(activeDuringLateSettle.ok).toBe(false);
+      expect(activeDuringLateSettle.errorHint).toContain('SecurityError');
+      assertHostConstructorsRestored();
+
+      // Late rejection from a timed-out runner must be absorbed without triggering UnhandledRejection.
+      const lateRejectGate = createDeferred();
+      controlledGates.set('gate-late-reject', lateRejectGate.promise);
+      const unhandledRejections: unknown[] = [];
+      const onUnhandled = (reason: unknown): void => {
+        unhandledRejections.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const lateRejectTimedOut = await executeCustomCodemodeScript(
+          "await tools.read_file({ path: 'gate-late-reject' }); return 'unreachable';",
+          { timeoutMs: 20 },
+        );
+        expect(lateRejectTimedOut.ok).toBe(false);
+        expect(lateRejectTimedOut.errorHint).toContain('TimeoutError');
+        lateRejectGate.reject(new Error('late-boom'));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(unhandledRejections).toEqual([]);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+      assertHostConstructorsRestored();
+    } finally {
+      handlerSpy.mockRestore();
+    }
   });
 
   it('rejects static, macrotask, unicode-escape, and computed-constructor RCE escapes and shadows ambient globals', async () => {
@@ -276,6 +341,8 @@ describe('@osmat/harness — Custom Codemode Sandbox, Crash Replay & Security Gu
       "return (() => {}).constructor('return globalThis')();",
       "return tools['constructor'];",
       "setTimeout(() => {}, 0); return 'escaped';",
+      "return AbortSignal.timeout(10);",
+      "return new AbortController().signal;",
       "const k = 'con' + 'structor'; return ({})[k][k]('return process')();",
       "const k = 'con' + 'structor'; return (async () => {})[k]('return globalThis')();",
       "const k = 'con' + 'structor'; return tools[k];",
@@ -330,12 +397,34 @@ describe('@osmat/harness — Durable ToolPark & Gap-Aware Transcript Slicing', (
     expect(resumed.signalPayload).toContain('ecdsa-p256');
     expect(resumed.resumedAt).toBeTruthy();
 
-    // Double-resume replay must throw
+    // Double-resume replay must throw typed DurableParkError
     expect(() => resumeParkedRunWithSignal(resumed, 'sig_replay')).toThrow(/already been resumed/);
+    try {
+      resumeParkedRunWithSignal(resumed, 'sig_replay');
+      expect.unreachable('Expected DurableParkError');
+    } catch (err) {
+      expect(err).toBeInstanceOf(DurableParkError);
+      expect((err as DurableParkError).code).toBe('already_resumed');
+    }
 
     const expired: ParkedRunTicket = { ...ticket, status: 'expired' };
     expect(() => resumeParkedRunWithSignal(expired, 'ok')).toThrow(/expired/);
+    try {
+      resumeParkedRunWithSignal(expired, 'ok');
+      expect.unreachable('Expected DurableParkError');
+    } catch (err) {
+      expect(err).toBeInstanceOf(DurableParkError);
+      expect((err as DurableParkError).code).toBe('park_expired');
+    }
+
     expect(() => resumeParkedRunWithSignal(ticket, '   ')).toThrow(/Signal payload required/);
+    try {
+      resumeParkedRunWithSignal(ticket, '   ');
+      expect.unreachable('Expected DurableParkError');
+    } catch (err) {
+      expect(err).toBeInstanceOf(DurableParkError);
+      expect((err as DurableParkError).code).toBe('invalid_signal');
+    }
   });
 
   it('inserts typed gap item, keeps newest maxWindow entries, and bounds 200k-char entry summaries', () => {

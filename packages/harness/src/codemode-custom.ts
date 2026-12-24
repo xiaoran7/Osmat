@@ -23,7 +23,7 @@ const MAX_CONSOLE_LINES = 20;
 const MAX_CONSOLE_LINE_CHARS = 240;
 
 const FORBIDDEN_IDENTIFIER_RE =
-  /\b(import|eval|Function|AsyncFunction|GeneratorFunction|AsyncGeneratorFunction|Reflect|WebAssembly|Worker|SharedWorker|XMLHttpRequest|WebSocket|localStorage|sessionStorage|indexedDB|setTimeout|setInterval|setImmediate|queueMicrotask|MessageChannel|BroadcastChannel|FinalizationRegistry|WeakRef)\b/;
+  /\b(import|eval|Function|AsyncFunction|GeneratorFunction|AsyncGeneratorFunction|Reflect|WebAssembly|Worker|SharedWorker|XMLHttpRequest|WebSocket|localStorage|sessionStorage|indexedDB|setTimeout|setInterval|setImmediate|queueMicrotask|MessageChannel|BroadcastChannel|FinalizationRegistry|WeakRef|AbortSignal|AbortController)\b/;
 
 const FORBIDDEN_ESCAPE_RE =
   /__proto__|\bconstructor\b|\b(?:getPrototypeOf|setPrototypeOf|__defineGetter__|__defineSetter__|__lookupGetter__|__lookupSetter__|getOwnPropertyDescriptor|getOwnPropertyDescriptors)\b/;
@@ -288,6 +288,9 @@ function formatFinalOutput(value: unknown): string {
 
 async function runWithTimeout<T>(work: () => Promise<T>, timeoutMs: number, onTimeout: () => void): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const workPromise = work();
+  // Absorb late rejections after a timeout race so losing runners never trigger UnhandledRejection.
+  workPromise.catch(() => {});
   const timeoutPromise = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       onTimeout();
@@ -297,7 +300,7 @@ async function runWithTimeout<T>(work: () => Promise<T>, timeoutMs: number, onTi
     }, timeoutMs);
   });
   try {
-    return await Promise.race([work(), timeoutPromise]);
+    return await Promise.race([workPromise, timeoutPromise]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
@@ -328,6 +331,7 @@ export async function executeCustomCodemodeScript(
     'Function', 'Reflect', 'Proxy', 'WebAssembly', 'Buffer', 'require', 'module', 'exports',
     'setTimeout', 'setInterval', 'setImmediate', 'clearTimeout', 'clearInterval',
     'queueMicrotask', 'MessageChannel', 'BroadcastChannel', 'FinalizationRegistry', 'WeakRef',
+    'AbortSignal', 'AbortController',
   ] as const;
   const UNDEFINED_SHADOW_ARGS = new Array<undefined>(SHADOWED_GLOBALS.length).fill(undefined);
 
