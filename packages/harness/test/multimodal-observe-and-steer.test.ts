@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type {
+  GuardrailId,
   HarnessDecision,
-  LoopStreamEvent,
   ModelDescriptor,
   OsmatDiyProfile,
+  RunStreamSseEvent,
   WireStreamFn,
   WireTurnRequest,
   WireUserMessage,
@@ -48,13 +49,17 @@ const TEXT_ONLY_MODEL: ModelDescriptor = {
 };
 
 const BASE_DECISION: HarnessDecision = {
-  effectiveMode: 'pi-sovereign',
-  tier: 'frontier',
-  reasoningEffort: 'medium',
-  enabledGuards: [],
+  requestedMode: 'pi-sovereign',
+  resolvedMode: 'pi-sovereign',
+  executionPlane: 'workstation-remote',
+  recommendedEffort: 'medium',
   activeTools: ['phone_screen_observe'],
   deferredTools: [],
+  enabledGuards: [],
+  selfCompactionEnabled: false,
+  hashlineEnabled: false,
   rationale: ['unit-test'],
+  cacheStrategy: 'transcript-incremental-system',
 };
 
 const DIY_PROFILE: OsmatDiyProfile = {
@@ -95,18 +100,44 @@ function createStubWorkspace(): WorkspaceOperations {
       };
     },
     async writeFile({ path }) {
-      return { ok: true, path, bytesWritten: 0, lineCount: 0, created: true };
+      return {
+        ok: true,
+        path,
+        bytesWritten: 0,
+        lineCount: 0,
+        created: true,
+        lineEnding: 'LF',
+        diffStat: { additions: 0, deletions: 0, patch: '' },
+        nextReadToken: '',
+      };
     },
     async editFile({ path }) {
-      return { ok: false, path, error: 'not implemented' };
+      return {
+        ok: false,
+        path,
+        lineEndingPreserved: 'LF',
+        diffStat: { additions: 0, deletions: 0, patch: '' },
+        error: 'not implemented',
+      };
     },
-    async runShell() {
-      return { ok: true, exitCode: 0, stdout: 'ok', stderr: '', durationMs: 1 };
+    async execShell({ command }) {
+      return {
+        ok: true,
+        command,
+        exitCode: 0,
+        stdout: 'ok',
+        stderr: '',
+        truncated: false,
+        durationMs: 1,
+        timedOut: false,
+        treeKilled: false,
+        windowsHideApplied: false,
+      };
     },
   };
 }
 
-async function runObserve(payload: Record<string, unknown>, enabledGuards: string[] = []) {
+async function runObserve(payload: Record<string, unknown>, enabledGuards: GuardrailId[] = []) {
   return dispatchExtendedProductionTool({
     call: {
       id: 'tc_obs',
@@ -121,8 +152,6 @@ async function runObserve(payload: Record<string, unknown>, enabledGuards: strin
     },
     memoryStore: new DeclarativeMemoryStore(),
     skillsRegistry: new SkillsRegistry(),
-    todos: [],
-    allowImages: true,
   });
 }
 
@@ -201,7 +230,7 @@ describe('phone_screen_observe MIME detection and propagation', () => {
 describe('image-only live steer retention in runAdaptiveAgentLoop', () => {
   async function runLoopWithSteer(model: ModelDescriptor, queuedSteer: WireUserMessage) {
     const requests: WireTurnRequest[] = [];
-    const events: LoopStreamEvent[] = [];
+    const events: RunStreamSseEvent[] = [];
     let drained = false;
     const prompt = 'Start task';
     const decision = routeTaskAndModel(model, analyzeTaskPrompt(prompt, 'desktop'), DIY_PROFILE, 'pi-sovereign');
@@ -218,7 +247,7 @@ describe('image-only live steer retention in runAdaptiveAgentLoop', () => {
           stopReason: 'tool_use',
           resolvedModel: model.id,
           resolvedProvider: model.provider,
-          usage: { inputTokens: 100, outputTokens: 20 },
+          usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 },
           ttftMs: 5,
         };
       }
@@ -231,7 +260,7 @@ describe('image-only live steer retention in runAdaptiveAgentLoop', () => {
         stopReason: 'end_turn',
         resolvedModel: model.id,
         resolvedProvider: model.provider,
-        usage: { inputTokens: 120, outputTokens: 15 },
+        usage: { inputTokens: 120, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 },
         ttftMs: 5,
       };
     };
