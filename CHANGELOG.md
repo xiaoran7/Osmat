@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · AgentHub 跨账号隔离加固（代次守卫、长轮询即时中断与指纹校验）
+
+- Android `MobileNodeRelayWorker` 接入 `resetGeneration` 执行前/上报前双重代次守卫，复用 `AgentHubGatewayClient.proxyJson()` 的 `onAbortableConnection` 注册与清理机制在切号/停止时即时断开对应 socket，并新增有界 `command_id` 去重缓存（切号原子清空）。
+- Android `PcSessionContextSupport` 统一入口在折叠与 8 会话保留上限前先按 AgentHub `origin` 与 `authFingerprint` 过滤（含旧账号标签与无标签历史、兼容 `reset: true` 重置游标），`OnDeviceAgentRunner` 写入 `pc_control` 账号标签，`OnDeviceContextTools`、`SessionStoreSupport` 与 `OnDeviceAgentHelpers` 全链路透传账号域。
+- Desktop `/v1/product/settings` 在 AgentHub 网关地址或凭据变更时同步失效 `localRunnerDirect` 与 `runnerSidecar` 缓存；`index.ts` Tailnet 路由查询与 `routes-agenthub-v3.ts` `/hello` 绑定校验统一传入 `expectedAuthFingerprint`。
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
