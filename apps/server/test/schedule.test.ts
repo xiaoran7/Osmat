@@ -50,6 +50,11 @@ describe('schedule-core', () => {
     expect(() => normalizeSchedule('cron', '0 9 * * *', 'Mars/Base', now)).toThrow(/时区/);
     expect(() => normalizeSchedule('at', '2026-12-26T09:00', 'UTC', now)).toThrow(/时区/);
     expect(() => normalizeSchedule('at', '2026-12-24T09:00:00Z', 'UTC', now)).toThrow(/过去/);
+    for (const date of ['2027-02-29T09:00', '2027-02-30T09:00', '2027-04-31T09:00', '2027-01-01T24:00']) {
+      expect(() => normalizeSchedule('at', `${date}:00+08:00`, 'UTC', now), date).toThrow(/不存在/);
+    }
+    expect(normalizeSchedule('at', '2028-02-29T09:00:00+08:00', 'UTC', now)).toBe('2028-02-29T01:00:00.000Z');
+    expect(normalizeSchedule('at', '2027-02-28T23:59:59-05:00', 'UTC', now)).toBe('2027-03-01T04:59:59.000Z');
     expect(() => parseDuration('30s')).toThrow();
     expect(normalizeSchedule('at', '20m', 'UTC', now)).toBe('2026-12-25T00:20:00.000Z');
     expect(nextRun('every', '1h30m', 'UTC', now)).toBe(now + 90 * 60_000);
