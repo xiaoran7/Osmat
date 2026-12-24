@@ -16,6 +16,7 @@ import {
   parseGeminiGenerateContentSse,
   resolveGeminiStreamUrl,
 } from './wire-gemini.js';
+import { createAnthropicToolIdNormalizer } from './wire-protocol-helpers.js';
 import {
   describeFetchError,
   OSMAT_FRESH_SOCKET_SYMBOL,
@@ -74,9 +75,9 @@ function supportsOpenAiReasoningContentField(modelId: string, endpointBase: stri
   return true;
 }
 
-function isOpenAiReasoningModel(modelId: string, reasoningFlag: boolean): boolean {
-  if (reasoningFlag) return true;
-  const bare = modelId.includes('/') ? modelId.slice(modelId.indexOf('/') + 1) : modelId;
+function isOpenAiReasoningModel(modelId: string): boolean {
+  const slash = modelId.lastIndexOf('/');
+  const bare = slash >= 0 ? modelId.slice(slash + 1) : modelId;
   return /^(o1|o3|o4|gpt-5)/i.test(bare.trim());
 }
 
@@ -153,6 +154,14 @@ function toAnthropicBlocks(content: string | Array<Record<string, unknown>>): Ar
 function formatAnthropicMessages(
   messages: WireConversationMessage[],
 ): Array<Record<string, unknown>> {
+  const rawToolIds: string[] = [];
+  for (const msg of messages) {
+    if (msg.role === 'tool_result') rawToolIds.push(msg.toolCallId);
+    else if (msg.role === 'assistant' && msg.toolCalls) {
+      for (const tc of msg.toolCalls) rawToolIds.push(tc.id);
+    }
+  }
+  const normalizeToolId = createAnthropicToolIdNormalizer(rawToolIds);
   const out: Array<{ role: 'user' | 'assistant'; content: string | Array<Record<string, unknown>> }> = [];
 
   const pushOrMerge = (role: 'user' | 'assistant', content: string | Array<Record<string, unknown>>): void => {
@@ -180,7 +189,7 @@ function formatAnthropicMessages(
         const imgBlocks = toAnthropicImageBlocks(tr.images);
         blocks.push({
           type: 'tool_result',
-          tool_use_id: tr.toolCallId,
+          tool_use_id: normalizeToolId(tr.toolCallId),
           content:
             imgBlocks.length > 0
               ? [...(tr.content.trim().length > 0 ? [{ type: 'text', text: tr.content }] : []), ...imgBlocks]
@@ -225,7 +234,7 @@ function formatAnthropicMessages(
         for (const tc of msg.toolCalls ?? []) {
           blocks.push({
             type: 'tool_use',
-            id: tc.id,
+            id: normalizeToolId(tc.id),
             name: tc.name,
             input: tc.parseError ? {} : (tc.input ?? {}),
           });
@@ -421,10 +430,16 @@ export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<str
     } else if (msg.role === 'assistant') {
       if (msg.toolCalls && msg.toolCalls.length > 0) {
         const emitReasoningContent = supportsOpenAiReasoningContentField(request.model.id, request.endpointBase);
+        const reasoningContent =
+          msg.thinking ||
+          (msg.thinkingBlocks
+            ?.map((tb) => (tb.type === 'thinking' ? tb.thinking : ''))
+            .filter(Boolean)
+            .join('') ?? '');
         messages.push({
           role: 'assistant',
           content: msg.content || null,
-          ...(emitReasoningContent && msg.thinking ? { reasoning_content: msg.thinking } : {}),
+          ...(emitReasoningContent && reasoningContent ? { reasoning_content: reasoningContent } : {}),
           tool_calls: msg.toolCalls.map((tc) => ({
             id: tc.id,
             type: 'function',
@@ -467,7 +482,8 @@ export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<str
     })),
   );
 
-  const isReasoning = isOpenAiReasoningModel(request.model.id, request.model.reasoning);
+  const isOpenAiReasoning = isOpenAiReasoningModel(request.model.id);
+  const supportsReasoningEffort = request.model.reasoning || isOpenAiReasoning;
   const effort = request.effort;
   const maxOut = request.maxOutputTokens !== undefined && request.maxOutputTokens > 0 ? request.maxOutputTokens : undefined;
 
@@ -477,9 +493,9 @@ export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<str
     stream_options: { include_usage: true },
     messages,
     ...(tools.length > 0 ? { tools } : {}),
-    ...(isReasoning && effort && request.model.supportedEfforts.includes(effort) ? { reasoning_effort: effort } : {}),
+    ...(supportsReasoningEffort && effort && request.model.supportedEfforts.includes(effort) ? { reasoning_effort: effort } : {}),
     ...(maxOut !== undefined
-      ? (isReasoning ? { max_completion_tokens: maxOut } : { max_tokens: maxOut })
+      ? (isOpenAiReasoning ? { max_completion_tokens: maxOut } : { max_tokens: maxOut })
       : {}),
   };
 }

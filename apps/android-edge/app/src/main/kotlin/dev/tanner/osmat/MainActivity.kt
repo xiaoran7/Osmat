@@ -35,6 +35,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
 import dev.tanner.osmat.keepalive.FloatingFileChooserCoordinator
 import dev.tanner.osmat.keepalive.LoopbackControlServer
 import dev.tanner.osmat.keepalive.OsmatKeepAliveService
@@ -337,6 +338,11 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
+    }
+
+    internal fun pauseWebViewIfStopped() {
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        webView?.let { wv -> runCatching { wv.onPause(); wv.pauseTimers() } }
     }
 
     override fun onTrimMemory(level: Int) {

@@ -1,25 +1,32 @@
 package dev.tanner.osmat
 
 import com.sun.net.httpserver.HttpServer
+import dev.tanner.osmat.keepalive.LoopbackControlServer
 import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.HttpURLConnection
 import java.net.InetSocketAddress
+import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * JVM unit tests for Android Edge Magpie response validation, forceRefresh cache consistency,
@@ -137,6 +144,130 @@ class MagpieParityValidationTest {
             assertEquals(1200L, openai30d["byModel"]!!.jsonArray[0].jsonObject["totalTokens"]?.jsonPrimitive?.longOrNull)
         } finally {
             server.stop(0); pool.shutdownNow()
+        }
+    }
+
+    private fun httpRequest(port: Int, method: String, path: String, bodyJson: String? = null): Pair<Int, String> {
+        val conn = (URI("http://127.0.0.1:$port$path").toURL().openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            if (bodyJson != null) {
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                outputStream.use { it.write(bodyJson.toByteArray(StandardCharsets.UTF_8)) }
+            }
+        }
+        val code = conn.responseCode
+        val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+            ?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+        conn.disconnect()
+        return code to text
+    }
+
+    @Test
+    fun `routes reusePrimaryEndpoint strictly to primaryBase, honors probe override, evicts failed forceRefresh cache, and validates MCP args and path encoding`() {
+        val primaryAuth = AtomicReference<String?>(null)
+        val customAuth = AtomicReference<String?>(null)
+        val lastMcpBody = AtomicReference<String?>(null)
+        val primaryDown = AtomicBoolean(false)
+
+        val primarySrv = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val customSrv = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            primarySrv.createContext("/") { ex ->
+                primaryAuth.set(ex.requestHeaders.getFirst("Authorization"))
+                if (primaryDown.get()) {
+                    ex.sendResponseHeaders(500, -1); ex.close(); return@createContext
+                }
+                val path = ex.requestURI.path
+                val payload = when {
+                    path == "/api/hello" -> """{"service":"magpie","version":"primary"}"""
+                    path == "/v1/magpie/mcp" -> """{"servers":["web search","code-tools"]}"""
+                    path == "/v1/magpie/mcp/code-tools" -> {
+                        lastMcpBody.set(ex.requestBody.bufferedReader(StandardCharsets.UTF_8).use { it.readText() })
+                        """{"jsonrpc":"2.0","id":"1","result":{"content":[{"type":"text","text":"MCP_OK"}]}}"""
+                    }
+                    else -> """{"ok":true}"""
+                }
+                val b = payload.toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
+            }
+            customSrv.createContext("/") { ex ->
+                customAuth.set(ex.requestHeaders.getFirst("Authorization"))
+                val b = """{"service":"magpie","version":"custom"}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
+            }
+            primarySrv.start(); customSrv.start()
+            val primaryUrl = "http://127.0.0.1:${primarySrv.address.port}"
+            val customUrl = "http://127.0.0.1:${customSrv.address.port}"
+
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey())
+            store.saveGatewayConfig(apiBaseUrl = primaryUrl, apiKey = "sk-primary-secret")
+            store.saveMagpiePluginConfig(
+                enabled = true,
+                reusePrimaryEndpoint = false,
+                baseUrl = customUrl,
+                apiKey = "sk-custom-secret",
+                enabledMcpServers = listOf("code-tools"),
+            )
+            val client = MagpieCloudGatewayClient(store)
+
+            // 1. Switching reusePrimaryEndpoint=true resolves strictly to primaryBase despite stale custom baseUrl
+            store.saveMagpiePluginConfig(reusePrimaryEndpoint = true)
+            val resolved = client.resolveEffectiveConnection()
+            assertEquals(primaryUrl, resolved.baseUrl)
+            assertEquals("sk-primary-secret", resolved.apiKey)
+
+            LoopbackControlServer(requestedPort = 0, configStore = store).use { loopback ->
+                val port = loopback.start()
+
+                // 2. /probe honors reusePrimaryEndpoint override with same-origin credential isolation
+                store.saveMagpiePluginConfig(reusePrimaryEndpoint = false, baseUrl = customUrl, apiKey = "sk-custom-secret")
+                primaryAuth.set(null); customAuth.set(null)
+                val (probePrimCode, probePrimBody) = httpRequest(
+                    port, "POST", "/v1/plugins/magpie/probe",
+                    """{"reusePrimaryEndpoint":true,"baseUrl":"$customUrl"}""",
+                )
+                assertEquals(200, probePrimCode)
+                assertEquals(primaryUrl, Json.parseToJsonElement(probePrimBody).jsonObject["baseUrl"]?.jsonPrimitive?.content)
+                assertEquals("Bearer sk-primary-secret", primaryAuth.get())
+                assertNull(customAuth.get())
+
+                // Switch back to reusePrimaryEndpoint=true for dashboard & MCP checks
+                store.saveMagpiePluginConfig(reusePrimaryEndpoint = true)
+
+                // 3. Failed forceRefresh evicts prior cached dashboard so next non-forced read does not return stale ok:true
+                val (dOkCode, dOkBody) = httpRequest(port, "GET", "/v1/plugins/magpie/dashboard?window=24h")
+                assertEquals(200, dOkCode)
+                assertEquals(true, Json.parseToJsonElement(dOkBody).jsonObject["ok"]?.jsonPrimitive?.booleanOrNull)
+
+                primaryDown.set(true)
+                val (_, dRefBody) = httpRequest(port, "GET", "/v1/plugins/magpie/dashboard?window=24h&refresh=1")
+                assertEquals(false, Json.parseToJsonElement(dRefBody).jsonObject["ok"]?.jsonPrimitive?.booleanOrNull)
+                val (_, dAfterBody) = httpRequest(port, "GET", "/v1/plugins/magpie/dashboard?window=24h")
+                assertEquals(false, Json.parseToJsonElement(dAfterBody).jsonObject["ok"]?.jsonPrimitive?.booleanOrNull)
+                primaryDown.set(false)
+
+                // 4. GET /mcp encodes spaces as %20 (not '+') in path segments
+                val (mcpListCode, mcpListBody) = httpRequest(port, "GET", "/v1/plugins/magpie/mcp")
+                assertEquals(200, mcpListCode)
+                val serversArr = Json.parseToJsonElement(mcpListBody).jsonObject["servers"]!!.jsonArray
+                assertEquals("/v1/magpie/mcp/web%20search", serversArr[0].jsonObject["endpoint"]?.jsonPrimitive?.content)
+
+                // 5. POST /mcp/call coerces non-object arguments via objOrNull() to {}
+                lastMcpBody.set(null)
+                val (mcpCallCode, mcpCallBody) = httpRequest(
+                    port, "POST", "/v1/plugins/magpie/mcp/call",
+                    """{"server":"code-tools","tool":"ping","arguments":["not-an-object"]}""",
+                )
+                assertEquals(200, mcpCallCode)
+                assertTrue(mcpCallBody.contains("MCP_OK"))
+                val sentParams = Json.parseToJsonElement(lastMcpBody.get()!!).jsonObject["params"]!!.jsonObject
+                assertEquals(0, sentParams["arguments"]!!.jsonObject.size)
+            }
+        } finally {
+            primarySrv.stop(0); customSrv.stop(0)
         }
     }
 }

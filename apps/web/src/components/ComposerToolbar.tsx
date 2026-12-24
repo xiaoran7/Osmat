@@ -20,6 +20,10 @@ function voiceError(code: string) {
   }
 }
 
+export function canFinishDictation(phase: DictationPhase | null, preview: string): boolean {
+  return phase === 'listening' || (phase === 'processing' && Boolean(preview.trim()));
+}
+
 export function visibilityDictationAction(
   hidden: boolean,
   phase: DictationPhase | null,
@@ -137,6 +141,7 @@ export function useComposerVoice(
       onToast?.(copy[voiceError(code)]);
     }
   };
+  const canFinish = canFinishDictation(phase, preview);
   const controls = phase ? (
     <div className="composer-dictation">
       <button type="button" className="composer-tool-btn is-icon-only" onClick={cancel} aria-label={copy.cancel} title={copy.cancel}>
@@ -146,7 +151,7 @@ export function useComposerVoice(
         <Mic size={16} aria-hidden="true" />
         <span ref={previewRef}>{preview || copy[phase]}</span>
       </span>
-      <button type="button" className="remote-send-btn" disabled={phase !== 'listening'} onClick={finish}
+      <button type="button" className="remote-send-btn" disabled={!canFinish} onClick={() => { if (canFinish) finish(); }}
         aria-label={copy.finish} title={copy.finish}>
         <IconCheck />
       </button>

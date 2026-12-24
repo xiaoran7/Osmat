@@ -61,6 +61,10 @@ import { DEFAULT_PERMISSION, remotePermissionSettings, type ComposerPermission }
 import { isLaunchWorkspaceOversized, REMOTE_PAYLOAD_TOO_LARGE_ZH } from '../lib/composerSubmitPreflight';
 import { rememberedFolderLaunch, rememberRemoteSession } from './useRemoteComposerPreferences';
 import { buildSessionDraftScopeKey, type DraftScopeIdentity } from './useSharedDraft';
+import {
+  clearAllQuestionDrafts, deleteQuestionDraft, getOrCreateQuestionCmdId, settleQuestionDispatch,
+  type QuestionAnswerOutcome,
+} from './questionDraftStore';
 
 export { canApplyTurnStart };
 
@@ -152,6 +156,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     setLaunchingKey(null);
     retryingPromptIdsRef.current.clear();
     approvalCmdIdsRef.current.clear();
+    clearAllQuestionDrafts();
     if (candidateCmdIdsRef.current.size > 0) {
       sessionsRef.current = prunePendingCandidateSessions(sessionsRef.current, candidateCmdIdsRef.current);
       candidateCmdIdsRef.current.clear();
@@ -698,20 +703,22 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   );
 
   const answerQuestion = useCallback(
-    async (question: RemotePendingQuestion, answer: string | string[], runnerIdOverride?: string) => {
+    async (question: RemotePendingQuestion, answer: string | string[], runnerIdOverride?: string): Promise<QuestionAnswerOutcome> => {
       const owner = 'runnerId' in question && typeof question.runnerId === 'string' ? question.runnerId : '';
       const rid = owner || runnerIdOverride || activeSession?.runnerId || '';
       const runner = runners.find((r) => r.id === rid);
       const hostGen = runner?.hostGeneration || question.hostGeneration;
+      const guardKey = questionAttemptKey(rid, question);
       if (!rid || !question.hubSessionId || !hostGen || (runnerIdOverride && runnerIdOverride !== rid) ||
           (question.hostGeneration && hostGen !== question.hostGeneration)) {
+        if (rid && question.hostGeneration && hostGen && hostGen !== question.hostGeneration) deleteQuestionDraft(guardKey);
         void refreshSnapshot({ silent: true, forceHello: true });
         onToastRef.current('缺少 Runner 上下文，请稍候自动同步');
-        return false;
+        return 'failed';
       }
-      const guardKey = questionAttemptKey(rid, question);
-      if (!idempotencyRef.current.tryAcquire(guardKey)) return false;
+      if (!idempotencyRef.current.tryAcquire(guardKey)) return 'failed';
 
+      const clientCmdId = getOrCreateQuestionCmdId(guardKey, answer, makeClientCmdId);
       setResolvingIds((prev) => new Set(prev).add(guardKey));
       const epoch = activeConnectionEpochRef.current;
       let succeeded = false;
@@ -720,25 +727,22 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           action: 'answer_question',
           question_id: question.questionId,
           answer,
-        });
-        if (epoch !== activeConnectionEpochRef.current) return false;
-        const staleRace = !res.ok && res.errorCode === 'question_not_pending';
-        if (res.ok || staleRace || res.errorCode === 'question_unconfirmed' || res.errorCode === 'command_outcome_unknown') {
+        }, clientCmdId);
+        if (epoch !== activeConnectionEpochRef.current) return 'failed';
+        const settled = settleQuestionDispatch(guardKey, res);
+        succeeded = settled.succeeded;
+        if (settled.scheduleRefresh) {
           timersRef.current.schedule(`question:${rid}`, () => {
             void refreshSnapshot({ silent: true, forceHello: true });
             void refreshActiveHistory(false, { background: true });
           }, 500);
         }
-        if (res.ok || staleRace) {
-          succeeded = true;
-          triggerTactileFeedback(staleRace ? 'light' : 'confirm');
+        triggerTactileFeedback(settled.tactile);
+        if (settled.removeQuestion) {
           setGlobalQuestions(prev => removeQuestion(prev, rid, question.questionId, q => questionAttemptKey(rid, q) === guardKey));
-          onToastRef.current(staleRace ? '该提问已在其他端处理或已失效' : '已回复远端提问');
-          return true;
         }
-        triggerTactileFeedback('reject');
-        onToastRef.current(res.errorMessage ?? '工作站尚未确认回复送达');
-        return false;
+        if (settled.toast) onToastRef.current(settled.toast);
+        return settled.outcome;
       } finally {
         if (epoch === activeConnectionEpochRef.current) {
           idempotencyRef.current.release(guardKey, succeeded);

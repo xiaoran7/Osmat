@@ -99,12 +99,34 @@ self.addEventListener('push', (event) => {
   );
 });
 
+function isAuthSubRouteUrl(rawUrl) {
+  try {
+    const { pathname } = new URL(rawUrl, self.location.origin);
+    return (
+      pathname === '/verify-email' ||
+      pathname.startsWith('/verify-email/') ||
+      pathname === '/reset-password' ||
+      pathname.startsWith('/reset-password/')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function pickPreferredClient(clients) {
+  return (
+    clients.find((client) => client.focused) ||
+    clients.find((client) => client.visibilityState === 'visible') ||
+    clients[0]
+  );
+}
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const deepLink = buildNotificationDeepLink(event.notification.data);
   const targetUrl = normalizeSameOriginUrl(deepLink.url);
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clients) => {
       const sameOriginClients = clients.filter((client) => {
         try {
           return new URL(client.url).origin === self.location.origin;
@@ -112,22 +134,38 @@ self.addEventListener('notificationclick', (event) => {
           return false;
         }
       });
-      const targetClient =
-        sameOriginClients.find((client) => client.focused) ||
-        sameOriginClients.find((client) => client.visibilityState === 'visible') ||
-        sameOriginClients[0];
-      if (targetClient) {
-        if (typeof targetClient.postMessage === 'function') {
-          targetClient.postMessage({
+      const workbenchClients = [];
+      const authSubRouteClients = [];
+      for (const client of sameOriginClients) {
+        if (isAuthSubRouteUrl(client.url)) {
+          authSubRouteClients.push(client);
+        } else {
+          workbenchClients.push(client);
+        }
+      }
+      const workbenchClient = pickPreferredClient(workbenchClients);
+      if (workbenchClient) {
+        if (typeof workbenchClient.postMessage === 'function') {
+          workbenchClient.postMessage({
             type: OPEN_REMOTE_SESSION_MESSAGE,
             url: targetUrl,
             runnerId: deepLink.runnerId,
             sessionId: deepLink.sessionId,
           });
         }
-        return 'focus' in targetClient ? targetClient.focus() : undefined;
+        return typeof workbenchClient.focus === 'function' ? workbenchClient.focus() : undefined;
       }
-      if (self.clients.openWindow) {
+      const authClient = pickPreferredClient(authSubRouteClients);
+      if (authClient && typeof authClient.navigate === 'function') {
+        try {
+          const navigatedClient = await authClient.navigate(targetUrl);
+          const clientToFocus = navigatedClient || authClient;
+          return typeof clientToFocus.focus === 'function' ? clientToFocus.focus() : undefined;
+        } catch {
+          // Fall back to openWindow when navigate throws or rejects.
+        }
+      }
+      if (typeof self.clients.openWindow === 'function') {
         return self.clients.openWindow(targetUrl);
       }
       return undefined;
