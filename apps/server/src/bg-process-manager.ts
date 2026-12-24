@@ -10,14 +10,13 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve } from 'node:path';
 import type { WireToolSchema } from '@osmat/protocol';
+import { CATASTROPHIC_SHELL_RE } from '@osmat/harness';
 import { killProcessTreeSafe } from './process-tree.js';
 
 const MAX_CONCURRENT_TASKS = 6;
 const MAX_RETAINED_TASKS = 24;
 const MAX_LOG_BYTES = 256 * 1024;
 const FORBIDDEN_CWD_SEGMENTS = new Set(['.git', '.osmat', '.osmat-data', '.ssh']);
-const CATASTROPHIC_BG_CMD_RE =
-  /(?:\brm\s+-[a-z]*(?:r[a-z]*f|f[a-z]*r)\s+(?:\/|\*|[a-z]:\\?)(?:\s|$)|\b(?:format-volume|format\s+[a-z]:|mkfs(?:\.[a-z0-9]+)?|shutdown\s+(?:\/[sr]|-[hr])|reboot|poweroff|reg\s+delete\s+hklm|diskpart)\b)/i;
 
 export interface BackgroundTaskSnapshot {
   taskId: string;
@@ -137,7 +136,7 @@ export class BackgroundProcessManager {
   }): { ok: true; task: BackgroundTaskSnapshot } | { ok: false; error: string } {
     const command = params.command.trim();
     if (!command) return { ok: false, error: 'Non-empty command is required.' };
-    if (CATASTROPHIC_BG_CMD_RE.test(command)) {
+    if (CATASTROPHIC_SHELL_RE.test(command)) {
       return { ok: false, error: 'Refused catastrophic command in background task runner.' };
     }
     const activeCount = Array.from(this.tasks.values()).filter((t) => t.status === 'running').length;

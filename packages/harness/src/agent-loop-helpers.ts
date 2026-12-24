@@ -24,8 +24,8 @@ import { ESTIMATED_TOKENS_PER_IMAGE, estimateEntryTokens, projectSessionBranch }
 
 const FOLD_CHAR_THRESHOLD = 240;
 
-const CATASTROPHIC_SHELL_RE =
-  /(?:\b(?:format-volume|diskpart|mkfs(?:\.[a-z0-9]+)?|shutdown\s+\/[sr]|bcdedit|cipher\s+\/w)\b|\brm\s+(?:-[a-z]*[rf][a-z]*\s+-[a-z]*[rf][a-z]*|-[a-z]*(?:rf|fr)[a-z]*|--recursive\s+--force|--force\s+--recursive)\s+(?:\/(?:\s|$|\*)|\*|[a-z]:\\?(?:\s|$))|\bdel\s+(?:\/[fsq]\s+){2,}[a-z]:\\|\bremove-item\b[^\n]*(?:-recurse[^\n]*[a-z]:\\|[a-z]:\\[^\n]*-recurse))/i;
+export const CATASTROPHIC_SHELL_RE =
+  /(?:\b(?:format-volume|diskpart|mkfs(?:\.[a-z0-9]+)?|shutdown\s+(?:\/[sr]|-[hr])|reboot|poweroff|reg\s+delete\s+hklm|bcdedit|cipher\s+\/w)\b|\bformat\s+[a-z]:|\brm\s+(?:-[a-z]*[rf][a-z]*\s+-[a-z]*[rf][a-z]*|-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*|--recursive\s+--force|--force\s+--recursive)\s+(?:\/(?:\s|$|\*)|\*|[a-z]:\\?(?:\s|$))|\bdel\s+(?:\/[fsq]\s+){2,}[a-z]:\\|\bremove-item\b[^\n]*(?:-recurse[^\n]*[a-z]:\\|[a-z]:\\[^\n]*-recurse))/i;
 
 const HIGH_RISK_SHELL_RE =
   /(?:\b(?:rm\s+-[a-z]*r|remove-item\b[^\n]*-recurse|del\s+\/s|rmdir\s+\/s|git\s+push\b|git\s+reset\s+--hard\b|git\s+clean\s+-[a-z]*f|reg\s+(?:add|delete)|sc(?:\.exe)?\s+(?:stop|delete|config)|stop-process\b|taskkill\b|netsh\b|icacls\b|takeown\b|schtasks\b|curl\b[^\n]*(?:-X\s*(?:POST|PUT|DELETE|PATCH)|--data|-d\s)|invoke-webrequest\b[^\n]*-method\s+(?:post|put|delete|patch))\b)/i;
@@ -458,7 +458,14 @@ export function evaluateToolApprovalRequirement(params: {
   sessionAllowedTools: Set<string>;
 }): Omit<ToolApprovalRequest, 'toolCallId' | 'toolName' | 'input'> | null {
   const { call, policy, sessionAllowedTools } = params;
-  const cmd = call.name === 'exec_shell' || call.name === 'termux_exec' ? String(call.input.command ?? '') : '';
+  const isBgStart =
+    call.name === 'bg_process' &&
+    typeof call.input.action === 'string' &&
+    call.input.action.trim() === 'start';
+  const cmd =
+    call.name === 'exec_shell' || call.name === 'termux_exec' || isBgStart
+      ? String(call.input.command ?? '')
+      : '';
 
   if (cmd && CATASTROPHIC_SHELL_RE.test(cmd)) {
     return {
