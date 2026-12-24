@@ -40,6 +40,13 @@ vi.mock('react', async () => {
       };
       return [hookState.slots[idx] as T, setState] as const;
     },
+    useRef: <T,>(initial: T) => {
+      const idx = hookState.cursor++;
+      if (!(idx in hookState.slots)) {
+        hookState.slots[idx] = { current: initial };
+      }
+      return hookState.slots[idx] as { current: T };
+    },
     useCallback: <T extends (...args: never[]) => unknown>(fn: T) => fn,
     useEffect: (effect: () => void) => {
       hookState.effects.push(effect);
@@ -664,5 +671,118 @@ describe('WindowsLiveDriverCard receipt ok-gating and stale receipt clearing', (
     expect(view.html).toContain(lockMsg);
     expect(view.html).not.toContain('当前未检出可协同的可见桌面窗口');
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('discards stale in-flight UIA inspect and capture receipts that resolve after a DESKTOP_LOCKED refresh', async () => {
+    const notepad = makeWindow({ hwnd: 101, exeName: 'notepad.exe' });
+    const host = makeHostStatus();
+    const lockMsg = 'DESKTOP_LOCKED: 请在电脑上解锁 Windows 后重试。';
+
+    let windowsPayload: Record<string, unknown> = {
+      ok: true,
+      driverAvailable: true,
+      windows: [notepad],
+    };
+    let resolvePendingUia: ((res: Response) => void) | null = null;
+    let resolvePendingCapture: ((res: Response) => void) | null = null;
+
+    globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/v1/desktop/host-status')) return Promise.resolve(jsonResponse({ ...host, report: host }));
+      if (url.includes('/v1/desktop/windows')) return Promise.resolve(jsonResponse(windowsPayload));
+      if (url.includes('/v1/desktop/inspect-uia')) {
+        return new Promise<Response>((resolve) => {
+          resolvePendingUia = resolve;
+        });
+      }
+      if (url.includes('/v1/desktop/capture-window')) {
+        return new Promise<Response>((resolve) => {
+          resolvePendingCapture = resolve;
+        });
+      }
+      return Promise.resolve(new Response('', { status: 404 }));
+    }) as typeof fetch;
+
+    // 1. Initial unlocked render with notepad visible
+    let view = renderCard();
+    for (const fx of hookState.effects) fx();
+    await flushMicrotasks();
+    view = renderCard();
+    expect(view.html).toContain('notepad.exe');
+
+    // 2. Start UIA inspect but keep the response pending
+    const inspectBtn = findButtonByText(view.tree, '读取元素');
+    expect(inspectBtn).not.toBeNull();
+    inspectBtn?.props.onClick?.();
+    await flushMicrotasks();
+    expect(resolvePendingUia).not.toBeNull();
+
+    // 3. Refresh receives DESKTOP_LOCKED while UIA request is still in-flight
+    windowsPayload = { ok: false, driverAvailable: true, windows: [], error: lockMsg };
+    await clickButton(view.tree, '刷新窗口');
+    view = renderCard();
+    expect(view.html).toContain('桌面已锁屏');
+    expect(view.html).toContain(lockMsg);
+    expect(view.html).not.toContain('窗口元素 · notepad.exe');
+
+    // 4. Release the stale UIA success response -> must NOT reappear alongside lock alert
+    resolvePendingUia!(
+      jsonResponse({
+        ok: true,
+        hwnd: 101,
+        epoch: 1,
+        foregroundUnchanged: true,
+        nodeCount: 1,
+        nodes: [{
+          refId: '@e1',
+          epoch: 1,
+          name: '陈旧节点',
+          controlType: 'Document',
+          automationId: 'Editor',
+          rect: { left: 0, top: 0, width: 400, height: 300 },
+          supportsInvoke: false,
+          supportsValue: true,
+          isPassword: false,
+        }],
+      } satisfies DesktopUiaInspectionResult),
+    );
+    await flushMicrotasks();
+    view = renderCard();
+    expect(view.html).toContain('桌面已锁屏');
+    expect(view.html).toContain(lockMsg);
+    expect(view.html).not.toContain('窗口元素 · notepad.exe');
+    expect(view.html).not.toContain('陈旧节点');
+
+    // 5. Unlock -> start capture -> lock again -> unlock -> release pre-lock capture (ABA check)
+    windowsPayload = { ok: true, driverAvailable: true, windows: [notepad] };
+    await clickButton(view.tree, '刷新窗口');
+    view = renderCard();
+    const captureBtn = findButtonByText(view.tree, '截图');
+    expect(captureBtn).not.toBeNull();
+    captureBtn?.props.onClick?.();
+    await flushMicrotasks();
+    expect(resolvePendingCapture).not.toBeNull();
+
+    windowsPayload = { ok: false, driverAvailable: true, windows: [], error: lockMsg };
+    await clickButton(view.tree, '刷新窗口');
+    windowsPayload = { ok: true, driverAvailable: true, windows: [notepad] };
+    await clickButton(view.tree, '刷新窗口');
+
+    resolvePendingCapture!(
+      jsonResponse({
+        ok: true,
+        hwnd: 101,
+        width: 1280,
+        height: 720,
+        bytesWritten: 24576,
+        outputPath: 'captures/stale-101.bmp',
+        foregroundUnchanged: true,
+      } satisfies DesktopPrintWindowResult),
+    );
+    await flushMicrotasks();
+    view = renderCard();
+    expect(view.html).toContain('notepad.exe');
+    expect(view.html).not.toContain('后台截图 · notepad.exe');
+    expect(view.html).not.toContain('captures/stale-101.bmp');
   });
 });
