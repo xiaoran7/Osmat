@@ -7,8 +7,8 @@
  */
 import { memo, useEffect, useRef, useState } from 'react';
 import type { ParsedDiffLine } from '../lib/universalDiffParser';
+import { createCopyFeedbackController } from './AgentHubMessageCard';
 import { IconCheck, IconCopy } from './Icons';
-import { copyTextUniversal } from './MarkdownView';
 
 export interface UnifiedDiffViewerProps {
   lines: ReadonlyArray<ParsedDiffLine>;
@@ -29,16 +29,13 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
 }: UnifiedDiffViewerProps) {
   const [expandedAll, setExpandedAll] = useState(false);
   const [copied, setCopied] = useState(false);
-  const copyTimerRef = useRef<number | null>(null);
-  const mountedRef = useRef(true);
+  const copyCtrlRef = useRef<ReturnType<typeof createCopyFeedbackController> | null>(null);
   useEffect(() => {
-    mountedRef.current = true;
+    const ctrl = createCopyFeedbackController(setCopied);
+    copyCtrlRef.current = ctrl;
     return () => {
-      mountedRef.current = false;
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
-      }
+      ctrl.dispose();
+      if (copyCtrlRef.current === ctrl) copyCtrlRef.current = null;
     };
   }, []);
 
@@ -51,15 +48,7 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
   const handleCopy = () => {
     const raw = patch ?? lines.map((l) => l.text).join('\n');
     if (!raw) return;
-    void copyTextUniversal(raw).then((ok) => {
-      if (!ok || !mountedRef.current) return;
-      setCopied(true);
-      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = window.setTimeout(() => {
-        copyTimerRef.current = null;
-        setCopied(false);
-      }, 1500);
-    });
+    void copyCtrlRef.current?.copy(raw, 'diff');
   };
 
   return (

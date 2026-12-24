@@ -20,6 +20,18 @@ function voiceError(code: string) {
   }
 }
 
+export function visibilityDictationAction(
+  hidden: boolean,
+  phase: DictationPhase | null,
+  preview: string,
+  hasAndroidBridge: boolean,
+): 'ignore' | 'finish' | 'cancel' {
+  if (!hidden) return 'ignore';
+  if (phase === 'starting' && hasAndroidBridge) return 'ignore';
+  if (preview.trim() || hasAndroidBridge) return 'finish';
+  return 'cancel';
+}
+
 export function useComposerVoice(
   scope: string | null, textareaRef: RefObject<HTMLTextAreaElement | null>, locale: OsmatLocale,
   onChange: (value: string) => void, onToast?: (message: string) => void,
@@ -27,6 +39,7 @@ export function useComposerVoice(
   const copy = MESSAGES[locale].dictation;
   const session = useRef<DictationSession | null>(null);
   const previewRef = useRef<HTMLSpanElement | null>(null);
+  const previewTextRef = useRef('');
   const [phase, setPhase] = useState<DictationPhase | null>(null);
   const [preview, setPreview] = useState('');
   const active = phase !== null;
@@ -34,11 +47,17 @@ export function useComposerVoice(
   const reset = useCallback(() => {
     const current = session.current;
     session.current = null;
+    previewTextRef.current = '';
     setPhase(null);
     setPreview('');
     return current;
   }, []);
   const cancel = useCallback(() => reset()?.cancel(), [reset]);
+  const finish = useCallback(() => {
+    if (!session.current) return;
+    setPhase('processing');
+    session.current.stop();
+  }, []);
   useLayoutEffect(() => cancel, [scope, locale, cancel]);
   useLayoutEffect(() => {
     const label = previewRef.current;
@@ -58,7 +77,14 @@ export function useComposerVoice(
       }
     };
     const onVisibility = () => {
-      if (document.hidden && !(phase === 'starting' && 'OsmatAndroidBridge' in window)) cancel();
+      const action = visibilityDictationAction(
+        document.hidden,
+        phase,
+        previewTextRef.current,
+        'OsmatAndroidBridge' in window,
+      );
+      if (action === 'finish') finish();
+      else if (action === 'cancel') cancel();
     };
     document.addEventListener('visibilitychange', onVisibility);
     document.addEventListener('keydown', onKey, true);
@@ -69,7 +95,7 @@ export function useComposerVoice(
       document.removeEventListener('keydown', onKey, true);
       window.removeEventListener('pagehide', cancel);
     };
-  }, [active, phase, cancel, textareaRef]);
+  }, [active, phase, cancel, finish, textareaRef]);
 
   const start = () => {
     if (!scope || session.current) return;
@@ -78,6 +104,7 @@ export function useComposerVoice(
       const current = startDictation(dictationLanguage(locale, navigator.languages), event => {
         if (session.current !== current) return;
         if (event.phase === 'partial') {
+          previewTextRef.current = event.text;
           setPreview(event.text);
         } else if (event.phase === 'final' || event.phase === 'error') {
           reset();
@@ -109,10 +136,6 @@ export function useComposerVoice(
       if (code === 'unsupported') textareaRef.current?.focus();
       onToast?.(copy[voiceError(code)]);
     }
-  };
-  const finish = () => {
-    setPhase('processing');
-    session.current?.stop();
   };
   const controls = phase ? (
     <div className="composer-dictation">

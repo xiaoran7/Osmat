@@ -8,6 +8,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 pub const DEFAULT_RUNNER_PORT: u16 = 4200;
@@ -89,6 +90,16 @@ pub fn osmat_home_root() -> PathBuf {
 }
 
 pub fn osmat_runner_home_dir() -> PathBuf {
+    if let Some(raw) = env::var_os("OSMAT_RUNNER_DIR") {
+        if let Some(s) = raw.to_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        } else if !raw.is_empty() {
+            return PathBuf::from(raw);
+        }
+    }
     osmat_home_root().join("runner")
 }
 
@@ -116,6 +127,47 @@ fn read_json_object(path: &Path) -> Option<serde_json::Map<String, serde_json::V
     let raw = fs::read_to_string(path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
     val.as_object().cloned()
+}
+
+fn read_valid_runner_json(
+    path: &Path,
+    require_device_id: bool,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let obj = read_json_object(path)?;
+    if require_device_id && read_non_empty_str(Some(&obj), &["device_id"]).is_none() {
+        return None;
+    }
+    Some(obj)
+}
+
+pub fn has_valid_runner_identity(osmat_dir: &Path) -> bool {
+    read_valid_runner_json(&osmat_dir.join("identity.json"), true).is_some()
+}
+
+fn write_atomic_bytes(dst: &Path, content: &[u8]) -> std::io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = dst.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+    if let Err(err) = fs::write(&tmp, content) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn align_mtime_if_newer(src: &Path, dst: &Path) {
+    if let (Some(src_mtime), Some(dst_mtime)) = (file_mtime(src), file_mtime(dst)) {
+        if src_mtime > dst_mtime {
+            if let Ok(file) = fs::File::options().write(true).open(dst) {
+                let _ = file.set_modified(src_mtime);
+            }
+        }
+    }
 }
 
 fn read_non_empty_str(
@@ -169,6 +221,10 @@ fn read_freshest_json(
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     let osmat_path = osmat_dir.join(file);
     let legacy_path = legacy_dir.join(file);
+    if file == "identity.json" {
+        return read_valid_runner_json(&osmat_path, true)
+            .or_else(|| read_valid_runner_json(&legacy_path, true));
+    }
     let osmat_exists = osmat_path.is_file();
     let legacy_exists = legacy_path.is_file();
     if osmat_exists && legacy_exists && is_file_strictly_newer(&legacy_path, &osmat_path) {
@@ -224,8 +280,15 @@ pub fn inspect_runner_meta(osmat_dir: &Path, legacy_dir: &Path) -> RunnerPublicM
     let legacy_migration_available = TRACKED_RUNNER_FILES.iter().any(|f| {
         let legacy_path = legacy_dir.join(f);
         let osmat_path = osmat_dir.join(f);
-        legacy_path.is_file()
-            && (!osmat_path.is_file() || is_file_strictly_newer(&legacy_path, &osmat_path))
+        let is_identity = *f == "identity.json";
+        if read_valid_runner_json(&legacy_path, is_identity).is_none() {
+            return false;
+        }
+        let osmat_valid = read_valid_runner_json(&osmat_path, is_identity).is_some();
+        if is_identity {
+            return !osmat_valid;
+        }
+        !osmat_valid || is_file_strictly_newer(&legacy_path, &osmat_path)
     });
 
     let (active_dir, config_source) = if osmat_has_any {
@@ -245,7 +308,7 @@ pub fn inspect_runner_meta(osmat_dir: &Path, legacy_dir: &Path) -> RunnerPublicM
     let bound_gateway =
         read_non_empty_str(binding.as_ref(), &["gateway", "server", "gateway_url", "gatewayUrl"]);
     let preferred_gateways = read_string_array(binding.as_ref(), "preferred_gateways");
-    let unified_home_active = osmat_dir.join("identity.json").is_file();
+    let unified_home_active = has_valid_runner_identity(osmat_dir);
 
     RunnerPublicMeta {
         device_id,
@@ -271,14 +334,30 @@ pub fn migrate_legacy_config_between(osmat_dir: &Path, legacy_dir: &Path) -> (Ve
         if !src.is_file() {
             continue;
         }
-        if dst.is_file() && !is_file_strictly_newer(&src, &dst) {
+        if src == dst {
             skipped.push(file.to_string());
             continue;
         }
-        if fs::copy(&src, &dst).is_ok() {
-            migrated.push(file.to_string());
-        } else {
+        let is_identity = file == "identity.json";
+        if read_valid_runner_json(&src, is_identity).is_none() {
             skipped.push(file.to_string());
+            continue;
+        }
+        let dst_valid = read_valid_runner_json(&dst, is_identity).is_some();
+        if is_identity && dst_valid {
+            skipped.push(file.to_string());
+            continue;
+        }
+        if !is_identity && dst_valid && !is_file_strictly_newer(&src, &dst) {
+            skipped.push(file.to_string());
+            continue;
+        }
+        match fs::read(&src).and_then(|bytes| write_atomic_bytes(&dst, &bytes)) {
+            Ok(()) => {
+                align_mtime_if_newer(&src, &dst);
+                migrated.push(file.to_string());
+            }
+            Err(_) => skipped.push(file.to_string()),
         }
     }
     (migrated, skipped)
@@ -295,9 +374,19 @@ pub fn migrate_legacy_runtime_state_between(
 
     let token_src = legacy_dir.join(LOCAL_WEB_TOKEN_FILE);
     let token_dst = osmat_dir.join(LOCAL_WEB_TOKEN_FILE);
-    if token_src.is_file() && (!token_dst.is_file() || is_file_strictly_newer(&token_src, &token_dst)) {
-        if fs::copy(&token_src, &token_dst).is_ok() {
-            migrated.push(LOCAL_WEB_TOKEN_FILE.to_string());
+    if token_src.is_file() && token_src != token_dst {
+        if let Ok(raw) = fs::read_to_string(&token_src) {
+            if !raw.trim().is_empty() {
+                let dst_has_token = fs::read_to_string(&token_dst)
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if !dst_has_token || is_file_strictly_newer(&token_src, &token_dst) {
+                    if write_atomic_bytes(&token_dst, raw.as_bytes()).is_ok() {
+                        align_mtime_if_newer(&token_src, &token_dst);
+                        migrated.push(LOCAL_WEB_TOKEN_FILE.to_string());
+                    }
+                }
+            }
         }
     }
 
@@ -368,7 +457,7 @@ pub fn is_ephemeral_workspace_path(path: &Path) -> bool {
 /// for first-time installs that have no legacy `~/.agenthub/identity.json` to migrate.
 pub fn ensure_runner_identity_initialized(binary_path: &Path, osmat_dir: &Path) -> Result<PathBuf, String> {
     let identity_path = osmat_dir.join("identity.json");
-    if identity_path.is_file() {
+    if read_valid_runner_json(&identity_path, true).is_some() {
         return Ok(identity_path);
     }
     fs::create_dir_all(osmat_dir).map_err(|e| format!("Failed to create runner dir: {e}"))?;
@@ -386,7 +475,7 @@ pub fn ensure_runner_identity_initialized(binary_path: &Path, osmat_dir: &Path) 
     let output = cmd
         .output()
         .map_err(|e| format!("Failed to run osmat-runner device init: {e}"))?;
-    if !output.status.success() || !identity_path.is_file() {
+    if !output.status.success() || read_valid_runner_json(&identity_path, true).is_none() {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if err.is_empty() {
             format!("osmat-runner device init exited with {:?}", output.status.code())

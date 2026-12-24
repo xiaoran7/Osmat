@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import type {
   HarnessMode,
@@ -21,6 +20,7 @@ import {
 import { formatToolContentForAcp, isMemoryToolName, redactMemoryToolInput } from './acp-memory-redaction.js';
 import {
   appendLoopEntriesToAcpHistory,
+  attachAcpStdioServer,
   normalizeAcpSessionId,
   redactAcpHistoryItems,
   resolveAcpSession,
@@ -220,6 +220,26 @@ export class OsmatAcpServer {
 
   getSession(sessionId: string): AcpSessionState | undefined {
     return resolveAcpSession(this.sessions, sessionId)?.session;
+  }
+
+  abortAllActiveRuns(): number {
+    const targetIds = new Set<string>([...this.activeAborts.keys(), ...this.sessionLocks.keys()]);
+    let abortedCount = 0;
+    const now = new Date().toISOString();
+    for (const sessionId of targetIds) {
+      this.cancelGenerations.set(sessionId, (this.cancelGenerations.get(sessionId) ?? 0) + 1);
+      const session = this.sessions.get(sessionId);
+      if (session) {
+        session.cancelled = true;
+        session.updatedAt = now;
+      }
+      const controller = this.activeAborts.get(sessionId);
+      if (controller) {
+        if (!controller.signal.aborted) controller.abort();
+        abortedCount += 1;
+      }
+    }
+    return abortedCount;
   }
 
   async handleRpcLine(line: string, onEmit?: (jsonLine: string) => void): Promise<string[]> {
@@ -520,15 +540,30 @@ export class OsmatAcpServer {
     let pendingTurnThinking = '';
     let release: (() => void) | undefined;
     try {
+      const requestedSlotId = typeof params.slotId === 'string' && params.slotId.trim() ? params.slotId.trim() : undefined;
+      const requestedCollabMode = parseDispatchMode(params.collabMode);
+      const target = collab.resolveRunWorkspaceTarget({
+        workspaceRoot: workspace.rootDir,
+        slotId: requestedSlotId,
+        collabMode: requestedCollabMode,
+      });
+      if (!target.ok) {
+        emit(formatRpcError(reqId, -32602, target.error));
+        return out;
+      }
+      const runWorkspace = target.effectiveRoot === workspace.rootDir
+        ? workspace
+        : this.resolveWorkspace(target.effectiveRoot, session.context.osmatHomeDir);
       const prep = collab.prepareRunWorkspace({
         runId: randomUUID(),
         sessionId: session.sessionId,
-        workspaceRoot: workspace.rootDir,
-        baseWorkspace: workspace,
+        workspaceRoot: runWorkspace.rootDir,
+        baseWorkspace: runWorkspace,
         agentLabel: 'osmat-acp',
         taskTitle: session.title,
-        collabMode: parseDispatchMode(params.collabMode),
+        collabMode: requestedCollabMode,
         writeScope: parseWriteScopeInput(params.writeScope),
+        slotId: requestedSlotId,
       });
       if (!prep.ok) {
         emit(formatRpcError(reqId, -32602, prep.error || 'Workspace collaboration lease rejected.'));
@@ -539,7 +574,7 @@ export class OsmatAcpServer {
       const refreshed = session.context.refreshWorkspaceContext();
       const hostHandlers = createServerHostToolHandlers({
         shellError: prep.shellError,
-        workspace,
+        workspace: runWorkspace,
         desktopBridge: this.desktopBridge,
         sessionId: session.sessionId,
         sessionCwds: this.sessionCwds,
@@ -552,11 +587,11 @@ export class OsmatAcpServer {
       const acpExtras = composeExtraToolRuntimes([
         buildLocalMcpToolsRuntime({
           osmatHomeDir: session.context.osmatHomeDir,
-          workspaceRoot: workspace.rootDir,
+          workspaceRoot: runWorkspace.rootDir,
           signal: abort.signal,
         }),
         buildBgProcessToolsRuntime({
-          workspaceRoot: workspace.rootDir, shellError: prep.shellError, readonly: prep.mode === 'readonly',
+          workspaceRoot: runWorkspace.rootDir, shellError: prep.shellError, readonly: prep.mode === 'readonly',
         }),
       ]);
       const loopRes = await runAdaptiveAgentLoop({
@@ -745,28 +780,5 @@ const isAcpMain =
 
 if (isAcpMain) {
   const acp = new OsmatAcpServer(undefined, { dataDir: process.env.OSMAT_DATA_DIR?.trim() || resolveDefaultOsmatHomeDir() });
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  let chain = Promise.resolve();
-  rl.on('line', (line) => {
-    // Fast-path bypass: `session/cancel` must abort an active streaming prompt immediately instead of waiting behind it in `chain`!
-    if (isCancelRpcLine(line)) {
-      void acp.handleRpcLine(line, (outLine) => {
-        process.stdout.write(`${outLine}\n`);
-      }).catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : 'ACP internal error';
-        process.stdout.write(`${formatRpcError(null, -32603, msg)}\n`);
-      });
-      return;
-    }
-    chain = chain
-      .then(async () => {
-        await acp.handleRpcLine(line, (outLine) => {
-          process.stdout.write(`${outLine}\n`);
-        });
-      })
-      .catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : 'ACP internal error';
-        process.stdout.write(`${formatRpcError(null, -32603, msg)}\n`);
-      });
-  });
+  attachAcpStdioServer(acp);
 }

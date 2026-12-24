@@ -390,6 +390,61 @@ fn find_openuu_binary() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+const BLOCKED_PUBLIC_RELAY_SUFFIXES: &[&str] = &[
+    "1kb.ren",
+    "openuu.org",
+    "iroh.network",
+    "iroh.link",
+    "iroh.computer",
+    "n0.computer",
+    "stun.l.google.com",
+    "stun.cloudflare.com",
+];
+
+pub fn sanitize_openuu_endpoint_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let scheme_end = if lower.starts_with("https://") {
+        8
+    } else if lower.starts_with("http://") {
+        7
+    } else if lower.starts_with("wss://") {
+        6
+    } else if lower.starts_with("ws://") {
+        5
+    } else {
+        return None;
+    };
+    let no_query = trimmed.split(&['?', '#'][..]).next().unwrap_or(trimmed);
+    let rest = &no_query[scheme_end..];
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return None;
+    }
+    let host_only = if let Some(inner) = authority.strip_prefix('[') {
+        let (host, after) = inner.split_once(']')?;
+        if !after.is_empty() && !after.starts_with(':') {
+            return None;
+        }
+        host
+    } else {
+        authority.split(':').next().unwrap_or("")
+    }
+    .to_ascii_lowercase();
+    let host_clean = host_only.trim_end_matches('.');
+    if host_clean.is_empty()
+        || BLOCKED_PUBLIC_RELAY_SUFFIXES
+            .iter()
+            .any(|b| host_clean == *b || host_clean.ends_with(&format!(".{b}")))
+    {
+        return None;
+    }
+    Some(no_query.trim_end_matches('/').to_string())
+}
+
 fn read_non_secret_openuu_meta(paths: &[PathBuf]) -> (Option<String>, Option<String>, Option<String>) {
     let mut device_code = None;
     let mut coord_url = None;
@@ -414,16 +469,14 @@ fn read_non_secret_openuu_meta(paths: &[PathBuf]) -> (Option<String>, Option<Str
                 .get("coord_url")
                 .or_else(|| val.get("coordUrl"))
                 .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+                .and_then(|s| sanitize_openuu_endpoint_url(Some(s)));
         }
         if relay_url.is_none() {
             relay_url = val
                 .get("relay_url")
                 .or_else(|| val.get("relayUrl"))
                 .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+                .and_then(|s| sanitize_openuu_endpoint_url(Some(s)));
         }
     }
     (device_code, coord_url, relay_url)
@@ -475,7 +528,7 @@ fn probe_remote_desktop_hosts() -> DeviceRemoteDesktopHostInfo {
             device_code,
             coord_url,
             relay_url,
-            binary_path: binary.map(|p| p.to_string_lossy().to_string()),
+            binary_path: None,
         },
         sunshine_detected,
         rdp_enabled,
@@ -598,7 +651,67 @@ mod tests {
         let serialized = serde_json::to_string(&discovery).unwrap();
         assert!(serialized.contains("123456789"));
         assert!(!serialized.contains("SUPER_SECRET_999"));
+        assert!(!serialized.contains("binaryPath"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_openuu_endpoint_url_enforces_blocklist_credentials_and_formats() {
+        assert_eq!(
+            sanitize_openuu_endpoint_url(Some("https://coord.example.com/")),
+            Some("https://coord.example.com".to_string())
+        );
+        assert_eq!(
+            sanitize_openuu_endpoint_url(Some("http://100.64.0.42:3340/?token=leak#frag")),
+            Some("http://100.64.0.42:3340".to_string())
+        );
+        assert_eq!(
+            sanitize_openuu_endpoint_url(Some("WSS://[::1]:8443/ws/")),
+            Some("WSS://[::1]:8443/ws".to_string())
+        );
+        for blocked in [
+            "https://1kb.ren",
+            "https://relay.1kb.ren:443/",
+            "https://openuu.org",
+            "https://sub.openuu.org/api",
+            "https://iroh.network",
+            "https://n1.iroh.link",
+            "https://node.iroh.computer",
+            "https://relay.n0.computer",
+            "https://stun.l.google.com:19302",
+            "https://edge.stun.cloudflare.com",
+            "HTTPS://RELAY.1KB.REN.",
+            "https://user:pass@coord.example.com",
+            "http://token@100.64.0.42:3340",
+            "file:///C:/Windows/System32",
+            "http://[::1",
+        ] {
+            assert_eq!(sanitize_openuu_endpoint_url(Some(blocked)), None, "should reject {blocked}");
+        }
+        let too_long = format!("https://coord.example.com/{}", "a".repeat(240));
+        assert_eq!(sanitize_openuu_endpoint_url(Some(&too_long)), None);
+    }
+
+    #[test]
+    fn openuu_meta_reader_filters_blocked_and_credentialed_urls() {
+        let dir = env::temp_dir().join(format!("osmat-openuu-filter-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let cfg = dir.join("config.json");
+        let _ = fs::write(
+            &cfg,
+            r#"{"device_code":"987654321","coord_url":"https://user:pass@relay.1kb.ren/?k=1","relay_url":"https://sub.iroh.link/r"}"#,
+        );
+        let (code, coord, relay) = read_non_secret_openuu_meta(&[cfg]);
+        assert_eq!(code.as_deref(), Some("987654321"));
+        assert_eq!(coord, None);
+        assert_eq!(relay, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_remote_desktop_hosts_omits_binary_path() {
+        let info = probe_remote_desktop_hosts();
+        assert_eq!(info.openuu.binary_path, None);
     }
 
     #[test]

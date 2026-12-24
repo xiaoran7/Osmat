@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { LoaderCircle } from 'lucide-react';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
+import {
+  resolveSessionControlTransition,
+  workstationRestartNotice,
+  type SessionControlEffectSnapshot,
+} from '../lib/codexControlView';
 import type { ControlProgress } from '../lib/codexTakeover';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
@@ -14,27 +19,46 @@ export function useSessionControl(
   draftHandoffRef?: MutableRefObject<ComposerDraftHandoff | null>,
 ) {
   const request = useRef<AbortController | null>(null);
+  const prevSnapshotRef = useRef<SessionControlEffectSnapshot | null>(null);
   const [progress, setProgress] = useState<ControlProgress | 'releaseQueued' | null>(null);
   const [notice, setNotice] = useState('');
   const [released, setReleased] = useState(false);
   const generation = hub.activeRunner?.hostGeneration || session.hostGeneration;
 
   // Snapshots may acknowledge control before the command receipt arrives.
-  // Only leaving this session or losing its runner generation ends the wait.
+  // Leaving this session clears state silently; a generation bump during an active wait alerts the user.
   useEffect(() => {
-    setProgress(null);
-    setNotice('');
-    setReleased(false);
-    return () => {
-      request.current?.abort();
-      request.current = null;
+    const next: SessionControlEffectSnapshot = {
+      runnerId: session.runnerId,
+      hubSessionId: session.hubSessionId,
+      providerSessionId: session.providerSessionId,
+      visible,
+      generation,
+      controlConnected: session.controlConnected,
+      currentTurnId: session.currentTurnId,
+      desktopActive: session.desktopActive,
     };
-  }, [session.runnerId, session.hubSessionId, session.providerSessionId, generation, visible]);
+    const transition = resolveSessionControlTransition(prevSnapshotRef.current, next, Boolean(request.current));
+    prevSnapshotRef.current = next;
+    if (transition.abortActive) {
+      const active = request.current;
+      request.current = null;
+      active?.abort();
+    }
+    if (transition.clearProgress) setProgress(null);
+    if (transition.notice === 'restart') setNotice(workstationRestartNotice(isEn));
+    else if (transition.notice === 'clear') setNotice('');
+    if (transition.clearReleased) setReleased(false);
+  }, [
+    session.runnerId, session.hubSessionId, session.providerSessionId, visible, generation,
+    session.controlConnected, session.currentTurnId, session.desktopActive, isEn,
+  ]);
 
-  useEffect(() => {
-    setNotice('');
-    if (session.controlConnected || session.currentTurnId || session.desktopActive) setReleased(false);
-  }, [session.controlConnected, session.currentTurnId, session.desktopActive]);
+  useEffect(() => () => {
+    const active = request.current;
+    request.current = null;
+    active?.abort();
+  }, []);
 
   const start = async (mode: 'acquire' | 'release') => {
     if (request.current || hub.cmdBusy) return;

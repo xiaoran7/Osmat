@@ -29,9 +29,11 @@ export {
   advanceDagFrontier,
   cloneDagNodes,
   escalateDagNode,
+  finalizeDagNodes,
   parseEscalationSignal,
   planFrontierDag,
   resolveModelForDagCategory,
+  unskipDownstreamDagNodes,
 } from './omo-dag.js';
 
 export {
@@ -58,11 +60,12 @@ export {
 export type { CustomCodemodeOptions } from './codemode-custom.js';
 
 export {
+  DurableParkError,
   parkRunOnSignal,
   resumeParkedRunWithSignal,
   sliceTranscriptWithGap,
 } from './durable-park.js';
-export type { ParkRunParams } from './durable-park.js';
+export type { DurableParkErrorCode, ParkRunParams } from './durable-park.js';
 
 export {
   AGENTS_MD_MAX_CHARS,

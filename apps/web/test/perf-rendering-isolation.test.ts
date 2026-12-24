@@ -106,9 +106,11 @@ import { buildTurnRenderBlocks } from '../src/lib/agenthubTurnBlocks';
 import { AgentHubActivityGroup } from '../src/components/AgentHubActivityGroup';
 import { AgentHubMessageCard } from '../src/components/AgentHubMessageCard';
 import { OsmatRemoteTimeline } from '../src/components/OsmatRemoteTimeline';
-import { ToolGroupCard } from '../src/components/TimelineToolGroupCard';
+import { buildTimelineBlocks, ToolGroupCard, type MergedToolItem } from '../src/components/TimelineToolGroupCard';
 import { MessageActionRow } from '../src/components/TimelineMessageActions';
 import { UnifiedDiffViewer } from '../src/components/UnifiedDiffViewer';
+import { I18nProvider } from '../src/i18n/messages';
+import { extractAllToolDiffs, type DiffableToolItem } from '../src/lib/universalDiffParser';
 import {
   createTimerBag,
   getComposerText,
@@ -386,7 +388,6 @@ describe('@osmat/web v2.5.0 Rendering Isolation & Hot-Path Performance', () => {
     for (let i = 0; i < 6; i += 1) {
       expect(memoSkipsRerender(MessageActionRow, actions1[i]!.props as Record<string, unknown>, actions2[i]!.props as Record<string, unknown>)).toBe(true);
     }
-    // Verify stable callbacks invoke the right store methods
     const userRowProps = actions2[0]!.props as { entryId: string; content: string; onRetryEntry?: (id: string, text: string) => void; onSwitchBranch?: (leaf: string) => void };
     const asstRowProps = actions2[1]!.props as { entryId: string; content: string; onRetryEntry?: (id: string, text: string) => void; branchSiblingInfo?: unknown };
     expect(asstRowProps.branchSiblingInfo).not.toBeNull();
@@ -397,7 +398,6 @@ describe('@osmat/web v2.5.0 Rendering Isolation & Hot-Path Performance', () => {
     userRowProps.onSwitchBranch?.('a1_alt');
     expect(switchSessionBranchLeaf).toHaveBeenCalledWith('s-1', 'a1_alt');
 
-    // Fallback when regenerateFromEntry is absent: only latest assistant gets onRetry
     const hFallback = createHarness();
     const fb1 = collectElements(renderWithHarness(OsmatRemoteTimeline, { store: makeStore(entries1, false), isMobile: false, chatPrefs }, hFallback), MessageActionRow);
     const fb2 = collectElements(renderWithHarness(OsmatRemoteTimeline, { store: makeStore(entries2, false), isMobile: false, chatPrefs }, hFallback), MessageActionRow);
@@ -410,23 +410,81 @@ describe('@osmat/web v2.5.0 Rendering Isolation & Hot-Path Performance', () => {
     expect(retryLastTurn).toHaveBeenCalledTimes(1);
   });
 
-  it('clears copy reset timers on repeat clicks and unmount in ToolGroupCard, MessageActionRow, and UnifiedDiffViewer', async () => {
+  it('reuses unchanged tool_group blocks and refreshes expanded NativeToolRowBody when tool output or diff updates', () => {
+    const base: SessionTreeEntry[] = [
+      { id: 'u1', parentId: null, timestamp: '2026-12-09T00:00:00Z', kind: 'user', harnessMode: 'auto', content: 'turn 1' },
+      { id: 'tc1', parentId: 'u1', timestamp: '2026-12-09T00:00:01Z', kind: 'tool_call', harnessMode: 'auto', toolName: 'read_file', toolStatus: 'completed' },
+      { id: 'a1', parentId: 'tc1', timestamp: '2026-12-09T00:00:02Z', kind: 'assistant', harnessMode: 'auto', content: 'done 1' },
+      { id: 'u2', parentId: 'a1', timestamp: '2026-12-09T00:00:03Z', kind: 'user', harnessMode: 'auto', content: 'turn 2' },
+      { id: 'tc2', parentId: 'u2', timestamp: '2026-12-09T00:00:04Z', kind: 'tool_call', harnessMode: 'auto', toolName: 'edit_file', toolStatus: 'running', content: 'pending output' },
+    ];
+    const b1 = buildTimelineBlocks(base, false, true);
+    const updatedPatch = '--- a/src/out.ts\n+++ b/src/out.ts\n@@ -1,1 +1,2 @@\n const a = 1;\n+const b = 2;';
+    const b2 = buildTimelineBlocks(
+      [...base, {
+        id: 'tr2', parentId: 'tc2', timestamp: '2026-12-09T00:00:05Z', kind: 'tool_result', harnessMode: 'auto',
+        toolName: 'edit_file', toolStatus: 'completed', content: 'updated output', diffStat: { additions: 1, deletions: 0, patch: updatedPatch },
+      }],
+      false, true, b1,
+    );
+    const g1 = b1.filter((b): b is Extract<typeof b, { kind: 'tool_group' }> => b.kind === 'tool_group');
+    const g2 = b2.filter((b): b is Extract<typeof b, { kind: 'tool_group' }> => b.kind === 'tool_group');
+    expect(g2[0]).toBe(g1[0]);
+    expect(g2[1]).not.toBe(g1[1]);
+    expect(g2[1]!.items[0]!.status).toBe('completed');
+    expect(g2[1]!.items[0]!.outputText).toBe('updated output');
+
+    // Verify expanded NativeToolRow refreshes its rendered body & diff when tool output changes
+    const hGroup = createHarness();
+    const hRow = createHarness();
+    const hBody = createHarness();
+    const groupTree1 = renderWithHarness(ToolGroupCard, { items: g1[1]!.items, onQuote: vi.fn() }, hGroup) as ReactElement<{ renderTool: (item: MergedToolItem) => ReactElement }>;
+    const rowEl1 = groupTree1.props.renderTool(g1[1]!.items[0]!);
+    const closedRowTree = renderWithHarness(rowEl1.type, rowEl1.props, hRow);
+    // Closed row keeps body lazy-unmounted
+    expect(collectElements(closedRowTree, 'div').some((d) => (d.props as { className?: string }).className?.includes('osmat-disclosure-body'))).toBe(false);
+    // Open the row -> body mounts with initial output
+    const headBtn = collectElements(closedRowTree, 'button').find((b) => (b.props as { className?: string }).className === 'ah-tool-head');
+    (headBtn!.props as { onClick: () => void }).onClick();
+    const openRowTree1 = renderWithHarness(rowEl1.type, rowEl1.props, hRow);
+    const bodyEl1 = collectElements(openRowTree1, 'div')
+      .find((d) => (d.props as { className?: string }).className === 'osmat-disclosure-inner')!
+      .props.children as ReactElement<{ item: MergedToolItem; firstDiff?: unknown }>;
+    expect(bodyEl1.props.item.outputText).toBe('pending output');
+    expect(bodyEl1.props.firstDiff).toBeUndefined();
+    const bodyTree1 = renderWithHarness(bodyEl1.type, bodyEl1.props, hBody);
+    expect(collectElements(bodyTree1, UnifiedDiffViewer)).toHaveLength(0);
+
+    // Tool output + diffStat updates -> row & body refresh with new diff viewer
+    const groupTree2 = renderWithHarness(ToolGroupCard, { items: g2[1]!.items, onQuote: vi.fn() }, hGroup) as ReactElement<{ renderTool: (item: MergedToolItem) => ReactElement }>;
+    const rowEl2 = groupTree2.props.renderTool(g2[1]!.items[0]!);
+    expect(memoSkipsRerender(rowEl1.type, rowEl1.props as Record<string, unknown>, rowEl2.props as Record<string, unknown>)).toBe(false);
+    const openRowTree2 = renderWithHarness(rowEl2.type, rowEl2.props, hRow);
+    const bodyEl2 = collectElements(openRowTree2, 'div')
+      .find((d) => (d.props as { className?: string }).className === 'osmat-disclosure-inner')!
+      .props.children as ReactElement<{ item: MergedToolItem; firstDiff?: { patch?: string } }>;
+    expect(bodyEl2.props.item.outputText).toBe('updated output');
+    expect(bodyEl2.props.firstDiff?.patch).toBe(updatedPatch);
+    const bodyTree2 = renderWithHarness(bodyEl2.type, bodyEl2.props, hBody);
+    expect(collectElements(bodyTree2, UnifiedDiffViewer)).toHaveLength(1);
+    unmountHarness(hBody);
+    unmountHarness(hRow);
+  });
+
+  it('reuses createCopyFeedbackController for consecutive copy debounce and unmount cleanup in MessageActionRow, UnifiedDiffViewer, and NativeToolRowBody', async () => {
     vi.useFakeTimers();
-    const setTimeoutSpy = vi.fn((fn: () => void, ms?: number) => globalThis.setTimeout(fn, ms) as unknown as number);
-    const clearTimeoutSpy = vi.fn((id: number) => globalThis.clearTimeout(id as unknown as ReturnType<typeof setTimeout>));
-    const prevWin = (globalThis as Record<string, unknown>).window;
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
     const prevNav = (globalThis as Record<string, unknown>).navigator;
-    (globalThis as Record<string, unknown>).window = { setTimeout: setTimeoutSpy, clearTimeout: clearTimeoutSpy };
-    Object.defineProperty(globalThis, 'navigator', {
-      configurable: true,
-      value: { clipboard: { writeText: vi.fn().mockResolvedValue(undefined) } },
-    });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { writeText } } });
 
     try {
-      const verifyCopyCleanup = async (
+      const verifyCopyLifecycle = async (
         component: unknown,
         props: Record<string, unknown>,
         findCopyBtn: (tree: ReactNode) => ReactElement | undefined,
+        copiedStateIdx: number,
       ) => {
         setTimeoutSpy.mockClear();
         clearTimeoutSpy.mockClear();
@@ -436,51 +494,254 @@ describe('@osmat/web v2.5.0 Rendering Isolation & Hot-Path Performance', () => {
         expect(btn).toBeDefined();
         const onClick = (btn!.props as { onClick: () => unknown }).onClick;
 
-        await onClick();
+        // First copy schedules 1500ms reset
+        onClick();
         await Promise.resolve();
+        await Promise.resolve();
+        expect(h.states[copiedStateIdx]).toBe(true);
         expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
         const firstId = setTimeoutSpy.mock.results[0]!.value;
 
-        await onClick();
+        // Consecutive copy at 1000ms clears previous timer and extends reset window by another 1500ms
+        vi.advanceTimersByTime(1000);
+        expect(h.states[copiedStateIdx]).toBe(true);
+        onClick();
+        await Promise.resolve();
         await Promise.resolve();
         expect(clearTimeoutSpy).toHaveBeenCalledWith(firstId);
         expect(setTimeoutSpy).toHaveBeenCalledTimes(2);
-        const secondId = setTimeoutSpy.mock.results[1]!.value;
 
+        vi.advanceTimersByTime(1000);
+        expect(h.states[copiedStateIdx]).toBe(true);
+        vi.advanceTimersByTime(500);
+        expect(h.states[copiedStateIdx]).toBe(false);
+
+        // Unmount clears active copy timer and suppresses post-unmount state updates
+        onClick();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(h.states[copiedStateIdx]).toBe(true);
+        const thirdId = setTimeoutSpy.mock.results[2]!.value;
         const updatesBeforeUnmount = h.stateUpdates;
         unmountHarness(h);
-        expect(clearTimeoutSpy).toHaveBeenCalledWith(secondId);
+        expect(clearTimeoutSpy).toHaveBeenCalledWith(thirdId);
         vi.advanceTimersByTime(2000);
         expect(h.stateUpdates).toBe(updatesBeforeUnmount);
       };
 
-      await verifyCopyCleanup(
+      await verifyCopyLifecycle(
         MessageActionRow,
         { content: 'copy me', quoteLabel: 'Assistant', entryId: 'e1' },
         (tree) => collectElements(tree, 'button').find((b) => typeof (b.props as { onClick?: unknown }).onClick === 'function'),
+        0,
       );
 
-      await verifyCopyCleanup(
+      await verifyCopyLifecycle(
         UnifiedDiffViewer,
         { lines: [{ kind: 'add', text: '+line', newLine: 1 }], patch: '+line', showCopy: true },
         (tree) => collectElements(tree, 'button').find((b) => (b.props as { className?: string }).className === 'ah-mini-copy-btn'),
+        1,
       );
 
-      await verifyCopyCleanup(
+      // Expand NativeToolRow to mount NativeToolRowBody and verify its copy controller lifecycle
+      const hGroup = createHarness();
+      const groupTree = renderWithHarness(
         ToolGroupCard,
-        {
-          items: [{ id: 't1', toolName: 'read_file', category: 'read', argSummary: 'a.ts', outputText: 'hello', status: 'completed' }],
-          onQuote: vi.fn(),
-        },
-        (tree) => {
-          const group = tree as ReactElement<{ renderTool: (item: unknown) => ReactNode; tools: unknown[] }>;
-          const toolTree = group.props.renderTool(group.props.tools[0]);
-          return collectElements(toolTree, 'button').find((b) => (b.props as { className?: string }).className === 'remote-card-mini-copy');
-        },
+        { items: [{ id: 't1', toolName: 'read_file', category: 'read', argSummary: 'a.ts', outputText: 'hello', status: 'completed' }], onQuote: vi.fn() },
+        hGroup,
+      ) as ReactElement<{ renderTool: (item: unknown) => ReactElement; tools: unknown[] }>;
+      const rowEl = groupTree.props.renderTool(groupTree.props.tools[0]);
+      const hRow = createHarness();
+      const closedRow = renderWithHarness(rowEl.type, rowEl.props, hRow);
+      (collectElements(closedRow, 'button').find((b) => (b.props as { className?: string }).className === 'ah-tool-head')!.props as { onClick: () => void }).onClick();
+      const openRow = renderWithHarness(rowEl.type, rowEl.props, hRow);
+      const bodyEl = collectElements(openRow, 'div')
+        .find((d) => (d.props as { className?: string }).className === 'osmat-disclosure-inner')!
+        .props.children as ReactElement<Record<string, unknown>>;
+
+      await verifyCopyLifecycle(
+        bodyEl.type,
+        bodyEl.props,
+        (tree) => collectElements(tree, 'button').find((b) => (b.props as { className?: string }).className === 'remote-card-mini-copy'),
+        0,
       );
+      unmountHarness(hRow);
     } finally {
-      (globalThis as Record<string, unknown>).window = prevWin;
       Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNav });
+    }
+  });
+
+  it('caches extractAllToolDiffs per immutable tool reference across repeated ToolActivityPanel appends', () => {
+    const samplePatch = [
+      '--- a/src/cache-target.ts',
+      '+++ b/src/cache-target.ts',
+      '@@ -1,2 +1,3 @@',
+      ' export const a = 1;',
+      '-export const b = 2;',
+      '+export const b = 3;',
+      '+export const c = 4;',
+    ].join('\n');
+
+    let diffStatReads = 0;
+    const diffItem: MergedToolItem = {
+      id: 't-diff-1',
+      toolName: 'edit_file',
+      category: 'edit',
+      argSummary: 'src/cache-target.ts',
+      outputText: 'Updated',
+      status: 'completed',
+      get diffStat() {
+        diffStatReads += 1;
+        return { additions: 2, deletions: 1, patch: samplePatch };
+      },
+    };
+
+    let cmdOutputReads = 0;
+    const cmdItem: DiffableToolItem & { id: string; toolName: string; category: 'command'; argSummary: string; status: 'completed' } = {
+      id: 't-cmd-1',
+      toolName: 'exec_shell',
+      category: 'command',
+      argSummary: 'npm test',
+      status: 'completed',
+      get outputText() {
+        cmdOutputReads += 1;
+        return 'all tests passed';
+      },
+    };
+
+    const first = extractAllToolDiffs(diffItem);
+    const readsAfterFirstDiff = diffStatReads;
+    const second = extractAllToolDiffs(diffItem);
+    expect(first).not.toBeNull();
+    expect(second).toBe(first);
+    expect(diffStatReads).toBe(readsAfterFirstDiff);
+
+    expect(extractAllToolDiffs(cmdItem)).toBeNull();
+    const readsAfterFirstCmd = cmdOutputReads;
+    expect(extractAllToolDiffs(cmdItem)).toBeNull();
+    expect(cmdOutputReads).toBe(readsAfterFirstCmd);
+
+    // Repeated ToolActivityPanel renders appending new tools must not re-parse earlier cached items
+    const renderNative = (items: MergedToolItem[]) =>
+      renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'en', setLocale: () => {} },
+          createElement(ToolGroupCard, { items, defaultExpanded: true, onQuote: () => {} }),
+        ),
+      );
+
+    renderNative([diffItem, cmdItem as MergedToolItem]);
+    renderNative([
+      diffItem,
+      cmdItem as MergedToolItem,
+      { id: 't-cmd-2', toolName: 'exec_shell', category: 'command', argSummary: 'ls', outputText: 'ok', status: 'completed' },
+    ]);
+    expect(diffStatReads).toBe(readsAfterFirstDiff);
+
+    // A fresh object reference with updated patch re-parses cleanly
+    const updatedItem: MergedToolItem = {
+      ...diffItem,
+      diffStat: {
+        additions: 1,
+        deletions: 0,
+        patch: '--- a/src/cache-target.ts\n+++ b/src/cache-target.ts\n@@ -1,1 +1,2 @@\n export const a = 1;\n+export const d = 5;',
+      },
+    };
+    const updated = extractAllToolDiffs(updatedItem);
+    expect(updated).not.toBe(first);
+    expect(updated?.diffs[0]?.added).toBe(1);
+    expect(updated?.diffs[0]?.removed).toBe(0);
+  });
+
+  it('keeps Changed files tab badge visible while lazy-unmounting .ah-diff-file-list and closed native .ah-tool-body', () => {
+    const patch = [
+      '--- a/src/lazy-demo.ts',
+      '+++ b/src/lazy-demo.ts',
+      '@@ -1,2 +1,3 @@',
+      ' const x = 1;',
+      '-const y = 2;',
+      '+const y = 20;',
+      '+const z = 30;',
+    ].join('\n');
+
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+    try {
+      const nativeHtml = renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'en', setLocale: () => {} },
+          createElement(ToolGroupCard, {
+            defaultExpanded: true,
+            onQuote: () => {},
+            items: [
+              {
+                id: 'n-edit-1',
+                toolName: 'edit_file',
+                category: 'edit',
+                argSummary: 'src/lazy-demo.ts',
+                rawInput: { path: 'src/lazy-demo.ts', old_string: 'const y = 2;', new_string: 'const y = 20;' },
+                outputText: 'ok',
+                status: 'completed',
+                diffStat: { additions: 2, deletions: 1, patch },
+              },
+              {
+                id: 'n-cmd-1',
+                toolName: 'exec_shell',
+                category: 'command',
+                argSummary: 'npm run test',
+                rawInput: { command: 'npm run test', cwd: '/repo' },
+                outputText: 'PASS',
+                status: 'completed',
+              },
+            ],
+          }),
+        ),
+      );
+
+      // Changed files tab count and +N/-M badges remain visible on Steps tab
+      expect(nativeHtml).toContain('Changed files (1)');
+      expect(nativeHtml).toContain('+2');
+      expect(nativeHtml).toContain('-1');
+      expect(nativeHtml).toContain('lazy-demo.ts');
+      expect(nativeHtml).toContain('data-message-id="tool:n-edit-1"');
+      expect(nativeHtml).toContain('aria-expanded="false"');
+      // Hidden diff tabpanel and closed row bodies stay unmounted
+      expect(nativeHtml).not.toContain('ah-diff-file-list');
+      expect(nativeHtml).not.toContain('ah-diff-viewer-wrap');
+      expect(nativeHtml).not.toContain('ah-tool-body');
+      expect(nativeHtml).not.toContain('remote-card-mini-copy');
+      // Closed native rows defer JSON.stringify formatting
+      expect(stringifySpy).not.toHaveBeenCalled();
+
+      // Remote AgentHubActivityGroup also keeps Changed files badge while unmounting .ah-diff-file-list on Steps tab
+      const remoteHtml = renderToStaticMarkup(
+        createElement(AgentHubActivityGroup, {
+          isEn: true,
+          defaultExpanded: true,
+          entries: [
+            {
+              type: 'tool',
+              item: {
+                id: 'r-edit-1',
+                kind: 'tool',
+                title: 'edit_file: src/lazy-demo.ts',
+                text: '',
+                diff: patch,
+                status: 'completed',
+              },
+            },
+          ],
+        }),
+      );
+      expect(remoteHtml).toContain('Changed files (1)');
+      expect(remoteHtml).toContain('+2');
+      expect(remoteHtml).toContain('-1');
+      expect(remoteHtml).not.toContain('ah-diff-file-list');
+      expect(remoteHtml).not.toContain('ah-diff-viewer-wrap');
+      expect(remoteHtml).not.toContain('ah-tool-body');
+    } finally {
+      stringifySpy.mockRestore();
     }
   });
 });

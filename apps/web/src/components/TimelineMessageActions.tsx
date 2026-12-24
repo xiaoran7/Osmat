@@ -20,8 +20,9 @@ import {
   IconMoreHorizontal,
   IconRefresh,
 } from './Icons';
+import { createCopyFeedbackController } from './AgentHubMessageCard';
 import { LiveTurnProgress } from './LiveTurnProgress';
-import { MarkdownView, copyTextUniversal } from './MarkdownView';
+import { MarkdownView } from './MarkdownView';
 import { ThinkingBlock } from './TimelineToolGroupCard';
 
 function mapLiveTodosToPlanSteps(todos: ReadonlyArray<TodoChecklistItem>): PlanStepEntry[] {
@@ -165,23 +166,20 @@ function areMessageActionRowPropsEqual(prev: MessageActionRowProps, next: Messag
 }
 
 export const MessageActionRow = memo(function MessageActionRow({
-  content, quoteLabel: _quoteLabel, entryId, onQuote: _onQuote, onBranchEntry: _onBranchEntry,
+  content, quoteLabel, entryId, onQuote: _onQuote, onBranchEntry: _onBranchEntry,
   onSendToDovet: _onSendToDovet, onRegenerate, onEditResend: _onEditResend, onRetry, onRetryEntry,
   branchSiblingInfo, onSwitchBranch, align = 'start', timestampLabel, modelLabel, retryDisabled = false, compact = false,
 }: MessageActionRowProps) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
   const [copied, setCopied] = useState(false);
-  const copyTimerRef = useRef<number | null>(null);
-  const mountedRef = useRef(true);
+  const copyCtrlRef = useRef<ReturnType<typeof createCopyFeedbackController> | null>(null);
   useEffect(() => {
-    mountedRef.current = true;
+    const ctrl = createCopyFeedbackController(setCopied);
+    copyCtrlRef.current = ctrl;
     return () => {
-      mountedRef.current = false;
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
-      }
+      ctrl.dispose();
+      if (copyCtrlRef.current === ctrl) copyCtrlRef.current = null;
     };
   }, []);
 
@@ -228,15 +226,7 @@ export const MessageActionRow = memo(function MessageActionRow({
           className={compact ? 'msg-more-item' : `msg-action-btn is-icon-only${copied ? ' is-copied' : ''}`}
           aria-label={copied ? t.copiedBtn : t.copyBtn}
           title={copied ? t.copiedBtn : t.copyBtn}
-          onClick={() => void copyTextUniversal(content).then((ok) => {
-            if (!ok || !mountedRef.current) return;
-            setCopied(true);
-            if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-            copyTimerRef.current = window.setTimeout(() => {
-              copyTimerRef.current = null;
-              setCopied(false);
-            }, 1500);
-          })}
+          onClick={() => { void copyCtrlRef.current?.copy(content, quoteLabel); }}
         >
           {copied ? <IconCheck size={15} /> : <IconCopy size={15} />}
           {compact && (copied ? t.copiedBtn : t.copyBtn)}
