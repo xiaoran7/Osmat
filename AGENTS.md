@@ -6,14 +6,14 @@
 1. **署名与编码**：统一署名 **Tanner**（品牌 **Tangwg**）；文档用中文、半角双引号 `""`、UTF-8 无 BOM + 纯 LF，禁留内网/Tailscale IP 或私有路径。
 2. **许可证净室**：`Pi`、`ClawMobile`、`hermes-mobile`、`AgentHub` 按 MIT 归属；`Oh My OpenAgent`（SUL-1.0）仅借鉴公开机制，禁拷源码或提示词。
 3. **零模拟铁律**：生产路径禁造假数据或静默回退模拟轨迹；未实现或缺依赖须诚实返回 `501`/`503` 错误码并登记 [TODO.md](TODO.md)。
-4. **留痕与门禁**：改动须同步更新 [CHANGELOG.md](CHANGELOG.md)，并通过 `npm run verify`（含 `check:lines` 单文件 `<= 800` 行校验与 CRLF 警告、`check:versions`、`verify:agenthub-compat`、`typecheck`、`test`、`build`）。
+4. **留痕与门禁**：改动须同步更新 [CHANGELOG.md](CHANGELOG.md)，并通过 `npm run verify`（含 `check:lines` 单文件 `<= 800` 行与严格 LF/禁 CRLF 校验、`check:css` 全仓 CSS `!important <= 90` 自动门禁、`check:versions`、`verify:agenthub-compat`、`typecheck`、`test`、`build`）；本地可通过 `npm run hooks:install` 启用 `.githooks/pre-commit` 提交前快速门禁。
 5. **共享单一事实源**：AgentHub Rust Runner 与 `@xiaoran7/agenthub-remote-core` 统一通过仓内 `vendor/agenthub`（npm workspace）与 `agenthub-compat.json` 锁定同提交源码（禁手工散拷分叉），升级走 `npm run sync:agenthub -- <40位提交哈希>`。
 6. **UI 基线**：遵循 `ui-design` 与 `product-typography`——禁彩色原生 Emoji，字重仅 `400/500/600`，对比度 `>= 4.5:1`，`100dvh` 锁高零跳动，启用 CSS `light-dark()` 与 `<dialog>`；现代动效原语（`@starting-style`、`overlay`、`transition-behavior: allow-discrete`、`interpolate-size: allow-keywords`、`startViewTransition`）按 Chromium/WebView2/Android WebView 渐进增强使用，其余引擎无 polyfill 优雅退化为即时或短淡入淡出。
 7. **Karpathy 四原则、奥卡姆剃刀与两步减法法**：动工前亮明假设、取舍与 Non-goals（**Think Before Coding**）；优先满足当前真实需求的最简实现、Fail Fast，禁为极低概率竞态或假想未来私自加抽象层、静默兜底、跨进程锁、墓碑状态机或无必要的同仓双轨兼容（**Simplicity First & 奥卡姆剃刀**）；只改直接相关代码，替换架构后删死代码并同步更新守卫脚本（**Surgical Changes**）；过商定门禁即停，不指望 one-pass 写出极简代码，大改动做通后对 `git diff` 专门跑一轮去冗余防御的减法审查（**Bounded Verification + 二次减法 Pass**）。
 
 ## 产品不变量与防回归红线（严禁静默翻转）
 1. **微信式通知默认态**：Android 通知默认 `DEFAULT_PERSISTENT_KEEPALIVE = false`（零常驻通知栏图标）、高优先级横幅与铃声渠道 `osmat_alerts_v3`、`notifyReplies = true`；严禁因后台保活需求把常驻通知默认翻回 `true`。
-2. **CSS 零叠罗汉与 `!important` 上限**：禁止继续按版本号在 `apps/web/src/main.tsx` 末尾新增 `ux-v2xx.css` 补丁文件，全仓 CSS `!important` 总量人工审查上限 `<= 90`（仅限无障碍 `forced-colors`/`prefers-reduced-motion`/工具类，当前 `scripts/` 无自动门禁）；改动样式后运行 `npm run smoke:viewport` 在真浏览器 `1440x900` + `390x844` 浅/深色四场景实测防遮挡与对比度。
+2. **CSS 零叠罗汉与 `!important` 上限**：禁止继续按版本号在 `apps/web/src/main.tsx` 末尾新增 `ux-v2xx.css` 补丁文件，全仓 CSS `!important` 总量上限 `<= 90`（仅限无障碍 `forced-colors`/`prefers-reduced-motion`/工具类，由 `npm run check:css` 自动门禁并接入 `npm run verify` 与 `.githooks/pre-commit`）；改动样式后运行 `npm run smoke:viewport` 在真浏览器 `1440x900` + `390x844` 浅/深色四场景实测防遮挡与对比度。
 3. **双轨对齐、版本公式与发包交付**：前端交互/显示偏好（如 `showReasoning`、`showToolActivity`、`mergeAdjacentTools`、按钮尺寸）须同步覆盖 Osmat 原生与 AgentHub 远端双套组件；发版统一走 `node scripts/release-sync.mjs --bump <X.Y.Z>` + `--verify-all` + `--build-all`（串行构建 Rust 与 Gradle，`--build-all` 启动前校验 `VITE_OSMAT_RELEASE_BASE` 或 `apps/web/.env.local` 须为合法 `https://` 更新目录，除非显式传 `--allow-relative-release-base`；`check:versions` 强制 `patch <= 9`，Android `versionCode = major*10000 + minor*100 + patch*10`，`x86_64` 为 `+1`；Android 打包校验 `WEB_ASSET_STAMP` 与前端产物新鲜度）。用户要求 Osmat "发包" 时，默认须将已校验的 Android ARM64 正式 APK 单独发到 Dovet `"Osmat"` 会话（`--room osmat`，禁夹带校验文件或日志）并核对发送回执；仅归档、官网链接或替换本机不能替代（当次另有指定除外）。
 4. **多 Agent 工作区隔离**：并行会话须使用独立 `git worktree` 或分时提交，严禁多会话共享同一工作目录并发写盘或执行 `git reset`。
 
