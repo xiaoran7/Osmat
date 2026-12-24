@@ -58,10 +58,10 @@ export function buildIsolatedSubagentHostHandlers(
     webFetch: parentHandlers.webFetch,
     webSearch: parentHandlers.webSearch,
     onCheckpointCreated: parentHandlers.onCheckpointCreated,
-    onSkillMutated: parentHandlers.onSkillMutated,
-    // Strictly isolated: child subagents must NEVER consume parent's live steer queue or overwrite parent's todo list.
+    // Strictly isolated: child subagents must NEVER consume parent's live steer queue, overwrite parent's todo list, or invoke parent's skill mutation handler.
     drainSteerMessages: undefined,
     onTodoUpdate: undefined,
+    onSkillMutated: undefined,
   };
 }
 
@@ -108,7 +108,11 @@ export async function runIsolatedDelegatedSubagent(
   const childSessionId = `${parentOptions.sessionId}-sub-${subagentRunSeq.toString(36)}-${sanitizedCallSuffix}`;
   const isolatedHandlers = buildIsolatedSubagentHostHandlers(parentHostHandlers);
   const parentCheckpoint = (checkpoint: FileCheckpointRecord) => ({ ...checkpoint, sessionId: parentOptions.sessionId });
-  isolatedHandlers.onCheckpointCreated = checkpoint => parentHostHandlers.onCheckpointCreated?.(parentCheckpoint(checkpoint));
+  isolatedHandlers.onCheckpointCreated = (checkpoint) => {
+    const remapped = parentCheckpoint(checkpoint);
+    parentHostHandlers.onCheckpointCreated?.(remapped);
+    checkpoint.checkpointId = remapped.checkpointId;
+  };
 
   const subRes = await runLoop({
     ...parentOptions,
@@ -135,6 +139,7 @@ export async function runIsolatedDelegatedSubagent(
     hostHandlers: isolatedHandlers,
     drainSteerMessages: undefined,
     onTodoUpdate: undefined,
+    onSkillMutated: undefined,
     startInstruction: `You are a delegated child specialist (${role}, access=${readonly ? 'readonly' : 'readwrite'}). Complete the subtask thoroughly and return a concise, verified report with concrete file paths and facts.`,
     onEntry: undefined,
     onStreamDelta: undefined,
