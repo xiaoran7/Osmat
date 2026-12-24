@@ -21,9 +21,15 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-height: 24px;
   font-size: 13px;
   font-weight: 500;
   color: var(--remote-ink);
+}
+.mp-field-label-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 .mp-probe-box {
   display: flex;

@@ -33,6 +33,9 @@ internal object PhoneWireGeminiAndPayloads {
     private val GEMINI_NAME_PREFIX = Regex("^(?:(?:google|gemini)/)?(?:models/)?", RegexOption.IGNORE_CASE)
     private val CLEAN_BASE_V1_REGEX = Regex("/v1(?:/(?:models|chat/completions|responses|messages))?$", RegexOption.IGNORE_CASE)
     private val ANTHROPIC_THINKING_MODEL_REGEX = Regex("claude-(?:3[.-]7|[45]|opus-[45]|sonnet-[45]|haiku-[45])", RegexOption.IGNORE_CASE)
+    private val ANTHROPIC_TOOL_ID_REGEX = Regex("^[a-zA-Z0-9_-]+$")
+    private val ANTHROPIC_TOOL_ID_INVALID_CHARS_REGEX = Regex("[^a-zA-Z0-9_-]+")
+    private const val ANTHROPIC_TOOL_ID_BASE_MAX_LEN = 48
     private val GEMINI_MODEL_REGEX = Regex("(?:^|/)gemini-", RegexOption.IGNORE_CASE)
     private val OPENAI_REASONING_MODEL_REGEX = Regex("^(?:o1|o3|o4|gpt-5|deepseek-r1|qwq)", RegexOption.IGNORE_CASE)
 
@@ -164,9 +167,56 @@ internal object PhoneWireGeminiAndPayloads {
 
     private class AnthropicTurn(val role: String, var textOnly: String?, val blocks: MutableList<JsonObject>)
 
+    private fun createAnthropicToolIdNormalizer(
+        messages: List<PhoneDirectWireClient.AgentMessage>,
+    ): (String) -> String {
+        val mapped = HashMap<String, String>()
+        val used = HashSet<String>()
+        for (msg in messages) {
+            when (msg) {
+                is PhoneDirectWireClient.AgentMessage.Assistant -> {
+                    for (tc in msg.toolCalls) {
+                        if (ANTHROPIC_TOOL_ID_REGEX.matches(tc.id)) {
+                            mapped[tc.id] = tc.id
+                            used.add(tc.id)
+                        }
+                    }
+                }
+                is PhoneDirectWireClient.AgentMessage.ToolResult -> {
+                    if (ANTHROPIC_TOOL_ID_REGEX.matches(msg.toolCallId)) {
+                        mapped[msg.toolCallId] = msg.toolCallId
+                        used.add(msg.toolCallId)
+                    }
+                }
+                else -> Unit
+            }
+        }
+        return { rawId ->
+            mapped[rawId] ?: if (ANTHROPIC_TOOL_ID_REGEX.matches(rawId)) {
+                mapped[rawId] = rawId
+                used.add(rawId)
+                rawId
+            } else {
+                val cleaned = rawId
+                    .replace(ANTHROPIC_TOOL_ID_INVALID_CHARS_REGEX, "_")
+                    .trim('_')
+                    .take(ANTHROPIC_TOOL_ID_BASE_MAX_LEN)
+                val base = cleaned.ifEmpty { "tool" }
+                var candidate = base
+                var suffix = 2
+                while (!used.add(candidate)) {
+                    candidate = "${base}_${suffix++}"
+                }
+                mapped[rawId] = candidate
+                candidate
+            }
+        }
+    }
+
     private fun buildAnthropicPayload(req: PhoneDirectWireClient.AgentWireRequest): String {
         val budgetTokens = resolveAnthropicThinkingBudget(req)
         val safeMaxTokens = if (budgetTokens > 0) maxOf(req.maxOutputTokens, budgetTokens + 4096) else req.maxOutputTokens
+        val normalizeToolId = createAnthropicToolIdNormalizer(req.messages)
 
         val turns = ArrayList<AnthropicTurn>(req.messages.size)
         fun pushTextOrBlocks(role: String, text: String?, blocks: List<JsonObject>?) {
@@ -213,7 +263,7 @@ internal object PhoneWireGeminiAndPayloads {
                         if (msg.content.isNotEmpty()) blocks.add(buildJsonObject { put("type", "text"); put("text", msg.content) })
                         for (tc in msg.toolCalls) {
                             blocks.add(buildJsonObject {
-                                put("type", "tool_use"); put("id", tc.id); put("name", tc.name)
+                                put("type", "tool_use"); put("id", normalizeToolId(tc.id)); put("name", tc.name)
                                 put("input", if (tc.parseError != null) buildJsonObject {} else tc.arguments)
                             })
                         }
@@ -228,7 +278,7 @@ internal object PhoneWireGeminiAndPayloads {
                     while (i < req.messages.size && req.messages[i] is PhoneDirectWireClient.AgentMessage.ToolResult) {
                         val tr = req.messages[i++] as PhoneDirectWireClient.AgentMessage.ToolResult
                         resultBlocks.add(buildJsonObject {
-                            put("type", "tool_result"); put("tool_use_id", tr.toolCallId)
+                            put("type", "tool_result"); put("tool_use_id", normalizeToolId(tr.toolCallId))
                             if (tr.images.isNotEmpty()) {
                                 put("content", buildJsonArray {
                                     if (tr.content.isNotEmpty()) add(buildJsonObject { put("type", "text"); put("text", tr.content) })
@@ -247,6 +297,7 @@ internal object PhoneWireGeminiAndPayloads {
 
         turns.lastOrNull()?.takeIf { it.role == "user" }?.let { tail ->
             tail.textOnly?.let { text ->
+                if (text.isEmpty()) return@let
                 tail.blocks.add(buildJsonObject { put("type", "text"); put("text", text) })
                 tail.textOnly = null
             }

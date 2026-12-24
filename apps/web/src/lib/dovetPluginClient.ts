@@ -44,6 +44,10 @@ export const DEFAULT_DOVET_PUBLIC_CONFIG: PublicDovetPluginConfig = {
   configSource: 'default',
 };
 
+export interface DovetRequestOptions {
+  signal?: AbortSignal;
+}
+
 export interface DovetApiOutcome<T> {
   ok: boolean;
   status: number;
@@ -74,12 +78,13 @@ async function fetchDovetJson<T>(path: string, init: RequestInit = {}): Promise<
     }
     return { ok: true, status: res.status, data: raw as unknown as T };
   } catch (err) {
+    const aborted = Boolean(init.signal?.aborted) || (err instanceof Error && err.name === 'AbortError');
     return {
       ok: false,
       status: 0,
       data: null,
-      code: 'NETWORK_ERROR',
-      message: err instanceof Error ? err.message : '网络请求失败',
+      code: aborted ? 'ABORTED' : 'NETWORK_ERROR',
+      message: aborted ? '请求已取消' : (err instanceof Error ? err.message : '网络请求失败'),
     };
   }
 }
@@ -99,15 +104,19 @@ export async function updateDovetPluginConfig(
   });
 }
 
-export async function probeDovetPlugin(draft?: {
-  serverUrl?: string;
-  authCode?: string;
-  clearAuthCode?: boolean;
-}): Promise<DovetProbeResult> {
+export async function probeDovetPlugin(
+  draft?: {
+    serverUrl?: string;
+    authCode?: string;
+    clearAuthCode?: boolean;
+  },
+  options?: DovetRequestOptions,
+): Promise<DovetProbeResult> {
   const res = await fetchDovetJson<DovetProbeResult>('/v1/plugins/dovet/probe', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(draft ?? {}),
+    signal: options?.signal,
   });
   if (res.data) return res.data;
   return {

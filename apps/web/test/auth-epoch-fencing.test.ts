@@ -198,7 +198,7 @@ describe('Web connection-epoch fencing & lock clearing', () => {
     approvalDeferred.resolve({ ok: true, data: { receipt: { status: 'accepted' } } });
     questionDeferred.resolve({ ok: true });
     expect(await approvalPromise).toBe(false);
-    expect(await questionPromise).toBe(false);
+    expect(await questionPromise).toBe('failed');
 
     expect(setGlobalApprovals).not.toHaveBeenCalled();
     expect(setGlobalQuestions).not.toHaveBeenCalled();

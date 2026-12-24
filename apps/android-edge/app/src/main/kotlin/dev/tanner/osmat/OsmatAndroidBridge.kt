@@ -130,22 +130,31 @@ class OsmatAndroidBridge(
                 outcome.onSuccess { sigBase64 ->
                     val sigBytes = Base64.getUrlDecoder().decode(sigBase64)
                     val sigHex = sigBytes.joinToString("") { "%02x".format(it) }
-                    var armedNow = activity.shizukuController.isArmed
-                    if (action == "shizuku_arm" || action == "arm_shizuku") {
-                        armedNow = activity.shizukuController.armWithSignature(
+                    val isShizukuArm = action == "shizuku_arm" || action == "arm_shizuku"
+                    val armResult = if (isShizukuArm) {
+                        activity.shizukuBinderManager.armWithSignature(
                             ecdsaSignatureHex = sigHex,
                             challengeBytes = challenge,
                         )
+                    } else {
+                        null
                     }
+                    val okNow = armResult?.armed ?: true
+                    val armedNow = armResult?.armed ?: activity.shizukuController.isArmed
                     OsmatKeepAliveService.sharedStreamHub.publish(
                         "approval.hardware_signed",
                         buildJsonObject {
-                            put("ok", true)
+                            put("ok", okNow)
                             put("action", action)
                             put("target", target)
                             put("nonce", nonce)
                             put("timestampMs", ts)
                             put("armed", armedNow)
+                            if (armResult != null) {
+                                put("shizuku", armResult.snapshot.toJson())
+                                if (!armResult.code.isNullOrBlank()) put("code", armResult.code)
+                                if (!armResult.error.isNullOrBlank()) put("error", armResult.error)
+                            }
                             put("signatureBase64", sigBase64)
                             put("signatureHex", sigHex)
                         }.toString(),

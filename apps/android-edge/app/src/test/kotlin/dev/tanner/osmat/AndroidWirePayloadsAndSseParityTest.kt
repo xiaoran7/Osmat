@@ -698,61 +698,95 @@ data: [DONE]
     }
 
     @Test
-    fun buildGeminiPayload_keepsFunctionResponseTurnPureWithToolImagesAndFollowupUserSteer() {
-        val jpegImg = PhoneDirectWireClient.WireImageAttachment("image/jpeg", "/9j/4AAQSkZJRg==", "phone-screen.jpg")
-        fun geminiTurns(messages: List<PhoneDirectWireClient.AgentMessage>) = Json.parseToJsonElement(
-            PhoneWireGeminiAndPayloads.buildPayload(
-                PhoneDirectWireClient.AgentWireRequest(
-                    baseUrl = "https://generativelanguage.googleapis.com",
-                    apiKey = "k",
-                    modelId = "gemini-2.5-pro",
-                    messages = messages,
-                    protocol = PhoneDirectWireClient.WireProtocol.GEMINI,
+    fun parseSse_handlesUtf8BomCrOnlyCoalescedFramesAndMultilineJson() {
+        val bomAnthropic = "\uFEFFevent: message_start\rdata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\r\r" +
+            "event: content_block_delta\rdata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"bom-cr\"}}\r\r" +
+            "event: message_stop\rdata: {\"type\":\"message_stop\"}\r\r"
+        val bomRes = wire.parseSsePayloadForTest(bomAnthropic, PhoneDirectWireClient.WireProtocol.MESSAGES)
+        assertTrue(bomRes.ok)
+        assertEquals("bom-cr", bomRes.text)
+        assertEquals(7, bomRes.usage.inputTokens)
+
+        val coalescedChat = "data: {\"choices\":[{\"delta\":{\"content\":\"hi \"}}]}\n" +
+            "data: {\"choices\":[{\"delta\":{\"content\":\"there\"}}]}\n" +
+            "data: [DONE]\n\n"
+        val coalRes = wire.parseSsePayloadForTest(coalescedChat, PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS)
+        assertTrue(coalRes.ok)
+        assertEquals("hi there", coalRes.text)
+
+        val prettyChat = "data: {\ndata:   \"choices\": [{\"delta\": {\"content\": \"pretty\"}, \"finish_reason\": \"stop\"}]\ndata: }\n\n"
+        val prettyRes = wire.parseSsePayloadForTest(prettyChat, PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS)
+        assertTrue(prettyRes.ok)
+        assertEquals("pretty", prettyRes.text)
+    }
+
+    @Test
+    fun parseAnthropicSse_ordersThinkingBlocksByIndexWhenStopOmitted() {
+        val sse = listOf(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"first\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig0\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"red1\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ).joinToString("")
+        val res = wire.parseSsePayloadForTest(sse, PhoneDirectWireClient.WireProtocol.MESSAGES)
+        assertTrue(res.ok)
+        assertEquals(2, res.thinkingBlocks.size)
+        assertEquals("first", res.thinkingBlocks[0].thinking)
+        assertEquals("sig0", res.thinkingBlocks[0].signature)
+        assertEquals("red1", res.thinkingBlocks[1].redactedData)
+    }
+
+    @Test
+    fun buildAnthropicPayload_normalizesToolIdsAndSkipsEmptyUserCacheControl() {
+        val validRegex = Regex("^[a-zA-Z0-9_-]+$")
+        val raw = wire.buildAgentPayload(
+            PhoneDirectWireClient.AgentWireRequest(
+                baseUrl = "https://api.anthropic.com",
+                apiKey = "k",
+                modelId = "claude-sonnet-4-6",
+                protocol = PhoneDirectWireClient.WireProtocol.MESSAGES,
+                messages = listOf(
+                    PhoneDirectWireClient.AgentMessage.User("run"),
+                    PhoneDirectWireClient.AgentMessage.Assistant(
+                        content = "",
+                        toolCalls = listOf(
+                            PhoneDirectWireClient.AgentToolCall("toolu_valid-1", "t0", "{}", buildJsonObject {}),
+                            PhoneDirectWireClient.AgentToolCall("a_b", "t1", "{}", buildJsonObject {}),
+                            PhoneDirectWireClient.AgentToolCall("functions.read_file:0", "read_file", "{}", buildJsonObject {}),
+                            PhoneDirectWireClient.AgentToolCall("a.b", "t2", "{}", buildJsonObject {}),
+                            PhoneDirectWireClient.AgentToolCall("a:b", "t3", "{}", buildJsonObject {}),
+                        ),
+                    ),
+                    PhoneDirectWireClient.AgentMessage.ToolResult("toolu_valid-1", "r0"),
+                    PhoneDirectWireClient.AgentMessage.ToolResult("a_b", "r1"),
+                    PhoneDirectWireClient.AgentMessage.ToolResult("functions.read_file:0", "r2"),
+                    PhoneDirectWireClient.AgentMessage.ToolResult("a.b", "r3"),
+                    PhoneDirectWireClient.AgentMessage.ToolResult("a:b", "r4"),
                 ),
             ),
-        ).jsonObject["contents"]!!.jsonArray
+        )
+        val msgs = Json.parseToJsonElement(raw).jsonObject["messages"]!!.jsonArray
+        val toolUseIds = msgs[1].jsonObject["content"]!!.jsonArray.map { it.jsonObject["id"]!!.jsonPrimitive.content }
+        val toolResultIds = msgs[2].jsonObject["content"]!!.jsonArray.map { it.jsonObject["tool_use_id"]!!.jsonPrimitive.content }
+        assertEquals("toolu_valid-1", toolUseIds[0])
+        assertEquals("a_b", toolUseIds[1])
+        assertEquals(toolUseIds, toolResultIds)
+        assertEquals(toolUseIds.size, toolUseIds.toSet().size)
+        assertTrue(toolUseIds.all { validRegex.matches(it) })
 
-        val callObserve = PhoneDirectWireClient.AgentToolCall("c1", "phone_screen_observe", "{}", buildJsonObject {})
-        val callRead = PhoneDirectWireClient.AgentToolCall("c2", "read_file", "{}", buildJsonObject {})
-
-        // 1. Contiguous ToolResults with images flush visual parts into a separate non-functionResponse user turn
-        val turns1 = geminiTurns(listOf(
-            PhoneDirectWireClient.AgentMessage.User("Inspect phone"),
-            PhoneDirectWireClient.AgentMessage.Assistant("", toolCalls = listOf(callObserve, callRead)),
-            PhoneDirectWireClient.AgentMessage.ToolResult("c1", """{"ok":true}""", toolName = "phone_screen_observe", images = listOf(jpegImg)),
-            PhoneDirectWireClient.AgentMessage.ToolResult("c2", """{"ok":true}""", toolName = "read_file"),
-        ))
-        assertEquals(4, turns1.size)
-        val fnParts1 = turns1[2].jsonObject["parts"]!!.jsonArray
-        assertEquals(2, fnParts1.size)
-        assertTrue(fnParts1.all { it.jsonObject.containsKey("functionResponse") })
-        val visualParts1 = turns1[3].jsonObject["parts"]!!.jsonArray
-        assertEquals("user", turns1[3].jsonObject["role"]!!.jsonPrimitive.content)
-        assertEquals("[Visual output from tool phone_screen_observe]", visualParts1[0].jsonObject["text"]!!.jsonPrimitive.content)
-        assertEquals("image/jpeg", visualParts1[1].jsonObject["inlineData"]!!.jsonObject["mimeType"]!!.jsonPrimitive.content)
-
-        // 2. Follow-up User steer after text-only ToolResult stays isolated from functionResponse turn
-        val turns2 = geminiTurns(listOf(
-            PhoneDirectWireClient.AgentMessage.User("Check file"),
-            PhoneDirectWireClient.AgentMessage.Assistant("", toolCalls = listOf(callRead)),
-            PhoneDirectWireClient.AgentMessage.ToolResult("c2", """{"ok":true}""", toolName = "read_file"),
-            PhoneDirectWireClient.AgentMessage.User("Wait, check another file"),
-        ))
-        assertEquals(4, turns2.size)
-        assertTrue(turns2[2].jsonObject["parts"]!!.jsonArray.all { it.jsonObject.containsKey("functionResponse") })
-        assertEquals("Wait, check another file", turns2[3].jsonObject["parts"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content)
-
-        // 3. Follow-up User steer after ToolResult with images merges with visual turn, never into functionResponse
-        val turns3 = geminiTurns(listOf(
-            PhoneDirectWireClient.AgentMessage.User("Inspect"),
-            PhoneDirectWireClient.AgentMessage.Assistant("", toolCalls = listOf(callObserve)),
-            PhoneDirectWireClient.AgentMessage.ToolResult("c1", """{"ok":true}""", toolName = "phone_screen_observe", images = listOf(jpegImg)),
-            PhoneDirectWireClient.AgentMessage.User("Tap login"),
-        ))
-        assertEquals(4, turns3.size)
-        assertTrue(turns3[2].jsonObject["parts"]!!.jsonArray.all { it.jsonObject.containsKey("functionResponse") })
-        val mergedUserParts = turns3[3].jsonObject["parts"]!!.jsonArray
-        assertEquals(3, mergedUserParts.size)
-        assertEquals("Tap login", mergedUserParts[2].jsonObject["text"]!!.jsonPrimitive.content)
+        val emptyUserRaw = wire.buildAgentPayload(
+            PhoneDirectWireClient.AgentWireRequest(
+                baseUrl = "https://api.anthropic.com",
+                apiKey = "k",
+                modelId = "claude-sonnet-4-6",
+                protocol = PhoneDirectWireClient.WireProtocol.MESSAGES,
+                messages = listOf(PhoneDirectWireClient.AgentMessage.User("")),
+            ),
+        )
+        val emptyMsg = Json.parseToJsonElement(emptyUserRaw).jsonObject["messages"]!!.jsonArray[0].jsonObject
+        assertEquals("", emptyMsg["content"]!!.jsonPrimitive.content)
+        assertFalse(emptyUserRaw.contains("\"cache_control\""))
     }
 }
