@@ -382,7 +382,10 @@ internal class LoopbackV2Routes(
             }
 
             method == "GET" && path == "/v1/workspaces/files" -> {
-                val rootDir = posixShell.workspaceRoot.apply { mkdirs() }.canonicalFile
+                val rootDir = WorkspacePathGuard.canonicalizeRoot(posixShell.workspaceRoot) ?: run {
+                    respond(500, """{"ok":false,"error":"workspace_root_unavailable"}""")
+                    return true
+                }
                 val rootPrefix = WorkspacePathGuard.rootPrefix(rootDir)
                 val readFile = req.query["readFile"].orEmpty()
                 if (readFile.isNotBlank()) {

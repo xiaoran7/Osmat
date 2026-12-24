@@ -1,11 +1,18 @@
 package dev.tanner.osmat.keepalive
 
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
 import java.util.Locale
 
 /**
- * Shared canonical workspace path confinement guard for Android on-device tools
+ * Shared real-path workspace confinement guard for Android on-device tools
  * and loopback workspace routes.
+ *
+ * Uses `java.nio.file.Path.toRealPath()` (Android API 26+) so symlinks are
+ * resolved consistently on both POSIX (Android/Linux/macOS) and Windows JVM
+ * hosts, and dangling symlinks are rejected fail-closed.
  *
  * Author: Tanner
  */
@@ -18,51 +25,81 @@ internal object WorkspacePathGuard {
         val relativePath: String,
     )
 
+    internal fun canonicalizeRoot(workspaceRoot: File): File? = runCatching {
+        workspaceRoot.mkdirs()
+        workspaceRoot.toPath().toRealPath().toFile()
+    }.getOrNull()
+
     internal fun rootPrefix(rootCanon: File): String =
         if (rootCanon.path.endsWith(File.separator)) rootCanon.path else rootCanon.path + File.separator
 
     internal fun hasForbiddenSegment(relPath: String): Boolean =
         relPath.replace('\\', '/').split('/').any { it.isNotEmpty() && it.lowercase(Locale.US) in FORBIDDEN_SEGMENTS }
 
+    private fun relativeUnixPath(rootPath: Path, targetPath: Path): String {
+        val rel = rootPath.relativize(targetPath)
+        return (0 until rel.nameCount).joinToString("/") { rel.getName(it).toString() }
+    }
+
     internal fun resolveWorkspacePath(
         workspaceRoot: File,
         relPath: String,
         allowRoot: Boolean = false,
     ): Pair<File?, String?> {
-        val root = runCatching { workspaceRoot.apply { mkdirs() }.canonicalFile }.getOrNull()
+        val rootPath = canonicalizeRoot(workspaceRoot)?.toPath()
             ?: return null to "Failed to resolve workspace root."
         val clean = relPath.trim().replace('\\', '/').trimStart('/')
         if (!allowRoot && clean.isEmpty()) return null to "Path is required."
-        val rawSegments = clean.split('/').filter { it.isNotEmpty() }
+        val rawSegments = clean.split('/').filter { it.isNotEmpty() && it != "." }
         if (rawSegments.any { it == ".." || it.lowercase(Locale.US) in FORBIDDEN_SEGMENTS }) {
             return null to "Path escapes workspace or targets a protected directory."
         }
-        val candidate = if (clean.isEmpty()) root else File(root, clean)
-        val canon = runCatching { candidate.canonicalFile }.getOrNull()
-            ?: return null to "Failed to resolve canonical path."
-        val prefix = rootPrefix(root)
-        val isRoot = canon.path == root.path
-        if (!isRoot && !canon.path.startsWith(prefix)) {
+        if (rawSegments.isEmpty()) {
+            return if (allowRoot) rootPath.toFile() to null else null to "Path is required."
+        }
+        var current = rootPath
+        var missingTail = false
+        for (segment in rawSegments) {
+            val next = runCatching { current.resolve(segment) }.getOrNull()
+                ?.takeIf { it.parent == current }
+                ?: return null to "Invalid path."
+            if (!missingTail && (Files.isSymbolicLink(next) || Files.exists(next, LinkOption.NOFOLLOW_LINKS))) {
+                val real = runCatching { next.toRealPath() }.getOrNull()
+                    ?: return null to "Path traverses an unresolvable or dangling symbolic link."
+                if (real != rootPath) {
+                    if (!real.startsWith(rootPath)) {
+                        return null to "Path escapes workspace root."
+                    }
+                    if (hasForbiddenSegment(relativeUnixPath(rootPath, real))) {
+                        return null to "Path targets a protected directory."
+                    }
+                }
+                current = real
+            } else {
+                missingTail = true
+                current = next
+            }
+        }
+        if (current == rootPath) {
+            return if (allowRoot) rootPath.toFile() to null else null to "Path is required."
+        }
+        if (!current.startsWith(rootPath)) {
             return null to "Path escapes workspace root."
         }
-        if (isRoot) {
-            return if (allowRoot) root to null else null to "Path is required."
-        }
-        val relCanon = canon.path.removePrefix(prefix).replace('\\', '/')
-        if (hasForbiddenSegment(relCanon)) {
+        if (hasForbiddenSegment(relativeUnixPath(rootPath, current))) {
             return null to "Path targets a protected directory."
         }
-        return canon to null
+        return current.toFile() to null
     }
 
     internal fun resolveConfinedChild(rootCanon: File, child: File): ConfinedChild? {
         val name = child.name
         if (name.startsWith(".osmat-tmp") || name.lowercase(Locale.US) in FORBIDDEN_SEGMENTS) return null
-        val canon = runCatching { child.canonicalFile }.getOrNull() ?: return null
-        val prefix = rootPrefix(rootCanon)
-        if (!canon.path.startsWith(prefix)) return null
-        val relCanon = canon.path.removePrefix(prefix).replace('\\', '/')
+        val rootPath = rootCanon.toPath()
+        val realPath = runCatching { child.toPath().toRealPath() }.getOrNull() ?: return null
+        if (realPath == rootPath || !realPath.startsWith(rootPath)) return null
+        val relCanon = relativeUnixPath(rootPath, realPath)
         if (relCanon.isEmpty() || hasForbiddenSegment(relCanon)) return null
-        return ConfinedChild(canon, relCanon)
+        return ConfinedChild(realPath.toFile(), relCanon)
     }
 }

@@ -184,6 +184,7 @@ class LoopbackControlServerTest {
             val gitConfig = File(wsDir, ".git/config").apply { parentFile?.mkdirs(); writeText("git-secret", StandardCharsets.UTF_8) }
             Files.createSymbolicLink(File(wsDir, "ext-link.txt").toPath(), externalSecret.toPath())
             Files.createSymbolicLink(File(wsDir, "git-link.txt").toPath(), gitConfig.toPath())
+            Files.createSymbolicLink(File(wsDir, "dangling-ext.txt").toPath(), File(tempRoot, "dangling-outside.txt").toPath())
 
             Thread.setDefaultUncaughtExceptionHandler { _, e -> uncaught.set(e) }
 
@@ -241,9 +242,13 @@ class LoopbackControlServerTest {
                 )
                 assertEquals(200, listCode)
                 assertTrue(listBody.contains("notes..v2.md"))
-                assertFalse(listBody.contains("ext-link.txt") || listBody.contains("outside-secret") || listBody.contains("git-link.txt") || listBody.contains(".git"))
+                assertFalse(
+                    listBody.contains("ext-link.txt") || listBody.contains("outside-secret") ||
+                        listBody.contains("git-link.txt") || listBody.contains(".git") || listBody.contains("dangling-ext.txt"),
+                )
                 assertEquals(404, rawSocketHttp(port, "GET", "/v1/workspaces/files?readFile=ext-link.txt", headers = mapOf("X-Osmat-Token" to "loopback-secret-999")).first)
                 assertEquals(404, rawSocketHttp(port, "GET", "/v1/workspaces/files?readFile=git-link.txt", headers = mapOf("X-Osmat-Token" to "loopback-secret-999")).first)
+                assertEquals(404, rawSocketHttp(port, "GET", "/v1/workspaces/files?readFile=dangling-ext.txt", headers = mapOf("X-Osmat-Token" to "loopback-secret-999")).first)
 
                 // Invalid JSON -> 400 on Magpie & Dovet config routes; Magpie envelope keys aligned
                 for (route in listOf("/v1/plugins/magpie/config", "/v1/plugins/dovet/config")) {

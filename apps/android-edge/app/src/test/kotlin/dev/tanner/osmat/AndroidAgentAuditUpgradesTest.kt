@@ -453,12 +453,19 @@ data: [DONE]
             val subDir = File(ws, "sub").apply { mkdirs() }
             val safeFile = File(subDir, "safe.txt").apply { writeText("SAFE_WORKSPACE_TOKEN\n") }
 
+            val danglingOutsideFile = File(outsideDir, "dangling-pwned.txt")
+            val danglingOutsideDir = File(outsideDir, "dangling-dir")
+            val danglingGitFile = File(ws, ".git/dangling-pwned.txt")
+
             Files.createSymbolicLink(File(ws, "ext-file.txt").toPath(), outsideSecret.toPath())
             Files.createSymbolicLink(File(ws, "ext-dir").toPath(), outsideDir.toPath())
             Files.createSymbolicLink(File(ws, "git-link.txt").toPath(), gitFile.toPath())
             Files.createSymbolicLink(File(ws, "ssh-link.txt").toPath(), sshFile.toPath())
             Files.createSymbolicLink(File(ws, "data-link.txt").toPath(), dataFile.toPath())
             Files.createSymbolicLink(File(ws, "git-dir-link").toPath(), File(ws, ".git").toPath())
+            Files.createSymbolicLink(File(ws, "dangling-ext.txt").toPath(), danglingOutsideFile.toPath())
+            Files.createSymbolicLink(File(ws, "dangling-ext-dir").toPath(), danglingOutsideDir.toPath())
+            Files.createSymbolicLink(File(ws, "dangling-git.txt").toPath(), danglingGitFile.toPath())
             Files.createSymbolicLink(File(subDir, "cycle-link").toPath(), subDir.toPath())
 
             val blockedPaths = listOf(
@@ -468,6 +475,9 @@ data: [DONE]
                 "ssh-link.txt",
                 "data-link.txt",
                 "git-dir-link/config",
+                "dangling-ext.txt",
+                "dangling-ext-dir/pwned.txt",
+                "dangling-git.txt",
             )
             for (path in blockedPaths) {
                 assertFalse("read_file must block $path", OnDeviceFileAndSkillTools.executeReadFile(ws, buildJsonObject { put("path", path) }).first)
@@ -488,21 +498,36 @@ data: [DONE]
                 OnDeviceFileAndSkillTools.executeWriteFile(ws, buildJsonObject { put("path", "git-dir-link/new.txt"); put("content", "x") }).first,
             )
 
-            // Protected and external targets must remain untouched on disk
+            // Protected, external, and dangling targets must remain untouched/uncreated on disk
             assertEquals("OUTSIDE_SECRET_TOKEN\n", outsideSecret.readText())
             assertEquals("GIT_SECRET_TOKEN\n", gitFile.readText())
             assertEquals("SSH_SECRET_TOKEN\n", sshFile.readText())
             assertEquals("DATA_SECRET_TOKEN\n", dataFile.readText())
             assertFalse(File(ws, ".git/new.txt").exists())
+            assertFalse(danglingOutsideFile.exists())
+            assertFalse(danglingOutsideDir.exists())
+            assertFalse(danglingGitFile.exists())
 
-            // list_files omits external/protected symlinks, handles cycles, and emits only relative paths
+            // Legitimate new nested file creation inside workspace still works
+            assertTrue(
+                OnDeviceFileAndSkillTools.executeWriteFile(ws, buildJsonObject {
+                    put("path", "nested/created.txt"); put("content", "CONFINED_OK\n")
+                }).first,
+            )
+            assertEquals("CONFINED_OK\n", File(ws, "nested/created.txt").readText())
+
+            // list_files omits external/protected/dangling symlinks, handles cycles, and emits only relative paths
             val (listOk, listJson) = OnDeviceFileAndSkillTools.executeListFiles(ws, buildJsonObject { put("recursive", true) })
             assertTrue(listOk)
             val listedPaths = Json.parseToJsonElement(listJson).jsonObject["files"]!!.jsonArray
                 .map { it.jsonObject["path"]!!.jsonPrimitive.content }
             assertEquals(1, listedPaths.count { it == "sub" })
             assertTrue(listedPaths.contains("sub/safe.txt"))
-            assertTrue(listedPaths.none { it.startsWith("/") || it.contains("outside") || it.contains(".git") || it.contains(".ssh") || it.contains(".osmat-data") })
+            assertTrue(listedPaths.contains("nested/created.txt"))
+            assertTrue(listedPaths.none {
+                it.startsWith("/") || it.contains("outside") || it.contains("dangling") ||
+                    it.contains(".git") || it.contains(".ssh") || it.contains(".osmat-data")
+            })
 
             // grep_search omits external/protected symlinks, handles cycles, and returns only confined matches
             val (grepOk, grepJson) = OnDeviceWebAndSearchTools.executeGrepSearch(ws, buildJsonObject { put("pattern", "TOKEN") })

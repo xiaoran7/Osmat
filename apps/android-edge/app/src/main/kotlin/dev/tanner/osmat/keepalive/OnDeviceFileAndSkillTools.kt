@@ -262,7 +262,8 @@ internal object OnDeviceFileAndSkillTools {
         if (dir == null || !dir.isDirectory) {
             return false to buildJsonObject { put("ok", false); put("error", err ?: "Directory not found: $subPath") }.toString()
         }
-        val rootCanon = workspaceRoot.canonicalFile
+        val rootCanon = WorkspacePathGuard.canonicalizeRoot(workspaceRoot)
+            ?: return false to buildJsonObject { put("ok", false); put("error", "Failed to resolve workspace root.") }.toString()
         val visitedDirs = hashSetOf(dir.path)
         val out = ArrayList<JsonObject>(minOf(limit, 64))
         fun walk(current: File, depth: Int) {

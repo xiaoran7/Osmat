@@ -241,7 +241,8 @@ internal object OnDeviceWebAndSearchTools {
         }.getOrElse {
             Regex(Regex.escape(pattern), if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE))
         }
-        val rootCanon = workspaceRoot.canonicalFile
+        val rootCanon = WorkspacePathGuard.canonicalizeRoot(workspaceRoot)
+            ?: return false to buildJsonObject { put("ok", false); put("error", "Failed to resolve workspace root.") }.toString()
         val rootPrefix = WorkspacePathGuard.rootPrefix(rootCanon)
         val visitedDirs = HashSet<String>()
         val hits = ArrayList<JsonObject>(minOf(maxResults, 32))
