@@ -20,9 +20,11 @@ function harness() {
   const running = new Map<string, (result: HeadlessRunResult) => void>();
   const busy = new Set<string>();
   const started: Array<{ sessionId: string; prompt: string; workspacePath: string }> = [];
+  const empty = { value: false };
   const host: BoardHost = {
     createSession: (card) => `s-${card.title}`,
     sessionExists: () => true,
+    sessionStarted: () => !empty.value,
     sessionState: (id) => (running.has(id) || busy.has(id) ? 'running' : 'idle'),
     resolveWorkspace: (path) => (path === '/gone' ? null : path ?? '/default'),
     run: (card, _runId, prompt) => new Promise((resolve) => {
@@ -35,7 +37,7 @@ function harness() {
     running.get(id)!(result);
     await new Promise((resolve) => setImmediate(resolve));
   };
-  return { open: () => new BoardService(host, dir), running, busy, started, finish };
+  return { open: () => new BoardService(host, dir), running, busy, empty, started, finish };
 }
 const columns = (service: BoardService) => Object.fromEntries(service.get().cards.map((card) => [card.title, card.column]));
 
@@ -64,6 +66,18 @@ describe('BoardService', () => {
     const [card] = service.add([{ title: 'a', body: '说明' }]);
     service.run(card!.id, '只改接口');
     expect(h.started[0]!.prompt).toBe('a\n\n说明\n\n只改接口');
+    service.dispose();
+  });
+
+  it('includes the card itself when the first run failed before reaching the conversation', async () => {
+    const h = harness();
+    const service = h.open();
+    const [card] = service.add([{ title: 'a', body: '说明' }]);
+    service.run(card!.id);
+    h.empty.value = true;
+    await h.finish('s-a', { ok: false, error: '工作区被占用' });
+    service.run(card!.id, '再试一次');
+    expect(h.started[1]!.prompt).toBe('a\n\n说明\n\n再试一次');
     service.dispose();
   });
 

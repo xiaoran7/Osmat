@@ -19,6 +19,8 @@ export class BoardError extends Error {}
 export interface BoardHost {
   createSession(card: BoardCard): string;
   sessionExists(sessionId: string): boolean;
+  /** Whether the conversation has any entries; a run rejected before it began leaves none. */
+  sessionStarted(sessionId: string): boolean;
   sessionState(sessionId: string): 'idle' | 'running' | 'awaiting_approval';
   /** The registered directory for `path`, or the default one without a path; null when it is not registered. */
   resolveWorkspace(path?: string): string | null;
@@ -144,7 +146,7 @@ export class BoardService {
     const runId = `card_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.active.set(card.id, runId);
     // Without a conversation to continue, the run has not seen the card yet.
-    const task = card.sessionId && followUp ? [followUp] : [card.title, card.body, followUp];
+    const task = followUp && card.sessionId && this.host.sessionStarted(card.sessionId) ? [followUp] : [card.title, card.body, followUp];
     void this.execute(card, runId, task.filter(Boolean).join('\n\n'));
   }
 
