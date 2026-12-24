@@ -78,9 +78,9 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
   const lastCompEndRef = useRef<number | null>(null);
   const cancellingRenameRef = useRef<boolean>(false);
 
-  const remoteSession = primaryStage === 'local' ? agentHub?.activeSession ?? null : null;
-  const inDovet = primaryStage === 'dovet' && !remoteSession;
-  const inMagpie = primaryStage === 'magpie' && !remoteSession;
+  const inDovet = primaryStage === 'dovet' && Boolean(dovetPlugin?.config.enabled);
+  const inMagpie = primaryStage === 'magpie' && Boolean(magpiePlugin?.config.enabled);
+  const remoteSession = !inDovet && !inMagpie ? agentHub?.activeSession ?? null : null;
   const activeSession = remoteSession || inDovet || inMagpie ? null : store.activeSession;
   const sessionCheckpointCount = activeSession
     ? store.checkpoints.filter((c) => c.sessionId === activeSession.sessionId).length
