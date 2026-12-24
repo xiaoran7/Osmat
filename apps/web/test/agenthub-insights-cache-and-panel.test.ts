@@ -405,7 +405,13 @@ describe('AgentHubInsightsPanel scoped state, unmount guard, plugin flattening &
       expect(res.errorMessage).toContain('网络连接失败');
     }
     const netCmd = await dispatchRemoteCommand('runner-a', 'hub-1', 'g1', { action: 'send_prompt', text: 'hi' }, 'cmd-net');
-    expect(netCmd).toMatchObject({ ok: false, status: 0, errorCode: 'command_outcome_unknown' });
+    expect(netCmd).toMatchObject({
+      ok: false,
+      status: 0,
+      errorCode: 'command_outcome_unknown',
+      outcome: 'indeterminate',
+      clientCmdId: 'cmd-net',
+    });
 
     const timeoutErr = new DOMException('The operation timed out', 'TimeoutError');
     vi.stubGlobal('fetch', vi.fn(() => Promise.reject(timeoutErr)));
@@ -420,7 +426,13 @@ describe('AgentHubInsightsPanel scoped state, unmount guard, plugin flattening &
       expect(res.errorMessage).toContain('请求超时');
     }
     const timeoutCmd = await dispatchRemoteCommand('runner-a', 'hub-1', 'g1', { action: 'send_prompt', text: 'hi' }, 'cmd-to');
-    expect(timeoutCmd).toMatchObject({ ok: false, status: 408, errorCode: 'command_outcome_unknown' });
+    expect(timeoutCmd).toMatchObject({
+      ok: false,
+      status: 0,
+      errorCode: 'command_outcome_unknown',
+      outcome: 'indeterminate',
+      clientCmdId: 'cmd-to',
+    });
 
     const controller = new AbortController();
     const abortErr = new DOMException('Aborted by caller', 'AbortError');

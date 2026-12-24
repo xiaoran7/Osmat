@@ -527,16 +527,44 @@ export function buildStructuredCompactionSummary(params: {
   modifiedFiles: string[];
   todos: TodoChecklistItem[];
   customSummary?: string;
+  keyDecisions?: string[];
+  done?: string[];
+  inProgress?: string[];
+  nextSteps?: string[];
+  resumeState?: string[];
 }): string {
   const parts: string[] = [];
-  if (params.customSummary?.trim()) parts.push(params.customSummary.trim());
   parts.push(`Goal: ${params.goal.slice(0, 220)}`);
+  const decisions = (params.keyDecisions ?? []).map((item) => item.trim()).filter(Boolean);
+  if (decisions.length > 0) {
+    parts.push(`Key decisions:\n${decisions.map((item) => `- ${item}`).join('\n')}`);
+  }
+  const doneItems = (params.done ?? []).map((item) => item.trim()).filter(Boolean);
+  if (doneItems.length > 0) {
+    parts.push(`Completed findings:\n${doneItems.map((item) => `- ${item}`).join('\n')}`);
+  }
+  if (params.customSummary?.trim()) parts.push(params.customSummary.trim());
+
+  const inProgressItems = params.inProgress !== undefined
+    ? params.inProgress.map((item) => item.trim()).filter(Boolean)
+    : params.todos.filter((t) => t.status === 'in_progress').map((t) => t.title.trim()).filter(Boolean);
+  if (inProgressItems.length > 0) {
+    parts.push(`In progress: ${inProgressItems.join('; ')}`);
+  }
+  const pendingTodos = params.todos.filter((t) => t.status !== 'completed' && t.status !== 'in_progress');
+  if (pendingTodos.length > 0) {
+    parts.push(`Pending tasks: ${pendingTodos.map((t) => `${t.title} (${t.status})`).join('; ')}`);
+  }
+  const nextSteps = (params.nextSteps ?? []).map((item) => item.trim()).filter(Boolean);
+  if (nextSteps.length > 0) {
+    parts.push(`Next steps: ${nextSteps.join('; ')}`);
+  }
   const readArr = Array.from(params.readFiles).slice(0, 12);
   if (readArr.length > 0) parts.push(`Read files: ${readArr.join(', ')}`);
   if (params.modifiedFiles.length > 0) parts.push(`Modified files: ${params.modifiedFiles.join(', ')}`);
-  const openTodos = params.todos.filter((t) => t.status !== 'completed');
-  if (openTodos.length > 0) {
-    parts.push(`Pending tasks: ${openTodos.map((t) => `${t.title} (${t.status})`).join('; ')}`);
+  const resumeState = (params.resumeState ?? []).map((item) => item.trim()).filter(Boolean);
+  if (resumeState.length > 0) {
+    parts.push(`Resume state:\n${resumeState.join('\n')}`);
   }
   return parts.join('\n');
 }

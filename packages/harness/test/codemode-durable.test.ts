@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { CodemodeJournalEntry, ParkedRunTicket, SessionTreeEntry } from '@osmat/protocol';
 import {
+  DurableParkError,
   compileToolsToTypeDeclarations,
   createGuardedToolsProxy,
   executeCodemodePreset,
@@ -269,12 +270,34 @@ describe('@osmat/harness — Durable ToolPark & Gap-Aware Transcript Slicing', (
     expect(resumed.signalPayload).toContain('ecdsa-p256');
     expect(resumed.resumedAt).toBeTruthy();
 
-    // Double-resume replay must throw
+    // Double-resume replay must throw typed DurableParkError
     expect(() => resumeParkedRunWithSignal(resumed, 'sig_replay')).toThrow(/already been resumed/);
+    try {
+      resumeParkedRunWithSignal(resumed, 'sig_replay');
+      expect.unreachable('Expected DurableParkError');
+    } catch (err) {
+      expect(err).toBeInstanceOf(DurableParkError);
+      expect((err as DurableParkError).code).toBe('already_resumed');
+    }
 
     const expired: ParkedRunTicket = { ...ticket, status: 'expired' };
     expect(() => resumeParkedRunWithSignal(expired, 'ok')).toThrow(/expired/);
+    try {
+      resumeParkedRunWithSignal(expired, 'ok');
+      expect.unreachable('Expected DurableParkError');
+    } catch (err) {
+      expect(err).toBeInstanceOf(DurableParkError);
+      expect((err as DurableParkError).code).toBe('park_expired');
+    }
+
     expect(() => resumeParkedRunWithSignal(ticket, '   ')).toThrow(/Signal payload required/);
+    try {
+      resumeParkedRunWithSignal(ticket, '   ');
+      expect.unreachable('Expected DurableParkError');
+    } catch (err) {
+      expect(err).toBeInstanceOf(DurableParkError);
+      expect((err as DurableParkError).code).toBe('invalid_signal');
+    }
   });
 
   it('inserts typed gap item, keeps newest maxWindow entries, and bounds 200k-char entry summaries', () => {

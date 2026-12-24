@@ -49,9 +49,11 @@ export async function fetchRemoteJson<T>(
     }
     const timedOut = Boolean(internalTimeout?.aborted) || isErrorNamed(err, 'TimeoutError');
     if (timedOut) {
+      const method = (init.method ?? 'GET').toUpperCase();
+      const isReadOnlyRequest = method === 'GET' || method === 'HEAD';
       return {
         ok: false,
-        status: 408,
+        status: isReadOnlyRequest ? 408 : 0,
         data: null,
         errorCode: 'REQUEST_TIMEOUT',
         errorMessage: internalTimeout

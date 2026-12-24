@@ -715,4 +715,79 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
       expect(stopped.error, tc.name).toBe('EXTERNAL_RUNNER_PROTECTED');
     }
   });
+
+  it('aborts in-flight start during shutdown with zero orphan PIDs and rejects late starts with 503', async () => {
+    const wsDir = makeTmp('osmat-runner-shutdown-race-');
+    const pidFile = join(wsDir, 'spawned.log');
+    writeFileSync(join(wsDir, 'web'), `require('node:fs').appendFileSync(${JSON.stringify(pidFile)}, process.pid + '\\n'); setInterval(() => {}, 1000);\n`, 'utf8');
+    let probeEntered!: () => void;
+    let releaseProbe!: () => void;
+    const probeEnteredP = new Promise<void>((r) => { probeEntered = r; });
+    const releaseProbeP = new Promise<void>((r) => { releaseProbe = r; });
+    let firstProbe = true;
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: wsDir,
+      runnerBinPath: process.execPath,
+      port: 0,
+      startupTimeoutMs: 500,
+      osmatRunnerDir: join(wsDir, '.osmat-runner'),
+      agentHubHomeDir: join(wsDir, '.ah-home'),
+      fetchImpl: (async () => {
+        if (firstProbe) {
+          firstProbe = false;
+          probeEntered();
+          await releaseProbeP;
+        }
+        throw new Error('ECONNREFUSED');
+      }) as typeof fetch,
+    });
+
+    const startP = sidecar.start(wsDir);
+    await probeEnteredP;
+    const shutdowns = [sidecar.shutdown(), sidecar.shutdown()];
+    releaseProbe();
+    const [startRes] = await Promise.all([startP, ...shutdowns]);
+
+    expect(startRes).toMatchObject({ ok: false, statusCode: 503, error: 'RUNNER_SHUTTING_DOWN' });
+    expect(existsSync(pidFile)).toBe(false);
+    expect(await sidecar.start(wsDir)).toMatchObject({ ok: false, statusCode: 503, error: 'RUNNER_SHUTTING_DOWN' });
+  });
+
+  it('forces a live probe on stop() so an exited external runner does not return stale 409 within cache TTL', async () => {
+    const root = makeTmp('osmat-runner-stop-live-');
+    let externalAlive = true;
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: root,
+      runnerBinPath: process.execPath,
+      port: 14212,
+      osmatRunnerDir: join(root, '.osmat-runner'),
+      agentHubHomeDir: join(root, '.ah-home'),
+      fetchImpl: (async () => {
+        if (!externalAlive) throw new Error('ECONNREFUSED');
+        return Response.json({ type: 'status', result: { host_generation: 'gen-live-1', remote_connected: true } });
+      }) as typeof fetch,
+    });
+
+    expect((await sidecar.getStatus(true)).state).toBe('external_running');
+    externalAlive = false;
+    const stopped = await sidecar.stop();
+    expect(stopped).toMatchObject({ ok: true, statusCode: 200 });
+    expect(stopped.status.state).toBe('stopped');
+  });
+
+  it('deduplicates concurrent server.shutdown() calls and completes sidecar cleanup on ERR_SERVER_NOT_RUNNING', async () => {
+    const root = makeTmp('osmat-server-shutdown-');
+    const server = createOsmatServer({ dataDir: join(root, 'data'), workspaceRoot: root, autoStartRunner: false });
+    await server.start(0, '127.0.0.1');
+    const origClose = server.close.bind(server);
+    const sidecarSpy = vi.spyOn(server.runnerSidecar, 'shutdown');
+    const closeSpy = vi.spyOn(server, 'close').mockImplementation((cb?: (err?: Error) => void) => {
+      origClose(() => cb?.(Object.assign(new Error('Server is not running.'), { code: 'ERR_SERVER_NOT_RUNNING' })));
+      return server;
+    });
+
+    await Promise.all([server.shutdown(), server.shutdown()]);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(sidecarSpy).toHaveBeenCalledTimes(1);
+  });
 });
