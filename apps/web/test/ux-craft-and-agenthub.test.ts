@@ -666,7 +666,7 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
     });
 
     const extractGroupLabels = (html: string) =>
-      Array.from(html.matchAll(/<div class="cmdk-group-label">([^<]+)<\/div>/g), (m) => m[1]);
+      Array.from(html.matchAll(/<div[^>]*\bclass="cmdk-group-label"[^>]*>([^<]+)<\/div>/g), (m) => m[1]);
 
     const en = renderModals('en');
     const enGroups = extractGroupLabels(en.paletteHtml);
