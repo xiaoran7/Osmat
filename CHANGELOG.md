@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 新增 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml` 并同步更新 `AGENTS.md`：配置最小权限 `contents: read`、PR 覆盖取消并发策略与全量 40 位提交 SHA 固定动作，常驻运行 `verify-node`（Node 24 + `npm ci` + `npm run verify`），按路径检测按需运行 `test-android-jvm`（JDK 21 + Gradle/语音模型缓存 + `./gradlew :app:testArm64DebugUnitTest --no-daemon`）与 `test-desktop-rust`（`windows-latest` + npm/Cargo 缓存 + `npm ci`/`npm run build`/`cargo build -p osmat-win-driver`/`OSMAT_ALLOW_DEBUG_DRIVER=1 npm run build:hub` 准备 Tauri `frontendDist` 与 `resources/hub/` 后执行 `npm run test:rust`），在 `push` 至 `main` 时全量执行并由 `always()` 聚合门禁 `ci-gate` 汇总校验。
+- 新增 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml` 并同步更新 `AGENTS.md`：配置最小权限 `contents: read`、PR 覆盖取消并发策略且仅使用全量 40 位提交 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`（Node 24 + `npm ci` + `npm run verify`），通过 `git diff` 路径检测按需运行 `test-android-jvm`（JDK 21 + Gradle/语音模型缓存 + `./gradlew :app:testArm64DebugUnitTest --no-daemon`）与 `test-desktop-rust`（`windows-latest` + `rustup` + npm/Cargo 缓存 + `npm ci`/`npm run build`/`cargo build -p osmat-win-driver`/`OSMAT_ALLOW_DEBUG_DRIVER=1 npm run build:hub` 准备 Tauri `frontendDist` 与 `resources/hub/` 后执行 `npm run test:rust`），在 `push` 至 `main` 时全量执行并由 `always()` 聚合门禁 `ci-gate` 汇总校验。
 
 ### 2026-12-24 · Stitch Batch 6 审查整合
 

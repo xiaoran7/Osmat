@@ -17,28 +17,50 @@ jobs:
   changes:
     name: Detect Changed Paths
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
     outputs:
-      android: ${{ github.event_name == 'push' && 'true' || steps.filter.outputs.android }}
-      desktop: ${{ github.event_name == 'push' && 'true' || steps.filter.outputs.desktop }}
+      android: ${{ steps.filter.outputs.android }}
+      desktop: ${{ steps.filter.outputs.desktop }}
     steps:
-      - name: Detect native and protocol path changes
+      - name: Checkout repository
         if: github.event_name == 'pull_request'
-        id: filter
-        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          filters: |
-            android:
-              - 'apps/android-edge/**'
-              - 'packages/protocol/**'
-              - '.github/workflows/ci.yml'
-            desktop:
-              - 'apps/desktop-win/**'
-              - 'packages/protocol/**'
-              - 'vendor/agenthub/**'
-              - '.github/workflows/ci.yml'
+          fetch-depth: 2
+
+      - name: Detect native and protocol path changes
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "${EVENT_NAME}" = "push" ]; then
+            echo "android=true" >> "${GITHUB_OUTPUT}"
+            echo "desktop=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            CHANGED_FILES="$(git diff --name-only HEAD^1 HEAD)"
+          else
+            git fetch --no-tags --depth=1 origin "${BASE_SHA}"
+            CHANGED_FILES="$(git diff --name-only "${BASE_SHA}" HEAD)"
+          fi
+
+          echo "Changed files:"
+          echo "${CHANGED_FILES}"
+
+          ANDROID="false"
+          DESKTOP="false"
+          if echo "${CHANGED_FILES}" | grep -Eq '^(apps/android-edge/|packages/protocol/|\.github/workflows/ci\.yml$)'; then
+            ANDROID="true"
+          fi
+          if echo "${CHANGED_FILES}" | grep -Eq '^(apps/desktop-win/|packages/protocol/|vendor/agenthub/|\.github/workflows/ci\.yml$)'; then
+            DESKTOP="true"
+          fi
+
+          echo "android=${ANDROID}" >> "${GITHUB_OUTPUT}"
+          echo "desktop=${DESKTOP}" >> "${GITHUB_OUTPUT}"
 
   verify-node:
     name: Verify Node Workspace
@@ -105,15 +127,26 @@ jobs:
           node-version: '24'
           cache: npm
 
-      - name: Set up Rust stable toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Configure Rust stable toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
 
       - name: Cache Cargo registry and build targets
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          workspaces: |
-            apps/desktop-win -> target
-            vendor/agenthub -> target
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            apps/desktop-win/target
+            vendor/agenthub/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('apps/desktop-win/Cargo.lock', 'vendor/agenthub/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
       - name: Install dependencies
         run: npm ci
