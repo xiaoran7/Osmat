@@ -9,7 +9,7 @@ import { isCodexGoalCommand } from '../lib/agentSlashCommands';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
-import { readScopedSessionDraft, useSharedDraft, type DraftScopeIdentity } from '../state/useSharedDraft';
+import { clearScopedSessionDraft, readScopedSessionDraft, useSharedDraft, type DraftScopeIdentity } from '../state/useSharedDraft';
 import { readSessionDraft, useDraftPersistence, writeSessionDraft } from '../utils/experienceContinuity';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { AgentHubComposer, type AgentHubComposerSubmitPayload } from './AgentHubComposer';
@@ -85,7 +85,10 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     lastItem?.optimisticStatus === 'sent' && (!lastItem.turnId || session.executionState === 'connecting'));
   const turnTransition = agentHub.controlPhase === 'interrupting' ? 'stopping' : starting ? 'starting' : undefined;
 
-  const sharedDraft = useSharedDraft(session, syncDrafts, promptDraft, setPromptDraft, draftScope);
+  const isInputActiveRef = useRef<() => boolean>(() => false);
+  const sharedDraft = useSharedDraft(
+    session, syncDrafts, promptDraft, setPromptDraft, draftScope, () => isInputActiveRef.current(),
+  );
   useDraftPersistence(sessionScopeKey, promptDraft, draftRef);
   const migratedRef = useRef(false);
   useEffect(() => {
@@ -117,12 +120,13 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
       if (draftRef.current === original) {
         draftRef.current = '';
         setPromptDraft('');
+        clearScopedSessionDraft(session, draftScope, original);
         if (readSessionDraft(sessionScopeKey) === original) writeSessionDraft(sessionScopeKey, '');
         sharedDraft.clear();
       }
       if (payload.attachments) agentHub.queue.setAttachments(files => files.filter(file => !payload.attachments?.includes(file)));
     },
-    [agentHub.queue, canDeliverNow, canSendGoalNow, canSteer, onDispatchPayload, sessionScopeKey, sharedDraft],
+    [agentHub.queue, canDeliverNow, canSendGoalNow, canSteer, draftScope, onDispatchPayload, session, sessionScopeKey, sharedDraft],
   );
 
   const handleInterrupt = useCallback(() => {
@@ -202,6 +206,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
         onEditQueued={handleEditQueued}
         onCancelQueued={handleCancelQueued}
         onToast={handleToast}
+        isInputActiveRef={isInputActiveRef}
       />
     </>
   );
