@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 新增共享无障碍滚动代码区原语 `ScrollableCodeRegion`（`apps/web/src/components/ScrollableCodeRegion.tsx`，支持 `pre`/`div` 多态渲染、静态 `tabIndex={0}`、`role="region"` 与必填 `aria-label`），并在 `apps/web/src/styles/cds-tokens.css` 统一提供 `.scrollable-code-region:focus-visible` 内缩 2px 焦点框（`outline-offset: -2px`）以防 `overflow: hidden` 父容器裁切；同步迁移 Markdown 代码/差异块、`UnifiedDiffViewer`、`AgentHubApprovalCard`、`ComposerApprovalBanner`、`ContextWorkspaceFilesPanel`、`ContextCollabPanel`、`CheckpointsModal`、`MagpieStage`、`MagpieTelemetrySheet` 与 `ToolCodeSection`，补齐键盘聚焦与滚动可操作性（WCAG 2.2 SC 2.1.1 / 2.4.7 / 4.1.2）。
 - 修复 `ProductStore.branchSession` 在省略或空白 `entryId` 时忽略 `source.activeLeafId`、复制全部兄弟分支条目并将 `branchedFromEntryId`/`activeLeafId` 错设为数组末项的问题（显式 `activeLeafId: null` 分支返回空记录且保持 `activeLeafId: null`，失效叶节点平滑回退为空分支）；同时收紧 `branchSession` 的 `resolveBranchTodos` 回退守卫（仅在 `source.activeLeafId !== null` 且分叉目标等价于当前有效叶节点时才透传 `source.todos`，避免空根分支、历史节点或失效叶节点分叉泄漏主干待办），并为 `ProductStore.getSessionPage` 与 `GET /v1/sessions/:id?branch=active&limit=...` 补齐 `activeBranchOnly` 过滤（含冷 SQLite 会话按父指针解析活跃分支与准确 `totalEntries`），消除分页响应中的兄弟分支泄漏。
 - 加固 `NodeWorkspaceOperations`（`apps/server/src/workspace-ops.ts`）：抽离共享 `isBinaryBuffer`（检查前 8192 字节 NUL 字节）统一覆盖 `readFile({ forCheckpoint: true })`、常规 `readFile`、`editFile` 与 `deleteFile`，二进制检查点改为返回 `truncated: true` 哨兵以保留 `read-before-write-lock` 存在性语义并避免 U+FFFD 损坏；`editFile` 补齐 `stat` 常规文件与 16 MiB 上限校验；修复 `startAnchor`..`endAnchor` 传入空 `newText` 时多插入空行的问题；`execShell` 在 `finish` 所有退出/超时/中止/异常路径无条件失效 `filePathsCache`，确保紧随其后的 `listFilePaths()` 立即反映文件变更。
 

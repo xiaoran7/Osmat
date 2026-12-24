@@ -28,6 +28,7 @@ import {
 } from '../lib/composerAttachmentIntake';
 import type { ComposerPermission } from '../lib/composerPermissions';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
+import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 import type { RemoteLaunchTarget } from './ComposerRemoteTargetPicker';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { getSessionActiveBranchEntries } from '../state/productSessionTree';
@@ -431,7 +432,7 @@ export function ComposerApprovalBanner({
       </div>
       <div className="approval-details">
         <p className="ah-approval-desc">{approval.detail}</p>
-        {targetPreview ? <pre className="ah-code-pre mono">{targetPreview}</pre> : null}
+        {targetPreview ? <ScrollableCodeRegion className="ah-code-pre mono" aria-label={isEn ? 'Approval command preview' : '待审批命令预览'}>{targetPreview}</ScrollableCodeRegion> : null}
       </div>
       {approval.failed ? (
         <span className="ah-opt-failed" role="alert">{isEn ? 'No confirmation. Check your connection and try again.' : '未收到确认，检查连接后可重试'}</span>
