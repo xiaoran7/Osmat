@@ -66,6 +66,7 @@ export function translateLocalExecuteResponse(
         invalidateSnapshots: mismatch,
       };
     }
+    const fallbackCmdId = typeof fallbackCommandId === 'string' && fallbackCommandId.trim() ? fallbackCommandId.trim() : undefined;
     return {
       result: {
         handled: true,
@@ -75,6 +76,7 @@ export function translateLocalExecuteResponse(
           local_direct: true,
           error: 'command_outcome_unknown',
           message: '工作站回执未收到，正在核对会话',
+          ...(fallbackCmdId ? { commandId: fallbackCmdId } : {}),
         },
       },
       invalidateRunnerStatus: false,
@@ -225,16 +227,16 @@ export function translateLocalEventsResponse(
 export function detectBindingHostGenerationMismatch(
   cachedGeneration: string,
   sessions: ReadonlyArray<Record<string, unknown>>,
-): string | null {
+): boolean {
   const cached = cachedGeneration.trim();
   for (const session of sessions) {
     const raw = session.host_generation;
     if (typeof raw === 'string') {
       const gen = raw.trim();
-      if (gen && gen !== cached) return gen;
+      if (gen && gen !== cached) return true;
     }
   }
-  return null;
+  return false;
 }
 
 export function mapLocalFallbackEventFrames(

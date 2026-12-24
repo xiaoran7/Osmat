@@ -9,6 +9,7 @@ import type { AgentHubRunnerSidecarManager, DesktopRunnerStatus } from './agenth
 import {
   asObj,
   buildLiveOsmatCandidates,
+  buildLocalDirectDiscovery,
   buildWorkspacePathToIdMap,
   inferProviderFromBinding,
   isRemoteWorkspaceId,
@@ -92,16 +93,16 @@ export class LocalOsmatRunnerDirectClient {
     this.snapGeneration += 1;
     this.cachedLightSnap = null;
     this.cachedLiveSnap = null;
+    this.inFlightLiveSnap = null;
+    this.inFlightLightSnap = null;
   }
 
   public invalidateAccountCaches(): void {
     this.invalidateSnapshotCaches();
-    this.inFlightLiveSnap = null;
-    this.inFlightLightSnap = null;
     this.cachedPathToWsId.clear();
   }
 
-  private invalidateRunnerStatusCache(): void {
+  public invalidateRunnerStatusCache(): void {
     this.forceStatusRefresh = true;
     (this.runnerSidecar as { invalidateStatusCache?: () => void }).invalidateStatusCache?.();
     this.invalidateSnapshotCaches();
@@ -314,24 +315,17 @@ export class LocalOsmatRunnerDirectClient {
         ? snapObj.sessions.map((s) => asObj(s)).filter((s): s is Record<string, unknown> => Boolean(s))
         : [];
       let resolvedStatus = status;
-      let hostGeneration = status.hostGeneration;
-      const bindingGen = detectBindingHostGenerationMismatch(hostGeneration, sessions);
-      if (bindingGen) {
+      if (detectBindingHostGenerationMismatch(status.hostGeneration, sessions)) {
         const beforeInv = this.snapGeneration;
         this.invalidateRunnerStatusCache();
         if (cacheGen === beforeInv) cacheGen = this.snapGeneration;
         const refreshed = await this.getVerifiedLocalRunnerStatus();
-        if (refreshed) {
-          resolvedStatus = refreshed;
-          hostGeneration = refreshed.hostGeneration !== status.hostGeneration ? refreshed.hostGeneration : bindingGen;
-        } else {
-          hostGeneration = bindingGen;
-        }
+        if (refreshed) resolvedStatus = refreshed;
       }
       const snap: LocalRunnerLightSnapshot = {
         runnerId: resolvedStatus.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID,
         deviceName: resolvedStatus.deviceName?.trim() || '本机 osmat-runner',
-        hostGeneration,
+        hostGeneration: resolvedStatus.hostGeneration,
         port: resolvedStatus.port,
         sessions,
         pendingApprovals: Array.isArray(snapObj.pending_approvals) ? snapObj.pending_approvals : [],
@@ -645,12 +639,7 @@ export class LocalOsmatRunnerDirectClient {
           ...(mergedModels ? { models: mergedModels } : {}),
           pending_approvals: live.pendingApprovals,
           pending_questions: live.pendingQuestions,
-          discovery: {
-            ...(cloudDiscovery ?? {}),
-            candidates: mergedCandidates,
-            has_more: live.discoveryPartial || cloudDiscovery?.has_more === true || cloudDiscovery?.truncated === true,
-            codex_goal: live.codexGoal,
-          },
+          discovery: buildLocalDirectDiscovery(cloudDiscovery, live, mergedCandidates),
         },
       },
     };
