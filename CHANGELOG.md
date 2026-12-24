@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `@osmat/plugins` Magpie 遥测聚合、重试分类、模型分级与 MCP 边界守卫：`summarizeUsageWindowFromSeries` 补齐分桶 `inputTokens`/`outputTokens`/`cacheReadTokens`/`errors` 与 `byAccount` 聚合（并在全序列无合法时间戳时返回 `null` 以回退 `totals`/`summary`），`MagpieCloudClient.getUsage` 返回真实 `windowed.byAccount`；`describeFetchError` 遍历完整 `cause`/`AggregateError.errors` 链识别嵌套 `TimeoutError`/`AbortError` 使超时重试封顶 2 次，同时 `fetchWithIdempotentRetry` 与 `MagpieCloudClient` 对非有限 `maxRetries`/`retryBaseDelayMs` 做有限值守卫；`resolveWireProtocol` 统一小写匹配 `provider` 且 `classifyMagpieModel` 仅基于 `raw.id` 判定 `FAST_WEAK_TOKENS`；新增 `clampQueryLimit` 与 `extractMcpRpcError` 修复 `getUsageRequests`/`getTrace` 整数 `limit` 裁剪及 `listMcpTools`/`callMcpTool` 字符串或空消息 JSON-RPC 错误透出。
+
 - 修复 `AgentHubRunnerSidecarManager.autoBindToGateway` 并发绑定盲复用导致切号误绑与污染 `gateway-sync.json` 的问题：在 `runner-status-probe.ts` 抽离按归一化 `gatewayUrl`/`authFingerprint`/`forceRebind` 分键的 `KeyedSerialQueue` 与 `doesBindOutcomeMatchTarget`，同键并发合并一次（不共享单调用方 `AbortSignal`）、异键按 FIFO 串行执行并在结果严格匹配目标网关与指纹后才落盘 `gateway-sync.json`；同步在 `AgentHubRunnerSidecarCard` 补齐 `external_running` 远程离线告警徽章、同网关离线态一键 `forceRebind` 重新绑定按钮及 `agentHubAuthFingerprint`/`agentHubBaseUrl` 变更自动刷新，并在 `signInAgentHubGateway` 透出登录响应中的 `runnerBinding` 绑定失败原因。
 
 - 修复 Android 切换 AgentHub 账号、替换凭据或登出后旧账号仍绑定设备 FCM Token 导致跨账号推送串台的问题：`LoopbackV2Routes` 在 `/v1/config`、`/v1/agenthub/login`（仅新登录成功后）与 `/v1/agenthub/logout` 变更前捕获旧凭据，由 `OsmatPushManager` 以有界超时（1.5s）尽力发送 `POST /v3/remote/push/fcm/unregister`（保留 `agentHubFcmSyncEnabled` 开关，离线不阻塞）并调用 `resetAgentHubSyncState()` 递增同步代次；`OsmatPushManager.syncTokenToAgentHubAsync` 增加单飞与代次守卫防止旧线程覆盖指纹；`apps/web/src/state/androidPushSync.ts` 的 `syncAndroidFcmToHub` 新增 `hubSyncInFlightKey` 与 `hubSyncSeq` 围栏，避免强制同步或中途切换 `hubOrigin` 丢注册。
