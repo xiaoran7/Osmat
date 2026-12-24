@@ -310,7 +310,7 @@ describe('@osmat/server Magpie discovery cache (per-store, positive-only)', () =
       expect(promptAfterSave.fromCache).toBe(false);
       expect(promptAfterSave.prompt.registeredTools?.some((t) => t.name === 'magpie_mcp')).toBe(true);
     } finally {
-      await srv.close();
+      await srv.shutdown();
       rmSync(dataDir, { recursive: true, force: true });
       rmSync(wsDir, { recursive: true, force: true });
     }

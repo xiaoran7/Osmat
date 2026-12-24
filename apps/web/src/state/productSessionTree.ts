@@ -34,6 +34,27 @@ export function resolveAttachmentScopeKey(sessionId?: string | null): string {
   return clean || WELCOME_ATTACHMENT_SCOPE;
 }
 
+export function clearScopedItemsInRecord<T extends { id: string }>(
+  prev: Record<string, T[]>,
+  scope: string,
+  onlyIds?: ReadonlyArray<string>,
+): Record<string, T[]> {
+  const list = prev[scope];
+  if (!list) return prev;
+  if (!onlyIds) {
+    const next = { ...prev };
+    delete next[scope];
+    return next;
+  }
+  const idSet = new Set(onlyIds);
+  const kept = list.filter((item) => !idSet.has(item.id));
+  if (kept.length === list.length) return prev;
+  const next = { ...prev };
+  if (kept.length > 0) next[scope] = kept;
+  else delete next[scope];
+  return next;
+}
+
 /**
  * Projects the active root-to-leaf conversation branch from a Pi append-only `SessionTreeEntry[]`.
  * Preserves 100% compatibility with flat legacy fixtures whose entries all have `parentId: null`.

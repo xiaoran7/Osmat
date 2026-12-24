@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { requestRemoteV3Json, type RemoteSessionInfo } from '../lib/agenthubRemoteClient';
-import { readSessionDraft } from '../utils/experienceContinuity';
+import { readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
 import { readLocalJson, writeLocalJson } from './productAndroidBridge';
 import { remoteQueuePath } from './useRemotePromptQueue';
 
@@ -87,6 +87,20 @@ export function readScopedSessionDraft(
   if (scoped) return scoped;
   if (hasExplicitDraftAccount(scope)) return '';
   return readSessionDraft(legacySessionDraftScopeKey(session));
+}
+
+export function clearScopedSessionDraft(
+  session: Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'>,
+  scope?: DraftScopeIdentity,
+  expectedText?: string,
+): void {
+  const scopedKey = buildSessionDraftScopeKey(session, scope);
+  const scoped = readSessionDraft(scopedKey);
+  if (expectedText !== undefined && scoped && scoped !== expectedText) return;
+  writeSessionDraft(scopedKey, '');
+  if (!hasExplicitDraftAccount(scope)) {
+    writeSessionDraft(legacySessionDraftScopeKey(session), '');
+  }
 }
 
 const endpointCapabilities = new Map<string, DraftEndpointCapability>();
@@ -185,6 +199,7 @@ export interface SharedDraftSyncEngineOptions {
   endpoint: string;
   getText: () => string;
   setText: (value: string) => void;
+  isInputActive?: () => boolean;
   onConflict: (draft: SharedDraftSnapshot | null) => void;
   onStatus: (status: SharedDraftStatus, errorKind: SharedDraftErrorKind | null) => void;
   requestFn?: (path: string, body: object) => Promise<SharedDraftSnapshot>;
@@ -194,7 +209,7 @@ export interface SharedDraftSyncEngineOptions {
 
 export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
   const {
-    path, storageKey, endpoint, getText, setText, onConflict, onStatus,
+    path, storageKey, endpoint, getText, setText, isInputActive, onConflict, onStatus,
     pollIntervalMs = DRAFT_POLL_INTERVAL_MS, debounceMs = DRAFT_DEBOUNCE_MS,
   } = opts;
   const request = opts.requestFn
@@ -205,6 +220,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
   let busy = false;
   let blocked = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let deferredPullTimer: ReturnType<typeof setTimeout> | null = null;
   let interval: ReturnType<typeof setInterval> | null = null;
   let sync: Sync | null = null;
   let syncLoaded = false;
@@ -220,8 +236,12 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
     syncLoaded = true;
     writeLocalJson(storageKey, sync);
   };
+  const clearDeferredPull = () => {
+    if (deferredPullTimer !== null) { clearTimeout(deferredPullTimer); deferredPullTimer = null; }
+  };
   const clearTimers = () => {
     if (timer !== null) { clearTimeout(timer); timer = null; }
+    clearDeferredPull();
     if (interval !== null) { clearInterval(interval); interval = null; }
   };
   const resetPollInterval = () => {
@@ -233,6 +253,19 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
     if (!active || blocked || getDraftEndpointCapability(endpoint) === 'unsupported') return;
     if (timer !== null) clearTimeout(timer);
     timer = setTimeout(() => { timer = null; void reconcile(); }, debounceMs);
+  };
+  const scheduleDeferredPull = () => {
+    if (!active || blocked || getDraftEndpointCapability(endpoint) === 'unsupported') return;
+    clearDeferredPull();
+    deferredPullTimer = setTimeout(() => {
+      deferredPullTimer = null;
+      if (!active || blocked) return;
+      if (isInputActive?.()) {
+        scheduleDeferredPull();
+        return;
+      }
+      void reconcile();
+    }, debounceMs);
   };
   const handleConflictSnapshot = (remote: SharedDraftSnapshot, initial: string) => {
     if (remote.text === initial) {
@@ -256,9 +289,11 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       return;
     }
     busy = true;
+    clearDeferredPull();
     onStatus('syncing', null);
     const initial = getText();
     const currentSync = refreshFromStorage();
+    let deferPull = false;
     try {
       if (currentSync !== null && currentSync.dirty) {
         const saved = await request(path, { action: 'save_draft', text: initial, revision: currentSync.revision });
@@ -287,6 +322,11 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
         return;
       }
       if (action === 'pull') {
+        if (isInputActive?.()) {
+          deferPull = true;
+          onStatus('idle', null);
+          return;
+        }
         setText(remote.text);
         remember(remote.revision, false);
         onConflict(null);
@@ -338,7 +378,10 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       onStatus('error', classified.kind);
     } finally {
       busy = false;
-      if (active && !blocked && initial !== getText()) schedule();
+      if (active && !blocked) {
+        if (initial !== getText()) schedule();
+        else if (deferPull) scheduleDeferredPull();
+      }
     }
   };
 
@@ -364,17 +407,20 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
     }
   };
   const notifyLocalChange = (hasConflict: boolean) => {
+    clearDeferredPull();
     const current = syncLoaded ? sync : refreshFromStorage();
     remember(current?.revision ?? 0, true);
     if (!hasConflict && !blocked) schedule();
   };
   const resolveKeepLocal = (revision: number) => {
+    clearDeferredPull();
     remember(revision, true);
     blocked = false;
     onConflict(null);
     schedule();
   };
   const resolveUseRemote = (remote: SharedDraftSnapshot) => {
+    clearDeferredPull();
     setText(remote.text);
     remember(remote.revision, false);
     blocked = false;
@@ -400,6 +446,7 @@ export function useSharedDraft(
   text: string,
   setText: (value: string) => void,
   scope?: DraftScopeIdentity,
+  isInputActive?: () => boolean,
 ) {
   const path = remoteQueuePath(session);
   const endpoint = normalizeDraftEndpoint(scope?.endpoint);
@@ -415,6 +462,8 @@ export function useSharedDraft(
   const latest = useRef(text);
   const setTextRef = useRef(setText);
   setTextRef.current = setText;
+  const isInputActiveRef = useRef(isInputActive);
+  isInputActiveRef.current = isInputActive;
   const engineRef = useRef<ReturnType<typeof createSharedDraftSync> | null>(null);
 
   useEffect(() => {
@@ -432,6 +481,7 @@ export function useSharedDraft(
       endpoint,
       getText: () => latest.current,
       setText: (next) => { latest.current = next; setTextRef.current(next); },
+      isInputActive: () => Boolean(isInputActiveRef.current?.()),
       onConflict: setConflict,
       onStatus: (nextStatus, nextErrorKind) => { setStatus(nextStatus); setErrorKind(nextErrorKind); },
     });
@@ -445,12 +495,17 @@ export function useSharedDraft(
 
   const change = useCallback((value: string) => {
     latest.current = value;
-    if (!enabled) {
+    const engine = engineRef.current;
+    if (!enabled || !engine) {
       const existing = readLocalJson<Sync | null>(storage, null);
-      if (existing && !existing.dirty) writeLocalJson(storage, { revision: existing.revision, dirty: true });
+      if (existing) {
+        if (!existing.dirty) writeLocalJson(storage, { revision: existing.revision, dirty: true });
+      } else if (enabled) {
+        writeLocalJson(storage, { revision: 0, dirty: true });
+      }
       return;
     }
-    engineRef.current?.notifyLocalChange(Boolean(conflictRef.current));
+    engine.notifyLocalChange(Boolean(conflictRef.current));
   }, [enabled, storage]);
 
   useEffect(() => {

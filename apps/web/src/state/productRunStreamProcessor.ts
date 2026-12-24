@@ -10,6 +10,8 @@ import type {
   TodoChecklistItem,
 } from '@osmat/protocol';
 import type { ActiveStreamingRun, PendingRuntimeApproval } from '../types/product';
+import { MESSAGES, type OsmatLocale } from '../i18n/messages';
+import { readStoredLocale } from '../utils/useDocumentMetadata';
 import {
   buildLiveCompactionEntries, recordSessionRunUsage, setStreamingDeltaSnapshot,
 } from './ephemeralStores';
@@ -30,6 +32,31 @@ function extractLastOutputLine(raw: string): string {
   return (lines.at(-1) ?? '').slice(0, 120);
 }
 
+const MISSING_MODEL_ERROR_RE = /no model selected or discovered|configure an api endpoint or select a model/i;
+
+export function resolveActiveLocale(): OsmatLocale {
+  if (typeof document !== 'undefined') {
+    const lang = document.documentElement?.lang?.toLowerCase() ?? '';
+    if (lang.startsWith('en')) return 'en';
+    if (lang.startsWith('zh')) return 'zh';
+  }
+  return readStoredLocale();
+}
+
+export function isMissingModelRunError(ev: { code?: string; message?: string }): boolean {
+  return ev.code === 'no_model' || MISSING_MODEL_ERROR_RE.test(ev.message ?? '');
+}
+
+export function isMissingModelErrorText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return (
+    trimmed === MESSAGES.zh.noModelErrorMessage ||
+    trimmed === MESSAGES.en.noModelErrorMessage ||
+    MISSING_MODEL_ERROR_RE.test(trimmed)
+  );
+}
+
 export interface StreamEventProcessorDeps {
   liveEntriesRef: MutableRefObject<SessionTreeEntry[]>;
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
@@ -44,6 +71,8 @@ export interface StreamEventProcessorDeps {
   setCompiledPrompt: Dispatch<SetStateAction<CompiledSystemPrompt | null>>;
   setPendingApproval: Dispatch<SetStateAction<PendingRuntimeApproval | null>>;
   pushToast: (message: string, actionLabel?: string, onAction?: () => void) => void;
+  onOpenModelSettings?: () => void;
+  getLocale?: () => OsmatLocale;
 }
 
 export interface StreamEventProcessorContext {
@@ -62,7 +91,7 @@ export function createRunStreamEventProcessor(
   const {
     liveEntriesRef, sessionsRef, streamingRunRef, runEpochRef, manualAbortedRef,
     deletedSessionIdsRef, setSessions, setStreamingRun, setLastRunAborted,
-    setCheckpoints, setCompiledPrompt, setPendingApproval, pushToast,
+    setCheckpoints, setCompiledPrompt, setPendingApproval, pushToast, onOpenModelSettings, getLocale,
   } = deps;
 
   let effectiveRunId = ctx.initialRunId;
@@ -280,8 +309,18 @@ export function createRunStreamEventProcessor(
         return setLastRunAborted(true);
       }
       sawRunError = true;
-      pushToast(`执行未完成：${ev.message}`);
-      if (!accText) accText = `执行遇到问题：${ev.message}`;
+      if (isMissingModelRunError(ev)) {
+        const catalog = MESSAGES[getLocale ? getLocale() : resolveActiveLocale()];
+        pushToast(
+          catalog.noModelErrorToast,
+          onOpenModelSettings ? catalog.openModelSettingsAction : undefined,
+          onOpenModelSettings,
+        );
+        if (!accText) accText = catalog.noModelErrorMessage;
+      } else {
+        pushToast(`执行未完成：${ev.message}`);
+        if (!accText) accText = `执行遇到问题：${ev.message}`;
+      }
     }
   };
 

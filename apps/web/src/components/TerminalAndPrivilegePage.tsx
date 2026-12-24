@@ -46,6 +46,67 @@ const getAndroidBridge = (): AndroidNativeBridge | undefined =>
     ? (window as unknown as { OsmatAndroidBridge?: AndroidNativeBridge }).OsmatAndroidBridge
     : undefined;
 
+export interface TerminalScrollState {
+  followOutput: boolean;
+  prevScrollHeight: number;
+  prevFirstId: string | null;
+  anchor: { id: string; offsetTop: number } | null;
+}
+
+type ScrollableTerminalEl = Pick<HTMLDivElement, 'scrollTop' | 'scrollHeight' | 'children'>;
+
+function captureScrollAnchor(el: ScrollableTerminalEl): { id: string; offsetTop: number } | null {
+  let fallback: { id: string; offsetTop: number } | null = null;
+  for (let i = 0; i < el.children.length; i += 1) {
+    const child = el.children[i] as HTMLElement | undefined;
+    const id = child?.getAttribute('data-term-id');
+    if (!child || !id) continue;
+    if (!fallback) fallback = { id, offsetTop: child.offsetTop };
+    if (child.offsetTop + child.offsetHeight > el.scrollTop) {
+      return { id, offsetTop: child.offsetTop };
+    }
+  }
+  return fallback;
+}
+
+function findScrollAnchorElement(el: ScrollableTerminalEl, id: string): HTMLElement | null {
+  for (let i = 0; i < el.children.length; i += 1) {
+    const child = el.children[i] as HTMLElement | undefined;
+    if (child?.getAttribute('data-term-id') === id) return child;
+  }
+  return null;
+}
+
+export function reconcileTerminalScroll(
+  el: ScrollableTerminalEl,
+  historyIds: readonly string[],
+  state: TerminalScrollState,
+): void {
+  const firstId = historyIds[0] ?? null;
+  if (!historyIds.length) {
+    state.followOutput = true;
+    state.anchor = null;
+  }
+  if (state.followOutput) {
+    el.scrollTop = el.scrollHeight;
+    state.anchor = null;
+  } else if (state.prevFirstId !== null && firstId !== null && firstId !== state.prevFirstId) {
+    const anchor = state.anchor;
+    const anchorEl = anchor ? findScrollAnchorElement(el, anchor.id) : null;
+    if (anchor && anchorEl && (anchor.offsetTop > 0 || anchorEl.offsetTop > 0)) {
+      el.scrollTop = Math.max(0, el.scrollTop + (anchorEl.offsetTop - anchor.offsetTop));
+    } else {
+      const delta = el.scrollHeight - state.prevScrollHeight;
+      if (delta !== 0) el.scrollTop = Math.max(0, el.scrollTop + delta);
+    }
+    state.anchor = captureScrollAnchor(el);
+  } else {
+    state.anchor = captureScrollAnchor(el);
+  }
+  state.prevScrollHeight = el.scrollHeight;
+  state.prevFirstId = firstId;
+}
+
 async function copyTextSafe(text: string): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
     try { await navigator.clipboard.writeText(text); return true; } catch { /* fallback */ }
@@ -70,7 +131,12 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
   const baseId = useId().replace(/:/g, '');
   const cmdInputId = `${baseId}-terminal-cmd`;
   const wellRef = useRef<HTMLDivElement | null>(null);
-  const followOutput = useRef(true);
+  const scrollStateRef = useRef<TerminalScrollState>({
+    followOutput: true,
+    prevScrollHeight: 0,
+    prevFirstId: null,
+    anchor: null,
+  });
   const formRef = useRef<HTMLFormElement | null>(null);
   const lastCompEndRef = useRef<number | null>(null);
 
@@ -148,8 +214,8 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
 
   useLayoutEffect(() => {
     const el = wellRef.current;
-    if (!store.terminalHistory.length) followOutput.current = true;
-    if (el && followOutput.current) el.scrollTop = el.scrollHeight;
+    if (!el) return;
+    reconcileTerminalScroll(el, store.terminalHistory.map((item) => item.id), scrollStateRef.current);
   }, [store.terminalHistory]);
 
   const runPrivilegeTask = async (key: string, fn: () => Promise<void>) => {
@@ -331,7 +397,10 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
           <div
             ref={wellRef} className="terminal-output" role="log" aria-live="polite" aria-label="终端命令历史输出"
             onScroll={({ currentTarget: el }) => {
-              followOutput.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 1;
+              const state = scrollStateRef.current;
+              state.followOutput = el.scrollHeight - el.clientHeight - el.scrollTop <= 1;
+              state.prevScrollHeight = el.scrollHeight;
+              state.anchor = state.followOutput ? null : captureScrollAnchor(el);
             }}
           >
             {store.terminalHistory.length === 0 ? (
@@ -342,7 +411,7 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
               store.terminalHistory.map((item) => {
                 const okExit = item.exitCode === 0 && !item.timedOut;
                 return (
-                  <div key={item.id} style={{ paddingBottom: 10, borderBottom: '1px solid var(--remote-line)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div key={item.id} data-term-id={item.id} style={{ paddingBottom: 10, borderBottom: '1px solid var(--remote-line)', display: 'flex', flexDirection: 'column', gap: 6 }}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
                       <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6, minWidth: 0 }}>
                         <strong style={{ color: 'var(--cds-clay-ink)' }}>$ {item.command}</strong>
@@ -386,9 +455,21 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
               onCompositionEnd={(e) => { lastCompEndRef.current = e.timeStamp; }}
               onKeyDown={handleInputKeyDown}
             />
-            <button type="submit" className="btn btn-primary btn-compact" disabled={store.terminalBusy || !cmdDraft.trim()}>
-              <IconPlay size={13} /><span>{store.terminalBusy ? '运行中…' : '运行'}</span>
-            </button>
+            {store.terminalBusy ? (
+              <button
+                type="button"
+                className="btn btn-danger btn-compact"
+                aria-label="停止当前命令"
+                title="停止当前命令"
+                onClick={store.cancelTerminalCommand}
+              >
+                <IconStop size={13} /><span>停止</span>
+              </button>
+            ) : (
+              <button type="submit" className="btn btn-primary btn-compact" disabled={!cmdDraft.trim()}>
+                <IconPlay size={13} /><span>运行</span>
+              </button>
+            )}
             {store.terminalHistory.length > 0 ? (
               <button
                 type="button"

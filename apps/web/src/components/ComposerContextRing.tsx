@@ -14,6 +14,7 @@ import { getSessionActiveBranchEntries } from '../state/productSessionTree';
 import { getSessionRunUsage, getStreamingDeltaSnapshot, subscribeStreamingDelta } from '../state/ephemeralStores';
 import type { OsmatProductStore } from '../types/product';
 import { useComposerPopoverStyle } from './ComposerModelPopover';
+import { HoverTooltip, useHoverTooltip } from './HoverTooltip';
 import { IconClose } from './Icons';
 import { ModelVendorIcon } from './ModelVendorIcon';
 
@@ -256,7 +257,7 @@ export function ContextUsageButton({
   footnote: string;
   children: ReactNode;
 }) {
-  const [hovered, setHovered] = useState(false);
+  const tooltip = useHoverTooltip({ disabled: open });
   const style = useComposerPopoverStyle({
     open, anchorRef: card, isMobile, desiredDesktopWidth: 352, align: 'end',
   });
@@ -267,11 +268,8 @@ export function ContextUsageButton({
       <button
         type="button" className="ctx-ring-btn" data-composer-popover="context-trigger"
         aria-haspopup="dialog" aria-expanded={open} aria-label={[title, value, percentage].filter(Boolean).join(' · ')}
-        onPointerEnter={event => setHovered(event.pointerType !== 'touch')}
-        onPointerLeave={() => setHovered(false)}
-        onFocus={event => setHovered(event.currentTarget.matches(':focus-visible'))}
-        onBlur={() => setHovered(false)}
-        onClick={() => { setHovered(false); onToggle(); }}
+        {...tooltip.triggerProps}
+        onClick={() => { tooltip.closeImmediately(); onToggle(); }}
       >
         <svg className="ctx-ring-svg" width="22" height="22" viewBox="0 0 22 22" aria-hidden="true">
           <circle className="ctx-ring-track" cx="11" cy="11" r="7.5" fill="none" strokeWidth="2.3"
@@ -285,12 +283,10 @@ export function ContextUsageButton({
         </svg>
         {hasQuotes && <span className="ctx-ring-dot" aria-hidden="true" />}
       </button>
-      {hovered && !open && (
-        <div className="ctx-ring-hover-tip tabular" role="tooltip">
-          {value}
-          {percentage && <span className="ctx-ring-hover-pct">{percentage}</span>}
-        </div>
-      )}
+      <HoverTooltip open={tooltip.open} tooltipProps={tooltip.tooltipProps} className="ctx-ring-hover-tip tabular">
+        {value}
+        {percentage && <span className="ctx-ring-hover-pct">{percentage}</span>}
+      </HoverTooltip>
       {open && style && createPortal(
         <div data-composer-popover="context" role="dialog" aria-label={title}
           className="composer-model-popover is-portaled ctx-ring-popover" style={style}>

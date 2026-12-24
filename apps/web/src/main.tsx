@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { OsmatErrorBoundary } from './components/OsmatErrorBoundary';
 import { PlatformGatewayShell } from './components/PlatformGatewayShell';
+import { shouldLoadRemoteWebFonts } from './lib/platformGateway';
 import './styles/cds-tokens.css';
 import './styles/remote-shell.css';
 import './styles/remote-timeline-composer.css';
@@ -10,15 +11,12 @@ import './styles/remote-modals.css';
 import './styles/legacy-bridge.css';
 import './styles/product-v2.css';
 import './styles/markdown.css';
-import './styles/context-sidebar.css';
 import './styles/product-motion.css';
 import './styles/icon-motion.css';
 import './styles/acrylic-and-backdrop.css';
 import './styles/agenthub-stage.css';
 import './styles/agenthub-hub.css';
 import './styles/agenthub-v263.css';
-import './styles/magpie-plugin.css';
-import './styles/magpie-stage.css';
 import './styles/live-progress.css';
 import './styles/ux-craft.css';
 import './styles/shell-settings-v26.css';
@@ -42,14 +40,8 @@ createRoot(rootElement).render(
   </StrictMode>
 );
 
-// Non-blocking progressive webfont enhancement (never blocks FCP on offline / Android / mainland networks)
-if (
-  typeof window !== 'undefined' &&
-  typeof document !== 'undefined' &&
-  navigator.onLine !== false &&
-  window.location.protocol.startsWith('http') &&
-  !(window as unknown as { OsmatAndroidBridge?: unknown }).OsmatAndroidBridge
-) {
+// Non-blocking progressive webfont enhancement (disabled in gateway builds by default; system-first stack)
+if (shouldLoadRemoteWebFonts()) {
   window.addEventListener(
     'load',
     () => {

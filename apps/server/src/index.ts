@@ -273,7 +273,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     runnerBinPath: options.agentHubRunnerBin,
     port: options.agentHubRunnerPort,
     defaultWorkspaceRoot: workspace.rootDir,
-    osmatRunnerDir: options.dataDir ? join(options.dataDir, 'runner') : undefined,
+    osmatRunnerDir: process.env.OSMAT_RUNNER_DIR?.trim() || (options.dataDir ? join(options.dataDir, 'runner') : undefined),
     agentHubHomeDir: options.agentHubHomeDir,
     fetchImpl: options.fetchImpl,
   });
