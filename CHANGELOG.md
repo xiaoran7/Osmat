@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Android 跨设备委派工作区解析与 Harness 整数校验对齐：在 `apps/android-edge` 抽离 `AndroidCrossDeviceWorkspaceResolver.kt`，对齐桌面端 `isEphemeralRemoteWorkspace`、`normalizePathSlashes` 与 `canonicalWorkspacePathKey` 规则，`executeDispatchSession` 默认工作区跳过临时目录并支持 Windows 路径归一化匹配与顶层 `targetRunner` 回退；`pc_list_devices` 改用 `json.parseObjectOrNull` 防止畸形 2xx JSON 抛出 `SerializationException`（返回 `INVALID_SESSIONS_SNAPSHOT`，同时保留 `AgentHubGatewayClient.wrapJsonOrError` 零 DOM 快通路径），并补齐顶层 `id`/`device_name`/`workspaces`/`workspace_labels`/`available_agents` 回退；`@osmat/harness` 的 `validateToolCallArguments` 新增 `spec.type === "integer"` 校验，拦截非整数数值与字符串游标。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
