@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 多协议 SSE 异常流与 Gemini 预算加固：TS 与 Android SSE 解析器在 `streamError`/意外 EOF 后不再冲刷未完成工具调用，修复 Anthropic 纯 `ping` 空流漏判与 Chat Completions 字符串 `error` 字段，准确透出 `model_context_window_exceeded`/`refusal`/`content_filter` 终止原因与拒答文本，并确保 TS Gemini `maxOutputTokens` 严格高于 `thinkingBudget`。
+
 ### 2026-12-23 · 远程桌面画布键盘焦点退出无障碍增强
 
 - 远程桌面画布新增 `Ctrl+Alt+Esc` 焦点退出快捷键（`isCanvasFocusReleaseShortcut`）：在释放活跃拖拽/触控输入后将焦点移回顶栏退出按钮，同时保留 `Tab`、`Shift+Tab`、`Alt+Tab` 与单按 `Escape` 透传至远端桌面；为 `<canvas>` 绑定 `aria-describedby` 与双语 `.rd-focus-hint` 提示，并在 `:focus-visible` 时以高对比度胶囊浮层展示，消除 WCAG 2.2 SC 2.1.2 键盘陷阱。

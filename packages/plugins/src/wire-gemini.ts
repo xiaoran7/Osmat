@@ -145,13 +145,22 @@ export function buildGeminiGenerateContentBody(request: WireTurnRequest): Record
 
   const systemText = request.systemBlocks.filter(Boolean).join('\n\n');
   const generationConfig: Record<string, unknown> = {};
-  if (request.maxOutputTokens !== undefined && request.maxOutputTokens > 0) {
+  const thinkingBudget =
+    request.model.reasoning && request.effort && request.effort !== 'none'
+      ? request.effort === 'low'
+        ? 1024
+        : request.effort === 'medium'
+          ? 4096
+          : request.effort === 'xhigh'
+            ? 16384
+            : 8192
+      : 0;
+  if (thinkingBudget > 0) {
+    const requestedMax = request.maxOutputTokens && request.maxOutputTokens > 0 ? request.maxOutputTokens : 4096;
+    generationConfig.maxOutputTokens = Math.max(requestedMax, thinkingBudget + 4096);
+    generationConfig.thinkingConfig = { includeThoughts: true, thinkingBudget };
+  } else if (request.maxOutputTokens !== undefined && request.maxOutputTokens > 0) {
     generationConfig.maxOutputTokens = request.maxOutputTokens;
-  }
-  if (request.model.reasoning && request.effort && request.effort !== 'none') {
-    const budget =
-      request.effort === 'low' ? 1024 : request.effort === 'medium' ? 4096 : request.effort === 'xhigh' ? 16384 : 8192;
-    generationConfig.thinkingConfig = { includeThoughts: true, thinkingBudget: budget };
   }
 
   return {

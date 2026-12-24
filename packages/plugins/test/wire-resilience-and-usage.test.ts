@@ -225,6 +225,144 @@ describe('Wire Client Retry Guards, Responses Dedup & Usage Accounting (@osmat/p
     expect(omitted.usage.totalInputTokens).toBeUndefined();
   });
 
+  it('suppresses unfinished tool flushes on streamError/EOF across all three parsers while retaining prior completed tools', async () => {
+    // 1. Anthropic: completed tool_1 retained; unfinished tool_2 suppressed on mid-stream error & EOF
+    const anthEvents: WireStreamEvent[] = [];
+    const anthErr = await parseAnthropicMessagesSse(byteStream([
+      `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'claude-4' } })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tool_done', name: 'read_file' } })}\n\n`,
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"path":"中文.md"}' } })}\n\n`,
+      `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'tool_cut', name: 'write_file' } })}\n\n`,
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"path":"未完成' } })}\n\n`,
+      `event: error\ndata: ${JSON.stringify({ type: 'error', error: { message: 'overloaded_error' } })}\n\n`,
+    ].join('')), { markFirstDelta: () => {}, onEvent: (ev) => anthEvents.push(ev) });
+    expect(anthErr.streamError).toBe('overloaded_error');
+    expect(anthErr.toolCalls).toHaveLength(1);
+    expect(anthErr.toolCalls[0]).toMatchObject({ id: 'tool_done', name: 'read_file', input: { path: '中文.md' } });
+    expect(anthEvents.filter((e) => e.type === 'tool_call_ready')).toHaveLength(1);
+
+    const anthEofEvents: WireStreamEvent[] = [];
+    const anthEof = await parseAnthropicMessagesSse(byteStream([
+      `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'claude-4' } })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tool_eof', name: 'exec' } })}\n\n`,
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"cmd":"ls' } })}\n\n`,
+    ].join('')), { markFirstDelta: () => {}, onEvent: (ev) => anthEofEvents.push(ev) });
+    expect(anthEof.streamError).toContain('Unexpected EOF');
+    expect(anthEof.toolCalls).toEqual([]);
+    expect(anthEofEvents.filter((e) => e.type === 'tool_call_ready')).toEqual([]);
+
+    // 2. OpenAI Responses: unfinished pending tool suppressed on response.failed and EOF
+    const respEvents: WireStreamEvent[] = [];
+    const respFailed = await parseOpenAiResponsesSse(byteStream([
+      sseFrame({ type: 'response.created', response: { model: 'gpt-5' } }),
+      sseFrame({ type: 'response.output_item.added', output_index: 0, item: { id: 'fc_1', type: 'function_call', call_id: 'call_cut', name: 'exec' } }),
+      sseFrame({ type: 'response.function_call_arguments.delta', item_id: 'fc_1', delta: '{"cmd":"echo 你好' }),
+      sseFrame({ type: 'response.failed', response: { error: { message: 'server_error' } } }),
+    ].join('')), { markFirstDelta: () => {}, onEvent: (ev) => respEvents.push(ev) });
+    expect(respFailed.streamError).toBe('server_error');
+    expect(respFailed.toolCalls).toEqual([]);
+    expect(respEvents.filter((e) => e.type === 'tool_call_ready')).toEqual([]);
+
+    // 3. OpenAI Chat Completions: unfinished tool suppressed on string error + trailing [DONE], finish_reason, and EOF
+    const chatEvents: WireStreamEvent[] = [];
+    const chatStrErr = await parseOpenAiCompletionsSse(byteStream([
+      sseFrame({ error: null, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_chat_1', function: { name: 'read_file', arguments: '{"path":"测试' } }] } }] }),
+      sseFrame({ error: 'upstream_timeout' }),
+      sseFrame({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }),
+      sseFrame('[DONE]'),
+    ].join('')), { markFirstDelta: () => {}, onEvent: (ev) => chatEvents.push(ev) });
+    expect(chatStrErr.streamError).toBe('upstream_timeout');
+    expect(chatStrErr.toolCalls).toEqual([]);
+    expect(chatEvents.filter((e) => e.type === 'tool_call_ready')).toEqual([]);
+
+    const chatEofEvents: WireStreamEvent[] = [];
+    const chatEof = await parseOpenAiCompletionsSse(byteStream([
+      sseFrame({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_eof', function: { name: 'read_file', arguments: '{"p":' } }] } }] }),
+    ].join('')), { markFirstDelta: () => {}, onEvent: (ev) => chatEofEvents.push(ev) });
+    expect(chatEof.streamError).toContain('Unexpected EOF');
+    expect(chatEof.toolCalls).toEqual([]);
+    expect(chatEofEvents.filter((e) => e.type === 'tool_call_ready')).toEqual([]);
+  });
+
+  it('rejects Anthropic ping-only streams, fast-paths high-frequency pings, and surfaces abnormal stop/refusal reasons', async () => {
+    // 1. Anthropic ping-only streams (event: ping and data-only ping) report Unexpected EOF
+    for (const raw of [
+      `event: ping\ndata: {"type":"ping"}\n\n`,
+      `data: {"type":"ping"}\n\n`,
+    ]) {
+      const pingOnly = await parseAnthropicMessagesSse(byteStream(raw), { markFirstDelta: () => {} });
+      expect(pingOnly.streamError).toContain('no events');
+    }
+
+    // High-frequency duplicate pings mixed with normal stream succeed quickly without false EOF
+    const manyPings = Array.from({ length: 500 }, () => 'event: ping\ndata: {"type":"ping"}\n\n').join('');
+    const mixedPing = await parseAnthropicMessagesSse(byteStream([
+      manyPings,
+      `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'claude-4' } })}\n\n`,
+      `event: ping\ndata: {"type":"ping"}\n\n`,
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '正常响应' } })}\n\n`,
+      `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'model_context_window_exceeded' } })}\n\n`,
+      `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+    ].join('')), { markFirstDelta: () => {} });
+    expect(mixedPing.streamError).toBeUndefined();
+    expect(mixedPing.text).toBe('正常响应');
+    expect(mixedPing.stopReason).toBe('length');
+
+    // 2. Anthropic stop_reason: refusal -> streamError + stopReason: 'error'
+    const anthRefusal = await parseAnthropicMessagesSse(byteStream([
+      `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'claude-4' } })}\n\n`,
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Cannot comply.' } })}\n\n`,
+      `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'refusal' } })}\n\n`,
+      `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+    ].join('')), { markFirstDelta: () => {} });
+    expect(anthRefusal.text).toBe('Cannot comply.');
+    expect(anthRefusal.stopReason).toBe('error');
+    expect(anthRefusal.streamError).toContain('refusal');
+
+    // 3. OpenAI Responses: response.refusal.delta + content_filter -> error; refusal message part fallback; max_output_tokens -> length
+    const respFilter = await parseOpenAiResponsesSse(byteStream([
+      sseFrame({ type: 'response.created', response: { model: 'gpt-5' } }),
+      sseFrame({ type: 'response.refusal.delta', delta: '拒绝回答：安全策略' }),
+      sseFrame({ type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'content_filter' } } }),
+    ].join('')), { markFirstDelta: () => {} });
+    expect(respFilter.text).toBe('拒绝回答：安全策略');
+    expect(respFilter.stopReason).toBe('error');
+    expect(respFilter.streamError).toContain('content_filter');
+
+    const respRefusalPart = await parseOpenAiResponsesSse(byteStream([
+      sseFrame({ type: 'response.created', response: { model: 'gpt-5' } }),
+      sseFrame({
+        type: 'response.completed',
+        response: {
+          status: 'completed',
+          output: [{ type: 'message', content: [{ type: 'refusal', refusal: 'Policy refusal' }] }],
+        },
+      }),
+    ].join('')), { markFirstDelta: () => {} });
+    expect(respRefusalPart.streamError).toBeUndefined();
+    expect(respRefusalPart.text).toBe('Policy refusal');
+    expect(respRefusalPart.stopReason).toBe('end_turn');
+
+    const respMaxTokens = await parseOpenAiResponsesSse(byteStream([
+      sseFrame({ type: 'response.created', response: { model: 'gpt-5' } }),
+      sseFrame({ type: 'response.output_text.delta', delta: 'cut' }),
+      sseFrame({ type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } }),
+    ].join('')), { markFirstDelta: () => {} });
+    expect(respMaxTokens.streamError).toBeUndefined();
+    expect(respMaxTokens.stopReason).toBe('length');
+
+    // 4. OpenAI Chat Completions: delta.refusal + finish_reason: content_filter -> error; error: null parses normally
+    const chatFilter = await parseOpenAiCompletionsSse(byteStream([
+      sseFrame({ error: null, choices: [{ index: 0, delta: { refusal: '内容被过滤' } }] }),
+      sseFrame({ choices: [{ index: 0, delta: {}, finish_reason: 'content_filter' }] }),
+      sseFrame('[DONE]'),
+    ].join('')), { markFirstDelta: () => {} });
+    expect(chatFilter.text).toBe('内容被过滤');
+    expect(chatFilter.stopReason).toBe('error');
+    expect(chatFilter.streamError).toContain('content_filter');
+  });
+
   it('redactSecretInErrorText scrubs apiKey (>=6 chars) and URL credentials without corrupting short keys', () => {
     const key = 'sk-test-fixture-redaction-0001';
     const raw = `Auth failed for ${key} (repeat ${key}) on https://u:p@host.example/v1?api_key=abc123&token=xyz`;
