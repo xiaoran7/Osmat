@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentHubRunnerSidecarManager } from '../src/agenthub-runner-sidecar.js';
+import { probeLocalRunnerStatus } from '../src/runner-status-probe.js';
 import { handleEmbeddedAgentHubRoute } from '../src/routes-agenthub-v3.js';
 
 const tmpDirs: string[] = [];
@@ -151,5 +152,105 @@ describe('@osmat/server osmat-runner port-conflict fail-fast & duplicate-spawn g
     expect(bindRes.status.portOccupiedByOther).toBe(true);
     expect(probeSpy).toHaveBeenCalledTimes(1);
     expect(existsSync(pidFile)).toBe(false);
+  });
+
+  it('classifies daemon_starting as starting rather than port conflict while rejecting unrelated errors and generic ok', async () => {
+    const startingProbe = await probeLocalRunnerStatus(
+      14214,
+      [],
+      (async () =>
+        Response.json({
+          type: 'error',
+          result: { code: 'daemon_starting', remote_transport: 'relay' },
+        })) as unknown as typeof fetch,
+    );
+    expect(startingProbe).toMatchObject({ reachable: false, portOccupiedByOther: false, starting: true });
+
+    const otherErrorProbe = await probeLocalRunnerStatus(
+      14214,
+      [],
+      (async () => Response.json({ type: 'error', result: { code: 'other_error' } })) as unknown as typeof fetch,
+    );
+    expect(otherErrorProbe).toMatchObject({ reachable: false, portOccupiedByOther: true, starting: false });
+
+    const genericOkProbe = await probeLocalRunnerStatus(
+      14214,
+      [],
+      (async () => Response.json({ ok: true })) as unknown as typeof fetch,
+    );
+    expect(genericOkProbe).toMatchObject({ reachable: false, portOccupiedByOther: true, starting: false });
+  });
+
+  it('waits for a daemon_starting runner to become ready without returning 409 or spawning a duplicate child', async () => {
+    const wsDir = makeTmp('osmat-runner-starting-ready-');
+    const pidFile = join(wsDir, 'spawned.log');
+    writeFileSync(
+      join(wsDir, 'web'),
+      `require('node:fs').appendFileSync(${JSON.stringify(pidFile)}, process.pid + '\\n');\n`,
+      'utf8',
+    );
+    vi.stubEnv('OSMAT_RUNNER_SUPERVISED_BY_HOST', '0');
+
+    let calls = 0;
+    const probeSpy = vi.fn(async () => {
+      calls += 1;
+      if (calls <= 2) {
+        return Response.json({ type: 'error', result: { code: 'daemon_starting' } });
+      }
+      return Response.json({ type: 'status', result: { host_generation: 'gen-ready' } });
+    });
+
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: wsDir,
+      runnerBinPath: process.execPath,
+      port: 14215,
+      osmatRunnerDir: join(wsDir, '.Osmat', 'runner'),
+      agentHubHomeDir: join(wsDir, '.agenthub'),
+      startupTimeoutMs: 1_500,
+      fetchImpl: probeSpy as unknown as typeof fetch,
+    });
+
+    const initial = await sidecar.getStatus(true);
+    expect(initial.running).toBe(false);
+    expect(initial.portOccupiedByOther).toBe(false);
+    expect(initial.lastError).toBeNull();
+
+    const started = await sidecar.start(wsDir);
+    expect(started.ok).toBe(true);
+    expect(started.statusCode).toBe(200);
+    expect(started.status.state).toBe('external_running');
+    expect(started.status.hostGeneration).toBe('gen-ready');
+    expect(existsSync(pidFile)).toBe(false);
+    expect(started.status.pid).toBeNull();
+  });
+
+  it('exits cleanly with 502 RUNNER_START_FAILED and zero spawned processes if daemon_starting never becomes ready', async () => {
+    const wsDir = makeTmp('osmat-runner-starting-timeout-');
+    const pidFile = join(wsDir, 'spawned.log');
+    writeFileSync(
+      join(wsDir, 'web'),
+      `require('node:fs').appendFileSync(${JSON.stringify(pidFile)}, process.pid + '\\n');\n`,
+      'utf8',
+    );
+    vi.stubEnv('OSMAT_RUNNER_SUPERVISED_BY_HOST', '0');
+
+    const probeSpy = vi.fn(async () => Response.json({ type: 'error', result: { code: 'daemon_starting' } }));
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: wsDir,
+      runnerBinPath: process.execPath,
+      port: 14216,
+      osmatRunnerDir: join(wsDir, '.Osmat', 'runner'),
+      agentHubHomeDir: join(wsDir, '.agenthub'),
+      startupTimeoutMs: 180,
+      fetchImpl: probeSpy as unknown as typeof fetch,
+    });
+
+    const res = await sidecar.start(wsDir);
+    expect(res.ok).toBe(false);
+    expect(res.statusCode).toBe(502);
+    expect(res.error).toBe('RUNNER_START_FAILED');
+    expect(res.status.portOccupiedByOther).toBe(false);
+    expect(existsSync(pidFile)).toBe(false);
+    expect(res.status.pid).toBeNull();
   });
 });

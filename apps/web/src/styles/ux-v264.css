@@ -326,13 +326,41 @@
   background: var(--well-bg);
   font-size: 12px;
 }
-.ah-queued-text {
+.ah-queued-banner.is-failed {
+  border-color: color-mix(in oklab, var(--cds-clay) 48%, var(--remote-line));
+  background: var(--cds-clay-soft);
+}
+.ah-queued-banner.is-head-paused {
+  border-color: color-mix(in oklab, var(--cds-clay) 36%, var(--remote-line));
+}
+.ah-queued-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.ah-queued-banner > .ah-queued-text {
   flex: 1 1 140px;
+}
+.ah-queued-text {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--remote-ink);
+}
+.ah-queued-label {
+  color: var(--cds-clay-ink);
+  font-weight: 600;
+}
+.ah-queued-error {
+  min-width: 0;
+  color: var(--remote-ink);
+  font-size: 12px;
+  line-height: 1.35;
+  font-weight: 400;
+  overflow-wrap: anywhere;
 }
 .ah-queued-attach-tag {
   color: var(--remote-muted);
@@ -347,7 +375,27 @@
   max-width: 100%;
   flex-wrap: wrap;
 }
-.ah-queued-actions .remote-card-mini-copy { min-height: 40px; min-width: 40px; justify-content: center; font-size: 13px; }
+.ah-queued-actions .remote-card-mini-copy {
+  min-height: 40px;
+  min-width: 40px;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 500;
+}
+.ah-queued-banner.is-failed .ah-queued-actions .remote-card-mini-copy:not(.is-retry) {
+  background: var(--remote-surface);
+  color: var(--remote-ink);
+  border-color: var(--remote-line);
+}
+.ah-queued-actions .remote-card-mini-copy.is-retry {
+  background: var(--cds-clay);
+  color: var(--cds-on-clay);
+  border-color: transparent;
+  font-weight: 600;
+}
+.ah-queued-actions .remote-card-mini-copy.is-retry:hover:not(:disabled) {
+  background: var(--cds-clay-hover);
+}
 .ah-composer-attachments {
   display: flex;
   overflow-x: auto;

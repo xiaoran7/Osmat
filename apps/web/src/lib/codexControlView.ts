@@ -64,17 +64,33 @@ export type ConfirmedControlBinding = Pick<
   'hubSessionId' | 'hostGeneration' | 'providerSessionId' | 'controlConnected' | 'executionState' | 'currentTurnId'
 >;
 
+function isFullRemoteSession(
+  value: ConfirmedControlBinding | RemoteSessionInfo,
+): value is RemoteSessionInfo {
+  const candidate = value as Partial<RemoteSessionInfo>;
+  return (
+    typeof candidate.runnerId === 'string' &&
+    typeof candidate.title === 'string' &&
+    typeof candidate.agent === 'string' &&
+    typeof candidate.workspacePath === 'string' &&
+    typeof candidate.online === 'boolean'
+  );
+}
+
 export function applyConfirmedControlToSessions(
   sessions: readonly RemoteSessionInfo[],
   runnerId: string,
-  confirmed: ConfirmedControlBinding,
+  confirmed: ConfirmedControlBinding | RemoteSessionInfo,
   observedAt: number,
 ): RemoteSessionInfo[] {
+  let matched = false;
   let changed = false;
   const next = sessions.map((item) => {
+    if (item.runnerId !== runnerId || item.hubSessionId !== confirmed.hubSessionId) {
+      return item;
+    }
+    matched = true;
     if (
-      item.runnerId !== runnerId ||
-      item.hubSessionId !== confirmed.hubSessionId ||
       item.hostGeneration !== confirmed.hostGeneration ||
       !sameProviderSessionId(item.providerSessionId, confirmed.providerSessionId) ||
       item.currentTurnId
@@ -91,7 +107,18 @@ export function applyConfirmedControlToSessions(
       desktopActive: false,
     };
   });
-  return changed ? next : (sessions as RemoteSessionInfo[]);
+  if (matched) return changed ? next : (sessions as RemoteSessionInfo[]);
+  if (!isFullRemoteSession(confirmed) || confirmed.runnerId !== runnerId) {
+    return sessions as RemoteSessionInfo[];
+  }
+  return [
+    ...sessions,
+    {
+      ...confirmed,
+      bindingStateAtMs: observedAt,
+      desktopActive: false,
+    },
+  ];
 }
 
 export function resolveControlPhaseAfterCancel(

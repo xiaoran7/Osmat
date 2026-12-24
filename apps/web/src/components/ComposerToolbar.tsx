@@ -205,11 +205,12 @@ export function ComposerInput({ attachments, context, children }: {
 }
 
 export function ComposerToolbar({
-  voice, children, canSend, sendLabel, onStop, stopDisabled, stopLabel,
+  voice, children, canSend, sendDisabled = false, sendLabel, onStop, stopDisabled, stopLabel,
 }: {
   voice: ReturnType<typeof useComposerVoice>;
   children: ReactNode;
   canSend: boolean;
+  sendDisabled?: boolean;
   sendLabel: string;
   onStop?: () => void;
   stopDisabled?: boolean;
@@ -225,7 +226,7 @@ export function ComposerToolbar({
           <IconStop size={14} fill="currentColor" />
         </button>
       ) : (
-        <button key="send" type="submit" className="remote-send-btn" disabled={!canSend} aria-label={sendLabel} title={sendLabel}>
+        <button key="send" type="submit" className="remote-send-btn" disabled={!canSend || sendDisabled} aria-label={sendLabel} title={sendLabel}>
           <IconArrowUp size={19} strokeWidth={2.2} />
         </button>
       ))}
