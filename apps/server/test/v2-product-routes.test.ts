@@ -772,28 +772,28 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
     }
     await srv.productStore.flush();
 
-    const p1 = (await (await fetch(`${url}/v1/sessions/search?q=${encodeURIComponent('接口分页检索会话')}&limit=2`)).json()) as {
-      ok: boolean; count: number; offset: number; limit: number; hits: Array<{ sessionId: string; snippet: string }>;
-    };
+    type SearchResp = { ok: boolean; count: number; offset: number; limit: number; hits: Array<{ sessionId: string; entryId?: string; snippet: string }> };
+    const search = async (q: string, extra = '') => (await fetch(`${url}/v1/sessions/search?q=${encodeURIComponent(q)}${extra}`)).json() as Promise<SearchResp>;
+
+    const p1 = await search('接口分页检索会话', '&limit=2');
     expect(p1).toMatchObject({ ok: true, offset: 0, limit: 2, count: 2 });
     expect(p1.hits[0]!.snippet).toContain('接口分页检索会话');
     expect(p1.hits[0]!.snippet).not.toContain('接 口');
 
-    const p2 = (await (await fetch(`${url}/v1/sessions/search?q=${encodeURIComponent('接口分页检索会话')}&limit=2&offset=2`)).json()) as {
-      ok: boolean; count: number; offset: number; limit: number; hits: Array<{ sessionId: string }>;
-    };
+    const p2 = await search('接口分页检索会话', '&limit=2&offset=2');
     expect(p2).toMatchObject({ ok: true, offset: 2, limit: 2, count: 2 });
     expect(new Set([...p1.hits, ...p2.hits].map((h) => h.sessionId)).size).toBe(4);
 
-    const neg = (await (await fetch(`${url}/v1/sessions/search?q=${encodeURIComponent('接口分页检索会话')}&limit=2&offset=-5`)).json()) as {
-      offset: number; hits: Array<{ sessionId: string }>;
-    };
+    const oob = await search('接口分页检索会话', '&limit=2&offset=10');
+    expect(oob).toMatchObject({ ok: true, offset: 10, limit: 2, count: 0, hits: [] });
+
+    const neg = await search('接口分页检索会话', '&limit=2&offset=-5');
     expect(neg.offset).toBe(0);
     expect(neg.hits.map((h) => h.sessionId)).toEqual(p1.hits.map((h) => h.sessionId));
 
-    const emoji = (await (await fetch(`${url}/v1/sessions/search?q=${encodeURIComponent('🚀')}`)).json()) as { hits: Array<{ sessionId: string; entryId?: string }> };
+    const emoji = await search('🚀');
     expect(emoji.hits).toEqual([expect.objectContaining({ sessionId: 'sess_route_pg_1', entryId: 'e_route_1_1' })]);
-    const pct = (await (await fetch(`${url}/v1/sessions/search?q=${encodeURIComponent('%')}`)).json()) as { hits: Array<{ sessionId: string }> };
+    const pct = await search('%');
     expect(pct.hits.map((h) => h.sessionId)).toEqual(['sess_route_pg_1']);
   });
 });
