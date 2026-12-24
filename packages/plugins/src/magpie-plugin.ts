@@ -49,7 +49,8 @@ function tokenizeSlug(value: string): string[] {
 }
 
 function resolveWireProtocol(endpoints: string[] | undefined, provider: string, lowerId: string): WireProtocol {
-  const isGoogleGemini = provider === 'google' || provider === 'gemini' || lowerId.includes('gemini');
+  const lowerProvider = provider.toLowerCase();
+  const isGoogleGemini = lowerProvider === 'google' || lowerProvider === 'gemini' || lowerId.includes('gemini');
   if (endpoints && endpoints.length > 0) {
     if (endpoints.some((ep) => ep.includes('/v1/messages'))) return 'anthropic-messages';
     if (endpoints.some((ep) => ep.includes('/v1/responses'))) return 'openai-responses';
@@ -58,8 +59,8 @@ function resolveWireProtocol(endpoints: string[] | undefined, provider: string, 
     if (endpoints.some((ep) => ep.includes('/v1beta'))) return 'gemini-generate-content';
     return 'openai-completions';
   }
-  if (provider === 'anthropic') return 'anthropic-messages';
-  if (provider === 'google' || provider === 'gemini') return 'gemini-generate-content';
+  if (lowerProvider === 'anthropic') return 'anthropic-messages';
+  if (lowerProvider === 'google' || lowerProvider === 'gemini') return 'gemini-generate-content';
   return 'openai-completions';
 }
 
@@ -91,6 +92,7 @@ export function classifyMagpieModel(
   overrideTier?: ModelCapabilityTier,
 ): ModelDescriptor {
   const lowerId = raw.id.toLowerCase();
+  const idTokens = tokenizeSlug(lowerId);
   const slugSource = `${raw.id} ${raw.display_name ?? ''}`.toLowerCase();
   const tokens = tokenizeSlug(slugSource);
   const isVirtualGroup = lowerId.startsWith('group/');
@@ -102,7 +104,7 @@ export function classifyMagpieModel(
   const reasons: string[] = [];
 
   // Signal 1: Slug & virtual group tokens
-  const matchedWeak = tokens.filter((t) => FAST_WEAK_TOKENS.has(t));
+  const matchedWeak = idTokens.filter((t) => FAST_WEAK_TOKENS.has(t));
   const hasStrongFamily =
     tokens.includes('opus') ||
     tokens.includes('pro') ||

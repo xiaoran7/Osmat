@@ -6,6 +6,7 @@ import {
   type ProtocolParseOutcome,
   type SseParserContext,
 } from './wire-sse-parsers.js';
+import { forEachJsonSsePayload } from './wire-protocol-helpers.js';
 
 /**
  * Native Google Gemini `/v1beta/models/{model}:streamGenerateContent?alt=sse` protocol adapter.
@@ -199,15 +200,7 @@ export async function parseGeminiGenerateContentSse(
   await consumeSseStream(
     stream,
     (frame) => {
-      const trimmed = frame.data.trim();
-      if (!trimmed || trimmed === '[DONE]') return;
-      let payload: Record<string, unknown> | undefined;
-      try {
-        payload = asRecord(JSON.parse(trimmed));
-      } catch {
-        return;
-      }
-      if (!payload) return;
+      forEachJsonSsePayload(frame.data, (payload) => {
       sawAnyFrame = true;
 
       const errObj = asRecord(payload.error);
@@ -343,6 +336,7 @@ export async function parseGeminiGenerateContentSse(
           ctx.onEvent?.({ type: 'usage', usage: { ...outcome.usage } });
         }
       }
+      });
     },
     signal,
     idleTimeoutMs,

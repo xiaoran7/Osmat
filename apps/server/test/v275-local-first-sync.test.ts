@@ -12,7 +12,9 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { AgentHubGatewayClient } from '../src/agenthub-client.js';
 import { LocalOsmatRunnerDirectClient } from '../src/local-runner-direct.js';
+import { handleEmbeddedAgentHubRoute, type AgentHubRouteContext } from '../src/routes-agenthub-v3.js';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
@@ -22,6 +24,7 @@ describe('Osmat v2.7.5 — Local-First Sync & Snapshot Cache', () => {
   afterEach(async () => {
     while (rawServers.length > 0) {
       const srv = rawServers.pop()!;
+      srv.closeAllConnections?.();
       await new Promise<void>((done) => srv.close(() => done()));
     }
   });
@@ -311,6 +314,245 @@ describe('Osmat v2.7.5 — Local-First Sync & Snapshot Cache', () => {
     expect((second.body.binding as Record<string, unknown>)?.execution_state).toBe('unknown');
     expect(snapshotCalls).toBe(2);
     expect(discoverCalls).toBe(0);
+  });
+
+  async function startRouteHarness(opts: {
+    cloudBaseUrl: string;
+    runnerId?: string;
+  }) {
+    const runnerId = opts.runnerId ?? 'runner_local_empty';
+    const mockRunner = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === '/api/snapshot') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({
+          cursor: 0,
+          sessions: [{ hub_session_id: 'hub_new', agent: 'codex', execution_state: 'idle' }],
+        }));
+        return;
+      }
+      if (url.pathname === '/api/events') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({ events: [], next_cursor: 0, has_more: false }));
+        return;
+      }
+      res.writeHead(404, JSON_HEADERS);
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+    rawServers.push(mockRunner);
+    await new Promise<void>((done) => mockRunner.listen(0, '127.0.0.1', () => done()));
+    const runnerPort = (mockRunner.address() as AddressInfo).port;
+
+    let currentCloudBaseUrl = opts.cloudBaseUrl;
+    const productStore = {
+      getSettings: () => ({
+        agentHubBaseUrl: currentCloudBaseUrl,
+        agentHubToken: currentCloudBaseUrl ? 'tok-cloud' : '',
+        agentHubCookie: '',
+        agentHubCfClientId: '',
+        agentHubCfClientSecret: '',
+      }),
+    } as unknown as ConstructorParameters<typeof AgentHubGatewayClient>[0];
+
+    const runnerSidecar = {
+      getStatus: async () => ({
+        running: true,
+        port: runnerPort,
+        deviceId: runnerId,
+        hostGeneration: 'gen-local',
+      }),
+      getCandidateLocalWebTokens: () => [],
+    } as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'];
+
+    const localDirect = new LocalOsmatRunnerDirectClient({
+      runnerSidecar,
+      productStore: productStore as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['productStore'],
+    });
+    const agentHubClient = new AgentHubGatewayClient(productStore);
+    const routeCtx = {
+      workspaceBrowser: {
+        listWorkspaces: async () => [{ id: 'ws-local', name: 'LocalRepo', path: '/tmp/local-repo' }],
+      },
+      agentHubClient,
+      runnerSidecar,
+      localRunnerDirect: localDirect,
+      productStore,
+    } as unknown as AgentHubRouteContext;
+
+    const apiServer = createServer((req, res) => {
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+      void handleEmbeddedAgentHubRoute(req, res, reqUrl, routeCtx).then((handled) => {
+        if (!handled && !res.writableEnded) {
+          res.writeHead(404, JSON_HEADERS);
+          res.end(JSON.stringify({ error: 'not_found' }));
+        }
+      });
+    });
+    rawServers.push(apiServer);
+    await new Promise<void>((done) => apiServer.listen(0, '127.0.0.1', () => done()));
+    const apiPort = (apiServer.address() as AddressInfo).port;
+    return {
+      apiUrl: `http://127.0.0.1:${apiPort}`,
+      runnerId,
+      setCloudBaseUrl: (next: string) => { currentCloudBaseUrl = next; },
+    };
+  }
+
+  it('keeps empty local events at after=0 under unconfigured, 502, 401/403, slow, and healthy cloud', async () => {
+    let cloudMode: '502' | '401' | '403' | 'slow' | 'healthy' = '502';
+    let cloudHits = 0;
+    const pendingTimers: Array<ReturnType<typeof setTimeout>> = [];
+
+    const mockCloud = createServer((req, res) => {
+      cloudHits += 1;
+      if (cloudMode === '502') {
+        res.writeHead(502, JSON_HEADERS);
+        res.end(JSON.stringify({ ok: false, error: 'bad_gateway' }));
+        return;
+      }
+      if (cloudMode === '401' || cloudMode === '403') {
+        const status = Number(cloudMode);
+        res.writeHead(status, JSON_HEADERS);
+        res.end(JSON.stringify({ ok: false, error: status === 401 ? 'unauthorized' : 'forbidden' }));
+        return;
+      }
+      if (cloudMode === 'slow') {
+        const timer = setTimeout(() => {
+          if (!res.writableEnded) {
+            res.writeHead(200, JSON_HEADERS);
+            res.end(JSON.stringify({ ok: true, events: [{ cursor: 1, type: 'late' }], next_cursor: 1 }));
+          }
+        }, 4_000);
+        timer.unref?.();
+        pendingTimers.push(timer);
+        req.once('close', () => clearTimeout(timer));
+        return;
+      }
+      res.writeHead(200, JSON_HEADERS);
+      res.end(JSON.stringify({
+        ok: true,
+        events: [{ cursor: 7, type: 'message', payload: { text: 'cloud history' } }],
+        next_cursor: 7,
+        has_more: false,
+      }));
+    });
+    rawServers.push(mockCloud);
+    await new Promise<void>((done) => mockCloud.listen(0, '127.0.0.1', () => done()));
+    const cloudUrl = `http://127.0.0.1:${(mockCloud.address() as AddressInfo).port}`;
+
+    const harness = await startRouteHarness({ cloudBaseUrl: '' });
+    const eventsUrl = `${harness.apiUrl}/v3/remote/events?runner=${harness.runnerId}&hub=hub_new&after=0`;
+
+    try {
+      // 1) Unconfigured cloud: immediate HTTP 200 local empty events, zero cloud hits
+      const uncfgRes = await fetch(eventsUrl);
+      expect(uncfgRes.status).toBe(200);
+      expect(await uncfgRes.json()).toMatchObject({ ok: true, local_direct: true, events: [], cursor: 0, has_more: false });
+      expect(cloudHits).toBe(0);
+
+      harness.setCloudBaseUrl(cloudUrl);
+
+      // 2) Cloud 502: single attempt (maxRetries: 0), falls back to HTTP 200 local empty events
+      cloudMode = '502';
+      cloudHits = 0;
+      const badGwRes = await fetch(eventsUrl);
+      expect(badGwRes.status).toBe(200);
+      expect(await badGwRes.json()).toMatchObject({ ok: true, local_direct: true, events: [], cursor: 0, has_more: false });
+      expect(cloudHits).toBe(1);
+
+      // 3) Cloud 401 and 403: must surface auth failure without masking with local fallback
+      for (const mode of ['401', '403'] as const) {
+        cloudMode = mode;
+        cloudHits = 0;
+        const authRes = await fetch(eventsUrl);
+        expect(authRes.status).toBe(Number(mode));
+        expect(await authRes.json()).toMatchObject({ ok: false });
+        expect(cloudHits).toBe(1);
+      }
+
+      // 4) Healthy cloud: preserves cloud history events
+      cloudMode = 'healthy';
+      cloudHits = 0;
+      const okRes = await fetch(eventsUrl);
+      expect(okRes.status).toBe(200);
+      expect(await okRes.json()).toMatchObject({
+        ok: true,
+        events: [{ cursor: 7, type: 'message' }],
+        next_cursor: 7,
+      });
+      expect(cloudHits).toBe(1);
+
+      // 5) Slow cloud (> 2500ms): bounded timeout falls back to HTTP 200 local empty events in ~2.5s
+      cloudMode = 'slow';
+      cloudHits = 0;
+      const t0 = Date.now();
+      const slowRes = await fetch(eventsUrl);
+      const elapsedMs = Date.now() - t0;
+      expect(slowRes.status).toBe(200);
+      expect(await slowRes.json()).toMatchObject({ ok: true, local_direct: true, events: [], cursor: 0, has_more: false });
+      expect(cloudHits).toBe(1);
+      expect(elapsedMs).toBeLessThan(3_800);
+    } finally {
+      for (const timer of pendingTimers) clearTimeout(timer);
+    }
+  });
+
+  it('bounds cloud sessions fetch in GET /v1/agenthub/overview below 4000ms and preserves local workspaces and runner', async () => {
+    let cloudHits = 0;
+    let upstreamAborted = false;
+    const pendingTimers: Array<ReturnType<typeof setTimeout>> = [];
+
+    const mockCloud = createServer((req, res) => {
+      cloudHits += 1;
+      const timer = setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, JSON_HEADERS);
+          res.end(JSON.stringify({ ok: true, runners: [], sessions: [] }));
+        }
+      }, 4_500);
+      timer.unref?.();
+      pendingTimers.push(timer);
+      req.once('close', () => {
+        if (!res.writableEnded) upstreamAborted = true;
+        clearTimeout(timer);
+      });
+    });
+    rawServers.push(mockCloud);
+    await new Promise<void>((done) => mockCloud.listen(0, '127.0.0.1', () => done()));
+    const cloudUrl = `http://127.0.0.1:${(mockCloud.address() as AddressInfo).port}`;
+
+    const harness = await startRouteHarness({ cloudBaseUrl: cloudUrl });
+    try {
+      const t0 = Date.now();
+      const res = await fetch(`${harness.apiUrl}/v1/agenthub/overview`);
+      const elapsedMs = Date.now() - t0;
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(body).toMatchObject({
+        ok: true,
+        configured: true,
+        connected: false,
+        code: 'AGENTHUB_UNREACHABLE',
+        causeCode: 'AGENTHUB_TIMEOUT',
+        runners: [],
+        sessions: [],
+        runner: { running: true, deviceId: harness.runnerId },
+        workspaces: [{ id: 'ws-local', name: 'LocalRepo' }],
+      });
+      expect(typeof body.message).toBe('string');
+      expect(cloudHits).toBe(1);
+      expect(elapsedMs).toBeLessThan(3_800);
+
+      // Client disconnect aborts the upstream cloud request cleanly
+      upstreamAborted = false;
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 150);
+      await expect(fetch(`${harness.apiUrl}/v1/agenthub/overview`, { signal: ac.signal })).rejects.toThrow();
+      await new Promise((r) => setTimeout(r, 100));
+      expect(upstreamAborted).toBe(true);
+    } finally {
+      for (const timer of pendingTimers) clearTimeout(timer);
+    }
   });
 
   it('skips reconciliation and preserves cloud sessions when lightweight /api/snapshot omits sessions array', async () => {

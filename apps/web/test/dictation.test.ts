@@ -2,7 +2,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OsmatRemoteComposer } from '../src/components/OsmatRemoteComposer';
-import { visibilityDictationAction } from '../src/components/ComposerToolbar';
+import { canFinishDictation, visibilityDictationAction } from '../src/components/ComposerToolbar';
 import { I18nProvider } from '../src/i18n/messages';
 import type { OsmatProductStore } from '../src/types/product';
 import { dictationLanguage, insertDictation, startDictation } from '../src/utils/dictation';
@@ -32,6 +32,7 @@ class TestRecognizer {
   stop = vi.fn();
   abort = vi.fn();
   onstart!: () => void;
+  onspeechend!: () => void;
   onresult!: (event: { results: { isFinal: boolean; 0: { transcript: string } }[] }) => void;
   onerror!: (event: { error: string }) => void;
   onend!: () => void;
@@ -369,5 +370,88 @@ describe('composer dictation', () => {
     expect(visibilityDictationAction(true, 'listening', '', true)).toBe('finish');
     expect(visibilityDictationAction(true, 'listening', '已说内容', false)).toBe('finish');
     expect(visibilityDictationAction(true, 'listening', '   ', false)).toBe('cancel');
+  });
+
+  it('commits non-empty interim preview once on natural onspeechend -> onend without emitting no-speech', () => {
+    const { recognizer, notify } = browserVoice();
+    recognizer.onstart();
+    recognizer.result('自然停顿后的口述', false);
+    recognizer.onspeechend();
+    recognizer.onend();
+    recognizer.onend();
+    expect(notify.mock.calls.flat()).toEqual([
+      { phase: 'listening' },
+      { phase: 'partial', text: '自然停顿后的口述' },
+      { phase: 'processing' },
+      { phase: 'final', text: '自然停顿后的口述' },
+    ]);
+  });
+
+  it('commits non-empty interim preview once when onerror reports no-speech naturally', () => {
+    const { recognizer, notify } = browserVoice();
+    recognizer.onstart();
+    recognizer.result('停顿前已识别内容', false);
+    recognizer.onerror({ error: 'no-speech' });
+    recognizer.onend();
+    expect(notify.mock.calls.flat()).toEqual([
+      { phase: 'listening' },
+      { phase: 'partial', text: '停顿前已识别内容' },
+      { phase: 'final', text: '停顿前已识别内容' },
+    ]);
+  });
+
+  it('still emits no-speech when onend or onerror fires with empty or whitespace-only preview', () => {
+    const emptyEnd = browserVoice();
+    emptyEnd.recognizer.onstart();
+    emptyEnd.recognizer.result('   ', false);
+    emptyEnd.recognizer.onspeechend();
+    emptyEnd.recognizer.onend();
+    expect(emptyEnd.notify.mock.calls.flat()).toEqual([
+      { phase: 'listening' },
+      { phase: 'partial', text: '   ' },
+      { phase: 'processing' },
+      { phase: 'error', text: 'no-speech' },
+    ]);
+
+    const emptyError = browserVoice();
+    emptyError.recognizer.onstart();
+    emptyError.recognizer.onerror({ error: 'no-speech' });
+    emptyError.recognizer.onend();
+    expect(emptyError.notify.mock.calls.flat()).toEqual([
+      { phase: 'listening' },
+      { phase: 'error', text: 'no-speech' },
+    ]);
+  });
+
+  it('preserves fatal microphone errors even when interim preview exists', () => {
+    for (const code of ['not-allowed', 'network'] as const) {
+      const { recognizer, notify } = browserVoice();
+      recognizer.onstart();
+      recognizer.result('已有预览', false);
+      recognizer.onerror({ error: code });
+      recognizer.onend();
+      expect(notify.mock.calls.flat()).toEqual([
+        { phase: 'listening' },
+        { phase: 'partial', text: '已有预览' },
+        { phase: 'error', text: code },
+      ]);
+    }
+  });
+
+  it('skips malformed browser locale tags and guards nullish preferences without throwing', () => {
+    expect(dictationLanguage('zh', ['zh-'])).toBe('zh-CN');
+    expect(dictationLanguage('zh', ['zh-', 'zh-Hant-TW'])).toBe('zh-Hant-TW');
+    expect(dictationLanguage('en', ['en-US@posix'])).toBe('en-US');
+    expect(dictationLanguage('en', ['en-US@posix', 'en-GB'])).toBe('en-GB');
+    expect(dictationLanguage('zh', undefined as unknown as readonly string[])).toBe('zh-CN');
+  });
+
+  it('keeps Finish enabled during listening and during processing whenever non-empty preview exists', () => {
+    expect(canFinishDictation(null, '已有文本')).toBe(false);
+    expect(canFinishDictation('starting', '已有文本')).toBe(false);
+    expect(canFinishDictation('listening', '')).toBe(true);
+    expect(canFinishDictation('processing', '')).toBe(false);
+    expect(canFinishDictation('processing', '   ')).toBe(false);
+    expect(canFinishDictation('processing', '已捕获预览')).toBe(true);
   });
 });

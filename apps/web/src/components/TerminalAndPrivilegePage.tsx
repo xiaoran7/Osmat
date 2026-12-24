@@ -250,7 +250,10 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
         } catch { /* fallback to loopback arm */ }
       }
       const res = await store.invokeShizukuAction('arm');
-      store.pushToast(res.ok ? '控屏执行器已解锁 (Armed)' : String(res.message ?? res.error ?? '控屏解锁未完成'));
+      const isArmed = Boolean(
+        res.ok && res.armed !== false && (res.shizuku as { armed?: boolean } | undefined)?.armed !== false,
+      );
+      store.pushToast(isArmed ? '控屏执行器已解锁 (Armed)' : String(res.message ?? res.error ?? '控屏解锁未完成'));
     });
 
   const formatBootstrapToast = (status: EmbeddedTermuxStatus): string => {

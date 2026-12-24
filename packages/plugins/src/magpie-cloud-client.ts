@@ -36,6 +36,8 @@ import {
   asObj,
   asOptNum,
   asStr,
+  clampQueryLimit,
+  extractMcpRpcError,
   nonEmptyStr,
   normalizeBucketList,
   normalizeQuotaCard,
@@ -158,8 +160,8 @@ export class MagpieCloudClient {
     this.cfClientSecret = (options.cfClientSecret ?? '').trim();
     this.timeoutMs = options.timeoutMs ?? 10_000;
     this.hasExplicitTimeout = options.timeoutMs !== undefined;
-    this.maxRetries = options.maxRetries ?? 1;
-    this.retryBaseDelayMs = options.retryBaseDelayMs ?? 200;
+    this.maxRetries = typeof options.maxRetries === 'number' && Number.isFinite(options.maxRetries) ? options.maxRetries : 1;
+    this.retryBaseDelayMs = typeof options.retryBaseDelayMs === 'number' && Number.isFinite(options.retryBaseDelayMs) ? options.retryBaseDelayMs : 200;
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
@@ -401,7 +403,6 @@ export class MagpieCloudClient {
         ok: true,
         window,
         ...windowed,
-        byAccount: [],
       };
     }
     const totals = asObj(o.totals ?? o.summary ?? o);
@@ -428,7 +429,7 @@ export class MagpieCloudClient {
 
   public async getUsageRequests(params?: { limit?: number; cursor?: string; model?: string; signal?: AbortSignal }): Promise<MagpieUsageLedgerPage> {
     const qs = new URLSearchParams();
-    qs.set('limit', String(Math.max(1, Math.min(100, params?.limit ?? 30))));
+    qs.set('limit', String(clampQueryLimit(params?.limit)));
     if (params?.cursor) qs.set('cursor', params.cursor);
     if (params?.model) qs.set('model', params.model);
     const res = await this.requestRaw('GET', `/v1/magpie/usage/requests?${qs.toString()}`, { signal: params?.signal });
@@ -534,7 +535,7 @@ export class MagpieCloudClient {
   }
 
   public async getTrace(limit = 30, signal?: AbortSignal): Promise<MagpieTraceResponse> {
-    const res = await this.requestRaw('GET', `/v1/magpie/trace?limit=${Math.max(1, Math.min(100, limit))}`, { signal });
+    const res = await this.requestRaw('GET', `/v1/magpie/trace?limit=${clampQueryLimit(limit)}`, { signal });
     const o = asObj(res.json);
     const rawList = Array.isArray(res.json)
       ? res.json
@@ -623,8 +624,8 @@ export class MagpieCloudClient {
         `Magpie MCP server "${cleanServer}" returned an invalid JSON-RPC envelope for tools/list.`,
       );
     }
-    if (rpcObj.error) {
-      return { ok: false, server: cleanServer, tools: [], error: asStr(asObj(rpcObj.error).message, 'MCP tools/list error') };
+    if (rpcObj.error !== undefined && rpcObj.error !== null) {
+      return { ok: false, server: cleanServer, tools: [], error: extractMcpRpcError(rpcObj.error, 'MCP tools/list error') };
     }
     const resultObj = asObj(rpcObj.result);
     const rawTools = Array.isArray(resultObj.tools) ? resultObj.tools : [];
@@ -668,9 +669,8 @@ export class MagpieCloudClient {
         `Magpie MCP server "${cleanServer}" returned an invalid JSON-RPC envelope for tools/call.`,
       );
     }
-    if (rpcObj.error) {
-      const errObj = asObj(rpcObj.error);
-      return { ok: false, server: cleanServer, tool: toolName, contentText: '', error: asStr(errObj.message, 'MCP error'), raw: rpcObj };
+    if (rpcObj.error !== undefined && rpcObj.error !== null) {
+      return { ok: false, server: cleanServer, tool: toolName, contentText: '', error: extractMcpRpcError(rpcObj.error, 'MCP error'), raw: rpcObj };
     }
     const resultObj = asObj(rpcObj.result);
     const contentArr = Array.isArray(resultObj.content) ? resultObj.content : [];

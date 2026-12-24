@@ -246,18 +246,42 @@ export interface WorkspaceFilesCacheController {
   }): Promise<void>;
 }
 
+function mergeWorkspaceFilesByPath(
+  primary: WorkspaceTreeFileItem[],
+  secondary: WorkspaceTreeFileItem[],
+): WorkspaceTreeFileItem[] {
+  if (secondary.length === 0) return primary;
+  if (primary.length === 0) return secondary;
+  const seen = new Set(primary.map((item) => item.path));
+  const extra = secondary.filter((item) => !seen.has(item.path));
+  return extra.length > 0 ? [...primary, ...extra] : primary;
+}
+
 export function createWorkspaceFilesCacheController(
   initialPath: string,
   onChange: (next: WorkspaceFilesState) => void,
 ): WorkspaceFilesCacheController {
   let state: WorkspaceFilesState = { path: initialPath, files: [] };
+  let activeWorkspacePath = initialPath;
+  let workspaceEpoch = 0;
+  let rootReqSeq = 0;
   let loadedCacheKey = '';
-  let reqSeq = 0;
+  let inFlightRootKey = '';
   const fetchedSubDirs = new Set<string>();
+  const subDirSeqs = new Map<string, number>();
 
   const setState = (next: WorkspaceFilesState) => {
     state = next;
     onChange(next);
+  };
+
+  const resetTracking = (nextWorkspacePath: string) => {
+    workspaceEpoch += 1;
+    activeWorkspacePath = nextWorkspacePath;
+    loadedCacheKey = '';
+    inFlightRootKey = '';
+    fetchedSubDirs.clear();
+    subDirSeqs.clear();
   };
 
   return {
@@ -265,53 +289,75 @@ export function createWorkspaceFilesCacheController(
       return state.path === workspacePath ? state.files : [];
     },
     resetForWorkspace(workspacePath: string) {
-      reqSeq += 1;
-      loadedCacheKey = '';
-      fetchedSubDirs.clear();
+      resetTracking(workspacePath);
       setState({ path: workspacePath, files: [] });
     },
     async ensureLoaded({ workspacePath, cacheKey, activeAtQuery, listWorkspaceTree }) {
       if (!workspacePath) {
+        resetTracking('');
         if (state.files.length > 0 || state.path !== '') setState({ path: '', files: [] });
-        loadedCacheKey = '';
-        fetchedSubDirs.clear();
         return;
       }
-      if (loadedCacheKey !== cacheKey) {
-        loadedCacheKey = cacheKey;
-        fetchedSubDirs.clear();
-        const seq = ++reqSeq;
-        try {
-          const files = await listWorkspaceTree('', { recursive: true, workspacePath });
-          if (seq === reqSeq && Array.isArray(files)) {
-            setState({ path: workspacePath, files });
-          }
-        } catch {
-          if (seq === reqSeq && loadedCacheKey === cacheKey) {
-            loadedCacheKey = '';
-          }
-        }
-        return;
+      if (activeWorkspacePath !== workspacePath) {
+        resetTracking(workspacePath);
       }
+      const epoch = workspaceEpoch;
+      const tasks: Promise<void>[] = [];
+
+      if (loadedCacheKey !== cacheKey && inFlightRootKey !== cacheKey) {
+        inFlightRootKey = cacheKey;
+        fetchedSubDirs.clear();
+        subDirSeqs.clear();
+        const rootSeq = ++rootReqSeq;
+        tasks.push(
+          (async () => {
+            try {
+              const files = await listWorkspaceTree('', { recursive: true, workspacePath, throwOnError: true });
+              if (epoch !== workspaceEpoch || rootSeq !== rootReqSeq) return;
+              if (inFlightRootKey === cacheKey) inFlightRootKey = '';
+              if (!Array.isArray(files)) return;
+              loadedCacheKey = cacheKey;
+              const existing = state.path === workspacePath ? state.files : [];
+              setState({ path: workspacePath, files: mergeWorkspaceFilesByPath(files, existing) });
+            } catch {
+              if (epoch === workspaceEpoch && rootSeq === rootReqSeq && inFlightRootKey === cacheKey) {
+                inFlightRootKey = '';
+              }
+            }
+          })(),
+        );
+      }
+
       const slashIdx = activeAtQuery.lastIndexOf('/');
       if (slashIdx > 0) {
         const subDir = activeAtQuery.slice(0, slashIdx).replace(/^\/+/, '');
         const currentFiles = state.path === workspacePath ? state.files : [];
         if (subDir && !fetchedSubDirs.has(subDir) && !currentFiles.some((f) => f.path.startsWith(`${subDir}/`))) {
           fetchedSubDirs.add(subDir);
-          const seq = ++reqSeq;
-          try {
-            const more = await listWorkspaceTree(subDir, { recursive: false, workspacePath });
-            if (seq !== reqSeq || !Array.isArray(more) || more.length === 0 || state.path !== workspacePath) return;
-            const seen = new Set(state.files.map((x) => x.path));
-            const added = more.filter((x) => !seen.has(x.path));
-            if (added.length > 0) {
-              setState({ path: workspacePath, files: [...state.files, ...added] });
-            }
-          } catch {
-            if (seq === reqSeq) fetchedSubDirs.delete(subDir);
-          }
+          const subSeq = (subDirSeqs.get(subDir) ?? 0) + 1;
+          subDirSeqs.set(subDir, subSeq);
+          tasks.push(
+            (async () => {
+              try {
+                const more = await listWorkspaceTree(subDir, { recursive: false, workspacePath, throwOnError: true });
+                if (epoch !== workspaceEpoch || subDirSeqs.get(subDir) !== subSeq || !Array.isArray(more) || more.length === 0) return;
+                const base = state.path === workspacePath ? state.files : [];
+                const merged = mergeWorkspaceFilesByPath(base, more);
+                if (merged !== base || state.path !== workspacePath) {
+                  setState({ path: workspacePath, files: merged });
+                }
+              } catch {
+                if (epoch === workspaceEpoch && subDirSeqs.get(subDir) === subSeq) {
+                  fetchedSubDirs.delete(subDir);
+                }
+              }
+            })(),
+          );
         }
+      }
+
+      if (tasks.length > 0) {
+        await Promise.all(tasks);
       }
     },
   };
@@ -328,7 +374,7 @@ export function useComposerAutocompleteController(params: {
   codexGoal?: boolean;
   disableFileMention?: boolean;
   isCurrentSessionRunning: boolean;
-  store: Pick<OsmatProductStore, 'skills' | 'checkpoints' | 'listWorkspaceTree' | 'setComposerText' | 'openWelcome' | 'openContextSidebar' | 'pushToast' | 'sendPrompt'>;
+  store: Pick<OsmatProductStore, 'skills' | 'checkpoints' | 'listWorkspaceTree' | 'setComposerText' | 'openWelcome' | 'openContextSidebar' | 'pushToast' | 'sendPrompt'> & Partial<Pick<OsmatProductStore, 'connectionMode'>>;
   isEn: boolean;
   writeDraft: (scope: string, text: string) => void;
 }) {
@@ -392,7 +438,7 @@ export function useComposerAutocompleteController(params: {
     return m ? (m[2] ?? '') : null;
   }, [disabled, disableFileMention, composerText, effectiveCursor]);
 
-  const cacheKey = `${currentWsPath}|${store.checkpoints?.length ?? 0}`;
+  const cacheKey = `${currentWsPath}|${store.connectionMode ?? ''}|${store.checkpoints?.length ?? 0}`;
   useEffect(() => {
     if (disabled || activeAtQuery === null) return;
     void wsCacheRef.current?.ensureLoaded({

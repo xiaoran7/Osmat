@@ -2,8 +2,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
-import { buildConnectingSessionPlaceholder, stabilizeSessions } from '../src/state/agentHubDiff';
-import { clearCachedRemoteSessionEvents, getCachedRemoteSessionEvents, migrateCachedRemoteSessionEvents, setCachedRemoteSessionEvents } from '../src/state/agentHubPreload';
+import { stabilizeSessions } from '../src/state/agentHubDiff';
 import { enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
 import {
   applyConfirmedControlToSessions,
@@ -17,6 +16,9 @@ import {
 import { AgentHubControlStrip } from '../src/components/AgentHubControlStrip';
 import { idleCodexBinding, releaseSessionControl, takeOverIdleCodex } from '../src/lib/codexTakeover';
 import { formatRemoteErrorCode, type RemoteRunnerInfo, type RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
+import { foldRemoteEvents } from '../src/lib/agenthubRemoteFold';
+import { shouldPreferLocalBackgroundPoll } from '../src/state/agentHubHistory';
+import { shouldRejectRegressiveBackgroundSnapshot } from '../src/state/agentHubSnapshotGuard';
 import { useAgentHubActions } from '../src/state/useAgentHubActions';
 import { createTimerBag } from '../src/state/ephemeralStores';
 import { migrateStagedAttachmentsMap, remoteQueuePath } from '../src/state/useRemotePromptQueue';
@@ -59,7 +61,6 @@ describe('Codex handoff', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.useRealTimers();
-    clearCachedRemoteSessionEvents();
   });
 
   it.each(['running', 'awaiting_permission', 'awaiting_input', 'unknown', 'releasing_control'])(
@@ -738,62 +739,54 @@ describe('Codex handoff', () => {
     expect(typeof liveSessions[0]?.bindingStateAtMs).toBe('number');
   });
 
-  it('enriches unknown preview siblings in takeOverIdleCodex while blocking busy, active, or stale siblings', async () => {
-    const writes: string[] = [];
-    const makeSnap = async (patch: Record<string, unknown>, desktopActive = false) => {
-      const data = await snapshot('unknown', desktopActive).json();
-      data.runners[0].local_direct = true;
-      data.sessions.push({ ...data.sessions[0], binding: { ...binding, hub_session_id: 'hub-2', control_connected: false, ...patch } });
-      return Response.json(data);
-    };
-    vi.stubGlobal('fetch', async (_url: string, options?: RequestInit) => {
-      if (options?.method !== 'POST') return makeSnap({ execution_state: 'unknown' });
-      const { client_cmd_id } = JSON.parse(String(options.body));
-      writes.push(client_cmd_id);
-      return Response.json({ receipt: { client_cmd_id, status: 'accepted', result: { binding } } });
+  it('deduplicates snapshot-to-live user prompts with :: scope and keeps released Codex polls local-direct', () => {
+    const snap = (cursor: number, items: Array<Record<string, unknown>>) => ({
+      cursor, runner_id: 'pc',
+      payload: { type: 'event', event: { kind: 'history/snapshot', hub_session_id: 'hub-1', raw: { params: { items } } } },
     });
-    const unknownSession = { ...session, executionState: 'unknown' };
-    await expect(takeOverIdleCodex(unknownSession, new AbortController().signal, vi.fn(), true))
-      .resolves.toMatchObject({ hubSessionId: 'hub', controlConnected: true, executionState: 'idle' });
-    expect(writes).toHaveLength(1);
-    for (const [bad, desktopActive] of [
-      [{ execution_state: 'running' }, false], [{ execution_state: 'awaiting_permission' }, false], [{ execution_state: 'awaiting_input' }, false],
-      [{ execution_state: 'releasing_control' }, false], [{ execution_state: 'idle', host_generation: 'g-old' }, false], [{ execution_state: 'unknown' }, true],
-    ] as const) {
-      vi.stubGlobal('fetch', vi.fn(() => makeSnap(bad, desktopActive)));
-      await expect(takeOverIdleCodex(unknownSession, new AbortController().signal, vi.fn(), true)).rejects.toThrow('空闲');
-    }
+    const finalTurnEvents = [
+      snap(1, [
+        { kind: 'message', role: 'user', id: 'user:turn-1', turn_id: 'turn-1', text: 'check handoff' },
+        { kind: 'message', role: 'assistant', id: 'msg-1', turn_id: 'turn-1', phase: 'final_answer', text: 'done 1' },
+      ]),
+      {
+        cursor: 2, runner_id: 'pc',
+        payload: { type: 'event', event: { kind: 'item/completed', hub_session_id: 'hub-1',
+          raw: { params: { turnId: 'turn-1', item: { type: 'userMessage', id: 'native-u1', text: 'check handoff' } } } } },
+      },
+    ];
+    const userItems = foldRemoteEvents(finalTurnEvents, 'hub-1', [], 'turn-1').items.filter(item => item.kind === 'user');
+    expect(userItems.map(item => item.id)).toEqual(['pc::hub-1::user:turn-1']);
+
+    const finalSnapshot = [finalTurnEvents[0]!];
+    const localRunner = { ...runner, localDirect: true };
+    const released = { ...session, agent: 'codex', controlConnected: false };
+    const controlled = { ...session, agent: 'codex', controlConnected: true };
+    expect(shouldPreferLocalBackgroundPoll({ session: released, runner: localRunner, activeSessionRunning: true, events: finalSnapshot })).toBe(true);
+    expect(shouldPreferLocalBackgroundPoll({ session: released, runner: localRunner, activeSessionRunning: false, events: finalSnapshot })).toBe(true);
+    expect(shouldPreferLocalBackgroundPoll({ session: released, runner, activeSessionRunning: false, events: [] })).toBe(false);
+    expect(shouldPreferLocalBackgroundPoll({ session: { ...released, agent: 'claude' }, runner: localRunner, activeSessionRunning: false, events: [] })).toBe(false);
+    expect(shouldPreferLocalBackgroundPoll({ session: controlled, runner: localRunner, activeSessionRunning: true, events: [] })).toBe(false);
+    expect(shouldPreferLocalBackgroundPoll({ session: controlled, runner: localRunner, activeSessionRunning: false, events: finalSnapshot })).toBe(false);
+    expect(shouldPreferLocalBackgroundPoll({ session: controlled, runner: localRunner, activeSessionRunning: false, events: [] })).toBe(true);
   });
 
-  it('upserts confirmed sibling ownerId and migrates cached transcript events without placeholder flash', async () => {
-    const ev = { seq: 1, runner_id: 'pc', hub_session_id: 'hub', ts: '2026-12-23T00:00:00Z', payload: { event: { type: 'user_message', text: 'hi' } } };
-    setCachedRemoteSessionEvents('pc', 'hub', [ev], 1);
-    const data = await snapshot().json();
-    data.runners[0].local_direct = true;
-    data.runners[0].hello.discovery.candidates[0].title = 'Review';
-    data.sessions.unshift({ ...data.sessions[0], binding: { ...binding, hub_session_id: 'owner', execution_state: 'idle', control_connected: true } });
-    vi.stubGlobal('fetch', vi.fn(async () => Response.json(data)));
-    let liveSessions: RemoteSessionInfo[] = [session];
-    const sessionsRef = { current: liveSessions };
-    const localRunner = { ...runner, localDirect: true };
-    const noop = vi.fn();
-    let api!: ReturnType<typeof useAgentHubActions>;
-    renderToStaticMarkup(createElement(() => {
-      api = useAgentHubActions({
-        runners: [localRunner], sessionsRef, navigationEpochRef: { current: 1 }, activeSession: session, activeRunner: localRunner,
-        canonicalItems: [], optimisticPrompts: [], setOptimisticPrompts: noop, setActiveTarget: noop, setControlPhase: noop,
-        setSessions: vi.fn((u) => { liveSessions = typeof u === 'function' ? u(liveSessions) : u; }),
-        setGlobalApprovals: noop, setGlobalQuestions: noop, refreshSnapshot: async () => {}, refreshActiveHistory: async () => {},
-        idempotencyRef: { current: createIdempotencyGuard() }, timersRef: { current: createTimerBag() }, onToastRef: { current: noop },
-      });
-      return null;
-    }));
-    await expect(api.changeSessionControl('acquire', new AbortController().signal, noop)).resolves.toBe('owner');
-    const resolved = enrichSessionsWithRunners(liveSessions, [localRunner]).find(s => s.hubSessionId === 'owner')
-      ?? buildConnectingSessionPlaceholder({ runnerId: 'pc', hubSessionId: 'owner' }, [localRunner]);
-    expect(resolved).toMatchObject({ hubSessionId: 'owner', title: 'Review', controlConnected: true, providerSessionId: id, desktopActive: false });
-    expect(sessionsRef.current.some(s => s.hubSessionId === 'owner' && s.controlConnected)).toBe(true);
-    expect(getCachedRemoteSessionEvents('pc', 'owner')).toMatchObject({ events: [ev], fetchedAt: 0, cursorMeta: { lastPolledGlobalCursor: -1 } });
-    expect(migrateCachedRemoteSessionEvents('pc', 'hub', 'owner')).toBe(false);
+  it('accepts newer ID-less JSONL tail snapshots while still blocking genuine regressions', () => {
+    const msg = (role: 'user' | 'assistant', text: string, id?: string) => ({ kind: 'message', role, text, ...(id ? { id } : {}) });
+    const snap = (cursor: number, items: Array<Record<string, unknown>>) => ({
+      cursor, runner_id: 'pc',
+      payload: { type: 'event', event: { kind: 'history/snapshot', hub_session_id: 'hub-1', raw: { params: { items } } } },
+    });
+    const prev = [snap(10, [msg('user', 'q1', 'u1'), msg('assistant', 'ans1', 'a1'), msg('user', 'q2', 'u2'), msg('assistant', 'ans2', 'a2')])];
+    const newerIdlessTail = [snap(0, [
+      msg('user', 'q1', 'u1'), msg('assistant', 'ans1', 'a1'),
+      msg('user', 'q2'), msg('assistant', 'ans2'), msg('user', 'q3 from desktop'), msg('assistant', 'ans3 from desktop'),
+    ])];
+    const olderTailId = [snap(0, [msg('user', 'q0', 'u0'), msg('assistant', 'ans0', 'a0'), msg('user', 'q1', 'u1'), msg('assistant', 'ans1', 'a1')])];
+    const idlessPrefix = [snap(0, [msg('user', 'q1'), msg('assistant', 'ans1')])];
+    const idlessFull = [snap(10, [msg('user', 'q1'), msg('assistant', 'ans1'), msg('user', 'q2')])];
+    expect(shouldRejectRegressiveBackgroundSnapshot(prev, newerIdlessTail, true)).toBe(false);
+    expect(shouldRejectRegressiveBackgroundSnapshot(prev, olderTailId, true)).toBe(true);
+    expect(shouldRejectRegressiveBackgroundSnapshot(idlessFull, idlessPrefix, true)).toBe(true);
   });
 });

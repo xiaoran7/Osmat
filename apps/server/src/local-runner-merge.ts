@@ -320,18 +320,74 @@ export function buildLocalDirectDiscovery(
   };
 }
 
+const GENERIC_PROVIDER_HINTS = new Set(['agent', 'unknown', 'remote']);
+const CODEX_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function normalizeProviderHint(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const clean = raw.trim();
+  return clean && !GENERIC_PROVIDER_HINTS.has(clean.toLowerCase()) ? clean : '';
+}
+
+export function inferFallbackConversationAgent(provider: string, providerSessionId: string): string {
+  const explicit = normalizeProviderHint(provider);
+  if (explicit) return explicit.toLowerCase();
+  const pid = providerSessionId.trim();
+  if (pid.startsWith('claude_') || pid.startsWith('cl_')) return 'claude_code';
+  if (pid.startsWith('ag_') || pid.startsWith('antigravity_')) return 'antigravity';
+  if (pid.startsWith('osmat_')) return 'osmat';
+  if (CODEX_UUID_RE.test(pid)) return 'codex';
+  return 'antigravity';
+}
+
+export function projectLocalRunnerCapabilities(codexTurnSteer?: boolean): Record<string, unknown> {
+  return {
+    remote_fs: true,
+    connect_initial_prompt: true,
+    universal_preview: true,
+    codex_session_control: true,
+    session_release: true,
+    attach_running: true,
+    ...(typeof codexTurnSteer === 'boolean' ? { codex_turn_steer: codexTurnSteer } : {}),
+  };
+}
+
+export function mergeLocalRunnerHelloCapabilities(
+  prevHello: Record<string, unknown> | null,
+  codexTurnSteer?: boolean,
+): Record<string, unknown> {
+  const caps = projectLocalRunnerCapabilities(codexTurnSteer);
+  const prevCaps = asObj(prevHello?.capabilities);
+  return {
+    ...prevHello,
+    ...caps,
+    ...(prevCaps ? { capabilities: { ...prevCaps, ...caps } } : {}),
+  };
+}
+
 export function inferProviderFromBinding(binding: Record<string, unknown>): string {
-  const explicit = typeof binding.provider === 'string' && binding.provider.trim()
-    ? binding.provider.trim()
-    : typeof binding.agent === 'string' && binding.agent.trim()
-      ? binding.agent.trim()
-      : '';
+  const explicit = normalizeProviderHint(binding.provider) || normalizeProviderHint(binding.agent);
   if (explicit) return explicit;
-  const pid = typeof binding.provider_session_id === 'string' ? binding.provider_session_id : '';
+  const pid = typeof binding.provider_session_id === 'string' ? binding.provider_session_id.trim() : '';
   if (pid.startsWith('claude_') || pid.startsWith('cl_')) return 'claude_code';
   if (pid.startsWith('ag_') || pid.startsWith('antigravity_')) return 'antigravity';
   if (pid.startsWith('osmat_')) return 'osmat';
   return 'codex';
+}
+
+function resolveMergedDesktopActive(
+  prev: Record<string, unknown>,
+  prevBinding: Record<string, unknown>,
+  binding: Record<string, unknown>,
+  controlConnected: unknown,
+  incomingStale: boolean,
+): boolean | undefined {
+  if (controlConnected === true) return false;
+  if (!incomingStale && typeof binding.desktop_active === 'boolean') return binding.desktop_active;
+  if (typeof prevBinding.desktop_active === 'boolean') return prevBinding.desktop_active;
+  if (typeof prev.desktop_active === 'boolean') return prev.desktop_active;
+  if (typeof binding.desktop_active === 'boolean') return binding.desktop_active;
+  return undefined;
 }
 
 function remoteSessionPriorityScore(entry: Record<string, unknown>): number {
@@ -429,15 +485,20 @@ export function mergeDedupedRemoteSessions(
         (incomingStale ||
           remoteSessionPriorityScore({ ...binding, online: true }) < remoteSessionPriorityScore(prev))
       ) {
+        const prevControlConnected = Boolean(prevBinding.control_connected ?? prev.control_connected);
+        const clearPrevDesktopActive =
+          prevControlConnected && (prev.desktop_active === true || prevBinding.desktop_active === true);
         setAt(existingIdx, {
           ...prev,
           provider: typeof prev.provider === 'string' && prev.provider ? prev.provider : provider,
           online: true,
+          ...(clearPrevDesktopActive ? { desktop_active: false } : {}),
           ...(liveHostGen ? { host_generation: liveHostGen } : {}),
           ...(maxActivityMs > 0 ? { last_activity_at_ms: maxActivityMs } : {}),
           ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
           binding: {
             ...prevBinding,
+            ...(clearPrevDesktopActive ? { desktop_active: false } : {}),
             ...(liveHostGen ? { host_generation: liveHostGen } : {}),
             ...(maxActivityMs > 0 ? { last_activity_at_ms: maxActivityMs } : {}),
             ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
@@ -450,6 +511,16 @@ export function mergeDedupedRemoteSessions(
       const freshExecState = prevBinding.execution_state ?? prev.execution_state;
       const freshControl = prevBinding.control_connected ?? prev.control_connected;
       const freshTurnId = prevBinding.current_turn_id !== undefined ? prevBinding.current_turn_id : prev.current_turn_id;
+      const resolvedControlConnected = incomingStale
+        ? (prev.control_connected ?? prevBinding.control_connected ?? binding.control_connected)
+        : (binding.control_connected ?? prev.control_connected);
+      const resolvedDesktopActive = resolveMergedDesktopActive(
+        prev,
+        prevBinding,
+        binding,
+        resolvedControlConnected,
+        incomingStale,
+      );
       setAt(existingIdx, {
         ...prev,
         gateway_history: prev.gateway_history === true && sameHubId,
@@ -460,9 +531,8 @@ export function mergeDedupedRemoteSessions(
         execution_state: incomingStale
           ? (prev.execution_state ?? prevBinding.execution_state ?? binding.execution_state)
           : (binding.execution_state ?? prev.execution_state),
-        control_connected: incomingStale
-          ? (prev.control_connected ?? prevBinding.control_connected ?? binding.control_connected)
-          : (binding.control_connected ?? prev.control_connected),
+        control_connected: resolvedControlConnected,
+        ...(resolvedDesktopActive !== undefined ? { desktop_active: resolvedDesktopActive } : {}),
         ...(incomingStale && freshTurnId !== undefined
           ? { current_turn_id: freshTurnId }
           : !incomingStale && binding.current_turn_id !== undefined
@@ -476,6 +546,7 @@ export function mergeDedupedRemoteSessions(
           ...(liveHostGen ? { host_generation: liveHostGen } : {}),
           ...(incomingStale && freshExecState !== undefined ? { execution_state: freshExecState } : {}),
           ...(incomingStale && freshControl !== undefined ? { control_connected: freshControl } : {}),
+          ...(resolvedDesktopActive !== undefined ? { desktop_active: resolvedDesktopActive } : {}),
           ...(incomingStale && freshTurnId !== undefined ? { current_turn_id: freshTurnId } : {}),
           ...(maxActivityMs > 0 ? { last_activity_at_ms: maxActivityMs } : {}),
           ...(prevBinding.title ? { title: prevBinding.title } : {}),
@@ -486,6 +557,12 @@ export function mergeDedupedRemoteSessions(
       if (provKey) sessionIdxByProviderKey.set(provKey, existingIdx);
     } else {
       const safeWsPath = resolvePreferredWorkspacePath(undefined, binding.workspace_path, pathToWsId) ?? '';
+      const localControlConnected = Boolean(binding.control_connected);
+      const localDesktopActive = localControlConnected
+        ? false
+        : typeof binding.desktop_active === 'boolean'
+          ? binding.desktop_active
+          : undefined;
       const negIdx = -(prepended.push({
         runner_id: trimmedRunnerId,
         hub_session_id: hid,
@@ -495,9 +572,11 @@ export function mergeDedupedRemoteSessions(
         host_generation: liveHostGeneration,
         workspace_path: safeWsPath,
         execution_state: binding.execution_state ?? 'idle',
-        control_connected: Boolean(binding.control_connected),
+        control_connected: localControlConnected,
+        ...(localDesktopActive !== undefined ? { desktop_active: localDesktopActive } : {}),
         binding: {
           ...binding,
+          ...(localDesktopActive !== undefined ? { desktop_active: localDesktopActive } : {}),
           ...(liveHostGen ? { host_generation: liveHostGen } : {}),
           ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
         },

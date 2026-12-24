@@ -4,6 +4,7 @@
  * and reported:false honest telemetry.
  * Author: Tanner
  */
+import { ESTIMATED_TOKENS_PER_IMAGE } from '@osmat/harness';
 import type { CompactionPayload, ContextEditPayload, SessionTreeEntry } from '@osmat/protocol';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -249,5 +250,38 @@ describe('ComposerContextRing fold/compaction math and usage separation', () => 
     const htmlUnreported = renderToStaticMarkup(createElement(ContextBreakdown, { store, summary, isEn: true }));
     expect(htmlUnreported).toContain('Unavailable');
     expect(htmlUnreported).not.toContain('Estimated context');
+  });
+
+  it('counts legacy entry.images without tokenEstimate and pending store.attachedImages', () => {
+    const img = { mediaType: 'image/png' as const, dataBase64: 'AAAA', name: 'screen.png' };
+    const baseEntries: SessionTreeEntry[] = [
+      { id: 'u1', parentId: null, timestamp: '2026-12-23T00:00:00Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'Look at this' },
+      { id: 't1', parentId: 'u1', timestamp: '2026-12-23T00:00:01Z', kind: 'tool_result', harnessMode: 'pi-sovereign', toolName: 'desktop_screenshot', content: 'Captured desktop screenshot.' },
+      { id: 'a1', parentId: 't1', timestamp: '2026-12-23T00:00:02Z', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Seen.' },
+    ];
+    const withImagesEntries: SessionTreeEntry[] = [
+      { ...baseEntries[0]!, images: [img] },
+      { ...baseEntries[1]!, images: [img, img] },
+      { ...baseEntries[2]!, images: [img, img] }, // assistant images must not be charged
+    ];
+
+    const withoutImages = computeContextUsageBreakdown(makeStore({
+      activeSession: { sessionId: 'sess-img', title: 'Img', activeLeafId: 'a1', todos: [], entries: baseEntries } as never,
+    }), '');
+    const withImages = computeContextUsageBreakdown(makeStore({
+      activeSession: { sessionId: 'sess-img', title: 'Img', activeLeafId: 'a1', todos: [], entries: withImagesEntries } as never,
+      attachedImages: [
+        { id: 'att-1', name: 'a.png', mediaType: 'image/png', dataBase64: 'AAAA', sizeBytes: 4 },
+        { id: 'att-2', name: 'b.png', mediaType: 'image/png', dataBase64: 'BBBB', sizeBytes: 4 },
+      ],
+    }), '');
+
+    const msgDiff = withImages.segments.find((s) => s.id === 'messages')!.tokens - withoutImages.segments.find((s) => s.id === 'messages')!.tokens;
+    const toolDiff = withImages.segments.find((s) => s.id === 'tools')!.tokens - withoutImages.segments.find((s) => s.id === 'tools')!.tokens;
+    const attachedDiff = withImages.segments.find((s) => s.id === 'attached')!.tokens - withoutImages.segments.find((s) => s.id === 'attached')!.tokens;
+
+    expect(msgDiff).toBe(ESTIMATED_TOKENS_PER_IMAGE);
+    expect(toolDiff).toBe(2 * ESTIMATED_TOKENS_PER_IMAGE);
+    expect(attachedDiff).toBe(2 * ESTIMATED_TOKENS_PER_IMAGE);
   });
 });
