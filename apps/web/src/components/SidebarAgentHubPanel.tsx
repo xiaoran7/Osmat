@@ -39,6 +39,11 @@ import {
   IconSearch,
   IconShieldKey,
 } from './Icons';
+import {
+  supportsCrossSessionSearch,
+  type SessionSearchHit,
+} from '../state/sessionSearchClient';
+import { SidebarSearchHits } from './SidebarSearchHits';
 import { SidebarSessionRow } from './SidebarSessionRow';
 
 const PAGE_SIZE = 24;
@@ -53,6 +58,7 @@ export interface SidebarAgentHubPanelProps {
   agentHub: AgentHubGlobalStore;
   isMobile?: boolean;
   onOpenLocalSession?: (sessionId: string) => void;
+  onOpenLocalSessionEntry?: (sessionId: string, entryId?: string, query?: string) => void;
   onOpenRemoteSession?: (runnerId: string, hubSessionId: string) => void;
 }
 
@@ -61,6 +67,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   agentHub,
   isMobile = false,
   onOpenLocalSession,
+  onOpenLocalSessionEntry,
   onOpenRemoteSession,
 }: SidebarAgentHubPanelProps) {
   const { locale, t } = useI18n();
@@ -446,6 +453,23 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     });
   };
 
+  const handleSelectSearchHit = useCallback((hit: SessionSearchHit) => {
+    triggerTactileFeedback('tick');
+    const q = searchQuery.trim();
+    if (onOpenLocalSessionEntry) {
+      onOpenLocalSessionEntry(hit.sessionId, hit.entryId, q);
+    } else if (store.jumpToSessionEntry) {
+      agentHub.clearRemoteTarget();
+      void store.jumpToSessionEntry(hit.sessionId, hit.entryId, q);
+      if (isMobile) store.setDrawerOpen(false);
+    } else if (onOpenLocalSession) {
+      onOpenLocalSession(hit.sessionId);
+    } else {
+      store.selectSession(hit.sessionId);
+    }
+  }, [agentHub, isMobile, onOpenLocalSession, onOpenLocalSessionEntry, searchQuery, store]);
+
+  const showCrossSessionSearch = Boolean(searchQuery.trim()) && supportsCrossSessionSearch(store.connectionMode);
   const remaining = Math.max(0, displayedPool.length - visibleItems.length);
   const firstPendingApproval = agentHub.allPendingApprovals?.[0] ?? null;
   const showDeviceTagOnRow = device === 'all' && deviceCount > 1;
@@ -646,12 +670,15 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
               {isEn ? 'Loading workstation sessions…' : '正在同步工作站会话…'}
             </span>
           </div>
-        ) : visibleItems.length === 0 ? (
+        ) : visibleItems.length === 0 && !showCrossSessionSearch ? (
           <div className="remote-workspace-empty-hint" style={{ padding: '14px 8px', lineHeight: 1.6 }}>
             {conversations.length === 0 ? t.emptySessions : t.noFilteredSessions}
           </div>
         ) : (
           <div className="ah-sb-list">
+            {showCrossSessionSearch && visibleItems.length > 0 ? (
+              <h3 className="ah-sb-search-heading">{isEn ? 'Session titles' : '会话标题'}</h3>
+            ) : null}
             {(() => {
               const activeTarget = agentHub.activeTarget;
               const activeProviderKey = agentHub.activeSession?.providerSessionId?.toLowerCase();
@@ -740,6 +767,17 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                   {isEn ? `Show more (${remaining})` : `展开更多 (${remaining})`}
                 </button>
               )
+            ) : null}
+            {showCrossSessionSearch ? (
+              <SidebarSearchHits
+                query={searchQuery}
+                connectionMode={store.connectionMode}
+                activeSessionId={store.activeSessionId}
+                activeJumpEntryId={store.searchJumpTarget?.entryId}
+                hasMetadataMatches={visibleItems.length > 0}
+                isEn={isEn}
+                onSelectHit={handleSelectSearchHit}
+              />
             ) : null}
           </div>
         )}

@@ -25,11 +25,13 @@ import {
   buildSendPromptCommand,
   canApplyTurnStart,
   canInterruptAfterStart,
+  clearMatchingSessionDraft,
   createUnknownOutcomeRetryFences,
   executeUnknownOutcomeRetry,
   getOrCreateApprovalCmdId,
   hasPendingAsyncStart,
   isUnknownOutcomeError,
+  resolveLiveRetryHostGeneration,
   retainUnreconciled,
   settleApprovalDispatch,
 } from '../lib/remoteCommandRetry';
@@ -589,9 +591,12 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           connectionEpochRef: activeConnectionEpochRef, navigationEpochRef, activeTargetRef: currentTargetRef, target: found,
         });
         const startedAt = Date.now();
-        const hostGen = found.retryCommand?.hostGeneration ?? activeSession.hostGeneration;
+        const hostGen = resolveLiveRetryHostGeneration(
+          found.runnerId, runners, activeRunner, activeSession.hostGeneration, found.retryCommand?.hostGeneration,
+        );
         const onAccepted = (turnId?: string) => {
           if (!isConnectionCurrent()) return;
+          clearMatchingSessionDraft(buildSessionDraftScopeKey(found, draftScope), found.rawText ?? found.text);
           if (found.acquireControl) {
             if (canRefreshActiveHistory()) {
               setControlPhase(p => p === 'interrupting' ? p : transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
@@ -601,8 +606,8 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 600);
         };
         const outcome = await executeUnknownOutcomeRetry({
-          prompt: found, inFlightIds: retryingPromptIdsRef.current, setOptimisticPrompts, refreshActiveHistory,
-          isConnectionCurrent, canRefreshActiveHistory, dispatchCommand: dispatch, onHaptic: triggerTactileFeedback,
+          prompt: found, currentHostGeneration: hostGen, inFlightIds: retryingPromptIdsRef.current, setOptimisticPrompts,
+          refreshActiveHistory, isConnectionCurrent, canRefreshActiveHistory, dispatchCommand: dispatch, onHaptic: triggerTactileFeedback,
           onToast: (message) => onToastRef.current(message), onResentAccepted: onAccepted, onReconciled: onAccepted,
         });
         if (outcome === 'reconciled' || outcome === 'resent_ok') return true;
@@ -641,7 +646,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         retryingPromptIdsRef.current.delete(optimisticId);
       }
     },
-    [activeConnectionEpochRef, activeSession, currentTargetRef, dispatch, dismissOptimisticPrompt, launchWorkspaceSession,
+    [activeConnectionEpochRef, activeRunner, activeSession, currentTargetRef, dispatch, dismissOptimisticPrompt, draftScope, launchWorkspaceSession,
       navigationEpochRef, onToastRef, optimisticPrompts, refreshActiveHistory, refreshSnapshot, runners, sendOptimisticPrompt,
       setControlPhase, setOptimisticPrompts, setSessions, timersRef],
   );
