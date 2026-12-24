@@ -122,6 +122,14 @@ describe('SkillInstaller', () => {
     expect(existsSync(join(store.skillsDir!, 'report.md'))).toBe(true);
   });
 
+  it('keeps auto-load off for a name that is cut at a dash', async () => {
+    const name = `${'a'.repeat(47)}-tail`;
+    write(`skills/${name}/SKILL.md`, '---\nautoLoad: true\n---\n说明\n');
+    const [id] = await installer.install(REPO, commit(), [`skills/${name}`]);
+    expect(id).toBe('a'.repeat(47));
+    expect(store.getSkill(id!)).toMatchObject({ autoLoad: false });
+  });
+
   it('accepts only plain https repositories', () => {
     expect(normalizeSkillRepo('me/skills')).toBe('https://github.com/me/skills');
     expect(normalizeSkillRepo('https://github.com/me/skills.git/')).toBe('https://github.com/me/skills');
