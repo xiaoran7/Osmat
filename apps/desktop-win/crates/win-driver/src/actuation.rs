@@ -4,7 +4,7 @@
 use crate::safety_gate::get_self_pid_and_integrity_cached;
 use crate::uia_and_capture::{check_hwnd_safety_gate_with_snapshot, with_thread_uia};
 use crate::uia_pid_gate::UiaPidGate;
-use crate::uia_selector::{matches_uia_selector, verify_value_readback};
+use crate::uia_selector::{matches_uia_selector, verify_value_readback_utf16};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -310,7 +310,7 @@ pub fn set_value_window_uia(
             return fail_act("set_value_uia", hwnd_val, format!("ValuePattern::SetValue failed: {e}"));
         }
         let readback = match pat.CurrentValue() {
-            Ok(val) => val.to_string(),
+            Ok(val) => val,
             Err(e) => {
                 return fail_act(
                     "set_value_uia",
@@ -319,8 +319,8 @@ pub fn set_value_window_uia(
                 );
             }
         };
-        if let Err(mismatch) = verify_value_readback(value, &readback) {
-            return fail_act("set_value_uia", hwnd_val, mismatch.format_error());
+        if let Err(err) = verify_value_readback_utf16(value, &readback) {
+            return fail_act("set_value_uia", hwnd_val, err.format_error());
         }
         DesktopActuationResult {
             ok: true,

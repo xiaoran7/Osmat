@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 加固 Windows 桌面驱动 UIA 选择器、文本读回与锁屏门控（`uia_selector.rs`、`actuation.rs`、`uia_and_capture.rs`、`main.rs`、`src-tauri/src/lib.rs`、`desktop-bridge.ts`）：`find_safe_uia_element` 改用合取 AND 匹配防止陈旧 `@eN` 误触控件；`set_value_window_uia` 写入后调用 `CurrentValue()` 逐 Unicode 码点读回校验，失败或截断返回 `VALUE_READBACK_FAILED` / `VALUE_READBACK_MISMATCH`；`list_desktop_windows` 与 `list-windows` CLI 接入 `DesktopSession::current().require_ready()` 锁屏门控并透传结构化错误，`DesktopNativeBridge.listWindows()` 对合法 JSON 错误保持 `driverAvailable: true` 并完整保留 `DESKTOP_LOCKED` / `DESKTOP_DISCONNECTED` 诊断。
+- 加固 Windows 桌面驱动 UIA 选择器、文本读回与锁屏门控（`uia_selector.rs`、`actuation.rs`、`uia_and_capture.rs`、`main.rs`、`src-tauri/src/lib.rs`、`desktop-bridge.ts`）：`find_safe_uia_element` 改用合取 AND 匹配防止陈旧 `@eN` 误触控件；`set_value_window_uia` 写入后调用 `CurrentValue()` 直接在原始 UTF-16 `BSTR` 切片边界比对，拒绝无效代理项并按需返回 `VALUE_READBACK_FAILED` / `VALUE_READBACK_INVALID_UTF16` / `VALUE_READBACK_MISMATCH`；`list_desktop_windows` 与 `list-windows` CLI 接入 `DesktopSession::current().require_ready()` 锁屏门控并透传结构化错误，`DesktopNativeBridge.listWindows()` 对合法 JSON 错误保持 `driverAvailable: true` 并完整保留 `DESKTOP_LOCKED` / `DESKTOP_DISCONNECTED` 诊断。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

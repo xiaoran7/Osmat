@@ -2,17 +2,29 @@
 // Osmat — Pure Rust UIA Conjunctive Selector & Code-Point Value Readback Verification
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValueReadbackMismatch {
-    pub expected_code_points: usize,
-    pub actual_code_points: usize,
+pub enum ValueReadbackError {
+    InvalidUtf16 {
+        actual_utf16_units: usize,
+    },
+    Mismatch {
+        expected_code_points: usize,
+        actual_code_points: usize,
+    },
 }
 
-impl ValueReadbackMismatch {
+impl ValueReadbackError {
     pub fn format_error(&self) -> String {
-        format!(
-            "VALUE_READBACK_MISMATCH: Readback value differed from written value (expected {} code points, got {}).",
-            self.expected_code_points, self.actual_code_points
-        )
+        match self {
+            Self::InvalidUtf16 { actual_utf16_units } => format!(
+                "VALUE_READBACK_INVALID_UTF16: Readback BSTR contained invalid UTF-16 ({actual_utf16_units} code units)."
+            ),
+            Self::Mismatch {
+                expected_code_points,
+                actual_code_points,
+            } => format!(
+                "VALUE_READBACK_MISMATCH: Readback value differed from written value (expected {expected_code_points} code points, got {actual_code_points})."
+            ),
+        }
     }
 }
 
@@ -65,15 +77,23 @@ pub fn matches_uia_selector(
     true
 }
 
-/// Compares expected written text against UIA ValuePattern readback code point by code point.
-pub fn verify_value_readback(expected: &str, actual: &str) -> Result<(), ValueReadbackMismatch> {
-    if expected.chars().eq(actual.chars()) {
-        Ok(())
-    } else {
-        Err(ValueReadbackMismatch {
+/// Compares expected written text against raw UTF-16 UIA ValuePattern readback
+/// without lossy BSTR decoding, failing closed on unpaired UTF-16 surrogates.
+pub fn verify_value_readback_utf16(
+    expected: &str,
+    actual_utf16: &[u16],
+) -> Result<(), ValueReadbackError> {
+    if expected.encode_utf16().eq(actual_utf16.iter().copied()) {
+        return Ok(());
+    }
+    match String::from_utf16(actual_utf16) {
+        Ok(actual) => Err(ValueReadbackError::Mismatch {
             expected_code_points: expected.chars().count(),
             actual_code_points: actual.chars().count(),
-        })
+        }),
+        Err(_) => Err(ValueReadbackError::InvalidUtf16 {
+            actual_utf16_units: actual_utf16.len(),
+        }),
     }
 }
 
@@ -243,22 +263,30 @@ mod tests {
         ));
     }
 
+    fn to_utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
     #[test]
     fn value_readback_verifies_exact_unicode_and_reports_truncation() {
-        assert_eq!(verify_value_readback("", ""), Ok(()));
-        assert_eq!(verify_value_readback("Hello Osmat", "Hello Osmat"), Ok(()));
+        assert_eq!(verify_value_readback_utf16("", &[]), Ok(()));
         assert_eq!(
-            verify_value_readback(
+            verify_value_readback_utf16("Hello Osmat", &to_utf16("Hello Osmat")),
+            Ok(())
+        );
+        assert_eq!(
+            verify_value_readback_utf16(
                 "测试中文输入：你好世界 🚀 café",
-                "测试中文输入：你好世界 🚀 café"
+                &to_utf16("测试中文输入：你好世界 🚀 café")
             ),
             Ok(())
         );
 
-        let truncated = verify_value_readback("测试中文输入🚀", "测试中文").unwrap_err();
+        let truncated =
+            verify_value_readback_utf16("测试中文输入🚀", &to_utf16("测试中文")).unwrap_err();
         assert_eq!(
             truncated,
-            ValueReadbackMismatch {
+            ValueReadbackError::Mismatch {
                 expected_code_points: 7,
                 actual_code_points: 4,
             }
@@ -270,14 +298,63 @@ mod tests {
             .format_error()
             .contains("expected 7 code points, got 4"));
 
-        let substituted = verify_value_readback("你好", "世界").unwrap_err();
+        let substituted = verify_value_readback_utf16("你好", &to_utf16("世界")).unwrap_err();
         assert_eq!(
             substituted,
-            ValueReadbackMismatch {
+            ValueReadbackError::Mismatch {
                 expected_code_points: 2,
                 actual_code_points: 2,
             }
         );
-        assert!(verify_value_readback("Save", "save").is_err());
+        assert!(verify_value_readback_utf16("Save", &to_utf16("save")).is_err());
+    }
+
+    #[test]
+    fn value_readback_accepts_legitimate_fffd_and_rejects_lone_surrogates() {
+        // Legitimate U+FFFD written and read back intact must succeed
+        assert_eq!(verify_value_readback_utf16("\u{FFFD}", &[0xFFFD]), Ok(()));
+        assert_eq!(
+            verify_value_readback_utf16("前\u{FFFD}后", &[0x524D, 0xFFFD, 0x540E]),
+            Ok(())
+        );
+
+        // Unpaired high surrogate must fail closed even when expected text is U+FFFD
+        let lone_high = verify_value_readback_utf16("\u{FFFD}", &[0xD83D]).unwrap_err();
+        assert_eq!(
+            lone_high,
+            ValueReadbackError::InvalidUtf16 {
+                actual_utf16_units: 1,
+            }
+        );
+        let msg = lone_high.format_error();
+        assert!(msg.starts_with("VALUE_READBACK_INVALID_UTF16:"));
+        assert!(msg.contains("1 code units"));
+        assert!(!msg.contains('\u{FFFD}'));
+
+        // Unpaired low surrogate, embedded lone surrogate, truncated or swapped surrogate pair
+        assert_eq!(
+            verify_value_readback_utf16("\u{FFFD}", &[0xDC00]),
+            Err(ValueReadbackError::InvalidUtf16 {
+                actual_utf16_units: 1,
+            })
+        );
+        assert_eq!(
+            verify_value_readback_utf16("A\u{FFFD}B", &[0x0041, 0xD83D, 0x0042]),
+            Err(ValueReadbackError::InvalidUtf16 {
+                actual_utf16_units: 3,
+            })
+        );
+        assert_eq!(
+            verify_value_readback_utf16("🚀", &[0xD83D]),
+            Err(ValueReadbackError::InvalidUtf16 {
+                actual_utf16_units: 1,
+            })
+        );
+        assert_eq!(
+            verify_value_readback_utf16("🚀", &[0xDE80, 0xD83D]),
+            Err(ValueReadbackError::InvalidUtf16 {
+                actual_utf16_units: 2,
+            })
+        );
     }
 }
