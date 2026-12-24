@@ -54,6 +54,27 @@ export function translateLocalExecuteResponse(
 
   const receipt = unwrapDaemonResult(res.json);
   if (!res.ok || !receipt || typeof receipt.status !== 'string') {
+    if (res.status === 499) {
+      const preSendAbort = envelope?.pre_send_abort === true;
+      return {
+        result: {
+          handled: true,
+          status: 499,
+          body: {
+            ok: false,
+            local_direct: true,
+            code: 'CLIENT_ABORTED',
+            error: 'CLIENT_ABORTED',
+            message: typeof envelope?.message === 'string' && envelope.message.trim()
+              ? envelope.message.trim()
+              : 'Client disconnected.',
+            ...(preSendAbort ? { pre_send_abort: true } : {}),
+          },
+        },
+        invalidateRunnerStatus: false,
+        invalidateSnapshots: false,
+      };
+    }
     if (res.status >= 400 && res.status < 500) {
       const mismatch = res.status === 409;
       return {
