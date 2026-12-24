@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 硬件遥测快照保留与离线执行器对账
+
+- 修复 `DeviceDetailSheet` 与 `ContextHostTelemetryCard` 在同设备手动刷新失败/超时或在线转离线时清空已采样 CPU/内存/磁盘与 `sampledAt` 的问题：改为经 `applySnapshot` 按 `deviceKey` 原子保存 `{ deviceKey, snapshot, receivedAtMs }`，保留 `#199` 按本机接收时间计算新鲜度与前后台/重连刷新能力；同设备失败或离线时保留最后有效读数、标记 `已过期` 并展示带手动重试按钮的行内 `role="alert"` 诊断提示条，切换 `targetDeviceKey`、解绑/关闭或旧响应晚到时零跨设备串台。
+- 修复 `RemoteDesktopOverlayHost` 的 `resolveLiveDeviceDetailTarget` 在远端 Runner 从已加载列表移除后仍停留在在线态与旧运行任务数的问题，同时在首次同步完成前避免误翻离线。
+
 ### 2026-12-23 · 分支谱系 Prompt 缓存与树派生分支待办隔离
 
 - 分支隔离与缓存复用：`@osmat/protocol` 新增纯函数 `resolveBranchTodos` 与 `deriveBranchPromptKey`，`ProductStore`（`getSession`/`getSessionPage`/`updateSession`/`branchSession`/`truncateSessionEntries`）按活动分支投影待办并仅在会话树无 `todo_write` 记录时回退兼容旧 SQLite `todos_json`；`SessionPromptCache` 升级为按 `(sessionId, branchKey)` 隔离的每会话有界 LRU 槽位并与代次记忆快照（`frozenMemorySnapshot`）协同生效，同分支尾层刷新或工具发现均保持代次记忆不漂移，压缩与工具发现不再污染兄弟分支或祖先分叉点，B→A 切回直接命中分支缓存；保留工作区技能与插件变更的预览缓存失效逻辑；Web 端 `createBranchSwitcher` 同步服务端返回的分支 `todos`、立即清空陈旧 `compiledPrompt` 并携带 `activeLeafId` 刷新，使 `ComposerContextRing` 无需打开 Prompts 侧栏即可反映目标分支 Token 用量。
