@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Dovet 历史分页、撤回同步、未读计数与阅读锚点修复
+
+- 抽离纯分页/合并/撤回过滤模型至 `apps/web/src/state/dovetRoomPageModel.ts`，保持 `useDovetPluginStore.ts` 与 `DovetStage.tsx` 远低于 800 行门禁。
+- 修复 `loadOlderMessages` 在最旧消息在途被撤回时丢弃整页历史及 `hasMore` 更新的问题，并补齐按频道粒度的 `loadingOlder` 并发防重与按钮禁用态；修复 `refreshRoomPage` 在边界消息消失或新增超过 40 条时误清空更早历史页的问题，仅裁剪确认缺失于刷新窗口内的条目。
+- 为 `refreshRoom` 增加按频道单调刷新序号守卫与按频道隔离的已撤回 ID 集合（随 `serviceRevision` 与频道移除清理），阻止乱序刷新或迟到分页响应复活已撤回消息。
+- 修复 `unreadByRoom` 对自身发送与重复 SSE 帧误增未读的问题，并在 SSE 撤回未读消息时准确递减未读数；新增按频道 `historyLoaded` 标记，避免后台 SSE `receive` 跳过首次进入频道的 `readMessageAnchor` 历史回填。
+- 在 `DovetStage` 接入 `useOsmatChatViewportStage` 的 `keepHistoryPosition`（同步将 `start` 参数改为可选），加载更早记录前锁定当前阅读锚点，消除短列表前插历史跳底问题。
+
 - 统一多模态图片 Token 估算口径：从 `@osmat/harness` 导出共享常量 `ESTIMATED_TOKENS_PER_IMAGE = 1024`，在 `estimateEntryTokens`、折叠 `savedTokens`（`prepareCheckpoint`）、`estimateTranscriptTokens`、`findFirstKeptEntryId`（兼容无 `tokenEstimate` 历史条目）与 Web `ComposerContextRing`（含历史无估算图片条目与待发送 `store.attachedImages`）中一致计入非助手消息图片估算。
 
 - 修复 Windows 混合 DPI 屏幕切换与最大化跨屏移动后主窗口尺寸与坐标失配的问题：`clamp_placement_to_monitors` 按目标与保存缩放比重算物理宽高再约束至工作区（保持 `window-state.json` v1 兼容），`PlacementTracker::update` 在最大化跨屏或缩放变更时按比例缩放并重锚定恢复坐标，`lib.rs` 在 `WindowEvent::ScaleFactorChanged` 中先于指标同步以事件缩放比与新尺寸纯内存记录窗口状态。
