@@ -646,14 +646,15 @@ export const deleteProductSkill = async (id: string) =>
   (await sendHubSkillMutation(`/v1/skills/${encodeURIComponent(id)}`, { method: 'DELETE' })) ?? (await mutateStandaloneSkills({ kind: 'delete', id }));
 
 export async function compileProductPrompt(params: {
-  sessionId?: string; modelId: string; strengthProfile?: ModelStrengthProfile; workspacePath?: string;
+  sessionId?: string; activeLeafId?: string | null; modelId: string; strengthProfile?: ModelStrengthProfile; workspacePath?: string;
   harnessMode: HarnessMode; executionPlane: ExecutionPlane; startInstruction: string;
   memory: DeclarativeMemoryState; skills: SkillDocument[]; hostCapabilities: ProductHostCapabilities;
   models: ModelDescriptor[]; invalidate?: boolean;
 }): Promise<CompiledSystemPrompt | null> {
   if (activeConn.mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl('/v1/prompt/compile'), jsonPost('POST', {
-      sessionId: params.sessionId, modelId: params.modelId, strengthProfile: params.strengthProfile,
+      sessionId: params.sessionId, ...(params.activeLeafId !== undefined ? { activeLeafId: params.activeLeafId } : {}),
+      modelId: params.modelId, strengthProfile: params.strengthProfile,
       workspacePath: params.workspacePath, tiered: true,
       harnessMode: params.harnessMode, executionPlane: params.executionPlane,
       startInstruction: params.startInstruction, invalidate: params.invalidate,

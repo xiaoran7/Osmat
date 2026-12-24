@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 分支谱系 Prompt 缓存与树派生分支待办隔离
+
+- 分支隔离与缓存复用：`@osmat/protocol` 新增纯函数 `resolveBranchTodos` 与 `deriveBranchPromptKey`，`ProductStore`（`getSession`/`getSessionPage`/`updateSession`/`branchSession`/`truncateSessionEntries`）按活动分支投影待办并仅在会话树无 `todo_write` 记录时回退兼容旧 SQLite `todos_json`；`SessionPromptCache` 升级为按 `(sessionId, branchKey)` 隔离的每会话有界 LRU 槽位并与代次记忆快照（`frozenMemorySnapshot`）协同生效，同分支尾层刷新或工具发现均保持代次记忆不漂移，压缩与工具发现不再污染兄弟分支或祖先分叉点，B→A 切回直接命中分支缓存；保留工作区技能与插件变更的预览缓存失效逻辑；Web 端 `createBranchSwitcher` 同步服务端返回的分支 `todos`、立即清空陈旧 `compiledPrompt` 并携带 `activeLeafId` 刷新，使 `ComposerContextRing` 无需打开 Prompts 侧栏即可反映目标分支 Token 用量。
+
 - Web 启动缓存与切网关/租户隔离：为 `osmat.v25.bootstrap-swr` 增加按归一化 `gatewayBaseUrl`、`window.location.origin` 与平台租户作用域派生的 `scopeKey` 校验并拒绝无作用域或失配快照；`saveGatewayBaseUrl` 切换前中止在途历史加载、清空 SWR 与内存会话状态及过期启动 Promise，在作用域与代次校验通过后再更新内存连接态与缓存（含旧请求失败恢复路径的代次守卫），阻断跨网关及 A 登出/B 登录同 `sessionId` 串台；`clearPlatformTenantCaches` 同步清理 `osmat.v25.bootstrap-swr` 与全部 6 项 `LS_PRODUCT_KEYS` 缓存并保留非租户 UI 偏好。
 
 - 修复 Windows Tauri 一键绑定 `osmat-runner` 时被 Node Hub 状态覆盖的问题：停止态自动绑定前先经 Rust `startDesktopOsmatRunner` 拉起并在失败时中止，绑定后统一通过 Tauri IPC `loadStatus()` 刷新权威状态；服务端将端口冲突与宿主托管预检抽离至 `runner-status-probe.ts`，`autoStartIfAvailable`/`start`/`autoBindToGateway` 与 `POST /v1/desktop/osmat-runner/auto-bind` 在端口被占用或宿主托管未启动时于申请绑定码前快速返回 `409 RUNNER_PORT_CONFLICT` / `RUNNER_NOT_RUNNING`（零轮询、零重复拉起、零浪费绑定码）；对齐右侧栏 `ContextHostTelemetryCard` 本机执行器就绪灯（保留卸载取消信号守卫），区分确认在线（`remoteConnected === true` 绿灯"供手机直连"）、已绑定但远端状态未知（`remoteConnected` 为 `null`/`undefined` 琥珀灯）与本地仅运行/未连网关。
