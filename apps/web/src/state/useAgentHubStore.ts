@@ -97,6 +97,7 @@ export function useAgentHubStore(params: {
     () => Boolean(agentHubBaseUrl?.trim()) || Boolean(cached?.configured),
   );
   const [loading, setLoading] = useState<boolean>(false);
+  const [hydratingRunnerIds, setHydratingRunnerIds] = useState<ReadonlySet<string>>(() => new Set());
   const [error, setError] = useState<string>('');
   const [streamState, setStreamState] = useState<'connected' | 'disconnected'>('disconnected');
   const [runners, setRunners] = useState(() => sanitizeColdCachedRunners(cached?.cachedAt, cached?.runners));
@@ -137,7 +138,7 @@ export function useAgentHubStore(params: {
   const autoPreviewedKeysRef = useRef<Set<string>>(new Set());
   const backoffAttemptRef = useRef<number>(0);
   const pendingHistoryRetryRef = useRef<{ key: string; count: number }>({ key: '', count: 0 });
-  const helloTrackerRef = useRef(createRunnerHelloTracker());
+  const helloTrackerRef = useRef(createRunnerHelloTracker(undefined, undefined, setHydratingRunnerIds));
   const idempotencyRef = useRef(createIdempotencyGuard(1200));
   const timersRef = useRef(createTimerBag());
   useEffect(() => () => timersRef.current.clearAll(), []);
@@ -773,7 +774,7 @@ export function useAgentHubStore(params: {
   );
   return useMemo<AgentHubGlobalStore>(() => ({
     queue, endpointKey, draftScope,
-    configured, loading, error, streamState, browserOnline: network.online, gatewayPhase, controlPhase,
+    configured, loading, hydratingRunnerIds, error, streamState, browserOnline: network.online, gatewayPhase, controlPhase,
     lastSyncedAt, fromCache, snapshotPartial, runners: titledRunners, onlineRunners, sessions: hydratedSessions, activeTarget, activeSession, activeRunner,
     activeItems, activeContext, activePlanSteps: activeFolded.planSteps, activeRetry: activeFolded.retry,
     activePendingApprovals, activeNativeCommands: activeFolded.nativeCommands,
@@ -791,7 +792,7 @@ export function useAgentHubStore(params: {
   }), [
     queue, endpointKey, draftScope, actions, activeContext, activeFolded, activeItems, activePendingApprovals, activeRunner, activeSession, activeTarget,
     allPendingApprovals, titledRunners, allPendingQuestions, clearRemoteTarget, configured, controlPhase, error, fromCache, snapshotPartial, gatewayPhase,
-    hasPendingOptimisticPrompt, hydratedSessions, lastSyncedAt, loading, loadingHistory, historyState, historyError, network.online, onlineRunners, switching,
+    hasPendingOptimisticPrompt, hydratedSessions, hydratingRunnerIds, lastSyncedAt, loading, loadingHistory, historyState, historyError, network.online, onlineRunners, switching,
     pendingCountForSession, pushToast, refreshActiveHistory, refreshSnapshot, selectRemoteSession, warmRemoteSession, streamState,
   ]);
 }
