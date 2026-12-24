@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Harness 结构化确定性检查点提取与行边界结转
+
+- 抽离 `packages/harness/src/checkpoint-extractor.ts` 并在 `prepareCheckpoint` 中确定性提取陈旧 `delegate_subagent`（含 `filesModified` 合并）、`mode_handoff` 升级决策及 `exec_shell`/`bash`/`termux_exec`/失败 `tool_result` 摘要，保持同步、零模型调用且同构无 `node:*`/DOM 依赖。
+- 填充 `CompactionPayload.inProgress`（来自 `status === "in_progress"` 待办）与 `keyDecisions`（来自 `mode_handoff`、手动 `/compact` focus、`context_checkpoint` 可选 `keyDecisions` 与前序结转）；将 `done` 升级为离散去重行条目并按字符/条数预算整条结转（优先保留子代理、验证、报错等固定条目，兼容旧版单字符串换行拆分），同步增强 `buildStructuredCompactionSummary` 结构化分区渲染。
+
 - Web 远端输入框附件稳健性：`AgentHubComposer` 改为通过 `WeakMap` 分配稳定客户端 ID 并同步更新 `attachmentsRef.current`，修复连点移除附件误删相邻项及移除后立即重传触发误报 10 MiB 超限的问题；共用 `composerAttachmentIntake.ts` 的 `inferImageMediaType`，使 Android SAF 与桌面拖入的空 MIME 光栅图片（`.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`）正常识别并渲染缩略图预览。
 
 ### 2026-12-23 · 启动本地存储形状守卫与引导错误恢复
