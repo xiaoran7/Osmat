@@ -41,6 +41,24 @@ export { deliverWorkspaceFileViaDovet, pullDovetFileToWorkspace, resolveJailedWo
 const MAX_PROXY_UPLOAD_BYTES = 64 * 1024 * 1024;
 const WS_CONNECT_TIMEOUT_MS = 15_000;
 const SAFE_INLINE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.bmp', '.ico', '.pdf', '.txt', '.md', '.json', '.mp4', '.webm', '.mp3', '.wav', '.ogg']);
+const activeSseCleanupsByStore = new WeakMap<DovetPluginStore, Set<() => void>>();
+
+function getStoreSseCleanups(store: DovetPluginStore): Set<() => void> {
+  let set = activeSseCleanupsByStore.get(store);
+  if (!set) {
+    set = new Set();
+    activeSseCleanupsByStore.set(store, set);
+  }
+  return set;
+}
+
+function closeStoreSseBridges(store: DovetPluginStore): void {
+  const set = activeSseCleanupsByStore.get(store);
+  if (!set || set.size === 0) return;
+  for (const close of Array.from(set)) {
+    try { close(); } catch { /* ignore */ }
+  }
+}
 
 export interface DovetPluginRouteContext {
   dovetPluginStore: DovetPluginStore;
@@ -205,6 +223,8 @@ function attachDovetLiveSseBridge(
     if (req.destroyed && !req.complete && !res.writableEnded) cleanup();
   };
 
+  const storeCleanups = getStoreSseCleanups(ctx.dovetPluginStore);
+
   const cleanup = (): void => {
     if (closed) return;
     closed = true;
@@ -222,10 +242,12 @@ function attachDovetLiveSseBridge(
     req.off('aborted', cleanup);
     req.off('close', onReqClose);
     ctx.sseCleanups?.delete(cleanup);
+    storeCleanups.delete(cleanup);
     if (!res.writableEnded) res.end();
   };
 
   ctx.sseCleanups?.add(cleanup);
+  storeCleanups.add(cleanup);
   res.on('close', onResClose);
   req.on('aborted', cleanup);
   req.on('close', onReqClose);
@@ -321,6 +343,8 @@ export async function handleDovetPluginRoute(
 
     if (method === 'PATCH' && pathname === '/v1/plugins/dovet/config') {
       const body = await readJsonBody(req);
+      const prevRaw = ctx.dovetPluginStore.getRawConfig();
+      const prevEff = ctx.dovetPluginStore.resolveEffectiveConnection();
       const updated = ctx.dovetPluginStore.updateConfig({
         ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
         ...(typeof body.serverUrl === 'string' ? { serverUrl: body.serverUrl } : {}),
@@ -332,6 +356,16 @@ export async function handleDovetPluginRoute(
         ...(typeof body.autoDiscoverLocalConfig === 'boolean' ? { autoDiscoverLocalConfig: body.autoDiscoverLocalConfig } : {}),
         ...(typeof body.enableAgentTools === 'boolean' ? { enableAgentTools: body.enableAgentTools } : {}),
       });
+      const nextRaw = ctx.dovetPluginStore.getRawConfig();
+      const nextEff = ctx.dovetPluginStore.resolveEffectiveConnection();
+      if (
+        !nextRaw.enabled ||
+        prevRaw.enabled !== nextRaw.enabled ||
+        prevEff.serverUrl !== nextEff.serverUrl ||
+        prevEff.authCode !== nextEff.authCode
+      ) {
+        closeStoreSseBridges(ctx.dovetPluginStore);
+      }
       ctx.onConfigChanged?.();
       sendJson(res, 200, { ok: true, config: updated });
       return true;

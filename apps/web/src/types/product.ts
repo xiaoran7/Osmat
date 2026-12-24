@@ -50,6 +50,8 @@ export interface ProductSettingsState {
   agentHubAuthFingerprint?: string;
   sidebarPages: MainPageId[];
   smartPcActiveMute?: boolean;
+  fcmEnabled?: boolean;
+  notificationsEnabled?: boolean;
 }
 
 export type ProductSettingsPatch = Partial<ProductSettingsState> & {
@@ -175,6 +177,7 @@ export interface OsmatProductStore {
   osmatHome?: OsmatHomeMetadata | null;
   models: ModelDescriptor[];
   magpieConnected: boolean;
+  bootstrapped?: boolean;
   refreshBootstrap: () => Promise<void>;
   agents: EmbeddedAgentDescriptor[];
   selectedAgentId: string;
@@ -237,11 +240,11 @@ export interface OsmatProductStore {
   quotes: QuotedSnippet[];
   addQuote: (label: string, text: string) => void;
   removeQuote: (id: string) => void;
-  clearQuotes: () => void;
+  clearQuotes: (scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => void;
   attachedImages?: ComposerImageAttachment[];
   addImageAttachments?: (images: ComposerImageAttachment[]) => void;
   removeImageAttachment?: (id: string) => void;
-  clearImageAttachments?: () => void;
+  clearImageAttachments?: (scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => void;
   streamingRun: ActiveStreamingRun | null;
   lastRunAborted?: boolean;
   queuedPrompt: string | null;
@@ -257,7 +260,11 @@ export interface OsmatProductStore {
       onAccepted?: () => void;
     },
   ) => Promise<boolean>;
-  steerActiveRun: (text: string, images?: WireImageAttachment[]) => Promise<void>;
+  steerActiveRun: (
+    text: string,
+    images?: WireImageAttachment[],
+    opts?: { queuedId?: string; targetSessionId?: string; onAccepted?: () => void },
+  ) => Promise<boolean>;
   enqueuePrompt: (text: string, targetSessionId?: string, images?: WireImageAttachment[]) => void;
   removeQueuedPrompt?: (itemId: string) => void;
   promoteQueuedPromptToSteer?: (itemId: string) => Promise<void>;

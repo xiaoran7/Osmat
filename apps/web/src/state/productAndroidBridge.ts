@@ -36,7 +36,16 @@ export interface ProductBootstrapPayload {
   osmatHome?: OsmatHomeMetadata | null;
 }
 
-const BOOTSTRAP_SWR_KEY = 'osmat.v25.bootstrap-swr';
+export {
+  BOOTSTRAP_SWR_KEY,
+  bumpBootstrapSwrScopeEpoch,
+  clearBootstrapSwrSnapshot,
+  getBootstrapSwrScopeEpoch,
+  readBootstrapSwrSnapshot,
+  resolveBootstrapSwrScopeKey,
+  setBootstrapSwrTenantScope,
+  writeBootstrapSwrSnapshot,
+} from './bootstrapSwrCache';
 
 export const LS_PRODUCT_KEYS = {
   settings: 'osmat.v2.settings',
@@ -652,78 +661,6 @@ export function formatAndroidTerminalExecResult(
     durationMs: Number(data.durationMs ?? 0),
     timedOut: Boolean(data.timedOut),
   };
-}
-
-export function readBootstrapSwrSnapshot(deps: {
-  normalizeSettings: (raw: Partial<ProductSettingsState>) => ProductSettingsState;
-  defaultCaps: ProductHostCapabilities;
-  defaultAgents: EmbeddedAgentDescriptor[];
-}): ProductBootstrapPayload | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.localStorage.getItem(BOOTSTRAP_SWR_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<ProductBootstrapPayload> & { cachedAt?: number };
-    if (!parsed || !Array.isArray(parsed.sessions) || !parsed.settings) return null;
-    if (typeof parsed.cachedAt === 'number' && Date.now() - parsed.cachedAt > 86_400_000) return null;
-    return {
-      serverVersion: typeof parsed.serverVersion === 'string' ? parsed.serverVersion : '',
-      connectionMode: parsed.connectionMode === 'server-hub' || parsed.connectionMode === 'android-standalone' ? parsed.connectionMode : 'browser-local',
-      connectionLabel: typeof parsed.connectionLabel === 'string' ? parsed.connectionLabel : '已从缓存恢复…',
-      sessions: parsed.sessions,
-      memory: parsed.memory ?? {
-        memoryEntries: [], userEntries: [], memoryChars: 0, memoryLimit: 2200, userChars: 0, userLimit: 1375, updatedAt: '',
-      },
-      skills: Array.isArray(parsed.skills) ? parsed.skills : [],
-      checkpoints: Array.isArray(parsed.checkpoints) ? parsed.checkpoints : [],
-      settings: deps.normalizeSettings(parsed.settings),
-      hostCapabilities: parsed.hostCapabilities ?? deps.defaultCaps,
-      models: Array.isArray(parsed.models) ? parsed.models : [],
-      magpieConnected: Boolean(parsed.magpieConnected),
-      androidStatus: null,
-      agents: Array.isArray(parsed.agents) && parsed.agents.length > 0 ? parsed.agents : deps.defaultAgents,
-      workspaces: Array.isArray(parsed.workspaces) ? parsed.workspaces : [],
-    };
-  } catch {
-    return null;
-  }
-}
-
-let lastBootstrapSwrBody = '';
-let lastBootstrapSwrAt = 0;
-const BOOTSTRAP_SWR_REFRESH_MS = 60 * 60 * 1000;
-
-export function writeBootstrapSwrSnapshot(
-  payload: ProductBootstrapPayload,
-  sanitizeSettings: (settings: ProductSettingsState) => ProductSettingsState,
-): void {
-  if (typeof window === 'undefined') return;
-  try {
-    const slimSessions = payload.sessions.slice(0, 64).map((s) => ({ ...s, entries: [] }));
-    const slimCheckpoints = payload.checkpoints.slice(0, 32).map((c) => ({
-      ...c, beforeContent: '', afterContent: '', diffPatch: '',
-    }));
-    const body = JSON.stringify({
-      serverVersion: payload.serverVersion,
-      connectionMode: payload.connectionMode,
-      connectionLabel: payload.connectionLabel,
-      sessions: slimSessions,
-      memory: payload.memory,
-      skills: payload.skills.slice(0, 40),
-      checkpoints: slimCheckpoints,
-      settings: sanitizeSettings(payload.settings),
-      hostCapabilities: payload.hostCapabilities,
-      models: payload.models.slice(0, 120),
-      magpieConnected: payload.magpieConnected,
-      agents: payload.agents,
-      workspaces: payload.workspaces.slice(0, 32),
-    });
-    const now = Date.now();
-    if (body === lastBootstrapSwrBody && now - lastBootstrapSwrAt < BOOTSTRAP_SWR_REFRESH_MS && window.localStorage.getItem(BOOTSTRAP_SWR_KEY)) return;
-    window.localStorage.setItem(BOOTSTRAP_SWR_KEY, `{"cachedAt":${now},${body.slice(1)}`);
-    lastBootstrapSwrBody = body;
-    lastBootstrapSwrAt = now;
-  } catch { /* ignore quota errors */ }
 }
 
 export function abortedTerminalExecResult(engine: TerminalEngineKind, cwd: string): TerminalExecResult {

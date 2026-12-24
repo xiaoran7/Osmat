@@ -20,6 +20,7 @@ interface HookInstance {
   cIdx: number;
   eIdx: number;
   iIdx: number;
+  idIdx: number;
   pendingEffects: Array<() => void>;
 }
 
@@ -44,6 +45,7 @@ const {
     cIdx: 0,
     eIdx: 0,
     iIdx: 0,
+    idIdx: 0,
     pendingEffects: [],
   });
   return {
@@ -56,6 +58,7 @@ const {
         inst.cIdx = 0;
         inst.eIdx = 0;
         inst.iIdx = 0;
+        inst.idIdx = 0;
         inst.pendingEffects = [];
       }
     },
@@ -86,6 +89,10 @@ vi.mock('react', async () => {
   };
   return {
     ...actual,
+    useId: () => {
+      const inst = getInst();
+      return `:rd-test-${inst.idIdx++}:`;
+    },
     useState: <T>(initial: T | (() => T)) => {
       const inst = getInst();
       const idx = inst.sIdx++;

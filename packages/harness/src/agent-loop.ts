@@ -9,20 +9,21 @@ import {
   type CheckpointRequest,
   type StagedCheckpoint,
 } from './agent-context.js';
-import type {
-  DagNodeState,
-  FileCheckpointRecord,
-  LiveAgentLoopOptions,
-  LiveAgentLoopResult,
-  ModelDescriptor,
-  SessionTreeEntry,
-  TodoChecklistItem,
-  WireConversationMessage,
-  WireImageAttachment,
-  WireProtocol,
-  WireTokenUsage,
-  WireToolCall,
-  WireUserMessage,
+import {
+  resolveBranchTodos,
+  type DagNodeState,
+  type FileCheckpointRecord,
+  type LiveAgentLoopOptions,
+  type LiveAgentLoopResult,
+  type ModelDescriptor,
+  type SessionTreeEntry,
+  type TodoChecklistItem,
+  type WireConversationMessage,
+  type WireImageAttachment,
+  type WireProtocol,
+  type WireTokenUsage,
+  type WireToolCall,
+  type WireUserMessage,
 } from '@osmat/protocol';
 import {
   isContextOverflowError,
@@ -59,6 +60,7 @@ import { dispatchWorkspaceOrCodemodeTool } from './agent-tools.js';
 import { DeclarativeMemoryStore, SkillsRegistry } from './memory-and-skills.js';
 import { cloneDagNodes, finalizeDagNodes } from './omo-dag.js';
 import { buildPiSystemDelta, estimateEntryTokens } from './pi-sovereign.js';
+import { createBranchPromptSlotTracker } from './prompt-branch-slot.js';
 import { getOrCompileSessionPrompt, SessionPromptCache } from './system-prompt-engine.js';
 
 export { estimateTranscriptTokens, runCompressionCommitFence, type CompressionCommitOutcome } from './agent-loop-helpers.js';
@@ -88,7 +90,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   const memoryStore = options.memoryStore ?? new DeclarativeMemoryStore(options.initialMemory);
   const skillsRegistry = options.skillsRegistry ?? new SkillsRegistry(options.initialSkills);
 
-  let todos: TodoChecklistItem[] = [...(options.initialTodos ?? [])];
+  let todos: TodoChecklistItem[] = resolveBranchTodos(options.priorEntries ?? [], options.activeLeafId, options.initialTodos);
   const checkpoints: FileCheckpointRecord[] = [];
   let checkpointSeq = 0;
 
@@ -140,13 +142,14 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     promptCache.invalidate(sessionId);
     baseOnSkillMutated?.(nextSkills);
   };
+  const branchSlot = createBranchPromptSlotTracker({ promptCache, sessionId, entries, startLeafId: lastEntryId });
   const resolveSystemPrompt = () => getOrCompileSessionPrompt(promptCache, sessionId, {
     model: activeModel, decision, diy, strengthProfile: options.strengthProfile,
     capabilities: options.hostCapabilities ?? { platform: 'browser', workspaceRoot: workspace.rootDir },
     agentsMdContent: options.agentsMdContent, skills: frozenSkills, memory: frozenMemory,
     startInstruction: options.startInstruction, activeToolNames: currentToolNames(),
     conversationDate: options.conversationDate,
-  });
+  }, branchSlot.currentKey());
 
   onLoopEvent?.({
     type: 'run_start',
@@ -321,7 +324,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         frozenMemory = memoryStore.getState();
         frozenSkills = skillsRegistry.list();
         skillsDirty = false;
-        promptCache.invalidate(sessionId);
+        branchSlot.detachForCompaction(entries, lastEntryId);
         const refreshed = resolveSystemPrompt();
         activePrompt = refreshed.prompt;
         onLoopEvent?.({ type: 'prompt_compiled', sessionId, prompt: activePrompt, fromCache: refreshed.fromCache });
@@ -329,12 +332,9 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     });
   const compact = (request: CheckpointRequest) => commitCompaction(stageCompaction(request));
 
-  const buildResult = (
-    ok: boolean,
-    usedLiveWire: boolean,
-    errorMessage?: string,
-    pausedForApproval?: LiveAgentLoopResult['pausedForApproval'],
-  ): LiveAgentLoopResult => ({
+  const buildResult = (ok: boolean, usedLiveWire: boolean, errorMessage?: string, pausedForApproval?: LiveAgentLoopResult['pausedForApproval']): LiveAgentLoopResult => {
+    branchSlot.finalize(entries, lastEntryId);
+    return {
     ok,
     usedLiveWire,
     protocolUsed,
@@ -353,7 +353,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     memoryState: memoryStore.getState(),
     ...(pausedForApproval ? { pausedForApproval } : {}),
     ...(errorMessage ? { errorMessage } : {}),
-  });
+  };
+  };
 
   const emitRunDone = (turns: number): void => {
     onLoopEvent?.({
@@ -418,9 +419,9 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
 
     onLoopEvent?.({ type: 'turn_start', sessionId, turn });
     const toolsChanged = wireTools.length !== activeTools.length;
-    const cacheInvalidated = !promptCache.has(sessionId);
+    const cacheInvalidated = !branchSlot.hasCurrent();
     if (toolsChanged || skillsDirty || cacheInvalidated) {
-      if (toolsChanged) wireTools = activeTools.slice();
+      if (toolsChanged) { wireTools = activeTools.slice(); branchSlot.detachForToolChange(entries, lastEntryId); }
       frozenSkills = skillsRegistry.list();
       skillsDirty = false;
       const refreshed = resolveSystemPrompt();

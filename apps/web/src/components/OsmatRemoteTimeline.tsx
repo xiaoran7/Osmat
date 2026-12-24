@@ -7,7 +7,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { MagpieSessionRouteResponse } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
-import { buildSiblingBranchIndex, getSessionActiveBranchEntries } from '../state/productSessionTree';
+import { buildSiblingBranchIndex, getSessionActiveBranchEntries, type BranchSiblingInfo } from '../state/productSessionTree';
+import { isMissingModelErrorText } from '../state/productRunStreamProcessor';
 import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
@@ -31,10 +32,13 @@ import {
   MessageActionRow,
   ThinkingBlock,
   ToolGroupCard,
+  type MergedToolItem,
   type TimelineBlock,
 } from './TimelineToolGroupCard';
 
 const INITIAL_WINDOW_BLOCKS = 48;
+const EMPTY_TOOL_ITEMS: MergedToolItem[] = [];
+const EMPTY_THINKING_SEGMENTS: string[] = [];
 
 export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   store,
@@ -42,12 +46,14 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   dovetPlugin: _dovetPlugin,
   isMobile,
   chatPrefs,
+  onOpenModelSettings,
 }: {
   store: OsmatProductStore;
   magpiePlugin?: MagpiePluginStore;
   dovetPlugin?: DovetPluginStore;
   isMobile: boolean;
   chatPrefs?: OsmatChatUiPrefs;
+  onOpenModelSettings?: () => void;
 }) {
   const { locale, t } = useI18n();
   const timelineRef = useRef<HTMLDivElement | null>(null);
@@ -66,7 +72,12 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   const session = store.activeSession;
   const sessionId = session?.sessionId ?? '';
   const allEntries = session?.entries ?? [];
-  const siblingBranches = useMemo(() => buildSiblingBranchIndex(allEntries), [allEntries]);
+  const prevSiblingBranchesRef = useRef<Map<string, BranchSiblingInfo>>(new Map());
+  const siblingBranches = useMemo(() => {
+    const next = buildSiblingBranchIndex(allEntries, prevSiblingBranchesRef.current);
+    prevSiblingBranchesRef.current = next;
+    return next;
+  }, [allEntries]);
   const entries = useMemo(
     () => getSessionActiveBranchEntries(allEntries, session?.activeLeafId),
     [allEntries, session?.activeLeafId],
@@ -90,18 +101,24 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   }, [magpieEnabled, fetchMagpieRoute, sessionId, isStreamingSession, entries.length]);
 
   // Use boolean `isStreamingSession` instead of `liveRun` object so historical timeline never rebuilds per SSE token!
-  const blocks = useMemo(
-    () => buildTimelineBlocks(entries, isStreamingSession, mergeAdjacentTools),
-    [entries, isStreamingSession, mergeAdjacentTools],
-  );
+  const prevBlocksRef = useRef<TimelineBlock[]>([]);
+  const blocks = useMemo(() => {
+    const next = buildTimelineBlocks(entries, isStreamingSession, mergeAdjacentTools, prevBlocksRef.current);
+    prevBlocksRef.current = next;
+    return next;
+  }, [entries, isStreamingSession, mergeAdjacentTools]);
   const modelById = useMemo(() => new Map(store.models.map((m) => [m.id, m])), [store.models]);
   const findQuery = store.findInChatOpen ? store.findInChatQuery.trim() : '';
   const visibleBlocks = useMemo(() => {
     const filteredByPref: TimelineBlock[] = blocks.flatMap((b): TimelineBlock[] => {
       if (b.kind !== 'tool_group') return [b];
-      const nextItems = showToolActivity ? b.items : [];
-      const nextThinking = showReasoning ? (b.thinkingSegments ?? []) : [];
-      if (nextItems.length === 0 && nextThinking.length === 0) return [];
+      const nextItems = showToolActivity || b.items.length === 0 ? b.items : EMPTY_TOOL_ITEMS;
+      const nextThinking = showReasoning || !b.thinkingSegments || b.thinkingSegments.length === 0
+        ? b.thinkingSegments
+        : EMPTY_THINKING_SEGMENTS;
+      const hasThinking = Boolean(nextThinking && nextThinking.length > 0);
+      if (nextItems.length === 0 && !hasThinking) return [];
+      if (nextItems === b.items && nextThinking === b.thinkingSegments) return [b];
       return [{ ...b, items: nextItems, thinkingSegments: nextThinking }];
     });
     if (!findQuery) return filteredByPref;
@@ -109,7 +126,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     return filteredByPref.filter((b) =>
       b.kind === 'tool_group'
         ? b.items.some((i) => `${i.toolName} ${i.argSummary} ${i.outputText}`.toLowerCase().includes(q)) ||
-          (b.thinkingSegments ?? []).some((seg) => seg.toLowerCase().includes(q))
+          (b.thinkingSegments ?? EMPTY_THINKING_SEGMENTS).some((seg) => seg.toLowerCase().includes(q))
         : `${b.entry.content ?? ''} ${showReasoning ? (b.entry.thinking ?? '') : ''} ${b.entry.title ?? ''}`.toLowerCase().includes(q),
     );
   }, [blocks, findQuery, showReasoning, showToolActivity]);
@@ -196,6 +213,40 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     const timer = globalThis.setTimeout(() => setAnnouncedFindStatus(findStatusAnnouncement), 250);
     return () => globalThis.clearTimeout(timer);
   }, [findStatusAnnouncement]);
+
+  const switchSessionBranchLeaf = store.switchSessionBranchLeaf;
+  const editUserEntryAndRerun = store.editUserEntryAndRerun;
+  const regenerateFromEntry = store.regenerateFromEntry;
+  const retryLastTurn = store.retryLastTurn;
+
+  const handleSwitchBranch = useCallback(
+    (leafId: string) => {
+      if (sessionId) void switchSessionBranchLeaf?.(sessionId, leafId);
+    },
+    [sessionId, switchSessionBranchLeaf],
+  );
+  const stableSwitchBranch = switchSessionBranchLeaf ? handleSwitchBranch : undefined;
+
+  const handleUserRetryEntry = useCallback(
+    (entryId: string, content: string) => {
+      void editUserEntryAndRerun?.(entryId, content);
+    },
+    [editUserEntryAndRerun],
+  );
+  const stableUserRetryEntry = editUserEntryAndRerun ? handleUserRetryEntry : undefined;
+
+  const handleAssistantRegenerateEntry = useCallback(
+    (entryId: string) => {
+      void regenerateFromEntry?.(entryId);
+    },
+    [regenerateFromEntry],
+  );
+  const stableAssistantRegenerateEntry = regenerateFromEntry ? handleAssistantRegenerateEntry : undefined;
+
+  const handleRetryLastTurn = useCallback(() => {
+    void retryLastTurn?.();
+  }, [retryLastTurn]);
+  const stableRetryLastTurn = retryLastTurn ? handleRetryLastTurn : undefined;
 
   if (!session) return null;
 
@@ -295,8 +346,8 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
               timestampLabel={formatEntryTime(entry.timestamp)}
               retryDisabled={isStreamingSession}
               branchSiblingInfo={siblingBranches.get(entry.id) ?? null}
-              onSwitchBranch={store.switchSessionBranchLeaf ? (leafId) => void store.switchSessionBranchLeaf?.(session.sessionId, leafId) : undefined}
-              onRetry={store.editUserEntryAndRerun && text.trim() ? () => void store.editUserEntryAndRerun?.(entry.id, text) : undefined}
+              onSwitchBranch={stableSwitchBranch}
+              onRetryEntry={text.trim() ? stableUserRetryEntry : undefined}
             />
           ) : null}
         </div>
@@ -341,6 +392,13 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
             <ThinkingBlock title={locale === 'en' ? 'Reasoning' : '思考过程'} text={entry.thinking} />
           ) : null}
           {bodyText.trim() ? <MarkdownView content={bodyText} findQuery={entryHighlightQuery} keyPrefix={entry.id} /> : null}
+          {onOpenModelSettings && isMissingModelErrorText(bodyText) ? (
+            <div style={{ display: 'flex', justifyContent: 'flex-start', marginTop: 8 }}>
+              <button type="button" className="btn btn-compact btn-primary" onClick={onOpenModelSettings}>
+                {t.openModelSettingsAction}
+              </button>
+            </div>
+          ) : null}
           {entry.dagSnapshot && entry.dagSnapshot.length > 0 ? (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
               {entry.dagSnapshot.map((node) => <span key={node.id} className="pill">{labelDagCategory(node.category)} · {node.title} · {labelDagStatus(node.status)}</span>)}
@@ -361,14 +419,9 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
                 modelLabel={modelName}
                 retryDisabled={isStreamingSession}
                 branchSiblingInfo={siblingBranches.get(entry.id) ?? null}
-                onSwitchBranch={store.switchSessionBranchLeaf ? (leafId) => void store.switchSessionBranchLeaf?.(session.sessionId, leafId) : undefined}
-                onRetry={
-                  store.regenerateFromEntry
-                    ? () => void store.regenerateFromEntry?.(entry.id)
-                    : isLatestAssistant && store.retryLastTurn
-                      ? () => void store.retryLastTurn?.()
-                      : undefined
-                }
+                onSwitchBranch={stableSwitchBranch}
+                onRetryEntry={stableAssistantRegenerateEntry}
+                onRetry={!stableAssistantRegenerateEntry && isLatestAssistant ? stableRetryLastTurn : undefined}
               />
             ) : siblingBranches.has(entry.id) ? (
               <MessageActionRow
@@ -380,7 +433,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
                 modelLabel={modelName}
                 retryDisabled={isStreamingSession}
                 branchSiblingInfo={siblingBranches.get(entry.id) ?? null}
-                onSwitchBranch={store.switchSessionBranchLeaf ? (leafId) => void store.switchSessionBranchLeaf?.(session.sessionId, leafId) : undefined}
+                onSwitchBranch={stableSwitchBranch}
               />
             ) : null}
             {durationMs !== undefined && showActions ? <TurnDuration durationMs={durationMs} isEn={locale === 'en'} /> : null}
