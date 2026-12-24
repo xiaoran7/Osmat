@@ -12,12 +12,14 @@ import {
   flushPreReleaseSync,
   readHistoryStart,
   readMessageAnchor,
+  readPersistedStageState,
   readScrollPosition,
   readSessionDraft,
   registerPreReleaseFlushHandler,
   resetScrollMapCacheForTest,
   runPreReleaseFlush,
   saveScrollPosition,
+  writePersistedStageState,
   writeSessionDraft,
 } from '../src/utils/experienceContinuity';
 import {
@@ -243,5 +245,49 @@ describe('pre-release flush handshake and scroll/draft continuity', () => {
       expect(readHistoryStart('local:cycle-session')).toBe(cycle);
       expect(readMessageAnchor('local:cycle-session')).toEqual(anchor);
     }
+  });
+
+  it('reads legacy stage-state payloads without lastLocalSessionId or with non-string values as null', () => {
+    const { localStorage } = installMockBrowserEnv();
+    localStorage.setItem(
+      'osmat.v25.stage-state',
+      JSON.stringify({ stage: 'dovet', lastRemoteTarget: { runnerId: 'r-1', hubSessionId: 'h-1' } }),
+    );
+    expect(readPersistedStageState()).toEqual({
+      stage: 'dovet',
+      lastRemoteTarget: { runnerId: 'r-1', hubSessionId: 'h-1' },
+      lastLocalSessionId: null,
+    });
+
+    for (const invalid of [42, true, { id: 's1' }, '   ']) {
+      localStorage.setItem(
+        'osmat.v25.stage-state',
+        JSON.stringify({ stage: 'local', lastRemoteTarget: null, lastLocalSessionId: invalid }),
+      );
+      expect(readPersistedStageState().lastLocalSessionId).toBeNull();
+    }
+  });
+
+  it('round-trips and clears lastLocalSessionId in osmat.v25.stage-state across WebView2 destroy cycles', () => {
+    const { sessionStorage } = installMockBrowserEnv();
+    writePersistedStageState({
+      stage: 'local',
+      lastRemoteTarget: null,
+      lastLocalSessionId: 'sess-local-42',
+    });
+
+    sessionStorage.clear();
+    expect(readPersistedStageState()).toEqual({
+      stage: 'local',
+      lastRemoteTarget: null,
+      lastLocalSessionId: 'sess-local-42',
+    });
+
+    writePersistedStageState({
+      stage: 'local',
+      lastRemoteTarget: null,
+      lastLocalSessionId: null,
+    });
+    expect(readPersistedStageState().lastLocalSessionId).toBeNull();
   });
 });

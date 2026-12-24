@@ -187,7 +187,7 @@ export interface OsmatProductStore {
   selectWorkspacePath: (path: string, signal?: AbortSignal) => Promise<{ ok: boolean; error?: string }>;
   refreshWorkspaceGit?: (path?: string) => Promise<WorkspaceDirectoryEntry | null>;
   browseWorkspaceDir: (path?: string) => Promise<WorkspaceBrowseResult>;
-  listWorkspaceTree: (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void; signal?: AbortSignal }) => Promise<WorkspaceTreeFileItem[]>;
+  listWorkspaceTree: (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void; signal?: AbortSignal; throwOnError?: boolean }) => Promise<WorkspaceTreeFileItem[]>;
   readWorkspaceFile: (relPath: string, signal?: AbortSignal) => Promise<{ ok: boolean; path: string; content: string; truncated: boolean }>;
   refreshAgentHub: (force?: boolean) => Promise<void>;
 
@@ -196,6 +196,7 @@ export interface OsmatProductStore {
   sessionsUnavailable?: boolean;
   sessionHistory?: 'loading' | 'failed';
   activeSessionId: string;
+  persistedLocalSessionId?: string | null;
   activeSession: PersistentChatSession | null;
   sessionFilter: SessionFilterKind;
   setSessionFilter: (filter: SessionFilterKind) => void;

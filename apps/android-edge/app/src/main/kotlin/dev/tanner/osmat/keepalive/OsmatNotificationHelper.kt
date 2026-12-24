@@ -202,7 +202,20 @@ internal object OsmatNotificationHelper {
             .apply()
     }
 
-    val taskInForeground: Boolean get() = isForegroundVisible || OsmatWorkOverlayManager.showingSession
+    internal fun isTaskInForeground(
+        foregroundVisible: Boolean,
+        showingOverlaySession: Boolean,
+        screenInteractive: Boolean,
+    ): Boolean = screenInteractive && (foregroundVisible || showingOverlaySession)
+
+    internal var screenInteractiveProvider: () -> Boolean = OsmatWorkOverlayManager::isScreenInteractiveNow
+
+    val taskInForeground: Boolean
+        get() = isTaskInForeground(
+            foregroundVisible = isForegroundVisible,
+            showingOverlaySession = OsmatWorkOverlayManager.showingSession,
+            screenInteractive = screenInteractiveProvider(),
+        )
 
     fun isSessionInForeground(sessionKey: String?): Boolean {
         if (!taskInForeground) return false

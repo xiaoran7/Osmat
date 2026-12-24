@@ -1,0 +1,95 @@
+/** Pure modal guard and shortcut resolver for global App.tsx keydown shortcuts. Author: Tanner */
+
+export interface ModalShortcutDocLike {
+  querySelector(selector: string): Element | null;
+}
+
+export interface ModalShortcutGuardState {
+  settingsOpen: boolean;
+  commandPaletteOpen: boolean;
+  checkpointsModalOpen: boolean;
+}
+
+export interface GlobalShortcutKeyEventLike {
+  key: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+}
+
+export interface GlobalShortcutContext extends ModalShortcutGuardState {
+  dovetEnabled: boolean;
+  hasLocalChat: boolean;
+}
+
+export type GlobalShortcutAction =
+  | 'toggle-command-palette'
+  | 'focus-sidebar-search'
+  | 'open-dovet'
+  | 'toggle-left-sidebar'
+  | 'toggle-right-sidebar'
+  | 'toggle-find-in-chat'
+  | null;
+
+export const OTHER_OPEN_DIALOG_SELECTOR = 'dialog[open]:not(.cmdk-dialog)';
+export const ANY_OPEN_DIALOG_SELECTOR = 'dialog[open]';
+
+function getDefaultDocument(): ModalShortcutDocLike | null {
+  return typeof document !== 'undefined' ? document : null;
+}
+
+export function evaluateModalShortcutGate(
+  state: ModalShortcutGuardState,
+  doc: ModalShortcutDocLike | null = getDefaultDocument(),
+): { canToggleCommandPalette: boolean; canRunGlobalShortcuts: boolean } {
+  const hasOtherModal =
+    state.settingsOpen ||
+    state.checkpointsModalOpen ||
+    Boolean(doc?.querySelector(OTHER_OPEN_DIALOG_SELECTOR));
+  const hasAnyModal =
+    hasOtherModal ||
+    state.commandPaletteOpen ||
+    Boolean(doc?.querySelector(ANY_OPEN_DIALOG_SELECTOR));
+
+  return {
+    canToggleCommandPalette: !hasOtherModal,
+    canRunGlobalShortcuts: !hasAnyModal,
+  };
+}
+
+export function resolveGlobalShortcutAction(
+  event: GlobalShortcutKeyEventLike,
+  context: GlobalShortcutContext,
+  doc: ModalShortcutDocLike | null = getDefaultDocument(),
+): GlobalShortcutAction {
+  const mod = event.ctrlKey || event.metaKey;
+  const key = event.key.toLowerCase();
+  const gate = evaluateModalShortcutGate(context, doc);
+
+  if (mod && !event.shiftKey && !event.altKey && key === 'k') {
+    return gate.canToggleCommandPalette ? 'toggle-command-palette' : null;
+  }
+
+  if (!gate.canRunGlobalShortcuts) {
+    return null;
+  }
+
+  if (event.altKey && !mod && (key === '1' || key === '2')) {
+    return 'focus-sidebar-search';
+  }
+  if (event.altKey && !mod && key === '3' && context.dovetEnabled) {
+    return 'open-dovet';
+  }
+  if (mod && !event.shiftKey && !event.altKey && key === 'b') {
+    return 'toggle-left-sidebar';
+  }
+  if (mod && !event.shiftKey && !event.altKey && key === 'i') {
+    return 'toggle-right-sidebar';
+  }
+  if (mod && !event.altKey && key === 'f' && context.hasLocalChat) {
+    return 'toggle-find-in-chat';
+  }
+
+  return null;
+}

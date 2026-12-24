@@ -88,11 +88,7 @@ class MagpieCloudGatewayClient(
         val primary = configStore.getGatewayConfig()
         val primaryBase = primary.apiBaseUrl.trim()
         val effectiveReusePrimary = reusePrimaryEndpointOverride ?: pluginCfg.reusePrimaryEndpoint
-        val baseUrl = when {
-            reusePrimaryEndpointOverride == true -> primaryBase
-            !effectiveReusePrimary -> pluginCfg.baseUrl.trim()
-            else -> pluginCfg.baseUrl.trim().ifEmpty { primaryBase }
-        }
+        val baseUrl = if (effectiveReusePrimary) primaryBase else pluginCfg.baseUrl.trim()
         val currentOrigin = HttpOriginGuard.extractNormalizedOrigin(baseUrl)
         val storedCredsMatchOrigin = currentOrigin.isNotEmpty() &&
             pluginCfg.credentialOrigin.isNotEmpty() &&

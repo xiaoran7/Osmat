@@ -8,6 +8,8 @@ import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.privilege.NowPlayingController
 import dev.tanner.osmat.privilege.ShizukuStepExecutor
+import dev.tanner.osmat.security.PcSessionContextSupport
+import dev.tanner.osmat.security.PcSessionContextSupport.AgentHubAccountScope
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -150,7 +152,12 @@ class OnDeviceAgentRunner(
         }
 
         val existingSession = configStore.getSession(params.sessionId)
-        val rehydrated = OnDeviceAgentHelpers.rehydrateConversation(existingSession?.messages.orEmpty())
+        fun activeAgentHubAccount(): AgentHubAccountScope? =
+            if (crossDeviceBridge == null) null else AgentHubAccountScope.fromConfig(configStore.getAgentHubConfig())
+        val rehydrated = OnDeviceAgentHelpers.rehydrateConversation(
+            existingSession?.messages.orEmpty(),
+            activeAgentHubAccount = activeAgentHubAccount(),
+        )
         val conversation = rehydrated.messages
         val usedToolCallIds = rehydrated.usedToolCallIds
         var currentTodos: JsonArray = existingSession?.todos?.takeIf { it.isNotEmpty() }
@@ -169,6 +176,7 @@ class OnDeviceAgentRunner(
                 configStore.appendStructuredMessages(
                     sessionId = params.sessionId, modelId = resolvedModel, newMessages = batch,
                     todos = OnDeviceAgentHelpers.toStoredTodos(currentTodos), titleHint = effectivePrompt,
+                    activeAccount = activeAgentHubAccount(),
                 )
             }
             if (result.isSuccess) {
@@ -185,10 +193,14 @@ class OnDeviceAgentRunner(
         var systemPrompt = buildPrompt()
         var checkpointNumber = 0
         fun checkpoint(trigger: String, note: String, keep: Int, foldOnly: Boolean = false): OnDeviceAgentHelpers.CompactionOutcome {
-            val snapshot = sessionContext(configStore.getSession(params.sessionId)?.messages.orEmpty() + pendingPersist)
+            val accountScope = activeAgentHubAccount()
+            val snapshot = sessionContext(
+                configStore.getSession(params.sessionId)?.messages.orEmpty() + pendingPersist,
+                activeAccount = accountScope,
+            )
             val result = OnDeviceAgentHelpers.compactConversation(systemPrompt, conversation, keep, !foldOnly,
                 focus = note, onlyIfSmaller = trigger == "threshold" || trigger == "overflow-recovery",
-                protocol = resolvedProtocol, context = snapshot)
+                protocol = resolvedProtocol, context = snapshot, activeAgentHubAccount = accountScope)
             if (result.compacted) {
                 pendingPersist.add(SecureConfigStore.StoredSessionMessage(
                     role = "compaction", content = result.summary, entryId = "${params.runId}_cp${++checkpointNumber}",
@@ -228,7 +240,9 @@ class OnDeviceAgentRunner(
             OnDeviceAgentHelpers.buildToolSpecs(enabledMcpServers, dovetEnabled) + (crossDeviceBridge?.buildPcControlToolSpecs() ?: emptyList()),
             minimal = resolvedMode == "pi-sovereign", keepRecentTurns = params.keepRecentTurns,
         )
-        contextTools.restoreTools(sessionContext(existingSession?.messages.orEmpty()).tools)
+        contextTools.restoreTools(
+            sessionContext(existingSession?.messages.orEmpty(), activeAccount = activeAgentHubAccount()).tools,
+        )
         fun estimateTokens() = OnDeviceAgentHelpers.estimateConversationTokens(systemPrompt, conversation, resolvedProtocol) +
             contextTools.active.sumOf { it.description.length + it.inputSchema.toString().length } / 4
         var lastCheckSize = 0
@@ -419,6 +433,7 @@ class OnDeviceAgentRunner(
                     lastCallSig = callSig
                     val repeatBlockThreshold = resolveRepeatCallBlockThreshold(call.name, call.arguments)
 
+                    val pcAccountBefore = if (call.name == "pc_control") activeAgentHubAccount() else null
                     val (toolStatus, toolOk, toolOutputJson) = when {
                         resolvedMode != "pi-sovereign" && nextRepeats >= repeatBlockThreshold -> Triple("blocked", false, buildJsonObject {
                             put("ok", false); put("code", "REPEAT_CALL_CIRCUIT_BREAKER")
@@ -466,7 +481,10 @@ class OnDeviceAgentRunner(
                         images = if (screenshotAttachment != null) listOf(screenshotAttachment) else emptyList(),
                     ))
                     val persistedContent = if (call.name == "pc_control") {
-                        compactPcControlForPersistence(sseOutput, 16_000)
+                        compactPcControlForPersistence(
+                            PcSessionContextSupport.tagPcControlOutputForAccount(sseOutput, pcAccountBefore),
+                            16_000,
+                        )
                     } else {
                         sseOutput.take(16_000)
                     }

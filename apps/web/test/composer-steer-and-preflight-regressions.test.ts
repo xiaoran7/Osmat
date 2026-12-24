@@ -609,8 +609,8 @@ describe('AgentHubComposer submit-time 10 MiB envelope budget preflight', () => 
   });
 });
 
-describe('submitRemoteWorkspaceLaunch session-scoped onOpen cleanup', () => {
-  it('clears Welcome draft/quotes/images without wiping another active local session when switched mid-launch', async () => {
+describe('submitRemoteWorkspaceLaunch session-scoped onPromptDispatched cleanup', () => {
+  it('preserves inputs on onOpen before dispatch, then clears only Welcome submitted IDs on onPromptDispatched without wiping switched session', async () => {
     let quotesByScope: Record<string, QuotedSnippet[]> = {
       [resolveAttachmentScopeKey('')]: [makeQuote('q_welcome', 'welcome quote')],
       [resolveAttachmentScopeKey('sess_other')]: [makeQuote('q_other', 'other session quote')],
@@ -634,10 +634,15 @@ describe('submitRemoteWorkspaceLaunch session-scoped onOpen cleanup', () => {
     const draftScopeKeyRef = { current: 'local:welcome' };
 
     let capturedOnOpen: ((runnerId: string, hubId: string) => void) | undefined;
-    const launchWorkspaceSession = vi.fn(async (_runner, _ws, _label, opts: { onOpen?: (r: string, h: string) => void }) => {
-      capturedOnOpen = opts.onOpen;
-      return 'hub_new_1';
-    });
+    let capturedOnPromptDispatched: (() => void) | undefined;
+    const onOpenRemoteSession = vi.fn();
+    const launchWorkspaceSession = vi.fn(
+      async (_runner, _ws, _label, opts: { onOpen?: (r: string, h: string) => void; onPromptDispatched?: () => void }) => {
+        capturedOnOpen = opts.onOpen;
+        capturedOnPromptDispatched = opts.onPromptDispatched;
+        return 'hub_new_1';
+      },
+    );
 
     submitRemoteWorkspaceLaunch({
       activeRemoteLaunch: { runnerId: 'runner_1', runnerName: 'PC', workspacePath: '/work/repo', label: 'repo', agentType: 'codex' },
@@ -669,38 +674,46 @@ describe('submitRemoteWorkspaceLaunch session-scoped onOpen cleanup', () => {
       launchingRemoteRef: { current: false },
       setLaunchingRemote: vi.fn(),
       setOpenMenu: vi.fn(),
-      onOpenRemoteSession: vi.fn(),
+      onOpenRemoteSession,
     });
 
     for (let i = 0; i < 4; i += 1) await Promise.resolve();
     expect(capturedOnOpen).toBeTypeOf('function');
+    expect(capturedOnPromptDispatched).toBeTypeOf('function');
 
     // User switches to another local session while remote launch is still connecting
     activeSessionId = 'sess_other';
     draftScopeKeyRef.current = 'local:sess_other';
     composerTextRef.current = 'other session draft';
 
-    // Remote workspace launch completes and invokes onOpen
+    // Session opens before prompt is accepted/dispatched: inputs must remain intact
     capturedOnOpen!('runner_1', 'hub_new_1');
+    expect(onOpenRemoteSession).toHaveBeenCalledWith('runner_1', 'hub_new_1');
+    expect(readSessionDraft('local:welcome')).toBe('launch welcome prompt');
+    expect(clearQuotes).not.toHaveBeenCalled();
+    expect(clearImageAttachments).not.toHaveBeenCalled();
+    expect(quotesByScope[resolveAttachmentScopeKey('')]).toHaveLength(1);
+    expect(imagesByScope[resolveAttachmentScopeKey('')]).toHaveLength(1);
 
-    // Welcome scope is cleared
+    // Prompt is accepted/dispatched: Welcome submitted IDs clear while switched session stays intact
+    capturedOnPromptDispatched!();
     expect(readSessionDraft('local:welcome')).toBe('');
+    expect(clearQuotes).toHaveBeenCalledWith('', ['q_welcome']);
+    expect(clearImageAttachments).toHaveBeenCalledWith('', ['img_w']);
     expect(quotesByScope[resolveAttachmentScopeKey('')]).toBeUndefined();
     expect(imagesByScope[resolveAttachmentScopeKey('')]).toBeUndefined();
-
-    // Active local session ("sess_other") draft, quotes, and images stay 100% intact
     expect(setComposerText).not.toHaveBeenCalled();
     expect(composerTextRef.current).toBe('other session draft');
     expect(readSessionDraft('local:sess_other')).toBe('other session draft');
-    expect(quotesByScope[resolveAttachmentScopeKey('sess_other')]).toHaveLength(1);
-    expect(quotesByScope[resolveAttachmentScopeKey('sess_other')]?.[0]?.text).toBe('other session quote');
-    expect(imagesByScope[resolveAttachmentScopeKey('sess_other')]).toHaveLength(1);
+    expect(quotesByScope[resolveAttachmentScopeKey('sess_other')]).toEqual([makeQuote('q_other', 'other session quote')]);
+    expect(imagesByScope[resolveAttachmentScopeKey('sess_other')]).toEqual([makeImage('img_o', 'other.png')]);
   });
 
-  it('preserves quotes and images added to the same scope while awaiting remote launch onOpen', async () => {
+  it('preserves inputs on onOpen and keeps newly added same-scope quotes/images when onPromptDispatched clears submitted IDs', async () => {
     const welcomeScope = resolveAttachmentScopeKey('');
     let quotesByScope: Record<string, QuotedSnippet[]> = { [welcomeScope]: [makeQuote('q_w1', 'submitted quote')] };
     let imagesByScope: Record<string, ComposerImageAttachment[]> = { [welcomeScope]: [makeImage('img_w1', 'submitted.png')] };
+    const setComposerText = vi.fn();
     const clearQuotes = vi.fn((scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => {
       quotesByScope = clearScopedItemsInRecord(quotesByScope, resolveAttachmentScopeKey(scopeSessionId ?? ''), onlyIds);
     });
@@ -708,9 +721,11 @@ describe('submitRemoteWorkspaceLaunch session-scoped onOpen cleanup', () => {
       imagesByScope = clearScopedItemsInRecord(imagesByScope, resolveAttachmentScopeKey(scopeSessionId ?? ''), onlyIds);
     });
 
+    writeSessionDraft('local:welcome', 'launch prompt');
     const composerTextRef = { current: 'launch prompt' };
     const draftScopeKeyRef = { current: 'local:welcome' };
     let capturedOnOpen: ((runnerId: string, hubId: string) => void) | undefined;
+    let capturedOnPromptDispatched: (() => void) | undefined;
 
     submitRemoteWorkspaceLaunch({
       activeRemoteLaunch: { runnerId: 'runner_1', runnerName: 'PC', workspacePath: '/work/repo', label: 'repo', agentType: 'codex' },
@@ -718,10 +733,13 @@ describe('submitRemoteWorkspaceLaunch session-scoped onOpen cleanup', () => {
       agentHub: {
         configured: true,
         runners: [makeRunner()],
-        launchWorkspaceSession: vi.fn(async (_r, _w, _l, opts: { onOpen?: (r: string, h: string) => void }) => {
-          capturedOnOpen = opts.onOpen;
-          return 'hub_new_2';
-        }),
+        launchWorkspaceSession: vi.fn(
+          async (_r, _w, _l, opts: { onOpen?: (r: string, h: string) => void; onPromptDispatched?: () => void }) => {
+            capturedOnOpen = opts.onOpen;
+            capturedOnPromptDispatched = opts.onPromptDispatched;
+            return 'hub_new_2';
+          },
+        ),
         selectRemoteSession: vi.fn(),
       } as unknown as AgentHubGlobalStore,
       desktop: false,
@@ -729,7 +747,7 @@ describe('submitRemoteWorkspaceLaunch session-scoped onOpen cleanup', () => {
       store: {
         quotes: quotesByScope[welcomeScope]!,
         pushToast: vi.fn(),
-        setComposerText: vi.fn(),
+        setComposerText,
         clearQuotes,
         clearImageAttachments,
         removeImageAttachment: vi.fn(),
@@ -750,13 +768,25 @@ describe('submitRemoteWorkspaceLaunch session-scoped onOpen cleanup', () => {
 
     for (let i = 0; i < 4; i += 1) await Promise.resolve();
     expect(capturedOnOpen).toBeTypeOf('function');
+    expect(capturedOnPromptDispatched).toBeTypeOf('function');
 
     // User adds a new quote and image to the same Welcome scope while launch is pending
     quotesByScope = { ...quotesByScope, [welcomeScope]: [...quotesByScope[welcomeScope]!, makeQuote('q_w2', 'added quote')] };
     imagesByScope = { ...imagesByScope, [welcomeScope]: [...imagesByScope[welcomeScope]!, makeImage('img_w2', 'added.png')] };
 
+    // Opening before dispatch preserves draft and all attachments
     capturedOnOpen!('runner_1', 'hub_new_2');
+    expect(setComposerText).not.toHaveBeenCalled();
+    expect(readSessionDraft('local:welcome')).toBe('launch prompt');
+    expect(clearQuotes).not.toHaveBeenCalled();
+    expect(clearImageAttachments).not.toHaveBeenCalled();
+    expect(quotesByScope[welcomeScope]).toHaveLength(2);
+    expect(imagesByScope[welcomeScope]).toHaveLength(2);
 
+    // Acceptance/dispatch clears only the submitted IDs and draft, retaining newly added items
+    capturedOnPromptDispatched!();
+    expect(setComposerText).toHaveBeenCalledWith('');
+    expect(readSessionDraft('local:welcome')).toBe('');
     expect(clearQuotes).toHaveBeenCalledWith('', ['q_w1']);
     expect(clearImageAttachments).toHaveBeenCalledWith('', ['img_w1']);
     expect(quotesByScope[welcomeScope]).toEqual([makeQuote('q_w2', 'added quote')]);
