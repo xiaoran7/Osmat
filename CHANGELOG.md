@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 远端启动偏好按网关/账号作用域隔离与响应式重载
+
+- 按网关/账号作用域隔离远端启动目标（`target`）、预启动模型/推理强度（`remote`）、目录权限（`permission`）与记忆 Agent（`osmat.v26.remote-launch-agent.*`）存储键；仅匿名默认域（`explicitAccount === false`）保留旧无作用域键读取回退，所有写入统一落盘至作用域键。
+- `remoteSessionPreferences.ts` 新增 `explicitAccount` 追踪与 `useRemotePreferenceScope`（基于 `useSyncExternalStore`），并与偏好同步能力订阅（`notifyCapabilityListeners`）协同派发；`useRemoteLaunchTarget` 与 `useRemoteComposerPreferences` 在切换账号/网关时立即重载并清空 `pendingPermissionRef`；`platformCacheReset.ts` 同步清理全部 `osmat.v26.remote-launch-agent.*` 动态键。
+
 ### 2026-12-23 · 桌面启动开关、ntfy 校验与服务端 FCM 门控修复
 
 - 桌面启动开关与 IPC 回执：`setDesktopRunnerAutoStart` 与 `setDesktopLaunchAtLogin` 返回带 `ok`/`error` 的结构化结果；`SettingsSystemPanel` 为双开关新增独立 pending 禁用锁与单调请求序号，防止迟到状态加载或连续点击覆盖用户选择，IPC 失败时自动回滚状态并弹出错误提示（同步修复 `AgentHubRunnerSidecarCard` 失败误报）。

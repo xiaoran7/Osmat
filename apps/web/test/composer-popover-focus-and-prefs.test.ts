@@ -159,6 +159,7 @@ import { ComposerRemoteAgentPopover } from '../src/components/ComposerRemoteTarg
 import { ComposerPermissionButton } from '../src/components/ComposerToolbar';
 import { ComposerAddMenuPopover, ComposerPermissionPopover } from '../src/components/ComposerToolsPopovers';
 import { composerKey } from '../src/state/composerPreferences';
+import { getRemotePreferenceScope } from '../src/state/remoteSessionPreferences';
 import { useRemoteComposerPreferences } from '../src/state/useRemoteComposerPreferences';
 import type { OsmatProductStore } from '../src/types/product';
 
@@ -788,7 +789,7 @@ describe('useRemoteComposerPreferences pending pre-folder permission preservatio
     workspacePath = '/repo/app';
     state = renderHook();
     expect(state.permissionMode).toBe('auto');
-    expect(storageMap.get(composerKey('permission', 'runner-1', 'codex', '/repo/app'))).toBe('auto');
+    expect(storageMap.get(composerKey('permission', getRemotePreferenceScope(), 'runner-1', 'codex', '/repo/app'))).toBe('auto');
     unmountHarness(h);
   });
 });
