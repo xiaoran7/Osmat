@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 主题启动脚本、偏好水合与 Android 系统栏对比度加固
+
+- 加固 `apps/web/public/theme-boot.js`：将 `localStorage` 读写、`osmat.v24.ui-prefs`/`osmat.v26.ui-prefs` 与 Android 安全区 `getSafeAreaInsetsJson` 的 JSON 解析逐项隔离，受限 WebView 抛出 `SecurityError`/`QuotaExceededError` 或 `v24` 损坏时仍稳定应用 `?theme`、`?lang`、`color-scheme`、`v26` 语言回退与系统栏外观，并阻断 `fontScaleMap` 原型键泄漏及非对象 `background` 污染。
+- 加固 `apps/web/src/state/uiPreferences.ts` 与 `apps/web/src/utils/useDocumentMetadata.ts`：新增共享 `isPlainObject` 守卫，`readStoredUiPrefs` 在 `v24` 损坏或为非对象 JSON 时回退 `v26` 语言并重置 `cachedHapticsEnabled`，阻止嵌套字段（`background`/`notifications`/`chat`/`crossDevice`）展开非对象与 `ACCENT_PALETTES`/`TEXT_SCALE_RATIO` 原型键越界；`persistStoredLocale` 隔离旧 JSON 解析以便损坏后安全覆写并清理 `osmat.v26.ui-prefs`。
+- 修复 `apps/web/src/components/Primitives.tsx`：`applyOsmatTheme` 优先调用 `OsmatAndroidBridge.setSystemBarAppearance(isDark, darkTopBackdrop)`（依据 `dataset.backdropKind === "default"` 保留深顶壁纸状态栏对比度），仅在缺失时回退 `setSystemBarTheme`；`readStoredOsmatTheme` 隔离 `localStorage.setItem` 异常以保留 URL `?theme` 覆盖。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
