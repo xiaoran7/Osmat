@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复本机直连（local-direct）在云端滞后时的三处 Codex 对账缺陷：`mergeDedupedRemoteSessions` 在权威本机绑定已接管（`control_connected: true`）或显式回报 `desktop_active: false` 时同步清理顶层与 `binding` 上陈旧的云端 `desktop_active: true`（杜绝 `control_connected: true` 与 `desktop_active: true` 并存）；在 `local-runner-merge.ts` 抽离共享能力投影辅助函数（`projectLocalRunnerCapabilities` / `mergeLocalRunnerHelloCapabilities`）并复用于 `enrichRemoteSessionsResponse` 的既有与新增 Runner 分支（同时保留云端 `workspace_labels` 与 `gateway_history`），避免既有 Runner 丢失 `codex_session_control`、`session_release`、`universal_preview`、`connect_initial_prompt`、`attach_running` 与 `codex_turn_steer`；`fetchLocalConversationSnapshotFallback` 将 `agent`/`unknown`/`remote` 等泛型占位提示视为空提示以继续执行绑定与候选推断，并对未命中候选的 Codex UUID 回退推断为 `codex`（不影响 Antigravity/ClaudeCode/ACP/Osmat）。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
