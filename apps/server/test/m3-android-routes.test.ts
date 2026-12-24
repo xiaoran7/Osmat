@@ -7,9 +7,10 @@
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { deflateRawSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { AndroidEdgeBuildReport } from '@osmat/protocol';
@@ -19,7 +20,7 @@ import {
 } from '../src/index.js';
 import { isSafeAdbShellCommand } from '../src/adb-screen-executor.js';
 import {
-  inspectAndroidEdgeBuild, listConnectedAdbDevicesFast, redactAdbSerial,
+  inspectAndroidEdgeBuild, inspectApkZipFileAsync, listConnectedAdbDevicesFast, redactAdbSerial,
 } from '../src/android-apk-inspector.js';
 
 interface SyntheticZipEntry { name: string; data: Buffer | string; storeOnly?: boolean }
@@ -346,5 +347,165 @@ describe('@osmat/server v0.6.0 M3 Android APK byte inspector & coexistence route
     const parsed = parseUiAutomatorXml(xml);
     expect(parsed.nodes).toHaveLength(1);
     expect(parsed.nodes[0]!.label).toBe('OK & Go');
+  });
+
+  it('caches inspectApkZipFileAsync results and invalidates on mtimeMs or size changes', async () => {
+    const dir = await makeTempDir('osmat-m3-async-cache-');
+    const apkPath = join(dir, 'osmat-arm64-cache.apk');
+    const apkV1 = buildSyntheticApkZip(
+      [
+        { name: 'classes.dex', data: 'dex\n039\0VersionOne' },
+        { name: 'assets/web/index.html', data: '<html>v1</html>' },
+      ],
+      { signingBlockBytes: 128, comment: 'v1' },
+    );
+    await writeFile(apkPath, apkV1);
+
+    const first = await inspectApkZipFileAsync(apkPath, 'arm64-v8a');
+    expect(first.sha256).toBe(createHash('sha256').update(apkV1).digest('hex'));
+    expect(first.dexCount).toBe(1);
+    expect(first.webAssetCount).toBe(1);
+
+    // Identical size + mtimeMs returns cached breakdown instance
+    const cached = await inspectApkZipFileAsync(apkPath, 'arm64-v8a');
+    expect(cached).toBe(first);
+
+    // Updating mtimeMs invalidates cache even when size is unchanged
+    const futureSec = Math.floor(Date.now() / 1000) + 60;
+    await utimes(apkPath, futureSec, futureSec);
+    const afterTouch = await inspectApkZipFileAsync(apkPath, 'arm64-v8a');
+    expect(afterTouch).not.toBe(first);
+    expect(afterTouch.sha256).toBe(first.sha256);
+
+    // Changing size/content invalidates cache and reflects updated ZIP metadata
+    const apkV2 = buildSyntheticApkZip([
+      { name: 'classes.dex', data: 'dex\n039\0VersionTwo' },
+      { name: 'classes2.dex', data: 'dex\n039\0SecondDex' },
+      { name: 'assets/web/index.html', data: '<html>v2-longer-content</html>' },
+    ]);
+    await writeFile(apkPath, apkV2);
+    const afterRewrite = await inspectApkZipFileAsync(apkPath, 'arm64-v8a');
+    expect(afterRewrite).not.toBe(afterTouch);
+    expect(afterRewrite.sizeBytes).toBe(apkV2.length);
+    expect(afterRewrite.sha256).toBe(createHash('sha256').update(apkV2).digest('hex'));
+    expect(afterRewrite.dexCount).toBe(2);
+  });
+
+  it('deduplicates concurrent in-flight APK inspections without cancelling shared work on caller abort', async () => {
+    const dir = await makeTempDir('osmat-m3-inflight-');
+    const arm64Out = join(dir, 'arm64/release');
+    mkdirSync(arm64Out, { recursive: true });
+    const payload = Buffer.alloc(8 * 1024 * 1024, 0x3c);
+    const apkBuf = buildSyntheticApkZip([
+      { name: 'classes.dex', data: 'dex\n039\0Concurrent' },
+      { name: 'lib/arm64-v8a/libpayload.so', data: payload, storeOnly: true },
+    ]);
+    const apkPath = join(arm64Out, 'app-arm64-release.apk');
+    await writeFile(apkPath, apkBuf);
+    const expectedSha = createHash('sha256').update(apkBuf).digest('hex');
+
+    // Concurrent cold calls share the exact same in-flight breakdown instance
+    const [r1, r2, r3] = await Promise.all([
+      inspectApkZipFileAsync(apkPath, 'arm64-v8a'),
+      inspectApkZipFileAsync(apkPath, 'arm64-v8a'),
+      inspectApkZipFileAsync(apkPath, 'arm64-v8a'),
+    ]);
+    expect(r1.sha256).toBe(expectedSha);
+    expect(r2).toBe(r1);
+    expect(r3).toBe(r1);
+
+    // Touch mtime to force a fresh cold read over HTTP where caller 1 aborts immediately
+    const nextSec = Math.floor(Date.now() / 1000) + 120;
+    await utimes(apkPath, nextSec, nextSec);
+
+    const wsDir = await makeTempDir('osmat-m3-inflight-ws-');
+    const srv = createOsmatServer({ port: 0, workspaceDir: wsDir, apkSearchDir: dir, skipAdbProbe: true });
+    activeServers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    const abortCtrl = new AbortController();
+    const abortedReq = fetch(`${url}/v1/mobile/apk-status`, { signal: abortCtrl.signal }).catch(() => null);
+    const survivingReq = fetch(`${url}/v1/mobile/apk-status`);
+    setTimeout(() => abortCtrl.abort(), 1);
+
+    const [, okRes] = await Promise.all([abortedReq, survivingReq]);
+    expect(okRes.status).toBe(200);
+    const body = (await okRes.json()) as AndroidEdgeBuildReport;
+    expect(body.built).toBe(true);
+    expect(body.arm64Apk?.sha256).toBe(expectedSha);
+  });
+
+  it('cleans up failed in-flight reads and falls back to the next valid APK candidate', async () => {
+    const dir = await makeTempDir('osmat-m3-fallback-');
+    const arm64Out = join(dir, 'arm64/release');
+    mkdirSync(arm64Out, { recursive: true });
+
+    const validPath = join(arm64Out, 'app-arm64-valid.apk');
+    const corruptPath = join(arm64Out, 'app-arm64-corrupt.apk');
+    const validApk = buildSyntheticApkZip([
+      { name: 'classes.dex', data: 'dex\n039\0FallbackValid' },
+      { name: 'assets/web/index.html', data: '<html>ok</html>' },
+    ]);
+    await writeFile(validPath, validApk);
+    await writeFile(corruptPath, Buffer.from('not-a-valid-zip-file'));
+
+    // Make corrupt candidate newer so it is tried first
+    const baseSec = Math.floor(Date.now() / 1000);
+    await utimes(validPath, baseSec - 60, baseSec - 60);
+    await utimes(corruptPath, baseSec + 60, baseSec + 60);
+
+    await expect(inspectApkZipFileAsync(corruptPath, 'arm64-v8a')).rejects.toThrow(/Invalid APK\/ZIP/);
+    // Second attempt must still reject cleanly (in-flight entry removed)
+    await expect(inspectApkZipFileAsync(corruptPath, 'arm64-v8a')).rejects.toThrow(/Invalid APK\/ZIP/);
+
+    const report = await inspectAndroidEdgeBuild({ apkSearchDir: dir, skipAdbProbe: true });
+    expect(report.built).toBe(true);
+    expect(report.arm64Apk?.fileName).toBe('app-arm64-valid.apk');
+    expect(report.arm64Apk?.sha256).toBe(createHash('sha256').update(validApk).digest('hex'));
+  });
+
+  it('keeps 1 ms event-loop timer lag low while inspecting large synthetic dual-ABI APKs', async () => {
+    const dir = await makeTempDir('osmat-m3-lag-');
+    const arm64Out = join(dir, 'arm64/release');
+    const x64Out = join(dir, 'x86_64/release');
+    mkdirSync(arm64Out, { recursive: true });
+    mkdirSync(x64Out, { recursive: true });
+
+    const payload = Buffer.alloc(10 * 1024 * 1024, 0x5a);
+    const arm64Apk = buildSyntheticApkZip([
+      { name: 'classes.dex', data: 'dex\n039\0Arm64Lag' },
+      { name: 'lib/arm64-v8a/libblob.so', data: payload, storeOnly: true },
+    ]);
+    const x64Apk = buildSyntheticApkZip([
+      { name: 'classes.dex', data: 'dex\n039\0X64Lag' },
+      { name: 'lib/x86_64/libblob.so', data: payload, storeOnly: true },
+    ]);
+    await writeFile(join(arm64Out, 'app-arm64-release.apk'), arm64Apk);
+    await writeFile(join(x64Out, 'app-x86_64-release.apk'), x64Apk);
+
+    let ticks = 0;
+    let maxLagMs = 0;
+    let lastTick = performance.now();
+    const timer = setInterval(() => {
+      const now = performance.now();
+      const lag = now - lastTick - 1;
+      if (lag > maxLagMs) maxLagMs = lag;
+      lastTick = now;
+      ticks += 1;
+    }, 1);
+
+    try {
+      const report = await inspectAndroidEdgeBuild({ apkSearchDir: dir, skipAdbProbe: true });
+      const tailLag = performance.now() - lastTick - 1;
+      if (tailLag > maxLagMs) maxLagMs = tailLag;
+
+      expect(report.built).toBe(true);
+      expect(report.arm64Apk?.sha256).toBe(createHash('sha256').update(arm64Apk).digest('hex'));
+      expect(report.x86_64Apk?.sha256).toBe(createHash('sha256').update(x64Apk).digest('hex'));
+      expect(ticks).toBeGreaterThan(0);
+      expect(maxLagMs).toBeLessThan(50);
+    } finally {
+      clearInterval(timer);
+    }
   });
 });

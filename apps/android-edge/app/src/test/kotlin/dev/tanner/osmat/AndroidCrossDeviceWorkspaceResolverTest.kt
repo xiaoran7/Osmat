@@ -319,11 +319,11 @@ class AndroidCrossDeviceWorkspaceResolverTest {
             assertFalse(ok1)
             assertEquals("INVALID_SESSIONS_SNAPSHOT", json.parseToJsonElement(body1).jsonObject["code"]?.jsonPrimitive?.contentOrNull)
 
-            // 2. Truncated 2xx application/json
+            // 2. Truncated non-container 2xx body is now rejected by AgentHubResponseValidator as HTTP 502 GATEWAY_HTML_INTERSTITIAL
             responseBody = """{"runners":[{"runner_id":"pc-1""""
             val (ok2, body2) = bridge.executePcTool("pc_list_devices", buildJsonObject {})!!
             assertFalse(ok2)
-            assertEquals("INVALID_SESSIONS_SNAPSHOT", json.parseToJsonElement(body2).jsonObject["code"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("GATEWAY_HTML_INTERSTITIAL", json.parseToJsonElement(body2).jsonObject["code"]?.jsonPrimitive?.contentOrNull)
         } finally {
             stopServer()
             tempDir.deleteRecursively()
