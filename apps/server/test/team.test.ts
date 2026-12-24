@@ -96,6 +96,20 @@ describe('TeamService', () => {
     service.dispose();
   });
 
+  it('wakes the coordinator for a note without a mention and still delivers the final reply', async () => {
+    const h = harness();
+    const service = h.open();
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: 't' });
+    expect(service.post(team.id, 'a', '需要确认接口名').to).toEqual(['coordinator']);
+    expect(service.post(team.id, 'coordinator', '先记一下').to).toEqual([]);
+    service.tick();
+    expect(h.started.at(-1)).toMatchObject({ sessionId: 'lead' });
+    await h.finish('s-a', { ok: true, reply: '查完了' });
+    expect(service.get(team.id).posts.at(-1)).toMatchObject({ kind: 'result', to: ['coordinator'], text: 'a: 查完了' });
+    service.dispose();
+  });
+
   it('briefs a new member and hands its report to the coordinator once it is free', async () => {
     const h = harness();
     const service = h.open();
@@ -138,7 +152,7 @@ describe('TeamService', () => {
     service.spawn(team.id, { name: 'a', task: 'ta' });
     service.spawn(team.id, { name: 'b', task: 'tb' });
     service.post(team.id, 'b', '@a 接口改名了');
-    service.post(team.id, 'b', '邮箱 me@a.com 不算提及');
+    service.post(team.id, 'coordinator', '邮箱 me@a.com 不算提及');
     expect(h.started.map((run) => run.sessionId)).toEqual(['s-a', 's-b']);
     await h.finish('s-a');
     const second = h.started.filter((run) => run.sessionId === 's-a');

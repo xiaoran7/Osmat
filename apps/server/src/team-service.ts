@@ -126,9 +126,8 @@ export class TeamService {
     const text = this.text(raw);
     const mentions = this.mentions(team, text).filter((name) => name !== from);
     const done = from !== 'user' && /^\s*\[done\]/i.test(text);
-    // Reports and unaddressed user notes would otherwise reach nobody.
-    const report = done || (from === 'user' && mentions.length === 0);
-    const to = report && from !== COORDINATOR ? [...new Set([...mentions, COORDINATOR])] : mentions;
+    // Reports and unaddressed notes would otherwise reach nobody.
+    const to = (done || mentions.length === 0) && from !== COORDINATOR ? [...new Set([...mentions, COORDINATOR])] : mentions;
     const post = this.append(team, from, text, to, done ? 'done' : 'message');
     const author = team.members.find((member) => member.name === from);
     if (author && done) author.state = 'done';
@@ -245,7 +244,7 @@ export class TeamService {
         this.append(team, 'system', `${member.name} 运行失败：${result.error ?? '未知错误'}`, member.role === 'worker' ? [COORDINATOR] : [], 'error');
       } else if (this.stateOf(member) === 'running') {
         member.state = 'idle';
-        const reported = team.posts.some((post) => post.seq > before && post.from === member.name && post.to.length > 0);
+        const reported = team.posts.some((post) => post.seq > before && post.from === member.name && this.mentions(team, post.text).length > 0);
         if (member.role === 'worker' && !reported) this.append(team, 'system', `${member.name}: ${(result.reply ?? '运行结束，没有留下回复。').slice(0, MAX_POST_CHARS)}`, [COORDINATOR], 'result');
       }
     }
