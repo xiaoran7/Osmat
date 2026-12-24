@@ -7,33 +7,7 @@
  * Author: Tanner
  */
 
-/* Dynamic Visual Viewport Height on Mobile & Exact 100% Zoom-Safe Shell on Desktop */
-.remote-console {
-  height: var(--vvh, 100%);
-  max-height: var(--vvh, 100%);
-  max-width: 100%;
-  overflow-x: hidden;
-}
-
-.remote-main {
-  min-width: 0;
-  max-width: 100%;
-}
-
 @media (max-width: 700px) {
-  .remote-main > header {
-    padding-inline: calc(10px + var(--safe-left)) calc(10px + var(--safe-right)) !important;
-    gap: 6px !important;
-  }
-  .remote-main-header-actions {
-    gap: 2px !important;
-    flex-shrink: 0;
-  }
-  .remote-main-header-actions .remote-icon-btn {
-    width: 36px;
-    height: 36px;
-    min-width: 36px;
-  }
   .ctx-embedded-page .ht-seg-track {
     overflow-x: auto;
     overflow-y: hidden;
@@ -49,128 +23,19 @@
     min-width: fit-content;
     padding-inline: 10px;
   }
-  .remote-welcome {
-    padding-inline: 0 !important;
-    max-width: 100% !important;
-    box-sizing: border-box;
-  }
-}
-
-/* Inline Composer Workspace Picker (Searchable Project List + Git Info) */
-.composer-ws-popover { padding: 8px; overflow: hidden; }
-.composer-ws-picker, .composer-ws-git-card, .composer-ws-browser {
-  display: flex; flex-direction: column; gap: 4px; min-height: 0; flex: 1 1 auto; overflow: hidden;
-}
-.composer-ws-search {
-  display: flex; align-items: center; gap: 8px; padding: 6px 9px; margin-bottom: 2px;
-  border-bottom: 1px solid var(--remote-line);
-}
-.composer-ws-search-icon { color: var(--remote-muted); flex-shrink: 0; }
-.composer-ws-search input {
-  flex: 1 1 auto; min-width: 0; border: 0; outline: none; background: transparent;
-  color: var(--remote-ink); font: inherit; font-size: 13px;
-}
-.composer-ws-search input::placeholder { color: var(--remote-muted); }
-.composer-ws-offline-strip {
-  display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; margin: 2px 2px 4px;
-  border-radius: 10px; border: 1px solid var(--remote-line); background: var(--remote-bg);
-  font-size: 12px; color: var(--remote-secondary); line-height: 1.45;
-}
-.composer-ws-offline-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.composer-ws-head {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 4px 6px 8px; font-size: 12.5px; border-bottom: 1px solid var(--remote-line); margin-bottom: 4px;
-}
-.composer-ws-list, .composer-ws-dirs {
-  display: flex; flex-direction: column; gap: 2px; flex: 1 1 auto; min-height: 0;
-  max-height: 248px; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable;
-}
-.composer-ws-item, .composer-ws-dir-row {
-  width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 9px;
-  min-height: 38px; padding: 6px 9px; border: 0; border-radius: 10px; background: transparent;
-  color: var(--remote-ink); font: inherit; font-size: 13px; text-align: left; cursor: pointer;
-  transition: background-color 0.14s ease, color 0.14s ease;
-}
-.composer-ws-item:hover, .composer-ws-item.is-highlighted, .composer-ws-dir-row:hover { background: var(--remote-hover); }
-.composer-ws-item-icon { flex-shrink: 0; opacity: 0.78; }
-.composer-ws-item-check { flex-shrink: 0; }
-.composer-ws-item-main { flex: 1 1 auto; display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-.composer-ws-item-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.composer-ws-item-title-row strong {
-  font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.composer-ws-item-main small {
-  color: var(--remote-muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.composer-ws-git-tag {
-  display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0;
-  padding: 1px 6px; border-radius: 999px; font-family: var(--font-mono); font-size: 10.5px;
-  background: color-mix(in oklab, var(--remote-ink) 7%, transparent); color: var(--remote-secondary);
-}
-.composer-ws-git-tag.is-dirty {
-  background: color-mix(in oklab, var(--cds-clay) 14%, transparent); color: var(--cds-clay-ink);
-}
-.composer-ws-footer {
-  display: flex; flex-direction: column; gap: 2px; margin-top: 4px; padding-top: 5px;
-  border-top: 1px solid var(--remote-line);
-}
-.composer-ws-footer-divider { height: 1px; margin: 2px 6px; background: var(--remote-line); }
-.composer-ws-footer-btn {
-  width: 100%; display: flex; align-items: center; gap: 9px; min-height: 36px; padding: 6px 9px;
-  border: 0; border-radius: 10px; background: transparent; color: var(--remote-secondary);
-  font: inherit; font-size: 13px; font-weight: 500; text-align: left; cursor: pointer;
-  transition: background-color 0.14s ease, color 0.14s ease;
-}
-.composer-ws-footer-btn:hover:not(:disabled) { background: var(--remote-hover); color: var(--remote-ink); }
-.composer-ws-footer-btn.active { color: var(--cds-clay-ink); background: var(--remote-selected); }
-.composer-ws-footer-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-.composer-ws-git-meta { display: flex; flex-direction: column; gap: 6px; padding: 4px 6px; font-size: 12.5px; }
-.composer-ws-git-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.composer-ws-git-commit {
-  display: flex; align-items: baseline; gap: 6px; padding: 6px 8px; border-radius: 9px;
-  background: var(--remote-bg); border: 1px solid var(--remote-line); font-size: 11.5px;
-}
-.composer-ws-git-sha { color: var(--cds-clay-ink); font-weight: 600; flex-shrink: 0; }
-.composer-ws-git-subj { color: var(--remote-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.composer-ws-roots { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 7px; }
-.composer-ws-input-row { display: flex; gap: 6px; margin-bottom: 7px; }
-.composer-ws-input-row input {
-  flex: 1; min-width: 0; height: 34px; padding: 0 10px; border-radius: 9px;
-  border: 1px solid var(--remote-line); background: var(--remote-bg); color: var(--remote-ink);
-  font-family: var(--font-mono); font-size: 11.5px;
-}
-
-/* Split Workspace DOM Below Full-Width Header (`ui-design` Rules 10 & 11) */
-.remote-workspace-split {
-  position: relative;
-  flex: 1 1 0%;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: row;
-  overflow: hidden;
-}
-.remote-stage-host {
-  position: relative;
-  flex: 1 1 0%;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
 }
 
 /* Right Context Sidebar — Docked Resizable Panel Inside Bottom-Right Workspace DOM */
 .context-sidebar-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
   width: 6px;
-  margin-inline: -3px;
-  flex-shrink: 0;
-  height: 100%;
   cursor: col-resize;
   z-index: 44;
   background: transparent;
   touch-action: none;
-  position: relative;
   transition: background-color 0.15s ease;
 }
 .context-sidebar-resizer::after {
@@ -186,14 +51,15 @@
 }
 .context-sidebar-resizer:hover::after,
 .context-sidebar-resizer:focus-visible::after,
-body.is-resizing-sidebar .context-sidebar-resizer::after {
+.context-sidebar-resizer:active::after {
   background: var(--cds-clay);
 }
 .context-sidebar-resizer:focus-visible {
-  outline: none;
+  outline-offset: -2px;
 }
 
 .osmat-context-sidebar {
+  position: relative;
   width: var(--ctx-sidebar-width, 356px);
   min-width: 280px;
   max-width: 580px;
@@ -402,6 +268,13 @@ body.is-resizing-sidebar .context-sidebar-resizer::after {
   background: var(--cds-clay-soft); color: var(--cds-clay-ink); font-weight: 600;
 }
 .ctx-host-chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 120px; }
+.ctx-host-chip-suffix {
+  flex-shrink: 0; font-size: 10.5px; font-weight: 500; padding: 0 5px; border-radius: 999px;
+  background: color-mix(in oklab, var(--remote-ink) 8%, transparent); color: var(--remote-secondary);
+}
+.ctx-host-chip.active .ctx-host-chip-suffix {
+  background: color-mix(in oklab, var(--cds-clay) 18%, transparent); color: var(--cds-clay-ink);
+}
 
 .ctx-host-card {
   padding: 11px 12px; border-radius: 14px; border: 1px solid var(--remote-line);
@@ -465,8 +338,27 @@ body.is-resizing-sidebar .context-sidebar-resizer::after {
 .ctx-host-bar-fill.tone-ok { background: var(--remote-green); }
 .ctx-host-bar-fill.tone-warn { background: var(--warn-ink, var(--remote-amber)); }
 .ctx-host-bar-fill.tone-danger { background: var(--remote-red); }
+.ctx-host-bar-fill.tone-unknown { background: transparent; }
+
+.ctx-host-freshness {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+  font-size: 11px; color: var(--remote-secondary); min-height: 20px;
+}
+.ctx-host-freshness-meta { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
+.ctx-host-fresh-pill {
+  display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; border: 0;
+  font: inherit; font-size: 10.5px; font-weight: 500; background: var(--well-bg, var(--cds-surface-0)); color: var(--remote-secondary);
+}
+.ctx-host-fresh-pill.is-stale { background: var(--cds-clay-soft); color: var(--cds-clay-ink); font-weight: 600; cursor: pointer; }
+.ctx-host-fresh-pill.is-stale:disabled { opacity: 0.6; cursor: default; }
 
 .ctx-host-skeleton { display: flex; flex-direction: column; gap: 7px; }
+.ctx-host-error {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  padding: 8px 10px; border-radius: 10px; border: 1px solid var(--remote-line); background: var(--well-bg, var(--cds-surface-0));
+}
+.ctx-host-error-msg { margin: 0; flex: 1 1 auto; min-width: 0; color: var(--remote-secondary); }
+.ctx-host-retry-btn { flex-shrink: 0; }
 .ctx-host-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; padding-top: 2px; }
 .ctx-host-actions .btn { white-space: nowrap; }
 .ctx-host-rd-btn { flex: 1 1 auto; justify-content: center; }
@@ -576,6 +468,25 @@ body.is-resizing-sidebar .context-sidebar-resizer::after {
   padding: 1px 6px; border-radius: 6px; background: var(--well-bg, var(--cds-surface-0));
 }
 .ctx-collab-conflict-line { margin: 0; font-size: 12px; color: var(--remote-red); line-height: 1.45; }
+.ctx-collab-details.ctx-collab-intent-details {
+  border: 1px solid var(--remote-line); border-radius: 8px; padding: 6px 8px;
+  background: var(--well-bg, var(--cds-surface-0));
+}
+.ctx-collab-intent-body { display: flex; flex-direction: column; gap: 6px; }
+.ctx-collab-intent-group { display: flex; flex-direction: column; gap: 4px; }
+.ctx-collab-intent-list {
+  margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 4px;
+  font-size: 12px; line-height: 1.45; color: var(--remote-secondary);
+}
+.ctx-collab-intent-list li { overflow-wrap: anywhere; }
+.ctx-collab-recovery-hint {
+  margin: 0; font-size: 12px; line-height: 1.5; color: var(--remote-secondary);
+  overflow-wrap: anywhere;
+}
+.ctx-collab-recovery-hint code {
+  font-family: var(--font-mono); font-size: 11px; color: var(--remote-ink);
+  padding: 1px 4px; border-radius: 4px; background: var(--well-bg, var(--cds-surface-0));
+}
 .ctx-collab-slot-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .ctx-collab-slot-actions .is-danger, .ctx-collab-dialog-actions .is-danger { color: var(--remote-red); }
 .ctx-collab-details { border-top: 1px solid var(--remote-line); padding-top: 6px; }

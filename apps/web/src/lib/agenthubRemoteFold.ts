@@ -5,16 +5,16 @@
  * to `@xiaoran7/agenthub-remote-core/fold` — zero hand-written protocol forks.
  * Author: Tanner
  */
-import { withHistoryIds } from './remoteHistoryIds';
+import { readRemoteTimestamp, withHistoryIds } from './remoteHistoryIds';
 import { readReasoningEfforts } from '@osmat/protocol';
 import { readNativeSlashCommands } from './agentSlashCommands';
-import { commandPrompt, commandsForTranscript, replayUserSlots, sameTranscriptImages } from './remoteFollowUps';
+import { acceptedTurnPrompt, commandPrompt, commandsForTranscript, interruptedTurnIds, replayUserSlots, sameTranscriptImages } from './remoteFollowUps';
 export { sameTranscriptImages } from './remoteFollowUps';
 import { codexDisplayItem, isCodexInterruptContext } from './codexTranscript';
 import { collectTurnRetries, transientFailure, type TurnRetries, type TurnRetry } from './remoteTurnRetry';
+import { parseDiscoverySubagents, parseParentProviderSessionId } from './agenthubSubagentTree';
 import {
   conversationItems,
-  extractCommandAttachmentImages,
   extractEventTurnId,
   groupConversationItems,
   latestPlanStepsForScope,
@@ -107,25 +107,26 @@ const OSMAT_EXTRA_REMOTE_ERROR_MAP: Readonly<Record<string, string>> = {
   native_session_already_bound: '该会话已打开，正在同步最新状态',
   invalid_model: '所选模型参数无效，请切换模型后重试',
   stale_host_generation: '工作站刚刚重启，正在自动刷新状态，请重试',
+  host_generation_mismatch: '工作站刚刚重启，正在自动刷新状态，请重试',
   local_runner_error: '本机 osmat-runner 执行异常，请重试',
   command_rejected: '工作站拒绝执行该指令，请检查会话与工作区状态',
   steer_not_supported: '此会话暂不支持立即补充，可以加入队列',
   turn_changed: '原任务已结束，这条补充没有发送',
   indeterminate: '工作站未能确认执行结果，请先核对对话，避免重复发送。',
+  network_offline: '当前处于离线状态，指令未送达工作站。恢复网络后可重试。',
+  request_aborted: '已取消发送该指令',
 };
 
 export function formatRemoteErrorCode(code?: string, fallbackMessage?: string): string {
   if (code) {
     const clean = code.trim();
-    const mapped = remoteError(new Error(clean));
-    if (mapped && mapped !== UNKNOWN_REMOTE_ERR) return mapped;
     const extra = OSMAT_EXTRA_REMOTE_ERROR_MAP[clean] ?? OSMAT_EXTRA_REMOTE_ERROR_MAP[clean.toLowerCase()];
     if (extra) return extra;
+    const mapped = remoteError(new Error(clean));
+    if (mapped && mapped !== UNKNOWN_REMOTE_ERR) return mapped;
   }
-  if (fallbackMessage) {
-    const extraFallback = OSMAT_EXTRA_REMOTE_ERROR_MAP[fallbackMessage.trim().toLowerCase()];
-    if (extraFallback) return extraFallback;
-  }
+  const extraFallback = fallbackMessage && OSMAT_EXTRA_REMOTE_ERROR_MAP[fallbackMessage.trim().toLowerCase()];
+  if (extraFallback) return extraFallback;
   return fallbackMessage || code || UNKNOWN_REMOTE_ERR;
 }
 
@@ -170,8 +171,14 @@ export interface RemoteRunnerInfo {
 }
 
 export interface RemoteSubagentInfo {
+  id?: string;
   providerSessionId: string;
   title?: string;
+  description?: string;
+  kind?: string;
+  parent?: string;
+  depth?: number;
+  executionState?: string;
   model?: string;
   totalTokens?: number;
   lastActivityAtMs?: number;
@@ -179,6 +186,7 @@ export interface RemoteSubagentInfo {
 
 export interface RemoteDiscoveryCandidate {
   providerSessionId: string;
+  parentProviderSessionId?: string;
   workspacePath: string;
   title: string;
   provider: string;
@@ -207,6 +215,7 @@ export interface RemoteSessionInfo {
   hostGeneration: string;
   online: boolean;
   providerSessionId?: string;
+  parentProviderSessionId?: string;
   currentTurnId?: string | null;
   bindingStateAtMs?: number;
   model?: string;
@@ -265,6 +274,7 @@ export interface RemoteTranscriptItem {
   turnId?: string;
   phase?: 'commentary' | 'final_answer';
   durationMs?: number;
+  timestamp?: string | number;
 }
 
 export interface RemotePluginItem {
@@ -469,36 +479,17 @@ export function parseRunnerHelloData(hello: Record<string, unknown> | null): {
     hello?.capabilities && typeof hello.capabilities === 'object'
       ? (hello.capabilities as Record<string, unknown>)
       : null;
-  const connectInitialPrompt =
-    typeof capabilities?.connect_initial_prompt === 'boolean'
-      ? capabilities.connect_initial_prompt
-      : typeof hello?.connect_initial_prompt === 'boolean'
-        ? hello.connect_initial_prompt
+  const readCapBool = (key: string): boolean | undefined =>
+    typeof capabilities?.[key] === 'boolean'
+      ? (capabilities[key] as boolean)
+      : typeof hello?.[key] === 'boolean'
+        ? (hello[key] as boolean)
         : undefined;
-  const universalPreview =
-    typeof capabilities?.universal_preview === 'boolean'
-      ? capabilities.universal_preview
-      : typeof hello?.universal_preview === 'boolean'
-        ? hello.universal_preview
-        : undefined;
-  const codexSessionControl =
-    typeof capabilities?.codex_session_control === 'boolean'
-      ? capabilities.codex_session_control
-      : typeof hello?.codex_session_control === 'boolean'
-        ? hello.codex_session_control
-        : undefined;
-  const sessionRelease =
-    typeof capabilities?.session_release === 'boolean'
-      ? capabilities.session_release
-      : typeof hello?.session_release === 'boolean'
-        ? hello.session_release
-        : undefined;
-  const attachRunning =
-    typeof capabilities?.attach_running === 'boolean'
-      ? capabilities.attach_running
-      : typeof hello?.attach_running === 'boolean'
-        ? hello.attach_running
-        : undefined;
+  const connectInitialPrompt = readCapBool('connect_initial_prompt');
+  const universalPreview = readCapBool('universal_preview');
+  const codexSessionControl = readCapBool('codex_session_control');
+  const sessionRelease = readCapBool('session_release');
+  const attachRunning = readCapBool('attach_running');
   const rawAgents = Array.isArray(hello?.available_agents)
     ? (hello!.available_agents as Array<Record<string, unknown>>)
     : [];
@@ -534,21 +525,16 @@ export function parseRunnerHelloData(hello: Record<string, unknown> | null): {
     candidates: rawCandidates
       .filter((c) => typeof c.provider_session_id === 'string')
       .map((c) => {
-        const rawSubs = Array.isArray(c.subagents) ? (c.subagents as Array<Record<string, unknown>>) : [];
-        const subagents: RemoteSubagentInfo[] = rawSubs
-          .filter((sub) => typeof sub.provider_session_id === 'string')
-          .map((sub) => ({
-            providerSessionId: String(sub.provider_session_id),
-            title: typeof sub.title === 'string' ? sub.title : undefined,
-            model: typeof sub.model === 'string' ? sub.model : undefined,
-            totalTokens: typeof sub.total_tokens === 'number' ? sub.total_tokens : undefined,
-            lastActivityAtMs: typeof sub.last_activity_at_ms === 'number' ? sub.last_activity_at_ms : undefined,
-          }));
+        const providerSessionId = String(c.provider_session_id);
+        const provider = String(c.provider ?? 'codex');
+        const subagents = parseDiscoverySubagents(c.subagents, providerSessionId, provider);
+        const parentProviderSessionId = parseParentProviderSessionId(c);
         return {
-          providerSessionId: String(c.provider_session_id),
+          providerSessionId,
+          ...(parentProviderSessionId ? { parentProviderSessionId } : {}),
           workspacePath: String(c.workspace_path ?? ''),
           title: String(c.title || c.provider_session_id),
-          provider: String(c.provider ?? 'codex'),
+          provider,
           model: typeof c.model === 'string' ? c.model : undefined,
           totalTokens: typeof c.total_tokens === 'number' ? c.total_tokens : undefined,
           contextUsed: typeof c.context_used_tokens === 'number' ? c.context_used_tokens : undefined,
@@ -650,7 +636,7 @@ export function dedupeAdjacentReplayUserItems(
     const slot = turnId ? replaySlot(item, turnId, position, matches) : position;
     const prior = out[slot];
     if (prior) {
-      out[slot] = { ...prior, turnId: prior.turnId || turnId,
+      out[slot] = { ...prior, turnId: prior.turnId || turnId, timestamp: prior.timestamp ?? item.timestamp,
         images: (prior.images?.length ?? 0) >= (item.images?.length ?? 0) ? prior.images : item.images };
       continue;
     }
@@ -669,6 +655,7 @@ export function foldRemoteEvents(
   retries: TurnRetries = collectTurnRetries(events, hubSessionId),
 ): {
   retry?: TurnRetry;
+  interruptedTurns: ReadonlySet<string>;
   items: RemoteTranscriptItem[];
   pendingApprovals: RemotePendingApproval[];
   pendingQuestions: RemotePendingQuestion[];
@@ -676,10 +663,11 @@ export function foldRemoteEvents(
   nativeCommands?: ReturnType<typeof readNativeSlashCommands>;
 } {
   const coreEvents: RemoteEvent[] = [];
+  const interruptedTurns = new Set<string>();
   let rawNativeCommands: unknown;
   let planTurnId: string | undefined;
-  let history: Array<{ role?: string; kind?: string; id?: string; status?: string; duration_ms?: number; turn_id?: string; phase?: string }> = [];
-  const messageMeta = new Map<string, Pick<RemoteTranscriptItem, 'turnId' | 'phase'>>();
+  let history: Array<Record<string, unknown> & { role?: string; kind?: string; id?: string; status?: string; duration_ms?: number; turn_id?: string; phase?: string }> = [];
+  const messageMeta = new Map<string, Pick<RemoteTranscriptItem, 'turnId' | 'phase' | 'timestamp'>>();
   const lastAnswer = new Map<string, string>();
   const durations = new Map<string, number>();
   for (let i = 0; i < events.length; i += 1) {
@@ -688,6 +676,9 @@ export function foldRemoteEvents(
     if (native) {
       const targetHub = native.binding?.hub_session_id || ('hub_session_id' in native && native.hub_session_id);
       if (typeof targetHub === 'string' && targetHub && targetHub !== hubSessionId) continue;
+      if (native.kind === 'turn/completed' || native.kind === 'history/snapshot') {
+        for (const id of interruptedTurnIds(native)) interruptedTurns.add(id);
+      }
       const params = native.raw?.params;
       const entries = params?.items;
       const turnId = params && extractEventTurnId(params);
@@ -700,9 +691,11 @@ export function foldRemoteEvents(
       } else if (native.kind === 'item/started' || native.kind === 'item/completed') {
         const item = params?.item as { type?: string; id?: string; phase?: string } | undefined;
         if (item?.id && (item.type === 'userMessage' || item.type === 'agentMessage')) {
-          const phase = item.phase === 'commentary' || item.phase === 'final_answer' ? item.phase : messageMeta.get(item.id)?.phase;
-          const messageTurn = turnId || messageMeta.get(item.id)?.turnId || native.binding?.current_turn_id || undefined;
-          messageMeta.set(item.id, { turnId: messageTurn, phase });
+          const prevMeta = messageMeta.get(item.id);
+          const phase = item.phase === 'commentary' || item.phase === 'final_answer' ? item.phase : prevMeta?.phase;
+          const messageTurn = turnId || prevMeta?.turnId || native.binding?.current_turn_id || undefined;
+          const timestamp = readRemoteTimestamp(item) ?? readRemoteTimestamp(params) ?? readRemoteTimestamp(native) ?? prevMeta?.timestamp;
+          messageMeta.set(item.id, { turnId: messageTurn, phase, timestamp });
           if (messageTurn && native.kind === 'item/completed' && item.type === 'agentMessage' && phase !== 'commentary') {
             lastAnswer.set(messageTurn, item.id);
           }
@@ -723,13 +716,14 @@ export function foldRemoteEvents(
   }
 
   const runnerScope = coreEvents.find((e) => e.runner_id)?.runner_id ?? 'remote';
-  const scope = `${runnerScope}::${hubSessionId}`;
+  const scope = `${runnerScope}::${hubSessionId}::`;
   const notices = new Map<string, 'completed' | 'failed'>();
   history.forEach((entry, index) => {
     const id = scope + (entry.id || `history-${index}`);
-    if (entry.kind === 'message' && (entry.turn_id || entry.phase || entry.id?.startsWith('user:'))) {
+    const timestamp = readRemoteTimestamp(entry);
+    if (entry.kind === 'message' && (entry.turn_id || entry.phase || timestamp !== undefined || entry.id?.startsWith('user:'))) {
       const phase = entry.phase === 'commentary' || entry.phase === 'final_answer' ? entry.phase : undefined;
-      messageMeta.set(id, { turnId: entry.turn_id || (entry.id?.startsWith('user:') ? entry.id.slice(5) : undefined), phase });
+      messageMeta.set(id, { turnId: entry.turn_id || (entry.id?.startsWith('user:') ? entry.id.slice(5) : undefined), phase, timestamp });
     }
     if (entry.role === 'system' && entry.kind === 'status') {
       notices.set(id, entry.status === 'failed' ? 'failed' : 'completed');
@@ -747,6 +741,7 @@ export function foldRemoteEvents(
       const meta = messageMeta.get(item.id);
       if (meta?.turnId) mapped.turnId = meta.turnId;
       if (meta?.phase) mapped.phase = meta.phase;
+      if (meta?.timestamp !== undefined) mapped.timestamp = meta.timestamp;
       const duration = durations.get(item.id);
       if (duration !== undefined) mapped.durationMs = Math.max(0, duration - (mapped.turnId && retries.get(mapped.turnId)?.pausedMs || 0));
       return mapped;
@@ -754,17 +749,9 @@ export function foldRemoteEvents(
     commands,
   );
 
-  if (activeTurnId && !items.some(item => item.kind === 'user')) {
-    const accepted = commands.find(record => record.command.hub_session_id === hubSessionId &&
-      record.receipt?.status === 'accepted' && record.receipt.result?.turn?.id === activeTurnId);
-    const prompt = accepted && commandPrompt(accepted);
-    if (accepted && prompt) {
-      const { images, nonImageLabels } = extractCommandAttachmentImages(prompt.attachments);
-      const text = [nonImageLabels.join(' '), prompt.text].filter(Boolean).join('\n');
-      if (images || (text && !isCodexInterruptContext(text))) {
-        items.unshift({ id: accepted.command.client_cmd_id, turnId: activeTurnId, kind: 'user', text, images });
-      }
-    }
+  if (activeTurnId && !interruptedTurns.has(activeTurnId) && !items.some(item => item.kind === 'user')) {
+    const prompt = acceptedTurnPrompt(commands, hubSessionId, activeTurnId);
+    if (prompt) items.unshift(prompt);
   }
   const failure = latestTurnFailure(coreEvents, hubSessionId);
   if (failure?.message && !transientFailure(failure.message, failure.retrying, coreEvents)) {
@@ -790,6 +777,7 @@ export function foldRemoteEvents(
 
   return {
     items,
+    interruptedTurns,
     retry: retries.get(activeTurnId ?? failure?.turnId ?? '') ?? retries.get(''),
     pendingApprovals: approvals,
     pendingQuestions: questions,

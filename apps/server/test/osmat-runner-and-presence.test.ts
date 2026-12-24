@@ -189,16 +189,17 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
     expect(idleRes.suppressedByPcActive).toBeUndefined();
     expect(idleRes.error).toBe('FCM_NOT_CONFIGURED');
 
-    // Identical non-test dispatch within 15s is deduplicated before hitting FCM again
-    const dupRes = await fcm.sendNotification({
+    // Failed dispatches (sent === 0) must NOT poison the 15s dedup cache; retry still reaches credential check honestly
+    const retryRes = await fcm.sendNotification({
       title: '任务完成',
       body: '离开电脑后应恢复推送',
       type: 'reply',
       sessionId: 'sess-dedup-1',
       suppressWhenPcActive: true,
     });
-    expect(dupRes.ok).toBe(true);
-    expect(dupRes.skippedReason).toBe('deduplicated');
+    expect(retryRes.ok).toBe(false);
+    expect(retryRes.error).toBe('FCM_NOT_CONFIGURED');
+    expect(retryRes.skippedReason).toBeUndefined();
   });
 
   it('exposes /v1/desktop/osmat-runner/*, /v1/desktop/presence, and /v1/osmat-runner/local-sessions over HTTP', async () => {
@@ -314,7 +315,7 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
       expect(postTimeoutStatus.running).toBe(false);
       expect(postTimeoutStatus.pid).toBeNull();
     } finally {
-      sidecar.shutdown();
+      await sidecar.shutdown();
     }
   });
 
@@ -403,7 +404,7 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
     } finally {
       shared.close();
       await sidecar.stop();
-      sidecar.shutdown();
+      await sidecar.shutdown();
     }
     expect(await liveCodexEndpoint(legacyDir)).toBeNull();
   });
@@ -431,7 +432,15 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
         const u = String(url);
         const auth = ((init?.headers ?? {}) as Record<string, string>).Authorization ?? '';
         if (u.endsWith('/api/status')) {
-          return new Response(JSON.stringify({ ok: true }), { status: auth === `Bearer ${LIVE_TOK}` ? 200 : 401 });
+          return auth === `Bearer ${LIVE_TOK}`
+            ? new Response(JSON.stringify({ type: 'status', result: { host_generation: 'gen-dualtok' } }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              })
+            : new Response(JSON.stringify({ error: 'unauthorized' }), {
+                status: 401,
+                headers: { 'Content-Type': 'application/json' },
+              });
         }
         if (u.endsWith('/')) {
           return auth === `Bearer ${LIVE_TOK}`
@@ -462,7 +471,12 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
       agentHubHomeDir: legacyDir,
       fetchImpl: (async (url: string | URL | Request) => {
         const u = String(url);
-        if (u.endsWith('/api/status')) return new Response('unauthorized', { status: 401 });
+        if (u.endsWith('/api/status')) {
+          return new Response(JSON.stringify({ error: 'unauthorized' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
         if (u.endsWith('/')) return new Response('unauthorized', { status: 401 });
         return new Response(JSON.stringify({ message: 'Invalid local runner token' }), {
           status: 401,
@@ -474,5 +488,307 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
     expect(rejected.ok).toBe(false);
     expect(rejected.error).toBe('HTTP_401');
     expect(rejected.message).toBe('Invalid local runner token');
+  });
+
+  it('enforces single-supervisor guard under OSMAT_RUNNER_SUPERVISED_BY_HOST=1 and reports port conflict ahead of host guard', async () => {
+    const root = makeTmp('osmat-runner-host-guard-');
+    const osmatRunnerDir = join(root, '.Osmat', 'runner');
+    mkdirSync(osmatRunnerDir, { recursive: true });
+    const pidLogFile = join(root, 'unexpected-spawn.log');
+    writeFileSync(
+      join(root, 'web'),
+      `const fs = require('node:fs');\nfs.appendFileSync(${JSON.stringify(pidLogFile)}, String(process.pid) + '\\n');\nsetInterval(() => {}, 1000);\n`,
+      'utf8',
+    );
+    vi.stubEnv('OSMAT_RUNNER_SUPERVISED_BY_HOST', '1');
+
+    let mode: 'offline' | 'decoy' | 'runner' = 'offline';
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: root,
+      runnerBinPath: process.execPath,
+      port: 14203,
+      osmatRunnerDir,
+      agentHubHomeDir: join(root, '.agenthub'),
+      fetchImpl: (async (url: string | URL | Request) => {
+        if (mode === 'offline') throw new Error('ECONNREFUSED');
+        if (mode === 'decoy') {
+          return new Response('<html>decoy</html>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+        }
+        if (String(url).endsWith('/api/status')) {
+          return Response.json({ type: 'status', result: { host_generation: 'tauri-host-gen' } });
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const startSpy = vi.spyOn(sidecar, 'start');
+    const autoStatus = await sidecar.autoStartIfAvailable(root);
+    expect(autoStatus.running).toBe(false);
+    expect(autoStatus.supervisedBy).toBe('tauri-host');
+    expect(startSpy).not.toHaveBeenCalled();
+
+    const blocked = await sidecar.start(root);
+    expect(blocked.ok).toBe(false);
+    expect(blocked.statusCode).toBe(409);
+    expect(blocked.error).toBe('RUNNER_SUPERVISED_BY_HOST');
+    expect(blocked.status.supervisedBy).toBe('tauri-host');
+    expect(existsSync(pidLogFile)).toBe(false);
+
+    // Port conflict must take precedence over RUNNER_SUPERVISED_BY_HOST so users see the actual conflict
+    mode = 'decoy';
+    const conflict = await sidecar.start(root);
+    expect(conflict.ok).toBe(false);
+    expect(conflict.statusCode).toBe(409);
+    expect(conflict.error).toBe('RUNNER_PORT_CONFLICT');
+    expect(existsSync(pidLogFile)).toBe(false);
+
+    mode = 'runner';
+    const reused = await sidecar.start(root);
+    expect(reused.ok).toBe(true);
+    expect(reused.statusCode).toBe(200);
+    expect(reused.status.state).toBe('external_running');
+    expect(reused.status.pid).toBeNull();
+    expect(reused.status.supervisedBy).toBe('tauri-host');
+    expect(existsSync(pidLogFile)).toBe(false);
+
+    const stopRes = await sidecar.stop();
+    expect(stopRes.ok).toBe(false);
+    expect(stopRes.statusCode).toBe(409);
+    expect(stopRes.error).toBe('EXTERNAL_RUNNER_PROTECTED');
+  });
+
+  it('autoBindToGateway waits past 2.5s under OSMAT_RUNNER_SUPERVISED_BY_HOST=1 and succeeds when runner comes online at 3.1s', async () => {
+    const root = makeTmp('osmat-runner-boot-wait-');
+    const osmatRunnerDir = join(root, '.Osmat', 'runner');
+    mkdirSync(osmatRunnerDir, { recursive: true });
+    vi.stubEnv('OSMAT_RUNNER_SUPERVISED_BY_HOST', '1');
+
+    const startedAt = Date.now();
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: root,
+      port: 14204,
+      osmatRunnerDir,
+      agentHubHomeDir: join(root, '.agenthub'),
+      hostSupervisedWaitMs: 9_000,
+      fetchImpl: (async (url: string | URL | Request) => {
+        const u = String(url);
+        if (Date.now() - startedAt < 3_100) {
+          throw new Error('ECONNREFUSED');
+        }
+        if (u.endsWith('/api/status')) {
+          return Response.json({ type: 'status', result: { host_generation: 'cold-boot-gen' } });
+        }
+        if (u.endsWith('/')) {
+          return new Response('<script>csrfToken: "abcdef0123456789abcdef0123456789"</script>', { status: 200 });
+        }
+        if (u.endsWith('/api/device/bind')) {
+          return Response.json({ ok: true, binding: { device_id: 'dev-boot-wait-3100' } });
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const bound = await sidecar.autoBindToGateway('https://hub.example.test', 'BIND-3100');
+    expect(bound.ok).toBe(true);
+    expect(bound.deviceId).toBe('dev-boot-wait-3100');
+    expect(bound.status.state).toBe('external_running');
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(3_050);
+  }, 10_000);
+
+  it('rejects non-runner HTTP occupants (including generic {ok:true}) with RUNNER_PORT_CONFLICT while protecting genuine runners', async () => {
+    const root = makeTmp('osmat-runner-conflict-');
+    const osmatRunnerDir = join(root, '.Osmat', 'runner');
+    const legacyDir = join(root, '.agenthub');
+    mkdirSync(osmatRunnerDir, { recursive: true });
+    const fakeBin = join(osmatRunnerDir, process.platform === 'win32' ? 'osmat-runner.exe' : 'osmat-runner');
+    writeFileSync(fakeBin, 'stub', 'utf8');
+
+    const decoyCases: Array<{ name: string; buildResponse: () => Response }> = [
+      {
+        name: 'HTML 200',
+        buildResponse: () => new Response('<html><body>Decoy App</body></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        }),
+      },
+      {
+        name: 'non-runner JSON 200',
+        buildResponse: () => new Response(JSON.stringify({ service: 'unrelated-api', healthy: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      },
+      {
+        name: 'generic {ok:true} JSON health check',
+        buildResponse: () => new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      },
+      {
+        name: 'HTML 401',
+        buildResponse: () => new Response('<h1>Unauthorized</h1>', {
+          status: 401,
+          headers: { 'Content-Type': 'text/html' },
+        }),
+      },
+      {
+        name: 'non-runner 404',
+        buildResponse: () => new Response('Not Found', {
+          status: 404,
+          headers: { 'Content-Type': 'text/plain' },
+        }),
+      },
+      {
+        name: 'non-runner 500',
+        buildResponse: () => new Response('Internal Server Error', {
+          status: 500,
+          headers: { 'Content-Type': 'text/plain' },
+        }),
+      },
+    ];
+
+    for (const tc of decoyCases) {
+      const sidecar = new AgentHubRunnerSidecarManager({
+        runnerBinPath: fakeBin,
+        port: 14210,
+        defaultWorkspaceRoot: root,
+        osmatRunnerDir,
+        agentHubHomeDir: legacyDir,
+        fetchImpl: (async () => tc.buildResponse()) as typeof fetch,
+      });
+      const status = await sidecar.getStatus(true);
+      expect(status.state, tc.name).toBe('stopped');
+      expect(status.running, tc.name).toBe(false);
+      expect(status.lastError, tc.name).toContain('127.0.0.1:14210');
+
+      const started = await sidecar.start(root);
+      expect(started.ok, tc.name).toBe(false);
+      expect(started.statusCode, tc.name).toBe(409);
+      expect(started.error, tc.name).toBe('RUNNER_PORT_CONFLICT');
+
+      const stopped = await sidecar.stop();
+      expect(stopped.ok, tc.name).toBe(true);
+      expect(stopped.statusCode, tc.name).toBe(200);
+    }
+
+    const genuineCases: Array<{ name: string; buildResponse: () => Response }> = [
+      {
+        name: 'genuine runner JSON 200',
+        buildResponse: () => new Response(
+          JSON.stringify({ type: 'status', result: { host_generation: 'gen-ext-1', remote_connected: true } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      },
+      {
+        name: 'genuine runner JSON 401',
+        buildResponse: () => new Response(
+          JSON.stringify({ error: 'unauthorized' }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } },
+        ),
+      },
+      {
+        name: 'genuine runner JSON 403 csrf_required',
+        buildResponse: () => new Response(
+          JSON.stringify({ error: 'csrf_required' }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } },
+        ),
+      },
+    ];
+
+    for (const tc of genuineCases) {
+      const sidecar = new AgentHubRunnerSidecarManager({
+        runnerBinPath: fakeBin,
+        port: 14211,
+        defaultWorkspaceRoot: root,
+        osmatRunnerDir,
+        agentHubHomeDir: legacyDir,
+        fetchImpl: (async () => tc.buildResponse()) as typeof fetch,
+      });
+      const status = await sidecar.getStatus(true);
+      expect(status.state, tc.name).toBe('external_running');
+      expect(status.running, tc.name).toBe(true);
+      expect(status.lastError, tc.name).toBeNull();
+
+      const stopped = await sidecar.stop();
+      expect(stopped.ok, tc.name).toBe(false);
+      expect(stopped.statusCode, tc.name).toBe(409);
+      expect(stopped.error, tc.name).toBe('EXTERNAL_RUNNER_PROTECTED');
+    }
+  });
+
+  it('aborts in-flight start during shutdown with zero orphan PIDs and rejects late starts with 503', async () => {
+    const wsDir = makeTmp('osmat-runner-shutdown-race-');
+    const pidFile = join(wsDir, 'spawned.log');
+    writeFileSync(join(wsDir, 'web'), `require('node:fs').appendFileSync(${JSON.stringify(pidFile)}, process.pid + '\\n'); setInterval(() => {}, 1000);\n`, 'utf8');
+    let probeEntered!: () => void;
+    let releaseProbe!: () => void;
+    const probeEnteredP = new Promise<void>((r) => { probeEntered = r; });
+    const releaseProbeP = new Promise<void>((r) => { releaseProbe = r; });
+    let firstProbe = true;
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: wsDir,
+      runnerBinPath: process.execPath,
+      port: 0,
+      startupTimeoutMs: 500,
+      osmatRunnerDir: join(wsDir, '.osmat-runner'),
+      agentHubHomeDir: join(wsDir, '.ah-home'),
+      fetchImpl: (async () => {
+        if (firstProbe) {
+          firstProbe = false;
+          probeEntered();
+          await releaseProbeP;
+        }
+        throw new Error('ECONNREFUSED');
+      }) as typeof fetch,
+    });
+
+    const startP = sidecar.start(wsDir);
+    await probeEnteredP;
+    const shutdowns = [sidecar.shutdown(), sidecar.shutdown()];
+    releaseProbe();
+    const [startRes] = await Promise.all([startP, ...shutdowns]);
+
+    expect(startRes).toMatchObject({ ok: false, statusCode: 503, error: 'RUNNER_SHUTTING_DOWN' });
+    expect(existsSync(pidFile)).toBe(false);
+    expect(await sidecar.start(wsDir)).toMatchObject({ ok: false, statusCode: 503, error: 'RUNNER_SHUTTING_DOWN' });
+  });
+
+  it('forces a live probe on stop() so an exited external runner does not return stale 409 within cache TTL', async () => {
+    const root = makeTmp('osmat-runner-stop-live-');
+    let externalAlive = true;
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: root,
+      runnerBinPath: process.execPath,
+      port: 14212,
+      osmatRunnerDir: join(root, '.osmat-runner'),
+      agentHubHomeDir: join(root, '.ah-home'),
+      fetchImpl: (async () => {
+        if (!externalAlive) throw new Error('ECONNREFUSED');
+        return Response.json({ type: 'status', result: { host_generation: 'gen-live-1', remote_connected: true } });
+      }) as typeof fetch,
+    });
+
+    expect((await sidecar.getStatus(true)).state).toBe('external_running');
+    externalAlive = false;
+    const stopped = await sidecar.stop();
+    expect(stopped).toMatchObject({ ok: true, statusCode: 200 });
+    expect(stopped.status.state).toBe('stopped');
+  });
+
+  it('deduplicates concurrent server.shutdown() calls and completes sidecar cleanup on ERR_SERVER_NOT_RUNNING', async () => {
+    const root = makeTmp('osmat-server-shutdown-');
+    const server = createOsmatServer({ dataDir: join(root, 'data'), workspaceRoot: root, autoStartRunner: false });
+    await server.start(0, '127.0.0.1');
+    const origClose = server.close.bind(server);
+    const sidecarSpy = vi.spyOn(server.runnerSidecar, 'shutdown');
+    const closeSpy = vi.spyOn(server, 'close').mockImplementation((cb?: (err?: Error) => void) => {
+      origClose(() => cb?.(Object.assign(new Error('Server is not running.'), { code: 'ERR_SERVER_NOT_RUNNING' })));
+      return server;
+    });
+
+    await Promise.all([server.shutdown(), server.shutdown()]);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(sidecarSpy).toHaveBeenCalledTimes(1);
   });
 });

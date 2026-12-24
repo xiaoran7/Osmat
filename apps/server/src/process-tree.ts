@@ -4,43 +4,40 @@
  * Author: Tanner
  */
 import { execFile, type ChildProcess } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 
-function execQuick(bin: string, args: string[], timeout = 2_500): Promise<void> {
-  return new Promise((done) => {
-    execFile(bin, args, { windowsHide: true, timeout, maxBuffer: 256 * 1024 }, () => {
-      done();
-    });
-  });
+const taskkill = promisify(execFile);
+
+function signalProcess(target: number, signal: 0 | 'SIGKILL'): boolean {
+  try {
+    return process.kill(target, signal);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ESRCH') return false;
+    throw err;
+  }
 }
 
-export async function killProcessTreeSafe(
-  pid: number | null,
-  child?: ChildProcess | null,
-): Promise<void> {
-  try {
-    child?.stdin?.end();
-  } catch {
-    // ignore
-  }
-  if (pid && pid > 0) {
-    if (process.platform === 'win32') {
-      await execQuick('taskkill.exe', ['/PID', String(pid), '/T', '/F'], 2_500);
-    } else {
-      try {
-        process.kill(-pid, 'SIGKILL');
-      } catch {
-        // ignore
-      }
-      try {
-        process.kill(pid, 'SIGKILL');
-      } catch {
-        // ignore
-      }
+export async function killProcessTreeSafe(pid: number | null, child?: ChildProcess | null): Promise<void> {
+  const target = pid ?? child?.pid;
+  if (!target || target <= 0) return;
+  const windows = process.platform === 'win32';
+  const exited = () => child && (child.exitCode !== null || child.signalCode !== null);
+  if (windows) {
+    if (exited()) return;
+    try {
+      await taskkill('taskkill.exe', ['/PID', String(target), '/T', '/F'], { windowsHide: true, timeout: 10_000 });
+    } catch (err) {
+      if (signalProcess(target, 0)) throw err;
     }
+  } else {
+    // A detached shell may exit before the last process in its group.
+    if (!signalProcess(-target, 'SIGKILL') && !exited()) signalProcess(target, 'SIGKILL');
   }
-  try {
-    child?.kill('SIGKILL');
-  } catch {
-    // ignore
+
+  const deadline = Date.now() + 2_500;
+  while (signalProcess(target, 0) || (!windows && signalProcess(-target, 0)) || (child && !exited())) {
+    if (Date.now() >= deadline) throw new Error(`Timed out waiting for process tree ${target} to exit.`);
+    await delay(20);
   }
 }

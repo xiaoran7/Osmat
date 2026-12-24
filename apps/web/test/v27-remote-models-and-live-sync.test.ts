@@ -9,9 +9,10 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentHubComposer } from '../src/components/AgentHubComposer';
 import { parseSharedComposer } from '../src/lib/agenthubRemoteClient';
-import { syncSessionChoice } from '../src/state/remoteSessionPreferences';
+import { resetRemotePreferenceStateForTest, syncSessionChoice } from '../src/state/remoteSessionPreferences';
 import { COMPOSER_PERMISSIONS } from '../src/lib/composerPermissions';
-import { ComposerEffortOptions } from '../src/components/ComposerEffortOptions';
+import { ComposerPermissionButton } from '../src/components/ComposerToolbar';
+import { ComposerEffortOptions, ComposerModelControl } from '../src/components/ComposerEffortOptions';
 import { OsmatRemoteComposer } from '../src/components/OsmatRemoteComposer';
 import { I18nProvider, MESSAGES } from '../src/i18n/messages';
 import {
@@ -36,10 +37,12 @@ import {
   composerKey, localComposerDefaults, rememberLocalMode, rememberLocalModel,
 } from '../src/state/composerPreferences';
 import {
-  readRemoteChoice, readWelcomeTarget, rememberedFolderLaunch, rememberRemoteSession, resolveRemoteChoice, restoreRemoteTarget,
+  readRemoteChoice, readWelcomeTarget, reconcilePendingRemotePermission, rememberedFolderLaunch, rememberRemoteSession,
+  resolveRemoteChoice, restoreRemoteTarget,
 } from '../src/state/useRemoteComposerPreferences';
 import { mergeHelloRunners, mergeSlimRunnersWithoutFlash, stabilizeSessions, type AgentHubGlobalStore } from '../src/state/agentHubDiff';
 import type { OsmatProductStore } from '../src/types/product';
+import { createImeCompositionGuard } from '../src/utils/useImeCompositionGuard';
 
 function makeRunner(overrides: Partial<RemoteRunnerInfo> = {}): RemoteRunnerInfo {
   return {
@@ -97,13 +100,17 @@ describe('New conversation preferences', () => {
   } as unknown as OsmatProductStore;
 
   beforeEach(() => {
+    resetRemotePreferenceStateForTest();
     const storage = () => {
       const data = new Map<string, string>();
       return { getItem: (key: string) => data.get(key) ?? null, setItem: (key: string, value: string) => data.set(key, value) };
     };
     vi.stubGlobal('window', { localStorage: storage(), sessionStorage: storage(), location: new URL('http://localhost/') });
   });
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    resetRemotePreferenceStateForTest();
+    vi.unstubAllGlobals();
+  });
 
   it('keeps local agent, workspace, model and effort separate from history and project permissions', () => {
     window.localStorage.setItem(composerKey('workspace'), '/two');
@@ -213,6 +220,36 @@ describe('New conversation preferences', () => {
     expect(resolveRemoteChoice({ ...choice, model: '', effort: 'gone' }, options).effectiveEffort).toBe('');
     expect(resolveRemoteChoice({ ...choice, model: '' }, options).effectiveEffort).toBe('high');
   });
+
+  it('preserves pending permissionMode chosen before folder selection and discards it on agent switch', () => {
+    const pending = { runnerId: 'pc-online', agent: 'codex', permissionMode: 'auto' as const };
+    const stillEmpty = reconcilePendingRemotePermission(
+      { runnerId: 'pc-online', agent: 'codex', workspacePath: '' }, '', pending,
+    );
+    expect(stillEmpty.choice.permissionMode).toBe('auto');
+    expect(stillEmpty.nextPending).toEqual(pending);
+
+    const afterFolder = reconcilePendingRemotePermission(
+      { runnerId: 'pc-online', agent: 'codex', workspacePath }, '', pending,
+    );
+    expect(afterFolder.choice.permissionMode).toBe('auto');
+    expect(afterFolder.nextPending).toBeNull();
+    expect(window.localStorage.getItem(composerKey('permission', 'default', 'pc-online', 'codex', workspacePath))).toBe('auto');
+
+    const afterDotFolder = reconcilePendingRemotePermission(
+      { runnerId: 'pc-online', agent: 'codex', workspacePath: 'ws-other-2' }, '.', {
+        runnerId: 'pc-online', agent: 'codex', permissionMode: 'auto',
+      },
+    );
+    expect(afterDotFolder.choice.permissionMode).toBe('auto');
+    expect(window.localStorage.getItem(composerKey('permission', 'default', 'pc-online', 'codex', 'ws-other-2'))).toBe('auto');
+
+    const switchedAgent = reconcilePendingRemotePermission(
+      { runnerId: 'pc-online', agent: 'claude_code', workspacePath }, '', pending,
+    );
+    expect(switchedAgent.choice.permissionMode).toBe('bypassPermissions');
+    expect(switchedAgent.nextPending).toBeNull();
+  });
 });
 
 describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
@@ -279,6 +316,22 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
     expect(formatRemoteModelTriggerLabel('gpt-5.4', codexOpts)).toBe('GPT-5.4');
     expect(formatRemoteModelTriggerLabel('', codexOpts, 'o3')).toBe('o3');
     expect(COMPOSER_PERMISSIONS.map((option) => option.id)).toEqual(['auto', 'bypassPermissions']);
+  });
+
+  it('keeps model, effort and permission in accessible names even when their spans collapse', () => {
+    for (const isEn of [true, false]) {
+      const props = { isEn, open: false, isMobile: false, onToggle: () => {}, onSelect: () => {} };
+      const model = renderToStaticMarkup(createElement(ComposerModelControl, {
+        ...props, modelLabel: 'o3', value: 'high', supported: ['high'],
+        composerCardRef: { current: null }, children: () => null,
+      }));
+      const permission = renderToStaticMarkup(createElement(ComposerPermissionButton, {
+        isEn, mode: 'bypassPermissions', open: false, onClick: () => {},
+      }));
+      expect(model).toContain(isEn ? 'aria-label="Select model · Thinking effort · o3 · High"' : 'aria-label="选择模型 · 思考强度 · o3 · 高"');
+      expect(permission).toContain(isEn ? 'aria-label="Permissions · Bypass"' : 'aria-label="权限 · 跳过审批"');
+      expect(model + permission).not.toContain('aria-description=');
+    }
   });
 
   it('keeps the model’s effort order and discards stale selections', () => {
@@ -430,7 +483,7 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
       setComposerText: () => {},
       clearQuotes: () => {},
       pushToast: () => {},
-      sendPrompt: async () => {},
+      sendPrompt: async () => true,
     } as unknown as OsmatProductStore;
 
     const mockAgentHub = {
@@ -497,8 +550,9 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
       ),
     );
 
-    expect(html).toContain('选择 Agent');
-    expect(html).toContain('aria-label="选择模型 · 思考强度"');
+    expect(html).toContain('aria-label="选择 Agent · Codex"');
+    expect(html).toContain('aria-label="选择项目目录 · demo-pc · DemoSpace"');
+    expect(html).toContain('aria-label="选择模型 · 思考强度 · 默认模型');
     expect(html).toContain('默认模型');
     expect(html).not.toContain('is-effort');
     expect(html).toContain('权限');
@@ -546,12 +600,12 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
       }),
     );
 
-    expect(html).toContain('aria-label="选择模型 · 思考强度"');
+    expect(html).toContain('aria-label="选择模型 · 思考强度 · o3');
     expect(html).toContain('o3');
   });
 
   it('resolves wire ws-* workspace IDs, formats invalid_field cleanly, and excludes duplicate Osmat on local desktop runner', () => {
-    const validWsId = 'ws-Demospace-00c635a8e14d1949';
+    const validWsId = 'ws-Demospace-0123456789abcdef';
     const localRunner = makeRunner({
       localDirect: true,
       workspaces: [validWsId],
@@ -596,5 +650,21 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
 
     const mobileRemoteChoices = resolveRunnerRemoteAgents(localRunner, { excludeOsmat: false });
     expect(mobileRemoteChoices.some((c) => c.brandId === 'osmat')).toBe(true);
+  });
+
+  it('resets shared IME composition guard on session/scope switch and submit so Enter-to-send never sticks', () => {
+    let nowMs = 1000;
+    const guard = createImeCompositionGuard({ now: () => nowMs });
+
+    guard.onCompositionStart();
+    expect(guard.isComposingKeyEvent({ key: 'Enter', timeStamp: 1010, nativeEvent: { isComposing: false } })).toBe(true);
+    guard.reset();
+    expect(guard.isComposingKeyEvent({ key: 'Enter', timeStamp: 1015, nativeEvent: { isComposing: false } })).toBe(false);
+
+    guard.onCompositionStart();
+    guard.onCompositionEnd({ timeStamp: 1050 });
+    guard.reset();
+    nowMs = 1060;
+    expect(guard.isComposingKeyEvent({ key: 'Enter', timeStamp: 1060, nativeEvent: { isComposing: false } })).toBe(false);
   });
 });

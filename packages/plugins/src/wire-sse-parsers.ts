@@ -1,4 +1,5 @@
 import type { WireStopReason, WireStreamEvent, WireThinkingBlock, WireTokenUsage, WireToolCall } from '@osmat/protocol';
+import { forEachJsonSsePayload } from './wire-protocol-helpers.js';
 
 /**
  * Pure Web-standard (`ReadableStream` + `TextDecoder`) SSE frame reader and
@@ -8,7 +9,11 @@ import type { WireStopReason, WireStreamEvent, WireThinkingBlock, WireTokenUsage
  */
 
 export interface RawSseFrame { event?: string; data: string }
-export interface SseParserContext { markFirstDelta: () => void; onEvent?: (event: WireStreamEvent) => void }
+export interface SseParserContext {
+  markFirstDelta: () => void;
+  onEvent?: (event: WireStreamEvent) => void;
+  tools?: readonly { name: string }[];
+}
 export interface ProtocolParseOutcome {
   text: string;
   thinking: string;
@@ -23,7 +28,7 @@ export interface ProtocolParseOutcome {
 }
 
 export function createEmptyWireUsage(): WireTokenUsage {
-  return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reported: false };
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -70,6 +75,7 @@ export async function consumeSseStream(
   const reader = stream.getReader();
   const decoder = new TextDecoder('utf-8');
   const pendingLineParts: string[] = [];
+  let pendingCr = false;
   let currentEvent: string | undefined;
   const dataLines: string[] = [];
 
@@ -86,12 +92,9 @@ export async function consumeSseStream(
     }
   };
 
-  const processLine = (rawLine: string): void => {
-    const lineLen = rawLine.length;
-    const end = lineLen > 0 && rawLine.charCodeAt(lineLen - 1) === 13 ? lineLen - 1 : lineLen;
-    if (end === 0) return flushFrame();
-    if (rawLine.charCodeAt(0) === 58) return; // ':' comment line
-    const line = end === lineLen ? rawLine : rawLine.slice(0, end);
+  const processLine = (line: string): void => {
+    if (line.length === 0) return flushFrame();
+    if (line.charCodeAt(0) === 58) return; // ':' comment line
     const colonIdx = line.indexOf(':');
     const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
     const valStart = colonIdx === -1 ? line.length : (line.charCodeAt(colonIdx + 1) === 32 ? colonIdx + 2 : colonIdx + 1);
@@ -100,26 +103,38 @@ export async function consumeSseStream(
     else if (field === 'event') currentEvent = value.trim();
   };
 
-  const feedChunk = (decoded: string): void => {
-    if (decoded.length === 0) return;
-    let start = 0;
-    let nlIdx = decoded.indexOf('\n');
-    if (nlIdx === -1) {
-      pendingLineParts.push(decoded);
-      return;
-    }
+  const emitLine = (segment: string): void => {
     if (pendingLineParts.length > 0) {
-      if (nlIdx > 0) pendingLineParts.push(decoded.slice(0, nlIdx));
+      if (segment.length > 0) pendingLineParts.push(segment);
       const fullLine = pendingLineParts.length === 1 ? pendingLineParts[0]! : pendingLineParts.join('');
       pendingLineParts.length = 0;
       processLine(fullLine);
-      start = nlIdx + 1;
-      nlIdx = decoded.indexOf('\n', start);
+    } else {
+      processLine(segment);
     }
-    while (nlIdx !== -1) {
-      processLine(decoded.slice(start, nlIdx));
-      start = nlIdx + 1;
-      nlIdx = decoded.indexOf('\n', start);
+  };
+
+  const feedChunk = (decoded: string): void => {
+    if (decoded.length === 0) return;
+    let start = 0;
+    if (pendingCr) {
+      pendingCr = false;
+      if (decoded.charCodeAt(0) === 10) start = 1;
+    }
+    for (let i = start; i < decoded.length; i += 1) {
+      const ch = decoded.charCodeAt(i);
+      if (ch === 10) {
+        emitLine(decoded.slice(start, i));
+        start = i + 1;
+      } else if (ch === 13) {
+        emitLine(decoded.slice(start, i));
+        if (i + 1 < decoded.length) {
+          if (decoded.charCodeAt(i + 1) === 10) i += 1;
+        } else {
+          pendingCr = true;
+        }
+        start = i + 1;
+      }
     }
     if (start < decoded.length) {
       pendingLineParts.push(decoded.slice(start));
@@ -210,13 +225,18 @@ function createTurnCollector(ctx: SseParserContext) {
       ctx.onEvent?.({ type: 'tool_call_ready', call });
     },
     updateUsage(inp?: unknown, out?: unknown, read?: unknown, write?: unknown, separateCache = false): void {
-      if (typeof inp === 'number') state.usage.inputTokens = inp;
-      if (typeof out === 'number') state.usage.outputTokens = out;
-      if (typeof read === 'number') state.usage.cacheReadTokens = read;
-      if (typeof write === 'number') state.usage.cacheWriteTokens = write;
-      if (typeof read === 'number' || state.usage.cacheInputTokens !== undefined) {
-        const { inputTokens, cacheReadTokens, cacheWriteTokens } = state.usage;
-        state.usage.cacheInputTokens = inputTokens + (separateCache ? cacheReadTokens + cacheWriteTokens : 0);
+      let hasNumeric = false;
+      if (typeof inp === 'number') { state.usage.inputTokens = inp; hasNumeric = true; }
+      if (typeof out === 'number') { state.usage.outputTokens = out; hasNumeric = true; }
+      if (typeof read === 'number') { state.usage.cacheReadTokens = read; hasNumeric = true; }
+      if (typeof write === 'number') { state.usage.cacheWriteTokens = write; hasNumeric = true; }
+      if (!hasNumeric) return;
+      state.usage.reported = true;
+      const { inputTokens, cacheReadTokens, cacheWriteTokens } = state.usage;
+      const totalPrompt = inputTokens + (separateCache ? cacheReadTokens + cacheWriteTokens : 0);
+      state.usage.totalInputTokens = totalPrompt;
+      if (typeof read === 'number' || typeof write === 'number' || state.usage.cacheInputTokens !== undefined) {
+        state.usage.cacheInputTokens = totalPrompt;
       }
       ctx.onEvent?.({ type: 'usage', usage: { ...state.usage } });
     },
@@ -231,19 +251,6 @@ function createTurnCollector(ctx: SseParserContext) {
   };
 }
 
-function isDoneSentinel(data: string): boolean {
-  return data.length <= 16 && (data === '[DONE]' || data.trim() === '[DONE]');
-}
-
-function parseJsonFrame(frame: RawSseFrame, skipDoneCheck = false): Record<string, unknown> | undefined {
-  if (!skipDoneCheck && isDoneSentinel(frame.data)) return undefined;
-  try {
-    return asRecord(JSON.parse(frame.data));
-  } catch {
-    return undefined;
-  }
-}
-
 export async function parseAnthropicMessagesSse(
   stream: ReadableStream<Uint8Array>,
   ctx: SseParserContext,
@@ -252,118 +259,155 @@ export async function parseAnthropicMessagesSse(
 ): Promise<ProtocolParseOutcome> {
   const col = createTurnCollector(ctx);
   const activeTools = new Map<number, { id: string; name: string; chunks: string[]; initialInput?: unknown }>();
-  const activeThinking = new Map<number, { thinking: string; signature: string }>();
-  const thinkingBlocks: WireThinkingBlock[] = [];
+  const activeThinking = new Map<number, { thinking: string; signature: string; seq: number }>();
+  const orderedThinkingBlocks: Array<{ index: number; seq: number; block: WireThinkingBlock }> = [];
+  let thinkingSeq = 0;
 
   const applyUsage = (rawUsage: unknown): void => {
     const u = asRecord(rawUsage);
     if (u) col.updateUsage(u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens, true);
   };
 
+  let sawAnyFrame = false;
   let sawMessageStart = false;
   let sawTerminalStop = false;
 
   await consumeSseStream(stream, (frame) => {
-    const payload = parseJsonFrame(frame);
-    if (!payload) return;
-    const ev = frame.event || nonEmptyStr(payload.type);
-    const idx = typeof payload.index === 'number' ? payload.index : 0;
+    if (frame.event === 'ping') return;
+    forEachJsonSsePayload(frame.data, (payload) => {
+      const ev = nonEmptyStr(payload.type) || frame.event;
+      if (ev === 'ping') return;
+      sawAnyFrame = true;
+      const idx = typeof payload.index === 'number' ? payload.index : 0;
 
-    if (ev === 'message_start') {
-      sawMessageStart = true;
-      const msg = asRecord(payload.message);
-      if (nonEmptyStr(msg?.model)) col.state.payloadModel = String(msg?.model);
-      applyUsage(msg?.usage);
-    } else if (ev === 'content_block_start') {
-      const block = asRecord(payload.content_block);
-      if (block?.type === 'text') col.addText(block.text);
-      else if (block?.type === 'thinking') {
-        const initThinking = typeof block.thinking === 'string' ? block.thinking : '';
-        const initSig = typeof block.signature === 'string' ? block.signature : '';
-        activeThinking.set(idx, { thinking: initThinking, signature: initSig });
-        col.addThinking(initThinking);
-      } else if (block?.type === 'redacted_thinking' && typeof block.data === 'string' && block.data) {
-        col.state.redactedThinking = block.data;
-        thinkingBlocks.push({ type: 'redacted_thinking', data: block.data });
-      } else if (block?.type === 'tool_use') {
-        ctx.markFirstDelta();
-        activeTools.set(idx, {
-          id: nonEmptyStr(block.id, `toolu_${idx}`),
-          name: nonEmptyStr(block.name, 'unknown'),
-          chunks: [],
-          initialInput: block.input,
-        });
-      }
-    } else if (ev === 'content_block_delta') {
-      const delta = asRecord(payload.delta);
-      if (delta?.type === 'text_delta') col.addText(delta.text);
-      else if (delta?.type === 'thinking_delta') {
-        col.addThinking(delta.thinking);
-        if (typeof delta.thinking === 'string') {
+      if (ev === 'message_start') {
+        sawMessageStart = true;
+        const msg = asRecord(payload.message);
+        if (nonEmptyStr(msg?.model)) col.state.payloadModel = String(msg?.model);
+        applyUsage(msg?.usage);
+      } else if (ev === 'content_block_start') {
+        const block = asRecord(payload.content_block);
+        if (block?.type === 'text') col.addText(block.text);
+        else if (block?.type === 'thinking') {
+          const initThinking = typeof block.thinking === 'string' ? block.thinking : '';
+          const initSig = typeof block.signature === 'string' ? block.signature : '';
+          activeThinking.set(idx, { thinking: initThinking, signature: initSig, seq: thinkingSeq++ });
+          col.addThinking(initThinking);
+        } else if (block?.type === 'redacted_thinking' && typeof block.data === 'string' && block.data) {
+          col.state.redactedThinking = block.data;
+          orderedThinkingBlocks.push({
+            index: idx,
+            seq: thinkingSeq++,
+            block: { type: 'redacted_thinking', data: block.data },
+          });
+        } else if (block?.type === 'tool_use') {
+          ctx.markFirstDelta();
+          activeTools.set(idx, {
+            id: nonEmptyStr(block.id, `toolu_${idx}`),
+            name: nonEmptyStr(block.name, 'unknown'),
+            chunks: [],
+            initialInput: block.input,
+          });
+        }
+      } else if (ev === 'content_block_delta') {
+        const delta = asRecord(payload.delta);
+        if (delta?.type === 'text_delta') col.addText(delta.text);
+        else if (delta?.type === 'thinking_delta') {
+          col.addThinking(delta.thinking);
+          if (typeof delta.thinking === 'string') {
+            const tb = activeThinking.get(idx);
+            if (tb) tb.thinking += delta.thinking;
+          }
+        } else if (delta?.type === 'signature_delta' && typeof delta.signature === 'string') {
           const tb = activeThinking.get(idx);
-          if (tb) tb.thinking += delta.thinking;
+          if (tb) {
+            tb.signature += delta.signature;
+          } else if (!col.state.thinkingSignature) {
+            col.state.thinkingSignature = delta.signature;
+          }
+        } else if (delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
+          ctx.markFirstDelta();
+          activeTools.get(idx)?.chunks.push(delta.partial_json);
         }
-      } else if (delta?.type === 'signature_delta' && typeof delta.signature === 'string') {
-        const tb = activeThinking.get(idx);
-        if (tb) {
-          tb.signature += delta.signature;
-        } else if (!col.state.thinkingSignature) {
-          col.state.thinkingSignature = delta.signature;
+      } else if (ev === 'content_block_stop') {
+        const pendingThinking = activeThinking.get(idx);
+        if (pendingThinking) {
+          activeThinking.delete(idx);
+          orderedThinkingBlocks.push({
+            index: idx,
+            seq: pendingThinking.seq,
+            block: {
+              type: 'thinking',
+              thinking: pendingThinking.thinking,
+              ...(pendingThinking.signature ? { signature: pendingThinking.signature } : {}),
+            },
+          });
         }
-      } else if (delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
-        ctx.markFirstDelta();
-        activeTools.get(idx)?.chunks.push(delta.partial_json);
-      }
-    } else if (ev === 'content_block_stop') {
-      const pendingThinking = activeThinking.get(idx);
-      if (pendingThinking) {
-        activeThinking.delete(idx);
-        thinkingBlocks.push({
-          type: 'thinking',
-          thinking: pendingThinking.thinking,
-          ...(pendingThinking.signature ? { signature: pendingThinking.signature } : {}),
-        });
-        if (!col.state.thinkingSignature && pendingThinking.signature) {
-          col.state.thinkingSignature = pendingThinking.signature;
+        const pending = activeTools.get(idx);
+        if (pending) {
+          activeTools.delete(idx);
+          col.addToolCall(pending.id, pending.name, pending.chunks.join(''), pending.initialInput);
         }
-      }
-      const pending = activeTools.get(idx);
-      if (pending) {
-        activeTools.delete(idx);
-        col.addToolCall(pending.id, pending.name, pending.chunks.join(''), pending.initialInput);
-      }
-    } else if (ev === 'message_delta') {
-      const sr = asRecord(payload.delta)?.stop_reason;
-      if (typeof sr === 'string') {
+      } else if (ev === 'message_delta') {
+        const sr = asRecord(payload.delta)?.stop_reason;
+        if (typeof sr === 'string') {
+          sawTerminalStop = true;
+          if (sr === 'refusal') {
+            if (!col.state.streamError) {
+              col.state.streamError = 'Anthropic stream refused response (stop_reason: refusal)';
+            }
+            col.setStop('error');
+          } else {
+            col.setStop(
+              sr === 'max_tokens' || sr === 'model_context_window_exceeded'
+                ? 'length'
+                : sr === 'tool_use'
+                  ? 'tool_use'
+                  : 'end_turn',
+            );
+          }
+        }
+        applyUsage(payload.usage);
+      } else if (ev === 'message_stop') {
         sawTerminalStop = true;
-        col.setStop(sr === 'max_tokens' ? 'length' : sr === 'tool_use' ? 'tool_use' : 'end_turn');
+      } else if (ev === 'error') {
+        col.state.streamError = nonEmptyStr(asRecord(payload.error)?.message) || nonEmptyStr(payload.message, 'Anthropic SSE stream error');
       }
-      applyUsage(payload.usage);
-    } else if (ev === 'message_stop') {
-      sawTerminalStop = true;
-    } else if (ev === 'error') {
-      col.state.streamError = nonEmptyStr(asRecord(payload.error)?.message) || nonEmptyStr(payload.message, 'Anthropic SSE stream error');
-    }
+    });
   }, signal, idleTimeoutMs);
 
-  for (const [, tb] of activeThinking) {
-    thinkingBlocks.push({
-      type: 'thinking',
-      thinking: tb.thinking,
-      ...(tb.signature ? { signature: tb.signature } : {}),
+  for (const [idx, tb] of activeThinking) {
+    orderedThinkingBlocks.push({
+      index: idx,
+      seq: tb.seq,
+      block: {
+        type: 'thinking',
+        thinking: tb.thinking,
+        ...(tb.signature ? { signature: tb.signature } : {}),
+      },
     });
-    if (!col.state.thinkingSignature && tb.signature) {
-      col.state.thinkingSignature = tb.signature;
+  }
+  if (orderedThinkingBlocks.length > 0) {
+    orderedThinkingBlocks.sort((a, b) => (a.index - b.index) || (a.seq - b.seq));
+    col.state.thinkingBlocks = orderedThinkingBlocks.map((entry) => entry.block);
+    if (!col.state.thinkingSignature) {
+      for (const entry of orderedThinkingBlocks) {
+        if (entry.block.type === 'thinking' && entry.block.signature) {
+          col.state.thinkingSignature = entry.block.signature;
+          break;
+        }
+      }
     }
   }
-  if (thinkingBlocks.length > 0) {
-    col.state.thinkingBlocks = thinkingBlocks;
-  }
 
-  if (!col.state.streamError && (activeTools.size > 0 || (sawMessageStart && !sawTerminalStop))) {
+  if (!col.state.streamError && !sawAnyFrame) {
+    col.state.streamError = 'Unexpected EOF: Anthropic SSE stream closed with no events';
+  } else if (!col.state.streamError && (activeTools.size > 0 || (sawMessageStart && !sawTerminalStop))) {
     col.state.streamError = 'Unexpected EOF: Anthropic SSE stream closed before terminal event';
   }
-  for (const [, p] of activeTools) col.addToolCall(p.id, p.name, p.chunks.join(''), p.initialInput);
+  if (!col.state.streamError) {
+    for (const [, p] of activeTools) col.addToolCall(p.id, p.name, p.chunks.join(''), p.initialInput);
+  }
   return col.finish();
 }
 
@@ -375,15 +419,18 @@ export async function parseOpenAiResponsesSse(
 ): Promise<ProtocolParseOutcome> {
   const col = createTurnCollector(ctx);
   const emittedIds = new Set<string>();
+  const callIdByItemId = new Map<string, string>();
   const fallbackCallIdByIdx = new Map<number, string>();
   interface PendingResponseToolItem {
     keys: string[];
     callId: string;
     name: string;
     initialArgs: string;
+    doneArgs?: string;
     chunks: string[];
   }
   const pendingItems = new Map<string, PendingResponseToolItem>();
+  let sawAnyFrame = false;
   let sawResponseLifecycleStart = false;
   let sawResponseTerminal = false;
 
@@ -391,6 +438,24 @@ export async function parseOpenAiResponsesSse(
     if (emittedIds.has(callId)) return;
     emittedIds.add(callId);
     col.addToolCall(callId, name, rawArgs);
+  };
+
+  const resolveToolArgs = (itemArgsRaw: unknown, pending?: PendingResponseToolItem): string => {
+    const itemArgs = nonEmptyStr(itemArgsRaw);
+    const itemTrimmed = itemArgs.trim();
+    const doneArgsRaw = pending?.doneArgs ?? '';
+    const doneTrimmed = doneArgsRaw.trim();
+    const streamedRaw = pending?.chunks.join('') ?? '';
+    const streamedTrimmed = streamedRaw.trim();
+    const initArgs = pending?.initialArgs ?? '';
+    if (itemTrimmed && (itemTrimmed !== '{}' || (!doneTrimmed && !streamedTrimmed))) {
+      return itemArgs;
+    }
+    if (doneTrimmed) return doneArgsRaw;
+    if (streamedTrimmed) return streamedRaw;
+    if (itemTrimmed) return itemArgs;
+    if (initArgs.trim()) return initArgs;
+    return '{}';
   };
 
   const resolvePendingItem = (itemIdRaw: unknown, outputIdxRaw: unknown): PendingResponseToolItem | undefined => {
@@ -404,11 +469,11 @@ export async function parseOpenAiResponsesSse(
   };
 
   await consumeSseStream(stream, (frame) => {
-    const payload = parseJsonFrame(frame);
-    if (!payload) return;
-    const ev = nonEmptyStr(payload.type) || frame.event || '';
+    forEachJsonSsePayload(frame.data, (payload) => {
+      sawAnyFrame = true;
+      const ev = nonEmptyStr(payload.type) || frame.event || '';
 
-    if (ev === 'response.output_text.delta') col.addText(payload.delta);
+    if (ev === 'response.output_text.delta' || ev === 'response.refusal.delta') col.addText(payload.delta);
     else if (ev === 'response.reasoning_summary_text.delta' || ev === 'response.reasoning_text.delta') col.addThinking(payload.delta);
     else if (ev === 'response.output_item.added') {
       const item = asRecord(payload.item);
@@ -418,6 +483,7 @@ export async function parseOpenAiResponsesSse(
         const idxNum = typeof payload.output_index === 'number' ? payload.output_index : col.state.toolCalls.length + pendingItems.size;
         const keys = [itemId, `idx_${idxNum}`].filter(Boolean);
         const callId = nonEmptyStr(item.call_id) || itemId || `call_${idxNum}`;
+        if (itemId) callIdByItemId.set(itemId, callId);
         const init = nonEmptyStr(item.arguments);
         const entry: PendingResponseToolItem = {
           keys,
@@ -431,10 +497,16 @@ export async function parseOpenAiResponsesSse(
     } else if (ev === 'response.function_call_arguments.delta' && typeof payload.delta === 'string') {
       ctx.markFirstDelta();
       resolvePendingItem(payload.item_id, payload.output_index)?.chunks.push(payload.delta);
+    } else if (ev === 'response.function_call_arguments.done') {
+      ctx.markFirstDelta();
+      const pending = resolvePendingItem(payload.item_id, payload.output_index);
+      const args = nonEmptyStr(payload.arguments);
+      if (pending && args) pending.doneArgs = args;
     } else if (ev === 'response.output_item.done') {
       const item = asRecord(payload.item);
       if (item?.type === 'function_call') {
         ctx.markFirstDelta();
+        const itemId = nonEmptyStr(item.id);
         const pending = resolvePendingItem(item.id, payload.output_index);
         if (pending) {
           for (const k of pending.keys) pendingItems.delete(k);
@@ -442,19 +514,14 @@ export async function parseOpenAiResponsesSse(
         const idxNum = typeof payload.output_index === 'number' ? payload.output_index : col.state.toolCalls.length;
         const callId =
           nonEmptyStr(item.call_id) ||
-          nonEmptyStr(item.id) ||
           pending?.callId ||
+          (itemId ? callIdByItemId.get(itemId) : undefined) ||
+          itemId ||
           fallbackCallIdByIdx.get(idxNum) ||
           `call_${idxNum}`;
+        if (itemId) callIdByItemId.set(itemId, callId);
         fallbackCallIdByIdx.set(idxNum, callId);
-        const streamedArgs = pending?.chunks.join('').trim() ?? '';
-        const initArgs = pending?.initialArgs.trim() ?? '';
-        const doneArgs = nonEmptyStr(item.arguments).trim();
-        const rawArgs =
-          doneArgs && (doneArgs !== '{}' || !streamedArgs)
-            ? nonEmptyStr(item.arguments)
-            : (streamedArgs || doneArgs || initArgs || '{}');
-        emitOnce(callId, nonEmptyStr(item.name) || pending?.name || 'unknown', rawArgs);
+        emitOnce(callId, nonEmptyStr(item.name) || pending?.name || 'unknown', resolveToolArgs(item.arguments, pending));
       }
     } else if (ev === 'response.completed' || ev === 'response.incomplete') {
       sawResponseTerminal = true;
@@ -464,31 +531,61 @@ export async function parseOpenAiResponsesSse(
         for (let outIdx = 0; outIdx < resp.output.length; outIdx += 1) {
           const item = asRecord(resp.output[outIdx]);
           if (item?.type === 'function_call') {
-            const fallbackId = fallbackCallIdByIdx.get(outIdx) ?? `call_${outIdx}`;
-            const cid = nonEmptyStr(item.call_id) || nonEmptyStr(item.id) || fallbackId;
+            const itemId = nonEmptyStr(item.id);
+            const pending = resolvePendingItem(item.id, outIdx);
+            if (pending) {
+              for (const k of pending.keys) pendingItems.delete(k);
+            }
+            const cid =
+              nonEmptyStr(item.call_id) ||
+              pending?.callId ||
+              (itemId ? callIdByItemId.get(itemId) : undefined) ||
+              itemId ||
+              fallbackCallIdByIdx.get(outIdx) ||
+              `call_${outIdx}`;
+            if (itemId) callIdByItemId.set(itemId, cid);
             fallbackCallIdByIdx.set(outIdx, cid);
-            emitOnce(
-              cid,
-              nonEmptyStr(item.name, 'unknown'),
-              typeof item.arguments === 'string' ? item.arguments : '{}',
-            );
+            emitOnce(cid, nonEmptyStr(item.name) || pending?.name || 'unknown', resolveToolArgs(item.arguments, pending));
           } else if (item?.type === 'message' && col.state.text.length === 0 && Array.isArray(item.content)) {
             for (const partRaw of item.content) {
               const part = asRecord(partRaw);
               if ((part?.type === 'output_text' || part?.type === 'text') && typeof part.text === 'string') {
                 col.addText(part.text);
+              } else if (part?.type === 'refusal') {
+                col.addText(typeof part.refusal === 'string' ? part.refusal : part.text);
               }
             }
           }
         }
       }
+      pendingItems.clear();
       const u = asRecord(resp.usage);
       if (u) {
         const details = asRecord(u.input_tokens_details);
         col.updateUsage(u.input_tokens, u.output_tokens, details?.cached_tokens, details?.cache_write_tokens);
       }
       const status = nonEmptyStr(resp.status, ev === 'response.incomplete' ? 'incomplete' : 'completed');
-      col.setStop(status === 'incomplete' ? 'length' : col.state.toolCalls.length > 0 ? 'tool_use' : 'end_turn');
+      const incompleteReason = nonEmptyStr(asRecord(resp.incomplete_details)?.reason);
+      if (status === 'incomplete' && incompleteReason === 'content_filter') {
+        if (!col.state.streamError) {
+          col.state.streamError = 'OpenAI Responses stream blocked by content_filter';
+        }
+        col.setStop('error');
+      } else {
+        col.setStop(status === 'incomplete' ? 'length' : col.state.toolCalls.length > 0 ? 'tool_use' : 'end_turn');
+      }
+    } else if (ev === 'response.cancelled') {
+      sawResponseTerminal = true;
+      pendingItems.clear();
+      const resp = asRecord(payload.response) ?? payload;
+      if (nonEmptyStr(resp.model)) col.state.payloadModel = String(resp.model);
+      const u = asRecord(resp.usage);
+      if (u) {
+        const details = asRecord(u.input_tokens_details);
+        col.updateUsage(u.input_tokens, u.output_tokens, details?.cached_tokens, details?.cache_write_tokens);
+      }
+      const errObj = asRecord(resp.error) ?? asRecord(payload.error);
+      col.state.streamError = nonEmptyStr(errObj?.message) || nonEmptyStr(payload.message, 'OpenAI Responses stream cancelled');
     } else if (ev === 'response.created' || ev === 'response.in_progress') {
       sawResponseLifecycleStart = true;
       const model = asRecord(payload.response)?.model;
@@ -497,13 +594,18 @@ export async function parseOpenAiResponsesSse(
       const errObj = asRecord(asRecord(payload.response)?.error) ?? asRecord(payload.error);
       col.state.streamError = nonEmptyStr(errObj?.message) || nonEmptyStr(payload.message, 'OpenAI Responses SSE error');
     }
+    });
   }, signal, idleTimeoutMs);
 
   const remainingPending = new Set(pendingItems.values());
-  if (!col.state.streamError && (remainingPending.size > 0 || (sawResponseLifecycleStart && !sawResponseTerminal))) {
+  if (!col.state.streamError && !sawAnyFrame) {
+    col.state.streamError = 'Unexpected EOF: OpenAI Responses SSE stream closed with no events';
+  } else if (!col.state.streamError && (remainingPending.size > 0 || (sawResponseLifecycleStart && !sawResponseTerminal))) {
     col.state.streamError = 'Unexpected EOF: OpenAI Responses SSE stream closed before terminal event';
   }
-  for (const p of remainingPending) emitOnce(p.callId, p.name, p.chunks.join('') || p.initialArgs);
+  if (!col.state.streamError) {
+    for (const p of remainingPending) emitOnce(p.callId, p.name, p.chunks.join('') || p.initialArgs);
+  }
   return col.finish();
 }
 
@@ -515,7 +617,13 @@ export async function parseOpenAiCompletionsSse(
 ): Promise<ProtocolParseOutcome> {
   const col = createTurnCollector(ctx);
   const accumulators = new Map<number, { id: string; name: string; argChunks: string[]; emitted: boolean }>();
+  const byId = new Map<string, number>();
+  const byIndex = new Map<number, number>();
+  const positions: number[] = [];
+  let activeSlot = 0;
+  let nextSlot = 0;
   let unflushedCount = 0;
+  let sawAnyFrame = false;
   let sawAnyChoice = false;
   let sawFinishOrDone = false;
 
@@ -534,15 +642,14 @@ export async function parseOpenAiCompletionsSse(
   };
 
   await consumeSseStream(stream, (frame) => {
-    if (isDoneSentinel(frame.data)) {
-      sawFinishOrDone = true;
-      return flushTools();
-    }
-    const payload = parseJsonFrame(frame, true);
-    if (!payload) return;
-    const errObj = asRecord(payload.error);
-    if (errObj) {
-      col.state.streamError = nonEmptyStr(errObj.message, 'Chat completions stream error');
+    forEachJsonSsePayload(
+      frame.data,
+      (payload) => {
+        sawAnyFrame = true;
+    if (payload.error !== undefined && payload.error !== null) {
+      const errObj = asRecord(payload.error);
+      col.state.streamError =
+        nonEmptyStr(errObj?.message) || nonEmptyStr(payload.error, 'Chat completions stream error');
       return;
     }
     if (nonEmptyStr(payload.model)) col.state.payloadModel = String(payload.model);
@@ -551,22 +658,28 @@ export async function parseOpenAiCompletionsSse(
     if (choice) sawAnyChoice = true;
     const delta = asRecord(choice?.delta);
     if (delta) {
-      col.addThinking(typeof delta.reasoning_content === 'string' ? delta.reasoning_content : delta.reasoning);
+      col.addThinking(nonEmptyStr(delta.reasoning_content) || delta.reasoning);
       col.addText(delta.content);
+      col.addText(delta.refusal);
       if (Array.isArray(delta.tool_calls)) {
         ctx.markFirstDelta();
         for (let arrPos = 0; arrPos < delta.tool_calls.length; arrPos += 1) {
           const tc = asRecord(delta.tool_calls[arrPos]);
           if (!tc) continue;
           const explicitIdx = typeof tc.index === 'number' ? tc.index : undefined;
-          let idx = explicitIdx ?? arrPos;
           const incomingId = nonEmptyStr(tc.id);
-          if (explicitIdx === undefined && incomingId) {
-            const existingSlot = accumulators.get(idx);
-            if (existingSlot && existingSlot.id && existingSlot.id !== incomingId) {
-              idx = accumulators.size;
-            }
-          }
+          // A provider can add an explicit index after the first named delta.
+          const position = positions[arrPos] ?? arrPos;
+          let idx = byId.get(incomingId) ?? (explicitIdx !== undefined
+            ? byIndex.get(explicitIdx) ?? explicitIdx
+            : delta.tool_calls.length === 1 && !incomingId ? activeSlot : position);
+          const occupied = accumulators.get(idx)?.id;
+          if (incomingId && occupied && occupied !== incomingId) idx = nextSlot;
+          nextSlot = Math.max(nextSlot, idx + 1);
+          if (incomingId) byId.set(incomingId, idx);
+          if (explicitIdx !== undefined) byIndex.set(explicitIdx, idx);
+          positions[arrPos] = idx;
+          activeSlot = idx;
           let acc = accumulators.get(idx);
           if (!acc) {
             acc = { id: '', name: '', argChunks: [], emitted: false };
@@ -576,8 +689,10 @@ export async function parseOpenAiCompletionsSse(
           if (incomingId) acc.id = incomingId;
           const fn = asRecord(tc.function);
           if (typeof fn?.name === 'string' && fn.name.length > 0) {
-            if (!acc.name) acc.name = fn.name;
-            else if (acc.name !== fn.name) acc.name = `${acc.name}${fn.name}`;
+            const combined = acc.name + fn.name;
+            const cumulative = fn.name.startsWith(acc.name) &&
+              !ctx.tools?.some(tool => tool.name === combined && tool.name !== fn.name);
+            acc.name = cumulative ? fn.name : combined;
           }
           if (typeof fn?.arguments === 'string' && fn.arguments.length > 0) acc.argChunks.push(fn.arguments);
         }
@@ -587,28 +702,52 @@ export async function parseOpenAiCompletionsSse(
     const fr = nonEmptyStr(choice?.finish_reason);
     if (fr) {
       sawFinishOrDone = true;
-      flushTools();
-      col.setStop(
-        fr === 'length'
-          ? 'length'
-          : fr === 'tool_calls' || fr === 'function_call' || col.state.toolCalls.length > 0
-            ? 'tool_use'
-            : 'end_turn',
-      );
+      if (fr === 'content_filter') {
+        if (!col.state.streamError) {
+          col.state.streamError = 'Chat Completions stream blocked by content_filter';
+        }
+        col.setStop('error');
+      } else {
+        if (!col.state.streamError) flushTools();
+        col.setStop(
+          fr === 'length'
+            ? 'length'
+            : fr === 'tool_calls' || fr === 'function_call' || col.state.toolCalls.length > 0
+              ? 'tool_use'
+              : 'end_turn',
+        );
+      }
     }
 
     const u = asRecord(payload.usage);
     if (u) {
       const hit = asRecord(u.prompt_tokens_details)?.cached_tokens ?? u.prompt_cache_hit_tokens;
-      const total = u.prompt_tokens ?? (typeof hit === 'number' && typeof u.prompt_cache_miss_tokens === 'number'
-        ? hit + u.prompt_cache_miss_tokens : undefined);
+      const miss = typeof u.prompt_cache_miss_tokens === 'number' ? u.prompt_cache_miss_tokens : undefined;
+      const total = u.prompt_tokens ?? (
+        typeof hit === 'number' && miss !== undefined
+          ? hit + miss
+          : miss !== undefined
+            ? miss
+            : typeof hit === 'number'
+              ? hit
+              : undefined
+      );
       col.updateUsage(total, u.completion_tokens, hit);
     }
+      },
+      () => {
+        sawAnyFrame = true;
+        sawFinishOrDone = true;
+        if (!col.state.streamError) flushTools();
+      },
+    );
   }, signal, idleTimeoutMs);
 
-  if (!col.state.streamError && sawAnyChoice && !sawFinishOrDone) {
+  if (!col.state.streamError && !sawAnyFrame) {
+    col.state.streamError = 'Unexpected EOF: Chat Completions SSE stream closed with no events';
+  } else if (!col.state.streamError && sawAnyChoice && !sawFinishOrDone) {
     col.state.streamError = 'Unexpected EOF: Chat Completions SSE stream closed before finish_reason or [DONE]';
   }
-  flushTools();
+  if (!col.state.streamError) flushTools();
   return col.finish();
 }

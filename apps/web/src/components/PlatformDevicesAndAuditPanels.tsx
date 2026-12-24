@@ -37,7 +37,7 @@ import {
   IconShieldKey,
   IconSliders,
 } from './Icons';
-import { formatPlatformShortTime } from './PlatformAccountPanel';
+import { formatPlatformShortTime, PlatformInlineErrorBanner } from './PlatformAccountPanel';
 import {
   SegmentedControl,
   SettingsDivider,
@@ -46,6 +46,20 @@ import {
   SettingsSection,
   SettingsSwitchRow,
 } from './Primitives';
+
+export interface BindingExpiryState {
+  expired: boolean;
+  remainingMs: number | null;
+}
+
+export function evaluateBindingExpiry(expiresAt: string, nowMs = Date.now()): BindingExpiryState {
+  const expiresMs = Date.parse(expiresAt);
+  if (!Number.isFinite(expiresMs)) {
+    return { expired: false, remainingMs: null };
+  }
+  const remainingMs = Math.max(0, expiresMs - nowMs);
+  return { expired: remainingMs <= 0, remainingMs };
+}
 
 export function PlatformDevicesPanel({
   store,
@@ -59,24 +73,46 @@ export function PlatformDevicesPanel({
   const { locale } = useI18n();
   const isEn = locale === 'en';
   const [devices, setDevices] = useState<PlatformDeviceRecord[] | null>(null);
+  const [devicesError, setDevicesError] = useState('');
+  const [devicesLoading, setDevicesLoading] = useState(false);
   const [binding, setBinding] = useState<{ binding_code: string; expires_at: string } | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState('');
   const [pendingRevoke, setPendingRevoke] = useState<PlatformDeviceRecord | null>(null);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const storeRef = useRef(store);
+  storeRef.current = store;
+
+  const bindingExpiry = binding ? evaluateBindingExpiry(binding.expires_at, nowMs) : null;
+  const bindingExpired = bindingExpiry?.expired ?? false;
 
   const loadDevices = useCallback(async () => {
+    setDevicesLoading(true);
     try {
       setDevices(await fetchPlatformDevices());
+      setDevicesError('');
     } catch (err) {
-      store.pushToast(platformAccountErrorMessage(err, isEn));
-      setDevices([]);
+      const message = platformAccountErrorMessage(err, isEn);
+      setDevicesError(message);
+      storeRef.current.pushToast(message);
+    } finally {
+      setDevicesLoading(false);
     }
-  }, [isEn, store]);
+  }, [isEn]);
 
   useEffect(() => {
     void loadDevices();
   }, [loadDevices]);
+
+  useEffect(() => {
+    if (!binding) return;
+    const { expired, remainingMs } = evaluateBindingExpiry(binding.expires_at, nowMs);
+    if (expired || remainingMs === null) return;
+    const delay = Math.min(Math.max(1, remainingMs), 2_147_483_647);
+    const timer = window.setTimeout(() => setNowMs(Date.now()), delay);
+    return () => window.clearTimeout(timer);
+  }, [binding, nowMs]);
 
   useEffect(() => {
     const el = dialogRef.current;
@@ -89,7 +125,9 @@ export function PlatformDevicesPanel({
     setBusy('bind');
     setCopied(false);
     try {
-      setBinding(await createPlatformDeviceBinding());
+      const nextBinding = await createPlatformDeviceBinding();
+      setNowMs(Date.now());
+      setBinding(nextBinding);
     } catch (err) {
       store.pushToast(platformAccountErrorMessage(err, isEn));
     } finally {
@@ -99,6 +137,11 @@ export function PlatformDevicesPanel({
 
   const handleCopyCode = async () => {
     if (!binding) return;
+    const currentNow = Date.now();
+    if (evaluateBindingExpiry(binding.expires_at, currentNow).expired) {
+      setNowMs(currentNow);
+      return;
+    }
     try {
       await navigator.clipboard.writeText(binding.binding_code);
       setCopied(true);
@@ -171,23 +214,60 @@ export function PlatformDevicesPanel({
                 value={binding.binding_code}
                 onFocus={(e) => e.currentTarget.select()}
               />
-              <button type="button" className="btn btn-compact btn-subtle" onClick={() => void handleCopyCode()}>
+              <button
+                type="button"
+                className="btn btn-compact btn-subtle"
+                disabled={bindingExpired}
+                onClick={() => void handleCopyCode()}
+              >
                 <IconCopy size={14} />
                 <span>{copied ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy' : '复制')}</span>
               </button>
+              {bindingExpired ? (
+                <button
+                  type="button"
+                  className="btn btn-compact btn-primary"
+                  disabled={busy === 'bind'}
+                  onClick={() => void handleGenerateBinding()}
+                >
+                  {busy === 'bind' ? (isEn ? 'Generating…' : '生成中…') : (isEn ? 'Regenerate' : '重新生成')}
+                </button>
+              ) : null}
             </div>
-            <span className="platform-list-sub">
-              {isEn
-                ? `Expires ${formatPlatformShortTime(binding.expires_at, true)}`
-                : `有效期至 ${formatPlatformShortTime(binding.expires_at, false)}，仅在当前窗口显示`}
-            </span>
+            {bindingExpired ? (
+              <p className="osmat-auth-alert is-error" role="status">
+                {isEn
+                  ? 'Binding code expired. Generate a new code to pair a workstation.'
+                  : '绑定码已过期，请重新生成后再绑定工作站。'}
+              </p>
+            ) : (
+              <span className="platform-list-sub">
+                {isEn
+                  ? `Expires ${formatPlatformShortTime(binding.expires_at, true)}`
+                  : `有效期至 ${formatPlatformShortTime(binding.expires_at, false)}，仅在当前窗口显示`}
+              </span>
+            )}
           </div>
         ) : null}
 
+        {devicesError ? (
+          <>
+            <SettingsDivider />
+            <PlatformInlineErrorBanner
+              message={devicesError}
+              isEn={isEn}
+              retrying={devicesLoading}
+              onRetry={() => void loadDevices()}
+            />
+          </>
+        ) : null}
+
         {devices === null ? (
-          <div className="platform-list-row">
-            <span className="platform-list-sub">{isEn ? 'Loading bound devices…' : '正在读取已绑定设备…'}</span>
-          </div>
+          devicesError ? null : (
+            <div className="platform-list-row">
+              <span className="platform-list-sub">{isEn ? 'Loading bound devices…' : '正在读取已绑定设备…'}</span>
+            </div>
+          )
         ) : devices.length === 0 ? (
           <>
             <SettingsDivider />
@@ -251,6 +331,19 @@ export function PlatformDevicesPanel({
   );
 }
 
+export function formatPlatformWebPushLabel(
+  pushStatus: PlatformWebPushStatus | 'loading',
+  isEn: boolean,
+): string {
+  if (pushStatus === 'loading') return isEn ? 'Checking…' : '检测中…';
+  if (pushStatus === 'subscribed') return isEn ? 'Active on this browser' : '已在当前浏览器开启';
+  if (pushStatus === 'denied') return isEn ? 'Blocked by browser' : '浏览器已拦截权限';
+  if (pushStatus === 'disabled') return isEn ? 'Not enabled on server' : '服务端未配置 VAPID';
+  if (pushStatus === 'unsupported') return isEn ? 'Unsupported browser' : '当前浏览器不支持';
+  if (pushStatus === 'error') return isEn ? 'Status check failed, toggle to retry' : '状态检查失败，点击开关重试';
+  return isEn ? 'Receive approval & reply alerts in background' : '工作站待审批或回复完成时发送浏览器推送';
+}
+
 export function PlatformNotificationsPanel({
   store,
   prefs,
@@ -292,18 +385,7 @@ export function PlatformNotificationsPanel({
     }
   };
 
-  const pushLabel =
-    pushStatus === 'loading'
-      ? (isEn ? 'Checking…' : '检测中…')
-      : pushStatus === 'subscribed'
-        ? (isEn ? 'Active on this browser' : '已在当前浏览器开启')
-        : pushStatus === 'denied'
-          ? (isEn ? 'Blocked by browser' : '浏览器已拦截权限')
-          : pushStatus === 'disabled'
-            ? (isEn ? 'Not enabled on server' : '服务端未配置 VAPID')
-            : pushStatus === 'unsupported'
-              ? (isEn ? 'Unsupported browser' : '当前浏览器不支持')
-              : (isEn ? 'Receive approval & reply alerts in background' : '工作站待审批或回复完成时发送浏览器推送');
+  const pushLabel = formatPlatformWebPushLabel(pushStatus, isEn);
 
   return (
     <div className="settings-pane-stack">
@@ -359,20 +441,40 @@ export function PlatformSystemAuditPanel({
   const [events, setEvents] = useState<PlatformAuditEvent[]>([]);
   const [nextBefore, setNextBefore] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(true);
+  const [auditError, setAuditError] = useState('');
+  const [failedBefore, setFailedBefore] = useState<string | undefined>(undefined);
+  const reqIdRef = useRef(0);
 
   const loadAudit = useCallback(async (targetScope: PlatformAuditScope, before?: string) => {
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     try {
       const page = await fetchPlatformAudit(targetScope, before);
+      if (reqId !== reqIdRef.current) return;
       setEvents((prev) => (before ? [...prev, ...page.events] : page.events));
       setNextBefore(page.next_before);
-    } catch {
-      if (!before) setEvents([]);
-      setNextBefore(undefined);
+      setAuditError('');
+      setFailedBefore(undefined);
+    } catch (err) {
+      if (reqId !== reqIdRef.current) return;
+      setAuditError(platformAccountErrorMessage(err, isEn));
+      setFailedBefore(before);
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) {
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [isEn]);
+
+  const handleScopeChange = (next: PlatformAuditScope) => {
+    if (next === scope) return;
+    reqIdRef.current += 1;
+    setScope(next);
+    setEvents([]);
+    setNextBefore(undefined);
+    setAuditError('');
+    setFailedBefore(undefined);
+  };
 
   useEffect(() => {
     void loadAudit(scope);
@@ -388,29 +490,43 @@ export function PlatformSystemAuditPanel({
               ariaLabel={isEn ? 'Audit scope' : '审计范围'}
               compact
               value={scope}
-              onChange={(next) => setScope(next)}
+              onChange={handleScopeChange}
               options={[
                 { value: 'account', label: isEn ? 'Account' : '个人账号' },
                 { value: 'workspace', label: isEn ? 'Workspace' : '工作区' },
               ]}
             />
           </div>
-          <button type="button" className="btn btn-compact btn-subtle" onClick={() => void loadAudit(scope)}>
+          <button type="button" className="btn btn-compact btn-subtle" aria-label={isEn ? 'Refresh audit log' : '刷新审计记录'} onClick={() => void loadAudit(scope)}>
             <IconRefresh size={14} />
           </button>
         </div>
+
+        {auditError && !failedBefore ? (
+          <>
+            <SettingsDivider />
+            <PlatformInlineErrorBanner
+              message={auditError}
+              isEn={isEn}
+              retrying={loading}
+              onRetry={() => void loadAudit(scope)}
+            />
+          </>
+        ) : null}
 
         {loading && events.length === 0 ? (
           <div className="platform-list-row">
             <span className="platform-list-sub">{isEn ? 'Loading audit events…' : '正在加载审计记录…'}</span>
           </div>
         ) : events.length === 0 ? (
-          <>
-            <SettingsDivider />
-            <div className="platform-list-row">
-              <span className="platform-list-sub">{isEn ? 'No audit events recorded.' : '暂无审计记录。'}</span>
-            </div>
-          </>
+          auditError ? null : (
+            <>
+              <SettingsDivider />
+              <div className="platform-list-row">
+                <span className="platform-list-sub">{isEn ? 'No audit events recorded.' : '暂无审计记录。'}</span>
+              </div>
+            </>
+          )
         ) : (
           events.map((ev) => (
             <div key={ev.event_id}>
@@ -422,6 +538,18 @@ export function PlatformSystemAuditPanel({
             </div>
           ))
         )}
+
+        {auditError && failedBefore ? (
+          <>
+            <SettingsDivider />
+            <PlatformInlineErrorBanner
+              message={auditError}
+              isEn={isEn}
+              retrying={loading}
+              onRetry={() => void loadAudit(scope, failedBefore)}
+            />
+          </>
+        ) : null}
 
         {nextBefore ? (
           <>

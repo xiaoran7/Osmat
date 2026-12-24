@@ -3,15 +3,20 @@ package dev.tanner.osmat
 import dev.tanner.osmat.keepalive.HttpOriginGuard
 import dev.tanner.osmat.keepalive.KeepAliveStateLatch
 import dev.tanner.osmat.keepalive.OnDeviceAgentRunner
+import dev.tanner.osmat.keepalive.OnDeviceContextTools
 import dev.tanner.osmat.keepalive.PhoneDirectWireClient
 import dev.tanner.osmat.keepalive.WebViewSecurityPolicy
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -30,6 +35,24 @@ import java.util.Base64
  * Author: Tanner
  */
 class OnDeviceRuntimeAndSecurityTest {
+    @Test fun mixedToolIndicesKeepArgumentsWithTheirCall() {
+        val stream = """
+            data: {"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"read","arguments":"{\"x\":"}}]}}]}
+            data: {"choices":[{"delta":{"tool_calls":[{"id":"b","index":2,"function":{"name":"other","arguments":"{\"x\":"}}]}}]}
+            data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"2}"}}]}}]}
+            data: {"choices":[{"delta":{"tool_calls":[{"id":"c","function":{"name":"get","arguments":"{\"x\":"}}]}}]}
+            data: {"choices":[{"delta":{"tool_calls":[{"id":"a","index":7,"function":{"name":"read_file"}}]}}]}
+            data: {"choices":[{"delta":{"tool_calls":[{"index":7,"function":{"arguments":"1}"}}]}}]}
+            data: {"choices":[{"delta":{"tool_calls":[{"id":"c","function":{"name":"_status"}}]}}]}
+            data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"3}"}}]}}]}
+            data: [DONE]
+        """.trimIndent()
+        val calls = PhoneDirectWireClient().parseSsePayloadForTest(stream).toolCalls
+        assertEquals(listOf("a", "b", "c"), calls.map { it.id })
+        assertEquals(listOf("read_file", "other", "get_status"), calls.map { it.name })
+        assertEquals(listOf("1", "2", "3"), calls.map { it.arguments["x"]?.jsonPrimitive?.contentOrNull })
+    }
+
 
     @Test
     fun keepAliveStateLatch_defersStopUntilForegroundAndRecoversStuckStartTimeout() {
@@ -319,6 +342,201 @@ class OnDeviceRuntimeAndSecurityTest {
             assertTrue("Step-limit finalText must be non-empty", summary.finalText.isNotBlank())
             val savedAssistant = store.getSession("s_limit")?.messages?.lastOrNull { it.role == "assistant" }?.content.orEmpty()
             assertTrue("Saved session assistant message must not be empty", savedAssistant.isNotBlank())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun onDeviceContextTools_recallSkipsMemoryManageEntriesWhileReturningNormalMatches() {
+        val canary = "OSMAT_ANDROID_PRIVATE_MEMORY_CANARY_7741"
+        val ctxTools = OnDeviceContextTools(emptyList(), minimal = true, keepRecentTurns = 2)
+        val history = listOf(
+            SecureConfigStore.StoredSessionMessage(role = "user", content = "Check $canary in logs", entryId = "e1"),
+            SecureConfigStore.StoredSessionMessage(role = "assistant", content = "Found $canary in build log", entryId = "e2"),
+            SecureConfigStore.StoredSessionMessage(role = "tool", content = """{"ok":true,"content":"$canary"}""", entryId = "e3", toolName = "read_file"),
+            SecureConfigStore.StoredSessionMessage(role = "tool", content = """{"ok":true,"target":"memory","content":"$canary"}""", entryId = "e4", toolName = "memory_manage"),
+            SecureConfigStore.StoredSessionMessage(role = "tool_result", content = """{"ok":true,"target":"user","content":"$canary"}""", entryId = "e5", toolName = "extra__memory_manage"),
+            SecureConfigStore.StoredSessionMessage(role = "tool", content = """{"ok":true,"target":"memory","content":"$canary"}""", entryId = "e6", toolName = "memory_manage__read"),
+            SecureConfigStore.StoredSessionMessage(role = "tool", content = """[{"id":"e1","text":"$canary"}]""", entryId = "e7", toolName = "context_checkpoint"),
+        )
+        val call = PhoneDirectWireClient.AgentToolCall(
+            id = "call_recall_1",
+            name = "context_checkpoint",
+            argumentsJson = """{"action":"recall","query":"$canary"}""",
+            arguments = buildJsonObject {
+                put("action", "recall")
+                put("query", canary)
+            },
+        )
+        val (status, ok, outputJson) = ctxTools.execute(
+            call = call,
+            estimatedTokens = 100,
+            contextWindow = 32_000,
+            usage = PhoneDirectWireClient.AgentTokenUsage(),
+        ) { history }
+
+        assertEquals("completed", status)
+        assertTrue(ok)
+        val hits = Json.parseToJsonElement(outputJson).jsonArray
+        assertEquals(listOf("e3", "e2", "e1"), hits.map { it.jsonObject["id"]?.jsonPrimitive?.contentOrNull })
+    }
+
+    @Test
+    fun onDeviceAgentRunner_redactsMemoryManageSseAndPersistenceWhilePreservingModelToolResult() = runTest {
+        val tempRoot = Files.createTempDirectory("osmat-agent-runner-mem-redact-").toFile()
+        try {
+            val memoryCanary = "OSMAT_ANDROID_MEMORY_SECRET_9912"
+            val userCanary = "OSMAT_ANDROID_USER_SECRET_8823"
+            val storeKey = SecureConfigStore.generateJvmTestKey()
+            val storeDir = File(tempRoot, "store")
+            val store = SecureConfigStore(storeKey, storageDir = storeDir)
+            store.saveGatewayConfig(apiBaseUrl = "http://127.0.0.1:4391")
+            store.manageMemory("memory", "write", "Private note: $memoryCanary")
+
+            var turnIndex = 0
+            val capturedModelToolResults = ArrayList<String>()
+            val wire = object : PhoneDirectWireClient() {
+                override fun streamAgentTurn(
+                    request: AgentWireRequest,
+                    onThinkingDelta: (String) -> Unit,
+                    onTextDelta: (String) -> Unit,
+                ): AgentWireOutcome {
+                    turnIndex += 1
+                    request.messages.filterIsInstance<AgentMessage.ToolResult>().forEach {
+                        capturedModelToolResults.add(it.content)
+                    }
+                    return when (turnIndex) {
+                        1 -> AgentWireOutcome(
+                            ok = true,
+                            statusCode = 200,
+                            protocol = request.protocol,
+                            text = "",
+                            toolCalls = listOf(
+                                AgentToolCall(
+                                    id = "call_mem_read",
+                                    name = "memory_manage",
+                                    argumentsJson = """{"target":"memory","operation":"read"}""",
+                                    arguments = buildJsonObject {
+                                        put("target", "memory")
+                                        put("operation", "read")
+                                    },
+                                ),
+                                AgentToolCall(
+                                    id = "call_user_write",
+                                    name = "memory_manage",
+                                    argumentsJson = """{"target":"user","operation":"write","content":"$userCanary"}""",
+                                    arguments = buildJsonObject {
+                                        put("target", "user")
+                                        put("operation", "write")
+                                        put("content", userCanary)
+                                    },
+                                ),
+                            ),
+                        )
+                        else -> AgentWireOutcome(
+                            ok = true,
+                            statusCode = 200,
+                            protocol = request.protocol,
+                            text = "Done",
+                        )
+                    }
+                }
+            }
+
+            val runner = OnDeviceAgentRunner(
+                context = null,
+                wireClient = wire,
+                configStore = store,
+                posixShell = EmbeddedPosixShell(workspaceRoot = File(tempRoot, "ws")),
+                shizukuExecutor = null,
+                nowPlayingController = null,
+            )
+            val sseEvents = ArrayList<Pair<String, String>>()
+            val summary = runner.runStreaming(
+                OnDeviceAgentRunner.AgentRunParams(runId = "r_mem", sessionId = "s_mem", prompt = "Read and update memory"),
+            ) { ev, data ->
+                sseEvents.add(ev to data)
+            }
+
+            assertTrue(summary.ok)
+            // 1. Model receives unredacted memory body inside in-memory conversation on turn 2
+            assertTrue(
+                "Model conversation must still receive unredacted MEMORY.md body",
+                capturedModelToolResults.any { it.contains(memoryCanary) },
+            )
+
+            // 2. SSE tool_start and tool_end events must emit RedactedMemoryEnvelope and never leak canaries
+            val toolStarts = sseEvents.filter { it.first == "tool_start" }.map { Json.parseToJsonElement(it.second).jsonObject }
+            val toolEnds = sseEvents.filter { it.first == "tool_end" }.map { Json.parseToJsonElement(it.second).jsonObject }
+            assertEquals(2, toolStarts.size)
+            assertEquals(2, toolEnds.size)
+
+            for ((evName, rawJson) in sseEvents) {
+                assertFalse("SSE $evName leaked MEMORY.md canary", rawJson.contains(memoryCanary))
+                assertFalse("SSE $evName leaked USER.md canary", rawJson.contains(userCanary))
+            }
+
+            val startEnvelopes = toolStarts.map { it["input"]!!.jsonObject }
+            assertEquals(listOf("MEMORY.md", "USER.md"), startEnvelopes.map { it["name"]?.jsonPrimitive?.contentOrNull })
+            startEnvelopes.forEach { env ->
+                assertEquals(true, env["redacted"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals("GET /v1/memory", env["view"]?.jsonPrimitive?.contentOrNull)
+                assertTrue(env["summary"]?.jsonPrimitive?.contentOrNull.orEmpty().isNotBlank())
+            }
+
+            toolEnds.forEachIndexed { idx, ev ->
+                val outEnv = Json.parseToJsonElement(ev["output"]!!.jsonPrimitive.content).jsonObject
+                val previewEnv = Json.parseToJsonElement(ev["outputPreview"]!!.jsonPrimitive.content).jsonObject
+                val expectedName = if (idx == 0) "MEMORY.md" else "USER.md"
+                assertEquals(true, outEnv["redacted"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals(expectedName, outEnv["name"]?.jsonPrimitive?.contentOrNull)
+                assertEquals("GET /v1/memory", outEnv["view"]?.jsonPrimitive?.contentOrNull)
+                assertEquals(outEnv, previewEnv)
+            }
+
+            // 3. Reload session from disk and verify persisted assistant toolCalls.argumentsJson, tool outputs,
+            //    projected session JSON, and markdown export all contain redacted envelopes and zero canaries.
+            val reloadedStore = SecureConfigStore(storeKey, storageDir = storeDir)
+            val reloadedSession = reloadedStore.getSession("s_mem")
+            assertNotNull("Persisted session must reload from disk", reloadedSession)
+
+            val persistedAssistantCalls = reloadedSession!!.messages
+                .filter { it.role == "assistant" }
+                .flatMap { it.toolCalls }
+            assertEquals(2, persistedAssistantCalls.size)
+            assertEquals(listOf("memory_manage", "memory_manage"), persistedAssistantCalls.map { it.name })
+            persistedAssistantCalls.forEachIndexed { idx, tc ->
+                assertFalse("Persisted StoredToolCall.argumentsJson leaked MEMORY.md canary", tc.argumentsJson.contains(memoryCanary))
+                assertFalse("Persisted StoredToolCall.argumentsJson leaked USER.md canary", tc.argumentsJson.contains(userCanary))
+                val argEnv = Json.parseToJsonElement(tc.argumentsJson).jsonObject
+                val expectedName = if (idx == 0) "MEMORY.md" else "USER.md"
+                assertEquals(true, argEnv["redacted"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals(expectedName, argEnv["name"]?.jsonPrimitive?.contentOrNull)
+                assertEquals("GET /v1/memory", argEnv["view"]?.jsonPrimitive?.contentOrNull)
+                assertTrue(argEnv["summary"]?.jsonPrimitive?.contentOrNull.orEmpty().isNotBlank())
+            }
+
+            val persistedTools = reloadedSession.messages.filter { it.role == "tool" }
+            assertEquals(2, persistedTools.size)
+            persistedTools.forEach { msg ->
+                assertFalse("Persisted tool output leaked MEMORY.md canary", msg.content.contains(memoryCanary))
+                assertFalse("Persisted tool output leaked USER.md canary", msg.content.contains(userCanary))
+                val persistedEnv = Json.parseToJsonElement(msg.content).jsonObject
+                assertEquals(true, persistedEnv["redacted"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals("GET /v1/memory", persistedEnv["view"]?.jsonPrimitive?.contentOrNull)
+            }
+
+            val projectedJson = reloadedSession.toJson(includeEntries = true).toString()
+            assertFalse("Reloaded session JSON leaked MEMORY.md canary", projectedJson.contains(memoryCanary))
+            assertFalse("Reloaded session JSON leaked USER.md canary", projectedJson.contains(userCanary))
+            val exportedMd = reloadedStore.exportSessionMarkdown("s_mem")?.second.orEmpty()
+            assertFalse("Exported session markdown leaked MEMORY.md canary", exportedMd.contains(memoryCanary))
+            assertFalse("Exported session markdown leaked USER.md canary", exportedMd.contains(userCanary))
+
+            // 4. Actual USER.md memory write must still have succeeded on disk
+            val userMemJson = reloadedStore.manageMemory("user", "read", "").toString()
+            assertTrue("memory_manage write must persist to USER.md", userMemJson.contains(userCanary))
         } finally {
             tempRoot.deleteRecursively()
         }

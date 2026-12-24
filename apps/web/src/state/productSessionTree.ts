@@ -3,7 +3,7 @@
  * Extracted from `useProductStore.ts` / `productRunActions.ts` to keep every file clean and <= 800 lines.
  * Author: Tanner
  */
-import type { SessionTreeEntry, WireImageAttachment } from '@osmat/protocol';
+import type { PersistentChatSession, SessionTreeEntry, WireImageAttachment } from '@osmat/protocol';
 
 export interface QueuedFollowUpItem {
   paused?: boolean;
@@ -34,6 +34,27 @@ export function resolveAttachmentScopeKey(sessionId?: string | null): string {
   return clean || WELCOME_ATTACHMENT_SCOPE;
 }
 
+export function clearScopedItemsInRecord<T extends { id: string }>(
+  prev: Record<string, T[]>,
+  scope: string,
+  onlyIds?: ReadonlyArray<string>,
+): Record<string, T[]> {
+  const list = prev[scope];
+  if (!list) return prev;
+  if (!onlyIds) {
+    const next = { ...prev };
+    delete next[scope];
+    return next;
+  }
+  const idSet = new Set(onlyIds);
+  const kept = list.filter((item) => !idSet.has(item.id));
+  if (kept.length === list.length) return prev;
+  const next = { ...prev };
+  if (kept.length > 0) next[scope] = kept;
+  else delete next[scope];
+  return next;
+}
+
 /**
  * Projects the active root-to-leaf conversation branch from a Pi append-only `SessionTreeEntry[]`.
  * Preserves 100% compatibility with flat legacy fixtures whose entries all have `parentId: null`.
@@ -42,7 +63,7 @@ export function getSessionActiveBranchEntries(
   entries: ReadonlyArray<SessionTreeEntry>,
   activeLeafId?: string | null,
 ): SessionTreeEntry[] {
-  if (entries.length === 0) return [];
+  if (entries.length === 0 || activeLeafId === null) return [];
   const hasAnyParentLink = entries.some((e) => e.parentId !== null && e.parentId !== undefined && e.parentId !== '');
   if (!hasAnyParentLink && !activeLeafId) {
     return [...entries];
@@ -79,8 +100,27 @@ export function getSessionActiveBranchEntries(
  * Computes `< index+1 / total >` sibling branch navigation targets for a user or assistant entry
  * when multiple non-destructive branches share the same `parentId`.
  */
+function sameBranchSiblingInfo(a: BranchSiblingInfo, b: BranchSiblingInfo): boolean {
+  if (
+    a.index !== b.index ||
+    a.total !== b.total ||
+    a.prevLeafId !== b.prevLeafId ||
+    a.nextLeafId !== b.nextLeafId ||
+    a.siblings.length !== b.siblings.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.siblings.length; i += 1) {
+    if (a.siblings[i]!.entryId !== b.siblings[i]!.entryId || a.siblings[i]!.leafId !== b.siblings[i]!.leafId) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function buildSiblingBranchIndex(
   entries: ReadonlyArray<SessionTreeEntry>,
+  previousIndex?: ReadonlyMap<string, BranchSiblingInfo>,
 ): Map<string, BranchSiblingInfo> {
   const index = new Map<string, BranchSiblingInfo>();
   if (entries.length < 2 || (!entries.some(entry => entry.parentId) && entries.some(entry => entry.kind !== 'user'))) {
@@ -113,19 +153,95 @@ export function buildSiblingBranchIndex(
   for (const group of groups.values()) {
     if (group.length < 2) continue;
     const siblings = group.map(entryId => ({ entryId, leafId: resolveDeepestLeafId(entryId) }));
-    siblings.forEach(({ entryId }, position) => index.set(entryId, {
-      index: position, total: siblings.length, siblings,
-      prevLeafId: siblings[position - 1]?.leafId ?? null,
-      nextLeafId: siblings[position + 1]?.leafId ?? null,
-    }));
+    siblings.forEach(({ entryId }, position) => {
+      const nextInfo: BranchSiblingInfo = {
+        index: position, total: siblings.length, siblings,
+        prevLeafId: siblings[position - 1]?.leafId ?? null,
+        nextLeafId: siblings[position + 1]?.leafId ?? null,
+      };
+      const prevInfo = previousIndex?.get(entryId);
+      index.set(entryId, prevInfo && sameBranchSiblingInfo(prevInfo, nextInfo) ? prevInfo : nextInfo);
+    });
   }
   return index;
 }
 
+export interface EntryBranchResolution {
+  found: boolean;
+  onActiveBranch: boolean;
+  targetLeafId: string | null;
+}
+
 /**
- * Merges a freshly fetched server session with any newer live-streaming local entries
- * so `selectSession` never wipes in-flight streaming entries.
+ * Resolves whether `entryId` is already on the active branch or lives on an inactive branch,
+ * returning the deepest descendant leaf ID so jumping to `entryId` preserves downstream turns.
  */
+export function resolveLeafIdContainingEntry(
+  entries: ReadonlyArray<SessionTreeEntry>,
+  entryId: string,
+  activeLeafId?: string | null,
+): EntryBranchResolution {
+  const target = entryId.trim();
+  if (!target || entries.length === 0) {
+    return { found: false, onActiveBranch: false, targetLeafId: null };
+  }
+  if (!entries.some((e) => e.id === target)) {
+    return { found: false, onActiveBranch: false, targetLeafId: null };
+  }
+  const activeBranch = getSessionActiveBranchEntries(entries, activeLeafId);
+  if (activeBranch.some((e) => e.id === target)) {
+    return { found: true, onActiveBranch: true, targetLeafId: null };
+  }
+  const lastChild = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry.parentId) lastChild.set(entry.parentId, entry.id);
+  }
+  let current = target;
+  const seen = new Set<string>();
+  while (lastChild.has(current)) {
+    seen.add(current);
+    const next = lastChild.get(current)!;
+    if (seen.has(next)) break;
+    current = next;
+  }
+  return { found: true, onActiveBranch: false, targetLeafId: current };
+}
+
+function activeLeaf(session: PersistentChatSession): string | null {
+  const { entries, activeLeafId } = session;
+  if (activeLeafId === null) return null;
+  if (activeLeafId && entries.some(e => e.id === activeLeafId)) return activeLeafId;
+  return entries.at(-1)?.id ?? null;
+}
+
+export function appendLiveEntry(session: PersistentChatSession, entry: SessionTreeEntry): PersistentChatSession {
+  if (session.entries.some(e => e.id === entry.id)) return session;
+  const fallback = entry.kind === 'tool_result' ? entry.toolCallId ?? null : null;
+  const parentId = entry.kind === 'user' ? entry.parentId : entry.parentId ?? activeLeaf(session) ?? fallback;
+  const linked = parentId === entry.parentId ? entry : { ...entry, parentId };
+  return { ...session, activeLeafId: entry.id, entries: [...session.entries, linked], updatedAt: entry.timestamp };
+}
+
+// Only advance the server leaf along the current run. Cached siblings are not live output.
+export function mergeStreamingSessionHistory(
+  fresh: PersistentChatSession, existing: PersistentChatSession, liveEntries: readonly SessionTreeEntry[],
+): PersistentChatSession {
+  if (!fresh.entries.length) return { ...fresh, entries: existing.entries, activeLeafId: existing.activeLeafId };
+  const liveIds = new Set(liveEntries.map(entry => entry.id));
+  const first = liveEntries[0];
+  const entries = mergeSessionEntriesPreservingLive(fresh.entries, existing.entries);
+  let leaf = activeLeaf(fresh);
+  for (let i = fresh.entries.length; i < entries.length; i++) {
+    const entry = entries[i]!;
+    if (!liveIds.has(entry.id)) continue;
+    const missingCall = entry.id === first?.id && entry.kind === 'tool_result' && entry.parentId === entry.toolCallId &&
+      !entries.some(e => e.id === entry.toolCallId);
+    if (entry.kind !== 'user' && (!entry.parentId || missingCall)) entries[i] = { ...entry, parentId: leaf };
+    if (entries[i]!.parentId === leaf) leaf = entry.id;
+  }
+  return { ...fresh, entries, activeLeafId: leaf };
+}
+
 export function mergeSessionEntriesPreservingLive(
   freshEntries: readonly SessionTreeEntry[],
   existingEntries: readonly SessionTreeEntry[],
@@ -218,4 +334,116 @@ export function settleSessionQueue(queues: Record<string, QueuedFollowUpItem[]>,
   const heads = Object.values(queues).flatMap(items => items[0] && !items[0].paused ? [items[0]] : []);
   const next = pending?.[0] ?? heads.sort((left, right) => left.createdAt - right.createdAt)[0];
   return { queues, next: paused ? undefined : next };
+}
+
+export function mergeLoadedSessionIntoList(
+  previous: readonly PersistentChatSession[],
+  fresh: PersistentChatSession,
+  before: PersistentChatSession | undefined,
+  live: readonly SessionTreeEntry[] | null,
+): { sessions: PersistentChatSession[]; resolved: PersistentChatSession } {
+  const id = fresh.sessionId;
+  let resolved: PersistentChatSession = fresh;
+  const exists = previous.some((session) => session.sessionId === id);
+  const sessions = exists
+    ? previous.map((session) => {
+        if (session.sessionId !== id) return session;
+        if (live) {
+          resolved = mergeStreamingSessionHistory(fresh, session, live);
+          return resolved;
+        }
+        if (session.activeLeafId !== before?.activeLeafId && session.entries.length) {
+          if (!before?.entries.length && session.entries[0]?.kind !== 'user') {
+            resolved = mergeStreamingSessionHistory(fresh, session, session.entries);
+            return resolved;
+          }
+          resolved = session;
+          return session;
+        }
+        return fresh;
+      })
+    : [fresh, ...previous];
+  return { sessions, resolved };
+}
+
+export function migrateScopedItemsInRecord<T>(
+  record: Record<string, T[]>,
+  fromScope: string,
+  toScope: string,
+): Record<string, T[]> {
+  const source = record[fromScope];
+  if (!source || source.length === 0) return record;
+  const next = { ...record, [toScope]: [...(record[toScope] ?? []), ...source] };
+  delete next[fromScope];
+  return next;
+}
+
+export function buildLiveRunPlaceholderSession(
+  live: { sessionId: string; startedAt?: string },
+  defaults: {
+    modelId: string;
+    harnessMode: PersistentChatSession['harnessMode'];
+    executionPlane: PersistentChatSession['executionPlane'];
+  },
+): PersistentChatSession {
+  const nowIso = live.startedAt || new Date().toISOString();
+  return {
+    sessionId: live.sessionId,
+    title: '正在执行的对话',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    pinned: false,
+    archived: false,
+    workspaceLabel: '',
+    modelId: defaults.modelId,
+    agentId: 'osmat',
+    strengthProfile: 'auto',
+    harnessMode: defaults.harnessMode,
+    executionPlane: defaults.executionPlane,
+    entries: [],
+    todos: [],
+  };
+}
+
+const MAX_RETAINED_SESSION_ENTRIES = 10;
+
+/** Records a session as recently opened/hydrated (mutates caller-owned ref array outside React state updaters). */
+export function recordHydratedSession(lruOrder: string[], sessionId: string): void {
+  const idx = lruOrder.indexOf(sessionId);
+  if (idx >= 0) lruOrder.splice(idx, 1);
+  lruOrder.push(sessionId);
+  if (lruOrder.length > 64) lruOrder.splice(0, lruOrder.length - 64);
+}
+
+/** Pure helper keeping full message arrays for the active, streaming, and 10 most recent hydrated sessions (metadata preserved). */
+export function pruneCachedSessionEntries(
+  lruOrder: readonly string[],
+  sessions: PersistentChatSession[],
+  activeId: string,
+  streamingId: string | null,
+  enabled: boolean,
+): PersistentChatSession[] {
+  if (!enabled || sessions.length <= MAX_RETAINED_SESSION_ENTRIES) return sessions;
+  const hydratedById = new Map<string, PersistentChatSession>();
+  for (const s of sessions) if (s.entries.length > 0) hydratedById.set(s.sessionId, s);
+  if (hydratedById.size <= MAX_RETAINED_SESSION_ENTRIES) return sessions;
+  const keep = new Set<string>([activeId]);
+  if (streamingId) keep.add(streamingId);
+  for (let i = lruOrder.length - 1; i >= 0 && keep.size < MAX_RETAINED_SESSION_ENTRIES; i -= 1) {
+    const sid = lruOrder[i]!;
+    if (hydratedById.has(sid)) keep.add(sid);
+  }
+  if (keep.size < MAX_RETAINED_SESSION_ENTRIES) {
+    for (const s of sessions) {
+      if (keep.size >= MAX_RETAINED_SESSION_ENTRIES) break;
+      if (s.entries.length > 0) keep.add(s.sessionId);
+    }
+  }
+  let changed = false;
+  const pruned = sessions.map((s) => {
+    if (s.entries.length === 0 || keep.has(s.sessionId)) return s;
+    changed = true;
+    return { ...s, entries: [] };
+  });
+  return changed ? pruned : sessions;
 }

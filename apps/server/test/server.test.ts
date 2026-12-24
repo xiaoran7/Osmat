@@ -490,4 +490,154 @@ describe('@osmat/server integration', () => {
     expect(goodNudge.promptCachePreserved).toBe(true);
     expect(goodNudge.pinnedCommitSha).toBe('git:9c4e2a1f');
   });
+
+  it('enforces wakeSignalKey, active re-park idempotency/conflict, terminal immutability across restart, typed 409/410 errors, and expired attribution', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'osmat-park-guard-data-'));
+    const wsDir = mkdtempSync(join(tmpdir(), 'osmat-park-guard-ws-'));
+    let srv: OsmatServerHandle | null = null;
+    try {
+      srv = createOsmatServer({ port: 0, dataDir, workspaceDir: wsDir, skipAdbProbe: true });
+      let started = await srv.start(0, '127.0.0.1');
+
+      const createRun = async (clientRunId: string) => {
+        const res = await fetch(`${started.url}/v1/runs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            clientId: 'park-guard-client',
+            clientRunId,
+            sessionId: 'osmat_sess_park_guard',
+            modelId: 'anthropic/claude-opus-4-6',
+            prompt: 'Verify durable park wake key and terminal immutability',
+          }),
+        });
+        expect(res.status).toBe(503);
+        return (await res.json()) as { runId: string };
+      };
+
+      const run1 = await createRun('guard-run-1');
+      const parkRes = await fetch(`${started.url}/v1/runs/${run1.runId}/park`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'strongbox_biometric', checkpointStep: 2, replaySafety: 'unsafe' }),
+      });
+      expect(parkRes.status).toBe(200);
+      const parked = (await parkRes.json()) as {
+        parkId: string;
+        wakeSignalKey: string;
+        parkedAt: string;
+        ticket: { parkId: string; status: string };
+      };
+
+      // 1) Idempotent re-park of active ticket preserves parkedAt
+      const idempotentRes = await fetch(`${started.url}/v1/runs/${run1.runId}/park`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'strongbox_biometric', checkpointStep: 2, replaySafety: 'unsafe' }),
+      });
+      expect(idempotentRes.status).toBe(200);
+      const idempotentBody = (await idempotentRes.json()) as { idempotentReplay: boolean; parkedAt: string };
+      expect(idempotentBody.idempotentReplay).toBe(true);
+      expect(idempotentBody.parkedAt).toBe(parked.parkedAt);
+
+      // 2) Conflicting active re-park returns 409 park_conflict
+      const conflictRes = await fetch(`${started.url}/v1/runs/${run1.runId}/park`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'cashier_handoff', checkpointStep: 2, replaySafety: 'unsafe' }),
+      });
+      expect(conflictRes.status).toBe(409);
+      expect(((await conflictRes.json()) as { error: string }).error).toBe('park_conflict');
+
+      // 3) Omitted, blank, and mismatched wakeSignalKey are rejected while keeping ticket parked
+      const omittedKeyRes = await fetch(`${started.url}/v1/parks/${parked.parkId}/signal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ signalPayload: 'forged' }),
+      });
+      expect(omittedKeyRes.status).toBe(400);
+      expect(((await omittedKeyRes.json()) as { error: string }).error).toBe('missing_signal_key');
+
+      const blankKeyRes = await fetch(`${started.url}/v1/parks/${parked.parkId}/signal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wakeSignalKey: '   ', signalPayload: 'forged' }),
+      });
+      expect(blankKeyRes.status).toBe(400);
+      expect(((await blankKeyRes.json()) as { error: string }).error).toBe('missing_signal_key');
+
+      const wrongKeyRes = await fetch(`${started.url}/v1/parks/${parked.parkId}/signal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wakeSignalKey: 'sig:wrong', signalPayload: 'forged' }),
+      });
+      expect(wrongKeyRes.status).toBe(409);
+      expect(((await wrongKeyRes.json()) as { error: string }).error).toBe('signal_key_mismatch');
+      expect(srv.store.getParkedRun(parked.parkId)?.status).toBe('parked');
+
+      // 4) Valid wakeSignalKey resumes once; duplicate resume returns 409 already_resumed
+      const resumeRes = await fetch(`${started.url}/v1/parks/${parked.parkId}/signal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wakeSignalKey: parked.wakeSignalKey, signalPayload: 'ecdsa-ok' }),
+      });
+      expect(resumeRes.status).toBe(200);
+
+      const dupResumeRes = await fetch(`${started.url}/v1/parks/${parked.parkId}/signal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wakeSignalKey: parked.wakeSignalKey, signalPayload: 'ecdsa-replay' }),
+      });
+      expect(dupResumeRes.status).toBe(409);
+      expect(((await dupResumeRes.json()) as { error: string }).error).toBe('already_resumed');
+
+      // 5) Restart server and verify terminal ticket cannot be overwritten via /park
+      await srv.shutdown();
+      srv = createOsmatServer({ port: 0, dataDir, workspaceDir: wsDir, skipAdbProbe: true });
+      started = await srv.start(0, '127.0.0.1');
+
+      const reparkAfterRestartRes = await fetch(`${started.url}/v1/runs/${run1.runId}/park`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'strongbox_biometric', checkpointStep: 2, replaySafety: 'unsafe' }),
+      });
+      expect(reparkAfterRestartRes.status).toBe(409);
+      expect(((await reparkAfterRestartRes.json()) as { error: string }).error).toBe('park_already_terminal');
+      expect(srv.store.getParkedRun(parked.parkId)?.status).toBe('resumed');
+
+      // 6) Persisting an expired ticket sets run.status='failed', emits 'run.expired', returns 410 on resume and 409 on re-park
+      const run2 = await createRun('guard-run-2');
+      const park2Res = await fetch(`${started.url}/v1/runs/${run2.runId}/park`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'desktop_owner_confirm', checkpointStep: 1, replaySafety: 'unsafe' }),
+      });
+      const park2 = (await park2Res.json()) as { parkId: string; wakeSignalKey: string; ticket: Record<string, unknown> };
+      const existing2 = srv.store.getParkedRun(park2.parkId)!;
+      srv.store.saveParkedRun({ ...existing2, status: 'expired' });
+      expect(srv.store.getRun(run2.runId)?.status).toBe('failed');
+      const events = srv.store.getEventsAfter(0);
+      expect(events[events.length - 1]?.type).toBe('run.expired');
+
+      const expiredResumeRes = await fetch(`${started.url}/v1/parks/${park2.parkId}/signal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wakeSignalKey: park2.wakeSignalKey, signalPayload: 'late-sig' }),
+      });
+      expect(expiredResumeRes.status).toBe(410);
+      expect(((await expiredResumeRes.json()) as { error: string }).error).toBe('park_expired');
+
+      const expiredReparkRes = await fetch(`${started.url}/v1/runs/${run2.runId}/park`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'desktop_owner_confirm', checkpointStep: 1, replaySafety: 'unsafe' }),
+      });
+      expect(expiredReparkRes.status).toBe(409);
+      expect(((await expiredReparkRes.json()) as { error: string }).error).toBe('park_already_terminal');
+    } finally {
+      if (srv) await srv.shutdown();
+      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(wsDir, { recursive: true, force: true });
+    }
+  });
 });

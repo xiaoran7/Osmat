@@ -1,4 +1,4 @@
-import type { CompactionPayload, DagNodeState, HarnessMode, ResolvedHarnessMode, SessionTreeEntry } from './harness.js';
+import type { CompactionPayload, ContextEditPayload, DagNodeState, HarnessMode, ResolvedHarnessMode, SessionTreeEntry } from './harness.js';
 import type { WireTokenUsage, WireUserMessage } from './m1.js';
 import type { ExecutionPlane, ReasoningEffort } from './model.js';
 
@@ -38,6 +38,18 @@ export interface TieredArchitectureSummary {
   guardrails: string[];
 }
 
+export interface CompiledPromptToolDescriptor {
+  name: string;
+  description: string;
+}
+
+export interface FrozenMemorySnapshot {
+  memoryEntries: string[];
+  userEntries: string[];
+  memoryLimit: number;
+  userLimit: number;
+}
+
 export interface CompiledSystemPrompt {
   layers: CompiledPromptLayer[];
   combinedText: string;
@@ -49,8 +61,11 @@ export interface CompiledSystemPrompt {
   compiledAt: string;
   activeSkillIds: string[];
   activeToolNames: string[];
+  deferredToolNames?: string[];
+  registeredTools?: CompiledPromptToolDescriptor[];
   tierArchitecture?: PromptTierArchitecture;
   tierSummary?: TieredArchitectureSummary;
+  frozenMemorySnapshot?: FrozenMemorySnapshot;
 }
 
 export type MemoryTargetFile = 'MEMORY.md' | 'USER.md';
@@ -88,6 +103,8 @@ export interface SkillScanReport {
   findings: string[];
 }
 
+export type SkillSource = 'builtin' | 'global' | 'project';
+
 export interface SkillDocument {
   id: string;
   name: string;
@@ -96,8 +113,10 @@ export interface SkillDocument {
   enabled: boolean;
   autoLoad: boolean;
   builtin: boolean;
+  source?: SkillSource;
   requiresTools: string[];
   content: string;
+  contentTokenEstimate?: number;
   scanStatus: SkillScanStatus;
   scanFindings: string[];
   updatedAt: string;
@@ -122,8 +141,19 @@ export interface FileCheckpointRecord {
   additions: number;
   deletions: number;
   diffPatch: string;
+  diffDeferred?: boolean;
   createdAt: string;
   rolledBack: boolean;
+}
+
+export function estimateTextTokens(text: string | undefined): number {
+  if (!text) return 0;
+  let cjk = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x4e00 && code <= 0x9fff) cjk++;
+  }
+  return Math.ceil(cjk * 0.72 + (text.length - cjk) / 3.8);
 }
 
 export interface PersistentChatSession {
@@ -332,11 +362,18 @@ export interface WebFetchResult {
 }
 
 export interface PromptCachePort {
-  get(sessionId: string): CompiledSystemPrompt | undefined;
-  set(sessionId: string, prompt: CompiledSystemPrompt): void;
-  has(sessionId: string): boolean;
-  invalidate(sessionId: string): boolean;
-  getLastPrefixHash?(sessionId: string): string | undefined;
+  get(sessionId: string, branchKey?: string): CompiledSystemPrompt | undefined;
+  set(sessionId: string, prompt: CompiledSystemPrompt, branchKey?: string): void;
+  has(sessionId: string, branchKey?: string): boolean;
+  invalidate(sessionId: string, branchKey?: string): boolean;
+  invalidateAll?(): void;
+  getLastPrefixHash?(sessionId: string, branchKey?: string): string | undefined;
+  advanceBranchKey?(
+    sessionId: string,
+    fromBranchKey: string,
+    toBranchKey: string,
+    opts?: { keepFrom?: boolean },
+  ): boolean;
 }
 
 export interface DeclarativeMemoryStorePort {
@@ -376,12 +413,14 @@ export interface ExtendedHostToolHandlers {
   globFiles?: (params: {
     pattern: string;
     subPath?: string;
+    signal?: AbortSignal;
   }) => Promise<string[] | { files: string[]; [key: string]: unknown }>;
   grepSearch?: (params: {
     query: string;
     isRegex?: boolean;
     subPath?: string;
     maxResults?: number;
+    signal?: AbortSignal;
   }) => Promise<GrepSearchMatch[] | { matches: GrepSearchMatch[]; truncated?: boolean; [key: string]: unknown }>;
   codeOutline?: (params: {
     path: string;
@@ -431,6 +470,7 @@ export interface ExtendedHostToolHandlers {
   webFetch?: (params: {
     url: string;
     maxChars?: number;
+    signal?: AbortSignal;
   }) => Promise<WebFetchResult>;
   webSearch?: (params: {
     query: string;
@@ -527,6 +567,8 @@ export type RunStreamSseEvent =
       tokensBefore: number;
       tokensAfter: number;
       summary: string;
+      compaction?: CompactionPayload;
+      edits?: ContextEditPayload[];
     }
   | {
       type: 'approval_needed';
@@ -561,12 +603,14 @@ export type RunStreamSseEvent =
       turnsExecuted: number;
       resolvedModel: string;
       usage: WireTokenUsage;
+      lastTurnUsage?: WireTokenUsage;
     }
   | {
       type: 'run_error';
       sessionId: string;
       turn: number;
       message: string;
+      code?: string;
       aborted?: boolean;
     };
 
@@ -638,6 +682,8 @@ export interface WorkspaceBrowseEntry {
 
 export interface WorkspaceBrowseResult {
   ok: boolean;
+  error?: string;
+  message?: string;
   currentPath: string;
   parentPath: string | null;
   roots: string[];

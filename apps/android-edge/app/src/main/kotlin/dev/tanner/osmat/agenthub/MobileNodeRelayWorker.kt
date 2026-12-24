@@ -16,6 +16,7 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -38,12 +39,17 @@ internal class MobileNodeRelayWorker(
     private val relayRunning = AtomicBoolean(false)
     private val authPaused = AtomicBoolean(false)
     private val networkAvailable = AtomicBoolean(true)
+    private val resetGeneration = AtomicLong(0L)
+    private val seenCommandIds = LinkedHashSet<String>()
     private val wakeLock = ReentrantLock()
     private val wakeCondition = wakeLock.newCondition()
     private var wakeSeq: Long = 0L
 
     @Volatile
     private var relayThread: Thread? = null
+
+    @Volatile
+    private var activeRelayAbortHook: (() -> Unit)? = null
 
     @Volatile
     private var commandExecutor: ExecutorService? = null
@@ -69,6 +75,8 @@ internal class MobileNodeRelayWorker(
     @Synchronized
     fun stop() {
         if (!relayRunning.compareAndSet(true, false)) return
+        runCatching { activeRelayAbortHook?.invoke() }
+        activeRelayAbortHook = null
         signalWake()
         relayThread?.interrupt()
         relayThread = null
@@ -80,6 +88,21 @@ internal class MobileNodeRelayWorker(
         authPaused.set(false)
         signalWake()
     }
+
+    fun resetForAccountChange() {
+        synchronized(seenCommandIds) {
+            resetGeneration.incrementAndGet()
+            seenCommandIds.clear()
+        }
+        authPaused.set(false)
+        runCatching { activeRelayAbortHook?.invoke() }
+        signalWake()
+        if (relayRunning.get()) {
+            relayThread?.interrupt()
+        }
+    }
+
+    fun currentResetGeneration(): Long = resetGeneration.get()
 
     fun setNetworkAvailable(available: Boolean) {
         val prev = networkAvailable.getAndSet(available)
@@ -105,10 +128,19 @@ internal class MobileNodeRelayWorker(
         var errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
         var unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
         var lastHeartbeatAtMs = 0L
+        var seenGeneration = resetGeneration.get()
         val deviceName = "${Build.MANUFACTURER ?: "Android"} ${Build.MODEL ?: "Phone"}".trim()
         val encodedNode = encodeSegment(nodeId)
 
         while (relayRunning.get()) {
+            val currentGen = resetGeneration.get()
+            if (currentGen != seenGeneration) {
+                Thread.interrupted()
+                seenGeneration = currentGen
+                lastHeartbeatAtMs = 0L
+                errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
+                unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
+            }
             val seqBefore = currentWakeSeq()
             if (!networkAvailable.get() || authPaused.get()) {
                 waitInterruptibly(0L, seqBefore)
@@ -138,7 +170,21 @@ internal class MobileNodeRelayWorker(
                         add(JsonPrimitive("media"))
                     })
                 }.toString()
-                val hbRes = agentHubClient.proxyJson("POST", "/v3/remote/mobile-nodes/heartbeat", hbPayload)
+                val hbGen = resetGeneration.get()
+                val hbRes = agentHubClient.proxyJson(
+                    "POST",
+                    "/v3/remote/mobile-nodes/heartbeat",
+                    hbPayload,
+                    isCancelled = { !relayRunning.get() || resetGeneration.get() != hbGen },
+                    onAbortableConnection = { activeRelayAbortHook = it },
+                )
+                if (resetGeneration.get() != hbGen) {
+                    Thread.interrupted()
+                    lastHeartbeatAtMs = 0L
+                    errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
+                    unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
+                    continue
+                }
                 if (hbRes.status == 401 || hbRes.status == 403) {
                     authPaused.set(true)
                     continue
@@ -158,13 +204,23 @@ internal class MobileNodeRelayWorker(
                 unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
             }
 
+            val pollGen = resetGeneration.get()
             val pollStart = System.currentTimeMillis()
             val pollRes = agentHubClient.proxyJson(
                 method = "GET",
                 pathWithQuery = "/v3/remote/mobile-nodes/$encodedNode/poll?wait_ms=$LONG_POLL_WAIT_MS",
                 requestBody = null,
                 readTimeoutMs = LONG_POLL_READ_TIMEOUT_MS,
+                isCancelled = { !relayRunning.get() || resetGeneration.get() != pollGen },
+                onAbortableConnection = { activeRelayAbortHook = it },
             )
+            if (resetGeneration.get() != pollGen) {
+                Thread.interrupted()
+                lastHeartbeatAtMs = 0L
+                errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
+                unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
+                continue
+            }
             if (pollRes.status == 401 || pollRes.status == 403) {
                 authPaused.set(true)
                 continue
@@ -182,7 +238,7 @@ internal class MobileNodeRelayWorker(
 
             errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
             unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
-            val dispatched = handlePollBody(pollRes.bodyJson, encodedNode, inline = false)
+            val dispatched = handlePollBody(pollRes.bodyJson, encodedNode, inline = false, expectedGeneration = pollGen)
             if (!dispatched) {
                 val elapsed = System.currentTimeMillis() - pollStart
                 if (elapsed < FAST_POLL_FLOOR_MS) {
@@ -196,15 +252,19 @@ internal class MobileNodeRelayWorker(
         pollBodyJson: String,
         encodedNode: String = encodeSegment(nodeId),
         inline: Boolean = true,
+        expectedGeneration: Long = resetGeneration.get(),
     ): Boolean {
+        if (resetGeneration.get() != expectedGeneration) return false
         val obj = runCatching { json.parseToJsonElement(pollBodyJson).asJsonObjectOrNull() }.getOrNull() ?: return false
         val pending = obj["command"].asJsonObjectOrNull() ?: return false
         val commandId = pending["command_id"].asStringOrNull()?.trim().orEmpty()
         if (commandId.isEmpty()) return false
+        if (!tryClaimCommandId(commandId, expectedGeneration)) return false
         val action = pending["action"].asStringOrNull()?.trim().orEmpty()
         val params = pending["params"].asJsonObjectOrNull() ?: buildJsonObject {}
 
         val task = Runnable {
+            if (resetGeneration.get() != expectedGeneration) return@Runnable
             val outcome = if (action.isEmpty()) {
                 buildJsonObject {
                     put("ok", false)
@@ -220,7 +280,8 @@ internal class MobileNodeRelayWorker(
                     }
                 }
             }
-            postCommandResult(encodedNode, commandId, outcome)
+            if (resetGeneration.get() != expectedGeneration) return@Runnable
+            postCommandResult(encodedNode, commandId, outcome, expectedGeneration)
         }
 
         if (inline) {
@@ -240,18 +301,39 @@ internal class MobileNodeRelayWorker(
                 put("code", "COMMAND_QUEUE_FULL")
                 put("message", "Mobile node command queue is full; retry later.")
             }
-            postCommandResult(encodedNode, commandId, busy)
+            postCommandResult(encodedNode, commandId, busy, expectedGeneration)
         }
         return true
     }
 
-    private fun postCommandResult(encodedNode: String, commandId: String, outcome: JsonObject) {
+    private fun tryClaimCommandId(commandId: String, expectedGeneration: Long): Boolean = synchronized(seenCommandIds) {
+        if (resetGeneration.get() != expectedGeneration) return false
+        if (!seenCommandIds.add(commandId)) return false
+        while (seenCommandIds.size > MAX_SEEN_COMMAND_IDS) {
+            val oldest = seenCommandIds.iterator().next()
+            seenCommandIds.remove(oldest)
+        }
+        true
+    }
+
+    private fun postCommandResult(
+        encodedNode: String,
+        commandId: String,
+        outcome: JsonObject,
+        expectedGeneration: Long,
+    ) {
+        if (resetGeneration.get() != expectedGeneration) return
         val replyBody = buildJsonObject {
             put("command_id", commandId)
             put("result", outcome)
         }.toString()
         runCatching {
-            agentHubClient.proxyJson("POST", "/v3/remote/mobile-nodes/$encodedNode/result", replyBody)
+            agentHubClient.proxyJson(
+                "POST",
+                "/v3/remote/mobile-nodes/$encodedNode/result",
+                replyBody,
+                isCancelled = { resetGeneration.get() != expectedGeneration },
+            )
         }
     }
 
@@ -277,6 +359,7 @@ internal class MobileNodeRelayWorker(
         private const val MAX_UNSUPPORTED_BACKOFF_MS = 300_000L
         private const val FAST_POLL_FLOOR_MS = 1_000L
         private const val FAST_POLL_SLEEP_MS = 2_000L
+        private const val MAX_SEEN_COMMAND_IDS = 128
 
         internal fun encodeSegment(raw: String): String =
             URLEncoder.encode(raw, StandardCharsets.UTF_8.name()).replace("+", "%20")

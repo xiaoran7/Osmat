@@ -73,6 +73,19 @@ const READONLY_SUBAGENT_TOOLS = new Set([
   'phone_screen_observe',
 ]);
 
+const PHONE_ONLY_TOOLS = new Set([
+  'termux_exec',
+  'phone_screen_launch',
+  'phone_screen_observe',
+  'phone_screen_act',
+  'android_media_control',
+]);
+
+const DESKTOP_ONLY_TOOLS = new Set([
+  'desktop_inspect',
+  'desktop_act',
+]);
+
 const HARNESS_TOOL_SCHEMA_CACHE = new Map<string, WireToolSchema[]>();
 
 export function buildHarnessToolSchemas(
@@ -80,12 +93,17 @@ export function buildHarnessToolSchemas(
   options?: BuildToolSchemaOptions,
 ): WireToolSchema[] {
   const tiered = Boolean(options?.tiered);
+  const hostFilterActive =
+    options?.surface !== undefined ||
+    options?.adbConnected !== undefined ||
+    options?.tiered !== undefined ||
+    options?.readonlyOnly !== undefined;
   const isPiStrong = decision.resolvedMode === 'pi-sovereign';
   const onAndroid = options?.surface === 'android' || decision.executionPlane === 'phone-direct-api';
   const keepPhoneTools = onAndroid || options?.adbConnected === true;
   const subDepth = options?.subagentDepth ?? 0;
   const readonlyOnly = Boolean(options?.readonlyOnly);
-  const cacheKey = `${decision.hashlineEnabled ? 1 : 0}|${decision.selfCompactionEnabled ? 1 : 0}|${tiered ? 1 : 0}|${decision.resolvedMode}|${onAndroid ? 1 : 0}|${keepPhoneTools ? 1 : 0}|${subDepth > 0 ? 1 : 0}|${readonlyOnly ? 1 : 0}`;
+  const cacheKey = `${decision.hashlineEnabled ? 1 : 0}|${decision.selfCompactionEnabled ? 1 : 0}|${tiered ? 1 : 0}|${hostFilterActive ? 1 : 0}|${decision.resolvedMode}|${onAndroid ? 1 : 0}|${keepPhoneTools ? 1 : 0}|${subDepth > 0 ? 1 : 0}|${readonlyOnly ? 1 : 0}`;
   const cached = HARNESS_TOOL_SCHEMA_CACHE.get(cacheKey);
   // Return stable frozen reference so downstream wire-client WeakMap caches hit across runs!
   if (cached) return cached;
@@ -225,6 +243,7 @@ export function buildHarnessToolSchemas(
           keepRecentTurns: { type: 'integer', minimum: 1, maximum: 20, description: 'Recent turns to keep in full.' },
           summary: { type: 'string', description: 'Findings and state to preserve when compacting.' },
           goal: { type: 'string', description: 'Optional restated or updated goal.' },
+          keyDecisions: { type: 'array', items: { type: 'string' }, description: 'Optional key architectural or execution decisions to preserve.' },
           nextSteps: { type: 'array', items: { type: 'string' }, description: 'Optional list of next actions.' },
         },
         required: ['action'],
@@ -233,10 +252,17 @@ export function buildHarnessToolSchemas(
   }
 
   // A parent's CodeMode host closes over its live memory and tool handlers.
-  const baseList = subDepth > 0 ? schemas.filter(s => s.name !== 'delegate_subagent' && s.name !== 'codemode') : schemas;
+  const baseList = schemas.filter((s) => {
+    if (subDepth > 0 && (s.name === 'delegate_subagent' || s.name === 'codemode')) return false;
+    if (!hostFilterActive) return true;
+    if (!keepPhoneTools && PHONE_ONLY_TOOLS.has(s.name)) return false;
+    if (onAndroid && DESKTOP_ONLY_TOOLS.has(s.name)) return false;
+    if (decision.resolvedMode === 'omo-guarded' && s.name === 'codemode') return false;
+    return true;
+  });
   if (readonlyOnly) {
     const ro = Object.freeze(
-      baseList.filter((s) => READONLY_SUBAGENT_TOOLS.has(s.name) && (!onAndroid || s.name !== 'desktop_inspect')),
+      baseList.filter((s) => READONLY_SUBAGENT_TOOLS.has(s.name)),
     ) as unknown as WireToolSchema[];
     HARNESS_TOOL_SCHEMA_CACHE.set(cacheKey, ro);
     return ro;
@@ -258,12 +284,7 @@ export function buildHarnessToolSchemas(
     filtered = baseList.filter(schema => core.has(schema.name));
     filtered.push(buildToolSearchSchema());
   } else {
-    const omittedOnOmo = new Set<string>(decision.resolvedMode === 'omo-guarded' ? ['codemode'] : []);
-    if (onAndroid) {
-      omittedOnOmo.add('desktop_inspect');
-      omittedOnOmo.add('desktop_act');
-    }
-    filtered = baseList.filter((s) => !omittedOnOmo.has(s.name));
+    filtered = baseList;
   }
   const frozenFiltered = Object.freeze(filtered) as unknown as WireToolSchema[];
   HARNESS_TOOL_SCHEMA_CACHE.set(cacheKey, frozenFiltered);
@@ -348,10 +369,10 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       });
       if (!res.ok) return { toolStatus: 'failed', isError: true, content: res.error ?? `Failed to read "${rawPath}".` };
       if (res.readToken) readTokensByPath.set(normPath, res.readToken);
-      if (res.startLine === 1 && !res.truncated) {
+      if (res.startLine === 1 && !res.truncated && res.content.length <= MAX_CHECKPOINT_CACHE_CHARS) {
         lastKnownContentByPath?.set(normPath, res.content);
       } else {
-        // Invalidate cached full snapshot on partial/truncated slices so checkpoints never reuse stale content.
+        // Invalidate cached full snapshot on partial/truncated/oversized slices so checkpoints never reuse stale content.
         lastKnownContentByPath?.delete(normPath);
       }
       const body = decision.hashlineEnabled
@@ -370,6 +391,7 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       let existedBefore = false;
       let beforeContent = '';
       let preReadTruncated = false;
+      let preReadUnavailable = false;
       if (lastKnownContentByPath?.has(normPath)) {
         existedBefore = true;
         beforeContent = lastKnownContentByPath.get(normPath) ?? '';
@@ -381,8 +403,10 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
           withHashlines: false,
           forCheckpoint: true,
         });
-        existedBefore = preRead.ok;
+        const isNotFound = !preRead.ok && (preRead.notFound === true || /\bENOENT\b/.test(preRead.error ?? ''));
+        existedBefore = !isNotFound;
         preReadTruncated = preRead.ok && preRead.truncated;
+        preReadUnavailable = !preRead.ok && !isNotFound;
         beforeContent = preRead.ok && !preRead.truncated ? preRead.content : '';
       }
 
@@ -404,15 +428,18 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
         lastKnownContentByPath?.delete(normPath);
       }
 
-      if (preReadTruncated || afterContent.length > MAX_CHECKPOINT_CACHE_CHARS) {
+      if (preReadUnavailable || preReadTruncated || afterContent.length > MAX_CHECKPOINT_CACHE_CHARS) {
+        const checkpointSkippedReason = preReadUnavailable
+          ? 'pre_read_unavailable'
+          : 'file_exceeds_8mib_checkpoint_limit';
         const content = JSON.stringify({
           ok: true,
           path: res.path,
           bytesWritten: res.bytesWritten,
           created: res.created,
           checkpointId: null,
-          checkpointSkippedReason: 'file_exceeds_8mib_checkpoint_limit',
-          diffStat: { additions: res.diffStat.additions, deletions: res.diffStat.deletions },
+          checkpointSkippedReason,
+          diffStat: { additions: res.diffStat?.additions ?? 0, deletions: res.diffStat?.deletions ?? 0 },
         });
         return { toolStatus: 'completed', isError: false, diffStat: res.diffStat, modifiedPath: normPath, content };
       }
@@ -440,6 +467,7 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       let existedBefore = true;
       let beforeContent = lastKnownContentByPath?.get(normPath) ?? '';
       let preReadTruncated = false;
+      let preReadUnavailable = false;
       if (!lastKnownContentByPath?.has(normPath)) {
         const preRead = await workspace.readFile({
           path: rawPath,
@@ -448,8 +476,10 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
           withHashlines: false,
           forCheckpoint: true,
         });
-        existedBefore = preRead.ok;
+        const isNotFound = !preRead.ok && (preRead.notFound === true || /\bENOENT\b/.test(preRead.error ?? ''));
+        existedBefore = !isNotFound;
         preReadTruncated = preRead.ok && preRead.truncated;
+        preReadUnavailable = !preRead.ok && !isNotFound;
         beforeContent = preRead.ok && !preRead.truncated ? preRead.content : '';
       }
 
@@ -500,14 +530,22 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
         lastKnownContentByPath?.delete(normPath);
       }
 
-      if (preReadTruncated) {
+      if (preReadUnavailable || preReadTruncated || postTruncated || afterContent.length > MAX_CHECKPOINT_CACHE_CHARS) {
+        const checkpointSkippedReason =
+          preReadTruncated || (postRead.ok && postRead.truncated) || afterContent.length > MAX_CHECKPOINT_CACHE_CHARS
+            ? 'file_exceeds_8mib_checkpoint_limit'
+            : preReadUnavailable
+              ? 'pre_read_unavailable'
+              : 'post_read_unavailable';
         const content = JSON.stringify({
           ok: true,
           path: res.path,
           lineEndingPreserved: res.lineEndingPreserved,
           checkpointId: null,
-          checkpointSkippedReason: 'file_exceeds_8mib_checkpoint_limit',
-          diffStat: { additions: res.diffStat.additions, deletions: res.diffStat.deletions },
+          checkpointSkippedReason,
+          diffStat: { additions: res.diffStat?.additions ?? 0, deletions: res.diffStat?.deletions ?? 0 },
+          ...(res.syntaxWarning ? { syntaxWarning: res.syntaxWarning } : {}),
+          ...(res.lineCountWarning ? { lineCountWarning: res.lineCountWarning } : {}),
         });
         return { toolStatus: 'completed', isError: false, diffStat: res.diffStat, modifiedPath: normPath, content };
       }
@@ -519,7 +557,6 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
         existedBefore,
         beforeContent,
         afterContent,
-        ...(postTruncated ? { overrideUnified: res.diffStat } : {}),
         hostHandlers,
       });
       const content = JSON.stringify({
@@ -592,15 +629,20 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       if (decision.enabledGuards.includes('no-sleep-polling-guard') && !sleepCheck.allowed) {
         return { toolStatus: 'blocked', isError: true, guardTriggered: 'no-sleep-polling-guard', content: `[GUARD:no-sleep-polling-guard] ${sleepCheck.reason ?? 'Sleep polling loops are prohibited.'}` };
       }
-      const res = await workspace.execShell({
-        command,
-        cwd,
-        timeoutMs: typeof input.timeoutMs === 'number' ? input.timeoutMs : undefined,
-        signal,
-        onOutputDelta: onShellOutputDelta,
-      });
-      // Shell commands can modify workspace files; clear cached pre-read contents so future checkpoints read fresh disk state
-      lastKnownContentByPath?.clear();
+      let res: Awaited<ReturnType<WorkspaceOperations['execShell']>>;
+      try {
+        res = await workspace.execShell({
+          command,
+          cwd,
+          timeoutMs: typeof input.timeoutMs === 'number' ? input.timeoutMs : undefined,
+          signal,
+          onOutputDelta: onShellOutputDelta,
+        });
+      } finally {
+        // Shell commands can modify workspace files even if aborted or throwing; clear cached pre-read contents and read tokens.
+        lastKnownContentByPath?.clear();
+        readTokensByPath.clear();
+      }
       const ok = res.ok && res.exitCode === 0 && !res.timedOut;
       const lines = [
         `exitCode=${res.exitCode} durationMs=${res.durationMs}${res.timedOut ? ' timedOut=true' : ''}`,
@@ -613,11 +655,38 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
 
     if (call.name === 'codemode') {
       const code = String(input.code ?? '');
-      const cmRes = codemodeRunner
-        ? await codemodeRunner(code, { signal, productionOnly: true })
-        : await executeCustomCodemodeScript(code);
-      lastKnownContentByPath?.clear();
+      const updatedDuringCodemode = new Set<string>();
+      const hasOwnSet = Object.prototype.hasOwnProperty.call(readTokensByPath, 'set');
+      const hasOwnDelete = Object.prototype.hasOwnProperty.call(readTokensByPath, 'delete');
+      const prevSet = readTokensByPath.set;
+      const prevDelete = readTokensByPath.delete;
+      const rawSet = prevSet.bind(readTokensByPath);
+      const rawDelete = prevDelete.bind(readTokensByPath);
+      readTokensByPath.set = (key, value) => {
+        updatedDuringCodemode.add(key);
+        return rawSet(key, value);
+      };
+      readTokensByPath.delete = (key) => {
+        updatedDuringCodemode.delete(key);
+        return rawDelete(key);
+      };
+      let cmRes: Awaited<ReturnType<typeof executeCustomCodemodeScript>>;
+      try {
+        cmRes = codemodeRunner
+          ? await codemodeRunner(code, { signal, productionOnly: true, readTokensByPath })
+          : await executeCustomCodemodeScript(code);
+      } finally {
+        if (hasOwnSet) readTokensByPath.set = prevSet;
+        else delete (readTokensByPath as Partial<Map<string, string>>).set;
+        if (hasOwnDelete) readTokensByPath.delete = prevDelete;
+        else delete (readTokensByPath as Partial<Map<string, string>>).delete;
+        lastKnownContentByPath?.clear();
+        for (const key of Array.from(readTokensByPath.keys())) {
+          if (!updatedDuringCodemode.has(key)) readTokensByPath.delete(key);
+        }
+      }
       const modifiedPaths: string[] = [];
+      const diffStat = { additions: 0, deletions: 0 };
       for (const j of cmRes.journal) {
         if (
           (j.toolName === 'write_file' ||
@@ -627,6 +696,10 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
             j.toolName === 'workspace_edit_file') &&
           !j.resultPreview.includes('"ok":false')
         ) {
+          if (j.diffStat) {
+            diffStat.additions += j.diffStat.additions;
+            diffStat.deletions += j.diffStat.deletions;
+          }
           try {
             const parsedArgs = JSON.parse(j.argsPreview) as { path?: unknown };
             const p = typeof parsedArgs.path === 'string' ? normalizeWorkspacePath(parsedArgs.path) : '';
@@ -648,13 +721,17 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       return {
         toolStatus: cmRes.ok ? 'completed' : 'failed',
         isError: !cmRes.ok,
-        ...(modifiedPaths.length > 0 ? { modifiedPaths } : {}),
+        ...(modifiedPaths.length > 0 ? { modifiedPaths, diffStat } : {}),
         content: JSON.stringify(summary),
       };
     }
 
     const needsMemory = call.name === 'memory_manage';
     const needsSkills = call.name === 'skill_view' || call.name === 'skill_manage';
+    const invalidateFileCaches = () => {
+      lastKnownContentByPath?.clear();
+      readTokensByPath.clear();
+    };
     const extOutcome = await dispatchExtendedProductionTool({
       call,
       decision,
@@ -663,8 +740,12 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       memoryStore: params.memoryStore ?? (needsMemory ? new DeclarativeMemoryStore() : (undefined as unknown as DeclarativeMemoryStorePort)),
       skillsRegistry: params.skillsRegistry ?? (needsSkills ? new SkillsRegistry() : (undefined as unknown as SkillsRegistryPort)),
       signal,
+      onInvalidateFileCaches: invalidateFileCaches,
     });
-    if (extOutcome) return extOutcome;
+    if (extOutcome) {
+      if (extOutcome.invalidateFileCaches) invalidateFileCaches();
+      return extOutcome;
+    }
 
     return { toolStatus: 'failed', isError: true, content: `Unknown tool "${call.name}".` };
   } catch (err) {

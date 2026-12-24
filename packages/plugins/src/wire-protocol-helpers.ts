@@ -1,0 +1,98 @@
+/**
+ * Isomorphic SSE frame payload recovery and Anthropic tool ID normalization helpers.
+ * Zero `node:*` or DOM imports for identical phone-direct-api and cloud-hub execution.
+ * @author Tanner
+ */
+
+const ANTHROPIC_TOOL_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
+const ANTHROPIC_TOOL_ID_BASE_MAX_LEN = 48;
+
+function asPlainObject(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+export function isSseDoneSentinel(data: string): boolean {
+  return data.length <= 16 && (data === '[DONE]' || data.trim() === '[DONE]');
+}
+
+/**
+ * Parses an SSE frame's `data` payload as a JSON object, preserving valid
+ * multi-line pretty-printed JSON. When joined parsing fails and `data`
+ * contains `\n`, recovers coalesced per-line JSON objects and `[DONE]`
+ * sentinels emitted by proxies that omit blank-line frame separators.
+ */
+export function forEachJsonSsePayload(
+  data: string,
+  onPayload: (payload: Record<string, unknown>) => void,
+  onDone?: () => void,
+): void {
+  if (isSseDoneSentinel(data)) {
+    onDone?.();
+    return;
+  }
+  try {
+    const parsed = asPlainObject(JSON.parse(data));
+    if (parsed) onPayload(parsed);
+    return;
+  } catch {
+    if (data.indexOf('\n') === -1) return;
+  }
+  for (const rawLine of data.split('\n')) {
+    const item = rawLine.trim();
+    if (!item) continue;
+    if (isSseDoneSentinel(item)) {
+      onDone?.();
+      continue;
+    }
+    try {
+      const parsed = asPlainObject(JSON.parse(item));
+      if (parsed) onPayload(parsed);
+    } catch {
+      // Ignore malformed non-JSON fragments in coalesced frames.
+    }
+  }
+}
+
+/**
+ * Builds a per-request deterministic Anthropic tool ID normalizer.
+ * Valid `^[a-zA-Z0-9_-]+$` IDs are preserved verbatim; invalid cross-provider
+ * IDs (e.g. `functions.read_file:0`) are mapped consistently across `tool_use`
+ * and `tool_result` without colliding with each other or existing valid IDs.
+ */
+export function createAnthropicToolIdNormalizer(
+  existingIds: Iterable<string>,
+): (rawId: string) => string {
+  const mapped = new Map<string, string>();
+  const used = new Set<string>();
+  for (const raw of existingIds) {
+    if (ANTHROPIC_TOOL_ID_REGEX.test(raw)) {
+      mapped.set(raw, raw);
+      used.add(raw);
+    }
+  }
+  return (rawId: string): string => {
+    const existing = mapped.get(rawId);
+    if (existing !== undefined) return existing;
+    if (ANTHROPIC_TOOL_ID_REGEX.test(rawId)) {
+      mapped.set(rawId, rawId);
+      used.add(rawId);
+      return rawId;
+    }
+    const cleaned = rawId
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, ANTHROPIC_TOOL_ID_BASE_MAX_LEN);
+    const base = cleaned.length > 0 ? cleaned : 'tool';
+    let candidate = base;
+    let suffix = 2;
+    while (used.has(candidate)) {
+      candidate = `${base}_${suffix}`;
+      suffix += 1;
+    }
+    mapped.set(rawId, candidate);
+    used.add(candidate);
+    return candidate;
+  };
+}

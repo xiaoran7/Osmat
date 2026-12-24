@@ -25,13 +25,33 @@ describe('@osmat/plugins Kibitzer memory grammar & immutability gate', () => {
 
     const exactCap = evaluateKibitzerMemoryNudge({
       nudgeText: '历史笔记记录：SQLite WAL 检查点间隔为 60 秒。',
-      injectedLinesCount: 200,
+      injectedLinesCount: 199,
     });
     expect(exactCap.accepted).toBe(true);
     expect(exactCap.within200LineCap).toBe(true);
+    expect(exactCap.injectedLinesCount).toBe(199);
+
+    const combinedOverCap = evaluateKibitzerMemoryNudge({
+      nudgeText: Array.from({ length: 50 }, (_, i) => `事实记录 ${i}`).join('\n'),
+      injectedLinesCount: 180,
+    });
+    expect(combinedOverCap.accepted).toBe(false);
+    expect(combinedOverCap.rejectionReason).toBe('exceeds_200_line_cap');
+    expect(combinedOverCap.within200LineCap).toBe(false);
+    expect(combinedOverCap.injectedLinesCount).toBe(180);
 
     const multilineNudge = Array.from({ length: 205 }, (_, i) => `事实记录 ${i}`).join('\n');
     expect(evaluateKibitzerMemoryNudge({ nudgeText: multilineNudge }).accepted).toBe(false);
+  });
+
+  it('rejects empty or whitespace-only nudgeText with empty_nudge_text', () => {
+    for (const emptyText of ['', '   ', '\n\t  \r\n']) {
+      const res = evaluateKibitzerMemoryNudge({ nudgeText: emptyText });
+      expect(res.accepted).toBe(false);
+      expect(res.rejectionReason).toBe('empty_nudge_text');
+      expect(res.within200LineCap).toBe(true);
+      expect(res.humanRuleImmutable).toBe(true);
+    }
   });
 
   it('rejects second-person address (EN + ZH) and emits a declarative rewrittenSuggestion', () => {
@@ -50,6 +70,36 @@ describe('@osmat/plugins Kibitzer memory grammar & immutability gate', () => {
     expect(en.rejectionReason).toBe('second_person_address_detected');
     expect(en.rewrittenSuggestion).toMatch(/^历史笔记记录：/);
     expect(evaluateKibitzerMemoryNudge({ nudgeText: en.rewrittenSuggestion! }).accepted).toBe(true);
+
+    const contractions = [
+      { text: "You're running tests on port 4390.", expectedFragment: 'prior sessions are' },
+      { text: "You've verified the build output.", expectedFragment: 'prior sessions have' },
+      { text: "You'll see WAL checkpoints every 60s.", expectedFragment: 'prior sessions will' },
+      { text: "You'd check the logs yourself.", expectedFragment: 'prior sessions would' },
+    ];
+    for (const sample of contractions) {
+      const res = evaluateKibitzerMemoryNudge({ nudgeText: sample.text });
+      expect(res.accepted).toBe(false);
+      expect(res.rejectionReason).toBe('second_person_address_detected');
+      expect(res.rewrittenSuggestion).toContain(sample.expectedFragment);
+      expect(res.rewrittenSuggestion).not.toMatch(/prior sessions'[a-z]+/i);
+      expect(evaluateKibitzerMemoryNudge({ nudgeText: res.rewrittenSuggestion! }).accepted).toBe(true);
+    }
+
+    const zhDirectives = [
+      '你应该先运行类型检查',
+      '你可以查看本地日志目录',
+      '你不能覆盖生产环境数据库',
+      '你别修改只读配置文件',
+      '你最好先备份当前配置',
+    ];
+    for (const directive of zhDirectives) {
+      const res = evaluateKibitzerMemoryNudge({ nudgeText: directive });
+      expect(res.accepted).toBe(false);
+      expect(res.rejectionReason).toBe('second_person_address_detected');
+      expect(res.rewrittenSuggestion).toMatch(/^历史笔记记录：/);
+      expect(evaluateKibitzerMemoryNudge({ nudgeText: res.rewrittenSuggestion! }).accepted).toBe(true);
+    }
   });
 
   it('rejects imperative commands (EN + ZH) and emits a safe declarative suggestion', () => {
@@ -70,6 +120,29 @@ describe('@osmat/plugins Kibitzer memory grammar & immutability gate', () => {
     expect(evaluateKibitzerMemoryNudge({ nudgeText: enImp.rewrittenSuggestion! }).accepted).toBe(true);
 
     expect(evaluateKibitzerMemoryNudge({ nudgeText: '第一行正常。\n- 严禁修改任何配置' }).accepted).toBe(false);
+  });
+
+  it('produces self-validating declarative rewrites for 你需要, 切勿, mid-sentence 必须, multiline bullets, and punctuation-only inputs', () => {
+    const samples = [
+      { text: '你需要先跑测试，切勿跳过构建', reason: 'second_person_address_detected' },
+      { text: '记录：请先检查配置，必须确认端口', reason: 'imperative_command_detected' },
+      { text: '第一行正常。\n- 严禁修改任何配置\n2. 切勿跳过校验\n* 务必检查日志\n• 立即执行构建', reason: 'imperative_command_detected' },
+    ] as const;
+
+    for (const sample of samples) {
+      const first = evaluateKibitzerMemoryNudge({ nudgeText: sample.text });
+      expect(first.accepted).toBe(false);
+      expect(first.rejectionReason).toBe(sample.reason);
+      expect(first.rewrittenSuggestion).toMatch(/^历史笔记记录：/);
+      expect(evaluateKibitzerMemoryNudge({ nudgeText: first.rewrittenSuggestion! }).accepted).toBe(true);
+    }
+
+    for (const emptyAfterStrip of ['你需要', '你需要，', '请你。']) {
+      const res = evaluateKibitzerMemoryNudge({ nudgeText: emptyAfterStrip });
+      expect(res.accepted).toBe(false);
+      expect(res.rewrittenSuggestion).toBe('历史笔记记录：过往会话观察到的客观工程事实。');
+      expect(evaluateKibitzerMemoryNudge({ nudgeText: res.rewrittenSuggestion! }).accepted).toBe(true);
+    }
   });
 
   it('accepts neutral third-person declarative notes with cache-pinned commit SHA', () => {

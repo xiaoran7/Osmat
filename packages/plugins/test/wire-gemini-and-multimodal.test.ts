@@ -324,4 +324,128 @@ describe('@osmat/plugins Gemini thoughtSignature, multimodal batching & Anthropi
     });
     expect((deepseekRelay.messages as Array<Record<string, unknown>>)[1]?.reasoning_content).toBe('Deep thought');
   });
+
+  it('preserves non-thought and empty Gemini thoughtSignatures, maps blocked/abnormal finish reasons, counts thoughtsTokenCount, and guards empty streams', async () => {
+    const byteStream = (text: string): ReadableStream<Uint8Array> => {
+      const bytes = new TextEncoder().encode(text);
+      let i = 0;
+      return new ReadableStream({
+        pull(ctrl) {
+          if (i >= bytes.length) { ctrl.close(); return; }
+          ctrl.enqueue(bytes.subarray(i, i + 1));
+          i += 1;
+        },
+      });
+    };
+
+    // 1. Non-thought text signature + empty signature-only part + split usageMetadata (cachedContentTokenCount before promptTokenCount) + thoughtsTokenCount
+    const sigAndUsage = await parseGeminiGenerateContentSse(byteStream([
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: '你好', thoughtSignature: 'sig_text_1' }] }, finishReason: 'FINISH_REASON_UNSPECIFIED' }], usageMetadata: { cachedContentTokenCount: 8000, thoughtsTokenCount: 400 } })}\n\n`,
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: '', thoughtSignature: 'sig_empty_2' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 10000, candidatesTokenCount: 115 } })}\n\n`,
+    ].join('')), { markFirstDelta: () => {} });
+    expect(sigAndUsage.streamError).toBeUndefined();
+    expect(sigAndUsage.stopReason).toBe('end_turn');
+    expect(sigAndUsage.thinkingBlocks).toEqual([
+      { type: 'thinking', thinking: '', thoughtSignature: 'sig_text_1' },
+      { type: 'thinking', thinking: '', thoughtSignature: 'sig_empty_2' },
+    ]);
+    expect(sigAndUsage.usage).toEqual({
+      inputTokens: 10000,
+      outputTokens: 515,
+      totalInputTokens: 10000,
+      cacheReadTokens: 8000,
+      cacheInputTokens: 10000,
+      cacheWriteTokens: 0,
+      reported: true,
+    });
+
+    // Replay attaches first empty-thinking signature to text part without fabricating empty thought:true parts
+    const replayBody = buildGeminiGenerateContentBody({
+      endpointBase: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'k',
+      sessionId: 's_replay',
+      model: GEMINI_MODEL,
+      systemBlocks: [],
+      tools: [],
+      messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: sigAndUsage.text, thinkingBlocks: sigAndUsage.thinkingBlocks },
+      ],
+    });
+    const modelParts = (replayBody.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>)[1]!.parts;
+    expect(modelParts).toEqual([
+      { text: '你好', thoughtSignature: 'sig_text_1' },
+      { text: '', thoughtSignature: 'sig_empty_2' },
+    ]);
+    expect(modelParts.some((p) => p.thought === true && p.text === '')).toBe(false);
+
+    // 2. promptFeedback.blockReason (zero candidates) and abnormal finishReason values map to streamError + stopReason: 'error'
+    const blocked = await parseGeminiGenerateContentSse(byteStream(
+      `data: ${JSON.stringify({ promptFeedback: { blockReason: 'PROHIBITED_CONTENT', blockReasonMessage: 'Policy block' } })}\n\n`,
+    ), { markFirstDelta: () => {} });
+    expect(blocked.stopReason).toBe('error');
+    expect(blocked.streamError).toContain('PROHIBITED_CONTENT');
+    expect(blocked.streamError).toContain('Policy block');
+
+    for (const reason of ['SAFETY', 'RECITATION', 'MALFORMED_FUNCTION_CALL', 'OTHER']) {
+      const abnormal = await parseGeminiGenerateContentSse(byteStream(
+        `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'x' }] }, finishReason: reason }] })}\n\n`,
+      ), { markFirstDelta: () => {} });
+      expect(abnormal.stopReason).toBe('error');
+      expect(abnormal.streamError).toContain(reason);
+    }
+
+    // 3. FINISH_REASON_UNSPECIFIED alone is non-terminal (triggers Unexpected EOF), and empty/keepalive streams fail fast
+    const unspecifiedEof = await parseGeminiGenerateContentSse(byteStream(
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'half' }] }, finishReason: 'FINISH_REASON_UNSPECIFIED' }] })}\n\n`,
+    ), { markFirstDelta: () => {} });
+    expect(unspecifiedEof.streamError).toContain('Unexpected EOF');
+
+    const emptyGem = await parseGeminiGenerateContentSse(byteStream(': keepalive\n\n'), { markFirstDelta: () => {} });
+    expect(emptyGem.streamError).toContain('no events');
+  });
+
+  it('raises Gemini maxOutputTokens strictly above thinkingBudget across efforts and preserves non-reasoning/none configs', () => {
+    const baseReq: WireTurnRequest = {
+      endpointBase: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'k',
+      sessionId: 's_gem_budget',
+      model: GEMINI_MODEL,
+      systemBlocks: [],
+      tools: [],
+      messages: [{ role: 'user', content: 'hi' }],
+    };
+
+    const cases: Array<{ effort: WireTurnRequest['effort']; maxOutputTokens?: number; expectedBudget: number; expectedMax: number }> = [
+      { effort: 'low', maxOutputTokens: undefined, expectedBudget: 1024, expectedMax: 5120 },
+      { effort: 'low', maxOutputTokens: 8192, expectedBudget: 1024, expectedMax: 8192 },
+      { effort: 'medium', maxOutputTokens: 4096, expectedBudget: 4096, expectedMax: 8192 },
+      { effort: 'high', maxOutputTokens: 8192, expectedBudget: 8192, expectedMax: 12288 },
+      { effort: 'xhigh', maxOutputTokens: 8192, expectedBudget: 16384, expectedMax: 20480 },
+      { effort: 'xhigh', maxOutputTokens: undefined, expectedBudget: 16384, expectedMax: 20480 },
+    ];
+    for (const tc of cases) {
+      const body = buildGeminiGenerateContentBody({
+        ...baseReq,
+        effort: tc.effort,
+        maxOutputTokens: tc.maxOutputTokens,
+      });
+      const gen = body.generationConfig as { maxOutputTokens: number; thinkingConfig: { includeThoughts: boolean; thinkingBudget: number } };
+      expect(gen.thinkingConfig).toEqual({ includeThoughts: true, thinkingBudget: tc.expectedBudget });
+      expect(gen.maxOutputTokens).toBe(tc.expectedMax);
+      expect(gen.maxOutputTokens).toBeGreaterThan(gen.thinkingConfig.thinkingBudget);
+    }
+
+    // effort: 'none' and non-reasoning models preserve caller maxOutputTokens without adding thinkingConfig
+    const noneBody = buildGeminiGenerateContentBody({ ...baseReq, effort: 'none', maxOutputTokens: 2048 });
+    expect(noneBody.generationConfig).toEqual({ maxOutputTokens: 2048 });
+
+    const nonReasoningBody = buildGeminiGenerateContentBody({
+      ...baseReq,
+      model: { ...GEMINI_MODEL, reasoning: false },
+      effort: 'high',
+      maxOutputTokens: 3000,
+    });
+    expect(nonReasoningBody.generationConfig).toEqual({ maxOutputTokens: 3000 });
+  });
 });

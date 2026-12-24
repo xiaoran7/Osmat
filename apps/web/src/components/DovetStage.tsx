@@ -105,11 +105,16 @@ export const DovetStage = memo(function DovetStage({
   const isEn = locale === 'en';
 
   const [drafts, setDrafts] = useState(() => new Map<string, string>());
+  const [failedFilesByRoom, setFailedFilesByRoom] = useState(() => new Map<string, File[]>());
   const [submission, setSubmission] = useState(0);
   const [search, setSearch] = useState('');
   const [dragging, setDragging] = useState(false);
-  const [copiedId, setCopiedId] = useState<number | null>(null);
-  const [pullingId, setPullingId] = useState<number | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [pullingId, setPullingId] = useState<string | null>(null);
+  const messageKey = useCallback(
+    (item: DovetMessageItem) => `${dovetPlugin.serviceRevision}:${item.room}:${item.id}`,
+    [dovetPlugin.serviceRevision],
+  );
   const [createOpen, setCreateOpen] = useState(false);
   const [lightboxItem, setLightboxItem] = useState<DovetMessageItem | null>(null);
   const [confirmDeleteRoom, setConfirmDeleteRoom] = useState<string | null>(null);
@@ -119,9 +124,12 @@ export const DovetStage = memo(function DovetStage({
   const streamRef = useRef<HTMLDivElement | null>(null);
   const getScrollHost = useCallback(() => streamRef.current, []);
   const lastCompEndRef = useRef<number | null>(null);
+  const textSubmittingRef = useRef(false);
+  const fileUploadingRef = useRef(false);
 
   const activeRoom = dovetPlugin.activeRoom;
   const draft = drafts.get(activeRoom) ?? '';
+  const failedFiles = failedFilesByRoom.get(activeRoom) ?? [];
   const activeChannel = useMemo(
     () => dovetPlugin.channels.find((c) => c.room === activeRoom) ?? dovetPlugin.channels[0],
     [dovetPlugin.channels, activeRoom],
@@ -129,6 +137,7 @@ export const DovetStage = memo(function DovetStage({
   const page = dovetPlugin.roomPages.get(activeRoom);
   const rawMessages = page?.items ?? [];
   const hasMore = page?.hasMore;
+  const loadingOlder = Boolean(dovetPlugin.loadingOlderRooms?.has(activeRoom));
 
   const messages = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -160,20 +169,28 @@ export const DovetStage = memo(function DovetStage({
     firstCard.current = node ? { node, offset: node.offsetTop } : null;
   }, [activeRoom, messages[0]?.id, hasMore]);
 
-  useOsmatChatViewportStage({
+  const { keepHistoryPosition } = useOsmatChatViewportStage({
     getScrollHost, sessionScopeKey: dovetPlugin.roomScopeKey,
     hasItems: rawMessages.length > 0, isLoading: false, isSearchActive: Boolean(search.trim()),
     contentVersion: rawMessages.length, submission,
-  });
+  }) ?? {};
 
   const handleSubmitText = async (e?: FormEvent) => {
     e?.preventDefault();
     const clean = draft.trim();
-    if (!clean || dovetPlugin.sending) return;
-    setDrafts(current => new Map(current).set(activeRoom, ''));
-    setSubmission(count => count + 1);
-    const ok = await dovetPlugin.sendText(clean, { room: activeRoom });
-    if (!ok) setDrafts(current => current.get(activeRoom) ? current : new Map(current).set(activeRoom, draft));
+    if (!clean || textSubmittingRef.current || dovetPlugin.sendingText) return;
+    textSubmittingRef.current = true;
+    const targetRoom = activeRoom;
+    const submittedDraft = draft;
+    try {
+      const ok = await dovetPlugin.sendText(clean, { room: targetRoom });
+      if (ok) {
+        setDrafts((current) => (current.get(targetRoom) === submittedDraft ? new Map(current).set(targetRoom, '') : current));
+        setSubmission((count) => count + 1);
+      }
+    } finally {
+      textSubmittingRef.current = false;
+    }
   };
 
   const handleComposerKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
@@ -190,15 +207,43 @@ export const DovetStage = memo(function DovetStage({
 
   const handleFilesSelected = useCallback(async (list: FileList | File[]) => {
     const files = Array.from(list);
-    if (files.length === 0) return;
-    setSubmission(count => count + 1);
-    const ok = await dovetPlugin.uploadFiles(files, { room: activeRoom });
-    if (ok) {
-      store.pushToast(
-        isEn
-          ? `Delivered ${files.length} file(s) to ${activeChannel?.title || activeRoom || 'Dovet'}`
-          : `已将 ${files.length} 个文件发送到「${activeChannel?.title || activeRoom || '设备互传'}」`,
-      );
+    if (files.length === 0 || fileUploadingRef.current || dovetPlugin.uploadingFiles) return;
+    fileUploadingRef.current = true;
+    const targetRoom = activeRoom;
+    const channelTitle = activeChannel?.title || targetRoom || (isEn ? 'Dovet' : '设备互传');
+    try {
+      const result = await dovetPlugin.uploadFiles(files, { room: targetRoom });
+      if (result.deliveredCount > 0) {
+        setSubmission((count) => count + 1);
+      }
+      setFailedFilesByRoom((current) => {
+        const next = new Map(current);
+        if (result.failed.length > 0) next.set(targetRoom, result.failed.map((item) => item.file));
+        else next.delete(targetRoom);
+        return next;
+      });
+      if (result.ok) {
+        store.pushToast(
+          isEn
+            ? `Delivered ${result.deliveredCount} file(s) to ${channelTitle}`
+            : `已将 ${result.deliveredCount} 个文件发送到「${channelTitle}」`,
+        );
+      } else if (result.deliveredCount > 0 && result.failedCount > 0) {
+        store.pushToast(
+          isEn
+            ? `Delivered ${result.deliveredCount}/${result.totalCount} file(s); ${result.failedCount} failed`
+            : `已发送 ${result.deliveredCount}/${result.totalCount} 个文件，${result.failedCount} 个失败`,
+        );
+      } else if (result.failedCount > 0) {
+        const firstReason = result.failed[0]?.message;
+        store.pushToast(
+          isEn
+            ? `${result.failedCount} file(s) failed${firstReason ? `: ${firstReason}` : ''}`
+            : `${result.failedCount} 个文件发送失败${firstReason ? `：${firstReason}` : ''}`,
+        );
+      }
+    } finally {
+      fileUploadingRef.current = false;
     }
   }, [dovetPlugin, activeRoom, activeChannel?.title, store, isEn]);
 
@@ -213,6 +258,7 @@ export const DovetStage = memo(function DovetStage({
     }
     if (pastedFiles.length > 0) {
       e.preventDefault();
+      if (fileUploadingRef.current || dovetPlugin.uploadingFiles) return;
       void handleFilesSelected(pastedFiles);
     }
   };
@@ -220,6 +266,7 @@ export const DovetStage = memo(function DovetStage({
   const handleDrop = (e: ReactDragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragging(false);
+    if (fileUploadingRef.current || dovetPlugin.uploadingFiles) return;
     if (e.dataTransfer?.files?.length) {
       void handleFilesSelected(e.dataTransfer.files);
     }
@@ -231,7 +278,8 @@ export const DovetStage = memo(function DovetStage({
       onBringToChat(label, (item.text ?? '').slice(0, 1200));
       return;
     }
-    setPullingId(item.id);
+    const itemKey = messageKey(item);
+    setPullingId(itemKey);
     try {
       const pulled = await dovetPlugin.pullMessageToWorkspace({
         messageId: item.id,
@@ -250,9 +298,9 @@ export const DovetStage = memo(function DovetStage({
           : `已拉取「${pulled.fileName}」到工作区 ${pulled.relativePath}，可直接提问`,
       );
     } finally {
-      setPullingId(null);
+      setPullingId((cur) => (cur === itemKey ? null : cur));
     }
-  }, [dovetPlugin, onBringToChat, store, isEn]);
+  }, [dovetPlugin, messageKey, onBringToChat, store, isEn]);
 
   const statusText =
     dovetPlugin.streamState === 'live'
@@ -362,7 +410,7 @@ export const DovetStage = memo(function DovetStage({
                 aria-label={isEn ? 'Search Dovet messages' : '搜索 Dovet 消息'}
               />
               {search ? (
-                <button type="button" className="remote-search-clear" aria-label="Clear" onClick={() => setSearch('')}>
+                <button type="button" className="remote-search-clear" aria-label={isEn ? 'Clear search' : '清空搜索'} onClick={() => setSearch('')}>
                   <IconClose size={11} />
                 </button>
               ) : null}
@@ -383,8 +431,18 @@ export const DovetStage = memo(function DovetStage({
           <div className="dovet-stream-body">
           {hasMore ? (
             <div className="dovet-load-more">
-              <button type="button" className="btn btn-compact btn-subtle" onClick={() => void dovetPlugin.loadOlderMessages(activeRoom)}>
-                {isEn ? 'Load earlier messages' : '加载更早记录'}
+              <button
+                type="button"
+                className="btn btn-compact btn-subtle"
+                disabled={loadingOlder}
+                onClick={() => {
+                  keepHistoryPosition?.();
+                  void dovetPlugin.loadOlderMessages(activeRoom);
+                }}
+              >
+                {loadingOlder
+                  ? (isEn ? 'Loading earlier…' : '加载中…')
+                  : (isEn ? 'Load earlier messages' : '加载更早记录')}
               </button>
             </div>
           ) : null}
@@ -415,10 +473,11 @@ export const DovetStage = memo(function DovetStage({
               const previewSrc = isImage && item.cache && item.name ? buildDovetFileProxyUrl(item.cache, item.name, false) : '';
               const downloadUrl = item.cache && item.name ? buildDovetFileProxyUrl(item.cache, item.name, true) : '';
               const tone = resolveSenderTone(item.sender);
-              const pulling = pullingId === item.id;
+              const itemKey = messageKey(item);
+              const pulling = pullingId === itemKey;
 
               return (
-                <article key={`${activeRoom}:${item.id}`} data-message-id={item.id} className={`dovet-msg-card${isSelf ? ' is-self' : ''}`}>
+                <article key={itemKey} data-message-id={item.id} className={`dovet-msg-card${isSelf ? ' is-self' : ''}`}>
                   <header className="dovet-msg-head">
                     <span className={`dovet-sender-pill is-${tone}`}>{resolveSenderLabel(item)}</span>
                     {item.meta?.summary ? <span className="dovet-meta-chip">{item.meta.summary}</span> : null}
@@ -472,13 +531,13 @@ export const DovetStage = memo(function DovetStage({
                         onClick={() =>
                           void copyTextUniversal(item.text ?? '').then((ok) => {
                             if (!ok) return;
-                            setCopiedId(item.id);
-                            window.setTimeout(() => setCopiedId((cur) => (cur === item.id ? null : cur)), 1500);
+                            setCopiedId(itemKey);
+                            window.setTimeout(() => setCopiedId((cur) => (cur === itemKey ? null : cur)), 1500);
                           })
                         }
                       >
-                        {copiedId === item.id ? <IconCheck size={13} /> : <IconCopy size={13} />}
-                        <span>{copiedId === item.id ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy' : '复制')}</span>
+                        {copiedId === itemKey ? <IconCheck size={13} /> : <IconCopy size={13} />}
+                        <span>{copiedId === itemKey ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy' : '复制')}</span>
                       </button>
                     ) : downloadUrl ? (
                       <a className="dovet-act-btn" href={downloadUrl} download={item.name}>
@@ -505,12 +564,39 @@ export const DovetStage = memo(function DovetStage({
         </div>
 
         {/* Bottom Composer */}
+        {failedFiles.length > 0 ? (
+          <div className="dovet-load-more dovet-retry-bar" role="status">
+            <button
+              type="button"
+              className="btn btn-compact btn-subtle"
+              disabled={dovetPlugin.uploadingFiles}
+              onClick={() => void handleFilesSelected(failedFiles)}
+            >
+              {isEn ? `Retry ${failedFiles.length} failed file(s)` : `重试 ${failedFiles.length} 个失败文件`}
+            </button>
+            <button
+              type="button"
+              className="btn btn-compact btn-subtle"
+              disabled={dovetPlugin.uploadingFiles}
+              onClick={() =>
+                setFailedFilesByRoom((current) => {
+                  if (!current.has(activeRoom)) return current;
+                  const next = new Map(current);
+                  next.delete(activeRoom);
+                  return next;
+                })
+              }
+            >
+              {isEn ? 'Dismiss' : '忽略'}
+            </button>
+          </div>
+        ) : null}
         <form className="dovet-composer" onSubmit={(e) => void handleSubmitText(e)}>
           <input
             ref={fileInputRef}
             type="file"
             multiple
-            className="visually-hidden"
+            hidden
             onChange={(e) => {
               if (e.target.files?.length) void handleFilesSelected(e.target.files);
               e.target.value = '';
@@ -521,13 +607,14 @@ export const DovetStage = memo(function DovetStage({
             className="dovet-attach-btn"
             title={isEn ? 'Upload file(s)' : '选择文件发送'}
             aria-label={isEn ? 'Upload file' : '上传文件'}
-            disabled={dovetPlugin.sending}
+            disabled={dovetPlugin.uploadingFiles}
             onClick={() => fileInputRef.current?.click()}
           >
             <IconFolder size={16} />
           </button>
           <textarea
             rows={1}
+            aria-label={isEn ? `Message to ${activeChannel?.title || 'Dovet'}` : `发送到「${activeChannel?.title || '设备互传'}」的消息`}
             value={draft}
             onChange={(e) => {
               const value = e.target.value;
@@ -545,7 +632,7 @@ export const DovetStage = memo(function DovetStage({
           <button
             type="submit"
             className="dovet-send-btn"
-            disabled={dovetPlugin.sending || !draft.trim()}
+            disabled={dovetPlugin.sendingText || !draft.trim()}
             aria-label={isEn ? 'Send' : '发送'}
           >
             <IconArrowUp size={16} />

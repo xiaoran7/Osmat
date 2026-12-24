@@ -86,6 +86,7 @@ internal class LoopbackMagpieRoutes(
                 pinnedAccount = body["pinnedAccount"].strOrNull(),
                 enabledMcpServers = mcpList,
             )
+            magpieClient.clearDashboardCache()
             val payload = buildJsonObject {
                 put("ok", true)
                 put("config", magpieClient.publicConfigJson())
@@ -102,13 +103,21 @@ internal class LoopbackMagpieRoutes(
                 cfClientSecretOverride = body["cfClientSecret"].strOrNull(),
                 clearApiKey = body["clearApiKey"].boolOrNull() == true,
                 clearCfSecret = body["clearCfSecret"].boolOrNull() == true,
+                reusePrimaryEndpointOverride = body["reusePrimaryEndpoint"].boolOrNull(),
             )
             return reply(res.status, res.bodyJson)
         }
 
+        // Enforce `enabled` on all proxy routes (except `/config` and `/probe` above)
+        val pluginCfg = configStore.getMagpiePluginConfig()
+        if (!pluginCfg.enabled) {
+            return reply(403, MagpieCloudGatewayClient.DISABLED_PLUGIN_BODY)
+        }
+
         if (req.method == "GET" && req.path == "/v1/plugins/magpie/dashboard") {
             val window = req.query["window"]?.trim().orEmpty().ifEmpty { "24h" }
-            val res = magpieClient.dashboard(window)
+            val forceRefresh = req.query["refresh"] == "1"
+            val res = magpieClient.dashboard(window, forceRefresh)
             return reply(res.status, res.bodyJson)
         }
 
@@ -163,6 +172,7 @@ internal class LoopbackMagpieRoutes(
         if (req.method == "POST" && req.path == "/v1/plugins/magpie/quotas/refresh") {
             val refresh = magpieClient.proxyJson("POST", "/v1/magpie/quotas/refresh", "{}")
             if (!refresh.ok) return reply(refresh.status, refresh.bodyJson)
+            magpieClient.clearDashboardCache()
             val cards = magpieClient.proxyJson("GET", "/v1/magpie/quotas/cards")
             return reply(cards.status, cards.bodyJson)
         }
@@ -184,8 +194,8 @@ internal class LoopbackMagpieRoutes(
         }
 
         if (req.method == "GET" && req.path == "/v1/plugins/magpie/usage") {
-            val win = URLEncoder.encode(req.query["window"]?.trim().orEmpty().ifEmpty { "24h" }, StandardCharsets.UTF_8.name())
-            val res = magpieClient.proxyJson("GET", "/v1/magpie/usage?window=$win")
+            val win = req.query["window"]?.trim().orEmpty().ifEmpty { "24h" }
+            val res = magpieClient.getUsage(win)
             return reply(res.status, res.bodyJson)
         }
 
@@ -214,7 +224,7 @@ internal class LoopbackMagpieRoutes(
         }
 
         if (req.method == "GET" && req.path == "/v1/plugins/magpie/limit") {
-            val res = magpieClient.proxyJson("GET", "/v1/magpie/limit")
+            val res = magpieClient.getKeyLimit()
             return reply(res.status, res.bodyJson)
         }
 
@@ -249,7 +259,7 @@ internal class LoopbackMagpieRoutes(
                             add(
                                 buildJsonObject {
                                     put("name", name)
-                                    put("endpoint", "/v1/magpie/mcp/${URLEncoder.encode(name, StandardCharsets.UTF_8.name())}")
+                                    put("endpoint", "/v1/magpie/mcp/${URLEncoder.encode(name, StandardCharsets.UTF_8.name()).replace("+", "%20")}")
                                     put("enabled", true)
                                 },
                             )
@@ -269,6 +279,12 @@ internal class LoopbackMagpieRoutes(
         if (req.method == "POST" && req.path == "/v1/plugins/magpie/mcp/tools") {
             val body = parseBody(req.body) ?: return reply(400, """{"ok":false,"error":"invalid_json"}""")
             val server = body["server"].strOrNull()?.trim().orEmpty()
+            if (server.isEmpty()) {
+                return reply(400, """{"ok":false,"error":"invalid_mcp_server","message":"Field `server` is required."}""")
+            }
+            if (server !in pluginCfg.enabledMcpServers) {
+                return reply(403, mcpServerNotEnabledBody(server))
+            }
             val res = magpieClient.listMcpTools(server)
             return reply(res.status, res.bodyJson)
         }
@@ -277,13 +293,26 @@ internal class LoopbackMagpieRoutes(
             val body = parseBody(req.body) ?: return reply(400, """{"ok":false,"error":"invalid_json"}""")
             val server = body["server"].strOrNull()?.trim().orEmpty()
             val tool = body["tool"].strOrNull()?.trim().orEmpty()
-            val args = body["arguments"] ?: buildJsonObject {}
+            if (server.isEmpty() || tool.isEmpty()) {
+                return reply(400, """{"ok":false,"error":"invalid_mcp_call","message":"Fields `server` and `tool` are required."}""")
+            }
+            if (server !in pluginCfg.enabledMcpServers) {
+                return reply(403, mcpServerNotEnabledBody(server))
+            }
+            val args = body["arguments"].objOrNull() ?: buildJsonObject {}
             val res = magpieClient.callMcpTool(server, tool, args)
             return reply(res.status, res.bodyJson)
         }
 
         return false
     }
+
+    private fun mcpServerNotEnabledBody(server: String): String = buildJsonObject {
+        put("ok", false)
+        put("code", "MAGPIE_MCP_SERVER_NOT_ENABLED")
+        put("error", "MAGPIE_MCP_SERVER_NOT_ENABLED")
+        put("message", "MCP server \"$server\" is not enabled in Magpie plugin settings.")
+    }.toString()
 
     private fun parseBody(raw: String): JsonObject? =
         if (raw.isBlank()) buildJsonObject {} else json.parseObjectOrNull(raw)

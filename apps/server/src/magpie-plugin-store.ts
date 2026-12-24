@@ -10,15 +10,38 @@
 import { join, resolve } from 'node:path';
 import type {
   MagpiePluginConfig,
+  WireToolSchema,
   MagpiePluginConfigPatch,
   PublicMagpiePluginConfig,
 } from '@osmat/protocol';
+import { MagpieCloudError, validateMagpieEndpoint } from '@osmat/plugins';
 import { maskSecretKey, type ProductStore } from './product-store.js';
 import { extractNormalizedOrigin, stripCredentialCrLf } from './product-store-helpers.js';
 import { readJsonFileSafe, writeAtomicUtf8Sync } from './product-store-io.js';
-import { hasSameUrlOrigin } from './routes-v2.js';
+import { hasSameUrlOrigin, isMaskedApiKeyPlaceholder } from './routes-v2.js';
 
-const DEFAULT_MAGPIE_PLUGIN_CONFIG: MagpiePluginConfig = {
+export function magpieToolSchema(allowedServers: string[]): WireToolSchema {
+  return {
+    name: 'magpie_mcp',
+    description: `Invoke an enabled read-only Magpie cloud MCP server (${allowedServers.join(', ')}). Pass action="list_tools" to inspect tools on a server, or action="call_tool" with tool and arguments.`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        server: { type: 'string', enum: allowedServers, description: 'Enabled Magpie cloud MCP server name.' },
+        action: { type: 'string', enum: ['list_tools', 'call_tool'], description: 'list_tools or call_tool (default call_tool).' },
+        tool: { type: 'string', description: 'MCP tool name when action=call_tool.' },
+        arguments: { type: 'object', description: 'JSON object arguments for the MCP tool.' },
+      },
+      required: ['server'],
+    },
+  };
+}
+
+type StoredMagpiePluginConfig = MagpiePluginConfig & {
+  credentialOrigin: string;
+};
+
+const DEFAULT_MAGPIE_PLUGIN_CONFIG: StoredMagpiePluginConfig = {
   enabled: false,
   reusePrimaryEndpoint: true,
   baseUrl: '',
@@ -27,7 +50,22 @@ const DEFAULT_MAGPIE_PLUGIN_CONFIG: MagpiePluginConfig = {
   cfClientSecret: '',
   pinnedAccount: '',
   enabledMcpServers: [],
+  credentialOrigin: '',
 };
+
+function stripEmbeddedUrlCredentials(rawUrl: string): string {
+  const clean = stripCredentialCrLf(rawUrl);
+  if (!clean) return '';
+  try {
+    const parsed = new URL(clean);
+    if (!parsed.username && !parsed.password) return clean;
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return clean.replace(/(^[a-z][a-z0-9+.-]*:\/\/)[^@\s/]+@/i, '$1');
+  }
+}
 
 function sanitizeMcpServers(input: unknown): string[] {
   if (!Array.isArray(input)) return [];
@@ -45,7 +83,7 @@ export class MagpiePluginStore {
   private readonly configFile: string | null;
   private readonly productStore: ProductStore;
   private readonly fallbackMagpieUrl?: string;
-  private config: MagpiePluginConfig;
+  private config: StoredMagpiePluginConfig;
 
   constructor(options: { dataDir?: string; productStore: ProductStore; fallbackMagpieUrl?: string }) {
     this.configFile = options.dataDir?.trim()
@@ -56,20 +94,34 @@ export class MagpiePluginStore {
     this.config = this.load();
   }
 
-  private load(): MagpiePluginConfig {
-    if (!this.configFile) return { ...DEFAULT_MAGPIE_PLUGIN_CONFIG };
-    const raw = readJsonFileSafe<Partial<MagpiePluginConfig>>(this.configFile);
-    if (!raw || typeof raw !== 'object') return { ...DEFAULT_MAGPIE_PLUGIN_CONFIG };
-    return {
+  private resolveTargetBaseUrl(cfg: Pick<MagpiePluginConfig, 'reusePrimaryEndpoint' | 'baseUrl'>): string {
+    if (!cfg.reusePrimaryEndpoint) return cfg.baseUrl.trim();
+    const primary = this.productStore.getSettings();
+    return (primary.upstreamBaseUrl || this.fallbackMagpieUrl || '').trim();
+  }
+
+  private load(): StoredMagpiePluginConfig {
+    if (!this.configFile) return { ...DEFAULT_MAGPIE_PLUGIN_CONFIG, enabledMcpServers: [] };
+    const raw = readJsonFileSafe<Partial<StoredMagpiePluginConfig>>(this.configFile);
+    if (!raw || typeof raw !== 'object') return { ...DEFAULT_MAGPIE_PLUGIN_CONFIG, enabledMcpServers: [] };
+    const loaded: StoredMagpiePluginConfig = {
       enabled: Boolean(raw.enabled),
       reusePrimaryEndpoint: raw.reusePrimaryEndpoint !== false,
-      baseUrl: typeof raw.baseUrl === 'string' ? stripCredentialCrLf(raw.baseUrl) : '',
+      baseUrl: typeof raw.baseUrl === 'string' ? stripEmbeddedUrlCredentials(raw.baseUrl) : '',
       apiKey: typeof raw.apiKey === 'string' ? stripCredentialCrLf(raw.apiKey) : '',
       cfClientId: typeof raw.cfClientId === 'string' ? stripCredentialCrLf(raw.cfClientId) : '',
       cfClientSecret: typeof raw.cfClientSecret === 'string' ? stripCredentialCrLf(raw.cfClientSecret) : '',
       pinnedAccount: typeof raw.pinnedAccount === 'string' ? stripCredentialCrLf(raw.pinnedAccount) : '',
       enabledMcpServers: sanitizeMcpServers(raw.enabledMcpServers),
+      credentialOrigin: '',
     };
+    const hasStoredCreds = Boolean(loaded.apiKey || loaded.cfClientId || loaded.cfClientSecret);
+    if (typeof raw.credentialOrigin === 'string') {
+      loaded.credentialOrigin = extractNormalizedOrigin(raw.credentialOrigin);
+    } else if (hasStoredCreds) {
+      loaded.credentialOrigin = extractNormalizedOrigin(this.resolveTargetBaseUrl(loaded));
+    }
+    return loaded;
   }
 
   private persist(): void {
@@ -78,10 +130,19 @@ export class MagpiePluginStore {
   }
 
   public getRawConfig(): MagpiePluginConfig {
-    return { ...this.config, enabledMcpServers: [...this.config.enabledMcpServers] };
+    return {
+      enabled: this.config.enabled,
+      reusePrimaryEndpoint: this.config.reusePrimaryEndpoint,
+      baseUrl: this.config.baseUrl,
+      apiKey: this.config.apiKey,
+      cfClientId: this.config.cfClientId,
+      cfClientSecret: this.config.cfClientSecret,
+      pinnedAccount: this.config.pinnedAccount,
+      enabledMcpServers: [...this.config.enabledMcpServers],
+    };
   }
 
-  public resolveEffectiveConnection(): {
+  public resolveEffectiveConnection(override?: { reusePrimaryEndpoint?: boolean }): {
     baseUrl: string;
     apiKey: string;
     cfClientId: string;
@@ -89,26 +150,42 @@ export class MagpiePluginStore {
     pinnedAccount: string;
   } {
     const primary = this.productStore.getSettings();
-    const usePrimary = this.config.reusePrimaryEndpoint && !this.config.baseUrl.trim();
-    const baseUrl = (
-      usePrimary
-        ? (primary.upstreamBaseUrl || this.fallbackMagpieUrl || '')
-        : (this.config.baseUrl || primary.upstreamBaseUrl || this.fallbackMagpieUrl || '')
-    ).trim();
+    const primaryBase = (primary.upstreamBaseUrl || this.fallbackMagpieUrl || '').trim();
+    const effectiveReusePrimary =
+      override?.reusePrimaryEndpoint !== undefined
+        ? override.reusePrimaryEndpoint
+        : this.config.reusePrimaryEndpoint;
+    const baseUrl = this.resolveTargetBaseUrl({
+      reusePrimaryEndpoint: effectiveReusePrimary,
+      baseUrl: this.config.baseUrl,
+    });
+    const currentOrigin = extractNormalizedOrigin(baseUrl);
+    const storedCredsMatchOrigin = Boolean(
+      currentOrigin &&
+        this.config.credentialOrigin &&
+        this.config.credentialOrigin === currentOrigin,
+    );
 
-    let apiKey = this.config.apiKey.trim();
-    if (!apiKey && this.config.reusePrimaryEndpoint) {
-      const primaryBase = (primary.upstreamBaseUrl || this.fallbackMagpieUrl || '').trim();
-      if (!baseUrl || !primaryBase || hasSameUrlOrigin(baseUrl, primaryBase)) {
+    let apiKey =
+      override?.reusePrimaryEndpoint === true
+        ? ''
+        : storedCredsMatchOrigin
+          ? this.config.apiKey.trim()
+          : '';
+    if (!apiKey && effectiveReusePrimary) {
+      if (baseUrl && primaryBase && hasSameUrlOrigin(baseUrl, primaryBase)) {
         apiKey = primary.upstreamApiKey.trim();
       }
+    }
+    if (!apiKey && override?.reusePrimaryEndpoint === true && storedCredsMatchOrigin) {
+      apiKey = this.config.apiKey.trim();
     }
 
     return {
       baseUrl,
       apiKey,
-      cfClientId: this.config.cfClientId.trim(),
-      cfClientSecret: this.config.cfClientSecret.trim(),
+      cfClientId: storedCredsMatchOrigin ? this.config.cfClientId.trim() : '',
+      cfClientSecret: storedCredsMatchOrigin ? this.config.cfClientSecret.trim() : '',
       pinnedAccount: this.config.pinnedAccount.trim(),
     };
   }
@@ -118,41 +195,84 @@ export class MagpiePluginStore {
     return {
       enabled: this.config.enabled,
       reusePrimaryEndpoint: this.config.reusePrimaryEndpoint,
-      baseUrl: this.config.baseUrl,
-      effectiveBaseUrl: eff.baseUrl,
+      baseUrl: stripEmbeddedUrlCredentials(this.config.baseUrl),
+      effectiveBaseUrl: stripEmbeddedUrlCredentials(eff.baseUrl),
       hasApiKey: Boolean(eff.apiKey),
       apiKeyMasked: maskSecretKey(eff.apiKey),
-      cfClientId: this.config.cfClientId,
-      hasCfSecret: Boolean(this.config.cfClientSecret),
+      cfClientId: eff.cfClientId,
+      hasCfSecret: Boolean(eff.cfClientSecret),
       pinnedAccount: this.config.pinnedAccount,
       enabledMcpServers: [...this.config.enabledMcpServers],
     };
   }
 
   public updateConfig(patch: MagpiePluginConfigPatch): PublicMagpiePluginConfig {
-    const prevOrigin = extractNormalizedOrigin(this.resolveEffectiveConnection().baseUrl);
+    const prevOrigin = extractNormalizedOrigin(this.resolveTargetBaseUrl(this.config));
 
-    if (typeof patch.enabled === 'boolean') this.config.enabled = patch.enabled;
-    if (typeof patch.reusePrimaryEndpoint === 'boolean') this.config.reusePrimaryEndpoint = patch.reusePrimaryEndpoint;
-    if (typeof patch.baseUrl === 'string') this.config.baseUrl = stripCredentialCrLf(patch.baseUrl);
+    const nextEnabled = typeof patch.enabled === 'boolean' ? patch.enabled : this.config.enabled;
+    const nextReusePrimary =
+      typeof patch.reusePrimaryEndpoint === 'boolean' ? patch.reusePrimaryEndpoint : this.config.reusePrimaryEndpoint;
+    const hasBaseUrlPatch = typeof patch.baseUrl === 'string';
+    const rawNextBaseUrl = hasBaseUrlPatch ? stripCredentialCrLf(patch.baseUrl!) : this.config.baseUrl;
 
-    const nextOrigin = extractNormalizedOrigin(this.resolveEffectiveConnection().baseUrl);
+    const nextOrigin = extractNormalizedOrigin(
+      this.resolveTargetBaseUrl({ reusePrimaryEndpoint: nextReusePrimary, baseUrl: rawNextBaseUrl }),
+    );
     const originChanged = prevOrigin !== nextOrigin;
+    const credOriginChanged = Boolean(this.config.credentialOrigin && this.config.credentialOrigin !== nextOrigin);
+    const clearStaleCreds = originChanged || credOriginChanged;
 
-    const cleanApiKey = typeof patch.apiKey === 'string' ? stripCredentialCrLf(patch.apiKey) : '';
-    if (patch.clearApiKey || (originChanged && !cleanApiKey)) {
-      this.config.apiKey = '';
+    const rawApiKey = typeof patch.apiKey === 'string' ? stripCredentialCrLf(patch.apiKey) : '';
+    const cleanApiKey =
+      rawApiKey && !isMaskedApiKeyPlaceholder(rawApiKey, maskSecretKey(this.config.apiKey)) ? rawApiKey : '';
+    let nextApiKey = this.config.apiKey;
+    if (patch.clearApiKey || (clearStaleCreds && !cleanApiKey)) {
+      nextApiKey = '';
     } else if (cleanApiKey) {
-      this.config.apiKey = cleanApiKey;
+      nextApiKey = cleanApiKey;
     }
 
-    if (typeof patch.cfClientId === 'string') this.config.cfClientId = stripCredentialCrLf(patch.cfClientId);
-    const cleanCfSecret = typeof patch.cfClientSecret === 'string' ? stripCredentialCrLf(patch.cfClientSecret) : '';
-    if (patch.clearCfSecret || (originChanged && !cleanCfSecret)) {
-      this.config.cfClientSecret = '';
-    } else if (cleanCfSecret) {
-      this.config.cfClientSecret = cleanCfSecret;
+    const cleanCfId = typeof patch.cfClientId === 'string' ? stripCredentialCrLf(patch.cfClientId) : undefined;
+    let nextCfClientId = this.config.cfClientId;
+    if (cleanCfId !== undefined) {
+      nextCfClientId = cleanCfId;
+    } else if (clearStaleCreds) {
+      nextCfClientId = '';
     }
+
+    const rawCfSecret = typeof patch.cfClientSecret === 'string' ? stripCredentialCrLf(patch.cfClientSecret) : '';
+    const cleanCfSecret =
+      rawCfSecret && !isMaskedApiKeyPlaceholder(rawCfSecret, maskSecretKey(this.config.cfClientSecret))
+        ? rawCfSecret
+        : '';
+    let nextCfClientSecret = this.config.cfClientSecret;
+    if (patch.clearCfSecret || (clearStaleCreds && !cleanCfSecret)) {
+      nextCfClientSecret = '';
+    } else if (cleanCfSecret) {
+      nextCfClientSecret = cleanCfSecret;
+    }
+
+    let nextBaseUrl = rawNextBaseUrl;
+    if (hasBaseUrlPatch && rawNextBaseUrl) {
+      const hasEffectiveCfHeaders = Boolean(nextCfClientId.trim() || nextCfClientSecret.trim());
+      const validation = validateMagpieEndpoint(rawNextBaseUrl, hasEffectiveCfHeaders);
+      if (!validation.ok) {
+        throw new MagpieCloudError(400, validation.code, validation.message);
+      }
+      nextBaseUrl = validation.normalizedBaseUrl;
+    }
+
+    this.config.enabled = nextEnabled;
+    this.config.reusePrimaryEndpoint = nextReusePrimary;
+    this.config.baseUrl = nextBaseUrl;
+    this.config.apiKey = nextApiKey;
+    this.config.cfClientId = nextCfClientId;
+    this.config.cfClientSecret = nextCfClientSecret;
+
+    const hasStoredCreds = Boolean(
+      this.config.apiKey.trim() || this.config.cfClientId.trim() || this.config.cfClientSecret.trim(),
+    );
+    this.config.credentialOrigin = hasStoredCreds ? nextOrigin : '';
 
     if (typeof patch.pinnedAccount === 'string') {
       this.config.pinnedAccount = stripCredentialCrLf(patch.pinnedAccount).slice(0, 120);

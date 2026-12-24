@@ -7,32 +7,38 @@ pub mod control_cli;
 pub mod discovery;
 pub mod process_probe;
 pub mod remote_control;
+pub mod watchdog;
 
 pub use config::{
     build_unified_runner_launch_spec, configured_runner_port, default_user_home_dir,
     discover_osmat_runner_binary_full, discover_osmat_runner_binary_in,
-    ensure_runner_identity_initialized, inspect_runner_meta, is_ephemeral_workspace_path,
-    legacy_agenthub_home_dir, load_runner_prefs_from, migrate_legacy_config_between,
-    migrate_legacy_runtime_state_between, osmat_home_root, osmat_runner_home_dir,
-    read_freshest_local_web_token, save_runner_prefs_to, OsmatRunnerPrefs, RunnerPublicMeta,
-    UnifiedRunnerLaunchSpec, DEFAULT_RUNNER_PORT,
+    ensure_runner_identity_initialized, has_valid_runner_identity, inspect_runner_meta,
+    is_ephemeral_workspace_path, legacy_agenthub_home_dir, load_runner_prefs_from,
+    migrate_legacy_config_between, migrate_legacy_runtime_state_between, osmat_home_root,
+    osmat_runner_home_dir, read_freshest_local_web_token, save_runner_prefs_to, OsmatRunnerPrefs,
+    RunnerPublicMeta, UnifiedRunnerLaunchSpec, DEFAULT_RUNNER_PORT,
 };
 pub use discovery::{
     discover_local_agent_providers, file_modified_epoch_ms, filter_clean_workspaces,
-    probe_local_osmat_hub_sessions, DiscoveredProviderSummary, LocalOsmatHubSessionsProbe,
-    RunnerDiscoveryReport,
+    probe_local_osmat_hub_sessions, probe_local_osmat_hub_sessions_for_home,
+    DiscoveredProviderSummary, LocalOsmatHubSessionsProbe, RunnerDiscoveryReport,
 };
 pub use osmat_win_driver::{
     build_doctor_report, collect_system_snapshot, DesktopHostDoctorReport, DeviceSystemSnapshot,
 };
 pub use process_probe::{
     backup_and_disable_legacy_startup_files, classify_runner_executable,
-    default_windows_startup_dir, list_running_runner_processes, probe_local_runner_live,
-    probe_runner_http_api_status, scan_legacy_autostart_entries_in,
-    terminate_verified_legacy_runner, DetectedRunnerProcess, LocalRunnerLiveProbe,
-    RunnerHttpStatusProbe,
+    default_windows_startup_dir, disable_legacy_startup_after_start, format_port_conflict_message,
+    list_running_runner_processes, probe_local_runner_live, probe_runner_http_api_status,
+    scan_legacy_autostart_entries_in, terminate_verified_legacy_runner, DetectedRunnerProcess,
+    LocalRunnerLiveProbe, RunnerHttpStatusProbe,
 };
 pub use remote_control::{collect_remote_control_status, OsmatRunnerRemoteControlStatus};
+pub use watchdog::{
+    format_cooldown_last_error, sleep_interruptible, try_arm_watchdog_after_failed_boot,
+    try_disarm_watchdog_for_stop, RunnerWatchdogState, WatchdogRestartDecision,
+    COOLDOWN_LAST_ERROR_MSG, COOLDOWN_RETRY_SECS, FAST_BACKOFFS_MS, HEALTHY_RESET_SECS,
+};
 
 use serde::Serialize;
 
@@ -60,7 +66,7 @@ pub fn build_osmat_runner_doctor() -> OsmatRunnerDoctorReport {
     let port = configured_runner_port();
     let meta = inspect_runner_meta(&osmat_runner, &legacy_dir);
     let live = probe_local_runner_live(port, &osmat_runner, &legacy_dir);
-    let osmat_hub_sessions = probe_local_osmat_hub_sessions(4390, 1500);
+    let osmat_hub_sessions = probe_local_osmat_hub_sessions_for_home(&osmat_home, 1500);
     let discovery = discover_local_agent_providers(&user_home, &osmat_home);
     let system = collect_system_snapshot();
     let host_doctor = build_doctor_report(None);
@@ -78,197 +84,4 @@ pub fn build_osmat_runner_doctor() -> OsmatRunnerDoctorReport {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::env;
-    use std::fs;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::path::Path;
-    use std::thread;
-
-    #[test]
-    fn prefers_osmat_runner_and_migrates_legacy_config_losslessly() {
-        let base = env::temp_dir().join(format!("osmat-runner-crate-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let exe_dir = base.join("app");
-        let runner_dir = exe_dir.join("runner");
-        let osmat_dir = base.join(".Osmat").join("runner");
-        let legacy_dir = base.join(".agenthub");
-        fs::create_dir_all(&runner_dir).unwrap();
-        fs::create_dir_all(&legacy_dir).unwrap();
-
-        let legacy_bin = legacy_dir.join("agenthub-runner.exe");
-        fs::write(&legacy_bin, b"legacy").unwrap();
-        assert_eq!(
-            discover_osmat_runner_binary_in(Some(&exe_dir), &osmat_dir, &legacy_dir).as_deref(),
-            Some(legacy_bin.as_path())
-        );
-
-        let osmat_bin = runner_dir.join("osmat-runner.exe");
-        fs::write(&osmat_bin, b"osmat").unwrap();
-        assert_eq!(
-            discover_osmat_runner_binary_in(Some(&exe_dir), &osmat_dir, &legacy_dir).as_deref(),
-            Some(osmat_bin.as_path())
-        );
-
-        fs::write(legacy_dir.join("identity.json"), r#"{"device_id":"dev-123"}"#).unwrap();
-        fs::write(legacy_dir.join("device.json"), r#"{"device_name":"Demo-PC"}"#).unwrap();
-        fs::write(
-            legacy_dir.join("binding.json"),
-            r#"{"gateway":"https://hub.example.test","preferred_gateways":["https://tailnet.example.test:3443"]}"#,
-        )
-        .unwrap();
-        fs::write(legacy_dir.join("local-web.token"), "tok-abc\n").unwrap();
-        fs::write(legacy_dir.join("agenthub.db"), b"sqlite-stub").unwrap();
-
-        let before = inspect_runner_meta(&osmat_dir, &legacy_dir);
-        assert_eq!(before.config_source, "agenthub-legacy");
-        assert!(before.legacy_migration_available);
-        assert!(!before.unified_home_active);
-        assert_eq!(before.preferred_gateways, vec!["https://tailnet.example.test:3443"]);
-
-        let (migrated, skipped) = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
-        assert!(migrated.contains(&"identity.json".to_string()));
-        assert!(migrated.contains(&"device.json".to_string()));
-        assert!(migrated.contains(&"binding.json".to_string()));
-        assert!(migrated.contains(&"local-web.token".to_string()));
-        assert!(migrated.contains(&"agenthub.db".to_string()));
-        assert!(skipped.is_empty());
-
-        let after = inspect_runner_meta(&osmat_dir, &legacy_dir);
-        assert_eq!(after.config_source, "osmat-home");
-        assert!(!after.legacy_migration_available);
-        assert!(after.unified_home_active);
-        assert_eq!(after.device_id.as_deref(), Some("dev-123"));
-        assert_eq!(after.bound_gateway.as_deref(), Some("https://hub.example.test"));
-
-        // Transitional upstream runner updates ~/.agenthub/device.json with a newer mtime:
-        let legacy_dev = legacy_dir.join("device.json");
-        let newer_time = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
-        fs::write(&legacy_dev, r#"{"device_name":"Demo-PC-Renamed"}"#).unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&legacy_dev)
-            .unwrap()
-            .set_modified(newer_time)
-            .unwrap();
-
-        let drifted = inspect_runner_meta(&osmat_dir, &legacy_dir);
-        assert_eq!(drifted.device_name.as_deref(), Some("Demo-PC-Renamed"));
-        assert!(drifted.legacy_migration_available);
-
-        let (refreshed, kept) = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
-        assert_eq!(refreshed, vec!["device.json".to_string()]);
-        assert_eq!(kept.len(), 2);
-
-        let synced = inspect_runner_meta(&osmat_dir, &legacy_dir);
-        assert_eq!(synced.device_name.as_deref(), Some("Demo-PC-Renamed"));
-        assert!(!synced.legacy_migration_available);
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn builds_unified_launch_spec_and_probes_live_status_and_legacy_startup() {
-        let base = env::temp_dir().join(format!("osmat-runner-spec-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let osmat_dir = base.join(".Osmat").join("runner");
-        let clean_ws = base.join("Example-App");
-        let tmp_ws = base.join(".tmpFakeWorkspace");
-        let startup_dir = base.join("Startup");
-        let backup_dir = osmat_dir.join("legacy-startup-backup");
-        fs::create_dir_all(&osmat_dir).unwrap();
-        fs::create_dir_all(&clean_ws).unwrap();
-        fs::create_dir_all(&tmp_ws).unwrap();
-        fs::create_dir_all(&startup_dir).unwrap();
-        fs::write(osmat_dir.join("identity.json"), r#"{"device_id":"dev-unified-1"}"#).unwrap();
-        fs::write(
-            startup_dir.join("AgentHub Runner.vbs"),
-            r#"sh.Run """C:\Users\demo\Desktop\agenthub-runner.exe"" web --port 4200", 0, False"#,
-        )
-        .unwrap();
-
-        let bin = osmat_dir.join("osmat-runner.exe");
-        let real_ws = env::current_dir().unwrap();
-        assert!(!is_ephemeral_workspace_path(&real_ws));
-        assert!(is_ephemeral_workspace_path(&tmp_ws));
-        assert!(is_ephemeral_workspace_path(Path::new("C:\\Users\\demo\\AppData\\Local\\Temp\\foo")));
-        let spec = build_unified_runner_launch_spec(&bin, &osmat_dir, 4200, &[tmp_ws.clone(), real_ws.clone()]);
-        assert_eq!(spec.args[0], "--identity");
-        assert!(spec.args[1].ends_with("identity.json"));
-        assert_eq!(spec.args[2], "web");
-        assert!(spec.args.iter().any(|a| a == "--db"));
-        assert!(spec.args.iter().any(|a| a.ends_with("agenthub.db")));
-        assert!(spec.env_identity.is_some());
-        assert_eq!(spec.workspaces, vec![real_ws]);
-
-        assert_eq!(classify_runner_executable(Path::new("C:\\Osmat\\runner\\osmat-runner.exe")), "osmat-runner");
-        assert_eq!(classify_runner_executable(Path::new("C:\\Users\\demo\\Desktop\\agenthub-runner.exe")), "legacy-agenthub-runner");
-        assert_eq!(classify_runner_executable(Path::new("C:\\Osmat\\osmat-runner-native.exe")), "diagnostic-cli");
-
-        let found_startup = scan_legacy_autostart_entries_in(Some(&startup_dir));
-        assert_eq!(found_startup.len(), 1);
-        let moved = backup_and_disable_legacy_startup_files(&startup_dir, &backup_dir).unwrap();
-        assert_eq!(moved.len(), 1);
-        assert!(scan_legacy_autostart_entries_in(Some(&startup_dir)).is_empty());
-        assert!(backup_dir.join("AgentHub Runner.vbs").is_file());
-
-        // Real ephemeral loopback server test for /api/status Bearer parsing
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let srv = thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut req = [0u8; 512];
-                let n = stream.read(&mut req).unwrap_or(0);
-                let req_str = String::from_utf8_lossy(&req[..n]);
-                assert!(req_str.contains("Authorization: Bearer secret-tok-42"));
-                let body = r#"{"type":"status","result":{"host_generation":"gen-9","remote_connected":true,"remote_enabled":true,"remote_endpoint":"wss://tailnet.example:3443/v3/remote/ws","remote_transport":"tailnet","workspaces":["D:\\DemoSpace"]}}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            }
-        });
-        let probe = probe_runner_http_api_status(port, Some("secret-tok-42"), 500);
-        let _ = srv.join();
-        assert!(probe.reachable);
-        assert_eq!(probe.remote_connected, Some(true));
-        assert_eq!(probe.remote_transport.as_deref(), Some("tailnet"));
-        assert_eq!(probe.host_generation.as_deref(), Some("gen-9"));
-        assert_eq!(probe.advertised_workspaces, vec!["D:\\DemoSpace"]);
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn discovers_local_provider_roots_and_collects_real_native_telemetry() {
-        let base = env::temp_dir().join(format!("osmat-runner-disc-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let osmat_home = base.join(".Osmat");
-        let claude_projects = base.join(".claude").join("projects");
-        fs::create_dir_all(&osmat_home).unwrap();
-        fs::create_dir_all(&claude_projects).unwrap();
-        fs::write(osmat_home.join("product-store.sqlite"), b"sqlite").unwrap();
-        fs::write(claude_projects.join("demo.jsonl"), b"{}\n").unwrap();
-
-        let report = discover_local_agent_providers(&base, &osmat_home);
-        assert!(report.ok);
-        assert!(report.total_recent_artifacts >= 2);
-        assert!(report.providers.iter().any(|p| p.provider == "osmat" && p.available));
-        assert!(report.providers.iter().any(|p| p.provider == "claude" && p.available));
-
-        let snap = collect_system_snapshot();
-        assert!(snap.ok);
-        assert!(!snap.hostname.is_empty());
-        assert!(snap.memory.total_bytes > 0);
-
-        let rc = collect_remote_control_status();
-        assert!(rc.ok);
-        assert!(!rc.hostname.is_empty());
-
-        let _ = fs::remove_dir_all(&base);
-    }
-}
+mod tests;

@@ -22,6 +22,83 @@ const BLOCK_SETEXT_H1_RE = /^={3,}\s*$/;
 const BLOCK_DETAILS_OPEN_RE = /^<details(?:\s[^>]*)?>$/i;
 const BLOCK_DETAILS_CLOSE_RE = /^<\/details>\s*$/i;
 
+export function normalizeMarkdownLineEndings(raw: string): string {
+  return raw.indexOf('\r') === -1 ? raw : raw.replace(/\r\n?/g, '\n');
+}
+
+/**
+ * Finds the character offset of the first unclosed `\[` display math opener outside
+ * fenced code blocks and inline code spans, mirroring `normalizeLatexDelimiters`.
+ * Returns `-1` when no unclosed `\[` exists.
+ */
+function findUnclosedBracketMathOffset(markdown: string): number {
+  if (!markdown.includes('\\[')) return -1;
+  const len = markdown.length;
+  let i = 0;
+  let atLineStart = true;
+
+  while (i < len) {
+    if (atLineStart) {
+      let ws = i;
+      while (ws < len && (markdown[ws] === ' ' || markdown[ws] === '\t')) ws += 1;
+      const ch = markdown[ws];
+      if (ch === '`' || ch === '~') {
+        let run = ws;
+        while (run < len && markdown[run] === ch) run += 1;
+        const fenceLen = run - ws;
+        if (fenceLen >= 3) {
+          const fence = ch.repeat(fenceLen);
+          const nl = markdown.indexOf('\n', run);
+          if (nl === -1) return -1;
+          let scan = nl + 1;
+          let endPos = len;
+          while (scan <= len) {
+            const nextNl = markdown.indexOf('\n', scan);
+            const lineEnd = nextNl === -1 ? len : nextNl;
+            const trimmed = markdown.slice(scan, lineEnd).trim();
+            if (
+              trimmed.length >= fenceLen &&
+              trimmed.startsWith(fence) &&
+              /^[`~]+$/.test(trimmed)
+            ) {
+              endPos = nextNl === -1 ? len : nextNl + 1;
+              break;
+            }
+            if (nextNl === -1) break;
+            scan = nextNl + 1;
+          }
+          i = endPos;
+          atLineStart = true;
+          continue;
+        }
+      }
+    }
+
+    const ch = markdown[i]!;
+    if (ch === '`') {
+      let ticks = 1;
+      while (i + ticks < len && markdown[i + ticks] === '`') ticks += 1;
+      const delim = '`'.repeat(ticks);
+      const close = markdown.indexOf(delim, i + ticks);
+      if (close !== -1) {
+        i = close + ticks;
+        atLineStart = false;
+        continue;
+      }
+    }
+
+    if (ch === '\\' && i + 1 < len && markdown[i + 1] === '[') {
+      if (markdown.indexOf('\\]', i + 2) === -1) {
+        return i;
+      }
+    }
+
+    atLineStart = ch === '\n';
+    i += 1;
+  }
+  return -1;
+}
+
 /**
  * Splits Markdown into top-level blocks while tracking the exact character offset (`settledOffset`)
  * and block index (`settledCount`) of the last definitively closed top-level block.
@@ -34,10 +111,11 @@ export function splitMarkdownBlocksWithSettleOffset(
 ): MarkdownBlockSplitResult {
   const normalized = alreadyNormalized
     ? raw
-    : normalizeLatexDelimiters(raw.indexOf('\r') === -1 ? raw : raw.replace(/\r\n/g, '\n'));
+    : normalizeLatexDelimiters(normalizeMarkdownLineEndings(raw));
   if (!normalized.trim()) {
     return { blocks: [], settledOffset: 0, settledCount: 0 };
   }
+  const unclosedBracketMathOffset = findUnclosedBracketMathOffset(normalized);
   const lines = normalized.split('\n');
   const blocks: string[] = [];
   let buf: string[] = [];
@@ -49,6 +127,13 @@ export function splitMarkdownBlocksWithSettleOffset(
   let cursor = 0;
   let settledOffset = 0;
   let settledCount = 0;
+
+  const markSettled = (offset: number) => {
+    if (unclosedBracketMathOffset === -1 || offset <= unclosedBracketMathOffset) {
+      settledOffset = offset;
+      settledCount = blocks.length;
+    }
+  };
 
   const flush = () => {
     if (buf.length > 0) {
@@ -77,10 +162,7 @@ export function splitMarkdownBlocksWithSettleOffset(
       ) {
         fenceMarker = null;
         flush();
-        if (hasNewline) {
-          settledOffset = nextCursor;
-          settledCount = blocks.length;
-        }
+        if (hasNewline) markSettled(nextCursor);
       }
       cursor = nextCursor;
       continue;
@@ -91,10 +173,7 @@ export function splitMarkdownBlocksWithSettleOffset(
       if (BLOCK_DETAILS_CLOSE_RE.test(trimmed)) {
         inDetailsBlock = false;
         flush();
-        if (hasNewline) {
-          settledOffset = nextCursor;
-          settledCount = blocks.length;
-        }
+        if (hasNewline) markSettled(nextCursor);
       }
       cursor = nextCursor;
       continue;
@@ -102,10 +181,7 @@ export function splitMarkdownBlocksWithSettleOffset(
 
     if (fenceHit) {
       flush();
-      if (hasNewline && blocks.length > settledCount) {
-        settledOffset = cursor;
-        settledCount = blocks.length;
-      }
+      if (hasNewline && blocks.length > settledCount) markSettled(cursor);
       fenceMarker = fenceHit[1]!;
       buf.push(line);
       cursor = nextCursor;
@@ -120,10 +196,7 @@ export function splitMarkdownBlocksWithSettleOffset(
       ) {
         inMathBlock = false;
         flush();
-        if (hasNewline) {
-          settledOffset = nextCursor;
-          settledCount = blocks.length;
-        }
+        if (hasNewline) markSettled(nextCursor);
       }
       cursor = nextCursor;
       continue;
@@ -137,10 +210,7 @@ export function splitMarkdownBlocksWithSettleOffset(
     ) {
       flush();
       blocks.push(lineTrimmed);
-      if (hasNewline) {
-        settledOffset = nextCursor;
-        settledCount = blocks.length;
-      }
+      if (hasNewline) markSettled(nextCursor);
       cursor = nextCursor;
       continue;
     }
@@ -150,10 +220,7 @@ export function splitMarkdownBlocksWithSettleOffset(
       (lineTrimmed.startsWith('$$') && lineTrimmed.length > 2 && !lineTrimmed.slice(2).includes('$$'))
     ) {
       flush();
-      if (hasNewline && blocks.length > settledCount) {
-        settledOffset = cursor;
-        settledCount = blocks.length;
-      }
+      if (hasNewline && blocks.length > settledCount) markSettled(cursor);
       inMathBlock = true;
       buf.push(line);
       cursor = nextCursor;
@@ -163,10 +230,7 @@ export function splitMarkdownBlocksWithSettleOffset(
     if (inHtmlComment) {
       if (lineTrimmed.includes('-->')) {
         inHtmlComment = false;
-        if (hasNewline) {
-          settledOffset = nextCursor;
-          settledCount = blocks.length;
-        }
+        if (hasNewline) markSettled(nextCursor);
       }
       cursor = nextCursor;
       continue;
@@ -175,10 +239,7 @@ export function splitMarkdownBlocksWithSettleOffset(
     if (lineTrimmed.startsWith('<!--')) {
       flush();
       if (lineTrimmed.endsWith('-->') && lineTrimmed.length >= 7) {
-        if (hasNewline) {
-          settledOffset = nextCursor;
-          settledCount = blocks.length;
-        }
+        if (hasNewline) markSettled(nextCursor);
         cursor = nextCursor;
         continue;
       }
@@ -191,10 +252,7 @@ export function splitMarkdownBlocksWithSettleOffset(
 
     if (BLOCK_DETAILS_OPEN_RE.test(trimmed)) {
       flush();
-      if (hasNewline && blocks.length > settledCount) {
-        settledOffset = cursor;
-        settledCount = blocks.length;
-      }
+      if (hasNewline && blocks.length > settledCount) markSettled(cursor);
       inDetailsBlock = true;
       buf.push(line);
       cursor = nextCursor;
@@ -203,10 +261,7 @@ export function splitMarkdownBlocksWithSettleOffset(
 
     if (!lineTrimmed) {
       flush();
-      if (hasNewline) {
-        settledOffset = nextCursor;
-        settledCount = blocks.length;
-      }
+      if (hasNewline) markSettled(nextCursor);
       cursor = nextCursor;
       continue;
     }
@@ -216,10 +271,7 @@ export function splitMarkdownBlocksWithSettleOffset(
       buf = [];
       bufKind = 'none';
       if (headingText) blocks.push(`# ${headingText}`);
-      if (hasNewline) {
-        settledOffset = nextCursor;
-        settledCount = blocks.length;
-      }
+      if (hasNewline) markSettled(nextCursor);
       cursor = nextCursor;
       continue;
     }
@@ -227,10 +279,7 @@ export function splitMarkdownBlocksWithSettleOffset(
     if (BLOCK_HEADING_OR_HR_RE.test(trimmed)) {
       flush();
       blocks.push(line.trim());
-      if (hasNewline) {
-        settledOffset = nextCursor;
-        settledCount = blocks.length;
-      }
+      if (hasNewline) markSettled(nextCursor);
       cursor = nextCursor;
       continue;
     }
@@ -493,13 +542,7 @@ const HASH_COMMENT_LANGS = new Set([
 const SQL_LANGS = new Set(['sql', 'sqlite', 'postgres', 'mysql']);
 const JSON_LANGS = new Set(['json', 'jsonc']);
 
-export function highlightCodeTokens(code: string, cleanLang: string): ReactNode | null {
-  if (!code || code.length > 24_000 || !HIGHLIGHT_LANGS.has(cleanLang)) return null;
-
-  const isHashComment = HASH_COMMENT_LANGS.has(cleanLang);
-  const isSql = SQL_LANGS.has(cleanLang);
-  const isJson = JSON_LANGS.has(cleanLang);
-
+function buildCodeTokenRegex(isHashComment: boolean, isSql: boolean): RegExp {
   const parts: string[] = [
     '(\\/\\*[^]*?\\*\\/|\\/\\/[^\\n]*)',
     ...(isHashComment ? ['(#[^\\n]*)'] : []),
@@ -509,7 +552,39 @@ export function highlightCodeTokens(code: string, cleanLang: string): ReactNode 
     '\\b(0x[0-9a-fA-F_]+|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?[a-zA-Z%]*)\\b',
     '\\b([A-Za-z_$][\\w$]*)\\b',
   ];
-  const re = new RegExp(parts.join('|'), 'g');
+  return new RegExp(parts.join('|'), 'g');
+}
+
+const CODE_TOKEN_REGEX_CACHE: readonly RegExp[] = [
+  buildCodeTokenRegex(false, false),
+  buildCodeTokenRegex(true, false),
+  buildCodeTokenRegex(false, true),
+  buildCodeTokenRegex(true, true),
+];
+
+function isFollowedByColon(code: string, fromIndex: number): boolean {
+  let idx = fromIndex;
+  const len = code.length;
+  while (idx < len) {
+    const ch = code.charCodeAt(idx);
+    if (ch === 32 || ch === 9 || ch === 13 || ch === 10) {
+      idx += 1;
+      continue;
+    }
+    return ch === 58;
+  }
+  return false;
+}
+
+export function highlightCodeTokens(code: string, cleanLang: string): ReactNode | null {
+  if (!code || code.length > 24_000 || !HIGHLIGHT_LANGS.has(cleanLang)) return null;
+
+  const isHashComment = HASH_COMMENT_LANGS.has(cleanLang);
+  const isSql = SQL_LANGS.has(cleanLang);
+  const isJson = JSON_LANGS.has(cleanLang);
+
+  const re = CODE_TOKEN_REGEX_CACHE[(isHashComment ? 1 : 0) | (isSql ? 2 : 0)]!;
+  re.lastIndex = 0;
 
   const out: ReactNode[] = [];
   let last = 0;
@@ -530,8 +605,7 @@ export function highlightCodeTokens(code: string, cleanLang: string): ReactNode 
     ) {
       kind = 'comment';
     } else if (raw[0] === '"' || raw[0] === "'" || raw[0] === '`') {
-      const after = code.slice(re.lastIndex).trimStart();
-      kind = isJson && after.startsWith(':') ? 'attr' : 'string';
+      kind = isJson && isFollowedByColon(code, re.lastIndex) ? 'attr' : 'string';
     } else if (raw[0] === '@') {
       kind = 'attr';
     } else if (/^\d/.test(raw)) {

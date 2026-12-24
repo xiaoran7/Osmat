@@ -38,6 +38,7 @@ class OsmatKeepAliveService : Service() {
     }
 
     private val binder = LocalBinder()
+    @Volatile
     private var loopbackServer: LoopbackControlServer? = null
     private var taskWakeLock: PowerManager.WakeLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -55,6 +56,11 @@ class OsmatKeepAliveService : Service() {
     val loopbackBaseUrl: String
         get() = loopbackServer?.baseUrl ?: "http://127.0.0.1:${LoopbackControlServer.DEFAULT_PORT}"
 
+    fun ensureLoopbackServerStarted(): Int =
+        ensureLoopbackServerStarted(loopbackServer) { err ->
+            Log.w(TAG, "Loopback server restart failed", err)
+        }
+
     override fun onCreate() {
         super.onCreate()
         val powerManager = getSystemService(PowerManager::class.java)
@@ -69,8 +75,8 @@ class OsmatKeepAliveService : Service() {
             authToken = loopbackToken,
             onRunWakeAcquire = { acquireBoundedTaskWakeLock() },
             onRunWakeRelease = { releaseTaskWakeLock() },
-            onInlineApprovalNeeded = { approvalId, summary ->
-                postInlineApprovalNotification(approvalId, summary)
+            onInlineApprovalNeeded = { approvalId, summary, sessionId ->
+                postInlineApprovalNotification(approvalId, summary, sessionId)
             },
         )
         runCatching { server.start() }.onFailure { err ->
@@ -101,6 +107,7 @@ class OsmatKeepAliveService : Service() {
         val persistentEnabled = OsmatNotificationHelper.isPersistentKeepAliveEnabled(applicationContext)
         val approvalId = intent?.getStringExtra(EXTRA_INLINE_APPROVAL_ID)
         val approvalSummary = intent?.getStringExtra(EXTRA_INLINE_APPROVAL_SUMMARY)
+        val approvalSessionId = intent?.getStringExtra(EXTRA_INLINE_APPROVAL_SESSION_ID)
 
         ensureKeepAliveChannel()
         val port = boundPort
@@ -122,7 +129,7 @@ class OsmatKeepAliveService : Service() {
         }.getOrDefault(false)
 
         if (!approvalId.isNullOrBlank() && !approvalSummary.isNullOrBlank()) {
-            postInlineApprovalNotification(approvalId, approvalSummary)
+            postInlineApprovalNotification(approvalId, approvalSummary, approvalSessionId)
         }
 
         if (!persistentEnabled || !enteredForeground || !stateLatch.onForegroundEntered()) {
@@ -292,24 +299,34 @@ class OsmatKeepAliveService : Service() {
         }
     }
 
-    fun postInlineApprovalNotification(approvalId: String, summary: String) {
+    fun postInlineApprovalNotification(
+        approvalId: String,
+        summary: String,
+        sessionId: String? = null,
+    ) {
         if (!OsmatNotificationHelper.shouldNotifyTask(this, approval = true)) return
-        if (OsmatNotificationHelper.taskInForeground) {
+        if (OsmatNotificationHelper.isSessionInForeground(sessionId)) {
             OsmatNotificationHelper.playAlertSound(this)
             return
         }
-        val notifId = ApprovalActionReceiver.DEFAULT_APPROVAL_NOTIF_ID + (approvalId.hashCode() and 0x0FFF)
+        val notifId = inlineApprovalNotificationId(approvalId)
         val approvePi = buildDecisionPendingIntent(
             action = ApprovalActionReceiver.ACTION_APPROVE,
             approvalId = approvalId,
             notifId = notifId,
-            requestCode = notifId * 2,
+            requestCode = inlineApprovalApproveRequestCode(approvalId),
         )
         val denyPi = buildDecisionPendingIntent(
             action = ApprovalActionReceiver.ACTION_DENY,
             approvalId = approvalId,
             notifId = notifId,
-            requestCode = notifId * 2 + 1,
+            requestCode = inlineApprovalDenyRequestCode(approvalId),
+        )
+        val contentPi = PendingIntent.getActivity(
+            this,
+            inlineApprovalContentRequestCode(approvalId),
+            buildInlineApprovalContentIntent(this, sessionId),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
         val nm = OsmatNotificationHelper.ensureAlertChannel(this) ?: return
@@ -334,8 +351,9 @@ class OsmatKeepAliveService : Service() {
             .setShowWhen(true)
             .setOngoing(false)
             .setAutoCancel(true)
-            .addAction(0, getString(R.string.approval_action_approve), approvePi)
-            .addAction(0, getString(R.string.approval_action_deny), denyPi)
+            .setContentIntent(contentPi)
+            .addAction(buildInlineApproveAction(getString(R.string.approval_action_approve), approvePi))
+            .addAction(buildInlineDenyAction(getString(R.string.approval_action_deny), denyPi))
             .build()
 
         nm.notify(notifId, notification)
@@ -417,6 +435,52 @@ class OsmatKeepAliveService : Service() {
         const val MAX_WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
         const val EXTRA_INLINE_APPROVAL_ID = "inline_approval_id"
         const val EXTRA_INLINE_APPROVAL_SUMMARY = "inline_approval_summary"
+        const val EXTRA_INLINE_APPROVAL_SESSION_ID = "inline_approval_session_id"
+        internal const val INLINE_APPROVAL_NOTIF_ID_BASE = 300_000
+        internal const val INLINE_APPROVAL_NOTIF_ID_RANGE = 100_000
+        internal const val INLINE_APPROVAL_APPROVE_PI_BASE = 1_300_000
+        internal const val INLINE_APPROVAL_DENY_PI_BASE = 1_400_000
+        internal const val INLINE_APPROVAL_CONTENT_PI_BASE = 1_500_000
+
+        private fun inlineApprovalSlot(approvalId: String): Int =
+            (approvalId.trim().hashCode() and 0x7FFF_FFFF) % INLINE_APPROVAL_NOTIF_ID_RANGE
+
+        internal fun inlineApprovalNotificationId(approvalId: String): Int =
+            INLINE_APPROVAL_NOTIF_ID_BASE + inlineApprovalSlot(approvalId)
+
+        internal fun inlineApprovalApproveRequestCode(approvalId: String): Int =
+            INLINE_APPROVAL_APPROVE_PI_BASE + inlineApprovalSlot(approvalId)
+
+        internal fun inlineApprovalDenyRequestCode(approvalId: String): Int =
+            INLINE_APPROVAL_DENY_PI_BASE + inlineApprovalSlot(approvalId)
+
+        internal fun inlineApprovalContentRequestCode(approvalId: String): Int =
+            INLINE_APPROVAL_CONTENT_PI_BASE + inlineApprovalSlot(approvalId)
+
+        internal fun buildInlineApproveAction(
+            title: CharSequence,
+            pendingIntent: PendingIntent?,
+        ): NotificationCompat.Action =
+            NotificationCompat.Action.Builder(0, title, pendingIntent)
+                .setAuthenticationRequired(true)
+                .build()
+
+        internal fun buildInlineDenyAction(
+            title: CharSequence,
+            pendingIntent: PendingIntent?,
+        ): NotificationCompat.Action =
+            NotificationCompat.Action.Builder(0, title, pendingIntent)
+                .setAuthenticationRequired(false)
+                .build()
+
+        internal fun buildInlineApprovalContentIntent(context: Context, sessionId: String?): Intent =
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                val cleanSession = sessionId?.trim().orEmpty()
+                if (cleanSession.isNotEmpty()) {
+                    putExtra(OsmatNotificationHelper.EXTRA_SESSION_ID, cleanSession)
+                }
+            }
 
         val stateLatch = KeepAliveStateLatch()
         val sharedStreamHub = GatewayStreamHub()
@@ -444,10 +508,20 @@ class OsmatKeepAliveService : Service() {
             val appCtx = context?.applicationContext ?: activeInstance?.applicationContext ?: return
             val cleanId = approvalId.trim()
             if (cleanId.isEmpty()) return
-            val notifId = ApprovalActionReceiver.DEFAULT_APPROVAL_NOTIF_ID + (cleanId.hashCode() and 0x0FFF)
+            val notifId = inlineApprovalNotificationId(cleanId)
             runCatching {
                 appCtx.getSystemService(NotificationManager::class.java)?.cancel(notifId)
             }
+        }
+
+        internal fun ensureLoopbackServerStarted(
+            server: LoopbackControlServer?,
+            onFailure: (Throwable) -> Unit = {},
+        ): Int {
+            val currentPort = server?.boundPort ?: 0
+            if (currentPort > 0) return currentPort
+            if (server == null) return 0
+            return runCatching { server.start() }.onFailure(onFailure).getOrDefault(0)
         }
 
         internal fun generateLoopbackToken(): String {

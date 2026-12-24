@@ -10,20 +10,19 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
+import { hasTodoWriteEntries, resolveBranchTodos, resolveEffectiveSessionLeafId, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryState, FileCheckpointRecord,
   MemoryMutationResult, MemoryTargetFile, PersistentChatSession, RunStreamSseEvent,
   SessionTreeEntry, SkillCategory, SkillDocument, TodoChecklistItem, ToolApprovalDecision, WireUserMessage,
 } from '@osmat/protocol';
-import { DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry } from '@osmat/harness';
+import { DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry, sessionBranch } from '@osmat/harness';
 import {
   ensureOsmatHomeLayout,
   loadDiskSkillsFromOsmatHome,
   readOsmatConfigOverrides,
-  removeCustomSkillFromOsmatHome,
   syncCustomSkillsWithOsmatHome,
   syncOsmatConfigFile,
-  writeCustomSkillToOsmatHome,
   type OsmatHomeLayout,
 } from './osmat-home.js';
 import { ProductRunRegistry } from './product-run-registry.js';
@@ -33,17 +32,18 @@ import {
 } from './product-sqlite.js';
 import {
   applyOriginSafeSettingsPatch, applySessionMetaPatch, buildDefaultProductSettings, buildNewSessionRecord,
-  cloneEntry, cloneSession, derivePreview, formatSessionExportMarkdown, hydrateSessionExtFromRecord,
-  maskSecretKey, mergeSeedSkills, normalizeProductSettings, sessionToSummaryRow,
-  sliceEntriesUpToBranch, stripCheckpointBlobs, summaryRowToSession, syncSessionExtMapEntry, toPublicProductSettings,
+  cloneEntry, cloneSession, derivePreview, formatSessionExportMarkdown,
+  maskSecretKey, mergeSeedSkills, normalizeProductSettings, searchHotSessionsInMemory, sessionToSummaryRow,
+  sliceEntriesUpToBranch, stripCheckpointBlobs, summaryRowToSession, toPublicProductSettings,
   type ActiveRunController, type ActiveRunSummary, type CreateSessionInput, type PendingRunApprovalState,
   type PersistentChatSessionSummary, type ProductSettings, type ProductStoreOptions,
-  type PublicProductSettings, type SessionExtRecord, type UpdateSessionPatch,
+  type PublicProductSettings, type UpdateSessionPatch,
 } from './product-store-helpers.js';
 import {
   ProductStoreAsyncWriter, loadPersistedCheckpoints, loadPersistedSessions,
   readJsonFileSafe, writeAtomicUtf8Sync,
 } from './product-store-io.js';
+import { DiskSkillSynchronizer } from './skill-sync.js';
 import type { NodeWorkspaceOperations } from './workspace-ops.js';
 
 export { maskSecretKey };
@@ -72,13 +72,12 @@ export class ProductStore {
   private readonly sessionEntryIndex = new Map<string, Map<string, number>>();
   private readonly sessionEpochs = new Map<string, number>();
   private readonly sessionRevisions = new Map<string, number>();
-  private readonly sessionExtMap = new Map<string, SessionExtRecord>();
   private checkpointsMeta: FileCheckpointRecord[] = [];
   private readonly checkpointsMetaById = new Map<string, FileCheckpointRecord>();
   private readonly memoryCheckpointBlobs = new Map<string, { beforeContent: string; afterContent: string }>();
   private settings: ProductSettings;
   private readonly runRegistry = new ProductRunRegistry();
-  private lastDiskSkillsSyncAt = 0;
+  private readonly skillSync: DiskSkillSynchronizer;
   private readonly writer: ProductStoreAsyncWriter | null = null;
   private revision = 1;
 
@@ -93,11 +92,8 @@ export class ProductStore {
     this.defaultAgentHubBaseUrl = defaultAgentHubBaseUrl;
 
     if (this.dataDir && tryLoadNodeSqlite()) {
-      try {
-        this.sqlite = new ProductSqliteEngine(this.dataDir, { maxCheckpoints: MAX_CHECKPOINTS });
-      } catch {
-        this.sqlite = null;
-      }
+      // A failed migration must surface instead of opening an empty JSON store over live data.
+      this.sqlite = new ProductSqliteEngine(this.dataDir, { maxCheckpoints: MAX_CHECKPOINTS });
     }
 
     let loadedSettings: Partial<ProductSettings> | null = null;
@@ -106,9 +102,7 @@ export class ProductStore {
     if (this.sqlite) {
       loadedSettings = this.sqlite.getKvJson<Partial<ProductSettings>>('settings');
       loadedSkills = this.sqlite.getKvJson<SkillDocument[]>('skills');
-      const extRecord = this.sqlite.getKvJson<Record<string, SessionExtRecord>>('session_ext_map');
       const metas = this.sqlite.listSessionMeta(true);
-      hydrateSessionExtFromRecord(extRecord, this.sessionExtMap, metas);
       for (const meta of metas) this.sessionMeta.set(meta.sessionId, meta);
       // Load checkpoint metadata ONLY (zero large blobs loaded into RAM at boot!)
       const cps = this.sqlite.listCheckpointsMeta();
@@ -145,6 +139,7 @@ export class ProductStore {
       });
     }
 
+    const skillsDirExisted = this.dataDir ? existsSync(join(this.dataDir, 'skills')) : false;
     const homeLayout = this.dataDir ? ensureOsmatHomeLayout(this.dataDir) : null;
     this.osmatHome = homeLayout;
     const configOverrides = !loadedSettings && homeLayout ? readOsmatConfigOverrides(homeLayout) : null;
@@ -160,34 +155,41 @@ export class ProductStore {
     const userPath = homeLayout ? homeLayout.userMemoryFile : (this.dataDir ? join(this.dataDir, 'USER.md') : null);
     const legacyMemPath = this.dataDir ? join(this.dataDir, 'MEMORY.md') : null;
     const legacyUserPath = this.dataDir ? join(this.dataDir, 'USER.md') : null;
-    const memoryRaw =
-      (memoryPath && existsSync(memoryPath) ? readFileSync(memoryPath, 'utf8') : '') ||
-      (legacyMemPath && existsSync(legacyMemPath) ? readFileSync(legacyMemPath, 'utf8') : '');
-    const userRaw =
-      (userPath && existsSync(userPath) ? readFileSync(userPath, 'utf8') : '') ||
-      (legacyUserPath && existsSync(legacyUserPath) ? readFileSync(legacyUserPath, 'utf8') : '');
+    const memoryRaw = memoryPath && existsSync(memoryPath)
+      ? readFileSync(memoryPath, 'utf8')
+      : (legacyMemPath && existsSync(legacyMemPath) ? readFileSync(legacyMemPath, 'utf8') : '');
+    const userRaw = userPath && existsSync(userPath)
+      ? readFileSync(userPath, 'utf8')
+      : (legacyUserPath && existsSync(legacyUserPath) ? readFileSync(legacyUserPath, 'utf8') : '');
     this.memoryStore = new DeclarativeMemoryStore({ memoryRaw, userRaw });
-    const diskSkills = homeLayout ? loadDiskSkillsFromOsmatHome(homeLayout.skillsDir) : [];
-    this.skillsRegistry = new SkillsRegistry(mergeSeedSkills([...(loadedSkills ?? []), ...diskSkills]));
-    this.lastDiskSkillsSyncAt = Date.now();
-  }
-
-  private syncDiskSkillsIfStale(): void {
-    if (!this.osmatHome) return;
-    const now = Date.now();
-    if (now - this.lastDiskSkillsSyncAt < 2_000) return;
-    this.lastDiskSkillsSyncAt = now;
-    const diskSkills = loadDiskSkillsFromOsmatHome(this.osmatHome.skillsDir);
-    if (diskSkills.length === 0) return;
-    const existingIds = new Set(this.skillsRegistry.list().map((s) => s.id));
-    for (const ds of diskSkills) {
-      if (!existingIds.has(ds.id)) {
-        this.skillsRegistry.create({
-          id: ds.id, name: ds.name, category: ds.category, summary: ds.summary,
-          content: ds.content, autoLoad: ds.autoLoad, enabled: ds.enabled, requiresTools: ds.requiresTools,
-        });
+    const diskSkills = homeLayout ? loadDiskSkillsFromOsmatHome(homeLayout.skillsDir, 'global') : null;
+    this.skillsRegistry = new SkillsRegistry(mergeSeedSkills(loadedSkills, diskSkills, { hasDiskSkillsDir: skillsDirExisted }));
+    if (!skillsDirExisted && homeLayout) {
+      const migratedCustom = this.skillsRegistry.list().filter((s) => !s.builtin && s.source !== 'project');
+      if (migratedCustom.length > 0) {
+        syncCustomSkillsWithOsmatHome(homeLayout.skillsDir, migratedCustom);
       }
     }
+    this.skillSync = new DiskSkillSynchronizer(homeLayout?.skillsDir ?? null);
+  }
+
+  private commitSkillList(list: SkillDocument[]): void {
+    this.promptCache.invalidateAll();
+    this.bumpRevision();
+    if (this.sqlite) this.sqlite.setKvJson('skills', list);
+    else this.writer?.markSkillsDirty();
+  }
+
+  private commitGlobalSkills = (): void => {
+    this.commitSkillList(this.skillsRegistry.list().filter((s) => s.source !== 'project'));
+  };
+
+  private syncDiskSkillsIfStale(force = false): void {
+    this.skillSync.reconcileIfStale(this.skillsRegistry, this.commitGlobalSkills, force);
+  }
+
+  async syncDiskSkillsIfStaleAsync(force = false): Promise<boolean> {
+    return this.skillSync.reconcileIfStaleAsync(this.skillsRegistry, this.commitGlobalSkills, force);
   }
 
   getRevision(): number { return this.revision; }
@@ -207,11 +209,6 @@ export class ProductStore {
     return next;
   }
 
-  private syncSessionExt(sessionId: string, meta: SessionSummaryRow): void {
-    const serialized = syncSessionExtMapEntry(this.sessionExtMap, sessionId, meta);
-    if (this.sqlite) this.sqlite.setKvJson('session_ext_map', serialized);
-  }
-
   allowToolInSession(sessionId: string, toolName: string): string[] {
     const cleanId = sessionId.trim();
     const cleanTool = toolName.trim();
@@ -223,8 +220,8 @@ export class ProductStore {
       meta.allowedTools = Array.from(current);
       const hot = this.hotSessions.get(cleanId);
       if (hot) hot.allowedTools = [...meta.allowedTools];
-      this.syncSessionExt(cleanId, meta);
-      if (!this.sqlite) this.writer?.markSessionDirty(cleanId);
+      if (this.sqlite) this.sqlite.scheduleUpdateAllowedTools(cleanId, meta.allowedTools);
+      else this.writer?.markSessionDirty(cleanId);
       this.bumpSessionRevision(cleanId);
     }
     return [...(meta.allowedTools ?? [])];
@@ -293,11 +290,7 @@ export class ProductStore {
   }
 
   persistSkills(): void {
-    const list = this.skillsRegistry.list();
-    if (this.osmatHome) syncCustomSkillsWithOsmatHome(this.osmatHome.skillsDir, list);
-    this.bumpRevision();
-    if (this.sqlite) this.sqlite.setKvJson('skills', list);
-    else this.writer?.markSkillsDirty();
+    this.skillSync.persist(this.skillsRegistry, (list) => this.commitSkillList(list));
   }
 
   /** Fast O(S log S) zero-entry projection for sidebar & bootstrap (zero entry deep-clones or disk reads). */
@@ -310,6 +303,12 @@ export class ProductStore {
     return out.map((m) => summaryRowToSession(m, [], true));
   }
 
+  private cloneSessionWithBranchTodos(session: PersistentChatSession): PersistentChatSession {
+    const cloned = cloneSession(session);
+    cloned.todos = resolveBranchTodos(session.entries, session.activeLeafId, session.todos);
+    return cloned;
+  }
+
   listSessions(includeArchived = false): PersistentChatSession[] {
     const out: SessionSummaryRow[] = [];
     for (const meta of this.sessionMeta.values()) {
@@ -318,60 +317,47 @@ export class ProductStore {
     out.sort((a, b) => (a.pinned !== b.pinned ? (a.pinned ? -1 : 1) : b.updatedAt > a.updatedAt ? 1 : b.updatedAt < a.updatedAt ? -1 : 0));
     return out.map((m) => {
       const full = this.getOrLoadSessionRef(m.sessionId);
-      return full ? cloneSession(full) : summaryRowToSession(m, [], false);
+      return full ? this.cloneSessionWithBranchTodos(full) : summaryRowToSession(m, [], false);
     });
   }
 
   getSession(id: string): PersistentChatSession | undefined {
     const found = this.getOrLoadSessionRef(id.trim());
-    return found ? cloneSession(found) : undefined;
+    return found ? this.cloneSessionWithBranchTodos(found) : undefined;
   }
 
   /** Paginated window access for very long sessions. */
-  getSessionPage(id: string, opts?: { offset?: number; limit?: number }): { session: PersistentChatSession; totalEntries: number } | undefined {
+  getSessionPage(
+    id: string,
+    opts?: { offset?: number; limit?: number; activeBranchOnly?: boolean },
+  ): { session: PersistentChatSession; totalEntries: number } | undefined {
     const cleanId = id.trim();
     const meta = this.sessionMeta.get(cleanId);
     if (!meta) return undefined;
-    if (this.sqlite && !this.hotSessions.has(cleanId) && opts?.limit !== undefined) {
+    if (this.sqlite && !this.hotSessions.has(cleanId) && opts?.limit !== undefined && !opts.activeBranchOnly) {
       const pageEntries = this.sqlite.getSessionEntries(cleanId, opts);
       return { session: summaryRowToSession(meta, pageEntries, false), totalEntries: meta.entryCount };
     }
     const full = this.getOrLoadSessionRef(cleanId);
     if (!full) return undefined;
-    const totalEntries = full.entries.length;
+    const sourceEntries = opts?.activeBranchOnly
+      ? sessionBranch(full.entries, resolveEffectiveSessionLeafId(full.entries, full.activeLeafId))
+      : full.entries;
+    const totalEntries = sourceEntries.length;
     const offset = Math.max(0, opts?.offset ?? 0);
-    const slice = opts?.limit !== undefined ? full.entries.slice(offset, offset + Math.max(1, opts.limit)) : full.entries;
+    const slice = opts?.limit !== undefined ? sourceEntries.slice(offset, offset + Math.max(1, opts.limit)) : sourceEntries;
     return {
-      session: { ...full, entries: slice.map(cloneEntry), todos: full.todos.map((t) => ({ ...t })) },
+      session: { ...full, entries: slice.map(cloneEntry), todos: resolveBranchTodos(full.entries, full.activeLeafId, full.todos) },
       totalEntries,
     };
   }
 
-  /** Sub-millisecond cross-session full-text search via SQLite FTS5 trigram index (with in-memory fallback). */
-  searchSessions(query: string, limit = 20): SessionSearchHit[] {
+  /** Sub-millisecond cross-session full-text search via SQLite FTS5 unicode61 index (with safe LIKE and in-memory fallback). */
+  searchSessions(query: string, limit = 20, offset = 0): SessionSearchHit[] {
     const clean = query.trim();
     if (!clean) return [];
-    if (this.sqlite) return this.sqlite.searchSessions(clean, limit);
-    const lower = clean.toLowerCase();
-    const hits: SessionSearchHit[] = [];
-    for (const s of this.hotSessions.values()) {
-      if (s.title.toLowerCase().includes(lower)) {
-        hits.push({ sessionId: s.sessionId, title: s.title, updatedAt: s.updatedAt, snippet: s.title });
-      } else {
-        const hitEntry = s.entries.find((e) => (e.content ?? '').toLowerCase().includes(lower));
-        if (hitEntry) {
-          hits.push({
-            sessionId: s.sessionId,
-            title: s.title,
-            updatedAt: s.updatedAt,
-            entryId: hitEntry.id,
-            snippet: (hitEntry.content ?? '').slice(0, 180),
-          });
-        }
-      }
-      if (hits.length >= limit) break;
-    }
-    return hits;
+    if (this.sqlite) return this.sqlite.searchSessions(clean, limit, offset);
+    return searchHotSessionsInMemory(this.hotSessions.values(), clean, limit, offset);
   }
 
   /** Zero-copy scalar accessor for hot paths that only inspect session workspace/metadata. */
@@ -405,19 +391,22 @@ export class ProductStore {
     const cleanId = id.trim();
     const meta = this.sessionMeta.get(cleanId);
     if (!meta) return undefined;
+    const prevLeafId = meta.activeLeafId;
     const hot = this.hotSessions.get(cleanId);
     const { changed, invalidateCache } = applySessionMetaPatch(meta, patch, hot);
+    const full = hot ?? this.getOrLoadSessionRef(cleanId);
+    if (full && meta.activeLeafId !== prevLeafId && !Array.isArray(patch.todos)) {
+      const projected = resolveBranchTodos(full.entries, meta.activeLeafId, meta.todos);
+      meta.todos = projected;
+      full.todos = projected.map((t) => ({ ...t }));
+    }
     if (changed) {
       if (invalidateCache) this.promptCache.invalidate(cleanId);
-      if (patch.activeLeafId !== undefined || patch.allowedTools !== undefined) {
-        this.syncSessionExt(cleanId, meta);
-      }
       this.bumpSessionRevision(cleanId);
       if (this.sqlite) this.sqlite.scheduleUpdateSessionMeta(meta);
       else this.writer?.markSessionDirty(cleanId);
     }
-    const full = hot ?? this.getOrLoadSessionRef(cleanId);
-    return full ? cloneSession(full) : undefined;
+    return full ? this.cloneSessionWithBranchTodos(full) : undefined;
   }
 
   /** Zero-copy hot-path todos update for streaming tool callbacks. */
@@ -473,7 +462,6 @@ export class ProductStore {
       const lastAppendedId = incomingEntries[incomingEntries.length - 1]!.id;
       existing.activeLeafId = lastAppendedId;
       meta.activeLeafId = lastAppendedId;
-      this.syncSessionExt(cleanId, meta);
     }
     if (Array.isArray(todos)) {
       const clonedTodos = todos.map((t) => ({ ...t }));
@@ -493,6 +481,7 @@ export class ProductStore {
         entryCount: meta.entryCount,
         lastPreview: meta.lastPreview,
         todos: meta.todos,
+        activeLeafId: meta.activeLeafId,
       });
     } else {
       this.writer?.markSessionDirty(cleanId);
@@ -509,9 +498,29 @@ export class ProductStore {
   branchSession(sessionId: string, entryId?: string, newTitle?: string): PersistentChatSession | undefined {
     const source = this.getOrLoadSessionRef(sessionId.trim());
     if (!source) return undefined;
-    const sliced = sliceEntriesUpToBranch(source.entries, entryId);
-    if (sliced === null) return undefined;
-    const resolvedEntryId = entryId?.trim() || sliced.at(-1)?.id;
+    const explicitEntryId = entryId?.trim() || undefined;
+    const effectiveLeafId = resolveEffectiveSessionLeafId(source.entries, source.activeLeafId);
+    let sliced: SessionTreeEntry[];
+    let resolvedEntryId: string | undefined;
+    let branchedActiveLeafId: string | null | undefined;
+    if (explicitEntryId) {
+      const explicitSliced = sliceEntriesUpToBranch(source.entries, explicitEntryId);
+      if (explicitSliced === null) return undefined;
+      sliced = explicitSliced;
+      resolvedEntryId = explicitEntryId;
+      branchedActiveLeafId = explicitEntryId;
+    } else if (source.activeLeafId === null) {
+      sliced = [];
+      branchedActiveLeafId = null;
+    } else {
+      const activeSliced = effectiveLeafId ? sliceEntriesUpToBranch(source.entries, effectiveLeafId) : [];
+      sliced = activeSliced ?? [];
+      resolvedEntryId = activeSliced ? (effectiveLeafId ?? undefined) : undefined;
+      branchedActiveLeafId = resolvedEntryId;
+    }
+    const copyFallbackTodos = source.activeLeafId !== null
+      && (effectiveLeafId !== null ? resolvedEntryId === effectiveLeafId : source.entries.length === 0);
+    const branchTodos = resolveBranchTodos(source.entries, resolvedEntryId ?? null, copyFallbackTodos ? source.todos : []);
     return this.createSession({
       title: newTitle?.trim() || `${source.title} (分支)`,
       workspaceLabel: source.workspaceLabel,
@@ -523,9 +532,11 @@ export class ProductStore {
       harnessMode: source.harnessMode,
       executionPlane: source.executionPlane,
       entries: sliced,
-      todos: source.todos,
+      todos: branchTodos,
       parentSessionId: source.sessionId,
       ...(resolvedEntryId ? { branchedFromEntryId: resolvedEntryId } : {}),
+      ...(branchedActiveLeafId !== undefined ? { activeLeafId: branchedActiveLeafId } : {}),
+      ...(source.allowedTools && source.allowedTools.length > 0 ? { allowedTools: [...source.allowedTools] } : {}),
     });
   }
 
@@ -539,23 +550,22 @@ export class ProductStore {
     const existing = this.getOrLoadSessionRef(cleanId);
     const meta = this.sessionMeta.get(cleanId);
     if (!existing || !meta) return undefined;
-    let nextLen = existing.entries.length;
-    if (typeof opts.keepCount === 'number' && Number.isFinite(opts.keepCount)) {
-      nextLen = Math.max(0, Math.min(existing.entries.length, Math.floor(opts.keepCount)));
-    } else if (opts.beforeEntryId?.trim()) {
-      const idx = existing.entries.findIndex((e) => e.id === opts.beforeEntryId!.trim());
-      if (idx === -1) return undefined;
-      nextLen = idx;
-    } else if (opts.afterEntryId?.trim()) {
-      const idx = existing.entries.findIndex((e) => e.id === opts.afterEntryId!.trim());
-      if (idx === -1) return undefined;
-      nextLen = idx + 1;
+    const hadTodoWrites = hasTodoWriteEntries(existing.entries);
+    const pruned = truncateSessionTreeEntries(existing.entries, opts);
+    if (!pruned) return undefined;
+    existing.entries = pruned.entries;
+    if (pruned.activeLeafId !== undefined) {
+      existing.activeLeafId = pruned.activeLeafId;
+      meta.activeLeafId = pruned.activeLeafId;
+    } else {
+      delete existing.activeLeafId;
+      delete meta.activeLeafId;
     }
-    existing.entries = existing.entries.slice(0, nextLen);
-    const nextTip = existing.entries.at(-1)?.id;
-    existing.activeLeafId = nextTip;
-    meta.activeLeafId = nextTip;
-    this.syncSessionExt(cleanId, meta);
+    if (hadTodoWrites) {
+      const projected = resolveBranchTodos(existing.entries, existing.activeLeafId, []);
+      existing.todos = projected;
+      meta.todos = projected.map((t) => ({ ...t }));
+    }
     this.buildEntryIndex(cleanId, existing.entries);
     const now = new Date().toISOString();
     existing.updatedAt = now;
@@ -579,10 +589,6 @@ export class ProductStore {
       this.sessionEntryIndex.delete(cleanId);
       this.sessionEpochs.delete(cleanId);
       this.sessionRevisions.delete(cleanId);
-      this.sessionExtMap.delete(cleanId);
-      if (this.sqlite) {
-        this.sqlite.setKvJson('session_ext_map', Object.fromEntries(this.sessionExtMap.entries()));
-      }
       this.promptCache.invalidate(cleanId);
       this.bumpRevision();
       if (this.sqlite) this.sqlite.scheduleDeleteSession(cleanId);
@@ -653,7 +659,12 @@ export class ProductStore {
     if ((meta as { truncated?: boolean }).truncated === true) {
       return { ok: false, error: `Checkpoint "${checkpointId}" exceeded 8 MiB capture limit and cannot be rolled back.` };
     }
-    const target = this.materializeCheckpoint(cleanId);
+    let target: FileCheckpointRecord | undefined;
+    try {
+      target = this.materializeCheckpoint(cleanId);
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
     if (!target) return { ok: false, error: `Checkpoint "${checkpointId}" not found.` };
 
     if (target.existedBefore) {
@@ -679,45 +690,25 @@ export class ProductStore {
     return res;
   }
 
-  listSkills(): SkillDocument[] {
-    this.syncDiskSkillsIfStale();
+  listSkills(options?: { skipSync?: boolean }): SkillDocument[] {
+    if (!options?.skipSync) this.syncDiskSkillsIfStale();
     return this.skillsRegistry.list();
   }
-  getSkill(id: string): SkillDocument | undefined {
-    this.syncDiskSkillsIfStale();
+  getSkill(id: string, options?: { skipSync?: boolean }): SkillDocument | undefined {
+    if (!options?.skipSync) this.syncDiskSkillsIfStale();
     return this.skillsRegistry.view(id);
   }
   createSkill(input: { id?: string; name: string; category?: SkillCategory; summary: string; content: string; autoLoad?: boolean; enabled?: boolean; requiresTools?: string[] }) {
-    const res = this.skillsRegistry.create(input);
-    if (res.ok) {
-      if (this.osmatHome && res.skill) writeCustomSkillToOsmatHome(this.osmatHome.skillsDir, res.skill);
-      this.persistSkills();
-    }
-    return res;
+    return this.skillSync.mutate(this.skillsRegistry, this.commitGlobalSkills, (list) => this.commitSkillList(list), { kind: 'create', input });
   }
   patchSkill(id: string, patch: Partial<Pick<SkillDocument, 'name' | 'summary' | 'content' | 'category' | 'autoLoad' | 'enabled' | 'requiresTools'>>) {
-    const res = this.skillsRegistry.patch(id, patch);
-    if (res.ok) {
-      if (this.osmatHome && res.skill && !res.skill.builtin) writeCustomSkillToOsmatHome(this.osmatHome.skillsDir, res.skill);
-      this.persistSkills();
-    }
-    return res;
+    return this.skillSync.mutate(this.skillsRegistry, this.commitGlobalSkills, (list) => this.commitSkillList(list), { kind: 'patch', id, patch });
   }
   toggleSkill(id: string, enabled: boolean) {
-    const res = this.skillsRegistry.toggle(id, enabled);
-    if (res.ok) {
-      if (this.osmatHome && res.skill && !res.skill.builtin) writeCustomSkillToOsmatHome(this.osmatHome.skillsDir, res.skill);
-      this.persistSkills();
-    }
-    return res;
+    return this.skillSync.mutate(this.skillsRegistry, this.commitGlobalSkills, (list) => this.commitSkillList(list), { kind: 'toggle', id, enabled });
   }
   deleteSkill(id: string) {
-    const res = this.skillsRegistry.delete(id);
-    if (res.ok) {
-      if (this.osmatHome) removeCustomSkillFromOsmatHome(this.osmatHome.skillsDir, id);
-      this.persistSkills();
-    }
-    return res;
+    return this.skillSync.mutate(this.skillsRegistry, this.commitGlobalSkills, (list) => this.commitSkillList(list), { kind: 'delete', id });
   }
 
   getSettings(): ProductSettings { return { ...this.settings, sidebarPages: [...this.settings.sidebarPages] }; }
@@ -754,28 +745,28 @@ export class ProductStore {
     return this.runRegistry.listActiveRuns(sessionId);
   }
 
-  pushRunEvent(runId: string, event: RunStreamSseEvent): number {
-    return this.runRegistry.pushRunEvent(runId, event);
+  pushRunEvent(runId: string, event: RunStreamSseEvent, expectedCtrl?: ActiveRunController): number {
+    return this.runRegistry.pushRunEvent(runId, event, expectedCtrl);
   }
 
   subscribeRunEvents(runId: string, afterSeq: number, listener: (seq: number, event: RunStreamSseEvent) => void) {
     return this.runRegistry.subscribeRun(runId, afterSeq, listener);
   }
 
-  setPendingApproval(runId: string, pending: PendingRunApprovalState): void {
-    this.runRegistry.setPendingApproval(runId, pending);
+  setPendingApproval(runId: string, pending: PendingRunApprovalState, expectedCtrl?: ActiveRunController): void {
+    this.runRegistry.setPendingApproval(runId, pending, expectedCtrl);
   }
 
-  resolvePendingApproval(approvalIdOrToolCallId: string, decision: ToolApprovalDecision) {
-    return this.runRegistry.resolvePendingApproval(approvalIdOrToolCallId, decision);
+  resolvePendingApproval(approvalIdOrToolCallId: string, decision: ToolApprovalDecision, scope?: { sessionId?: string; runId?: string }) {
+    return this.runRegistry.resolvePendingApproval(approvalIdOrToolCallId, decision, scope);
   }
 
   enqueueSteer(runId: string, message: WireUserMessage) {
     return this.runRegistry.enqueueSteer(runId, message);
   }
 
-  drainSteer(runId: string) {
-    return this.runRegistry.drainSteer(runId);
+  drainSteer(runId: string, expectedCtrl?: ActiveRunController) {
+    return this.runRegistry.drainSteer(runId, expectedCtrl);
   }
 
   abortRun(runId: string): { ok: boolean; sessionId?: string } {

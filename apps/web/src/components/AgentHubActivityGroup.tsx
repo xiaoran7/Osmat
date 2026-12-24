@@ -1,7 +1,14 @@
-import { memo, useMemo } from 'react';
+import { memo, useCallback, useMemo } from 'react';
 import type { ConversationActivityEntry } from '../lib/agenthubRemoteFold';
 import { AgentHubToolCard, formatCleanToolHeader } from './AgentHubToolCard';
 import { ToolActivityGroup } from './ToolActivitySummary';
+
+type ToolActivityItem = Extract<ConversationActivityEntry, { type: 'tool' }>['item'];
+
+const describeToolItem = (item: ToolActivityItem) => {
+  const { label, detail } = formatCleanToolHeader(item);
+  return { name: label, detail };
+};
 
 export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
   entries,
@@ -18,7 +25,7 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
 }) {
   const { thoughts, tools, live } = useMemo(() => {
     const thoughts: string[] = [];
-    const tools: Array<Extract<ConversationActivityEntry, { type: 'tool' }>['item']> = [];
+    const tools: ToolActivityItem[] = [];
     let live = false;
     for (const entry of entries) {
       if (entry.type === 'thinking') {
@@ -31,14 +38,16 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
     return { thoughts, tools, live };
   }, [entries, showReasoning, showToolActivity]);
 
+  const renderTool = useCallback(
+    (item: ToolActivityItem) => <AgentHubToolCard key={item.id} item={item} isEn={isEn} compact />,
+    [isEn],
+  );
+
   return (
     <ToolActivityGroup tools={tools} thoughts={thoughts} isThinkingLive={live} isEn={isEn}
       defaultExpanded={defaultExpanded}
-      describe={item => {
-        const { label, detail } = formatCleanToolHeader(item);
-        return { name: label, detail };
-      }}
-      renderTool={item => <AgentHubToolCard key={item.id} item={item} isEn={isEn} compact />}
+      describe={describeToolItem}
+      renderTool={renderTool}
     />
   );
 });

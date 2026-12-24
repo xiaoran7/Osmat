@@ -47,7 +47,11 @@ export interface ProductSettingsState {
   agentHubToken?: string;
   hasAgentHubAuth?: boolean;
   agentHubTokenMasked?: string;
+  agentHubAuthFingerprint?: string;
   sidebarPages: MainPageId[];
+  smartPcActiveMute?: boolean;
+  fcmEnabled?: boolean;
+  notificationsEnabled?: boolean;
 }
 
 export type ProductSettingsPatch = Partial<ProductSettingsState> & {
@@ -127,6 +131,12 @@ export interface ScopedQueuedPrompt {
   text: string;
 }
 
+export interface SearchJumpTarget {
+  sessionId: string;
+  entryId: string;
+  query?: string;
+}
+
 export interface OsmatProductStore {
   // Navigation & Chrome
   activePage: MainPageId;
@@ -167,17 +177,18 @@ export interface OsmatProductStore {
   osmatHome?: OsmatHomeMetadata | null;
   models: ModelDescriptor[];
   magpieConnected: boolean;
+  bootstrapped?: boolean;
   refreshBootstrap: () => Promise<void>;
   agents: EmbeddedAgentDescriptor[];
   selectedAgentId: string;
   setSelectedAgentId: (agentId: string) => void;
   workspaces: WorkspaceDirectoryEntry[];
   selectedWorkspacePath: string;
-  selectWorkspacePath: (path: string) => Promise<void>;
+  selectWorkspacePath: (path: string, signal?: AbortSignal) => Promise<{ ok: boolean; error?: string }>;
   refreshWorkspaceGit?: (path?: string) => Promise<WorkspaceDirectoryEntry | null>;
   browseWorkspaceDir: (path?: string) => Promise<WorkspaceBrowseResult>;
-  listWorkspaceTree: (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string }) => Promise<WorkspaceTreeFileItem[]>;
-  readWorkspaceFile: (relPath: string) => Promise<{ ok: boolean; path: string; content: string; truncated: boolean }>;
+  listWorkspaceTree: (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void; signal?: AbortSignal; throwOnError?: boolean }) => Promise<WorkspaceTreeFileItem[]>;
+  readWorkspaceFile: (relPath: string, signal?: AbortSignal) => Promise<{ ok: boolean; path: string; content: string; truncated: boolean }>;
   refreshAgentHub: (force?: boolean) => Promise<void>;
 
   // Sessions
@@ -185,6 +196,7 @@ export interface OsmatProductStore {
   sessionsUnavailable?: boolean;
   sessionHistory?: 'loading' | 'failed';
   activeSessionId: string;
+  persistedLocalSessionId?: string | null;
   activeSession: PersistentChatSession | null;
   sessionFilter: SessionFilterKind;
   setSessionFilter: (filter: SessionFilterKind) => void;
@@ -208,6 +220,9 @@ export interface OsmatProductStore {
   deleteSession: (id: string) => Promise<void>;
   branchFromEntry: (sessionId: string, entryId: string) => Promise<void>;
   switchSessionBranchLeaf?: (sessionId: string, leafId: string) => Promise<void>;
+  searchJumpTarget?: SearchJumpTarget | null;
+  clearSearchJumpTarget?: () => void;
+  jumpToSessionEntry?: (sessionId: string, entryId?: string, query?: string) => Promise<void>;
   exportSessionMarkdown: (sessionId: string) => Promise<void>;
 
   // Composer, Tiering, Streaming, Steer & Quotes
@@ -226,11 +241,11 @@ export interface OsmatProductStore {
   quotes: QuotedSnippet[];
   addQuote: (label: string, text: string) => void;
   removeQuote: (id: string) => void;
-  clearQuotes: () => void;
+  clearQuotes: (scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => void;
   attachedImages?: ComposerImageAttachment[];
   addImageAttachments?: (images: ComposerImageAttachment[]) => void;
   removeImageAttachment?: (id: string) => void;
-  clearImageAttachments?: () => void;
+  clearImageAttachments?: (scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => void;
   streamingRun: ActiveStreamingRun | null;
   lastRunAborted?: boolean;
   queuedPrompt: string | null;
@@ -239,9 +254,18 @@ export interface OsmatProductStore {
   sendPrompt: (
     overrideText?: string,
     targetSessionId?: string,
-    opts?: { images?: WireImageAttachment[]; truncateBeforeEntryId?: string; branchParentId?: string | null },
-  ) => Promise<void>;
-  steerActiveRun: (text: string, images?: WireImageAttachment[]) => Promise<void>;
+    opts?: {
+      images?: WireImageAttachment[];
+      truncateBeforeEntryId?: string;
+      branchParentId?: string | null;
+      onAccepted?: () => void;
+    },
+  ) => Promise<boolean>;
+  steerActiveRun: (
+    text: string,
+    images?: WireImageAttachment[],
+    opts?: { queuedId?: string; targetSessionId?: string; onAccepted?: () => void },
+  ) => Promise<boolean>;
   enqueuePrompt: (text: string, targetSessionId?: string, images?: WireImageAttachment[]) => void;
   removeQueuedPrompt?: (itemId: string) => void;
   promoteQueuedPromptToSteer?: (itemId: string) => Promise<void>;
@@ -278,7 +302,7 @@ export interface OsmatProductStore {
     autoLoad?: boolean;
   }) => Promise<{ ok: boolean; error?: string }>;
   patchSkill: (id: string, patch: Partial<SkillDocument>) => Promise<{ ok: boolean; error?: string }>;
-  deleteSkill: (id: string) => Promise<void>;
+  deleteSkill: (id: string) => Promise<{ ok: boolean; error?: string }>;
 
   // Built-in Terminal, Shizuku, Termux & Media
   terminalEngine: TerminalEngineKind;
@@ -288,6 +312,7 @@ export interface OsmatProductStore {
   terminalHistory: TerminalHistoryItem[];
   commandHistoryRing: string[];
   execTerminalCommand: (command: string, engineOverride?: TerminalEngineKind) => Promise<TerminalExecResult>;
+  cancelTerminalCommand: () => void;
   clearTerminalHistory: () => void;
   sendTerminalToChat: (item: TerminalHistoryItem) => void;
   androidStatus: Record<string, unknown> | null;

@@ -16,10 +16,24 @@ import { remotePermissionSettings } from '../src/lib/composerPermissions';
 import { applyPromptReceipt } from '../src/state/agentHubFsm';
 import { runningSendIntent } from '../src/lib/sendIntent';
 import { canStartQueuedTurn, queueCommand, remoteQueuePath } from '../src/state/useRemotePromptQueue';
+import { canApplyTurnStart } from '../src/state/useAgentHubActions';
 import { draftAction } from '../src/state/useSharedDraft';
 import { refreshRoomPage } from '../src/state/useDovetPluginStore';
 import { settleSessionQueue } from '../src/state/productSessionTree';
 import { externalLinkUrl, localPageUrl } from '../src/utils/externalLinks';
+import {
+  buildRemoteArchiveKeys,
+  getActiveArchiveScope,
+  isRemoteItemArchived,
+  popArchiveUndoForScope,
+  pushArchiveUndo,
+  readArchivedRemoteSessionKeys,
+  resetArchivedRemoteSessionCacheForTests,
+  syncMirroredArchives,
+  syncRemoteArchives,
+  writeArchivedRemoteSessionKeys,
+  type ArchiveUndoEntry,
+} from '../src/state/archivedSessionsStore';
 
 describe('Dovet history refresh', () => {
   const item = (id: number) => ({ id, room: 'test', type: 'text' as const, text: String(id), sender: 'peer', time: id });
@@ -266,6 +280,46 @@ describe('Remote session recovery', () => {
     expect(hasTranscriptContent([history, live])).toBe(false);
   });
 
+  it('retires a stopped first prompt even when only the Codex abort marker survived the snapshot', () => {
+    const old: OptimisticRemotePrompt = {
+      id: 'old', runnerId: 'pc', hubSessionId: 'hub', clientCmdId: 'start', createdAt: 1,
+      text: '第一版', status: 'sent', turnId: 'aborted',
+    };
+    const next = { ...old, id: 'new', clientCmdId: 'send', text: '修订版', turnId: 'current' };
+    const other = { ...old, id: 'other', hubSessionId: 'other' };
+    const failed = { ...old, id: 'failed', status: 'failed' as const, clientCmdId: 'failed' };
+    const marker = '<turn_aborted>\nThe user interrupted the previous turn on purpose.\n</turn_aborted>';
+    const frame = (kind: string, params: object) => ({ cursor: 1, runner_id: 'pc',
+      payload: { type: 'event', event: { kind, hub_session_id: 'hub', raw: { params } } } });
+    const stop = frame('turn/completed', { turn: { id: 'aborted', status: 'interrupted' } });
+    const history = frame('history/snapshot', { items: [
+      { kind: 'message', role: 'user', turn_id: 'aborted', text: marker },
+      { kind: 'message', role: 'user', turn_id: 'current', text: next.text },
+      { kind: 'message', role: 'assistant', turn_id: 'current', text: '正在回答', phase: 'final_answer' },
+    ] });
+    const live = foldRemoteEvents([stop], 'hub');
+    expect(pruneReconciledOptimisticPrompts([old, next, other, failed], live.items, 'pc', 'hub', [], live.interruptedTurns))
+      .toEqual([next, other, failed]);
+    const result = foldRemoteEvents([history], 'hub', [], 'current');
+    expect(mergeOptimisticTranscript(result.items, [old, next], 'pc', 'hub', [], result.interruptedTurns)
+      .map(item => item.text)).toEqual(['修订版', '正在回答']);
+    const late = { ...old, turnId: undefined, status: 'sending' as const };
+    const commands = [{ command: { client_cmd_id: 'start', hub_session_id: 'hub', host_generation: 'gen',
+      command: { action: 'connect' as const, mode: 'create' as const, workspace_path: '.', initial_prompt: { text: old.text } } },
+      receipt: { status: 'accepted', result: { turn: { id: old.turnId! } } } }];
+    expect(pruneReconciledOptimisticPrompts([late], result.items, 'pc', 'hub', commands, result.interruptedTurns)).toEqual([]);
+    expect(foldRemoteEvents([stop], 'hub', commands, old.turnId).items).toEqual([]);
+  });
+
+  it('rejects a late start after a stop, a new turn or a workstation restart', () => {
+    const session = { hostGeneration: 'gen', currentTurnId: null, bindingStateAtMs: 15 } as RemoteSessionInfo;
+    expect(canApplyTurnStart(session, 'gen', 10, 'first')).toBe(false);
+    expect(canApplyTurnStart(session, 'gen', 16, 'next')).toBe(true);
+    expect(canApplyTurnStart({ ...session, currentTurnId: 'next' }, 'gen', 10, 'first')).toBe(false);
+    expect(canApplyTurnStart({ ...session, currentTurnId: 'first' }, 'gen', 10, 'first')).toBe(true);
+    expect(canApplyTurnStart(session, 'old-generation', 20, 'first')).toBe(false);
+  });
+
   it('merges a new echo before its receipt even if the earlier history fell out of the window', () => {
     const prompt: OptimisticRemotePrompt = {
       id: 'opt', runnerId: 'pc', hubSessionId: 'hub', text: '检查架构', createdAt: 1,
@@ -293,6 +347,10 @@ describe('Remote session recovery', () => {
     const { items } = foldRemoteEvents(events, 'hub', commands, 'new');
     expect(items.map(item => item.kind)).toEqual(['user', 'user', 'tool']);
     expect(items.slice(0, 2).map(item => item.turnId)).toEqual(['old', 'new']);
+    expect(items.slice(0, 2).map(item => item.id)).toEqual(['pc::hub::prior', 'pc::hub::entry']);
+    const aliasSnap = { ...events[0]!, payload: { type: 'event', event: { kind: 'history/snapshot', hub_session_id: 'hub-1', raw: { params: { items: [{ ...user, id: 'user:turn-1', turn_id: 'turn-1' }] } } } } };
+    const aliasLive = { ...events[1]!, payload: { type: 'event', event: { kind: 'item/completed', hub_session_id: 'hub-1', raw: { params: { turnId: 'turn-1', item: { type: 'userMessage', id: 'native', text: user.text } } } } } };
+    expect(foldRemoteEvents([aliasSnap, aliasLive], 'hub-1', [], 'turn-1').items.map(item => item.id)).toEqual(['pc::hub-1::user:turn-1']);
   });
 
   it('restores only the current acknowledged prompt on reentry before the transcript arrives', () => {
@@ -317,6 +375,33 @@ describe('Remote session recovery', () => {
       globalThis.fetch = async () => Response.json({ receipt: { status: 'accepted', result: { response_sent: false } } });
       expect(await dispatchRemoteCommand('pc', 'hub', 'gen', { action: 'resolve_approval', approval_id: 'id', approved: true }, 'cmd'))
         .toMatchObject({ ok: false });
+      globalThis.fetch = async () => Response.json({
+        hub_session_id: 'hub',
+        receipt: { status: 'accepted', client_cmd_id: 'cmd', result: { approval_id: 'other-id' } },
+      });
+      expect(await dispatchRemoteCommand('pc', 'hub', 'gen', { action: 'resolve_approval', approval_id: 'id', approved: true }, 'cmd'))
+        .toMatchObject({ ok: false, data: null, errorCode: 'approval_unconfirmed', outcome: 'failed', clientCmdId: 'cmd' });
+      globalThis.fetch = async () => Response.json({
+        hub_session_id: 'other-hub',
+        receipt: { status: 'accepted', client_cmd_id: 'cmd', result: { approval_id: 'id' } },
+      });
+      expect(await dispatchRemoteCommand('pc', 'hub', 'gen', { action: 'resolve_approval', approval_id: 'id', approved: true }, 'cmd'))
+        .toMatchObject({ ok: false, data: null, errorCode: 'approval_unconfirmed', outcome: 'failed', clientCmdId: 'cmd' });
+      globalThis.fetch = async () => Response.json({
+        hub_session_id: 'hub',
+        receipt: { status: 'accepted', client_cmd_id: 'other-cmd', result: { approval_id: 'id' } },
+      });
+      expect(await dispatchRemoteCommand('pc', 'hub', 'gen', { action: 'resolve_approval', approval_id: 'id', approved: true }, 'cmd'))
+        .toMatchObject({ ok: false, data: null, errorCode: 'command_outcome_unknown', outcome: 'indeterminate', clientCmdId: 'cmd' });
+      globalThis.fetch = async () => Response.json({
+        hub_session_id: 'hub',
+        receipt: { status: 'accepted', client_cmd_id: 'cmd', result: { approval_id: 'id' } },
+      });
+      expect(await dispatchRemoteCommand('pc', 'hub', 'gen', { action: 'resolve_approval', approval_id: 'id', approved: true }, 'cmd'))
+        .toMatchObject({ ok: true, outcome: 'executed', clientCmdId: 'cmd' });
+      globalThis.fetch = async () => Response.json({ hub_session_id: 'hub', status: 'queued' }, { status: 202 });
+      expect(await dispatchRemoteCommand('pc', 'hub', 'gen', { action: 'resolve_approval', approval_id: 'id', approved: true }, 'cmd'))
+        .toMatchObject({ ok: true, status: 202, outcome: 'executed', clientCmdId: 'cmd' });
     } finally {
       globalThis.fetch = original;
     }
@@ -333,6 +418,7 @@ describe('Remote session recovery', () => {
       }],
     );
     expect(actions(null)[0]?.decision).toEqual({ approved: false, status: 'pending' });
+    expect(actions('indeterminate')[0]?.decision).toEqual({ approved: false, status: 'pending' });
     expect(actions('rejected')[0]?.decision?.status).toBe('failed');
     expect(actions('accepted')).toHaveLength(0);
     expect(actions('accepted', 'other')).toHaveLength(1);
@@ -530,6 +616,36 @@ describe('Remote session recovery', () => {
     }
   });
 
+  it('maps structured HTTP 404 business errors in fetchSessionFiles without masking them as upgrade prompts', async () => {
+    const original = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => Response.json({ error: 'session_not_bound' }, { status: 404 });
+      await expect(fetchSessionFiles('pc', 'hub', 'list', '')).rejects.toThrow('请先连接该远端会话，再查看项目文件');
+
+      for (const code of ['path_not_found', 'session_not_found', 'device_not_found', 'runner_not_found']) {
+        globalThis.fetch = async () => Response.json({ error: code }, { status: 404 });
+        const err = await fetchSessionFiles('pc', 'hub', 'read', 'missing.txt').catch((e: unknown) => e as Error);
+        expect(err).toBeInstanceOf(Error);
+        expect(err.message).not.toContain('升级');
+        expect(err.message.trim().length).toBeGreaterThan(0);
+      }
+
+      const upgradeResponses = [
+        () => new Response('Not Found', { status: 404, headers: { 'content-type': 'text/plain' } }),
+        () => Response.json({ error: 'route_not_found' }, { status: 404 }),
+        () => Response.json({ error: 'not_found' }, { status: 404 }),
+        () => Response.json({ error: 'not_implemented' }, { status: 501 }),
+        () => Response.json({ error: 'unsupported_host_rpc_action' }, { status: 502 }),
+      ];
+      for (const buildResponse of upgradeResponses) {
+        globalThis.fetch = async () => buildResponse();
+        await expect(fetchSessionFiles('pc', 'hub', 'list', '')).rejects.toThrow('升级');
+      }
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
   it('keeps first sends reachable until the authoritative binding replaces the temporary row', () => {
     const prompt: OptimisticRemotePrompt = {
       id: 'pending', runnerId: 'pc', hubSessionId: 'hub', text: 'new chat', createdAt: 500, status: 'sending',
@@ -613,5 +729,71 @@ describe('Remote session recovery', () => {
       payload: { type: 'event', event: { kind, hub_session_id: 'hub', raw: { params } } },
     }));
     expect(foldRemoteEvents(events, 'hub').items.at(-1)).toMatchObject({ text: '完成', durationMs: 12500 });
+  });
+
+  it('keeps archived/active lists unique across LIFO undo and isolates workstation mirror sync across scope switches', async () => {
+    const bag = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => (bag.has(k) ? bag.get(k)! : null),
+      setItem: (k: string, v: string) => { bag.set(k, String(v)); },
+      removeItem: (k: string) => { bag.delete(k); },
+      clear: () => { bag.clear(); },
+      key: (i: number) => Array.from(bag.keys())[i] ?? null,
+      get length() { return bag.size; },
+    };
+    Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'window', {
+      value: { localStorage: storage, addEventListener: () => {}, removeEventListener: () => {}, dispatchEvent: () => true },
+      configurable: true, writable: true,
+    });
+    resetArchivedRemoteSessionCacheForTests();
+    const send = async (scope: string, changes: Record<string, boolean>) => ({
+      scope, revision: 1, keys: Object.keys(changes).filter((k) => changes[k]),
+    });
+    await syncRemoteArchives({ scope: 'ws-a', revision: 0, keys: [] }, [{ id: 'desk-a' }, { id: 'desk-b' }], send);
+    const items = [
+      { runnerId: 'desk-a', providerSessionId: 's-1', hubSessionId: 'h-1' },
+      { runnerId: 'desk-b', providerSessionId: 's-2', hubSessionId: 'h-2' },
+    ];
+    const stack: ArchiveUndoEntry[] = [];
+    // Archive s-1 then batch archive s-2, then undo in LIFO order.
+    const step1 = readArchivedRemoteSessionKeys();
+    for (const k of buildRemoteArchiveKeys(items[0]!)) step1.add(k);
+    writeArchivedRemoteSessionKeys(step1);
+    pushArchiveUndo(stack, { scope: getActiveArchiveScope(), targetArchived: false, remoteRefs: [items[0]!], localSessionIds: [] });
+
+    const step2 = readArchivedRemoteSessionKeys();
+    for (const k of buildRemoteArchiveKeys(items[1]!)) step2.add(k);
+    writeArchivedRemoteSessionKeys(step2);
+    pushArchiveUndo(stack, { scope: getActiveArchiveScope(), targetArchived: false, remoteRefs: [items[1]!], localSessionIds: [] });
+
+    const undo2 = popArchiveUndoForScope(stack, getActiveArchiveScope())!;
+    const afterUndo2 = readArchivedRemoteSessionKeys();
+    for (const ref of undo2.remoteRefs) for (const k of buildRemoteArchiveKeys(ref)) afterUndo2.delete(k);
+    writeArchivedRemoteSessionKeys(afterUndo2);
+    expect(isRemoteItemArchived(items[1]!, readArchivedRemoteSessionKeys())).toBe(false);
+    expect(isRemoteItemArchived(items[0]!, readArchivedRemoteSessionKeys())).toBe(true);
+
+    const undo1 = popArchiveUndoForScope(stack, getActiveArchiveScope())!;
+    const afterUndo1 = readArchivedRemoteSessionKeys();
+    for (const ref of undo1.remoteRefs) for (const k of buildRemoteArchiveKeys(ref)) afterUndo1.delete(k);
+    writeArchivedRemoteSessionKeys(afterUndo1);
+    const activeIds = items.filter((it) => !isRemoteItemArchived(it, readArchivedRemoteSessionKeys())).map((it) => it.providerSessionId);
+    expect(activeIds).toEqual(['s-1', 's-2']);
+
+    // Workstation mirror sync with rejecting async callback cleans up applying and ignores stale scope.
+    let rejectFirst!: (err: Error) => void;
+    const failedApply = new Promise<boolean>((_, rej) => { rejectFirst = rej; });
+    await syncRemoteArchives({ scope: 'ws-a', revision: 2, keys: ['p:desk-a:osmat_m1'] }, [{ id: 'desk-a' }], send);
+    const mirrorRow = [{
+      kind: 'local',
+      session: { sessionId: 'm1', archived: false },
+      mirror: { runnerId: 'desk-a', providerSessionId: 'osmat_m1' },
+    }] as Parameters<typeof syncMirroredArchives>[0];
+    syncMirroredArchives(mirrorRow, readArchivedRemoteSessionKeys(), () => failedApply);
+    await syncRemoteArchives({ scope: 'ws-b', revision: 1, keys: [] }, [{ id: 'desk-b' }], send);
+    rejectFirst(new Error('network_lost'));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(storage.getItem('osmat.archivedRemoteSessions.v1.ws-a.native')).toBeNull();
   });
 });

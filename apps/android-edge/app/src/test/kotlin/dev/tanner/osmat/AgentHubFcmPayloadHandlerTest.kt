@@ -1,6 +1,9 @@
 package dev.tanner.osmat
 
+import android.app.Activity
+import android.content.SharedPreferences
 import androidx.core.app.NotificationCompat
+import dev.tanner.osmat.keepalive.OsmatNotificationHelper
 import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
 import org.junit.Before
 import org.junit.Test
@@ -27,10 +30,40 @@ class AgentHubFcmPayloadHandlerTest {
     @Test
     fun `delayed push without a turn cannot duplicate a snapshot or mute a later reply`() {
         val key = "ah:runner::one"
-        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "one", nowMs = 500))
-        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 450, nowMs = 600))
-        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 550, nowMs = 600))
-        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "two", sentAtMs = 490, nowMs = 600))
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "one", nowMs = 10_000L))
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 9_950L, nowMs = 10_100L))
+        // +2s server clock lead is still deduplicated within the bounded skew window
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 12_000L, nowMs = 10_200L))
+        // A distinct known turn_id is not muted even shortly after "one"
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "two", sentAtMs = 10_250L, nowMs = 10_300L))
+        // A genuinely later blank-turn reply outside the bounded skew window is not muted
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 16_000L, nowMs = 16_100L))
+        // A later turn outside the blank-turn dedup window is also not muted
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "three", sentAtMs = 22_000L, nowMs = 22_100L))
+    }
+
+    @Test
+    fun `symmetric dedup drops poll after blank-turn FCM and allows later turns outside window`() {
+        val key = "ah:runner::sym"
+        // Blank-turn_id FCM arrives first (even with +2s server clock lead)
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 22_000L, nowMs = 20_000L))
+        // Subsequent poll for the same turn with a populated turn_id is dropped
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion(key, "turn-1", sentAtMs = null, nowMs = 21_500L))
+        // Repeated poll for turn-1 remains dropped
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion(key, "turn-1", sentAtMs = null, nowMs = 28_000L))
+        // Repeated blank-turn FCM within skew window remains dropped
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 24_000L, nowMs = 23_000L))
+        // Genuinely later turn outside dedup window is allowed
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "turn-2", sentAtMs = null, nowMs = 30_000L))
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 36_000L, nowMs = 36_100L))
+    }
+
+    @Test
+    fun `symmetric dedup drops blank-turn poll after blank-turn FCM`() {
+        val key = "ah:runner::preview"
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = 50_000L, nowMs = 50_000L))
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = null, nowMs = 52_000L))
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion(key, "", sentAtMs = null, nowMs = 56_000L))
     }
 
     @Test
@@ -123,5 +156,246 @@ class AgentHubFcmPayloadHandlerTest {
             ),
         )
         assertEquals(NotificationCompat.CATEGORY_MESSAGE, errAction.category)
+    }
+
+    @Test
+    fun `parses server-hub dual-field and legacy camelCase approval and cancel_approval payloads`() {
+        val dualAppr1 = assertIs<AgentHubFcmPayloadHandler.ParsedAction.Post>(
+            AgentHubFcmPayloadHandler.parsePayload(
+                mapOf(
+                    "type" to "approval",
+                    "sessionId" to "sess_1",
+                    "approval_id" to "appr-101",
+                    "approvalId" to "appr-101",
+                    "event_id" to "osmat:approval:appr-101",
+                    "title" to "等待确认：exec_shell",
+                    "body" to "POLICY: confirm 1",
+                ),
+            ),
+        )
+        val legacyAppr2 = assertIs<AgentHubFcmPayloadHandler.ParsedAction.Post>(
+            AgentHubFcmPayloadHandler.parsePayload(
+                mapOf(
+                    "type" to "approval",
+                    "sessionId" to "sess_1",
+                    "approvalId" to "appr-102",
+                    "title" to "等待确认：exec_shell",
+                    "body" to "POLICY: confirm 2",
+                ),
+            ),
+        )
+        assertEquals("approval", dualAppr1.kind)
+        assertEquals("appr-101", dualAppr1.targetId)
+        assertEquals("approval", legacyAppr2.kind)
+        assertEquals("appr-102", legacyAppr2.targetId)
+        assertTrue(dualAppr1.notifId != legacyAppr2.notifId)
+
+        val cancelDual = assertIs<AgentHubFcmPayloadHandler.ParsedAction.Cancel>(
+            AgentHubFcmPayloadHandler.parsePayload(
+                mapOf("type" to "cancel_approval", "approval_id" to "appr-101", "approvalId" to "appr-101", "sessionId" to "sess_1"),
+            ),
+        )
+        val cancelLegacy = assertIs<AgentHubFcmPayloadHandler.ParsedAction.Cancel>(
+            AgentHubFcmPayloadHandler.parsePayload(
+                mapOf("type" to "cancel_approval", "approvalId" to "appr-102", "sessionId" to "sess_1"),
+            ),
+        )
+        assertEquals(dualAppr1.notifId, cancelDual.notifId)
+        assertEquals("approval", cancelDual.kind)
+        assertEquals("appr-101", cancelDual.targetId)
+        assertEquals(legacyAppr2.notifId, cancelLegacy.notifId)
+        assertEquals("approval", cancelLegacy.kind)
+        assertEquals("appr-102", cancelLegacy.targetId)
+    }
+
+    @Test
+    fun `reads turn_id with fallback to runId and separates rapid replies by event_id`() {
+        assertEquals("turn-1", AgentHubFcmPayloadHandler.readTurnId(mapOf("turn_id" to "turn-1", "runId" to "run-legacy")))
+        assertEquals("run-legacy", AgentHubFcmPayloadHandler.readTurnId(mapOf("runId" to "run-legacy")))
+        assertEquals("", AgentHubFcmPayloadHandler.readTurnId(emptyMap()))
+
+        val reply1 = assertIs<AgentHubFcmPayloadHandler.ParsedAction.Post>(
+            AgentHubFcmPayloadHandler.parsePayload(
+                mapOf("type" to "reply", "sessionId" to "sess_1", "event_id" to "osmat:reply:sess_1:run-1", "turn_id" to "run-1", "body" to "第一轮"),
+            ),
+        )
+        val reply2 = assertIs<AgentHubFcmPayloadHandler.ParsedAction.Post>(
+            AgentHubFcmPayloadHandler.parsePayload(
+                mapOf("type" to "reply", "sessionId" to "sess_1", "event_id" to "osmat:reply:sess_1:run-2", "turn_id" to "run-2", "body" to "第二轮"),
+            ),
+        )
+        assertTrue(reply1.notifId != reply2.notifId)
+    }
+
+    @Test
+    fun `duplicateApproval deduplicates within TTL and clears on cache reset`() {
+        assertFalse(AgentHubFcmPayloadHandler.duplicateApproval("ap-1", nowMs = 1_000L))
+        assertTrue(AgentHubFcmPayloadHandler.duplicateApproval("ap-1", nowMs = 2_000L))
+        assertFalse(AgentHubFcmPayloadHandler.duplicateApproval("ap-2", nowMs = 2_000L))
+        assertFalse(AgentHubFcmPayloadHandler.duplicateApproval("ap-1", nowMs = 400_000L))
+        assertFalse(AgentHubFcmPayloadHandler.duplicateApproval("   ", nowMs = 400_000L))
+
+        AgentHubFcmPayloadHandler.clearDedupCache()
+        assertFalse(AgentHubFcmPayloadHandler.duplicateApproval("ap-1", nowMs = 400_500L))
+    }
+
+    @Test
+    fun `handleIncoming gates onRemotePushFinished behind allowed, eventId dedup, and duplicateCompletion`() {
+        val prefs = TestInMemoryPrefs()
+        val ctx = TestPrefsContext(prefs)
+        val evicted = mutableListOf<Triple<String, String, Long>>()
+        val basePayload = mapOf(
+            "type" to "reply",
+            "event_id" to "evt-reply-1",
+            "runner_id" to "pc-1",
+            "hub_session_id" to "hub-1",
+            "turn_id" to "turn-1",
+            "body" to "Done",
+        )
+
+        // 1. Reply alerts disabled (!allowed) -> must NOT evict active monitor entry
+        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = false, approvals = true)
+        assertFalse(
+            AgentHubFcmPayloadHandler.handleIncoming(
+                context = ctx,
+                data = basePayload,
+                sentAtMs = 10_000L,
+                onRemotePushFinished = { k, t, s -> evicted.add(Triple(k, t, s)) },
+            ),
+        )
+        assertTrue(evicted.isEmpty())
+
+        // 2. Re-enable reply alerts -> valid push passes all gates and invokes onRemotePushFinished once
+        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = true, approvals = true)
+        AgentHubFcmPayloadHandler.handleIncoming(
+            context = ctx,
+            data = basePayload,
+            sentAtMs = 10_000L,
+            onRemotePushFinished = { k, t, s -> evicted.add(Triple(k, t, s)) },
+        )
+        assertEquals(listOf(Triple("ah:pc-1::hub-1", "turn-1", 10_000L)), evicted)
+
+        // 3. Replayed event_id -> blocked by shouldDropDuplicate, must NOT call onRemotePushFinished again
+        assertFalse(
+            AgentHubFcmPayloadHandler.handleIncoming(
+                context = ctx,
+                data = basePayload,
+                sentAtMs = 10_000L,
+                onRemotePushFinished = { k, t, s -> evicted.add(Triple(k, t, s)) },
+            ),
+        )
+        assertEquals(1, evicted.size)
+
+        // 4. Different event_id for the same completed turn -> blocked by duplicateCompletion, must NOT evict
+        assertFalse(
+            AgentHubFcmPayloadHandler.handleIncoming(
+                context = ctx,
+                data = basePayload + ("event_id" to "evt-reply-1-dup"),
+                sentAtMs = 10_500L,
+                onRemotePushFinished = { k, t, s -> evicted.add(Triple(k, t, s)) },
+            ),
+        )
+        assertEquals(1, evicted.size)
+    }
+
+    @Test
+    fun `handleIncoming deduplicates FCM approval against prior polled approval id and rolls back on delivery failure`() {
+        val ctx = TestPrefsContext(TestInMemoryPrefs())
+        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = true, approvals = true)
+        var deliveredCount = 0
+
+        // Simulate polled approval already emitted
+        assertFalse(AgentHubFcmPayloadHandler.duplicateApproval("ap-shared"))
+
+        // Subsequent FCM approval push with same approval_id is dropped without invoking deliverNotification
+        assertFalse(
+            AgentHubFcmPayloadHandler.handleIncoming(
+                context = ctx,
+                data = mapOf(
+                    "type" to "approval",
+                    "event_id" to "evt-ap-shared",
+                    "runner_id" to "pc-1",
+                    "hub_session_id" to "hub-1",
+                    "approval_id" to "ap-shared",
+                    "body" to "npm test",
+                ),
+                deliverNotification = { _, _, _, _, _, _, _ ->
+                    deliveredCount++
+                    true
+                },
+            ),
+        )
+        assertEquals(0, deliveredCount)
+
+        // If FCM delivery fails, approval dedup key is rolled back so retry / polling can still deliver once
+        assertFalse(
+            AgentHubFcmPayloadHandler.handleIncoming(
+                context = ctx,
+                data = mapOf(
+                    "type" to "approval",
+                    "event_id" to "evt-ap-retry-1",
+                    "runner_id" to "pc-1",
+                    "hub_session_id" to "hub-1",
+                    "approval_id" to "ap-retry",
+                    "body" to "npm test",
+                ),
+                deliverNotification = { _, _, _, _, _, _, _ -> false },
+            ),
+        )
+        assertTrue(
+            AgentHubFcmPayloadHandler.handleIncoming(
+                context = ctx,
+                data = mapOf(
+                    "type" to "approval",
+                    "event_id" to "evt-ap-retry-2",
+                    "runner_id" to "pc-1",
+                    "hub_session_id" to "hub-1",
+                    "approval_id" to "ap-retry",
+                    "body" to "npm test",
+                ),
+                deliverNotification = { _, _, _, _, _, _, _ ->
+                    deliveredCount++
+                    true
+                },
+            ),
+        )
+        assertEquals(1, deliveredCount)
+    }
+
+    private class TestPrefsContext(private val prefs: SharedPreferences) : Activity() {
+        override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = prefs
+    }
+
+    private class TestInMemoryPrefs : SharedPreferences {
+        private val data = LinkedHashMap<String, Any?>()
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
+        override fun getString(key: String?, defValue: String?): String? = data[key] as? String ?: defValue
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            (data[key] as? Set<String>)?.toMutableSet() ?: defValues
+        override fun getInt(key: String?, defValue: Int): Int = data[key] as? Int ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = data[key] as? Long ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = data[key] as? Float ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = data[key] as? Boolean ?: defValue
+        override fun contains(key: String?): Boolean = data.containsKey(key)
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val pending = LinkedHashMap<String, Any?>()
+            private var clearAll = false
+            override fun putString(key: String?, value: String?) = apply { if (key != null) pending[key] = value }
+            override fun putStringSet(key: String?, values: MutableSet<String>?) = apply { if (key != null) pending[key] = values?.toSet() }
+            override fun putInt(key: String?, value: Int) = apply { if (key != null) pending[key] = value }
+            override fun putLong(key: String?, value: Long) = apply { if (key != null) pending[key] = value }
+            override fun putFloat(key: String?, value: Float) = apply { if (key != null) pending[key] = value }
+            override fun putBoolean(key: String?, value: Boolean) = apply { if (key != null) pending[key] = value }
+            override fun remove(key: String?) = apply { if (key != null) pending[key] = null }
+            override fun clear() = apply { clearAll = true }
+            override fun commit(): Boolean { apply(); return true }
+            override fun apply() {
+                if (clearAll) data.clear()
+                pending.forEach { (k, v) -> if (v == null) data.remove(k) else data[k] = v }
+            }
+        }
     }
 }

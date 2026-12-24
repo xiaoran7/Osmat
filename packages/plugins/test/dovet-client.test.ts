@@ -18,7 +18,7 @@ describe('@osmat/plugins DovetRelayClient & guardrails', () => {
   it('enforces unbypassable security fence and opt-in sidecar noise guard', () => {
     expect(checkDovetSecurityFence('/repo/.env')).toContain('安全围栏');
     expect(checkDovetSecurityFence('/repo/.env.production')).toContain('安全围栏');
-    expect(checkDovetSecurityFence('D:\\SampleFiles\\data\\config.json')).toContain('data/config.json');
+    expect(checkDovetSecurityFence('D:\\FileTransfer\\data\\config.json')).toContain('data/config.json');
     expect(checkDovetSecurityFence('/home/user/.ssh/id_ed25519')).toContain('安全围栏');
     expect(checkDovetSecurityFence('/repo/release/app.keystore')).toContain('安全围栏');
     expect(checkDovetSecurityFence('/repo/dist/Osmat-v2.5.2-arm64.apk')).toBeNull();
@@ -72,7 +72,7 @@ describe('@osmat/plugins DovetRelayClient & guardrails', () => {
     }) as typeof fetch;
 
     const client = new DovetRelayClient({
-      serverUrl: 'https://clip.example.org/',
+      serverUrl: 'https://clip.example.com/',
       authCode: 'secret-code',
       fetchImpl: mockFetch,
     });
@@ -113,7 +113,7 @@ describe('@osmat/plugins DovetRelayClient & guardrails', () => {
 
     // Redirect must be blocked so auth headers never leak
     const redirectClient = new DovetRelayClient({
-      serverUrl: 'https://clip.example.org',
+      serverUrl: 'https://clip.example.com',
       authCode: 'secret-code',
       fetchImpl: (async () => new Response(null, { status: 302, headers: { location: 'https://evil.example/' } })) as typeof fetch,
     });
@@ -128,7 +128,7 @@ describe('@osmat/plugins DovetRelayClient & guardrails', () => {
     expect(checkDovetSecurityFence('config/prod.env')).not.toBeNull();
     expect(checkDovetSecurityFence('.aws/credentials')).not.toBeNull();
     expect(() => normalizeDovetServerUrl('http://public-relay.example.com')).toThrow(/https/);
-    expect(normalizeDovetServerUrl('http://100.64.0.43:8080/')).toBe('http://100.64.0.43:8080');
+    expect(normalizeDovetServerUrl('http://100.100.1.2:8080/')).toBe('http://100.100.1.2:8080');
 
     // Surrogate-pair boundary safety in sanitizeDovetFileName
     const emojiName = `${'a'.repeat(159)}🌼.apk`;
@@ -153,7 +153,7 @@ describe('@osmat/plugins DovetRelayClient & guardrails', () => {
     let roomAttempts = 0;
     let postAttempts = 0;
     const client = new DovetRelayClient({
-      serverUrl: 'https://clip.example.org',
+      serverUrl: 'https://clip.example.com',
       authCode: 'secret-code',
       maxRetries: 1,
       retryBaseDelayMs: 5,
@@ -196,7 +196,7 @@ describe('@osmat/plugins DovetRelayClient & guardrails', () => {
     const abortCtrl = new AbortController();
     abortCtrl.abort(new Error('user_cancelled'));
     const abortClient = new DovetRelayClient({
-      serverUrl: 'https://clip.example.org',
+      serverUrl: 'https://clip.example.com',
       maxRetries: 2,
       retryBaseDelayMs: 5,
       fetchImpl: (async () => {
@@ -208,5 +208,66 @@ describe('@osmat/plugins DovetRelayClient & guardrails', () => {
       abortClient.downloadFileBytes('0123456789abcdef0123456789abcdef', 'a.bin', abortCtrl.signal),
     ).rejects.toBeInstanceOf(DovetRelayError);
     expect(dlAttempts).toBe(0);
+  });
+
+  it('forwards AbortSignal in sendText and uploadFileBytes and serializes meta.clientMessageId', async () => {
+    const seenMeta: Array<Record<string, unknown>> = [];
+    const seenUrls: string[] = [];
+    const uuid = '0123456789abcdef0123456789abcdef';
+    const abortCtrl = new AbortController();
+
+    const client = new DovetRelayClient({
+      serverUrl: 'https://clip.example.org',
+      fetchImpl: (async (input, init) => {
+        const url = String(input);
+        seenUrls.push(url);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        if (headers['X-Dovet-Meta']) {
+          seenMeta.push(JSON.parse(decodeURIComponent(headers['X-Dovet-Meta'])) as Record<string, unknown>);
+        }
+        if (url.includes('/text')) {
+          return new Response(JSON.stringify({ code: 200, result: { id: 101, room: 'osmat' } }), { status: 200 });
+        }
+        if (url.endsWith('/upload/chunk')) {
+          return new Response(JSON.stringify({ code: 200, result: { uuid } }), { status: 200 });
+        }
+        if (url.endsWith(`/upload/chunk/${uuid}`)) {
+          abortCtrl.abort(new Error('client_disconnected'));
+          return new Response(JSON.stringify({ code: 200, result: {} }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ code: 200, result: {} }), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    const sent = await client.sendText({
+      text: 'idempotent hello',
+      room: 'osmat',
+      meta: { clientMessageId: 'cmid-1' },
+    });
+    expect(sent.textMessageId).toBe(101);
+    expect(seenMeta[0]?.clientMessageId).toBe('cmid-1');
+
+    // Aborted before sendText makes zero fetch calls
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('cancelled'));
+    const callsBefore = seenUrls.length;
+    await expect(
+      client.sendText({ text: 'never sent', signal: preAborted.signal }),
+    ).rejects.toBeInstanceOf(DovetRelayError);
+    expect(seenUrls.length).toBe(callsBefore);
+
+    // Aborting after first chunk stops subsequent chunks and finish call
+    const multiChunkBytes = new Uint8Array(2 * 1024 * 1024 + 16);
+    await expect(
+      client.uploadFileBytes({
+        fileName: 'big.bin',
+        bytes: multiChunkBytes,
+        room: 'osmat',
+        meta: { clientMessageId: 'cmid-upload-1' },
+        signal: abortCtrl.signal,
+      }),
+    ).rejects.toBeInstanceOf(DovetRelayError);
+    expect(seenUrls.filter((u) => u.includes(`/upload/chunk/${uuid}`)).length).toBe(1);
+    expect(seenUrls.some((u) => u.includes(`/upload/finish/${uuid}`))).toBe(false);
   });
 });

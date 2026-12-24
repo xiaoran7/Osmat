@@ -5,14 +5,110 @@
  * Also provides rAF frame batching and tracked timer management for AgentHub remote SSE streams.
  * Author: Tanner
  */
-import type { WireTokenUsage } from '@osmat/protocol';
+import type {
+  CompactionPayload, ContextEditPayload, ResolvedHarnessMode, SessionTreeEntry, WireTokenUsage,
+} from '@osmat/protocol';
 import { useSyncExternalStore } from 'react';
 import { createRafBatcher as createCoreRafBatcher } from '@xiaoran7/agenthub-remote-core/transport';
 
 type Listener = () => void;
 
-// A run may include many model requests. Its cumulative input is never a message length.
+// A run may include many model requests. Keep cumulative run totals separate from single-turn prompt size.
 export const lastUsageBySession = new Map<string, WireTokenUsage>();
+export const lastTurnUsageBySession = new Map<string, WireTokenUsage>();
+
+export interface SessionRunUsageSnapshot {
+  totalUsage?: WireTokenUsage;
+  lastTurnUsage?: WireTokenUsage;
+}
+
+export function recordSessionRunUsage(
+  sessionId: string,
+  params: { turnsExecuted: number; usage: WireTokenUsage; lastTurnUsage?: WireTokenUsage },
+): void {
+  if (params.turnsExecuted <= 0) return;
+  lastUsageBySession.set(sessionId, params.usage);
+  if (params.lastTurnUsage) lastTurnUsageBySession.set(sessionId, params.lastTurnUsage);
+  else lastTurnUsageBySession.delete(sessionId);
+}
+
+export function getSessionRunUsage(sessionId: string | undefined): SessionRunUsageSnapshot | undefined {
+  if (!sessionId) return undefined;
+  const totalUsage = lastUsageBySession.get(sessionId);
+  if (!totalUsage) {
+    lastTurnUsageBySession.delete(sessionId);
+    return undefined;
+  }
+  const lastTurnUsage = lastTurnUsageBySession.get(sessionId);
+  return { totalUsage, lastTurnUsage };
+}
+
+export function clearSessionRunUsage(sessionId: string): void {
+  lastUsageBySession.delete(sessionId);
+  lastTurnUsageBySession.delete(sessionId);
+}
+
+export function buildLiveCompactionEntries(params: {
+  runId: string;
+  parentId: string | null;
+  harnessMode: ResolvedHarnessMode;
+  trigger: CompactionPayload['trigger'];
+  tokensBefore: number;
+  tokensAfter: number;
+  summary: string;
+  compaction?: CompactionPayload;
+  edits?: ContextEditPayload[];
+  nowMs?: number;
+}): SessionTreeEntry[] {
+  const stamp = params.nowMs ?? Date.now();
+  const timestamp = new Date(stamp).toISOString();
+  const out: SessionTreeEntry[] = [];
+  let cursorParentId = params.parentId;
+  if (params.edits && params.edits.length > 0) {
+    for (let i = 0; i < params.edits.length; i += 1) {
+      const edit = params.edits[i]!;
+      const editId = `${params.runId}_edit_${stamp}_${i}`;
+      out.push({
+        id: editId,
+        parentId: cursorParentId,
+        timestamp,
+        kind: 'context_edit',
+        harnessMode: params.harnessMode,
+        contextEdit: edit,
+        tokenEstimate: 0,
+      });
+      cursorParentId = editId;
+    }
+  }
+  const compaction: CompactionPayload | undefined = params.compaction ?? (
+    params.tokensAfter > 0
+      ? {
+          trigger: params.trigger,
+          goal: '',
+          constraints: [],
+          done: [],
+          inProgress: [],
+          keyDecisions: [],
+          nextSteps: [],
+          readFiles: [],
+          modifiedFiles: [],
+          tokensBefore: params.tokensBefore,
+          tokensAfter: params.tokensAfter,
+          firstKeptEntryId: null,
+        }
+      : undefined
+  );
+  out.push({
+    id: `${params.runId}_compact_${stamp}`,
+    parentId: cursorParentId,
+    timestamp,
+    kind: 'compaction',
+    harnessMode: params.harnessMode,
+    content: params.summary,
+    ...(compaction ? { compaction } : {}),
+  });
+  return out;
+}
 
 /* ==========================================================================
    1. Composer Input External Store (Zero App/Sidebar/Timeline Re-renders per Keystroke)
@@ -49,6 +145,21 @@ export interface StreamingDeltaSnapshot {
   sessionId: string;
   thinkingText: string;
   assistantText: string;
+  toolSummaries?: Readonly<Record<string, string>>;
+}
+
+function areToolSummariesEqual(
+  a?: Readonly<Record<string, string>>,
+  b?: Readonly<Record<string, string>>,
+): boolean {
+  if (a === b) return true;
+  const aKeys = a ? Object.keys(a) : [];
+  const bKeys = b ? Object.keys(b) : [];
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (a![key] !== b![key]) return false;
+  }
+  return true;
 }
 
 let currentStreamingDelta: StreamingDeltaSnapshot | null = null;
@@ -66,7 +177,8 @@ export function setStreamingDeltaSnapshot(next: StreamingDeltaSnapshot | null): 
       currentStreamingDelta.runId === next.runId &&
       currentStreamingDelta.sessionId === next.sessionId &&
       currentStreamingDelta.thinkingText === next.thinkingText &&
-      currentStreamingDelta.assistantText === next.assistantText)
+      currentStreamingDelta.assistantText === next.assistantText &&
+      areToolSummariesEqual(currentStreamingDelta.toolSummaries, next.toolSummaries))
   ) {
     return;
   }
@@ -128,6 +240,7 @@ export function createRafBatcher<T>(onFlush: (items: T[]) => void): {
 
 export function createTimerBag(): {
   schedule: (key: string, fn: () => void, delayMs: number) => void;
+  cancel: (key: string) => void;
   clearAll: () => void;
 } {
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -140,6 +253,12 @@ export function createTimerBag(): {
         fn();
       }, delayMs);
       timers.set(key, id);
+    },
+    cancel(key) {
+      const prev = timers.get(key);
+      if (prev === undefined) return;
+      clearTimeout(prev);
+      timers.delete(key);
     },
     clearAll() {
       for (const id of timers.values()) clearTimeout(id);

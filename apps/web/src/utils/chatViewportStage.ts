@@ -12,16 +12,58 @@ export {
   scrollToAsync,
 } from '@xiaoran7/agenthub-remote-core/chat-ux';
 
+export const BOTTOM_EPSILON_PX = 2;
+
+export const DETAIL_CLICK_SELECTOR =
+  'summary, button[aria-expanded], .ah-activity-unified [role="tab"]';
+
+export const DETAIL_SCROLL_SELECTOR =
+  '.ah-activity-unified, .cds-thinking, .md-code-card, .remote-bg-tasks-block';
+
+export interface InnerScrollMetrics {
+  scrollHeight: number;
+  clientHeight: number;
+}
+
+export function resolveBottomEpsilon(zoom = 1): number {
+  if (!Number.isFinite(zoom) || zoom <= 0) return BOTTOM_EPSILON_PX;
+  return Math.max(BOTTOM_EPSILON_PX, Math.ceil(2 / zoom));
+}
+
+// Only disclosure controls and tool activity tabs pause live follow on click;
+// non-disclosure actions (Copy, Wrap, Quote, inert text) inside cards keep following.
+export function shouldPauseFollowForClick(target: Pick<Element, 'closest'> | null | undefined): boolean {
+  return Boolean(target?.closest(DETAIL_CLICK_SELECTOR));
+}
+
+// Vertically overflowing tool/thinking/code blocks pause follow even at the live edge;
+// ignore pure horizontal scrolls on blocks without vertical overflow.
+export function shouldPauseFollowForInnerScroll(target: InnerScrollMetrics): boolean {
+  return target.scrollHeight > target.clientHeight + 1;
+}
+
+export function isBrowserShrinkClamp(
+  previousTop: number,
+  top: number,
+  maxTop: number,
+  epsilon = BOTTOM_EPSILON_PX,
+): boolean {
+  return top < previousTop && previousTop > maxTop && maxTop - top <= epsilon;
+}
+
 // null follows output. A shorter snapshot can clamp scrollTop to its bottom
 // without the reader scrolling down. Keep the original target in that case.
 export function resolveReadingTop(
-  saved: number | null, previousTop: number, top: number, maxTop: number,
+  saved: number | null,
+  previousTop: number,
+  top: number,
+  maxTop: number,
+  epsilon = BOTTOM_EPSILON_PX,
 ): number | null {
   if (top === previousTop) return saved;
   if (top < previousTop) {
-    const clamped = previousTop > maxTop && maxTop - top <= 1;
-    return clamped ? saved : top;
+    return isBrowserShrinkClamp(previousTop, top, maxTop, epsilon) ? saved : top;
   }
-  if (maxTop - top <= 1) return null;
+  if (maxTop - top <= epsilon) return null;
   return saved === null ? null : top;
 }

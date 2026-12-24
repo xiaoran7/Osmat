@@ -15,8 +15,9 @@ import {
 import type {
   CodemodeExecutionResult, CodemodeJournalEntry, CodemodeToolSpec,
   DeclarativeMemoryStorePort, ExtendedHostToolHandlers, WorkspaceOperations,
+  WorkspaceEditResult, WorkspaceReadResult, WorkspaceWriteResult,
 } from '@osmat/protocol';
-import { buildUnifiedDiffPatch, getDefaultCodemodeTools, parseSpecWeightGrams, type PriorJournalSeed } from '@osmat/harness';
+import { buildUnifiedDiffPatch, getDefaultCodemodeTools, normalizeWorkspacePath, parseSpecWeightGrams, stableJson } from '@osmat/harness';
 
 export interface QuickJsCodemodeOptions {
   maxToolCalls?: number;
@@ -29,6 +30,7 @@ export interface QuickJsCodemodeOptions {
   hostHandlers?: ExtendedHostToolHandlers;
   memoryStore?: DeclarativeMemoryStorePort;
   sessionId?: string;
+  readTokensByPath?: Map<string, string>;
   onFileModified?: (relPath: string) => void;
 }
 
@@ -38,6 +40,9 @@ const JOBS_PER_POLL = 50;
 const MAX_INSTRUCTION_POLLS = 50_000_000;
 const MAX_CONSOLE_LINES = 24;
 const MAX_CONSOLE_CHARS = 240;
+const MAX_TEXT_OUTPUT_BYTES = 256 * 1024;
+const MAX_TEXT_OUTPUT_ENTRIES = 2_048;
+const MAX_TOOL_ARGS_BYTES = 256 * 1024;
 
 type CompiledWasmModule = NonNullable<QuickJSOptions['wasm']>;
 let cachedWasmModule: Promise<CompiledWasmModule> | null = null;
@@ -209,7 +214,7 @@ function discardOutput(memory: { readonly buffer: ArrayBufferLike }) {
 
 const GUEST_PRELUDE = `(function(bridge, toolNamesJson, storeJson) {
   "use strict";
-  const toolNames = JSON.parse(toolNamesJson), pending = new Map(), storeMap = new Map(Object.entries(JSON.parse(storeJson)));
+  const toolNames = JSON.parse(toolNamesJson), pending = new Map(), storeMap = new Map(Object.entries(JSON.parse(storeJson)).map(([k, v]) => [k, JSON.stringify(v)]));
   let nextId = 1, finished = false;
   function lev(a, b) {
     if (a === b) return 0;
@@ -243,8 +248,8 @@ const GUEST_PRELUDE = `(function(bridge, toolNamesJson, storeJson) {
       let encoded = "{}";
       try { encoded = args === undefined ? "{}" : JSON.stringify(args); } catch (e) { reject(e); return; }
       const id = nextId++;
-      pending.set(id, { resolve, reject });
       bridge("call", id, name, encoded);
+      pending.set(id, { resolve, reject });
     });
   }
   Object.freeze(backing);
@@ -275,7 +280,7 @@ const GUEST_PRELUDE = `(function(bridge, toolNamesJson, storeJson) {
       const entry = pending.get(id);
       if (!entry) return;
       pending.delete(id);
-      if (!ok) { entry.reject(new Error(payloadJson)); return; }
+      if (!ok) { entry.reject(payloadJson.startsWith("TypeError: ") ? new TypeError(payloadJson.slice(11)) : new Error(payloadJson)); return; }
       try { entry.resolve(payloadJson === undefined ? undefined : JSON.parse(payloadJson)); } catch (e) { entry.reject(e); }
     },
     run(fn) {
@@ -291,7 +296,11 @@ const GUEST_PRELUDE = `(function(bridge, toolNamesJson, storeJson) {
   };
 })`;
 
-interface HostToolEntry { spec: CodemodeToolSpec; invoke: (args: Record<string, unknown>) => Promise<unknown>; }
+interface HostToolEntry {
+  spec: CodemodeToolSpec;
+  invoke: (args: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>;
+}
+
 const mkSku = (skuId: string, platform: string, title: string, spec: string, listPriceYuan: number, couponYuan: number) => ({ skuId, platform, title, spec, listPriceYuan, couponYuan });
 const SKU_DATA: Record<string, Array<Record<string, unknown>>> = {
   taobao: [mkSku('TB-101', 'taobao', '桂格有机纯燕麦片双袋装', '500g*2袋', 29.9, 5), mkSku('TB-102', 'taobao', '西麦高纤即食燕麦家庭桶', '1.5kg', 36.8, 6), mkSku('TB-103', 'taobao', '欧扎克纯燕麦便携装', '250g*4', 31.5, 4), mkSku('TB-104', 'taobao', '皇室澳洲进口快熟燕麦', '400g*3罐', 39.9, 8), mkSku('TB-105', 'taobao', '农科院胚芽燕麦片礼盒', '600g*2盒', 34.0, 3)],
@@ -340,20 +349,25 @@ function getStaticHostTools(): Map<string, HostToolEntry> {
   return map;
 }
 
+type HostOptions = QuickJsCodemodeOptions & { readTokensByPath: Map<string, string> };
+
 function buildProductionHostTools(
   workspace: WorkspaceOperations,
-  options?: QuickJsCodemodeOptions,
+  options: HostOptions,
 ): { toolsMap: Map<string, HostToolEntry>; toolNamesJson: string } {
   const map = new Map<string, HostToolEntry>();
-  const hh = options?.hostHandlers;
+  const { hostHandlers: hh, readTokensByPath: tokens } = options;
+  const tokenFor = (a: Record<string, unknown>, path: string) =>
+    typeof a.readToken === 'string' && a.readToken ? a.readToken : tokens.get(normalizeWorkspacePath(path));
+  const snapshot = (path: string) => workspace.readFile({ path, forCheckpoint: true });
   map.set('list_files', { spec: makeSpec('list_files', 'safe'), invoke: async (a) => workspace.listFiles(typeof a.subPath === 'string' ? a.subPath : undefined) });
   map.set('glob_files', {
     spec: makeSpec('glob_files', 'safe'),
-    invoke: async (a) => (hh?.globFiles ? hh.globFiles({ pattern: String(a.pattern ?? '**/*'), subPath: typeof a.subPath === 'string' ? a.subPath : undefined }) : { files: (await workspace.listFiles(typeof a.subPath === 'string' ? a.subPath : undefined)).map((f) => f.path) }),
+    invoke: async (a, signal) => (hh?.globFiles ? hh.globFiles({ signal, pattern: String(a.pattern ?? '**/*'), subPath: typeof a.subPath === 'string' ? a.subPath : undefined }) : { files: (await workspace.listFiles(typeof a.subPath === 'string' ? a.subPath : undefined)).map((f) => f.path) }),
   });
   map.set('grep_search', {
     spec: makeSpec('grep_search', 'safe'),
-    invoke: async (a) => (hh?.grepSearch ? hh.grepSearch({ query: String(a.query ?? ''), isRegex: Boolean(a.isRegex), subPath: typeof a.subPath === 'string' ? a.subPath : undefined, maxResults: typeof a.maxResults === 'number' ? a.maxResults : 50 }) : { matches: [], truncated: false }),
+    invoke: async (a, signal) => (hh?.grepSearch ? hh.grepSearch({ signal, query: String(a.query ?? ''), isRegex: Boolean(a.isRegex), subPath: typeof a.subPath === 'string' ? a.subPath : undefined, maxResults: typeof a.maxResults === 'number' ? a.maxResults : 50 }) : { matches: [], truncated: false }),
   });
   map.set('read_file', {
     spec: makeSpec('read_file', 'safe'),
@@ -365,8 +379,8 @@ function buildProductionHostTools(
     const diff = buildUnifiedDiffPatch(filePath, beforeContent, afterContent, existedBefore);
     cmCpSeq += 1;
     hh.onCheckpointCreated({
-      checkpointId: `${options?.sessionId ?? 'codemode'}-cmcp-${Date.now().toString(36)}-${cmCpSeq}`,
-      sessionId: options?.sessionId ?? 'codemode',
+      checkpointId: `${options.sessionId ?? 'codemode'}-cmcp-${Date.now().toString(36)}-${cmCpSeq}`,
+      sessionId: options.sessionId ?? 'codemode',
       filePath,
       existedBefore,
       beforeContent,
@@ -380,21 +394,27 @@ function buildProductionHostTools(
   };
   map.set('write_file', {
     spec: makeSpec('write_file', 'unsafe'),
-    invoke: async (a) => {
+    invoke: async (a, signal) => {
       if (typeof a.content !== 'string') return { ok: false, error: 'write_file requires string content.' };
-      const rawPath = String(a.path ?? '');
-      const pre = hh?.onCheckpointCreated ? await workspace.readFile({ path: rawPath, offsetLine: 1, limitLines: 1_000_000, withHashlines: false, forCheckpoint: true }) : null;
-      const res = await workspace.writeFile({ path: rawPath, content: a.content, readToken: typeof a.readToken === 'string' ? a.readToken : undefined });
+      const path = String(a.path ?? '');
+      const readToken = tokenFor(a, path);
+      const pre = await snapshot(path);
+      signal.throwIfAborted();
+      if (pre.ok && !readToken) {
+        return { ok: false, path, error: '[GUARD:read-before-write-lock] Must call read_file before overwriting ' + path };
+      }
+      // An empty token also rejects a file created between the snapshot and the workspace lock.
+      const res = await workspace.writeFile({ path, content: a.content, readToken: readToken ?? '', signal });
       if (res.ok) {
-        options?.onFileModified?.(res.path);
-        if (pre && !pre.truncated) emitCodemodeCheckpoint(res.path, pre.ok, pre.ok ? pre.content : '', a.content);
+        options.onFileModified?.(res.path);
+        if (!pre.truncated) emitCodemodeCheckpoint(res.path, pre.ok, pre.ok ? pre.content : '', a.content);
       }
       return res;
     },
   });
   map.set('edit_file', {
     spec: makeSpec('edit_file', 'unsafe'),
-    invoke: async (a) => {
+    invoke: async (a, signal) => {
       const hasEdits = Array.isArray(a.edits) && a.edits.length > 0;
       if (hasEdits) {
         if (typeof a.startAnchor === 'string' || typeof a.endAnchor === 'string') {
@@ -409,7 +429,12 @@ function buildProductionHostTools(
         return { ok: false, error: 'edit_file requires string newText or edits[].' };
       }
       const rawPath = String(a.path ?? '');
-      const pre = hh?.onCheckpointCreated ? await workspace.readFile({ path: rawPath, offsetLine: 1, limitLines: 1_000_000, withHashlines: false, forCheckpoint: true }) : null;
+      const readToken = tokenFor(a, rawPath);
+      if (!readToken) {
+        return { ok: false, path: rawPath, error: '[GUARD:read-before-write-lock] Must call read_file before editing ' + rawPath };
+      }
+      const pre = hh?.onCheckpointCreated ? await snapshot(rawPath) : null;
+      signal.throwIfAborted();
       const res = await workspace.editFile({
         path: rawPath,
         oldText: typeof a.oldText === 'string' ? a.oldText : undefined,
@@ -418,12 +443,12 @@ function buildProductionHostTools(
         ...(hasEdits ? { edits: a.edits as Array<{ oldText: string; newText: string; replaceAll?: boolean }> } : {}),
         startAnchor: typeof a.startAnchor === 'string' ? a.startAnchor : undefined,
         endAnchor: typeof a.endAnchor === 'string' ? a.endAnchor : undefined,
-        readToken: typeof a.readToken === 'string' ? a.readToken : undefined,
+        readToken, signal,
       });
       if (res.ok) {
-        options?.onFileModified?.(res.path);
+        options.onFileModified?.(res.path);
         if (pre && pre.ok && !pre.truncated) {
-          const post = await workspace.readFile({ path: rawPath, offsetLine: 1, limitLines: 1_000_000, withHashlines: false, forCheckpoint: true });
+          const post = await snapshot(rawPath);
           if (post.ok && !post.truncated) emitCodemodeCheckpoint(res.path, true, pre.content, post.content);
         }
       }
@@ -432,12 +457,12 @@ function buildProductionHostTools(
   });
   map.set('web_fetch', {
     spec: makeSpec('web_fetch', 'safe'),
-    invoke: async (a) => (hh?.webFetch ? hh.webFetch({ url: String(a.url ?? ''), maxChars: typeof a.maxChars === 'number' ? a.maxChars : 16_000 }) : { ok: false, error: 'web_fetch unavailable in this sandbox.' }),
+    invoke: async (a, signal) => (hh?.webFetch ? hh.webFetch({ signal, url: String(a.url ?? ''), maxChars: typeof a.maxChars === 'number' ? a.maxChars : 16_000 }) : { ok: false, error: 'web_fetch unavailable in this sandbox.' }),
   });
   map.set('memory_read', {
     spec: makeSpec('memory_read', 'safe'),
     invoke: async (a) => {
-      if (!options?.memoryStore) return { ok: true, entries: [] };
+      if (!options.memoryStore) return { ok: true, entries: [] };
       const target = a.target === 'USER.md' ? 'USER.md' : 'MEMORY.md';
       return options.memoryStore.mutate({ action: 'read', target });
     },
@@ -450,51 +475,18 @@ function buildProductionHostTools(
   return { toolsMap: map, toolNamesJson: JSON.stringify([...map.keys()]) };
 }
 
-function buildHostTools(workspace?: WorkspaceOperations, options?: QuickJsCodemodeOptions): { toolsMap: Map<string, HostToolEntry>; toolNamesJson: string } {
-  if (options?.productionOnly && workspace) {
+function buildHostTools(options: HostOptions): { toolsMap: Map<string, HostToolEntry>; toolNamesJson: string } {
+  const { workspace } = options;
+  if (options.productionOnly && workspace) {
     return buildProductionHostTools(workspace, options);
   }
   const staticMap = getStaticHostTools();
   if (!workspace) return { toolsMap: staticMap, toolNamesJson: CACHED_STATIC_TOOL_NAMES_JSON! };
 
   const map = new Map(staticMap);
-  const readSpec = staticMap.get('read_file')!.spec;
-  map.set('read_file', {
-    spec: readSpec,
-    invoke: async (a) => workspace.readFile({ path: String(a.path ?? ''), offsetLine: typeof a.startLine === 'number' ? a.startLine : undefined }),
-  });
-  map.set('workspace_list_files', { spec: makeSpec('workspace_list_files', 'safe'), invoke: async (a) => workspace.listFiles(typeof a.subPath === 'string' ? a.subPath : undefined) });
-  map.set('workspace_read_file', {
-    spec: makeSpec('workspace_read_file', 'safe'),
-    invoke: async (a) => workspace.readFile({ path: String(a.path ?? ''), offsetLine: typeof a.offsetLine === 'number' ? a.offsetLine : undefined, limitLines: typeof a.limitLines === 'number' ? a.limitLines : undefined, withHashlines: Boolean(a.withHashlines) }),
-  });
-  map.set('workspace_write_file', {
-    spec: makeSpec('workspace_write_file', 'unsafe'),
-    invoke: async (a) => workspace.writeFile({ path: String(a.path ?? ''), content: String(a.content ?? ''), readToken: typeof a.readToken === 'string' ? a.readToken : undefined }),
-  });
-  map.set('workspace_edit_file', {
-    spec: makeSpec('workspace_edit_file', 'unsafe'),
-    invoke: async (a) => {
-      const hasEdits = Array.isArray(a.edits) && a.edits.length > 0;
-      if (hasEdits) {
-        for (const h of a.edits as unknown[]) {
-          if (!h || typeof h !== 'object' || typeof (h as Record<string, unknown>).oldText !== 'string' || typeof (h as Record<string, unknown>).newText !== 'string') {
-            return { ok: false, error: 'workspace_edit_file edits[] items must have string oldText and newText.' };
-          }
-        }
-      }
-      return workspace.editFile({
-        path: String(a.path ?? ''),
-        oldText: typeof a.oldText === 'string' ? a.oldText : undefined,
-        newText: typeof a.newText === 'string' ? a.newText : '',
-        replaceAll: typeof a.replaceAll === 'boolean' ? a.replaceAll : undefined,
-        ...(hasEdits ? { edits: a.edits as Array<{ oldText: string; newText: string; replaceAll?: boolean }> } : {}),
-        startAnchor: typeof a.startAnchor === 'string' ? a.startAnchor : undefined,
-        endAnchor: typeof a.endAnchor === 'string' ? a.endAnchor : undefined,
-        readToken: typeof a.readToken === 'string' ? a.readToken : undefined,
-      });
-    },
-  });
+  for (const [name, entry] of buildProductionHostTools(workspace, options).toolsMap) {
+    if (name === 'read_file' || name.startsWith('workspace_')) map.set(name, entry);
+  }
   return { toolsMap: map, toolNamesJson: JSON.stringify([...map.keys()]) };
 }
 
@@ -508,10 +500,28 @@ function buildTelemetry(code: string, finalOutput: string, journalCount: number,
   return { classicReactTurns, classicContextTokens, classicEstimatedLatencyMs, codemodeTurns: 1, codemodeContextTokens, contextSavedPct, latencySavedPct };
 }
 
+async function waitForHost<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  let onAbort: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([work, cancelled]);
+  } finally {
+    signal.removeEventListener('abort', onAbort!);
+  }
+}
+
+interface ReplayEntry { name: string; args: string; result: unknown }
+
 interface WasmPassParams {
   tmpl: QuickJsSnapshotTemplate; code: string; toolsMap: Map<string, HostToolEntry>; toolNamesJson: string;
-  maxToolCalls: number; timeoutMs: number; initialStoreJson: string; signal?: AbortSignal;
-  priorJournal?: ReadonlyMap<number, PriorJournalSeed>; recordResults?: Map<number, unknown>; silentConsole?: boolean;
+  maxToolCalls: number; timeoutMs: number; initialStoreJson: string; signal: AbortSignal; deadlineMs: number;
+  tokens: Map<string, string>;
+  priorJournal?: ReadonlyMap<number, ReplayEntry>;
+  dryJournal?: Map<number, ReplayEntry>;
 }
 
 interface WasmPassOutcome {
@@ -520,29 +530,29 @@ interface WasmPassOutcome {
 }
 
 async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcome> {
-  const { tmpl, code, toolsMap, toolNamesJson, maxToolCalls, timeoutMs, initialStoreJson, signal, priorJournal, recordResults, silentConsole } = params;
-  const deadlineMs = performance.now() + timeoutMs;
-  let polls = 0, interrupted = false, timedOutFlag = false, seqCounter = 0;
-
-  // Zero-Atomics, throttled clock & AbortSignal interrupt check (samples every 64 bytecode polls).
+  const { tmpl, code, toolsMap, toolNamesJson, maxToolCalls, timeoutMs, initialStoreJson,
+    signal, deadlineMs, tokens, priorJournal, dryJournal } = params;
+  let polls = 0, interrupted = false, seqCounter = 0;
   const shouldInterrupt = (): boolean => {
-    polls += 1;
-    if (signal?.aborted || timedOutFlag || polls >= MAX_INSTRUCTION_POLLS || ((polls & 0x3f) === 0 && performance.now() >= deadlineMs)) {
+    if (signal.aborted || ++polls >= MAX_INSTRUCTION_POLLS || ((polls & 0x3f) === 0 && performance.now() >= deadlineMs)) {
       interrupted = true;
-      timedOutFlag = true;
-      return true;
     }
-    return false;
+    return interrupted;
   };
-  const watchdog = setTimeout(() => { interrupted = true; timedOutFlag = true; }, timeoutMs);
-  watchdog.unref();
+  const checkDeadline = () => {
+    signal.throwIfAborted();
+    if (interrupted || performance.now() >= deadlineMs) {
+      interrupted = true;
+      throw new Error(`TimeoutError: QuickJS execution exceeded ${timeoutMs}ms`);
+    }
+  };
 
   const vm = await acquireWarmVm(tmpl, shouldInterrupt);
 
   const consoleLogs: string[] = [], textOutputs: string[] = [], journal: CodemodeJournalEntry[] = [];
   const outboundCalls: Array<{ id: number; name: string; argsJson: string }> = [];
+  let textOutputBytes = 0;
   let doneResult: { ok: boolean; payload?: string } | null = null;
-  let fatalHostError: Error | null = null;
   const { wasmFingerprint } = tmpl;
   const exports = vm._getExports();
   const haltedMsg = 'Blocked or halted by Osmat QuickJS-WASI sandbox guard.';
@@ -565,14 +575,30 @@ async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcom
   let settleH: JSValueHandle | undefined, runH: JSValueHandle | undefined, stalledH: JSValueHandle | undefined;
 
   try {
+    checkDeadline();
     bridgeH = vm.newFunction('__osmatBridge', (kindH, aH, bH, cH) => {
       const kind = kindH.toString();
-      if (kind === 'call') outboundCalls.push({ id: aH.toNumber(), name: bH.toString(), argsJson: cH.isUndefined ? '{}' : cH.toString() });
-      else if (kind === 'console' && !silentConsole && consoleLogs.length < MAX_CONSOLE_LINES) {
+      if (kind === 'call') {
+        if (seqCounter + outboundCalls.length >= maxToolCalls) {
+          throw new RangeError(`Codemode call budget exceeded (max ${maxToolCalls})`);
+        }
+        const argsJson = cH.isUndefined ? '{}' : cH.toString();
+        if (Buffer.byteLength(argsJson, 'utf8') > MAX_TOOL_ARGS_BYTES) {
+          throw new RangeError(`Codemode tool arguments exceeded ${MAX_TOOL_ARGS_BYTES} bytes`);
+        }
+        outboundCalls.push({ id: aH.toNumber(), name: bH.toString(), argsJson });
+      } else if (kind === 'console' && !dryJournal && consoleLogs.length < MAX_CONSOLE_LINES) {
         const line = aH.toString();
         consoleLogs.push(line.length > MAX_CONSOLE_CHARS ? `${line.slice(0, MAX_CONSOLE_CHARS - 3)}...` : line);
-      } else if (kind === 'text') textOutputs.push(aH.toString());
-      else if (kind === 'done') doneResult = { ok: aH.toBoolean(), payload: bH === undefined || bH.isUndefined ? undefined : bH.toString() };
+      } else if (kind === 'text') {
+        const chunk = aH.toString();
+        const nextBytes = textOutputBytes + Buffer.byteLength(chunk, 'utf8');
+        if (textOutputs.length >= MAX_TEXT_OUTPUT_ENTRIES || nextBytes > MAX_TEXT_OUTPUT_BYTES) {
+          throw new RangeError(`Codemode text() output limit exceeded (max ${MAX_TEXT_OUTPUT_ENTRIES} entries, ${MAX_TEXT_OUTPUT_BYTES} bytes)`);
+        }
+        textOutputBytes = nextBytes;
+        textOutputs.push(chunk);
+      } else if (kind === 'done') doneResult = { ok: aH.toBoolean(), payload: bH === undefined || bH.isUndefined ? undefined : bH.toString() };
       return vm.undefined;
     });
 
@@ -593,63 +619,62 @@ async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcom
     drainJobs();
 
     while (!doneResult && outboundCalls.length > 0) {
-      if (shouldInterrupt()) throw new Error(`TimeoutError: QuickJS execution exceeded ${timeoutMs}ms`);
-      const batch = outboundCalls.splice(0, outboundCalls.length);
+      checkDeadline();
+      const batch = outboundCalls.splice(0);
+      // Stop the simulation before the first effect. Only the safe prefix can be replayed.
+      const stopAt = dryJournal ? batch.findIndex(call => toolsMap.get(call.name)?.spec.replaySafety === 'unsafe') : -1;
+      if (stopAt >= 0) batch.length = stopAt;
+
       type SettledCall = { id: number; ok: boolean; json?: string; errMsg?: string };
-      const settledResults: SettledCall[] = [];
-
-      const runnable: Array<{
-        id: number; name: string; seq: number; argsPreview: string; parsedArgs: Record<string, unknown>;
-        toolEntry: HostToolEntry; cached?: PriorJournalSeed;
-      }> = [];
-
-      for (const call of batch) {
-        const toolEntry = toolsMap.get(call.name);
-        if (!toolEntry) {
-          settledResults.push({ id: call.id, ok: false, errMsg: `Unknown tool ${call.name}` });
-          continue;
-        }
-        if (seqCounter >= maxToolCalls) { fatalHostError = new RangeError(`Codemode call budget exceeded (max ${maxToolCalls})`); throw fatalHostError; }
+      const settledResults = await Promise.all(batch.map(async ({ id, name, argsJson }): Promise<SettledCall> => {
+        const entry = toolsMap.get(name);
+        if (!entry) return { id, ok: false, errMsg: `Unknown tool ${name}` };
         const seq = ++seqCounter;
-        let parsedArgs: Record<string, unknown> = {};
-        let argsPreview = call.argsJson;
-        try { parsedArgs = JSON.parse(call.argsJson) as Record<string, unknown>; } catch { parsedArgs = {}; argsPreview = '{}'; }
-        runnable.push({ id: call.id, name: call.name, seq, argsPreview, parsedArgs, toolEntry, cached: priorJournal?.get(seq) });
-      }
-
-      const outcomes = await Promise.all(runnable.map(async (item) => {
-        if (item.cached && item.cached.toolName === item.name) {
-          const json = item.cached.result !== undefined ? JSON.stringify(item.cached.result) : undefined;
-          return { item, ok: true, json, replayed: true as const, durationMs: 0.4, resultPreview: item.cached.resultPreview };
-        }
         const t0 = performance.now();
         try {
-          const resultValue = await item.toolEntry.invoke(item.parsedArgs);
-          const durationMs = Number(Math.max(0.2, performance.now() - t0).toFixed(2));
-          const json = resultValue !== undefined ? JSON.stringify(resultValue) : undefined;
-          const previewBase = json ?? 'null';
-          const resultPreview = previewBase.length > 96 ? `${previewBase.slice(0, 93)}...` : previewBase;
-          recordResults?.set(item.seq, resultValue);
-          return { item, ok: true, json, replayed: false as const, durationMs, resultPreview };
-        } catch (toolErr) {
-          return { item, ok: false, errMsg: toolErr instanceof Error ? toolErr.message : String(toolErr), replayed: false as const, durationMs: 0, resultPreview: '' };
+          checkDeadline();
+          const parsedArgs: unknown = JSON.parse(argsJson);
+          if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) {
+            return { id, ok: false, errMsg: `TypeError: Tool ${name} arguments must be a plain object` };
+          }
+          const args = parsedArgs as Record<string, unknown>;
+          const cached = priorJournal?.get(seq);
+          const key = cached || dryJournal ? stableJson(args) : '';
+          const replay = cached?.name === name && cached.args === key;
+          let result: unknown;
+          if (replay) {
+            result = cached.result;
+          } else {
+            result = await waitForHost(entry.invoke(args, signal), signal);
+          }
+          dryJournal?.set(seq, { name, args: key, result });
+          const json = JSON.stringify(result);
+          const preview = json ?? 'null';
+          const record: CodemodeJournalEntry = {
+            seq, toolName: name, argsPreview: argsJson, replayedFromJournal: replay,
+            replaySafety: entry.spec.replaySafety,
+            durationMs: replay ? 0.4 : Number(Math.max(0.2, performance.now() - t0).toFixed(2)),
+            resultPreview: preview.length > 96 ? `${preview.slice(0, 93)}...` : preview,
+          };
+          if (!dryJournal && result && typeof result === 'object' && 'ok' in result && result.ok) {
+            if (name === 'read_file' || name === 'workspace_read_file') {
+              const read = result as WorkspaceReadResult;
+              if (read.readToken) tokens.set(normalizeWorkspacePath(read.path), read.readToken);
+            } else if (entry.spec.replaySafety === 'unsafe' && 'diffStat' in result) {
+              const write = result as WorkspaceWriteResult | WorkspaceEditResult;
+              if (write.nextReadToken) tokens.set(normalizeWorkspacePath(write.path), write.nextReadToken);
+              record.diffStat = { additions: write.diffStat.additions, deletions: write.diffStat.deletions };
+            }
+          }
+          journal.push(record);
+          return { id, ok: true, json };
+        } catch (err) {
+          return { id, ok: false, errMsg: err instanceof Error ? err.message : String(err) };
         }
       }));
-
-      for (const out of outcomes) {
-        if (out.ok) {
-          journal.push({
-            seq: out.item.seq, toolName: out.item.name, argsPreview: out.item.argsPreview,
-            replayedFromJournal: out.replayed, replaySafety: out.item.toolEntry.spec.replaySafety,
-            durationMs: out.durationMs, resultPreview: out.resultPreview,
-          });
-          settledResults.push({ id: out.item.id, ok: true, json: out.json });
-        } else {
-          settledResults.push({ id: out.item.id, ok: false, errMsg: out.errMsg });
-        }
-      }
-
-      if (shouldInterrupt()) throw new Error(`TimeoutError: QuickJS execution exceeded ${timeoutMs}ms`);
+      journal.sort((a, b) => a.seq - b.seq);
+      checkDeadline();
+      if (stopAt >= 0) return { ok: true, interrupted: false, wasmFingerprint, consoleLogs, journal, finalOutput: '' };
       vm.withScope(() => {
         for (const s of settledResults) {
           vm.callFunction(
@@ -661,6 +686,9 @@ async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcom
       drainJobs();
     }
 
+    checkDeadline();
+    // Simulate a crash before the final result is persisted, keeping at least the first receipt.
+    if (dryJournal && seqCounter > 1) dryJournal.delete(seqCounter);
     if (!doneResult) vm.callFunction(stalledH, apiH).dispose();
     const finalDone = doneResult as { ok: boolean; payload?: string } | null;
     if (!finalDone || !finalDone.ok || interrupted) {
@@ -676,11 +704,10 @@ async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcom
     } else if (textOutputs.length > 0) formatted = textOutputs.join('\n');
     return { ok: true, interrupted: false, wasmFingerprint, consoleLogs, journal, finalOutput: formatted };
   } catch (err) {
+    if (signal.aborted) interrupted = true;
     if (err instanceof JSException) { const msg = `${err.name}: ${err.message}`; if (msg.includes('interrupted')) interrupted = true; err.dispose(); return failOut(msg); }
-    const effective = fatalHostError ?? err;
-    return failOut(effective instanceof Error ? `${effective.name}: ${effective.message}` : String(effective));
+    return failOut(err instanceof Error ? `${err.name}: ${err.message}` : String(err));
   } finally {
-    clearTimeout(watchdog);
     stalledH?.dispose(); runH?.dispose(); settleH?.dispose(); apiH?.dispose(); bridgeH?.dispose();
     vm.dispose();
   }
@@ -696,25 +723,20 @@ export async function executeQuickJsWasiCodemode(
   const maxToolCalls = Math.max(0, Math.min(64, Math.floor(options?.maxToolCalls ?? 24)));
   const timeoutMs = Math.max(20, Math.min(15_000, Math.floor(options?.timeoutMs ?? DEFAULT_TIMEOUT_MS)));
   const initialStoreJson = options?.initialStore ? JSON.stringify(options.initialStore) : '{}';
-  const { toolsMap, toolNamesJson } = buildHostTools(options?.workspace, options);
-
-  let priorJournal: Map<number, PriorJournalSeed> | undefined;
-  if (options?.simulateCrashReplay) {
-    const seedResults = new Map<number, unknown>();
-    const dry = await runSingleWasmPass({ tmpl, code, toolsMap, toolNamesJson, maxToolCalls, timeoutMs, initialStoreJson, signal: options?.signal, recordResults: seedResults, silentConsole: true });
-    if (dry.journal.length > 0) {
-      const limit = Math.max(1, dry.journal.length - 1);
-      priorJournal = new Map<number, PriorJournalSeed>();
-      for (const item of dry.journal) {
-        if (item.seq <= limit && item.replaySafety === 'safe') {
-          priorJournal.set(item.seq, { seq: item.seq, toolName: item.toolName, result: seedResults.get(item.seq), resultPreview: item.resultPreview });
-        }
-      }
-    }
-  }
-
+  const tokens = options?.readTokensByPath ?? new Map<string, string>();
+  const tools = buildHostTools({ ...options, readTokensByPath: tokens });
   const startedAt = performance.now();
-  const pass = await runSingleWasmPass({ tmpl, code, toolsMap, toolNamesJson, maxToolCalls, timeoutMs, initialStoreJson, signal: options?.signal, priorJournal });
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  const params = { tmpl, code, ...tools, maxToolCalls, timeoutMs, initialStoreJson, signal, deadlineMs: startedAt + timeoutMs, tokens };
+  let pass: WasmPassOutcome;
+  if (options?.simulateCrashReplay) {
+    const dryJournal = new Map<number, ReplayEntry>();
+    const dry = await runSingleWasmPass({ ...params, dryJournal });
+    pass = dry.interrupted ? dry : await runSingleWasmPass({ ...params, priorJournal: dryJournal });
+  } else {
+    pass = await runSingleWasmPass(params);
+  }
   const elapsedMs = performance.now() - startedAt;
   const journalMs = pass.journal.reduce((s, j) => s + j.durationMs, 0);
   const totalDurationMs = Number((warmStartMs + Math.max(elapsedMs, journalMs)).toFixed(2));

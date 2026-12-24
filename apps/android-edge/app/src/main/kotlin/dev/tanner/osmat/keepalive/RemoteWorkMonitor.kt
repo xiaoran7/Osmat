@@ -2,9 +2,13 @@ package dev.tanner.osmat.keepalive
 
 import dev.tanner.osmat.agenthub.AgentHubGatewayClient
 import dev.tanner.osmat.agenthub.MobileNodeRelayWorker
+import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -52,27 +56,97 @@ internal data class RemoteWork(
     val stopped get() = state in setOf("interrupted", "stopped", "cancelled", "canceled", "exited", "terminated")
 
     fun matchesTurn(otherTurn: String) = turnId.isBlank() || otherTurn.isBlank() || turnId == otherTurn
+
+    fun matchesSessionKey(sessionKey: String): Boolean {
+        val cleanKey = sessionKey.trim()
+        if (cleanKey.isEmpty() || hubSessionId.isBlank()) return false
+        if (key == cleanKey) return true
+        if (!cleanKey.startsWith("ah::")) return false
+        val targetHubSessionId = cleanKey.removePrefix("ah::").trim()
+        return targetHubSessionId.isNotEmpty() && hubSessionId == targetHubSessionId
+    }
 }
 
 internal class RemoteWorkMonitor(
     private val onChange: (RemoteWork?) -> Unit,
     private val onFinish: (RemoteWork) -> Unit,
     private val dismissed: Set<String> = emptySet(),
+    private val isScreenInteractive: () -> Boolean = { true },
+    private val isFcmActive: () -> Boolean = { false },
+    private val isPersistentKeepAlive: () -> Boolean = { OsmatNotificationHelper.DEFAULT_PERSISTENT_KEEPALIVE },
+    private val isOverlayVisible: () -> Boolean = { false },
+    private val onApproval: (RemoteWork, WorkApproval) -> Boolean = { _, _ -> true },
+    scope: CoroutineScope? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val pollGateway: (AgentHubGatewayClient, Map<String, RemoteWork>) -> Pair<Int, List<RemoteWork>> = ::defaultPollGateway,
 ) {
+    private val monitorScope: CoroutineScope by lazy { scope ?: defaultScope() }
     private val watching = linkedMapOf<String, RemoteWork>()
+    private val notifiedApprovalIds = linkedSetOf<String>()
     private var checkJob: Job? = null
     private var client: AgentHubGatewayClient? = null
     private var background = false
     private var networkAvailable = true
     private var slowCheck = false
+    private var pollIntervalMs = STATUS_CHECK_MS
+    private var lastScreenInteractive = true
 
     fun isWatching(id: String) = watching.values.any { it.overlayId == id }
+
+    internal fun currentPollIntervalMs(): Long = pollIntervalMs
+
+    internal fun resetBackoff() {
+        pollIntervalMs = STATUS_CHECK_MS
+    }
+
+    internal fun advancePollInterval(): Long {
+        val interactive = isScreenInteractive()
+        if (interactive != lastScreenInteractive) {
+            pollIntervalMs = STATUS_CHECK_MS
+            lastScreenInteractive = interactive
+        }
+        val next = nextPollIntervalMs(
+            currentIntervalMs = pollIntervalMs,
+            hasActiveWork = watching.values.any { it.active },
+            screenInteractive = interactive,
+            fcmActive = isFcmActive(),
+            persistentKeepAlive = isPersistentKeepAlive(),
+            overlayVisible = isOverlayVisible(),
+        )
+        pollIntervalMs = next
+        return next
+    }
+
+    fun onScreenInteractiveChanged(interactive: Boolean) {
+        val changed = interactive != lastScreenInteractive
+        lastScreenInteractive = interactive
+        if (!changed) return
+        resetBackoff()
+        if (interactive && checkJob?.isActive == true) {
+            checkJob?.cancel()
+            checkJob = null
+            sync()
+        }
+    }
 
     fun bind(gateway: AgentHubGatewayClient?) {
         client = gateway
         networkAvailable = true
-        if (gateway == null) watching.clear()
+        if (gateway == null) {
+            watching.clear()
+            notifiedApprovalIds.clear()
+        }
         sync()
+    }
+
+    fun resetForAccountSwitch() {
+        watching.clear()
+        notifiedApprovalIds.clear()
+        checkJob?.cancel()
+        checkJob = null
+        slowCheck = false
+        resetBackoff()
+        publish()
     }
 
     fun setNetworkAvailable(available: Boolean) {
@@ -83,6 +157,10 @@ internal class RemoteWorkMonitor(
 
     fun setBackground(value: Boolean) {
         background = value
+        if (!value) {
+            resetBackoff()
+            lastScreenInteractive = isScreenInteractive()
+        }
         sync()
     }
 
@@ -97,21 +175,24 @@ internal class RemoteWorkMonitor(
             if (work.start && work.active && work.startedAtMs > 0 && !sameTurn) {
                 watching.remove(work.key)
                 watching[work.key] = work
+                notifyApprovalIfNeeded(work)
             } else {
                 if (previous == null || !sameTurn) return
                 if (work.completed || work.failed || work.stopped) {
                     watching.remove(work.key)
                     if (previous.notifyOnFinish && !work.stopped) onFinish(previous.copy(state = work.state))
                 } else {
-                    watching[work.key] = work.copy(
+                    val next = work.copy(
                         turnId = work.turnId.ifBlank { previous.turnId },
                         startedAtMs = previous.startedAtMs,
                         pausedMs = maxOf(previous.pausedMs, work.pausedMs),
                         title = work.title.takeUnless { it.isBlank() || it == work.hubSessionId } ?: previous.title,
                         deviceName = work.deviceName.ifBlank { previous.deviceName },
                         agent = work.agent.ifBlank { previous.agent },
-                        state = if (!fromSnapshot && background && work.running) previous.state else work.state,
+                        state = if (!fromSnapshot && background && work.running && !previous.active) previous.state else work.state,
                     )
+                    watching[work.key] = next
+                    notifyApprovalIfNeeded(next)
                 }
             }
         }
@@ -119,10 +200,41 @@ internal class RemoteWorkMonitor(
     }
 
     fun finishFromPush(key: String, turnId: String, sentAtMs: Long) {
-        val work = watching[key] ?: return
-        if (!work.matchesTurn(turnId) || (sentAtMs > 0 && sentAtMs < work.startedAtMs)) return
-        watching.remove(key)
-        sync()
+        val cleanKey = key.trim()
+        if (cleanKey.isEmpty()) return
+        var changed = false
+        for ((watchedKey, work) in watching.entries.toList()) {
+            if (!work.matchesSessionKey(cleanKey)) continue
+            if (!work.matchesTurn(turnId)) continue
+            val skewToleranceMs = if (turnId.isNotBlank() && work.turnId == turnId) {
+                AgentHubFcmPayloadHandler.COMPLETION_CLOCK_SKEW_MS
+            } else {
+                0L
+            }
+            val minValidSentAtMs = (work.startedAtMs - skewToleranceMs).coerceAtLeast(0L)
+            if (sentAtMs > 0 && sentAtMs < minValidSentAtMs) continue
+            watching.remove(watchedKey)
+            changed = true
+        }
+        if (changed) sync()
+    }
+
+    fun cancelApprovalFromPush(approvalId: String, sessionKey: String? = null) {
+        val cleanId = approvalId.trim()
+        if (cleanId.isEmpty()) return
+        val cleanSession = sessionKey?.trim().orEmpty()
+        var changed = false
+        for ((key, work) in watching.entries.toList()) {
+            if (cleanSession.isNotEmpty() && !work.matchesSessionKey(cleanSession)) continue
+            if (work.approval?.id == cleanId) {
+                watching[key] = work.copy(
+                    approval = null,
+                    state = if (work.state == "waiting") "running" else work.state,
+                )
+                changed = true
+            }
+        }
+        if (changed) sync()
     }
 
     fun visibleWork() = watching.values.filterNot { it.overlayId in dismissed }.map { work ->
@@ -139,19 +251,48 @@ internal class RemoteWorkMonitor(
             ?: visible.lastOrNull { it.active && it.notifyOnFinish } ?: visible.lastOrNull { it.active } ?: visible.lastOrNull())
     }
 
+    internal fun applyPollUpdates(requested: Map<String, RemoteWork>, updates: List<RemoteWork>) {
+        val updatedKeys = hashSetOf<String>()
+        for (work in updates) {
+            val latest = watching[work.key] ?: continue
+            if (latest.overlayId != work.overlayId || !latest.matchesTurn(work.turnId)) continue
+            if (shouldSkipInFlightPollUpdate(requested[work.key], latest, work)) continue
+            val next = if (latest === requested[work.key]) work else latest.copy(state = work.state, approval = work.approval)
+            updatedKeys.add(work.key)
+            update(next, fromSnapshot = true)
+        }
+        for (work in watching.values.toList()) {
+            if (work.key !in updatedKeys) {
+                notifyApprovalIfNeeded(work)
+            }
+        }
+    }
+
+    private fun notifyApprovalIfNeeded(work: RemoteWork) {
+        if (!work.waiting) return
+        val approval = work.approval ?: return
+        val approvalId = approval.id.trim()
+        if (approvalId.isEmpty() || approvalId in notifiedApprovalIds) return
+        if (onApproval(work, approval)) {
+            notifiedApprovalIds.add(approvalId)
+        }
+    }
+
     private fun sync() {
         val gateway = client
         if (!background || !networkAvailable || watching.isEmpty() || gateway == null) {
             checkJob?.cancel()
             checkJob = null
             slowCheck = false
+            resetBackoff()
             publish()
             return
         }
         publish()
         if (checkJob?.isActive == true) return
-        checkJob = CoroutineScope(Dispatchers.Main).launch {
-            var interval = STATUS_CHECK_MS
+        checkJob = monitorScope.launch {
+            resetBackoff()
+            lastScreenInteractive = isScreenInteractive()
             while (isActive && watching.isNotEmpty()) {
                 val requested = watching.toMap()
                 val watchdog = launch {
@@ -159,14 +300,13 @@ internal class RemoteWorkMonitor(
                     slowCheck = true
                     publish()
                 }
-                val (status, updates) = withContext(Dispatchers.IO) {
-                    val response = gateway.proxyJson("GET", "/v3/remote/sessions", null, STATUS_CHECK_MS.toInt())
-                    response.status to reconcile(requested, if (response.ok) response.bodyJson else null) { runner ->
-                        val path = "/v3/remote/runners/${MobileNodeRelayWorker.encodeSegment(runner)}/hello"
-                        gateway.proxyJson("GET", path, null, STATUS_CHECK_MS.toInt()).takeIf { it.ok }?.bodyJson
+                val (status, updates) = try {
+                    withContext(ioDispatcher) {
+                        pollGateway(gateway, requested)
                     }
+                } finally {
+                    watchdog.cancel()
                 }
-                watchdog.cancel()
                 val slow = slowCheck
                 slowCheck = false
                 if (status == 401 || status == 403) {
@@ -174,24 +314,79 @@ internal class RemoteWorkMonitor(
                     publish()
                     break
                 }
-                for (work in updates) {
-                    val latest = watching[work.key] ?: continue
-                    if (latest.overlayId != work.overlayId || !latest.matchesTurn(work.turnId)) continue
-                    if (latest.approval != requested[work.key]?.approval && work.active) continue
-                    val next = if (latest === requested[work.key]) work else latest.copy(state = work.state, approval = work.approval)
-                    update(next, fromSnapshot = true)
-                }
+                applyPollUpdates(requested, updates)
                 if (watching.isEmpty()) break
                 if (slow) publish()
-                interval = if (watching.values.any { it.active }) STATUS_CHECK_MS else (interval * 2).coerceAtMost(MAX_RETRY_MS)
-                delay(interval)
+                delay(advancePollInterval())
             }
         }
     }
 
     companion object {
-        private const val STATUS_CHECK_MS = 5_000L
-        private const val MAX_RETRY_MS = 60_000L
+        internal const val STATUS_CHECK_MS = 5_000L
+        internal const val BACKOFF_INITIAL_MS = 15_000L
+        internal const val OVERLAY_VISIBLE_MAX_MS = 15_000L
+        internal const val MAX_RETRY_MS = 60_000L
+        internal const val SCREEN_OFF_MAX_MS = 120_000L
+
+        internal fun defaultScope(
+            dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+            onUnhandledError: (Throwable) -> Unit = { error ->
+                runCatching { android.util.Log.w("RemoteWorkMonitor", "Polling coroutine failed", error) }
+            },
+        ): CoroutineScope = CoroutineScope(
+            SupervisorJob() + dispatcher + CoroutineExceptionHandler { _, throwable ->
+                onUnhandledError(throwable)
+            },
+        )
+
+        private fun defaultPollGateway(
+            gateway: AgentHubGatewayClient,
+            requested: Map<String, RemoteWork>,
+        ): Pair<Int, List<RemoteWork>> {
+            val response = gateway.proxyJson("GET", "/v3/remote/sessions", null, STATUS_CHECK_MS.toInt())
+            val updates = reconcile(requested, if (response.ok) response.bodyJson else null) { runner ->
+                val path = "/v3/remote/runners/${MobileNodeRelayWorker.encodeSegment(runner)}/hello"
+                gateway.proxyJson("GET", path, null, STATUS_CHECK_MS.toInt()).takeIf { it.ok }?.bodyJson
+            }
+            return response.status to updates
+        }
+
+        internal fun nextPollIntervalMs(
+            currentIntervalMs: Long,
+            hasActiveWork: Boolean,
+            screenInteractive: Boolean,
+            fcmActive: Boolean,
+            persistentKeepAlive: Boolean,
+            overlayVisible: Boolean = false,
+        ): Long {
+            val maxCap = if (!screenInteractive) SCREEN_OFF_MAX_MS else MAX_RETRY_MS
+            if (!hasActiveWork) {
+                val base = currentIntervalMs.coerceAtLeast(STATUS_CHECK_MS)
+                return (base * 2).coerceAtMost(maxCap)
+            }
+            val shouldBackoff = !screenInteractive || (fcmActive && !persistentKeepAlive)
+            if (!shouldBackoff) return STATUS_CHECK_MS
+            val activeCap = if (screenInteractive && overlayVisible) OVERLAY_VISIBLE_MAX_MS else maxCap
+            return if (currentIntervalMs < BACKOFF_INITIAL_MS) {
+                BACKOFF_INITIAL_MS.coerceAtMost(activeCap)
+            } else {
+                (currentIntervalMs * 2).coerceAtMost(activeCap)
+            }
+        }
+
+        internal fun shouldSkipInFlightPollUpdate(
+            requested: RemoteWork?,
+            latest: RemoteWork,
+            polled: RemoteWork,
+        ): Boolean {
+            if (!polled.active) return false
+            val reqApproval = requested?.approval
+            if (latest.approval == reqApproval) return false
+            if (polled.approval == reqApproval) return true
+            if (latest.approval != null && polled.approval == null) return true
+            return false
+        }
 
         private fun JsonObject.text(name: String) = (get(name) as? JsonPrimitive)?.contentOrNull.orEmpty().trim()
         private fun JsonObject.flag(name: String) = (get(name) as? JsonPrimitive)?.booleanOrNull
@@ -235,6 +430,7 @@ internal class RemoteWorkMonitor(
             val runners = (snapshot?.get("runners") as? JsonArray).orEmpty()
                 .filterIsInstance<JsonObject>().associateBy { it.text("runner_id").ifBlank { it.text("id") } }
             val previews = mutableMapOf<String, JsonObject>()
+            val fetchedHellos = mutableMapOf<String, JsonObject>()
             val changes = mutableMapOf<String, RemoteWork>()
             for (item in sessions.orEmpty()) {
                 val session = item as? JsonObject ?: continue
@@ -258,8 +454,9 @@ internal class RemoteWorkMonitor(
                     nativeId.isNotBlank() && (raw == "idle" || raw == "unknown" || raw == "running") -> {
                         val hello = previews.getOrPut(work.runnerId) {
                             (runner?.get("hello") as? JsonObject)?.takeIf { it["discovery"] is JsonObject }
-                                ?: (parseObject(fetchHello(work.runnerId))?.get("hello") as? JsonObject)
-                                ?: JsonObject(emptyMap())
+                                ?: fetchedHellos.getOrPut(work.runnerId) {
+                                    (parseObject(fetchHello(work.runnerId))?.get("hello") as? JsonObject) ?: JsonObject(emptyMap())
+                                }
                         }
                         desktopState(hello, nativeId, checkControlledTurn)
                     }
@@ -272,14 +469,16 @@ internal class RemoteWorkMonitor(
                 val stale = activity > maxOf(work.startedAtMs, work.activityAtMs) || work.waiting
                 val approval = if (state == "waiting") {
                     val hello = (runner?.get("hello") as? JsonObject)?.takeIf { it["pending_approvals"] is JsonArray }
-                        ?: previews.getOrPut(work.runnerId) {
+                        ?: previews[work.runnerId]?.takeIf { it["pending_approvals"] is JsonArray }
+                        ?: fetchedHellos.getOrPut(work.runnerId) {
                             (parseObject(fetchHello(work.runnerId))?.get("hello") as? JsonObject) ?: JsonObject(emptyMap())
                         }
                     val generation = binding.text("host_generation").ifBlank { hello.text("host_generation") }
-                    WorkApproval.remote(hello, work.hubSessionId, turn, generation)
+                    val effectiveTurn = turn.ifBlank { work.turnId }
+                    WorkApproval.remote(hello, work.hubSessionId, effectiveTurn, generation)
                 } else null
                 changes[key] = work.copy(
-                    state = state, turnId = work.turnId.ifBlank { turn }, start = false,
+                    state = state, turnId = work.turnId.ifBlank { turn }.ifBlank { approval?.turnId.orEmpty() }, start = false,
                     approval = approval,
                     activityAtMs = activity,
                     step = if (stale) "" else work.step,

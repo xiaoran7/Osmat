@@ -8,21 +8,27 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { MAX_REMOTE_COMMAND_BYTES } from '@osmat/protocol';
 import { normalizeRemoteV3Path, stripOsmatTokenFromSearch, type AgentHubGatewayClient } from './agenthub-client.js';
 import type { AgentHubRunnerSidecarManager } from './agenthub-runner-sidecar.js';
 import { findAntigravitySwarmForConversation, listAntigravitySwarms } from './antigravity-swarm.js';
 import type { CrossDeviceBridge } from './cross-device-bridge.js';
+import { crossDeviceToolErrorStatus } from './cross-device-session-helpers.js';
+import { handleDesktopPresenceRoute, type DesktopActivityTracker } from './desktop-activity-tracker.js';
 import type { DesktopSystemTelemetryService } from './desktop-system-telemetry.js';
 import { isRemoteWorkspaceId, type LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
+import { tryHandleLocalRunnerFsRoute } from './local-runner-fs.js';
 import { listOsmatSessionCandidates, withLocalClaudeEfforts } from './local-runner-merge.js';
 import type { ProductStore } from './product-store.js';
 import { readJsonFileSafe } from './product-store-io.js';
 import { discoverMagpieModelsReadOnly, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
+import { handleWorkspaceRoute } from './routes-workspaces.js';
+import { doesBindOutcomeMatchTarget, resolveAutoBindPreflightFailure } from './runner-status-probe.js';
 import type { OsmatHubStore } from './store.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
-import { collectWorkspaceGitDiff } from './workspace-git-diff.js';
+
+const LOCAL_FALLBACK_CLOUD_TIMEOUT_MS = 2_500;
 
 export interface AgentHubRouteContext {
   workspaceBrowser: RegisteredWorkspaceBrowser;
@@ -30,6 +36,7 @@ export interface AgentHubRouteContext {
   runnerSidecar: AgentHubRunnerSidecarManager;
   localRunnerDirect?: LocalOsmatRunnerDirectClient;
   systemTelemetry?: DesktopSystemTelemetryService;
+  desktopActivity?: DesktopActivityTracker;
   crossDeviceBridge?: CrossDeviceBridge;
   productStore: ProductStore;
   store?: OsmatHubStore;
@@ -90,29 +97,7 @@ export async function handleEmbeddedAgentHubRoute(
     return true;
   }
 
-  if (method === 'GET' && pathname === '/v1/desktop/presence') {
-    if (!ctx.systemTelemetry) {
-      sendJson(res, 200, {
-        ok: true,
-        hostname: '',
-        activityState: 'unknown',
-        idleSeconds: null,
-        shouldSuppressMobilePush: false,
-        sampledAt: new Date().toISOString(),
-      });
-      return true;
-    }
-    const snap = await ctx.systemTelemetry.getSnapshot(false);
-    sendJson(res, 200, {
-      ok: snap.ok,
-      hostname: snap.hostname,
-      activityState: snap.activityState,
-      idleSeconds: snap.idleSeconds,
-      shouldSuppressMobilePush: snap.activityState === 'active',
-      sampledAt: snap.sampledAt,
-    });
-    return true;
-  }
+  if (await handleDesktopPresenceRoute(req, res, pathname, method, ctx)) return true;
 
   if (method === 'GET' && pathname === '/v1/antigravity/swarms') {
     const swarms = await listAntigravitySwarms();
@@ -191,6 +176,7 @@ export async function handleEmbeddedAgentHubRoute(
       workspaceDir = registered;
     }
     const outcome = await runnerSidecar.start(workspaceDir);
+    ctx.localRunnerDirect?.invalidateRunnerStatusCache();
     sendJson(res, outcome.statusCode, {
       ok: outcome.ok,
       runner: outcome.status,
@@ -216,10 +202,10 @@ export async function handleEmbeddedAgentHubRoute(
       return true;
     }
     if (!forceRebind) {
-      const confirmed = runnerSidecar.hasConfirmedBindingFor(summary.baseUrl);
+      const confirmed = runnerSidecar.hasConfirmedBindingFor(summary.baseUrl, summary.authFingerprint);
       if (confirmed.bound && confirmed.deviceId) {
         const st = await runnerSidecar.getStatus(false);
-        runnerSidecar.syncGatewayHint(summary.baseUrl);
+        runnerSidecar.syncGatewayHint(summary.baseUrl, summary.authFingerprint);
         await ctx.crossDeviceBridge?.announceLocalRemoteControl(confirmed.deviceId).catch(() => { /* best effort */ });
         sendJson(res, 200, {
           ok: true,
@@ -232,7 +218,12 @@ export async function handleEmbeddedAgentHubRoute(
         return true;
       }
     }
-    const runnerState = await runnerSidecar.getStatus(false);
+    const runnerState = await runnerSidecar.getStatus(true);
+    const preflightFailure = resolveAutoBindPreflightFailure(runnerState);
+    if (preflightFailure) {
+      sendJson(res, preflightFailure.statusCode, preflightFailure);
+      return true;
+    }
     if (!runnerState.running && !runnerState.binaryFound) {
       sendJson(res, 502, {
         ok: false,
@@ -254,14 +245,16 @@ export async function handleEmbeddedAgentHubRoute(
     const targetGateway = codeRes.baseUrl || summary.baseUrl;
     const bindRes = await runnerSidecar.autoBindToGateway(targetGateway, codeRes.bindingCode, {
       forceRebind,
+      authFingerprint: summary.authFingerprint,
     });
-    if (bindRes.ok) {
-      runnerSidecar.syncGatewayHint(targetGateway);
+    if (doesBindOutcomeMatchTarget(bindRes, targetGateway, summary.authFingerprint)) {
+      runnerSidecar.syncGatewayHint(targetGateway, summary.authFingerprint);
+      ctx.localRunnerDirect?.invalidateAccountCaches();
       if (bindRes.deviceId) {
         await ctx.crossDeviceBridge?.announceLocalRemoteControl(bindRes.deviceId).catch(() => { /* best effort */ });
       }
     }
-    sendJson(res, bindRes.ok ? 200 : 502, bindRes);
+    sendJson(res, bindRes.statusCode ?? (bindRes.ok ? 200 : 502), bindRes);
     return true;
   }
 
@@ -317,22 +310,7 @@ export async function handleEmbeddedAgentHubRoute(
       return true;
     }
     const result = await ctx.crossDeviceBridge.executeTool(toolName, input);
-    const errStatus =
-      result.ok
-        ? 200
-        : result.code === 'CROSS_DEVICE_TOOL_DISABLED'
-          ? 403
-          : result.code === 'MISSING_RUNNER_ID' ||
-              result.code === 'PROMPT_REQUIRED' ||
-              result.code === 'INVALID_WORKSPACE_ID' ||
-              result.code === 'INVALID_MEDIA_ACTION' ||
-              result.code === 'UNSUPPORTED_ACTION' ||
-              result.code === 'UNKNOWN_CROSS_DEVICE_TOOL'
-            ? 400
-            : result.code === 'RUNNER_OFFLINE' || result.code === 'NO_ONLINE_PHONE_NODE'
-              ? 404
-              : 502;
-    sendJson(res, errStatus, result);
+    sendJson(res, crossDeviceToolErrorStatus(result), result);
     return true;
   }
 
@@ -356,6 +334,7 @@ export async function handleEmbeddedAgentHubRoute(
     (pathname === '/v1/desktop/osmat-runner/stop' || pathname === '/v1/desktop/agenthub-runner/stop')
   ) {
     const outcome = await runnerSidecar.stop();
+    ctx.localRunnerDirect?.invalidateRunnerStatusCache();
     sendJson(res, outcome.statusCode, {
       ok: outcome.ok,
       runner: outcome.status,
@@ -409,14 +388,16 @@ export async function handleEmbeddedAgentHubRoute(
       cfClientSecret: typeof body.cfClientSecret === 'string' ? body.cfClientSecret : undefined,
     });
     if (outcome.status >= 200 && outcome.status < 300) {
-      const boundBaseUrl = ctx.productStore.getSettings().agentHubBaseUrl;
+      ctx.localRunnerDirect?.invalidateAccountCaches();
+      const summary = agentHubClient.getStatusSummary();
+      const boundBaseUrl = summary.baseUrl;
       if (boundBaseUrl) {
         // Best-effort single-sign-on auto-bind of local osmat-runner when installed on desktop
         try {
-          const confirmed = runnerSidecar.hasConfirmedBindingFor(boundBaseUrl);
+          const confirmed = runnerSidecar.hasConfirmedBindingFor(boundBaseUrl, summary.authFingerprint);
           if (confirmed.bound) {
             outcome.body.runnerBinding = { attempted: false, bound: true, alreadyBound: true, deviceId: confirmed.deviceId };
-            runnerSidecar.syncGatewayHint(boundBaseUrl);
+            runnerSidecar.syncGatewayHint(boundBaseUrl, summary.authFingerprint);
             if (confirmed.deviceId) {
               await ctx.crossDeviceBridge?.announceLocalRemoteControl(confirmed.deviceId).catch(() => { /* best effort */ });
             }
@@ -426,16 +407,18 @@ export async function handleEmbeddedAgentHubRoute(
               const codeRes = await agentHubClient.createDeviceBindingCode(300);
               if (codeRes.ok && codeRes.bindingCode) {
                 const targetGateway = codeRes.baseUrl || boundBaseUrl;
-                const bindRes = await runnerSidecar.autoBindToGateway(targetGateway, codeRes.bindingCode);
+                const bindRes = await runnerSidecar.autoBindToGateway(targetGateway, codeRes.bindingCode, { authFingerprint: summary.authFingerprint });
+                const matchedTarget = doesBindOutcomeMatchTarget(bindRes, targetGateway, summary.authFingerprint);
                 outcome.body.runnerBinding = {
                   attempted: true,
-                  bound: bindRes.ok,
-                  alreadyBound: Boolean(bindRes.alreadyBound),
-                  deviceId: bindRes.deviceId ?? null,
-                  ...(bindRes.error ? { reason: bindRes.error } : {}),
+                  bound: matchedTarget,
+                  alreadyBound: matchedTarget && Boolean(bindRes.alreadyBound),
+                  deviceId: matchedTarget ? (bindRes.deviceId ?? null) : null,
+                  ...(bindRes.error ? { reason: bindRes.error } : (!matchedTarget ? { reason: 'BIND_TARGET_MISMATCH' } : {})),
                 };
-                if (bindRes.ok) {
-                  runnerSidecar.syncGatewayHint(targetGateway);
+                if (matchedTarget) {
+                  runnerSidecar.syncGatewayHint(targetGateway, summary.authFingerprint);
+                  ctx.localRunnerDirect?.invalidateAccountCaches();
                   if (bindRes.deviceId) {
                     await ctx.crossDeviceBridge?.announceLocalRemoteControl(bindRes.deviceId).catch(() => { /* best effort */ });
                   }
@@ -454,135 +437,63 @@ export async function handleEmbeddedAgentHubRoute(
 
   if (method === 'POST' && pathname === '/v1/agenthub/logout') {
     agentHubClient.logout();
+    ctx.localRunnerDirect?.invalidateAccountCaches();
     sendJson(res, 200, { ok: true, authenticated: false });
     return true;
   }
 
   if (method === 'GET' && pathname === '/v1/agenthub/overview') {
-    const status = agentHubClient.getStatusSummary();
-    const [workspaces, runner, remoteSnap] = await Promise.all([
-      workspaceBrowser.listWorkspaces(),
-      runnerSidecar.getStatus(),
-      status.configured ? agentHubClient.proxyJson('GET', '/v3/remote/sessions') : Promise.resolve(null),
-    ]);
-    sendJson(res, 200, {
-      ok: true,
-      configured: status.configured,
-      connected: Boolean(remoteSnap?.ok),
-      agentHubBaseUrl: status.baseUrl,
-      hasAuth: status.hasAuth,
-      ...(!status.configured
-        ? { code: 'AGENTHUB_NOT_CONFIGURED' }
-        : remoteSnap && !remoteSnap.ok
-          ? {
-              code: remoteSnap.code,
-              ...(typeof remoteSnap.body.causeCode === 'string' ? { causeCode: remoteSnap.body.causeCode } : {}),
-              ...(typeof remoteSnap.body.message === 'string' ? { message: remoteSnap.body.message } : {}),
-            }
-          : {}),
-      runners: remoteSnap?.ok && Array.isArray(remoteSnap.body.runners) ? remoteSnap.body.runners : [],
-      sessions: remoteSnap?.ok && Array.isArray(remoteSnap.body.sessions) ? remoteSnap.body.sessions : [],
-      runner,
-      workspaces,
-    });
-    return true;
-  }
-
-  // =========================================================================
-  // 2. Local Workspace Switcher, Folder Browser & File Tree Preview Routes
-  // =========================================================================
-
-  if (method === 'GET' && pathname === '/v1/workspaces') {
-    const refresh = reqUrl.searchParams.get('refresh') === '1' || reqUrl.searchParams.get('refresh') === 'true';
-    const workspaces = await workspaceBrowser.listWorkspaces(refresh);
-    sendJson(res, 200, { ok: true, workspaces });
-    return true;
-  }
-
-  if (method === 'GET' && pathname === '/v1/workspaces/git') {
-    const targetPath = reqUrl.searchParams.get('path') ?? undefined;
-    const refresh = reqUrl.searchParams.get('refresh') === '1' || reqUrl.searchParams.get('refresh') === 'true';
-    const workspace = await workspaceBrowser.getWorkspaceGitInfo(targetPath, refresh);
-    if (!workspace) {
-      sendJson(res, 404, { ok: false, error: 'workspace_not_found', message: 'Workspace is not registered or unavailable.' });
-      return true;
-    }
-    sendJson(res, 200, { ok: true, workspace });
-    return true;
-  }
-
-  if (method === 'POST' && pathname === '/v1/workspaces/select') {
-    const body = await readJsonBody(req);
-    const rawPath = typeof body.path === 'string' ? body.path : '';
-    const outcome = await workspaceBrowser.selectWorkspaceDetailed(rawPath);
-    if (!outcome.ok || !outcome.workspace) {
-      sendJson(res, 400, {
-        ok: false,
-        error: outcome.error ?? 'invalid_workspace_path',
-        message: outcome.message ?? 'Selected directory could not be opened or created.',
-      });
-      return true;
-    }
-    sendJson(res, 200, {
-      ok: true,
-      created: outcome.created,
-      workspace: outcome.workspace,
-      workspaces: await workspaceBrowser.listWorkspaces(),
-    });
-    return true;
-  }
-
-  if (method === 'GET' && pathname === '/v1/workspaces/browse') {
-    const pathParam = reqUrl.searchParams.get('path') ?? undefined;
-    sendJson(res, 200, workspaceBrowser.browseDirectory(pathParam));
-    return true;
-  }
-
-  if (method === 'GET' && pathname === '/v1/workspaces/files') {
-    const workspacePath = reqUrl.searchParams.get('workspacePath') ?? undefined;
-    const readFile = reqUrl.searchParams.get('readFile');
-    if (readFile) {
-      const preview = workspaceBrowser.readWorkspaceFilePreview(workspacePath, readFile);
-      sendJson(res, preview.status, preview);
-      return true;
-    }
-    const subPath = reqUrl.searchParams.get('subPath') ?? undefined;
-    const recursive = reqUrl.searchParams.get('recursive') === '1' || reqUrl.searchParams.get('recursive') === 'true';
-    const listed = workspaceBrowser.listWorkspaceFiles(workspacePath, subPath, recursive);
-    if (!listed.ok) {
-      sendJson(res, 403, { ok: false, error: listed.error ?? 'workspace_not_registered', files: [] });
-      return true;
-    }
-    sendJson(res, 200, { ok: true, workspacePath: listed.workspacePath, files: listed.files });
-    return true;
-  }
-
-  if (method === 'GET' && pathname === '/v1/workspaces/diff') {
-    const rawWs = reqUrl.searchParams.get('workspacePath') ?? undefined;
-    let resolvedRoot = workspaceBrowser.resolveRegisteredWorkspacePath(rawWs);
-    if (!resolvedRoot && rawWs?.trim() && ctx.localRunnerDirect) {
-      const liveSnap = await ctx.localRunnerDirect.fetchLiveSnapshot().catch(() => null);
-      const absReq = resolve(rawWs.trim());
-      const normReq = absReq.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-      if (liveSnap) {
-        for (const ws of [...liveSnap.workspaces, ...Object.values(liveSnap.workspaceLabels)]) {
-          const cleanWs = ws.trim();
-          if (!cleanWs || isRemoteWorkspaceId(cleanWs)) continue;
-          const normWs = resolve(cleanWs).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-          if (normWs && (normReq === normWs || normReq.startsWith(`${normWs}/`))) {
-            resolvedRoot = absReq;
-            break;
-          }
-        }
+    const clientAbort = new AbortController();
+    const onClose = (): void => { if (!res.writableEnded) clientAbort.abort(); };
+    if (req.destroyed || res.destroyed || res.writableEnded) clientAbort.abort();
+    else res.once('close', onClose);
+    try {
+      const status = agentHubClient.getStatusSummary();
+      const [workspaces, runner, remoteSnap] = await Promise.all([
+        workspaceBrowser.listWorkspaces(),
+        runnerSidecar.getStatus(),
+        status.configured && !clientAbort.signal.aborted
+          ? agentHubClient.proxyJson('GET', '/v3/remote/sessions', undefined, {
+              timeoutMs: LOCAL_FALLBACK_CLOUD_TIMEOUT_MS,
+              maxRetries: 0,
+              signal: clientAbort.signal,
+            })
+          : Promise.resolve(null),
+      ]);
+      if (!res.writableEnded && !clientAbort.signal.aborted) {
+        sendJson(res, 200, {
+          ok: true,
+          configured: status.configured,
+          connected: Boolean(remoteSnap?.ok),
+          agentHubBaseUrl: status.baseUrl,
+          hasAuth: status.hasAuth,
+          ...(!status.configured
+            ? { code: 'AGENTHUB_NOT_CONFIGURED' }
+            : remoteSnap && !remoteSnap.ok
+              ? {
+                  code: remoteSnap.code,
+                  ...(typeof remoteSnap.body.causeCode === 'string' ? { causeCode: remoteSnap.body.causeCode } : {}),
+                  ...(typeof remoteSnap.body.message === 'string' ? { message: remoteSnap.body.message } : {}),
+                }
+              : {}),
+          runners: remoteSnap?.ok && Array.isArray(remoteSnap.body.runners) ? remoteSnap.body.runners : [],
+          sessions: remoteSnap?.ok && Array.isArray(remoteSnap.body.sessions) ? remoteSnap.body.sessions : [],
+          runner,
+          workspaces,
+        });
       }
-    }
-    if (!resolvedRoot) {
-      sendJson(res, 403, { ok: false, error: 'workspace_not_registered', isGitRepo: false, totalAdded: 0, totalRemoved: 0, files: [] });
       return true;
+    } finally {
+      res.off('close', onClose);
     }
-    const result = await collectWorkspaceGitDiff(resolvedRoot);
-    sendJson(res, 200, result);
-    return true;
+  }
+
+  // =========================================================================
+  // 2. Local Workspace Switcher, Scoped Registration & File Tree Routes
+  // =========================================================================
+
+  if (pathname === '/v1/workspaces' || pathname.startsWith('/v1/workspaces/')) {
+    if (await handleWorkspaceRoute(req, res, reqUrl, ctx)) return true;
   }
 
   // =========================================================================
@@ -624,6 +535,10 @@ export async function handleEmbeddedAgentHubRoute(
     }
     if (!localDirect && safePath === '/v3/remote/events' && reqUrl.searchParams.get('osmat_snapshot') === '1') {
       sendJson(res, 404, { ok: false, error: 'local_snapshot_unavailable' });
+      return true;
+    }
+
+    if (localDirect && await tryHandleLocalRunnerFsRoute(req, res, method, safePath, reqUrl, localDirect, workspaceBrowser)) {
       return true;
     }
 
@@ -681,7 +596,10 @@ export async function handleEmbeddedAgentHubRoute(
         proxied.body,
         osmatModels,
       );
-      const binding = runnerSidecar.hasConfirmedBindingFor(agentHubClient.getStatusSummary().baseUrl);
+      const summary = agentHubClient.getStatusSummary();
+      const binding = summary.hasAuth
+        ? runnerSidecar.hasConfirmedBindingFor(summary.baseUrl, summary.authFingerprint)
+        : { bound: false, deviceId: null, boundGateway: null, routes: [] };
       const local = (binding.bound && binding.deviceId === targetRunnerId) || await localDirect.matchesLocalRunnerId(targetRunnerId);
       const body = local && enriched.status === 200 ? withLocalClaudeEfforts(
         enriched.body,
@@ -748,20 +666,47 @@ export async function handleEmbeddedAgentHubRoute(
           if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, 404, { ok: false, error: 'local_snapshot_unavailable' });
           return true;
         }
+        let emptyLocalFallback: { status: number; body: Record<string, unknown> } | null = null;
         if (isLocalRunner) {
-          const localEv = await localDirect.fetchLocalEventsFallback(reqRunner, afterCur, limit, reqHub || undefined);
+          const localEv = await localDirect.fetchLocalEventsFallback(
+            reqRunner,
+            afterCur,
+            limit,
+            reqHub || undefined,
+            clientAbort.signal,
+          );
+          if (clientAbort.signal.aborted || localEv.status === 499) return true;
           const localEvents = Array.isArray(localEv.body?.events) ? localEv.body.events : [];
-          if (localEv.handled && (localEvents.length > 0 || afterCur > 0)) {
-            if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, localEv.status, localEv.body);
-            return true;
+          if (localEv.handled) {
+            if (
+              localEvents.length > 0 ||
+              localEv.body?.truncated === true ||
+              afterCur > 0 ||
+              !agentHubClient.getStatusSummary().configured
+            ) {
+              if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, localEv.status, localEv.body);
+              return true;
+            }
+            emptyLocalFallback = localEv;
           }
         }
         if (clientAbort.signal.aborted) return true;
         const cloudQs = new URLSearchParams(forwardSearch.startsWith('?') ? forwardSearch.slice(1) : forwardSearch);
         cloudQs.delete('provider'); cloudQs.delete('native_id'); cloudQs.delete('osmat_gateway');
         const cloudSearch = cloudQs.toString() ? `?${cloudQs.toString()}` : '';
-        const proxied = await agentHubClient.proxyJson('GET', `${safePath}${cloudSearch}`, undefined, { signal: clientAbort.signal });
-        if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, proxied.status, proxied.body);
+        const proxied = await agentHubClient.proxyJson(
+          'GET',
+          `${safePath}${cloudSearch}`,
+          undefined,
+          emptyLocalFallback
+            ? { timeoutMs: LOCAL_FALLBACK_CLOUD_TIMEOUT_MS, maxRetries: 0, signal: clientAbort.signal }
+            : { signal: clientAbort.signal },
+        );
+        const reply =
+          emptyLocalFallback && !proxied.ok && proxied.status !== 401 && proxied.status !== 403
+            ? emptyLocalFallback
+            : proxied;
+        if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, reply.status, reply.body);
         return true;
       } finally {
         res.off('close', onClose);
@@ -769,8 +714,26 @@ export async function handleEmbeddedAgentHubRoute(
     }
 
     if (method === 'GET' || method === 'DELETE') {
+      const extraHeaders = safePath.endsWith('/desktop') ? { 'x-osmat-no-compress': '1' } : undefined;
+      const isCoalescedGet =
+        method === 'GET' &&
+        (safePath === '/v3/remote/sessions' || /^\/v3\/remote\/runners\/[^/]+\/hello$/i.test(safePath));
+      if (method === 'GET' && !isCoalescedGet) {
+        const clientAbort = new AbortController();
+        const onClose = (): void => { if (!res.writableEnded) clientAbort.abort(); };
+        if (req.destroyed || res.destroyed || res.writableEnded) clientAbort.abort();
+        else res.once('close', onClose);
+        try {
+          if (clientAbort.signal.aborted) return true;
+          const proxied = await agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`, undefined, { signal: clientAbort.signal });
+          if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, proxied.status, proxied.body, extraHeaders);
+          return true;
+        } finally {
+          res.off('close', onClose);
+        }
+      }
       const proxied = await agentHubClient.proxyJson(method, `${safePath}${forwardSearch}`);
-      sendJson(res, proxied.status, proxied.body, safePath.endsWith('/desktop') ? { 'x-osmat-no-compress': '1' } : undefined);
+      if (!res.writableEnded) sendJson(res, proxied.status, proxied.body, extraHeaders);
       return true;
     }
     if (method === 'POST' || method === 'PUT' || method === 'PATCH') {

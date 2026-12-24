@@ -1,33 +1,5 @@
 /* Osmat v2.4.8 — Magpie Cloud-Only Read-Only Plugin Styles (`magpie-plugin.css`) */
 
-/* Header statusline pill (hidden completely when plugin disabled) */
-.mp-header-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 34px;
-  max-width: 210px;
-  padding: 0 11px;
-  border-radius: 999px;
-  border: 1px solid var(--remote-line);
-  background: var(--remote-surface);
-  color: var(--remote-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
-}
-.mp-header-pill:hover {
-  background: var(--cds-clay-soft);
-  border-color: var(--cds-clay);
-  color: var(--cds-clay-ink);
-}
-.mp-header-pill-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 /* Plugin settings sheet */
 .mp-settings-form {
   display: flex;
@@ -49,9 +21,15 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-height: 24px;
   font-size: 13px;
   font-weight: 500;
   color: var(--remote-ink);
+}
+.mp-field-label-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 .mp-probe-box {
   display: flex;
@@ -471,6 +449,16 @@
   text-align: center;
   font-size: 13px;
   color: var(--remote-muted);
+}
+
+@media (pointer: coarse), (max-width: 700px) {
+  .mp-header-pill {
+    min-height: 44px;
+    height: auto;
+  }
+  .mp-tab-btn {
+    min-height: 44px;
+  }
 }
 
 @media (max-width: 700px) {

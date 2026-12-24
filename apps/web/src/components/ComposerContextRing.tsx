@@ -5,13 +5,17 @@
  * - Click opens a portaled stacked-bar breakdown chart with real session, prompt, memory & attachment token metrics.
  * Author: Tanner
  */
-import { useEffect, useMemo, useState, type ReactNode, type RefObject } from 'react';
+import type { ContextEditPayload, SessionTreeEntry, WireTokenUsage } from '@osmat/protocol';
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
+import { ESTIMATED_TOKENS_PER_IMAGE } from '@osmat/harness';
+import { estimateTextTokens } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { getSessionActiveBranchEntries } from '../state/productSessionTree';
-import { lastUsageBySession, getStreamingDeltaSnapshot, subscribeStreamingDelta } from '../state/ephemeralStores';
+import { getSessionRunUsage, getStreamingDeltaSnapshot, subscribeStreamingDelta } from '../state/ephemeralStores';
 import type { OsmatProductStore } from '../types/product';
-import { useComposerPopoverStyle } from './ComposerModelPopover';
+import { useComposerPopoverFocus, useComposerPopoverStyle } from './ComposerModelPopover';
+import { HoverTooltip, useHoverTooltip } from './HoverTooltip';
 import { IconClose } from './Icons';
 import { ModelVendorIcon } from './ModelVendorIcon';
 
@@ -30,18 +34,6 @@ export interface ContextUsageSummary {
   freeTokens: number;
   segments: ContextBreakdownSegment[];
   modelLabel: string;
-}
-
-function estimateTextTokens(text: string | undefined): number {
-  if (!text) return 0;
-  let cjk = 0;
-  const len = text.length;
-  for (let i = 0; i < len; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code >= 0x4e00 && code <= 0x9fff) cjk += 1;
-  }
-  const nonCjk = len - cjk;
-  return Math.ceil(cjk * 0.72 + nonCjk / 3.8);
 }
 
 export function formatTokensCompactK(tokens: number): string {
@@ -71,7 +63,7 @@ function computeBaseSessionContext(store: OsmatProductStore): BaseSessionContext
   const memoryChars = (store.memory?.memoryChars ?? 0) + (store.memory?.userChars ?? 0);
   const autoLoadSkillsTokens = (store.skills ?? [])
     .filter((s) => s.enabled && s.autoLoad)
-    .reduce((sum, s) => sum + estimateTextTokens(s.content), 0);
+    .reduce((sum, s) => sum + (s.contentTokenEstimate ?? estimateTextTokens(s.content)), 0);
   const memoryTokens = Math.ceil(memoryChars / 3.0) + autoLoadSkillsTokens;
 
   const compiledTotal = store.compiledPrompt?.totalTokens ?? 0;
@@ -83,30 +75,65 @@ function computeBaseSessionContext(store: OsmatProductStore): BaseSessionContext
   const entries = getSessionActiveBranchEntries(store.activeSession?.entries ?? [], store.activeSession?.activeLeafId);
   let startIndex = 0;
   let compactedBaseTokens = 0;
+  let latestCompactionIdx = -1;
   for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const entry = entries[i];
-    if (entry?.kind === 'compaction') {
-      compactedBaseTokens =
-        entry.compaction ? Math.max(0, entry.compaction.tokensAfter - systemTokens - memoryTokens) :
-        (typeof entry.tokenEstimate === 'number' && entry.tokenEstimate > 0
-          ? entry.tokenEstimate
-          : estimateTextTokens(entry.content));
-      startIndex = i + 1;
+    if (entries[i]?.kind === 'compaction') {
+      latestCompactionIdx = i;
       break;
     }
   }
+
+  if (latestCompactionIdx >= 0) {
+    const compactionEntry = entries[latestCompactionIdx]!;
+    const promptBaseTokens = compiledTotal > 0 ? compiledTotal : systemTokens + memoryTokens;
+    const tokensAfter = compactionEntry.compaction?.tokensAfter;
+    const hasValidTokensAfter = typeof tokensAfter === 'number' && Number.isFinite(tokensAfter) && tokensAfter > 0;
+    const firstKeptId = compactionEntry.compaction?.firstKeptEntryId ?? null;
+    const firstKeptIdx = firstKeptId ? entries.findIndex((item) => item.id === firstKeptId) : -1;
+
+    if (hasValidTokensAfter) {
+      compactedBaseTokens = Math.max(0, tokensAfter - promptBaseTokens);
+      startIndex = firstKeptIdx > latestCompactionIdx ? firstKeptIdx : latestCompactionIdx + 1;
+    } else {
+      compactedBaseTokens =
+        typeof compactionEntry.tokenEstimate === 'number' && compactionEntry.tokenEstimate > 0
+          ? compactionEntry.tokenEstimate
+          : estimateTextTokens(compactionEntry.content);
+      startIndex = firstKeptIdx >= 0 ? firstKeptIdx : latestCompactionIdx + 1;
+    }
+  }
+
+  let editsByTarget: Map<string, ContextEditPayload> | null = null;
+  for (let i = startIndex; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (entry?.kind === 'context_edit' && entry.contextEdit) {
+      if (!editsByTarget) editsByTarget = new Map();
+      editsByTarget.set(entry.contextEdit.targetEntryId, entry.contextEdit);
+    }
+  }
+
+  const estimateEntry = (entry: SessionTreeEntry): number =>
+    typeof entry.tokenEstimate === 'number' && entry.tokenEstimate > 0
+      ? entry.tokenEstimate
+      : estimateTextTokens(entry.content) +
+        estimateTextTokens(entry.thinking) +
+        (entry.toolInput ? estimateTextTokens(JSON.stringify(entry.toolInput)) : 0) +
+        (entry.kind !== 'assistant' ? (entry.images?.length ?? 0) * ESTIMATED_TOKENS_PER_IMAGE : 0);
 
   let messagesTokens = compactedBaseTokens;
   let toolsTokens = 0;
   for (let i = startIndex; i < entries.length; i += 1) {
     const entry = entries[i];
-    if (!entry) continue;
-    const est =
-      typeof entry.tokenEstimate === 'number' && entry.tokenEstimate > 0
-        ? entry.tokenEstimate
-        : estimateTextTokens(entry.content) +
-          estimateTextTokens(entry.thinking) +
-          (entry.toolInput ? estimateTextTokens(JSON.stringify(entry.toolInput)) : 0);
+    if (!entry || entry.kind === 'context_edit' || entry.kind === 'compaction') continue;
+    const edit = editsByTarget?.get(entry.id);
+    if (edit?.action === 'omit') continue;
+    const est = edit?.action === 'fold'
+      ? (edit.foldedSummary !== undefined
+          ? estimateTextTokens(edit.foldedSummary)
+          : (edit.savedTokens > 0
+              ? Math.max(16, estimateEntry(entry) - Math.max(0, edit.savedTokens))
+              : estimateTextTokens('[context folded]')))
+      : estimateEntry(entry);
     if (entry.kind === 'tool_call' || entry.kind === 'tool_result') {
       toolsTokens += est;
     } else if (entry.kind === 'user' || entry.kind === 'assistant') {
@@ -177,7 +204,10 @@ export function computeContextUsageBreakdown(
     (sum, q) => sum + estimateTextTokens(q.label) + estimateTextTokens(q.text),
     0,
   );
-  const attachedTokens = quotesTokens + estimateTextTokens(composerDraft);
+  const attachedTokens =
+    quotesTokens +
+    (store.attachedImages?.length ?? 0) * ESTIMATED_TOKENS_PER_IMAGE +
+    estimateTextTokens(composerDraft);
   return finalizeContextUsageBreakdown(base, streamingTokens, attachedTokens);
 }
 
@@ -232,22 +262,29 @@ export function ContextUsageButton({
   footnote: string;
   children: ReactNode;
 }) {
-  const [hovered, setHovered] = useState(false);
+  const tooltip = useHoverTooltip({ disabled: open });
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const style = useComposerPopoverStyle({
     open, anchorRef: card, isMobile, desiredDesktopWidth: 352, align: 'end',
+  });
+  useComposerPopoverFocus({
+    open,
+    ready: Boolean(open && style),
+    containerRef: panelRef,
+    triggerRef,
+    onEscape: onToggle,
   });
   const title = isEn ? 'Context window' : '上下文占用';
   const percentage = pct === null ? '' : `${pct < 10 ? pct.toFixed(1) : Math.round(pct)}%`;
   return (
     <div className="ctx-ring-wrap">
       <button
+        ref={triggerRef}
         type="button" className="ctx-ring-btn" data-composer-popover="context-trigger"
         aria-haspopup="dialog" aria-expanded={open} aria-label={[title, value, percentage].filter(Boolean).join(' · ')}
-        onPointerEnter={event => setHovered(event.pointerType !== 'touch')}
-        onPointerLeave={() => setHovered(false)}
-        onFocus={event => setHovered(event.currentTarget.matches(':focus-visible'))}
-        onBlur={() => setHovered(false)}
-        onClick={() => { setHovered(false); onToggle(); }}
+        {...tooltip.triggerProps}
+        onClick={() => { tooltip.closeImmediately(); onToggle(); }}
       >
         <svg className="ctx-ring-svg" width="22" height="22" viewBox="0 0 22 22" aria-hidden="true">
           <circle className="ctx-ring-track" cx="11" cy="11" r="7.5" fill="none" strokeWidth="2.3"
@@ -261,14 +298,12 @@ export function ContextUsageButton({
         </svg>
         {hasQuotes && <span className="ctx-ring-dot" aria-hidden="true" />}
       </button>
-      {hovered && !open && (
-        <div className="ctx-ring-hover-tip tabular" role="tooltip">
-          {value}
-          {percentage && <span className="ctx-ring-hover-pct">{percentage}</span>}
-        </div>
-      )}
+      <HoverTooltip open={tooltip.open} tooltipProps={tooltip.tooltipProps} className="ctx-ring-hover-tip tabular">
+        {value}
+        {percentage && <span className="ctx-ring-hover-pct">{percentage}</span>}
+      </HoverTooltip>
       {open && style && createPortal(
-        <div data-composer-popover="context" role="dialog" aria-label={title}
+        <div ref={panelRef} tabIndex={-1} data-composer-popover="context" role="dialog" aria-label={title}
           className="composer-model-popover is-portaled ctx-ring-popover" style={style}>
           <div className="ctx-ring-pop-head">
             <div className="ctx-ring-pop-title">
@@ -325,8 +360,15 @@ export function ComposerContextRing({
   );
   const liveStreamingTokens = useThrottledStreamingTokens(store.activeSession?.sessionId, isStreamingActive);
   const summary = useMemo(
-    () => finalizeContextUsageBreakdown(baseUsage, liveStreamingTokens, quotesTokens + estimateTextTokens(composerDraft)),
-    [baseUsage, liveStreamingTokens, quotesTokens, composerDraft],
+    () =>
+      finalizeContextUsageBreakdown(
+        baseUsage,
+        liveStreamingTokens,
+        quotesTokens +
+          (store.attachedImages?.length ?? 0) * ESTIMATED_TOKENS_PER_IMAGE +
+          estimateTextTokens(composerDraft),
+      ),
+    [baseUsage, liveStreamingTokens, quotesTokens, store.attachedImages, composerDraft],
   );
 
   const compactLabel = `${formatTokensCompactK(summary.usedTokens)} / ${formatTokensCompactK(summary.maxTokens)}`;
@@ -350,14 +392,39 @@ export function ComposerContextRing({
   );
 }
 
-function ContextBreakdown({ store, summary, isEn }: {
+function safeTokenCount(value: number | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function resolvePromptTokens(usage: WireTokenUsage | undefined): number {
+  if (!usage) return 0;
+  const totalInput = safeTokenCount(usage.totalInputTokens);
+  if (totalInput > 0) return totalInput;
+  const cacheInput = safeTokenCount(usage.cacheInputTokens);
+  return cacheInput > 0 ? cacheInput : safeTokenCount(usage.inputTokens);
+}
+
+export function ContextBreakdown({ store, summary, isEn }: {
   store: OsmatProductStore;
   summary: ContextUsageSummary;
   isEn: boolean;
 }) {
   const capacity = Math.max(summary.maxTokens, summary.usedTokens);
-  const usage = store.activeSession && lastUsageBySession.get(store.activeSession.sessionId);
-  const input = usage?.cacheInputTokens ?? 0;
+  const runUsage = getSessionRunUsage(store.activeSession?.sessionId);
+  const lastTurn = runUsage?.lastTurnUsage?.reported !== false ? runUsage?.lastTurnUsage : undefined;
+  const totalUsage = runUsage?.totalUsage;
+  const lastTurnPrompt = resolvePromptTokens(lastTurn);
+  const lastTurnCacheInput = safeTokenCount(lastTurn?.cacheInputTokens);
+  const lastTurnCacheRead = safeTokenCount(lastTurn?.cacheReadTokens);
+  const lastTurnCacheWrite = safeTokenCount(lastTurn?.cacheWriteTokens);
+  const totalReported = totalUsage && totalUsage.reported !== false ? totalUsage : undefined;
+  const totalInput = resolvePromptTokens(totalReported);
+  const totalOutput = safeTokenCount(totalReported?.outputTokens);
+  const legacyCacheInput = !lastTurn ? safeTokenCount(totalReported?.cacheInputTokens) : 0;
+  const legacyCacheRead = !lastTurn ? safeTokenCount(totalReported?.cacheReadTokens) : 0;
+  const legacyCacheWrite = !lastTurn ? safeTokenCount(totalReported?.cacheWriteTokens) : 0;
+  const hasReportedRunUsage = Boolean((lastTurn && lastTurnPrompt > 0) || (totalReported && (totalInput > 0 || totalOutput > 0)));
+  const showUnknownUsage = Boolean(!hasReportedRunUsage && totalUsage?.reported === false);
   return (
     <>
       <div className="ctx-ring-bar" aria-hidden="true">
@@ -394,21 +461,81 @@ function ContextBreakdown({ store, summary, isEn }: {
           </span>
         </div>
       </div>
-      {usage && input > 0 && usage.cacheReadTokens <= input && (
+      {hasReportedRunUsage && (
         <div className="ctx-ring-legend">
           <div className="ctx-ring-legend-row">
-            <span>{isEn ? 'Last run · cache hits' : '上次运行 · 缓存命中'}</span>
+            <span>{isEn ? 'Estimated context' : '当前上下文估算'}</span>
             <span className="ctx-ring-legend-val tabular">
-              <span>{formatTokensCompactK(usage.cacheReadTokens)} / {formatTokensCompactK(input)}</span>
-              <small>{(usage.cacheReadTokens * 100 / input).toFixed(1)}%</small>
+              <span>{formatTokensCompactK(summary.usedTokens)}</span>
+              <small>{summary.pct.toFixed(1)}%</small>
             </span>
           </div>
-          {usage.cacheWriteTokens > 0 && (
-            <div className="ctx-ring-legend-row">
-              <span>{isEn ? 'Cache writes' : '缓存写入'}</span>
-              <span className="tabular">{formatTokensCompactK(usage.cacheWriteTokens)}</span>
-            </div>
+          {lastTurn && lastTurnPrompt > 0 && (
+            <>
+              <div className="ctx-ring-legend-row">
+                <span>{isEn ? 'Last turn · prompt' : '末轮请求 · 输入'}</span>
+                <span className="ctx-ring-legend-val tabular">
+                  <span>{formatTokensCompactK(lastTurnPrompt)}</span>
+                  <small>{(lastTurnPrompt / summary.maxTokens * 100).toFixed(1)}%</small>
+                </span>
+              </div>
+              {lastTurnCacheInput > 0 && lastTurnCacheRead <= lastTurnCacheInput && (
+                <div className="ctx-ring-legend-row">
+                  <span>{isEn ? 'Last turn · cache hits' : '末轮请求 · 缓存命中'}</span>
+                  <span className="ctx-ring-legend-val tabular">
+                    <span>{formatTokensCompactK(lastTurnCacheRead)} / {formatTokensCompactK(lastTurnCacheInput)}</span>
+                    <small>{(lastTurnCacheRead * 100 / lastTurnCacheInput).toFixed(1)}%</small>
+                  </span>
+                </div>
+              )}
+              {lastTurnCacheWrite > 0 && (
+                <div className="ctx-ring-legend-row">
+                  <span>{isEn ? 'Last turn · cache writes' : '末轮请求 · 缓存写入'}</span>
+                  <span className="tabular">{formatTokensCompactK(lastTurnCacheWrite)}</span>
+                </div>
+              )}
+            </>
           )}
+          {totalReported && (totalInput > 0 || totalOutput > 0) && (
+            <>
+              <div className="ctx-ring-legend-row">
+                <span>{isEn ? 'Run total · billed' : '本轮累计 · 总计'}</span>
+                <span className="ctx-ring-legend-val tabular">
+                  <span>
+                    {isEn
+                      ? `${formatTokensCompactK(totalInput)} in / ${formatTokensCompactK(totalOutput)} out`
+                      : `${formatTokensCompactK(totalInput)} 输入 / ${formatTokensCompactK(totalOutput)} 输出`}
+                  </span>
+                  <small>{formatTokensCompactK(totalInput + totalOutput)}</small>
+                </span>
+              </div>
+              {legacyCacheInput > 0 && legacyCacheRead <= legacyCacheInput && (
+                <div className="ctx-ring-legend-row">
+                  <span>{isEn ? 'Last run · cache hits' : '上次运行 · 缓存命中'}</span>
+                  <span className="ctx-ring-legend-val tabular">
+                    <span>{formatTokensCompactK(legacyCacheRead)} / {formatTokensCompactK(legacyCacheInput)}</span>
+                    <small>{(legacyCacheRead * 100 / legacyCacheInput).toFixed(1)}%</small>
+                  </span>
+                </div>
+              )}
+              {legacyCacheWrite > 0 && (
+                <div className="ctx-ring-legend-row">
+                  <span>{isEn ? 'Cache writes' : '缓存写入'}</span>
+                  <span className="tabular">{formatTokensCompactK(legacyCacheWrite)}</span>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+      {showUnknownUsage && (
+        <div className="ctx-ring-legend">
+          <div className="ctx-ring-legend-row">
+            <span>{isEn ? 'Last run · provider usage' : '上次运行 · 服务商用量'}</span>
+            <span className="ctx-ring-legend-val">
+              <span>{isEn ? 'Unavailable' : '未提供'}</span>
+            </span>
+          </div>
         </div>
       )}
       {store.quotes.length > 0 && (

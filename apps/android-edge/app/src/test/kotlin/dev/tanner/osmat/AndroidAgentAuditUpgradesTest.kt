@@ -40,6 +40,43 @@ class AndroidAgentAuditUpgradesTest {
     }
 
     @Test
+    fun coldReplayKeepsTheRequestAndCompactsWholeSignedBatchesAfterStorageTrim() {
+        val request = StoredSessionMessage("user", "Investigate build")
+        val history = listOf(request) + (1..82).flatMap { i ->
+            listOf(
+                StoredSessionMessage("assistant", "", toolCalls = listOf(
+                    SecureConfigStore.StoredToolCall("c$i", "exec_shell", thoughtSignature = "gemini-$i"),
+                ), thinkingBlocks = listOf(SecureConfigStore.StoredThinkingBlock("plan", "claude-$i"))),
+                StoredSessionMessage("tool", if (i == 82) "last" else "failure".repeat(500), toolCallId = "c$i", isError = i < 82),
+            )
+        }
+        val trimmed = SessionStoreSupport.trimMessagesAtTurnBoundary(history)
+        assertTrue(trimmed.size <= 160)
+        assertEquals(request, trimmed.first())
+        assertEquals("assistant", trimmed[1].role)
+        val context = SecureConfigStore.StoredContext(initialRequest = request.content)
+        val live = OnDeviceAgentHelpers.rehydrateConversation(trimmed).messages.toMutableList()
+        val compacted = OnDeviceAgentHelpers.compactConversation("sys", live, 1, true, "build findings",
+            onlyIfSmaller = true, context = context)
+        assertTrue(compacted.compacted)
+        val marker = StoredSessionMessage("compaction", compacted.summary, keepRecentTurns = 1, checkpointContext = context)
+        val replay = OnDeviceAgentHelpers.rehydrateConversation(history + marker).messages
+        assertEquals(live, replay)
+        assertEquals(3, replay.size)
+        val summary = replay.first() as PhoneDirectWireClient.AgentMessage.User
+        assertEquals(compacted.summary, summary.checkpointSummary)
+        assertTrue(summary.content.contains(request.content))
+        val assistant = replay[1] as PhoneDirectWireClient.AgentMessage.Assistant
+        assertEquals("gemini-82", assistant.toolCalls.single().thoughtSignature)
+        assertEquals("claude-82", assistant.thinkingBlocks.single().signature)
+        val result = replay.last() as PhoneDirectWireClient.AgentMessage.ToolResult
+        assertEquals(assistant.toolCalls.single().id, result.toolCallId)
+        assertEquals("last", result.content)
+        val followUp = history + marker + StoredSessionMessage("user", "continue") + StoredSessionMessage("assistant", "ok")
+        assertEquals(marker, SessionStoreSupport.trimMessagesAtTurnBoundary(followUp).first())
+    }
+
+    @Test
     fun storageLimitKeepsCheckpointAndCompleteToolBatches() {
         val turn = listOf(
             StoredSessionMessage("user", "request"),
@@ -175,14 +212,21 @@ class AndroidAgentAuditUpgradesTest {
         val gemini = body(PhoneDirectWireClient.WireProtocol.GEMINI)["contents"]!!.jsonArray
         val model = gemini.first { it.jsonObject["role"]?.jsonPrimitive?.content == "model" }.jsonObject
         assertEquals("signed-a", model["parts"]!!.jsonArray[0].jsonObject["thoughtSignature"]!!.jsonPrimitive.content)
-        val outputs = gemini.last().jsonObject["parts"]!!.jsonArray
-        assertEquals(listOf("a", "b"), outputs.take(2).map { it.jsonObject["functionResponse"]!!.jsonObject["id"]!!.jsonPrimitive.content })
-        assertTrue(outputs[2].jsonObject.containsKey("inlineData"))
+        val fnTurn = gemini[gemini.size - 2].jsonObject["parts"]!!.jsonArray
+        assertEquals(listOf("a", "b"), fnTurn.map { it.jsonObject["functionResponse"]!!.jsonObject["id"]!!.jsonPrimitive.content })
+        val visualTurn = gemini.last().jsonObject["parts"]!!.jsonArray
+        assertTrue(visualTurn.any { it.jsonObject.containsKey("inlineData") })
+        assertTrue(visualTurn.any { it.jsonObject["text"]?.jsonPrimitive?.content == "steer" })
         val claude = body(PhoneDirectWireClient.WireProtocol.MESSAGES)["messages"]!!.jsonArray
         val tail = claude.last().jsonObject["content"]!!.jsonArray
         assertTrue(tail.last().jsonObject.containsKey("cache_control"))
         assertEquals(1, tail.count { it.jsonObject.containsKey("cache_control") })
         assertEquals("session-a", body(PhoneDirectWireClient.WireProtocol.RESPONSES)["prompt_cache_key"]!!.jsonPrimitive.content)
+        val respInput = body(PhoneDirectWireClient.WireProtocol.RESPONSES)["input"]!!.jsonArray
+        val firstOutIdx = respInput.indexOfFirst { it.jsonObject["type"]?.jsonPrimitive?.content == "function_call_output" }
+        assertTrue(firstOutIdx >= 0)
+        assertEquals(listOf("a", "b"), listOf(respInput[firstOutIdx], respInput[firstOutIdx + 1]).map { it.jsonObject["call_id"]!!.jsonPrimitive.content })
+        assertEquals("user", respInput[firstOutIdx + 2].jsonObject["role"]!!.jsonPrimitive.content)
         assertFalse(body(PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS).containsKey("prompt_cache_key"))
 
         val usage = PhoneDirectWireClient().parseSsePayloadForTest(
@@ -193,6 +237,7 @@ data: [DONE]
 """).usage
         assertEquals(128, usage.cacheInputTokens)
         assertEquals(96, usage.cacheReadTokens)
+        assertEquals(null, usage.cacheWriteTokens)
     }
 
     @Test
@@ -228,7 +273,12 @@ data: [DONE]
                 todos = emptyList(),
                 titleHint = "Atomic Test",
             )
-            assertTrue(File(dir, "sessions.json").isFile)
+            val sessionsDir = File(dir, "sessions")
+            assertTrue(sessionsDir.isDirectory)
+            val files = sessionsDir.listFiles().orEmpty()
+            assertEquals(1, files.count { it.isFile && it.name.endsWith(".json") })
+            assertTrue(files.none { it.name.endsWith(".tmp") })
+            assertFalse(File(dir, "sessions.json").exists())
             assertFalse(File(dir, "sessions.json.tmp").exists())
             assertEquals("hello atomic", store.getSession("sess_atomic_1")?.messages?.firstOrNull()?.content)
         } finally {

@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type {
+  FileCheckpointRecord,
   ModelDescriptor,
   OsmatDiyProfile,
+  RunStreamSseEvent,
   SessionTreeEntry,
   WireStreamFn,
+  WireToolCall,
   WireTurnRequest,
   WorkspaceOperations,
 } from '@osmat/protocol';
@@ -13,8 +16,6 @@ import {
   seedPriorMessages,
   validateToolCallArguments,
 } from '../src/agent-loop-helpers.js';
-import { planConcurrentReadonlySubagents, type PrefetchedSubagentMap } from '../src/agent-loop-subagents.js';
-import { evaluateConcurrentPrefetchSegment } from '../src/agent-loop-turn-helpers.js';
 import { buildUnifiedDiffPatch } from '../src/production-tool-schemas.js';
 import { analyzeTaskPrompt, buildHarnessToolSchemas, formatHashlines, routeTaskAndModel, runAdaptiveAgentLoop } from '../src/index.js';
 
@@ -112,7 +113,151 @@ function makeMemWorkspace(initialFiles: Record<string, string>): {
   };
 }
 
+function turn(calls: Omit<WireToolCall, 'inputJson'>[] = [], text = ''): Awaited<ReturnType<WireStreamFn>> {
+  const toolCalls = calls.map(call => ({ ...call, inputJson: JSON.stringify(call.input) }));
+  return {
+    ok: true, protocolUsed: 'anthropic-messages', stopReason: toolCalls.length ? 'tool_use' : 'end_turn',
+    text, thinking: '', toolCalls, resolvedModel: FRONTIER.id, resolvedProvider: 'anthropic', ttftMs: 1,
+    usage: { inputTokens: 10, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  };
+}
+
 describe('@osmat/harness desktop agent parity', () => {
+  it.each(['cold', 'activated', 'abort'])('preflights Pi readonly delegations (%s)', async mode => {
+    const decision = routeTaskAndModel(FRONTIER, analyzeTaskPrompt('inspect', 'desktop'), DIY, 'pi-sovereign');
+    decision.enabledGuards = ['repeat-call-circuit-breaker'];
+    const controller = new AbortController();
+    const name = 'delegate_subagent';
+    const input = { task: 'inspect', role: 'reader', readonly: true };
+    let parentTurns = 0;
+    let starts = 0;
+    let active = 0;
+    let peak = 0;
+    const result = await runAdaptiveAgentLoop({
+      sessionId: 'parent', prompt: 'inspect', model: FRONTIER, decision, diy: DIY, workspace: makeMemWorkspace({}).ws,
+      signal: controller.signal, permissionPolicy: 'strict', awaitToolApproval: async () => ({ approved: false }),
+      streamTurn: async req => {
+        if (req.sessionId !== 'parent') {
+          starts++;
+          peak = Math.max(peak, ++active);
+          if (mode === 'abort') controller.abort();
+          await Promise.resolve();
+          active--;
+          return turn([], 'done');
+        }
+        parentTurns++;
+        if (mode === 'activated' && parentTurns === 1) {
+          return turn([{ id: 'activate', name: 'tool_search', input: { query: name } }]);
+        }
+        if (parentTurns > (mode === 'activated' ? 2 : 1)) return turn([], 'done');
+        expect(req.tools.some(t => t.name === name)).toBe(mode === 'activated');
+        return turn([
+          ...['first', 'second', 'third'].map(id => ({ id, name, input })),
+          { id: 'invalid', name, input: { task: 'missing role' } },
+          { id: 'invalid2', name, input: { ...input, readonly: 'false' } },
+          { id: 'write', name, input: { ...input, readonly: false } },
+        ]);
+      },
+    });
+    expect([starts, peak]).toEqual(mode === 'abort' ? [1, 1] : [2, 2]);
+    if (mode === 'abort') {
+      expect(result.ok).toBe(false);
+      return;
+    }
+    expect(result.ok).toBe(true);
+    expect(result.guardsTriggered).toContain('repeat-call-circuit-breaker');
+    expect(result.entries.filter(e => e.kind === 'tool_result' && e.toolName === name).map(e => e.toolStatus))
+      .toEqual(['completed', 'completed', 'blocked', 'failed', 'failed', 'blocked']);
+  });
+
+  it('records a child checkout pause, file ownership and skipped calls before ending the parent run', async () => {
+    const diy = { ...DIY, defaultExecutionPlane: 'phone-direct-api' as const };
+    const decision = routeTaskAndModel(FRONTIER, analyzeTaskPrompt('checkout', 'android'), diy, 'pi-sovereign');
+    const mem = makeMemWorkspace({});
+    const checkpoints: FileCheckpointRecord[] = [];
+    const events: RunStreamSseEvent[] = [];
+    const result = await runAdaptiveAgentLoop({
+      sessionId: 'parent', prompt: 'checkout', model: FRONTIER, decision, diy, workspace: mem.ws,
+      onCheckpointCreated: cp => checkpoints.push(cp), onLoopEvent: e => events.push(e),
+      streamTurn: async req => req.sessionId === 'parent' ? turn([
+        { id: 'delegate', name: 'delegate_subagent', input: { role: 'buyer', task: 'checkout', readonly: false } },
+        { id: 'later', name: 'write_file', input: { path: 'later', content: 'skip' } },
+      ]) : turn([
+        { id: 'write', name: 'write_file', input: { path: 'receipt', content: 'order' } },
+        { id: 'pay', name: 'phone_screen_act', input: { actions: ['tap 去支付 ¥199'] } },
+      ]),
+    });
+    expect(result.pausedForApproval).toMatchObject({ toolCallId: 'delegate', code: 'CASHIER_HARD_FENCE_BLOCKED' });
+    expect(result.guardsTriggered).toContain('financial-checkout-fence');
+    expect(result.totalUsage.inputTokens).toBe(20);
+    expect(result.workspaceFilesModified).toEqual(['receipt']);
+    expect(mem.writeAttempts).toBe(1);
+    expect(checkpoints).toMatchObject([{ sessionId: 'parent', afterContent: 'order' }]);
+    expect(result.checkpoints).toEqual(checkpoints);
+    expect(events.filter(e => e.type === 'checkpoint_created')).toMatchObject([
+      { sessionId: 'parent', checkpoint: { sessionId: 'parent', afterContent: '' } },
+    ]);
+    expect(events.filter(e => e.type === 'run_done' || e.type === 'approval_needed').map(e => e.type))
+      .toEqual(['approval_needed', 'run_done']);
+    expect(events.at(-1)?.type).toBe('run_done');
+    expect(result.entries.filter(e => e.kind === 'approval_gate')).toMatchObject([{ toolCallId: 'delegate' }]);
+    expect(seedPriorMessages(result.entries).filter(m => m.role === 'tool_result')).toMatchObject([
+      { toolCallId: 'delegate', isError: true },
+      { toolCallId: 'later', content: expect.stringContaining('Skipped due to approval pause') },
+    ]);
+  });
+
+  it.each(['failed', 'cancelled', 'completed'])('retains a %s child’s checkpoint without leaking child events', async status => {
+    const decision = routeTaskAndModel(FRONTIER, analyzeTaskPrompt('write'), DIY, 'pi-sovereign');
+    const controller = new AbortController();
+    let childTurns = 0;
+    const events: RunStreamSseEvent[] = [];
+    const result = await runAdaptiveAgentLoop({
+      sessionId: 'parent', prompt: 'write', model: FRONTIER, decision, diy: DIY, workspace: makeMemWorkspace({}).ws,
+      signal: controller.signal, onLoopEvent: event => events.push(event),
+      hostHandlers: { onCheckpointCreated: () => { if (status === 'cancelled') controller.abort(); } },
+      streamTurn: async req => {
+        if (req.sessionId === 'parent') {
+          if (childTurns) return turn([], 'done');
+          return turn([{ id: 'child', name: 'delegate_subagent', input: { role: 'writer', task: 'write', readonly: false } }]);
+        }
+        if (++childTurns === 1) return turn([{ id: 'w', name: 'write_file', input: { path: 'a', content: 'x' } }]);
+        if (status === 'failed') return { ...turn(), ok: false, stopReason: 'error', errorMessage: 'provider error' };
+        return turn([], 'done');
+      },
+    });
+    expect(result.checkpoints).toMatchObject([{ sessionId: 'parent', filePath: 'a' }]);
+    expect(events.every(event => event.sessionId === 'parent')).toBe(true);
+    expect(result.pausedForApproval).toBeUndefined();
+    if (status === 'cancelled') {
+      expect(childTurns).toBe(1);
+      expect(events.at(-1)).toMatchObject({ type: 'run_error', aborted: true });
+    } else {
+      expect(result.entries.find(e => e.kind === 'tool_result')?.toolStatus).toBe(status);
+    }
+  });
+
+  it('keeps a healthy DAG worker report when its sibling rejects', async () => {
+    const prompt = 'Refactor multi-module architecture with verification';
+    const decision = routeTaskAndModel(FRONTIER, analyzeTaskPrompt(prompt, 'desktop'), DIY, 'omo-dag');
+    const result = await runAdaptiveAgentLoop({
+      sessionId: 'parent', prompt, model: FRONTIER, decision, diy: DIY, workspace: makeMemWorkspace({}).ws,
+      availableModels: [FRONTIER],
+      streamTurn: async req => {
+        const content = req.messages[0]!.content;
+        if (content.includes('Explore the workspace structure')) throw new Error('explore failed');
+        if (req.sessionId === 'parent') {
+          expect(content).toContain('explore failed');
+          expect(content).toContain('quick report');
+        }
+        return turn([], 'quick report');
+      },
+    });
+    expect(result.ok).toBe(true);
+    expect(result.entries.find(e => e.kind === 'mode_handoff')?.dagSnapshot)
+      .toContainEqual(expect.objectContaining({ id: 'dag-explore', status: 'failed' }));
+  });
+
   it('reports cancellation without persisting the transport error as an answer', async () => {
     const controller = new AbortController();
     const { ws } = makeMemWorkspace({});
@@ -426,11 +571,20 @@ describe('@osmat/harness desktop agent parity', () => {
     const mem = makeMemWorkspace({ 'src/a.ts': 'export const a = 1;\n', 'src/b.ts': 'export const b = 2;\n' });
     const piDecision = routeTaskAndModel(FRONTIER, analyzeTaskPrompt('inspect workspace', 'desktop'), DIY, 'pi-sovereign');
 
-    // 1. Manual `/compact` shortcut requires 0 wire calls
+    // 1. Manual `/compact` shortcut requires 0 wire calls (commits when tokens shrink, skips when short)
     let wireCalls = 0;
+    const compactPrior: SessionTreeEntry[] = [
+      { id: 'c-u1', parentId: null, timestamp: '', kind: 'user', harnessMode: 'pi-sovereign', content: 'Primary auth refactor ' + 'A'.repeat(1600) },
+      { id: 'c-a1', parentId: 'c-u1', timestamp: '', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Auth analysis ' + 'B'.repeat(1600) },
+      { id: 'c-u2', parentId: 'c-a1', timestamp: '', kind: 'user', harnessMode: 'pi-sovereign', content: 'Follow-up auth step' },
+      { id: 'c-a2', parentId: 'c-u2', timestamp: '', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Auth step done' },
+      { id: 'c-u3', parentId: 'c-a2', timestamp: '', kind: 'user', harnessMode: 'pi-sovereign', content: 'Latest auth check' },
+      { id: 'c-a3', parentId: 'c-u3', timestamp: '', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Verified' },
+    ];
     const compactRes = await runAdaptiveAgentLoop({
       prompt: '/compact keep auth decisions',
       sessionId: 's_compact',
+      priorEntries: compactPrior,
       model: FRONTIER,
       decision: piDecision,
       diy: DIY,
@@ -444,6 +598,15 @@ describe('@osmat/harness desktop agent parity', () => {
     expect(wireCalls).toBe(0);
     expect(compactRes.compactionsTriggered).toBe(1);
     expect(compactRes.entries.some((e) => e.kind === 'compaction' && e.compaction?.trigger === 'manual')).toBe(true);
+    const shortSkipRes = await runAdaptiveAgentLoop({
+      prompt: '/compact empty session', sessionId: 's_compact_short', model: FRONTIER, decision: piDecision, diy: DIY,
+      streamTurn: async () => { wireCalls += 1; throw new Error('must not call model on /compact'); },
+      workspace: mem.ws,
+    });
+    expect(shortSkipRes.ok).toBe(true);
+    expect(wireCalls).toBe(0);
+    expect(shortSkipRes.compactionsTriggered).toBe(0);
+    expect(shortSkipRes.entries.some((e) => e.kind === 'compaction')).toBe(false);
 
     // 2. Progressive tool_search + single-tool-boundary Steer skipping remaining queued tool call
     const steerQueue: string[] = [];
@@ -614,131 +777,5 @@ describe('@osmat/harness desktop agent parity', () => {
     expect(prefetchRes.ok).toBe(true);
     expect(prefetchRes.entries.some((e) => e.toolCallId === 'pf_2' && e.content?.includes('Skipped due to live user steer'))).toBe(true);
     expect(typeof siblingAborted).toBe('boolean');
-  });
-
-  it('gates concurrent readonly delegate_subagent batches on authorization, schema, repeat limits, and approval policies while preserving valid parallelism', async () => {
-    const mem = makeMemWorkspace({ 'a.ts': 'export const a = 1;\n', 'b.ts': 'export const b = 2;\n' });
-    const baseOmo = routeTaskAndModel(FRONTIER, analyzeTaskPrompt('delegate subagents', 'desktop'), DIY, 'omo-guarded');
-    const decision = { ...baseOmo, enabledGuards: Array.from(new Set([...baseOmo.enabledGuards, 'repeat-call-circuit-breaker' as const])) };
-    const fullSchemas = new Map(buildHarnessToolSchemas(decision).map((s) => [s.name, s]));
-    const usage = { inputTokens: 8, outputTokens: 8, cacheReadTokens: 0, cacheWriteTokens: 0 };
-    const turn = (stopReason: 'tool_use' | 'end_turn', text: string, toolCalls: Array<{ id: string; name: string; input: Record<string, unknown> }> = []) =>
-      ({ ok: true as const, protocolUsed: 'anthropic-messages' as const, stopReason, thinking: '', text, toolCalls, resolvedModel: FRONTIER.id, resolvedProvider: 'anthropic', ttftMs: 1, usage });
-
-    // 1. Authorization: absent from toolSchemaMap -> prefetch skips and spawns 0 child loops
-    const unauthSchemaMap = new Map(fullSchemas);
-    unauthSchemaMap.delete('delegate_subagent');
-    const prefetchedUnauth: PrefetchedSubagentMap = new Map();
-    let unauthSpawns = 0;
-    planConcurrentReadonlySubagents({
-      callIdx: 0,
-      toolCalls: [
-        { id: 'u1', name: 'delegate_subagent', input: { role: 'Explorer', task: 'Inspect a.ts', readonly: true } },
-        { id: 'u2', name: 'delegate_subagent', input: { role: 'Explorer', task: 'Inspect b.ts', readonly: true } },
-      ],
-      prefetchedSubagents: prefetchedUnauth,
-      parentOptions: { prompt: 'x', sessionId: 's_unauth', model: FRONTIER, decision, diy: DIY, streamTurn: async () => { throw new Error('unused'); }, workspace: mem.ws },
-      parentHostHandlers: {}, toolSchemaMap: unauthSchemaMap, decision, permissionPolicy: 'strict',
-      sessionAllowedTools: new Set(), lastCallName: '', lastCallSig: null, lastCallInput: null, consecutiveRepeats: 0,
-      subagentDepth: 0, maxTurns: 8, signal: new AbortController().signal,
-      runLoop: async () => { unauthSpawns += 1; throw new Error('must not spawn'); },
-    });
-    expect(prefetchedUnauth.size).toBe(0);
-    expect(unauthSpawns).toBe(0);
-
-    // 2. Approval policy: shared gate blocks approval-gated calls before prefetch
-    const approvalSegEnd = evaluateConcurrentPrefetchSegment({
-      callIdx: 0,
-      toolCalls: [
-        { id: 'ap1', name: 'delegate_subagent', input: { role: 'Builder', task: 'Edit a.ts', readonly: false } },
-        { id: 'ap2', name: 'delegate_subagent', input: { role: 'Builder', task: 'Edit b.ts', readonly: false } },
-      ],
-      toolSchemaMap: fullSchemas, decision, permissionPolicy: 'strict', sessionAllowedTools: new Set(),
-      lastCallName: '', lastCallSig: null, lastCallInput: null, consecutiveRepeats: 0,
-      isCandidateEligible: (c) => c.name === 'delegate_subagent',
-    });
-    expect(approvalSegEnd).toBe(0);
-
-    // 3. Schema validation: missing role and string readonly:"false" spawn 0 child loops
-    let invalidSpawns = 0;
-    let invalidTurn = 0;
-    const invalidRes = await runAdaptiveAgentLoop({
-      prompt: 'Invalid subagent batches', sessionId: 's_sub_invalid', model: FRONTIER, decision, diy: DIY, workspace: mem.ws,
-      streamTurn: async (req) => {
-        if (req.sessionId.includes('-sub-')) { invalidSpawns += 1; return turn('end_turn', 'unexpected'); }
-        invalidTurn += 1;
-        return invalidTurn === 1
-          ? turn('tool_use', '', [
-              { id: 'inv_r1', name: 'delegate_subagent', input: { task: 'Check a.ts', readonly: true } },
-              { id: 'inv_r2', name: 'delegate_subagent', input: { task: 'Check b.ts', readonly: true } },
-              { id: 'inv_b1', name: 'delegate_subagent', input: { role: 'Auditor', task: 'Check a.ts', readonly: 'false' } },
-              { id: 'inv_b2', name: 'delegate_subagent', input: { role: 'Auditor', task: 'Check b.ts', readonly: 'false' } },
-            ])
-          : turn('end_turn', 'Handled invalid.');
-      },
-    });
-    expect(invalidRes.ok).toBe(true);
-    expect(invalidSpawns).toBe(0);
-    expect(invalidRes.entries.filter((e) => e.kind === 'tool_result' && (e.content ?? '').includes('[VALIDATION_ERROR]'))).toHaveLength(4);
-
-    // 4. Repeat limits: 3 identical readonly delegate_subagent calls spawn at most 2 child loops; 3rd hits circuit breaker
-    let repeatSpawns = 0;
-    let repeatTurn = 0;
-    const repeatRes = await runAdaptiveAgentLoop({
-      prompt: 'Repeat subagent batch', sessionId: 's_sub_repeat', model: FRONTIER, decision, diy: DIY, workspace: mem.ws,
-      streamTurn: async (req) => {
-        if (req.sessionId.includes('-sub-')) { repeatSpawns += 1; return turn('end_turn', `child-${repeatSpawns}`); }
-        repeatTurn += 1;
-        const sameInput = { role: 'Explorer', task: 'Inspect a.ts', readonly: true };
-        return repeatTurn === 1
-          ? turn('tool_use', '', [
-              { id: 'rep_1', name: 'delegate_subagent', input: sameInput },
-              { id: 'rep_2', name: 'delegate_subagent', input: sameInput },
-              { id: 'rep_3', name: 'delegate_subagent', input: sameInput },
-            ])
-          : turn('end_turn', 'Repeat guarded.');
-      },
-    });
-    expect(repeatRes.ok).toBe(true);
-    expect(repeatSpawns).toBe(2);
-    expect(repeatRes.guardsTriggered).toContain('repeat-call-circuit-breaker');
-    expect(repeatRes.entries.some((e) => e.kind === 'tool_result' && e.toolCallId === 'rep_3' && (e.content ?? '').includes('[GUARD:repeat-call-circuit-breaker]'))).toBe(true);
-
-    // 5. Valid parallel batch of 2 distinct readonly subagents + denied writable subagent barrier
-    let inFlight = 0;
-    let maxInFlight = 0;
-    let writableSpawns = 0;
-    let parallelTurn = 0;
-    const approvals: string[] = [];
-    const parallelRes = await runAdaptiveAgentLoop({
-      prompt: 'Parallel readonly subagents', sessionId: 's_sub_parallel', model: FRONTIER, decision, diy: DIY,
-      permissionPolicy: 'strict', workspace: mem.ws,
-      awaitToolApproval: async (req) => { approvals.push(req.code); return { approved: false, reason: 'Denied write subagent' }; },
-      streamTurn: async (req) => {
-        if (req.sessionId.includes('-sub-')) {
-          if (req.messages[0]?.content.includes('WRITABLE_DENIED')) writableSpawns += 1;
-          inFlight += 1;
-          maxInFlight = Math.max(maxInFlight, inFlight);
-          await new Promise((r) => setTimeout(r, 20));
-          inFlight -= 1;
-          return turn('end_turn', `done:${req.messages[0]?.content}`);
-        }
-        parallelTurn += 1;
-        return parallelTurn === 1
-          ? turn('tool_use', '', [
-              { id: 'par_1', name: 'delegate_subagent', input: { role: 'ReaderA', task: 'Read a.ts', readonly: true } },
-              { id: 'par_2', name: 'delegate_subagent', input: { role: 'ReaderB', task: 'Read b.ts', readonly: true } },
-              { id: 'par_w', name: 'delegate_subagent', input: { role: 'Writer', task: 'WRITABLE_DENIED edit', readonly: false } },
-            ])
-          : turn('end_turn', 'Parallel done.');
-      },
-    });
-    expect(parallelRes.ok).toBe(true);
-    expect(maxInFlight).toBe(2);
-    expect(writableSpawns).toBe(0);
-    expect(approvals).toEqual(['DELEGATE_WRITE_SUBAGENT_APPROVAL']);
-    const toolResults = parallelRes.entries.filter((e) => e.kind === 'tool_result');
-    expect(toolResults.map((e) => e.toolCallId)).toEqual(['par_1', 'par_2', 'par_w']);
-    expect(toolResults[2]?.content).toContain('[USER_DENIED_APPROVAL]');
   });
 });

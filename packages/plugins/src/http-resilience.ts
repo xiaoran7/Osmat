@@ -90,15 +90,25 @@ export function redactUrlSecretsInMessage(rawMessage: string): string {
     .replace(/(https?:\/\/|wss?:\/\/)[^@\s/]+@/gi, '$1***@');
 }
 
+export function redactSecretInErrorText(rawMessage: string, secretToRedact?: string | null): string {
+  const urlRedacted = redactUrlSecretsInMessage(rawMessage);
+  const trimmedSecret = secretToRedact?.trim() ?? '';
+  if (trimmedSecret.length < 6) return urlRedacted;
+  return urlRedacted.replaceAll(trimmedSecret, '***');
+}
+
 export function describeFetchError(err: unknown, timeoutMs?: number): FetchErrorInfo {
   const visited = new Set<unknown>();
-  let cur: unknown = err;
-  let name = '';
+  const queue: Array<{ value: unknown; depth: number }> = [{ value: err, depth: 0 }];
+  let sawTimeoutName = false;
   let code = '';
   let specificMsg = '';
   let rootMsg = '';
 
-  for (let depth = 0; depth < 5 && cur && !visited.has(cur); depth += 1) {
+  while (queue.length > 0 && visited.size < 32) {
+    const next = queue.shift()!;
+    const cur = next.value;
+    if (!cur || visited.has(cur) || next.depth >= 8) continue;
     visited.add(cur);
     const rec = cur as {
       name?: unknown;
@@ -107,24 +117,23 @@ export function describeFetchError(err: unknown, timeoutMs?: number): FetchError
       cause?: unknown;
       errors?: unknown;
     };
-    if (!name && typeof rec.name === 'string' && rec.name) name = rec.name;
+    if (rec.name === 'TimeoutError' || rec.name === 'AbortError') sawTimeoutName = true;
     if (!code && typeof rec.code === 'string' && rec.code) code = rec.code;
     if (typeof rec.message === 'string' && rec.message.trim()) {
       const m = redactUrlSecretsInMessage(rec.message.trim());
       if (!rootMsg) rootMsg = m;
       if (m.toLowerCase() !== 'fetch failed') specificMsg = m;
     }
-    cur =
-      rec.cause !== undefined
-        ? rec.cause
-        : Array.isArray(rec.errors) && rec.errors.length > 0
-          ? rec.errors[0]
-          : undefined;
+    if (next.depth + 1 < 8) {
+      if (rec.cause !== undefined) queue.push({ value: rec.cause, depth: next.depth + 1 });
+      if (Array.isArray(rec.errors)) {
+        for (const inner of rec.errors) queue.push({ value: inner, depth: next.depth + 1 });
+      }
+    }
   }
 
   const timedOut =
-    name === 'TimeoutError' ||
-    name === 'AbortError' ||
+    sawTimeoutName ||
     code === 'ETIMEDOUT' ||
     code === 'UND_ERR_CONNECT_TIMEOUT' ||
     code === 'UND_ERR_HEADERS_TIMEOUT' ||
@@ -207,10 +216,16 @@ export interface IdempotentFetchParams {
 export async function fetchWithIdempotentRetry(params: IdempotentFetchParams): Promise<Response> {
   const method = (params.init.method ?? 'GET').toUpperCase();
   const isIdempotentRead = method === 'GET' || method === 'HEAD';
+  const rawMaxRetries = typeof params.maxRetries === 'number' && Number.isFinite(params.maxRetries)
+    ? params.maxRetries
+    : 1;
   const maxRetries = isIdempotentRead
-    ? Math.max(0, Math.min(3, Math.floor(params.maxRetries ?? 1)))
+    ? Math.max(0, Math.min(3, Math.floor(rawMaxRetries)))
     : 0;
-  const baseDelayMs = Math.max(0, Math.min(5_000, Math.round(params.retryBaseDelayMs ?? 200)));
+  const rawBaseDelayMs = typeof params.retryBaseDelayMs === 'number' && Number.isFinite(params.retryBaseDelayMs)
+    ? params.retryBaseDelayMs
+    : 200;
+  const baseDelayMs = Math.max(0, Math.min(5_000, Math.round(rawBaseDelayMs)));
 
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {

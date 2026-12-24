@@ -1,0 +1,555 @@
+/**
+ * Managed Persistent MCP Connection Pool & HTTP Session Cache (`mcp-pool.ts`):
+ * Keeps initialized stdio MCP child processes and Streamable HTTP `mcp-session-id`
+ * entries warm with bounded LRU capacity, unreferenced idle TTL timers, crash/timeout
+ * eviction, bounded HTTP DELETE teardown on eviction/disposal, and `fetchImpl` isolation.
+ *
+ * Author: Tanner
+ */
+import { spawn, type ChildProcess } from 'node:child_process';
+import { killProcessTreeSafe } from './process-tree.js';
+
+export interface McpPoolServerConfig {
+  name: string;
+  transport: 'stdio' | 'http';
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string;
+  url?: string;
+  headers?: Record<string, string>;
+  timeoutMs?: number;
+}
+
+export type McpInvokeResult = { ok: boolean; result?: unknown; error?: string };
+
+const MCP_PROTOCOL_VERSION = '2025-03-26';
+const DEFAULT_INIT_TIMEOUT_MS = 25_000;
+const DEFAULT_POOL_IDLE_TTL_MS = 120_000;
+const DEFAULT_MAX_STDIO_POOL_ENTRIES = 16;
+const DEFAULT_MAX_HTTP_SESSION_ENTRIES = 64;
+
+let poolIdleTtlMs = DEFAULT_POOL_IDLE_TTL_MS;
+let maxStdioPoolEntries = DEFAULT_MAX_STDIO_POOL_ENTRIES;
+let maxHttpSessionEntries = DEFAULT_MAX_HTTP_SESSION_ENTRIES;
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function extractMcpTextContent(result: unknown): string {
+  if (!isPlainRecord(result)) return JSON.stringify(result ?? null);
+  const content = result.content;
+  if (Array.isArray(content)) {
+    const parts = content
+      .map((item) => {
+        if (!isPlainRecord(item)) return String(item ?? '');
+        if (typeof item.text === 'string') return item.text;
+        return JSON.stringify(item);
+      })
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join('\n');
+  }
+  return JSON.stringify(result);
+}
+
+function canonicalEntries(rec?: Record<string, string>): [string, string][] {
+  if (!rec) return [];
+  return Object.entries(rec).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+export function buildMcpServerSignature(cfg: McpPoolServerConfig): string {
+  return JSON.stringify({
+    transport: cfg.transport,
+    command: cfg.command ?? '',
+    args: cfg.args ?? [],
+    cwd: cfg.cwd ?? '',
+    env: canonicalEntries(cfg.env),
+    url: cfg.url ?? '',
+    headers: canonicalEntries(cfg.headers),
+  });
+}
+
+interface PendingRpc {
+  resolve: (msg: Record<string, unknown>) => void;
+  reject: (err: Error) => void;
+}
+
+interface RefableStream {
+  ref?: () => void;
+  unref?: () => void;
+}
+
+function setChildRefState(child: ChildProcess, active: boolean): void {
+  const fn = active ? 'ref' : 'unref';
+  try { child[fn]?.(); } catch { /* ignore */ }
+  for (const s of [child.stdin, child.stdout, child.stderr] as (RefableStream | null | undefined)[]) {
+    try { s?.[fn]?.(); } catch { /* ignore */ }
+  }
+}
+
+export function terminateMcpChildTree(child: ChildProcess): void {
+  try { child.stdin?.end(); } catch { /* ignore */ }
+  void killProcessTreeSafe(child.pid ?? null, child).catch(() => undefined);
+}
+
+export class PooledStdioConnection {
+  readonly key: string;
+  readonly serverName: string;
+  readonly child: ChildProcess;
+  private stdoutBuf = '';
+  private stderrTail = '';
+  private nextId = 1;
+  private readonly pending = new Map<number, PendingRpc>();
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private inFlight = 0;
+  private closed = false;
+  private initialized = false;
+  private initPromise: Promise<void>;
+  private readonly onEvict: (conn: PooledStdioConnection) => void;
+
+  constructor(key: string, cfg: McpPoolServerConfig, onEvict: (conn: PooledStdioConnection) => void) {
+    this.key = key;
+    this.serverName = cfg.name;
+    this.onEvict = onEvict;
+    this.child = spawn(cfg.command!, cfg.args ?? [], {
+      cwd: cfg.cwd,
+      env: cfg.env ? { ...process.env, ...cfg.env } : process.env,
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    this.child.stdout?.on('data', (chunk: Buffer) => {
+      this.stdoutBuf += chunk.toString('utf8');
+      let nl = this.stdoutBuf.indexOf('\n');
+      while (nl !== -1) {
+        const line = this.stdoutBuf.slice(0, nl).trim();
+        this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
+        if (line.startsWith('{')) {
+          try {
+            const msg = JSON.parse(line);
+            if (isPlainRecord(msg) && typeof msg.id === 'number') {
+              const handler = this.pending.get(msg.id);
+              if (handler) {
+                this.pending.delete(msg.id);
+                handler.resolve(msg);
+              }
+            }
+          } catch { /* ignore log lines on stdout */ }
+        }
+        nl = this.stdoutBuf.indexOf('\n');
+      }
+    });
+
+    this.child.stderr?.on('data', (chunk: Buffer) => {
+      this.stderrTail = `${this.stderrTail}${chunk.toString('utf8')}`.slice(-2000);
+    });
+    this.child.stdin?.on('error', (err) => {
+      this.failAndEvict(`MCP stdio stdin error for "${this.serverName}": ${err.message}`);
+    });
+    this.child.stdout?.on('error', (err) => {
+      this.failAndEvict(`MCP stdio stdout error for "${this.serverName}": ${err.message}`);
+    });
+    this.child.once('error', (err) => {
+      this.failAndEvict(`Failed to spawn MCP server "${this.serverName}": ${err.message}`);
+    });
+    this.child.once('close', (code) => {
+      const detail = this.stderrTail ? `: ${this.stderrTail.trim().slice(0, 300)}` : '';
+      this.failAndEvict(`MCP stdio server "${this.serverName}" exited early (code=${code ?? -1})${detail}`);
+    });
+
+    this.initPromise = this.runInitialize(cfg.timeoutMs ?? DEFAULT_INIT_TIMEOUT_MS);
+    // Prevent unhandled rejection when all callers aborted before init failed.
+    this.initPromise.catch(() => undefined);
+  }
+
+  isAlive(): boolean {
+    if (
+      this.closed ||
+      this.child.exitCode !== null ||
+      this.child.signalCode !== null ||
+      this.child.killed ||
+      !(this.child.stdin && !this.child.stdin.destroyed && this.child.stdin.writable)
+    ) {
+      return false;
+    }
+    if (typeof this.child.pid === 'number') {
+      try {
+        process.kill(this.child.pid, 0);
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  isIdle(): boolean {
+    return this.inFlight === 0 && this.initialized;
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== null) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private armIdleTimer(): void {
+    this.clearIdleTimer();
+    if (this.closed || this.inFlight > 0 || !this.initialized) return;
+    setChildRefState(this.child, false);
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.inFlight === 0) this.dispose();
+    }, poolIdleTtlMs);
+    this.idleTimer.unref?.();
+  }
+
+  private sendFrame(obj: Record<string, unknown>): boolean {
+    if (!this.isAlive()) return false;
+    try {
+      this.child.stdin!.write(`${JSON.stringify(obj)}\n`);
+      return true;
+    } catch (err) {
+      this.failAndEvict(err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  }
+
+  private sendRpcRaw(rpcMethod: string, rpcParams: Record<string, unknown>): { id: number; promise: Promise<Record<string, unknown>> } {
+    const id = this.nextId++;
+    const promise = new Promise<Record<string, unknown>>((resolve, reject) => {
+      if (!this.isAlive()) {
+        reject(new Error(`MCP stdio server "${this.serverName}" is not running.`));
+        return;
+      }
+      this.pending.set(id, { resolve, reject });
+      if (!this.sendFrame({ jsonrpc: '2.0', id, method: rpcMethod, params: rpcParams })) {
+        this.pending.delete(id);
+        reject(new Error(`Failed to write to MCP stdio server "${this.serverName}".`));
+      }
+    });
+    return { id, promise };
+  }
+
+  private async runInitialize(initTimeoutMs: number): Promise<void> {
+    const initTimer = setTimeout(() => {
+      this.failAndEvict(`MCP stdio server "${this.serverName}" initialize timed out after ${initTimeoutMs}ms.`);
+    }, initTimeoutMs);
+    initTimer.unref?.();
+    try {
+      const { promise } = this.sendRpcRaw('initialize', {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: { name: 'osmat', version: '2.6.8' },
+      });
+      const initRes = await promise;
+      if (isPlainRecord(initRes.error)) {
+        const msg = String(initRes.error.message ?? 'MCP initialize failed');
+        this.failAndEvict(msg);
+        throw new Error(msg);
+      }
+      if (!this.sendFrame({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })) {
+        const msg = `Failed to send initialized notification to "${this.serverName}".`;
+        this.failAndEvict(msg);
+        throw new Error(msg);
+      }
+      this.initialized = true;
+      if (!this.closed && this.inFlight === 0) this.armIdleTimer();
+    } finally {
+      clearTimeout(initTimer);
+    }
+  }
+
+  async call(
+    method: 'tools/list' | 'tools/call',
+    params: Record<string, unknown>,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<McpInvokeResult> {
+    if (signal?.aborted) return { ok: false, error: 'MCP stdio request aborted.' };
+    this.clearIdleTimer();
+    this.inFlight += 1;
+    setChildRefState(this.child, true);
+
+    let callTimer: ReturnType<typeof setTimeout> | null = null;
+    let activeRpcId: number | null = null;
+    let settled = false;
+
+    return new Promise<McpInvokeResult>((resolveDone) => {
+      const finish = (res: McpInvokeResult) => {
+        if (settled) return;
+        settled = true;
+        if (callTimer !== null) { clearTimeout(callTimer); callTimer = null; }
+        signal?.removeEventListener('abort', onAbort);
+        this.inFlight = Math.max(0, this.inFlight - 1);
+        if (!this.closed && this.inFlight === 0 && this.initialized) this.armIdleTimer();
+        resolveDone(res);
+      };
+
+      const onAbort = () => {
+        if (activeRpcId !== null) {
+          this.pending.delete(activeRpcId);
+          activeRpcId = null;
+        }
+        finish({ ok: false, error: 'MCP stdio request aborted.' });
+      };
+
+      signal?.addEventListener('abort', onAbort, { once: true });
+      callTimer = setTimeout(() => {
+        const errMsg = `MCP stdio server "${this.serverName}" timed out after ${timeoutMs}ms.`;
+        this.failAndEvict(errMsg);
+        finish({ ok: false, error: errMsg });
+      }, timeoutMs);
+      callTimer.unref?.();
+
+      void (async () => {
+        try {
+          await this.initPromise;
+          if (settled) return;
+          const rpc = this.sendRpcRaw(method, params);
+          activeRpcId = rpc.id;
+          const callRes = await rpc.promise;
+          activeRpcId = null;
+          if (settled) return;
+          if (isPlainRecord(callRes.error)) {
+            finish({ ok: false, error: String(callRes.error.message ?? JSON.stringify(callRes.error)) });
+            return;
+          }
+          const isToolErr = isPlainRecord(callRes.result) && callRes.result.isError === true;
+          finish({
+            ok: !isToolErr,
+            result: callRes.result,
+            ...(isToolErr ? { error: extractMcpTextContent(callRes.result) } : {}),
+          });
+        } catch (err) {
+          finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
+        }
+      })();
+    });
+  }
+
+  failAndEvict(reason: string): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.clearIdleTimer();
+    this.onEvict(this);
+    const err = new Error(reason);
+    const waiters = [...this.pending.values()];
+    this.pending.clear();
+    for (const w of waiters) w.reject(err);
+    terminateMcpChildTree(this.child);
+  }
+
+  dispose(): void {
+    this.failAndEvict(`MCP stdio server "${this.serverName}" closed.`);
+  }
+}
+
+const stdioPool = new Map<string, PooledStdioConnection>();
+const scopeSignatures = new Map<string, Set<string>>();
+let exitHookRegistered = false;
+
+function ensureProcessExitCleanup(): void {
+  if (exitHookRegistered) return;
+  exitHookRegistered = true;
+  process.once('exit', () => {
+    if (process.platform === 'win32') {
+      for (const conn of [...stdioPool.values()]) {
+        try { conn.child.stdin?.end(); } catch { /* ignore */ }
+        try { conn.child.kill(); } catch { /* ignore */ }
+      }
+    }
+    disposeLocalMcpPool();
+  });
+}
+
+function evictStdioIfFull(): void {
+  while (stdioPool.size >= maxStdioPoolEntries) {
+    let victim: PooledStdioConnection | undefined;
+    for (const conn of stdioPool.values()) {
+      if (conn.isIdle()) { victim = conn; break; }
+    }
+    victim ??= stdioPool.values().next().value;
+    if (!victim) break;
+    victim.dispose();
+  }
+}
+
+export function acquireStdioConnection(cfg: McpPoolServerConfig): PooledStdioConnection {
+  ensureProcessExitCleanup();
+  const key = buildMcpServerSignature(cfg);
+  const existing = stdioPool.get(key);
+  if (existing) {
+    if (existing.isAlive()) {
+      stdioPool.delete(key);
+      stdioPool.set(key, existing);
+      return existing;
+    }
+    existing.dispose();
+  }
+  evictStdioIfFull();
+  const conn = new PooledStdioConnection(key, cfg, (dead) => {
+    if (stdioPool.get(dead.key) === dead) stdioPool.delete(dead.key);
+  });
+  stdioPool.set(key, conn);
+  return conn;
+}
+
+export interface CachedHttpSession {
+  sessionId?: string;
+  nextId: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  teardown?: (sessionId: string) => void;
+}
+
+export interface HttpSessionPool {
+  epoch: number;
+  sessions: Map<string, CachedHttpSession>;
+  inFlightInit: Map<string, Promise<{ ok: boolean; session?: CachedHttpSession; error?: string }>>;
+}
+
+function createHttpSessionPool(): HttpSessionPool {
+  return { epoch: 0, sessions: new Map(), inFlightInit: new Map() };
+}
+
+const defaultHttpSessionPool = createHttpSessionPool();
+let customHttpSessionPools = new WeakMap<typeof fetch, HttpSessionPool>();
+const activeCustomPoolRefs = new Set<WeakRef<HttpSessionPool>>();
+
+export function getHttpSessionPool(fetchImpl?: typeof fetch): HttpSessionPool {
+  if (!fetchImpl) return defaultHttpSessionPool;
+  let pool = customHttpSessionPools.get(fetchImpl);
+  if (!pool) {
+    pool = createHttpSessionPool();
+    customHttpSessionPools.set(fetchImpl, pool);
+    activeCustomPoolRefs.add(new WeakRef(pool));
+  }
+  return pool;
+}
+
+export function deleteHttpSessionEntry(
+  cache: Map<string, CachedHttpSession>,
+  key: string,
+  sendDelete = true,
+): void {
+  const entry = cache.get(key);
+  if (!entry) return;
+  if (entry.timer) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  cache.delete(key);
+  if (sendDelete && entry.sessionId && entry.teardown) {
+    try { entry.teardown(entry.sessionId); } catch { /* best-effort teardown */ }
+  }
+}
+
+export function armHttpSessionIdleTimer(
+  cache: Map<string, CachedHttpSession>,
+  key: string,
+  entry: CachedHttpSession,
+): void {
+  if (entry.timer) clearTimeout(entry.timer);
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    if (cache.get(key) === entry) deleteHttpSessionEntry(cache, key, true);
+  }, poolIdleTtlMs);
+  entry.timer.unref?.();
+}
+
+export function setHttpSessionEntry(
+  cache: Map<string, CachedHttpSession>,
+  key: string,
+  sessionId?: string,
+  teardown?: (sessionId: string) => void,
+): CachedHttpSession {
+  deleteHttpSessionEntry(cache, key, true);
+  while (cache.size >= maxHttpSessionEntries) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    deleteHttpSessionEntry(cache, oldestKey, true);
+  }
+  const entry: CachedHttpSession = { sessionId, nextId: 2, timer: null, teardown };
+  cache.set(key, entry);
+  armHttpSessionIdleTimer(cache, key, entry);
+  return entry;
+}
+
+function clearHttpPool(pool: HttpSessionPool): void {
+  pool.epoch += 1;
+  for (const key of [...pool.sessions.keys()]) {
+    deleteHttpSessionEntry(pool.sessions, key, true);
+  }
+  pool.inFlightInit.clear();
+}
+
+function isSignatureReferencedByOtherScope(sig: string, excludeScopeKey: string): boolean {
+  for (const [otherKey, sigs] of scopeSignatures) {
+    if (otherKey !== excludeScopeKey && sigs.has(sig)) return true;
+  }
+  return false;
+}
+
+function evictSignatureFromPools(sig: string): void {
+  const conn = stdioPool.get(sig);
+  if (conn) conn.dispose();
+
+  defaultHttpSessionPool.inFlightInit.delete(sig);
+  deleteHttpSessionEntry(defaultHttpSessionPool.sessions, sig, true);
+
+  for (const ref of [...activeCustomPoolRefs]) {
+    const pool = ref.deref();
+    if (!pool) {
+      activeCustomPoolRefs.delete(ref);
+      continue;
+    }
+    pool.inFlightInit.delete(sig);
+    deleteHttpSessionEntry(pool.sessions, sig, true);
+  }
+}
+
+export function reconcileMcpPoolScope(scopeKey: string, activeSignatures: Iterable<string>): void {
+  const prev = scopeSignatures.get(scopeKey);
+  const next = new Set(activeSignatures);
+  if (next.size > 0) {
+    scopeSignatures.set(scopeKey, next);
+  } else {
+    scopeSignatures.delete(scopeKey);
+  }
+  if (!prev) return;
+  for (const sig of prev) {
+    if (!next.has(sig) && !isSignatureReferencedByOtherScope(sig, scopeKey)) {
+      evictSignatureFromPools(sig);
+    }
+  }
+}
+
+export function disposeLocalMcpPool(): void {
+  scopeSignatures.clear();
+  for (const conn of [...stdioPool.values()]) conn.dispose();
+  stdioPool.clear();
+  clearHttpPool(defaultHttpSessionPool);
+  for (const ref of [...activeCustomPoolRefs]) {
+    const pool = ref.deref();
+    if (pool) clearHttpPool(pool);
+  }
+  activeCustomPoolRefs.clear();
+  customHttpSessionPools = new WeakMap<typeof fetch, HttpSessionPool>();
+}
+
+export function configureLocalMcpPool(options?: {
+  idleTtlMs?: number;
+  maxStdioEntries?: number;
+  maxHttpEntries?: number;
+}): void {
+  poolIdleTtlMs = options?.idleTtlMs && options.idleTtlMs > 0 ? options.idleTtlMs : DEFAULT_POOL_IDLE_TTL_MS;
+  maxStdioPoolEntries = options?.maxStdioEntries && options.maxStdioEntries > 0 ? options.maxStdioEntries : DEFAULT_MAX_STDIO_POOL_ENTRIES;
+  maxHttpSessionEntries = options?.maxHttpEntries && options.maxHttpEntries > 0 ? options.maxHttpEntries : DEFAULT_MAX_HTTP_SESSION_ENTRIES;
+}
+
+export function getLocalMcpPoolStats(fetchImpl?: typeof fetch): { stdioCount: number; httpCount: number } {
+  const httpPool = fetchImpl ? customHttpSessionPools.get(fetchImpl) : defaultHttpSessionPool;
+  return { stdioCount: stdioPool.size, httpCount: httpPool?.sessions.size ?? 0 };
+}

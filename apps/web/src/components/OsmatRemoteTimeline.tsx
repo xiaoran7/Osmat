@@ -7,7 +7,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { MagpieSessionRouteResponse } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
-import { buildSiblingBranchIndex, getSessionActiveBranchEntries } from '../state/productSessionTree';
+import { buildSiblingBranchIndex, getSessionActiveBranchEntries, type BranchSiblingInfo } from '../state/productSessionTree';
+import { isMissingModelErrorText } from '../state/productRunStreamProcessor';
 import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
@@ -31,10 +32,13 @@ import {
   MessageActionRow,
   ThinkingBlock,
   ToolGroupCard,
+  type MergedToolItem,
   type TimelineBlock,
 } from './TimelineToolGroupCard';
 
 const INITIAL_WINDOW_BLOCKS = 48;
+const EMPTY_TOOL_ITEMS: MergedToolItem[] = [];
+const EMPTY_THINKING_SEGMENTS: string[] = [];
 
 export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   store,
@@ -42,12 +46,14 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   dovetPlugin: _dovetPlugin,
   isMobile,
   chatPrefs,
+  onOpenModelSettings,
 }: {
   store: OsmatProductStore;
   magpiePlugin?: MagpiePluginStore;
   dovetPlugin?: DovetPluginStore;
   isMobile: boolean;
   chatPrefs?: OsmatChatUiPrefs;
+  onOpenModelSettings?: () => void;
 }) {
   const { locale, t } = useI18n();
   const timelineRef = useRef<HTMLDivElement | null>(null);
@@ -66,7 +72,12 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   const session = store.activeSession;
   const sessionId = session?.sessionId ?? '';
   const allEntries = session?.entries ?? [];
-  const siblingBranches = useMemo(() => buildSiblingBranchIndex(allEntries), [allEntries]);
+  const prevSiblingBranchesRef = useRef<Map<string, BranchSiblingInfo>>(new Map());
+  const siblingBranches = useMemo(() => {
+    const next = buildSiblingBranchIndex(allEntries, prevSiblingBranchesRef.current);
+    prevSiblingBranchesRef.current = next;
+    return next;
+  }, [allEntries]);
   const entries = useMemo(
     () => getSessionActiveBranchEntries(allEntries, session?.activeLeafId),
     [allEntries, session?.activeLeafId],
@@ -90,18 +101,24 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   }, [magpieEnabled, fetchMagpieRoute, sessionId, isStreamingSession, entries.length]);
 
   // Use boolean `isStreamingSession` instead of `liveRun` object so historical timeline never rebuilds per SSE token!
-  const blocks = useMemo(
-    () => buildTimelineBlocks(entries, isStreamingSession, mergeAdjacentTools),
-    [entries, isStreamingSession, mergeAdjacentTools],
-  );
+  const prevBlocksRef = useRef<TimelineBlock[]>([]);
+  const blocks = useMemo(() => {
+    const next = buildTimelineBlocks(entries, isStreamingSession, mergeAdjacentTools, prevBlocksRef.current);
+    prevBlocksRef.current = next;
+    return next;
+  }, [entries, isStreamingSession, mergeAdjacentTools]);
   const modelById = useMemo(() => new Map(store.models.map((m) => [m.id, m])), [store.models]);
   const findQuery = store.findInChatOpen ? store.findInChatQuery.trim() : '';
   const visibleBlocks = useMemo(() => {
     const filteredByPref: TimelineBlock[] = blocks.flatMap((b): TimelineBlock[] => {
       if (b.kind !== 'tool_group') return [b];
-      const nextItems = showToolActivity ? b.items : [];
-      const nextThinking = showReasoning ? (b.thinkingSegments ?? []) : [];
-      if (nextItems.length === 0 && nextThinking.length === 0) return [];
+      const nextItems = showToolActivity || b.items.length === 0 ? b.items : EMPTY_TOOL_ITEMS;
+      const nextThinking = showReasoning || !b.thinkingSegments || b.thinkingSegments.length === 0
+        ? b.thinkingSegments
+        : EMPTY_THINKING_SEGMENTS;
+      const hasThinking = Boolean(nextThinking && nextThinking.length > 0);
+      if (nextItems.length === 0 && !hasThinking) return [];
+      if (nextItems === b.items && nextThinking === b.thinkingSegments) return [b];
       return [{ ...b, items: nextItems, thinkingSegments: nextThinking }];
     });
     if (!findQuery) return filteredByPref;
@@ -109,7 +126,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     return filteredByPref.filter((b) =>
       b.kind === 'tool_group'
         ? b.items.some((i) => `${i.toolName} ${i.argSummary} ${i.outputText}`.toLowerCase().includes(q)) ||
-          (b.thinkingSegments ?? []).some((seg) => seg.toLowerCase().includes(q))
+          (b.thinkingSegments ?? EMPTY_THINKING_SEGMENTS).some((seg) => seg.toLowerCase().includes(q))
         : `${b.entry.content ?? ''} ${showReasoning ? (b.entry.thinking ?? '') : ''} ${b.entry.title ?? ''}`.toLowerCase().includes(q),
     );
   }, [blocks, findQuery, showReasoning, showToolActivity]);
@@ -123,8 +140,10 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   }, [visibleBlocks]);
 
   const sessionScopeKey = session ? `local:${session.sessionId}` : '';
+  const activeJumpTarget = store.searchJumpTarget?.sessionId === sessionId ? store.searchJumpTarget : null;
+  const activeHighlightQuery = findQuery || activeJumpTarget?.query || '';
   // While reading, keep the first rendered block fixed as new turns arrive.
-  const hiddenEarlierCount = findQuery ? 0 : Math.min(
+  const hiddenEarlierCount = (findQuery || activeJumpTarget) ? 0 : Math.min(
     readHistoryStart(sessionScopeKey) ?? visibleBlocks.length,
     Math.max(0, visibleBlocks.length - windowLimit),
   );
@@ -146,22 +165,95 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     sessionScopeKey,
     hasItems: turns.length > 0 || isStreamingSession,
     isLoading: store.sessionHistory === 'loading' && !entries.length,
-    isSearchActive: Boolean(findQuery),
+    isSearchActive: Boolean(findQuery) || Boolean(activeJumpTarget),
     contentVersion,
     submission: liveRun?.submittedEntryId,
     historyStart: hiddenEarlierCount,
   });
+
+  const scrolledJumpKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (!activeJumpTarget) {
+      scrolledJumpKeyRef.current = '';
+      return;
+    }
+    const jumpKey = `${activeJumpTarget.sessionId}:${activeJumpTarget.entryId}`;
+    if (scrolledJumpKeyRef.current === jumpKey) return;
+    const container = timelineRef.current;
+    if (!container) return;
+    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(activeJumpTarget.entryId)
+      : activeJumpTarget.entryId.replace(/"/g, '\\"');
+    const targetEl = container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`);
+    if (!targetEl) return;
+    scrolledJumpKeyRef.current = jumpKey;
+    const reduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    targetEl.scrollIntoView({ block: 'center', behavior: reduced ? 'instant' : 'smooth' });
+  }, [activeJumpTarget, entries.length, visibleBlocks.length]);
   const expandHistory = (start: number) => {
     viewportStage.keepHistoryPosition(start);
     setWindowLimit(visibleBlocks.length - start);
     setExpandClicks(count => count + 1);
   };
 
+  const findStatusAnnouncement = !findQuery
+    ? ''
+    : visibleBlocks.length === 0
+      ? (locale === 'en' ? `No matches for "${findQuery}"` : `未在当前对话中找到与 "${findQuery}" 匹配的内容`)
+      : (locale === 'en'
+        ? `${visibleBlocks.length} ${visibleBlocks.length === 1 ? 'match' : 'matches'} for "${findQuery}"`
+        : `找到 ${visibleBlocks.length} 条与 "${findQuery}" 匹配的内容`);
+  const [announcedFindStatus, setAnnouncedFindStatus] = useState(findStatusAnnouncement);
+  useEffect(() => {
+    if (!findStatusAnnouncement) {
+      setAnnouncedFindStatus('');
+      return;
+    }
+    const timer = globalThis.setTimeout(() => setAnnouncedFindStatus(findStatusAnnouncement), 250);
+    return () => globalThis.clearTimeout(timer);
+  }, [findStatusAnnouncement]);
+
+  const switchSessionBranchLeaf = store.switchSessionBranchLeaf;
+  const editUserEntryAndRerun = store.editUserEntryAndRerun;
+  const regenerateFromEntry = store.regenerateFromEntry;
+  const retryLastTurn = store.retryLastTurn;
+
+  const handleSwitchBranch = useCallback(
+    (leafId: string) => {
+      if (sessionId) void switchSessionBranchLeaf?.(sessionId, leafId);
+    },
+    [sessionId, switchSessionBranchLeaf],
+  );
+  const stableSwitchBranch = switchSessionBranchLeaf ? handleSwitchBranch : undefined;
+
+  const handleUserRetryEntry = useCallback(
+    (entryId: string, content: string) => {
+      void editUserEntryAndRerun?.(entryId, content);
+    },
+    [editUserEntryAndRerun],
+  );
+  const stableUserRetryEntry = editUserEntryAndRerun ? handleUserRetryEntry : undefined;
+
+  const handleAssistantRegenerateEntry = useCallback(
+    (entryId: string) => {
+      void regenerateFromEntry?.(entryId);
+    },
+    [regenerateFromEntry],
+  );
+  const stableAssistantRegenerateEntry = regenerateFromEntry ? handleAssistantRegenerateEntry : undefined;
+
+  const handleRetryLastTurn = useCallback(() => {
+    void retryLastTurn?.();
+  }, [retryLastTurn]);
+  const stableRetryLastTurn = retryLastTurn ? handleRetryLastTurn : undefined;
+
   if (!session) return null;
 
   const renderBlock = (block: TimelineBlock, showActions: boolean, durationMs?: number) => {
     if (block.kind === 'tool_group') {
-      return (
+      const matchedToolHit = activeJumpTarget && block.items.some((i) => i.id === activeJumpTarget.entryId);
+      const card = (
         <ToolGroupCard
           key={block.id}
           items={block.items}
@@ -171,8 +263,18 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
           onQuote={store.addQuote}
         />
       );
+      if (matchedToolHit) {
+        return (
+          <div key={block.id} data-message-id={activeJumpTarget.entryId} className="search-hit-target search-hit-tool-wrap">
+            {card}
+          </div>
+        );
+      }
+      return card;
     }
     const entry = block.entry;
+    const isJumpHit = activeJumpTarget?.entryId === entry.id;
+    const entryHighlightQuery = isJumpHit ? activeHighlightQuery : findQuery;
     const timeText = showTimestamps ? formatEntryTime(entry.timestamp) : '';
 
     if (entry.kind === 'user') {
@@ -190,7 +292,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
             </div>
           ) : null}
           {isEditing || Boolean(text.trim()) ? (
-            <article className="remote-message user">
+            <article className={`remote-message user${isJumpHit ? ' search-hit-target' : ''}`}>
               {isEditing ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%' }}>
                   <textarea
@@ -230,7 +332,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
                   </div>
                 </div>
               ) : (
-                <div className="remote-message-body" style={{ whiteSpace: 'pre-wrap' }}>{highlightMatch(text, findQuery)}</div>
+                <div className="remote-message-body" style={{ whiteSpace: 'pre-wrap' }}>{highlightMatch(text, entryHighlightQuery)}</div>
               )}
             </article>
           ) : null}
@@ -244,8 +346,8 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
               timestampLabel={formatEntryTime(entry.timestamp)}
               retryDisabled={isStreamingSession}
               branchSiblingInfo={siblingBranches.get(entry.id) ?? null}
-              onSwitchBranch={store.switchSessionBranchLeaf ? (leafId) => void store.switchSessionBranchLeaf?.(session.sessionId, leafId) : undefined}
-              onRetry={store.editUserEntryAndRerun && text.trim() ? () => void store.editUserEntryAndRerun?.(entry.id, text) : undefined}
+              onSwitchBranch={stableSwitchBranch}
+              onRetryEntry={text.trim() ? stableUserRetryEntry : undefined}
             />
           ) : null}
         </div>
@@ -281,7 +383,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     }
 
     return (
-      <article key={entry.id} data-message-id={entry.id} className="remote-message assistant">
+      <article key={entry.id} data-message-id={entry.id} className={`remote-message assistant${isJumpHit ? ' search-hit-target' : ''}`}>
         {timeText ? (
           <div className="remote-turn-tag">{modelName} · {timeText}</div>
         ) : null}
@@ -289,7 +391,14 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
           {showInlineThinking && entry.thinking ? (
             <ThinkingBlock title={locale === 'en' ? 'Reasoning' : '思考过程'} text={entry.thinking} />
           ) : null}
-          {bodyText.trim() ? <MarkdownView content={bodyText} findQuery={findQuery} keyPrefix={entry.id} /> : null}
+          {bodyText.trim() ? <MarkdownView content={bodyText} findQuery={entryHighlightQuery} keyPrefix={entry.id} /> : null}
+          {onOpenModelSettings && isMissingModelErrorText(bodyText) ? (
+            <div style={{ display: 'flex', justifyContent: 'flex-start', marginTop: 8 }}>
+              <button type="button" className="btn btn-compact btn-primary" onClick={onOpenModelSettings}>
+                {t.openModelSettingsAction}
+              </button>
+            </div>
+          ) : null}
           {entry.dagSnapshot && entry.dagSnapshot.length > 0 ? (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
               {entry.dagSnapshot.map((node) => <span key={node.id} className="pill">{labelDagCategory(node.category)} · {node.title} · {labelDagStatus(node.status)}</span>)}
@@ -300,25 +409,49 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
               {locale === 'en' ? 'Changes verified automatically' : '修改已通过自动核验'}
             </div>
           ) : null}
-          {showActions && <footer className="message-footer">
-            <MessageActionRow
-              content={bodyText}
-              quoteLabel={modelName}
-              entryId={entry.id}
-              timestampLabel={formatEntryTime(entry.timestamp)}
-              modelLabel={modelName}
-              retryDisabled={isStreamingSession}
-              branchSiblingInfo={siblingBranches.get(entry.id) ?? null}
-              onSwitchBranch={store.switchSessionBranchLeaf ? (leafId) => void store.switchSessionBranchLeaf?.(session.sessionId, leafId) : undefined}
-              onRetry={
-                store.regenerateFromEntry
-                  ? () => void store.regenerateFromEntry?.(entry.id)
-                  : isLatestAssistant && store.retryLastTurn
-                    ? () => void store.retryLastTurn?.()
-                    : undefined
-              }
-            />
-            {durationMs !== undefined ? <TurnDuration durationMs={durationMs} isEn={locale === 'en'} /> : null}
+          {(showActions || isJumpHit) && <footer className="message-footer">
+            {showActions ? (
+              <MessageActionRow
+                content={bodyText}
+                quoteLabel={modelName}
+                entryId={entry.id}
+                timestampLabel={formatEntryTime(entry.timestamp)}
+                modelLabel={modelName}
+                retryDisabled={isStreamingSession}
+                branchSiblingInfo={siblingBranches.get(entry.id) ?? null}
+                onSwitchBranch={stableSwitchBranch}
+                onRetryEntry={stableAssistantRegenerateEntry}
+                onRetry={!stableAssistantRegenerateEntry && isLatestAssistant ? stableRetryLastTurn : undefined}
+              />
+            ) : siblingBranches.has(entry.id) ? (
+              <MessageActionRow
+                content={bodyText}
+                quoteLabel={modelName}
+                entryId={entry.id}
+                compact
+                timestampLabel={formatEntryTime(entry.timestamp)}
+                modelLabel={modelName}
+                retryDisabled={isStreamingSession}
+                branchSiblingInfo={siblingBranches.get(entry.id) ?? null}
+                onSwitchBranch={stableSwitchBranch}
+              />
+            ) : null}
+            {durationMs !== undefined && showActions ? <TurnDuration durationMs={durationMs} isEn={locale === 'en'} /> : null}
+            {isJumpHit ? (
+              <span className="search-hit-badge">
+                <span>{locale === 'en' ? 'Search match' : '搜索定位结果'}</span>
+                {store.clearSearchJumpTarget ? (
+                  <button
+                    type="button"
+                    className="search-hit-dismiss"
+                    aria-label={locale === 'en' ? 'Clear search highlight' : '清除搜索定位'}
+                    onClick={() => store.clearSearchJumpTarget?.()}
+                  >
+                    <IconClose size={11} />
+                  </button>
+                ) : null}
+              </span>
+            ) : null}
           </footer>}
           {showSuggestedReplies && isLatestAssistant && !findQuery ? (
             <div className="timeline-followup-row">
@@ -365,6 +498,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   return (
     <>
       <div ref={timelineRef} className="remote-timeline" aria-label="Timeline">
+        <div role="status" aria-live="polite" aria-atomic="true" className="visually-hidden">{announcedFindStatus}</div>
         {!entries.length && !liveRun && store.sessionHistory === 'loading' ? (
           <div className="ah-rendering-stage" role="status" aria-busy="true">
             <span className="osmat-text-shimmer is-inline">{locale === 'en' ? 'Loading conversation…' : '正在加载对话…'}</span>
@@ -385,7 +519,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
               value={store.findInChatQuery} onChange={(e) => store.setFindInChatQuery(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); store.setFindInChatOpen(false); } }}
             />
-            {findQuery ? <span className="pill tabular">{visibleBlocks.length}</span> : null}
+            {findQuery ? <span className="pill tabular" aria-hidden="true">{visibleBlocks.length}</span> : null}
             {store.findInChatQuery ? <button type="button" className="remote-search-clear" aria-label={t.cancelBtn} onClick={() => store.setFindInChatQuery('')}><IconClose size={12} /></button> : null}
             <button type="button" className="btn btn-compact" style={{ minHeight: 28, padding: '0 9px' }} onClick={() => store.setFindInChatOpen(false)}>{t.closeMenu}</button>
           </div>

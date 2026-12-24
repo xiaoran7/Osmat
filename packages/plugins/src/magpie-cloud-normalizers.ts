@@ -15,7 +15,7 @@ export function asObj(v: unknown): Record<string, unknown> {
 }
 
 export function asNum(v: unknown, fallback = 0): number {
-  const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v) : Number.NaN;
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v) : Number.NaN;
   return Number.isFinite(n) ? n : fallback;
 }
 
@@ -38,21 +38,21 @@ export function normalizeQuotaWindow(raw: unknown): MagpieQuotaWindow {
   const amount = asOptNum(o.amount);
   const limit = asOptNum(o.limit ?? o.total);
   const display = asStr(o.display) || undefined;
-  const resetsAt = asStr(o.resets_at ?? o.resetsAt ?? o.reset_at) || undefined;
+  const resetsAt = nonEmptyStr(o.resets_at) || nonEmptyStr(o.resetsAt) || nonEmptyStr(o.reset_at) || undefined;
   const resetInSec = asOptNum(o.reset_in_sec ?? o.resetInSec ?? o.resetSecs);
   const explicitUsedPct = asOptNum(o.used_pct ?? o.usedPct ?? o.percent_used);
   const explicitRemPct = asOptNum(o.remaining_pct ?? o.remainingPct ?? o.percent_remaining);
+  const ratioNumerator = amount ?? rawUsed;
   const usedPct =
     explicitUsedPct ??
-    (rawUsed !== undefined && rawUsed >= 0 && rawUsed <= 100 &&
-      (amount !== undefined || limit === undefined || display !== undefined || resetsAt !== undefined || resetInSec !== undefined)
-      ? rawUsed
-      : rawUsed !== undefined && limit !== undefined && limit > 0
-        ? Math.max(0, Math.min(100, (rawUsed / limit) * 100))
+    (ratioNumerator !== undefined && limit !== undefined && limit > 0
+      ? Math.max(0, Math.min(100, (ratioNumerator / limit) * 100))
+      : limit === undefined && amount === undefined && rawUsed !== undefined && rawUsed >= 0 && rawUsed <= 100
+        ? rawUsed
         : undefined);
   const remainingPct = explicitRemPct ?? (usedPct !== undefined ? Math.max(0, Math.min(100, 100 - usedPct)) : undefined);
   return {
-    label: asStr(o.label ?? o.name ?? o.window) || undefined,
+    label: nonEmptyStr(o.label) || nonEmptyStr(o.name) || nonEmptyStr(o.window) || undefined,
     usedPct,
     remainingPct,
     used: amount ?? rawUsed,
@@ -72,24 +72,44 @@ export function normalizeQuotaCard(raw: unknown, idx: number): MagpieQuotaCard {
   const rawWins = Array.isArray(o.windows) ? o.windows : Array.isArray(o.bars) ? o.bars : [];
   const windows = rawWins.map(normalizeQuotaWindow);
   const primaryWin = windows.find((w) => !w.aside) ?? windows[0];
-  const usedPct = asOptNum(o.used_pct ?? o.usedPct) ?? primaryWin?.usedPct;
+  const explicitCardUsedPct = asOptNum(o.used_pct ?? o.usedPct);
+  const explicitCardRemPct = asOptNum(o.remaining_pct ?? o.remainingPct);
+  const usedPct = explicitCardUsedPct ?? primaryWin?.usedPct;
   const remainingPct =
-    asOptNum(o.remaining_pct ?? o.remainingPct) ??
-    primaryWin?.remainingPct ??
-    (usedPct !== undefined ? Math.max(0, Math.min(100, 100 - usedPct)) : undefined);
-  const provider = asStr(o.provider ?? o.kind ?? o.vendor, 'unknown');
-  const alias = asStr(o.alias) || undefined;
-  const account = asStr(o.account ?? o.email ?? o.account_name ?? o.user) || undefined;
-  const kind = asStr(o.kind) || undefined;
+    explicitCardRemPct ??
+    (explicitCardUsedPct !== undefined
+      ? Math.max(0, Math.min(100, 100 - explicitCardUsedPct))
+      : primaryWin?.remainingPct ??
+        (usedPct !== undefined ? Math.max(0, Math.min(100, 100 - usedPct)) : undefined));
+  const provider = nonEmptyStr(o.provider) || nonEmptyStr(o.kind) || nonEmptyStr(o.vendor) || 'unknown';
+  const alias = nonEmptyStr(o.alias) || undefined;
+  const account =
+    nonEmptyStr(o.account) ||
+    nonEmptyStr(o.email) ||
+    nonEmptyStr(o.account_name) ||
+    nonEmptyStr(o.user) ||
+    undefined;
+  const kind = nonEmptyStr(o.kind) || undefined;
   const balance = asStr(o.balance) || undefined;
   const error = asStr(o.error) || undefined;
   const notReadYet = Boolean(error && /not read yet/i.test(error));
   return {
-    id: asStr(o.id ?? o.key ?? o.account_id) || `${provider}_${alias ?? account ?? idx}_${kind ?? 'card'}_${idx}`,
+    id:
+      nonEmptyStr(o.id) ||
+      nonEmptyStr(o.key) ||
+      nonEmptyStr(o.account_id) ||
+      `${provider}_${alias ?? account ?? idx}_${kind ?? 'card'}_${idx}`,
     provider,
     account,
     alias,
-    label: asStr(o.label ?? o.title ?? o.name ?? alias ?? account ?? provider, `Quota #${idx + 1}`),
+    label:
+      nonEmptyStr(o.label) ||
+      nonEmptyStr(o.title) ||
+      nonEmptyStr(o.name) ||
+      alias ||
+      account ||
+      provider ||
+      `Quota #${idx + 1}`,
     plan: asStr(o.plan ?? o.tier) || undefined,
     kind,
     balance,
@@ -97,7 +117,7 @@ export function normalizeQuotaCard(raw: unknown, idx: number): MagpieQuotaCard {
     status: asStr(o.status ?? o.state) || undefined,
     usedPct,
     remainingPct,
-    resetsAt: asStr(o.resets_at ?? o.resetsAt) || primaryWin?.resetsAt,
+    resetsAt: nonEmptyStr(o.resets_at) || nonEmptyStr(o.resetsAt) || primaryWin?.resetsAt,
     windows,
     stale: Boolean(o.stale),
     notReadYet: notReadYet || undefined,
@@ -106,11 +126,27 @@ export function normalizeQuotaCard(raw: unknown, idx: number): MagpieQuotaCard {
   };
 }
 
+export function resolveUsageTotalTokens(
+  raw: Record<string, unknown>,
+  input: number,
+  output: number,
+  cacheRead: number,
+  cacheWrite = 0,
+): number {
+  const explicit = asOptNum(raw.total_tokens ?? raw.totalTokens ?? raw.tokens);
+  if (explicit !== undefined) return explicit;
+  if (raw.separate_cache === true || raw.separateCache === true || cacheWrite > 0 || cacheRead > input) {
+    return input + output + cacheRead + cacheWrite;
+  }
+  return input + output;
+}
+
 function normalizeBucketItem(key: string, val: unknown): MagpieUsageBucket {
   const o = asObj(val);
   const input = asNum(o.input_tokens ?? o.inputTokens ?? o.input);
   const output = asNum(o.output_tokens ?? o.outputTokens ?? o.output);
   const cacheRead = asNum(o.cache_read_tokens ?? o.cacheReadTokens ?? o.cache_read);
+  const cacheWrite = asNum(o.cache_write_tokens ?? o.cacheWriteTokens ?? o.cache_write);
   return {
     key,
     label: asStr(o.label ?? o.name, key),
@@ -118,7 +154,7 @@ function normalizeBucketItem(key: string, val: unknown): MagpieUsageBucket {
     inputTokens: input,
     outputTokens: output,
     cacheReadTokens: cacheRead,
-    totalTokens: asNum(o.total_tokens ?? o.totalTokens ?? o.tokens, input + output + cacheRead),
+    totalTokens: resolveUsageTotalTokens(o, input, output, cacheRead, cacheWrite),
     costUsd: asNum(o.cost_usd ?? o.costUsd ?? o.cost),
     errors: asOptNum(o.errors),
   };
@@ -141,23 +177,48 @@ export function parseMcpRpcResponse(
   res: { json: unknown | null; text: string },
   expectedId: string,
 ): Record<string, unknown> {
-  let rpcObj = asObj(res.json);
-  if (!res.json && res.text.includes('data:')) {
-    const dataLines = res.text
+  if (res.json !== null) return asObj(res.json);
+  if (!res.text.includes('data:')) return {};
+
+  const candidates: Array<Record<string, unknown>> = [];
+  const blocks = res.text.split(/\r?\n\r?\n/);
+  for (const block of blocks) {
+    const dataLines = block
       .split(/\r?\n/)
       .filter((l) => l.startsWith('data:'))
-      .map((l) => l.slice(5).trim());
-    for (let i = dataLines.length - 1; i >= 0; i -= 1) {
-      try {
-        const cand = asObj(JSON.parse(dataLines[i]!));
-        if (cand.id === expectedId || 'result' in cand || 'error' in cand) return cand;
-        if (Object.keys(rpcObj).length === 0) rpcObj = cand;
-      } catch {
-        /* ignore malformed SSE line */
+      .map((l) => l.slice(5).replace(/^ /, ''));
+    if (dataLines.length === 0) continue;
+    try {
+      const parsed = asObj(JSON.parse(dataLines.join('\n')));
+      if (Object.keys(parsed).length > 0) candidates.push(parsed);
+      continue;
+    } catch {
+      /* fall through to per-line parsing for compact no-blank-line SSE streams */
+    }
+    if (dataLines.length > 1) {
+      for (const line of dataLines) {
+        try {
+          const parsed = asObj(JSON.parse(line.trim()));
+          if (Object.keys(parsed).length > 0) candidates.push(parsed);
+        } catch {
+          /* ignore malformed SSE line */
+        }
       }
     }
   }
-  return rpcObj;
+
+  let matchedIdFrame: Record<string, unknown> | null = null;
+  let idlessResultFrame: Record<string, unknown> | null = null;
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    const cand = candidates[i]!;
+    const hasExplicitId = cand.id !== undefined && cand.id !== null;
+    if (hasExplicitId && String(cand.id) !== expectedId) continue;
+    const hasPayload = 'result' in cand || 'error' in cand;
+    if (hasExplicitId && hasPayload) return cand;
+    if (hasExplicitId && !matchedIdFrame) matchedIdFrame = cand;
+    if (!hasExplicitId && hasPayload && !idlessResultFrame) idlessResultFrame = cand;
+  }
+  return matchedIdFrame ?? idlessResultFrame ?? {};
 }
 
 export function normalizeRequestRow(raw: unknown, idx: number): MagpieUsageRequestRow {
@@ -194,6 +255,20 @@ export function normalizeRequestRow(raw: unknown, idx: number): MagpieUsageReque
   };
 }
 
+export function clampQueryLimit(limit: unknown, fallback = 30, min = 1, max = 100): number {
+  const safeFallback = Math.max(min, Math.min(max, Math.floor(fallback)));
+  if (typeof limit !== 'number' || !Number.isFinite(limit)) return safeFallback;
+  return Math.max(min, Math.min(max, Math.floor(limit)));
+}
+
+export function extractMcpRpcError(rawError: unknown, fallback: string): string {
+  if (typeof rawError === 'string') {
+    return nonEmptyStr(rawError) || fallback;
+  }
+  const errObj = asObj(rawError);
+  return nonEmptyStr(errObj.message) || nonEmptyStr(errObj.error) || fallback;
+}
+
 /**
  * Aggregates real per-window usage totals (`24h` | `7d` | `30d`) from Magpie's `series` array
  * when the upstream endpoint always returns a full 30-day series regardless of `?window=`.
@@ -212,6 +287,7 @@ export function summarizeUsageWindowFromSeries(
   errors: number;
   byModel: MagpieUsageBucket[];
   byProvider: MagpieUsageBucket[];
+  byAccount: MagpieUsageBucket[];
 } | null {
   const series = Array.isArray(rawUsage.series) ? rawUsage.series : null;
   if (!series || series.length === 0) return null;
@@ -223,23 +299,27 @@ export function summarizeUsageWindowFromSeries(
 
   const cutoffMs = Date.now() - daysBack * 24 * 60 * 60 * 1000;
   // Series buckets are daily midnight timestamps in local timezone; include buckets whose end-of-day is >= cutoffMs
+  let parseableCount = 0;
   const selected = series.filter((entry) => {
     const eo = asObj(entry);
     const ts = Date.parse(asStr(eo.time));
     if (!Number.isFinite(ts)) return false;
+    parseableCount += 1;
     return ts + 24 * 60 * 60 * 1000 >= cutoffMs;
   });
-  const pool = selected.length > 0 ? selected : series.slice(-daysBack);
+  if (parseableCount === 0) return null;
 
   let requests = 0;
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
   let cacheWriteTokens = 0;
+  let totalTokens = 0;
   let costUsd = 0;
   let errors = 0;
   const modelMap = new Map<string, MagpieUsageBucket>();
   const providerMap = new Map<string, MagpieUsageBucket>();
+  const accountMap = new Map<string, MagpieUsageBucket>();
 
   const accumulateBucket = (
     map: Map<string, MagpieUsageBucket>,
@@ -249,7 +329,7 @@ export function summarizeUsageWindowFromSeries(
     const bo = asObj(rawVal);
     const prev = map.get(key) ?? {
       key,
-      label: key,
+      label: asStr(bo.label ?? bo.name, key),
       requests: 0,
       inputTokens: 0,
       outputTokens: 0,
@@ -257,19 +337,33 @@ export function summarizeUsageWindowFromSeries(
       totalTokens: 0,
       costUsd: 0,
     };
+    const input = asNum(bo.input_tokens ?? bo.inputTokens ?? bo.input);
+    const output = asNum(bo.output_tokens ?? bo.outputTokens ?? bo.output);
+    const cacheRead = asNum(bo.cache_read_tokens ?? bo.cacheReadTokens ?? bo.cache_read);
+    const cacheWrite = asNum(bo.cache_write_tokens ?? bo.cacheWriteTokens ?? bo.cache_write);
+    const bucketErrors = asOptNum(bo.errors);
     prev.requests += asNum(bo.calls ?? bo.requests ?? bo.count);
-    prev.totalTokens += asNum(bo.tokens ?? bo.totalTokens ?? bo.total_tokens);
+    prev.inputTokens += input;
+    prev.outputTokens += output;
+    prev.cacheReadTokens += cacheRead;
+    prev.totalTokens += resolveUsageTotalTokens(bo, input, output, cacheRead, cacheWrite);
     prev.costUsd += asNum(bo.cost ?? bo.costUsd ?? bo.cost_usd);
+    if (bucketErrors !== undefined) prev.errors = (prev.errors ?? 0) + bucketErrors;
     map.set(key, prev);
   };
 
-  for (const item of pool) {
+  for (const item of selected) {
     const eo = asObj(item);
+    const bInput = asNum(eo.input ?? eo.input_tokens ?? eo.inputTokens);
+    const bOutput = asNum(eo.output ?? eo.output_tokens ?? eo.outputTokens);
+    const bCacheRead = asNum(eo.cache_read ?? eo.cache_read_tokens ?? eo.cacheReadTokens);
+    const bCacheWrite = asNum(eo.cache_write ?? eo.cache_write_tokens ?? eo.cacheWriteTokens);
     requests += asNum(eo.calls ?? eo.requests);
-    inputTokens += asNum(eo.input ?? eo.input_tokens);
-    outputTokens += asNum(eo.output ?? eo.output_tokens);
-    cacheReadTokens += asNum(eo.cache_read ?? eo.cache_read_tokens);
-    cacheWriteTokens += asNum(eo.cache_write ?? eo.cache_write_tokens);
+    inputTokens += bInput;
+    outputTokens += bOutput;
+    cacheReadTokens += bCacheRead;
+    cacheWriteTokens += bCacheWrite;
+    totalTokens += resolveUsageTotalTokens(eo, bInput, bOutput, bCacheRead, bCacheWrite);
     costUsd += asNum(eo.cost ?? eo.cost_usd);
     errors += asNum(eo.errors);
     const by = asObj(eo.by);
@@ -277,6 +371,8 @@ export function summarizeUsageWindowFromSeries(
     for (const [k, v] of Object.entries(byMod)) accumulateBucket(modelMap, k, v);
     const byProv = asObj(by.provider);
     for (const [k, v] of Object.entries(byProv)) accumulateBucket(providerMap, k, v);
+    const byAcc = asObj(by.account);
+    for (const [k, v] of Object.entries(byAcc)) accumulateBucket(accountMap, k, v);
   }
 
   return {
@@ -285,10 +381,11 @@ export function summarizeUsageWindowFromSeries(
     outputTokens,
     cacheReadTokens,
     cacheWriteTokens,
-    totalTokens: inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens,
+    totalTokens,
     costUsd,
     errors,
     byModel: Array.from(modelMap.values()).sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 20),
     byProvider: Array.from(providerMap.values()).sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 20),
+    byAccount: Array.from(accountMap.values()).sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 20),
   };
 }

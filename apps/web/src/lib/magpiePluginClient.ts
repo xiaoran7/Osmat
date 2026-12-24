@@ -11,14 +11,37 @@ import type {
   MagpieMcpServerInfo,
   MagpiePluginConfigPatch,
   MagpieQuotaCard,
-  MagpieQuotaWindow,
   MagpieSessionRouteResponse,
   MagpieStatuslinePayload,
   MagpieTraceEntry,
   MagpieUsageRequestRow,
   PublicMagpiePluginConfig,
 } from '@osmat/protocol';
+import { normalizeQuotaWindow, resolveUsageTotalTokens } from '@osmat/plugins';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
+
+export interface MagpieRequestOptions {
+  signal?: AbortSignal;
+}
+
+export interface MagpieDashboardRequestOptions extends MagpieRequestOptions {
+  forceRefresh?: boolean;
+}
+
+export interface MagpieModelsResult {
+  ok: boolean;
+  models: Array<{ id: string; provider?: string }>;
+  error?: string;
+}
+
+export interface MagpieProbeDraft {
+  reusePrimaryEndpoint?: boolean;
+  baseUrl?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  cfClientId?: string;
+  cfClientSecret?: string;
+}
 
 export interface MagpieProbeOutcome {
   ok: boolean;
@@ -66,7 +89,14 @@ async function fetchMagpieJson<T>(
     }
     return { ok: true, status: res.status, data: raw as unknown as T };
   } catch (err) {
-    return { ok: false, status: 0, data: null, error: 'NETWORK_ERROR', message: err instanceof Error ? err.message : '网络请求失败' };
+    const aborted = Boolean(init.signal?.aborted) || (err instanceof Error && err.name === 'AbortError');
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      error: aborted ? 'ABORTED' : 'NETWORK_ERROR',
+      message: aborted ? '请求已取消' : (err instanceof Error ? err.message : '网络请求失败'),
+    };
   }
 }
 
@@ -75,7 +105,7 @@ function asObj(v: unknown): Record<string, unknown> {
 }
 
 function asNum(v: unknown, fb = 0): number {
-  const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v) : Number.NaN;
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v) : Number.NaN;
   return Number.isFinite(n) ? n : fb;
 }
 
@@ -84,39 +114,8 @@ function asOptNum(v: unknown): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
-function normalizeQuotaWindow(raw: unknown): MagpieQuotaWindow {
-  const o = asObj(raw);
-  const rawUsed = asOptNum(o.used);
-  const amount = asOptNum(o.amount);
-  const limit = asOptNum(o.limit ?? o.total);
-  const display = typeof o.display === 'string' && o.display ? o.display : undefined;
-  const resetsAt = typeof o.resetsAt === 'string' ? o.resetsAt : typeof o.resets_at === 'string' ? o.resets_at : typeof o.reset_at === 'string' ? o.reset_at : undefined;
-  const resetInSec = asOptNum(o.resetInSec ?? o.reset_in_sec ?? o.resetSecs);
-  const explicitUsedPct = asOptNum(o.usedPct ?? o.used_pct ?? o.percent_used);
-  const explicitRemPct = asOptNum(o.remainingPct ?? o.remaining_pct ?? o.percent_remaining);
-  const usedPct =
-    explicitUsedPct ??
-    (rawUsed !== undefined && rawUsed >= 0 && rawUsed <= 100 &&
-      (amount !== undefined || limit === undefined || display !== undefined || resetsAt !== undefined || resetInSec !== undefined)
-      ? rawUsed
-      : rawUsed !== undefined && limit !== undefined && limit > 0
-        ? Math.max(0, Math.min(100, (rawUsed / limit) * 100))
-        : undefined);
-  const remainingPct = explicitRemPct ?? (usedPct !== undefined ? Math.max(0, Math.min(100, 100 - usedPct)) : undefined);
-  return {
-    label: typeof o.label === 'string' && o.label ? o.label : typeof o.name === 'string' && o.name ? o.name : typeof o.window === 'string' && o.window ? o.window : undefined,
-    usedPct,
-    remainingPct,
-    used: amount ?? rawUsed,
-    amount,
-    limit,
-    display,
-    unit: typeof o.unit === 'string' && o.unit ? o.unit : undefined,
-    resetsAt,
-    runsOutAt: typeof o.runsOutAt === 'string' ? o.runsOutAt : typeof o.runs_out_at === 'string' ? o.runs_out_at : undefined,
-    resetInSec,
-    aside: o.aside === true ? true : undefined,
-  };
+function nonEmptyStr(v: unknown): string {
+  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : '';
 }
 
 function normalizeQuotaCards(raw: unknown): MagpieQuotaCard[] {
@@ -136,46 +135,68 @@ function normalizeQuotaCards(raw: unknown): MagpieQuotaCard[] {
         : topWins;
     const windows = mergedRawWins.map(normalizeQuotaWindow);
     const primaryWin = windows.find((w) => !w.aside) ?? windows[0];
-    const usedPct = asOptNum(o.usedPct ?? o.used_pct) ?? primaryWin?.usedPct;
+    const explicitCardUsedPct = asOptNum(o.usedPct ?? o.used_pct);
+    const explicitCardRemPct = asOptNum(o.remainingPct ?? o.remaining_pct);
+    const usedPct = explicitCardUsedPct ?? primaryWin?.usedPct;
     const remainingPct =
-      asOptNum(o.remainingPct ?? o.remaining_pct) ??
-      primaryWin?.remainingPct ??
-      (usedPct !== undefined ? Math.max(0, Math.min(100, 100 - usedPct)) : undefined);
-    const provider = String(o.provider ?? rawCard.provider ?? o.kind ?? rawCard.kind ?? 'unknown');
-    const alias =
-      typeof o.alias === 'string' && o.alias ? o.alias
-      : typeof rawCard.alias === 'string' && rawCard.alias ? rawCard.alias : undefined;
+      explicitCardRemPct ??
+      (explicitCardUsedPct !== undefined
+        ? Math.max(0, Math.min(100, 100 - explicitCardUsedPct))
+        : primaryWin?.remainingPct ??
+          (usedPct !== undefined ? Math.max(0, Math.min(100, 100 - usedPct)) : undefined));
+    const provider =
+      nonEmptyStr(o.provider) ||
+      nonEmptyStr(rawCard.provider) ||
+      nonEmptyStr(o.kind) ||
+      nonEmptyStr(rawCard.kind) ||
+      nonEmptyStr(o.vendor) ||
+      nonEmptyStr(rawCard.vendor) ||
+      'unknown';
+    const alias = nonEmptyStr(o.alias) || nonEmptyStr(rawCard.alias) || undefined;
     const account =
-      typeof o.account === 'string' && o.account ? o.account
-      : typeof o.email === 'string' && o.email ? o.email
-      : typeof o.user === 'string' && o.user ? o.user
-      : typeof rawCard.account === 'string' && rawCard.account ? rawCard.account
-      : typeof rawCard.email === 'string' && rawCard.email ? rawCard.email
-      : typeof rawCard.user === 'string' && rawCard.user ? rawCard.user : undefined;
-    const kind =
-      typeof o.kind === 'string' && o.kind ? o.kind
-      : typeof rawCard.kind === 'string' && rawCard.kind ? rawCard.kind : undefined;
-    const balance =
-      typeof o.balance === 'string' && o.balance ? o.balance
-      : typeof rawCard.balance === 'string' && rawCard.balance ? rawCard.balance : undefined;
-    const error =
-      typeof o.error === 'string' && o.error ? o.error
-      : typeof rawCard.error === 'string' && rawCard.error ? rawCard.error : undefined;
+      nonEmptyStr(o.account) ||
+      nonEmptyStr(o.email) ||
+      nonEmptyStr(o.account_name) ||
+      nonEmptyStr(o.user) ||
+      nonEmptyStr(rawCard.account) ||
+      nonEmptyStr(rawCard.email) ||
+      nonEmptyStr(rawCard.account_name) ||
+      nonEmptyStr(rawCard.user) ||
+      undefined;
+    const kind = nonEmptyStr(o.kind) || nonEmptyStr(rawCard.kind) || undefined;
+    const balance = nonEmptyStr(o.balance) || nonEmptyStr(rawCard.balance) || undefined;
+    const error = nonEmptyStr(o.error) || nonEmptyStr(rawCard.error) || undefined;
     const notReadYet = o.notReadYet === true || Boolean(error && /not read yet/i.test(error));
     return {
-      id: String(o.id ?? o.key ?? `${provider}_${alias ?? account ?? idx}_${kind ?? 'card'}_${idx}`),
+      id:
+        nonEmptyStr(o.id) ||
+        nonEmptyStr(o.key) ||
+        nonEmptyStr(o.account_id) ||
+        nonEmptyStr(rawCard.id) ||
+        nonEmptyStr(rawCard.key) ||
+        `${provider}_${alias ?? account ?? idx}_${kind ?? 'card'}_${idx}`,
       provider,
       account,
       alias,
-      label: String(o.label ?? o.title ?? o.name ?? rawCard.name ?? alias ?? account ?? provider ?? `配额 #${idx + 1}`),
-      plan: typeof o.plan === 'string' ? o.plan : typeof o.tier === 'string' ? o.tier : typeof rawCard.plan === 'string' ? rawCard.plan : undefined,
+      label:
+        nonEmptyStr(o.label) ||
+        nonEmptyStr(o.title) ||
+        nonEmptyStr(o.name) ||
+        nonEmptyStr(rawCard.label) ||
+        nonEmptyStr(rawCard.title) ||
+        nonEmptyStr(rawCard.name) ||
+        alias ||
+        account ||
+        provider ||
+        `配额 #${idx + 1}`,
+      plan: nonEmptyStr(o.plan) || nonEmptyStr(o.tier) || nonEmptyStr(rawCard.plan) || nonEmptyStr(rawCard.tier) || undefined,
       kind,
       balance,
-      from: typeof o.from === 'string' && o.from ? o.from : typeof rawCard.from === 'string' && rawCard.from ? rawCard.from : undefined,
-      status: typeof o.status === 'string' ? o.status : undefined,
+      from: nonEmptyStr(o.from) || nonEmptyStr(rawCard.from) || undefined,
+      status: nonEmptyStr(o.status) || nonEmptyStr(o.state) || undefined,
       usedPct,
       remainingPct,
-      resetsAt: (typeof o.resetsAt === 'string' ? o.resetsAt : typeof o.resets_at === 'string' ? o.resets_at : undefined) ?? primaryWin?.resetsAt,
+      resetsAt: (nonEmptyStr(o.resetsAt) || nonEmptyStr(o.resets_at) || undefined) ?? primaryWin?.resetsAt,
       windows,
       stale: Boolean(o.stale),
       notReadYet: notReadYet || undefined,
@@ -271,8 +292,10 @@ function normalizeMcpServers(raw: unknown): MagpieMcpServerInfo[] {
     .filter((x): x is MagpieMcpServerInfo => x !== null);
 }
 
-export async function fetchMagpiePluginConfig(): Promise<PublicMagpiePluginConfig | null> {
-  const res = await fetchMagpieJson<{ ok: boolean; config?: PublicMagpiePluginConfig }>('/v1/plugins/magpie/config');
+export async function fetchMagpiePluginConfig(options?: MagpieRequestOptions): Promise<PublicMagpiePluginConfig | null> {
+  const res = await fetchMagpieJson<{ ok: boolean; config?: PublicMagpiePluginConfig }>('/v1/plugins/magpie/config', {
+    signal: options?.signal,
+  });
   return res.ok && res.data?.config ? res.data.config : null;
 }
 
@@ -285,29 +308,30 @@ export async function updateMagpiePluginConfig(patch: MagpiePluginConfigPatch): 
   return res.ok && res.data?.config ? res.data.config : null;
 }
 
-export async function probeMagpiePlugin(draft?: {
-  baseUrl?: string;
-  apiKey?: string;
-  cfClientId?: string;
-  cfClientSecret?: string;
-}): Promise<MagpieProbeOutcome> {
+export async function probeMagpiePlugin(
+  draft?: MagpieProbeDraft,
+  options?: MagpieRequestOptions,
+): Promise<MagpieProbeOutcome> {
   const res = await fetchMagpieJson<MagpieProbeOutcome>('/v1/plugins/magpie/probe', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(draft ?? {}),
+    signal: options?.signal,
   });
   if (res.data) return { ...res.data, ok: res.ok && res.data.ok !== false };
   return { ok: false, error: res.error, message: res.message };
 }
 
-export async function fetchMagpieStatusline(): Promise<MagpieStatuslinePayload | null> {
-  const res = await fetchMagpieJson<Record<string, unknown>>('/v1/plugins/magpie/statusline');
+export async function fetchMagpieStatusline(options?: MagpieRequestOptions): Promise<MagpieStatuslinePayload | null> {
+  const res = await fetchMagpieJson<Record<string, unknown>>('/v1/plugins/magpie/statusline', {
+    signal: options?.signal,
+  });
   if (!res.ok || !res.data) return null;
   const s = asObj(res.data.statusline ?? res.data);
   const text = String(s.text ?? s.line ?? s.summary ?? '').trim();
   const compact = String(s.compact ?? s.short ?? text.slice(0, 48)).trim();
   return {
-    ok: true,
+    ok: res.data.ok !== false && s.ok !== false,
     text,
     compact: compact || 'Magpie',
     activeRequests: typeof s.activeRequests === 'number' ? s.activeRequests : typeof s.active_requests === 'number' ? s.active_requests : undefined,
@@ -317,30 +341,36 @@ export async function fetchMagpieStatusline(): Promise<MagpieStatuslinePayload |
   };
 }
 
-export async function fetchMagpieDashboard(window = '24h'): Promise<MagpieDashboardSnapshot | null> {
+export async function fetchMagpieDashboard(
+  window = '24h',
+  options?: MagpieDashboardRequestOptions,
+): Promise<MagpieDashboardSnapshot | null> {
+  const refreshQuery = options?.forceRefresh === true ? '&refresh=1' : '';
   const res = await fetchMagpieJson<Record<string, unknown>>(
-    `/v1/plugins/magpie/dashboard?window=${encodeURIComponent(window)}`,
+    `/v1/plugins/magpie/dashboard?window=${encodeURIComponent(window)}${refreshQuery}`,
+    { signal: options?.signal },
   );
   if (!res.data) return null;
   const d = res.data;
   const cards = normalizeQuotaCards(d.quotas);
+  const quotasObj = d.quotas && typeof d.quotas === 'object' && !Array.isArray(d.quotas) ? asObj(d.quotas) : null;
   const statusObj = d.statusline ? asObj(d.statusline) : null;
   const usageObj = d.usage ? asObj(d.usage) : null;
   const totalsObj = usageObj ? asObj(usageObj.totals ?? usageObj.summary ?? usageObj) : null;
 
   return {
-    ok: Boolean(d.ok),
+    ok: res.ok && Boolean(d.ok),
     configured: Boolean(d.configured),
     enabled: Boolean(d.enabled),
     probedAt: String(d.probedAt ?? new Date().toISOString()),
     effectiveBaseUrl: String(d.effectiveBaseUrl ?? ''),
     heldKeyMode: Boolean(d.heldKeyMode),
     degradedEndpoints: Array.isArray(d.degradedEndpoints) ? d.degradedEndpoints.map(String) : [],
-    error: typeof d.error === 'string' ? d.error : undefined,
+    error: typeof d.error === 'string' ? d.error : (!res.ok ? (res.message ?? res.error) : undefined),
     hello: d.hello ? (d.hello as MagpieDashboardSnapshot['hello']) : null,
     statusline: statusObj
       ? {
-          ok: true,
+          ok: statusObj.ok !== false,
           text: String(statusObj.text ?? statusObj.line ?? ''),
           compact: String(statusObj.compact ?? statusObj.text ?? 'Magpie').slice(0, 48),
           activeRequests: typeof statusObj.activeRequests === 'number' ? statusObj.activeRequests : typeof statusObj.active_requests === 'number' ? statusObj.active_requests : undefined,
@@ -350,41 +380,71 @@ export async function fetchMagpieDashboard(window = '24h'): Promise<MagpieDashbo
         }
       : null,
     limit: d.limit ? (d.limit as MagpieDashboardSnapshot['limit']) : null,
-    quotas: { ok: true, cards },
+    quotas: d.quotas !== null && d.quotas !== undefined
+      ? {
+          ok: quotasObj ? quotasObj.ok !== false : true,
+          ...(typeof quotasObj?.updatedAt === 'string' ? { updatedAt: quotasObj.updatedAt } : {}),
+          cards,
+        }
+      : null,
     accounts: normalizeAccounts(d.accounts),
     usage: totalsObj
-      ? {
-          ok: true,
-          window: String(usageObj?.window ?? window),
-          requests: asNum(totalsObj.requests ?? totalsObj.calls),
-          inputTokens: asNum(totalsObj.inputTokens ?? totalsObj.input_tokens ?? totalsObj.input),
-          outputTokens: asNum(totalsObj.outputTokens ?? totalsObj.output_tokens ?? totalsObj.output),
-          cacheReadTokens: asNum(totalsObj.cacheReadTokens ?? totalsObj.cache_read_tokens ?? totalsObj.cache_read),
-          cacheWriteTokens: asNum(totalsObj.cacheWriteTokens ?? totalsObj.cache_write_tokens ?? totalsObj.cache_write),
-          totalTokens: asNum(totalsObj.totalTokens ?? totalsObj.total_tokens ?? totalsObj.tokens),
-          costUsd: asNum(totalsObj.costUsd ?? totalsObj.cost_usd ?? totalsObj.cost),
-          errors: asNum(totalsObj.errors),
-          byModel: Array.isArray(usageObj?.byModel) ? (usageObj.byModel as NonNullable<MagpieDashboardSnapshot['usage']>['byModel']) : [],
-          byProvider: Array.isArray(usageObj?.byProvider) ? (usageObj.byProvider as NonNullable<MagpieDashboardSnapshot['usage']>['byProvider']) : [],
-          byAccount: Array.isArray(usageObj?.byAccount) ? (usageObj.byAccount as NonNullable<MagpieDashboardSnapshot['usage']>['byAccount']) : [],
-        }
+      ? (() => {
+          const ok = usageObj?.ok !== false && totalsObj.ok !== false;
+          const rawInput = asOptNum(totalsObj.inputTokens ?? totalsObj.input_tokens ?? totalsObj.input);
+          const rawOutput = asOptNum(totalsObj.outputTokens ?? totalsObj.output_tokens ?? totalsObj.output);
+          const rawCacheRead = asOptNum(totalsObj.cacheReadTokens ?? totalsObj.cache_read_tokens ?? totalsObj.cache_read);
+          const rawCacheWrite = asOptNum(totalsObj.cacheWriteTokens ?? totalsObj.cache_write_tokens ?? totalsObj.cache_write);
+          const rawRequests = asOptNum(totalsObj.requests ?? totalsObj.calls);
+          const rawCostUsd = asOptNum(totalsObj.costUsd ?? totalsObj.cost_usd ?? totalsObj.cost);
+          const rawErrors = asOptNum(totalsObj.errors);
+          const explicitTotal = asOptNum(totalsObj.total_tokens ?? totalsObj.totalTokens ?? totalsObj.tokens);
+          const hasTokenData =
+            explicitTotal !== undefined ||
+            rawInput !== undefined ||
+            rawOutput !== undefined ||
+            rawCacheRead !== undefined ||
+            rawCacheWrite !== undefined;
+          const totalTokens = hasTokenData
+            ? resolveUsageTotalTokens(totalsObj, rawInput ?? 0, rawOutput ?? 0, rawCacheRead ?? 0, rawCacheWrite ?? 0)
+            : null;
+          return {
+            ok,
+            window: String(usageObj?.window ?? window),
+            requests: ok ? (rawRequests ?? null) : null,
+            inputTokens: rawInput ?? null,
+            outputTokens: rawOutput ?? null,
+            cacheReadTokens: rawCacheRead ?? null,
+            cacheWriteTokens: rawCacheWrite ?? null,
+            totalTokens,
+            costUsd: ok ? (rawCostUsd ?? null) : null,
+            errors: ok ? (rawErrors ?? null) : null,
+            byModel: Array.isArray(usageObj?.byModel) ? (usageObj.byModel as NonNullable<MagpieDashboardSnapshot['usage']>['byModel']) : [],
+            byProvider: Array.isArray(usageObj?.byProvider) ? (usageObj.byProvider as NonNullable<MagpieDashboardSnapshot['usage']>['byProvider']) : [],
+            byAccount: Array.isArray(usageObj?.byAccount) ? (usageObj.byAccount as NonNullable<MagpieDashboardSnapshot['usage']>['byAccount']) : [],
+          };
+        })()
       : null,
     recentRequests: normalizeRequestRows(d.recentRequests ?? d.recentRequestsRaw),
     concurrency: d.concurrency
       ? (() => {
           const c = asObj(d.concurrency);
+          const ok = c.ok !== false;
           const reqArr = Array.isArray(c.requests)
             ? (c.requests as Array<Record<string, unknown>>)
             : Array.isArray(c.active)
               ? (c.active as Array<Record<string, unknown>>)
               : [];
-          const activeNum = Array.isArray(c.active)
-            ? c.active.length
-            : asNum(c.active, typeof c.requests === 'number' ? c.requests : reqArr.length);
+          const activeNum = !ok
+            ? null
+            : Array.isArray(c.active)
+              ? c.active.length
+              : (asOptNum(c.active) ?? asOptNum(c.requests) ?? (Array.isArray(c.requests) ? reqArr.length : null));
+          const waitingNum = !ok ? null : (asOptNum(c.waiting) ?? null);
           return {
-            ok: c.ok !== false,
+            ok,
             active: activeNum,
-            waiting: asNum(c.waiting),
+            waiting: waitingNum,
             requests: reqArr,
             keys: Array.isArray(c.keys) ? (c.keys as Array<Record<string, unknown>>) : [],
             tools: Array.isArray(c.tools) ? (c.tools as Array<Record<string, unknown>>) : [],
@@ -410,24 +470,29 @@ export async function fetchMagpieDashboard(window = '24h'): Promise<MagpieDashbo
   };
 }
 
-export async function refreshMagpieQuotasRemote(): Promise<MagpieQuotaCard[] | null> {
+export async function refreshMagpieQuotasRemote(options?: MagpieRequestOptions): Promise<MagpieQuotaCard[] | null> {
   const res = await fetchMagpieJson<unknown>('/v1/plugins/magpie/quotas/refresh', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: '{}',
+    signal: options?.signal,
   });
   return res.ok ? normalizeQuotaCards(res.data) : null;
 }
 
-export async function fetchMagpieSessionRouteRemote(sessionId: string): Promise<MagpieSessionRouteResponse | null> {
+export async function fetchMagpieSessionRouteRemote(
+  sessionId: string,
+  options?: MagpieRequestOptions,
+): Promise<MagpieSessionRouteResponse | null> {
   if (!sessionId.trim()) return null;
   const res = await fetchMagpieJson<Record<string, unknown>>(
     `/v1/plugins/magpie/route?session=${encodeURIComponent(sessionId.trim())}`,
+    { signal: options?.signal },
   );
   if (!res.ok || !res.data) return null;
   const o = res.data;
   return {
-    ok: true,
+    ok: o.ok !== false,
     sessionId,
     provider: typeof o.provider === 'string' ? o.provider : typeof o.resolved_provider === 'string' ? o.resolved_provider : undefined,
     account: typeof o.account === 'string' ? o.account : typeof o.account_label === 'string' ? o.account_label : undefined,
@@ -438,7 +503,10 @@ export async function fetchMagpieSessionRouteRemote(sessionId: string): Promise<
   };
 }
 
-export async function listMagpieMcpToolsRemote(server: string): Promise<{
+export async function listMagpieMcpToolsRemote(
+  server: string,
+  options?: MagpieRequestOptions,
+): Promise<{
   ok: boolean;
   server: string;
   tools: Array<{ name: string; description?: string }>;
@@ -448,6 +516,7 @@ export async function listMagpieMcpToolsRemote(server: string): Promise<{
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ server }),
+    signal: options?.signal,
   });
   const rawTools = Array.isArray(res.data?.tools) ? (res.data.tools as Array<Record<string, unknown>>) : [];
   const tools = rawTools
@@ -459,28 +528,57 @@ export async function listMagpieMcpToolsRemote(server: string): Promise<{
   return { ok: false, server, tools: [], error: res.message ?? String(res.data?.error ?? 'MCP tools/list 失败') };
 }
 
-export async function fetchMagpieModelsRemote(): Promise<Array<{ id: string; provider?: string }>> {
-  const res = await fetchMagpieJson<{ ok?: boolean; models?: Array<{ id?: string; owned_by?: string; provider?: string }> }>(
+export async function fetchMagpieModelsResultRemote(
+  options?: MagpieRequestOptions,
+): Promise<MagpieModelsResult> {
+  const res = await fetchMagpieJson<{
+    ok?: boolean;
+    models?: Array<{ id?: string; owned_by?: string; provider?: string }>;
+    error?: string;
+    message?: string;
+  }>(
     '/v1/plugins/magpie/models',
+    { signal: options?.signal },
   );
-  if (!res.ok || !Array.isArray(res.data?.models)) return [];
-  return res.data.models
+  if (!res.ok || res.data?.ok === false || !Array.isArray(res.data?.models)) {
+    const rawMsg =
+      res.message ??
+      (typeof res.data?.message === 'string' && res.data.message.trim() ? res.data.message.trim() : undefined) ??
+      (typeof res.data?.error === 'string' && res.data.error.trim() ? res.data.error.trim() : undefined) ??
+      res.error;
+    return {
+      ok: false,
+      models: [],
+      error: rawMsg || '拉取网关模型目录失败',
+    };
+  }
+  const models = res.data.models
     .filter((m) => typeof m?.id === 'string' && m.id.trim().length > 0)
     .map((m) => ({
       id: String(m.id),
       provider: typeof m.provider === 'string' ? m.provider : typeof m.owned_by === 'string' ? m.owned_by : undefined,
     }));
+  return { ok: true, models };
+}
+
+export async function fetchMagpieModelsRemote(
+  options?: MagpieRequestOptions,
+): Promise<Array<{ id: string; provider?: string }>> {
+  const res = await fetchMagpieModelsResultRemote(options);
+  return res.ok ? res.models : [];
 }
 
 export async function callMagpieMcpRemote(
   server: string,
   tool: string,
   args: Record<string, unknown> = {},
+  options?: MagpieRequestOptions,
 ): Promise<MagpieMcpCallResult> {
   const res = await fetchMagpieJson<Record<string, unknown>>('/v1/plugins/magpie/mcp/call', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ server, tool, arguments: args }),
+    signal: options?.signal,
   });
   if (res.data && typeof res.data.ok === 'boolean') {
     return res.data as unknown as MagpieMcpCallResult;

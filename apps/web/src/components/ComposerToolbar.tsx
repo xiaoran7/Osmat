@@ -20,6 +20,22 @@ function voiceError(code: string) {
   }
 }
 
+export function canFinishDictation(phase: DictationPhase | null, preview: string): boolean {
+  return phase === 'listening' || (phase === 'processing' && Boolean(preview.trim()));
+}
+
+export function visibilityDictationAction(
+  hidden: boolean,
+  phase: DictationPhase | null,
+  preview: string,
+  hasAndroidBridge: boolean,
+): 'ignore' | 'finish' | 'cancel' {
+  if (!hidden) return 'ignore';
+  if (phase === 'starting' && hasAndroidBridge) return 'ignore';
+  if (preview.trim() || hasAndroidBridge) return 'finish';
+  return 'cancel';
+}
+
 export function useComposerVoice(
   scope: string | null, textareaRef: RefObject<HTMLTextAreaElement | null>, locale: OsmatLocale,
   onChange: (value: string) => void, onToast?: (message: string) => void,
@@ -27,6 +43,7 @@ export function useComposerVoice(
   const copy = MESSAGES[locale].dictation;
   const session = useRef<DictationSession | null>(null);
   const previewRef = useRef<HTMLSpanElement | null>(null);
+  const previewTextRef = useRef('');
   const [phase, setPhase] = useState<DictationPhase | null>(null);
   const [preview, setPreview] = useState('');
   const active = phase !== null;
@@ -34,11 +51,17 @@ export function useComposerVoice(
   const reset = useCallback(() => {
     const current = session.current;
     session.current = null;
+    previewTextRef.current = '';
     setPhase(null);
     setPreview('');
     return current;
   }, []);
   const cancel = useCallback(() => reset()?.cancel(), [reset]);
+  const finish = useCallback(() => {
+    if (!session.current) return;
+    setPhase('processing');
+    session.current.stop();
+  }, []);
   useLayoutEffect(() => cancel, [scope, locale, cancel]);
   useLayoutEffect(() => {
     const label = previewRef.current;
@@ -58,7 +81,14 @@ export function useComposerVoice(
       }
     };
     const onVisibility = () => {
-      if (document.hidden && !(phase === 'starting' && 'OsmatAndroidBridge' in window)) cancel();
+      const action = visibilityDictationAction(
+        document.hidden,
+        phase,
+        previewTextRef.current,
+        'OsmatAndroidBridge' in window,
+      );
+      if (action === 'finish') finish();
+      else if (action === 'cancel') cancel();
     };
     document.addEventListener('visibilitychange', onVisibility);
     document.addEventListener('keydown', onKey, true);
@@ -69,7 +99,7 @@ export function useComposerVoice(
       document.removeEventListener('keydown', onKey, true);
       window.removeEventListener('pagehide', cancel);
     };
-  }, [active, phase, cancel, textareaRef]);
+  }, [active, phase, cancel, finish, textareaRef]);
 
   const start = () => {
     if (!scope || session.current) return;
@@ -78,6 +108,7 @@ export function useComposerVoice(
       const current = startDictation(dictationLanguage(locale, navigator.languages), event => {
         if (session.current !== current) return;
         if (event.phase === 'partial') {
+          previewTextRef.current = event.text;
           setPreview(event.text);
         } else if (event.phase === 'final' || event.phase === 'error') {
           reset();
@@ -110,10 +141,7 @@ export function useComposerVoice(
       onToast?.(copy[voiceError(code)]);
     }
   };
-  const finish = () => {
-    setPhase('processing');
-    session.current?.stop();
-  };
+  const canFinish = canFinishDictation(phase, preview);
   const controls = phase ? (
     <div className="composer-dictation">
       <button type="button" className="composer-tool-btn is-icon-only" onClick={cancel} aria-label={copy.cancel} title={copy.cancel}>
@@ -123,7 +151,7 @@ export function useComposerVoice(
         <Mic size={16} aria-hidden="true" />
         <span ref={previewRef}>{preview || copy[phase]}</span>
       </span>
-      <button type="button" className="remote-send-btn" disabled={phase !== 'listening'} onClick={finish}
+      <button type="button" className="remote-send-btn" disabled={!canFinish} onClick={() => { if (canFinish) finish(); }}
         aria-label={copy.finish} title={copy.finish}>
         <IconCheck />
       </button>
@@ -145,12 +173,13 @@ export function ComposerPermissionButton({ mode, isEn, open, onClick, buttonRef 
   buttonRef?: RefObject<HTMLButtonElement | null>;
 }) {
   const item = composerPermission(mode);
-  const label = isEn ? item.en : item.zh;
+  const label = isEn ? item.shortEn : item.zh;
   return (
     <button ref={buttonRef} type="button" className="composer-tool-btn is-permission" aria-expanded={open}
-      aria-label={MESSAGES[isEn ? 'en' : 'zh'].permissionsLabel} aria-description={label} title={label} onClick={onClick}>
+      aria-label={`${MESSAGES[isEn ? 'en' : 'zh'].permissionsLabel} · ${label}`}
+      title={isEn ? item.descEn : item.descZh} onClick={onClick}>
       {mode === 'auto' ? <IconShieldKey size={17} /> : <ShieldOff size={17} strokeWidth={1.85} aria-hidden="true" />}
-      <span className="composer-tool-label">{isEn ? item.shortEn : item.zh}</span>
+      <span className="composer-tool-label">{label}</span>
       <IconChevronDown size={12} className="composer-tool-caret" />
     </button>
   );
@@ -176,11 +205,12 @@ export function ComposerInput({ attachments, context, children }: {
 }
 
 export function ComposerToolbar({
-  voice, children, canSend, sendLabel, onStop, stopDisabled, stopLabel,
+  voice, children, canSend, sendDisabled = false, sendLabel, onStop, stopDisabled, stopLabel,
 }: {
   voice: ReturnType<typeof useComposerVoice>;
   children: ReactNode;
   canSend: boolean;
+  sendDisabled?: boolean;
   sendLabel: string;
   onStop?: () => void;
   stopDisabled?: boolean;
@@ -196,7 +226,7 @@ export function ComposerToolbar({
           <IconStop size={14} fill="currentColor" />
         </button>
       ) : (
-        <button key="send" type="submit" className="remote-send-btn" disabled={!canSend} aria-label={sendLabel} title={sendLabel}>
+        <button key="send" type="submit" className="remote-send-btn" disabled={!canSend || sendDisabled} aria-label={sendLabel} title={sendLabel}>
           <IconArrowUp size={19} strokeWidth={2.2} />
         </button>
       ))}

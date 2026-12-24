@@ -6,20 +6,41 @@
  * - Composes cleanly alongside Magpie MCP tools via `composeExtraToolRuntimes`.
  * Author: Tanner
  */
-import type { DovetChannelAccent, DovetChannelKind, DovetMessageMeta, WireToolSchema } from '@osmat/protocol';
-import { DovetRelayClient, DovetRelayError, describeFetchError } from '@osmat/plugins';
+import { randomUUID } from 'node:crypto';
+import type { DovetChannelAccent, DovetChannelKind, DovetMessageMeta, WireToolSchema, WorkspaceOperations } from '@osmat/protocol';
+import { DovetRelayClient, DovetRelayError, describeFetchError, normalizeDovetRoom } from '@osmat/plugins';
+import { ArbiterWorkspaceOps } from './arbiter-workspace-ops.js';
 import type { DovetPluginStore } from './dovet-plugin-store.js';
+import {
+  derivePartClientMessageId,
+  getDovetSendDeduplicator,
+  normalizeClientMessageId,
+  reconcileDovetMessageByClientId,
+} from './dovet-send-dedup.js';
+import { createArbiterDovetWriteGuard, validateWorkspaceFileForDovet } from './dovet-workspace-bridge.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
 import { deliverWorkspaceFileViaDovet, pullDovetFileToWorkspace } from './routes-dovet-plugin.js';
 
-export type ExtraToolExecutor = (call: {
-  name: string;
-  input: Record<string, unknown>;
-}) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
+export type ExtraToolExecutor = (
+  call: {
+    name: string;
+    input: Record<string, unknown>;
+  },
+  options?: { signal?: AbortSignal },
+) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
 
 export interface ExtraToolRuntime {
+  runtimeId?: string;
   tools: WireToolSchema[];
   execute: ExtraToolExecutor;
+}
+
+function sanitizeRuntimeScope(raw: string | undefined, runtimeIndex: number): string {
+  const cleaned = (raw ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned || `rt${runtimeIndex + 1}`;
 }
 
 export function composeExtraToolRuntimes(
@@ -27,22 +48,36 @@ export function composeExtraToolRuntimes(
 ): { extraTools?: WireToolSchema[]; extraToolExecutor?: ExtraToolExecutor } {
   const active = runtimes.filter((r): r is ExtraToolRuntime => Boolean(r && r.tools.length > 0));
   if (active.length === 0) return {};
+
   const extraTools: WireToolSchema[] = [];
-  const seen = new Set<string>();
-  for (const rt of active) {
+  const ownerByExposedName = new Map<string, { originalName: string; execute: ExtraToolExecutor }>();
+
+  for (let runtimeIndex = 0; runtimeIndex < active.length; runtimeIndex += 1) {
+    const rt = active[runtimeIndex]!;
+    const runtimeId = sanitizeRuntimeScope(rt.runtimeId, runtimeIndex);
     for (const tool of rt.tools) {
-      if (!seen.has(tool.name)) {
-        seen.add(tool.name);
-        extraTools.push(tool);
+      let exposedName = tool.name;
+      if (ownerByExposedName.has(exposedName)) {
+        let candidate = `${tool.name}__${runtimeId}`;
+        let suffix = 2;
+        while (ownerByExposedName.has(candidate)) {
+          candidate = `${tool.name}__${runtimeId}_${suffix}`;
+          suffix += 1;
+        }
+        exposedName = candidate;
       }
+      ownerByExposedName.set(exposedName, { originalName: tool.name, execute: rt.execute });
+      extraTools.push(exposedName === tool.name ? tool : { ...tool, name: exposedName });
     }
   }
-  const extraToolExecutor: ExtraToolExecutor = async (call) => {
-    for (const rt of active) {
-      const res = await rt.execute(call);
-      if (res !== null) return res;
-    }
-    return null;
+
+  const extraToolExecutor: ExtraToolExecutor = async (call, options) => {
+    const binding = ownerByExposedName.get(call.name);
+    if (!binding) return null;
+    return binding.execute(
+      binding.originalName === call.name ? call : { ...call, name: binding.originalName },
+      options,
+    );
   };
   return { extraTools, extraToolExecutor };
 }
@@ -53,6 +88,7 @@ export function buildDovetAgentToolsRuntime(params: {
   sessionId: string;
   dataDir?: string | null;
   fetchImpl?: typeof fetch;
+  workspace?: WorkspaceOperations;
 }): ExtraToolRuntime | null {
   const store = params.dovetPluginStore;
   if (!store) return null;
@@ -60,6 +96,9 @@ export function buildDovetAgentToolsRuntime(params: {
   if (!raw.enabled || raw.enableAgentTools === false) return null;
   const eff = store.resolveEffectiveConnection();
   if (!eff.serverUrl) return null;
+  const writeGuard = params.workspace instanceof ArbiterWorkspaceOps
+    ? createArbiterDovetWriteGuard(params.workspace)
+    : undefined;
 
   const tools: WireToolSchema[] = [
     {
@@ -77,6 +116,7 @@ export function buildDovetAgentToolsRuntime(params: {
           role: { type: 'string', description: 'Optional multi-agent meeting role tag.' },
           round: { type: 'number', description: 'Optional multi-agent meeting round number.' },
           replyTo: { type: 'number', description: 'Optional Dovet message ID being replied to.' },
+          clientMessageId: { type: 'string', description: 'Optional idempotency key for safe retries.' },
         },
       },
     },
@@ -123,7 +163,7 @@ export function buildDovetAgentToolsRuntime(params: {
     },
   ];
 
-  const execute: ExtraToolExecutor = async (call) => {
+  const execute: ExtraToolExecutor = async (call, options) => {
     if (!call.name.startsWith('dovet_')) return null;
     const client = new DovetRelayClient({
       serverUrl: eff.serverUrl,
@@ -133,6 +173,7 @@ export function buildDovetAgentToolsRuntime(params: {
       fetchImpl: createProxyAwareServerFetch(params.fetchImpl),
     });
 
+    let partialTextMessageId: number | undefined;
     try {
       if (call.name === 'dovet_deliver') {
         const filePath = typeof call.input.path === 'string' ? call.input.path.trim() : '';
@@ -144,35 +185,77 @@ export function buildDovetAgentToolsRuntime(params: {
             content: JSON.stringify({ ok: false, code: 'DOVET_EMPTY_PAYLOAD', message: 'Provide either `path` or `text`.' }),
           };
         }
-        const room = typeof call.input.room === 'string' ? call.input.room : eff.defaultRoom;
+        const room = normalizeDovetRoom(typeof call.input.room === 'string' ? call.input.room : eff.defaultRoom, eff.defaultRoom);
         const summary = typeof call.input.summary === 'string' ? call.input.summary.trim().slice(0, 64) : undefined;
         const allowSidecar = call.input.allowSidecar === true;
+        if (filePath) {
+          validateWorkspaceFileForDovet(params.workspaceRoot, filePath, allowSidecar);
+        }
+        const explicitClientMsgId = normalizeClientMessageId(call.input.clientMessageId);
+        const baseClientMsgId = explicitClientMsgId ?? `agent-${randomUUID()}`;
+        const textClientMsgId = filePath ? derivePartClientMessageId(baseClientMsgId, ':text') : baseClientMsgId;
+        const fileClientMsgId = text ? derivePartClientMessageId(baseClientMsgId, ':file') : baseClientMsgId;
         const extraMeta: DovetMessageMeta = {
           kind: 'delivery',
           source: 'osmat-agent',
           sessionId: params.sessionId,
+          clientMessageId: textClientMsgId,
           ...(summary ? { summary } : {}),
           ...(typeof call.input.role === 'string' && call.input.role.trim() ? { role: call.input.role.trim().slice(0, 48) } : {}),
           ...(typeof call.input.round === 'number' && Number.isFinite(call.input.round) ? { round: call.input.round } : {}),
           ...(typeof call.input.replyTo === 'number' && Number.isFinite(call.input.replyTo) ? { replyTo: call.input.replyTo } : {}),
         };
 
+        const dedup = getDovetSendDeduplicator(store);
         const out: Record<string, unknown> = { ok: true, room };
         if (text) {
-          const textRes = await client.sendText({ text, room, meta: extraMeta });
+          const sendTextTask = (signal?: AbortSignal) => client.sendText({ text, room, meta: extraMeta, signal });
+          const textRes = explicitClientMsgId
+            ? await dedup.run(
+              { serverUrl: client.serverUrl, room, operation: 'text', clientMessageId: textClientMsgId },
+              sendTextTask,
+              () => reconcileDovetMessageByClientId({
+                client,
+                room,
+                expectedType: 'text',
+                clientMessageId: textClientMsgId,
+                fallbackSender: eff.senderId,
+                fallbackSenderName: eff.senderName,
+              }),
+              { signal: options?.signal },
+            )
+            : await sendTextTask(options?.signal);
           out.room = textRes.room;
           out.textMessageId = textRes.textMessageId;
+          partialTextMessageId = textRes.textMessageId;
         }
         if (filePath) {
-          const fileRes = await deliverWorkspaceFileViaDovet({
+          const deliverFileTask = (signal?: AbortSignal) => deliverWorkspaceFileViaDovet({
             client,
             workspaceRoot: params.workspaceRoot,
             filePath,
             room,
             summary,
             sessionId: params.sessionId,
+            clientMessageId: fileClientMsgId,
             allowSidecar,
+            signal,
           });
+          const fileRes = explicitClientMsgId
+            ? await dedup.run(
+              { serverUrl: client.serverUrl, room, operation: 'deliver-workspace-file', clientMessageId: fileClientMsgId },
+              deliverFileTask,
+              () => reconcileDovetMessageByClientId({
+                client,
+                room,
+                expectedType: 'file',
+                clientMessageId: fileClientMsgId,
+                fallbackSender: eff.senderId,
+                fallbackSenderName: eff.senderName,
+              }),
+              { signal: options?.signal },
+            )
+            : await deliverFileTask(options?.signal);
           out.room = fileRes.room;
           out.fileMessageId = fileRes.fileMessageId;
           out.fileName = fileRes.fileName;
@@ -216,6 +299,7 @@ export function buildDovetAgentToolsRuntime(params: {
           room,
           targetPath,
           dataDir: params.dataDir,
+          writeGuard,
         });
         return {
           ok: true,
@@ -245,15 +329,18 @@ export function buildDovetAgentToolsRuntime(params: {
 
       return null;
     } catch (err) {
-      const payload = err instanceof DovetRelayError
+      const basePayload = err instanceof DovetRelayError
         ? { ok: false, code: err.code, ...(err.causeCode ? { causeCode: err.causeCode } : {}), message: err.message }
         : (() => {
             const info = describeFetchError(err);
             return { ok: false, code: 'DOVET_TOOL_ERROR', causeCode: info.code, message: info.detail };
           })();
+      const payload = partialTextMessageId !== undefined
+        ? { ...basePayload, textMessageId: partialTextMessageId }
+        : basePayload;
       return { ok: false, isError: true, content: JSON.stringify(payload) };
     }
   };
 
-  return { tools, execute };
+  return { runtimeId: 'dovet', tools, execute };
 }

@@ -16,10 +16,16 @@ import {
   cleanupLegacySessionsFile,
   decodeBlob,
   derivePreview,
+  encodeActiveLeafId,
+  encodeAllowedTools,
   encodeBlob,
+  escapeLikePattern,
+  extractEntryContent,
+  extractRawSnippet,
   initProductSqliteSchema,
   inspectLegacyJsonFiles,
   loadLegacyJsonMigrationData,
+  requiresLikeFallback,
   rowToCheckpointMeta,
   rowToSessionMeta,
   tokenizeForFts,
@@ -31,6 +37,70 @@ import {
 } from './product-sqlite-schema.js';
 
 export { tryLoadNodeSqlite, type SessionSearchHit, type SessionSummaryRow };
+
+const SQLITE_BUSY_CODE = 5;
+const SQLITE_LOCKED_CODE = 6;
+const SQLITE_POISON_BASE_CODES = new Set([18, 19, 20, 25]); // TOOBIG, CONSTRAINT, MISMATCH, RANGE
+const MAX_TRANSIENT_RETRIES = 8;
+const MAX_TRANSIENT_BACKOFF_MS = 2000;
+const TRANSIENT_LOCK_RE = /SQLITE_BUSY|SQLITE_LOCKED|database(?: table| schema)? is locked|database is busy/i;
+const POISON_PILL_RE = /SQLITE_CONSTRAINT|SQLITE_MISMATCH|SQLITE_TOOBIG|SQLITE_RANGE|constraint failed|datatype mismatch|string or blob too big/i;
+
+export class SqlitePermanentFlushError extends Error {
+  readonly quarantined: readonly { label: string; error: string }[];
+
+  constructor(message: string, quarantined: readonly { label: string; error: string }[]) {
+    super(message);
+    this.name = 'SqlitePermanentFlushError';
+    this.quarantined = quarantined;
+  }
+}
+
+interface PendingSqliteOp {
+  label: string;
+  run: () => void;
+}
+
+function matchSqliteError(err: unknown, codes: readonly number[] | Set<number>, pattern: RegExp): boolean {
+  if (!err || typeof err !== 'object') {
+    return typeof err === 'string' && pattern.test(err);
+  }
+  const e = err as { errcode?: unknown; errstr?: unknown; code?: unknown; message?: unknown };
+  if (typeof e.errcode === 'number') {
+    const base = e.errcode & 0xff;
+    if (codes instanceof Set ? codes.has(base) : codes.includes(base)) return true;
+  }
+  return (
+    (typeof e.errstr === 'string' && pattern.test(e.errstr)) ||
+    (typeof e.code === 'string' && pattern.test(e.code)) ||
+    (typeof e.message === 'string' && pattern.test(e.message))
+  );
+}
+
+export function isTransientSqliteError(err: unknown): boolean {
+  return matchSqliteError(err, [SQLITE_BUSY_CODE, SQLITE_LOCKED_CODE], TRANSIENT_LOCK_RE);
+}
+
+export function isPoisonPillSqliteError(err: unknown): boolean {
+  return matchSqliteError(err, SQLITE_POISON_BASE_CODES, POISON_PILL_RE);
+}
+
+function sanitizeErrorMessage(err: unknown): string {
+  let raw: string;
+  if (err instanceof Error) {
+    const extra = err as { errstr?: unknown; code?: unknown };
+    const prefix = typeof extra.errstr === 'string' && extra.errstr && !err.message.includes(extra.errstr)
+      ? `${extra.errstr}: `
+      : typeof extra.code === 'string' && extra.code && !err.message.includes(extra.code)
+        ? `${extra.code}: `
+        : '';
+    raw = `${prefix}${err.message}`;
+  } else {
+    raw = String(err);
+  }
+  const cleaned = raw.replace(/[\r\n\t]+/g, ' ').trim();
+  return cleaned.length > 240 ? `${cleaned.slice(0, 237)}...` : cleaned;
+}
 
 export class ProductSqliteEngine {
   readonly dbPath: string;
@@ -52,10 +122,14 @@ export class ProductSqliteEngine {
   private stDeleteSessionEntries!: SqliteStatementLike;
   private stUpdateSessionStats!: SqliteStatementLike;
   private stUpdateSessionTodos!: SqliteStatementLike;
+  private stUpdateSessionAllowedTools!: SqliteStatementLike;
   private stDeleteFtsByRowId!: SqliteStatementLike;
   private stInsertFtsWithRowId!: SqliteStatementLike;
   private stInsertFtsTitle!: SqliteStatementLike;
-  private stDeleteFtsTitle!: SqliteStatementLike;
+  private stSelectFtsTitle!: SqliteStatementLike;
+  private stSelectFtsTitleByRowId!: SqliteStatementLike;
+  private stDeleteFtsTitleMap!: SqliteStatementLike;
+  private stAllocFtsTitleSeq!: SqliteStatementLike;
   private stSearchFts!: SqliteStatementLike;
   private stSearchLike!: SqliteStatementLike;
   private stInsertCheckpoint!: SqliteStatementLike;
@@ -70,9 +144,10 @@ export class ProductSqliteEngine {
   private stSetKv!: SqliteStatementLike;
 
   // Coalesced async batcher for write-behind durability
-  private readonly pendingOps: Array<() => void> = [];
+  private readonly pendingOps: PendingSqliteOp[] = [];
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly debounceMs: number;
+  private transientRetryCount = 0;
 
   constructor(readonly dataDir: string, options?: { debounceMs?: number; maxCheckpoints?: number }) {
     const sqlite = tryLoadNodeSqlite();
@@ -107,14 +182,16 @@ export class ProductSqliteEngine {
         session_id, title, pinned, archived, workspace_label, workspace_path,
         agent_id, strength_profile, effort, model_id, harness_mode, execution_plane,
         created_at, updated_at, parent_session_id, branched_from_entry_id,
+        active_leaf_id, allowed_tools_json,
         todos_json, entry_count, last_preview
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(session_id) DO UPDATE SET
         title=excluded.title, pinned=excluded.pinned, archived=excluded.archived,
         workspace_label=excluded.workspace_label, workspace_path=excluded.workspace_path,
         agent_id=excluded.agent_id, strength_profile=excluded.strength_profile, effort=excluded.effort,
         model_id=excluded.model_id, harness_mode=excluded.harness_mode,
         execution_plane=excluded.execution_plane, updated_at=excluded.updated_at,
+        active_leaf_id=excluded.active_leaf_id, allowed_tools_json=excluded.allowed_tools_json,
         todos_json=excluded.todos_json, entry_count=excluded.entry_count, last_preview=excluded.last_preview
     `);
     this.stDeleteSession = this.db.prepare(`DELETE FROM sessions WHERE session_id = ?`);
@@ -132,31 +209,52 @@ export class ProductSqliteEngine {
     this.stSelectEntryRowId = this.db.prepare(`SELECT row_id FROM session_entries WHERE session_id = ? AND entry_id = ?`);
     this.stSelectSessionEntryRowIds = this.db.prepare(`SELECT row_id FROM session_entries WHERE session_id = ?`);
     this.stDeleteSessionEntries = this.db.prepare(`DELETE FROM session_entries WHERE session_id = ?`);
-    this.stUpdateSessionStats = this.db.prepare(`UPDATE sessions SET updated_at = ?, entry_count = ?, last_preview = ?, todos_json = ? WHERE session_id = ?`);
+    this.stUpdateSessionStats = this.db.prepare(`UPDATE sessions SET updated_at = ?, entry_count = ?, last_preview = ?, todos_json = ?, active_leaf_id = ? WHERE session_id = ?`);
     this.stUpdateSessionTodos = this.db.prepare(`UPDATE sessions SET updated_at = ?, todos_json = ? WHERE session_id = ?`);
+    this.stUpdateSessionAllowedTools = this.db.prepare(`UPDATE sessions SET allowed_tools_json = ? WHERE session_id = ?`);
 
     if (this.ftsMode !== 'none') {
       this.stDeleteFtsByRowId = this.db.prepare(`DELETE FROM session_fts WHERE rowid = ?`);
       this.stInsertFtsWithRowId = this.db.prepare(`INSERT INTO session_fts (rowid, session_id, entry_id, body) VALUES (?, ?, ?, ?)`);
       this.stInsertFtsTitle = this.db.prepare(`INSERT OR REPLACE INTO session_title_fts_map (session_id, fts_rowid) VALUES (?, ?)`);
-      this.stDeleteFtsTitle = this.db.prepare(`SELECT fts_rowid FROM session_title_fts_map WHERE session_id = ?`);
+      this.stSelectFtsTitle = this.db.prepare(`SELECT fts_rowid FROM session_title_fts_map WHERE session_id = ?`);
+      this.stSelectFtsTitleByRowId = this.db.prepare(`SELECT 1 FROM session_title_fts_map WHERE fts_rowid = ?`);
+      this.stDeleteFtsTitleMap = this.db.prepare(`DELETE FROM session_title_fts_map WHERE session_id = ?`);
+      this.stAllocFtsTitleSeq = this.db.prepare(`INSERT INTO session_title_fts_seq DEFAULT VALUES`);
       this.stSearchFts = this.db.prepare(`
-        SELECT f.session_id, f.entry_id, s.title, s.updated_at,
-               substr(f.body, 1, 180) AS snippet
+        SELECT f.session_id, f.entry_id, s.title, s.updated_at, e.payload_json
         FROM session_fts f
         JOIN sessions s ON s.session_id = f.session_id
+        LEFT JOIN session_entries e ON f.entry_id != '__title__' AND e.row_id = f.rowid
         WHERE session_fts MATCH ?
         GROUP BY f.session_id
-        ORDER BY s.pinned DESC, s.updated_at DESC
-        LIMIT ?
+        ORDER BY s.pinned DESC, s.updated_at DESC, s.session_id ASC
+        LIMIT ? OFFSET ?
       `);
     }
     this.stSearchLike = this.db.prepare(`
-      SELECT s.session_id, '' AS entry_id, s.title, s.updated_at, s.last_preview AS snippet
+      SELECT
+        s.session_id,
+        s.title,
+        s.updated_at,
+        s.last_preview,
+        m.entry_id AS matched_entry_id,
+        m.matched_content
       FROM sessions s
-      WHERE lower(s.title) LIKE ? OR lower(s.last_preview) LIKE ?
-      ORDER BY s.pinned DESC, s.updated_at DESC
-      LIMIT ?
+      LEFT JOIN (
+        SELECT
+          e.session_id,
+          e.entry_id,
+          json_extract(e.payload_json, '$.content') AS matched_content,
+          ROW_NUMBER() OVER (PARTITION BY e.session_id ORDER BY e.seq DESC) AS rn
+        FROM session_entries e
+        WHERE lower(coalesce(json_extract(e.payload_json, '$.content'), '')) LIKE ? ESCAPE '\\'
+      ) m ON m.session_id = s.session_id AND m.rn = 1
+      WHERE lower(s.title) LIKE ? ESCAPE '\\'
+         OR lower(s.last_preview) LIKE ? ESCAPE '\\'
+         OR m.session_id IS NOT NULL
+      ORDER BY s.pinned DESC, s.updated_at DESC, s.session_id ASC
+      LIMIT ? OFFSET ?
     `);
 
     this.stInsertCheckpoint = this.db.prepare(`
@@ -186,8 +284,11 @@ export class ProductSqliteEngine {
 
   private migrateLegacyJsonIfNeeded(maxCheckpoints: number): void {
     const migrated = this.stGetKv.get('legacy_json_migrated');
-    const { hasAnyLegacy, legacySessionsExists } = inspectLegacyJsonFiles(this.dataDir);
-    if (migrated && !legacySessionsExists) return;
+    if (migrated) {
+      cleanupLegacySessionsFile(this.dataDir);
+      return;
+    }
+    const { hasAnyLegacy } = inspectLegacyJsonFiles(this.dataDir);
     if (!hasAnyLegacy) {
       this.stSetKv.run('legacy_json_migrated', '1');
       return;
@@ -197,18 +298,10 @@ export class ProductSqliteEngine {
     this.runInTransaction(() => {
       if (legacy.settings) this.stSetKv.run('settings', JSON.stringify(legacy.settings));
       if (Array.isArray(legacy.skills)) this.stSetKv.run('skills', JSON.stringify(legacy.skills));
-      const extMap: Record<string, { activeLeafId?: string | null; allowedTools?: string[] }> = {};
       for (const s of legacy.sessions) {
         const entries = Array.isArray(s.entries) ? s.entries : [];
         const todos = Array.isArray(s.todos) ? s.todos : [];
         this.writeSessionFullSync({ ...s, entries, todos });
-        const ext: { activeLeafId?: string | null; allowedTools?: string[] } = {};
-        if (s.activeLeafId !== undefined) ext.activeLeafId = s.activeLeafId;
-        if (Array.isArray(s.allowedTools) && s.allowedTools.length > 0) ext.allowedTools = [...s.allowedTools];
-        if (ext.activeLeafId !== undefined || ext.allowedTools) extMap[s.sessionId] = ext;
-      }
-      if (Object.keys(extMap).length > 0) {
-        this.stSetKv.run('session_ext_map', JSON.stringify(extMap));
       }
       for (const cp of legacy.checkpoints) {
         this.writeCheckpointSync(cp, maxCheckpoints);
@@ -236,19 +329,30 @@ export class ProductSqliteEngine {
       this.flushTimer = null;
       try {
         this.flushSync();
-      } catch {
-        // Pending batch was restored by flushSync(); schedule backoff retry without crashing Node.
-        if (!this.closed && this.pendingOps.length > 0) {
-          this.armFlushTimer(Math.max(25, this.debounceMs * 2));
+      } catch (err) {
+        if (!this.closed && this.pendingOps.length > 0 && isTransientSqliteError(err)) {
+          this.transientRetryCount += 1;
+          if (this.transientRetryCount <= MAX_TRANSIENT_RETRIES) {
+            const base = Math.max(25, this.debounceMs * 2);
+            const backoffMs = Math.min(MAX_TRANSIENT_BACKOFF_MS, base * (2 ** (this.transientRetryCount - 1)));
+            this.armFlushTimer(backoffMs);
+          } else {
+            console.error(
+              `[ProductSqliteEngine] Stopped background flush retries after ${MAX_TRANSIENT_RETRIES} transient lock failures (${this.pendingOps.length} pending ops): ${sanitizeErrorMessage(err)}`,
+            );
+          }
         }
       }
     }, delayMs);
     this.flushTimer.unref?.();
   }
 
-  private enqueue(op: () => void): void {
+  private enqueue(label: string, run: () => void): void {
     if (this.closed) return;
-    this.pendingOps.push(op);
+    if (this.transientRetryCount > MAX_TRANSIENT_RETRIES) {
+      this.transientRetryCount = 0;
+    }
+    this.pendingOps.push({ label, run });
     this.armFlushTimer(this.debounceMs);
   }
 
@@ -261,17 +365,56 @@ export class ProductSqliteEngine {
     const batch = this.pendingOps.splice(0, this.pendingOps.length);
     try {
       this.runInTransaction(() => {
-        for (let i = 0; i < batch.length; i += 1) batch[i]!();
+        for (let i = 0; i < batch.length; i += 1) batch[i]!.run();
       });
+      this.transientRetryCount = 0;
+      return;
     } catch (err) {
-      this.pendingOps.unshift(...batch);
+      if (!isPoisonPillSqliteError(err)) {
+        this.pendingOps.unshift(...batch);
+        throw err;
+      }
+    }
+
+    const quarantined: Array<{ label: string; error: string }> = [];
+    for (let i = 0; i < batch.length; i += 1) {
+      const op = batch[i]!;
+      try {
+        this.runInTransaction(() => {
+          op.run();
+        });
+        this.transientRetryCount = 0;
+      } catch (opErr) {
+        if (!isPoisonPillSqliteError(opErr)) {
+          this.pendingOps.unshift(...batch.slice(i));
+          throw opErr;
+        }
+        const error = sanitizeErrorMessage(opErr);
+        quarantined.push({ label: op.label, error });
+        console.error(`[ProductSqliteEngine] Quarantined poison-pill write "${op.label}": ${error}`);
+      }
+    }
+    if (quarantined.length > 0) {
+      const summary = quarantined.map((q) => `${q.label}: ${q.error}`).join('; ');
+      throw new SqlitePermanentFlushError(
+        `ProductSqliteEngine quarantined ${quarantined.length} permanently failing write(s): ${summary}`,
+        quarantined,
+      );
+    }
+  }
+
+  private flushBeforeRead(): void {
+    try {
+      this.flushSync();
+    } catch (err) {
+      if (err instanceof SqlitePermanentFlushError) return;
       throw err;
     }
   }
 
   private clearSessionFtsByRowIds(sessionId: string): void {
     if (this.ftsMode === 'none') return;
-    const titleRow = this.stDeleteFtsTitle.get(sessionId);
+    const titleRow = this.stSelectFtsTitle.get(sessionId);
     if (titleRow && titleRow.fts_rowid !== undefined) {
       this.stDeleteFtsByRowId.run(titleRow.fts_rowid);
     }
@@ -283,40 +426,77 @@ export class ProductSqliteEngine {
 
   private upsertSessionTitleFts(sessionId: string, title: string): void {
     if (this.ftsMode === 'none') return;
-    const prev = this.stDeleteFtsTitle.get(sessionId);
+    const prev = this.stSelectFtsTitle.get(sessionId);
     if (prev && prev.fts_rowid !== undefined) {
-      this.stDeleteFtsByRowId.run(prev.fts_rowid);
+      const existingRowId = Number(prev.fts_rowid);
+      this.stDeleteFtsByRowId.run(existingRowId);
+      if (title) {
+        this.stInsertFtsWithRowId.run(existingRowId, sessionId, '__title__', tokenizeForFts(title));
+      } else {
+        this.stDeleteFtsTitleMap.run(sessionId);
+      }
+      return;
     }
     if (title) {
-      // Negative rowid space reserved for session titles so it never collides with positive AUTOINCREMENT entry row_ids
-      let hash = 0;
-      for (let i = 0; i < sessionId.length; i += 1) hash = ((hash << 5) - hash + sessionId.charCodeAt(i)) | 0;
-      const titleRowId = -((Math.abs(hash) % 2_000_000_000) + 1);
-      this.stDeleteFtsByRowId.run(titleRowId);
+      // Negative monotonic rowid space reserved for session titles so it never collides with positive entry row_ids or other titles
+      let titleRowId: number;
+      do {
+        const seqRes = this.stAllocFtsTitleSeq.run();
+        titleRowId = -Number(seqRes.lastInsertRowid);
+      } while (this.stSelectFtsTitleByRowId.get(titleRowId) !== undefined);
       this.stInsertFtsWithRowId.run(titleRowId, sessionId, '__title__', tokenizeForFts(title));
       this.stInsertFtsTitle.run(sessionId, titleRowId);
     }
   }
 
-  private writeSessionFullSync(s: PersistentChatSession): void {
-    const preview = derivePreview(s.entries);
-    if (this.ftsMode !== 'none') this.clearSessionFtsByRowIds(s.sessionId);
+  private runUpsertSession(
+    s: Partial<SessionSummaryRow> & { sessionId: string },
+    todos: TodoChecklistItem[],
+    entryCount: number,
+    lastPreview: string,
+  ): string {
+    const title = s.title ?? '新建对话';
     this.stUpsertSession.run(
-      s.sessionId, s.title, s.pinned ? 1 : 0, s.archived ? 1 : 0,
-      s.workspaceLabel, s.workspacePath ?? null,
-      s.agentId ?? 'osmat', s.strengthProfile ?? 'auto', s.effort ?? '',
-      s.modelId, s.harnessMode, s.executionPlane,
-      s.createdAt, s.updatedAt,
-      s.parentSessionId ?? null, s.branchedFromEntryId ?? null,
-      JSON.stringify(s.todos), s.entries.length, preview,
+      s.sessionId,
+      title,
+      s.pinned ? 1 : 0,
+      s.archived ? 1 : 0,
+      s.workspaceLabel ?? '.osmat-workspace',
+      s.workspacePath ?? null,
+      s.agentId ?? 'osmat',
+      s.strengthProfile ?? 'auto',
+      s.effort ?? '',
+      s.modelId ?? '',
+      s.harnessMode ?? 'auto',
+      s.executionPlane ?? 'hybrid-auto',
+      s.createdAt ?? '',
+      s.updatedAt ?? '',
+      s.parentSessionId ?? null,
+      s.branchedFromEntryId ?? null,
+      encodeActiveLeafId(s.activeLeafId),
+      encodeAllowedTools(s.allowedTools),
+      JSON.stringify(todos),
+      entryCount,
+      lastPreview,
     );
+    return title;
+  }
+
+  private writeSessionFullSync(s: PersistentChatSession): void {
+    const entries = Array.isArray(s.entries) ? s.entries : [];
+    const todos = Array.isArray(s.todos) ? s.todos : [];
+    const preview = derivePreview(entries);
+    if (this.ftsMode !== 'none') this.clearSessionFtsByRowIds(s.sessionId);
+    const title = this.runUpsertSession(s, todos, entries.length, preview);
     this.stDeleteSessionEntries.run(s.sessionId);
-    if (this.ftsMode !== 'none') this.upsertSessionTitleFts(s.sessionId, s.title);
-    for (let i = 0; i < s.entries.length; i += 1) {
-      const e = s.entries[i]!;
-      const res = this.stUpsertEntry.run(s.sessionId, e.id, i, e.kind, JSON.stringify(e));
+    if (this.ftsMode !== 'none') this.upsertSessionTitleFts(s.sessionId, title);
+    for (let i = 0; i < entries.length; i += 1) {
+      const e = entries[i]!;
+      const entryId = e.id ?? `entry_${i}`;
+      const entryKind = e.kind ?? 'system';
+      const res = this.stUpsertEntry.run(s.sessionId, entryId, i, entryKind, JSON.stringify(e));
       if (this.ftsMode !== 'none' && e.content && res.lastInsertRowid !== undefined) {
-        this.stInsertFtsWithRowId.run(Number(res.lastInsertRowid), s.sessionId, e.id, tokenizeForFts(e.content));
+        this.stInsertFtsWithRowId.run(Number(res.lastInsertRowid), s.sessionId, entryId, tokenizeForFts(e.content));
       }
     }
   }
@@ -324,9 +504,17 @@ export class ProductSqliteEngine {
   private writeCheckpointSync(cp: FileCheckpointRecord, maxCheckpoints: number): void {
     const isTruncated = (cp as { truncated?: boolean }).truncated === true ? 1 : 0;
     this.stInsertCheckpoint.run(
-      cp.checkpointId, cp.sessionId, cp.workspacePath ?? null, cp.filePath,
-      cp.existedBefore ? 1 : 0, cp.additions, cp.deletions, cp.diffPatch,
-      cp.createdAt, cp.rolledBack ? 1 : 0, isTruncated,
+      cp.checkpointId,
+      cp.sessionId ?? '',
+      cp.workspacePath ?? null,
+      cp.filePath ?? '',
+      cp.existedBefore ? 1 : 0,
+      cp.additions ?? 0,
+      cp.deletions ?? 0,
+      cp.diffPatch ?? '',
+      cp.createdAt ?? '',
+      cp.rolledBack ? 1 : 0,
+      isTruncated,
     );
     const bEnc = encodeBlob(cp.beforeContent ?? '');
     const aEnc = encodeBlob(cp.afterContent ?? '');
@@ -337,7 +525,7 @@ export class ProductSqliteEngine {
   // ---- Public read APIs (flush pending writes first only if needed, keeping memory+DB coherent) ----
 
   getKvJson<T>(key: string): T | null {
-    this.flushSync();
+    this.flushBeforeRead();
     if (this.closed) return null;
     const row = this.stGetKv.get(key);
     if (!row || typeof row.v !== 'string') return null;
@@ -350,27 +538,27 @@ export class ProductSqliteEngine {
 
   setKvJson(key: string, value: unknown): void {
     const serialized = JSON.stringify(value);
-    this.enqueue(() => {
+    this.enqueue('setKvJson', () => {
       this.stSetKv.run(key, serialized);
     });
   }
 
   listSessionMeta(includeArchived: boolean): SessionSummaryRow[] {
-    this.flushSync();
+    this.flushBeforeRead();
     if (this.closed) return [];
     const rows = includeArchived ? this.stSelectSessionsAll.all() : this.stSelectSessionsActive.all();
     return rows.map(rowToSessionMeta);
   }
 
   getSessionMeta(sessionId: string): SessionSummaryRow | undefined {
-    this.flushSync();
+    this.flushBeforeRead();
     if (this.closed) return undefined;
     const row = this.stSelectSessionMeta.get(sessionId);
     return row ? rowToSessionMeta(row) : undefined;
   }
 
   getSessionEntries(sessionId: string, opts?: { offset?: number; limit?: number }): SessionTreeEntry[] {
-    this.flushSync();
+    this.flushBeforeRead();
     if (this.closed) return [];
     const rows = opts && typeof opts.limit === 'number'
       ? this.stSelectSessionEntriesPage.all(sessionId, Math.max(1, opts.limit), Math.max(0, opts.offset ?? 0))
@@ -387,24 +575,22 @@ export class ProductSqliteEngine {
       ...session,
       entries: [...session.entries],
       todos: [...session.todos],
+      ...(session.allowedTools ? { allowedTools: [...session.allowedTools] } : {}),
     };
-    this.enqueue(() => this.writeSessionFullSync(snapshot));
+    this.enqueue('createSession', () => this.writeSessionFullSync(snapshot));
   }
 
   scheduleUpdateSessionMeta(meta: SessionSummaryRow): void {
-    const snap = { ...meta, todos: [...meta.todos] };
-    this.enqueue(() => {
-      this.stUpsertSession.run(
-        snap.sessionId, snap.title, snap.pinned ? 1 : 0, snap.archived ? 1 : 0,
-        snap.workspaceLabel, snap.workspacePath ?? null,
-        snap.agentId, snap.strengthProfile ?? 'auto', snap.effort ?? '',
-        snap.modelId, snap.harnessMode, snap.executionPlane,
-        snap.createdAt, snap.updatedAt,
-        snap.parentSessionId ?? null, snap.branchedFromEntryId ?? null,
-        JSON.stringify(snap.todos), snap.entryCount, snap.lastPreview,
-      );
+    const todos = Array.isArray(meta.todos) ? [...meta.todos] : [];
+    const snap: SessionSummaryRow = {
+      ...meta,
+      todos,
+      ...(meta.allowedTools ? { allowedTools: [...meta.allowedTools] } : {}),
+    };
+    this.enqueue('upsertSession', () => {
+      const title = this.runUpsertSession(snap, snap.todos, snap.entryCount ?? 0, snap.lastPreview ?? '');
       if (this.ftsMode !== 'none') {
-        this.upsertSessionTitleFts(snap.sessionId, snap.title);
+        this.upsertSessionTitleFts(snap.sessionId, title);
       }
     });
   }
@@ -413,7 +599,7 @@ export class ProductSqliteEngine {
   scheduleAppendEntries(
     sessionId: string,
     deltaEntries: Array<{ seq: number; entry: SessionTreeEntry }>,
-    stats: { updatedAt: string; entryCount: number; lastPreview: string; todos: TodoChecklistItem[] },
+    stats: { updatedAt: string; entryCount: number; lastPreview: string; todos: TodoChecklistItem[]; activeLeafId?: string | null },
   ): void {
     const rows = deltaEntries.map(({ seq, entry }) => ({
       seq,
@@ -423,7 +609,8 @@ export class ProductSqliteEngine {
       json: JSON.stringify(entry),
     }));
     const todosJson = JSON.stringify(stats.todos);
-    this.enqueue(() => {
+    const encodedActiveLeafId = encodeActiveLeafId(stats.activeLeafId);
+    this.enqueue('appendEntries', () => {
       for (let i = 0; i < rows.length; i += 1) {
         const r = rows[i]!;
         const existingRow = this.ftsMode !== 'none' ? this.stSelectEntryRowId.get(sessionId, r.id) : undefined;
@@ -437,71 +624,95 @@ export class ProductSqliteEngine {
           }
         }
       }
-      this.stUpdateSessionStats.run(stats.updatedAt, stats.entryCount, stats.lastPreview, todosJson, sessionId);
+      this.stUpdateSessionStats.run(stats.updatedAt, stats.entryCount, stats.lastPreview, todosJson, encodedActiveLeafId, sessionId);
     });
   }
 
   scheduleUpdateTodos(sessionId: string, updatedAt: string, todos: TodoChecklistItem[]): void {
     const todosJson = JSON.stringify(todos);
-    this.enqueue(() => {
+    this.enqueue('updateTodos', () => {
       this.stUpdateSessionTodos.run(updatedAt, todosJson, sessionId);
     });
   }
 
+  scheduleUpdateAllowedTools(sessionId: string, allowedTools: readonly string[] | undefined): void {
+    const allowedToolsJson = encodeAllowedTools(allowedTools);
+    this.enqueue('updateAllowedTools', () => {
+      this.stUpdateSessionAllowedTools.run(allowedToolsJson, sessionId);
+    });
+  }
+
   scheduleDeleteSession(sessionId: string): void {
-    this.enqueue(() => {
+    this.enqueue('deleteSession', () => {
       this.clearSessionFtsByRowIds(sessionId);
       this.stDeleteSession.run(sessionId);
     });
   }
 
-  searchSessions(query: string, limit = 20): SessionSearchHit[] {
-    this.flushSync();
+  searchSessions(query: string, limit = 20, offset = 0): SessionSearchHit[] {
+    this.flushBeforeRead();
     if (this.closed) return [];
     const clean = query.trim();
     if (!clean) return [];
-    const capped = Math.max(1, Math.min(100, limit));
+    const capped = Math.max(1, Math.min(100, Math.trunc(Number.isFinite(limit) ? limit : 20)));
+    const safeOffset = Math.max(0, Math.trunc(Number.isFinite(offset) ? offset : 0));
 
-    if (this.ftsMode !== 'none') {
+    if (this.ftsMode !== 'none' && !requiresLikeFallback(clean)) {
       const ftsQuery = buildFtsMatchQuery(clean);
       if (ftsQuery) {
         try {
-          const rows = this.stSearchFts.all(ftsQuery, capped);
-          if (rows.length > 0) {
-            return rows.map((r) => ({
+          const rows = this.stSearchFts.all(ftsQuery, capped, safeOffset);
+          return rows.map((r) => {
+            const title = String(r.title ?? '');
+            const isTitleHit = typeof r.entry_id !== 'string' || !r.entry_id || r.entry_id === '__title__';
+            const rawText = isTitleHit ? title : extractEntryContent(r.payload_json) || title;
+            return {
               sessionId: String(r.session_id),
-              title: String(r.title ?? ''),
+              title,
               updatedAt: String(r.updated_at ?? ''),
-              ...(typeof r.entry_id === 'string' && r.entry_id !== '__title__' ? { entryId: r.entry_id } : {}),
-              snippet: String(r.snippet ?? ''),
-            }));
-          }
+              ...(!isTitleHit ? { entryId: String(r.entry_id) } : {}),
+              snippet: extractRawSnippet(rawText, clean, 180),
+            };
+          });
         } catch { /* fallback to LIKE */ }
       }
     }
 
-    const likePattern = `%${clean.toLowerCase()}%`;
-    return this.stSearchLike.all(likePattern, likePattern, capped).map((r) => ({
-      sessionId: String(r.session_id),
-      title: String(r.title ?? ''),
-      updatedAt: String(r.updated_at ?? ''),
-      snippet: String(r.snippet ?? ''),
-    }));
+    const likePattern = `%${escapeLikePattern(clean.toLowerCase())}%`;
+    const lowerClean = clean.toLowerCase();
+    return this.stSearchLike.all(likePattern, likePattern, likePattern, capped, safeOffset).map((r) => {
+      const title = String(r.title ?? '');
+      const preview = String(r.last_preview ?? '');
+      const matchedEntryId = typeof r.matched_entry_id === 'string' && r.matched_entry_id ? r.matched_entry_id : undefined;
+      const matchedContent = typeof r.matched_content === 'string' ? r.matched_content : '';
+      const rawText = matchedEntryId && matchedContent
+        ? matchedContent
+        : title.toLowerCase().includes(lowerClean)
+          ? title
+          : preview || title;
+      return {
+        sessionId: String(r.session_id),
+        title,
+        updatedAt: String(r.updated_at ?? ''),
+        ...(matchedEntryId ? { entryId: matchedEntryId } : {}),
+        snippet: extractRawSnippet(rawText, clean, 180),
+      };
+    });
   }
 
   scheduleAddCheckpoint(cp: FileCheckpointRecord, maxCheckpoints: number): void {
     const snap = { ...cp };
-    this.enqueue(() => this.writeCheckpointSync(snap, maxCheckpoints));
+    this.enqueue('addCheckpoint', () => this.writeCheckpointSync(snap, maxCheckpoints));
   }
 
   scheduleMarkCheckpointRolledBack(checkpointId: string): void {
-    this.enqueue(() => {
+    this.enqueue('markCheckpointRolledBack', () => {
       this.stMarkCheckpointRolledBack.run(checkpointId);
     });
   }
 
   listCheckpointsMeta(sessionId?: string): FileCheckpointRecord[] {
-    this.flushSync();
+    this.flushBeforeRead();
     if (this.closed) return [];
     const rows = sessionId?.trim()
       ? this.stSelectCheckpointsBySession.all(sessionId.trim())
@@ -510,21 +721,21 @@ export class ProductSqliteEngine {
   }
 
   getCheckpointWithBlobs(checkpointId: string): FileCheckpointRecord | undefined {
-    this.flushSync();
+    this.flushBeforeRead();
     if (this.closed) return undefined;
     const row = this.stSelectCheckpointById.get(checkpointId.trim());
     if (!row) return undefined;
     const base = rowToCheckpointMeta(row);
     const blob = this.stSelectCheckpointBlob.get(base.checkpointId);
     if (blob) {
-      base.beforeContent = decodeBlob(blob.before_content, Number(blob.before_compressed ?? 0));
-      base.afterContent = decodeBlob(blob.after_content, Number(blob.after_compressed ?? 0));
+      base.beforeContent = decodeBlob(blob.before_content, Number(blob.before_compressed ?? 0), this.dbPath);
+      base.afterContent = decodeBlob(blob.after_content, Number(blob.after_compressed ?? 0), this.dbPath);
     }
     return base;
   }
 
   checkpointExists(checkpointId: string): boolean {
-    this.flushSync();
+    this.flushBeforeRead();
     if (this.closed) return false;
     return this.stSelectCheckpointById.get(checkpointId.trim()) !== undefined;
   }

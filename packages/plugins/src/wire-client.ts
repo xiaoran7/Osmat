@@ -16,10 +16,16 @@ import {
   parseGeminiGenerateContentSse,
   resolveGeminiStreamUrl,
 } from './wire-gemini.js';
-import { describeFetchError, OSMAT_FRESH_SOCKET_SYMBOL, sanitizeUrlForError } from './http-resilience.js';
+import { createAnthropicToolIdNormalizer } from './wire-protocol-helpers.js';
+import {
+  describeFetchError,
+  OSMAT_FRESH_SOCKET_SYMBOL,
+  redactSecretInErrorText,
+  sanitizeUrlForError,
+} from './http-resilience.js';
 
 /**
- * Multi-Protocol SSE Wire Client (`v2.10.5`):
+ * Multi-Protocol SSE Wire Client (`v2.10.7`):
  * Supports Anthropic `/v1/messages`, OpenAI `/v1/responses` (Codex / GPT-5+),
  * OpenAI `/v1/chat/completions`, and native Google Gemini `/v1beta/...:streamGenerateContent`
  * using pure Web-standard `fetch`, `ReadableStream`, and `TextDecoder` (zero `node:*` runtime imports).
@@ -29,10 +35,11 @@ import { describeFetchError, OSMAT_FRESH_SOCKET_SYMBOL, sanitizeUrlForError } fr
 
 const DEFAULT_ENDPOINT_BASE = 'http://127.0.0.1:3425';
 const DEFAULT_CALLER_KEY = 'magpie-osmat';
-const OSMAT_WIRE_USER_AGENT = 'osmat/2.10.5';
+const OSMAT_WIRE_USER_AGENT = 'osmat/2.10.7';
 const RETRYABLE_WIRE_STATUS = new Set([429, 502, 503, 504, 520, 522, 524, 529]);
 const WIRE_MAX_RETRIES = 2;
 const WIRE_RETRY_DELAYS_MS = [600, 1500];
+const WIRE_MAX_RETRY_AFTER_MS = 60_000;
 const WIRE_SSE_IDLE_TIMEOUT_MS = 90_000;
 const WIRE_HEADER_TIMEOUT_MS = 90_000;
 
@@ -68,9 +75,9 @@ function supportsOpenAiReasoningContentField(modelId: string, endpointBase: stri
   return true;
 }
 
-function isOpenAiReasoningModel(modelId: string, reasoningFlag: boolean): boolean {
-  if (reasoningFlag) return true;
-  const bare = modelId.includes('/') ? modelId.slice(modelId.indexOf('/') + 1) : modelId;
+function isOpenAiReasoningModel(modelId: string): boolean {
+  const slash = modelId.lastIndexOf('/');
+  const bare = slash >= 0 ? modelId.slice(slash + 1) : modelId;
   return /^(o1|o3|o4|gpt-5)/i.test(bare.trim());
 }
 
@@ -147,6 +154,14 @@ function toAnthropicBlocks(content: string | Array<Record<string, unknown>>): Ar
 function formatAnthropicMessages(
   messages: WireConversationMessage[],
 ): Array<Record<string, unknown>> {
+  const rawToolIds: string[] = [];
+  for (const msg of messages) {
+    if (msg.role === 'tool_result') rawToolIds.push(msg.toolCallId);
+    else if (msg.role === 'assistant' && msg.toolCalls) {
+      for (const tc of msg.toolCalls) rawToolIds.push(tc.id);
+    }
+  }
+  const normalizeToolId = createAnthropicToolIdNormalizer(rawToolIds);
   const out: Array<{ role: 'user' | 'assistant'; content: string | Array<Record<string, unknown>> }> = [];
 
   const pushOrMerge = (role: 'user' | 'assistant', content: string | Array<Record<string, unknown>>): void => {
@@ -174,7 +189,7 @@ function formatAnthropicMessages(
         const imgBlocks = toAnthropicImageBlocks(tr.images);
         blocks.push({
           type: 'tool_result',
-          tool_use_id: tr.toolCallId,
+          tool_use_id: normalizeToolId(tr.toolCallId),
           content:
             imgBlocks.length > 0
               ? [...(tr.content.trim().length > 0 ? [{ type: 'text', text: tr.content }] : []), ...imgBlocks]
@@ -219,7 +234,7 @@ function formatAnthropicMessages(
         for (const tc of msg.toolCalls ?? []) {
           blocks.push({
             type: 'tool_use',
-            id: tc.id,
+            id: normalizeToolId(tc.id),
             name: tc.name,
             input: tc.parseError ? {} : (tc.input ?? {}),
           });
@@ -415,10 +430,16 @@ export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<str
     } else if (msg.role === 'assistant') {
       if (msg.toolCalls && msg.toolCalls.length > 0) {
         const emitReasoningContent = supportsOpenAiReasoningContentField(request.model.id, request.endpointBase);
+        const reasoningContent =
+          msg.thinking ||
+          (msg.thinkingBlocks
+            ?.map((tb) => (tb.type === 'thinking' ? tb.thinking : ''))
+            .filter(Boolean)
+            .join('') ?? '');
         messages.push({
           role: 'assistant',
           content: msg.content || null,
-          ...(emitReasoningContent && msg.thinking ? { reasoning_content: msg.thinking } : {}),
+          ...(emitReasoningContent && reasoningContent ? { reasoning_content: reasoningContent } : {}),
           tool_calls: msg.toolCalls.map((tc) => ({
             id: tc.id,
             type: 'function',
@@ -461,7 +482,8 @@ export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<str
     })),
   );
 
-  const isReasoning = isOpenAiReasoningModel(request.model.id, request.model.reasoning);
+  const isOpenAiReasoning = isOpenAiReasoningModel(request.model.id);
+  const supportsReasoningEffort = request.model.reasoning || isOpenAiReasoning;
   const effort = request.effort;
   const maxOut = request.maxOutputTokens !== undefined && request.maxOutputTokens > 0 ? request.maxOutputTokens : undefined;
 
@@ -471,9 +493,9 @@ export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<str
     stream_options: { include_usage: true },
     messages,
     ...(tools.length > 0 ? { tools } : {}),
-    ...(isReasoning && effort && request.model.supportedEfforts.includes(effort) ? { reasoning_effort: effort } : {}),
+    ...(supportsReasoningEffort && effort && request.model.supportedEfforts.includes(effort) ? { reasoning_effort: effort } : {}),
     ...(maxOut !== undefined
-      ? (isReasoning ? { max_completion_tokens: maxOut } : { max_tokens: maxOut })
+      ? (isOpenAiReasoning ? { max_completion_tokens: maxOut } : { max_tokens: maxOut })
       : {}),
   };
 }
@@ -488,19 +510,23 @@ export function buildWireRequestBody(
   return buildOpenAiCompletionsBody(request);
 }
 
-function extractHttpErrorDetail(rawText: string, statusText: string): string {
+function extractHttpErrorDetail(rawText: string, statusText: string, secretToRedact?: string): string {
   const trimmed = rawText.trim();
-  if (!trimmed) return statusText || 'Upstream request failed';
+  if (!trimmed) return redactSecretInErrorText(statusText || 'Upstream request failed', secretToRedact);
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>;
     const errObj = parsed.error as Record<string, unknown> | string | undefined;
-    if (typeof errObj === 'string' && errObj) return errObj;
-    if (errObj && typeof errObj === 'object' && typeof errObj.message === 'string') return errObj.message;
-    if (typeof parsed.message === 'string' && parsed.message) return parsed.message;
+    if (typeof errObj === 'string' && errObj) return redactSecretInErrorText(errObj, secretToRedact);
+    if (errObj && typeof errObj === 'object' && typeof errObj.message === 'string') {
+      return redactSecretInErrorText(errObj.message, secretToRedact);
+    }
+    if (typeof parsed.message === 'string' && parsed.message) {
+      return redactSecretInErrorText(parsed.message, secretToRedact);
+    }
   } catch {
     // Use plain text slice below
   }
-  return trimmed.slice(0, 400);
+  return redactSecretInErrorText(trimmed, secretToRedact).slice(0, 400);
 }
 
 function createErrorTurnResult(
@@ -525,12 +551,24 @@ function createErrorTurnResult(
   };
 }
 
-function parseRetryAfterMs(headerVal: string | null, fallbackMs: number): number {
-  if (!headerVal) return fallbackMs;
-  const secs = Number(headerVal.trim());
-  if (Number.isFinite(secs) && secs >= 0) return Math.min(5_000, Math.max(100, Math.round(secs * 1000)));
-  const dateMs = Date.parse(headerVal);
-  if (Number.isFinite(dateMs)) return Math.min(5_000, Math.max(100, dateMs - Date.now()));
+function parseRetryAfterMs(headers: Headers, fallbackMs: number): number {
+  const rawMs = headers.get('retry-after-ms')?.trim();
+  if (rawMs) {
+    const ms = Number(rawMs);
+    if (Number.isFinite(ms) && ms >= 0) {
+      return Math.min(WIRE_MAX_RETRY_AFTER_MS, Math.max(100, Math.round(ms)));
+    }
+  }
+  const rawAfter = headers.get('retry-after')?.trim();
+  if (!rawAfter) return fallbackMs;
+  const secs = Number(rawAfter);
+  if (Number.isFinite(secs) && secs >= 0) {
+    return Math.min(WIRE_MAX_RETRY_AFTER_MS, Math.max(100, Math.round(secs * 1000)));
+  }
+  const dateMs = Date.parse(rawAfter);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(WIRE_MAX_RETRY_AFTER_MS, Math.max(100, Math.round(dateMs - Date.now())));
+  }
   return fallbackMs;
 }
 
@@ -631,13 +669,36 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
       if (!res.ok) {
         const rawErr = await res.text().catch(() => '');
         if (RETRYABLE_WIRE_STATUS.has(res.status) && attempt < WIRE_MAX_RETRIES && firstDeltaMs === undefined) {
-          const delayMs = parseRetryAfterMs(res.headers.get('retry-after'), WIRE_RETRY_DELAYS_MS[attempt] ?? 1500);
+          const delayMs = parseRetryAfterMs(res.headers, WIRE_RETRY_DELAYS_MS[attempt] ?? 1500);
           const waited = await waitAbortable(delayMs, request.signal);
           if (waited) continue;
+          if (request.signal?.aborted) {
+            const msg = 'Wire request aborted during retry backoff';
+            request.onEvent?.({ type: 'error', message: msg });
+            return createErrorTurnResult(
+              protocol,
+              headerModel || request.model.id,
+              resolvedProvider,
+              msg,
+              firstDeltaMs ?? 0,
+            );
+          }
         }
-        const errorMessage = `HTTP ${res.status} (${protocol}): ${extractHttpErrorDetail(rawErr, res.statusText)}`;
+        const errorMessage = `HTTP ${res.status} (${protocol}): ${extractHttpErrorDetail(rawErr, res.statusText, request.apiKey)}`;
         request.onEvent?.({ type: 'error', message: errorMessage, statusCode: res.status });
         return createErrorTurnResult(protocol, headerModel || request.model.id, resolvedProvider, errorMessage);
+      }
+
+      const rawContentType = res.headers.get('content-type');
+      if (rawContentType) {
+        const mediaType = rawContentType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+        if (mediaType && mediaType !== 'text/event-stream') {
+          const rawBody = await res.text().catch(() => '');
+          const detail = extractHttpErrorDetail(rawBody, `Expected text/event-stream, received ${mediaType}`, request.apiKey);
+          const errorMessage = `Unexpected HTTP 200 Content-Type (${mediaType}) for ${protocol}: ${detail}`;
+          request.onEvent?.({ type: 'error', message: errorMessage });
+          return createErrorTurnResult(protocol, headerModel || request.model.id, resolvedProvider, errorMessage);
+        }
       }
 
       if (!res.body) {
@@ -647,7 +708,7 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
       }
 
       const streamBody = res.body as ReadableStream<Uint8Array>;
-      const ctx = { markFirstDelta, onEvent: request.onEvent };
+      const ctx = { markFirstDelta, onEvent: request.onEvent, tools: request.tools };
       const outcome =
         protocol === 'anthropic-messages'
           ? await parseAnthropicMessagesSse(streamBody, ctx, request.signal, WIRE_SSE_IDLE_TIMEOUT_MS)
@@ -661,7 +722,8 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
       const ttftMs = firstDeltaMs ?? Math.max(0, Math.round(nowMs() - startedAt));
 
       if (outcome.streamError) {
-        request.onEvent?.({ type: 'error', message: outcome.streamError });
+        const safeStreamError = redactSecretInErrorText(outcome.streamError, request.apiKey);
+        request.onEvent?.({ type: 'error', message: safeStreamError });
         return {
           ok: false,
           protocolUsed: protocol,
@@ -676,7 +738,7 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
           resolvedProvider,
           ttftMs,
           usage: outcome.usage,
-          errorMessage: outcome.streamError,
+          errorMessage: safeStreamError,
         };
       }
 
@@ -712,9 +774,10 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
         if (waited) continue;
       }
       const info = describeFetchError(err);
+      const safeDetail = redactSecretInErrorText(info.detail, request.apiKey);
       const errorMessage = request.signal?.aborted
-        ? `Wire request aborted: ${info.detail}`
-        : `Wire network error (${protocol}): ${info.detail}`;
+        ? `Wire request aborted: ${safeDetail}`
+        : `Wire network error (${protocol}): ${safeDetail}`;
       request.onEvent?.({ type: 'error', message: errorMessage });
       return createErrorTurnResult(
         protocol,

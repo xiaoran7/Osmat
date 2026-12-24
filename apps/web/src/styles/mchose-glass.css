@@ -120,6 +120,7 @@
   --cds-text-muted: #b6c2d4;
   --remote-red: #ff8c91;
   --danger-ink: #ff8c91;
+  --cds-on-danger: #1a080a;
   --danger-tint: rgba(255, 118, 124, 0.16);
   --danger-border: rgba(255, 138, 143, 0.36);
   --remote-green: #6ee7a8;

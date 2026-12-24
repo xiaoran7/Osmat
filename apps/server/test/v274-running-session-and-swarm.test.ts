@@ -42,7 +42,7 @@ describe('Osmat v2.7.4 — Running Session Conversation Fallback & Antigravity S
 
   it('folds local osmat-runner /api/conversation into a canonical history/snapshot envelope for running sessions', async () => {
     const runnerId = 'runner_local_test';
-    const providerSessionId = 'abcd0101-1234-4000-8000-000000000011';
+    const providerSessionId = 'f27f7929-4186-4f14-89b8-e1351d501111';
     const hubSessionId = 'hub_preview_running_1';
 
     const mockRunner = createServer((req, res) => {
@@ -113,8 +113,8 @@ describe('Osmat v2.7.4 — Running Session Conversation Fallback & Antigravity S
 
   it('reads Antigravity Swarm metadata, resolves worker -> coordinator reverse lookup, and rejects unsafe IDs', async () => {
     const brainRoot = makeTempDir('osmat-agy-brain-');
-    const coordId = 'abcd0101-1234-4000-8000-000000000011';
-    const workerId = 'abcd0102-1234-4abc-9def-001122334455';
+    const coordId = 'f27f7929-4186-4f14-89b8-e1351d501111';
+    const workerId = '042eee58-1234-4abc-9def-001122334455';
     const swarmDir = join(brainRoot, coordId, '.system_generated', 'swarm');
     mkdirSync(swarmDir, { recursive: true });
 

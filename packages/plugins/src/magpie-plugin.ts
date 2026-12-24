@@ -49,7 +49,8 @@ function tokenizeSlug(value: string): string[] {
 }
 
 function resolveWireProtocol(endpoints: string[] | undefined, provider: string, lowerId: string): WireProtocol {
-  const isGoogleGemini = provider === 'google' || provider === 'gemini' || lowerId.includes('gemini');
+  const lowerProvider = provider.toLowerCase();
+  const isGoogleGemini = lowerProvider === 'google' || lowerProvider === 'gemini' || lowerId.includes('gemini');
   if (endpoints && endpoints.length > 0) {
     if (endpoints.some((ep) => ep.includes('/v1/messages'))) return 'anthropic-messages';
     if (endpoints.some((ep) => ep.includes('/v1/responses'))) return 'openai-responses';
@@ -58,18 +59,27 @@ function resolveWireProtocol(endpoints: string[] | undefined, provider: string, 
     if (endpoints.some((ep) => ep.includes('/v1beta'))) return 'gemini-generate-content';
     return 'openai-completions';
   }
-  if (provider === 'anthropic') return 'anthropic-messages';
-  if (provider === 'google' || provider === 'gemini') return 'gemini-generate-content';
+  if (lowerProvider === 'anthropic') return 'anthropic-messages';
+  if (lowerProvider === 'google' || lowerProvider === 'gemini') return 'gemini-generate-content';
   return 'openai-completions';
 }
 
 function normalizePrice(rawPrice: RawMagpieModel['magpie_price']): ModelPricePerMillion | undefined {
   if (!rawPrice) return undefined;
+  const input = typeof rawPrice.input === 'number' && Number.isFinite(rawPrice.input) ? rawPrice.input : undefined;
+  const output = typeof rawPrice.output === 'number' && Number.isFinite(rawPrice.output) ? rawPrice.output : undefined;
+  const cacheRead =
+    typeof rawPrice.cache_read === 'number' && Number.isFinite(rawPrice.cache_read) ? rawPrice.cache_read : undefined;
+  const cacheWrite =
+    typeof rawPrice.cache_write === 'number' && Number.isFinite(rawPrice.cache_write) ? rawPrice.cache_write : undefined;
+  if (input === undefined && output === undefined && cacheRead === undefined && cacheWrite === undefined) {
+    return undefined;
+  }
   return {
-    input: rawPrice.input ?? 0,
-    output: rawPrice.output ?? 0,
-    ...(rawPrice.cache_read !== undefined ? { cacheRead: rawPrice.cache_read } : {}),
-    ...(rawPrice.cache_write !== undefined ? { cacheWrite: rawPrice.cache_write } : {}),
+    input: input ?? 0,
+    output: output ?? 0,
+    ...(cacheRead !== undefined ? { cacheRead } : {}),
+    ...(cacheWrite !== undefined ? { cacheWrite } : {}),
   };
 }
 
@@ -82,6 +92,7 @@ export function classifyMagpieModel(
   overrideTier?: ModelCapabilityTier,
 ): ModelDescriptor {
   const lowerId = raw.id.toLowerCase();
+  const idTokens = tokenizeSlug(lowerId);
   const slugSource = `${raw.id} ${raw.display_name ?? ''}`.toLowerCase();
   const tokens = tokenizeSlug(slugSource);
   const isVirtualGroup = lowerId.startsWith('group/');
@@ -93,7 +104,7 @@ export function classifyMagpieModel(
   const reasons: string[] = [];
 
   // Signal 1: Slug & virtual group tokens
-  const matchedWeak = tokens.filter((t) => FAST_WEAK_TOKENS.has(t));
+  const matchedWeak = idTokens.filter((t) => FAST_WEAK_TOKENS.has(t));
   const hasStrongFamily =
     tokens.includes('opus') ||
     tokens.includes('pro') ||
@@ -158,8 +169,14 @@ export function classifyMagpieModel(
   }
 
   // Signal 4: Context window & max output token capacity
-  const contextWindow = raw.context_window ?? 128_000;
-  const maxOutputTokens = raw.max_output_tokens ?? 8_192;
+  const contextWindow =
+    typeof raw.context_window === 'number' && Number.isFinite(raw.context_window) && raw.context_window > 0
+      ? raw.context_window
+      : 128_000;
+  const maxOutputTokens =
+    typeof raw.max_output_tokens === 'number' && Number.isFinite(raw.max_output_tokens) && raw.max_output_tokens > 0
+      ? raw.max_output_tokens
+      : 8_192;
   if (contextWindow >= 300_000 && maxOutputTokens >= 32_000) {
     score += 10;
     reasons.push(`capacity:large-context(${Math.round(contextWindow / 1000)}k)`);

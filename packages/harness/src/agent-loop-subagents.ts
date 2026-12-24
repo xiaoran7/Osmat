@@ -2,25 +2,25 @@ import { accumulateUsage } from './agent-context.js';
 import type {
   DagNodeState,
   ExtendedHostToolHandlers,
-  HarnessDecision,
+  FileCheckpointRecord,
   LiveAgentLoopOptions,
   LiveAgentLoopResult,
   ModelDescriptor,
-  PermissionPolicy,
   SessionTreeEntry,
   TaskCategory,
   WireToolCall,
-  WireToolSchema,
 } from '@osmat/protocol';
+import { readonlySegmentEnd, type PrefetchGuardParams } from './agent-loop-turn-helpers.js';
 import { analyzeTaskPrompt } from './adaptive-router.js';
-import { evaluateConcurrentPrefetchSegment } from './agent-loop-turn-helpers.js';
 import {
   advanceDagFrontier,
   cloneDagNodes,
   escalateDagNode,
+  finalizeDagNodes,
   parseEscalationSignal,
   planFrontierDag,
   resolveModelForDagCategory,
+  unskipDownstreamDagNodes,
 } from './omo-dag.js';
 import { SessionPromptCache } from './system-prompt-engine.js';
 
@@ -78,7 +78,7 @@ export interface DelegatedSubagentRunParams {
 
 export async function runIsolatedDelegatedSubagent(
   params: DelegatedSubagentRunParams,
-): Promise<{ ok: boolean; content: string; subResult?: LiveAgentLoopResult }> {
+): Promise<PrefetchedSubagentOutcome> {
   const {
     call,
     parentOptions,
@@ -107,6 +107,8 @@ export async function runIsolatedDelegatedSubagent(
   const sanitizedCallSuffix = call.id.replace(/[^a-zA-Z0-9]/g, '').slice(-6) || 'c0';
   const childSessionId = `${parentOptions.sessionId}-sub-${subagentRunSeq.toString(36)}-${sanitizedCallSuffix}`;
   const isolatedHandlers = buildIsolatedSubagentHostHandlers(parentHostHandlers);
+  const parentCheckpoint = (checkpoint: FileCheckpointRecord) => ({ ...checkpoint, sessionId: parentOptions.sessionId });
+  isolatedHandlers.onCheckpointCreated = checkpoint => parentHostHandlers.onCheckpointCreated?.(parentCheckpoint(checkpoint));
 
   const subRes = await runLoop({
     ...parentOptions,
@@ -136,15 +138,33 @@ export async function runIsolatedDelegatedSubagent(
     startInstruction: `You are a delegated child specialist (${role}, access=${readonly ? 'readonly' : 'readwrite'}). Complete the subtask thoroughly and return a concise, verified report with concrete file paths and facts.`,
     onEntry: undefined,
     onStreamDelta: undefined,
-    onLoopEvent: undefined,
+    onCheckpointCreated: undefined,
+    onLoopEvent: event => {
+      if (event.type === 'checkpoint_created') {
+        parentOptions.onLoopEvent?.({ ...event, sessionId: parentOptions.sessionId, checkpoint: parentCheckpoint(event.checkpoint) });
+      }
+    },
   });
 
+  const ok = subRes.ok && !subRes.pausedForApproval;
   const lastReply = [...subRes.entries].reverse().find((e) => e.kind === 'assistant' && e.content)?.content ?? '';
+  let diffStat: { additions: number; deletions: number } | undefined;
+  if (subRes.workspaceFilesModified.length > 0) {
+    diffStat = { additions: 0, deletions: 0 };
+    for (const entry of subRes.entries) {
+      if (entry.kind === 'tool_result' && entry.diffStat) {
+        diffStat.additions += entry.diffStat.additions;
+        diffStat.deletions += entry.diffStat.deletions;
+      }
+    }
+  }
   return {
-    ok: subRes.ok,
-    subResult: subRes,
+    ok,
+    subResult: { ...subRes, checkpoints: subRes.checkpoints?.map(parentCheckpoint) },
+    ...(diffStat ? { diffStat } : {}),
     content: JSON.stringify({
-      ok: subRes.ok,
+      ok,
+      pausedForApproval: subRes.pausedForApproval,
       role,
       readonly,
       modelUsed: subRes.resolvedModel,
@@ -233,7 +253,7 @@ export async function executeLiveOmoDagPrelude(params: {
         maxTurns: 8,
         modelOverride: workerModel,
         runLoop,
-      });
+      }).catch(failedSubagent);
       if (out.subResult) {
         accumulateUsage(totalUsage, out.subResult.totalUsage);
       }
@@ -254,7 +274,11 @@ export async function executeLiveOmoDagPrelude(params: {
     }),
   );
 
-  if (options.signal?.aborted) return null;
+  if (options.signal?.aborted) {
+    dag = finalizeDagNodes(dag, 'failed');
+    emitDag(dag);
+    return null;
+  }
 
   let escalated = false;
   let escalationTarget: TaskCategory | null = null;
@@ -284,12 +308,9 @@ export async function executeLiveOmoDagPrelude(params: {
   let activeModel = resolveModelForDagCategory('deep-low', options.model, available);
   const deepNode = dag.find((n) => n.id === 'dag-deep-low');
   if (deepNode && (deepNode.status === 'ready' || deepNode.status === 'skipped')) {
-    dag = dag.map((n) =>
-      n.id === 'dag-deep-low'
-        ? { ...n, status: 'running', residency: 'resident' }
-        : n.id === 'dag-claim-receipt' && n.status === 'skipped'
-          ? { ...n, status: 'pending' }
-          : n,
+    dag = unskipDownstreamDagNodes(
+      dag.map((n) => (n.id === 'dag-deep-low' ? { ...n, status: 'running', residency: 'resident' } : n)),
+      'dag-deep-low',
     );
   }
 
@@ -325,27 +346,26 @@ export async function executeLiveOmoDagPrelude(params: {
   return { nodes: dag, contextBrief, activeModel, escalated, totalUsage };
 }
 
-export type PrefetchedSubagentOutcome = { ok: boolean; content: string; subResult?: LiveAgentLoopResult };
+export type PrefetchedSubagentOutcome = {
+  ok: boolean;
+  content: string;
+  subResult?: LiveAgentLoopResult;
+  diffStat?: { additions: number; deletions: number };
+};
 export type PrefetchedSubagentMap = Map<number, { startedMs: number; promise: Promise<PrefetchedSubagentOutcome> }>;
+
+function failedSubagent(error: unknown): PrefetchedSubagentOutcome {
+  return { ok: false, content: JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) }) };
+}
 
 /**
  * Launches contiguous read-only `delegate_subagent` tool calls in parallel (capped at 4)
  * while respecting write barriers and repeat-call guards.
  */
-export function planConcurrentReadonlySubagents(params: {
-  callIdx: number;
-  toolCalls: readonly WireToolCall[];
+export function planConcurrentReadonlySubagents(params: PrefetchGuardParams & {
   prefetchedSubagents: PrefetchedSubagentMap;
   parentOptions: LiveAgentLoopOptions;
   parentHostHandlers: ExtendedHostToolHandlers;
-  toolSchemaMap: ReadonlyMap<string, WireToolSchema>;
-  decision: HarnessDecision;
-  permissionPolicy: PermissionPolicy;
-  sessionAllowedTools: Set<string>;
-  lastCallName: string;
-  lastCallSig: string | null;
-  lastCallInput: unknown;
-  consecutiveRepeats: number;
   subagentDepth: number;
   maxTurns: number;
   signal: AbortSignal;
@@ -353,25 +373,12 @@ export function planConcurrentReadonlySubagents(params: {
 }): void {
   const { callIdx, toolCalls, prefetchedSubagents, subagentDepth } = params;
   if (subagentDepth >= 1 || prefetchedSubagents.has(callIdx)) return;
-
-  const segEnd = evaluateConcurrentPrefetchSegment({
-    callIdx,
-    toolCalls,
-    toolSchemaMap: params.toolSchemaMap,
-    decision: params.decision,
-    permissionPolicy: params.permissionPolicy,
-    sessionAllowedTools: params.sessionAllowedTools,
-    lastCallName: params.lastCallName,
-    lastCallSig: params.lastCallSig,
-    lastCallInput: params.lastCallInput,
-    consecutiveRepeats: params.consecutiveRepeats,
-    maxBatchSize: 4,
-    isCandidateEligible: (cand) => cand.name === 'delegate_subagent' && cand.input?.readonly !== false,
-  });
+  const segEnd = readonlySegmentEnd(params,
+    call => call.name === 'delegate_subagent' && call.input?.readonly !== false, callIdx + 4);
   if (segEnd - callIdx < 2) return;
 
   const childParentOptions: LiveAgentLoopOptions = { ...params.parentOptions, signal: params.signal };
-  for (let k = callIdx; k < segEnd; k += 1) {
+  for (let k = callIdx; k < segEnd && !params.signal.aborted; k += 1) {
     const batchCall = toolCalls[k]!;
     prefetchedSubagents.set(k, {
       startedMs: Date.now(),
@@ -383,10 +390,7 @@ export function planConcurrentReadonlySubagents(params: {
         subagentDepth,
         maxTurns: params.maxTurns,
         runLoop: params.runLoop,
-      }).catch((err) => ({
-        ok: false,
-        content: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }),
-      })),
+      }).catch(failedSubagent),
     });
   }
 }

@@ -145,11 +145,21 @@ function extractProbeErrorDetail(
 }
 
 async function fetchJsonWithTimeout(url: string, init: RequestInit = {}, timeoutMs = 7_000) {
+  const authed = withAndroidLoopbackAuth(url, init);
+  const externalSignal = authed.signal ?? undefined;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  let timedOut = false;
+  const onExternalAbort = () => ctrl.abort(externalSignal?.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) ctrl.abort(externalSignal.reason);
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ctrl.abort();
+  }, timeoutMs);
   try {
-    const authed = withAndroidLoopbackAuth(url, init);
-    const res = await fetch(url, { ...authed, signal: authed.signal ?? ctrl.signal });
+    const res = await fetch(url, { ...authed, signal: ctrl.signal });
     const ct = (res.headers.get('content-type') ?? '').toLowerCase();
     const rawText = await res.text();
     const trimmed = rawText.trim();
@@ -179,19 +189,48 @@ async function fetchJsonWithTimeout(url: string, init: RequestInit = {}, timeout
       };
     }
   } catch (err) {
-    const isAbort = err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
+    const aborted = Boolean(externalSignal?.aborted);
+    const isTimeout = timedOut || (!aborted && err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError'));
     return {
       ok: false,
       status: 0,
       nonJson: false,
-      timedOut: isAbort,
+      aborted,
+      timedOut: isTimeout,
       networkError: err instanceof Error ? err.message : String(err),
       rawJson: null as unknown,
       data: null as Record<string, unknown> | null,
     };
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
+}
+
+export function createModelProbeGuard() {
+  let seq = 0;
+  let controller: AbortController | null = null;
+  return {
+    start(): { seq: number; signal: AbortSignal } {
+      seq += 1;
+      controller?.abort();
+      controller = new AbortController();
+      return { seq, signal: controller.signal };
+    },
+    isCurrent(targetSeq: number, signal?: AbortSignal): boolean {
+      return targetSeq === seq && !signal?.aborted;
+    },
+    finish(targetSeq: number): boolean {
+      if (targetSeq !== seq) return false;
+      controller = null;
+      return true;
+    },
+    invalidate(): void {
+      seq += 1;
+      controller?.abort();
+      controller = null;
+    },
+  };
 }
 
 export async function probeEndpointModels(params: {
@@ -199,7 +238,8 @@ export async function probeEndpointModels(params: {
   apiKey?: string;
   clearApiKey?: boolean;
   savedMaskedKey?: string;
-}): Promise<{ ok: boolean; models: ModelDescriptor[]; error?: string }> {
+  signal?: AbortSignal;
+}): Promise<{ ok: boolean; models: ModelDescriptor[]; error?: string; aborted?: boolean }> {
   const conn = getActiveConnectionInfo();
   const cleanBase = normalizeModelEndpointBase(params.baseUrl ?? '');
   const rawKey = (params.apiKey ?? '').trim();
@@ -211,6 +251,7 @@ export async function probeEndpointModels(params: {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: params.signal,
         body: JSON.stringify({
           ...(cleanBase ? { baseUrl: cleanBase } : {}),
           ...(cleanKey ? { apiKey: cleanKey } : {}),
@@ -219,6 +260,7 @@ export async function probeEndpointModels(params: {
       },
       10_000,
     );
+    if (res.aborted) return { ok: false, models: [], aborted: true };
     const models = extractModelsFromProbePayload(res.data ?? res.rawJson);
     if (res.ok && res.data?.ok !== false && models.length > 0) {
       return { ok: true, models };
@@ -253,7 +295,8 @@ export async function probeEndpointModels(params: {
   }
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (cleanKey) headers.Authorization = `Bearer ${cleanKey}`;
-  const res = await fetchJsonWithTimeout(`${cleanBase}/v1/models`, { headers }, 8_000);
+  const res = await fetchJsonWithTimeout(`${cleanBase}/v1/models`, { headers, signal: params.signal }, 8_000);
+  if (res.aborted) return { ok: false, models: [], aborted: true };
   if (res.ok) {
     const list = extractModelsFromProbePayload(res.rawJson ?? res.data);
     return {
@@ -287,6 +330,25 @@ export async function probeEndpointModels(params: {
       ? '连接模型网关超时，请检查网络或代理设置'
       : '浏览器直连探测失败（可能受跨域限制或地址不可达）；连接本机服务后将由服务端代为拉取',
   };
+}
+
+export function formatAgentHubSignInMessage(runnerBinding: unknown, isEn: boolean): string {
+  const rb =
+    runnerBinding && typeof runnerBinding === 'object' && !Array.isArray(runnerBinding)
+      ? (runnerBinding as Record<string, unknown>)
+      : null;
+  if (rb && rb.attempted === true && rb.bound === false) {
+    const reason = typeof rb.reason === 'string' ? rb.reason.trim() : '';
+    if (isEn) {
+      return reason
+        ? `Signed in to AgentHub Gateway, but local runner binding failed (${reason}). Use the rebind button in runner settings.`
+        : 'Signed in to AgentHub Gateway, but local runner binding failed. Use the rebind button in runner settings.';
+    }
+    return reason
+      ? `已登录 AgentHub 网关，但本机执行器绑定失败（${reason}），请在下方执行器卡片点击重新绑定`
+      : '已登录 AgentHub 网关，但本机执行器绑定失败，请在下方执行器卡片点击重新绑定';
+  }
+  return isEn ? 'Signed in to AgentHub Gateway' : '已登录 AgentHub 网关';
 }
 
 export async function signInAgentHubGateway(params: {
@@ -417,7 +479,7 @@ export async function signInAgentHubGateway(params: {
   if (res.ok) {
     return {
       ok: true,
-      message: isEn ? 'Signed in to AgentHub Gateway' : '已登录 AgentHub 网关',
+      message: formatAgentHubSignInMessage(res.data?.runnerBinding, isEn),
     };
   }
 
@@ -614,6 +676,7 @@ export async function sendFcmPushNotification(params: {
   body?: string;
   type?: 'reply' | 'approval' | 'test' | 'alert';
   sessionId?: string;
+  runId?: string;
   approvalId?: string;
   deviceId?: string;
   test?: boolean;

@@ -14,7 +14,7 @@ const COMPLETION_CLAIM_RE =
 const EXPLICIT_TEST_CLAIM_RE =
   /(?:测试通过|全部通过|编译通过|验证通过|\ball\s+tests?\s+pass(?:ed|ing)?\b|\btests?\s+pass(?:ed|ing)?\b|\bverified\b|\bbuild\s+succeeded\b)/i;
 
-const EDIT_TOOL_NAME_RE = /^(?:edit|edit_file|write|hashline_edit|patch_file|write_file)$/i;
+const EDIT_TOOL_NAME_RE = /^(?:edit|edit_file|write|hashline_edit|patch_file|write_file|delete_file)$/i;
 
 const SHELL_TOOL_NAME_RE =
   /^(?:bash|shell|sh|powershell|cmd|exec_shell|termux_exec|verify_receipt|run_command)$/i;
@@ -220,7 +220,7 @@ function inferExitCode(entry: SessionTreeEntry): number {
   if (typeof entry.toolInput?.exitCode === 'number') {
     return entry.toolInput.exitCode;
   }
-  if (entry.toolStatus === 'failed' || entry.toolStatus === 'blocked') {
+  if (entry.toolStatus === 'failed' || entry.toolStatus === 'blocked' || entry.isError === true) {
     return 1;
   }
   const match = entry.content?.match(/["']?\bexit(?:Code|_code|\s+code)?["']?\s*[:=]\s*(-?\d+)/i);
@@ -246,13 +246,14 @@ export function verifyClaimReceipt(
 
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const entry = entries[i]!;
-    if (entry.toolStatus === 'blocked' || entry.toolStatus === 'failed') {
+    // A codemode batch can fail after an earlier write has committed.
+    const hasDiffMutation = entry.diffStat !== undefined && entry.kind === 'tool_result';
+    if (entry.toolStatus === 'blocked' || (entry.toolStatus === 'failed' && !hasDiffMutation)) {
       continue;
     }
     const isEditTool =
       (entry.kind === 'tool_call' || entry.kind === 'tool_result') &&
       Boolean(entry.toolName && EDIT_TOOL_NAME_RE.test(entry.toolName));
-    const hasDiffMutation = entry.diffStat !== undefined && entry.kind === 'tool_result';
     if (isEditTool || hasDiffMutation) {
       lastEditIdx = i;
       lastEditEntryId = entry.id;
@@ -264,8 +265,12 @@ export function verifyClaimReceipt(
   let lastVerifyExitCode: number | undefined;
   let verifyRanAfterEdit = false;
 
-  // Scan backwards for the latest completed verification command/result pair (O(1) typical).
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
+  // Pair shell tool_call and completed tool_result entries (supporting non-adjacent/interleaved logs):
+  // prefer exact toolCallId match, then fall back to the most recent unmatched compatible toolName.
+  const pendingCallsById = new Map<string, { entry: SessionTreeEntry; index: number }>();
+  const pendingCalls: Array<{ entry: SessionTreeEntry; index: number }> = [];
+
+  for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i]!;
     if (entry.kind !== 'tool_call' && entry.kind !== 'tool_result') {
       continue;
@@ -274,59 +279,54 @@ export function verifyClaimReceipt(
       continue;
     }
 
-    // If landing on a tool_result whose predecessor is its matching tool_call, evaluate as the paired call.
-    let callEntry = entry;
-    let effectiveEntry = entry;
-    let verifyPos = i;
-    if (entry.kind === 'tool_result' && i > 0) {
-      const prev = entries[i - 1]!;
-      if (
-        prev.kind === 'tool_call' &&
-        (!prev.toolName || SHELL_TOOL_NAME_RE.test(prev.toolName)) &&
-        (!entry.toolName || entry.toolName === prev.toolName)
-      ) {
-        const prevCommand = extractCommandText(prev);
-        if (VERIFY_COMMAND_RE.test(`${prevCommand} ${prev.toolName ?? ''}`)) {
-          callEntry = prev;
-          effectiveEntry = entry;
-          verifyPos = i;
-          if (effectiveEntry.toolStatus === 'running') {
-            i -= 1;
-            continue;
-          }
-          lastVerifyCommand = prevCommand || prev.toolName || 'verify';
-          lastVerifyExitCode = inferExitCode(effectiveEntry);
-          if (verifyPos > lastEditIdx) verifyRanAfterEdit = true;
-          break;
+    if (entry.kind === 'tool_call') {
+      const pending = { entry, index: i };
+      pendingCalls.push(pending);
+      if (entry.toolCallId) {
+        pendingCallsById.set(entry.toolCallId, pending);
+      }
+      continue;
+    }
+
+    if (entry.toolStatus === 'running') {
+      continue;
+    }
+
+    let matchedCall: { entry: SessionTreeEntry; index: number } | undefined;
+    if (entry.toolCallId) {
+      const byId = pendingCallsById.get(entry.toolCallId);
+      if (byId) {
+        matchedCall = byId;
+        pendingCallsById.delete(entry.toolCallId);
+        const idx = pendingCalls.indexOf(byId);
+        if (idx >= 0) pendingCalls.splice(idx, 1);
+      }
+    }
+    if (!matchedCall) {
+      for (let j = pendingCalls.length - 1; j >= 0; j -= 1) {
+        const cand = pendingCalls[j]!;
+        if (entry.toolCallId && cand.entry.toolCallId && cand.entry.toolCallId !== entry.toolCallId) {
+          continue;
         }
+        if (entry.toolName && cand.entry.toolName && entry.toolName !== cand.entry.toolName) {
+          continue;
+        }
+        matchedCall = cand;
+        pendingCalls.splice(j, 1);
+        if (cand.entry.toolCallId) pendingCallsById.delete(cand.entry.toolCallId);
+        break;
       }
     }
 
-    const command = extractCommandText(callEntry);
-    const nextEntry = entries[i + 1];
-    const pairedResult =
-      callEntry.kind === 'tool_call' &&
-      nextEntry?.kind === 'tool_result' &&
-      (!nextEntry.toolName || nextEntry.toolName === callEntry.toolName)
-        ? nextEntry
-        : undefined;
-
-    if (!VERIFY_COMMAND_RE.test(`${command} ${callEntry.toolName ?? ''}`)) {
+    const command = (matchedCall ? extractCommandText(matchedCall.entry) : '') || extractCommandText(entry);
+    const toolName = matchedCall?.entry.toolName ?? entry.toolName ?? '';
+    if (!VERIFY_COMMAND_RE.test(`${command} ${toolName}`)) {
       continue;
     }
 
-    effectiveEntry = pairedResult ?? callEntry;
-    if (effectiveEntry.toolStatus === 'running') {
-      continue;
-    }
-
-    verifyPos = pairedResult ? i + 1 : i;
-    lastVerifyCommand = command || callEntry.toolName || 'verify';
-    lastVerifyExitCode = inferExitCode(effectiveEntry);
-    if (verifyPos > lastEditIdx) {
-      verifyRanAfterEdit = true;
-    }
-    break;
+    lastVerifyCommand = command || toolName || 'verify';
+    lastVerifyExitCode = inferExitCode(entry);
+    verifyRanAfterEdit = (matchedCall ? matchedCall.index : i) > lastEditIdx;
   }
 
   if (!claimDetected) {

@@ -1,10 +1,16 @@
 package dev.tanner.osmat
 
+import android.app.Activity
+import android.app.NotificationManager
+import android.content.SharedPreferences
 import dev.tanner.osmat.keepalive.ApprovalActionReceiver
 import dev.tanner.osmat.keepalive.ManualNotificationPermissionAction
-import android.app.NotificationManager
+import dev.tanner.osmat.keepalive.OsmatKeepAliveService
 import dev.tanner.osmat.keepalive.OsmatNotificationHelper
 import dev.tanner.osmat.keepalive.OsmatProactivePermissionStep
+import dev.tanner.osmat.keepalive.RemoteWork
+import dev.tanner.osmat.keepalive.RemoteWorkMonitor
+import dev.tanner.osmat.keepalive.WorkApproval
 import dev.tanner.osmat.keepalive.evaluateOsmatAlertChannelReady
 import dev.tanner.osmat.keepalive.isOsmatOemManualFloatRom
 import dev.tanner.osmat.keepalive.resolveOsmatProactivePermissionStep
@@ -12,6 +18,7 @@ import dev.tanner.osmat.keepalive.StartupNotificationPromptAction
 import dev.tanner.osmat.keepalive.VivoPowerGuide
 import dev.tanner.osmat.keepalive.resolveManualNotificationPermissionAction
 import dev.tanner.osmat.keepalive.resolveStartupNotificationPromptAction
+import dev.tanner.osmat.keepalive.shouldCancelSessionNotification
 import dev.tanner.osmat.keepalive.shouldMarkPermanentlyDeniedAfterDenial
 import dev.tanner.osmat.privilege.TwinNotificationListener
 import dev.tanner.osmat.push.OsmatPushManager
@@ -482,11 +489,273 @@ class OsmatNotificationAndPushTest {
     }
 
     @Test
+    fun `proactive coordinator targetSdk 33+ routes permanent denial to sheet and recovers on rationale reset`() {
+        // Fresh launch on Android 13+ / targetSdk 33+ requests runtime permission
+        assertEquals(
+            OsmatProactivePermissionStep.REQUEST_RUNTIME_PERMISSION,
+            resolveOsmatProactivePermissionStep(
+                sdkInt = 36, targetSdkVersion = 36, alertsEnabled = true, hasPermission = false,
+                channelHeadsUpReady = false, batteryOptimizationIgnored = false, permanentlyDenied = false,
+                shouldShowRationale = false, alreadyRequestedRuntimeThisLaunch = false,
+                alreadyCheckedCompatThisLaunch = false, alreadyRequestedBatteryThisLaunch = false,
+                autoBatteryPromptedBefore = false, isOemManualFloatRom = false, oemFloatConfirmedV3 = false,
+                snoozedNotifThisLaunch = false, snoozedHeadsUpThisLaunch = false,
+            ),
+        )
+        // Permanently denied with rationale false routes directly to settings sheet
+        assertEquals(
+            OsmatProactivePermissionStep.SHEET_ENABLE_NOTIFICATIONS,
+            resolveOsmatProactivePermissionStep(
+                sdkInt = 36, targetSdkVersion = 36, alertsEnabled = true, hasPermission = false,
+                channelHeadsUpReady = false, batteryOptimizationIgnored = false, permanentlyDenied = true,
+                shouldShowRationale = false, alreadyRequestedRuntimeThisLaunch = false,
+                alreadyCheckedCompatThisLaunch = false, alreadyRequestedBatteryThisLaunch = false,
+                autoBatteryPromptedBefore = false, isOemManualFloatRom = false, oemFloatConfirmedV3 = false,
+                snoozedNotifThisLaunch = false, snoozedHeadsUpThisLaunch = false,
+            ),
+        )
+        // If Android resets rationale to true, coordinator permits runtime permission retry again
+        assertEquals(
+            OsmatProactivePermissionStep.REQUEST_RUNTIME_PERMISSION,
+            resolveOsmatProactivePermissionStep(
+                sdkInt = 36, targetSdkVersion = 36, alertsEnabled = true, hasPermission = false,
+                channelHeadsUpReady = false, batteryOptimizationIgnored = false, permanentlyDenied = true,
+                shouldShowRationale = true, alreadyRequestedRuntimeThisLaunch = false,
+                alreadyCheckedCompatThisLaunch = false, alreadyRequestedBatteryThisLaunch = false,
+                autoBatteryPromptedBefore = false, isOemManualFloatRom = false, oemFloatConfirmedV3 = false,
+                snoozedNotifThisLaunch = false, snoozedHeadsUpThisLaunch = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `prepareRuntimePermissionLaunch tracks attempts into onPermissionResult permanent denial and settings recovery`() {
+        val prefs = InMemorySharedPreferences()
+        val activity = TestPrefsActivity(prefs)
+
+        assertFalse(OsmatNotificationHelper.isPermanentlyDenied(activity))
+
+        // First launch: not prompted before, denial does not mark permanently denied
+        assertEquals(
+            OsmatProactivePermissionStep.REQUEST_RUNTIME_PERMISSION,
+            resolveOsmatProactivePermissionStep(
+                sdkInt = 36, targetSdkVersion = 36, alertsEnabled = true, hasPermission = false,
+                channelHeadsUpReady = false, batteryOptimizationIgnored = false,
+                permanentlyDenied = OsmatNotificationHelper.isPermanentlyDenied(activity),
+                shouldShowRationale = false, alreadyRequestedRuntimeThisLaunch = false,
+                alreadyCheckedCompatThisLaunch = false, alreadyRequestedBatteryThisLaunch = false,
+                autoBatteryPromptedBefore = false, isOemManualFloatRom = false, oemFloatConfirmedV3 = false,
+                snoozedNotifThisLaunch = false, snoozedHeadsUpThisLaunch = false,
+            ),
+        )
+        OsmatNotificationHelper.prepareRuntimePermissionLaunch(activity, userInitiated = false)
+        assertTrue(
+            OsmatNotificationHelper.onPermissionResult(
+                activity = activity,
+                granted = false,
+                sdkInt = 36,
+                canAskAgainProvider = { true },
+            ),
+        )
+        assertFalse(OsmatNotificationHelper.isPermanentlyDenied(activity))
+
+        // Second launch: prompted before is now true; denial with canAskAgain=false marks permanently denied
+        OsmatNotificationHelper.prepareRuntimePermissionLaunch(activity, userInitiated = false)
+        assertTrue(
+            OsmatNotificationHelper.onPermissionResult(
+                activity = activity,
+                granted = false,
+                sdkInt = 36,
+                canAskAgainProvider = { false },
+            ),
+        )
+        assertTrue(OsmatNotificationHelper.isPermanentlyDenied(activity))
+
+        // Subsequent launch reads persisted permanent denial and opens notification settings sheet
+        assertEquals(
+            OsmatProactivePermissionStep.SHEET_ENABLE_NOTIFICATIONS,
+            resolveOsmatProactivePermissionStep(
+                sdkInt = 36, targetSdkVersion = 36, alertsEnabled = true, hasPermission = false,
+                channelHeadsUpReady = false, batteryOptimizationIgnored = false,
+                permanentlyDenied = OsmatNotificationHelper.isPermanentlyDenied(activity),
+                shouldShowRationale = false, alreadyRequestedRuntimeThisLaunch = false,
+                alreadyCheckedCompatThisLaunch = false, alreadyRequestedBatteryThisLaunch = false,
+                autoBatteryPromptedBefore = false, isOemManualFloatRom = false, oemFloatConfirmedV3 = false,
+                snoozedNotifThisLaunch = false, snoozedHeadsUpThisLaunch = false,
+            ),
+        )
+
+        // Enabling notifications in System Settings clears permanent denial state
+        OsmatNotificationHelper.onPermissionGrantedInSettings(activity)
+        assertFalse(OsmatNotificationHelper.isPermanentlyDenied(activity))
+    }
+
+    @Test
+    fun `inline approval actions require unlock for Approve but keep Deny usable on lockscreen`() {
+        val approveAction = OsmatKeepAliveService.buildInlineApproveAction("允许执行", null)
+        val denyAction = OsmatKeepAliveService.buildInlineDenyAction("拒绝", null)
+
+        assertTrue(
+            approveAction.isAuthenticationRequired,
+            "Inline Approve action must require device unlock on Android 12+.",
+        )
+        assertFalse(
+            denyAction.isAuthenticationRequired,
+            "Inline Deny action must remain directly usable from the lockscreen.",
+        )
+        assertTrue(ApprovalActionReceiver.shouldBlockApprovalWhileLocked(ApprovalActionReceiver.ACTION_APPROVE, isKeyguardLocked = true))
+        assertFalse(ApprovalActionReceiver.shouldBlockApprovalWhileLocked(ApprovalActionReceiver.ACTION_DENY, isKeyguardLocked = true))
+    }
+
+    @Test
+    fun `RemoteWorkMonitor matches runnerless ah session keys in cancelApprovalFromPush and finishFromPush without cross-runner collisions`() {
+        val workA = RemoteWork("pc-1", "hub-42", "turn-1", 1_000L, state = "waiting", start = true, approval = WorkApproval("ap-1"))
+        val workB = RemoteWork("pc-2", "hub-99", "turn-2", 1_000L, state = "waiting", start = true, approval = WorkApproval("ap-2"))
+
+        assertTrue(workA.matchesSessionKey("ah:pc-1::hub-42"))
+        assertTrue(workA.matchesSessionKey("ah::hub-42"))
+        assertFalse(workA.matchesSessionKey("ah:pc-2::hub-42"))
+        assertFalse(workA.matchesSessionKey("ah::hub-99"))
+        assertFalse(workA.matchesSessionKey("ah::"))
+        assertFalse(workA.matchesSessionKey(""))
+
+        var current: RemoteWork? = null
+        val monitor = RemoteWorkMonitor({ current = it }, {})
+        monitor.update(workA)
+        monitor.update(workB)
+
+        // Mismatched explicit runner_id must not clear pc-1's pending approval
+        monitor.cancelApprovalFromPush("ap-1", "ah:pc-2::hub-42")
+        assertEquals("ap-1", monitor.visibleWork().first { it.key == workA.key }.approval?.id)
+        assertEquals("waiting", monitor.visibleWork().first { it.key == workA.key }.state)
+
+        // Runnerless ah::<hubSessionId> clears matching waiting approval without touching other sessions
+        monitor.cancelApprovalFromPush("ap-1", "ah::hub-42")
+        val afterCancelA = monitor.visibleWork().first { it.key == workA.key }
+        assertNull(afterCancelA.approval)
+        assertEquals("running", afterCancelA.state)
+        assertEquals("ap-2", monitor.visibleWork().first { it.key == workB.key }.approval?.id)
+
+        // Mismatched explicit runner_id must not finish pc-1
+        monitor.finishFromPush("ah:pc-2::hub-42", "turn-1", 2_000L)
+        assertTrue(monitor.visibleWork().any { it.key == workA.key })
+
+        // Runnerless ah::<hubSessionId> finishes matching running session while preserving other sessions
+        monitor.finishFromPush("ah::hub-42", "turn-1", 2_000L)
+        assertFalse(monitor.visibleWork().any { it.key == workA.key })
+        assertTrue(monitor.visibleWork().any { it.key == workB.key })
+        assertEquals(workB.key, current?.key)
+    }
+
+    @Test
     fun `product invariants lock non-persistent WeChat-style alerts as default`() {
         assertFalse(
             OsmatNotificationHelper.DEFAULT_PERSISTENT_KEEPALIVE,
             "Persistent foreground keepalive notification must default to false (WeChat-style transient heads-up alerts).",
         )
         assertEquals("osmat_alerts_v3", OsmatNotificationHelper.ALERT_CHANNEL_ID)
+    }
+
+    @Test
+    fun `local alert request codes isolate sessions and foreground detection suppresses active session`() {
+        val base = OsmatNotificationHelper.LOCAL_ALERT_PI_BASE
+        assertEquals(base, OsmatNotificationHelper.localAlertRequestCode(null))
+        assertEquals(base, OsmatNotificationHelper.localAlertRequestCode("   "))
+
+        val codeLocalA = OsmatNotificationHelper.localAlertRequestCode("sess_alpha")
+        val codeLocalATrimmed = OsmatNotificationHelper.localAlertRequestCode("  sess_alpha  ")
+        val codeRemoteB = OsmatNotificationHelper.localAlertRequestCode("ah:pc-1::hub-99")
+        assertEquals(codeLocalA, codeLocalATrimmed)
+        assertTrue(codeLocalA > base)
+        assertTrue(codeRemoteB > base)
+        assertTrue(codeLocalA != codeRemoteB)
+
+        val prevVisible = OsmatNotificationHelper.isForegroundVisible
+        val prevSession = OsmatNotificationHelper.activeSessionKey
+        try {
+            OsmatNotificationHelper.isForegroundVisible = false
+            OsmatNotificationHelper.activeSessionKey = "sess_alpha"
+            assertFalse(OsmatNotificationHelper.isSessionInForeground("sess_alpha"))
+
+            OsmatNotificationHelper.isForegroundVisible = true
+            assertTrue(OsmatNotificationHelper.isSessionInForeground("sess_alpha"))
+            assertTrue(OsmatNotificationHelper.isSessionInForeground("  sess_alpha  "))
+            assertFalse(OsmatNotificationHelper.isSessionInForeground("ah:pc-1::hub-99"))
+            assertFalse(OsmatNotificationHelper.isSessionInForeground("   "))
+            assertFalse(OsmatNotificationHelper.isSessionInForeground(null))
+        } finally {
+            OsmatNotificationHelper.isForegroundVisible = prevVisible
+            OsmatNotificationHelper.activeSessionKey = prevSession
+        }
+    }
+
+    @Test
+    fun `session shade cleanup matcher cancels only matching session and spares other sessions and keepalive`() {
+        val alertId = OsmatNotificationHelper.LOCAL_ALERT_NOTIF_ID_BASE + 7
+        assertTrue(shouldCancelSessionNotification(alertId, "sess_alpha", "sess_alpha"))
+        assertTrue(shouldCancelSessionNotification(alertId, "  ah:pc-1::hub-99  ", "ah:pc-1::hub-99"))
+
+        // Other sessions, untagged notifications, and blank targets must be spared
+        assertFalse(shouldCancelSessionNotification(alertId, "sess_beta", "sess_alpha"))
+        assertFalse(shouldCancelSessionNotification(alertId, null, "sess_alpha"))
+        assertFalse(shouldCancelSessionNotification(alertId, "   ", "sess_alpha"))
+        assertFalse(shouldCancelSessionNotification(alertId, "sess_alpha", "   "))
+        assertFalse(shouldCancelSessionNotification(alertId, "sess_alpha", null))
+
+        // Keepalive foreground service notification must never be canceled
+        assertFalse(
+            shouldCancelSessionNotification(
+                OsmatKeepAliveService.NOTIFICATION_ID,
+                "sess_alpha",
+                "sess_alpha",
+            ),
+        )
+    }
+
+    private class TestPrefsActivity(
+        private val prefs: SharedPreferences,
+    ) : Activity() {
+        override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = prefs
+    }
+
+    private class InMemorySharedPreferences : SharedPreferences {
+        private val data = LinkedHashMap<String, Any?>()
+
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
+        override fun getString(key: String?, defValue: String?): String? = data[key] as? String ?: defValue
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            (data[key] as? Set<String>)?.toMutableSet() ?: defValues
+        override fun getInt(key: String?, defValue: Int): Int = data[key] as? Int ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = data[key] as? Long ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = data[key] as? Float ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = data[key] as? Boolean ?: defValue
+        override fun contains(key: String?): Boolean = data.containsKey(key)
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val pending = LinkedHashMap<String, Any?>()
+            private var clearAll = false
+
+            override fun putString(key: String?, value: String?) = apply { if (key != null) pending[key] = value }
+            override fun putStringSet(key: String?, values: MutableSet<String>?) = apply {
+                if (key != null) pending[key] = values?.toSet()
+            }
+            override fun putInt(key: String?, value: Int) = apply { if (key != null) pending[key] = value }
+            override fun putLong(key: String?, value: Long) = apply { if (key != null) pending[key] = value }
+            override fun putFloat(key: String?, value: Float) = apply { if (key != null) pending[key] = value }
+            override fun putBoolean(key: String?, value: Boolean) = apply { if (key != null) pending[key] = value }
+            override fun remove(key: String?) = apply { if (key != null) pending[key] = null }
+            override fun clear() = apply { clearAll = true }
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+            override fun apply() {
+                if (clearAll) data.clear()
+                pending.forEach { (k, v) -> if (v == null) data.remove(k) else data[k] = v }
+            }
+        }
     }
 }
