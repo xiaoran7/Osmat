@@ -123,9 +123,11 @@
 
 .osmat-auth-sub {
   margin: -4px 0 0;
+  max-width: 100%;
   font-size: 0.875rem;
   line-height: 1.55;
   color: var(--remote-muted);
+  overflow-wrap: anywhere;
 }
 
 .osmat-auth-form {
@@ -529,7 +531,13 @@
   font-size: 0.84375rem;
 }
 
+.platform-audit-row .mono {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .platform-audit-time {
+  flex-shrink: 0;
   font-size: 0.75rem;
   color: var(--remote-muted);
   white-space: nowrap;

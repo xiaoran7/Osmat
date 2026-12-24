@@ -648,6 +648,21 @@ class OsmatNotificationAndPushTest {
     }
 
     @Test
+    fun `RemoteWorkMonitor cancelQuestionFromPush transitions waiting_input to running without clearing active approvals`() {
+        val monitor = RemoteWorkMonitor({}, {})
+        val waitingQuestion = RemoteWork("pc-1", "hub-q1", "turn-1", 1_000L, state = "waiting_input", start = true, questionId = "q-1")
+        val waitingApproval = RemoteWork("pc-1", "hub-a1", "turn-2", 1_000L, state = "waiting", start = true, approval = WorkApproval("ap-1"))
+        monitor.update(waitingQuestion)
+        monitor.update(waitingApproval)
+
+        monitor.cancelQuestionFromPush("q-1", "ah::hub-q1", "turn-1")
+        monitor.cancelQuestionFromPush("ap-1", "ah::hub-a1", "turn-2")
+        assertEquals("running", monitor.visibleWork().first { it.key == waitingQuestion.key }.state)
+        assertEquals("waiting", monitor.visibleWork().first { it.key == waitingApproval.key }.state)
+        assertEquals("ap-1", monitor.visibleWork().first { it.key == waitingApproval.key }.approval?.id)
+    }
+
+    @Test
     fun `product invariants lock non-persistent WeChat-style alerts as default`() {
         assertFalse(
             OsmatNotificationHelper.DEFAULT_PERSISTENT_KEEPALIVE,

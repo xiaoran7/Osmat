@@ -480,7 +480,7 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
           if (streamCount === 1) {
             // EOF trailing SSE line without trailing newline + unprefixed wire echo
             res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Osmat-Run-Id': parsedBody.runId || 'run_eof_1' });
-            res.end('event: text_delta\ndata: {"delta":"eof-tail-ok"}');
+            res.end('event: text_delta\ndata: {"delta":"eof-tail-ok"}\n\nevent: run_done\ndata: {"ok":true}');
             return;
           }
           if (streamCount === 2) {
