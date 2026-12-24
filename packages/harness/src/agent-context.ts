@@ -19,6 +19,7 @@ import {
   selectBoundedDoneItems,
   selectBoundedKeyDecisions,
 } from './checkpoint-extractor.js';
+import { collectCompactionCarryover } from './compaction-carryover.js';
 
 export interface CheckpointRequest {
   trigger: CompactionPayload['trigger'];
@@ -263,6 +264,11 @@ export function prepareCheckpoint(params: {
     const mergedModifiedFiles = [
       ...new Set([...(previous?.compaction?.modifiedFiles ?? []), ...params.modifiedFiles, ...aged.modifiedFiles]),
     ];
+    const { userRules, identifiers } = collectCompactionCarryover({
+      oldEntries: old,
+      prior: previous?.compaction,
+      knownFiles: [...params.readFiles, ...mergedModifiedFiles],
+    });
     const resume = baseResume.slice();
     if (first?.content && first.id !== cutEntryId) resume.unshift(`Initial request: ${compactSingleLine(first.content, 220)}`);
     const summary = buildStructuredCompactionSummary({
@@ -275,6 +281,8 @@ export function prepareCheckpoint(params: {
       readFiles: params.readFiles,
       modifiedFiles: mergedModifiedFiles,
       todos: params.todos,
+      userRules,
+      identifiers,
     });
 
     // Never split an assistant batch, including Gemini thought signatures and Anthropic signed blocks.
@@ -304,6 +312,8 @@ export function prepareCheckpoint(params: {
     const tokensAfter = estimateTranscriptTokens(system, projected, protocol);
     const compaction: CompactionPayload = {
       trigger: request.trigger, goal: effectiveGoal, constraints: params.constraints,
+      ...(userRules.length > 0 ? { userRules } : {}),
+      ...(identifiers.length > 0 ? { identifiers } : {}),
       done, inProgress, keyDecisions, nextSteps,
       readFiles: [...params.readFiles], modifiedFiles: mergedModifiedFiles,
       tokensBefore, tokensAfter, firstKeptEntryId: cutEntryId,

@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+### 2026-12-25 · 借鉴 Alma 的长任务连续性改造
+
+- 桌面检查点新增 `userRules` 与 `identifiers`：由代码从被压缩的对话中提取用户规则原句，以及路径、分支、版本和网址，多次压缩与重新打开会话后仍保留，不增加模型调用。
+- 模型输出途中断流不再让整个任务直接失败：保留已收到的正文并续跑，不执行中断回复中的工具调用，连续中断第 3 次时报错结束。
+- 委派的子任务在最后一轮收到写报告的提醒；没有报告时回执标明 `INCOMPLETE` 并列出已执行的工具。
+- 新增 `announced-step-continuation` 守卫：`omo-guarded` 与 `omo-dag` 模式下，模型宣布下一步却没有调用工具时提醒继续，每次运行最多 2 次。
+- 守卫提醒不再计入"保留最近轮数"的用户轮次，也不再写入检查点的对话摘要。
+- 机制参考 `yetone/alma`（MIT），代码按 Osmat 结构独立实现，来源登记在 `docs/01-BENCHMARK-SYNTHESIS.md`。
+
 ### 2026-12-24 · Stitch Batch 6 审查整合
 
 - 修复 `POST /v1/checkpoints/:id/rollback` 在异常捕获外调用 `getCheckpoint` 导致损坏压缩快照返回 HTTP 500 及缺失 SQLite `checkpoint_blobs` 行或外置 JSON 快照文件时静默回退空串覆盖工作区文件的问题：新增仅读元数据的 `ProductStore.getCheckpointMeta` 供路由做存在性与工作区鉴权，在 `ProductSqliteEngine.getCheckpointWithBlobs` 对非截断（`truncated !== 1`）缺失 blob 行快速抛错，在 `loadPersistedCheckpoints` 中对缺失/损坏外置 JSON 快照标记 `blobCorrupt` 并阻止 SQLite 迁移或异步落盘伪造空快照，统一返回 HTTP 409 `rollback_failed` 且不改写工作区文件。

@@ -1,0 +1,62 @@
+import type { SessionTreeEntry, WireTurnResult } from '@osmat/protocol';
+
+/**
+ * Bounded continuation for turns that stop before their work is done: interrupted streams,
+ * announced-but-unexecuted next steps, and delegated runs that end without a report.
+ * The failure shapes follow Alma (MIT); this is an independent implementation.
+ * Browser & Node isomorphic TypeScript ESM (zero `node:*` or DOM imports).
+ * Author: Tanner
+ */
+
+export const MAX_STREAM_RESUMES = 2;
+export const MAX_ANNOUNCED_STEP_NUDGES = 2;
+
+export const STREAM_RESUME_NUDGE =
+  '[GUARD:stream-interruption-resume] The connection dropped while you were replying. No tool call from that reply was executed. Continue from where the text stopped without repeating it. If you were writing a long tool argument, split it into smaller calls.';
+
+export const ANNOUNCED_STEP_NUDGE =
+  '[GUARD:announced-step-continuation] Your message announced a next step but made no tool call, so that step did not run. Carry it out now, or state plainly that nothing is left to do.';
+
+export const FINAL_REPORT_NUDGE =
+  '[GUARD:final-report-turn] This is your last turn. Do not call any more tools. Write the final report now: what you did, what you found with concrete file paths, and what remains unfinished.';
+
+export function canResumeInterruptedTurn(result: WireTurnResult, resumesUsed: number, turn: number, maxTurns: number): boolean {
+  return result.streamInterrupted === true && resumesUsed < MAX_STREAM_RESUMES && turn < maxTurns;
+}
+
+export function describeTurnFailure(result: WireTurnResult, resumesUsed: number): string {
+  const message = result.errorMessage ?? 'Wire stream turn failed.';
+  if (!result.streamInterrupted || resumesUsed === 0) return message;
+  return `${message} (stream interrupted ${resumesUsed + 1} times in a row; stopped resuming. Try smaller steps or another model.)`;
+}
+
+const ANNOUNCE_ZH = /^(?:好的?|嗯|行|那么?|接下来|然后)?(?:我|让我)(?:这就|马上|立刻|立即|现在|先|来|去|开始|接着|继续)|^(?:这就|马上|立刻|立即|接下来)(?:去|来|开始|处理)|^正在/;
+const ANNOUNCE_EN = /^(?:(?:ok|okay|now|next|then|first)\s+)?(?:let me|i'll|i will|i'm going to|i am going to)\s+(?:(?:now|first|quickly|also|then)\s+)?(?:check|look|run|start|begin|investigate|fix|update|read|search|open|inspect|review|test|write|create|add|implement|find|explore|examine|debug|verify|edit|modify|install|build|fetch|analy[sz]e)\b/;
+const NOT_ANNOUNCEMENT = /如果|要是|的话|是否|要不要|需要我|等你|等您|先到这|先这样|关注|留意|\bif\b|\bwhether\b|\bonce you\b|\bwhen you\b|\bwould you\b|\blet me know\b/;
+
+export function announcesNextStep(text: string): boolean {
+  const body = text.replace(/[\s*_`]+$/, '');
+  if (/[:：]$/.test(body)) return true;
+  if (!body || /[?？]$/.test(body)) return false;
+  const lastSentence = body
+    .replace(/[。．.!！…~～]+$/, '')
+    .split(/[\n。！!？?]|\.\s+/)
+    .at(-1)!
+    .trim()
+    .toLowerCase()
+    .replace(/’/g, "'");
+  if (NOT_ANNOUNCEMENT.test(lastSentence)) return false;
+  return lastSentence
+    .split(/[，,；;]/)
+    .map((clause) => clause.replace(/^[\s*_`>#-]+/, ''))
+    .some((clause) => ANNOUNCE_ZH.test(clause) || ANNOUNCE_EN.test(clause));
+}
+
+export function describeMissingReport(entries: SessionTreeEntry[], turnsExecuted: number): string {
+  const counts = new Map<string, number>();
+  for (const entry of entries) {
+    if (entry.kind === 'tool_call' && entry.toolName) counts.set(entry.toolName, (counts.get(entry.toolName) ?? 0) + 1);
+  }
+  const tools = [...counts].map(([name, count]) => (count > 1 ? `${name} x${count}` : name)).join(', ');
+  return `INCOMPLETE: the subagent ended without a report after ${turnsExecuted} turn(s). Tool calls: ${tools || 'none'}. Inspect the affected files or delegate a narrower task.`;
+}
