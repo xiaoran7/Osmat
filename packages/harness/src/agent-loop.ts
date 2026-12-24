@@ -147,7 +147,6 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   hostHandlers.onSkillMutated = (nextSkills) => {
     frozenSkills = nextSkills.map((s) => ({ ...s, requiresTools: [...s.requiresTools], scanFindings: [...s.scanFindings] }));
     skillsDirty = true;
-    promptCache.invalidate(sessionId);
     baseOnSkillMutated?.(nextSkills);
   };
   const branchSlot = createBranchPromptSlotTracker({ promptCache, sessionId, entries, startLeafId: lastEntryId });
@@ -414,7 +413,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         resolvedModel = activeModel.id;
         resolvedProvider = activeModel.provider;
         protocolUsed = activeModel.preferredWireApi;
-        promptCache.invalidate(sessionId);
+        branchSlot.detachForPromptChange(entries, lastEntryId);
         activePrompt = resolveSystemPrompt().prompt;
       }
     }
@@ -428,7 +427,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     const toolsChanged = wireTools.length !== activeTools.length;
     const cacheInvalidated = !branchSlot.hasCurrent();
     if (toolsChanged || skillsDirty || cacheInvalidated) {
-      if (toolsChanged) { wireTools = activeTools.slice(); branchSlot.detachForToolChange(entries, lastEntryId); }
+      if (toolsChanged) wireTools = activeTools.slice();
+      if (toolsChanged || skillsDirty) branchSlot.detachForPromptChange(entries, lastEntryId);
       frozenSkills = skillsRegistry.list();
       skillsDirty = false;
       const refreshed = resolveSystemPrompt();
