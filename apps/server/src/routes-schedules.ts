@@ -52,7 +52,7 @@ export async function handleScheduleRoute(
   return true;
 }
 
-export function buildScheduleToolsRuntime(service: ScheduleService | undefined, sessionId: string, defaults: { workspacePath?: string; modelId?: string } = {}): ExtraToolRuntime | null {
+export function buildScheduleToolsRuntime(service: ScheduleService | undefined, sessionId: string, defaults: { workspacePath?: string; modelId?: string; target?: 'session' } = {}): ExtraToolRuntime | null {
   if (!service) return null;
   return {
     runtimeId: 'schedule',
@@ -69,7 +69,7 @@ export function buildScheduleToolsRuntime(service: ScheduleService | undefined, 
           kind: { type: 'string', enum: ['at', 'every', 'cron'] },
           schedule: { type: 'string', description: 'at: ISO time with offset, or a delay such as 20m. every: 30m, 2h, 1d. cron: "minute hour day month weekday".' },
           timezone: { type: 'string', description: 'IANA zone for cron. Defaults to the hub zone.' },
-          target: { type: 'string', enum: ['isolated', 'session'], description: 'isolated opens a new conversation per run (default). session continues this conversation.' },
+          target: { type: 'string', enum: ['isolated', 'session'], description: 'isolated opens a new conversation per run. session continues this conversation. Default ' + (defaults.target ?? 'isolated') + '.' },
           timeoutMinutes: { type: 'integer', minimum: 1, maximum: 1440 },
           enabled: { type: 'boolean' },
         },
@@ -84,6 +84,7 @@ export function buildScheduleToolsRuntime(service: ScheduleService | undefined, 
         if (action !== 'list' && action !== 'history' && service.isScheduledSession(sessionId)) {
           throw new ScheduleError('定时任务运行期间不能新建或修改定时任务。');
         }
+        if (action === 'create') fields.target ??= defaults.target;
         const scoped = fields.target === 'session' ? { ...fields, sessionId } : fields;
         const result = action === 'list' ? { tasks: service.list() }
           : action === 'create' ? { task: service.create({ workspacePath: defaults.workspacePath, ...(fields.target === 'session' ? {} : { modelId: defaults.modelId }), ...scoped }) }

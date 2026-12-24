@@ -17,3 +17,4 @@ export * from './session-tree.js';
 export * from './schedule.js';
 export * from './team.js';
 export * from './board.js';
+export * from './bot.js';
