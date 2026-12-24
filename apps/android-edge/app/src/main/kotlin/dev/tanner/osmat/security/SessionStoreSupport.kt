@@ -168,7 +168,7 @@ internal object SessionStoreSupport {
         } else {
             currentTitle.ifEmpty { "Mobile Session" }
         }
-        val latestTs = maxOf(now, normalizedIncoming.lastOrNull()?.timestampMs ?: now)
+        val latestTs = maxOf(now, current?.updatedAt ?: 0L, normalizedIncoming.lastOrNull()?.timestampMs ?: now)
         val resolvedModel = modelId.trim().ifEmpty { current?.modelId.orEmpty() }
         val updated = SecureConfigStore.StoredSessionRecord(
             id = sessionId,
@@ -214,7 +214,7 @@ internal object SessionStoreSupport {
             modelId = modelId?.trim()?.ifEmpty { defaultModelId } ?: defaultModelId,
             createdAt = now, updatedAt = now,
         )
-        val nextUpdatedAt = if (archived == true) base.updatedAt else now
+        val nextUpdatedAt = if (archived == true) base.updatedAt else maxOf(now, base.updatedAt)
         val updated = base.copy(
             title = cleanTitle ?: base.title,
             modelId = modelId?.trim()?.takeIf { current != null || it.isNotEmpty() } ?: base.modelId,

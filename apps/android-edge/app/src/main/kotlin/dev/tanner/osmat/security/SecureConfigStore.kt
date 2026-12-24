@@ -7,7 +7,6 @@ import android.security.keystore.KeyProperties
 import dev.tanner.osmat.keepalive.HttpOriginGuard
 import dev.tanner.osmat.keepalive.LoopbackHttpSupport
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -29,7 +28,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * AES-256-GCM authenticated configuration store + bounded structured local file store (`sessions.json`,
+ * AES-256-GCM authenticated configuration store + bounded structured local file store (`sessions/`,
  * `MEMORY.md <= 2200 chars`, `USER.md <= 1375 chars`) for Osmat Android Edge.
  *
  * Author: Tanner
@@ -39,6 +38,7 @@ class SecureConfigStore private constructor(
     private val reader: (String) -> String?,
     private val writer: (String, String?) -> Unit,
     val storageDir: File,
+    sessionDiskStoreFactory: (File, Json) -> SessionDiskStore = { dir, j -> SessionDiskStore(dir, j) },
 ) {
     private constructor(appContext: Context, prefs: SharedPreferences) : this(
         keyProvider = { getOrCreateAndroidMasterKey() },
@@ -61,6 +61,19 @@ class SecureConfigStore private constructor(
         reader = { k -> backingMap[k] },
         writer = { k, v -> if (v == null) backingMap.remove(k) else backingMap[k] = v },
         storageDir = storageDir,
+    )
+
+    internal constructor(
+        secretKey: SecretKey,
+        backingMap: MutableMap<String, String>,
+        storageDir: File,
+        sessionDiskStoreFactory: (File, Json) -> SessionDiskStore,
+    ) : this(
+        keyProvider = { secretKey },
+        reader = { k -> backingMap[k] },
+        writer = { k, v -> if (v == null) backingMap.remove(k) else backingMap[k] = v },
+        storageDir = storageDir,
+        sessionDiskStoreFactory = sessionDiskStoreFactory,
     )
 
     data class StandaloneGatewayConfig(
@@ -178,17 +191,19 @@ class SecureConfigStore private constructor(
         fun toJson(includeEntries: Boolean = true): JsonObject = SessionStoreSupport.sessionRecordToJson(this, includeEntries)
     }
 
-    private val fileLock = Any()
+    private val memoryFileLock = Any()
+    private val sessionStateLock = Any()
+    private val sessionIoLock = Any()
     private val configLock = Any()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val sessionDiskStore = sessionDiskStoreFactory(storageDir, json)
     // Maps secret key -> (raw AES-GCM ciphertext envelope, decrypted plaintext) for zero-IPC cache hits.
     private val secretCache = ConcurrentHashMap<String, Pair<String, String>>(16)
     private var cachedMemoryMd: String? = null
     private var cachedMemoryStamp: Long = Long.MIN_VALUE
     private var cachedUserMd: String? = null
     private var cachedUserStamp: Long = Long.MIN_VALUE
-    private var cachedSessions: List<StoredSessionRecord>? = null
-    private var cachedSessionsStamp: Long = Long.MIN_VALUE
+    @Volatile private var sessionsSnapshot: List<StoredSessionRecord>? = null
 
     init {
         runCatching { storageDir.mkdirs() }
@@ -386,35 +401,35 @@ class SecureConfigStore private constructor(
 
     private fun fileStamp(f: File): Long = if (f.isFile) (f.lastModified() shl 20) xor f.length() else -1L
 
-    fun readMemoryMd(): String = synchronized(fileLock) {
+    fun readMemoryMd(): String = synchronized(memoryFileLock) {
         val f = File(storageDir, FILE_MEMORY_MD); val stamp = fileStamp(f)
         cachedMemoryMd?.takeIf { stamp == cachedMemoryStamp }?.let { return@synchronized it }
         val loaded = if (f.isFile) f.readText(StandardCharsets.UTF_8).take(MAX_MEMORY_CHARS) else ""
         cachedMemoryMd = loaded; cachedMemoryStamp = stamp; loaded
     }
 
-    fun writeMemoryMd(content: String): Result<String> = synchronized(fileLock) {
+    fun writeMemoryMd(content: String): Result<String> = synchronized(memoryFileLock) {
         if (content.length > MAX_MEMORY_CHARS) return@synchronized Result.failure(IllegalArgumentException("MEMORY.md length (${content.length}) exceeds cap ($MAX_MEMORY_CHARS chars)."))
         storageDir.mkdirs(); val f = File(storageDir, FILE_MEMORY_MD)
         f.writeText(content, StandardCharsets.UTF_8)
         cachedMemoryMd = content; cachedMemoryStamp = fileStamp(f); Result.success(content)
     }
 
-    fun readUserMd(): String = synchronized(fileLock) {
+    fun readUserMd(): String = synchronized(memoryFileLock) {
         val f = File(storageDir, FILE_USER_MD); val stamp = fileStamp(f)
         cachedUserMd?.takeIf { stamp == cachedUserStamp }?.let { return@synchronized it }
         val loaded = if (f.isFile) f.readText(StandardCharsets.UTF_8).take(MAX_USER_CHARS) else ""
         cachedUserMd = loaded; cachedUserStamp = stamp; loaded
     }
 
-    fun writeUserMd(content: String): Result<String> = synchronized(fileLock) {
+    fun writeUserMd(content: String): Result<String> = synchronized(memoryFileLock) {
         if (content.length > MAX_USER_CHARS) return@synchronized Result.failure(IllegalArgumentException("USER.md length (${content.length}) exceeds cap ($MAX_USER_CHARS chars)."))
         storageDir.mkdirs(); val f = File(storageDir, FILE_USER_MD)
         f.writeText(content, StandardCharsets.UTF_8)
         cachedUserMd = content; cachedUserStamp = fileStamp(f); Result.success(content)
     }
 
-    fun manageMemory(target: String, operation: String, content: String = "", oldText: String = ""): JsonObject = synchronized(fileLock) {
+    fun manageMemory(target: String, operation: String, content: String = "", oldText: String = ""): JsonObject = synchronized(memoryFileLock) {
         val isUser = target.trim().equals("user", ignoreCase = true)
         SessionStoreSupport.applyMemoryOperation(
             targetLabel = if (isUser) "user" else "memory", operation = operation,
@@ -423,30 +438,35 @@ class SecureConfigStore private constructor(
         )
     }
 
-    fun listSessions(): List<StoredSessionRecord> = synchronized(fileLock) {
-        val f = File(storageDir, FILE_SESSIONS_JSON); val stamp = fileStamp(f)
-        cachedSessions?.takeIf { stamp == cachedSessionsStamp }?.let { return@synchronized it }
-        val loaded = if (!f.isFile) emptyList() else runCatching {
-            json.decodeFromString<List<StoredSessionRecord>>(f.readText(StandardCharsets.UTF_8))
-        }.getOrDefault(emptyList())
-        cachedSessions = loaded; cachedSessionsStamp = stamp; loaded
-    }
+    fun listSessions(): List<StoredSessionRecord> = sessionsSnapshot ?: ensureSessionsLoaded()
 
     fun getSession(sessionId: String): StoredSessionRecord? = listSessions().firstOrNull { it.id == sessionId }
 
-    fun upsertSession(session: StoredSessionRecord): StoredSessionRecord = synchronized(fileLock) {
-        val existing = listSessions().toMutableList()
+    fun upsertSession(session: StoredSessionRecord): StoredSessionRecord = synchronized(sessionIoLock) {
+        val previous = ensureSessionsLoaded()
+        val existing = previous.toMutableList()
         val idx = existing.indexOfFirst { it.id == session.id }
-        if (idx >= 0) existing[idx] = session else existing.add(0, session)
-        persistSessions(SessionStoreSupport.retainSessions(existing))
+        if (idx >= 0) {
+            val current = existing[idx]
+            if (session.updatedAt < current.updatedAt) {
+                return@synchronized current
+            }
+            existing[idx] = session
+        } else {
+            existing.add(0, session)
+        }
+        val next = SessionStoreSupport.retainSessions(existing)
+        commitSessionUpdate(session, previous, next)
         session
     }
 
-    fun createSessionIfAbsent(session: StoredSessionRecord): StoredSessionRecord? = synchronized(fileLock) {
-        val existing = listSessions().toMutableList()
-        if (existing.any { it.id == session.id }) return@synchronized null
+    fun createSessionIfAbsent(session: StoredSessionRecord): StoredSessionRecord? = synchronized(sessionIoLock) {
+        val previous = ensureSessionsLoaded()
+        if (previous.any { it.id == session.id }) return@synchronized null
+        val existing = previous.toMutableList()
         existing.add(0, session)
-        persistSessions(existing.sortedByDescending { it.updatedAt }.take(SessionStoreSupport.MAX_SESSIONS))
+        val next = SessionStoreSupport.retainSessions(existing)
+        commitSessionUpdate(session, previous, next)
         session
     }
 
@@ -468,9 +488,10 @@ class SecureConfigStore private constructor(
         newMessages: List<StoredSessionMessage>,
         todos: List<StoredTodoItem>? = null,
         titleHint: String? = null,
-    ): StoredSessionRecord = synchronized(fileLock) {
-        val (updated, all) = SessionStoreSupport.appendStructuredMessagesToList(listSessions(), sessionId, modelId, newMessages, todos, titleHint)
-        persistSessions(all)
+    ): StoredSessionRecord = synchronized(sessionIoLock) {
+        val previous = ensureSessionsLoaded()
+        val (updated, all) = SessionStoreSupport.appendStructuredMessagesToList(previous, sessionId, modelId, newMessages, todos, titleHint)
+        commitSessionUpdate(updated, previous, all)
         updated
     }
 
@@ -485,13 +506,17 @@ class SecureConfigStore private constructor(
         strengthProfile: String? = null,
         todos: List<StoredTodoItem>? = null,
         effort: String? = null,
-    ): StoredSessionRecord = synchronized(fileLock) {
-        val (updated, all) = SessionStoreSupport.patchMetadataInList(
-            listSessions(), sessionId, getGatewayConfig().defaultModel,
-            title, pinned, archived, modelId, harnessMode, executionPlane, strengthProfile, todos, effort,
-        )
-        persistSessions(all)
-        updated
+    ): StoredSessionRecord {
+        val defaultModel = getGatewayConfig().defaultModel
+        return synchronized(sessionIoLock) {
+            val previous = ensureSessionsLoaded()
+            val (updated, all) = SessionStoreSupport.patchMetadataInList(
+                previous, sessionId, defaultModel,
+                title, pinned, archived, modelId, harnessMode, executionPlane, strengthProfile, todos, effort,
+            )
+            commitSessionUpdate(updated, previous, all)
+            updated
+        }
     }
 
     fun truncateSession(
@@ -499,15 +524,17 @@ class SecureConfigStore private constructor(
         keepCount: Int? = null,
         beforeEntryId: String? = null,
         afterEntryId: String? = null,
-    ): StoredSessionRecord? = synchronized(fileLock) {
-        val existing = listSessions().toMutableList()
+    ): StoredSessionRecord? = synchronized(sessionIoLock) {
+        val previous = ensureSessionsLoaded()
+        val existing = previous.toMutableList()
         val idx = existing.indexOfFirst { it.id == sessionId }
         if (idx < 0) return@synchronized null
         val current = existing[idx]
         val sliced = SessionStoreSupport.resolveTruncatedMessages(current, keepCount, beforeEntryId, afterEntryId) ?: return@synchronized null
-        val updated = current.copy(messages = sliced, updatedAt = System.currentTimeMillis())
+        val updated = current.copy(messages = sliced, updatedAt = maxOf(System.currentTimeMillis(), current.updatedAt))
         existing[idx] = updated
-        persistSessions(SessionStoreSupport.retainSessions(existing))
+        val next = SessionStoreSupport.retainSessions(existing)
+        commitSessionUpdate(updated, previous, next)
         updated
     }
 
@@ -516,40 +543,54 @@ class SecureConfigStore private constructor(
         entryId: String,
         newSessionId: String? = null,
         newTitle: String? = null,
-    ): StoredSessionRecord? = synchronized(fileLock) {
-        val (branched, all) = SessionStoreSupport.branchSessionInList(listSessions(), sourceSessionId, entryId, newSessionId, newTitle)
+    ): StoredSessionRecord? = synchronized(sessionIoLock) {
+        val previous = ensureSessionsLoaded()
+        val (branched, all) = SessionStoreSupport.branchSessionInList(previous, sourceSessionId, entryId, newSessionId, newTitle)
             ?: return@synchronized null
-        persistSessions(all)
+        commitSessionUpdate(branched, previous, all)
         branched
     }
 
     fun exportSessionMarkdown(sessionId: String): Pair<String, String>? =
         getSession(sessionId)?.let(SessionStoreSupport::exportSessionMarkdown)
 
-    fun deleteSession(sessionId: String): Boolean = synchronized(fileLock) {
-        val existing = listSessions()
-        val filtered = existing.filterNot { it.id == sessionId }
-        if (filtered.size == existing.size) return@synchronized false
-        persistSessions(filtered)
+    fun deleteSession(sessionId: String): Boolean = synchronized(sessionIoLock) {
+        val previous = ensureSessionsLoaded()
+        val filtered = previous.filterNot { it.id == sessionId }
+        if (filtered.size == previous.size) return@synchronized false
+        sessionDiskStore.deleteSession(sessionId)
+        synchronized(sessionStateLock) {
+            sessionsSnapshot = filtered
+        }
         true
     }
 
-    private fun persistSessions(records: List<StoredSessionRecord>) {
-        storageDir.mkdirs()
-        val f = File(storageDir, FILE_SESSIONS_JSON)
-        val tmp = File(storageDir, "$FILE_SESSIONS_JSON.tmp")
-        val bytes = json.encodeToString(records).toByteArray(StandardCharsets.UTF_8)
-        java.io.FileOutputStream(tmp).use { fos ->
-            fos.write(bytes)
-            fos.flush()
-            runCatching { fos.fd.sync() }
+    private fun ensureSessionsLoaded(): List<StoredSessionRecord> {
+        sessionsSnapshot?.let { return it }
+        return synchronized(sessionIoLock) {
+            sessionsSnapshot ?: synchronized(sessionStateLock) {
+                sessionsSnapshot ?: sessionDiskStore.loadAll().also { sessionsSnapshot = it }
+            }
         }
-        if (!tmp.renameTo(f)) {
-            f.writeBytes(bytes)
-            runCatching { tmp.delete() }
+    }
+
+    private fun commitSessionUpdate(
+        updated: StoredSessionRecord,
+        previous: List<StoredSessionRecord>,
+        next: List<StoredSessionRecord>,
+    ) {
+        val nextIds = next.mapTo(HashSet(next.size * 2)) { it.id }
+        if (updated.id in nextIds) {
+            sessionDiskStore.writeSession(updated)
         }
-        cachedSessions = records
-        cachedSessionsStamp = fileStamp(f)
+        for (old in previous) {
+            if (old.id !in nextIds) {
+                sessionDiskStore.deleteSession(old.id)
+            }
+        }
+        synchronized(sessionStateLock) {
+            sessionsSnapshot = next
+        }
     }
 
     companion object {
@@ -563,7 +604,6 @@ class SecureConfigStore private constructor(
         const val DEFAULT_WIRE_PROTOCOL = "chat_completions"
         const val DEFAULT_MODEL_ID = ""
 
-        private const val FILE_SESSIONS_JSON = "sessions.json"
         private const val FILE_MEMORY_MD = "MEMORY.md"
         private const val FILE_USER_MD = "USER.md"
         private const val KEY_HANDOFF_COMPLETED = "notification_handoff_completed"
