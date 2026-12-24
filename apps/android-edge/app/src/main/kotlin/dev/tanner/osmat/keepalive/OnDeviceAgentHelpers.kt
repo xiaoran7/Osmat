@@ -6,6 +6,8 @@ import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.privilege.NowPlayingController
 import dev.tanner.osmat.privilege.ShizukuStepExecutor
+import dev.tanner.osmat.security.PcSessionContextSupport
+import dev.tanner.osmat.security.PcSessionContextSupport.AgentHubAccountScope
 import dev.tanner.osmat.security.SecureConfigStore
 import dev.tanner.osmat.security.SessionStoreSupport
 import kotlinx.serialization.json.Json
@@ -149,12 +151,17 @@ internal object OnDeviceAgentHelpers {
     fun rehydrateConversation(
         storedMessages: List<SecureConfigStore.StoredSessionMessage>,
         maxSeedMessages: Int = SessionStoreSupport.MAX_STRUCTURED_MESSAGES_PER_SESSION,
+        activeAgentHubAccount: AgentHubAccountScope? = null,
     ): RehydratedHistory {
         val out = ArrayList<PhoneDirectWireClient.AgentMessage>(minOf(storedMessages.size, maxSeedMessages) + 8)
         val usedIds = HashSet<String>()
         if (storedMessages.isEmpty()) return RehydratedHistory(out, usedIds)
 
-        val history = SessionStoreSupport.trimMessagesAtTurnBoundary(storedMessages, maxSeedMessages)
+        val history = SessionStoreSupport.trimMessagesAtTurnBoundary(
+            storedMessages,
+            maxSeedMessages,
+            activeAccount = activeAgentHubAccount,
+        )
         val pendingCalls = LinkedHashMap<String, String>()
 
         fun flushDanglingCalls() {
@@ -176,7 +183,16 @@ internal object OnDeviceAgentHelpers {
                 }
                 role == "compaction" -> {
                     flushDanglingCalls()
-                    compactConversation("", out, m.keepRecentTurns, !m.foldOnly, m.content, replay = true, context = m.checkpointContext)
+                    compactConversation(
+                        "",
+                        out,
+                        m.keepRecentTurns,
+                        !m.foldOnly,
+                        m.content,
+                        replay = true,
+                        context = m.checkpointContext,
+                        activeAgentHubAccount = activeAgentHubAccount,
+                    )
                 }
                 role == "user" -> {
                     flushDanglingCalls()
@@ -276,6 +292,7 @@ internal object OnDeviceAgentHelpers {
         onlyIfSmaller: Boolean = false,
         protocol: PhoneDirectWireClient.WireProtocol? = null,
         context: SecureConfigStore.StoredContext? = null,
+        activeAgentHubAccount: AgentHubAccountScope? = null,
     ): CompactionOutcome {
         val tokensBefore = estimateConversationTokens(systemPrompt, messages, protocol)
         val previous = (messages.firstOrNull() as? PhoneDirectWireClient.AgentMessage.User)?.checkpointSummary
@@ -312,7 +329,8 @@ internal object OnDeviceAgentHelpers {
             val content = buildString {
                 append(CHECKPOINT_HEADER)
                 context?.initialRequest?.takeIf { it.isNotBlank() }?.let { appendLine("Initial request: $it") }
-                context?.pcSessions?.forEach { appendLine("pc_control read_session: $it") }
+                PcSessionContextSupport.filterPcSessionsForAccount(context?.pcSessions.orEmpty(), activeAgentHubAccount)
+                    .forEach { appendLine("pc_control read_session: $it") }
                 append(summary)
             }
             projected.add(PhoneDirectWireClient.AgentMessage.User(content, checkpointSummary = summary))

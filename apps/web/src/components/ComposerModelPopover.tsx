@@ -11,6 +11,7 @@ import { useI18n } from '../i18n/messages';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { getActiveCssZoom } from '../utils/tauriHostBridge';
+import { isImeComposingEvent } from '../utils/useAccessibleOverlay';
 import { intentPreloadHandlers, preloadSettingsPage } from '../utils/viewPreloader';
 import { IconCheck, IconChevronRight, IconSliders } from './Icons';
 import { ModelVendorIcon } from './ModelVendorIcon';
@@ -342,8 +343,9 @@ export function useComposerPopoverFocus({
     if (!open) return;
     keyboardDismissRef.current = false;
     pointerOutsideRef.current = false;
-    fallbackTriggerRef.current = typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
-      ? document.activeElement
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    fallbackTriggerRef.current = active && typeof (active as HTMLElement).focus === 'function'
+      ? (active as HTMLElement)
       : null;
 
     const onPointerDown = (event: PointerEvent) => {
@@ -379,7 +381,8 @@ export function useComposerPopoverFocus({
     const container = containerRef.current;
     if (!container) return;
     keyboardDismissRef.current = false;
-    findInitialPopoverFocusTarget(container)?.focus();
+    const initialTarget = findInitialPopoverFocusTarget(container) ?? (container.hasAttribute?.('tabindex') ? container : null);
+    initialTarget?.focus();
   }, [open, ready, focusKey, containerRef]);
 
   useEffect(() => {
@@ -388,7 +391,7 @@ export function useComposerPopoverFocus({
     if (!container) return;
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (event.defaultPrevented || isImeComposingEvent(event)) return;
       if (event.key === 'Escape') {
         keyboardDismissRef.current = true;
         pointerOutsideRef.current = false;
