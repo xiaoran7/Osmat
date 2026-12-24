@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固 Shizuku 控屏武装就绪门控与剪贴板 IPC 故障熔断：`ShizukuBinderManager.setClipboardText` 遇 `DeadObjectException`/`RemoteException` 立即触发 `disarmOnPrivilegeLoss(..., unbind = true)` 且不重试；新增 `ShizukuBinderManager.armWithSignature` 在武装前校验 `binderAlive`、`permissionGranted` 与锁屏状态，`POST /v1/android/shizuku/arm` 未就绪返回 HTTP `409` 且与 `shizuku.armed` 一致，`OsmatAndroidBridge.requestBiometricApproval` 与 Web 端权限面板同步对齐真实武装状态。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。

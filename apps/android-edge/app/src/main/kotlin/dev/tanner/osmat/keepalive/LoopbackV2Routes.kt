@@ -180,14 +180,20 @@ internal class LoopbackV2Routes(
                     respond(403, """{"ok":false,"code":"HARDWARE_SIGNATURE_REQUIRED","error":"StrongBox/TEE EC P-256 biometric signatureHex over issued challenge is required."}""")
                     return true
                 }
-                val armed = shizukuManager.controller.armWithSignature(ecdsaSignatureHex = sigHex)
-                if (!armed) {
-                    respond(403, """{"ok":false,"code":"INVALID_ECDSA_SIGNATURE","error":"Cryptographic SHA256withECDSA signature verification failed or challenge expired/missing."}""")
-                } else {
-                    respond(200, buildJsonObject {
-                        put("ok", true); put("armed", true); put("armMode", shizukuManager.controller.armMode); put("shizuku", shizukuManager.refreshState().toJson())
-                    }.toString())
+                val result = shizukuManager.armWithSignature(ecdsaSignatureHex = sigHex)
+                val status = when {
+                    result.ok && result.armed -> 200
+                    result.code == "INVALID_ECDSA_SIGNATURE" -> 403
+                    else -> 409
                 }
+                respond(status, buildJsonObject {
+                    put("ok", result.ok)
+                    put("armed", result.armed)
+                    put("armMode", result.armMode)
+                    if (!result.code.isNullOrBlank()) put("code", result.code)
+                    if (!result.error.isNullOrBlank()) put("error", result.error)
+                    put("shizuku", result.snapshot.toJson())
+                }.toString())
                 return true
             }
 
