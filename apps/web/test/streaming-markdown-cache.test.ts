@@ -203,6 +203,56 @@ describe('stepStreamingMarkdownCache raw-offset incremental tracking', () => {
     expect(stepSwitchNext.blocks).toEqual(splitMarkdownBlocks(`${otherSession} continues`));
   });
 
+  it('defers settling across unclosed or multi-line inline-code backticks that can change LaTeX normalization', () => {
+    // Exact two-step repro: unclosed backtick with `\(x\)` followed by blank line, then closing backtick
+    const frame1 = '`abc \\(x\\)\n\n';
+    const frame2 = `${frame1}close\``;
+    const step1 = stepStreamingMarkdownCache({ settledPrefix: '', settledBlocks: [] }, frame1);
+    expect(step1.blocks).toEqual(splitMarkdownBlocks(frame1));
+    expect(step1.blocks).toEqual(['`abc $x$']);
+    expect(step1.nextCache.settledRawLength ?? 0).toBe(0);
+
+    const step2 = stepStreamingMarkdownCache(step1.nextCache, frame2);
+    expect(step2.blocks).toEqual(splitMarkdownBlocks(frame2));
+    expect(step2.blocks).toEqual(['`abc \\(x\\)', 'close`']);
+    expect(step2.nextCache.settledRawLength ?? 0).toBe(0);
+
+    // Once a blank line arrives after the closing backtick, both blocks settle cleanly
+    const frame3 = `${frame2}\n\nNext \\(y\\)`;
+    const step3 = stepStreamingMarkdownCache(step2.nextCache, frame3);
+    expect(step3.blocks).toEqual(splitMarkdownBlocks(frame3));
+    expect(step3.blocks).toEqual(['`abc \\(x\\)', 'close`', 'Next $y$']);
+    expect(step3.nextCache.settledRawLength).toBe(`${frame2}\n\n`.length);
+
+    // Unclosed backtick before any LaTeX appears, followed by LaTeX + closing backtick in later chunk
+    const noLatexFrame1 = '`abc\n\n';
+    const noLatexFrame2 = `${noLatexFrame1}\\(x\\) close\``;
+    const nlStep1 = stepStreamingMarkdownCache({ settledPrefix: '', settledBlocks: [] }, noLatexFrame1);
+    expect(nlStep1.blocks).toEqual(splitMarkdownBlocks(noLatexFrame1));
+    expect(nlStep1.nextCache.settledRawLength ?? 0).toBe(0);
+
+    const nlStep2 = stepStreamingMarkdownCache(nlStep1.nextCache, noLatexFrame2);
+    expect(nlStep2.blocks).toEqual(splitMarkdownBlocks(noLatexFrame2));
+    expect(nlStep2.blocks).toEqual(['`abc', '\\(x\\) close`']);
+
+    // Multi-line closed inline-code span must not split between opening and closing backticks
+    const splitFrame1 = '`para1\n\npara2`';
+    const splitFrame2 = `${splitFrame1} \\(x\\) \``;
+    const spStep1 = stepStreamingMarkdownCache({ settledPrefix: '', settledBlocks: [] }, splitFrame1);
+    expect(spStep1.blocks).toEqual(splitMarkdownBlocks(splitFrame1));
+    expect(spStep1.nextCache.settledRawLength ?? 0).toBe(0);
+
+    const spStep2 = stepStreamingMarkdownCache(spStep1.nextCache, splitFrame2);
+    expect(spStep2.blocks).toEqual(splitMarkdownBlocks(splitFrame2));
+    expect(spStep2.blocks).toEqual(['`para1', 'para2` $x$ `']);
+
+    // Full 1-char streaming replay parity for single and double backticks
+    assertIncrementalParity(frame3, 1);
+    assertIncrementalParity(noLatexFrame2, 1);
+    assertIncrementalParity(splitFrame2, 1);
+    assertIncrementalParity('``abc ` \\(x\\)\n\nclose``\n\nAfter \\(z\\)', 1);
+  });
+
   it('remains compatible with legacy caches that omit settledRawLength and settledRawPrefix', () => {
     const legacyCache: StreamingMarkdownCache = {
       settledPrefix: 'Legacy para\n\n',

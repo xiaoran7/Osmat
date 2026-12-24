@@ -45,12 +45,13 @@ const EMPTY_STREAMING_CACHE: StreamingMarkdownCache = {
 /**
  * Maps a character offset in `normalizeLatexDelimiters(lfTail)` back to the exact
  * character offset in `lfTail`. Returns `0` when settlement must be deferred (e.g.
- * `targetNormOffset` falls inside a synthesized LaTeX replacement or past an unclosed
- * delimiter that could still rewrite earlier blocks).
+ * `targetNormOffset` falls inside a synthesized LaTeX replacement, an unclosed/split
+ * inline-code backtick span, or past an unclosed delimiter that could still rewrite
+ * earlier or subsequent blocks).
  */
 function mapNormalizedLatexOffsetToLf(lfTail: string, targetNormOffset: number): number {
   if (targetNormOffset <= 0) return 0;
-  if (!lfTail.includes('\\(') && !lfTail.includes('\\[')) {
+  if (!lfTail.includes('\\(') && !lfTail.includes('\\[') && !lfTail.includes('`')) {
     return targetNormOffset <= lfTail.length ? targetNormOffset : 0;
   }
 
@@ -72,12 +73,9 @@ function mapNormalizedLatexOffsetToLf(lfTail: string, targetNormOffset: number):
         if (fenceLen >= 3) {
           const fence = ch.repeat(fenceLen);
           const nl = lfTail.indexOf('\n', run);
-          if (nl === -1) {
-            const rem = len - i;
-            return targetNormOffset <= normPos + rem ? i + (targetNormOffset - normPos) : 0;
-          }
+          if (nl === -1) return 0;
           let scan = nl + 1;
-          let endPos = len;
+          let endPos = -1;
           while (scan <= len) {
             const nextNl = lfTail.indexOf('\n', scan);
             const lineEnd = nextNl === -1 ? len : nextNl;
@@ -93,10 +91,9 @@ function mapNormalizedLatexOffsetToLf(lfTail: string, targetNormOffset: number):
             if (nextNl === -1) break;
             scan = nextNl + 1;
           }
+          if (endPos === -1) return 0;
           const spanLen = endPos - i;
-          if (targetNormOffset <= normPos + spanLen) {
-            return i + (targetNormOffset - normPos);
-          }
+          if (targetNormOffset < normPos + spanLen) return 0;
           normPos += spanLen;
           i = endPos;
           atLineStart = true;
@@ -107,22 +104,22 @@ function mapNormalizedLatexOffsetToLf(lfTail: string, targetNormOffset: number):
 
     const ch = lfTail[i]!;
     // Mirror `normalizeLatexDelimiters`: inline code spans are copied verbatim (1:1).
+    // Defer settlement if a backtick run is unclosed (a later closing backtick can
+    // retroactively suppress LaTeX normalization across blank lines) or if `targetNormOffset`
+    // lands inside a closed multi-line span (splitting opening/closing backticks flips parity).
     if (ch === '`') {
       let ticks = 1;
       while (i + ticks < len && lfTail[i + ticks] === '`') ticks += 1;
       const delim = '`'.repeat(ticks);
       const close = lfTail.indexOf(delim, i + ticks);
-      if (close !== -1) {
-        const endPos = close + ticks;
-        const spanLen = endPos - i;
-        if (targetNormOffset <= normPos + spanLen) {
-          return i + (targetNormOffset - normPos);
-        }
-        normPos += spanLen;
-        i = endPos;
-        atLineStart = false;
-        continue;
-      }
+      if (close === -1) return 0;
+      const endPos = close + ticks;
+      const spanLen = endPos - i;
+      if (targetNormOffset < normPos + spanLen) return 0;
+      normPos += spanLen;
+      i = endPos;
+      atLineStart = false;
+      continue;
     }
 
     if (ch === '\\' && i + 1 < len) {
