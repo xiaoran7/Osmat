@@ -436,4 +436,141 @@ describe('ACP bridge approval auto-denial, per-session concurrency & stdin EOF c
     expect(received.find((m) => m.id === 10)?.result).toMatchObject({ stopReason: 'cancelled', sessionId: sidA });
     expect(acp.getSession(sidA)?.cancelled).toBe(true);
   });
+
+  it('deduplicates owned-run aborts across session/cancel, stdin EOF, and SIGTERM for active, pre-header, and queued runs', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-acp-sigterm-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const abortCalls: string[] = [];
+    const streamPromptsBySession = new Map<string, string[]>();
+    let requestedRunIdB = '';
+    let markAHeadersSent!: () => void;
+    const aHeadersSent = new Promise<void>((r) => { markAHeadersSent = r; });
+    let markBStreamArrived!: () => void;
+    const bStreamArrived = new Promise<void>((r) => { markBStreamArrived = r; });
+    let markCStreamArrived!: () => void;
+    const cStreamArrived = new Promise<void>((r) => { markCStreamArrived = r; });
+    let aClosed = false;
+    let bClosed = false;
+    const openResponses: Array<{ end: () => void }> = [];
+
+    const mockServer = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        if (req.method === 'POST' && url.pathname === '/v1/runs/stream') {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+            sessionId?: string;
+            prompt?: string;
+            runId?: string;
+          };
+          const sid = body.sessionId ?? '';
+          const list = streamPromptsBySession.get(sid) ?? [];
+          list.push(body.prompt ?? '');
+          streamPromptsBySession.set(sid, list);
+          openResponses.push(res);
+
+          if (sid === 'sess_sig_a') {
+            res.writeHead(200, { 'Content-Type': 'text/event-stream', 'x-osmat-run-id': 'run_sig_a' });
+            res.write('event: text_delta\ndata: {"delta":"working"}\n\n');
+            req.on('close', () => { aClosed = true; });
+            markAHeadersSent();
+            return;
+          }
+          if (sid === 'sess_sig_b') {
+            // Pre-header run: intentionally do not send response headers
+            requestedRunIdB = body.runId ?? '';
+            req.on('close', () => { bClosed = true; });
+            markBStreamArrived();
+            return;
+          }
+          if (sid === 'sess_eof_c') {
+            res.writeHead(200, { 'Content-Type': 'text/event-stream', 'x-osmat-run-id': 'run_eof_c' });
+            res.write('event: text_delta\ndata: {"delta":"c-working"}\n\n');
+            markCStreamArrived();
+            return;
+          }
+        }
+        if (req.method === 'POST' && url.pathname.startsWith('/v1/runs/') && url.pathname.endsWith('/abort')) {
+          const runId = decodeURIComponent(url.pathname.slice('/v1/runs/'.length, -'/abort'.length));
+          abortCalls.push(runId);
+          setTimeout(() => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, runId }));
+          }, 50);
+          return;
+        }
+        res.writeHead(404).end();
+      });
+    });
+
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(async () => {
+      for (const r of openResponses) {
+        try { r.end(); } catch { /* ignore */ }
+      }
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    });
+    const addr = mockServer.address() as AddressInfo;
+    const hubUrl = `http://127.0.0.1:${addr.port}`;
+
+    const scriptPath = join(dataDir, 'bridge.mjs');
+    await writeFile(scriptPath, buildOsmatAcpBridgeScript(SERVER_VERSION, dataDir), 'utf8');
+
+    // Scenario 1: overlapping stdin EOF + SIGTERM on POSIX; stdin EOF on Windows (where child.kill('SIGTERM') terminates without running JS signal handlers)
+    const br1 = spawnBridgeClient(scriptPath, hubUrl, dataDir);
+    cleanups.push(() => stopBridgeClient(br1));
+
+    br1.send({ jsonrpc: '2.0', id: 1, method: 'session/prompt', params: { sessionId: 'osmat_sess_sig_a', prompt: 'A1' } });
+    br1.send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 'osmat_sess_sig_a', prompt: 'A2_QUEUED' } });
+    br1.send({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: 'osmat_sess_sig_b', prompt: 'B1_PREHEADER' } });
+    await Promise.all([aHeadersSent, bStreamArrived]);
+    expect(requestedRunIdB).toMatch(/^run_acp_/);
+
+    const supportsPosixSignals = process.platform !== 'win32';
+    const startedShutdownAt = Date.now();
+    br1.child.stdin.end();
+    if (supportsPosixSignals) {
+      await new Promise((r) => setTimeout(r, 10));
+      br1.child.kill('SIGTERM');
+    }
+    const exitCode1 = await br1.waitForExit(supportsPosixSignals ? 3000 : 5000);
+    const shutdownElapsedMs = Date.now() - startedShutdownAt;
+
+    if (supportsPosixSignals) {
+      expect(exitCode1).toBe(143);
+      expect(shutdownElapsedMs).toBeLessThan(1300);
+    } else {
+      expect(exitCode1).toBe(0);
+    }
+    expect(abortCalls.filter((id) => id === 'run_sig_a')).toHaveLength(1);
+    expect(abortCalls.filter((id) => id === requestedRunIdB)).toHaveLength(1);
+    expect(streamPromptsBySession.get('sess_sig_a')).toEqual(['A1']);
+    expect(streamPromptsBySession.get('sess_sig_b')).toEqual(['B1_PREHEADER']);
+    const closeDeadline = Date.now() + 1000;
+    while ((!aClosed || !bClosed) && Date.now() < closeDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(aClosed).toBe(true);
+    expect(bClosed).toBe(true);
+
+    // Scenario 2: session/cancel followed by stdin EOF must not send a second abort or resurrect queued C2
+    const br2 = spawnBridgeClient(scriptPath, hubUrl, dataDir);
+    cleanups.push(() => stopBridgeClient(br2));
+
+    br2.send({ jsonrpc: '2.0', id: 20, method: 'session/prompt', params: { sessionId: 'osmat_sess_eof_c', prompt: 'C1' } });
+    br2.send({ jsonrpc: '2.0', id: 21, method: 'session/prompt', params: { sessionId: 'osmat_sess_eof_c', prompt: 'C2_QUEUED' } });
+    await cStreamArrived;
+    await br2.waitFor(() => br2.received.some((m) => m.method === 'session/update'));
+
+    br2.send({ jsonrpc: '2.0', id: 22, method: 'session/cancel', params: { sessionId: 'osmat_sess_eof_c' } });
+    await new Promise((r) => setTimeout(r, 10));
+    br2.child.stdin.end();
+    const exitCode2 = await br2.waitForExit(3000);
+
+    expect(exitCode2).toBe(0);
+    expect(abortCalls.filter((id) => id === 'run_eof_c')).toHaveLength(1);
+    expect(streamPromptsBySession.get('sess_eof_c')).toEqual(['C1']);
+  }, 15000);
 });
