@@ -415,7 +415,11 @@ describe('WorktreeSlotManager merge persistence and contained rmSync fallback', 
       arbiter,
       worktreesRoot,
       onBeforeRemoveSlot: (wtPath) => {
-        if (corruptOnTeardown) writeFileSync(join(wtPath, '.git'), 'gitdir: /nonexistent/corrupt\n', 'utf8');
+        if (corruptOnTeardown) {
+          const dotGit = join(wtPath, '.git');
+          rmSync(dotGit, { force: true });
+          writeFileSync(dotGit, 'gitdir: /nonexistent/corrupt\n', 'utf8');
+        }
       },
     });
     closables.push(arbiter, mgr);
