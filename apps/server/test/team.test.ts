@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { WireStreamFn } from '@osmat/protocol';
+import type { AgentTeam, WireStreamFn } from '@osmat/protocol';
 import type { HeadlessRunResult } from '../src/headless-run.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 import { buildTeamToolsRuntime } from '../src/routes-teams.js';
@@ -46,12 +46,8 @@ describe('TeamService', () => {
     const service = h.open();
     const team = service.create('lead', { title: 'x' });
     service.spawn(team.id, { name: 'a', task: '改接口' });
-    h.busy.add('s-a');
-    await h.finish('s-a', { ok: false, error: 'Superseded by a new run in this session.' });
-    expect(h.started).toHaveLength(1);
+    await h.finish('s-a', { ok: false, superseded: true });
     expect(service.get(team.id).posts).toHaveLength(1);
-    h.busy.delete('s-a');
-    service.tick();
     expect(h.started[1]!.prompt).toBe(h.started[0]!.prompt);
     service.dispose();
   });
@@ -273,6 +269,36 @@ describe('TeamService', () => {
 describe('hub integration', () => {
   let hub: OsmatServerHandle | undefined;
   afterEach(async () => { await hub?.shutdown(); hub = undefined; });
+
+  it('runs an assignment again when a user message replaced it and finished first', async () => {
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const script = [{ action: 'start', title: '目标' }, { action: 'spawn', name: 'docs', task: '写文档' }];
+    let assignments = 0;
+    const streamTurnOverride: WireStreamFn = async (request) => {
+      const input = script.shift();
+      if (!input && JSON.stringify(request.messages.at(-1)).includes('coordinator: 写文档') && ++assignments === 1) await held;
+      if (!input) request.onEvent?.({ type: 'text_delta', delta: '回复' });
+      return {
+        ok: true, text: input ? '' : '回复', thinking: '', stopReason: input ? 'tool_use' : 'end_turn',
+        toolCalls: input ? [{ id: `call-${input.action}`, name: 'team', input }] : [],
+        usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      } as unknown as Awaited<ReturnType<WireStreamFn>>;
+    };
+    hub = createOsmatServer({ dataDir: dir, skipAdbProbe: true, streamTurnOverride });
+    const { url } = await hub.start(0);
+    const lead = hub.productStore.createSession({ title: '主会话', modelId: 'claude-opus-4.6' }).sessionId;
+    const send = async (sessionId: string, prompt: string) => (await fetch(`${url}/v1/runs/stream`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId, prompt, permissionPolicy: 'full' }),
+    })).text();
+    const board = async () => (await (await fetch(`${url}/v1/teams`)).json() as { teams: AgentTeam[] }).teams[0]!;
+    await send(lead, '组队');
+    await vi.waitFor(() => expect(assignments).toBe(1), { timeout: 10_000 });
+    await send((await board()).members[1]!.sessionId, '你好');
+    release();
+    await vi.waitFor(() => expect(assignments).toBe(2), { timeout: 10_000 });
+    expect((await board()).posts.some((post) => post.kind === 'error')).toBe(false);
+  }, 30_000);
 
   it('runs a member through the real agent loop and wakes the coordinator conversation', async () => {
     const script = [

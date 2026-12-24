@@ -5,6 +5,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { PassThrough, Readable } from 'node:stream';
 import type { OsmatProductRouteOptions } from './routes-product.js';
+import { SUPERSEDED_IN_SESSION } from './product-run-registry.js';
 import { handleProductRuntimeRoute } from './routes-product-runtime.js';
 import type { OsmatHubStore } from './store.js';
 
@@ -12,6 +13,8 @@ export interface HeadlessRunResult {
   ok: boolean;
   reply?: string;
   error?: string;
+  /** Another run in the same conversation, such as a message the user sent, replaced this one. */
+  superseded?: boolean;
 }
 
 /** Nobody is watching when these runs start, so a conversation's full access is never carried over. */
@@ -59,7 +62,8 @@ export async function executeHeadlessRun(
   const events = productStore.subscribeRunEvents(body.runId, 0, () => {}).replay;
   const last = events.findLast(({ event }) => event.type === 'run_done' || event.type === 'run_error')?.event;
   if (last?.type !== 'run_done') {
-    return { ok: false, error: last?.type === 'run_error' ? last.message : '运行结束时没有返回结果。' };
+    const superseded = events.some(({ event }) => event.type === 'run_error' && event.message === SUPERSEDED_IN_SESSION);
+    return { ok: false, superseded, error: last?.type === 'run_error' ? last.message : '运行结束时没有返回结果。' };
   }
   const reply = productStore.getSession(body.sessionId)?.entries.findLast((entry) => entry.kind === 'assistant' && entry.content?.trim());
   return { ok: true, reply: reply?.content?.trim() };
