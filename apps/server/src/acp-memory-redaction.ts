@@ -8,8 +8,8 @@
 
 const MEMORY_MANAGE_TOOL_RE = /^(?:extra__)?memory_manage(?:__[a-z0-9_-]+)?$/i;
 const TRUNCATED_MEMORY_MARKER_RE =
-  /(?:\\?"target\\?"\s*:\s*\\?"(?:MEMORY|USER)\.md\\?"|\\?"(?:memoryMd|userMd|memories|memoryName|memoryBody)\\?"\s*:)/;
-const TRUNCATED_TARGET_RE = /\\?"target\\?"\s*:\s*\\?"(MEMORY\.md|USER\.md)\\?"/;
+  /(?:\\*"target\\*"\s*:\s*\\*"(?:MEMORY|USER)\.md\\*"|\\*"(?:memoryMd|userMd|memories|memoryName|memoryBody)\\*"\s*:)/;
+const TRUNCATED_TARGET_RE = /\\*"target\\*"\s*:\s*\\*"(MEMORY\.md|USER\.md)\\*"/;
 const ALREADY_REDACTED_RAW_RE = /^\s*\{\s*"redacted"\s*:\s*true\b/;
 const MAX_REDACTION_SCAN_DEPTH = 4;
 export const DEFAULT_MEMORY_VIEW_ENTRYPOINT = 'GET /v1/memory';
@@ -30,16 +30,12 @@ function asRecord(val: unknown): Record<string, unknown> | null {
 function tryParseJsonValue(raw: string | undefined): unknown {
   if (!raw) return null;
   const trimmed = raw.trim();
-  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return null;
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[') && !trimmed.startsWith('"')) return null;
   try {
     return JSON.parse(trimmed);
   } catch {
     return null;
   }
-}
-
-function tryParseJsonRecord(raw: string | undefined): Record<string, unknown> | null {
-  return asRecord(tryParseJsonValue(raw));
 }
 
 function isRedactedEnvelopeRecord(parsed: Record<string, unknown>): boolean {
@@ -70,21 +66,41 @@ function extractTruncatedTarget(rawText: string | undefined): string | undefined
   return TRUNCATED_TARGET_RE.exec(rawText)?.[1];
 }
 
-function findMemoryBearingRecord(val: unknown, depth = 0): Record<string, unknown> | null {
-  if (depth > MAX_REDACTION_SCAN_DEPTH || val === null || val === undefined) return null;
+function buildResidualMemoryMarkerRecord(rawText: string | undefined): Record<string, unknown> | null {
+  if (!hasTruncatedMemoryMarker(rawText)) return null;
+  const target = extractTruncatedTarget(rawText);
+  return target ? { target } : { memoryBody: '' };
+}
+
+function hasScannableChild(items: unknown[]): boolean {
+  return items.some((item) => (item !== null && typeof item === 'object') || typeof item === 'string');
+}
+
+function scanMemoryBearingRecord(
+  val: unknown,
+  depth = 0,
+  state: { depthExceeded: boolean } = { depthExceeded: false },
+): Record<string, unknown> | null {
+  if (val === null || val === undefined) return null;
   if (typeof val === 'string') {
-    if (depth === 0) return null;
     const nested = tryParseJsonValue(val);
-    if (nested !== null) return findMemoryBearingRecord(nested, depth + 1);
-    if (hasTruncatedMemoryMarker(val)) {
-      const target = extractTruncatedTarget(val);
-      return target ? { target } : { memoryBody: '' };
+    if (nested !== null) {
+      if (depth >= MAX_REDACTION_SCAN_DEPTH) {
+        state.depthExceeded = true;
+        return null;
+      }
+      return scanMemoryBearingRecord(nested, depth + 1, state);
     }
-    return null;
+    return buildResidualMemoryMarkerRecord(val);
   }
   if (Array.isArray(val)) {
+    if (val.length === 0) return null;
+    if (depth >= MAX_REDACTION_SCAN_DEPTH) {
+      if (hasScannableChild(val)) state.depthExceeded = true;
+      return null;
+    }
     for (const item of val) {
-      const hit = findMemoryBearingRecord(item, depth + 1);
+      const hit = scanMemoryBearingRecord(item, depth + 1, state);
       if (hit) return hit;
     }
     return null;
@@ -92,12 +108,53 @@ function findMemoryBearingRecord(val: unknown, depth = 0): Record<string, unknow
   const rec = asRecord(val);
   if (!rec || isRedactedEnvelopeRecord(rec)) return null;
   if (hasDirectMemoryMarker(rec)) return rec;
-  if (depth === MAX_REDACTION_SCAN_DEPTH) return null;
-  for (const child of Object.values(rec)) {
-    const hit = findMemoryBearingRecord(child, depth + 1);
+  const children = Object.values(rec);
+  if (children.length === 0) return null;
+  if (depth >= MAX_REDACTION_SCAN_DEPTH) {
+    if (hasScannableChild(children)) state.depthExceeded = true;
+    return null;
+  }
+  for (const child of children) {
+    const hit = scanMemoryBearingRecord(child, depth + 1, state);
     if (hit) return hit;
   }
   return null;
+}
+
+function findMemoryBearingRecord(val: unknown): Record<string, unknown> | null {
+  const state = { depthExceeded: false };
+  const found = scanMemoryBearingRecord(val, 0, state);
+  if (found) return found;
+  if (state.depthExceeded) {
+    try {
+      const serialized = typeof val === 'string' ? val : JSON.stringify(val);
+      return buildResidualMemoryMarkerRecord(serialized);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function findMemoryBearingRecordFromRaw(rawText: string | undefined): {
+  topRecord: Record<string, unknown> | null;
+  memoryRecord: Record<string, unknown> | null;
+} {
+  const parsedValue = tryParseJsonValue(rawText);
+  const topRecord = asRecord(parsedValue);
+  if (topRecord && isRedactedEnvelopeRecord(topRecord)) {
+    return { topRecord, memoryRecord: null };
+  }
+  if (parsedValue !== null) {
+    const state = { depthExceeded: false };
+    const found = scanMemoryBearingRecord(parsedValue, 0, state);
+    if (found) return { topRecord, memoryRecord: found };
+    if (state.depthExceeded) {
+      return { topRecord, memoryRecord: buildResidualMemoryMarkerRecord(rawText) };
+    }
+    return { topRecord, memoryRecord: null };
+  }
+  return { topRecord: null, memoryRecord: buildResidualMemoryMarkerRecord(rawText) };
 }
 
 export function isMemoryToolName(toolName: string | undefined): boolean {
@@ -107,13 +164,7 @@ export function isMemoryToolName(toolName: string | undefined): boolean {
 }
 
 export function isMemoryBearingPayload(rawText: string | undefined): boolean {
-  const parsed = tryParseJsonValue(rawText);
-  if (parsed !== null) {
-    const topRec = asRecord(parsed);
-    if (topRec && isRedactedEnvelopeRecord(topRec)) return false;
-    return findMemoryBearingRecord(parsed, 0) !== null;
-  }
-  return hasTruncatedMemoryMarker(rawText);
+  return findMemoryBearingRecordFromRaw(rawText).memoryRecord !== null;
 }
 
 export function isMemoryBearingToolOrPayload(toolName: string | undefined, rawText?: string): boolean {
@@ -131,10 +182,10 @@ export function buildRedactedMemoryEnvelope(
   rawTextOrRecord: string | Record<string, unknown> | undefined,
 ): RedactedMemoryEnvelope {
   const rawString = typeof rawTextOrRecord === 'string' ? rawTextOrRecord : undefined;
-  const parsedValue = rawString !== undefined ? tryParseJsonValue(rawString) : rawTextOrRecord;
-  const parsed =
-    (parsedValue !== null && parsedValue !== undefined ? findMemoryBearingRecord(parsedValue, 0) : null) ??
-    (rawString !== undefined ? tryParseJsonRecord(rawString) : asRecord(rawTextOrRecord));
+  const fromRaw = rawString !== undefined ? findMemoryBearingRecordFromRaw(rawString) : null;
+  const parsed = fromRaw
+    ? (fromRaw.memoryRecord ?? fromRaw.topRecord)
+    : ((rawTextOrRecord !== undefined ? findMemoryBearingRecord(rawTextOrRecord) : null) ?? asRecord(rawTextOrRecord));
 
   const cleanTool = (toolName ?? '').trim();
   const defaultName =
@@ -185,9 +236,9 @@ export function formatToolContentForAcp(
   rawText: string | undefined,
 ): string {
   const text = typeof rawText === 'string' ? rawText : '';
-  const parsed = tryParseJsonRecord(text);
-  if (parsed && isRedactedEnvelopeRecord(parsed)) return text;
-  if (!isMemoryBearingToolOrPayload(toolName, text)) return text;
+  const { topRecord, memoryRecord } = findMemoryBearingRecordFromRaw(text);
+  if (topRecord && isRedactedEnvelopeRecord(topRecord)) return text;
+  if (!isMemoryToolName(toolName) && !memoryRecord) return text;
   return JSON.stringify(buildRedactedMemoryEnvelope(toolName, text));
 }
 
@@ -195,7 +246,7 @@ export function redactMemoryToolInput(
   toolName: string | undefined,
   input: unknown,
 ): unknown {
-  const memRec = findMemoryBearingRecord(input, 0);
+  const memRec = findMemoryBearingRecord(input);
   if (!isMemoryToolName(toolName) && !memRec) {
     return input;
   }

@@ -206,8 +206,8 @@ const stripPrefix = (sid) => (typeof sid === 'string' && sid.startsWith('osmat_'
 const addPrefix = (sid) => (typeof sid === 'string' && sid.startsWith('osmat_') ? sid : 'osmat_' + String(sid || ''));
 
 const MEMORY_MANAGE_TOOL_RE = /^(?:extra__)?memory_manage(?:__[a-z0-9_-]+)?$/i;
-const TRUNCATED_MEMORY_MARKER_RE = /(?:\\\\?"target\\\\?"\\s*:\\s*\\\\?"(?:MEMORY|USER)\\.md\\\\?"|\\\\?"(?:memoryMd|userMd|memories|memoryName|memoryBody)\\\\?"\\s*:)/;
-const TRUNCATED_TARGET_RE = /\\\\?"target\\\\?"\\s*:\\s*\\\\?"(MEMORY\\.md|USER\\.md)\\\\?"/;
+const TRUNCATED_MEMORY_MARKER_RE = /(?:\\\\*"target\\\\*"\\s*:\\s*\\\\*"(?:MEMORY|USER)\\.md\\\\*"|\\\\*"(?:memoryMd|userMd|memories|memoryName|memoryBody)\\\\*"\\s*:)/;
+const TRUNCATED_TARGET_RE = /\\\\*"target\\\\*"\\s*:\\s*\\\\*"(MEMORY\\.md|USER\\.md)\\\\*"/;
 const ALREADY_REDACTED_RAW_RE = /^\\s*\\{\\s*"redacted"\\s*:\\s*true\\b/;
 const MAX_REDACTION_SCAN_DEPTH = 4;
 const DEFAULT_MEMORY_VIEW = 'GET /v1/memory';
@@ -221,7 +221,7 @@ function sanitizeShortLabel(raw, fallback, maxLen) {
 function tryParseJsonValue(raw) {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return null;
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[') && !trimmed.startsWith('"')) return null;
   try {
     return JSON.parse(trimmed);
   } catch {
@@ -253,30 +253,51 @@ function extractTruncatedTarget(raw) {
   return TRUNCATED_TARGET_RE.exec(raw)?.[1];
 }
 
-function findMemoryBearingRecord(val, depth = 0) {
-  if (depth > MAX_REDACTION_SCAN_DEPTH || val === null || val === undefined) return null;
+function buildResidualMemoryMarkerRecord(raw) {
+  if (!hasTruncatedMemoryMarker(raw)) return null;
+  const target = extractTruncatedTarget(raw);
+  return target ? { target } : { memoryBody: '' };
+}
+
+function hasScannableChild(items) {
+  return items.some((item) => (item !== null && typeof item === 'object') || typeof item === 'string');
+}
+
+function scanMemoryBearingRecord(val, depth = 0, state = { depthExceeded: false }) {
+  if (val === null || val === undefined) return null;
   if (typeof val === 'string') {
-    if (depth === 0) return null;
     const nested = tryParseJsonValue(val);
-    if (nested !== null) return findMemoryBearingRecord(nested, depth + 1);
-    if (hasTruncatedMemoryMarker(val)) {
-      const target = extractTruncatedTarget(val);
-      return target ? { target } : { memoryBody: '' };
+    if (nested !== null) {
+      if (depth >= MAX_REDACTION_SCAN_DEPTH) {
+        state.depthExceeded = true;
+        return null;
+      }
+      return scanMemoryBearingRecord(nested, depth + 1, state);
     }
-    return null;
+    return buildResidualMemoryMarkerRecord(val);
   }
   if (Array.isArray(val)) {
+    if (val.length === 0) return null;
+    if (depth >= MAX_REDACTION_SCAN_DEPTH) {
+      if (hasScannableChild(val)) state.depthExceeded = true;
+      return null;
+    }
     for (const item of val) {
-      const hit = findMemoryBearingRecord(item, depth + 1);
+      const hit = scanMemoryBearingRecord(item, depth + 1, state);
       if (hit) return hit;
     }
     return null;
   }
   if (typeof val !== 'object' || isRedactedEnvelope(val)) return null;
   if (hasDirectMemoryMarker(val)) return val;
-  if (depth === MAX_REDACTION_SCAN_DEPTH) return null;
-  for (const child of Object.values(val)) {
-    const hit = findMemoryBearingRecord(child, depth + 1);
+  const children = Object.values(val);
+  if (children.length === 0) return null;
+  if (depth >= MAX_REDACTION_SCAN_DEPTH) {
+    if (hasScannableChild(children)) state.depthExceeded = true;
+    return null;
+  }
+  for (const child of children) {
+    const hit = scanMemoryBearingRecord(child, depth + 1, state);
     if (hit) return hit;
   }
   return null;
@@ -289,9 +310,11 @@ function formatToolContentForAcp(toolName, rawText) {
   if (isRedactedEnvelope(topObj)) return text;
   const cleanName = typeof toolName === 'string' ? toolName.trim() : '';
   const isMemTool = Boolean(cleanName && MEMORY_MANAGE_TOOL_RE.test(cleanName));
-  const memRec = parsedVal !== null ? findMemoryBearingRecord(parsedVal, 0) : null;
-  const isMemPayload = Boolean(memRec || (parsedVal === null && hasTruncatedMemoryMarker(text)));
-  if (!isMemTool && !isMemPayload) return text;
+  const scanState = { depthExceeded: false };
+  const memRec = parsedVal !== null
+    ? (scanMemoryBearingRecord(parsedVal, 0, scanState) || (scanState.depthExceeded ? buildResidualMemoryMarkerRecord(text) : null))
+    : buildResidualMemoryMarkerRecord(text);
+  if (!isMemTool && !memRec) return text;
   const src = memRec || topObj;
   const defaultName = cleanName && !isMemTool ? sanitizeShortLabel(cleanName, 'MEMORY.md', 80) : 'MEMORY.md';
   const name = sanitizeShortLabel(src?.target ?? src?.memoryName ?? src?.name ?? src?.title ?? extractTruncatedTarget(text), defaultName, 80);

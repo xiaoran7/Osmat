@@ -8,7 +8,7 @@ import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ModelDescriptor, WireTurnRequest, WireTurnResult } from '@osmat/protocol';
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
-import { formatToolContentForAcp, isMemoryBearingPayload } from '../src/acp-memory-redaction.js';
+import { formatToolContentForAcp, isMemoryBearingPayload, redactMemoryToolInput } from '../src/acp-memory-redaction.js';
 import { OsmatAcpServer } from '../src/acp-server.js';
 import { runAcpStdioCli } from '../src/acp-session-helpers.js';
 import { ArbiterWorkspaceOps } from '../src/arbiter-workspace-ops.js';
@@ -411,11 +411,58 @@ describe('ACP Scoped Workspace Registration, Context Bootstrap & Memory Redactio
     expect(truncParsed.name).toBe('MEMORY.md');
     expect(truncParsed.view).toBe('GET /v1/memory');
 
-    // 4. Already-redacted envelopes and normal non-memory tool outputs pass through unchanged
+    // 4. Deeply nested array (> depth 4) with residual memoryBody/target markers must still redact
+    const deepArrayPayload = JSON.stringify([[[[[{ memoryBody: secret }]]]]]);
+    expect(isMemoryBearingPayload(deepArrayPayload)).toBe(true);
+    const deepArrayOut = formatToolContentForAcp('codemode', deepArrayPayload);
+    expect(deepArrayOut).not.toContain(secret);
+    expect((JSON.parse(deepArrayOut) as { redacted?: boolean; view?: string })).toMatchObject({
+      redacted: true,
+      view: 'GET /v1/memory',
+    });
+    const deepInputRedacted = redactMemoryToolInput('codemode', [[[[[{ memoryBody: secret }]]]]]) as { redacted?: boolean };
+    expect(deepInputRedacted.redacted).toBe(true);
+
+    // 5. Top-level stringified JSON (1x and > depth 4 multi-wrapped) must redact without leaking
+    const topLevelStringified = JSON.stringify(
+      JSON.stringify({ ok: true, action: 'read', target: 'USER.md', memoryBody: secret }),
+    );
+    expect(isMemoryBearingPayload(topLevelStringified)).toBe(true);
+    const topStrOut = formatToolContentForAcp('codemode', topLevelStringified);
+    expect(topStrOut).not.toContain(secret);
+    expect((JSON.parse(topStrOut) as { redacted?: boolean; name?: string; view?: string })).toMatchObject({
+      redacted: true,
+      name: 'USER.md',
+      view: 'GET /v1/memory',
+    });
+    const topInputRedacted = redactMemoryToolInput(
+      'codemode',
+      JSON.stringify({ ok: true, target: 'MEMORY.md', memoryBody: secret }),
+    ) as { redacted?: boolean; name?: string };
+    expect(topInputRedacted).toMatchObject({ redacted: true, name: 'MEMORY.md' });
+
+    const deepStringWrapped = JSON.stringify(
+      JSON.stringify(JSON.stringify(JSON.stringify(JSON.stringify(JSON.stringify({ target: 'MEMORY.md', memoryBody: secret }))))),
+    );
+    expect(isMemoryBearingPayload(deepStringWrapped)).toBe(true);
+    const deepStrOut = formatToolContentForAcp('codemode', deepStringWrapped);
+    expect(deepStrOut).not.toContain(secret);
+    expect((JSON.parse(deepStrOut) as { redacted?: boolean; name?: string })).toMatchObject({
+      redacted: true,
+      name: 'MEMORY.md',
+    });
+
+    // 6. Already-redacted envelopes, deep non-memory arrays, and normal string-wrapped text pass through unchanged
     expect(formatToolContentForAcp('codemode', truncOut)).toBe(truncOut);
     const normalJson = JSON.stringify({ ok: true, files: ['README.md'], note: 'See MEMORY.md docs for details.' });
     expect(isMemoryBearingPayload(normalJson)).toBe(false);
     expect(formatToolContentForAcp('read_file', normalJson)).toBe(normalJson);
+    const deepBenignArray = JSON.stringify([[[[[{ ok: true, note: 'See MEMORY.md docs for details.' }]]]]]);
+    expect(isMemoryBearingPayload(deepBenignArray)).toBe(false);
+    expect(formatToolContentForAcp('read_file', deepBenignArray)).toBe(deepBenignArray);
+    const benignStringWrapped = JSON.stringify('See MEMORY.md docs for details.');
+    expect(isMemoryBearingPayload(benignStringWrapped)).toBe(false);
+    expect(formatToolContentForAcp('read_file', benignStringWrapped)).toBe(benignStringWrapped);
   });
 
   it('enforces strict OSMAT_HOME fail-fast isolation, same-origin token binding, and stdin-close run abort in ACP bridge', async () => {
@@ -437,6 +484,10 @@ describe('ACP Scoped Workspace Registration, Context Bootstrap & Memory Redactio
       target: 'USER.md',
       entries: [`${bridgeSecret}_${'z'.repeat(700)}`],
     }).slice(0, 600);
+    const deepArrayToolPreview = JSON.stringify([[[[[{ memoryBody: bridgeSecret }]]]]]);
+    const topLevelStringToolPreview = JSON.stringify(
+      JSON.stringify({ ok: true, target: 'MEMORY.md', memoryBody: bridgeSecret }),
+    );
     const mockServer = createServer((req, res) => {
       seenHeaders.push(typeof req.headers['x-osmat-token'] === 'string' ? req.headers['x-osmat-token'] : undefined);
       if (req.url === '/v1/health') {
@@ -448,6 +499,8 @@ describe('ACP Scoped Workspace Registration, Context Bootstrap & Memory Redactio
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'x-osmat-run-id': 'run_bridge_abort_1' });
         res.write(`event: tool_end\ndata: ${JSON.stringify({ toolCallId: 'tc_cm', toolName: 'codemode', outputPreview: nestedToolPreview })}\n\n`);
         res.write(`event: tool_end\ndata: ${JSON.stringify({ toolCallId: 'tc_tr', toolName: 'codemode', outputPreview: truncatedToolPreview })}\n\n`);
+        res.write(`event: tool_end\ndata: ${JSON.stringify({ toolCallId: 'tc_deep', toolName: 'codemode', outputPreview: deepArrayToolPreview })}\n\n`);
+        res.write(`event: tool_end\ndata: ${JSON.stringify({ toolCallId: 'tc_str', toolName: 'codemode', outputPreview: topLevelStringToolPreview })}\n\n`);
         res.write('event: text_delta\ndata: {"delta":"working"}\n\n');
         return;
       }
@@ -545,7 +598,7 @@ describe('ACP Scoped Workspace Registration, Context Bootstrap & Memory Redactio
         const toolUpdates = sameOriginBridge.lines.filter(
           (m) => m.method === 'session/update' && (m.params as { update?: { sessionUpdate?: string } })?.update?.sessionUpdate === 'tool_call_update',
         );
-        expect(toolUpdates.length).toBe(2);
+        expect(toolUpdates.length).toBe(4);
         for (const u of toolUpdates) {
           expect(JSON.stringify(u)).not.toContain(bridgeSecret);
           const text = ((u.params as { update?: { content?: Array<{ content?: { text?: string } }> } }).update?.content?.[0]?.content?.text) ?? '';
