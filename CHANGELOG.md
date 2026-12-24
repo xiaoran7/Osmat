@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复侧边栏单条本地会话归档与恢复绕过统一 LIFO 撤销栈的问题：抽离 `sidebarArchiveController.ts`，将 `SidebarAgentHubPanel` 传给 `LocalSessionActions` 的单条本地归档/恢复改为经 `store.archiveSession(id, archived, true)` 执行并入栈 `undoStackRef`（与远端单条及批量归档共享作用域校验与幂等撤销），同步补齐单条本地恢复的「撤销」按钮与切号/在途作用域守卫，保留 `useProductStore.archiveSession` 对非侧边栏调用方的向后兼容。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
