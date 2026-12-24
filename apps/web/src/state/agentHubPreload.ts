@@ -199,6 +199,106 @@ export function setCachedRemoteSessionEvents(
   if (promptTitle !== prevPromptTitle) bumpPromptTitleVersion();
 }
 
+function rewriteHubField<T extends Record<string, unknown>>(
+  rec: T | undefined,
+  fromHubSessionId: string,
+  toHubSessionId: string,
+): T | undefined {
+  if (!rec || rec.hub_session_id !== fromHubSessionId) return rec;
+  return { ...rec, hub_session_id: toHubSessionId };
+}
+
+function rewriteMigratedEvent(
+  env: RemoteEventEnvelope,
+  fromHubSessionId: string,
+  toHubSessionId: string,
+): RemoteEventEnvelope {
+  const payload = env.payload;
+  const rawEvent = payload?.event as Record<string, unknown> | undefined;
+  let nextEvent = rawEvent;
+  if (rawEvent && typeof rawEvent === 'object') {
+    const rawBinding = rawEvent.binding as Record<string, unknown> | undefined;
+    const nextBinding = rawBinding && typeof rawBinding === 'object'
+      ? rewriteHubField(rawBinding, fromHubSessionId, toHubSessionId)
+      : rawBinding;
+    const hubChanged = rawEvent.hub_session_id === fromHubSessionId;
+    if (hubChanged || nextBinding !== rawBinding) {
+      nextEvent = {
+        ...rawEvent,
+        ...(hubChanged ? { hub_session_id: toHubSessionId } : {}),
+        ...(nextBinding !== rawBinding ? { binding: nextBinding } : {}),
+      };
+    }
+  }
+  const rawReceipt = payload?.receipt as Record<string, unknown> | undefined;
+  let nextReceipt = rawReceipt;
+  if (rawReceipt && typeof rawReceipt === 'object') {
+    const rawResult = rawReceipt.result as Record<string, unknown> | undefined;
+    let nextResult = rawResult;
+    if (rawResult && typeof rawResult === 'object') {
+      const rawBinding = rawResult.binding as Record<string, unknown> | undefined;
+      const nextBinding = rawBinding && typeof rawBinding === 'object'
+        ? rewriteHubField(rawBinding, fromHubSessionId, toHubSessionId)
+        : rawBinding;
+      const resultHubChanged = rawResult.hub_session_id === fromHubSessionId;
+      if (resultHubChanged || nextBinding !== rawBinding) {
+        nextResult = {
+          ...rawResult,
+          ...(resultHubChanged ? { hub_session_id: toHubSessionId } : {}),
+          ...(nextBinding !== rawBinding ? { binding: nextBinding } : {}),
+        };
+      }
+    }
+    const receiptHubChanged = rawReceipt.hub_session_id === fromHubSessionId;
+    if (receiptHubChanged || nextResult !== rawResult) {
+      nextReceipt = {
+        ...rawReceipt,
+        ...(receiptHubChanged ? { hub_session_id: toHubSessionId } : {}),
+        ...(nextResult !== rawResult ? { result: nextResult } : {}),
+      };
+    }
+  }
+  const payloadHubChanged = payload?.hub_session_id === fromHubSessionId;
+  const nextPayload = payloadHubChanged || nextEvent !== rawEvent || nextReceipt !== rawReceipt
+    ? {
+      ...payload,
+      ...(payloadHubChanged ? { hub_session_id: toHubSessionId } : {}),
+      ...(nextEvent !== rawEvent ? { event: nextEvent } : {}),
+      ...(nextReceipt !== rawReceipt ? { receipt: nextReceipt } : {}),
+    }
+    : payload;
+  const topHubChanged = (env as RemoteEventEnvelope & { hub_session_id?: unknown }).hub_session_id === fromHubSessionId;
+  if (!topHubChanged && nextPayload === payload) return env;
+  return {
+    ...env,
+    ...(topHubChanged ? { hub_session_id: toHubSessionId } : {}),
+    ...(nextPayload !== payload ? { payload: nextPayload } : {}),
+  };
+}
+
+function rewriteMigratedCommand(
+  record: RemoteCommandRecord,
+  fromHubSessionId: string,
+  toHubSessionId: string,
+): RemoteCommandRecord {
+  const cmdChanged = record.command.hub_session_id === fromHubSessionId;
+  const rawBinding = record.receipt?.result?.binding;
+  const bindingChanged = rawBinding?.hub_session_id === fromHubSessionId;
+  if (!cmdChanged && !bindingChanged) return record;
+  return {
+    ...record,
+    ...(cmdChanged ? { command: { ...record.command, hub_session_id: toHubSessionId } } : {}),
+    ...(bindingChanged && record.receipt?.result && rawBinding
+      ? {
+        receipt: {
+          ...record.receipt,
+          result: { ...record.receipt.result, binding: { ...rawBinding, hub_session_id: toHubSessionId } },
+        },
+      }
+      : {}),
+  };
+}
+
 export function migrateCachedRemoteSessionEvents(
   runnerId: string,
   fromHubSessionId: string,
@@ -214,8 +314,10 @@ export function migrateCachedRemoteSessionEvents(
     sessionEventCache.delete(targetKey);
     totalCacheBytes = Math.max(0, totalCacheBytes - (target.estBytes ?? 0));
   }
-  setCachedRemoteSessionEvents(runnerId, toHubSessionId, source.events, 0, {
-    commands: source.commands,
+  const migratedEvents = source.events.map(ev => rewriteMigratedEvent(ev, fromHubSessionId, toHubSessionId));
+  const migratedCommands = source.commands.map(cmd => rewriteMigratedCommand(cmd, fromHubSessionId, toHubSessionId));
+  setCachedRemoteSessionEvents(runnerId, toHubSessionId, migratedEvents, 0, {
+    commands: migratedCommands,
     direct: source.direct,
     cursorMeta: { cursor: 0, lastPolledGlobalCursor: -1, replayEpoch: undefined },
     preserveHttpCursor: true,

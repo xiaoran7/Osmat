@@ -1,7 +1,8 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
+import type { RemoteCommandRecord, RemoteEventEnvelope, RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
+import { foldRemoteEvents } from '../src/lib/agenthubRemoteFold';
 import { enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
 import { takeOverIdleCodex } from '../src/lib/codexTakeover';
 import { buildConnectingSessionPlaceholder } from '../src/state/agentHubDiff';
@@ -81,9 +82,65 @@ describe('Codex handoff sibling bindings', () => {
     }
   });
 
-  it('upserts confirmed sibling ownerId and migrates cached transcript events without placeholder flash', async () => {
-    const ev = { seq: 1, runner_id: 'pc', hub_session_id: 'hub', ts: '2026-12-23T00:00:00Z', payload: { event: { type: 'user_message', text: 'hi' } } };
-    setCachedRemoteSessionEvents('pc', 'hub', [ev], 1);
+  it('upserts confirmed sibling ownerId and migrates cached transcript events with rewritten hub_session_id for foldRemoteEvents', async () => {
+    const snapEv: RemoteEventEnvelope = {
+      cursor: 1,
+      runner_id: 'pc',
+      payload: {
+        type: 'event',
+        event: {
+          kind: 'history/snapshot',
+          hub_session_id: 'hub',
+          binding: { ...binding, hub_session_id: 'hub', control_connected: false },
+          raw: {
+            params: {
+              items: [
+                { kind: 'message', role: 'user', id: 'user:turn-1', turn_id: 'turn-1', text: 'hi from preview' },
+                { kind: 'message', role: 'assistant', id: 'asst-1', turn_id: 'turn-1', text: 'hello from codex' },
+              ],
+            },
+          },
+        },
+      },
+    };
+    const deltaEv: RemoteEventEnvelope = {
+      cursor: 2,
+      runner_id: 'pc',
+      payload: {
+        type: 'event',
+        event: {
+          kind: 'item/completed',
+          hub_session_id: 'hub',
+          raw: { params: { turnId: 'turn-2', item: { type: 'agentMessage', id: 'asst-2', text: 'follow-up answer' } } },
+        },
+      },
+    };
+    const foreignEv: RemoteEventEnvelope = {
+      cursor: 3,
+      runner_id: 'pc',
+      payload: {
+        type: 'event',
+        event: {
+          kind: 'item/completed',
+          hub_session_id: 'other-hub',
+          raw: { params: { turnId: 'turn-9', item: { type: 'agentMessage', id: 'other-msg', text: 'foreign message' } } },
+        },
+      },
+    };
+    const cmd: RemoteCommandRecord = {
+      command: {
+        client_cmd_id: 'cmd-1',
+        hub_session_id: 'hub',
+        host_generation: 'g',
+        command: { action: 'send_prompt', prompt: { text: 'hi from preview' } },
+      },
+      receipt: {
+        client_cmd_id: 'cmd-1',
+        status: 'accepted',
+        result: { binding: { ...binding, hub_session_id: 'hub' } },
+      },
+    };
+    setCachedRemoteSessionEvents('pc', 'hub', [snapEv, deltaEv, foreignEv], 3, { commands: [cmd] });
     const data = await snapshot().json();
     data.runners[0].local_direct = true;
     data.runners[0].hello.discovery.candidates[0].title = 'Review';
@@ -109,7 +166,34 @@ describe('Codex handoff sibling bindings', () => {
       ?? buildConnectingSessionPlaceholder({ runnerId: 'pc', hubSessionId: 'owner' }, [localRunner]);
     expect(resolved).toMatchObject({ hubSessionId: 'owner', title: 'Review', controlConnected: true, providerSessionId: id, desktopActive: false });
     expect(sessionsRef.current.some(s => s.hubSessionId === 'owner' && s.controlConnected)).toBe(true);
-    expect(getCachedRemoteSessionEvents('pc', 'owner')).toMatchObject({ events: [ev], fetchedAt: 0, cursorMeta: { lastPolledGlobalCursor: -1 } });
+
+    const migrated = getCachedRemoteSessionEvents('pc', 'owner');
+    expect(migrated).toMatchObject({ fetchedAt: 0, cursorMeta: { cursor: 0, lastPolledGlobalCursor: -1 } });
+    expect(migrated?.events).toHaveLength(3);
+    expect((migrated?.events[0]?.payload.event as { hub_session_id?: string; binding?: { hub_session_id?: string } })).toMatchObject({
+      hub_session_id: 'owner',
+      binding: { hub_session_id: 'owner' },
+    });
+    expect((migrated?.events[1]?.payload.event as { hub_session_id?: string })).toMatchObject({ hub_session_id: 'owner' });
+    expect((migrated?.events[2]?.payload.event as { hub_session_id?: string })).toMatchObject({ hub_session_id: 'other-hub' });
+    expect(migrated?.commands[0]?.command.hub_session_id).toBe('owner');
+    expect(migrated?.commands[0]?.receipt?.result?.binding?.hub_session_id).toBe('owner');
+
+    // Verify foldRemoteEvents retains all migrated history for 'owner' and filters out unrelated hub_session_id frames.
+    const folded = foldRemoteEvents(migrated!.events, 'owner', migrated!.commands);
+    expect(folded.items.map(item => ({ kind: item.kind, text: item.text }))).toEqual([
+      { kind: 'user', text: 'hi from preview' },
+      { kind: 'assistant', text: 'hello from codex' },
+      { kind: 'assistant', text: 'follow-up answer' },
+    ]);
+
+    // Verify source cache entry was not mutated.
+    const source = getCachedRemoteSessionEvents('pc', 'hub');
+    expect((source?.events[0]?.payload.event as { hub_session_id?: string; binding?: { hub_session_id?: string } })).toMatchObject({
+      hub_session_id: 'hub',
+      binding: { hub_session_id: 'hub' },
+    });
+    expect(source?.commands[0]?.command.hub_session_id).toBe('hub');
     expect(migrateCachedRemoteSessionEvents('pc', 'hub', 'owner')).toBe(false);
   });
 });
