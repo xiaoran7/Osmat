@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 切换 AgentHub 账号、替换凭据或登出后旧账号仍绑定设备 FCM Token 导致跨账号推送串台的问题：`LoopbackV2Routes` 在 `/v1/config`、`/v1/agenthub/login`（仅新登录成功后）与 `/v1/agenthub/logout` 变更前捕获旧凭据，由 `OsmatPushManager` 以有界超时（1.5s）尽力发送 `POST /v3/remote/push/fcm/unregister`（保留 `agentHubFcmSyncEnabled` 开关，离线不阻塞）并调用 `resetAgentHubSyncState()` 递增同步代次；`OsmatPushManager.syncTokenToAgentHubAsync` 增加单飞与代次守卫防止旧线程覆盖指纹；`apps/web/src/state/androidPushSync.ts` 的 `syncAndroidFcmToHub` 新增 `hubSyncInFlightKey` 与 `hubSyncSeq` 围栏，避免强制同步或中途切换 `hubOrigin` 丢注册。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
