@@ -7,7 +7,17 @@
 ## [Unreleased]
 
 - 加固远端历史合并守卫（`mergeHistoryWithLiveEvents`）：检查 `merged` 中最后一个 `history/snapshot`（排除其后已保留在 `merged` 尾部的实时游标事件），防止迟到旧快照后紧跟 `turn/completed`/`error` 尾帧时误覆盖实时回复；同时拒绝非 `truncatedReset` 且 `live` 已有正文时的空快速恢复页，保留 `truncatedReset === true` 与 `replay_epoch` 变更重置语义（`apps/web/test/history-merge-guards.test.ts`）。
+- 修复 `mergeDedupedRemoteSessions` 合并本机 runner 快照时未对账缺失会话的问题：当 `liveRunnerId` 非空且 Cloud 列表中的本机 runner 会话未出现在 `liveSessions` 中（如 runner 重启或会话释放）时，保留原行及 `gateway_history` 元数据，同时将顶层与嵌套 `binding` 同步收敛为 `execution_state: 'idle'`、`control_connected: false`、`current_turn_id: null` 并更新 `host_generation`，其他 runner、已匹配会话及空 `liveRunnerId` 保持不变。
+- 修复 Web 端 `createAgentHubWakeController`（`apps/web/src/state/agentHubWake.ts`）在页面处于后台时丢弃 `online` 事件的问题：新增 `onlineWhileHidden` 锁存标志，后台发生网络恢复后即使在 3 秒内切回前台也立即以 `forceRevive: true`、`staleThresholdMs = 0` 复活远端 SSE 流（含 1 秒冷却尾随唤醒与二次隐藏合并），正常无断网短切后台仍保持 `20_000 ms` 阈值。
+- 修复原生运行流 `productRunStreamProcessor` 在 `approval_resolved` 省略 `approvalId`（或 `toolCallId` 为空）时因 `undefined === undefined` 误清除无关 `pendingApproval` 横幅的问题，并补充行为级回归测试。
+### 2026-12-23 · 组合框与浮层无障碍 Hook
 
+- 新增共享无障碍工具 `apps/web/src/utils/useAccessibleOverlay.ts`（`useComboboxAria`、`isImeComposingEvent`）并统一复用于 `#253` 的 `useComposerPopoverFocus` 焦点管理（补齐 `ContextUsageButton`、容器 `tabIndex={-1}` 回退及 IME 组合态守卫），补齐 `CommandPaletteModal`、`CheckpointsModal`、`ComposerSlashAndFileMenu`、本机与 AgentHub 远端双轨输入框及 Agent 选择器 `role="listbox"` 的 WCAG 2.2 组合框语义、分组结构与 `aria-pressed` 状态，并补充行为单元测试。
+### 2026-12-23 · AgentHub 跨账号隔离加固（代次守卫、长轮询即时中断与指纹校验）
+
+- Android `MobileNodeRelayWorker` 接入 `resetGeneration` 执行前/上报前双重代次守卫，复用 `AgentHubGatewayClient.proxyJson()` 的 `onAbortableConnection` 注册与清理机制在切号/停止时即时断开对应 socket，并新增有界 `command_id` 去重缓存（切号原子清空）。
+- Android `PcSessionContextSupport` 统一入口在折叠与 8 会话保留上限前先按 AgentHub `origin` 与 `authFingerprint` 过滤（含旧账号标签与无标签历史、兼容 `reset: true` 重置游标），`OnDeviceAgentRunner` 写入 `pc_control` 账号标签，`OnDeviceContextTools`、`SessionStoreSupport` 与 `OnDeviceAgentHelpers` 全链路透传账号域。
+- Desktop `/v1/product/settings` 在 AgentHub 网关地址或凭据变更时同步失效 `localRunnerDirect` 与 `runnerSidecar` 缓存；`index.ts` Tailnet 路由查询与 `routes-agenthub-v3.ts` `/hello` 绑定校验统一传入 `expectedAuthFingerprint`。
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
@@ -22,6 +32,11 @@
 - 修复远端消息未知回执重试沿用工作站重启前旧 `hostGeneration` 导致首击 409 `host_generation_mismatch` 的问题：`retryOptimisticPrompt` 与 `executeUnknownOutcomeRetry` 改为从同一 Runner 的在线快照解析最新 `hostGeneration`，保留原 `clientCmdId` 幂等去重、对账成功 `onReconciled` 收尾与确认回执后的匹配草稿清理（校验原会话与账号作用域避免跨会话误清），并在 202/再次未知回执/网络异常时刷新持久化 `retryCommand.hostGeneration`。
 
 - Magpie 配置校验与模型发现缓存加固：在 `MagpiePluginStore.updateConfig` 与 `/v1/plugins/magpie/config`（`PATCH`/`PUT`/`POST`）复用 `validateMagpieEndpoint`，拒绝 `:3430` 控制面、非 HTTP(S) 协议、公网明文 HTTP、非 HTTPS 下 Cloudflare Access 头及内嵌 URL 凭据（返回 HTTP `400`），保存归一化地址并在 `load`/`getPublicConfig` 中剥离历史配置内嵌凭据；将模型发现与按 `OsmatHubStore` 隔离的 `WeakMap` 仅正向缓存抽离至 `magpie-model-discovery.ts`（守住 `routes-v2.ts` 800 行门禁），缓存键纳入 `extraHeaders` 确定性摘要并按超时档位隔离在途去重，同时在 Magpie 插件配置保存成功后同步触发 `ctx.onConfigChanged` 以同时失效模型发现缓存与工具预览缓存。
+
+### 2026-12-23 · 欢迎页远端发起清理与未知回执重试围栏修复
+
+- 欢迎页远端发起草稿清理与导航解耦：`LaunchWorkspaceOptions` 新增 `onPromptDispatched` 回调，将 `submitRemoteWorkspaceLaunch` 的草稿、引用与图片清理抽离为单次幂等 helper 并在派发 `send_prompt` 或原子 `connect` 成功后触发（`onOpen` 仅负责会话跳转），复用 `clearQuotes(scope, onlyIds)` 与 `clearImageAttachments(scope, onlyIds)` 按已提交 ID 与作用域精准清理（保留点击发送后、受理前同作用域或切换后新增的引用、图片与草稿），且旧连接回调不清理新会话输入，保持 `connect` 失败时输入不丢失。
+- 未知回执重试代次、离线与目标围栏：`executeUnknownOutcomeRetry` 同时保留连接代次检查、离线拦截与对账成功回调 `onReconciled`，新增 `isConnectionCurrent` 与 `canRefreshActiveHistory` 围栏回调，并在 `retryOptimisticPrompt` 中校验 `activeConnectionEpochRef`、`navigationEpochRef` 与 `activeTargetRef`，防止重试期间切换会话误刷目标会话历史或在连接重置后写入过期状态。
 
 ### 2026-12-23 · 远端启动偏好按网关/账号作用域隔离与响应式重载
 

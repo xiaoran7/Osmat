@@ -490,6 +490,23 @@ export function submitRemoteWorkspaceLaunch(params: {
     : '';
   const submittedQuoteIds = store.quotes.map((q) => q.id);
   const submittedImageIds = attachedImages.map((img) => img.id);
+  let cleared = false;
+  const clearSubmittedInputs = () => {
+    if (cleared) return;
+    cleared = true;
+    const currentScopeKey = draftScopeKeyRef?.current ?? submittedScopeKey;
+    const clearLiveText = currentScopeKey === submittedScopeKey
+      && shouldClearSubmittedDraft(composerTextRef.current, submittedDraft);
+    clearAcceptedLocalDraft(submittedScopeKey, submittedDraft, currentScopeKey, composerTextRef);
+    if (clearLiveText) store.setComposerText('');
+    if (submittedQuoteIds.length > 0) store.clearQuotes(submittedScopeSessionId, submittedQuoteIds);
+    if (submittedImageIds.length > 0) {
+      if (store.clearImageAttachments) store.clearImageAttachments(submittedScopeSessionId, submittedImageIds);
+      else if (currentScopeKey === submittedScopeKey) {
+        for (const id of submittedImageIds) store.removeImageAttachment?.(id);
+      }
+    }
+  };
   launchingRemoteRef.current = true;
   setLaunchingRemote(true);
   void Promise.resolve()
@@ -497,20 +514,9 @@ export function submitRemoteWorkspaceLaunch(params: {
       agentHub.launchWorkspaceSession(runner, activeRemoteLaunch.workspacePath, activeRemoteLaunch.label, {
         agentType: activeRemoteAgentId,
         onOpen: (runnerId, hubId) => {
-          const currentScopeKey = draftScopeKeyRef?.current ?? submittedScopeKey;
-          const clearLiveText = currentScopeKey === submittedScopeKey
-            && shouldClearSubmittedDraft(composerTextRef.current, submittedDraft);
-          clearAcceptedLocalDraft(submittedScopeKey, submittedDraft, currentScopeKey, composerTextRef);
-          if (clearLiveText) store.setComposerText('');
-          if (submittedQuoteIds.length > 0) store.clearQuotes(submittedScopeSessionId, submittedQuoteIds);
-          if (submittedImageIds.length > 0) {
-            if (store.clearImageAttachments) store.clearImageAttachments(submittedScopeSessionId, submittedImageIds);
-            else if (currentScopeKey === submittedScopeKey) {
-              for (const id of submittedImageIds) store.removeImageAttachment?.(id);
-            }
-          }
           (onOpenRemoteSession ?? agentHub.selectRemoteSession)(runnerId, hubId);
         },
+        onPromptDispatched: clearSubmittedInputs,
         initialPrompt: preflight.initialPrompt,
         attachments: preflight.attachments,
         ...(remoteModelId ? { model: remoteModelId } : {}),
