@@ -28,29 +28,213 @@ export {
   type MarkdownBlockSplitResult,
 };
 
-export function stepStreamingMarkdownCache(
-  cache: { settledPrefix: string; settledBlocks: string[] },
-  rawContent: string,
-): { nextCache: { settledPrefix: string; settledBlocks: string[] }; blocks: string[] } {
-  // Always normalize CR/CRLF and LaTeX delimiters (`\(...\)`, `\[...\]`) into the same
-  // coordinate space before prefix slicing so offset lengths never drift during streaming.
-  const normalized = normalizeLatexDelimiters(normalizeMarkdownLineEndings(rawContent));
+export interface StreamingMarkdownCache {
+  settledPrefix: string;
+  settledBlocks: string[];
+  settledRawPrefix?: string;
+  settledRawLength?: number;
+}
 
-  if (cache.settledPrefix && normalized.startsWith(cache.settledPrefix)) {
-    const tailRaw = normalized.slice(cache.settledPrefix.length);
-    const tailSplit = splitMarkdownBlocksWithSettleOffset(tailRaw, true);
+const EMPTY_STREAMING_CACHE: StreamingMarkdownCache = {
+  settledPrefix: '',
+  settledBlocks: [],
+  settledRawPrefix: '',
+  settledRawLength: 0,
+};
+
+/**
+ * Maps a character offset in `normalizeLatexDelimiters(lfTail)` back to the exact
+ * character offset in `lfTail`. Returns `0` when settlement must be deferred (e.g.
+ * `targetNormOffset` falls inside a synthesized LaTeX replacement or past an unclosed
+ * delimiter that could still rewrite earlier blocks).
+ */
+function mapNormalizedLatexOffsetToLf(lfTail: string, targetNormOffset: number): number {
+  if (targetNormOffset <= 0) return 0;
+  if (!lfTail.includes('\\(') && !lfTail.includes('\\[')) {
+    return targetNormOffset <= lfTail.length ? targetNormOffset : 0;
+  }
+
+  const len = lfTail.length;
+  let i = 0;
+  let normPos = 0;
+  let atLineStart = true;
+
+  while (i < len && normPos < targetNormOffset) {
+    // Mirror `normalizeLatexDelimiters`: fenced code blocks are copied verbatim (1:1).
+    if (atLineStart) {
+      let ws = i;
+      while (ws < len && (lfTail[ws] === ' ' || lfTail[ws] === '\t')) ws += 1;
+      const ch = lfTail[ws];
+      if (ch === '`' || ch === '~') {
+        let run = ws;
+        while (run < len && lfTail[run] === ch) run += 1;
+        const fenceLen = run - ws;
+        if (fenceLen >= 3) {
+          const fence = ch.repeat(fenceLen);
+          const nl = lfTail.indexOf('\n', run);
+          if (nl === -1) {
+            const rem = len - i;
+            return targetNormOffset <= normPos + rem ? i + (targetNormOffset - normPos) : 0;
+          }
+          let scan = nl + 1;
+          let endPos = len;
+          while (scan <= len) {
+            const nextNl = lfTail.indexOf('\n', scan);
+            const lineEnd = nextNl === -1 ? len : nextNl;
+            const trimmed = lfTail.slice(scan, lineEnd).trim();
+            if (
+              trimmed.length >= fenceLen &&
+              trimmed.startsWith(fence) &&
+              /^[`~]+$/.test(trimmed)
+            ) {
+              endPos = nextNl === -1 ? len : nextNl + 1;
+              break;
+            }
+            if (nextNl === -1) break;
+            scan = nextNl + 1;
+          }
+          const spanLen = endPos - i;
+          if (targetNormOffset <= normPos + spanLen) {
+            return i + (targetNormOffset - normPos);
+          }
+          normPos += spanLen;
+          i = endPos;
+          atLineStart = true;
+          continue;
+        }
+      }
+    }
+
+    const ch = lfTail[i]!;
+    // Mirror `normalizeLatexDelimiters`: inline code spans are copied verbatim (1:1).
+    if (ch === '`') {
+      let ticks = 1;
+      while (i + ticks < len && lfTail[i + ticks] === '`') ticks += 1;
+      const delim = '`'.repeat(ticks);
+      const close = lfTail.indexOf(delim, i + ticks);
+      if (close !== -1) {
+        const endPos = close + ticks;
+        const spanLen = endPos - i;
+        if (targetNormOffset <= normPos + spanLen) {
+          return i + (targetNormOffset - normPos);
+        }
+        normPos += spanLen;
+        i = endPos;
+        atLineStart = false;
+        continue;
+      }
+    }
+
+    if (ch === '\\' && i + 1 < len) {
+      const next = lfTail[i + 1]!;
+      if (next === '(') {
+        const close = lfTail.indexOf('\\)', i + 2);
+        if (close !== -1 && !lfTail.slice(i + 2, close).includes('\n\n')) {
+          const inner = lfTail.slice(i + 2, close).trim();
+          if (inner.length > 0) {
+            const outLen = inner.length + 2; // `$${inner}$`
+            if (targetNormOffset < normPos + outLen) return 0;
+            normPos += outLen;
+            i = close + 2;
+            atLineStart = false;
+            continue;
+          }
+        } else if (close === -1) {
+          const nextBlank = lfTail.indexOf('\n\n', i + 2);
+          if (nextBlank === -1 || normPos + (nextBlank + 2 - i) > targetNormOffset) {
+            return 0;
+          }
+        }
+      } else if (next === '[') {
+        const close = lfTail.indexOf('\\]', i + 2);
+        if (close === -1) return 0;
+        const inner = lfTail.slice(i + 2, close).trim();
+        if (inner.length > 0) {
+          const outLen = inner.length + 8; // `\n$$\n${inner}\n$$\n`
+          if (targetNormOffset <= normPos + outLen) return 0;
+          normPos += outLen;
+          i = close + 2;
+          atLineStart = false;
+          continue;
+        }
+      }
+    }
+
+    normPos += 1;
+    atLineStart = ch === '\n';
+    i += 1;
+  }
+
+  return normPos === targetNormOffset ? i : 0;
+}
+
+/**
+ * Maps a character offset in `normalizeMarkdownLineEndings(rawTail)` back to `rawTail`.
+ * Defers settlement (`0`) if the boundary lands on a trailing `\r` at the end of `rawTail`
+ * so a chunk boundary splitting `\r\n` across two deltas never settles prematurely.
+ */
+function mapLfOffsetToRaw(rawTail: string, lfOffset: number): number {
+  if (lfOffset <= 0) return 0;
+  if (rawTail.indexOf('\r') === -1) {
+    return lfOffset <= rawTail.length ? lfOffset : 0;
+  }
+  const len = rawTail.length;
+  let rawPos = 0;
+  let lfPos = 0;
+  while (rawPos < len && lfPos < lfOffset) {
+    if (rawTail.charCodeAt(rawPos) === 13 && rawPos + 1 < len && rawTail.charCodeAt(rawPos + 1) === 10) {
+      rawPos += 2;
+    } else {
+      rawPos += 1;
+    }
+    lfPos += 1;
+  }
+  if (lfPos !== lfOffset) return 0;
+  if (rawPos === len && rawTail.charCodeAt(rawPos - 1) === 13) return 0;
+  return rawPos;
+}
+
+function mapNormalizedOffsetToRaw(rawTail: string, lfTail: string, targetNormOffset: number): number {
+  const lfOffset = mapNormalizedLatexOffsetToLf(lfTail, targetNormOffset);
+  if (lfOffset <= 0) return 0;
+  return mapLfOffsetToRaw(rawTail, lfOffset);
+}
+
+export function stepStreamingMarkdownCache(
+  cache: StreamingMarkdownCache,
+  rawContent: string,
+): { nextCache: StreamingMarkdownCache; blocks: string[] } {
+  const settledRawPrefix = cache.settledRawPrefix ?? '';
+  const settledRawLength = cache.settledRawLength ?? settledRawPrefix.length;
+
+  if (
+    settledRawLength > 0 &&
+    settledRawPrefix.length === settledRawLength &&
+    rawContent.length >= settledRawLength &&
+    rawContent.slice(0, settledRawLength) === settledRawPrefix
+  ) {
+    const rawTail = rawContent.slice(settledRawLength);
+    const lfTail = normalizeMarkdownLineEndings(rawTail);
+    const normalizedTail = normalizeLatexDelimiters(lfTail);
+    const tailSplit = splitMarkdownBlocksWithSettleOffset(normalizedTail, true);
     if (tailSplit.settledOffset > 0) {
-      const newlySettled = tailSplit.blocks.slice(0, tailSplit.settledCount);
-      const nextSettledBlocks = cache.settledBlocks.concat(newlySettled);
-      const nextCache = {
-        settledPrefix: cache.settledPrefix + tailRaw.slice(0, tailSplit.settledOffset),
-        settledBlocks: nextSettledBlocks,
-      };
-      const activeTail = tailSplit.blocks.slice(tailSplit.settledCount);
-      return {
-        nextCache,
-        blocks: activeTail.length > 0 ? nextSettledBlocks.concat(activeTail) : nextSettledBlocks,
-      };
+      const rawDelta = mapNormalizedOffsetToRaw(rawTail, lfTail, tailSplit.settledOffset);
+      if (rawDelta > 0) {
+        const newlySettled = tailSplit.blocks.slice(0, tailSplit.settledCount);
+        const nextSettledBlocks = cache.settledBlocks.concat(newlySettled);
+        const nextSettledRawLength = settledRawLength + rawDelta;
+        const nextCache: StreamingMarkdownCache = {
+          settledPrefix: cache.settledPrefix + normalizedTail.slice(0, tailSplit.settledOffset),
+          settledBlocks: nextSettledBlocks,
+          settledRawPrefix: rawContent.slice(0, nextSettledRawLength),
+          settledRawLength: nextSettledRawLength,
+        };
+        const activeTail = tailSplit.blocks.slice(tailSplit.settledCount);
+        return {
+          nextCache,
+          blocks: activeTail.length > 0 ? nextSettledBlocks.concat(activeTail) : nextSettledBlocks,
+        };
+      }
     }
     return {
       nextCache: cache,
@@ -58,15 +242,24 @@ export function stepStreamingMarkdownCache(
     };
   }
 
+  const lfFull = normalizeMarkdownLineEndings(rawContent);
+  const normalized = normalizeLatexDelimiters(lfFull);
   const fullSplit = splitMarkdownBlocksWithSettleOffset(normalized, true);
-  const nextCache =
-    fullSplit.settledOffset > 0
-      ? {
+  if (fullSplit.settledOffset > 0) {
+    const settledRawOffset = mapNormalizedOffsetToRaw(rawContent, lfFull, fullSplit.settledOffset);
+    if (settledRawOffset > 0) {
+      return {
+        nextCache: {
           settledPrefix: normalized.slice(0, fullSplit.settledOffset),
           settledBlocks: fullSplit.blocks.slice(0, fullSplit.settledCount),
-        }
-      : { settledPrefix: '', settledBlocks: [] };
-  return { nextCache, blocks: fullSplit.blocks };
+          settledRawPrefix: rawContent.slice(0, settledRawOffset),
+          settledRawLength: settledRawOffset,
+        },
+        blocks: fullSplit.blocks,
+      };
+    }
+  }
+  return { nextCache: EMPTY_STREAMING_CACHE, blocks: fullSplit.blocks };
 }
 
 const MAX_MD_BLOCK_CACHE = 256;
@@ -101,14 +294,11 @@ export const MarkdownView = memo(function MarkdownView({
   keyPrefix?: string;
   isStreaming?: boolean;
 }) {
-  const streamCacheRef = useRef<{ settledPrefix: string; settledBlocks: string[] }>({
-    settledPrefix: '',
-    settledBlocks: [],
-  });
+  const streamCacheRef = useRef<StreamingMarkdownCache>(EMPTY_STREAMING_CACHE);
 
   const blocks = useMemo(() => {
     if (!isStreaming) {
-      streamCacheRef.current = { settledPrefix: '', settledBlocks: [] };
+      streamCacheRef.current = EMPTY_STREAMING_CACHE;
       return getCachedMarkdownBlocks(content);
     }
     const { nextCache, blocks: nextBlocks } = stepStreamingMarkdownCache(streamCacheRef.current, content);
