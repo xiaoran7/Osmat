@@ -7,7 +7,7 @@ import { useEffect, type Dispatch, type RefObject, type SetStateAction } from 'r
 import { consumeTopOverlayBack } from '../components/Primitives';
 import type { OsmatProductStore } from '../types/product';
 import type { PrimaryStageId } from './experienceContinuity';
-import { resolveGlobalShortcutAction } from './globalShortcutGuard';
+import { handleGlobalEscapePrecheck, resolveGlobalShortcutAction } from './globalShortcutGuard';
 
 export interface UseAppGlobalShortcutsOptions {
   storeRef: RefObject<OsmatProductStore>;
@@ -37,14 +37,7 @@ export function useAppGlobalShortcuts({
       const s = storeRef.current;
 
       if (event.key === 'Escape') {
-        if (event.defaultPrevented || event.isComposing) return;
-        if (consumeTopOverlayBack()) {
-          event.preventDefault();
-          return;
-        }
-        if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) {
-          return;
-        }
+        if (handleGlobalEscapePrecheck(event, consumeTopOverlayBack)) return;
         if (shortcutsModalOpen) {
           event.preventDefault();
           setShortcutsModalOpen(false);

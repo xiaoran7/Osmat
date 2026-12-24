@@ -46,6 +46,8 @@ export interface RemoteDesktopCanvasSurfaceProps {
 }
 
 const TOUCH_THROTTLE_MS = 55;
+const DESKTOP_DRAG_MOVE_THROTTLE_MS = 45;
+const DESKTOP_HOVER_MOVE_THROTTLE_MS = 110;
 
 export function RemoteDesktopCanvasSurface({
   canvasRef,
@@ -59,8 +61,11 @@ export function RemoteDesktopCanvasSurface({
   const multiTouchRef = useRef(false);
   const draggingRef = useRef(false);
   const dragButtonRef = useRef<RunnerMouseButton>('left');
+  const activePointerIdRef = useRef<number | null>(null);
   const lastNormPtRef = useRef<{ x: number; y: number } | null>(null);
   const lastMoveSentAtRef = useRef(0);
+  const pendingDesktopMoveRef = useRef<{ x: number; y: number } | null>(null);
+  const desktopMoveTimerRef = useRef<number | null>(null);
   const pendingTouchRef = useRef<PendingTouchDispatch>(createPendingTouchDispatch());
   const trailingFlushTimerRef = useRef<number | null>(null);
   const lastDesktopWheelSentAtRef = useRef(0);
@@ -131,6 +136,52 @@ export function RemoteDesktopCanvasSurface({
       }
     },
     [mapClientToNorm, onSendInput],
+  );
+
+  const releaseActivePointerCapture = useCallback(
+    (target?: HTMLCanvasElement | null) => {
+      const pointerId = activePointerIdRef.current;
+      activePointerIdRef.current = null;
+      if (pointerId === null) return;
+      const el = target ?? canvasRef.current;
+      if (el?.hasPointerCapture?.(pointerId)) {
+        el.releasePointerCapture?.(pointerId);
+      }
+    },
+    [canvasRef],
+  );
+
+  const clearDesktopMoveTimer = useCallback(() => {
+    if (desktopMoveTimerRef.current !== null) {
+      window.clearTimeout(desktopMoveTimerRef.current);
+      desktopMoveTimerRef.current = null;
+    }
+  }, []);
+
+  const resetPendingDesktopMove = useCallback(() => {
+    clearDesktopMoveTimer();
+    pendingDesktopMoveRef.current = null;
+  }, [clearDesktopMoveTimer]);
+
+  const flushPendingDesktopMove = useCallback(() => {
+    clearDesktopMoveTimer();
+    const pending = pendingDesktopMoveRef.current;
+    pendingDesktopMoveRef.current = null;
+    if (!pending) return;
+    lastMoveSentAtRef.current = performance.now();
+    lastNormPtRef.current = pending;
+    onSendInput({ kind: 'move', x: pending.x, y: pending.y });
+  }, [clearDesktopMoveTimer, onSendInput]);
+
+  const scheduleDesktopMoveFlush = useCallback(
+    (delayMs: number) => {
+      if (desktopMoveTimerRef.current !== null) return;
+      desktopMoveTimerRef.current = window.setTimeout(() => {
+        desktopMoveTimerRef.current = null;
+        flushPendingDesktopMove();
+      }, Math.max(1, Math.ceil(delayMs)));
+    },
+    [flushPendingDesktopMove],
   );
 
   const clearTrailingTouchTimer = useCallback(() => {
@@ -220,12 +271,14 @@ export function RemoteDesktopCanvasSurface({
   }, [dispatchTouchActions]);
 
   const cancelPendingInputs = useCallback(() => {
+    resetPendingDesktopMove();
     resetPendingDesktopWheel();
     resetPendingTouchState();
-  }, [resetPendingDesktopWheel, resetPendingTouchState]);
+  }, [resetPendingDesktopMove, resetPendingDesktopWheel, resetPendingTouchState]);
 
   const releaseAllInputs = useCallback(() => {
     cancelPendingInputs();
+    releaseActivePointerCapture();
     if (draggingRef.current) {
       draggingRef.current = false;
       if (lastNormPtRef.current) {
@@ -238,7 +291,7 @@ export function RemoteDesktopCanvasSurface({
       }
     }
     flushDirectTouchDrag();
-  }, [cancelPendingInputs, flushDirectTouchDrag, onSendInput]);
+  }, [cancelPendingInputs, flushDirectTouchDrag, onSendInput, releaseActivePointerCapture]);
 
   const releaseAllInputsRef = useRef(releaseAllInputs);
   releaseAllInputsRef.current = releaseAllInputs;
@@ -256,14 +309,22 @@ export function RemoteDesktopCanvasSurface({
   }, [flushDirectTouchDrag, flushPendingTouchActions, gestureMode]);
 
   useEffect(() => {
-    const onMouseUp = () => {
+    const onMouseUp = (e?: MouseEvent) => {
       if (!draggingRef.current) return;
+      resetPendingDesktopMove();
+      releaseActivePointerCapture();
       draggingRef.current = false;
-      if (lastNormPtRef.current) {
+      const mapped =
+        e && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)
+          ? mapClientToNorm(e.clientX, e.clientY)
+          : null;
+      const pt = mapped ?? lastNormPtRef.current;
+      if (pt) {
+        lastNormPtRef.current = pt;
         onSendInput({
           kind: 'mouseup',
-          x: lastNormPtRef.current.x,
-          y: lastNormPtRef.current.y,
+          x: pt.x,
+          y: pt.y,
           button: dragButtonRef.current,
         });
       }
@@ -276,13 +337,23 @@ export function RemoteDesktopCanvasSurface({
     window.addEventListener('blur', onBlur);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      clearDesktopMoveTimer();
       clearDesktopWheelTimer();
       clearTrailingTouchTimer();
       window.removeEventListener('mouseup', onMouseUp);
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [clearDesktopWheelTimer, clearTrailingTouchTimer, onSendInput, releaseAllInputs]);
+  }, [
+    clearDesktopMoveTimer,
+    clearDesktopWheelTimer,
+    clearTrailingTouchTimer,
+    mapClientToNorm,
+    onSendInput,
+    releaseActivePointerCapture,
+    releaseAllInputs,
+    resetPendingDesktopMove,
+  ]);
 
   useImperativeHandle(
     surfaceControlRef,
@@ -402,6 +473,14 @@ export function RemoteDesktopCanvasSurface({
           const pt = mapClientToNorm(e.clientX, e.clientY);
           if (!pt) return;
           flushPendingDesktopWheel();
+          resetPendingDesktopMove();
+          if (typeof e.pointerId === 'number') {
+            if (activePointerIdRef.current !== null && activePointerIdRef.current !== e.pointerId) {
+              releaseActivePointerCapture(e.currentTarget);
+            }
+            activePointerIdRef.current = e.pointerId;
+            e.currentTarget?.setPointerCapture?.(e.pointerId);
+          }
           const btn = mapDomButtonToRunner(e.button);
           lastNormPtRef.current = pt;
           draggingRef.current = true;
@@ -410,11 +489,18 @@ export function RemoteDesktopCanvasSurface({
         }}
         onPointerMove={(e) => {
           if (e.pointerType === 'touch') return;
-          const now = performance.now();
-          const minGap = draggingRef.current ? 45 : 110;
-          if (now - lastMoveSentAtRef.current < minGap) return;
           const pt = mapClientToNorm(e.clientX, e.clientY);
           if (!pt) return;
+          const now = performance.now();
+          const minGap = draggingRef.current ? DESKTOP_DRAG_MOVE_THROTTLE_MS : DESKTOP_HOVER_MOVE_THROTTLE_MS;
+          const elapsed = now - lastMoveSentAtRef.current;
+          if (elapsed < minGap) {
+            pendingDesktopMoveRef.current = pt;
+            scheduleDesktopMoveFlush(minGap - elapsed);
+            return;
+          }
+          clearDesktopMoveTimer();
+          pendingDesktopMoveRef.current = null;
           lastMoveSentAtRef.current = now;
           lastNormPtRef.current = pt;
           onSendInput({ kind: 'move', x: pt.x, y: pt.y });
@@ -422,8 +508,11 @@ export function RemoteDesktopCanvasSurface({
         onPointerUp={(e) => {
           if (e.pointerType === 'touch') return;
           flushPendingDesktopWheel();
+          const fallbackPt = pendingDesktopMoveRef.current ?? lastNormPtRef.current;
+          resetPendingDesktopMove();
+          releaseActivePointerCapture(e.currentTarget);
           if (!draggingRef.current) return;
-          const pt = mapClientToNorm(e.clientX, e.clientY);
+          const pt = mapClientToNorm(e.clientX, e.clientY) ?? fallbackPt;
           const btn = mapDomButtonToRunner(e.button);
           draggingRef.current = false;
           if (!pt) return;

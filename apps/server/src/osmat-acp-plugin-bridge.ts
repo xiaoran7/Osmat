@@ -524,6 +524,7 @@ async function handleRequest(req) {
       let buf = '';
       let evName = '';
       let abortedExternally = false;
+      let runDone = false;
       const processSseLine = async (rawLine) => {
         const line = rawLine.trimEnd();
         if (!line) { evName = ''; return; }
@@ -581,6 +582,8 @@ async function handleRequest(req) {
               if (!runState.cancelled && !ac.signal.aborted) throw denyErr;
             }
           }
+        } else if (evType === 'run_done') {
+          runDone = true;
         } else if (evType === 'run_error') {
           if (payload?.aborted === true) {
             abortedExternally = true;
@@ -617,7 +620,13 @@ async function handleRequest(req) {
           }
         }
       }
-      sendRes(id, { stopReason: (ac.signal.aborted || runState.cancelled || abortedExternally) ? 'cancelled' : 'end_turn', sessionId: addPrefix(sid) });
+      if (ac.signal.aborted || runState.cancelled || abortedExternally) {
+        sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) });
+      } else if (!runDone) {
+        sendErr(id, -32000, 'Osmat stream ended before run_done');
+      } else {
+        sendRes(id, { stopReason: 'end_turn', sessionId: addPrefix(sid) });
+      }
     } catch (err) {
       if (ac.signal.aborted || runState.cancelled) { sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) }); }
       else { sendErr(id, -32000, err instanceof Error ? err.message : String(err)); }

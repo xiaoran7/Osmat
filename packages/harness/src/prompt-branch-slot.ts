@@ -14,7 +14,8 @@ function countDirectChildren(entries: readonly SessionTreeEntry[], parentId: str
 
 /**
  * Tracks the active branch prompt-cache slot across a single `runAdaptiveAgentLoop` execution:
- * - Preserves pre-fork and sibling branch slots on compaction or mid-run tool discovery.
+ * - Preserves pre-fork and sibling branch slots on compaction or mid-run prompt configuration
+ *   changes (tool discovery, skill edits, or OMO-DAG model switches).
  * - Advances the slot tip to the new leaf on exit so consecutive turns hit the cache without
  *   accumulating stale linear keys or evicting sibling branches.
  */
@@ -36,7 +37,7 @@ export function createBranchPromptSlotTracker(params: {
     hasCurrent(): boolean {
       return promptCache.has(sessionId, activeBranchKey);
     },
-    detachForToolChange(entries: readonly SessionTreeEntry[], currentLeafId: string | null): void {
+    detachForPromptChange(entries: readonly SessionTreeEntry[], currentLeafId: string | null): void {
       if (detached) return;
       const nextKey = deriveBranchPromptKey(entries, currentLeafId);
       if (nextKey !== startBranchKey) {
