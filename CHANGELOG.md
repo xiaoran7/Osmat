@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `@file` 工作区文件补全缓存竞态与离线缓存毒化问题：`createWorkspaceFilesCacheController` 拆分 `workspaceEpoch`、`rootReqSeq`、`inFlightRootKey` 与按子目录隔离的 `subDirSeqs` 并在根扫描完成时按 `path` 合并去重，防止首扫期间快速输入 `@dir/` 丢弃根目录文件树或重复发起根扫描；`fetchProductWorkspaceFiles` 与 `listWorkspaceTree` 新增可选 `throwOnError` 选项（默认 `false` 保持既有调用方兼容），`useComposerAutocompleteController` 将 `store.connectionMode` 纳入 `cacheKey`，使离线/超时不锁定空缓存且重连后自动重新加载。
+
 - 修复草稿持久化 `useDraftPersistence`（`apps/web/src/utils/experienceContinuity.ts`）每次按键重复拆装 `pagehide`/`visibilitychange`/释放前刷新监听及挂载即无条件写盘的问题，并在 `writeSessionDraft` / `migrateSessionDraft` 中先删后写提升最近编辑草稿至 LRU 队尾（命中队尾且文本未变时跳过写盘），避免 36 条上限误淘汰正在编辑的旧会话草稿。
 
 - 修复 Web 端语音听写（`apps/web/src/utils/dictation.ts` 与 `apps/web/src/components/ComposerToolbar.tsx`）两项缺陷：自然停顿触发 `onspeechend -> onend` 或 `onerror('no-speech')` 时若已捕获非空预览文本则直接提交而非丢弃为 `no-speech`，`processing` 阶段存在非空预览时保持"完成"按钮可用，并为 `dictationLanguage` 增加 `parseLocaleTag` 与空值守卫以跳过畸形 `navigator.languages` 标签并回退至默认区域语言（本机与 AgentHub 远端双轨输入框共用，不影响 Android/Windows 原生听写）。

@@ -485,13 +485,14 @@ export function useProductStoreAux(params: {
 
   const browseWorkspaceDir = useCallback((path?: string) => browseProductDirectory(path), []);
   const listWorkspaceTree = useCallback(
-    (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void; signal?: AbortSignal }) =>
+    (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void; signal?: AbortSignal; throwOnError?: boolean }) =>
       fetchProductWorkspaceFiles(
         opts?.workspacePath !== undefined ? opts.workspacePath : selectedWorkspacePath,
         subPath,
         opts?.recursive,
         opts?.onTruncated,
         opts?.signal,
+        opts?.throwOnError,
       ),
     [selectedWorkspacePath],
   );
