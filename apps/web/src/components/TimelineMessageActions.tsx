@@ -15,8 +15,10 @@ import { labelDagCategory, labelDagStatus } from '../utils/copyLabels';
 import { getActiveCssZoom } from '../utils/tauriHostBridge';
 import {
   IconArrowDown,
+  IconBranch,
   IconCheck,
   IconCopy,
+  IconEdit,
   IconMoreHorizontal,
   IconRefresh,
 } from './Icons';
@@ -54,8 +56,12 @@ function messageMenuStyle(anchor: DOMRect, align: 'start' | 'end') {
   };
 }
 
-export function MessageMoreMenu({ isEn, align, buttonClass, timestampLabel, modelLabel, retry, retryDisabled, children }: {
+export function MessageMoreMenu({
+  isEn, align, buttonClass, timestampLabel, modelLabel, edit, editDisabled, branch, branchDisabled, branchLabel, retry, retryDisabled, children,
+}: {
   isEn: boolean; align: 'start' | 'end'; buttonClass: string; timestampLabel?: string; modelLabel?: string;
+  edit?: () => void; editDisabled?: boolean;
+  branch?: () => void; branchDisabled?: boolean; branchLabel?: string;
   retry?: () => void; retryDisabled?: boolean;
   children?: ReactNode;
 }) {
@@ -107,6 +113,16 @@ export function MessageMoreMenu({ isEn, align, buttonClass, timestampLabel, mode
             </div>
           ) : null}
           {children}
+          {edit ? (
+            <button type="button" className="msg-more-item" disabled={editDisabled} onClick={() => { setAnchor(null); edit(); }}>
+              <IconEdit size={13} /><span>{isEn ? 'Edit' : '编辑'}</span>
+            </button>
+          ) : null}
+          {branch ? (
+            <button type="button" className="msg-more-item" disabled={branchDisabled} onClick={() => { setAnchor(null); branch(); }}>
+              <IconBranch size={13} /><span>{branchLabel ?? (isEn ? 'Branch here' : '从此处分支')}</span>
+            </button>
+          ) : null}
           {retry ? (
             <button type="button" className="msg-more-item" disabled={retryDisabled} onClick={() => { setAnchor(null); retry(); }}>
               <IconRefresh size={13} /><span>{isEn ? 'Retry' : '重试'}</span>
@@ -125,7 +141,7 @@ interface MessageActionRowProps {
   onBranchEntry?: (entryId: string) => void;
   onSendToDovet?: () => Promise<boolean>;
   onRegenerate?: () => void;
-  onEditResend?: () => void;
+  onEditResend?: (entryId: string, content: string) => void;
   onRetry?: () => void;
   onRetryEntry?: (entryId: string, content: string) => void;
   branchSiblingInfo?: BranchSiblingInfo | null;
@@ -166,8 +182,8 @@ function areMessageActionRowPropsEqual(prev: MessageActionRowProps, next: Messag
 }
 
 export const MessageActionRow = memo(function MessageActionRow({
-  content, quoteLabel, entryId, onQuote: _onQuote, onBranchEntry: _onBranchEntry,
-  onSendToDovet: _onSendToDovet, onRegenerate, onEditResend: _onEditResend, onRetry, onRetryEntry,
+  content, quoteLabel, entryId, onQuote: _onQuote, onBranchEntry,
+  onSendToDovet: _onSendToDovet, onRegenerate, onEditResend, onRetry, onRetryEntry,
   branchSiblingInfo, onSwitchBranch, align = 'start', timestampLabel, modelLabel, retryDisabled = false, compact = false,
 }: MessageActionRowProps) {
   const { locale, t } = useI18n();
@@ -184,12 +200,27 @@ export const MessageActionRow = memo(function MessageActionRow({
   }, []);
 
   const hasContent = /\S/.test(content);
+  const editDisabled = retryDisabled || !hasContent;
+  const branchDisabled = retryDisabled || !hasContent;
+  const editLabel = isEn ? 'Edit' : '编辑';
+  const editHandler = useMemo(() => {
+    if (!onEditResend) return undefined;
+    return () => {
+      if (!editDisabled) onEditResend(entryId, content);
+    };
+  }, [onEditResend, editDisabled, entryId, content]);
+  const branchHandler = useMemo(() => {
+    if (!onBranchEntry) return undefined;
+    return () => {
+      if (!branchDisabled) onBranchEntry(entryId);
+    };
+  }, [onBranchEntry, branchDisabled, entryId]);
   const retryHandler = useMemo(() => {
     if (onRetryEntry) return () => onRetryEntry(entryId, content);
     return onRetry ?? onRegenerate;
   }, [onRetryEntry, onRetry, onRegenerate, entryId, content]);
   const hasMeta = Boolean(timestampLabel || modelLabel);
-  const showMoreMenu = Boolean(retryHandler || hasMeta || compact);
+  const showMoreMenu = Boolean(retryHandler || branchHandler || (compact && editHandler) || hasMeta || compact);
   const actions = (
     <>
       {branchSiblingInfo && branchSiblingInfo.total > 1 && onSwitchBranch ? (
@@ -232,14 +263,38 @@ export const MessageActionRow = memo(function MessageActionRow({
           {compact && (copied ? t.copiedBtn : t.copyBtn)}
         </button>
       ) : null}
+      {!compact && editHandler ? (
+        <button
+          type="button"
+          className="msg-action-btn is-icon-only"
+          disabled={editDisabled}
+          aria-label={editLabel}
+          title={editLabel}
+          onClick={editHandler}
+        >
+          <IconEdit size={15} />
+        </button>
+      ) : null}
     </>
   );
   return (
     <div className={`msg-action-row${align === 'end' ? ' is-align-end' : ''}`}>
       {!compact && actions}
       {showMoreMenu ? (
-        <MessageMoreMenu isEn={isEn} align={align} buttonClass="msg-action-btn is-icon-only"
-          timestampLabel={timestampLabel} modelLabel={modelLabel} retry={retryHandler} retryDisabled={retryDisabled}>
+        <MessageMoreMenu
+          isEn={isEn}
+          align={align}
+          buttonClass="msg-action-btn is-icon-only"
+          timestampLabel={timestampLabel}
+          modelLabel={modelLabel}
+          edit={compact ? editHandler : undefined}
+          editDisabled={editDisabled}
+          branch={branchHandler}
+          branchDisabled={branchDisabled}
+          branchLabel={t.branchBtn}
+          retry={retryHandler}
+          retryDisabled={retryDisabled}
+        >
           {compact && actions}
         </MessageMoreMenu>
       ) : null}
