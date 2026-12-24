@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 流式代码块跳过语法高亮与缓存写入：修复 `FencedCodeBlock`（`apps/web/src/components/MarkdownCodeAndBlocks.tsx`）在 `isStreaming` 期间每次增量更新均触发 `getCachedHighlightedTokens` / `highlightCodeTokens` 正则扫描并挤占全局 128 槽 `highlightTokensCache` 的问题；流式阶段直接以纯文本渲染（保留复制、换行切换、`findQuery` 检索高亮与 `diff` 行渲染），在闭合围栏到达或流结束时仅执行一次缓存高亮，补充回归测试（`apps/web/test/perf-rendering-isolation.test.ts`）。
+
 ### 2026-12-23 · Magpie 脱敏凭据保护、主端点切换、强刷缓存驱逐与双端一致性修复
 
 - 修复 `PATCH /v1/plugins/magpie/config`、`POST /v1/plugins/magpie/probe` 与 `MagpiePluginStore.updateConfig` 未忽略含 `••••` 的脱敏占位符导致覆盖真实 `apiKey`/`cfClientSecret` 并触发 Undici `ByteString` 异常（HTTP 502）的问题，统一复用 `isMaskedApiKeyPlaceholder`。
