@@ -503,7 +503,7 @@ class AgentHubGatewayClient(
             }
             if (invalidSseErr != null) {
                 headersWritten = true
-                writeRawJson(clientOutput, 502, invalidSseErr, loopbackHost, boundPort)
+                writeRawJson(clientOutput, if (desktopPath == null) 502 else 501, invalidSseErr, loopbackHost, boundPort)
                 return
             }
             val replayEpoch = conn.getHeaderField("x-agenthub-replay-epoch")?.trim()?.takeIf { it.isNotEmpty() }

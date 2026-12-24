@@ -63,7 +63,9 @@ class DesktopStreamProxyTest {
     @Test
     fun reportsAGatewayWithoutVideoAsUnsupported() {
         val (_, response) = relay("text/html", "<html></html>".toByteArray())
-        assertTrue(String(response, StandardCharsets.UTF_8).contains("\"desktop_stream_unsupported\""))
+        val text = String(response, StandardCharsets.UTF_8)
+        assertTrue(text, text.startsWith("HTTP/1.1 501 "))
+        assertTrue(text, text.contains("\"desktop_stream_unsupported\""))
     }
 
     @Test
