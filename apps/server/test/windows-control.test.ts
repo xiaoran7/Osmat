@@ -1,15 +1,51 @@
+import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { dispatchDesktopTool } from '@osmat/harness';
-import { ControlBrowser, ControlBrowserError, findControlBrowser } from '../src/control-browser.js';
+import {
+  ControlBrowser,
+  ControlBrowserError,
+  findControlBrowser,
+  resetControlBrowserCacheForTest,
+} from '../src/control-browser.js';
 import { formatControlError, handleControlMcpLine } from '../src/control-mcp.js';
 import { DesktopNativeBridge } from '../src/desktop-bridge.js';
 import { createDesktopHandlers } from '../src/production-executors.js';
 import { LocalOsmatRunnerDirectClient } from '../src/local-runner-direct.js';
+
+const { execFileMock, setRealExecFile, resetExecFileMock } = vi.hoisted(() => {
+  let realExecFile: typeof execFile | undefined;
+  const mock = vi.fn((...args: Parameters<typeof execFile>) => realExecFile!(...args));
+  return {
+    execFileMock: mock,
+    setRealExecFile: (fn: typeof execFile) => {
+      realExecFile = fn;
+    },
+    resetExecFileMock: () => {
+      mock.mockReset();
+      mock.mockImplementation((...args: Parameters<typeof execFile>) => realExecFile!(...args));
+    },
+  };
+});
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  setRealExecFile(actual.execFile);
+  resetExecFileMock();
+  return { ...actual, execFile: execFileMock };
+});
+
+beforeEach(() => {
+  resetControlBrowserCacheForTest();
+});
+
+afterEach(() => {
+  resetControlBrowserCacheForTest();
+});
 
 it('checks the selected local session only and hides unrelated Runner data', async () => {
   const fetchImpl = vi.fn(async () => Response.json({
@@ -57,19 +93,142 @@ it('rejects malformed actuation before invoking the driver while preserving an e
   }
 });
 
-it('respects explicit browser paths including spaces and rejects relative or missing executables', () => {
+it('respects explicit browser paths including spaces and rejects relative or missing executables', async () => {
   const dir = mkdtempSync(join(tmpdir(), '浏览器 path '));
   const file = join(dir, 'chrome.exe');
   try {
     vi.stubEnv('OSMAT_CONTROL_BROWSER', 'chrome.exe');
-    expect(findControlBrowser()).toBeUndefined();
+    expect(await findControlBrowser()).toBeUndefined();
     vi.stubEnv('OSMAT_CONTROL_BROWSER', file);
-    expect(findControlBrowser()).toBeUndefined();
+    expect(await findControlBrowser()).toBeUndefined();
     writeFileSync(file, '');
-    expect(findControlBrowser()).toBe(file);
+    expect(await findControlBrowser()).toBe(file);
   } finally {
     vi.unstubAllEnvs();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('resolves standard install paths without PowerShell, caches hits, invalidates missing files, and isolates overrides', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'osmat-browser-cache-'));
+  const hostChromeDir = join(root, 'HostProgramFiles', 'Google', 'Chrome', 'Application');
+  const hostChromeExe = join(hostChromeDir, 'chrome.exe');
+  const chromeDir = join(root, 'ProgramFiles', 'Google', 'Chrome', 'Application');
+  const chromeExe = join(chromeDir, 'chrome.exe');
+  const edgeDir = join(root, 'LocalAppData', 'Microsoft', 'Edge', 'Application');
+  const edgeExe = join(edgeDir, 'msedge.exe');
+  const overrideExe = join(root, 'custom.exe');
+  mkdirSync(hostChromeDir, { recursive: true });
+  mkdirSync(chromeDir, { recursive: true });
+  mkdirSync(edgeDir, { recursive: true });
+  writeFileSync(hostChromeExe, '');
+  writeFileSync(chromeExe, '');
+  writeFileSync(edgeExe, '');
+  writeFileSync(overrideExe, '');
+
+  const platformSpy = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+  vi.stubEnv('OSMAT_CONTROL_BROWSER', '');
+  vi.stubEnv('SystemRoot', root);
+  vi.stubEnv('ProgramFiles', join(root, 'HostProgramFiles'));
+  vi.stubEnv('ProgramFiles(x86)', '');
+  vi.stubEnv('LOCALAPPDATA', '');
+  execFileMock.mockClear();
+
+  try {
+    // Simulate a pre-warmed host Chrome cache (as populated by top-level win32 test guard) and verify reset isolates it.
+    expect(await findControlBrowser()).toBe(hostChromeExe);
+    resetControlBrowserCacheForTest();
+    vi.stubEnv('ProgramFiles', join(root, 'ProgramFiles'));
+    vi.stubEnv('LOCALAPPDATA', join(root, 'LocalAppData'));
+
+    // Fast-path hits standard install path without invoking PowerShell.
+    expect(await findControlBrowser()).toBe(chromeExe);
+    expect(execFileMock).not.toHaveBeenCalled();
+
+    // OSMAT_CONTROL_BROWSER override neither reads nor corrupts the auto-discovery cache.
+    vi.stubEnv('OSMAT_CONTROL_BROWSER', overrideExe);
+    expect(await findControlBrowser()).toBe(overrideExe);
+    vi.stubEnv('OSMAT_CONTROL_BROWSER', join(root, 'missing.exe'));
+    expect(await findControlBrowser()).toBeUndefined();
+    vi.stubEnv('OSMAT_CONTROL_BROWSER', '');
+
+    // Cache hit still serves chromeExe even when env roots are cleared.
+    vi.stubEnv('ProgramFiles', '');
+    expect(await findControlBrowser()).toBe(chromeExe);
+    expect(execFileMock).not.toHaveBeenCalled();
+
+    // Removing the cached executable invalidates the cache and falls through to remaining roots.
+    rmSync(chromeExe, { force: true });
+    expect(await findControlBrowser()).toBe(edgeExe);
+    expect(execFileMock).not.toHaveBeenCalled();
+
+    // Removing the last standard path triggers PowerShell fallback and does not cache undefined.
+    rmSync(edgeExe, { force: true });
+    const registryExe = join(root, 'registry-chrome.exe');
+    execFileMock.mockImplementation((...args: unknown[]) => {
+      const cb = args.at(-1) as (err: Error | null, stdout: string, stderr: string) => void;
+      setTimeout(() => cb(null, `"${registryExe}"\r\n`, ''), 10);
+      return {} as ReturnType<typeof execFile>;
+    });
+    expect(await findControlBrowser()).toBeUndefined();
+    expect(execFileMock).toHaveBeenCalledTimes(1);
+
+    // Once the browser executable appears, retry succeeds immediately and caches it.
+    writeFileSync(registryExe, '');
+    expect(await findControlBrowser()).toBe(registryExe);
+    expect(execFileMock).toHaveBeenCalledTimes(2);
+    expect(await findControlBrowser()).toBe(registryExe);
+    expect(execFileMock).toHaveBeenCalledTimes(2);
+  } finally {
+    platformSpy.mockRestore();
+    vi.unstubAllEnvs();
+    resetExecFileMock();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('keeps the event loop responsive while async PowerShell browser discovery runs', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'osmat-browser-async-'));
+  const registryExe = join(root, 'async-chrome.exe');
+  writeFileSync(registryExe, '');
+  const platformSpy = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+  vi.stubEnv('OSMAT_CONTROL_BROWSER', '');
+  vi.stubEnv('SystemRoot', root);
+  vi.stubEnv('ProgramFiles', '');
+  vi.stubEnv('ProgramFiles(x86)', '');
+  vi.stubEnv('LOCALAPPDATA', '');
+  execFileMock.mockClear();
+
+  execFileMock.mockImplementation((file: unknown, args: unknown, opts: unknown, cb: unknown) => {
+    expect(String(file)).toMatch(/powershell\.exe$/i);
+    expect(Array.isArray(args)).toBe(true);
+    expect(opts).toMatchObject({ windowsHide: true, timeout: 2_500, encoding: 'utf8' });
+    const done = cb as (err: Error | null, stdout: string, stderr: string) => void;
+    setTimeout(() => done(null, `${registryExe}\n`, ''), 45);
+    return {} as ReturnType<typeof execFile>;
+  });
+
+  try {
+    let ticks = 0;
+    const timer = setInterval(() => {
+      ticks += 1;
+    }, 5);
+    try {
+      const [found, concurrentWork] = await Promise.all([
+        findControlBrowser(),
+        new Promise<string>(resolve => setTimeout(() => resolve('desktop-ready'), 15)),
+      ]);
+      expect(found).toBe(registryExe);
+      expect(concurrentWork).toBe('desktop-ready');
+      expect(ticks).toBeGreaterThanOrEqual(2);
+    } finally {
+      clearInterval(timer);
+    }
+  } finally {
+    platformSpy.mockRestore();
+    vi.unstubAllEnvs();
+    resetExecFileMock();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -339,7 +498,10 @@ it('releases the profile on disconnect but reports unrelated close failures', as
   await expect(browser.close()).rejects.toThrow('other failure');
 });
 
-it.runIf(process.platform === 'win32' && findControlBrowser())(
+const hasControlBrowser = process.platform === 'win32' && Boolean(await findControlBrowser());
+resetControlBrowserCacheForTest();
+
+it.runIf(hasControlBrowser)(
   'keeps tabs isolated, exercises a real form and reconnects without reusing old tab IDs',
   async () => {
     const server = createServer((request, response) => {
