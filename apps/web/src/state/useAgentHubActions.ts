@@ -110,7 +110,7 @@ export interface UseAgentHubActionsParams {
   refreshSnapshot: (opts?: { silent?: boolean; forceHello?: boolean }) => Promise<void>;
   refreshActiveHistory: (forceFull?: boolean, opts?: { background?: boolean }) => Promise<void>;
   idempotencyRef: MutableRefObject<ReturnType<typeof createIdempotencyGuard>>;
-  timersRef: MutableRefObject<ReturnType<typeof createTimerBag>>;
+  timersRef: MutableRefObject<Pick<ReturnType<typeof createTimerBag>, 'schedule' | 'clearAll'>>;
   onToastRef: MutableRefObject<(message: string) => void>;
   migrateAttachments?: (fromTarget: ActiveRemoteTarget, toTarget: ActiveRemoteTarget) => void;
   draftScope?: DraftScopeIdentity;

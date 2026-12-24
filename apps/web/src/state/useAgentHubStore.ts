@@ -34,8 +34,9 @@ import {
   type TaggedRemoteFrame,
 } from './agentHubPreload';
 import {
-  hasLoadedHistory, isAcceptedReceiptForTarget, readRemoteHistory, reconcileHistoryRefresh,
-  shouldWaitForInitialSnapshot,
+  applyHistoryRetryDecision, hasLoadedHistory, isAcceptedReceiptForTarget, reconcileHistoryRefresh,
+  readRemoteHistory, resolveFailedHistoryRetry, resolveLoadedHistoryRetry,
+  type HistoryRetryDecision,
 } from './agentHubHistory';
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
 import { canReadLocalRunner, readSessionSnapshots } from './agentHubSnapshot';
@@ -354,10 +355,12 @@ export function useAgentHubStore(params: {
       autoPreviewedKeysRef.current.delete(`${target.runnerId}::${target.hubSessionId}::${runner?.hostGeneration}`);
       void refreshSnapshot({ silent: true, forceHello: true });
     }
+    const targetKey = remoteSessionCacheKey(target.runnerId, target.hubSessionId);
     let cachedHit = getCachedRemoteSessionEvents(target.runnerId, target.hubSessionId);
     const isBackground = Boolean(opts?.background || activeEventsRef.current.length > 0);
     if (!opts?.background) {
       setHistoryState('loading');
+      timersRef.current.cancel(`pending-hist:${targetKey}`);
       pendingHistoryRetryRef.current = { key: '', count: 0 };
     }
     const detailRequestedAt = Date.now();
@@ -376,16 +379,30 @@ export function useAgentHubStore(params: {
           return;
         }
       }
+      let partialPageDisplayed = false;
       const result = await readRemoteHistory(target, forceFull ? null : cachedHit, request.signal, historySource, (events, cursor) => {
-        if (activeTargetRef.current !== target || hasLoadedHistory(activeEventsRef.current) || !hasLoadedHistory(events)) return;
+        if (activeTargetRef.current !== target || !hasLoadedHistory(events)) return;
+        partialPageDisplayed = true;
+        if (hasLoadedHistory(activeEventsRef.current)) return;
         const partial = mergeTranscriptEvents(events, activeEventsRef.current, cursor);
         activeEventsRef.current = partial;
         setActiveEvents(partial);
-        setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, partial, cursor);
+        setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, partial, cursor, { preserveHttpCursor: true });
         setHistoryState('ready');
         outcome = 'ready';
       }, opts?.preferLocal, false, opts?.reconcileGap);
-      if (request.signal.aborted || activeTargetRef.current !== target || !result) return;
+      if (request.signal.aborted || activeTargetRef.current !== target) return;
+      const applyRetry = (decision: HistoryRetryDecision) => {
+        const res = applyHistoryRetryDecision(decision, pendingHistoryRetryRef, timersRef.current, targetKey, () => {
+          if (activeTargetRef.current === target) void refreshActiveHistory(false, { background: true });
+        });
+        if (res.outcome) outcome = res.outcome;
+        if (res.failureReason) failureReason = res.failureReason;
+      };
+      if (!result) {
+        applyRetry(resolveFailedHistoryRetry(pendingHistoryRetryRef.current, targetKey, partialPageDisplayed));
+        return;
+      }
       const { detail, commands: nextCommands, cursorMeta } = result;
       const current = sessionsRef.current.find((session) => session.runnerId === target.runnerId && session.hubSessionId === target.hubSessionId);
       const { bindingUpdate, nextEvents: merged } = reconcileHistoryRefresh({
@@ -404,34 +421,12 @@ export function useAgentHubStore(params: {
       setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, nextEvents, cursorMeta.cursor, {
         commands: nextCommands, cursorMeta, direct: result.direct,
       });
-      const targetKey = remoteSessionCacheKey(target.runnerId, target.hubSessionId);
       if (result.reconcile && streamStateRef.current === 'connected') {
         pendingRefresh.current ??= { background: true };
       }
-      const hasPendingCmd = nextCommands.some(command => !command.receipt);
-      const bound = Boolean(detail?.binding?.provider_session_id || current?.providerSessionId);
-      const awaitingInitialSnapshot = shouldWaitForInitialSnapshot({
-        hasHistory: hasLoadedHistory(merged), hasPendingCmd, bound,
-        sessionExecutionState: current?.executionState,
-        bindingExecutionState: detail?.binding?.execution_state,
-        isRunning: isRemoteSessionRunning(current),
-      });
-      if (hasPendingCmd || awaitingInitialSnapshot) {
-        const prevRetry = pendingHistoryRetryRef.current;
-        const nextCount = prevRetry.key === targetKey ? prevRetry.count + 1 : 1;
-        if (nextCount <= 5) {
-          if (awaitingInitialSnapshot) outcome = 'loading';
-          pendingHistoryRetryRef.current = { key: targetKey, count: nextCount };
-          timersRef.current.schedule(`pending-hist:${targetKey}`, () => {
-            if (activeTargetRef.current === target) void refreshActiveHistory(false, { background: true });
-          }, nextCount === 1 ? 900 : 1_500);
-        } else if (awaitingInitialSnapshot && (bound || !detail?.binding)) {
-          outcome = 'failed';
-          failureReason = '等待工作站同步会话超时，请重试';
-        }
-      } else if (pendingHistoryRetryRef.current.key === targetKey) {
-        pendingHistoryRetryRef.current = { key: '', count: 0 };
-      }
+      applyRetry(resolveLoadedHistoryRetry(
+        pendingHistoryRetryRef.current, targetKey, detail, nextCommands, current, merged,
+      ));
     } finally {
       if (historyRequest.current === request) {
         historyRequest.current = null;
@@ -613,6 +608,7 @@ export function useAgentHubStore(params: {
 
   useEffect(() => {
     setHistoryOwner(activeTarget);
+    if (pendingHistoryRetryRef.current.key) timersRef.current.cancel(`pending-hist:${pendingHistoryRetryRef.current.key}`);
     pendingHistoryRetryRef.current = { key: '', count: 0 };
     if (!activeTarget) {
       activeEventsRef.current = [];
@@ -622,6 +618,7 @@ export function useAgentHubStore(params: {
       setControlPhase('readonly');
       return;
     }
+    const targetKey = remoteSessionCacheKey(activeTarget.runnerId, activeTarget.hubSessionId);
     const cachedHit = getCachedRemoteSessionEvents(activeTarget.runnerId, activeTarget.hubSessionId);
     const initialEvents = cachedHit ? cachedHit.events : [];
     setHistoryState(hasLoadedHistory(initialEvents) ? 'ready' : 'loading');
@@ -629,7 +626,7 @@ export function useAgentHubStore(params: {
     setActiveEvents(initialEvents);
     setActiveCommands(cachedHit ? cachedHit.commands : []);
     void refreshActiveHistory(false, { background: initialEvents.length > 0, preferLocal: true });
-    return () => { historyRequest.current?.abort(); historyRequest.current = null; };
+    return () => { timersRef.current.cancel(`pending-hist:${targetKey}`); historyRequest.current?.abort(); historyRequest.current = null; };
   }, [activeTarget, endpointKey, refreshActiveHistory]);
 
   const promptTitleVersion = usePromptTitleVersion();
