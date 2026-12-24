@@ -24,6 +24,7 @@ import {
   IconShieldKey,
   IconTopology,
 } from './Icons';
+import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 
 async function collabFetchJson<T>(
   path: string,
@@ -516,7 +517,7 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
                     {diffState === 'loading' ? (
                       <span className="ctx-muted-meta">正在计算补丁…</span>
                     ) : diffState && diffState.patch ? (
-                      <pre className="ctx-diff-pre">{diffState.patch.slice(0, 12_000)}</pre>
+                      <ScrollableCodeRegion className="ctx-diff-pre" aria-label="协作槽位差异预览">{diffState.patch.slice(0, 12_000)}</ScrollableCodeRegion>
                     ) : (
                       <span className="ctx-muted-meta">暂无可展示的文本补丁</span>
                     )}
