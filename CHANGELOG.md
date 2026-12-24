@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Windows 原生 Runner 诊断探测本机 Osmat Hub 时固定访问 `4390` 端口且未携带鉴权头的问题：`osmat-runner` 改为按 `OSMAT_LOCAL_HUB_URL`、`OSMAT_LOCAL_HUB_TOKEN`、`OSMAT_API_TOKEN` 与 `local-hub-runtime.json` 发现回环端点和令牌（落实同源凭据隔离与显式 `OSMAT_DATA_DIR` 目录隔离，并兼容 `localhost` IPv6 `[::1]` 回退），附带 `X-Osmat-Token` 请求头、校验 HTTP `200` 状态码、复用分块响应解码并将读取上限提升至 1 MiB。
+
 - 2026-12-23 修复工作区回滚快照缓存失效与检查点截断守卫：可写 `delegate_subagent`、`extraToolExecutor`、`termux_exec`、`exec_shell` 与 `codemode` 执行后统一在 `finally` 中清空 `lastKnownContentByPath` 与 `readTokensByPath`（`codemode` 仅保留本次更新的读令牌并按原型/自有属性无损恢复 `Map` 方法）；`WorkspaceReadResult` 新增 `notFound` 标识，仅 `ENOENT` 将 `write_file` 视为新建文件，二进制或不可读文件继续受 `read-before-write-lock` 保护并跳过残缺检查点；`edit_file` 在后读截断或超过 8 MiB 时跳过生成空 `afterContent` 检查点；`read_file` 限制 8 MiB 缓存上限并将并发只读预取中的缓存驱逐传播回主循环。
 
 - 2026-12-23 修复 `@osmat/harness` 自定义 Codemode 沙箱在脚本超时挂起时未释放全局函数原型 `constructor` 锁的问题：在 `executeCustomCodemodeScript` 中通过一次性 `releaseLock` 守卫包裹 `runWithTimeout`（覆盖崩溃回放干跑与主执行路径），超时后立即恢复四类函数原型构造器并防止迟到任务重复递减并发锁深度；同时将 `AbortSignal`/`AbortController` 加入静态禁用列表与全局遮蔽列表封堵超时后定时唤醒逃逸窗口，并在 `runWithTimeout` 中吸收超时落败 `workPromise` 的迟到拒绝。
