@@ -108,7 +108,11 @@ export async function runIsolatedDelegatedSubagent(
   const childSessionId = `${parentOptions.sessionId}-sub-${subagentRunSeq.toString(36)}-${sanitizedCallSuffix}`;
   const isolatedHandlers = buildIsolatedSubagentHostHandlers(parentHostHandlers);
   const parentCheckpoint = (checkpoint: FileCheckpointRecord) => ({ ...checkpoint, sessionId: parentOptions.sessionId });
-  isolatedHandlers.onCheckpointCreated = checkpoint => parentHostHandlers.onCheckpointCreated?.(parentCheckpoint(checkpoint));
+  isolatedHandlers.onCheckpointCreated = (checkpoint) => {
+    const remapped = parentCheckpoint(checkpoint);
+    parentHostHandlers.onCheckpointCreated?.(remapped);
+    checkpoint.checkpointId = remapped.checkpointId;
+  };
 
   const subRes = await runLoop({
     ...parentOptions,

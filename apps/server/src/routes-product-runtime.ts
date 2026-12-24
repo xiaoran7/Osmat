@@ -591,7 +591,7 @@ export async function handleProductRuntimeRoute(
         skipAdbProbe: options.skipAdbProbe, adbBinPath: options.adbBinPath, adbRunner: options.adbRunner,
         signal: runCtrl.abortController.signal, fetchImpl: options.fetchImpl,
         shellError: collabPrep?.shellError,
-        onCheckpointCreated: (cp) => { productStore.addCheckpoint({ ...cp, workspacePath: effectiveWsRoot }); },
+        onCheckpointCreated: (cp) => { cp.checkpointId = productStore.addCheckpoint({ ...cp, workspacePath: effectiveWsRoot }).checkpointId; },
         onTodoUpdate: (todos) => { productStore.updateSessionTodosFast(session!.sessionId, todos); },
         onMemoryMutated: () => { productStore.persistMemoryFiles(); },
         drainSteerMessages: () => productStore.drainSteer(runCtrl.runId, runCtrl),
