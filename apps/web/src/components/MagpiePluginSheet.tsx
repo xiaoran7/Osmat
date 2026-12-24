@@ -41,6 +41,7 @@ export function MagpiePluginSheet({
   const [reusePrimary, setReusePrimary] = useState(config.reusePrimaryEndpoint);
   const [baseUrl, setBaseUrl] = useState(config.baseUrl);
   const [apiKeyDraft, setApiKeyDraft] = useState('');
+  const [clearApiKey, setClearApiKey] = useState(false);
   const [pinnedAccount, setPinnedAccount] = useState(config.pinnedAccount);
   const [probing, setProbing] = useState(false);
   const [probeResult, setProbeResult] = useState<MagpieProbeOutcome | null>(null);
@@ -49,11 +50,20 @@ export function MagpiePluginSheet({
   const probeSeqRef = useRef(0);
   const probeAbortRef = useRef<AbortController | null>(null);
 
+  const invalidateProbe = () => {
+    probeSeqRef.current += 1;
+    probeAbortRef.current?.abort();
+    probeAbortRef.current = null;
+    setProbing(false);
+    setProbeResult(null);
+  };
+
   useEffect(() => {
     const justOpened = open && !wasOpenRef.current;
     wasOpenRef.current = open;
     if (!open) {
       dirtyRef.current = false;
+      setClearApiKey(false);
       probeSeqRef.current += 1;
       probeAbortRef.current?.abort();
       probeAbortRef.current = null;
@@ -65,6 +75,7 @@ export function MagpiePluginSheet({
     setReusePrimary(config.reusePrimaryEndpoint);
     setBaseUrl(config.baseUrl);
     setApiKeyDraft('');
+    setClearApiKey(false);
     setPinnedAccount(config.pinnedAccount);
     if (justOpened) setProbeResult(null);
   }, [open, config]);
@@ -86,12 +97,17 @@ export function MagpiePluginSheet({
       enabled,
       reusePrimaryEndpoint: reusePrimary,
       baseUrl: reusePrimary ? '' : trimmedBaseUrl,
-      ...(apiKeyDraft.trim() ? { apiKey: apiKeyDraft.trim() } : {}),
+      ...(!reusePrimary && clearApiKey
+        ? { clearApiKey: true }
+        : !reusePrimary && apiKeyDraft.trim()
+          ? { apiKey: apiKeyDraft.trim() }
+          : {}),
       pinnedAccount: pinnedAccount.trim(),
     });
     if (ok) {
       dirtyRef.current = false;
       setApiKeyDraft('');
+      setClearApiKey(false);
       onToast(enabled ? 'Magpie 云端插件已保存并启用' : 'Magpie 云端插件已关闭');
     }
   };
@@ -109,7 +125,11 @@ export function MagpiePluginSheet({
         {
           reusePrimaryEndpoint: reusePrimary,
           ...(!reusePrimary ? { baseUrl: baseUrl.trim() } : {}),
-          ...(apiKeyDraft.trim() ? { apiKey: apiKeyDraft.trim() } : {}),
+          ...(!reusePrimary && clearApiKey
+            ? { clearApiKey: true }
+            : !reusePrimary && apiKeyDraft.trim()
+              ? { apiKey: apiKeyDraft.trim() }
+              : {}),
         },
         { signal: controller.signal },
       );
@@ -123,6 +143,8 @@ export function MagpiePluginSheet({
     }
   };
 
+  const hasSavedCustomKey = !config.reusePrimaryEndpoint && config.hasApiKey && !clearApiKey;
+
   const formBody = (
     <form className="mp-settings-form" noValidate onSubmit={(e) => void handleSave(e)}>
       <div className="ht-settings-group">
@@ -131,7 +153,7 @@ export function MagpiePluginSheet({
           title="启用 Magpie 云端只读插件"
           detail="连接云端 Magpie 网关查询配额、用量、路由追踪与云端 MCP"
           checked={enabled}
-          onChange={(next) => { dirtyRef.current = true; setEnabled(next); }}
+          onChange={(next) => { dirtyRef.current = true; setEnabled(next); invalidateProbe(); }}
         />
         <SettingsDivider />
         <SettingsSwitchRow
@@ -143,7 +165,12 @@ export function MagpiePluginSheet({
               : '当 Osmat 主模型接口已指向 Magpie 时可直接复用，无需重复填写'
           }
           checked={reusePrimary}
-          onChange={(next) => { dirtyRef.current = true; setReusePrimary(next); }}
+          onChange={(next) => {
+            dirtyRef.current = true;
+            setReusePrimary(next);
+            if (next) setClearApiKey(false);
+            invalidateProbe();
+          }}
         />
       </div>
 
@@ -159,7 +186,7 @@ export function MagpiePluginSheet({
                 className="field-input mono"
                 placeholder="https://api.example.com 或内网网关地址"
                 value={baseUrl}
-                onChange={(e) => { dirtyRef.current = true; setBaseUrl(e.target.value); }}
+                onChange={(e) => { dirtyRef.current = true; setBaseUrl(e.target.value); invalidateProbe(); }}
               />
             </div>
           </label>
@@ -167,15 +194,36 @@ export function MagpiePluginSheet({
           <label className="mp-field">
             <span className="mp-field-label">
               <span>访问密钥 (API Key)</span>
-              {config.hasApiKey ? <span className="pill pill-ok mono">{config.apiKeyMasked}</span> : null}
+              {hasSavedCustomKey ? (
+                <span className="mp-field-label-actions">
+                  {config.apiKeyMasked ? <span className="pill pill-ok mono">{config.apiKeyMasked}</span> : null}
+                  <button
+                    type="button"
+                    className="remote-card-mini-copy"
+                    onClick={() => {
+                      dirtyRef.current = true;
+                      setClearApiKey(true);
+                      setApiKeyDraft('');
+                      invalidateProbe();
+                    }}
+                  >
+                    清除已存密钥
+                  </button>
+                </span>
+              ) : null}
             </span>
             <div className="field-shell">
               <input
                 type="password"
                 className="field-input mono"
-                placeholder={config.hasApiKey ? '留空保持已保存的 Key 不变' : '粘贴 Magpie 访问密钥'}
+                placeholder={hasSavedCustomKey ? '留空保持已保存的 Key 不变' : '粘贴 Magpie 访问密钥'}
                 value={apiKeyDraft}
-                onChange={(e) => { dirtyRef.current = true; setApiKeyDraft(e.target.value); }}
+                onChange={(e) => {
+                  dirtyRef.current = true;
+                  setApiKeyDraft(e.target.value);
+                  if (clearApiKey) setClearApiKey(false);
+                  invalidateProbe();
+                }}
               />
             </div>
           </label>

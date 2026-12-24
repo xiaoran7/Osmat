@@ -658,7 +658,7 @@ export async function parseOpenAiCompletionsSse(
     if (choice) sawAnyChoice = true;
     const delta = asRecord(choice?.delta);
     if (delta) {
-      col.addThinking(typeof delta.reasoning_content === 'string' ? delta.reasoning_content : delta.reasoning);
+      col.addThinking(nonEmptyStr(delta.reasoning_content) || delta.reasoning);
       col.addText(delta.content);
       col.addText(delta.refusal);
       if (Array.isArray(delta.tool_calls)) {
