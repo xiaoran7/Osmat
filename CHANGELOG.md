@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 工具 Diff 缓存与折叠 DOM 按需挂载优化
+
+- 为 `extractAllToolDiffs` 增加按不可变 `DiffableToolItem` 引用的 `WeakMap` 缓存，消除长工具轮次中 `ToolActivityPanel`、`ToolGroupCard` 与 `AgentHubToolCard` 的 `O(N^2)` 重复 diff 解析。
+- `ToolActivityPanel` 在默认「执行步骤」页签下保持「文件变更」计数与 `+N / -M` 徽标可见，同时延后挂载 `.ah-diff-file-list` 面板及折叠态 `<details class="ah-diff-file-item">` 内的 `UnifiedDiffViewer`。
+- 原生 `ToolGroupCard` 抽离记忆化 `NativeToolRow`，对齐 `AgentHubToolCard` 的 `open || hasOpened` 懒展开与收起过渡卸载模式，折叠态不再提前执行 `JSON.stringify` 或挂载 `.ah-tool-body`、`ToolCodeSection` 与 `UnifiedDiffViewer`。
+
 ### 2026-12-23 · 远端异步启动快速中断修复
 
 - 远端提示异步启动中断修复：在 `remoteCommandRetry.ts` 新增 `canInterruptAfterStart` 与 `hasPendingAsyncStart`，修复 HTTP 202 与 SSE `turn/started`/`bindingStateAtMs` 竞态或失败启动已存在 `currentTurnId` 时丢弃 `interrupt` 的问题；空闲会话在 HTTP 202 后及 `+` 浮层在 `starting` 且 `cmdBusy` 期间保持停止按钮可见可用。
