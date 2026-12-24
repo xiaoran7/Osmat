@@ -8,6 +8,7 @@
  * Author: Tanner
  */
 import type {
+  ArbiterConflictCode,
   CollabDispatchMode,
   CollabRecommendation,
   CollabWriteLease,
@@ -18,6 +19,7 @@ import type {
   WorkspaceDecisionRecord,
   WriteScopeSpec,
 } from '@osmat/protocol';
+import { detectShellMutationGuard } from './collab-shell-guard.js';
 
 export const DEFAULT_PROTECTED_HOTSPOTS: readonly string[] = [
   'package.json',
@@ -261,33 +263,41 @@ const WORKTREE_MAIN_MUTATION_RULES: ReadonlyArray<{ id: string; re: RegExp; reas
 export function detectDestructiveGitCommand(
   command: string,
   mode: CollabDispatchMode,
-): { blocked: boolean; matchedRule?: string; reason?: string } {
+  writeScope?: WriteScopeSpec,
+  cwd?: string,
+): { blocked: boolean; code?: ArbiterConflictCode; matchedRule?: string; reason?: string } {
   const clean = (command ?? '').trim();
-  if (!clean || !/\bgit\b/i.test(clean)) return { blocked: false };
+  if (!clean) return { blocked: false };
+
+  const hasGit = /\bgit\b/i.test(clean);
 
   if (mode === 'readonly') {
-    if (READONLY_GIT_MUTATION_RE.test(clean)) {
+    if (hasGit && READONLY_GIT_MUTATION_RE.test(clean)) {
       return {
         blocked: true,
+        code: 'DESTRUCTIVE_GIT_BLOCKED',
         matchedRule: 'readonly_git_mutation',
         reason: 'This agent is running in readonly mode; mutating git commands are blocked.',
       };
     }
-    return { blocked: false };
+    return detectShellMutationGuard(clean, mode, writeScope, evaluateWriteScope, 0, cwd);
   }
 
   if (mode === 'scoped_shared') {
-    for (const rule of SHARED_DESTRUCTIVE_GIT_RULES) {
-      if (rule.re.test(clean)) {
-        return { blocked: true, matchedRule: rule.id, reason: rule.reason };
+    if (hasGit) {
+      for (const rule of SHARED_DESTRUCTIVE_GIT_RULES) {
+        if (rule.re.test(clean)) {
+          return { blocked: true, code: 'DESTRUCTIVE_GIT_BLOCKED', matchedRule: rule.id, reason: rule.reason };
+        }
       }
     }
-    return { blocked: false };
+    return detectShellMutationGuard(clean, mode, writeScope, evaluateWriteScope, 0, cwd);
   }
 
+  if (!hasGit) return { blocked: false };
   for (const rule of WORKTREE_MAIN_MUTATION_RULES) {
     if (rule.re.test(clean)) {
-      return { blocked: true, matchedRule: rule.id, reason: rule.reason };
+      return { blocked: true, code: 'DESTRUCTIVE_GIT_BLOCKED', matchedRule: rule.id, reason: rule.reason };
     }
   }
   return { blocked: false };

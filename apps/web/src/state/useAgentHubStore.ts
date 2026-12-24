@@ -18,7 +18,7 @@ import {
 } from './agentHubDiff';
 import { createIdempotencyGuard, useNetworkStatus } from '../utils/experienceContinuity';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
-import { syncRemoteArchives, disconnectArchiveSync } from './archivedSessionsStore';
+import { syncRemoteArchives, disconnectArchiveSync, formatArchiveSyncFailureToast } from './archivedSessionsStore';
 import { syncPendingChoices } from './remoteSessionPreferences';
 import {
   applyBindingUpdatesToSessions, applyGlobalStreamFrameToInterventions, applyPromptReceipt,
@@ -287,7 +287,7 @@ export function useAgentHubStore(params: {
       if (snap.archives !== undefined) {
         void syncRemoteArchives(snap.archives, snap.runners,
           (archiveScope, changes) => requestRemoteV3Json('/archives', { scope: archiveScope, changes }, undefined, undefined, AbortSignal.timeout(12_000)),
-          () => onToastRef.current('归档已保存在本机，稍后重试同步'));
+          (kind) => onToastRef.current(formatArchiveSyncFailureToast(kind)), scope.endpoint);
       }
       if (!snap.gateway) syncPendingChoices(snap.sessions, scope);
       const prevRunners = runnersRef.current;

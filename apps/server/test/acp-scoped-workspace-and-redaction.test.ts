@@ -304,6 +304,7 @@ describe('ACP Scoped Workspace Registration, Context Bootstrap & Memory Redactio
     const captured1: WireTurnRequest[] = [];
     const captured2: WireTurnRequest[] = [];
     let turn1 = 0;
+    let turn2 = 0;
     const acp1 = new OsmatAcpServer(DEFAULT_DIY_PROFILE, {
       dataDir: home1,
       streamTurn: async (req) => {
@@ -312,7 +313,10 @@ describe('ACP Scoped Workspace Registration, Context Bootstrap & Memory Redactio
         if (turn1 === 1) {
           return {
             ok: true, protocolUsed: 'openai-responses', stopReason: 'tool_use', text: '', thinking: '',
-            toolCalls: [{ id: 'm1', name: 'memory_manage', input: { action: 'add', target: 'MEMORY.md', content: 'PersistedInHome1' } }],
+            toolCalls: [
+              { id: 'm1', name: 'memory_manage', input: { action: 'add', target: 'MEMORY.md', content: 'PersistedInHome1' } },
+              { id: 'ts1', name: 'tool_search', input: { query: 'local_mcp' } },
+            ],
             resolvedModel: TEST_MODEL.id, resolvedProvider: 'openai', ttftMs: 1,
             usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
           };
@@ -328,6 +332,15 @@ describe('ACP Scoped Workspace Registration, Context Bootstrap & Memory Redactio
       dataDir: home2,
       streamTurn: async (req) => {
         captured2.push(req);
+        turn2 += 1;
+        if (turn2 === 1) {
+          return {
+            ok: true, protocolUsed: 'openai-responses', stopReason: 'tool_use', text: '', thinking: '',
+            toolCalls: [{ id: 'ts2', name: 'tool_search', input: { query: 'local_mcp' } }],
+            resolvedModel: TEST_MODEL.id, resolvedProvider: 'openai', ttftMs: 1,
+            usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          };
+        }
         return {
           ok: true, protocolUsed: 'openai-responses', stopReason: 'stop', text: 'ok2', thinking: '', toolCalls: [],
           resolvedModel: TEST_MODEL.id, resolvedProvider: 'openai', ttftMs: 1,
@@ -357,8 +370,8 @@ describe('ACP Scoped Workspace Registration, Context Bootstrap & Memory Redactio
     expect(sys2).not.toContain('Home1MemAlpha');
     expect(sys2).not.toContain('Proj1RuleAlpha');
 
-    const mcp1 = captured1[0]!.tools.find((t) => t.name === 'local_mcp');
-    const mcp2 = captured2[0]!.tools.find((t) => t.name === 'local_mcp');
+    const mcp1 = captured1[1]!.tools.find((t) => t.name === 'local_mcp');
+    const mcp2 = captured2[1]!.tools.find((t) => t.name === 'local_mcp');
     const servers1 = ((mcp1?.inputSchema as { properties?: { server?: { enum?: string[] } } })?.properties?.server?.enum) ?? [];
     const servers2 = ((mcp2?.inputSchema as { properties?: { server?: { enum?: string[] } } })?.properties?.server?.enum) ?? [];
     expect(servers1).toEqual(['home1Mcp', 'proj1Mcp']);
