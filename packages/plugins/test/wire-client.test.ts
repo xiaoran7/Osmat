@@ -10,6 +10,7 @@ import {
   consumeSseStream,
   getBuiltinModelCatalog,
   parseAnthropicMessagesSse,
+  parseGeminiGenerateContentSse,
   parseOpenAiCompletionsSse,
   parseOpenAiResponsesSse,
   resolveWireEndpointUrl,
@@ -682,6 +683,108 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
         expect(msg, tc.name).not.toContain(fixtureKey);
       }
     }
+  });
+
+  it('handles CR-only, split CRLF chunks, UTF-8 BOM, coalesced data: lines, and multi-line JSON', async () => {
+    const enc = new TextEncoder();
+    const toStream = (parts: Array<string | Uint8Array>) =>
+      new ReadableStream<Uint8Array>({
+        start(c) { parts.forEach((p) => c.enqueue(typeof p === 'string' ? enc.encode(p) : p)); c.close(); },
+      });
+    const ctx = { markFirstDelta() {} };
+
+    // UTF-8 BOM + CR-only Anthropic stream
+    const crRes = await parseAnthropicMessagesSse(
+      toStream([
+        new Uint8Array([0xef, 0xbb, 0xbf]),
+        'event: message_start\rdata: {"type":"message_start","message":{"usage":{"input_tokens":8}}}\r\r' +
+          'event: content_block_delta\rdata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"cr-ok"}}\r\r' +
+          'event: message_stop\rdata: {"type":"message_stop"}\r\r',
+      ]),
+      ctx,
+    );
+    expect(crRes.streamError).toBeUndefined();
+    expect(crRes.text).toBe('cr-ok');
+    expect(crRes.usage.inputTokens).toBe(8);
+
+    // Split CRLF across Uint8Array boundaries must not double-flush
+    const rawFrames: Array<{ event?: string; data: string }> = [];
+    await consumeSseStream(toStream(['data: a\r', '\n\r', '\ndata: b\r', '\n\r\n']), (f) => rawFrames.push(f));
+    expect(rawFrames).toEqual([{ event: undefined, data: 'a' }, { event: undefined, data: 'b' }]);
+
+    // Coalesced data: lines across Completions (+[DONE]), Responses, Anthropic, Gemini, and pretty JSON
+    const coalChat = await parseOpenAiCompletionsSse(
+      toStream(['data: {"choices":[{"delta":{"content":"hi "}}]}\ndata: {"choices":[{"delta":{"content":"all"}}]}\ndata: [DONE]\n\n']),
+      ctx,
+    );
+    expect([coalChat.streamError, coalChat.text]).toEqual([undefined, 'hi all']);
+
+    const coalResp = await parseOpenAiResponsesSse(
+      toStream(['data: {"type":"response.output_text.delta","delta":"r1"}\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n']),
+      ctx,
+    );
+    expect([coalResp.streamError, coalResp.text]).toEqual([undefined, 'r1']);
+
+    const coalAnthropic = await parseAnthropicMessagesSse(
+      toStream(['event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a1"}}\ndata: {"type":"message_stop"}\n\n']),
+      ctx,
+    );
+    expect([coalAnthropic.streamError, coalAnthropic.text]).toEqual([undefined, 'a1']);
+
+    const coalGemini = await parseGeminiGenerateContentSse(
+      toStream(['data: {"candidates":[{"content":{"parts":[{"text":"g1"}]}}]}\ndata: {"candidates":[{"content":{"parts":[{"text":"g2"}]},"finishReason":"STOP"}]}\n\n']),
+      ctx,
+    );
+    expect([coalGemini.streamError, coalGemini.text]).toEqual([undefined, 'g1g2']);
+
+    const pretty = await parseOpenAiCompletionsSse(
+      toStream(['data: {\ndata:   "choices": [{"delta": {"content": "pretty"}, "finish_reason": "stop"}]\ndata: }\n\n']),
+      ctx,
+    );
+    expect([pretty.streamError, pretty.text]).toEqual([undefined, 'pretty']);
+  });
+
+  it('preserves Anthropic thinking block index order when content_block_stop is omitted', async () => {
+    const stream = new Response(
+      sseFrame({ type: 'message_start', message: { usage: { input_tokens: 5 } } }, 'message_start') +
+        sseFrame({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }, 'content_block_start') +
+        sseFrame({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'plan' } }, 'content_block_delta') +
+        sseFrame({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig0' } }, 'content_block_delta') +
+        sseFrame({ type: 'content_block_start', index: 1, content_block: { type: 'redacted_thinking', data: 'red1' } }, 'content_block_start') +
+        sseFrame({ type: 'message_stop' }, 'message_stop'),
+    ).body!;
+    const res = await parseAnthropicMessagesSse(stream, { markFirstDelta() {} });
+    expect(res.streamError).toBeUndefined();
+    expect(res.thinkingBlocks).toEqual([
+      { type: 'thinking', thinking: 'plan', signature: 'sig0' },
+      { type: 'redacted_thinking', data: 'red1' },
+    ]);
+    expect(res.thinkingSignature).toBe('sig0');
+  });
+
+  it('normalizes invalid cross-provider Anthropic tool IDs deterministically without collisions', () => {
+    const sonnet = getBuiltinModelCatalog().find((m) => m.id === 'anthropic/claude-sonnet-4-6')!;
+    const rawIds = ['toolu_valid-1', 'a_b', 'functions.read_file:0', 'a.b', 'a:b'];
+    const body = buildAnthropicMessagesBody({
+      endpointBase: 'https://api.anthropic.com',
+      apiKey: 'k',
+      sessionId: 's1',
+      model: sonnet,
+      systemBlocks: [],
+      tools: [],
+      messages: [
+        { role: 'user', content: 'run' },
+        { role: 'assistant', content: '', toolCalls: rawIds.map((id, i) => ({ id, name: `t${i}`, inputJson: '{}', input: {} })) },
+        ...rawIds.map((toolCallId, i) => ({ role: 'tool_result' as const, toolCallId, content: `r${i}` })),
+      ],
+    });
+    const msgs = body.messages as Array<{ content: Array<Record<string, unknown>> }>;
+    const useIds = msgs[1]!.content.map((b) => String(b.id));
+    const resIds = msgs[2]!.content.map((b) => String(b.tool_use_id));
+    expect(useIds.slice(0, 2)).toEqual(['toolu_valid-1', 'a_b']);
+    expect(useIds).toEqual(resIds);
+    expect(new Set(useIds).size).toBe(useIds.length);
+    for (const id of useIds) expect(id).toMatch(/^[a-zA-Z0-9_-]+$/);
   });
 
 });

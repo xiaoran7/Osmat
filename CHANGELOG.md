@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · SSE 帧解析与 Anthropic 回放跨端对齐
+
+- 对齐 TypeScript 与 Android SSE 帧解析：`consumeSseStream` 新增跨分片 `pendingCr` 状态支持 `\r\n`、`\n` 与纯 `\r` 行分隔符（避免跨分片 `\r\n` 重复冲刷空帧）；抽离同构 `wire-protocol-helpers.ts`，在 Anthropic Messages、OpenAI Responses、OpenAI Chat Completions 与 Gemini SSE 解析器中按"先整体 JSON 解析、失败且含换行时按行恢复"策略兼容无空行粘连 `data:` 帧与 `[DONE]`（同时保留合法多行格式化 JSON）；Android `PhoneDirectWireClient` 补齐首行 UTF-8 BOM（`\uFEFF`）剥离。
+- 保持 Anthropic 思考块索引顺序：TypeScript `parseAnthropicMessagesSse` 与 Android `PhoneDirectWireClient`（`WireProtocol.MESSAGES`）均为 `thinking` 与 `redacted_thinking` 记录 `(index, seq)` 并在收尾按索引排序，修复省略 `content_block_stop` 时块序反转问题，且不改变 Gemini `thoughtSignature` 处理。
+- 跨端 Anthropic 工具 ID 规范化与空文本缓存守卫：TypeScript `formatAnthropicMessages` 与 Android `PhoneWireGeminiAndPayloads.buildAnthropicPayload` 统一按请求确定性映射非法跨供应商工具 ID（如 `functions.read_file:0`、`a.b`/`a:b`）至无碰撞 `^[a-zA-Z0-9_-]+$`（合法 ID 原样保留），并同步修复 Android 空用户 `tail.textOnly` 误附 `cache_control` 的问题。
+
 - 修复 Markdown 流式渲染对独立 `\r` 换行的折叠与未闭合 `\[` 展示公式提前 settle 导致的缓存失效：在 `MarkdownExtras.tsx` 与 `MarkdownView.tsx` 共享 `normalizeMarkdownLineEndings`（统一将 `\r\n` 与独立 `\r` 归约为 `\n`），并在 `splitMarkdownBlocksWithSettleOffset` 中对代码围栏与行内代码跨度之外的未闭合 `\[` 推迟推进 `settledOffset`/`settledCount`，在闭合 `\]` 到达时保持 `stepStreamingMarkdownCache` 零全量重解析与原生/远端 100% 块切分一致（`apps/web/test/markdown-cr-and-bracket-math.test.ts`）。
 
 - 桌面托盘重开本地对话连续性：在 `osmat.v25.stage-state`（`PersistedStageState`）中持久化 `lastLocalSessionId`（兼容缺失或非字符串旧载荷），并在 `useProductStoreAux.ts` 新增纯函数 `resolveBootstrapLocalSession` 按 `?session=` > 活跃未归档/未删除 `lastLocalSessionId` 恢复本地会话；冷启动期间保留待恢复 ID 跨越 `browser-local`/`sessionsUnavailable` 唤醒重试并按需触发 `loadHistory`，在新建对话（`openWelcome`）、归档/删除当前会话及切换网关（`saveGatewayBaseUrl`）时清零，避免回退欢迎页与跨网关串台。
