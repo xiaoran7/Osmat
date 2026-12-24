@@ -731,7 +731,7 @@ export function removeCustomSkillFromOsmatHome(skillsDir: string, skillId: strin
   if (!skillsDir || !existsSync(skillsDir)) return;
   const slug = sanitizeSkillSlug(skillId);
   try {
-    if (existsSync(join(skillsDir, slug, SKILL_ORIGIN_FILE))) {
+    if (existsSync(join(skillsDir, slug, SKILL_ORIGIN_FILE)) && existsSync(join(skillsDir, slug, 'SKILL.md'))) {
       rmSync(join(skillsDir, slug), { recursive: true, force: true });
       return;
     }

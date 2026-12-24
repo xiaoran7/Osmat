@@ -130,6 +130,16 @@ describe('SkillInstaller', () => {
     expect(store.getSkill(id!)).toMatchObject({ autoLoad: false });
   });
 
+  it('keeps the other files of a folder whose SKILL.md is gone', async () => {
+    await installer.install(REPO, commit(), ['skills/report']);
+    rmSync(join(store.skillsDir!, 'report/SKILL.md'));
+    writeFileSync(join(store.skillsDir!, 'report.md'), '---\nid: report\nname: report\n---\n我自己的\n');
+    await store.syncDiskSkillsIfStaleAsync(true);
+    store.deleteSkill('report');
+    expect(existsSync(join(store.skillsDir!, 'report.md'))).toBe(false);
+    expect(existsSync(join(store.skillsDir!, 'report/scripts/run.sh'))).toBe(true);
+  });
+
   it('accepts only plain https repositories', () => {
     expect(normalizeSkillRepo('me/skills')).toBe('https://github.com/me/skills');
     expect(normalizeSkillRepo('https://github.com/me/skills.git/')).toBe('https://github.com/me/skills');
