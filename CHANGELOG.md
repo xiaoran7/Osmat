@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+### 2026-12-24 · Stitch Batch 6 审查整合
+
 - 修复 `POST /v1/checkpoints/:id/rollback` 在异常捕获外调用 `getCheckpoint` 导致损坏压缩快照返回 HTTP 500 及缺失 SQLite `checkpoint_blobs` 行或外置 JSON 快照文件时静默回退空串覆盖工作区文件的问题：新增仅读元数据的 `ProductStore.getCheckpointMeta` 供路由做存在性与工作区鉴权，在 `ProductSqliteEngine.getCheckpointWithBlobs` 对非截断（`truncated !== 1`）缺失 blob 行快速抛错，在 `loadPersistedCheckpoints` 中对缺失/损坏外置 JSON 快照标记 `blobCorrupt` 并阻止 SQLite 迁移或异步落盘伪造空快照，统一返回 HTTP 409 `rollback_failed` 且不改写工作区文件。
 - 修复 Windows 桌面端外观偏好高频触发主题写盘、切色闪烁与跟随系统模式失效问题：拆分 `useUiPreferences` 副作用使滑块调节不再触发 `osmat_set_window_theme`，在 `applyOsmatTheme`、`useTauriDesktopLifecycle` 与 `syncDesktopWindowTheme` 中透传并按 `(mode, dark)` 去重（按单调序号校验并在 IPC 异常或返回 `false` 持久化失败回执时清缓存重试）；将 Rust 主题解析、持久化与 `osmat_set_window_theme` 命令抽离至 `apps/desktop-win/src-tauri/src/window_theme.rs`，`PersistedWindowTheme` 新增 `mode` 字段（向后兼容旧 `{ "dark": bool }` 文件），以轻量 `Mutex` 原子维护 `(latest, gen)` 防止并发 `gen` 乱序覆写与重复 `init_theme_preference` 用旧磁盘值覆盖未落盘状态，`osmat_set_window_theme` 改为 `async` 命令，先即时派发主线程刷新活窗 `set_background_color` 再 `await` 后台 `spawn_blocking` 落盘结果回传前端，`"system"` 模式在冷启动与托盘重开时重新探测 Windows 注册表主题。
 - 修复 `stripJsoncToCleanJson`（`packages/plugins/src/registry.ts`）未剥离前导 UTF-8 BOM（`\uFEFF`）导致含 BOM 的 DIY JSONC 配置被 `JSON.parse` 报 `SyntaxError` 并整份回退至 `Osmanthus Default` 的问题：在扫描入口与无注释/无尾逗号快速返回路径同步跳过索引 `0` 的 `\uFEFF`，保留字符串字面量内部 `\uFEFF` 及纯 BOM 空输入 `applied_fallback` 语义，并补充回归测试（`packages/plugins/test/plugins.test.ts`）。
