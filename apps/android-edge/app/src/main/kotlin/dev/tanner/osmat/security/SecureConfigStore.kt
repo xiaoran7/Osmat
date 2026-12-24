@@ -544,15 +544,16 @@ class SecureConfigStore private constructor(
         )
     }
 
-    fun appendStructuredMessages(
+    internal fun appendStructuredMessages(
         sessionId: String,
         modelId: String,
         newMessages: List<StoredSessionMessage>,
         todos: List<StoredTodoItem>? = null,
         titleHint: String? = null,
+        activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
     ): StoredSessionRecord = synchronized(sessionIoLock) {
         val previous = ensureSessionsLoaded()
-        val (updated, all) = SessionStoreSupport.appendStructuredMessagesToList(previous, sessionId, modelId, newMessages, todos, titleHint)
+        val (updated, all) = SessionStoreSupport.appendStructuredMessagesToList(previous, sessionId, modelId, newMessages, todos, titleHint, activeAccount)
         commitSessionUpdate(updated, previous, all)
         updated
     }
