@@ -86,8 +86,9 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   const [queueIndex, setQueueIndex] = useState(0);
   const selectedIndex = Math.max(0, Math.min(queueIndex, queued.length - 1));
   const bufferedPayload = queued[selectedIndex];
-  const starting = agentHub.startingTurn || (!cmdBusy && session.executionState === 'connecting' &&
-    agentHub.activeItems.at(-1)?.optimisticStatus === 'sent');
+  const lastItem = agentHub.activeItems.at(-1);
+  const starting = agentHub.startingTurn || (!cmdBusy && session.executionState !== 'releasing_control' &&
+    lastItem?.optimisticStatus === 'sent' && (!lastItem.turnId || session.executionState === 'connecting'));
   const turnTransition = agentHub.controlPhase === 'interrupting' ? 'stopping' : starting ? 'starting' : undefined;
 
   const sharedDraft = useSharedDraft(session, syncDrafts, promptDraft, setPromptDraft, draftScope);

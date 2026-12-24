@@ -9,6 +9,7 @@ import type { AgentHubRunnerSidecarManager, DesktopRunnerStatus } from './agenth
 import {
   asObj,
   buildLiveOsmatCandidates,
+  buildLocalDirectDiscovery,
   buildWorkspacePathToIdMap,
   inferProviderFromBinding,
   isRemoteWorkspaceId,
@@ -91,16 +92,16 @@ export class LocalOsmatRunnerDirectClient {
     this.snapGeneration += 1;
     this.cachedLightSnap = null;
     this.cachedLiveSnap = null;
+    this.inFlightLiveSnap = null;
+    this.inFlightLightSnap = null;
   }
 
   public invalidateAccountCaches(): void {
     this.invalidateSnapshotCaches();
-    this.inFlightLiveSnap = null;
-    this.inFlightLightSnap = null;
     this.cachedPathToWsId.clear();
   }
 
-  private invalidateRunnerStatusCache(): void {
+  public invalidateRunnerStatusCache(): void {
     this.forceStatusRefresh = true;
     (this.runnerSidecar as { invalidateStatusCache?: () => void }).invalidateStatusCache?.();
     this.invalidateSnapshotCaches();
@@ -629,12 +630,7 @@ export class LocalOsmatRunnerDirectClient {
           ...(mergedModels ? { models: mergedModels } : {}),
           pending_approvals: live.pendingApprovals,
           pending_questions: live.pendingQuestions,
-          discovery: {
-            ...(cloudDiscovery ?? {}),
-            candidates: mergedCandidates,
-            has_more: live.discoveryPartial || cloudDiscovery?.has_more === true || cloudDiscovery?.truncated === true,
-            codex_goal: live.codexGoal,
-          },
+          discovery: buildLocalDirectDiscovery(cloudDiscovery, live, mergedCandidates),
         },
       },
     };

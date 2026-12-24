@@ -38,7 +38,7 @@ interface NativeNotifyBridge {
   requestNotificationPermission?: () => boolean;
   openNotificationSettings?: () => boolean;
   setNativeAlertsEnabled?: (enabled: boolean) => boolean;
-  postAlertNotification?: (title: string, body: string) => boolean;
+  postAlertNotification?: (title: string, body: string, sessionId?: string) => boolean;
   playAlertSound?: () => boolean;
   isIgnoringBatteryOptimizations?: () => boolean;
   requestIgnoreBatteryOptimizations?: () => boolean;
@@ -195,7 +195,16 @@ export async function dispatchOsmatNotification(
   const focused = bridge?.isAppInForeground?.() ?? (typeof document !== 'undefined' && !document.hidden && document.hasFocus());
   if (!nativeAlreadyHandlesAlert && typeof window !== 'undefined' && (forceEvenIfFocused || !focused)) {
     if (bridge?.postAlertNotification) {
-      localShown = Boolean(bridge.postAlertNotification(title, body));
+      const sessionId = meta?.sessionId?.trim() || undefined;
+      if (sessionId) {
+        try {
+          localShown = Boolean(bridge.postAlertNotification(title, body, sessionId));
+        } catch {
+          localShown = Boolean(bridge.postAlertNotification(title, body));
+        }
+      } else {
+        localShown = Boolean(bridge.postAlertNotification(title, body));
+      }
     } else if (inTauri) {
       localShown = await notifyDesktopNative(title, body);
     } else if ('Notification' in window && Notification.permission === 'granted') {

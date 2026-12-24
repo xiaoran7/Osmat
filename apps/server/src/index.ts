@@ -38,6 +38,7 @@ import { OsmatDiskPersistence, type PersistedHubSnapshot } from './persistence.j
 import { migrateLegacyRunnerConfig, resolveDefaultOsmatHomeDir, syncRunnerGatewayHint, type LegacyRunnerMigrationResult, type OsmatHomeLayout } from './osmat-home.js';
 import { killProcessTreeSafe } from './process-tree.js';
 import { ProductStore, type ActiveRunController, type ProductSettings, type ProductStoreOptions } from './product-store.js';
+import { invalidatePreviewPromptCache } from './prompt-preview.js';
 import {
   createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
   executeSafeWebFetch, stripHtmlToCleanText, validateSafePublicUrl,
@@ -496,9 +497,10 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
         return;
       }
 
-      if (await handleMagpiePluginRoute(req, res, reqUrl, { magpiePluginStore, fetchImpl: options.fetchImpl })) return;
+      const invalidatePromptCache = () => { productStore.promptCache.invalidateAll(); invalidatePreviewPromptCache(productStore.promptCache); };
+      if (await handleMagpiePluginRoute(req, res, reqUrl, { magpiePluginStore, fetchImpl: options.fetchImpl, onConfigChanged: invalidatePromptCache })) return;
       if (await handleCollabRoute(req, res, reqUrl, collab)) return;
-      if (await handleDovetPluginRoute(req, res, reqUrl, { dovetPluginStore, workspace, workspaceBrowser, dataDir: options.dataDir, sseCleanups, fetchImpl: options.fetchImpl })) return;
+      if (await handleDovetPluginRoute(req, res, reqUrl, { dovetPluginStore, workspace, workspaceBrowser, dataDir: options.dataDir, sseCleanups, fetchImpl: options.fetchImpl, onConfigChanged: invalidatePromptCache })) return;
       if (await handleEmbeddedAgentHubRoute(req, res, reqUrl, { workspaceBrowser, agentHubClient, runnerSidecar, localRunnerDirect, systemTelemetry, desktopActivity, crossDeviceBridge, productStore, store, magpieUrl: options.magpieUrl, fetchImpl: options.fetchImpl })) return;
       if (await handleOsmatProductRoute(req, res, reqUrl, store, productOptions)) return;
       if (await handleOsmatM4Route(req, res, reqUrl, store, { workspaceRoot: workspace.rootDir })) return;
@@ -680,24 +682,36 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
   });
 
   let stopRemoteControlAnnounce: (() => void) | null = null;
-  const shutdown = async () => {
-    stopRemoteControlAnnounce?.();
-    stopRemoteControlAnnounce = null;
-    productStore.abortAllActiveRuns();
-    removeLocalHubRuntimeFile(options.dataDir);
-    for (const cleanup of [...sseCleanups]) cleanup();
-    server.closeAllConnections?.();
-    if (server.listening) {
-      await new Promise<void>((resolveStop, rejectStop) => {
-        server.close((err) => (err ? rejectStop(err) : resolveStop()));
-      });
-    }
-    productStore.abortAllActiveRuns();
-    const cleanupResults = await Promise.allSettled([runnerSidecar.shutdown(), stopAllBackgroundProcesses()]);
-    await Promise.all([store.flush(), productStore.flush()]);
-    productStore.close();
-    collab.close(); disposeQuickJsWarmPool(); disposeLocalMcpPool();
-    for (const result of cleanupResults) if (result.status === 'rejected') throw result.reason;
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = () => {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      stopRemoteControlAnnounce?.();
+      stopRemoteControlAnnounce = null;
+      productStore.abortAllActiveRuns();
+      removeLocalHubRuntimeFile(options.dataDir);
+      for (const cleanup of [...sseCleanups]) cleanup();
+      server.closeAllConnections?.();
+      let closeErr: unknown = null;
+      try {
+        if (server.listening) {
+          await new Promise<void>((resolveStop, rejectStop) => {
+            server.close((err) => (err && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING' ? rejectStop(err) : resolveStop()));
+          });
+        }
+      } catch (err) {
+        closeErr = err;
+      } finally {
+        productStore.abortAllActiveRuns();
+        const cleanupResults = await Promise.allSettled([runnerSidecar.shutdown(), stopAllBackgroundProcesses()]);
+        await Promise.all([store.flush(), productStore.flush()]);
+        productStore.close();
+        collab.close(); disposeQuickJsWarmPool(); disposeLocalMcpPool();
+        if (closeErr) throw closeErr;
+        for (const result of cleanupResults) if (result.status === 'rejected') throw result.reason;
+      }
+    })();
+    return shutdownPromise;
   };
   shutdownHubFn = shutdown;
 

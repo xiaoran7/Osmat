@@ -389,7 +389,9 @@ export async function syncDesktopWindowZoom(factor: number): Promise<void> {
       const ok = await invokeTauriCommand<boolean>('osmat_window_set_zoom', { factor: safe });
       if (ok) {
         if (typeof document !== 'undefined') {
-          (document.documentElement.style as CSSStyleDeclaration & { zoom?: string }).zoom = '';
+          const style = document.documentElement.style as CSSStyleDeclaration & { zoom?: string };
+          style.zoom = '';
+          style.removeProperty('--osmat-css-zoom');
         }
         return;
       }
@@ -398,8 +400,17 @@ export async function syncDesktopWindowZoom(factor: number): Promise<void> {
     }
   }
   if (typeof document !== 'undefined') {
-    (document.documentElement.style as CSSStyleDeclaration & { zoom?: string }).zoom =
-      Math.abs(safe - 1) < 0.005 ? '' : String(safe);
+    const style = document.documentElement.style as CSSStyleDeclaration & { zoom?: string };
+    const isReset = Math.abs(safe - 1) < 0.005;
+    style.zoom = isReset ? '' : String(safe);
+    if (isReset) {
+      style.removeProperty('--osmat-css-zoom');
+    } else {
+      style.setProperty('--osmat-css-zoom', String(safe));
+    }
+  }
+  if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(OSMAT_WINDOW_ZOOM_EVENT, { detail: { zoom: safe } }));
   }
 }
 

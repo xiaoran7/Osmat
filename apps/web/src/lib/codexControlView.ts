@@ -52,6 +52,114 @@ export function sessionControlKey(
   return session ? `${session.runnerId}::${session.hubSessionId}` : null;
 }
 
+export function sameProviderSessionId(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  return (a?.trim().toLowerCase() ?? '') === (b?.trim().toLowerCase() ?? '');
+}
+
+export type ConfirmedControlBinding = Pick<
+  RemoteSessionInfo,
+  'hubSessionId' | 'hostGeneration' | 'providerSessionId' | 'controlConnected' | 'executionState' | 'currentTurnId'
+>;
+
+export function applyConfirmedControlToSessions(
+  sessions: readonly RemoteSessionInfo[],
+  runnerId: string,
+  confirmed: ConfirmedControlBinding,
+  observedAt: number,
+): RemoteSessionInfo[] {
+  let changed = false;
+  const next = sessions.map((item) => {
+    if (
+      item.runnerId !== runnerId ||
+      item.hubSessionId !== confirmed.hubSessionId ||
+      item.hostGeneration !== confirmed.hostGeneration ||
+      !sameProviderSessionId(item.providerSessionId, confirmed.providerSessionId) ||
+      item.currentTurnId
+    ) {
+      return item;
+    }
+    changed = true;
+    return {
+      ...item,
+      controlConnected: confirmed.controlConnected,
+      executionState: confirmed.executionState,
+      currentTurnId: confirmed.currentTurnId,
+      bindingStateAtMs: observedAt,
+      desktopActive: false,
+    };
+  });
+  return changed ? next : (sessions as RemoteSessionInfo[]);
+}
+
+export function resolveControlPhaseAfterCancel(
+  sessions: readonly RemoteSessionInfo[],
+  runnerId: string,
+  hubSessionId: string,
+): AgentHubControlPhase {
+  const current = sessions.find(
+    (s) => s.runnerId === runnerId && s.hubSessionId === hubSessionId,
+  );
+  return syncControlPhaseForSession('readonly', null, current);
+}
+
+export const WORKSTATION_RESTART_NOTICE_EN = 'Workstation restarted. Check control before retrying.';
+export const WORKSTATION_RESTART_NOTICE_ZH = '工作站已重启，请核对控制权后重试';
+
+export function workstationRestartNotice(isEn: boolean): string {
+  return isEn ? WORKSTATION_RESTART_NOTICE_EN : WORKSTATION_RESTART_NOTICE_ZH;
+}
+
+export interface SessionControlEffectSnapshot {
+  runnerId: string;
+  hubSessionId: string;
+  providerSessionId?: string;
+  visible: boolean | undefined;
+  generation: string | undefined;
+  controlConnected: boolean;
+  currentTurnId: string | null | undefined;
+  desktopActive: boolean | undefined;
+}
+
+export interface SessionControlTransition {
+  abortActive: boolean;
+  clearProgress: boolean;
+  notice: 'keep' | 'clear' | 'restart';
+  clearReleased: boolean;
+}
+
+export function resolveSessionControlTransition(
+  prev: SessionControlEffectSnapshot | null,
+  next: SessionControlEffectSnapshot,
+  hasActiveRequest: boolean,
+): SessionControlTransition {
+  if (!prev) {
+    return { abortActive: false, clearProgress: false, notice: 'keep', clearReleased: false };
+  }
+  const sessionChanged =
+    prev.runnerId !== next.runnerId ||
+    prev.hubSessionId !== next.hubSessionId ||
+    !sameProviderSessionId(prev.providerSessionId, next.providerSessionId) ||
+    prev.visible !== next.visible;
+  if (sessionChanged) {
+    return { abortActive: hasActiveRequest, clearProgress: true, notice: 'clear', clearReleased: true };
+  }
+  const clearReleased = Boolean(next.controlConnected || next.currentTurnId || next.desktopActive);
+  if (prev.generation !== next.generation && hasActiveRequest && next.visible !== false) {
+    return { abortActive: true, clearProgress: true, notice: 'restart', clearReleased };
+  }
+  const controlStateChanged =
+    prev.controlConnected !== next.controlConnected ||
+    prev.currentTurnId !== next.currentTurnId ||
+    prev.desktopActive !== next.desktopActive;
+  if (controlStateChanged) {
+    return { abortActive: false, clearProgress: false, notice: 'clear', clearReleased };
+  }
+  return { abortActive: false, clearProgress: false, notice: 'keep', clearReleased: false };
+}
+
 /**
  * Syncs the active session's control FSM phase on host snapshots or session switches.
  * Resets cleanly when switching session identity; otherwise delegates to `transitionControlFsm`

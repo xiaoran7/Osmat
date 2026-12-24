@@ -27,6 +27,11 @@ import { DovetComposerPicker } from './DovetComposerPicker';
 import { computeWorkspacePopoverLayout, useComposerReflow } from './ComposerModelPopover';
 import { ComposerRemoteTargetPicker, type RemoteLaunchTarget } from './ComposerRemoteTargetPicker';
 import {
+  confirmWorkspaceSelection,
+  filterSavedWorkspaces,
+  formatCompactPath,
+} from './composerWorkspaceSelection';
+import {
   IconBranch, IconCheck, IconChevronRight, IconClose, IconDovet, IconFileText,
   IconFolder, IconFolderOff, IconFolderPlus, IconLayers, IconMonitor, IconRefresh,
   IconSearch, IconSpark,
@@ -51,12 +56,6 @@ export interface ComposerWorkspaceMenuProps {
   onOpenGatewaySettings?: () => void;
   onDelegateToRunner?: (runner: RemoteRunnerInfo) => void;
   onClose: () => void;
-}
-
-function formatCompactPath(rawPath: string): string {
-  const parts = rawPath.split(/[/\\]+/).filter(Boolean);
-  if (parts.length <= 2) return rawPath;
-  return `…/${parts.slice(-2).join('/')}`;
 }
 
 export function ComposerWorkspaceMenu({
@@ -126,17 +125,10 @@ export function ComposerWorkspaceMenu({
     return registerOverlayBackHandler(() => setDirMode(dirMode === 'browse' ? 'workspaces' : dirMode === 'runners' ? runnerParent : 'menu'));
   }, [dirMode, initialMode, runnerParent]);
 
-  const filteredWorkspaces = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return store.workspaces;
-    return store.workspaces.filter(
-      (ws) =>
-        ws.label.toLowerCase().includes(q) ||
-        ws.path.toLowerCase().includes(q) ||
-        (ws.gitBranch ?? '').toLowerCase().includes(q) ||
-        (ws.gitRepoName ?? '').toLowerCase().includes(q),
-    );
-  }, [searchQuery, store.workspaces]);
+  const filteredWorkspaces = useMemo(
+    () => filterSavedWorkspaces(store.workspaces, searchQuery),
+    [searchQuery, store.workspaces],
+  );
 
   useEffect(() => {
     setHighlightIdx(0);
@@ -237,6 +229,26 @@ export function ComposerWorkspaceMenu({
   const isOfflineHub = store.connectionMode === 'browser-local';
   const canBrowseOrGit = store.connectionMode === 'server-hub';
 
+  const handleSelectLocalWorkspace = useCallback(async (targetPath: string, skipStoreSelect = false) => {
+    if (submission.current) return;
+    const request = new AbortController();
+    submission.current = request;
+    try {
+      await confirmWorkspaceSelection({
+        path: targetPath,
+        selectWorkspacePath: store.selectWorkspacePath,
+        onClearRemoteTarget: () => onSelectRemoteLaunchTarget?.(null),
+        onClose,
+        signal: request.signal,
+        skipStoreSelect,
+      });
+    } finally {
+      if (!request.signal.aborted && submission.current === request) {
+        submission.current = null;
+      }
+    }
+  }, [onClose, onSelectRemoteLaunchTarget, store.selectWorkspacePath]);
+
   const handleSearchKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
     if (imeGuard.isComposingKeyEvent(e)) return;
     if (e.key === 'ArrowDown') {
@@ -252,9 +264,7 @@ export function ComposerWorkspaceMenu({
     } else if (e.key === 'Enter' && (keyboardNavActive || searchQuery.trim().length > 0) && filteredWorkspaces[safeHighlightIdx]) {
       e.preventDefault();
       imeGuard.reset();
-      onSelectRemoteLaunchTarget?.(null);
-      if (!isAndroidStandalone) void store.selectWorkspacePath(filteredWorkspaces[safeHighlightIdx]!.path);
-      onClose();
+      void handleSelectLocalWorkspace(filteredWorkspaces[safeHighlightIdx]!.path, isAndroidStandalone);
     }
   };
 
@@ -640,9 +650,7 @@ export function ComposerWorkspaceMenu({
                           setKeyboardNavActive(false);
                         }}
                         onClick={() => {
-                          onSelectRemoteLaunchTarget?.(null);
-                          void store.selectWorkspacePath(ws.path);
-                          onClose();
+                          void handleSelectLocalWorkspace(ws.path);
                         }}
                       >
                         <IconFolder size={15} className="composer-ws-item-icon" />
@@ -682,9 +690,7 @@ export function ComposerWorkspaceMenu({
                   type="button"
                   className={`composer-ws-footer-btn${!remoteLaunchTarget && !currentWsPath ? ' active' : ''}`}
                   onClick={() => {
-                    onSelectRemoteLaunchTarget?.(null);
-                    void store.selectWorkspacePath('');
-                    onClose();
+                    void handleSelectLocalWorkspace('');
                   }}
                 >
                   <IconFolderOff size={15} />
