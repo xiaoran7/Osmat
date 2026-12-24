@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Magpie 状态、错误、ARIA 与触控热区加固
+
+- Web Magpie 遥测状态与并发保存加固：`useMagpiePluginStore` 显式追踪 `statuslineError`/`dashboardError` 并在隐藏标签页挂载时按 `document.visibilityState` + `visibilitychange` 延后首轮拉取，新增 `saveSeqRef` 序守卫与 `configRef.current` 读取并配合 `MagpieStage`/`MagpieTelemetrySheet` 在保存期间禁用云端 MCP 开关。
+- 诚实可空指标、ARIA 与触控热区：`magpiePluginClient` 对缺失或降级的 `usage`/`concurrency` 字段保留可空语义，界面在未加载或 `quotas`/`usage`/`concurrency`/`accounts` 降级时显示 `--`、刷新失败退出绿色连通态并标注跨窗口旧快照；补齐 `aria-controls`、`tabpanel` `id`、`role="status"` 与 `role="alert"`，并在 `@media (pointer: coarse)` 与 `<= 700px` 下将 `.mp-header-icon-btn`、`.mp-stage-tab`、`.mp-header-pill`、`.mp-tab-btn` 扩展至 `>= 44px`。
+
 - 协作仲裁补齐 `dovet_pull` 写盘守卫：`ArbiterWorkspaceOps` 新增受锁二进制写入守卫，代理工具 `dovet_pull` 下载前先校验只读、写域、受保护热点与 Intent-CAS 冲突，放行写入纳入路径锁并写入 `file_change_ledger`，同时保持手动 UI 拉取路由不受影响。
 
 - 修复本机流式插话（`steerActiveRun`）受理前误清草稿/引用/图片及流结算竞态丢消息问题，并在受理回执时按已提交的引用/图片 ID 精确清理，保留延迟受理期间同会话新增的引用与图片；补齐远端 `AgentHubComposer` 发送前 10 MiB 信封预算预检；按提交作用域与已提交 ID 隔离远端工作区启动 `onOpen` 清理，避免跨会话或同会话延迟受理误清。
