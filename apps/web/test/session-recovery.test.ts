@@ -371,6 +371,33 @@ describe('Remote session recovery', () => {
       globalThis.fetch = async () => Response.json({ receipt: { status: 'accepted', result: { response_sent: false } } });
       expect(await dispatchRemoteCommand('pc', 'hub', 'gen', { action: 'resolve_approval', approval_id: 'id', approved: true }, 'cmd'))
         .toMatchObject({ ok: false });
+      globalThis.fetch = async () => Response.json({
+        hub_session_id: 'hub',
+        receipt: { status: 'accepted', client_cmd_id: 'cmd', result: { approval_id: 'other-id' } },
+      });
+      expect(await dispatchRemoteCommand('pc', 'hub', 'gen', { action: 'resolve_approval', approval_id: 'id', approved: true }, 'cmd'))
+        .toMatchObject({ ok: false, data: null, errorCode: 'approval_unconfirmed', outcome: 'failed', clientCmdId: 'cmd' });
+      globalThis.fetch = async () => Response.json({
+        hub_session_id: 'other-hub',
+        receipt: { status: 'accepted', client_cmd_id: 'cmd', result: { approval_id: 'id' } },
+      });
+      expect(await dispatchRemoteCommand('pc', 'hub', 'gen', { action: 'resolve_approval', approval_id: 'id', approved: true }, 'cmd'))
+        .toMatchObject({ ok: false, data: null, errorCode: 'approval_unconfirmed', outcome: 'failed', clientCmdId: 'cmd' });
+      globalThis.fetch = async () => Response.json({
+        hub_session_id: 'hub',
+        receipt: { status: 'accepted', client_cmd_id: 'other-cmd', result: { approval_id: 'id' } },
+      });
+      expect(await dispatchRemoteCommand('pc', 'hub', 'gen', { action: 'resolve_approval', approval_id: 'id', approved: true }, 'cmd'))
+        .toMatchObject({ ok: false, data: null, errorCode: 'command_outcome_unknown', outcome: 'indeterminate', clientCmdId: 'cmd' });
+      globalThis.fetch = async () => Response.json({
+        hub_session_id: 'hub',
+        receipt: { status: 'accepted', client_cmd_id: 'cmd', result: { approval_id: 'id' } },
+      });
+      expect(await dispatchRemoteCommand('pc', 'hub', 'gen', { action: 'resolve_approval', approval_id: 'id', approved: true }, 'cmd'))
+        .toMatchObject({ ok: true, outcome: 'executed', clientCmdId: 'cmd' });
+      globalThis.fetch = async () => Response.json({ hub_session_id: 'hub', status: 'queued' }, { status: 202 });
+      expect(await dispatchRemoteCommand('pc', 'hub', 'gen', { action: 'resolve_approval', approval_id: 'id', approved: true }, 'cmd'))
+        .toMatchObject({ ok: true, status: 202, outcome: 'executed', clientCmdId: 'cmd' });
     } finally {
       globalThis.fetch = original;
     }
@@ -387,6 +414,7 @@ describe('Remote session recovery', () => {
       }],
     );
     expect(actions(null)[0]?.decision).toEqual({ approved: false, status: 'pending' });
+    expect(actions('indeterminate')[0]?.decision).toEqual({ approved: false, status: 'pending' });
     expect(actions('rejected')[0]?.decision?.status).toBe('failed');
     expect(actions('accepted')).toHaveLength(0);
     expect(actions('accepted', 'other')).toHaveLength(1);

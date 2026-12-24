@@ -271,7 +271,12 @@ data: [DONE]
                 todos = emptyList(),
                 titleHint = "Atomic Test",
             )
-            assertTrue(File(dir, "sessions.json").isFile)
+            val sessionsDir = File(dir, "sessions")
+            assertTrue(sessionsDir.isDirectory)
+            val files = sessionsDir.listFiles().orEmpty()
+            assertEquals(1, files.count { it.isFile && it.name.endsWith(".json") })
+            assertTrue(files.none { it.name.endsWith(".tmp") })
+            assertFalse(File(dir, "sessions.json").exists())
             assertFalse(File(dir, "sessions.json.tmp").exists())
             assertEquals("hello atomic", store.getSession("sess_atomic_1")?.messages?.firstOrNull()?.content)
         } finally {
