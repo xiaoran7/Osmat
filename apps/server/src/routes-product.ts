@@ -18,6 +18,8 @@ import type { CrossDeviceBridge } from './cross-device-bridge.js';
 import type { DesktopNativeBridge } from './desktop-bridge.js';
 import { JsonResponseCache } from './http-perf.js';
 import { handleScheduleRoute } from './routes-schedules.js';
+import { handleTeamRoute } from './routes-teams.js';
+import type { TeamService } from './team-service.js';
 import type { ScheduleService } from './schedule-service.js';
 import { SERVER_VERSION } from './index.js';
 import type { DovetPluginStore } from './dovet-plugin-store.js';
@@ -52,6 +54,7 @@ export interface OsmatProductRouteOptions {
   crossDeviceBridge?: CrossDeviceBridge;
   fcmPush?: FcmPushService;
   schedules?: ScheduleService;
+  teams?: TeamService;
   sessionCwds: Map<string, string>;
   magpieUrl?: string;
   skipAdbProbe?: boolean;
@@ -786,5 +789,6 @@ export async function handleOsmatProductRoute(
   }
 
   if (options.schedules && await handleScheduleRoute(req, res, pathname, method, options.schedules)) return true;
+  if (options.teams && await handleTeamRoute(req, res, pathname, method, options.teams)) return true;
   return handleProductRuntimeRoute(req, res, pathname, method, store, options);
 }

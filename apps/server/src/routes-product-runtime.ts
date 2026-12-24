@@ -33,6 +33,7 @@ import {
   createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
 } from './production-executors.js';
 import { buildScheduleToolsRuntime } from './routes-schedules.js';
+import { buildTeamToolsRuntime } from './routes-teams.js';
 import { parseDispatchMode, type PrepareRunWorkspaceResult } from './routes-collab.js';
 import { buildBgProcessToolsRuntime } from './bg-process-manager.js';
 import { readWorkspaceAgentsMd } from './context-bootstrap.js';
@@ -71,6 +72,7 @@ function sessionToolRuntimes(
     buildDovetAgentToolsRuntime({ dovetPluginStore, workspaceRoot, sessionId, dataDir: productStore.dataDir, fetchImpl, workspace: lease?.workspace }),
     buildCrossDeviceAgentToolsRuntime(crossDeviceBridge),
     buildScheduleToolsRuntime(options.schedules, sessionId, productStore.getSession(sessionId) ?? undefined),
+    buildTeamToolsRuntime(options.teams, sessionId, productStore.getSession(sessionId) ?? undefined),
   ];
 }
 

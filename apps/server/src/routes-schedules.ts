@@ -4,7 +4,7 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ExtraToolRuntime } from './dovet-agent-tools.js';
-import { executeHeadlessRun } from './headless-run.js';
+import { executeHeadlessRun, unattendedPolicy } from './headless-run.js';
 import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
 import { ScheduleError } from './schedule-core.js';
@@ -22,7 +22,7 @@ export function createScheduleService(store: OsmatHubStore, options: OsmatProduc
       : productStore.createSession({ title: task.name, workspacePath: task.workspacePath, modelId: task.modelId }).sessionId,
     run: (task, runId, sessionId) => executeHeadlessRun(store, options, {
       runId, sessionId, prompt: task.prompt,
-      permissionPolicy: productStore.getSession(sessionId)?.harnessMode === 'omo-guarded' ? 'strict' : 'auto',
+      permissionPolicy: unattendedPolicy(productStore.getSession(sessionId)?.harnessMode),
       ...(task.modelId ? { modelId: task.modelId } : {}),
       ...(task.workspacePath ? { workspacePath: task.workspacePath } : {}),
     }),

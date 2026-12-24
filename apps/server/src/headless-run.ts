@@ -14,6 +14,11 @@ export interface HeadlessRunResult {
   error?: string;
 }
 
+/** Nobody is watching when these runs start, so a conversation's full access is never carried over. */
+export function unattendedPolicy(harnessMode: string | undefined): 'strict' | 'auto' {
+  return harnessMode === 'omo-guarded' ? 'strict' : 'auto';
+}
+
 /** Accepts the response surface used by `sendJson` and the SSE sink; the event frames themselves are dropped. */
 class DiscardedResponse extends PassThrough {
   statusCode = 200;
