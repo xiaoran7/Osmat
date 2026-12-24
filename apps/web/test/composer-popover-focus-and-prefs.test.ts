@@ -120,6 +120,21 @@ vi.mock('react', async (importOriginal) => {
       if (!h) return actual.useLayoutEffect(create, deps);
       h.pendingEffects.push({ index: h.cursor++, create, deps });
     },
+    useSyncExternalStore<T>(
+      subscribe: (onStoreChange: () => void) => () => void,
+      getSnapshot: () => T,
+      getServerSnapshot?: () => T,
+    ) {
+      const h = activeHarness;
+      if (!h) return actual.useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+      const idx = h.cursor++;
+      const prev = h.effects[idx];
+      if (!prev || !Object.is(prev.deps?.[0], subscribe)) {
+        if (typeof prev?.cleanup === 'function') prev.cleanup();
+        h.effects[idx] = { deps: [subscribe], cleanup: subscribe(() => {}) };
+      }
+      return getSnapshot();
+    },
   };
 });
 
@@ -151,7 +166,10 @@ class FakeElement {
   tagName: string;
   attrs: Record<string, string | boolean | undefined>;
   children: FakeElement[] = [];
+  parentElement: FakeElement | null = null;
   disabled: boolean;
+  hidden: boolean;
+  open: boolean;
   tabIndex: number;
   isConnected = true;
   listeners = new Map<string, Set<(event: unknown) => void>>();
@@ -161,12 +179,17 @@ class FakeElement {
     this.tagName = tagName.toUpperCase();
     this.attrs = attrs;
     this.disabled = Boolean(attrs.disabled);
+    this.hidden = Boolean(attrs.hidden);
+    this.open = Boolean(attrs.open);
     this.tabIndex = this.tagName === 'BUTTON' || this.tagName === 'INPUT' ? 0 : -1;
     this.onFocusCb = onFocusCb;
   }
 
   append(...nodes: FakeElement[]): this {
-    this.children.push(...nodes);
+    for (const node of nodes) {
+      node.parentElement = this;
+      this.children.push(node);
+    }
     return this;
   }
 
@@ -362,6 +385,14 @@ describe('useComposerPopoverFocus & portaled composer popovers', () => {
 
     const withButtons = makeEl('div').append(makeEl('button', { disabled: true }), makeEl('button'));
     expect(findInitialPopoverFocusTarget(withButtons as unknown as HTMLElement)).toBe(withButtons.children[1]);
+
+    const visibleBtn = makeEl('button');
+    const closedDetails = makeEl('details', { open: false }).append(
+      makeEl('summary'),
+      makeEl('div').append(makeEl('button', { 'aria-pressed': 'true' })),
+    );
+    const withClosedDetails = makeEl('div').append(visibleBtn, closedDetails);
+    expect(findInitialPopoverFocusTarget(withClosedDetails as unknown as HTMLElement)).toBe(visibleBtn);
   });
 
   it('moves focus on open, supports Arrow/Home/End navigation, and restores trigger focus on Escape only', () => {

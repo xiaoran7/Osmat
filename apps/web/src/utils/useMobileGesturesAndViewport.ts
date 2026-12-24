@@ -11,6 +11,7 @@ import {
   VelocityTracker,
   triggerTactileFeedback,
 } from './interactionPhysics';
+import { getActiveCssZoom, OSMAT_WINDOW_ZOOM_EVENT } from './tauriHostBridge';
 
 declare global {
   interface Window {
@@ -184,12 +185,16 @@ export function useMobileGesturesAndViewport(store: OsmatProductStore, isMobile:
       return;
     }
     const syncViewportHeight = () => {
-      document.documentElement.style.setProperty('--vvh', `${Math.round(vv.height)}px`);
+      document.documentElement.style.setProperty('--vvh', `${Math.round(vv.height / getActiveCssZoom())}px`);
     };
     syncViewportHeight();
     vv.addEventListener('resize', syncViewportHeight);
+    window.addEventListener('resize', syncViewportHeight);
+    window.addEventListener(OSMAT_WINDOW_ZOOM_EVENT, syncViewportHeight);
     return () => {
       vv.removeEventListener('resize', syncViewportHeight);
+      window.removeEventListener('resize', syncViewportHeight);
+      window.removeEventListener(OSMAT_WINDOW_ZOOM_EVENT, syncViewportHeight);
       document.documentElement.style.removeProperty('--vvh');
     };
   }, [isMobile]);

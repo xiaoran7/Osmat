@@ -1,0 +1,306 @@
+/**
+ * Unit tests for controller-identity run registry guards, immutable replay sequencing,
+ * and delta-first replay buffer eviction (`product-run-registry.ts`, `product-run-stream.ts`).
+ * Author: Tanner
+ */
+import { EventEmitter } from 'node:events';
+import type { ServerResponse } from 'node:http';
+import type { RunStreamSseEvent } from '@osmat/protocol';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ProductRunRegistry } from '../src/product-run-registry.js';
+import { createDetachedRunEventSink } from '../src/product-run-stream.js';
+import { ProductStore } from '../src/product-store.js';
+import type { OsmatHubStore } from '../src/store.js';
+
+class MockSseResponse extends EventEmitter {
+  writableEnded = false;
+  readonly rawChunks: string[] = [];
+
+  write(chunk: string): boolean {
+    if (!this.writableEnded) this.rawChunks.push(chunk);
+    return true;
+  }
+
+  end(): this {
+    this.writableEnded = true;
+    return this;
+  }
+}
+
+describe('ProductRunRegistry controller-identity guards and immutable replay', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('prevents a superseded run sharing runId from mutating replacement run state', () => {
+    const registry = new ProductRunRegistry();
+    const ctrl1 = registry.registerRun('shared_run', 'sess_guard');
+    const ctrl2 = registry.registerRun('shared_run', 'sess_guard');
+
+    expect(ctrl1.abortController.signal.aborted).toBe(true);
+    expect(ctrl2.status).toBe('running');
+    expect(registry.getActiveRun('shared_run')).toBe(ctrl2);
+
+    const enqueued = registry.enqueueSteer('shared_run', { role: 'user', content: 'keep steer for ctrl2' });
+    expect(enqueued).toEqual({ queuedCount: 1, sessionId: 'sess_guard' });
+
+    // Stale controller mutations must be no-ops
+    const staleSeq = registry.pushRunEvent(
+      'shared_run',
+      { type: 'run_error', sessionId: 'sess_guard', turn: 1, message: 'stale teardown error' },
+      ctrl1,
+    );
+    expect(staleSeq).toBe(0);
+    expect(ctrl2.events).toHaveLength(0);
+    expect(ctrl2.status).toBe('running');
+
+    registry.setPendingApproval(
+      'shared_run',
+      {
+        approvalId: 'appr_stale',
+        toolCallId: 'tc_stale',
+        toolName: 'exec_shell',
+        input: { command: 'echo stale' },
+        code: 'SHELL',
+        reason: 'stale approval',
+        risk: 'high',
+        createdAt: new Date().toISOString(),
+        resolve: () => {},
+      },
+      ctrl1,
+    );
+    expect(ctrl2.pendingApproval).toBeUndefined();
+    expect(ctrl2.status).toBe('running');
+
+    expect(registry.drainSteer('shared_run', ctrl1)).toEqual([]);
+    expect(ctrl2.steerQueue).toHaveLength(1);
+
+    registry.finishRun('shared_run', ctrl1);
+    expect(registry.getActiveRun('shared_run')).toBe(ctrl2);
+
+    // Replacement controller retains full control
+    expect(registry.drainSteer('shared_run', ctrl2)).toEqual([{ role: 'user', content: 'keep steer for ctrl2' }]);
+    const liveSeq = registry.pushRunEvent(
+      'shared_run',
+      { type: 'run_start', sessionId: 'sess_guard', runId: 'shared_run', mode: 'pi-sovereign', modelId: 'm1' },
+      ctrl2,
+    );
+    expect(liveSeq).toBe(1);
+    expect(ctrl2.events).toHaveLength(1);
+  });
+
+  it('isolates superseded detached sink teardown, pending delta flushes, and approval waiters', async () => {
+    vi.useFakeTimers();
+    const productStore = new ProductStore();
+    const mockHubStore = { upsertApproval: vi.fn() } as unknown as OsmatHubStore;
+
+    const ctrl1 = productStore.registerRun('reused_sink_run', 'sess_sink');
+    const res1 = new MockSseResponse();
+    const sink1 = createDetachedRunEventSink({
+      runId: ctrl1.runId,
+      runCtrl: ctrl1,
+      sessionId: 'sess_sink',
+      res: res1 as unknown as ServerResponse,
+      store: mockHubStore,
+      options: { productStore } as unknown as Parameters<typeof createDetachedRunEventSink>[0]['options'],
+    });
+    const waiter1 = sink1.createApprovalWaiter(() => 1, ctrl1.abortController.signal);
+
+    // Buffer a delta in sink1 (not yet flushed) and pause on approval
+    sink1.publishEvent({
+      type: 'tool_output_delta',
+      sessionId: 'sess_sink',
+      turn: 1,
+      toolCallId: 'tc_old',
+      toolName: 'exec_shell',
+      stream: 'stdout',
+      delta: 'stale-output\n',
+    });
+    const approval1 = waiter1({
+      toolCallId: 'tc_old',
+      toolName: 'exec_shell',
+      input: { command: 'rm -rf /tmp/x' },
+      code: 'SHELL',
+      reason: 'old run approval',
+      risk: 'high',
+    });
+
+    // Supersede with a replacement run reusing the same runId
+    const ctrl2 = productStore.registerRun('reused_sink_run', 'sess_sink');
+    const res2 = new MockSseResponse();
+    const sink2 = createDetachedRunEventSink({
+      runId: ctrl2.runId,
+      runCtrl: ctrl2,
+      sessionId: 'sess_sink',
+      res: res2 as unknown as ServerResponse,
+      store: mockHubStore,
+      options: { productStore } as unknown as Parameters<typeof createDetachedRunEventSink>[0]['options'],
+    });
+
+    try {
+      expect((await approval1).approved).toBe(false);
+
+      sink2.publishEvent({
+        type: 'run_start',
+        sessionId: 'sess_sink',
+        runId: 'reused_sink_run',
+        mode: 'pi-sovereign',
+        modelId: 'm2',
+      });
+
+      // Stale teardown from run 1: buffered delta flush, run_error, queued approval, and cleanup
+      sink1.publishEvent({
+        type: 'tool_output_delta',
+        sessionId: 'sess_sink',
+        turn: 1,
+        toolCallId: 'tc_old',
+        toolName: 'exec_shell',
+        stream: 'stdout',
+        delta: 'more-stale-output\n',
+      });
+      sink1.publishEvent({
+        type: 'run_error',
+        sessionId: 'sess_sink',
+        turn: 1,
+        message: 'old run exploded',
+      });
+      const lateApproval = await waiter1({
+        toolCallId: 'tc_old_2',
+        toolName: 'write_file',
+        input: {},
+        code: 'WRITE',
+        reason: 'late stale approval',
+        risk: 'high',
+      });
+      expect(lateApproval.approved).toBe(false);
+      sink1.cleanup();
+      vi.advanceTimersByTime(32);
+
+      // Replacement run must be completely untouched by run 1
+      expect(ctrl2.status).toBe('running');
+      expect(ctrl2.pendingApproval).toBeUndefined();
+      expect(ctrl2.events.map((item) => item.event.type)).toEqual(['run_start']);
+    } finally {
+      sink2.cleanup();
+      productStore.close();
+    }
+  });
+
+  it('replays only unseen tool_output_delta frames on afterSeq reconnect without duplicating prior chunks', () => {
+    const registry = new ProductRunRegistry();
+    const ctrl = registry.registerRun('run_replay_exact', 'sess_replay');
+
+    const seq1 = registry.pushRunEvent(
+      ctrl.runId,
+      {
+        type: 'tool_output_delta',
+        sessionId: 'sess_replay',
+        turn: 1,
+        toolCallId: 'tc_shell',
+        toolName: 'exec_shell',
+        stream: 'stdout',
+        delta: 'LINE1\n',
+      },
+      ctrl,
+    );
+    const seq2 = registry.pushRunEvent(
+      ctrl.runId,
+      {
+        type: 'tool_output_delta',
+        sessionId: 'sess_replay',
+        turn: 1,
+        toolCallId: 'tc_shell',
+        toolName: 'exec_shell',
+        stream: 'stdout',
+        delta: 'LINE2\n',
+      },
+      ctrl,
+    );
+
+    expect(seq1).toBe(1);
+    expect(seq2).toBe(2);
+
+    const sub = registry.subscribeRun(ctrl.runId, 1, () => {});
+    try {
+      expect(sub.found).toBe(true);
+      expect(sub.replay).toHaveLength(1);
+      expect(sub.replay[0]!.seq).toBe(2);
+      expect(sub.replay[0]!.event).toMatchObject({
+        type: 'tool_output_delta',
+        toolCallId: 'tc_shell',
+        stream: 'stdout',
+        delta: 'LINE2\n',
+      });
+      const combined = 'LINE1\n' + (sub.replay[0]!.event as Extract<RunStreamSseEvent, { type: 'tool_output_delta' }>).delta;
+      expect(combined).toBe('LINE1\nLINE2\n');
+    } finally {
+      sub.unsubscribe();
+    }
+  });
+
+  it('evicts oldest delta events before lifecycle events when exceeding 1024 buffered frames', () => {
+    const registry = new ProductRunRegistry();
+    const ctrl = registry.registerRun('run_evict_deltas', 'sess_evict');
+
+    registry.pushRunEvent(
+      ctrl.runId,
+      { type: 'run_start', sessionId: 'sess_evict', runId: ctrl.runId, mode: 'pi-sovereign', modelId: 'm1' },
+      ctrl,
+    );
+    registry.pushRunEvent(
+      ctrl.runId,
+      { type: 'tool_start', sessionId: 'sess_evict', turn: 1, toolCallId: 'tc_1', toolName: 'exec_shell', input: {} },
+      ctrl,
+    );
+    registry.pushRunEvent(
+      ctrl.runId,
+      {
+        type: 'approval_needed',
+        sessionId: 'sess_evict',
+        turn: 1,
+        approvalId: 'appr_1',
+        toolCallId: 'tc_1',
+        toolName: 'exec_shell',
+        input: {},
+        risk: 'high',
+        code: 'SHELL',
+        reason: 'confirm',
+      },
+      ctrl,
+    );
+
+    for (let i = 0; i < 1100; i += 1) {
+      registry.pushRunEvent(
+        ctrl.runId,
+        {
+          type: 'tool_output_delta',
+          sessionId: 'sess_evict',
+          turn: 1,
+          toolCallId: 'tc_1',
+          toolName: 'exec_shell',
+          stream: 'stdout',
+          delta: `chunk-${i}\n`,
+        },
+        ctrl,
+      );
+    }
+
+    const sub = registry.subscribeRun(ctrl.runId, 0, () => {});
+    try {
+      expect(sub.replay).toHaveLength(1024);
+      expect(sub.replay[0]!.event.type).toBe('run_start');
+      expect(sub.replay[1]!.event.type).toBe('tool_start');
+      expect(sub.replay[2]!.event.type).toBe('approval_needed');
+      // Remaining 1021 entries are the latest tool_output_delta chunks in strictly ascending seq order
+      const firstDelta = sub.replay[3]!.event as Extract<RunStreamSseEvent, { type: 'tool_output_delta' }>;
+      const lastDelta = sub.replay[1023]!.event as Extract<RunStreamSseEvent, { type: 'tool_output_delta' }>;
+      expect(firstDelta.delta).toBe('chunk-79\n');
+      expect(lastDelta.delta).toBe('chunk-1099\n');
+      for (let i = 1; i < sub.replay.length; i += 1) {
+        expect(sub.replay[i]!.seq).toBeGreaterThan(sub.replay[i - 1]!.seq);
+      }
+    } finally {
+      sub.unsubscribe();
+    }
+  });
+});

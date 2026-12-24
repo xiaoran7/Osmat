@@ -275,14 +275,35 @@ export function useComposerPopoverStyle({
   return open ? style : null;
 }
 
+function isHiddenInPopover(el: HTMLElement, container: HTMLElement): boolean {
+  let node: HTMLElement | null = el;
+  while (node && node !== container) {
+    if (node.hidden) return true;
+    const parent: HTMLElement | null = node.parentElement;
+    if (parent && parent.tagName === 'DETAILS' && !(parent as HTMLDetailsElement).open && node.tagName !== 'SUMMARY') {
+      return true;
+    }
+    node = parent;
+  }
+  return false;
+}
+
+function queryVisiblePopoverElement(container: HTMLElement, selector: string): HTMLElement | null {
+  for (const el of container.querySelectorAll<HTMLElement>(selector)) {
+    if (!isHiddenInPopover(el, container)) return el;
+  }
+  return null;
+}
+
 export function findInitialPopoverFocusTarget(container: HTMLElement): HTMLElement | null {
   return (
-    container.querySelector<HTMLElement>('input[type="search"]:not(:disabled)') ??
-    container.querySelector<HTMLElement>(
+    queryVisiblePopoverElement(container, 'input[type="search"]:not(:disabled)') ??
+    queryVisiblePopoverElement(
+      container,
       'button[aria-checked="true"]:not(:disabled), button[aria-selected="true"]:not(:disabled), button[aria-pressed="true"]:not(:disabled)',
     ) ??
-    container.querySelector<HTMLElement>('input[type="range"]:not(:disabled)') ??
-    container.querySelector<HTMLElement>('button:not(:disabled)')
+    queryVisiblePopoverElement(container, 'input[type="range"]:not(:disabled)') ??
+    queryVisiblePopoverElement(container, 'button:not(:disabled)')
   );
 }
 
@@ -380,7 +401,8 @@ export function useComposerPopoverFocus({
       if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
       const target = event.target as HTMLElement | null;
       if (!target || target.tagName !== 'BUTTON') return;
-      const items = Array.from(container.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+      const items = Array.from(container.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'))
+        .filter((item) => !isHiddenInPopover(item, container));
       const index = items.indexOf(target as HTMLButtonElement);
       if (index < 0) return;
       event.preventDefault();

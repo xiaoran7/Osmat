@@ -70,12 +70,12 @@ export function bootstrapScopedAgentContext(options: {
 
   const legacyMemoryPath = join(layout.rootDir, 'MEMORY.md');
   const legacyUserPath = join(layout.rootDir, 'USER.md');
-  const memoryRaw =
-    (existsSync(layout.memoryFile) ? readFileSync(layout.memoryFile, 'utf8') : '') ||
-    (existsSync(legacyMemoryPath) ? readFileSync(legacyMemoryPath, 'utf8') : '');
-  const userRaw =
-    (existsSync(layout.userMemoryFile) ? readFileSync(layout.userMemoryFile, 'utf8') : '') ||
-    (existsSync(legacyUserPath) ? readFileSync(legacyUserPath, 'utf8') : '');
+  const memoryRaw = existsSync(layout.memoryFile)
+    ? readFileSync(layout.memoryFile, 'utf8')
+    : (existsSync(legacyMemoryPath) ? readFileSync(legacyMemoryPath, 'utf8') : '');
+  const userRaw = existsSync(layout.userMemoryFile)
+    ? readFileSync(layout.userMemoryFile, 'utf8')
+    : (existsSync(legacyUserPath) ? readFileSync(legacyUserPath, 'utf8') : '');
 
   const memoryStore = new DeclarativeMemoryStore({ memoryRaw, userRaw });
   const skillsDirExisted = existsSync(layout.skillsDir);

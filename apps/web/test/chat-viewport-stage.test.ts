@@ -13,6 +13,7 @@ import {
   groupVisibleIntoTurns,
   resolveBottomEpsilon,
   resolveReadingTop,
+  shouldPauseFollowForClick,
   shouldPauseFollowForInnerScroll,
 } from '../src/utils/chatViewportStage';
 import {
@@ -152,5 +153,118 @@ describe('@osmat/web Chat Viewport Stage & Scroll Pacing', () => {
     expect(DETAIL_SCROLL_SELECTOR).toContain('.ah-activity-unified');
     expect(DETAIL_SCROLL_SELECTOR).toContain('.cds-thinking');
     expect(DETAIL_SCROLL_SELECTOR).not.toContain('summary');
+  });
+
+  it('pauses follow only for disclosure controls and tool activity tabs, not Copy/Wrap/Quote or inert card clicks', () => {
+    interface MockNode {
+      tag: string;
+      classes?: string[];
+      attrs?: Record<string, string>;
+      parent?: MockNode;
+    }
+
+    const matchesSimple = (node: MockNode, simple: string): boolean => {
+      const tagMatch = simple.match(/^[a-zA-Z0-9-]+/);
+      if (tagMatch && node.tag.toLowerCase() !== tagMatch[0].toLowerCase()) return false;
+      for (const cls of simple.match(/\.[a-zA-Z0-9_-]+/g) ?? []) {
+        if (!(node.classes ?? []).includes(cls.slice(1))) return false;
+      }
+      for (const attr of simple.match(/\[[^\]]+\]/g) ?? []) {
+        const eq = attr.indexOf('=');
+        if (eq === -1) {
+          const key = attr.slice(1, -1);
+          if (!node.attrs || !(key in node.attrs)) return false;
+        } else {
+          const key = attr.slice(1, eq);
+          const val = attr.slice(eq + 1, -1).replace(/^["']|["']$/g, '');
+          if (node.attrs?.[key] !== val) return false;
+        }
+      }
+      return true;
+    };
+
+    const matchesComplex = (node: MockNode, complex: string): boolean => {
+      const parts = complex.trim().split(/\s+/);
+      if (!matchesSimple(node, parts[parts.length - 1])) return false;
+      let cursor = node.parent;
+      for (let i = parts.length - 2; i >= 0; i--) {
+        while (cursor && !matchesSimple(cursor, parts[i])) cursor = cursor.parent;
+        if (!cursor) return false;
+        cursor = cursor.parent;
+      }
+      return true;
+    };
+
+    const makeEl = (node: MockNode): Pick<Element, 'closest'> => ({
+      closest(selector: string): Element | null {
+        const clauses = selector.split(',').map((s) => s.trim()).filter(Boolean);
+        let cursor: MockNode | undefined = node;
+        while (cursor) {
+          if (clauses.some((clause) => matchesComplex(cursor!, clause))) {
+            return cursor as unknown as Element;
+          }
+          cursor = cursor.parent;
+        }
+        return null;
+      },
+    });
+
+    const codeCard: MockNode = { tag: 'div', classes: ['md-code-card'] };
+    const activityCard: MockNode = { tag: 'div', classes: ['ah-activity-unified'] };
+    const thinkingCard: MockNode = { tag: 'div', classes: ['cds-thinking', 'ah-thinking-accordion'] };
+    const bgTasksBlock: MockNode = { tag: 'div', classes: ['remote-bg-tasks-block'] };
+
+    // Positive: disclosure controls and tool activity tabs (including nested child spans/SVGs) pause follow.
+    expect(DETAIL_CLICK_SELECTOR).toBe('summary, button[aria-expanded], .ah-activity-unified [role="tab"]');
+    expect(shouldPauseFollowForClick(makeEl({ tag: 'summary' }))).toBe(true);
+    expect(shouldPauseFollowForClick(makeEl({
+      tag: 'span',
+      parent: { tag: 'button', classes: ['remote-card-mini-copy'], attrs: { 'aria-expanded': 'false' }, parent: codeCard },
+    }))).toBe(true);
+    expect(shouldPauseFollowForClick(makeEl({
+      tag: 'svg',
+      parent: { tag: 'button', classes: ['cds-thinking-toggle'], attrs: { 'aria-expanded': 'false' }, parent: thinkingCard },
+    }))).toBe(true);
+    expect(shouldPauseFollowForClick(makeEl({
+      tag: 'span',
+      parent: { tag: 'button', classes: ['ah-activity-unified-main'], attrs: { 'aria-expanded': 'true' }, parent: activityCard },
+    }))).toBe(true);
+    expect(shouldPauseFollowForClick(makeEl({
+      tag: 'button',
+      classes: ['remote-bg-tasks-trigger'],
+      attrs: { 'aria-expanded': 'false' },
+      parent: bgTasksBlock,
+    }))).toBe(true);
+    expect(shouldPauseFollowForClick(makeEl({
+      tag: 'span',
+      parent: { tag: 'button', classes: ['ah-activity-subtab'], attrs: { role: 'tab', 'aria-selected': 'false' }, parent: activityCard },
+    }))).toBe(true);
+
+    // Negative: non-disclosure actions and inert content inside cards must keep live follow active.
+    expect(shouldPauseFollowForClick(makeEl({
+      tag: 'span',
+      parent: { tag: 'button', classes: ['remote-card-mini-copy'], parent: codeCard },
+    }))).toBe(false);
+    expect(shouldPauseFollowForClick(makeEl({
+      tag: 'button',
+      classes: ['remote-card-mini-copy'],
+      attrs: { 'aria-pressed': 'false' },
+      parent: codeCard,
+    }))).toBe(false);
+    expect(shouldPauseFollowForClick(makeEl({
+      tag: 'span',
+      parent: { tag: 'button', classes: ['cds-thinking-copy'], parent: thinkingCard },
+    }))).toBe(false);
+    expect(shouldPauseFollowForClick(makeEl({
+      tag: 'button',
+      classes: ['remote-quote-btn'],
+      parent: activityCard,
+    }))).toBe(false);
+    expect(shouldPauseFollowForClick(makeEl({ tag: 'code', parent: { tag: 'pre', parent: codeCard } }))).toBe(false);
+    expect(shouldPauseFollowForClick(makeEl({ tag: 'div', parent: activityCard }))).toBe(false);
+    expect(shouldPauseFollowForClick(makeEl({ tag: 'p', parent: thinkingCard }))).toBe(false);
+    expect(shouldPauseFollowForClick(makeEl({ tag: 'span', parent: bgTasksBlock }))).toBe(false);
+    expect(shouldPauseFollowForClick(null)).toBe(false);
+    expect(shouldPauseFollowForClick(undefined)).toBe(false);
   });
 });
