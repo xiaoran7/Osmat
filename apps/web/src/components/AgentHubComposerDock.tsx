@@ -87,6 +87,8 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   const [queueIndex, setQueueIndex] = useState(0);
   const selectedIndex = Math.max(0, Math.min(queueIndex, queued.length - 1));
   const bufferedPayload = queued[selectedIndex];
+  const queueHeadPaused = queued[0]?.state === 'failed';
+  const retryingQueuedRef = useRef(false);
   const lastItem = agentHub.activeItems.at(-1);
   const starting = agentHub.startingTurn || (!cmdBusy && session.executionState !== 'releasing_control' &&
     lastItem?.optimisticStatus === 'sent' && (!lastItem.turnId || session.executionState === 'connecting'));
@@ -157,16 +159,69 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     if (!session.controlConnected && turnTransition !== 'starting') return;
     void agentHub.sendSessionCommand({ action: 'interrupt' }, '中断当前轮次');
   }, [agentHub, controlPending, session.controlConnected, session.executionState, turnTransition]);
+  const appendQueuedToDraft = useCallback((text: string, attachments?: AgentHubComposerSubmitPayload['attachments']) => {
+    if (text) {
+      const nextDraft = draftRef.current ? `${draftRef.current}\n${text}` : text;
+      draftRef.current = nextDraft;
+      setPromptDraft(nextDraft);
+      writeSessionDraft(sessionScopeKey, nextDraft);
+    }
+    if (attachments?.length) {
+      agentHub.queue.setAttachments(files => [...files, ...attachments]);
+    }
+  }, [agentHub.queue, sessionScopeKey]);
   const handleFlushQueuedNow = useCallback(() => {
     if (bufferedPayload && canSteer && session.currentTurnId) void agentHub.queue.steer(bufferedPayload.id, session.currentTurnId);
   }, [agentHub.queue, bufferedPayload, canSteer, session.currentTurnId]);
   const handleEditQueued = useCallback(async () => {
     if (!bufferedPayload || !await agentHub.queue.remove(bufferedPayload.id)) return;
-    const text = bufferedPayload.command.text;
-    setPromptDraft(current => current ? `${current}\n${text}` : text);
-    writeSessionDraft(sessionScopeKey, draftRef.current ? `${draftRef.current}\n${text}` : text);
-    agentHub.queue.setAttachments(files => [...files, ...bufferedPayload.command.attachments ?? []]);
-  }, [agentHub.queue, bufferedPayload, sessionScopeKey]);
+    appendQueuedToDraft(bufferedPayload.command.text, bufferedPayload.command.attachments);
+  }, [agentHub.queue, appendQueuedToDraft, bufferedPayload]);
+  const handleRetryQueued = useCallback(async () => {
+    if (!bufferedPayload || bufferedPayload.state !== 'failed' || retryingQueuedRef.current) return;
+    const target = bufferedPayload;
+    const payload: AgentHubComposerSubmitPayload = {
+      prompt: target.command.text,
+      attachments: target.command.attachments,
+      ...(target.command.model ? { model: target.command.model } : {}),
+      ...(target.command.effort ? { effort: target.command.effort } : {}),
+      ...(target.command.permission_mode
+        ? { permissionMode: target.command.permission_mode === 'bypassPermissions' ? 'bypassPermissions' : 'auto' }
+        : {}),
+    };
+    const goal = canSendGoalNow && isCodexGoalCommand(payload.prompt);
+    const allowSteerNow = !goal && canSteer && !payload.prompt.startsWith('/');
+    const canDirectNow = goal || canDeliverNow || allowSteerNow;
+    if (desktopOccupied || controlPending || (!canDirectNow && !canEnqueuePrompt)) {
+      if (writeBlockedReason) agentHub.pushToast?.(writeBlockedReason);
+      return;
+    }
+    retryingQueuedRef.current = true;
+    try {
+      const removed = await agentHub.queue.remove(target.id);
+      if (!removed) return;
+      let accepted = false;
+      try {
+        accepted = canDirectNow
+          ? await onDispatchPayload(payload, !goal && allowSteerNow)
+          : await agentHub.queue.enqueue(payload);
+      } catch {
+        accepted = false;
+      }
+      if (accepted) {
+        triggerTactileFeedback('confirm');
+        return;
+      }
+      appendQueuedToDraft(target.command.text, target.command.attachments);
+      agentHub.pushToast?.(
+        isEn
+          ? 'Retry failed. Restored message to the composer draft.'
+          : '重试发送失败，已将消息和附件恢复到输入框草稿',
+      );
+    } finally {
+      retryingQueuedRef.current = false;
+    }
+  }, [agentHub, appendQueuedToDraft, bufferedPayload, canDeliverNow, canEnqueuePrompt, canSendGoalNow, canSteer, controlPending, desktopOccupied, isEn, onDispatchPayload, writeBlockedReason]);
   const handleCancelQueued = useCallback(
     () => { if (bufferedPayload) void agentHub.queue.remove(bufferedPayload.id); },
     [agentHub.queue, bufferedPayload],
@@ -218,6 +273,8 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
         queueLength={queued.length}
         sendingQueued={agentHub.queue.busy || bufferedPayload?.state === 'sending'}
         queuedState={bufferedPayload?.state}
+        queuedError={bufferedPayload?.error}
+        queueHeadPaused={queueHeadPaused}
         queueIndex={selectedIndex}
         onQueueIndexChange={setQueueIndex}
         promptDraft={promptDraft}
@@ -228,6 +285,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
         onPromptDraftChange={setPromptDraft}
         onSubmitPrompt={handleComposerSubmit}
         onInterrupt={handleInterrupt}
+        onRetryQueued={handleRetryQueued}
         onFlushQueuedNow={handleFlushQueuedNow}
         onEditQueued={handleEditQueued}
         onCancelQueued={handleCancelQueued}

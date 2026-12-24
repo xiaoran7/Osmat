@@ -69,11 +69,11 @@ import {
 } from './ComposerSlashAndFileMenu';
 import { registerOverlayBackHandler } from './Primitives';
 import { RemoteMessageImages } from './RemoteMessageImages';
+import { AgentHubQueuedBanner } from './AgentHubQueuedBanner';
 
 export type RemoteAttachmentPayload = NonNullable<SendRemotePromptOptions['attachments']>[number];
 export { MAX_REMOTE_ATTACHMENT_BYTES };
 import {
-  IconChevronDown,
   IconClose,
   IconPaperclip,
   IconPlus,
@@ -106,6 +106,8 @@ export interface AgentHubComposerProps {
   queueLength?: number;
   sendingQueued?: boolean;
   queuedState?: 'waiting' | 'sending' | 'failed';
+  queuedError?: string;
+  queueHeadPaused?: boolean;
   queueIndex?: number;
   onQueueIndexChange?: (index: number) => void;
   canSendGoalNow?: boolean;
@@ -118,6 +120,7 @@ export interface AgentHubComposerProps {
   onSubmitPrompt: (payload: AgentHubComposerSubmitPayload, queue?: boolean) => Promise<void>;
   onToggleControl?: (takeControl: boolean) => void;
   onInterrupt: () => void;
+  onRetryQueued?: () => void;
   onFlushQueuedNow: () => void;
   onEditQueued: () => void;
   onCancelQueued: () => void;
@@ -276,6 +279,8 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   queueLength = 1,
   sendingQueued = false,
   queuedState,
+  queuedError,
+  queueHeadPaused = false,
   queueIndex = 0,
   onQueueIndexChange,
   promptDraft,
@@ -287,6 +292,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   onSubmitPrompt,
   onToggleControl: _onToggleControl,
   onInterrupt,
+  onRetryQueued,
   onFlushQueuedNow,
   onEditQueued,
   onCancelQueued,
@@ -550,10 +556,11 @@ export const AgentHubComposer = memo(function AgentHubComposer({
         return;
       }
     }
-    if ((isMobile && !e.ctrlKey) || voice.active) return;
+    const modKey = e.ctrlKey || e.metaKey;
+    if ((isMobile && !modKey) || voice.active) return;
     if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
       e.preventDefault();
-      if (!e.repeat) submit(e.ctrlKey);
+      if (!e.repeat) submit(modKey);
     }
   };
 
@@ -593,43 +600,25 @@ export const AgentHubComposer = memo(function AgentHubComposer({
           </span>
         </div>
       ) : null}
-      {queuedPrompt || queuedAttachmentCount > 0 ? (
-        <div className="ah-queued-banner">
-          <span className="ah-queued-text">
-            <strong style={{ color: 'var(--cds-clay-ink)' }}>
-              {queuedState === 'failed' ? (isEn ? 'Paused · delivery failed ' : '未送达 · 队列暂停 ')
-                : queuedState === 'sending' ? (isEn ? 'Sending ' : '发送中 ')
-                : isEn ? `Queued (${queueLength}) ` : `队列（${queueLength}）`}
-            </strong>
-            {queuedPrompt}
-            {queuedAttachmentCount > 0 ? (
-              <span className="ah-queued-attach-tag">
-                {isEn ? ` (+${queuedAttachmentCount} file${queuedAttachmentCount > 1 ? 's' : ''})` : `（+${queuedAttachmentCount} 附件）`}
-              </span>
-            ) : null}
-          </span>
-          <div className="ah-queued-actions">
-            {queueLength > 1 && onQueueIndexChange && (
-              <button type="button" className="remote-card-mini-copy"
-                aria-label={`${isEn ? 'Next queued message' : '查看下一条排队消息'} · ${queueIndex + 1}/${queueLength}`}
-                onClick={() => onQueueIndexChange((queueIndex + 1) % queueLength)}>
-                {queueIndex + 1}/{queueLength} <IconChevronDown size={12} />
-              </button>
-            )}
-            {canSteer && queuedState !== 'failed' && !queuedPrompt.startsWith('/') && !sendingQueued ? (
-              <button type="button" className="remote-card-mini-copy" onClick={onFlushQueuedNow}>
-                <span>{isEn ? 'Send Now' : '立即发送'}</span>
-              </button>
-            ) : null}
-            <button type="button" disabled={sendingQueued || canSend} className="remote-card-mini-copy" onClick={onEditQueued}>
-              <span>{isEn ? 'Edit' : '编辑'}</span>
-            </button>
-            <button type="button" disabled={sendingQueued} className="remote-card-mini-copy" onClick={onCancelQueued}>
-              <span>{isEn ? 'Cancel' : '取消'}</span>
-            </button>
-          </div>
-        </div>
-      ) : null}
+      <AgentHubQueuedBanner
+        isEn={isEn}
+        queuedPrompt={queuedPrompt}
+        queuedAttachmentCount={queuedAttachmentCount}
+        queuedState={queuedState}
+        queuedError={queuedError}
+        queueHeadPaused={queueHeadPaused}
+        queueLength={queueLength}
+        queueIndex={queueIndex}
+        sendingQueued={sendingQueued}
+        canSend={canSend}
+        canSteer={canSteer}
+        retryDisabled={writeBlocked}
+        onQueueIndexChange={onQueueIndexChange}
+        onRetryQueued={onRetryQueued}
+        onFlushQueuedNow={onFlushQueuedNow}
+        onEditQueued={onEditQueued}
+        onCancelQueued={onCancelQueued}
+      />
 
       <ComposerSlashAndFileMenu
         match={slashMatch}

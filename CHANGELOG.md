@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 远端提示词队列错误透出、一键重试与编辑解阻：`AgentHubComposerDock` 透传 `bufferedPayload?.error` 与队首暂停态（`queued[0]?.state === 'failed'`），`formatRemoteQueueError` 扩展可选 `isEn` 参数支持双语错误码映射且不泄露原始堆栈；抽离 `AgentHubQueuedBanner`（含 `role="status"` 与 `aria-live="polite"`）展示失败原因、翻页后保留队首暂停提示与一键 `重试`/`Retry` 按钮（先移除失败项再直发或重入队，第二步失败自动将正文与附件回滚到输入框草稿并提示 Toast）；解除有草稿时 `编辑`/`Edit` 按钮禁用并同步更新 `draftRef.current`，同时为 `AgentHubComposer` 补齐 macOS `Cmd+Enter` 提交对齐。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
