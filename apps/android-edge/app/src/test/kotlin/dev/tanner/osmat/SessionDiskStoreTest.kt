@@ -14,12 +14,15 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.IOException
+import java.io.SyncFailedException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.SecretKey
 import kotlin.concurrent.thread
 
@@ -253,6 +256,183 @@ class SessionDiskStoreTest {
             assertEquals(true, reloadedA?.pinned)
             assertEquals("high", reloadedA?.effort)
             assertEquals(2, reloadedA?.messages?.size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun fsyncFailurePropagatesAndPreservesRecoverableStateAcrossRestart() {
+        val dir = newTempDir()
+        try {
+            val key = SecureConfigStore.generateJvmTestKey()
+            val failSync = AtomicBoolean(false)
+            val store = SecureConfigStore(key, LinkedHashMap(), dir) { storageDir, j ->
+                SessionDiskStore(
+                    storageDir = storageDir,
+                    json = j,
+                    syncFd = { fd ->
+                        if (failSync.get()) throw SyncFailedException("simulated fsync failure")
+                        fd.sync()
+                    },
+                )
+            }
+            store.upsertSession(sampleSession("sync_1", 1_000L, "good-v1"))
+            assertEquals("good-v1", store.getSession("sync_1")?.messages?.single()?.content)
+
+            failSync.set(true)
+            var thrown: Throwable? = null
+            try {
+                store.upsertSession(sampleSession("sync_1", 2_000L, "bad-v2"))
+            } catch (t: Throwable) {
+                thrown = t
+            }
+            assertTrue("Expected SyncFailedException to propagate, got $thrown", thrown is SyncFailedException)
+            assertEquals("good-v1", store.getSession("sync_1")?.messages?.single()?.content)
+            val tmpFiles = File(dir, "sessions").listFiles { f -> f.name.endsWith(".tmp") }.orEmpty()
+            assertTrue("No .tmp residue should remain after fsync failure", tmpFiles.isEmpty())
+
+            val restarted = newStore(dir, key)
+            assertEquals("good-v1", restarted.getSession("sync_1")?.messages?.single()?.content)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun migrationFsyncFailurePreservesLegacyFileAndRecoversOnRestart() {
+        val dir = newTempDir()
+        try {
+            val key = SecureConfigStore.generateJvmTestKey()
+            val legacy = listOf(
+                sampleSession("mig_sync_1", 1_000L, "legacy-one"),
+                sampleSession("mig_sync_2", 2_000L, "legacy-two"),
+            )
+            val legacyFile = File(dir, "sessions.json")
+            legacyFile.writeText(json.encodeToString(legacy), StandardCharsets.UTF_8)
+
+            val failingStore = SecureConfigStore(key, LinkedHashMap(), dir) { storageDir, j ->
+                SessionDiskStore(
+                    storageDir = storageDir,
+                    json = j,
+                    syncFd = { throw SyncFailedException("simulated migration fsync failure") },
+                )
+            }
+            assertEquals(2, failingStore.listSessions().size)
+            assertTrue("Legacy sessions.json must be preserved when migration fsync fails", legacyFile.isFile)
+            val tmpFiles = File(dir, "sessions").listFiles { f -> f.name.endsWith(".tmp") }.orEmpty()
+            assertTrue("No .tmp residue should remain after failed migration", tmpFiles.isEmpty())
+
+            val restarted = newStore(dir, key)
+            val recovered = restarted.listSessions()
+            assertEquals(listOf("mig_sync_2", "mig_sync_1"), recovered.map { it.id })
+            assertEquals("legacy-one", restarted.getSession("mig_sync_1")?.messages?.single()?.content)
+            assertEquals("legacy-two", restarted.getSession("mig_sync_2")?.messages?.single()?.content)
+            assertFalse("Legacy sessions.json should be deleted once restart migration succeeds", legacyFile.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun deleteFailurePropagatesAndPreservesRecoverableStateAcrossRestart() {
+        val dir = newTempDir()
+        val sessionsDir = File(dir, "sessions")
+        try {
+            val key = SecureConfigStore.generateJvmTestKey()
+            val failDelete = AtomicBoolean(false)
+            val store = SecureConfigStore(key, LinkedHashMap(), dir) { storageDir, j ->
+                SessionDiskStore(
+                    storageDir = storageDir,
+                    json = j,
+                    deleteFile = { f -> if (failDelete.get()) false else Files.deleteIfExists(f.toPath()) },
+                )
+            }
+            store.upsertSession(sampleSession("keep_1", 1_000L, "keep"))
+            store.upsertSession(sampleSession("del_1", 2_000L, "delete-target"))
+
+            failDelete.set(true)
+            var thrown: Throwable? = null
+            try {
+                store.deleteSession("del_1")
+            } catch (t: Throwable) {
+                thrown = t
+            }
+            assertTrue("Expected IOException when delete returns false, got $thrown", thrown is IOException)
+            assertNotNull("Session must remain in memory when disk delete fails", store.getSession("del_1"))
+            assertTrue(File(sessionsDir, SessionDiskStore.sessionFileName("del_1")).isFile)
+
+            val restarted = newStore(dir, key)
+            assertNotNull("Session must still be present after restart", restarted.getSession("del_1"))
+            assertNotNull(restarted.getSession("keep_1"))
+
+            // Also verify real filesystem delete failure when sessionsDir is read-only (non-root POSIX)
+            if (sessionsDir.setWritable(false) && !sessionsDir.canWrite()) {
+                var fsThrown: Throwable? = null
+                try {
+                    restarted.deleteSession("del_1")
+                } catch (t: Throwable) {
+                    fsThrown = t
+                } finally {
+                    sessionsDir.setWritable(true)
+                }
+                assertTrue("Expected IOException on read-only sessionsDir delete, got $fsThrown", fsThrown is IOException)
+                assertNotNull(restarted.getSession("del_1"))
+            }
+
+            // Once writable, deletion succeeds and persists across restart
+            assertTrue(restarted.deleteSession("del_1"))
+            val afterDeleteRestart = newStore(dir, key)
+            assertNull(afterDeleteRestart.getSession("del_1"))
+            assertNotNull(afterDeleteRestart.getSession("keep_1"))
+        } finally {
+            sessionsDir.setWritable(true)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun concurrentSavesNeverAllowStaleSnapshotToOverwriteNewerValue() {
+        val dir = newTempDir()
+        try {
+            val key = SecureConfigStore.generateJvmTestKey()
+            val store = newStore(dir, key)
+
+            // Direct stale upsert must not overwrite newer record
+            store.upsertSession(sampleSession("race_1", 5_000L, "newer-v2"))
+            val result = store.upsertSession(sampleSession("race_1", 1_000L, "stale-v1"))
+            assertEquals(5_000L, result.updatedAt)
+            assertEquals("newer-v2", store.getSession("race_1")?.messages?.single()?.content)
+            assertEquals("newer-v2", newStore(dir, key).getSession("race_1")?.messages?.single()?.content)
+
+            // Concurrent stale and newer upserts under contention must converge to newest value
+            val start = CountDownLatch(1)
+            val failure = AtomicReference<Throwable?>(null)
+            val threads = (0 until 8).map { worker ->
+                thread(name = "stale-race-$worker") {
+                    try {
+                        start.await(5, TimeUnit.SECONDS)
+                        val baseTs = if (worker % 2 == 0) 1_000L else 9_000L
+                        for (step in 0 until 20) {
+                            val ts = baseTs + step
+                            store.upsertSession(sampleSession("race_multi", ts, "val-$ts"))
+                        }
+                    } catch (t: Throwable) {
+                        failure.compareAndSet(null, t)
+                    }
+                }
+            }
+            start.countDown()
+            threads.forEach { it.join(10_000) }
+            assertNull("Unexpected concurrent upsert failure: ${failure.get()}", failure.get())
+
+            val finalInMem = store.getSession("race_multi")
+            assertNotNull(finalInMem)
+            assertEquals(9_019L, finalInMem?.updatedAt)
+            assertEquals("val-9019", finalInMem?.messages?.single()?.content)
+
+            val finalOnDisk = newStore(dir, key).getSession("race_multi")
+            assertEquals(finalInMem, finalOnDisk)
         } finally {
             dir.deleteRecursively()
         }

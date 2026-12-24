@@ -3,7 +3,9 @@ package dev.tanner.osmat.security
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileDescriptor
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -19,6 +21,8 @@ import java.security.MessageDigest
 internal class SessionDiskStore(
     private val storageDir: File,
     private val json: Json,
+    private val syncFd: (FileDescriptor) -> Unit = { it.sync() },
+    private val deleteFile: (File) -> Boolean = { Files.deleteIfExists(it.toPath()) },
 ) {
     val sessionsDir: File get() = File(storageDir, SESSIONS_DIR_NAME)
     val legacyFile: File get() = File(storageDir, LEGACY_SESSIONS_FILE)
@@ -26,7 +30,9 @@ internal class SessionDiskStore(
     fun sessionFile(sessionId: String): File = File(sessionsDir, sessionFileName(sessionId))
 
     fun writeSession(record: SecureConfigStore.StoredSessionRecord) {
-        sessionsDir.mkdirs()
+        if (!sessionsDir.isDirectory && !sessionsDir.mkdirs() && !sessionsDir.isDirectory) {
+            throw IOException("Failed to create sessions directory: ${sessionsDir.absolutePath}")
+        }
         val target = sessionFile(record.id)
         val tmp = File(sessionsDir, "${target.name}.tmp")
         val bytes = json.encodeToString(record).toByteArray(StandardCharsets.UTF_8)
@@ -34,7 +40,7 @@ internal class SessionDiskStore(
             FileOutputStream(tmp).use { fos ->
                 fos.write(bytes)
                 fos.flush()
-                runCatching { fos.fd.sync() }
+                syncFd(fos.fd)
             }
             try {
                 Files.move(
@@ -47,16 +53,26 @@ internal class SessionDiskStore(
                 Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
         } catch (t: Throwable) {
-            if (tmp.isFile) runCatching { tmp.delete() }
+            if (tmp.isFile) runCatching { Files.deleteIfExists(tmp.toPath()) }
             throw t
         }
     }
 
     fun deleteSession(sessionId: String) {
         val target = sessionFile(sessionId)
-        if (target.isFile) runCatching { target.delete() }
+        deleteFileStrictly(target)
         val tmp = File(sessionsDir, "${target.name}.tmp")
-        if (tmp.isFile) runCatching { tmp.delete() }
+        if (tmp.exists()) {
+            deleteFileStrictly(tmp)
+        }
+    }
+
+    private fun deleteFileStrictly(file: File) {
+        if (!file.exists()) return
+        val deleted = deleteFile(file)
+        if (!deleted || file.exists()) {
+            throw IOException("Failed to delete session file: ${file.name}")
+        }
     }
 
     fun loadAll(): List<SecureConfigStore.StoredSessionRecord> {

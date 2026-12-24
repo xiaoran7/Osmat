@@ -38,6 +38,7 @@ class SecureConfigStore private constructor(
     private val reader: (String) -> String?,
     private val writer: (String, String?) -> Unit,
     val storageDir: File,
+    sessionDiskStoreFactory: (File, Json) -> SessionDiskStore = { dir, j -> SessionDiskStore(dir, j) },
 ) {
     private constructor(appContext: Context, prefs: SharedPreferences) : this(
         keyProvider = { getOrCreateAndroidMasterKey() },
@@ -60,6 +61,19 @@ class SecureConfigStore private constructor(
         reader = { k -> backingMap[k] },
         writer = { k, v -> if (v == null) backingMap.remove(k) else backingMap[k] = v },
         storageDir = storageDir,
+    )
+
+    internal constructor(
+        secretKey: SecretKey,
+        backingMap: MutableMap<String, String>,
+        storageDir: File,
+        sessionDiskStoreFactory: (File, Json) -> SessionDiskStore,
+    ) : this(
+        keyProvider = { secretKey },
+        reader = { k -> backingMap[k] },
+        writer = { k, v -> if (v == null) backingMap.remove(k) else backingMap[k] = v },
+        storageDir = storageDir,
+        sessionDiskStoreFactory = sessionDiskStoreFactory,
     )
 
     data class StandaloneGatewayConfig(
@@ -182,7 +196,7 @@ class SecureConfigStore private constructor(
     private val sessionIoLock = Any()
     private val configLock = Any()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-    private val sessionDiskStore = SessionDiskStore(storageDir, json)
+    private val sessionDiskStore = sessionDiskStoreFactory(storageDir, json)
     // Maps secret key -> (raw AES-GCM ciphertext envelope, decrypted plaintext) for zero-IPC cache hits.
     private val secretCache = ConcurrentHashMap<String, Pair<String, String>>(16)
     private var cachedMemoryMd: String? = null
@@ -431,7 +445,15 @@ class SecureConfigStore private constructor(
         val previous = ensureSessionsLoaded()
         val existing = previous.toMutableList()
         val idx = existing.indexOfFirst { it.id == session.id }
-        if (idx >= 0) existing[idx] = session else existing.add(0, session)
+        if (idx >= 0) {
+            val current = existing[idx]
+            if (session.updatedAt < current.updatedAt) {
+                return@synchronized current
+            }
+            existing[idx] = session
+        } else {
+            existing.add(0, session)
+        }
         val next = existing.sortedByDescending { it.updatedAt }.take(SessionStoreSupport.MAX_SESSIONS)
         commitSessionUpdate(session, previous, next)
         session
@@ -498,7 +520,7 @@ class SecureConfigStore private constructor(
         if (idx < 0) return@synchronized null
         val current = existing[idx]
         val sliced = SessionStoreSupport.resolveTruncatedMessages(current, keepCount, beforeEntryId, afterEntryId) ?: return@synchronized null
-        val updated = current.copy(messages = sliced, updatedAt = System.currentTimeMillis())
+        val updated = current.copy(messages = sliced, updatedAt = maxOf(System.currentTimeMillis(), current.updatedAt))
         existing[idx] = updated
         val next = existing.sortedByDescending { it.updatedAt }.take(SessionStoreSupport.MAX_SESSIONS)
         commitSessionUpdate(updated, previous, next)
