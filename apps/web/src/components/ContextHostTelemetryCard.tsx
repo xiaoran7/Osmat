@@ -235,9 +235,15 @@ export function ContextHostTelemetryCard({
   const prevTargetKeyRef = useRef('');
   const [loading, setLoading] = useState(false);
   const [snapshot, setSnapshot] = useState<DeviceSystemSnapshot | null>(null);
+  const [receivedAtMs, setReceivedAtMs] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [localRunnerOnline, setLocalRunnerOnline] = useState<boolean | null>(null);
   const [isStale, setIsStale] = useState(false);
+
+  const applySnapshot = useCallback((next: DeviceSystemSnapshot | null, atMs: number | null = null) => {
+    setSnapshot(next);
+    setReceivedAtMs(next ? atMs : null);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -246,16 +252,6 @@ export function ContextHostTelemetryCard({
       abortRef.current = null;
     };
   }, []);
-
-  useEffect(() => {
-    if (!snapshot) { setIsStale(false); return; }
-    const { ageMs, staleAfterMs, isStale: alreadyStale } = getTelemetryFreshness(snapshot);
-    if (alreadyStale) { setIsStale(true); return; }
-    setIsStale(false);
-    if (ageMs === null) return;
-    const timer = window.setTimeout(() => setIsStale(true), Math.max(50, staleAfterMs - ageMs));
-    return () => window.clearTimeout(timer);
-  }, [snapshot]);
 
   useEffect(() => {
     if (!canQueryLocalHost) return;
@@ -295,18 +291,18 @@ export function ContextHostTelemetryCard({
         seqRef.current += 1;
         prevTargetKeyRef.current = '';
         setLoading(false);
-        setSnapshot(null);
+        applySnapshot(null);
         setErrorMsg('');
         return;
       }
       if (prevTargetKeyRef.current !== targetDeviceKey) {
         prevTargetKeyRef.current = targetDeviceKey;
-        setSnapshot(null);
+        applySnapshot(null);
       }
       if (!targetIsLocalHost && !targetRunnerId) {
         seqRef.current += 1;
         setLoading(false);
-        setSnapshot(null);
+        applySnapshot(null);
         setErrorMsg(
           isEn
             ? 'Runner not bound on this workstation. Sign in and start Osmat on that computer first.'
@@ -317,7 +313,7 @@ export function ContextHostTelemetryCard({
       if (!force && !targetIsLocalHost && !targetOnline) {
         seqRef.current += 1;
         setLoading(false);
-        setSnapshot(null);
+        applySnapshot(null);
         setErrorMsg(
           isEn
             ? 'Workstation is offline. Confirm Osmat is running on the computer, then retry.'
@@ -336,10 +332,10 @@ export function ContextHostTelemetryCard({
           const res = await fetchLocalDesktopSystemStatus(force, controller.signal);
           if (res.aborted || isStaleReq()) return;
           if (res.ok && res.snapshot) {
-            setSnapshot(res.snapshot);
+            applySnapshot(res.snapshot, res.receivedAtMs ?? Date.now());
             if (res.snapshot.hostname?.trim()) setLocalHostname(res.snapshot.hostname.trim());
           } else {
-            setSnapshot(null);
+            applySnapshot(null);
             setErrorMsg(
               res.timedOut
                 ? (isEn ? 'Host telemetry timed out after 10s. Please retry.' : '读取本机硬件状态超时（10s），请重试。')
@@ -352,10 +348,10 @@ export function ContextHostTelemetryCard({
           const res = await fetchRemoteRunnerSystemStatus(targetRunnerId, force, controller.signal);
           if (res.aborted || isStaleReq()) return;
           if (res.ok && res.snapshot) {
-            setSnapshot(res.snapshot);
+            applySnapshot(res.snapshot, res.receivedAtMs ?? Date.now());
             return;
           }
-          setSnapshot(null);
+          applySnapshot(null);
           setErrorMsg(
             res.timedOut
               ? (isEn ? 'Workstation telemetry timed out after 10s. Check connection and retry.' : '读取工作站硬件状态超时（10s），请检查连接后重试。')
@@ -372,8 +368,40 @@ export function ContextHostTelemetryCard({
         if (!isStaleReq()) setLoading(false);
       }
     },
-    [isEn, targetDeviceKey, targetIsLocalHost, targetOnline, targetRunnerId],
+    [applySnapshot, isEn, targetDeviceKey, targetIsLocalHost, targetOnline, targetRunnerId],
   );
+
+  useEffect(() => {
+    if (!targetDeviceKey) { setIsStale(false); return; }
+    let timer: number | undefined;
+    const syncFreshness = () => {
+      if (timer !== undefined) { window.clearTimeout(timer); timer = undefined; }
+      if (!snapshot) { setIsStale(false); return false; }
+      const { ageMs, staleAfterMs, isStale: alreadyStale } = getTelemetryFreshness(snapshot, Date.now(), receivedAtMs);
+      if (alreadyStale) { setIsStale(true); return true; }
+      setIsStale(false);
+      if (ageMs !== null) {
+        timer = window.setTimeout(() => setIsStale(true), Math.max(50, staleAfterMs - ageMs));
+      }
+      return false;
+    };
+    syncFreshness();
+    const doc = typeof document !== 'undefined' ? document : null;
+    const win = typeof window !== 'undefined' ? window : null;
+    const handleResume = () => {
+      if (doc && doc.visibilityState !== 'visible') return;
+      if (syncFreshness() && (targetIsLocalHost || (Boolean(targetRunnerId) && targetOnline))) {
+        void loadSnapshot(false);
+      }
+    };
+    doc?.addEventListener?.('visibilitychange', handleResume);
+    win?.addEventListener?.('online', handleResume);
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      doc?.removeEventListener?.('visibilitychange', handleResume);
+      win?.removeEventListener?.('online', handleResume);
+    };
+  }, [loadSnapshot, receivedAtMs, snapshot, targetDeviceKey, targetIsLocalHost, targetOnline, targetRunnerId]);
 
   useEffect(() => {
     void loadSnapshot(false);

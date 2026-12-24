@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复设备硬件遥测新鲜度跨时钟比较与切后台卡死过期态：`fetchLocalDesktopSystemStatus` / `fetchRemoteRunnerSystemStatus` 在本机记录客户端接收时间戳 `receivedAtMs`，`getTelemetryFreshness` 仅按客户端单时钟计算过期并保守处理缺失接收时间；`DeviceDetailSheet` 与 `ContextHostTelemetryCard` 新增 `visibilitychange` / `online` 恢复监听并在过期时按需单次刷新、关闭或卸载即彻底清理。
+
 - 修复 125% CSS 缩放下移动端 `--vvh` 与远程桌面 `.rd-overlay` 纵向溢出：`syncDesktopWindowZoom` 同步写入/清理 `--osmat-css-zoom` 并派发 `osmat-window-zoom-changed`，`useMobileGesturesAndViewport` 按 `getActiveCssZoom()` 缩放 `--vvh` 并监听缩放与窗口尺寸变化，`.rd-overlay` 改用 `var(--vvh, calc(100dvh / var(--osmat-css-zoom, 1)))`。
 
 - 云端平台网关鉴权恢复与邮箱验证重试：`AccountGateView` 在 `/v1/auth/status` 请求失败时不再静默回退至普通登录页，改为展示可访问错误提示（`role="alert"`）与带防连点守卫的重试按钮，支持首次管理员重试后进入初始化流程；`VerifyEmailView` 拆分至 `PlatformVerifyEmailView.tsx` 以守住 800 行门禁，挂载时继续清理 URL Hash 令牌并在组件状态内保留令牌，按 `isPermanentVerificationTokenError` 区分永久拒绝（`400`/`404`/`410`）与瞬时故障（5xx/网络/超时），仅为瞬时故障提供重试按钮。

@@ -89,6 +89,12 @@ vi.mock('react', async (importOriginal) => {
 
 import { ContextHostTelemetryCard } from '../src/components/ContextHostTelemetryCard';
 import { DeviceDetailSheet } from '../src/components/DeviceDetailSheet';
+import {
+  DEFAULT_TELEMETRY_STALE_AFTER_MS,
+  fetchLocalDesktopSystemStatus,
+  fetchRemoteRunnerSystemStatus,
+  getTelemetryFreshness,
+} from '../src/lib/remoteDesktopClient';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import type { RemoteDesktopStore } from '../src/state/useRemoteDesktopStore';
 import type { OsmatProductStore } from '../src/types/product';
@@ -245,5 +251,251 @@ describe('Hardware telemetry behavioral regressions (#76 + #109 + #107-pick)', (
     expect(text).toContain('37%');
     expect(text).toContain('磁盘指标暂不可用');
     expect(text).not.toContain('0 B');
+  });
+
+  it('computes freshness strictly from client receivedAtMs across skewed clocks, invalid sampledAt, and missing receipt time', async () => {
+    const t0 = Date.parse('2026-12-23T10:00:00Z');
+    const laggingSampledAt = new Date(t0 - 45_000).toISOString();
+    const leadingSampledAt = new Date(t0 + 120_000).toISOString();
+
+    // 45s lagging remote clock: fresh immediately on receipt
+    const lagging = getTelemetryFreshness({ sampledAt: laggingSampledAt, staleAfterMs: 30_000 }, t0, t0);
+    expect(lagging.isStale).toBe(false);
+    expect(lagging.ageMs).toBe(0);
+    expect(lagging.sampledAtMs).toBe(t0 - 45_000);
+
+    // 120s leading remote clock: expires strictly after staleAfterMs on client clock
+    const leadingFresh = getTelemetryFreshness({ sampledAt: leadingSampledAt, staleAfterMs: 30_000 }, t0 + 29_999, t0);
+    expect(leadingFresh.isStale).toBe(false);
+    expect(leadingFresh.ageMs).toBe(29_999);
+    const leadingStale = getTelemetryFreshness({ sampledAt: leadingSampledAt, staleAfterMs: 30_000 }, t0 + 30_000, t0);
+    expect(leadingStale.isStale).toBe(true);
+    expect(leadingStale.ageMs).toBe(30_000);
+
+    // Empty or unparseable sampledAt still expires from receivedAtMs
+    const emptyFresh = getTelemetryFreshness({ sampledAt: '', staleAfterMs: 15_000 }, t0 + 14_999, t0);
+    expect(emptyFresh.sampledAtMs).toBeNull();
+    expect(emptyFresh.isStale).toBe(false);
+    const invalidStale = getTelemetryFreshness({ sampledAt: 'not-a-date', staleAfterMs: 15_000 }, t0 + 15_000, t0);
+    expect(invalidStale.sampledAtMs).toBeNull();
+    expect(invalidStale.ageMs).toBe(15_000);
+    expect(invalidStale.isStale).toBe(true);
+
+    // Missing or non-finite receivedAtMs is conservatively stale
+    expect(getTelemetryFreshness({ sampledAt: new Date(t0).toISOString() }, t0)).toMatchObject({
+      ageMs: null,
+      staleAfterMs: DEFAULT_TELEMETRY_STALE_AFTER_MS,
+      isStale: true,
+    });
+    expect(getTelemetryFreshness({ sampledAt: new Date(t0).toISOString() }, t0, null)).toMatchObject({ ageMs: null, isStale: true });
+    expect(getTelemetryFreshness({ sampledAt: new Date(t0).toISOString() }, t0, Number.NaN)).toMatchObject({ ageMs: null, isStale: true });
+
+    // Local and remote fetchers record client receipt time via Date.now()
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(t0 + 1234);
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ system: partialSnap, ...partialSnap })));
+    try {
+      const localRes = await fetchLocalDesktopSystemStatus(false);
+      expect(localRes.ok).toBe(true);
+      expect(localRes.receivedAtMs).toBe(t0 + 1234);
+      const remoteRes = await fetchRemoteRunnerSystemStatus('r-1', false);
+      expect(remoteRes.ok).toBe(true);
+      expect(remoteRes.receivedAtMs).toBe(t0 + 1234);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('registers visibilitychange/online resume listeners in DeviceDetailSheet, refreshes stale online snapshots, and cleans up on close', async () => {
+    let nowMs = Date.parse('2026-12-23T10:00:00Z');
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    const docListeners = new Map<string, Set<() => void>>();
+    const winListeners = new Map<string, Set<() => void>>();
+    const fakeDoc = {
+      visibilityState: 'visible' as 'visible' | 'hidden',
+      addEventListener: (type: string, fn: () => void) => {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        docListeners.get(type)?.delete(fn);
+      },
+    };
+    const fakeWin = {
+      setTimeout,
+      clearTimeout,
+      location: new URL('http://localhost/'),
+      addEventListener: (type: string, fn: () => void) => {
+        if (!winListeners.has(type)) winListeners.set(type, new Set());
+        winListeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        winListeners.get(type)?.delete(fn);
+      },
+    };
+    const skewedSnap: DeviceSystemSnapshot = {
+      ...partialSnap,
+      sampledAt: new Date(nowMs - 45_000).toISOString(),
+      staleAfterMs: 15_000,
+    };
+    const fetchMock = vi.fn(async () => Response.json({ system: skewedSnap }));
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('document', fakeDoc);
+    vi.stubGlobal('window', fakeWin);
+
+    try {
+      const h = createHarness();
+      harnessBox.current = h;
+      const target = { deviceKey: 'r-skew', deviceName: 'Skew-PC', runnerId: 'r-skew', online: true, runningTaskCount: 0 };
+      const renderSheet = (activeTarget: typeof target | null) => {
+        resetCursors(h);
+        return DeviceDetailSheet({
+          target: activeTarget,
+          remoteDesktop: stubStore,
+          isEn: false,
+          onClose: () => {},
+          onViewTasks: () => {},
+          onToast: () => {},
+        });
+      };
+
+      renderSheet(target);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(docListeners.get('visibilitychange')?.size).toBe(1);
+      expect(winListeners.get('online')?.size).toBe(1);
+
+      // Fresh immediately despite 45s lagging remote sampledAt
+      const freshTree = renderSheet(target);
+      expect(collectText(freshTree)).not.toContain('已过期');
+
+      // Advance past TTL while hidden: hidden events must NOT trigger fetch
+      nowMs += 20_000;
+      fakeDoc.visibilityState = 'hidden';
+      for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+      for (const fn of winListeners.get('online') ?? []) fn();
+      await Promise.resolve();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Foreground resume triggers exactly one refresh
+      fakeDoc.visibilityState = 'visible';
+      for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      renderSheet(target);
+
+      // Online event while visible and stale triggers one refresh
+      nowMs += 20_000;
+      for (const fn of winListeners.get('online') ?? []) fn();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      renderSheet(target);
+
+      // Closing sheet removes all listeners and produces zero further fetches
+      renderSheet(null);
+      expect(docListeners.get('visibilitychange')?.size ?? 0).toBe(0);
+      expect(winListeners.get('online')?.size ?? 0).toBe(0);
+      nowMs += 20_000;
+      for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+      for (const fn of winListeners.get('online') ?? []) fn();
+      await Promise.resolve();
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('registers resume listeners in ContextHostTelemetryCard, expires empty sampledAt, skips offline auto-refresh, and cleans up on unmount', async () => {
+    let nowMs = Date.parse('2026-12-23T11:00:00Z');
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    const docListeners = new Map<string, Set<() => void>>();
+    const winListeners = new Map<string, Set<() => void>>();
+    const fakeDoc = {
+      visibilityState: 'visible' as 'visible' | 'hidden',
+      addEventListener: (type: string, fn: () => void) => {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        docListeners.get(type)?.delete(fn);
+      },
+    };
+    const fakeWin = {
+      setTimeout,
+      clearTimeout,
+      location: new URL('http://localhost/'),
+      addEventListener: (type: string, fn: () => void) => {
+        if (!winListeners.has(type)) winListeners.set(type, new Set());
+        winListeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        winListeners.get(type)?.delete(fn);
+      },
+    };
+    const noTimestampSnap: DeviceSystemSnapshot = { ...partialSnap, sampledAt: '', staleAfterMs: 10_000 };
+    const fetchMock = vi.fn(async () => Response.json({ system: noTimestampSnap }));
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('document', fakeDoc);
+    vi.stubGlobal('window', fakeWin);
+
+    try {
+      const h = createHarness();
+      harnessBox.current = h;
+      const productStore = {
+        connectionMode: 'platform-gateway',
+        hostCapabilities: { platform: 'browser' },
+        pushToast: () => {}, setSettingsOpen: () => {}, openContextSidebar: () => {},
+      } as unknown as OsmatProductStore;
+      const renderCard = (online: boolean) => {
+        const runner = { id: 'r-card', deviceName: 'Card-PC', online };
+        resetCursors(h);
+        return ContextHostTelemetryCard({
+          store: productStore,
+          agentHub: { runners: [runner], sessions: [], activeRunner: runner } as unknown as AgentHubGlobalStore,
+          remoteDesktop: stubStore,
+        });
+      };
+
+      renderCard(true);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(docListeners.get('visibilitychange')?.size).toBe(1);
+      expect(winListeners.get('online')?.size).toBe(1);
+
+      // Empty sampledAt is fresh on arrival
+      expect(collectText(renderCard(true))).not.toContain('已过期');
+
+      // After TTL elapses, visible resume marks stale and triggers one on-demand refresh
+      nowMs += 12_000;
+      for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      renderCard(true);
+
+      // When target is offline, resume after TTL marks stale without auto-fetching
+      renderCard(false);
+      const offlineTree = renderCard(false);
+      const retryBtn = findButtonByText(offlineTree, '重试');
+      expect(retryBtn?.onClick).toBeTypeOf('function');
+      retryBtn?.onClick?.();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      renderCard(false);
+      nowMs += 12_000;
+      for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+      await Promise.resolve();
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(collectText(renderCard(false))).toContain('已过期');
+
+      // Unmount cleans up listeners and prevents further fetches
+      for (const e of h.effects) e.cleanup?.();
+      expect(docListeners.get('visibilitychange')?.size ?? 0).toBe(0);
+      expect(winListeners.get('online')?.size ?? 0).toBe(0);
+      for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+      for (const fn of winListeners.get('online') ?? []) fn();
+      await Promise.resolve();
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });
