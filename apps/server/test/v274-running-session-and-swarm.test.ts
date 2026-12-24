@@ -4,12 +4,13 @@
  * 2) Antigravity Swarm read-only inspector (`swarm.json`, `members.json`, `plan.json`, `board.jsonl`, worker reverse lookup, UUID validation)
  * Author: Tanner
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   findAntigravitySwarmForConversation,
   listAntigravitySwarms,
@@ -25,6 +26,7 @@ describe('Osmat v2.7.4 — Running Session Conversation Fallback & Antigravity S
   const rawServers: Array<ReturnType<typeof createServer>> = [];
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     while (rawServers.length > 0) {
       const s = rawServers.pop()!;
       await new Promise<void>((r) => s.close(() => r()));
@@ -214,5 +216,230 @@ describe('Osmat v2.7.4 — Running Session Conversation Fallback & Antigravity S
     expect(tail.entries.length).toBeLessThanOrEqual(10);
     expect(tail.entries.at(-1)?.seq).toBe(120);
     expect(tail.total).toBeGreaterThanOrEqual(120);
+  });
+
+  function writeSwarmFixture(
+    brainRoot: string,
+    opts: {
+      coordId: string;
+      swarmId: string;
+      title?: string;
+      goalTitle?: string;
+      createdAt: string;
+      members: Record<string, Record<string, unknown>>;
+      boardContent?: string;
+    },
+  ): string {
+    const swarmDir = join(brainRoot, opts.coordId, '.system_generated', 'swarm');
+    mkdirSync(swarmDir, { recursive: true });
+    writeFileSync(
+      join(swarmDir, 'swarm.json'),
+      JSON.stringify({ version: 1, backend: 'native', swarm_id: opts.swarmId, created_at: opts.createdAt }),
+      'utf8',
+    );
+    writeFileSync(
+      join(swarmDir, 'members.json'),
+      JSON.stringify({ ...(opts.title ? { title: opts.title } : {}), members: opts.members }),
+      'utf8',
+    );
+    writeFileSync(
+      join(swarmDir, 'plan.json'),
+      JSON.stringify({
+        goal: { title: opts.goalTitle ?? 'Default Goal', line: 'Goal line' },
+        tasks: { 'worker-1': 'Do task' },
+        threads: [{ id: 't1', title: 'Thread 1', goal: 'Goal', tasks: ['worker-1'] }],
+      }),
+      'utf8',
+    );
+    if (opts.boardContent !== undefined) {
+      writeFileSync(join(swarmDir, 'board.jsonl'), opts.boardContent, 'utf8');
+    }
+    return swarmDir;
+  }
+
+  it('reuses cached worker index across 6-second polls, deduplicates concurrent refreshes, and invalidates on brainRoot mtime change', async () => {
+    const brainRoot = makeTempDir('osmat-agy-cache-');
+    const coordA = '11111111-1111-4111-8111-111111111111';
+    const workerA = '22222222-2222-4222-8222-222222222222';
+    const coordB = '33333333-3333-4333-8333-333333333333';
+    const workerB = '44444444-4444-4444-8444-444444444444';
+
+    writeSwarmFixture(brainRoot, {
+      coordId: coordA,
+      swarmId: 'swarm-a',
+      title: 'Swarm A',
+      createdAt: '2026-12-10T10:00:00Z',
+      members: {
+        coordinator: { conversation_id: coordA, role: 'coordinator', phase: 'WAITING', killed: false },
+        'worker-a': { conversation_id: workerA, role: 'worker', phase: 'RUNNING', killed: false },
+      },
+    });
+
+    let fakeNow = 1_700_000_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    const readdirSpy = vi.spyOn(fsPromises, 'readdir');
+
+    // Concurrent lookups on a cold cache share a single directory scan
+    const [concurrent1, concurrent2] = await Promise.all([
+      findAntigravitySwarmForConversation(workerA, brainRoot),
+      findAntigravitySwarmForConversation(workerA, brainRoot),
+    ]);
+    expect(concurrent1?.coordinatorConversationId).toBe(coordA);
+    expect(concurrent2?.coordinatorConversationId).toBe(coordA);
+    expect(readdirSpy).toHaveBeenCalledTimes(1);
+
+    // 5 consecutive 6-second polls (total +30s < 60s TTL) reuse the cached worker index with 0 rescans
+    for (let tick = 1; tick <= 5; tick += 1) {
+      fakeNow += 6_000;
+      const hit = await findAntigravitySwarmForConversation(workerA, brainRoot);
+      expect(hit?.coordinatorConversationId).toBe(coordA);
+      expect(hit?.isCurrentWorker).toBe(true);
+    }
+    expect(readdirSpy).toHaveBeenCalledTimes(1);
+
+    // Adding a new swarm directory changes brainRoot mtime and invalidates the cache immediately
+    writeSwarmFixture(brainRoot, {
+      coordId: coordB,
+      swarmId: 'swarm-b',
+      title: 'Swarm B',
+      createdAt: '2026-12-10T11:00:00Z',
+      members: {
+        coordinator: { conversation_id: coordB, role: 'coordinator', phase: 'WAITING', killed: false },
+        'worker-b': { conversation_id: workerB, role: 'worker', phase: 'RUNNING', killed: false },
+      },
+    });
+    const bumped = new Date(statSync(brainRoot).mtimeMs + 2_000);
+    utimesSync(brainRoot, bumped, bumped);
+
+    const foundB = await findAntigravitySwarmForConversation(workerB, brainRoot);
+    expect(foundB?.coordinatorConversationId).toBe(coordB);
+    expect(foundB?.currentMemberName).toBe('worker-b');
+    expect(readdirSpy).toHaveBeenCalledTimes(2);
+
+    // After the 60s TTL expires, the next poll refreshes the index
+    fakeNow += 61_000;
+    const afterTtl = await findAntigravitySwarmForConversation(workerA, brainRoot);
+    expect(afterTtl?.coordinatorConversationId).toBe(coordA);
+    expect(readdirSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('self-heals stale worker mappings when a cached coordinator swarm is removed', async () => {
+    const brainRoot = makeTempDir('osmat-agy-stale-');
+    const coordA = '55555555-5555-4555-8555-555555555555';
+    const coordB = '66666666-6666-4666-8666-666666666666';
+    const workerId = '77777777-7777-4777-8777-777777777777';
+
+    const swarmDirA = writeSwarmFixture(brainRoot, {
+      coordId: coordA,
+      swarmId: 'swarm-old',
+      title: 'Old Swarm',
+      createdAt: '2026-12-10T10:00:00Z',
+      members: {
+        coordinator: { conversation_id: coordA, role: 'coordinator', phase: 'WAITING', killed: false },
+        'worker-1': { conversation_id: workerId, role: 'worker', phase: 'RUNNING', killed: false },
+      },
+    });
+    // Pre-create coordB directory so updating its swarm files later does not change brainRoot mtime
+    mkdirSync(join(brainRoot, coordB), { recursive: true });
+
+    const initial = await findAntigravitySwarmForConversation(workerId, brainRoot);
+    expect(initial?.coordinatorConversationId).toBe(coordA);
+
+    // Remove coordA swarm.json without touching brainRoot mtime, and move workerId under coordB
+    rmSync(join(swarmDirA, 'swarm.json'));
+    writeSwarmFixture(brainRoot, {
+      coordId: coordB,
+      swarmId: 'swarm-new',
+      title: 'New Swarm',
+      createdAt: '2026-12-10T12:00:00Z',
+      members: {
+        coordinator: { conversation_id: coordB, role: 'coordinator', phase: 'WAITING', killed: false },
+        'worker-1': { conversation_id: workerId, role: 'worker', phase: 'RUNNING', killed: false },
+      },
+    });
+
+    const readdirSpy = vi.spyOn(fsPromises, 'readdir');
+    // Stale mapping returns null and clears the cache
+    const stale = await findAntigravitySwarmForConversation(workerId, brainRoot);
+    expect(stale).toBeNull();
+    expect(readdirSpy).toHaveBeenCalledTimes(0);
+
+    // Next lookup rebuilds the index and resolves the new coordinator
+    const recovered = await findAntigravitySwarmForConversation(workerId, brainRoot);
+    expect(recovered?.coordinatorConversationId).toBe(coordB);
+    expect(recovered?.swarmId).toBe('swarm-new');
+    expect(readdirSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('lists swarm summaries without reading board.jsonl and falls back cleanly for missing brainRoot', async () => {
+    const brainRoot = makeTempDir('osmat-agy-summary-');
+    const coordOlder = '88888888-8888-4888-8888-888888888888';
+    const coordNewer = '99999999-9999-4999-8999-999999999999';
+    const bigBoard = Array.from({ length: 50 }, (_, i) =>
+      JSON.stringify({ seq: i + 1, agent: 'worker-1', text: `Log ${i} ${'z'.repeat(120)}`, time: '2026-12-10T10:00:00Z' }),
+    ).join('\n');
+
+    writeSwarmFixture(brainRoot, {
+      coordId: coordOlder,
+      swarmId: 'swarm-older',
+      goalTitle: 'Fallback Goal Title',
+      createdAt: '2026-12-10T08:00:00Z',
+      members: {
+        coordinator: { conversation_id: coordOlder, role: 'coordinator', phase: 'IDLE', killed: false },
+        'worker-killed': { conversation_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', role: 'worker', phase: 'RUNNING', killed: true },
+      },
+      boardContent: bigBoard,
+    });
+    writeSwarmFixture(brainRoot, {
+      coordId: coordNewer,
+      swarmId: 'swarm-newer',
+      title: 'Explicit Newer Swarm',
+      goalTitle: 'Newer Goal',
+      createdAt: '2026-12-10T12:00:00Z',
+      members: {
+        coordinator: { conversation_id: coordNewer, role: 'coordinator', phase: 'WAITING', killed: false },
+        'worker-run': { conversation_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', role: 'worker', desired_state: 'working', killed: false },
+        'worker-idle': { conversation_id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', role: 'worker', phase: 'IDLE', killed: false },
+      },
+      boardContent: bigBoard,
+    });
+
+    const readFileSpy = vi.spyOn(fsPromises, 'readFile');
+    const statSpy = vi.spyOn(fsPromises, 'stat');
+    const openSpy = vi.spyOn(fsPromises, 'open');
+
+    const summaries = await listAntigravitySwarms(brainRoot);
+    expect(summaries).toEqual([
+      {
+        swarmId: 'swarm-newer',
+        coordinatorConversationId: coordNewer,
+        title: 'Explicit Newer Swarm',
+        goalTitle: 'Newer Goal',
+        memberCount: 3,
+        activeCount: 2,
+        createdAt: '2026-12-10T12:00:00Z',
+      },
+      {
+        swarmId: 'swarm-older',
+        coordinatorConversationId: coordOlder,
+        title: 'Fallback Goal Title',
+        goalTitle: 'Fallback Goal Title',
+        memberCount: 2,
+        activeCount: 0,
+        createdAt: '2026-12-10T08:00:00Z',
+      },
+    ]);
+
+    const touchedPaths = [
+      ...readFileSpy.mock.calls.map((c) => String(c[0])),
+      ...statSpy.mock.calls.map((c) => String(c[0])),
+      ...openSpy.mock.calls.map((c) => String(c[0])),
+    ];
+    expect(touchedPaths.some((p) => p.endsWith('board.jsonl'))).toBe(false);
+
+    // Missing brainRoot falls back cleanly without throwing
+    const missingRoot = join(brainRoot, 'does-not-exist');
+    expect(await listAntigravitySwarms(missingRoot)).toEqual([]);
+    expect(await findAntigravitySwarmForConversation(coordNewer, missingRoot)).toBeNull();
   });
 });

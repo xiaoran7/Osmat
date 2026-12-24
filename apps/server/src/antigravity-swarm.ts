@@ -86,6 +86,60 @@ async function readJsonSafe<T>(filePath: string): Promise<T | null> {
 }
 
 const MAX_BOARD_TAIL_BYTES = 128 * 1024;
+const WORKER_INDEX_TTL_MS = 60_000;
+const SWARM_SCAN_CONCURRENCY = 16;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const index = nextIndex;
+        nextIndex += 1;
+        if (index >= items.length) return;
+        results[index] = await worker(items[index]!);
+      }
+    }),
+  );
+  return results;
+}
+
+function resolveMemberPhase(info: Record<string, unknown>, killed: boolean): string {
+  return String(info.phase ?? (killed ? 'KILLED' : info.desired_state ?? 'IDLE')).toUpperCase();
+}
+
+function isMemberActive(killed: boolean, phase: string): boolean {
+  return !killed && /RUN|WORK|WAIT|ACTIVE/i.test(phase);
+}
+
+function getRawMembers(membersDoc: Record<string, unknown> | null): Record<string, Record<string, unknown>> {
+  return membersDoc && typeof membersDoc.members === 'object' && membersDoc.members !== null
+    ? (membersDoc.members as Record<string, Record<string, unknown>>)
+    : {};
+}
+
+function getGoalObject(planDoc: Record<string, unknown> | null): Record<string, unknown> | null {
+  return planDoc && typeof planDoc.goal === 'object' && planDoc.goal !== null
+    ? (planDoc.goal as Record<string, unknown>)
+    : null;
+}
+
+function resolveSwarmTitle(
+  membersDoc: Record<string, unknown> | null,
+  goalObj: Record<string, unknown> | null,
+): string {
+  if (typeof membersDoc?.title === 'string' && membersDoc.title.trim()) {
+    return membersDoc.title.trim();
+  }
+  return typeof goalObj?.title === 'string' ? goalObj.title : 'Antigravity Swarm';
+}
 
 export async function readBoardTail(
   filePath: string,
@@ -160,15 +214,12 @@ export async function readAntigravitySwarmByCoordinatorDir(
     planDoc && typeof planDoc.tasks === 'object' && planDoc.tasks !== null
       ? (planDoc.tasks as Record<string, unknown>)
       : {};
-  const rawMembers =
-    membersDoc && typeof membersDoc.members === 'object' && membersDoc.members !== null
-      ? (membersDoc.members as Record<string, Record<string, unknown>>)
-      : {};
+  const rawMembers = getRawMembers(membersDoc);
 
   const members: AntigravitySwarmMember[] = Object.entries(rawMembers).map(([name, info]) => {
     const roleRaw = String(info.role ?? '').toLowerCase();
     const killed = Boolean(info.killed);
-    const phaseRaw = String(info.phase ?? (killed ? 'KILLED' : info.desired_state ?? 'IDLE')).toUpperCase();
+    const phaseRaw = resolveMemberPhase(info, killed);
     return {
       name,
       conversationId: String(info.conversation_id ?? ''),
@@ -188,11 +239,8 @@ export async function readAntigravitySwarmByCoordinatorDir(
     return a.name.localeCompare(b.name);
   });
 
-  const activeCount = members.filter((m) => !m.killed && /RUN|WORK|WAIT|ACTIVE/i.test(m.phase)).length;
-  const goalObj =
-    planDoc && typeof planDoc.goal === 'object' && planDoc.goal !== null
-      ? (planDoc.goal as Record<string, unknown>)
-      : null;
+  const activeCount = members.filter((m) => isMemberActive(m.killed, m.phase)).length;
+  const goalObj = getGoalObject(planDoc);
   const rawThreads = Array.isArray(planDoc?.threads) ? (planDoc!.threads as Array<Record<string, unknown>>) : [];
   const threads: AntigravitySwarmThread[] = rawThreads.map((t, idx) => ({
     id: String(t.id ?? `thread-${idx + 1}`),
@@ -204,7 +252,7 @@ export async function readAntigravitySwarmByCoordinatorDir(
   return {
     swarmId: String(meta.swarm_id ?? cleanId),
     coordinatorConversationId: cleanId,
-    title: typeof membersDoc?.title === 'string' && membersDoc.title.trim() ? membersDoc.title.trim() : (typeof goalObj?.title === 'string' ? goalObj.title : 'Antigravity Swarm'),
+    title: resolveSwarmTitle(membersDoc, goalObj),
     backend: String(meta.backend ?? 'native'),
     createdAt: String(meta.created_at ?? ''),
     goalTitle: typeof goalObj?.title === 'string' ? goalObj.title : '',
@@ -217,20 +265,91 @@ export async function readAntigravitySwarmByCoordinatorDir(
   };
 }
 
-let cachedWorkerIndex: { root: string; expiresAt: number; map: Map<string, string> } | null = null;
+export async function readAntigravitySwarmSummaryByCoordinatorDir(
+  coordinatorId: string,
+  brainRoot?: string,
+): Promise<AntigravitySwarmSummary | null> {
+  const cleanId = normalizeAntigravityUuid(coordinatorId);
+  if (!cleanId) return null;
+  const root = resolveAntigravityBrainRoot(brainRoot);
+  const swarmDir = path.join(root, cleanId, '.system_generated', 'swarm');
+  const meta = await readJsonSafe<Record<string, unknown>>(path.join(swarmDir, 'swarm.json'));
+  if (!meta) return null;
+
+  const [membersDoc, planDoc] = await Promise.all([
+    readJsonSafe<Record<string, unknown>>(path.join(swarmDir, 'members.json')),
+    readJsonSafe<Record<string, unknown>>(path.join(swarmDir, 'plan.json')),
+  ]);
+
+  const rawMembers = getRawMembers(membersDoc);
+  let memberCount = 0;
+  let activeCount = 0;
+  for (const info of Object.values(rawMembers)) {
+    memberCount += 1;
+    const killed = Boolean(info.killed);
+    if (isMemberActive(killed, resolveMemberPhase(info, killed))) {
+      activeCount += 1;
+    }
+  }
+  const goalObj = getGoalObject(planDoc);
+
+  return {
+    swarmId: String(meta.swarm_id ?? cleanId),
+    coordinatorConversationId: cleanId,
+    title: resolveSwarmTitle(membersDoc, goalObj),
+    goalTitle: typeof goalObj?.title === 'string' ? goalObj.title : '',
+    memberCount,
+    activeCount,
+    createdAt: String(meta.created_at ?? ''),
+  };
+}
+
+interface WorkerIndexCacheEntry {
+  root: string;
+  rootMtimeMs: number;
+  expiresAt: number;
+  map: Map<string, string>;
+}
+
+let cachedWorkerIndex: WorkerIndexCacheEntry | null = null;
+const inFlightWorkerIndex = new Map<string, Promise<Map<string, string>>>();
+
+function clearWorkerIndexCache(root: string): void {
+  if (cachedWorkerIndex?.root === root) {
+    cachedWorkerIndex = null;
+  }
+}
 
 async function getWorkerToCoordinatorMap(brainRoot?: string): Promise<Map<string, string>> {
   const root = resolveAntigravityBrainRoot(brainRoot);
+  let rootMtimeMs: number;
+  try {
+    const stat = await fs.stat(root);
+    rootMtimeMs = stat.mtimeMs;
+  } catch {
+    clearWorkerIndexCache(root);
+    return new Map<string, string>();
+  }
+
   const now = Date.now();
-  if (cachedWorkerIndex && cachedWorkerIndex.root === root && cachedWorkerIndex.expiresAt > now) {
+  if (
+    cachedWorkerIndex &&
+    cachedWorkerIndex.root === root &&
+    cachedWorkerIndex.rootMtimeMs === rootMtimeMs &&
+    cachedWorkerIndex.expiresAt > now
+  ) {
     return cachedWorkerIndex.map;
   }
-  const map = new Map<string, string>();
-  try {
-    const entries = await fs.readdir(root, { withFileTypes: true });
-    const uuidDirs = entries.filter((e) => e.isDirectory() && UUID_RE.test(e.name)).map((e) => e.name.toLowerCase());
-    await Promise.all(
-      uuidDirs.map(async (dirId) => {
+
+  const existing = inFlightWorkerIndex.get(root);
+  if (existing) return existing;
+
+  const refreshPromise = (async (): Promise<Map<string, string>> => {
+    const map = new Map<string, string>();
+    try {
+      const entries = await fs.readdir(root, { withFileTypes: true });
+      const uuidDirs = entries.filter((e) => e.isDirectory() && UUID_RE.test(e.name)).map((e) => e.name.toLowerCase());
+      await mapWithConcurrency(uuidDirs, SWARM_SCAN_CONCURRENCY, async (dirId) => {
         const membersDoc = await readJsonSafe<Record<string, unknown>>(
           path.join(root, dirId, '.system_generated', 'swarm', 'members.json'),
         );
@@ -239,13 +358,20 @@ async function getWorkerToCoordinatorMap(brainRoot?: string): Promise<Map<string
           const cid = normalizeAntigravityUuid(typeof info?.conversation_id === 'string' ? info.conversation_id : '');
           if (cid) map.set(cid, dirId);
         }
-      }),
-    );
-  } catch {
-    /* ignore missing brain directory */
-  }
-  cachedWorkerIndex = { root, expiresAt: now + 5_000, map };
-  return map;
+      });
+      cachedWorkerIndex = { root, rootMtimeMs, expiresAt: Date.now() + WORKER_INDEX_TTL_MS, map };
+    } catch {
+      clearWorkerIndexCache(root);
+    }
+    return map;
+  })().finally(() => {
+    if (inFlightWorkerIndex.get(root) === refreshPromise) {
+      inFlightWorkerIndex.delete(root);
+    }
+  });
+
+  inFlightWorkerIndex.set(root, refreshPromise);
+  return refreshPromise;
 }
 
 export async function findAntigravitySwarmForConversation(
@@ -255,7 +381,8 @@ export async function findAntigravitySwarmForConversation(
   const cleanId = normalizeAntigravityUuid(conversationId);
   if (!cleanId) return null;
 
-  const direct = await readAntigravitySwarmByCoordinatorDir(cleanId, brainRoot);
+  const root = resolveAntigravityBrainRoot(brainRoot);
+  const direct = await readAntigravitySwarmByCoordinatorDir(cleanId, root);
   if (direct) {
     const selfMember = direct.members.find((m) => normalizeAntigravityUuid(m.conversationId) === cleanId);
     return {
@@ -265,11 +392,14 @@ export async function findAntigravitySwarmForConversation(
     };
   }
 
-  const workerMap = await getWorkerToCoordinatorMap(brainRoot);
+  const workerMap = await getWorkerToCoordinatorMap(root);
   const coordId = workerMap.get(cleanId);
   if (!coordId) return null;
-  const parent = await readAntigravitySwarmByCoordinatorDir(coordId, brainRoot);
-  if (!parent) return null;
+  const parent = await readAntigravitySwarmByCoordinatorDir(coordId, root);
+  if (!parent) {
+    clearWorkerIndexCache(root);
+    return null;
+  }
   const selfMember = parent.members.find((m) => normalizeAntigravityUuid(m.conversationId) === cleanId);
   return {
     ...parent,
@@ -287,20 +417,10 @@ export async function listAntigravitySwarms(brainRoot?: string): Promise<Antigra
     return [];
   }
   const uuidDirs = entries.filter((e) => e.isDirectory() && UUID_RE.test(e.name)).map((e) => e.name.toLowerCase());
-  const snapshots = await Promise.all(uuidDirs.map((id) => readAntigravitySwarmByCoordinatorDir(id, root)));
-  const summaries: AntigravitySwarmSummary[] = [];
-  for (const snap of snapshots) {
-    if (!snap) continue;
-    summaries.push({
-      swarmId: snap.swarmId,
-      coordinatorConversationId: snap.coordinatorConversationId,
-      title: snap.title,
-      goalTitle: snap.goalTitle,
-      memberCount: snap.members.length,
-      activeCount: snap.activeCount,
-      createdAt: snap.createdAt,
-    });
-  }
+  const results = await mapWithConcurrency(uuidDirs, SWARM_SCAN_CONCURRENCY, (id) =>
+    readAntigravitySwarmSummaryByCoordinatorDir(id, root),
+  );
+  const summaries = results.filter((item): item is AntigravitySwarmSummary => item !== null);
   summaries.sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
   return summaries;
 }
