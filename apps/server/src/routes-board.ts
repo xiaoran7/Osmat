@@ -14,7 +14,7 @@ export function createBoardService(store: OsmatHubStore, options: OsmatProductRo
   const { productStore } = options;
   return new BoardService({
     createSession: (card) => productStore.createSession({ title: card.title, workspacePath: card.workspacePath, modelId: card.modelId }).sessionId,
-    sessionExists: (sessionId) => Boolean(productStore.getSession(sessionId)),
+    sessionExists: (sessionId) => productStore.getSessionEntryCount(sessionId) !== undefined,
     sessionState: (sessionId) => {
       const run = productStore.getActiveRun(sessionId);
       return !run ? 'idle' : run.status === 'awaiting_approval' ? 'awaiting_approval' : 'running';
