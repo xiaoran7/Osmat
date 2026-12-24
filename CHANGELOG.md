@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 截屏 MIME 嗅探、Android Gemini 函数响应轮次隔离与纯图实时引导保留
+
+- 修复 `phone_screen_observe`（`packages/harness/src/production-tools.ts`）硬编码 `image/png` 与 `phone-screen.png` 导致 Android JPEG 截屏触发 Anthropic HTTP 400 的问题：新增同构 Base64 魔数嗅探（`PNG`/`JPEG`/`WebP`/`GIF`）并回退校验 `screenshotMime`，保留无魔数旧调用方默认 `image/png` 语义。
+- 对齐 Android `PhoneWireGeminiAndPayloads.buildGeminiPayload` 与 TS `wire-gemini.ts`：为 `GeminiContentTurn` 增加 `isFunctionResponse` 判别位，按 `role + isFunctionResponse` 合并相邻轮次，并将工具附带图片与后续 `User` 引导隔离出纯 `functionResponse` 轮次，避免触发 Gemini HTTP 400。
+- 修复 `packages/harness/src/agent-loop.ts` 的 `drainCleanSteers` 仅按非空文本过滤导致丢弃纯图实时引导（live steer）的问题：在模型支持视觉输入（`allowImages` 为真）时保留含图片的纯图引导，不支持视觉输入时继续丢弃以免注入空用户轮次。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
