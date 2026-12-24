@@ -9,6 +9,7 @@ import {
   fetchRemoteSessionDetail,
   formatRemoteErrorCode,
   type RemoteCommandRecord,
+  type RemoteRunnerInfo,
   type RemoteSessionDetail,
   type RemoteSessionInfo,
 } from './agenthubRemoteClient';
