@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 稳定原生对话时间线工具组与消息操作引用（`OsmatRemoteTimeline`、`TimelineToolGroupCard`、`TimelineMessageActions`、`productSessionTree`）：新增 `buildTimelineBlocks` 与 `buildSiblingBranchIndex` 结构共享、复用未变更的 `visibleBlocks` 工具组与模块级空数组常量、提升 `onSwitchBranch`/`onRetryEntry` 稳定回调，消除追加条目时历史 `ToolGroupCard` 与 `MessageActionRow` 的冗余重渲染；在 `NativeToolRowBody` 与 `MessageActionRow` 中复用现有 `createCopyFeedbackController`（保留 `UnifiedDiffViewer` 既有控制器与隐藏 Diff 延迟挂载），统一连续复制防抖与卸载清理。
+
 ### 2026-12-23 · Dovet 跨端多中继隔离与默认房间撤回修复
 
 - 修复 Dovet 空默认房间撤回误删 `osmat` 房间同 ID 消息的问题：`revokeDovetMessageRemote` 始终显式携带 `?room=` 参数。

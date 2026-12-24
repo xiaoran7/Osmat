@@ -11,8 +11,8 @@ import { extractAllToolDiffs, type ParsedDiffStats } from '../lib/universalDiffP
 import { prefersReducedMotion } from '../utils/interactionPhysics';
 import { IconCheck, IconChevronRight, IconCopy } from './Icons';
 import { inferToolCategory, ToolActivityGroup, ToolCodeSection, ToolGlyph, toolPreview, type ToolCategory } from './ToolActivitySummary';
+import { createCopyFeedbackController } from './AgentHubMessageCard';
 import { formatFriendlyToolLabel } from './AgentHubToolCard';
-import { copyTextUniversal } from './MarkdownView';
 import { AgentHubThinkingAccordion } from './AgentHubThinkingAccordion';
 import { UnifiedDiffViewer } from './UnifiedDiffViewer';
 
@@ -121,10 +121,58 @@ function isThinkingOnlyAssistant(entry: SessionTreeEntry): boolean {
   return entry.kind === 'assistant' && !(entry.content ?? '').trim() && Boolean((entry.thinking ?? '').trim());
 }
 
+const EMPTY_TOOL_ITEMS: MergedToolItem[] = [];
+const EMPTY_THINKING_SEGMENTS: string[] = [];
+
+function sameDiffStat(
+  a?: MergedToolItem['diffStat'],
+  b?: MergedToolItem['diffStat'],
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.additions === b.additions && a.deletions === b.deletions && a.patch === b.patch;
+}
+
+function sameMergedToolItem(a: MergedToolItem, b: MergedToolItem): boolean {
+  return (
+    a === b ||
+    (a.id === b.id &&
+      a.toolName === b.toolName &&
+      a.category === b.category &&
+      a.argSummary === b.argSummary &&
+      a.rawInput === b.rawInput &&
+      a.outputText === b.outputText &&
+      a.status === b.status &&
+      sameDiffStat(a.diffStat, b.diffStat))
+  );
+}
+
+function sameStringArray(a?: readonly string[], b?: readonly string[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameToolGroupBlock(
+  prev: Extract<TimelineBlock, { kind: 'tool_group' }>,
+  next: Extract<TimelineBlock, { kind: 'tool_group' }>,
+): boolean {
+  if (prev.id !== next.id || prev.items.length !== next.items.length) return false;
+  if (!sameStringArray(prev.thinkingSegments, next.thinkingSegments)) return false;
+  for (let i = 0; i < next.items.length; i += 1) {
+    if (!sameMergedToolItem(prev.items[i]!, next.items[i]!)) return false;
+  }
+  return true;
+}
+
 export function buildTimelineBlocks(
   entries: SessionTreeEntry[],
   isStreamingSession: boolean,
   mergeAdjacentTools = true,
+  previousBlocks?: ReadonlyArray<TimelineBlock>,
 ): TimelineBlock[] {
   let lastUserIdx = -1;
   let lastAssistantAfterUserIdx = -1;
@@ -214,6 +262,21 @@ export function buildTimelineBlocks(
     blocks.push({ kind: 'entry', entry: cur });
     idx += 1;
   }
+  if (!previousBlocks || previousBlocks.length === 0) return blocks;
+  const prevToolGroups = new Map<string, Extract<TimelineBlock, { kind: 'tool_group' }>>();
+  for (let i = 0; i < previousBlocks.length; i += 1) {
+    const prev = previousBlocks[i];
+    if (prev?.kind === 'tool_group') prevToolGroups.set(prev.id, prev);
+  }
+  if (prevToolGroups.size === 0) return blocks;
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i];
+    if (block?.kind !== 'tool_group') continue;
+    const prev = prevToolGroups.get(block.id);
+    if (prev && sameToolGroupBlock(prev, block)) {
+      blocks[i] = prev;
+    }
+  }
   return blocks;
 }
 
@@ -271,8 +334,15 @@ function NativeToolRowBody({
   onQuote?: (label: string, text: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
-  const copyTimerRef = useRef<number | null>(null);
-  useEffect(() => () => { if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current); }, []);
+  const copyCtrlRef = useRef<ReturnType<typeof createCopyFeedbackController> | null>(null);
+  useEffect(() => {
+    const ctrl = createCopyFeedbackController(setCopied);
+    copyCtrlRef.current = ctrl;
+    return () => {
+      ctrl.dispose();
+      if (copyCtrlRef.current === ctrl) copyCtrlRef.current = null;
+    };
+  }, []);
 
   const { shell, inputJson, payload } = useMemo(() => {
     const commandKey = typeof item.rawInput?.command === 'string' ? 'command' : 'cmd';
@@ -299,13 +369,7 @@ function NativeToolRowBody({
       ) : null}
       {payload && (
         <div className="ah-tool-foot-actions">
-          <button type="button" className="remote-card-mini-copy" onClick={async () => {
-            if (await copyTextUniversal(payload)) {
-              setCopied(true);
-              if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-              copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
-            }
-          }}>
+          <button type="button" className="remote-card-mini-copy" onClick={() => { void copyCtrlRef.current?.copy(payload, item.toolName); }}>
             <IconCopy size={14} /><span>{copied ? copiedBtn : copyBtn}</span>
           </button>
           <button type="button" className="remote-card-mini-copy" onClick={() => onQuote?.(item.toolName, payload.slice(0, 800))}>
@@ -406,7 +470,7 @@ const NativeToolRow = memo(function NativeToolRow({
 
 export const ToolGroupCard = memo(function ToolGroupCard({
   items,
-  thinkingSegments = [],
+  thinkingSegments = EMPTY_THINKING_SEGMENTS,
   showReasoning = true,
   showToolActivity = true,
   defaultExpanded = false,
@@ -422,7 +486,7 @@ export const ToolGroupCard = memo(function ToolGroupCard({
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
   const visibleThinking = useMemo(
-    () => (showReasoning ? thinkingSegments.map((s) => s.trim()).filter(Boolean) : []),
+    () => (showReasoning ? thinkingSegments.map((s) => s.trim()).filter(Boolean) : EMPTY_THINKING_SEGMENTS),
     [showReasoning, thinkingSegments],
   );
   const renderTool = useCallback(
@@ -441,7 +505,7 @@ export const ToolGroupCard = memo(function ToolGroupCard({
   );
   return (
     <ToolActivityGroup
-      tools={showToolActivity ? items : []}
+      tools={showToolActivity ? items : EMPTY_TOOL_ITEMS}
       thoughts={visibleThinking}
       isEn={isEn}
       includeBlocked
