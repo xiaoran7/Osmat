@@ -5,6 +5,9 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.BlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToLong
 
 /**
@@ -34,6 +37,53 @@ sealed interface UpstreamHttpDirective {
 
     /** Other non-2xx responses: wake connect waiters and retry with exponential backoff. */
     object BackoffOnly : UpstreamHttpDirective
+}
+
+/**
+ * Bounded per-client SSE queue that fails fast on overflow instead of evicting the oldest frame.
+ * Once overflowed or invalidated, all subsequent producer inserts are rejected and a single
+ * [closeSignal] sentinel is queued so the writer loop disconnects without advancing cursors past gaps.
+ */
+class FailFastSseQueue<T : Any>(
+    private val queue: BlockingQueue<T>,
+    private val closeSignal: T,
+) {
+    private val writeLock = Any()
+    private val overflowed = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
+
+    val isOverflowed: Boolean
+        get() = overflowed.get()
+
+    val isClosed: Boolean
+        get() = closed.get()
+
+    fun offerEvent(signal: T): Boolean = synchronized(writeLock) {
+        if (overflowed.get() || closed.get()) return false
+        if (queue.offer(signal)) return true
+        overflowed.set(true)
+        closed.set(true)
+        queue.clear()
+        queue.offer(closeSignal)
+        false
+    }
+
+    fun offerControl(signal: T): Boolean = synchronized(writeLock) {
+        if (overflowed.get() || closed.get()) return false
+        queue.offer(signal)
+    }
+
+    fun invalidate() {
+        synchronized(writeLock) {
+            closed.set(true)
+            queue.clear()
+            queue.offer(closeSignal)
+        }
+    }
+
+    fun poll(): T? = queue.poll()
+
+    fun poll(timeout: Long, unit: TimeUnit): T? = queue.poll(timeout, unit)
 }
 
 object NativeAgentHubStreamPolicy {
@@ -207,5 +257,15 @@ object NativeAgentHubStreamPolicy {
         val firstAfterIdx = ring.indexOfFirst { it.cursorValue != null && it.cursorValue > needleNum }
         if (firstAfterIdx < 0) return null
         return ring.subList(firstAfterIdx, ring.size)
+    }
+
+    fun hasSequenceGap(
+        lastSentSeq: Long,
+        candidateSeq: Long,
+        requireFromZero: Boolean = false,
+    ): Boolean {
+        if (candidateSeq <= lastSentSeq) return false
+        if (!requireFromZero && lastSentSeq <= 0L) return false
+        return candidateSeq != lastSentSeq + 1L
     }
 }
