@@ -109,6 +109,7 @@ vi.mock('react', async () => {
       return prev.value as T;
     },
     useContext: <T>(ctx: { _currentValue?: T }) => ctx._currentValue as T,
+    useSyncExternalStore: <T>(_subscribe: (onStoreChange: () => void) => () => void, getSnapshot: () => T) => getSnapshot(),
     useLayoutEffect: runEffect,
     useEffect: runEffect,
   };

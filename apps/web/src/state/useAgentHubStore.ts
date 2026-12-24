@@ -11,7 +11,7 @@ import {
 } from '../lib/agenthubRemoteClient';
 import {
   applyTitlesToRunners, buildConnectingSessionPlaceholder, buildSessionTitleMap, computeAgentHubBackoffMs,
-  includePendingLaunches, mergeHelloRunners, mergeSlimRunnersWithoutFlash, reconcileRunnerInterventions,
+  includePendingLaunches, isStaleHelloResponse, mergeHelloRunners, mergeSlimRunnersWithoutFlash, reconcileRunnerInterventions,
   finalAnswerTurn, resolveInitialStreamAfterCursor, sanitizeColdCachedRunners, sanitizeColdCachedSessions,
   shouldRejectRegressiveBackgroundSnapshot, stabilizeCommands, stabilizeEvents, stabilizeRecordMap,
   stabilizeRunners, stabilizeSessions, stabilizeTranscriptItems, resolveEffectiveBindingStateAtMs,
@@ -34,8 +34,9 @@ import {
   getCachedRemoteSessionEvents, peekRemoteSession, remoteSessionCacheKey, setCachedRemoteSessionEvents,
 } from './agentHubPreload';
 import {
-  hasLoadedHistory, isAcceptedReceiptForTarget, mergeHistoryWithLiveEvents, mergeStreamFrames,
-  readRemoteHistory, resolveFailedHistoryRetry, resolveLoadedHistoryRetry, type HistoryRetryDecision,
+  applyHistoryRetryDecision, hasLoadedHistory, isAcceptedReceiptForTarget, mergeHistoryWithLiveEvents,
+  mergeStreamFrames, readRemoteHistory, resolveFailedHistoryRetry, resolveLoadedHistoryRetry,
+  type HistoryRetryDecision,
 } from './agentHubHistory';
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
 import { canReadLocalRunner, readSessionSnapshots } from './agentHubSnapshot';
@@ -44,7 +45,7 @@ import { createRunnerHelloTracker } from './agentHubHelloTracker';
 import { useAgentHubEndpoint } from './useAgentHubEndpoint';
 import { androidWorkBridge } from './notificationsBridge';
 import { useStablePendingCount, useVisibleApprovals } from './useVisibleApprovals';
-import { titleKey, useRemoteSessionTitles } from './remoteSessionTitles';
+import { titleKey, usePromptTitleVersion, useRemoteSessionTitles } from './remoteSessionTitles';
 import { useRemotePromptQueue } from './useRemotePromptQueue';
 import { latestContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
 import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
@@ -213,16 +214,19 @@ export function useAgentHubStore(params: {
         }, attempt.retryAfterMs);
         continue;
       }
+      const expectedGen = runnersRef.current.find(runner => runner.id === id)?.hostGeneration ?? '';
       void fetchRemoteRunnerHello(id, AbortSignal.timeout(15_000), localOnly).catch(() => null).then(res => {
         if (epoch !== helloEpochRef.current) return;
         const current = runnersRef.current.find(runner => runner.id === id);
-        const runner = current?.online && res?.ok && res.runner.id === id ? res.runner : null;
+        const rawRunner = current?.online && res?.ok && res.runner.id === id ? res.runner : null;
+        const staleGen = Boolean(rawRunner && current && isStaleHelloResponse(current, rawRunner, expectedGen));
+        const runner = staleGen ? null : rawRunner;
         const isLatest = helloTrackerRef.current.finishAttempt(id, attempt.token, Boolean(runner), Date.now());
-        if (!current?.online) return;
+        if (!current?.online || staleGen) return;
         if (!isLatest && !(runner && localOnly && current.discoveryPending)) return;
         if (!runner && !current.discoveryPending) return;
         const updatedById = new Map([[id, runner ?? current]]);
-        const nextRunners = mergeHelloRunners(runnersRef.current, updatedById);
+        const nextRunners = mergeHelloRunners(runnersRef.current, updatedById, new Map([[id, expectedGen]]));
         if (nextRunners !== runnersRef.current) {
           runnersRef.current = nextRunners;
           setRunners(nextRunners);
@@ -393,21 +397,15 @@ export function useAgentHubStore(params: {
         outcome = 'ready';
       }, opts?.preferLocal, false, opts?.reconcileGap);
       if (request.signal.aborted || activeTargetRef.current !== target) return;
-      const applyRetryDecision = (decision: HistoryRetryDecision) => {
-        if (decision.retry) {
-          pendingHistoryRetryRef.current = decision.retry.next;
-          timersRef.current.schedule(`pending-hist:${targetKey}`, () => {
-            if (activeTargetRef.current === target) void refreshActiveHistory(false, { background: true });
-          }, decision.retry.delayMs);
-        } else if (decision.reset) {
-          pendingHistoryRetryRef.current = { key: '', count: 0 };
-          timersRef.current.cancel(`pending-hist:${targetKey}`);
-        }
-        if (decision.outcome) outcome = decision.outcome;
-        if (decision.failureReason) failureReason = decision.failureReason;
+      const applyRetry = (decision: HistoryRetryDecision) => {
+        const res = applyHistoryRetryDecision(decision, pendingHistoryRetryRef, timersRef.current, targetKey, () => {
+          if (activeTargetRef.current === target) void refreshActiveHistory(false, { background: true });
+        });
+        if (res.outcome) outcome = res.outcome;
+        if (res.failureReason) failureReason = res.failureReason;
       };
       if (!result) {
-        applyRetryDecision(resolveFailedHistoryRetry(pendingHistoryRetryRef.current, targetKey, partialPageDisplayed));
+        applyRetry(resolveFailedHistoryRetry(pendingHistoryRetryRef.current, targetKey, partialPageDisplayed));
         return;
       }
       const { detail, commands: nextCommands, cursorMeta } = result;
@@ -432,7 +430,7 @@ export function useAgentHubStore(params: {
       if (result.reconcile && streamStateRef.current === 'connected') {
         pendingRefresh.current ??= { background: true };
       }
-      applyRetryDecision(resolveLoadedHistoryRetry(
+      applyRetry(resolveLoadedHistoryRetry(
         pendingHistoryRetryRef.current, targetKey, detail, nextCommands, current, merged,
       ));
     } finally {
@@ -640,12 +638,12 @@ export function useAgentHubStore(params: {
     return () => { timersRef.current.cancel(`pending-hist:${targetKey}`); historyRequest.current?.abort(); historyRequest.current = null; };
   }, [activeTarget, endpointKey, refreshActiveHistory]);
 
-  const activePromptTitle = activeTarget && peekRemoteSession(activeTarget)?.promptTitle;
+  const promptTitleVersion = usePromptTitleVersion();
   const titles = useRemoteSessionTitles(endpointKey, sessions, runners, configured && !fromCache && network.online, peekRemoteSession);
   const titledRunners = useMemo(() => applyTitlesToRunners(runners, titles, titleKey), [runners, titles]);
   const hydratedSessions = useMemo(() => includePendingLaunches(enrichSessionsWithRunners(sessions, runners,
     session => peekRemoteSession(session)?.promptTitle ?? titles.get(titleKey(session.runnerId, session.providerSessionId ?? ''))),
-    optimisticPrompts, runners), [runners, sessions, optimisticPrompts, activePromptTitle, titles]);
+    optimisticPrompts, runners), [runners, sessions, optimisticPrompts, promptTitleVersion, titles]);
   useEffect(() => {
     if (!configured || !network.online || fromCache) return preloader.clear();
     preloader.update(hydratedSessions.filter(item => !nativeSessionId(nativeIds, localId, item)), activeTarget);

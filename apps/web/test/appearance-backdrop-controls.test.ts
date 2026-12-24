@@ -1,0 +1,374 @@
+/**
+ * Appearance & Backdrop Studio Accessibility and Resilience Tests
+ * (`appearance-backdrop-controls.test.ts`).
+ * Covers:
+ * 1. Accent color radiogroup roving tabIndex and ArrowLeft/ArrowRight/Home/End focus + selection.
+ * 2. RangeSliderRow disabled forwarding and veil slider disabled state in `none` mode.
+ * 3. Custom media `onError` handlers and clean healthy state (no premature alert banner).
+ * 4. `prefers-reduced-motion: reduce` video `autoPlay`/`loop` gating in preview and backdrop.
+ * Author: Tanner
+ */
+import { createElement, isValidElement, type ReactElement, type ReactNode } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { I18nProvider } from '../src/i18n/messages';
+import { DynamicBackdrop } from '../src/components/DynamicBackdrop';
+import { SettingsAppearanceSection } from '../src/components/SettingsAppearanceSection';
+import { RangeSliderRow, SettingsBackgroundSheet } from '../src/components/SettingsBackgroundSheet';
+import { DEFAULT_UI_PREFS, type OsmatUiPreferences } from '../src/state/uiPreferences';
+
+type AnyEl = ReactElement<Record<string, unknown>>;
+
+function collectElements(node: ReactNode, predicate: (el: AnyEl) => boolean, acc: AnyEl[] = []): AnyEl[] {
+  if (Array.isArray(node)) {
+    for (const child of node) collectElements(child, predicate, acc);
+    return acc;
+  }
+  if (!isValidElement(node)) return acc;
+  const el = node as AnyEl;
+  if (predicate(el)) acc.push(el);
+  if (el.props && 'children' in el.props) {
+    collectElements(el.props.children as ReactNode, predicate, acc);
+  }
+  return acc;
+}
+
+function makePrefs(overrides: Partial<OsmatUiPreferences> = {}): OsmatUiPreferences {
+  return {
+    ...DEFAULT_UI_PREFS,
+    ...overrides,
+    background: {
+      ...DEFAULT_UI_PREFS.background,
+      ...(overrides.background ?? {}),
+    },
+  };
+}
+
+function stubReducedMotion(matches: boolean) {
+  vi.stubGlobal('window', {
+    matchMedia: vi.fn((query: string) => ({
+      matches: query === '(prefers-reduced-motion: reduce)' ? matches : false,
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    })),
+  });
+}
+
+describe('SettingsAppearanceSection accent color radiogroup roving focus', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('exposes tabIndex=0 only on the checked accent swatch and tabIndex=-1 on the other 6', () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(SettingsAppearanceSection, {
+          themeMode: 'light',
+          onThemeModeChange: () => {},
+          prefs: makePrefs({ accent: 'teal' }),
+          updateUiPrefs: () => {},
+          customMediaObjectUrl: '',
+          setCustomMediaObjectUrl: () => {},
+          onToast: () => {},
+        }),
+      ),
+    );
+
+    const swatchMatches = [...html.matchAll(/<button[^>]*class="ht-swatch-btn[^"]*"[^>]*>/g)].map((m) => m[0]);
+    expect(swatchMatches).toHaveLength(7);
+
+    const focusable = swatchMatches.filter((tag) => tag.includes('tabindex="0"'));
+    const nonFocusable = swatchMatches.filter((tag) => tag.includes('tabindex="-1"'));
+    expect(focusable).toHaveLength(1);
+    expect(nonFocusable).toHaveLength(6);
+    expect(focusable[0]).toContain('aria-checked="true"');
+    expect(focusable[0]).toContain('aria-label="Teal"');
+  });
+
+  it('handles ArrowRight, ArrowLeft (with wrap-around), Home, and End with focus movement', () => {
+    let currentPrefs = makePrefs({ accent: 'osmanthus' });
+    const focusedIds: string[] = [];
+    vi.stubGlobal('document', {
+      documentElement: { dataset: { theme: 'light' } },
+      getElementById: (id: string) => ({ focus: () => { focusedIds.push(id); } }),
+    });
+
+    const renderSwatches = () => {
+      let tree: ReactNode = null;
+      function Inspector() {
+        tree = SettingsAppearanceSection({
+          themeMode: 'light',
+          onThemeModeChange: () => {},
+          prefs: currentPrefs,
+          updateUiPrefs: (updater) => {
+            currentPrefs = updater(currentPrefs);
+          },
+          customMediaObjectUrl: '',
+          setCustomMediaObjectUrl: () => {},
+          onToast: () => {},
+        });
+        return null;
+      }
+      renderToStaticMarkup(
+        createElement(I18nProvider, { locale: 'en', setLocale: () => {} }, createElement(Inspector)),
+      );
+      return collectElements(tree, (el) => el.type === 'button' && el.props.role === 'radio');
+    };
+
+    const swatches = renderSwatches();
+    expect(swatches).toHaveLength(7);
+    expect(swatches[0]!.props.tabIndex).toBe(0);
+    expect(swatches.slice(1).every((b) => b.props.tabIndex === -1)).toBe(true);
+
+    // ArrowRight from index 0 (osmanthus) -> index 1 (amber)
+    const rightEvt = { key: 'ArrowRight', preventDefault: vi.fn() };
+    (swatches[0]!.props.onKeyDown as (e: unknown) => void)(rightEvt);
+    expect(rightEvt.preventDefault).toHaveBeenCalledTimes(1);
+    expect(currentPrefs.accent).toBe('amber');
+    expect(focusedIds.at(-1)).toBe(swatches[1]!.props.id);
+
+    // ArrowLeft from index 0 wraps to index 6 (rose)
+    const leftWrapEvt = { key: 'ArrowLeft', preventDefault: vi.fn() };
+    (swatches[0]!.props.onKeyDown as (e: unknown) => void)(leftWrapEvt);
+    expect(leftWrapEvt.preventDefault).toHaveBeenCalledTimes(1);
+    expect(currentPrefs.accent).toBe('rose');
+    expect(focusedIds.at(-1)).toBe(swatches[6]!.props.id);
+
+    // End from index 1 -> index 6 (rose)
+    const endEvt = { key: 'End', preventDefault: vi.fn() };
+    (swatches[1]!.props.onKeyDown as (e: unknown) => void)(endEvt);
+    expect(currentPrefs.accent).toBe('rose');
+    expect(focusedIds.at(-1)).toBe(swatches[6]!.props.id);
+
+    // Home from index 6 -> index 0 (osmanthus)
+    const homeEvt = { key: 'Home', preventDefault: vi.fn() };
+    (swatches[6]!.props.onKeyDown as (e: unknown) => void)(homeEvt);
+    expect(currentPrefs.accent).toBe('osmanthus');
+    expect(focusedIds.at(-1)).toBe(swatches[0]!.props.id);
+  });
+});
+
+describe('RangeSliderRow and SettingsBackgroundSheet veil slider disabling', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('forwards disabled to <input type="range"> and blocks onChange when disabled', () => {
+    const onChange = vi.fn();
+    const disabledHtml = renderToStaticMarkup(
+      createElement(RangeSliderRow, {
+        label: 'Backdrop Veil',
+        valueText: '14%',
+        min: 0,
+        max: 75,
+        step: 1,
+        value: 14,
+        disabled: true,
+        onChange,
+      }),
+    );
+    expect(disabledHtml).toContain('type="range"');
+    expect(disabledHtml).toContain('disabled=""');
+
+    const tree = RangeSliderRow({
+      label: 'Backdrop Veil',
+      valueText: '14%',
+      min: 0,
+      max: 75,
+      step: 1,
+      value: 14,
+      disabled: true,
+      onChange,
+    });
+    const input = collectElements(tree, (el) => el.type === 'input')[0]!;
+    expect(input.props.disabled).toBe(true);
+    (input.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: '24' } });
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('disables the veil slider in SettingsBackgroundSheet when bg.mode is none and enables it otherwise', () => {
+    const renderSheet = (mode: 'none' | 'default') =>
+      renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'en', setLocale: () => {} },
+          createElement(SettingsBackgroundSheet, {
+            open: true,
+            inline: true,
+            resolvedTheme: 'light',
+            onClose: () => {},
+            prefs: makePrefs({ surfaceStyle: 'solid', background: { ...DEFAULT_UI_PREFS.background, mode, veilPct: 14 } }),
+            updateUiPrefs: () => {},
+            customMediaObjectUrl: '',
+            setCustomMediaObjectUrl: () => {},
+            onToast: () => {},
+          }),
+        ),
+      );
+
+    const noneHtml = renderSheet('none');
+    const noneRangeTags = [...noneHtml.matchAll(/<input[^>]*type="range"[^>]*>/g)].map((m) => m[0]);
+    expect(noneRangeTags).toHaveLength(1);
+    expect(noneRangeTags[0]).toContain('disabled=""');
+
+    const defaultHtml = renderSheet('default');
+    const defaultRangeTags = [...defaultHtml.matchAll(/<input[^>]*type="range"[^>]*>/g)].map((m) => m[0]);
+    expect(defaultRangeTags).toHaveLength(1);
+    expect(defaultRangeTags[0]).not.toContain('disabled');
+  });
+});
+
+describe('Custom media onError wiring and prefers-reduced-motion video gating', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('wires onError on preview media and omits role="alert" when no error has occurred', () => {
+    let sheetTree: ReactNode = null;
+    const prefs = makePrefs({
+      background: {
+        ...DEFAULT_UI_PREFS.background,
+        mode: 'media',
+        mediaKind: 'image',
+        mediaExternalUrl: 'https://example.invalid/broken.png',
+      },
+    });
+    function SheetInspector() {
+      sheetTree = SettingsBackgroundSheet({
+        open: true,
+        inline: true,
+        resolvedTheme: 'dark',
+        onClose: () => {},
+        prefs,
+        updateUiPrefs: () => {},
+        customMediaObjectUrl: '',
+        setCustomMediaObjectUrl: () => {},
+        onToast: () => {},
+      });
+      return null;
+    }
+
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(SettingsBackgroundSheet, {
+          open: true,
+          inline: true,
+          resolvedTheme: 'dark',
+          onClose: () => {},
+          prefs,
+          updateUiPrefs: () => {},
+          customMediaObjectUrl: '',
+          setCustomMediaObjectUrl: () => {},
+          onToast: () => {},
+        }),
+      ),
+    );
+    expect(html).not.toContain('role="alert"');
+
+    renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en', setLocale: () => {} }, createElement(SheetInspector)),
+    );
+    const previewImg = collectElements(sheetTree, (el) => el.type === 'img')[0]!;
+    expect(previewImg).toBeDefined();
+    expect(previewImg.props.onError).toBeTypeOf('function');
+  });
+
+  it('disables autoPlay and loop on custom videos in SettingsBackgroundSheet and DynamicBackdrop under prefers-reduced-motion: reduce', () => {
+    const videoPrefs = makePrefs({
+      background: {
+        ...DEFAULT_UI_PREFS.background,
+        mode: 'media',
+        mediaKind: 'video',
+        mediaExternalUrl: 'https://example.invalid/clip.mp4',
+      },
+    });
+
+    stubReducedMotion(true);
+    const reducedSheetHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(SettingsBackgroundSheet, {
+          open: true,
+          inline: true,
+          resolvedTheme: 'dark',
+          onClose: () => {},
+          prefs: videoPrefs,
+          updateUiPrefs: () => {},
+          customMediaObjectUrl: '',
+          setCustomMediaObjectUrl: () => {},
+          onToast: () => {},
+        }),
+      ),
+    );
+    const reducedBackdropHtml = renderToStaticMarkup(
+      createElement(DynamicBackdrop, { prefs: videoPrefs, customMediaObjectUrl: '' }),
+    );
+
+    expect(reducedSheetHtml).toContain('<video');
+    expect(reducedSheetHtml).not.toMatch(/\bautoplay\b/i);
+    expect(reducedSheetHtml).not.toMatch(/\bloop\b/i);
+    expect(reducedBackdropHtml).toContain('<video');
+    expect(reducedBackdropHtml).not.toMatch(/\bautoplay\b/i);
+    expect(reducedBackdropHtml).not.toMatch(/\bloop\b/i);
+    expect(reducedBackdropHtml).toContain('speed-paused');
+
+    stubReducedMotion(false);
+    const normalSheetHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(SettingsBackgroundSheet, {
+          open: true,
+          inline: true,
+          resolvedTheme: 'dark',
+          onClose: () => {},
+          prefs: videoPrefs,
+          updateUiPrefs: () => {},
+          customMediaObjectUrl: '',
+          setCustomMediaObjectUrl: () => {},
+          onToast: () => {},
+        }),
+      ),
+    );
+    const normalBackdropHtml = renderToStaticMarkup(
+      createElement(DynamicBackdrop, { prefs: videoPrefs, customMediaObjectUrl: '' }),
+    );
+
+    expect(normalSheetHtml).toContain('autoPlay=""');
+    expect(normalSheetHtml).toContain('loop=""');
+    expect(normalBackdropHtml).toContain('autoPlay=""');
+    expect(normalBackdropHtml).toContain('loop=""');
+  });
+
+  it('wires onError on DynamicBackdrop custom image and video elements', () => {
+    const RawBackdrop = (DynamicBackdrop as unknown as { type: (props: Record<string, unknown>) => ReactNode }).type;
+    for (const mediaKind of ['image', 'video'] as const) {
+      let backdropTree: ReactNode = null;
+      const prefs = makePrefs({
+        background: {
+          ...DEFAULT_UI_PREFS.background,
+          mode: 'media',
+          mediaKind,
+          mediaExternalUrl: mediaKind === 'video' ? 'https://example.invalid/a.mp4' : 'https://example.invalid/a.png',
+        },
+      });
+      function BackdropInspector() {
+        backdropTree = RawBackdrop({ prefs, customMediaObjectUrl: '' });
+        return null;
+      }
+      renderToStaticMarkup(createElement(BackdropInspector));
+      const mediaEl = collectElements(backdropTree, (el) => el.type === (mediaKind === 'video' ? 'video' : 'img'))[0]!;
+      expect(mediaEl).toBeDefined();
+      expect(mediaEl.props.onError).toBeTypeOf('function');
+    }
+  });
+});

@@ -117,6 +117,23 @@ export function resolveLoadedHistoryRetry(
   return prev.key === targetKey ? { reset: true } : {};
 }
 
+export function applyHistoryRetryDecision(
+  decision: HistoryRetryDecision,
+  retryRef: { current: PendingHistoryRetryState },
+  timers: { schedule: (key: string, fn: () => void, ms: number) => void; cancel: (key: string) => void },
+  targetKey: string,
+  onRetry: () => void,
+): { outcome?: 'loading' | 'failed'; failureReason?: string } {
+  if (decision.retry) {
+    retryRef.current = decision.retry.next;
+    timers.schedule(`pending-hist:${targetKey}`, onRetry, decision.retry.delayMs);
+  } else if (decision.reset) {
+    retryRef.current = { key: '', count: 0 };
+    timers.cancel(`pending-hist:${targetKey}`);
+  }
+  return { outcome: decision.outcome, failureReason: decision.failureReason };
+}
+
 export async function readRemoteHistory(
   target: ActiveRemoteTarget,
   cached: CachedRemoteSessionEntry | null,
