@@ -21,12 +21,14 @@ import type {
 import { tryLoadNodeSqlite, type SqliteDatabaseLike } from './product-sqlite-schema.js';
 import { resolveCanonicalRepoIdentity, type RepoArbiter } from './repo-arbiter.js';
 import {
+  applySlotProbeUpdates,
   collectConflictIntents,
   copyWorktreeIncludes,
   ensureSlotsSchema,
   execGit,
-  parseNumstatTotals,
+  mapWithConcurrency,
   parsePorcelainPaths,
+  probeSlotChanges,
   removeWorktreeDirectory,
   rowToSlot,
   safeUnlinkJunctionOrSymlink,
@@ -35,6 +37,7 @@ import {
 } from './worktree-git-helpers.js';
 
 const MAX_DIFF_PATCH_CHARS = 160 * 1024;
+const SLOT_SCAN_CONCURRENCY = 4;
 
 export interface CreateWorktreeSlotInput {
   repoPath: string;
@@ -294,38 +297,8 @@ export class WorktreeSlotManager {
   }
 
   async inspectSlotChanges(slot: WorktreeSlotRecord): Promise<WorktreeSlotRecord> {
-    if (!existsSync(slot.worktreePath)) {
-      this.db
-        .prepare("UPDATE worktree_slots SET status = 'removed', updated_at = ? WHERE slot_id = ? AND status NOT IN ('merged', 'removed')")
-        .run(new Date().toISOString(), slot.slotId);
-      return this.getSlot(slot.slotId) ?? { ...slot, status: slot.status === 'merged' ? 'merged' : 'removed' };
-    }
-
-    const [porcelain, diffNames, numstatCommit, numstatWork] = await Promise.all([
-      execGit(slot.worktreePath, ['status', '--porcelain=v1', '-z', '--untracked-files=all']),
-      execGit(slot.worktreePath, ['diff', '--name-only', '--no-renames', '-z', `${slot.baseBranch}...HEAD`]),
-      execGit(slot.worktreePath, ['diff', '--numstat', `${slot.baseBranch}...HEAD`]),
-      execGit(slot.worktreePath, ['diff', '--numstat', 'HEAD']),
-    ]);
-
-    const failed = [porcelain, diffNames, numstatCommit, numstatWork].find((result) => !result.ok);
-    if (failed) throw new Error(failed.stderr.trim());
-    const files = new Set(diffNames.stdout.split('\0').filter(Boolean));
-    for (const f of parsePorcelainPaths(porcelain.stdout)) {
-      if (slot.linkedNodeModules && (f === 'node_modules' || f.startsWith('node_modules/'))) continue;
-      files.add(f);
-    }
-    const cTot = parseNumstatTotals(numstatCommit.stdout);
-    const wTot = parseNumstatTotals(numstatWork.stdout);
-    const changedFiles = Array.from(files).sort();
-    const additions = cTot.additions + wTot.additions;
-    const deletions = cTot.deletions + wTot.deletions;
-    this.db
-      .prepare(
-        "UPDATE worktree_slots SET changed_files_json = ?, additions = ?, deletions = ?, updated_at = ? WHERE slot_id = ? AND status NOT IN ('merged', 'removed')",
-      )
-      .run(JSON.stringify(changedFiles), additions, deletions, new Date().toISOString(), slot.slotId);
-    return this.getSlot(slot.slotId) ?? { ...slot, changedFiles, additions, deletions };
+    const probe = await probeSlotChanges(slot);
+    return applySlotProbeUpdates(this.db, [probe], { readUnchanged: true })[0]!;
   }
 
   async getSlotDiff(slotId: string): Promise<{ ok: boolean; diff?: WorktreeSlotDiffPayload; error?: string }> {
@@ -373,12 +346,17 @@ export class WorktreeSlotManager {
     overlaps: OverlapConflictAlert[];
   }> {
     const identity = resolveCanonicalRepoIdentity(repoPath);
-    const baseBranchRes = identity.isGitRepo ? await execGit(identity.repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD']) : null;
+    const [baseBranchRes, mainDirtyFiles] = identity.isGitRepo
+      ? await Promise.all([
+          execGit(identity.repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD']),
+          this.scanMainDirtyFiles(identity.repoRoot),
+        ])
+      : [null, []];
     const baseBranch = baseBranchRes?.ok ? baseBranchRes.stdout.trim() : undefined;
-    const mainDirtyFiles = identity.isGitRepo ? await this.scanMainDirtyFiles(identity.repoRoot) : [];
 
     const rawSlots = this.listSlots(identity.repoKey, false);
-    const slots = await Promise.all(rawSlots.map((s) => this.inspectSlotChanges(s)));
+    const probes = await mapWithConcurrency(rawSlots, SLOT_SCAN_CONCURRENCY, probeSlotChanges);
+    const slots = applySlotProbeUpdates(this.db, probes, { batch: true });
     const activeSlots = slots.filter((s) => s.status !== 'removed' && s.status !== 'merged');
 
     const byFile = new Map<string, OverlapConflictHolder[]>();
