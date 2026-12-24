@@ -238,6 +238,75 @@ describe('AgentHubQueuedBanner SSR accessibility, error display, head-paused sta
     expect(htmlZh).toContain('队列（3）· 队首暂停');
     expect(htmlZh).toContain('title="追加到当前草稿"');
   });
+
+  it('omits one-click Retry for indeterminate/command_outcome_unknown errors and disables Retry when retryDisabledReason is set', () => {
+    const htmlIndeterminate = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en', setLocale: () => {} },
+        createElement(AgentHubComposer, {
+          session: baseSession,
+          runnerLabel: 'pc-queue-1',
+          isMobile: false,
+          isEn: true,
+          isRemoteRunning: false,
+          cmdBusy: false,
+          browserOnline: true,
+          canDeliverNow: true,
+          queueLength: 1,
+          queuedState: 'failed',
+          queuedError: 'command_outcome_unknown',
+          queueHeadPaused: true,
+          queueIndex: 0,
+          promptDraft: '',
+          queuedPrompt: 'Maybe already sent',
+          attachments: [],
+          setAttachments: () => {},
+          onPromptDraftChange: () => {},
+          onSubmitPrompt: async () => {},
+          onInterrupt: () => {},
+          onRetryQueued: () => {},
+          onFlushQueuedNow: () => {},
+          onEditQueued: () => {},
+          onCancelQueued: () => {},
+        }),
+      ),
+    );
+    expect(htmlIndeterminate).toContain('Delivery outcome unknown. Check transcript before retrying.');
+    expect(htmlIndeterminate).not.toContain('is-retry');
+    expect(htmlIndeterminate).toContain('><span>Edit</span></button>');
+
+    const htmlFifoBlocked = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en', setLocale: () => {} },
+        createElement(AgentHubComposer, {
+          session: baseSession,
+          runnerLabel: 'pc-queue-1',
+          isMobile: false,
+          isEn: true,
+          isRemoteRunning: true,
+          cmdBusy: false,
+          browserOnline: true,
+          canDeliverNow: false,
+          queueLength: 2,
+          queuedState: 'failed',
+          queuedError: 'runner_offline',
+          queueHeadPaused: true,
+          retryDisabledReason: 'Wait for the current turn to finish before retrying so queued order is preserved.',
+          queueIndex: 0,
+          promptDraft: '',
+          queuedPrompt: 'First item',
+          attachments: [],
+          setAttachments: () => {},
+          onPromptDraftChange: () => {},
+          onSubmitPrompt: async () => {},
+          onInterrupt: () => {},
+          onRetryQueued: () => {},
+          onFlushQueuedNow: () => {},
+          onEditQueued: () => {},
+          onCancelQueued: () => {},
+        }),
+      ),
+    );
+    expect(htmlFifoBlocked).toMatch(/<button[^>]*disabled=""[^>]*title="Wait for the current turn to finish before retrying so queued order is preserved\."[^>]*class="remote-card-mini-copy is-retry"/);
+  });
 });
 
 describe('AgentHubComposerDock behavioral retry, edit draftRef sync, and Cmd+Enter parity', () => {
@@ -459,6 +528,87 @@ describe('AgentHubComposerDock behavioral retry, edit draftRef sync, and Cmd+Ent
     expect(onSubmitPrompt).toHaveBeenCalledWith(
       expect.objectContaining({ prompt: 'Ship fix' }),
       false, // alternate=true flips runningSend='queue' to immediate steer (queueIntent=false)
+    );
+  });
+
+  it('isolates failed-retry rollback to capturedScopeKey when switching sessions mid-flight', async () => {
+    const attachment = makeAttachment('old-session.log');
+    const storedDrafts = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => storedDrafts.get(k) ?? null,
+      setItem: (k: string, v: string) => { storedDrafts.set(k, v); },
+      removeItem: (k: string) => { storedDrafts.delete(k); },
+    };
+    vi.stubGlobal('localStorage', storage);
+
+    let resolveDispatch!: (ok: boolean) => void;
+    const onDispatchPayload = vi.fn(() => new Promise<boolean>((resolve) => { resolveDispatch = resolve; }));
+    const setAttachments = vi.fn();
+    const propsA = createDockProps({
+      sessionScopeKey: 'ah:pc-queue-1::session-A',
+      canDeliverNow: true,
+      onDispatchPayload,
+    });
+    propsA.agentHub.queue.items = [
+      { id: 'q-race-1', state: 'failed', error: 'runner_offline', command: { text: 'Original A text', attachments: [attachment] } },
+    ];
+    propsA.agentHub.queue.setAttachments = setAttachments;
+
+    const { renderDock, states } = await renderDockWithHooks(propsA);
+    (globalThis as unknown as { window: Record<string, unknown> }).window.localStorage = storage;
+    const first = renderDock(propsA);
+
+    const retryPromise = first.composerProps.onRetryQueued?.();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // User switches to session B while onDispatchPayload is still in flight
+    states[0] = 'Session B active draft';
+    renderDock({ ...propsA, sessionScopeKey: 'ah:pc-queue-1::session-B' });
+
+    resolveDispatch(false);
+    await retryPromise;
+
+    // Session B active draft & attachments must NOT be polluted
+    expect(states[0]).toBe('Session B active draft');
+    expect(setAttachments).not.toHaveBeenCalled();
+    expect(propsA.agentHub.pushToast).not.toHaveBeenCalled();
+
+    // Original A text must be persisted only to session-A's storage entry
+    const rawDraftMap = storedDrafts.get('osmat.v25.session-drafts') ?? '{}';
+    const parsed = JSON.parse(rawDraftMap) as Record<string, string>;
+    expect(parsed['ah:pc-queue-1::session-A']).toBe('Original A text');
+    expect(parsed['ah:pc-queue-1::session-B']).toBeUndefined();
+  });
+
+  it('blocks one-click retry when FIFO order would be disrupted or error is indeterminate', async () => {
+    const fifoProps = createDockProps({ canDeliverNow: false, canSteer: false, canEnqueuePrompt: true });
+    fifoProps.agentHub.queue.items = [
+      { id: 'q-a', state: 'failed', error: 'runner_offline', command: { text: 'First A' } },
+      { id: 'q-b', state: 'waiting', command: { text: 'Second B' } },
+    ];
+
+    const { renderDock } = await renderDockWithHooks(fifoProps);
+    const fifoRender = renderDock(fifoProps);
+    expect(fifoRender.composerProps.retryDisabledReason).toBeTruthy();
+
+    await fifoRender.composerProps.onRetryQueued?.();
+    expect(fifoProps.agentHub.queue.remove).not.toHaveBeenCalled();
+    expect(fifoProps.agentHub.queue.enqueue).not.toHaveBeenCalled();
+    expect(fifoProps.agentHub.pushToast).toHaveBeenCalledWith(fifoRender.composerProps.retryDisabledReason);
+
+    // Indeterminate error must also block blind one-click retry even when canDeliverNow is true
+    const indetProps = createDockProps({ canDeliverNow: true });
+    indetProps.agentHub.queue.items = [
+      { id: 'q-indet', state: 'failed', error: 'indeterminate', command: { text: 'Unknown outcome' } },
+    ];
+    const indetRender = renderDock(indetProps);
+    await indetRender.composerProps.onRetryQueued?.();
+    expect(indetProps.agentHub.queue.remove).not.toHaveBeenCalled();
+    expect(indetProps.onDispatchPayload).not.toHaveBeenCalled();
+    expect(indetProps.agentHub.queue.enqueue).not.toHaveBeenCalled();
+    expect(indetProps.agentHub.pushToast).toHaveBeenCalledWith(
+      'Delivery outcome unknown. Check transcript before retrying.',
     );
   });
 });

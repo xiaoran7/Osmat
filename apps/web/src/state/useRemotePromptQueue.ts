@@ -82,6 +82,11 @@ export function canStartQueuedTurn(session: RemoteSessionInfo, prompts: readonly
         prompt.errorCode === 'command_outcome_unknown' || prompt.errorCode === 'indeterminate'));
 }
 
+export function isIndeterminateRemoteQueueError(code?: string): boolean {
+  const normalized = (code || '').trim();
+  return normalized === 'indeterminate' || normalized === 'command_outcome_unknown';
+}
+
 export function formatRemoteQueueError(code: string, isEn = false): string {
   const normalized = (code || '').trim();
   if (normalized === 'payload_too_large' || normalized === 'HTTP_413') {
@@ -121,7 +126,7 @@ export function formatRemoteQueueError(code: string, isEn = false): string {
   if (normalized === 'command_rejected' || normalized === 'invalid_request' || normalized === 'invalid_field') {
     return isEn ? 'Workstation rejected this prompt. Edit and retry.' : '工作站拒绝了该指令，请编辑后重试';
   }
-  if (normalized === 'indeterminate' || normalized === 'command_outcome_unknown') {
+  if (isIndeterminateRemoteQueueError(normalized)) {
     return isEn ? 'Delivery outcome unknown. Check transcript before retrying.' : '未能确认送达结果，请核对对话后再重试';
   }
   return isEn ? 'Delivery failed. Check connection and retry.' : '未能确认队列变更，请检查连接后重试';

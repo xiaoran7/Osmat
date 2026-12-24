@@ -5,7 +5,7 @@
  * Author: Tanner
  */
 import { memo } from 'react';
-import { formatRemoteQueueError } from '../state/useRemotePromptQueue';
+import { formatRemoteQueueError, isIndeterminateRemoteQueueError } from '../state/useRemotePromptQueue';
 import { IconChevronDown } from './Icons';
 
 export interface AgentHubQueuedBannerProps {
@@ -21,6 +21,7 @@ export interface AgentHubQueuedBannerProps {
   canSend: boolean;
   canSteer: boolean;
   retryDisabled?: boolean;
+  retryDisabledReason?: string;
   onQueueIndexChange?: (index: number) => void;
   onRetryQueued?: () => void;
   onFlushQueuedNow: () => void;
@@ -41,6 +42,7 @@ export const AgentHubQueuedBanner = memo(function AgentHubQueuedBanner({
   canSend,
   canSteer,
   retryDisabled = false,
+  retryDisabledReason,
   onQueueIndexChange,
   onRetryQueued,
   onFlushQueuedNow,
@@ -50,6 +52,7 @@ export const AgentHubQueuedBanner = memo(function AgentHubQueuedBanner({
   if (!queuedPrompt && queuedAttachmentCount <= 0) return null;
 
   const isFailed = queuedState === 'failed';
+  const isIndeterminate = isFailed && isIndeterminateRemoteQueueError(queuedError);
   const showHeadPaused = !isFailed && queueHeadPaused;
   const formattedError = isFailed && queuedError?.trim()
     ? formatRemoteQueueError(queuedError, isEn)
@@ -97,10 +100,11 @@ export const AgentHubQueuedBanner = memo(function AgentHubQueuedBanner({
             {queueIndex + 1}/{queueLength} <IconChevronDown size={12} />
           </button>
         ) : null}
-        {isFailed && onRetryQueued ? (
+        {isFailed && !isIndeterminate && onRetryQueued ? (
           <button
             type="button"
-            disabled={sendingQueued || retryDisabled}
+            disabled={sendingQueued || retryDisabled || Boolean(retryDisabledReason)}
+            title={retryDisabledReason || undefined}
             className="remote-card-mini-copy is-retry"
             onClick={onRetryQueued}
           >

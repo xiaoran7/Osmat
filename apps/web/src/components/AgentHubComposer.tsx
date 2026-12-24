@@ -109,6 +109,7 @@ export interface AgentHubComposerProps {
   queuedState?: 'waiting' | 'sending' | 'failed';
   queuedError?: string;
   queueHeadPaused?: boolean;
+  retryDisabledReason?: string;
   queueIndex?: number;
   onQueueIndexChange?: (index: number) => void;
   canSendGoalNow?: boolean;
@@ -282,6 +283,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   queuedState,
   queuedError,
   queueHeadPaused = false,
+  retryDisabledReason,
   queueIndex = 0,
   onQueueIndexChange,
   promptDraft,
@@ -618,7 +620,8 @@ export const AgentHubComposer = memo(function AgentHubComposer({
         sendingQueued={sendingQueued}
         canSend={canSend}
         canSteer={canSteer}
-        retryDisabled={writeBlocked}
+        retryDisabled={writeBlocked || Boolean(retryDisabledReason)}
+        retryDisabledReason={retryDisabledReason}
         onQueueIndexChange={onQueueIndexChange}
         onRetryQueued={onRetryQueued}
         onFlushQueuedNow={onFlushQueuedNow}
