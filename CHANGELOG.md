@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 流式代码块跳过语法高亮与缓存写入：修复 `FencedCodeBlock`（`apps/web/src/components/MarkdownCodeAndBlocks.tsx`）在 `isStreaming` 期间每次增量更新均触发 `getCachedHighlightedTokens` / `highlightCodeTokens` 正则扫描并挤占全局 128 槽 `highlightTokensCache` 的问题；流式阶段直接以纯文本渲染（保留复制、换行切换、`findQuery` 检索高亮与 `diff` 行渲染），在闭合围栏到达或流结束时仅执行一次缓存高亮，补充回归测试（`apps/web/test/perf-rendering-isolation.test.ts`）。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
