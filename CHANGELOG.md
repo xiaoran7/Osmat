@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 息屏场景下悬浮工作窗残留导致活动会话横幅通知被降级与 WebView 定时器未暂停的问题：`OsmatWorkOverlayManager.shouldOpenSessionWindow` 与 `openSessionWindow` 新增屏幕交互态（`PowerManager.isInteractive`）门控，收到 `Intent.ACTION_SCREEN_OFF` 时关闭已展开浮窗并暂停已停止 `MainActivity` 的 WebView 定时器；`OsmatNotificationHelper.taskInForeground` 同步按屏幕交互态门控，确保息屏期间 `osmat_alerts_v3` 正常弹出高优先级横幅提醒。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
