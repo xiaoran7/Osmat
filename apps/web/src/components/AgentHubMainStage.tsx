@@ -8,6 +8,7 @@ import { isLiveWaitingExecutionState, isRemoteSessionRunning } from '../lib/agen
 import { AgentHubControlStrip, useSessionControl } from './AgentHubControlStrip';
 import { resolveCodexControlView } from '../lib/codexControlView';
 import { resolveAnchoredRemoteTurnStart } from '../lib/liveTurnProgress';
+import { isUnknownOutcomeError } from '../lib/remoteCommandRetry';
 import { reconnectLabel } from '../lib/remoteTurnRetry';
 import {
   isOpaqueWorkspaceId,
@@ -255,7 +256,11 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
 
   const handleRetryOptimistic = useCallback((optId: string) => {
     setSubmission(count => count + 1);
-    void latestActionRef.current.agentHub.retryOptimisticPrompt(optId);
+    const { agentHub: hub } = latestActionRef.current;
+    const promptText = hub.activeItems.find((item) => item.optimisticId === optId)?.text;
+    void hub.retryOptimisticPrompt(optId).then((accepted) => {
+      if (accepted && promptText) composerDraftHandoffRef.current?.clearIfMatches?.(promptText);
+    });
   }, []);
   const handleDismissOptimistic = useCallback((optId: string) => {
     latestActionRef.current.agentHub.dismissOptimisticPrompt(optId);
@@ -433,7 +438,13 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                 </div>
               ) : agentHub.historyFailed ? (
                 <div className="ah-rendering-stage" role="alert">
-                  <span>{isEn ? 'Could not load this conversation.' : '会话加载失败'}</span>
+                  <span>
+                    {!agentHub.browserOnline
+                      ? (isEn ? 'You are offline. Reconnect and retry.' : '当前处于离线状态，恢复网络后重试')
+                      : !session.online
+                        ? (isEn ? 'Workstation is offline.' : '工作站已离线，无法加载会话')
+                        : agentHub.historyError || (isEn ? 'Could not load this conversation.' : '会话加载失败')}
+                  </span>
                   <button type="button" className="btn btn-subtle ah-touch-btn" onClick={() => void agentHub.refreshActiveHistory(true)}>
                     {isEn ? 'Retry' : '重新加载'}
                   </button>
@@ -543,7 +554,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                             optimisticStatus={meta?.optimisticStatus}
                             optimisticId={meta?.optimisticId}
                             optimisticError={meta?.optimisticError}
-                            indeterminate={meta?.optimisticErrorCode === 'indeterminate'}
+                            indeterminate={isUnknownOutcomeError(meta?.optimisticErrorCode)}
                             durationMs={meta?.durationMs}
                             recoveryStatus={meta?.optimisticErrorCode === 'native_writer_busy' ? writerStatusText : undefined}
                             recoveryAction={meta?.optimisticErrorCode === 'native_writer_busy' ? writerRecoveryAction : undefined}

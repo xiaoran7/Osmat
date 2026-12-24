@@ -405,14 +405,27 @@ export function createRemotePreloader(source: HistorySource) {
     let hasLiveTarget = false;
     for (const target of targets.values()) if (target.live) { hasLiveTarget = true; break; }
     if (!hasLiveTarget) return;
-    const seenHubs = new Set<string>();
+    const seenTargetKeys = new Set<string>();
     let mustPassAll = false;
     for (const frame of frames) {
       if (!frame.data) { mustPassAll = true; break; }
       try {
-        const payload = JSON.parse(frame.data) as { type?: unknown; event?: { hub_session_id?: unknown } };
-        if (payload?.type === 'event' && typeof payload.event?.hub_session_id === 'string') {
-          seenHubs.add(payload.event.hub_session_id);
+        const parsed = JSON.parse(frame.data) as {
+          runner_id?: unknown;
+          payload?: {
+            type?: unknown;
+            event?: { hub_session_id?: unknown };
+            receipt?: { hub_session_id?: unknown };
+          };
+        };
+        const runnerId = parsed?.runner_id;
+        const payload = parsed?.payload;
+        const hubSessionId =
+          payload?.type === 'event' ? payload.event?.hub_session_id
+            : payload?.type === 'receipt' ? payload.receipt?.hub_session_id
+              : undefined;
+        if (typeof runnerId === 'string' && typeof hubSessionId === 'string') {
+          seenTargetKeys.add(remoteSessionCacheKey(runnerId, hubSessionId));
         } else {
           mustPassAll = true; break;
         }
@@ -423,7 +436,7 @@ export function createRemotePreloader(source: HistorySource) {
     for (const target of targets.values()) {
       if (!target.live) continue;
       const { runnerId, hubSessionId } = target;
-      if (!mustPassAll && !seenHubs.has(hubSessionId)) continue;
+      if (!mustPassAll && !seenTargetKeys.has(remoteSessionCacheKey(runnerId, hubSessionId))) continue;
       const batch = parseDirectSseBatch(frames, runnerId, hubSessionId);
       if (!batch.relevant) continue;
       const incoming = batch.events.filter(event => isRemoteFrameForSession(event, target));

@@ -19,6 +19,7 @@ type ComposerProps = ComponentProps<typeof AgentHubComposer>;
 export interface ComposerDraftHandoff {
   flush: () => void;
   markMigrated: () => void;
+  clearIfMatches?: (submittedText: string) => void;
 }
 
 export interface AgentHubComposerDockProps {
@@ -85,6 +86,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   const turnTransition = agentHub.controlPhase === 'interrupting' ? 'stopping' : starting ? 'starting' : undefined;
 
   const sharedDraft = useSharedDraft(session, syncDrafts, promptDraft, setPromptDraft, draftScope);
+  const clearSharedDraft = sharedDraft.clear;
   useDraftPersistence(sessionScopeKey, promptDraft, draftRef);
   const migratedRef = useRef(false);
   useEffect(() => {
@@ -98,9 +100,17 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
           draftRef.current = '';
         }
       },
+      clearIfMatches: (submittedText: string) => {
+        const expected = submittedText.trim();
+        if (!expected || draftRef.current.trim() !== expected) return;
+        draftRef.current = '';
+        setPromptDraft('');
+        if (readSessionDraft(sessionScopeKey).trim() === expected) writeSessionDraft(sessionScopeKey, '');
+        clearSharedDraft();
+      },
     };
     return () => { draftHandoffRef.current = null; };
-  }, [draftHandoffRef, sessionScopeKey]);
+  }, [clearSharedDraft, draftHandoffRef, sessionScopeKey]);
   useEffect(() => () => {
     if (!migratedRef.current) writeSessionDraft(sessionScopeKey, draftRef.current);
   }, [sessionScopeKey]);

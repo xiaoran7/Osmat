@@ -584,6 +584,36 @@ describe('Remote session recovery', () => {
     }
   });
 
+  it('maps structured HTTP 404 business errors in fetchSessionFiles without masking them as upgrade prompts', async () => {
+    const original = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => Response.json({ error: 'session_not_bound' }, { status: 404 });
+      await expect(fetchSessionFiles('pc', 'hub', 'list', '')).rejects.toThrow('请先连接该远端会话，再查看项目文件');
+
+      for (const code of ['path_not_found', 'session_not_found', 'device_not_found', 'runner_not_found']) {
+        globalThis.fetch = async () => Response.json({ error: code }, { status: 404 });
+        const err = await fetchSessionFiles('pc', 'hub', 'read', 'missing.txt').catch((e: unknown) => e as Error);
+        expect(err).toBeInstanceOf(Error);
+        expect(err.message).not.toContain('升级');
+        expect(err.message.trim().length).toBeGreaterThan(0);
+      }
+
+      const upgradeResponses = [
+        () => new Response('Not Found', { status: 404, headers: { 'content-type': 'text/plain' } }),
+        () => Response.json({ error: 'route_not_found' }, { status: 404 }),
+        () => Response.json({ error: 'not_found' }, { status: 404 }),
+        () => Response.json({ error: 'not_implemented' }, { status: 501 }),
+        () => Response.json({ error: 'unsupported_host_rpc_action' }, { status: 502 }),
+      ];
+      for (const buildResponse of upgradeResponses) {
+        globalThis.fetch = async () => buildResponse();
+        await expect(fetchSessionFiles('pc', 'hub', 'list', '')).rejects.toThrow('升级');
+      }
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
   it('keeps first sends reachable until the authoritative binding replaces the temporary row', () => {
     const prompt: OptimisticRemotePrompt = {
       id: 'pending', runnerId: 'pc', hubSessionId: 'hub', text: 'new chat', createdAt: 500, status: 'sending',

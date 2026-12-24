@@ -160,8 +160,18 @@ class ShizukuStepExecutor(
         if (controller.isKeyguardLocked()) {
             return@withLock errorJson("USER_UNLOCK_REQUIRED", "Device keyguard is locked; unlock screen to observe.", recoverable = true)
         }
-        val vdId = virtualDisplaySession?.displayId ?: backend.activeDisplayId()
-        val targetDisplayId = if (displayMode.equals(MODE_VIRTUAL_DISPLAY, ignoreCase = true) && vdId != null) vdId else (backend.activeDisplayId() ?: 0)
+        val requestedMode = displayMode?.trim().orEmpty()
+        val activeVdId = (virtualDisplaySession?.displayId ?: backend.activeDisplayId())?.takeIf { it > 0 }
+        val targetDisplayId = when {
+            requestedMode.isEmpty() -> activeVdId ?: 0
+            requestedMode.equals(MODE_MAIN_SCREEN, ignoreCase = true) -> 0
+            requestedMode.equals(MODE_VIRTUAL_DISPLAY, ignoreCase = true) -> activeVdId ?: return@withLock errorJson(
+                "VIRTUAL_DISPLAY_UNAVAILABLE",
+                "No active VirtualDisplay session is available to observe.",
+                recoverable = true,
+            )
+            else -> activeVdId ?: 0
+        }
         val modeLabel = if (targetDisplayId > 0) MODE_VIRTUAL_DISPLAY else MODE_MAIN_SCREEN
         observeInternal(targetDisplayId, modeLabel, includeScreenshot)
     }
@@ -180,9 +190,8 @@ class ShizukuStepExecutor(
 
             val displayId = virtualDisplaySession?.displayId ?: backend.activeDisplayId() ?: 0
             val modeLabel = if (displayId > 0) MODE_VIRTUAL_DISPLAY else MODE_MAIN_SCREEN
-            val (screenW, screenH) = backend.displaySize(displayId)
 
-            var currentScreen = when (val verified = captureAndVerifyLiveScreen(displayId, modeLabel, screenW, screenH, "before batch")) {
+            var currentScreen = when (val verified = captureAndVerifyLiveScreen(displayId, modeLabel, "before batch")) {
                 is LiveScreenVerification.Blocked -> return@withLock verified.error
                 is LiveScreenVerification.Verified -> verified.screen
             }
@@ -204,7 +213,7 @@ class ShizukuStepExecutor(
                 val isWaitAction = actionLine.lowercase(Locale.ROOT).startsWith("wait ")
                 if (needsLiveVerification && !isWaitAction) {
                     if (pendingSettle && settleDelayMs > 0) delay(settleDelayMs)
-                    currentScreen = when (val verified = captureAndVerifyLiveScreen(displayId, modeLabel, screenW, screenH, "mid-batch")) {
+                    currentScreen = when (val verified = captureAndVerifyLiveScreen(displayId, modeLabel, "mid-batch")) {
                         is LiveScreenVerification.Blocked -> return@withLock verified.error
                         is LiveScreenVerification.Verified -> verified.screen
                     }
@@ -217,8 +226,6 @@ class ShizukuStepExecutor(
                     stepIndex = idx + 1,
                     displayId = displayId,
                     modeLabel = modeLabel,
-                    screenW = screenW,
-                    screenH = screenH,
                     currentScreen = currentScreen,
                     stepLogs = stepLogs,
                     onWaited = { waited ->
@@ -251,8 +258,6 @@ class ShizukuStepExecutor(
         stepIndex: Int,
         displayId: Int,
         modeLabel: String,
-        screenW: Int,
-        screenH: Int,
         currentScreen: ShizukuUiTreeParser.ParsedUiScreen,
         stepLogs: MutableList<JsonObject>,
         onWaited: (Long) -> Unit,
@@ -279,6 +284,7 @@ class ShizukuStepExecutor(
                         val observed = cachedScreen
                         val el = currentScreen.findById(elId)
                         if (observed == null || observed.displayId != displayId ||
+                            observed.width != currentScreen.width || observed.height != currentScreen.height ||
                             observed.packageName != currentScreen.packageName || observed.activity != currentScreen.activity ||
                             el == null || observed.findById(elId) != el
                         ) {
@@ -292,7 +298,7 @@ class ShizukuStepExecutor(
                         (arg.startsWith("'") && arg.endsWith("'") && arg.length >= 2) -> {
                         val label = arg.substring(1, arg.length - 1)
                         val el = currentScreen.findByText(label) ?: run {
-                            val refreshed = when (val verified = captureAndVerifyLiveScreen(displayId, modeLabel, screenW, screenH, "during text lookup")) {
+                            val refreshed = when (val verified = captureAndVerifyLiveScreen(displayId, modeLabel, "during text lookup")) {
                                 is LiveScreenVerification.Blocked -> return verified.error
                                 is LiveScreenVerification.Verified -> verified.screen
                             }
@@ -308,6 +314,8 @@ class ShizukuStepExecutor(
                         }
                         val rawX = parts[0].toDoubleOrNull() ?: return errorJson("INVALID_ACTION", "Invalid X in $actionLine", recoverable = true)
                         val rawY = parts[1].toDoubleOrNull() ?: return errorJson("INVALID_ACTION", "Invalid Y in $actionLine", recoverable = true)
+                        val screenW = currentScreen.width
+                        val screenH = currentScreen.height
                         val px = if ('.' in parts[0] && rawX in 0.0..1.0) (rawX * screenW).roundToInt() else rawX.roundToInt()
                         val py = if ('.' in parts[1] && rawY in 0.0..1.0) (rawY * screenH).roundToInt() else rawY.roundToInt()
                         val clampedX = px.coerceIn(0, (screenW - 1).coerceAtLeast(0))
@@ -330,6 +338,8 @@ class ShizukuStepExecutor(
 
             lower.startsWith("scroll ") -> {
                 val dir = actionLine.substring(7).trim().lowercase(Locale.ROOT)
+                val screenW = currentScreen.width
+                val screenH = currentScreen.height
                 val coords = when (dir) {
                     "down" -> listOf(screenW / 2, (screenH * 0.75).roundToInt(), screenW / 2, (screenH * 0.25).roundToInt())
                     "up" -> listOf(screenW / 2, (screenH * 0.25).roundToInt(), screenW / 2, (screenH * 0.75).roundToInt())
@@ -599,10 +609,9 @@ class ShizukuStepExecutor(
     private suspend fun captureAndVerifyLiveScreen(
         displayId: Int,
         modeLabel: String,
-        screenW: Int,
-        screenH: Int,
         stage: String,
     ): LiveScreenVerification {
+        val (screenW, screenH) = backend.displaySize(displayId)
         val screen = captureParsedTree(displayId, modeLabel, screenW, screenH)
         val fence = evaluateFence(screen)
         if (fence.blocked) {
