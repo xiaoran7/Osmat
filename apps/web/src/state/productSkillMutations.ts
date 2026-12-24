@@ -60,7 +60,7 @@ export interface ProductSkillMutations {
 interface PendingToggleOverride {
   enabled: boolean;
   token: number;
-  baseline: { enabled: boolean };
+  baseline: { enabled: boolean; confirmed: boolean };
 }
 
 const DEFAULT_TOGGLE_ERROR = '技能更新失败，请检查服务连接';
@@ -99,7 +99,6 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
   let currentScopeKey = getScopeKey();
   let scopeVersion = 0;
   let nextToggleToken = 0;
-  let lastConfirmedSkills: SkillDocument[] | null = null;
   const pendingToggles = new Map<string, PendingToggleOverride>();
 
   const syncScopeVersion = (): number => {
@@ -108,7 +107,6 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
       currentScopeKey = nextScopeKey;
       scopeVersion += 1;
       pendingToggles.clear();
-      lastConfirmedSkills = null;
     }
     return scopeVersion;
   };
@@ -119,9 +117,19 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
 
   const isScopeCurrent = (capturedScope: number): boolean => syncScopeVersion() === capturedScope;
 
+  const syncPendingBaselines = (confirmed: SkillDocument[]): void => {
+    if (pendingToggles.size === 0) return;
+    for (const skill of confirmed) {
+      const pending = pendingToggles.get(skill.id);
+      if (pending) {
+        pending.baseline.enabled = skill.enabled;
+        pending.baseline.confirmed = true;
+      }
+    }
+  };
+
   const reconcileSkills = (incoming: SkillDocument[]): SkillDocument[] => {
     syncScopeVersion();
-    lastConfirmedSkills = incoming;
     return overlayPendingToggles(incoming, pendingToggles);
   };
 
@@ -148,19 +156,21 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
       const scoped = await api.fetchSkills(ws || undefined).catch(() => null);
       if (!isScopeCurrent(capturedScope)) return;
       if (skillsSyncSeqRef.current !== fetchSeq) {
+        syncPendingBaselines(fallbackSkills);
         onBeforeCommit?.();
         return;
       }
       if (scoped) confirmed = scoped;
     } else {
       if (skillsSyncSeqRef.current !== startSeq) {
+        syncPendingBaselines(fallbackSkills);
         onBeforeCommit?.();
         return;
       }
       skillsSyncSeqRef.current += 1;
     }
     if (!isScopeCurrent(capturedScope)) return;
-    lastConfirmedSkills = confirmed;
+    syncPendingBaselines(confirmed);
     onBeforeCommit?.();
     setSkills(overlayPendingToggles(confirmed, pendingToggles));
   };
@@ -169,7 +179,7 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
     const pending = pendingToggles.get(id);
     if (pending?.token === token) {
       pendingToggles.delete(id);
-      const restored = lastConfirmedSkills?.find((item) => item.id === id)?.enabled ?? pending.baseline.enabled;
+      const restored = pending.baseline.enabled;
       setSkills((prev) =>
         overlayPendingToggles(
           prev.map((item) => (item.id === id ? { ...item, enabled: restored } : item)),
@@ -184,11 +194,11 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
     const capturedScope = syncScopeVersion();
     const token = ++nextToggleToken;
     const existingPending = pendingToggles.get(id);
-    const baseline = existingPending?.baseline ?? { enabled: !enabled };
+    const baseline = existingPending?.baseline ?? { enabled: !enabled, confirmed: false };
     pendingToggles.set(id, { enabled, token, baseline });
 
     setSkills((prev) => {
-      if (!existingPending) {
+      if (!existingPending && !baseline.confirmed) {
         const current = prev.find((item) => item.id === id);
         if (current) baseline.enabled = current.enabled;
       }
