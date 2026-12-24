@@ -12,8 +12,11 @@ export type HelloAttemptDecision =
   | { allowed: true; token: number }
   | { allowed: false; retryAfterMs: number };
 
+const EMPTY_ACTIVE_IDS: ReadonlySet<string> = new Set();
+
 export interface RunnerHelloTracker {
   isStale(runnerId: string, now?: number): boolean;
+  activeRunnerIds(): ReadonlySet<string>;
   beginAttempt(runnerId: string, now?: number, force?: boolean): HelloAttemptDecision;
   finishAttempt(runnerId: string, token: number, succeeded: boolean, now?: number): boolean;
   clear(): void;
@@ -22,16 +25,27 @@ export interface RunnerHelloTracker {
 export function createRunnerHelloTracker(
   throttleMs = HELLO_READY_THROTTLE_MS,
   ttlMs = HELLO_TTL_MS,
+  onActiveChange?: (activeIds: ReadonlySet<string>) => void,
 ): RunnerHelloTracker {
   const lastSuccessAt = new Map<string, number>();
   const lastAttemptAt = new Map<string, number>();
   const inFlightToken = new Map<string, number>();
+  let activeSnapshot: ReadonlySet<string> = EMPTY_ACTIVE_IDS;
   let nextToken = 0;
+
+  const publishActive = () => {
+    activeSnapshot = inFlightToken.size === 0 ? EMPTY_ACTIVE_IDS : new Set(inFlightToken.keys());
+    onActiveChange?.(activeSnapshot);
+  };
 
   return {
     isStale(runnerId: string, now = Date.now()): boolean {
       const lastOk = lastSuccessAt.get(runnerId) ?? 0;
       return now - lastOk >= ttlMs;
+    },
+
+    activeRunnerIds(): ReadonlySet<string> {
+      return activeSnapshot;
     },
 
     beginAttempt(runnerId: string, now = Date.now(), force = false): HelloAttemptDecision {
@@ -45,9 +59,11 @@ export function createRunnerHelloTracker(
           };
         }
       }
+      const wasActive = inFlightToken.has(runnerId);
       const token = ++nextToken;
       lastAttemptAt.set(runnerId, now);
       inFlightToken.set(runnerId, token);
+      if (!wasActive) publishActive();
       return { allowed: true, token };
     },
 
@@ -57,13 +73,16 @@ export function createRunnerHelloTracker(
       if (succeeded) {
         lastSuccessAt.set(runnerId, now);
       }
+      publishActive();
       return true;
     },
 
     clear(): void {
+      const hadActive = inFlightToken.size > 0;
       lastSuccessAt.clear();
       lastAttemptAt.clear();
       inFlightToken.clear();
+      if (hadActive) publishActive();
     },
   };
 }

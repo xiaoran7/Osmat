@@ -26,6 +26,8 @@ import {
   type WireUserMessage,
 } from '@osmat/protocol';
 import {
+  ABORTED_LOOP_MESSAGE,
+  buildEarlyAbortedLoopResult,
   isContextOverflowError,
   mergeLoopHostHandlers,
   rehydratePriorReadState,
@@ -76,6 +78,10 @@ let loopEntryRunSeq = 0;
 
 export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promise<LiveAgentLoopResult> {
   const { prompt, images, sessionId, decision, diy, streamTurn, workspace, codemodeRunner, signal, onEntry, onStreamDelta, onLoopEvent } = options;
+  if (signal?.aborted) {
+    onLoopEvent?.({ type: 'run_error', sessionId, turn: 0, message: ABORTED_LOOP_MESSAGE, aborted: true });
+    return buildEarlyAbortedLoopResult(options);
+  }
 
   let activeModel: ModelDescriptor = options.model;
   const subagentDepth = options.subagentDepth ?? 0;
@@ -102,6 +108,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   loopEntryRunSeq += 1;
   const rawRunTag = options.runId ? options.runId.replace(/[^a-zA-Z0-9]/g, '').slice(-6) : '';
   const runTag = rawRunTag || `r${loopEntryRunSeq.toString(36)}`;
+  const nextCheckpointId = () => `${sessionId}-${runTag}-cp-${String(++checkpointSeq).padStart(2, '0')}`;
 
   const appendEntry = (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>): SessionTreeEntry => {
     let candidateId: string;
@@ -140,7 +147,6 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   hostHandlers.onSkillMutated = (nextSkills) => {
     frozenSkills = nextSkills.map((s) => ({ ...s, requiresTools: [...s.requiresTools], scanFindings: [...s.scanFindings] }));
     skillsDirty = true;
-    promptCache.invalidate(sessionId);
     baseOnSkillMutated?.(nextSkills);
   };
   const branchSlot = createBranchPromptSlotTracker({ promptCache, sessionId, entries, startLeafId: lastEntryId });
@@ -373,9 +379,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
 
   const finishAborted = (turn: number) => {
     finalizeLiveDag('aborted');
-    const message = '已停止当前生成';
-    onLoopEvent?.({ type: 'run_error', sessionId, turn, message, aborted: true });
-    return buildResult(false, turnsExecuted > 0, message);
+    onLoopEvent?.({ type: 'run_error', sessionId, turn, message: ABORTED_LOOP_MESSAGE, aborted: true });
+    return buildResult(false, turnsExecuted > 0, ABORTED_LOOP_MESSAGE);
   };
 
   const manualCompact = parseManualCompactSlashCommand(prompt);
@@ -408,7 +413,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         resolvedModel = activeModel.id;
         resolvedProvider = activeModel.provider;
         protocolUsed = activeModel.preferredWireApi;
-        promptCache.invalidate(sessionId);
+        branchSlot.detachForPromptChange(entries, lastEntryId);
         activePrompt = resolveSystemPrompt().prompt;
       }
     }
@@ -422,7 +427,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     const toolsChanged = wireTools.length !== activeTools.length;
     const cacheInvalidated = !branchSlot.hasCurrent();
     if (toolsChanged || skillsDirty || cacheInvalidated) {
-      if (toolsChanged) { wireTools = activeTools.slice(); branchSlot.detachForToolChange(entries, lastEntryId); }
+      if (toolsChanged) wireTools = activeTools.slice();
+      if (toolsChanged || skillsDirty) branchSlot.detachForPromptChange(entries, lastEntryId);
       frozenSkills = skillsRegistry.list();
       skillsDirty = false;
       const refreshed = resolveSystemPrompt();
@@ -571,7 +577,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       planConcurrentReadonlyPrefetch({
         ...prefetch, prefetchedByIndex, hasCatchAllExtraExecutor, extraToolNames,
         workspace, codemodeRunner, readTokensByPath, lastKnownContentByPath, sessionId,
-        nextCheckpointId: () => `${sessionId}-cp-${String(++checkpointSeq).padStart(2, '0')}`,
+        nextCheckpointId,
         hostHandlers, memoryStore, skillsRegistry,
       });
 
@@ -676,7 +682,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
           } else {
             outcome = await dispatchWorkspaceOrCodemodeTool({
               call, decision, workspace, codemodeRunner, readTokensByPath, lastKnownContentByPath,
-              sessionId, nextCheckpointId: () => `${sessionId}-cp-${String(++checkpointSeq).padStart(2, '0')}`,
+              sessionId, nextCheckpointId,
               hostHandlers, memoryStore, skillsRegistry, signal,
               onShellOutputDelta: (stream, delta) => {
                 onLoopEvent?.({ type: 'tool_output_delta', sessionId, turn, toolCallId: call.id, toolName: call.name, stream, delta });
