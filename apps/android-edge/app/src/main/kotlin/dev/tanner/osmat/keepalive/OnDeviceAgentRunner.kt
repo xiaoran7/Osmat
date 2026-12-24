@@ -1,6 +1,7 @@
 package dev.tanner.osmat.keepalive
 
 import android.content.Context
+import android.util.Log
 import dev.tanner.osmat.agenthub.AndroidCrossDeviceBridge
 import dev.tanner.osmat.dovet.DovetGatewayClient
 import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
@@ -159,16 +160,23 @@ class OnDeviceAgentRunner(
             role = "user", content = effectivePrompt, timestampMs = System.currentTimeMillis(),
             entryId = "${params.runId}_user", imageCount = params.images.size,
         ))
-        fun flushPersistedMessages() {
-            if (pendingPersist.isEmpty()) return
+        fun flushPersistedMessages(): Throwable? {
+            if (pendingPersist.isEmpty()) return null
             val batch = pendingPersist.toList()
-            pendingPersist.clear()
-            runCatching {
+            val result = runCatching {
                 configStore.appendStructuredMessages(
                     sessionId = params.sessionId, modelId = resolvedModel, newMessages = batch,
                     todos = OnDeviceAgentHelpers.toStoredTodos(currentTodos), titleHint = effectivePrompt,
                 )
             }
+            if (result.isSuccess) {
+                pendingPersist.subList(0, batch.size).clear()
+                return null
+            }
+            val err = result.exceptionOrNull()
+            if (err is CancellationException) throw err
+            runCatching { Log.w(LOG_TAG, "Failed to persist ${batch.size} session message(s) for ${params.sessionId}", err) }
+            return err
         }
 
         fun buildPrompt() = OnDeviceAgentHelpers.buildSystemPrompt(configStore, storedCfg.startInstruction, resolvedMode, params.permissionPolicy)
@@ -197,7 +205,12 @@ class OnDeviceAgentRunner(
             pendingPersist.add(SecureConfigStore.StoredSessionMessage(
                 role = "assistant", content = reply, timestampMs = System.currentTimeMillis(), entryId = "${params.runId}_assistant",
             ))
-            flushPersistedMessages()
+            val compactFlushErr = flushPersistedMessages()
+            if (compactFlushErr != null) {
+                val errMsg = compactFlushErr.message?.takeIf { it.isNotBlank() } ?: "Failed to persist session messages."
+                emitRunError(emit, params.runId, params.sessionId, 0, "SESSION_PERSIST_FAILED", errMsg)
+                return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, 0, reply, currentTodos, errMsg)
+            }
             emit("run_done", buildJsonObject {
                 put("type", "run_done"); put("ok", true); put("runId", params.runId); put("sessionId", params.sessionId)
                 put("modelId", resolvedModel); put("resolvedModel", resolvedModel)
@@ -470,7 +483,12 @@ class OnDeviceAgentRunner(
                 return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, completedTurns, fullAssistantReply.toString().ifBlank { limitMsg }, currentTodos, limitMsg, totalUsage())
             }
 
-            flushPersistedMessages()
+            val finalFlushErr = flushPersistedMessages()
+            if (finalFlushErr != null) {
+                val errMsg = finalFlushErr.message?.takeIf { it.isNotBlank() } ?: "Failed to persist session messages."
+                emitRunError(emit, params.runId, params.sessionId, completedTurns, "SESSION_PERSIST_FAILED", errMsg)
+                return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, completedTurns, fullAssistantReply.toString(), currentTodos, errMsg, totalUsage())
+            }
             val usageObj = totalUsage()
             emit("run_done", buildJsonObject {
                 put("type", "run_done"); put("ok", true); put("runId", params.runId); put("sessionId", params.sessionId)
@@ -583,6 +601,7 @@ class OnDeviceAgentRunner(
     }
 
     companion object {
+        private const val LOG_TAG = "OsmatAgentRunner"
         const val DEFAULT_MAX_TURNS = 25
         private const val MAX_ALLOWED_TURNS = 48
         internal const val DEFAULT_REPEAT_CALL_BLOCK_THRESHOLD = 3

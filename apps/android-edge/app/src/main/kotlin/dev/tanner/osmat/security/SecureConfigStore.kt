@@ -441,6 +441,14 @@ class SecureConfigStore private constructor(
         session
     }
 
+    fun createSessionIfAbsent(session: StoredSessionRecord): StoredSessionRecord? = synchronized(fileLock) {
+        val existing = listSessions().toMutableList()
+        if (existing.any { it.id == session.id }) return@synchronized null
+        existing.add(0, session)
+        persistSessions(existing.sortedByDescending { it.updatedAt }.take(SessionStoreSupport.MAX_SESSIONS))
+        session
+    }
+
     fun appendSessionTurn(sessionId: String, modelId: String, userText: String, assistantText: String): StoredSessionRecord {
         val now = System.currentTimeMillis()
         return appendStructuredMessages(
