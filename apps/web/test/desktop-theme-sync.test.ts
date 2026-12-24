@@ -228,6 +228,47 @@ describe('desktop window theme sync deduplication and mode preservation', () => 
       'osmat_set_window_theme',
       { dark: false, mode: 'light' },
     ]);
+
+    // A false receipt (e.g. async persistence failure or missing main window) clears cache for retry.
+    harness.invoke.mockResolvedValueOnce(false);
+    await syncDesktopWindowTheme(true, 'dark');
+    expect(harness.themeCalls()).toHaveLength(5);
+
+    await syncDesktopWindowTheme(true, 'dark');
+    expect(harness.themeCalls()).toHaveLength(6);
+    expect(harness.themeCalls()[5]).toEqual([
+      'osmat_set_window_theme',
+      { dark: true, mode: 'dark' },
+    ]);
+  });
+
+  it('does not let a stale out-of-order false receipt clobber a newer sync with the same key', async () => {
+    const harness = createDesktopDomHarness();
+    const resolvers: Array<(ok: boolean) => void> = [];
+    harness.invoke.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+
+    // Rapid dark -> light -> dark sequence where the first dark call resolves false last.
+    const firstDark = syncDesktopWindowTheme(true, 'dark');
+    const middleLight = syncDesktopWindowTheme(false, 'light');
+    const latestDark = syncDesktopWindowTheme(true, 'dark');
+    expect(harness.themeCalls()).toHaveLength(3);
+
+    resolvers[1]?.(true);
+    resolvers[2]?.(true);
+    await Promise.all([middleLight, latestDark]);
+
+    // Stale first dark call now resolves false (e.g. superseded gen in Rust).
+    resolvers[0]?.(false);
+    await firstDark;
+
+    // Cache must still hold latestDark so a duplicate call is deduplicated.
+    await syncDesktopWindowTheme(true, 'dark');
+    expect(harness.themeCalls()).toHaveLength(3);
   });
 
   it('preserves mode: "system" on mount in useTauriDesktopLifecycle and across OS theme transitions', () => {

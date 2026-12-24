@@ -339,17 +339,12 @@ pub fn init_theme_preference() -> bool {
 }
 
 #[tauri::command]
-pub fn osmat_set_window_theme(app: AppHandle, dark: bool, mode: Option<String>) -> bool {
+pub async fn osmat_set_window_theme(app: AppHandle, dark: bool, mode: Option<String>) -> bool {
     let (resolved_dark, pending_persist) = record_theme_preference(dark, mode.as_deref());
-    if let Some((gen, persisted)) = pending_persist {
-        tauri::async_runtime::spawn_blocking(move || {
-            let _ = persist_window_theme_if_latest(gen, persisted);
-        });
-    }
-    if app.get_webview_window("main").is_some() {
+    let window_ok = if app.get_webview_window("main").is_some() {
         let (r, g, b, a) = initial_window_bg_rgba(resolved_dark);
         let handle = app.clone();
-        let _ = app.run_on_main_thread(move || {
+        app.run_on_main_thread(move || {
             if let Some(live_win) = handle.get_webview_window("main") {
                 if let Ok(hwnd) = live_win.hwnd() {
                     let _ = crate::win32_shell::set_window_dark_theme_raw(
@@ -359,10 +354,19 @@ pub fn osmat_set_window_theme(app: AppHandle, dark: bool, mode: Option<String>) 
                 }
                 let _ = live_win.set_background_color(Some(Color(r, g, b, a)));
             }
-        });
-        return true;
-    }
-    false
+        })
+        .is_ok()
+    } else {
+        false
+    };
+    let persist_ok = if let Some((gen, persisted)) = pending_persist {
+        tauri::async_runtime::spawn_blocking(move || persist_window_theme_if_latest(gen, persisted))
+            .await
+            .unwrap_or(false)
+    } else {
+        true
+    };
+    window_ok && persist_ok
 }
 
 #[cfg(test)]

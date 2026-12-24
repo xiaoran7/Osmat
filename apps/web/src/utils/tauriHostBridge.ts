@@ -27,9 +27,11 @@ export type DesktopWindowThemeMode = 'light' | 'dark' | 'system';
 
 let readySeq = 0;
 let lastSyncedWindowThemeKey: string | null = null;
+let windowThemeSyncSeq = 0;
 
 export function resetDesktopWindowThemeSyncCache(): void {
   lastSyncedWindowThemeKey = null;
+  windowThemeSyncSeq += 1;
 }
 
 function readDesktopThemeMode(isDark: boolean): DesktopWindowThemeMode {
@@ -187,13 +189,15 @@ export async function syncDesktopWindowTheme(
   const cacheKey = `${effectiveMode}:${dark ? '1' : '0'}`;
   if (lastSyncedWindowThemeKey === cacheKey) return;
   lastSyncedWindowThemeKey = cacheKey;
+  const seq = ++windowThemeSyncSeq;
   try {
-    await invokeTauriCommand('osmat_set_window_theme', { dark, mode: effectiveMode });
+    const ok = await invokeTauriCommand<boolean>('osmat_set_window_theme', { dark, mode: effectiveMode });
+    if (ok !== false) return;
   } catch {
-    if (lastSyncedWindowThemeKey === cacheKey) {
-      lastSyncedWindowThemeKey = null;
-    }
     // Non-fatal outside desktop host
+  }
+  if (windowThemeSyncSeq === seq) {
+    lastSyncedWindowThemeKey = null;
   }
 }
 
