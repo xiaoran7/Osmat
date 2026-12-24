@@ -4,12 +4,29 @@
  * Author: Tanner
  */
 
+import { MESSAGES, useI18n, type OsmatLocale } from '../i18n/messages';
+
 const NAV_SKELETON_COUNT = 7;
 
-export function SettingsLoadingShell({ open, isMobile }: { open: boolean; isMobile: boolean }) {
+export function SettingsLoadingShell({
+  open,
+  isMobile,
+  locale,
+}: {
+  open: boolean;
+  isMobile: boolean;
+  locale?: OsmatLocale;
+}) {
+  const { locale: ctxLocale } = useI18n();
   if (!open) return null;
+  const activeLocale = locale ?? ctxLocale;
   return (
-    <div className="settings-page" role="status" aria-busy="true" aria-label="Loading settings">
+    <div
+      className="settings-page"
+      role="status"
+      aria-busy="true"
+      aria-label={MESSAGES[activeLocale].lazyLoadingSettings}
+    >
       <header className="ht-settings-header">
         <div className="ht-settings-header-inner">
           <div className="osmat-skeleton-card" style={{ width: 120, height: 28, borderRadius: 10 }} />
