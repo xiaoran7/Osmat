@@ -82,6 +82,38 @@ function extractIsomorphicOutline(content: string): CodeOutlineSymbol[] {
   return symbols;
 }
 
+const VALID_SCREENSHOT_MIMES = new Set<WireImageAttachment['mediaType']>([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+]);
+
+function resolveScreenshotMime(
+  base64: string,
+  fallbackMime?: unknown,
+): WireImageAttachment['mediaType'] {
+  const head = base64.trimStart().slice(0, 12);
+  if (head.startsWith('iVBOR')) return 'image/png';
+  if (head.startsWith('/9j/')) return 'image/jpeg';
+  if (head.startsWith('UklGR')) return 'image/webp';
+  if (head.startsWith('R0lGOD')) return 'image/gif';
+  if (typeof fallbackMime === 'string') {
+    const normalized = fallbackMime.trim().toLowerCase();
+    if (VALID_SCREENSHOT_MIMES.has(normalized as WireImageAttachment['mediaType'])) {
+      return normalized as WireImageAttachment['mediaType'];
+    }
+  }
+  return 'image/png';
+}
+
+function screenshotExtForMime(mediaType: WireImageAttachment['mediaType']): string {
+  if (mediaType === 'image/jpeg') return 'jpg';
+  if (mediaType === 'image/webp') return 'webp';
+  if (mediaType === 'image/gif') return 'gif';
+  return 'png';
+}
+
 const RECOVERABLE_PHONE_ACT_CODES = new Set([
   'NOT_FOUND',
   'STALE_ELEMENT',
@@ -549,7 +581,8 @@ export async function dispatchExtendedProductionTool(params: {
           const b64 = rawRes.screenshotBase64;
           delete rawRes.screenshotBase64;
           rawRes.screenshotAttached = true;
-          images = [{ mediaType: 'image/png', dataBase64: b64, name: 'phone-screen.png' }];
+          const mediaType = resolveScreenshotMime(b64, 'screenshotMime' in rawRes ? rawRes.screenshotMime : undefined);
+          images = [{ mediaType, dataBase64: b64, name: `phone-screen.${screenshotExtForMime(mediaType)}` }];
         }
       }
       return {

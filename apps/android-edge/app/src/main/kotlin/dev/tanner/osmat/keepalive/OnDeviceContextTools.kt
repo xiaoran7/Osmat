@@ -21,6 +21,12 @@ private val PC_CONTROL_PERSIST_KEYS = listOf(
     PcSessionContextSupport.PC_SESSION_ORIGIN_KEY, PcSessionContextSupport.PC_SESSION_AUTH_FP_KEY,
 )
 private val REPLY_PREVIEW_TEXT_KEYS = listOf("text", "content", "message")
+private val MEMORY_MANAGE_TOOL_RE = Regex("^(?:extra__)?memory_manage(?:__[a-z0-9_-]+)?$", RegexOption.IGNORE_CASE)
+
+internal fun isMemoryManageToolName(toolName: String?): Boolean {
+    val clean = toolName?.trim().orEmpty()
+    return clean.isNotEmpty() && MEMORY_MANAGE_TOOL_RE.matches(clean)
+}
 
 private fun buildTruncatedFirstReplyPayload(
     first: JsonElement,
@@ -215,7 +221,7 @@ internal class OnDeviceContextTools(
                     buildJsonArray {
                         var matches = 0
                         for (entry in history().asReversed()) {
-                            if (entry.role == "compaction" || entry.toolName == "context_checkpoint") continue
+                            if (entry.role == "compaction" || entry.toolName == "context_checkpoint" || isMemoryManageToolName(entry.toolName)) continue
                             val at = entry.content.indexOf(query, ignoreCase = true)
                             if (at < 0) continue
                             add(buildJsonObject {
