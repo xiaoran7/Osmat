@@ -22,6 +22,7 @@ function harness() {
     createSession: (_team, name) => `s-${name}`,
     sessionExists: (id) => !deleted.has(id),
     sessionState: (id) => (running.has(id) || busy.has(id) ? 'running' : 'idle'),
+    resolveWorkspace: (path) => (path === '/gone' ? null : path ?? '/default'),
     run: (sessionId, runId, prompt, workspacePath) => new Promise((resolve) => {
       started.push({ sessionId, prompt, workspacePath });
       running.set(sessionId, { runId, prompt, finish: (result) => { running.delete(sessionId); resolve(result); } });
@@ -58,7 +59,18 @@ describe('TeamService', () => {
     const team = service.create('lead', { title: 'x', workspacePath: '/repo' });
     service.spawn(team.id, { name: 'a', task: 't' });
     await h.finish('s-a');
-    expect(h.started.map((run) => run.workspacePath)).toEqual(['/repo', undefined]);
+    expect(h.started.map((run) => run.workspacePath)).toEqual(['/repo', '/repo']);
+    service.dispose();
+  });
+
+  it('fixes the default workspace when the conversation has none, and refuses an unregistered one', async () => {
+    const h = harness();
+    const service = h.open();
+    expect(() => service.create('lead', { title: 'x', workspacePath: '/gone' })).toThrow(/没有登记/);
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: 't' });
+    await h.finish('s-a');
+    expect(h.started.map((run) => run.workspacePath)).toEqual(['/default', '/default']);
     service.dispose();
   });
 

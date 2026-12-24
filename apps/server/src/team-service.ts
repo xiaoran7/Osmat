@@ -32,7 +32,9 @@ export interface TeamHost {
   createSession(team: AgentTeam, name: string, modelId?: string): string;
   sessionExists(sessionId: string): boolean;
   sessionState(sessionId: string): 'idle' | 'running' | 'awaiting_approval';
-  run(sessionId: string, runId: string, prompt: string, workspacePath?: string): Promise<HeadlessRunResult>;
+  /** The registered directory for `path`, or the default one without a path; null when it is not registered. */
+  resolveWorkspace(path?: string): string | null;
+  run(sessionId: string, runId: string, prompt: string, workspacePath: string): Promise<HeadlessRunResult>;
   /** Stops whatever the conversation is running, including a run the user started there. */
   abort(sessionId: string): void;
 }
@@ -89,9 +91,11 @@ export class TeamService {
     if (this.teams.filter((team) => team.status !== 'ended').length >= MAX_OPEN_TEAMS) throw new TeamError(`最多同时保留 ${MAX_OPEN_TEAMS} 个团队，请先结束不用的团队。`);
     const title = input.title.trim().slice(0, 80);
     if (!title) throw new TeamError('团队需要一个目标标题。');
+    const workspacePath = this.host.resolveWorkspace(input.workspacePath);
+    if (!workspacePath) throw new TeamError('这个会话的工作区没有登记，无法建立团队。');
     const stamp = this.stamp();
     const team: AgentTeam = {
-      id: `team_${randomUUID().slice(0, 8)}`, title, workspacePath: input.workspacePath, status: 'active',
+      id: `team_${randomUUID().slice(0, 8)}`, title, workspacePath, status: 'active',
       members: [{ name: COORDINATOR, role: 'coordinator', sessionId, task: title, state: 'idle', seenSeq: 0 }],
       posts: [], runsLeft: RUN_BUDGET, createdAt: stamp, updatedAt: stamp,
     };
@@ -223,7 +227,7 @@ export class TeamService {
     const before = this.lastSeq(team);
     let result: HeadlessRunResult;
     try {
-      result = await this.host.run(member.sessionId, runId, prompt, member.role === 'worker' ? team.workspacePath : undefined);
+      result = await this.host.run(member.sessionId, runId, prompt, team.workspacePath);
     } catch (err) {
       result = { ok: false, error: err instanceof Error ? err.message : String(err) };
     }

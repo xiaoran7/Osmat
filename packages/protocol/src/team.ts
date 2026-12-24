@@ -38,7 +38,8 @@ export interface TeamPost {
 export interface AgentTeam {
   id: string;
   title: string;
-  workspacePath?: string;
+  /** Fixed when the team is formed; every automatic run uses it. */
+  workspacePath: string;
   status: TeamStatus;
   members: TeamMember[];
   posts: TeamPost[];
