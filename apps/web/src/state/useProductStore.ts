@@ -23,11 +23,11 @@ import {
   WELCOME_ATTACHMENT_SCOPE,
 } from './productSessionTree';
 import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBridge';
-import { clearBootstrapSwrSnapshot } from './productAndroidBridge';
+import { clearBootstrapSwrSnapshot, getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './productAndroidBridge';
 import {
   DEFAULT_BUILTIN_AGENTS, DEFAULT_HOST_CAPABILITIES, DEFAULT_PRODUCT_SETTINGS,
   branchProductSession, compileProductPrompt, createProductSession, deleteProductSession,
-  exportProductSessionMarkdown, fetchProductBootstrap, fetchHubSessionSummaries, fetchProductSession, getActiveConnectionInfo,
+  exportProductSessionMarkdown, fetchProductBootstrap, fetchProductSession, getActiveConnectionInfo,
   getStoredGatewayBaseUrl, readCachedProductBootstrap, resolveHubApiUrl,
   rollbackProductCheckpoint, setStoredGatewayBaseUrl, sortSessionsList,
   updateProductSession, updateProductSettings,
@@ -41,7 +41,8 @@ import {
 import { clearSessionRunUsage, lastUsageBySession, getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
   mergeBootstrapSessionsPreservingEntries, pruneCachedSessionEntries, recordHydratedSession,
-  resolveActiveQueuedPrompt, useProductLayoutState, useProductStoreAux, useProductToasts,
+  registerWakeFreshnessListeners, resolveActiveQueuedPrompt,
+  useProductLayoutState, useProductStoreAux, useProductToasts,
 } from './useProductStoreAux';
 import { useVisibleApprovals } from './useVisibleApprovals';
 
@@ -125,6 +126,7 @@ export function useProductStore(): OsmatProductStore {
   const pendingApproval = useVisibleApprovals(requestedApproval ? [requestedApproval] : [])[0] ?? null;
   const [checkpoints, setCheckpoints] = useState<FileCheckpointRecord[]>([]);
   const [compiledPrompt, setCompiledPrompt] = useState<CompiledSystemPrompt | null>(null);
+  const [bootstrapSeq, setBootstrapSeq] = useState<number>(0);
   const { toasts, pushToast, dismissToast, pauseToast, resumeToast } = useProductToasts();
 
   const activeSessionIdRef = useRef<string>('');
@@ -148,7 +150,7 @@ export function useProductStore(): OsmatProductStore {
   const sendPromptRef = useRef<
     (overrideText?: string, targetSessionId?: string, opts?: SendPromptOptions) => Promise<boolean>
   >(async () => false);
-  const reattachActiveSessionRunRef = useRef<(sessionId: string) => Promise<void>>(async () => {});
+  const reattachActiveSessionRunRef = useRef<(sessionId: string) => Promise<boolean>>(async () => false);
   const composerRef = useRef({ agentId: selectedAgentId, modelId: selectedModelId, effort: effortLevel, models });
 
   composerRef.current = { agentId: selectedAgentId, modelId: selectedModelId, effort: effortLevel, models };
@@ -198,10 +200,10 @@ export function useProductStore(): OsmatProductStore {
     refreshAgentHub, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
     memory, setMemory, mutateMemory, skills, setSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
     terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
-    commandHistoryRing, execTerminalCommand, clearTerminalHistory, sendTerminalToChat,
+    commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat,
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
   } = useProductStoreAux({
-    selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
+    connectionMode, bootstrapSeq, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
     setSessions, activeSessionIdRef, setHostCapabilities, addQuote, pushToast,
   });
   const agents = rawAgents.length > 0 ? rawAgents : DEFAULT_BUILTIN_AGENTS;
@@ -244,13 +246,20 @@ export function useProductStore(): OsmatProductStore {
 
   const refreshBootstrap = useCallback(async () => {
     const seq = ++bootstrapSeqRef.current;
-    const boot = await fetchProductBootstrap();
-    if (seq !== bootstrapSeqRef.current) return;
+    const requestScope = resolveBootstrapSwrScopeKey();
+    const requestEpoch = getBootstrapSwrScopeEpoch();
+    const isCurrentBootstrap = () =>
+      seq === bootstrapSeqRef.current
+      && resolveBootstrapSwrScopeKey() === requestScope
+      && getBootstrapSwrScopeEpoch() === requestEpoch;
+    try {
+      const boot = await fetchProductBootstrap();
+      if (!isCurrentBootstrap()) return;
     setServerVersion(boot.serverVersion);
     setConnectionMode(boot.connectionMode); setConnectionLabel(boot.connectionLabel);
     setSessionsUnavailable(Boolean(boot.sessionsUnavailable));
     if (!boot.sessionsUnavailable) setSessions((prev) => mergeBootstrapSessionsPreservingEntries(prev, boot.sessions));
-    setMemory(boot.memory); setSkills(boot.skills);
+    setMemory(boot.memory); setSkills(boot.skills); setBootstrapSeq((n) => n + 1);
     setCheckpoints(boot.checkpoints); setSettings(boot.settings); setHostCapabilities(boot.hostCapabilities);
     setOsmatHome(boot.osmatHome ?? null);
     composerRef.current.models = boot.models;
@@ -285,6 +294,7 @@ export function useProductStore(): OsmatProductStore {
         } else if (boot.connectionMode === 'android-standalone' || boot.connectionMode === 'server-hub') {
           const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
           void fetchActiveProductRuns(base).then((runs) => {
+            if (!isCurrentBootstrap()) return;
             const live = runs.find((r) => !r.finished && r.sessionId);
             if (!live || activeSessionIdRef.current || deletedSessionIdsRef.current.has(live.sessionId)) return;
             const liveSession = sessionsRef.current.find((s) => s.sessionId === live.sessionId)
@@ -330,7 +340,14 @@ export function useProductStore(): OsmatProductStore {
         setSelectedWorkspacePathState((prev) => prev || defaultWs);
       }
     }
-  }, [loadHistory, restoreComposer, setActiveSessionId]);
+    } catch (err) {
+      if (!isCurrentBootstrap()) return;
+      console.warn('[osmat] Failed to refresh bootstrap:', err);
+      setConnectionMode('browser-local');
+      setConnectionLabel('未连接本机服务');
+      pushToast('初始化连接失败，已切换到本地模式');
+    }
+  }, [loadHistory, pushToast, restoreComposer, setActiveSessionId]);
   useEffect(() => { void refreshBootstrap(); }, [refreshBootstrap]);
   useEffect(() => {
     if (!isTauriDesktopHost() || connectionMode !== 'browser-local') return;
@@ -374,6 +391,8 @@ export function useProductStore(): OsmatProductStore {
     setActiveSessionId('');
     sessionsRef.current = [];
     setSessions([]);
+    setSettings(DEFAULT_PRODUCT_SETTINGS);
+    setWorkspaces([]);
     setHistory(null);
     hydratedSessionLruRef.current = [];
     deletedSessionIdsRef.current.clear();
@@ -548,38 +567,17 @@ export function useProductStore(): OsmatProductStore {
     void reattachActiveSessionRun(activeSessionId);
   }, [connectionMode, activeSessionId, reattachActiveSessionRun]);
 
-  useEffect(() => {
-    if (typeof window === 'undefined' || (connectionMode !== 'server-hub' && connectionMode !== 'android-standalone')) return;
-    let refreshing = false;
-    let disposed = false;
-    let lastWakeAt = 0;
-    const onWake = (ev?: Event) => {
-      if (document.visibilityState === 'hidden') return;
-      const now = Date.now();
-      if (ev?.type !== 'online' && now - lastWakeAt < 1_000) return;
-      lastWakeAt = now;
-      if (connectionMode === 'server-hub' && !refreshing) {
-        refreshing = true;
-        const before = sessionsRef.current;
-        void fetchHubSessionSummaries().then(rows => {
-          if (!rows || disposed) return;
-          setSessions(prev => prev === before && !streamingRunRef.current
-            ? mergeBootstrapSessionsPreservingEntries(prev, rows) : prev);
-        }).finally(() => { refreshing = false; });
-      }
-      const sid = activeSessionIdRef.current;
-      if (sid && !streamingRunRef.current) void reattachActiveSessionRunRef.current(sid);
-    };
-    window.addEventListener('focus', onWake);
-    window.addEventListener('online', onWake);
-    document.addEventListener('visibilitychange', onWake);
-    return () => {
-      disposed = true;
-      window.removeEventListener('focus', onWake);
-      window.removeEventListener('online', onWake);
-      document.removeEventListener('visibilitychange', onWake);
-    };
-  }, [connectionMode]);
+  useEffect(() => registerWakeFreshnessListeners({
+    connectionMode,
+    sessionsRef,
+    activeSessionIdRef,
+    streamingRunRef,
+    startingRunRef,
+    deletedSessionIdsRef,
+    setSessions,
+    reattachActiveSessionRun: (sid) => reattachActiveSessionRunRef.current(sid),
+    loadHistory,
+  }), [connectionMode, loadHistory]);
 
   const createNewSession = useCallback(async (opts?: {
     title?: string; workspacePath?: string; agentId?: string; strengthProfile?: ModelStrengthProfile;
@@ -745,7 +743,7 @@ export function useProductStore(): OsmatProductStore {
     resolvePendingApproval, retryLastTurn, regenerateFromEntry, editUserEntryAndRerun, checkpoints, rollbackCheckpoint, settings, updateSettings, compiledPrompt,
     refreshCompiledPrompt, memory, mutateMemory, skills, toggleSkill, createSkill, patchSkill, deleteSkill,
     terminalEngine, setTerminalEngine, terminalCwd, terminalBusy, terminalHistory, commandHistoryRing,
-    execTerminalCommand, clearTerminalHistory, sendTerminalToChat, androidStatus, refreshAndroidStatus,
+    execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat, androidStatus, refreshAndroidStatus,
     invokeShizukuAction, invokeTermuxAction, invokeMediaAction, toasts, pushToast, dismissToast, pauseToast, resumeToast,
   }), [
     activePageState, setActivePage, sidebarCollapsed, toggleSidebarCollapsed, sidebarWidth, setSidebarWidth,
@@ -765,7 +763,7 @@ export function useProductStore(): OsmatProductStore {
     retryLastTurn, regenerateFromEntry, editUserEntryAndRerun, checkpoints,
     rollbackCheckpoint, settings, updateSettings, compiledPrompt, refreshCompiledPrompt, memory, mutateMemory, skills,
     toggleSkill, createSkill, patchSkill, deleteSkill, terminalEngine, terminalCwd, terminalBusy, terminalHistory,
-    commandHistoryRing, execTerminalCommand, clearTerminalHistory, sendTerminalToChat, androidStatus,
+    commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat, androidStatus,
     refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction, toasts, pushToast, dismissToast, pauseToast, resumeToast,
   ]);
 }

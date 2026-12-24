@@ -15,9 +15,11 @@ import {
 import {
   GATEWAY_BASE_STORAGE_KEY,
   fetchProductBootstrap,
+  getActiveConnectionInfo,
   readCachedProductBootstrap,
   setStoredGatewayBaseUrl,
 } from '../src/state/productApiClient';
+import { performPlatformSignOut } from '../src/components/PlatformGatewayShell';
 import { clearPlatformTenantCaches } from '../src/lib/platformCacheReset';
 import { mergeBootstrapSessionsPreservingEntries } from '../src/state/useProductStoreAux';
 import type { OsmatProductStore } from '../src/types/product';
@@ -217,12 +219,68 @@ describe('Bootstrap SWR scoping and cross-gateway rejection', () => {
     expect(bootB.sessions.map((s) => s.sessionId)).toEqual(['sess_b']);
     expect(seenUrls.some((u) => u.startsWith('https://gateway-b.example.com/v1/product/bootstrap'))).toBe(true);
 
-    // Late resolution of Gateway A must not overwrite Gateway B's SWR snapshot
+    // Late resolution of Gateway A must not overwrite Gateway B's activeConn, settings cache, or SWR snapshot
     deferredA.resolve(makeBootstrapJson('A', [makeSession('sess_a', 'Gateway A')], '/repo-a', 'Mem A'));
     await pendingA;
+    expect(getActiveConnectionInfo()).toMatchObject({ mode: 'server-hub', hubOrigin: 'https://gateway-b.example.com' });
+    expect(localStorage.getItem(LS_PRODUCT_KEYS.settings)).toContain('prompt-B');
+    expect(localStorage.getItem(LS_PRODUCT_KEYS.settings)).not.toContain('prompt-A');
     expect(readCachedProductBootstrap()?.sessions.map((s) => s.sessionId)).toEqual(['sess_b']);
     expect(localStorage.getItem(BOOTSTRAP_SWR_KEY)).toContain('sess_b');
     expect(localStorage.getItem(BOOTSTRAP_SWR_KEY)).not.toContain('sess_a');
+  });
+
+  it('isolates A logout -> B login -> A late bootstrap with colliding sessionId without polluting memory or caches', async () => {
+    const { localStorage } = stubBrowserWindow('https://app.example.com');
+    setStoredGatewayBaseUrl('https://gateway-shared.example.com');
+    setBootstrapSwrTenantScope('user-a:ws-a');
+
+    const deferredA = Promise.withResolvers<Response>();
+    let bootstrapCallCount = 0;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://gateway-shared.example.com/v1/product/bootstrap')) {
+        bootstrapCallCount += 1;
+        if (bootstrapCallCount === 1) return deferredA.promise;
+        return Promise.resolve(
+          makeBootstrapJson('B', [makeSession('sess_shared', 'Tenant B Session')], '/repo-b', 'Tenant B Memory'),
+        );
+      }
+      if (url.endsWith('/v1/auth/logout')) {
+        return Promise.resolve(Response.json({ ok: true }));
+      }
+      return Promise.resolve(Response.json({ ok: true, runs: [] }));
+    });
+
+    // User A starts bootstrap (remains in flight)
+    const pendingA = fetchProductBootstrap();
+
+    // User A signs out and clears tenant scope + caches
+    await performPlatformSignOut();
+
+    // User B signs in and completes bootstrap with the SAME sessionId
+    setBootstrapSwrTenantScope('user-b:ws-b');
+    const bootB = await fetchProductBootstrap();
+    expect(bootstrapCallCount).toBe(2);
+    expect(bootB.sessions[0]?.sessionId).toBe('sess_shared');
+    expect(bootB.sessions[0]?.title).toBe('Tenant B Session');
+
+    // User A's stale bootstrap finally resolves LAST with the same sessionId
+    deferredA.resolve(
+      makeBootstrapJson('A', [makeSession('sess_shared', 'Tenant A Secret Session')], '/repo-a', 'Tenant A Secret'),
+    );
+    await pendingA;
+
+    // Memory (activeConn) and caches (LS_PRODUCT_KEYS.settings + BOOTSTRAP_SWR_KEY) must remain exclusively B's
+    expect(getActiveConnectionInfo()).toMatchObject({ mode: 'server-hub', hubOrigin: 'https://gateway-shared.example.com' });
+    expect(localStorage.getItem(LS_PRODUCT_KEYS.settings)).toContain('prompt-B');
+    expect(localStorage.getItem(LS_PRODUCT_KEYS.settings)).not.toContain('prompt-A');
+    const cachedB = readCachedProductBootstrap();
+    expect(cachedB?.sessions[0]?.sessionId).toBe('sess_shared');
+    expect(cachedB?.sessions[0]?.title).toBe('Tenant B Session');
+    expect(cachedB?.settings.startInstruction).toBe('prompt-B');
+    expect(cachedB?.memory.memoryEntries).toEqual(['Tenant B Memory']);
+    expect(localStorage.getItem(BOOTSTRAP_SWR_KEY)).not.toContain('Tenant A Secret');
   });
 });
 
@@ -349,6 +407,118 @@ describe('saveGatewayBaseUrl state reset and colliding sessionId isolation', () 
       await Promise.resolve();
       store = renderStore();
       expect(store.sessions[0]?.entries).toEqual([]);
+    } finally {
+      vi.doUnmock('react');
+      vi.resetModules();
+    }
+  });
+
+  it('guards useProductStore against late A bootstrap resolution and stale bootstrap failure after switch', async () => {
+    stubBrowserWindow('http://127.0.0.1:4390');
+    setStoredGatewayBaseUrl('https://gateway-shared.example.com');
+    setBootstrapSwrTenantScope('user-a:ws-a');
+
+    const deferredA = Promise.withResolvers<Response>();
+    const deferredFail = Promise.withResolvers<never>();
+    let callNum = 0;
+
+    vi.stubGlobal('fetch', (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://gateway-shared.example.com/v1/product/bootstrap')) {
+        callNum += 1;
+        if (callNum === 1) return deferredA.promise;
+        return Promise.resolve(
+          makeBootstrapJson('B', [makeSession('sess_shared', 'Tenant B Store Session')], '/repo-b', 'Tenant B Memory'),
+        );
+      }
+      if (url.startsWith('https://gateway-fail.example.com/v1/product/bootstrap')) {
+        return deferredFail.promise;
+      }
+      if (url.startsWith('https://gateway-ok.example.com/v1/product/bootstrap')) {
+        return Promise.resolve(
+          makeBootstrapJson('OK', [makeSession('sess_ok', 'Gateway OK')], '/repo-ok', 'Mem OK'),
+        );
+      }
+      if (url.endsWith('/v1/auth/logout')) {
+        return Promise.resolve(Response.json({ ok: true }));
+      }
+      return Promise.resolve(Response.json({ ok: true, runs: [] }));
+    });
+
+    vi.resetModules();
+    const stateSlots: unknown[] = [];
+    const refSlots: Array<{ current: unknown }> = [];
+    let stateIdx = 0;
+    let refIdx = 0;
+
+    vi.doMock('react', async () => {
+      const actual = await vi.importActual<typeof import('react')>('react');
+      return {
+        ...actual,
+        useState: <T,>(initial: T | (() => T)) => {
+          const i = stateIdx++;
+          if (!(i in stateSlots)) {
+            stateSlots[i] = typeof initial === 'function' ? (initial as () => T)() : initial;
+          }
+          const setter = (next: T | ((prev: T) => T)) => {
+            stateSlots[i] = typeof next === 'function' ? (next as (prev: T) => T)(stateSlots[i] as T) : next;
+          };
+          return [stateSlots[i] as T, setter] as const;
+        },
+        useRef: <T,>(initial: T) => {
+          const i = refIdx++;
+          if (!(i in refSlots)) refSlots[i] = { current: initial };
+          return refSlots[i] as { current: T };
+        },
+        useCallback: <T extends (...args: never[]) => unknown>(fn: T) => fn,
+        useMemo: <T,>(fn: () => T) => fn(),
+        useEffect: () => {},
+        useLayoutEffect: () => {},
+      };
+    });
+
+    try {
+      const { useProductStore } = await import('../src/state/useProductStore');
+      const { performPlatformSignOut: signOutMod } = await import('../src/components/PlatformGatewayShell');
+      const { setBootstrapSwrTenantScope: setScopeMod } = await import('../src/state/productAndroidBridge');
+      const renderStore = (): OsmatProductStore => {
+        stateIdx = 0;
+        refIdx = 0;
+        return useProductStore();
+      };
+
+      // 1) A starts bootstrap, A signs out, B signs in with colliding sessionId, A resolves LAST
+      let store = renderStore();
+      const pendingA = store.refreshBootstrap();
+      await signOutMod();
+      setScopeMod('user-b:ws-b');
+      await store.refreshBootstrap();
+      store = renderStore();
+      expect(store.sessions[0]?.sessionId).toBe('sess_shared');
+      expect(store.sessions[0]?.title).toBe('Tenant B Store Session');
+
+      deferredA.resolve(
+        makeBootstrapJson('A', [makeSession('sess_shared', 'Tenant A Leaked Title')], '/repo-a', 'Tenant A Memory'),
+      );
+      await pendingA;
+      store = renderStore();
+      expect(store.sessions[0]?.sessionId).toBe('sess_shared');
+      expect(store.sessions[0]?.title).toBe('Tenant B Store Session');
+      expect(store.settings.startInstruction).toBe('prompt-B');
+
+      // 2) Stale bootstrap throws AFTER newer gateway switch succeeds -> must NOT fall back to browser-local
+      const failingSwitch = store.saveGatewayBaseUrl('https://gateway-fail.example.com');
+      await store.saveGatewayBaseUrl('https://gateway-ok.example.com');
+      store = renderStore();
+      expect(store.connectionMode).toBe('server-hub');
+      expect(store.sessions[0]?.sessionId).toBe('sess_ok');
+
+      deferredFail.reject(new Error('stale network failure'));
+      await failingSwitch;
+      store = renderStore();
+      expect(store.connectionMode).toBe('server-hub');
+      expect(store.sessions[0]?.sessionId).toBe('sess_ok');
+      expect(store.toasts.some((t) => t.message.includes('初始化连接失败'))).toBe(false);
     } finally {
       vi.doUnmock('react');
       vi.resetModules();
