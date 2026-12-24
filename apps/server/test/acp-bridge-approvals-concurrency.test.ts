@@ -75,13 +75,20 @@ function spawnBridgeClient(scriptPath: string, hubUrl: string, dataDir: string):
     child.stdin.write(`${JSON.stringify(obj)}\n`);
   };
   const waitForExit = async (timeoutMs = 3000): Promise<number | null> => {
-    if (child.exitCode !== null) return child.exitCode;
+    if (child.exitCode !== null || child.signalCode !== null) return child.exitCode;
     return await new Promise<number | null>((resolveExit, rejectExit) => {
       const t = setTimeout(() => rejectExit(new Error('Timed out waiting for bridge exit')), timeoutMs);
       child.once('exit', (code) => { clearTimeout(t); resolveExit(code); });
     });
   };
   return { child, received, send, waitFor, waitForExit };
+}
+
+async function stopBridgeClient(br: BridgeClient): Promise<void> {
+  if (br.child.exitCode !== null || br.child.signalCode !== null) return;
+  if (!br.child.stdin.destroyed && !br.child.stdin.writableEnded) br.child.stdin.end();
+  if (!br.child.killed) br.child.kill();
+  await br.waitForExit(3000).catch(() => {});
 }
 
 describe('ACP bridge approval auto-denial, per-session concurrency & stdin EOF cleanup', () => {
@@ -124,8 +131,8 @@ describe('ACP bridge approval auto-denial, per-session concurrency & stdin EOF c
     };
 
     const hub = createOsmatServer({ port: 0, dataDir, workspaceDir: wsDir, skipAdbProbe: true, streamTurnOverride });
+    cleanups.push(() => hub.shutdown());
     const started = await hub.start(0, '127.0.0.1');
-    cleanups.push(() => hub.close());
     hub.productStore.updateSettings({ defaultHarnessMode: 'auto' });
 
     const scriptPath = join(dataDir, 'bridge.mjs');
@@ -134,7 +141,7 @@ describe('ACP bridge approval auto-denial, per-session concurrency & stdin EOF c
     await writeFile(scriptPath, scriptText, 'utf8');
 
     const br = spawnBridgeClient(scriptPath, started.url, dataDir);
-    cleanups.push(async () => { if (!br.child.killed) br.child.kill(); });
+    cleanups.push(() => stopBridgeClient(br));
 
     // 1) auto policy: delete_file triggers DELETE_FILE_APPROVAL -> auto-denied -> end_turn
     br.send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: wsDir, _meta: { model: 'anthropic/claude-opus-4-6' } } });
@@ -249,13 +256,16 @@ describe('ACP bridge approval auto-denial, per-session concurrency & stdin EOF c
       });
     });
     await new Promise<void>((r) => mockHub.listen(0, '127.0.0.1', r));
-    cleanups.push(() => new Promise<void>((r) => mockHub.close(() => r())));
+    cleanups.push(() => new Promise<void>((r) => {
+      mockHub.closeAllConnections?.();
+      mockHub.close(() => r());
+    }));
     const port = (mockHub.address() as AddressInfo).port;
 
     const scriptPath = join(tmpDir, 'bridge.mjs');
     await writeFile(scriptPath, buildOsmatAcpBridgeScript(SERVER_VERSION, tmpDir), 'utf8');
     const br = spawnBridgeClient(scriptPath, `http://127.0.0.1:${port}`, tmpDir);
-    cleanups.push(async () => { if (!br.child.killed) br.child.kill(); });
+    cleanups.push(() => stopBridgeClient(br));
 
     br.send({ jsonrpc: '2.0', id: 1, method: 'session/prompt', params: { sessionId: 'sess_b1', prompt: 'BENIGN_404_409' } });
     await br.waitFor(() => br.received.some((m) => m.id === 1));
@@ -307,13 +317,14 @@ describe('ACP bridge approval auto-denial, per-session concurrency & stdin EOF c
     };
 
     const hub = createOsmatServer({ port: 0, dataDir, workspaceDir: wsDir, skipAdbProbe: true, streamTurnOverride });
+    cleanups.push(() => hub.shutdown());
     const started = await hub.start(0, '127.0.0.1');
-    cleanups.push(() => hub.close());
 
     const scriptPath = join(dataDir, 'bridge.mjs');
     await writeFile(scriptPath, buildOsmatAcpBridgeScript(SERVER_VERSION, dataDir), 'utf8');
     const br = spawnBridgeClient(scriptPath, started.url, dataDir);
-    cleanups.push(async () => { if (!br.child.killed) br.child.kill(); });
+    cleanups.push(() => stopBridgeClient(br));
+    cleanups.push(async () => { releaseA1(); });
 
     br.send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: wsDir, _meta: { model: 'anthropic/claude-opus-4-6' } } });
     br.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: wsDir, _meta: { model: 'anthropic/claude-opus-4-6' } } });
@@ -397,7 +408,10 @@ describe('ACP bridge approval auto-denial, per-session concurrency & stdin EOF c
     };
 
     const rl = attachAcpStdioServer(acp, input, output);
-    cleanups.push(async () => { rl.close(); });
+    cleanups.push(async () => {
+      rl.close();
+      await new Promise<void>((r) => setImmediate(r));
+    });
 
     input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: {} })}\n`);
     input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: {} })}\n`);
