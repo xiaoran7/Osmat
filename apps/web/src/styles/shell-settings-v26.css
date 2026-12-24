@@ -221,9 +221,17 @@
   font-weight: 500;
   white-space: nowrap;
   box-shadow: var(--cds-shadow-popover);
-  pointer-events: none;
+  pointer-events: auto;
   z-index: 70;
   animation: osmat-fade-in 0.1s ease-out both;
+}
+.ctx-ring-hover-tip::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 12px;
 }
 @media (prefers-reduced-motion: no-preference) {
   .ctx-ring-hover-tip { animation: osmat-popover-pop 0.14s var(--ease-out) both; }
