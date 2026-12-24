@@ -129,12 +129,12 @@ describe('desktop stream control path', () => {
     const posts: Array<{ inputs?: RunnerDesktopInputPayload[] }> = [];
     const connections: ReadableStreamDefaultController<Uint8Array>[] = [];
     const held: Array<() => void> = [];
-    const state = { holdPosts: false };
+    const state = { holdPosts: false, status: 200 };
     stubBrowser((method, init) => {
       if (method === 'POST') {
         const body = JSON.parse(String(init.body)) as (typeof posts)[number];
         if (body.inputs) posts.push(body);
-        const reply = new Response('{}');
+        const reply = new Response('{}', { status: body.inputs ? state.status : 200 });
         return body.inputs && state.holdPosts ? new Promise((resolve) => held.push(() => resolve(reply))) : reply;
       }
       const body = new ReadableStream<Uint8Array>({
@@ -229,6 +229,37 @@ describe('desktop stream control path', () => {
     expect(await first).toBe(true);
     await live.settle();
     expect(live.posts.map((post) => post.inputs)).toEqual([[{ ...click, kind: 'mousedown' }], [release]]);
+    await live.stop();
+  });
+
+  it('answers each queued input with the result of the batch that carried it', async () => {
+    const live = liveStream();
+    await live.open(0);
+    await live.picture(0, 7);
+    live.state.holdPosts = true;
+    void live.stream.sendInput(click);
+    const batch = Array.from({ length: 65 }, () => live.stream.sendInput(click));
+    live.held[0]!();
+    await live.settle();
+    live.state.status = 400;
+    live.held[1]!();
+    await live.settle();
+    live.held[2]!();
+    expect(live.posts.map((post) => post.inputs?.length)).toEqual([1, 64, 1]);
+    expect(await batch[0]).toBe(true);
+    expect(await batch[64]).toBe(false);
+    await live.stop();
+  });
+
+  it('answers merged moves together', async () => {
+    const live = liveStream();
+    await live.open(0);
+    await live.picture(0, 7);
+    live.state.holdPosts = true;
+    void live.stream.sendInput(click);
+    const moves = [0.1, 0.2].map((x) => live.stream.sendInput({ kind: 'move', x, y: 0.5 }));
+    live.stream.cancelInputs();
+    expect(await Promise.all(moves)).toEqual([false, false]);
     await live.stop();
   });
 });

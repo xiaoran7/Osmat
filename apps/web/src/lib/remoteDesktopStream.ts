@@ -140,8 +140,8 @@ export class DesktopStream {
   /** What the current connection asked for when it opened. */
   private openedConfig: DesktopStreamConfig;
   private inputs: RunnerDesktopInputPayload[] = [];
-  /** Settled together with the queued inputs: true once the gateway took them. */
-  private inputWaiters: Array<(delivered: boolean) => void> = [];
+  /** Callers waiting on each queued input; a merged input answers all of its sources. */
+  private inputWaiters = new Map<RunnerDesktopInputPayload, Array<(delivered: boolean) => void>>();
   private inputInFlight = false;
   private ackInFlight = false;
   private ackTimer: number | undefined;
@@ -212,20 +212,31 @@ export class DesktopStream {
     // The runner releases held buttons when a connection ends, so only a live one needs `mouseup`.
     const current = input.kind === 'mouseup' ? this.shownHwnd !== null : this.shownHwnd === this.config.hwnd;
     if (!current) return Promise.resolve(false);
-    enqueueDesktopInput(this.inputs, input);
-    const delivered = new Promise<boolean>((resolve) => this.inputWaiters.push(resolve));
+    const previous = this.inputs.at(-1);
+    const queued = this.inputs.length;
+    enqueueDesktopInput(this.inputs, { ...input });
+    let waiters: Array<(delivered: boolean) => void> = [];
+    if (previous && this.inputs.length === queued) {
+      waiters = this.inputWaiters.get(previous) ?? waiters;
+      this.inputWaiters.delete(previous);
+    }
+    this.inputWaiters.set(this.inputs.at(-1)!, waiters);
+    const delivered = new Promise<boolean>((resolve) => waiters.push(resolve));
     this.flushInputs();
     return delivered;
   }
 
   /** Drops input that has not been sent yet, except button releases. */
   cancelInputs(): void {
+    this.settleInputs(this.inputs.filter((input) => input.kind !== 'mouseup'), false);
     this.inputs = this.inputs.filter((input) => input.kind === 'mouseup');
-    this.settleInputs(false);
   }
 
-  private settleInputs(delivered: boolean): void {
-    for (const settle of this.inputWaiters.splice(0)) settle(delivered);
+  private settleInputs(inputs: RunnerDesktopInputPayload[], delivered: boolean): void {
+    for (const input of inputs) {
+      for (const settle of this.inputWaiters.get(input) ?? []) settle(delivered);
+      this.inputWaiters.delete(input);
+    }
   }
 
   updateConfig(patch: Partial<DesktopStreamConfig>): void {
@@ -280,8 +291,8 @@ export class DesktopStream {
       document.removeEventListener('visibilitychange', onVisibility);
       this.connection = null;
       this.streamId = '';
+      this.settleInputs(this.inputs, false);
       this.inputs = [];
-      this.settleInputs(false);
       this.incomingHwnd = this.shownHwnd = null;
       this.lastSeq = 0;
       this.clockOffsetMs = null;
@@ -439,9 +450,8 @@ export class DesktopStream {
     if (this.inputInFlight || this.inputs.length === 0) return;
     this.inputInFlight = true;
     const batch = this.inputs.splice(0, 64);
-    const waiters = this.inputs.length === 0 ? this.inputWaiters.splice(0) : [];
     void this.post({ inputs: batch }).then((delivered) => {
-      for (const settle of waiters) settle(delivered);
+      this.settleInputs(batch, delivered);
       this.inputInFlight = false;
       this.flushInputs();
     });
