@@ -717,6 +717,9 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
 
   useEffect(() => {
     applyOsmatTheme(themeMode);
+  }, [themeMode]);
+
+  useEffect(() => {
     applyUiPrefsToDom(prefs);
   }, [prefs, themeMode]);
 

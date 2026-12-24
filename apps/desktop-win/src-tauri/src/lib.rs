@@ -13,6 +13,7 @@ pub mod win32_shell;
 mod window_events;
 pub mod window_lifecycle;
 pub mod window_state;
+pub mod window_theme;
 
 pub use tray_and_selftest::SelfTestBenchmarkReport;
 
@@ -46,9 +47,12 @@ use tauri::webview::Color;
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use win32_shell::{
     allow_host_set_foreground, clear_caption_hit_rects, force_reveal_and_focus_hwnd_raw,
-    get_zoom_factor, init_theme_preference, initial_window_bg_rgba,
-    install_window_shell_hooks_raw, is_dark_theme_enabled, set_and_persist_theme_preference,
-    set_caption_hit_rects, set_window_dark_theme_raw, set_zoom_factor, CssRect,
+    get_zoom_factor, install_window_shell_hooks_raw, set_caption_hit_rects,
+    set_window_dark_theme_raw, set_zoom_factor, CssRect,
+};
+use window_theme::{
+    init_theme_preference, initial_window_bg_rgba, is_dark_theme_enabled,
+    persist_window_theme_if_latest, record_theme_preference,
 };
 use window_events::{
     emit_window_zoom_event, handle_main_window_metric_event, notify_maximized_state_if_changed,
@@ -346,15 +350,22 @@ fn osmat_update_caption_rects(bar_height: f64, interactive_rects: Vec<CssRect>) 
 }
 
 #[tauri::command]
-fn osmat_set_window_theme(app: AppHandle, dark: bool) -> bool {
-    let _ = set_and_persist_theme_preference(dark);
+fn osmat_set_window_theme(app: AppHandle, dark: bool, mode: Option<String>) -> bool {
+    let (resolved_dark, pending_persist) = record_theme_preference(dark, mode.as_deref());
+    if let Some((gen, persisted)) = pending_persist {
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = persist_window_theme_if_latest(gen, persisted);
+        });
+    }
     if app.get_webview_window("main").is_some() {
+        let (r, g, b, a) = initial_window_bg_rgba(resolved_dark);
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
             if let Some(live_win) = handle.get_webview_window("main") {
                 if let Ok(hwnd) = live_win.hwnd() {
-                    let _ = set_window_dark_theme_raw(hwnd.0 as usize, dark);
+                    let _ = set_window_dark_theme_raw(hwnd.0 as usize, resolved_dark);
                 }
+                let _ = live_win.set_background_color(Some(Color(r, g, b, a)));
             }
         });
         return true;

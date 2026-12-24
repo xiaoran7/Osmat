@@ -23,7 +23,34 @@ declare global {
 const INTERACTIVE_TOPBAR_SELECTOR =
   'button, select, input, textarea, a, summary, [role="button"], [role="tab"], [data-no-drag="true"]';
 
+export type DesktopWindowThemeMode = 'light' | 'dark' | 'system';
+
 let readySeq = 0;
+let lastSyncedWindowThemeKey: string | null = null;
+
+export function resetDesktopWindowThemeSyncCache(): void {
+  lastSyncedWindowThemeKey = null;
+}
+
+function readDesktopThemeMode(isDark: boolean): DesktopWindowThemeMode {
+  if (typeof document !== 'undefined') {
+    const attrMode = document.documentElement.dataset?.themeMode;
+    if (attrMode === 'light' || attrMode === 'dark' || attrMode === 'system') {
+      return attrMode;
+    }
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const stored = window.localStorage?.getItem('osmat-theme');
+      if (stored === 'light' || stored === 'dark' || stored === 'system') {
+        return stored;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+  return isDark ? 'dark' : 'light';
+}
 
 export function isTauriDesktopHost(): boolean {
   return (
@@ -151,11 +178,21 @@ export async function releaseDesktopWebViewToTray(): Promise<boolean> {
   }
 }
 
-export async function syncDesktopWindowTheme(dark: boolean): Promise<void> {
+export async function syncDesktopWindowTheme(
+  dark: boolean,
+  mode?: DesktopWindowThemeMode,
+): Promise<void> {
   if (!isTauriDesktopHost()) return;
+  const effectiveMode: DesktopWindowThemeMode = mode ?? (dark ? 'dark' : 'light');
+  const cacheKey = `${effectiveMode}:${dark ? '1' : '0'}`;
+  if (lastSyncedWindowThemeKey === cacheKey) return;
+  lastSyncedWindowThemeKey = cacheKey;
   try {
-    await invokeTauriCommand('osmat_set_window_theme', { dark });
+    await invokeTauriCommand('osmat_set_window_theme', { dark, mode: effectiveMode });
   } catch {
+    if (lastSyncedWindowThemeKey === cacheKey) {
+      lastSyncedWindowThemeKey = null;
+    }
     // Non-fatal outside desktop host
   }
 }
@@ -564,7 +601,7 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
     }
     const isDark =
       typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark';
-    void syncDesktopWindowTheme(isDark);
+    void syncDesktopWindowTheme(isDark, readDesktopThemeMode(isDark));
 
     rafOuter = window.requestAnimationFrame(() => {
       rafInner = window.requestAnimationFrame(() => {

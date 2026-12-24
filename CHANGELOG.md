@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Windows 桌面端外观偏好高频触发主题写盘、切色闪烁与跟随系统模式失效问题：拆分 `useUiPreferences` 副作用使滑块调节不再触发 `osmat_set_window_theme`，在 `applyOsmatTheme`、`useTauriDesktopLifecycle` 与 `syncDesktopWindowTheme` 中透传并按 `(mode, dark)` 去重（IPC 失败自动清缓存）；将 Rust 主题解析与持久化抽离至 `apps/desktop-win/src-tauri/src/window_theme.rs`，`PersistedWindowTheme` 新增 `mode` 字段（向后兼容旧 `{ "dark": bool }` 文件），`osmat_set_window_theme` 改为后台 `spawn_blocking` 异步落盘并同步刷新活窗 `set_background_color`，同时移除 `init_theme_preference` 的 `Once::call_once` 限制使 `"system"` 模式在冷启动与托盘重开时重新探测 Windows 注册表主题。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。

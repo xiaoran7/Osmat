@@ -62,13 +62,14 @@ export function applyOsmatTheme(mode: OsmatThemeMode): 'light' | 'dark' {
   const resolved = resolveOsmatTheme(mode);
   if (typeof document !== 'undefined') {
     document.documentElement.dataset.theme = resolved;
+    document.documentElement.dataset.themeMode = mode;
     const meta = document.querySelector('meta[name="color-scheme"]') as HTMLMetaElement | null;
     if (meta) meta.content = mode === 'system' ? 'light dark' : resolved;
   }
   if (typeof window !== 'undefined') {
     try { localStorage.setItem('osmat-theme', mode); } catch { /* ignore */ }
     try { (window as AndroidBridgeWindow).OsmatAndroidBridge?.setSystemBarTheme?.(resolved === 'dark'); } catch { /* ignore */ }
-    void syncDesktopWindowTheme(resolved === 'dark');
+    void syncDesktopWindowTheme(resolved === 'dark', mode);
   }
   return resolved;
 }
