@@ -142,6 +142,19 @@ export class MagpiePluginStore {
     };
   }
 
+  public modelHeaders(endpointBase: string): Record<string, string> | undefined {
+    if (!this.config.enabled) return;
+    const connection = this.resolveEffectiveConnection();
+    if (!connection.baseUrl || !hasSameUrlOrigin(endpointBase, connection.baseUrl)) return;
+    const headers: Record<string, string> = {};
+    if (connection.pinnedAccount) headers['X-Magpie-Account'] = connection.pinnedAccount;
+    if (endpointBase.toLowerCase().startsWith('https://') && connection.cfClientId && connection.cfClientSecret) {
+      headers['CF-Access-Client-Id'] = connection.cfClientId;
+      headers['CF-Access-Client-Secret'] = connection.cfClientSecret;
+    }
+    return Object.keys(headers).length ? headers : undefined;
+  }
+
   public resolveEffectiveConnection(override?: { reusePrimaryEndpoint?: boolean }): {
     baseUrl: string;
     apiKey: string;

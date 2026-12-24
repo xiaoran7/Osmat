@@ -1,0 +1,118 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import type { WireTurnRequest } from '@osmat/protocol';
+import { createOsmatServer } from '../src/index.js';
+import { ProductStore } from '../src/product-store.js';
+
+const modelId = 'anthropic/claude-opus-4-6';
+const first = 'Use short headings';
+const endpoint = 'http://127.0.0.1:1';
+const headers = { 'Content-Type': 'application/json' };
+
+describe('Workspace memory', () => {
+  it('consolidates local messages, recalls in another stream and respects edits and clearing', async () => {
+    const calls: WireTurnRequest[] = [];
+    const srv = createOsmatServer({
+      port: 0, skipAdbProbe: true, magpieUrl: endpoint, workspaceDir: tmpdir(),
+      fetchImpl: async () => new Response('{"data":[]}', { status: 200 }),
+      streamTurnOverride: async req => {
+        calls.push(req);
+        return {
+          ok: true, protocolUsed: 'anthropic-messages', stopReason: 'end_turn',
+          text: req.sessionId.startsWith('dream-') ? JSON.stringify({ summary: first }) : 'Reply only',
+          thinking: 'hidden', toolCalls: [], resolvedModel: modelId, resolvedProvider: 'anthropic', ttftMs: 1,
+          usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+    const { url } = await srv.start(0, '127.0.0.1');
+    const api = url + '/v1/memory/dream';
+    const post = (body: object) => fetch(api, { method: 'POST', headers, body: JSON.stringify(body) });
+    const turn = async (sessionId: string, prompt: string) => {
+      const res = await fetch(url + '/v1/runs/stream', {
+        method: 'POST', headers, body: JSON.stringify({ sessionId, prompt, modelId, upstreamBaseUrl: endpoint }),
+      });
+      expect(await res.text()).not.toContain('run_error');
+    };
+    try {
+      expect((await fetch(api + '?workspacePath=unregistered')).status).toBe(403);
+      await turn('one', 'I prefer short headings in my documents');
+      await turn('two', 'sk-' + 'SensitiveExample'.repeat(2));
+      const data = await (await post({ action: 'run', modelId })).json();
+      expect(data.memory.text).toBe(first);
+      expect(data.memory.sources.map((s: { sessionId: string }) => s.sessionId)).toEqual(['one']);
+      const dream = calls.at(-1)!;
+      expect(dream.tools).toEqual([]);
+      expect(dream.messages[0]!.content).toContain('short headings');
+      expect(dream.messages[0]!.content).not.toMatch(/SensitiveExample|Reply only|hidden/);
+      expect((await (await post({ action: 'run', modelId })).json()).error).toBe('no_new_turns');
+      await turn('three', 'Review this');
+      expect(calls.at(-1)!.messages.at(-1)!.content).toContain(first);
+      expect(JSON.stringify(srv.productStore.getSession('three'))).not.toContain(first);
+      const edited = await (await post({ action: 'edit', revision: data.memory.revision, text: 'Long headings' })).json();
+      expect((await post({ action: 'edit', revision: data.memory.revision, text: 'Stale' })).status).toBe(409);
+      await turn('four', 'Review more');
+      expect(calls.at(-1)!.messages.at(-1)!.content).toContain('Long headings');
+      await post({ action: 'edit', revision: edited.memory.revision, text: '' });
+      expect((await (await post({ action: 'run', modelId })).json()).error).toBe('no_new_turns');
+      await turn('five', 'Next');
+      expect(calls.at(-1)!.messages.at(-1)!.content).not.toContain('headings');
+    } finally {
+      await srv.shutdown();
+    }
+  });
+
+  it('debounces idle runs, filters other scopes, survives restart, and fences failed or stale writes', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'osmat-dream-'));
+    const root = join(dataDir, 'work');
+    let store = new ProductStore({ dataDir, workspaceRoot: root });
+    try {
+      const dreams = store.dreams;
+      const add = (sessionId: string, workspacePath: string, agentId: string, content: string) => {
+        store.createSession({ sessionId, workspacePath, agentId });
+        store.appendSessionEntries(sessionId, [{
+          id: sessionId + '-user', parentId: null, timestamp: new Date().toISOString(),
+          kind: 'user', harnessMode: 'pi-sovereign', content, memoryWorkspace: workspacePath,
+        }]);
+      };
+      add('a', root, 'osmat', 'blue');
+      add('b', dataDir, 'osmat', 'other project');
+      add('c', root, 'remote', 'private');
+      add('d', dataDir, 'osmat', 'moved');
+      store.updateSession('d', { workspacePath: root });
+      const summarize = vi.fn(async (_input: string) => '{"summary":"Blue"}');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      dreams.schedule(root, summarize);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(summarize).not.toHaveBeenCalled();
+      dreams.change(root, 0, { automatic: true });
+      dreams.schedule(root, summarize);
+      await vi.advanceTimersByTimeAsync(90_000);
+      dreams.schedule(root, summarize);
+      await vi.advanceTimersByTimeAsync(119_999);
+      expect(summarize).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(summarize).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(summarize.mock.calls[0]![0]).messages).toEqual(['blue']);
+      expect(dreams.context(dataDir)).toBe('');
+      await vi.advanceTimersByTimeAsync(100);
+      add('e', root, 'osmat', 'now red');
+      expect(await dreams.run(root, async () => 'malformed')).toBe('dream_failed');
+      expect(dreams.context(root)).toContain('Blue');
+      const pending = dreams.run(root, async () => '{"summary":"Red"}');
+      dreams.change(root, dreams.view(root).revision, { text: 'Corrected' });
+      expect(await pending).toBe('conflict');
+      vi.useRealTimers();
+      await store.flush();
+      store.close();
+      store = new ProductStore({ dataDir, workspaceRoot: root });
+      expect(store.dreams.view(root)).toMatchObject({ text: 'Corrected', automatic: true, sources: [] });
+    } finally {
+      vi.useRealTimers();
+      store.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});

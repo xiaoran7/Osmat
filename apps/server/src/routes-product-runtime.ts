@@ -40,6 +40,7 @@ import { buildDovetAgentToolsRuntime, composeExtraToolRuntimes } from './dovet-a
 import { buildLocalMcpToolsRuntime } from './mcp-client.js';
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
 import { magpieToolSchema } from './magpie-plugin-store.js';
+import { dreamSummarizer } from './routes-workspace-dreams.js';
 import { maskSecretKey } from './product-store.js';
 import { PRE_LOOP_ABORT_MESSAGE, PreLoopAbortError, raceWithDetachedAbort } from './pre-loop-abort.js';
 import { resolvePreviewPrompt } from './prompt-preview.js';
@@ -498,7 +499,6 @@ export async function handleProductRuntimeRoute(
       releaseCollabLease = collabPrep?.release;
       const effectiveWorkspace = baseWorkspace;
       const guardedWorkspace = collabPrep?.workspace ?? baseWorkspace;
-      const coordinationContext = collabPrep?.coordinationContext || undefined;
 
       // External CLIs (Claude Code / Codex / Gemini CLI / OpenCode) run through the official
       // AgentHub Remote v3 runner (`/v3/remote/runners/:id/commands`), never via ad-hoc local subprocesses.
@@ -589,7 +589,7 @@ export async function handleProductRuntimeRoute(
       });
 
       const baseStreamTurn = createMultiProtocolWireStreamer(options.streamTurnOverride, options.fetchImpl);
-      let magpieExtraHeaders: Record<string, string> | undefined;
+      const magpieExtraHeaders = options.magpiePluginStore?.modelHeaders(endpointBase);
       let magpieExtraTools: WireToolSchema[] | undefined;
       let magpieExtraToolExecutor:
         | ((call: { name: string; input: Record<string, unknown> }) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>)
@@ -597,15 +597,6 @@ export async function handleProductRuntimeRoute(
       if (options.magpiePluginStore?.getRawConfig().enabled) {
         const rawMp = options.magpiePluginStore.getRawConfig();
         const effMp = options.magpiePluginStore.resolveEffectiveConnection();
-        if (effMp.baseUrl && hasSameUrlOrigin(endpointBase, effMp.baseUrl)) {
-          const hdrs: Record<string, string> = {};
-          if (effMp.pinnedAccount) hdrs['X-Magpie-Account'] = effMp.pinnedAccount;
-          if (endpointBase.toLowerCase().startsWith('https://') && effMp.cfClientId && effMp.cfClientSecret) {
-            hdrs['CF-Access-Client-Id'] = effMp.cfClientId;
-            hdrs['CF-Access-Client-Secret'] = effMp.cfClientSecret;
-          }
-          if (Object.keys(hdrs).length > 0) magpieExtraHeaders = hdrs;
-        }
         if (effMp.baseUrl && rawMp.enabledMcpServers.length > 0) {
           const allowedServers = rawMp.enabledMcpServers;
           magpieExtraTools = [magpieToolSchema(allowedServers)];
@@ -681,6 +672,11 @@ export async function handleProductRuntimeRoute(
         productStore.getSessionEpoch(session!.sessionId) === runEpoch &&
         productStore.getActiveRun(session!.sessionId) === runCtrl;
 
+      const useDreams = !manual && endpointBase === resolveEffectiveUpstreamBase(configuredStoredBase) && !hasExplicitRunKey
+        && !requestedSlotId && (!session.workspacePath || !!requestedWsPath);
+      const coordinationContext = [
+        collabPrep?.coordinationContext, useDreams && productStore.dreams.context(effectiveWsRoot),
+      ].filter(Boolean).join('\n\n');
       const loopRes = await runAdaptiveAgentLoop({
         prompt: effectivePrompt, images: attachedImages, sessionId: session.sessionId, runId: runCtrl.runId, model, decision, diy: effectiveDiy,
         strengthProfile, tieredTools: useTieredTools, contextPolicy: parseContextPolicy(body.contextPolicy),
@@ -712,6 +708,7 @@ export async function handleProductRuntimeRoute(
         signal: runCtrl.abortController.signal,
         onEntry: (entry) => {
           if (isRunStillAuthoritative()) {
+            if (entry.kind === 'user') entry.memoryWorkspace = useDreams ? effectiveWsRoot : null;
             productStore.appendSessionEntriesFast(session!.sessionId, [entry], undefined, runEpoch);
             streamedPersistCount += 1;
           }
@@ -723,6 +720,9 @@ export async function handleProductRuntimeRoute(
       const deltaEntries = loopRes.entries.length > priorCount ? loopRes.entries.slice(priorCount) : loopRes.entries;
       if (isRunStillAuthoritative()) {
         productStore.appendSessionEntriesFast(session.sessionId, deltaEntries, loopRes.todos, runEpoch);
+        if (loopRes.ok && useDreams) {
+          productStore.dreams.schedule(effectiveWsRoot, dreamSummarizer(store, options, model.id));
+        }
       }
       dispatchRunOutcomeFcmPush(options, {
         kind: 'reply',
@@ -748,7 +748,7 @@ export async function handleProductRuntimeRoute(
               timestamp: new Date().toISOString(),
               kind: 'user',
               title: 'User Prompt',
-              content: effectivePrompt,
+              content: effectivePrompt, memoryWorkspace: null,
               ...(attachedImages ? { images: attachedImages } : {}),
               harnessMode: 'pi-sovereign',
               modelId: requestedModelId || settings.defaultModelId,
