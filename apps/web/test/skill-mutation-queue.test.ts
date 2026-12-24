@@ -631,4 +631,157 @@ describe('createProductSkillMutations FIFO queue', () => {
     // Queued 'b' from the pre-switch scope must not fire
     expect(toggleSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('reconciles server-hub global view (empty workspacePath) via fetchSkills(undefined) on concurrent bootstrapSeq refresh', async () => {
+    const toggleA = createDeferred<SkillMutationResult>();
+    const createC = createDeferred<SkillMutationResult>();
+    const fetchAfterToggle = createDeferred<SkillDocument[] | null>();
+    const fetchAfterCreate = createDeferred<SkillDocument[] | null>();
+    const fetchArgs: Array<string | undefined> = [];
+
+    const h = setupHarness({
+      initialSkills: [makeSkill('a', false)],
+      connectionMode: 'server-hub',
+      workspacePath: '',
+      api: {
+        toggleSkill: vi.fn(() => toggleA.promise),
+        createSkill: vi.fn(() => createC.promise),
+        fetchSkills: vi.fn((ws) => {
+          fetchArgs.push(ws);
+          return fetchArgs.length === 1 ? fetchAfterToggle.promise : fetchAfterCreate.promise;
+        }),
+      },
+    });
+
+    const pToggle = h.mutations.toggleSkill('a', true);
+    expect(h.getSkills()[0]?.enabled).toBe(true);
+    await flushMicrotasks();
+
+    // Concurrent bootstrapSeq effect bumps skillsSyncSeqRef and starts a pre-mutation fetchProductSkills(undefined)
+    const preToggleFetchSeq = ++h.skillsSyncSeqRef.current;
+    h.mutations.syncScope();
+
+    // Toggle succeeds on server; commitConfirmedSkills must bump seq and call fetchSkills(undefined)
+    toggleA.resolve({ ok: true, skills: [makeSkill('a', true)] });
+    await flushMicrotasks();
+    expect(fetchArgs).toEqual([undefined]);
+    expect(h.skillsSyncSeqRef.current).toBeGreaterThan(preToggleFetchSeq);
+
+    fetchAfterToggle.resolve([makeSkill('a', true)]);
+    await pToggle;
+
+    // Late arrival of the pre-mutation bootstrap fetch is discarded because seq advanced
+    if (preToggleFetchSeq === h.skillsSyncSeqRef.current) {
+      h.setSkills(h.mutations.reconcileSkills([makeSkill('a', false)]));
+    }
+    expect(h.getSkills().map((s) => [s.id, s.enabled])).toEqual([['a', true]]);
+
+    // Same for createSkill in server-hub with empty workspacePath during concurrent bootstrapSeq refresh
+    const pCreate = h.mutations.createSkill({
+      name: 'Global Skill',
+      category: 'custom',
+      summary: 's',
+      content: 'body',
+    });
+    await flushMicrotasks();
+    const preCreateFetchSeq = ++h.skillsSyncSeqRef.current;
+
+    const afterCreate = [makeSkill('a', true), makeSkill('global-new', true)];
+    createC.resolve({ ok: true, skills: afterCreate });
+    await flushMicrotasks();
+    expect(fetchArgs).toEqual([undefined, undefined]);
+    expect(h.skillsSyncSeqRef.current).toBeGreaterThan(preCreateFetchSeq);
+
+    fetchAfterCreate.resolve(afterCreate);
+    expect(await pCreate).toEqual({ ok: true });
+    expect(h.getSkills().map((s) => s.id)).toEqual(['a', 'global-new']);
+  });
+});
+
+describe('useProductStore refreshBootstrap skill reconciliation', () => {
+  it('reconciles boot.skills through reconcileSkills so in-flight toggleSkill is not overwritten', async () => {
+    vi.resetModules();
+    const toggleReq = createDeferred<SkillMutationResult>();
+    const staleBootSkills = [makeSkill('a', false), makeSkill('b', false)];
+    const stateValues: unknown[] = [];
+
+    const mockBootstrap = {
+      serverVersion: '2.10.7',
+      connectionMode: 'browser-local' as const,
+      connectionLabel: '本地模式',
+      sessionsUnavailable: false,
+      sessions: [],
+      memory: { daily: [], longTerm: [], rules: [], updatedAt: '' },
+      skills: staleBootSkills,
+      checkpoints: [],
+      settings: {
+        defaultExecutionPlane: 'auto',
+        defaultHarnessMode: 'auto',
+        defaultModelId: 'gpt-4o',
+        startInstruction: '',
+      },
+      hostCapabilities: { platform: 'linux', workspaceRoot: '' },
+      osmatHome: null,
+      models: [{ id: 'gpt-4o', name: 'GPT-4o', provider: 'openai' }],
+      magpieConnected: false,
+      androidStatus: null,
+      agents: [],
+      workspaces: [],
+    };
+
+    vi.doMock('react', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('react')>();
+      return {
+        ...actual,
+        useState: (initial: unknown) => {
+          const idx = stateValues.length;
+          stateValues.push(typeof initial === 'function' ? (initial as () => unknown)() : initial);
+          const setter = (next: unknown) => {
+            stateValues[idx] = typeof next === 'function' ? (next as (prev: unknown) => unknown)(stateValues[idx]) : next;
+          };
+          return [stateValues[idx], setter];
+        },
+        useRef: (initial: unknown) => ({ current: initial }),
+        useCallback: <T extends (...args: never[]) => unknown>(fn: T) => fn,
+        useMemo: <T>(fn: () => T) => fn(),
+        useEffect: () => {},
+      };
+    });
+    vi.doMock('../src/state/productApiClient', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../src/state/productApiClient')>();
+      return {
+        ...actual,
+        readCachedProductBootstrap: () => null,
+        fetchProductBootstrap: vi.fn(async () => mockBootstrap),
+        toggleProductSkill: vi.fn(() => toggleReq.promise),
+      };
+    });
+
+    try {
+      const { useProductStore } = await import('../src/state/useProductStore');
+      const store = useProductStore();
+
+      // Seed initial skills via first bootstrap, then start an in-flight toggle
+      await store.refreshBootstrap();
+      const skillsIdx = stateValues.findIndex(
+        (v) => Array.isArray(v) && v.length === 2 && (v[0] as SkillDocument)?.id === 'a',
+      );
+      expect(skillsIdx).toBeGreaterThanOrEqual(0);
+
+      const pToggle = store.toggleSkill('a', true);
+      expect((stateValues[skillsIdx] as SkillDocument[]).find((s) => s.id === 'a')?.enabled).toBe(true);
+
+      // Concurrent refreshBootstrap arrives with stale boot.skills (a.enabled === false)
+      await store.refreshBootstrap();
+      expect((stateValues[skillsIdx] as SkillDocument[]).find((s) => s.id === 'a')?.enabled).toBe(true);
+
+      toggleReq.resolve({ ok: true, skills: [makeSkill('a', true), makeSkill('b', false)] });
+      await pToggle;
+      expect((stateValues[skillsIdx] as SkillDocument[]).find((s) => s.id === 'a')?.enabled).toBe(true);
+    } finally {
+      vi.doUnmock('react');
+      vi.doUnmock('../src/state/productApiClient');
+      vi.resetModules();
+    }
+  });
 });

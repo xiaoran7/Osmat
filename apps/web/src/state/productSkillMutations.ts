@@ -143,9 +143,9 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
     if (!isScopeCurrent(capturedScope)) return;
     const ws = getSelectedWorkspacePath().trim();
     let confirmed: SkillDocument[] = fallbackSkills;
-    if (getConnectionMode() === 'server-hub' && ws) {
+    if (getConnectionMode() === 'server-hub') {
       const fetchSeq = ++skillsSyncSeqRef.current;
-      const scoped = await api.fetchSkills(ws).catch(() => null);
+      const scoped = await api.fetchSkills(ws || undefined).catch(() => null);
       if (!isScopeCurrent(capturedScope)) return;
       if (skillsSyncSeqRef.current !== fetchSeq) {
         onBeforeCommit?.();
