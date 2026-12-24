@@ -174,6 +174,12 @@ fn center_distance_sq(placement: &WindowPlacement, monitor: &MonitorWorkArea) ->
     dx * dx + dy * dy
 }
 
+fn scale_dimension(size: u32, from_scale: f64, to_scale: f64) -> u32 {
+    let from = from_scale.clamp(0.5, 8.0);
+    let to = to_scale.clamp(0.5, 8.0);
+    (f64::from(size) * (to / from)).round().clamp(1.0, f64::from(u32::MAX)) as u32
+}
+
 /// Clamps a saved `WindowPlacement` onto an attached monitor's work area, honoring minimum size.
 /// Returns `None` if `placement` is invalid or no usable monitor work area is available.
 pub fn clamp_placement_to_monitors(
@@ -206,8 +212,8 @@ pub fn clamp_placement_to_monitors(
     let min_w = ((MIN_INNER_WIDTH * scale).round().max(1.0) as u32).min(target.width);
     let min_h = ((MIN_INNER_HEIGHT * scale).round().max(1.0) as u32).min(target.height);
 
-    let width = placement.width.clamp(min_w, target.width);
-    let height = placement.height.clamp(min_h, target.height);
+    let width = scale_dimension(placement.width, placement.scale_factor, scale).clamp(min_w, target.width);
+    let height = scale_dimension(placement.height, placement.scale_factor, scale).clamp(min_h, target.height);
 
     let max_x = i64::from(target.x) + i64::from(target.width) - i64::from(width);
     let max_y = i64::from(target.y) + i64::from(target.height) - i64::from(height);
@@ -249,11 +255,43 @@ impl PlacementTracker {
         }
         let next = if maximized {
             match &self.current {
-                Some(prev) if prev.is_valid() => WindowPlacement {
-                    maximized: true,
-                    scale_factor,
-                    ..prev.clone()
-                },
+                Some(prev) if prev.is_valid() => {
+                    let bounds = MonitorWorkArea { x, y, width, height, scale_factor };
+                    let overlaps = intersection_area(prev, &bounds) > 0;
+                    let prev_scale = prev.scale_factor.clamp(0.5, 8.0);
+                    let next_scale = scale_factor.clamp(0.5, 8.0);
+                    let scale_changed = (next_scale - prev_scale).abs() > 1e-6;
+                    if overlaps && !scale_changed {
+                        WindowPlacement { maximized: true, scale_factor, ..prev.clone() }
+                    } else {
+                        let min_w = ((MIN_INNER_WIDTH * next_scale).round().max(1.0) as u32).min(width);
+                        let min_h = ((MIN_INNER_HEIGHT * next_scale).round().max(1.0) as u32).min(height);
+                        let next_w = scale_dimension(prev.width, prev.scale_factor, next_scale).clamp(min_w, width);
+                        let next_h = scale_dimension(prev.height, prev.scale_factor, next_scale).clamp(min_h, height);
+                        let (next_x, next_y) = if overlaps {
+                            let max_x = i64::from(x) + i64::from(width) - i64::from(next_w);
+                            let max_y = i64::from(y) + i64::from(height) - i64::from(next_h);
+                            (
+                                i64::from(prev.x).clamp(i64::from(x), max_x.max(i64::from(x))) as i32,
+                                i64::from(prev.y).clamp(i64::from(y), max_y.max(i64::from(y))) as i32,
+                            )
+                        } else {
+                            (
+                                (i64::from(x) + i64::from(width.saturating_sub(next_w)) / 2) as i32,
+                                (i64::from(y) + i64::from(height.saturating_sub(next_h)) / 2) as i32,
+                            )
+                        };
+                        WindowPlacement {
+                            version: WINDOW_STATE_VERSION,
+                            x: next_x,
+                            y: next_y,
+                            width: next_w,
+                            height: next_h,
+                            maximized: true,
+                            scale_factor,
+                        }
+                    }
+                }
                 _ => WindowPlacement {
                     version: WINDOW_STATE_VERSION,
                     x,
@@ -335,6 +373,24 @@ pub fn apply_saved_window_placement(win: &WebviewWindow, saved: &WindowPlacement
 
 /// Records window move/resize events strictly in memory (zero disk I/O on the Win32 UI thread).
 pub fn record_window_event(window: &Window) {
+    record_window_event_override(window, None, None);
+}
+
+/// Records DPI change events in memory using the event's authoritative scale and inner size.
+pub fn record_window_scale_factor_changed(
+    window: &Window,
+    scale_factor: f64,
+    new_inner_size: PhysicalSize<u32>,
+) {
+    let size = (new_inner_size.width > 0 && new_inner_size.height > 0).then_some(new_inner_size);
+    record_window_event_override(window, Some(scale_factor), size);
+}
+
+fn record_window_event_override(
+    window: &Window,
+    scale_override: Option<f64>,
+    size_override: Option<PhysicalSize<u32>>,
+) {
     if window.is_minimized().unwrap_or(false) {
         return;
     }
@@ -349,10 +405,16 @@ pub fn record_window_event(window: &Window) {
     let Ok(pos) = window.outer_position() else {
         return;
     };
-    let Ok(size) = window.inner_size() else {
-        return;
+    let size = match size_override {
+        Some(size) => size,
+        None => match window.inner_size() {
+            Ok(size) => size,
+            Err(_) => return,
+        },
     };
-    let scale = window.scale_factor().unwrap_or(1.0);
+    let scale = scale_override
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or_else(|| window.scale_factor().unwrap_or(1.0));
     let mut tracker = placement_tracker().lock().unwrap_or_else(|e| e.into_inner());
     let _ = tracker.update(pos.x, pos.y, size.width, size.height, maximized, false, scale);
 }
@@ -499,229 +561,5 @@ pub fn request_pre_release_flush(win: &WebviewWindow, timeout: Duration) -> bool
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-    use std::thread;
-
-    #[test]
-    fn placement_atomic_roundtrip_and_corrupt_fallback() {
-        let dir = std::env::temp_dir().join(format!(
-            "osmat-window-state-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join(WINDOW_STATE_FILENAME);
-
-        let sample = WindowPlacement {
-            version: WINDOW_STATE_VERSION,
-            x: 1960,
-            y: 80,
-            width: 1440,
-            height: 900,
-            maximized: true,
-            scale_factor: 1.5,
-        };
-        save_window_placement_atomic(&path, &sample).expect("atomic save");
-        let loaded = load_window_placement_from_path(&path).expect("load saved");
-        assert_eq!(loaded, sample);
-
-        fs::write(&path, "{not-valid-json").expect("write corrupt");
-        assert_eq!(load_window_placement_from_path(&path), None);
-
-        fs::write(
-            &path,
-            r#"{"version":1,"x":0,"y":0,"width":0,"height":800,"maximized":false,"scaleFactor":1.0}"#,
-        )
-        .expect("write zero width");
-        assert_eq!(load_window_placement_from_path(&path), None);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn monitor_clamping_handles_secondary_disconnected_and_min_size() {
-        let primary = MonitorWorkArea {
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1040,
-            scale_factor: 1.0,
-        };
-        let secondary = MonitorWorkArea {
-            x: 1920,
-            y: 0,
-            width: 2560,
-            height: 1400,
-            scale_factor: 1.25,
-        };
-
-        let on_secondary = WindowPlacement {
-            version: WINDOW_STATE_VERSION,
-            x: 2100,
-            y: 120,
-            width: 1600,
-            height: 1000,
-            maximized: false,
-            scale_factor: 1.25,
-        };
-        let clamped_sec =
-            clamp_placement_to_monitors(&on_secondary, &[primary, secondary]).expect("secondary");
-        assert_eq!(clamped_sec.x, 2100);
-        assert_eq!(clamped_sec.y, 120);
-        assert_eq!(clamped_sec.width, 1600);
-        assert_eq!(clamped_sec.height, 1000);
-
-        let clamped_primary =
-            clamp_placement_to_monitors(&on_secondary, &[primary]).expect("clamped to primary");
-        assert!(clamped_primary.x >= primary.x);
-        assert!(clamped_primary.x + clamped_primary.width as i32 <= primary.x + primary.width as i32);
-        assert!(clamped_primary.y >= primary.y);
-        assert!(clamped_primary.y + clamped_primary.height as i32 <= primary.y + primary.height as i32);
-
-        let tiny = WindowPlacement {
-            version: WINDOW_STATE_VERSION,
-            x: 50,
-            y: 50,
-            width: 300,
-            height: 200,
-            maximized: false,
-            scale_factor: 1.0,
-        };
-        let min_clamped = clamp_placement_to_monitors(&tiny, &[primary]).expect("min clamped");
-        assert_eq!(min_clamped.width, 920);
-        assert_eq!(min_clamped.height, 620);
-
-        assert_eq!(clamp_placement_to_monitors(&tiny, &[]), None);
-    }
-
-    #[test]
-    fn tracker_preserves_normal_bounds_when_maximized_and_ignores_minimized() {
-        let mut tracker = PlacementTracker::default();
-        let normal = tracker
-            .update(120, 90, 1320, 860, false, false, 1.0)
-            .expect("normal");
-        assert!(!normal.maximized);
-
-        let maxed = tracker
-            .update(0, 0, 1920, 1040, true, false, 1.0)
-            .expect("maximized");
-        assert!(maxed.maximized);
-        assert_eq!((maxed.x, maxed.y, maxed.width, maxed.height), (120, 90, 1320, 860));
-
-        assert_eq!(tracker.update(-32000, -32000, 160, 28, false, true, 1.0), None);
-        assert_eq!(tracker.update(0, 0, 0, 0, false, false, 1.0), None);
-        assert_eq!(tracker.current, Some(maxed));
-    }
-
-    #[test]
-    fn pending_restore_maximized_consumes_once() {
-        set_pending_restore_maximized(true);
-        assert!(take_pending_restore_maximized());
-        assert!(!take_pending_restore_maximized());
-
-        set_pending_restore_maximized(false);
-        assert!(!take_pending_restore_maximized());
-    }
-
-    #[test]
-    fn placement_guard_preserves_maximized_during_initial_setup_and_pending_restore() {
-        let mut tracker = PlacementTracker::default();
-        let seeded = WindowPlacement {
-            version: WINDOW_STATE_VERSION,
-            x: 100,
-            y: 60,
-            width: 1360,
-            height: 860,
-            maximized: true,
-            scale_factor: 1.25,
-        };
-        tracker.seed(seeded.clone());
-
-        {
-            let _guard = ApplyingPlacementGuard::enter();
-            assert!(APPLYING_SAVED_PLACEMENT.load(Ordering::SeqCst));
-            assert!(should_skip_window_event_update(true, true, false));
-            assert!(should_skip_window_event_update(true, false, false));
-            assert!(!should_skip_window_event_update(true, true, true));
-        }
-        assert!(!APPLYING_SAVED_PLACEMENT.load(Ordering::SeqCst));
-
-        // While reveal has not maximized the window yet, non-maximized move/resize events are skipped.
-        assert!(should_skip_window_event_update(false, true, false));
-        if !should_skip_window_event_update(false, true, false) {
-            let _ = tracker.update(100, 60, 1280, 820, false, false, 1.25);
-        }
-        assert_eq!(tracker.current, Some(seeded.clone()));
-
-        // Once reveal completes and pending_restore_maximized is cleared, normal updates record.
-        assert!(!should_skip_window_event_update(false, false, false));
-        let updated = tracker
-            .update(180, 110, 1400, 900, false, false, 1.25)
-            .expect("normal update after reveal");
-        assert!(!updated.maximized);
-        assert_eq!((updated.x, updated.y, updated.width, updated.height), (180, 110, 1400, 900));
-    }
-
-    #[test]
-    fn reveal_plan_covers_all_maximized_and_focus_pairs() {
-        assert_eq!(
-            plan_window_reveal(false, false),
-            RevealPlan {
-                maximize: false,
-                show: true,
-                uncloak: true,
-                focus: false,
-            }
-        );
-        assert_eq!(
-            plan_window_reveal(false, true),
-            RevealPlan {
-                maximize: false,
-                show: true,
-                uncloak: true,
-                focus: true,
-            }
-        );
-        assert_eq!(
-            plan_window_reveal(true, false),
-            RevealPlan {
-                maximize: true,
-                show: true,
-                uncloak: true,
-                focus: false,
-            }
-        );
-        assert_eq!(
-            plan_window_reveal(true, true),
-            RevealPlan {
-                maximize: true,
-                show: true,
-                uncloak: true,
-                focus: true,
-            }
-        );
-    }
-
-    #[test]
-    fn flush_gate_completes_on_matching_token_and_bounds_timeout() {
-        let gate = Arc::new(PreReleaseFlushGate::new());
-        let tok1 = gate.begin();
-        assert!(!gate.complete(tok1 + 99), "stale or future token must be rejected");
-
-        let gate_bg = Arc::clone(&gate);
-        let waiter = thread::spawn(move || gate_bg.wait_for(tok1, Duration::from_millis(250)));
-        thread::sleep(Duration::from_millis(15));
-        assert!(gate.complete(tok1));
-        assert!(waiter.join().expect("join waiter"));
-
-        let tok2 = gate.begin();
-        assert!(tok2 > tok1);
-        let start = Instant::now();
-        let ok = gate.wait_for(tok2, Duration::from_millis(60));
-        let elapsed = start.elapsed();
-        assert!(!ok);
-        assert!(elapsed >= Duration::from_millis(45));
-        assert!(elapsed < Duration::from_millis(250));
-    }
-}
+#[path = "window_state_tests.rs"]
+mod tests;

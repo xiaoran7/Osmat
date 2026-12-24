@@ -40,6 +40,9 @@ const JOBS_PER_POLL = 50;
 const MAX_INSTRUCTION_POLLS = 50_000_000;
 const MAX_CONSOLE_LINES = 24;
 const MAX_CONSOLE_CHARS = 240;
+const MAX_TEXT_OUTPUT_BYTES = 256 * 1024;
+const MAX_TEXT_OUTPUT_ENTRIES = 2_048;
+const MAX_TOOL_ARGS_BYTES = 256 * 1024;
 
 type CompiledWasmModule = NonNullable<QuickJSOptions['wasm']>;
 let cachedWasmModule: Promise<CompiledWasmModule> | null = null;
@@ -211,7 +214,7 @@ function discardOutput(memory: { readonly buffer: ArrayBufferLike }) {
 
 const GUEST_PRELUDE = `(function(bridge, toolNamesJson, storeJson) {
   "use strict";
-  const toolNames = JSON.parse(toolNamesJson), pending = new Map(), storeMap = new Map(Object.entries(JSON.parse(storeJson)));
+  const toolNames = JSON.parse(toolNamesJson), pending = new Map(), storeMap = new Map(Object.entries(JSON.parse(storeJson)).map(([k, v]) => [k, JSON.stringify(v)]));
   let nextId = 1, finished = false;
   function lev(a, b) {
     if (a === b) return 0;
@@ -245,8 +248,8 @@ const GUEST_PRELUDE = `(function(bridge, toolNamesJson, storeJson) {
       let encoded = "{}";
       try { encoded = args === undefined ? "{}" : JSON.stringify(args); } catch (e) { reject(e); return; }
       const id = nextId++;
-      pending.set(id, { resolve, reject });
       bridge("call", id, name, encoded);
+      pending.set(id, { resolve, reject });
     });
   }
   Object.freeze(backing);
@@ -277,7 +280,7 @@ const GUEST_PRELUDE = `(function(bridge, toolNamesJson, storeJson) {
       const entry = pending.get(id);
       if (!entry) return;
       pending.delete(id);
-      if (!ok) { entry.reject(new Error(payloadJson)); return; }
+      if (!ok) { entry.reject(payloadJson.startsWith("TypeError: ") ? new TypeError(payloadJson.slice(11)) : new Error(payloadJson)); return; }
       try { entry.resolve(payloadJson === undefined ? undefined : JSON.parse(payloadJson)); } catch (e) { entry.reject(e); }
     },
     run(fn) {
@@ -548,6 +551,7 @@ async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcom
 
   const consoleLogs: string[] = [], textOutputs: string[] = [], journal: CodemodeJournalEntry[] = [];
   const outboundCalls: Array<{ id: number; name: string; argsJson: string }> = [];
+  let textOutputBytes = 0;
   let doneResult: { ok: boolean; payload?: string } | null = null;
   const { wasmFingerprint } = tmpl;
   const exports = vm._getExports();
@@ -574,12 +578,27 @@ async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcom
     checkDeadline();
     bridgeH = vm.newFunction('__osmatBridge', (kindH, aH, bH, cH) => {
       const kind = kindH.toString();
-      if (kind === 'call') outboundCalls.push({ id: aH.toNumber(), name: bH.toString(), argsJson: cH.isUndefined ? '{}' : cH.toString() });
-      else if (kind === 'console' && !dryJournal && consoleLogs.length < MAX_CONSOLE_LINES) {
+      if (kind === 'call') {
+        if (seqCounter + outboundCalls.length >= maxToolCalls) {
+          throw new RangeError(`Codemode call budget exceeded (max ${maxToolCalls})`);
+        }
+        const argsJson = cH.isUndefined ? '{}' : cH.toString();
+        if (Buffer.byteLength(argsJson, 'utf8') > MAX_TOOL_ARGS_BYTES) {
+          throw new RangeError(`Codemode tool arguments exceeded ${MAX_TOOL_ARGS_BYTES} bytes`);
+        }
+        outboundCalls.push({ id: aH.toNumber(), name: bH.toString(), argsJson });
+      } else if (kind === 'console' && !dryJournal && consoleLogs.length < MAX_CONSOLE_LINES) {
         const line = aH.toString();
         consoleLogs.push(line.length > MAX_CONSOLE_CHARS ? `${line.slice(0, MAX_CONSOLE_CHARS - 3)}...` : line);
-      } else if (kind === 'text') textOutputs.push(aH.toString());
-      else if (kind === 'done') doneResult = { ok: aH.toBoolean(), payload: bH === undefined || bH.isUndefined ? undefined : bH.toString() };
+      } else if (kind === 'text') {
+        const chunk = aH.toString();
+        const nextBytes = textOutputBytes + Buffer.byteLength(chunk, 'utf8');
+        if (textOutputs.length >= MAX_TEXT_OUTPUT_ENTRIES || nextBytes > MAX_TEXT_OUTPUT_BYTES) {
+          throw new RangeError(`Codemode text() output limit exceeded (max ${MAX_TEXT_OUTPUT_ENTRIES} entries, ${MAX_TEXT_OUTPUT_BYTES} bytes)`);
+        }
+        textOutputBytes = nextBytes;
+        textOutputs.push(chunk);
+      } else if (kind === 'done') doneResult = { ok: aH.toBoolean(), payload: bH === undefined || bH.isUndefined ? undefined : bH.toString() };
       return vm.undefined;
     });
 
@@ -602,7 +621,6 @@ async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcom
     while (!doneResult && outboundCalls.length > 0) {
       checkDeadline();
       const batch = outboundCalls.splice(0);
-      if (seqCounter + batch.length > maxToolCalls) throw new RangeError(`Codemode call budget exceeded (max ${maxToolCalls})`);
       // Stop the simulation before the first effect. Only the safe prefix can be replayed.
       const stopAt = dryJournal ? batch.findIndex(call => toolsMap.get(call.name)?.spec.replaySafety === 'unsafe') : -1;
       if (stopAt >= 0) batch.length = stopAt;
@@ -615,7 +633,11 @@ async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcom
         const t0 = performance.now();
         try {
           checkDeadline();
-          const args = JSON.parse(argsJson) as Record<string, unknown>;
+          const parsedArgs: unknown = JSON.parse(argsJson);
+          if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) {
+            return { id, ok: false, errMsg: `TypeError: Tool ${name} arguments must be a plain object` };
+          }
+          const args = parsedArgs as Record<string, unknown>;
           const cached = priorJournal?.get(seq);
           const key = cached || dryJournal ? stableJson(args) : '';
           const replay = cached?.name === name && cached.args === key;

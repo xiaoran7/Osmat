@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import type { WireStreamFn } from '@osmat/protocol';
+import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { resolveCanonicalRepoIdentity } from '../src/repo-arbiter.js';
 import { OsmatAcpServer } from '../src/acp-server.js';
 import { buildBgProcessToolsRuntime, sharedBgProcessManager as manager } from '../src/bg-process-manager.js';
@@ -76,7 +77,7 @@ it.each([
     for (const name of tools) expect(results.get(name), `HTTP ${name}`).toContain('DESTRUCTIVE_GIT_BLOCKED');
     results.clear();
 
-    const acp = new OsmatAcpServer(undefined, { dataDir, streamTurn });
+    const acp = new OsmatAcpServer({ ...DEFAULT_DIY_PROFILE, defaultExecutionPlane: 'phone-direct-api' }, { dataDir, streamTurn });
     const created = await acp.handleRpcLine(JSON.stringify({ id: 1, method: 'session/new', params: { cwd: workspaceDir } }));
     const sessionId = JSON.parse(created[0]!).result.sessionId;
     await acp.handleRpcLine(JSON.stringify({ id: 2, method: 'session/prompt', params: { ...params, sessionId } }));

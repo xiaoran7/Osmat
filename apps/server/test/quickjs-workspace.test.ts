@@ -180,4 +180,133 @@ describe('QuickJS workspace calls', () => {
     expect(run.journal[0]?.replayedFromJournal).toBe(false);
     expect(webFetch).toHaveBeenCalledTimes(2);
   });
+
+  it('caps text() output at 256 KiB UTF-8 bytes and 2048 entries with RangeError', async () => {
+    const byteCap = await executeQuickJsWasiCodemode(
+      'const chunk = "a".repeat(65536); for (let i = 0; i < 256; i++) text(chunk);',
+    );
+    expect(byteCap.ok).toBe(false);
+    expect(byteCap.errorHint).toContain('RangeError');
+    expect(Buffer.byteLength(byteCap.finalOutput, 'utf8')).toBeLessThan(256 * 1024);
+
+    const utf8ByteCap = await executeQuickJsWasiCodemode(
+      'const chunk = "中".repeat(30000); for (let i = 0; i < 4; i++) text(chunk);',
+    );
+    expect(utf8ByteCap.ok).toBe(false);
+    expect(utf8ByteCap.errorHint).toContain('RangeError');
+
+    const entryCap = await executeQuickJsWasiCodemode(
+      'for (let i = 0; i < 2049; i++) text("x");',
+    );
+    expect(entryCap.ok).toBe(false);
+    expect(entryCap.errorHint).toContain('RangeError');
+
+    const withinCap = await executeQuickJsWasiCodemode(
+      'for (let i = 0; i < 2048; i++) text("x");',
+    );
+    expect(withinCap.ok).toBe(true);
+    expect(withinCap.finalOutput.split('\n')).toHaveLength(2048);
+  });
+
+  it('enforces immediate outboundCalls queue and 256 KiB argsJson caps in __osmatBridge', async () => {
+    const readSpy = vi.spyOn(workspace, 'readFile');
+    const queueCap = await executeQuickJsWasiCodemode(
+      `const results = [];
+       for (let i = 0; i < 6; i++) {
+         try { await tools.read_file({ path: 'a.txt' }); results.push('ok'); }
+         catch (e) { results.push(e.name + ':' + e.message); }
+       }
+       return results;`,
+      { workspace, productionOnly: true, maxToolCalls: 2 },
+    );
+    expect(queueCap.ok).toBe(true);
+    const statuses = JSON.parse(queueCap.finalOutput) as string[];
+    expect(statuses.slice(0, 2)).toEqual(['ok', 'ok']);
+    expect(statuses.slice(2).every(s => s.startsWith('RangeError:') && s.includes('max 2'))).toBe(true);
+    expect(readSpy).toHaveBeenCalledTimes(2);
+
+    const batchCap = await executeQuickJsWasiCodemode(
+      'const ps = []; for (let i = 0; i < 20; i++) ps.push(tools.read_file({ path: "a.txt" })); return await Promise.all(ps);',
+      { workspace, productionOnly: true, maxToolCalls: 3 },
+    );
+    expect(batchCap.ok).toBe(false);
+    expect(batchCap.errorHint).toContain('RangeError');
+    expect(batchCap.errorHint).toContain('max 3');
+    expect(readSpy).toHaveBeenCalledTimes(2);
+
+    const argsCap = await executeQuickJsWasiCodemode(
+      'return await tools.read_file({ path: "a.txt", pad: "x".repeat(262145) });',
+      { workspace, productionOnly: true },
+    );
+    expect(argsCap.ok).toBe(false);
+    expect(argsCap.errorHint).toContain('RangeError');
+    expect(readSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('round-trips all initialStore JSON value types via load() with deep-clone isolation', async () => {
+    const run = await executeQuickJsWasiCodemode(
+      `const obj1 = load('obj');
+       obj1.nested.count = 999;
+       const arr1 = load('arr');
+       arr1.push('mutated');
+       return {
+         str: load('str'),
+         num: load('num'),
+         bool: load('bool'),
+         nil: load('nil'),
+         arr: load('arr'),
+         obj: load('obj'),
+         missing: load('missing') ?? null,
+       };`,
+      {
+        initialStore: {
+          str: 'hello world',
+          num: 42.5,
+          bool: true,
+          nil: null,
+          arr: [1, 'two', { three: 3 }],
+          obj: { nested: { count: 1 }, flag: false },
+        },
+      },
+    );
+    expect(run.ok).toBe(true);
+    expect(JSON.parse(run.finalOutput)).toEqual({
+      str: 'hello world',
+      num: 42.5,
+      bool: true,
+      nil: null,
+      arr: [1, 'two', { three: 3 }],
+      obj: { nested: { count: 1 }, flag: false },
+      missing: null,
+    });
+  });
+
+  it.each([
+    ['null', 'null'],
+    ['string', '"a.txt"'],
+    ['number', '42'],
+    ['boolean', 'true'],
+    ['array', '["a.txt"]'],
+  ])('rejects %s tool arguments with TypeError before invoking host handler', async (_label, argExpr) => {
+    const readSpy = vi.spyOn(workspace, 'readFile');
+    const uncaught = await executeQuickJsWasiCodemode(
+      `return await tools.read_file(${argExpr});`,
+      { workspace, productionOnly: true },
+    );
+    expect(uncaught.ok).toBe(false);
+    expect(uncaught.errorHint).toBe('TypeError: Tool read_file arguments must be a plain object');
+    expect(readSpy).not.toHaveBeenCalled();
+
+    const caught = await executeQuickJsWasiCodemode(
+      `try { await tools.read_file(${argExpr}); return null; }
+       catch (e) { return { isTypeError: e instanceof TypeError, text: e.name + ': ' + e.message }; }`,
+      { workspace, productionOnly: true },
+    );
+    expect(caught.ok).toBe(true);
+    expect(JSON.parse(caught.finalOutput)).toEqual({
+      isTypeError: true,
+      text: 'TypeError: Tool read_file arguments must be a plain object',
+    });
+    expect(readSpy).not.toHaveBeenCalled();
+  });
 });

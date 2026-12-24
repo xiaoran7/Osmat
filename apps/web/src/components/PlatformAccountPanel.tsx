@@ -109,6 +109,7 @@ export function PlatformAccountPanel({
   const [sessionsError, setSessionsError] = useState('');
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [busyKey, setBusyKey] = useState<string>('');
+  const [workspaceError, setWorkspaceError] = useState<{ message: string; ownerId: string; refreshOnly: boolean } | null>(null);
   const [pwOpen, setPwOpen] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -117,6 +118,8 @@ export function PlatformAccountPanel({
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const curPwRef = useRef<HTMLInputElement | null>(null);
   const newPwRef = useRef<HTMLInputElement | null>(null);
+  const workspaceSwitchingRef = useRef(false);
+  const workspaceBusy = busyKey.startsWith('ws:');
   const pwErrorId = `${baseId}-pw-error`;
   const curPwInvalid = Boolean(pwError) && (pwErrorField === 'current' || pwErrorField === 'form');
   const newPwInvalid = Boolean(pwError) && (pwErrorField === 'new' || pwErrorField === 'form');
@@ -230,17 +233,28 @@ export function PlatformAccountPanel({
     }
   };
 
-  const handleSwitchWorkspace = async (ownerId: string) => {
+  const handleSwitchWorkspace = async (ownerId: string, refreshOnly = false) => {
+    if (workspaceBusy || workspaceSwitchingRef.current) return;
+    workspaceSwitchingRef.current = true;
     setBusyKey(`ws:${ownerId}`);
+    setWorkspaceError(null);
+    let switched = refreshOnly;
     try {
-      await switchPlatformWorkspace(ownerId);
-      clearPlatformTenantCaches();
-      await refreshAccount();
+      if (!refreshOnly) {
+        await switchPlatformWorkspace(ownerId);
+        clearPlatformTenantCaches();
+        switched = true;
+      }
+      const refreshed = await refreshAccount();
+      if (!refreshed) return;
       onWorkspaceSwitched?.();
       store.pushToast(isEn ? 'Workspace switched' : '已切换工作区');
     } catch (err) {
-      store.pushToast(platformAccountErrorMessage(err, isEn));
+      const message = platformAccountErrorMessage(err, isEn);
+      setWorkspaceError({ message, ownerId, refreshOnly: switched });
+      store.pushToast(message);
     } finally {
+      workspaceSwitchingRef.current = false;
       setBusyKey('');
     }
   };
@@ -318,6 +332,17 @@ export function PlatformAccountPanel({
 
       {workspaces.length > 1 ? (
         <SettingsSection title={isEn ? 'Workspaces' : '切换工作区'}>
+          {workspaceError ? (
+            <>
+              <PlatformInlineErrorBanner
+                message={workspaceError.message}
+                isEn={isEn}
+                retrying={workspaceBusy}
+                onRetry={() => void handleSwitchWorkspace(workspaceError.ownerId, workspaceError.refreshOnly)}
+              />
+              <SettingsDivider />
+            </>
+          ) : null}
           {workspaces.map((ws, idx) => (
             <div key={ws.workspace_owner_id}>
               {idx > 0 ? <SettingsDivider /> : null}
@@ -332,7 +357,7 @@ export function PlatformAccountPanel({
                   <button
                     type="button"
                     className="btn btn-compact btn-subtle"
-                    disabled={busyKey === `ws:${ws.workspace_owner_id}`}
+                    disabled={workspaceBusy}
                     onClick={() => void handleSwitchWorkspace(ws.workspace_owner_id)}
                   >
                     {isEn ? 'Switch' : '切换'}

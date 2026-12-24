@@ -8,6 +8,7 @@
 import type { ContextEditPayload, SessionTreeEntry, WireTokenUsage } from '@osmat/protocol';
 import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
+import { ESTIMATED_TOKENS_PER_IMAGE } from '@osmat/harness';
 import { estimateTextTokens } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { getSessionActiveBranchEntries } from '../state/productSessionTree';
@@ -116,7 +117,8 @@ function computeBaseSessionContext(store: OsmatProductStore): BaseSessionContext
       ? entry.tokenEstimate
       : estimateTextTokens(entry.content) +
         estimateTextTokens(entry.thinking) +
-        (entry.toolInput ? estimateTextTokens(JSON.stringify(entry.toolInput)) : 0);
+        (entry.toolInput ? estimateTextTokens(JSON.stringify(entry.toolInput)) : 0) +
+        (entry.kind !== 'assistant' ? (entry.images?.length ?? 0) * ESTIMATED_TOKENS_PER_IMAGE : 0);
 
   let messagesTokens = compactedBaseTokens;
   let toolsTokens = 0;
@@ -202,7 +204,10 @@ export function computeContextUsageBreakdown(
     (sum, q) => sum + estimateTextTokens(q.label) + estimateTextTokens(q.text),
     0,
   );
-  const attachedTokens = quotesTokens + estimateTextTokens(composerDraft);
+  const attachedTokens =
+    quotesTokens +
+    (store.attachedImages?.length ?? 0) * ESTIMATED_TOKENS_PER_IMAGE +
+    estimateTextTokens(composerDraft);
   return finalizeContextUsageBreakdown(base, streamingTokens, attachedTokens);
 }
 
@@ -355,8 +360,15 @@ export function ComposerContextRing({
   );
   const liveStreamingTokens = useThrottledStreamingTokens(store.activeSession?.sessionId, isStreamingActive);
   const summary = useMemo(
-    () => finalizeContextUsageBreakdown(baseUsage, liveStreamingTokens, quotesTokens + estimateTextTokens(composerDraft)),
-    [baseUsage, liveStreamingTokens, quotesTokens, composerDraft],
+    () =>
+      finalizeContextUsageBreakdown(
+        baseUsage,
+        liveStreamingTokens,
+        quotesTokens +
+          (store.attachedImages?.length ?? 0) * ESTIMATED_TOKENS_PER_IMAGE +
+          estimateTextTokens(composerDraft),
+      ),
+    [baseUsage, liveStreamingTokens, quotesTokens, store.attachedImages, composerDraft],
   );
 
   const compactLabel = `${formatTokensCompactK(summary.usedTokens)} / ${formatTokensCompactK(summary.maxTokens)}`;

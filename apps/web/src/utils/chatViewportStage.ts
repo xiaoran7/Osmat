@@ -42,6 +42,15 @@ export function shouldPauseFollowForInnerScroll(target: InnerScrollMetrics): boo
   return target.scrollHeight > target.clientHeight + 1;
 }
 
+export function isBrowserShrinkClamp(
+  previousTop: number,
+  top: number,
+  maxTop: number,
+  epsilon = BOTTOM_EPSILON_PX,
+): boolean {
+  return top < previousTop && previousTop > maxTop && maxTop - top <= epsilon;
+}
+
 // null follows output. A shorter snapshot can clamp scrollTop to its bottom
 // without the reader scrolling down. Keep the original target in that case.
 export function resolveReadingTop(
@@ -53,8 +62,7 @@ export function resolveReadingTop(
 ): number | null {
   if (top === previousTop) return saved;
   if (top < previousTop) {
-    const clamped = previousTop > maxTop && maxTop - top <= epsilon;
-    return clamped ? saved : top;
+    return isBrowserShrinkClamp(previousTop, top, maxTop, epsilon) ? saved : top;
   }
   if (maxTop - top <= epsilon) return null;
   return saved === null ? null : top;
