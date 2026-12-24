@@ -3,7 +3,7 @@
  * Zero Tailnet configuration, zero device code / PIN forms — auto-connects over the authenticated `osmat-runner` channel.
  * Author: Tanner
  */
-import { useRef, useState, type RefObject } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import { Keyboard, Mouse, RotateCw, Touchpad } from 'lucide-react';
 import type { RunnerDesktopInputPayload, RunnerDesktopWindow } from '../lib/remoteDesktopClient';
 import {
@@ -255,6 +255,16 @@ export function RemoteDesktopMobileDock({
   const [sending, setSending] = useState(false);
   const composingRef = useRef(false);
   const lastCompEndRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (panel !== 'keys') {
+      composingRef.current = false;
+      lastCompEndRef.current = null;
+    }
+    return () => {
+      composingRef.current = false;
+      lastCompEndRef.current = null;
+    };
+  }, [panel]);
   const gesture = isEn ? { scroll: 'Scroll', direct: 'Touch', trackpad: 'Pad' } : { scroll: '滚动', direct: '直触', trackpad: '触控板' };
   return (
     <div className="rd-mobile-tools">
@@ -282,6 +292,10 @@ export function RemoteDesktopMobileDock({
               onCompositionEnd={(event) => {
                 composingRef.current = false;
                 lastCompEndRef.current = event.timeStamp;
+              }}
+              onBlur={() => {
+                composingRef.current = false;
+                lastCompEndRef.current = null;
               }}
               onKeyDown={(event) => {
                 if (

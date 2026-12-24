@@ -207,6 +207,60 @@ export function clearCachedRemoteSessionEvents(): void {
   bumpPromptTitleVersion();
 }
 
+export interface TaggedRemoteFrame {
+  runnerId: string;
+  hubSessionId: string;
+  targetKey: string;
+  frame: RemoteEventEnvelope;
+}
+
+export function flushTaggedRemoteFrames(
+  batch: readonly TaggedRemoteFrame[],
+  activeTarget: ActiveRemoteTarget | null,
+  activeEvents: RemoteEventEnvelope[],
+  globalCursor: number,
+): RemoteEventEnvelope[] | null {
+  if (batch.length === 0) return null;
+  const activeKey = activeTarget ? remoteSessionCacheKey(activeTarget.runnerId, activeTarget.hubSessionId) : null;
+  const grouped = new Map<string, { runnerId: string; hubSessionId: string; frames: RemoteEventEnvelope[] }>();
+  for (const item of batch) {
+    let group = grouped.get(item.targetKey);
+    if (!group) {
+      group = { runnerId: item.runnerId, hubSessionId: item.hubSessionId, frames: [] };
+      grouped.set(item.targetKey, group);
+    }
+    group.frames.push(item.frame);
+  }
+  let nextActiveEvents: RemoteEventEnvelope[] | null = null;
+  for (const [targetKey, group] of grouped) {
+    if (targetKey === activeKey) {
+      const cached = getCachedRemoteSessionEvents(group.runnerId, group.hubSessionId);
+      const next = mergeStreamFrames(cached, activeEvents, group.frames);
+      if (next !== activeEvents) {
+        // Preserve HTTP-verified cursorMeta.cursor so live SSE bursts never advance httpCursor past an unfetched snapshot.
+        setCachedRemoteSessionEvents(group.runnerId, group.hubSessionId, next, globalCursor, {
+          preserveHttpCursor: true,
+        });
+        nextActiveEvents = next;
+      }
+      continue;
+    }
+    const cached = peekRemoteSession({ runnerId: group.runnerId, hubSessionId: group.hubSessionId });
+    const baseEvents = cached?.events ?? [];
+    const next = mergeStreamFrames(cached, baseEvents, group.frames);
+    if (next !== baseEvents) {
+      setCachedRemoteSessionEvents(
+        group.runnerId,
+        group.hubSessionId,
+        next,
+        Math.max(cached?.cursor ?? 0, next.at(-1)?.cursor ?? 0),
+        { preserveHttpCursor: true },
+      );
+    }
+  }
+  return nextActiveEvents;
+}
+
 function recentSessions(sessions: readonly RemoteSessionInfo[], active: ActiveRemoteTarget | null) {
   const discovered = new Map<string, DiscoveryCandidate>();
   const bound: RemoteSession[] = [];
@@ -474,7 +528,7 @@ export function createRemotePreloader(source: HistorySource) {
   }
 
   function resync() {
-    for (const target of targets.values()) if (target.live) load(target);
+    for (const target of targets.values()) if (target.live) load(target, true);
   }
 
   return { update, accept, resync, warm, waitInFlight, clear: () => { queue.length = 0; for (const e of inFlight.values()) e.controller.abort(); inFlight.clear(); update([], null); } };

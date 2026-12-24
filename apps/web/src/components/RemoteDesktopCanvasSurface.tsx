@@ -31,6 +31,7 @@ import {
 } from '../lib/remoteDesktopInput';
 
 export interface RemoteDesktopSurfaceHandle {
+  cancelPendingInputs: () => void;
   releaseAllInputs: () => void;
   sendMouse: (action: VirtualMouseAction) => void;
 }
@@ -282,6 +283,7 @@ export function RemoteDesktopCanvasSurface({
   useImperativeHandle(
     surfaceControlRef,
     () => ({
+      cancelPendingInputs: resetPendingTouchState,
       releaseAllInputs,
       sendMouse: (action) => {
         const point = trackpadNormRef.current;
@@ -292,7 +294,7 @@ export function RemoteDesktopCanvasSurface({
         }
       },
     }),
-    [onSendInput, releaseAllInputs],
+    [onSendInput, releaseAllInputs, resetPendingTouchState],
   );
 
   const handleTouchStart = (e: ReactTouchEvent<HTMLCanvasElement>) => {

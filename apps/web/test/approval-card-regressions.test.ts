@@ -128,7 +128,8 @@ vi.mock('../src/utils/interactionPhysics', async (importOriginal) => {
 
 import { AgentHubApprovalCard } from '../src/components/AgentHubApprovalCard';
 import { AgentHubQuestionCard } from '../src/components/AgentHubQuestionCard';
-import type { RemotePendingApproval, RemotePendingQuestion, RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
+import type { RemoteDiscoveryCandidate, RemotePendingApproval, RemotePendingQuestion, RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
+import { classifyRemoteCommandResult } from '../src/lib/remoteCommandRetry';
 import { interventionKey, type GlobalRemoteApproval } from '../src/state/agentHubFsm';
 import { createTimerBag } from '../src/state/ephemeralStores';
 import { useAgentHubActions } from '../src/state/useAgentHubActions';
@@ -512,5 +513,271 @@ describe('Remote approval & question card submit guard, retry polling, cross-dev
     const treeDone = renderQuestion();
     expect(findElements(treeDone, (el) => el.type === 'form')[0]?.props['aria-busy']).toBe(false);
     unmountHarness(harness);
+  });
+
+  it('routes indeterminate and command_outcome_unknown approval receipts into pending polling and reuses stable client_cmd_id on same-decision retries', async () => {
+    vi.useFakeTimers();
+    const approval = makeApproval();
+    const key = interventionKey(approval.runnerId, approval.hubSessionId, approval.approvalId);
+    let globalApprovals: Record<string, GlobalRemoteApproval> = { [key]: approval };
+    const refreshSnapshot = vi.fn(async () => {});
+    const refreshActiveHistory = vi.fn(async () => {});
+    const timers = createTimerBag();
+    const runner = makeRunner();
+    const actionsHarness = createHookHarness();
+
+    const getActions = () => {
+      activeHarness = actionsHarness;
+      actionsHarness.cursor = 0;
+      const result = useAgentHubActions({
+        runners: [runner],
+        sessionsRef: { current: [makeSession()] },
+        navigationEpochRef: { current: 0 },
+        activeSession: makeSession(),
+        activeRunner: runner,
+        canonicalItems: [],
+        optimisticPrompts: [],
+        setOptimisticPrompts: vi.fn(),
+        setSessions: vi.fn(),
+        setActiveTarget: vi.fn(),
+        setControlPhase: vi.fn(),
+        setGlobalApprovals: (updater) => {
+          globalApprovals = typeof updater === 'function' ? updater(globalApprovals) : updater;
+        },
+        setGlobalQuestions: vi.fn(),
+        refreshSnapshot,
+        refreshActiveHistory,
+        idempotencyRef: { current: createIdempotencyGuard(1200) },
+        timersRef: { current: timers },
+        onToastRef: { current: vi.fn() },
+      });
+      activeHarness = null;
+      return result;
+    };
+
+    dispatchRemoteCommandMock
+      .mockResolvedValueOnce({ ok: false, errorCode: 'indeterminate', data: { receipt: { status: 'indeterminate' } } })
+      .mockResolvedValueOnce({ ok: false, errorCode: 'command_outcome_unknown', data: null })
+      .mockResolvedValueOnce({ ok: true, data: { receipt: { status: 'accepted', result: { approval_id: approval.approvalId } } } })
+      .mockResolvedValueOnce({ ok: false, errorCode: 'command_rejected', data: { receipt: { status: 'rejected', code: 'command_rejected' } } })
+      .mockResolvedValueOnce({ ok: false, errorCode: 'indeterminate', data: { receipt: { status: 'indeterminate' } } })
+      .mockResolvedValueOnce({ ok: false, errorCode: 'indeterminate', data: { receipt: { status: 'indeterminate' } } });
+
+    const actions = getActions();
+    const cardHarness = createHookHarness();
+    const cardProps = {
+      approval,
+      session: makeSession(),
+      agentHub: makeAgentHub({ resolveApproval: actions.resolveApproval, refreshSnapshot, refreshActiveHistory }),
+      isEn: true,
+    };
+    const renderCard = () => {
+      activeHarness = cardHarness;
+      cardHarness.cursor = 0;
+      const tree = AgentHubApprovalCard(cardProps);
+      flushEffects(cardHarness);
+      activeHarness = null;
+      return tree;
+    };
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    };
+
+    // 1. Indeterminate receipt transitions card to 'pending' (not 'failed'), triggers 'tick', and preserves cooldown.
+    const initialTree = renderCard();
+    const allowBtn = findElements(initialTree, (el) => el.type === 'button' && String(el.props.className).includes('btn-primary'))[0]!;
+    (allowBtn.props.onClick as () => void)();
+    await flushMicrotasks();
+
+    expect(triggerTactileFeedbackMock).toHaveBeenCalledWith('tick');
+    const firstCmdId = dispatchRemoteCommandMock.mock.calls[0]?.[4] as string;
+    expect(typeof firstCmdId).toBe('string');
+    expect(firstCmdId.length).toBeGreaterThan(0);
+
+    // Immediate duplicate call within 1200ms cooldown is suppressed by idempotency guard.
+    expect(await actions.resolveApproval(approval as RemotePendingApproval, true, 'runner-1')).toBe(false);
+    expect(dispatchRemoteCommandMock).toHaveBeenCalledTimes(1);
+
+    const pendingTree = renderCard();
+    expect(findElements(pendingTree, (el) => el.props.role === 'alert')).toHaveLength(0);
+    expect(findElements(pendingTree, (el) => el.props.role === 'status')).toHaveLength(1);
+
+    // Polling ticks every 3s and times out after 15s, re-enabling buttons.
+    vi.advanceTimersByTime(3000);
+    expect(refreshSnapshot).toHaveBeenCalled();
+    vi.advanceTimersByTime(12000);
+    const timedOutTree = renderCard();
+    expect(findElements(timedOutTree, (el) => el.props.role === 'alert')).toHaveLength(1);
+
+    // 2. Manual retry of same decision after 15s reuses the exact same client_cmd_id and stays pending on command_outcome_unknown.
+    const retryAllowBtn = findElements(timedOutTree, (el) => el.type === 'button' && String(el.props.className).includes('btn-primary'))[0]!;
+    (retryAllowBtn.props.onClick as () => void)();
+    await flushMicrotasks();
+    expect(dispatchRemoteCommandMock).toHaveBeenCalledTimes(2);
+    expect(dispatchRemoteCommandMock.mock.calls[1]?.[4]).toBe(firstCmdId);
+    expect(findElements(renderCard(), (el) => el.props.role === 'status')).toHaveLength(1);
+
+    // 3. Switching to Decline uses a distinct client_cmd_id; confirmation clears stored IDs and removes approval.
+    vi.advanceTimersByTime(15000);
+    const retryDeclineBtn = findElements(renderCard(), (el) => el.type === 'button' && String(el.props.className).includes('btn-subtle'))[0]!;
+    (retryDeclineBtn.props.onClick as () => void)();
+    await flushMicrotasks();
+    const declineCmdId = dispatchRemoteCommandMock.mock.calls[2]?.[4] as string;
+    expect(declineCmdId).not.toBe(firstCmdId);
+    expect(globalApprovals[key]).toBeUndefined();
+    expect(renderCard()).toBeNull();
+
+    // 4. Terminal rejection clears stored ID so subsequent retry gets a fresh client_cmd_id.
+    vi.advanceTimersByTime(2000);
+    expect(await actions.resolveApproval(approval as RemotePendingApproval, true, 'runner-1')).toBe(false);
+    const rejectedCmdId = dispatchRemoteCommandMock.mock.calls[3]?.[4] as string;
+    expect(rejectedCmdId).not.toBe(firstCmdId);
+
+    // 5. resetActionState clears pending stored IDs.
+    expect(await actions.resolveApproval(approval as RemotePendingApproval, true, 'runner-1')).toBe('pending');
+    const pendingBeforeResetId = dispatchRemoteCommandMock.mock.calls[4]?.[4] as string;
+    expect(pendingBeforeResetId).not.toBe(rejectedCmdId);
+    actions.resetActionState();
+    vi.advanceTimersByTime(2000);
+    expect(await actions.resolveApproval(approval as RemotePendingApproval, true, 'runner-1')).toBe('pending');
+    const afterResetId = dispatchRemoteCommandMock.mock.calls[5]?.[4] as string;
+    expect(afterResetId).not.toBe(pendingBeforeResetId);
+
+    unmountHarness(cardHarness);
+    timers.clearAll();
+  });
+
+  it('validates resolve_approval ownership in classifyRemoteCommandResult and isolates approval vs candidate idempotent IDs across incomplete acceptance, timeout retries, and account switch', async () => {
+    vi.useFakeTimers();
+    const cmd = { action: 'resolve_approval', approval_id: 'ap-1', approved: true };
+    const noQuestion = () => undefined;
+
+    // 1. Receipt ID mismatch in unified classifyRemoteCommandResult:
+    // - client_cmd_id mismatch -> indeterminate + command_outcome_unknown + data: null
+    expect(classifyRemoteCommandResult({
+      result: { ok: true, status: 200, data: { hub_session_id: 'hub-1', receipt: { status: 'accepted', client_cmd_id: 'cmd-other', result: { approval_id: 'ap-1' } } } },
+      command: cmd,
+      hubSessionId: 'hub-1',
+      clientCmdId: 'cmd-1',
+      deliveredQuestionId: noQuestion,
+    })).toMatchObject({ ok: false, data: null, errorCode: 'command_outcome_unknown', outcome: 'indeterminate', clientCmdId: 'cmd-1' });
+
+    // - hub_session_id or accepted approval_id mismatch -> approval_unconfirmed + data: null
+    expect(classifyRemoteCommandResult({
+      result: { ok: true, status: 200, data: { hub_session_id: 'hub-other', receipt: { status: 'accepted', client_cmd_id: 'cmd-1', result: { approval_id: 'ap-1' } } } },
+      command: cmd,
+      hubSessionId: 'hub-1',
+      clientCmdId: 'cmd-1',
+      deliveredQuestionId: noQuestion,
+    })).toMatchObject({ ok: false, data: null, errorCode: 'approval_unconfirmed', outcome: 'failed', clientCmdId: 'cmd-1' });
+    expect(classifyRemoteCommandResult({
+      result: { ok: true, status: 200, data: { hub_session_id: 'hub-1', receipt: { status: 'accepted', client_cmd_id: 'cmd-1', result: { approval_id: 'ap-other' } } } },
+      command: cmd,
+      hubSessionId: 'hub-1',
+      clientCmdId: 'cmd-1',
+      deliveredQuestionId: noQuestion,
+    })).toMatchObject({ ok: false, data: null, errorCode: 'approval_unconfirmed', outcome: 'failed', clientCmdId: 'cmd-1' });
+
+    // 2. Incomplete acceptance (HTTP 202 queued / running receipt) -> ok: true so resolveApproval enters 'pending' and keeps clientCmdId.
+    const queued202 = classifyRemoteCommandResult({
+      result: { ok: true, status: 202, data: { hub_session_id: 'hub-1', status: 'queued' } },
+      command: cmd,
+      hubSessionId: 'hub-1',
+      clientCmdId: 'cmd-1',
+      deliveredQuestionId: noQuestion,
+    });
+    expect(queued202).toMatchObject({ ok: true, status: 202, outcome: 'executed', clientCmdId: 'cmd-1' });
+    const running200 = classifyRemoteCommandResult({
+      result: { ok: true, status: 200, data: { hub_session_id: 'hub-1', receipt: { status: 'running', client_cmd_id: 'cmd-1' } } },
+      command: cmd,
+      hubSessionId: 'hub-1',
+      clientCmdId: 'cmd-1',
+      deliveredQuestionId: noQuestion,
+    });
+    expect(running200).toMatchObject({ ok: true, status: 200, outcome: 'executed', clientCmdId: 'cmd-1' });
+
+    // 3. Independent approvalCmdIdsRef vs candidateCmdIdsRef across incomplete acceptance, timeout retries, and account switch.
+    vi.stubGlobal('navigator', { onLine: false });
+    const runner = makeRunner();
+    const approval = makeApproval();
+    const candidate: RemoteDiscoveryCandidate = {
+      providerSessionId: '01950000-0000-7000-8000-000000000001',
+      provider: 'codex',
+      workspacePath: '/work',
+      title: 'Candidate Session',
+      executionState: 'idle',
+    };
+    const idempotency = createIdempotencyGuard(1200);
+    const connectionEpochRef = { current: 1 };
+    const timers = createTimerBag();
+    const actionsHarness = createHookHarness();
+    const getActions = () => {
+      activeHarness = actionsHarness;
+      actionsHarness.cursor = 0;
+      const res = useAgentHubActions({
+        runners: [runner],
+        sessionsRef: { current: [makeSession()] },
+        navigationEpochRef: { current: 0 },
+        connectionEpochRef,
+        activeSession: makeSession(),
+        activeRunner: runner,
+        canonicalItems: [],
+        optimisticPrompts: [],
+        setOptimisticPrompts: vi.fn(),
+        setSessions: vi.fn(),
+        setActiveTarget: vi.fn(),
+        setControlPhase: vi.fn(),
+        setGlobalApprovals: vi.fn(),
+        setGlobalQuestions: vi.fn(),
+        refreshSnapshot: vi.fn(async () => {}),
+        refreshActiveHistory: vi.fn(async () => {}),
+        idempotencyRef: { current: idempotency },
+        timersRef: { current: timers },
+        onToastRef: { current: vi.fn() },
+      });
+      activeHarness = null;
+      return res;
+    };
+
+    const actions = getActions();
+    dispatchRemoteCommandMock
+      .mockResolvedValueOnce(queued202)
+      .mockResolvedValueOnce(running200)
+      .mockResolvedValueOnce({ ok: false, status: 0, data: null, errorCode: 'command_outcome_unknown', outcome: 'indeterminate' })
+      .mockResolvedValueOnce({ ok: false, status: 0, data: null, errorCode: 'command_outcome_unknown', outcome: 'indeterminate' })
+      .mockResolvedValueOnce({ ok: false, status: 0, data: null, errorCode: 'command_outcome_unknown', outcome: 'indeterminate' })
+      .mockResolvedValueOnce({ ok: false, status: 0, data: null, errorCode: 'command_outcome_unknown', outcome: 'indeterminate' })
+      .mockResolvedValueOnce({ ok: false, status: 0, data: null, errorCode: 'command_outcome_unknown', outcome: 'indeterminate' });
+
+    // Approval: HTTP 202 queued -> running -> timeout retry all reuse the exact same approval client_cmd_id.
+    expect(await actions.resolveApproval(approval as RemotePendingApproval, true, 'runner-1')).toBe('pending');
+    const approvalCmdId = dispatchRemoteCommandMock.mock.calls[0]?.[4] as string;
+    vi.advanceTimersByTime(1500);
+    expect(await actions.resolveApproval(approval as RemotePendingApproval, true, 'runner-1')).toBe('pending');
+    expect(dispatchRemoteCommandMock.mock.calls[1]?.[4]).toBe(approvalCmdId);
+    vi.advanceTimersByTime(1500);
+    expect(await actions.resolveApproval(approval as RemotePendingApproval, true, 'runner-1')).toBe('pending');
+    expect(dispatchRemoteCommandMock.mock.calls[2]?.[4]).toBe(approvalCmdId);
+
+    // Candidate connect: timeout retry reuses its own candidate client_cmd_id, distinct from approvalCmdId.
+    expect(await actions.resumeCandidate(runner, candidate)).toBeNull();
+    const candCmdId = dispatchRemoteCommandMock.mock.calls[3]?.[4] as string;
+    expect(candCmdId).not.toBe(approvalCmdId);
+    vi.advanceTimersByTime(1500);
+    expect(await actions.resumeCandidate(runner, candidate)).toBeNull();
+    expect(dispatchRemoteCommandMock.mock.calls[4]?.[4]).toBe(candCmdId);
+
+    // 4. Account switch cleanup: resetActionState clears BOTH approvalCmdIdsRef and candidateCmdIdsRef.
+    connectionEpochRef.current += 1;
+    idempotency.clear();
+    actions.resetActionState();
+    expect(await actions.resolveApproval(approval as RemotePendingApproval, true, 'runner-1')).toBe('pending');
+    expect(await actions.resumeCandidate(runner, candidate)).toBeNull();
+    expect(dispatchRemoteCommandMock.mock.calls[5]?.[4]).not.toBe(approvalCmdId);
+    expect(dispatchRemoteCommandMock.mock.calls[6]?.[4]).not.toBe(candCmdId);
+
+    vi.unstubAllGlobals();
+    timers.clearAll();
   });
 });

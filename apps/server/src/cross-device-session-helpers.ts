@@ -47,7 +47,8 @@ export function validateAndEnrichReadSessionPage(
       message: 'Gateway returned an invalid session cursor.',
     };
   }
-  if (cursor < after) {
+  const isReset = body.reset === true;
+  if (cursor < after && !isReset) {
     return {
       ok: false,
       code: 'CURSOR_REGRESSION',
