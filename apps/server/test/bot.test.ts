@@ -94,7 +94,7 @@ describe('standing assistants', () => {
     remember('旧事一');
     await chat(bot.sessionId, '记一下');
     const { data: { bot: second } } = await send(`/v1/bots/${bot.id}/session`, 'POST', {});
-    const system = () => JSON.stringify((requests.at(-1) as unknown as { systemPrompt?: unknown; system?: unknown }).systemPrompt ?? (requests.at(-1) as unknown as { system?: unknown }).system);
+    const system = () => requests.at(-1)!.systemBlocks.join('\n');
     await chat(second.sessionId, '你好');
     expect(system()).toContain('旧事一');
     await send(`/v1/bots/${bot.id}/forget`, 'POST', { entry: '旧事一' });
