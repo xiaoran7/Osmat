@@ -50,9 +50,6 @@ const DevicesAndNodesPage = lazy(() =>
 const PromptSkillsMemoryPage = lazy(() =>
   (preloadContextPanel('prompts') as Promise<typeof import('./PromptSkillsMemoryPage')>).then((m) => ({ default: m.PromptSkillsMemoryPage })),
 );
-const TerminalAndPrivilegePage = lazy(() =>
-  (preloadContextPanel('terminal') as Promise<typeof import('./TerminalAndPrivilegePage')>).then((m) => ({ default: m.TerminalAndPrivilegePage })),
-);
 
 function ContextPanelSkeleton() {
   return (
@@ -123,8 +120,7 @@ export function OsmatContextSidebar({
   if (!store.rightSidebarOpen) return null;
 
   const tab: RightSidebarTabId =
-    (showMobileOnly && store.rightSidebarTab === 'terminal') ||
-    (isPlatformGateway && (store.rightSidebarTab === 'collab' || store.rightSidebarTab === 'prompts' || store.rightSidebarTab === 'devices' || store.rightSidebarTab === 'terminal'))
+    isPlatformGateway && (store.rightSidebarTab === 'collab' || store.rightSidebarTab === 'prompts' || store.rightSidebarTab === 'devices')
       ? 'overview'
       : store.rightSidebarTab;
   const isDrilled = tab !== 'overview';
@@ -133,7 +129,6 @@ export function OsmatContextSidebar({
     collab: t.tabCollab,
     review: t.tabReview,
     files: t.tabFiles,
-    terminal: t.tabTerminal,
     prompts: t.tabPrompts,
     devices: t.tabDevices,
   };
@@ -381,7 +376,6 @@ export function OsmatContextSidebar({
                       dovetPlugin={activeRemoteSession ? undefined : dovetPlugin}
                     />
                   ) : null}
-                  {mountedTab === 'terminal' && !showMobileOnly ? <div className="ctx-embedded-page"><TerminalAndPrivilegePage store={store} /></div> : null}
                   {mountedTab === 'prompts' ? <div className="ctx-embedded-page"><PromptSkillsMemoryPage store={store} isMobile={isMobile} /></div> : null}
                   {mountedTab === 'devices' ? <div className="ctx-embedded-page"><DevicesAndNodesPage store={store} agentHub={agentHub} /></div> : null}
                 </Suspense>

@@ -5,7 +5,6 @@
  * - Strictly `windowsHide: true` with bounded timeouts; returns honest `NO_ADB_DEVICE` when unplugged
  * Author: Tanner
  */
-import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
@@ -16,7 +15,12 @@ import type {
   PhoneScreenLaunchResult,
   PhoneScreenObserveResult,
 } from '@osmat/protocol';
-import { listConnectedAdbDevicesFast, type AdbCommandRunner } from './android-apk-inspector.js';
+import {
+  execAdbFile,
+  listConnectedAdbDevicesFast,
+  type AdbCommandRunner,
+  type AdbExecResult,
+} from './android-apk-inspector.js';
 
 export const NO_ADB_DEVICE_HINT =
   'No Android device connected over ADB. Connect USB/Wireless ADB or run directly on the Android client.';
@@ -49,6 +53,7 @@ export interface AdbExecutorOptions {
   skipAdbProbe?: boolean;
   adbBinPath?: string;
   adbRunner?: AdbCommandRunner;
+  signal?: AbortSignal;
 }
 
 let CACHED_ADB_BIN_PATH: string | null = null;
@@ -76,34 +81,26 @@ export async function runAdbCommand(
   args: string[],
   opts: AdbExecutorOptions = {},
   timeoutMs = ADB_EXEC_TIMEOUT_MS,
-): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  const command = resolveAdbBin(opts.adbBinPath);
-  if (opts.adbRunner) {
-    return opts.adbRunner({ command, args, windowsHide: true, timeoutMs });
+): Promise<AdbExecResult> {
+  if (opts.signal?.aborted) {
+    return { stdout: '', stderr: 'Command aborted', exitCode: 130, aborted: true, timedOut: false };
   }
-  return new Promise((resolveRun) => {
-    execFile(
-      command,
-      args,
-      { windowsHide: true, timeout: timeoutMs, maxBuffer: ADB_MAX_BUFFER },
-      (err, stdout, stderr) => {
-        const code = err && typeof (err as { code?: unknown }).code === 'number' ? Number((err as { code: number }).code) : err ? 1 : 0;
-        resolveRun({
-          stdout: typeof stdout === 'string' ? stdout : String(stdout ?? ''),
-          stderr: typeof stderr === 'string' ? stderr : err ? err.message : String(stderr ?? ''),
-          exitCode: code,
-        });
-      },
-    );
-  });
+  const command = resolveAdbBin(opts.adbBinPath);
+  return execAdbFile(
+    { command, args, windowsHide: true, timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) },
+    ADB_MAX_BUFFER,
+    opts.adbRunner,
+  );
 }
 
 export async function resolveOnlineAdbSerial(opts: AdbExecutorOptions = {}): Promise<string | null> {
+  if (opts.signal?.aborted) return null;
   if (opts.skipAdbProbe && !opts.adbRunner) return null;
   const devices = await listConnectedAdbDevicesFast({
     skipAdbProbe: false,
     adbBinPath: opts.adbBinPath,
     adbRunner: opts.adbRunner,
+    signal: opts.signal,
   });
   const online = devices.find((d) => d.state === 'device');
   return online ? online.serial : null;
@@ -232,13 +229,24 @@ export function createAdbPhoneHandlers(opts: AdbExecutorOptions = {}) {
     ...extra,
   });
 
+  const abortedResult = <T extends Record<string, unknown>>(extra: T) => ({
+    ok: false,
+    recoverable: true,
+    aborted: true,
+    code: 'ABORTED',
+    hint: 'Command aborted',
+    ...extra,
+  });
+
   return {
     async phoneScreenLaunch(params: {
       packageName: string;
       displayMode?: 'main_screen' | 'virtual_display';
     }): Promise<PhoneScreenLaunchResult | Record<string, unknown>> {
-      const serial = await resolveOnlineAdbSerial(opts);
       const displayMode = params.displayMode === 'main_screen' ? 'main_screen' : 'virtual_display';
+      if (opts.signal?.aborted) return abortedResult({ packageName: params.packageName, displayMode, status: 'aborted' });
+      const serial = await resolveOnlineAdbSerial(opts);
+      if (opts.signal?.aborted) return abortedResult({ packageName: params.packageName, displayMode, status: 'aborted' });
       if (!serial) return noDevice({ packageName: params.packageName, displayMode });
       if (!PKG_NAME_RE.test(params.packageName)) {
         return { ok: false, packageName: params.packageName, displayMode, status: 'invalid_package', hint: 'Invalid Android package name.' };
@@ -247,6 +255,9 @@ export function createAdbPhoneHandlers(opts: AdbExecutorOptions = {}) {
         ['-s', serial, 'shell', 'monkey', '-p', params.packageName, '-c', 'android.intent.category.LAUNCHER', '1'],
         opts,
       );
+      if (res.aborted || opts.signal?.aborted) {
+        return abortedResult({ packageName: params.packageName, displayMode: 'main_screen', displayId: 0, status: 'aborted' });
+      }
       return {
         ok: res.exitCode === 0,
         packageName: params.packageName,
@@ -261,13 +272,16 @@ export function createAdbPhoneHandlers(opts: AdbExecutorOptions = {}) {
       displayId?: number;
       includeScreenshot?: boolean;
     }): Promise<PhoneScreenObserveResult | Record<string, unknown>> {
+      if (opts.signal?.aborted) return abortedResult({ displayId: params.displayId ?? 0 });
       const serial = await resolveOnlineAdbSerial(opts);
+      if (opts.signal?.aborted) return abortedResult({ displayId: params.displayId ?? 0 });
       if (!serial) return noDevice({ displayId: params.displayId ?? 0 });
 
       const dump = await runAdbCommand(
         ['-s', serial, 'shell', 'rm -f /data/local/tmp/osmat_ui.xml && uiautomator dump /data/local/tmp/osmat_ui.xml >/dev/null 2>&1 && cat /data/local/tmp/osmat_ui.xml'],
         opts,
       );
+      if (dump.aborted || opts.signal?.aborted) return abortedResult({ displayId: params.displayId ?? 0 });
       if (dump.exitCode !== 0 || !dump.stdout.includes('<hierarchy')) {
         return {
           ok: false,
@@ -302,11 +316,14 @@ export function createAdbPhoneHandlers(opts: AdbExecutorOptions = {}) {
           hint: 'CashierHardFence triggered: payment/checkout screen blocked and handed off to physical main screen.',
         };
       }
+      if (opts.signal?.aborted) return abortedResult({ executedActions: [] });
       const serial = await resolveOnlineAdbSerial(opts);
+      if (opts.signal?.aborted) return abortedResult({ executedActions: [] });
       if (!serial) return noDevice({ executedActions: [] });
 
       const executed: string[] = [];
       for (const rawAct of params.actions) {
+        if (opts.signal?.aborted) return abortedResult({ executedActions: executed });
         const cleanAct = rawAct.replace(/[\r\n\0]+/g, ' ').trim();
         if (!cleanAct) continue;
 
@@ -349,6 +366,9 @@ export function createAdbPhoneHandlers(opts: AdbExecutorOptions = {}) {
         }
 
         const stepRes = await runAdbCommand(['-s', serial, 'shell', ...shellArgs], opts);
+        if (stepRes.aborted) {
+          return abortedResult({ executedActions: executed });
+        }
         if (stepRes.exitCode !== 0) {
           return { ok: false, recoverable: true, code: 'EXECUTION_FAILED', executedActions: executed, hint: stepRes.stderr.trim() || 'ADB input command failed.' };
         }
@@ -361,11 +381,16 @@ export function createAdbPhoneHandlers(opts: AdbExecutorOptions = {}) {
     async androidMediaControl(params: {
       action: AndroidMediaControlAction;
     }): Promise<AndroidMediaControlResult | Record<string, unknown>> {
+      if (opts.signal?.aborted) return abortedResult({ action: params.action, detail: 'Command aborted' });
       const serial = await resolveOnlineAdbSerial(opts);
+      if (opts.signal?.aborted) return abortedResult({ action: params.action, detail: 'Command aborted' });
       if (!serial) return noDevice({ action: params.action });
 
       if (params.action === 'status') {
         const res = await runAdbCommand(['-s', serial, 'shell', 'dumpsys', 'media_session'], opts);
+        if (res.aborted || opts.signal?.aborted) {
+          return abortedResult({ action: 'status', detail: 'Command aborted' });
+        }
         const playing = /state=PlaybackState\s*\{state=3\b/.test(res.stdout);
         const descMatch = /description=([^\r\n]+)/.exec(res.stdout);
         return {
@@ -389,6 +414,9 @@ export function createAdbPhoneHandlers(opts: AdbExecutorOptions = {}) {
                 : ['input', 'keyevent', '25'];
 
       const res = await runAdbCommand(['-s', serial, 'shell', ...cmdArgs], opts);
+      if (res.aborted || opts.signal?.aborted) {
+        return abortedResult({ action: params.action, detail: 'Command aborted' });
+      }
       return {
         ok: res.exitCode === 0,
         action: params.action,

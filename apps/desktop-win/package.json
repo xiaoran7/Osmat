@@ -1,6 +1,6 @@
 {
   "name": "@osmat/desktop-win",
-  "version": "2.10.7",
+  "version": "2.10.9",
   "private": true,
   "description": "Osmat Windows Lightweight Tauri v2 / WebView2 Host, Floor Job Zero-Orphan Cage & Non-Focus-Stealing Win32 Driver",
   "author": "Tanner",
