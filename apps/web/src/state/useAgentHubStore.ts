@@ -55,6 +55,7 @@ import {
 } from './useAgentHubActions';
 import { createAgentHubWakeController } from './agentHubWake';
 import { applyExplicitRemoteSelection } from './agentHubNativeHandoff';
+import { clearAllQuestionDrafts, pruneQuestionDraftsForRunners } from './questionDraftStore';
 
 export type {
   ActiveRemoteTarget, AgentHubControlPhase, AgentHubGatewayPhase, AgentHubGlobalStore,
@@ -182,6 +183,7 @@ export function useAgentHubStore(params: {
     pendingRefresh.current = null;
     clearCachedRemoteSessionEvents();
     clearAgentHubInsightsCache();
+    clearAllQuestionDrafts();
     backoffAttemptRef.current = 0;
     globalCursorRef.current = 0;
     snapshotCursorRef.current = 0;
@@ -235,6 +237,7 @@ export function useAgentHubStore(params: {
         if (nextRunners !== runnersRef.current) {
           runnersRef.current = nextRunners;
           setRunners(nextRunners);
+          pruneQuestionDraftsForRunners(nextRunners);
           writeCache({
             cachedAt: Date.now(),
             configured: true,
@@ -296,6 +299,7 @@ export function useAgentHubStore(params: {
       if (runnersChanged) {
         runnersRef.current = nextRunners;
         setRunners(nextRunners);
+        pruneQuestionDraftsForRunners(nextRunners);
       }
       if (sessionsChanged) {
         sessionsRef.current = nextSessions;

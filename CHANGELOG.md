@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 远端提问卡片草稿持久化、幂等重试与状态反馈对齐：新增 `apps/web/src/state/questionDraftStore.ts` 按 `questionAttemptKey` 持久化提问选项与自定义输入草稿，在切换会话、卡片卸载与 `host_lost` 断线重连期间保留用户输入，仅在确认送达、`already_resolved`、`question_resolved`、`turn/completed`、`hostGeneration` 变更以及 `resetConnection`/`resetActionState` 时清理；`answerQuestion` 返回结构化状态（`confirmed` / `pending` / `already_resolved` / `failed`）并在 `command_outcome_unknown`、`question_unconfirmed` 与 `indeterminate` 重试时沿用稳定 `client_cmd_id`（仅明确失败后修改回答才生成新 ID）；`AgentHubQuestionCard` 补齐离线状态（`role="status"`）、3 秒/15 秒有界对账轮询与行内失败提示（`role="alert"` / `.ah-opt-failed`）。
+
 - 修复本机直连（local-direct）在云端滞后时的三处 Codex 对账缺陷：`mergeDedupedRemoteSessions` 在权威本机绑定已接管（`control_connected: true`）或显式回报 `desktop_active: false` 时同步清理顶层与 `binding` 上陈旧的云端 `desktop_active: true`（杜绝 `control_connected: true` 与 `desktop_active: true` 并存）；在 `local-runner-merge.ts` 抽离共享能力投影辅助函数（`projectLocalRunnerCapabilities` / `mergeLocalRunnerHelloCapabilities`）并复用于 `enrichRemoteSessionsResponse` 的既有与新增 Runner 分支（同时保留云端 `workspace_labels` 与 `gateway_history`），避免既有 Runner 丢失 `codex_session_control`、`session_release`、`universal_preview`、`connect_initial_prompt`、`attach_running` 与 `codex_turn_steer`；`fetchLocalConversationSnapshotFallback` 将 `agent`/`unknown`/`remote` 等泛型占位提示视为空提示以继续执行绑定与候选推断，并对未命中候选的 Codex UUID 回退推断为 `codex`（不影响 Antigravity/ClaudeCode/ACP/Osmat）。
 
 ### 2026-12-23 · 修复 Codex 交接折叠作用域分隔符、释放后本机直连轮询与无 ID JSONL 尾部守卫

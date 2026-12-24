@@ -22,6 +22,7 @@ import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import { groupVisibleIntoTurns } from '../utils/chatViewportStage';
 import { readHistoryStart } from '../utils/experienceContinuity';
 import { interventionKey, questionAttemptKey, type MergedRemoteTranscriptItem } from '../state/agentHubFsm';
+import { setQuestionDraft, useQuestionDrafts } from '../state/questionDraftStore';
 import { localPageUrl } from '../utils/externalLinks';
 import { resolveHubApiUrl } from '../state/productApiClient';
 import { useOsmatChatViewportStage } from '../utils/useChatViewportStage';
@@ -88,6 +89,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const draftScopeKey = buildSessionDraftScopeKey(session, agentHub.draftScope);
   const [pageUrl, setPageUrl] = useState('');
   useEffect(() => setPageUrl(''), [sessionScopeKey, stageVisible]);
+  const questionDrafts = useQuestionDrafts();
 
   const showReasoning = chatPrefs?.showReasoning === true;
   const showToolActivity = chatPrefs?.showToolActivity !== false;
@@ -672,15 +674,23 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
               approval={approval} session={session} agentHub={agentHub} isEn={isEn} busy={interventionsBlocked} />
           ))}
 
-          {activePendingQuestions.map(question => (
-            <AgentHubQuestionCard
-              key={questionAttemptKey(session.runnerId, question)}
-              question={question}
-              busy={interventionsBlocked || resolvingIds.has(questionAttemptKey(session.runnerId, question))}
-              isEn={isEn}
-              onAnswer={answer => agentHub.answerQuestion(question, answer, session.runnerId)}
-            />
-          ))}
+          {activePendingQuestions.map(question => {
+            const attemptKey = questionAttemptKey(session.runnerId, question);
+            return (
+              <AgentHubQuestionCard
+                key={attemptKey}
+                question={question}
+                busy={interventionsBlocked || resolvingIds.has(attemptKey)}
+                offline={!agentHub.browserOnline || !session.online}
+                isEn={isEn}
+                draft={questionDrafts.get(attemptKey)}
+                onDraftChange={next => setQuestionDraft(attemptKey, next)}
+                refreshSnapshot={agentHub.refreshSnapshot}
+                refreshActiveHistory={agentHub.refreshActiveHistory}
+                onAnswer={answer => agentHub.answerQuestion(question, answer, session.runnerId)}
+              />
+            );
+          })}
         </div>
         <AgentHubComposerDock
           key={`${agentHub.endpointKey ?? '0'}:${session.runnerId}:${session.hubSessionId}`}
