@@ -98,18 +98,24 @@ export function buildTurnRenderBlocks(
     const grouped = groupConversationItems(buffer as ConversationItem[]);
     for (let i = 0; i < grouped.length; i += 1) {
       const g = grouped[i]!;
+      const isTailGroup = isTurnStreaming && isFinalFlush && i === grouped.length - 1;
       if (g.type === 'activity_group') {
+        const normalizedEntries = g.entries.map((entry, j) => {
+          if (entry.type !== 'thinking') return entry;
+          const keepLive = Boolean(entry.unclosed && isTailGroup && j === g.entries.length - 1);
+          return entry.unclosed === keepLive ? entry : { ...entry, unclosed: keepLive };
+        });
         if (!mergeAdjacent) {
-          for (let j = 0; j < g.entries.length; j += 1) {
-            const entry = g.entries[j]!;
+          for (let j = 0; j < normalizedEntries.length; j += 1) {
+            const entry = normalizedEntries[j]!;
             const entryKey = entry.type === 'thinking'
               ? `th:${entry.id || `${i}-${j}`}`
               : `t:${entry.item.id}`;
             pushActivity(entryKey, [entry]);
           }
         } else {
-          const key = `g:${g.entries[0]?.type === 'thinking' ? g.entries[0].id : g.entries[0]?.item.id ?? i}`;
-          pushActivity(key, g.entries);
+          const key = `g:${normalizedEntries[0]?.type === 'thinking' ? normalizedEntries[0].id : normalizedEntries[0]?.item.id ?? i}`;
+          pushActivity(key, normalizedEntries);
         }
         continue;
       }
@@ -120,7 +126,7 @@ export function buildTurnRenderBlocks(
       }
       if (g.item.kind === 'assistant') {
         const rawText = g.answerText !== undefined ? g.answerText : g.item.text;
-        const parsed = splitThinkingContent(rawText, isTurnStreaming && isFinalFlush && i === grouped.length - 1);
+        const parsed = splitThinkingContent(rawText, isTailGroup);
         const hasImages = Boolean(g.item.images && g.item.images.length > 0);
         if (parsed.thinking && !parsed.cleanText.trim() && !hasImages) {
           pushActivity(`th:${g.item.id}`, [{ type: 'thinking', id: `th:${g.item.id}`, text: parsed.thinking, unclosed: parsed.isThinkingLive }]);

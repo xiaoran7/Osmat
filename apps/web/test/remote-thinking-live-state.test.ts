@@ -225,4 +225,126 @@ describe('remote AgentHub thinking live state gating', () => {
     const multiIdle = renderMulti('idle');
     expect(multiIdle).not.toContain('remote-text-shimmer');
   });
+
+  it('keeps non-tail unclosed thinking entries static within an active streaming turn', () => {
+    // 1) [unclosed thinking, tool] in the same activity_group -> thinking is followed by a tool, so unclosed normalizes to false.
+    const thinkingThenTool: MergedRemoteTranscriptItem[] = [
+      { id: 'a1', kind: 'assistant', text: '<thinking>Plan before tool' },
+      { id: 't1', kind: 'tool', title: 'read_file', text: 'ok', status: 'running' },
+    ];
+    const blocksAfterTool = buildTurnRenderBlocks(thinkingThenTool, {
+      mergeAdjacentTools: true,
+      showReasoning: true,
+      showToolActivity: true,
+      isStreaming: true,
+    });
+    const actAfterTool = blocksAfterTool.find((b) => b.kind === 'activity');
+    expect(actAfterTool?.kind).toBe('activity');
+    if (actAfterTool?.kind === 'activity') {
+      const thinking = actAfterTool.entries.find((e) => e.type === 'thinking');
+      expect(thinking?.type === 'thinking' && thinking.unclosed).toBe(false);
+    }
+
+    // 2) [unclosed thinking A, assistant reply, unclosed thinking B] -> only tail thinking B stays unclosed: true.
+    const multiPhaseTurn: MergedRemoteTranscriptItem[] = [
+      { id: 'a1', kind: 'assistant', text: '<thinking>Earlier thought A' },
+      { id: 'a2', kind: 'assistant', text: 'Intermediate reply' },
+      { id: 'a3', kind: 'assistant', text: '<thinking>Tail thought B' },
+    ];
+    const multiPhaseBlocks = buildTurnRenderBlocks(multiPhaseTurn, {
+      mergeAdjacentTools: true,
+      showReasoning: true,
+      showToolActivity: true,
+      isStreaming: true,
+    });
+    const activityBlocks = multiPhaseBlocks.filter((b) => b.kind === 'activity');
+    expect(activityBlocks).toHaveLength(2);
+    expect(activityBlocks[0]?.entries[0]?.type === 'thinking' && activityBlocks[0].entries[0].unclosed).toBe(false);
+    expect(activityBlocks[1]?.entries[0]?.type === 'thinking' && activityBlocks[1].entries[0].unclosed).toBe(true);
+
+    // 3) [unclosed thinking A, system notice, unclosed thinking B] -> pre-system thinking A stays false, tail B stays true.
+    const systemSplitTurn: MergedRemoteTranscriptItem[] = [
+      { id: 'a1', kind: 'assistant', text: '<thinking>Before system' },
+      { id: 's1', kind: 'system', text: 'Notice', status: 'completed' },
+      { id: 'a2', kind: 'assistant', text: '<thinking>After system tail' },
+    ];
+    const systemSplitBlocks = buildTurnRenderBlocks(systemSplitTurn, {
+      mergeAdjacentTools: true,
+      showReasoning: true,
+      showToolActivity: true,
+      isStreaming: true,
+    });
+    const sysActivities = systemSplitBlocks.filter((b) => b.kind === 'activity');
+    expect(sysActivities).toHaveLength(2);
+    expect(sysActivities[0]?.entries[0]?.type === 'thinking' && sysActivities[0].entries[0].unclosed).toBe(false);
+    expect(sysActivities[1]?.entries[0]?.type === 'thinking' && sysActivities[1].entries[0].unclosed).toBe(true);
+
+    // 4) AgentHubActivityGroup directly given [unclosed thinking, tool] with isTurnActive=true must not shimmer.
+    const directGroupHtml = renderToStaticMarkup(
+      createElement(AgentHubActivityGroup, {
+        entries: [
+          { type: 'thinking', id: 'th-1', text: 'Pre-tool thought', unclosed: true },
+          { type: 'tool', item: { id: 't1', kind: 'tool', title: 'read_file', text: 'ok', status: 'running' } },
+        ],
+        isEn: false,
+        defaultExpanded: true,
+        isTurnActive: true,
+      }),
+    );
+    expect(directGroupHtml).toContain('思考过程');
+    expect(directGroupHtml).not.toContain('remote-text-shimmer');
+    expect(directGroupHtml).not.toContain('正在思考');
+
+    // 5) AgentHubMainStage active running turn: earlier unclosed thinking stays static while only tail thinking shimmers.
+    const activeMultiPhaseItems: MergedRemoteTranscriptItem[] = [
+      { id: 'u1', kind: 'user', text: 'Run multi-step task' },
+      { id: 'a1', kind: 'assistant', text: '<thinking>Earlier step thought' },
+      { id: 'a2', kind: 'assistant', text: 'Intermediate update' },
+      { id: 'a3', kind: 'assistant', text: '<thinking>Current tail thought' },
+    ];
+    const stageHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(AgentHubMainStage, {
+          agentHub: makeMainStageHub(activeMultiPhaseItems),
+          session: makeSession('running'),
+          isMobile: false,
+          chatPrefs: SHOW_REASONING_PREFS,
+        }),
+      ),
+    );
+    expect(
+      stageHtml.match(/class="cds-thinking-toggle"[^>]*><span class="cds-thinking-title">思考过程<\/span>/g)?.length ?? 0,
+    ).toBe(1);
+    expect(
+      stageHtml.match(/class="cds-thinking-toggle"[^>]*><span class="remote-text-shimmer">正在思考<\/span>/g)?.length ?? 0,
+    ).toBe(1);
+
+    // 6) Active running turn where unclosed thinking is followed by a system notice and reply -> zero thinking shimmers.
+    const settledBeforeReplyItems: MergedRemoteTranscriptItem[] = [
+      { id: 'u1', kind: 'user', text: 'Run task' },
+      { id: 'a1', kind: 'assistant', text: '<thinking>Earlier thought' },
+      { id: 's1', kind: 'system', text: 'System notice', status: 'completed' },
+      { id: 'a2', kind: 'assistant', text: 'Final answer in progress' },
+    ];
+    const noShimmerHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(AgentHubMainStage, {
+          agentHub: makeMainStageHub(settledBeforeReplyItems),
+          session: makeSession('running'),
+          isMobile: false,
+          chatPrefs: SHOW_REASONING_PREFS,
+        }),
+      ),
+    );
+    expect(
+      noShimmerHtml.match(/class="cds-thinking-toggle"[^>]*><span class="cds-thinking-title">思考过程<\/span>/g)?.length ?? 0,
+    ).toBe(1);
+    expect(
+      noShimmerHtml.match(/class="cds-thinking-toggle"[^>]*><span class="remote-text-shimmer">正在思考<\/span>/g)?.length ?? 0,
+    ).toBe(0);
+  });
 });
