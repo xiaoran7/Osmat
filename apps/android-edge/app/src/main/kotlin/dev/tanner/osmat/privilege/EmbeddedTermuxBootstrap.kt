@@ -14,7 +14,11 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.CopyOption
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 import java.security.DigestInputStream
@@ -50,9 +54,12 @@ class EmbeddedTermuxBootstrap(
 
     val prefixDir: File = File(filesRoot, "usr")
     val stagingDir: File = File(filesRoot, "usr-staging")
+    val backupDir: File = File(filesRoot, "usr-backup")
     val homeDir: File = File(filesRoot, "home")
     val tmpDir: File = File(prefixDir, "tmp")
     val expectedArchiveName: String = "bootstrap-$abiName.zip"
+
+    internal var directoryRenamer: (File, File) -> Boolean = File::renameTo
 
     private val installLock = Any()
     private val installingFlag = AtomicBoolean(false)
@@ -176,6 +183,9 @@ class EmbeddedTermuxBootstrap(
      * verifying `SHA256SUMS` and confining all `SYMLINKS.txt` link paths and targets inside staging.
      */
     fun ensureInstalled(): BootstrapStatus = synchronized(installLock) {
+        if (!prefixDir.exists() && backupDir.exists()) {
+            directoryRenamer(backupDir, prefixDir)
+        }
         if (isInstalled()) return@synchronized prepareInstalledPrefix()
 
         val stream = archiveStreamProvider(expectedArchiveName)
@@ -203,6 +213,7 @@ class EmbeddedTermuxBootstrap(
 
         try {
             if (stagingDir.exists()) stagingDir.deleteRecursively()
+            if (backupDir.exists()) backupDir.deleteRecursively()
             stagingDir.mkdirs()
 
             val symlinks = ArrayList<Pair<String, String>>()
@@ -295,18 +306,46 @@ class EmbeddedTermuxBootstrap(
             }
 
             repairPackageScripts(stagingDir)
-            if (prefixDir.exists()) prefixDir.deleteRecursively()
-            if (!stagingDir.renameTo(prefixDir)) {
-                throw IllegalStateException("Failed to atomically move ${stagingDir.absolutePath} -> ${prefixDir.absolutePath}")
-            }
+            swapStagingIntoPrefix()
             ensureHomeAndTmp()
+            if (resolveShellBinary() == null) {
+                lastErrorMessage =
+                    "Extracted $expectedArchiveName ($abiName) into ${prefixDir.absolutePath} without an executable bin/bash or bin/sh."
+                return@synchronized status()
+            }
             runSecondStageIfPresent()
             lastErrorMessage = null
         } catch (e: Exception) {
+            if (!prefixDir.exists() && backupDir.exists()) {
+                runCatching { directoryRenamer(backupDir, prefixDir) }
+            }
             runCatching { stagingDir.deleteRecursively() }
             lastErrorMessage = "Termux bootstrap extraction failed: ${e.message ?: e::class.java.simpleName}"
         }
         return@synchronized status()
+    }
+
+    private fun swapStagingIntoPrefix() {
+        var movedPrefixToBackup = false
+        if (prefixDir.exists()) {
+            if (!directoryRenamer(prefixDir, backupDir)) {
+                throw IllegalStateException(
+                    "Failed to back up ${prefixDir.absolutePath} -> ${backupDir.absolutePath}",
+                )
+            }
+            movedPrefixToBackup = true
+        }
+        if (!directoryRenamer(stagingDir, prefixDir)) {
+            if (movedPrefixToBackup && backupDir.exists() && !prefixDir.exists()) {
+                runCatching { directoryRenamer(backupDir, prefixDir) }
+            }
+            throw IllegalStateException(
+                "Failed to atomically move ${stagingDir.absolutePath} -> ${prefixDir.absolutePath}",
+            )
+        }
+        if (movedPrefixToBackup && backupDir.exists()) {
+            runCatching { backupDir.deleteRecursively() }
+        }
     }
 
     private fun prepareInstalledPrefix(): BootstrapStatus {
@@ -323,19 +362,20 @@ class EmbeddedTermuxBootstrap(
     // termux-tools can ship the stock app paths even when the binaries use our prefix.
     private fun repairPackageScripts(root: File) {
         val bin = File(root.canonicalFile, "bin")
+        val canonicalFilesRoot = filesRoot.canonicalFile
+        val cacheDir = File(canonicalFilesRoot.parentFile ?: canonicalFilesRoot, "cache")
         for (name in listOf("pkg", "termux-change-repo")) {
             val script = File(bin, name)
             if (!script.isFile || script.canonicalFile != script) continue
-            val text = script.readText()
+            val text = script.readText(StandardCharsets.UTF_8)
             if (!text.startsWith("#!")) continue
-            val updated = text.replace("/data/data/com.termux/files/usr/", prefixDir.absolutePath + "/")
-                .replace("/data/data/com.termux/cache/", File(filesRoot.parentFile, "cache").absolutePath + "/")
+            val updated = rewriteStockTermuxPaths(text, prefixDir.absolutePath, cacheDir.absolutePath)
             if (updated == text) continue
             val temp = File.createTempFile(name, ".tmp", bin)
             try {
-                temp.writeText(updated)
+                temp.writeText(updated, StandardCharsets.UTF_8)
                 applyExecutablePermissions(temp)
-                Files.move(temp.toPath(), script.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                moveWithAtomicFallback(temp.toPath(), script.toPath())
             } finally {
                 temp.delete()
             }
@@ -424,10 +464,12 @@ class EmbeddedTermuxBootstrap(
                 (relPath.endsWith(".postinst") || relPath.endsWith(".preinst") ||
                     relPath.endsWith(".prerm") || relPath.endsWith(".postrm")))
 
+    private fun isAndroidOsAvailable(): Boolean = runCatching { Os.getpid() }.getOrDefault(0) > 0
+
     private fun applyExecutablePermissions(file: File) {
-        val ok = runCatching {
+        val ok = isAndroidOsAvailable() && runCatching {
             Os.chmod(file.absolutePath, 0b111_000_000)
-            true
+            file.canExecute()
         }.getOrDefault(false)
         if (!ok) {
             file.setReadable(true, true)
@@ -437,15 +479,16 @@ class EmbeddedTermuxBootstrap(
     }
 
     private fun createPosixSymlink(target: String, linkFile: File, stagingCanonical: File) {
-        val androidOk = runCatching {
+        val linkPath = linkFile.toPath()
+        val androidOk = isAndroidOsAvailable() && runCatching {
             Os.symlink(target, linkFile.absolutePath)
-            true
+            Files.exists(linkPath, LinkOption.NOFOLLOW_LINKS)
         }.getOrDefault(false)
         if (androidOk) return
 
         val nioOk = runCatching {
-            Files.createSymbolicLink(Paths.get(linkFile.absolutePath), Paths.get(target))
-            true
+            Files.createSymbolicLink(linkPath, Paths.get(target))
+            Files.exists(linkPath, LinkOption.NOFOLLOW_LINKS)
         }.getOrDefault(false)
         if (nioOk) return
 
@@ -456,7 +499,7 @@ class EmbeddedTermuxBootstrap(
         }
         if (isInsideDir(stagingCanonical, resolvedTarget) && resolvedTarget.isFile) {
             resolvedTarget.copyTo(linkFile, overwrite = true)
-            linkFile.setExecutable(true, true)
+            applyExecutablePermissions(linkFile)
         }
     }
 
@@ -470,7 +513,111 @@ class EmbeddedTermuxBootstrap(
         const val STATE_ARCHIVE_MISSING = "BOOTSTRAP_ARCHIVE_MISSING"
         const val STATE_FAILED = "FAILED"
 
+        private const val STOCK_TERMUX_USR_PREFIX = "/data/data/com.termux/files/usr/"
+        private const val STOCK_TERMUX_CACHE_PREFIX = "/data/data/com.termux/cache/"
         private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
+
+        internal fun moveWithAtomicFallback(
+            source: Path,
+            target: Path,
+            mover: (Path, Path, Array<out CopyOption>) -> Path = { s, t, opts -> Files.move(s, t, *opts) },
+        ) {
+            try {
+                mover(source, target, arrayOf(StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING))
+            } catch (_: AtomicMoveNotSupportedException) {
+                mover(source, target, arrayOf(StandardCopyOption.REPLACE_EXISTING))
+            }
+        }
+
+        internal fun rewriteStockTermuxPaths(text: String, prefixRoot: String, cacheRoot: String): String {
+            if (!text.contains(STOCK_TERMUX_USR_PREFIX) && !text.contains(STOCK_TERMUX_CACHE_PREFIX)) return text
+            val usrRepl = "$prefixRoot/"
+            val cacheRepl = "$cacheRoot/"
+            val out = StringBuilder(text.length + 64)
+            var idx = 0
+            var lineIndex = 0
+            while (idx < text.length) {
+                val nl = text.indexOf('\n', idx)
+                val lineEnd = if (nl >= 0) nl + 1 else text.length
+                val line = text.substring(idx, lineEnd)
+                if (lineIndex == 0 && line.startsWith("#!")) {
+                    out.append(line.replace(STOCK_TERMUX_USR_PREFIX, usrRepl).replace(STOCK_TERMUX_CACHE_PREFIX, cacheRepl))
+                } else {
+                    rewriteLine(line, usrRepl, cacheRepl, out)
+                }
+                idx = lineEnd
+                lineIndex++
+            }
+            return out.toString()
+        }
+
+        private fun rewriteLine(line: String, usrRepl: String, cacheRepl: String, out: StringBuilder) {
+            var quote = '\u0000'
+            var escaped = false
+            var i = 0
+            while (i < line.length) {
+                if (!escaped) {
+                    val stockPrefix = when {
+                        line.startsWith(STOCK_TERMUX_USR_PREFIX, i) -> STOCK_TERMUX_USR_PREFIX
+                        line.startsWith(STOCK_TERMUX_CACHE_PREFIX, i) -> STOCK_TERMUX_CACHE_PREFIX
+                        else -> null
+                    }
+                    if (stockPrefix != null) {
+                        val repl = if (stockPrefix == STOCK_TERMUX_USR_PREFIX) usrRepl else cacheRepl
+                        val afterPrefix = i + stockPrefix.length
+                        when {
+                            quote == '\'' -> {
+                                out.append(repl.replace("'", "'\\''"))
+                                i = afterPrefix
+                            }
+                            quote == '"' -> {
+                                out.append(escapeForDoubleQuotes(repl))
+                                i = afterPrefix
+                            }
+                            !needsShellQuoting(repl) -> {
+                                out.append(repl)
+                                i = afterPrefix
+                            }
+                            else -> {
+                                var end = afterPrefix
+                                while (end < line.length && !isUnquotedTokenBoundary(line[end])) end++
+                                out.append('"')
+                                out.append(escapeForDoubleQuotes(repl))
+                                out.append(line, afterPrefix, end)
+                                out.append('"')
+                                i = end
+                            }
+                        }
+                        continue
+                    }
+                }
+                val ch = line[i]
+                out.append(ch)
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\' && quote != '\'') {
+                    escaped = true
+                } else if (quote == '\u0000' && (ch == '\'' || ch == '"')) {
+                    quote = ch
+                } else if (quote == ch) {
+                    quote = '\u0000'
+                }
+                i++
+            }
+        }
+
+        private fun needsShellQuoting(path: String): Boolean =
+            path.any { it.isWhitespace() || it in "\"'\\$`|&;<>()?*[]#~!" }
+
+        private fun escapeForDoubleQuotes(value: String): String = buildString(value.length) {
+            for (ch in value) {
+                if (ch == '\\' || ch == '"' || ch == '$' || ch == '`') append('\\')
+                append(ch)
+            }
+        }
+
+        private fun isUnquotedTokenBoundary(ch: Char): Boolean =
+            ch.isWhitespace() || ch in ";|&<>()\"'`}"
 
         internal fun parseExpectedSha256(sha256SumsText: String, archiveName: String): String? {
             for (rawLine in sha256SumsText.lineSequence()) {
