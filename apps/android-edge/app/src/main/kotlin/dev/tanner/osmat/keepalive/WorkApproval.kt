@@ -43,7 +43,10 @@ data class WorkApproval(
             val request = if (turn.isNotBlank()) {
                 candidates.firstOrNull { it.text("turn_id") == turn }
             } else {
-                candidates.singleOrNull()
+                candidates.singleOrNull() ?: candidates.takeIf { list ->
+                    val sharedTurn = list.firstOrNull()?.text("turn_id").orEmpty()
+                    sharedTurn.isNotBlank() && list.all { it.text("turn_id") == sharedTurn }
+                }?.first()
             } ?: return null
             val resolvedTurn = turn.ifBlank { request.text("turn_id") }
             return WorkApproval(

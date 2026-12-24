@@ -13,7 +13,7 @@ import {
   type ReactNode,
 } from 'react';
 import { useHoverIntent } from '../utils/interactionPhysics';
-import { registerOverlayBackHandler } from './Primitives';
+import { registerOverlayBackHandler } from '../utils/overlayBackStack';
 
 export interface UseHoverTooltipOptions {
   disabled?: boolean;
@@ -46,7 +46,7 @@ export function useHoverTooltip(options?: UseHoverTooltipOptions) {
   const disabled = options?.disabled ?? false;
   const openDelayMs = options?.openDelayMs ?? 0;
   const closeDelayMs = options?.closeDelayMs ?? 200;
-  const { open, scheduleOpen, scheduleClose, openImmediately, closeImmediately } = useHoverIntent({
+  const { open, scheduleOpen, scheduleClose, openImmediately, closeImmediately, toggleImmediately } = useHoverIntent({
     openDelayMs,
     closeDelayMs,
   });
@@ -68,6 +68,12 @@ export function useHoverTooltip(options?: UseHoverTooltipOptions) {
     }
     closeImmediately();
   }, [closeImmediately]);
+
+  const toggle = useCallback(() => {
+    if (disabled) return;
+    suppressedRef.current = false;
+    toggleImmediately();
+  }, [disabled, toggleImmediately]);
 
   useEffect(() => {
     if (!isOpen || typeof window === 'undefined') return;
@@ -134,6 +140,7 @@ export function useHoverTooltip(options?: UseHoverTooltipOptions) {
     tooltipProps,
     closeImmediately,
     dismiss,
+    toggle,
   };
 }
 

@@ -98,6 +98,29 @@ export function resolveDeviceFilter(params: {
   return selectedRunnerId;
 }
 
+export function isSidebarScopeHydrating(params: {
+  loading: boolean;
+  device: string;
+  runners: readonly Pick<RemoteRunnerInfo, 'id' | 'online' | 'localDirect' | 'discoveryPending'>[];
+  hydratingRunnerIds?: ReadonlySet<string>;
+  showArchived?: boolean;
+  showPinned?: boolean;
+}): boolean {
+  if (params.showArchived || params.showPinned) return false;
+  const isRunnerHydrating = (runner: Pick<RemoteRunnerInfo, 'id' | 'online' | 'discoveryPending'>): boolean =>
+    Boolean(runner.online && (runner.discoveryPending || params.hydratingRunnerIds?.has(runner.id)));
+  if (params.device === LOCAL_DEVICE) {
+    const localRunner = params.runners.find((runner) => runner.localDirect);
+    return localRunner ? isRunnerHydrating(localRunner) : false;
+  }
+  if (params.device === 'all') {
+    return params.loading || params.runners.some(isRunnerHydrating);
+  }
+  const selected = params.runners.find((runner) => runner.id === params.device);
+  if (!selected) return params.loading;
+  return selected.online && (params.loading || isRunnerHydrating(selected));
+}
+
 export function conversationSelectionKey(item: Conversation): string {
   return item.kind !== 'local' && item.providerSessionId
     ? [item.runnerId, item.providerSessionId.toLowerCase()].join('/')

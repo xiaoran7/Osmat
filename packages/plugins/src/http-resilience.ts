@@ -24,6 +24,34 @@ export const OSMAT_FRESH_SOCKET_SYMBOL = Symbol.for('osmat.freshSocket');
 
 export const RETRYABLE_TRANSIENT_HTTP_STATUSES = new Set([408, 429, 502, 503, 504, 520, 522, 524, 529]);
 
+export const DEFAULT_RETRY_AFTER_CAP_MS = 300_000;
+
+const NUMERIC_RETRY_AFTER_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
+
+/**
+ * Parses an RFC 9110 `Retry-After` header (delta-seconds or HTTP-date) into relative milliseconds
+ * on the local clock, clamped to `[0, maxDelayMs]`. Returns `null` when missing or malformed.
+ */
+export function parseRetryAfterMs(
+  retryAfterHeader?: string | null,
+  maxDelayMs = DEFAULT_RETRY_AFTER_CAP_MS,
+  nowMs = Date.now(),
+): number | null {
+  const trimmed = retryAfterHeader?.trim();
+  if (!trimmed) return null;
+  const cap = Number.isFinite(maxDelayMs) ? Math.max(0, Math.round(maxDelayMs)) : DEFAULT_RETRY_AFTER_CAP_MS;
+  if (NUMERIC_RETRY_AFTER_RE.test(trimmed)) {
+    const secs = Number(trimmed);
+    if (!Number.isFinite(secs) || secs < 0) return null;
+    return Math.min(cap, Math.round(secs * 1000));
+  }
+  const when = Date.parse(trimmed);
+  if (!Number.isFinite(when)) return null;
+  const delta = when - nowMs;
+  if (delta <= 0) return 0;
+  return Math.min(cap, Math.round(delta));
+}
+
 /** Parses RFC 9110 `Retry-After` (delta seconds or HTTP-date) and applies exponential backoff with equal jitter. */
 export function computeRetryDelayMs(
   attempt: number,
@@ -31,16 +59,9 @@ export function computeRetryDelayMs(
   retryAfterHeader?: string | null,
   maxDelayMs = 10_000,
 ): number {
-  const trimmed = retryAfterHeader?.trim();
-  if (trimmed) {
-    const secs = Number(trimmed);
-    if (Number.isFinite(secs) && secs >= 0) {
-      return Math.min(maxDelayMs, Math.max(50, Math.round(secs * 1000)));
-    }
-    const when = Date.parse(trimmed);
-    if (Number.isFinite(when)) {
-      return Math.min(maxDelayMs, Math.max(50, when - Date.now()));
-    }
+  const parsedRetryAfter = parseRetryAfterMs(retryAfterHeader, maxDelayMs);
+  if (parsedRetryAfter !== null) {
+    return Math.min(maxDelayMs, Math.max(50, parsedRetryAfter));
   }
   if (baseDelayMs <= 0) return 0;
   const cap = Math.min(maxDelayMs, baseDelayMs * 2 ** Math.max(0, attempt));
