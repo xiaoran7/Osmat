@@ -1,23 +1,27 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
+  DagNodeState,
   ModelDescriptor,
   OsmatDiyProfile,
   SessionTreeEntry
 } from '@osmat/protocol';
 import {
   PI_CORE_TOOLS,
+  advanceDagFrontier,
   analyzeTaskPrompt,
   buildInteractiveRunTrace,
   buildPiSystemDelta,
   checkNoSleepPollingCommand,
   computeLineHash2,
   escalateDagNode,
+  finalizeDagNodes,
   formatHashlines,
   parseEscalationSignal,
   planFrontierDag,
   projectSessionBranch,
   routeTaskAndModel,
   streamLiveOrSimulatedTurn,
+  unskipDownstreamDagNodes,
   verifyAndApplyHashlineEdit,
   verifyClaimReceipt,
   verifyReadBeforeWriteLock
@@ -252,6 +256,64 @@ describe('@osmat/harness — Clean-room Hashline, Guards & Claim-Receipt', () =>
     expect(verified.verificationRanAfterLastEdit).toBe(true);
     expect(verified.lastEditEntryId).toBe('e2');
   });
+
+  it('pairs non-adjacent/interleaved shell receipts, rejects unpaired/running calls, and treats isError as exit 1', () => {
+    const editEntry: SessionTreeEntry = {
+      id: 'ed1', parentId: null, timestamp: '2026-12-23T00:00:00Z', harnessMode: 'omo-guarded',
+      kind: 'tool_result', toolName: 'edit_file', toolStatus: 'completed', diffStat: { additions: 1, deletions: 1 }
+    };
+
+    // 1. Interleaved failed verification paired by toolCallId (followed by a passing non-verify shell call)
+    const interleavedById = verifyClaimReceipt('修复完毕，测试通过！', [
+      editEntry,
+      { id: 'c1', parentId: 'ed1', timestamp: '2026-12-23T00:00:01Z', harnessMode: 'omo-guarded', kind: 'tool_call', toolCallId: 'call-test', toolName: 'exec_shell', toolInput: { command: 'npm test' } },
+      { id: 'c2', parentId: 'c1', timestamp: '2026-12-23T00:00:02Z', harnessMode: 'omo-guarded', kind: 'tool_call', toolCallId: 'call-status', toolName: 'exec_shell', toolInput: { command: 'git status' } },
+      { id: 'r1', parentId: 'c2', timestamp: '2026-12-23T00:00:03Z', harnessMode: 'omo-guarded', kind: 'tool_result', toolCallId: 'call-test', toolName: 'exec_shell', toolStatus: 'failed', content: '1 spec failed' },
+      { id: 'r2', parentId: 'r1', timestamp: '2026-12-23T00:00:04Z', harnessMode: 'omo-guarded', kind: 'tool_result', toolCallId: 'call-status', toolName: 'exec_shell', toolStatus: 'completed', content: 'clean' }
+    ]);
+    expect(interleavedById.passed).toBe(false);
+    expect(interleavedById.lastVerifyCommand).toBe('npm test');
+    expect(interleavedById.lastVerifyExitCode).toBe(1);
+
+    // 2. Non-adjacent failed verification without toolCallId paired by most recent compatible toolName
+    const interleavedNoId = verifyClaimReceipt('全部通过！', [
+      editEntry,
+      { id: 'c3', parentId: 'ed1', timestamp: '2026-12-23T00:00:01Z', harnessMode: 'omo-guarded', kind: 'tool_call', toolName: 'bash', toolInput: { command: 'npx vitest run' } },
+      { id: 'rd', parentId: 'c3', timestamp: '2026-12-23T00:00:02Z', harnessMode: 'omo-guarded', kind: 'tool_result', toolName: 'read_file', toolStatus: 'completed', content: 'file text' },
+      { id: 'r3', parentId: 'rd', timestamp: '2026-12-23T00:00:03Z', harnessMode: 'omo-guarded', kind: 'tool_result', toolName: 'bash', toolStatus: 'failed', content: 'AssertionError' }
+    ]);
+    expect(interleavedNoId.passed).toBe(false);
+    expect(interleavedNoId.lastVerifyCommand).toBe('npx vitest run');
+    expect(interleavedNoId.lastVerifyExitCode).toBe(1);
+
+    // 3. Unpaired tool_call or running-only tool_result cannot prove verification passed
+    const unpaired = verifyClaimReceipt('验证通过！', [
+      editEntry,
+      { id: 'c4', parentId: 'ed1', timestamp: '2026-12-23T00:00:01Z', harnessMode: 'omo-guarded', kind: 'tool_call', toolCallId: 'call-unpaired', toolName: 'bash', toolInput: { command: 'npm test' }, toolStatus: 'completed' }
+    ]);
+    expect(unpaired.passed).toBe(false);
+    expect(unpaired.verificationRanAfterLastEdit).toBe(false);
+    expect(unpaired.lastVerifyCommand).toBeUndefined();
+
+    const runningOnly = verifyClaimReceipt('验证通过！', [
+      editEntry,
+      { id: 'c5', parentId: 'ed1', timestamp: '2026-12-23T00:00:01Z', harnessMode: 'omo-guarded', kind: 'tool_call', toolCallId: 'call-run', toolName: 'bash', toolInput: { command: 'npm test' } },
+      { id: 'r5', parentId: 'c5', timestamp: '2026-12-23T00:00:02Z', harnessMode: 'omo-guarded', kind: 'tool_result', toolCallId: 'call-run', toolName: 'bash', toolStatus: 'running', content: 'running...' }
+    ]);
+    expect(runningOnly.passed).toBe(false);
+    expect(runningOnly.verificationRanAfterLastEdit).toBe(false);
+    expect(runningOnly.lastVerifyCommand).toBeUndefined();
+
+    // 4. isError === true infers exit code 1 even without failed toolStatus or exitCode text
+    const isErrorOnly = verifyClaimReceipt('All tests pass.', [
+      editEntry,
+      { id: 'c6', parentId: 'ed1', timestamp: '2026-12-23T00:00:01Z', harnessMode: 'omo-guarded', kind: 'tool_call', toolCallId: 'call-err', toolName: 'exec_shell', toolInput: { command: 'npm run typecheck' } },
+      { id: 'r6', parentId: 'c6', timestamp: '2026-12-23T00:00:02Z', harnessMode: 'omo-guarded', kind: 'tool_result', toolCallId: 'call-err', toolName: 'exec_shell', toolStatus: 'completed', isError: true, content: 'TS2322 type mismatch' }
+    ]);
+    expect(isErrorOnly.passed).toBe(false);
+    expect(isErrorOnly.lastVerifyCommand).toBe('npm run typecheck');
+    expect(isErrorOnly.lastVerifyExitCode).toBe(1);
+  });
 });
 
 describe('@osmat/harness — Pi SystemDelta, Session Branch Projection & Frontier DAG', () => {
@@ -348,6 +410,66 @@ describe('@osmat/harness — Pi SystemDelta, Session Branch Projection & Frontie
     expect(origin?.residency).toBe('persisted_only');
     expect(escalated.some((n) => n.category === 'deep-high' && n.status === 'running')).toBe(true);
     expect(escalated.filter((n) => n.residency === 'resident').length).toBeLessThanOrEqual(2);
+  });
+
+  it('propagates transitive skip in non-topological order before computing maxResident, and supports finalizeDagNodes / unskipDownstreamDagNodes', () => {
+    const base = (id: string, dependsOn: string[], status: DagNodeState['status'], residency: DagNodeState['residency']): DagNodeState => ({
+      id,
+      title: id,
+      category: 'quick',
+      assignedModel: FRONTIER_MODEL.id,
+      dependsOn,
+      status,
+      residency,
+    });
+
+    // Reverse topological order: d -> c -> b -> a (failed), plus independent ready branches r1, r2, r3
+    const nonTopo: DagNodeState[] = [
+      base('d', ['c'], 'pending', 'queued'),
+      base('c', ['b'], 'ready', 'resident'),
+      base('b', ['a'], 'pending', 'queued'),
+      base('a', [], 'failed', 'resident'),
+      base('r1', [], 'pending', 'queued'),
+      base('r2', [], 'pending', 'queued'),
+      base('r3', [], 'pending', 'queued'),
+    ];
+
+    const advanced = advanceDagFrontier(nonTopo, 2);
+    const byId = new Map(advanced.map((n) => [n.id, n]));
+    expect(byId.get('a')?.residency).toBe('persisted_only');
+    expect(byId.get('b')).toMatchObject({ status: 'skipped', residency: 'persisted_only' });
+    expect(byId.get('c')).toMatchObject({ status: 'skipped', residency: 'persisted_only' });
+    expect(byId.get('d')).toMatchObject({ status: 'skipped', residency: 'persisted_only' });
+    // Skipped nodes do not consume maxResident slots; exactly 2 independent ready nodes become resident
+    expect(byId.get('r1')).toMatchObject({ status: 'ready', residency: 'resident' });
+    expect(byId.get('r2')).toMatchObject({ status: 'ready', residency: 'resident' });
+    expect(byId.get('r3')).toMatchObject({ status: 'ready', residency: 'queued' });
+    expect(advanced.filter((n) => n.residency === 'resident')).toHaveLength(2);
+
+    // unskipDownstreamDagNodes restores multi-hop skipped chain without altering root or unrelated nodes
+    const unskipped = unskipDownstreamDagNodes(
+      advanced.map((n) => (n.id === 'b' ? { ...n, status: 'running', residency: 'resident' } : n)),
+      'b',
+    );
+    const unskippedById = new Map(unskipped.map((n) => [n.id, n]));
+    expect(unskippedById.get('b')).toMatchObject({ status: 'running', residency: 'resident' });
+    expect(unskippedById.get('c')).toMatchObject({ status: 'pending', residency: 'queued' });
+    expect(unskippedById.get('d')).toMatchObject({ status: 'pending', residency: 'queued' });
+    expect(unskippedById.get('a')).toMatchObject({ status: 'failed', residency: 'persisted_only' });
+
+    // finalizeDagNodes converts running -> failed, pending/ready -> skipped on failed/aborted, and releases residency
+    const finalizedAborted = finalizeDagNodes(unskipped, 'aborted');
+    expect(finalizedAborted.every((n) => n.residency === 'persisted_only')).toBe(true);
+    expect(finalizedAborted.find((n) => n.id === 'b')?.status).toBe('failed');
+    expect(finalizedAborted.find((n) => n.id === 'c')?.status).toBe('skipped');
+    expect(finalizedAborted.find((n) => n.id === 'd')?.status).toBe('skipped');
+    expect(finalizedAborted.find((n) => n.id === 'r1')?.status).toBe('skipped');
+
+    const finalizedCompleted = finalizeDagNodes(unskipped, 'completed');
+    expect(finalizedCompleted.every((n) => n.residency === 'persisted_only')).toBe(true);
+    expect(finalizedCompleted.find((n) => n.id === 'a')?.status).toBe('failed');
+    expect(finalizedCompleted.find((n) => n.id === 'b')?.status).toBe('completed');
+    expect(finalizedCompleted.find((n) => n.id === 'c')?.status).toBe('completed');
   });
 });
 

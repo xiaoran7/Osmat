@@ -141,3 +141,69 @@ it.each(['interrupt', 'prompt'])('uses live control state on %s failure and igno
   expect(state.phase).toBe(startsControlled ? 'controlled' : 'readonly');
   expect(fetchMock).toHaveBeenCalledTimes(2);
 });
+
+it('does not resurrect answered questions from activePendingQuestions and only enriches matching live entries', () => {
+  const activeTarget = { runnerId: 'a', hubSessionId: 'hub' };
+  expect(mergeGlobalPendingQuestions({}, activeTarget, [question], new Map())).toEqual([]);
+
+  const liveKey = JSON.stringify(['a', 'hub', 'same']);
+  const liveGlobal = { [liveKey]: { ...question, runnerId: 'a' } };
+  const enriched = mergeGlobalPendingQuestions(
+    liveGlobal,
+    activeTarget,
+    [{ ...question, header: 'Step 1' }],
+    new Map([['a::hub', 'Session A']]),
+  );
+  expect(enriched).toEqual([{ ...question, runnerId: 'a', header: 'Step 1', sessionTitle: 'Session A' }]);
+
+  const mismatchedTurn = mergeGlobalPendingQuestions(
+    liveGlobal,
+    activeTarget,
+    [{ ...question, turnId: 'other-turn', header: 'Wrong' }, { ...question, hostGeneration: 'old-gen', header: 'Old' }],
+    new Map(),
+  );
+  expect(mismatchedTurn).toEqual([{ ...question, runnerId: 'a', sessionTitle: undefined }]);
+});
+
+it('clears stale question_not_pending races with refresh, light haptic, and neutral toast', async () => {
+  const performHaptic = vi.fn();
+  vi.stubGlobal('window', {
+    location: new URL('http://localhost/'), addEventListener: vi.fn(), OsmatAndroidBridge: { performHaptic },
+  });
+  vi.stubGlobal('fetch', async () => Response.json({ receipt: { status: 'rejected', code: 'question_not_pending' } }));
+
+  const { state, params, actions } = setup();
+  expect(await actions.answerQuestion(question, 'answer', 'b')).toBe(true);
+  expect(Object.values(state.questions).map(q => q.runnerId)).toEqual(['a']);
+  expect(performHaptic).toHaveBeenCalledWith('light');
+  expect(params.onToastRef.current).toHaveBeenCalledWith('该提问已在其他端处理或已失效');
+
+  const scheduleMock = params.timersRef.current.schedule as ReturnType<typeof vi.fn>;
+  expect(scheduleMock).toHaveBeenCalledWith('question:b', expect.any(Function), 500);
+  scheduleMock.mock.calls[0]![1]();
+  expect(params.refreshSnapshot).toHaveBeenCalledWith({ silent: true, forceHello: true });
+  expect(params.refreshActiveHistory).toHaveBeenCalledWith(false, { background: true });
+});
+
+it.each([
+  ['question_unconfirmed', () => Response.json({ receipt: { status: 'accepted', result: { question_id: 'same', response_sent: false } } }), true],
+  ['command_outcome_unknown', () => new Response('boom', { status: 500 }), true],
+  ['command_rejected', () => Response.json({ receipt: { status: 'rejected', code: 'command_rejected' } }), false],
+] as const)('returns false and preserves question state on %s', async (_kind, makeResponse, expectsRefresh) => {
+  const performHaptic = vi.fn();
+  vi.stubGlobal('window', {
+    location: new URL('http://localhost/'), addEventListener: vi.fn(), OsmatAndroidBridge: { performHaptic },
+  });
+  vi.stubGlobal('fetch', async () => makeResponse());
+
+  const { state, params, actions } = setup();
+  expect(await actions.answerQuestion(question, 'draft answer', 'b')).toBe(false);
+  expect(Object.values(state.questions).map(q => q.runnerId).sort()).toEqual(['a', 'b']);
+  expect(performHaptic).toHaveBeenCalledWith('reject');
+  const scheduleMock = params.timersRef.current.schedule as ReturnType<typeof vi.fn>;
+  if (expectsRefresh) {
+    expect(scheduleMock).toHaveBeenCalledWith('question:b', expect.any(Function), 500);
+  } else {
+    expect(scheduleMock).not.toHaveBeenCalled();
+  }
+});

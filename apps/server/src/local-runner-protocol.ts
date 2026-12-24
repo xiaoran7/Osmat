@@ -66,6 +66,7 @@ export function translateLocalExecuteResponse(
         invalidateSnapshots: mismatch,
       };
     }
+    const fallbackCmdId = typeof fallbackCommandId === 'string' && fallbackCommandId.trim() ? fallbackCommandId.trim() : undefined;
     return {
       result: {
         handled: true,
@@ -75,6 +76,7 @@ export function translateLocalExecuteResponse(
           local_direct: true,
           error: 'command_outcome_unknown',
           message: '工作站回执未收到，正在核对会话',
+          ...(fallbackCmdId ? { commandId: fallbackCmdId } : {}),
         },
       },
       invalidateRunnerStatus: false,
