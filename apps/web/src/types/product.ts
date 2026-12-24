@@ -178,8 +178,8 @@ export interface OsmatProductStore {
   selectWorkspacePath: (path: string, signal?: AbortSignal) => Promise<{ ok: boolean; error?: string }>;
   refreshWorkspaceGit?: (path?: string) => Promise<WorkspaceDirectoryEntry | null>;
   browseWorkspaceDir: (path?: string) => Promise<WorkspaceBrowseResult>;
-  listWorkspaceTree: (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void }) => Promise<WorkspaceTreeFileItem[]>;
-  readWorkspaceFile: (relPath: string) => Promise<{ ok: boolean; path: string; content: string; truncated: boolean }>;
+  listWorkspaceTree: (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void; signal?: AbortSignal }) => Promise<WorkspaceTreeFileItem[]>;
+  readWorkspaceFile: (relPath: string, signal?: AbortSignal) => Promise<{ ok: boolean; path: string; content: string; truncated: boolean }>;
   refreshAgentHub: (force?: boolean) => Promise<void>;
 
   // Sessions
@@ -228,11 +228,11 @@ export interface OsmatProductStore {
   quotes: QuotedSnippet[];
   addQuote: (label: string, text: string) => void;
   removeQuote: (id: string) => void;
-  clearQuotes: (scopeSessionId?: string) => void;
+  clearQuotes: (scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => void;
   attachedImages?: ComposerImageAttachment[];
   addImageAttachments?: (images: ComposerImageAttachment[]) => void;
   removeImageAttachment?: (id: string) => void;
-  clearImageAttachments?: (scopeSessionId?: string) => void;
+  clearImageAttachments?: (scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => void;
   streamingRun: ActiveStreamingRun | null;
   lastRunAborted?: boolean;
   queuedPrompt: string | null;
@@ -289,7 +289,7 @@ export interface OsmatProductStore {
     autoLoad?: boolean;
   }) => Promise<{ ok: boolean; error?: string }>;
   patchSkill: (id: string, patch: Partial<SkillDocument>) => Promise<{ ok: boolean; error?: string }>;
-  deleteSkill: (id: string) => Promise<void>;
+  deleteSkill: (id: string) => Promise<{ ok: boolean; error?: string }>;
 
   // Built-in Terminal, Shizuku, Termux & Media
   terminalEngine: TerminalEngineKind;

@@ -35,7 +35,8 @@ pub use process_probe::{
 };
 pub use remote_control::{collect_remote_control_status, OsmatRunnerRemoteControlStatus};
 pub use watchdog::{
-    format_cooldown_last_error, sleep_interruptible, RunnerWatchdogState, WatchdogRestartDecision,
+    format_cooldown_last_error, sleep_interruptible, try_arm_watchdog_after_failed_boot,
+    try_disarm_watchdog_for_stop, RunnerWatchdogState, WatchdogRestartDecision,
     COOLDOWN_LAST_ERROR_MSG, COOLDOWN_RETRY_SECS, FAST_BACKOFFS_MS, HEALTHY_RESET_SECS,
 };
 

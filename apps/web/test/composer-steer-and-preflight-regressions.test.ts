@@ -21,7 +21,7 @@ import {
 import type { RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import { useProductRunActions, type ProductRunActionsDeps } from '../src/state/productRunActions';
 import { getComposerText, setComposerTextValue } from '../src/state/ephemeralStores';
-import { resolveAttachmentScopeKey, type QueuedFollowUpItem } from '../src/state/productSessionTree';
+import { clearScopedItemsInRecord, resolveAttachmentScopeKey, type QueuedFollowUpItem } from '../src/state/productSessionTree';
 import * as productSseClient from '../src/state/productSseClient';
 import { DEFAULT_PRODUCT_SETTINGS } from '../src/state/productApiClient';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
@@ -237,10 +237,14 @@ describe('Local mid-run steering acceptance-gated draft clear & promoting serial
   }
 
   it('preserves composer draft, quotes, and images if steerActiveRun cannot dispatch, and clears upon acceptance', async () => {
-    const quotesByScope: Record<string, QuotedSnippet[]> = { sess_1: [makeQuote('q1', 'quoted line')] };
-    const imagesByScope: Record<string, ComposerImageAttachment[]> = { sess_1: [makeImage('img1', 'a.png')] };
-    const clearQuotes = vi.fn((scope?: string) => { delete quotesByScope[resolveAttachmentScopeKey(scope ?? 'sess_1')]; });
-    const clearImageAttachments = vi.fn((scope?: string) => { delete imagesByScope[resolveAttachmentScopeKey(scope ?? 'sess_1')]; });
+    let quotesByScope: Record<string, QuotedSnippet[]> = { sess_1: [makeQuote('q1', 'quoted line')] };
+    let imagesByScope: Record<string, ComposerImageAttachment[]> = { sess_1: [makeImage('img1', 'a.png')] };
+    const clearQuotes = vi.fn((scope?: string, onlyIds?: ReadonlyArray<string>) => {
+      quotesByScope = clearScopedItemsInRecord(quotesByScope, resolveAttachmentScopeKey(scope ?? 'sess_1'), onlyIds);
+    });
+    const clearImageAttachments = vi.fn((scope?: string, onlyIds?: ReadonlyArray<string>) => {
+      imagesByScope = clearScopedItemsInRecord(imagesByScope, resolveAttachmentScopeKey(scope ?? 'sess_1'), onlyIds);
+    });
 
     let resolveSteer!: (ok: boolean) => void;
     vi.spyOn(productSseClient, 'steerActiveProductRun').mockImplementationOnce(
@@ -312,8 +316,94 @@ describe('Local mid-run steering acceptance-gated draft clear & promoting serial
     for (let i = 0; i < 4; i += 1) await Promise.resolve();
     expect(getComposerText()).toBe('');
     expect(readSessionDraft('local:sess_1')).toBe('');
-    expect(clearQuotes).toHaveBeenCalledWith('sess_1');
-    expect(clearImageAttachments).toHaveBeenCalledWith('sess_1');
+    expect(clearQuotes).toHaveBeenCalledWith('sess_1', ['q1']);
+    expect(clearImageAttachments).toHaveBeenCalledWith('sess_1', ['img1']);
+    expect(quotesByScope.sess_1).toBeUndefined();
+    expect(imagesByScope.sess_1).toBeUndefined();
+  });
+
+  it('preserves quotes and images added to the same session while awaiting delayed steer acceptance', async () => {
+    let quotesByScope: Record<string, QuotedSnippet[]> = { sess_1: [makeQuote('q1', 'submitted quote')] };
+    let imagesByScope: Record<string, ComposerImageAttachment[]> = { sess_1: [makeImage('img1', 'submitted.png')] };
+    const clearQuotes = vi.fn((scope?: string, onlyIds?: ReadonlyArray<string>) => {
+      quotesByScope = clearScopedItemsInRecord(quotesByScope, resolveAttachmentScopeKey(scope ?? 'sess_1'), onlyIds);
+    });
+    const clearImageAttachments = vi.fn((scope?: string, onlyIds?: ReadonlyArray<string>) => {
+      imagesByScope = clearScopedItemsInRecord(imagesByScope, resolveAttachmentScopeKey(scope ?? 'sess_1'), onlyIds);
+    });
+
+    let resolveSteer!: (ok: boolean) => void;
+    vi.spyOn(productSseClient, 'steerActiveProductRun').mockImplementationOnce(
+      () => new Promise<boolean>((resolve) => { resolveSteer = resolve; }),
+    );
+
+    const harness = createRunActionsHarness({
+      streamingRunRef: {
+        current: {
+          runId: 'run_live', sessionId: 'sess_1', startedAtMs: Date.now(),
+          thinkingText: '', assistantText: '', activeTools: [], todos: [],
+        },
+      },
+    });
+
+    writeSessionDraft('local:sess_1', 'first steer');
+    setComposerTextValue('first steer');
+
+    const store = {
+      activeSession: makeSession('sess_1'),
+      connectionMode: 'server-hub',
+      hostCapabilities: harness.deps.hostCapabilities,
+      selectedAgentId: 'osmat',
+      strengthProfile: 'auto',
+      selectedModelId: 'openai/codex-fast',
+      effortLevel: 'medium',
+      harnessMode: 'auto',
+      models: harness.deps.models,
+      agents: [{ id: 'osmat', label: 'Osmat', available: true }],
+      workspaces: [],
+      selectedWorkspacePath: '/tmp',
+      streamingRun: harness.deps.streamingRunRef.current,
+      queuedPrompt: null,
+      queuedPrompts: [],
+      pendingApproval: null,
+      quotes: quotesByScope.sess_1,
+      attachedImages: imagesByScope.sess_1,
+      setComposerText: setComposerTextValue,
+      clearQuotes,
+      clearImageAttachments,
+      removeQuote: vi.fn(),
+      enqueuePrompt: harness.enqueuePrompt,
+      pushToast: harness.pushToast,
+      steerActiveRun: harness.actions.steerActiveRun,
+      sendPrompt: harness.actions.sendPrompt,
+    } as unknown as OsmatProductStore;
+
+    let tree: ReactNode = null;
+    const RawComposer = (OsmatRemoteComposer as unknown as { type: (props: Record<string, unknown>) => ReactNode }).type;
+    function Inspector() {
+      tree = RawComposer({ store, isMobile: false, runningSend: 'steer' });
+      return null;
+    }
+    renderToStaticMarkup(createElement(I18nProvider, { locale: 'en', setLocale: () => {} }, createElement(Inspector)));
+    const form = findElement(tree, (el) => el.type === 'form');
+    expect(form).not.toBeNull();
+
+    // Submit mid-run steer while steerActiveProductRun is pending
+    (form!.props.onSubmit as (e: FormEvent<HTMLFormElement>) => void)({ preventDefault: vi.fn() } as unknown as FormEvent<HTMLFormElement>);
+
+    // While waiting for receipt in the SAME session, user adds a new quote and a new image
+    quotesByScope = { ...quotesByScope, sess_1: [...quotesByScope.sess_1!, makeQuote('q2', 'newly added quote')] };
+    imagesByScope = { ...imagesByScope, sess_1: [...imagesByScope.sess_1!, makeImage('img2', 'newly-added.png')] };
+
+    // Delayed acceptance arrives for the first submission
+    resolveSteer(true);
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+
+    // Only the submitted quote/image IDs are cleared; newly added items remain intact
+    expect(clearQuotes).toHaveBeenCalledWith('sess_1', ['q1']);
+    expect(clearImageAttachments).toHaveBeenCalledWith('sess_1', ['img1']);
+    expect(quotesByScope.sess_1).toEqual([makeQuote('q2', 'newly added quote')]);
+    expect(imagesByScope.sess_1).toEqual([makeImage('img2', 'newly-added.png')]);
   });
 
   it('forwards to sendPromptRef when streamingRunRef is null, or returns false without onAccepted when rejected', async () => {
@@ -521,21 +611,21 @@ describe('AgentHubComposer submit-time 10 MiB envelope budget preflight', () => 
 
 describe('submitRemoteWorkspaceLaunch session-scoped onOpen cleanup', () => {
   it('clears Welcome draft/quotes/images without wiping another active local session when switched mid-launch', async () => {
-    const quotesByScope: Record<string, QuotedSnippet[]> = {
+    let quotesByScope: Record<string, QuotedSnippet[]> = {
       [resolveAttachmentScopeKey('')]: [makeQuote('q_welcome', 'welcome quote')],
       [resolveAttachmentScopeKey('sess_other')]: [makeQuote('q_other', 'other session quote')],
     };
-    const imagesByScope: Record<string, ComposerImageAttachment[]> = {
+    let imagesByScope: Record<string, ComposerImageAttachment[]> = {
       [resolveAttachmentScopeKey('')]: [makeImage('img_w', 'welcome.png')],
       [resolveAttachmentScopeKey('sess_other')]: [makeImage('img_o', 'other.png')],
     };
     let activeSessionId = '';
     const setComposerText = vi.fn();
-    const clearQuotes = vi.fn((scopeSessionId?: string) => {
-      delete quotesByScope[resolveAttachmentScopeKey(scopeSessionId ?? activeSessionId)];
+    const clearQuotes = vi.fn((scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => {
+      quotesByScope = clearScopedItemsInRecord(quotesByScope, resolveAttachmentScopeKey(scopeSessionId ?? activeSessionId), onlyIds);
     });
-    const clearImageAttachments = vi.fn((scopeSessionId?: string) => {
-      delete imagesByScope[resolveAttachmentScopeKey(scopeSessionId ?? activeSessionId)];
+    const clearImageAttachments = vi.fn((scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => {
+      imagesByScope = clearScopedItemsInRecord(imagesByScope, resolveAttachmentScopeKey(scopeSessionId ?? activeSessionId), onlyIds);
     });
 
     writeSessionDraft('local:welcome', 'launch welcome prompt');
@@ -605,5 +695,71 @@ describe('submitRemoteWorkspaceLaunch session-scoped onOpen cleanup', () => {
     expect(quotesByScope[resolveAttachmentScopeKey('sess_other')]).toHaveLength(1);
     expect(quotesByScope[resolveAttachmentScopeKey('sess_other')]?.[0]?.text).toBe('other session quote');
     expect(imagesByScope[resolveAttachmentScopeKey('sess_other')]).toHaveLength(1);
+  });
+
+  it('preserves quotes and images added to the same scope while awaiting remote launch onOpen', async () => {
+    const welcomeScope = resolveAttachmentScopeKey('');
+    let quotesByScope: Record<string, QuotedSnippet[]> = { [welcomeScope]: [makeQuote('q_w1', 'submitted quote')] };
+    let imagesByScope: Record<string, ComposerImageAttachment[]> = { [welcomeScope]: [makeImage('img_w1', 'submitted.png')] };
+    const clearQuotes = vi.fn((scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => {
+      quotesByScope = clearScopedItemsInRecord(quotesByScope, resolveAttachmentScopeKey(scopeSessionId ?? ''), onlyIds);
+    });
+    const clearImageAttachments = vi.fn((scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => {
+      imagesByScope = clearScopedItemsInRecord(imagesByScope, resolveAttachmentScopeKey(scopeSessionId ?? ''), onlyIds);
+    });
+
+    const composerTextRef = { current: 'launch prompt' };
+    const draftScopeKeyRef = { current: 'local:welcome' };
+    let capturedOnOpen: ((runnerId: string, hubId: string) => void) | undefined;
+
+    submitRemoteWorkspaceLaunch({
+      activeRemoteLaunch: { runnerId: 'runner_1', runnerName: 'PC', workspacePath: '/work/repo', label: 'repo', agentType: 'codex' },
+      activeRemoteAgentId: 'codex',
+      agentHub: {
+        configured: true,
+        runners: [makeRunner()],
+        launchWorkspaceSession: vi.fn(async (_r, _w, _l, opts: { onOpen?: (r: string, h: string) => void }) => {
+          capturedOnOpen = opts.onOpen;
+          return 'hub_new_2';
+        }),
+        selectRemoteSession: vi.fn(),
+      } as unknown as AgentHubGlobalStore,
+      desktop: false,
+      isEn: false,
+      store: {
+        quotes: quotesByScope[welcomeScope]!,
+        pushToast: vi.fn(),
+        setComposerText: vi.fn(),
+        clearQuotes,
+        clearImageAttachments,
+        removeImageAttachment: vi.fn(),
+      },
+      composerText: 'launch prompt',
+      composerTextRef,
+      draftScopeKey: 'local:welcome',
+      draftScopeKeyRef,
+      attachedImages: imagesByScope[welcomeScope]!,
+      remoteModelId: '',
+      effectiveRemoteEffort: '',
+      remotePermissionMode: 'auto',
+      launchingRemoteRef: { current: false },
+      setLaunchingRemote: vi.fn(),
+      setOpenMenu: vi.fn(),
+      onOpenRemoteSession: vi.fn(),
+    });
+
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    expect(capturedOnOpen).toBeTypeOf('function');
+
+    // User adds a new quote and image to the same Welcome scope while launch is pending
+    quotesByScope = { ...quotesByScope, [welcomeScope]: [...quotesByScope[welcomeScope]!, makeQuote('q_w2', 'added quote')] };
+    imagesByScope = { ...imagesByScope, [welcomeScope]: [...imagesByScope[welcomeScope]!, makeImage('img_w2', 'added.png')] };
+
+    capturedOnOpen!('runner_1', 'hub_new_2');
+
+    expect(clearQuotes).toHaveBeenCalledWith('', ['q_w1']);
+    expect(clearImageAttachments).toHaveBeenCalledWith('', ['img_w1']);
+    expect(quotesByScope[welcomeScope]).toEqual([makeQuote('q_w2', 'added quote')]);
+    expect(imagesByScope[welcomeScope]).toEqual([makeImage('img_w2', 'added.png')]);
   });
 });

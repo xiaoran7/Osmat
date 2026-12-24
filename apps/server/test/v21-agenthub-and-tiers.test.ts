@@ -441,4 +441,104 @@ describe('Osmat Real AgentHub Remote v3 Gateway Proxy & Pi/OMO Tiering', () => {
     expect(sseJson.causeCode).toBeTruthy();
     expect(sseJson.host).toBe(`127.0.0.1:${deadPort}`);
   });
+
+  it('aborts non-coalesced GET retries on client disconnect while keeping coalesced /sessions & /hello and DELETE intact', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'osmat-v21-abort-data-'));
+    const workspaceDir = mkdtempSync(join(tmpdir(), 'osmat-v21-abort-ws-'));
+    tempDirs.push(dataDir, workspaceDir);
+
+    let systemHits = 0;
+    let systemAborted = false;
+    let sessionsHits = 0;
+    let helloHits = 0;
+    let deleteHits = 0;
+    let releaseCoalesced!: () => void;
+    const coalescedGate = new Promise<void>((r) => { releaseCoalesced = r; });
+    let releaseHello!: () => void;
+    const helloGate = new Promise<void>((r) => { releaseHello = r; });
+
+    const gateway = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+      const reqPath = req.url ?? '/';
+      if (req.method === 'GET' && reqPath === '/v3/remote/runners/dev_demo-pc/system') {
+        systemHits += 1;
+        req.on('close', () => {
+          if (!res.writableEnded) systemAborted = true;
+        });
+        // Hold open so client disconnect happens mid-flight before any retryable error or response.
+        await new Promise((r) => setTimeout(r, 1500));
+        if (!res.writableEnded) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'upstream_busy' }));
+        }
+        return;
+      }
+      if (req.method === 'GET' && reqPath === '/v3/remote/sessions') {
+        sessionsHits += 1;
+        await coalescedGate;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ cursor: 7, runners: [], sessions: [] }));
+        return;
+      }
+      if (req.method === 'GET' && reqPath.toLowerCase() === '/v3/remote/runners/dev_demo-pc/hello') {
+        helloHits += 1;
+        await helloGate;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ runner_id: 'dev_demo-pc', online: true }));
+        return;
+      }
+      if (req.method === 'DELETE' && reqPath === '/v3/remote/runners/dev_demo-pc/sessions/s1') {
+        deleteHits += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ deleted: true }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: 'not_found' }));
+    });
+    await new Promise<void>((done) => gateway.listen(0, '127.0.0.1', () => done()));
+    cleanups.push(() => new Promise<void>((done) => gateway.close(() => done())));
+    const gwUrl = `http://127.0.0.1:${(gateway.address() as AddressInfo).port}`;
+
+    server = createOsmatServer({ port: 0, dataDir, workspaceDir, skipAdbProbe: true });
+    server.productStore.updateSettings({ agentHubBaseUrl: gwUrl, agentHubToken: 'tok-abort' });
+    const { url } = await server.start(0);
+
+    // 1. Disconnecting from non-coalesced GET /system aborts upstream request and prevents retries.
+    const abortCtrl = new AbortController();
+    const sysReq = fetch(`${url}/v3/remote/runners/dev_demo-pc/system`, { signal: abortCtrl.signal }).catch(() => null);
+    await new Promise((r) => setTimeout(r, 80));
+    abortCtrl.abort();
+    await sysReq;
+    await new Promise((r) => setTimeout(r, 120));
+    expect(systemHits).toBe(1);
+    expect(systemAborted).toBe(true);
+
+    // 2. Coalesced /sessions must NOT abort shared upstream fetch when one caller disconnects.
+    const sessAbort = new AbortController();
+    const s1 = fetch(`${url}/v3/remote/sessions`, { signal: sessAbort.signal }).catch(() => null);
+    const s2 = fetch(`${url}/v3/remote/sessions`);
+    await new Promise((r) => setTimeout(r, 60));
+    sessAbort.abort();
+    await s1;
+    releaseCoalesced();
+    const s2Res = await s2;
+    expect(s2Res.status).toBe(200);
+    expect(sessionsHits).toBe(1);
+
+    // 3. Coalesced /hello (case-insensitive) stays coalesced even if first caller aborts.
+    const helloAbort = new AbortController();
+    const h1 = fetch(`${url}/v3/remote/runners/dev_demo-pc/HELLO`, { signal: helloAbort.signal }).catch(() => null);
+    const h2 = fetch(`${url}/v3/remote/runners/dev_demo-pc/HELLO`);
+    await new Promise((r) => setTimeout(r, 60));
+    helloAbort.abort();
+    await h1;
+    releaseHello();
+    const h2Res = await h2;
+    expect(h2Res.status).toBe(200);
+    expect(helloHits).toBe(1);
+
+    // 4. DELETE continues to proxy without client abort wiring.
+    const delRes = await fetch(`${url}/v3/remote/runners/dev_demo-pc/sessions/s1`, { method: 'DELETE' });
+    expect(delRes.status).toBe(200);
+    expect(deleteHits).toBe(1);
+  });
 });

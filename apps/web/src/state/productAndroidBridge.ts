@@ -62,14 +62,49 @@ export interface AndroidSessionOverlay {
   todos?: TodoChecklistItem[];
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function matchesFallbackShape(parsed: unknown, fallback: unknown): boolean {
+  if (fallback === null || fallback === undefined) return true;
+  if (Array.isArray(fallback)) return Array.isArray(parsed);
+  if (typeof fallback === 'object') return isPlainObject(parsed);
+  return typeof parsed === typeof fallback;
+}
+
 export function readLocalJson<T>(key: string, fallback: T): T {
   if (typeof window === 'undefined') return fallback;
+  let raw: string | null = null;
   try {
-    const raw = window.localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
+    raw = window.localStorage.getItem(key);
   } catch {
     return fallback;
   }
+  if (!raw) return fallback;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!matchesFallbackShape(parsed, fallback)) {
+      console.warn(`[osmat] Ignored malformed localStorage shape for "${key}"`);
+      return fallback;
+    }
+    return parsed as T;
+  } catch {
+    console.warn(`[osmat] Ignored invalid localStorage JSON for "${key}"`);
+    return fallback;
+  }
+}
+
+export function sortSessionsList(list: PersistentChatSession[]): PersistentChatSession[] {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((item): item is PersistentChatSession => isPlainObject(item) && typeof item.sessionId === 'string')
+    .sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      const aUpdated = typeof a.updatedAt === 'string' ? a.updatedAt : '';
+      const bUpdated = typeof b.updatedAt === 'string' ? b.updatedAt : '';
+      return bUpdated > aUpdated ? 1 : bUpdated < aUpdated ? -1 : 0;
+    });
 }
 
 export function writeLocalJson(key: string, value: unknown): void {
@@ -403,7 +438,7 @@ export function sliceEntriesByTruncateOpts(
 export function mapAndroidRecordToSession(
   raw: Record<string, unknown>,
   overlay: Record<string, AndroidSessionOverlay>,
-): PersistentChatSession {
+): PersistentChatSession & { entryCount?: number; lastPreview?: string; summaryOnly?: boolean } {
   const sessionId = String(raw.id ?? raw.sessionId ?? `sess_${Date.now()}`);
   const meta = overlay[sessionId] ?? {};
   const createdMs = typeof raw.createdAt === 'number' ? raw.createdAt : Date.now();
@@ -425,7 +460,8 @@ export function mapAndroidRecordToSession(
     ...(typeof m.thinking === 'string' && m.thinking ? { thinking: m.thinking } : {}),
     content: String(m.content ?? ''),
   }));
-  const entries = raw.summary === true
+  const isSummary = raw.summaryOnly === true || raw.summary === true;
+  const entries = isSummary
     ? []
     : structuredEntries.length > 0
       ? structuredEntries
@@ -441,21 +477,32 @@ export function mapAndroidRecordToSession(
   const rawTitle = typeof raw.title === 'string' ? raw.title.trim() : '';
   const metaTitle = typeof meta.title === 'string' ? meta.title.trim() : '';
   const isDefaultTitle = (t: string) => !t || t === '新建对话' || t === 'New Session';
-  const title = !isDefaultTitle(rawTitle) && isDefaultTitle(metaTitle)
+  const title = !isDefaultTitle(rawTitle)
     ? rawTitle
-    : (metaTitle || rawTitle || '新建对话');
+    : (!isDefaultTitle(metaTitle) ? metaTitle : (rawTitle || metaTitle || '新建对话'));
 
   const rawModelId = typeof raw.modelId === 'string' ? raw.modelId.trim() : '';
-  const modelId = (typeof meta.modelId === 'string' && meta.modelId.trim()) || rawModelId;
+  const metaModelId = typeof meta.modelId === 'string' ? meta.modelId.trim() : '';
+  const modelId = rawModelId || metaModelId;
   const rawHarness = isHarnessMode(raw.harnessMode) ? raw.harnessMode : undefined;
   const rawPlane = typeof raw.executionPlane === 'string' && VALID_EXEC_PLANES.has(raw.executionPlane as ExecutionPlane)
     ? (raw.executionPlane as ExecutionPlane) : undefined;
   const rawProfile = isModelStrengthProfile(raw.strengthProfile) ? raw.strengthProfile : undefined;
   const strengthProfile = rawProfile ?? meta.strengthProfile;
+  const agentId =
+    (typeof raw.agentId === 'string' && raw.agentId.trim()) ||
+    (typeof meta.agentId === 'string' && meta.agentId.trim()) ||
+    undefined;
+  const activeLeafId = raw.activeLeafId === null
+    ? null
+    : (typeof raw.activeLeafId === 'string' && raw.activeLeafId.trim() ? raw.activeLeafId.trim() : undefined);
   const workspacePath =
     (typeof raw.workspacePath === 'string' && raw.workspacePath.trim()) ||
     (typeof meta.workspacePath === 'string' && meta.workspacePath.trim()) ||
     undefined;
+
+  const entryCount = typeof raw.entryCount === 'number' && Number.isFinite(raw.entryCount) ? raw.entryCount : undefined;
+  const lastPreview = typeof raw.lastPreview === 'string' ? raw.lastPreview : undefined;
 
   return {
     sessionId,
@@ -464,7 +511,9 @@ export function mapAndroidRecordToSession(
     archived: typeof raw.archived === 'boolean' ? raw.archived : Boolean(meta.archived),
     workspaceLabel: (typeof raw.workspaceLabel === 'string' && raw.workspaceLabel) || (meta.workspaceLabel ?? ''),
     ...(workspacePath ? { workspacePath } : {}),
+    ...(agentId ? { agentId } : {}),
     ...(strengthProfile ? { strengthProfile } : {}),
+    ...(activeLeafId !== undefined ? { activeLeafId } : {}),
     ...(typeof raw.parentSessionId === 'string' && raw.parentSessionId ? { parentSessionId: raw.parentSessionId } : {}),
     ...(typeof raw.branchedFromEntryId === 'string' && raw.branchedFromEntryId ? { branchedFromEntryId: raw.branchedFromEntryId } : {}),
     modelId,
@@ -475,6 +524,9 @@ export function mapAndroidRecordToSession(
     updatedAt: toIsoTimestamp(raw.updatedAt, updatedMs),
     entries,
     todos,
+    ...(entryCount !== undefined ? { entryCount } : {}),
+    ...(lastPreview !== undefined ? { lastPreview } : {}),
+    ...(isSummary ? { summaryOnly: true } : {}),
   };
 }
 
@@ -486,6 +538,7 @@ export function syncAndroidSessionOverlay(session: PersistentChatSession): void 
     title: session.title,
     pinned: session.pinned,
     archived: session.archived,
+    ...(session.agentId ? { agentId: session.agentId } : {}),
     ...(session.modelId ? { modelId: session.modelId } : {}),
     harnessMode: session.harnessMode,
     executionPlane: session.executionPlane,

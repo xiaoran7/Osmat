@@ -11,7 +11,7 @@ import {
 } from '../lib/agenthubRemoteClient';
 import {
   applyTitlesToRunners, buildConnectingSessionPlaceholder, buildSessionTitleMap, computeAgentHubBackoffMs,
-  includePendingLaunches, mergeHelloRunners, mergeSlimRunnersWithoutFlash, reconcileRunnerInterventions,
+  includePendingLaunches, isStaleHelloResponse, mergeHelloRunners, mergeSlimRunnersWithoutFlash, reconcileRunnerInterventions,
   finalAnswerTurn, resolveInitialStreamAfterCursor, sanitizeColdCachedRunners, sanitizeColdCachedSessions,
   shouldRejectRegressiveBackgroundSnapshot, stabilizeCommands, stabilizeEvents, stabilizeRecordMap,
   stabilizeRunners, stabilizeSessions, stabilizeTranscriptItems, resolveEffectiveBindingStateAtMs,
@@ -33,7 +33,7 @@ import {
   cachePreparedTranscript, clearCachedRemoteSessionEvents, createRemotePreloader,
   getCachedRemoteSessionEvents, peekRemoteSession, remoteSessionCacheKey, setCachedRemoteSessionEvents,
 } from './agentHubPreload';
-import { hasLoadedHistory, mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory } from './agentHubHistory';
+import { hasLoadedHistory, isAcceptedReceiptForTarget, mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory, shouldWaitForInitialSnapshot } from './agentHubHistory';
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
 import { canReadLocalRunner, readSessionSnapshots } from './agentHubSnapshot';
 import { resolveGatewaySnapshotFeedback } from './agentHubGatewayFeedback';
@@ -41,7 +41,7 @@ import { createRunnerHelloTracker } from './agentHubHelloTracker';
 import { useAgentHubEndpoint } from './useAgentHubEndpoint';
 import { androidWorkBridge } from './notificationsBridge';
 import { useStablePendingCount, useVisibleApprovals } from './useVisibleApprovals';
-import { titleKey, useRemoteSessionTitles } from './remoteSessionTitles';
+import { titleKey, usePromptTitleVersion, useRemoteSessionTitles } from './remoteSessionTitles';
 import { useRemotePromptQueue } from './useRemotePromptQueue';
 import { latestContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
 import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
@@ -105,6 +105,7 @@ export function useAgentHubStore(params: {
   const [controlPhase, setControlPhase] = useState<AgentHubControlPhase>('readonly');
   const [historyOwner, setHistoryOwner] = useState<ActiveRemoteTarget | null>(null);
   const [historyState, setHistoryState] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [historyError, setHistoryError] = useState<string>('');
   const switching = activeTarget !== historyOwner;
   const selectedCache = switching && activeTarget ? peekRemoteSession(activeTarget) : undefined;
   const activeEvents = selectedCache?.events ?? loadedEvents;
@@ -209,16 +210,19 @@ export function useAgentHubStore(params: {
         }, attempt.retryAfterMs);
         continue;
       }
+      const expectedGen = runnersRef.current.find(runner => runner.id === id)?.hostGeneration ?? '';
       void fetchRemoteRunnerHello(id, AbortSignal.timeout(15_000), localOnly).catch(() => null).then(res => {
         if (epoch !== helloEpochRef.current) return;
         const current = runnersRef.current.find(runner => runner.id === id);
-        const runner = current?.online && res?.ok && res.runner.id === id ? res.runner : null;
+        const rawRunner = current?.online && res?.ok && res.runner.id === id ? res.runner : null;
+        const staleGen = Boolean(rawRunner && current && isStaleHelloResponse(current, rawRunner, expectedGen));
+        const runner = staleGen ? null : rawRunner;
         const isLatest = helloTrackerRef.current.finishAttempt(id, attempt.token, Boolean(runner), Date.now());
-        if (!current?.online) return;
+        if (!current?.online || staleGen) return;
         if (!isLatest && !(runner && localOnly && current.discoveryPending)) return;
         if (!runner && !current.discoveryPending) return;
         const updatedById = new Map([[id, runner ?? current]]);
-        const nextRunners = mergeHelloRunners(runnersRef.current, updatedById);
+        const nextRunners = mergeHelloRunners(runnersRef.current, updatedById, new Map([[id, expectedGen]]));
         if (nextRunners !== runnersRef.current) {
           runnersRef.current = nextRunners;
           setRunners(nextRunners);
@@ -247,7 +251,6 @@ export function useAgentHubStore(params: {
     const hasData = runnersRef.current.length > 0 || sessionsRef.current.length > 0;
     if (!(opts?.silent ?? hasData)) setLoading(true);
     const snapshotStartedAt = Date.now();
-    const cursorAtStart = globalCursorRef.current;
     const localFirst = (!hasData || opts?.forceHello === true) && canReadLocalRunner();
     const current = () => ({
       cursor: globalCursorRef.current, runners: runnersRef.current, sessions: sessionsRef.current,
@@ -259,7 +262,6 @@ export function useAgentHubStore(params: {
           resetConnection();
           return;
         }
-        if (snap.gateway?.state !== 'unavailable' && globalCursorRef.current > cursorAtStart && snap.cursor < globalCursorRef.current) return;
         setConfigured(true);
         setLoading(false);
         setSnapshotPartial(Boolean(snap.gateway));
@@ -362,6 +364,7 @@ export function useAgentHubStore(params: {
     }
     const detailRequestedAt = Date.now();
     let outcome: typeof historyState = hasLoadedHistory(activeEventsRef.current) ? 'ready' : 'failed';
+    let failureReason = '';
     try {
       if (!forceFull && !opts?.reconcileGap && await preloader.waitInFlight(target, request.signal)) {
         if (request.signal.aborted || activeTargetRef.current !== target) return;
@@ -409,10 +412,13 @@ export function useAgentHubStore(params: {
         pendingRefresh.current ??= { background: true };
       }
       const hasPendingCmd = nextCommands.some(command => !command.receipt);
-      const targetRunnerOnline = runnersRef.current.some(runner => runner.id === target.runnerId && runner.online);
       const bound = Boolean(detail?.binding?.provider_session_id || current?.providerSessionId);
-      const awaitingInitialSnapshot = !hasLoadedHistory(merged) &&
-        Boolean(bound || targetRunnerOnline || detail?.binding?.control_connected || nextCommands.length);
+      const awaitingInitialSnapshot = shouldWaitForInitialSnapshot({
+        hasHistory: hasLoadedHistory(merged), hasPendingCmd, bound,
+        sessionExecutionState: current?.executionState,
+        bindingExecutionState: detail?.binding?.execution_state,
+        isRunning: isRemoteSessionRunning(current),
+      });
       if (hasPendingCmd || awaitingInitialSnapshot) {
         const prevRetry = pendingHistoryRetryRef.current;
         const nextCount = prevRetry.key === targetKey ? prevRetry.count + 1 : 1;
@@ -422,8 +428,9 @@ export function useAgentHubStore(params: {
           timersRef.current.schedule(`pending-hist:${targetKey}`, () => {
             if (activeTargetRef.current === target) void refreshActiveHistory(false, { background: true });
           }, nextCount === 1 ? 900 : 1_500);
-        } else if (awaitingInitialSnapshot && bound) {
+        } else if (awaitingInitialSnapshot && (bound || !detail?.binding)) {
           outcome = 'failed';
+          failureReason = '等待工作站同步会话超时，请重试';
         }
       } else if (pendingHistoryRetryRef.current.key === targetKey) {
         pendingHistoryRetryRef.current = { key: '', count: 0 };
@@ -434,6 +441,7 @@ export function useAgentHubStore(params: {
         if (activeTargetRef.current === target) {
           setHistoryState(outcome);
           if (pendingRefresh.current) void refreshActiveHistory(false, pendingRefresh.current);
+          setHistoryError(outcome === 'failed' ? (failureReason || errorRef.current || '') : '');
         }
       }
     }
@@ -446,7 +454,10 @@ export function useAgentHubStore(params: {
       resetConnection();
     }
     void refreshSnapshot({ forceHello: true });
-  }, [endpointKey, network.online, refreshSnapshot, resetConnection]);
+    if (network.online && activeTargetRef.current) {
+      void refreshActiveHistory(false, { background: hasLoadedHistory(activeEventsRef.current) });
+    }
+  }, [endpointKey, network.online, refreshActiveHistory, refreshSnapshot, resetConnection]);
 
   // Silent flicker-free background recovery & live drift-sync with exponential backoff on error
   useEffect(() => {
@@ -512,6 +523,8 @@ export function useAgentHubStore(params: {
         if (frame.payload.receipt) {
           const receipt = toCoreRemoteEvent(frame).payload.receipt;
           setOptimisticPrompts(prev => applyPromptReceipt(prev, frame.runner_id, receipt));
+          if (receipt?.result?.binding) applyBindings([{ runnerId: frame.runner_id, binding: receipt.result.binding }], Date.now());
+          if (isAcceptedReceiptForTarget(activeTargetRef.current, frame.runner_id, receipt)) void refreshActiveHistory(false, { background: true });
         }
         if (frame.cursor > 0 && frame.cursor <= snapshotCursorRef.current) return;
         applyGlobalStreamFrameToInterventions(
@@ -625,12 +638,12 @@ export function useAgentHubStore(params: {
     return () => { historyRequest.current?.abort(); historyRequest.current = null; };
   }, [activeTarget, endpointKey, refreshActiveHistory]);
 
-  const activePromptTitle = activeTarget && peekRemoteSession(activeTarget)?.promptTitle;
+  const promptTitleVersion = usePromptTitleVersion();
   const titles = useRemoteSessionTitles(endpointKey, sessions, runners, configured && !fromCache && network.online, peekRemoteSession);
   const titledRunners = useMemo(() => applyTitlesToRunners(runners, titles, titleKey), [runners, titles]);
   const hydratedSessions = useMemo(() => includePendingLaunches(enrichSessionsWithRunners(sessions, runners,
     session => peekRemoteSession(session)?.promptTitle ?? titles.get(titleKey(session.runnerId, session.providerSessionId ?? ''))),
-    optimisticPrompts, runners), [runners, sessions, optimisticPrompts, activePromptTitle, titles]);
+    optimisticPrompts, runners), [runners, sessions, optimisticPrompts, promptTitleVersion, titles]);
   useEffect(() => {
     if (!configured || !network.online || fromCache) return preloader.clear();
     preloader.update(hydratedSessions.filter(item => !nativeSessionId(nativeIds, localId, item)), activeTarget);
@@ -764,7 +777,8 @@ export function useAgentHubStore(params: {
     activeItems, activeContext, activePlanSteps: activeFolded.planSteps, activeRetry: activeFolded.retry,
     activePendingApprovals, activeNativeCommands: activeFolded.nativeCommands,
     activePendingQuestions: allPendingQuestions.filter(q => q.runnerId === activeTarget?.runnerId && q.hubSessionId === activeTarget.hubSessionId),
-    loadingHistory, historyFailed: !switching && historyState === 'failed', hasPendingOptimisticPrompt,
+    loadingHistory, historyFailed: !switching && historyState === 'failed',
+    historyError: !switching && historyState === 'failed' ? historyError : '', hasPendingOptimisticPrompt,
     launchingKey: actions.launchingKey, cmdBusy: actions.cmdBusy, startingTurn: actions.startingTurn, resolvingIds: actions.resolvingIds,
     allPendingApprovals, allPendingQuestions, pendingCountForSession, refreshSnapshot, refreshActiveHistory,
     selectRemoteSession, warmRemoteSession, clearRemoteTarget, launchWorkspaceSession: actions.launchWorkspaceSession,
@@ -776,7 +790,7 @@ export function useAgentHubStore(params: {
   }), [
     queue, endpointKey, draftScope, actions, activeContext, activeFolded, activeItems, activePendingApprovals, activeRunner, activeSession, activeTarget,
     allPendingApprovals, titledRunners, allPendingQuestions, clearRemoteTarget, configured, controlPhase, error, fromCache, snapshotPartial, gatewayPhase,
-    hasPendingOptimisticPrompt, hydratedSessions, lastSyncedAt, loading, loadingHistory, historyState, network.online, onlineRunners, switching,
+    hasPendingOptimisticPrompt, hydratedSessions, lastSyncedAt, loading, loadingHistory, historyState, historyError, network.online, onlineRunners, switching,
     pendingCountForSession, pushToast, refreshActiveHistory, refreshSnapshot, selectRemoteSession, warmRemoteSession, streamState,
   ]);
 }

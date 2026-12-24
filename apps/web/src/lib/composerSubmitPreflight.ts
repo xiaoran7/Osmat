@@ -488,7 +488,8 @@ export function submitRemoteWorkspaceLaunch(params: {
   const submittedScopeSessionId = submittedScopeKey.startsWith('local:')
     ? (submittedScopeKey.slice(6) === 'welcome' ? '' : submittedScopeKey.slice(6))
     : '';
-  const hasQuotes = store.quotes.length > 0;
+  const submittedQuoteIds = store.quotes.map((q) => q.id);
+  const submittedImageIds = attachedImages.map((img) => img.id);
   launchingRemoteRef.current = true;
   setLaunchingRemote(true);
   void Promise.resolve()
@@ -501,11 +502,11 @@ export function submitRemoteWorkspaceLaunch(params: {
             && shouldClearSubmittedDraft(composerTextRef.current, submittedDraft);
           clearAcceptedLocalDraft(submittedScopeKey, submittedDraft, currentScopeKey, composerTextRef);
           if (clearLiveText) store.setComposerText('');
-          if (hasQuotes) store.clearQuotes(submittedScopeSessionId);
-          if (attachedImages.length > 0) {
-            if (store.clearImageAttachments) store.clearImageAttachments(submittedScopeSessionId);
+          if (submittedQuoteIds.length > 0) store.clearQuotes(submittedScopeSessionId, submittedQuoteIds);
+          if (submittedImageIds.length > 0) {
+            if (store.clearImageAttachments) store.clearImageAttachments(submittedScopeSessionId, submittedImageIds);
             else if (currentScopeKey === submittedScopeKey) {
-              for (const image of attachedImages) store.removeImageAttachment?.(image.id);
+              for (const id of submittedImageIds) store.removeImageAttachment?.(id);
             }
           }
           (onOpenRemoteSession ?? agentHub.selectRemoteSession)(runnerId, hubId);

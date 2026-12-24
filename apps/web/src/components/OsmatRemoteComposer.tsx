@@ -342,14 +342,15 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     const submittedDraft = composerTextRef.current;
     const submittedScopeKey = draftScopeKey;
     const submittedSessionId = activeSid ?? '';
-    const hasQuotes = store.quotes.length > 0;
+    const submittedQuoteIds = store.quotes.map((q) => q.id);
+    const submittedImageIds = attachedImages.map((img) => img.id);
     const clearSubmitted = () => {
       const clearLiveText = draftScopeKeyRef.current === submittedScopeKey
         && shouldClearSubmittedDraft(composerTextRef.current, submittedDraft);
       clearAcceptedLocalDraft(submittedScopeKey, submittedDraft, draftScopeKeyRef.current, composerTextRef);
       if (clearLiveText) store.setComposerText('');
-      if (hasQuotes) store.clearQuotes(submittedSessionId);
-      if (queuedImgs) store.clearImageAttachments?.(submittedSessionId);
+      if (submittedQuoteIds.length > 0) store.clearQuotes(submittedSessionId, submittedQuoteIds);
+      if (submittedImageIds.length > 0) store.clearImageAttachments?.(submittedSessionId, submittedImageIds);
     };
     if (runningSendIntent(runningSend, alternate) === 'queue') {
       store.enqueuePrompt(fullText, activeSid, queuedImgs);
