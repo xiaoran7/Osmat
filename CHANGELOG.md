@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Web 远端洞察面板稳健性与标签区分：抽离 `agenthubRemoteFetch.ts` 将网络错误与 30s 超时归一为结构化结果（区分 `GET`/`HEAD` 超时返回 `408` 与已发出 `POST` 命令超时返回 `status: 0`，保留调用方 `AbortSignal` 取消语义与 `dispatchRemoteCommand` 的 `command_outcome_unknown`/`indeterminate` 及原 `clientCmdId` 契约）；为 `AgentHubInsightsPanel` 补齐 `loadData` 与插件操作 `catch` 保护、60s 实时过期计时与 `visibilitychange`/`online` 重检，并抽离 `agenthubRunnerLabels.ts` 在范围选择器、默认能力目标与各工作站贡献行中为重名工作站追加 6 位短 ID 后缀。
+
 ### 2026-12-23 · Android 轮询审批提醒、FCM 驱逐门控与 SupervisorJob 作用域
 
 - Android 后台远端审批提醒与稳定性加固：`RemoteWorkMonitor` 新增带投递/去重结果返回值的 `onApproval` 回调，仅在成功提醒或确认已被有效去重/取消后才将 `approval.id` 记入 `notifiedApprovalIds`（切账号或 `bind(null)` 清空），通知关闭期间或投递失败的待审批项在重新启用/后续轮询时自动重试；`OsmatWorkOverlayManager.handlePolledApproval` 经 `cancel_approval` 墓碑、审批权限与共享 `duplicateApproval`（投递失败自动回滚去重键）后，通过 `osmat_alerts_v3`（与 FCM 共用确定性 `approvalNotificationId` 及活跃干预追踪，前台同会话仅提示音）发送横幅提醒；`AgentHubFcmPayloadHandler.handleIncoming` 将 `onRemotePushFinished` 移至权限与事件/完成去重门控之后，避免重复或被禁推送误驱逐监控项；`RemoteWorkMonitor.sync()` 改用可复用的 `SupervisorJob` + `CoroutineExceptionHandler` 作用域并仅取消子轮询协程。
