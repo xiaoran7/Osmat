@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 补齐本机直连 `/v3/remote/events` 的 `snapshot_required` 契约与缓存失效：`translateLocalEventsResponse` 严格按有限非负整数解析 `snapshot.cursor`（缺失或非法时回退 `afterCursor`）并补充返回 `snapshot_required: true`、`truncated: true`、`has_more: false`；`LocalOsmatRunnerDirectClient.fetchLocalEventsFallback` 收到 `snapshot_required` 时同步失效本机 light/live 快照缓存，确保客户端随后的 `after=0` 快照重置读取最新工作站状态。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。

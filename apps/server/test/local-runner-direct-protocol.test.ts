@@ -15,6 +15,7 @@ import {
   extractFrameHubSessionId,
   isHostGenerationMismatchCode,
   mapLocalFallbackEventFrames,
+  translateLocalEventsResponse,
   translateLocalExecuteResponse,
 } from '../src/local-runner-protocol.js';
 
@@ -98,6 +99,58 @@ describe('local-runner-protocol pure helpers', () => {
 
     const unfiltered = mapLocalFallbackEventFrames(rawEvents, 'runner_local');
     expect(unfiltered.map((f) => f.cursor)).toEqual([11, 12, 13, 14, 15, 16, 17]);
+  });
+
+  it('translates snapshot_required with newer or missing snapshot.cursor to v3 truncated reset', () => {
+    const withNewerCursor = translateLocalEventsResponse(
+      { ok: true, result: { status: 'snapshot_required', snapshot: { cursor: 512, sessions: [] } } },
+      'runner_1',
+      42,
+      200,
+      'hub_1',
+    );
+    expect(withNewerCursor).toEqual({
+      handled: true,
+      status: 200,
+      body: {
+        ok: true,
+        local_direct: true,
+        truncated: true,
+        snapshot_required: true,
+        events: [],
+        cursor: 512,
+        server_cursor: 512,
+        has_more: false,
+      },
+    });
+
+    const missingCursor = translateLocalEventsResponse(
+      { ok: true, result: { status: 'snapshot_required', snapshot: { sessions: [] } } },
+      'runner_1',
+      42,
+      200,
+    );
+    expect(missingCursor.body).toMatchObject({
+      ok: true,
+      local_direct: true,
+      truncated: true,
+      snapshot_required: true,
+      events: [],
+      cursor: 42,
+      server_cursor: 42,
+      has_more: false,
+    });
+
+    const invalidCursor = translateLocalEventsResponse(
+      { ok: true, result: { status: 'snapshot_required', snapshot: { cursor: -7 } } },
+      'runner_1',
+      42,
+      200,
+    );
+    expect(invalidCursor.body.cursor).toBe(42);
+    expect(invalidCursor.body.server_cursor).toBe(42);
+    expect(invalidCursor.body.truncated).toBe(true);
+    expect(invalidCursor.body.snapshot_required).toBe(true);
   });
 });
 
@@ -655,5 +708,78 @@ describe('LocalOsmatRunnerDirectClient protocol translation and enrichment', () 
     const partialDiscovery = (partialRes.body.hello as Record<string, unknown>).discovery as Record<string, unknown>;
     expect(partialDiscovery.has_more).toBe(true);
     expect(partialDiscovery.truncated).toBe(true);
+  });
+
+  it('returns truncated + snapshot_required and invalidates cached snapshots on snapshot_required', async () => {
+    const runnerId = 'runner_snap_req_cache';
+    let snapshotCalls = 0;
+
+    const mockRunner = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === '/api/status') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({ type: 'status', result: { host_generation: 'gen-6', workspaces: [] } }));
+        return;
+      }
+      if (url.pathname === '/api/snapshot') {
+        snapshotCalls += 1;
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({
+          cursor: snapshotCalls === 1 ? 42 : 512,
+          sessions: [{ hub_session_id: 'hub_1', execution_state: 'idle' }],
+        }));
+        return;
+      }
+      if (url.pathname === '/api/discover') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({ result: { candidates: [], available_agents: [] } }));
+        return;
+      }
+      if (url.pathname === '/api/events') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({
+          ok: true,
+          result: { status: 'snapshot_required', snapshot: { cursor: 512, sessions: [] } },
+        }));
+        return;
+      }
+      res.writeHead(404, JSON_HEADERS);
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+    servers.push(mockRunner);
+    await new Promise<void>((done) => mockRunner.listen(0, '127.0.0.1', () => done()));
+    const port = (mockRunner.address() as AddressInfo).port;
+
+    const client = new LocalOsmatRunnerDirectClient({
+      runnerSidecar: {
+        getStatus: async () => ({ running: true, port, deviceId: runnerId, hostGeneration: 'gen-6' }),
+        getCandidateLocalWebTokens: () => [],
+      } as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'],
+      productStore: {} as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['productStore'],
+    });
+
+    const initialSnap = await client.fetchLiveSnapshot();
+    expect(initialSnap?.cursor).toBe(42);
+    expect(snapshotCalls).toBe(1);
+
+    const evRes = await client.fetchLocalEventsFallback(runnerId, 42, 200, 'hub_1');
+    expect(evRes).toEqual({
+      handled: true,
+      status: 200,
+      body: {
+        ok: true,
+        local_direct: true,
+        truncated: true,
+        snapshot_required: true,
+        events: [],
+        cursor: 512,
+        server_cursor: 512,
+        has_more: false,
+      },
+    });
+
+    const refreshedSnap = await client.fetchLiveSnapshot();
+    expect(refreshedSnap?.cursor).toBe(512);
+    expect(snapshotCalls).toBe(2);
   });
 });
