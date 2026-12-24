@@ -75,7 +75,7 @@ internal class RemoteWorkMonitor(
     private val isFcmActive: () -> Boolean = { false },
     private val isPersistentKeepAlive: () -> Boolean = { OsmatNotificationHelper.DEFAULT_PERSISTENT_KEEPALIVE },
     private val isOverlayVisible: () -> Boolean = { false },
-    private val onApproval: (RemoteWork, WorkApproval) -> Unit = { _, _ -> },
+    private val onApproval: (RemoteWork, WorkApproval) -> Boolean = { _, _ -> true },
     scope: CoroutineScope? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val pollGateway: (AgentHubGatewayClient, Map<String, RemoteWork>) -> Pair<Int, List<RemoteWork>> = ::defaultPollGateway,
@@ -252,12 +252,19 @@ internal class RemoteWorkMonitor(
     }
 
     internal fun applyPollUpdates(requested: Map<String, RemoteWork>, updates: List<RemoteWork>) {
+        val updatedKeys = hashSetOf<String>()
         for (work in updates) {
             val latest = watching[work.key] ?: continue
             if (latest.overlayId != work.overlayId || !latest.matchesTurn(work.turnId)) continue
             if (shouldSkipInFlightPollUpdate(requested[work.key], latest, work)) continue
             val next = if (latest === requested[work.key]) work else latest.copy(state = work.state, approval = work.approval)
+            updatedKeys.add(work.key)
             update(next, fromSnapshot = true)
+        }
+        for (work in watching.values.toList()) {
+            if (work.key !in updatedKeys) {
+                notifyApprovalIfNeeded(work)
+            }
         }
     }
 
@@ -265,8 +272,10 @@ internal class RemoteWorkMonitor(
         if (!work.waiting) return
         val approval = work.approval ?: return
         val approvalId = approval.id.trim()
-        if (approvalId.isEmpty() || !notifiedApprovalIds.add(approvalId)) return
-        onApproval(work, approval)
+        if (approvalId.isEmpty() || approvalId in notifiedApprovalIds) return
+        if (onApproval(work, approval)) {
+            notifiedApprovalIds.add(approvalId)
+        }
     }
 
     private fun sync() {

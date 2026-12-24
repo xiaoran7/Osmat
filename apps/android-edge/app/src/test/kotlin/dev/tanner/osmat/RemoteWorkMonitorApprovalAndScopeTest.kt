@@ -45,7 +45,10 @@ class RemoteWorkMonitorApprovalAndScopeTest {
         val monitor = RemoteWorkMonitor(
             onChange = {},
             onFinish = {},
-            onApproval = { work, approval -> emitted.add(work.key to approval.id) },
+            onApproval = { work, approval ->
+                emitted.add(work.key to approval.id)
+                true
+            },
         )
         val task = RemoteWork("pc", "hub", "turn-1", 100L, title = "Build", state = "running", start = true)
         monitor.update(task)
@@ -88,8 +91,9 @@ class RemoteWorkMonitorApprovalAndScopeTest {
         val posted = mutableListOf<Triple<Int, String, String?>>()
         var soundCalls = 0
 
-        // 1. Disallowed by permission/setting -> skipped and does NOT poison dedup cache
-        assertFalse(
+        // 1. Disallowed by permission/setting -> RETRY and does NOT poison dedup cache
+        assertEquals(
+            OsmatWorkOverlayManager.PolledApprovalResult.RETRY,
             OsmatWorkOverlayManager.handlePolledApproval(
                 ctx = ctx,
                 work = work,
@@ -102,8 +106,24 @@ class RemoteWorkMonitorApprovalAndScopeTest {
         )
         assertTrue(posted.isEmpty())
 
-        // 2. Allowed in background -> posts once with deterministic approvalNotificationId and sessionKey
-        assertTrue(
+        // 2. Delivery failure -> RETRY and rolls back dedup cache so next attempt succeeds
+        assertEquals(
+            OsmatWorkOverlayManager.PolledApprovalResult.RETRY,
+            OsmatWorkOverlayManager.handlePolledApproval(
+                ctx = ctx,
+                work = work,
+                approval = approval,
+                shouldNotify = { true },
+                isForeground = { false },
+                playSound = { soundCalls++; true },
+                postNotification = { _, _, _, _, _ -> false },
+            ),
+        )
+        assertTrue(posted.isEmpty())
+
+        // 3. Allowed in background -> posts once with deterministic approvalNotificationId and sessionKey
+        assertEquals(
+            OsmatWorkOverlayManager.PolledApprovalResult.NOTIFIED,
             OsmatWorkOverlayManager.handlePolledApproval(
                 ctx = ctx,
                 work = work,
@@ -119,8 +139,9 @@ class RemoteWorkMonitorApprovalAndScopeTest {
             posted,
         )
 
-        // 3. Repeated poll or subsequent FCM for same approval.id is deduplicated
-        assertFalse(
+        // 4. Repeated poll or subsequent FCM for same approval.id is deduplicated (DEDUPED)
+        assertEquals(
+            OsmatWorkOverlayManager.PolledApprovalResult.DEDUPED,
             OsmatWorkOverlayManager.handlePolledApproval(
                 ctx = ctx,
                 work = work,
@@ -134,9 +155,10 @@ class RemoteWorkMonitorApprovalAndScopeTest {
         assertTrue(AgentHubFcmPayloadHandler.duplicateApproval("ap-99"))
         assertEquals(1, posted.size)
 
-        // 4. Cancel tombstone blocks stale polled approval
+        // 5. Cancel tombstone blocks stale polled approval (DEDUPED)
         AgentHubFcmPayloadHandler.recordCancelTombstone("approval", "ap-cancelled")
-        assertFalse(
+        assertEquals(
+            OsmatWorkOverlayManager.PolledApprovalResult.DEDUPED,
             OsmatWorkOverlayManager.handlePolledApproval(
                 ctx = ctx,
                 work = work,
@@ -149,8 +171,9 @@ class RemoteWorkMonitorApprovalAndScopeTest {
         )
         assertEquals(1, posted.size)
 
-        // 5. Same session in foreground plays sound only without posting notification
-        assertTrue(
+        // 6. Same session in foreground plays sound only without posting notification
+        assertEquals(
+            OsmatWorkOverlayManager.PolledApprovalResult.NOTIFIED,
             OsmatWorkOverlayManager.handlePolledApproval(
                 ctx = ctx,
                 work = work,
@@ -163,6 +186,202 @@ class RemoteWorkMonitorApprovalAndScopeTest {
         )
         assertEquals(1, soundCalls)
         assertEquals(1, posted.size)
+    }
+
+    @Test
+    fun `waiting approval retries across polls after notifications re-enabled or delivery fails`() {
+        val ctx = TestActivity(InMemoryPrefs())
+        var notificationsEnabled = false
+        var deliverySucceeds = false
+        var callbackAttempts = 0
+        val delivered = mutableListOf<String>()
+
+        val monitor = RemoteWorkMonitor(
+            onChange = {},
+            onFinish = {},
+            onApproval = { work, approval ->
+                callbackAttempts++
+                val result = OsmatWorkOverlayManager.handlePolledApproval(
+                    ctx = ctx,
+                    work = work,
+                    approval = approval,
+                    shouldNotify = { notificationsEnabled },
+                    isForeground = { false },
+                    postNotification = { _, _, _, _, _ ->
+                        if (deliverySucceeds) {
+                            delivered.add(approval.id)
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                )
+                result != OsmatWorkOverlayManager.PolledApprovalResult.RETRY
+            },
+        )
+
+        val running = RemoteWork("pc-1", "hub-1", "t-1", 100L, title = "Build", state = "running", start = true)
+        monitor.update(running)
+
+        val waitingSnapshot = """{"runners":[{"runner_id":"pc-1","hello":{"pending_approvals":[
+          {"hub_session_id":"hub-1","turn_id":"t-1","host_generation":"g1","approval_id":"ap-retry",
+           "tool_name":"bash","command_preview":"npm test"}]}}],
+          "sessions":[{"runner_id":"pc-1","binding":{"hub_session_id":"hub-1","current_turn_id":"t-1",
+          "host_generation":"g1","execution_state":"awaiting_permission"}}]}"""
+
+        // Poll 1: approval arrives while notifications are disabled -> not delivered, NOT marked as notified
+        val req1 = mapOf(running.key to running)
+        monitor.applyPollUpdates(req1, RemoteWorkMonitor.reconcile(req1, waitingSnapshot))
+        assertEquals(1, callbackAttempts)
+        assertTrue(delivered.isEmpty())
+
+        // Poll 2: notifications re-enabled while approval still waiting (unchanged snapshot -> empty reconcile diff),
+        // but delivery fails -> rolls back dedup key and still NOT marked as notified
+        notificationsEnabled = true
+        val currentWaiting = monitor.visibleWork().single()
+        val req2 = mapOf(currentWaiting.key to currentWaiting)
+        val updates2 = RemoteWorkMonitor.reconcile(req2, waitingSnapshot)
+        assertTrue(updates2.isEmpty(), "Unchanged waiting snapshot produces no reconcile diff")
+        monitor.applyPollUpdates(req2, updates2)
+        assertEquals(2, callbackAttempts)
+        assertTrue(delivered.isEmpty())
+
+        // Poll 3: delivery now succeeds on unchanged waiting snapshot -> alerts once and marks notified
+        deliverySucceeds = true
+        monitor.applyPollUpdates(req2, RemoteWorkMonitor.reconcile(req2, waitingSnapshot))
+        assertEquals(3, callbackAttempts)
+        assertEquals(listOf("ap-retry"), delivered)
+
+        // Poll 4: already marked notified -> callback is not invoked again
+        monitor.applyPollUpdates(req2, RemoteWorkMonitor.reconcile(req2, waitingSnapshot))
+        assertEquals(3, callbackAttempts)
+        assertEquals(listOf("ap-retry"), delivered)
+    }
+
+    @Test
+    fun `FCM and polling together alert exactly once regardless of arrival order`() {
+        val ctx = TestActivity(InMemoryPrefs())
+        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = true, approvals = true)
+
+        // Case 1: FCM delivers first, then polling observes the same approval -> total alerts = 1
+        var case1TotalAlerts = 0
+        var case1PollCallbacks = 0
+        assertTrue(
+            AgentHubFcmPayloadHandler.handleIncoming(
+                context = ctx,
+                data = mapOf(
+                    "type" to "approval",
+                    "event_id" to "evt-fcm-first",
+                    "runner_id" to "pc-1",
+                    "hub_session_id" to "hub-1",
+                    "approval_id" to "ap-fcm-first",
+                    "body" to "npm test",
+                ),
+                deliverNotification = { _, _, _, _, _, _, _ ->
+                    case1TotalAlerts++
+                    true
+                },
+            ),
+        )
+        val monitor1 = RemoteWorkMonitor(
+            onChange = {},
+            onFinish = {},
+            onApproval = { work, approval ->
+                case1PollCallbacks++
+                OsmatWorkOverlayManager.handlePolledApproval(
+                    ctx = ctx,
+                    work = work,
+                    approval = approval,
+                    shouldNotify = { true },
+                    isForeground = { false },
+                    postNotification = { _, _, _, _, _ ->
+                        case1TotalAlerts++
+                        true
+                    },
+                ) != OsmatWorkOverlayManager.PolledApprovalResult.RETRY
+            },
+        )
+        val work1 = RemoteWork("pc-1", "hub-1", "t-1", 100L, state = "waiting", start = true, approval = WorkApproval("ap-fcm-first"))
+        monitor1.update(work1)
+        // Second poll after DEDUPED must not invoke onApproval again
+        monitor1.applyPollUpdates(mapOf(work1.key to work1), emptyList())
+        assertEquals(1, case1TotalAlerts)
+        assertEquals(1, case1PollCallbacks)
+
+        // Case 2: Polling delivers first, then FCM arrives for the same approval -> total alerts = 1
+        var case2TotalAlerts = 0
+        val monitor2 = RemoteWorkMonitor(
+            onChange = {},
+            onFinish = {},
+            onApproval = { work, approval ->
+                OsmatWorkOverlayManager.handlePolledApproval(
+                    ctx = ctx,
+                    work = work,
+                    approval = approval,
+                    shouldNotify = { true },
+                    isForeground = { false },
+                    postNotification = { _, _, _, _, _ ->
+                        case2TotalAlerts++
+                        true
+                    },
+                ) != OsmatWorkOverlayManager.PolledApprovalResult.RETRY
+            },
+        )
+        monitor2.update(RemoteWork("pc-1", "hub-2", "t-2", 200L, state = "waiting", start = true, approval = WorkApproval("ap-poll-first")))
+        assertFalse(
+            AgentHubFcmPayloadHandler.handleIncoming(
+                context = ctx,
+                data = mapOf(
+                    "type" to "approval",
+                    "event_id" to "evt-poll-first",
+                    "runner_id" to "pc-1",
+                    "hub_session_id" to "hub-2",
+                    "approval_id" to "ap-poll-first",
+                    "body" to "npm test",
+                ),
+                deliverNotification = { _, _, _, _, _, _, _ ->
+                    case2TotalAlerts++
+                    true
+                },
+            ),
+        )
+        assertEquals(1, case2TotalAlerts)
+
+        // Case 3: FCM delivery fails -> polling falls back and alerts once
+        var case3TotalAlerts = 0
+        assertFalse(
+            AgentHubFcmPayloadHandler.handleIncoming(
+                context = ctx,
+                data = mapOf(
+                    "type" to "approval",
+                    "event_id" to "evt-fcm-fail",
+                    "runner_id" to "pc-1",
+                    "hub_session_id" to "hub-3",
+                    "approval_id" to "ap-fcm-fail",
+                    "body" to "npm test",
+                ),
+                deliverNotification = { _, _, _, _, _, _, _ -> false },
+            ),
+        )
+        val monitor3 = RemoteWorkMonitor(
+            onChange = {},
+            onFinish = {},
+            onApproval = { work, approval ->
+                OsmatWorkOverlayManager.handlePolledApproval(
+                    ctx = ctx,
+                    work = work,
+                    approval = approval,
+                    shouldNotify = { true },
+                    isForeground = { false },
+                    postNotification = { _, _, _, _, _ ->
+                        case3TotalAlerts++
+                        true
+                    },
+                ) != OsmatWorkOverlayManager.PolledApprovalResult.RETRY
+            },
+        )
+        monitor3.update(RemoteWork("pc-1", "hub-3", "t-3", 300L, state = "waiting", start = true, approval = WorkApproval("ap-fcm-fail")))
+        assertEquals(1, case3TotalAlerts)
     }
 
     @Test
@@ -180,7 +399,10 @@ class RemoteWorkMonitorApprovalAndScopeTest {
             val monitor = RemoteWorkMonitor(
                 onChange = {},
                 onFinish = {},
-                onApproval = { _, approval -> emittedApprovals.add(approval.id) },
+                onApproval = { _, approval ->
+                    emittedApprovals.add(approval.id)
+                    true
+                },
                 scope = scope,
                 ioDispatcher = dispatcher,
                 pollGateway = { _, requested ->

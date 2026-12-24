@@ -230,14 +230,15 @@ class AgentHubFcmPayloadHandlerTest {
     }
 
     @Test
-    fun `handleIncoming deduplicates FCM approval against prior polled approval id`() {
+    fun `handleIncoming deduplicates FCM approval against prior polled approval id and rolls back on delivery failure`() {
         val ctx = TestPrefsContext(TestInMemoryPrefs())
         OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = true, approvals = true)
+        var deliveredCount = 0
 
         // Simulate polled approval already emitted
         assertFalse(AgentHubFcmPayloadHandler.duplicateApproval("ap-shared"))
 
-        // Subsequent FCM approval push with same approval_id is dropped
+        // Subsequent FCM approval push with same approval_id is dropped without invoking deliverNotification
         assertFalse(
             AgentHubFcmPayloadHandler.handleIncoming(
                 context = ctx,
@@ -249,8 +250,47 @@ class AgentHubFcmPayloadHandlerTest {
                     "approval_id" to "ap-shared",
                     "body" to "npm test",
                 ),
+                deliverNotification = { _, _, _, _, _, _, _ ->
+                    deliveredCount++
+                    true
+                },
             ),
         )
+        assertEquals(0, deliveredCount)
+
+        // If FCM delivery fails, approval dedup key is rolled back so retry / polling can still deliver once
+        assertFalse(
+            AgentHubFcmPayloadHandler.handleIncoming(
+                context = ctx,
+                data = mapOf(
+                    "type" to "approval",
+                    "event_id" to "evt-ap-retry-1",
+                    "runner_id" to "pc-1",
+                    "hub_session_id" to "hub-1",
+                    "approval_id" to "ap-retry",
+                    "body" to "npm test",
+                ),
+                deliverNotification = { _, _, _, _, _, _, _ -> false },
+            ),
+        )
+        assertTrue(
+            AgentHubFcmPayloadHandler.handleIncoming(
+                context = ctx,
+                data = mapOf(
+                    "type" to "approval",
+                    "event_id" to "evt-ap-retry-2",
+                    "runner_id" to "pc-1",
+                    "hub_session_id" to "hub-1",
+                    "approval_id" to "ap-retry",
+                    "body" to "npm test",
+                ),
+                deliverNotification = { _, _, _, _, _, _, _ ->
+                    deliveredCount++
+                    true
+                },
+            ),
+        )
+        assertEquals(1, deliveredCount)
     }
 
     private class TestPrefsContext(private val prefs: SharedPreferences) : Activity() {

@@ -182,6 +182,13 @@ internal object AgentHubFcmPayloadHandler {
     }
 
     @Synchronized
+    fun clearApprovalDedup(approvalId: String?) {
+        val clean = approvalId?.trim().orEmpty()
+        if (clean.isEmpty()) return
+        seenEventIds.remove("approval:$clean")
+    }
+
+    @Synchronized
     fun duplicateCompletion(key: String, turnId: String, sentAtMs: Long? = null, nowMs: Long = System.currentTimeMillis()): Boolean {
         pruneExpiredLocked(nowMs)
         val observedKey = "observed:$key"
@@ -335,6 +342,7 @@ internal object AgentHubFcmPayloadHandler {
         fallbackBody: String? = null,
         sentAtMs: Long = 0L,
         onRemotePushFinished: (String, String, Long) -> Unit = OsmatWorkOverlayManager::onRemotePushFinished,
+        deliverNotification: (Context, Int, String, String, String?, String, Boolean) -> Boolean = ::postNotification,
     ): Boolean {
         val type = data["type"]?.trim()?.lowercase()
         val completion = type == "reply" || type == "desktop_idle" || type == "error"
@@ -369,23 +377,29 @@ internal object AgentHubFcmPayloadHandler {
                 }
                 if (!allowed) return false
                 if (shouldDropDuplicate(action.eventId)) return false
-                if (action.kind == "approval" && duplicateApproval(action.targetId)) return false
+                val isApproval = action.kind == "approval" && !action.targetId.isNullOrBlank()
+                if (isApproval && duplicateApproval(action.targetId)) return false
                 if (completion && action.sessionKey != null && duplicateCompletion(action.sessionKey, turnId, sentAtMs)) return false
                 if (completion && action.sessionKey != null) {
                     onRemotePushFinished(action.sessionKey, turnId, sentAtMs)
                 }
-                if (type != "test" && OsmatNotificationHelper.isSessionInForeground(action.sessionKey)) {
-                    return OsmatNotificationHelper.playAlertSound(context)
+                val delivered = if (type != "test" && OsmatNotificationHelper.isSessionInForeground(action.sessionKey)) {
+                    OsmatNotificationHelper.playAlertSound(context)
+                } else {
+                    deliverNotification(
+                        context,
+                        action.notifId,
+                        action.title,
+                        action.body,
+                        action.sessionKey,
+                        action.category,
+                        type == "approval" || type == "question",
+                    )
                 }
-                postNotification(
-                    context = context,
-                    notifId = action.notifId,
-                    title = action.title,
-                    body = action.body,
-                    sessionKey = action.sessionKey,
-                    category = action.category,
-                    isIntervention = type == "approval" || type == "question",
-                )
+                if (!delivered && isApproval) {
+                    clearApprovalDedup(action.targetId)
+                }
+                delivered
             }
         }
     }

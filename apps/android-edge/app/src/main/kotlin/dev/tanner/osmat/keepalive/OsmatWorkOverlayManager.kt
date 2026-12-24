@@ -86,11 +86,16 @@ object OsmatWorkOverlayManager {
         isPersistentKeepAlive = ::isPersistentKeepAliveNow,
         isOverlayVisible = { hasSessionWindow },
         onApproval = { work, approval ->
-            appContext?.let { ctx ->
-                handlePolledApproval(ctx, work, approval)
-            }
+            val ctx = appContext
+            ctx != null && handlePolledApproval(ctx, work, approval) != PolledApprovalResult.RETRY
         },
     )
+
+    internal enum class PolledApprovalResult {
+        NOTIFIED,
+        DEDUPED,
+        RETRY,
+    }
 
     internal fun handlePolledApproval(
         ctx: Context,
@@ -109,26 +114,34 @@ object OsmatWorkOverlayManager {
                 isIntervention = true,
             )
         },
-    ): Boolean {
+    ): PolledApprovalResult {
         val approvalId = approval.id.trim()
-        if (approvalId.isEmpty()) return false
-        if (!shouldNotify(ctx)) return false
-        if (AgentHubFcmPayloadHandler.isCanceledTombstone("approval", approvalId)) return false
-        if (AgentHubFcmPayloadHandler.duplicateApproval(approvalId)) return false
-        if (isForeground(work.key)) return playSound(ctx)
-        val title = work.title.ifBlank {
-            runCatching { ctx.getString(R.string.work_remote) }.getOrNull().orEmpty().ifBlank { "AgentHub 等待审批放行" }
+        if (approvalId.isEmpty()) return PolledApprovalResult.RETRY
+        if (AgentHubFcmPayloadHandler.isCanceledTombstone("approval", approvalId)) return PolledApprovalResult.DEDUPED
+        if (!shouldNotify(ctx)) return PolledApprovalResult.RETRY
+        if (AgentHubFcmPayloadHandler.duplicateApproval(approvalId)) return PolledApprovalResult.DEDUPED
+        val delivered = if (isForeground(work.key)) {
+            playSound(ctx)
+        } else {
+            val title = work.title.ifBlank {
+                runCatching { ctx.getString(R.string.work_remote) }.getOrNull().orEmpty().ifBlank { "AgentHub 等待审批放行" }
+            }
+            val detail = listOfNotNull(
+                approval.tool.takeIf { it.isNotBlank() }?.let(::humanizeOverlayTool),
+                approval.target.takeIf { it.isNotBlank() },
+                approval.reason.takeIf { it.isNotBlank() },
+            ).joinToString(" · ").take(160)
+            val body = detail.ifBlank {
+                runCatching { ctx.getString(R.string.work_waiting) }.getOrNull().orEmpty().ifBlank { "等待你确认" }
+            }
+            val notifId = AgentHubFcmPayloadHandler.approvalNotificationId(approvalId)
+            postNotification(ctx, notifId, title, body, work.key)
         }
-        val detail = listOfNotNull(
-            approval.tool.takeIf { it.isNotBlank() }?.let(::humanizeOverlayTool),
-            approval.target.takeIf { it.isNotBlank() },
-            approval.reason.takeIf { it.isNotBlank() },
-        ).joinToString(" · ").take(160)
-        val body = detail.ifBlank {
-            runCatching { ctx.getString(R.string.work_waiting) }.getOrNull().orEmpty().ifBlank { "等待你确认" }
+        if (!delivered) {
+            AgentHubFcmPayloadHandler.clearApprovalDedup(approvalId)
+            return PolledApprovalResult.RETRY
         }
-        val notifId = AgentHubFcmPayloadHandler.approvalNotificationId(approvalId)
-        return postNotification(ctx, notifId, title, body, work.key)
+        return PolledApprovalResult.NOTIFIED
     }
 
     private fun isScreenInteractiveNow(): Boolean {
