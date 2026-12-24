@@ -30,12 +30,19 @@ export interface CheckpointRequest {
   keyDecisions?: string[];
 }
 
+const MEMORY_MANAGE_TOOL_RE = /^(?:extra__)?memory_manage(?:__[a-z0-9_-]+)?$/i;
+
+function isMemoryManageToolName(toolName?: string): boolean {
+  const clean = toolName?.trim();
+  return Boolean(clean && MEMORY_MANAGE_TOOL_RE.test(clean));
+}
+
 export function recallSession(entries: SessionTreeEntry[], leaf: string | null, query: string) {
   const term = query.trim().toLowerCase();
   const matches = [];
   for (const entry of sessionBranch(entries, leaf).reverse()) {
     if (entry.kind !== 'user' && entry.kind !== 'assistant' && entry.kind !== 'tool_result') continue;
-    if (entry.toolName === 'context_checkpoint' || !entry.content) continue;
+    if (entry.toolName === 'context_checkpoint' || isMemoryManageToolName(entry.toolName) || !entry.content) continue;
     const index = entry.content.toLowerCase().indexOf(term);
     if (index < 0) continue;
     matches.push({ id: entry.id, role: entry.kind, tool: entry.toolName,
