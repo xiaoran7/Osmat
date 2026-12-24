@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 桌面单实例即时 IPC 受理与旧版 Runner 接管加固
+
+- 抽离 `apps/desktop-win/src-tauri/src/single_instance.rs`，在 `:4392` `TcpListener::bind` 成功后立即以同目录临时文件 + `rename` 原子写入 `instance.token` 并启动接收线程，在 `.setup()` 完成前即刻回复 `OSMAT_ACK` 并缓存 `SHOW`/`QUIT` 指令待回调挂载后重放（`QUIT` 优先于 `SHOW`）；`AddrInUse` 时按有界退避重试（`150/200/250ms`）并在持续失败时 fail-closed 退出，防止启动期双击产生重复宿主与 `:4390` 本地 Hub 会话令牌冲突（保留自测模式豁免）。
+- 调整 `takeover_legacy_runner` 顺序：先执行 `start_osmat_runner_locked(None, false)`，仅在 `osmat-runner` 成功启动后才通过 `disable_legacy_startup_after_start` 备份并禁用旧版 Startup 启动项；备份失败时返回 `LEGACY_STARTUP_BACKUP_FAILED` 错误态与提示，不再静默丢弃错误。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。

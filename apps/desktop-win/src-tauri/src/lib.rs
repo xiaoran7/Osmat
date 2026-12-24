@@ -8,6 +8,7 @@ pub mod host_runtime;
 pub mod hub_auth;
 pub mod power_wake;
 pub mod runner_runtime;
+pub mod single_instance;
 pub(crate) mod tray_and_selftest;
 pub mod win32_shell;
 mod window_events;
@@ -17,10 +18,12 @@ pub mod window_state;
 pub use tray_and_selftest::SelfTestBenchmarkReport;
 
 use host_runtime::{
-    cached_verify_floor_job, ensure_local_hub_online, load_or_create_instance_token,
-    osmat_local_data_dir, send_single_instance_command, send_single_instance_command_with_ack,
-    spawn_coalesced_instance_listener, stop_managed_hub_child, LocalHubBootStatus,
-    SINGLE_INSTANCE_PORT,
+    cached_verify_floor_job, ensure_local_hub_online, osmat_local_data_dir,
+    stop_managed_hub_child, LocalHubBootStatus,
+};
+use single_instance::{
+    load_or_create_instance_token, send_single_instance_command_with_ack_retry,
+    SingleInstanceServer, SINGLE_INSTANCE_PORT,
 };
 use runner_runtime::{
     ensure_osmat_runner_online_if_enabled, get_launch_at_login, get_osmat_runner_status,
@@ -573,29 +576,38 @@ pub fn run_desktop_host() {
     let is_self_test = opts.self_test_out.is_some() || opts.self_test_stdout;
 
     if opts.quit_running {
-        let _ = send_single_instance_command("QUIT");
+        let _ = send_single_instance_command_with_ack_retry("QUIT");
         return;
     }
 
-    let instance_listener = if is_self_test {
+    let instance_server = if is_self_test {
         None
     } else {
         match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], SINGLE_INSTANCE_PORT))) {
             Ok(listener) => {
                 let token = load_or_create_instance_token();
-                Some((listener, token))
+                Some(SingleInstanceServer::start(listener, token))
             }
-            Err(_) => {
-                if opts.headless_tray {
-                    if send_single_instance_command("PING") {
-                        return;
-                    }
-                } else if let Some(ack) = send_single_instance_command_with_ack("PING") {
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                let handed_off = if opts.headless_tray {
+                    send_single_instance_command_with_ack_retry("PING").is_some()
+                } else if let Some(ack) = send_single_instance_command_with_ack_retry("PING") {
                     let _ = allow_host_set_foreground(ack.host_pid);
-                    if send_single_instance_command("SHOW") {
-                        return;
-                    }
+                    send_single_instance_command_with_ack_retry("SHOW").is_some()
+                } else {
+                    false
+                };
+                if !handed_off {
+                    eprintln!(
+                        "Osmat single-instance port 127.0.0.1:{SINGLE_INSTANCE_PORT} is already in use and IPC handoff failed after retries; exiting to prevent duplicate host."
+                    );
                 }
+                return;
+            }
+            Err(err) => {
+                eprintln!(
+                    "Osmat failed to bind single-instance port 127.0.0.1:{SINGLE_INSTANCE_PORT}: {err}"
+                );
                 None
             }
         }
@@ -686,12 +698,10 @@ pub fn run_desktop_host() {
             if let Err(code) = power_wake::register_system_power_listener() {
                 eprintln!("Osmat power resume listener registration failed: win32 error {code}");
             }
-            if let Some((listener, token)) = instance_listener {
+            if let Some(server) = instance_server {
                 let show_app = handle.clone();
                 let quit_app = handle.clone();
-                spawn_coalesced_instance_listener(
-                    listener,
-                    token,
+                server.attach_callbacks(
                     move || {
                         // Show/focus window immediately (<10ms) and ensure hub & runner health off-thread to prevent 2.7s wake stalls.
                         let _ = open_or_focus_main_window(&show_app, true);
@@ -710,7 +720,7 @@ pub fn run_desktop_host() {
 
             if is_self_test {
                 spawn_self_test_runner(handle, opts.self_test_out.clone(), opts.self_test_stdout);
-            } else {
+            } else if !QUIT_REQUESTED.load(Ordering::SeqCst) {
                 // Start `osmat-runner` immediately without waiting for Codex CLI update latency
                 thread::spawn(|| {
                     let _ = ensure_osmat_runner_online_if_enabled();

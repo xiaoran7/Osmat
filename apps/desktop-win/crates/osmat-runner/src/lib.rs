@@ -28,10 +28,10 @@ pub use osmat_win_driver::{
 };
 pub use process_probe::{
     backup_and_disable_legacy_startup_files, classify_runner_executable,
-    default_windows_startup_dir, format_port_conflict_message, list_running_runner_processes,
-    probe_local_runner_live, probe_runner_http_api_status, scan_legacy_autostart_entries_in,
-    terminate_verified_legacy_runner, DetectedRunnerProcess, LocalRunnerLiveProbe,
-    RunnerHttpStatusProbe,
+    default_windows_startup_dir, disable_legacy_startup_after_start, format_port_conflict_message,
+    list_running_runner_processes, probe_local_runner_live, probe_runner_http_api_status,
+    scan_legacy_autostart_entries_in, terminate_verified_legacy_runner, DetectedRunnerProcess,
+    LocalRunnerLiveProbe, RunnerHttpStatusProbe,
 };
 pub use remote_control::{collect_remote_control_status, OsmatRunnerRemoteControlStatus};
 pub use watchdog::{
@@ -451,6 +451,67 @@ mod tests {
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
         assert!(!leftover_tmp);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_startup_stays_intact_on_failed_start_and_surfaces_backup_errors() {
+        let base = env::temp_dir().join(format!("osmat-runner-takeover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let startup_dir = base.join("Startup");
+        let backup_dir = base.join("legacy-startup-backup");
+        fs::create_dir_all(&startup_dir).unwrap();
+        let launcher = startup_dir.join("AgentHub Runner.vbs");
+        fs::write(&launcher, r#"sh.Run "agenthub-runner.exe web --port 4200", 0, False"#).unwrap();
+
+        // Failed start must leave 100% of legacy Startup files intact.
+        let skipped = disable_legacy_startup_after_start(
+            false,
+            true,
+            Some(&startup_dir),
+            &backup_dir,
+        )
+        .unwrap();
+        assert!(skipped.is_empty());
+        assert!(launcher.is_file());
+        assert!(!backup_dir.exists());
+
+        // Successful start with disable_legacy_autostart=false also leaves files intact.
+        let opt_out = disable_legacy_startup_after_start(
+            true,
+            false,
+            Some(&startup_dir),
+            &backup_dir,
+        )
+        .unwrap();
+        assert!(opt_out.is_empty());
+        assert!(launcher.is_file());
+
+        // Backup error (backup_dir collides with a regular file) must surface Err and preserve launcher.
+        let blocked_backup = base.join("blocked-backup-file");
+        fs::write(&blocked_backup, b"not-a-directory").unwrap();
+        let err = disable_legacy_startup_after_start(
+            true,
+            true,
+            Some(&startup_dir),
+            &blocked_backup,
+        )
+        .expect_err("backup failure must propagate as Err");
+        assert!(err.contains("Failed to create startup backup dir"));
+        assert!(launcher.is_file());
+
+        // Successful start with valid backup_dir disables and backs up launcher.
+        let moved = disable_legacy_startup_after_start(
+            true,
+            true,
+            Some(&startup_dir),
+            &backup_dir,
+        )
+        .unwrap();
+        assert_eq!(moved.len(), 1);
+        assert!(!launcher.exists());
+        assert!(backup_dir.join("AgentHub Runner.vbs").is_file());
 
         let _ = fs::remove_dir_all(&base);
     }
