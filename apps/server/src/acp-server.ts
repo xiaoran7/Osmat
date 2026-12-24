@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import type {
   HarnessMode,
@@ -21,6 +20,7 @@ import {
 import { formatToolContentForAcp, isMemoryToolName, redactMemoryToolInput } from './acp-memory-redaction.js';
 import {
   appendLoopEntriesToAcpHistory,
+  attachAcpStdioServer,
   normalizeAcpSessionId,
   redactAcpHistoryItems,
   resolveAcpSession,
@@ -220,6 +220,26 @@ export class OsmatAcpServer {
 
   getSession(sessionId: string): AcpSessionState | undefined {
     return resolveAcpSession(this.sessions, sessionId)?.session;
+  }
+
+  abortAllActiveRuns(): number {
+    const targetIds = new Set<string>([...this.activeAborts.keys(), ...this.sessionLocks.keys()]);
+    let abortedCount = 0;
+    const now = new Date().toISOString();
+    for (const sessionId of targetIds) {
+      this.cancelGenerations.set(sessionId, (this.cancelGenerations.get(sessionId) ?? 0) + 1);
+      const session = this.sessions.get(sessionId);
+      if (session) {
+        session.cancelled = true;
+        session.updatedAt = now;
+      }
+      const controller = this.activeAborts.get(sessionId);
+      if (controller) {
+        if (!controller.signal.aborted) controller.abort();
+        abortedCount += 1;
+      }
+    }
+    return abortedCount;
   }
 
   async handleRpcLine(line: string, onEmit?: (jsonLine: string) => void): Promise<string[]> {
@@ -760,28 +780,5 @@ const isAcpMain =
 
 if (isAcpMain) {
   const acp = new OsmatAcpServer(undefined, { dataDir: process.env.OSMAT_DATA_DIR?.trim() || resolveDefaultOsmatHomeDir() });
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  let chain = Promise.resolve();
-  rl.on('line', (line) => {
-    // Fast-path bypass: `session/cancel` must abort an active streaming prompt immediately instead of waiting behind it in `chain`!
-    if (isCancelRpcLine(line)) {
-      void acp.handleRpcLine(line, (outLine) => {
-        process.stdout.write(`${outLine}\n`);
-      }).catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : 'ACP internal error';
-        process.stdout.write(`${formatRpcError(null, -32603, msg)}\n`);
-      });
-      return;
-    }
-    chain = chain
-      .then(async () => {
-        await acp.handleRpcLine(line, (outLine) => {
-          process.stdout.write(`${outLine}\n`);
-        });
-      })
-      .catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : 'ACP internal error';
-        process.stdout.write(`${formatRpcError(null, -32603, msg)}\n`);
-      });
-  });
+  attachAcpStdioServer(acp);
 }

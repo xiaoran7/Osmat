@@ -21,6 +21,7 @@ import type {
   LiveDesktopWindowInfo,
   WindowsIntegrityLabel,
 } from '@osmat/protocol';
+import { normalizeHttpUrl } from './desktop-system-telemetry.js';
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_DRIVER_BUFFER_BYTES = 4 * 1024 * 1024;
@@ -490,9 +491,9 @@ export class DesktopNativeBridge {
           running: Boolean(openuu.running),
           serviceInstalled: Boolean(openuu.serviceInstalled),
           deviceCode: optStr(openuu.deviceCode) ?? null,
-          coordUrl: optStr(openuu.coordUrl) ?? null,
-          relayUrl: optStr(openuu.relayUrl) ?? null,
-          binaryPath: optStr(openuu.binaryPath) ?? null,
+          coordUrl: normalizeHttpUrl(openuu.coordUrl),
+          relayUrl: normalizeHttpUrl(openuu.relayUrl),
+          binaryPath: null,
         },
         sunshineDetected: Boolean(rd.sunshineDetected),
         rdpEnabled: Boolean(rd.rdpEnabled),

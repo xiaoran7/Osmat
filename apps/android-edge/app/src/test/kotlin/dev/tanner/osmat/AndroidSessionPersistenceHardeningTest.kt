@@ -6,6 +6,7 @@ import dev.tanner.osmat.keepalive.OnDeviceAgentRunner
 import dev.tanner.osmat.keepalive.PhoneDirectWireClient
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.security.SecureConfigStore
+import dev.tanner.osmat.security.SessionDiskStore
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
@@ -203,7 +204,8 @@ class AndroidSessionPersistenceHardeningTest {
     fun transientPersistFailureRetainsPendingMessagesAndRetriesOnLaterFlush() {
         val tempRoot = Files.createTempDirectory("osmat-transient-flush-").toFile()
         val storageDir = File(tempRoot, "store").apply { mkdirs() }
-        val blockingTmpDir = File(storageDir, "sessions.json.tmp").apply { mkdirs() }
+        val sessionsDir = File(storageDir, SessionDiskStore.SESSIONS_DIR_NAME).apply { mkdirs() }
+        val blockingTmpDir = File(sessionsDir, "${SessionDiskStore.sessionFileName("s-transient")}.tmp").apply { mkdirs() }
         val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = storageDir)
         val turnCalls = AtomicInteger(0)
         val upstream = startFakeChatUpstream {
@@ -265,8 +267,9 @@ class AndroidSessionPersistenceHardeningTest {
     fun persistentPersistFailureEmitsSessionPersistFailedAndReturnsNotOk() {
         val tempRoot = Files.createTempDirectory("osmat-persistent-flush-").toFile()
         val storageDir = File(tempRoot, "store").apply { mkdirs() }
-        // Keep sessions.json.tmp as a directory so every persistSessions write fails with an IOException
-        File(storageDir, "sessions.json.tmp").mkdirs()
+        // Keep per-session .tmp as a directory so every writeSession fails with an IOException
+        val sessionsDir = File(storageDir, SessionDiskStore.SESSIONS_DIR_NAME).apply { mkdirs() }
+        File(sessionsDir, "${SessionDiskStore.sessionFileName("s-persist-fail")}.tmp").mkdirs()
         val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = storageDir)
         val upstream = startFakeChatUpstream { chatSseTextReply("cannot-persist-this") }
         try {

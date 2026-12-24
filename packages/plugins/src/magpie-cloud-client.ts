@@ -328,8 +328,10 @@ export class MagpieCloudClient {
       responseMode: 'text',
     });
     const o = asObj(res.json);
-    const text = asStr(o.text ?? o.line ?? o.summary) || res.text.trim();
-    const compact = asStr(o.compact ?? o.short) || text.slice(0, 64);
+    const text = res.json !== null
+      ? nonEmptyStr(o.text) || nonEmptyStr(o.line) || nonEmptyStr(o.summary)
+      : res.text.trim();
+    const compact = nonEmptyStr(o.compact) || nonEmptyStr(o.short) || text.slice(0, 64);
     return {
       ok: true,
       text,
@@ -726,7 +728,9 @@ export class MagpieCloudClient {
       heldKeyMode = true;
     }
 
-    const anyReachable = Boolean(hello || limit || statusline || quotas || usage || recentPage || mcpServers);
+    const anyReachable = Boolean(
+      hello || limit || statusline || quotas || accounts || usage || recentPage || concurrency || traceRes || mcpServers,
+    );
     const recentItems = recentPage?.items ?? [];
     const slimQuotas = quotas
       ? {
