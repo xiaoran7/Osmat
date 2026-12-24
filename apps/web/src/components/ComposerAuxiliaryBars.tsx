@@ -12,7 +12,7 @@ import {
   useMemo, useRef, useState,
   type ChangeEvent, type ClipboardEvent, type DragEvent, type MutableRefObject,
 } from 'react';
-import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES, MAX_REMOTE_ATTACHMENT_BYTES, MAX_REMOTE_COMMAND_BYTES, type WireImageAttachment } from '@osmat/protocol';
+import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES, MAX_REMOTE_ATTACHMENT_BYTES, MAX_REMOTE_COMMAND_BYTES } from '@osmat/protocol';
 import type { ComposerImageAttachment, OsmatProductStore, PendingRuntimeApproval, QueuedFollowUpItem, QuotedSnippet } from '../types/product';
 import { useI18n } from '../i18n/messages';
 import {
@@ -20,6 +20,7 @@ import {
   createRemoteEnvelopeBudgetTracker,
   createSerializedAttachmentQueue,
   handleComposerPasteEvent,
+  inferImageMediaType,
   isUnsupportedImageFile,
   type RemoteAttachmentWireItem,
   type RemoteCommandEnvelopeParams,
@@ -38,24 +39,11 @@ import { RemoteMessageImages } from './RemoteMessageImages';
 const TEXT_ATTACHMENT_EXT_RE =
   /\.(txt|md|markdown|json|yaml|yml|toml|ini|cfg|conf|env|csv|tsv|log|xml|html|htm|css|scss|less|js|mjs|cjs|ts|tsx|jsx|py|rb|go|rs|java|kt|kts|c|h|cc|cpp|hpp|cs|php|sql|sh|bash|zsh|ps1|bat|cmd|dockerfile|makefile|gitignore|swift|dart|vue|svelte|graphql|proto)$/i;
 const MAX_TEXT_ATTACHMENT_CHARS = 48_000;
-const ALLOWED_IMAGE_MIME = new Set<WireImageAttachment['mediaType']>(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
 export function isTextAttachment(file: File): boolean {
   return file.type.startsWith('text/') ||
     /json|xml|javascript|typescript|yaml|x-sh|x-python/i.test(file.type) ||
     TEXT_ATTACHMENT_EXT_RE.test(file.name);
-}
-
-function inferImageMediaType(file: File): WireImageAttachment['mediaType'] | null {
-  const raw = (file.type || '').toLowerCase();
-  if (raw === 'image/jpg') return 'image/jpeg';
-  if (ALLOWED_IMAGE_MIME.has(raw as WireImageAttachment['mediaType'])) return raw as WireImageAttachment['mediaType'];
-  const lower = (file.name || '').toLowerCase();
-  if (lower.endsWith('.png')) return 'image/png';
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
-  if (lower.endsWith('.webp')) return 'image/webp';
-  if (lower.endsWith('.gif')) return 'image/gif';
-  return null;
 }
 
 function bytesToBase64(bytes: Uint8Array): string {

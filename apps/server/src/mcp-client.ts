@@ -20,7 +20,9 @@ import {
   disposeLocalMcpPool,
   getHttpSessionPool,
   getLocalMcpPoolStats,
+  reconcileMcpPoolScope,
   setHttpSessionEntry,
+  terminateMcpChildTree,
   type CachedHttpSession,
   type McpInvokeResult,
 } from './mcp-pool.js';
@@ -106,6 +108,7 @@ function parseSingleMcpServer(
   name: string,
   val: Record<string, unknown>,
   source: LocalMcpConfigSource,
+  workspaceRoot?: string,
 ): LocalMcpServerConfig | null {
   const command = typeof val.command === 'string' ? val.command.trim() : '';
   const url = typeof val.url === 'string' ? val.url.trim() : '';
@@ -115,6 +118,11 @@ function parseSingleMcpServer(
       : DEFAULT_MCP_TIMEOUT_MS;
   if (command) {
     const args = Array.isArray(val.args) ? val.args.filter((a): a is string => typeof a === 'string') : [];
+    const rawCwd = typeof val.cwd === 'string' ? val.cwd.trim() : '';
+    const cwd =
+      source === 'project' && workspaceRoot
+        ? (rawCwd ? resolve(workspaceRoot, rawCwd) : resolve(workspaceRoot))
+        : (rawCwd || undefined);
     return {
       name,
       transport: 'stdio',
@@ -122,7 +130,7 @@ function parseSingleMcpServer(
       command,
       args,
       env: toStringRecord(val.env),
-      cwd: typeof val.cwd === 'string' && val.cwd.trim() ? val.cwd.trim() : undefined,
+      cwd,
       timeoutMs,
     };
   }
@@ -143,6 +151,7 @@ function mergeMcpConfigLayer(
   merged: Map<string, LocalMcpServerConfig>,
   filePath: string,
   source: LocalMcpConfigSource,
+  workspaceRoot?: string,
 ): void {
   const mapRaw = readRawMcpServerEntries(filePath);
   if (!mapRaw) return;
@@ -153,7 +162,7 @@ function mergeMcpConfigLayer(
       merged.delete(name);
       continue;
     }
-    const parsed = parseSingleMcpServer(name, val, source);
+    const parsed = parseSingleMcpServer(name, val, source, workspaceRoot);
     if (parsed) merged.set(name, parsed);
   }
 }
@@ -183,14 +192,15 @@ export function loadLocalMcpServers(input?: string | LocalMcpLoadOptions): Local
   if (baseFile) mergeMcpConfigLayer(merged, baseFile, baseSource);
 
   const wsRoot = opts.workspaceRoot?.trim();
-  if (wsRoot) {
-    const projectFile = join(wsRoot, '.Osmat', 'mcp.json');
-    if (!baseFile || resolve(projectFile) !== resolve(baseFile)) {
-      mergeMcpConfigLayer(merged, projectFile, 'project');
-    }
+  const projectFile = wsRoot ? join(wsRoot, '.Osmat', 'mcp.json') : '';
+  if (projectFile && (!baseFile || resolve(projectFile) !== resolve(baseFile))) {
+    mergeMcpConfigLayer(merged, projectFile, 'project', wsRoot);
   }
 
-  return Array.from(merged.values());
+  const servers = Array.from(merged.values());
+  const scopeKey = JSON.stringify([baseFile ? resolve(baseFile) : '', projectFile ? resolve(projectFile) : '']);
+  reconcileMcpPoolScope(scopeKey, servers.map((s) => buildMcpServerSignature(s)));
+  return servers;
 }
 
 function extractMcpTextContent(result: unknown): string {
@@ -242,6 +252,7 @@ async function invokeOneShotStdioMcp(
       cwd: cfg.cwd,
       env: cfg.env ? { ...process.env, ...cfg.env } : process.env,
       windowsHide: true,
+      detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
@@ -252,8 +263,7 @@ async function invokeOneShotStdioMcp(
     const cleanup = () => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
-      try { child.stdin?.end(); } catch { /* ignore */ }
-      try { child.kill(); } catch { /* ignore */ }
+      terminateMcpChildTree(child);
     };
     const finish = (res: McpInvokeResult) => {
       if (settled) return;
@@ -510,7 +520,9 @@ async function invokeHttpMcp(
   const initializeSession = (): Promise<{ ok: boolean; session?: CachedHttpSession; error?: string }> => {
     const existing = pool.inFlightInit.get(key);
     if (existing) return existing;
-    const task = (async () => {
+    const startEpoch = pool.epoch;
+    let task!: Promise<{ ok: boolean; session?: CachedHttpSession; error?: string }>;
+    task = (async () => {
       let activeSessionId: string | undefined;
       try {
         const init = await postRpc({
@@ -533,6 +545,10 @@ async function invokeHttpMcp(
         if (!initialized.ok) {
           if (activeSessionId) teardown(activeSessionId);
           return { ok: false, error: initialized.error };
+        }
+        if (pool.epoch !== startEpoch || pool.inFlightInit.get(key) !== task) {
+          if (activeSessionId) teardown(activeSessionId);
+          return { ok: false, error: `MCP HTTP session invalidated during initialization for "${cfg.name}".` };
         }
         const session = setHttpSessionEntry(pool.sessions, key, activeSessionId, teardown);
         return { ok: true, session };

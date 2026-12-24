@@ -324,9 +324,10 @@ describe('Zero-Config Runner-Tunneled Remote Control & Device Detail Sheet', () 
     });
     expect(fullDisk?.disk.freeBytes).toBe(0);
     expect(formatStorageBytes(fullDisk?.disk.freeBytes)).toBe('0 B');
-    expect(getTelemetryFreshness(fullDisk!, Date.parse('2026-12-22T08:00:05Z')).isStale).toBe(false);
-    expect(getTelemetryFreshness(fullDisk!, Date.parse('2026-12-22T08:00:15Z')).isStale).toBe(true);
-    expect(getTelemetryFreshness({ sampledAt: '2026-12-22T08:00:00Z' }, Date.parse('2026-12-22T08:00:00Z') + DEFAULT_TELEMETRY_STALE_AFTER_MS).isStale).toBe(true);
+    const receivedAtMs = Date.parse('2026-12-22T08:00:00Z');
+    expect(getTelemetryFreshness(fullDisk!, Date.parse('2026-12-22T08:00:05Z'), receivedAtMs).isStale).toBe(false);
+    expect(getTelemetryFreshness(fullDisk!, Date.parse('2026-12-22T08:00:15Z'), receivedAtMs).isStale).toBe(true);
+    expect(getTelemetryFreshness({ sampledAt: '2026-12-22T08:00:00Z' }, receivedAtMs + DEFAULT_TELEMETRY_STALE_AFTER_MS, receivedAtMs).isStale).toBe(true);
     expect(formatSampledAtLabel('2026-12-22T08:00:00Z')).toMatch(/^\d{2}:\d{2}:\d{2}$/);
     expect(formatSampledAtLabel('')).toBe('--');
   });
