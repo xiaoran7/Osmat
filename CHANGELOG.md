@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `AgentHubRemoteCard` 同名远端工作站无区分标识且刷新异常清空已缓存会话的问题：复用 `agenthubRunnerLabels` 构建 `buildRunnerDisplayLabelMap`（同名工作站追加 6 位尾部 ID 后缀，尾部冲突时回退完整 ID，唯一名称保持原样），同步覆盖快捷选目录按钮、活跃会话行、历史恢复候选与 `AgentHubRemoteFolderModal`；将「工作站会话」异常态改为顶部非独占 `role="alert"` 横幅并附带行内「重试」按钮（`loading` 时禁用、无 `agentHub` 时省略），在报错期间继续保留已缓存的在线工作站、活跃会话与可恢复候选，并在空列表报错时隐藏矛盾的已连接空态文案。
+
 - 加固 Android 内置 Termux 引导安装（`EmbeddedTermuxBootstrap`）：新增 `isAndroidOsAvailable()` 与 `Os.chmod`/`Os.symlink` 后置校验，避免 JVM 桩静默返回导致跳过 Java/NIO 回退；将 `usr` 先删后换替换为基于 `usr-backup` 的可回滚交换协议并支持启动期自动恢复遗留备份；交换前强制校验 `stagingDir` 中可执行 `bin/bash`/`bin/sh`，缺失时清理临时目录、保留既有 `usr` 并输出含归档名、ABI 与前缀路径的 `FAILED` 诊断；加固 `repairPackageScripts` 以安全解析 `cache` 目录、支持含空格/中文/Windows 盘符与冒号拼接多段路径的脚本重写（保留已加引号与用户自定义脚本）并捕获 `AtomicMoveNotSupportedException` 回退 `REPLACE_EXISTING`；补齐 `EmbeddedTermuxBootstrapEdgeCasesTest` 隔离临时目录回归单测。
 
 - 隔离浏览器控制加固（`control-browser`）：`probe()` 在复用在线上下文时排除临时探测页注册并在 `finally` 安全关闭，避免污染 `tabs` 与跳过标签页 ID；`tabs` 按标签页隔离已关闭与导航中异常（断连仍抛 `BROWSER_DISCONNECTED`）；`close`、`scroll(deltaY)` 与 `screenshot` 统一归类为结构化 `ControlBrowserError`（`ACTION_TIMEOUT` / `TAB_UNAVAILABLE` / `BROWSER_DISCONNECTED`）。
