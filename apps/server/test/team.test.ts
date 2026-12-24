@@ -110,6 +110,20 @@ describe('TeamService', () => {
     service.dispose();
   });
 
+  it('keeps a stopped member stopped when its conversation reports later', () => {
+    const h = harness();
+    const service = h.open();
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: 't' });
+    service.stopMember(team.id, 'a');
+    service.post(team.id, 'a', '[done] 手动做完了');
+    service.post(team.id, 'coordinator', '@a 再来');
+    service.tick();
+    expect(service.get(team.id).members[1]!.state).toBe('stopped');
+    expect(h.started.filter((run) => run.sessionId === 's-a')).toHaveLength(1);
+    service.dispose();
+  });
+
   it('briefs a new member and hands its report to the coordinator once it is free', async () => {
     const h = harness();
     const service = h.open();

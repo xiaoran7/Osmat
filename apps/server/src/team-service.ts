@@ -130,7 +130,7 @@ export class TeamService {
     const to = (done || mentions.length === 0) && from !== COORDINATOR ? [...new Set([...mentions, COORDINATOR])] : mentions;
     const post = this.append(team, from, text, to, done ? 'done' : 'message');
     const author = team.members.find((member) => member.name === from);
-    if (author && done) author.state = 'done';
+    if (author && done && author.state !== 'stopped') author.state = 'done';
     if (from === 'user') this.live.delete(team.id);
     this.commit();
     return { ...post, to: [...post.to] };
