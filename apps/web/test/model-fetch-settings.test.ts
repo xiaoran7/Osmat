@@ -310,7 +310,7 @@ describe('Web model-fetch pipeline & toast deduplication (Issue #2)', () => {
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
-      if (url.endsWith('/v1/sessions') || url.endsWith('/v1/sessions?summary=1')) {
+      if (url.endsWith('/v1/sessions') || url.endsWith('/v1/sessions?includeArchived=1&summary=1')) {
         return new Response(JSON.stringify({ ok: true, sessions: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
       if (url.endsWith('/v1/memory')) {
