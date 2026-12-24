@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Magpie 脱敏凭据保护、主端点切换、强刷缓存驱逐与双端一致性修复
+
+- 修复 `PATCH /v1/plugins/magpie/config`、`POST /v1/plugins/magpie/probe` 与 `MagpiePluginStore.updateConfig` 未忽略含 `••••` 的脱敏占位符导致覆盖真实 `apiKey`/`cfClientSecret` 并触发 Undici `ByteString` 异常（HTTP 502）的问题，统一复用 `isMaskedApiKeyPlaceholder`。
+- 修复 Node（`MagpiePluginStore.resolveTargetBaseUrl`）与 Android（`SecureConfigStore.resolveEffectiveMagpieUrl`、`MagpieCloudGatewayClient.resolveEffectiveConnection`）在 `reusePrimaryEndpoint: true` 时仍优先回退到残留自定义 `baseUrl` 的问题，确保复用主网关时严格解析至主地址、关闭时严格使用自定义地址。
+- 修复 Node `GET /v1/plugins/magpie/dashboard?refresh=1` 在上游故障时未删除 `state.cache` 对应条目导致后续普通读取误命中旧 `ok: true` 缓存的问题；统一 `readJsonBody` 在 JSON 语法错误或非对象载荷时抛出 `HttpPayloadError(400, 'invalid_json', ...)`，避免 `sendMagpieError` 误报 HTTP 502；同步补齐 Android `LoopbackMagpieRoutes` 的 `POST /mcp/call` 参数对象校验（`.objOrNull()`）与 `GET /mcp` 路径空格 `%20` 编码。
+
 - 修复网关模式切换工作区遇 `/v1/auth/me` 瞬态错误仍误报"已切换工作区"并残留 `bootError` 劫持后续退出登录的问题：在 `PlatformGatewayShell` 中分离内部启动加载与上下文 `refreshAccount()`（刷新失败直接抛出而不污染 `bootError`），在 `signOut()`、`notifyAuthExpired()` 与 `onAuthenticated()` 中显式清理 `bootError`，并在网关错误卡片挂载期间监听 `window` `online` 事件自动重试启动加载；`PlatformAccountPanel` 切工作区时统一以 `busyKey.startsWith('ws:')` 锁住全部工作区切换按钮，校验 `refreshAccount()` 返回值与异常并通过 `PlatformInlineErrorBanner` 提供就地重试。
 
 - 修复折叠展开项或切换工具/思考显示偏好触发浏览器收缩钳位（`maxTop < scrollTop`）时阅读锚点漂移与底边自动跟随静默失效的问题：在 `chatViewportStage.ts` 抽离共享 `isBrowserShrinkClamp` 并在 `useChatViewportStage.ts` 收缩钳位帧执行消息锚点恢复；当恢复位置触底或原锚点卡片被偏好隐藏且时间线仍有其他条目时释放陈旧 `readingTop` 以恢复实时跟随，同时保留部分历史重载恢复保护（原生 `OsmatRemoteTimeline`、远端 `AgentHubMainStage` 与 `DovetStage` 共享生效）。
