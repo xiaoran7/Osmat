@@ -4,8 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
-import { validateLocalMcpJsonText } from '../src/local-mcp-management.js';
-import { disposeLocalMcpPool } from '../src/mcp-client.js';
+import { probeLocalMcpServersStatus, validateLocalMcpJsonText } from '../src/local-mcp-management.js';
+import {
+  disposeLocalMcpPool,
+  getLocalMcpPoolStats,
+  invokeLocalMcpServer,
+  loadLocalMcpServers,
+} from '../src/mcp-client.js';
 
 const tempDirs: string[] = [];
 const runningServers: OsmatServerHandle[] = [];
@@ -32,6 +37,8 @@ function writeStdioMcpScript(dir: string, filename: string, tools: Array<{ name:
       "  } else if (msg.method === 'tools/list') {",
       "    const enriched = tools.map((t) => ({ ...t, description: `${t.description} (pid=${process.pid})` }));",
       "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: enriched } }) + '\\n');",
+      "  } else if (msg.method === 'tools/call') {",
+      "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ pid: process.pid }) }] } }) + '\\n');",
       '  }',
       '});',
     ].join('\n'),
@@ -208,8 +215,16 @@ describe('Local MCP HTTP Management API (/v1/mcp/local/*)', () => {
 
       expect(byName.get('paused-srv')?.status).toBe('disabled');
 
-      // Reconnect evicts the pooled stdio process and spawns a fresh one (new PID in tool description)
-      const firstDesc = byName.get('global-ok')!.tools[0]!.description;
+      // Warm up the shared pooled connection, then verify Reconnect evicts it and the next pooled call gets a fresh PID
+      const loadedServers = loadLocalMcpServers({ osmatHomeDir: osmatHomeRoot, workspaceRoot: wsDir });
+      const globalCfg = loadedServers.find((s) => s.name === 'global-ok')!;
+      const beforeReconnectCall = await invokeLocalMcpServer(globalCfg, 'tools/call', { name: 'alpha_tool', arguments: {} });
+      expect(beforeReconnectCall.ok).toBe(true);
+      const pooledPidBefore = JSON.parse(
+        ((beforeReconnectCall.result as { content?: Array<{ text?: string }> })?.content?.[0]?.text) ?? '{}',
+      ).pid as number;
+      expect(getLocalMcpPoolStats().stdioCount).toBe(1);
+
       const reconRes = await fetch(`${url}/v1/mcp/local/reconnect`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -223,7 +238,14 @@ describe('Local MCP HTTP Management API (/v1/mcp/local/*)', () => {
       expect(reconJson.ok).toBe(true);
       expect(reconJson.server.status).toBe('connected');
       expect(reconJson.server.toolCount).toBe(1);
-      expect(reconJson.server.tools[0]?.description).not.toBe(firstDesc);
+      expect(getLocalMcpPoolStats().stdioCount).toBe(0);
+
+      const afterReconnectCall = await invokeLocalMcpServer(globalCfg, 'tools/call', { name: 'alpha_tool', arguments: {} });
+      expect(afterReconnectCall.ok).toBe(true);
+      const pooledPidAfter = JSON.parse(
+        ((afterReconnectCall.result as { content?: Array<{ text?: string }> })?.content?.[0]?.text) ?? '{}',
+      ).pid as number;
+      expect(pooledPidAfter).not.toBe(pooledPidBefore);
 
       // Reconnecting unknown server returns 404
       const missingRes = await fetch(`${url}/v1/mcp/local/reconnect`, {
@@ -357,6 +379,107 @@ describe('Local MCP HTTP Management API (/v1/mcp/local/*)', () => {
       expect(wsDisk.includes('\r')).toBe(false);
     } finally {
       await new Promise<void>((resolveClosed) => httpMcp.close(() => resolveClosed()));
+      if (prevEnvMcp === undefined) delete process.env.OSMAT_MCP_CONFIG;
+      else process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
+    }
+  });
+
+  it('does not evict or terminate an active pooled tools/call when a read-only status probe times out', async () => {
+    const dataDir = makeTempDir('osmat-mcp-probe-iso-home-');
+    const scriptsDir = makeTempDir('osmat-mcp-probe-iso-scripts-');
+    const scriptPath = join(scriptsDir, 'serial-slow-mcp.mjs');
+    writeFileSync(
+      scriptPath,
+      [
+        "import { createInterface } from 'node:readline';",
+        'const rl = createInterface({ input: process.stdin });',
+        "rl.on('line', (line) => {",
+        '  if (!line.trim()) return;',
+        '  const msg = JSON.parse(line);',
+        "  if (msg.method === 'initialize') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } } }) + '\\n');",
+        "  } else if (msg.method === 'tools/list') {",
+        '    // Simulate a slow/stalled tools/list so the read-only status probe hits its short timeout',
+        '    setTimeout(() => {',
+        "      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'long_job', description: 'Slow tool' }] } }) + '\\n');",
+        '    }, 2000);',
+        "  } else if (msg.method === 'tools/call') {",
+        '    const delayMs = Number(msg.params?.arguments?.delayMs ?? 0);',
+        '    const reply = () => {',
+        "      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ pid: process.pid, done: true }) }] } }) + '\\n');",
+        '    };',
+        '    if (delayMs > 0) setTimeout(reply, delayMs);',
+        '    else reply();',
+        '  }',
+        '});',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const prevEnvMcp = process.env.OSMAT_MCP_CONFIG;
+    delete process.env.OSMAT_MCP_CONFIG;
+
+    try {
+      writeFileSync(
+        join(dataDir, 'mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            'serial-worker': {
+              command: process.execPath,
+              args: [scriptPath],
+              timeoutMs: 5_000,
+            },
+          },
+        }, null, 2),
+        'utf8',
+      );
+
+      const [cfg] = loadLocalMcpServers({ osmatHomeDir: dataDir });
+      expect(cfg).toBeDefined();
+
+      // Establish warm pooled stdio connection and record its PID
+      const warmup = await invokeLocalMcpServer(cfg!, 'tools/call', { name: 'long_job', arguments: { delayMs: 0 } });
+      expect(warmup.ok).toBe(true);
+      const pooledPid = JSON.parse(
+        ((warmup.result as { content?: Array<{ text?: string }> })?.content?.[0]?.text) ?? '{}',
+      ).pid as number;
+      expect(getLocalMcpPoolStats().stdioCount).toBe(1);
+
+      // Start an active long-running tools/call on the shared pooled connection
+      const activeToolPromise = invokeLocalMcpServer(
+        cfg!,
+        'tools/call',
+        { name: 'long_job', arguments: { delayMs: 350 } },
+      );
+
+      // Concurrently run a read-only status probe with a short timeout that will expire while tools/call is in flight
+      const probeSnapshot = await probeLocalMcpServersStatus({
+        osmatHomeDir: dataDir,
+        probeTimeoutMs: 120,
+      });
+      expect(probeSnapshot.servers).toHaveLength(1);
+      expect(probeSnapshot.servers[0]?.name).toBe('serial-worker');
+      expect(probeSnapshot.servers[0]?.status).toBe('failed');
+      expect(probeSnapshot.servers[0]?.error).toContain('timed out after 120ms');
+
+      // The active pooled tools/call MUST still complete cleanly on the same live process
+      const activeToolRes = await activeToolPromise;
+      expect(activeToolRes.ok).toBe(true);
+      const activePayload = JSON.parse(
+        ((activeToolRes.result as { content?: Array<{ text?: string }> })?.content?.[0]?.text) ?? '{}',
+      ) as { pid: number; done: boolean };
+      expect(activePayload.done).toBe(true);
+      expect(activePayload.pid).toBe(pooledPid);
+      expect(getLocalMcpPoolStats().stdioCount).toBe(1);
+
+      // Subsequent pooled call still reuses the intact warm process
+      const followUp = await invokeLocalMcpServer(cfg!, 'tools/call', { name: 'long_job', arguments: { delayMs: 0 } });
+      expect(followUp.ok).toBe(true);
+      const followUpPid = JSON.parse(
+        ((followUp.result as { content?: Array<{ text?: string }> })?.content?.[0]?.text) ?? '{}',
+      ).pid as number;
+      expect(followUpPid).toBe(pooledPid);
+    } finally {
       if (prevEnvMcp === undefined) delete process.env.OSMAT_MCP_CONFIG;
       else process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
     }

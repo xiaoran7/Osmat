@@ -26,6 +26,7 @@ export interface LocalMcpManagementOptions {
   workspaceRoot?: string | null;
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
+  probeTimeoutMs?: number;
 }
 
 export interface LocalMcpValidationError {
@@ -484,16 +485,22 @@ async function probeSingleServer(
   cfg: LocalMcpServerConfig,
   options: LocalMcpManagementOptions,
 ): Promise<LocalMcpServerStatus> {
+  const maxProbeTimeout =
+    typeof options.probeTimeoutMs === 'number' && Number.isFinite(options.probeTimeoutMs) && options.probeTimeoutMs > 0
+      ? Math.min(options.probeTimeoutMs, MAX_PROBE_TIMEOUT_MS)
+      : MAX_PROBE_TIMEOUT_MS;
   const boundedCfg: LocalMcpServerConfig = {
     ...cfg,
-    timeoutMs: Math.min(cfg.timeoutMs ?? MAX_PROBE_TIMEOUT_MS, MAX_PROBE_TIMEOUT_MS),
+    timeoutMs: Math.min(cfg.timeoutMs ?? maxProbeTimeout, maxProbeTimeout),
   };
   const scope: LocalMcpScope = cfg.source === 'project' ? 'workspace' : 'global';
   const source: LocalMcpConfigSource = cfg.source ?? 'home';
+  // Use an isolated, bounded one-shot connection so read-only status probes
+  // can never share or evict a pooled connection executing an active tool call.
   const res = await invokeLocalMcpServer(boundedCfg, 'tools/list', {}, {
     fetchImpl: options.fetchImpl,
     signal: options.signal,
-    pooled: true,
+    pooled: false,
   });
   const checkedAt = new Date().toISOString();
   if (res.ok) {
