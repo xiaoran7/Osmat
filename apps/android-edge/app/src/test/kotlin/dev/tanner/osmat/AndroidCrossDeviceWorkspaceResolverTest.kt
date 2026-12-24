@@ -102,13 +102,13 @@ class AndroidCrossDeviceWorkspaceResolverTest {
         assertTrue(
             AndroidCrossDeviceWorkspaceResolver.isEphemeralRemoteWorkspace(
                 "ws-user-1",
-                """C:\Users\Tanner\AppData\Local\Temp\scratch""",
+                """C:\Users\example\AppData\Local\Temp\scratch""",
             ),
         )
         assertTrue(
             AndroidCrossDeviceWorkspaceResolver.isEphemeralRemoteWorkspace(
                 "ws-user-2",
-                "/home/tanner/.claude/worktrees/exp1",
+                "/home/example/.claude/worktrees/exp1",
             ),
         )
         assertTrue(
@@ -137,7 +137,7 @@ class AndroidCrossDeviceWorkspaceResolverTest {
         assertEquals("d:/projects/osmat", AndroidCrossDeviceWorkspaceResolver.canonicalWorkspacePathKey("""D:\Projects\Osmat\"""))
         assertEquals("d:/projects/osmat", AndroidCrossDeviceWorkspaceResolver.canonicalWorkspacePathKey("d:/projects/osmat"))
         assertEquals("~/projects/osmat", AndroidCrossDeviceWorkspaceResolver.canonicalWorkspacePathKey("~/Projects/Osmat/"))
-        assertEquals("/home/Tanner/Osmat", AndroidCrossDeviceWorkspaceResolver.canonicalWorkspacePathKey("/home/Tanner/Osmat/"))
+        assertEquals("/home/example/Osmat", AndroidCrossDeviceWorkspaceResolver.canonicalWorkspacePathKey("/home/example/Osmat/"))
         assertEquals("", AndroidCrossDeviceWorkspaceResolver.canonicalWorkspacePathKey("."))
         assertEquals("", AndroidCrossDeviceWorkspaceResolver.canonicalWorkspacePathKey("   "))
     }
@@ -158,7 +158,7 @@ class AndroidCrossDeviceWorkspaceResolverTest {
                     "workspace_labels": {
                       "ws-_tmp-1": "D:/tmp/one",
                       "ws-temp-2": "D:/tmp/two",
-                      "ws-appdata-3": "C:\\Users\\Tanner\\AppData\\Local\\Temp\\run1",
+                      "ws-appdata-3": "C:\\Users\\example\\AppData\\Local\\Temp\\run1",
                       "ws-osmat-main": "d:/projects/osmat"
                     },
                     "available_agents": [{"id": "osmat", "available": true, "launchable": true}]
@@ -171,8 +171,8 @@ class AndroidCrossDeviceWorkspaceResolverTest {
                     "host_generation": "hg-eph",
                     "workspaces": ["ws-_tmp-first", "ws-temp-second"],
                     "workspace_labels": {
-                      "ws-_tmp-first": "C:\\Users\\Tanner\\AppData\\Local\\Temp\\a",
-                      "ws-temp-second": "C:\\Users\\Tanner\\AppData\\Local\\Temp\\b"
+                      "ws-_tmp-first": "C:\\Users\\example\\AppData\\Local\\Temp\\a",
+                      "ws-temp-second": "C:\\Users\\example\\AppData\\Local\\Temp\\b"
                     }
                   }
                 },
@@ -183,7 +183,7 @@ class AndroidCrossDeviceWorkspaceResolverTest {
                   "device_name": "TopLevel-Workstation",
                   "workspaces": ["ws-temp-top", "ws-top-proj"],
                   "workspace_labels": {
-                    "ws-temp-top": "C:/Users/Tanner/AppData/Local/Temp/x",
+                    "ws-temp-top": "C:/Users/example/AppData/Local/Temp/x",
                     "ws-top-proj": "d:/projects/osmat"
                   },
                   "available_agents": [{"id": "claude", "available": true, "launchable": true}]
