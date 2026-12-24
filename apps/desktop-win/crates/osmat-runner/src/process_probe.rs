@@ -6,7 +6,7 @@ use crate::config::read_candidate_local_web_tokens;
 use serde::Serialize;
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -172,6 +172,22 @@ fn is_runner_auth_error_json(raw: &[u8]) -> bool {
     )
 }
 
+fn is_timeout_io_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+fn is_possible_http_prefix(raw: &[u8]) -> bool {
+    const HTTP_PREFIX: &[u8] = b"HTTP/";
+    if raw.len() <= HTTP_PREFIX.len() {
+        HTTP_PREFIX.starts_with(raw)
+    } else {
+        raw.starts_with(HTTP_PREFIX)
+    }
+}
+
 pub fn probe_runner_http_api_status(
     port: u16,
     local_web_token: Option<&str>,
@@ -193,15 +209,25 @@ pub fn probe_runner_http_api_status(
     let req = format!(
         "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\n{auth_header}Connection: close\r\n\r\n"
     );
-    if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
-        return RunnerHttpStatusProbe {
-            port_occupied_by_other: true,
-            ..RunnerHttpStatusProbe::default()
+    if let Err(err) = stream.write_all(req.as_bytes()).and_then(|()| stream.flush()) {
+        return if is_timeout_io_error(&err) {
+            RunnerHttpStatusProbe::default()
+        } else {
+            RunnerHttpStatusProbe {
+                port_occupied_by_other: true,
+                ..RunnerHttpStatusProbe::default()
+            }
         };
     }
     let mut raw = Vec::with_capacity(2048);
-    let _ = (&mut stream).take(32 * 1024).read_to_end(&mut raw);
+    let read_timed_out = matches!(
+        (&mut stream).take(32 * 1024).read_to_end(&mut raw),
+        Err(ref err) if is_timeout_io_error(err)
+    );
     if raw.len() < 12 {
+        if read_timed_out && is_possible_http_prefix(&raw) {
+            return RunnerHttpStatusProbe::default();
+        }
         return RunnerHttpStatusProbe {
             port_occupied_by_other: true,
             ..RunnerHttpStatusProbe::default()
@@ -223,16 +249,20 @@ pub fn probe_runner_http_api_status(
 
     match code {
         Some(200) => {
+            let Some(body) = decode_http_body(&raw) else {
+                if !read_timed_out {
+                    probe.port_occupied_by_other = true;
+                }
+                return probe;
+            };
             if !has_json_content_type(&raw) {
                 probe.port_occupied_by_other = true;
                 return probe;
             }
-            let Some(body) = decode_http_body(&raw) else {
-                probe.port_occupied_by_other = true;
-                return probe;
-            };
             let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
-                probe.port_occupied_by_other = true;
+                if !read_timed_out {
+                    probe.port_occupied_by_other = true;
+                }
                 return probe;
             };
             if !val.is_object() {
@@ -285,7 +315,7 @@ pub fn probe_runner_http_api_status(
         Some(401 | 403) => {
             if is_runner_auth_error_json(&raw) {
                 probe.reachable = true;
-            } else {
+            } else if !(read_timed_out && decode_http_body(&raw).is_none()) {
                 probe.port_occupied_by_other = true;
             }
             probe
@@ -602,19 +632,47 @@ mod tests {
     }
 
     #[test]
-    fn marks_silent_tcp_listener_as_occupied() {
-        let probe = serve_bytes_once(b"", 250);
-        assert!(!probe.reachable);
-        assert!(probe.port_occupied_by_other);
-        assert_eq!(probe.status_code, None);
+    fn treats_read_timeout_without_non_http_data_as_probe_timeout() {
+        let silent = serve_bytes_once(b"", 250);
+        assert!(!silent.reachable);
+        assert!(!silent.port_occupied_by_other);
+        assert_eq!(silent.status_code, None);
+
+        let partial_prefix = serve_bytes_once(b"HTTP/1.1", 250);
+        assert!(!partial_prefix.reachable);
+        assert!(!partial_prefix.port_occupied_by_other);
+        assert_eq!(partial_prefix.status_code, None);
+
+        let partial_headers = serve_bytes_once(b"HTTP/1.1 200 OK\r\n", 250);
+        assert!(!partial_headers.reachable);
+        assert!(!partial_headers.port_occupied_by_other);
+        assert_eq!(partial_headers.status_code, Some(200));
+
+        let partial_json_body = serve_bytes_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"type\":\"sta",
+            250,
+        );
+        assert!(!partial_json_body.reachable);
+        assert!(!partial_json_body.port_occupied_by_other);
+        assert_eq!(partial_json_body.status_code, Some(200));
     }
 
     #[test]
-    fn marks_short_non_http_banner_as_occupied() {
-        let probe = serve_bytes_once(b"HELLO\r\n", 0);
-        assert!(!probe.reachable);
-        assert!(probe.port_occupied_by_other);
-        assert_eq!(probe.status_code, None);
+    fn marks_immediate_close_and_short_non_http_banner_as_occupied() {
+        let immediate_eof = serve_bytes_once(b"", 0);
+        assert!(!immediate_eof.reachable);
+        assert!(immediate_eof.port_occupied_by_other);
+        assert_eq!(immediate_eof.status_code, None);
+
+        let short_closed = serve_bytes_once(b"HELLO\r\n", 0);
+        assert!(!short_closed.reachable);
+        assert!(short_closed.port_occupied_by_other);
+        assert_eq!(short_closed.status_code, None);
+
+        let short_open_timeout = serve_bytes_once(b"HELLO\r\n", 250);
+        assert!(!short_open_timeout.reachable);
+        assert!(short_open_timeout.port_occupied_by_other);
+        assert_eq!(short_open_timeout.status_code, None);
     }
 
     #[test]
