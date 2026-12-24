@@ -16,7 +16,12 @@ import {
   parseGeminiGenerateContentSse,
   resolveGeminiStreamUrl,
 } from './wire-gemini.js';
-import { describeFetchError, OSMAT_FRESH_SOCKET_SYMBOL, sanitizeUrlForError } from './http-resilience.js';
+import {
+  describeFetchError,
+  OSMAT_FRESH_SOCKET_SYMBOL,
+  redactSecretInErrorText,
+  sanitizeUrlForError,
+} from './http-resilience.js';
 
 /**
  * Multi-Protocol SSE Wire Client (`v2.10.7`):
@@ -489,19 +494,23 @@ export function buildWireRequestBody(
   return buildOpenAiCompletionsBody(request);
 }
 
-function extractHttpErrorDetail(rawText: string, statusText: string): string {
+function extractHttpErrorDetail(rawText: string, statusText: string, secretToRedact?: string): string {
   const trimmed = rawText.trim();
-  if (!trimmed) return statusText || 'Upstream request failed';
+  if (!trimmed) return redactSecretInErrorText(statusText || 'Upstream request failed', secretToRedact);
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>;
     const errObj = parsed.error as Record<string, unknown> | string | undefined;
-    if (typeof errObj === 'string' && errObj) return errObj;
-    if (errObj && typeof errObj === 'object' && typeof errObj.message === 'string') return errObj.message;
-    if (typeof parsed.message === 'string' && parsed.message) return parsed.message;
+    if (typeof errObj === 'string' && errObj) return redactSecretInErrorText(errObj, secretToRedact);
+    if (errObj && typeof errObj === 'object' && typeof errObj.message === 'string') {
+      return redactSecretInErrorText(errObj.message, secretToRedact);
+    }
+    if (typeof parsed.message === 'string' && parsed.message) {
+      return redactSecretInErrorText(parsed.message, secretToRedact);
+    }
   } catch {
     // Use plain text slice below
   }
-  return trimmed.slice(0, 400);
+  return redactSecretInErrorText(trimmed, secretToRedact).slice(0, 400);
 }
 
 function createErrorTurnResult(
@@ -659,7 +668,7 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
             );
           }
         }
-        const errorMessage = `HTTP ${res.status} (${protocol}): ${extractHttpErrorDetail(rawErr, res.statusText)}`;
+        const errorMessage = `HTTP ${res.status} (${protocol}): ${extractHttpErrorDetail(rawErr, res.statusText, request.apiKey)}`;
         request.onEvent?.({ type: 'error', message: errorMessage, statusCode: res.status });
         return createErrorTurnResult(protocol, headerModel || request.model.id, resolvedProvider, errorMessage);
       }
@@ -669,7 +678,7 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
         const mediaType = rawContentType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
         if (mediaType && mediaType !== 'text/event-stream') {
           const rawBody = await res.text().catch(() => '');
-          const detail = extractHttpErrorDetail(rawBody, `Expected text/event-stream, received ${mediaType}`);
+          const detail = extractHttpErrorDetail(rawBody, `Expected text/event-stream, received ${mediaType}`, request.apiKey);
           const errorMessage = `Unexpected HTTP 200 Content-Type (${mediaType}) for ${protocol}: ${detail}`;
           request.onEvent?.({ type: 'error', message: errorMessage });
           return createErrorTurnResult(protocol, headerModel || request.model.id, resolvedProvider, errorMessage);
@@ -697,7 +706,8 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
       const ttftMs = firstDeltaMs ?? Math.max(0, Math.round(nowMs() - startedAt));
 
       if (outcome.streamError) {
-        request.onEvent?.({ type: 'error', message: outcome.streamError });
+        const safeStreamError = redactSecretInErrorText(outcome.streamError, request.apiKey);
+        request.onEvent?.({ type: 'error', message: safeStreamError });
         return {
           ok: false,
           protocolUsed: protocol,
@@ -712,7 +722,7 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
           resolvedProvider,
           ttftMs,
           usage: outcome.usage,
-          errorMessage: outcome.streamError,
+          errorMessage: safeStreamError,
         };
       }
 
@@ -748,9 +758,10 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
         if (waited) continue;
       }
       const info = describeFetchError(err);
+      const safeDetail = redactSecretInErrorText(info.detail, request.apiKey);
       const errorMessage = request.signal?.aborted
-        ? `Wire request aborted: ${info.detail}`
-        : `Wire network error (${protocol}): ${info.detail}`;
+        ? `Wire request aborted: ${safeDetail}`
+        : `Wire network error (${protocol}): ${safeDetail}`;
       request.onEvent?.({ type: 'error', message: errorMessage });
       return createErrorTurnResult(
         protocol,

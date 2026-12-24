@@ -2,6 +2,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OsmatRemoteComposer } from '../src/components/OsmatRemoteComposer';
+import { visibilityDictationAction } from '../src/components/ComposerToolbar';
 import { I18nProvider } from '../src/i18n/messages';
 import type { OsmatProductStore } from '../src/types/product';
 import { dictationLanguage, insertDictation, startDictation } from '../src/utils/dictation';
@@ -317,5 +318,56 @@ describe('composer dictation', () => {
     expect(notify.mock.lastCall?.[0]).toMatchObject(outcome === 'denied'
       ? { phase: 'error', text: 'not-allowed' }
       : { phase: 'final', text: outcome === 'normal' ? '修正后的草稿' : '语音草稿' });
+  });
+
+  it.each(['audio-capture', 'aborted'] as const)(
+    'rescues non-empty preview once on native %s interruption and emits error when preview is empty',
+    code => {
+      const android = { startDictation: vi.fn(), finishDictation: vi.fn() };
+      const host = Object.assign(new EventTarget(), { OsmatAndroidBridge: android });
+      vi.stubGlobal('window', host);
+
+      const notifyWithPreview = vi.fn();
+      startDictation('zh-CN', notifyWithPreview);
+      const [id1] = android.startDictation.mock.calls[0]!;
+      host.dispatchEvent(new CustomEvent('osmat-dictation', { detail: { id: id1, phase: 'partial', text: '来电前的口述' } }));
+      host.dispatchEvent(new CustomEvent('osmat-dictation', { detail: { id: id1, phase: 'error', text: code } }));
+      host.dispatchEvent(new CustomEvent('osmat-dictation', { detail: { id: id1, phase: 'final', text: '迟到覆盖' } }));
+      expect(notifyWithPreview.mock.calls.flat()).toEqual([
+        { id: id1, phase: 'partial', text: '来电前的口述' },
+        { phase: 'final', text: '来电前的口述' },
+      ]);
+
+      const notifyEmpty = vi.fn();
+      startDictation('zh-CN', notifyEmpty);
+      const [id2] = android.startDictation.mock.calls[1]!;
+      host.dispatchEvent(new CustomEvent('osmat-dictation', { detail: { id: id2, phase: 'error', text: code } }));
+      expect(notifyEmpty).toHaveBeenCalledExactlyOnceWith({ id: id2, phase: 'error', text: code });
+    },
+  );
+
+  it.each(['audio-capture', 'aborted'] as const)(
+    'rescues non-empty preview once on browser %s interruption',
+    code => {
+      const { recognizer, notify } = browserVoice();
+      recognizer.onstart();
+      recognizer.result('切后台前草稿', false);
+      recognizer.onerror({ error: code });
+      recognizer.onend();
+      recognizer.result('迟到重复', true);
+      expect(notify.mock.calls.flat()).toEqual([
+        { phase: 'listening' },
+        { phase: 'partial', text: '切后台前草稿' },
+        { phase: 'final', text: '切后台前草稿' },
+      ]);
+    },
+  );
+
+  it('triggers graceful finish on visibilitychange when text was captured or Android native flush is available', () => {
+    expect(visibilityDictationAction(false, 'listening', '你好', false)).toBe('ignore');
+    expect(visibilityDictationAction(true, 'starting', '', true)).toBe('ignore');
+    expect(visibilityDictationAction(true, 'listening', '', true)).toBe('finish');
+    expect(visibilityDictationAction(true, 'listening', '已说内容', false)).toBe('finish');
+    expect(visibilityDictationAction(true, 'listening', '   ', false)).toBe('cancel');
   });
 });

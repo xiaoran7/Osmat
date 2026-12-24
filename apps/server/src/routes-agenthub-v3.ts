@@ -173,6 +173,7 @@ export async function handleEmbeddedAgentHubRoute(
       workspaceDir = registered;
     }
     const outcome = await runnerSidecar.start(workspaceDir);
+    ctx.localRunnerDirect?.invalidateRunnerStatusCache();
     sendJson(res, outcome.statusCode, {
       ok: outcome.ok,
       runner: outcome.status,
@@ -325,6 +326,7 @@ export async function handleEmbeddedAgentHubRoute(
     (pathname === '/v1/desktop/osmat-runner/stop' || pathname === '/v1/desktop/agenthub-runner/stop')
   ) {
     const outcome = await runnerSidecar.stop();
+    ctx.localRunnerDirect?.invalidateRunnerStatusCache();
     sendJson(res, outcome.statusCode, {
       ok: outcome.ok,
       runner: outcome.status,
