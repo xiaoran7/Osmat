@@ -716,7 +716,7 @@ export function foldRemoteEvents(
   }
 
   const runnerScope = coreEvents.find((e) => e.runner_id)?.runner_id ?? 'remote';
-  const scope = `${runnerScope}::${hubSessionId}`;
+  const scope = `${runnerScope}::${hubSessionId}::`;
   const notices = new Map<string, 'completed' | 'failed'>();
   history.forEach((entry, index) => {
     const id = scope + (entry.id || `history-${index}`);

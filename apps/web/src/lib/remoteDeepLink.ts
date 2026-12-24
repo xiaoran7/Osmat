@@ -92,12 +92,33 @@ export function buildRemoteDeepLinkSearch(currentSearch: string, target: RemoteS
   return serialized ? `?${serialized}` : '';
 }
 
-export function syncRemoteDeepLinkToWindow(
-  target: RemoteSessionRef | null,
+export function buildRemoteDeepLinkTargetSearch(
+  currentSearch: string,
+  target: RemoteDeepLinkTarget | null,
+): string {
+  const params = new URLSearchParams(currentSearch);
+  const sessionId = target ? trimmed(target.sessionId) : '';
+  const runnerId = target ? trimmed(target.runnerId) : '';
+  if (sessionId) {
+    if (runnerId) {
+      params.set('runner', runnerId);
+    } else {
+      params.delete('runner');
+    }
+    params.set('session', sessionId);
+  } else {
+    params.delete('runner');
+    params.delete('session');
+  }
+  const serialized = params.toString();
+  return serialized ? `?${serialized}` : '';
+}
+
+function replaceWindowSearch(
+  nextSearch: string,
   win: Pick<Window, 'location' | 'history'> | undefined = typeof window !== 'undefined' ? window : undefined,
 ): void {
   if (!win?.location || !win.history?.replaceState) return;
-  const nextSearch = buildRemoteDeepLinkSearch(win.location.search, target);
   if (nextSearch === win.location.search) return;
   const nextUrl = `${win.location.pathname}${nextSearch}${win.location.hash}`;
   try {
@@ -105,4 +126,20 @@ export function syncRemoteDeepLinkToWindow(
   } catch {
     // ignore history errors in sandboxed/opaque origins
   }
+}
+
+export function syncRemoteDeepLinkToWindow(
+  target: RemoteSessionRef | null,
+  win: Pick<Window, 'location' | 'history'> | undefined = typeof window !== 'undefined' ? window : undefined,
+): void {
+  if (!win?.location) return;
+  replaceWindowSearch(buildRemoteDeepLinkSearch(win.location.search, target), win);
+}
+
+export function syncRemoteDeepLinkTargetToWindow(
+  target: RemoteDeepLinkTarget | null,
+  win: Pick<Window, 'location' | 'history'> | undefined = typeof window !== 'undefined' ? window : undefined,
+): void {
+  if (!win?.location) return;
+  replaceWindowSearch(buildRemoteDeepLinkTargetSearch(win.location.search, target), win);
 }

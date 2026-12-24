@@ -109,6 +109,7 @@ internal object SessionStoreSupport {
     fun trimMessagesAtTurnBoundary(
         messages: List<SecureConfigStore.StoredSessionMessage>,
         maxMessages: Int = MAX_STRUCTURED_MESSAGES_PER_SESSION,
+        activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
     ): List<SecureConfigStore.StoredSessionMessage> {
         if (messages.size <= maxMessages) return messages
         val checkpoint = messages.indexOfLast { it.role == "compaction" }
@@ -126,14 +127,14 @@ internal object SessionStoreSupport {
         while (start < messages.size && isToolRole(messages[start].role)) start++
         if (checkpoint in 0 until start) {
             val tail = messages.drop(start)
-            val anchorMsg = if (PcSessionContextSupport.hasFoldablePcControl(messages, checkpoint + 1, start)) {
-                PcSessionContextSupport.foldDroppedPcControlAnchor(messages[checkpoint], messages, checkpoint + 1, start)
+            val anchorMsg = if (PcSessionContextSupport.hasFoldablePcControl(messages, checkpoint + 1, start, activeAccount)) {
+                PcSessionContextSupport.foldDroppedPcControlAnchor(messages[checkpoint], messages, checkpoint + 1, start, activeAccount)
             } else {
                 messages[checkpoint]
             }
             return listOf(anchorMsg) + tail
         }
-        if (checkpoint < 0 && maxMessages > 1 && PcSessionContextSupport.hasFoldablePcControl(messages, 0, start)) {
+        if (checkpoint < 0 && maxMessages > 1 && PcSessionContextSupport.hasFoldablePcControl(messages, 0, start, activeAccount)) {
             if (messages.size - start >= maxMessages) {
                 var nextStart = (messages.size - maxMessages + 1).coerceAtLeast(start + 1)
                 val nextUser = (nextStart until messages.lastIndex).firstOrNull { messages[it].role == "user" }
@@ -141,7 +142,7 @@ internal object SessionStoreSupport {
                 while (nextStart < messages.size && isToolRole(messages[nextStart].role)) nextStart++
                 start = nextStart
             }
-            val compactAnchor = PcSessionContextSupport.foldDroppedPcControlAnchor(null, messages, 0, start)
+            val compactAnchor = PcSessionContextSupport.foldDroppedPcControlAnchor(null, messages, 0, start, activeAccount)
             return listOf(compactAnchor) + messages.drop(start)
         }
         val tail = messages.drop(start)
@@ -155,6 +156,7 @@ internal object SessionStoreSupport {
         newMessages: List<SecureConfigStore.StoredSessionMessage>,
         todos: List<SecureConfigStore.StoredTodoItem>? = null,
         titleHint: String? = null,
+        activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
     ): Pair<SecureConfigStore.StoredSessionRecord, List<SecureConfigStore.StoredSessionRecord>> {
         val now = System.currentTimeMillis()
         val mutable = existing.toMutableList()
@@ -177,7 +179,7 @@ internal object SessionStoreSupport {
                 merged.add(msg)
             }
         }
-        val trimmedMsgs = trimMessagesAtTurnBoundary(merged, MAX_STRUCTURED_MESSAGES_PER_SESSION)
+        val trimmedMsgs = trimMessagesAtTurnBoundary(merged, MAX_STRUCTURED_MESSAGES_PER_SESSION, activeAccount)
 
         val currentTitle = current?.title?.trim().orEmpty()
         val shouldDeriveTitle = isPlaceholderTitle(currentTitle)

@@ -11,13 +11,17 @@ import {
   buildLiveOsmatCandidates,
   buildLocalDirectDiscovery,
   buildWorkspacePathToIdMap,
+  inferFallbackConversationAgent,
   inferProviderFromBinding,
   isRemoteWorkspaceId,
   mergeDedupedRemoteSessions,
   mergeDiscoveryCandidates,
+  mergeLocalRunnerHelloCapabilities,
   mergeModelCatalogs,
   normalizeModelsPayload,
+  normalizeProviderHint,
   localWorkspaces,
+  projectLocalRunnerCapabilities,
   unwrapDaemonResult,
 } from './local-runner-merge.js';
 import {
@@ -247,9 +251,8 @@ export class LocalOsmatRunnerDirectClient {
       const snapRes = await this.requestLocalApi(status.port, 'GET', '/api/snapshot', undefined, 4_000);
       if (!snapRes.ok) return null;
       const snapObj = unwrapDaemonResult(snapRes.json) ?? {};
-      const sessions = Array.isArray(snapObj.sessions)
-        ? snapObj.sessions.map((s) => asObj(s)).filter((s): s is Record<string, unknown> => Boolean(s))
-        : [];
+      if (!Array.isArray(snapObj.sessions)) return null;
+      const sessions = snapObj.sessions.map((s) => asObj(s)).filter((s): s is Record<string, unknown> => Boolean(s));
       let resolvedStatus = status;
       if (detectBindingHostGenerationMismatch(status.hostGeneration, sessions)) {
         const beforeInv = this.snapGeneration;
@@ -452,6 +455,7 @@ export class LocalOsmatRunnerDirectClient {
       : [];
 
     const existingRunnerIdx = baseRunners.findIndex((r) => String(r.runner_id ?? r.id ?? '') === live.runnerId);
+    const localCaps = projectLocalRunnerCapabilities(local?.codexTurnSteer);
     if (existingRunnerIdx >= 0) {
       const prev = baseRunners[existingRunnerIdx]!;
       const prevHello = asObj(prev.hello);
@@ -461,12 +465,11 @@ export class LocalOsmatRunnerDirectClient {
         ...prev,
         online: true,
         local_direct: true,
-        remote_fs: true,
+        ...localCaps,
         host_generation: live.hostGeneration,
         device_name: prev.device_name ?? live.deviceName,
-        ...(local ? { codex_turn_steer: local.codexTurnSteer } : {}),
         hello: {
-          ...prevHello,
+          ...mergeLocalRunnerHelloCapabilities(prevHello, local?.codexTurnSteer),
           host_generation: live.hostGeneration,
           pending_approvals: live.pendingApprovals,
           pending_questions: live.pendingQuestions,
@@ -482,13 +485,7 @@ export class LocalOsmatRunnerDirectClient {
         local_direct: true,
         host_generation: live.hostGeneration,
         device_name: live.deviceName,
-        remote_fs: true,
-        connect_initial_prompt: true,
-        universal_preview: true,
-        codex_session_control: true,
-        codex_turn_steer: local?.codexTurnSteer,
-        session_release: true,
-        attach_running: true,
+        ...localCaps,
         hello: {
           host_generation: live.hostGeneration,
           device_name: live.deviceName,
@@ -601,15 +598,9 @@ export class LocalOsmatRunnerDirectClient {
         local_direct: true,
         runner_id: live.runnerId,
         online: true,
-        remote_fs: true,
-        connect_initial_prompt: true,
-        universal_preview: true,
-        codex_session_control: true,
-        codex_turn_steer: live.codexTurnSteer,
-        session_release: true,
-        attach_running: true,
+        ...projectLocalRunnerCapabilities(live.codexTurnSteer),
         hello: {
-          ...cloudHello,
+          ...mergeLocalRunnerHelloCapabilities(cloudHello, live.codexTurnSteer),
           host_generation: live.hostGeneration,
           device_name: typeof cloudHello.device_name === 'string' && cloudHello.device_name ? cloudHello.device_name : live.deviceName,
           workspaces: mergedWorkspaces,
@@ -650,7 +641,11 @@ export class LocalOsmatRunnerDirectClient {
     if (res.status === 499 || signal?.aborted) return clientAbortedHttpResult(false);
     if (!res.ok || !res.json) return { handled: false, status: res.status || 502, body: {} };
     const localId = status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID;
-    return translateLocalEventsResponse(res.json, localId, afterCursor, clampedLimit, hubSessionId);
+    const translated = translateLocalEventsResponse(res.json, localId, afterCursor, clampedLimit, hubSessionId);
+    if (translated.body.snapshot_required === true) {
+      this.invalidateSnapshotCaches();
+    }
+    return translated;
   }
 
   public async fetchLocalConversationSnapshotFallback(
@@ -668,7 +663,7 @@ export class LocalOsmatRunnerDirectClient {
     const localId = status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID;
     const cleanHub = hubSessionId.trim();
     let providerSessionId = hintProviderSessionId?.trim() || '';
-    let provider = hintProvider?.trim() || '';
+    let provider = normalizeProviderHint(hintProvider);
     let matchedBinding: Record<string, unknown> | null = null;
     let liveCursor = 1;
 
@@ -678,23 +673,28 @@ export class LocalOsmatRunnerDirectClient {
       liveCursor = Math.max(1, light.cursor);
       matchedBinding = light.sessions.find((session) => session.hub_session_id === cleanHub) ?? null;
       if (matchedBinding) {
-        if (typeof matchedBinding.provider_session_id === 'string') providerSessionId = matchedBinding.provider_session_id.trim();
+        if (typeof matchedBinding.provider_session_id === 'string' && matchedBinding.provider_session_id.trim()) {
+          providerSessionId = matchedBinding.provider_session_id.trim();
+        }
         if (!provider) provider = inferProviderFromBinding(matchedBinding);
       }
     }
-    if (!providerSessionId) {
+    if (!providerSessionId || !provider) {
       const live = await this.fetchLiveSnapshot();
       if (live) {
         liveCursor = Math.max(1, live.cursor);
-        const cand = live.candidates?.find((candidate) => candidate.provider_session_id === cleanHub);
+        const targetId = providerSessionId || cleanHub;
+        const cand = live.candidates?.find(
+          (candidate) => typeof candidate.provider_session_id === 'string' && candidate.provider_session_id.trim() === targetId,
+        );
         if (cand) {
-          providerSessionId = cleanHub;
-          if (!provider && typeof cand.provider === 'string') provider = cand.provider.trim();
+          if (!providerSessionId) providerSessionId = targetId;
+          if (!provider) provider = normalizeProviderHint(cand.provider);
         }
       }
     }
     if (!providerSessionId) return { handled: false, status: 404, body: {} };
-    const normalizedAgent = (provider || 'antigravity').trim().toLowerCase();
+    const normalizedAgent = inferFallbackConversationAgent(provider, providerSessionId);
     const convRes = await this.requestLocalApi(
       status.port,
       'GET',

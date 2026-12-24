@@ -54,9 +54,11 @@ class ShizukuPrivilegeLossTest {
         var execCalls = 0
         var screencapCalls = 0
         var dumpCalls = 0
+        var clipboardCalls = 0
         var execBehavior: () -> String = { """{"exitCode":0,"stdout":"ok"}""" }
         var screencapBehavior: () -> ByteArray = { byteArrayOf(1, 2, 3) }
         var dumpBehavior: () -> ByteArray = { ByteArray(0) }
+        var clipboardBehavior: () -> Boolean = { true }
 
         override fun queryLocalInterface(descriptor: String): IInterface = this
         override fun isBinderAlive(): Boolean = alive
@@ -69,7 +71,7 @@ class ShizukuPrivilegeLossTest {
         override fun exec(argv: Array<out String>?, timeoutMs: Long): String { execCalls++; return execBehavior() }
         override fun screencap(displayId: Int): ByteArray { screencapCalls++; return screencapBehavior() }
         override fun dumpCompactUiXmlGzip(displayId: Int): ByteArray { dumpCalls++; return dumpBehavior() }
-        override fun setClipboardText(text: String?): Boolean = true
+        override fun setClipboardText(text: String?): Boolean { clipboardCalls++; return clipboardBehavior() }
     }
 
     private class FakeShizukuRuntimeProbe(
@@ -236,5 +238,91 @@ class ShizukuPrivilegeLossTest {
         val jobDump = Job().also { manager.attachActiveStepJob(it) }
         assertEquals("REMOTE_ERROR", manager.dumpCompactUiXml().error)
         assertEquals(1, remoteDumpBinder.dumpCalls); assertFalse(controller.isArmed); assertTrue(jobDump.isCancelled)
+    }
+
+    @Test
+    fun disarmsCancelsKillsAndUnbindsOnSetClipboardTextIpcExceptionsWithoutRetry() = runTest {
+        val kp = generateEcKeyPair()
+        val probe = FakeShizukuRuntimeProbe()
+        val controller = ShizukuController(hardwarePublicKeyProvider = { kp.public })
+        val manager = ShizukuBinderManager(context = null, controller = controller, probe = probe)
+        var killCount = 0
+        manager.registerKillCallback { killCount++ }
+
+        val deadClipBinder = FakeShellServiceBinder().apply { clipboardBehavior = { throw DeadObjectException("clip dead") } }
+        probe.binderFactory = { deadClipBinder }
+        armWithKey(controller, kp)
+        val jobDead = Job().also { manager.attachActiveStepJob(it) }
+        assertFalse(manager.setClipboardText("你好世界"))
+        assertEquals(1, deadClipBinder.clipboardCalls)
+        assertFalse(controller.isArmed)
+        assertTrue(jobDead.isCancelled)
+        assertEquals(1, killCount)
+        assertEquals(1, probe.unbindCount)
+        assertFalse(manager.refreshState().armed)
+        assertFalse(manager.refreshState().serviceBound)
+
+        val remoteClipBinder = FakeShellServiceBinder().apply { clipboardBehavior = { throw RemoteException("clip remote") } }
+        probe.binderFactory = { remoteClipBinder }
+        armWithKey(controller, kp)
+        val jobRemote = Job().also { manager.attachActiveStepJob(it) }
+        assertFalse(manager.setClipboardText("测试剪贴板"))
+        assertEquals(1, remoteClipBinder.clipboardCalls)
+        assertFalse(controller.isArmed)
+        assertTrue(jobRemote.isCancelled)
+        assertEquals(2, killCount)
+        assertEquals(2, probe.unbindCount)
+        assertFalse(manager.refreshState().armed)
+        assertFalse(manager.refreshState().serviceBound)
+    }
+
+    @Test
+    fun armWithSignatureRejectsUnreadyStatesBeforeMutatingController() {
+        val kp = generateEcKeyPair()
+        var keyguardLocked = false
+        val probe = FakeShizukuRuntimeProbe(installed = true, binderAlive = false, permissionGranted = false)
+        val controller = ShizukuController(
+            isKeyguardLockedProvider = { keyguardLocked },
+            hardwarePublicKeyProvider = { kp.public },
+        )
+        val manager = ShizukuBinderManager(context = null, controller = controller, probe = probe)
+
+        val challenge = controller.issueArmChallenge()
+        val validSigHex = signHex(kp, challenge.challengeBytes)
+
+        // 1. Dead binder -> SHIZUKU_NOT_RUNNING without consuming pending challenge
+        val deadRes = manager.armWithSignature(validSigHex)
+        assertFalse(deadRes.ok); assertFalse(deadRes.armed); assertFalse(deadRes.snapshot.armed)
+        assertEquals("SHIZUKU_NOT_RUNNING", deadRes.code)
+        assertFalse(controller.isArmed)
+
+        // 2. Missing permission -> SHIZUKU_PERMISSION_NEEDED without consuming pending challenge
+        probe.binderAlive = true
+        val noPermRes = manager.armWithSignature(validSigHex)
+        assertFalse(noPermRes.ok); assertFalse(noPermRes.armed); assertFalse(noPermRes.snapshot.armed)
+        assertEquals("SHIZUKU_PERMISSION_NEEDED", noPermRes.code)
+        assertFalse(controller.isArmed)
+
+        // 3. Keyguard locked -> USER_UNLOCK_REQUIRED without consuming pending challenge
+        probe.permissionGranted = true
+        keyguardLocked = true
+        val lockedRes = manager.armWithSignature(validSigHex)
+        assertFalse(lockedRes.ok); assertFalse(lockedRes.armed); assertFalse(lockedRes.snapshot.armed)
+        assertEquals("USER_UNLOCK_REQUIRED", lockedRes.code)
+        assertFalse(controller.isArmed)
+
+        // 4. Once ready, the still-unconsumed challenge succeeds and armed matches snapshot.armed
+        keyguardLocked = false
+        val readyRes = manager.armWithSignature(validSigHex)
+        assertTrue(readyRes.ok); assertTrue(readyRes.armed); assertTrue(readyRes.snapshot.armed)
+        assertTrue(controller.isArmed)
+
+        // 5. Invalid signature when ready -> INVALID_ECDSA_SIGNATURE
+        controller.disarm()
+        controller.issueArmChallenge()
+        val badSigRes = manager.armWithSignature("0123456789abcdef".repeat(4))
+        assertFalse(badSigRes.ok); assertFalse(badSigRes.armed); assertFalse(badSigRes.snapshot.armed)
+        assertEquals("INVALID_ECDSA_SIGNATURE", badSigRes.code)
+        assertFalse(controller.isArmed)
     }
 }

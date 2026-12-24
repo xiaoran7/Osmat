@@ -29,6 +29,7 @@ export type OsmatThemeMode = 'light' | 'dark' | 'system';
 
 interface AndroidBridgeWindow extends Window {
   OsmatAndroidBridge?: {
+    setSystemBarAppearance?: (darkTheme: boolean, darkTopBackdrop: boolean) => void;
     setSystemBarTheme?: (isDark: boolean) => void;
     performHaptic?: (kind: string) => void;
   };
@@ -41,9 +42,11 @@ export function readStoredOsmatTheme(): OsmatThemeMode {
   try {
     const q = new URLSearchParams(window.location.search).get('theme');
     if (q === 'light' || q === 'dark' || q === 'system') {
-      localStorage.setItem('osmat-theme', q);
+      try { localStorage.setItem('osmat-theme', q); } catch { /* ignore */ }
       return q;
     }
+  } catch { /* ignore */ }
+  try {
     const raw = localStorage.getItem('osmat-theme');
     if (raw === 'light' || raw === 'dark' || raw === 'system') return raw;
   } catch { /* ignore */ }
@@ -67,7 +70,16 @@ export function applyOsmatTheme(mode: OsmatThemeMode): 'light' | 'dark' {
   }
   if (typeof window !== 'undefined') {
     try { localStorage.setItem('osmat-theme', mode); } catch { /* ignore */ }
-    try { (window as AndroidBridgeWindow).OsmatAndroidBridge?.setSystemBarTheme?.(resolved === 'dark'); } catch { /* ignore */ }
+    try {
+      const bridge = (window as AndroidBridgeWindow).OsmatAndroidBridge;
+      if (typeof bridge?.setSystemBarAppearance === 'function') {
+        const darkTopBackdrop =
+          typeof document !== 'undefined' && document.documentElement?.dataset?.backdropKind === 'default';
+        bridge.setSystemBarAppearance(resolved === 'dark', darkTopBackdrop);
+      } else {
+        bridge?.setSystemBarTheme?.(resolved === 'dark');
+      }
+    } catch { /* ignore */ }
     void syncDesktopWindowTheme(resolved === 'dark');
   }
   return resolved;
