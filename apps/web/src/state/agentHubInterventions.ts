@@ -127,8 +127,10 @@ export function reconcileSnapshotInterventions<T extends { runnerId: string; hos
     next[key] = item;
   }
   for (const runner of nextRunners) {
-    if (!runner.online && !opts.gatewayPartial) continue;
-    for (const [key, entry] of extractEntries(runner)) {
+    if ((!runner.online && !opts.gatewayPartial) || clearRunner.has(runner.id)) continue;
+    const rawR = rawById.get(runner.id);
+    if (!rawR) continue;
+    for (const [key, entry] of extractEntries(rawR)) {
       if (authoritative.has(runner.id) || !(key in next)) next[key] = entry;
     }
   }
@@ -337,7 +339,12 @@ export function applyGlobalStreamFrameToInterventions(
       const next: Record<string, GlobalRemoteApproval> = {};
       let changed = false;
       for (const [id, item] of Object.entries(prev)) {
-        if (item.hubSessionId === hubSid && (!evRunnerId || item.runnerId === evRunnerId)) changed = true;
+        if (
+          item.hubSessionId === hubSid &&
+          (!evRunnerId || item.runnerId === evRunnerId) &&
+          (!turn || item.turnId === turn) &&
+          (!binding?.host_generation || item.hostGeneration === binding.host_generation)
+        ) changed = true;
         else next[id] = item;
       }
       return changed ? next : prev;
