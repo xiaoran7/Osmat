@@ -214,6 +214,35 @@ export function canApplyTurnStart(
   return (session.bindingStateAtMs ?? 0) <= startedAt;
 }
 
+export function canInterruptAfterStart(
+  session: RemoteSessionInfo | undefined,
+  generation: string,
+  requestedAt: number,
+  started: Pick<Awaited<ReturnType<typeof dispatchRemoteCommand>>, 'ok' | 'status' | 'data'>,
+): boolean {
+  if (!session) return started.ok;
+  if (session.hostGeneration && session.hostGeneration !== generation) return false;
+  if (session.executionState === 'releasing_control') return false;
+  if (!started.ok) return Boolean(session.currentTurnId?.trim());
+  const turnId = started.data?.receipt?.result?.turn?.id;
+  if (started.status === 202 && !turnId) return true;
+  return canApplyTurnStart(session, generation, requestedAt, turnId);
+}
+
+export function hasPendingAsyncStart(
+  session: Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId' | 'executionState'>,
+  prompts: ReadonlyArray<Pick<OptimisticRemotePrompt, 'runnerId' | 'hubSessionId' | 'status' | 'turnId'>>,
+): boolean {
+  if (session.executionState === 'releasing_control') return false;
+  return prompts.some(
+    (p) =>
+      p.runnerId === session.runnerId &&
+      p.hubSessionId === session.hubSessionId &&
+      p.status === 'sent' &&
+      (!p.turnId || session.executionState === 'connecting'),
+  );
+}
+
 export function applyDispatchOutcomeToOptimisticPrompt(
   prompts: OptimisticRemotePrompt[],
   match: (item: OptimisticRemotePrompt) => boolean,

@@ -631,7 +631,7 @@ export async function fetchSessionFiles(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ hub_session_id: hubSessionId, action, path }),
-    signal,
+    signal: remoteRequestSignal(signal),
   });
   if (result.ok && result.data) return result.data;
   const errorCode = result.errorCode?.trim();

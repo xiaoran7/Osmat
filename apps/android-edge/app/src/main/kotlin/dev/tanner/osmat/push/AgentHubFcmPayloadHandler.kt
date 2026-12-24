@@ -240,6 +240,14 @@ internal object AgentHubFcmPayloadHandler {
     fun questionNotificationId(questionId: String): Int =
         notificationIdForKey("ah:question:${questionId.trim()}")
 
+    private fun readApprovalId(data: Map<String, String>): String =
+        data["approval_id"]?.trim()?.takeIf { it.isNotEmpty() }
+            ?: data["approvalId"]?.trim().orEmpty()
+
+    internal fun readTurnId(data: Map<String, String>): String =
+        data["turn_id"]?.trim()?.takeIf { it.isNotEmpty() }
+            ?: data["runId"]?.trim().orEmpty()
+
     fun parsePayload(
         data: Map<String, String>,
         fallbackTitle: String? = null,
@@ -259,7 +267,7 @@ internal object AgentHubFcmPayloadHandler {
         }
 
         if (type == "cancel_approval") {
-            val approvalId = data["approval_id"]?.trim().orEmpty()
+            val approvalId = readApprovalId(data)
             return if (approvalId.isNotEmpty()) {
                 ParsedAction.Cancel(
                     notifId = approvalNotificationId(approvalId),
@@ -285,7 +293,7 @@ internal object AgentHubFcmPayloadHandler {
             }
         }
 
-        val approvalId = data["approval_id"]?.trim().orEmpty()
+        val approvalId = readApprovalId(data)
         val questionId = data["question_id"]?.trim().orEmpty()
 
         val title = data["title"]?.trim()?.takeIf { it.isNotEmpty() }
@@ -352,7 +360,7 @@ internal object AgentHubFcmPayloadHandler {
             else -> null
         }
         val action = parsePayload(data, fallbackTitle, body)
-        val turnId = data["turn_id"]?.trim().orEmpty()
+        val turnId = readTurnId(data)
         return when (action) {
             ParsedAction.Ignore -> false
             is ParsedAction.Cancel -> {
@@ -445,8 +453,12 @@ internal object AgentHubFcmPayloadHandler {
             .setAutoCancel(true)
             .setContentIntent(pending)
             .apply {
-                if (isIntervention) {
-                    addExtras(Bundle().apply { putBoolean(EXTRA_AGENTHUB_INTERVENTION, true) })
+                val cleanSession = sessionKey?.trim()?.takeIf { it.isNotEmpty() }
+                if (isIntervention || cleanSession != null) {
+                    addExtras(Bundle().apply {
+                        if (isIntervention) putBoolean(EXTRA_AGENTHUB_INTERVENTION, true)
+                        if (cleanSession != null) putString(OsmatNotificationHelper.EXTRA_SESSION_ID, cleanSession)
+                    })
                 }
             }
             .build()
