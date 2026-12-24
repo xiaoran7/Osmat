@@ -1,13 +1,11 @@
 // Author: Tanner
 // Osmat v2.6.5 — Safety-Gated Windows Desktop Actuation (UIA Invoke/Value, Focus, Click, SendInput)
 
-use crate::safety_gate::{evaluate_window_gate, get_self_pid_and_integrity_cached};
-use crate::uia_and_capture::{
-    check_hwnd_safety_gate_with_snapshot, query_process_exe_name, resolve_target_integrity,
-    with_thread_uia,
-};
+use crate::safety_gate::get_self_pid_and_integrity_cached;
+use crate::uia_and_capture::{check_hwnd_safety_gate_with_snapshot, with_thread_uia};
+use crate::uia_pid_gate::UiaPidGate;
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::size_of;
 use windows::core::{BSTR, Interface};
@@ -143,42 +141,12 @@ fn find_safe_uia_element(
 
     with_thread_uia(|session| unsafe {
         let (uia, walker, cache_req) = session.refs();
-        let mut pid_gate_cache: HashMap<u32, Result<(), String>> = HashMap::with_capacity(4);
-        let mut verify_elem_pid = |pid_res: windows::core::Result<i32>| -> Result<(), String> {
-            let pid_i32 = pid_res.map_err(|e| format!("CachedProcessId failed: {e}"))?;
-            if pid_i32 <= 0 {
-                return Err("Element ProcessId invalid".to_string());
-            }
-            let elem_pid = pid_i32 as u32;
-            pid_gate_cache
-                .entry(elem_pid)
-                .or_insert_with(|| {
-                    let exe_name = exe_by_pid
-                        .get(&elem_pid)
-                        .cloned()
-                        .unwrap_or_else(|| query_process_exe_name(elem_pid));
-                    let (_, target_rid) = resolve_target_integrity(elem_pid);
-                    let gate = evaluate_window_gate(
-                        &exe_name,
-                        "Windows.UI.Core.CoreWindow",
-                        elem_pid,
-                        target_rid,
-                        self_rid,
-                        &self_set_pids,
-                    );
-                    if gate.gate_allowed {
-                        Ok(())
-                    } else {
-                        Err(gate.blocked_reason.unwrap_or_else(|| "Blocked by UIA PID gate".to_string()))
-                    }
-                })
-                .clone()
-        };
+        let mut pid_gate = UiaPidGate::new(&self_set_pids, &exe_by_pid, self_rid);
 
         let root = uia
             .ElementFromHandleBuildCache(hwnd, cache_req)
             .map_err(|e| format!("ElementFromHandleBuildCache failed: {e}"))?;
-        verify_elem_pid(root.CachedProcessId())?;
+        pid_gate.verify_elem_pid(root.CachedProcessId())?;
 
         let mut visited = 0usize;
         let mut queue: VecDeque<IUIAutomationElement> = VecDeque::with_capacity(cap.min(64) + 1);
@@ -204,7 +172,7 @@ fn find_safe_uia_element(
                         }
                     }
                 }
-                verify_elem_pid(child_pid_res)?;
+                pid_gate.verify_elem_pid(child_pid_res)?;
                 visited += 1;
                 let ref_label = format!("@e{visited}");
                 let is_password = child.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true);

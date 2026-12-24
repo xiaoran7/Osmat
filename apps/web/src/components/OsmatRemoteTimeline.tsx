@@ -215,9 +215,18 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   }, [findStatusAnnouncement]);
 
   const switchSessionBranchLeaf = store.switchSessionBranchLeaf;
+  const branchFromEntry = store.branchFromEntry;
   const editUserEntryAndRerun = store.editUserEntryAndRerun;
   const regenerateFromEntry = store.regenerateFromEntry;
   const retryLastTurn = store.retryLastTurn;
+
+  const prevSessionIdRef = useRef(sessionId);
+  useEffect(() => {
+    if (prevSessionIdRef.current === sessionId) return;
+    prevSessionIdRef.current = sessionId;
+    setEditingEntryId(null);
+    setEditingDraft('');
+  }, [sessionId]);
 
   const handleSwitchBranch = useCallback(
     (leafId: string) => {
@@ -226,6 +235,20 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     [sessionId, switchSessionBranchLeaf],
   );
   const stableSwitchBranch = switchSessionBranchLeaf ? handleSwitchBranch : undefined;
+
+  const handleBranchEntry = useCallback(
+    (entryId: string) => {
+      if (sessionId) void branchFromEntry?.(sessionId, entryId);
+    },
+    [sessionId, branchFromEntry],
+  );
+  const stableBranchEntry = typeof branchFromEntry === 'function' ? handleBranchEntry : undefined;
+
+  const handleStartEditEntry = useCallback((entryId: string, content: string) => {
+    setEditingEntryId(entryId);
+    setEditingDraft(content);
+  }, []);
+  const stableStartEditEntry = editUserEntryAndRerun ? handleStartEditEntry : undefined;
 
   const handleUserRetryEntry = useCallback(
     (entryId: string, content: string) => {
@@ -347,6 +370,8 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
               retryDisabled={isStreamingSession}
               branchSiblingInfo={siblingBranches.get(entry.id) ?? null}
               onSwitchBranch={stableSwitchBranch}
+              onEditResend={stableStartEditEntry}
+              onBranchEntry={stableBranchEntry}
               onRetryEntry={text.trim() ? stableUserRetryEntry : undefined}
             />
           ) : null}
@@ -420,6 +445,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
                 retryDisabled={isStreamingSession}
                 branchSiblingInfo={siblingBranches.get(entry.id) ?? null}
                 onSwitchBranch={stableSwitchBranch}
+                onBranchEntry={stableBranchEntry}
                 onRetryEntry={stableAssistantRegenerateEntry}
                 onRetry={!stableAssistantRegenerateEntry && isLatestAssistant ? stableRetryLastTurn : undefined}
               />
