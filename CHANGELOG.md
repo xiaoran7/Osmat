@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `GET /v1/mobile/apk-status` 暴露原始 USB 硬件序列号与 `AndroidApkAuditCard` 状态误报/刷新清空问题：`probeConnectedAdbDevices` 在完成内部 `-s <rawSerial>` 只读探测后统一将序列号脱敏为确定性短标签（`usb-<8位sha256>`，保留 `listConnectedAdbDevicesFast` 返回原始序列号供内部 ADB 执行器使用），`inspectAndroidEdgeBuild` 与 `AndroidEdgeBuildReport` 补齐 `sampledAt` ISO 时间戳；`AndroidApkAuditCard` 保留上次有效诊断报告并展示 `采样时间`（等宽数字）、`已缓存` 徽章与带重试按钮的行内 `role="alert"` 错误条，按 `dev.state`/`dev.osmatInstalled` 显式区分 `未授权 USB 调试`/`ADB 离线`/`安装状态未知` 及同型号设备标签，并接入 `AbortController`、单调请求序号与 `DevicesAndNodesPage` 折叠态中止清理。
+
 - 加固嵌入式 SQLite 启动与迁移（`product-sqlite.ts`、`product-sqlite-schema.ts`）：`migrateLegacyJsonIfNeeded` 在 `kv_store` 已记录 `legacy_json_migrated` 时直接短路返回并安全清理残留 `product-sessions.json`（删除失败时回退重命名），避免重复导入覆盖现网数据；统一归一化 `writeSessionFullSync`、`scheduleUpdateSessionMeta` 与 `writeCheckpointSync` 的可选绑定字段（空值合并为列默认值或 `null`），消除旧版残缺 JSON 迁移触发 `ERR_INVALID_ARG_TYPE`；将 `PRAGMA busy_timeout = 5000` 调整至 `PRAGMA journal_mode = WAL` 之前，避免短暂并发写锁导致启动在 1ms 内报 `database is locked`。
 
 ### 2026-12-23 · 主题启动脚本、偏好水合与 Android 系统栏对比度加固
