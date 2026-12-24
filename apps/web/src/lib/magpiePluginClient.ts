@@ -28,6 +28,7 @@ export interface MagpieProbeDraft {
   reusePrimaryEndpoint?: boolean;
   baseUrl?: string;
   apiKey?: string;
+  clearApiKey?: boolean;
   cfClientId?: string;
   cfClientSecret?: string;
 }

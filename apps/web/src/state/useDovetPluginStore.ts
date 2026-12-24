@@ -29,6 +29,7 @@ import {
   updateDovetPluginConfig,
   uploadDovetFileRemote,
   upsertDovetChannelRemote,
+  type DovetRequestOptions,
 } from '../lib/dovetPluginClient';
 import { clearScrollPositions, readMessageAnchor, readScrollPosition } from '../utils/experienceContinuity';
 
@@ -67,6 +68,7 @@ export interface DovetUploadBatchResult {
 
 export interface DovetPluginStore {
   config: PublicDovetPluginConfig;
+  configLoaded?: boolean;
   channels: DovetChannelRecord[];
   activeRoom: string;
   serviceRevision: number;
@@ -84,7 +86,10 @@ export interface DovetPluginStore {
   selectRoom: (room: string) => void;
   reloadConfig: () => Promise<void>;
   saveConfig: (patch: DovetPluginConfigPatch) => Promise<boolean>;
-  probeConnection: (draft?: { serverUrl?: string; authCode?: string; clearAuthCode?: boolean }) => Promise<DovetProbeResult>;
+  probeConnection: (
+    draft?: { serverUrl?: string; authCode?: string; clearAuthCode?: boolean },
+    options?: DovetRequestOptions,
+  ) => Promise<DovetProbeResult>;
   refreshRoom: (room?: string, opts?: { silent?: boolean }) => Promise<void>;
   refreshChannels: () => Promise<void>;
   loadOlderMessages: (room?: string) => Promise<void>;
@@ -147,6 +152,7 @@ export function useDovetPluginStore(params: {
 }): DovetPluginStore {
   const { connectionMode, isDovetStageActive, onToast, onIncomingOsmatItem, onToolsChanged } = params;
   const [config, setConfig] = useState<PublicDovetPluginConfig>(DEFAULT_DOVET_PUBLIC_CONFIG);
+  const [configLoaded, setConfigLoaded] = useState<boolean>(() => connectionMode === 'platform-gateway');
   const [channels, setChannels] = useState<DovetChannelRecord[]>([...BUILTIN_CHANNELS_FALLBACK]);
   const [activeRoom, setActiveRoom] = useState<string>('osmat');
   const [roomPages, setRoomPages] = useState(() => new Map<string, RoomPage>());
@@ -204,11 +210,15 @@ export function useDovetPluginStore(params: {
   }, []);
 
   const reloadConfig = useCallback(async () => {
-    if (connectionMode === 'browser-local' || connectionMode === 'platform-gateway') return;
+    if (connectionMode === 'browser-local' || connectionMode === 'platform-gateway') {
+      if (connectionMode === 'platform-gateway') setConfigLoaded(true);
+      return;
+    }
     const previous = configRef.current;
     const cfg = await fetchDovetPluginConfig();
     if (cfg && previous === configRef.current) {
       applyConfig(cfg);
+      setConfigLoaded(true);
       setActiveRoom((prev) => (prev === 'osmat' && cfg.defaultRoom !== undefined ? cfg.defaultRoom : prev));
     }
   }, [connectionMode, applyConfig]);
@@ -439,6 +449,7 @@ export function useDovetPluginStore(params: {
         return false;
       }
       applyConfig(res.data.config, Boolean(patch.authCode || patch.clearAuthCode));
+      setConfigLoaded(true);
       if (patch.enabled !== undefined || patch.enableAgentTools !== undefined || patch.serverUrl !== undefined) {
         onToolsChangedRef.current?.();
       }
@@ -449,7 +460,10 @@ export function useDovetPluginStore(params: {
   }, [applyConfig]);
 
   const probeConnection = useCallback(
-    (draft?: { serverUrl?: string; authCode?: string; clearAuthCode?: boolean }) => probeDovetPlugin(draft),
+    (
+      draft?: { serverUrl?: string; authCode?: string; clearAuthCode?: boolean },
+      options?: DovetRequestOptions,
+    ) => probeDovetPlugin(draft, options),
     [],
   );
 
@@ -650,6 +664,7 @@ export function useDovetPluginStore(params: {
 
   return useMemo(() => ({
     config,
+    configLoaded,
     serviceRevision: revision,
     roomScopeKey,
     channels,
@@ -680,7 +695,7 @@ export function useDovetPluginStore(params: {
     revokeMessage,
     markRoomRead,
   }), [
-    config, revision, roomScopeKey, channels, activeRoom, roomPages, unreadByRoom,
+    config, configLoaded, revision, roomScopeKey, channels, activeRoom, roomPages, unreadByRoom,
     totalUnread, osmatUnread, streamState, loadingRoom, sending, sendingText, uploadingFiles, savingConfig,
     selectRoom, reloadConfig, saveConfig, probeConnection, refreshRoom, refreshChannels,
     loadOlderMessages, sendText, deliverFile, uploadFiles, pullMessageToWorkspace,

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复插件停用后主舞台滞留及 Magpie/Dovet 配置表单状态缺陷：`App.tsx` 经 `pluginStageGuard.ts` 派生 `effectivePrimaryStage`，在 `useMagpiePluginStore` / `useDovetPluginStore` 确认插件停用（含 `true -> false` 切换与初始配置加载确认停用，保留已启用插件刷新还原）时重置 `primaryStage` 至 `'local'` 并清理 `stageTrail`，同步在 `OsmatRemoteHeader` 校验插件启用态以恢复本地会话顶栏、`document.title` 与 `Ctrl+F`；`MagpiePluginSheet` 在编辑连接字段时中止在途探测并清空过期结果、取消复用主网关时隐藏主模型 Key 掩码并新增 `clearApiKey` 清除控制（透传至 `saveConfig` 与 `MagpieProbeDraft`）；`DovetPluginSheet` 补齐 `<form noValidate>`、`dirtyRef`/`wasOpenRef` 防后台重载覆盖、经 `probeDovetPlugin`/`useDovetPluginStore` 透传 `AbortSignal` 的探测取消与序号守卫，以及失败探测 `role="alert"` 播报。
+
 - 加固 Android 内置 Termux 引导安装（`EmbeddedTermuxBootstrap`）：新增 `isAndroidOsAvailable()` 与 `Os.chmod`/`Os.symlink` 后置校验，避免 JVM 桩静默返回导致跳过 Java/NIO 回退；将 `usr` 先删后换替换为基于 `usr-backup` 的可回滚交换协议并支持启动期自动恢复遗留备份；交换前强制校验 `stagingDir` 中可执行 `bin/bash`/`bin/sh`，缺失时清理临时目录、保留既有 `usr` 并输出含归档名、ABI 与前缀路径的 `FAILED` 诊断；加固 `repairPackageScripts` 以安全解析 `cache` 目录、支持含空格/中文/Windows 盘符与冒号拼接多段路径的脚本重写（保留已加引号与用户自定义脚本）并捕获 `AtomicMoveNotSupportedException` 回退 `REPLACE_EXISTING`；补齐 `EmbeddedTermuxBootstrapEdgeCasesTest` 隔离临时目录回归单测。
 
 - 隔离浏览器控制加固（`control-browser`）：`probe()` 在复用在线上下文时排除临时探测页注册并在 `finally` 安全关闭，避免污染 `tabs` 与跳过标签页 ID；`tabs` 按标签页隔离已关闭与导航中异常（断连仍抛 `BROWSER_DISCONNECTED`）；`close`、`scroll(deltaY)` 与 `screenshot` 统一归类为结构化 `ControlBrowserError`（`ACTION_TIMEOUT` / `TAB_UNAVAILABLE` / `BROWSER_DISCONNECTED`）。

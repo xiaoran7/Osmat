@@ -44,6 +44,7 @@ import {
   syncDesktopWindowZoom,
   useTauriDesktopLifecycle,
 } from './utils/tauriHostBridge';
+import { resolveEffectivePrimaryStage, useDisabledPluginStageReset } from './utils/pluginStageGuard';
 import { MOBILE_LAYOUT_QUERY, useMobileGesturesAndViewport } from './utils/useMobileGesturesAndViewport';
 import { resolveWorkspaceDocumentTitle, useDocumentMetadata } from './utils/useDocumentMetadata';
 import {
@@ -121,6 +122,10 @@ export function App() {
     },
   });
   const remoteDesktop = useRemoteDesktopStore();
+  const effectivePrimaryStage = resolveEffectivePrimaryStage(primaryStage, {
+    magpieEnabled: magpiePlugin.config.enabled, dovetEnabled: dovetPlugin.config.enabled,
+  });
+  useDisabledPluginStageReset({ primaryStage, setPrimaryStage, stageTrail, magpiePlugin, dovetPlugin });
 
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== 'undefined' && window.matchMedia(MOBILE_LAYOUT_QUERY).matches,
@@ -157,7 +162,7 @@ export function App() {
   );
 
   const backStage = () => {
-    if (primaryStage === 'local') return false;
+    if (effectivePrimaryStage === 'local') return false;
     const origin = stageTrail.current.pop();
     setPrimaryStage(origin?.stage ?? 'local');
     if (origin?.plugin) openSettingsAt('plugins', origin.plugin);
@@ -210,7 +215,7 @@ export function App() {
     title: resolveWorkspaceDocumentTitle({
       locale: prefs.locale,
       settingsOpen: store.settingsOpen,
-      primaryStage,
+      primaryStage: effectivePrimaryStage,
       remoteSessionTitle: agentHub.activeSession?.title,
       localSessionTitle: store.activeSession?.title,
       connectionMode: store.connectionMode,
@@ -374,7 +379,7 @@ export function App() {
       const curTop = el.scrollTop;
       const nextScrolled = headerLatchRef.current.update(curTop);
       setHeaderScrolledFast(nextScrolled);
-      if (!isMobile || primaryStage !== 'local' || !store.activeSession || el.classList.contains('ah-stage-scroll')) return;
+      if (!isMobile || effectivePrimaryStage !== 'local' || !store.activeSession || el.classList.contains('ah-stage-scroll')) return;
       const prevTop = lastScrollTopRef.current;
       lastScrollTopRef.current = curTop;
 
@@ -389,7 +394,7 @@ export function App() {
         if (composerFolded) setComposerFolded(false);
       }
     },
-    [composerFolded, isMobile, primaryStage, store.activeSession],
+    [composerFolded, isMobile, effectivePrimaryStage, store.activeSession],
   );
 
   const storeRef = useRef(store);
@@ -400,7 +405,7 @@ export function App() {
   switchStageRef.current = switchPrimaryStage;
   const dovetEnabledRef = useRef(dovetPlugin.config.enabled);
   dovetEnabledRef.current = dovetPlugin.config.enabled;
-  const localChatId = primaryStage === 'local' && !agentHub.activeSession ? store.activeSession?.sessionId : undefined;
+  const localChatId = effectivePrimaryStage === 'local' && !agentHub.activeSession ? store.activeSession?.sessionId : undefined;
   const { setFindInChatOpen } = store;
   useEffect(() => { setFindInChatOpen(false); }, [localChatId, setFindInChatOpen]);
 
@@ -494,16 +499,16 @@ export function App() {
   );
 
   const rightDocked = store.rightSidebarOpen && !isMobile && !isCompactOverlay;
-  const showRemoteSession = primaryStage === 'local' && agentHub.activeSession !== null;
-  const showDovetStage = !showRemoteSession && primaryStage === 'dovet' && dovetPlugin.config.enabled;
-  const showMagpieStage = !showRemoteSession && primaryStage === 'magpie' && magpiePlugin.config.enabled;
+  const showRemoteSession = effectivePrimaryStage === 'local' && agentHub.activeSession !== null;
+  const showDovetStage = !showRemoteSession && effectivePrimaryStage === 'dovet';
+  const showMagpieStage = !showRemoteSession && effectivePrimaryStage === 'magpie';
   const isLocalStageVisible = !showRemoteSession && !showDovetStage && !showMagpieStage && !store.settingsOpen;
   const handleBringDovetToChat = useCallback((label: string, text: string) => {
     store.addQuote(label, text);
     switchPrimaryStage('local', { clearRemote: true });
   }, [store, switchPrimaryStage]);
 
-  const chatVisible = primaryStage === 'local' && !store.settingsOpen && !store.commandPaletteOpen &&
+  const chatVisible = effectivePrimaryStage === 'local' && !store.settingsOpen && !store.commandPaletteOpen &&
     !store.checkpointsModalOpen && !remoteDesktop.activeDesktopTarget && !remoteDesktop.detailTarget &&
     !(isMobile && (store.drawerOpen || store.rightSidebarOpen));
   const activeKey = agentHub.activeSession ? `ah:${agentHub.activeSession.runnerId}::${agentHub.activeSession.hubSessionId}` : localChatId ?? '';
@@ -518,7 +523,7 @@ export function App() {
   });
   useWebPushDeepLink({
     connectionMode: store.connectionMode,
-    primaryStage,
+    primaryStage: effectivePrimaryStage,
     activeTarget: agentHub.activeTarget,
     configured: agentHub.configured,
     fromCache: agentHub.fromCache,
@@ -561,7 +566,7 @@ export function App() {
         <OsmatRemoteSidebar
           store={store}
           agentHub={agentHub}
-          primaryStage={primaryStage}
+          primaryStage={effectivePrimaryStage}
           onSwitchStage={switchPrimaryStage}
           onOpenRemoteSession={openRemoteSessionWithTransition}
           isMobile={isMobile}
@@ -578,7 +583,7 @@ export function App() {
             agentHub={agentHub}
             magpiePlugin={magpiePlugin}
             dovetPlugin={dovetPlugin}
-            primaryStage={primaryStage}
+            primaryStage={effectivePrimaryStage}
             onSwitchStage={switchPrimaryStage}
             onOpenRemoteSession={openRemoteSessionWithTransition}
             isMobile={isMobile}
