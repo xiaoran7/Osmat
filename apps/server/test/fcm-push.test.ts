@@ -12,12 +12,14 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createHardwareApprovalRequest } from '@osmat/mobile-bridge';
 import {
   OSMAT_FCM_CHANNEL_ID,
   buildSignedGoogleJwtAssertion,
   createOsmatServer,
   type OsmatServerHandle,
 } from '../src/index.js';
+import { createDetachedRunEventSink } from '../src/product-run-stream.js';
 
 describe('Osmat v2.6.0 Firebase Cloud Messaging (FCM HTTP v1) push engine & routes', () => {
   const servers: OsmatServerHandle[] = [];
@@ -32,6 +34,27 @@ describe('Osmat v2.6.0 Firebase Cloud Messaging (FCM HTTP v1) push engine & rout
     const dir = mkdtempSync(join(tmpdir(), prefix));
     tempDirs.push(dir);
     return dir;
+  }
+
+  function writeMockServiceAccount(secDir: string, projectId: string, keyId: string): string {
+    const { privateKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const saPath = join(secDir, 'fcm-service-account.json');
+    writeFileSync(
+      saPath,
+      JSON.stringify({
+        type: 'service_account',
+        project_id: projectId,
+        private_key_id: keyId,
+        private_key: privateKey,
+        client_email: `firebase-adminsdk@${projectId}.iam.gserviceaccount.com`,
+        token_uri: 'https://oauth2.googleapis.com/token',
+      }),
+      'utf8',
+    );
+    return saPath;
   }
 
   it('signs verifiable RS256 OAuth2 JWT assertions for firebase.messaging scope', () => {
@@ -69,24 +92,7 @@ describe('Osmat v2.6.0 Firebase Cloud Messaging (FCM HTTP v1) push engine & rout
     const dataDir = makeTemp('osmat-fcm-data-');
     const wsDir = makeTemp('osmat-fcm-ws-');
     const secDir = makeTemp('osmat-fcm-sec-');
-
-    const { privateKey } = generateKeyPairSync('rsa', {
-      modulusLength: 2048,
-      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
-    });
-    const saPath = join(secDir, 'fcm-service-account.json');
-    writeFileSync(
-      saPath,
-      JSON.stringify({
-        type: 'service_account',
-        project_id: 'osmat-demo-proj',
-        private_key_id: 'key-id-999',
-        private_key: privateKey,
-        client_email: 'firebase-adminsdk@osmat-demo-proj.iam.gserviceaccount.com',
-        token_uri: 'https://oauth2.googleapis.com/token',
-      }),
-      'utf8',
-    );
+    const saPath = writeMockServiceAccount(secDir, 'osmat-demo-proj', 'key-id-999');
 
     let oauthCalls = 0;
     const sentPayloads: Array<Record<string, unknown>> = [];
@@ -226,24 +232,7 @@ describe('Osmat v2.6.0 Firebase Cloud Messaging (FCM HTTP v1) push engine & rout
     const dataDir = makeTemp('osmat-fcm-r2-data-');
     const wsDir = makeTemp('osmat-fcm-r2-ws-');
     const secDir = makeTemp('osmat-fcm-r2-sec-');
-
-    const { privateKey } = generateKeyPairSync('rsa', {
-      modulusLength: 2048,
-      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
-    });
-    const saPath = join(secDir, 'fcm-service-account.json');
-    writeFileSync(
-      saPath,
-      JSON.stringify({
-        type: 'service_account',
-        project_id: 'osmat-demo-proj',
-        private_key_id: 'key-id-r2',
-        private_key: privateKey,
-        client_email: 'firebase-adminsdk@osmat-demo-proj.iam.gserviceaccount.com',
-        token_uri: 'https://oauth2.googleapis.com/token',
-      }),
-      'utf8',
-    );
+    const saPath = writeMockServiceAccount(secDir, 'osmat-demo-proj', 'key-id-r2');
 
     let oauthCalls = 0;
     let fcmCalls = 0;
@@ -346,25 +335,7 @@ describe('Osmat v2.6.0 Firebase Cloud Messaging (FCM HTTP v1) push engine & rout
     const dataDir = makeTemp('osmat-fcm-s13-data-');
     const wsDir = makeTemp('osmat-fcm-s13-ws-');
     const secDir = makeTemp('osmat-fcm-s13-sec-');
-
-    const { privateKey } = generateKeyPairSync('rsa', {
-      modulusLength: 2048,
-      publicKeyEncoding: { type: 'spki', format: 'pem' },
-      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
-    });
-    const saPath = join(secDir, 'fcm-service-account.json');
-    writeFileSync(
-      saPath,
-      JSON.stringify({
-        type: 'service_account',
-        project_id: 'osmat-s13-proj',
-        private_key_id: 'key-id-s13',
-        private_key: privateKey,
-        client_email: 'firebase-adminsdk@osmat-s13-proj.iam.gserviceaccount.com',
-        token_uri: 'https://oauth2.googleapis.com/token',
-      }),
-      'utf8',
-    );
+    const saPath = writeMockServiceAccount(secDir, 'osmat-s13-proj', 'key-id-s13');
 
     const sentPayloads: Array<{ message: { data: Record<string, string> } }> = [];
     const mockFetch: typeof fetch = async (input, init) => {
@@ -438,6 +409,11 @@ describe('Osmat v2.6.0 Firebase Cloud Messaging (FCM HTTP v1) push engine & rout
     expect(sentPayloads).toHaveLength(2);
     expect(sentPayloads[0]!.message.data.sessionId).toBe('sess_rapid');
     expect(sentPayloads[1]!.message.data.sessionId).toBe('sess_rapid');
+    expect(sentPayloads[0]!.message.data.turn_id).toBe('run_1');
+    expect(sentPayloads[1]!.message.data.turn_id).toBe('run_2');
+    expect(sentPayloads[0]!.message.data.event_id).toBeTruthy();
+    expect(sentPayloads[1]!.message.data.event_id).toBeTruthy();
+    expect(sentPayloads[0]!.message.data.event_id).not.toBe(sentPayloads[1]!.message.data.event_id);
 
     // Identical retry within 15s is still deduplicated
     const r2Dup = (await (
@@ -551,25 +527,7 @@ describe('Osmat v2.6.0 Firebase Cloud Messaging (FCM HTTP v1) push engine & rout
     const dataDir = makeTemp('osmat-fcm-run-data-');
     const wsDir = makeTemp('osmat-fcm-run-ws-');
     const secDir = makeTemp('osmat-fcm-run-sec-');
-
-    const { privateKey } = generateKeyPairSync('rsa', {
-      modulusLength: 2048,
-      publicKeyEncoding: { type: 'spki', format: 'pem' },
-      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
-    });
-    const saPath = join(secDir, 'fcm-service-account.json');
-    writeFileSync(
-      saPath,
-      JSON.stringify({
-        type: 'service_account',
-        project_id: 'osmat-run-proj',
-        private_key_id: 'key-id-run',
-        private_key: privateKey,
-        client_email: 'firebase-adminsdk@osmat-run-proj.iam.gserviceaccount.com',
-        token_uri: 'https://oauth2.googleapis.com/token',
-      }),
-      'utf8',
-    );
+    const saPath = writeMockServiceAccount(secDir, 'osmat-run-proj', 'key-id-run');
 
     const sentPayloads: Array<{ message: { data: Record<string, string> } }> = [];
     const mockFetch: typeof fetch = async (input, init) => {
@@ -675,5 +633,164 @@ describe('Osmat v2.6.0 Firebase Cloud Messaging (FCM HTTP v1) push engine & rout
       channelId: OSMAT_FCM_CHANNEL_ID,
       body: '第 3 次服务端回复结果',
     });
+    expect(sentPayloads[0]!.message.data.turn_id).toBeTruthy();
+    expect(sentPayloads[1]!.message.data.turn_id).toBeTruthy();
+    expect(sentPayloads[0]!.message.data.turn_id).not.toBe(sentPayloads[1]!.message.data.turn_id);
+    expect(sentPayloads[0]!.message.data.event_id).toBeTruthy();
+    expect(sentPayloads[1]!.message.data.event_id).toBeTruthy();
+    expect(sentPayloads[0]!.message.data.event_id).not.toBe(sentPayloads[1]!.message.data.event_id);
+  });
+
+  it('emits dual approval_id/approvalId + event_id + turn_id, and dispatches cancel_approval on resolution and abort even when PC is active', async () => {
+    const dataDir = makeTemp('osmat-fcm-appr-data-');
+    const wsDir = makeTemp('osmat-fcm-appr-ws-');
+    const secDir = makeTemp('osmat-fcm-appr-sec-');
+    const saPath = writeMockServiceAccount(secDir, 'osmat-appr-proj', 'key-id-appr');
+    const sentPayloads: Array<{ message: { data: Record<string, string> } }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'ya29.appr-tok', expires_in: 3600 }), { status: 200 });
+      }
+      if (u === 'https://fcm.googleapis.com/v1/projects/osmat-appr-proj/messages:send') {
+        sentPayloads.push(JSON.parse(String(init?.body ?? '{}')) as { message: { data: Record<string, string> } });
+        return new Response(JSON.stringify({ name: `projects/osmat-appr-proj/messages/a-${sentPayloads.length}` }), { status: 200 });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+    const srv = createOsmatServer({
+      port: 0,
+      dataDir,
+      workspaceDir: wsDir,
+      fcmServiceAccountPath: saPath,
+      winDriverBin: join(secDir, 'no-win-driver-for-test.exe'),
+      fetchImpl: mockFetch,
+      skipAdbProbe: true,
+      autoStartRunner: false,
+    });
+    servers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+    await fetch(`${url}/v1/notifications/fcm/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'valid-android-fcm-device-token-appr-1234567890' }),
+    });
+    await fetch(`${url}/v1/desktop/presence`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ active: true, clientId: 'desktop-appr', platform: 'desktop-web', focused: true, visible: true }),
+    });
+
+    // 1. Concurrent approvals emit approval_id + approvalId + unique event_id + turn_id
+    for (const [approvalId, runId] of [['appr-101', 'run-101'], ['appr-102', 'run-102']] as const) {
+      const r = await srv.fcmPush.sendNotification({
+        title: '等待确认：exec_shell',
+        body: `Approval ${approvalId}`,
+        type: 'approval',
+        sessionId: 'sess_appr',
+        runId,
+        approvalId,
+      });
+      expect(r.ok).toBe(true);
+    }
+    expect(sentPayloads).toHaveLength(2);
+    expect(sentPayloads[0]!.message.data).toMatchObject({
+      type: 'approval',
+      sessionId: 'sess_appr',
+      approvalId: 'appr-101',
+      approval_id: 'appr-101',
+      turn_id: 'run-101',
+    });
+    expect(sentPayloads[1]!.message.data).toMatchObject({
+      type: 'approval',
+      sessionId: 'sess_appr',
+      approvalId: 'appr-102',
+      approval_id: 'appr-102',
+      turn_id: 'run-102',
+    });
+    expect(sentPayloads[0]!.message.data.event_id).not.toBe(sentPayloads[1]!.message.data.event_id);
+
+    // 2. cancel_approval requires approvalId, allows empty body, and bypasses suppressWhenPcActive
+    const missingId = await srv.fcmPush.sendNotification({ type: 'cancel_approval', body: '' });
+    expect(missingId.ok).toBe(false);
+    expect(missingId.error).toBe('MISSING_APPROVAL_ID');
+    const manualCancel = await srv.fcmPush.sendNotification({
+      type: 'cancel_approval',
+      body: '',
+      approvalId: 'appr-101',
+      sessionId: 'sess_appr',
+      suppressWhenPcActive: true,
+    });
+    expect(manualCancel.ok).toBe(true);
+    expect(sentPayloads[2]!.message.data).toMatchObject({
+      type: 'cancel_approval',
+      approval_id: 'appr-101',
+      approvalId: 'appr-101',
+      sessionId: 'sess_appr',
+    });
+
+    // 3. POST /v1/approvals/:id resolves live + hardware approvals and emits cancel_approval despite active PC
+    const ctrl = srv.productStore.registerRun('run_live', 'sess_appr');
+    srv.productStore.setPendingApproval('run_live', {
+      approvalId: 'appr-live-1',
+      toolCallId: 'tc_live_1',
+      toolName: 'exec_shell',
+      input: { command: 'ls' },
+      code: 'POLICY',
+      reason: 'Confirm',
+      risk: 'high',
+      createdAt: new Date().toISOString(),
+      resolve: () => {},
+    });
+    const liveRes = await fetch(`${url}/v1/approvals/appr-live-1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approved: true }),
+    });
+    expect(liveRes.status).toBe(200);
+    const hwAppr = createHardwareApprovalRequest({
+      runId: 'run_hw',
+      action: 'pay_confirm',
+      detail: 'CASHIER: confirm',
+      risk: 'critical',
+      signer: 'StrongBox_EC_P256',
+      nonce: 'nonce-hw-1',
+      createdAt: new Date().toISOString(),
+    });
+    srv.store.upsertApproval(hwAppr);
+    const hwRes = await fetch(`${url}/v1/approvals/${encodeURIComponent(hwAppr.approvalId)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approved: false }),
+    });
+    expect(hwRes.status).toBe(200);
+
+    // 4. Aborting an active approval waiter also emits cancel_approval
+    const fakeRes = { writableEnded: false, write: () => true, end: () => {}, on: () => {}, off: () => {} } as unknown as import('node:http').ServerResponse;
+    const abortCtrl = srv.productStore.registerRun('run_abort', 'sess_appr');
+    const sink = createDetachedRunEventSink({
+      runId: 'run_abort',
+      sessionId: 'sess_appr',
+      res: fakeRes,
+      store: srv.store,
+      options: { productStore: srv.productStore, workspaceDir: wsDir, fcmPush: srv.fcmPush },
+    });
+    const waiter = sink.createApprovalWaiter(() => 1, abortCtrl.abortController.signal);
+    const decisionPromise = waiter({ toolCallId: 'tc_abort', toolName: 'exec_shell', input: {}, code: 'POLICY', reason: 'wait', risk: 'high' });
+    await new Promise((r) => setTimeout(r, 20));
+    const abortedApprovalId = srv.productStore.getActiveRun('run_abort')!.pendingApproval!.approvalId;
+    abortCtrl.abortController.abort();
+    expect((await decisionPromise).approved).toBe(false);
+    sink.cleanup();
+    srv.productStore.finishRun('run_live', ctrl);
+    srv.productStore.finishRun('run_abort', abortCtrl);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const cancelIds = sentPayloads
+      .filter((p) => p.message.data.type === 'cancel_approval')
+      .map((p) => p.message.data.approval_id);
+    expect(cancelIds).toContain('appr-live-1');
+    expect(cancelIds).toContain(hwAppr.approvalId);
+    expect(cancelIds).toContain(abortedApprovalId);
   });
 });

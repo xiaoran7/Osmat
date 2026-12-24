@@ -13,6 +13,8 @@ type HookHarness = {
   memos: Array<{ value: unknown; deps?: unknown[] }>;
   effects: Array<{ deps?: unknown[]; cleanup?: (() => void) | void }>;
   pendingEffects: Array<{ index: number; create: () => void | (() => void); deps?: unknown[] }>;
+  subscriptions: Array<{ subscribe: (onStoreChange: () => void) => () => void; unsubscribe?: () => void }>;
+  storeNotifications: number;
 };
 
 let activeHarness: HookHarness | null = null;
@@ -26,7 +28,16 @@ function depsChanged(prev?: unknown[], next?: unknown[]): boolean {
 }
 
 function createHookHarness(): HookHarness {
-  return { cursor: 0, states: [], refs: [], memos: [], effects: [], pendingEffects: [] };
+  return {
+    cursor: 0,
+    states: [],
+    refs: [],
+    memos: [],
+    effects: [],
+    pendingEffects: [],
+    subscriptions: [],
+    storeNotifications: 0,
+  };
 }
 
 function flushEffects(h: HookHarness) {
@@ -43,8 +54,12 @@ function unmountHarness(h: HookHarness) {
   for (const eff of h.effects) {
     if (eff?.cleanup) eff.cleanup();
   }
+  for (const sub of h.subscriptions) {
+    if (sub?.unsubscribe) sub.unsubscribe();
+  }
   h.effects.length = 0;
   h.pendingEffects.length = 0;
+  h.subscriptions.length = 0;
 }
 
 vi.mock('react', async (importOriginal) => {
@@ -116,6 +131,24 @@ vi.mock('react', async (importOriginal) => {
       if (!h) return actual.useId();
       return `:r${h.cursor++}:`;
     },
+    useSyncExternalStore<T>(
+      subscribe: (onStoreChange: () => void) => () => void,
+      getSnapshot: () => T,
+      getServerSnapshot?: () => T,
+    ): T {
+      const h = activeHarness;
+      if (!h) return actual.useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+      const idx = h.cursor++;
+      const prev = h.subscriptions[idx];
+      if (!prev || prev.subscribe !== subscribe) {
+        prev?.unsubscribe?.();
+        const unsubscribe = subscribe(() => {
+          h.storeNotifications += 1;
+        });
+        h.subscriptions[idx] = { subscribe, unsubscribe };
+      }
+      return getSnapshot();
+    },
   };
 });
 
@@ -130,10 +163,12 @@ import {
   legacySessionDraftScopeKey,
   readScopedSessionDraft,
   resetDraftEndpointCapabilities,
+  setDraftEndpointCapability,
   useSharedDraft,
   type SharedDraftSnapshot,
   type SharedDraftStatus,
 } from '../src/state/useSharedDraft';
+import { resetRemotePreferenceStateForTest } from '../src/state/remoteSessionPreferences';
 import { remoteQueuePath } from '../src/state/useRemotePromptQueue';
 import { writeSessionDraft } from '../src/utils/experienceContinuity';
 import { createImeCompositionGuard } from '../src/utils/useImeCompositionGuard';
@@ -183,12 +218,14 @@ function findElement(
 describe('Shared draft pull guard & clear cleanup regressions', () => {
   beforeEach(() => {
     resetDraftEndpointCapabilities();
+    resetRemotePreferenceStateForTest();
     stubStorageWindow();
   });
 
   afterEach(() => {
     activeHarness = null;
     resetDraftEndpointCapabilities();
+    resetRemotePreferenceStateForTest();
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -307,8 +344,15 @@ describe('Shared draft pull guard & clear cleanup regressions', () => {
     const result = useSharedDraft(session, true, 'sent-prompt', vi.fn(), scope);
     flushEffects(harness);
 
-    // Simulate switching sessions while send is in flight: unmount clears engineRef.current
+    // Verify useSyncExternalStore subscription is active while mounted and cleaned up on unmount
+    expect(result.capability).toBe('unknown');
+    setDraftEndpointCapability(scope.endpoint, 'supported');
+    expect(harness.storeNotifications).toBe(1);
+
+    // Simulate switching sessions while send is in flight: unmount clears engineRef.current & unsubscribes
     unmountHarness(harness);
+    setDraftEndpointCapability(scope.endpoint, 'unsupported');
+    expect(harness.storeNotifications).toBe(1);
 
     // In-flight send resolves after unmount and calls sharedDraft.clear()
     result.clear();

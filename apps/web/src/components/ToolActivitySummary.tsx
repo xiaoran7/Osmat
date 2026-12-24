@@ -1,5 +1,5 @@
 import { useId, useMemo, useState, type ReactNode } from 'react';
-import { aggregateFileDiffs, extractAllToolDiffs, type DiffableToolItem } from '../lib/universalDiffParser';
+import { aggregateFileDiffs, extractAllToolDiffs, type DiffableToolItem, type ParsedDiffStats } from '../lib/universalDiffParser';
 import { prefersReducedMotion } from '../utils/interactionPhysics';
 import { AgentHubThinkingAccordion } from './AgentHubThinkingAccordion';
 import { UnifiedDiffViewer } from './UnifiedDiffViewer';
@@ -145,6 +145,31 @@ export function ToolActivityGroup<T extends ActivityItem>({
   );
 }
 
+function DiffFileItem({ diff, defaultOpen, isEn }: { diff: ParsedDiffStats; defaultOpen: boolean; isEn: boolean }) {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <details
+      className="ah-diff-file-item"
+      open={open}
+      onToggle={event => setOpen(event.currentTarget.open)}
+    >
+      <summary className="ah-diff-file-summary">
+        <span className="ah-diff-file-lead">
+          <span className={`ctx-diff-status-badge is-${diff.status}`}>
+            {diff.status === 'added' ? (isEn ? 'Added' : '新增') : diff.status === 'deleted' ? (isEn ? 'Deleted' : '删除') : (isEn ? 'Edited' : '修改')}
+          </span>
+          <span className="mono ah-diff-file-name" title={diff.filePath}>{diff.filePath}</span>
+        </span>
+        <span className="ah-diff-stat-pair tabular">
+          {diff.added > 0 && <span className="ah-diff-add">+{diff.added}</span>}
+          {diff.removed > 0 && <span className="ah-diff-del">-{diff.removed}</span>}
+        </span>
+      </summary>
+      {open && <UnifiedDiffViewer lines={diff.lines} patch={diff.patch} maxInitialLines={160} isEn={isEn} showCopy compact />}
+    </details>
+  );
+}
+
 function ToolActivityPanel<T extends ActivityItem>({
   tools, thinking, isEn, renderTool, includeBlocked,
 }: ActivityProps<T> & { thinking: ReactNode }) {
@@ -201,25 +226,10 @@ function ToolActivityPanel<T extends ActivityItem>({
         </div>
       )}
       <div className={hasTabs ? 'ah-activity-panels' : undefined}>
-        {hasTabs && (
-          <div className="ah-diff-file-list" role="tabpanel" id={uid + '-files-panel'} aria-labelledby={uid + '-files'}
-            inert={!files} aria-hidden={!files}>
+        {files && (
+          <div className="ah-diff-file-list" role="tabpanel" id={uid + '-files-panel'} aria-labelledby={uid + '-files'}>
             {diffs.map((d, index) => (
-              <details key={d.filePath} className="ah-diff-file-item" open={diffs.length <= 2 && index === 0}>
-                <summary className="ah-diff-file-summary">
-                  <span className="ah-diff-file-lead">
-                    <span className={`ctx-diff-status-badge is-${d.status}`}>
-                      {d.status === 'added' ? (isEn ? 'Added' : '新增') : d.status === 'deleted' ? (isEn ? 'Deleted' : '删除') : (isEn ? 'Edited' : '修改')}
-                    </span>
-                    <span className="mono ah-diff-file-name" title={d.filePath}>{d.filePath}</span>
-                  </span>
-                  <span className="ah-diff-stat-pair tabular">
-                    {d.added > 0 && <span className="ah-diff-add">+{d.added}</span>}
-                    {d.removed > 0 && <span className="ah-diff-del">-{d.removed}</span>}
-                  </span>
-                </summary>
-                <UnifiedDiffViewer lines={d.lines} patch={d.patch} maxInitialLines={160} isEn={isEn} showCopy compact />
-              </details>
+              <DiffFileItem key={d.filePath} diff={d} defaultOpen={diffs.length <= 2 && index === 0} isEn={isEn} />
             ))}
           </div>
         )}

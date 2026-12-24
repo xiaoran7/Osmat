@@ -7,8 +7,6 @@ import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URI
-import java.net.URLDecoder
-import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.LinkedBlockingQueue
@@ -56,12 +54,6 @@ class NativeAgentHubKeepAliveStream(
         val sessionGeneration: Long = 1L,
         val authPaused: Boolean = false,
         val networkAvailable: Boolean = true,
-    )
-
-    data class ParsedRelayQuery(
-        val relayAllowed: Boolean,
-        val afterCursor: String?,
-        val requestedEpoch: String?,
     )
 
     private sealed interface ClientSignal {
@@ -120,6 +112,9 @@ class NativeAgentHubKeepAliveStream(
     @Volatile
     private var lastReplayEpoch: String? = null
 
+    @Volatile
+    private var transientDisconnectedSinceNanos: Long? = null
+
     val isRunning: Boolean
         get() = running.get()
 
@@ -156,6 +151,7 @@ class NativeAgentHubKeepAliveStream(
         upstreamConnected.set(false)
         upstreamConnecting.set(false)
         initialConnectPending.set(false)
+        transientDisconnectedSinceNanos = null
         bumpGenerationAndDisconnectClients()
         signalConnectWaiters()
         interruptUpstream()
@@ -195,6 +191,8 @@ class NativeAgentHubKeepAliveStream(
             upstreamConnected.set(false)
             upstreamConnecting.set(false)
             initialConnectPending.set(false)
+            transientDisconnectedSinceNanos = null
+            bumpGenerationAndDisconnectClients()
             interruptUpstream()
             signalConnectWaiters()
             return
@@ -247,6 +245,22 @@ class NativeAgentHubKeepAliveStream(
         lastNumericCursor = null
         lastUpstreamEventId = null
         lastReplayEpoch = null
+    }
+
+    private fun elapsedTransientDisconnectMs(): Long? {
+        val sinceNanos = transientDisconnectedSinceNanos ?: return null
+        return TimeUnit.NANOSECONDS.toMillis((System.nanoTime() - sinceNanos).coerceAtLeast(0L))
+    }
+
+    private fun computeClientPollTimeoutMs(): Long {
+        if (upstreamConnected.get()) return HEARTBEAT_INTERVAL_MS
+        val elapsedMs = elapsedTransientDisconnectMs() ?: return MIN_GRACE_POLL_MS
+        return NativeAgentHubStreamPolicy.remainingTransientGraceMs(elapsedMs).coerceAtLeast(MIN_GRACE_POLL_MS)
+    }
+
+    private fun isTransientGraceExpired(): Boolean {
+        val elapsedMs = elapsedTransientDisconnectMs() ?: return true
+        return NativeAgentHubStreamPolicy.remainingTransientGraceMs(elapsedMs) <= 0L
     }
 
     private fun waitForUpstreamReady(timeoutMs: Long): Boolean {
@@ -310,19 +324,12 @@ class NativeAgentHubKeepAliveStream(
                 return false
             }
 
-            val replayEpoch = snapshot.replayEpoch
-            val header = buildString {
-                append("HTTP/1.1 200 OK\r\n")
-                append("Content-Type: text/event-stream; charset=utf-8\r\n")
-                append("Cache-Control: no-cache, no-transform\r\n")
-                append("Connection: keep-alive\r\n")
-                if (!replayEpoch.isNullOrBlank() && '\r' !in replayEpoch && '\n' !in replayEpoch) {
-                    append("X-AgentHub-Replay-Epoch: ").append(replayEpoch).append("\r\n")
-                }
-                append("Access-Control-Allow-Origin: http://").append(loopbackHost).append(':').append(boundPort).append("\r\n")
-                append("\r\n")
-            }
-            clientOutput.write(header.toByteArray(StandardCharsets.UTF_8))
+            val headerBytes = NativeAgentHubStreamPolicy.buildLoopbackSseResponseHeader(
+                replayEpoch = snapshot.replayEpoch,
+                loopbackHost = loopbackHost,
+                boundPort = boundPort,
+            )
+            clientOutput.write(headerBytes)
 
             var lastSentSeq = 0L
             for (evt in snapshot.events) {
@@ -339,12 +346,14 @@ class NativeAgentHubKeepAliveStream(
 
             val myGen = snapshot.generation
             while (running.get() && sessionGeneration.get() == myGen) {
-                val first = pending.poll(HEARTBEAT_INTERVAL_SEC, TimeUnit.SECONDS)
+                val first = pending.poll(computeClientPollTimeoutMs(), TimeUnit.MILLISECONDS)
                 if (first == null || first is ClientSignal.Heartbeat) {
                     if (!running.get() || sessionGeneration.get() != myGen) break
                     if (upstreamConnected.get()) {
                         clientOutput.write(HEARTBEAT_COMMENT_BYTES)
                         clientOutput.flush()
+                    } else if (isTransientGraceExpired()) {
+                        break
                     }
                     continue
                 }
@@ -405,56 +414,15 @@ class NativeAgentHubKeepAliveStream(
     private fun replayEventsAfterLocked(
         afterCursor: String?,
         requestedEpoch: String?,
-    ): List<BufferedSseEvent>? {
-        val reqEpoch = requestedEpoch?.trim()?.takeIf { it.isNotEmpty() }
-        val curEpoch = lastReplayEpoch?.trim()?.takeIf { it.isNotEmpty() }
-        if (reqEpoch != null && curEpoch != null && reqEpoch != curEpoch) {
-            return null
-        }
-        if (reqEpoch != null && curEpoch == null) {
-            return null
-        }
-
-        val needle = afterCursor?.trim()?.takeIf { it.isNotEmpty() }
-        if (needle == null) {
-            return if (ringEvicted) emptyList() else ring.toList()
-        }
-
-        val needleNum = needle.toLongOrNull()
-        if (needleNum == 0L) {
-            return if (ringEvicted) null else ring.toList()
-        }
-
-        val list = ring.toList()
-        val matchIdx = list.indexOfLast { evt ->
-            evt.upstreamId == needle || (needleNum != null && evt.cursorValue == needleNum)
-        }
-        if (matchIdx >= 0) {
-            return if (matchIdx + 1 >= list.size) emptyList() else list.subList(matchIdx + 1, list.size)
-        }
-
-        if (needleNum == null) {
-            return null
-        }
-        val latest = lastNumericCursor ?: return null
-        if (needleNum > latest) {
-            return null
-        }
-        if (needleNum == latest) {
-            if (list.isEmpty()) return emptyList()
-            return null
-        }
-
-        // needleNum < latest and not directly in ring: only safe if needleNum >= oldestRetainedCursor
-        // (i.e. intermediate cursor skipped by server filtering while our retained window spans it).
-        val oldest = oldestRetainedCursor ?: return null
-        if (needleNum < oldest) {
-            return null
-        }
-        val firstAfterIdx = list.indexOfFirst { it.cursorValue != null && it.cursorValue > needleNum }
-        if (firstAfterIdx < 0) return null
-        return list.subList(firstAfterIdx, list.size)
-    }
+    ): List<BufferedSseEvent>? = NativeAgentHubStreamPolicy.selectReplayEvents(
+        ring = ring.toList(),
+        afterCursor = afterCursor,
+        requestedEpoch = requestedEpoch,
+        currentEpoch = lastReplayEpoch,
+        ringEvicted = ringEvicted,
+        lastNumericCursor = lastNumericCursor,
+        oldestRetainedCursor = oldestRetainedCursor,
+    )
 
     private fun recordAndBroadcast(upstreamId: String?, eventName: String?, wireBytes: ByteArray) {
         val cleanId = upstreamId?.trim()?.takeIf { it.isNotEmpty() }
@@ -506,43 +474,27 @@ class NativeAgentHubKeepAliveStream(
     }
 
     private fun buildUpstreamStreamUrl(baseUrl: String): Pair<String, String?> {
-        val (cursor, epoch) = synchronized(ringLock) {
-            val c = lastUpstreamEventId?.trim()?.takeIf { it.isNotEmpty() }
-            val e = lastReplayEpoch?.trim()?.takeIf { it.isNotEmpty() }
-            c to e
-        }
-        if (cursor == null) {
-            return "$baseUrl/v3/remote/stream" to null
-        }
-        val encCursor = URLEncoder.encode(cursor, StandardCharsets.UTF_8.name())
-        val qs = if (epoch != null) {
-            val encEpoch = URLEncoder.encode(epoch, StandardCharsets.UTF_8.name())
-            "after=$encCursor&epoch=$encEpoch"
-        } else {
-            "after=$encCursor"
-        }
-        return "$baseUrl/v3/remote/stream?$qs" to cursor
+        val (cursor, epoch) = synchronized(ringLock) { lastUpstreamEventId to lastReplayEpoch }
+        return NativeAgentHubStreamPolicy.buildUpstreamStreamUrl(baseUrl, cursor, epoch)
+    }
+
+    private fun parkUpstreamLoop(delayMs: Long, seqBefore: Long) {
+        upstreamConnected.set(false)
+        upstreamConnecting.set(false)
+        initialConnectPending.set(false)
+        transientDisconnectedSinceNanos = null
+        signalConnectWaiters()
+        waitInterruptibly(delayMs, seqBefore)
     }
 
     private fun runUpstreamLoop() {
         var backoffMs = INITIAL_BACKOFF_MS
+        var transientFailedRetries = 0
         while (running.get()) {
             val seqBefore = currentWakeSeq()
-            if (!networkAvailable.get()) {
-                upstreamConnected.set(false)
-                upstreamConnecting.set(false)
-                initialConnectPending.set(false)
-                signalConnectWaiters()
-                waitInterruptibly(0L, seqBefore)
-                backoffMs = INITIAL_BACKOFF_MS
-                continue
-            }
-            if (authPaused.get()) {
-                upstreamConnected.set(false)
-                upstreamConnecting.set(false)
-                initialConnectPending.set(false)
-                signalConnectWaiters()
-                waitInterruptibly(0L, seqBefore)
+            if (!networkAvailable.get() || authPaused.get()) {
+                transientFailedRetries = 0
+                parkUpstreamLoop(0L, seqBefore)
                 backoffMs = INITIAL_BACKOFF_MS
                 continue
             }
@@ -551,11 +503,8 @@ class NativeAgentHubKeepAliveStream(
             val validated = AgentHubGatewayClient.validateBaseUrl(cfg.baseUrl)
             val hasAuth = cfg.token.isNotBlank() || cfg.cookie.isNotBlank()
             if (validated == null || !hasAuth) {
-                upstreamConnected.set(false)
-                upstreamConnecting.set(false)
-                initialConnectPending.set(false)
-                signalConnectWaiters()
-                waitInterruptibly(UNCONFIGURED_IDLE_MS, seqBefore)
+                transientFailedRetries = 0
+                parkUpstreamLoop(UNCONFIGURED_IDLE_MS, seqBefore)
                 backoffMs = INITIAL_BACKOFF_MS
                 continue
             }
@@ -582,20 +531,26 @@ class NativeAgentHubKeepAliveStream(
                 }
                 activeConnection = conn
                 val code = LoopbackHttpSupport.readResponseCodeSafely(conn)
+                if (code < 100) {
+                    throw java.io.IOException("Upstream closed before HTTP status (code=$code)")
+                }
                 if (code !in 200..299) {
+                    val retryAfterHeader = runCatching { conn.getHeaderField("Retry-After") }.getOrNull()
                     upstreamConnected.set(false)
                     upstreamConnecting.set(false)
                     initialConnectPending.set(false)
                     runCatching { conn.disconnect() }
                     activeConnection = null
-                    when (code) {
-                        401, 403 -> {
+                    transientDisconnectedSinceNanos = null
+                    transientFailedRetries = 0
+                    when (val directive = NativeAgentHubStreamPolicy.classifyNon2xx(code, retryAfterHeader)) {
+                        UpstreamHttpDirective.PauseAuthOrRedirect -> {
                             authPaused.set(true)
                             bumpGenerationAndDisconnectClients()
                             signalConnectWaiters()
                             continue
                         }
-                        400 -> {
+                        UpstreamHttpDirective.ResetCursorAndRetry -> {
                             synchronized(ringLock) { clearRingAndCursorsLocked() }
                             bumpGenerationAndDisconnectClients()
                             signalConnectWaiters()
@@ -603,12 +558,25 @@ class NativeAgentHubKeepAliveStream(
                                 backoffMs = INITIAL_BACKOFF_MS
                                 continue
                             }
+                            waitInterruptibly(jitteredDelay(backoffMs), seqBefore)
+                            backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
+                            continue
                         }
-                        else -> signalConnectWaiters()
+                        is UpstreamHttpDirective.DisconnectAndBackoff -> {
+                            bumpGenerationAndDisconnectClients()
+                            signalConnectWaiters()
+                            val delayMs = directive.retryAfterMs ?: jitteredDelay(backoffMs)
+                            waitInterruptibly(delayMs, seqBefore)
+                            backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
+                            continue
+                        }
+                        UpstreamHttpDirective.BackoffOnly -> {
+                            signalConnectWaiters()
+                            waitInterruptibly(jitteredDelay(backoffMs), seqBefore)
+                            backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
+                            continue
+                        }
                     }
-                    waitInterruptibly(jitteredDelay(backoffMs), seqBefore)
-                    backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
-                    continue
                 }
 
                 val epoch = conn.getHeaderField("x-agenthub-replay-epoch")?.trim()?.takeIf { it.isNotEmpty() }
@@ -627,6 +595,8 @@ class NativeAgentHubKeepAliveStream(
                     bumpGenerationAndDisconnectClients()
                 }
                 connectedAtMs = System.currentTimeMillis()
+                transientDisconnectedSinceNanos = null
+                transientFailedRetries = 0
                 upstreamConnected.set(true)
                 upstreamConnecting.set(false)
                 initialConnectPending.set(false)
@@ -682,19 +652,16 @@ class NativeAgentHubKeepAliveStream(
                         }
                         if (line.startsWith(":")) {
                             receivedAnyFrame = true
-                            val cursorMatch = CURSOR_COMMENT_REGEX.matchEntire(line)
-                            if (cursorMatch != null) {
-                                val cStr = cursorMatch.groupValues[1]
-                                if (cStr.toLongOrNull()?.let { it >= 0L } == true) {
-                                    curCursorComment = cStr
-                                    hasCursorComment = true
-                                    if (!blockOverflowed) {
-                                        if (blockBuf.length + line.length + 1 <= MAX_IN_FLIGHT_BLOCK_CHARS) {
-                                            blockBuf.append(line).append('\n')
-                                        } else {
-                                            blockOverflowed = true
-                                            blockBuf = StringBuilder(256)
-                                        }
+                            val cStr = NativeAgentHubStreamPolicy.parseCursorComment(line)
+                            if (cStr != null) {
+                                curCursorComment = cStr
+                                hasCursorComment = true
+                                if (!blockOverflowed) {
+                                    if (blockBuf.length + line.length + 1 <= MAX_IN_FLIGHT_BLOCK_CHARS) {
+                                        blockBuf.append(line).append('\n')
+                                    } else {
+                                        blockOverflowed = true
+                                        blockBuf = StringBuilder(256)
                                     }
                                 }
                             }
@@ -721,6 +688,9 @@ class NativeAgentHubKeepAliveStream(
             } catch (_: Exception) {
                 // Socket timeout, network switch, or refresh interruption -> reconnect cleanly
             } finally {
+                if (connectedAtMs > 0L && running.get() && networkAvailable.get() && !authPaused.get()) {
+                    transientDisconnectedSinceNanos = System.nanoTime()
+                }
                 upstreamConnected.set(false)
                 upstreamConnecting.set(false)
                 initialConnectPending.set(false)
@@ -731,6 +701,23 @@ class NativeAgentHubKeepAliveStream(
 
             if (!running.get()) break
             reconnectCount.incrementAndGet()
+            if (networkAvailable.get() && !authPaused.get()) {
+                val nowNanos = System.nanoTime()
+                if (connectedAtMs > 0L) {
+                    transientFailedRetries = 0
+                    subscribers.forEach { it.onHeartbeat() }
+                } else {
+                    val sinceNanos = transientDisconnectedSinceNanos
+                    if (sinceNanos != null) {
+                        transientFailedRetries += 1
+                        val elapsedMs = TimeUnit.NANOSECONDS.toMillis((nowNanos - sinceNanos).coerceAtLeast(0L))
+                        if (NativeAgentHubStreamPolicy.shouldDisconnectAfterTransientFailure(elapsedMs, transientFailedRetries)) {
+                            transientDisconnectedSinceNanos = null
+                            bumpGenerationAndDisconnectClients()
+                        }
+                    }
+                }
+            }
             val baseDelay = if (receivedAnyFrame || (connectedAtMs > 0L && System.currentTimeMillis() - connectedAtMs >= 10_000L)) {
                 backoffMs = INITIAL_BACKOFF_MS
                 INITIAL_BACKOFF_MS
@@ -738,11 +725,19 @@ class NativeAgentHubKeepAliveStream(
                 backoffMs
             }
             waitInterruptibly(jitteredDelay(baseDelay), seqBefore)
+            val sinceAfterWait = transientDisconnectedSinceNanos
+            if (sinceAfterWait != null) {
+                val elapsedAfterWaitMs = TimeUnit.NANOSECONDS.toMillis((System.nanoTime() - sinceAfterWait).coerceAtLeast(0L))
+                if (NativeAgentHubStreamPolicy.shouldDisconnectAfterTransientFailure(elapsedAfterWaitMs, transientFailedRetries)) {
+                    transientDisconnectedSinceNanos = null
+                    bumpGenerationAndDisconnectClients()
+                }
+            }
             backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
         }
     }
 
-    private fun jitteredDelay(baseMs: Long): Long = (baseMs * (0.5 + Math.random() * 0.5)).toLong()
+    private fun jitteredDelay(baseMs: Long): Long = NativeAgentHubStreamPolicy.jitteredDelayMs(baseMs)
 
     private fun waitInterruptibly(delayMs: Long, expectedWakeSeq: Long) {
         wakeLock.withLock {
@@ -766,31 +761,11 @@ class NativeAgentHubKeepAliveStream(
         private const val INITIAL_BACKOFF_MS = 1_000L
         private const val MAX_BACKOFF_MS = 15_000L
         private const val UNCONFIGURED_IDLE_MS = 10_000L
-        private const val HEARTBEAT_INTERVAL_SEC = 10L
-        private val CURSOR_COMMENT_REGEX = Regex("^:\\s*cursor\\s+(\\d+)\\s*$")
+        private const val HEARTBEAT_INTERVAL_MS = 10_000L
+        private const val MIN_GRACE_POLL_MS = 50L
         private val HEARTBEAT_COMMENT_BYTES = ": keepalive\n\n".toByteArray(StandardCharsets.UTF_8)
 
-        fun parseRelayQuery(forwardQuery: String): ParsedRelayQuery {
-            val trimmed = forwardQuery.trim().trimStart('?')
-            if (trimmed.isEmpty()) return ParsedRelayQuery(true, null, null)
-            var after: String? = null
-            var epoch: String? = null
-            for (pair in trimmed.split('&')) {
-                if (pair.isEmpty()) continue
-                val eq = pair.indexOf('=')
-                val rawKey = if (eq >= 0) pair.substring(0, eq) else pair
-                val rawVal = if (eq >= 0) pair.substring(eq + 1) else ""
-                val key = runCatching { URLDecoder.decode(rawKey, StandardCharsets.UTF_8.name()) }.getOrNull()
-                    ?: return ParsedRelayQuery(false, null, null)
-                val value = runCatching { URLDecoder.decode(rawVal, StandardCharsets.UTF_8.name()) }.getOrNull()
-                    ?: return ParsedRelayQuery(false, null, null)
-                when (key) {
-                    "after" -> after = value.trim().takeIf { it.isNotEmpty() }
-                    "epoch" -> epoch = value.trim().takeIf { it.isNotEmpty() }
-                    else -> return ParsedRelayQuery(false, null, null)
-                }
-            }
-            return ParsedRelayQuery(true, after, epoch)
-        }
+        fun parseRelayQuery(forwardQuery: String): ParsedRelayQuery =
+            NativeAgentHubStreamPolicy.parseRelayQuery(forwardQuery)
     }
 }

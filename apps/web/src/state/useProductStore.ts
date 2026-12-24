@@ -124,6 +124,7 @@ export function useProductStore(): OsmatProductStore {
   const pendingApproval = useVisibleApprovals(requestedApproval ? [requestedApproval] : [])[0] ?? null;
   const [checkpoints, setCheckpoints] = useState<FileCheckpointRecord[]>([]);
   const [compiledPrompt, setCompiledPrompt] = useState<CompiledSystemPrompt | null>(null);
+  const [bootstrapSeq, setBootstrapSeq] = useState<number>(0);
   const { toasts, pushToast, dismissToast, pauseToast, resumeToast } = useProductToasts();
 
   const activeSessionIdRef = useRef<string>('');
@@ -199,7 +200,7 @@ export function useProductStore(): OsmatProductStore {
     commandHistoryRing, execTerminalCommand, clearTerminalHistory, sendTerminalToChat,
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
   } = useProductStoreAux({
-    selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
+    connectionMode, bootstrapSeq, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
     setSessions, activeSessionIdRef, setHostCapabilities, addQuote, pushToast,
   });
   const agents = rawAgents.length > 0 ? rawAgents : DEFAULT_BUILTIN_AGENTS;
@@ -241,12 +242,13 @@ export function useProductStore(): OsmatProductStore {
   }, []);
 
   const refreshBootstrap = useCallback(async () => {
-    const boot = await fetchProductBootstrap();
+    try {
+      const boot = await fetchProductBootstrap();
     setServerVersion(boot.serverVersion);
     setConnectionMode(boot.connectionMode); setConnectionLabel(boot.connectionLabel);
     setSessionsUnavailable(Boolean(boot.sessionsUnavailable));
     if (!boot.sessionsUnavailable) setSessions((prev) => mergeBootstrapSessionsPreservingEntries(prev, boot.sessions));
-    setMemory(boot.memory); setSkills(boot.skills);
+    setMemory(boot.memory); setSkills(boot.skills); setBootstrapSeq((n) => n + 1);
     setCheckpoints(boot.checkpoints); setSettings(boot.settings); setHostCapabilities(boot.hostCapabilities);
     setOsmatHome(boot.osmatHome ?? null);
     composerRef.current.models = boot.models;
@@ -326,7 +328,13 @@ export function useProductStore(): OsmatProductStore {
         setSelectedWorkspacePathState((prev) => prev || defaultWs);
       }
     }
-  }, [loadHistory, restoreComposer, setActiveSessionId]);
+    } catch (err) {
+      console.warn('[osmat] Failed to refresh bootstrap:', err);
+      setConnectionMode('browser-local');
+      setConnectionLabel('未连接本机服务');
+      pushToast('初始化连接失败，已切换到本地模式');
+    }
+  }, [loadHistory, pushToast, restoreComposer, setActiveSessionId]);
   useEffect(() => { void refreshBootstrap(); }, [refreshBootstrap]);
   useEffect(() => {
     if (!isTauriDesktopHost() || connectionMode !== 'browser-local') return;

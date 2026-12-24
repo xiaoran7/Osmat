@@ -20,6 +20,22 @@ pub const PRE_RELEASE_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static PENDING_RESTORE_MAXIMIZED: AtomicBool = AtomicBool::new(false);
+static APPLYING_SAVED_PLACEMENT: AtomicBool = AtomicBool::new(false);
+
+struct ApplyingPlacementGuard;
+
+impl ApplyingPlacementGuard {
+    fn enter() -> Self {
+        APPLYING_SAVED_PLACEMENT.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for ApplyingPlacementGuard {
+    fn drop(&mut self) {
+        APPLYING_SAVED_PLACEMENT.store(false, Ordering::SeqCst);
+    }
+}
 
 pub fn set_pending_restore_maximized(maximized: bool) {
     PENDING_RESTORE_MAXIMIZED.store(maximized, Ordering::SeqCst);
@@ -27,6 +43,33 @@ pub fn set_pending_restore_maximized(maximized: bool) {
 
 pub fn take_pending_restore_maximized() -> bool {
     PENDING_RESTORE_MAXIMIZED.swap(false, Ordering::SeqCst)
+}
+
+/// Skips non-maximized move/resize updates while initial saved bounds are being applied
+/// or while a saved maximized restore is still pending reveal.
+pub fn should_skip_window_event_update(
+    applying_saved_placement: bool,
+    pending_restore_maximized: bool,
+    is_maximized: bool,
+) -> bool {
+    !is_maximized && (applying_saved_placement || pending_restore_maximized)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevealPlan {
+    pub maximize: bool,
+    pub show: bool,
+    pub uncloak: bool,
+    pub focus: bool,
+}
+
+pub fn plan_window_reveal(should_maximize: bool, activate_focus: bool) -> RevealPlan {
+    RevealPlan {
+        maximize: should_maximize,
+        show: true,
+        uncloak: true,
+        focus: activate_focus,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -283,9 +326,10 @@ pub fn apply_saved_window_placement(win: &WebviewWindow, saved: &WindowPlacement
         tracker.seed(clamped.clone());
     }
 
+    set_pending_restore_maximized(clamped.maximized);
+    let _applying_guard = ApplyingPlacementGuard::enter();
     let _ = win.set_position(PhysicalPosition::new(clamped.x, clamped.y));
     let _ = win.set_size(PhysicalSize::new(clamped.width, clamped.height));
-    set_pending_restore_maximized(clamped.maximized);
     true
 }
 
@@ -294,13 +338,20 @@ pub fn record_window_event(window: &Window) {
     if window.is_minimized().unwrap_or(false) {
         return;
     }
+    let maximized = window.is_maximized().unwrap_or(false);
+    if should_skip_window_event_update(
+        APPLYING_SAVED_PLACEMENT.load(Ordering::SeqCst),
+        PENDING_RESTORE_MAXIMIZED.load(Ordering::SeqCst),
+        maximized,
+    ) {
+        return;
+    }
     let Ok(pos) = window.outer_position() else {
         return;
     };
     let Ok(size) = window.inner_size() else {
         return;
     };
-    let maximized = window.is_maximized().unwrap_or(false);
     let scale = window.scale_factor().unwrap_or(1.0);
     let mut tracker = placement_tracker().lock().unwrap_or_else(|e| e.into_inner());
     let _ = tracker.update(pos.x, pos.y, size.width, size.height, maximized, false, scale);
@@ -309,9 +360,14 @@ pub fn record_window_event(window: &Window) {
 /// Captures final window placement off the UI thread (during tray release or quit) and persists atomically.
 pub fn capture_and_persist_window_placement(win: &WebviewWindow) {
     let minimized = win.is_minimized().unwrap_or(false);
-    let to_persist = if !minimized {
+    let maximized = win.is_maximized().unwrap_or(false);
+    let skip_update = should_skip_window_event_update(
+        APPLYING_SAVED_PLACEMENT.load(Ordering::SeqCst),
+        PENDING_RESTORE_MAXIMIZED.load(Ordering::SeqCst),
+        maximized,
+    );
+    let to_persist = if !minimized && !skip_update {
         if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
-            let maximized = win.is_maximized().unwrap_or(false);
             let scale = win.scale_factor().unwrap_or(1.0);
             let mut tracker = placement_tracker().lock().unwrap_or_else(|e| e.into_inner());
             tracker
@@ -566,6 +622,85 @@ mod tests {
 
         set_pending_restore_maximized(false);
         assert!(!take_pending_restore_maximized());
+    }
+
+    #[test]
+    fn placement_guard_preserves_maximized_during_initial_setup_and_pending_restore() {
+        let mut tracker = PlacementTracker::default();
+        let seeded = WindowPlacement {
+            version: WINDOW_STATE_VERSION,
+            x: 100,
+            y: 60,
+            width: 1360,
+            height: 860,
+            maximized: true,
+            scale_factor: 1.25,
+        };
+        tracker.seed(seeded.clone());
+
+        {
+            let _guard = ApplyingPlacementGuard::enter();
+            assert!(APPLYING_SAVED_PLACEMENT.load(Ordering::SeqCst));
+            assert!(should_skip_window_event_update(true, true, false));
+            assert!(should_skip_window_event_update(true, false, false));
+            assert!(!should_skip_window_event_update(true, true, true));
+        }
+        assert!(!APPLYING_SAVED_PLACEMENT.load(Ordering::SeqCst));
+
+        // While reveal has not maximized the window yet, non-maximized move/resize events are skipped.
+        assert!(should_skip_window_event_update(false, true, false));
+        if !should_skip_window_event_update(false, true, false) {
+            let _ = tracker.update(100, 60, 1280, 820, false, false, 1.25);
+        }
+        assert_eq!(tracker.current, Some(seeded.clone()));
+
+        // Once reveal completes and pending_restore_maximized is cleared, normal updates record.
+        assert!(!should_skip_window_event_update(false, false, false));
+        let updated = tracker
+            .update(180, 110, 1400, 900, false, false, 1.25)
+            .expect("normal update after reveal");
+        assert!(!updated.maximized);
+        assert_eq!((updated.x, updated.y, updated.width, updated.height), (180, 110, 1400, 900));
+    }
+
+    #[test]
+    fn reveal_plan_covers_all_maximized_and_focus_pairs() {
+        assert_eq!(
+            plan_window_reveal(false, false),
+            RevealPlan {
+                maximize: false,
+                show: true,
+                uncloak: true,
+                focus: false,
+            }
+        );
+        assert_eq!(
+            plan_window_reveal(false, true),
+            RevealPlan {
+                maximize: false,
+                show: true,
+                uncloak: true,
+                focus: true,
+            }
+        );
+        assert_eq!(
+            plan_window_reveal(true, false),
+            RevealPlan {
+                maximize: true,
+                show: true,
+                uncloak: true,
+                focus: false,
+            }
+        );
+        assert_eq!(
+            plan_window_reveal(true, true),
+            RevealPlan {
+                maximize: true,
+                show: true,
+                uncloak: true,
+                focus: true,
+            }
+        );
     }
 
     #[test]
