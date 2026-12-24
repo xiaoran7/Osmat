@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `WindowsLiveDriverCard` 与 `desktopDriverClient` 桌面协同回执状态门控：保留 HTTP 400/403/500/503、非 JSON、超时与网络错误的结构化失败回执，严格以 `ok === true` 门控窗口元素读取、后台截图与 `FloorJob` 自检的成功徽标，失败时展示 `pill-danger` 状态与 `role="alert"` 明确错误详情，并在刷新窗口时自动清理已消失窗口或驱动断连后的陈旧回执。
+
 ### 2026-12-23 · 外观与背景工作室无障碍及韧性加固
 
 - 外观强调色单选组（`SettingsAppearanceSection`）补齐 roving `tabIndex`（仅选中项为 `0`，其余为 `-1`）与 `ArrowLeft`/`ArrowRight`/`Home`/`End` 键盘切选及焦点跟随。
