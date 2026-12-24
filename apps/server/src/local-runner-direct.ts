@@ -18,6 +18,7 @@ import {
   mergeDiscoveryCandidates,
   mergeLocalRunnerHelloCapabilities,
   mergeModelCatalogs,
+  mergeRunnerWorkspaces,
   normalizeModelsPayload,
   normalizeProviderHint,
   localWorkspaces,
@@ -461,6 +462,9 @@ export class LocalOsmatRunnerDirectClient {
       const prevHello = asObj(prev.hello);
       const prevLabels = asObj(prevHello?.workspace_labels) as Record<string, string> | null;
       this.rememberCloudWorkspaceLabels(prevLabels);
+      const mergedWs = local
+        ? mergeRunnerWorkspaces(prevHello?.workspaces, prevLabels, local.workspaces, local.workspaceLabels)
+        : null;
       baseRunners[existingRunnerIdx] = {
         ...prev,
         online: true,
@@ -473,8 +477,7 @@ export class LocalOsmatRunnerDirectClient {
           host_generation: live.hostGeneration,
           pending_approvals: live.pendingApprovals,
           pending_questions: live.pendingQuestions,
-          ...(local && !(Array.isArray(prevHello?.workspaces) && prevHello.workspaces.length)
-            ? { workspaces: local.workspaces, workspace_labels: local.workspaceLabels } : {}),
+          ...(mergedWs ? { workspaces: mergedWs.workspaces, workspace_labels: mergedWs.workspaceLabels } : {}),
           ...(local?.availableAgents.length ? { available_agents: local.availableAgents } : {}),
         },
       };
@@ -552,12 +555,13 @@ export class LocalOsmatRunnerDirectClient {
     const cloudCandidates = Array.isArray(cloudDiscovery?.candidates)
       ? cloudDiscovery.candidates.map((c) => asObj(c)).filter((c): c is Record<string, unknown> => Boolean(c))
       : [];
-    const cloudWorkspaces = Array.isArray(cloudHello.workspaces)
-      ? cloudHello.workspaces.filter((w): w is string => typeof w === 'string')
-      : [];
-    const mergedWorkspaces = cloudWorkspaces.length > 0 ? cloudWorkspaces : live.workspaces;
     const cloudLabels = asObj(cloudHello.workspace_labels) as Record<string, string> | null;
-    const mergedLabels = cloudLabels && Object.keys(cloudLabels).length > 0 ? cloudLabels : live.workspaceLabels;
+    const { workspaces: mergedWorkspaces, workspaceLabels: mergedLabels } = mergeRunnerWorkspaces(
+      cloudHello.workspaces,
+      cloudLabels,
+      live.workspaces,
+      live.workspaceLabels,
+    );
     this.rememberCloudWorkspaceLabels(cloudLabels);
     const pathToWsId = new Map([
       ...buildWorkspacePathToIdMap(live.workspaceLabels),
@@ -565,9 +569,10 @@ export class LocalOsmatRunnerDirectClient {
       ...buildWorkspacePathToIdMap(cloudLabels, cloudCandidates),
     ]);
     const osmatCandidates = buildLiveOsmatCandidates(this.productStore);
+    const localComplete = live.candidates !== null && !live.discoveryPartial;
     // An unavailable discovery is partial. Only an explicit candidates array can clear the sidebar.
     const mergedCandidates = live.candidates || Array.isArray(cloudDiscovery?.candidates)
-      ? mergeDiscoveryCandidates(cloudCandidates, live.candidates ?? [], osmatCandidates, pathToWsId)
+      ? mergeDiscoveryCandidates(cloudCandidates, live.candidates ?? [], osmatCandidates, pathToWsId, localComplete)
       : undefined;
 
     const cloudAgents = Array.isArray(cloudHello.available_agents)
