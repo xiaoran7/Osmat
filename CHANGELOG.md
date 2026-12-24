@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复草稿持久化 `useDraftPersistence`（`apps/web/src/utils/experienceContinuity.ts`）每次按键重复拆装 `pagehide`/`visibilitychange`/释放前刷新监听及挂载即无条件写盘的问题，并在 `writeSessionDraft` / `migrateSessionDraft` 中先删后写提升最近编辑草稿至 LRU 队尾（命中队尾且文本未变时跳过写盘），避免 36 条上限误淘汰正在编辑的旧会话草稿。
+
 - 修复 Web 端语音听写（`apps/web/src/utils/dictation.ts` 与 `apps/web/src/components/ComposerToolbar.tsx`）两项缺陷：自然停顿触发 `onspeechend -> onend` 或 `onerror('no-speech')` 时若已捕获非空预览文本则直接提交而非丢弃为 `no-speech`，`processing` 阶段存在非空预览时保持"完成"按钮可用，并为 `dictationLanguage` 增加 `parseLocaleTag` 与空值守卫以跳过畸形 `navigator.languages` 标签并回退至默认区域语言（本机与 AgentHub 远端双轨输入框共用，不影响 Android/Windows 原生听写）。
 
 - 流式代码块跳过语法高亮与缓存写入：修复 `FencedCodeBlock`（`apps/web/src/components/MarkdownCodeAndBlocks.tsx`）在 `isStreaming` 期间每次增量更新均触发 `getCachedHighlightedTokens` / `highlightCodeTokens` 正则扫描并挤占全局 128 槽 `highlightTokensCache` 的问题；流式阶段直接以纯文本渲染（保留复制、换行切换、`findQuery` 检索高亮与 `diff` 行渲染），在闭合围栏到达或流结束时仅执行一次缓存高亮，补充回归测试（`apps/web/test/perf-rendering-isolation.test.ts`）。
