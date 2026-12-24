@@ -159,6 +159,7 @@ export class FcmPushService {
   private readonly pcActivityProvider?: () => Promise<'active' | 'idle' | 'unknown'>;
   private readonly devices = new Map<string, StoredFcmDevice>();
   private readonly recentDispatches = new Map<string, number>();
+  private readonly inFlightDispatches = new Map<string, Promise<FcmPushSendResult>>();
   private cachedAccessToken: { token: string; expiresAtMs: number; clientEmail: string } | null = null;
   private inFlightToken: Promise<string> | null = null;
 
@@ -365,19 +366,25 @@ export class FcmPushService {
     }
   }
 
-  private isDuplicateDispatch(key: string, ttlMs = 15_000): boolean {
+  private hasRecentDispatch(key: string, ttlMs = 15_000): boolean {
     const now = Date.now();
     for (const [k, ts] of this.recentDispatches.entries()) {
       if (now - ts > ttlMs) this.recentDispatches.delete(k);
     }
     const prev = this.recentDispatches.get(key);
-    if (prev !== undefined && now - prev <= ttlMs) return true;
+    return prev !== undefined && now - prev <= ttlMs;
+  }
+
+  private recordRecentDispatch(key: string, ttlMs = 15_000): void {
+    const now = Date.now();
+    for (const [k, ts] of this.recentDispatches.entries()) {
+      if (now - ts > ttlMs) this.recentDispatches.delete(k);
+    }
     this.recentDispatches.set(key, now);
     if (this.recentDispatches.size > 128) {
       const oldest = this.recentDispatches.keys().next().value;
       if (oldest !== undefined) this.recentDispatches.delete(oldest);
     }
-    return false;
   }
 
   public async sendNotification(input: {
@@ -422,12 +429,13 @@ export class FcmPushService {
     if (!cleanBody && !isCancelApproval) {
       return { ok: false, sent: 0, failed: 0, pruned: 0, error: 'EMPTY_BODY', message: '推送内容不能为空。' };
     }
+    let dedupKey: string | null = null;
     if (pushType !== 'test') {
       const normalizedBody = cleanBody.replace(/\s+/g, ' ').trim();
-      const dedupKey = isCancelApproval
+      dedupKey = isCancelApproval
         ? `cancel_approval|${cleanApprovalId}`
         : `${pushType}|${cleanSessionId}|${cleanRunId}|${cleanApprovalId}|${cleanTitle}|${normalizedBody}`;
-      if (this.isDuplicateDispatch(dedupKey)) {
+      if (this.hasRecentDispatch(dedupKey)) {
         return {
           ok: true,
           sent: 0,
@@ -436,6 +444,10 @@ export class FcmPushService {
           skippedReason: 'deduplicated',
           message: '相同提醒刚刚已发送，已自动去重。',
         };
+      }
+      const inFlight = this.inFlightDispatches.get(dedupKey);
+      if (inFlight) {
+        return await inFlight;
       }
     }
     const sa = this.resolveServiceAccount();
@@ -465,131 +477,155 @@ export class FcmPushService {
       };
     }
 
-    let accessToken: string;
-    try {
-      accessToken = await this.getAccessToken(sa);
-    } catch (err) {
-      return {
-        ok: false,
-        sent: 0,
-        failed: targets.length,
-        pruned: 0,
-        error: 'FCM_OAUTH_FAILED',
-        message: err instanceof Error ? err.message : 'Firebase OAuth2 鉴权失败',
-      };
-    }
-
-    const endpoint = `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(sa.projectId)}/messages:send`;
-    let sent = 0;
-    let failed = 0;
-    let pruned = 0;
-    let lastErr = '';
-
-    const eventId =
-      pushType !== 'test'
-        ? buildDeterministicEventId({
-            type: pushType,
-            approvalId: cleanApprovalId,
-            runId: cleanRunId,
-            sessionId: cleanSessionId,
-            title: cleanTitle,
-            body: cleanBody,
-          })
-        : '';
-
-    const data: Record<string, string> = isCancelApproval
-      ? {
-          type: 'cancel_approval',
-          channelId: OSMAT_FCM_CHANNEL_ID,
-          approvalId: cleanApprovalId,
-          approval_id: cleanApprovalId,
-          event_id: eventId,
-          ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
-          ...(cleanRunId ? { turn_id: cleanRunId } : {}),
-        }
-      : {
-          title: cleanTitle,
-          body: cleanBody,
-          type: pushType,
-          channelId: OSMAT_FCM_CHANNEL_ID,
-          ...(eventId ? { event_id: eventId } : {}),
-          ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
-          ...(cleanRunId ? { turn_id: cleanRunId } : {}),
-          ...(cleanApprovalId ? { approvalId: cleanApprovalId, approval_id: cleanApprovalId } : {}),
-        };
-
-    for (const dev of targets) {
-      const payload = {
-        message: {
-          token: dev.token,
-          data,
-          android: {
-            priority: 'HIGH',
-            ttl: '3600s',
-          },
-        },
-      };
-
+    let settled = false;
+    let dispatchPromise: Promise<FcmPushSendResult> | undefined;
+    dispatchPromise = (async (): Promise<FcmPushSendResult> => {
       try {
-        const res = await this.fetchImpl(endpoint, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify(payload),
-          redirect: 'manual',
-          signal: AbortSignal.timeout(FCM_REQUEST_TIMEOUT_MS),
-        });
-        if (res.status >= 300 && res.status < 400) {
-          await res.body?.cancel().catch(() => undefined);
-          failed += 1;
-          lastErr = `FCM redirect blocked (HTTP ${res.status})`;
-          console.warn(`[osmat-fcm] send blocked redirect (${dev.id}, ${input.type ?? 'alert'}): HTTP ${res.status}`);
-          continue;
+        let accessToken: string;
+        try {
+          accessToken = await this.getAccessToken(sa);
+        } catch (err) {
+          return {
+            ok: false,
+            sent: 0,
+            failed: targets.length,
+            pruned: 0,
+            error: 'FCM_OAUTH_FAILED',
+            message: err instanceof Error ? err.message : 'Firebase OAuth2 鉴权失败',
+          };
         }
-        if (res.ok) {
-          sent += 1;
-          continue;
+
+        const endpoint = `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(sa.projectId)}/messages:send`;
+        let sent = 0;
+        let failed = 0;
+        let pruned = 0;
+        let lastErr = '';
+
+        const eventId =
+          pushType !== 'test'
+            ? buildDeterministicEventId({
+                type: pushType,
+                approvalId: cleanApprovalId,
+                runId: cleanRunId,
+                sessionId: cleanSessionId,
+                title: cleanTitle,
+                body: cleanBody,
+              })
+            : '';
+
+        const data: Record<string, string> = isCancelApproval
+          ? {
+              type: 'cancel_approval',
+              channelId: OSMAT_FCM_CHANNEL_ID,
+              approvalId: cleanApprovalId,
+              approval_id: cleanApprovalId,
+              event_id: eventId,
+              ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
+              ...(cleanRunId ? { turn_id: cleanRunId } : {}),
+            }
+          : {
+              title: cleanTitle,
+              body: cleanBody,
+              type: pushType,
+              channelId: OSMAT_FCM_CHANNEL_ID,
+              ...(eventId ? { event_id: eventId } : {}),
+              ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
+              ...(cleanRunId ? { turn_id: cleanRunId } : {}),
+              ...(cleanApprovalId ? { approvalId: cleanApprovalId, approval_id: cleanApprovalId } : {}),
+            };
+
+        for (const dev of targets) {
+          const payload = {
+            message: {
+              token: dev.token,
+              data,
+              android: {
+                priority: 'HIGH',
+                ttl: '3600s',
+              },
+            },
+          };
+
+          try {
+            const res = await this.fetchImpl(endpoint, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+              },
+              body: JSON.stringify(payload),
+              redirect: 'manual',
+              signal: AbortSignal.timeout(FCM_REQUEST_TIMEOUT_MS),
+            });
+            if (res.status >= 300 && res.status < 400) {
+              await res.body?.cancel().catch(() => undefined);
+              failed += 1;
+              lastErr = `FCM redirect blocked (HTTP ${res.status})`;
+              console.warn(`[osmat-fcm] send blocked redirect (${dev.id}, ${input.type ?? 'alert'}): HTTP ${res.status}`);
+              continue;
+            }
+            if (res.ok) {
+              sent += 1;
+              continue;
+            }
+            if (res.status === 401) {
+              this.cachedAccessToken = null;
+            }
+            failed += 1;
+            const errText = await res.text().catch(() => '');
+            const isUnregistered =
+              res.status === 404 ||
+              errText.includes('UNREGISTERED') ||
+              (res.status === 400 && errText.includes('registration token'));
+            if (isUnregistered) {
+              this.devices.delete(dev.id);
+              pruned += 1;
+            }
+            lastErr = `HTTP ${res.status}`;
+            console.warn(`[osmat-fcm] send failed (${dev.id}, ${input.type ?? 'alert'}): HTTP ${res.status} ${errText.slice(0, 160)}`);
+          } catch (err) {
+            failed += 1;
+            const info = describeFetchError(err, FCM_REQUEST_TIMEOUT_MS);
+            lastErr = info.detail;
+            console.warn(`[osmat-fcm] send error (${dev.id}, ${input.type ?? 'alert'}): ${lastErr}`);
+          }
         }
-        if (res.status === 401) {
-          this.cachedAccessToken = null;
+
+        if (pruned > 0) this.persistDevices();
+        if (sent > 0) {
+          if (dedupKey) this.recordRecentDispatch(dedupKey);
+          console.log(`[osmat-fcm] dispatched type=${input.type ?? 'alert'} sent=${sent} failed=${failed} pruned=${pruned}`);
         }
-        failed += 1;
-        const errText = await res.text().catch(() => '');
-        const isUnregistered =
-          res.status === 404 ||
-          errText.includes('UNREGISTERED') ||
-          (res.status === 400 && errText.includes('registration token'));
-        if (isUnregistered) {
-          this.devices.delete(dev.id);
-          pruned += 1;
+
+        return {
+          ok: sent > 0,
+          sent,
+          failed,
+          pruned,
+          ...(sent === 0 && lastErr ? { error: lastErr } : {}),
+          message: sent > 0
+            ? `已通过 Firebase 推送至 ${sent} 台设备${pruned > 0 ? `（清理 ${pruned} 个失效令牌）` : ''}`
+            : `Firebase 推送失败（${lastErr || '请检查网络与设备令牌'}）`,
+        };
+      } finally {
+        settled = true;
+        if (dedupKey && this.inFlightDispatches.get(dedupKey) === dispatchPromise) {
+          this.inFlightDispatches.delete(dedupKey);
         }
-        lastErr = `HTTP ${res.status}`;
-        console.warn(`[osmat-fcm] send failed (${dev.id}, ${input.type ?? 'alert'}): HTTP ${res.status} ${errText.slice(0, 160)}`);
-      } catch (err) {
-        failed += 1;
-        const info = describeFetchError(err, FCM_REQUEST_TIMEOUT_MS);
-        lastErr = info.detail;
-        console.warn(`[osmat-fcm] send error (${dev.id}, ${input.type ?? 'alert'}): ${lastErr}`);
       }
-    }
+    })();
 
-    if (pruned > 0) this.persistDevices();
-    if (sent > 0) {
-      console.log(`[osmat-fcm] dispatched type=${input.type ?? 'alert'} sent=${sent} failed=${failed} pruned=${pruned}`);
+    if (dedupKey && !settled) {
+      this.inFlightDispatches.set(dedupKey, dispatchPromise);
     }
-
-    return {
-      ok: sent > 0,
-      sent,
-      failed,
-      pruned,
-      ...(sent === 0 && lastErr ? { error: lastErr } : {}),
-      message: sent > 0
-        ? `已通过 Firebase 推送至 ${sent} 台设备${pruned > 0 ? `（清理 ${pruned} 个失效令牌）` : ''}`
-        : `Firebase 推送失败（${lastErr || '请检查网络与设备令牌'}）`,
-    };
+    return await dispatchPromise;
   }
+}
+
+export function isServerFcmPushEnabled(settings: {
+  notificationsEnabled?: boolean;
+  fcmEnabled?: boolean;
+}): boolean {
+  return settings.notificationsEnabled !== false && settings.fcmEnabled !== false;
 }

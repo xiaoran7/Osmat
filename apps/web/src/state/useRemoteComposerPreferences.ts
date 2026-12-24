@@ -225,7 +225,15 @@ export function useRemoteComposerPreferences(
   [options, selectedModel]);
 
   const update = useCallback((patchOrFn: Partial<RemoteChoice> | ((current: RemoteChoice) => Partial<RemoteChoice>)) => {
-    const current = readRemoteChoice({ runnerId, agent, workspacePath, hubSessionId, composer });
+    const base = readRemoteChoice({ runnerId, agent, workspacePath, hubSessionId, composer });
+    const pending = pendingPermissionRef.current;
+    const hasPendingPermission = !hubSessionId
+      && (!workspacePath || workspacePath === '.')
+      && pending?.runnerId === runnerId
+      && pending.agent === agent;
+    const current: RemoteChoice = hasPendingPermission
+      ? { ...base, permissionMode: pending.permissionMode }
+      : base;
     const patch = typeof patchOrFn === 'function' ? patchOrFn(current) : patchOrFn;
     const next: RemoteChoice = { ...current, ...patch };
     setChoice((prev) => ({ ...prev, ...next }));

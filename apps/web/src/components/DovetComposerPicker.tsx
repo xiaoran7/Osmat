@@ -35,7 +35,8 @@ export function DovetComposerPicker({
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
   const [room, setRoom] = useState<string>('osmat');
-  const [pullingId, setPullingId] = useState<number | null>(null);
+  const [pullingId, setPullingId] = useState<string | null>(null);
+  const messageKey = (item: DovetMessageItem) => `${dovetPlugin.serviceRevision}:${item.room}:${item.id}`;
 
   useEffect(() => {
     void dovetPlugin.refreshRoom(room, { silent: true });
@@ -49,7 +50,8 @@ export function DovetComposerPicker({
       onClose();
       return;
     }
-    setPullingId(item.id);
+    const itemKey = messageKey(item);
+    setPullingId(itemKey);
     try {
       const pulled = await dovetPlugin.pullMessageToWorkspace({
         messageId: item.id,
@@ -69,7 +71,7 @@ export function DovetComposerPicker({
       );
       onClose();
     } finally {
-      setPullingId(null);
+      setPullingId((cur) => (cur === itemKey ? null : cur));
     }
   };
 
@@ -116,10 +118,11 @@ export function DovetComposerPicker({
           </div>
         ) : (
           items.map((item) => {
-            const busy = pullingId === item.id;
+            const itemKey = messageKey(item);
+            const busy = pullingId === itemKey;
             return (
               <button
-                key={item.id}
+                key={itemKey}
                 type="button"
                 className="composer-ws-item"
                 disabled={busy}

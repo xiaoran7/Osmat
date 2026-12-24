@@ -54,7 +54,10 @@ export interface PrepareRunWorkspaceResult {
   error?: string;
   code?: string;
   effectiveRoot: string;
-  workspace: WorkspaceOperations;
+  workspace: WorkspaceOperations & {
+    readonly rootDir: string;
+    listFilePaths(subPath?: string): Promise<string[]>;
+  };
   coordinationContext: string;
   repoKey: string;
   mode: CollabDispatchMode;

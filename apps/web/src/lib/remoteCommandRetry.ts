@@ -9,18 +9,15 @@ import {
   fetchRemoteSessionDetail,
   formatRemoteErrorCode,
   type RemoteCommandRecord,
-  type RemoteDiscoveryCandidate,
-  type RemoteRunnerInfo,
   type RemoteSessionDetail,
   type RemoteSessionInfo,
 } from './agenthubRemoteClient';
-import { resolveWireWorkspaceId } from './agenthubSessionTree';
 import type { OptimisticRemotePrompt } from '../state/agentHubFsm';
 
 export type RemoteCommandDeliveryOutcome = 'executed' | 'not_delivered' | 'indeterminate' | 'failed';
 
 const PRE_DELIVERY_5XX_CODES = new Set(['runner_offline', 'agenthub_not_configured']);
-const UNKNOWN_OUTCOME_MESSAGE = '未收到工作站回执，请核对会话。重试将沿用原指令。';
+export const UNKNOWN_OUTCOME_MESSAGE = '未收到工作站回执，请核对会话。重试将沿用原指令。';
 
 export function isBrowserOffline(): boolean {
   return typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -132,74 +129,6 @@ export function classifyRemoteCommandResult<TData extends {
   return { ...result, ok: true, outcome: 'executed', clientCmdId };
 }
 
-export function resolveCandidateConnectCommand(
-  planCommand: Record<string, unknown> | undefined,
-  cand: RemoteDiscoveryCandidate,
-  runner: RemoteRunnerInfo,
-): Record<string, unknown> {
-  return planCommand ?? {
-    action: 'connect',
-    mode: 'preview',
-    workspace_path: resolveWireWorkspaceId(cand.workspacePath, runner),
-    provider_session_id: cand.providerSessionId,
-    sandbox: 'read-only',
-    approval_policy: 'untrusted',
-  };
-}
-
-export function buildResolvedCandidateSession(params: {
-  initial: RemoteSessionInfo;
-  runner: RemoteRunnerInfo;
-  cand: RemoteDiscoveryCandidate;
-  targetHubId: string;
-  receiptBinding?: NonNullable<RemoteSessionDetail['binding']> | null;
-  responseHubSessionId?: string;
-}): { authoritativeHubId: string; resolvedSession: RemoteSessionInfo } {
-  const { initial, runner, cand, targetHubId, receiptBinding, responseHubSessionId } = params;
-  const authoritativeHubId =
-    (typeof receiptBinding?.hub_session_id === 'string' && receiptBinding.hub_session_id) ||
-    (typeof responseHubSessionId === 'string' && responseHubSessionId) ||
-    targetHubId;
-  return {
-    authoritativeHubId,
-    resolvedSession: {
-      ...initial,
-      hubSessionId: authoritativeHubId,
-      workspacePath: resolveWireWorkspaceId(receiptBinding?.workspace_path || cand.workspacePath, runner),
-      executionState: receiptBinding?.execution_state || cand.executionState || 'idle',
-      controlConnected: Boolean(receiptBinding?.control_connected),
-    },
-  };
-}
-
-export async function reconcileUnknownCandidateConnect(params: {
-  runnerId: string;
-  hubSessionId: string;
-  clientCmdId: string;
-  fetchDetail?: typeof fetchRemoteSessionDetail;
-}): Promise<
-  | { status: 'reconciled'; binding: NonNullable<RemoteSessionDetail['binding']> | null; decision: RemoteCommandRetryDecision }
-  | { status: 'failed'; errorCode?: string }
-  | { status: 'unknown' }
-> {
-  const { runnerId, hubSessionId, clientCmdId, fetchDetail = fetchRemoteSessionDetail } = params;
-  if (isBrowserOffline()) return { status: 'unknown' };
-  const detail = await fetchDetail(runnerId, hubSessionId, undefined, true).catch(() => ({
-    ok: false as const,
-    status: 0,
-    data: null,
-  }));
-  if (!detail.ok || !detail.data) return { status: 'unknown' };
-  const decision = resolveRemoteCommandRetryStatus(detail.data, clientCmdId, hubSessionId);
-  if (decision.action === 'reconcile' || detail.data.binding) {
-    return { status: 'reconciled', binding: detail.data.binding ?? null, decision };
-  }
-  if (decision.reason === 'terminal_failure') {
-    return { status: 'failed', errorCode: decision.errorCode };
-  }
-  return { status: 'unknown' };
-}
-
 export type RemoteCommandRetryDecision =
   | { action: 'reconcile'; reason: 'in_flight' | 'committed'; status: string; turnId?: string }
   | { action: 'resend'; reason: 'detail_unavailable' | 'not_found' | 'terminal_failure' | 'indeterminate'; status?: string; errorCode?: string };
@@ -273,48 +202,6 @@ export function applyDispatchOutcomeToOptimisticPrompt(
       retryCommand: isUnknownOutcomeError(result.errorCode) ? retryCommandIfUnknown : undefined,
     };
   });
-}
-
-export function createOptimisticCandidateSession(
-  runner: RemoteRunnerInfo,
-  cand: RemoteDiscoveryCandidate,
-  targetHubId: string,
-): RemoteSessionInfo {
-  return {
-    hubSessionId: targetHubId,
-    runnerId: runner.id,
-    title: cand.title || targetHubId,
-    agent: cand.provider || 'agent',
-    workspacePath: resolveWireWorkspaceId(cand.workspacePath, runner),
-    executionState: cand.executionState || 'idle',
-    controlConnected: false,
-    hostGeneration: runner.hostGeneration || '',
-    online: runner.online,
-    providerSessionId: cand.providerSessionId,
-    model: cand.model,
-    totalTokens: cand.totalTokens,
-    lastActivityAtMs: cand.lastActivityAtMs ?? Date.now(),
-    desktopActive: Boolean(cand.desktopActive),
-    subagents: cand.subagents,
-  };
-}
-
-export function upsertCandidateSession(
-  sessions: RemoteSessionInfo[],
-  session: RemoteSessionInfo,
-  targetHubId: string,
-  candPidLower: string,
-): RemoteSessionInfo[] {
-  const cleaned = sessions.filter(
-    (s) =>
-      !(
-        s.runnerId === session.runnerId &&
-        (s.hubSessionId === targetHubId ||
-          s.hubSessionId === session.hubSessionId ||
-          (candPidLower && s.providerSessionId?.trim().toLowerCase() === candPidLower))
-      ),
-  );
-  return [session, ...cleaned];
 }
 
 export function applyAcceptedTurnStartToSessions(
