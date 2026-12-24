@@ -731,6 +731,10 @@ export function removeCustomSkillFromOsmatHome(skillsDir: string, skillId: strin
   if (!skillsDir || !existsSync(skillsDir)) return;
   const slug = sanitizeSkillSlug(skillId);
   try {
+    if (existsSync(join(skillsDir, slug, SKILL_ORIGIN_FILE))) {
+      rmSync(join(skillsDir, slug), { recursive: true, force: true });
+      return;
+    }
     const flatFile = join(skillsDir, `${slug}.md`);
     if (existsSync(flatFile)) rmSync(flatFile, { force: true });
     for (const ent of readdirSync(skillsDir, { withFileTypes: true })) {
@@ -746,10 +750,6 @@ export function removeCustomSkillFromOsmatHome(skillsDir: string, skillId: strin
         if (!existsSync(nested)) continue;
         const byName = sanitizeSkillSlug(ent.name) === slug;
         if (byName || extractFrontmatterSkillId(readFileSync(nested, 'utf8'), ent.name) === slug) {
-          if (existsSync(join(skillsDir, ent.name, SKILL_ORIGIN_FILE))) {
-            rmSync(join(skillsDir, ent.name), { recursive: true, force: true });
-            continue;
-          }
           rmSync(nested, { force: true });
           try {
             if (readdirSync(join(skillsDir, ent.name)).length === 0) {

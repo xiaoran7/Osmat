@@ -112,6 +112,14 @@ describe('SkillInstaller', () => {
     expect(readFileSync(join(store.skillsDir!, 'report', '..\\..\\..\\outside'), 'utf8')).toBe('inside');
   });
 
+  it('leaves a local skill alone whose file name matches an uninstalled one', async () => {
+    writeFileSync(join(store.skillsDir!, 'report.md'), '---\nid: other\nname: other\n---\n我自己的\n');
+    await installer.install(REPO, commit(), ['skills/report']);
+    store.deleteSkill('report');
+    expect(store.getSkill('other')).toMatchObject({ content: '我自己的' });
+    expect(existsSync(join(store.skillsDir!, 'report.md'))).toBe(true);
+  });
+
   it('accepts only plain https repositories', () => {
     expect(normalizeSkillRepo('me/skills')).toBe('https://github.com/me/skills');
     expect(normalizeSkillRepo('https://github.com/me/skills.git/')).toBe('https://github.com/me/skills');
