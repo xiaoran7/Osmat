@@ -90,11 +90,11 @@ describe('stream interruption resume', () => {
 });
 
 describe('announced next step', () => {
-  it.each(['好的，我来看一下。', '问题找到了，我来修复：', 'Let me check the logs:', 'Found it. Let me check the logs.', "OK, I'll now fix the parser"])('detects %s', (text) => {
+  it.each(['好的，我来看一下。', '问题找到了，我来修复：', 'Let me check the logs:', '```js\nconst fence = "```";\n```\n我来修复。', 'Found it. Let me check the logs.', "OK, I'll now fix the parser"])('detects %s', (text) => {
     expect(announcesNextStep(text)).toBe(true);
   });
   it.each(['已完成，测试通过。', '如果需要，我来改', '要我先看一下吗？', 'Let me know if you need more.', 'If you want, I will update the docs.',
-    'If you want me to inspect the repository, let me know:', '结果如下：', 'if condition:', '写法如下：\n```python\nif condition:\n```', '```\nlet me check\n```', ''])('ignores %s', (text) => {
+    'If you want me to inspect the repository, let me know:', '结果如下：', 'if condition:', '写法如下：\n```python\nif condition:\n```', '```\nlet me check\n```', '我来写一个示例：\n```js\nrun();\n```', ''])('ignores %s', (text) => {
     expect(announcesNextStep(text)).toBe(false);
   });
   it('nudges at most twice in omo-guarded and never in the default mode', async () => {
