@@ -6,7 +6,7 @@
  *   and syncs Agent choices immediately into the composer bar with unmistakable feedback.
  * Author: Tanner
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
 import {
@@ -406,8 +406,6 @@ function unavailableReason(choice: RemoteAgentChoice, isEn: boolean) {
   return isEn ? 'Unavailable for new chats' : '暂时无法新建对话';
 }
 
-let remoteAgentListboxSeq = 0;
-
 export function ComposerRemoteAgentPopover({
   runners,
   localAgents,
@@ -437,12 +435,8 @@ export function ComposerRemoteAgentPopover({
   onOpenWorkstationSettings?: () => void;
   onClose?: () => void;
 }) {
-  const listboxIdRef = useRef<string | null>(null);
-  if (!listboxIdRef.current) {
-    remoteAgentListboxSeq += 1;
-    listboxIdRef.current = `osmat-remote-agent-lb-${remoteAgentListboxSeq}`;
-  }
-  const listboxId = listboxIdRef.current;
+  const autoId = useId();
+  const listboxId = `osmat-remote-agent-lb-${autoId}`;
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const boxStyle = useComposerPopoverStyle({ anchorRef, isMobile, desiredDesktopWidth: 298 });
   useComposerPopoverFocus({
