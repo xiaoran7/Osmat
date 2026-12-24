@@ -18,7 +18,6 @@ import type {
   NativeTermuxLiveStatus,
   PersistentChatSession,
   ProductHostCapabilities,
-  SkillCategory,
   SkillDocument,
   TerminalEngineKind,
   TerminalExecResult,
@@ -35,8 +34,6 @@ import type {
 } from '../types/product';
 import {
   browseProductDirectory,
-  createProductSkill,
-  deleteProductSkill,
   execProductTerminal,
   fetchAgentHubOverview,
   fetchHubSessionSummaries,
@@ -47,12 +44,10 @@ import {
   invokeProductShizuku,
   invokeProductTermux,
   mutateProductMemory,
-  patchProductSkill,
   readProductWorkspaceFile,
   resolveHubApiUrl,
   selectProductWorkspace,
   sortSessionsList,
-  toggleProductSkill,
   updateProductSession,
 } from './productApiClient';
 import {
@@ -66,6 +61,7 @@ import {
 } from './productSseClient';
 import { fetchProductSkills } from './productSkillsApi';
 import { createBranchSwitcher, type BranchSwitcherHooks } from './productBranchSwitcher';
+import { createProductSkillMutations } from './productSkillMutations';
 import { pruneCachedSessionEntries, recordHydratedSession } from './productSessionTree';
 
 export { createBranchSwitcher, pruneCachedSessionEntries, recordHydratedSession, type BranchSwitcherHooks };
@@ -531,60 +527,20 @@ export function useProductStoreAux(params: {
     };
   }, [connectionMode, selectedWorkspacePath, bootstrapSeq]);
 
-  const syncScopedSkillsAfterMutation = useCallback(
-    async (fallbackSkills: SkillDocument[]) => {
-      const ws = selectedWorkspacePath.trim();
-      if (connectionMode === 'server-hub' && ws) {
-        const seq = ++skillsSyncSeqRef.current;
-        const scoped = await fetchProductSkills(ws);
-        if (seq !== skillsSyncSeqRef.current) return;
-        if (scoped) {
-          setSkills(scoped);
-          return;
-        }
-      }
-      setSkills(fallbackSkills);
-    },
-    [connectionMode, selectedWorkspacePath],
-  );
-
-  const toggleSkill = useCallback(
-    async (id: string, enabled: boolean) => {
-      const res = await toggleProductSkill(id, enabled);
-      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
-      if (!res.ok && res.error) pushToast(res.error);
-    },
-    [pushToast, syncScopedSkillsAfterMutation],
-  );
-
-  const createSkill = useCallback(
-    async (input: { name: string; category: SkillCategory; summary: string; content: string; autoLoad?: boolean }) => {
-      const res = await createProductSkill(input);
-      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
-      pushToast(res.ok ? `已添加技能 "${input.name}"` : (res.error ?? '技能内容未通过安全检查'));
-      return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
-    },
-    [pushToast, syncScopedSkillsAfterMutation],
-  );
-
-  const patchSkill = useCallback(
-    async (id: string, patch: Partial<SkillDocument>) => {
-      const res = await patchProductSkill(id, patch);
-      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
-      if (!res.ok && res.error) pushToast(res.error);
-      return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
-    },
-    [pushToast, syncScopedSkillsAfterMutation],
-  );
-
-  const deleteSkill = useCallback(
-    async (id: string) => {
-      const res = await deleteProductSkill(id);
-      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
-      pushToast(res.ok ? '已删除自定义技能' : (res.error ?? '删除失败'));
-      return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
-    },
-    [pushToast, syncScopedSkillsAfterMutation],
+  const connectionModeRef = useRef(connectionMode);
+  connectionModeRef.current = connectionMode;
+  const selectedWorkspacePathRef = useRef(selectedWorkspacePath);
+  selectedWorkspacePathRef.current = selectedWorkspacePath;
+  const { toggleSkill, createSkill, patchSkill, deleteSkill } = useMemo(
+    () =>
+      createProductSkillMutations({
+        skillsSyncSeqRef,
+        setSkills,
+        pushToast,
+        getConnectionMode: () => connectionModeRef.current,
+        getSelectedWorkspacePath: () => selectedWorkspacePathRef.current,
+      }),
+    [pushToast],
   );
 
   const execTerminalCommand = useCallback(

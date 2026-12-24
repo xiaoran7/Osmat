@@ -1,0 +1,408 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { SkillDocument } from '@osmat/protocol';
+import type { ConnectionRuntimeMode } from '../src/types/product';
+import {
+  createProductSkillMutations,
+  type ProductSkillMutationsApi,
+  type SkillMutationResult,
+} from '../src/state/productSkillMutations';
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeSkill(id: string, enabled: boolean, overrides?: Partial<SkillDocument>): SkillDocument {
+  return {
+    id,
+    name: `Skill ${id}`,
+    category: 'custom',
+    summary: `Summary ${id}`,
+    enabled,
+    autoLoad: false,
+    builtin: false,
+    source: 'global',
+    requiresTools: [],
+    content: '# Body',
+    scanStatus: 'clean',
+    scanFindings: [],
+    updatedAt: '2026-12-24T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function setupHarness(opts?: {
+  initialSkills?: SkillDocument[];
+  connectionMode?: ConnectionRuntimeMode;
+  workspacePath?: string;
+  api?: Partial<ProductSkillMutationsApi>;
+}) {
+  let skills = opts?.initialSkills ?? [makeSkill('a', true), makeSkill('b', true)];
+  let connectionMode: ConnectionRuntimeMode = opts?.connectionMode ?? 'browser-local';
+  let workspacePath = opts?.workspacePath ?? '';
+  const skillsSyncSeqRef = { current: 1 };
+  const setSkillsHistory: SkillDocument[][] = [];
+  const toasts: string[] = [];
+
+  const setSkills = vi.fn((update: SkillDocument[] | ((prev: SkillDocument[]) => SkillDocument[])) => {
+    skills = typeof update === 'function' ? update(skills) : update;
+    setSkillsHistory.push(skills.map((s) => ({ ...s })));
+  });
+  const pushToast = vi.fn((msg: string) => {
+    toasts.push(msg);
+  });
+
+  const mutations = createProductSkillMutations({
+    skillsSyncSeqRef,
+    setSkills,
+    pushToast,
+    getConnectionMode: () => connectionMode,
+    getSelectedWorkspacePath: () => workspacePath,
+    api: opts?.api,
+  });
+
+  return {
+    mutations,
+    skillsSyncSeqRef,
+    setSkills,
+    setSkillsHistory,
+    pushToast,
+    toasts,
+    getSkills: () => skills,
+    setSkillsDirect: (next: SkillDocument[]) => {
+      skills = next;
+    },
+    setConnectionMode: (next: ConnectionRuntimeMode) => {
+      connectionMode = next;
+    },
+    setWorkspacePath: (next: string) => {
+      workspacePath = next;
+    },
+  };
+}
+
+async function flushMicrotasks() {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+describe('createProductSkillMutations FIFO queue', () => {
+  it('serializes toggle, create, patch, and delete in strict FIFO order and continues after errors', async () => {
+    const order: string[] = [];
+    const toggleDeferred = createDeferred<SkillMutationResult>();
+    const createDeferredReq = createDeferred<SkillMutationResult>();
+    const patchDeferred = createDeferred<SkillMutationResult>();
+    const deleteDeferred = createDeferred<SkillMutationResult>();
+
+    const h = setupHarness({
+      api: {
+        toggleSkill: vi.fn((id, enabled) => {
+          order.push(`toggle:${id}:${enabled}`);
+          return toggleDeferred.promise;
+        }),
+        createSkill: vi.fn((input) => {
+          order.push(`create:${input.name}`);
+          return createDeferredReq.promise;
+        }),
+        patchSkill: vi.fn((id) => {
+          order.push(`patch:${id}`);
+          return patchDeferred.promise;
+        }),
+        deleteSkill: vi.fn((id) => {
+          order.push(`delete:${id}`);
+          return deleteDeferred.promise;
+        }),
+      },
+    });
+
+    const p1 = h.mutations.toggleSkill('a', false);
+    const p2 = h.mutations.createSkill({
+      name: 'Gamma',
+      category: 'custom',
+      summary: 's',
+      content: 'body',
+    });
+    const p3 = h.mutations.patchSkill('a', { summary: 'updated' });
+    const p4 = h.mutations.deleteSkill('b');
+
+    await flushMicrotasks();
+    // Only the first queued mutation has started
+    expect(order).toEqual(['toggle:a:false']);
+
+    // Fail the first mutation via rejection; later mutations must still run in FIFO order
+    toggleDeferred.reject(new Error('network boom'));
+    await p1;
+    await flushMicrotasks();
+    expect(order).toEqual(['toggle:a:false', 'create:Gamma']);
+
+    createDeferredReq.resolve({ ok: true, skills: [makeSkill('a', true), makeSkill('b', true), makeSkill('c', true)] });
+    expect(await p2).toEqual({ ok: true });
+    await flushMicrotasks();
+    expect(order).toEqual(['toggle:a:false', 'create:Gamma', 'patch:a']);
+
+    patchDeferred.resolve({ ok: false, skills: [], error: 'validation failed' });
+    expect(await p3).toEqual({ ok: false, error: 'validation failed' });
+    await flushMicrotasks();
+    expect(order).toEqual(['toggle:a:false', 'create:Gamma', 'patch:a', 'delete:b']);
+
+    deleteDeferred.resolve({ ok: true, skills: [makeSkill('a', true), makeSkill('c', true)] });
+    expect(await p4).toEqual({ ok: true });
+    expect(h.getSkills().map((s) => s.id)).toEqual(['a', 'c']);
+  });
+
+  it('keeps rapid multi-skill toggles responsive without snap-back in server-hub workspace mode', async () => {
+    const toggleA = createDeferred<SkillMutationResult>();
+    const toggleB = createDeferred<SkillMutationResult>();
+    const fetchAfterA = createDeferred<SkillDocument[] | null>();
+    const fetchAfterB = createDeferred<SkillDocument[] | null>();
+
+    const toggleCalls: Array<[string, boolean]> = [];
+    let fetchCount = 0;
+    const h = setupHarness({
+      connectionMode: 'server-hub',
+      workspacePath: '/ws/alpha',
+      api: {
+        toggleSkill: vi.fn((id, enabled) => {
+          toggleCalls.push([id, enabled]);
+          return id === 'a' ? toggleA.promise : toggleB.promise;
+        }),
+        fetchSkills: vi.fn(() => {
+          fetchCount += 1;
+          return fetchCount === 1 ? fetchAfterA.promise : fetchAfterB.promise;
+        }),
+      },
+    });
+
+    const pA = h.mutations.toggleSkill('a', false);
+    const pB = h.mutations.toggleSkill('b', false);
+
+    // Optimistic state updates immediately for both switches
+    expect(h.getSkills().map((s) => [s.id, s.enabled])).toEqual([
+      ['a', false],
+      ['b', false],
+    ]);
+
+    await flushMicrotasks();
+    // Only toggle A is in flight due to FIFO queue
+    expect(toggleCalls).toEqual([['a', false]]);
+
+    // Server confirms A=false while B is still true on server
+    toggleA.resolve({ ok: true, skills: [makeSkill('a', false), makeSkill('b', true)] });
+    await flushMicrotasks();
+    fetchAfterA.resolve([makeSkill('a', false), makeSkill('b', true)]);
+    await pA;
+
+    // Pending override for B must be overlaid so B does not snap back to true
+    expect(h.getSkills().map((s) => [s.id, s.enabled])).toEqual([
+      ['a', false],
+      ['b', false],
+    ]);
+
+    await flushMicrotasks();
+    // Now toggle B runs (not cancelled by toggle A's internal fetchSkills seq bump)
+    expect(toggleCalls).toEqual([
+      ['a', false],
+      ['b', false],
+    ]);
+
+    toggleB.resolve({ ok: true, skills: [makeSkill('a', false), makeSkill('b', false)] });
+    await flushMicrotasks();
+    fetchAfterB.resolve([makeSkill('a', false), makeSkill('b', false)]);
+    await pB;
+
+    expect(h.getSkills().map((s) => [s.id, s.enabled])).toEqual([
+      ['a', false],
+      ['b', false],
+    ]);
+  });
+
+  it('prevents snap-back on rapid repeated toggles of the same skill', async () => {
+    const first = createDeferred<SkillMutationResult>();
+    const second = createDeferred<SkillMutationResult>();
+    let call = 0;
+
+    const h = setupHarness({
+      initialSkills: [makeSkill('a', true)],
+      api: {
+        toggleSkill: vi.fn(() => {
+          call += 1;
+          return call === 1 ? first.promise : second.promise;
+        }),
+      },
+    });
+
+    const p1 = h.mutations.toggleSkill('a', false);
+    expect(h.getSkills()[0]?.enabled).toBe(false);
+
+    const p2 = h.mutations.toggleSkill('a', true);
+    expect(h.getSkills()[0]?.enabled).toBe(true);
+
+    // First response arrives with a=false; newer pending override (true) must win
+    first.resolve({ ok: true, skills: [makeSkill('a', false)] });
+    await p1;
+    expect(h.getSkills()[0]?.enabled).toBe(true);
+
+    // Second response confirms a=true
+    second.resolve({ ok: true, skills: [makeSkill('a', true)] });
+    await p2;
+    expect(h.getSkills()[0]?.enabled).toBe(true);
+  });
+
+  it('guards fallbackSkills writes with skillsSyncSeqRef in both non-workspace and null-fetch paths', async () => {
+    // Case 1: non-workspace fallbackSkills write dropped when skillsSyncSeqRef advances externally
+    const toggle1 = createDeferred<SkillMutationResult>();
+    const h1 = setupHarness({
+      connectionMode: 'browser-local',
+      api: { toggleSkill: vi.fn(() => toggle1.promise) },
+    });
+
+    const p1 = h1.mutations.toggleSkill('a', false);
+    const writesAfterOptimistic = h1.setSkills.mock.calls.length;
+
+    // External refresh/workspace switch advances skillsSyncSeqRef
+    h1.skillsSyncSeqRef.current += 1;
+    h1.setSkillsDirect([makeSkill('fresh', true)]);
+
+    toggle1.resolve({ ok: true, skills: [makeSkill('a', false), makeSkill('b', true)] });
+    await p1;
+
+    expect(h1.setSkills.mock.calls.length).toBe(writesAfterOptimistic);
+    expect(h1.getSkills().map((s) => s.id)).toEqual(['fresh']);
+
+    // Case 2: server-hub workspace fetch returns null after skillsSyncSeqRef advances externally
+    const toggle2 = createDeferred<SkillMutationResult>();
+    const fetch2 = createDeferred<SkillDocument[] | null>();
+    const h2 = setupHarness({
+      connectionMode: 'server-hub',
+      workspacePath: '/ws/one',
+      api: {
+        toggleSkill: vi.fn(() => toggle2.promise),
+        fetchSkills: vi.fn(() => fetch2.promise),
+      },
+    });
+
+    const p2 = h2.mutations.toggleSkill('a', false);
+    const writesAfterOptimistic2 = h2.setSkills.mock.calls.length;
+    toggle2.resolve({ ok: true, skills: [makeSkill('a', false), makeSkill('b', true)] });
+    await flushMicrotasks();
+
+    // Workspace switch happens while fetchProductSkills is in flight
+    h2.skillsSyncSeqRef.current += 1;
+    h2.setSkillsDirect([makeSkill('ws-two-skill', true)]);
+    fetch2.resolve(null);
+    await p2;
+
+    expect(h2.setSkills.mock.calls.length).toBe(writesAfterOptimistic2);
+    expect(h2.getSkills().map((s) => s.id)).toEqual(['ws-two-skill']);
+  });
+
+  it('cancels queued mutations and clears pending overrides on workspace switch', async () => {
+    const first = createDeferred<SkillMutationResult>();
+    const toggleSpy = vi.fn((id: string) => {
+      if (id === 'a') return first.promise;
+      return Promise.resolve({ ok: true, skills: [makeSkill(id, false)] });
+    });
+
+    const h = setupHarness({
+      connectionMode: 'server-hub',
+      workspacePath: '/ws/a',
+      api: {
+        toggleSkill: toggleSpy,
+        fetchSkills: vi.fn(async () => [makeSkill('ws-b-skill', false)]),
+      },
+    });
+
+    const p1 = h.mutations.toggleSkill('a', false);
+    const p2 = h.mutations.toggleSkill('b', false);
+    await flushMicrotasks();
+    expect(toggleSpy).toHaveBeenCalledTimes(1);
+
+    // Simulate workspace switch to /ws/b
+    h.setWorkspacePath('/ws/b');
+    h.skillsSyncSeqRef.current += 1;
+    h.setSkillsDirect([makeSkill('a', true), makeSkill('ws-b-skill', true)]);
+
+    first.resolve({ ok: true, skills: [makeSkill('a', false)] });
+    await Promise.all([p1, p2]);
+
+    // Queued toggle for 'b' from the previous workspace must not be sent
+    expect(toggleSpy).toHaveBeenCalledTimes(1);
+    expect(h.getSkills().map((s) => [s.id, s.enabled])).toEqual([
+      ['a', true],
+      ['ws-b-skill', true],
+    ]);
+
+    // New workspace toggle works cleanly without stale pending override for 'a' bleeding in
+    await h.mutations.toggleSkill('ws-b-skill', false);
+    expect(toggleSpy).toHaveBeenCalledTimes(2);
+    expect(h.getSkills().map((s) => [s.id, s.enabled])).toEqual([['ws-b-skill', false]]);
+  });
+
+  it('rolls back optimistic toggle state and pushes an error toast on failure', async () => {
+    const h = setupHarness({
+      initialSkills: [makeSkill('a', true), makeSkill('b', true)],
+      api: {
+        toggleSkill: vi.fn(async (id) => {
+          if (id === 'a') return { ok: false, skills: [], error: '权限不足' };
+          throw new Error('服务不可达');
+        }),
+      },
+    });
+
+    // Case 1: ok: false response
+    const p1 = h.mutations.toggleSkill('a', false);
+    expect(h.getSkills()[0]?.enabled).toBe(false);
+    await p1;
+    expect(h.getSkills()[0]?.enabled).toBe(true);
+    expect(h.toasts).toContain('权限不足');
+
+    // Case 2: rejected promise
+    const p2 = h.mutations.toggleSkill('b', false);
+    expect(h.getSkills()[1]?.enabled).toBe(false);
+    await p2;
+    expect(h.getSkills()[1]?.enabled).toBe(true);
+    expect(h.toasts).toContain('服务不可达');
+  });
+
+  it('does not roll back a newer pending toggle when an earlier toggle on the same skill fails', async () => {
+    const first = createDeferred<SkillMutationResult>();
+    const second = createDeferred<SkillMutationResult>();
+    let call = 0;
+
+    const h = setupHarness({
+      initialSkills: [makeSkill('a', true)],
+      api: {
+        toggleSkill: vi.fn(() => {
+          call += 1;
+          return call === 1 ? first.promise : second.promise;
+        }),
+      },
+    });
+
+    const p1 = h.mutations.toggleSkill('a', false);
+    const p2 = h.mutations.toggleSkill('a', true);
+    expect(h.getSkills()[0]?.enabled).toBe(true);
+
+    first.resolve({ ok: false, skills: [], error: '临时失败' });
+    await p1;
+    // Still true because p2 is pending
+    expect(h.getSkills()[0]?.enabled).toBe(true);
+    expect(h.toasts).toContain('临时失败');
+
+    second.resolve({ ok: true, skills: [makeSkill('a', true)] });
+    await p2;
+    expect(h.getSkills()[0]?.enabled).toBe(true);
+  });
+});
