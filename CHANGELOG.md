@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 125% CSS 缩放下移动端 `--vvh` 与远程桌面 `.rd-overlay` 纵向溢出：`syncDesktopWindowZoom` 同步写入/清理 `--osmat-css-zoom` 并派发 `osmat-window-zoom-changed`，`useMobileGesturesAndViewport` 按 `getActiveCssZoom()` 缩放 `--vvh` 并监听缩放与窗口尺寸变化，`.rd-overlay` 改用 `var(--vvh, calc(100dvh / var(--osmat-css-zoom, 1)))`。
+
 - 云端平台网关鉴权恢复与邮箱验证重试：`AccountGateView` 在 `/v1/auth/status` 请求失败时不再静默回退至普通登录页，改为展示可访问错误提示（`role="alert"`）与带防连点守卫的重试按钮，支持首次管理员重试后进入初始化流程；`VerifyEmailView` 拆分至 `PlatformVerifyEmailView.tsx` 以守住 800 行门禁，挂载时继续清理 URL Hash 令牌并在组件状态内保留令牌，按 `isPermanentVerificationTokenError` 区分永久拒绝（`400`/`404`/`410`）与瞬时故障（5xx/网络/超时），仅为瞬时故障提供重试按钮。
 
 - Codex 远端控制权交接加固：将大小写无关的 `providerSessionId` 匹配、确认回执乐观更新、取消释放后控制相位恢复（保留 `releasing_control` 对应的 `releasing` 相位）以及控制条会话切换/工作站重启过渡判定下沉至纯模块 `codexControlView.ts`（同步压降 `useAgentHubActions.ts` 行数至 800 行门禁以内）；当等待接管或释放期间工作站重启导致 `hostGeneration` 变更时，立即中止过期等待并在既有 `role="alert"` 槽位给出中英文重启提示，同时确保跨会话切换不串台。
