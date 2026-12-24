@@ -171,9 +171,9 @@ export class SkillInstaller {
           const { size } = statSync(join(dir, file));
           totalBytes += size;
           if (totalBytes > MAX_TOTAL_BYTES) break;
-          const content = readFileSync(join(dir, file));
-          if (content.includes(0)) continue;
-          findings.push(...scanSkillContent(content.toString('utf8')).findings.map((finding) => `${file}: ${finding}`));
+          // UTF-16 scripts and padded ones carry NUL bytes and still run; without them their commands are readable here.
+          const content = readFileSync(join(dir, file), 'utf8').replaceAll('\0', '');
+          findings.push(...scanSkillContent(content).findings.map((finding) => `${file}: ${finding}`));
         }
       }
       const blocked = findings.some((finding) => finding.includes('[BLOCKED]'));
