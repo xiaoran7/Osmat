@@ -3,6 +3,7 @@ import type { RemoteEventEnvelope, RemoteRunnerInfo, RemoteSessionInfo } from '.
 import {
   clearCachedRemoteSessionEvents,
   createRemotePreloader,
+  migrateCachedRemoteSessionEvents,
   peekRemoteSession,
   remoteSessionCacheKey,
   setActiveRemoteCacheKey,
@@ -178,6 +179,30 @@ describe('Remote session cache eviction pinning', () => {
       preloader.clear();
       await vi.runAllTimersAsync();
     }
+  });
+
+  it('transfers active pin when migrating a large pinned session cache (> 6 MiB) to takeover ownerId', () => {
+    const sourceTarget = { runnerId: RUNNER_ID, hubSessionId: 'hub-source' };
+    const ownerTarget = { runnerId: RUNNER_ID, hubSessionId: 'hub-owner' };
+
+    // 4M UTF-16 chars -> ~8 MiB estimated; source + owner (~16 MiB) exceeds MAX_PRELOAD_BYTES (12 MiB)
+    setCachedRemoteSessionEvents(RUNNER_ID, sourceTarget.hubSessionId, [makeHeavyEvent(sourceTarget.hubSessionId, 10, 4_000_000)], 10);
+    setActiveRemoteCacheKey(remoteSessionCacheKey(RUNNER_ID, sourceTarget.hubSessionId));
+
+    const migrated = migrateCachedRemoteSessionEvents(RUNNER_ID, sourceTarget.hubSessionId, ownerTarget.hubSessionId);
+    expect(migrated).toBe(true);
+    expect(peekRemoteSession(sourceTarget)).toBeUndefined();
+
+    const ownerEntry = peekRemoteSession(ownerTarget);
+    expect(ownerEntry).toBeDefined();
+    expect(ownerEntry?.events).toHaveLength(1);
+    expect((ownerEntry?.events[0]?.payload.event as { hub_session_id?: string })?.hub_session_id).toBe(ownerTarget.hubSessionId);
+    expect(ownerEntry?.cursorMeta.cursor).toBe(0);
+
+    // Owner must now be pinned against subsequent background preload eviction
+    setCachedRemoteSessionEvents(RUNNER_ID, 'hub-bg-after', [makeHeavyEvent('hub-bg-after', 20, 3_000_000)], 20);
+    expect(peekRemoteSession(ownerTarget)?.events).toHaveLength(1);
+    expect(peekRemoteSession({ runnerId: RUNNER_ID, hubSessionId: 'hub-bg-after' })).toBeUndefined();
   });
 });
 

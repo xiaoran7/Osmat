@@ -322,7 +322,8 @@ export function migrateCachedRemoteSessionEvents(
   toHubSessionId: string,
 ): boolean {
   if (!fromHubSessionId || !toHubSessionId || fromHubSessionId === toHubSessionId) return false;
-  const source = sessionEventCache.get(remoteSessionCacheKey(runnerId, fromHubSessionId));
+  const sourceKey = remoteSessionCacheKey(runnerId, fromHubSessionId);
+  const source = sessionEventCache.get(sourceKey);
   if (!source || (source.events.length === 0 && source.commands.length === 0)) return false;
   const targetKey = remoteSessionCacheKey(runnerId, toHubSessionId);
   const target = sessionEventCache.get(targetKey);
@@ -333,13 +334,16 @@ export function migrateCachedRemoteSessionEvents(
   }
   const migratedEvents = source.events.map(ev => rewriteMigratedEvent(ev, fromHubSessionId, toHubSessionId));
   const migratedCommands = source.commands.map(cmd => rewriteMigratedCommand(cmd, fromHubSessionId, toHubSessionId));
+  if (activeCacheKey === sourceKey) {
+    activeCacheKey = targetKey;
+  }
   setCachedRemoteSessionEvents(runnerId, toHubSessionId, migratedEvents, 0, {
     commands: migratedCommands,
     direct: source.direct,
     cursorMeta: { cursor: 0, lastPolledGlobalCursor: -1, replayEpoch: undefined },
     preserveHttpCursor: true,
   });
-  return true;
+  return sessionEventCache.has(targetKey);
 }
 
 export function clearCachedRemoteSessionEvents(): void {
