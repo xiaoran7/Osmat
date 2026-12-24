@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复折叠展开项或切换工具/思考显示偏好触发浏览器收缩钳位（`maxTop < scrollTop`）时阅读锚点漂移与底边自动跟随静默失效的问题：在 `chatViewportStage.ts` 抽离共享 `isBrowserShrinkClamp` 并在 `useChatViewportStage.ts` 收缩钳位帧执行消息锚点恢复；当恢复位置触底或原锚点卡片被偏好隐藏且时间线仍有其他条目时释放陈旧 `readingTop` 以恢复实时跟随，同时保留部分历史重载恢复保护（原生 `OsmatRemoteTimeline`、远端 `AgentHubMainStage` 与 `DovetStage` 共享生效）。
+
 - 修复本地新会话 `GET /v3/remote/events?after=0` 返回空事件列表时丢弃本地结果并无条件回退云端导致未配置返回 503、云端 502 三次重试放大或慢云端阻塞的问题：未配置云端时直接返回本地空事件（HTTP 200），已配置云端时对云端探查限时 `2500ms` 且禁重试（`maxRetries: 0`），保留云端正常历史与 `401`/`403` 鉴权错误，其余超时或 5xx/传输故障优雅回退本地空事件；同步为 `GET /v1/agenthub/overview` 云端会话拉取补齐请求级 `AbortController` 与 `2500ms`/`maxRetries: 0` 上限，避免突破 Web 4000ms 超时丢失本地工作区与 Runner 状态。
 
 - Magpie 控制台手动强制刷新、空快照配额回填、诚实模型目录与 MCP 探测并发防护：`fetchMagpieDashboard` 与 `refreshDashboard` 支持可选 `forceRefresh`（仅在 `MagpieStage` / `MagpieTelemetrySheet` 手动刷新点击时附加 `&refresh=1` 绕过服务端 8s 缓存，自动加载与窗口切换保持默认缓存读取）；`refreshQuotas` 在 `dashboard` 为 `null` 时按返回配额卡水合最小诚实快照并在写入状态后弹出提示；新增结构化 `fetchMagpieModelsResultRemote`（保留 `fetchMagpieModelsRemote` 向后兼容），`MagpieStage` 模型页仅在 `ok: true` 时写入 `loadedModelsKeyRef`、移除 `store.models` 伪造回退并以 `role="alert"` 展示可重试错误或诚实空目录；`listMcpTools` 透传 `AbortSignal`，`handleTestMcp` 与 `handleQuickMcpPing` 补齐 `AbortController` 与单调序号守卫并在切换端点/禁用/卸载时中止并清理陈旧输出。
