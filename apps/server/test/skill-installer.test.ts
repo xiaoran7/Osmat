@@ -63,6 +63,8 @@ describe('SkillInstaller', () => {
     await installer.install(REPO, head, ['skills/report']);
     store.toggleSkill('report', false);
     expect((await installer.preview(REPO)).skills[0]).toMatchObject({ installed: true, modified: false });
+    store.patchSkill('report', { category: 'code' });
+    expect((await installer.preview(REPO)).skills[0]).toMatchObject({ modified: true });
     store.patchSkill('report', { content: '# 我改过' });
     expect((await installer.preview(REPO)).skills[0]).toMatchObject({ installed: true, modified: true });
     rmSync(join(origin, 'skills/report/scripts'), { recursive: true });

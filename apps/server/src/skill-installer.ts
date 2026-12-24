@@ -92,7 +92,7 @@ function digestOf(dir: string): string {
   for (const file of listFiles(dir)) {
     const raw = readFileSync(join(dir, file));
     const parsed = file === 'SKILL.md' ? parseSkillMarkdownFile(raw.toString('utf8'), 'skill', '') : null;
-    hash.update(`${file}\0`).update(parsed ? JSON.stringify([parsed.name, parsed.summary, parsed.content]) : raw).update('\0');
+    hash.update(`${file}\0`).update(parsed ? JSON.stringify([parsed.name, parsed.summary, parsed.content, parsed.category, parsed.requiresTools]) : raw).update('\0');
   }
   return hash.digest('hex');
 }
