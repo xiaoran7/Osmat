@@ -21,6 +21,7 @@ import {
 import type { OsmatProductStore } from '../types/product';
 import { IconAlertFence, IconArrowLeft, IconCheck, IconPlug, IconRefresh } from './Icons';
 import { SegmentedControl, SettingsDivider, SettingsSection } from './Primitives';
+import '../styles/local-mcp.css';
 
 export interface SettingsLocalMcpPanelProps {
   store: OsmatProductStore;
