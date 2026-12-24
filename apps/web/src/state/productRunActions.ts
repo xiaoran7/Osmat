@@ -428,6 +428,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
 
     if (live.pendingApproval) {
       setPendingApproval(toPendingRuntimeApproval(live.runId, cleanId, live.pendingApproval));
+    } else {
+      setPendingApproval((prev) => (prev?.runId === live.runId || prev?.sessionId === cleanId ? null : prev));
     }
 
     const processor = createStreamEventProcessor({
@@ -478,8 +480,12 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         setStreamingRun(null);
       }
       if (keepActiveState) {
-        if (stillActive?.pendingApproval) {
-          setPendingApproval(toPendingRuntimeApproval(stillActive.runId, cleanId, stillActive.pendingApproval));
+        if (stillActive) {
+          if (stillActive.pendingApproval) {
+            setPendingApproval(toPendingRuntimeApproval(stillActive.runId, cleanId, stillActive.pendingApproval));
+          } else {
+            setPendingApproval((prev) => (prev?.runId === live.runId || prev?.runId === stillActive.runId ? null : prev));
+          }
         }
         pushToast('连接已断开，任务仍在后台运行，恢复连接或切回页面后将自动续接');
       } else {

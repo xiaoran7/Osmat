@@ -378,6 +378,128 @@ describe('reattachActiveSessionRun server-confirmed terminal contract', () => {
     }
   });
 
+  it('clears stale pendingApproval when another client resolved it before confirmation probe succeeds', async () => {
+    installMockWindow('4390');
+    let activeCalls = 0;
+    let eventsCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/v1/product/bootstrap')) {
+        return Response.json({ ok: true, sessions: [], memory: {}, skills: [], settings: {} });
+      }
+      if (url.includes('/v1/runs/active')) {
+        activeCalls += 1;
+        return Response.json({
+          ok: true,
+          runs: [{
+            runId: 'run-dual-1',
+            sessionId: 'sess-dual-1',
+            startedAt: '2026-12-23T00:00:10Z',
+            finished: false,
+            lastSeq: activeCalls === 1 ? 1 : 3,
+            // First attach sees pendingApproval; another client resolves it while local SSE is disconnected.
+            pendingApproval: activeCalls === 1
+              ? { approvalId: 'appr-dual-1', toolCallId: 'tc-d1', toolName: 'exec_shell', code: 'shell', reason: 'Run command', risk: 'high' }
+              : null,
+          }],
+        });
+      }
+      if (url.includes('/v1/runs/run-dual-1/events')) {
+        eventsCalls += 1;
+        return makeSseResponse(
+          eventsCalls === 1
+            ? ['id: 1\nevent: text_delta\ndata: {"runId":"run-dual-1","sessionId":"sess-dual-1","turn":1,"delta":"working"}\n\n']
+            : [],
+          'run-dual-1',
+        );
+      }
+      return Response.json({ ok: false }, { status: 404 });
+    }));
+    expect((await fetchProductBootstrap()).connectionMode).toBe('server-hub');
+
+    vi.useFakeTimers();
+    const h = createHarness('server-hub', 'sess-dual-1', 'queued next');
+    const promise = h.reattach('sess-dual-1');
+    await vi.runAllTimersAsync();
+    expect(await promise).toBe(true);
+
+    expect(activeCalls).toBe(2);
+    // Run is still active so partial output is not finalized and queue stays paused
+    expect(h.getSessions()[0]?.entries.map((e) => e.id)).toEqual(['u1']);
+    expect(h.sendPromptMock).not.toHaveBeenCalled();
+    expect(h.getQueued()).toEqual([expect.objectContaining({ id: 'q-1', paused: true })]);
+    // Server explicitly returned pendingApproval=null for the same active run, so stale card is cleared
+    expect(h.getPendingApproval()).toBeNull();
+  });
+
+  it('clears stale pendingApproval on next reattach init after a prior probeFailed when another client resolved it', async () => {
+    installMockWindow('4390');
+    let activeCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/v1/product/bootstrap')) {
+        return Response.json({ ok: true, sessions: [], memory: {}, skills: [], settings: {} });
+      }
+      if (url.includes('/v1/runs/active')) {
+        activeCalls += 1;
+        if (activeCalls === 1) {
+          return Response.json({
+            ok: true,
+            runs: [{
+              runId: 'run-dual-2',
+              sessionId: 'sess-dual-2',
+              startedAt: '2026-12-23T00:00:10Z',
+              finished: false,
+              lastSeq: 1,
+              pendingApproval: { approvalId: 'appr-dual-2', toolCallId: 'tc-d2', toolName: 'exec_shell', code: 'shell', reason: 'Run command', risk: 'high' },
+            }],
+          });
+        }
+        if (activeCalls === 2) {
+          // First disconnect confirmation probe fails -> approval conservatively preserved
+          return Response.json({ ok: false, error: 'unavailable' }, { status: 503 });
+        }
+        if (activeCalls === 3) {
+          // Second reattach init: server confirms run is still active with pendingApproval=null
+          return Response.json({
+            ok: true,
+            runs: [{
+              runId: 'run-dual-2',
+              sessionId: 'sess-dual-2',
+              startedAt: '2026-12-23T00:00:10Z',
+              finished: false,
+              lastSeq: 4,
+              pendingApproval: null,
+            }],
+          });
+        }
+        // Even if the second disconnect confirmation probe fails again, the stale card was already cleared on reattach init
+        return Response.json({ ok: false, error: 'unavailable' }, { status: 503 });
+      }
+      if (url.includes('/v1/runs/run-dual-2/events')) {
+        return makeSseResponse([], 'run-dual-2');
+      }
+      return Response.json({ ok: false }, { status: 404 });
+    }));
+    expect((await fetchProductBootstrap()).connectionMode).toBe('server-hub');
+
+    vi.useFakeTimers();
+    const h = createHarness('server-hub', 'sess-dual-2');
+
+    // First reattach: probe fails -> stale approval conservatively kept
+    const p1 = h.reattach('sess-dual-2');
+    await vi.runAllTimersAsync();
+    expect(await p1).toBe(true);
+    expect(h.getPendingApproval()).toMatchObject({ approvalId: 'appr-dual-2', runId: 'run-dual-2' });
+
+    // Second reattach: init sees pendingApproval=null -> stale approval cleared immediately
+    const p2 = h.reattach('sess-dual-2');
+    await vi.runAllTimersAsync();
+    expect(await p2).toBe(true);
+    expect(activeCalls).toBe(4);
+    expect(h.getPendingApproval()).toBeNull();
+  });
+
   it('leaves browser-local mode unaffected', async () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal('fetch', fetchSpy);
