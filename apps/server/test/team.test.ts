@@ -23,6 +23,7 @@ function harness() {
     sessionExists: (id) => !deleted.has(id),
     replies: (id, limit) => [`${id} 最近 ${limit} 条`],
     sessionState: (id) => (running.has(id) || busy.has(id) ? 'running' : 'idle'),
+    resolveWorkspace: (path) => (path === '/gone' ? null : path ?? '/default'),
     run: (sessionId, runId, prompt, workspacePath) => new Promise((resolve) => {
       started.push({ sessionId, prompt, workspacePath });
       running.set(sessionId, { runId, prompt, finish: (result) => { running.delete(sessionId); resolve(result); } });
@@ -59,7 +60,18 @@ describe('TeamService', () => {
     const team = service.create('lead', { title: 'x', workspacePath: '/repo' });
     service.spawn(team.id, { name: 'a', task: 't' });
     await h.finish('s-a');
-    expect(h.started.map((run) => run.workspacePath)).toEqual(['/repo', undefined]);
+    expect(h.started.map((run) => run.workspacePath)).toEqual(['/repo', '/repo']);
+    service.dispose();
+  });
+
+  it('fixes the default workspace when the conversation has none, and refuses an unregistered one', async () => {
+    const h = harness();
+    const service = h.open();
+    expect(() => service.create('lead', { title: 'x', workspacePath: '/gone' })).toThrow(/没有登记/);
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: 't' });
+    await h.finish('s-a');
+    expect(h.started.map((run) => run.workspacePath)).toEqual(['/default', '/default']);
     service.dispose();
   });
 
@@ -82,6 +94,34 @@ describe('TeamService', () => {
     service.spawn(team.id, { name: 'b', task: 't' });
     expect(service.post(team.id, 'a', '[done] 接口好了，@b 可以接着测').to).toEqual(['b', 'coordinator']);
     expect(service.post(team.id, 'a', '@b 看一下').to).toEqual(['b']);
+    service.dispose();
+  });
+
+  it('wakes the coordinator for a note without a mention and still delivers the final reply', async () => {
+    const h = harness();
+    const service = h.open();
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: 't' });
+    expect(service.post(team.id, 'a', '需要确认接口名').to).toEqual(['coordinator']);
+    expect(service.post(team.id, 'coordinator', '先记一下').to).toEqual([]);
+    service.tick();
+    expect(h.started.at(-1)).toMatchObject({ sessionId: 'lead' });
+    await h.finish('s-a', { ok: true, reply: '查完了' });
+    expect(service.get(team.id).posts.at(-1)).toMatchObject({ kind: 'result', to: ['coordinator'], text: 'a: 查完了' });
+    service.dispose();
+  });
+
+  it('keeps a stopped member stopped when its conversation reports later', () => {
+    const h = harness();
+    const service = h.open();
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: 't' });
+    service.stopMember(team.id, 'a');
+    service.post(team.id, 'a', '[done] 手动做完了');
+    service.post(team.id, 'coordinator', '@a 再来');
+    service.tick();
+    expect(service.get(team.id).members[1]!.state).toBe('stopped');
+    expect(h.started.filter((run) => run.sessionId === 's-a')).toHaveLength(1);
     service.dispose();
   });
 
@@ -127,7 +167,7 @@ describe('TeamService', () => {
     service.spawn(team.id, { name: 'a', task: 'ta' });
     service.spawn(team.id, { name: 'b', task: 'tb' });
     service.post(team.id, 'b', '@a 接口改名了');
-    service.post(team.id, 'b', '邮箱 me@a.com 不算提及');
+    service.post(team.id, 'coordinator', '邮箱 me@a.com 不算提及');
     expect(h.started.map((run) => run.sessionId)).toEqual(['s-a', 's-b']);
     await h.finish('s-a');
     const second = h.started.filter((run) => run.sessionId === 's-a');

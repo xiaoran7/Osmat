@@ -17,10 +17,7 @@ import type { CollabRuntime } from './routes-collab.js';
 import type { CrossDeviceBridge } from './cross-device-bridge.js';
 import type { DesktopNativeBridge } from './desktop-bridge.js';
 import { JsonResponseCache } from './http-perf.js';
-import { handleScheduleRoute } from './routes-schedules.js';
-import { handleTeamRoute } from './routes-teams.js';
-import type { TeamService } from './team-service.js';
-import type { ScheduleService } from './schedule-service.js';
+import { handleAutomationRoute, type AutomationServices } from './routes-automation.js';
 import { SERVER_VERSION } from './index.js';
 import type { DovetPluginStore } from './dovet-plugin-store.js';
 import { OSMAT_FCM_CHANNEL_ID, type FcmPushService } from './fcm-push.js';
@@ -43,7 +40,7 @@ import type { OsmatHubStore } from './store.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 import { NodeWorkspaceOperations } from './workspace-ops.js';
 
-export interface OsmatProductRouteOptions {
+export interface OsmatProductRouteOptions extends AutomationServices {
   productStore: ProductStore;
   workspace: NodeWorkspaceOperations;
   desktopBridge: DesktopNativeBridge;
@@ -53,8 +50,6 @@ export interface OsmatProductRouteOptions {
   dovetPluginStore?: DovetPluginStore;
   crossDeviceBridge?: CrossDeviceBridge;
   fcmPush?: FcmPushService;
-  schedules?: ScheduleService;
-  teams?: TeamService;
   sessionCwds: Map<string, string>;
   magpieUrl?: string;
   skipAdbProbe?: boolean;
@@ -788,7 +783,6 @@ export async function handleOsmatProductRoute(
     }
   }
 
-  if (options.schedules && await handleScheduleRoute(req, res, pathname, method, options.schedules)) return true;
-  if (options.teams && await handleTeamRoute(req, res, pathname, method, options.teams)) return true;
+  if (await handleAutomationRoute(req, res, pathname, method, options)) return true;
   return handleProductRuntimeRoute(req, res, pathname, method, store, options);
 }

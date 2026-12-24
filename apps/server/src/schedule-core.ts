@@ -159,6 +159,10 @@ export function normalizeSchedule(kind: ScheduleKind, raw: string, timezone: str
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/i.test(text) || Number.isNaN(Date.parse(text))) {
     throw new ScheduleError('一次性任务的时间须带时区，例如 2026-12-26T09:00:00+08:00，或用 20m 表示多久以后。');
   }
+  // Date.parse rolls impossible dates over, such as Feb 30 to Mar 2.
+  const wallClock = text.slice(0, 16).toUpperCase();
+  const wallMs = Date.parse(`${wallClock}Z`);
+  if (Number.isNaN(wallMs) || new Date(wallMs).toISOString().slice(0, 16) !== wallClock) throw new ScheduleError('这个日期或时间不存在。');
   if (Date.parse(text) <= nowMs) throw new ScheduleError('一次性任务的时间已经过去。');
   return new Date(text).toISOString();
 }

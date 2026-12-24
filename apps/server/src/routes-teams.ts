@@ -7,7 +7,7 @@ import { LEAD_TOOLS, resolveEffectiveLeafId, sessionBranch } from '@osmat/harnes
 import type { SessionTreeEntry } from '@osmat/protocol';
 import type { ExtraToolRuntime } from './dovet-agent-tools.js';
 import { executeHeadlessRun, unattendedPolicy } from './headless-run.js';
-import type { OsmatProductRouteOptions } from './routes-product.js';
+import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
 import type { OsmatHubStore } from './store.js';
 import { TeamError, TeamService } from './team-service.js';
@@ -48,6 +48,7 @@ export function createTeamService(store: OsmatHubStore, options: OsmatProductRou
       const run = productStore.getActiveRun(sessionId);
       return !run ? 'idle' : run.status === 'awaiting_approval' ? 'awaiting_approval' : 'running';
     },
+    resolveWorkspace: (path) => resolveStrictRegisteredWorkspace(path?.trim() || options.workspace.rootDir, options),
     run: (sessionId, runId, prompt, workspacePath) => executeHeadlessRun(store, options, {
       runId, sessionId, prompt, workspacePath, permissionPolicy: unattendedPolicy(productStore.getSession(sessionId)?.harnessMode),
     }),

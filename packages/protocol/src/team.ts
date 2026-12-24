@@ -38,7 +38,8 @@ export interface TeamPost {
 export interface AgentTeam {
   id: string;
   title: string;
-  workspacePath?: string;
+  /** Fixed when the team is formed; every automatic run uses it. */
+  workspacePath: string;
   status: TeamStatus;
   /** The coordinator directs only: its runs get no tools that write files or run programs. */
   leadOnly?: boolean;
