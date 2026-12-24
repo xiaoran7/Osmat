@@ -163,6 +163,13 @@ export class SkillInstaller {
     const seen = new Set<string>();
     return findSkillDirs(root).map((dir) => {
       const path = slashPath(root, dir);
+      if (statSync(join(dir, 'SKILL.md')).size > MAX_SKILL_MD_BYTES) {
+        const name = path ? basename(path) : basename(repo);
+        return {
+          dir,
+          candidate: { id: sanitizeSkillSlug(name), name, summary: '', path, fileCount: 0, scanStatus: 'clean', scanFindings: [], problem: 'SKILL.md 超过 256 KB。', installed: false, modified: false },
+        };
+      }
       const files = listFiles(dir);
       const raw = readFileSync(join(dir, 'SKILL.md'), 'utf8');
       // An id cut at a dash changes when it is normalized again, and the folder must keep matching it.
@@ -185,7 +192,7 @@ export class SkillInstaller {
       const installed = origin?.repo === repo && origin.path === path;
       const localDigest = installed ? digestOf(join(this.skillsDir!, id)) : undefined;
       const existing = this.host.getSkill(id);
-      const problem = !parsed || Buffer.byteLength(raw) > MAX_SKILL_MD_BYTES ? 'SKILL.md 为空或超过 256 KB。'
+      const problem = !parsed ? 'SKILL.md 是空的。'
         : files.length > MAX_FILES || totalBytes > MAX_TOTAL_BYTES ? `文件超过 ${MAX_FILES} 个或 ${MAX_TOTAL_BYTES / 1024 / 1024} MB。`
           : blocked ? '安全扫描发现危险内容。'
             : seen.has(id) ? '仓库里有同名技能。'
