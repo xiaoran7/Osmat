@@ -17,6 +17,9 @@ export type HistoryItem = {
   name?: string;
   tool?: string;
   toolName?: string;
+  input?: unknown;
+  arguments?: unknown;
+  path?: string;
   status?: string;
 };
 

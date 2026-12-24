@@ -21,6 +21,35 @@ export type HistorySource = () => {
   alreadyPreviewed: Set<string>;
 };
 
+export function shouldWaitForInitialSnapshot(params: {
+  hasHistory: boolean;
+  hasPendingCmd: boolean;
+  bound: boolean;
+  sessionExecutionState?: string;
+  bindingExecutionState?: string;
+  isRunning: boolean;
+}): boolean {
+  if (params.hasHistory) return false;
+  return Boolean(
+    params.hasPendingCmd ||
+    params.bound ||
+    params.sessionExecutionState === 'connecting' ||
+    params.bindingExecutionState === 'connecting' ||
+    params.isRunning,
+  );
+}
+
+export function isAcceptedReceiptForTarget(
+  target: ActiveRemoteTarget | null,
+  runnerId: string,
+  receipt?: { status?: string; result?: { binding?: { hub_session_id?: string } } } | null,
+): boolean {
+  if (!target || target.runnerId !== runnerId || !receipt) return false;
+  const receiptHub = receipt.result?.binding?.hub_session_id;
+  if (receiptHub && receiptHub !== target.hubSessionId) return false;
+  return receipt.status === 'accepted' || receipt.status === 'succeeded';
+}
+
 export function hasLoadedHistory(events: readonly RemoteEventEnvelope[]) {
   return hasTranscriptContent(events) || events.some(frame => interruptedTurnIds(toCoreRemoteEvent(frame).payload.event).length > 0);
 }
@@ -158,15 +187,37 @@ function isCompletedMessageItem(item: Record<string, unknown> | undefined): bool
   return Boolean(item && (item.type === 'agentMessage' || item.type === 'userMessage'));
 }
 
-function toolIdentityTokens(value: Record<string, unknown>, includeText = false): string[] {
-  const tokens: string[] = [];
-  const push = (v: unknown) => {
-    if (typeof v === 'string' && v.trim()) tokens.push(v.trim());
-  };
-  push(value.command);
-  if (value.input && typeof value.input === 'object') {
-    push((value.input as { command?: unknown }).command);
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+}
+
+function normalizeArgsString(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') {
+        if (!Array.isArray(parsed) && Object.keys(parsed).length === 0) return null;
+        return canonicalJson(parsed);
+      }
+    } catch {
+      // Fall through to raw trimmed string when not valid JSON.
+    }
   }
+  return trimmed;
+}
+
+function toolNameTokens(value: Record<string, unknown>): Set<string> {
+  const names = new Set<string>();
+  const push = (v: unknown) => {
+    if (typeof v === 'string' && v.trim()) names.add(v.trim());
+  };
   push(value.label);
   push(value.title);
   push(value.toolName);
@@ -176,20 +227,104 @@ function toolIdentityTokens(value: Record<string, unknown>, includeText = false)
   const toolPart = [value.tool, value.name, value.toolName].find(
     (part): part is string => typeof part === 'string' && part.trim().length > 0,
   )?.trim();
-  if (server && toolPart) tokens.push(`${server} · ${toolPart}`);
-  if (includeText) push(value.text);
-  return tokens;
+  if (server && toolPart) names.add(`${server} · ${toolPart}`);
+  return names;
 }
 
-// Legacy snapshots may omit message/tool IDs. Match only within the same turn so identical
-// replies or tool invocations across different prompts remain distinct.
-function confirmedMessageIndex(events: RemoteEventEnvelope[], items: HistoryItem[]) {
-  return events.findLastIndex(frame => {
-    const event = toCoreRemoteEvent(frame).payload.event;
-    if (event?.kind !== 'item/completed') return false;
+function toolArgsSignature(value: Record<string, unknown>, isSnapshotEntry: boolean): string | null {
+  if (typeof value.command === 'string' && value.command.trim()) {
+    return normalizeArgsString(value.command);
+  }
+  if (typeof value.input === 'string' && value.input.trim()) {
+    return normalizeArgsString(value.input);
+  }
+  if (value.input && typeof value.input === 'object') {
+    const inputObj = value.input as Record<string, unknown>;
+    if (typeof inputObj.command === 'string' && inputObj.command.trim()) {
+      return normalizeArgsString(inputObj.command);
+    }
+    if (Array.isArray(value.input) ? value.input.length > 0 : Object.keys(inputObj).length > 0) {
+      return canonicalJson(value.input);
+    }
+  }
+  if (typeof value.arguments === 'string' && value.arguments.trim()) {
+    return normalizeArgsString(value.arguments);
+  }
+  if (value.arguments && typeof value.arguments === 'object') {
+    if (Array.isArray(value.arguments) ? value.arguments.length > 0 : Object.keys(value.arguments as Record<string, unknown>).length > 0) {
+      return canonicalJson(value.arguments);
+    }
+  }
+  if (typeof value.path === 'string' && value.path.trim()) {
+    return value.path.trim();
+  }
+  if (isSnapshotEntry && typeof value.text === 'string' && value.text.trim()) {
+    const text = value.text.trim();
+    const markerIdx = text.indexOf('\n--- ');
+    if (markerIdx > 0) return normalizeArgsString(text.slice(0, markerIdx));
+    if ((text.startsWith('{') && text.endsWith('}')) || (text.startsWith('[') && text.endsWith(']'))) {
+      return normalizeArgsString(text);
+    }
+  }
+  return null;
+}
+
+function toolIdentityMatches(item: Record<string, unknown>, entry: HistoryItem): boolean {
+  const itemArgs = toolArgsSignature(item, false);
+  const entryArgs = toolArgsSignature(entry as Record<string, unknown>, true);
+  if (itemArgs !== entryArgs) return false;
+  const itemNames = toolNameTokens(item);
+  const entryNames = toolNameTokens(entry as Record<string, unknown>);
+  if (itemNames.size > 0 && entryNames.size > 0) {
+    for (const name of itemNames) {
+      if (entryNames.has(name)) return true;
+    }
+    return false;
+  }
+  return itemArgs !== null;
+}
+
+// Legacy snapshots may omit message/tool IDs. Match only within the same turn,
+// never override explicitly differing non-empty tool IDs, and claim snapshot tool
+// entries 1-to-1 so repeated same-turn calls are not collapsed into one entry.
+function confirmedMessageIndex(
+  events: RemoteEventEnvelope[],
+  items: HistoryItem[],
+  before?: HistoryItem[] | null,
+): number {
+  const claimedToolIndices = new Set<number>();
+  if (before?.length) {
+    for (const prevEntry of before) {
+      if (prevEntry.kind !== 'tool' || prevEntry.status === 'running') continue;
+      if (prevEntry.id) {
+        const byId = items.findIndex((entry, idx) =>
+          !claimedToolIndices.has(idx) && entry.kind === 'tool' && entry.status !== 'running' && entry.id === prevEntry.id,
+        );
+        if (byId >= 0) {
+          claimedToolIndices.add(byId);
+          continue;
+        }
+      }
+      if (!prevEntry.turn_id) continue;
+      const bySig = items.findIndex((entry, idx) =>
+        !claimedToolIndices.has(idx) &&
+        entry.kind === 'tool' &&
+        entry.status !== 'running' &&
+        (!prevEntry.id || !entry.id) &&
+        entry.turn_id === prevEntry.turn_id &&
+        toolIdentityMatches(prevEntry as Record<string, unknown>, entry),
+      );
+      if (bySig >= 0) claimedToolIndices.add(bySig);
+    }
+  }
+
+  let lastConfirmed = -1;
+  for (let i = 0; i < events.length; i++) {
+    const event = toCoreRemoteEvent(events[i]!).payload.event;
+    if (event?.kind !== 'item/completed') continue;
     const params = event.raw?.params;
     const item = params?.item as Record<string, unknown> | undefined;
-    if (!params || !item) return false;
+    if (!params || !item) continue;
     const turn = extractEventTurnId(params);
     const itemId =
       (typeof item.id === 'string' && item.id ? item.id : undefined)
@@ -198,19 +333,37 @@ function confirmedMessageIndex(events: RemoteEventEnvelope[], items: HistoryItem
     if (isCompletedMessageItem(item)) {
       const role = item.type === 'agentMessage' ? 'assistant' : 'user';
       const text = typeof item.text === 'string' ? item.text : '';
-      return items.some(entry => (itemId && entry.id === itemId) ||
+      const matched = items.some(entry => (itemId && entry.id === itemId) ||
         (turn && entry.turn_id === turn && entry.role === role && text && entry.text === text));
+      if (matched) lastConfirmed = i;
+      continue;
     }
-    if (!isToolItemPayload(item)) return false;
-    const itemTokens = turn ? toolIdentityTokens(item) : [];
-    return items.some(entry => {
-      if (entry.kind !== 'tool') return false;
-      if (itemId && entry.id === itemId) return true;
-      if (!turn || entry.turn_id !== turn || !itemTokens.length) return false;
-      const entryTokens = toolIdentityTokens(entry as Record<string, unknown>, true);
-      return itemTokens.some(token => entryTokens.includes(token));
-    });
-  });
+    if (!isToolItemPayload(item)) continue;
+    if (itemId) {
+      const byId = items.findIndex(entry =>
+        entry.kind === 'tool' && entry.status !== 'running' && entry.id === itemId,
+      );
+      if (byId >= 0) {
+        claimedToolIndices.add(byId);
+        lastConfirmed = i;
+        continue;
+      }
+    }
+    if (!turn) continue;
+    const byFallback = items.findIndex((entry, idx) =>
+      !claimedToolIndices.has(idx) &&
+      entry.kind === 'tool' &&
+      entry.status !== 'running' &&
+      (!itemId || !entry.id) &&
+      entry.turn_id === turn &&
+      toolIdentityMatches(item, entry),
+    );
+    if (byFallback >= 0) {
+      claimedToolIndices.add(byFallback);
+      lastConfirmed = i;
+    }
+  }
+  return lastConfirmed;
 }
 
 function hasNonEmptyBody(entry: HistoryItem): boolean {
@@ -314,15 +467,19 @@ function missingStreamContent(events: RemoteEventEnvelope[], snapshot: RemoteEve
   if (index >= 0 && index === events.length - 1) return false;
   const tail = index < 0 ? events : events.slice(index + 1);
   if (!hasTranscriptContent(tail)) return false;
-  const missing = tail.slice(confirmedMessageIndex(tail, after) + 1);
-  if (!hasTranscriptContent(missing)) return false;
   const before = index >= 0 ? extractSnapshotItemsArray(events[index]) : null;
+  const missing = tail.slice(confirmedMessageIndex(tail, after, before) + 1);
+  if (!hasTranscriptContent(missing)) return false;
   if (before && sameEventValue(before, after)) return true;
   const completed = missing.some(frame => toCoreRemoteEvent(frame).payload.event?.kind === 'item/completed');
   if (!completed) return !snapshotConfirmsStreamingTail(before, after, missing);
   if (!before) return true;
   const lastTurn = after.findLast(item => item.turn_id)?.turn_id;
   if (lastTurn && before.some(item => item.turn_id === lastTurn)) return true;
+  if (lastTurn && missing.some(frame => {
+    const ev = toCoreRemoteEvent(frame).payload.event;
+    return ev?.kind === 'item/completed' && ev.raw?.params && extractEventTurnId(ev.raw.params) === lastTurn;
+  })) return true;
   if (!lastTurn) {
     const hasCompletedMessage = missing.some(frame => {
       const event = toCoreRemoteEvent(frame).payload.event;

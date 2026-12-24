@@ -310,4 +310,140 @@ describe('Remote history recovery: tool confirmation and binding order', () => {
     });
     expect(fencedOutcome.bindingUpdate).toBeNull();
   });
+
+  it('rejects explicitly differing non-empty tool IDs in the same turn even when tool name or command matches', () => {
+    const base = makeSnapshot(60, [
+      { kind: 'message', role: 'user', id: 'u1', turn_id: 't1', text: 'Run checks' },
+    ]);
+    const cached = makeCached([base], 60);
+    const live = mergeStreamFrames(cached, cached.events, [
+      makeEvent(61, 'item/completed', {
+        turnId: 't2',
+        item: { type: 'commandExecution', id: 'tool-1', toolName: 'Bash', command: 'npm test', status: 'completed' },
+      }),
+      makeEvent(62, 'item/completed', {
+        turnId: 't2',
+        item: { type: 'commandExecution', id: 'tool-2', toolName: 'Bash', command: 'npm run build', status: 'completed' },
+      }),
+    ]);
+
+    // Snapshot only contains tool-1 (id: "tool-1"); must NOT confirm tool-2 (id: "tool-2") via shared "Bash" token
+    const partialSnap = makeSnapshot(63, [
+      { kind: 'message', role: 'user', id: 'u1', turn_id: 't1', text: 'Run checks' },
+      { kind: 'tool', id: 'tool-1', turn_id: 't2', label: 'Bash', command: 'npm test', output: '' },
+    ]);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([partialSnap], 63), cached, live)).toBeNull();
+    expect(mergeStreamFrames(cached, live, [partialSnap])).toEqual(live);
+
+    // Even when command text is identical, explicitly differing non-empty IDs must NOT match
+    const sameCmdDiffIdLive = [
+      makeEvent(64, 'item/completed', {
+        turnId: 't2',
+        item: { type: 'commandExecution', id: 'tool-2', toolName: 'Bash', command: 'npm test', status: 'completed' },
+      }),
+    ];
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([partialSnap], 65), null, sameCmdDiffIdLive)).toBeNull();
+
+    // Once tool-2 is present in the snapshot, recovery succeeds
+    const completeSnap = makeSnapshot(66, [
+      { kind: 'message', role: 'user', id: 'u1', turn_id: 't1', text: 'Run checks' },
+      { kind: 'tool', id: 'tool-1', turn_id: 't2', label: 'Bash', command: 'npm test', output: '' },
+      { kind: 'tool', id: 'tool-2', turn_id: 't2', label: 'Bash', command: 'npm run build', output: '' },
+    ]);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([completeSnap], 66), cached, live)).toEqual([completeSnap]);
+    expect(mergeStreamFrames(cached, live, [completeSnap]).at(-1)).toEqual(completeSnap);
+  });
+
+  it('distinguishes same-turn ID-less tool calls with the same name but different arguments', () => {
+    const cmdLive = [
+      makeEvent(70, 'item/completed', {
+        turnId: 't5',
+        item: { type: 'commandExecution', toolName: 'Bash', command: 'npm test', status: 'completed' },
+      }),
+      makeEvent(71, 'item/completed', {
+        turnId: 't5',
+        item: { type: 'commandExecution', toolName: 'Bash', command: 'npm run build', status: 'completed' },
+      }),
+    ];
+    const onlyFirstCmdSnap = makeSnapshot(72, [
+      { kind: 'tool', turn_id: 't5', label: 'Bash', command: 'npm test', output: '' },
+    ]);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([onlyFirstCmdSnap], 72), null, cmdLive)).toBeNull();
+    expect(mergeStreamFrames(null, cmdLive, [onlyFirstCmdSnap])).toEqual(cmdLive);
+
+    const bothCmdSnap = makeSnapshot(73, [
+      { kind: 'tool', turn_id: 't5', label: 'Bash', command: 'npm test', output: '' },
+      { kind: 'tool', turn_id: 't5', label: 'Bash', command: 'npm run build', output: '' },
+    ]);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([bothCmdSnap], 73), null, cmdLive)).toEqual([bothCmdSnap]);
+
+    // Structured toolCall arguments (object input vs JSON string command)
+    const argLive = [
+      makeEvent(74, 'item/completed', {
+        turnId: 't5',
+        item: { type: 'toolCall', tool: 'read_file', input: { path: 'a.ts' }, status: 'completed' },
+      }),
+      makeEvent(75, 'item/completed', {
+        turnId: 't5',
+        item: { type: 'toolCall', tool: 'read_file', input: { path: 'b.ts' }, status: 'completed' },
+      }),
+    ];
+    const onlyFirstArgSnap = makeSnapshot(76, [
+      { kind: 'tool', turn_id: 't5', label: 'read_file', command: '{"path":"a.ts"}', output: '' },
+    ]);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([onlyFirstArgSnap], 76), null, argLive)).toBeNull();
+
+    const bothArgSnap = makeSnapshot(77, [
+      { kind: 'tool', turn_id: 't5', label: 'read_file', command: '{"path":"a.ts"}', output: '' },
+      { kind: 'tool', turn_id: 't5', label: 'read_file', command: '{"path":"b.ts"}', output: '' },
+    ]);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([bothArgSnap], 77), null, argLive)).toEqual([bothArgSnap]);
+  });
+
+  it('distinguishes repeated identical ID-less tool executions within the same turn (cold and warm streams)', () => {
+    // Cold stream: two identical invocations of Bash "npm test" in turn t6
+    const coldRepeatLive = [
+      makeEvent(80, 'item/completed', {
+        turnId: 't6',
+        item: { type: 'commandExecution', toolName: 'Bash', command: 'npm test', status: 'completed' },
+      }),
+      makeEvent(81, 'item/completed', {
+        turnId: 't6',
+        item: { type: 'commandExecution', toolName: 'Bash', command: 'npm test', status: 'completed' },
+      }),
+    ];
+    const singleExecSnap = makeSnapshot(82, [
+      { kind: 'tool', turn_id: 't6', label: 'Bash', command: 'npm test', output: '' },
+    ]);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([singleExecSnap], 82), null, coldRepeatLive)).toBeNull();
+    expect(mergeStreamFrames(null, coldRepeatLive, [singleExecSnap])).toEqual(coldRepeatLive);
+
+    const doubleExecSnap = makeSnapshot(83, [
+      { kind: 'tool', turn_id: 't6', label: 'Bash', command: 'npm test', output: '' },
+      { kind: 'tool', turn_id: 't6', label: 'Bash', command: 'npm test', output: '' },
+    ]);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([doubleExecSnap], 83), null, coldRepeatLive)).toEqual([doubleExecSnap]);
+
+    // Warm stream: first invocation already in `before`, second identical invocation completed in live tail
+    const warmBefore = makeSnapshot(84, [
+      { kind: 'tool', turn_id: 't6', label: 'Bash', command: 'npm test', output: '' },
+    ]);
+    const warmCached = makeCached([warmBefore], 84);
+    const warmLive = mergeStreamFrames(warmCached, warmCached.events, [
+      makeEvent(85, 'item/completed', {
+        turnId: 't6',
+        item: { type: 'commandExecution', toolName: 'Bash', command: 'npm test', status: 'completed' },
+      }),
+    ]);
+    const warmStaleSnap = makeSnapshot(86, [
+      { kind: 'tool', turn_id: 't6', label: 'Bash', command: 'npm test', output: 'pass 1' },
+    ]);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([warmStaleSnap], 86), warmCached, warmLive)).toBeNull();
+
+    const warmCompleteSnap = makeSnapshot(87, [
+      { kind: 'tool', turn_id: 't6', label: 'Bash', command: 'npm test', output: 'pass 1' },
+      { kind: 'tool', turn_id: 't6', label: 'Bash', command: 'npm test', output: '' },
+    ]);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([warmCompleteSnap], 87), warmCached, warmLive)).toEqual([warmCompleteSnap]);
+  });
 });
