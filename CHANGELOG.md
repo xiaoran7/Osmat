@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `attachActiveProductRunStream`（`apps/web/src/state/productSseClient.ts`）在非终态 SSE EOF 重试耗尽或取消时返回 `true`、导致 `reattachActiveSessionRun`（`apps/web/src/state/productRunActions.ts`）误将后台仍在执行的任务当作正常完成并过早提交残余输出、清空待审批与派发排队提示词的问题：`attachActiveProductRunStream` 改为仅在收到 `run_done`/`run_error` 时返回 `true`，`fetchActiveProductRuns` 新增可选 `throwOnError` 选项，非终态退出且未手动中止/删会话时先向服务端核对活跃任务（在 `server-hub` 与 `android-standalone` 双模式一致生效），确认仍运行或探测失败则跳过 `finalizeTail()`、保留/刷新 `pendingApproval`、提示断连并暂停队首等待唤醒续接，确认已结束再回拉规范会话并正常结算队列。
 - 修复 `ProductStore.branchSession` 在省略或空白 `entryId` 时忽略 `source.activeLeafId`、复制全部兄弟分支条目并将 `branchedFromEntryId`/`activeLeafId` 错设为数组末项的问题（显式 `activeLeafId: null` 分支返回空记录且保持 `activeLeafId: null`，失效叶节点平滑回退为空分支）；同时收紧 `branchSession` 的 `resolveBranchTodos` 回退守卫（仅在 `source.activeLeafId !== null` 且分叉目标等价于当前有效叶节点时才透传 `source.todos`，避免空根分支、历史节点或失效叶节点分叉泄漏主干待办），并为 `ProductStore.getSessionPage` 与 `GET /v1/sessions/:id?branch=active&limit=...` 补齐 `activeBranchOnly` 过滤（含冷 SQLite 会话按父指针解析活跃分支与准确 `totalEntries`），消除分页响应中的兄弟分支泄漏。
 - 加固 `NodeWorkspaceOperations`（`apps/server/src/workspace-ops.ts`）：抽离共享 `isBinaryBuffer`（检查前 8192 字节 NUL 字节）统一覆盖 `readFile({ forCheckpoint: true })`、常规 `readFile`、`editFile` 与 `deleteFile`，二进制检查点改为返回 `truncated: true` 哨兵以保留 `read-before-write-lock` 存在性语义并避免 U+FFFD 损坏；`editFile` 补齐 `stat` 常规文件与 16 MiB 上限校验；修复 `startAnchor`..`endAnchor` 传入空 `newText` 时多插入空行的问题；`execShell` 在 `finish` 所有退出/超时/中止/异常路径无条件失效 `filePathsCache`，确保紧随其后的 `listFilePaths()` 立即反映文件变更。
 
