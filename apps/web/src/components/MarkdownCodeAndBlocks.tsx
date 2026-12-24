@@ -11,6 +11,7 @@ import { localPageUrl } from '../utils/externalLinks';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { IconMonitor } from './Icons';
 import { MarkdownFileLink, windowsFilePath } from './MarkdownFileLink';
+import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 import {
   EXTENDED_LANG_LABELS,
   MarkdownSafeImage,
@@ -478,7 +479,12 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
           </button>
         </span>
       </div>
-      <pre className={wrapped ? 'is-wrapped' : undefined}>
+      <ScrollableCodeRegion
+        className={wrapped ? 'is-wrapped' : undefined}
+        aria-label={isDiff
+          ? (locale === 'en' ? 'Diff block' : '差异代码块')
+          : (locale === 'en' ? `${displayLang} code block` : `${displayLang} 代码块`)}
+      >
         <code>
           {diffLines
             ? diffLines.map((ln, idx) => {
@@ -497,7 +503,7 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
               })
             : (highlightedNodes ?? highlightFind(code, findQuery, 'code'))}
         </code>
-      </pre>
+      </ScrollableCodeRegion>
     </div>
   );
 });

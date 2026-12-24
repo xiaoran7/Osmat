@@ -16,7 +16,15 @@ import {
   parseGeminiGenerateContentSse,
   resolveGeminiStreamUrl,
 } from './wire-gemini.js';
-import { createAnthropicToolIdNormalizer } from './wire-protocol-helpers.js';
+import {
+  createAnthropicToolIdNormalizer,
+  isAnthropicEndpointBase,
+  isGeminiEndpointBase,
+  isOpenAiCompatEndpointBase,
+  isOpenAiReasoningModel,
+  supportsAnthropicExtendedThinking,
+  supportsOpenAiReasoningContentField,
+} from './wire-protocol-helpers.js';
 import {
   describeFetchError,
   OSMAT_FRESH_SOCKET_SYMBOL,
@@ -45,44 +53,6 @@ const WIRE_HEADER_TIMEOUT_MS = 90_000;
 
 function nowMs(): number {
   return typeof performance !== 'undefined' ? performance.now() : Date.now();
-}
-
-function isOpenAiCompatEndpointBase(endpointBase: string): boolean {
-  return /\/openai(?:\/|$)/i.test(endpointBase.trim());
-}
-
-function isGeminiEndpointBase(endpointBase: string): boolean {
-  const clean = endpointBase.trim().toLowerCase().replace(/\/+$/, '');
-  if (isOpenAiCompatEndpointBase(clean)) return false;
-  return clean.includes('generativelanguage.googleapis.com') || clean.endsWith('/v1beta');
-}
-
-function supportsOpenAiReasoningContentField(modelId: string, endpointBase: string): boolean {
-  if (isOpenAiCompatEndpointBase(endpointBase)) return false;
-  if (/(?:^|\/)gemini-/i.test(modelId)) return false;
-  try {
-    const host = new URL(endpointBase.trim() || DEFAULT_ENDPOINT_BASE).hostname.toLowerCase();
-    if (
-      host === 'api.openai.com' ||
-      host === 'generativelanguage.googleapis.com' ||
-      host.endsWith('.openai.azure.com')
-    ) {
-      return false;
-    }
-  } catch {
-    // Non-URL base string: fall through to allow Magpie / OpenAI-compatible gateways.
-  }
-  return true;
-}
-
-function isOpenAiReasoningModel(modelId: string): boolean {
-  const slash = modelId.lastIndexOf('/');
-  const bare = slash >= 0 ? modelId.slice(slash + 1) : modelId;
-  return /^(o1|o3|o4|gpt-5)/i.test(bare.trim());
-}
-
-function supportsAnthropicExtendedThinking(modelId: string): boolean {
-  return /claude-(?:3[.-]7|[45]|opus-[45]|sonnet-[45]|haiku-[45])/i.test(modelId);
 }
 
 export function resolveWireEndpointUrl(endpointBase: string, protocol: WireProtocol, modelId = ''): string {
@@ -429,7 +399,11 @@ export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<str
       idx += 1;
     } else if (msg.role === 'assistant') {
       if (msg.toolCalls && msg.toolCalls.length > 0) {
-        const emitReasoningContent = supportsOpenAiReasoningContentField(request.model.id, request.endpointBase);
+        const emitReasoningContent = supportsOpenAiReasoningContentField(
+          request.model.id,
+          request.endpointBase,
+          DEFAULT_ENDPOINT_BASE,
+        );
         const reasoningContent =
           msg.thinking ||
           (msg.thinkingBlocks
@@ -605,9 +579,11 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
     request.protocolOverride ??
     (isOpenAiCompatEndpointBase(request.endpointBase)
       ? 'openai-completions'
-      : isGeminiEndpointBase(request.endpointBase)
-        ? 'gemini-generate-content'
-        : request.model.preferredWireApi);
+      : isAnthropicEndpointBase(request.endpointBase)
+        ? 'anthropic-messages'
+        : isGeminiEndpointBase(request.endpointBase)
+          ? 'gemini-generate-content'
+          : request.model.preferredWireApi);
   const url = resolveWireEndpointUrl(request.endpointBase, protocol, request.model.id);
   const headers = buildWireRequestHeaders({
     apiKey: request.apiKey,

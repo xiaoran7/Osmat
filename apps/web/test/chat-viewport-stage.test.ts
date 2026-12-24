@@ -69,7 +69,10 @@ import {
   DETAIL_SCROLL_SELECTOR,
   groupVisibleIntoTurns,
   isBrowserShrinkClamp,
+  MOBILE_COMPOSER_FOLD_DIST_PX,
+  MOBILE_COMPOSER_UNFOLD_DIST_PX,
   resolveBottomEpsilon,
+  resolveMobileComposerFolded,
   resolveReadingTop,
   shouldPauseFollowForClick,
   shouldPauseFollowForInnerScroll,
@@ -563,5 +566,159 @@ describe('@osmat/web useOsmatChatViewportStage shrink-clamp restoration & releas
     expect(host.scrollTop).toBe(1024);
     expect(984 - host.scrollTop).toBe(-40);
     mounted.unmount();
+  });
+});
+
+describe('@osmat/web resolveMobileComposerFolded hysteresis', () => {
+  function simulateUpwardSteps(options: {
+    scrollHeight: number;
+    unfoldedClientHeight: number;
+    dockDeltaPx: number;
+    stepPx: number;
+    totalUpPx: number;
+  }) {
+    let clientHeight = options.unfoldedClientHeight;
+    let curTop = options.scrollHeight - clientHeight;
+    let prevTop = curTop;
+    let folded = false;
+    const states: boolean[] = [];
+    let bounces = 0;
+
+    const steps = Math.floor(options.totalUpPx / options.stepPx);
+    for (let i = 0; i < steps; i++) {
+      prevTop = curTop;
+      curTop = Math.max(0, curTop - options.stepPx);
+      const distToBottom = options.scrollHeight - curTop - clientHeight;
+      const next = resolveMobileComposerFolded({
+        folded,
+        prevTop,
+        curTop,
+        distToBottom,
+        promptFocused: false,
+      });
+      if (folded && !next) bounces++;
+      if (next !== folded) {
+        clientHeight = next
+          ? options.unfoldedClientHeight + options.dockDeltaPx
+          : options.unfoldedClientHeight;
+        folded = next;
+      }
+      states.push(folded);
+    }
+    return { folded, bounces, states };
+  }
+
+  it('produces zero bounces across 150px and 250px of 25px upward steps from bottom with 96px dock delta', () => {
+    const up150 = simulateUpwardSteps({
+      scrollHeight: 2400,
+      unfoldedClientHeight: 634,
+      dockDeltaPx: 96,
+      stepPx: 25,
+      totalUpPx: 150,
+    });
+    expect(up150.bounces).toBe(0);
+    expect(up150.folded).toBe(false);
+
+    const up250 = simulateUpwardSteps({
+      scrollHeight: 2400,
+      unfoldedClientHeight: 634,
+      dockDeltaPx: 96,
+      stepPx: 25,
+      totalUpPx: 250,
+    });
+    expect(up250.bounces).toBe(0);
+    expect(up250.folded).toBe(true);
+    expect(up250.states.filter(Boolean).length).toBeGreaterThan(0);
+  });
+
+  it('does not bounce even when a taller dock causes a >= 140px clientHeight jump pushing distToBottom <= 48px', () => {
+    const up250 = simulateUpwardSteps({
+      scrollHeight: 2400,
+      unfoldedClientHeight: 590,
+      dockDeltaPx: 140,
+      stepPx: 25,
+      totalUpPx: 250,
+    });
+    expect(up250.bounces).toBe(0);
+    expect(up250.folded).toBe(true);
+
+    // Even a stationary or upward scroll event while distToBottom <= 48 stays folded.
+    expect(
+      resolveMobileComposerFolded({
+        folded: true,
+        prevTop: 1200,
+        curTop: 1200,
+        distToBottom: MOBILE_COMPOSER_UNFOLD_DIST_PX - 10,
+        promptFocused: false,
+      }),
+    ).toBe(true);
+    expect(
+      resolveMobileComposerFolded({
+        folded: true,
+        prevTop: 1200,
+        curTop: 1180,
+        distToBottom: MOBILE_COMPOSER_UNFOLD_DIST_PX - 5,
+        promptFocused: false,
+      }),
+    ).toBe(true);
+  });
+
+  it('unfolds smoothly on slow downward return to bottom and on fast downward scroll (> 20px)', () => {
+    // Slow downward scroll still above bottom band stays folded.
+    expect(
+      resolveMobileComposerFolded({
+        folded: true,
+        prevTop: 1200,
+        curTop: 1210,
+        distToBottom: MOBILE_COMPOSER_UNFOLD_DIST_PX + 20,
+        promptFocused: false,
+      }),
+    ).toBe(true);
+
+    // Slow downward scroll entering distToBottom <= 48 unfolds.
+    expect(
+      resolveMobileComposerFolded({
+        folded: true,
+        prevTop: 1210,
+        curTop: 1220,
+        distToBottom: MOBILE_COMPOSER_UNFOLD_DIST_PX,
+        promptFocused: false,
+      }),
+    ).toBe(false);
+
+    // Fast downward scroll (> 20px) far from bottom unfolds.
+    expect(
+      resolveMobileComposerFolded({
+        folded: true,
+        prevTop: 800,
+        curTop: 821,
+        distToBottom: 500,
+        promptFocused: false,
+      }),
+    ).toBe(false);
+  });
+
+  it('respects the focused prompt guard and keeps short conversations unfolded', () => {
+    // Focused prompt never folds on upward scroll.
+    expect(
+      resolveMobileComposerFolded({
+        folded: false,
+        prevTop: 1000,
+        curTop: 950,
+        distToBottom: MOBILE_COMPOSER_FOLD_DIST_PX + 100,
+        promptFocused: true,
+      }),
+    ).toBe(false);
+
+    // Short conversation with maxTop < 160px stays unfolded across full upward scroll.
+    const shortChat = simulateUpwardSteps({
+      scrollHeight: 770,
+      unfoldedClientHeight: 634,
+      dockDeltaPx: 96,
+      stepPx: 25,
+      totalUpPx: 136,
+    });
+    expect(shortChat.bounces).toBe(0);
+    expect(shortChat.folded).toBe(false);
   });
 });

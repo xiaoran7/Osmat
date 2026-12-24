@@ -14,6 +14,7 @@ pub mod win32_shell;
 mod window_events;
 pub mod window_lifecycle;
 pub mod window_state;
+pub mod window_theme;
 
 pub use tray_and_selftest::SelfTestBenchmarkReport;
 
@@ -46,14 +47,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
-use tauri::webview::Color;
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use win32_shell::{
     allow_host_set_foreground, clear_caption_hit_rects, force_reveal_and_focus_hwnd_raw,
-    get_zoom_factor, init_theme_preference, initial_window_bg_rgba,
-    install_window_shell_hooks_raw, is_dark_theme_enabled, set_and_persist_theme_preference,
-    set_caption_hit_rects, set_window_dark_theme_raw, set_zoom_factor, CssRect,
+    get_zoom_factor, install_window_shell_hooks_raw, set_caption_hit_rects, set_zoom_factor,
+    CssRect,
 };
+use window_theme::{init_theme_preference, initial_window_bg_color};
 use window_events::{
     emit_window_zoom_event, handle_main_window_metric_event, notify_maximized_state_if_changed,
     reset_emitted_maximized_state, resolve_toggled_maximized_state,
@@ -189,8 +189,7 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
     UNCLOAKED_READY.store(false, Ordering::SeqCst);
     reset_pending_activate_focus(activate_focus);
     window_state::set_pending_restore_maximized(false);
-    let (bg_r, bg_g, bg_b, bg_a) = initial_window_bg_rgba(is_dark_theme_enabled());
-    let initial_bg = Color(bg_r, bg_g, bg_b, bg_a);
+    let initial_bg = initial_window_bg_color();
     let saved_placement = window_state::load_saved_window_placement();
     let build_once = || {
         let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
@@ -347,23 +346,6 @@ fn osmat_update_caption_hit_rects(top_bar_height: f64, rects: Vec<CssRect>) -> b
 fn osmat_update_caption_rects(bar_height: f64, interactive_rects: Vec<CssRect>) -> bool {
     set_caption_hit_rects(bar_height, interactive_rects);
     true
-}
-
-#[tauri::command]
-fn osmat_set_window_theme(app: AppHandle, dark: bool) -> bool {
-    let _ = set_and_persist_theme_preference(dark);
-    if app.get_webview_window("main").is_some() {
-        let handle = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            if let Some(live_win) = handle.get_webview_window("main") {
-                if let Ok(hwnd) = live_win.hwnd() {
-                    let _ = set_window_dark_theme_raw(hwnd.0 as usize, dark);
-                }
-            }
-        });
-        return true;
-    }
-    false
 }
 
 #[tauri::command]
@@ -671,7 +653,7 @@ pub fn run_desktop_host() {
             osmat_set_close_to_tray,
             osmat_update_caption_hit_rects,
             osmat_update_caption_rects,
-            osmat_set_window_theme,
+            window_theme::osmat_set_window_theme,
             osmat_release_webview,
             osmat_window_minimize,
             osmat_window_is_maximized,
@@ -781,19 +763,4 @@ pub fn run_desktop_host() {
         }
         _ => {}
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn initial_bg_color_matches_win32_shell_theme_palette() {
-        let (lr, lg, lb, la) = initial_window_bg_rgba(false);
-        let light = Color(lr, lg, lb, la);
-        assert_eq!((light.0, light.1, light.2, light.3), (247, 249, 252, 255));
-        let (dr, dg, db, da) = initial_window_bg_rgba(true);
-        let dark = Color(dr, dg, db, da);
-        assert_eq!((dark.0, dark.1, dark.2, dark.3), (14, 18, 27, 255));
-    }
 }

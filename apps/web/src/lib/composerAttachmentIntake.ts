@@ -155,7 +155,7 @@ export function extractClipboardFiles(clipboardData: ClipboardDataLike | null | 
         if (file) files.push(file);
       }
     }
-    return files;
+    if (files.length > 0) return files;
   }
   return clipboardData?.files ? Array.from(clipboardData.files) : [];
 }
