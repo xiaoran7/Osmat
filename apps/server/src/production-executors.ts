@@ -23,7 +23,7 @@ import type {
   WireStreamFn,
   WorkspaceOperations,
 } from '@osmat/protocol';
-import { globToRegExp } from '@osmat/harness';
+import { globToRegExp, normalizeSearchSubPath } from '@osmat/harness';
 import { streamWireModelTurn } from '@osmat/plugins';
 import type { AdbCommandRunner } from './android-apk-inspector.js';
 import {
@@ -525,7 +525,7 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
       effectiveSignal?.throwIfAborted();
       const relPaths = await options.workspace.listFilePaths(subPath);
       effectiveSignal?.throwIfAborted();
-      const cleanSub = subPath?.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') ?? '';
+      const cleanSub = normalizeSearchSubPath(subPath);
       const subPrefix = cleanSub ? `${cleanSub}/` : '';
       const re = globToRegExp(pattern || '**/*');
       const files: string[] = [];
@@ -654,15 +654,19 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
       return { ok: true, path: readRes.path, language: outlined.language, totalLines: outlined.totalLines, symbols: outlined.symbols };
     },
 
-    async symbolSearch({ query, subPath, maxResults }) {
+    async symbolSearch({ query, subPath, maxResults, signal }) {
+      const effectiveSignal = combineAbortSignals(options.signal, signal);
+      effectiveSignal?.throwIfAborted();
       const relPaths = await options.workspace.listFilePaths(subPath);
+      effectiveSignal?.throwIfAborted();
       const { hits, truncated } = await searchWorkspaceSymbols({
         rootDir: options.workspace.rootDir,
         relPaths,
         query,
         maxResults,
-        signal: options.signal,
+        signal: effectiveSignal,
       });
+      effectiveSignal?.throwIfAborted();
       return { ok: true, query, hits, truncated };
     },
 

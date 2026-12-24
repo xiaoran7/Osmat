@@ -19,7 +19,7 @@ import type {
   WorkspaceOperations,
 } from '@osmat/protocol';
 import { checkNoSleepPollingCommand } from './omo-guards.js';
-import { globToRegExp } from './production-tool-schemas.js';
+import { globToRegExp, normalizeSearchSubPath } from './production-tool-schemas.js';
 import { dispatchSkillTool } from './skill-tools.js';
 
 export {
@@ -29,6 +29,7 @@ export {
   buildToolSearchSchema,
   buildUnifiedDiffPatch,
   globToRegExp,
+  normalizeSearchSubPath,
 } from './production-tool-schemas.js';
 
 /**
@@ -309,6 +310,10 @@ export async function dispatchDesktopTool(
   return { toolStatus: 'failed', isError: true, content: JSON.stringify({ ok: false, action: rawAct, driverAvailable: false, error: 'Windows desktop actuation driver is not attached in this runtime.' }) };
 }
 
+function abortedToolOutcome(toolName: string): ToolDispatchOutcome {
+  return { toolStatus: 'failed', isError: true, content: JSON.stringify({ ok: false, aborted: true, error: `${toolName} aborted.` }) };
+}
+
 export async function dispatchExtendedProductionTool(params: {
   call: WireToolCall;
   decision: HarnessDecision;
@@ -330,9 +335,12 @@ export async function dispatchExtendedProductionTool(params: {
       const files = Array.isArray(hostRes) ? hostRes : hostRes.files;
       return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: true, pattern, count: files.length, files }) };
     }
+    if (signal?.aborted) return abortedToolOutcome('glob_files');
     const entries = await workspace.listFiles(subPath);
+    if (signal?.aborted) return abortedToolOutcome('glob_files');
     const re = globToRegExp(pattern);
-    const subPrefix = subPath ? `${subPath}/` : '';
+    const cleanSub = normalizeSearchSubPath(subPath);
+    const subPrefix = cleanSub ? `${cleanSub}/` : '';
     const matched: string[] = [];
     for (let i = 0; i < entries.length; i += 1) {
       const raw = entries[i]!.path;
@@ -373,12 +381,15 @@ export async function dispatchExtendedProductionTool(params: {
       return { toolStatus: 'failed', isError: true, content: `Invalid regex "${query}": ${err instanceof Error ? err.message : String(err)}` };
     }
 
+    if (signal?.aborted) return abortedToolOutcome('grep_search');
     const files = await workspace.listFiles(subPath);
+    if (signal?.aborted) return abortedToolOutcome('grep_search');
     const matches: GrepSearchMatch[] = [];
     let truncated = false;
     const BATCH_SIZE = 16;
 
     for (let base = 0; base < files.length; base += BATCH_SIZE) {
+      if (signal?.aborted) return abortedToolOutcome('grep_search');
       if (matches.length >= maxResults) {
         truncated = true;
         break;
@@ -389,6 +400,7 @@ export async function dispatchExtendedProductionTool(params: {
           workspace.readFile({ path: file.path, offsetLine: 1, limitLines: 5000 }).then((readRes) => ({ file, readRes })),
         ),
       );
+      if (signal?.aborted) return abortedToolOutcome('grep_search');
       for (let r = 0; r < reads.length; r += 1) {
         if (matches.length >= maxResults) {
           truncated = true;
@@ -446,16 +458,20 @@ export async function dispatchExtendedProductionTool(params: {
     const subPath = typeof input.subPath === 'string' && input.subPath.trim() ? input.subPath.trim() : undefined;
     const maxResults = Math.max(1, Math.min(200, typeof input.maxResults === 'number' ? input.maxResults : 40));
     if (hostHandlers?.symbolSearch) {
-      const res = await hostHandlers.symbolSearch({ query, subPath, maxResults });
+      const res = await hostHandlers.symbolSearch({ query, subPath, maxResults, signal });
       return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(res) };
     }
+    if (signal?.aborted) return abortedToolOutcome('symbol_search');
     const lowerQ = query.toLowerCase();
     const files = await workspace.listFiles(subPath);
+    if (signal?.aborted) return abortedToolOutcome('symbol_search');
     const hits: SymbolSearchHit[] = [];
     let truncated = false;
     for (const f of files) {
+      if (signal?.aborted) return abortedToolOutcome('symbol_search');
       if (!/\.(?:ts|tsx|js|jsx|mjs|cjs|rs|py|kt|java|go)$/i.test(f.path)) continue;
       const readRes = await workspace.readFile({ path: f.path, offsetLine: 1, limitLines: 2500, withHashlines: false });
+      if (signal?.aborted) return abortedToolOutcome('symbol_search');
       if (!readRes.ok) continue;
       for (const sym of extractIsomorphicOutline(readRes.content)) {
         if (sym.name.toLowerCase().includes(lowerQ)) {
