@@ -23,6 +23,10 @@ import {
   type PlatformAccountView,
 } from '../lib/platformGateway';
 import { clearPlatformTenantCaches } from '../lib/platformCacheReset';
+import {
+  parseServiceWorkerDeepLinkMessage,
+  syncRemoteDeepLinkTargetToWindow,
+} from '../lib/remoteDeepLink';
 import { setBootstrapSwrTenantScope } from '../state/productAndroidBridge';
 import { disablePlatformWebPush } from '../lib/platformPush';
 import { readStoredOsmatTheme, applyOsmatTheme, resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
@@ -585,6 +589,26 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
   const isVerifyEmailRoute = enabled && (pathname === '/verify-email' || pathname.startsWith('/verify-email/'));
   const isResetPasswordRoute = enabled && (pathname === '/reset-password' || pathname.startsWith('/reset-password/'));
   const isGatewayErrorView = enabled && !isVerifyEmailRoute && !isResetPasswordRoute && bootError !== null && !account;
+  const shouldSyncPreAuthDeepLink = enabled && !isVerifyEmailRoute && !isResetPasswordRoute && !account;
+
+  useEffect(() => {
+    if (
+      !shouldSyncPreAuthDeepLink ||
+      typeof window === 'undefined' ||
+      typeof navigator === 'undefined' ||
+      !('serviceWorker' in navigator) ||
+      !navigator.serviceWorker
+    ) {
+      return;
+    }
+    const onMessage = (event: MessageEvent) => {
+      const target = parseServiceWorkerDeepLinkMessage(event.data, window.location.origin);
+      if (!target) return;
+      syncRemoteDeepLinkTargetToWindow(target);
+    };
+    navigator.serviceWorker.addEventListener('message', onMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onMessage);
+  }, [shouldSyncPreAuthDeepLink]);
 
   useDocumentMetadata({
     locale,
