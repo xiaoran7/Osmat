@@ -378,21 +378,35 @@ export async function fetchMagpieDashboard(
     accounts: normalizeAccounts(d.accounts),
     usage: totalsObj
       ? (() => {
-          const inputTokens = asNum(totalsObj.inputTokens ?? totalsObj.input_tokens ?? totalsObj.input);
-          const outputTokens = asNum(totalsObj.outputTokens ?? totalsObj.output_tokens ?? totalsObj.output);
-          const cacheReadTokens = asNum(totalsObj.cacheReadTokens ?? totalsObj.cache_read_tokens ?? totalsObj.cache_read);
-          const cacheWriteTokens = asNum(totalsObj.cacheWriteTokens ?? totalsObj.cache_write_tokens ?? totalsObj.cache_write);
+          const ok = usageObj?.ok !== false && totalsObj.ok !== false;
+          const rawInput = asOptNum(totalsObj.inputTokens ?? totalsObj.input_tokens ?? totalsObj.input);
+          const rawOutput = asOptNum(totalsObj.outputTokens ?? totalsObj.output_tokens ?? totalsObj.output);
+          const rawCacheRead = asOptNum(totalsObj.cacheReadTokens ?? totalsObj.cache_read_tokens ?? totalsObj.cache_read);
+          const rawCacheWrite = asOptNum(totalsObj.cacheWriteTokens ?? totalsObj.cache_write_tokens ?? totalsObj.cache_write);
+          const rawRequests = asOptNum(totalsObj.requests ?? totalsObj.calls);
+          const rawCostUsd = asOptNum(totalsObj.costUsd ?? totalsObj.cost_usd ?? totalsObj.cost);
+          const rawErrors = asOptNum(totalsObj.errors);
+          const explicitTotal = asOptNum(totalsObj.total_tokens ?? totalsObj.totalTokens ?? totalsObj.tokens);
+          const hasTokenData =
+            explicitTotal !== undefined ||
+            rawInput !== undefined ||
+            rawOutput !== undefined ||
+            rawCacheRead !== undefined ||
+            rawCacheWrite !== undefined;
+          const totalTokens = hasTokenData
+            ? resolveUsageTotalTokens(totalsObj, rawInput ?? 0, rawOutput ?? 0, rawCacheRead ?? 0, rawCacheWrite ?? 0)
+            : null;
           return {
-            ok: usageObj?.ok !== false && totalsObj.ok !== false,
+            ok,
             window: String(usageObj?.window ?? window),
-            requests: asNum(totalsObj.requests ?? totalsObj.calls),
-            inputTokens,
-            outputTokens,
-            cacheReadTokens,
-            cacheWriteTokens,
-            totalTokens: resolveUsageTotalTokens(totalsObj, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens),
-            costUsd: asNum(totalsObj.costUsd ?? totalsObj.cost_usd ?? totalsObj.cost),
-            errors: asNum(totalsObj.errors),
+            requests: ok ? (rawRequests ?? null) : null,
+            inputTokens: rawInput ?? null,
+            outputTokens: rawOutput ?? null,
+            cacheReadTokens: rawCacheRead ?? null,
+            cacheWriteTokens: rawCacheWrite ?? null,
+            totalTokens,
+            costUsd: ok ? (rawCostUsd ?? null) : null,
+            errors: ok ? (rawErrors ?? null) : null,
             byModel: Array.isArray(usageObj?.byModel) ? (usageObj.byModel as NonNullable<MagpieDashboardSnapshot['usage']>['byModel']) : [],
             byProvider: Array.isArray(usageObj?.byProvider) ? (usageObj.byProvider as NonNullable<MagpieDashboardSnapshot['usage']>['byProvider']) : [],
             byAccount: Array.isArray(usageObj?.byAccount) ? (usageObj.byAccount as NonNullable<MagpieDashboardSnapshot['usage']>['byAccount']) : [],
@@ -403,18 +417,22 @@ export async function fetchMagpieDashboard(
     concurrency: d.concurrency
       ? (() => {
           const c = asObj(d.concurrency);
+          const ok = c.ok !== false;
           const reqArr = Array.isArray(c.requests)
             ? (c.requests as Array<Record<string, unknown>>)
             : Array.isArray(c.active)
               ? (c.active as Array<Record<string, unknown>>)
               : [];
-          const activeNum = Array.isArray(c.active)
-            ? c.active.length
-            : asNum(c.active, typeof c.requests === 'number' ? c.requests : reqArr.length);
+          const activeNum = !ok
+            ? null
+            : Array.isArray(c.active)
+              ? c.active.length
+              : (asOptNum(c.active) ?? asOptNum(c.requests) ?? (Array.isArray(c.requests) ? reqArr.length : null));
+          const waitingNum = !ok ? null : (asOptNum(c.waiting) ?? null);
           return {
-            ok: c.ok !== false,
+            ok,
             active: activeNum,
-            waiting: asNum(c.waiting),
+            waiting: waitingNum,
             requests: reqArr,
             keys: Array.isArray(c.keys) ? (c.keys as Array<Record<string, unknown>>) : [],
             tools: Array.isArray(c.tools) ? (c.tools as Array<Record<string, unknown>>) : [],
