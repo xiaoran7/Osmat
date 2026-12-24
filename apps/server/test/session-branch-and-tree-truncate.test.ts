@@ -194,4 +194,128 @@ describe('Branch allowedTools/activeLeafId persistence & tree-aware truncation (
     expect(reloadedTree.activeLeafId).toBe('e1');
     expect(reloadedTree.allowedTools).toEqual(['read_file', 'grep_search']);
   });
+
+  it('handles stale/blank activeLeafId fallback without todo leak and filters branch=active paging (hot & cold SQLite)', async () => {
+    const dataDir = makeTempDir('osmat-active-branch-data-');
+    const workspaceDir = makeTempDir('osmat-active-branch-ws-');
+    const now = '2026-12-23T00:00:00.000Z';
+
+    const srv1 = createOsmatServer({ port: 0, dataDir, workspaceDir, skipAdbProbe: true });
+    activeServers.push(srv1);
+    const { url: url1 } = await srv1.start(0, '127.0.0.1');
+
+    // Multi-branch tree: root e1 -> Branch A (e2 -> e3) and Branch B (e4 -> e5)
+    srv1.productStore.createSession({ sessionId: 'sess_multi', title: 'Multi Branch' });
+    srv1.productStore.appendSessionEntries(
+      'sess_multi',
+      [
+        { id: 'e1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'root' },
+        { id: 'e2', parentId: 'e1', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'A1' },
+        { id: 'e3', parentId: 'e2', timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'A2' },
+        { id: 'e4', parentId: 'e1', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'B1' },
+        { id: 'e5', parentId: 'e4', timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'B2' },
+      ],
+      [{ id: 't-active', title: 'Active branch task', status: 'in_progress' }],
+    );
+    srv1.productStore.updateSession('sess_multi', { activeLeafId: 'e3' });
+
+    // Blank entryId over HTTP branches from activeLeafId and preserves active-leaf todos
+    const httpBranchRes = await fetch(`${url1}/v1/sessions/sess_multi/branch`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ entryId: '   ', newTitle: 'HTTP Active Branch' }),
+    });
+    expect(httpBranchRes.status).toBe(200);
+    const { session: httpBranched } = (await httpBranchRes.json()) as { session: PersistentChatSession };
+    expect(httpBranched.entries.map((e) => e.id)).toEqual(['e1', 'e2', 'e3']);
+    expect(httpBranched.branchedFromEntryId).toBe('e3');
+    expect(httpBranched.activeLeafId).toBe('e3');
+    expect(httpBranched.todos).toEqual([{ id: 't-active', title: 'Active branch task', status: 'in_progress' }]);
+
+    // Explicit missing entryId still returns 404
+    const missingRes = await fetch(`${url1}/v1/sessions/sess_multi/branch`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ entryId: 'missing-entry' }),
+    });
+    expect(missingRes.status).toBe(404);
+
+    // Stale activeLeafId falls back cleanly to empty branch (HTTP 200, not 404) without leaking todos
+    srv1.productStore.createSession({
+      sessionId: 'sess_stale_leaf',
+      title: 'Stale Leaf',
+      entries: [{ id: 's1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'one' }],
+      activeLeafId: 'deleted-leaf-id',
+      todos: [{ id: 't-stale', title: 'Stale task', status: 'pending' }],
+    });
+    const staleRes = await fetch(`${url1}/v1/sessions/sess_stale_leaf/branch`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({}),
+    });
+    expect(staleRes.status).toBe(200);
+    const { session: branchedStale } = (await staleRes.json()) as { session: PersistentChatSession };
+    expect(branchedStale.entries).toEqual([]);
+    expect(branchedStale.todos).toEqual([]);
+    expect(branchedStale.branchedFromEntryId).toBeUndefined();
+    expect(branchedStale.activeLeafId).toBeUndefined();
+
+    // Explicit activeLeafId === null (empty root) branches cleanly with no leaked todos and 0 active-branch page entries
+    srv1.productStore.createSession({
+      sessionId: 'sess_null_leaf',
+      title: 'Root Leaf',
+      entries: [
+        { id: 'n1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'one' },
+        { id: 'n2', parentId: 'n1', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'two' },
+      ],
+      activeLeafId: null,
+      todos: [{ id: 't-null', title: 'Root stale task', status: 'pending' }],
+    });
+    const branchedNull = srv1.productStore.branchSession('sess_null_leaf');
+    expect(branchedNull).toBeDefined();
+    expect(branchedNull!.entries).toEqual([]);
+    expect(branchedNull!.todos).toEqual([]);
+    expect(branchedNull!.activeLeafId).toBeNull();
+    expect(branchedNull!.branchedFromEntryId).toBeUndefined();
+
+    const nullPage = (await (await fetch(`${url1}/v1/sessions/sess_null_leaf?branch=active&limit=10&offset=0`)).json()) as {
+      session: PersistentChatSession; totalEntries: number;
+    };
+    expect(nullPage.totalEntries).toBe(0);
+    expect(nullPage.session.entries).toEqual([]);
+
+    // Paginated GET /v1/sessions/:id?branch=active&limit=2 returns only active branch entries
+    const page0 = (await (await fetch(`${url1}/v1/sessions/sess_multi?branch=active&limit=2&offset=0`)).json()) as {
+      session: PersistentChatSession; totalEntries: number;
+    };
+    expect(page0.totalEntries).toBe(3);
+    expect(page0.session.entries.map((e) => e.id)).toEqual(['e1', 'e2']);
+
+    const page1 = (await (await fetch(`${url1}/v1/sessions/sess_multi?branch=active&limit=2&offset=2`)).json()) as {
+      session: PersistentChatSession; totalEntries: number;
+    };
+    expect(page1.totalEntries).toBe(3);
+    expect(page1.session.entries.map((e) => e.id)).toEqual(['e3']);
+
+    // Paginated GET without branch=active still returns full tree
+    const fullPage = (await (await fetch(`${url1}/v1/sessions/sess_multi?limit=2&offset=0`)).json()) as {
+      session: PersistentChatSession; totalEntries: number;
+    };
+    expect(fullPage.totalEntries).toBe(5);
+    expect(fullPage.session.entries.map((e) => e.id)).toEqual(['e1', 'e2']);
+
+    // Cold SQLite reopen: getSessionPage with activeBranchOnly walks parent pointers instead of raw seq rows
+    await srv1.shutdown();
+    activeServers.pop();
+
+    const srv2 = createOsmatServer({ port: 0, dataDir, workspaceDir, skipAdbProbe: true });
+    activeServers.push(srv2);
+    const { url: url2 } = await srv2.start(0, '127.0.0.1');
+
+    const coldPage = (await (await fetch(`${url2}/v1/sessions/sess_multi?branch=active&limit=2&offset=1`)).json()) as {
+      session: PersistentChatSession; totalEntries: number;
+    };
+    expect(coldPage.totalEntries).toBe(3);
+    expect(coldPage.session.entries.map((e) => e.id)).toEqual(['e2', 'e3']);
+  });
 });
