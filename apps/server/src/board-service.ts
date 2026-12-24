@@ -110,7 +110,7 @@ export class BoardService {
     const card = this.require(id);
     const text = followUp?.trim();
     if (followUp !== undefined && (!text || text.length > MAX_TEXT_CHARS)) throw new BoardError(`追问内容须为 1 到 ${MAX_TEXT_CHARS} 字。`);
-    if (this.active.has(id) || card.column === 'doing' || (card.sessionId && this.host.sessionState(card.sessionId) !== 'idle')) throw new BoardError('这张卡片正在运行。');
+    if (card.column === 'doing' || this.isBusy(card)) throw new BoardError('这张卡片正在运行。');
     if (this.active.size >= MAX_CONCURRENT_RUNS) throw new BoardError(`已有 ${MAX_CONCURRENT_RUNS} 张卡片在运行，请稍后再试。`);
     this.launch(card, text);
     this.save();
@@ -131,12 +131,17 @@ export class BoardService {
     }
     const doing = () => this.board.cards.filter((card) => card.column === 'doing').length;
     while (doing() < this.board.parallel && this.active.size < MAX_CONCURRENT_RUNS) {
-      const next = this.board.cards.find((card) => card.column === 'todo' && !this.active.has(card.id));
+      const next = this.board.cards.find((card) => card.column === 'todo' && !this.isBusy(card));
       if (!next) break;
       this.launch(next);
       changed = true;
     }
     if (changed) this.saveInBackground();
+  }
+
+  /** Starting a run in a busy conversation would end the one the user has there. */
+  private isBusy(card: BoardCard): boolean {
+    return this.active.has(card.id) || Boolean(card.sessionId && this.host.sessionState(card.sessionId) !== 'idle');
   }
 
   private launch(card: BoardCard, followUp?: string): void {

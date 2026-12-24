@@ -60,6 +60,23 @@ describe('BoardService', () => {
     service.dispose();
   });
 
+  it('does not start a card by itself while the user works in its conversation', async () => {
+    const h = harness();
+    const service = h.open();
+    const [card] = service.add([{ title: 'a' }, { title: 'b' }]);
+    service.run(card!.id);
+    await h.finish('s-a');
+    service.move(card!.id, 'todo');
+    h.busy.add('s-a');
+    service.setParallel(2);
+    expect(h.started.map((run) => run.sessionId)).toEqual(['s-a', 's-b']);
+    expect(columns(service)).toEqual({ a: 'todo', b: 'doing' });
+    h.busy.clear();
+    service.tick();
+    expect(h.started.map((run) => run.sessionId)).toEqual(['s-a', 's-b', 's-a']);
+    service.dispose();
+  });
+
   it('includes the card itself when a follow-up has no conversation to continue', () => {
     const h = harness();
     const service = h.open();
