@@ -206,16 +206,20 @@ export class TeamService {
     }
     team.runsLeft -= 1;
     const firstRun = member.role === 'worker' && !member.briefed;
+    const seenBefore = member.seenSeq;
     member.briefed = true;
     member.seenSeq = this.lastSeq(team);
     member.state = 'running';
     const run = { runId: `team_${randomUUID().replace(/-/g, '').slice(0, 12)}`, teamId: team.id };
     this.active.set(member.sessionId, run);
     this.saveInBackground();
-    void this.execute(team, member, run.runId, this.wakePrompt(team, member, unread, firstRun));
+    void this.execute(team, member, run.runId, this.wakePrompt(team, member, unread, firstRun), () => {
+      member.seenSeq = seenBefore;
+      if (firstRun) member.briefed = false;
+    });
   }
 
-  private async execute(team: AgentTeam, member: TeamMember, runId: string, prompt: string): Promise<void> {
+  private async execute(team: AgentTeam, member: TeamMember, runId: string, prompt: string, redeliver: () => void): Promise<void> {
     const before = this.lastSeq(team);
     let result: HeadlessRunResult;
     try {
@@ -228,7 +232,11 @@ export class TeamService {
     this.touch(team);
     // A stop or an ended team already settled this member; its aborted run is not news.
     if (this.stateOf(member) !== 'stopped' && team.status !== 'ended') {
-      if (!result.ok) {
+      if (!result.ok && this.host.sessionState(member.sessionId) !== 'idle') {
+        // A message the user sent there replaced this run; its board messages are delivered again afterwards.
+        if (this.stateOf(member) === 'running') member.state = 'idle';
+        redeliver();
+      } else if (!result.ok) {
         member.state = 'failed';
         this.append(team, 'system', `${member.name} 运行失败：${result.error ?? '未知错误'}`, member.role === 'worker' ? [COORDINATOR] : [], 'error');
       } else if (this.stateOf(member) === 'running') {

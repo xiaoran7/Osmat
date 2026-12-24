@@ -41,6 +41,21 @@ function harness() {
 const MINUTE = 60_000;
 
 describe('TeamService', () => {
+  it('delivers board messages again when a user message replaced the run', async () => {
+    const h = harness();
+    const service = h.open();
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: '改接口' });
+    h.busy.add('s-a');
+    await h.finish('s-a', { ok: false, error: 'Superseded by a new run in this session.' });
+    expect(h.started).toHaveLength(1);
+    expect(service.get(team.id).posts).toHaveLength(1);
+    h.busy.delete('s-a');
+    service.tick();
+    expect(h.started[1]!.prompt).toBe(h.started[0]!.prompt);
+    service.dispose();
+  });
+
   it('runs members in the team workspace whatever their conversation was switched to', async () => {
     const h = harness();
     const service = h.open();
