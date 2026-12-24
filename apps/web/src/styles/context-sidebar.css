@@ -468,6 +468,25 @@
   padding: 1px 6px; border-radius: 6px; background: var(--well-bg, var(--cds-surface-0));
 }
 .ctx-collab-conflict-line { margin: 0; font-size: 12px; color: var(--remote-red); line-height: 1.45; }
+.ctx-collab-details.ctx-collab-intent-details {
+  border: 1px solid var(--remote-line); border-radius: 8px; padding: 6px 8px;
+  background: var(--well-bg, var(--cds-surface-0));
+}
+.ctx-collab-intent-body { display: flex; flex-direction: column; gap: 6px; }
+.ctx-collab-intent-group { display: flex; flex-direction: column; gap: 4px; }
+.ctx-collab-intent-list {
+  margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 4px;
+  font-size: 12px; line-height: 1.45; color: var(--remote-secondary);
+}
+.ctx-collab-intent-list li { overflow-wrap: anywhere; }
+.ctx-collab-recovery-hint {
+  margin: 0; font-size: 12px; line-height: 1.5; color: var(--remote-secondary);
+  overflow-wrap: anywhere;
+}
+.ctx-collab-recovery-hint code {
+  font-family: var(--font-mono); font-size: 11px; color: var(--remote-ink);
+  padding: 1px 4px; border-radius: 4px; background: var(--well-bg, var(--cds-surface-0));
+}
 .ctx-collab-slot-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .ctx-collab-slot-actions .is-danger, .ctx-collab-dialog-actions .is-danger { color: var(--remote-red); }
 .ctx-collab-details { border-top: 1px solid var(--remote-line); padding-top: 6px; }

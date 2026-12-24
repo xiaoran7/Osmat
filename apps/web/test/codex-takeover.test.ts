@@ -263,6 +263,12 @@ describe('Codex handoff', () => {
     });
     expect(occupiedView).toEqual({
       desktopOccupied: true,
+      canDeliverNow: false,
+      canEnqueuePrompt: false,
+      retryBlocked: true,
+      canContinueStep: false,
+      interventionsBlocked: true,
+      writeBlockedReason: 'Active in Codex Desktop. Close or release it on desktop before sending.',
       slimStatusNote: 'Active in Codex Desktop',
       canRelease: false,
       canTakeoverIdleCodex: false,
@@ -282,6 +288,12 @@ describe('Codex handoff', () => {
     });
     expect(takeoverView).toEqual({
       desktopOccupied: false,
+      canDeliverNow: true,
+      canEnqueuePrompt: true,
+      retryBlocked: false,
+      canContinueStep: true,
+      interventionsBlocked: false,
+      writeBlockedReason: '',
       slimStatusNote: '',
       canRelease: false,
       canTakeoverIdleCodex: true,
