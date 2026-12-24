@@ -70,6 +70,19 @@ it('does not invite a second jump when the page cannot be read after going back'
   expect(jumps).toBe(1);
 });
 
+it('does not invite a second click when an upload button opens no file chooser', async () => {
+  let clicks = 0;
+  const file = join(dir, 'a.txt');
+  writeFileSync(file, 'ok');
+  const timeout = Object.assign(new Error('page.waitForEvent: Timeout 5000ms exceeded.'), { name: 'TimeoutError' });
+  const upload = (click: () => Promise<void>) => withPage({
+    waitForEvent: async () => { throw timeout; }, getByRef: () => ({ evaluate: async () => false, click }),
+  }).upload({ tabId: 1, ref: 'e1', files: [file] });
+  await expect(upload(async () => { clicks += 1; })).rejects.toMatchObject(DO_NOT_REPLAY);
+  expect(clicks).toBe(1);
+  await expect(upload(async () => { throw timeout; })).rejects.toMatchObject({ code: 'ACTION_TIMEOUT', actionDispatched: false });
+});
+
 describe.runIf(hasBrowser)('in a real browser', () => {
   let url = '';
   let page: Record<string, unknown>;

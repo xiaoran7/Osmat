@@ -644,8 +644,12 @@ export class ControlBrowser {
           if (await target.evaluate(element => element.tagName === 'INPUT' && (element as unknown as { type: string }).type === 'file')) {
             await target.setInputFiles(files);
           } else {
-            const [chooser] = await Promise.all([page.waitForEvent('filechooser'), target.click()]);
-            await chooser.setFiles(files);
+            const opened = page.waitForEvent('filechooser');
+            opened.catch(() => undefined);
+            await target.click();
+            // The button may have done something else than open a chooser.
+            actionDispatched = true;
+            await (await opened).setFiles(files);
           }
           actionDispatched = true;
         } else if (value !== undefined) {
