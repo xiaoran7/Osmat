@@ -460,12 +460,34 @@ export interface ExecuteUnknownOutcomeRetryParams {
   inFlightIds: Set<string>;
   setOptimisticPrompts: (updater: (prev: OptimisticRemotePrompt[]) => OptimisticRemotePrompt[]) => void;
   refreshActiveHistory: (forceFull?: boolean) => Promise<void>;
+  isConnectionCurrent?: () => boolean;
+  canRefreshActiveHistory?: () => boolean;
   onHaptic?: (kind: 'confirm' | 'reject') => void;
   onToast?: (message: string) => void;
   onResentAccepted?: (turnId?: string) => void;
   onReconciled?: (turnId?: string, binding?: RemoteSessionDetail['binding']) => void;
   fetchDetail?: typeof fetchRemoteSessionDetail;
   dispatchCommand?: typeof dispatchRemoteCommand;
+}
+
+export function createUnknownOutcomeRetryFences(params: {
+  connectionEpochRef: { current: number };
+  navigationEpochRef: { current: number };
+  activeTargetRef: { current: { runnerId: string; hubSessionId: string } | null };
+  target: { runnerId: string; hubSessionId: string };
+}): {
+  isConnectionCurrent: () => boolean;
+  canRefreshActiveHistory: () => boolean;
+} {
+  const connEpoch = params.connectionEpochRef.current;
+  const navEpoch = params.navigationEpochRef.current;
+  return {
+    isConnectionCurrent: () => connEpoch === params.connectionEpochRef.current,
+    canRefreshActiveHistory: () =>
+      navEpoch === params.navigationEpochRef.current &&
+      params.activeTargetRef.current?.runnerId === params.target.runnerId &&
+      params.activeTargetRef.current?.hubSessionId === params.target.hubSessionId,
+  };
 }
 
 export type UnknownOutcomeRetryResult = 'reconciled' | 'resent_ok' | 'resent_failed' | 'fallback' | 'locked';
@@ -479,6 +501,8 @@ export async function executeUnknownOutcomeRetry(
     inFlightIds,
     setOptimisticPrompts,
     refreshActiveHistory,
+    isConnectionCurrent = () => true,
+    canRefreshActiveHistory = () => true,
     onHaptic,
     onToast,
     onResentAccepted,
@@ -487,6 +511,7 @@ export async function executeUnknownOutcomeRetry(
     dispatchCommand = dispatchRemoteCommand,
   } = params;
   if (!prompt.clientCmdId || inFlightIds.has(prompt.id)) return 'locked';
+  if (!isConnectionCurrent()) return 'resent_failed';
   if (isBrowserOffline()) {
     onHaptic?.('reject');
     onToast?.(formatRemoteErrorCode('network_offline'));
@@ -509,6 +534,7 @@ export async function executeUnknownOutcomeRetry(
       status: 0,
       data: null,
     }));
+    if (!isConnectionCurrent()) return 'resent_failed';
     const decision = resolveRemoteCommandRetryStatus(detail.ok ? detail.data : null, prompt.clientCmdId, prompt.hubSessionId);
     if (decision.action === 'reconcile') {
       setOptimisticPrompts((prev) =>
@@ -527,7 +553,9 @@ export async function executeUnknownOutcomeRetry(
       );
       onHaptic?.('confirm');
       onReconciled?.(decision.turnId, detail.ok ? detail.data?.binding : undefined);
-      await refreshActiveHistory(true);
+      if (isConnectionCurrent() && canRefreshActiveHistory()) {
+        await refreshActiveHistory(true);
+      }
       return 'reconciled';
     }
 
@@ -546,6 +574,7 @@ export async function executeUnknownOutcomeRetry(
     const { command } = prompt.retryCommand;
     nextRetryCommand = { hostGeneration, command };
     const result = await dispatchCommand(prompt.runnerId, prompt.hubSessionId, hostGeneration, command, prompt.clientCmdId);
+    if (!isConnectionCurrent()) return 'resent_failed';
     const turnId = result.data?.receipt?.result?.turn?.id;
     setOptimisticPrompts((prev) =>
       prev.map((item) => {
@@ -575,9 +604,12 @@ export async function executeUnknownOutcomeRetry(
     } else {
       onToast?.(result.errorMessage ?? '发送远端指令失败');
     }
-    await refreshActiveHistory(true);
+    if (isConnectionCurrent() && canRefreshActiveHistory()) {
+      await refreshActiveHistory(true);
+    }
     return result.ok ? 'resent_ok' : 'resent_failed';
   } catch (err) {
+    if (!isConnectionCurrent()) return 'resent_failed';
     setOptimisticPrompts((prev) =>
       prev.map((item) =>
         item.id === prompt.id && item.status === 'sending'

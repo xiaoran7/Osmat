@@ -729,7 +729,7 @@ export function useAgentHubStore(params: {
   const queue = useRemotePromptQueue(endpointKey, configured && !fromCache && !error && network.online,
     activeSession, optimisticPrompts, pushToast);
   const actions = useAgentHubActions({
-    runners, sessionsRef, navigationEpochRef, connectionEpochRef, activeSession, activeRunner, canonicalItems: activeFolded.items, optimisticPrompts, setOptimisticPrompts,
+    runners, sessionsRef, navigationEpochRef, connectionEpochRef, activeTargetRef, activeSession, activeRunner, canonicalItems: activeFolded.items, optimisticPrompts, setOptimisticPrompts,
     setSessions, setActiveTarget, setControlPhase, setGlobalApprovals, setGlobalQuestions,
     refreshSnapshot, refreshActiveHistory, idempotencyRef, timersRef, onToastRef, migrateAttachments: queue.migrateAttachments, draftScope,
   });
