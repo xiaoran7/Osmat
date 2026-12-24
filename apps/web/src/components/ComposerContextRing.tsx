@@ -13,8 +13,7 @@ import { useI18n } from '../i18n/messages';
 import { getSessionActiveBranchEntries } from '../state/productSessionTree';
 import { getSessionRunUsage, getStreamingDeltaSnapshot, subscribeStreamingDelta } from '../state/ephemeralStores';
 import type { OsmatProductStore } from '../types/product';
-import { usePortaledPopoverFocus } from '../utils/useAccessibleOverlay';
-import { useComposerPopoverStyle } from './ComposerModelPopover';
+import { useComposerPopoverFocus, useComposerPopoverStyle } from './ComposerModelPopover';
 import { HoverTooltip, useHoverTooltip } from './HoverTooltip';
 import { IconClose } from './Icons';
 import { ModelVendorIcon } from './ModelVendorIcon';
@@ -264,7 +263,13 @@ export function ContextUsageButton({
   const style = useComposerPopoverStyle({
     open, anchorRef: card, isMobile, desiredDesktopWidth: 352, align: 'end',
   });
-  usePortaledPopoverFocus({ open, ready: Boolean(open && style), panelRef, triggerRef });
+  useComposerPopoverFocus({
+    open,
+    ready: Boolean(open && style),
+    containerRef: panelRef,
+    triggerRef,
+    onEscape: onToggle,
+  });
   const title = isEn ? 'Context window' : '上下文占用';
   const percentage = pct === null ? '' : `${pct < 10 ? pct.toFixed(1) : Math.round(pct)}%`;
   return (

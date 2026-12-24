@@ -1,14 +1,10 @@
 /**
- * Shared WCAG 2.2 combobox ARIA wiring and portaled popover focus management (`useAccessibleOverlay.ts`).
+ * Shared WCAG 2.2 combobox ARIA wiring and IME composition guard (`useAccessibleOverlay.ts`).
  * - `useComboboxAria`: deterministic listbox/option IDs and combobox ARIA attributes.
- * - `usePortaledPopoverFocus`: focus entry on open (waiting for layout readiness) and safe trigger
- *   focus restoration on close/unmount without stealing focus from newly focused modals or inputs.
+ * - `isImeComposingEvent`: guards CJK IME composition events (`isComposing`, `Process`, `keyCode === 229`).
  * Author: Tanner
  */
-import { useCallback, useEffect, useId, useMemo, useRef, type RefObject } from 'react';
-
-const FOCUSABLE_SELECTOR =
-  'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+import { useCallback, useId, useMemo } from 'react';
 
 export interface ComboboxAriaProps {
   readonly role: 'combobox';
@@ -88,90 +84,4 @@ export function useComboboxAria(options: UseComboboxAriaOptions) {
       hasPopup: options.hasPopup,
     }),
   }), [options.open, options.activeIndex, options.itemCount, listboxId, getOptionId, options.autocomplete, options.hasPopup]);
-}
-
-export function resolveListboxNavigationIndex(count: number, currentIndex: number, key: string): number | null {
-  if (count <= 0) return null;
-  if (key === 'Home') return 0;
-  if (key === 'End') return count - 1;
-  if (key === 'ArrowDown') return currentIndex < 0 ? 0 : (currentIndex + 1) % count;
-  if (key === 'ArrowUp') return currentIndex < 0 ? count - 1 : (currentIndex - 1 + count) % count;
-  return null;
-}
-
-export function resolveFocusableTrigger(el: HTMLElement | null | undefined): HTMLElement | null {
-  if (!el) return null;
-  if (typeof el.matches === 'function' && el.matches(FOCUSABLE_SELECTOR)) return el;
-  return typeof el.querySelector === 'function' ? el.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) : null;
-}
-
-export function shouldRestorePopoverFocus(activeElement: Element | null, panel: HTMLElement | null): boolean {
-  if (typeof document === 'undefined') return false;
-  if (!activeElement || activeElement === document.body || activeElement === document.documentElement) return true;
-  return Boolean(panel && typeof panel.contains === 'function' && panel.contains(activeElement));
-}
-
-function focusSafely(target: HTMLElement): void {
-  try { target.focus({ preventScroll: true }); } catch { target.focus(); }
-}
-
-export function focusPopoverEntry(panel: HTMLElement | null, initialFocus?: () => HTMLElement | null): boolean {
-  if (!panel || typeof document === 'undefined') return false;
-  if (typeof panel.contains === 'function' && panel.contains(document.activeElement)) return false;
-  const target = initialFocus?.() ?? panel;
-  if (!target) return false;
-  focusSafely(target);
-  return true;
-}
-
-export function restorePopoverFocus(
-  panel: HTMLElement | null,
-  triggerEl: HTMLElement | null | undefined,
-  fallbackTarget: HTMLElement | null,
-): boolean {
-  if (typeof document === 'undefined' || !shouldRestorePopoverFocus(document.activeElement, panel)) return false;
-  const target = resolveFocusableTrigger(triggerEl) ?? fallbackTarget;
-  if (!target || target.isConnected === false || (target as HTMLButtonElement).disabled) return false;
-  focusSafely(target);
-  return true;
-}
-
-export interface UsePortaledPopoverFocusOptions {
-  open: boolean;
-  ready?: boolean;
-  panelRef: RefObject<HTMLElement | null>;
-  triggerRef?: RefObject<HTMLElement | null>;
-  initialFocus?: () => HTMLElement | null;
-}
-
-export function usePortaledPopoverFocus({ open, ready = true, panelRef, triggerRef, initialFocus }: UsePortaledPopoverFocusOptions): void {
-  const restoreTargetRef = useRef<HTMLElement | null>(null);
-  const lastPanelRef = useRef<HTMLElement | null>(null);
-  const enteredFocusRef = useRef<boolean>(false);
-  const initialFocusRef = useRef(initialFocus);
-  initialFocusRef.current = initialFocus;
-
-  useEffect(() => {
-    if (!open || typeof document === 'undefined') return;
-    const active = document.activeElement;
-    restoreTargetRef.current =
-      resolveFocusableTrigger(triggerRef?.current) ??
-      (active && active !== document.body && active !== document.documentElement ? (active as HTMLElement) : null);
-    enteredFocusRef.current = false;
-    return () => {
-      enteredFocusRef.current = false;
-      const panel = panelRef.current ?? lastPanelRef.current;
-      lastPanelRef.current = null;
-      restorePopoverFocus(panel, triggerRef?.current, restoreTargetRef.current);
-    };
-  }, [open, panelRef, triggerRef]);
-
-  useEffect(() => {
-    if (!open || !ready || enteredFocusRef.current || typeof document === 'undefined') return;
-    const panel = panelRef.current;
-    if (!panel) return;
-    lastPanelRef.current = panel;
-    enteredFocusRef.current = true;
-    focusPopoverEntry(panel, initialFocusRef.current);
-  }, [open, ready, panelRef]);
 }

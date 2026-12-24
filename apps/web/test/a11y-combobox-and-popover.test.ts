@@ -16,21 +16,12 @@ import { ComposerRemoteAgentPopover } from '../src/components/ComposerRemoteTarg
 import { ComposerSlashAndFileMenu } from '../src/components/ComposerSlashAndFileMenu';
 import { ComposerAddMenuPopover, ComposerPermissionPopover } from '../src/components/ComposerToolsPopovers';
 import { OsmatRemoteComposer } from '../src/components/OsmatRemoteComposer';
-import { consumeTopOverlayBack, registerOverlayBackHandler } from '../src/components/Primitives';
 import { I18nProvider } from '../src/i18n/messages';
 import type { RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import { DEFAULT_PRODUCT_SETTINGS } from '../src/state/productApiClient';
 import { setComposerTextValue } from '../src/state/ephemeralStores';
 import type { OsmatProductStore } from '../src/types/product';
-import {
-  buildComboboxAriaProps,
-  focusPopoverEntry,
-  isImeComposingEvent,
-  resolveFocusableTrigger,
-  resolveListboxNavigationIndex,
-  restorePopoverFocus,
-  shouldRestorePopoverFocus,
-} from '../src/utils/useAccessibleOverlay';
+import { buildComboboxAriaProps, isImeComposingEvent } from '../src/utils/useAccessibleOverlay';
 
 function findElement(
   node: ReactNode,
@@ -190,72 +181,12 @@ describe('useAccessibleOverlay pure helpers & focus lifecycle', () => {
     expect(empty.comboboxProps['aria-controls']).toBeUndefined();
   });
 
-  it('navigates listbox options with ArrowDown, ArrowUp, Home, End and detects IME composition events', () => {
-    expect(resolveListboxNavigationIndex(3, -1, 'ArrowDown')).toBe(0);
-    expect(resolveListboxNavigationIndex(3, 2, 'ArrowDown')).toBe(0);
-    expect(resolveListboxNavigationIndex(3, 0, 'ArrowUp')).toBe(2);
-    expect(resolveListboxNavigationIndex(3, 1, 'Home')).toBe(0);
-    expect(resolveListboxNavigationIndex(3, 1, 'End')).toBe(2);
-    expect(resolveListboxNavigationIndex(3, 1, 'Tab')).toBeNull();
-    expect(resolveListboxNavigationIndex(0, 0, 'ArrowDown')).toBeNull();
-
+  it('detects CJK IME composition events across isComposing, keyCode 229, and Process key', () => {
     expect(isImeComposingEvent({ key: 'ArrowDown', isComposing: true })).toBe(true);
     expect(isImeComposingEvent({ key: 'Enter', nativeEvent: { keyCode: 229 } })).toBe(true);
     expect(isImeComposingEvent({ key: 'Process' })).toBe(true);
+    expect(isImeComposingEvent({ key: 'Escape', keyCode: 229 })).toBe(true);
     expect(isImeComposingEvent({ key: 'ArrowDown', isComposing: false, nativeEvent: { isComposing: false, keyCode: 40 } })).toBe(false);
-  });
-
-  it('enters portaled popover focus, restores trigger focus on Escape via overlay back stack, and skips stealing focus from external targets', () => {
-    const body = { tagName: 'BODY' } as unknown as HTMLElement;
-    const docEl = { tagName: 'HTML' } as unknown as HTMLElement;
-    const fakeDoc: { body: HTMLElement; documentElement: HTMLElement; activeElement: Element | null } = {
-      body,
-      documentElement: docEl,
-      activeElement: body,
-    };
-    vi.stubGlobal('document', fakeDoc);
-
-    const triggerBtn = {
-      isConnected: true,
-      disabled: false,
-      matches: () => true,
-      focus: vi.fn(() => { fakeDoc.activeElement = triggerBtn as unknown as Element; }),
-    } as unknown as HTMLElement;
-    const triggerWrapper = {
-      matches: () => false,
-      querySelector: () => triggerBtn,
-    } as unknown as HTMLElement;
-    const panel = {
-      contains: (node: Node | null) => node === (panel as unknown as Node),
-      focus: vi.fn(() => { fakeDoc.activeElement = panel as unknown as Element; }),
-    } as unknown as HTMLElement;
-    const externalModalInput = { tagName: 'INPUT' } as unknown as HTMLElement;
-
-    expect(resolveFocusableTrigger(triggerWrapper)).toBe(triggerBtn);
-
-    // 1. Focus entry moves focus into the portaled panel
-    expect(focusPopoverEntry(panel)).toBe(true);
-    expect(fakeDoc.activeElement).toBe(panel);
-
-    // 2. Escape routed via registerOverlayBackHandler closes popover and restores focus to trigger
-    let open = true;
-    const unregister = registerOverlayBackHandler(() => {
-      open = false;
-      // Simulate unmount dropping activeElement back to document.body
-      fakeDoc.activeElement = body;
-      restorePopoverFocus(panel, triggerWrapper, null);
-    });
-    expect(consumeTopOverlayBack()).toBe(true);
-    expect(open).toBe(false);
-    expect(fakeDoc.activeElement).toBe(triggerBtn);
-    expect(triggerBtn.focus).toHaveBeenCalledTimes(1);
-    unregister();
-
-    // 3. When focus has already moved to another interactive control outside the popover, do not steal focus
-    fakeDoc.activeElement = externalModalInput;
-    expect(shouldRestorePopoverFocus(fakeDoc.activeElement, panel)).toBe(false);
-    expect(restorePopoverFocus(panel, triggerWrapper, triggerBtn)).toBe(false);
-    expect(fakeDoc.activeElement).toBe(externalModalInput);
   });
 });
 

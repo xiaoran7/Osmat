@@ -389,19 +389,32 @@ describe('WCAG 2.2 SC 1.4.13 composer hover tooltip primitive', () => {
   it('ContextUsageButton wires triggerRef and panelRef for keyboard open, popover focus entry, and focus restore on close while preserving useHoverTooltip', () => {
     const body = { tagName: 'BODY', nodeType: 1 } as unknown as HTMLElement;
     const docEl = { tagName: 'HTML', style: { zoom: '' } } as unknown as HTMLElement;
-    const fakeDoc: { body: HTMLElement; documentElement: HTMLElement; activeElement: Element | null } = {
+    const fakeDoc: {
+      body: HTMLElement;
+      documentElement: HTMLElement;
+      activeElement: Element | null;
+      addEventListener: () => void;
+      removeEventListener: () => void;
+    } = {
       body,
       documentElement: docEl,
       activeElement: body,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
     };
     vi.stubGlobal('document', fakeDoc);
     const triggerNode = {
+      tagName: 'BUTTON',
       isConnected: true,
       disabled: false,
       matches: (sel: string) => sel.includes('button') || sel === ':focus-visible',
       focus: vi.fn(() => { fakeDoc.activeElement = triggerNode as unknown as Element; }),
     } as unknown as HTMLButtonElement;
     const panelNode = {
+      hasAttribute: (name: string) => name === 'tabindex',
+      querySelectorAll: () => [],
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
       contains: (node: Node | null) => node === (panelNode as unknown as Node),
       focus: vi.fn(() => { fakeDoc.activeElement = panelNode as unknown as Element; }),
     } as unknown as HTMLDivElement;

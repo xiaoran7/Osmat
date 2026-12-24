@@ -153,7 +153,7 @@
 
 ### 2026-12-23 · 组合框与浮层无障碍 Hook
 
-- 新增共享 Hook 模块 `apps/web/src/utils/useAccessibleOverlay.ts`（`useComboboxAria`、`usePortaledPopoverFocus`），补齐 `CommandPaletteModal`、`CheckpointsModal`、`ComposerSlashAndFileMenu`、本机与 AgentHub 远端双轨输入框以及四个 `document.body` 浮层（添加上下文、权限、上下文占用、Agent 选择器）的 WCAG 2.2 组合框语义、分组 `role="listbox"` 结构、`aria-pressed` 状态、键盘导航与焦点进出恢复，并补充行为单元测试。
+- 新增共享无障碍工具 `apps/web/src/utils/useAccessibleOverlay.ts`（`useComboboxAria`、`isImeComposingEvent`）并统一复用于 `#253` 的 `useComposerPopoverFocus` 焦点管理（补齐 `ContextUsageButton`、容器 `tabIndex={-1}` 回退及 IME 组合态守卫），补齐 `CommandPaletteModal`、`CheckpointsModal`、`ComposerSlashAndFileMenu`、本机与 AgentHub 远端双轨输入框及 Agent 选择器 `role="listbox"` 的 WCAG 2.2 组合框语义、分组结构与 `aria-pressed` 状态，并补充行为单元测试。
 
 ### 2026-12-23 · Harness 结构化确定性检查点提取与行边界结转
 
