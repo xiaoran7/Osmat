@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `@osmat/mobile-bridge` 的 `replaySkillWithBoundedRepair` 仅在 `assert_app_state` 步骤内校验前台包名的问题：在步骤循环前统一执行前台包名 fail-closed 守卫，拦截 `music_switch`、`smart_shopping`、`course_watch` 及空步骤技能在前台包名不匹配时的越界回放，同时保持预置技能步骤索引与无遥测/匹配回放行为不变。
+
 - 加固 QuickJS-WASI codemode 桥接与 `GUEST_PRELUDE`（`quickjs-runner.ts`）：在 `__osmatBridge` 为 `text()` 增加 256 KiB UTF-8 字节与 2,048 条目硬上限、为 `call` 增加即时 `maxToolCalls` 队列上限与 256 KiB `argsJson` 载荷上限（超限即抛出 `RangeError`）；修复 `initialStore` 未序列化导致 `load()` 触发 `SyntaxError` 的问题；在分发宿主工具前校验解析后参数为普通对象，拒绝 `null`、原始值与数组并返回 `TypeError: Tool <name> arguments must be a plain object`。
 
 - 发版归档与桌面 Hub 打包加固（`scripts/release-sync.mjs`、`scripts/bundle-desktop-hub.mjs`）：`archiveDeliverables` 新增内嵌版本新鲜度校验（归档与清理旧包前先验证 `hub/osmat-hub.mjs` 与双 ABI Android APK `AndroidManifest.xml` 匹配 `package.json` 版本），计算字节大小与 64 位小写十六进制 SHA-256，校验后以临时文件重命名方式原子写入并回读验证 `latest.json`，验证通过后再清理旧 `Osmat-v*` 安装包；`--windows-only` 安全保留同版本且磁盘校验一致的 Android 资产条目，并在 `latest.json` 指向已删或失配 APK 时快速失败；`readConfiguredReleaseBase` 支持剥离可选前导 `export ` 前缀与未加引号行内 `#` 注释（保留单/双引号内 `#`）；`bundle-desktop-hub.mjs` 拷贝 `playwright-core` 前先清理双目标目录残留文件，且默认强制要求 `target/release/osmat-win-driver.exe`（仅显式传 `--allow-debug-driver` 或 `OSMAT_ALLOW_DEBUG_DRIVER=1` 允许回退调试驱动）。

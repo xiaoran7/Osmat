@@ -454,6 +454,75 @@ describe('@osmat/mobile-bridge — Cross-Resolution Bounded Replay & Signed Migr
     expect(driftMismatch.repairsUsed).toBe(0);
   });
 
+  it('enforces pre-loop foreground package guard before step 0 for preset and empty-step skills', () => {
+    const presets = getPresetMobileSkills();
+    const guardedIds = ['music_switch', 'smart_shopping', 'course_watch'] as const;
+
+    for (const scenarioId of guardedIds) {
+      const skill = presets.find((item) => item.scenarioId === scenarioId)!;
+      const mismatched = replaySkillWithBoundedRepair({
+        skill,
+        targetWidth: 720,
+        targetHeight: 1280,
+        actualForegroundPackage: 'com.eg.android.AlipayGphone',
+      });
+      expect(mismatched.ok).toBe(false);
+      expect(mismatched.failClosedAborted).toBe(true);
+      expect(mismatched.abortReason).toBe('PACKAGE_MISMATCH_FAIL_CLOSED');
+      expect(mismatched.repairsUsed).toBe(0);
+      expect(mismatched.cashierHandoffTriggered).toBe(false);
+      expect(mismatched.steps).toHaveLength(1);
+      expect(mismatched.steps[0]).toMatchObject({
+        stepIndex: 0,
+        op: 'assert_app_state',
+        target: skill.targetPackage,
+        status: 'aborted_fail_closed',
+        repairAttempted: false,
+      });
+
+      const matched = replaySkillWithBoundedRepair({
+        skill,
+        targetWidth: 720,
+        targetHeight: 1280,
+        actualForegroundPackage: skill.targetPackage,
+      });
+      expect(matched.ok).toBe(true);
+      expect(matched.failClosedAborted).toBe(false);
+      expect(matched.abortReason).toBeUndefined();
+      expect(matched.steps).toHaveLength(skill.steps.length);
+
+      const withoutTelemetry = replaySkillWithBoundedRepair({
+        skill,
+        targetWidth: 720,
+        targetHeight: 1280,
+      });
+      expect(withoutTelemetry.ok).toBe(true);
+      expect(withoutTelemetry.failClosedAborted).toBe(false);
+      expect(withoutTelemetry.steps).toHaveLength(skill.steps.length);
+    }
+
+    const emptyStepsSkill = { ...presets[0]!, steps: [] };
+    const emptyMismatch = replaySkillWithBoundedRepair({
+      skill: emptyStepsSkill,
+      targetWidth: 720,
+      targetHeight: 1280,
+      actualForegroundPackage: 'com.eg.android.AlipayGphone',
+    });
+    expect(emptyMismatch.ok).toBe(false);
+    expect(emptyMismatch.failClosedAborted).toBe(true);
+    expect(emptyMismatch.abortReason).toBe('PACKAGE_MISMATCH_FAIL_CLOSED');
+    expect(emptyMismatch.repairsUsed).toBe(0);
+    expect(emptyMismatch.cashierHandoffTriggered).toBe(false);
+    expect(emptyMismatch.steps).toHaveLength(1);
+    expect(emptyMismatch.steps[0]).toMatchObject({
+      stepIndex: 0,
+      op: 'assert_app_state',
+      target: emptyStepsSkill.targetPackage,
+      status: 'aborted_fail_closed',
+      repairAttempted: false,
+    });
+  });
+
   it('verifies signed offline migration handoff, commits alarms atomically, forces immutable local_only=true, and fails closed on tamper/commit error', () => {
     let commitOrder = 0;
     const verified = verifySignedMigrationHandoff({
