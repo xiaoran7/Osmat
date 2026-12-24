@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Web 远端输入框附件稳健性：`AgentHubComposer` 改为通过 `WeakMap` 分配稳定客户端 ID 并同步更新 `attachmentsRef.current`，修复连点移除附件误删相邻项及移除后立即重传触发误报 10 MiB 超限的问题；共用 `composerAttachmentIntake.ts` 的 `inferImageMediaType`，使 Android SAF 与桌面拖入的空 MIME 光栅图片（`.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`）正常识别并渲染缩略图预览。
+
 ### 2026-12-23 · 启动本地存储形状守卫与引导错误恢复
 
 - 加固 `readLocalJson()` 运行时类型校验（按 `fallback` 区分数组、非空纯对象、原始类型与允许 `null` 的调用方），遇损坏 JSON 或类型不匹配时打印带键名的 `console.warn` 并回退默认值，读取期间不删除或覆盖原始 `localStorage` 条目。
