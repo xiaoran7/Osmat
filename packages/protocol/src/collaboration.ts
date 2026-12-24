@@ -97,6 +97,11 @@ export type WorktreeSlotStatus =
   | 'removed'
   | 'error';
 
+export interface WorktreeConflictIntent {
+  relPath: string;
+  summaries: string[];
+}
+
 export interface WorktreeSlotRecord {
   slotId: string;
   repoKey: string;
@@ -117,6 +122,7 @@ export interface WorktreeSlotRecord {
   additions: number;
   deletions: number;
   conflictFiles?: string[];
+  conflictIntents?: WorktreeConflictIntent[];
   lastError?: string;
   createdAt: string;
   updatedAt: string;
@@ -139,7 +145,7 @@ export interface WorktreeMergeResult {
   mergedCommit?: string;
   baseBranch?: string;
   conflictFiles?: string[];
-  conflictIntents?: Array<{ relPath: string; summaries: string[] }>;
+  conflictIntents?: WorktreeConflictIntent[];
   decisionRecorded?: WorkspaceDecisionRecord;
   cleanedUp: boolean;
   code?: string;

@@ -604,6 +604,7 @@ export type RunStreamSseEvent =
       sessionId: string;
       turn: number;
       message: string;
+      code?: string;
       aborted?: boolean;
     };
 
