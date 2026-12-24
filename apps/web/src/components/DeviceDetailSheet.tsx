@@ -16,6 +16,7 @@ import {
   getTelemetryFreshness,
 } from '../lib/remoteDesktopClient';
 import type { ActiveDeviceDetailTarget, RemoteDesktopStore } from '../state/useRemoteDesktopStore';
+import { useNativeModalDialog } from '../utils/useNativeModalDialog';
 import {
   IconAlertFence,
   IconCheck,
@@ -27,7 +28,6 @@ import {
   IconPlug,
   IconRefresh,
 } from './Icons';
-import { registerOverlayBackHandler } from './Primitives';
 
 export interface DeviceDetailSheetProps {
   target: ActiveDeviceDetailTarget | null;
@@ -240,21 +240,7 @@ export function DeviceDetailSheet({
     };
   }, [activeReceivedAtMs, activeSnapshot, hasTarget, loadTelemetry, targetIsLocalHost, targetOnline, targetRunnerId]);
 
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (hasTarget) {
-      if (!dialog.open) {
-        if (typeof dialog.showModal === 'function') {
-          dialog.showModal();
-        } else {
-          dialog.setAttribute('open', '');
-        }
-      }
-    } else if (dialog.open) {
-      dialog.close();
-    }
-  }, [hasTarget]);
+  useNativeModalDialog(dialogRef, hasTarget, onClose);
 
   useEffect(() => {
     if (!hasTarget) {
@@ -274,43 +260,6 @@ export function DeviceDetailSheet({
       abortRef.current = null;
     };
   }, [applySnapshot, hasTarget, loadTelemetry]);
-
-  useEffect(() => {
-    if (!target) return;
-    return registerOverlayBackHandler(() => onClose());
-  }, [onClose, target]);
-
-  // Mandatory fallback for browsers without `<dialog closedby="any">` support (Safari).
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog || !target) return;
-    if ('closedBy' in HTMLDialogElement.prototype) return;
-    let pointerDownOutside = false;
-    const isOutside = (clientX: number, clientY: number) => {
-      const rect = dialog.getBoundingClientRect();
-      return (
-        clientY < rect.top ||
-        clientY > rect.top + rect.height ||
-        clientX < rect.left ||
-        clientX > rect.left + rect.width
-      );
-    };
-    const onPointerDown = (event: PointerEvent) => {
-      pointerDownOutside = event.target === dialog && isOutside(event.clientX, event.clientY);
-    };
-    const onBackdropClick = (event: MouseEvent) => {
-      const shouldClose =
-        pointerDownOutside && event.target === dialog && isOutside(event.clientX, event.clientY);
-      pointerDownOutside = false;
-      if (shouldClose) dialog.close();
-    };
-    dialog.addEventListener('pointerdown', onPointerDown);
-    dialog.addEventListener('click', onBackdropClick);
-    return () => {
-      dialog.removeEventListener('pointerdown', onPointerDown);
-      dialog.removeEventListener('click', onBackdropClick);
-    };
-  }, [target]);
 
   if (!target) {
     return (
@@ -355,7 +304,6 @@ export function DeviceDetailSheet({
       ref={dialogRef}
       className="dev-detail-dialog"
       aria-labelledby={titleId}
-      onClose={onClose}
       {...({ closedby: 'any' } as Record<string, unknown>)}
     >
       <div className="dev-detail-sheet">

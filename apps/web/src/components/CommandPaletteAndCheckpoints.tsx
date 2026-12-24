@@ -5,7 +5,7 @@
  */
 import {
   useEffect, useLayoutEffect, useMemo, useRef, useState,
-  type KeyboardEvent as ReactKeyboardEvent, type RefObject,
+  type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import { useI18n } from '../i18n/messages';
 import { getAgentBrandMeta } from '../lib/agenthubSessionTree';
@@ -21,52 +21,13 @@ import type { OsmatProductStore } from '../types/product';
 import type { PrimaryStageId } from '../utils/experienceContinuity';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
 import { isImeComposingEvent, useComboboxAria } from '../utils/useAccessibleOverlay';
+import { useNativeModalDialog } from '../utils/useNativeModalDialog';
 import {
   IconChat, IconClose, IconDownload, IconLayers, IconMonitor, IconMoon, IconPhone,
   IconPlus, IconRefresh, IconSliders, IconSpark, IconSun, IconTerminal,
 } from './Icons';
 import { resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
 import { highlightMatch } from './TimelineToolGroupCard';
-
-function useSyncedModalDialog(
-  dialogRef: RefObject<HTMLDialogElement | null>,
-  open: boolean,
-  onClose: () => void
-) {
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    else if (!open && dialog.open) dialog.close();
-  }, [dialogRef, open]);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    const handleClose = () => { dialog.returnValue = ''; onClose(); };
-    dialog.addEventListener('close', handleClose);
-
-    let pressedOutside = false;
-    const isOutside = (e: PointerEvent) => {
-      const r = dialog.getBoundingClientRect();
-      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-    };
-    let onDown: ((e: PointerEvent) => void) | undefined;
-    let onUp: ((e: PointerEvent) => void) | undefined;
-    if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
-      onDown = (e: PointerEvent) => { pressedOutside = e.target === dialog && isOutside(e); };
-      onUp = (e: PointerEvent) => { if (pressedOutside && isOutside(e)) dialog.close(); pressedOutside = false; };
-      dialog.addEventListener('pointerdown', onDown);
-      dialog.addEventListener('pointerup', onUp);
-    }
-
-    return () => {
-      dialog.removeEventListener('close', handleClose);
-      if (onDown) dialog.removeEventListener('pointerdown', onDown);
-      if (onUp) dialog.removeEventListener('pointerup', onUp);
-    };
-  }, [dialogRef, onClose]);
-}
 
 export type PaletteGroupKey = 'remote' | 'pages' | 'actions' | 'sessions' | 'messages' | 'skills';
 export type PaletteCapBucket = 'remoteSessions' | 'localSessions';
@@ -151,7 +112,9 @@ export function CommandPaletteModal({
   const [activeIdx, setActiveIdx] = useState<number>(0);
   const [messageHits, setMessageHits] = useState<SessionSearchHit[]>([]);
 
-  useSyncedModalDialog(dialogRef, store.commandPaletteOpen, () => store.setCommandPaletteOpen(false));
+  useNativeModalDialog(dialogRef, store.commandPaletteOpen, () => store.setCommandPaletteOpen(false), {
+    resetReturnValue: true,
+  });
 
   useEffect(() => {
     if (!store.commandPaletteOpen) {
@@ -499,7 +462,9 @@ export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
   const [scope, setScope] = useState<'session' | 'all'>('session');
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  useSyncedModalDialog(dialogRef, store.checkpointsModalOpen, () => store.setCheckpointsModalOpen(false));
+  useNativeModalDialog(dialogRef, store.checkpointsModalOpen, () => store.setCheckpointsModalOpen(false), {
+    resetReturnValue: true,
+  });
 
   const sessionId = store.activeSession?.sessionId ?? '';
   const sessionList = useMemo(

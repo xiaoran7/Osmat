@@ -8,8 +8,8 @@ import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } fr
 import type { DovetChannelAccent, DovetChannelKind, DovetChannelUpsertInput, DovetMessageItem } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { buildDovetFileProxyUrl } from '../lib/dovetPluginClient';
+import { useNativeModalDialog } from '../utils/useNativeModalDialog';
 import { IconClose, IconDownload, IconPlus, IconSpark, IconTrash } from './Icons';
-import { registerOverlayBackHandler } from './Primitives';
 
 function NativeLightDismissDialog({
   open,
@@ -25,63 +25,7 @@ function NativeLightDismissDialog({
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement | null>(null);
-
-  useEffect(() => {
-    const dialog = ref.current;
-    if (!dialog) return;
-    if (open) {
-      if (!dialog.open) dialog.showModal();
-    } else if (dialog.open) {
-      dialog.close();
-    }
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    return registerOverlayBackHandler(() => {
-      const dialog = ref.current;
-      if (dialog?.open) dialog.close();
-      else onClose();
-    });
-  }, [onClose, open]);
-
-  useEffect(() => {
-    const dialog = ref.current;
-    if (!dialog) return;
-    const onNativeClose = () => onClose();
-    dialog.addEventListener('close', onNativeClose);
-
-    // Mandatory fallback for browsers without native <dialog closedby="any"> (e.g. Safari)
-    const supportsClosedBy = typeof HTMLDialogElement !== 'undefined' && 'closedBy' in HTMLDialogElement.prototype;
-    let pointerDownOutside = false;
-    const isOutside = (clientX: number, clientY: number) => {
-      const rect = dialog.getBoundingClientRect();
-      return (
-        clientY < rect.top ||
-        clientY > rect.top + rect.height ||
-        clientX < rect.left ||
-        clientX > rect.left + rect.width
-      );
-    };
-    const onPointerDown = (event: PointerEvent) => {
-      if (supportsClosedBy) return;
-      pointerDownOutside = event.target === dialog && isOutside(event.clientX, event.clientY);
-    };
-    const onBackdropClick = (event: MouseEvent) => {
-      if (supportsClosedBy) return;
-      const shouldClose =
-        pointerDownOutside && event.target === dialog && isOutside(event.clientX, event.clientY);
-      pointerDownOutside = false;
-      if (shouldClose) dialog.close();
-    };
-    dialog.addEventListener('pointerdown', onPointerDown);
-    dialog.addEventListener('click', onBackdropClick);
-    return () => {
-      dialog.removeEventListener('close', onNativeClose);
-      dialog.removeEventListener('pointerdown', onPointerDown);
-      dialog.removeEventListener('click', onBackdropClick);
-    };
-  }, [onClose]);
+  useNativeModalDialog(ref, open, onClose);
 
   return (
     <dialog

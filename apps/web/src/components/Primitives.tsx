@@ -20,8 +20,14 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { triggerTactileFeedback, useHoverIntent } from '../utils/interactionPhysics';
+import {
+  consumeTopOverlayBack,
+  hasActiveOverlayBack,
+  registerOverlayBackHandler,
+} from '../utils/overlayBackStack';
 import { syncDesktopWindowTheme } from '../utils/tauriHostBridge';
 import { useBottomSheetPhysics } from '../utils/useBottomSheetPhysics';
+import { useNativeModalDialog } from '../utils/useNativeModalDialog';
 import { DetailHelpToggletip } from './DetailHelpTip';
 import { IconChevronRight, IconClose, IconMoon, IconSun } from './Icons';
 
@@ -86,28 +92,9 @@ export function applyOsmatTheme(mode: OsmatThemeMode): 'light' | 'dark' {
 }
 
 /* ==========================================================================
-   0. Global Overlay Back-Stack (Android Hardware Back closes top BottomSheet)
+   0. Global Overlay Back-Stack (re-exported from utils/overlayBackStack)
    ========================================================================== */
-const overlayBackStack: Array<() => void> = [];
-
-export function registerOverlayBackHandler(onClose: () => void): () => void {
-  overlayBackStack.push(onClose);
-  return () => {
-    const idx = overlayBackStack.lastIndexOf(onClose);
-    if (idx !== -1) overlayBackStack.splice(idx, 1);
-  };
-}
-
-export function hasActiveOverlayBack(): boolean {
-  return overlayBackStack.length > 0;
-}
-
-export function consumeTopOverlayBack(): boolean {
-  const top = overlayBackStack.at(-1);
-  if (!top) return false;
-  top();
-  return true;
-}
+export { consumeTopOverlayBack, hasActiveOverlayBack, registerOverlayBackHandler };
 
 /* ==========================================================================
    1. Hermes-Twin `SegmentedControl<T>` (Recessed Pill Track + Raised Thumb)
@@ -534,63 +521,7 @@ export function ModalDialog({
   children: ReactNode;
 }) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    else if (!open && dialog.open) dialog.close();
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    return registerOverlayBackHandler(() => {
-      const dialog = dialogRef.current;
-      if (dialog?.open) dialog.close();
-      else onCloseRef.current();
-    });
-  }, [open]);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    const handleClose = () => onCloseRef.current();
-    dialog.addEventListener('close', handleClose);
-
-    let onPointerDown: ((event: PointerEvent) => void) | undefined;
-    let onClick: ((event: MouseEvent) => void) | undefined;
-    if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
-      let pointerDownOutside = false;
-      const isOutside = (clientX: number, clientY: number) => {
-        const rect = dialog.getBoundingClientRect();
-        return (
-          clientY < rect.top ||
-          clientY > rect.top + rect.height ||
-          clientX < rect.left ||
-          clientX > rect.left + rect.width
-        );
-      };
-      onPointerDown = (event: PointerEvent) => {
-        pointerDownOutside = event.target === dialog && isOutside(event.clientX, event.clientY);
-      };
-      onClick = (event: MouseEvent) => {
-        const shouldClose =
-          pointerDownOutside && event.target === dialog && isOutside(event.clientX, event.clientY);
-        pointerDownOutside = false;
-        if (shouldClose) dialog.close();
-      };
-      dialog.addEventListener('pointerdown', onPointerDown);
-      dialog.addEventListener('click', onClick);
-    }
-
-    return () => {
-      dialog.removeEventListener('close', handleClose);
-      if (onPointerDown) dialog.removeEventListener('pointerdown', onPointerDown);
-      if (onClick) dialog.removeEventListener('click', onClick);
-    };
-  }, []);
+  useNativeModalDialog(dialogRef, open, onClose);
 
   return (
     <dialog
