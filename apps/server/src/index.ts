@@ -53,7 +53,7 @@ import { handleOsmatM3Route } from './routes-m3.js';
 import { handleOsmatM4Route } from './routes-m4.js';
 import { handleOsmatProductRoute } from './routes-product.js';
 import { CollabRuntime, handleCollabRoute } from './routes-collab.js';
-import { HttpPayloadError, SERVER_VERSION, enforceCookieFreeOriginSafety, handleOsmatV2Route, isAllowedLocalOrTauriOrigin, isAllowedRequestHost, isApiTokenAuthorized, readJsonBody, sendJson } from './routes-v2.js';
+import { HttpPayloadError, SERVER_VERSION, enforceCookieFreeOriginSafety, handleOsmatV2Route, invalidateMagpieDiscoveryCache, isAllowedLocalOrTauriOrigin, isAllowedRequestHost, isApiTokenAuthorized, readJsonBody, sendJson } from './routes-v2.js';
 import { OsmatHubStore, computeCanonicalSha256, normalizeCreateRunInput, type OsmatHubEvent, type StoredRunRecord } from './store.js';
 import { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 import { NodeWorkspaceOperations } from './workspace-ops.js';
@@ -498,7 +498,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
       }
 
       const invalidatePromptCache = () => { productStore.promptCache.invalidateAll(); invalidatePreviewPromptCache(productStore.promptCache); };
-      if (await handleMagpiePluginRoute(req, res, reqUrl, { magpiePluginStore, fetchImpl: options.fetchImpl, onConfigChanged: invalidatePromptCache })) return;
+      if (await handleMagpiePluginRoute(req, res, reqUrl, { magpiePluginStore, fetchImpl: options.fetchImpl, onConfigChanged: () => { invalidatePromptCache(); invalidateMagpieDiscoveryCache(store); } })) return;
       if (await handleCollabRoute(req, res, reqUrl, collab)) return;
       if (await handleDovetPluginRoute(req, res, reqUrl, { dovetPluginStore, workspace, workspaceBrowser, dataDir: options.dataDir, sseCleanups, fetchImpl: options.fetchImpl, onConfigChanged: invalidatePromptCache })) return;
       if (await handleEmbeddedAgentHubRoute(req, res, reqUrl, { workspaceBrowser, agentHubClient, runnerSidecar, localRunnerDirect, systemTelemetry, desktopActivity, crossDeviceBridge, productStore, store, magpieUrl: options.magpieUrl, fetchImpl: options.fetchImpl })) return;

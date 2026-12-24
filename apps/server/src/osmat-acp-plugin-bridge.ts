@@ -117,6 +117,7 @@ export function buildOsmatAcpBridgeScript(version: string, defaultDataDir: strin
   const safeDataDir = JSON.stringify(defaultDataDir);
   const safeVersion = JSON.stringify(version);
   return `// Osmat Built-in ACP v1.0 Bridge for osmat-runner (Author: Tanner)
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -211,6 +212,83 @@ const addPrefix = (sid) => (typeof sid === 'string' && sid.startsWith('osmat_') 
 
 ${buildAcpBridgeRedactionSnippet()}
 
+function normalizeHistoryStatus(status, isError) {
+  if (isError === true) return 'failed';
+  const s = typeof status === 'string' ? status.trim().toLowerCase() : '';
+  if (s === 'failed' || s === 'blocked' || s === 'error') return 'failed';
+  if (s === 'running' || s === 'in_progress' || s === 'pending') return 'running';
+  return 'completed';
+}
+
+function formatToolEntryContent(entry) {
+  const rawContent = typeof entry?.content === 'string' ? entry.content : '';
+  if (entry?.kind === 'tool_call' && !rawContent.trim() && entry?.toolInput !== undefined) {
+    const serialized = typeof entry.toolInput === 'string' ? entry.toolInput : JSON.stringify(entry.toolInput);
+    return formatToolContentForAcp(entry.toolName, serialized);
+  }
+  return formatToolContentForAcp(entry?.toolName, rawContent);
+}
+
+async function abortOwnedRun(runId, rec) {
+  const cleanRunId = typeof runId === 'string' ? runId.trim() : '';
+  if (!cleanRunId) return false;
+  if (rec?.abortedRunIds?.has(cleanRunId)) return true;
+  const pending = rec?.abortInFlight?.get(cleanRunId);
+  if (pending) return pending;
+  const task = (async () => {
+    try {
+      const r = await hubFetch('/v1/runs/' + encodeURIComponent(cleanRunId) + '/abort', { method: 'POST' }, 2000);
+      if (r.ok) {
+        rec?.abortedRunIds?.add(cleanRunId);
+        return true;
+      }
+    } catch { /* ignore */ }
+    return false;
+  })();
+  rec?.abortInFlight?.set(cleanRunId, task);
+  try {
+    return await task;
+  } finally {
+    if (rec?.abortInFlight?.get(cleanRunId) === task) {
+      rec.abortInFlight.delete(cleanRunId);
+    }
+  }
+}
+
+async function cancelActiveRun(sid, rec, immediate = false) {
+  rec.cancelled = true;
+  if (rec.runId) {
+    if (rec.headerAbortTimer) { clearTimeout(rec.headerAbortTimer); rec.headerAbortTimer = null; }
+    try {
+      await abortOwnedRun(rec.runId, rec);
+    } finally {
+      rec.ac.abort();
+    }
+    return;
+  }
+  if (immediate) {
+    if (rec.headerAbortTimer) { clearTimeout(rec.headerAbortTimer); rec.headerAbortTimer = null; }
+    try {
+      await abortOwnedRun(rec.requestedRunId, rec);
+    } finally {
+      rec.ac.abort();
+    }
+    return;
+  }
+  await abortOwnedRun(rec.requestedRunId, rec);
+  if (!rec.runId && activeRuns.get(sid) === rec && !rec.headerAbortTimer) {
+    rec.headerAbortTimer = setTimeout(() => {
+      rec.headerAbortTimer = null;
+      if (!rec.runId && activeRuns.get(sid) === rec) {
+        void abortOwnedRun(rec.requestedRunId, rec).finally(() => {
+          rec.ac.abort();
+        });
+      }
+    }, 1500);
+    rec.headerAbortTimer.unref?.();
+  }
+}
+
 async function registerSessionWorkspace(cwd) {
   const r = await hubFetch('/v1/workspaces/register', {
     method: 'POST',
@@ -303,15 +381,38 @@ async function handleRequest(req) {
       for (const entry of entries) {
         if (!entry) continue;
         const role = entry.kind === 'message' ? entry.role : entry.kind;
-        if ((role === 'user' || role === 'assistant') && entry.content && entry.toolStatus !== 'failed') {
-          items.push({ role, kind: 'message', title: '', text: entry.content, status: 'completed' });
-        } else if (entry.kind === 'tool_call' || entry.kind === 'tool_result') {
+        if (role === 'assistant' && typeof entry.thinking === 'string' && entry.thinking) {
           items.push({
+            ...(typeof entry.id === 'string' && entry.id ? { id: entry.id + '_th' } : {}),
+            role: 'assistant',
+            kind: 'thinking',
+            text: entry.thinking,
+            content: entry.thinking,
+            status: 'completed',
+          });
+        }
+        if ((role === 'user' || role === 'assistant') && entry.content && entry.toolStatus !== 'failed') {
+          items.push({
+            ...(typeof entry.id === 'string' && entry.id ? { id: entry.id } : {}),
+            role,
+            kind: 'message',
+            text: entry.content,
+            content: entry.content,
+            status: 'completed',
+          });
+        } else if (entry.kind === 'tool_call' || entry.kind === 'tool_result') {
+          const text = formatToolEntryContent(entry);
+          const toolLabel = entry.toolName || 'tool';
+          items.push({
+            ...(typeof entry.id === 'string' && entry.id ? { id: entry.id } : {}),
             role: 'tool',
-            kind: entry.kind,
-            title: entry.toolName || 'tool',
-            text: formatToolContentForAcp(entry.toolName, entry.content || ''),
-            status: entry.toolStatus || 'completed',
+            kind: 'tool',
+            label: toolLabel,
+            title: toolLabel,
+            toolName: entry.toolName,
+            text,
+            content: text,
+            status: normalizeHistoryStatus(entry.toolStatus, entry.isError),
           });
         }
       }
@@ -353,25 +454,17 @@ async function handleRequest(req) {
     bumpCancelGeneration(sid);
     const rec = activeRuns.get(sid);
     if (rec) {
-      rec.cancelled = true;
-      if (rec.runId) {
-        if (!rec.abortSent) {
-          rec.abortSent = true;
-          await hubFetch('/v1/runs/' + encodeURIComponent(rec.runId) + '/abort', { method: 'POST' }, 2000).catch(() => {});
-        }
-        rec.ac.abort();
-      } else if (!rec.headerAbortTimer) {
-        rec.headerAbortTimer = setTimeout(() => {
-          if (!rec.runId) rec.ac.abort();
-        }, 1500);
-        rec.headerAbortTimer.unref?.();
-      }
+      await cancelActiveRun(sid, rec);
     }
     if (req.id !== undefined) sendRes(id, { cancelled: true, stopReason: 'cancelled', sessionId: addPrefix(sid) });
     return;
   }
   if (method === 'session/prompt') {
-    const sid = stripPrefix(params.sessionId || params.session_id || '');
+    const rawWireSid = typeof params.sessionId === 'string' && params.sessionId.trim()
+      ? params.sessionId.trim()
+      : (typeof params.session_id === 'string' && params.session_id.trim() ? params.session_id.trim() : '');
+    const sid = stripPrefix(rawWireSid);
+    const wireSid = rawWireSid || addPrefix(sid);
     const prompt = extractPromptText(params);
     const effort = typeof params._meta?.effort === 'string' ? params._meta.effort.trim() : '';
     if (!sid || !prompt) { sendErr(id, -32602, 'sessionId and prompt are required'); return; }
@@ -392,15 +485,17 @@ async function handleRequest(req) {
       return;
     }
     const ac = new AbortController();
-    const runState = { ac, runId: '', cancelled: false, abortSent: false, headerAbortTimer: null };
+    const requestedRunId = 'run_acp_' + randomUUID().replace(/-/g, '').slice(0, 12);
+    const runState = { ac, requestedRunId, runId: '', cancelled: false, abortedRunIds: new Set(), abortInFlight: new Map(), headerAbortTimer: null };
     activeRuns.set(sid, runState);
     const toolNamesByCallId = new Map();
-    const pushUpdate = (sessionUpdate, extra) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: addPrefix(sid), update: { sessionUpdate, ...extra } } });
+    const pushUpdate = (sessionUpdate, extra) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: wireSid, update: { sessionUpdate, ...extra } } });
     try {
       const r = await hubFetch('/v1/runs/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
         body: JSON.stringify({
+          runId: requestedRunId,
           sessionId: sid,
           prompt,
           contextPolicy: params.contextPolicy,
@@ -415,10 +510,9 @@ async function handleRequest(req) {
       }, 0);
       runState.runId = (r.headers.get('x-osmat-run-id') || '').trim();
       if (runState.headerAbortTimer) { clearTimeout(runState.headerAbortTimer); runState.headerAbortTimer = null; }
-      if (runState.cancelled || ac.signal.aborted || (cancelGenerations.get(sid) || 0) !== expectedCancelGen) {
-        if (runState.runId && !runState.abortSent) {
-          runState.abortSent = true;
-          await hubFetch('/v1/runs/' + encodeURIComponent(runState.runId) + '/abort', { method: 'POST' }, 2000).catch(() => {});
+      if (stdinClosed || runState.cancelled || ac.signal.aborted || (cancelGenerations.get(sid) || 0) !== expectedCancelGen) {
+        if (runState.runId) {
+          await abortOwnedRun(runState.runId, runState);
         }
         try { await r.body?.cancel(); } catch {}
         ac.abort();
@@ -430,81 +524,97 @@ async function handleRequest(req) {
       let buf = '';
       let evName = '';
       let abortedExternally = false;
+      const processSseLine = async (rawLine) => {
+        const line = rawLine.trimEnd();
+        if (!line) { evName = ''; return; }
+        if (line.startsWith('event:')) { evName = line.slice(6).trim(); return; }
+        if (!line.startsWith('data:')) return;
+        let payload = null;
+        try { payload = JSON.parse(line.slice(5).trim()); } catch { return; }
+        const evType = evName || String(payload?.type || '');
+        if (evType === 'text_delta' || evType === 'delta') {
+          const text = typeof payload?.delta === 'string' ? payload.delta : typeof payload?.text === 'string' ? payload.text : '';
+          if (text) pushUpdate('agent_message_chunk', { content: { type: 'text', text } });
+        } else if (evType === 'thinking_delta' || evType === 'thinking') {
+          const text = typeof payload?.delta === 'string' ? payload.delta : typeof payload?.text === 'string' ? payload.text : '';
+          if (text) pushUpdate('agent_thought_chunk', { content: { type: 'text', text } });
+        } else if (evType === 'tool_start' || evType === 'tool_end') {
+          const toolCallId = payload.toolCallId || payload.callId || payload.id || 'tool';
+          if (evType === 'tool_start') {
+            if (typeof payload.toolName === 'string' && payload.toolName.trim()) {
+              toolNamesByCallId.set(toolCallId, payload.toolName.trim());
+            }
+            pushUpdate('tool_call', { toolCallId, title: payload.toolName || 'tool', status: 'in_progress' });
+          } else {
+            const resolvedToolName = (typeof payload.toolName === 'string' && payload.toolName.trim())
+              ? payload.toolName.trim()
+              : (toolNamesByCallId.get(toolCallId) || '');
+            toolNamesByCallId.delete(toolCallId);
+            const rawText = String(payload.outputPreview || payload.preview || payload.output || '');
+            const text = formatToolContentForAcp(resolvedToolName, rawText);
+            pushUpdate('tool_call_update', {
+              toolCallId, status: payload.isError || payload.ok === false ? 'failed' : 'completed',
+              content: [{ type: 'content', content: { type: 'text', text } }],
+            });
+          }
+        } else if (evType === 'approval_needed') {
+          const approvalId = typeof payload?.approvalId === 'string' ? payload.approvalId.trim() : '';
+          if (approvalId && !runState.cancelled && !ac.signal.aborted) {
+            const toolName = typeof payload?.toolName === 'string' && payload.toolName.trim() ? payload.toolName.trim() : 'tool';
+            const code = typeof payload?.code === 'string' && payload.code.trim() ? payload.code.trim() : 'APPROVAL_REQUIRED';
+            const resolvedRunId = runState.runId || (typeof payload?.runId === 'string' ? payload.runId.trim() : '');
+            try {
+              const denyRes = await hubFetch('/v1/approvals/' + encodeURIComponent(approvalId), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  approved: false,
+                  sessionId: sid,
+                  ...(resolvedRunId ? { runId: resolvedRunId } : {}),
+                  reason: 'ACP plugin bridge does not support interactive approvals (capabilities.approvals=false); denied ' + toolName + ' (' + code + ').',
+                }),
+              }, 4000);
+              if (!denyRes.ok && denyRes.status !== 404 && denyRes.status !== 409) {
+                throw new Error('Failed to deny approval ' + approvalId + ' (HTTP ' + denyRes.status + ')');
+              }
+            } catch (denyErr) {
+              if (!runState.cancelled && !ac.signal.aborted) throw denyErr;
+            }
+          }
+        } else if (evType === 'run_error') {
+          if (payload?.aborted === true) {
+            abortedExternally = true;
+            runState.cancelled = true;
+            return;
+          }
+          const errMsg = (typeof payload?.message === 'string' && payload.message.trim())
+            ? payload.message.trim()
+            : (typeof payload?.error === 'string' && payload.error.trim())
+              ? payload.error.trim()
+              : 'Osmat run failed';
+          throw new Error(errMsg);
+        }
+      };
       for await (const chunk of r.body) {
         buf += decoder.decode(chunk, { stream: true });
         const lines = buf.split('\\n');
         buf = lines.pop() || '';
         for (const rawLine of lines) {
-          const line = rawLine.trimEnd();
-          if (!line) { evName = ''; continue; }
-          if (line.startsWith('event:')) { evName = line.slice(6).trim(); continue; }
-          if (!line.startsWith('data:')) continue;
-          let payload = null;
-          try { payload = JSON.parse(line.slice(5).trim()); } catch { continue; }
-          const evType = evName || String(payload?.type || '');
-          if (evType === 'text_delta' || evType === 'delta') {
-            const text = typeof payload?.delta === 'string' ? payload.delta : typeof payload?.text === 'string' ? payload.text : '';
-            if (text) pushUpdate('agent_message_chunk', { content: { type: 'text', text } });
-          } else if (evType === 'thinking_delta' || evType === 'thinking') {
-            const text = typeof payload?.delta === 'string' ? payload.delta : typeof payload?.text === 'string' ? payload.text : '';
-            if (text) pushUpdate('agent_thought_chunk', { content: { type: 'text', text } });
-          } else if (evType === 'tool_start' || evType === 'tool_end') {
-            const toolCallId = payload.toolCallId || payload.callId || payload.id || 'tool';
-            if (evType === 'tool_start') {
-              if (typeof payload.toolName === 'string' && payload.toolName.trim()) {
-                toolNamesByCallId.set(toolCallId, payload.toolName.trim());
-              }
-              pushUpdate('tool_call', { toolCallId, title: payload.toolName || 'tool', status: 'in_progress' });
-            } else {
-              const resolvedToolName = (typeof payload.toolName === 'string' && payload.toolName.trim())
-                ? payload.toolName.trim()
-                : (toolNamesByCallId.get(toolCallId) || '');
-              toolNamesByCallId.delete(toolCallId);
-              const rawText = String(payload.outputPreview || payload.preview || payload.output || '');
-              const text = formatToolContentForAcp(resolvedToolName, rawText);
-              pushUpdate('tool_call_update', {
-                toolCallId, status: payload.isError || payload.ok === false ? 'failed' : 'completed',
-                content: [{ type: 'content', content: { type: 'text', text } }],
-              });
-            }
-          } else if (evType === 'approval_needed') {
-            const approvalId = typeof payload?.approvalId === 'string' ? payload.approvalId.trim() : '';
-            if (approvalId && !runState.cancelled && !ac.signal.aborted) {
-              const toolName = typeof payload?.toolName === 'string' && payload.toolName.trim() ? payload.toolName.trim() : 'tool';
-              const code = typeof payload?.code === 'string' && payload.code.trim() ? payload.code.trim() : 'APPROVAL_REQUIRED';
-              const resolvedRunId = runState.runId || (typeof payload?.runId === 'string' ? payload.runId.trim() : '');
-              try {
-                const denyRes = await hubFetch('/v1/approvals/' + encodeURIComponent(approvalId), {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    approved: false,
-                    sessionId: sid,
-                    ...(resolvedRunId ? { runId: resolvedRunId } : {}),
-                    reason: 'ACP plugin bridge does not support interactive approvals (capabilities.approvals=false); denied ' + toolName + ' (' + code + ').',
-                  }),
-                }, 4000);
-                if (!denyRes.ok && denyRes.status !== 404 && denyRes.status !== 409) {
-                  throw new Error('Failed to deny approval ' + approvalId + ' (HTTP ' + denyRes.status + ')');
-                }
-              } catch (denyErr) {
-                if (!runState.cancelled && !ac.signal.aborted) throw denyErr;
-              }
-            }
-          } else if (evType === 'run_error') {
-            if (payload?.aborted === true) {
-              abortedExternally = true;
-              runState.cancelled = true;
-              break;
-            }
-            if (typeof payload?.message === 'string') {
-              throw new Error(payload.message);
-            }
-          }
+          await processSseLine(rawLine);
+          if (abortedExternally) break;
         }
         if (abortedExternally) {
           try { await r.body.cancel(); } catch {}
           break;
+        }
+      }
+      if (!abortedExternally) {
+        buf += decoder.decode();
+        if (buf.trim()) {
+          for (const rawLine of buf.split('\\n')) {
+            await processSseLine(rawLine);
+            if (abortedExternally) break;
+          }
         }
       }
       sendRes(id, { stopReason: (ac.signal.aborted || runState.cancelled || abortedExternally) ? 'cancelled' : 'end_turn', sessionId: addPrefix(sid) });
@@ -521,39 +631,23 @@ async function handleRequest(req) {
 }
 
 let shuttingDown = false;
+let exitScheduled = false;
 function abortAllActiveRuns(exitCode) {
   stdinClosed = true;
-  if (shuttingDown && typeof exitCode !== 'number') return;
+  const immediate = typeof exitCode === 'number';
+  if (shuttingDown && !immediate) return Promise.resolve();
   shuttingDown = true;
+  const sidsToCancel = new Set([...activeRuns.keys(), ...sessionChains.keys()]);
+  for (const sid of sidsToCancel) {
+    if (sid && sid !== '__global__') bumpCancelGeneration(sid);
+  }
   const tasks = [];
   for (const [sid, rec] of activeRuns.entries()) {
-    bumpCancelGeneration(sid);
-    rec.cancelled = true;
-    if (rec.runId) {
-      if (rec.headerAbortTimer) {
-        clearTimeout(rec.headerAbortTimer);
-        rec.headerAbortTimer = null;
-      }
-      if (!rec.abortSent) {
-        rec.abortSent = true;
-        tasks.push(hubFetch('/v1/runs/' + encodeURIComponent(rec.runId) + '/abort', { method: 'POST' }, 2000).catch(() => {}));
-      }
-      rec.ac.abort();
-    } else if (typeof exitCode === 'number') {
-      if (rec.headerAbortTimer) {
-        clearTimeout(rec.headerAbortTimer);
-        rec.headerAbortTimer = null;
-      }
-      rec.ac.abort();
-    } else if (!rec.headerAbortTimer) {
-      rec.headerAbortTimer = setTimeout(() => {
-        if (!rec.runId) rec.ac.abort();
-      }, 1500);
-      rec.headerAbortTimer.unref?.();
-    }
+    tasks.push(cancelActiveRun(sid, rec, immediate).catch(() => {}));
   }
   const done = Promise.allSettled(tasks);
-  if (typeof exitCode === 'number') {
+  if (immediate && !exitScheduled) {
+    exitScheduled = true;
     const timer = setTimeout(() => process.exit(exitCode), 1600);
     timer.unref?.();
     void done.finally(() => {

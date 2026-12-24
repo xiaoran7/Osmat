@@ -140,8 +140,10 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   }, [visibleBlocks]);
 
   const sessionScopeKey = session ? `local:${session.sessionId}` : '';
+  const activeJumpTarget = store.searchJumpTarget?.sessionId === sessionId ? store.searchJumpTarget : null;
+  const activeHighlightQuery = findQuery || activeJumpTarget?.query || '';
   // While reading, keep the first rendered block fixed as new turns arrive.
-  const hiddenEarlierCount = findQuery ? 0 : Math.min(
+  const hiddenEarlierCount = (findQuery || activeJumpTarget) ? 0 : Math.min(
     readHistoryStart(sessionScopeKey) ?? visibleBlocks.length,
     Math.max(0, visibleBlocks.length - windowLimit),
   );
@@ -163,11 +165,32 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     sessionScopeKey,
     hasItems: turns.length > 0 || isStreamingSession,
     isLoading: store.sessionHistory === 'loading' && !entries.length,
-    isSearchActive: Boolean(findQuery),
+    isSearchActive: Boolean(findQuery) || Boolean(activeJumpTarget),
     contentVersion,
     submission: liveRun?.submittedEntryId,
     historyStart: hiddenEarlierCount,
   });
+
+  const scrolledJumpKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (!activeJumpTarget) {
+      scrolledJumpKeyRef.current = '';
+      return;
+    }
+    const jumpKey = `${activeJumpTarget.sessionId}:${activeJumpTarget.entryId}`;
+    if (scrolledJumpKeyRef.current === jumpKey) return;
+    const container = timelineRef.current;
+    if (!container) return;
+    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(activeJumpTarget.entryId)
+      : activeJumpTarget.entryId.replace(/"/g, '\\"');
+    const targetEl = container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`);
+    if (!targetEl) return;
+    scrolledJumpKeyRef.current = jumpKey;
+    const reduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    targetEl.scrollIntoView({ block: 'center', behavior: reduced ? 'instant' : 'smooth' });
+  }, [activeJumpTarget, entries.length, visibleBlocks.length]);
   const expandHistory = (start: number) => {
     viewportStage.keepHistoryPosition(start);
     setWindowLimit(visibleBlocks.length - start);
@@ -229,7 +252,8 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
 
   const renderBlock = (block: TimelineBlock, showActions: boolean, durationMs?: number) => {
     if (block.kind === 'tool_group') {
-      return (
+      const matchedToolHit = activeJumpTarget && block.items.some((i) => i.id === activeJumpTarget.entryId);
+      const card = (
         <ToolGroupCard
           key={block.id}
           items={block.items}
@@ -239,8 +263,18 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
           onQuote={store.addQuote}
         />
       );
+      if (matchedToolHit) {
+        return (
+          <div key={block.id} data-message-id={activeJumpTarget.entryId} className="search-hit-target search-hit-tool-wrap">
+            {card}
+          </div>
+        );
+      }
+      return card;
     }
     const entry = block.entry;
+    const isJumpHit = activeJumpTarget?.entryId === entry.id;
+    const entryHighlightQuery = isJumpHit ? activeHighlightQuery : findQuery;
     const timeText = showTimestamps ? formatEntryTime(entry.timestamp) : '';
 
     if (entry.kind === 'user') {
@@ -258,7 +292,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
             </div>
           ) : null}
           {isEditing || Boolean(text.trim()) ? (
-            <article className="remote-message user">
+            <article className={`remote-message user${isJumpHit ? ' search-hit-target' : ''}`}>
               {isEditing ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%' }}>
                   <textarea
@@ -298,7 +332,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
                   </div>
                 </div>
               ) : (
-                <div className="remote-message-body" style={{ whiteSpace: 'pre-wrap' }}>{highlightMatch(text, findQuery)}</div>
+                <div className="remote-message-body" style={{ whiteSpace: 'pre-wrap' }}>{highlightMatch(text, entryHighlightQuery)}</div>
               )}
             </article>
           ) : null}
@@ -349,7 +383,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     }
 
     return (
-      <article key={entry.id} data-message-id={entry.id} className="remote-message assistant">
+      <article key={entry.id} data-message-id={entry.id} className={`remote-message assistant${isJumpHit ? ' search-hit-target' : ''}`}>
         {timeText ? (
           <div className="remote-turn-tag">{modelName} · {timeText}</div>
         ) : null}
@@ -357,7 +391,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
           {showInlineThinking && entry.thinking ? (
             <ThinkingBlock title={locale === 'en' ? 'Reasoning' : '思考过程'} text={entry.thinking} />
           ) : null}
-          {bodyText.trim() ? <MarkdownView content={bodyText} findQuery={findQuery} keyPrefix={entry.id} /> : null}
+          {bodyText.trim() ? <MarkdownView content={bodyText} findQuery={entryHighlightQuery} keyPrefix={entry.id} /> : null}
           {onOpenModelSettings && isMissingModelErrorText(bodyText) ? (
             <div style={{ display: 'flex', justifyContent: 'flex-start', marginTop: 8 }}>
               <button type="button" className="btn btn-compact btn-primary" onClick={onOpenModelSettings}>
@@ -375,20 +409,49 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
               {locale === 'en' ? 'Changes verified automatically' : '修改已通过自动核验'}
             </div>
           ) : null}
-          {showActions && <footer className="message-footer">
-            <MessageActionRow
-              content={bodyText}
-              quoteLabel={modelName}
-              entryId={entry.id}
-              timestampLabel={formatEntryTime(entry.timestamp)}
-              modelLabel={modelName}
-              retryDisabled={isStreamingSession}
-              branchSiblingInfo={siblingBranches.get(entry.id) ?? null}
-              onSwitchBranch={stableSwitchBranch}
-              onRetryEntry={stableAssistantRegenerateEntry}
-              onRetry={!stableAssistantRegenerateEntry && isLatestAssistant ? stableRetryLastTurn : undefined}
-            />
-            {durationMs !== undefined ? <TurnDuration durationMs={durationMs} isEn={locale === 'en'} /> : null}
+          {(showActions || isJumpHit) && <footer className="message-footer">
+            {showActions ? (
+              <MessageActionRow
+                content={bodyText}
+                quoteLabel={modelName}
+                entryId={entry.id}
+                timestampLabel={formatEntryTime(entry.timestamp)}
+                modelLabel={modelName}
+                retryDisabled={isStreamingSession}
+                branchSiblingInfo={siblingBranches.get(entry.id) ?? null}
+                onSwitchBranch={stableSwitchBranch}
+                onRetryEntry={stableAssistantRegenerateEntry}
+                onRetry={!stableAssistantRegenerateEntry && isLatestAssistant ? stableRetryLastTurn : undefined}
+              />
+            ) : siblingBranches.has(entry.id) ? (
+              <MessageActionRow
+                content={bodyText}
+                quoteLabel={modelName}
+                entryId={entry.id}
+                compact
+                timestampLabel={formatEntryTime(entry.timestamp)}
+                modelLabel={modelName}
+                retryDisabled={isStreamingSession}
+                branchSiblingInfo={siblingBranches.get(entry.id) ?? null}
+                onSwitchBranch={stableSwitchBranch}
+              />
+            ) : null}
+            {durationMs !== undefined && showActions ? <TurnDuration durationMs={durationMs} isEn={locale === 'en'} /> : null}
+            {isJumpHit ? (
+              <span className="search-hit-badge">
+                <span>{locale === 'en' ? 'Search match' : '搜索定位结果'}</span>
+                {store.clearSearchJumpTarget ? (
+                  <button
+                    type="button"
+                    className="search-hit-dismiss"
+                    aria-label={locale === 'en' ? 'Clear search highlight' : '清除搜索定位'}
+                    onClick={() => store.clearSearchJumpTarget?.()}
+                  >
+                    <IconClose size={11} />
+                  </button>
+                ) : null}
+              </span>
+            ) : null}
           </footer>}
           {showSuggestedReplies && isLatestAssistant && !findQuery ? (
             <div className="timeline-followup-row">

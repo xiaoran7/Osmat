@@ -25,10 +25,12 @@ import {
   buildSendPromptCommand,
   canApplyTurnStart,
   canInterruptAfterStart,
+  clearMatchingSessionDraft,
   executeUnknownOutcomeRetry,
   getOrCreateApprovalCmdId,
   hasPendingAsyncStart,
   isUnknownOutcomeError,
+  resolveLiveRetryHostGeneration,
   retainUnreconciled,
   settleApprovalDispatch,
 } from '../lib/remoteCommandRetry';
@@ -597,8 +599,11 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       if (isUnknownOutcomeError(found.errorCode) && found.clientCmdId) {
         const epoch = navigationEpochRef.current;
         const startedAt = Date.now();
-        const hostGen = found.retryCommand?.hostGeneration ?? activeSession.hostGeneration;
+        const hostGen = resolveLiveRetryHostGeneration(
+          found.runnerId, runners, activeRunner, activeSession.hostGeneration, found.retryCommand?.hostGeneration,
+        );
         const onAccepted = (turnId?: string) => {
+          clearMatchingSessionDraft(buildSessionDraftScopeKey(found, draftScope), found.rawText ?? found.text);
           if (found.acquireControl) {
             if (epoch === navigationEpochRef.current) {
               setControlPhase(p => p === 'interrupting' ? p : transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
@@ -608,9 +613,9 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 600);
         };
         const outcome = await executeUnknownOutcomeRetry({
-          prompt: found, inFlightIds: retryingPromptIdsRef.current, setOptimisticPrompts, refreshActiveHistory,
-          dispatchCommand: dispatch, onHaptic: triggerTactileFeedback, onToast: (message) => onToastRef.current(message),
-          onResentAccepted: onAccepted, onReconciled: onAccepted,
+          prompt: found, currentHostGeneration: hostGen, inFlightIds: retryingPromptIdsRef.current, setOptimisticPrompts,
+          refreshActiveHistory, dispatchCommand: dispatch, onHaptic: triggerTactileFeedback,
+          onToast: (message) => onToastRef.current(message), onResentAccepted: onAccepted, onReconciled: onAccepted,
         });
         if (outcome === 'reconciled' || outcome === 'resent_ok') return true;
         if (outcome === 'fallback') {
@@ -648,7 +653,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         retryingPromptIdsRef.current.delete(optimisticId);
       }
     },
-    [activeSession, dispatch, dismissOptimisticPrompt, launchWorkspaceSession, navigationEpochRef, onToastRef,
+    [activeRunner, activeSession, dispatch, dismissOptimisticPrompt, draftScope, launchWorkspaceSession, navigationEpochRef, onToastRef,
       optimisticPrompts, refreshActiveHistory, refreshSnapshot, runners, sendOptimisticPrompt, setControlPhase,
       setOptimisticPrompts, setSessions, timersRef],
   );
