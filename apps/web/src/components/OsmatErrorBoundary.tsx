@@ -4,9 +4,7 @@
  * leaving a dead blank white screen on Android WebView or desktop browsers.
  * Author: Tanner
  */
-import { Component, type ContextType, type ErrorInfo, type ReactNode } from 'react';
-import { I18nContext, MESSAGES, type OsmatLocale } from '../i18n/messages';
-import { isPlainObject, LEGACY_GATEWAY_LOCALE_KEY, UI_PREFS_STORAGE_KEY } from '../utils/useDocumentMetadata';
+import { Component, type ErrorInfo, type ReactNode } from 'react';
 
 interface OsmatErrorBoundaryProps {
   children: ReactNode;
@@ -19,35 +17,7 @@ interface OsmatErrorBoundaryState {
   autoRetryCount: number;
 }
 
-function resolveFallbackLocale(): OsmatLocale {
-  const storage =
-    typeof window !== 'undefined' && window.localStorage
-      ? window.localStorage
-      : typeof localStorage !== 'undefined'
-        ? localStorage
-        : null;
-  if (storage) {
-    for (const key of [UI_PREFS_STORAGE_KEY, LEGACY_GATEWAY_LOCALE_KEY]) {
-      try {
-        const raw = storage.getItem(key);
-        const parsed: unknown = raw ? JSON.parse(raw) : null;
-        if (isPlainObject(parsed) && (parsed.locale === 'en' || parsed.locale === 'zh')) {
-          return parsed.locale;
-        }
-      } catch { /* ignore */ }
-    }
-  }
-  if (typeof document !== 'undefined') {
-    const lang = (document.documentElement?.lang ?? '').trim();
-    if (/^en\b/i.test(lang)) return 'en';
-  }
-  return 'zh';
-}
-
 export class OsmatErrorBoundary extends Component<OsmatErrorBoundaryProps, OsmatErrorBoundaryState> {
-  static override contextType = I18nContext;
-  declare context: ContextType<typeof I18nContext>;
-
   private retryTimer: number | null = null;
 
   constructor(props: OsmatErrorBoundaryProps) {
@@ -89,8 +59,6 @@ export class OsmatErrorBoundary extends Component<OsmatErrorBoundaryProps, Osmat
 
   override render(): ReactNode {
     if (!this.state.hasError) return this.props.children;
-    const locale = this.context?.locale ?? resolveFallbackLocale();
-    const t = this.context?.t ?? MESSAGES[locale];
     if (this.state.autoRetryCount === 0) {
       return (
         <div
@@ -107,7 +75,7 @@ export class OsmatErrorBoundary extends Component<OsmatErrorBoundaryProps, Osmat
             fontSize: 14,
           }}
         >
-          {t.errorBoundaryRecovering}
+          正在恢复界面…
         </div>
       );
     }
@@ -127,13 +95,13 @@ export class OsmatErrorBoundary extends Component<OsmatErrorBoundaryProps, Osmat
           color: 'var(--remote-ink, #16221c)',
         }}
       >
-        <strong style={{ fontSize: 15, fontWeight: 600 }}>{t.errorBoundaryTitle}</strong>
+        <strong style={{ fontSize: 15, fontWeight: 600 }}>界面刚刚遇到渲染异常</strong>
         <p style={{ margin: 0, maxWidth: 360, fontSize: 13, color: 'var(--remote-muted, #64748b)' }}>
           {this.state.errorMessage}
         </p>
         <div style={{ display: 'flex', gap: 8 }}>
           <button type="button" className="btn btn-compact btn-primary" onClick={this.handleRecover}>
-            {t.errorBoundaryRecoverNow}
+            立即恢复
           </button>
           <button
             type="button"
@@ -142,7 +110,7 @@ export class OsmatErrorBoundary extends Component<OsmatErrorBoundaryProps, Osmat
               if (typeof window !== 'undefined') window.location.reload();
             }}
           >
-            {t.errorBoundaryReloadPage}
+            刷新页面
           </button>
         </div>
       </div>

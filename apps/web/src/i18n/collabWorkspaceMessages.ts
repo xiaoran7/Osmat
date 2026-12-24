@@ -1,5 +1,5 @@
 /**
- * Osmat — Bilingual (`zh` / `en`) Copy for Collaboration, Workspace Files, Error Boundary & Primitives.
+ * Osmat — Bilingual (`zh` / `en`) Copy for Collaboration & Primitives.
  * Split from `messages.ts` to keep every source module well below the 800-line limit.
  * Author: Tanner
  */
@@ -12,36 +12,6 @@ export const COLLAB_WORKSPACE_MESSAGES_ZH = {
   themeDarkShort: '深色',
   switchToLightAria: '切换到浅色模式',
   switchToDarkAria: '切换到深色模式',
-
-  // OsmatErrorBoundary
-  errorBoundaryRecovering: '正在恢复界面…',
-  errorBoundaryTitle: '界面刚刚遇到渲染异常',
-  errorBoundaryRecoverNow: '立即恢复',
-  errorBoundaryReloadPage: '刷新页面',
-
-  // ContextWorkspaceFilesPanel
-  wsRemoteNotConnected: '远端会话尚未连接',
-  wsRemoteMissingEntries: '工作站未返回目录列表',
-  wsReadDirFailed: '无法读取目录',
-  wsRemoteMissingContent: '工作站未返回文件内容',
-  wsReadFileFailed: '无法读取文件',
-  wsCurrentDir: '当前目录',
-  wsNoWorkspace: '未选择工作区',
-  wsParentDir: '上一级',
-  wsSendToDovet: '发到 Dovet',
-  wsQuoteAdded: (path: string) => `已引用 ${path}`,
-  wsQuoteToChat: '引用到对话',
-  wsClosePreviewAria: '关闭文件预览',
-  wsPreviewAria: (path: string) => `文件预览：${path}`,
-  wsPreviewTruncated: '文件较大，仅显示开头部分',
-  wsPreviewLoading: '正在读取文件内容…',
-  wsDirLoading: '正在读取目录…',
-  wsSelectWorkspaceHint: '可在对话输入框下方选择一个项目文件夹。',
-  wsEmptyDirTitle: '当前目录为空',
-  wsEmptyDirRemoteHint: '工作站中没有可显示的文件。',
-  wsEmptyDirLocalHint: '可在对话输入框下方切换其他项目文件夹。',
-  wsDeliverToDovetTitle: '直接交付到 Dovet',
-  wsDirTruncated: '目录较大，仅显示部分文件',
 
   // ContextCollabPanel
   collabModeIsolated: '隔离 Worktree',
@@ -125,36 +95,6 @@ export const COLLAB_WORKSPACE_MESSAGES_EN = {
   themeDarkShort: 'Dark',
   switchToLightAria: 'Switch to light mode',
   switchToDarkAria: 'Switch to dark mode',
-
-  // OsmatErrorBoundary
-  errorBoundaryRecovering: 'Recovering view…',
-  errorBoundaryTitle: 'The interface encountered a rendering error',
-  errorBoundaryRecoverNow: 'Recover Now',
-  errorBoundaryReloadPage: 'Reload Page',
-
-  // ContextWorkspaceFilesPanel
-  wsRemoteNotConnected: 'Remote session is not connected',
-  wsRemoteMissingEntries: 'Workstation did not return a directory listing',
-  wsReadDirFailed: 'Failed to read directory',
-  wsRemoteMissingContent: 'Workstation did not return file content',
-  wsReadFileFailed: 'Failed to read file',
-  wsCurrentDir: 'Current Directory',
-  wsNoWorkspace: 'No workspace selected',
-  wsParentDir: 'Up',
-  wsSendToDovet: 'Send to Dovet',
-  wsQuoteAdded: (path: string) => `Quoted ${path}`,
-  wsQuoteToChat: 'Quote in chat',
-  wsClosePreviewAria: 'Close file preview',
-  wsPreviewAria: (path: string) => `File preview: ${path}`,
-  wsPreviewTruncated: 'Large file; showing initial portion only',
-  wsPreviewLoading: 'Loading file content…',
-  wsDirLoading: 'Loading directory…',
-  wsSelectWorkspaceHint: 'Choose a project folder below the chat composer.',
-  wsEmptyDirTitle: 'Directory is empty',
-  wsEmptyDirRemoteHint: 'No displayable files on the workstation.',
-  wsEmptyDirLocalHint: 'Switch to another project folder below the chat composer.',
-  wsDeliverToDovetTitle: 'Deliver directly to Dovet',
-  wsDirTruncated: 'Large directory; showing partial listing',
 
   // ContextCollabPanel
   collabModeIsolated: 'Isolated Worktree',

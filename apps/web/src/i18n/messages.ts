@@ -10,13 +10,6 @@ import { COLLAB_WORKSPACE_MESSAGES_EN, COLLAB_WORKSPACE_MESSAGES_ZH } from './co
 import { DEVICES_TERMINAL_MESSAGES_EN, DEVICES_TERMINAL_MESSAGES_ZH } from './devicesTerminalMessages';
 import { MAGPIE_MESSAGES_EN, MAGPIE_MESSAGES_ZH } from './magpieMessages';
 import { MODAL_MESSAGES_EN, MODAL_MESSAGES_ZH } from './modalMessages';
-export {
-  TOOL_DESCRIPTIONS_EN,
-  TOOL_DESCRIPTIONS_ZH,
-  classifyToolGroup,
-  getAndroidNativeToolSchemas,
-  getToolDescription,
-} from './toolsCatalogMessages';
 
 export type OsmatLocale = 'zh' | 'en';
 
