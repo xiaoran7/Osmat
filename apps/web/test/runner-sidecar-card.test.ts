@@ -13,7 +13,10 @@ import {
   requestAutoBindRunner,
   resolveRunnerStateBadge,
 } from '../src/components/AgentHubRunnerSidecarCard';
-import { resolveLocalRunnerReadiness } from '../src/components/ContextHostTelemetryCard';
+import {
+  resolveLocalRunnerReadiness,
+  resolveLocalRunnerReadinessDisplay,
+} from '../src/components/ContextHostTelemetryCard';
 import type { DesktopOsmatRunnerStatus } from '../src/utils/tauriHostBridge';
 
 function makeStatus(overrides: Partial<DesktopOsmatRunnerStatus> = {}): DesktopOsmatRunnerStatus {
@@ -248,21 +251,62 @@ describe('AgentHubRunnerSidecarCard offline badge and gateway re-bind', () => {
 });
 
 describe('ContextHostTelemetryCard resolveLocalRunnerReadiness', () => {
-  it('returns ready only when running, boundGateway is non-empty, and remoteConnected is not false', () => {
-    expect(resolveLocalRunnerReadiness({ running: true, boundGateway: 'https://hub.example.test', remoteConnected: true })).toBe('ready');
-    expect(resolveLocalRunnerReadiness({ running: true, boundGateway: 'https://hub.example.test', remoteConnected: null })).toBe('ready');
-    expect(resolveLocalRunnerReadiness({ running: true, boundGateway: 'https://hub.example.test', remoteConnected: undefined })).toBe('ready');
+  it('returns ready only when running, boundGateway is non-empty, and remoteConnected is strictly true', () => {
+    const readiness = resolveLocalRunnerReadiness({
+      running: true,
+      boundGateway: 'https://hub.example.test',
+      remoteConnected: true,
+    });
+    expect(readiness).toBe('ready');
+    expect(resolveLocalRunnerReadinessDisplay(readiness, false)).toEqual({
+      dotClass: 'online',
+      label: 'osmat-runner 运行中 · 供手机直连',
+    });
+    expect(resolveLocalRunnerReadinessDisplay(readiness, true)).toEqual({
+      dotClass: 'online',
+      label: 'osmat-runner live · ready for phone',
+    });
+  });
+
+  it('returns bound_unknown when running and bound but remoteConnected is null or undefined (never falsely phone-ready)', () => {
+    for (const remoteConnected of [null, undefined] as const) {
+      const readiness = resolveLocalRunnerReadiness({
+        running: true,
+        boundGateway: 'https://hub.example.test',
+        remoteConnected,
+      });
+      expect(readiness).toBe('bound_unknown');
+
+      const zh = resolveLocalRunnerReadinessDisplay(readiness, false);
+      expect(zh.dotClass).toBe('warn');
+      expect(zh.label).toBe('osmat-runner 已绑定 · 远端状态未知');
+      expect(zh.label).not.toContain('供手机直连');
+
+      const en = resolveLocalRunnerReadinessDisplay(readiness, true);
+      expect(en.dotClass).toBe('warn');
+      expect(en.label).toBe('osmat-runner bound · remote status unknown');
+      expect(en.label).not.toContain('ready for phone');
+    }
   });
 
   it('returns local_only when running but unbound or remoteConnected is false', () => {
     expect(resolveLocalRunnerReadiness({ running: true, boundGateway: null, remoteConnected: true })).toBe('local_only');
     expect(resolveLocalRunnerReadiness({ running: true, boundGateway: '   ', remoteConnected: true })).toBe('local_only');
+    expect(resolveLocalRunnerReadiness({ running: true, boundGateway: null, remoteConnected: null })).toBe('local_only');
     expect(resolveLocalRunnerReadiness({ running: true, boundGateway: 'https://hub.example.test', remoteConnected: false })).toBe('local_only');
+    expect(resolveLocalRunnerReadinessDisplay('local_only', false)).toEqual({
+      dotClass: 'warn',
+      label: 'osmat-runner 本地运行 · 未连网关',
+    });
   });
 
   it('returns standby when runner is stopped or missing', () => {
     expect(resolveLocalRunnerReadiness({ running: false, boundGateway: 'https://hub.example.test', remoteConnected: true })).toBe('standby');
     expect(resolveLocalRunnerReadiness(null)).toBe('standby');
     expect(resolveLocalRunnerReadiness(undefined)).toBe('standby');
+    expect(resolveLocalRunnerReadinessDisplay('standby', false)).toEqual({
+      dotClass: '',
+      label: 'osmat-runner 待启动 · 点击管理',
+    });
   });
 });

@@ -15,10 +15,11 @@ import { fileURLToPath } from 'node:url';
 import {
   isFileStrictlyNewer,
   liveCodexEndpoint,
-  migrateLegacyRunnerConfig,
-  readRunnerGatewayHint,
+  migrateLegacyRunnerConfigToDir,
+  readRunnerGatewayHintFromDir,
+  readValidRunnerJson,
   resolveDefaultOsmatHomeDir,
-  syncRunnerGatewayHint,
+  syncRunnerGatewayHintToDir,
   type LegacyRunnerMigrationResult,
 } from './osmat-home.js';
 import { killProcessTreeSafe } from './process-tree.js';
@@ -171,6 +172,9 @@ export class AgentHubRunnerSidecarManager {
   private readFreshestRunnerJson(file: string): Record<string, unknown> | null {
     const osmatPath = join(this.osmatRunnerDir, file);
     const legacyPath = join(this.agentHubHomeDir, file);
+    if (file === 'identity.json') {
+      return readValidRunnerJson(osmatPath, true)?.data ?? readValidRunnerJson(legacyPath, true)?.data ?? null;
+    }
     const osmatExists = existsSync(osmatPath);
     const legacyExists = existsSync(legacyPath);
     if (osmatExists && legacyExists && isFileStrictlyNewer(legacyPath, osmatPath)) {
@@ -222,7 +226,11 @@ export class AgentHubRunnerSidecarManager {
     const legacyMigrationAvailable = tracked.some((f) => {
       const legacyPath = join(this.agentHubHomeDir, f);
       const osmatPath = join(this.osmatRunnerDir, f);
-      return existsSync(legacyPath) && (!existsSync(osmatPath) || isFileStrictlyNewer(legacyPath, osmatPath));
+      const isIdentity = f === 'identity.json';
+      if (!readValidRunnerJson(legacyPath, isIdentity)) return false;
+      const osmatValid = Boolean(readValidRunnerJson(osmatPath, isIdentity));
+      if (isIdentity) return !osmatValid;
+      return !osmatValid || isFileStrictlyNewer(legacyPath, osmatPath);
     });
     const configSource: PublicRunnerMeta['configSource'] = osmatHasAny
       ? 'osmat-home'
@@ -246,7 +254,7 @@ export class AgentHubRunnerSidecarManager {
           ? device.name.trim()
           : null;
     const boundGateway = this.extractBoundGatewayFromBinding(binding);
-    const unifiedHomeActive = existsSync(join(this.osmatRunnerDir, 'identity.json'));
+    const unifiedHomeActive = Boolean(readValidRunnerJson(join(this.osmatRunnerDir, 'identity.json'), true));
     return {
       deviceId,
       deviceName,
@@ -264,14 +272,13 @@ export class AgentHubRunnerSidecarManager {
 
   public migrateLegacyConfig(): LegacyRunnerMigrationResult {
     this.cachedStatus = null;
-    const osmatHomeDir = dirname(this.osmatRunnerDir);
-    return migrateLegacyRunnerConfig(osmatHomeDir, this.agentHubHomeDir);
+    return migrateLegacyRunnerConfigToDir(this.osmatRunnerDir, this.agentHubHomeDir);
   }
 
   public syncGatewayHint(gatewayUrl: string, authFingerprint?: string): void {
     const clean = gatewayUrl.trim();
     if (!clean) return;
-    syncRunnerGatewayHint(dirname(this.osmatRunnerDir), clean, authFingerprint);
+    syncRunnerGatewayHintToDir(this.osmatRunnerDir, clean, authFingerprint);
     this.cachedStatus = null;
   }
 
@@ -284,7 +291,7 @@ export class AgentHubRunnerSidecarManager {
     const deviceId = typeof identity?.device_id === 'string' && identity.device_id.trim() ? identity.device_id.trim() : null;
     const boundGateway = this.extractBoundGatewayFromBinding(binding);
     const expectedFp = expectedAuthFingerprint?.trim() ?? '';
-    const fpMatched = !expectedFp || (readRunnerGatewayHint(dirname(this.osmatRunnerDir))?.authFingerprint ?? '') === expectedFp;
+    const fpMatched = !expectedFp || (readRunnerGatewayHintFromDir(this.osmatRunnerDir)?.authFingerprint ?? '') === expectedFp;
     const matched = Boolean(
       fpMatched && deviceId && boundGateway && boundGateway.replace(/\/+$/, '').toLowerCase() === target &&
       (!binding?.device_id || binding.device_id === deviceId),

@@ -8,6 +8,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DeviceSystemSnapshot } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
+import { collectDuplicateRunnerNames, shortRunnerDisambiguator } from '../lib/agenthubRunnerLabels';
 import { isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import {
   fetchLocalDesktopSystemStatus,
@@ -89,20 +90,49 @@ function shortCpuLabel(model: string, cores: number, isEn: boolean): string {
   return clean.length > 26 ? `${clean.slice(0, 26).trim()}… · ${coreText}` : `${clean} · ${coreText}`;
 }
 
-function shortRunnerDisambiguator(runnerId?: string): string | undefined {
-  const clean = (runnerId ?? '').trim();
-  if (!clean) return undefined;
-  return clean.length > 6 ? clean.slice(-6) : clean;
-}
-
-export type LocalRunnerReadiness = 'ready' | 'local_only' | 'standby';
+export type LocalRunnerReadiness = 'ready' | 'bound_unknown' | 'local_only' | 'standby';
 
 export function resolveLocalRunnerReadiness(
   runner: { running?: boolean; boundGateway?: string | null; remoteConnected?: boolean | null } | null | undefined,
 ): LocalRunnerReadiness {
   if (!runner?.running) return 'standby';
-  if (runner.boundGateway?.trim() && runner.remoteConnected !== false) return 'ready';
-  return 'local_only';
+  if (!runner.boundGateway?.trim() || runner.remoteConnected === false) return 'local_only';
+  if (runner.remoteConnected === true) return 'ready';
+  return 'bound_unknown';
+}
+
+export function resolveLocalRunnerReadinessDisplay(
+  readiness: LocalRunnerReadiness | null,
+  isEn: boolean,
+): { dotClass: '' | 'online' | 'warn'; label: string } {
+  if (readiness === 'ready') {
+    return {
+      dotClass: 'online',
+      label: isEn ? 'osmat-runner live · ready for phone' : 'osmat-runner 运行中 · 供手机直连',
+    };
+  }
+  if (readiness === 'bound_unknown') {
+    return {
+      dotClass: 'warn',
+      label: isEn ? 'osmat-runner bound · remote status unknown' : 'osmat-runner 已绑定 · 远端状态未知',
+    };
+  }
+  if (readiness === 'local_only') {
+    return {
+      dotClass: 'warn',
+      label: isEn ? 'osmat-runner local · gateway offline' : 'osmat-runner 本地运行 · 未连网关',
+    };
+  }
+  if (readiness === 'standby') {
+    return {
+      dotClass: '',
+      label: isEn ? 'osmat-runner standby' : 'osmat-runner 待启动 · 点击管理',
+    };
+  }
+  return {
+    dotClass: '',
+    label: isEn ? 'Manage osmat-runner' : '本机执行器 (osmat-runner)',
+  };
 }
 
 export function buildHostTelemetryTargets(params: {
@@ -162,14 +192,10 @@ export function buildHostTelemetryTargets(params: {
     });
   }
 
-  const nameCounts = new Map<string, number>();
+  const duplicateNames = collectDuplicateRunnerNames(list.map((item) => item.deviceName));
   for (const item of list) {
     const norm = item.deviceName.trim().toLowerCase();
-    if (norm) nameCounts.set(norm, (nameCounts.get(norm) ?? 0) + 1);
-  }
-  for (const item of list) {
-    const norm = item.deviceName.trim().toLowerCase();
-    if ((nameCounts.get(norm) ?? 0) > 1) {
+    if (duplicateNames.has(norm)) {
       item.disambiguator = item.isLocalHost
         ? (isEn ? 'Local' : '本机')
         : shortRunnerDisambiguator(item.runnerId ?? item.deviceKey);
@@ -478,20 +504,10 @@ export function ContextHostTelemetryCard({
     isViewingSelfLocalPc && targets.length <= 1
       ? (isEn ? 'This PC' : '本机电脑状态')
       : (isEn ? 'PC & Remote Control' : '电脑与远程操控');
-  const localRunnerDotClass =
-    localRunnerReadiness === 'ready'
-      ? 'online'
-      : localRunnerReadiness === 'local_only'
-        ? 'warn'
-        : '';
-  const localRunnerLabel =
-    localRunnerReadiness === 'ready'
-      ? (isEn ? 'osmat-runner live · ready for phone' : 'osmat-runner 运行中 · 供手机直连')
-      : localRunnerReadiness === 'local_only'
-        ? (isEn ? 'osmat-runner local · gateway offline' : 'osmat-runner 本地运行 · 未连网关')
-        : localRunnerReadiness === 'standby'
-          ? (isEn ? 'osmat-runner standby' : 'osmat-runner 待启动 · 点击管理')
-          : (isEn ? 'Manage osmat-runner' : '本机执行器 (osmat-runner)');
+  const { dotClass: localRunnerDotClass, label: localRunnerLabel } = resolveLocalRunnerReadinessDisplay(
+    localRunnerReadiness,
+    isEn,
+  );
 
   return (
     <section

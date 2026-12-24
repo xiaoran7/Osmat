@@ -6,6 +6,7 @@
  * Author: Tanner
  */
 import type { RightSidebarTabId } from '../types/product';
+import { isPlatformGatewayBuild } from '../lib/platformGateway';
 
 type LoaderMap = {
   settings: Promise<typeof import('../components/OsmatSettingsPage')> | null;
@@ -205,16 +206,21 @@ export function scheduleIdlePreloads(opts?: {
   magpieEnabled?: boolean;
   includeMobilePanels?: boolean;
   onSettingsWarmed?: () => void;
+  deferUntilInteraction?: boolean;
 }): () => void {
   if (typeof window === 'undefined') return () => {};
   const conn = (navigator as unknown as { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
   const saveData = Boolean(conn?.saveData);
   const slowNet = conn?.effectiveType === 'slow-2g' || conn?.effectiveType === '2g' || conn?.effectiveType === '3g';
   const allowSpeculative = !saveData && !slowNet;
+  const deferUntilInteraction = opts?.deferUntilInteraction ?? isPlatformGatewayBuild();
   const cancels: Array<() => void> = [];
   let disposed = false;
+  let scheduled = false;
 
-  if (allowSpeculative) {
+  const startTimers = () => {
+    if (disposed || scheduled) return;
+    scheduled = true;
     // Priority 1: Preload & pre-render Settings right after first paint (skipped on saveData / slow links; loads on hover/click).
     const t1 = window.setTimeout(() => {
       if (disposed) return;
@@ -266,6 +272,32 @@ export function scheduleIdlePreloads(opts?: {
       );
     }, 2200);
     cancels.push(() => window.clearTimeout(t3));
+  };
+
+  if (allowSpeculative) {
+    if (deferUntilInteraction && typeof window.addEventListener === 'function') {
+      const interactionEvents: ReadonlyArray<'pointerdown' | 'keydown' | 'touchstart'> = [
+        'pointerdown',
+        'keydown',
+        'touchstart',
+      ];
+      const detachListeners = () => {
+        if (typeof window.removeEventListener !== 'function') return;
+        for (const ev of interactionEvents) {
+          window.removeEventListener(ev, onFirstInteraction);
+        }
+      };
+      const onFirstInteraction = () => {
+        detachListeners();
+        startTimers();
+      };
+      for (const ev of interactionEvents) {
+        window.addEventListener(ev, onFirstInteraction, { once: true, passive: true });
+      }
+      cancels.push(detachListeners);
+    } else {
+      startTimers();
+    }
   }
 
   return () => {
