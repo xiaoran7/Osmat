@@ -160,6 +160,11 @@ function isPageClosedOrUnavailable(page: Page, error: unknown): boolean {
   return /target page, context or browser has been closed|page closed|target closed/i.test(message);
 }
 
+function isNavigationContextError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /execution context was destroyed|cannot find context|frame was detached/i.test(message);
+}
+
 function indeterminateReceipt(action: string, page: Page, error: unknown): ControlBrowserError {
   const retryAction: ControlBrowserRetryAction = isPageClosedOrUnavailable(page, error) ? 'tabs' : 'snapshot';
   return new ControlBrowserError(
@@ -228,10 +233,38 @@ export class ControlBrowser {
   private nextId = 1;
   private snapshots = new WeakMap<Page, { id: number; text: string }>();
   private nextSnapshotId = 1;
-  private pendingProbePages = 0;
+  private newPageLock: Promise<void> = Promise.resolve();
+  private probingNewPage = false;
+  private deferredProbePages: Page[] = [];
 
-  private register(page: Page) {
-    if (this.pendingProbePages > 0) return;
+  private async withNewPageLock<T>(task: () => Promise<T>): Promise<T> {
+    const previous = this.newPageLock;
+    let release!: () => void;
+    this.newPageLock = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await task();
+    } finally {
+      release();
+    }
+  }
+
+  private findTabId(page: Page): number | undefined {
+    for (const [id, item] of this.tabs) {
+      if (item === page) return id;
+    }
+    return undefined;
+  }
+
+  private register(page: Page): number | undefined {
+    if (this.probingNewPage) {
+      this.deferredProbePages.push(page);
+      return undefined;
+    }
+    const existing = this.findTabId(page);
+    if (existing !== undefined) return existing;
     const id = this.nextId++;
     this.tabs.set(id, page);
     page.once('close', () => {
@@ -241,6 +274,7 @@ export class ControlBrowser {
     page.on('framenavigated', frame => {
       if (frame === page.mainFrame()) this.snapshots.delete(page);
     });
+    return id;
   }
 
   private async connect() {
@@ -284,13 +318,22 @@ export class ControlBrowser {
     const owner = this.context?.browser()?.isConnected() ? this : new ControlBrowser();
     try {
       const context = await owner.connect();
-      owner.pendingProbePages++;
-      let page: Page;
-      try {
-        page = await context.newPage();
-      } finally {
-        owner.pendingProbePages--;
-      }
+      const page = await owner.withNewPageLock(async () => {
+        owner.probingNewPage = true;
+        let probePage: Page | undefined;
+        try {
+          probePage = await context.newPage();
+          return probePage;
+        } finally {
+          owner.probingNewPage = false;
+          const deferred = owner.deferredProbePages.splice(0);
+          for (const candidate of deferred) {
+            if (candidate !== probePage && owner.context === context && !candidate.isClosed()) {
+              owner.register(candidate);
+            }
+          }
+        }
+      });
       try {
         await page.ariaSnapshot({ mode: 'ai' });
       } finally {
@@ -315,6 +358,7 @@ export class ControlBrowser {
     this.context = undefined;
     this.profile = undefined;
     this.tabs.clear();
+    this.deferredProbePages.length = 0;
     this.snapshots = new WeakMap();
     try {
       await context?.close();
@@ -345,14 +389,20 @@ export class ControlBrowser {
     throw error;
   }
 
-  private rethrowActionError(action: string, page: Page, error: unknown): never {
+  private rethrowActionError(
+    action: string,
+    page: Page,
+    error: unknown,
+    timeoutRetryAction: ControlBrowserRetryAction = 'snapshot',
+  ): never {
     if (error instanceof ControlBrowserError) throw error;
     if (isTimeoutError(error)) {
-      throw new ControlBrowserError(`ACTION_TIMEOUT: ${action} 超时，请重新获取快照后重试。`, {
+      const hint = timeoutRetryAction === 'tabs' ? '请重试 tabs。' : '请重新获取快照后重试。';
+      throw new ControlBrowserError(`ACTION_TIMEOUT: ${action} 超时，${hint}`, {
         code: 'ACTION_TIMEOUT',
         actionDispatched: false,
         doNotReplay: false,
-        retryAction: 'snapshot',
+        retryAction: timeoutRetryAction,
         cause: error,
       });
     }
@@ -403,6 +453,9 @@ export class ControlBrowser {
             this.snapshots.delete(page);
             return null;
           }
+          if (!isNavigationContextError(error)) {
+            this.rethrowActionError('tabs', page, error, 'tabs');
+          }
         }
         if (page.isClosed()) {
           this.tabs.delete(tabId);
@@ -416,9 +469,19 @@ export class ControlBrowser {
 
     let tabId = input.tabId;
     if (action === 'open') {
-      let page = this.tabs.size === 1 ? this.context.pages()[0] : undefined;
-      if (page?.url() !== 'about:blank') page = await this.context.newPage();
-      tabId = Array.from(this.tabs).find(([, item]) => item === page)?.[0];
+      const onlyTab = this.tabs.size === 1 ? this.tabs.values().next().value : undefined;
+      const page = onlyTab?.url() === 'about:blank'
+        ? onlyTab
+        : await this.withNewPageLock(async () => {
+          if (!this.context?.browser()?.isConnected()) {
+            throw new ControlBrowserError('BROWSER_DISCONNECTED: 请用 open 重新连接。', {
+              code: 'BROWSER_DISCONNECTED',
+              retryAction: 'control_status',
+            });
+          }
+          return this.context.newPage();
+        });
+      tabId = this.findTabId(page) ?? (!page.isClosed() ? this.register(page) : undefined);
     }
     const page = typeof tabId === 'number' && this.tabs.get(tabId);
     if (!page || page.isClosed()) {

@@ -498,7 +498,7 @@ it('releases the profile on disconnect but reports unrelated close failures', as
   await expect(browser.close()).rejects.toThrow('other failure');
 });
 
-it('keeps tabs and sequential nextId intact when probe() runs on a live context', async () => {
+it('keeps tabs, popups, and concurrent open intact when probe() runs on a live context', async () => {
   const browser = new ControlBrowser();
   const state = browser as unknown as {
     context: unknown;
@@ -518,13 +518,22 @@ it('keeps tabs and sequential nextId intact when probe() runs on a live context'
     },
   });
   const firstPage = makePage('http://127.0.0.1/first');
+  const popupPage = makePage('http://127.0.0.1/popup');
   const pages: unknown[] = [firstPage];
   let newPageCalls = 0;
+  let releaseProbeNewPage!: () => void;
+  const probeNewPageGate = new Promise<void>(resolve => { releaseProbeNewPage = resolve; });
+  let probeNewPageStarted!: () => void;
+  const probeStarted = new Promise<void>(resolve => { probeNewPageStarted = resolve; });
   state.context = {
     browser: () => ({ isConnected: () => true }),
     pages: () => pages,
     newPage: async () => {
       newPageCalls++;
+      if (newPageCalls === 1) {
+        probeNewPageStarted();
+        await probeNewPageGate;
+      }
       const next = newPageCalls === 1
         ? makePage('about:blank', { closeThrows: true })
         : makePage('about:blank');
@@ -536,12 +545,21 @@ it('keeps tabs and sequential nextId intact when probe() runs on a live context'
   state.register(firstPage);
   expect(Array.from(state.tabs.keys())).toEqual([1]);
 
-  expect(await browser.probe()).toEqual({ ok: true, state: 'ready' });
-  expect(Array.from(state.tabs.keys())).toEqual([1]);
+  const probePromise = browser.probe();
+  await probeStarted;
+  // Interleave both a popup page event and a concurrent open while probe() is inside context.newPage().
+  state.register(popupPage);
+  const openPromise = browser.run({ action: 'open', url: 'http://127.0.0.1/second' });
+  releaseProbeNewPage();
 
-  const opened = await browser.run({ action: 'open', url: 'http://127.0.0.1/second' });
-  expect(opened.tabId).toBe(2);
-  expect(Array.from(state.tabs.keys())).toEqual([1, 2]);
+  const [probeResult, opened] = await Promise.all([probePromise, openPromise]);
+  expect(probeResult).toEqual({ ok: true, state: 'ready' });
+  expect(opened.tabId).toBe(3);
+  expect(Array.from(state.tabs.entries()).map(([id, p]) => [id, (p as { url: () => string }).url()])).toEqual([
+    [1, 'http://127.0.0.1/first'],
+    [2, 'http://127.0.0.1/popup'],
+    [3, 'about:blank'],
+  ]);
 });
 
 it('isolates per-tab close and navigation errors in tabs while still throwing BROWSER_DISCONNECTED', async () => {
@@ -591,6 +609,22 @@ it('isolates per-tab close and navigation errors in tabs while still throwing BR
     ],
   });
   expect(Array.from(state.tabs.keys())).toEqual([1, 4]);
+
+  healthy.title = async () => {
+    throw Object.assign(new Error('page.title: Timeout 5000ms exceeded.'), { name: 'TimeoutError' });
+  };
+  await expect(browser.run({ action: 'tabs' })).rejects.toMatchObject({
+    name: 'ControlBrowserError',
+    code: 'ACTION_TIMEOUT',
+    actionDispatched: false,
+    doNotReplay: false,
+    retryAction: 'tabs',
+  });
+
+  healthy.title = async () => {
+    throw new Error('unexpected protocol failure');
+  };
+  await expect(browser.run({ action: 'tabs' })).rejects.toThrow('unexpected protocol failure');
 
   healthy.title = async () => {
     connected = false;
