@@ -29,8 +29,17 @@ export interface CodexControlViewInput {
   controlReleased: boolean;
 }
 
-export interface CodexControlView {
+export interface CodexWriterGate {
   desktopOccupied: boolean;
+  canDeliverNow: boolean;
+  canEnqueuePrompt: boolean;
+  retryBlocked: boolean;
+  canContinueStep: boolean;
+  interventionsBlocked: boolean;
+  writeBlockedReason: string;
+}
+
+export interface CodexControlView extends CodexWriterGate {
   slimStatusNote: string;
   canRelease: boolean;
   canTakeoverIdleCodex: boolean;
@@ -41,6 +50,114 @@ export function sessionControlKey(
   session: Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'> | null | undefined,
 ): string | null {
   return session ? `${session.runnerId}::${session.hubSessionId}` : null;
+}
+
+export function sameProviderSessionId(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  return (a?.trim().toLowerCase() ?? '') === (b?.trim().toLowerCase() ?? '');
+}
+
+export type ConfirmedControlBinding = Pick<
+  RemoteSessionInfo,
+  'hubSessionId' | 'hostGeneration' | 'providerSessionId' | 'controlConnected' | 'executionState' | 'currentTurnId'
+>;
+
+export function applyConfirmedControlToSessions(
+  sessions: readonly RemoteSessionInfo[],
+  runnerId: string,
+  confirmed: ConfirmedControlBinding,
+  observedAt: number,
+): RemoteSessionInfo[] {
+  let changed = false;
+  const next = sessions.map((item) => {
+    if (
+      item.runnerId !== runnerId ||
+      item.hubSessionId !== confirmed.hubSessionId ||
+      item.hostGeneration !== confirmed.hostGeneration ||
+      !sameProviderSessionId(item.providerSessionId, confirmed.providerSessionId) ||
+      item.currentTurnId
+    ) {
+      return item;
+    }
+    changed = true;
+    return {
+      ...item,
+      controlConnected: confirmed.controlConnected,
+      executionState: confirmed.executionState,
+      currentTurnId: confirmed.currentTurnId,
+      bindingStateAtMs: observedAt,
+      desktopActive: false,
+    };
+  });
+  return changed ? next : (sessions as RemoteSessionInfo[]);
+}
+
+export function resolveControlPhaseAfterCancel(
+  sessions: readonly RemoteSessionInfo[],
+  runnerId: string,
+  hubSessionId: string,
+): AgentHubControlPhase {
+  const current = sessions.find(
+    (s) => s.runnerId === runnerId && s.hubSessionId === hubSessionId,
+  );
+  return syncControlPhaseForSession('readonly', null, current);
+}
+
+export const WORKSTATION_RESTART_NOTICE_EN = 'Workstation restarted. Check control before retrying.';
+export const WORKSTATION_RESTART_NOTICE_ZH = '工作站已重启，请核对控制权后重试';
+
+export function workstationRestartNotice(isEn: boolean): string {
+  return isEn ? WORKSTATION_RESTART_NOTICE_EN : WORKSTATION_RESTART_NOTICE_ZH;
+}
+
+export interface SessionControlEffectSnapshot {
+  runnerId: string;
+  hubSessionId: string;
+  providerSessionId?: string;
+  visible: boolean | undefined;
+  generation: string | undefined;
+  controlConnected: boolean;
+  currentTurnId: string | null | undefined;
+  desktopActive: boolean | undefined;
+}
+
+export interface SessionControlTransition {
+  abortActive: boolean;
+  clearProgress: boolean;
+  notice: 'keep' | 'clear' | 'restart';
+  clearReleased: boolean;
+}
+
+export function resolveSessionControlTransition(
+  prev: SessionControlEffectSnapshot | null,
+  next: SessionControlEffectSnapshot,
+  hasActiveRequest: boolean,
+): SessionControlTransition {
+  if (!prev) {
+    return { abortActive: false, clearProgress: false, notice: 'keep', clearReleased: false };
+  }
+  const sessionChanged =
+    prev.runnerId !== next.runnerId ||
+    prev.hubSessionId !== next.hubSessionId ||
+    !sameProviderSessionId(prev.providerSessionId, next.providerSessionId) ||
+    prev.visible !== next.visible;
+  if (sessionChanged) {
+    return { abortActive: hasActiveRequest, clearProgress: true, notice: 'clear', clearReleased: true };
+  }
+  const clearReleased = Boolean(next.controlConnected || next.currentTurnId || next.desktopActive);
+  if (prev.generation !== next.generation && hasActiveRequest && next.visible !== false) {
+    return { abortActive: true, clearProgress: true, notice: 'restart', clearReleased };
+  }
+  const controlStateChanged =
+    prev.controlConnected !== next.controlConnected ||
+    prev.currentTurnId !== next.currentTurnId ||
+    prev.desktopActive !== next.desktopActive;
+  if (controlStateChanged) {
+    return { abortActive: false, clearProgress: false, notice: 'clear', clearReleased };
+  }
+  return { abortActive: false, clearProgress: false, notice: 'keep', clearReleased: false };
 }
 
 /**
@@ -100,6 +217,16 @@ export function resolveCodexControlView(input: CodexControlViewInput): CodexCont
     controlReleased,
   } = input;
 
+  const effectiveReleasing = releasing || session.executionState === 'releasing_control';
+  const effectiveCmdBusy = cmdBusy || controlPending;
+  const resolvedHostGen = runner?.hostGeneration || session.hostGeneration || '';
+  const canSendToRunner = Boolean(
+    browserOnline &&
+      session.online &&
+      resolvedHostGen &&
+      !effectiveCmdBusy,
+  );
+
   const isControlled = session.controlConnected;
   const pid = session.providerSessionId?.trim().toLowerCase();
   const sameGeneration = !runner?.hostGeneration || !session.hostGeneration || runner.hostGeneration === session.hostGeneration;
@@ -117,8 +244,49 @@ export function resolveCodexControlView(input: CodexControlViewInput): CodexCont
     session.agent === 'codex' &&
     !isControlled &&
     session.online &&
-    !releasing &&
+    !effectiveReleasing &&
     (Boolean(session.desktopActive) || candidateDesktopActive);
+
+  const canDeliverNow =
+    !desktopOccupied &&
+    !hasQueued &&
+    canSendToRunner &&
+    !isRemoteRunning &&
+    !waiting &&
+    !effectiveReleasing &&
+    !hasPendingOptimisticPrompt;
+  const canEnqueuePrompt = !desktopOccupied && !effectiveReleasing && !controlPending;
+  const retryBlocked =
+    desktopOccupied ||
+    !canSendToRunner ||
+    isRemoteRunning ||
+    effectiveReleasing ||
+    waiting ||
+    hasPendingOptimisticPrompt;
+  const canContinueStep =
+    canDeliverNow &&
+    !desktopOccupied &&
+    session.online &&
+    !waiting &&
+    !hasQueued &&
+    !hasPendingOptimisticPrompt &&
+    !isRemoteRunning &&
+    !effectiveReleasing &&
+    !effectiveCmdBusy;
+  const interventionsBlocked = effectiveCmdBusy || effectiveReleasing || desktopOccupied;
+  const writeBlockedReason = desktopOccupied
+    ? (isEn
+      ? 'Active in Codex Desktop. Close or release it on desktop before sending.'
+      : 'Codex 桌面端正在占用此会话，请先在桌面端关闭或释放后再发送')
+    : effectiveReleasing
+      ? (isEn
+        ? 'Releasing session control. Wait until release finishes.'
+        : '正在释放控制权，请等待释放完成后再发送')
+      : controlPending
+        ? (isEn
+          ? 'Wait for session control to finish before sending.'
+          : '请等控制权切换完成后再发送')
+        : '';
 
   const idle = !waiting && !session.currentTurnId && !isRemoteRunning;
   const canRelease =
@@ -140,6 +308,7 @@ export function resolveCodexControlView(input: CodexControlViewInput): CodexCont
     launchingKey !== session.providerSessionId &&
     controlPhase !== 'interrupting' &&
     controlPhase !== 'releasing' &&
+    !effectiveReleasing &&
     !hasQueued &&
     !hasPendingOptimisticPrompt &&
     !cmdBusy &&
@@ -152,7 +321,7 @@ export function resolveCodexControlView(input: CodexControlViewInput): CodexCont
       ? (isEn ? 'Workstation offline' : '工作站离线')
       : controlPhase === 'interrupting'
         ? (isEn ? 'Stopping…' : '中断中…')
-        : releasing
+        : effectiveReleasing
           ? (isEn ? 'Releasing…' : '正在释放…')
           : desktopOccupied
             ? (isEn ? 'Active in Codex Desktop' : 'Codex 桌面端运行中')
@@ -170,6 +339,12 @@ export function resolveCodexControlView(input: CodexControlViewInput): CodexCont
 
   return {
     desktopOccupied,
+    canDeliverNow,
+    canEnqueuePrompt,
+    retryBlocked,
+    canContinueStep,
+    interventionsBlocked,
+    writeBlockedReason,
     slimStatusNote,
     canRelease,
     canTakeoverIdleCodex,

@@ -324,9 +324,10 @@ describe('Zero-Config Runner-Tunneled Remote Control & Device Detail Sheet', () 
     });
     expect(fullDisk?.disk.freeBytes).toBe(0);
     expect(formatStorageBytes(fullDisk?.disk.freeBytes)).toBe('0 B');
-    expect(getTelemetryFreshness(fullDisk!, Date.parse('2026-12-22T08:00:05Z')).isStale).toBe(false);
-    expect(getTelemetryFreshness(fullDisk!, Date.parse('2026-12-22T08:00:15Z')).isStale).toBe(true);
-    expect(getTelemetryFreshness({ sampledAt: '2026-12-22T08:00:00Z' }, Date.parse('2026-12-22T08:00:00Z') + DEFAULT_TELEMETRY_STALE_AFTER_MS).isStale).toBe(true);
+    const receivedAtMs = Date.parse('2026-12-22T08:00:00Z');
+    expect(getTelemetryFreshness(fullDisk!, Date.parse('2026-12-22T08:00:05Z'), receivedAtMs).isStale).toBe(false);
+    expect(getTelemetryFreshness(fullDisk!, Date.parse('2026-12-22T08:00:15Z'), receivedAtMs).isStale).toBe(true);
+    expect(getTelemetryFreshness({ sampledAt: '2026-12-22T08:00:00Z' }, receivedAtMs + DEFAULT_TELEMETRY_STALE_AFTER_MS, receivedAtMs).isStale).toBe(true);
     expect(formatSampledAtLabel('2026-12-22T08:00:00Z')).toMatch(/^\d{2}:\d{2}:\d{2}$/);
     expect(formatSampledAtLabel('')).toBe('--');
   });
@@ -347,6 +348,17 @@ describe('Zero-Config Runner-Tunneled Remote Control & Device Detail Sheet', () 
       { runners: [], sessions: [{ runnerId: 'other', online: true, executionState: 'running' } as never] },
     );
     expect(unboundLocal?.runningTaskCount).toBe(0);
+    expect(resolveLiveDeviceDetailTarget(baseTarget, {
+      runners: [{ id: 'dev-other', deviceName: 'Other-PC', online: true } as never],
+      sessions: [],
+    })).toMatchObject({ deviceKey: 'dev-remote', online: false, runningTaskCount: 0 });
+    expect(resolveLiveDeviceDetailTarget(baseTarget, { runners: [], sessions: [], lastSyncedAt: 1_700_000_000_000, loading: false }))
+      .toMatchObject({ deviceKey: 'dev-remote', online: false, runningTaskCount: 0 });
+    expect(resolveLiveDeviceDetailTarget(baseTarget, { runners: [], sessions: [], lastSyncedAt: null, loading: false })).toBe(baseTarget);
+    expect(resolveLiveDeviceDetailTarget(baseTarget, { runners: [], sessions: [], loading: true })).toBe(baseTarget);
+    expect(resolveLiveDeviceDetailTarget(baseTarget, { runners: [], sessions: [], loading: false }))
+      .toMatchObject({ deviceKey: 'dev-remote', online: false, runningTaskCount: 0 });
+    expect(resolveLiveDeviceDetailTarget(offline!, { runners: [], sessions: [], lastSyncedAt: 1_700_000_000_000 })).toBe(offline);
 
     const stubStore: RemoteDesktopStore = {
       detailTarget: null, activeDesktopTarget: null,

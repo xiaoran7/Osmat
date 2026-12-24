@@ -38,6 +38,7 @@ class OsmatKeepAliveService : Service() {
     }
 
     private val binder = LocalBinder()
+    @Volatile
     private var loopbackServer: LoopbackControlServer? = null
     private var taskWakeLock: PowerManager.WakeLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -54,6 +55,11 @@ class OsmatKeepAliveService : Service() {
 
     val loopbackBaseUrl: String
         get() = loopbackServer?.baseUrl ?: "http://127.0.0.1:${LoopbackControlServer.DEFAULT_PORT}"
+
+    fun ensureLoopbackServerStarted(): Int =
+        ensureLoopbackServerStarted(loopbackServer) { err ->
+            Log.w(TAG, "Loopback server restart failed", err)
+        }
 
     override fun onCreate() {
         super.onCreate()
@@ -346,8 +352,8 @@ class OsmatKeepAliveService : Service() {
             .setOngoing(false)
             .setAutoCancel(true)
             .setContentIntent(contentPi)
-            .addAction(0, getString(R.string.approval_action_approve), approvePi)
-            .addAction(0, getString(R.string.approval_action_deny), denyPi)
+            .addAction(buildInlineApproveAction(getString(R.string.approval_action_approve), approvePi))
+            .addAction(buildInlineDenyAction(getString(R.string.approval_action_deny), denyPi))
             .build()
 
         nm.notify(notifId, notification)
@@ -451,6 +457,22 @@ class OsmatKeepAliveService : Service() {
         internal fun inlineApprovalContentRequestCode(approvalId: String): Int =
             INLINE_APPROVAL_CONTENT_PI_BASE + inlineApprovalSlot(approvalId)
 
+        internal fun buildInlineApproveAction(
+            title: CharSequence,
+            pendingIntent: PendingIntent?,
+        ): NotificationCompat.Action =
+            NotificationCompat.Action.Builder(0, title, pendingIntent)
+                .setAuthenticationRequired(true)
+                .build()
+
+        internal fun buildInlineDenyAction(
+            title: CharSequence,
+            pendingIntent: PendingIntent?,
+        ): NotificationCompat.Action =
+            NotificationCompat.Action.Builder(0, title, pendingIntent)
+                .setAuthenticationRequired(false)
+                .build()
+
         internal fun buildInlineApprovalContentIntent(context: Context, sessionId: String?): Intent =
             Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -490,6 +512,16 @@ class OsmatKeepAliveService : Service() {
             runCatching {
                 appCtx.getSystemService(NotificationManager::class.java)?.cancel(notifId)
             }
+        }
+
+        internal fun ensureLoopbackServerStarted(
+            server: LoopbackControlServer?,
+            onFailure: (Throwable) -> Unit = {},
+        ): Int {
+            val currentPort = server?.boundPort ?: 0
+            if (currentPort > 0) return currentPort
+            if (server == null) return 0
+            return runCatching { server.start() }.onFailure(onFailure).getOrDefault(0)
         }
 
         internal fun generateLoopbackToken(): String {

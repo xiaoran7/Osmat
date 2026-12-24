@@ -10,7 +10,7 @@ import {
   SessionPromptCache,
   compileThreeTierSystemPrompt,
   computePromptConfigurationHash,
-  peekSessionPromptCache,
+  previewSessionPrompt,
   type CompileSystemPromptParams,
 } from '@osmat/harness';
 
@@ -25,13 +25,18 @@ function getIsolatedPreviewCache(liveCache: PromptCachePort): SessionPromptCache
   return previewCache;
 }
 
+export function invalidatePreviewPromptCache(liveCache: PromptCachePort): void {
+  isolatedPreviewCaches.get(liveCache)?.invalidateAll();
+}
+
 export function resolvePreviewPrompt(params: {
   liveCache: PromptCachePort;
   sessionId?: string;
+  branchKey?: string;
   compileParams: CompileSystemPromptParams;
   invalidate?: boolean;
 }): { prompt: CompiledSystemPrompt; fromCache: boolean } {
-  const { liveCache, sessionId, compileParams, invalidate } = params;
+  const { liveCache, sessionId, branchKey, compileParams, invalidate } = params;
   if (!sessionId) {
     const configurationHash = computePromptConfigurationHash(compileParams);
     const prompt = compileThreeTierSystemPrompt(compileParams);
@@ -40,18 +45,14 @@ export function resolvePreviewPrompt(params: {
   }
 
   // Active live session: strictly read-only on `liveCache` (never write or invalidate).
-  if (liveCache.has(sessionId)) {
-    let configurationHash: string;
+  if (liveCache.has(sessionId, branchKey)) {
     if (!invalidate) {
-      const peeked = peekSessionPromptCache(liveCache, sessionId, compileParams);
-      if (peeked.fromCache && peeked.prompt) return { prompt: peeked.prompt, fromCache: true };
-      configurationHash = peeked.configurationHash;
-    } else {
-      configurationHash = computePromptConfigurationHash(compileParams);
+      return previewSessionPrompt(liveCache, sessionId, compileParams, branchKey);
     }
+    const configurationHash = computePromptConfigurationHash(compileParams);
     const prompt = compileThreeTierSystemPrompt({
       ...compileParams,
-      previousStablePrefixHash: compileParams.previousStablePrefixHash ?? liveCache.getLastPrefixHash?.(sessionId),
+      previousStablePrefixHash: compileParams.previousStablePrefixHash ?? liveCache.getLastPrefixHash?.(sessionId, branchKey),
     });
     prompt.configurationHash = configurationHash;
     return { prompt, fromCache: false };
@@ -59,12 +60,13 @@ export function resolvePreviewPrompt(params: {
 
   // Cold preview-only session: preserve preview freeze/invalidation in an isolated cache without writing to `liveCache`.
   const previewCache = getIsolatedPreviewCache(liveCache);
-  if (invalidate) previewCache.invalidate(sessionId);
-  const lastLivePrefixHash = liveCache.getLastPrefixHash?.(sessionId);
+  if (invalidate) previewCache.invalidate(sessionId, branchKey);
+  const lastLivePrefixHash = liveCache.getLastPrefixHash?.(sessionId, branchKey);
   return previewCache.getOrCompile(
     sessionId,
     lastLivePrefixHash && !compileParams.previousStablePrefixHash
       ? { ...compileParams, previousStablePrefixHash: lastLivePrefixHash }
       : compileParams,
+    branchKey,
   );
 }

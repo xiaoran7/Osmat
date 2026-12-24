@@ -6,7 +6,6 @@
  * Author: Tanner
  */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -15,6 +14,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 import { ensureOsmatAcpPluginInstalled } from '../src/osmat-acp-plugin-bridge.js';
 import { buildLiveOsmatCandidates, mergeDiscoveryCandidates, withLocalClaudeEfforts } from '../src/local-runner-merge.js';
+import { runAcpBridgeSequence } from './acp-bridge-test-utils.js';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
@@ -422,18 +422,15 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
       { method: 'agenthub/history', params: { sessionId: providerId } },
       { method: 'session/prompt', params: { sessionId: providerId, prompt: '/compact preserve status' } },
     ];
-    const output = await new Promise<string>((resolve, reject) => {
-      const child = execFile(process.execPath, [join(plugin.pluginDir, 'index.mjs')], {
-        env: { ...process.env, OSMAT_LOCAL_HUB_URL: url, OSMAT_LOCAL_HUB_TOKEN: 'test' }, timeout: 7000, windowsHide: true,
-      }, (error, stdout) => error ? reject(error) : resolve(stdout));
-      child.stdin!.end(requests.map((request, id) => JSON.stringify({ jsonrpc: '2.0', id, ...request })).join('\n'));
-    });
+    const output = await runAcpBridgeSequence(join(plugin.pluginDir, 'index.mjs'), url, requests, 7000);
     const frames = output.trim().split('\n').map(line => JSON.parse(line));
     expect(frames[0].result.sessions[0].sessionId).toBe(providerId);
     expect(frames[1].result.items).toMatchObject([
-      { role: 'user', text: 'report status' }, { role: 'assistant', text: 'verified' },
+      { role: 'user', kind: 'message', text: 'report status' },
+      { role: 'assistant', kind: 'thinking', text: 'private thought' },
+      { role: 'assistant', kind: 'message', text: 'verified' },
     ]);
-    expect(output).not.toContain('private thought');
+    expect(output).not.toContain('other branch');
     expect(frames.some(f => f.params?.update?.content?.text?.includes('已跳过上下文压缩'))).toBe(true);
     expect(frames.at(-1)?.result?.stopReason).toBe('end_turn');
   });
@@ -460,12 +457,7 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
         },
       })),
     ];
-    await new Promise<void>((resolve, reject) => {
-      const child = execFile(process.execPath, [join(plugin.pluginDir, 'index.mjs')], {
-        env: { ...process.env, OSMAT_LOCAL_HUB_URL: url, OSMAT_LOCAL_HUB_TOKEN: 'test' }, timeout: 5000, windowsHide: true,
-      }, error => error ? reject(error) : resolve());
-      child.stdin!.end(requests.map((request, id) => JSON.stringify({ jsonrpc: '2.0', id, ...request })).join('\n'));
-    });
+    await runAcpBridgeSequence(join(plugin.pluginDir, 'index.mjs'), url, requests, 5000);
     expect(received).toHaveLength(4);
     expect(received[0]?.modelId).toBe('initial');
     expect(received[1]).toMatchObject({

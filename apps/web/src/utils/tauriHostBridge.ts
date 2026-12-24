@@ -314,12 +314,31 @@ export async function stopDesktopOsmatRunner(): Promise<DesktopRunnerActionOutco
   }
 }
 
-export async function setDesktopRunnerAutoStart(enabled: boolean): Promise<DesktopOsmatRunnerStatus | null> {
-  if (!isTauriDesktopHost()) return null;
+export interface DesktopRunnerAutoStartResult {
+  ok: boolean;
+  status: DesktopOsmatRunnerStatus | null;
+  error?: string;
+}
+
+export interface DesktopLaunchAtLoginResult {
+  ok: boolean;
+  enabled: boolean;
+  error?: string;
+}
+
+export async function setDesktopRunnerAutoStart(enabled: boolean): Promise<DesktopRunnerAutoStartResult> {
+  if (!isTauriDesktopHost()) {
+    return { ok: false, status: null, error: 'Desktop host unavailable' };
+  }
   try {
-    return await invokeTauriCommand<DesktopOsmatRunnerStatus>('osmat_runner_set_auto_start', { enabled });
-  } catch {
-    return null;
+    const status = await invokeTauriCommand<DesktopOsmatRunnerStatus>('osmat_runner_set_auto_start', { enabled });
+    return { ok: true, status };
+  } catch (err) {
+    return {
+      ok: false,
+      status: null,
+      error: err instanceof Error ? err.message : String(err || 'IPC error'),
+    };
   }
 }
 
@@ -354,12 +373,19 @@ export async function getDesktopLaunchAtLogin(): Promise<boolean> {
   }
 }
 
-export async function setDesktopLaunchAtLogin(enabled: boolean): Promise<boolean> {
-  if (!isTauriDesktopHost()) return false;
+export async function setDesktopLaunchAtLogin(enabled: boolean): Promise<DesktopLaunchAtLoginResult> {
+  if (!isTauriDesktopHost()) {
+    return { ok: false, enabled: false, error: 'Desktop host unavailable' };
+  }
   try {
-    return await invokeTauriCommand<boolean>('osmat_set_launch_at_login', { enabled });
-  } catch {
-    return false;
+    const applied = await invokeTauriCommand<boolean>('osmat_set_launch_at_login', { enabled });
+    return { ok: true, enabled: Boolean(applied) };
+  } catch (err) {
+    return {
+      ok: false,
+      enabled: false,
+      error: err instanceof Error ? err.message : String(err || 'IPC error'),
+    };
   }
 }
 
@@ -389,7 +415,9 @@ export async function syncDesktopWindowZoom(factor: number): Promise<void> {
       const ok = await invokeTauriCommand<boolean>('osmat_window_set_zoom', { factor: safe });
       if (ok) {
         if (typeof document !== 'undefined') {
-          (document.documentElement.style as CSSStyleDeclaration & { zoom?: string }).zoom = '';
+          const style = document.documentElement.style as CSSStyleDeclaration & { zoom?: string };
+          style.zoom = '';
+          style.removeProperty('--osmat-css-zoom');
         }
         return;
       }
@@ -398,8 +426,17 @@ export async function syncDesktopWindowZoom(factor: number): Promise<void> {
     }
   }
   if (typeof document !== 'undefined') {
-    (document.documentElement.style as CSSStyleDeclaration & { zoom?: string }).zoom =
-      Math.abs(safe - 1) < 0.005 ? '' : String(safe);
+    const style = document.documentElement.style as CSSStyleDeclaration & { zoom?: string };
+    const isReset = Math.abs(safe - 1) < 0.005;
+    style.zoom = isReset ? '' : String(safe);
+    if (isReset) {
+      style.removeProperty('--osmat-css-zoom');
+    } else {
+      style.setProperty('--osmat-css-zoom', String(safe));
+    }
+  }
+  if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(OSMAT_WINDOW_ZOOM_EVENT, { detail: { zoom: safe } }));
   }
 }
 

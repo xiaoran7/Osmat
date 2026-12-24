@@ -65,6 +65,8 @@ export const DEFAULT_PRODUCT_SETTINGS: ProductSettingsState = {
   hasUpstreamApiKey: false, upstreamApiKeyMasked: '',
   sidebarPages: ['chat', 'terminal', 'prompts', 'devices'],
   smartPcActiveMute: true,
+  fcmEnabled: true,
+  notificationsEnabled: true,
 };
 
 export type NormalizedRunStreamEvent = RunStreamSseEvent & { runId?: string; finalText?: string };
@@ -76,6 +78,7 @@ export interface StreamProductRunParams {
   truncateBeforeEntryId?: string; branchParentId?: string | null; executionPlane: ExecutionPlane;
   effort: ProductEffortLevel; settings: ProductSettingsState; hostCapabilities: ProductHostCapabilities;
   models: ModelDescriptor[]; signal: AbortSignal; onEvent: (event: NormalizedRunStreamEvent) => void;
+  idleTimeoutMs?: number;
 }
 
 let localPromptCache: SessionPromptCache | null = null;
@@ -143,16 +146,25 @@ export function sanitizeSettingsForStorage(settings: ProductSettingsState): Prod
   };
 }
 
+const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
 export function normalizeProductSettings(raw: Record<string, unknown> | Partial<ProductSettingsState> | null | undefined): ProductSettingsState {
-  const src = (raw ?? {}) as Record<string, unknown>;
-  const saved = readLocalJson<Partial<ProductSettingsState>>(LS_PRODUCT_KEYS.settings, DEFAULT_PRODUCT_SETTINGS);
-  const pages = ((Array.isArray(src.sidebarPages) ? src.sidebarPages : saved.sidebarPages) ?? [])
-    .map((p) => String(p) as MainPageId).filter((p) => VALID_PAGES.has(p));
+  const src: Record<string, unknown> = isPlainRecord(raw) ? raw : {};
+  const savedRaw = readLocalJson<Partial<ProductSettingsState>>(LS_PRODUCT_KEYS.settings, DEFAULT_PRODUCT_SETTINGS);
+  const saved: Record<string, unknown> = isPlainRecord(savedRaw) ? savedRaw : {};
+  const rawPages = Array.isArray(src.sidebarPages)
+    ? src.sidebarPages
+    : Array.isArray(saved.sidebarPages)
+      ? saved.sidebarPages
+      : [];
+  const pages = rawPages.map((p) => String(p) as MainPageId).filter((p) => VALID_PAGES.has(p));
   const pickExactStr = (a: unknown, b: unknown, fb: string): string => {
     if (typeof a === 'string') return a.trim();
     if (typeof b === 'string') return b.trim();
     return fb;
   };
+  const savedStr = (value: unknown, fb: string): string => (typeof value === 'string' ? value : fb);
   const upstreamApiKey = typeof src.upstreamApiKey === 'string' ? src.upstreamApiKey : '';
   const hasKeyFromSrc =
     typeof src.hasUpstreamApiKey === 'boolean'
@@ -161,14 +173,14 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
         ? src.hasApiKey
         : upstreamApiKey.trim().length > 0
           ? true
-          : Boolean(saved.hasUpstreamApiKey);
+          : saved.hasUpstreamApiKey === true;
   const maskedFromSrc =
     typeof src.upstreamApiKeyMasked === 'string'
       ? src.upstreamApiKeyMasked
       : typeof src.apiKeyMasked === 'string'
         ? src.apiKeyMasked
         : hasKeyFromSrc
-          ? (saved.upstreamApiKeyMasked ?? '')
+          ? savedStr(saved.upstreamApiKeyMasked, '')
           : '';
   const agentHubToken = typeof src.agentHubToken === 'string' ? src.agentHubToken : '';
   const hasAgentHubAuth =
@@ -176,12 +188,12 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
       ? src.hasAgentHubAuth
       : agentHubToken.trim().length > 0
         ? true
-        : Boolean(saved.hasAgentHubAuth);
+        : saved.hasAgentHubAuth === true;
   const agentHubTokenMasked =
     typeof src.agentHubTokenMasked === 'string'
       ? src.agentHubTokenMasked
       : hasAgentHubAuth
-        ? (saved.agentHubTokenMasked ?? '')
+        ? savedStr(saved.agentHubTokenMasked, '')
         : '';
   const agentHubAuthFingerprint =
     typeof src.agentHubAuthFingerprint === 'string'
@@ -189,20 +201,23 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
       : typeof src.agentHubTokenMasked === 'string'
         ? ''
         : hasAgentHubAuth
-          ? (saved.agentHubAuthFingerprint ?? '')
+          ? savedStr(saved.agentHubAuthFingerprint, '')
           : '';
   return {
-    startInstruction: typeof src.startInstruction === 'string' ? src.startInstruction : (saved.startInstruction ?? ''),
-    defaultModelId: pickExactStr(src.defaultModelId, src.defaultModel, saved.defaultModelId ?? DEFAULT_PRODUCT_SETTINGS.defaultModelId),
+    startInstruction: typeof src.startInstruction === 'string' ? src.startInstruction : savedStr(saved.startInstruction, DEFAULT_PRODUCT_SETTINGS.startInstruction),
+    defaultModelId: pickExactStr(src.defaultModelId, src.defaultModel, savedStr(saved.defaultModelId, DEFAULT_PRODUCT_SETTINGS.defaultModelId)),
     defaultHarnessMode: isHarnessMode(src.defaultHarnessMode) ? src.defaultHarnessMode
       : isHarnessMode(saved.defaultHarnessMode) ? saved.defaultHarnessMode : DEFAULT_PRODUCT_SETTINGS.defaultHarnessMode,
     defaultExecutionPlane: typeof src.defaultExecutionPlane === 'string' && VALID_PLANES.has(src.defaultExecutionPlane as ExecutionPlane)
-      ? (src.defaultExecutionPlane as ExecutionPlane) : (saved.defaultExecutionPlane ?? 'hybrid-auto'),
-    upstreamBaseUrl: pickExactStr(src.upstreamBaseUrl, src.apiBaseUrl, saved.upstreamBaseUrl ?? DEFAULT_PRODUCT_SETTINGS.upstreamBaseUrl),
+      ? (src.defaultExecutionPlane as ExecutionPlane)
+      : typeof saved.defaultExecutionPlane === 'string' && VALID_PLANES.has(saved.defaultExecutionPlane as ExecutionPlane)
+        ? (saved.defaultExecutionPlane as ExecutionPlane)
+        : DEFAULT_PRODUCT_SETTINGS.defaultExecutionPlane,
+    upstreamBaseUrl: pickExactStr(src.upstreamBaseUrl, src.apiBaseUrl, savedStr(saved.upstreamBaseUrl, DEFAULT_PRODUCT_SETTINGS.upstreamBaseUrl)),
     upstreamApiKey,
     hasUpstreamApiKey: hasKeyFromSrc,
     upstreamApiKeyMasked: maskedFromSrc,
-    agentHubBaseUrl: pickExactStr(src.agentHubBaseUrl, undefined, saved.agentHubBaseUrl ?? ''),
+    agentHubBaseUrl: pickExactStr(src.agentHubBaseUrl, undefined, savedStr(saved.agentHubBaseUrl, '')),
     agentHubToken,
     hasAgentHubAuth,
     agentHubTokenMasked,
@@ -211,6 +226,12 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
     smartPcActiveMute: typeof src.smartPcActiveMute === 'boolean'
       ? src.smartPcActiveMute
       : (typeof saved.smartPcActiveMute === 'boolean' ? saved.smartPcActiveMute : true),
+    fcmEnabled: typeof src.fcmEnabled === 'boolean'
+      ? src.fcmEnabled
+      : (typeof saved.fcmEnabled === 'boolean' ? saved.fcmEnabled : true),
+    notificationsEnabled: typeof src.notificationsEnabled === 'boolean'
+      ? src.notificationsEnabled
+      : (typeof saved.notificationsEnabled === 'boolean' ? saved.notificationsEnabled : true),
   };
 }
 
@@ -426,8 +447,11 @@ export function normalizeIncomingFrame(
       finalText: typeof raw.text === 'string' ? raw.text : undefined,
     });
   } else if (type === 'run_error') {
-    emit({ type: 'run_error', runId, sessionId, turn, message: String(raw.message ?? raw.error ?? 'Run failed.'),
-      ...(raw.aborted === true ? { aborted: true } : {}) });
+    emit({
+      type: 'run_error', runId, sessionId, turn, message: String(raw.message ?? raw.error ?? 'Run failed.'),
+      ...(typeof raw.code === 'string' && raw.code.trim() ? { code: raw.code.trim() } : {}),
+      ...(raw.aborted === true ? { aborted: true } : {}),
+    });
   }
 }
 
@@ -556,15 +580,60 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
     }),
   });
   const res = await fetchWithHeaderTimeout(params.streamUrl, reqInit, 30_000);
-  const headerRunId = res.headers.get('x-osmat-run-id')?.trim();
+  const headerRunId = res.headers.get('x-osmat-run-id')?.trim() || '';
   const headerSid = res.headers.get('x-osmat-session-id')?.trim() || params.sessionId;
   if (!res.ok) {
     let message = `HTTP ${res.status}`;
     try { const err = (await res.json()) as Record<string, unknown>; message = String(err.message ?? err.error ?? message); } catch { /* ignore */ }
-    params.onEvent({ type: 'run_error', runId: headerRunId ?? params.runId, sessionId: headerSid, turn: 0, message });
+    params.onEvent({ type: 'run_error', runId: headerRunId || params.runId, sessionId: headerSid, turn: 0, message });
     return;
   }
-  await consumeSseResponse(res, headerSid, params.modelId, params.onEvent, RUN_SSE_IDLE_TIMEOUT_MS);
+  let lastSeq = 0;
+  let sawTerminal = false;
+  let effectiveRunId = headerRunId;
+  const wrappedEmit = (ev: NormalizedRunStreamEvent) => {
+    if (ev.runId && !effectiveRunId) effectiveRunId = ev.runId;
+    if (ev.type === 'run_done' || ev.type === 'run_error') sawTerminal = true;
+    params.onEvent(ev);
+  };
+  let streamErr: unknown = null;
+  try {
+    await consumeSseResponse(
+      res,
+      headerSid,
+      params.modelId,
+      wrappedEmit,
+      params.idleTimeoutMs ?? RUN_SSE_IDLE_TIMEOUT_MS,
+      (seq) => { if (seq > lastSeq) lastSeq = seq; },
+    );
+  } catch (err) {
+    streamErr = err;
+  }
+  if (sawTerminal || params.signal.aborted) return;
+  const canResume =
+    (params.connectionMode === 'server-hub' || params.connectionMode === 'android-standalone') &&
+    Boolean(effectiveRunId) &&
+    /\/v1\/runs\/stream(?:\?.*)?$/.test(params.streamUrl);
+  if (!canResume) {
+    if (streamErr) throw streamErr;
+    return;
+  }
+  const eventsUrl = params.streamUrl.replace(
+    /\/v1\/runs\/stream(?:\?.*)?$/,
+    `/v1/runs/${encodeURIComponent(effectiveRunId)}/events?after=${lastSeq}`,
+  );
+  await attachActiveProductRunStream({
+    eventsUrl,
+    sessionId: headerSid,
+    modelId: params.modelId,
+    signal: params.signal,
+    onEvent: wrappedEmit,
+    onEventId: (seq) => { if (seq > lastSeq) lastSeq = seq; },
+    idleTimeoutMs: params.idleTimeoutMs,
+    initialLastSeq: lastSeq,
+  });
+  if (sawTerminal || params.signal.aborted) return;
+  throw streamErr ?? new Error('SSE stream ended before completion');
 }
 
 export async function steerActiveProductRun(baseUrl: string, mode: ConnectionRuntimeMode, runId: string, text: string, images?: WireImageAttachment[]): Promise<boolean> {
@@ -621,14 +690,19 @@ export async function attachActiveProductRunStream(params: {
   onEvent: (event: NormalizedRunStreamEvent) => void;
   onEventId?: (seq: number) => void;
   idleTimeoutMs?: number;
+  initialLastSeq?: number;
 }): Promise<boolean> {
-  let lastSeq = 0;
+  let lastSeq =
+    typeof params.initialLastSeq === 'number' && Number.isSafeInteger(params.initialLastSeq) && params.initialLastSeq > 0
+      ? params.initialLastSeq
+      : 0;
   let sawTerminal = false;
   const wrappedEmit = (ev: NormalizedRunStreamEvent) => {
     if (ev.type === 'run_done' || ev.type === 'run_error') sawTerminal = true;
     params.onEvent(ev);
   };
   const waitRetry = (attempt: number) => new Promise<void>((resolve) => {
+    if (params.signal.aborted) { resolve(); return; }
     const waitMs = Math.round(800 * 2 ** Math.min(attempt, 3) * (0.5 + Math.random() * 0.5));
     const onAbort = () => { clearTimeout(t); resolve(); };
     const t = setTimeout(() => { params.signal.removeEventListener('abort', onAbort); resolve(); }, waitMs);
@@ -637,7 +711,11 @@ export async function attachActiveProductRunStream(params: {
   let consecutiveFailures = 0;
   for (let totalAttempts = 0; totalAttempts < 8; totalAttempts += 1) {
     if (params.signal.aborted) return false;
-    const url = lastSeq > 0 ? params.eventsUrl.replace(/([?&]after=)\d+/, `$1${lastSeq}`) : params.eventsUrl;
+    const url = lastSeq > 0
+      ? (/([?&]after=)\d+/.test(params.eventsUrl)
+        ? params.eventsUrl.replace(/([?&]after=)\d+/, `$1${lastSeq}`)
+        : `${params.eventsUrl}${params.eventsUrl.includes('?') ? '&' : '?'}after=${lastSeq}`)
+      : params.eventsUrl;
     const headers: Record<string, string> = { Accept: 'text/event-stream', ...(lastSeq > 0 ? { 'Last-Event-ID': String(lastSeq) } : {}) };
     const reqInit = withAndroidLoopbackAuth(url, { method: 'GET', headers, signal: params.signal });
     try {
@@ -658,7 +736,8 @@ export async function attachActiveProductRunStream(params: {
       consecutiveFailures += 1;
       await waitRetry(consecutiveFailures - 1);
     } catch (err) {
-      if (params.signal.aborted || sawTerminal || consecutiveFailures >= 2 || totalAttempts >= 7) throw err;
+      if (params.signal.aborted) return false;
+      if (sawTerminal || consecutiveFailures >= 2 || totalAttempts >= 7) throw err;
       consecutiveFailures += 1;
       await waitRetry(consecutiveFailures - 1);
     }
@@ -671,7 +750,6 @@ export async function truncateProductSessionEntries(
   opts: { keepCount?: number; beforeEntryId?: string; afterEntryId?: string },
 ): Promise<PersistentChatSession | null> {
   if (mode === 'server-hub' || mode === 'android-standalone') {
-    if (mode === 'android-standalone') truncateAndroidSessionOverlay(sessionId, opts);
     const url = `${baseUrl}/v1/sessions/${encodeURIComponent(sessionId)}/truncate`;
     try {
       const res = await fetch(
@@ -687,6 +765,7 @@ export async function truncateProductSessionEntries(
       const data = (await res.json()) as { session?: Record<string, unknown> };
       if (!data.session) return null;
       if (mode === 'android-standalone') {
+        truncateAndroidSessionOverlay(sessionId, opts);
         const mapped = mapAndroidRecordToSession(data.session, readLocalJson(LS_PRODUCT_KEYS.androidOverlay, {}));
         syncAndroidSessionOverlay(mapped);
         return mapped;

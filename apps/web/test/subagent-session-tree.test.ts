@@ -1,0 +1,511 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it } from 'vitest';
+import type { PersistentChatSession } from '@osmat/protocol';
+import { I18nProvider } from '../src/i18n/messages';
+import { AgentHubSwarmPanel } from '../src/components/AgentHubSwarmPanel';
+import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
+import {
+  parseRunnerHelloData,
+  type RemoteDiscoveryCandidate,
+  type RemoteRunnerInfo,
+  type RemoteSessionInfo,
+} from '../src/lib/agenthubRemoteFold';
+import { buildAgentHubSidebarModel, enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
+import { resolveRemoteSubagentFamily } from '../src/lib/agenthubSubagentTree';
+import { combineConversations, filterConversations } from '../src/lib/conversationList';
+import { stabilizeRunners, stabilizeSessions } from '../src/state/agentHubDiff';
+import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
+import type { OsmatProductStore } from '../src/types/product';
+import { mergeDiscoveryCandidates } from '../../server/src/local-runner-merge';
+
+function makeRunner(id: string, deviceName: string, candidates: RemoteDiscoveryCandidate[] = [], extra?: Partial<RemoteRunnerInfo>): RemoteRunnerInfo {
+  return {
+    id,
+    deviceName,
+    online: true,
+    hostGeneration: `gen-${id}`,
+    workspaces: ['ws-repo-0123456789abcdef'],
+    workspaceLabels: { 'ws-repo-0123456789abcdef': 'D:/repo' },
+    remoteFsSupported: true,
+    candidates,
+    ...extra,
+  };
+}
+
+function makeSession(overrides: Partial<RemoteSessionInfo> & Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'>): RemoteSessionInfo {
+  return {
+    title: `Session ${overrides.hubSessionId}`,
+    agent: 'antigravity',
+    workspacePath: 'ws-repo-0123456789abcdef',
+    executionState: 'idle',
+    controlConnected: false,
+    hostGeneration: `gen-${overrides.runnerId}`,
+    online: true,
+    lastActivityAtMs: 1_000,
+    ...overrides,
+  };
+}
+
+function makeStubStore(overrides?: Partial<OsmatProductStore>): OsmatProductStore {
+  return {
+    sessions: [],
+    sessionsUnavailable: false,
+    activeSessionId: '',
+    sessionFilter: 'all',
+    sessionSearchQuery: '',
+    setSessionSearchQuery: () => {},
+    setSessionFilter: () => {},
+    selectSession: () => {},
+    setDrawerOpen: () => {},
+    pushToast: () => {},
+    archiveSession: async () => true,
+    renameSession: async () => {},
+    togglePinSession: async () => {},
+    exportSessionMarkdown: async () => {},
+    deleteSession: async () => {},
+    refreshBootstrap: async () => {},
+    ...overrides,
+  } as unknown as OsmatProductStore;
+}
+
+describe('Subagent session tree nesting & swarm navigation', () => {
+  it('folds 12 Antigravity batch subagents (bound + candidate) under parent in All devices + All Agents', () => {
+    const subagents = Array.from({ length: 12 }, (_, idx) => ({
+      id: `ag-sub-${idx + 1}`,
+      providerSessionId: `antigravity_ag-sub-${idx + 1}`,
+      title: `Batch audit worker ${idx + 1}`,
+      kind: 'research',
+      executionState: idx === 0 ? 'running' : 'idle',
+      lastActivityAtMs: 2_000 + idx * 10,
+    }));
+
+    const parentCand: RemoteDiscoveryCandidate = {
+      providerSessionId: 'antigravity_parent-1',
+      workspacePath: 'ws-repo-0123456789abcdef',
+      title: 'Refactor auth pipeline',
+      provider: 'antigravity',
+      lastActivityAtMs: 2_500,
+      subagents,
+    };
+    const leakedCandidateSubs: RemoteDiscoveryCandidate[] = subagents.slice(0, 6).map((sub) => ({
+      providerSessionId: sub.providerSessionId,
+      workspacePath: 'ws-repo-0123456789abcdef',
+      title: 'Refactor auth pipeline',
+      provider: 'antigravity',
+      executionState: sub.executionState,
+      lastActivityAtMs: sub.lastActivityAtMs,
+    }));
+    const normalCand: RemoteDiscoveryCandidate = {
+      providerSessionId: 'codex-normal-1',
+      workspacePath: 'ws-repo-0123456789abcdef',
+      title: 'Normal Codex chat',
+      provider: 'codex',
+      lastActivityAtMs: 1_900,
+    };
+
+    const runners = [
+      makeRunner('pc-1', 'Workstation 1', [parentCand, ...leakedCandidateSubs, normalCand]),
+      makeRunner('pc-2', 'Workstation 2', []),
+    ];
+
+    // Half of the subagents were also opened/bound previously
+    const boundSubSessions = subagents.slice(4, 10).map((sub, idx) =>
+      makeSession({
+        runnerId: 'pc-1',
+        hubSessionId: `hub-sub-${idx + 5}`,
+        providerSessionId: sub.providerSessionId,
+        title: 'Refactor auth pipeline',
+        agent: 'antigravity',
+        executionState: sub.executionState,
+        lastActivityAtMs: sub.lastActivityAtMs,
+      }),
+    );
+
+    const model = buildAgentHubSidebarModel({
+      runners,
+      sessions: boundSubSessions,
+      selectedRunnerId: 'all',
+      selectedAgentId: 'all',
+      searchQuery: '',
+      pendingCountForSession: (rid, hid) => (rid === 'pc-1' && hid === 'hub-sub-5' ? 2 : 0),
+      isEn: false,
+    });
+
+    // Only 2 top-level rows: Antigravity parent + Normal Codex chat
+    expect(model.items).toHaveLength(2);
+    expect(model.totalUnfilteredCount).toBe(2);
+    expect(model.agentOptions.find((opt) => opt.id === 'all')?.count).toBe(2);
+    expect(model.agentOptions.find((opt) => opt.id === 'antigravity')?.count).toBe(1);
+
+    const parentItem = model.items.find((it) => it.providerSessionId === 'antigravity_parent-1')!;
+    expect(parentItem).toBeDefined();
+    // All 12 subagents deduplicated cleanly under parent (6 bound + 6 candidate, zero duplicates)
+    expect(parentItem.childItems).toHaveLength(12);
+    // Pending count on bound child bubbles up to parent so approval is never hidden
+    expect(parentItem.pendingCount).toBe(2);
+    expect(parentItem.status.dotClass).toBe('waiting');
+  });
+
+  it('nests Codex UUID and Claude claude_sub_<parent>__<id> subagents while keeping local branched sessions separate', () => {
+    const codexParentId = '11111111-1111-4111-8111-111111111111';
+    const codexChildId = '22222222-2222-4222-8222-222222222222';
+    const claudeParentId = 'claude_sess-abc';
+    const claudeChildId = 'claude_sub_sess-abc__worker-7';
+
+    const runner = makeRunner('pc-1', 'Workstation 1', [
+      {
+        providerSessionId: codexParentId,
+        workspacePath: 'ws-repo-0123456789abcdef',
+        title: 'Codex root task',
+        provider: 'codex',
+        lastActivityAtMs: 5_000,
+        subagents: [{ id: codexChildId, providerSessionId: codexChildId, title: 'Codex sub-task', executionState: 'running' }],
+      },
+      {
+        providerSessionId: claudeParentId,
+        workspacePath: 'ws-repo-0123456789abcdef',
+        title: 'Claude root task',
+        provider: 'claude_code',
+        lastActivityAtMs: 4_000,
+      },
+    ], { localDirect: true });
+
+    const sessions: RemoteSessionInfo[] = [
+      makeSession({ runnerId: 'pc-1', hubSessionId: 'hub-cx-sub', providerSessionId: codexChildId, agent: 'codex', title: 'Codex sub-task', executionState: 'running', lastActivityAtMs: 5_100 }),
+      makeSession({ runnerId: 'pc-1', hubSessionId: 'hub-cl-sub', providerSessionId: claudeChildId, agent: 'claude_code', title: 'Claude worker 7', lastActivityAtMs: 4_100 }),
+    ];
+
+    const remoteModel = buildAgentHubSidebarModel({
+      runners: [runner],
+      sessions,
+      selectedRunnerId: 'all',
+      selectedAgentId: 'all',
+      searchQuery: '',
+      pendingCountForSession: () => 0,
+      isEn: true,
+    });
+
+    expect(remoteModel.items).toHaveLength(2);
+    expect(remoteModel.items.find((it) => it.providerSessionId === codexParentId)?.childItems?.map((c) => c.providerSessionId)).toEqual([codexChildId]);
+    expect(remoteModel.items.find((it) => it.providerSessionId === claudeParentId)?.childItems?.map((c) => c.providerSessionId)).toEqual([claudeChildId]);
+
+    // Local Osmat sessions (including branched sessions with parentSessionId) remain independent top-level conversations
+    const localSessions: PersistentChatSession[] = [
+      {
+        sessionId: 'local-root',
+        title: 'Local Main',
+        pinned: false,
+        archived: false,
+        workspaceLabel: 'repo',
+        modelId: 'gpt',
+        harnessMode: 'standard',
+        executionPlane: 'pc',
+        createdAt: '2026-12-23T00:00:00Z',
+        updatedAt: '2026-12-23T01:00:00Z',
+        entries: [],
+        todos: [],
+      },
+      {
+        sessionId: 'local-branch',
+        parentSessionId: 'local-root',
+        branchedFromEntryId: 'e1',
+        title: 'Local Main (分支)',
+        pinned: false,
+        archived: false,
+        workspaceLabel: 'repo',
+        modelId: 'gpt',
+        harnessMode: 'standard',
+        executionPlane: 'pc',
+        createdAt: '2026-12-23T00:10:00Z',
+        updatedAt: '2026-12-23T01:05:00Z',
+        entries: [],
+        todos: [],
+      },
+    ];
+    const combined = combineConversations(localSessions, remoteModel.items, runner, undefined, undefined, false);
+    expect(combined).toHaveLength(4);
+    expect(combined.filter((c) => c.kind === 'local')).toHaveLength(2);
+  });
+
+  it('never merges same-title independent sessions and never cross-links across devices', () => {
+    const runnerA = makeRunner('pc-a', 'Device A', [
+      {
+        providerSessionId: 'antigravity_shared-parent',
+        workspacePath: 'ws-repo-0123456789abcdef',
+        title: 'Duplicate Title',
+        provider: 'antigravity',
+        lastActivityAtMs: 3_000,
+        subagents: [{ id: 'sub-x', providerSessionId: 'antigravity_sub-x', title: 'Child X' }],
+      },
+      {
+        providerSessionId: 'antigravity_independent-2',
+        workspacePath: 'ws-repo-0123456789abcdef',
+        title: 'Duplicate Title',
+        provider: 'antigravity',
+        lastActivityAtMs: 2_900,
+      },
+    ]);
+    const runnerB = makeRunner('pc-b', 'Device B', [
+      {
+        providerSessionId: 'antigravity_sub-x',
+        workspacePath: 'ws-repo-0123456789abcdef',
+        title: 'Unrelated session on Device B',
+        provider: 'antigravity',
+        lastActivityAtMs: 2_800,
+      },
+    ]);
+
+    const model = buildAgentHubSidebarModel({
+      runners: [runnerA, runnerB],
+      sessions: [],
+      selectedRunnerId: 'all',
+      selectedAgentId: 'all',
+      searchQuery: '',
+      pendingCountForSession: () => 0,
+      isEn: true,
+    });
+
+    // All 3 remain top-level: 2 same-title independent on Device A + 1 same-ID on Device B
+    expect(model.items).toHaveLength(3);
+    expect(model.items.filter((it) => it.runnerId === 'pc-a')).toHaveLength(2);
+    expect(model.items.filter((it) => it.runnerId === 'pc-b')).toHaveLength(1);
+  });
+
+  it('keeps orphan/late-arriving-parent subagents visible until parent arrives, then nests without duplicating', () => {
+    const orphanChild = makeSession({
+      runnerId: 'pc-1',
+      hubSessionId: 'hub-orphan',
+      providerSessionId: 'antigravity_late-sub',
+      parentProviderSessionId: 'antigravity_late-parent',
+      title: 'Late subagent',
+      lastActivityAtMs: 3_000,
+    });
+
+    // Step 1: parent has not arrived yet -> child MUST remain visible at top level
+    const beforeParent = buildAgentHubSidebarModel({
+      runners: [makeRunner('pc-1', 'PC 1', [])],
+      sessions: [orphanChild],
+      selectedRunnerId: 'all',
+      selectedAgentId: 'all',
+      searchQuery: '',
+      pendingCountForSession: () => 0,
+      isEn: true,
+    });
+    expect(beforeParent.items).toHaveLength(1);
+    expect(beforeParent.items[0]!.hubSessionId).toBe('hub-orphan');
+
+    // Step 2: parent arrives on refresh -> child nests cleanly under parent with zero duplicates
+    const parentCand: RemoteDiscoveryCandidate = {
+      providerSessionId: 'antigravity_late-parent',
+      workspacePath: 'ws-repo-0123456789abcdef',
+      title: 'Parent Task',
+      provider: 'antigravity',
+      lastActivityAtMs: 2_900,
+      subagents: [{ id: 'late-sub', providerSessionId: 'antigravity_late-sub', title: 'Late subagent' }],
+    };
+    const afterParent = buildAgentHubSidebarModel({
+      runners: [makeRunner('pc-1', 'PC 1', [parentCand])],
+      sessions: [orphanChild],
+      selectedRunnerId: 'all',
+      selectedAgentId: 'all',
+      searchQuery: '',
+      pendingCountForSession: () => 0,
+      isEn: true,
+    });
+    expect(afterParent.items).toHaveLength(1);
+    expect(afterParent.items[0]!.providerSessionId).toBe('antigravity_late-parent');
+    expect(afterParent.items[0]!.childItems).toHaveLength(1);
+    expect(afterParent.items[0]!.childItems![0]!.hubSessionId).toBe('hub-orphan');
+
+    // Step 3: unbind child session -> still recoverable via parent.subagents
+    const afterUnbind = buildAgentHubSidebarModel({
+      runners: [makeRunner('pc-1', 'PC 1', [parentCand])],
+      sessions: [],
+      selectedRunnerId: 'all',
+      selectedAgentId: 'all',
+      searchQuery: '',
+      pendingCountForSession: () => 0,
+      isEn: true,
+    });
+    expect(afterUnbind.items).toHaveLength(1);
+    expect(afterUnbind.items[0]!.childItems).toHaveLength(1);
+    expect(afterUnbind.items[0]!.childItems![0]!.kind).toBe('candidate');
+  });
+
+  it('surfaces parent on child search and highlights active child in SidebarAgentHubPanel', () => {
+    const parentCand: RemoteDiscoveryCandidate = {
+      providerSessionId: 'antigravity_p1',
+      workspacePath: 'ws-repo-0123456789abcdef',
+      title: 'Main Release Train',
+      provider: 'antigravity',
+      lastActivityAtMs: 5_000,
+      subagents: [
+        { id: 's1', providerSessionId: 'antigravity_s1', title: 'Check SQLite WAL', kind: 'verifier', executionState: 'running', lastActivityAtMs: 5_200 },
+        { id: 's2', providerSessionId: 'antigravity_s2', title: 'Audit CSS tokens', kind: 'reviewer', executionState: 'idle', lastActivityAtMs: 5_100 },
+      ],
+    };
+    const runner = makeRunner('pc-1', 'PC 1', [parentCand], { localDirect: false });
+    const activeChild = makeSession({
+      runnerId: 'pc-1',
+      hubSessionId: 'hub-s1',
+      providerSessionId: 'antigravity_s1',
+      title: 'Check SQLite WAL',
+      agent: 'antigravity',
+      executionState: 'running',
+      lastActivityAtMs: 5_200,
+    });
+
+    const model = buildAgentHubSidebarModel({
+      runners: [runner],
+      sessions: [activeChild],
+      selectedRunnerId: 'all',
+      selectedAgentId: 'all',
+      searchQuery: 'sqlite wal',
+      pendingCountForSession: () => 0,
+      isEn: false,
+    });
+    expect(model.items).toHaveLength(1);
+    expect(model.items[0]!.title).toBe('Main Release Train');
+
+    const convs = combineConversations([], model.items, undefined, undefined, undefined, false);
+    expect(filterConversations(convs, 'all', 'all', 'sqlite wal', false).items).toHaveLength(1);
+
+    const stubHub = {
+      configured: true,
+      loading: false,
+      error: '',
+      runners: [runner],
+      onlineRunners: [runner],
+      sessions: [activeChild],
+      activeTarget: { runnerId: 'pc-1', hubSessionId: 'hub-s1' },
+      activeSession: activeChild,
+      allPendingApprovals: [],
+      allPendingQuestions: [],
+      pendingCountForSession: () => 0,
+      selectRemoteSession: () => {},
+      resumeCandidate: async () => {},
+    } as unknown as AgentHubGlobalStore;
+
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(SidebarAgentHubPanel, {
+          store: makeStubStore(),
+          agentHub: stubHub,
+          isMobile: true,
+        }),
+      ),
+    );
+
+    // 1 top-level slot, auto-expanded to show 2 subrows with active child marked aria-current="page"
+    expect(html.match(/class="ah-tree-slot"/g)).toHaveLength(1);
+    expect(html).toContain('has-selected-child');
+    expect(html).toContain('ah-tree-sublist');
+    expect(html).toContain('2 子代理 · 1 运行中');
+    expect(html).toContain('Check SQLite WAL');
+    expect(html.match(/aria-current="page"/g)).toHaveLength(1);
+  });
+
+  it('renders AgentHubSwarmPanel with back-to-parent and sibling status on mobile remote runner', () => {
+    const parentCand: RemoteDiscoveryCandidate = {
+      providerSessionId: 'antigravity_parent-m',
+      workspacePath: 'ws-repo-0123456789abcdef',
+      title: 'Mobile Swarm Root',
+      provider: 'antigravity',
+      subagents: [
+        { id: 'w1', providerSessionId: 'antigravity_w1', title: 'Worker Alpha', kind: 'coder', executionState: 'running', lastActivityAtMs: 9_000 },
+        { id: 'w2', providerSessionId: 'antigravity_w2', title: 'Worker Beta', kind: 'tester', executionState: 'idle', lastActivityAtMs: 8_000 },
+      ],
+    };
+    const runner = makeRunner('pc-remote', 'Remote PC', [parentCand], { localDirect: false });
+    const workerSession = makeSession({
+      runnerId: 'pc-remote',
+      hubSessionId: 'hub-w1',
+      providerSessionId: 'antigravity_w1',
+      title: 'Worker Alpha',
+      agent: 'antigravity',
+      executionState: 'running',
+    });
+
+    const family = resolveRemoteSubagentFamily([runner], [workerSession], workerSession);
+    expect(family).not.toBeNull();
+    expect(family!.isViewingSubagent).toBe(true);
+    expect(family!.parentTitle).toBe('Mobile Swarm Root');
+    expect(family!.runningCount).toBe(1);
+
+    const stubHub = {
+      runners: [runner],
+      sessions: [workerSession],
+      selectRemoteSession: () => {},
+      resumeCandidate: async () => undefined,
+    } as unknown as AgentHubGlobalStore;
+
+    const html = renderToStaticMarkup(
+      createElement(AgentHubSwarmPanel, {
+        agentHub: stubHub,
+        session: workerSession,
+        runner,
+        isRemoteRunning: true,
+        isEn: false,
+      }),
+    );
+
+    expect(html).toContain('返回主会话');
+    expect(html).toContain('Mobile Swarm Root');
+    expect(html).toContain('Worker Alpha');
+    expect(html).toContain('Worker Beta');
+    expect(html).toContain('1/2 运行中');
+    expect(html).toContain('is-current');
+  });
+
+  it('parses wire DiscoverySubagent fields, propagates status diffs, and preserves subagents on merge', () => {
+    const parsed = parseRunnerHelloData({
+      host_generation: 'g1',
+      workspaces: ['ws-repo-0123456789abcdef'],
+      discovery: {
+        candidates: [
+          {
+            provider_session_id: 'antigravity_root-1',
+            workspace_path: 'ws-repo-0123456789abcdef',
+            title: 'Root',
+            provider: 'antigravity',
+            subagents: [
+              { id: 'sub-wire-1', kind: 'research', description: 'Inspect logs', execution_state: 'running', last_activity_at_ms: 1000 },
+            ],
+          },
+        ],
+      },
+    });
+    expect(parsed.candidates).toHaveLength(1);
+    expect(parsed.candidates[0]!.subagents).toHaveLength(1);
+    expect(parsed.candidates[0]!.subagents![0]!.providerSessionId).toBe('antigravity_sub-wire-1');
+    expect(parsed.candidates[0]!.subagents![0]!.executionState).toBe('running');
+    expect(parsed.candidates[0]!.subagents![0]!.description).toBe('Inspect logs');
+
+    // agentHubDiff detects subagent executionState transition even when array length stays 1
+    const r1 = makeRunner('pc-1', 'PC 1', parsed.candidates);
+    const r2 = makeRunner('pc-1', 'PC 1', [
+      {
+        ...parsed.candidates[0]!,
+        subagents: [{ ...parsed.candidates[0]!.subagents![0]!, executionState: 'idle' }],
+      },
+    ]);
+    const stabilizedRunners = stabilizeRunners([r1], [r2]);
+    expect(stabilizedRunners[0]!.candidates[0]!.subagents![0]!.executionState).toBe('idle');
+
+    const s1 = enrichSessionsWithRunners([makeSession({ runnerId: 'pc-1', hubSessionId: 'h1', providerSessionId: 'antigravity_root-1' })], [r1]);
+    const s2 = enrichSessionsWithRunners([makeSession({ runnerId: 'pc-1', hubSessionId: 'h1', providerSessionId: 'antigravity_root-1' })], [r2]);
+    const stabilizedSessions = stabilizeSessions(s1, s2);
+    expect(stabilizedSessions[0]!.subagents![0]!.executionState).toBe('idle');
+
+    // mergeDiscoveryCandidates preserves non-empty subagents when newer record has none
+    const merged = mergeDiscoveryCandidates(
+      [{ provider_session_id: 'antigravity_root-1', title: 'Root', last_activity_at_ms: 2_000 }],
+      [{ provider_session_id: 'antigravity_root-1', title: 'Root', last_activity_at_ms: 1_500, subagents: [{ id: 's1' }] }],
+      [],
+    );
+    expect(merged[0]!.subagents).toEqual([{ id: 's1' }]);
+  });
+});

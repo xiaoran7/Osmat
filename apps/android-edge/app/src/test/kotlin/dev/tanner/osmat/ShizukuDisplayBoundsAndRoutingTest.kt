@@ -1,0 +1,400 @@
+package dev.tanner.osmat
+
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import dev.tanner.osmat.agenthub.AgentHubGatewayClient
+import dev.tanner.osmat.agenthub.AndroidCrossDeviceBridge
+import dev.tanner.osmat.keepalive.OnDeviceAgentHelpers
+import dev.tanner.osmat.privilege.EmbeddedPosixShell
+import dev.tanner.osmat.privilege.ShizukuBinderManager
+import dev.tanner.osmat.privilege.ShizukuController
+import dev.tanner.osmat.privilege.ShizukuStepExecutor
+import dev.tanner.osmat.security.SecureConfigStore
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import sun.misc.Unsafe
+import java.nio.file.Files
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * Behavioral regression tests for live display bounds refresh across rotations/resizes
+ * and unified `observeScreen` / `executeActions` display routing.
+ *
+ * Author: Tanner
+ */
+class ShizukuDisplayBoundsAndRoutingTest {
+
+    private fun armedController(): ShizukuController {
+        val kp: KeyPair = KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }.generateKeyPair()
+        val controller = ShizukuController(hardwarePublicKeyProvider = { kp.public })
+        val ch = controller.issueArmChallenge()
+        val sig = Signature.getInstance("SHA256withECDSA").run {
+            initSign(kp.private)
+            update(ch.challengeBytes)
+            sign()
+        }.joinToString("") { "%02x".format(it) }
+        assertTrue(controller.armWithSignature(sig))
+        return controller
+    }
+
+    private fun attachFakeVirtualDisplaySession(executor: ShizukuStepExecutor, displayId: Int) {
+        val unsafeField = Unsafe::class.java.getDeclaredField("theUnsafe").apply { isAccessible = true }
+        val unsafe = unsafeField.get(null) as Unsafe
+        val vd = unsafe.allocateInstance(VirtualDisplay::class.java) as VirtualDisplay
+        val reader = unsafe.allocateInstance(ImageReader::class.java) as ImageReader
+        val session = ShizukuController.VirtualDisplaySession(
+            displayId = displayId,
+            width = ShizukuController.DEFAULT_VD_WIDTH,
+            height = ShizukuController.DEFAULT_VD_HEIGHT,
+            densityDpi = ShizukuController.DEFAULT_VD_DPI,
+            virtualDisplay = vd,
+            imageReader = reader,
+        )
+        val field = ShizukuStepExecutor::class.java.getDeclaredField("virtualDisplaySession").apply { isAccessible = true }
+        field.set(executor, session)
+    }
+
+    private fun fakeBackend(
+        controller: ShizukuController,
+        displaySizeProvider: (Int) -> Pair<Int, Int> = { 1080 to 2400 },
+        activeDisplay: () -> Int? = { null },
+        xmlProvider: (Int) -> ShizukuBinderManager.ShizukuXmlDumpResult,
+        screenshotBytes: ByteArray = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0x01, 0x02),
+        onExec: (List<String>) -> ShizukuBinderManager.ShizukuExecResult = {
+            ShizukuBinderManager.ShizukuExecResult(exitCode = 0, stdout = "ok")
+        },
+    ): ShizukuStepExecutor.StepBackend = object : ShizukuStepExecutor.StepBackend {
+        override fun refreshStatus() = ShizukuBinderManager.ShizukuStatusSnapshot(
+            installed = true,
+            binderAlive = true,
+            version = 13,
+            uid = 2000,
+            privilegeMode = "adb_shell",
+            permissionGranted = true,
+            serviceBound = true,
+            armed = controller.isArmed,
+            armMode = controller.armMode,
+            keyguardLocked = false,
+            virtualDisplayId = activeDisplay(),
+            lastError = null,
+        )
+
+        override suspend fun dumpUiXml(displayId: Int) = xmlProvider(displayId)
+        override suspend fun captureScreenshotBytes(displayId: Int) = screenshotBytes
+        override suspend fun exec(argv: List<String>, timeoutMs: Long, idempotent: Boolean) = onExec(argv)
+        override suspend fun setClipboardText(text: String) = true
+        override fun resolveLaunchComponent(query: String) = "com.example.reader" to "com.example.reader/.ReaderActivity"
+        override fun displaySize(displayId: Int) = displaySizeProvider(displayId)
+        override fun activeDisplayId(): Int? = activeDisplay()
+    }
+
+    @Test
+    fun executeActions_refreshesLiveBoundsAfterMidBatchRotationForRightHalfNodesNormalizedTapAndScroll() = runTest {
+        val controller = armedController()
+        var currentSize = 1080 to 2400
+        var currentXml = """
+            <hierarchy>
+              <node text="横屏切换" class="android.widget.Button" package="com.example.reader" clickable="true" enabled="true" bounds="[100,200][300,280]" />
+            </hierarchy>
+        """.trimIndent()
+        val landscapeXml = """
+            <hierarchy>
+              <node text="左侧目录" class="android.widget.Button" package="com.example.reader" clickable="true" enabled="true" bounds="[80,120][400,220]" />
+              <node text="右侧确认" class="android.widget.Button" package="com.example.reader" clickable="true" enabled="true" bounds="[1600,200][2000,320]" />
+            </hierarchy>
+        """.trimIndent()
+        val inputCalls = ArrayList<List<String>>()
+        val backend = fakeBackend(
+            controller = controller,
+            displaySizeProvider = { currentSize },
+            xmlProvider = { ShizukuBinderManager.ShizukuXmlDumpResult(xml = currentXml) },
+            onExec = { argv ->
+                if (argv.firstOrNull() == "dumpsys") {
+                    ShizukuBinderManager.ShizukuExecResult(
+                        0,
+                        stdout = "Display #0 (type BUILT_IN):\n  topResumedActivity=ActivityRecord{11a u0 com.example.reader/.ReaderActivity t10}",
+                    )
+                } else {
+                    inputCalls.add(argv)
+                    if (inputCalls.size == 1) {
+                        currentSize = 2400 to 1080
+                        currentXml = landscapeXml
+                    }
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = "ok")
+                }
+            },
+        )
+        val executor = ShizukuStepExecutor(context = null, backend = backend, controller = controller, settleDelayMs = 0L)
+
+        val res = executor.executeActions(
+            listOf(
+                "tap \"横屏切换\"",
+                "tap \"右侧确认\"",
+                "tap 0.8 0.5",
+                "scroll down",
+                "scroll left",
+            ),
+        )
+        assertEquals(true, res["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(5, inputCalls.size)
+        assertEquals(listOf("input", "tap", "200", "240"), inputCalls[0])
+        assertEquals("Right-half element (x1 >= 1080) must survive mid-batch rotation", listOf("input", "tap", "1800", "260"), inputCalls[1])
+        assertEquals("Normalized tap must scale against rotated 2400x1080 bounds", listOf("input", "tap", "1920", "540"), inputCalls[2])
+        assertEquals("scroll down must use rotated 2400x1080 geometry", listOf("input", "swipe", "1200", "810", "1200", "270", "340"), inputCalls[3])
+        assertEquals("scroll left must use rotated 2400x1080 geometry", listOf("input", "swipe", "1920", "540", "480", "540", "340"), inputCalls[4])
+    }
+
+    @Test
+    fun executeActions_refreshesLiveBoundsDuringTextLookupFallbackAfterRotation() = runTest {
+        val controller = armedController()
+        var dumpCount = 0
+        var currentSize = 1080 to 2400
+        val portraitXml = """
+            <hierarchy>
+              <node text="加载中" class="android.widget.TextView" package="com.example.reader" clickable="false" enabled="true" bounds="[100,200][400,280]" />
+            </hierarchy>
+        """.trimIndent()
+        val landscapeXml = """
+            <hierarchy>
+              <node text="横屏提交" class="android.widget.Button" package="com.example.reader" clickable="true" enabled="true" bounds="[1800,300][2200,420]" />
+            </hierarchy>
+        """.trimIndent()
+        val inputCalls = ArrayList<List<String>>()
+        val backend = fakeBackend(
+            controller = controller,
+            displaySizeProvider = {
+                if (dumpCount >= 1) currentSize = 2400 to 1080
+                currentSize
+            },
+            xmlProvider = {
+                dumpCount++
+                val xml = if (dumpCount == 1) portraitXml else landscapeXml
+                ShizukuBinderManager.ShizukuXmlDumpResult(xml = xml)
+            },
+            onExec = { argv ->
+                if (argv.firstOrNull() == "dumpsys") {
+                    ShizukuBinderManager.ShizukuExecResult(
+                        0,
+                        stdout = "Display #0 (type BUILT_IN):\n  topResumedActivity=ActivityRecord{11a u0 com.example.reader/.ReaderActivity t10}",
+                    )
+                } else {
+                    inputCalls.add(argv)
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = "ok")
+                }
+            },
+        )
+        val executor = ShizukuStepExecutor(context = null, backend = backend, controller = controller, settleDelayMs = 0L)
+
+        val res = executor.executeActions(listOf("tap \"横屏提交\""))
+        assertEquals(true, res["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(listOf("input", "tap", "2000", "360"), inputCalls.single())
+    }
+
+    @Test
+    fun executeActions_returnsStaleElementWhenDisplayDimensionsChangeBeforeTapById() = runTest {
+        val controller = armedController()
+        var currentSize = 1080 to 2400
+        val sameNodeXml = """
+            <hierarchy>
+              <node text="确认" class="android.widget.Button" package="com.example.reader" clickable="true" enabled="true" bounds="[100,200][300,280]" />
+            </hierarchy>
+        """.trimIndent()
+        val inputCalls = ArrayList<List<String>>()
+        val backend = fakeBackend(
+            controller = controller,
+            displaySizeProvider = { currentSize },
+            xmlProvider = { ShizukuBinderManager.ShizukuXmlDumpResult(xml = sameNodeXml) },
+            onExec = { argv ->
+                if (argv.firstOrNull() == "dumpsys") {
+                    ShizukuBinderManager.ShizukuExecResult(
+                        0,
+                        stdout = "Display #0 (type BUILT_IN):\n  topResumedActivity=ActivityRecord{11a u0 com.example.reader/.ReaderActivity t10}",
+                    )
+                } else {
+                    inputCalls.add(argv)
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = "ok")
+                }
+            },
+        )
+        val executor = ShizukuStepExecutor(context = null, backend = backend, controller = controller, settleDelayMs = 0L)
+
+        // 1. Portrait -> Landscape rotation invalidates #1 even when node bounds match
+        assertEquals(true, executor.observeScreen()["ok"]?.jsonPrimitive?.booleanOrNull)
+        currentSize = 2400 to 1080
+        val rotatedStale = executor.executeActions(listOf("tap #1"))
+        assertEquals(false, rotatedStale["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(true, rotatedStale["recoverable"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("STALE_ELEMENT", rotatedStale["code"]?.jsonPrimitive?.contentOrNull)
+        assertTrue(inputCalls.isEmpty())
+
+        // 2. Height-only resize (e.g. split-screen / IME inset) also invalidates #1
+        assertEquals(true, executor.observeScreen()["ok"]?.jsonPrimitive?.booleanOrNull)
+        currentSize = 2400 to 900
+        val resizedStale = executor.executeActions(listOf("tap #1"))
+        assertEquals(false, resizedStale["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("STALE_ELEMENT", resizedStale["code"]?.jsonPrimitive?.contentOrNull)
+        assertTrue(inputCalls.isEmpty())
+    }
+
+    @Test
+    fun observeScreen_unifiesRoutingForActiveVirtualDisplayMainScreenAndUnavailableVirtualDisplay() = runTest {
+        val controller = armedController()
+        var dumpDisplay0Calls = 0
+        val dumpsysMultiDisplay = """
+            Display #0 (type BUILT_IN):
+              topResumedActivity=ActivityRecord{10a u0 com.example.home/.HomeActivity t1}
+            Display #2 (type VIRTUAL):
+              topResumedActivity=ActivityRecord{20b u0 com.example.reader/.ReaderActivity t2}
+        """.trimIndent()
+        val display0Xml = """<hierarchy><node text="桌面" class="android.widget.TextView" package="com.example.home" enabled="true" bounds="[10,10][200,100]" /></hierarchy>"""
+        val backend = fakeBackend(
+            controller = controller,
+            displaySizeProvider = { id -> if (id > 0) 720 to 1280 else 1080 to 2400 },
+            activeDisplay = { null }, // Mirrors production BinderStepBackend which does not override activeDisplayId()
+            xmlProvider = { id ->
+                if (id == 0) dumpDisplay0Calls++
+                ShizukuBinderManager.ShizukuXmlDumpResult(xml = display0Xml)
+            },
+            onExec = { argv ->
+                if (argv.firstOrNull() == "dumpsys") ShizukuBinderManager.ShizukuExecResult(0, stdout = dumpsysMultiDisplay)
+                else ShizukuBinderManager.ShizukuExecResult(0, stdout = "ok")
+            },
+        )
+        val executor = ShizukuStepExecutor(context = null, backend = backend, controller = controller, settleDelayMs = 0L)
+
+        // 1. Without active VirtualDisplay: default -> Display 0; explicit virtual_display -> VIRTUAL_DISPLAY_UNAVAILABLE
+        val defaultMain = executor.observeScreen()
+        assertEquals(true, defaultMain["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(0, defaultMain["screen"]!!.jsonObject["displayId"]?.jsonPrimitive?.intOrNull)
+        assertEquals(ShizukuStepExecutor.MODE_MAIN_SCREEN, defaultMain["screen"]!!.jsonObject["mode"]?.jsonPrimitive?.contentOrNull)
+
+        val dumpsBeforeUnavailable = dumpDisplay0Calls
+        val unavailableVd = executor.observeScreen(displayMode = "virtual_display")
+        assertEquals(false, unavailableVd["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(true, unavailableVd["recoverable"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("VIRTUAL_DISPLAY_UNAVAILABLE", unavailableVd["code"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("Unavailable virtual_display must not fall back to Display 0", dumpsBeforeUnavailable, dumpDisplay0Calls)
+
+        // 2. With active virtualDisplaySession (displayId = 2) and backend.activeDisplayId() == null:
+        attachFakeVirtualDisplaySession(executor, displayId = 2)
+
+        val defaultVd = executor.observeScreen()
+        assertEquals(true, defaultVd["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(2, defaultVd["screen"]!!.jsonObject["displayId"]?.jsonPrimitive?.intOrNull)
+        assertEquals(ShizukuStepExecutor.MODE_VIRTUAL_DISPLAY, defaultVd["screen"]!!.jsonObject["mode"]?.jsonPrimitive?.contentOrNull)
+
+        val blankVd = executor.observeScreen(displayMode = "   ")
+        assertEquals(2, blankVd["screen"]!!.jsonObject["displayId"]?.jsonPrimitive?.intOrNull)
+
+        val explicitMain = executor.observeScreen(displayMode = "MAIN_SCREEN")
+        assertEquals(true, explicitMain["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(0, explicitMain["screen"]!!.jsonObject["displayId"]?.jsonPrimitive?.intOrNull)
+        assertEquals(ShizukuStepExecutor.MODE_MAIN_SCREEN, explicitMain["screen"]!!.jsonObject["mode"]?.jsonPrimitive?.contentOrNull)
+
+        val explicitVd = executor.observeScreen(displayMode = "VIRTUAL_DISPLAY")
+        assertEquals(true, explicitVd["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(2, explicitVd["screen"]!!.jsonObject["displayId"]?.jsonPrimitive?.intOrNull)
+        assertEquals(ShizukuStepExecutor.MODE_VIRTUAL_DISPLAY, explicitVd["screen"]!!.jsonObject["mode"]?.jsonPrimitive?.contentOrNull)
+    }
+
+    @Test
+    fun productionCallers_forwardOptionalDisplayModeWithoutChangingDefaultRouting() = runTest {
+        val tempDir = Files.createTempDirectory("osmat-display-routing-").toFile()
+        try {
+            val controller = armedController()
+            val dumpsysMultiDisplay = """
+                Display #0 (type BUILT_IN):
+                  topResumedActivity=ActivityRecord{10a u0 com.example.home/.HomeActivity t1}
+                Display #2 (type VIRTUAL):
+                  topResumedActivity=ActivityRecord{20b u0 com.example.reader/.ReaderActivity t2}
+            """.trimIndent()
+            val display0Xml = """<hierarchy><node text="桌面" class="android.widget.TextView" package="com.example.home" enabled="true" bounds="[10,10][200,100]" /></hierarchy>"""
+            val backend = fakeBackend(
+                controller = controller,
+                displaySizeProvider = { id -> if (id > 0) 720 to 1280 else 1080 to 2400 },
+                activeDisplay = { null },
+                xmlProvider = { ShizukuBinderManager.ShizukuXmlDumpResult(xml = display0Xml) },
+                onExec = { argv ->
+                    if (argv.firstOrNull() == "dumpsys") ShizukuBinderManager.ShizukuExecResult(0, stdout = dumpsysMultiDisplay)
+                    else ShizukuBinderManager.ShizukuExecResult(0, stdout = "ok")
+                },
+            )
+            val executor = ShizukuStepExecutor(context = null, backend = backend, controller = controller, settleDelayMs = 0L)
+            attachFakeVirtualDisplaySession(executor, displayId = 2)
+
+            val secretKey = SecretKeySpec(ByteArray(32) { 0x42 }, "AES")
+            val configStore = SecureConfigStore(secretKey = secretKey, storageDir = tempDir)
+            val posixShell = EmbeddedPosixShell(workspaceRoot = tempDir)
+            val deps = OnDeviceAgentHelpers.ToolRuntimeDeps(
+                configStore = configStore,
+                posixShell = posixShell,
+                shizukuExecutor = executor,
+                nowPlayingController = null,
+                magpieClient = null,
+                dovetClient = null,
+                crossDeviceBridge = null,
+            )
+
+            // OnDeviceAgentHelpers phone_screen_observe: default -> VD (2), explicit main_screen -> Display 0
+            val (okDefault, rawDefault) = OnDeviceAgentHelpers.executeOnDeviceTool(
+                deps, "phone_screen_observe", buildJsonObject {}, "s1", {}, { _, _ -> }, null,
+            )
+            assertTrue(okDefault)
+            assertEquals(2, Json.parseToJsonElement(rawDefault).jsonObject["screen"]!!.jsonObject["displayId"]?.jsonPrimitive?.intOrNull)
+
+            val (okMain, rawMain) = OnDeviceAgentHelpers.executeOnDeviceTool(
+                deps, "phone_screen_observe", buildJsonObject { put("display_mode", "main_screen") }, "s1", {}, { _, _ -> }, null,
+            )
+            assertTrue(okMain)
+            assertEquals(0, Json.parseToJsonElement(rawMain).jsonObject["screen"]!!.jsonObject["displayId"]?.jsonPrimitive?.intOrNull)
+
+            // AndroidCrossDeviceBridge incoming observe: default -> VD (2), displayMode / display_mode -> Display 0
+            val bridge = AndroidCrossDeviceBridge(
+                context = null,
+                configStore = configStore,
+                agentHubClient = AgentHubGatewayClient(configStore = configStore),
+                posixShell = posixShell,
+                shizukuExecutor = executor,
+                nowPlayingController = null,
+            )
+            bridge.updateConfig(buildJsonObject { put("allowRemoteDeviceControl", true) })
+
+            val remoteDefault = bridge.executeIncomingPhoneCommand("observe", buildJsonObject {})
+            assertEquals(true, remoteDefault["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(2, remoteDefault["screen"]!!.jsonObject["displayId"]?.jsonPrimitive?.intOrNull)
+
+            val remoteMainCamel = bridge.executeIncomingPhoneCommand("observe", buildJsonObject { put("displayMode", "main_screen") })
+            assertEquals(0, remoteMainCamel["screen"]!!.jsonObject["displayId"]?.jsonPrimitive?.intOrNull)
+
+            val remoteMainSnake = bridge.executeIncomingPhoneCommand("observe", buildJsonObject { put("display_mode", "main_screen") })
+            assertEquals(0, remoteMainSnake["screen"]!!.jsonObject["displayId"]?.jsonPrimitive?.intOrNull)
+
+            // After resetCachedState() closes virtualDisplaySession, explicit virtual_display fails fast
+            executor.resetCachedState()
+            val (okMissing, rawMissing) = OnDeviceAgentHelpers.executeOnDeviceTool(
+                deps, "phone_screen_observe", buildJsonObject { put("display_mode", "virtual_display") }, "s1", {}, { _, _ -> }, null,
+            )
+            assertFalse(okMissing)
+            assertEquals("VIRTUAL_DISPLAY_UNAVAILABLE", Json.parseToJsonElement(rawMissing).jsonObject["code"]?.jsonPrimitive?.contentOrNull)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+}

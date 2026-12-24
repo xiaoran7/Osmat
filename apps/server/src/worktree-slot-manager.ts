@@ -21,8 +21,9 @@ import type {
 import { tryLoadNodeSqlite, type SqliteDatabaseLike } from './product-sqlite-schema.js';
 import { resolveCanonicalRepoIdentity, type RepoArbiter } from './repo-arbiter.js';
 import {
-  SLOTS_DDL_SQL,
+  collectConflictIntents,
   copyWorktreeIncludes,
+  ensureSlotsSchema,
   execGit,
   parseNumstatTotals,
   parsePorcelainPaths,
@@ -91,7 +92,7 @@ export class WorktreeSlotManager {
     if (this.dbPath !== ':memory:') {
       try { chmodSync(this.dbPath, 0o600); } catch { /* Windows */ }
     }
-    this.db.exec(SLOTS_DDL_SQL);
+    ensureSlotsSchema(this.db);
   }
 
   close(): void {
@@ -106,8 +107,8 @@ export class WorktreeSlotManager {
         slot_id, repo_key, main_repo_path, worktree_path, branch_name, base_branch,
         task_title, intent_summary, owner_run_id, owner_session_id, agent_id, status,
         port_offset, linked_node_modules, copied_includes_json, changed_files_json,
-        additions, deletions, conflict_files_json, last_error, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        additions, deletions, conflict_files_json, conflict_intents_json, last_error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(slot_id) DO UPDATE SET
         status = excluded.status,
         linked_node_modules = excluded.linked_node_modules,
@@ -118,6 +119,7 @@ export class WorktreeSlotManager {
         additions = excluded.additions,
         deletions = excluded.deletions,
         conflict_files_json = excluded.conflict_files_json,
+        conflict_intents_json = excluded.conflict_intents_json,
         last_error = excluded.last_error,
         updated_at = excluded.updated_at
     `).run(
@@ -140,6 +142,7 @@ export class WorktreeSlotManager {
       slot.additions,
       slot.deletions,
       JSON.stringify(slot.conflictFiles ?? []),
+      JSON.stringify(slot.conflictIntents ?? []),
       slot.lastError ?? null,
       slot.createdAt,
       slot.updatedAt,
@@ -149,6 +152,17 @@ export class WorktreeSlotManager {
   getSlot(slotId: string): WorktreeSlotRecord | null {
     const row = this.db.prepare('SELECT * FROM worktree_slots WHERE slot_id = ?').get(slotId.trim());
     return row ? rowToSlot(row) : null;
+  }
+
+  isRunnableSlot(slot: WorktreeSlotRecord | null | undefined): slot is WorktreeSlotRecord {
+    if (!slot) return false;
+    if (slot.status !== 'active' && slot.status !== 'conflict') return false;
+    return existsSync(slot.worktreePath) && existsSync(join(slot.worktreePath, '.git'));
+  }
+
+  getActiveSlot(slotId: string): WorktreeSlotRecord | null {
+    const slot = this.getSlot(slotId);
+    return this.isRunnableSlot(slot) ? slot : null;
   }
 
   findSlotByWorktreePath(rawPath: string): WorktreeSlotRecord | null {
@@ -280,13 +294,10 @@ export class WorktreeSlotManager {
 
   async inspectSlotChanges(slot: WorktreeSlotRecord): Promise<WorktreeSlotRecord> {
     if (!existsSync(slot.worktreePath)) {
-      const updated: WorktreeSlotRecord = {
-        ...slot,
-        status: slot.status === 'merged' ? 'merged' : 'removed',
-        updatedAt: new Date().toISOString(),
-      };
-      this.saveSlot(updated);
-      return updated;
+      this.db
+        .prepare("UPDATE worktree_slots SET status = 'removed', updated_at = ? WHERE slot_id = ? AND status NOT IN ('merged', 'removed')")
+        .run(new Date().toISOString(), slot.slotId);
+      return this.getSlot(slot.slotId) ?? { ...slot, status: slot.status === 'merged' ? 'merged' : 'removed' };
     }
 
     const [porcelain, diffNames, numstatCommit, numstatWork] = await Promise.all([
@@ -305,15 +316,15 @@ export class WorktreeSlotManager {
     }
     const cTot = parseNumstatTotals(numstatCommit.stdout);
     const wTot = parseNumstatTotals(numstatWork.stdout);
-    const updated: WorktreeSlotRecord = {
-      ...slot,
-      changedFiles: Array.from(files).sort(),
-      additions: cTot.additions + wTot.additions,
-      deletions: cTot.deletions + wTot.deletions,
-      updatedAt: new Date().toISOString(),
-    };
-    this.saveSlot(updated);
-    return updated;
+    const changedFiles = Array.from(files).sort();
+    const additions = cTot.additions + wTot.additions;
+    const deletions = cTot.deletions + wTot.deletions;
+    this.db
+      .prepare(
+        "UPDATE worktree_slots SET changed_files_json = ?, additions = ?, deletions = ?, updated_at = ? WHERE slot_id = ? AND status NOT IN ('merged', 'removed')",
+      )
+      .run(JSON.stringify(changedFiles), additions, deletions, new Date().toISOString(), slot.slotId);
+    return this.getSlot(slot.slotId) ?? { ...slot, changedFiles, additions, deletions };
   }
 
   async getSlotDiff(slotId: string): Promise<{ ok: boolean; diff?: WorktreeSlotDiffPayload; error?: string }> {
@@ -489,6 +500,7 @@ export class WorktreeSlotManager {
           status: result.code === 'SLOT_DIRTY' ? 'active' : conflict ? 'conflict' : 'error',
           linkedNodeModules: slot.linkedNodeModules,
           conflictFiles: result.conflictFiles,
+          conflictIntents: result.conflictIntents,
           lastError: result.error,
           updatedAt: new Date().toISOString(),
         });
@@ -496,11 +508,18 @@ export class WorktreeSlotManager {
       return result;
     }
     if (opts?.cleanupAfterMerge !== false) {
-      const removed = await this.removeSlot(slotId, { markStatus: 'merged' });
+      const removed = await this.removeSlotSerialized(slotId, { markStatus: 'merged' });
       if (!removed.ok) return { ...result, ok: false, code: 'SLOT_CLEANUP_FAILED', error: removed.error };
       return { ...result, cleanedUp: true };
     }
-    this.saveSlot({ ...this.getSlot(slotId)!, status: 'merged', conflictFiles: [], lastError: undefined, updatedAt: new Date().toISOString() });
+    this.saveSlot({
+      ...this.getSlot(slotId)!,
+      status: 'merged',
+      conflictFiles: [],
+      conflictIntents: [],
+      lastError: undefined,
+      updatedAt: new Date().toISOString(),
+    });
     if (slot.ownerRunId) this.arbiter.releaseLease(slot.ownerRunId);
     return result;
   }
@@ -585,32 +604,30 @@ export class WorktreeSlotManager {
       return { ok: true, slotId, baseBranch: slot.baseBranch, cleanedUp: false };
     }
 
-    // 3. Rebase slot branch onto latest baseBranch inside the slot (never corrupting main!)
-    const rebaseRes = await execGit(slot.worktreePath, ['rebase', slot.baseBranch]);
-    if (!rebaseRes.ok) {
-      const unmergedRes = await execGit(slot.worktreePath, ['diff', '--name-only', '-z', '--diff-filter=U']);
-      const conflictFiles = unmergedRes.ok
-        ? unmergedRes.stdout.split('\0').filter(Boolean)
-        : freshSlot.changedFiles;
-      const aborted = await execGit(slot.worktreePath, ['rebase', '--abort']);
-      if (!aborted.ok) throw new Error(`${rebaseRes.stderr.trim()} ${aborted.stderr.trim()}`);
+    // 3. Rebase slot branch onto latest baseBranch unless baseBranch is already an ancestor of HEAD (e.g. after `git merge <baseBranch>`)
+    const ancestorRes = await execGit(slot.worktreePath, ['merge-base', '--is-ancestor', slot.baseBranch, 'HEAD']);
+    if (!ancestorRes.ok) {
+      const rebaseRes = await execGit(slot.worktreePath, ['rebase', slot.baseBranch]);
+      if (!rebaseRes.ok) {
+        const unmergedRes = await execGit(slot.worktreePath, ['diff', '--name-only', '-z', '--diff-filter=U']);
+        const conflictFiles = unmergedRes.ok
+          ? unmergedRes.stdout.split('\0').filter(Boolean)
+          : freshSlot.changedFiles;
+        const aborted = await execGit(slot.worktreePath, ['rebase', '--abort']);
+        if (!aborted.ok) throw new Error(`${rebaseRes.stderr.trim()} ${aborted.stderr.trim()}`);
 
-      const conflictIntents = conflictFiles.map((relPath) => {
-        const recent = this.arbiter.listRecentChanges(slot.repoKey, relPath, 3);
-        const summaries = recent.map((e) => `[${e.authorLabel}: ${e.taskTitle}] ${e.intentSummary}`);
-        summaries.push(`[${slot.agentId || 'osmat'}: ${slot.taskTitle}] ${slot.intentSummary}`);
-        return { relPath, summaries };
-      });
-      return {
-        ok: false,
-        slotId,
-        baseBranch: slot.baseBranch,
-        conflictFiles,
-        conflictIntents,
-        cleanedUp: false,
-        code: 'REBASE_CONFLICT',
-        error: `Rebase onto ${slot.baseBranch} conflicted on: ${conflictFiles.join(', ')}. Aborted safely without touching main.`,
-      };
+        const conflictIntents = collectConflictIntents(conflictFiles, slot, this.arbiter);
+        return {
+          ok: false,
+          slotId,
+          baseBranch: slot.baseBranch,
+          conflictFiles,
+          conflictIntents,
+          cleanedUp: false,
+          code: 'REBASE_CONFLICT',
+          error: `Rebase onto ${slot.baseBranch} conflicted on: ${conflictFiles.join(', ')}. Aborted safely without touching main.`,
+        };
+      }
     }
 
     // 4. Merge rebased slot branch into main (--no-ff preserves clear task boundary & atomic revert)
@@ -656,6 +673,15 @@ export class WorktreeSlotManager {
     slotId: string,
     opts?: { markStatus?: 'removed' | 'merged' },
   ): Promise<{ ok: boolean; error?: string }> {
+    const initial = this.getSlot(slotId);
+    if (!initial) return { ok: false, error: `Slot "${slotId}" not found.` };
+    return this.runQueuedPerRepo(initial.repoKey, () => this.removeSlotSerialized(slotId, opts));
+  }
+
+  private async removeSlotSerialized(
+    slotId: string,
+    opts?: { markStatus?: 'removed' | 'merged' },
+  ): Promise<{ ok: boolean; error?: string }> {
     const slot = this.getSlot(slotId);
     if (!slot) return { ok: false, error: `Slot "${slotId}" not found.` };
 
@@ -681,10 +707,12 @@ export class WorktreeSlotManager {
       this.arbiter.releaseLease(slot.ownerRunId);
     }
 
+    const nextStatus = opts?.markStatus ?? (slot.status === 'merged' ? 'merged' : 'removed');
     this.saveSlot({
       ...slot,
-      status: opts?.markStatus ?? 'removed',
+      status: nextStatus,
       conflictFiles: [],
+      conflictIntents: [],
       lastError: undefined,
       updatedAt: new Date().toISOString(),
     });

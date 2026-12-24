@@ -736,4 +736,59 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
     accumulateUsage(mixed, { inputTokens: 80, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0, reported: true });
     expect(mixed.totalInputTokens).toBe(680);
   });
+
+  it('reports failed verification accurately in claim-receipt nudge and re-nudges after a second edit to the same file', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(WEAK_MODEL, analyzeTaskPrompt('修复 src/retry.ts', 'desktop'), diy, 'omo-guarded');
+    const { workspace, shellCalls } = createMemoryWorkspace({ 'src/retry.ts': 'export const n = 1;\n' });
+    let shellRun = 0;
+    workspace.execShell = async ({ command }) => {
+      shellCalls.push(command);
+      shellRun += 1;
+      const failFirst = shellRun === 1;
+      return {
+        ok: !failFirst, command, exitCode: failFirst ? 1 : 0,
+        stdout: failFirst ? '' : 'PASS', stderr: failFirst ? 'FAIL retry' : '',
+        truncated: false, durationMs: 5, timedOut: false, treeKilled: false, windowsHideApplied: true,
+      };
+    };
+
+    const h1 = computeLineHash2('export const n = 1;');
+    const h2 = computeLineHash2('export const n = 2;');
+    const { streamTurn } = createScriptedStream([
+      () => ({ toolCalls: [makeCall('n1', 'read_file', { path: 'src/retry.ts' })] }),
+      () => ({ toolCalls: [makeCall('n2', 'edit_file', { path: 'src/retry.ts', startAnchor: `1#${h1}`, newText: 'export const n = 2;' })] }),
+      () => ({ toolCalls: [makeCall('n3', 'exec_shell', { command: 'npx vitest run retry' })] }),
+      () => ({ text: '修改已完成，测试通过！' }),
+      (req) => {
+        const nudge = String(req.messages.at(-1)?.content ?? '');
+        expect(nudge).toContain('[GUARD:claim-receipt-verifier]');
+        expect(nudge).toContain('npx vitest run retry');
+        expect(nudge).toContain('exit=1');
+        expect(nudge).toContain('src/retry.ts');
+        expect(nudge).not.toContain('尚未运行');
+        expect(nudge).not.toContain('no verification command');
+        return { toolCalls: [makeCall('n4', 'exec_shell', { command: 'npx vitest run retry' })] };
+      },
+      () => ({ toolCalls: [makeCall('n5', 'edit_file', { path: 'src/retry.ts', startAnchor: `1#${h2}`, newText: 'export const n = 3;' })] }),
+      () => ({ text: '再次修改已完成！' }),
+      (req) => {
+        const nudge = String(req.messages.at(-1)?.content ?? '');
+        expect(nudge).toContain('[GUARD:claim-receipt-verifier]');
+        expect(nudge).toContain('尚未运行');
+        expect(nudge).toContain('src/retry.ts');
+        return { toolCalls: [makeCall('n6', 'exec_shell', { command: 'npx vitest run retry' })] };
+      },
+      () => ({ text: '全部测试通过！' }),
+    ]);
+
+    const res = await runAdaptiveAgentLoop({
+      prompt: '修复 src/retry.ts', sessionId: 'sess-nudge-reedit', model: WEAK_MODEL, decision, diy, streamTurn, workspace, maxTurns: 10,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.turnsExecuted).toBe(9);
+    expect(shellCalls).toHaveLength(3);
+    expect(res.entries.filter((e) => e.title === 'Claim-Receipt Verification Gate')).toHaveLength(2);
+    expect(res.entries.at(-1)?.receiptCheck?.passed).toBe(true);
+  });
 });

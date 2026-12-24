@@ -404,4 +404,48 @@ describe('@osmat/plugins Gemini thoughtSignature, multimodal batching & Anthropi
     const emptyGem = await parseGeminiGenerateContentSse(byteStream(': keepalive\n\n'), { markFirstDelta: () => {} });
     expect(emptyGem.streamError).toContain('no events');
   });
+
+  it('raises Gemini maxOutputTokens strictly above thinkingBudget across efforts and preserves non-reasoning/none configs', () => {
+    const baseReq: WireTurnRequest = {
+      endpointBase: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'k',
+      sessionId: 's_gem_budget',
+      model: GEMINI_MODEL,
+      systemBlocks: [],
+      tools: [],
+      messages: [{ role: 'user', content: 'hi' }],
+    };
+
+    const cases: Array<{ effort: WireTurnRequest['effort']; maxOutputTokens?: number; expectedBudget: number; expectedMax: number }> = [
+      { effort: 'low', maxOutputTokens: undefined, expectedBudget: 1024, expectedMax: 5120 },
+      { effort: 'low', maxOutputTokens: 8192, expectedBudget: 1024, expectedMax: 8192 },
+      { effort: 'medium', maxOutputTokens: 4096, expectedBudget: 4096, expectedMax: 8192 },
+      { effort: 'high', maxOutputTokens: 8192, expectedBudget: 8192, expectedMax: 12288 },
+      { effort: 'xhigh', maxOutputTokens: 8192, expectedBudget: 16384, expectedMax: 20480 },
+      { effort: 'xhigh', maxOutputTokens: undefined, expectedBudget: 16384, expectedMax: 20480 },
+    ];
+    for (const tc of cases) {
+      const body = buildGeminiGenerateContentBody({
+        ...baseReq,
+        effort: tc.effort,
+        maxOutputTokens: tc.maxOutputTokens,
+      });
+      const gen = body.generationConfig as { maxOutputTokens: number; thinkingConfig: { includeThoughts: boolean; thinkingBudget: number } };
+      expect(gen.thinkingConfig).toEqual({ includeThoughts: true, thinkingBudget: tc.expectedBudget });
+      expect(gen.maxOutputTokens).toBe(tc.expectedMax);
+      expect(gen.maxOutputTokens).toBeGreaterThan(gen.thinkingConfig.thinkingBudget);
+    }
+
+    // effort: 'none' and non-reasoning models preserve caller maxOutputTokens without adding thinkingConfig
+    const noneBody = buildGeminiGenerateContentBody({ ...baseReq, effort: 'none', maxOutputTokens: 2048 });
+    expect(noneBody.generationConfig).toEqual({ maxOutputTokens: 2048 });
+
+    const nonReasoningBody = buildGeminiGenerateContentBody({
+      ...baseReq,
+      model: { ...GEMINI_MODEL, reasoning: false },
+      effort: 'high',
+      maxOutputTokens: 3000,
+    });
+    expect(nonReasoningBody.generationConfig).toEqual({ maxOutputTokens: 3000 });
+  });
 });

@@ -18,6 +18,7 @@ export const MODAL_MESSAGES_ZH = {
   cmdkGroupPages: '页面',
   cmdkGroupActions: '操作',
   cmdkGroupSessions: '会话',
+  cmdkGroupMessages: '消息匹配',
   cmdkGroupSkills: '技能',
 
   cmdkOpenAllChats: '打开全部对话',
@@ -81,6 +82,7 @@ export const MODAL_MESSAGES_EN = {
   cmdkGroupPages: 'Pages',
   cmdkGroupActions: 'Actions',
   cmdkGroupSessions: 'Sessions',
+  cmdkGroupMessages: 'Message matches',
   cmdkGroupSkills: 'Skills',
 
   cmdkOpenAllChats: 'Open all conversations',

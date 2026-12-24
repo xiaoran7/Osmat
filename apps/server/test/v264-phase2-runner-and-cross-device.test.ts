@@ -18,6 +18,7 @@ import {
   sanitizeRemoteControlUrl,
 } from '../src/cross-device-bridge.js';
 import { AgentHubGatewayClient } from '../src/agenthub-client.js';
+import { validateAndEnrichReadSessionPage } from '../src/cross-device-session-helpers.js';
 import type { LocalOsmatRunnerDirectClient } from '../src/local-runner-direct.js';
 import { ProductStore } from '../src/product-store.js';
 
@@ -750,6 +751,23 @@ describe('Osmat v2.6.4 Phase 2 — osmat-runner auto-bind, runner Remote Control
       expect(typeof (res499.data as Record<string, unknown>)?.commandId).toBe('string');
     } finally {
       ahClient.proxyJson = origProxy;
+    }
+  });
+
+  it('validateAndEnrichReadSessionPage accepts reset: true with cursor < after and still rejects non-reset regressions', () => {
+    const resetOk = validateAndEnrichReadSessionPage({
+      runnerId: 'pc-rec', hubSessionId: 'hub-reset', after: 20, commandId: '',
+      body: { cursor: 3, reset: true, state: 'running', replies: [{ cursor: 3, text: 'new-epoch' }] },
+    });
+    expect(resetOk).toEqual({
+      ok: true,
+      data: { runnerId: 'pc-rec', hubSessionId: 'hub-reset', cursor: 3, reset: true, state: 'running', replies: [{ cursor: 3, text: 'new-epoch' }] },
+    });
+    for (const body of [{ cursor: 3 }, { cursor: 3, reset: false }, { cursor: 3, reset: 'true' }, { cursor: 3, reset: 1 }]) {
+      expect(validateAndEnrichReadSessionPage({ runnerId: 'pc-rec', hubSessionId: 'hub-reg', after: 20, commandId: '', body })).toMatchObject({
+        ok: false,
+        code: 'CURSOR_REGRESSION',
+      });
     }
   });
 });

@@ -116,6 +116,7 @@ describe('AgentHub structured cloud error metadata & gateway feedback', () => {
     let snapshotCursor = 64;
     let backoffAttempt = 1;
     let errorText = '';
+    let lastAuthError = false;
     let current = { cursor: globalCursor, runners: [remoteRunner], sessions: [remoteSession] };
     const signal = new AbortController().signal;
 
@@ -128,6 +129,7 @@ describe('AgentHub structured cloud error metadata & gateway feedback', () => {
         currentSnapshotCursor: snapshotCursor,
         incomingCursor: snap.cursor,
       });
+      lastAuthError = feedback.authError;
       if (feedback.nextError !== null) {
         backoffAttempt = feedback.nextBackoffAttempt;
         errorText = feedback.nextError;
@@ -139,6 +141,7 @@ describe('AgentHub structured cloud error metadata & gateway feedback', () => {
 
     // 401 auth error
     await readSessionSnapshots(signal, false, () => current, applySnapshot);
+    expect(lastAuthError).toBe(true);
     expect(globalCursor).toBe(64);
     expect(snapshotCursor).toBe(64);
     expect(backoffAttempt).toBe(2);
@@ -151,6 +154,7 @@ describe('AgentHub structured cloud error metadata & gateway feedback', () => {
 
     // 403 auth error
     await readSessionSnapshots(signal, false, () => current, applySnapshot);
+    expect(lastAuthError).toBe(true);
     expect(globalCursor).toBe(64);
     expect(snapshotCursor).toBe(64);
     expect(backoffAttempt).toBe(3);
@@ -159,6 +163,7 @@ describe('AgentHub structured cloud error metadata & gateway feedback', () => {
 
     // 429 rate limit
     await readSessionSnapshots(signal, false, () => current, applySnapshot);
+    expect(lastAuthError).toBe(false);
     expect(globalCursor).toBe(64);
     expect(snapshotCursor).toBe(64);
     expect(backoffAttempt).toBe(4);
@@ -168,6 +173,7 @@ describe('AgentHub structured cloud error metadata & gateway feedback', () => {
 
     // Recovery advances cursor, resets backoff to 0, and clears error
     await readSessionSnapshots(signal, false, () => current, applySnapshot);
+    expect(lastAuthError).toBe(false);
     expect(globalCursor).toBe(91);
     expect(snapshotCursor).toBe(91);
     expect(backoffAttempt).toBe(0);
@@ -185,11 +191,65 @@ describe('AgentHub structured cloud error metadata & gateway feedback', () => {
     expect(feedback).toEqual({
       pending: false,
       offline: true,
+      authError: false,
       nextBackoffAttempt: 3,
       nextError: 'AgentHub 网关离线',
       nextGlobalCursor: 42,
       nextSnapshotCursor: 40,
       cacheCursor: 42,
+    });
+  });
+
+  it('clamps nextGlobalCursor, nextSnapshotCursor, and cacheCursor monotonically when a healthy snapshot lags behind SSE cursor', () => {
+    const laggingBehindSse = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 2,
+      currentGlobalCursor: 150,
+      currentSnapshotCursor: 80,
+      incomingCursor: 100,
+    });
+    expect(laggingBehindSse).toEqual({
+      pending: false,
+      offline: false,
+      authError: false,
+      nextBackoffAttempt: 0,
+      nextError: '',
+      nextGlobalCursor: 150,
+      nextSnapshotCursor: 100,
+      cacheCursor: 150,
+    });
+
+    const outOfOrderSnapshot = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 150,
+      currentSnapshotCursor: 120,
+      incomingCursor: 100,
+    });
+    expect(outOfOrderSnapshot).toEqual({
+      pending: false,
+      offline: false,
+      authError: false,
+      nextBackoffAttempt: 0,
+      nextError: '',
+      nextGlobalCursor: 150,
+      nextSnapshotCursor: 120,
+      cacheCursor: 150,
+    });
+
+    const afterReset = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 0,
+      currentSnapshotCursor: 0,
+      incomingCursor: 12,
+    });
+    expect(afterReset).toEqual({
+      pending: false,
+      offline: false,
+      authError: false,
+      nextBackoffAttempt: 0,
+      nextError: '',
+      nextGlobalCursor: 12,
+      nextSnapshotCursor: 12,
+      cacheCursor: 12,
     });
   });
 
