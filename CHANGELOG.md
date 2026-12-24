@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `AgentHubGatewayClient` 在 Tailnet 路由响应头返回后立即清空 `retryAt` 冷却并将 `response.text()` 留在路由循环外读取导致的体部重置放大与卡顿问题：新增路由内体部缓冲（`sendRemoteText`）与有界体部超时（`TAILNET_BODY_TIMEOUT_MS`，按调用方 `timeoutMs` 折半夹紧），仅在 `response.text()` 完整读完后清除 `retryAt`；`GET` 遇体部 TCP 重置/提前 EOF/体部超时时取消残余流、标记 60 秒冷却并单次切换至公网网关，`401`/`403`（含体部断连）与 `3xx` 绝不绕过回落，非幂等写请求（`POST`/`PUT`/`PATCH`/`DELETE`）仅标记后续冷却并抛出错误（零重复写），调用方主动取消立即返回 `499 CLIENT_ABORTED` 且不误拉黑路由；`proxySseStream` 保持原有流式路径不变。
+
 - 修复 `@file` 工作区文件补全缓存竞态与离线缓存毒化问题：`createWorkspaceFilesCacheController` 拆分 `workspaceEpoch`、`rootReqSeq`、`inFlightRootKey` 与按子目录隔离的 `subDirSeqs` 并在根扫描完成时按 `path` 合并去重，防止首扫期间快速输入 `@dir/` 丢弃根目录文件树或重复发起根扫描；`fetchProductWorkspaceFiles` 与 `listWorkspaceTree` 新增可选 `throwOnError` 选项（默认 `false` 保持既有调用方兼容），`useComposerAutocompleteController` 将 `store.connectionMode` 纳入 `cacheKey`，使离线/超时不锁定空缓存且重连后自动重新加载。
 
 - 修复草稿持久化 `useDraftPersistence`（`apps/web/src/utils/experienceContinuity.ts`）每次按键重复拆装 `pagehide`/`visibilitychange`/释放前刷新监听及挂载即无条件写盘的问题，并在 `writeSessionDraft` / `migrateSessionDraft` 中先删后写提升最近编辑草稿至 LRU 队尾（命中队尾且文本未变时跳过写盘），避免 36 条上限误淘汰正在编辑的旧会话草稿。
