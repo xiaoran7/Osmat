@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 远端会话推荐后续追问对齐与纯黑底板背景冲突提示
+
+- `AgentHubMainStage` 接入 `chatPrefs.suggestedReplies` 并复用 `buildContextualFollowups` 与 `.timeline-followup-row`/`.timeline-followup-chip`：在最后一轮已完成的最终助手回复下展示上下文后续追问，点击后通过 `dispatchPayload` 发送 `{ prompt: chip }`，在会话运行中、流式输出、展示"继续这一步"或正文为空时自动隐藏，无法立即投递时禁用按钮。
+- `SettingsAppearanceSection` 开启"纯黑深色背景"时同时校验当前主题与 `prefs.background.mode !== 'none'`，在不改写用户已选画布背景的前提下，针对非深色、非纯色背景以及两者叠加三种未生效场景通过 `onToast` 给出中英文提示。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。

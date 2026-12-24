@@ -224,9 +224,16 @@ export function SettingsAppearanceSection({
           checked={prefs.pureBlack}
           onChange={(on) => {
             updateUiPrefs((p) => ({ ...p, pureBlack: on }));
-            if (on && typeof document !== 'undefined' && document.documentElement.dataset.theme !== 'dark') {
-              onToast(isEn ? 'Enabled — takes effect in Dark Mode' : '已开启，切换深色模式后生效');
-            }
+            if (!on) return;
+            const isDark =
+              typeof document !== 'undefined' && document.documentElement.dataset.theme
+                ? document.documentElement.dataset.theme === 'dark'
+                : resolvedTheme === 'dark';
+            const needsDark = !isDark;
+            const needsSolid = prefs.background.mode !== 'none';
+            if (needsDark && needsSolid) onToast(t.pureBlackNeedsDarkAndSolid);
+            else if (needsDark) onToast(t.pureBlackNeedsDark);
+            else if (needsSolid) onToast(t.pureBlackNeedsSolid);
           }}
         />
       </SettingsSection>

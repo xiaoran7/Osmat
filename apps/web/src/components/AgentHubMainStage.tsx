@@ -37,7 +37,7 @@ import { LiveTurnProgress } from './LiveTurnProgress';
 import { RemoteLinkContext } from './MarkdownCodeAndBlocks';
 import { RemotePageDialog } from './RemotePageDialog';
 import { JumpToLatest } from './TimelineMessageActions';
-import { formatEntryTime } from './TimelineToolGroupCard';
+import { buildContextualFollowups, formatEntryTime } from './TimelineToolGroupCard';
 
 function retryPayload(prompt?: MergedRemoteTranscriptItem): AgentHubComposerSubmitPayload | undefined {
   if (!prompt || prompt.missingImageCount || prompt.text.startsWith('[附件: ')) return;
@@ -82,7 +82,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   onOpenDesktop,
   onScroll,
 }: AgentHubMainStageProps) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const isEn = locale === 'en';
   const sessionScopeKey = `ah:${session.runnerId}::${session.hubSessionId}`;
   const draftScopeKey = buildSessionDraftScopeKey(session, agentHub.draftScope);
@@ -93,6 +93,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const showToolActivity = chatPrefs?.showToolActivity !== false;
   const mergeAdjacentTools = chatPrefs?.mergeAdjacentTools !== false;
   const showTimestamps = Boolean(chatPrefs?.showTimestamps);
+  const showSuggestedReplies = Boolean(chatPrefs?.suggestedReplies);
 
   const hasQueued = (agentHub.queue?.items.length ?? 0) > 0;
   const [windowLimit, setWindowLimit] = useState<number>(INITIAL_WINDOW_TURNS);
@@ -531,6 +532,18 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                     lastBlock.item.kind === 'assistant' && lastBlock.optimisticMeta?.phase === 'final_answer' &&
                     activeItems.at(-1)?.kind === 'assistant' &&
                     Boolean(splitThinkingContent(lastBlock.answerText ?? lastBlock.item.text, true).cleanText.trim());
+                  const lastAssistantBlock = lastAssistantBlockIdx >= 0 ? turnBlocks[lastAssistantBlockIdx] : undefined;
+                  const followupBodyText =
+                    showSuggestedReplies &&
+                    isLastTurn &&
+                    !active &&
+                    !streaming &&
+                    !canOfferContinue &&
+                    lastAssistantBlock?.kind === 'message' &&
+                    lastAssistantBlock.item.kind === 'assistant' &&
+                    lastAssistantBlock.optimisticMeta?.phase !== 'commentary'
+                      ? splitThinkingContent(lastAssistantBlock.answerText ?? lastAssistantBlock.item.text, false).cleanText.trim()
+                      : '';
 
                   return (
                     <div
@@ -616,6 +629,23 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                                 <IconPlay size={12} />
                                 <span>{isEn ? 'Continue this step' : '继续这一步'}</span>
                               </button>
+                            </div>
+                          ) : null}
+                          {followupBodyText ? (
+                            <div className="timeline-followup-row">
+                              {buildContextualFollowups(followupBodyText, locale, t.suggestedFollowups).map((chip) => (
+                                <button
+                                  key={chip}
+                                  type="button"
+                                  className="timeline-followup-chip"
+                                  disabled={!canDeliverNow}
+                                  onClick={() => {
+                                    if (latestActionRef.current.canDeliverNow) void dispatchPayload({ prompt: chip });
+                                  }}
+                                >
+                                  {chip}
+                                </button>
+                              ))}
                             </div>
                           ) : null}
                         </>
