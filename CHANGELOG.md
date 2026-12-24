@@ -10,6 +10,13 @@
 
 - 新增共享无障碍工具 `apps/web/src/utils/useAccessibleOverlay.ts`（`useComboboxAria`、`isImeComposingEvent`）并统一复用于 `#253` 的 `useComposerPopoverFocus` 焦点管理（补齐 `ContextUsageButton`、容器 `tabIndex={-1}` 回退及 IME 组合态守卫），补齐 `CommandPaletteModal`、`CheckpointsModal`、`ComposerSlashAndFileMenu`、本机与 AgentHub 远端双轨输入框及 Agent 选择器 `role="listbox"` 的 WCAG 2.2 组合框语义、分组结构与 `aria-pressed` 状态，并补充行为单元测试。
 
+### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
+
+- 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
+- 对齐 `agenthub/history` 与 `remote-core` 历史折叠协议：统一输出 `thinking` / `message` / `tool` 类型、保留 `label`、规范化 `status`（`completed` / `failed` / `running`）、同时填充 `text` 与 `content`，并为无 `content` 的 `tool_call` 条目序列化经隐私脱敏的 `toolInput`。
+- 保留按会话并行调度与 `stdin` EOF/`SIGINT`/`SIGTERM` 清理，并确保排队提示在取消或退出时不会复活；为插件桥接生成客户端归属 `runId` 随 `/v1/runs/stream` 上报，统一复用按 `runId`（`abortedRunIds` 与在途去重）去重的取消路径，覆盖 `session/cancel`、`stdin` 关闭、`SIGTERM`/`SIGINT`、响应头未到与已有待排队请求，确保释放资源且不重复发送 `abort`。
+- 补齐插件桥接 EOF 尾部 SSE 行刷新与无 `message` 的非中止 `run_error` 错误透出；补齐 `OsmatAcpServer` 的 `_meta.model`/`_meta.effort` 覆盖、前置工作区/协作租约校验失败不污染历史、以及中段错误前同步部分历史，同时将纯辅助逻辑抽离至 `acp-session-helpers.ts` 保持单文件 `<= 800` 行。
+
 - 跨会话全文检索与安卓回环对齐：新增 `sessionSearchClient.ts` 与 `SidebarSearchHits.tsx`，在 `server-hub`/`android-standalone` 模式下为侧边栏与 `Ctrl+K` 命令面板接入 `GET /v1/sessions/search` 防抖分页检索，支持跳转非活跃分支（自动定位最深叶节点、展开折叠历史并高亮滚入视口）；Android 回环路由补齐 `GET /v1/sessions/search` 大小写不敏感标题/正文检索与分页响应。
 
 - 修复 AgentHub 会话遇 HTTP 401/403 鉴权失效后 `useAgentHubStore` 仍持续后台轮询 `/v3/remote/sessions` 与定时 `preloader.resync()` 的问题，并将鉴权暂停与单次 `osmat:hub-token-ready` 恢复逻辑收拢至 `remoteStreamGuard.ts`（同时通过 `createSnapshotRequestRunner` 的 `AbortSignal` 与连接代次围栏阻止旧网关在途快照写回，429/5xx 保持原有退避重试，手动刷新仍可用）；同步修复同源 Cookie 鉴权模式下重新登录触发 `osmat:hub-token-ready` 时 `remoteStreamGuard` 未先清空 `blockedAuthSig` 导致 SSE 重连卡顿 45 秒的问题。
