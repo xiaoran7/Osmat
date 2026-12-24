@@ -5,6 +5,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { WorkspaceTreeFileItem } from '@osmat/protocol';
+import { useI18n } from '../i18n/messages';
 import { registerOverlayBackHandler } from './Primitives';
 import { fetchSessionFiles, type RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
@@ -29,6 +30,7 @@ export function ContextWorkspaceFilesPanel({
   workspaceName?: string;
   refresh?: number;
 }) {
+  const { t } = useI18n();
   const [subPath, setSubPath] = useState<string>('');
   const [files, setFiles] = useState<Omit<WorkspaceTreeFileItem, 'updatedAt'>[]>([]);
   const [error, setError] = useState('');
@@ -76,9 +78,9 @@ export function ContextWorkspaceFilesPanel({
         if (!signal.aborted) setFiles(items);
         return;
       }
-      if (!runnerId || !hubSessionId) throw new Error('远端会话尚未连接');
+      if (!runnerId || !hubSessionId) throw new Error(t.wsRemoteNotConnected);
       const listing = await fetchSessionFiles(runnerId, hubSessionId, 'list', subPath, signal);
-      if (!Array.isArray(listing.entries)) throw new Error('工作站未返回目录列表');
+      if (!Array.isArray(listing.entries)) throw new Error(t.wsRemoteMissingEntries);
       if (!signal.aborted) {
         setFiles(listing.entries);
         setTruncated(listing.truncated);
@@ -87,7 +89,7 @@ export function ContextWorkspaceFilesPanel({
     void load().catch(err => {
       if (!signal.aborted) {
         setFiles([]);
-        setError(err instanceof Error ? err.message : '无法读取目录');
+        setError(err instanceof Error ? err.message : t.wsReadDirFailed);
       }
     }).finally(() => { if (!signal.aborted) setLoading(false); });
     return () => {
@@ -95,7 +97,7 @@ export function ContextWorkspaceFilesPanel({
       previewRequest.current?.abort();
       previewRequest.current = null;
     };
-  }, [isRemote, hasLocalWorkspace, runnerId, hubSessionId, listWorkspaceTree, selectedWorkspacePath, subPath, refresh]);
+  }, [isRemote, hasLocalWorkspace, runnerId, hubSessionId, listWorkspaceTree, selectedWorkspacePath, subPath, refresh, t]);
 
   const openFile = async (path: string) => {
     previewRequest.current?.abort();
@@ -105,9 +107,9 @@ export function ContextWorkspaceFilesPanel({
     setPreviewLoadingPath(path);
     try {
       if (isRemote) {
-        if (!runnerId || !hubSessionId) throw new Error('远端会话尚未连接');
+        if (!runnerId || !hubSessionId) throw new Error(t.wsRemoteNotConnected);
         const result = await fetchSessionFiles(runnerId, hubSessionId, 'read', path, request.signal);
-        if (typeof result.content !== 'string') throw new Error('工作站未返回文件内容');
+        if (typeof result.content !== 'string') throw new Error(t.wsRemoteMissingContent);
         if (!request.signal.aborted) setPreview({ path, content: result.content, truncated: result.truncated });
       } else {
         const result = await store.readWorkspaceFile(path, request.signal);
@@ -116,7 +118,7 @@ export function ContextWorkspaceFilesPanel({
         setPreview(result);
       }
     } catch (err) {
-      if (!request.signal.aborted) store.pushToast(err instanceof Error ? err.message : '无法读取文件');
+      if (!request.signal.aborted) store.pushToast(err instanceof Error ? err.message : t.wsReadFileFailed);
     } finally {
       if (!request.signal.aborted && previewRequest.current === request) {
         previewRequest.current = null;
@@ -147,12 +149,12 @@ export function ContextWorkspaceFilesPanel({
     <div className="ctx-panel-stack">
       <div className="ctx-path-bar">
         <span className="ctx-path-text" title={remote ? workspaceName : (selectedWorkspacePath || undefined)}>
-          {workspaceName || (isRemote || hasLocalWorkspace ? '当前目录' : '未选择工作区')}
+          {workspaceName || (isRemote || hasLocalWorkspace ? t.wsCurrentDir : t.wsNoWorkspace)}
           {subPath ? ` / ${subPath}` : ''}
         </span>
         {subPath || activePreviewPath ? (
           <button type="button" className="remote-card-mini-copy" onClick={goParent}>
-            <span>上一级</span>
+            <span>{t.wsParentDir}</span>
           </button>
         ) : null}
       </div>
@@ -172,7 +174,7 @@ export function ContextWorkspaceFilesPanel({
                   onClick={() => void dovetPlugin.deliverFile(preview.path, { workspacePath: store.selectedWorkspacePath || undefined })}
                 >
                   <IconSend size={11} />
-                  <span>发到 Dovet</span>
+                  <span>{t.wsSendToDovet}</span>
                 </button>
               ) : null}
               {preview && !isRemote ? <button
@@ -180,12 +182,12 @@ export function ContextWorkspaceFilesPanel({
                 className="remote-card-mini-copy"
                 onClick={() => {
                   store.addQuote(preview.path, preview.content.slice(0, 1200));
-                  store.pushToast(`已引用 ${preview.path}`);
+                  store.pushToast(t.wsQuoteAdded(preview.path));
                 }}
               >
-                <span>引用到对话</span>
+                <span>{t.wsQuoteToChat}</span>
               </button> : null}
-              <button type="button" className="remote-search-clear" onClick={closePreview} aria-label="关闭文件预览">
+              <button type="button" className="remote-search-clear" onClick={closePreview} aria-label={t.wsClosePreviewAria}>
                 <IconClose size={12} />
               </button>
             </div>
@@ -193,27 +195,27 @@ export function ContextWorkspaceFilesPanel({
           {preview ? (
             <>
               <pre className="ctx-file-preview">{preview.content}</pre>
-              {preview.truncated ? <span className="ctx-muted-meta">文件较大，仅显示开头部分</span> : null}
+              {preview.truncated ? <span className="ctx-muted-meta">{t.wsPreviewTruncated}</span> : null}
             </>
           ) : (
-            <div className="ctx-file-preview ctx-muted-meta" role="status" aria-live="polite">正在读取文件内容…</div>
+            <div className="ctx-file-preview ctx-muted-meta" role="status" aria-live="polite">{t.wsPreviewLoading}</div>
           )}
         </div>
       ) : null}
 
       {loading ? (
-        <div className="ctx-muted-meta" style={{ padding: '12px 4px' }}>正在读取目录…</div>
+        <div className="ctx-muted-meta" style={{ padding: '12px 4px' }}>{t.wsDirLoading}</div>
       ) : error ? (
         <div className="ctx-empty-box" role="alert"><strong>{error}</strong></div>
       ) : !isRemote && !hasLocalWorkspace ? (
         <div className="ctx-empty-box">
-          <strong>未选择工作区</strong>
-          <p>可在对话输入框下方选择一个项目文件夹。</p>
+          <strong>{t.wsNoWorkspace}</strong>
+          <p>{t.wsSelectWorkspaceHint}</p>
         </div>
       ) : files.length === 0 ? (
         <div className="ctx-empty-box">
-          <strong>当前目录为空</strong>
-          <p>{isRemote ? '工作站中没有可显示的文件。' : '可在对话输入框下方切换其他项目文件夹。'}</p>
+          <strong>{t.wsEmptyDirTitle}</strong>
+          <p>{isRemote ? t.wsEmptyDirRemoteHint : t.wsEmptyDirLocalHint}</p>
         </div>
       ) : (
         <div className="ctx-file-list">
@@ -251,7 +253,7 @@ export function ContextWorkspaceFilesPanel({
                   type="button"
                   className="remote-card-mini-copy"
                   style={{ flexShrink: 0 }}
-                  title="直接交付到 Dovet"
+                  title={t.wsDeliverToDovetTitle}
                   disabled={dovetPlugin.sending}
                   onClick={() => {
                     void dovetPlugin.deliverFile(item.path, { workspacePath: store.selectedWorkspacePath || undefined });
@@ -263,7 +265,7 @@ export function ContextWorkspaceFilesPanel({
               ) : null}
             </div>
           ))}
-          {truncated ? <span className="ctx-muted-meta">目录较大，仅显示部分文件</span> : null}
+          {truncated ? <span className="ctx-muted-meta">{t.wsDirTruncated}</span> : null}
         </div>
       )}
     </div>

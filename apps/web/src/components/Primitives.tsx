@@ -19,6 +19,7 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { useI18n } from '../i18n/messages';
 import { triggerTactileFeedback, useHoverIntent } from '../utils/interactionPhysics';
 import { syncDesktopWindowTheme } from '../utils/tauriHostBridge';
 import { useBottomSheetPhysics } from '../utils/useBottomSheetPhysics';
@@ -254,6 +255,7 @@ export function BottomSheet({
   fixedTop,
   children,
 }: BottomSheetProps) {
+  const { t } = useI18n();
   const titleId = useId().replace(/:/g, '');
   const panelRef = useRef<HTMLDivElement | null>(null);
   const backdropPointerDownRef = useRef<boolean>(false);
@@ -305,7 +307,7 @@ export function BottomSheet({
             <h2 id={titleId}>{title}</h2>
             {subtitle ? <p>{subtitle}</p> : null}
           </div>
-          <button type="button" className="ht-sheet-close" aria-label="关闭面板" onClick={onClose}>
+          <button type="button" className="ht-sheet-close" aria-label={t.closeSheetAria} onClick={onClose}>
             <IconClose size={15} />
           </button>
         </div>
@@ -533,6 +535,7 @@ export function ModalDialog({
   subtitle?: string;
   children: ReactNode;
 }) {
+  const { t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -605,7 +608,7 @@ export function ModalDialog({
             <h2 id={titleId} className="section-title" style={{ margin: 0 }}>{title}</h2>
             {subtitle ? <div className="muted-text">{subtitle}</div> : null}
           </div>
-          <button type="button" className="remote-modal-close" onClick={() => dialogRef.current?.close()} aria-label="关闭弹窗">
+          <button type="button" className="remote-modal-close" onClick={() => dialogRef.current?.close()} aria-label={t.closeDialogAria}>
             <IconClose size={15} />
           </button>
         </div>
@@ -670,6 +673,7 @@ export function ZeroShiftTabs<T extends string>({
 }
 
 export function ThemeToggleButton() {
+  const { t } = useI18n();
   const [resolved, setResolved] = useState<'light' | 'dark'>(() => resolveOsmatTheme(readStoredOsmatTheme()));
 
   useEffect(() => {
@@ -689,8 +693,17 @@ export function ThemeToggleButton() {
   };
 
   return (
-    <button type="button" className="btn btn-compact" onClick={handleToggle} aria-label={resolved === 'dark' ? '切换到浅色外观' : '切换到深色外观'}>
-      {resolved === 'dark' ? (<><IconSun size={15} /><span>浅色</span></>) : (<><IconMoon size={15} /><span>深色</span></>)}
+    <button
+      type="button"
+      className="btn btn-compact"
+      onClick={handleToggle}
+      aria-label={resolved === 'dark' ? t.switchToLightAria : t.switchToDarkAria}
+    >
+      {resolved === 'dark' ? (
+        <><IconSun size={15} /><span>{t.themeLightShort}</span></>
+      ) : (
+        <><IconMoon size={15} /><span>{t.themeDarkShort}</span></>
+      )}
     </button>
   );
 }

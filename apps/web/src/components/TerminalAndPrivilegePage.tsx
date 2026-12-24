@@ -11,6 +11,7 @@ import {
   type FormEvent, type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import type { NativeShizukuLiveStatus, NativeTermuxLiveStatus, TerminalEngineKind } from '@osmat/protocol';
+import { useI18n } from '../i18n/messages';
 import type { OsmatProductStore, TerminalHistoryItem } from '../types/product';
 import {
   IconAlertFence, IconBranch, IconCheck, IconClose, IconPlay,
@@ -128,6 +129,7 @@ export interface TerminalAndPrivilegePageProps {
 }
 
 export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProps) {
+  const { m } = useI18n();
   const baseId = useId().replace(/:/g, '');
   const cmdInputId = `${baseId}-terminal-cmd`;
   const wellRef = useRef<HTMLDivElement | null>(null);
@@ -175,14 +177,14 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
   const platformLabel = useMemo(() => {
     const p = store.hostCapabilities.platform;
     if (p === 'windows') return 'Windows PowerShell';
-    if (embeddedTermux.ready) return `内置 Termux 发行版 (${embeddedTermux.bashPath || '$PREFIX/bin/bash'})`;
+    if (embeddedTermux.ready) return m.termEmbeddedTermuxReady(embeddedTermux.bashPath || '$PREFIX/bin/bash');
     if (embeddedTermux.state === 'INSTALLING' || embeddedTermux.state === 'NOT_EXTRACTED') {
-      return '内置 Termux 自动解压中（临时回退 /system/bin/sh）';
+      return m.termEmbeddedTermuxExtracting;
     }
     if (isAndroidRuntime) return 'Android POSIX /system/bin/sh';
     if (p === 'linux') return 'Linux Bash';
-    return '本机 Shell (浏览器本地沙箱)';
-  }, [store.hostCapabilities.platform, isAndroidRuntime, embeddedTermux.ready, embeddedTermux.state, embeddedTermux.bashPath]);
+    return m.termBrowserSandboxShell;
+  }, [store.hostCapabilities.platform, isAndroidRuntime, embeddedTermux.ready, embeddedTermux.state, embeddedTermux.bashPath, m]);
 
   const primaryShellEngine: TerminalEngineKind =
     isAndroidRuntime || store.terminalEngine === 'builtin-shell'
@@ -199,18 +201,18 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
       ? embeddedTermux.ready
         ? 'Termux'
         : embeddedTermux.state === 'INSTALLING' || embeddedTermux.state === 'NOT_EXTRACTED'
-          ? '解压中'
-          : '内置'
-      : '本机';
+          ? m.termBadgeExtracting
+          : m.termBadgeBuiltin
+      : m.termBadgeLocal;
     const base: Array<{ id: TerminalEngineKind; label: string; badge: string }> = [
-      { id: primaryShellEngine, label: '内置终端', badge: builtinBadge },
-      { id: 'shizuku-shell', label: 'Shizuku', badge: shizukuStatus.binderAlive ? '就绪' : '' },
+      { id: primaryShellEngine, label: m.termTabBuiltin, badge: builtinBadge },
+      { id: 'shizuku-shell', label: 'Shizuku', badge: shizukuStatus.binderAlive ? m.termBadgeReady : '' },
     ];
     if (!isAndroidRuntime && termuxStatus.runCommandGranted) {
-      base.push({ id: 'termux', label: 'Termux', badge: '联动' });
+      base.push({ id: 'termux', label: 'Termux', badge: m.termBadgeLinked });
     }
     return base;
-  }, [isAndroidRuntime, primaryShellEngine, shizukuStatus.binderAlive, embeddedTermux.ready, embeddedTermux.state, termuxStatus.runCommandGranted]);
+  }, [isAndroidRuntime, primaryShellEngine, shizukuStatus.binderAlive, embeddedTermux.ready, embeddedTermux.state, termuxStatus.runCommandGranted, m]);
 
   useLayoutEffect(() => {
     const el = wellRef.current;
@@ -228,12 +230,12 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
       const bridge = getAndroidBridge();
       if (bridge?.requestShizukuPermission) {
         const ok = bridge.requestShizukuPermission();
-        store.pushToast(ok ? '已发起 Shizuku 授权请求' : '请先在 Shizuku 中启动服务');
+        store.pushToast(ok ? m.termShizukuPermRequested : m.termShizukuStartFirst);
         window.setTimeout(() => { void store.refreshAndroidStatus(); }, 800);
         return;
       }
       const res = await store.invokeShizukuAction('request-permission');
-      store.pushToast(res.ok ? '已发起 Shizuku 授权请求' : String(res.message ?? '请在 Android 端确认 Shizuku 弹窗'));
+      store.pushToast(res.ok ? m.termShizukuPermRequested : String(res.message ?? m.termShizukuConfirmAndroid));
     });
 
   const handleArmShizuku = () =>
@@ -243,7 +245,7 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
         const raw = bridge.requestBiometricApproval('shizuku_arm', 'shizuku_controller', `arm_${Date.now().toString(36)}`);
         try {
           if ((JSON.parse(raw) as { ok?: boolean }).ok) {
-            store.pushToast('已唤起硬件生物识别签名解锁控屏');
+            store.pushToast(m.termBiometricUnlock);
             setTimeout(() => { void store.refreshAndroidStatus(); }, 1_200);
             return;
           }
@@ -253,13 +255,13 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
       const isArmed = Boolean(
         res.ok && res.armed !== false && (res.shizuku as { armed?: boolean } | undefined)?.armed !== false,
       );
-      store.pushToast(isArmed ? '控屏执行器已解锁 (Armed)' : String(res.message ?? res.error ?? '控屏解锁未完成'));
+      store.pushToast(isArmed ? m.termShizukuArmed : String(res.message ?? res.error ?? m.termShizukuArmFailed));
     });
 
   const formatBootstrapToast = (status: EmbeddedTermuxStatus): string => {
-    if (status.ready) return '内置 Termux 发行版已解压就绪';
-    if (status.state === 'INSTALLING') return '正在后台解压内置 Termux 发行版，完成后自动刷新就绪态…';
-    return String(status.lastError ?? status.state ?? '未检测到内置 Termux 压缩包');
+    if (status.ready) return m.termBootstrapReady;
+    if (status.state === 'INSTALLING') return m.termBootstrapInstalling;
+    return String(status.lastError ?? status.state ?? m.termBootstrapMissing);
   };
 
   const handleBootstrapEmbeddedTermux = () =>
@@ -276,7 +278,7 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
         }
       }
       if (!resolveAndroidNativeUrl('/v1/android/termux/bootstrap')) {
-        store.pushToast('仅可在 Android 客户端内初始化内置 Termux 发行版');
+        store.pushToast(m.termBootstrapAndroidOnly);
         return;
       }
       const data = (await bootstrapProductEmbeddedTermux()) as EmbeddedTermuxStatus & {
@@ -284,7 +286,7 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
         message?: string;
       };
       if (data.error === 'android_loopback_unreachable' || data.error === 'request_failed') {
-        store.pushToast(String(data.message ?? '仅可在 Android 客户端内初始化内置 Termux 发行版'));
+        store.pushToast(String(data.message ?? m.termBootstrapAndroidOnly));
         return;
       }
       store.pushToast(formatBootstrapToast(data));
@@ -295,13 +297,13 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
     runPrivilegeTask('shizuku-disarm', async () => {
       getAndroidBridge()?.emergencyStopShizuku?.();
       await store.invokeShizukuAction('disarm');
-      store.pushToast('紧急急停已生效：Shizuku 控屏与后台副屏已立即锁定');
+      store.pushToast(m.termEmergencyStopped);
     });
 
   const handleSelfCheck = () =>
     runPrivilegeTask('shizuku-check', async () => {
       const res = await store.invokeShizukuAction('self-check');
-      store.pushToast(res.ok ? 'Shizuku 本地自检通过' : String(res.message ?? res.error ?? '已执行 Shizuku 本地自检'));
+      store.pushToast(res.ok ? m.termSelfCheckPassed : String(res.message ?? res.error ?? m.termSelfCheckDone));
     });
 
   const handleCopyHistoryItem = async (item: TerminalHistoryItem) => {
@@ -311,7 +313,7 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
     if (await copyTextSafe(payload)) {
       setCopiedId(item.id);
       setTimeout(() => setCopiedId((prev) => (prev === item.id ? null : prev)), 1_500);
-      store.pushToast('终端输出已复制到剪贴板');
+      store.pushToast(m.termOutputCopied);
     }
   };
 
@@ -373,9 +375,9 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
   return (
     <div className="product-subpage-inner">
       {/* 1. Primary Interactive Terminal Console (Front & Center) */}
-      <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }} aria-label="交互终端">
+      <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }} aria-label={m.termSectionAria}>
         <SegmentedControl<TerminalEngineKind>
-          ariaLabel="终端执行引擎切换"
+          ariaLabel={m.termEngineSwitcherAria}
           value={activeEngineValue}
           onChange={(next) => store.setTerminalEngine(next)}
           options={engineTabs.map((t) => ({
@@ -386,8 +388,8 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
         />
 
         {recentHistoryChips.length > 0 ? (
-          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }} aria-label="最近执行命令">
-            <span className="muted-text" style={{ fontSize: 12.5 }}>最近：</span>
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }} aria-label={m.termRecentAria}>
+            <span className="muted-text" style={{ fontSize: 12.5 }}>{m.termRecentPrefix}</span>
             {recentHistoryChips.map((cmd) => (
               <button key={cmd} type="button" className="btn btn-compact btn-subtle mono" style={{ minBlockSize: 32, padding: '2px 10px', fontSize: 12 }} disabled={store.terminalBusy} onClick={() => void submitCommand(cmd)}>
                 {cmd}
@@ -398,7 +400,7 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
 
         <div className="terminal-well code-block" style={{ padding: 0 }}>
           <div
-            ref={wellRef} className="terminal-output" role="log" aria-live="polite" aria-label="终端命令历史输出"
+            ref={wellRef} className="terminal-output" role="log" aria-live="polite" aria-label={m.termHistoryAria}
             onScroll={({ currentTarget: el }) => {
               const state = scrollStateRef.current;
               state.followOutput = el.scrollHeight - el.clientHeight - el.scrollTop <= 1;
@@ -408,7 +410,7 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
           >
             {store.terminalHistory.length === 0 ? (
               <div className="muted-text" style={{ margin: 'auto 0', textAlign: 'center', fontFamily: 'var(--font-sans)' }}>
-                输入命令回车执行，输出结果可一键发往对话排障。
+                {m.termEmptyHint}
               </div>
             ) : (
               store.terminalHistory.map((item) => {
@@ -420,16 +422,16 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
                         <strong style={{ color: 'var(--cds-clay-ink)' }}>$ {item.command}</strong>
                         <span className={`pill tabular mono ${okExit ? 'pill-ok' : 'pill-danger'}`}>
                           {okExit ? <IconCheck size={11} /> : <IconAlertFence size={11} />}
-                          <span>{okExit ? '成功' : `退出码 ${item.exitCode}`}{item.timedOut ? ' · 超时' : ''}</span>
+                          <span>{okExit ? m.termExitOk : m.termExitCode(item.exitCode)}{item.timedOut ? m.termTimedOutSuffix : ''}</span>
                         </span>
                         <span className="muted-text tabular mono" style={{ fontSize: 11.5 }}>{item.durationMs} ms</span>
                       </div>
                       <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                         <button type="button" className="remote-card-mini-copy" onClick={() => void handleCopyHistoryItem(item)}>
-                          {copiedId === item.id ? '已复制' : '复制'}
+                          {copiedId === item.id ? m.termCopied : m.termCopy}
                         </button>
                         <button type="button" className="remote-card-mini-copy" style={{ color: 'var(--cds-clay-ink)' }} onClick={() => store.sendTerminalToChat(item)}>
-                          <IconSend size={11} /><span>发到对话</span>
+                          <IconSend size={11} /><span>{m.termSendToChat}</span>
                         </button>
                       </div>
                     </div>
@@ -445,12 +447,12 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
             <span className="pill mono terminal-cwd-pill" title={store.terminalCwd || undefined}>
               {store.terminalCwd ? `${store.terminalCwd.split(/[/\\]/).pop() || store.terminalCwd} $` : '$'}
             </span>
-            <label htmlFor={cmdInputId} className="visually-hidden">输入终端命令</label>
+            <label htmlFor={cmdInputId} className="visually-hidden">{m.termCmdInputLabel}</label>
             <input
               id={cmdInputId}
               type="text"
               className="field-input mono terminal-cmd-input"
-              placeholder="输入命令…"
+              placeholder={m.termCmdPlaceholder}
               autoComplete="off"
               spellCheck={false}
               value={cmdDraft}
@@ -462,26 +464,26 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
               <button
                 type="button"
                 className="btn btn-danger btn-compact"
-                aria-label="停止当前命令"
-                title="停止当前命令"
+                aria-label={m.termStopCmdAria}
+                title={m.termStopCmdAria}
                 onClick={store.cancelTerminalCommand}
               >
-                <IconStop size={13} /><span>停止</span>
+                <IconStop size={13} /><span>{m.termStopBtn}</span>
               </button>
             ) : (
               <button type="submit" className="btn btn-primary btn-compact" disabled={!cmdDraft.trim()}>
-                <IconPlay size={13} /><span>运行</span>
+                <IconPlay size={13} /><span>{m.termRunBtn}</span>
               </button>
             )}
             {store.terminalHistory.length > 0 ? (
               <button
                 type="button"
                 className="btn btn-compact btn-subtle terminal-clear-btn"
-                aria-label="清空终端记录"
-                title="清空终端记录"
+                aria-label={m.termClearAria}
+                title={m.termClearAria}
                 onClick={store.clearTerminalHistory}
               >
-                <IconClose size={13} /><span className="terminal-clear-text">清空</span>
+                <IconClose size={13} /><span className="terminal-clear-text">{m.termClearBtn}</span>
               </button>
             ) : null}
           </form>
@@ -493,53 +495,53 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
         <summary className="workspace-summary">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <IconShieldKey size={16} />
-            <strong style={{ fontSize: 14.5 }}>设备提权与内置终端状态</strong>
+            <strong style={{ fontSize: 14.5 }}>{m.termPrivilegeTitle}</strong>
           </span>
           <span className={`pill ${shizukuStatus.binderAlive ? 'pill-ok' : 'pill-muted'}`}>
-            {shizukuStatus.binderAlive ? '提权已连接' : '按需配置'}
+            {shizukuStatus.binderAlive ? m.termPrivilegeConnected : m.termPrivilegeOnDemand}
           </span>
         </summary>
         <div className="workspace-body" style={{ gap: 14 }}>
           <div className="stat-tile" style={{ gap: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <strong>Shizuku 无线提权与控屏开关</strong>
-                <HelpTip label="Shizuku 说明" content={`通过系统无线调试执行高权限命令与屏幕操控（当前身份：${uidDisplay}）。随时可点击右侧红色按钮紧急锁定。`} />
+                <strong>{m.termShizukuTitle}</strong>
+                <HelpTip label={m.termShizukuHelpLabel} content={m.termShizukuHelpContent(uidDisplay)} />
               </div>
               <button type="button" className="btn btn-compact btn-subtle" disabled={actionBusy !== null} onClick={() => void runPrivilegeTask('refresh', () => store.refreshAndroidStatus())}>
-                <IconRefresh size={13} /><span>刷新状态</span>
+                <IconRefresh size={13} /><span>{m.termRefreshStatus}</span>
               </button>
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-              <span className={`pill ${shizukuStatus.binderAlive ? 'pill-ok' : 'pill-muted'}`}>{shizukuStatus.binderAlive ? '服务运行中' : '服务未启动'}</span>
-              <span className={`pill ${shizukuStatus.permissionGranted ? 'pill-ok' : 'pill-muted'}`}>{shizukuStatus.permissionGranted ? '已授权' : '未授权'}</span>
-              <span className={`pill ${shizukuStatus.armed ? 'pill-ok' : 'pill-danger'}`}>{shizukuStatus.armed ? '控屏已开启' : '控屏已锁定'}</span>
+              <span className={`pill ${shizukuStatus.binderAlive ? 'pill-ok' : 'pill-muted'}`}>{shizukuStatus.binderAlive ? m.termServiceRunning : m.termServiceStopped}</span>
+              <span className={`pill ${shizukuStatus.permissionGranted ? 'pill-ok' : 'pill-muted'}`}>{shizukuStatus.permissionGranted ? m.termAuthorized : m.termUnauthorized}</span>
+              <span className={`pill ${shizukuStatus.armed ? 'pill-ok' : 'pill-danger'}`}>{shizukuStatus.armed ? m.termControlArmed : m.termControlLocked}</span>
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-              <button type="button" className="btn btn-compact" disabled={actionBusy !== null} onClick={() => void handleRequestShizukuPerm()}>请求授权</button>
-              <button type="button" className="btn btn-compact" disabled={actionBusy !== null} onClick={() => void store.invokeShizukuAction('open-app')}>打开 Shizuku</button>
-              <button type="button" className="btn btn-compact" disabled={actionBusy !== null} onClick={() => void store.invokeShizukuAction('open-wireless-adb')}>无线调试</button>
-              <button type="button" className="btn btn-compact" disabled={actionBusy !== null} onClick={() => void handleSelfCheck()}>环境自检</button>
-              <button type="button" className="btn btn-compact btn-primary" disabled={actionBusy !== null} onClick={() => void handleArmShizuku()}>开启自动控屏</button>
+              <button type="button" className="btn btn-compact" disabled={actionBusy !== null} onClick={() => void handleRequestShizukuPerm()}>{m.termRequestAuth}</button>
+              <button type="button" className="btn btn-compact" disabled={actionBusy !== null} onClick={() => void store.invokeShizukuAction('open-app')}>{m.termOpenShizuku}</button>
+              <button type="button" className="btn btn-compact" disabled={actionBusy !== null} onClick={() => void store.invokeShizukuAction('open-wireless-adb')}>{m.termWirelessDebug}</button>
+              <button type="button" className="btn btn-compact" disabled={actionBusy !== null} onClick={() => void handleSelfCheck()}>{m.termSelfCheckBtn}</button>
+              <button type="button" className="btn btn-compact btn-primary" disabled={actionBusy !== null} onClick={() => void handleArmShizuku()}>{m.termArmControlBtn}</button>
               <button type="button" className="btn btn-compact btn-danger" onClick={() => void handleEmergencyStop()}>
-                <IconStop size={13} /><span>紧急停止</span>
+                <IconStop size={13} /><span>{m.termEmergencyStopBtn}</span>
               </button>
             </div>
           </div>
 
           <div className="stat-tile" style={{ gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-              <strong>内置 Termux 命令行（自动常驻）</strong>
+              <strong>{m.termEmbeddedTermuxTitle}</strong>
               <span className={`pill ${embeddedTermux.ready ? 'pill-ok' : embeddedTermux.state === 'FAILED' ? 'pill-danger' : 'pill-muted'}`}>
                 {embeddedTermux.ready
-                  ? '自动内置 · 已就绪'
+                  ? m.termEmbeddedReadyPill
                   : embeddedTermux.state === 'INSTALLING' || embeddedTermux.state === 'NOT_EXTRACTED'
-                    ? '首次自动解压中…'
+                    ? m.termEmbeddedExtractingPill
                     : embeddedTermux.state === 'FAILED'
-                      ? '初始化异常'
+                      ? m.termEmbeddedFailedPill
                       : embeddedTermux.state === 'BOOTSTRAP_ARCHIVE_MISSING'
-                        ? '安装包未含运行库'
-                        : '手机端自动内置'}
+                        ? m.termEmbeddedMissingPill
+                        : m.termEmbeddedMobilePill}
               </span>
             </div>
             {embeddedTermux.lastError ? (
@@ -548,7 +550,7 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
             {embeddedTermux.state === 'FAILED' ? (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
                 <button type="button" className="btn btn-compact btn-primary" disabled={actionBusy !== null} onClick={() => void handleBootstrapEmbeddedTermux()}>
-                  {actionBusy === 'embedded-termux' ? '修复中…' : '重试修复'}
+                  {actionBusy === 'embedded-termux' ? m.termRepairing : m.termRetryRepair}
                 </button>
               </div>
             ) : null}
@@ -556,12 +558,12 @@ export function TerminalAndPrivilegePage({ store }: TerminalAndPrivilegePageProp
 
           <div className="stat-tile" style={{ gap: 6, fontSize: 13 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-              <span className="muted-text">当前运行环境</span>
+              <span className="muted-text">{m.termRuntimeEnvLabel}</span>
               <strong>{platformLabel}</strong>
             </div>
             {store.hostCapabilities.gitBranch ? (
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                <span className="muted-text">代码分支</span>
+                <span className="muted-text">{m.termGitBranchLabel}</span>
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                   <IconBranch size={13} />
                   <span className="mono">{store.hostCapabilities.gitBranch}</span>
