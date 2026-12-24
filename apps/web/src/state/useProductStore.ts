@@ -170,9 +170,16 @@ export function useProductStore(): OsmatProductStore {
     const nextItem: QuotedSnippet = { id: `qt_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`, label: label.trim() || '引用片段', text: clean };
     setQuotesByScope((prev) => ({ ...prev, [scope]: [...(prev[scope] ?? []), nextItem] }));
   }, [activeAttachmentScope]);
-  const removeQuote = useCallback((id: string) => {
-    const scope = resolveAttachmentScopeKey(activeSessionIdRef.current);
-    setQuotesByScope((prev) => ({ ...prev, [scope]: (prev[scope] ?? []).filter((q) => q.id !== id) }));
+  const removeQuote = useCallback((id: string, scopeSessionId?: string) => {
+    const scope = resolveAttachmentScopeKey(scopeSessionId ?? activeSessionIdRef.current);
+    setQuotesByScope((prev) => {
+      const list = prev[scope];
+      if (!list) return prev;
+      const nextList = list.filter((q) => q.id !== id);
+      if (nextList.length === list.length) return prev;
+      if (nextList.length === 0) { const next = { ...prev }; delete next[scope]; return next; }
+      return { ...prev, [scope]: nextList };
+    });
   }, []);
   const clearQuotes = useCallback((scopeSessionId?: string) => {
     const scope = resolveAttachmentScopeKey(scopeSessionId ?? activeSessionIdRef.current);

@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RemoteRunnerInfo } from '../src/lib/agenthubRemoteClient';
 import { submitRemoteWorkspaceLaunch } from '../src/lib/composerSubmitPreflight';
 import { createTimerBag } from '../src/state/ephemeralStores';
+import { resolveAttachmentScopeKey } from '../src/state/productSessionTree';
 import { useAgentHubActions, type UseAgentHubActionsParams } from '../src/state/useAgentHubActions';
 import type { ComposerImageAttachment, QuotedSnippet } from '../src/types/product';
 import { createIdempotencyGuard, readSessionDraft, writeSessionDraft } from '../src/utils/experienceContinuity';
@@ -12,8 +13,8 @@ function makeImage(id: string, name: string, sizeBytes: number, dataBase64: stri
   return { id, name, mediaType: 'image/png', dataBase64, sizeBytes };
 }
 
-function makeQuote(): QuotedSnippet {
-  return { id: 'q1', label: 'note', text: 'quoted snippet' };
+function makeQuote(id = 'q1', text = 'quoted snippet'): QuotedSnippet {
+  return { id, label: 'note', text };
 }
 
 function makeRunner(overrides?: Partial<RemoteRunnerInfo>): RemoteRunnerInfo {
@@ -53,14 +54,33 @@ function installMemoryBrowserEnv(): void {
   vi.stubGlobal('localStorage', localStorage);
 }
 
-function setupRemoteWelcomeLaunch(runner: RemoteRunnerInfo) {
+function setupRemoteWelcomeLaunch(runner: RemoteRunnerInfo, initialQuotes: QuotedSnippet[] = [makeQuote('q1')]) {
   installMemoryBrowserEnv();
   const navigationEpochRef = { current: 0 };
   const connectionEpochRef = { current: 1 };
   const onToast = vi.fn();
   const onOpenRemoteSession = vi.fn();
   const selectRemoteSession = vi.fn();
-  const clearQuotes = vi.fn();
+  const activeSessionIdRef = { current: '' };
+  const quotesByScope: Record<string, QuotedSnippet[]> = initialQuotes.length > 0
+    ? { [resolveAttachmentScopeKey('')]: [...initialQuotes] }
+    : {};
+  const addScopedQuote = (quote: QuotedSnippet, scopeSessionId = activeSessionIdRef.current) => {
+    const scope = resolveAttachmentScopeKey(scopeSessionId);
+    quotesByScope[scope] = [...(quotesByScope[scope] ?? []), quote];
+  };
+  const removeQuote = vi.fn((id: string, scopeSessionId?: string) => {
+    const scope = resolveAttachmentScopeKey(scopeSessionId ?? activeSessionIdRef.current);
+    const list = quotesByScope[scope];
+    if (!list) return;
+    const nextList = list.filter((q) => q.id !== id);
+    if (nextList.length === 0) delete quotesByScope[scope];
+    else quotesByScope[scope] = nextList;
+  });
+  const clearQuotes = vi.fn((scopeSessionId?: string) => {
+    const scope = resolveAttachmentScopeKey(scopeSessionId ?? activeSessionIdRef.current);
+    delete quotesByScope[scope];
+  });
   const removeImageAttachment = vi.fn();
   const setComposerText = vi.fn();
   const params: UseAgentHubActionsParams = {
@@ -80,19 +100,28 @@ function setupRemoteWelcomeLaunch(runner: RemoteRunnerInfo) {
   const draftScopeKeyRef = { current: 'local:welcome' };
   writeSessionDraft('local:welcome', 'launch remote task');
   const attachedImages = [makeImage('img1', 'a.png', 128, 'AQID'), makeImage('img2', 'b.png', 256, 'BAUG')];
+  const store = {
+    get quotes() { return quotesByScope[resolveAttachmentScopeKey(activeSessionIdRef.current)] ?? []; },
+    pushToast: onToast,
+    setComposerText,
+    removeQuote,
+    clearQuotes,
+    removeImageAttachment,
+  };
   const submit = () => submitRemoteWorkspaceLaunch({
     activeRemoteLaunch: { runnerId: runner.id, workspacePath: 'ws-demo-1', label: 'Project' },
     activeRemoteAgentId: 'codex',
     agentHub: { configured: true, runners: [runner], launchWorkspaceSession, selectRemoteSession } as never,
     desktop: false, isEn: false,
-    store: { quotes: [makeQuote()], pushToast: onToast, setComposerText, clearQuotes, removeImageAttachment },
+    store,
     composerText: 'launch remote task', composerTextRef, draftScopeKey: 'local:welcome', draftScopeKeyRef,
     attachedImages, remoteModelId: '', effectiveRemoteEffort: '', remotePermissionMode: 'auto',
     launchingRemoteRef: { current: false }, setLaunchingRemote: vi.fn(), setOpenMenu: vi.fn(), onOpenRemoteSession,
   });
   return {
-    submit, navigationEpochRef, connectionEpochRef, draftScopeKeyRef, onOpenRemoteSession, selectRemoteSession,
-    composerTextRef, clearQuotes, removeImageAttachment, setComposerText, onToast,
+    submit, navigationEpochRef, connectionEpochRef, draftScopeKeyRef, activeSessionIdRef, quotesByScope, addScopedQuote,
+    onOpenRemoteSession, selectRemoteSession, composerTextRef, removeQuote, clearQuotes, removeImageAttachment,
+    setComposerText, onToast,
   };
 }
 
@@ -102,7 +131,55 @@ describe('Remote Welcome launch cleanup & stale connection draft protection', ()
     vi.restoreAllMocks();
   });
 
-  it('clears Welcome draft, quotes, and images once when connectInitialPrompt is false and user switches to local session mid-connect', async () => {
+  it('removes only submitted Welcome quotes and preserves quotes added in the same scope after click-to-send and before acceptance', async () => {
+    for (const connectInitialPrompt of [false, true]) {
+      let resolveConnect!: (res: Response) => void;
+      vi.stubGlobal('fetch', vi.fn((_url: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { command?: { action?: string } };
+        if (body.command?.action === 'connect') {
+          return new Promise<Response>((resolve) => { resolveConnect = resolve; });
+        }
+        return Promise.resolve(makeJsonResponse({ receipt: { status: 'accepted' } }));
+      }));
+
+      const h = setupRemoteWelcomeLaunch(makeRunner({ connectInitialPrompt }), [makeQuote('q_sub_1'), makeQuote('q_sub_2')]);
+      h.submit();
+      await vi.waitFor(() => expect(resolveConnect).toBeTypeOf('function'));
+
+      // User stays on Welcome and adds a new quote after clicking send, before acceptance
+      const laterQuote = makeQuote('q_later', 'added before acceptance');
+      h.addScopedQuote(laterQuote, '');
+      expect(h.quotesByScope[resolveAttachmentScopeKey('')]?.map((q) => q.id)).toEqual(['q_sub_1', 'q_sub_2', 'q_later']);
+
+      resolveConnect(makeJsonResponse({ receipt: { status: 'accepted' } }));
+      await vi.waitFor(() => expect(h.removeQuote).toHaveBeenCalledTimes(2));
+
+      expect(h.clearQuotes).not.toHaveBeenCalled();
+      expect(h.removeQuote.mock.calls).toEqual([['q_sub_1', ''], ['q_sub_2', '']]);
+      expect(h.quotesByScope[resolveAttachmentScopeKey('')]).toEqual([laterQuote]);
+      expect(h.removeImageAttachment.mock.calls).toEqual([['img1'], ['img2']]);
+    }
+  });
+
+  it('preserves a quote added before acceptance when the launch was submitted with zero quotes', async () => {
+    let resolveConnect!: (res: Response) => void;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => { resolveConnect = resolve; })));
+
+    const h = setupRemoteWelcomeLaunch(makeRunner({ connectInitialPrompt: true }), []);
+    h.submit();
+    await vi.waitFor(() => expect(resolveConnect).toBeTypeOf('function'));
+
+    const laterQuote = makeQuote('q_new', 'brand new quote');
+    h.addScopedQuote(laterQuote, '');
+    resolveConnect(makeJsonResponse({ receipt: { status: 'accepted' } }));
+    await vi.waitFor(() => expect(h.setComposerText).toHaveBeenCalledTimes(1));
+
+    expect(h.clearQuotes).not.toHaveBeenCalled();
+    expect(h.removeQuote).not.toHaveBeenCalled();
+    expect(h.quotesByScope[resolveAttachmentScopeKey('')]).toEqual([laterQuote]);
+  });
+
+  it('clears only submitted Welcome draft, quotes, and images when connectInitialPrompt is false and user switches to local session mid-connect', async () => {
     const dispatchedActions: string[] = [];
     let resolveConnect!: (res: Response) => void;
     vi.stubGlobal('fetch', vi.fn((_url: RequestInfo | URL, init?: RequestInit) => {
@@ -113,12 +190,17 @@ describe('Remote Welcome launch cleanup & stale connection draft protection', ()
       return Promise.resolve(makeJsonResponse({ receipt: { status: 'accepted' } }));
     }));
 
-    const h = setupRemoteWelcomeLaunch(makeRunner({ connectInitialPrompt: false }));
+    const h = setupRemoteWelcomeLaunch(makeRunner({ connectInitialPrompt: false }), [makeQuote('q1')]);
     h.submit();
     await vi.waitFor(() => expect(dispatchedActions).toEqual(['connect']));
 
+    const welcomeLaterQuote = makeQuote('q_welcome_later', 'added on welcome before switch');
+    const localSessionQuote = makeQuote('q_sess2', 'quote in local session 2');
+    h.addScopedQuote(welcomeLaterQuote, '');
     h.navigationEpochRef.current += 1;
+    h.activeSessionIdRef.current = 'sess-2';
     h.draftScopeKeyRef.current = 'local:sess-2';
+    h.addScopedQuote(localSessionQuote, 'sess-2');
     h.composerTextRef.current = 'draft in local session 2';
     writeSessionDraft('local:sess-2', 'draft in local session 2');
     resolveConnect(makeJsonResponse({ receipt: { status: 'accepted' } }));
@@ -130,16 +212,18 @@ describe('Remote Welcome launch cleanup & stale connection draft protection', ()
     expect(h.composerTextRef.current).toBe('draft in local session 2');
     expect(readSessionDraft('local:sess-2')).toBe('draft in local session 2');
     expect(h.setComposerText).not.toHaveBeenCalled();
-    expect(h.clearQuotes).toHaveBeenCalledTimes(1);
-    expect(h.clearQuotes).toHaveBeenCalledWith('');
+    expect(h.clearQuotes).not.toHaveBeenCalled();
+    expect(h.removeQuote.mock.calls).toEqual([['q1', '']]);
+    expect(h.quotesByScope[resolveAttachmentScopeKey('')]).toEqual([welcomeLaterQuote]);
+    expect(h.quotesByScope[resolveAttachmentScopeKey('sess-2')]).toEqual([localSessionQuote]);
     expect(h.removeImageAttachment.mock.calls).toEqual([['img1'], ['img2']]);
   });
 
-  it('prevents stale connection callback from clearing new session draft when connection epoch advances mid-connect', async () => {
+  it('prevents stale connection callback from clearing new session draft or quotes when connection epoch advances mid-connect', async () => {
     let resolveConnect!: (res: Response) => void;
     vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => { resolveConnect = resolve; })));
 
-    const h = setupRemoteWelcomeLaunch(makeRunner({ connectInitialPrompt: true }));
+    const h = setupRemoteWelcomeLaunch(makeRunner({ connectInitialPrompt: true }), [makeQuote('q1')]);
     h.submit();
     await vi.waitFor(() => expect(resolveConnect).toBeTypeOf('function'));
 
@@ -155,6 +239,8 @@ describe('Remote Welcome launch cleanup & stale connection draft protection', ()
     expect(readSessionDraft('local:welcome')).toBe('launch remote task');
     expect(h.setComposerText).not.toHaveBeenCalled();
     expect(h.clearQuotes).not.toHaveBeenCalled();
+    expect(h.removeQuote).not.toHaveBeenCalled();
+    expect(h.quotesByScope[resolveAttachmentScopeKey('')]?.map((q) => q.id)).toEqual(['q1']);
     expect(h.removeImageAttachment).not.toHaveBeenCalled();
   });
 
@@ -166,7 +252,7 @@ describe('Remote Welcome launch cleanup & stale connection draft protection', ()
       return makeJsonResponse({ error: 'runner_offline', message: '工作站离线' }, 400);
     }));
 
-    const h = setupRemoteWelcomeLaunch(makeRunner({ connectInitialPrompt: false }));
+    const h = setupRemoteWelcomeLaunch(makeRunner({ connectInitialPrompt: false }), [makeQuote('q1')]);
     h.submit();
     await vi.waitFor(() => expect(h.onToast).toHaveBeenCalled());
 
@@ -176,6 +262,8 @@ describe('Remote Welcome launch cleanup & stale connection draft protection', ()
     expect(readSessionDraft('local:welcome')).toBe('launch remote task');
     expect(h.setComposerText).not.toHaveBeenCalled();
     expect(h.clearQuotes).not.toHaveBeenCalled();
+    expect(h.removeQuote).not.toHaveBeenCalled();
+    expect(h.quotesByScope[resolveAttachmentScopeKey('')]?.map((q) => q.id)).toEqual(['q1']);
     expect(h.removeImageAttachment).not.toHaveBeenCalled();
   });
 
@@ -183,21 +271,24 @@ describe('Remote Welcome launch cleanup & stale connection draft protection', ()
     let resolveConnect!: (res: Response) => void;
     vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => { resolveConnect = resolve; })));
 
-    const h = setupRemoteWelcomeLaunch(makeRunner({ connectInitialPrompt: true }));
+    const h = setupRemoteWelcomeLaunch(makeRunner({ connectInitialPrompt: true }), [makeQuote('q1')]);
     h.submit();
     await vi.waitFor(() => expect(h.onOpenRemoteSession).toHaveBeenCalledTimes(1));
 
+    expect(h.removeQuote).not.toHaveBeenCalled();
     expect(h.clearQuotes).not.toHaveBeenCalled();
     expect(h.removeImageAttachment).not.toHaveBeenCalled();
 
     resolveConnect(makeJsonResponse({ receipt: { status: 'accepted' } }));
-    await vi.waitFor(() => expect(h.clearQuotes).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(h.removeQuote).toHaveBeenCalledTimes(1));
 
     expect(h.onOpenRemoteSession).toHaveBeenCalledTimes(1);
     expect(h.composerTextRef.current).toBe('');
     expect(readSessionDraft('local:welcome')).toBe('');
     expect(h.setComposerText).toHaveBeenCalledTimes(1);
-    expect(h.clearQuotes).toHaveBeenCalledTimes(1);
+    expect(h.clearQuotes).not.toHaveBeenCalled();
+    expect(h.removeQuote).toHaveBeenCalledWith('q1', '');
+    expect(h.quotesByScope[resolveAttachmentScopeKey('')]).toBeUndefined();
     expect(h.removeImageAttachment).toHaveBeenCalledTimes(2);
   });
 });

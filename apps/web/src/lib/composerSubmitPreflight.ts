@@ -422,7 +422,7 @@ export function submitRemoteWorkspaceLaunch(params: {
   desktop: boolean;
   isPlatformGateway?: boolean;
   isEn: boolean;
-  store: Pick<OsmatProductStore, 'quotes' | 'pushToast' | 'setComposerText' | 'clearQuotes' | 'removeImageAttachment'>;
+  store: Pick<OsmatProductStore, 'quotes' | 'pushToast' | 'setComposerText' | 'removeQuote' | 'removeImageAttachment'>;
   composerText: string;
   composerTextRef: MutableRefObject<string>;
   draftScopeKey: string;
@@ -482,6 +482,10 @@ export function submitRemoteWorkspaceLaunch(params: {
   }
   const submittedDraft = composerTextRef.current;
   const submittedScopeKey = draftScopeKey;
+  const submittedQuoteIds = store.quotes.map((quote) => quote.id);
+  const submittedQuoteScope = submittedScopeKey === 'local:welcome'
+    ? ''
+    : (submittedScopeKey.startsWith('local:') ? submittedScopeKey.slice('local:'.length) : '');
   let cleared = false;
   const clearSubmittedInputs = () => {
     if (cleared) return;
@@ -493,13 +497,10 @@ export function submitRemoteWorkspaceLaunch(params: {
         writeSessionDraft(submittedScopeKey, '');
         store.setComposerText('');
       }
-      if (store.quotes.length > 0) store.clearQuotes();
-    } else {
-      if (shouldClearSubmittedDraft(readSessionDraft(submittedScopeKey), submittedDraft)) {
-        writeSessionDraft(submittedScopeKey, '');
-      }
-      if (store.quotes.length > 0) store.clearQuotes('');
+    } else if (shouldClearSubmittedDraft(readSessionDraft(submittedScopeKey), submittedDraft)) {
+      writeSessionDraft(submittedScopeKey, '');
     }
+    for (const quoteId of submittedQuoteIds) store.removeQuote(quoteId, submittedQuoteScope);
     for (const image of attachedImages) store.removeImageAttachment?.(image.id);
   };
   launchingRemoteRef.current = true;

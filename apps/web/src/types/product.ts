@@ -227,7 +227,7 @@ export interface OsmatProductStore {
   setComposerText: (text: string) => void;
   quotes: QuotedSnippet[];
   addQuote: (label: string, text: string) => void;
-  removeQuote: (id: string) => void;
+  removeQuote: (id: string, scopeSessionId?: string) => void;
   clearQuotes: (scopeSessionId?: string) => void;
   attachedImages?: ComposerImageAttachment[];
   addImageAttachments?: (images: ComposerImageAttachment[]) => void;
