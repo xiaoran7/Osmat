@@ -34,7 +34,7 @@ const SECRET_PATTERNS: SecretPattern[] = [
   { re: /\bAKIA[0-9A-Z]{16}\b/g, replace: 'AKIA[REDACTED]' },
   { re: /\bxox[baprs]-[A-Za-z0-9-]+\b/g, replace: 'xox-[REDACTED]' },
   {
-    re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?/g,
+    re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|[\s\S]*)/g,
     replace: '[REDACTED_PRIVATE_KEY]',
   },
   {

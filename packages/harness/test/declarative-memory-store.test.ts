@@ -72,25 +72,22 @@ describe('DeclarativeMemoryStore hardening: bounds, secret redaction, and patch(
       'MIIEowIBAAKCAQEAtestpayloadline2',
       ['-----END', 'RSA PRIVATE KEY-----'].join(' '),
     ].join('\n');
-    const pemHeaderOnly = `${['-----BEGIN', 'OPENSSH PRIVATE KEY-----'].join(' ')} truncated`;
     const kvSecret = 'api_key="super_secret_value_12345"';
 
     const raw = [
       `aws=${awsKey}`,
       `slack=${slackBot} ${slackUser}`,
       pemBlock,
-      pemHeaderOnly,
       kvSecret,
     ].join('\n');
 
     const first = redactMemorySecrets(raw);
-    expect(first.redactedCount).toBe(6);
+    expect(first.redactedCount).toBe(5);
     expect(first.sanitized).not.toContain(awsKey);
     expect(first.sanitized).not.toContain(slackBot);
     expect(first.sanitized).not.toContain(slackUser);
     expect(first.sanitized).not.toContain('BEGIN RSA PRIVATE KEY');
     expect(first.sanitized).not.toContain('MIIEowIBAAKCAQEAtestpayloadline1');
-    expect(first.sanitized).not.toContain('BEGIN OPENSSH PRIVATE KEY');
     expect(first.sanitized).not.toContain('super_secret_value_12345');
     expect(first.sanitized).toContain('AKIA[REDACTED]');
     expect(first.sanitized).toContain('xox-[REDACTED]');
@@ -101,6 +98,39 @@ describe('DeclarativeMemoryStore hardening: bounds, secret redaction, and patch(
     const second = redactMemorySecrets(first.sanitized);
     expect(second.redactedCount).toBe(0);
     expect(second.sanitized).toBe(first.sanitized);
+  });
+
+  it('redacts truncated/unclosed PEM private keys including their Base64 body without leaking payload', () => {
+    const unclosedMultiline = [
+      'prefix note',
+      ['-----BEGIN', 'RSA PRIVATE KEY-----'].join(' '),
+      'MIIEowIBAAKCAQEAleakedBase64LineOne+/=',
+      'MIIEowIBAAKCAQEAleakedBase64LineTwo+/=',
+    ].join('\n');
+
+    const multiRes = redactMemorySecrets(unclosedMultiline);
+    expect(multiRes.redactedCount).toBe(1);
+    expect(multiRes.sanitized).toBe('prefix note\n[REDACTED_PRIVATE_KEY]');
+    expect(multiRes.sanitized).not.toContain('MIIEowIBAAKCAQEAleakedBase64LineOne');
+    expect(multiRes.sanitized).not.toContain('MIIEowIBAAKCAQEAleakedBase64LineTwo');
+
+    const unclosedInline = `key=${['-----BEGIN', 'OPENSSH PRIVATE KEY-----'].join(' ')} b3BlbnNzaC1rZXktdjEAAAAtruncated`;
+    const inlineRes = redactMemorySecrets(unclosedInline);
+    expect(inlineRes.redactedCount).toBe(1);
+    expect(inlineRes.sanitized).toBe('key=[REDACTED_PRIVATE_KEY]');
+    expect(inlineRes.sanitized).not.toContain('b3BlbnNzaC1rZXktdjE');
+
+    // Also verify through DeclarativeMemoryStore.add() that truncated PEM bodies are never stored
+    const store = new DeclarativeMemoryStore();
+    const added = store.add('MEMORY.md', unclosedMultiline);
+    expect(added.ok).toBe(true);
+    expect(added.redactedCount).toBe(1);
+    expect(added.entries).toEqual(['prefix note\n[REDACTED_PRIVATE_KEY]']);
+
+    // Idempotent on second pass
+    const second = redactMemorySecrets(multiRes.sanitized);
+    expect(second.redactedCount).toBe(0);
+    expect(second.sanitized).toBe(multiRes.sanitized);
   });
 
   it('preserves splice-boundary redactedCount and deduplicated warnings in patch()', () => {
