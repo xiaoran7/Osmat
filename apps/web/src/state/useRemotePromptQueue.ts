@@ -18,8 +18,17 @@ export type RemoteQueueEntry = {
   command: { text: string; attachments?: RemoteDraft['attachments'] };
 };
 export type RemoteQueueSnapshot = { revision: string; items?: RemoteQueueEntry[] };
-export type RemoteQueueScope = { key: string; revision: string | undefined; loading: boolean; writing: boolean };
+export type RemoteQueueScope = {
+  key: string;
+  revision: string | undefined;
+  loading: boolean;
+  writing: boolean;
+  writeTail?: Promise<void>;
+  pendingWrites?: number;
+};
 export type RemoteQueueActionBody = { action: 'list' | 'enqueue' | 'remove' | 'steer'; id?: string; command?: unknown; turn?: string };
+const ON_BEFORE_DISPATCH = Symbol('onBeforeDispatch');
+type QueueActionBodyWithHook = RemoteQueueActionBody & { [ON_BEFORE_DISPATCH]?: () => void };
 type Attachments = NonNullable<RemoteDraft['attachments']>;
 const EMPTY_ITEMS: RemoteQueueEntry[] = [];
 const EMPTY_ATTACHMENTS: Attachments = [];
@@ -130,107 +139,157 @@ export async function executeRemoteQueueRequest(
     isCurrentScope: () => boolean;
     onSnapshot: (items: RemoteQueueEntry[]) => void;
     onMutatingChange?: (writing: boolean) => void;
+    onBeforeDispatch?: () => void;
     toast: (message: string) => void;
     requestJson?: typeof requestRemoteV3Json;
   },
 ): Promise<boolean> {
   const write = body.action !== 'list';
-  if (!path || scope.writing || (!write && scope.loading)) return false;
-  const revision = scope.revision;
+  if (!path) return false;
   const requestJson = deps.requestJson ?? requestRemoteV3Json;
-  if (write) {
+  if (!write) {
+    if (scope.writing || scope.loading || (scope.pendingWrites ?? 0) > 0) return false;
+    const revision = scope.revision;
+    scope.loading = true;
+    try {
+      const result = await requestJson<RemoteQueueSnapshot>(
+        path,
+        { ...body, revision },
+        undefined,
+        undefined,
+        AbortSignal.timeout(18_000),
+        false,
+      );
+      validateQueueSnapshot(result, revision);
+      if (deps.isCurrentScope() && !scope.writing && (scope.pendingWrites ?? 0) === 0 && revision === scope.revision && result.items) {
+        scope.revision = result.revision;
+        deps.onSnapshot(result.items);
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      scope.loading = false;
+    }
+  }
+
+  if (!deps.isCurrentScope()) return false;
+  scope.pendingWrites = (scope.pendingWrites ?? 0) + 1;
+  if (!scope.writing) {
     scope.writing = true;
     deps.onMutatingChange?.(true);
-  } else scope.loading = true;
-  try {
-    const result = await requestJson<RemoteQueueSnapshot>(
-      path,
-      { ...body, revision },
-      undefined,
-      undefined,
-      AbortSignal.timeout(18_000),
-      write,
-    );
-    validateQueueSnapshot(result, revision);
-    if (deps.isCurrentScope() && (write || (!scope.writing && revision === scope.revision)) && result.items) {
-      scope.revision = result.revision;
-      deps.onSnapshot(result.items);
-    }
-    return true;
-  } catch (error) {
-    if (write) {
-      const code = error instanceof Error ? error.message : '';
-      const isConflict = code === 'queue_conflict';
-      const isIndeterminate = !isConflict && !isDeterministicQueueError(code);
-      if ((isConflict || isIndeterminate) && deps.isCurrentScope()) {
-        try {
-          const refreshed = await requestJson<RemoteQueueSnapshot>(
-            path,
-            { action: 'list' },
-            undefined,
-            undefined,
-            AbortSignal.timeout(18_000),
-            false,
-          );
-          validateQueueSnapshot(refreshed, undefined);
-          if (deps.isCurrentScope() && refreshed.items) {
-            scope.revision = refreshed.revision;
-            deps.onSnapshot(refreshed.items);
-            if (isIndeterminate && body.id) {
-              const present = refreshed.items.some(item => item.id === body.id);
-              if (
-                (body.action === 'enqueue' && present) ||
-                (body.action === 'remove' && !present && (revision === undefined || refreshed.revision !== revision))
-              ) {
-                return true;
-              }
-              if (body.action === 'steer' && !present && body.turn) {
-                const sessionTarget = parseQueueSessionTarget(path);
-                if (sessionTarget) {
-                  const detail = await requestJson<RemoteSessionDetail>(
-                    sessionTarget.detailPath,
-                    undefined,
-                    undefined,
-                    undefined,
-                    AbortSignal.timeout(18_000),
-                    false,
-                  );
-                  if (deps.isCurrentScope() && hasAcceptedSteerReceipt(detail, body.id, body.turn, sessionTarget.hubSessionId)) {
-                    return true;
+  }
+
+  const executeWrite = async (): Promise<boolean> => {
+    try {
+      if (!deps.isCurrentScope()) return false;
+      const beforeDispatch = deps.onBeforeDispatch ?? (body as QueueActionBodyWithHook)[ON_BEFORE_DISPATCH];
+      beforeDispatch?.();
+      const revision = scope.revision;
+      try {
+        const result = await requestJson<RemoteQueueSnapshot>(
+          path,
+          { ...body, revision },
+          undefined,
+          undefined,
+          AbortSignal.timeout(18_000),
+          true,
+        );
+        validateQueueSnapshot(result, revision);
+        if (deps.isCurrentScope() && result.items) {
+          scope.revision = result.revision;
+          deps.onSnapshot(result.items);
+        }
+        return true;
+      } catch (error) {
+        const code = error instanceof Error ? error.message : '';
+        const isConflict = code === 'queue_conflict';
+        const isIndeterminate = !isConflict && !isDeterministicQueueError(code);
+        if ((isConflict || isIndeterminate) && deps.isCurrentScope()) {
+          try {
+            const refreshed = await requestJson<RemoteQueueSnapshot>(
+              path,
+              { action: 'list' },
+              undefined,
+              undefined,
+              AbortSignal.timeout(18_000),
+              false,
+            );
+            validateQueueSnapshot(refreshed, undefined);
+            if (deps.isCurrentScope() && refreshed.items) {
+              scope.revision = refreshed.revision;
+              deps.onSnapshot(refreshed.items);
+              if (isIndeterminate && body.id) {
+                const present = refreshed.items.some(item => item.id === body.id);
+                if (
+                  (body.action === 'enqueue' && present) ||
+                  (body.action === 'remove' && !present && (revision === undefined || refreshed.revision !== revision))
+                ) {
+                  return true;
+                }
+                if (body.action === 'steer' && !present && body.turn) {
+                  const sessionTarget = parseQueueSessionTarget(path);
+                  if (sessionTarget) {
+                    const detail = await requestJson<RemoteSessionDetail>(
+                      sessionTarget.detailPath,
+                      undefined,
+                      undefined,
+                      undefined,
+                      AbortSignal.timeout(18_000),
+                      false,
+                    );
+                    if (deps.isCurrentScope() && hasAcceptedSteerReceipt(detail, body.id, body.turn, sessionTarget.hubSessionId)) {
+                      return true;
+                    }
                   }
                 }
               }
             }
+          } catch {
+            // Refresh failed; fall through to show the write error toast.
           }
-        } catch {
-          // Refresh failed; fall through to show the write error toast.
         }
+        deps.toast(formatRemoteQueueError(code));
+        return false;
       }
-      deps.toast(formatRemoteQueueError(code));
+    } finally {
+      scope.pendingWrites = Math.max(0, (scope.pendingWrites ?? 1) - 1);
+      if (scope.pendingWrites === 0) {
+        scope.writing = false;
+        deps.onMutatingChange?.(false);
+      }
     }
-    return false;
-  } finally {
-    if (write) {
-      scope.writing = false;
-      deps.onMutatingChange?.(false);
-    } else scope.loading = false;
-  }
+  };
+
+  const prev = scope.writeTail ?? Promise.resolve();
+  const run = prev.then(executeWrite, executeWrite);
+  scope.writeTail = run.then(() => undefined, () => undefined);
+  return run;
 }
 
 export async function enqueueRemoteQueueDraft(
   draft: RemoteDraft,
   key: string,
   retryMap: Map<string, { body: string; id: string }>,
-  submit: (body: RemoteQueueActionBody) => Promise<boolean>,
+  submit: (body: RemoteQueueActionBody, onDispatch?: () => void) => Promise<boolean>,
   makeId = makeClientCmdId,
 ): Promise<{ ok: boolean; id: string }> {
   const command = queueCommand(draft);
   const body = JSON.stringify(command);
-  const pending = retryMap.get(key);
-  const id = pending?.body === body ? pending.id : makeId();
-  retryMap.set(key, { body, id });
-  const ok = await submit({ action: 'enqueue', id, command });
-  if (ok) retryMap.delete(key);
+  let id = '';
+  let dispatched = false;
+  const actionBody: RemoteQueueActionBody = { action: 'enqueue', id, command };
+  const markDispatched = () => {
+    if (dispatched) return;
+    dispatched = true;
+    const pending = retryMap.get(key);
+    id = pending?.body === body ? pending.id : makeId();
+    actionBody.id = id;
+    retryMap.set(key, { body, id });
+  };
+  Object.defineProperty(actionBody, ON_BEFORE_DISPATCH, { value: markDispatched });
+  const ok = await submit(actionBody, markDispatched);
+  if (ok && retryMap.get(key)?.id === id) retryMap.delete(key);
   return { ok, id };
 }
 
@@ -268,25 +327,29 @@ export function useRemotePromptQueue(
   const migrateAttachments = useCallback((fromTarget: Target, toTarget: Target) => {
     setFiles(previous => migrateStagedAttachmentsMap(previous, endpoint, fromTarget, toTarget));
   }, [endpoint]);
-  const request = useCallback((body: RemoteQueueActionBody) => executeRemoteQueueRequest(path, scope, body, {
+  const request = useCallback((body: RemoteQueueActionBody, onBeforeDispatch?: () => void) => executeRemoteQueueRequest(path, scope, body, {
     isCurrentScope: () => current.current === scope,
     onSnapshot: (items) => setSaved({ key, items }),
     onMutatingChange: (writing) => setMutating(previous => writing ? key : previous === key ? '' : previous),
+    onBeforeDispatch,
     toast,
   }), [key, path, scope, toast]);
   const items = saved.key === key ? saved.items : EMPTY_ITEMS;
   const idle = active && canStartQueuedTurn(active, prompts);
+  const online = Boolean(active?.online);
   useEffect(() => {
     if (!ready || !path) return;
     const refresh = () => { if (!document.hidden) void request({ action: 'list' }); };
     refresh();
     const timer = window.setInterval(refresh, items.length ? 3500 : 18000);
     document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('online', refresh);
     return () => {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('online', refresh);
     };
-  }, [idle, items.length, path, ready, request]);
+  }, [idle, items.length, online, path, ready, request]);
   const enqueue = useCallback(async (draft: RemoteDraft) => {
     const { ok, id } = await enqueueRemoteQueueDraft(draft, key, retry.current, request);
     if (ok) {

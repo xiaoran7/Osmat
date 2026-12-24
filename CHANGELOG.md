@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 远端待发队列写入串行化与重连同步：在 `useRemotePromptQueue` 中为同一 `RemoteQueueScope` 新增按作用域 FIFO 串行写队列（`enqueue` / `remove` / `steer` 顺序执行并沿用最新 `scope.revision`，不再因 `scope.writing` 静默丢弃），切换会话或网关（`!isCurrentScope()`）时自动取消尚未派发的排队写操作防止跨会话串台；`enqueueRemoteQueueDraft` 将 `retryMap` 读写延迟至实际派发当刻，避免并发中止覆盖既有失败草稿的幂等 `clientCmdId`；监听 `active?.online` 变化与 `window` `online` 事件触发即时 `list` 刷新，避免重连后 `queue_conflict` 冗余往返；`AgentHubComposerDock` 向 `AgentHubComposer` 透传独立的 `queueMutating` 标志，仅在队列写操作进行中门控发送按钮与键盘提交，不再因工作站正在排空前序排队消息而阻塞新消息入队。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
