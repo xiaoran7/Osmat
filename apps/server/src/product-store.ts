@@ -31,10 +31,10 @@ import {
   type SessionSearchHit, type SessionSummaryRow,
 } from './product-sqlite.js';
 import {
-  applyOriginSafeSettingsPatch, applySessionMetaPatch, buildDefaultProductSettings, buildNewSessionRecord,
+  applyOriginSafeSettingsPatch, applySessionMetaPatch, buildBranchedSessionInput, buildDefaultProductSettings, buildNewSessionRecord,
   cloneEntry, cloneSession, derivePreview, formatSessionExportMarkdown,
   maskSecretKey, mergeSeedSkills, normalizeProductSettings, searchHotSessionsInMemory, sessionToSummaryRow,
-  sliceEntriesUpToBranch, stripCheckpointBlobs, summaryRowToSession, toPublicProductSettings,
+  stripCheckpointBlobs, summaryRowToSession, toPublicProductSettings,
   type ActiveRunController, type ActiveRunSummary, type CreateSessionInput, type PendingRunApprovalState,
   type PersistentChatSessionSummary, type ProductSettings, type ProductStoreOptions,
   type PublicProductSettings, type UpdateSessionPatch,
@@ -507,46 +507,8 @@ export class ProductStore {
   branchSession(sessionId: string, entryId?: string, newTitle?: string): PersistentChatSession | undefined {
     const source = this.getOrLoadSessionRef(sessionId.trim());
     if (!source) return undefined;
-    const explicitEntryId = entryId?.trim() || undefined;
-    const effectiveLeafId = resolveEffectiveSessionLeafId(source.entries, source.activeLeafId);
-    let sliced: SessionTreeEntry[];
-    let resolvedEntryId: string | undefined;
-    let branchedActiveLeafId: string | null | undefined;
-    if (explicitEntryId) {
-      const explicitSliced = sliceEntriesUpToBranch(source.entries, explicitEntryId);
-      if (explicitSliced === null) return undefined;
-      sliced = explicitSliced;
-      resolvedEntryId = explicitEntryId;
-      branchedActiveLeafId = explicitEntryId;
-    } else if (source.activeLeafId === null) {
-      sliced = [];
-      branchedActiveLeafId = null;
-    } else {
-      const activeSliced = effectiveLeafId ? sliceEntriesUpToBranch(source.entries, effectiveLeafId) : [];
-      sliced = activeSliced ?? [];
-      resolvedEntryId = activeSliced ? (effectiveLeafId ?? undefined) : undefined;
-      branchedActiveLeafId = resolvedEntryId;
-    }
-    const copyFallbackTodos = source.activeLeafId !== null
-      && (effectiveLeafId !== null ? resolvedEntryId === effectiveLeafId : source.entries.length === 0);
-    const branchTodos = resolveBranchTodos(source.entries, resolvedEntryId ?? null, copyFallbackTodos ? source.todos : []);
-    return this.createSession({
-      title: newTitle?.trim() || `${source.title} (分支)`,
-      workspaceLabel: source.workspaceLabel,
-      workspacePath: source.workspacePath,
-      agentId: source.agentId,
-      strengthProfile: source.strengthProfile,
-      effort: source.effort,
-      modelId: source.modelId,
-      harnessMode: source.harnessMode,
-      executionPlane: source.executionPlane,
-      entries: sliced,
-      todos: branchTodos,
-      parentSessionId: source.sessionId,
-      ...(resolvedEntryId ? { branchedFromEntryId: resolvedEntryId } : {}),
-      ...(branchedActiveLeafId !== undefined ? { activeLeafId: branchedActiveLeafId } : {}),
-      ...(source.allowedTools && source.allowedTools.length > 0 ? { allowedTools: [...source.allowedTools] } : {}),
-    });
+    const input = buildBranchedSessionInput(source, entryId, newTitle);
+    return input ? this.createSession(input) : undefined;
   }
 
   truncateSessionEntries(
