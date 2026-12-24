@@ -149,7 +149,9 @@ class MagpieCloudGatewayClient(
             (rawOverride.isEmpty() || HttpOriginGuard.isSameOrigin(targetBase, primaryBase))
         val sameOriginWithPlugin = effPlugin != null && effPlugin.baseUrl.isNotBlank() &&
             HttpOriginGuard.isSameOrigin(targetBase, effPlugin.baseUrl)
-        val canUsePluginCf = sameOriginWithPlugin && targetBase.startsWith("https://", ignoreCase = true)
+        val canUsePluginCf = plugin.enabled &&
+            sameOriginWithPlugin &&
+            targetBase.startsWith("https://", ignoreCase = true)
         val cfId = if (canUsePluginCf) effPlugin.cfClientId else ""
         val cfSec = if (canUsePluginCf) effPlugin.cfClientSecret else ""
 

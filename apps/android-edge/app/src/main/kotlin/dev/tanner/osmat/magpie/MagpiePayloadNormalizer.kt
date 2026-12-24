@@ -68,22 +68,6 @@ internal object MagpiePayloadNormalizer {
         )
     }
 
-    fun resolveUsageTotalTokens(
-        raw: JsonObject,
-        input: Double,
-        output: Double,
-        cacheRead: Double,
-        cacheWrite: Double = 0.0,
-    ): Double {
-        firstOptNum(raw, "total_tokens", "totalTokens", "tokens")?.let { return it }
-        val separateCache = raw["separate_cache"].boolOrNull() == true || raw["separateCache"].boolOrNull() == true
-        return if (separateCache || cacheWrite > 0.0 || cacheRead > input) {
-            input + output + cacheRead + cacheWrite
-        } else {
-            input + output
-        }
-    }
-
     private data class MutableUsageBucket(
         val key: String,
         val label: String,
@@ -147,6 +131,24 @@ internal object MagpiePayloadNormalizer {
             normalizeBucketItem(key, value.objOrNull() ?: buildJsonObject {})
         }
         else -> emptyList()
+    }
+
+    internal fun resolveUsageTotalTokens(
+        raw: JsonObject,
+        input: Double,
+        output: Double,
+        cacheRead: Double,
+        cacheWrite: Double = 0.0,
+    ): Double {
+        firstOptNum(raw, "total_tokens", "totalTokens", "tokens")?.let { return it }
+        if (raw["separate_cache"].boolOrNull() == true ||
+            raw["separateCache"].boolOrNull() == true ||
+            cacheWrite > 0.0 ||
+            cacheRead > input
+        ) {
+            return input + output + cacheRead + cacheWrite
+        }
+        return input + output
     }
 
     fun normalizeUsageSummary(

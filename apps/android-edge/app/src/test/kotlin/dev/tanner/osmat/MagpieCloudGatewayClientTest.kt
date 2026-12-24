@@ -639,8 +639,11 @@ class MagpieCloudGatewayClientTest {
     }
 
     @Test
-    fun `isolates disabled plugin probes, wipes Magpie secrets and cache on primary origin change, and honors probe flags`() {
-        val lastAuth = AtomicReference<String?>("")
+    fun `isolates disabled plugin probes, omits CF headers on HTTP probes, wipes secrets and cache on primary origin change, and honors probe flags`() {
+        val lastAuth = AtomicReference<String?>(null)
+        val lastXApiKey = AtomicReference<String?>(null)
+        val lastCfId = AtomicReference<String?>(null)
+        val lastCfSec = AtomicReference<String?>(null)
         val hits = AtomicInteger(0)
         val srv1 = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val srv2 = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
@@ -648,11 +651,16 @@ class MagpieCloudGatewayClientTest {
             srv1.createContext("/") { ex ->
                 hits.incrementAndGet()
                 lastAuth.set(ex.requestHeaders.getFirst("Authorization"))
+                lastXApiKey.set(ex.requestHeaders.getFirst("x-api-key"))
+                lastCfId.set(ex.requestHeaders.getFirst("CF-Access-Client-Id"))
+                lastCfSec.set(ex.requestHeaders.getFirst("CF-Access-Client-Secret"))
                 val b = """{"ok":true,"data":[{"id":"openai/gpt-5.4"}]}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
                 ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
             }
             srv2.createContext("/") { ex ->
                 val b = """{"ok":true,"service":"magpie-2"}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
                 ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
             }
             srv1.start(); srv2.start()
@@ -661,23 +669,61 @@ class MagpieCloudGatewayClientTest {
 
             val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey())
             store.saveGatewayConfig(apiBaseUrl = "", apiKey = "sk-orphan-primary")
-            store.saveMagpiePluginConfig(enabled = false, reusePrimaryEndpoint = false, baseUrl = url1, apiKey = "mp-disabled-secret")
+            store.saveMagpiePluginConfig(
+                enabled = false,
+                reusePrimaryEndpoint = false,
+                baseUrl = url1,
+                apiKey = "sk-test-fixture-redaction-0001",
+                cfClientId = "cf-id-fixture",
+                cfClientSecret = "cf-sec-fixture",
+            )
             val client = MagpieCloudGatewayClient(store)
 
+            // 1. Disabled plugin URL is not used as fallback when primary URL is empty
             val noFallback = client.probeModelsWithMetadata(explicitProbe = true)
             assertEquals(400, noFallback.status)
             assertEquals("MODEL_ENDPOINT_NOT_CONFIGURED", noFallback.errorCode)
             assertEquals(0, hits.get())
 
-            lastAuth.set("stale")
-            val explicitOverride = client.probeModelsWithMetadata(baseUrlOverride = url1, explicitProbe = true)
-            assertTrue(explicitOverride.ok)
-            assertNull(lastAuth.get())
+            // 2. Disabled plugin key & CF headers are NOT sent on explicit same-origin HTTP probe
+            lastAuth.set("stale"); lastXApiKey.set("stale"); lastCfId.set("stale"); lastCfSec.set("stale")
+            val disabledRes = client.probeModelsWithMetadata(baseUrlOverride = url1, explicitProbe = true)
+            assertTrue("Expected local http probe to succeed, got: ${disabledRes.bodyJson}", disabledRes.ok)
+            assertNull("Disabled plugin key must not be sent in Authorization", lastAuth.get())
+            assertNull("Disabled plugin key must not be sent in x-api-key", lastXApiKey.get())
+            assertNull("CF-Access-Client-Id must not be sent on http://", lastCfId.get())
+            assertNull("CF-Access-Client-Secret must not be sent on http://", lastCfSec.get())
 
+            // 3. Enabled plugin reuses plugin key on same-origin local http:// probe while still omitting CF headers
+            store.saveGatewayConfig(apiBaseUrl = "https://other.example.com", apiKey = "sk-primary-other")
+            store.saveMagpiePluginConfig(
+                enabled = true,
+                reusePrimaryEndpoint = true,
+                baseUrl = url1,
+                apiKey = "sk-test-fixture-redaction-0001",
+                cfClientId = "cf-id-fixture",
+                cfClientSecret = "cf-sec-fixture",
+            )
+            lastAuth.set(null); lastXApiKey.set(null); lastCfId.set("stale"); lastCfSec.set("stale")
+            val enabledRes = client.probeModelsWithMetadata(baseUrlOverride = url1, explicitProbe = true)
+            assertTrue("Expected enabled local http probe to succeed, got: ${enabledRes.bodyJson}", enabledRes.ok)
+            assertEquals("Bearer sk-test-fixture-redaction-0001", lastAuth.get())
+            assertEquals("sk-test-fixture-redaction-0001", lastXApiKey.get())
+            assertNull("CF-Access-Client-Id must still be omitted on local http://", lastCfId.get())
+            assertNull("CF-Access-Client-Secret must still be omitted on local http://", lastCfSec.get())
+
+            // 4. Public cleartext http:// endpoint remains rejected by validateEndpoint
+            val publicHttpRes = client.probeModelsWithMetadata(baseUrlOverride = "http://public.example.com", explicitProbe = true)
+            assertFalse(publicHttpRes.ok)
+            assertEquals(400, publicHttpRes.status)
+            assertEquals("invalid_api_url", publicHttpRes.errorCode)
+
+            // 5. reusePrimaryEndpoint=false with blank baseUrl does not fall back to primary
             store.saveGatewayConfig(apiBaseUrl = url1, apiKey = "sk-primary-1")
             store.saveMagpiePluginConfig(enabled = true, reusePrimaryEndpoint = false, baseUrl = "")
             assertEquals("", client.resolveEffectiveConnection().baseUrl)
 
+            // 6. Loopback /v1/plugins/magpie/probe flags & primary origin change wipes secrets + dashboard cache
             store.saveMagpiePluginConfig(enabled = true, reusePrimaryEndpoint = true, baseUrl = "", apiKey = "mp-bound-1", cfClientId = "cf-id", cfClientSecret = "cf-sec")
             LoopbackControlServer(requestedPort = 0, configStore = store).use { loopback ->
                 val port = loopback.start()
@@ -685,7 +731,7 @@ class MagpieCloudGatewayClientTest {
                 assertEquals(503, noReuseCode)
                 assertTrue(noReuseBody.contains("MAGPIE_NOT_CONFIGURED"))
 
-                lastAuth.set("stale")
+                lastAuth.set("stale"); lastCfId.set("stale"); lastCfSec.set("stale")
                 val (clearCode, clearBody) = httpRequest(
                     port, "POST", "/v1/plugins/magpie/probe",
                     """{"baseUrl":"$url1","apiKey":"sk-ignored","clearApiKey":true,"cfClientId":"cf-ignored","cfClientSecret":"cf-ignored","clearCfSecret":true}""",
@@ -693,8 +739,9 @@ class MagpieCloudGatewayClientTest {
                 assertEquals(200, clearCode)
                 assertTrue(clearBody.contains("\"ok\":true"))
                 assertNull(lastAuth.get())
+                assertNull(lastCfId.get())
+                assertNull(lastCfSec.get())
 
-                // Prime dashboard cache, then change primary origin via POST /v1/config
                 store.saveMagpiePluginConfig(enabled = true, reusePrimaryEndpoint = true, baseUrl = "", apiKey = "mp-bound-1", cfClientId = "", clearCfSecret = true)
                 val (d1Code, _) = httpRequest(port, "GET", "/v1/plugins/magpie/dashboard?window=24h")
                 assertEquals(200, d1Code)
@@ -709,73 +756,6 @@ class MagpieCloudGatewayClientTest {
             }
         } finally {
             srv1.stop(0); srv2.stop(0)
-        }
-    }
-
-    @Test
-    fun `probeModelsWithMetadata excludes disabled plugin key and omits CF Access headers on local http probes`() {
-        val lastAuth = AtomicReference<String?>(null)
-        val lastXApiKey = AtomicReference<String?>(null)
-        val lastCfId = AtomicReference<String?>(null)
-        val lastCfSec = AtomicReference<String?>(null)
-        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        try {
-            server.createContext("/v1/models") { ex ->
-                lastAuth.set(ex.requestHeaders.getFirst("Authorization"))
-                lastXApiKey.set(ex.requestHeaders.getFirst("x-api-key"))
-                lastCfId.set(ex.requestHeaders.getFirst("CF-Access-Client-Id"))
-                lastCfSec.set(ex.requestHeaders.getFirst("CF-Access-Client-Secret"))
-                val b = """{"data":[{"id":"gpt-5"}]}""".toByteArray(StandardCharsets.UTF_8)
-                ex.responseHeaders.add("Content-Type", "application/json")
-                ex.sendResponseHeaders(200, b.size.toLong())
-                ex.responseBody.use { it.write(b) }
-            }
-            server.start()
-
-            val localBase = "http://127.0.0.1:${server.address.port}"
-            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey())
-            store.saveGatewayConfig(apiBaseUrl = "https://other.example.com", apiKey = "sk-primary-other")
-            store.saveMagpiePluginConfig(
-                enabled = false,
-                reusePrimaryEndpoint = false,
-                baseUrl = localBase,
-                apiKey = "sk-test-fixture-redaction-0001",
-                cfClientId = "cf-id-fixture",
-                cfClientSecret = "cf-sec-fixture",
-            )
-            val client = MagpieCloudGatewayClient(store)
-
-            // 1. Disabled plugin key must NOT be reused on same-origin probe; CF headers omitted on http://
-            val disabledRes = client.probeModelsWithMetadata(baseUrlOverride = localBase, explicitProbe = true)
-            assertTrue("Expected local http probe to succeed, got: ${disabledRes.bodyJson}", disabledRes.ok)
-            assertNull("Disabled plugin key must not be sent in Authorization", lastAuth.get())
-            assertNull("Disabled plugin key must not be sent in x-api-key", lastXApiKey.get())
-            assertNull("CF-Access-Client-Id must not be sent on http://", lastCfId.get())
-            assertNull("CF-Access-Client-Secret must not be sent on http://", lastCfSec.get())
-
-            // 2. Enabled plugin reuses plugin key on same-origin local http:// probe while still omitting CF headers
-            store.saveMagpiePluginConfig(
-                enabled = true,
-                reusePrimaryEndpoint = true,
-                baseUrl = localBase,
-                apiKey = "sk-test-fixture-redaction-0001",
-                cfClientId = "cf-id-fixture",
-                cfClientSecret = "cf-sec-fixture",
-            )
-            val enabledRes = client.probeModelsWithMetadata(baseUrlOverride = localBase, explicitProbe = true)
-            assertTrue("Expected enabled local http probe to succeed, got: ${enabledRes.bodyJson}", enabledRes.ok)
-            assertEquals("Bearer sk-test-fixture-redaction-0001", lastAuth.get())
-            assertEquals("sk-test-fixture-redaction-0001", lastXApiKey.get())
-            assertNull("CF-Access-Client-Id must still be omitted on local http://", lastCfId.get())
-            assertNull("CF-Access-Client-Secret must still be omitted on local http://", lastCfSec.get())
-
-            // 3. Public cleartext http:// endpoint remains rejected by validateEndpoint
-            val publicHttpRes = client.probeModelsWithMetadata(baseUrlOverride = "http://public.example.com", explicitProbe = true)
-            assertFalse(publicHttpRes.ok)
-            assertEquals(400, publicHttpRes.status)
-            assertEquals("invalid_api_url", publicHttpRes.errorCode)
-        } finally {
-            server.stop(0)
         }
     }
 }
