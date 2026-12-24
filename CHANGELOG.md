@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Web 端 `createAgentHubWakeController`（`apps/web/src/state/agentHubWake.ts`）在页面处于后台时丢弃 `online` 事件的问题：新增 `onlineWhileHidden` 锁存标志，后台发生网络恢复后即使在 3 秒内切回前台也立即以 `forceRevive: true`、`staleThresholdMs = 0` 复活远端 SSE 流（含 1 秒冷却尾随唤醒与二次隐藏合并），正常无断网短切后台仍保持 `20_000 ms` 阈值。
+
 ### 2026-12-23 · Android 离线中文听写中断冲刷与有界 Vosk 模型复用
 
 - 修复 Android 离线中文听写（`MandarinDictation` / `OsmatDictation`）在来电抢占音频（`audio.read <= 0`）、`MainActivity.onPause()` 或 `AudioFocus` 丢失时直接丢弃已识别文本的问题：改为保留有界冲刷窗口并冲刷 `confirmed + recognizer.finalResult`，仅在无任何识别文本时上报 `audio-capture` 或超时 `aborted`，同时确保最终文本至多插入原草稿一次且音频全程仅驻留内存不落盘。

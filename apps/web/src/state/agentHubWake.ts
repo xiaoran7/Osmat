@@ -35,6 +35,7 @@ export function createAgentHubWakeController(options: AgentHubWakeOptions) {
     now = () => Date.now(),
   } = options;
   let hiddenAtMs: number | null = isHidden() ? now() : null;
+  let onlineWhileHidden = false;
   let lastWakeAtMs: number | null = null;
   let pendingTimer: ReturnType<typeof setTimeout> | null = null;
   let pending: { reason: WakeTriggerReason; forceRevive: boolean; hiddenDurationMs: number | null } | null = null;
@@ -46,16 +47,22 @@ export function createAgentHubWakeController(options: AgentHubWakeOptions) {
   };
   const executeWake = (reason: WakeTriggerReason, forceRevive: boolean, hiddenDurationMs: number | null) => {
     lastWakeAtMs = now();
+    onlineWhileHidden = false;
     pending = null;
     onWake({ reason, forceRevive, staleThresholdMs: forceRevive ? 0 : staleThresholdMs, hiddenDurationMs });
   };
   const trigger = (reason: WakeTriggerReason) => {
     if (disposed) return;
-    if (isHidden()) { hiddenAtMs ??= now(); cancelPending(); return; }
+    if (isHidden()) {
+      if (reason === 'online') onlineWhileHidden = true;
+      hiddenAtMs ??= now();
+      cancelPending();
+      return;
+    }
     const currentNow = now();
     const hiddenDurationMs = hiddenAtMs !== null ? Math.max(0, currentNow - hiddenAtMs) : null;
     hiddenAtMs = null;
-    const forceRevive = reason === 'online' || (hiddenDurationMs !== null && hiddenDurationMs >= minHiddenForceReviveMs);
+    const forceRevive = reason === 'online' || onlineWhileHidden || (hiddenDurationMs !== null && hiddenDurationMs >= minHiddenForceReviveMs);
     if (lastWakeAtMs === null || currentNow - lastWakeAtMs >= cooldownMs) {
       cancelPending();
       executeWake(reason, forceRevive, hiddenDurationMs);
@@ -77,7 +84,7 @@ export function createAgentHubWakeController(options: AgentHubWakeOptions) {
 
   const handleVisibilityChange = () => trigger('visibility');
   const handleOnline = () => trigger('online');
-  const dispose = () => { disposed = true; cancelPending(); };
+  const dispose = () => { disposed = true; onlineWhileHidden = false; cancelPending(); };
   const attach = (
     doc: Pick<Document, 'addEventListener' | 'removeEventListener'> | null = typeof document !== 'undefined' ? document : null,
     win: Pick<Window, 'addEventListener' | 'removeEventListener'> | null = typeof window !== 'undefined' ? window : null,
