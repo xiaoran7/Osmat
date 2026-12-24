@@ -655,21 +655,27 @@ export async function selectRemoteFsWorkspace(runnerId: string, path: string, si
   );
 }
 
-function extractFrameCursorNum(frame: StreamFrame): number {
-  if (frame.id) {
-    const idNum = Number(frame.id);
+export function resolvePositiveFrameCursor(parsedCursor: unknown, frameId?: string): number {
+  if (typeof parsedCursor === 'number' && Number.isSafeInteger(parsedCursor) && parsedCursor > 0) {
+    return parsedCursor;
+  }
+  if (frameId) {
+    const idNum = Number(frameId);
     if (Number.isSafeInteger(idNum) && idNum > 0) return idNum;
   }
+  return 0;
+}
+
+function extractFrameCursorNum(frame: StreamFrame): number {
+  const idCursor = resolvePositiveFrameCursor(undefined, frame.id);
+  if (idCursor > 0) return idCursor;
   if (!frame.data) return 0;
   try {
     const parsed = JSON.parse(frame.data) as { cursor?: unknown };
-    if (typeof parsed.cursor === 'number' && Number.isSafeInteger(parsed.cursor) && parsed.cursor > 0) {
-      return parsed.cursor;
-    }
+    return resolvePositiveFrameCursor(parsed.cursor);
   } catch {
-    // ignore non-JSON frame
+    return 0;
   }
-  return 0;
 }
 
 /**
@@ -724,13 +730,7 @@ export function subscribeRemoteStream(
         if (!frame.data) continue;
         try {
           const parsed = JSON.parse(frame.data) as Record<string, unknown>;
-          const frameCursor = frame.id ? Number(frame.id) : NaN;
-          const cursor =
-            typeof parsed.cursor === 'number'
-              ? parsed.cursor
-              : Number.isSafeInteger(frameCursor) && frameCursor >= 0
-                ? frameCursor
-                : 0;
+          const cursor = resolvePositiveFrameCursor(parsed.cursor, frame.id);
           if (cursor > 0 || (parsed.payload && typeof parsed.payload === 'object')) {
             onEvent({
               cursor,
