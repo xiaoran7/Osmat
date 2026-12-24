@@ -9,6 +9,12 @@ import {
 } from 'react';
 import { useI18n } from '../i18n/messages';
 import { getAgentBrandMeta } from '../lib/agenthubSessionTree';
+import {
+  DEFAULT_SESSION_SEARCH_LIMIT,
+  searchProductSessions,
+  supportsCrossSessionSearch,
+  type SessionSearchHit,
+} from '../state/sessionSearchClient';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { useCheckpointDiffs } from '../state/useCheckpointDiffs';
 import type { OsmatProductStore } from '../types/product';
@@ -20,6 +26,7 @@ import {
   IconPlus, IconRefresh, IconSliders, IconSpark, IconSun, IconTerminal,
 } from './Icons';
 import { resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
+import { highlightMatch } from './TimelineToolGroupCard';
 
 function useSyncedModalDialog(
   dialogRef: RefObject<HTMLDialogElement | null>,
@@ -61,18 +68,20 @@ function useSyncedModalDialog(
   }, [dialogRef, onClose]);
 }
 
-export type PaletteGroupKey = 'remote' | 'pages' | 'actions' | 'sessions' | 'skills';
+export type PaletteGroupKey = 'remote' | 'pages' | 'actions' | 'sessions' | 'messages' | 'skills';
 export type PaletteCapBucket = 'remoteSessions' | 'localSessions';
 
-export const PALETTE_GROUP_ORDER: readonly PaletteGroupKey[] = ['remote', 'pages', 'actions', 'sessions', 'skills'];
+export const PALETTE_GROUP_ORDER: readonly PaletteGroupKey[] = ['remote', 'pages', 'actions', 'sessions', 'messages', 'skills'];
 export const MAX_REMOTE_SESSION_RESULTS = 8;
 export const MAX_LOCAL_SESSION_RESULTS = 15;
+const CMDK_SEARCH_DEBOUNCE_MS = 200;
 
 export interface PaletteEntry {
   id: string;
   group: PaletteGroupKey;
   capBucket?: PaletteCapBucket;
   label: string;
+  snippet?: string;
   badge?: string;
   keywords: string;
   run: () => void;
@@ -89,6 +98,7 @@ export function filterPaletteEntries(entries: readonly PaletteEntry[], query: st
     pages: [],
     actions: [],
     sessions: [],
+    messages: [],
     skills: [],
   };
   let remoteCount = 0;
@@ -139,15 +149,45 @@ export function CommandPaletteModal({
 
   const [query, setQuery] = useState<string>('');
   const [activeIdx, setActiveIdx] = useState<number>(0);
+  const [messageHits, setMessageHits] = useState<SessionSearchHit[]>([]);
 
   useSyncedModalDialog(dialogRef, store.commandPaletteOpen, () => store.setCommandPaletteOpen(false));
 
   useEffect(() => {
-    if (!store.commandPaletteOpen) return;
+    if (!store.commandPaletteOpen) {
+      setMessageHits([]);
+      return;
+    }
     setQuery('');
     setActiveIdx(0);
+    setMessageHits([]);
     window.requestAnimationFrame(() => inputRef.current?.focus());
   }, [store.commandPaletteOpen]);
+
+  useEffect(() => {
+    const clean = query.trim();
+    if (!store.commandPaletteOpen || clean.length < 2 || !supportsCrossSessionSearch(store.connectionMode)) {
+      setMessageHits([]);
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => {
+      void searchProductSessions({
+        query: clean,
+        limit: DEFAULT_SESSION_SEARCH_LIMIT,
+        offset: 0,
+        connectionMode: store.connectionMode,
+        signal: ctrl.signal,
+      }).then((res) => {
+        if (ctrl.signal.aborted || res.aborted) return;
+        setMessageHits(res.ok ? res.hits : []);
+      });
+    }, CMDK_SEARCH_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [query, store.commandPaletteOpen, store.connectionMode]);
 
   const resolvedTheme = resolveOsmatTheme(themeMode);
   const isPlatformGateway = store.connectionMode === 'platform-gateway';
@@ -159,6 +199,7 @@ export function CommandPaletteModal({
       pages: t.cmdkGroupPages,
       actions: t.cmdkGroupActions,
       sessions: t.cmdkGroupSessions,
+      messages: t.cmdkGroupMessages,
       skills: t.cmdkGroupSkills,
     }),
     [isPlatformGateway, t],
@@ -308,12 +349,37 @@ export function CommandPaletteModal({
     return list;
   }, [store, localChatId, agentHub, resolvedTheme, isPlatformGateway, showMobileOnly, t, onOpenAgentHubSidebar, onOpenSettingsUsage, onOpenSettingsRunner, onOpenRemoteSession, onToggleQuickTheme, onSwitchStage]);
 
-  const filtered = useMemo(() => filterPaletteEntries(allItems, query), [allItems, query]);
+  const messageEntries = useMemo<PaletteEntry[]>(() => {
+    const clean = query.trim();
+    if (clean.length < 2 || messageHits.length === 0) return [];
+    const close = () => dialogRef.current?.close();
+    return messageHits.map((hit) => ({
+      id: `msg-${hit.sessionId}-${hit.entryId ?? 'title'}`,
+      group: 'messages',
+      label: hit.title.trim() || t.newChatTitle,
+      snippet: hit.snippet,
+      keywords: `${hit.title} ${hit.snippet}`,
+      run: () => {
+        close();
+        onSwitchStage?.('local', { clearRemote: true });
+        store.setActivePage('chat');
+        if (store.jumpToSessionEntry) void store.jumpToSessionEntry(hit.sessionId, hit.entryId, clean);
+        else store.selectSession(hit.sessionId);
+      },
+    }));
+  }, [messageHits, onSwitchStage, query, store, t.newChatTitle]);
+
+  const filtered = useMemo(
+    () => [...filterPaletteEntries(allItems, query), ...messageEntries],
+    [allItems, query, messageEntries],
+  );
+
   const combobox = useComboboxAria({
     open: store.commandPaletteOpen && filtered.length > 0,
     activeIndex: activeIdx,
     itemCount: filtered.length,
   });
+
   const groupedFiltered = useMemo(() => {
     const groups: Array<{ key: PaletteGroupKey; labelId: string; items: Array<{ item: PaletteEntry; idx: number }> }> = [];
     for (let idx = 0; idx < filtered.length; idx += 1) {
@@ -386,13 +452,14 @@ export function CommandPaletteModal({
                   role="option"
                   aria-selected={idx === activeIdx}
                   data-cmdk-idx={idx}
-                  className="cmdk-item"
+                  className={`cmdk-item${item.snippet ? ' cmdk-item-with-snippet' : ''}`}
                   data-active={idx === activeIdx ? 'true' : 'false'}
                   onMouseEnter={() => setActiveIdx(idx)}
                   onClick={item.run}
                 >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                  <span style={{ display: 'inline-flex', alignItems: item.snippet ? 'flex-start' : 'center', gap: 8, minWidth: 0, flex: 1 }}>
                     {item.group === 'remote' ? <IconMonitor size={14} />
+                    : item.group === 'messages' ? <IconChat size={14} />
                     : item.group === 'pages' ? (
                       item.id === 'nav-terminal' ? <IconTerminal size={14} /> : item.id === 'nav-prompts' ? <IconSpark size={14} /> : item.id === 'nav-devices' ? <IconPhone size={14} /> : <IconChat size={14} />
                     ) : item.group === 'skills' ? <IconSpark size={14} />
@@ -402,7 +469,14 @@ export function CommandPaletteModal({
                     : item.id === 'act-export' ? <IconDownload size={14} />
                     : item.id === 'act-checkpoints' ? <IconLayers size={14} />
                     : <IconPlus size={14} />}
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.label}</span>
+                    {item.snippet ? (
+                      <span className="cmdk-item-text-col">
+                        <span className="cmdk-item-title">{item.label}</span>
+                        <span className="cmdk-item-snippet">{highlightMatch(item.snippet, query)}</span>
+                      </span>
+                    ) : (
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.label}</span>
+                    )}
                   </span>
                   {item.badge ? <span className="pill tabular">{item.badge}</span> : null}
                 </button>

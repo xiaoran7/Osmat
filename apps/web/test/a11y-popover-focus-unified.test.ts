@@ -83,6 +83,7 @@ vi.mock('react', async () => {
     },
     useCallback: <T extends (...args: never[]) => unknown>(fn: T) => fn,
     useMemo: <T,>(fn: () => T) => fn(),
+    useId: () => 'test-a11y-id',
     useEffect: scheduleEffect,
     useLayoutEffect: scheduleEffect,
   };
@@ -98,6 +99,7 @@ vi.mock('../src/i18n/messages', async () => {
   return { ...actual, useI18n: () => ({ locale: 'en' as const, setLocale: () => {}, t: actual.MESSAGES.en }) };
 });
 
+import { CommandPaletteModal } from '../src/components/CommandPaletteAndCheckpoints';
 import { ContextUsageButton } from '../src/components/ComposerContextRing';
 import { useComposerPopoverFocus } from '../src/components/ComposerModelPopover';
 import { ComposerAddMenuPopover } from '../src/components/ComposerToolsPopovers';
@@ -110,6 +112,8 @@ class FakeElement {
   parentElement: FakeElement | null = null;
   readonly listeners = new Map<string, Array<(ev: unknown) => void>>();
   readonly isConnected = true;
+  open = false;
+  returnValue = '';
   private readonly onFocus: (el: FakeElement) => void;
 
   constructor(tag: string, props: Record<string, unknown>, onFocus: (el: FakeElement) => void) {
@@ -117,6 +121,8 @@ class FakeElement {
     this.props = props;
     this.onFocus = onFocus;
   }
+  showModal(): void { this.open = true; }
+  close(): void { this.open = false; }
   get disabled(): boolean { return Boolean(this.props.disabled); }
   get hidden(): boolean { return Boolean(this.props.hidden); }
   get tabIndex(): number { return typeof this.props.tabIndex === 'number' ? this.props.tabIndex : -1; }
@@ -202,6 +208,9 @@ function setupFakeDom() {
   const fakeWin = {
     innerWidth: 1280,
     innerHeight: 800,
+    location: { hostname: 'localhost', port: '4390', pathname: '/', search: '', protocol: 'http:', origin: 'http://localhost:4390', href: 'http://localhost:4390/' },
+    setTimeout: (...args: Parameters<typeof setTimeout>) => globalThis.setTimeout(...args),
+    clearTimeout: (...args: Parameters<typeof clearTimeout>) => globalThis.clearTimeout(...args),
     visualViewport: { width: 1280, height: 800, offsetTop: 0, addEventListener: () => {}, removeEventListener: () => {} },
     addEventListener: () => {},
     removeEventListener: () => {},
@@ -231,13 +240,16 @@ function buildFakeTree(node: unknown, makeEl: (tag: string, props?: Record<strin
     const fake = makeEl(el.type, el.props ?? {});
     const refProp = el.props?.ref;
     if (refProp && typeof refProp === 'object') (refProp as { current: unknown }).current = fake;
-    const children = el.props?.children;
-    if (Array.isArray(children)) {
-      for (const c of children) { const built = buildFakeTree(c, makeEl); if (built) fake.append(built); }
-    } else if (children && typeof children === 'object') {
-      const built = buildFakeTree(children, makeEl);
+    const appendChild = (c: unknown) => {
+      if (Array.isArray(c)) {
+        for (const nested of c) appendChild(nested);
+        return;
+      }
+      const built = buildFakeTree(c, makeEl);
       if (built) fake.append(built);
-    }
+    };
+    const children = el.props?.children;
+    if (children && typeof children === 'object') appendChild(children);
     return fake;
   }
   if ((typeof el.type === 'function' || typeof el.type === 'symbol') && el.props) {
@@ -395,5 +407,92 @@ describe('Unified useComposerPopoverFocus regressions', () => {
     render();
     expect(getActive()).toBe(triggerBtn);
     unmountHarness(h);
+  });
+
+  it('renders CommandPaletteModal cross-session message hits in role=group with messages label, snippet highlight, and combobox ARIA', async () => {
+    const { makeEl } = setupFakeDom();
+    const originalFetch = globalThis.fetch;
+    vi.useFakeTimers();
+    try {
+      globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({
+        ok: true,
+        query: 'SQLite',
+        hits: [
+          {
+            sessionId: 'sess-9',
+            title: 'Search Index Notes',
+            updatedAt: '2026-12-23T15:00:00.000Z',
+            snippet: 'Use SQLite FTS5 virtual table',
+            entryId: 'entry-42',
+          },
+        ],
+        count: 1,
+        offset: 0,
+        limit: 20,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } })) as unknown as typeof fetch;
+
+      const jumpToSessionEntry = vi.fn(async () => true);
+      const store = {
+        commandPaletteOpen: true,
+        connectionMode: 'server-hub',
+        hostCapabilities: { platform: 'windows', workspaceRoot: '/tmp/osmat' },
+        sessions: [],
+        skills: [],
+        checkpoints: [],
+        setCommandPaletteOpen: vi.fn(),
+        setActivePage: vi.fn(),
+        selectSession: vi.fn(),
+        jumpToSessionEntry,
+        openContextSidebar: vi.fn(),
+        openWelcome: vi.fn(),
+        setSettingsOpen: vi.fn(),
+      } as unknown as OsmatProductStore;
+
+      const h = createHookHarness();
+      const render = () => {
+        const tree = renderWithHarness(h, () =>
+          CommandPaletteModal({ store, themeMode: 'light', onToggleQuickTheme: () => {} }),
+        );
+        const root = buildFakeTree(tree, makeEl);
+        flushEffects(h);
+        return root;
+      };
+
+      let root = render();
+      const input = findNode(root, (n) => n.tagName === 'INPUT' && n.props.type === 'search')!;
+      (input.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: 'SQLite' } });
+      render();
+      await vi.advanceTimersByTimeAsync(250);
+      root = render();
+
+      const updatedInput = findNode(root, (n) => n.tagName === 'INPUT' && n.props.type === 'search')!;
+      const listbox = findNode(root, (n) => n.props.role === 'listbox')!;
+      expect(updatedInput.props.role).toBe('combobox');
+      expect(updatedInput.props['aria-expanded']).toBe(true);
+      expect(updatedInput.props['aria-controls']).toBe(listbox.props.id);
+
+      const msgGroup = listbox.children.find((g) => g.props.role === 'group' && String(g.props['aria-labelledby']).includes('-grp-messages-'));
+      expect(msgGroup).toBeDefined();
+      const groupLabel = msgGroup!.children[0];
+      expect(groupLabel?.props.id).toBe(msgGroup!.props['aria-labelledby']);
+      expect(groupLabel?.props.role).toBe('presentation');
+      expect(groupLabel?.props.children).toBe('Message matches');
+
+      const msgOption = msgGroup!.children[1];
+      expect(msgOption?.tagName).toBe('BUTTON');
+      expect(msgOption?.props.role).toBe('option');
+      expect(String(msgOption?.props.className)).toContain('cmdk-item-with-snippet');
+      expect(updatedInput.props['aria-activedescendant']).toBe(msgOption?.props.id);
+
+      const markEl = findNode(msgOption!, (n) => n.tagName === 'MARK');
+      expect(markEl?.props.children).toBe('SQLite');
+
+      (msgOption!.props.onClick as () => void)();
+      expect(jumpToSessionEntry).toHaveBeenCalledWith('sess-9', 'entry-42', 'SQLite');
+      unmountHarness(h);
+    } finally {
+      vi.useRealTimers();
+      globalThis.fetch = originalFetch;
+    }
   });
 });
