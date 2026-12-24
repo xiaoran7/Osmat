@@ -6,8 +6,8 @@
 
 ## [Unreleased]
 
-- 新增统一快捷键注册表（`apps/web/src/constants/keyboardShortcuts.ts`）与可搜索双语快捷键速查弹窗（`apps/web/src/components/KeyboardShortcutsModal.tsx`）：按"导航 / 对话与输入 / 命令面板 / 窗口与面板"四组汇总全局、命令面板与输入框快捷键，支持 macOS（`Cmd`/`Option`）与 Windows/Linux（`Ctrl`/`Alt`）平台修饰键自动适配与中英文即时检索；支持通过 `Ctrl/Cmd+/`（在可编辑输入控件内自动避让）、命令面板（"查看快捷键列表"）及设置页（对话与交互）打开，并通过 `registerOverlayBackHandler` 确保按 `Escape` 优先关闭快捷键弹窗而不误关下层设置或面板。
-
+- 新增统一快捷键注册表（`apps/web/src/constants/keyboardShortcuts.ts`）与可搜索双语快捷键速查弹窗（`apps/web/src/components/KeyboardShortcutsModal.tsx`）：按"导航 / 对话与输入 / 命令面板 / 窗口与面板"四组汇总全局、命令面板与输入框快捷键，支持 macOS（`Cmd`/`Option`）与 Windows/Linux（`Ctrl`/`Alt`）平台修饰键自动适配与中英文即时检索；支持通过 `Ctrl/Cmd+/`（未打开时在可编辑输入控件内自动避让，打开后支持在搜索框聚焦或设置页上方直接按 `Ctrl/Cmd+/` 关闭）、命令面板（"查看快捷键列表"）及设置页（对话与交互）打开，并通过 `registerOverlayBackHandler` 确保按 `Escape` 优先关闭快捷键弹窗而不误关下层设置或面板。
+- 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
 - 同步 `Osmat v2.10.9` 各端版本号（`#422`）：对齐工作区 `package.json`/`package-lock.json`、Tauri/Cargo、Android `versionCode`/`versionName` 与 `docs/00-INDEX.md`。
