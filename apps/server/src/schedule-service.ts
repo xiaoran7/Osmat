@@ -228,7 +228,7 @@ export class ScheduleService {
   private record(run: ScheduleRunRecord): void {
     this.runs.push(run);
     const own = this.runs.filter((item) => item.taskId === run.taskId);
-    if (own.length > MAX_RUNS_PER_TASK) this.runs.splice(this.runs.indexOf(own[0]!), 1);
+    if (own.length > MAX_RUNS_PER_TASK) this.runs.splice(this.runs.indexOf(own.find((item) => item.status !== 'running')!), 1);
   }
 
   private commit(): void {
