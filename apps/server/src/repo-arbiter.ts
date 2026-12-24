@@ -246,23 +246,37 @@ export class RepoArbiter {
     return Number(res.changes ?? 0) > 0;
   }
 
-  recordReadSnapshot(params: { runId: string; repoKey: string; relPath: string; readHash: string }): void {
+  recordReadSnapshot(params: {
+    runId: string;
+    repoKey: string;
+    workspacePath?: string;
+    relPath: string;
+    readHash: string;
+  }): void {
     const relPath = normalizeCollabRelPath(params.relPath);
     if (!relPath || !params.readHash) return;
+    const workspacePath = normalizeWorkspacePath(
+      params.workspacePath?.trim() ? params.workspacePath : this.getLease(params.runId)?.workspacePath,
+    );
     this.db.prepare(`
-      INSERT INTO run_read_snapshots (run_id, repo_key, rel_path, read_hash, read_at)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(run_id, repo_key, rel_path) DO UPDATE SET
+      INSERT INTO run_read_snapshots (run_id, repo_key, workspace_path, rel_path, read_hash, read_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(run_id, repo_key, workspace_path, rel_path) DO UPDATE SET
         read_hash = excluded.read_hash,
         read_at = excluded.read_at
-    `).run(params.runId, params.repoKey, relPath, params.readHash, new Date().toISOString());
+    `).run(params.runId, params.repoKey, workspacePath, relPath, params.readHash, new Date().toISOString());
   }
 
-  getReadSnapshot(runId: string, repoKey: string, relPath: string): string | null {
+  getReadSnapshot(runId: string, repoKey: string, relPath: string, workspacePath?: string): string | null {
     const norm = normalizeCollabRelPath(relPath);
+    const scopedWorkspace = normalizeWorkspacePath(
+      workspacePath !== undefined ? workspacePath : this.getLease(runId)?.workspacePath,
+    );
     const row = this.db
-      .prepare('SELECT read_hash FROM run_read_snapshots WHERE run_id = ? AND repo_key = ? AND rel_path = ?')
-      .get(runId, repoKey, norm);
+      .prepare(
+        'SELECT read_hash FROM run_read_snapshots WHERE run_id = ? AND repo_key = ? AND workspace_path = ? AND rel_path = ?',
+      )
+      .get(runId, repoKey, scopedWorkspace, norm);
     return typeof row?.read_hash === 'string' ? row.read_hash : null;
   }
 
@@ -362,7 +376,8 @@ export class RepoArbiter {
     );
     const effectiveDiskHash = params.fileExists === false ? 'DELETED' : params.currentDiskHash;
     if (effectiveDiskHash) {
-      const recordedHash = params.expectedReadHash ?? this.getReadSnapshot(params.runId, params.repoKey, normPath);
+      const recordedHash =
+        params.expectedReadHash ?? this.getReadSnapshot(params.runId, params.repoKey, normPath, targetWorkspacePath);
       const scopedChanges = this.listRecentChanges(params.repoKey, normPath, 8, targetWorkspacePath);
       const legacyChanges = targetWorkspacePath
         ? this.listRecentChanges(params.repoKey, normPath, 8, '')
@@ -443,6 +458,7 @@ export class RepoArbiter {
       this.recordReadSnapshot({
         runId: input.authorRunId,
         repoKey: input.repoKey,
+        workspacePath,
         relPath: normPath,
         readHash: input.nextHash,
       });

@@ -345,6 +345,16 @@ describe('Intent-CAS workspacePath scoping across isolated worktrees and shared 
 
     const legacyDb = new sqlite!.DatabaseSync(dbPath);
     legacyDb.exec(`
+      CREATE TABLE run_read_snapshots (
+        run_id TEXT NOT NULL,
+        repo_key TEXT NOT NULL,
+        rel_path TEXT NOT NULL,
+        read_hash TEXT NOT NULL,
+        read_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, repo_key, rel_path)
+      );
+      INSERT INTO run_read_snapshots (run_id, repo_key, rel_path, read_hash, read_at)
+      VALUES ('legacy-run', 'repo-legacy', 'src/auth.ts', 'legacy-read-hash', '2026-01-01T00:00:00.000Z');
       CREATE TABLE file_change_ledger (
         id TEXT PRIMARY KEY,
         repo_key TEXT NOT NULL,
@@ -371,14 +381,33 @@ describe('Intent-CAS workspacePath scoping across isolated worktrees and shared 
     `);
     legacyDb.close();
 
-    // First startup migrates column + composite index
+    // First startup migrates ledger column + index and rebuilds run_read_snapshots PK
     const arbiter1 = new RepoArbiter(dataDir);
     activeClosables.push(arbiter1);
     const legacyEntries = arbiter1.listRecentChanges('repo-legacy', 'src/auth.ts');
     expect(legacyEntries).toHaveLength(1);
     expect(legacyEntries[0]?.workspacePath).toBeUndefined();
+    expect(arbiter1.getReadSnapshot('legacy-run', 'repo-legacy', 'src/auth.ts', '')).toBe('legacy-read-hash');
 
     const wsDir = makeTempDir('osmat-ws-legacy-wt-');
+    const wsDirB = makeTempDir('osmat-ws-legacy-wt-b-');
+    arbiter1.recordReadSnapshot({
+      runId: 'shared-run',
+      repoKey: 'repo-legacy',
+      workspacePath: wsDir,
+      relPath: 'src/auth.ts',
+      readHash: 'hash-a',
+    });
+    arbiter1.recordReadSnapshot({
+      runId: 'shared-run',
+      repoKey: 'repo-legacy',
+      workspacePath: wsDirB,
+      relPath: 'src/auth.ts',
+      readHash: 'hash-b',
+    });
+    expect(arbiter1.getReadSnapshot('shared-run', 'repo-legacy', 'src/auth.ts', wsDir)).toBe('hash-a');
+    expect(arbiter1.getReadSnapshot('shared-run', 'repo-legacy', 'src/auth.ts', wsDirB)).toBe('hash-b');
+
     const inserted = arbiter1.recordFileChange({
       repoKey: 'repo-legacy',
       workspacePath: wsDir,
@@ -396,6 +425,9 @@ describe('Intent-CAS workspacePath scoping across isolated worktrees and shared 
     activeClosables.push(arbiter2);
     expect(arbiter2.listRecentChanges('repo-legacy', 'src/auth.ts')).toHaveLength(2);
     expect(arbiter2.listRecentChanges('repo-legacy', 'src/auth.ts', 10, wsDir)).toHaveLength(1);
+    expect(arbiter2.getReadSnapshot('legacy-run', 'repo-legacy', 'src/auth.ts', '')).toBe('legacy-read-hash');
+    expect(arbiter2.getReadSnapshot('shared-run', 'repo-legacy', 'src/auth.ts', wsDir)).toBe('hash-a');
+    expect(arbiter2.getReadSnapshot('shared-run', 'repo-legacy', 'src/auth.ts', wsDirB)).toBe('hash-b');
   });
 
   it('scopes withRepoPathLock by normalized workspacePath without cross-worktree serialization', async () => {
@@ -440,5 +472,90 @@ describe('Intent-CAS workspacePath scoping across isolated worktrees and shared 
     releaseFirst();
     await Promise.all([first, second]);
     expect(order).toEqual(['first-start', 'first-end', 'second']);
+  });
+
+  it('isolates /v1/arbiter/read snapshots across worktrees when the same runId reads alternately', async () => {
+    const repo = initGitRepo();
+    const dataDir = makeTempDir('osmat-ws-read-snap-data-');
+    const worktreesRoot = makeTempDir('osmat-ws-read-snap-wt-');
+
+    const srv = createOsmatServer({
+      port: 0,
+      workspaceDir: repo,
+      dataDir,
+      worktreesRoot,
+      autoStartRunner: false,
+      skipAdbProbe: true,
+    });
+    activeServers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    const createSlotRes = await fetch(`${url}/v1/collab/slots`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ workspacePath: repo, taskTitle: 'Alt Read Slot', linkNodeModules: false }),
+    });
+    expect(createSlotRes.status).toBe(200);
+    const slotJson = (await createSlotRes.json()) as { ok: boolean; slot: { worktreePath: string } };
+    const wtPath = slotJson.slot.worktreePath;
+
+    // Give main checkout (A) and worktree (B) distinct contents for the same relative path
+    writeFileSync(join(repo, 'src', 'auth.ts'), 'export function login() { return "content-A"; }\n', 'utf8');
+    writeFileSync(join(wtPath, 'src', 'auth.ts'), 'export function login() { return "content-B"; }\n', 'utf8');
+
+    const runId = 'ext-shared-run';
+    // Read A, then read B with the same runId
+    const readA = await fetch(`${url}/v1/arbiter/read`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ workspacePath: repo, runId, relPath: 'src/auth.ts' }),
+    });
+    expect(readA.status).toBe(200);
+    const readAJson = (await readA.json()) as { ok: boolean; readHash: string };
+
+    const readB = await fetch(`${url}/v1/arbiter/read`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ workspacePath: wtPath, runId, relPath: 'src/auth.ts' }),
+    });
+    expect(readB.status).toBe(200);
+    const readBJson = (await readB.json()) as { ok: boolean; readHash: string };
+    expect(readAJson.readHash).not.toBe(readBJson.readHash);
+
+    // Returning to A must NOT fail with STALE_READ_CONFLICT (snapshot A was not overwritten by B)
+    const checkA = await fetch(`${url}/v1/arbiter/check`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ workspacePath: repo, runId, relPath: 'src/auth.ts' }),
+    });
+    expect(checkA.status).toBe(200);
+    expect(((await checkA.json()) as { allowed: boolean }).allowed).toBe(true);
+
+    // Checking B also succeeds
+    const checkB = await fetch(`${url}/v1/arbiter/check`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ workspacePath: wtPath, runId, relPath: 'src/auth.ts' }),
+    });
+    expect(checkB.status).toBe(200);
+    expect(((await checkB.json()) as { allowed: boolean }).allowed).toBe(true);
+
+    // Modifying A on disk invalidates A's snapshot while leaving B valid
+    writeFileSync(join(repo, 'src', 'auth.ts'), 'export function login() { return "content-A-mutated"; }\n', 'utf8');
+    const checkAStale = await fetch(`${url}/v1/arbiter/check`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ workspacePath: repo, runId, relPath: 'src/auth.ts' }),
+    });
+    expect(checkAStale.status).toBe(409);
+    expect(((await checkAStale.json()) as { code: string }).code).toBe('STALE_READ_CONFLICT');
+
+    const checkBStillOk = await fetch(`${url}/v1/arbiter/check`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ workspacePath: wtPath, runId, relPath: 'src/auth.ts' }),
+    });
+    expect(checkBStillOk.status).toBe(200);
+    expect(((await checkBStillOk.json()) as { allowed: boolean }).allowed).toBe(true);
   });
 });

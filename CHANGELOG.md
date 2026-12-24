@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 按规范化 `workspacePath` 隔离多 Agent Intent-CAS 变更账本、活跃删除者检查与路径锁（`repo-arbiter-schema.ts`、`repo-arbiter.ts`、`arbiter-workspace-ops.ts`、`routes-collab.ts`、`packages/protocol/src/collaboration.ts`）：抽离 `COLLAB_DDL_SQL`、幂等迁移（`PRAGMA table_info` + `ALTER TABLE` 补齐 `file_change_ledger.workspace_path` 与复合索引 `(repo_key, workspace_path, rel_path, created_at DESC)`）、`resolveCanonicalRepoIdentity`、`normalizeWorkspacePath` 与行映射至 `repo-arbiter-schema.ts`；`checkWriteAllowed`、`recordFileChange`、`withRepoPathLock` 及 `/v1/arbiter/{check,record}` 按工作树路径隔离同仓并行 `isolated_worktree` 与主检出写入，消除跨工作树误报 `STALE_READ_CONFLICT` 与创建死锁，同时保持 `listRecentChanges` 缺省仓级查询以保留 `collectConflictIntents`、`scanOverlapRadar` 与 `/v1/collab/overview` 的跨工作树冲突意图可见性。
+- 按规范化 `workspacePath` 隔离多 Agent Intent-CAS 读快照、变更账本、活跃删除者检查与路径锁（`repo-arbiter-schema.ts`、`repo-arbiter.ts`、`arbiter-workspace-ops.ts`、`routes-collab.ts`、`packages/protocol/src/collaboration.ts`）：抽离 `COLLAB_DDL_SQL`、幂等迁移（`PRAGMA table_info` + `ALTER TABLE` 补齐 `file_change_ledger.workspace_path` 与复合索引 `(repo_key, workspace_path, rel_path, created_at DESC)`，以及事务重建 `run_read_snapshots` 主键为 `(run_id, repo_key, workspace_path, rel_path)`）、`resolveCanonicalRepoIdentity`、`normalizeWorkspacePath` 与行映射至 `repo-arbiter-schema.ts`；`recordReadSnapshot`、`getReadSnapshot`、`checkWriteAllowed`、`recordFileChange`、`withRepoPathLock` 及 `/v1/arbiter/{read,check,record}` 按工作树路径隔离同仓并行 `isolated_worktree` 与主检出读写，消除跨工作树误报 `STALE_READ_CONFLICT`、读快照互相覆盖与创建死锁，同时保持 `listRecentChanges` 缺省仓级查询以保留 `collectConflictIntents`、`scanOverlapRadar` 与 `/v1/collab/overview` 的跨工作树冲突意图可见性。
 
 ### 2026-12-24 · Stitch Batch 6 审查整合
 

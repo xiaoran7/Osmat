@@ -171,6 +171,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
       this.opts.arbiter.recordReadSnapshot({
         runId: this.opts.runId,
         repoKey: this.opts.repoKey,
+        workspacePath: this.rootDir,
         relPath: res.path,
         readHash: res.readToken,
       });

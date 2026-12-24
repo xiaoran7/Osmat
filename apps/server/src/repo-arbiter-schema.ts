@@ -126,10 +126,11 @@ export const COLLAB_DDL_SQL = `
   CREATE TABLE IF NOT EXISTS run_read_snapshots (
     run_id TEXT NOT NULL,
     repo_key TEXT NOT NULL,
+    workspace_path TEXT NOT NULL DEFAULT '',
     rel_path TEXT NOT NULL,
     read_hash TEXT NOT NULL,
     read_at TEXT NOT NULL,
-    PRIMARY KEY (run_id, repo_key, rel_path)
+    PRIMARY KEY (run_id, repo_key, workspace_path, rel_path)
   );
 
   CREATE TABLE IF NOT EXISTS file_change_ledger (
@@ -176,6 +177,32 @@ export const COLLAB_DDL_SQL = `
 
 export function ensureCollabSchema(db: SqliteDatabaseLike): void {
   db.exec(COLLAB_DDL_SQL);
+  const readCols = db.prepare('PRAGMA table_info(run_read_snapshots)').all();
+  if (!readCols.some((col) => String(col.name ?? '') === 'workspace_path')) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`
+        DROP TABLE IF EXISTS run_read_snapshots_v2;
+        CREATE TABLE run_read_snapshots_v2 (
+          run_id TEXT NOT NULL,
+          repo_key TEXT NOT NULL,
+          workspace_path TEXT NOT NULL DEFAULT '',
+          rel_path TEXT NOT NULL,
+          read_hash TEXT NOT NULL,
+          read_at TEXT NOT NULL,
+          PRIMARY KEY (run_id, repo_key, workspace_path, rel_path)
+        );
+        INSERT INTO run_read_snapshots_v2 (run_id, repo_key, workspace_path, rel_path, read_hash, read_at)
+        SELECT run_id, repo_key, '', rel_path, read_hash, read_at FROM run_read_snapshots;
+        DROP TABLE run_read_snapshots;
+        ALTER TABLE run_read_snapshots_v2 RENAME TO run_read_snapshots;
+      `);
+      db.exec('COMMIT');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+  }
   const cols = db.prepare('PRAGMA table_info(file_change_ledger)').all();
   if (!cols.some((col) => String(col.name ?? '') === 'workspace_path')) {
     db.exec("ALTER TABLE file_change_ledger ADD COLUMN workspace_path TEXT NOT NULL DEFAULT ''");

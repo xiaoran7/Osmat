@@ -546,7 +546,15 @@ export async function handleCollabRoute(
     const id = resolveCanonicalRepoIdentity(authWs);
     const { relPath, hash } = disk;
     if (action === 'read') {
-      if (hash) runtime.arbiter.recordReadSnapshot({ runId, repoKey: id.repoKey, relPath, readHash: hash });
+      if (hash) {
+        runtime.arbiter.recordReadSnapshot({
+          runId,
+          repoKey: id.repoKey,
+          workspacePath: authWs,
+          relPath,
+          readHash: hash,
+        });
+      }
       sendJson(res, 200, { ok: true, repoKey: id.repoKey, relPath, readHash: hash });
       return true;
     }
