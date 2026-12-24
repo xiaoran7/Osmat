@@ -10,7 +10,6 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import {
   PLATFORM_AUTH_EXPIRED_EVENT,
   PlatformGatewayContext,
-  confirmPlatformEmailVerification,
   confirmPlatformPasswordReset,
   consumeUrlHashToken,
   fetchPlatformAccount,
@@ -26,7 +25,8 @@ import {
 import { clearPlatformTenantCaches } from '../lib/platformCacheReset';
 import { readStoredOsmatTheme, applyOsmatTheme, resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
 import { BrandLogo } from './BrandLogo';
-import { IconExternalLink, IconEye, IconEyeOff, IconGlobe, IconMoon, IconRefresh, IconSun } from './Icons';
+import { IconExternalLink, IconEye, IconEyeOff, IconRefresh } from './Icons';
+import { AuthTopBar, VerifyEmailView } from './PlatformVerifyEmailView';
 import {
   persistStoredLocale,
   readStoredLocale,
@@ -34,6 +34,8 @@ import {
   syncDocumentLanguage,
   useDocumentMetadata,
 } from '../utils/useDocumentMetadata';
+
+export { VerifyEmailView };
 
 const BASIC_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -45,121 +47,6 @@ export function validateGatewayEmail(raw: string, isEn: boolean, forgot = false)
   }
   if (!BASIC_EMAIL_RE.test(clean)) return isEn ? 'Enter a valid email address.' : '请输入有效的邮箱地址';
   return '';
-}
-
-function AuthTopBar({
-  locale,
-  onToggleLocale,
-  themeMode,
-  onToggleTheme,
-}: {
-  locale: 'zh' | 'en';
-  onToggleLocale: () => void;
-  themeMode: OsmatThemeMode;
-  onToggleTheme: () => void;
-}) {
-  const isEn = locale === 'en';
-  const resolved = resolveOsmatTheme(themeMode);
-  return (
-    <header className="osmat-auth-topbar">
-      <a className="osmat-auth-brand-link" href="/">
-        <BrandLogo size={28} variant="mark" />
-        <span>Osmat</span>
-      </a>
-      <div className="osmat-auth-topbar-actions">
-        <button
-          type="button"
-          className="osmat-auth-util-btn"
-          onClick={onToggleLocale}
-          aria-label={isEn ? '中文 · Switch to Chinese' : 'EN · 切换为英文'}
-        >
-          <IconGlobe size={15} />
-          <span>{isEn ? '中文' : 'EN'}</span>
-        </button>
-        <button
-          type="button"
-          className="osmat-auth-util-btn"
-          onClick={onToggleTheme}
-          aria-label={resolved === 'dark' ? (isEn ? 'Switch to light theme' : '切换为浅色') : (isEn ? 'Switch to dark theme' : '切换为深色')}
-        >
-          {resolved === 'dark' ? <IconSun size={15} /> : <IconMoon size={15} />}
-        </button>
-      </div>
-    </header>
-  );
-}
-
-function VerifyEmailView({
-  locale,
-  onToggleLocale,
-  themeMode,
-  onToggleTheme,
-}: {
-  locale: 'zh' | 'en';
-  onToggleLocale: () => void;
-  themeMode: OsmatThemeMode;
-  onToggleTheme: () => void;
-}) {
-  const isEn = locale === 'en';
-  const [token] = useState(() => consumeUrlHashToken());
-  const validToken = /^[A-Za-z0-9_-]{43}$/.test(token);
-  const [state, setState] = useState<
-    | { status: 'checking' }
-    | { status: 'verified'; email: string }
-    | { status: 'invalid' }
-    | { status: 'failed'; error: unknown }
-  >(validToken ? { status: 'checking' } : { status: 'invalid' });
-  const submittedRef = useRef(false);
-
-  useDocumentMetadata({ locale, title: resolveGatewayDocumentTitle('verify-email', locale) });
-
-  useEffect(() => {
-    if (!validToken || submittedRef.current) return;
-    submittedRef.current = true;
-    let cancelled = false;
-    void confirmPlatformEmailVerification(token)
-      .then((acc) => {
-        if (!cancelled) setState({ status: 'verified', email: acc.user.email });
-      })
-      .catch((err) => {
-        if (!cancelled) setState({ status: 'failed', error: err });
-      });
-    return () => { cancelled = true; };
-  }, [token, validToken]);
-
-  return (
-    <div className="osmat-auth-page">
-      <AuthTopBar locale={locale} onToggleLocale={onToggleLocale} themeMode={themeMode} onToggleTheme={onToggleTheme} />
-      <main className="osmat-auth-main">
-        <section className="osmat-auth-card" aria-live="polite">
-          <div className="osmat-auth-head">
-            <BrandLogo size={42} variant="badge" />
-            <h1>
-              {state.status === 'checking'
-                ? (isEn ? 'Verifying email' : '正在验证邮箱')
-                : state.status === 'verified'
-                  ? (isEn ? 'Email verified' : '邮箱已验证')
-                  : (isEn ? 'Verification failed' : '无法确认该链接')}
-            </h1>
-            <p className="osmat-auth-sub">
-              {state.status === 'checking'
-                ? (isEn ? 'Checking the verification link…' : '正在核验链接有效性…')
-                : state.status === 'verified'
-                  ? (isEn ? `${state.email} is verified and ready to bind workstations.` : `${state.email} 已完成验证，可以绑定电脑工作站并开始使用。`)
-                  : state.status === 'invalid'
-                    ? (isEn ? 'Verification link is invalid or incomplete.' : '验证链接无效或不完整。')
-                    : platformAccountErrorMessage(state.error, isEn)}
-            </p>
-          </div>
-          {state.status !== 'checking' ? (
-            <a className="osmat-auth-submit" href="/">
-              {isEn ? 'Open Osmat' : '返回 Osmat 控制台'}
-            </a>
-          ) : null}
-        </section>
-      </main>
-    </div>
-  );
 }
 
 export function ResetPasswordView({
@@ -318,6 +205,8 @@ export function AccountGateView({
 }) {
   const isEn = locale === 'en';
   const [needsSetup, setNeedsSetup] = useState<boolean | null>(null);
+  const [statusError, setStatusError] = useState<unknown>(null);
+  const [statusChecking, setStatusChecking] = useState(true);
   const [mode, setMode] = useState<'signin' | 'forgot'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -329,6 +218,9 @@ export function AccountGateView({
   const [resetSent, setResetSent] = useState('');
   const emailRef = useRef<HTMLInputElement | null>(null);
   const pwRef = useRef<HTMLInputElement | null>(null);
+  const statusReqIdRef = useRef(0);
+  const statusInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
 
   const clearError = () => {
     setError('');
@@ -339,16 +231,50 @@ export function AccountGateView({
 
   useDocumentMetadata({
     locale,
-    title: resolveGatewayDocumentTitle(mode === 'forgot' ? 'forgot-password' : needsSetup ? 'setup' : 'signin', locale),
+    title: resolveGatewayDocumentTitle(
+      statusError !== null
+        ? 'gateway-error'
+        : mode === 'forgot'
+          ? 'forgot-password'
+          : needsSetup
+            ? 'setup'
+            : 'signin',
+      locale,
+    ),
   });
 
-  useEffect(() => {
-    let cancelled = false;
+  const loadAuthStatus = useCallback(() => {
+    if (statusInFlightRef.current) return;
+    statusInFlightRef.current = true;
+    const reqId = ++statusReqIdRef.current;
+    setStatusChecking(true);
     void fetchPlatformAuthStatus()
-      .then((res) => { if (!cancelled) setNeedsSetup(Boolean(res.needs_setup)); })
-      .catch(() => { if (!cancelled) setNeedsSetup(false); });
-    return () => { cancelled = true; };
+      .then((res) => {
+        if (!mountedRef.current || statusReqIdRef.current !== reqId) return;
+        setNeedsSetup(Boolean(res.needs_setup));
+        setStatusError(null);
+      })
+      .catch((err) => {
+        if (!mountedRef.current || statusReqIdRef.current !== reqId) return;
+        setStatusError(err);
+      })
+      .finally(() => {
+        if (statusReqIdRef.current === reqId) {
+          statusInFlightRef.current = false;
+          if (mountedRef.current) setStatusChecking(false);
+        }
+      });
   }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    loadAuthStatus();
+    return () => {
+      mountedRef.current = false;
+      statusReqIdRef.current += 1;
+      statusInFlightRef.current = false;
+    };
+  }, [loadAuthStatus]);
 
   const submitSignIn = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -425,19 +351,36 @@ export function AccountGateView({
           <div className="osmat-auth-head">
             <BrandLogo size={42} variant="badge" />
             <h1 id="osmat-auth-heading">
-              {needsSetup === null
-                ? 'Osmat'
-                : mode === 'forgot'
-                  ? (isEn ? 'Reset password' : '找回密码')
-                  : needsSetup
-                    ? (isEn ? 'Create administrator account' : '初始化管理员账号')
-                    : (isEn ? 'Sign in to Osmat' : '登录 Osmat')}
+              {statusError !== null
+                ? (isEn ? 'Unable to reach Osmat Gateway' : '暂时无法连接 Osmat 网关')
+                : needsSetup === null
+                  ? 'Osmat'
+                  : mode === 'forgot'
+                    ? (isEn ? 'Reset password' : '找回密码')
+                    : needsSetup
+                      ? (isEn ? 'Create administrator account' : '初始化管理员账号')
+                      : (isEn ? 'Sign in to Osmat' : '登录 Osmat')}
             </h1>
           </div>
 
           {notice ? <p className="osmat-auth-alert is-notice" role="status">{notice}</p> : null}
 
-          {needsSetup === null ? (
+          {statusError !== null ? (
+            <div className="osmat-auth-form">
+              <p className="osmat-auth-alert is-error" role="alert">
+                {platformAccountErrorMessage(statusError, isEn)}
+              </p>
+              <button
+                type="button"
+                className="osmat-auth-submit"
+                disabled={statusChecking}
+                onClick={loadAuthStatus}
+              >
+                <IconRefresh size={16} />
+                <span>{statusChecking ? (isEn ? 'Retrying…' : '正在重试…') : (isEn ? 'Retry' : '重试')}</span>
+              </button>
+            </div>
+          ) : needsSetup === null ? (
             <div className="osmat-auth-form" role="status" aria-busy="true">
               <div className="osmat-skeleton-card" style={{ height: 46 }} />
               <div className="osmat-skeleton-card" style={{ height: 46 }} />
