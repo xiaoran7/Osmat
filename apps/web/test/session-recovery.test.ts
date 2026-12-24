@@ -371,6 +371,33 @@ describe('Remote session recovery', () => {
       globalThis.fetch = async () => Response.json({ receipt: { status: 'accepted', result: { response_sent: false } } });
       expect(await dispatchRemoteCommand('pc', 'hub', 'gen', { action: 'resolve_approval', approval_id: 'id', approved: true }, 'cmd'))
         .toMatchObject({ ok: false });
+      globalThis.fetch = async () => Response.json({
+        hub_session_id: 'hub',
+        receipt: { status: 'accepted', client_cmd_id: 'cmd', result: { approval_id: 'other-id' } },
+      });
+      expect(await dispatchRemoteCommand('pc', 'hub', 'gen', { action: 'resolve_approval', approval_id: 'id', approved: true }, 'cmd'))
+        .toMatchObject({ ok: false, data: null, errorCode: 'approval_unconfirmed', outcome: 'failed', clientCmdId: 'cmd' });
+      globalThis.fetch = async () => Response.json({
+        hub_session_id: 'other-hub',
+        receipt: { status: 'accepted', client_cmd_id: 'cmd', result: { approval_id: 'id' } },
+      });
+      expect(await dispatchRemoteCommand('pc', 'hub', 'gen', { action: 'resolve_approval', approval_id: 'id', approved: true }, 'cmd'))
+        .toMatchObject({ ok: false, data: null, errorCode: 'approval_unconfirmed', outcome: 'failed', clientCmdId: 'cmd' });
+      globalThis.fetch = async () => Response.json({
+        hub_session_id: 'hub',
+        receipt: { status: 'accepted', client_cmd_id: 'other-cmd', result: { approval_id: 'id' } },
+      });
+      expect(await dispatchRemoteCommand('pc', 'hub', 'gen', { action: 'resolve_approval', approval_id: 'id', approved: true }, 'cmd'))
+        .toMatchObject({ ok: false, data: null, errorCode: 'command_outcome_unknown', outcome: 'indeterminate', clientCmdId: 'cmd' });
+      globalThis.fetch = async () => Response.json({
+        hub_session_id: 'hub',
+        receipt: { status: 'accepted', client_cmd_id: 'cmd', result: { approval_id: 'id' } },
+      });
+      expect(await dispatchRemoteCommand('pc', 'hub', 'gen', { action: 'resolve_approval', approval_id: 'id', approved: true }, 'cmd'))
+        .toMatchObject({ ok: true, outcome: 'executed', clientCmdId: 'cmd' });
+      globalThis.fetch = async () => Response.json({ hub_session_id: 'hub', status: 'queued' }, { status: 202 });
+      expect(await dispatchRemoteCommand('pc', 'hub', 'gen', { action: 'resolve_approval', approval_id: 'id', approved: true }, 'cmd'))
+        .toMatchObject({ ok: true, status: 202, outcome: 'executed', clientCmdId: 'cmd' });
     } finally {
       globalThis.fetch = original;
     }
@@ -387,6 +414,7 @@ describe('Remote session recovery', () => {
       }],
     );
     expect(actions(null)[0]?.decision).toEqual({ approved: false, status: 'pending' });
+    expect(actions('indeterminate')[0]?.decision).toEqual({ approved: false, status: 'pending' });
     expect(actions('rejected')[0]?.decision?.status).toBe('failed');
     expect(actions('accepted')).toHaveLength(0);
     expect(actions('accepted', 'other')).toHaveLength(1);
@@ -579,6 +607,36 @@ describe('Remote session recovery', () => {
       ]);
       globalThis.fetch = async () => Response.json({ error: 'unsupported_host_rpc_action' }, { status: 502 });
       await expect(fetchSessionFiles('pc', 'hub', 'list', '')).rejects.toThrow('升级');
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  it('maps structured HTTP 404 business errors in fetchSessionFiles without masking them as upgrade prompts', async () => {
+    const original = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => Response.json({ error: 'session_not_bound' }, { status: 404 });
+      await expect(fetchSessionFiles('pc', 'hub', 'list', '')).rejects.toThrow('请先连接该远端会话，再查看项目文件');
+
+      for (const code of ['path_not_found', 'session_not_found', 'device_not_found', 'runner_not_found']) {
+        globalThis.fetch = async () => Response.json({ error: code }, { status: 404 });
+        const err = await fetchSessionFiles('pc', 'hub', 'read', 'missing.txt').catch((e: unknown) => e as Error);
+        expect(err).toBeInstanceOf(Error);
+        expect(err.message).not.toContain('升级');
+        expect(err.message.trim().length).toBeGreaterThan(0);
+      }
+
+      const upgradeResponses = [
+        () => new Response('Not Found', { status: 404, headers: { 'content-type': 'text/plain' } }),
+        () => Response.json({ error: 'route_not_found' }, { status: 404 }),
+        () => Response.json({ error: 'not_found' }, { status: 404 }),
+        () => Response.json({ error: 'not_implemented' }, { status: 501 }),
+        () => Response.json({ error: 'unsupported_host_rpc_action' }, { status: 502 }),
+      ];
+      for (const buildResponse of upgradeResponses) {
+        globalThis.fetch = async () => buildResponse();
+        await expect(fetchSessionFiles('pc', 'hub', 'list', '')).rejects.toThrow('升级');
+      }
     } finally {
       globalThis.fetch = original;
     }

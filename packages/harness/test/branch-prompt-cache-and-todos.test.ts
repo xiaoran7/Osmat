@@ -13,6 +13,7 @@ import {
   DeclarativeMemoryStore,
   SessionPromptCache,
   analyzeTaskPrompt,
+  previewSessionPrompt,
   routeTaskAndModel,
   runAdaptiveAgentLoop,
 } from '../src/index.js';
@@ -297,5 +298,112 @@ describe('Branch-lineage prompt cache and tree-derived branch todos', () => {
     expect(branchAResume.compiledPrompt.combinedText).toContain('MEMORY_V2_BRANCH_A');
     expect(branchAResume.compiledPrompt.activeToolNames).toContain('delegate_subagent');
     expect(branchAResume.todos.map((t) => t.id)).toEqual(['t-branch-a-1', 't-branch-a-2']);
+  });
+
+  it('pins frozenMemorySnapshot per branch across volatile tail refreshes (gitDirtyCount & preview) and mid-run tool discovery', async () => {
+    const decision = makeDecision();
+    const cache = new SessionPromptCache();
+    const memoryStore = new DeclarativeMemoryStore({ memoryEntries: ['EPOCH_1_ROOT'] });
+    const base = {
+      model: FRONTIER_MODEL,
+      decision,
+      diy: DIY,
+      strengthProfile: 'strong-pi' as const,
+      conversationDate: '2026-12-23',
+    };
+
+    // Branch A compiles with EPOCH_1_ROOT at gitDirtyCount=0
+    const a1 = cache.getOrCompile(
+      'sess-pin-branch',
+      { ...base, capabilities: { platform: 'linux', workspaceRoot: '/tmp/ws', gitDirtyCount: 0 }, memory: memoryStore.getState() },
+      'leaf-a',
+    );
+    expect(a1.fromCache).toBe(false);
+    expect(a1.prompt.systemBlocks[2]).toContain('EPOCH_1_ROOT');
+    expect(a1.prompt.systemBlocks[2]).toContain('gitDirtyFiles=0');
+
+    // Mid-epoch memory mutation + volatile-only tail refresh on Branch A (gitDirtyCount 0 -> 2)
+    memoryStore.add('MEMORY.md', 'MID_EPOCH_DRIFT_SHOULD_STAY_FROZEN');
+    const a2 = cache.getOrCompile(
+      'sess-pin-branch',
+      { ...base, capabilities: { platform: 'linux', workspaceRoot: '/tmp/ws', gitDirtyCount: 2 }, memory: memoryStore.getState() },
+      'leaf-a',
+    );
+    expect(a2.fromCache).toBe(false);
+    expect(a2.prompt.systemBlocks[2]).toContain('gitDirtyFiles=2');
+    expect(a2.prompt.systemBlocks[2]).toContain('EPOCH_1_ROOT');
+    expect(a2.prompt.systemBlocks[2]).not.toContain('MID_EPOCH_DRIFT_SHOULD_STAY_FROZEN');
+    expect(a2.prompt.cachePrefixPreserved).toBe(true);
+
+    // Read-only preview on Branch A with another tail change also stays pinned without mutating cache
+    const prevA = previewSessionPrompt(
+      cache,
+      'sess-pin-branch',
+      { ...base, capabilities: { platform: 'linux', workspaceRoot: '/tmp/ws', gitDirtyCount: 5 }, memory: memoryStore.getState() },
+      'leaf-a',
+    );
+    expect(prevA.fromCache).toBe(false);
+    expect(prevA.prompt.systemBlocks[2]).toContain('gitDirtyFiles=5');
+    expect(prevA.prompt.systemBlocks[2]).toContain('EPOCH_1_ROOT');
+    expect(prevA.prompt.systemBlocks[2]).not.toContain('MID_EPOCH_DRIFT_SHOULD_STAY_FROZEN');
+    expect(cache.get('sess-pin-branch', 'leaf-a')?.systemBlocks[2]).toContain('gitDirtyFiles=2');
+
+    // Sibling Branch B starts fresh with current live memory (EPOCH_1_ROOT + MID_EPOCH_DRIFT...) and stays isolated from Branch A
+    const b1 = cache.getOrCompile(
+      'sess-pin-branch',
+      { ...base, capabilities: { platform: 'linux', workspaceRoot: '/tmp/ws', gitDirtyCount: 0 }, memory: memoryStore.getState() },
+      'leaf-b',
+    );
+    expect(b1.prompt.systemBlocks[2]).toContain('MID_EPOCH_DRIFT_SHOULD_STAY_FROZEN');
+    expect(cache.get('sess-pin-branch', 'leaf-a')?.systemBlocks[2]).not.toContain('MID_EPOCH_DRIFT_SHOULD_STAY_FROZEN');
+
+    // Live loop mid-run tool_search detach also preserves epoch memory without drifting
+    const loopMem = new DeclarativeMemoryStore({ memoryRaw: 'LOOP_EPOCH_1' });
+    const loopCache = new SessionPromptCache();
+    const workspace = makeWorkspace();
+    const rootRes = await runAdaptiveAgentLoop({
+      prompt: 'Start',
+      sessionId: 'sess-tool-detach',
+      model: FRONTIER_MODEL,
+      decision,
+      diy: DIY,
+      strengthProfile: 'strong-pi',
+      tieredTools: true,
+      workspace,
+      promptCache: loopCache,
+      memoryStore: loopMem,
+      conversationDate: '2026-12-23',
+      streamTurn: async (req) => okTurn(req, 'Started.'),
+    });
+    const rootLeaf = rootRes.entries.at(-1)!.id;
+    let step = 0;
+    const toolRes = await runAdaptiveAgentLoop({
+      prompt: 'Mutate memory and discover tool',
+      sessionId: 'sess-tool-detach',
+      model: FRONTIER_MODEL,
+      decision,
+      diy: DIY,
+      strengthProfile: 'strong-pi',
+      tieredTools: true,
+      workspace,
+      promptCache: loopCache,
+      memoryStore: loopMem,
+      priorEntries: rootRes.entries,
+      activeLeafId: rootLeaf,
+      conversationDate: '2026-12-23',
+      streamTurn: async (req) => {
+        step += 1;
+        if (step === 1) {
+          return okTurn(req, 'Updating memory and searching tool.', [
+            { id: 'm1', name: 'memory_manage', input: { action: 'add', target: 'MEMORY.md', content: 'SHOULD_STAY_FROZEN_ON_TOOL_DETACH' } },
+            { id: 't1', name: 'tool_search', input: { query: 'delegate_subagent' } },
+          ]);
+        }
+        return okTurn(req, 'Done.');
+      },
+    });
+    expect(toolRes.compiledPrompt.activeToolNames).toContain('delegate_subagent');
+    expect(toolRes.compiledPrompt.systemBlocks[2]).toContain('LOOP_EPOCH_1');
+    expect(toolRes.compiledPrompt.systemBlocks[2]).not.toContain('SHOULD_STAY_FROZEN_ON_TOOL_DETACH');
   });
 });

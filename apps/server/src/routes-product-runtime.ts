@@ -31,7 +31,7 @@ import { MAX_RUN_BODY_BYTES } from './product-run-registry.js';
 import {
   createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
 } from './production-executors.js';
-import type { PrepareRunWorkspaceResult } from './routes-collab.js';
+import { parseDispatchMode, type PrepareRunWorkspaceResult } from './routes-collab.js';
 import { buildBgProcessToolsRuntime } from './bg-process-manager.js';
 import { readWorkspaceAgentsMd } from './context-bootstrap.js';
 import { buildCrossDeviceAgentToolsRuntime } from './cross-device-bridge.js';
@@ -41,7 +41,7 @@ import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
 import { magpieToolSchema } from './magpie-plugin-store.js';
 import { maskSecretKey } from './product-store.js';
 import { resolvePreviewPrompt } from './prompt-preview.js';
-import { resolveWorkspaceSkills } from './skill-sync.js';
+import { resolveWorkspaceSkillsAsync } from './skill-sync.js';
 import { discoverMagpieModelsReadOnly, hasSameUrlOrigin, isMaskedApiKeyPlaceholder, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
 import type { OsmatHubStore } from './store.js';
 import { NodeWorkspaceOperations } from './workspace-ops.js';
@@ -253,12 +253,12 @@ export async function handleProductRuntimeRoute(
     const effectiveActiveLeafId = Object.prototype.hasOwnProperty.call(body, 'activeLeafId')
       ? (body.activeLeafId === null ? null : typeof body.activeLeafId === 'string' && body.activeLeafId.trim() ? body.activeLeafId.trim() : undefined)
       : existingSession?.activeLeafId;
-    const extraTools = sessionToolRuntimes(options, resolvedWsRoot, sessionId ?? '').flatMap(runtime => runtime?.tools ?? []);
     const magpie = options.magpiePluginStore;
     const config = magpie?.getRawConfig();
-    if (config?.enabled && config.enabledMcpServers.length && magpie?.resolveEffectiveConnection().baseUrl) {
-      extraTools.unshift(magpieToolSchema(config.enabledMcpServers));
-    }
+    const magpieRuntime = config?.enabled && config.enabledMcpServers.length && magpie?.resolveEffectiveConnection().baseUrl
+      ? { runtimeId: 'magpie_mcp', tools: [magpieToolSchema(config.enabledMcpServers)], execute: async () => null }
+      : null;
+    const extraTools = composeExtraToolRuntimes([magpieRuntime, ...sessionToolRuntimes(options, resolvedWsRoot, sessionId ?? '')]).extraTools ?? [];
     const { activeTools, deferredToolPool, toolSchemaMap } = initializeLoopToolSurface({
       decision, surface: decision.executionPlane === 'phone-direct-api' ? 'android' : 'desktop', adbConnected,
       subagentDepth: 0, readonlySubagent: false,
@@ -272,7 +272,7 @@ export async function handleProductRuntimeRoute(
 
     const compileParams = {
       model, decision, diy, strengthProfile, capabilities, agentsMdContent,
-      skills: resolveWorkspaceSkills(productStore, resolvedWsRoot).skills,
+      skills: (await resolveWorkspaceSkillsAsync(productStore, resolvedWsRoot)).skills,
       memory: productStore.getMemoryState(),
       startInstruction, activeToolNames: activeTools.map(tool => tool.name), conversationDate: conversationDate(existingSession?.createdAt),
     };
@@ -314,11 +314,27 @@ export async function handleProductRuntimeRoute(
     }
     const effectiveTermWorkspace = getOrCreateWorkspaceOps(resolvedTermRoot, workspace, productStore.dataDir);
 
-    const result = await executeInteractiveTerminal(
-      { engine, command, cwd, timeoutMs, sessionId },
-      { workspace: effectiveTermWorkspace, sessionCwds: options.sessionCwds, skipAdbProbe: options.skipAdbProbe, adbBinPath: options.adbBinPath, adbRunner: options.adbRunner },
-    );
-    sendJson(res, 200, { ...result, result });
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) controller.abort();
+    };
+    if (res.destroyed && !res.writableEnded) controller.abort();
+    else res.once('close', onClose);
+    try {
+      const result = await executeInteractiveTerminal(
+        { engine, command, cwd, timeoutMs, sessionId },
+        {
+          workspace: effectiveTermWorkspace, sessionCwds: options.sessionCwds,
+          skipAdbProbe: options.skipAdbProbe, adbBinPath: options.adbBinPath,
+          adbRunner: options.adbRunner, signal: controller.signal,
+        },
+      );
+      if (!res.writableEnded && !res.destroyed) {
+        sendJson(res, 200, { ...result, result });
+      }
+    } finally {
+      res.off('close', onClose);
+    }
     return true;
   }
 
@@ -450,7 +466,7 @@ export async function handleProductRuntimeRoute(
     });
     res.flushHeaders?.();
 
-    const sink = createDetachedRunEventSink({ runId: runCtrl.runId, sessionId: session.sessionId, res, store, options });
+    const sink = createDetachedRunEventSink({ runId: runCtrl.runId, runCtrl, sessionId: session.sessionId, res, store, options });
     let currentTurnNum = 1;
     let releaseCollabLease: (() => void) | undefined;
     const writeSse: Parameters<typeof runAdaptiveAgentLoop>[0]['onLoopEvent'] = (ev) => {
@@ -460,8 +476,17 @@ export async function handleProductRuntimeRoute(
 
     try {
       const requestedSlotId = typeof body.slotId === 'string' && body.slotId.trim() ? body.slotId.trim() : undefined;
-      const slotRecord = requestedSlotId ? options.collabRuntime?.slots.getSlot(requestedSlotId) : null;
-      const effectiveWsRoot = slotRecord?.worktreePath ?? requestedWsPath ?? workspace.rootDir;
+      const requestedCollabMode = parseDispatchMode(body.collabMode);
+      const slotResolution = options.collabRuntime?.resolveRunWorkspaceTarget({
+        workspaceRoot: requestedWsPath ?? workspace.rootDir,
+        slotId: requestedSlotId,
+        collabMode: requestedCollabMode,
+      });
+      if (slotResolution && !slotResolution.ok) {
+        writeSse({ type: 'run_error', sessionId: session.sessionId, turn: 0, message: slotResolution.error });
+        return true;
+      }
+      const effectiveWsRoot = slotResolution?.effectiveRoot ?? requestedWsPath ?? workspace.rootDir;
       const baseWorkspace = getOrCreateWorkspaceOps(effectiveWsRoot, workspace, productStore.dataDir);
       const collabPrep = options.collabRuntime?.prepareRunWorkspace({
         runId: runCtrl.runId,
@@ -471,7 +496,7 @@ export async function handleProductRuntimeRoute(
         agentLabel: requestedAgentId,
         taskTitle: session.title || effectivePrompt.slice(0, 80),
         intentSummary: typeof body.intentSummary === 'string' && body.intentSummary.trim() ? body.intentSummary.trim() : effectivePrompt.slice(0, 200),
-        collabMode: body.collabMode === 'readonly' || body.collabMode === 'scoped_shared' || body.collabMode === 'isolated_worktree' ? body.collabMode : undefined,
+        collabMode: requestedCollabMode,
         writeScope: body.writeScope && typeof body.writeScope === 'object' && !Array.isArray(body.writeScope) ? (body.writeScope as { allowGlobs: string[]; protectedHotspots?: string[]; allowHotspots?: boolean }) : undefined,
         slotId: requestedSlotId,
       });
@@ -558,7 +583,7 @@ export async function handleProductRuntimeRoute(
       // Always provide mtime-cached AGENTS.md so mid-run compaction never loses project rules & breaks upstream KV-Cache!
       const agentsMdContent = readWorkspaceAgentsMd(effectiveWsRoot);
       // Resolve layered builtin + global + project skills without persisting project skills globally
-      const scopedSkills = resolveWorkspaceSkills(productStore, effectiveWsRoot);
+      const scopedSkills = await resolveWorkspaceSkillsAsync(productStore, effectiveWsRoot);
 
       const hostHandlers = createServerHostToolHandlers({
         workspace: effectiveWorkspace, desktopBridge, sessionId: session.sessionId, sessionCwds: options.sessionCwds,
@@ -568,7 +593,7 @@ export async function handleProductRuntimeRoute(
         onCheckpointCreated: (cp) => { productStore.addCheckpoint({ ...cp, workspacePath: effectiveWsRoot }); },
         onTodoUpdate: (todos) => { productStore.updateSessionTodosFast(session!.sessionId, todos); },
         onMemoryMutated: () => { productStore.persistMemoryFiles(); },
-        drainSteerMessages: () => productStore.drainSteer(runCtrl.runId),
+        drainSteerMessages: () => productStore.drainSteer(runCtrl.runId, runCtrl),
       });
 
       const baseStreamTurn = createMultiProtocolWireStreamer(options.streamTurnOverride, options.fetchImpl);
@@ -658,7 +683,7 @@ export async function handleProductRuntimeRoute(
       const isRunStillAuthoritative = (): boolean =>
         !runCtrl.abortController.signal.aborted &&
         productStore.getSessionEpoch(session!.sessionId) === runEpoch &&
-        productStore.getActiveRun(session!.sessionId)?.runId === runCtrl.runId;
+        productStore.getActiveRun(session!.sessionId) === runCtrl;
 
       const loopRes = await runAdaptiveAgentLoop({
         prompt: effectivePrompt, images: attachedImages, sessionId: session.sessionId, runId: runCtrl.runId, model, decision, diy: effectiveDiy,
@@ -727,7 +752,7 @@ export async function handleProductRuntimeRoute(
       const stillAuth =
         !runCtrl.abortController.signal.aborted &&
         productStore.getSessionEpoch(session.sessionId) === runEpoch &&
-        productStore.getActiveRun(session.sessionId)?.runId === runCtrl.runId;
+        productStore.getActiveRun(session.sessionId) === runCtrl;
       if (stillAuth && streamedPersistCount === 0) {
         productStore.appendSessionEntriesFast(
           session.sessionId,

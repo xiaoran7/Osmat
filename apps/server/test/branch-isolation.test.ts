@@ -209,6 +209,52 @@ describe('Server branch isolation (prompt cache, memory, todos & legacy SQLite f
     expect(previewB.combinedText).toContain('MEMORY_V1_ROOT');
     expect(previewB.combinedText).not.toContain('MEMORY_V2_BRANCH_A');
 
+    // Mutate memory mid-epoch: volatile-only tail refresh on Branch A and Branch B MUST NOT drift memory
+    server.productStore.memoryStore.mutate({ action: 'add', target: 'MEMORY.md', content: 'MEMORY_V3_MID_EPOCH_DRIFT' });
+    const tailRefreshA = (await (
+      await fetch(`${url}/v1/prompt/compile`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ sessionId, activeLeafId: branchALeafId, startInstruction: 'volatile-tail-refresh-a' }),
+      })
+    ).json()) as CompiledSystemPrompt & { fromCache: boolean };
+    expect(tailRefreshA.fromCache).toBe(false);
+    expect(tailRefreshA.combinedText).toContain('MEMORY_V2_BRANCH_A');
+    expect(tailRefreshA.combinedText).not.toContain('MEMORY_V3_MID_EPOCH_DRIFT');
+
+    const tailRefreshB = (await (
+      await fetch(`${url}/v1/prompt/compile`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ sessionId, activeLeafId: branchBLeafId, startInstruction: 'volatile-tail-refresh-b' }),
+      })
+    ).json()) as CompiledSystemPrompt & { fromCache: boolean };
+    expect(tailRefreshB.fromCache).toBe(false);
+    expect(tailRefreshB.combinedText).toContain('MEMORY_V1_ROOT');
+    expect(tailRefreshB.combinedText).not.toContain('MEMORY_V2_BRANCH_A');
+    expect(tailRefreshB.combinedText).not.toContain('MEMORY_V3_MID_EPOCH_DRIFT');
+
+    // Switching A -> B -> A via PATCH keeps todos mutually isolated
+    const patchBackToB = (await (
+      await fetch(`${url}/v1/sessions/${sessionId}`, {
+        method: 'PATCH',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ activeLeafId: branchBLeafId }),
+      })
+    ).json()) as { session: PersistentChatSession };
+    expect(patchBackToB.session.activeLeafId).toBe(branchBLeafId);
+    expect(patchBackToB.session.todos).toEqual([]);
+
+    const patchBackToA = (await (
+      await fetch(`${url}/v1/sessions/${sessionId}`, {
+        method: 'PATCH',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ activeLeafId: branchALeafId }),
+      })
+    ).json()) as { session: PersistentChatSession };
+    expect(patchBackToA.session.activeLeafId).toBe(branchALeafId);
+    expect(patchBackToA.session.todos.map((t) => t.id)).toEqual(['t-branch-a-1', 't-branch-a-2']);
+
     const rAResume = await fetch(`${url}/v1/runs/stream`, {
       method: 'POST',
       headers: JSON_HEADERS,

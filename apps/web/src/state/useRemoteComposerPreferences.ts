@@ -11,7 +11,9 @@ import { composerPermission, type ComposerPermission, type RemoteComposerChoice 
 import { safeGetStorage, safeSetStorage } from '../utils/experienceContinuity';
 import { composerKey } from './composerPreferences';
 import { readLocalJson, writeLocalJson } from './productAndroidBridge';
-import { rememberRemoteSession, sessionChoice, syncSessionChoice } from './remoteSessionPreferences';
+import {
+  rememberRemoteSession, sessionChoice, syncSessionChoice, useRemoteComposerSyncStatus,
+} from './remoteSessionPreferences';
 
 export { rememberRemoteSession };
 
@@ -199,6 +201,7 @@ export function useRemoteComposerPreferences(
   scope: RemoteScope, options: readonly RemoteAgentModelChoice[], visible = true, onSyncFailure?: () => void,
 ) {
   const { runnerId, agent, workspacePath, hubSessionId, composer } = scope;
+  const composerSyncStatus = useRemoteComposerSyncStatus();
   const [choice, setChoice] = useState(() => readRemoteChoice(scope));
   const pendingPermissionRef = useRef<PendingRemotePermission | null>(null);
   const prevWorkspaceRef = useRef<string>(workspacePath);
@@ -245,6 +248,7 @@ export function useRemoteComposerPreferences(
 
   return {
     selectedModel, modelOptions, supportedEfforts, effectiveEffort, permissionMode: choice.permissionMode,
+    composerSyncStatus,
     setSelectedModel: (model: string) => {
       update((current) => {
         const selected = findRemoteModel(options, model || scope.model);

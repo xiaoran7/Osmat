@@ -3,6 +3,7 @@ import type {
   CompiledPromptToolDescriptor,
   CompiledSystemPrompt,
   DeclarativeMemoryState,
+  FrozenMemorySnapshot,
   HarnessDecision,
   ModelDescriptor,
   ModelStrengthProfile,
@@ -280,7 +281,21 @@ function buildCapabilitySnapshotBlock(
   return `<runtime_capabilities>\n${lines.join('\n')}\n</runtime_capabilities>`;
 }
 
-function buildVolatileLayer(params: CompileSystemPromptParams): {
+function snapshotFrozenMemory(
+  memory?: Partial<DeclarativeMemoryState> | FrozenMemorySnapshot,
+): FrozenMemorySnapshot {
+  return {
+    memoryEntries: [...(memory?.memoryEntries ?? [])],
+    userEntries: [...(memory?.userEntries ?? [])],
+    memoryLimit: memory?.memoryLimit ?? 2200,
+    userLimit: memory?.userLimit ?? 1375,
+  };
+}
+
+function buildVolatileLayer(
+  params: CompileSystemPromptParams,
+  frozenMemorySnapshot: FrozenMemorySnapshot,
+): {
   layer: CompiledPromptLayer;
   activeSkillIds: string[];
 } {
@@ -305,16 +320,15 @@ function buildVolatileLayer(params: CompileSystemPromptParams): {
   }
   skillLines.push('</available_skills>');
 
-  const memoryEntries = params.memory?.memoryEntries ?? [];
-  const userEntries = params.memory?.userEntries ?? [];
+  const { memoryEntries, userEntries, memoryLimit, userLimit } = frozenMemorySnapshot;
   const memoryJoined = memoryEntries.length > 0 ? memoryEntries.join('\n§\n') : '';
   const userJoined = userEntries.length > 0 ? userEntries.join('\n§\n') : '';
   const memoryBlock = [
     '<frozen_declarative_memory>',
-    `[MEMORY.md (${memoryJoined.length}/${params.memory?.memoryLimit ?? 2200} chars)]`,
+    `[MEMORY.md (${memoryJoined.length}/${memoryLimit} chars)]`,
     memoryJoined.length > 0 ? memoryJoined : '(empty)',
     '',
-    `[USER.md (${userJoined.length}/${params.memory?.userLimit ?? 1375} chars)]`,
+    `[USER.md (${userJoined.length}/${userLimit} chars)]`,
     userJoined.length > 0 ? userJoined : '(empty)',
     '</frozen_declarative_memory>',
   ].join('\n');
@@ -365,7 +379,8 @@ export function compileThreeTierSystemPrompt(
   const tierArchitecture = resolvePromptTierArchitecture(params.decision, strengthProfile);
   const stableLayer = buildStableLayer(params.model, params.decision, tierArchitecture);
   const contextLayer = buildContextLayer(params);
-  const { layer: volatileLayer, activeSkillIds } = buildVolatileLayer(params);
+  const frozenMemorySnapshot = snapshotFrozenMemory(params.memory);
+  const { layer: volatileLayer, activeSkillIds } = buildVolatileLayer(params, frozenMemorySnapshot);
 
   const layers: CompiledPromptLayer[] = [stableLayer, contextLayer, volatileLayer];
   const systemBlocks = layers.map((l) => l.content).filter((text) => text.length > 0);
@@ -412,6 +427,7 @@ export function compileThreeTierSystemPrompt(
     ...(params.registeredTools ? { registeredTools: params.registeredTools } : {}),
     tierArchitecture,
     tierSummary,
+    frozenMemorySnapshot,
   };
 }
 
@@ -455,6 +471,26 @@ export function peekSessionPromptCache(
   return { configurationHash, fromCache: false };
 }
 
+function compileForSessionCache(
+  cache: PromptCachePort,
+  sessionId: string,
+  params: CompileSystemPromptParams,
+  configurationHash: string,
+  branchKey?: string,
+): CompiledSystemPrompt {
+  const cached = cache.get(sessionId, branchKey);
+  const memory = cached?.frozenMemorySnapshot
+    ? snapshotFrozenMemory(cached.frozenMemorySnapshot)
+    : params.memory;
+  const prompt = compileThreeTierSystemPrompt({
+    ...params,
+    memory,
+    previousStablePrefixHash: params.previousStablePrefixHash ?? cache.getLastPrefixHash?.(sessionId, branchKey),
+  });
+  prompt.configurationHash = configurationHash;
+  return prompt;
+}
+
 export function previewSessionPrompt(
   cache: PromptCachePort,
   sessionId: string,
@@ -463,11 +499,7 @@ export function previewSessionPrompt(
 ): { prompt: CompiledSystemPrompt; fromCache: boolean } {
   const peeked = peekSessionPromptCache(cache, sessionId, params, branchKey);
   if (peeked.fromCache && peeked.prompt) return { prompt: peeked.prompt, fromCache: true };
-  const prompt = compileThreeTierSystemPrompt({
-    ...params,
-    previousStablePrefixHash: params.previousStablePrefixHash ?? cache.getLastPrefixHash?.(sessionId, branchKey),
-  });
-  prompt.configurationHash = peeked.configurationHash;
+  const prompt = compileForSessionCache(cache, sessionId, params, peeked.configurationHash, branchKey);
   return { prompt, fromCache: false };
 }
 
@@ -480,11 +512,7 @@ export function getOrCompileSessionPrompt(
 ) {
   const peeked = peekSessionPromptCache(cache, sessionId, params, branchKey);
   if (peeked.fromCache && peeked.prompt) return { prompt: peeked.prompt, fromCache: true };
-  const prompt = compileThreeTierSystemPrompt({
-    ...params,
-    previousStablePrefixHash: params.previousStablePrefixHash ?? cache.getLastPrefixHash?.(sessionId, branchKey),
-  });
-  prompt.configurationHash = peeked.configurationHash;
+  const prompt = compileForSessionCache(cache, sessionId, params, peeked.configurationHash, branchKey);
   cache.set(sessionId, prompt, branchKey);
   return { prompt, fromCache: false };
 }

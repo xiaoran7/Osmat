@@ -5,8 +5,12 @@ import android.app.NotificationManager
 import android.content.SharedPreferences
 import dev.tanner.osmat.keepalive.ApprovalActionReceiver
 import dev.tanner.osmat.keepalive.ManualNotificationPermissionAction
+import dev.tanner.osmat.keepalive.OsmatKeepAliveService
 import dev.tanner.osmat.keepalive.OsmatNotificationHelper
 import dev.tanner.osmat.keepalive.OsmatProactivePermissionStep
+import dev.tanner.osmat.keepalive.RemoteWork
+import dev.tanner.osmat.keepalive.RemoteWorkMonitor
+import dev.tanner.osmat.keepalive.WorkApproval
 import dev.tanner.osmat.keepalive.evaluateOsmatAlertChannelReady
 import dev.tanner.osmat.keepalive.isOsmatOemManualFloatRom
 import dev.tanner.osmat.keepalive.resolveOsmatProactivePermissionStep
@@ -14,6 +18,7 @@ import dev.tanner.osmat.keepalive.StartupNotificationPromptAction
 import dev.tanner.osmat.keepalive.VivoPowerGuide
 import dev.tanner.osmat.keepalive.resolveManualNotificationPermissionAction
 import dev.tanner.osmat.keepalive.resolveStartupNotificationPromptAction
+import dev.tanner.osmat.keepalive.shouldCancelSessionNotification
 import dev.tanner.osmat.keepalive.shouldMarkPermanentlyDeniedAfterDenial
 import dev.tanner.osmat.privilege.TwinNotificationListener
 import dev.tanner.osmat.push.OsmatPushManager
@@ -586,12 +591,125 @@ class OsmatNotificationAndPushTest {
     }
 
     @Test
+    fun `inline approval actions require unlock for Approve but keep Deny usable on lockscreen`() {
+        val approveAction = OsmatKeepAliveService.buildInlineApproveAction("允许执行", null)
+        val denyAction = OsmatKeepAliveService.buildInlineDenyAction("拒绝", null)
+
+        assertTrue(
+            approveAction.isAuthenticationRequired,
+            "Inline Approve action must require device unlock on Android 12+.",
+        )
+        assertFalse(
+            denyAction.isAuthenticationRequired,
+            "Inline Deny action must remain directly usable from the lockscreen.",
+        )
+        assertTrue(ApprovalActionReceiver.shouldBlockApprovalWhileLocked(ApprovalActionReceiver.ACTION_APPROVE, isKeyguardLocked = true))
+        assertFalse(ApprovalActionReceiver.shouldBlockApprovalWhileLocked(ApprovalActionReceiver.ACTION_DENY, isKeyguardLocked = true))
+    }
+
+    @Test
+    fun `RemoteWorkMonitor matches runnerless ah session keys in cancelApprovalFromPush and finishFromPush without cross-runner collisions`() {
+        val workA = RemoteWork("pc-1", "hub-42", "turn-1", 1_000L, state = "waiting", start = true, approval = WorkApproval("ap-1"))
+        val workB = RemoteWork("pc-2", "hub-99", "turn-2", 1_000L, state = "waiting", start = true, approval = WorkApproval("ap-2"))
+
+        assertTrue(workA.matchesSessionKey("ah:pc-1::hub-42"))
+        assertTrue(workA.matchesSessionKey("ah::hub-42"))
+        assertFalse(workA.matchesSessionKey("ah:pc-2::hub-42"))
+        assertFalse(workA.matchesSessionKey("ah::hub-99"))
+        assertFalse(workA.matchesSessionKey("ah::"))
+        assertFalse(workA.matchesSessionKey(""))
+
+        var current: RemoteWork? = null
+        val monitor = RemoteWorkMonitor({ current = it }, {})
+        monitor.update(workA)
+        monitor.update(workB)
+
+        // Mismatched explicit runner_id must not clear pc-1's pending approval
+        monitor.cancelApprovalFromPush("ap-1", "ah:pc-2::hub-42")
+        assertEquals("ap-1", monitor.visibleWork().first { it.key == workA.key }.approval?.id)
+        assertEquals("waiting", monitor.visibleWork().first { it.key == workA.key }.state)
+
+        // Runnerless ah::<hubSessionId> clears matching waiting approval without touching other sessions
+        monitor.cancelApprovalFromPush("ap-1", "ah::hub-42")
+        val afterCancelA = monitor.visibleWork().first { it.key == workA.key }
+        assertNull(afterCancelA.approval)
+        assertEquals("running", afterCancelA.state)
+        assertEquals("ap-2", monitor.visibleWork().first { it.key == workB.key }.approval?.id)
+
+        // Mismatched explicit runner_id must not finish pc-1
+        monitor.finishFromPush("ah:pc-2::hub-42", "turn-1", 2_000L)
+        assertTrue(monitor.visibleWork().any { it.key == workA.key })
+
+        // Runnerless ah::<hubSessionId> finishes matching running session while preserving other sessions
+        monitor.finishFromPush("ah::hub-42", "turn-1", 2_000L)
+        assertFalse(monitor.visibleWork().any { it.key == workA.key })
+        assertTrue(monitor.visibleWork().any { it.key == workB.key })
+        assertEquals(workB.key, current?.key)
+    }
+
+    @Test
     fun `product invariants lock non-persistent WeChat-style alerts as default`() {
         assertFalse(
             OsmatNotificationHelper.DEFAULT_PERSISTENT_KEEPALIVE,
             "Persistent foreground keepalive notification must default to false (WeChat-style transient heads-up alerts).",
         )
         assertEquals("osmat_alerts_v3", OsmatNotificationHelper.ALERT_CHANNEL_ID)
+    }
+
+    @Test
+    fun `local alert request codes isolate sessions and foreground detection suppresses active session`() {
+        val base = OsmatNotificationHelper.LOCAL_ALERT_PI_BASE
+        assertEquals(base, OsmatNotificationHelper.localAlertRequestCode(null))
+        assertEquals(base, OsmatNotificationHelper.localAlertRequestCode("   "))
+
+        val codeLocalA = OsmatNotificationHelper.localAlertRequestCode("sess_alpha")
+        val codeLocalATrimmed = OsmatNotificationHelper.localAlertRequestCode("  sess_alpha  ")
+        val codeRemoteB = OsmatNotificationHelper.localAlertRequestCode("ah:pc-1::hub-99")
+        assertEquals(codeLocalA, codeLocalATrimmed)
+        assertTrue(codeLocalA > base)
+        assertTrue(codeRemoteB > base)
+        assertTrue(codeLocalA != codeRemoteB)
+
+        val prevVisible = OsmatNotificationHelper.isForegroundVisible
+        val prevSession = OsmatNotificationHelper.activeSessionKey
+        try {
+            OsmatNotificationHelper.isForegroundVisible = false
+            OsmatNotificationHelper.activeSessionKey = "sess_alpha"
+            assertFalse(OsmatNotificationHelper.isSessionInForeground("sess_alpha"))
+
+            OsmatNotificationHelper.isForegroundVisible = true
+            assertTrue(OsmatNotificationHelper.isSessionInForeground("sess_alpha"))
+            assertTrue(OsmatNotificationHelper.isSessionInForeground("  sess_alpha  "))
+            assertFalse(OsmatNotificationHelper.isSessionInForeground("ah:pc-1::hub-99"))
+            assertFalse(OsmatNotificationHelper.isSessionInForeground("   "))
+            assertFalse(OsmatNotificationHelper.isSessionInForeground(null))
+        } finally {
+            OsmatNotificationHelper.isForegroundVisible = prevVisible
+            OsmatNotificationHelper.activeSessionKey = prevSession
+        }
+    }
+
+    @Test
+    fun `session shade cleanup matcher cancels only matching session and spares other sessions and keepalive`() {
+        val alertId = OsmatNotificationHelper.LOCAL_ALERT_NOTIF_ID_BASE + 7
+        assertTrue(shouldCancelSessionNotification(alertId, "sess_alpha", "sess_alpha"))
+        assertTrue(shouldCancelSessionNotification(alertId, "  ah:pc-1::hub-99  ", "ah:pc-1::hub-99"))
+
+        // Other sessions, untagged notifications, and blank targets must be spared
+        assertFalse(shouldCancelSessionNotification(alertId, "sess_beta", "sess_alpha"))
+        assertFalse(shouldCancelSessionNotification(alertId, null, "sess_alpha"))
+        assertFalse(shouldCancelSessionNotification(alertId, "   ", "sess_alpha"))
+        assertFalse(shouldCancelSessionNotification(alertId, "sess_alpha", "   "))
+        assertFalse(shouldCancelSessionNotification(alertId, "sess_alpha", null))
+
+        // Keepalive foreground service notification must never be canceled
+        assertFalse(
+            shouldCancelSessionNotification(
+                OsmatKeepAliveService.NOTIFICATION_ID,
+                "sess_alpha",
+                "sess_alpha",
+            ),
+        )
     }
 
     private class TestPrefsActivity(

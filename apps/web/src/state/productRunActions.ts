@@ -367,14 +367,14 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     activeRunSettledRef, deletedSessionIdsRef,
   ]);
 
-  const reattachActiveSessionRun = useCallback(async (sessionId: string) => {
+  const reattachActiveSessionRun = useCallback(async (sessionId: string): Promise<boolean> => {
     const cleanId = sessionId.trim();
-    if (!cleanId || (connectionMode !== 'server-hub' && connectionMode !== 'android-standalone') || streamingRunRef.current || startingRunRef.current) return;
-    if (deletedSessionIdsRef.current.has(cleanId)) return;
+    if (!cleanId || (connectionMode !== 'server-hub' && connectionMode !== 'android-standalone') || streamingRunRef.current || startingRunRef.current) return false;
+    if (deletedSessionIdsRef.current.has(cleanId)) return false;
     const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
     const activeRuns = await fetchActiveProductRuns(base, cleanId);
     const live = activeRuns.find((r) => r.sessionId === cleanId && !r.finished);
-    if (!live || activeSessionIdRef.current !== cleanId || streamingRunRef.current || startingRunRef.current || deletedSessionIdsRef.current.has(cleanId)) return;
+    if (!live || activeSessionIdRef.current !== cleanId || streamingRunRef.current || startingRunRef.current || deletedSessionIdsRef.current.has(cleanId)) return false;
 
     const myEpoch = ++runEpochRef.current;
     const abortCtrl = new AbortController();
@@ -460,6 +460,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       const wasAborted = manualAbortedRef.current || abortCtrl.signal.aborted || deletedSessionIdsRef.current.has(cleanId);
       await dequeueAndSendNext(cleanId, wasAborted || processor.getState().sawRunError, myEpoch);
     }
+    return true;
   }, [
     connectionMode, createStreamEventProcessor, deletedSessionIdsRef, dequeueAndSendNext, harnessMode, refreshBootstrap, runAbortRef,
     runEpochRef, selectedModelId, sessionsRef, setLastRunAborted, setPendingApproval, setSessions,

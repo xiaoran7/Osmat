@@ -40,6 +40,7 @@ export function createBranchPromptSlotTracker(params: {
       if (detached) return;
       const nextKey = deriveBranchPromptKey(entries, currentLeafId);
       if (nextKey !== startBranchKey) {
+        promptCache.advanceBranchKey?.(sessionId, activeBranchKey, nextKey, { keepFrom: true });
         activeBranchKey = nextKey;
         detached = true;
       }
