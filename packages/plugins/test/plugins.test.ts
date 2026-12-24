@@ -172,6 +172,84 @@ describe('@osmat/plugins', () => {
     expect(Object.prototype.hasOwnProperty.call(protoPruned.profile.tierOverrides, '__proto__')).toBe(false);
   });
 
+  it('strips a leading UTF-8 BOM in JSONC while preserving interior BOMs and empty/malformed fallbacks', () => {
+    // 1. BOM-prefixed valid JSONC with no comments or trailing commas (fast-return path)
+    const plainBom = '\uFEFF{"profileName": "Win Notepad", "compactionThresholdPct": 82}';
+    expect(stripJsoncToCleanJson(plainBom)).toBe('{"profileName": "Win Notepad", "compactionThresholdPct": 82}');
+    const plainRes = parseAndPruneDiyJsonc(plainBom);
+    expect(plainRes.diagnostics).toEqual([]);
+    expect(plainRes.profile.profileName).toBe('Win Notepad');
+    expect(plainRes.profile.compactionThresholdPct).toBe(82);
+
+    // 2. BOM-prefixed JSONC with line comments, block comments, and trailing commas
+    const commentedBom = `\uFEFF{
+      // Windows editor comment
+      "profileName": "Win Commented",
+      /* block
+         comment */
+      "selfHostedSiteUrl": "https://hub.example.com",
+      "forcedGuards": [
+        "truncated-tool-reject",
+      ],
+    }`;
+    const parsedCommented = JSON.parse(stripJsoncToCleanJson(commentedBom)) as {
+      profileName: string;
+      selfHostedSiteUrl: string;
+      forcedGuards: string[];
+    };
+    expect(parsedCommented.profileName).toBe('Win Commented');
+    expect(parsedCommented.selfHostedSiteUrl).toBe('https://hub.example.com');
+    expect(parsedCommented.forcedGuards).toEqual(['truncated-tool-reject']);
+    const commentedRes = parseAndPruneDiyJsonc(commentedBom);
+    expect(commentedRes.diagnostics).toEqual([]);
+    expect(commentedRes.profile.profileName).toBe('Win Commented');
+    expect(commentedRes.profile.selfHostedSiteUrl).toBe('https://hub.example.com');
+    expect(commentedRes.profile.forcedGuards).toEqual(['truncated-tool-reject']);
+
+    // 3. BOM-prefixed JSONC with one invalid leaf preserves valid leaves and prunes only the invalid leaf
+    const partialBom = '\uFEFF{"profileName": "Win Partial", "compactionThresholdPct": 999}';
+    const partialRes = parseAndPruneDiyJsonc(partialBom);
+    expect(partialRes.profile.profileName).toBe('Win Partial');
+    expect(partialRes.profile.compactionThresholdPct).toBe(DEFAULT_DIY_PROFILE.compactionThresholdPct);
+    expect(partialRes.diagnostics).toEqual([
+      expect.objectContaining({
+        path: 'compactionThresholdPct',
+        action: 'pruned_invalid_leaf',
+      }),
+    ]);
+
+    // 4. Preserve \uFEFF inside JSON string literals (both with and without leading BOM)
+    const innerBomWithLead = '\uFEFF{"customSystemPreamble": "keep-\uFEFF-inside"}';
+    const innerLeadRes = parseAndPruneDiyJsonc(innerBomWithLead);
+    expect(innerLeadRes.diagnostics).toEqual([]);
+    expect(innerLeadRes.profile.customSystemPreamble).toBe('keep-\uFEFF-inside');
+
+    const innerBomOnly = '{"customSystemPreamble": "still-\uFEFF-intact"}';
+    expect(stripJsoncToCleanJson(innerBomOnly)).toBe(innerBomOnly);
+    expect(parseAndPruneDiyJsonc(innerBomOnly).profile.customSystemPreamble).toBe('still-\uFEFF-intact');
+
+    // 5. BOM-only and BOM+whitespace empty inputs still trigger empty-input applied_fallback
+    expect(stripJsoncToCleanJson('\uFEFF')).toBe('');
+    for (const emptyBom of ['\uFEFF', '\uFEFF  \n\t']) {
+      const emptyRes = parseAndPruneDiyJsonc(emptyBom);
+      expect(emptyRes.profile.profileName).toBe(DEFAULT_DIY_PROFILE.profileName);
+      expect(emptyRes.diagnostics).toEqual([
+        expect.objectContaining({
+          path: '$',
+          action: 'applied_fallback',
+          message: expect.stringContaining('Empty JSONC input'),
+        }),
+      ]);
+    }
+
+    // Malformed JSONC after a leading BOM still falls back cleanly
+    const malformedBom = parseAndPruneDiyJsonc('\uFEFF{"profileName": }');
+    expect(malformedBom.profile.profileName).toBe(DEFAULT_DIY_PROFILE.profileName);
+    expect(malformedBom.diagnostics).toEqual([
+      expect.objectContaining({ path: '$', action: 'applied_fallback' }),
+    ]);
+  });
+
   it('preserves base profile collections when all incoming leaves are pruned, while honoring explicit empty overrides', () => {
     const baseProfile = {
       ...DEFAULT_DIY_PROFILE,
