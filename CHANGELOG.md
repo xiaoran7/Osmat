@@ -7,6 +7,15 @@
 ## [Unreleased]
 
 - 加固 Android `shizuku-shell` 命令白名单与默认策略审批门控：`ShizukuShellUserService.validateAllowedArgv` 与 `EmbeddedPosixShell.tokenizeAllowlistedShizukuCommand` 将 `cmd` 失败关闭收紧至 `cmd package` 下的只读查询操作（保留 `resolve-activity`/`list`/`path`/`dump`），并共用严格 `extractDumpsysService`（覆盖 `-t`/`-T`/`--timeout`/`--priority` 并失败关闭拒绝 `--skip`、未知 `-*` 标志与非法服务名）在双层边界同步拒绝隐私敏感 `dumpsys` 目标（`notification`/`clipboard`/`autofill`/`account`/`credential`/`trust`/`sms`/`isms`/`telecom`/`iphonesubinfo` 与全量裸 `dumpsys`）；`EmbeddedPosixShell.isReadOnlyDumpsysTokens` 改为显式诊断服务白名单（`activity`/`battery`/`display`/`gfxinfo`/`meminfo`/`cpuinfo`/`power`/`thermalservice`/`wifi`/`connectivity`/`package`/`diskstats`）叠加变更参数校验；`OnDeviceAgentHelpers` 扩展 `HIGH_RISK_SHELL_RE` 与 `evaluateToolApproval`，在默认 `"auto"` 策略下对 `settings`/`device_config` 写操作、非只读 `cmd` 及变更型 `shizuku-shell` 命令（如变更 `wm` 与非只读 `dumpsys`）强制触发 `HIGH_RISK_SHELL_APPROVAL` 人工确认。
+- 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
+
+### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
+
+- 同步 `Osmat v2.10.9` 各端版本号（`#422`）：对齐工作区 `package.json`/`package-lock.json`、Tauri/Cargo、Android `versionCode`/`versionName` 与 `docs/00-INDEX.md`。
+- 服务端与协作稳健性（`#370`、`#390`、`#405`）：代理 CONNECT 透传 TLS 主机与重定向体销毁；ADB `AbortSignal`/超时与同步 spawn 容错；按规范化 `workspacePath` 隔离 Intent-CAS 账本/读快照与锁。
+- Web 会话、恢复与清理（`#379`、`#381`、`#400`、`#403`、`#407`、`#409`、`#411`、`#413`、`#416`）：活跃会话缓存固定防驱逐与直连重试去重；活跃回合尾部思考流光精确门控；抽离 `useNativeModalDialog` 与 `LazyStageSlot` 并完整整合 `#408` 错误边界双语与凭据脱敏诊断复制；补齐 `DovetStage`/工作区文件行内错误恢复、SSE 续接终态审批核对与时间线行内编辑/分支；清理不可达终端页与孤立 `AgentHubTurnDiffRollup`/`copyLabels`。
+- Android 端加固与清理（`#396`、`#412`、`#418`）：`WorkspacePathGuard` 改用 `Path.toRealPath()` 统一防软链接与悬空软链接逃逸并去重目录循环；Android 回环 SSE 队列溢出快速断连与序号跳号守卫；移除未使用 `SignedMigrationImporter` 与过时路线图引用。
+- Windows 桌面与门禁（`#398`、`#401`、`#404`）：`check:lines` 升级 CRLF 为硬失败并新增 `check:css`（`!important <= 90`）与 `.githooks/pre-commit`；临时启动失败武装 Hub Watchdog；`win-driver` 抽离共享 `UiaPidGate` 安全门控模块。
 
 ### 2026-12-24 · Stitch Batch 6 审查整合
 
@@ -557,6 +566,12 @@
 
 - 修复手机端切换"全部设备"与"全部 Agent"时 Antigravity 等批量子代理平铺为左栏同级会话的问题：抽离 `apps/web/src/lib/agenthubSubagentTree.ts`，完整解析 Runner `/hello` `DiscoverySubagent` 字段（`id`/`description`/`kind`/`depth`/`execution_state`）与可选 `parentProviderSessionId`，并在同设备（`runnerId`）与账号作用域内严格按可信父子 ID（含 `claude_sub_<parent>__<id>`）将子代理嵌套至父会话下，绝不按标题合并或删数据；父项迟到/缺失、同名独立会话、解绑重连与历史会话均完整可找回。
 - 左栏父会话支持按需展开/收起子代理列表、查看运行中进度与待审批聚合、定位当前选中子代理及搜索命中自动展开；`AgentHubSwarmPanel` 接入 `resolveRemoteSubagentFamily`，手机/远端 Runner 查看子代理时可直接展示同族状态并一键"返回主会话"；同步修复 `agentHubDiff.ts` 子代理状态字段深比较与 `local-runner-merge.ts` 合并候选保留非空 `subagents`。
+
+## [2.10.9] - 2026-12-25
+
+- 工作区、桌面端、Hub 和 Android 同步至 2.10.9，Android ARM64 版本码 21090，x86_64 版本码 21091。
+
+## [2.10.8] - 2026-12-23
 
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 

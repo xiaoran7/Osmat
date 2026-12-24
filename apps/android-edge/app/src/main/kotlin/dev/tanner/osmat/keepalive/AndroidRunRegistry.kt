@@ -90,6 +90,9 @@ class AndroidRunRegistry(
         val finished: Boolean,
         val replay: List<BufferedRunEvent>,
         val unsubscribe: () -> Unit,
+        val replayGap: Boolean = false,
+        val oldestRetainedSeq: Long? = null,
+        val latestSeq: Long = 0L,
     )
 
     internal class ActiveRunEntry(
@@ -342,12 +345,26 @@ class AndroidRunRegistry(
         listener: (BufferedRunEvent) -> Unit,
     ): SubscriptionResult {
         val key = runId.trim()
+        val normalizedAfter = afterSeq.coerceAtLeast(0L)
         synchronized(lock) {
             pruneRecentFinishedLocked()
             val entry = activeRuns[key] ?: recentFinished[key]
                 ?: return SubscriptionResult(found = false, finished = true, replay = emptyList(), unsubscribe = {})
-            val replay = entry.events.filter { it.seq > afterSeq }
             val isFinished = entry.finished || !activeRuns.containsKey(key)
+            val oldestRetainedSeq = entry.events.firstOrNull()?.seq
+            val latestSeq = entry.lastSeq
+            if (oldestRetainedSeq != null && oldestRetainedSeq > normalizedAfter + 1L) {
+                return SubscriptionResult(
+                    found = true,
+                    finished = isFinished,
+                    replay = emptyList(),
+                    unsubscribe = {},
+                    replayGap = true,
+                    oldestRetainedSeq = oldestRetainedSeq,
+                    latestSeq = latestSeq,
+                )
+            }
+            val replay = entry.events.filter { it.seq > normalizedAfter }
             if (!isFinished) {
                 entry.subscribers.add(listener)
             }
@@ -356,6 +373,9 @@ class AndroidRunRegistry(
                 finished = isFinished,
                 replay = replay,
                 unsubscribe = { entry.subscribers.remove(listener) },
+                replayGap = false,
+                oldestRetainedSeq = oldestRetainedSeq,
+                latestSeq = latestSeq,
             )
         }
     }

@@ -31,6 +31,7 @@ class NativeAgentHubKeepAliveStream(
     private val maxRingCapacity: Int = DEFAULT_RING_CAPACITY,
     private val maxRingBytes: Int = DEFAULT_MAX_RING_BYTES,
     private val maxSingleFrameBytes: Int = DEFAULT_MAX_SINGLE_FRAME_BYTES,
+    private val clientQueueCapacity: Int = maxRingCapacity.coerceAtLeast(16) + 8,
 ) : AutoCloseable {
 
     class BufferedSseEvent(
@@ -302,20 +303,14 @@ class NativeAgentHubKeepAliveStream(
         if (validated.baseUrl.isBlank() || !hasAuth) return false
         if (!waitForUpstreamReady(INITIAL_CONNECT_WAIT_MS)) return false
 
-        val pending = LinkedBlockingQueue<ClientSignal>(maxRingCapacity.coerceAtLeast(16) + 8)
+        val pending = FailFastSseQueue<ClientSignal>(
+            LinkedBlockingQueue(clientQueueCapacity.coerceAtLeast(1)),
+            ClientSignal.Close,
+        )
         val subscriber = ClientSubscriber(
-            onEvent = { evt ->
-                val msg = ClientSignal.Event(evt)
-                if (!pending.offer(msg)) {
-                    pending.poll()
-                    pending.offer(msg)
-                }
-            },
-            onInvalidate = {
-                pending.clear()
-                pending.offer(ClientSignal.Close)
-            },
-            onHeartbeat = { pending.offer(ClientSignal.Heartbeat) },
+            onEvent = { evt -> pending.offerEvent(ClientSignal.Event(evt)) },
+            onInvalidate = { pending.invalidate() },
+            onHeartbeat = { pending.offerControl(ClientSignal.Heartbeat) },
         )
         subscribers.add(subscriber)
         try {
@@ -345,8 +340,9 @@ class NativeAgentHubKeepAliveStream(
             clientOutput.flush()
 
             val myGen = snapshot.generation
-            while (running.get() && sessionGeneration.get() == myGen) {
+            while (running.get() && sessionGeneration.get() == myGen && !pending.isOverflowed) {
                 val first = pending.poll(computeClientPollTimeoutMs(), TimeUnit.MILLISECONDS)
+                if (pending.isOverflowed) break
                 if (first == null || first is ClientSignal.Heartbeat) {
                     if (!running.get() || sessionGeneration.get() != myGen) break
                     if (upstreamConnected.get()) {
@@ -360,19 +356,28 @@ class NativeAgentHubKeepAliveStream(
                 if (first is ClientSignal.Close) break
                 val firstEvt = (first as ClientSignal.Event).evt
                 if (firstEvt.localSeq > lastSentSeq) {
+                    if (NativeAgentHubStreamPolicy.hasSequenceGap(lastSentSeq, firstEvt.localSeq)) break
                     clientOutput.write(firstEvt.wireBytes)
                     lastSentSeq = firstEvt.localSeq
                 }
                 var closed = false
                 while (true) {
+                    if (pending.isOverflowed) {
+                        closed = true
+                        break
+                    }
                     val next = pending.poll() ?: break
-                    if (next is ClientSignal.Close) {
+                    if (next is ClientSignal.Close || pending.isOverflowed) {
                         closed = true
                         break
                     }
                     if (next is ClientSignal.Heartbeat) continue
                     val nextEvt = (next as ClientSignal.Event).evt
                     if (nextEvt.localSeq > lastSentSeq) {
+                        if (NativeAgentHubStreamPolicy.hasSequenceGap(lastSentSeq, nextEvt.localSeq)) {
+                            closed = true
+                            break
+                        }
                         clientOutput.write(nextEvt.wireBytes)
                         lastSentSeq = nextEvt.localSeq
                     }

@@ -6,7 +6,7 @@
 
 ## 1. 存量隔离与双端守恒基线
 
-1. **独立包名并存（`dev.tanner.osmat`）**：拥有独立沙箱目录、AndroidKeyStore 别名（`osmat.ec.p256.approval.v1` / `osmat.aes256.config.v1`）与通知通道，通过 `NotificationOwnerHandoff` 与 `SignedMigrationImporter`（原子 `.tmp -> rename` + 不可变 `local_only` 隐私戳）平滑承接旧数据。
+1. **独立包名并存（`dev.tanner.osmat`）**：拥有独立沙箱目录、AndroidKeyStore 别名（`osmat.ec.p256.approval.v1` / `osmat.aes256.config.v1`）与通知通道，通过 `NotificationOwnerHandoff` 平滑承接双包并存期通知归属交接与去重。
 2. **视图单源化与双端内核守恒**：终结多套重复原生 UI，统一复用 `@osmat/web`；Android 端死守 `OsmatKeepAliveService` 回环游标流、`BiometricGuard` EC P-256 验签与 `CashierHardFence` 收银台硬阻断；Windows 端死守按需销毁 WebView2、`FloorJobCage` 零孤儿进程笼与 `KeePassXC`/UAC/`SelfSet` 禁控门禁。
 
 ---
