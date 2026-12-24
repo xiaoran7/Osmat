@@ -498,6 +498,14 @@ export function evaluateToolApprovalRequirement(params: {
     };
   }
 
+  if (call.name === 'team' && policy !== 'full' && call.input.action === 'spawn') {
+    return {
+      code: 'TEAM_MEMBER_APPROVAL',
+      risk: 'high',
+      reason: `Confirm background team member "${String(call.input.name ?? '')}": ${String(call.input.task ?? '').slice(0, 120)}`,
+    };
+  }
+
   if (policy === 'strict' && STRICT_APPROVAL_TOOLS.has(call.name)) {
     const target =
       typeof call.input.path === 'string'

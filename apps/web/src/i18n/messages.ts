@@ -158,6 +158,7 @@ export const MESSAGES = {
     // Auxiliary Panel
     auxTitle: '辅助面板',
     tabCollab: '并行协作',
+    tabTeam: 'Agent 团队',
     tabFiles: '项目文件',
     tabReview: '变更记录',
     tabTerminal: '内置终端',
@@ -462,6 +463,7 @@ export const MESSAGES = {
     // Auxiliary Panel
     auxTitle: 'Context Panel',
     tabCollab: 'Parallel Collab',
+    tabTeam: 'Agent team',
     tabFiles: 'Workspace Files',
     tabReview: 'Changes',
     tabTerminal: 'Terminal',

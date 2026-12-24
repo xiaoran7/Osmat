@@ -587,6 +587,10 @@ export function useProductStore(options?: {
   useEffect(() => {
     if ((connectionMode !== 'server-hub' && connectionMode !== 'android-standalone') || !activeSessionId) return;
     void reattachActiveSessionRun(activeSessionId);
+    if (connectionMode !== 'server-hub') return;
+    // The hub also starts runs itself (schedules, team wake-ups); show them and keep a send from replacing them.
+    const timer = window.setInterval(() => { if (!document.hidden) void reattachActiveSessionRun(activeSessionId); }, 4_000);
+    return () => window.clearInterval(timer);
   }, [connectionMode, activeSessionId, reattachActiveSessionRun]);
 
   useEffect(() => registerWakeFreshnessListeners({

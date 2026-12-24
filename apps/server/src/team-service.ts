@@ -160,13 +160,19 @@ export class TeamService {
   }
 
   end(teamId: string): void {
-    const team = this.requireOpen(teamId);
-    team.status = 'ended';
-    for (const member of team.members) if (member.role === 'worker') this.abortSession(member.sessionId);
-    this.live.delete(team.id);
+    this.close(this.requireOpen(teamId));
     const ended = this.teams.filter((item) => item.status === 'ended');
     for (const old of ended.slice(0, Math.max(0, ended.length - MAX_ENDED_TEAMS))) this.teams.splice(this.teams.indexOf(old), 1);
     this.commit();
+  }
+
+  private close(team: AgentTeam): void {
+    team.status = 'ended';
+    for (const member of team.members) {
+      if (member.state === 'running') member.state = 'idle';
+      if (member.role === 'worker') this.abortSession(member.sessionId);
+    }
+    this.live.delete(team.id);
   }
 
   tick(): void {
@@ -185,7 +191,8 @@ export class TeamService {
     if (this.active.size >= MAX_CONCURRENT_RUNS || this.active.has(member.sessionId) || this.host.sessionState(member.sessionId) !== 'idle') return;
     if (!this.host.sessionExists(member.sessionId)) {
       member.state = 'stopped';
-      this.append(team, 'system', `${member.name} 的会话已被删除，成员已停止。`, member.role === 'worker' ? [COORDINATOR] : [], 'error');
+      this.append(team, 'system', `${member.name} 的会话已被删除，${member.role === 'worker' ? '成员已停止' : '团队已结束'}。`, member.role === 'worker' ? [COORDINATOR] : [], 'error');
+      if (member.role === 'coordinator') this.close(team);
       this.saveInBackground();
       return;
     }
@@ -196,7 +203,7 @@ export class TeamService {
       return;
     }
     team.runsLeft -= 1;
-const firstRun = member.role === 'worker' && !member.briefed;
+    const firstRun = member.role === 'worker' && !member.briefed;
     member.briefed = true;
     member.seenSeq = this.lastSeq(team);
     member.state = 'running';
@@ -225,7 +232,7 @@ const firstRun = member.role === 'worker' && !member.briefed;
       } else if (this.stateOf(member) === 'running') {
         member.state = 'idle';
         const reported = team.posts.some((post) => post.seq > before && post.from === member.name && post.to.length > 0);
-        if (member.role === 'worker' && !reported) this.append(team, 'system', `${member.name}: ${result.summary ?? '运行结束，没有留下回复。'}`, [COORDINATOR], 'result');
+        if (member.role === 'worker' && !reported) this.append(team, 'system', `${member.name}: ${(result.reply ?? '运行结束，没有留下回复。').slice(0, MAX_POST_CHARS)}`, [COORDINATOR], 'result');
       }
     }
     this.saveInBackground();

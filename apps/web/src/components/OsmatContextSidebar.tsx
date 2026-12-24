@@ -28,6 +28,7 @@ import {
   IconClose,
   IconFileText,
   IconLayers,
+  IconSwarm,
   IconMonitor,
   IconPhone,
   IconRefresh,
@@ -35,6 +36,9 @@ import {
   IconTopology,
 } from './Icons';
 
+const ContextTeamPanel = lazy(() =>
+  (preloadContextPanel('team') as Promise<typeof import('./ContextTeamPanel')>).then((m) => ({ default: m.ContextTeamPanel })),
+);
 const ContextCollabPanel = lazy(() =>
   (preloadContextPanel('collab') as Promise<typeof import('./ContextCollabPanel')>).then((m) => ({ default: m.ContextCollabPanel })),
 );
@@ -131,6 +135,7 @@ export function OsmatContextSidebar({
   const tabTitles: Record<RightSidebarTabId, string> = {
     overview: t.auxTitle,
     collab: t.tabCollab,
+    team: t.tabTeam,
     review: t.tabReview,
     files: t.tabFiles,
     terminal: t.tabTerminal,
@@ -265,6 +270,18 @@ export function OsmatContextSidebar({
                   </button>
                 ) : null}
 
+                {store.connectionMode === 'server-hub' && !activeRemoteSession ? (
+                  <button type="button" className="ctx-nav-row" {...intentPreloadHandlers(() => preloadContextPanel('team'))} onClick={() => store.setRightSidebarTab('team')}>
+                    <span className="ctx-nav-left">
+                      <span className="ctx-nav-tile"><IconSwarm size={15} /></span>
+                      <span>{t.tabTeam}</span>
+                    </span>
+                    <span className="ctx-nav-right">
+                      <IconChevronRight size={14} />
+                    </span>
+                  </button>
+                ) : null}
+
                 {!isPlatformGateway || activeRemoteSession ? (
                   <button type="button" className="ctx-nav-row" {...intentPreloadHandlers(() => preloadContextPanel('files'))} onClick={() => store.setRightSidebarTab('files')}>
                     <span className="ctx-nav-left">
@@ -370,6 +387,7 @@ export function OsmatContextSidebar({
               >
                 <Suspense fallback={<ContextPanelSkeleton />}>
                   {mountedTab === 'collab' ? <ContextCollabPanel store={store} /> : null}
+                  {mountedTab === 'team' ? <ContextTeamPanel store={store} active={active} /> : null}
                   {mountedTab === 'review' ? <ContextReviewPanel store={store} agentHub={agentHub} /> : null}
                   {mountedTab === 'files' ? (
                     <ContextWorkspaceFilesPanel

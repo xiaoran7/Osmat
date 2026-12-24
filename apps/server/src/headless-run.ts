@@ -10,7 +10,7 @@ import type { OsmatHubStore } from './store.js';
 
 export interface HeadlessRunResult {
   ok: boolean;
-  summary?: string;
+  reply?: string;
   error?: string;
 }
 
@@ -62,5 +62,5 @@ export async function executeHeadlessRun(
     return { ok: false, error: last?.type === 'run_error' ? last.message : '运行结束时没有返回结果。' };
   }
   const reply = productStore.getSession(body.sessionId)?.entries.findLast((entry) => entry.kind === 'assistant' && entry.content?.trim());
-  return { ok: true, summary: reply?.content?.replace(/\s+/g, ' ').trim().slice(0, 300) };
+  return { ok: true, reply: reply?.content?.trim() };
 }

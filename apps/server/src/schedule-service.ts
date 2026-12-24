@@ -154,7 +154,7 @@ export class ScheduleService {
     this.active.delete(task.id);
     run.status = result.ok && !timedOut ? 'ok' : 'failed';
     run.finishedAt = new Date(this.now()).toISOString();
-    if (result.summary) run.summary = result.summary;
+    if (result.reply) run.summary = result.reply.replace(/\s+/g, ' ').slice(0, 300);
     const error = timedOut ? `运行超过 ${task.timeoutMinutes} 分钟，已停止。` : result.error;
     if (error) run.error = error;
     this.saveInBackground();

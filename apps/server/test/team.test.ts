@@ -30,7 +30,7 @@ function harness() {
       for (const run of [...running.values()]) if (run.runId === runId) run.finish({ ok: false, error: 'aborted' });
     },
   };
-  const finish = async (sessionId: string, result: HeadlessRunResult = { ok: true, summary: '好了' }) => {
+  const finish = async (sessionId: string, result: HeadlessRunResult = { ok: true, reply: '好了' }) => {
     running.get(sessionId)!.finish(result);
     await new Promise((resolve) => setImmediate(resolve));
   };
@@ -65,7 +65,7 @@ describe('TeamService', () => {
     const service = h.open();
     const team = service.create('lead', { title: 'x' });
     service.spawn(team.id, { name: 'a', task: 'ta' });
-    await h.finish('s-a', { ok: true, summary: '查到了原因' });
+    await h.finish('s-a', { ok: true, reply: '查到了原因' });
     expect(service.get(team.id).posts.at(-1)).toMatchObject({ kind: 'result', to: ['coordinator'], text: 'a: 查到了原因' });
     await h.finish('lead');
     service.post(team.id, 'coordinator', '@a 继续');
@@ -110,6 +110,33 @@ describe('TeamService', () => {
     expect(h.started.some((run) => run.sessionId === 'lead')).toBe(false);
     expect(() => service.post(team.id, 'user', '在吗')).toThrow('已经结束');
     expect(service.membership('lead')).toBeNull();
+    service.dispose();
+  });
+
+  it('ends the team when the coordinator conversation is deleted', async () => {
+    const h = harness();
+    const service = h.open();
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: 'ta' });
+    service.spawn(team.id, { name: 'b', task: 'tb' });
+    h.deleted.add('lead');
+    await h.finish('s-a');
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(service.get(team.id).status).toBe('ended');
+    expect(h.running.size).toBe(0);
+    service.dispose();
+  });
+
+  it('settles a coordinator that ends the team during its own wake-up', async () => {
+    const h = harness();
+    const service = h.open();
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: 'ta' });
+    await h.finish('s-a');
+    expect(h.running.has('lead')).toBe(true);
+    service.end(team.id);
+    await h.finish('lead');
+    expect(service.get(team.id).members[0]!.state).toBe('idle');
     service.dispose();
   });
 

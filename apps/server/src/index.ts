@@ -376,8 +376,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
   const schedules = productOptions.schedules = createScheduleService(store, productOptions, options.dataDir ?? null);
   const teams = productOptions.teams = createTeamService(store, productOptions, options.dataDir ?? null);
   const m1Options = {
-    workspace, desktopBridge,
-    magpieUrl: options.magpieUrl,
+    workspace, desktopBridge, magpieUrl: options.magpieUrl,
     skipAdbProbe: options.skipAdbProbe,
     adbBinPath: options.adbBinPath,
     adbRunner: options.adbRunner,
