@@ -41,7 +41,7 @@ it('rejects invalid input before touching a page', async () => {
   ]) await expect(browser.run({ tabId: 1, ...input })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
   mkdirSync(join(dir, '.ssh'));
   writeFileSync(join(dir, '.ssh', 'id'), 'secret');
-  for (const files of [[], ['relative.txt'], [dir], [join(dir, 'missing')], [join(dir, '.ssh', 'id')]]) {
+  for (const files of [[], ['relative.txt'], ['//server/share/a.txt'], [dir], [join(dir, 'missing')], [join(dir, '.ssh', 'id')]]) {
     await expect(browser.upload({ tabId: 1, ref: 'e1', files })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
   }
 });

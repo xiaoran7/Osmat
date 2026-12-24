@@ -233,7 +233,8 @@ function pageUrl(value: unknown) {
 async function uploadFiles(value: unknown): Promise<string[]> {
   if (!Array.isArray(value) || !value.length || value.length > 10) throw invalidInput('请提供 1 到 10 个文件路径。');
   return Promise.all(value.map(async (path: unknown) => {
-    if (typeof path !== 'string' || !isAbsolute(path)) throw invalidInput('文件路径须为绝对路径。');
+    // Merely looking up a network path makes Windows sign in to that server.
+    if (typeof path !== 'string' || !isAbsolute(path) || /^[\\/]{2}/.test(path)) throw invalidInput('文件路径须为本机的绝对路径。');
     const real = await realpath(path).catch(() => undefined);
     if (!real || !(await stat(real)).isFile()) throw invalidInput(`找不到文件：${path}`);
     if (hasForbiddenSegment(path) || hasForbiddenSegment(real)) throw invalidInput(`不能上传受保护目录里的文件：${path}`);
