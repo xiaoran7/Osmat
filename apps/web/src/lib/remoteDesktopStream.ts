@@ -137,8 +137,9 @@ export class DesktopStream {
   private streamId = '';
   private connection: AbortController | null = null;
   private config: DesktopStreamConfig;
-  /** What the current connection asked for when it opened. */
-  private openedConfig: DesktopStreamConfig;
+  /** What the runner was last asked for on this connection. */
+  private sentConfig: DesktopStreamConfig;
+  private configInFlight = false;
   private inputs: RunnerDesktopInputPayload[] = [];
   /** Callers waiting on each queued input; a merged input answers all of its sources. */
   private inputWaiters = new Map<RunnerDesktopInputPayload, Array<(delivered: boolean) => void>>();
@@ -166,7 +167,7 @@ export class DesktopStream {
   private shownHwnd: number | null = null;
 
   constructor(private readonly opts: DesktopStreamOptions) {
-    this.config = this.openedConfig = opts.config;
+    this.config = this.sentConfig = opts.config;
   }
 
   async run(): Promise<DesktopStreamOutcome> {
@@ -241,7 +242,18 @@ export class DesktopStream {
 
   updateConfig(patch: Partial<DesktopStreamConfig>): void {
     this.config = { ...this.config, ...patch };
-    if (this.streamId) void this.post({ config: this.config });
+    this.syncConfig();
+  }
+
+  /** One request at a time: concurrent ones may arrive reversed and leave the runner on an old window. */
+  private syncConfig(): void {
+    if (!this.streamId || this.configInFlight || this.config === this.sentConfig) return;
+    this.configInFlight = true;
+    this.sentConfig = this.config;
+    void this.post({ config: this.config }).then(() => {
+      this.configInFlight = false;
+      this.syncConfig();
+    });
   }
 
   private async connectOnce(): Promise<string> {
@@ -254,7 +266,7 @@ export class DesktopStream {
     document.addEventListener('visibilitychange', onVisibility);
     let watchdog = window.setTimeout(() => connection.abort('open_timeout'), OPEN_TIMEOUT_MS);
     try {
-      this.openedConfig = this.config;
+      this.sentConfig = this.config;
       const query = new URLSearchParams(Object.entries(this.config).map(([key, value]) => [key, String(value)]));
       const url = resolveHubApiUrl(`${this.basePath()}?${query}`);
       const res = await fetch(url, withAndroidLoopbackAuth(url, { signal, cache: 'no-store' }));
@@ -320,7 +332,7 @@ export class DesktopStream {
     if (meta.type === 'stream') {
       this.streamId = String(meta.stream_id);
       // The window or quality may have changed while the stream was opening.
-      if (this.config !== this.openedConfig) void this.post({ config: this.config });
+      this.syncConfig();
     } else if (meta.type === 'config') {
       this.decoderConfig = {
         codec: String(meta.codec),

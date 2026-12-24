@@ -127,15 +127,17 @@ describe('desktop stream control path', () => {
   function liveStream() {
     const abort = new AbortController();
     const posts: Array<{ inputs?: RunnerDesktopInputPayload[] }> = [];
+    const windows: number[] = [];
     const connections: ReadableStreamDefaultController<Uint8Array>[] = [];
     const held: Array<() => void> = [];
     const state = { holdPosts: false, status: 200 };
     stubBrowser((method, init) => {
       if (method === 'POST') {
-        const body = JSON.parse(String(init.body)) as (typeof posts)[number];
+        const body = JSON.parse(String(init.body)) as (typeof posts)[number] & { config?: { hwnd: number } };
+        if (body.config) windows.push(body.config.hwnd);
         if (body.inputs) posts.push(body);
         const reply = new Response('{}', { status: body.inputs ? state.status : 200 });
-        return body.inputs && state.holdPosts ? new Promise((resolve) => held.push(() => resolve(reply))) : reply;
+        return (body.inputs ?? body.config) && state.holdPosts ? new Promise((resolve) => held.push(() => resolve(reply))) : reply;
       }
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
@@ -163,7 +165,7 @@ describe('desktop stream control path', () => {
     const meta = (value: object) => wire(0, 0, 0, [...new TextEncoder().encode(JSON.stringify(value))]);
     const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
     return {
-      stream, posts, held, connections, state, settle,
+      stream, posts, windows, held, connections, state, settle,
       async open(index: number) {
         await vi.waitFor(() => expect(connections.length).toBe(index + 1), { timeout: 3_000 });
         connections[index]!.enqueue(meta({ type: 'stream', stream_id: `dst_${index}` }));
@@ -260,6 +262,26 @@ describe('desktop stream control path', () => {
     const moves = [0.1, 0.2].map((x) => live.stream.sendInput({ kind: 'move', x, y: 0.5 }));
     live.stream.cancelInputs();
     expect(await Promise.all(moves)).toEqual([false, false]);
+    await live.stop();
+  });
+
+  it('sends window switches one at a time and ends on the last choice', async () => {
+    const live = liveStream();
+    await live.open(0);
+    await live.picture(0, 7);
+    live.state.holdPosts = true;
+    for (const hwnd of [8, 9, 10]) live.stream.updateConfig({ hwnd });
+    expect(live.windows).toEqual([8]);
+    live.held[0]!();
+    await live.settle();
+    expect(live.windows).toEqual([8, 10]);
+    live.held[1]!();
+    live.state.holdPosts = false;
+    await live.picture(0, 8);
+    expect(await live.stream.sendInput(click)).toBe(false);
+    await live.picture(0, 10);
+    expect(await live.stream.sendInput(click)).toBe(true);
+    expect(live.windows).toEqual([8, 10]);
     await live.stop();
   });
 });
