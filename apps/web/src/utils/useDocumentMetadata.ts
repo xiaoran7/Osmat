@@ -30,13 +30,17 @@ export function syncDocumentLanguage(locale: DocumentLocale): void {
   if (document.documentElement.lang !== next) document.documentElement.lang = next;
 }
 
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 export function readStoredLocale(): DocumentLocale {
   if (typeof window === 'undefined') return 'zh';
   for (const key of [UI_PREFS_STORAGE_KEY, LEGACY_GATEWAY_LOCALE_KEY]) {
     try {
       const raw = window.localStorage.getItem(key);
-      const parsed = raw ? (JSON.parse(raw) as { locale?: unknown }) : null;
-      if (parsed && (parsed.locale === 'en' || parsed.locale === 'zh')) return parsed.locale;
+      const parsed: unknown = raw ? JSON.parse(raw) : null;
+      if (isPlainObject(parsed) && (parsed.locale === 'en' || parsed.locale === 'zh')) return parsed.locale;
     } catch { /* ignore */ }
   }
   return 'zh';
@@ -44,10 +48,16 @@ export function readStoredLocale(): DocumentLocale {
 
 export function persistStoredLocale(next: DocumentLocale): void {
   if (typeof window === 'undefined') return;
+  let existing: Record<string, unknown> = {};
   try {
     const raw = window.localStorage.getItem(UI_PREFS_STORAGE_KEY);
-    const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
-    window.localStorage.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify({ ...parsed, locale: next }));
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      if (isPlainObject(parsed)) existing = parsed;
+    }
+  } catch { /* ignore corrupt existing prefs and overwrite cleanly */ }
+  try {
+    window.localStorage.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify({ ...existing, locale: next }));
     window.localStorage.removeItem(LEGACY_GATEWAY_LOCALE_KEY);
   } catch { /* ignore */ }
 }

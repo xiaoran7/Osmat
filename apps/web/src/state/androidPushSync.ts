@@ -101,6 +101,8 @@ export function waitForAndroidFcmToken(timeoutMs = 1_800): Promise<AndroidFcmBri
 
 let lastAutoSyncedHubKey = '';
 let hubSyncInFlight: Promise<boolean> | null = null;
+let hubSyncInFlightKey = '';
+let hubSyncSeq = 0;
 let lastAutoSyncedAgentHubKey = '';
 let agentHubSyncInFlight: Promise<boolean> | null = null;
 let agentHubSyncInFlightKey = '';
@@ -109,6 +111,8 @@ let agentHubSyncSeq = 0;
 export function resetAndroidPushSyncCacheForTest(): void {
   lastAutoSyncedHubKey = '';
   hubSyncInFlight = null;
+  hubSyncInFlightKey = '';
+  hubSyncSeq = 0;
   lastAutoSyncedAgentHubKey = '';
   agentHubSyncInFlight = null;
   agentHubSyncInFlightKey = '';
@@ -125,7 +129,9 @@ export async function syncAndroidFcmToHub(force = false): Promise<boolean> {
   }
   const syncKey = `${conn.hubOrigin || ''}|${androidFcm.token}`;
   if (!force && syncKey === lastAutoSyncedHubKey) return true;
-  if (hubSyncInFlight) return hubSyncInFlight;
+  if (!force && hubSyncInFlight && hubSyncInFlightKey === syncKey) return hubSyncInFlight;
+  const seq = ++hubSyncSeq;
+  hubSyncInFlightKey = syncKey;
   hubSyncInFlight = (async () => {
     try {
       const res = await registerFcmDeviceToken({
@@ -134,10 +140,13 @@ export async function syncAndroidFcmToHub(force = false): Promise<boolean> {
         platform: 'android',
         appVersion: androidFcm.appVersion,
       });
-      if (res.ok) lastAutoSyncedHubKey = syncKey;
+      if (res.ok && seq === hubSyncSeq) lastAutoSyncedHubKey = syncKey;
       return res.ok;
     } finally {
-      hubSyncInFlight = null;
+      if (seq === hubSyncSeq) {
+        hubSyncInFlight = null;
+        hubSyncInFlightKey = '';
+      }
     }
   })();
   return hubSyncInFlight;

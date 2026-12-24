@@ -2,6 +2,7 @@ import type { NativeSlashCommand } from '../lib/agentSlashCommands';
 import type { TurnRetry } from '../lib/remoteTurnRetry';
 import type { RemoteContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
 import type { useRemotePromptQueue } from './useRemotePromptQueue';
+import type { QuestionAnswerOutcome } from './questionDraftStore';
 import type { CachedRemoteSessionEntry } from './agentHubPreload';
 import { sameEventValue } from './agentHubEventCompare';
 import { sameTranscriptImages } from '../lib/agenthubRemoteFold';
@@ -100,7 +101,7 @@ export interface AgentHubGlobalStore {
   retryOptimisticPrompt: (optimisticId: string) => Promise<boolean>;
   dismissOptimisticPrompt: (optimisticId: string) => void;
   resolveApproval: (approval: RemotePendingApproval, approved: boolean, runnerIdOverride?: string) => Promise<'confirmed' | 'pending' | 'already_resolved' | false>;
-  answerQuestion: (question: RemotePendingQuestion, answer: string | string[], runnerIdOverride?: string) => Promise<boolean>;
+  answerQuestion: (question: RemotePendingQuestion, answer: string | string[], runnerIdOverride?: string) => Promise<QuestionAnswerOutcome>;
   delegateOsmatToRunner: (
     runner: RemoteRunnerInfo,
     workspacePath: string,

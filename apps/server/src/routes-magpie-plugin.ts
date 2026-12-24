@@ -12,7 +12,7 @@ import type { MagpiePluginConfigPatch } from '@osmat/protocol';
 import { MagpieCloudClient, MagpieCloudError, describeFetchError } from '@osmat/plugins';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
-import { HttpPayloadError, hasSameUrlOrigin, readJsonBody, sendJson } from './routes-v2.js';
+import { HttpPayloadError, hasSameUrlOrigin, isMaskedApiKeyPlaceholder, readJsonBody, sendJson } from './routes-v2.js';
 
 export interface MagpiePluginRouteContext {
   magpiePluginStore: MagpiePluginStore;
@@ -127,14 +127,16 @@ export async function handleMagpiePluginRoute(
   if ((method === 'PATCH' || method === 'PUT' || method === 'POST') && pathname === '/v1/plugins/magpie/config') {
     try {
       const body = await readJsonBody(req);
+      const rawApiKey = typeof body.apiKey === 'string' ? body.apiKey : '';
+      const rawCfSecret = typeof body.cfClientSecret === 'string' ? body.cfClientSecret : '';
       const patch: MagpiePluginConfigPatch = {
         ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
         ...(typeof body.reusePrimaryEndpoint === 'boolean' ? { reusePrimaryEndpoint: body.reusePrimaryEndpoint } : {}),
         ...(typeof body.baseUrl === 'string' ? { baseUrl: body.baseUrl } : {}),
-        ...(typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
+        ...(rawApiKey && !isMaskedApiKeyPlaceholder(rawApiKey) ? { apiKey: rawApiKey } : {}),
         ...(body.clearApiKey === true ? { clearApiKey: true } : {}),
         ...(typeof body.cfClientId === 'string' ? { cfClientId: body.cfClientId } : {}),
-        ...(typeof body.cfClientSecret === 'string' ? { cfClientSecret: body.cfClientSecret } : {}),
+        ...(rawCfSecret && !isMaskedApiKeyPlaceholder(rawCfSecret) ? { cfClientSecret: rawCfSecret } : {}),
         ...(body.clearCfSecret === true ? { clearCfSecret: true } : {}),
         ...(typeof body.pinnedAccount === 'string' ? { pinnedAccount: body.pinnedAccount } : {}),
         ...(Array.isArray(body.enabledMcpServers) ? { enabledMcpServers: body.enabledMcpServers as string[] } : {}),
@@ -163,18 +165,20 @@ export async function handleMagpiePluginRoute(
           ? (rawDraftBase !== undefined ? rawDraftBase : eff.baseUrl)
           : (rawDraftBase || eff.baseUrl);
     const sameOrigin = Boolean(targetBase && eff.baseUrl && hasSameUrlOrigin(targetBase, eff.baseUrl));
+    const rawProbeKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
     const targetKey = body.clearApiKey === true
       ? ''
-      : typeof body.apiKey === 'string' && body.apiKey.trim()
-        ? body.apiKey.trim()
+      : rawProbeKey && !isMaskedApiKeyPlaceholder(rawProbeKey)
+        ? rawProbeKey
         : (sameOrigin ? eff.apiKey : '');
     const targetCfId = typeof body.cfClientId === 'string' && body.cfClientId.trim()
       ? body.cfClientId.trim()
       : (sameOrigin ? eff.cfClientId : '');
+    const rawProbeCfSecret = typeof body.cfClientSecret === 'string' ? body.cfClientSecret.trim() : '';
     const targetCfSecret = body.clearCfSecret === true
       ? ''
-      : typeof body.cfClientSecret === 'string' && body.cfClientSecret.trim()
-        ? body.cfClientSecret.trim()
+      : rawProbeCfSecret && !isMaskedApiKeyPlaceholder(rawProbeCfSecret)
+        ? rawProbeCfSecret
         : (sameOrigin ? eff.cfClientSecret : '');
 
     try {
@@ -276,6 +280,7 @@ export async function handleMagpiePluginRoute(
         }
       } else {
         state.generation += 1;
+        state.cache.delete(cacheKey);
         state.inFlight.delete(cacheKey);
       }
       const capturedGeneration = state.generation;
