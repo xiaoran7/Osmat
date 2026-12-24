@@ -62,7 +62,7 @@ export interface PrepareRunWorkspaceResult {
   repoKey: string;
   mode: CollabDispatchMode;
   slotId?: string;
-  shellError?: (command: string) => string | undefined;
+  shellError?: (command: string, cwd?: string) => string | undefined;
   release: () => void;
 }
 
@@ -585,7 +585,8 @@ export async function handleCollabRoute(
       return true;
     }
     const id = resolveCanonicalRepoIdentity(authWs);
-    const result = runtime.arbiter.checkShellCommand({ runId, repoKey: id.repoKey, command });
+    const cwd = typeof body.cwd === 'string' ? body.cwd : undefined;
+    const result = runtime.arbiter.checkShellCommand({ runId, repoKey: id.repoKey, command, ...(cwd ? { cwd } : {}) });
     sendJson(res, result.allowed ? 200 : 409, { ok: result.allowed, ...result });
     return true;
   }

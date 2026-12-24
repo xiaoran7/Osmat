@@ -5,21 +5,20 @@ use osmat_win_driver::{
     verify_floor_job_kernel_reap, FloorJobCage, FloorJobVerificationResult,
 };
 use serde::Serialize;
-use std::collections::hash_map::RandomState;
 use std::env;
 use std::fs;
-use std::hash::{BuildHasher, Hasher};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-pub const SINGLE_INSTANCE_PORT: u16 = 4392;
+pub(crate) use crate::single_instance::generate_csprng_hex_token;
+
 const LOCAL_HUB_PORT: u16 = 4390;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static HUB_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -502,202 +501,6 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
     }
 }
 
-fn instance_token_path() -> PathBuf {
-    osmat_local_data_dir().join("instance.token")
-}
-
-fn is_valid_instance_token(s: &str) -> bool {
-    (32..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-#[cfg(windows)]
-#[link(name = "bcrypt")]
-extern "system" {
-    fn BCryptGenRandom(
-        h_algorithm: *mut core::ffi::c_void,
-        pb_buffer: *mut u8,
-        cb_buffer: u32,
-        dw_flags: u32,
-    ) -> i32;
-}
-
-fn fill_os_csprng_bytes(buf: &mut [u8]) -> bool {
-    #[cfg(windows)]
-    {
-        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-        let status = unsafe {
-            BCryptGenRandom(
-                core::ptr::null_mut(),
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        return status == 0;
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = buf;
-        false
-    }
-}
-
-pub(crate) fn generate_csprng_hex_token() -> String {
-    generate_instance_token()
-}
-
-fn generate_instance_token() -> String {
-    let mut bytes = [0u8; 16];
-    if fill_os_csprng_bytes(&mut bytes) {
-        let mut out = String::with_capacity(32);
-        for b in bytes {
-            use std::fmt::Write as _;
-            let _ = write!(&mut out, "{b:02x}");
-        }
-        return out;
-    }
-    let mut h1 = RandomState::new().build_hasher();
-    h1.write_u32(std::process::id());
-    h1.write_u128(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0),
-    );
-    let mut h2 = RandomState::new().build_hasher();
-    h2.write_usize(&h1 as *const _ as usize);
-    format!("{:016x}{:016x}", h1.finish(), h2.finish())
-}
-
-fn read_instance_token() -> Option<String> {
-    let raw = fs::read_to_string(instance_token_path()).ok()?;
-    let trimmed = raw.trim();
-    if is_valid_instance_token(trimmed) {
-        Some(trimmed.to_string())
-    } else {
-        None
-    }
-}
-
-pub fn load_or_create_instance_token() -> String {
-    if let Some(existing) = read_instance_token() {
-        return existing;
-    }
-    let token = generate_instance_token();
-    let dir = osmat_local_data_dir();
-    let _ = fs::create_dir_all(&dir);
-    let _ = fs::write(instance_token_path(), format!("{token}\n"));
-    token
-}
-
-fn parse_authenticated_ipc_line<'a>(line: &'a str, expected_token: &str) -> Option<&'a str> {
-    if expected_token.is_empty() {
-        return None;
-    }
-    let (cmd, rest) = line.trim().split_once(char::is_whitespace)?;
-    let provided = rest.trim();
-    if !constant_time_eq(provided.as_bytes(), expected_token.as_bytes()) {
-        return None;
-    }
-    if cmd.eq_ignore_ascii_case("SHOW")
-        || cmd.eq_ignore_ascii_case("QUIT")
-        || cmd.eq_ignore_ascii_case("PING")
-    {
-        Some(cmd)
-    } else {
-        None
-    }
-}
-
-fn send_authenticated_command_to_port(
-    port: u16,
-    cmd: &str,
-    token: &str,
-) -> Option<crate::window_lifecycle::SingleInstanceAck> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let timeout = Duration::from_millis(500);
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
-    let _ = stream.set_write_timeout(Some(timeout));
-    let _ = stream.set_read_timeout(Some(timeout));
-    let line = format!("{cmd} {token}\n");
-    if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
-        return None;
-    }
-    let mut ack = String::with_capacity(32);
-    let mut reader = BufReader::new(&stream).take(64);
-    if reader.read_line(&mut ack).is_err() {
-        return None;
-    }
-    crate::window_lifecycle::parse_single_instance_ack(&ack)
-}
-
-pub fn send_single_instance_command_with_ack(
-    cmd: &str,
-) -> Option<crate::window_lifecycle::SingleInstanceAck> {
-    let token = read_instance_token()?;
-    send_authenticated_command_to_port(SINGLE_INSTANCE_PORT, cmd, &token)
-}
-
-pub fn send_single_instance_command(cmd: &str) -> bool {
-    send_single_instance_command_with_ack(cmd).is_some()
-}
-
-pub fn spawn_coalesced_instance_listener<S, Q>(
-    listener: TcpListener,
-    expected_token: String,
-    mut on_show: S,
-    on_quit: Q,
-) where
-    S: FnMut() + Send + 'static,
-    Q: FnOnce() + Send + 'static,
-{
-    let (show_tx, show_rx) = mpsc::sync_channel::<()>(1);
-    thread::spawn(move || {
-        while show_rx.recv().is_ok() {
-            on_show();
-        }
-    });
-
-    thread::spawn(move || {
-        let io_timeout = Some(Duration::from_millis(500));
-        for incoming in listener.incoming() {
-            let Ok(mut stream) = incoming else { continue };
-            let _ = stream.set_read_timeout(io_timeout);
-            let _ = stream.set_write_timeout(io_timeout);
-            let mut line = String::with_capacity(64);
-            let mut reader = BufReader::new(&stream).take(128);
-            if reader.read_line(&mut line).is_err() {
-                continue;
-            }
-            let Some(cmd) = parse_authenticated_ipc_line(&line, &expected_token) else {
-                continue;
-            };
-            let ack = crate::window_lifecycle::format_single_instance_ack(std::process::id());
-            let _ = stream.write_all(ack.as_bytes());
-            let _ = stream.flush();
-
-            if cmd.eq_ignore_ascii_case("QUIT") {
-                on_quit();
-                break;
-            }
-            if cmd.eq_ignore_ascii_case("SHOW") {
-                let _ = show_tx.try_send(());
-            }
-        }
-    });
-}
-
 pub fn cached_verify_floor_job() -> FloorJobVerificationResult {
     static CACHE: OnceLock<Mutex<Option<(Instant, FloorJobVerificationResult)>>> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new(None));
@@ -716,51 +519,6 @@ pub fn cached_verify_floor_job() -> FloorJobVerificationResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn authenticated_ipc_parser_enforces_token_and_command_allowlist() {
-        let tok = generate_instance_token();
-        assert!(is_valid_instance_token(&tok));
-
-        assert_eq!(parse_authenticated_ipc_line(&format!("SHOW {tok}\n"), &tok), Some("SHOW"));
-        assert_eq!(parse_authenticated_ipc_line(&format!("quit {tok}\r\n"), &tok), Some("quit"));
-        assert_eq!(parse_authenticated_ipc_line("SHOW\n", &tok), None);
-        assert_eq!(parse_authenticated_ipc_line("SHOW wrongtoken\n", &tok), None);
-        assert_eq!(parse_authenticated_ipc_line(&format!("EXEC {tok}\n"), &tok), None);
-    }
-
-    #[test]
-    fn non_osmat_port_occupant_fails_handshake_instead_of_false_positive() {
-        let fake_server = TcpListener::bind("127.0.0.1:0").expect("ephemeral bind");
-        let port = fake_server.local_addr().expect("local_addr").port();
-        let server_thread = thread::spawn(move || {
-            if let Ok((mut conn, _)) = fake_server.accept() {
-                let _ = conn.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
-            }
-        });
-
-        let tok = generate_instance_token();
-        assert_eq!(send_authenticated_command_to_port(port, "SHOW", &tok), None);
-        let _ = server_thread.join();
-    }
-
-    #[test]
-    fn authenticated_ipc_listener_returns_host_pid_and_rejects_wrong_token() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral bind");
-        let port = listener.local_addr().expect("local_addr").port();
-        let tok = generate_instance_token();
-        spawn_coalesced_instance_listener(listener, tok.clone(), || {}, || {});
-
-        assert_eq!(send_authenticated_command_to_port(port, "PING", "wrongtoken"), None);
-        let ack = send_authenticated_command_to_port(port, "PING", &tok);
-        assert_eq!(
-            ack,
-            Some(crate::window_lifecycle::SingleInstanceAck {
-                host_pid: Some(std::process::id())
-            })
-        );
-        assert!(send_authenticated_command_to_port(port, "QUIT", &tok).is_some());
-    }
 
     #[test]
     fn health_probe_verifies_osmat_and_ok_in_response_body() {

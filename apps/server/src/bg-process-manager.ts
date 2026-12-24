@@ -287,7 +287,7 @@ export async function stopAllBackgroundProcesses(): Promise<void> {
 export function buildBgProcessToolsRuntime(options: {
   workspaceRoot: string;
   manager?: BackgroundProcessManager;
-  shellError?: (command: string) => string | undefined;
+  shellError?: (command: string, cwd?: string) => string | undefined;
   readonly?: boolean;
 }): {
   runtimeId: string;
@@ -321,12 +321,13 @@ export function buildBgProcessToolsRuntime(options: {
     const action = typeof call.input.action === 'string' ? call.input.action.trim() : '';
     const command = String(call.input.command ?? '');
     if (action === 'start') {
-      const error = options.shellError?.(command);
+      const cwd = typeof call.input.cwd === 'string' ? call.input.cwd : undefined;
+      const error = options.shellError?.(command, cwd);
       if (error) return { ok: false, isError: true, content: JSON.stringify({ ok: false, error }) };
       const res = manager.startTask({
         workspaceRoot: options.workspaceRoot,
         command,
-        cwd: typeof call.input.cwd === 'string' ? call.input.cwd : undefined,
+        cwd,
         label: typeof call.input.label === 'string' ? call.input.label : undefined,
       });
       return { ok: res.ok, isError: !res.ok, content: JSON.stringify(res) };
