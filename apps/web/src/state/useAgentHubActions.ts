@@ -21,11 +21,14 @@ import {
   applyAcceptedTurnStartToSessions,
   applyDispatchOutcomeToOptimisticPrompt,
   buildLaunchWorkspaceCommands,
+  buildResolvedCandidateSession,
   buildSendPromptCommand,
   canApplyTurnStart,
   createOptimisticCandidateSession,
   executeUnknownOutcomeRetry,
   isUnknownOutcomeError,
+  reconcileUnknownCandidateConnect,
+  resolveCandidateConnectCommand,
   retainUnreconciled,
   upsertCandidateSession,
 } from '../lib/remoteCommandRetry';
@@ -137,6 +140,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   const [commands, setCommands] = useState<PendingCommand[]>([]);
   const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
   const retryingPromptIdsRef = useRef<Set<string>>(new Set());
+  const candidateCmdIdsRef = useRef<Map<string, string>>(new Map());
   const fallbackConnectionEpochRef = useRef<number>(0);
   const activeConnectionEpochRef = connectionEpochRef ?? fallbackConnectionEpochRef;
   const activeCommands = commands.filter(item =>
@@ -147,6 +151,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     setResolvingIds((prev) => (prev.size === 0 ? prev : new Set()));
     setLaunchingKey(null);
     retryingPromptIdsRef.current.clear();
+    candidateCmdIdsRef.current.clear();
   }, []);
   const dispatch = useCallback((...args: Parameters<typeof dispatchRemoteCommand>) => {
     const [runnerId, hubSessionId, , command, id] = args;
@@ -318,38 +323,33 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       opts?.onOptimisticOpen?.(runner.id, targetHubId);
 
       let succeeded = false;
+      const candCmdKey = `${runner.id}::${targetHubId}`;
+      const connectCmdId = candidateCmdIdsRef.current.get(candCmdKey) ?? makeClientCmdId();
+      candidateCmdIdsRef.current.set(candCmdKey, connectCmdId);
       try {
         const res = await dispatchRemoteCommand(
-          runner.id,
-          targetHubId,
-          runner.hostGeneration,
-          plan.command ?? {
-            action: 'connect',
-            mode: 'preview',
-            workspace_path: resolveWireWorkspaceId(cand.workspacePath, runner),
-            provider_session_id: cand.providerSessionId,
-            sandbox: 'read-only',
-            approval_policy: 'untrusted',
-          },
+          runner.id, targetHubId, runner.hostGeneration,
+          resolveCandidateConnectCommand(plan.command, cand, runner),
+          connectCmdId,
         );
         if (connEpoch !== activeConnectionEpochRef.current) return null;
-        if (res.ok) {
+        const reconciled = !res.ok && isUnknownOutcomeError(res.errorCode)
+          ? await reconcileUnknownCandidateConnect({ runnerId: runner.id, hubSessionId: targetHubId, clientCmdId: connectCmdId })
+          : null;
+        if (connEpoch !== activeConnectionEpochRef.current) return null;
+        if (res.ok || reconciled?.status === 'reconciled') {
+          candidateCmdIdsRef.current.delete(candCmdKey);
           succeeded = true;
           triggerTactileFeedback('confirm');
-          const receiptBinding = res.data?.receipt?.result?.binding;
-          const authoritativeHubId =
-            (typeof receiptBinding?.hub_session_id === 'string' && receiptBinding.hub_session_id) ||
-            (typeof res.data?.hub_session_id === 'string' && res.data.hub_session_id) ||
-            targetHubId;
-          const resolvedSession: RemoteSessionInfo = {
-            ...initialOptimisticSession,
-            hubSessionId: authoritativeHubId,
-            workspacePath: resolveWireWorkspaceId(receiptBinding?.workspace_path || cand.workspacePath, runner),
-            executionState: receiptBinding?.execution_state || cand.executionState || 'idle',
-            controlConnected: Boolean(receiptBinding?.control_connected),
-          };
+          const { authoritativeHubId, resolvedSession } = buildResolvedCandidateSession({
+            initial: initialOptimisticSession,
+            runner,
+            cand,
+            targetHubId,
+            receiptBinding: reconciled?.status === 'reconciled' ? reconciled.binding : res.data?.receipt?.result?.binding,
+            responseHubSessionId: res.data?.hub_session_id,
+          });
           setSessions((prev) => upsertCandidateSession(prev, resolvedSession, targetHubId, candPidLower));
-          // Guard against rapid-click races: only navigate if user hasn't clicked another session meanwhile
           if (navEpoch !== navigationEpochRef.current) {
             timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 700);
             return null;
@@ -363,7 +363,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 700);
           return authoritativeHubId;
         }
-        // Roll back temporary optimistic entry on failure
+        if (!isUnknownOutcomeError(res.errorCode) || reconciled?.status === 'failed') candidateCmdIdsRef.current.delete(candCmdKey);
         setSessions((prev) => prev.filter((s) => !(s.runnerId === runner.id && s.hubSessionId === targetHubId)));
         if (navEpoch === navigationEpochRef.current) {
           setActiveTarget((prev) => (prev && prev.runnerId === runner.id && prev.hubSessionId === targetHubId ? null : prev));
@@ -600,26 +600,26 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         const epoch = navigationEpochRef.current;
         const startedAt = Date.now();
         const hostGen = found.retryCommand?.hostGeneration ?? activeSession.hostGeneration;
-        const outcome = await executeUnknownOutcomeRetry({
-          prompt: found,
-          inFlightIds: retryingPromptIdsRef.current,
-          setOptimisticPrompts,
-          refreshActiveHistory,
-          dispatchCommand: dispatch,
-          onHaptic: triggerTactileFeedback,
-          onToast: (message) => onToastRef.current(message),
-          onResentAccepted: (turnId) => {
-            if (found.acquireControl) {
-              if (epoch === navigationEpochRef.current) {
-                setControlPhase(p => p === 'interrupting' ? p : transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
-              }
-              setSessions(prev => applyAcceptedTurnStartToSessions(prev, found.runnerId, found.hubSessionId, hostGen, startedAt, turnId, canApplyTurnStart));
+        const onAccepted = (turnId?: string) => {
+          if (found.acquireControl) {
+            if (epoch === navigationEpochRef.current) {
+              setControlPhase(p => p === 'interrupting' ? p : transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
             }
-            timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 600);
-          },
+            setSessions(prev => applyAcceptedTurnStartToSessions(prev, found.runnerId, found.hubSessionId, hostGen, startedAt, turnId, canApplyTurnStart));
+          }
+          timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 600);
+        };
+        const outcome = await executeUnknownOutcomeRetry({
+          prompt: found, inFlightIds: retryingPromptIdsRef.current, setOptimisticPrompts, refreshActiveHistory,
+          dispatchCommand: dispatch, onHaptic: triggerTactileFeedback, onToast: (message) => onToastRef.current(message),
+          onResentAccepted: onAccepted, onReconciled: onAccepted,
         });
         if (outcome === 'reconciled' || outcome === 'resent_ok') return true;
-        if (outcome === 'resent_failed' || outcome === 'locked') return false;
+        if (outcome === 'fallback') {
+          void refreshActiveHistory(true);
+          onToastRef.current(found.errorMessage ?? '执行结果未知，请先核对对话，避免重复发送。');
+        }
+        return false;
       }
       retryingPromptIdsRef.current.add(optimisticId);
       try {
@@ -737,17 +737,18 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           answer,
         });
         if (epoch !== activeConnectionEpochRef.current) return false;
-        if (res.ok || res.errorCode === 'question_unconfirmed' || res.errorCode === 'command_outcome_unknown') {
+        const staleRace = !res.ok && res.errorCode === 'question_not_pending';
+        if (res.ok || staleRace || res.errorCode === 'question_unconfirmed' || res.errorCode === 'command_outcome_unknown') {
           timersRef.current.schedule(`question:${rid}`, () => {
             void refreshSnapshot({ silent: true, forceHello: true });
             void refreshActiveHistory(false, { background: true });
           }, 500);
         }
-        if (res.ok) {
+        if (res.ok || staleRace) {
           succeeded = true;
-          triggerTactileFeedback('confirm');
+          triggerTactileFeedback(staleRace ? 'light' : 'confirm');
           setGlobalQuestions(prev => removeQuestion(prev, rid, question.questionId, q => questionAttemptKey(rid, q) === guardKey));
-          onToastRef.current('已回复远端提问');
+          onToastRef.current(staleRace ? '该提问已在其他端处理或已失效' : '已回复远端提问');
           return true;
         }
         triggerTactileFeedback('reject');
