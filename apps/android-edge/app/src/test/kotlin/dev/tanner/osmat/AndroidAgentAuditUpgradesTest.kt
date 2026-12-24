@@ -212,9 +212,11 @@ class AndroidAgentAuditUpgradesTest {
         val gemini = body(PhoneDirectWireClient.WireProtocol.GEMINI)["contents"]!!.jsonArray
         val model = gemini.first { it.jsonObject["role"]?.jsonPrimitive?.content == "model" }.jsonObject
         assertEquals("signed-a", model["parts"]!!.jsonArray[0].jsonObject["thoughtSignature"]!!.jsonPrimitive.content)
-        val outputs = gemini.last().jsonObject["parts"]!!.jsonArray
-        assertEquals(listOf("a", "b"), outputs.take(2).map { it.jsonObject["functionResponse"]!!.jsonObject["id"]!!.jsonPrimitive.content })
-        assertTrue(outputs[2].jsonObject.containsKey("inlineData"))
+        val fnTurn = gemini[gemini.size - 2].jsonObject["parts"]!!.jsonArray
+        assertEquals(listOf("a", "b"), fnTurn.map { it.jsonObject["functionResponse"]!!.jsonObject["id"]!!.jsonPrimitive.content })
+        val visualTurn = gemini.last().jsonObject["parts"]!!.jsonArray
+        assertTrue(visualTurn.any { it.jsonObject.containsKey("inlineData") })
+        assertTrue(visualTurn.any { it.jsonObject["text"]?.jsonPrimitive?.content == "steer" })
         val claude = body(PhoneDirectWireClient.WireProtocol.MESSAGES)["messages"]!!.jsonArray
         val tail = claude.last().jsonObject["content"]!!.jsonArray
         assertTrue(tail.last().jsonObject.containsKey("cache_control"))
