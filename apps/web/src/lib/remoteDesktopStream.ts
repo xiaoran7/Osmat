@@ -137,6 +137,8 @@ export class DesktopStream {
   private streamId = '';
   private connection: AbortController | null = null;
   private config: DesktopStreamConfig;
+  /** What the current connection asked for when it opened. */
+  private openedConfig: DesktopStreamConfig;
   private inputs: RunnerDesktopInputPayload[] = [];
   private inputInFlight = false;
   private ackInFlight = false;
@@ -159,7 +161,7 @@ export class DesktopStream {
   private gotPicture = false;
 
   constructor(private readonly opts: DesktopStreamOptions) {
-    this.config = opts.config;
+    this.config = this.openedConfig = opts.config;
   }
 
   async run(): Promise<DesktopStreamOutcome> {
@@ -197,11 +199,12 @@ export class DesktopStream {
     }
   }
 
-  sendInput(input: RunnerDesktopInputPayload): void {
-    // While reconnecting nothing can be delivered; replaying it later would act on a changed screen.
-    if (!this.streamId) return;
+  /** Returns false while reconnecting: replaying input later would act on a changed screen. */
+  sendInput(input: RunnerDesktopInputPayload): boolean {
+    if (!this.streamId) return false;
     enqueueDesktopInput(this.inputs, input);
     this.flushInputs();
+    return true;
   }
 
   updateConfig(patch: Partial<DesktopStreamConfig>): void {
@@ -219,6 +222,7 @@ export class DesktopStream {
     document.addEventListener('visibilitychange', onVisibility);
     let watchdog = window.setTimeout(() => connection.abort('open_timeout'), OPEN_TIMEOUT_MS);
     try {
+      this.openedConfig = this.config;
       const query = new URLSearchParams(Object.entries(this.config).map(([key, value]) => [key, String(value)]));
       const url = resolveHubApiUrl(`${this.basePath()}?${query}`);
       const res = await fetch(url, withAndroidLoopbackAuth(url, { signal, cache: 'no-store' }));
@@ -279,8 +283,11 @@ export class DesktopStream {
   }
 
   private acceptMeta(meta: Record<string, unknown>): string | null {
-    if (meta.type === 'stream') this.streamId = String(meta.stream_id);
-    else if (meta.type === 'config') {
+    if (meta.type === 'stream') {
+      this.streamId = String(meta.stream_id);
+      // The window or quality may have changed while the stream was opening.
+      if (this.config !== this.openedConfig) void this.post({ config: this.config });
+    } else if (meta.type === 'config') {
       this.decoderConfig = {
         codec: String(meta.codec),
         codedWidth: Number(meta.width),

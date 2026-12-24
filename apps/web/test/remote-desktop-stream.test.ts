@@ -59,40 +59,67 @@ describe('desktop stream input queue', () => {
 describe('desktop stream control path', () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  it('reconnects when an ack is lost instead of leaving the picture frozen', async () => {
+  const options = (signal: AbortSignal) => {
+    const noop = () => undefined;
+    return {
+      runnerId: 'desk', signal, config: { hwnd: 7, max_width: 1280, fps: 60 }, getCanvas: () => null,
+      onReady: noop, onReconnecting: noop, onStats: noop, onInputError: noop, onWindowLost: noop,
+    };
+  };
+
+  function stubBrowser(onFetch: (method: string, init: RequestInit) => Response): void {
     const page = { addEventListener: () => undefined, removeEventListener: () => undefined };
     vi.stubGlobal('window', { ...page, setTimeout, clearTimeout, location: new URL('http://localhost/') });
     vi.stubGlobal('document', { ...page, hidden: false });
     vi.stubGlobal('cancelAnimationFrame', () => undefined);
     vi.stubGlobal('VideoDecoder', class {});
     vi.stubGlobal('EncodedVideoChunk', class {});
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => onFetch(init.method ?? 'GET', init));
+  }
+
+  /** Stays open until the connection is aborted. */
+  function openStream(init: RequestInit, ...records: Uint8Array[]): Response {
+    const meta = [...new TextEncoder().encode(JSON.stringify({ type: 'stream', stream_id: 'dst_1' }))];
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        init.signal?.addEventListener('abort', () => controller.error(new Error('aborted')));
+        for (const bytes of [wire(0, 0, 0, meta), ...records]) controller.enqueue(bytes);
+      },
+    });
+    return new Response(body, { headers: { 'content-type': 'application/octet-stream' } });
+  }
+
+  it('reconnects when an ack is lost instead of leaving the picture frozen', async () => {
     const abort = new AbortController();
     const methods: string[] = [];
-    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
-      const method = init.method ?? 'GET';
+    stubBrowser((method, init) => {
       methods.push(method);
       if (method === 'POST') return new Response('{}', { status: 502 });
-      if (methods.length > 1) {
-        abort.abort();
-        throw new Error('aborted');
-      }
-      const meta = [...new TextEncoder().encode(JSON.stringify({ type: 'stream', stream_id: 'dst_1' }))];
-      // Stays open: only the control path is broken.
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          init.signal?.addEventListener('abort', () => controller.error(new Error('aborted')));
-          controller.enqueue(wire(0, 0, 0, meta));
-          controller.enqueue(wire(2, 1, 1_000, [1]));
-        },
-      });
-      return new Response(body, { headers: { 'content-type': 'application/octet-stream' } });
+      if (methods.length === 1) return openStream(init, wire(2, 1, 1_000, [1]));
+      abort.abort();
+      throw new Error('aborted');
     });
-    const noop = () => undefined;
-    const stream = new DesktopStream({
-      runnerId: 'desk', signal: abort.signal, config: { hwnd: 0, max_width: 1280, fps: 60 }, getCanvas: () => null,
-      onReady: noop, onReconnecting: noop, onStats: noop, onInputError: noop, onWindowLost: noop,
-    });
-    expect(await stream.run()).toEqual({ kind: 'aborted' });
+    expect(await new DesktopStream(options(abort.signal)).run()).toEqual({ kind: 'aborted' });
     expect(methods).toEqual(['GET', 'POST', 'GET']);
+  });
+
+  it('applies a window switch made while the stream was opening and rejects input until then', async () => {
+    const abort = new AbortController();
+    const posts: unknown[] = [];
+    let accepted: boolean | undefined;
+    stubBrowser((method, init) => {
+      if (method === 'POST') {
+        posts.push(JSON.parse(String(init.body)));
+        abort.abort();
+        return new Response('{}');
+      }
+      accepted = stream.sendInput({ kind: 'text', text: 'hi' });
+      stream.updateConfig({ hwnd: 0 });
+      return openStream(init);
+    });
+    const stream = new DesktopStream(options(abort.signal));
+    await stream.run();
+    expect(accepted).toBe(false);
+    expect(posts).toEqual([{ config: { hwnd: 0, max_width: 1280, fps: 60 } }]);
   });
 });
