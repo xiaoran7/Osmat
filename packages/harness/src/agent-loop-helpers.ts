@@ -395,6 +395,9 @@ export function validateToolCallArguments(call: WireToolCall, schema?: WireToolS
     if (spec.type === 'number' && (typeof val !== 'number' || !Number.isFinite(val))) {
       return `Argument "${key}" for tool "${call.name}" must be a finite number.`;
     }
+    if (spec.type === 'integer' && (typeof val !== 'number' || !Number.isInteger(val))) {
+      return `Argument "${key}" for tool "${call.name}" must be an integer.`;
+    }
     if (spec.type === 'boolean' && typeof val !== 'boolean') {
       return `Argument "${key}" for tool "${call.name}" must be a boolean.`;
     }
