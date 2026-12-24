@@ -382,18 +382,14 @@ internal class LoopbackV2Routes(
             }
 
             method == "GET" && path == "/v1/workspaces/files" -> {
-                val rootDir = posixShell.workspaceRoot.apply { mkdirs() }.canonicalFile
-                val rootPrefix = rootDir.path + File.separator
-                fun resolveConfined(rel: String): File? {
-                    val clean = rel.trim().replace('\\', '/').trimStart('/')
-                    if (clean.split('/').any { it == ".." }) return null
-                    val target = if (clean.isEmpty()) rootDir else File(rootDir, clean)
-                    val canon = runCatching { target.canonicalFile }.getOrNull() ?: return null
-                    return if (canon.path == rootDir.path || canon.path.startsWith(rootPrefix)) canon else null
+                val rootDir = WorkspacePathGuard.canonicalizeRoot(posixShell.workspaceRoot) ?: run {
+                    respond(500, """{"ok":false,"error":"workspace_root_unavailable"}""")
+                    return true
                 }
+                val rootPrefix = WorkspacePathGuard.rootPrefix(rootDir)
                 val readFile = req.query["readFile"].orEmpty()
                 if (readFile.isNotBlank()) {
-                    val file = resolveConfined(readFile)
+                    val (file, _) = WorkspacePathGuard.resolveWorkspacePath(posixShell.workspaceRoot, readFile, allowRoot = false)
                     if (file == null || !file.isFile) {
                         respond(404, """{"ok":false,"path":"","content":"文件不存在或超出工作区范围","truncated":false}""")
                         return true
@@ -416,23 +412,27 @@ internal class LoopbackV2Routes(
                     }.toString())
                     return true
                 }
-                val subDir = resolveConfined(req.query["subPath"].orEmpty())
+                val (subDir, _) = WorkspacePathGuard.resolveWorkspacePath(posixShell.workspaceRoot, req.query["subPath"].orEmpty(), allowRoot = true)
                 if (subDir == null || !subDir.isDirectory) {
                     respond(400, """{"ok":false,"files":[]}""")
                     return true
                 }
                 val items = subDir.listFiles().orEmpty()
-                    .filter { !it.name.startsWith(".osmat-tmp") }
-                    .sortedWith(compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase() })
+                    .mapNotNull { item -> WorkspacePathGuard.resolveConfinedChild(rootDir, item)?.let { item to it } }
+                    .sortedWith(
+                        compareByDescending<Pair<File, WorkspacePathGuard.ConfinedChild>> { it.second.canonicalFile.isDirectory }
+                            .thenBy { it.first.name.lowercase() },
+                    )
                     .take(200)
                 val filesJson = buildJsonArray {
-                    for (item in items) {
-                        val rel = item.canonicalFile.path.removePrefix(rootPrefix).replace('\\', '/')
+                    for ((item, confined) in items) {
+                        val canon = confined.canonicalFile
+                        val isDir = canon.isDirectory
                         add(buildJsonObject {
                             put("name", item.name)
-                            put("path", rel)
-                            put("isDir", item.isDirectory)
-                            put("sizeBytes", if (item.isDirectory) 0L else item.length())
+                            put("path", confined.relativePath)
+                            put("isDir", isDir)
+                            put("sizeBytes", if (isDir) 0L else canon.length())
                         })
                     }
                 }

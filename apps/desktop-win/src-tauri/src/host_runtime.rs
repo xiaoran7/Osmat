@@ -291,6 +291,10 @@ fn summarize_hub_boot_log(raw: &str) -> Option<String> {
     }
 }
 
+fn should_arm_hub_watchdog_after_failed_boot(stop_requested: bool, runtime_missing: bool) -> bool {
+    !stop_requested && !runtime_missing
+}
+
 pub fn ensure_local_hub_online() -> LocalHubBootStatus {
     let _boot_guard = hub_boot_lock().lock().unwrap_or_else(|e| e.into_inner());
     let hub_token = crate::hub_auth::local_hub_api_token().to_string();
@@ -299,6 +303,12 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
     }
     if is_local_hub_healthy(1200) {
         if !crate::hub_auth::verify_local_hub_token_accepted(LOCAL_HUB_PORT, &hub_token, 800) {
+            if should_arm_hub_watchdog_after_failed_boot(
+                HUB_STOP_REQUESTED.load(Ordering::SeqCst),
+                false,
+            ) {
+                crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
+            }
             return LocalHubBootStatus {
                 ok: false,
                 healthy: true,
@@ -490,6 +500,13 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
         last_err = tail.unwrap_or_else(|| "Local hub did not become healthy on :4390 within 8s".to_string());
     }
 
+    if should_arm_hub_watchdog_after_failed_boot(
+        HUB_STOP_REQUESTED.load(Ordering::SeqCst),
+        false,
+    ) {
+        crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
+    }
+
     LocalHubBootStatus {
         ok: false,
         healthy: false,
@@ -550,5 +567,13 @@ mod tests {
         assert!(parse_node_version_supports_use_env_proxy("v22.16.0"));
         assert!(!parse_node_version_supports_use_env_proxy("v22.13.0"));
         assert!(!parse_node_version_supports_use_env_proxy("v20.18.1"));
+    }
+
+    #[test]
+    fn failed_boot_watchdog_guard_arms_only_for_transient_failures() {
+        assert!(should_arm_hub_watchdog_after_failed_boot(false, false));
+        assert!(!should_arm_hub_watchdog_after_failed_boot(true, false));
+        assert!(!should_arm_hub_watchdog_after_failed_boot(false, true));
+        assert!(!should_arm_hub_watchdog_after_failed_boot(true, true));
     }
 }

@@ -28,6 +28,7 @@ import {
 } from '../utils/overlayBackStack';
 import { syncDesktopWindowTheme } from '../utils/tauriHostBridge';
 import { useBottomSheetPhysics } from '../utils/useBottomSheetPhysics';
+import { useNativeModalDialog } from '../utils/useNativeModalDialog';
 import { DetailHelpToggletip } from './DetailHelpTip';
 import { useHoverTooltip } from './HoverTooltip';
 import { IconChevronRight, IconClose, IconMoon, IconSun } from './Icons';
@@ -517,63 +518,7 @@ export function ModalDialog({
 }) {
   const { t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    else if (!open && dialog.open) dialog.close();
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    return registerOverlayBackHandler(() => {
-      const dialog = dialogRef.current;
-      if (dialog?.open) dialog.close();
-      else onCloseRef.current();
-    });
-  }, [open]);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    const handleClose = () => onCloseRef.current();
-    dialog.addEventListener('close', handleClose);
-
-    let onPointerDown: ((event: PointerEvent) => void) | undefined;
-    let onClick: ((event: MouseEvent) => void) | undefined;
-    if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
-      let pointerDownOutside = false;
-      const isOutside = (clientX: number, clientY: number) => {
-        const rect = dialog.getBoundingClientRect();
-        return (
-          clientY < rect.top ||
-          clientY > rect.top + rect.height ||
-          clientX < rect.left ||
-          clientX > rect.left + rect.width
-        );
-      };
-      onPointerDown = (event: PointerEvent) => {
-        pointerDownOutside = event.target === dialog && isOutside(event.clientX, event.clientY);
-      };
-      onClick = (event: MouseEvent) => {
-        const shouldClose =
-          pointerDownOutside && event.target === dialog && isOutside(event.clientX, event.clientY);
-        pointerDownOutside = false;
-        if (shouldClose) dialog.close();
-      };
-      dialog.addEventListener('pointerdown', onPointerDown);
-      dialog.addEventListener('click', onClick);
-    }
-
-    return () => {
-      dialog.removeEventListener('close', handleClose);
-      if (onPointerDown) dialog.removeEventListener('pointerdown', onPointerDown);
-      if (onClick) dialog.removeEventListener('click', onClick);
-    };
-  }, []);
+  useNativeModalDialog(dialogRef, open, onClose);
 
   return (
     <dialog

@@ -302,6 +302,7 @@ export const DovetStage = memo(function DovetStage({
     }
   }, [dovetPlugin, messageKey, onBringToChat, store, isEn]);
 
+  const isStreamError = dovetPlugin.streamState === 'error';
   const statusText =
     dovetPlugin.streamState === 'live'
       ? (isEn ? 'Live WS' : '实时已连')
@@ -429,6 +430,32 @@ export const DovetStage = memo(function DovetStage({
 
         <div ref={streamRef} className="dovet-stream" role="log" aria-live="polite">
           <div className="dovet-stream-body">
+          {isStreamError && rawMessages.length > 0 ? (
+            <div className="dovet-stream-error-bar" role="alert">
+              <div className="dovet-stream-error-copy">
+                <strong>{isEn ? 'Dovet connection interrupted' : 'Dovet 实时连接已中断'}</strong>
+                <span>
+                  {isEn
+                    ? 'Showing loaded messages. Reconnect or check Dovet Settings.'
+                    : '当前保留已加载记录，可重新连接或检查 Dovet 设置。'}
+                </span>
+              </div>
+              <div className="dovet-stream-error-actions">
+                <button
+                  type="button"
+                  className="dovet-act-btn is-primary"
+                  onClick={() => dovetPlugin.reconnectStream?.()}
+                >
+                  <IconRefresh size={13} />
+                  <span>{isEn ? 'Reconnect' : '重新连接'}</span>
+                </button>
+                <button type="button" className="dovet-act-btn" onClick={onOpenSettings}>
+                  <IconSliders size={13} />
+                  <span>{isEn ? 'Dovet Settings' : 'Dovet 设置'}</span>
+                </button>
+              </div>
+            </div>
+          ) : null}
           {hasMore ? (
             <div className="dovet-load-more">
               <button
@@ -451,6 +478,30 @@ export const DovetStage = memo(function DovetStage({
             <div className="dovet-skeleton-stack" aria-busy="true">
               <div className="dovet-skeleton-card" />
               <div className="dovet-skeleton-card is-short" />
+            </div>
+          ) : isStreamError && rawMessages.length === 0 ? (
+            <div className="dovet-empty dovet-empty-error" role="alert">
+              <div className="dovet-empty-mark"><IconDovet size={26} /></div>
+              <h3>{isEn ? 'Dovet Connection Error' : 'Dovet 连接异常'}</h3>
+              <p>
+                {isEn
+                  ? 'Unable to connect to the Dovet relay or verify your auth code. Reconnect to retry, or open Dovet Settings.'
+                  : '无法连接 Dovet 中继或鉴权码校验失败。请点击重新连接重试，或打开 Dovet 设置检查地址与鉴权码。'}
+              </p>
+              <div className="dovet-empty-actions">
+                <button
+                  type="button"
+                  className="dovet-act-btn is-primary"
+                  onClick={() => dovetPlugin.reconnectStream?.()}
+                >
+                  <IconRefresh size={13} />
+                  <span>{isEn ? 'Reconnect' : '重新连接'}</span>
+                </button>
+                <button type="button" className="dovet-act-btn" onClick={onOpenSettings}>
+                  <IconSliders size={13} />
+                  <span>{isEn ? 'Dovet Settings' : 'Dovet 设置'}</span>
+                </button>
+              </div>
             </div>
           ) : messages.length === 0 ? (
             <div className="dovet-empty">
