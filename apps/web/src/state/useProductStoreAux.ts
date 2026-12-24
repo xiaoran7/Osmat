@@ -7,6 +7,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { composerKey } from './composerPreferences';
 import { safeSetStorage } from '../utils/experienceContinuity';
+import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import type {
   CompiledSystemPrompt,
   DeclarativeMemoryState,
@@ -60,12 +61,14 @@ import {
   type AndroidSessionOverlay,
   mapAndroidRecordToSession,
   readLocalJson,
+  setDesktopHubToken,
   withAndroidLoopbackAuth,
 } from './productSseClient';
 import { fetchProductSkills } from './productSkillsApi';
 import { createBranchSwitcher, type BranchSwitcherHooks } from './productBranchSwitcher';
+import { pruneCachedSessionEntries, recordHydratedSession } from './productSessionTree';
 
-export { createBranchSwitcher, type BranchSwitcherHooks };
+export { createBranchSwitcher, pruneCachedSessionEntries, recordHydratedSession, type BranchSwitcherHooks };
 
 export const SIDEBAR_WIDTH_KEY = 'osmat-sidebar-width';
 export const SIDEBAR_COLLAPSED_KEY = 'osmat-sidebar-collapsed';
@@ -133,6 +136,63 @@ export function resolveActiveQueuedPrompt(
 ): string | null {
   if (!entry || !activeSessionId || entry.sessionId !== activeSessionId) return null;
   return entry.text;
+}
+
+export interface LocalSessionRestoreResolution {
+  session: PersistentChatSession | null;
+  source: 'query' | 'persisted' | null;
+  keepPending: boolean;
+}
+
+export function resolveBootstrapLocalSession(params: {
+  sessions: readonly PersistentChatSession[];
+  querySessionId?: string | null;
+  pendingSessionId?: string | null;
+  deletedSessionIds?: ReadonlySet<string>;
+  connectionMode: ConnectionRuntimeMode;
+  sessionsUnavailable?: boolean;
+}): LocalSessionRestoreResolution {
+  const { sessions, deletedSessionIds, connectionMode, sessionsUnavailable } = params;
+  const queryId = params.querySessionId?.trim() || '';
+  const pendingId = params.pendingSessionId?.trim() || '';
+  const isDeleted = (id: string) => Boolean(deletedSessionIds?.has(id));
+  const deferred = Boolean(sessionsUnavailable) || connectionMode === 'browser-local';
+  if (queryId && !isDeleted(queryId)) {
+    const found = sessions.find((s) => s.sessionId === queryId);
+    if (found) return { session: found, source: 'query', keepPending: false };
+    if (deferred) return { session: null, source: null, keepPending: Boolean(pendingId) };
+  }
+  if (pendingId && !isDeleted(pendingId)) {
+    const found = sessions.find((s) => s.sessionId === pendingId);
+    if (found) {
+      return found.archived
+        ? { session: null, source: null, keepPending: false }
+        : { session: found, source: 'persisted', keepPending: false };
+    }
+    if (deferred) return { session: null, source: null, keepPending: true };
+  }
+  return { session: null, source: null, keepPending: false };
+}
+
+export function useDesktopLocalHubWakeup(
+  connectionMode: ConnectionRuntimeMode,
+  refreshBootstrap: () => Promise<void>,
+): void {
+  useEffect(() => {
+    if (!isTauriDesktopHost() || connectionMode !== 'browser-local') return;
+    let cancelled = false;
+    const wakeAndRefresh = async () => {
+      const st = await ensureDesktopLocalHub();
+      const tok = st?.apiToken || st?.api_token;
+      if (tok) setDesktopHubToken(tok);
+      if (!cancelled) await refreshBootstrap();
+    };
+    const timers = [400, 1_100, 2_400, 4_800].map((delay) => window.setTimeout(() => { void wakeAndRefresh(); }, delay));
+    return () => {
+      cancelled = true;
+      for (const id of timers) window.clearTimeout(id);
+    };
+  }, [connectionMode, refreshBootstrap]);
 }
 
 export function upsertDeduplicatedToast(
@@ -306,49 +366,6 @@ export function registerWakeFreshnessListeners(params: {
     window.removeEventListener('online', onWake);
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onWake);
   };
-}
-
-const MAX_RETAINED_SESSION_ENTRIES = 10;
-
-/** Records a session as recently opened/hydrated (mutates caller-owned ref array outside React state updaters). */
-export function recordHydratedSession(lruOrder: string[], sessionId: string): void {
-  const idx = lruOrder.indexOf(sessionId);
-  if (idx >= 0) lruOrder.splice(idx, 1);
-  lruOrder.push(sessionId);
-  if (lruOrder.length > 64) lruOrder.splice(0, lruOrder.length - 64);
-}
-
-/** Pure helper keeping full message arrays for the active, streaming, and 10 most recent hydrated sessions (metadata preserved). */
-export function pruneCachedSessionEntries(
-  lruOrder: readonly string[],
-  sessions: PersistentChatSession[],
-  activeId: string,
-  streamingId: string | null,
-  enabled: boolean,
-): PersistentChatSession[] {
-  if (!enabled || sessions.length <= MAX_RETAINED_SESSION_ENTRIES) return sessions;
-  const hydratedById = new Map<string, PersistentChatSession>();
-  for (const s of sessions) if (s.entries.length > 0) hydratedById.set(s.sessionId, s);
-  if (hydratedById.size <= MAX_RETAINED_SESSION_ENTRIES) return sessions;
-  const keep = new Set<string>([activeId]);
-  if (streamingId) keep.add(streamingId);
-  for (let i = lruOrder.length - 1; i >= 0 && keep.size < MAX_RETAINED_SESSION_ENTRIES; i -= 1) {
-    const sid = lruOrder[i]!;
-    if (hydratedById.has(sid)) keep.add(sid);
-  }
-  if (keep.size < MAX_RETAINED_SESSION_ENTRIES) {
-    for (const s of sessions) {
-      if (keep.size >= MAX_RETAINED_SESSION_ENTRIES) break;
-      if (s.entries.length > 0) keep.add(s.sessionId);
-    }
-  }
-  let changed = false;
-  const pruned = sessions.map((s) => {
-    if (s.entries.length === 0 || keep.has(s.sessionId)) return s;
-    changed = true;
-    return { ...s, entries: [] };
-  });
-  return changed ? pruned : sessions;
 }
 
 export function useProductStoreAux(params: {

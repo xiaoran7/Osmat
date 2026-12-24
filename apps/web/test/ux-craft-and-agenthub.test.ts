@@ -244,12 +244,14 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
     writePersistedStageState({
       stage: 'local',
       lastRemoteTarget: { runnerId: 'pc-1', hubSessionId: 'hub-9' },
+      lastLocalSessionId: null,
     });
     expect(readPersistedStageState()).toEqual({
       stage: 'local',
       lastRemoteTarget: { runnerId: 'pc-1', hubSessionId: 'hub-9' },
+      lastLocalSessionId: null,
     });
-    writePersistedStageState({ stage: 'magpie', hubSubView: 'workstations', lastRemoteTarget: null });
+    writePersistedStageState({ stage: 'magpie', lastRemoteTarget: null, lastLocalSessionId: null });
     expect(readPersistedStageState().stage).toBe('magpie');
 
     writeSessionDraft('local:sess-1', 'Unsent draft text');

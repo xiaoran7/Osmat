@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 桌面托盘重开本地对话连续性：在 `osmat.v25.stage-state`（`PersistedStageState`）中持久化 `lastLocalSessionId`（兼容缺失或非字符串旧载荷），并在 `useProductStoreAux.ts` 新增纯函数 `resolveBootstrapLocalSession` 按 `?session=` > 活跃未归档/未删除 `lastLocalSessionId` 恢复本地会话；冷启动期间保留待恢复 ID 跨越 `browser-local`/`sessionsUnavailable` 唤醒重试并按需触发 `loadHistory`，在新建对话（`openWelcome`）、归档/删除当前会话及切换网关（`saveGatewayBaseUrl`）时清零，避免回退欢迎页与跨网关串台。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。

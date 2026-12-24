@@ -88,7 +88,10 @@ export function App() {
   const settingsNavSeqRef = useRef(0);
 
   const openModelSettingsRef = useRef<() => void>(() => {});
-  const store = useProductStore({ onOpenModelSettings: () => openModelSettingsRef.current() });
+  const store = useProductStore({
+    onOpenModelSettings: () => openModelSettingsRef.current(),
+    initialLocalSessionId: initialStage.lastLocalSessionId,
+  });
   const inTauriHost = isTauriDesktopHost();
   const agentHub = useAgentHubStore({
     native: inTauriHost && localPageUrl(new URL(resolveHubApiUrl('/'), window.location.href).href) ? store : undefined,
@@ -202,8 +205,9 @@ export function App() {
     writePersistedStageState({
       stage: primaryStage,
       lastRemoteTarget: agentHub.activeTarget,
+      lastLocalSessionId: store.persistedLocalSessionId ?? null,
     });
-  }, [primaryStage, agentHub.activeTarget]);
+  }, [primaryStage, agentHub.activeTarget, store.persistedLocalSessionId]);
 
   useDocumentMetadata({
     locale: prefs.locale,
