@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Android 安全审批加固：调整 `OnDeviceAgentHelpers.evaluateToolApproval` 顺序，在检查 `sessionAllowedTools` 前先匹配 `HIGH_RISK_SHELL_RE`（`full`/`bypass` 策略仍免审），并在 `OnDeviceAgentRunner.runGuardedToolCall` 中禁止 `HIGH_RISK_SHELL_APPROVAL` 的 `allowInSession` 将工具写入会话白名单；补齐 `AndroidApprovalScopingTest` 回归单测。
+
 ### 2026-12-23 · 远端会话"连接中"卡死与工作站回执收敛
 
 - 远端指令四态语义与幂等核对：区分"请求未送达"（离线/`503 runner_offline`）、"结果未知"（`408`/`5xx`/网络抖动/`indeterminate` 回执）、"已执行"与"明确失败"；离线拦截盲目 POST 重发，未知回执在恢复或重试前先按原 `client_cmd_id` 查服务端 `commands[]` 与绑定状态，避免重复执行与生成新指令 ID。

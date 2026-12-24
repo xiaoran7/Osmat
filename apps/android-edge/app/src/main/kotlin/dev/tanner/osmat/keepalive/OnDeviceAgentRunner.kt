@@ -511,7 +511,9 @@ class OnDeviceAgentRunner(
                 val denied = dec.reason?.takeIf { it.isNotBlank() } ?: "用户拒绝执行工具 ${call.name}。"
                 return Triple("blocked", false, buildJsonObject { put("ok", false); put("code", "USER_DENIED_APPROVAL"); put("error", "[USER_DENIED_APPROVAL] $denied") }.toString())
             }
-            if (dec.allowInSession) sessionAllowedTools.add(call.name)
+            if (dec.allowInSession && approvalReq.code != "HIGH_RISK_SHELL_APPROVAL") {
+                sessionAllowedTools.add(call.name)
+            }
         }
         val currentJob = currentCoroutineContext()[Job]
         val isCancelled: () -> Boolean = {
