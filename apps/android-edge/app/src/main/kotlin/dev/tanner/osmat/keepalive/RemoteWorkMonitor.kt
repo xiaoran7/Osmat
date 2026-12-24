@@ -53,6 +53,15 @@ internal data class RemoteWork(
     val stopped get() = state in setOf("interrupted", "stopped", "cancelled", "canceled", "exited", "terminated")
 
     fun matchesTurn(otherTurn: String) = turnId.isBlank() || otherTurn.isBlank() || turnId == otherTurn
+
+    fun matchesSessionKey(sessionKey: String): Boolean {
+        val cleanKey = sessionKey.trim()
+        if (cleanKey.isEmpty() || hubSessionId.isBlank()) return false
+        if (key == cleanKey) return true
+        if (!cleanKey.startsWith("ah::")) return false
+        val targetHubSessionId = cleanKey.removePrefix("ah::").trim()
+        return targetHubSessionId.isNotEmpty() && hubSessionId == targetHubSessionId
+    }
 }
 
 internal class RemoteWorkMonitor(
@@ -175,17 +184,23 @@ internal class RemoteWorkMonitor(
     }
 
     fun finishFromPush(key: String, turnId: String, sentAtMs: Long) {
-        val work = watching[key] ?: return
-        if (!work.matchesTurn(turnId)) return
-        val skewToleranceMs = if (turnId.isNotBlank() && work.turnId == turnId) {
-            AgentHubFcmPayloadHandler.COMPLETION_CLOCK_SKEW_MS
-        } else {
-            0L
+        val cleanKey = key.trim()
+        if (cleanKey.isEmpty()) return
+        var changed = false
+        for ((watchedKey, work) in watching.entries.toList()) {
+            if (!work.matchesSessionKey(cleanKey)) continue
+            if (!work.matchesTurn(turnId)) continue
+            val skewToleranceMs = if (turnId.isNotBlank() && work.turnId == turnId) {
+                AgentHubFcmPayloadHandler.COMPLETION_CLOCK_SKEW_MS
+            } else {
+                0L
+            }
+            val minValidSentAtMs = (work.startedAtMs - skewToleranceMs).coerceAtLeast(0L)
+            if (sentAtMs > 0 && sentAtMs < minValidSentAtMs) continue
+            watching.remove(watchedKey)
+            changed = true
         }
-        val minValidSentAtMs = (work.startedAtMs - skewToleranceMs).coerceAtLeast(0L)
-        if (sentAtMs > 0 && sentAtMs < minValidSentAtMs) return
-        watching.remove(key)
-        sync()
+        if (changed) sync()
     }
 
     fun cancelApprovalFromPush(approvalId: String, sessionKey: String? = null) {
@@ -194,7 +209,7 @@ internal class RemoteWorkMonitor(
         val cleanSession = sessionKey?.trim().orEmpty()
         var changed = false
         for ((key, work) in watching.entries.toList()) {
-            if (cleanSession.isNotEmpty() && key != cleanSession) continue
+            if (cleanSession.isNotEmpty() && !work.matchesSessionKey(cleanSession)) continue
             if (work.approval?.id == cleanId) {
                 watching[key] = work.copy(
                     approval = null,
