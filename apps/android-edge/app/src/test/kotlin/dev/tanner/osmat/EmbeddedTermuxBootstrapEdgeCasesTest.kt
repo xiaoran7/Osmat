@@ -184,7 +184,8 @@ class EmbeddedTermuxBootstrapEdgeCasesTest {
                 append("quoted=\"/data/data/com.termux/files/usr/etc/apt\"\n")
                 append("single='/data/data/com.termux/cache/apt/archives'\n")
                 append("cache=/data/data/com.termux/cache/apt/archives\n")
-                append("printf '%s|%s|%s|%s' \"\$helper\" \"\$quoted\" \"\$single\" \"\$cache\"\n")
+                append("joined=/data/data/com.termux/files/usr/bin:/data/data/com.termux/files/usr/local/bin\n")
+                append("printf '%s|%s|%s|%s|%s' \"\$helper\" \"\$quoted\" \"\$single\" \"\$cache\" \"\$joined\"\n")
             }
             val zip = buildZip(
                 mapOf(
@@ -206,16 +207,36 @@ class EmbeddedTermuxBootstrapEdgeCasesTest {
             assertTrue(repaired.contains("\"$expectedPrefix/etc/apt\""))
             assertTrue(repaired.contains("'$expectedCache/apt/archives'"))
             assertTrue(repaired.contains("\"$expectedCache/apt/archives\""))
+            assertTrue(repaired.contains("\"$expectedPrefix/bin\":\"$expectedPrefix/local/bin\""))
 
             if (File.separatorChar == '/') {
                 val proc = ProcessBuilder("/bin/sh", pkg.absolutePath).redirectErrorStream(true).start()
                 val out = proc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
                 assertEquals("Repaired script must execute cleanly in /bin/sh: $out", 0, proc.waitFor())
                 assertEquals(
-                    "$expectedPrefix/bin/termux-setup-package-manager|$expectedPrefix/etc/apt|$expectedCache/apt/archives|$expectedCache/apt/archives",
+                    "$expectedPrefix/bin/termux-setup-package-manager|$expectedPrefix/etc/apt|$expectedCache/apt/archives|$expectedCache/apt/archives|$expectedPrefix/bin:$expectedPrefix/local/bin",
                     out,
                 )
             }
+
+            // Windows-style drive paths must preserve single backslashes both unquoted and double-quoted
+            val winPlain = EmbeddedTermuxBootstrap.rewriteStockTermuxPaths(
+                "#!/bin/sh\nsource /data/data/com.termux/files/usr/bin/pkg\ncache=/data/data/com.termux/cache/apt\n",
+                "C:\\Users\\dev\\files\\usr",
+                "C:\\Users\\dev\\cache",
+            )
+            assertTrue(winPlain.contains("source C:\\Users\\dev\\files\\usr/bin/pkg"))
+            assertTrue(winPlain.contains("cache=C:\\Users\\dev\\cache/apt"))
+            assertFalse("Windows path backslashes must not be double-escaped", winPlain.contains("\\\\"))
+
+            val winSpaced = EmbeddedTermuxBootstrap.rewriteStockTermuxPaths(
+                "#!/bin/sh\nhelper=/data/data/com.termux/files/usr/bin/pkg\nquoted=\"/data/data/com.termux/files/usr/etc/apt\"\n",
+                "C:\\Users\\dev\\中文 目录\\files\\usr",
+                "C:\\Users\\dev\\中文 目录\\cache",
+            )
+            assertTrue(winSpaced.contains("helper=\"C:\\Users\\dev\\中文 目录\\files\\usr/bin/pkg\""))
+            assertTrue(winSpaced.contains("quoted=\"C:\\Users\\dev\\中文 目录\\files\\usr/etc/apt\""))
+            assertFalse("Windows spaced path backslashes must not be double-escaped", winSpaced.contains("\\\\"))
 
             // User-modified script without stock Termux paths must remain untouched
             val customPkg = "#!/bin/sh\necho user-custom-pkg\n"
@@ -249,6 +270,10 @@ class EmbeddedTermuxBootstrapEdgeCasesTest {
             val bootstrap = EmbeddedTermuxBootstrap(File(root, "files"), "x86_64") { name ->
                 if (name == "bootstrap-x86_64.zip") ByteArrayInputStream(zip) else null
             }
+            val priorConfig = File(bootstrap.prefixDir, "etc/prior.conf").apply {
+                parentFile?.mkdirs()
+                writeText("keep-existing-prefix", StandardCharsets.UTF_8)
+            }
             val st = bootstrap.ensureInstalled()
             assertFalse(st.ready)
             assertEquals(EmbeddedTermuxBootstrap.STATE_FAILED, st.state)
@@ -256,6 +281,11 @@ class EmbeddedTermuxBootstrapEdgeCasesTest {
             assertTrue("Expected archive name in lastError: $err", err.contains("bootstrap-x86_64.zip"))
             assertTrue("Expected ABI in lastError: $err", err.contains("x86_64"))
             assertTrue("Expected prefix path in lastError: $err", err.contains(bootstrap.prefixDir.absolutePath))
+            assertTrue("Existing prefix must remain untouched when archive lacks shell", priorConfig.isFile)
+            assertEquals("keep-existing-prefix", priorConfig.readText(StandardCharsets.UTF_8))
+            assertFalse("Broken staging archive must not overwrite prefix", File(bootstrap.prefixDir, "etc/profile").exists())
+            assertFalse("Staging dir must be cleaned up", bootstrap.stagingDir.exists())
+            assertFalse("Backup dir must not be left behind", bootstrap.backupDir.exists())
         } finally {
             root.deleteRecursively()
         }

@@ -90,10 +90,10 @@ class EmbeddedTermuxBootstrap(
         }
     }
 
-    fun resolveShellBinary(): File? {
-        val bash = File(prefixDir, "bin/bash")
+    fun resolveShellBinary(root: File = prefixDir): File? {
+        val bash = File(root, "bin/bash")
         if (bash.isFile && bash.canExecute()) return bash
-        val sh = File(prefixDir, "bin/sh")
+        val sh = File(root, "bin/sh")
         if (sh.isFile && sh.canExecute()) return sh
         return null
     }
@@ -306,13 +306,14 @@ class EmbeddedTermuxBootstrap(
             }
 
             repairPackageScripts(stagingDir)
-            swapStagingIntoPrefix()
-            ensureHomeAndTmp()
-            if (resolveShellBinary() == null) {
+            if (resolveShellBinary(stagingDir) == null) {
+                runCatching { stagingDir.deleteRecursively() }
                 lastErrorMessage =
                     "Extracted $expectedArchiveName ($abiName) into ${prefixDir.absolutePath} without an executable bin/bash or bin/sh."
                 return@synchronized status()
             }
+            swapStagingIntoPrefix()
+            ensureHomeAndTmp()
             runSecondStageIfPresent()
             lastErrorMessage = null
         } catch (e: Exception) {
@@ -564,6 +565,7 @@ class EmbeddedTermuxBootstrap(
                     }
                     if (stockPrefix != null) {
                         val repl = if (stockPrefix == STOCK_TERMUX_USR_PREFIX) usrRepl else cacheRepl
+                        val escapeBackslash = !isWindowsStylePath(repl)
                         val afterPrefix = i + stockPrefix.length
                         when {
                             quote == '\'' -> {
@@ -571,10 +573,10 @@ class EmbeddedTermuxBootstrap(
                                 i = afterPrefix
                             }
                             quote == '"' -> {
-                                out.append(escapeForDoubleQuotes(repl))
+                                out.append(escapeForDoubleQuotes(repl, escapeBackslash))
                                 i = afterPrefix
                             }
-                            !needsShellQuoting(repl) -> {
+                            !needsShellQuoting(repl, escapeBackslash) -> {
                                 out.append(repl)
                                 i = afterPrefix
                             }
@@ -582,7 +584,7 @@ class EmbeddedTermuxBootstrap(
                                 var end = afterPrefix
                                 while (end < line.length && !isUnquotedTokenBoundary(line[end])) end++
                                 out.append('"')
-                                out.append(escapeForDoubleQuotes(repl))
+                                out.append(escapeForDoubleQuotes(repl, escapeBackslash))
                                 out.append(line, afterPrefix, end)
                                 out.append('"')
                                 i = end
@@ -606,18 +608,27 @@ class EmbeddedTermuxBootstrap(
             }
         }
 
-        private fun needsShellQuoting(path: String): Boolean =
-            path.any { it.isWhitespace() || it in "\"'\\$`|&;<>()?*[]#~!" }
+        private fun isWindowsStylePath(path: String): Boolean =
+            File.separatorChar == '\\' ||
+                (path.length >= 3 && path[0].isLetter() && path[1] == ':' && path[2] == '\\')
 
-        private fun escapeForDoubleQuotes(value: String): String = buildString(value.length) {
-            for (ch in value) {
-                if (ch == '\\' || ch == '"' || ch == '$' || ch == '`') append('\\')
-                append(ch)
+        private fun needsShellQuoting(path: String, checkBackslash: Boolean = true): Boolean =
+            path.any {
+                it.isWhitespace() ||
+                    it in "\"'$`|&;<>()?*[]#~!" ||
+                    (checkBackslash && it == '\\')
             }
-        }
+
+        private fun escapeForDoubleQuotes(value: String, escapeBackslash: Boolean = true): String =
+            buildString(value.length) {
+                for (ch in value) {
+                    if ((escapeBackslash && ch == '\\') || ch == '"' || ch == '$' || ch == '`') append('\\')
+                    append(ch)
+                }
+            }
 
         private fun isUnquotedTokenBoundary(ch: Char): Boolean =
-            ch.isWhitespace() || ch in ";|&<>()\"'`}"
+            ch.isWhitespace() || ch in ":;|&<>()\"'`}"
 
         internal fun parseExpectedSha256(sha256SumsText: String, archiveName: String): String? {
             for (rawLine in sha256SumsText.lineSequence()) {
