@@ -9,6 +9,7 @@
  */
 import { useMemo, useState } from 'react';
 import { formatCompactTokens, type RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
+import { collectDuplicateRunnerNames, formatRunnerDisplayLabel } from '../lib/agenthubRunnerLabels';
 import { isLiveWaitingExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { formatAgentHubBannerError } from '../lib/agenthubWorkspaceFormat';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
@@ -20,6 +21,45 @@ import { IconAlertFence, IconCheck, IconChevronRight, IconFolder, IconMonitor, I
 import { SegmentedControl } from './Primitives';
 
 type HubCardTab = 'insights' | 'sessions' | 'runner';
+
+export function buildRunnerDisplayLabelMap(
+  runners: ReadonlyArray<Pick<RemoteRunnerInfo, 'id' | 'deviceName'>>,
+): Map<string, string> {
+  const uniqueRunners: Array<Pick<RemoteRunnerInfo, 'id' | 'deviceName'>> = [];
+  const seenIds = new Set<string>();
+  for (const runner of runners) {
+    if (seenIds.has(runner.id)) continue;
+    seenIds.add(runner.id);
+    uniqueRunners.push(runner);
+  }
+
+  const duplicateNames = collectDuplicateRunnerNames(
+    uniqueRunners.map((r) => (r.deviceName ?? '').trim() || r.id),
+  );
+  const initialLabels = uniqueRunners.map((r) => ({
+    runner: r,
+    label: formatRunnerDisplayLabel(r.deviceName, r.id, duplicateNames),
+  }));
+
+  const labelCounts = new Map<string, number>();
+  for (const { label } of initialLabels) {
+    const key = label.trim().toLowerCase();
+    labelCounts.set(key, (labelCounts.get(key) ?? 0) + 1);
+  }
+
+  const map = new Map<string, string>();
+  for (const { runner, label } of initialLabels) {
+    const key = label.trim().toLowerCase();
+    if ((labelCounts.get(key) ?? 0) > 1) {
+      const base = (runner.deviceName ?? '').trim() || runner.id;
+      const cleanId = runner.id.trim();
+      map.set(runner.id, base === cleanId ? base : `${base} (${cleanId})`);
+    } else {
+      map.set(runner.id, label);
+    }
+  }
+  return map;
+}
 
 export function AgentHubRemoteCard({
   store,
@@ -37,9 +77,9 @@ export function AgentHubRemoteCard({
   const runners = agentHub?.runners ?? [];
   const onlineRunners = agentHub?.onlineRunners ?? [];
   const sessions = agentHub?.sessions ?? [];
-  const runnerNameById = useMemo(
-    () => new Map(runners.map((r) => [r.id, r.deviceName || r.id])),
-    [runners],
+  const runnerDisplayLabelById = useMemo(
+    () => buildRunnerDisplayLabelMap([...runners, ...onlineRunners]),
+    [runners, onlineRunners],
   );
   const formattedError = useMemo(
     () => (errorMsg ? formatAgentHubBannerError(errorMsg, false) : null),
@@ -92,20 +132,39 @@ export function AgentHubRemoteCard({
         </div>
       ) : activeTab === 'insights' ? (
         <AgentHubInsightsPanel runners={runners} onToast={store.pushToast} />
-      ) : errorMsg ? (
-        <div className="stat-tile" role="alert" style={{ gap: 6, minWidth: 0, overflow: 'hidden' }}>
-          <span className="pill pill-danger"><IconAlertFence size={12} /><span>无法拉取远端会话</span></span>
-          <span className="muted-text" style={{ fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
-            {formattedError?.summary || errorMsg}
-          </span>
-          {formattedError?.detail && formattedError.detail !== formattedError.summary ? (
-            <span className="muted-text mono" style={{ fontSize: 11, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
-              {formattedError.detail}
-            </span>
-          ) : null}
-        </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {errorMsg ? (
+            <div
+              className="stat-tile"
+              role="alert"
+              style={{ gap: 6, minWidth: 0, overflow: 'hidden', borderColor: 'var(--danger-border)' }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', width: '100%' }}>
+                <span className="pill pill-danger"><IconAlertFence size={12} /><span>无法拉取远端会话</span></span>
+                {agentHub ? (
+                  <button
+                    type="button"
+                    className="btn btn-compact btn-subtle"
+                    disabled={loading}
+                    onClick={() => void agentHub.refreshSnapshot()}
+                  >
+                    <IconRefresh size={13} />
+                    <span>{loading ? '重试中…' : '重试'}</span>
+                  </button>
+                ) : null}
+              </div>
+              <span className="muted-text" style={{ fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                {formattedError?.summary || errorMsg}
+              </span>
+              {formattedError?.detail && formattedError.detail !== formattedError.summary ? (
+                <span className="muted-text mono" style={{ fontSize: 11, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                  {formattedError.detail}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
           {onlineRunners.length > 0 ? (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
               {onlineRunners.map((r) => (
@@ -117,22 +176,24 @@ export function AgentHubRemoteCard({
                   onClick={() => setFolderRunner(r)}
                 >
                   <IconFolder size={13} />
-                  <span>{r.deviceName || r.id} · 选目录新建</span>
+                  <span>{runnerDisplayLabelById.get(r.id) || r.deviceName || r.id} · 选目录新建</span>
                 </button>
               ))}
             </div>
           ) : null}
 
           {sessions.length === 0 ? (
-            <div className="muted-text" style={{ fontSize: 13 }}>
-              已连接 AgentHub（{runners.length} 个 Runner），当前暂无远端活跃会话。点击左侧「新建对话」并在输入框顶部选择工作站即可启动。
-            </div>
+            errorMsg ? null : (
+              <div className="muted-text" style={{ fontSize: 13 }}>
+                已连接 AgentHub（{runners.length} 个 Runner），当前暂无远端活跃会话。点击左侧「新建对话」并在输入框顶部选择工作站即可启动。
+              </div>
+            )
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {sessions.slice(0, 12).map((s) => {
                 const key = `${s.runnerId}::${s.hubSessionId}`;
                 const pending = agentHub?.pendingCountForSession(s.runnerId, s.hubSessionId) ?? 0;
-                const runnerLabel = runnerNameById.get(s.runnerId) || s.runnerId;
+                const runnerLabel = runnerDisplayLabelById.get(s.runnerId) || s.runnerId;
                 const stateLabel = isRemoteSessionRunning(s)
                   ? '运行中'
                   : s.online && (pending > 0 || isLiveWaitingExecutionState(s.executionState))
@@ -192,7 +253,7 @@ export function AgentHubRemoteCard({
                       </button>
                     </div>
                     <span className="muted-text mono" style={{ fontSize: 11 }}>
-                      {runner.deviceName || runner.id} · {cand.provider}
+                      {runnerDisplayLabelById.get(runner.id) || runner.deviceName || runner.id} · {cand.provider}
                       {cand.totalTokens ? ` · ${formatCompactTokens(cand.totalTokens)} tok` : ''}
                     </span>
                   </div>
@@ -207,7 +268,7 @@ export function AgentHubRemoteCard({
         <AgentHubRemoteFolderModal
           open={folderRunner !== null}
           runnerId={folderRunner?.id ?? ''}
-          runnerLabel={folderRunner?.deviceName || folderRunner?.id || ''}
+          runnerLabel={folderRunner ? (runnerDisplayLabelById.get(folderRunner.id) || folderRunner.deviceName || folderRunner.id) : ''}
           onClose={() => setFolderRunner(null)}
           onToast={store.pushToast}
           onSelected={({ workspacePath, label }) => {

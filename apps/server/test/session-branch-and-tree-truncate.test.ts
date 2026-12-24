@@ -330,4 +330,95 @@ describe('Branch allowedTools/activeLeafId persistence & tree-aware truncation (
     expect(coldPage.totalEntries).toBe(3);
     expect(coldPage.session.entries.map((e) => e.id)).toEqual(['e2', 'e3']);
   });
+
+  it('does not leak trunk source.todos when branching from empty root, historical entry, or stale leaf', () => {
+    const dataDir = makeTempDir('osmat-branch-todos-data-');
+    const wsDir = makeTempDir('osmat-branch-todos-ws-');
+    const now = '2026-12-24T00:00:00.000Z';
+    const trunkTodos = [{ id: 't1', title: 'Latest trunk task', status: 'in_progress' as const }];
+
+    const store = new ProductStore({ dataDir, workspaceRoot: wsDir });
+    try {
+      // 1. Legacy session without todo_write entries: only branching at the current effective leaf inherits source.todos
+      store.createSession({
+        sessionId: 'sess_legacy_todos',
+        title: 'Legacy Todos',
+        entries: [
+          { id: 'e1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'root' },
+          { id: 'e2', parentId: 'e1', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'A1' },
+          { id: 'e3', parentId: 'e2', timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'A2' },
+        ],
+        activeLeafId: 'e3',
+        todos: trunkTodos,
+      });
+
+      const fromEarlier = store.branchSession('sess_legacy_todos', 'e1', 'Earlier');
+      expect(fromEarlier?.entries.map((e) => e.id)).toEqual(['e1']);
+      expect(fromEarlier?.todos).toEqual([]);
+
+      const fromCurrentExplicit = store.branchSession('sess_legacy_todos', 'e3', 'Current Explicit');
+      expect(fromCurrentExplicit?.entries.map((e) => e.id)).toEqual(['e1', 'e2', 'e3']);
+      expect(fromCurrentExplicit?.todos).toEqual(trunkTodos);
+
+      const fromCurrentImplicit = store.branchSession('sess_legacy_todos', undefined, 'Current Implicit');
+      expect(fromCurrentImplicit?.entries.map((e) => e.id)).toEqual(['e1', 'e2', 'e3']);
+      expect(fromCurrentImplicit?.todos).toEqual(trunkTodos);
+
+      // 2. Explicit empty root (activeLeafId: null) must never inherit source.todos
+      store.createSession({
+        sessionId: 'sess_null_todos',
+        title: 'Null Root Todos',
+        entries: [
+          { id: 'n1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'one' },
+        ],
+        activeLeafId: null,
+        todos: trunkTodos,
+      });
+      const fromNullRoot = store.branchSession('sess_null_todos');
+      expect(fromNullRoot?.entries).toEqual([]);
+      expect(fromNullRoot?.activeLeafId).toBeNull();
+      expect(fromNullRoot?.todos).toEqual([]);
+
+      // Historical explicit branch while activeLeafId === null also does not inherit source.todos
+      const fromNullExplicit = store.branchSession('sess_null_todos', 'n1');
+      expect(fromNullExplicit?.entries.map((e) => e.id)).toEqual(['n1']);
+      expect(fromNullExplicit?.todos).toEqual([]);
+
+      // 3. Stale activeLeafId falls back to empty branch with empty todos
+      store.createSession({
+        sessionId: 'sess_stale_todos',
+        title: 'Stale Todos',
+        entries: [
+          { id: 's1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'one' },
+        ],
+        activeLeafId: 'missing-leaf',
+        todos: trunkTodos,
+      });
+      const fromStale = store.branchSession('sess_stale_todos');
+      expect(fromStale?.entries).toEqual([]);
+      expect(fromStale?.todos).toEqual([]);
+
+      // 4. Historical branch with an actual todo_write snapshot on its ancestor path still resolves that snapshot
+      const historicTodos = [{ id: 'h1', title: 'Historic task', status: 'completed' as const }];
+      store.createSession({
+        sessionId: 'sess_historic_todo_write',
+        title: 'Historic Todo Write',
+        entries: [
+          { id: 'h1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'start' },
+          {
+            id: 'h2', parentId: 'h1', timestamp: now, kind: 'tool_result', harnessMode: 'pi-sovereign',
+            toolName: 'todo_write', toolStatus: 'completed',
+            content: JSON.stringify({ ok: true, todos: historicTodos }),
+          },
+          { id: 'h3', parentId: 'h2', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'later' },
+        ],
+        activeLeafId: 'h3',
+        todos: trunkTodos,
+      });
+      const fromHistoricWrite = store.branchSession('sess_historic_todo_write', 'h2');
+      expect(fromHistoricWrite?.todos).toEqual(historicTodos);
+    } finally {
+      store.close();
+    }
+  });
 });

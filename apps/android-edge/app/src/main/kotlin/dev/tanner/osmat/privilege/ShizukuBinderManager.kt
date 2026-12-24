@@ -122,6 +122,15 @@ class ShizukuBinderManager(
         val ok: Boolean get() = error == null && xml.isNotEmpty()
     }
 
+    data class ShizukuArmResult(
+        val ok: Boolean,
+        val armed: Boolean,
+        val armMode: String,
+        val snapshot: ShizukuStatusSnapshot,
+        val code: String? = null,
+        val error: String? = null,
+    )
+
     private val json = Json { ignoreUnknownKeys = true }
     private val bindMutex = Mutex()
     private val stateLock = Any()
@@ -286,6 +295,57 @@ class ShizukuBinderManager(
         )
         cachedSnapshot = snap
         return snap
+    }
+
+    fun armWithSignature(
+        ecdsaSignatureHex: String,
+        challengeBytes: ByteArray? = null,
+    ): ShizukuArmResult {
+        fun reject(snap: ShizukuStatusSnapshot, code: String, error: String) = ShizukuArmResult(
+            ok = false,
+            armed = snap.armed,
+            armMode = snap.armMode,
+            snapshot = snap,
+            code = code,
+            error = error,
+        )
+
+        val preSnap = refreshState()
+        if (!preSnap.binderAlive) {
+            return reject(preSnap, "SHIZUKU_NOT_RUNNING", preSnap.lastError ?: "Shizuku service is not running.")
+        }
+        if (!preSnap.permissionGranted) {
+            return reject(preSnap, "SHIZUKU_PERMISSION_NEEDED", preSnap.lastError ?: "Shizuku runtime permission not granted.")
+        }
+        if (controller.isKeyguardLocked()) {
+            return reject(preSnap, "USER_UNLOCK_REQUIRED", "Unlock device keyguard before arming Shizuku screen actuation.")
+        }
+        val verified = controller.armWithSignature(
+            ecdsaSignatureHex = ecdsaSignatureHex,
+            challengeBytes = challengeBytes,
+        )
+        if (!verified) {
+            return reject(
+                refreshState(),
+                "INVALID_ECDSA_SIGNATURE",
+                "Cryptographic SHA256withECDSA signature verification failed or challenge expired/missing.",
+            )
+        }
+        val postSnap = refreshState()
+        val postCode = when {
+            postSnap.armed -> null
+            !postSnap.binderAlive -> "SHIZUKU_NOT_RUNNING"
+            !postSnap.permissionGranted -> "SHIZUKU_PERMISSION_NEEDED"
+            else -> "SHIZUKU_DISARMED"
+        }
+        return ShizukuArmResult(
+            ok = postSnap.armed,
+            armed = postSnap.armed,
+            armMode = postSnap.armMode,
+            snapshot = postSnap,
+            code = postCode,
+            error = if (postSnap.armed) null else (postSnap.lastError ?: "Shizuku disarmed during readiness verification."),
+        )
     }
 
     fun requestPermission(): Boolean {
@@ -479,7 +539,17 @@ class ShizukuBinderManager(
 
     suspend fun setClipboardText(text: String): Boolean = withContext(Dispatchers.IO) {
         val svc = bindServiceSuspend() ?: return@withContext false
-        runCatching { svc.setClipboardText(text) }.getOrDefault(false)
+        try {
+            svc.setClipboardText(text)
+        } catch (e: DeadObjectException) {
+            disarmOnPrivilegeLoss("Shizuku binder died during setClipboardText: ${e.message}", unbind = true)
+            false
+        } catch (e: RemoteException) {
+            disarmOnPrivilegeLoss("Shizuku RemoteException during setClipboardText: ${e.message}", unbind = true)
+            false
+        } catch (_: Exception) {
+            false
+        }
     }
 
     suspend fun selfCheck(): JsonObject {

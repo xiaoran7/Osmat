@@ -173,6 +173,175 @@ describe('@osmat/mobile-bridge — Clean-Room Trace Compiler & Hardware Signatur
     }
   });
 
+  it('halts trace compilation at the first payment event so checkout_handoff_fence is terminal', () => {
+    const compiled = induceSkillFromTrace({
+      scenarioId: 'smart_shopping',
+      name: '下单截断校验',
+      targetPackage: 'com.taobao.taobao',
+      recordedWidth: 1080,
+      recordedHeight: 2400,
+      rawEvents: [
+        { kind: 'tap', x: 540, y: 192, timestampMs: 100, uiLabel: '搜索栏' },
+        { kind: 'tap', x: 540, y: 2208, timestampMs: 500, uiLabel: '立即支付' },
+        { kind: 'tap', x: 540, y: 1800, timestampMs: 900, uiLabel: '确认' },
+        { kind: 'tap', x: 300, y: 1800, timestampMs: 1_200, uiLabel: 'ime_1' },
+        { kind: 'tap', x: 600, y: 1800, timestampMs: 1_400, uiLabel: 'ime_2' },
+      ],
+    });
+
+    expect(compiled.steps.map((s) => s.op)).toEqual([
+      'assert_app_state',
+      'tap_norm_anchor',
+      'checkout_handoff_fence',
+    ]);
+    expect(compiled.anchors.map((a) => a.label)).toEqual(['搜索栏', '立即支付']);
+    expect(compiled.anchors[1]?.role).toBe('checkout_fence');
+    expect(compiled.parameters).toEqual([]);
+
+    const replay = replaySkillWithBoundedRepair({
+      skill: compiled,
+      targetWidth: 720,
+      targetHeight: 1280,
+    });
+    expect(replay.ok).toBe(true);
+    expect(replay.cashierHandoffTriggered).toBe(true);
+    expect(replay.steps.map((s) => s.op)).toEqual([
+      'assert_app_state',
+      'tap_norm_anchor',
+      'checkout_handoff_fence',
+    ]);
+    expect(replay.steps.some((s) => s.target === '确认')).toBe(false);
+
+    // Skill name matching payment keywords still appends checkout_handoff_fence when no event matches
+    const nameOnlyPayment = induceSkillFromTrace({
+      scenarioId: 'smart_shopping',
+      name: '收银台结账流程',
+      targetPackage: 'com.taobao.taobao',
+      recordedWidth: 1080,
+      recordedHeight: 2400,
+      rawEvents: [{ kind: 'tap', x: 540, y: 192, timestampMs: 100, uiLabel: '搜索栏' }],
+    });
+    expect(nameOnlyPayment.steps.at(-1)?.op).toBe('checkout_handoff_fence');
+    expect(nameOnlyPayment.steps.at(-1)?.params?.triggerLabel).toBe('收银台结账流程');
+  });
+
+  it('preserves labeled lower-screen buttons in 0.60-0.90 as normal anchors instead of type_parameter', () => {
+    const compiled = induceSkillFromTrace({
+      scenarioId: 'smart_shopping',
+      name: '低位按钮保真校验',
+      targetPackage: 'com.taobao.taobao',
+      recordedWidth: 1080,
+      recordedHeight: 2400,
+      rawEvents: [
+        { kind: 'tap', x: 540, y: 1632, timestampMs: 1_000, uiLabel: '选择颜色规格' },
+        { kind: 'tap', x: 756, y: 2016, timestampMs: 1_800, uiLabel: '加入购物车' },
+      ],
+    });
+
+    expect(compiled.parameters).toEqual([]);
+    expect(compiled.steps.some((s) => s.op === 'type_parameter')).toBe(false);
+    expect(compiled.anchors.map((a) => a.label)).toEqual(['选择颜色规格', '加入购物车']);
+    expect(compiled.steps.filter((s) => s.op === 'tap_norm_anchor').map((s) => s.target)).toEqual([
+      '选择颜色规格',
+      '加入购物车',
+    ]);
+  });
+
+  it('collapses single, slow, bottom-row, non-monotonic, and submit-terminated IME taps without leaking raw anchors', () => {
+    const slowAndBottomRow = induceSkillFromTrace({
+      scenarioId: 'smart_shopping',
+      name: '慢速与底行键盘折叠',
+      targetPackage: 'com.taobao.taobao',
+      recordedWidth: 1080,
+      recordedHeight: 2400,
+      rawEvents: [
+        { kind: 'tap', x: 540, y: 192, timestampMs: 100, uiLabel: '搜索栏' },
+        { kind: 'tap', x: 240, y: 1800, timestampMs: 500, uiLabel: 'ime_a' },
+        { kind: 'tap', x: 480, y: 1872, timestampMs: 3_500, uiLabel: 'ime_b' },
+        { kind: 'tap', x: 960, y: 2232, timestampMs: 7_200, uiLabel: 'ime_done' },
+        // Unlabeled tap after ime_done should not be swallowed as IME because submit clears input focus
+        { kind: 'tap', x: 540, y: 1680, timestampMs: 8_000 },
+      ],
+    });
+
+    const slowTypeSteps = slowAndBottomRow.steps.filter((s) => s.op === 'type_parameter');
+    expect(slowTypeSteps).toHaveLength(1);
+    expect(slowTypeSteps[0]?.params?.collapsedKeystrokes).toBe(3);
+    expect(slowTypeSteps[0]?.params?.replay_allowed).toBe(false);
+    expect(slowAndBottomRow.steps.filter((s) => s.op === 'tap_norm_anchor').map((s) => s.target)).toEqual([
+      '搜索栏',
+      'tap_5',
+    ]);
+
+    const singleAndFlagged = induceSkillFromTrace({
+      scenarioId: 'smart_shopping',
+      name: '单键与显式标记折叠',
+      targetPackage: 'com.taobao.taobao',
+      recordedWidth: 1080,
+      recordedHeight: 2400,
+      rawEvents: [
+        { kind: 'tap', x: 540, y: 192, timestampMs: 100, uiLabel: '输入框' },
+        { kind: 'tap', x: 540, y: 2280, timestampMs: 400 },
+        { kind: 'tap', x: 540, y: 1200, timestampMs: 900, uiLabel: '筛选' },
+        { kind: 'tap', x: 300, y: 1920, timestampMs: 1_200, uiLabel: 'Q', isSoftKeyboard: true },
+      ],
+    });
+
+    const singleTypeSteps = singleAndFlagged.steps.filter((s) => s.op === 'type_parameter');
+    expect(singleTypeSteps).toHaveLength(2);
+    expect(singleTypeSteps[0]?.params?.collapsedKeystrokes).toBe(1);
+    expect(singleTypeSteps[0]?.params?.replay_allowed).toBe(false);
+    expect(singleTypeSteps[1]?.params?.collapsedKeystrokes).toBe(1);
+    expect(singleTypeSteps[1]?.params?.replay_allowed).toBe(false);
+    expect(singleAndFlagged.parameters).toEqual(['query', 'input_2']);
+
+    const nonMonotonic = induceSkillFromTrace({
+      scenarioId: 'smart_shopping',
+      name: '非单调时间戳键盘折叠',
+      targetPackage: 'com.taobao.taobao',
+      recordedWidth: 1080,
+      recordedHeight: 2400,
+      rawEvents: [
+        { kind: 'tap', x: 540, y: 192, timestampMs: 100, uiLabel: '搜索栏' },
+        { kind: 'tap', x: 300, y: 1728, timestampMs: 600 },
+        { kind: 'tap', x: 600, y: 1800, timestampMs: 400 },
+      ],
+    });
+
+    expect(nonMonotonic.steps.filter((s) => s.op === 'tap_norm_anchor').map((s) => s.target)).toEqual([
+      '搜索栏',
+    ]);
+    const nonMonotonicTypeSteps = nonMonotonic.steps.filter((s) => s.op === 'type_parameter');
+    expect(nonMonotonicTypeSteps).toHaveLength(2);
+    expect(nonMonotonicTypeSteps.every((s) => s.params?.replay_allowed === false)).toBe(true);
+
+    for (const submitLabel of ['完成', '回车', '搜索', '发送', '前往']) {
+      const chineseSubmit = induceSkillFromTrace({
+        scenarioId: 'smart_shopping',
+        name: `中文软键盘提交键复位-${submitLabel}`,
+        targetPackage: 'com.taobao.taobao',
+        recordedWidth: 1080,
+        recordedHeight: 2400,
+        rawEvents: [
+          { kind: 'tap', x: 540, y: 192, timestampMs: 100, uiLabel: '搜索栏' },
+          { kind: 'tap', x: 320, y: 1800, timestampMs: 400 },
+          { kind: 'tap', x: 960, y: 2232, timestampMs: 700, uiLabel: submitLabel, isSoftKeyboard: true },
+          // Subsequent unlabeled lower-screen tap must become tap_norm_anchor once submit resets focus
+          { kind: 'tap', x: 540, y: 1680, timestampMs: 1_100 },
+        ],
+      });
+
+      const chineseTypeSteps = chineseSubmit.steps.filter((s) => s.op === 'type_parameter');
+      expect(chineseTypeSteps).toHaveLength(1);
+      expect(chineseTypeSteps[0]?.params?.collapsedKeystrokes).toBe(2);
+      expect(chineseTypeSteps[0]?.params?.replay_allowed).toBe(false);
+      expect(chineseSubmit.steps.filter((s) => s.op === 'tap_norm_anchor').map((s) => s.target)).toEqual([
+        '搜索栏',
+        'tap_4',
+      ]);
+    }
+  });
+
   it('produces NIST-valid SHA-256 digests and deterministic DER ECDSA P-256 approval receipts', () => {
     expect(sha256Hex('abc')).toBe(
       'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
@@ -283,6 +452,75 @@ describe('@osmat/mobile-bridge — Cross-Resolution Bounded Replay & Signed Migr
     expect(driftMismatch.ok).toBe(false);
     expect(driftMismatch.abortReason).toBe('PACKAGE_MISMATCH_FAIL_CLOSED');
     expect(driftMismatch.repairsUsed).toBe(0);
+  });
+
+  it('enforces pre-loop foreground package guard before step 0 for preset and empty-step skills', () => {
+    const presets = getPresetMobileSkills();
+    const guardedIds = ['music_switch', 'smart_shopping', 'course_watch'] as const;
+
+    for (const scenarioId of guardedIds) {
+      const skill = presets.find((item) => item.scenarioId === scenarioId)!;
+      const mismatched = replaySkillWithBoundedRepair({
+        skill,
+        targetWidth: 720,
+        targetHeight: 1280,
+        actualForegroundPackage: 'com.eg.android.AlipayGphone',
+      });
+      expect(mismatched.ok).toBe(false);
+      expect(mismatched.failClosedAborted).toBe(true);
+      expect(mismatched.abortReason).toBe('PACKAGE_MISMATCH_FAIL_CLOSED');
+      expect(mismatched.repairsUsed).toBe(0);
+      expect(mismatched.cashierHandoffTriggered).toBe(false);
+      expect(mismatched.steps).toHaveLength(1);
+      expect(mismatched.steps[0]).toMatchObject({
+        stepIndex: 0,
+        op: 'assert_app_state',
+        target: skill.targetPackage,
+        status: 'aborted_fail_closed',
+        repairAttempted: false,
+      });
+
+      const matched = replaySkillWithBoundedRepair({
+        skill,
+        targetWidth: 720,
+        targetHeight: 1280,
+        actualForegroundPackage: skill.targetPackage,
+      });
+      expect(matched.ok).toBe(true);
+      expect(matched.failClosedAborted).toBe(false);
+      expect(matched.abortReason).toBeUndefined();
+      expect(matched.steps).toHaveLength(skill.steps.length);
+
+      const withoutTelemetry = replaySkillWithBoundedRepair({
+        skill,
+        targetWidth: 720,
+        targetHeight: 1280,
+      });
+      expect(withoutTelemetry.ok).toBe(true);
+      expect(withoutTelemetry.failClosedAborted).toBe(false);
+      expect(withoutTelemetry.steps).toHaveLength(skill.steps.length);
+    }
+
+    const emptyStepsSkill = { ...presets[0]!, steps: [] };
+    const emptyMismatch = replaySkillWithBoundedRepair({
+      skill: emptyStepsSkill,
+      targetWidth: 720,
+      targetHeight: 1280,
+      actualForegroundPackage: 'com.eg.android.AlipayGphone',
+    });
+    expect(emptyMismatch.ok).toBe(false);
+    expect(emptyMismatch.failClosedAborted).toBe(true);
+    expect(emptyMismatch.abortReason).toBe('PACKAGE_MISMATCH_FAIL_CLOSED');
+    expect(emptyMismatch.repairsUsed).toBe(0);
+    expect(emptyMismatch.cashierHandoffTriggered).toBe(false);
+    expect(emptyMismatch.steps).toHaveLength(1);
+    expect(emptyMismatch.steps[0]).toMatchObject({
+      stepIndex: 0,
+      op: 'assert_app_state',
+      target: emptyStepsSkill.targetPackage,
+      status: 'aborted_fail_closed',
+      repairAttempted: false,
+    });
   });
 
   it('verifies signed offline migration handoff, commits alarms atomically, forces immutable local_only=true, and fails closed on tamper/commit error', () => {

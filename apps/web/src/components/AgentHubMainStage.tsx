@@ -22,6 +22,7 @@ import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import { groupVisibleIntoTurns } from '../utils/chatViewportStage';
 import { readHistoryStart } from '../utils/experienceContinuity';
 import { interventionKey, questionAttemptKey, type MergedRemoteTranscriptItem } from '../state/agentHubFsm';
+import { setQuestionDraft, useQuestionDrafts } from '../state/questionDraftStore';
 import { localPageUrl } from '../utils/externalLinks';
 import { resolveHubApiUrl } from '../state/productApiClient';
 import { useOsmatChatViewportStage } from '../utils/useChatViewportStage';
@@ -37,7 +38,7 @@ import { LiveTurnProgress } from './LiveTurnProgress';
 import { RemoteLinkContext } from './MarkdownCodeAndBlocks';
 import { RemotePageDialog } from './RemotePageDialog';
 import { JumpToLatest } from './TimelineMessageActions';
-import { formatEntryTime } from './TimelineToolGroupCard';
+import { buildContextualFollowups, formatEntryTime } from './TimelineToolGroupCard';
 
 function retryPayload(prompt?: MergedRemoteTranscriptItem): AgentHubComposerSubmitPayload | undefined {
   if (!prompt || prompt.missingImageCount || prompt.text.startsWith('[附件: ')) return;
@@ -82,17 +83,19 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   onOpenDesktop,
   onScroll,
 }: AgentHubMainStageProps) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const isEn = locale === 'en';
   const sessionScopeKey = `ah:${session.runnerId}::${session.hubSessionId}`;
   const draftScopeKey = buildSessionDraftScopeKey(session, agentHub.draftScope);
   const [pageUrl, setPageUrl] = useState('');
   useEffect(() => setPageUrl(''), [sessionScopeKey, stageVisible]);
+  const questionDrafts = useQuestionDrafts();
 
   const showReasoning = chatPrefs?.showReasoning === true;
   const showToolActivity = chatPrefs?.showToolActivity !== false;
   const mergeAdjacentTools = chatPrefs?.mergeAdjacentTools !== false;
   const showTimestamps = Boolean(chatPrefs?.showTimestamps);
+  const showSuggestedReplies = Boolean(chatPrefs?.suggestedReplies);
 
   const hasQueued = (agentHub.queue?.items.length ?? 0) > 0;
   const [windowLimit, setWindowLimit] = useState<number>(INITIAL_WINDOW_TURNS);
@@ -531,6 +534,18 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                     lastBlock.item.kind === 'assistant' && lastBlock.optimisticMeta?.phase === 'final_answer' &&
                     activeItems.at(-1)?.kind === 'assistant' &&
                     Boolean(splitThinkingContent(lastBlock.answerText ?? lastBlock.item.text, true).cleanText.trim());
+                  const lastAssistantBlock = lastAssistantBlockIdx >= 0 ? turnBlocks[lastAssistantBlockIdx] : undefined;
+                  const followupBodyText =
+                    showSuggestedReplies &&
+                    isLastTurn &&
+                    !active &&
+                    !streaming &&
+                    !canOfferContinue &&
+                    lastAssistantBlock?.kind === 'message' &&
+                    lastAssistantBlock.item.kind === 'assistant' &&
+                    lastAssistantBlock.optimisticMeta?.phase !== 'commentary'
+                      ? splitThinkingContent(lastAssistantBlock.answerText ?? lastAssistantBlock.item.text, false).cleanText.trim()
+                      : '';
 
                   return (
                     <div
@@ -618,6 +633,23 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                               </button>
                             </div>
                           ) : null}
+                          {followupBodyText ? (
+                            <div className="timeline-followup-row">
+                              {buildContextualFollowups(followupBodyText, locale, t.suggestedFollowups).map((chip) => (
+                                <button
+                                  key={chip}
+                                  type="button"
+                                  className="timeline-followup-chip"
+                                  disabled={!canDeliverNow}
+                                  onClick={() => {
+                                    if (latestActionRef.current.canDeliverNow) void dispatchPayload({ prompt: chip });
+                                  }}
+                                >
+                                  {chip}
+                                </button>
+                              ))}
+                            </div>
+                          ) : null}
                         </>
                       ) : null}
                     </div>
@@ -642,15 +674,23 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
               approval={approval} session={session} agentHub={agentHub} isEn={isEn} busy={interventionsBlocked} />
           ))}
 
-          {activePendingQuestions.map(question => (
-            <AgentHubQuestionCard
-              key={questionAttemptKey(session.runnerId, question)}
-              question={question}
-              busy={interventionsBlocked || resolvingIds.has(questionAttemptKey(session.runnerId, question))}
-              isEn={isEn}
-              onAnswer={answer => agentHub.answerQuestion(question, answer, session.runnerId)}
-            />
-          ))}
+          {activePendingQuestions.map(question => {
+            const attemptKey = questionAttemptKey(session.runnerId, question);
+            return (
+              <AgentHubQuestionCard
+                key={attemptKey}
+                question={question}
+                busy={interventionsBlocked || resolvingIds.has(attemptKey)}
+                offline={!agentHub.browserOnline || !session.online}
+                isEn={isEn}
+                draft={questionDrafts.get(attemptKey)}
+                onDraftChange={next => setQuestionDraft(attemptKey, next)}
+                refreshSnapshot={agentHub.refreshSnapshot}
+                refreshActiveHistory={agentHub.refreshActiveHistory}
+                onAnswer={answer => agentHub.answerQuestion(question, answer, session.runnerId)}
+              />
+            );
+          })}
         </div>
         <AgentHubComposerDock
           key={`${agentHub.endpointKey ?? '0'}:${session.runnerId}:${session.hubSessionId}`}

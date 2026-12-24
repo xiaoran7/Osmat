@@ -47,6 +47,7 @@ export interface PrefetchedToolEntry {
   startedMs: number;
   stagedReadTokens: Map<string, string>;
   stagedLastKnown: Map<string, string>;
+  stagedLastKnownDeletes: Set<string>;
   promise: Promise<PrefetchedToolOutcome>;
 }
 
@@ -125,10 +126,22 @@ export function planConcurrentReadonlyPrefetch(params: PrefetchGuardParams & {
       const batchCall = toolCalls[k]!;
       const stagedReadTokens = new Map<string, string>();
       const stagedLastKnown = new Map<string, string>();
+      const stagedLastKnownDeletes = new Set<string>();
+      const rawSet = stagedLastKnown.set.bind(stagedLastKnown);
+      const rawDelete = stagedLastKnown.delete.bind(stagedLastKnown);
+      stagedLastKnown.set = (key, value) => {
+        stagedLastKnownDeletes.delete(key);
+        return rawSet(key, value);
+      };
+      stagedLastKnown.delete = (key) => {
+        stagedLastKnownDeletes.add(key);
+        return rawDelete(key);
+      };
       prefetchedByIndex.set(k, {
         startedMs: Date.now(),
         stagedReadTokens,
         stagedLastKnown,
+        stagedLastKnownDeletes,
         promise: dispatchWorkspaceOrCodemodeTool({
           call: batchCall,
           decision: params.decision,
@@ -217,6 +230,22 @@ export async function drainPrefetchedBatch(params: {
     drained = true;
     if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+export async function consumePrefetchedToolEntry(params: {
+  entry: PrefetchedToolEntry;
+  callIdx: number;
+  consumedToolIndices: Set<number>;
+  readTokensByPath: Map<string, string>;
+  lastKnownContentByPath: Map<string, string>;
+}): Promise<Awaited<ReturnType<typeof dispatchWorkspaceOrCodemodeTool>>> {
+  params.consumedToolIndices.add(params.callIdx);
+  const prefetchedRes = await params.entry.promise;
+  if (!prefetchedRes.ok) throw prefetchedRes.error;
+  for (const [k, v] of params.entry.stagedReadTokens) params.readTokensByPath.set(k, v);
+  for (const k of params.entry.stagedLastKnownDeletes) params.lastKnownContentByPath.delete(k);
+  for (const [k, v] of params.entry.stagedLastKnown) params.lastKnownContentByPath.set(k, v);
+  return prefetchedRes.outcome;
 }
 
 export function skipRemainingBatchToolCalls(params: {
@@ -323,12 +352,9 @@ export function initializeLoopToolSurface(params: {
   const baseTools = buildHarnessToolSchemas(decision, {
     tiered, surface, adbConnected, subagentDepth, readonlyOnly: readonlySubagent,
   });
-  const rawFullSurfaceTools = tiered && !readonlySubagent
+  const fullSurfaceTools = tiered && !readonlySubagent
     ? buildHarnessToolSchemas(decision, { surface, adbConnected, subagentDepth })
     : [];
-  const fullSurfaceTools = surface === 'android'
-    ? rawFullSurfaceTools.filter((s) => s.name !== 'desktop_inspect' && s.name !== 'desktop_act')
-    : rawFullSurfaceTools;
   const deferredToolPool: WireToolSchema[] = fullSurfaceTools.filter(
     (s) => !baseTools.some((bt) => bt.name === s.name),
   );
@@ -553,6 +579,8 @@ export async function executeExtraToolSafely(params: {
   call: WireToolCall;
   executor: NonNullable<LiveAgentLoopOptions['extraToolExecutor']>;
   signal?: AbortSignal;
+  readTokensByPath?: Map<string, string>;
+  lastKnownContentByPath?: Map<string, string>;
   emitToolExchange: (call: WireToolCall, status: 'completed' | 'failed', content: string, isError: boolean) => void;
   emitToolEnd: (call: WireToolCall, status: 'completed' | 'failed', isError: boolean, content: string) => void;
 }): Promise<boolean> {
@@ -573,6 +601,9 @@ export async function executeExtraToolSafely(params: {
     params.emitToolExchange(params.call, 'failed', errText, true);
     params.emitToolEnd(params.call, 'failed', true, errText);
     return false;
+  } finally {
+    params.lastKnownContentByPath?.clear();
+    params.readTokensByPath?.clear();
   }
 }
 
