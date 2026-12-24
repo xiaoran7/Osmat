@@ -117,8 +117,9 @@ class AndroidCrossDeviceBridge(
         name: String,
         args: JsonObject,
         isCancelled: (() -> Boolean)? = null,
+        onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     ): Pair<Boolean, String>? =
-        pcClient.executePcTool(name, args, isCancelled)
+        pcClient.executePcTool(name, args, isCancelled, onAbortableConnection)
 
     fun resolveRemoteControlSession(runnerId: String, deviceName: String): JsonObject =
         pcClient.resolveRemoteControlSession(runnerId, deviceName)
@@ -155,7 +156,8 @@ class AndroidCrossDeviceBridge(
                     put("ok", false); put("code", "SHIZUKU_UNAVAILABLE"); put("message", "Shizuku executor unavailable.")
                 }
                 val includeShot = params["includeScreenshot"].asBooleanOrNull() == true
-                CrossDeviceUrlSanitizer.redactIfFenceBlocked(runBlocking { exec.observeScreen(includeShot) })
+                val mode = (params["displayMode"] ?: params["display_mode"]).asStringOrNull()
+                CrossDeviceUrlSanitizer.redactIfFenceBlocked(runBlocking { exec.observeScreen(includeShot, displayMode = mode) })
             }
             "launch" -> {
                 val exec = shizukuExecutor ?: return buildJsonObject {

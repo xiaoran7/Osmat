@@ -274,10 +274,12 @@ export async function parseAnthropicMessagesSse(
   let sawTerminalStop = false;
 
   await consumeSseStream(stream, (frame) => {
+    if (frame.event === 'ping') return;
     const payload = parseJsonFrame(frame);
     if (!payload) return;
-    sawAnyFrame = true;
     const ev = frame.event || nonEmptyStr(payload.type);
+    if (ev === 'ping') return;
+    sawAnyFrame = true;
     const idx = typeof payload.index === 'number' ? payload.index : 0;
 
     if (ev === 'message_start') {
@@ -347,7 +349,20 @@ export async function parseAnthropicMessagesSse(
       const sr = asRecord(payload.delta)?.stop_reason;
       if (typeof sr === 'string') {
         sawTerminalStop = true;
-        col.setStop(sr === 'max_tokens' ? 'length' : sr === 'tool_use' ? 'tool_use' : 'end_turn');
+        if (sr === 'refusal') {
+          if (!col.state.streamError) {
+            col.state.streamError = 'Anthropic stream refused response (stop_reason: refusal)';
+          }
+          col.setStop('error');
+        } else {
+          col.setStop(
+            sr === 'max_tokens' || sr === 'model_context_window_exceeded'
+              ? 'length'
+              : sr === 'tool_use'
+                ? 'tool_use'
+                : 'end_turn',
+          );
+        }
       }
       applyUsage(payload.usage);
     } else if (ev === 'message_stop') {
@@ -376,7 +391,9 @@ export async function parseAnthropicMessagesSse(
   } else if (!col.state.streamError && (activeTools.size > 0 || (sawMessageStart && !sawTerminalStop))) {
     col.state.streamError = 'Unexpected EOF: Anthropic SSE stream closed before terminal event';
   }
-  for (const [, p] of activeTools) col.addToolCall(p.id, p.name, p.chunks.join(''), p.initialInput);
+  if (!col.state.streamError) {
+    for (const [, p] of activeTools) col.addToolCall(p.id, p.name, p.chunks.join(''), p.initialInput);
+  }
   return col.finish();
 }
 
@@ -443,7 +460,7 @@ export async function parseOpenAiResponsesSse(
     sawAnyFrame = true;
     const ev = nonEmptyStr(payload.type) || frame.event || '';
 
-    if (ev === 'response.output_text.delta') col.addText(payload.delta);
+    if (ev === 'response.output_text.delta' || ev === 'response.refusal.delta') col.addText(payload.delta);
     else if (ev === 'response.reasoning_summary_text.delta' || ev === 'response.reasoning_text.delta') col.addThinking(payload.delta);
     else if (ev === 'response.output_item.added') {
       const item = asRecord(payload.item);
@@ -521,6 +538,8 @@ export async function parseOpenAiResponsesSse(
               const part = asRecord(partRaw);
               if ((part?.type === 'output_text' || part?.type === 'text') && typeof part.text === 'string') {
                 col.addText(part.text);
+              } else if (part?.type === 'refusal') {
+                col.addText(typeof part.refusal === 'string' ? part.refusal : part.text);
               }
             }
           }
@@ -533,7 +552,15 @@ export async function parseOpenAiResponsesSse(
         col.updateUsage(u.input_tokens, u.output_tokens, details?.cached_tokens, details?.cache_write_tokens);
       }
       const status = nonEmptyStr(resp.status, ev === 'response.incomplete' ? 'incomplete' : 'completed');
-      col.setStop(status === 'incomplete' ? 'length' : col.state.toolCalls.length > 0 ? 'tool_use' : 'end_turn');
+      const incompleteReason = nonEmptyStr(asRecord(resp.incomplete_details)?.reason);
+      if (status === 'incomplete' && incompleteReason === 'content_filter') {
+        if (!col.state.streamError) {
+          col.state.streamError = 'OpenAI Responses stream blocked by content_filter';
+        }
+        col.setStop('error');
+      } else {
+        col.setStop(status === 'incomplete' ? 'length' : col.state.toolCalls.length > 0 ? 'tool_use' : 'end_turn');
+      }
     } else if (ev === 'response.cancelled') {
       sawResponseTerminal = true;
       pendingItems.clear();
@@ -562,7 +589,9 @@ export async function parseOpenAiResponsesSse(
   } else if (!col.state.streamError && (remainingPending.size > 0 || (sawResponseLifecycleStart && !sawResponseTerminal))) {
     col.state.streamError = 'Unexpected EOF: OpenAI Responses SSE stream closed before terminal event';
   }
-  for (const p of remainingPending) emitOnce(p.callId, p.name, p.chunks.join('') || p.initialArgs);
+  if (!col.state.streamError) {
+    for (const p of remainingPending) emitOnce(p.callId, p.name, p.chunks.join('') || p.initialArgs);
+  }
   return col.finish();
 }
 
@@ -602,14 +631,16 @@ export async function parseOpenAiCompletionsSse(
     if (isDoneSentinel(frame.data)) {
       sawAnyFrame = true;
       sawFinishOrDone = true;
-      return flushTools();
+      if (!col.state.streamError) flushTools();
+      return;
     }
     const payload = parseJsonFrame(frame, true);
     if (!payload) return;
     sawAnyFrame = true;
-    const errObj = asRecord(payload.error);
-    if (errObj) {
-      col.state.streamError = nonEmptyStr(errObj.message, 'Chat completions stream error');
+    if (payload.error !== undefined && payload.error !== null) {
+      const errObj = asRecord(payload.error);
+      col.state.streamError =
+        nonEmptyStr(errObj?.message) || nonEmptyStr(payload.error, 'Chat completions stream error');
       return;
     }
     if (nonEmptyStr(payload.model)) col.state.payloadModel = String(payload.model);
@@ -620,6 +651,7 @@ export async function parseOpenAiCompletionsSse(
     if (delta) {
       col.addThinking(typeof delta.reasoning_content === 'string' ? delta.reasoning_content : delta.reasoning);
       col.addText(delta.content);
+      col.addText(delta.refusal);
       if (Array.isArray(delta.tool_calls)) {
         ctx.markFirstDelta();
         for (let arrPos = 0; arrPos < delta.tool_calls.length; arrPos += 1) {
@@ -661,14 +693,21 @@ export async function parseOpenAiCompletionsSse(
     const fr = nonEmptyStr(choice?.finish_reason);
     if (fr) {
       sawFinishOrDone = true;
-      flushTools();
-      col.setStop(
-        fr === 'length'
-          ? 'length'
-          : fr === 'tool_calls' || fr === 'function_call' || col.state.toolCalls.length > 0
-            ? 'tool_use'
-            : 'end_turn',
-      );
+      if (fr === 'content_filter') {
+        if (!col.state.streamError) {
+          col.state.streamError = 'Chat Completions stream blocked by content_filter';
+        }
+        col.setStop('error');
+      } else {
+        if (!col.state.streamError) flushTools();
+        col.setStop(
+          fr === 'length'
+            ? 'length'
+            : fr === 'tool_calls' || fr === 'function_call' || col.state.toolCalls.length > 0
+              ? 'tool_use'
+              : 'end_turn',
+        );
+      }
     }
 
     const u = asRecord(payload.usage);
@@ -693,6 +732,6 @@ export async function parseOpenAiCompletionsSse(
   } else if (!col.state.streamError && sawAnyChoice && !sawFinishOrDone) {
     col.state.streamError = 'Unexpected EOF: Chat Completions SSE stream closed before finish_reason or [DONE]';
   }
-  flushTools();
+  if (!col.state.streamError) flushTools();
   return col.finish();
 }

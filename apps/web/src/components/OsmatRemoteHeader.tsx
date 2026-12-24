@@ -326,7 +326,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
               onClick={() => onSwitchStage(inMagpie ? 'local' : 'magpie')}
             >
               <IconMagpie size={17} />
-              {magpiePlugin.statusline?.ok ? (
+              {magpiePlugin.statusline?.ok && !magpiePlugin.statuslineError && !magpiePlugin.dashboardError ? (
                 <span className="mp-header-status-dot" aria-hidden="true" />
               ) : null}
             </button>

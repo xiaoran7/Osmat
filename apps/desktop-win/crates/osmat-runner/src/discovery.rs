@@ -232,51 +232,74 @@ fn read_runtime_hub_file(path: &Path) -> Option<((SocketAddr, String), Option<St
     Some((parsed_endpoint, token))
 }
 
+fn is_same_hub_origin(a: &(SocketAddr, String), b: &(SocketAddr, String)) -> bool {
+    a.0 == b.0 && a.1.eq_ignore_ascii_case(&b.1)
+}
+
 pub(crate) fn resolve_local_hub_endpoint_with(
     env_url: Option<&str>,
     env_local_hub_token: Option<&str>,
     env_api_token: Option<&str>,
     env_data_dir: Option<&Path>,
     osmat_home: &Path,
-) -> LocalHubEndpoint {
+) -> Option<LocalHubEndpoint> {
     let parsed_env_url = env_url.and_then(parse_loopback_hub_endpoint);
     let env_token =
         sanitize_header_token(env_local_hub_token).or_else(|| sanitize_header_token(env_api_token));
 
-    let mut candidates = Vec::with_capacity(2);
-    if let Some(dir) = env_data_dir.filter(|p| !p.as_os_str().is_empty()) {
-        candidates.push(dir.join(LOCAL_HUB_RUNTIME_FILE));
-    }
-    let home_candidate = osmat_home.join(LOCAL_HUB_RUNTIME_FILE);
-    if !candidates.iter().any(|p| p == &home_candidate) {
-        candidates.push(home_candidate);
+    if let (Some((addr, host_header)), Some(token)) = (parsed_env_url.clone(), env_token.clone()) {
+        return Some(LocalHubEndpoint {
+            addr,
+            host_header,
+            token: Some(token),
+        });
     }
 
-    for candidate in candidates {
-        if let Some((file_endpoint, file_token)) = read_runtime_hub_file(&candidate) {
-            let (addr, host_header) = parsed_env_url.unwrap_or(file_endpoint);
-            return LocalHubEndpoint {
-                addr,
-                host_header,
-                token: env_token.or(file_token),
+    let explicit_data_dir = env_data_dir.filter(|p| !p.as_os_str().is_empty());
+    let candidate = explicit_data_dir
+        .unwrap_or(osmat_home)
+        .join(LOCAL_HUB_RUNTIME_FILE);
+
+    if let Some((file_endpoint, file_token)) = read_runtime_hub_file(&candidate) {
+        if let Some(env_ep) = parsed_env_url {
+            let token = if is_same_hub_origin(&env_ep, &file_endpoint) {
+                env_token.or(file_token)
+            } else {
+                env_token
             };
+            return Some(LocalHubEndpoint {
+                addr: env_ep.0,
+                host_header: env_ep.1,
+                token,
+            });
         }
+        return Some(LocalHubEndpoint {
+            addr: file_endpoint.0,
+            host_header: file_endpoint.1,
+            token: env_token.or(file_token),
+        });
     }
 
-    let (addr, host_header) = parsed_env_url.unwrap_or_else(|| {
-        (
-            SocketAddr::from(([127, 0, 0, 1], DEFAULT_LOCAL_HUB_PORT)),
-            format!("127.0.0.1:{DEFAULT_LOCAL_HUB_PORT}"),
-        )
-    });
-    LocalHubEndpoint {
-        addr,
-        host_header,
-        token: env_token,
+    if let Some((addr, host_header)) = parsed_env_url {
+        return Some(LocalHubEndpoint {
+            addr,
+            host_header,
+            token: env_token,
+        });
     }
+
+    if explicit_data_dir.is_some() {
+        return None;
+    }
+
+    Some(LocalHubEndpoint {
+        addr: SocketAddr::from(([127, 0, 0, 1], DEFAULT_LOCAL_HUB_PORT)),
+        host_header: format!("127.0.0.1:{DEFAULT_LOCAL_HUB_PORT}"),
+        token: env_token,
+    })
 }
 
-pub(crate) fn resolve_local_hub_endpoint(osmat_home: &Path) -> LocalHubEndpoint {
+pub(crate) fn resolve_local_hub_endpoint(osmat_home: &Path) -> Option<LocalHubEndpoint> {
     let env_url = env::var("OSMAT_LOCAL_HUB_URL").ok();
     let env_local_hub_token = env::var("OSMAT_LOCAL_HUB_TOKEN").ok();
     let env_api_token = env::var("OSMAT_API_TOKEN").ok();
@@ -303,12 +326,27 @@ fn parse_http_status_code(raw: &[u8]) -> Option<u16> {
     parts.next()?.parse::<u16>().ok()
 }
 
+fn connect_loopback_stream(endpoint: &LocalHubEndpoint, timeout: Duration) -> Option<TcpStream> {
+    if let Ok(stream) = TcpStream::connect_timeout(&endpoint.addr, timeout) {
+        return Some(stream);
+    }
+    if endpoint.host_header.starts_with("localhost:") {
+        let ipv6_addr = SocketAddr::from((Ipv6Addr::LOCALHOST, endpoint.addr.port()));
+        if ipv6_addr != endpoint.addr {
+            if let Ok(stream) = TcpStream::connect_timeout(&ipv6_addr, timeout) {
+                return Some(stream);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn probe_local_osmat_hub_sessions_at(
     endpoint: &LocalHubEndpoint,
     timeout_ms: u64,
 ) -> LocalOsmatHubSessionsProbe {
     let timeout = Duration::from_millis(timeout_ms);
-    let Ok(mut stream) = TcpStream::connect_timeout(&endpoint.addr, timeout) else {
+    let Some(mut stream) = connect_loopback_stream(endpoint, timeout) else {
         return LocalOsmatHubSessionsProbe::default();
     };
     let _ = stream.set_read_timeout(Some(timeout));
@@ -364,7 +402,9 @@ pub fn probe_local_osmat_hub_sessions_for_home(
     osmat_home: &Path,
     timeout_ms: u64,
 ) -> LocalOsmatHubSessionsProbe {
-    let endpoint = resolve_local_hub_endpoint(osmat_home);
+    let Some(endpoint) = resolve_local_hub_endpoint(osmat_home) else {
+        return LocalOsmatHubSessionsProbe::default();
+    };
     probe_local_osmat_hub_sessions_at(&endpoint, timeout_ms)
 }
 

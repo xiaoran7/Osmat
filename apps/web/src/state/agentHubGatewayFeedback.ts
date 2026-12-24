@@ -5,7 +5,7 @@
  * Author: Tanner
  */
 import type { RemoteSessionInfo, RemoteSessionsSnapshot } from '../lib/agenthubRemoteFold';
-import { isLiveRunningExecutionState } from '../lib/agenthubSessionTree';
+import { isAnyLiveExecutionState } from '../lib/agenthubSessionTree';
 
 export type GatewayState = 'pending' | 'unavailable' | 'partial';
 
@@ -43,7 +43,7 @@ export function retainMissingSessions(current: SessionList, previous: SessionLis
     if (!fresh) {
       sessions.push(offline ? {
         ...old, online: false, controlConnected: false, desktopActive: false,
-        ...(isLiveRunningExecutionState(old.executionState) ? { executionState: 'idle', currentTurnId: null } : {}),
+        ...(isAnyLiveExecutionState(old.executionState) ? { executionState: 'idle', currentTurnId: null } : {}),
       } : old);
       continue;
     }
@@ -130,6 +130,7 @@ export interface GatewaySnapshotFeedbackInput {
 export interface GatewaySnapshotFeedbackResult {
   pending: boolean;
   offline: boolean;
+  authError: boolean;
   nextBackoffAttempt: number;
   nextError: string | null;
   nextGlobalCursor: number;
@@ -147,6 +148,7 @@ export function resolveGatewaySnapshotFeedback(
     return {
       pending: true,
       offline: false,
+      authError: false,
       nextBackoffAttempt: currentBackoffAttempt,
       nextError: null,
       nextGlobalCursor: currentGlobalCursor,
@@ -158,6 +160,7 @@ export function resolveGatewaySnapshotFeedback(
     return {
       pending: false,
       offline: true,
+      authError: isGatewayAuthError(gateway),
       nextBackoffAttempt: currentBackoffAttempt + 1,
       nextError: formatGatewayFeedbackMessage(gateway, error),
       nextGlobalCursor: currentGlobalCursor,
@@ -169,6 +172,7 @@ export function resolveGatewaySnapshotFeedback(
     return {
       pending: false,
       offline: false,
+      authError: false,
       nextBackoffAttempt: 0,
       nextError: '',
       nextGlobalCursor: currentGlobalCursor,
@@ -176,13 +180,16 @@ export function resolveGatewaySnapshotFeedback(
       cacheCursor: currentGlobalCursor,
     };
   }
+  const nextGlobalCursor = Math.max(currentGlobalCursor, incomingCursor);
+  const nextSnapshotCursor = Math.max(currentSnapshotCursor, incomingCursor);
   return {
     pending: false,
     offline: false,
+    authError: false,
     nextBackoffAttempt: 0,
     nextError: '',
-    nextGlobalCursor: incomingCursor,
-    nextSnapshotCursor: incomingCursor,
-    cacheCursor: incomingCursor,
+    nextGlobalCursor,
+    nextSnapshotCursor,
+    cacheCursor: nextGlobalCursor,
   };
 }

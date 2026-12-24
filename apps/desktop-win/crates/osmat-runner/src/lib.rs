@@ -12,11 +12,11 @@ pub mod watchdog;
 pub use config::{
     build_unified_runner_launch_spec, configured_runner_port, default_user_home_dir,
     discover_osmat_runner_binary_full, discover_osmat_runner_binary_in,
-    ensure_runner_identity_initialized, inspect_runner_meta, is_ephemeral_workspace_path,
-    legacy_agenthub_home_dir, load_runner_prefs_from, migrate_legacy_config_between,
-    migrate_legacy_runtime_state_between, osmat_home_root, osmat_runner_home_dir,
-    read_freshest_local_web_token, save_runner_prefs_to, OsmatRunnerPrefs, RunnerPublicMeta,
-    UnifiedRunnerLaunchSpec, DEFAULT_RUNNER_PORT,
+    ensure_runner_identity_initialized, has_valid_runner_identity, inspect_runner_meta,
+    is_ephemeral_workspace_path, legacy_agenthub_home_dir, load_runner_prefs_from,
+    migrate_legacy_config_between, migrate_legacy_runtime_state_between, osmat_home_root,
+    osmat_runner_home_dir, read_freshest_local_web_token, save_runner_prefs_to, OsmatRunnerPrefs,
+    RunnerPublicMeta, UnifiedRunnerLaunchSpec, DEFAULT_RUNNER_PORT,
 };
 pub use discovery::{
     discover_local_agent_providers, file_modified_epoch_ms, filter_clean_workspaces,
@@ -35,7 +35,8 @@ pub use process_probe::{
 };
 pub use remote_control::{collect_remote_control_status, OsmatRunnerRemoteControlStatus};
 pub use watchdog::{
-    format_cooldown_last_error, sleep_interruptible, RunnerWatchdogState, WatchdogRestartDecision,
+    format_cooldown_last_error, sleep_interruptible, try_arm_watchdog_after_failed_boot,
+    try_disarm_watchdog_for_stop, RunnerWatchdogState, WatchdogRestartDecision,
     COOLDOWN_LAST_ERROR_MSG, COOLDOWN_RETRY_SECS, FAST_BACKOFFS_MS, HEALTHY_RESET_SECS,
 };
 
@@ -289,37 +290,79 @@ mod tests {
         fs::create_dir_all(&data_dir).unwrap();
         fs::create_dir_all(&osmat_home).unwrap();
 
-        // Missing runtime files fall back to 127.0.0.1:4390 with no token.
-        let fallback = discovery::resolve_local_hub_endpoint_with(None, None, None, Some(&data_dir), &osmat_home);
+        // Missing runtime files with no explicit OSMAT_DATA_DIR fall back to 127.0.0.1:4390.
+        let fallback = discovery::resolve_local_hub_endpoint_with(None, None, None, None, &osmat_home)
+            .expect("default home should fall back to 4390");
         assert_eq!(fallback.addr, std::net::SocketAddr::from(([127, 0, 0, 1], 4390)));
         assert_eq!(fallback.host_header, "127.0.0.1:4390");
         assert_eq!(fallback.token, None);
 
-        // Runtime file in osmat_home is discovered when OSMAT_DATA_DIR has none.
+        // Runtime file in osmat_home is discovered when OSMAT_DATA_DIR is not set.
         fs::write(
             osmat_home.join("local-hub-runtime.json"),
             r#"{"url":"http://127.0.0.1:4411/","token":"home-tok"}"#,
         )
         .unwrap();
-        let from_home =
-            discovery::resolve_local_hub_endpoint_with(None, None, None, Some(&data_dir), &osmat_home);
+        let from_home = discovery::resolve_local_hub_endpoint_with(None, None, None, None, &osmat_home)
+            .expect("home runtime file should resolve");
         assert_eq!(from_home.addr, std::net::SocketAddr::from(([127, 0, 0, 1], 4411)));
         assert_eq!(from_home.token.as_deref(), Some("home-tok"));
 
-        // OSMAT_DATA_DIR takes precedence over osmat_home, and IPv6 loopback [::1] is allowed.
+        // Explicit OSMAT_DATA_DIR with no runtime file must NOT fall back to osmat_home or 4390.
+        let isolated_missing =
+            discovery::resolve_local_hub_endpoint_with(None, None, None, Some(&data_dir), &osmat_home);
+        assert_eq!(isolated_missing, None);
+
+        // OSMAT_DATA_DIR is read when present, and IPv6 loopback [::1] is allowed.
         fs::write(
             data_dir.join("local-hub-runtime.json"),
             r#"{"url":"http://[::1]:4422","token":"data-tok"}"#,
         )
         .unwrap();
         let from_data =
-            discovery::resolve_local_hub_endpoint_with(None, None, None, Some(&data_dir), &osmat_home);
+            discovery::resolve_local_hub_endpoint_with(None, None, None, Some(&data_dir), &osmat_home)
+                .expect("data dir runtime file should resolve");
         assert_eq!(
             from_data.addr,
             std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 4422))
         );
         assert_eq!(from_data.host_header, "[::1]:4422");
         assert_eq!(from_data.token.as_deref(), Some("data-tok"));
+
+        // Explicit OSMAT_LOCAL_HUB_URL pointing to a different port/origin must NOT carry file_token.
+        let cross_port = discovery::resolve_local_hub_endpoint_with(
+            Some("http://127.0.0.1:4599"),
+            None,
+            None,
+            None,
+            &osmat_home,
+        )
+        .expect("explicit loopback URL should resolve");
+        assert_eq!(cross_port.addr, std::net::SocketAddr::from(([127, 0, 0, 1], 4599)));
+        assert_eq!(cross_port.token, None);
+
+        let cross_host = discovery::resolve_local_hub_endpoint_with(
+            Some("http://localhost:4411"),
+            None,
+            None,
+            None,
+            &osmat_home,
+        )
+        .expect("explicit localhost URL should resolve");
+        assert_eq!(cross_host.host_header, "localhost:4411");
+        assert_eq!(cross_host.token, None);
+
+        // Same-origin OSMAT_LOCAL_HUB_URL reuses matching runtime file token.
+        let same_origin = discovery::resolve_local_hub_endpoint_with(
+            Some("http://127.0.0.1:4411"),
+            None,
+            None,
+            None,
+            &osmat_home,
+        )
+        .expect("same-origin URL should resolve");
+        assert_eq!(same_origin.addr, std::net::SocketAddr::from(([127, 0, 0, 1], 4411)));
+        assert_eq!(same_origin.token.as_deref(), Some("home-tok"));
 
         // Env overrides URL/token; OSMAT_LOCAL_HUB_TOKEN beats OSMAT_API_TOKEN.
         let from_env = discovery::resolve_local_hub_endpoint_with(
@@ -328,31 +371,43 @@ mod tests {
             Some("env-api-tok"),
             Some(&data_dir),
             &osmat_home,
-        );
+        )
+        .expect("env URL + token should resolve");
         assert_eq!(from_env.addr, std::net::SocketAddr::from(([127, 0, 0, 1], 4433)));
         assert_eq!(from_env.host_header, "localhost:4433");
         assert_eq!(from_env.token.as_deref(), Some("env-hub-tok"));
 
-        // Non-loopback URLs and CR/LF tokens are rejected safely.
+        // Non-loopback URLs and CR/LF tokens are rejected safely; explicit OSMAT_DATA_DIR stays isolated.
         fs::write(
             data_dir.join("local-hub-runtime.json"),
             r#"{"url":"http://192.168.1.50:4390","token":"leaked-tok"}"#,
         )
         .unwrap();
-        let rejected = discovery::resolve_local_hub_endpoint_with(
+        let rejected_isolated = discovery::resolve_local_hub_endpoint_with(
             Some("http://example.com:4390"),
             Some("bad\r\nX-Injected: 1"),
             Some("api-tok-ok"),
             Some(&data_dir),
             &osmat_home,
         );
-        assert_eq!(rejected.addr, std::net::SocketAddr::from(([127, 0, 0, 1], 4411)));
-        assert_eq!(rejected.token.as_deref(), Some("api-tok-ok"));
+        assert_eq!(rejected_isolated, None);
+
+        let rejected_home = discovery::resolve_local_hub_endpoint_with(
+            Some("http://example.com:4390"),
+            Some("bad\r\nX-Injected: 1"),
+            Some("api-tok-ok"),
+            None,
+            &osmat_home,
+        )
+        .expect("home runtime file should resolve when env URL is non-loopback");
+        assert_eq!(rejected_home.addr, std::net::SocketAddr::from(([127, 0, 0, 1], 4411)));
+        assert_eq!(rejected_home.token.as_deref(), Some("api-tok-ok"));
 
         // Malformed runtime file falls back cleanly without panicking.
         fs::write(osmat_home.join("local-hub-runtime.json"), "{not-json").unwrap();
         let malformed =
-            discovery::resolve_local_hub_endpoint_with(None, None, None, Some(&data_dir), &osmat_home);
+            discovery::resolve_local_hub_endpoint_with(None, None, None, None, &osmat_home)
+                .expect("malformed default home file should fall back to 4390");
         assert_eq!(malformed.addr, std::net::SocketAddr::from(([127, 0, 0, 1], 4390)));
         assert_eq!(malformed.token, None);
 
@@ -395,11 +450,74 @@ mod tests {
                 let _ = stream.write_all(&resp);
             }
         });
-        let ep = discovery::resolve_local_hub_endpoint_with(None, None, None, None, &base);
+        let ep = discovery::resolve_local_hub_endpoint_with(None, None, None, None, &base)
+            .expect("runtime file endpoint should resolve");
         let probe = discovery::probe_local_osmat_hub_sessions_at(&ep, 500);
         let _ = srv.join();
         assert!(probe.hub_reachable);
         assert_eq!(probe.session_count, 3);
+
+        // 1b. Explicit OSMAT_LOCAL_HUB_URL on another port must NOT send runtime file token
+        let listener_other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_other = listener_other.local_addr().unwrap().port();
+        let srv_other = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener_other.accept() {
+                let mut req = [0u8; 1024];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req[..n]);
+                assert!(!req_str.contains("X-Osmat-Token:"));
+                let body = r#"{"ok":true,"count":1}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let ep_other = discovery::resolve_local_hub_endpoint_with(
+            Some(&format!("http://127.0.0.1:{port_other}")),
+            None,
+            None,
+            None,
+            &base,
+        )
+        .expect("explicit other port should resolve");
+        assert_eq!(ep_other.token, None);
+        let probe_other = discovery::probe_local_osmat_hub_sessions_at(&ep_other, 500);
+        let _ = srv_other.join();
+        assert!(probe_other.hub_reachable);
+        assert_eq!(probe_other.session_count, 1);
+
+        // 1c. localhost URL falls back to [::1] when Hub only listens on IPv6 loopback
+        if let Ok(listener_v6) = TcpListener::bind("[::1]:0") {
+            let port_v6 = listener_v6.local_addr().unwrap().port();
+            let srv_v6 = thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener_v6.accept() {
+                    let mut req = [0u8; 512];
+                    let _ = stream.read(&mut req);
+                    let body = r#"{"ok":true,"count":2}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            let ep_v6 = discovery::resolve_local_hub_endpoint_with(
+                Some(&format!("http://localhost:{port_v6}")),
+                None,
+                None,
+                None,
+                &base,
+            )
+            .expect("localhost URL should resolve");
+            let probe_v6 = discovery::probe_local_osmat_hub_sessions_at(&ep_v6, 500);
+            let _ = srv_v6.join();
+            assert!(probe_v6.hub_reachable);
+            assert_eq!(probe_v6.session_count, 2);
+        }
 
         // 2. Non-200 response (HTTP 401) is rejected even if JSON has ok:true
         let listener_401 = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -521,5 +639,105 @@ mod tests {
         assert!(runner_200.reachable);
         assert!(!runner_200.port_occupied_by_other);
         assert_eq!(runner_200.host_generation.as_deref(), Some("gen-1"));
+    }
+
+    #[test]
+    fn rejects_corrupt_legacy_json_preserves_valid_identity_and_honors_osmat_runner_dir() {
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => env::set_var(self.key, v),
+                    None => env::remove_var(self.key),
+                }
+            }
+        }
+
+        let base = env::temp_dir().join(format!("osmat-runner-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let osmat_dir = base.join("custom-state");
+        let legacy_dir = base.join(".agenthub");
+        fs::create_dir_all(&osmat_dir).unwrap();
+        fs::create_dir_all(&legacy_dir).unwrap();
+
+        let _env_guard = EnvGuard {
+            key: "OSMAT_RUNNER_DIR",
+            prev: env::var_os("OSMAT_RUNNER_DIR"),
+        };
+        env::set_var("OSMAT_RUNNER_DIR", &osmat_dir);
+        assert_eq!(osmat_runner_home_dir(), osmat_dir);
+
+        // Seed a valid canonical Osmat identity and device config
+        fs::write(osmat_dir.join("identity.json"), r#"{"device_id":"dev-canonical-1"}"#).unwrap();
+        fs::write(osmat_dir.join("device.json"), r#"{"device_name":"Canonical-PC"}"#).unwrap();
+        fs::write(osmat_dir.join("local-web.token"), "valid-tok\n").unwrap();
+
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        let write_newer = |path: &Path, content: &str| {
+            fs::write(path, content).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(future)
+                .unwrap();
+        };
+
+        // Newer truncated/corrupt legacy identity + device + empty token must be rejected
+        write_newer(&legacy_dir.join("identity.json"), r#"{"device_id":"#);
+        write_newer(&legacy_dir.join("device.json"), "[]");
+        write_newer(&legacy_dir.join("local-web.token"), "   \n");
+
+        let meta_corrupt = inspect_runner_meta(&osmat_dir, &legacy_dir);
+        assert_eq!(meta_corrupt.device_id.as_deref(), Some("dev-canonical-1"));
+        assert_eq!(meta_corrupt.device_name.as_deref(), Some("Canonical-PC"));
+        assert!(!meta_corrupt.legacy_migration_available);
+        assert!(meta_corrupt.unified_home_active);
+
+        let (migrated, skipped) = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, false);
+        assert!(migrated.is_empty());
+        assert!(skipped.contains(&"identity.json".to_string()));
+        assert!(skipped.contains(&"device.json".to_string()));
+        assert_eq!(
+            fs::read_to_string(osmat_dir.join("identity.json")).unwrap(),
+            r#"{"device_id":"dev-canonical-1"}"#
+        );
+        assert_eq!(
+            fs::read_to_string(osmat_dir.join("local-web.token")).unwrap(),
+            "valid-tok\n"
+        );
+
+        // Newer valid legacy identity with a DIFFERENT device_id must STILL never overwrite canonical identity.json
+        write_newer(&legacy_dir.join("identity.json"), r#"{"device_id":"dev-other-2"}"#);
+        let meta_conflict = inspect_runner_meta(&osmat_dir, &legacy_dir);
+        assert_eq!(meta_conflict.device_id.as_deref(), Some("dev-canonical-1"));
+        assert!(!meta_conflict.legacy_migration_available);
+
+        let (migrated_conflict, skipped_conflict) = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
+        assert!(migrated_conflict.is_empty());
+        assert!(skipped_conflict.contains(&"identity.json".to_string()));
+        assert_eq!(
+            fs::read_to_string(osmat_dir.join("identity.json")).unwrap(),
+            r#"{"device_id":"dev-canonical-1"}"#
+        );
+
+        // Newer valid legacy device.json still refreshes atomically without leaving temp files
+        write_newer(&legacy_dir.join("device.json"), r#"{"device_name":"Updated-PC"}"#);
+        let (migrated_dev, _) = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
+        assert_eq!(migrated_dev, vec!["device.json".to_string()]);
+        assert_eq!(
+            fs::read_to_string(osmat_dir.join("device.json")).unwrap(),
+            r#"{"device_name":"Updated-PC"}"#
+        );
+        let leftover_tmp = fs::read_dir(&osmat_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!leftover_tmp);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

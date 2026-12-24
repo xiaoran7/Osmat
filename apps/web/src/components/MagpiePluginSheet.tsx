@@ -4,6 +4,7 @@
  * Author: Tanner
  */
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import '../styles/magpie-plugin.css';
 import type { MagpieProbeOutcome } from '../lib/magpiePluginClient';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import { IconCheck, IconRefresh, IconShieldKey, IconSpark } from './Icons';

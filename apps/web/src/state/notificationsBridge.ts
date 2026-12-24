@@ -6,6 +6,7 @@
  * Author: Tanner
  */
 import { isTauriDesktopHost, notifyDesktopNative } from '../utils/tauriHostBridge';
+import { validateNtfyServerUrl } from './notificationValidation';
 import { sendFcmPushNotification } from './productConfigActions';
 
 export interface OsmatNotificationDispatchPrefs {
@@ -38,7 +39,7 @@ interface NativeNotifyBridge {
   requestNotificationPermission?: () => boolean;
   openNotificationSettings?: () => boolean;
   setNativeAlertsEnabled?: (enabled: boolean) => boolean;
-  postAlertNotification?: (title: string, body: string) => boolean;
+  postAlertNotification?: (title: string, body: string, sessionId?: string) => boolean;
   playAlertSound?: () => boolean;
   isIgnoringBatteryOptimizations?: () => boolean;
   requestIgnoreBatteryOptimizations?: () => boolean;
@@ -195,7 +196,16 @@ export async function dispatchOsmatNotification(
   const focused = bridge?.isAppInForeground?.() ?? (typeof document !== 'undefined' && !document.hidden && document.hasFocus());
   if (!nativeAlreadyHandlesAlert && typeof window !== 'undefined' && (forceEvenIfFocused || !focused)) {
     if (bridge?.postAlertNotification) {
-      localShown = Boolean(bridge.postAlertNotification(title, body));
+      const sessionId = meta?.sessionId?.trim() || undefined;
+      if (sessionId) {
+        try {
+          localShown = Boolean(bridge.postAlertNotification(title, body, sessionId));
+        } catch {
+          localShown = Boolean(bridge.postAlertNotification(title, body));
+        }
+      } else {
+        localShown = Boolean(bridge.postAlertNotification(title, body));
+      }
     } else if (inTauri) {
       localShown = await notifyDesktopNative(title, body);
     } else if ('Notification' in window && Notification.permission === 'granted') {
@@ -228,32 +238,37 @@ export async function dispatchOsmatNotification(
 
   if (notifPrefs.ntfyEnabled && notifPrefs.ntfyTopic.trim()) {
     const topic = notifPrefs.ntfyTopic.trim();
-    let server = (notifPrefs.ntfyServer.trim() || 'https://ntfy.sh').replace(/\/+$/, '');
-    const encTopic = encodeURIComponent(topic);
-    if (server.endsWith(`/${topic}`)) server = server.slice(0, -(topic.length + 1));
-    else if (server.endsWith(`/${encTopic}`)) server = server.slice(0, -(encTopic.length + 1));
-    let isSubpathServer = false;
-    try {
-      const parsed = new URL(server);
-      isSubpathServer = parsed.pathname.replace(/\/+$/, '').length > 0;
-    } catch { /* fallback to root JSON publish */ }
-    const headers: Record<string, string> = {
-      'Content-Type': isSubpathServer ? 'text/plain; charset=utf-8' : 'application/json; charset=utf-8',
-    };
-    if (notifPrefs.ntfyToken.trim()) headers.Authorization = `Bearer ${notifPrefs.ntfyToken.trim()}`;
-    const targetUrl = isSubpathServer
-      ? `${server}/${encTopic}?title=${encodeURIComponent(title)}`
-      : server;
-    try {
-      const res = await fetch(targetUrl, {
-        method: 'POST',
-        headers,
-        body: isSubpathServer ? body : JSON.stringify({ topic, title, message: body }),
-      });
-      ntfySent = res.ok;
-      if (!res.ok) ntfyError = `HTTP ${res.status}`;
-    } catch (err) {
-      ntfyError = err instanceof Error ? err.message : 'Network error';
+    const validated = validateNtfyServerUrl(notifPrefs.ntfyServer);
+    if (!validated.ok) {
+      ntfyError = 'Invalid ntfy server URL (http:// or https:// required)';
+    } else {
+      let server = validated.normalizedUrl;
+      const encTopic = encodeURIComponent(topic);
+      if (server.endsWith(`/${topic}`)) server = server.slice(0, -(topic.length + 1));
+      else if (server.endsWith(`/${encTopic}`)) server = server.slice(0, -(encTopic.length + 1));
+      let isSubpathServer = false;
+      try {
+        const parsed = new URL(server);
+        isSubpathServer = parsed.pathname.replace(/\/+$/, '').length > 0;
+      } catch { /* fallback to root JSON publish */ }
+      const headers: Record<string, string> = {
+        'Content-Type': isSubpathServer ? 'text/plain; charset=utf-8' : 'application/json; charset=utf-8',
+      };
+      if (notifPrefs.ntfyToken.trim()) headers.Authorization = `Bearer ${notifPrefs.ntfyToken.trim()}`;
+      const targetUrl = isSubpathServer
+        ? `${server}/${encTopic}?title=${encodeURIComponent(title)}`
+        : server;
+      try {
+        const res = await fetch(targetUrl, {
+          method: 'POST',
+          headers,
+          body: isSubpathServer ? body : JSON.stringify({ topic, title, message: body }),
+        });
+        ntfySent = res.ok;
+        if (!res.ok) ntfyError = `HTTP ${res.status}`;
+      } catch (err) {
+        ntfyError = err instanceof Error ? err.message : 'Network error';
+      }
     }
   }
 
