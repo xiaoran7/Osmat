@@ -449,9 +449,17 @@ internal class RemoteWorkMonitor(
         ): Boolean {
             if (!polled.active) return false
             val reqApproval = requested?.approval
-            if (latest.approval == reqApproval) return false
-            if (polled.approval == reqApproval) return true
-            if (latest.approval != null && polled.approval == null) return true
+            if (latest.approval != reqApproval) {
+                if (polled.approval == reqApproval) return true
+                if (latest.approval != null && polled.approval == null) return true
+            }
+            val reqQuestionId = requested?.questionId?.trim().orEmpty()
+            val latestQuestionId = latest.questionId.trim()
+            val polledQuestionId = polled.questionId.trim()
+            if (latestQuestionId != reqQuestionId) {
+                if (polledQuestionId == reqQuestionId) return true
+                if (latestQuestionId.isNotEmpty() && polledQuestionId.isEmpty()) return true
+            }
             return false
         }
 

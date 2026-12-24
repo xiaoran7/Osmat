@@ -454,4 +454,55 @@ class ApprovalNotificationIsolationTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `RemoteWorkMonitor applyPollUpdates preserves newer questionId and cancelled question state against stale in-flight polls`() {
+        val monitor = RemoteWorkMonitor({}, {})
+
+        // Case 1: In-flight poll starts on waiting_input/q-A, Web updates to waiting_input/q-B, stale poll returns q-A
+        val workA = RemoteWork("pc-1", "hub-q1", "turn-q", 1_000L, state = "waiting_input", start = true, questionId = "q-A")
+        monitor.update(workA)
+        val requestedA = mapOf(workA.key to workA)
+        monitor.update(workA.copy(start = false, state = "waiting_input", questionId = "q-B"))
+
+        // Stale poll returning q-A must not overwrite q-B
+        monitor.applyPollUpdates(requestedA, listOf(workA.copy(start = false, activityAtMs = 2_000L)))
+        val afterStalePoll = monitor.visibleWork().first { it.key == workA.key }
+        assertEquals("waiting_input", afterStalePoll.state)
+        assertEquals("q-B", afterStalePoll.questionId)
+
+        // Stale poll returning running/"" must also not clear newer q-B
+        monitor.applyPollUpdates(requestedA, listOf(workA.copy(start = false, state = "running", questionId = "", activityAtMs = 2_100L)))
+        val afterStaleRunning = monitor.visibleWork().first { it.key == workA.key }
+        assertEquals("waiting_input", afterStaleRunning.state)
+        assertEquals("q-B", afterStaleRunning.questionId)
+
+        // Subsequent late cancel for q-A still must not flip q-B to running
+        monitor.cancelQuestionFromPush("q-A", "ah:pc-1::hub-q1", "turn-q")
+        val afterLateCancel = monitor.visibleWork().first { it.key == workA.key }
+        assertEquals("waiting_input", afterLateCancel.state)
+        assertEquals("q-B", afterLateCancel.questionId)
+
+        // Case 2: In-flight poll starts on waiting_input/q-A, push cancels q-A -> running/"", stale poll returns q-A
+        val workCancelled = RemoteWork("pc-1", "hub-q2", "turn-q2", 1_000L, state = "waiting_input", start = true, questionId = "q-A")
+        monitor.update(workCancelled)
+        val requestedCancelled = mapOf(workCancelled.key to workCancelled)
+        monitor.cancelQuestionFromPush("q-A", "ah:pc-1::hub-q2", "turn-q2")
+        assertEquals("running", monitor.visibleWork().first { it.key == workCancelled.key }.state)
+
+        // Stale poll returning cancelled q-A must not revert running back to waiting_input/q-A
+        monitor.applyPollUpdates(requestedCancelled, listOf(workCancelled.copy(start = false, activityAtMs = 2_000L)))
+        val afterStaleCancelledPoll = monitor.visibleWork().first { it.key == workCancelled.key }
+        assertEquals("running", afterStaleCancelledPoll.state)
+        assertEquals("", afterStaleCancelledPoll.questionId)
+
+        // A genuinely newer question q-C discovered by poll after q-A was cancelled is still applied
+        monitor.applyPollUpdates(
+            requestedCancelled,
+            listOf(workCancelled.copy(start = false, state = "waiting_input", questionId = "q-C", activityAtMs = 2_200L)),
+        )
+        val afterNewQuestionPoll = monitor.visibleWork().first { it.key == workCancelled.key }
+        assertEquals("waiting_input", afterNewQuestionPoll.state)
+        assertEquals("q-C", afterNewQuestionPoll.questionId)
+    }
 }
