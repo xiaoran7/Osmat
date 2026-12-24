@@ -213,6 +213,7 @@ describe('ACP bridge approval auto-denial, per-session concurrency & stdin EOF c
             res.write(`event: approval_needed\ndata: ${JSON.stringify({ approvalId: 'appr_404', toolName: 'exec_shell', code: 'HIGH_RISK_SHELL_APPROVAL' })}\n\n`);
             res.write(`event: approval_needed\ndata: ${JSON.stringify({ approvalId: 'appr_409', toolName: 'write_file', code: 'STRICT_MODE_APPROVAL' })}\n\n`);
             res.write('event: text_delta\ndata: {"delta":"done"}\n\n');
+            res.write('event: run_done\ndata: {"ok":true}\n\n');
             res.end();
             return;
           }
@@ -573,4 +574,102 @@ describe('ACP bridge approval auto-denial, per-session concurrency & stdin EOF c
     expect(abortCalls.filter((id) => id === 'run_eof_c')).toHaveLength(1);
     expect(streamPromptsBySession.get('sess_eof_c')).toEqual(['C1']);
   }, 15000);
+
+  it('returns JSON-RPC -32000 when a non-cancelled SSE stream ends before run_done', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'osmat-acp-premature-eof-'));
+    cleanups.push(() => rm(tmpDir, { recursive: true, force: true }));
+
+    const mockHub = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        if (req.method === 'POST' && req.url === '/v1/runs/stream') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Osmat-Run-Id': 'run_premature_eof_1' });
+          res.write('event: text_delta\ndata: {"delta":"partial"}\n\n');
+          res.end();
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise<void>((r) => mockHub.listen(0, '127.0.0.1', r));
+    cleanups.push(() => new Promise<void>((r) => {
+      mockHub.closeAllConnections?.();
+      mockHub.close(() => r());
+    }));
+    const port = (mockHub.address() as AddressInfo).port;
+
+    const scriptPath = join(tmpDir, 'bridge.mjs');
+    await writeFile(scriptPath, buildOsmatAcpBridgeScript(SERVER_VERSION, tmpDir), 'utf8');
+    const br = spawnBridgeClient(scriptPath, `http://127.0.0.1:${port}`, tmpDir);
+    cleanups.push(() => stopBridgeClient(br));
+
+    br.send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 'sess_eof_missing_done', prompt: 'TRUNCATED' } });
+    await br.waitFor(() => br.received.some((m) => m.id === 2));
+    const resp = br.received.find((m) => m.id === 2);
+    expect(resp?.result).toBeUndefined();
+    expect(resp?.error).toMatchObject({ code: -32000, message: 'Osmat stream ended before run_done' });
+
+    br.child.stdin.end();
+    expect(await br.waitForExit()).toBe(0);
+  });
+
+  it('preserves original JSON-RPC request id with -32603 when handlePromptRequest throws', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-acp-throw-id-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const acp = new OsmatAcpServer(undefined, {
+      dataDir,
+      streamTurn: async (req) => makeTurnResult(req, { stopReason: 'end_turn', text: 'ok' }),
+    });
+
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const received: Array<Record<string, unknown>> = [];
+    const waiters: Array<() => void> = [];
+    let outBuf = '';
+    output.on('data', (chunk: Buffer) => {
+      outBuf += chunk.toString('utf8');
+      const lines = outBuf.split('\n');
+      outBuf = lines.pop() ?? '';
+      for (const ln of lines) {
+        if (!ln.trim()) continue;
+        received.push(JSON.parse(ln) as Record<string, unknown>);
+        while (waiters.length > 0) waiters.shift()!();
+      }
+    });
+    const waitFor = async (pred: () => boolean): Promise<void> => {
+      const deadline = Date.now() + 4000;
+      while (!pred()) {
+        if (Date.now() > deadline) throw new Error('Timed out waiting for standalone ACP error response');
+        await new Promise<void>((r) => {
+          const t = setTimeout(r, 30);
+          waiters.push(() => { clearTimeout(t); r(); });
+        });
+      }
+    };
+
+    const rl = attachAcpStdioServer(acp, input, output);
+    cleanups.push(async () => {
+      rl.close();
+      await new Promise<void>((r) => setImmediate(r));
+    });
+
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: {} })}\n`);
+    await waitFor(() => received.some((m) => m.id === 1));
+    const sid = (received.find((m) => m.id === 1)!.result as { sessionId: string }).sessionId;
+
+    const session = acp.getSession(sid)!;
+    session.context.refreshDiskSkills = () => {
+      throw new Error('disk skills read boom');
+    };
+
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 42, method: 'session/prompt', params: { sessionId: sid, prompt: 'TRIGGER_THROW' } })}\n`);
+    await waitFor(() => received.some((m) => m.id === 42 || m.id === null));
+    const errResp = received.find((m) => m.id === 42);
+    expect(errResp).toBeDefined();
+    expect(errResp?.error).toMatchObject({ code: -32603, message: 'disk skills read boom' });
+    expect(received.some((m) => m.id === null)).toBe(false);
+  });
 });

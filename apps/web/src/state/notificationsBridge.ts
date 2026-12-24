@@ -301,3 +301,7 @@ export async function dispatchOsmatNotification(
     ...(fcmError ? { fcmError } : {}),
   };
 }
+
+export function isAppInBackground(): boolean {
+  return (typeof document !== 'undefined' && document.hidden) || androidWorkBridge()?.isAppInForeground?.() === false;
+}

@@ -212,7 +212,14 @@ export async function fetchRemoteSessionsSnapshot(
       runners: [],
       sessions: [],
       error: res.errorMessage ?? res.errorCode ?? '无法拉取远端会话',
-      gateway: { state: 'unavailable', status: res.status, error: res.errorCode, message: res.errorMessage, authError: res.status === 401 || res.status === 403 },
+      gateway: {
+        state: 'unavailable',
+        status: res.status,
+        error: res.errorCode,
+        message: res.errorMessage,
+        authError: res.status === 401 || res.status === 403,
+        ...(res.retryAfterMs !== undefined ? { retryAfterMs: res.retryAfterMs } : {}),
+      },
     };
   }
   const raw = res.data;
@@ -454,12 +461,13 @@ export async function fetchRemoteEvents(
   data: { events: RemoteEventEnvelope[]; cursor: number; serverCursor: number; truncatedReset: boolean } | null;
   errorCode?: string;
   errorMessage?: string;
+  retryAfterMs?: number;
 }> {
   let accumulated: RemoteEvent[] = (options?.existingEvents ?? []).map(toCoreRemoteEvent);
   let lastStatus = 200;
   let lastServerCursor = 0;
   const errState: {
-    failedRes: { status: number; errorCode?: string; errorMessage?: string } | null;
+    failedRes: { status: number; errorCode?: string; errorMessage?: string; retryAfterMs?: number } | null;
   } = { failedRes: null };
 
   try {
@@ -482,7 +490,7 @@ export async function fetchRemoteEvents(
         );
         lastStatus = res.status;
         if (!res.ok || !res.data) {
-          errState.failedRes = { status: res.status, errorCode: res.errorCode, errorMessage: res.errorMessage };
+          errState.failedRes = { status: res.status, errorCode: res.errorCode, errorMessage: res.errorMessage, retryAfterMs: res.retryAfterMs };
           throw new Error(res.errorCode || `HTTP_${res.status}`);
         }
         if (!res.data.truncated && (res.data.has_more || res.data.events?.length >= 1000)
@@ -533,6 +541,7 @@ export async function fetchRemoteEvents(
         data: null,
         errorCode: errState.failedRes.errorCode,
         errorMessage: errState.failedRes.errorMessage,
+        ...(errState.failedRes.retryAfterMs !== undefined ? { retryAfterMs: errState.failedRes.retryAfterMs } : {}),
       };
     }
     const msg = err instanceof Error ? err.message : String(err);
@@ -655,21 +664,27 @@ export async function selectRemoteFsWorkspace(runnerId: string, path: string, si
   );
 }
 
-function extractFrameCursorNum(frame: StreamFrame): number {
-  if (frame.id) {
-    const idNum = Number(frame.id);
+export function resolvePositiveFrameCursor(parsedCursor: unknown, frameId?: string): number {
+  if (typeof parsedCursor === 'number' && Number.isSafeInteger(parsedCursor) && parsedCursor > 0) {
+    return parsedCursor;
+  }
+  if (frameId) {
+    const idNum = Number(frameId);
     if (Number.isSafeInteger(idNum) && idNum > 0) return idNum;
   }
+  return 0;
+}
+
+function extractFrameCursorNum(frame: StreamFrame): number {
+  const idCursor = resolvePositiveFrameCursor(undefined, frame.id);
+  if (idCursor > 0) return idCursor;
   if (!frame.data) return 0;
   try {
     const parsed = JSON.parse(frame.data) as { cursor?: unknown };
-    if (typeof parsed.cursor === 'number' && Number.isSafeInteger(parsed.cursor) && parsed.cursor > 0) {
-      return parsed.cursor;
-    }
+    return resolvePositiveFrameCursor(parsed.cursor);
   } catch {
-    // ignore non-JSON frame
+    return 0;
   }
-  return 0;
 }
 
 /**
@@ -724,13 +739,7 @@ export function subscribeRemoteStream(
         if (!frame.data) continue;
         try {
           const parsed = JSON.parse(frame.data) as Record<string, unknown>;
-          const frameCursor = frame.id ? Number(frame.id) : NaN;
-          const cursor =
-            typeof parsed.cursor === 'number'
-              ? parsed.cursor
-              : Number.isSafeInteger(frameCursor) && frameCursor >= 0
-                ? frameCursor
-                : 0;
+          const cursor = resolvePositiveFrameCursor(parsed.cursor, frame.id);
           if (cursor > 0 || (parsed.payload && typeof parsed.payload === 'object')) {
             onEvent({
               cursor,

@@ -160,22 +160,32 @@ internal class OsmatAssistSession(context: android.content.Context) : VoiceInter
             val root = assist.getWindowNodeAt(i)?.rootViewNode ?: continue
             if (walkViewNode(root, texts)) passwordDetected = true
         }
-        HeraldAssistService.latestSnapshot = HeraldAssistService.AssistScreenSnapshot(
-            packageName = comp?.packageName.orEmpty(),
+        HeraldAssistService.latestSnapshot = buildSnapshot(
+            packageName = comp?.packageName,
             activityName = comp?.className,
-            visibleTexts = texts,
-            hasPasswordNode = passwordDetected,
+            collectedTexts = texts,
+            passwordDetected = passwordDetected,
             capturedAtMs = System.currentTimeMillis(),
         )
     }
 
     private fun walkViewNode(node: AssistStructure.ViewNode, outTexts: MutableList<String>): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && node.isAssistBlocked) return false
-        var hasPassword = isPasswordInputType(node.inputType)
-        if (outTexts.size < MAX_ASSIST_NODES) {
-            node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { outTexts.add(it.take(160)) }
-            node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { outTexts.add(it.take(160)) }
+        val htmlInfo = node.htmlInfo
+        val htmlTag = htmlInfo?.tag
+        val htmlAttrs = if (htmlTag?.trim()?.equals("input", ignoreCase = true) == true) {
+            htmlInfo.attributes?.mapNotNull { attr -> attr?.let { it.first to it.second } }
+        } else {
+            null
         }
+        var hasPassword = collectNodeTexts(
+            inputType = node.inputType,
+            htmlTag = htmlTag,
+            htmlAttributes = htmlAttrs,
+            text = node.text,
+            contentDescription = node.contentDescription,
+            outTexts = outTexts,
+        )
         for (idx in 0 until node.childCount) {
             val child = node.getChildAt(idx) ?: continue
             if (walkViewNode(child, outTexts)) hasPassword = true
@@ -197,6 +207,48 @@ internal class OsmatAssistSession(context: android.content.Context) : VoiceInter
                 else -> false
             }
         }
+
+        internal fun isHtmlPasswordInput(
+            tag: String?,
+            attributes: Iterable<Pair<String?, String?>>?,
+        ): Boolean {
+            if (tag?.trim()?.equals("input", ignoreCase = true) != true) return false
+            val attrs = attributes ?: return false
+            return attrs.any { (name, value) ->
+                name?.trim()?.equals("type", ignoreCase = true) == true &&
+                    value?.trim()?.equals("password", ignoreCase = true) == true
+            }
+        }
+
+        internal fun collectNodeTexts(
+            inputType: Int,
+            htmlTag: String?,
+            htmlAttributes: Iterable<Pair<String?, String?>>?,
+            text: CharSequence?,
+            contentDescription: CharSequence?,
+            outTexts: MutableList<String>,
+        ): Boolean {
+            val isPassword = isPasswordInputType(inputType) || isHtmlPasswordInput(htmlTag, htmlAttributes)
+            if (!isPassword && outTexts.size < MAX_ASSIST_NODES) {
+                text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { outTexts.add(it.take(160)) }
+                contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { outTexts.add(it.take(160)) }
+            }
+            return isPassword
+        }
+
+        internal fun buildSnapshot(
+            packageName: String?,
+            activityName: String?,
+            collectedTexts: List<String>,
+            passwordDetected: Boolean,
+            capturedAtMs: Long,
+        ): HeraldAssistService.AssistScreenSnapshot = HeraldAssistService.AssistScreenSnapshot(
+            packageName = packageName.orEmpty(),
+            activityName = activityName,
+            visibleTexts = if (passwordDetected) emptyList() else collectedTexts,
+            hasPasswordNode = passwordDetected,
+            capturedAtMs = capturedAtMs,
+        )
     }
 }
 
