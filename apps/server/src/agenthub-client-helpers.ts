@@ -9,6 +9,8 @@ export interface AgentHubProxyResponse {
   ok: boolean;
   status: number;
   code?: string;
+  retryAfter?: string;
+  retryAfterMs?: number;
   body: Record<string, unknown>;
 }
 
@@ -155,8 +157,22 @@ export function safeHostLabel(rawUrl: string): string {
   try { return new URL(rawUrl).host || rawUrl; } catch { return rawUrl; }
 }
 
-export function writeSseJsonError(res: ServerResponse, status: number, payload: Record<string, unknown>): void {
+export function sanitizeRetryAfterHeader(raw?: string | null): string | undefined {
+  const cleaned = raw?.replace(/[\r\n]+/g, '').trim();
+  return cleaned ? cleaned : undefined;
+}
+
+export function writeSseJsonError(
+  res: ServerResponse,
+  status: number,
+  payload: Record<string, unknown>,
+  extraHeaders?: Record<string, string>,
+): void {
   const buf = Buffer.from(JSON.stringify(payload), 'utf8');
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': String(buf.length) });
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': String(buf.length),
+    ...(extraHeaders ?? {}),
+  });
   res.end(buf);
 }

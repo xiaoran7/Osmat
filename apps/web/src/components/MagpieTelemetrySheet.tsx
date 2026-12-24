@@ -31,6 +31,7 @@ import {
 import type { MagpiePluginStore, MagpieUsageWindow } from '../state/useMagpiePluginStore';
 import { IconAlertFence, IconCheck, IconChevronRight, IconRefresh, IconSliders } from './Icons';
 import { BottomSheet, SegmentedControl } from './Primitives';
+import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 
 type MagpieTabId = 'quotas' | 'usage' | 'trace' | 'mcp';
 
@@ -586,7 +587,7 @@ export function MagpieTelemetrySheet({
                   })}
                 </div>
               )}
-              {mcpTestOutput ? <pre className="ah-code-pre mono">{mcpTestOutput}</pre> : null}
+              {mcpTestOutput ? <ScrollableCodeRegion className="ah-code-pre mono" aria-label="MCP 测试输出">{mcpTestOutput}</ScrollableCodeRegion> : null}
             </div>
           ) : null}
         </div>

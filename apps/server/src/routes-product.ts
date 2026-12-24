@@ -657,7 +657,7 @@ export async function handleOsmatProductRoute(
   const rollbackMatch = method === 'POST' ? /^\/v1\/checkpoints\/([^/]+)\/rollback$/.exec(pathname) : null;
   if (rollbackMatch) {
     const cpId = decodeURIComponent(rollbackMatch[1]!);
-    const cpRec = productStore.getCheckpoint(cpId);
+    const cpRec = productStore.getCheckpointMeta(cpId);
     if (!cpRec) {
       sendJson(res, 404, { ok: false, error: 'not_found', message: `Checkpoint "${cpId}" not found.` });
       return true;
