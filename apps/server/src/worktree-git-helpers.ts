@@ -11,11 +11,12 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
   symlinkSync,
   unlinkSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type {
   FileChangeLedgerEntry,
   WorkspaceDecisionRecord,
@@ -26,6 +27,7 @@ import type {
 import { matchesCollabGlob, normalizeCollabRelPath } from '@osmat/harness';
 import type { SqliteDatabaseLike } from './product-sqlite-schema.js';
 import { createProtectedDataDirContext, resolveJailedWorkspacePath } from './workspace-jail.js';
+import { isPathInsideRoot } from './workspace-path-guard.js';
 
 const DEFAULT_INCLUDE_FILES = ['.env', '.env.local'];
 const MAX_INCLUDE_FILE_BYTES = 2 * 1024 * 1024;
@@ -70,6 +72,46 @@ export function safeUnlinkJunctionOrSymlink(targetPath: string): void {
   const lst = lstatSync(targetPath, { throwIfNoEntry: false });
   if (!lst?.isSymbolicLink()) return;
   unlinkSync(targetPath);
+}
+
+function resolveContainedWorktreePath(worktreesRoot: string, worktreePath: string, gitError?: string): string {
+  const suffix = gitError ? ` (git error: ${gitError})` : '';
+  const lst = lstatSync(worktreePath, { throwIfNoEntry: false });
+  if (!lst || lst.isSymbolicLink()) {
+    throw new Error(`Refusing fallback removal for symlink or missing path: ${worktreePath}${suffix}`);
+  }
+  const realRoot = realpathSync.native(worktreesRoot);
+  const realTarget = realpathSync.native(worktreePath);
+  const sameRoot =
+    process.platform === 'win32'
+      ? realRoot.toLowerCase() === realTarget.toLowerCase()
+      : realRoot === realTarget;
+  if (sameRoot || !isPathInsideRoot(realRoot, realTarget)) {
+    throw new Error(`Refusing fallback removal outside managed worktrees root: ${worktreePath}${suffix}`);
+  }
+  return realTarget;
+}
+
+export async function removeWorktreeDirectory(
+  mainRepoPath: string,
+  worktreesRoot: string,
+  worktreePath: string,
+): Promise<void> {
+  const normalizedTarget = resolve(worktreePath);
+  const lst = lstatSync(normalizedTarget, { throwIfNoEntry: false });
+  if (!lst) return;
+  if (lst.isSymbolicLink()) {
+    throw new Error(`Refusing to remove symlink worktree path: ${normalizedTarget}`);
+  }
+  if (lst.isDirectory()) {
+    safeUnlinkJunctionOrSymlink(join(normalizedTarget, 'node_modules'));
+  }
+  const removed = await execGit(mainRepoPath, ['worktree', 'remove', '--force', normalizedTarget]);
+  if (!lstatSync(normalizedTarget, { throwIfNoEntry: false })) return;
+
+  const gitError = removed.ok ? '' : (removed.stderr.trim() || removed.stdout.trim());
+  const realTarget = resolveContainedWorktreePath(worktreesRoot, normalizedTarget, gitError);
+  rmSync(realTarget, { recursive: true, force: true });
 }
 
 export function parsePorcelainPaths(raw: string, opts?: { unstagedOnly?: boolean }): string[] {

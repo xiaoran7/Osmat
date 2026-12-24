@@ -3,9 +3,10 @@
  * Author: Tanner
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { WireStreamFn } from '@osmat/protocol';
 import { OsmatAcpServer } from '../src/acp-server.js';
@@ -302,5 +303,200 @@ describe('ACP session/prompt slot forwarding and fail-fast validation', () => {
     const validByCwdResp = JSON.parse(validByCwdOut.at(-1)!);
     expect(validByCwdResp.error).toBeUndefined();
     expect(validByCwdResp.result?.stopReason).toBe('end_turn');
+  });
+});
+
+describe('WorktreeSlotManager merge persistence and contained rmSync fallback', () => {
+  it('persists merged status and releases lease before cleanup failure, blocking duplicate mergeSlot retries', async () => {
+    const repo = initGitRepo();
+    const { repoKey } = resolveCanonicalRepoIdentity(repo);
+    const arbiter = new RepoArbiter();
+    const worktreesRoot = makeTempDir('osmat-slot-merge-fail-');
+    let failCleanup = true;
+    const mgr = new WorktreeSlotManager({
+      arbiter,
+      worktreesRoot,
+      onBeforeRemoveSlot: () => {
+        if (failCleanup) throw new Error('EBUSY: transient file lock');
+      },
+    });
+    closables.push(arbiter, mgr);
+
+    const slot = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Locked Cleanup', ownerRunId: 'run-locked' })).slot!;
+    writeFileSync(join(slot.worktreePath, 'src', 'locked.ts'), 'export const locked = true;\n', 'utf8');
+    expect(arbiter.getLease('run-locked')).toBeTruthy();
+
+    const firstMerge = await mgr.mergeSlot(slot.slotId);
+    expect(firstMerge.ok).toBe(false);
+    expect(firstMerge.code).toBe('SLOT_CLEANUP_FAILED');
+    expect(firstMerge.mergedCommit).toBeTruthy();
+    expect(firstMerge.cleanedUp).toBe(false);
+    expect(existsSync(join(repo, 'src', 'locked.ts'))).toBe(true);
+
+    const afterFail = mgr.getSlot(slot.slotId);
+    expect(afterFail?.status).toBe('merged');
+    expect(afterFail?.lastError).toContain('EBUSY');
+    expect(afterFail?.conflictFiles).toBeUndefined();
+    expect(afterFail?.conflictIntents).toBeUndefined();
+    expect(mgr.listSlots(repoKey, false)).toEqual([]);
+    expect(arbiter.getLease('run-locked')).toBeNull();
+
+    // Retry of mergeSlot must fail fast with ALREADY_MERGED
+    const secondMerge = await mgr.mergeSlot(slot.slotId);
+    expect(secondMerge).toMatchObject({ ok: false, code: 'ALREADY_MERGED', cleanedUp: false });
+
+    // Subsequent removeSlot once lock clears succeeds and clears lastError while keeping merged status
+    failCleanup = false;
+    expect(await mgr.removeSlot(slot.slotId)).toEqual({ ok: true });
+    expect(existsSync(slot.worktreePath)).toBe(false);
+    const finalized = mgr.getSlot(slot.slotId);
+    expect(finalized?.status).toBe('merged');
+    expect(finalized?.lastError).toBeUndefined();
+  });
+
+  it('keeps merged status and skips restoreSlotLink when removeSlot fails on a retained merged slot', async () => {
+    const repo = initGitRepo();
+    const git = (args: string[]) => execFileSync('git', args, { cwd: repo, windowsHide: true, stdio: 'pipe' });
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n', 'utf8');
+    writeFileSync(join(repo, 'package-lock.json'), '{"v":1}\n', 'utf8');
+    git(['add', '.']);
+    git(['commit', '-m', 'add lockfile']);
+    mkdirSync(join(repo, 'node_modules'), { recursive: true });
+    writeFileSync(join(repo, 'node_modules', 'sentinel'), 'keep', 'utf8');
+
+    const arbiter = new RepoArbiter();
+    const worktreesRoot = makeTempDir('osmat-slot-retained-fail-');
+    let failRemove = false;
+    const mgr = new WorktreeSlotManager({
+      arbiter,
+      worktreesRoot,
+      onBeforeRemoveSlot: (wtPath) => {
+        if (failRemove) {
+          rmSync(join(wtPath, 'node_modules'), { recursive: true, force: true });
+          throw new Error('EPERM: locked directory');
+        }
+      },
+    });
+    closables.push(arbiter, mgr);
+
+    const slot = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Retained Merged', ownerRunId: 'run-retained' })).slot!;
+    writeFileSync(join(slot.worktreePath, 'src', 'retained.ts'), 'export const r = 1;\n', 'utf8');
+    expect((await mgr.mergeSlot(slot.slotId, { cleanupAfterMerge: false })).ok).toBe(true);
+    expect(mgr.getSlot(slot.slotId)?.status).toBe('merged');
+
+    failRemove = true;
+    const res = await mgr.removeSlot(slot.slotId);
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('EPERM');
+    expect(res.error).not.toContain('Failed to restore node_modules link');
+    expect(existsSync(join(slot.worktreePath, 'node_modules'))).toBe(false);
+    expect(existsSync(join(repo, 'node_modules', 'sentinel'))).toBe(true);
+
+    const after = mgr.getSlot(slot.slotId);
+    expect(after?.status).toBe('merged');
+    expect(after?.lastError).toContain('EPERM');
+  });
+
+  it('removes slots with missing or corrupt .git via contained rmSync fallback in removeSlot and mergeSlot', async () => {
+    const repo = initGitRepo();
+    const git = (args: string[]) =>
+      execFileSync('git', args, { cwd: repo, windowsHide: true, stdio: 'pipe', encoding: 'utf8' });
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n', 'utf8');
+    writeFileSync(join(repo, 'package-lock.json'), '{"v":1}\n', 'utf8');
+    git(['add', '.']);
+    git(['commit', '-m', 'add lockfile']);
+    mkdirSync(join(repo, 'node_modules'), { recursive: true });
+    writeFileSync(join(repo, 'node_modules', 'sentinel'), 'keep', 'utf8');
+
+    const arbiter = new RepoArbiter();
+    const worktreesRoot = makeTempDir('osmat-slot-fallback-');
+    let corruptOnTeardown = false;
+    const mgr = new WorktreeSlotManager({
+      arbiter,
+      worktreesRoot,
+      onBeforeRemoveSlot: (wtPath) => {
+        if (corruptOnTeardown) writeFileSync(join(wtPath, '.git'), 'gitdir: /nonexistent/corrupt\n', 'utf8');
+      },
+    });
+    closables.push(arbiter, mgr);
+
+    // 1. removeSlot with deleted .git pointer
+    const broken = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Broken DotGit', ownerRunId: 'run-broken' })).slot!;
+    rmSync(join(broken.worktreePath, '.git'), { force: true });
+    expect(await mgr.removeSlot(broken.slotId)).toEqual({ ok: true });
+    expect(existsSync(broken.worktreePath)).toBe(false);
+    expect(existsSync(join(repo, 'node_modules', 'sentinel'))).toBe(true);
+    expect(git(['worktree', 'list', '--porcelain'])).not.toContain(broken.slotId);
+    expect(git(['branch', '--list', broken.branchName]).trim()).toBe('');
+    expect(arbiter.getLease('run-broken')).toBeNull();
+    expect(mgr.getSlot(broken.slotId)).toMatchObject({ status: 'removed' });
+    expect(mgr.getSlot(broken.slotId)?.lastError).toBeUndefined();
+
+    // 2. mergeSlot when .git becomes corrupt before teardown
+    const merged = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Corrupt On Merge Cleanup', ownerRunId: 'run-corrupt' })).slot!;
+    writeFileSync(join(merged.worktreePath, 'src', 'corrupt-ok.ts'), 'export const ok = true;\n', 'utf8');
+    corruptOnTeardown = true;
+    const mergeRes = await mgr.mergeSlot(merged.slotId);
+    expect(mergeRes.ok).toBe(true);
+    expect(mergeRes.cleanedUp).toBe(true);
+    expect(existsSync(merged.worktreePath)).toBe(false);
+    expect(existsSync(join(repo, 'src', 'corrupt-ok.ts'))).toBe(true);
+    expect(existsSync(join(repo, 'node_modules', 'sentinel'))).toBe(true);
+    expect(git(['worktree', 'list', '--porcelain'])).not.toContain(merged.slotId);
+    expect(git(['branch', '--list', merged.branchName]).trim()).toBe('');
+    expect(arbiter.getLease('run-corrupt')).toBeNull();
+    expect(mgr.getSlot(merged.slotId)?.status).toBe('merged');
+    expect(mgr.getSlot(merged.slotId)?.lastError).toBeUndefined();
+  });
+
+  it('refuses rmSync fallback for worktreesRoot itself, escaping symlinks, and outside paths', async () => {
+    const repo = initGitRepo();
+    const dataDir = makeTempDir('osmat-slot-contain-data-');
+    const worktreesRoot = makeTempDir('osmat-slot-contain-wt-');
+    const outsideDir = makeTempDir('osmat-slot-outside-');
+    writeFileSync(join(outsideDir, 'keep.txt'), 'do-not-delete', 'utf8');
+    writeFileSync(join(worktreesRoot, 'root-keep.txt'), 'do-not-delete', 'utf8');
+
+    const directSymlink = join(worktreesRoot, 'escape-link');
+    symlinkSync(outsideDir, directSymlink, process.platform === 'win32' ? 'junction' : 'dir');
+    const nestedOutside = join(outsideDir, 'nested');
+    mkdirSync(nestedOutside, { recursive: true });
+    writeFileSync(join(nestedOutside, 'keep.txt'), 'do-not-delete', 'utf8');
+
+    const arbiter = new RepoArbiter();
+    const mgr = new WorktreeSlotManager({ dataDir, arbiter, worktreesRoot });
+    closables.push(arbiter, mgr);
+
+    const rewriteSlotPath = (slotId: string, newPath: string) => {
+      const db = new DatabaseSync(mgr.dbPath);
+      try {
+        db.prepare('UPDATE worktree_slots SET worktree_path = ? WHERE slot_id = ?').run(newPath, slotId);
+      } finally {
+        db.close();
+      }
+    };
+
+    const dangerousTargets = [
+      worktreesRoot,
+      directSymlink,
+      join(directSymlink, 'nested'),
+      outsideDir,
+    ];
+
+    for (const [idx, targetPath] of dangerousTargets.entries()) {
+      const slot = (await mgr.createSlot({ repoPath: repo, taskTitle: `Guard ${idx}` })).slot!;
+      const realWorktree = slot.worktreePath;
+      rewriteSlotPath(slot.slotId, targetPath);
+
+      const res = await mgr.removeSlot(slot.slotId);
+      expect(res.ok, `target=${targetPath}`).toBe(false);
+      expect(existsSync(join(outsideDir, 'keep.txt'))).toBe(true);
+      expect(existsSync(join(nestedOutside, 'keep.txt'))).toBe(true);
+      expect(existsSync(join(worktreesRoot, 'root-keep.txt'))).toBe(true);
+
+      // Restore original worktree path so temp cleanup is tidy
+      rewriteSlotPath(slot.slotId, realWorktree);
+      expect((await mgr.removeSlot(slot.slotId)).ok).toBe(true);
+    }
   });
 });

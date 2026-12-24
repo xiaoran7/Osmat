@@ -27,6 +27,7 @@ import {
   execGit,
   parseNumstatTotals,
   parsePorcelainPaths,
+  removeWorktreeDirectory,
   rowToSlot,
   safeUnlinkJunctionOrSymlink,
   sanitizeBranchSlug,
@@ -507,11 +508,6 @@ export class WorktreeSlotManager {
       }
       return result;
     }
-    if (opts?.cleanupAfterMerge !== false) {
-      const removed = await this.removeSlotSerialized(slotId, { markStatus: 'merged' });
-      if (!removed.ok) return { ...result, ok: false, code: 'SLOT_CLEANUP_FAILED', error: removed.error };
-      return { ...result, cleanedUp: true };
-    }
     this.saveSlot({
       ...this.getSlot(slotId)!,
       status: 'merged',
@@ -521,6 +517,11 @@ export class WorktreeSlotManager {
       updatedAt: new Date().toISOString(),
     });
     if (slot.ownerRunId) this.arbiter.releaseLease(slot.ownerRunId);
+    if (opts?.cleanupAfterMerge !== false) {
+      const removed = await this.removeSlotSerialized(slotId, { markStatus: 'merged' });
+      if (!removed.ok) return { ...result, ok: false, code: 'SLOT_CLEANUP_FAILED', error: removed.error };
+      return { ...result, cleanedUp: true };
+    }
     return result;
   }
 
@@ -685,17 +686,19 @@ export class WorktreeSlotManager {
     const slot = this.getSlot(slotId);
     if (!slot) return { ok: false, error: `Slot "${slotId}" not found.` };
 
+    const isMerged = opts?.markStatus === 'merged' || slot.status === 'merged';
     try {
       await this.onBeforeRemoveSlot?.(slot.worktreePath);
-      if (existsSync(slot.worktreePath)) {
-        safeUnlinkJunctionOrSymlink(join(slot.worktreePath, 'node_modules'));
-        const removed = await execGit(slot.mainRepoPath, ['worktree', 'remove', '--force', slot.worktreePath]);
-        if (!removed.ok) throw new Error(removed.stderr.trim());
-      }
+      await removeWorktreeDirectory(slot.mainRepoPath, this.worktreesRoot, slot.worktreePath);
     } catch (err) {
       let error = err instanceof Error ? err.message : String(err);
-      if (!restoreSlotLink(slot)) error += ' Failed to restore node_modules link.';
-      this.saveSlot({ ...slot, status: 'error', lastError: error, updatedAt: new Date().toISOString() });
+      if (!isMerged && !restoreSlotLink(slot)) error += ' Failed to restore node_modules link.';
+      this.saveSlot({
+        ...slot,
+        status: isMerged ? 'merged' : 'error',
+        lastError: error,
+        updatedAt: new Date().toISOString(),
+      });
       return { ok: false, error };
     }
     await execGit(slot.mainRepoPath, ['worktree', 'prune']);
