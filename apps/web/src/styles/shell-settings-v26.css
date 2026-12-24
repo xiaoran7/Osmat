@@ -72,7 +72,7 @@
 
 /* 2. Focused Minimal Home Screen & Centered Hero Composer */
 .remote-scroll-area.is-welcome-centered {
-  justify-content: center;
+  justify-content: safe center;
   padding-top: 12px;
   padding-bottom: 8dvh;
 }

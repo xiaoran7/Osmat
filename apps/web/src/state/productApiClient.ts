@@ -214,7 +214,7 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
       if (st.ok && st.data?.ok === true) {
         activeConn = { mode: 'android-standalone', hubOrigin: origin, androidOrigin: origin };
         const [sessRes, memRes, skillsRes] = await Promise.all([
-          fetchJson(`${origin}/v1/sessions?summary=1`),
+          fetchJson(`${origin}/v1/sessions?includeArchived=1&summary=1`),
           fetchJson(`${origin}/v1/memory`),
           fetchJson(`${origin}/v1/skills`),
         ]);
@@ -521,10 +521,10 @@ export async function createProductSession(opts?: {
     const res = await fetchJson(resolveHubApiUrl('/v1/sessions'), jsonPost('POST', {
       id: sessionId, title, modelId, effort, harnessMode, executionPlane, strengthProfile,
     }));
-    const overlay = patchAndroidSessionOverlay(sessionId, {
-      title, workspacePath, ...(modelId ? { modelId } : {}), harnessMode, executionPlane, strengthProfile,
-    });
     if (res.ok && res.data?.session) {
+      const overlay = patchAndroidSessionOverlay(sessionId, {
+        title, workspacePath, agentId, ...(modelId ? { modelId } : {}), harnessMode, executionPlane, strengthProfile,
+      });
       const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, overlay);
       syncAndroidSessionOverlay(mapped);
       return mapped;
@@ -557,17 +557,14 @@ export async function updateProductSession(
     return res.ok && res.data?.session ? (res.data.session as PersistentChatSession) : null;
   }
   if (activeConn.mode === 'android-standalone') {
-    // Android stores a linear transcript. Branch selection is local to the Web view.
-    const overlay = patch.activeLeafId === undefined ? patchAndroidSessionOverlay(sessionId, patch)
-      : readLocalJson<Record<string, AndroidSessionOverlay>>(LS_PRODUCT_KEYS.androidOverlay, {});
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), jsonPost('PATCH', patch));
-    if (patch.activeLeafId !== undefined && (!res.ok || !res.data?.session)) return null;
-    if (res.ok && res.data?.session) {
-      const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, overlay);
-      syncAndroidSessionOverlay(mapped);
-      return patch.activeLeafId !== undefined ? { ...mapped, activeLeafId: patch.activeLeafId } : mapped;
-    }
-    return fetchProductSession(sessionId);
+    if (!res.ok || !res.data?.session) return null;
+    const { activeLeafId, ...overlayPatch } = patch;
+    const overlay = Object.keys(overlayPatch).length > 0 ? patchAndroidSessionOverlay(sessionId, overlayPatch)
+      : readLocalJson<Record<string, AndroidSessionOverlay>>(LS_PRODUCT_KEYS.androidOverlay, {});
+    const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, overlay);
+    syncAndroidSessionOverlay(mapped);
+    return activeLeafId !== undefined ? { ...mapped, activeLeafId } : mapped;
   }
   const all = readLocalJson<PersistentChatSession[]>(LS_PRODUCT_KEYS.sessions, []);
   const idx = all.findIndex((s) => s.sessionId === sessionId);
@@ -580,7 +577,7 @@ export async function updateProductSession(
 export async function deleteProductSession(sessionId: string): Promise<boolean> {
   if (activeConn.mode === 'server-hub' || activeConn.mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), { method: 'DELETE' });
-    if (activeConn.mode === 'android-standalone') removeAndroidSessionOverlay(sessionId);
+    if (res.ok && activeConn.mode === 'android-standalone') removeAndroidSessionOverlay(sessionId);
     return res.ok;
   }
   writeLocalJson(LS_PRODUCT_KEYS.sessions, readLocalJson<PersistentChatSession[]>(LS_PRODUCT_KEYS.sessions, []).filter((s) => s.sessionId !== sessionId));
