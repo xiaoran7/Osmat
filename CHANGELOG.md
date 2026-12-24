@@ -18,6 +18,7 @@
 ### 2026-12-25 · 远程桌面推流
 
 - 桌面服务（`apps/server/src/agenthub-client.ts`）与 Android 回环服务（`AgentHubGatewayClient.kt`）支持转发 AgentHub 桌面画面流 `GET /v3/remote/runners/:id/desktop/stream`：二进制数据边收边转，观看端断开即关闭上游；保留网关错误码，非视频响应返回 `desktop_stream_unsupported`，供前端改用逐帧 JPEG。
+- 修复 `apps/server/src/outbound-http.ts` 直连或经代理读取响应时没有背压：读取方变慢时暂停接收，数据不再无上限堆积在内存中。
 
 ### 2026-12-24 · Stitch Batch 6 审查整合
 
