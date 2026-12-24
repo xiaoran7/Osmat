@@ -98,6 +98,14 @@ export {
 } from './memory-and-skills.js';
 
 export {
+  extractRegexCodeOutline,
+  isCodeOutlinePath,
+  matchesSymbolQueryPrefilter,
+  splitSymbolQueryTokens,
+} from './code-outline.js';
+export type { CodeOutlineResult } from './code-outline.js';
+
+export {
   PRODUCTION_CODEMODE_DTS,
   buildExtendedDeviceAndStateSchemas,
   buildSearchToolSchemas,
