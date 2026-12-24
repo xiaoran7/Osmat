@@ -197,6 +197,11 @@ export interface KibitzerMemoryEvaluation {
   injectedLinesCount: number;
   within200LineCap: boolean;
   humanRuleImmutable: boolean;
-  rejectionReason?: 'imperative_command_detected' | 'second_person_address_detected' | 'exceeds_200_line_cap' | 'human_agreement_mutation_blocked';
+  rejectionReason?:
+    | 'empty_nudge_text'
+    | 'imperative_command_detected'
+    | 'second_person_address_detected'
+    | 'exceeds_200_line_cap'
+    | 'human_agreement_mutation_blocked';
   rewrittenSuggestion?: string;
 }

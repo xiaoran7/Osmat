@@ -4,8 +4,8 @@ export const DEFAULT_PINNED_MEMORY_COMMIT = 'git:9c4e2a1f';
 export const DEFAULT_INJECTED_MEMORY_LINES = 120;
 export const MAX_KIBITZER_MEMORY_LINES = 200;
 
-const SECOND_PERSON_EN_RE = /\b(you|your|yours)\b/i;
-const SECOND_PERSON_ZH_RE = /(请你|你必须|你需要|你的|你要)/;
+const SECOND_PERSON_EN_RE = /\b(you(?:['’](?:re|ve|ll|d))?|your|yours|yourself)\b/i;
+const SECOND_PERSON_ZH_RE = /(请你|你必须|你需要|你的|你要|你应该|你可以|你不能|你别|你最好)/;
 const IMPERATIVE_EN_RE = /\b(must|always|never|do not|don't|execute|run command)\b/i;
 const IMPERATIVE_ZH_RE = /(?:^|[\n\r]|[,，;；。!！]\s*|^[-*•\d.)\s]+)(必须|严禁|禁止|立即执行|务必|切勿)/m;
 
@@ -24,7 +24,8 @@ const PUNCTUATION_ONLY_RE = /^[\s,，:：;；。!！.?\-_*•]+$/;
 function rewriteToDeclarativeNote(rawText: string): string {
   const cleaned = rawText
     .trim()
-    .replace(/请你|你必须|你需要|你要/g, '')
+    .replace(/请你|你必须|你需要|你要|你应该|你可以|你最好/g, '')
+    .replace(/你不能|你别/g, '既定边界避免')
     .replace(/你的/g, '当前工作区的')
     .replace(IMPERATIVE_ZH_MUST_RE, '$1过往实践通常')
     .replace(IMPERATIVE_ZH_FORBID_RE, '$1既定边界避免')
@@ -32,6 +33,11 @@ function rewriteToDeclarativeNote(rawText: string): string {
     .replace(/\bdo not\b|\bdon't\b|\bnever\b/gi, 'historically avoided')
     .replace(/\bmust\b|\balways\b/gi, 'historically observed to')
     .replace(/\brun command\b|\bexecute\b/gi, 'invoked')
+    .replace(/\byou['’]re\b/gi, 'prior sessions are')
+    .replace(/\byou['’]ve\b/gi, 'prior sessions have')
+    .replace(/\byou['’]ll\b/gi, 'prior sessions will')
+    .replace(/\byou['’]d\b/gi, 'prior sessions would')
+    .replace(/\byourself\b/gi, 'the workspace')
     .replace(/\byours\b/gi, 'the workspace')
     .replace(/\byour\b/gi, 'the workspace')
     .replace(/\byou\b/gi, 'prior sessions')
@@ -47,9 +53,10 @@ function rewriteToDeclarativeNote(rawText: string): string {
  * Evaluates a read-only Kibitzer memory sidecar note before injection:
  * 1. Blocks any mutation of human-authored rules (`AGENTS.md` / `CLAUDE.md`).
  * 2. Enforces the hard <= 200 line cap to prevent context bloat.
- * 3. Rejects second-person address ("you/your/请你/你必须") so notes never impersonate the user.
- * 4. Rejects imperative commands ("must/never/必须/严禁") in favor of neutral declarative facts.
- * 5. Pins memory snapshot commit SHA for the session to preserve prompt cache prefixes.
+ * 3. Rejects empty or whitespace-only notes.
+ * 4. Rejects second-person address ("you/your/请你/你必须") so notes never impersonate the user.
+ * 5. Rejects imperative commands ("must/never/必须/严禁") in favor of neutral declarative facts.
+ * 6. Pins memory snapshot commit SHA for the session to preserve prompt cache prefixes.
  */
 export function evaluateKibitzerMemoryNudge(params: {
   nudgeText: string;
@@ -60,11 +67,13 @@ export function evaluateKibitzerMemoryNudge(params: {
   const pinnedCommitSha = params.pinnedCommitSha?.trim() || DEFAULT_PINNED_MEMORY_COMMIT;
   const trimmedNudge = (params.nudgeText ?? '').trim();
   const nudgeOwnLines = trimmedNudge ? trimmedNudge.split(/\r?\n/).length : 0;
-  const rawLines = params.injectedLinesCount ?? Math.max(DEFAULT_INJECTED_MEMORY_LINES, nudgeOwnLines);
-  const injectedLinesCount = Number.isFinite(rawLines)
-    ? Math.max(params.injectedLinesCount !== undefined ? 0 : nudgeOwnLines, Math.trunc(rawLines))
+  const hasExplicitInjectedLines = params.injectedLinesCount !== undefined && Number.isFinite(params.injectedLinesCount);
+  const injectedLinesCount = hasExplicitInjectedLines
+    ? Math.max(0, Math.trunc(params.injectedLinesCount!))
     : Math.max(DEFAULT_INJECTED_MEMORY_LINES, nudgeOwnLines);
-  const within200LineCap = injectedLinesCount <= MAX_KIBITZER_MEMORY_LINES && nudgeOwnLines <= MAX_KIBITZER_MEMORY_LINES;
+  const within200LineCap = hasExplicitInjectedLines
+    ? injectedLinesCount + nudgeOwnLines <= MAX_KIBITZER_MEMORY_LINES
+    : injectedLinesCount <= MAX_KIBITZER_MEMORY_LINES && nudgeOwnLines <= MAX_KIBITZER_MEMORY_LINES;
 
   if (params.mutatesHumanRule === true) {
     return {
@@ -87,6 +96,18 @@ export function evaluateKibitzerMemoryNudge(params: {
       within200LineCap: false,
       humanRuleImmutable: true,
       rejectionReason: 'exceeds_200_line_cap',
+    };
+  }
+
+  if (!trimmedNudge) {
+    return {
+      accepted: false,
+      pinnedCommitSha,
+      promptCachePreserved: true,
+      injectedLinesCount,
+      within200LineCap: true,
+      humanRuleImmutable: true,
+      rejectionReason: 'empty_nudge_text',
     };
   }
 

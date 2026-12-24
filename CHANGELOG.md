@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固 `DeclarativeMemoryStore` 边界、脱敏与 Kibitzer 守卫：`DeclarativeMemoryStore` 构造初始化按 `MEMORY_CHAR_LIMIT`（2200）与 `USER_CHAR_LIMIT`（1375）保留最新有效条目并对超长单条安全截断；`SECRET_PATTERNS` 补齐 AWS `AKIA`、Slack `xox*` 与 PEM 私钥脱敏并移除索引耦合，`patch()` 汇总两轮规范化的 `redactedCount`/去重 `warnings` 并合并重复条目；`evaluateKibitzerMemoryNudge` 新增 `empty_nudge_text` 拒绝空输入、按 `injectedLinesCount + nudgeOwnLines <= 200` 校验合并行数上限，并补齐英文缩写（`you're`/`you've`/`you'll`/`you'd`/`yourself`）与中文第二人称指令（`你应该`/`你可以`/`你不能`/`你别`/`你最好`）的声明式改写。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。

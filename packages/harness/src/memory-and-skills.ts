@@ -21,14 +21,25 @@ export const MEMORY_CHAR_LIMIT = 2200;
 export const USER_CHAR_LIMIT = 1375;
 export const MEMORY_ENTRY_DELIMITER = '\n§\n';
 
-const SECRET_PATTERNS: Array<{ re: RegExp; replace: string }> = [
+type SecretPattern = {
+  re: RegExp;
+  replace: string | ((match: string, ...args: string[]) => string);
+};
+
+const SECRET_PATTERNS: SecretPattern[] = [
   { re: /\bsk-[A-Za-z0-9_-]{10,}\b/g, replace: 'sk-[REDACTED]' },
   { re: /\bBearer\s+[A-Za-z0-9._\-+/=]{10,}\b/gi, replace: 'Bearer [REDACTED]' },
   { re: /\bgh[pousr]_[A-Za-z0-9]{16,}\b/g, replace: 'gh_[REDACTED]' },
   { re: /\bAIza[A-Za-z0-9_-]{16,}\b/g, replace: 'AIza[REDACTED]' },
+  { re: /\bAKIA[0-9A-Z]{16}\b/g, replace: 'AKIA[REDACTED]' },
+  { re: /\bxox[baprs]-[A-Za-z0-9-]+\b/g, replace: 'xox-[REDACTED]' },
+  {
+    re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?/g,
+    replace: '[REDACTED_PRIVATE_KEY]',
+  },
   {
     re: /((?:api[_-]?key|access[_-]?token|secret[_-]?key|client[_-]?secret|password)\s*[:=]\s*['"]?)([A-Za-z0-9._\-+/=]{8,})(['"]?)/gi,
-    replace: '$1[REDACTED]$3',
+    replace: (_m, g1 = '', _g2 = '', g3 = '') => `${g1}[REDACTED]${g3}`,
   },
 ];
 
@@ -41,20 +52,12 @@ const LEADING_IMPERATIVE_RE =
 export function redactMemorySecrets(raw: string): { sanitized: string; redactedCount: number } {
   let current = raw;
   let redactedCount = 0;
-  for (let i = 0; i < SECRET_PATTERNS.length; i += 1) {
-    const { re, replace } = SECRET_PATTERNS[i]!;
+  for (const { re, replace } of SECRET_PATTERNS) {
     re.lastIndex = 0;
-    if (i === 4) {
-      current = current.replace(re, (_m, g1: string, _g2: string, g3: string) => {
-        redactedCount += 1;
-        return `${g1}[REDACTED]${g3}`;
-      });
-    } else {
-      current = current.replace(re, () => {
-        redactedCount += 1;
-        return replace;
-      });
-    }
+    current = current.replace(re, (match, ...args: string[]) => {
+      redactedCount += 1;
+      return typeof replace === 'function' ? replace(match, ...args) : replace;
+    });
   }
   return { sanitized: current, redactedCount };
 }
@@ -194,19 +197,39 @@ export class DeclarativeMemoryStore implements DeclarativeMemoryStorePort {
   private updatedAt: string;
 
   public constructor(initial?: Partial<DeclarativeMemoryState> & { memoryRaw?: string; userRaw?: string }) {
-    const sanitizeInitial = (items: string[]): string[] =>
-      items
+    const sanitizeInitial = (items: string[], limit: number): string[] => {
+      const sanitized = items
         .map((e) => normalizeDeclarativeEntry(e.replaceAll(MEMORY_ENTRY_DELIMITER, ' ')).normalized)
         .filter(Boolean);
+      if (joinedEntriesLength(sanitized) <= limit) return sanitized;
+      const kept: string[] = [];
+      for (let i = sanitized.length - 1; i >= 0; i -= 1) {
+        const entry = sanitized[i]!;
+        if (joinedEntriesLength([entry, ...kept]) <= limit) {
+          kept.unshift(entry);
+          continue;
+        }
+        if (kept.length === 0 && entry.length > limit) {
+          const cut =
+            limit > 0 && entry.charCodeAt(limit - 1) >= 0xd800 && entry.charCodeAt(limit - 1) <= 0xdbff
+              ? limit - 1
+              : limit;
+          const truncated = entry.slice(0, cut).trim();
+          if (truncated) kept.push(truncated);
+        }
+        break;
+      }
+      return kept;
+    };
     this.memoryEntries = initial?.memoryEntries
-      ? sanitizeInitial(initial.memoryEntries)
+      ? sanitizeInitial(initial.memoryEntries, MEMORY_CHAR_LIMIT)
       : initial?.memoryRaw
-        ? sanitizeInitial(initial.memoryRaw.split(MEMORY_ENTRY_DELIMITER))
+        ? sanitizeInitial(initial.memoryRaw.split(MEMORY_ENTRY_DELIMITER), MEMORY_CHAR_LIMIT)
         : [];
     this.userEntries = initial?.userEntries
-      ? sanitizeInitial(initial.userEntries)
+      ? sanitizeInitial(initial.userEntries, USER_CHAR_LIMIT)
       : initial?.userRaw
-        ? sanitizeInitial(initial.userRaw.split(MEMORY_ENTRY_DELIMITER))
+        ? sanitizeInitial(initial.userRaw.split(MEMORY_ENTRY_DELIMITER), USER_CHAR_LIMIT)
         : [];
     this.updatedAt = initial?.updatedAt ?? new Date().toISOString();
   }
@@ -321,27 +344,39 @@ export class DeclarativeMemoryStore implements DeclarativeMemoryStorePort {
     }
 
     const currentEntry = entries[match.index]!;
-    const updatedEntry =
-      match.exactSpan && currentEntry !== oldText.trim() && currentEntry.includes(oldText.trim())
-        ? normalizeDeclarativeEntry(currentEntry.replace(oldText.trim(), () => normalized)).normalized
-        : normalized;
+    let updatedEntry = normalized;
+    let totalRedactedCount = redactedCount;
+    let mergedWarnings = [...warnings];
+    if (match.exactSpan && currentEntry !== oldText.trim() && currentEntry.includes(oldText.trim())) {
+      const spliced = normalizeDeclarativeEntry(currentEntry.replace(oldText.trim(), () => normalized));
+      updatedEntry = spliced.normalized;
+      totalRedactedCount += spliced.redactedCount;
+      mergedWarnings = Array.from(new Set([...mergedWarnings, ...spliced.warnings]));
+    }
 
-    const nextEntries = [...entries];
-    nextEntries[match.index] = updatedEntry;
-    const nextChars = nextEntries.join(MEMORY_ENTRY_DELIMITER).length;
+    const normUpdated = normalizeForMatch(updatedEntry);
+    const nextEntries: string[] = [];
+    for (let i = 0; i < entries.length; i += 1) {
+      if (i === match.index) {
+        nextEntries.push(updatedEntry);
+      } else if (normalizeForMatch(entries[i]!) !== normUpdated) {
+        nextEntries.push(entries[i]!);
+      }
+    }
+    const nextChars = joinedEntriesLength(nextEntries);
     if (nextChars > limit) {
       return this.makeResult({
         ok: false,
         action: 'patch',
         target,
-        redactedCount,
-        warnings,
+        redactedCount: totalRedactedCount,
+        warnings: mergedWarnings,
         error: `${target} character limit exceeded after patch (${nextChars}/${limit} chars). Shorten the patched text or remove another entry.`,
       });
     }
 
     this.setBucket(target, nextEntries);
-    return this.makeResult({ ok: true, action: 'patch', target, redactedCount, warnings });
+    return this.makeResult({ ok: true, action: 'patch', target, redactedCount: totalRedactedCount, warnings: mergedWarnings });
   }
 
   public remove(target: MemoryTargetFile, oldText: string): MemoryMutationResult {
