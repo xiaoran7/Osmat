@@ -10,8 +10,8 @@ import {
   type RemoteRunnerInfo,
   type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
-import { formatShortModelLabel } from '../lib/agenthubSessionTree';
-import { normalizeAgentProviderId } from '../lib/agenthubSessionTree';
+import { formatShortModelLabel, normalizeAgentProviderId } from '../lib/agenthubSessionTree';
+import { canonicalSubagentLookupKeys, resolveRemoteSubagentFamily } from '../lib/agenthubSubagentTree';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
@@ -148,12 +148,20 @@ export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
   const currentNormId = useMemo(() => stripAgentPrefix(session.providerSessionId), [session.providerSessionId]);
 
   const openLinkedConversation = useCallback(
-    async (targetConversationId: string, titleHint: string) => {
+    async (targetConversationId: string, titleHint: string, explicitHubSessionId?: string) => {
       const normTarget = stripAgentPrefix(targetConversationId);
       if (!normTarget || normTarget === currentNormId) return;
       triggerTactileFeedback('tick');
+      if (explicitHubSessionId) {
+        agentHub.selectRemoteSession(session.runnerId, explicitHubSessionId);
+        return;
+      }
+      const targetKeys = new Set(canonicalSubagentLookupKeys(session.runnerId, targetConversationId, session.agent));
       const existing = agentHub.sessions.find(
-        (s) => s.runnerId === session.runnerId && stripAgentPrefix(s.providerSessionId) === normTarget,
+        (s) =>
+          s.runnerId === session.runnerId &&
+          (stripAgentPrefix(s.providerSessionId) === normTarget ||
+            canonicalSubagentLookupKeys(s.runnerId, s.providerSessionId, s.agent).some((k) => targetKeys.has(k))),
       );
       if (existing) {
         agentHub.selectRemoteSession(existing.runnerId, existing.hubSessionId);
@@ -163,7 +171,11 @@ export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
       setOpeningId(normTarget);
       try {
         const cand =
-          runner.candidates.find((c) => stripAgentPrefix(c.providerSessionId) === normTarget) ??
+          runner.candidates.find(
+            (c) =>
+              stripAgentPrefix(c.providerSessionId) === normTarget ||
+              canonicalSubagentLookupKeys(runner.id, c.providerSessionId, c.provider).some((k) => targetKeys.has(k)),
+          ) ??
           ({
             providerSessionId: targetConversationId,
             workspacePath: session.workspacePath,
@@ -182,8 +194,11 @@ export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
     [agentHub, currentNormId, runner, session.agent, session.runnerId, session.workspacePath],
   );
 
-  const subagents = session.subagents ?? [];
-  if (!swarm && subagents.length === 0) return null;
+  const family = useMemo(
+    () => resolveRemoteSubagentFamily(agentHub.runners, agentHub.sessions, session),
+    [agentHub.runners, agentHub.sessions, session],
+  );
+  if (!swarm && !family) return null;
 
   if (swarm) {
     const recentBoard = swarm.board.slice(-10).reverse();
@@ -226,6 +241,19 @@ export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
               <div className="ah-swarm-goal">
                 {swarm.goalTitle ? <strong>{swarm.goalTitle}</strong> : null}
                 {swarm.goalLine ? <p>{swarm.goalLine}</p> : null}
+              </div>
+            ) : null}
+
+            {swarm.isCurrentWorker && swarm.coordinatorConversationId ? (
+              <div className="ah-swarm-return-bar">
+                <button
+                  type="button"
+                  className="ah-swarm-back-btn"
+                  disabled={openingId === stripAgentPrefix(swarm.coordinatorConversationId)}
+                  onClick={() => void openLinkedConversation(swarm.coordinatorConversationId, swarm.title || 'Coordinator')}
+                >
+                  {isEn ? 'Back to coordinator' : '返回主会话'}
+                </button>
               </div>
             ) : null}
 
@@ -289,41 +317,86 @@ export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
     );
   }
 
+  const activeFamily = family!;
+  const isFamilyExpanded = userToggledRef.current ? expanded : (expanded || activeFamily.isViewingSubagent);
+  const activeSubKeys = new Set(canonicalSubagentLookupKeys(session.runnerId, session.providerSessionId, session.agent));
   return (
     <section className="ah-swarm-panel" aria-label={isEn ? 'Subagents' : '子代理会话'}>
-      <button
-        type="button"
-        className="ah-swarm-head"
-        aria-expanded={expanded}
-        onClick={() => setExpanded((prev) => !prev)}
-      >
-        <span className="ah-swarm-head-left">
-          <IconSwarm size={14} className="ah-swarm-icon" />
-          <strong className="ah-swarm-title">{isEn ? 'Subagents' : '并行子代理'}</strong>
-          <span className="ah-swarm-pill tabular">{subagents.length}</span>
-        </span>
-        <IconChevronRight size={13} className={`ah-swarm-caret${expanded ? ' is-open' : ''}`} />
-      </button>
-      {expanded ? (
+      <div className="ah-swarm-head-row">
+        <button
+          type="button"
+          className="ah-swarm-head"
+          aria-expanded={isFamilyExpanded}
+          onClick={() => {
+            userToggledRef.current = true;
+            setExpanded(!isFamilyExpanded);
+          }}
+        >
+          <span className="ah-swarm-head-left">
+            <IconSwarm size={14} className="ah-swarm-icon" />
+            <strong className="ah-swarm-title">
+              {activeFamily.isViewingSubagent
+                ? (isEn ? `Subagent of ${activeFamily.parentTitle}` : `子代理 · ${activeFamily.parentTitle}`)
+                : (isEn ? 'Subagents' : '并行子代理')}
+            </strong>
+            <span className={`ah-swarm-pill tabular${activeFamily.runningCount > 0 ? ' is-live' : ''}`}>
+              {activeFamily.runningCount > 0
+                ? (isEn ? `${activeFamily.runningCount}/${activeFamily.subagents.length} live` : `${activeFamily.runningCount}/${activeFamily.subagents.length} 运行中`)
+                : activeFamily.subagents.length}
+            </span>
+          </span>
+          <IconChevronRight size={13} className={`ah-swarm-caret${isFamilyExpanded ? ' is-open' : ''}`} />
+        </button>
+        {activeFamily.isViewingSubagent ? (
+          <button
+            type="button"
+            className="ah-swarm-back-btn"
+            disabled={openingId === stripAgentPrefix(activeFamily.parentProviderSessionId)}
+            onClick={() =>
+              void openLinkedConversation(
+                activeFamily.parentProviderSessionId,
+                activeFamily.parentTitle,
+                activeFamily.parentHubSessionId,
+              )
+            }
+          >
+            {isEn ? 'Back to parent' : '返回主会话'}
+          </button>
+        ) : null}
+      </div>
+      {isFamilyExpanded ? (
         <div className="ah-swarm-body">
           <div className="ah-swarm-members">
-            {subagents.map((sub) => {
+            {activeFamily.subagents.map((sub) => {
               const normCid = stripAgentPrefix(sub.providerSessionId);
+              const isSelf = canonicalSubagentLookupKeys(session.runnerId, sub.providerSessionId, activeFamily.parentProvider, sub.rawId)
+                .some((k) => activeSubKeys.has(k));
               const isOpening = openingId === normCid;
+              const dotClass = sub.isRunning ? 'is-running' : sub.isWaiting ? 'is-waiting' : 'is-stopped';
+              const roleText = isSelf
+                ? (isEn ? 'Current' : '当前')
+                : sub.isWaiting
+                  ? (isEn ? 'Waiting' : '待处理')
+                  : sub.isRunning
+                    ? (isEn ? 'Working' : '运行中')
+                    : (sub.kind || (isEn ? 'Idle' : '已结束'));
               return (
                 <button
                   key={sub.providerSessionId}
                   type="button"
-                  className="ah-swarm-member"
-                  disabled={isOpening}
-                  onClick={() => void openLinkedConversation(sub.providerSessionId, sub.title || sub.providerSessionId)}
+                  className={`ah-swarm-member${isSelf ? ' is-current' : ''}`}
+                  disabled={isSelf || isOpening}
+                  onClick={() => void openLinkedConversation(sub.providerSessionId, sub.title, sub.hubSessionId)}
                 >
                   <span className="ah-swarm-member-top">
-                    <span className="ah-swarm-dot is-waiting" aria-hidden="true" />
-                    <span className="ah-swarm-member-name">{sub.title || sub.providerSessionId.slice(0, 8)}</span>
+                    <span className={`ah-swarm-dot ${dotClass}`} aria-hidden="true" />
+                    <span className="ah-swarm-member-name">{sub.title}</span>
+                    <span className="ah-swarm-member-role">{roleText}</span>
                   </span>
                   <span className="ah-swarm-member-sub">
-                    {isOpening ? (isEn ? 'Opening…' : '正在打开…') : (formatShortModelLabel(sub.model) || (isEn ? 'Open subagent' : '查看子代理'))}
+                    {isOpening
+                      ? (isEn ? 'Opening…' : '正在打开…')
+                      : (formatShortModelLabel(sub.model) || sub.kind || (isEn ? 'Open subagent' : '查看子代理'))}
                   </span>
                 </button>
               );

@@ -491,7 +491,7 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
                     className={`md-diff-line${add ? ' add' : del ? ' del' : hunk ? ' hunk' : ''}`}
                   >
                     {highlightFind(ln, findQuery, `dl-${idx}`)}
-                    {'\n'}
+                    {idx < diffLines.length - 1 ? '\n' : null}
                   </span>
                 );
               })
