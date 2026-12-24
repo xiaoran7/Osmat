@@ -33,6 +33,8 @@ export interface ProductSettings {
   agentHubCfClientSecret: string;
   sidebarPages: string[];
   smartPcActiveMute: boolean;
+  fcmEnabled: boolean;
+  notificationsEnabled: boolean;
 }
 
 export interface PublicProductSettings extends Omit<ProductSettings, 'upstreamApiKey' | 'agentHubToken' | 'agentHubCookie' | 'agentHubCfClientSecret'> {
@@ -338,6 +340,8 @@ export function normalizeProductSettings(base: ProductSettings, patch: Partial<P
     agentHubCfClientSecret: typeof patch.agentHubCfClientSecret === 'string' ? stripCredentialCrLf(patch.agentHubCfClientSecret) : base.agentHubCfClientSecret,
     sidebarPages: pages,
     smartPcActiveMute: typeof patch.smartPcActiveMute === 'boolean' ? patch.smartPcActiveMute : base.smartPcActiveMute,
+    fcmEnabled: typeof patch.fcmEnabled === 'boolean' ? patch.fcmEnabled : base.fcmEnabled,
+    notificationsEnabled: typeof patch.notificationsEnabled === 'boolean' ? patch.notificationsEnabled : base.notificationsEnabled,
   };
 }
 
@@ -369,6 +373,8 @@ export function buildDefaultProductSettings(magpieUrl?: string): {
       agentHubCfClientSecret: stripCredentialCrLf(process.env.AGENTHUB_CF_CLIENT_SECRET || ''),
       sidebarPages: [...DEFAULT_SIDEBAR_PAGES],
       smartPcActiveMute: true,
+      fcmEnabled: true,
+      notificationsEnabled: true,
     },
   };
 }

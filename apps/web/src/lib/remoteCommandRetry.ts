@@ -9,18 +9,15 @@ import {
   fetchRemoteSessionDetail,
   formatRemoteErrorCode,
   type RemoteCommandRecord,
-  type RemoteDiscoveryCandidate,
-  type RemoteRunnerInfo,
   type RemoteSessionDetail,
   type RemoteSessionInfo,
 } from './agenthubRemoteClient';
-import { resolveWireWorkspaceId } from './agenthubSessionTree';
 import type { OptimisticRemotePrompt } from '../state/agentHubFsm';
 
 export type RemoteCommandDeliveryOutcome = 'executed' | 'not_delivered' | 'indeterminate' | 'failed';
 
 const PRE_DELIVERY_5XX_CODES = new Set(['runner_offline', 'agenthub_not_configured']);
-const UNKNOWN_OUTCOME_MESSAGE = '未收到工作站回执，请核对会话。重试将沿用原指令。';
+export const UNKNOWN_OUTCOME_MESSAGE = '未收到工作站回执，请核对会话。重试将沿用原指令。';
 
 export function isBrowserOffline(): boolean {
   return typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -119,80 +116,17 @@ export function classifyRemoteCommandResult<TData extends {
     const errorCode = receipt?.code || 'command_rejected';
     return { ...result, ok: false, errorCode, errorMessage: formatRemoteErrorCode(errorCode), outcome: 'failed', clientCmdId };
   }
+  if (command.action === 'resolve_approval' &&
+      ((result.data?.hub_session_id && result.data.hub_session_id !== hubSessionId) ||
+       (receipt?.status === 'accepted' && (!command.approval_id || receipt.result?.approval_id !== command.approval_id)))) {
+    return { ...result, ok: false, data: null, errorCode: 'approval_unconfirmed', errorMessage: '工作站尚未确认审批送达', outcome: 'failed', clientCmdId };
+  }
   if (command.action === 'answer_question' &&
       (!command.question_id || deliveredQuestionId(receipt?.status, receipt?.result) !== command.question_id ||
        (result.data?.hub_session_id && result.data.hub_session_id !== hubSessionId))) {
     return { ...result, ok: false, errorCode: 'question_unconfirmed', errorMessage: '工作站尚未确认回复送达', outcome: 'failed', clientCmdId };
   }
   return { ...result, ok: true, outcome: 'executed', clientCmdId };
-}
-
-export function resolveCandidateConnectCommand(
-  planCommand: Record<string, unknown> | undefined,
-  cand: RemoteDiscoveryCandidate,
-  runner: RemoteRunnerInfo,
-): Record<string, unknown> {
-  return planCommand ?? {
-    action: 'connect',
-    mode: 'preview',
-    workspace_path: resolveWireWorkspaceId(cand.workspacePath, runner),
-    provider_session_id: cand.providerSessionId,
-    sandbox: 'read-only',
-    approval_policy: 'untrusted',
-  };
-}
-
-export function buildResolvedCandidateSession(params: {
-  initial: RemoteSessionInfo;
-  runner: RemoteRunnerInfo;
-  cand: RemoteDiscoveryCandidate;
-  targetHubId: string;
-  receiptBinding?: NonNullable<RemoteSessionDetail['binding']> | null;
-  responseHubSessionId?: string;
-}): { authoritativeHubId: string; resolvedSession: RemoteSessionInfo } {
-  const { initial, runner, cand, targetHubId, receiptBinding, responseHubSessionId } = params;
-  const authoritativeHubId =
-    (typeof receiptBinding?.hub_session_id === 'string' && receiptBinding.hub_session_id) ||
-    (typeof responseHubSessionId === 'string' && responseHubSessionId) ||
-    targetHubId;
-  return {
-    authoritativeHubId,
-    resolvedSession: {
-      ...initial,
-      hubSessionId: authoritativeHubId,
-      workspacePath: resolveWireWorkspaceId(receiptBinding?.workspace_path || cand.workspacePath, runner),
-      executionState: receiptBinding?.execution_state || cand.executionState || 'idle',
-      controlConnected: Boolean(receiptBinding?.control_connected),
-    },
-  };
-}
-
-export async function reconcileUnknownCandidateConnect(params: {
-  runnerId: string;
-  hubSessionId: string;
-  clientCmdId: string;
-  fetchDetail?: typeof fetchRemoteSessionDetail;
-}): Promise<
-  | { status: 'reconciled'; binding: NonNullable<RemoteSessionDetail['binding']> | null; decision: RemoteCommandRetryDecision }
-  | { status: 'failed'; errorCode?: string }
-  | { status: 'unknown' }
-> {
-  const { runnerId, hubSessionId, clientCmdId, fetchDetail = fetchRemoteSessionDetail } = params;
-  if (isBrowserOffline()) return { status: 'unknown' };
-  const detail = await fetchDetail(runnerId, hubSessionId, undefined, true).catch(() => ({
-    ok: false as const,
-    status: 0,
-    data: null,
-  }));
-  if (!detail.ok || !detail.data) return { status: 'unknown' };
-  const decision = resolveRemoteCommandRetryStatus(detail.data, clientCmdId, hubSessionId);
-  if (decision.action === 'reconcile' || detail.data.binding) {
-    return { status: 'reconciled', binding: detail.data.binding ?? null, decision };
-  }
-  if (decision.reason === 'terminal_failure') {
-    return { status: 'failed', errorCode: decision.errorCode };
-  }
-  return { status: 'unknown' };
 }
 
 export type RemoteCommandRetryDecision =
@@ -268,48 +202,6 @@ export function applyDispatchOutcomeToOptimisticPrompt(
       retryCommand: isUnknownOutcomeError(result.errorCode) ? retryCommandIfUnknown : undefined,
     };
   });
-}
-
-export function createOptimisticCandidateSession(
-  runner: RemoteRunnerInfo,
-  cand: RemoteDiscoveryCandidate,
-  targetHubId: string,
-): RemoteSessionInfo {
-  return {
-    hubSessionId: targetHubId,
-    runnerId: runner.id,
-    title: cand.title || targetHubId,
-    agent: cand.provider || 'agent',
-    workspacePath: resolveWireWorkspaceId(cand.workspacePath, runner),
-    executionState: cand.executionState || 'idle',
-    controlConnected: false,
-    hostGeneration: runner.hostGeneration || '',
-    online: runner.online,
-    providerSessionId: cand.providerSessionId,
-    model: cand.model,
-    totalTokens: cand.totalTokens,
-    lastActivityAtMs: cand.lastActivityAtMs ?? Date.now(),
-    desktopActive: Boolean(cand.desktopActive),
-    subagents: cand.subagents,
-  };
-}
-
-export function upsertCandidateSession(
-  sessions: RemoteSessionInfo[],
-  session: RemoteSessionInfo,
-  targetHubId: string,
-  candPidLower: string,
-): RemoteSessionInfo[] {
-  const cleaned = sessions.filter(
-    (s) =>
-      !(
-        s.runnerId === session.runnerId &&
-        (s.hubSessionId === targetHubId ||
-          s.hubSessionId === session.hubSessionId ||
-          (candPidLower && s.providerSessionId?.trim().toLowerCase() === candPidLower))
-      ),
-  );
-  return [session, ...cleaned];
 }
 
 export function applyAcceptedTurnStartToSessions(
@@ -393,6 +285,74 @@ export function buildSendPromptCommand(opts: {
 
 export function isUnknownOutcomeError(errorCode?: string): boolean {
   return errorCode === 'command_outcome_unknown' || errorCode === 'indeterminate';
+}
+
+type ApprovalDispatchOutcome = 'confirmed' | 'pending' | 'already_resolved' | false;
+
+function approvalDecisionKey(key: string, approved: boolean): string {
+  return `${key}:${approved ? 'allow' : 'decline'}`;
+}
+
+export function getOrCreateApprovalCmdId(
+  cmdIds: Map<string, string>,
+  key: string,
+  approved: boolean,
+  createId: () => string,
+): string {
+  const decisionKey = approvalDecisionKey(key, approved);
+  const existing = cmdIds.get(decisionKey);
+  if (existing) return existing;
+  const created = createId();
+  cmdIds.set(decisionKey, created);
+  return created;
+}
+
+function clearApprovalCmdIds(cmdIds: Map<string, string>, key: string, approved?: boolean): void {
+  if (approved === undefined) {
+    cmdIds.delete(approvalDecisionKey(key, true));
+    cmdIds.delete(approvalDecisionKey(key, false));
+    return;
+  }
+  cmdIds.delete(approvalDecisionKey(key, approved));
+}
+
+interface ApprovalSettlement {
+  outcome: ApprovalDispatchOutcome;
+  succeeded: boolean;
+  tactile: 'tick' | 'light' | 'confirm' | 'reject';
+  removeApproval: boolean;
+  toast?: string;
+}
+
+function classifyApprovalDispatchResult(
+  res: Pick<Awaited<ReturnType<typeof dispatchRemoteCommand>>, 'ok' | 'data' | 'errorCode'>,
+): ApprovalDispatchOutcome {
+  if (res.errorCode === 'approval_not_pending') return 'already_resolved';
+  if (res.ok) return res.data?.receipt?.status === 'accepted' ? 'confirmed' : 'pending';
+  if (isUnknownOutcomeError(res.errorCode)) return 'pending';
+  return false;
+}
+
+export function settleApprovalDispatch(
+  cmdIds: Map<string, string>,
+  key: string,
+  approved: boolean,
+  res: Pick<Awaited<ReturnType<typeof dispatchRemoteCommand>>, 'ok' | 'data' | 'errorCode'>,
+): ApprovalSettlement {
+  const outcome = classifyApprovalDispatchResult(res);
+  if (outcome === 'pending') {
+    return { outcome, succeeded: true, tactile: 'tick', removeApproval: false };
+  }
+  if (outcome === 'already_resolved') {
+    clearApprovalCmdIds(cmdIds, key);
+    return { outcome, succeeded: true, tactile: 'light', removeApproval: true, toast: '该审批已在其他端处理或已失效' };
+  }
+  if (outcome === 'confirmed') {
+    clearApprovalCmdIds(cmdIds, key);
+    return { outcome, succeeded: true, tactile: approved ? 'confirm' : 'light', removeApproval: true };
+  }
+  clearApprovalCmdIds(cmdIds, key, approved);
+  return { outcome: false, succeeded: false, tactile: 'reject', removeApproval: false };
 }
 
 export function promptWithReceipt(

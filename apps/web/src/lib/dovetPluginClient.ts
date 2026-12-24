@@ -240,7 +240,7 @@ export async function revokeDovetMessageRemote(
   id: number,
   room: string,
 ): Promise<DovetApiOutcome<{ ok: boolean; revoked: boolean; id: number; room: string }>> {
-  const qs = room ? `?room=${encodeURIComponent(room)}` : '';
+  const qs = `?room=${encodeURIComponent(room)}`;
   return fetchDovetJson(`/v1/plugins/dovet/revoke/${Math.floor(id)}${qs}`, { method: 'DELETE' });
 }
 

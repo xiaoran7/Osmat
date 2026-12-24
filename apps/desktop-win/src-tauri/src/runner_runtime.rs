@@ -6,7 +6,8 @@ use osmat_runner::{
     backup_and_disable_legacy_startup_files, build_unified_runner_launch_spec,
     configured_runner_port, default_windows_startup_dir, discover_osmat_runner_binary_full,
     ensure_runner_identity_initialized, format_cooldown_last_error, format_port_conflict_message,
-    inspect_runner_meta, is_ephemeral_workspace_path, legacy_agenthub_home_dir,
+    has_valid_runner_identity, inspect_runner_meta, is_ephemeral_workspace_path,
+    legacy_agenthub_home_dir,
     load_runner_prefs_from, migrate_legacy_config_between, migrate_legacy_runtime_state_between,
     osmat_runner_home_dir, probe_local_runner_live, probe_runner_http_api_status,
     save_runner_prefs_to, terminate_verified_legacy_runner, try_arm_watchdog_after_failed_boot,
@@ -449,8 +450,13 @@ fn start_osmat_runner_locked(workspace_path: Option<String>, bump_reset_gen: boo
     let legacy_dir = legacy_agenthub_home_dir();
     let _ = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
     let bin_path = Path::new(&bin_str);
-    if !osmat_dir.join("identity.json").is_file() {
-        let _ = ensure_runner_identity_initialized(bin_path, &osmat_dir);
+    if !has_valid_runner_identity(&osmat_dir) {
+        if let Err(err) = ensure_runner_identity_initialized(bin_path, &osmat_dir) {
+            return runner_err_refresh(
+                "RUNNER_IDENTITY_INIT_FAILED",
+                format!("初始化 osmat-runner 身份失败: {err}"),
+            );
+        }
     }
 
     let mut requested_workspaces: Vec<PathBuf> = Vec::new();

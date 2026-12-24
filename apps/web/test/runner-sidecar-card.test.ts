@@ -7,11 +7,16 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import {
+  executeAutoBindRunner,
   isGatewayMismatch,
   normalizeGatewayUrl,
   requestAutoBindRunner,
   resolveRunnerStateBadge,
 } from '../src/components/AgentHubRunnerSidecarCard';
+import {
+  resolveLocalRunnerReadiness,
+  resolveLocalRunnerReadinessDisplay,
+} from '../src/components/ContextHostTelemetryCard';
 import type { DesktopOsmatRunnerStatus } from '../src/utils/tauriHostBridge';
 
 function makeStatus(overrides: Partial<DesktopOsmatRunnerStatus> = {}): DesktopOsmatRunnerStatus {
@@ -114,5 +119,194 @@ describe('AgentHubRunnerSidecarCard offline badge and gateway re-bind', () => {
     expect(firstBindRes.ok).toBe(true);
     const [, firstInit] = (fetchMock as unknown as ReturnType<typeof vi.fn>).mock.calls[1] as [string, RequestInit];
     expect(JSON.parse(String(firstInit.body))).toEqual({});
+  });
+
+  it('preserves Tauri IPC status on auto-bind by calling loadStatus instead of setStatus(data.status)', async () => {
+    const startDesktopRunner = vi.fn();
+    const setStatus = vi.fn();
+    const loadStatus = vi.fn(async () => undefined);
+    const pushToast = vi.fn();
+    const nodeHubPayload = makeStatus({
+      state: 'external_running',
+      managedByOsmat: false,
+      pid: null,
+      autoStartWithOsmat: undefined,
+      launchAtLogin: undefined,
+    });
+    const requestAutoBind = vi.fn(async () => ({
+      ok: true,
+      statusCode: 200,
+      status: nodeHubPayload,
+      message: 'bound',
+    }));
+
+    await executeAutoBindRunner({
+      inTauri: true,
+      currentStatus: makeStatus({ running: true, boundGateway: null }),
+      workspacePath: 'C:\\repo',
+      forceRebind: false,
+      startDesktopRunner,
+      requestAutoBind,
+      setStatus,
+      loadStatus,
+      pushToast,
+    });
+
+    expect(startDesktopRunner).not.toHaveBeenCalled();
+    expect(requestAutoBind).toHaveBeenCalledWith(false);
+    expect(setStatus).not.toHaveBeenCalled();
+    expect(loadStatus).toHaveBeenCalledTimes(1);
+    expect(pushToast).toHaveBeenCalledWith('bound');
+  });
+
+  it('starts stopped Tauri runner before auto-bind and aborts without calling auto-bind if start fails', async () => {
+    const stoppedStatus = makeStatus({ state: 'stopped', running: false, managedByOsmat: false, pid: null });
+    const startedStatus = makeStatus({ state: 'managed_running', running: true, managedByOsmat: true, pid: 9001 });
+    const nodeHubStatus = makeStatus({ state: 'external_running', managedByOsmat: false, pid: null });
+
+    // 1) Start fails -> updates status from start response, pushes toast, skips requestAutoBind
+    const failedStart = vi.fn(async () => ({
+      ok: false,
+      status: { ...stoppedStatus, lastError: 'port 4200 occupied' },
+      message: 'port 4200 occupied',
+    }));
+    const requestAutoBindFail = vi.fn();
+    const setStatusFail = vi.fn();
+    const loadStatusFail = vi.fn(async () => undefined);
+    const pushToastFail = vi.fn();
+
+    await executeAutoBindRunner({
+      inTauri: true,
+      currentStatus: stoppedStatus,
+      workspacePath: 'C:\\repo',
+      forceRebind: false,
+      startDesktopRunner: failedStart,
+      requestAutoBind: requestAutoBindFail,
+      setStatus: setStatusFail,
+      loadStatus: loadStatusFail,
+      pushToast: pushToastFail,
+    });
+
+    expect(failedStart).toHaveBeenCalledWith('C:\\repo');
+    expect(setStatusFail).toHaveBeenCalledWith({ ...stoppedStatus, lastError: 'port 4200 occupied' });
+    expect(pushToastFail).toHaveBeenCalledWith('port 4200 occupied');
+    expect(requestAutoBindFail).not.toHaveBeenCalled();
+    expect(loadStatusFail).not.toHaveBeenCalled();
+
+    // 2) Start succeeds -> calls requestAutoBind, refreshes via loadStatus, never applies Node Hub data.status
+    const okStart = vi.fn(async () => ({ ok: true, status: startedStatus, message: 'started' }));
+    const requestAutoBindOk = vi.fn(async () => ({
+      ok: true,
+      statusCode: 200,
+      status: nodeHubStatus,
+      message: 'bound ok',
+    }));
+    const setStatusOk = vi.fn();
+    const loadStatusOk = vi.fn(async () => undefined);
+    const pushToastOk = vi.fn();
+
+    await executeAutoBindRunner({
+      inTauri: true,
+      currentStatus: stoppedStatus,
+      workspacePath: 'C:\\repo',
+      forceRebind: true,
+      startDesktopRunner: okStart,
+      requestAutoBind: requestAutoBindOk,
+      setStatus: setStatusOk,
+      loadStatus: loadStatusOk,
+      pushToast: pushToastOk,
+    });
+
+    expect(okStart).toHaveBeenCalledWith('C:\\repo');
+    expect(requestAutoBindOk).toHaveBeenCalledWith(true);
+    expect(setStatusOk).toHaveBeenCalledTimes(1);
+    expect(setStatusOk).toHaveBeenCalledWith(startedStatus);
+    expect(loadStatusOk).toHaveBeenCalledTimes(1);
+    expect(pushToastOk).toHaveBeenCalledWith('bound ok');
+  });
+
+  it('applies data.status directly in non-Tauri Web/Server mode', async () => {
+    const webStatus = makeStatus({ supervisedBy: 'osmat-server', boundGateway: 'https://hub.example.test' });
+    const setStatus = vi.fn();
+    const loadStatus = vi.fn(async () => undefined);
+    const pushToast = vi.fn();
+    const startDesktopRunner = vi.fn();
+
+    await executeAutoBindRunner({
+      inTauri: false,
+      currentStatus: makeStatus({ running: false, state: 'stopped' }),
+      forceRebind: false,
+      startDesktopRunner,
+      requestAutoBind: vi.fn(async () => ({ ok: true, statusCode: 200, status: webStatus, message: 'web bound' })),
+      setStatus,
+      loadStatus,
+      pushToast,
+    });
+
+    expect(startDesktopRunner).not.toHaveBeenCalled();
+    expect(setStatus).toHaveBeenCalledWith(webStatus);
+    expect(loadStatus).not.toHaveBeenCalled();
+    expect(pushToast).toHaveBeenCalledWith('web bound');
+  });
+});
+
+describe('ContextHostTelemetryCard resolveLocalRunnerReadiness', () => {
+  it('returns ready only when running, boundGateway is non-empty, and remoteConnected is strictly true', () => {
+    const readiness = resolveLocalRunnerReadiness({
+      running: true,
+      boundGateway: 'https://hub.example.test',
+      remoteConnected: true,
+    });
+    expect(readiness).toBe('ready');
+    expect(resolveLocalRunnerReadinessDisplay(readiness, false)).toEqual({
+      dotClass: 'online',
+      label: 'osmat-runner 运行中 · 供手机直连',
+    });
+    expect(resolveLocalRunnerReadinessDisplay(readiness, true)).toEqual({
+      dotClass: 'online',
+      label: 'osmat-runner live · ready for phone',
+    });
+  });
+
+  it('returns bound_unknown when running and bound but remoteConnected is null or undefined (never falsely phone-ready)', () => {
+    for (const remoteConnected of [null, undefined] as const) {
+      const readiness = resolveLocalRunnerReadiness({
+        running: true,
+        boundGateway: 'https://hub.example.test',
+        remoteConnected,
+      });
+      expect(readiness).toBe('bound_unknown');
+
+      const zh = resolveLocalRunnerReadinessDisplay(readiness, false);
+      expect(zh.dotClass).toBe('warn');
+      expect(zh.label).toBe('osmat-runner 已绑定 · 远端状态未知');
+      expect(zh.label).not.toContain('供手机直连');
+
+      const en = resolveLocalRunnerReadinessDisplay(readiness, true);
+      expect(en.dotClass).toBe('warn');
+      expect(en.label).toBe('osmat-runner bound · remote status unknown');
+      expect(en.label).not.toContain('ready for phone');
+    }
+  });
+
+  it('returns local_only when running but unbound or remoteConnected is false', () => {
+    expect(resolveLocalRunnerReadiness({ running: true, boundGateway: null, remoteConnected: true })).toBe('local_only');
+    expect(resolveLocalRunnerReadiness({ running: true, boundGateway: '   ', remoteConnected: true })).toBe('local_only');
+    expect(resolveLocalRunnerReadiness({ running: true, boundGateway: null, remoteConnected: null })).toBe('local_only');
+    expect(resolveLocalRunnerReadiness({ running: true, boundGateway: 'https://hub.example.test', remoteConnected: false })).toBe('local_only');
+    expect(resolveLocalRunnerReadinessDisplay('local_only', false)).toEqual({
+      dotClass: 'warn',
+      label: 'osmat-runner 本地运行 · 未连网关',
+    });
+  });
+
+  it('returns standby when runner is stopped or missing', () => {
+    expect(resolveLocalRunnerReadiness({ running: false, boundGateway: 'https://hub.example.test', remoteConnected: true })).toBe('standby');
+    expect(resolveLocalRunnerReadiness(null)).toBe('standby');
+    expect(resolveLocalRunnerReadiness(undefined)).toBe('standby');
+    expect(resolveLocalRunnerReadinessDisplay('standby', false)).toEqual({
+      dotClass: '',
+      label: 'osmat-runner 待启动 · 点击管理',
+    });
   });
 });

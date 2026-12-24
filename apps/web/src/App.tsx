@@ -87,7 +87,8 @@ export function App() {
   const [settingsNavTarget, setSettingsNavTarget] = useState<SettingsExternalNavTarget | null>(null);
   const settingsNavSeqRef = useRef(0);
 
-  const store = useProductStore();
+  const openModelSettingsRef = useRef<() => void>(() => {});
+  const store = useProductStore({ onOpenModelSettings: () => openModelSettingsRef.current() });
   const inTauriHost = isTauriDesktopHost();
   const agentHub = useAgentHubStore({
     native: inTauriHost && localPageUrl(new URL(resolveHubApiUrl('/'), window.location.href).href) ? store : undefined,
@@ -228,6 +229,7 @@ export function App() {
     },
     [store],
   );
+  openModelSettingsRef.current = () => openSettingsAt('connection', 'model');
 
   const switchPrimaryStage = useCallback(
     (nextStage: PrimaryStageId, opts?: { clearRemote?: boolean }) => {
@@ -666,6 +668,7 @@ export function App() {
                         isMobile={isMobile}
                         onOpenRemoteSession={openRemoteSessionWithTransition}
                         onOpenWorkstationSettings={() => openSettingsAt('plugins')}
+                        onOpenModelSettings={() => openSettingsAt('connection', 'model')}
                         composerSlot={
                           <OsmatRemoteComposer
                             store={store}
@@ -683,7 +686,7 @@ export function App() {
                         }
                       />
                     ) : (
-                      <OsmatRemoteTimeline key={store.activeSession.sessionId} store={store} magpiePlugin={magpiePlugin} dovetPlugin={dovetPlugin} isMobile={isMobile} chatPrefs={prefs.chat} />
+                      <OsmatRemoteTimeline key={store.activeSession.sessionId} store={store} magpiePlugin={magpiePlugin} dovetPlugin={dovetPlugin} isMobile={isMobile} chatPrefs={prefs.chat} onOpenModelSettings={() => openSettingsAt('connection', 'model')} />
                     )}
                   </div>
                 </div>

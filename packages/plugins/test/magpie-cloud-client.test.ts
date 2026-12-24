@@ -8,7 +8,9 @@ import { MagpieCloudClient, MagpieCloudError, validateMagpieEndpoint } from '../
 import {
   asNum,
   normalizeBucketList,
+  normalizeQuotaCard,
   normalizeQuotaWindow,
+  parseMcpRpcResponse,
   summarizeUsageWindowFromSeries,
 } from '../src/magpie-cloud-normalizers.js';
 
@@ -106,14 +108,15 @@ describe('@osmat/plugins MagpieCloudClient (cloud-only read-only :3425)', () => 
     const mockFetch: typeof fetch = (async (_input, init) => {
       seenRedirect = init?.redirect;
       const bodyStr = String(init?.body ?? '');
+      const reqId = (JSON.parse(bodyStr || '{}') as { id?: string }).id ?? '1';
       if (bodyStr.includes('"tools/list"')) {
         return new Response(
-          JSON.stringify({ jsonrpc: '2.0', id: '1', result: { tools: [{ name: 'web_search', description: 'Search web' }] } }),
+          JSON.stringify({ jsonrpc: '2.0', id: reqId, result: { tools: [{ name: 'web_search', description: 'Search web' }] } }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
       return new Response(
-        'event: message\ndata: {"jsonrpc":"2.0","id":"1","result":{"content":[{"type":"text","text":"Search result OK"}]}}\n\n',
+        `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: reqId, result: { content: [{ type: 'text', text: 'Search result OK' }] } })}\n\n`,
         { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
       );
     }) as typeof fetch;
@@ -532,5 +535,143 @@ describe('@osmat/plugins MagpieCloudClient (cloud-only read-only :3425)', () => 
         )) as typeof fetch,
     });
     expect((await separateClient.getUsage('30d')).totalTokens).toBe(1300);
+  });
+
+  it('computes quota window ratios with amount+limit, aligns card remainingPct & empty-string fallbacks, parses multi-line SSE with ID matching, and fixes partial dashboard reachability and structured statusline', async () => {
+    // 1. normalizeQuotaWindow ratio math with amount + limit and clamping
+    expect(normalizeQuotaWindow({ used: 100, amount: 100, limit: 500 })).toMatchObject({
+      usedPct: 20,
+      remainingPct: 80,
+      used: 100,
+      amount: 100,
+      limit: 500,
+    });
+    expect(normalizeQuotaWindow({ amount: 250, limit: 500 })).toMatchObject({
+      usedPct: 50,
+      remainingPct: 50,
+    });
+    expect(normalizeQuotaWindow({ used: 120, amount: 600, limit: 500 })).toMatchObject({
+      usedPct: 100,
+      remainingPct: 0,
+    });
+    expect(normalizeQuotaWindow({ used: 50, amount: 50 })).toMatchObject({
+      usedPct: undefined,
+      remainingPct: undefined,
+    });
+    expect(normalizeQuotaWindow({ used: 50, limit: 0 })).toMatchObject({
+      usedPct: undefined,
+      remainingPct: undefined,
+    });
+
+    // 2. normalizeQuotaCard card-level used_pct precedence & empty-string fallbacks
+    const card = normalizeQuotaCard(
+      {
+        id: '',
+        key: 'fallback-key',
+        provider: '',
+        kind: 'subscription',
+        label: '',
+        name: 'Fallback Name',
+        used_pct: 80,
+        windows: [{ used: 20 }],
+      },
+      0,
+    );
+    expect(card.id).toBe('fallback-key');
+    expect(card.provider).toBe('subscription');
+    expect(card.label).toBe('Fallback Name');
+    expect(card.usedPct).toBe(80);
+    expect(card.remainingPct).toBe(20);
+
+    // 3. parseMcpRpcResponse multi-line SSE block joining & expectedId matching
+    const multiLineSse = [
+      'event: message',
+      'data: {"jsonrpc":"2.0","id":"req-1",',
+      'data: "result":{"content":[{"type":"text","text":"multi-line ok"}]}}',
+      '',
+      'event: message',
+      'data: {"jsonrpc":"2.0","id":"req-2","result":{"content":[{"type":"text","text":"wrong id"}]}}',
+      '',
+    ].join('\n');
+    expect(parseMcpRpcResponse({ json: null, text: multiLineSse }, 'req-1')).toEqual({
+      jsonrpc: '2.0',
+      id: 'req-1',
+      result: { content: [{ type: 'text', text: 'multi-line ok' }] },
+    });
+    expect(
+      parseMcpRpcResponse(
+        { json: null, text: 'data: {"jsonrpc":"2.0","id":"other","result":{"ok":true}}\n\n' },
+        'req-1',
+      ),
+    ).toEqual({});
+
+    // 4. fetchDashboardSnapshot reachability when only accounts, concurrency, or trace succeeds
+    for (const [onlyPath, responseBody, check] of [
+      [
+        '/v1/magpie/accounts',
+        { accounts: [{ id: 'acc-1', provider: 'openai', label: 'Primary' }] },
+        (snap: Awaited<ReturnType<MagpieCloudClient['fetchDashboardSnapshot']>>) => {
+          expect(snap.accounts).toHaveLength(1);
+          expect(snap.degradedEndpoints).not.toContain('accounts');
+        },
+      ],
+      [
+        '/v1/magpie/concurrency',
+        { active: 2, waiting: 1 },
+        (snap: Awaited<ReturnType<MagpieCloudClient['fetchDashboardSnapshot']>>) => {
+          expect(snap.concurrency?.active).toBe(2);
+          expect(snap.degradedEndpoints).not.toContain('concurrency');
+        },
+      ],
+      [
+        '/v1/magpie/trace',
+        { entries: [{ id: 'tr-1', timestamp: '2026-12-23T00:00:00Z', model: 'gpt-5', status: 200 }] },
+        (snap: Awaited<ReturnType<MagpieCloudClient['fetchDashboardSnapshot']>>) => {
+          expect(snap.trace).toHaveLength(1);
+          expect(snap.degradedEndpoints).not.toContain('trace');
+        },
+      ],
+    ] as const) {
+      const partialClient = new MagpieCloudClient({
+        baseUrl: 'http://127.0.0.1:3425',
+        maxRetries: 0,
+        fetchImpl: (async (input) => {
+          const url = String(input);
+          if (url.includes(onlyPath)) {
+            return new Response(JSON.stringify(responseBody), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ error: 'service unavailable' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }) as typeof fetch,
+      });
+      const snap = await partialClient.fetchDashboardSnapshot('24h');
+      expect(snap.ok).toBe(true);
+      expect(snap.error).toBeUndefined();
+      expect(snap.degradedEndpoints).toHaveLength(9);
+      check(snap);
+    }
+
+    // 5. getStatusline never leaks raw JSON into text or compact when text keys are absent
+    const structuredStatusClient = new MagpieCloudClient({
+      baseUrl: 'http://127.0.0.1:3425',
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ active_requests: 3, today_cost_usd: 0.42 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })) as typeof fetch,
+    });
+    const structuredStatus = await structuredStatusClient.getStatusline();
+    expect(structuredStatus).toMatchObject({
+      ok: true,
+      text: '',
+      compact: '',
+      activeRequests: 3,
+      todayCostUsd: 0.42,
+    });
   });
 });

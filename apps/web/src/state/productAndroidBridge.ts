@@ -36,7 +36,16 @@ export interface ProductBootstrapPayload {
   osmatHome?: OsmatHomeMetadata | null;
 }
 
-const BOOTSTRAP_SWR_KEY = 'osmat.v25.bootstrap-swr';
+export {
+  BOOTSTRAP_SWR_KEY,
+  bumpBootstrapSwrScopeEpoch,
+  clearBootstrapSwrSnapshot,
+  getBootstrapSwrScopeEpoch,
+  readBootstrapSwrSnapshot,
+  resolveBootstrapSwrScopeKey,
+  setBootstrapSwrTenantScope,
+  writeBootstrapSwrSnapshot,
+} from './bootstrapSwrCache';
 
 export const LS_PRODUCT_KEYS = {
   settings: 'osmat.v2.settings',
@@ -654,74 +663,50 @@ export function formatAndroidTerminalExecResult(
   };
 }
 
-export function readBootstrapSwrSnapshot(deps: {
-  normalizeSettings: (raw: Partial<ProductSettingsState>) => ProductSettingsState;
-  defaultCaps: ProductHostCapabilities;
-  defaultAgents: EmbeddedAgentDescriptor[];
-}): ProductBootstrapPayload | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.localStorage.getItem(BOOTSTRAP_SWR_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<ProductBootstrapPayload> & { cachedAt?: number };
-    if (!parsed || !Array.isArray(parsed.sessions) || !parsed.settings) return null;
-    if (typeof parsed.cachedAt === 'number' && Date.now() - parsed.cachedAt > 86_400_000) return null;
-    return {
-      serverVersion: typeof parsed.serverVersion === 'string' ? parsed.serverVersion : '',
-      connectionMode: parsed.connectionMode === 'server-hub' || parsed.connectionMode === 'android-standalone' ? parsed.connectionMode : 'browser-local',
-      connectionLabel: typeof parsed.connectionLabel === 'string' ? parsed.connectionLabel : '已从缓存恢复…',
-      sessions: parsed.sessions,
-      memory: parsed.memory ?? {
-        memoryEntries: [], userEntries: [], memoryChars: 0, memoryLimit: 2200, userChars: 0, userLimit: 1375, updatedAt: '',
-      },
-      skills: Array.isArray(parsed.skills) ? parsed.skills : [],
-      checkpoints: Array.isArray(parsed.checkpoints) ? parsed.checkpoints : [],
-      settings: deps.normalizeSettings(parsed.settings),
-      hostCapabilities: parsed.hostCapabilities ?? deps.defaultCaps,
-      models: Array.isArray(parsed.models) ? parsed.models : [],
-      magpieConnected: Boolean(parsed.magpieConnected),
-      androidStatus: null,
-      agents: Array.isArray(parsed.agents) && parsed.agents.length > 0 ? parsed.agents : deps.defaultAgents,
-      workspaces: Array.isArray(parsed.workspaces) ? parsed.workspaces : [],
-    };
-  } catch {
-    return null;
-  }
+export function abortedTerminalExecResult(engine: TerminalEngineKind, cwd: string): TerminalExecResult {
+  return { ok: false, engine, cwd, exitCode: 130, stdout: '', stderr: '命令已取消。', durationMs: 0, timedOut: false };
 }
 
-let lastBootstrapSwrBody = '';
-let lastBootstrapSwrAt = 0;
-const BOOTSTRAP_SWR_REFRESH_MS = 60 * 60 * 1000;
+export interface ProductTerminalExecParams {
+  engine: TerminalEngineKind;
+  command: string;
+  cwd?: string;
+  workspacePath?: string;
+  sessionId?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
 
-export function writeBootstrapSwrSnapshot(
-  payload: ProductBootstrapPayload,
-  sanitizeSettings: (settings: ProductSettingsState) => ProductSettingsState,
-): void {
-  if (typeof window === 'undefined') return;
-  try {
-    const slimSessions = payload.sessions.slice(0, 64).map((s) => ({ ...s, entries: [] }));
-    const slimCheckpoints = payload.checkpoints.slice(0, 32).map((c) => ({
-      ...c, beforeContent: '', afterContent: '', diffPatch: '',
-    }));
-    const body = JSON.stringify({
-      serverVersion: payload.serverVersion,
-      connectionMode: payload.connectionMode,
-      connectionLabel: payload.connectionLabel,
-      sessions: slimSessions,
-      memory: payload.memory,
-      skills: payload.skills.slice(0, 40),
-      checkpoints: slimCheckpoints,
-      settings: sanitizeSettings(payload.settings),
-      hostCapabilities: payload.hostCapabilities,
-      models: payload.models.slice(0, 120),
-      magpieConnected: payload.magpieConnected,
-      agents: payload.agents,
-      workspaces: payload.workspaces.slice(0, 32),
-    });
-    const now = Date.now();
-    if (body === lastBootstrapSwrBody && now - lastBootstrapSwrAt < BOOTSTRAP_SWR_REFRESH_MS && window.localStorage.getItem(BOOTSTRAP_SWR_KEY)) return;
-    window.localStorage.setItem(BOOTSTRAP_SWR_KEY, `{"cachedAt":${now},${body.slice(1)}`);
-    lastBootstrapSwrBody = body;
-    lastBootstrapSwrAt = now;
-  } catch { /* ignore quota errors */ }
+export async function runProductTerminalExec(
+  params: ProductTerminalExecParams,
+  deps: {
+    mode: ConnectionRuntimeMode;
+    resolveHubApiUrl: (path: string) => string;
+    resolveAndroidNativeUrl: (path: string) => string | null;
+    fetchJson: (url: string, init?: RequestInit, timeoutMs?: number) => Promise<{ ok: boolean; status: number; data: Record<string, unknown> | null }>;
+    jsonPost: (method: string, body: unknown) => RequestInit;
+  },
+): Promise<TerminalExecResult> {
+  const { signal, ...payload } = params;
+  const abortedResult = () => abortedTerminalExecResult(params.engine, params.cwd ?? '');
+  if (signal?.aborted) return abortedResult();
+  const reqInit = (body: unknown): RequestInit => (signal ? { ...deps.jsonPost('POST', body), signal } : deps.jsonPost('POST', body));
+  if (deps.mode === 'server-hub') {
+    const res = await deps.fetchJson(deps.resolveHubApiUrl('/v1/terminal/exec'), reqInit(payload), params.timeoutMs ?? 25_000);
+    if (signal?.aborted) return abortedResult();
+    if (res.data && typeof res.data.exitCode === 'number') return res.data as unknown as TerminalExecResult;
+  }
+  const androidTarget = deps.resolveAndroidNativeUrl(params.engine === 'termux' ? '/v1/android/termux/exec' : '/v1/android/terminal/exec');
+  if (androidTarget) {
+    const body = params.engine === 'termux'
+      ? { command: params.command, workdir: params.cwd, timeoutMs: params.timeoutMs }
+      : { command: params.command, sessionId: params.sessionId ?? 'default', engine: params.engine === 'shizuku-shell' ? 'shizuku-shell' : 'posix', timeoutMs: params.timeoutMs };
+    const res = await deps.fetchJson(androidTarget, reqInit(body), params.timeoutMs ?? 25_000);
+    if (signal?.aborted) return abortedResult();
+    if (res.data) return formatAndroidTerminalExecResult(params.engine, params.cwd ?? '', res.data);
+  }
+  return {
+    ok: false, engine: params.engine, cwd: params.cwd || '', exitCode: 127, stdout: '',
+    stderr: '尚未连接本机服务或手机端服务，无法执行命令。', durationMs: 0, timedOut: false,
+  };
 }
