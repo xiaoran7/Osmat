@@ -1,0 +1,195 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const effectCleanups: Array<() => void> = [];
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>();
+  return {
+    ...actual,
+    useRef: <T,>(initial: T) => ({ current: initial }),
+    useEffect: (fn: () => void | (() => void)) => {
+      const cleanup = fn();
+      if (typeof cleanup === 'function') {
+        effectCleanups.push(cleanup);
+      }
+    },
+  };
+});
+
+import {
+  OSMAT_WINDOW_ZOOM_EVENT,
+  getActiveCssZoom,
+  syncDesktopWindowZoom,
+} from '../src/utils/tauriHostBridge';
+import { useMobileGesturesAndViewport } from '../src/utils/useMobileGesturesAndViewport';
+import type { OsmatProductStore } from '../src/types/product';
+
+function createDomHarness(initialVvHeight = 844) {
+  const winListeners = new Map<string, Set<EventListener>>();
+  const vvListeners = new Map<string, Set<EventListener>>();
+  const cssVars = new Map<string, string>();
+  const dispatchedZoomEvents: Array<{ zoom?: number }> = [];
+  let vvHeight = initialVvHeight;
+
+  const style = {
+    zoom: '',
+    setProperty: vi.fn((name: string, value: string) => {
+      cssVars.set(name, value);
+    }),
+    removeProperty: vi.fn((name: string) => {
+      cssVars.delete(name);
+    }),
+    getPropertyValue: (name: string) => cssVars.get(name) ?? '',
+  };
+
+  const visualViewport = {
+    get height() {
+      return vvHeight;
+    },
+    set height(next: number) {
+      vvHeight = next;
+    },
+    addEventListener: vi.fn((type: string, fn: EventListener) => {
+      if (!vvListeners.has(type)) vvListeners.set(type, new Set());
+      vvListeners.get(type)!.add(fn);
+    }),
+    removeEventListener: vi.fn((type: string, fn: EventListener) => {
+      vvListeners.get(type)?.delete(fn);
+    }),
+    dispatchEvent: (event: Event) => {
+      for (const fn of [...(vvListeners.get(event.type) ?? [])]) fn(event);
+      return true;
+    },
+  };
+
+  const win: Record<string, unknown> = {
+    innerWidth: 390,
+    visualViewport,
+    addEventListener: vi.fn((type: string, fn: EventListener) => {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type)!.add(fn);
+    }),
+    removeEventListener: vi.fn((type: string, fn: EventListener) => {
+      winListeners.get(type)?.delete(fn);
+    }),
+    dispatchEvent: vi.fn((event: Event) => {
+      if (event.type === OSMAT_WINDOW_ZOOM_EVENT) {
+        dispatchedZoomEvents.push((event as CustomEvent<{ zoom?: number }>).detail ?? {});
+      }
+      for (const fn of [...(winListeners.get(event.type) ?? [])]) fn(event);
+      return true;
+    }),
+  };
+
+  const doc = {
+    documentElement: { style },
+    body: {},
+  };
+
+  return { win, doc, style, cssVars, visualViewport, winListeners, vvListeners, dispatchedZoomEvents };
+}
+
+const dummyStore = {} as OsmatProductStore;
+
+describe('CSS zoom viewport height (--vvh) and --osmat-css-zoom scaling', () => {
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  const originalDocument = (globalThis as { document?: unknown }).document;
+
+  beforeEach(() => {
+    effectCleanups.length = 0;
+  });
+
+  afterEach(() => {
+    while (effectCleanups.length > 0) {
+      effectCleanups.pop()?.();
+    }
+    if (originalWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = originalWindow;
+    }
+    if (originalDocument === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = originalDocument;
+    }
+  });
+
+  it('publishes --osmat-css-zoom and dispatches OSMAT_WINDOW_ZOOM_EVENT on CSS zoom changes and resets', async () => {
+    const { win, doc, style, cssVars, dispatchedZoomEvents } = createDomHarness();
+    (globalThis as { window?: unknown }).window = win;
+    (globalThis as { document?: unknown }).document = doc;
+
+    await syncDesktopWindowZoom(1.25);
+    expect(style.zoom).toBe('1.25');
+    expect(cssVars.get('--osmat-css-zoom')).toBe('1.25');
+    expect(getActiveCssZoom()).toBe(1.25);
+    expect(dispatchedZoomEvents).toEqual([{ zoom: 1.25 }]);
+
+    await syncDesktopWindowZoom(1);
+    expect(style.zoom).toBe('');
+    expect(cssVars.has('--osmat-css-zoom')).toBe(false);
+    expect(getActiveCssZoom()).toBe(1);
+    expect(dispatchedZoomEvents).toEqual([{ zoom: 1.25 }, { zoom: 1 }]);
+  });
+
+  it('clears style.zoom and --osmat-css-zoom when native Tauri osmat_window_set_zoom succeeds', async () => {
+    const { win, doc, style, cssVars, dispatchedZoomEvents } = createDomHarness();
+    style.zoom = '1.25';
+    cssVars.set('--osmat-css-zoom', '1.25');
+    const invoke = vi.fn(async (cmd: string) => cmd === 'osmat_window_set_zoom');
+    win.__TAURI_INTERNALS__ = { invoke };
+    (globalThis as { window?: unknown }).window = win;
+    (globalThis as { document?: unknown }).document = doc;
+
+    await syncDesktopWindowZoom(1.25);
+    expect(invoke).toHaveBeenCalledWith('osmat_window_set_zoom', { factor: 1.25 });
+    expect(style.zoom).toBe('');
+    expect(cssVars.has('--osmat-css-zoom')).toBe(false);
+    expect(dispatchedZoomEvents).toEqual([]);
+  });
+
+  it('divides --vvh by getActiveCssZoom at 100% and 125% and re-syncs on zoom and resize events', async () => {
+    const { win, doc, style, cssVars, visualViewport, winListeners, vvListeners } = createDomHarness(844);
+    (globalThis as { window?: unknown }).window = win;
+    (globalThis as { document?: unknown }).document = doc;
+
+    useMobileGesturesAndViewport(dummyStore, true);
+    expect(cssVars.get('--vvh')).toBe('844px');
+
+    // Syncing CSS zoom to 125% dispatches OSMAT_WINDOW_ZOOM_EVENT and updates --vvh
+    await syncDesktopWindowZoom(1.25);
+    expect(cssVars.get('--vvh')).toBe(`${Math.round(844 / 1.25)}px`);
+    expect(cssVars.get('--vvh')).toBe('675px');
+
+    // Window resize re-syncs --vvh using current visualViewport height and active zoom
+    visualViewport.height = 560;
+    (win.dispatchEvent as (e: Event) => boolean)(new Event('resize'));
+    expect(cssVars.get('--vvh')).toBe(`${Math.round(560 / 1.25)}px`);
+
+    // Invalid style.zoom falls back to 1
+    style.zoom = 'invalid';
+    visualViewport.height = 844;
+    visualViewport.dispatchEvent(new Event('resize'));
+    expect(cssVars.get('--vvh')).toBe('844px');
+
+    // Cleanup removes all three listeners and clears --vvh
+    while (effectCleanups.length > 0) {
+      effectCleanups.pop()?.();
+    }
+    expect(vvListeners.get('resize')?.size ?? 0).toBe(0);
+    expect(winListeners.get('resize')?.size ?? 0).toBe(0);
+    expect(winListeners.get(OSMAT_WINDOW_ZOOM_EVENT)?.size ?? 0).toBe(0);
+    expect(cssVars.has('--vvh')).toBe(false);
+  });
+
+  it('removes --vvh when isMobile is false', () => {
+    const { win, doc, cssVars } = createDomHarness(844);
+    cssVars.set('--vvh', '675px');
+    (globalThis as { window?: unknown }).window = win;
+    (globalThis as { document?: unknown }).document = doc;
+
+    useMobileGesturesAndViewport(dummyStore, false);
+    expect(cssVars.has('--vvh')).toBe(false);
+  });
+});

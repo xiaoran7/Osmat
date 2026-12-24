@@ -143,8 +143,9 @@ export function useDovetPluginStore(params: {
   isDovetStageActive: boolean;
   onToast: (message: string) => void;
   onIncomingOsmatItem?: (item: DovetMessageItem) => void;
+  onToolsChanged?: () => void;
 }): DovetPluginStore {
-  const { connectionMode, isDovetStageActive, onToast, onIncomingOsmatItem } = params;
+  const { connectionMode, isDovetStageActive, onToast, onIncomingOsmatItem, onToolsChanged } = params;
   const [config, setConfig] = useState<PublicDovetPluginConfig>(DEFAULT_DOVET_PUBLIC_CONFIG);
   const [channels, setChannels] = useState<DovetChannelRecord[]>([...BUILTIN_CHANNELS_FALLBACK]);
   const [activeRoom, setActiveRoom] = useState<string>('osmat');
@@ -163,6 +164,8 @@ export function useDovetPluginStore(params: {
   const textIntentKeysRef = useRef(new Map<string, { text: string; key: string }>());
   const fileIntentKeysRef = useRef(new Map<string, string>());
   const deliverIntentKeysRef = useRef(new Map<string, string>());
+  const onToolsChangedRef = useRef(onToolsChanged);
+  onToolsChangedRef.current = onToolsChanged;
   const sendingText = textSendingCount > 0;
   const uploadingFiles = fileSendingCount > 0;
   const sending = sendingText || uploadingFiles;
@@ -436,6 +439,9 @@ export function useDovetPluginStore(params: {
         return false;
       }
       applyConfig(res.data.config, Boolean(patch.authCode || patch.clearAuthCode));
+      if (patch.enabled !== undefined || patch.enableAgentTools !== undefined || patch.serverUrl !== undefined) {
+        onToolsChangedRef.current?.();
+      }
       return true;
     } finally {
       setSavingConfig(false);

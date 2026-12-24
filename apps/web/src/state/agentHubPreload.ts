@@ -42,6 +42,22 @@ const INTENT_PRELOAD_FRESH_MS = 15_000;
 const sessionEventCache = new Map<string, CachedRemoteSessionEntry & { estBytes?: number }>();
 let totalCacheBytes = 0;
 let cacheEpoch = 0;
+let promptTitleVersion = 0;
+const promptTitleListeners = new Set<() => void>();
+
+function bumpPromptTitleVersion(): void {
+  promptTitleVersion += 1;
+  for (const listener of promptTitleListeners) listener();
+}
+
+export function getPromptTitleVersion(): number {
+  return promptTitleVersion;
+}
+
+export function subscribePromptTitleVersion(listener: () => void): () => void {
+  promptTitleListeners.add(listener);
+  return () => { promptTitleListeners.delete(listener); };
+}
 
 function estimateItemBytes(item: unknown): number {
   if (!item || typeof item !== 'object') return 0;
@@ -146,7 +162,8 @@ export function setCachedRemoteSessionEvents(
         : prev?.cursorMeta.replayEpoch,
   };
   const nextCommands = options?.commands ?? prev?.commands ?? [];
-  let promptTitle = prev?.promptTitle;
+  const prevPromptTitle = prev?.promptTitle;
+  let promptTitle = prevPromptTitle;
   if (!promptTitle) {
     const launch = nextCommands.find(record => record.command.command?.action === 'connect' &&
       record.command.command.initial_prompt && record.receipt?.status === 'accepted')?.command.command;
@@ -179,6 +196,7 @@ export function setCachedRemoteSessionEvents(
     sessionEventCache.delete(oldest[0]);
     totalCacheBytes = Math.max(0, totalCacheBytes - (oldest[1].estBytes ?? 0));
   }
+  if (promptTitle !== prevPromptTitle) bumpPromptTitleVersion();
 }
 
 export function clearCachedRemoteSessionEvents(): void {
@@ -186,6 +204,61 @@ export function clearCachedRemoteSessionEvents(): void {
   sessionEventCache.clear();
   totalCacheBytes = 0;
   clearPromptImages();
+  bumpPromptTitleVersion();
+}
+
+export interface TaggedRemoteFrame {
+  runnerId: string;
+  hubSessionId: string;
+  targetKey: string;
+  frame: RemoteEventEnvelope;
+}
+
+export function flushTaggedRemoteFrames(
+  batch: readonly TaggedRemoteFrame[],
+  activeTarget: ActiveRemoteTarget | null,
+  activeEvents: RemoteEventEnvelope[],
+  globalCursor: number,
+): RemoteEventEnvelope[] | null {
+  if (batch.length === 0) return null;
+  const activeKey = activeTarget ? remoteSessionCacheKey(activeTarget.runnerId, activeTarget.hubSessionId) : null;
+  const grouped = new Map<string, { runnerId: string; hubSessionId: string; frames: RemoteEventEnvelope[] }>();
+  for (const item of batch) {
+    let group = grouped.get(item.targetKey);
+    if (!group) {
+      group = { runnerId: item.runnerId, hubSessionId: item.hubSessionId, frames: [] };
+      grouped.set(item.targetKey, group);
+    }
+    group.frames.push(item.frame);
+  }
+  let nextActiveEvents: RemoteEventEnvelope[] | null = null;
+  for (const [targetKey, group] of grouped) {
+    if (targetKey === activeKey) {
+      const cached = getCachedRemoteSessionEvents(group.runnerId, group.hubSessionId);
+      const next = mergeStreamFrames(cached, activeEvents, group.frames);
+      if (next !== activeEvents) {
+        // Preserve HTTP-verified cursorMeta.cursor so live SSE bursts never advance httpCursor past an unfetched snapshot.
+        setCachedRemoteSessionEvents(group.runnerId, group.hubSessionId, next, globalCursor, {
+          preserveHttpCursor: true,
+        });
+        nextActiveEvents = next;
+      }
+      continue;
+    }
+    const cached = peekRemoteSession({ runnerId: group.runnerId, hubSessionId: group.hubSessionId });
+    const baseEvents = cached?.events ?? [];
+    const next = mergeStreamFrames(cached, baseEvents, group.frames);
+    if (next !== baseEvents) {
+      setCachedRemoteSessionEvents(
+        group.runnerId,
+        group.hubSessionId,
+        next,
+        Math.max(cached?.cursor ?? 0, next.at(-1)?.cursor ?? 0),
+        { preserveHttpCursor: true },
+      );
+    }
+  }
+  return nextActiveEvents;
 }
 
 function recentSessions(sessions: readonly RemoteSessionInfo[], active: ActiveRemoteTarget | null) {
@@ -405,14 +478,27 @@ export function createRemotePreloader(source: HistorySource) {
     let hasLiveTarget = false;
     for (const target of targets.values()) if (target.live) { hasLiveTarget = true; break; }
     if (!hasLiveTarget) return;
-    const seenHubs = new Set<string>();
+    const seenTargetKeys = new Set<string>();
     let mustPassAll = false;
     for (const frame of frames) {
       if (!frame.data) { mustPassAll = true; break; }
       try {
-        const payload = JSON.parse(frame.data) as { type?: unknown; event?: { hub_session_id?: unknown } };
-        if (payload?.type === 'event' && typeof payload.event?.hub_session_id === 'string') {
-          seenHubs.add(payload.event.hub_session_id);
+        const parsed = JSON.parse(frame.data) as {
+          runner_id?: unknown;
+          payload?: {
+            type?: unknown;
+            event?: { hub_session_id?: unknown };
+            receipt?: { hub_session_id?: unknown };
+          };
+        };
+        const runnerId = parsed?.runner_id;
+        const payload = parsed?.payload;
+        const hubSessionId =
+          payload?.type === 'event' ? payload.event?.hub_session_id
+            : payload?.type === 'receipt' ? payload.receipt?.hub_session_id
+              : undefined;
+        if (typeof runnerId === 'string' && typeof hubSessionId === 'string') {
+          seenTargetKeys.add(remoteSessionCacheKey(runnerId, hubSessionId));
         } else {
           mustPassAll = true; break;
         }
@@ -423,7 +509,7 @@ export function createRemotePreloader(source: HistorySource) {
     for (const target of targets.values()) {
       if (!target.live) continue;
       const { runnerId, hubSessionId } = target;
-      if (!mustPassAll && !seenHubs.has(hubSessionId)) continue;
+      if (!mustPassAll && !seenTargetKeys.has(remoteSessionCacheKey(runnerId, hubSessionId))) continue;
       const batch = parseDirectSseBatch(frames, runnerId, hubSessionId);
       if (!batch.relevant) continue;
       const incoming = batch.events.filter(event => isRemoteFrameForSession(event, target));
@@ -442,7 +528,7 @@ export function createRemotePreloader(source: HistorySource) {
   }
 
   function resync() {
-    for (const target of targets.values()) if (target.live) load(target);
+    for (const target of targets.values()) if (target.live) load(target, true);
   }
 
   return { update, accept, resync, warm, waitInFlight, clear: () => { queue.length = 0; for (const e of inFlight.values()) e.controller.abort(); inFlight.clear(); update([], null); } };

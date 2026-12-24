@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ArbiterWorkspaceOps, RepoArbiter, resolveCanonicalRepoIdentity } from '../src/repo-arbiter.js';
+import { copyWorktreeIncludes } from '../src/worktree-git-helpers.js';
 import { WorktreeSlotManager } from '../src/worktree-slot-manager.js';
 import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
@@ -539,6 +540,68 @@ describe('WorktreeSlotManager (Real Git Worktree, Junction Safety, Radar & Seque
     expect(mgr.getSlot(slot.slotId)?.status).toBe('merged');
     expect(arbiter.getLease('noop')).toBeNull();
     expect(existsSync(join(slot.worktreePath, 'node_modules/sentinel'))).toBe(true);
+  });
+
+  it('blocks source/destination symlink directory escapes and dangling destination symlinks in copyWorktreeIncludes', () => {
+    const repo = makeTempDir('osmat-inc-src-');
+    const worktree = makeTempDir('osmat-inc-dst-');
+    const outsideSrc = makeTempDir('osmat-inc-out-src-');
+    const outsideDst = makeTempDir('osmat-inc-out-dst-');
+    writeFileSync(join(outsideSrc, 'secret.txt'), 'TOP_SECRET', 'utf8');
+    writeFileSync(join(repo, '.env'), 'SAFE_ENV=1\n', 'utf8');
+    mkdirSync(join(repo, 'sub'), { recursive: true });
+    writeFileSync(join(repo, 'sub', 'payload.env'), 'PAYLOAD=1\n', 'utf8');
+    writeFileSync(join(repo, 'dangling.env'), 'DANGLING=1\n', 'utf8');
+    writeFileSync(join(repo, '.worktreeinclude'), '.env\nconfig/secret.txt\nsub/payload.env\ndangling.env\n', 'utf8');
+
+    symlinkSync(outsideSrc, join(repo, 'config'), 'junction');
+    symlinkSync(outsideDst, join(worktree, 'sub'), 'junction');
+    symlinkSync(join(outsideDst, 'dangling-target.env'), join(worktree, 'dangling.env'));
+
+    const copied = copyWorktreeIncludes(repo, worktree);
+    expect(copied).toEqual(['.env']);
+    expect(readFileSync(join(worktree, '.env'), 'utf8')).toBe('SAFE_ENV=1\n');
+    expect(existsSync(join(worktree, 'config', 'secret.txt'))).toBe(false);
+    expect(existsSync(join(outsideDst, 'payload.env'))).toBe(false);
+    expect(existsSync(join(outsideDst, 'dangling-target.env'))).toBe(false);
+  });
+
+  it('guards merged status against stale inspectSlotChanges and serializes concurrent removeSlot with mergeSlot', async () => {
+    const repo = initRealGitRepo();
+    const worktreesRoot = makeTempDir('osmat-wt-guard-');
+    const arbiter = new RepoArbiter();
+    const mgr = new WorktreeSlotManager({ arbiter, worktreesRoot });
+    activeClosables.push(arbiter, mgr);
+
+    // 1. Stale inspectSlotChanges must not clobber merged status (retained or removed worktree)
+    const s1 = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Retained Merge' })).slot!;
+    writeFileSync(join(s1.worktreePath, 'src', 'retained.ts'), 'export const R = 1;\n', 'utf8');
+    expect((await mgr.mergeSlot(s1.slotId, { cleanupAfterMerge: false })).ok).toBe(true);
+    expect(mgr.getSlot(s1.slotId)?.status).toBe('merged');
+    expect((await mgr.inspectSlotChanges(s1)).status).toBe('merged');
+    expect(mgr.getSlot(s1.slotId)?.status).toBe('merged');
+
+    // Removing a kept merged worktree preserves merged status, and stale inspect on missing path preserves it too
+    expect((await mgr.removeSlot(s1.slotId)).ok).toBe(true);
+    expect(mgr.getSlot(s1.slotId)?.status).toBe('merged');
+    expect((await mgr.inspectSlotChanges(s1)).status).toBe('merged');
+    expect(mgr.getSlot(s1.slotId)?.status).toBe('merged');
+
+    // 2. Concurrent mergeSlot + removeSlot serialize cleanly without deadlock or status clobber
+    const s2 = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Concurrent Merge Remove' })).slot!;
+    writeFileSync(join(s2.worktreePath, 'src', 'race-a.ts'), 'export const A = 1;\n', 'utf8');
+    const [mergeFirst, removeSecond] = await Promise.all([mgr.mergeSlot(s2.slotId), mgr.removeSlot(s2.slotId)]);
+    expect(mergeFirst.ok).toBe(true);
+    expect(removeSecond.ok).toBe(true);
+    expect(mgr.getSlot(s2.slotId)?.status).toBe('merged');
+    expect(existsSync(join(repo, 'src', 'race-a.ts'))).toBe(true);
+
+    const s3 = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Concurrent Remove Merge' })).slot!;
+    writeFileSync(join(s3.worktreePath, 'src', 'race-b.ts'), 'export const B = 1;\n', 'utf8');
+    const [removeFirst, mergeSecond] = await Promise.all([mgr.removeSlot(s3.slotId), mgr.mergeSlot(s3.slotId)]);
+    expect(removeFirst.ok).toBe(true);
+    expect(mergeSecond).toMatchObject({ ok: false, code: 'SLOT_NOT_FOUND' });
+    expect(mgr.getSlot(s3.slotId)?.status).toBe('removed');
   });
 });
 

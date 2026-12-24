@@ -514,5 +514,92 @@ describe('androidPushSync account-scoped FCM sync', () => {
     expect(sentAndroid).toBe(false);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  it('forwards trimmed meta.sessionId to Android bridge postAlertNotification for local and AgentHub alerts', async () => {
+    const postAlertNotification = vi.fn(() => true);
+    vi.stubGlobal('window', {
+      OsmatAndroidBridge: {
+        isAppInForeground: () => false,
+        postAlertNotification,
+      },
+    });
+    const prefs = { ...DEFAULT_UI_PREFS.notifications, fcmEnabled: false, ntfyEnabled: false };
+
+    const localRes = await dispatchOsmatNotification(
+      'Osmat · 本地会话',
+      '智能体已完成本轮任务回复。',
+      prefs,
+      false,
+      undefined,
+      false,
+      { type: 'reply', sessionId: '  sess_local_42  ' },
+    );
+    expect(localRes.localShown).toBe(true);
+    expect(postAlertNotification).toHaveBeenNthCalledWith(
+      1,
+      'Osmat · 本地会话',
+      '智能体已完成本轮任务回复。',
+      'sess_local_42',
+    );
+
+    const remoteRes = await dispatchOsmatNotification(
+      '需要确认 · exec_shell',
+      '请确认远程命令',
+      prefs,
+      false,
+      undefined,
+      false,
+      { type: 'approval', sessionId: 'ah:pc-win-1::hub-99', approvalId: 'appr_1' },
+    );
+    expect(remoteRes.localShown).toBe(true);
+    expect(postAlertNotification).toHaveBeenNthCalledWith(
+      2,
+      '需要确认 · exec_shell',
+      '请确认远程命令',
+      'ah:pc-win-1::hub-99',
+    );
+
+    const blankRes = await dispatchOsmatNotification(
+      'Osmat',
+      '无会话提醒',
+      prefs,
+      false,
+      undefined,
+      false,
+      { type: 'alert', sessionId: '   ' },
+    );
+    expect(blankRes.localShown).toBe(true);
+    expect(postAlertNotification).toHaveBeenNthCalledWith(3, 'Osmat', '无会话提醒');
+  });
+
+  it('falls back to two-argument postAlertNotification when legacy Android bridge rejects three arguments', async () => {
+    const calls: unknown[][] = [];
+    const postAlertNotification = vi.fn((...args: unknown[]) => {
+      calls.push(args);
+      if (args.length === 3) throw new Error('wrong number of arguments');
+      return true;
+    });
+    vi.stubGlobal('window', {
+      OsmatAndroidBridge: {
+        isAppInForeground: () => false,
+        postAlertNotification,
+      },
+    });
+
+    const res = await dispatchOsmatNotification(
+      'Osmat · 旧版 APK',
+      '兼容两参桥接',
+      { ...DEFAULT_UI_PREFS.notifications, fcmEnabled: false, ntfyEnabled: false },
+      false,
+      undefined,
+      false,
+      { type: 'reply', sessionId: 'sess_legacy_7' },
+    );
+    expect(res.localShown).toBe(true);
+    expect(calls).toEqual([
+      ['Osmat · 旧版 APK', '兼容两参桥接', 'sess_legacy_7'],
+      ['Osmat · 旧版 APK', '兼容两参桥接'],
+    ]);
+  });
 });
 

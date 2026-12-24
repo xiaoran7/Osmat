@@ -10,6 +10,7 @@
  * Author: Tanner
  */
 import { useEffect, useId, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import '../styles/magpie-plugin.css';
 import { formatCompactTokens, formatUsd } from '../lib/agenthubRemoteClient';
 import {
   cardAccountIdentity,

@@ -23,7 +23,7 @@ import { OSMAT_FCM_CHANNEL_ID, type FcmPushService } from './fcm-push.js';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { invalidateMagpieDashboardCache } from './routes-magpie-plugin.js';
 import { maskSecretKey, type ProductSettings, type ProductStore } from './product-store.js';
-import { resolveWorkspaceSkills } from './skill-sync.js';
+import { resolveWorkspaceSkillsAsync } from './skill-sync.js';
 import { openOsmatHomeInExplorer, resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { connectLocalIntegration, discoverLocalIntegrations } from './local-integrations.js';
 import { getOrCreateWorkspaceOps, handleProductRuntimeRoute, probeHostCapabilities } from './routes-product-runtime.js';
@@ -126,6 +126,7 @@ export async function handleOsmatProductRoute(
       }),
       probeHostCapabilities(fastMode ? { ...options, skipAdbProbe: true } : options),
       options.workspaceBrowser ? options.workspaceBrowser.listWorkspaces() : Promise.resolve([]),
+      productStore.syncDiskSkillsIfStaleAsync(forceRefresh),
     ]);
     const wsSig = workspaces.map((w) => w.path).join('|');
     const dynHash = createHash('sha256')
@@ -141,9 +142,9 @@ export async function handleOsmatProductRoute(
       sessions: summaryMode ? productStore.listSessionSummaries(includeArchived) : productStore.listSessions(includeArchived),
       approvals: store.listApprovals(),
       memory: summaryMode ? { ...productStore.getMemoryState(), memoryEntries: [], userEntries: [] } : productStore.getMemoryState(),
-      skills: summaryMode ? productStore.listSkills().map(skill => ({
+      skills: summaryMode ? productStore.listSkills({ skipSync: true }).map(skill => ({
         ...skill, content: '', contentTokenEstimate: estimateTextTokens(skill.content),
-      })) : productStore.listSkills(),
+      })) : productStore.listSkills({ skipSync: true }),
       checkpoints: summaryMode ? productStore.listCheckpoints().map(cp =>
         cp.diffPatch ? { ...cp, diffPatch: '', diffDeferred: true } : cp) : productStore.listCheckpoints(),
       settings: productStore.getPublicSettings(),
@@ -300,7 +301,7 @@ export async function handleOsmatProductRoute(
     const msgBody = typeof body.body === 'string' && body.body.trim()
       ? body.body.trim()
       : (isTest ? 'Firebase Cloud Messaging 推送通道已就绪（非驻留微信式提醒）。' : '');
-    const type = body.type === 'reply' || body.type === 'approval' || body.type === 'test' || body.type === 'alert'
+    const type = body.type === 'reply' || body.type === 'approval' || body.type === 'cancel_approval' || body.type === 'test' || body.type === 'alert'
       ? body.type
       : (isTest ? 'test' : 'alert');
     const outcome = await options.fcmPush.sendNotification({
@@ -707,7 +708,13 @@ export async function handleOsmatProductRoute(
   if (method === 'GET' && pathname === '/v1/skills') {
     const wsParam = reqUrl.searchParams.get('workspacePath')?.trim();
     const resolvedWs = wsParam ? resolveStrictRegisteredWorkspace(wsParam, options) : null;
-    const skills = resolvedWs ? resolveWorkspaceSkills(productStore, resolvedWs).skills : productStore.listSkills();
+    let skills;
+    if (resolvedWs) {
+      skills = (await resolveWorkspaceSkillsAsync(productStore, resolvedWs)).skills;
+    } else {
+      await productStore.syncDiskSkillsIfStaleAsync();
+      skills = productStore.listSkills({ skipSync: true });
+    }
     sendJson(res, 200, { ok: true, skills });
     return true;
   }
@@ -728,7 +735,7 @@ export async function handleOsmatProductRoute(
       enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
       requiresTools: Array.isArray(body.requiresTools) ? body.requiresTools.map((t) => String(t)) : undefined,
     });
-    sendJson(res, created.ok ? 200 : 400, { ...created, skills: productStore.listSkills() });
+    sendJson(res, created.ok ? 200 : 400, { ...created, skills: productStore.listSkills({ skipSync: true }) });
     return true;
   }
 
@@ -753,13 +760,13 @@ export async function handleOsmatProductRoute(
             ...(Array.isArray(body.requiresTools) ? { requiresTools: body.requiresTools.map((t) => String(t)) } : {}),
           });
       const status = updated.ok ? 200 : updated.error?.includes('not found') ? 404 : 400;
-      sendJson(res, status, { ...updated, skills: productStore.listSkills() });
+      sendJson(res, status, { ...updated, skills: productStore.listSkills({ skipSync: true }) });
       return true;
     }
     if (method === 'DELETE') {
       const deleted = productStore.deleteSkill(skillId);
       const status = deleted.ok ? 200 : deleted.error?.includes('not found') ? 404 : 400;
-      sendJson(res, status, { ...deleted, ...(deleted.ok ? { deleted: true, id: skillId } : {}), skills: productStore.listSkills() });
+      sendJson(res, status, { ...deleted, ...(deleted.ok ? { deleted: true, id: skillId } : {}), skills: productStore.listSkills({ skipSync: true }) });
       return true;
     }
   }

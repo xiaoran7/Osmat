@@ -41,6 +41,17 @@ let activeExplicitAccount = false;
 const scopeListeners = new Set<() => void>();
 const inFlight = new Set<string>();
 const capabilityByScope = new Map<string, ComposerSyncStatus>();
+const capabilityListeners = new Set<() => void>();
+
+function notifyCapabilityListeners() {
+  for (const listener of capabilityListeners) listener();
+}
+
+function setRemoteComposerCapability(scopeKey: string, status: ComposerSyncStatus) {
+  if (capabilityByScope.get(scopeKey) === status) return;
+  capabilityByScope.set(scopeKey, status);
+  notifyCapabilityListeners();
+}
 
 function resolveExplicitAccount(scope?: RemotePreferenceScope | string): boolean {
   if (!scope) return false;
@@ -80,10 +91,12 @@ export function hasExplicitRemotePreferenceAccount(): boolean {
 export function setRemotePreferenceScope(scope?: RemotePreferenceScope | string): string {
   const nextScopeKey = normalizePreferenceScopeKey(scope);
   const nextExplicit = scope === undefined ? activeExplicitAccount : resolveExplicitAccount(scope);
-  const changed = nextScopeKey !== activeScopeKey || nextExplicit !== activeExplicitAccount;
+  const scopeKeyChanged = nextScopeKey !== activeScopeKey;
+  const explicitChanged = nextExplicit !== activeExplicitAccount;
   activeScopeKey = nextScopeKey;
   activeExplicitAccount = nextExplicit;
-  if (changed) notifyScopeListeners();
+  if (scopeKeyChanged || explicitChanged) notifyScopeListeners();
+  if (scopeKeyChanged) notifyCapabilityListeners();
   return activeScopeKey;
 }
 
@@ -108,13 +121,26 @@ export function getRemoteComposerSyncStatus(scope?: RemotePreferenceScope | stri
   return capabilityByScope.get(scopeKey) ?? 'unknown';
 }
 
+export function subscribeRemoteComposerSyncStatus(listener: () => void): () => void {
+  capabilityListeners.add(listener);
+  return () => { capabilityListeners.delete(listener); };
+}
+
+export function useRemoteComposerSyncStatus(scope?: RemotePreferenceScope | string): ComposerSyncStatus {
+  const scopeKey = scope === undefined ? undefined : normalizePreferenceScopeKey(scope);
+  const getSnapshot = () => getRemoteComposerSyncStatus(scopeKey);
+  return useSyncExternalStore(subscribeRemoteComposerSyncStatus, getSnapshot, getSnapshot);
+}
+
 export function resetRemotePreferenceStateForTest() {
-  const changed = activeScopeKey !== 'default' || activeExplicitAccount !== false;
+  const scopeChanged = activeScopeKey !== 'default' || activeExplicitAccount !== false;
+  const capabilityChanged = activeScopeKey !== 'default' || capabilityByScope.size > 0;
   activeScopeKey = 'default';
   activeExplicitAccount = false;
   inFlight.clear();
   capabilityByScope.clear();
-  if (changed) notifyScopeListeners();
+  if (scopeChanged) notifyScopeListeners();
+  if (capabilityChanged) notifyCapabilityListeners();
 }
 
 const pendingStorageKey = (scopeKey: string) => composerKey('pending', scopeKey);
@@ -218,7 +244,7 @@ export function rememberRemoteSession(
   writeLocalJson(key, { ...choice, revision: existing.revision });
 
   if (options?.observeCapability) {
-    capabilityByScope.set(scopeKey, options.composer === undefined ? 'unsupported' : 'supported');
+    setRemoteComposerCapability(scopeKey, options.composer === undefined ? 'unsupported' : 'supported');
   }
   if (capabilityByScope.get(scopeKey) === 'unsupported') return;
 
@@ -247,10 +273,10 @@ export async function syncSessionChoice(
   const entryId = pendingEntryId(session.runnerId, session.hubSessionId);
   const lockKey = `${scopeKey}::${entryId}`;
   if (session.composer === undefined) {
-    capabilityByScope.set(scopeKey, 'unsupported');
+    setRemoteComposerCapability(scopeKey, 'unsupported');
     return;
   }
-  capabilityByScope.set(scopeKey, 'supported');
+  setRemoteComposerCapability(scopeKey, 'supported');
   if (inFlight.has(lockKey)) return;
   const initialEntry = readPendingStore(scopeKey).entries[entryId];
   if (!initialEntry || !Object.keys(initialEntry.patch).length) return;
@@ -295,7 +321,7 @@ export async function syncSessionChoice(
     writeLocalJson(storageKey, remainingPatch ? { ...base, ...remainingPatch } : base);
   } catch (error) {
     if (isUnsupportedComposerGatewayError(error)) {
-      capabilityByScope.set(scopeKey, 'unsupported');
+      setRemoteComposerCapability(scopeKey, 'unsupported');
       const store = readPendingStore(scopeKey);
       if (store.entries[entryId]) {
         delete store.entries[entryId];
@@ -317,7 +343,7 @@ export function syncPendingChoices(sessions: readonly RemoteSessionInfo[], scope
   const scopeKey = scope === undefined ? activeScopeKey : normalizePreferenceScopeKey(scope);
   if (sessions.length > 0) {
     const anySupported = sessions.some((session) => session.composer !== undefined);
-    capabilityByScope.set(scopeKey, anySupported ? 'supported' : 'unsupported');
+    setRemoteComposerCapability(scopeKey, anySupported ? 'supported' : 'unsupported');
     if (!anySupported) return;
   }
   const { entries } = readPendingStore(scopeKey);

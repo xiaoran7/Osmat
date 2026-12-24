@@ -13,7 +13,7 @@ import { composerKey } from './composerPreferences';
 import { readLocalJson, writeLocalJson } from './productAndroidBridge';
 import {
   getRemotePreferenceScope, hasExplicitRemotePreferenceAccount, rememberRemoteSession,
-  sessionChoice, syncSessionChoice, useRemotePreferenceScope,
+  sessionChoice, syncSessionChoice, useRemoteComposerSyncStatus, useRemotePreferenceScope,
 } from './remoteSessionPreferences';
 
 export { rememberRemoteSession };
@@ -246,6 +246,7 @@ export function useRemoteComposerPreferences(
   const { runnerId, agent, workspacePath, hubSessionId, composer } = scope;
   const preferenceScope = useRemotePreferenceScope();
   const scopeVersion = `${preferenceScope}\0${hasExplicitRemotePreferenceAccount() ? '1' : '0'}`;
+  const composerSyncStatus = useRemoteComposerSyncStatus();
   const [choice, setChoice] = useState(() => readRemoteChoice(scope));
   const pendingPermissionRef = useRef<PendingRemotePermission | null>(null);
   const prevWorkspaceRef = useRef<string>(workspacePath);
@@ -304,6 +305,7 @@ export function useRemoteComposerPreferences(
 
   return {
     selectedModel, modelOptions, supportedEfforts, effectiveEffort, permissionMode: choice.permissionMode,
+    composerSyncStatus,
     setSelectedModel: (model: string) => {
       update((current) => {
         const selected = findRemoteModel(options, model || scope.model);
