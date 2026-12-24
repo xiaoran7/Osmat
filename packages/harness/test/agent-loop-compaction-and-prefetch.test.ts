@@ -62,7 +62,7 @@ function createMemoryWorkspace(initialFiles: Record<string, string> = {}) {
     },
     async readFile(req) {
       const content = files.get(req.path);
-      if (content === undefined) return { ok: false, path: req.path, content: '', totalLines: 0, truncated: false, error: 'not found' };
+      if (content === undefined) return { ok: false, path: req.path, content: '', totalLines: 0, truncated: false, notFound: true, error: 'not found' };
       return { ok: true, path: req.path, content, totalLines: content.split('\n').length, truncated: false };
     },
     async writeFile(req) {
@@ -253,7 +253,8 @@ describe('@osmat/harness — Bounded Prefetch Drain (#43), Usage Separation (#82
     let pauseRunDoneEvent: Extract<RunStreamSseEvent, { type: 'run_done' }> | undefined;
     const pauseRes = await runAdaptiveAgentLoop({
       sessionId: 'sess-pause-drain', prompt: 'Act on phone then read file',
-      model: FRONTIER_MODEL, decision, diy, workspace: baseWs, adbConnected: true,
+      model: FRONTIER_MODEL, decision, diy, workspace: baseWs,
+      hostCapabilities: { platform: 'windows', workspaceRoot: baseWs.rootDir, adbDevicesCount: 1 },
       onLoopEvent: (ev) => {
         if (ev.type === 'tool_end') pauseToolEnds.push({ id: ev.toolCallId, preview: ev.outputPreview });
         if (ev.type === 'run_done') pauseRunDoneEvent = ev;

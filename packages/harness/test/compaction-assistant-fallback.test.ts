@@ -135,4 +135,19 @@ describe('@osmat/harness — assistant-batch compaction fallback', () => {
     const cannotShrink = stage(singleAssistant, 'overflow-recovery', 1, 'u1');
     expect(canCommitStagedCompaction(cannotShrink)).toBe(false);
   });
+
+  it('prices image-bearing tool results via estimateEntryTokens when computing findAssistantCutEntryId token budgets', () => {
+    const shot = { mediaType: 'image/png' as const, dataBase64: 'AAAA', name: 'shot.png' };
+    const entries: SessionTreeEntry[] = [
+      mk('u1', null, 'user', 'inspect screen'),
+      mk('a1', 'u1', 'assistant', 'step 1', { toolCalls: [call('k1', 'desktop_screenshot')] }),
+      mk('t1', 'a1', 'tool_result', 'ok1', { toolCallId: 'k1', toolName: 'desktop_screenshot' }),
+      mk('a2', 't1', 'assistant', 'step 2', { toolCalls: [call('k2', 'desktop_screenshot')] }),
+      mk('t2', 'a2', 'tool_result', 'ok2', { toolCallId: 'k2', toolName: 'desktop_screenshot', images: [shot] }),
+    ];
+    expect(findAssistantCutEntryId(entries, 1)).toBe('a2');
+    expect(findAssistantCutEntryId(entries, 2)).toBeNull();
+    // 1024-token image on t2 satisfies a 900-token keepRecentTokens budget at a2.
+    expect(findAssistantCutEntryId(entries, 4, 900)).toBe('a2');
+  });
 });

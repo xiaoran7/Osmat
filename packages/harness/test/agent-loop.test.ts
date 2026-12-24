@@ -1,4 +1,4 @@
-import { findAssistantCutEntryId, findFirstKeptEntryId, seedPriorMessages } from '../src/agent-loop-helpers.js';
+import { findFirstKeptEntryId, seedPriorMessages } from '../src/agent-loop-helpers.js';
 import { performance } from 'node:perf_hooks';
 import { describe, expect, it } from 'vitest';
 import type {
@@ -369,8 +369,6 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
     expect(marker.compaction?.trigger).toBe('overflow-recovery');
     expect(marker.compaction?.firstKeptEntryId).toBe(findFirstKeptEntryId(history, 2, 10));
     expect(findFirstKeptEntryId(history, 2)).toBe(history[0]?.id);
-    expect(findAssistantCutEntryId(history, 1)).toBe(marker.compaction?.firstKeptEntryId);
-    expect(findAssistantCutEntryId(history, 2)).toBeNull();
     const retry = requests[3]!.messages;
     expect(retry).toMatchObject([
       { role: 'user', content: expect.stringContaining('[Context Checkpoint Summary]') },
@@ -607,6 +605,7 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
       diy,
       promptCache,
       workspace,
+      hostCapabilities: { platform: 'windows', workspaceRoot: '/mock/ws', adbDevicesCount: 1 },
       phoneScreenAct: async () => { hostActCalled = true; return { ok: true }; },
       streamTurn: barrierStream,
     });
@@ -772,7 +771,7 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
         expect(nudge).not.toContain('no verification command');
         return { toolCalls: [makeCall('n4', 'exec_shell', { command: 'npx vitest run retry' })] };
       },
-      () => ({ toolCalls: [makeCall('n5', 'edit_file', { path: 'src/retry.ts', startAnchor: `1#${h2}`, newText: 'export const n = 3;' })] }),
+      () => ({ toolCalls: [makeCall('n5a', 'read_file', { path: 'src/retry.ts' }), makeCall('n5', 'edit_file', { path: 'src/retry.ts', startAnchor: `1#${h2}`, newText: 'export const n = 3;' })] }),
       () => ({ text: '再次修改已完成！' }),
       (req) => {
         const nudge = String(req.messages.at(-1)?.content ?? '');

@@ -677,4 +677,77 @@ describe('@osmat/server desktop agent runtime parity', () => {
       process.off('unhandledRejection', onUnhandled);
     }
   });
+
+  it('keeps HTTP /v1/runs/stream and ACP session/prompt UI-keyword prompts on desktop with zero dead Android tools', async () => {
+    const dir = await makeTmp();
+    const phoneOnly = ['termux_exec', 'phone_screen_launch', 'phone_screen_observe', 'phone_screen_act', 'android_media_control'];
+    const httpRequests: WireTurnRequest[] = [];
+    const srv = createOsmatServer({
+      port: 0, dataDir: join(dir, 'http-data'), workspaceDir: dir, skipAdbProbe: true,
+      streamTurnOverride: async (req) => {
+        httpRequests.push(req);
+        const search = httpRequests.length === 1;
+        return {
+          ok: true, protocolUsed: 'anthropic-messages', stopReason: search ? 'tool_use' : 'end_turn',
+          thinking: '', text: search ? '' : 'done', resolvedModel: req.model.id, resolvedProvider: req.model.provider,
+          toolCalls: search
+            ? ['desktop', 'phone'].map((query) => ({ id: query, name: 'tool_search', input: { query }, inputJson: JSON.stringify({ query }) }))
+            : [],
+          ttftMs: 1, usage: { inputTokens: 20, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+    activeServers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    const streamRes = await fetch(`${url}/v1/runs/stream`, {
+      method: 'POST', headers: jsonHeaders,
+      body: JSON.stringify({ sessionId: 'http-ui-keyword', modelId: 'anthropic/claude-opus-4-6', prompt: '帮我看看购物车页面的布局问题' }),
+    });
+    const sseBody = await streamRes.text();
+    expect(sseBody).toContain('"executionPlane":"workstation-remote"');
+    expect(sseBody).toContain('event: run_done');
+    expect(httpRequests).toHaveLength(2);
+    expect(httpRequests[0]!.tools).toHaveLength(7);
+    const turn2Names = httpRequests[1]!.tools.map((t) => t.name);
+    expect(turn2Names).toEqual(expect.arrayContaining(['desktop_inspect', 'desktop_act']));
+    for (const tool of phoneOnly) expect(turn2Names).not.toContain(tool);
+
+    const omoRes = await fetch(`${url}/v1/runs/stream`, {
+      method: 'POST', headers: jsonHeaders,
+      body: JSON.stringify({ sessionId: 'http-omo-guarded', modelId: 'anthropic/claude-opus-4-6', harnessMode: 'omo-guarded', prompt: '暂停按钮点击没反应' }),
+    });
+    expect(await omoRes.text()).toContain('event: run_done');
+    const omoNames = httpRequests.at(-1)!.tools.map((t) => t.name);
+    expect(omoNames).not.toContain('codemode');
+    for (const tool of phoneOnly) expect(omoNames).not.toContain(tool);
+
+    const acpRequests: WireTurnRequest[] = [];
+    const acp = new OsmatAcpServer(undefined, {
+      dataDir: join(dir, 'acp-data'),
+      streamTurn: async (req) => {
+        acpRequests.push(req);
+        return {
+          ok: true, protocolUsed: 'anthropic-messages', stopReason: 'end_turn', thinking: '', text: 'fixed', toolCalls: [],
+          resolvedModel: req.model.id, resolvedProvider: req.model.provider, ttftMs: 1,
+          usage: { inputTokens: 20, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+    try {
+      await acp.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
+      const newLines = await acp.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: dir } }));
+      const sessionId = (JSON.parse(newLines.at(-1)!) as { result: { sessionId: string } }).result.sessionId;
+      const promptLines = await acp.handleRpcLine(JSON.stringify({
+        jsonrpc: '2.0', id: 3, method: 'session/prompt',
+        params: { sessionId, prompt: [{ type: 'text', text: 'Fix the deeplink handler on login' }] },
+      }));
+      expect((JSON.parse(promptLines.at(-1)!) as { result?: { stopReason?: string } }).result?.stopReason).toBe('end_turn');
+      expect(acpRequests).toHaveLength(1);
+      expect(acpRequests[0]!.tools).toHaveLength(7);
+      for (const tool of phoneOnly) expect(acpRequests[0]!.tools.some((t) => t.name === tool)).toBe(false);
+    } finally {
+      await acp.dispose();
+    }
+  });
 });

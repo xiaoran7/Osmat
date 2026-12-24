@@ -132,9 +132,15 @@ export async function readJsonBody(
   }
   const raw = rawBuf.toString('utf8').trim();
   if (!raw) return {};
-  const parsed: unknown = JSON.parse(raw);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : 'Malformed JSON body.';
+    throw new HttpPayloadError(400, 'invalid_json', `Invalid JSON body: ${detail}`);
+  }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('JSON body must be an object.');
+    throw new HttpPayloadError(400, 'invalid_json', 'JSON body must be an object.');
   }
   return parsed as Record<string, unknown>;
 }
