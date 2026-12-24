@@ -1,24 +1,6 @@
-import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { fileURLToPath } from 'node:url';
-import { createProxyAwareServerFetch } from './outbound-http.js';
-
-declare const __OSMAT_BUNDLED_VERSION__: string | undefined;
-export const SERVER_VERSION: string = (() => {
-  if (typeof __OSMAT_BUNDLED_VERSION__ === 'string' && __OSMAT_BUNDLED_VERSION__.trim()) {
-    return __OSMAT_BUNDLED_VERSION__.trim();
-  }
-  try {
-    const pkg = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')) as { version?: string };
-    return pkg.version ?? '0.0.0';
-  } catch {
-    return '0.0.0';
-  }
-})();
 import type {
   CodemodePresetId,
-  MagpieDiscoveryResult,
   ParkedRunTicket,
   WindowsActionKind,
   WindowsWindowClass,
@@ -39,15 +21,7 @@ import {
   runAndroidSurvivalDoctor,
   scrubSkillForSharing,
 } from '@osmat/mobile-bridge';
-import {
-  classifyMagpieModel,
-  evaluateKibitzerMemoryNudge,
-  getBuiltinModelCatalog,
-  redactUrlSecretsInMessage,
-  sanitizeUrlForError,
-  validateMagpieEndpoint,
-  type RawMagpieModel,
-} from '@osmat/plugins';
+import { evaluateKibitzerMemoryNudge } from '@osmat/plugins';
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
 import {
   HttpPayloadError,
@@ -59,17 +33,31 @@ import {
   readJsonBody,
   sendJson,
 } from './http-security.js';
+import {
+  discoverMagpieModelsReadOnly,
+  invalidateMagpieDiscoveryCache,
+  isMaskedApiKeyPlaceholder,
+  resolveEffectiveUpstreamBase,
+  type MagpieDiscoveryOutcome,
+} from './magpie-model-discovery.js';
+import { SERVER_VERSION } from './server-version.js';
 import type { OsmatHubStore } from './store.js';
 
 export {
   HttpPayloadError,
+  SERVER_VERSION,
+  discoverMagpieModelsReadOnly,
   enforceCookieFreeOriginSafety,
   hasSameUrlOrigin,
+  invalidateMagpieDiscoveryCache,
   isAllowedLocalOrTauriOrigin,
   isAllowedRequestHost,
   isApiTokenAuthorized,
+  isMaskedApiKeyPlaceholder,
   readJsonBody,
+  resolveEffectiveUpstreamBase,
   sendJson,
+  type MagpieDiscoveryOutcome,
 };
 
 export interface OsmatV2RouteOptions {
@@ -107,385 +95,6 @@ const VALID_WINDOWS_ACTIONS = new Set<WindowsActionKind>([
   'modifier_chord',
   'read_password',
 ]);
-
-function normalizeRawModelItem(item: unknown): RawMagpieModel | null {
-  if (typeof item === 'string') {
-    const id = item.trim();
-    return id ? { id } : null;
-  }
-  if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
-  const candidate = item as Record<string, unknown>;
-  const rawId =
-    typeof candidate.id === 'string' && candidate.id.trim()
-      ? candidate.id.trim()
-      : typeof candidate.model === 'string' && candidate.model.trim()
-        ? candidate.model.trim()
-        : typeof candidate.name === 'string' && candidate.name.trim()
-          ? candidate.name.trim().replace(/^models\//i, '')
-          : '';
-  if (!rawId) return null;
-  return {
-    ...(candidate as unknown as RawMagpieModel),
-    id: rawId,
-    ...(candidate.display_name === undefined && typeof candidate.displayName === 'string'
-      ? { display_name: candidate.displayName }
-      : {}),
-    ...(candidate.owned_by === undefined && typeof candidate.provider === 'string'
-      ? { owned_by: candidate.provider }
-      : {}),
-  };
-}
-
-function isChatCapableMagpieModel(item: unknown): item is RawMagpieModel {
-  if (!item || typeof item !== 'object') return false;
-  const candidate = item as Record<string, unknown>;
-  if (typeof candidate.id !== 'string' || !candidate.id.trim()) return false;
-  const lower = candidate.id.toLowerCase();
-  if (
-    lower.includes('embedding') ||
-    lower.includes('rerank') ||
-    lower.includes('whisper') ||
-    lower.includes('moderation') ||
-    lower.startsWith('tts-')
-  ) {
-    return false;
-  }
-  const outMods = (candidate.modalities as { output?: unknown } | undefined)?.output;
-  if (Array.isArray(outMods) && outMods.length > 0 && !outMods.includes('text')) return false;
-  return true;
-}
-
-function extractRawModelsPayload(payload: unknown): unknown[] | null {
-  if (Array.isArray(payload)) return payload;
-  if (!payload || typeof payload !== 'object') return null;
-  const obj = payload as Record<string, unknown>;
-  if (Array.isArray(obj.data)) return obj.data;
-  if (Array.isArray(obj.models)) return obj.models;
-  return null;
-}
-
-function redactSensitiveErrorText(raw: string, secretToRedact?: string): string {
-  let out = redactUrlSecretsInMessage(raw).replace(/\b(Bearer\s+)[^\s'",;)}\]]+/gi, '$1***');
-  if (secretToRedact && secretToRedact.length >= 6) {
-    out = out.split(secretToRedact).join('***');
-  }
-  return out;
-}
-
-function extractUpstreamErrorMessage(rawText: string, secretToRedact?: string): string {
-  const trimmed = rawText.trim();
-  if (!trimmed) return '';
-  let detail = '';
-  if (trimmed.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-      const nested = parsed.error && typeof parsed.error === 'object' ? (parsed.error as Record<string, unknown>) : null;
-      const candidate =
-        (typeof nested?.message === 'string' && nested.message.trim()) ||
-        (typeof parsed.message === 'string' && parsed.message.trim()) ||
-        (typeof parsed.error === 'string' && parsed.error.trim()) ||
-        '';
-      detail = candidate;
-    } catch { /* fall through */ }
-  }
-  if (!detail) {
-    detail = trimmed.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-  }
-  return redactSensitiveErrorText(detail, secretToRedact).slice(0, 180);
-}
-
-function formatModelDiscoveryNetworkError(endpoint: string, err: unknown, secretToRedact?: string): { code: string; message: string } {
-  const errObj = err instanceof Error ? err : null;
-  const cause = (errObj as { cause?: unknown } | null)?.cause as { code?: unknown; message?: unknown; name?: unknown } | undefined;
-  const name = String(errObj?.name ?? cause?.name ?? '');
-  const causeCode = typeof cause?.code === 'string' ? cause.code : '';
-  const causeMsg = typeof cause?.message === 'string' ? redactSensitiveErrorText(cause.message, secretToRedact) : '';
-  const baseMsg = redactSensitiveErrorText(errObj?.message ?? String(err ?? 'unreachable'), secretToRedact);
-  const safeEndpoint = redactUrlSecretsInMessage(sanitizeUrlForError(endpoint));
-  let host = safeEndpoint;
-  try { host = new URL(endpoint).host || safeEndpoint; } catch { /* ignore */ }
-
-  if (
-    name === 'AbortError' ||
-    name === 'TimeoutError' ||
-    causeCode === 'ETIMEDOUT' ||
-    causeCode === 'UND_ERR_CONNECT_TIMEOUT' ||
-    causeCode === 'UND_ERR_HEADERS_TIMEOUT'
-  ) {
-    return { code: 'UPSTREAM_TIMEOUT', message: `连接模型网关超时（${host}），请检查网络或代理设置。` };
-  }
-  if (causeCode === 'ENOTFOUND' || causeCode === 'EAI_AGAIN' || /ENOTFOUND|getaddrinfo/i.test(causeMsg || baseMsg)) {
-    return { code: 'UPSTREAM_DNS_ERROR', message: `无法解析模型网关域名（${host}），请检查接口地址是否拼写正确。` };
-  }
-  if (causeCode === 'ECONNREFUSED' || /ECONNREFUSED/i.test(causeMsg || baseMsg)) {
-    return { code: 'UPSTREAM_CONNECTION_REFUSED', message: `无法连接到模型网关（${host}，连接被拒绝），请确认目标服务已启动。` };
-  }
-  if (/CERT_|TLS|SSL|SELF_SIGNED|UNABLE_TO_VERIFY/i.test(`${causeCode} ${causeMsg} ${baseMsg}`)) {
-    return { code: 'UPSTREAM_TLS_ERROR', message: `模型网关 TLS 证书校验失败（${causeCode || causeMsg || baseMsg}）。` };
-  }
-  const detail = [causeCode, causeMsg || baseMsg].filter(Boolean).join(': ').slice(0, 160);
-  return { code: 'UPSTREAM_UNREACHABLE', message: `无法连接模型网关（${safeEndpoint}）：${detail || 'unreachable'}。` };
-}
-
-export function isMaskedApiKeyPlaceholder(rawKey: string | undefined, savedMasked?: string): boolean {
-  const trimmed = (rawKey ?? '').trim();
-  if (!trimmed) return false;
-  if (savedMasked && trimmed === savedMasked.trim()) return true;
-  return /^.{0,8}(?:\u2022{4,}|\*{4,}).{0,8}$/.test(trimmed);
-}
-
-export function resolveEffectiveUpstreamBase(configuredMagpieUrl?: string): string {
-  const rawBase = (
-    configuredMagpieUrl?.trim() ||
-    process.env.OSMAT_MAGPIE_URL?.trim() ||
-    process.env.MAGPIE_BASE_URL?.trim() ||
-    process.env.MAGPIE_URL?.trim() ||
-    ''
-  ).trim();
-  return rawBase
-    .replace(/\/+$/, '')
-    .replace(/\/v1(?:\/(?:models|chat\/completions|responses|messages))?$/i, '')
-    .replace(/\/+$/, '');
-}
-
-export type MagpieDiscoveryOutcome = MagpieDiscoveryResult & {
-  upstreamStatus?: number;
-  errorCode?: string;
-  invalidEndpoint?: boolean;
-};
-
-const MAGPIE_DISCOVERY_TTL_MS = 15_000;
-const MAGPIE_DISCOVERY_STALE_MS = 120_000;
-let magpieDiscoveryEpoch = 0;
-const magpieDiscoveryCache = new Map<string, { result: MagpieDiscoveryOutcome; freshUntil: number; staleUntil: number }>();
-const magpieDiscoveryInFlight = new Map<string, Promise<MagpieDiscoveryOutcome>>();
-
-export function invalidateMagpieDiscoveryCache(): void {
-  magpieDiscoveryEpoch += 1;
-  magpieDiscoveryCache.clear();
-  magpieDiscoveryInFlight.clear();
-}
-
-export async function discoverMagpieModelsReadOnly(
-  store: OsmatHubStore,
-  configuredMagpieUrl?: string,
-  configuredApiKey?: string,
-  fetchImpl?: typeof fetch,
-  cacheOptions?: {
-    useCache?: boolean;
-    allowStale?: boolean;
-    timeoutMs?: number;
-    extraHeaders?: Record<string, string>;
-    omitDefaultPlaceholderKey?: boolean;
-  },
-): Promise<MagpieDiscoveryOutcome> {
-  const magpieBase = resolveEffectiveUpstreamBase(configuredMagpieUrl);
-  if (!magpieBase) {
-    return {
-      connected: false,
-      endpoint: '',
-      discoveredCount: 0,
-      fallbackUsed: false,
-      errorCode: 'MODEL_ENDPOINT_NOT_CONFIGURED',
-      note: 'Model API endpoint is not configured.',
-      models: [],
-    };
-  }
-  const endpointValidation = validateMagpieEndpoint(magpieBase);
-  if (!endpointValidation.ok) {
-    const safeEndpoint = redactUrlSecretsInMessage(sanitizeUrlForError(`${magpieBase}/v1/models`));
-    return {
-      connected: false,
-      endpoint: safeEndpoint,
-      discoveredCount: 0,
-      fallbackUsed: false,
-      invalidEndpoint: true,
-      errorCode: endpointValidation.code,
-      note: `Blocked unsafe model endpoint (${endpointValidation.code}): ${redactSensitiveErrorText(endpointValidation.message)}`,
-      models: [],
-    };
-  }
-  const endpoint = `${endpointValidation.normalizedBaseUrl}/v1/models`;
-  const safeEndpoint = redactUrlSecretsInMessage(sanitizeUrlForError(endpoint));
-  const diyProfile = store.getDiyProfile();
-  const explicitKey = (configuredApiKey ?? '').replace(/[\r\n]+/g, '').trim();
-  const bearerKey = explicitKey || (cacheOptions?.omitDefaultPlaceholderKey ? '' : 'magpie-osmat');
-  const useCache = cacheOptions?.useCache !== false && (fetchImpl === undefined || fetchImpl === fetch);
-  const allowStale = Boolean(cacheOptions?.allowStale);
-  const timeoutMs = cacheOptions?.timeoutMs ?? 3_500;
-  const keyDigest = createHash('sha256').update(bearerKey).digest('hex').slice(0, 16);
-  const cacheKey = `${endpoint}|${keyDigest}|${JSON.stringify(diyProfile.tierOverrides)}`;
-
-  const runProbe = async (): Promise<MagpieDiscoveryOutcome> => {
-    try {
-      const headers: Record<string, string> = {
-        Accept: 'application/json',
-        'User-Agent': `osmat/${SERVER_VERSION}`,
-        'X-Magpie-Prices': '1',
-        'X-Magpie-Drawers': '1',
-        ...(cacheOptions?.extraHeaders ?? {}),
-      };
-      if (bearerKey) {
-        headers.Authorization = `Bearer ${bearerKey}`;
-      }
-      if (explicitKey) {
-        headers['x-api-key'] = explicitKey;
-        headers['anthropic-version'] = '2023-06-01';
-      }
-      const effectiveFetch = createProxyAwareServerFetch(fetchImpl);
-      const response = await effectiveFetch(endpoint, {
-        headers,
-        redirect: 'manual',
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (response.status >= 300 && response.status < 400) {
-        await response.body?.cancel().catch(() => undefined);
-        return {
-          connected: false,
-          endpoint,
-          discoveredCount: 0,
-          fallbackUsed: false,
-          upstreamStatus: response.status,
-          errorCode: 'MAGPIE_REDIRECT_BLOCKED',
-          note: `Redirect blocked (HTTP ${response.status}): ${safeEndpoint}`,
-          models: [],
-        };
-      }
-      const rawText = await response.text();
-      if (!response.ok) {
-        const detail = extractUpstreamErrorMessage(rawText, explicitKey);
-        const note =
-          response.status === 401 || response.status === 403
-            ? `模型网关鉴权失败 (HTTP ${response.status})${detail ? `：${detail}` : ''}，请检查访问密钥 (API Key)。`
-            : response.status === 404
-              ? `模型列表接口不存在 (HTTP 404)：${safeEndpoint}，请检查模型接口地址。`
-              : response.status === 429
-                ? `模型网关请求受限 (HTTP 429)${detail ? `：${detail}` : ''}，请稍后重试。`
-                : `模型网关返回错误 (HTTP ${response.status})${detail ? `：${detail}` : ''}。`;
-        return {
-          connected: false,
-          endpoint,
-          discoveredCount: 0,
-          fallbackUsed: false,
-          upstreamStatus: response.status,
-          errorCode: `UPSTREAM_HTTP_${response.status}`,
-          note,
-          models: [],
-        };
-      }
-
-      let payload: unknown;
-      try {
-        payload = JSON.parse(rawText);
-      } catch {
-        return {
-          connected: false,
-          endpoint,
-          discoveredCount: 0,
-          fallbackUsed: false,
-          upstreamStatus: response.status,
-          errorCode: 'UPSTREAM_INVALID_JSON',
-          note: '模型网关未返回有效的 JSON 模型列表，请检查接口地址是否正确。',
-          models: [],
-        };
-      }
-
-      const rawList = extractRawModelsPayload(payload);
-      if (!rawList) {
-        return {
-          connected: false,
-          endpoint,
-          discoveredCount: 0,
-          fallbackUsed: false,
-          upstreamStatus: response.status,
-          errorCode: 'UPSTREAM_INVALID_PAYLOAD',
-          note: '接口响应中未包含 data[] 或 models[] 模型列表。',
-          models: [],
-        };
-      }
-
-      const chatModels = rawList
-        .map(normalizeRawModelItem)
-        .filter(isChatCapableMagpieModel);
-      if (chatModels.length === 0) {
-        return {
-          connected: false,
-          endpoint,
-          discoveredCount: 0,
-          fallbackUsed: false,
-          upstreamStatus: response.status,
-          errorCode: 'UPSTREAM_EMPTY_MODELS',
-          note: '接口连接成功，但未返回可用的对话模型。',
-          models: [],
-        };
-      }
-
-      const models = chatModels.map((raw) =>
-        classifyMagpieModel(raw, diyProfile.tierOverrides[raw.id]),
-      );
-      return {
-        connected: true,
-        endpoint,
-        discoveredCount: models.length,
-        fallbackUsed: false,
-        note: `Read-only discovered ${models.length} chat model(s) from ${endpoint}.`,
-        models,
-      };
-    } catch (err) {
-      const formatted = formatModelDiscoveryNetworkError(endpoint, err, explicitKey);
-      return {
-        connected: false,
-        endpoint: safeEndpoint,
-        discoveredCount: 0,
-        fallbackUsed: false,
-        errorCode: formatted.code,
-        note: formatted.message,
-        models: [],
-      };
-    }
-  };
-
-  const launchCachedProbe = (): Promise<MagpieDiscoveryOutcome> => {
-    const existing = magpieDiscoveryInFlight.get(cacheKey);
-    if (existing) return existing;
-    const epoch = magpieDiscoveryEpoch;
-    const promise = runProbe()
-      .then((result) => {
-        if (epoch === magpieDiscoveryEpoch) {
-          const now = Date.now();
-          magpieDiscoveryCache.set(cacheKey, {
-            result,
-            freshUntil: now + (result.connected ? MAGPIE_DISCOVERY_TTL_MS : 4_000),
-            staleUntil: now + (result.connected ? MAGPIE_DISCOVERY_STALE_MS : 10_000),
-          });
-          if (magpieDiscoveryCache.size > 16) {
-            const oldest = magpieDiscoveryCache.keys().next().value;
-            if (oldest !== undefined) magpieDiscoveryCache.delete(oldest);
-          }
-        }
-        return result;
-      })
-      .finally(() => {
-        if (magpieDiscoveryInFlight.get(cacheKey) === promise) {
-          magpieDiscoveryInFlight.delete(cacheKey);
-        }
-      });
-    magpieDiscoveryInFlight.set(cacheKey, promise);
-    return promise;
-  };
-
-  if (useCache) {
-    const now = Date.now();
-    const cached = magpieDiscoveryCache.get(cacheKey);
-    if (cached && cached.freshUntil > now) return cached.result;
-    if (allowStale && cached && cached.staleUntil > now) {
-      void launchCachedProbe();
-      return cached.result;
-    }
-    return launchCachedProbe();
-  }
-  return runProbe();
-}
 
 const CODEMODE_DECL_CACHE = new Map<number, ReturnType<typeof compileToolsToTypeDeclarations>>();
 

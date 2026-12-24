@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Magpie 配置校验与模型发现缓存加固：在 `MagpiePluginStore.updateConfig` 与 `/v1/plugins/magpie/config`（`PATCH`/`PUT`/`POST`）复用 `validateMagpieEndpoint`，拒绝 `:3430` 控制面、非 HTTP(S) 协议、公网明文 HTTP、非 HTTPS 下 Cloudflare Access 头及内嵌 URL 凭据（返回 HTTP `400`），保存归一化地址并在 `load`/`getPublicConfig` 中剥离历史配置内嵌凭据；将模型发现与按 `OsmatHubStore` 隔离的 `WeakMap` 仅正向缓存抽离至 `magpie-model-discovery.ts`（守住 `routes-v2.ts` 800 行门禁），缓存键纳入 `extraHeaders` 确定性摘要并按超时档位隔离在途去重，同时在 Magpie 插件配置保存成功后同步触发 `ctx.onConfigChanged` 以同时失效模型发现缓存与工具预览缓存。
+
 ### 2026-12-23 · 远端启动偏好按网关/账号作用域隔离与响应式重载
 
 - 按网关/账号作用域隔离远端启动目标（`target`）、预启动模型/推理强度（`remote`）、目录权限（`permission`）与记忆 Agent（`osmat.v26.remote-launch-agent.*`）存储键；仅匿名默认域（`explicitAccount === false`）保留旧无作用域键读取回退，所有写入统一落盘至作用域键。
