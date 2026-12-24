@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 远端会话推荐后续追问对齐与纯黑底板背景冲突提示
+
+- `AgentHubMainStage` 接入 `chatPrefs.suggestedReplies` 并复用 `buildContextualFollowups` 与 `.timeline-followup-row`/`.timeline-followup-chip`：在最后一轮已完成的最终助手回复下展示上下文后续追问，点击后通过 `dispatchPayload` 发送 `{ prompt: chip }`，在会话运行中、流式输出、展示"继续这一步"或正文为空时自动隐藏，无法立即投递时禁用按钮。
+- `SettingsAppearanceSection` 开启"纯黑深色背景"时同时校验当前主题与 `prefs.background.mode !== 'none'`，在不改写用户已选画布背景的前提下，针对非深色、非纯色背景以及两者叠加三种未生效场景通过 `onToast` 给出中英文提示。
+
 - 修复 `OsmatSettingsPage` 移动端下钻与用量副视图切换时因 `.settings-md-detail-inner` 重挂载导致焦点跌落至 `document.body` 的问题（新增 `tabIndex={-1}` 容器焦点接管、`data-settings-cat` 锚点及返回索引/搜索框时的 `requestAnimationFrame` 焦点恢复）；将 `searchOrigin` 严格限定为仅搜索结果行点击写入（桌面左侧导航点击、编辑/清空搜索与 `externalNavTarget` 均重置，避免按 `Escape` 复活旧搜索词）；同步将搜索清除按钮 `aria-label` 本地化为中英双语（`清除搜索` / `Clear search`）。
 
 - 修复 `GET /v1/mobile/apk-status` 暴露原始 USB 硬件序列号与 `AndroidApkAuditCard` 状态误报/刷新清空问题：`probeConnectedAdbDevices` 在完成内部 `-s <rawSerial>` 只读探测后统一将序列号脱敏为确定性短标签（`usb-<8位sha256>`，保留 `listConnectedAdbDevicesFast` 返回原始序列号供内部 ADB 执行器使用），`inspectAndroidEdgeBuild` 与 `AndroidEdgeBuildReport` 补齐 `sampledAt` ISO 时间戳；`AndroidApkAuditCard` 保留上次有效诊断报告并展示 `采样时间`（等宽数字）、`已缓存` 徽章与带重试按钮的行内 `role="alert"` 错误条，按 `dev.state`/`dev.osmatInstalled` 显式区分 `未授权 USB 调试`/`ADB 离线`/`安装状态未知` 及同型号设备标签，并接入 `AbortController`、单调请求序号与 `DevicesAndNodesPage` 折叠态中止清理。
