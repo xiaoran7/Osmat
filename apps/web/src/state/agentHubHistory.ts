@@ -1,9 +1,9 @@
 import {
-  dispatchRemoteCommand, fetchRemoteEvents, fetchRemoteEventsPage, fetchRemoteSessionDetail, mergeTranscriptEvents,
+  dispatchRemoteCommand, fetchRemoteEvents, fetchRemoteEventsPage, fetchRemoteSessionDetail, foldRemoteEvents, mergeTranscriptEvents,
   type RemoteCommandRecord, type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
 import { isRemoteSessionRunning } from '../lib/agenthubSessionTree';
-import { extractEventTurnId } from '@xiaoran7/agenthub-remote-core/fold';
+import { extractEventTurnId, latestContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
 import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
 import { interruptedTurnIds } from '../lib/remoteFollowUps';
 import {
@@ -12,7 +12,7 @@ import {
 } from './agentHubDiff';
 import { isToolItemPayload } from './agentHubSnapshotGuard';
 import { sameEventValue } from './agentHubEventCompare';
-import type { CachedRemoteSessionEntry } from './agentHubPreload';
+import { cachePreparedTranscript, peekRemoteSession, type CachedRemoteSessionEntry } from './agentHubPreload';
 import type { ActiveRemoteTarget } from './useAgentHubActions';
 
 export type HistorySource = () => {
@@ -64,6 +64,51 @@ export function shouldPreferLocalBackgroundPoll(params: {
   if (params.session?.agent !== 'codex' || !params.runner?.localDirect) return false;
   if (!params.session.controlConnected) return true;
   return !params.activeSessionRunning && !finalAnswerTurn(params.events);
+}
+
+export function canReadPureLocalHistory(
+  target: ActiveRemoteTarget,
+  runners: readonly Pick<RemoteRunnerInfo, 'id' | 'localDirect'>[],
+  sessions: readonly Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId' | 'providerSessionId'>[],
+): boolean {
+  if (!runners.some(runner => runner.id === target.runnerId && runner.localDirect)) return false;
+  return Boolean(sessions.find(item => item.runnerId === target.runnerId && item.hubSessionId === target.hubSessionId)?.providerSessionId);
+}
+
+export function resolveActiveContextUsage(
+  activeSession: RemoteSessionInfo | null,
+  activeRunner: RemoteRunnerInfo | null,
+  activeTarget: ActiveRemoteTarget | null,
+  historyVisible: boolean,
+  activeEvents: readonly RemoteEventEnvelope[],
+) {
+  if (!activeSession) return null;
+  const candidate = activeRunner?.candidates.find(item => item.providerSessionId === activeSession.providerSessionId);
+  const events = activeTarget && historyVisible ? activeEvents.map(toCoreRemoteEvent) : [];
+  return latestContextUsage(events, candidate ? {
+    provider_session_id: candidate.providerSessionId, workspace_path: candidate.workspacePath,
+    title: candidate.title, context_used_tokens: candidate.contextUsed, context_window_tokens: candidate.contextWindow,
+  } : null);
+}
+
+export function resolveActiveFoldedTranscript(
+  activeTarget: ActiveRemoteTarget | null,
+  historyVisible: boolean,
+  activeSession: Pick<RemoteSessionInfo, 'currentTurnId'> | null,
+  activeEvents: RemoteEventEnvelope[],
+  activeCommands: RemoteCommandRecord[],
+) {
+  if (!activeTarget || !historyVisible) {
+    return { items: [], pendingApprovals: [], pendingQuestions: [], planSteps: [], nativeCommands: undefined, retry: undefined, interruptedTurns: undefined };
+  }
+  const cached = peekRemoteSession(activeTarget);
+  const turn = activeSession?.currentTurnId ?? null;
+  if (cached?.prepared?.turn === turn && cached.events === activeEvents && cached.commands === activeCommands) {
+    return cached.prepared.transcript;
+  }
+  const folded = foldRemoteEvents(activeEvents, activeTarget.hubSessionId, activeCommands, turn, cached?.retries);
+  cachePreparedTranscript(activeTarget.runnerId, activeTarget.hubSessionId, activeEvents, activeCommands, turn, folded);
+  return folded;
 }
 
 interface PendingHistoryRetryState {
@@ -155,15 +200,18 @@ export async function readRemoteHistory(
   preferLocal = false,
   backgroundPreload = false,
   reconcileGap = false,
+  rateLimitOpts?: { localOnly?: boolean; onRateLimited?: (retryAfterMs: number) => void },
 ) {
   const { runnerId, hubSessionId } = target;
+  const localOnly = Boolean(rateLimitOpts?.localOnly);
+  const onRateLimited = rateLimitOpts?.onRateLimited;
   const context = source();
   const session = context.sessions.find(item => item.runnerId === runnerId && item.hubSessionId === hubSessionId);
   let local = context.runners.some(runner => runner.id === runnerId && runner.localDirect);
-  let gateway = Boolean(local && session?.gatewayHistory && context.streamConnected);
+  let gateway = Boolean(!localOnly && local && session?.gatewayHistory && context.streamConnected);
   const hasHistory = hasLoadedHistory(cached?.events ?? []);
   const skipLocalBounce = gateway && cached && !cached.direct && hasHistory && Date.now() - cached.fetchedAt < 15_000;
-  if (local && session?.providerSessionId && !skipLocalBounce && (preferLocal || !hasHistory)) {
+  if (local && session?.providerSessionId && !skipLocalBounce && (localOnly || preferLocal || !hasHistory)) {
     const page = await fetchRemoteEventsPage(runnerId, hubSessionId, 0, undefined, signal, {
       provider: session.agent, providerSessionId: session.providerSessionId, snapshotOnly: true,
     }, false, backgroundPreload).catch(() => null);
@@ -176,8 +224,12 @@ export async function readRemoteHistory(
       };
     }
   }
+  if (localOnly) return null;
   const readDetail = async () => {
     const response = await fetchRemoteSessionDetail(runnerId, hubSessionId, signal, gateway, backgroundPreload).catch(() => null);
+    if (response?.status === 429 && typeof response.retryAfterMs === 'number' && response.retryAfterMs > 0) {
+      onRateLimited?.(response.retryAfterMs);
+    }
     return response?.ok ? response.data : null;
   };
   let detail = await readDetail();
@@ -236,11 +288,17 @@ export async function readRemoteHistory(
     providerSessionId: detail?.binding?.provider_session_id || session?.providerSessionId,
   });
   let result = await readEvents();
+  if (result.status === 429 && typeof result.retryAfterMs === 'number' && result.retryAfterMs > 0) {
+    onRateLimited?.(result.retryAfterMs);
+  }
   if (gateway && !signal.aborted && !hasLoadedHistory(result.data?.events ?? [])) {
     gateway = false;
     detail = await readDetail();
     range = historyFetchWindow(null, detail);
     result = await readEvents();
+    if (result.status === 429 && typeof result.retryAfterMs === 'number' && result.retryAfterMs > 0) {
+      onRateLimited?.(result.retryAfterMs);
+    }
   }
   if (!result.data || signal.aborted) return null;
   if (plan && !missingSnapshot && detail?.binding && !hasLoadedHistory(result.data.events)) void preview(plan);

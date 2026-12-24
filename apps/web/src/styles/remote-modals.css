@@ -385,6 +385,9 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
   box-shadow: var(--cds-shadow-popover); font-size: 13px; font-weight: 400; line-height: 1.58; white-space: normal;
   animation: ht-fade-in 0.1s ease-out backwards;
 }
+.helptip-popover::before {
+  content: ""; position: absolute; left: 0; right: 0; top: -9px; height: 9px;
+}
 @media (prefers-reduced-motion: no-preference) {
   .helptip-popover { animation: helptip-fade-up 0.16s var(--ease-out) backwards; }
 }

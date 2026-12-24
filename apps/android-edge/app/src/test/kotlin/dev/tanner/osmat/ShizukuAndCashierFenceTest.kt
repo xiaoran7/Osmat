@@ -1,7 +1,9 @@
 package dev.tanner.osmat
 
 import android.text.InputType
+import dev.tanner.osmat.keepalive.OnDeviceFileAndSkillTools
 import dev.tanner.osmat.privilege.CashierHardFence
+import dev.tanner.osmat.privilege.HeraldAssistService
 import dev.tanner.osmat.privilege.OsmatAssistSession
 import dev.tanner.osmat.privilege.ShizukuBinderManager
 import dev.tanner.osmat.privilege.ShizukuController
@@ -632,5 +634,103 @@ class ShizukuAndCashierFenceTest {
             StandardCharsets.UTF_8,
         )
         assertEquals("osmat.approval.v1|action=arminjected|target=pkgnonce=evil|nonce=n1ts=0|ts=12345", challengeStr)
+    }
+
+    @Test
+    fun assistCaptureRedactsNativeAndHtmlPasswordNodesAndClearsPasswordScreenTexts() {
+        val outTexts = mutableListOf<String>()
+
+        // 1. Native password inputType omits both text and contentDescription
+        assertTrue(
+            OsmatAssistSession.collectNodeTexts(
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                htmlTag = null,
+                htmlAttributes = null,
+                text = "SuperSecret123!",
+                contentDescription = "Password field",
+                outTexts = outTexts,
+            ),
+        )
+        assertTrue(
+            OsmatAssistSession.collectNodeTexts(
+                inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD,
+                htmlTag = null,
+                htmlAttributes = null,
+                text = "884422",
+                contentDescription = "PIN code",
+                outTexts = outTexts,
+            ),
+        )
+        assertTrue(outTexts.isEmpty())
+
+        // 2. Mixed-case & whitespace HTML <input type="password"> is detected and omitted
+        assertTrue(
+            OsmatAssistSession.isHtmlPasswordInput(
+                tag = " INPUT ",
+                attributes = listOf("name" to "pwd", " TyPe " to " PaSsWoRd "),
+            ),
+        )
+        assertTrue(
+            OsmatAssistSession.collectNodeTexts(
+                inputType = InputType.TYPE_CLASS_TEXT,
+                htmlTag = "INPUT",
+                htmlAttributes = listOf("TYPE" to "Password"),
+                text = "web-secret-pass",
+                contentDescription = "Web password",
+                outTexts = outTexts,
+            ),
+        )
+        assertTrue(outTexts.isEmpty())
+
+        // 3. Null HTML info, non-input tags, and <input type="text"> are preserved safely
+        assertFalse(OsmatAssistSession.isHtmlPasswordInput(tag = null, attributes = null))
+        assertFalse(OsmatAssistSession.isHtmlPasswordInput(tag = "input", attributes = null))
+        assertFalse(OsmatAssistSession.isHtmlPasswordInput(tag = "div", attributes = listOf("type" to "password")))
+        assertFalse(
+            OsmatAssistSession.collectNodeTexts(
+                inputType = InputType.TYPE_CLASS_TEXT,
+                htmlTag = "input",
+                htmlAttributes = listOf("type" to "text"),
+                text = "alice@example.com",
+                contentDescription = "Email input",
+                outTexts = outTexts,
+            ),
+        )
+        assertEquals(listOf("alice@example.com", "Email input"), outTexts)
+
+        // 4. Snapshot builder clears visibleTexts on password screens while keeping metadata
+        val redactedSnap = OsmatAssistSession.buildSnapshot(
+            packageName = "com.example.browser",
+            activityName = "com.example.browser.LoginActivity",
+            collectedTexts = listOf("Sign in", "alice@example.com"),
+            passwordDetected = true,
+            capturedAtMs = 1_700_000_000_000L,
+        )
+        assertEquals("com.example.browser", redactedSnap.packageName)
+        assertEquals("com.example.browser.LoginActivity", redactedSnap.activityName)
+        assertEquals(1_700_000_000_000L, redactedSnap.capturedAtMs)
+        assertTrue(redactedSnap.hasPasswordNode)
+        assertTrue(redactedSnap.visibleTexts.isEmpty())
+
+        val normalSnap = OsmatAssistSession.buildSnapshot(
+            packageName = "com.example.notes",
+            activityName = "com.example.notes.MainActivity",
+            collectedTexts = listOf("Meeting Notes"),
+            passwordDetected = false,
+            capturedAtMs = 1_700_000_000_123L,
+        )
+        assertFalse(normalSnap.hasPasswordNode)
+        assertEquals(listOf("Meeting Notes"), normalSnap.visibleTexts)
+
+        // 5. executeReadAssistSnapshot still blocks redacted password snapshots via CashierHardFence
+        try {
+            HeraldAssistService.latestSnapshot = redactedSnap
+            val (ok, payload) = OnDeviceFileAndSkillTools.executeReadAssistSnapshot()
+            assertFalse(ok)
+            assertTrue(payload.contains("CASHIER_HARD_FENCE_BLOCKED"))
+            assertTrue(payload.contains("PASSWORD_NODE_DETECTED"))
+        } finally {
+            HeraldAssistService.latestSnapshot = null
+        }
     }
 }

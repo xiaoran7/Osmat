@@ -276,8 +276,22 @@ describe('Desktop Agent Audit Fixes, Local MCP Client & Multi-Provider Web Searc
     const mgr = new BackgroundProcessManager();
     const runtime = buildBgProcessToolsRuntime({ workspaceRoot: dir, manager: mgr });
     try {
-      const blocked = await runtime.execute({ name: 'bg_process', input: { action: 'start', command: 'rm -rf /' } });
-      expect(blocked?.ok).toBe(false);
+      const catastrophicCmds = [
+        'rm -rf /',
+        'rm -r -f /',
+        'rm --recursive --force /',
+        'bcdedit',
+        'cipher /w',
+        'del /f /s C:\\',
+        'Remove-Item -Recurse C:\\',
+        'format C:',
+        'reboot',
+      ];
+      for (const command of catastrophicCmds) {
+        const blocked = await runtime.execute({ name: 'bg_process', input: { action: 'start', command } });
+        expect(blocked?.ok, `expected rejection for: ${command}`).toBe(false);
+        expect(blocked?.content).toContain('Refused catastrophic command');
+      }
 
       const started = await runtime.execute({
         name: 'bg_process',

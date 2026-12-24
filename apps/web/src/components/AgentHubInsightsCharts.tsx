@@ -1,0 +1,408 @@
+/**
+ * Accessible Insights Charts (`AgentHubInsightsCharts.tsx`).
+ * Provides WCAG 2.2 Level A compliant Trend Bar Chart and 90-day Activity Heatmap
+ * with semantic landmarks, roving-tabindex keyboard navigation, non-color error cues,
+ * polite live readouts, and visually-hidden data tables.
+ * Author: Tanner
+ */
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import {
+  formatCompactTokens,
+  formatUsd,
+  type RemoteUsageDayPoint,
+  type RemoteUsageSeriesPoint,
+} from '../lib/agenthubRemoteClient';
+
+export type InsightsChartMetric = 'cost' | 'tokens' | 'calls';
+
+const MAX_TREND_BUCKETS = 28;
+const MAX_HEATMAP_DAYS = 90;
+const METRIC_LABELS: Readonly<Record<InsightsChartMetric, string>> = {
+  cost: '费用',
+  tokens: 'Tokens',
+  calls: '调用',
+};
+
+function safeNonNegative(value: number | undefined | null): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function seriesMetricValue(pt: RemoteUsageSeriesPoint, metric: InsightsChartMetric): number {
+  if (metric === 'cost') return safeNonNegative(pt.cost);
+  if (metric === 'calls') return safeNonNegative(pt.calls);
+  return safeNonNegative(pt.tokens);
+}
+
+function formatMetricPrimary(pt: RemoteUsageSeriesPoint, metric: InsightsChartMetric): string {
+  if (metric === 'cost') return formatUsd(safeNonNegative(pt.cost));
+  if (metric === 'calls') return `${safeNonNegative(pt.calls)} 次调用`;
+  return `${formatCompactTokens(safeNonNegative(pt.tokens))} tok`;
+}
+
+export function formatTrendBucketTime(t: number | undefined | null, idx: number): string {
+  if (typeof t === 'number' && Number.isFinite(t) && t > 0) {
+    const d = new Date(t);
+    if (!Number.isNaN(d.getTime())) {
+      return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:00`;
+    }
+  }
+  return `#${idx + 1}`;
+}
+
+export function formatTrendBucketLabel(pt: RemoteUsageSeriesPoint, idx: number): string {
+  const timeLabel = formatTrendBucketTime(pt.t, idx);
+  const calls = safeNonNegative(pt.calls);
+  const tokens = safeNonNegative(pt.tokens);
+  const cost = safeNonNegative(pt.cost);
+  const errors = safeNonNegative(pt.errors);
+  const base = `${timeLabel}: ${calls} 次调用 · ${formatCompactTokens(tokens)} tok · ${formatUsd(cost)}`;
+  return errors > 0 ? `${base} · 错误 ${errors} 次` : base;
+}
+
+export function summarizeTrendSeries(
+  points: ReadonlyArray<RemoteUsageSeriesPoint>,
+  metric: InsightsChartMetric,
+): string {
+  if (points.length === 0) return '暂无时间桶用量趋势数据。';
+  let peakIdx = 0;
+  let peakVal = -1;
+  let errorBuckets = 0;
+  let totalErrors = 0;
+  for (let i = 0; i < points.length; i += 1) {
+    const pt = points[i]!;
+    const val = seriesMetricValue(pt, metric);
+    if (val > peakVal) {
+      peakVal = val;
+      peakIdx = i;
+    }
+    const errs = safeNonNegative(pt.errors);
+    if (errs > 0) {
+      errorBuckets += 1;
+      totalErrors += errs;
+    }
+  }
+  const errorText = errorBuckets > 0 ? `含 ${errorBuckets} 个错误时段（共 ${totalErrors} 次错误）` : '无错误';
+  const peakText =
+    peakVal > 0
+      ? `峰值 ${formatTrendBucketTime(points[peakIdx]!.t, peakIdx)}（${formatMetricPrimary(points[peakIdx]!, metric)}）`
+      : '当前时间段无用量';
+  return `共 ${points.length} 个时间桶，按${METRIC_LABELS[metric]}展示；${peakText}，${errorText}。使用左右方向键、Home 或 End 切换查看各时段。`;
+}
+
+export function formatHeatmapDayLabel(day: RemoteUsageDayPoint, idx: number): string {
+  const dateLabel = typeof day.date === 'string' && day.date.trim() ? day.date.trim() : `第 ${idx + 1} 天`;
+  const calls = safeNonNegative(day.calls);
+  const tokens = safeNonNegative(day.tokens);
+  const cost = safeNonNegative(day.cost);
+  const errors = safeNonNegative(day.errors);
+  const base = `${dateLabel}: ${calls} 次调用 · ${formatCompactTokens(tokens)} tok · ${formatUsd(cost)}`;
+  return errors > 0 ? `${base} · 错误 ${errors} 次` : base;
+}
+
+export function summarizeHeatmapDays(days: ReadonlyArray<RemoteUsageDayPoint>): string {
+  if (days.length === 0) return '暂无活跃热力图数据。';
+  let activeDays = 0;
+  let peakIdx = -1;
+  let peakTokens = 0;
+  for (let i = 0; i < days.length; i += 1) {
+    const day = days[i]!;
+    const tokens = safeNonNegative(day.tokens);
+    const calls = safeNonNegative(day.calls);
+    if (tokens > 0 || calls > 0) activeDays += 1;
+    if (tokens > peakTokens) {
+      peakTokens = tokens;
+      peakIdx = i;
+    }
+  }
+  const peakText =
+    peakIdx >= 0
+      ? `峰值 ${formatHeatmapDayLabel(days[peakIdx]!, peakIdx).split(':')[0]}（${formatCompactTokens(peakTokens)} tok）`
+      : '暂无活跃记录';
+  return `共 ${days.length} 天，活跃 ${activeDays} 天；${peakText}。使用方向键、Home 或 End 切换查看每日明细。`;
+}
+
+export function computeRovingIndex(
+  currentIndex: number,
+  length: number,
+  key: string,
+  columns?: number,
+): number | null {
+  if (length <= 0) return null;
+  const cur = Math.min(Math.max(0, currentIndex), length - 1);
+  if (key === 'ArrowLeft') return Math.max(0, cur - 1);
+  if (key === 'ArrowRight') return Math.min(length - 1, cur + 1);
+  if (key === 'Home') return 0;
+  if (key === 'End') return length - 1;
+  if (typeof columns === 'number' && Number.isFinite(columns) && columns >= 1) {
+    const stride = Math.floor(columns);
+    if (key === 'ArrowUp') return Math.max(0, cur - stride);
+    if (key === 'ArrowDown') return Math.min(length - 1, cur + stride);
+  }
+  return null;
+}
+
+export function estimateHeatmapColumns(gridEl: HTMLElement | null, fallback = 7): number {
+  if (!gridEl) return fallback;
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const template = window.getComputedStyle(gridEl).gridTemplateColumns;
+    if (template && template !== 'none') {
+      const tracks = template.trim().split(/\s+/).filter(Boolean);
+      if (tracks.length >= 1) return tracks.length;
+    }
+  }
+  if (gridEl.clientWidth > 0) {
+    return Math.max(1, Math.floor((gridEl.clientWidth + 3) / 15));
+  }
+  return fallback;
+}
+
+function isImeComposing(e: KeyboardEvent): boolean {
+  return Boolean(e.nativeEvent?.isComposing) || e.keyCode === 229;
+}
+
+export interface InsightsTrendChartProps {
+  series: ReadonlyArray<RemoteUsageSeriesPoint>;
+  metric: InsightsChartMetric;
+  seriesMaxVal: number;
+  resetKey?: string;
+}
+
+export function InsightsTrendChart({
+  series,
+  metric,
+  seriesMaxVal,
+  resetKey = '',
+}: InsightsTrendChartProps) {
+  const headingId = useId();
+  const summaryId = useId();
+  const points = useMemo(() => series.slice(-MAX_TREND_BUCKETS), [series]);
+  const [activeIndex, setActiveIndex] = useState<number>(0);
+  const [inspectedIndex, setInspectedIndex] = useState<number | null>(null);
+  const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useEffect(() => {
+    setActiveIndex(0);
+    setInspectedIndex(null);
+  }, [resetKey]);
+
+  const summaryText = useMemo(() => summarizeTrendSeries(points, metric), [points, metric]);
+  const hasAnyError = useMemo(() => points.some((pt) => safeNonNegative(pt.errors) > 0), [points]);
+
+  if (points.length === 0) return null;
+
+  const safeMax = Number.isFinite(seriesMaxVal) && seriesMaxVal > 0 ? seriesMaxVal : 1e-9;
+  const safeActiveIndex = Math.min(Math.max(0, activeIndex), points.length - 1);
+  const safeInspectedIndex =
+    inspectedIndex !== null && inspectedIndex >= 0 && inspectedIndex < points.length ? inspectedIndex : null;
+  const readoutText =
+    safeInspectedIndex !== null ? formatTrendBucketLabel(points[safeInspectedIndex]!, safeInspectedIndex) : '';
+
+  const handleKeyDown = (idx: number, e: KeyboardEvent<HTMLButtonElement>) => {
+    if (isImeComposing(e)) return;
+    const nextIdx = computeRovingIndex(idx, points.length, e.key);
+    if (nextIdx === null) return;
+    e.preventDefault();
+    setActiveIndex(nextIdx);
+    setInspectedIndex(nextIdx);
+    buttonRefs.current[nextIdx]?.focus();
+  };
+
+  return (
+    <section
+      className="stat-tile ah-insights-chart"
+      aria-labelledby={headingId}
+      aria-describedby={summaryId}
+    >
+      <div className="ah-insights-chart-head">
+        <h4 id={headingId} className="ah-insights-chart-title">用量趋势（按时间桶）</h4>
+        {hasAnyError ? (
+          <span className="ah-insights-error-legend" aria-hidden="true">
+            <span className="ah-insights-error-swatch" />
+            <span>含错误时段</span>
+          </span>
+        ) : null}
+      </div>
+      <p id={summaryId} className="visually-hidden">{summaryText}</p>
+      <div className="ah-trend-bars" role="group" aria-label="用量趋势柱状图">
+        {points.map((pt, idx) => {
+          const val = seriesMetricValue(pt, metric);
+          const hPct = Math.max(6, Math.min(100, Math.round((val / safeMax) * 100)));
+          const hasError = safeNonNegative(pt.errors) > 0;
+          const isEmpty = safeNonNegative(pt.tokens) <= 0;
+          const label = formatTrendBucketLabel(pt, idx);
+          const isActive = idx === safeInspectedIndex;
+          return (
+            <button
+              key={`${pt.t ?? 'bucket'}-${idx}`}
+              ref={(el) => { buttonRefs.current[idx] = el; }}
+              type="button"
+              className={`ah-trend-bar-btn${isActive ? ' is-active' : ''}`}
+              tabIndex={idx === safeActiveIndex ? 0 : -1}
+              aria-label={label}
+              title={label}
+              onFocus={() => {
+                setActiveIndex(idx);
+                setInspectedIndex(idx);
+              }}
+              onMouseEnter={() => setInspectedIndex(idx)}
+              onClick={() => {
+                setActiveIndex(idx);
+                setInspectedIndex(idx);
+              }}
+              onKeyDown={(e) => handleKeyDown(idx, e)}
+            >
+              <span
+                className={`ah-trend-bar-fill${hasError ? ' is-error' : ''}${isEmpty ? ' is-empty' : ''}`}
+                style={{ height: `${hPct}%` }}
+                aria-hidden="true"
+              />
+            </button>
+          );
+        })}
+      </div>
+      <div className="ah-insights-chart-readout tabular mono" aria-live="polite" aria-atomic="true">
+        {readoutText}
+      </div>
+      <table className="visually-hidden">
+        <caption>用量趋势明细（按时间桶）</caption>
+        <thead>
+          <tr>
+            <th scope="col">时间</th>
+            <th scope="col">调用</th>
+            <th scope="col">Tokens</th>
+            <th scope="col">费用</th>
+            <th scope="col">错误</th>
+          </tr>
+        </thead>
+        <tbody>
+          {points.map((pt, idx) => (
+            <tr key={`${pt.t ?? 'row'}-${idx}`}>
+              <td>{formatTrendBucketTime(pt.t, idx)}</td>
+              <td>{safeNonNegative(pt.calls)}</td>
+              <td>{formatCompactTokens(safeNonNegative(pt.tokens))}</td>
+              <td>{formatUsd(safeNonNegative(pt.cost))}</td>
+              <td>{safeNonNegative(pt.errors)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </section>
+  );
+}
+
+export interface InsightsActivityHeatmapProps {
+  heat: ReadonlyArray<RemoteUsageDayPoint>;
+  heatMaxTokens: number;
+  resetKey?: string;
+}
+
+export function InsightsActivityHeatmap({
+  heat,
+  heatMaxTokens,
+  resetKey = '',
+}: InsightsActivityHeatmapProps) {
+  const headingId = useId();
+  const summaryId = useId();
+  const days = useMemo(() => heat.slice(-MAX_HEATMAP_DAYS), [heat]);
+  const [activeIndex, setActiveIndex] = useState<number>(0);
+  const [inspectedIndex, setInspectedIndex] = useState<number | null>(null);
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const cellRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useEffect(() => {
+    setActiveIndex(0);
+    setInspectedIndex(null);
+  }, [resetKey]);
+
+  const summaryText = useMemo(() => summarizeHeatmapDays(days), [days]);
+
+  if (days.length === 0) return null;
+
+  const safeMax = Number.isFinite(heatMaxTokens) && heatMaxTokens > 0 ? heatMaxTokens : 1;
+  const safeActiveIndex = Math.min(Math.max(0, activeIndex), days.length - 1);
+  const safeInspectedIndex =
+    inspectedIndex !== null && inspectedIndex >= 0 && inspectedIndex < days.length ? inspectedIndex : null;
+  const readoutText =
+    safeInspectedIndex !== null ? formatHeatmapDayLabel(days[safeInspectedIndex]!, safeInspectedIndex) : '';
+
+  const handleKeyDown = (idx: number, e: KeyboardEvent<HTMLButtonElement>) => {
+    if (isImeComposing(e)) return;
+    const cols = estimateHeatmapColumns(gridRef.current);
+    const nextIdx = computeRovingIndex(idx, days.length, e.key, cols);
+    if (nextIdx === null) return;
+    e.preventDefault();
+    setActiveIndex(nextIdx);
+    setInspectedIndex(nextIdx);
+    cellRefs.current[nextIdx]?.focus();
+  };
+
+  return (
+    <section
+      className="stat-tile ah-insights-chart"
+      aria-labelledby={headingId}
+      aria-describedby={summaryId}
+    >
+      <div className="ah-insights-chart-head">
+        <h4 id={headingId} className="ah-insights-chart-title">活跃热力图（近 {heat.length} 天）</h4>
+      </div>
+      <p id={summaryId} className="visually-hidden">{summaryText}</p>
+      <div ref={gridRef} className="ah-heatmap-grid" role="group" aria-label="活跃热力图网格">
+        {days.map((day, idx) => {
+          const tokens = safeNonNegative(day.tokens);
+          const ratio = tokens / safeMax;
+          const alpha = tokens <= 0 ? 0.08 : ratio > 0.65 ? 0.92 : ratio > 0.3 ? 0.62 : 0.34;
+          const label = formatHeatmapDayLabel(day, idx);
+          const isActive = idx === safeInspectedIndex;
+          return (
+            <button
+              key={`${day.date || 'day'}-${idx}`}
+              ref={(el) => { cellRefs.current[idx] = el; }}
+              type="button"
+              className={`ah-heatmap-cell${isActive ? ' is-active' : ''}`}
+              tabIndex={idx === safeActiveIndex ? 0 : -1}
+              aria-label={label}
+              title={label}
+              style={{
+                background: `color-mix(in srgb, var(--cds-clay) ${Math.round(alpha * 100)}%, var(--remote-line))`,
+              }}
+              onFocus={() => {
+                setActiveIndex(idx);
+                setInspectedIndex(idx);
+              }}
+              onMouseEnter={() => setInspectedIndex(idx)}
+              onClick={() => {
+                setActiveIndex(idx);
+                setInspectedIndex(idx);
+              }}
+              onKeyDown={(e) => handleKeyDown(idx, e)}
+            />
+          );
+        })}
+      </div>
+      <div className="ah-insights-chart-readout tabular mono" aria-live="polite" aria-atomic="true">
+        {readoutText}
+      </div>
+      <table className="visually-hidden">
+        <caption>活跃热力图每日明细</caption>
+        <thead>
+          <tr>
+            <th scope="col">日期</th>
+            <th scope="col">调用</th>
+            <th scope="col">Tokens</th>
+            <th scope="col">费用</th>
+          </tr>
+        </thead>
+        <tbody>
+          {days.map((day, idx) => (
+            <tr key={`${day.date || 'day-row'}-${idx}`}>
+              <td>{(day.date ?? '').trim() || `第 ${idx + 1} 天`}</td>
+              <td>{safeNonNegative(day.calls)}</td>
+              <td>{formatCompactTokens(safeNonNegative(day.tokens))}</td>
+              <td>{formatUsd(safeNonNegative(day.cost))}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </section>
+  );
+}

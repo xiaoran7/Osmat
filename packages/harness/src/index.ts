@@ -98,6 +98,14 @@ export {
 } from './memory-and-skills.js';
 
 export {
+  extractRegexCodeOutline,
+  isCodeOutlinePath,
+  matchesSymbolQueryPrefilter,
+  splitSymbolQueryTokens,
+} from './code-outline.js';
+export type { CodeOutlineResult } from './code-outline.js';
+
+export {
   PRODUCTION_CODEMODE_DTS,
   buildExtendedDeviceAndStateSchemas,
   buildSearchToolSchemas,
@@ -150,6 +158,7 @@ export {
 } from './collab-guards.js';
 
 export {
+  CATASTROPHIC_SHELL_RE,
   evaluateToolApprovalRequirement,
   findFirstKeptEntryId,
   isContextOverflowError,
