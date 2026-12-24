@@ -50,7 +50,7 @@ describe('standing assistants', () => {
 
   it('gives its conversation the persona and a memory of its own', async () => {
     const bot = await create();
-    expect(bot).toMatchObject({ name: '小管家', modelId: 'claude-opus-4.6', running: false, memory: [], schedules: [] });
+    expect(bot).toMatchObject({ name: '小管家', modelId: 'claude-opus-4.6', running: false, memory: [], schedules: [], workspacePath: expect.any(String) });
     toolCalls = [{ name: 'memory_manage', input: { action: 'add', target: 'MEMORY.md', content: '周报每周五交' } }, { name: 'memory_manage', input: { action: 'add', target: 'USER.md', content: '用户在上海' } }];
     expect(await chat(bot.sessionId, '记一下')).toContain('先给结论');
     expect((await send('/v1/bots')).data.bots[0].memory).toEqual(['周报每周五交']);

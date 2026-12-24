@@ -15,8 +15,8 @@ export function createBotService(options: OsmatProductRouteOptions, schedules: S
   return new BotService({
     userMemory: { getState: () => productStore.getMemoryState(), mutate: (params) => productStore.mutateMemory(params) },
     createSession: (name, { modelId, workspacePath }) => {
-      const workspace = workspacePath ? resolveStrictRegisteredWorkspace(workspacePath, options) : undefined;
-      if (workspace === null) throw new BotError('这个工作区没有登记。');
+      const workspace = resolveStrictRegisteredWorkspace(workspacePath ?? options.workspace.rootDir, options);
+      if (!workspace) throw new BotError('这个工作区没有登记。');
       return productStore.createSession({ title: name, workspacePath: workspace, modelId }).sessionId;
     },
     session: (sessionId) => {
