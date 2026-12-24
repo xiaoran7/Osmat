@@ -21,6 +21,10 @@ export const OSMAT_REUSED_SOCKET_ERROR_SYMBOL = Symbol.for('osmat.reusedSocketEr
 const NATIVE_GLOBAL_FETCH = globalThis.fetch;
 const KEEP_ALIVE_HTTP_AGENT = new HttpAgent({ keepAlive: true, keepAliveMsecs: 20_000, timeout: 25_000, maxSockets: 16 });
 const KEEP_ALIVE_HTTPS_AGENT = new HttpsAgent({ keepAlive: true, keepAliveMsecs: 20_000, timeout: 25_000, maxSockets: 16 });
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECT_HOPS = 20;
+const CROSS_ORIGIN_STRIPPED_HEADERS = ['authorization', 'cookie', 'proxy-authorization', 'host'] as const;
+const BODY_STRIPPED_HEADERS = ['content-encoding', 'content-language', 'content-location', 'content-type', 'content-length'] as const;
 
 function shouldBypassProxy(hostname: string, noProxyRaw: string): boolean {
   const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -234,7 +238,7 @@ export function requestViaFreshNodeHttp(params: FreshNodeHttpParams): Promise<Re
           return;
         }
         if (head.length > 0) socket.unshift(head);
-        const tlsSocket = tlsConnect({ socket, ...(isIP(rawHost) === 0 ? { servername: rawHost } : {}) });
+        const tlsSocket = tlsConnect({ socket, host: rawHost, ...(isIP(rawHost) === 0 ? { servername: rawHost } : {}) });
         cleanups.push(() => tlsSocket.destroy());
         tlsSocket.once('error', rejectOnce);
         dispatchInner(httpsRequest, {
@@ -243,7 +247,6 @@ export function requestViaFreshNodeHttp(params: FreshNodeHttpParams): Promise<Re
           port,
           path: `${url.pathname || '/'}${url.search || ''}`,
           method,
-          agent: false,
           headers: reqHeaders,
           createConnection: () => tlsSocket,
         });
@@ -291,6 +294,14 @@ function normalizeNodeBody(rawBody: RequestInit['body']): { supported: true; bod
   return { supported: false };
 }
 
+function headersToRecord(headers: Headers): Record<string, string> {
+  const record: Record<string, string> = {};
+  headers.forEach((v, k) => {
+    record[k] = v;
+  });
+  return record;
+}
+
 /**
  * Returns a proxy-aware, fresh-socket-capable `fetch` implementation for `@osmat/server` outbound clients.
  * - Preserves explicit `override` (tests / callers) verbatim.
@@ -314,12 +325,9 @@ export function createProxyAwareServerFetch(override?: typeof fetch): typeof fet
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return NATIVE_GLOBAL_FETCH(input, init);
     }
-    const proxyUrl = resolveEnvProxyUrl(parsed);
+    const initialProxyUrl = resolveEnvProxyUrl(parsed);
     const forceFresh = Boolean((init as Record<symbol, unknown> | undefined)?.[OSMAT_FRESH_SOCKET_SYMBOL]);
-    if (!proxyUrl && !forceFresh) {
-      return NATIVE_GLOBAL_FETCH(input, init);
-    }
-    if (init?.redirect === 'follow') {
+    if (!initialProxyUrl && !forceFresh) {
       return NATIVE_GLOBAL_FETCH(input, init);
     }
     const normalizedBody = normalizeNodeBody(init?.body);
@@ -327,25 +335,65 @@ export function createProxyAwareServerFetch(override?: typeof fetch): typeof fet
       return NATIVE_GLOBAL_FETCH(input, init);
     }
 
-    const mergedHeaders = new Headers(input instanceof Request ? input.headers : undefined);
+    const redirectMode = init?.redirect ?? (input instanceof Request ? input.redirect : 'follow');
+    const currentHeaders = new Headers(input instanceof Request ? input.headers : undefined);
     if (init?.headers) {
       const extra = new Headers(init.headers);
-      extra.forEach((v, k) => mergedHeaders.set(k, v));
+      extra.forEach((v, k) => currentHeaders.set(k, v));
     }
-    const headerRecord: Record<string, string> = {};
-    mergedHeaders.forEach((v, k) => {
-      headerRecord[k] = v;
-    });
-    const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
-    const accept = (mergedHeaders.get('accept') ?? '').toLowerCase();
-    return requestViaFreshNodeHttp({
-      url: parsed,
-      method,
-      headers: headerRecord,
-      body: normalizedBody.body,
-      signal: init?.signal ?? (input instanceof Request ? input.signal : undefined),
-      proxyUrl,
-      isSse: accept.includes('text/event-stream'),
-    });
+    let currentUrl = parsed;
+    let currentMethod = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    let currentBody = normalizedBody.body;
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const isSse = (currentHeaders.get('accept') ?? '').toLowerCase().includes('text/event-stream');
+
+    for (let hops = 0; ; hops += 1) {
+      const proxyUrl = hops === 0 ? initialProxyUrl : resolveEnvProxyUrl(currentUrl);
+      const response = await requestViaFreshNodeHttp({
+        url: currentUrl,
+        method: currentMethod,
+        headers: headersToRecord(currentHeaders),
+        body: currentBody,
+        signal,
+        proxyUrl,
+        isSse,
+      });
+
+      if (!REDIRECT_STATUSES.has(response.status) || redirectMode === 'manual') {
+        return response;
+      }
+      const location = response.headers.get('location');
+      if (!location) {
+        return response;
+      }
+      if (redirectMode === 'error') {
+        throw new TypeError(`Unexpected redirect (${response.status}) with redirect mode "error"`);
+      }
+      if (hops >= MAX_REDIRECT_HOPS) {
+        throw new TypeError(`Too many redirects (exceeded ${MAX_REDIRECT_HOPS} hops)`);
+      }
+
+      let nextUrl: URL;
+      try {
+        nextUrl = new URL(location, currentUrl);
+      } catch {
+        throw new TypeError(`Invalid redirect Location URL: ${location}`);
+      }
+      if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
+        throw new TypeError(`Unsupported redirect protocol: ${nextUrl.protocol}`);
+      }
+      if (nextUrl.origin !== currentUrl.origin) {
+        for (const key of CROSS_ORIGIN_STRIPPED_HEADERS) currentHeaders.delete(key);
+      }
+      if (
+        ((response.status === 301 || response.status === 302) && currentMethod === 'POST') ||
+        (response.status === 303 && currentMethod !== 'GET' && currentMethod !== 'HEAD')
+      ) {
+        currentMethod = 'GET';
+        currentBody = undefined;
+        for (const key of BODY_STRIPPED_HEADERS) currentHeaders.delete(key);
+      }
+      currentUrl = nextUrl;
+    }
   }) as typeof fetch;
 }
