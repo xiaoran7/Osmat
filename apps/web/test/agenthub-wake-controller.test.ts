@@ -197,4 +197,67 @@ describe('createAgentHubWakeController background online latch', () => {
     expect(wake.hasPendingTrailingWake()).toBe(false);
     expect(wakes).toHaveLength(0);
   });
+
+  it('latches pending forceRevive when foreground online during 1s cooldown is immediately hidden', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(50_000);
+    let hidden = false;
+    const wakes: WakeExecutionContext[] = [];
+    const wake = createAgentHubWakeController({
+      isHidden: () => hidden,
+      onWake: (ctx) => wakes.push(ctx),
+    });
+
+    try {
+      // Establish 1s cooldown window with a normal short wake
+      hidden = true;
+      wake.handleVisibilityChange();
+      await vi.advanceTimersByTimeAsync(400);
+      hidden = false;
+      wake.handleVisibilityChange();
+      expect(wakes).toHaveLength(1);
+      expect(wakes[0]).toMatchObject({ forceRevive: false, staleThresholdMs: DEFAULT_WAKE_STALE_THRESHOLD_MS });
+
+      // Foreground online during cooldown schedules pending forceRevive: true
+      await vi.advanceTimersByTimeAsync(100);
+      wake.handleOnline();
+      expect(wake.hasPendingTrailingWake()).toBe(true);
+      expect(wakes).toHaveLength(1);
+
+      // Immediately hide before trailing wake fires -> cancelPending() must not drop pending.forceRevive
+      await vi.advanceTimersByTimeAsync(50);
+      hidden = true;
+      wake.handleVisibilityChange();
+      expect(wake.hasPendingTrailingWake()).toBe(false);
+
+      // Short foreground return (< 3s) after cooldown still forces immediate revival
+      await vi.advanceTimersByTimeAsync(1_000);
+      hidden = false;
+      wake.handleVisibilityChange();
+      expect(wakes).toHaveLength(2);
+      expect(wakes[1]).toEqual({
+        reason: 'visibility',
+        forceRevive: true,
+        staleThresholdMs: 0,
+        hiddenDurationMs: 1_000,
+      });
+
+      // Subsequent short hide without online resets back to normal threshold
+      await vi.advanceTimersByTimeAsync(1_200);
+      hidden = true;
+      wake.handleVisibilityChange();
+      await vi.advanceTimersByTimeAsync(500);
+      hidden = false;
+      wake.handleVisibilityChange();
+      expect(wakes).toHaveLength(3);
+      expect(wakes[2]).toEqual({
+        reason: 'visibility',
+        forceRevive: false,
+        staleThresholdMs: DEFAULT_WAKE_STALE_THRESHOLD_MS,
+        hiddenDurationMs: 500,
+      });
+    } finally {
+      wake.dispose();
+    }
+  });
 });
