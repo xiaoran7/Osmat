@@ -499,4 +499,47 @@ describe('WorktreeSlotManager merge persistence and contained rmSync fallback', 
       expect((await mgr.removeSlot(slot.slotId)).ok).toBe(true);
     }
   });
+
+  it('refuses to remove a locked git worktree and preserves sentinel files and lock metadata until unlocked', async () => {
+    const repo = initGitRepo();
+    const git = (args: string[]) =>
+      execFileSync('git', args, { cwd: repo, windowsHide: true, stdio: 'pipe', encoding: 'utf8' });
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n', 'utf8');
+    writeFileSync(join(repo, 'package-lock.json'), '{"v":1}\n', 'utf8');
+    git(['add', '.']);
+    git(['commit', '-m', 'add lockfile']);
+    mkdirSync(join(repo, 'node_modules'), { recursive: true });
+    writeFileSync(join(repo, 'node_modules', 'sentinel'), 'keep-main', 'utf8');
+
+    const arbiter = new RepoArbiter();
+    const worktreesRoot = makeTempDir('osmat-slot-locked-wt-');
+    const mgr = new WorktreeSlotManager({ arbiter, worktreesRoot });
+    closables.push(arbiter, mgr);
+
+    const slot = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Locked Slot', ownerRunId: 'run-locked-wt' })).slot!;
+    const sentinelFile = join(slot.worktreePath, 'uncommitted-sentinel.txt');
+    writeFileSync(sentinelFile, 'must-not-be-deleted', 'utf8');
+    git(['worktree', 'lock', '--reason', 'active external session', slot.worktreePath]);
+
+    const res = await mgr.removeSlot(slot.slotId);
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('locked');
+    expect(res.error).toContain('active external session');
+    expect(existsSync(slot.worktreePath)).toBe(true);
+    expect(readFileSync(sentinelFile, 'utf8')).toBe('must-not-be-deleted');
+    expect(existsSync(join(slot.worktreePath, 'node_modules', 'sentinel'))).toBe(true);
+    expect(git(['worktree', 'list', '--porcelain'])).toContain('locked active external session');
+    expect(git(['branch', '--list', slot.branchName])).toContain(slot.branchName);
+    expect(arbiter.getLease('run-locked-wt')).toBeTruthy();
+    expect(mgr.getSlot(slot.slotId)?.status).toBe('error');
+
+    // Unlocking allows normal removal to succeed and clean up metadata, branch, and lease
+    git(['worktree', 'unlock', slot.worktreePath]);
+    expect(await mgr.removeSlot(slot.slotId)).toEqual({ ok: true });
+    expect(existsSync(slot.worktreePath)).toBe(false);
+    expect(git(['worktree', 'list', '--porcelain'])).not.toContain(slot.slotId);
+    expect(git(['branch', '--list', slot.branchName]).trim()).toBe('');
+    expect(arbiter.getLease('run-locked-wt')).toBeNull();
+    expect(mgr.getSlot(slot.slotId)?.status).toBe('removed');
+  });
 });

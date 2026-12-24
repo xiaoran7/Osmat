@@ -75,6 +75,96 @@ export function safeUnlinkJunctionOrSymlink(targetPath: string): void {
   unlinkSync(targetPath);
 }
 
+interface RegisteredWorktreeInfo {
+  listOk: boolean;
+  locked: boolean;
+  lockReason?: string;
+  prunable: boolean;
+}
+
+function normalizeComparablePath(targetPath: string): string {
+  const resolved = resolve(targetPath);
+  let canonical = resolved;
+  try {
+    canonical = realpathSync.native(resolved);
+  } catch {
+    // Path may not exist; fall back to resolved path.
+  }
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
+async function inspectRegisteredWorktree(
+  mainRepoPath: string,
+  worktreePath: string,
+): Promise<RegisteredWorktreeInfo> {
+  const res = await execGit(mainRepoPath, ['worktree', 'list', '--porcelain', '-z']);
+  if (!res.ok) {
+    return { listOk: false, locked: false, prunable: false };
+  }
+  const targetKey = normalizeComparablePath(worktreePath);
+  let currentPath: string | null = null;
+  let currentLocked = false;
+  let currentLockReason: string | undefined;
+  let currentPrunable = false;
+
+  const flush = (): RegisteredWorktreeInfo | null => {
+    if (currentPath && normalizeComparablePath(currentPath) === targetKey) {
+      return {
+        listOk: true,
+        locked: currentLocked,
+        lockReason: currentLockReason,
+        prunable: currentPrunable,
+      };
+    }
+    return null;
+  };
+
+  for (const token of res.stdout.split('\0')) {
+    if (token === '') {
+      const matched = flush();
+      if (matched) return matched;
+      currentPath = null;
+      currentLocked = false;
+      currentLockReason = undefined;
+      currentPrunable = false;
+      continue;
+    }
+    if (token.startsWith('worktree ')) {
+      currentPath = token.slice('worktree '.length);
+    } else if (token === 'locked') {
+      currentLocked = true;
+    } else if (token.startsWith('locked ')) {
+      currentLocked = true;
+      currentLockReason = token.slice('locked '.length).trim() || undefined;
+    } else if (token === 'prunable' || token.startsWith('prunable ')) {
+      currentPrunable = true;
+    }
+  }
+  return flush() ?? { listOk: true, locked: false, prunable: false };
+}
+
+function isWorktreeMetadataBroken(worktreePath: string, wtInfo: RegisteredWorktreeInfo): boolean {
+  if (!wtInfo.listOk || wtInfo.locked) return false;
+  const dotGitPath = join(worktreePath, '.git');
+  const dotGitStat = lstatSync(dotGitPath, { throwIfNoEntry: false });
+  if (!dotGitStat) return true;
+  if (dotGitStat.isDirectory()) return false;
+  if (!dotGitStat.isFile()) return true;
+
+  let raw = '';
+  try {
+    raw = readFileSync(dotGitPath, 'utf8');
+  } catch {
+    return true;
+  }
+  const match = /^gitdir:\s*(.+)$/m.exec(raw);
+  if (!match) return true;
+  const gitdir = resolve(worktreePath, match[1]!.trim());
+  if (existsSync(join(gitdir, 'locked'))) return false;
+  if (!existsSync(gitdir) || !existsSync(join(gitdir, 'gitdir'))) return true;
+  return wtInfo.prunable;
+}
+
 function resolveContainedWorktreePath(worktreesRoot: string, worktreePath: string, gitError?: string): string {
   const suffix = gitError ? ` (git error: ${gitError})` : '';
   const lst = lstatSync(worktreePath, { throwIfNoEntry: false });
@@ -104,6 +194,13 @@ export async function removeWorktreeDirectory(
   if (lst.isSymbolicLink()) {
     throw new Error(`Refusing to remove symlink worktree path: ${normalizedTarget}`);
   }
+
+  const wtInfo = await inspectRegisteredWorktree(mainRepoPath, normalizedTarget);
+  if (wtInfo.locked) {
+    const reasonSuffix = wtInfo.lockReason ? ` (${wtInfo.lockReason})` : '';
+    throw new Error(`Refusing to remove locked git worktree: ${normalizedTarget}${reasonSuffix}`);
+  }
+
   if (lst.isDirectory()) {
     safeUnlinkJunctionOrSymlink(join(normalizedTarget, 'node_modules'));
   }
@@ -111,6 +208,9 @@ export async function removeWorktreeDirectory(
   if (!lstatSync(normalizedTarget, { throwIfNoEntry: false })) return;
 
   const gitError = removed.ok ? '' : (removed.stderr.trim() || removed.stdout.trim());
+  if (!isWorktreeMetadataBroken(normalizedTarget, wtInfo)) {
+    throw new Error(gitError || `Failed to remove git worktree: ${normalizedTarget}`);
+  }
   const realTarget = resolveContainedWorktreePath(worktreesRoot, normalizedTarget, gitError);
   rmSync(realTarget, { recursive: true, force: true });
 }

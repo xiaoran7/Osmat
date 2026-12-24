@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复 `WorktreeSlotManager` 合并后清理失败覆写 `status` 为 `error`、泄漏 `ownerRunId` 租约与损坏 `.git` 指针导致槽位卡死的问题：`mergeSlotSerialized` 在 `commitAndMerge` 成功后立即持久化 `status: "merged"`、清空冲突与错误字段并释放租约，使清理失败后重试稳定返回 `ALREADY_MERGED`；`removeSlotSerialized` 对已合并或 `markStatus: "merged"` 槽位在卸载失败时保留 `merged` 状态并跳过 `restoreSlotLink`；在 `worktree-git-helpers.ts` 抽离 `removeWorktreeDirectory`，先解链 `node_modules` 联接/符号链接并尝试 `git worktree remove --force`，失败且目录仍在时经 `isPathInsideRoot` 与 `realpathSync.native` 严格校验受控根目录归属（拒绝根目录自身、目标符号链接及越界路径）后再回退 `rmSync`，随后执行 `git worktree prune`、删除 `osmat/slot/*` 分支并落库终态。
+- 修复 `WorktreeSlotManager` 合并后清理失败覆写 `status` 为 `error`、泄漏 `ownerRunId` 租约与损坏 `.git` 指针导致槽位卡死的问题：`mergeSlotSerialized` 在 `commitAndMerge` 成功后立即持久化 `status: "merged"`、清空冲突与错误字段并释放租约，使清理失败后重试稳定返回 `ALREADY_MERGED`；`removeSlotSerialized` 对已合并或 `markStatus: "merged"` 槽位在卸载失败时保留 `merged` 状态并跳过 `restoreSlotLink`；在 `worktree-git-helpers.ts` 抽离 `removeWorktreeDirectory`，在任何文件修改前通过 `git worktree list --porcelain -z` 识别并拒绝卸载被 `git worktree lock` 锁定的工作树，再解链 `node_modules` 联接/符号链接并尝试 `git worktree remove --force`，仅在确认 `.git` 指针/管理元数据缺失或损坏且通过 `isPathInsideRoot` 与 `realpathSync.native` 严格校验受控根目录归属（拒绝根目录自身、目标符号链接及越界路径）后才回退 `rmSync`，随后执行 `git worktree prune`、删除 `osmat/slot/*` 分支并落库终态。
 
 ### 2026-12-24 · Stitch Batch 6 审查整合
 
