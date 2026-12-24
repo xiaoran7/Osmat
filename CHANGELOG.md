@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固嵌入式 SQLite 启动与迁移（`product-sqlite.ts`、`product-sqlite-schema.ts`）：`migrateLegacyJsonIfNeeded` 在 `kv_store` 已记录 `legacy_json_migrated` 时直接短路返回并安全清理残留 `product-sessions.json`（删除失败时回退重命名），避免重复导入覆盖现网数据；统一归一化 `writeSessionFullSync`、`scheduleUpdateSessionMeta` 与 `writeCheckpointSync` 的可选绑定字段（空值合并为列默认值或 `null`），消除旧版残缺 JSON 迁移触发 `ERR_INVALID_ARG_TYPE`；将 `PRAGMA busy_timeout = 5000` 调整至 `PRAGMA journal_mode = WAL` 之前，避免短暂并发写锁导致启动在 1ms 内报 `database is locked`。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
