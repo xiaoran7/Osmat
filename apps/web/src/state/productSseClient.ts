@@ -671,7 +671,6 @@ export async function truncateProductSessionEntries(
   opts: { keepCount?: number; beforeEntryId?: string; afterEntryId?: string },
 ): Promise<PersistentChatSession | null> {
   if (mode === 'server-hub' || mode === 'android-standalone') {
-    if (mode === 'android-standalone') truncateAndroidSessionOverlay(sessionId, opts);
     const url = `${baseUrl}/v1/sessions/${encodeURIComponent(sessionId)}/truncate`;
     try {
       const res = await fetch(
@@ -687,6 +686,7 @@ export async function truncateProductSessionEntries(
       const data = (await res.json()) as { session?: Record<string, unknown> };
       if (!data.session) return null;
       if (mode === 'android-standalone') {
+        truncateAndroidSessionOverlay(sessionId, opts);
         const mapped = mapAndroidRecordToSession(data.session, readLocalJson(LS_PRODUCT_KEYS.androidOverlay, {}));
         syncAndroidSessionOverlay(mapped);
         return mapped;

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 单机模式（`android-standalone`）会话覆盖层同步竞态与陈旧覆盖：`createProductSession`、`updateProductSession`、`deleteProductSession` 与 `truncateProductSessionEntries` 改为仅在服务端确认后更新 `localStorage` 覆盖层，移除 `PATCH` 失败时回退 `fetchProductSession` 的静默兜底以确保失败即回滚并提示；`mapAndroidRecordToSession` 改为以服务端 `title`、`modelId`、`activeLeafId`（区分显式 `null` 与缺省）及 `agentId` 为准，并在 `syncAndroidSessionOverlay` 中持久化 `agentId`。
+
 - Android 构建门禁：将前端产物新鲜度校验从 `syncWebWorkbenchAssets.doFirst` 拆分为独立任务 `verifyWebWorkbenchAssetsFresh`（仅打包构建与显式调用执行，`outputs.upToDateWhen { false }`），并将监听范围扩展至 `apps/web/{src,public,package.json,index.html,vite.config.ts}` 与 `packages/{protocol,harness,mobile-bridge,plugins}/src`，避免增量打包跳过校验或遗漏上游源码改动，报错输出仓库相对路径。
 
 - Android WebView 回退与回环重启恢复：移除 `MainActivity.loadAssetFallback()` 中会触发 `file://` 模块脚本白屏的 `assets/web/index.html` 分支与死常量，统一直接渲染 `WebViewRecoveryHelper.buildFallbackHtml()` 恢复页；为 `OsmatKeepAliveService` 新增幂等线程安全的 `ensureLoopbackServerStarted()`，并在 `retryWorkbenchLoadFromBridge()` 通过来源校验且 `boundPort == 0` 时于非 UI 线程尝试重启回环服务再重载工作台。
