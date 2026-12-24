@@ -88,6 +88,24 @@ describe('standing assistants', () => {
     expect(request).toContain('周报每周五交');
   }, 30_000);
 
+  it('keeps scheduled runs as guarded as before when the conversation is replaced', async () => {
+    const bot = await create();
+    const mode = (sessionId: string) => hub.productStore.getSession(sessionId);
+    expect(mode(bot.sessionId)!.harnessMode).not.toBe('omo-guarded');
+    hub.productStore.updateSession(bot.sessionId, { harnessMode: 'omo-guarded', strengthProfile: 'weak-omo', effort: 'high', allowedTools: ['write_file'] });
+    await send('/v1/schedules', 'POST', { prompt: 'x', kind: 'every', schedule: '1h', target: 'session', sessionId: bot.sessionId });
+    const { data: { bot: second } } = await send(`/v1/bots/${bot.id}/session`, 'POST', {});
+    expect(mode(second.sessionId)).toMatchObject({ harnessMode: 'omo-guarded', strengthProfile: 'weak-omo', effort: 'high' });
+    expect(mode(second.sessionId)!.allowedTools).toBeUndefined();
+    expect(second.schedules).toMatchObject([{ enabled: true }]);
+
+    // The mode went with the deleted conversation, so its tasks wait for the user.
+    hub.productStore.deleteSession(second.sessionId);
+    const { data: { bot: third } } = await send(`/v1/bots/${bot.id}/session`, 'POST', {});
+    expect(third.schedules).toMatchObject([{ enabled: false }]);
+    expect((await send('/v1/schedules')).data.tasks).toMatchObject([{ sessionId: third.sessionId, enabled: false, nextRunAt: null }]);
+  }, 30_000);
+
   it('takes forgotten and moved memory out of later prompts of a conversation', async () => {
     const bot = await create();
     const remember = (content: string) => { toolCalls = [{ name: 'memory_manage', input: { action: 'add', target: 'MEMORY.md', content } }]; };

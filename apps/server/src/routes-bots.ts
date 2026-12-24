@@ -14,14 +14,14 @@ export function createBotService(options: OsmatProductRouteOptions, schedules: S
   const { productStore } = options;
   return new BotService({
     userMemory: { getState: () => productStore.getMemoryState(), mutate: (params) => productStore.mutateMemory(params) },
-    createSession: (name, { modelId, workspacePath }) => {
+    createSession: (name, { workspacePath, ...settings }) => {
       const workspace = resolveStrictRegisteredWorkspace(workspacePath ?? options.workspace.rootDir, options);
       if (!workspace) throw new BotError('这个工作区没有登记。');
-      return productStore.createSession({ title: name, workspacePath: workspace, modelId }).sessionId;
+      return productStore.createSession({ title: name, workspacePath: workspace, ...settings }).sessionId;
     },
     session: (sessionId) => {
-      const session = productStore.getSessionModelAndWorkspace(sessionId);
-      return session ? { ...session, running: Boolean(productStore.getActiveRun(sessionId)) } : null;
+      const settings = productStore.getSessionRunSettings(sessionId);
+      return settings ? { settings, running: Boolean(productStore.getActiveRun(sessionId)) } : null;
     },
     schedules: (sessionId) => schedules.list().filter((task) => task.sessionId === sessionId).map(({ id, name, enabled }) => ({ id, name, enabled })),
     retargetSchedules: (from, to) => schedules.retarget(from, to),

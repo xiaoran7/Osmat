@@ -35,7 +35,7 @@ import {
   cloneEntry, cloneSession, derivePreview, formatSessionExportMarkdown,
   maskSecretKey, mergeSeedSkills, normalizeProductSettings, searchHotSessionsInMemory, sessionToSummaryRow,
   stripCheckpointBlobs, summaryRowToSession, toPublicProductSettings,
-  type ActiveRunController, type ActiveRunSummary, type CreateSessionInput, type PendingRunApprovalState,
+  type ActiveRunController, type ActiveRunSummary, type CreateSessionInput, type PendingRunApprovalState, type SessionRunSettings,
   type PersistentChatSessionSummary, type ProductSettings, type ProductStoreOptions,
   type PublicProductSettings, type UpdateSessionPatch,
 } from './product-store-helpers.js';
@@ -375,9 +375,11 @@ export class ProductStore {
   }
 
   /** Null for an unknown conversation; never loads its entries. */
-  getSessionModelAndWorkspace(id: string): { modelId: string; workspacePath?: string } | null {
+  getSessionRunSettings(id: string): SessionRunSettings | null {
     const meta = this.sessionMeta.get(id.trim());
-    return meta ? { modelId: meta.modelId, workspacePath: meta.workspacePath } : null;
+    if (!meta) return null;
+    const { modelId, workspacePath, agentId, strengthProfile, effort, harnessMode, executionPlane } = meta;
+    return { modelId, workspacePath, agentId, strengthProfile, effort, harnessMode, executionPlane };
   }
 
   /** Undefined for an unknown conversation; never loads its entries. */

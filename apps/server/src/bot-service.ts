@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs
 import { join } from 'node:path';
 import { DeclarativeMemoryStore } from '@osmat/harness';
 import type { Bot, BotView, DeclarativeMemoryState, DeclarativeMemoryStorePort, MemoryMutationResult } from '@osmat/protocol';
+import type { SessionRunSettings } from './product-store-helpers.js';
 import { writeAtomicUtf8Sync } from './product-store-io.js';
 
 const MAX_BOTS = 30;
@@ -17,9 +18,9 @@ export class BotError extends Error {}
 export interface BotHost {
   /** Facts about the user, shared by every assistant. */
   userMemory: DeclarativeMemoryStorePort;
-  createSession(name: string, input: { modelId?: string; workspacePath?: string }): string;
+  createSession(name: string, input: Partial<SessionRunSettings>): string;
   /** Null once the conversation was deleted. */
-  session(sessionId: string): { modelId: string; workspacePath?: string; running: boolean } | null;
+  session(sessionId: string): { settings: SessionRunSettings; running: boolean } | null;
   schedules(sessionId: string): BotView['schedules'];
   /** Moves the scheduled tasks of a conversation to another one, or switches them off. */
   retargetSchedules(from: string, to: string | null): void;
@@ -74,16 +75,22 @@ export class BotService {
     return this.view(bot);
   }
 
-  /** Starts a new conversation; persona, memory and scheduled tasks carry over, the old conversation stays as an ordinary one. */
+  /**
+   * Starts a new conversation; persona, memory, run settings and scheduled tasks carry over, the old conversation stays as an ordinary one.
+   * When the old one was deleted its harness mode is unknown, so its tasks come along switched off.
+   */
   restart(id: string, input: Record<string, unknown>): BotView {
     const bot = this.require(id);
     const previous = bot.sessionId ? this.host.session(bot.sessionId) : null;
     if (previous?.running) throw new BotError('这个助手正在运行，请等它结束。');
     const given = this.sessionInput(input);
     const next = this.host.createSession(bot.name, {
-      modelId: given.modelId ?? previous?.modelId, workspacePath: given.workspacePath ?? previous?.workspacePath,
+      ...previous?.settings, ...(given.modelId ? { modelId: given.modelId } : {}), ...(given.workspacePath ? { workspacePath: given.workspacePath } : {}),
     });
-    if (bot.sessionId) this.host.retargetSchedules(bot.sessionId, next);
+    if (bot.sessionId) {
+      if (!previous) this.host.retargetSchedules(bot.sessionId, null);
+      this.host.retargetSchedules(bot.sessionId, next);
+    }
     const old = bot.sessionId;
     bot.sessionId = next;
     this.save();
@@ -150,7 +157,7 @@ export class BotService {
   private view(bot: Bot): BotView {
     const session = bot.sessionId ? this.host.session(bot.sessionId) : null;
     return {
-      ...bot, sessionId: session ? bot.sessionId : undefined, modelId: session?.modelId, workspacePath: session?.workspacePath, running: session?.running ?? false,
+      ...bot, sessionId: session ? bot.sessionId : undefined, modelId: session?.settings.modelId, workspacePath: session?.settings.workspacePath, running: session?.running ?? false,
       schedules: bot.sessionId ? this.host.schedules(bot.sessionId) : [], memory: this.memoryOf(bot).getState().memoryEntries,
     };
   }
