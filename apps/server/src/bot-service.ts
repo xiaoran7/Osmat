@@ -15,7 +15,7 @@ const MAX_PERSONA_CHARS = 8_000;
 export class BotError extends Error {}
 
 export interface BotHost {
-  /** What the user knows about themselves is shared by every assistant. */
+  /** Facts about the user, shared by every assistant. */
   userMemory: DeclarativeMemoryStorePort;
   createSession(name: string, input: { modelId?: string; workspacePath?: string }): string;
   /** Null once the conversation was deleted. */

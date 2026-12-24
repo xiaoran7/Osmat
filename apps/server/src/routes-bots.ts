@@ -19,8 +19,8 @@ export function createBotService(options: OsmatProductRouteOptions, schedules: S
       return productStore.createSession({ title: name, workspacePath: workspace, modelId }).sessionId;
     },
     session: (sessionId) => {
-      const session = productStore.getSession(sessionId);
-      return session ? { modelId: session.modelId, workspacePath: session.workspacePath, running: Boolean(productStore.getActiveRun(sessionId)) } : null;
+      const session = productStore.getSessionModelAndWorkspace(sessionId);
+      return session ? { ...session, running: Boolean(productStore.getActiveRun(sessionId)) } : null;
     },
     schedules: (sessionId) => schedules.list().filter((task) => task.sessionId === sessionId).map(({ id, name, enabled }) => ({ id, name, enabled })),
     retargetSchedules: (from, to) => schedules.retarget(from, to),

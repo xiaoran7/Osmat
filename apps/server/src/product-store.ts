@@ -374,6 +374,12 @@ export class ProductStore {
     return this.sessionMeta.get(id.trim())?.workspacePath;
   }
 
+  /** Null for an unknown conversation; never loads its entries. */
+  getSessionModelAndWorkspace(id: string): { modelId: string; workspacePath?: string } | null {
+    const meta = this.sessionMeta.get(id.trim());
+    return meta ? { modelId: meta.modelId, workspacePath: meta.workspacePath } : null;
+  }
+
   /** Undefined for an unknown conversation; never loads its entries. */
   getSessionEntryCount(id: string): number | undefined {
     return this.sessionMeta.get(id.trim())?.entryCount;
