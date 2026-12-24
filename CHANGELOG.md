@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 外观与背景工作室无障碍及韧性加固
+
+- 外观强调色单选组（`SettingsAppearanceSection`）补齐 roving `tabIndex`（仅选中项为 `0`，其余为 `-1`）与 `ArrowLeft`/`ArrowRight`/`Home`/`End` 键盘切选及焦点跟随。
+- 背景遮罩滑块（`SettingsBackgroundSheet`）新增 `disabled` 透传，在纯色（`none`）模式下真实禁用 `<input type="range">` 防止键盘误改。
+- 自定义图片/视频背景（`SettingsBackgroundSheet`、`DynamicBackdrop`）补齐 `onError` 失败态恢复（预览区展示双语 `role="alert"` 告警与一键移除按钮，主画布隐藏损坏媒体回退底色）及 `prefers-reduced-motion: reduce` 视频播放门控（关闭 `autoPlay`/`loop`、暂停视频并阻止 `visibilitychange` 自动恢复播放）。
+
 - 修复 Web 经 `OsmatAndroidBridge.postAlertNotification` 触发 Android 通知时丢弃 `meta.sessionId` 的问题：新增向后兼容的三参 `@JavascriptInterface` 重载与前端两参回退，使本地与 AgentHub 提醒按会话隔离 `PendingIntent`、命中当前前台会话改播提示音，并在通知 `extras` 写入 `osmat_session_id`；进入会话（`setFloatingSessionKey`）或恢复前台（`MainActivity.onResume`）时自动按会话清理活跃通知栏提醒（保护其他会话与常驻保活通知）。
 
 ### 2026-12-23 · 工作区隔离、错误透出与目录浏览加固
