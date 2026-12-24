@@ -526,6 +526,11 @@ export async function handleEmbeddedAgentHubRoute(
       return true;
     }
 
+    if (method === 'GET' && /^\/v3\/remote\/runners\/[^/]+\/desktop\/stream$/.test(safePath)) {
+      await agentHubClient.proxySseStream(req, res, forwardSearch, safePath);
+      return true;
+    }
+
     const localDirect = ctx.localRunnerDirect;
     const helloMatch = method === 'GET' ? /^\/v3\/remote\/runners\/([^/]+)\/hello$/.exec(safePath) : null;
     // Desktop opens this read alongside the ordinary gateway request. Never forward it upstream.

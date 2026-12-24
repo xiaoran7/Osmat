@@ -439,6 +439,7 @@ class AgentHubGatewayClient(
         clientOutput: OutputStream,
         loopbackHost: String,
         boundPort: Int,
+        desktopPath: String? = null,
     ) {
         val streamGeneration = activeSseConnections.currentGeneration()
         val cfg = configStore.getAgentHubConfig()
@@ -450,7 +451,8 @@ class AgentHubGatewayClient(
         }
         val cleanQuery = LoopbackHttpCodec.stripQueryParam(query, "osmat_token")
         val qs = if (cleanQuery.isBlank()) "" else "?$cleanQuery"
-        val targetUrl = "${validated.baseUrl}/v3/remote/stream$qs"
+        val targetUrl = "${validated.baseUrl}${desktopPath ?: "/v3/remote/stream"}$qs"
+        val contentType = if (desktopPath == null) "text/event-stream" else DESKTOP_STREAM_CONTENT_TYPE
         var conn: HttpURLConnection? = null
         var headersWritten = false
         try {
@@ -459,7 +461,7 @@ class AgentHubGatewayClient(
                 instanceFollowRedirects = false
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = SSE_READ_TIMEOUT_MS
-                setRequestProperty("Accept", "text/event-stream")
+                setRequestProperty("Accept", contentType)
                 setRequestProperty("Accept-Encoding", "identity")
                 setRequestProperty("Cache-Control", "no-cache")
                 if (!lastEventId.isNullOrBlank()) setRequestProperty("Last-Event-ID", lastEventId)
@@ -494,7 +496,11 @@ class AgentHubGatewayClient(
                 writeRawJson(clientOutput, code, wrapJsonOrError(errBody, false, "HTTP_$code"), loopbackHost, boundPort)
                 return
             }
-            val invalidSseErr = AgentHubResponseValidator.validateSseContentTypeErrorJson(conn.contentType)
+            val invalidSseErr = if (desktopPath == null) {
+                AgentHubResponseValidator.validateSseContentTypeErrorJson(conn.contentType)
+            } else {
+                DESKTOP_STREAM_UNSUPPORTED_JSON.takeUnless { conn.contentType.orEmpty().startsWith(contentType) }
+            }
             if (invalidSseErr != null) {
                 headersWritten = true
                 writeRawJson(clientOutput, 502, invalidSseErr, loopbackHost, boundPort)
@@ -503,7 +509,7 @@ class AgentHubGatewayClient(
             val replayEpoch = conn.getHeaderField("x-agenthub-replay-epoch")?.trim()?.takeIf { it.isNotEmpty() }
             val header = buildString {
                 append("HTTP/1.1 200 OK\r\n")
-                append("Content-Type: text/event-stream; charset=utf-8\r\n")
+                append("Content-Type: $contentType${if (desktopPath == null) "; charset=utf-8" else ""}\r\n")
                 append("Cache-Control: no-cache, no-transform\r\n")
                 append("Connection: keep-alive\r\n")
                 if (replayEpoch != null && !replayEpoch.contains('\r') && !replayEpoch.contains('\n')) {
@@ -527,7 +533,7 @@ class AgentHubGatewayClient(
             clientOutput.write(header.toByteArray(StandardCharsets.UTF_8))
             clientOutput.flush()
             BufferedInputStream(conn.inputStream).use { input ->
-                val buf = ByteArray(4096)
+                val buf = ByteArray(32 * 1024)
                 while (true) {
                     val n = input.read(buf)
                     if (n <= 0 || !activeSseConnections.isGenerationCurrent(streamGeneration)) break
@@ -586,6 +592,13 @@ class AgentHubGatewayClient(
     }
 
     companion object {
+        private const val DESKTOP_STREAM_CONTENT_TYPE = "application/octet-stream"
+        private const val DESKTOP_STREAM_UNSUPPORTED_JSON = """{"ok":false,"error":"desktop_stream_unsupported"}"""
+        private val DESKTOP_STREAM_PATH = Regex("/v3/remote/runners/[^/]+/desktop/stream")
+
+        fun isDesktopStream(method: String, path: String): Boolean =
+            method == "GET" && DESKTOP_STREAM_PATH.matches(path)
+
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val READ_TIMEOUT_MS = 20_000
         private const val LARGE_READ_TIMEOUT_MS = 30_000
