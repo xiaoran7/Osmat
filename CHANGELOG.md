@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Chat Completions 推理模型在非 OpenAI 供应商下的三处兼容缺陷：`packages/plugins/src/wire-sse-parsers.ts` 与 Android `PhoneDirectWireClient` 在 `delta.reasoning_content` 为空字符串 `""` 时回退读取 `delta.reasoning`（按 `length > 0`/`isNotEmpty()` 判定以保留合法空白分片）；`buildOpenAiCompletionsBody` 在 `msg.thinking` 为空时从 `msg.thinkingBlocks` 拼接非空 `thinking` 块回放为 `reasoning_content`（跳过 `redacted_thinking` 并继续对 OpenAI/Azure/Google 端点省略）；`isOpenAiReasoningModel` 改为仅按剥离末段 `/` 后的裸模型 ID 匹配 `o1`/`o3`/`o4`/`gpt-5`，使 DeepSeek/Qwen/Fireworks 等非 OpenAI 推理模型发送 `max_tokens` 而非 `max_completion_tokens`（同时保留 `reasoning_effort`）。
+
 - 加固 Android 内置 Termux 引导安装（`EmbeddedTermuxBootstrap`）：新增 `isAndroidOsAvailable()` 与 `Os.chmod`/`Os.symlink` 后置校验，避免 JVM 桩静默返回导致跳过 Java/NIO 回退；将 `usr` 先删后换替换为基于 `usr-backup` 的可回滚交换协议并支持启动期自动恢复遗留备份；交换前强制校验 `stagingDir` 中可执行 `bin/bash`/`bin/sh`，缺失时清理临时目录、保留既有 `usr` 并输出含归档名、ABI 与前缀路径的 `FAILED` 诊断；加固 `repairPackageScripts` 以安全解析 `cache` 目录、支持含空格/中文/Windows 盘符与冒号拼接多段路径的脚本重写（保留已加引号与用户自定义脚本）并捕获 `AtomicMoveNotSupportedException` 回退 `REPLACE_EXISTING`；补齐 `EmbeddedTermuxBootstrapEdgeCasesTest` 隔离临时目录回归单测。
 
 - 隔离浏览器控制加固（`control-browser`）：`probe()` 在复用在线上下文时排除临时探测页注册并在 `finally` 安全关闭，避免污染 `tabs` 与跳过标签页 ID；`tabs` 按标签页隔离已关闭与导航中异常（断连仍抛 `BROWSER_DISCONNECTED`）；`close`、`scroll(deltaY)` 与 `screenshot` 统一归类为结构化 `ControlBrowserError`（`ACTION_TIMEOUT` / `TAB_UNAVAILABLE` / `BROWSER_DISCONNECTED`）。

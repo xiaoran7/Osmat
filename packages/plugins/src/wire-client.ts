@@ -74,9 +74,9 @@ function supportsOpenAiReasoningContentField(modelId: string, endpointBase: stri
   return true;
 }
 
-function isOpenAiReasoningModel(modelId: string, reasoningFlag: boolean): boolean {
-  if (reasoningFlag) return true;
-  const bare = modelId.includes('/') ? modelId.slice(modelId.indexOf('/') + 1) : modelId;
+function isOpenAiReasoningModel(modelId: string): boolean {
+  const slash = modelId.lastIndexOf('/');
+  const bare = slash >= 0 ? modelId.slice(slash + 1) : modelId;
   return /^(o1|o3|o4|gpt-5)/i.test(bare.trim());
 }
 
@@ -421,10 +421,16 @@ export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<str
     } else if (msg.role === 'assistant') {
       if (msg.toolCalls && msg.toolCalls.length > 0) {
         const emitReasoningContent = supportsOpenAiReasoningContentField(request.model.id, request.endpointBase);
+        const reasoningContent =
+          msg.thinking ||
+          (msg.thinkingBlocks
+            ?.map((tb) => (tb.type === 'thinking' ? tb.thinking : ''))
+            .filter(Boolean)
+            .join('') ?? '');
         messages.push({
           role: 'assistant',
           content: msg.content || null,
-          ...(emitReasoningContent && msg.thinking ? { reasoning_content: msg.thinking } : {}),
+          ...(emitReasoningContent && reasoningContent ? { reasoning_content: reasoningContent } : {}),
           tool_calls: msg.toolCalls.map((tc) => ({
             id: tc.id,
             type: 'function',
@@ -467,7 +473,8 @@ export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<str
     })),
   );
 
-  const isReasoning = isOpenAiReasoningModel(request.model.id, request.model.reasoning);
+  const isOpenAiReasoning = isOpenAiReasoningModel(request.model.id);
+  const supportsReasoningEffort = request.model.reasoning || isOpenAiReasoning;
   const effort = request.effort;
   const maxOut = request.maxOutputTokens !== undefined && request.maxOutputTokens > 0 ? request.maxOutputTokens : undefined;
 
@@ -477,9 +484,9 @@ export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<str
     stream_options: { include_usage: true },
     messages,
     ...(tools.length > 0 ? { tools } : {}),
-    ...(isReasoning && effort && request.model.supportedEfforts.includes(effort) ? { reasoning_effort: effort } : {}),
+    ...(supportsReasoningEffort && effort && request.model.supportedEfforts.includes(effort) ? { reasoning_effort: effort } : {}),
     ...(maxOut !== undefined
-      ? (isReasoning ? { max_completion_tokens: maxOut } : { max_tokens: maxOut })
+      ? (isOpenAiReasoning ? { max_completion_tokens: maxOut } : { max_tokens: maxOut })
       : {}),
   };
 }

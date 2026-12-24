@@ -502,7 +502,7 @@ open class PhoneDirectWireClient(
                     if (firstChoice != null) st.sawAnyChatChoice = true
                     val delta = firstChoice?.get("delta").objOrNull()
                     if (delta != null) {
-                        (delta["reasoning_content"].strOrNull() ?: delta["reasoning"].strOrNull())?.let { st.emitThinking(it, trackReasoning = true) }
+                        (delta["reasoning_content"].strOrNull()?.takeIf(String::isNotEmpty) ?: delta["reasoning"].strOrNull())?.let { st.emitThinking(it, trackReasoning = true) }
                         delta["content"].strOrNull()?.let(st::emitText)
                         delta["refusal"].strOrNull()?.let(st::emitText)
                         val calls = delta["tool_calls"].arrOrNull()
