@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `mergeDedupedRemoteSessions`（`apps/server/src/local-runner-merge.ts`）跨 ID 合并优先级与代次同步缺陷：在 `liveSessions` 碰撞时引入 `remoteSessionPriorityScore` 优先级与 `incomingStale` 原子身份守卫（防止空闲预览覆盖运行中受控会话或产出混合 `hub_session_id` 行），并在碰撞与前置分支同步更新嵌套 `binding.host_generation`（空代次不覆盖既有值）。
+
 - 修复聊天视口贴底跟随误暂停：将 `DETAIL_CLICK_SELECTOR` 收窄至展开/折叠控件（`summary`、`button[aria-expanded]`）与工具活动标签（`.ah-activity-unified [role="tab"]`），新增 `shouldPauseFollowForClick` 辅助函数；点击代码块/思考/工具/后台任务卡片内的复制、换行、引用按钮或普通文本不再中断实时贴底跟随，垂直内层滚动暂停行为保持不变。
 
 - 修复 GNU/BSD 统一差异头部的制表符时间戳与引号路径解析（含 `/dev/null` 新增/删除状态判定、中文/空格路径及 `aggregateFileDiffs` 跨时间戳去重），移除 Markdown `diff` 代码块末行多余换行以保持框选与复制逐字节一致，并复用 `createCopyFeedbackController` 清理 `UnifiedDiffViewer` 复制反馈定时器。
