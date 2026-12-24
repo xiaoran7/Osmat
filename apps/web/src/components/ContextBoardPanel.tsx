@@ -60,7 +60,7 @@ export function ContextBoardPanel({ store, active }: { store: OsmatProductStore;
   const add = async (event: FormEvent) => {
     event.preventDefault();
     const session = store.activeSession;
-    if (await send('POST', '/cards', { title, body, workspacePath: session?.workspacePath, modelId: session?.modelId })) {
+    if (await send('POST', '/cards', { title, body, workspacePath: session?.workspacePath || store.selectedWorkspacePath, modelId: session?.modelId || store.selectedModelId })) {
       setTitle('');
       setBody('');
     }
