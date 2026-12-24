@@ -20,6 +20,35 @@ export type HistorySource = () => {
   alreadyPreviewed: Set<string>;
 };
 
+export function shouldWaitForInitialSnapshot(params: {
+  hasHistory: boolean;
+  hasPendingCmd: boolean;
+  bound: boolean;
+  sessionExecutionState?: string;
+  bindingExecutionState?: string;
+  isRunning: boolean;
+}): boolean {
+  if (params.hasHistory) return false;
+  return Boolean(
+    params.hasPendingCmd ||
+    params.bound ||
+    params.sessionExecutionState === 'connecting' ||
+    params.bindingExecutionState === 'connecting' ||
+    params.isRunning,
+  );
+}
+
+export function isAcceptedReceiptForTarget(
+  target: ActiveRemoteTarget | null,
+  runnerId: string,
+  receipt?: { status?: string; result?: { binding?: { hub_session_id?: string } } } | null,
+): boolean {
+  if (!target || target.runnerId !== runnerId || !receipt) return false;
+  const receiptHub = receipt.result?.binding?.hub_session_id;
+  if (receiptHub && receiptHub !== target.hubSessionId) return false;
+  return receipt.status === 'accepted' || receipt.status === 'succeeded';
+}
+
 export function hasLoadedHistory(events: readonly RemoteEventEnvelope[]) {
   return hasTranscriptContent(events) || events.some(frame => interruptedTurnIds(toCoreRemoteEvent(frame).payload.event).length > 0);
 }
