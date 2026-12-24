@@ -166,7 +166,17 @@ jobs:
 
       - name: Run Windows Rust workspace tests
         working-directory: apps/desktop-win
-        run: npm run test:rust
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'test-rust.log'
+          npm run test:rust 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Get-Content $log | Select-String -Pattern 'error(\[|:)|FAILED|panicked at|assertion|test result:' | Select-Object -Last 20 | ForEach-Object {
+              Write-Output "::error::$($_.Line)"
+            }
+            exit $code
+          }
 
   ci-gate:
     name: CI Gate
