@@ -14,6 +14,11 @@ import {
   resolveGatewaySnapshotFeedback,
 } from '../src/state/agentHubGatewayFeedback';
 import { readSessionSnapshots } from '../src/state/agentHubSnapshot';
+import * as productApiClient from '../src/state/productApiClient';
+import {
+  formatAgentHubSignInMessage,
+  signInAgentHubGateway,
+} from '../src/state/productConfigActions';
 
 const remoteRunner: RemoteRunnerInfo = {
   id: 'workstation-b',
@@ -258,5 +263,54 @@ describe('AgentHub structured cloud error metadata & gateway feedback', () => {
     expect(src).toContain("import { resolveGatewaySnapshotFeedback } from './agentHubGatewayFeedback'");
     expect(src).toContain('globalCursorRef.current = feedback.nextGlobalCursor');
     expect(src).toContain('snapshotCursorRef.current = feedback.nextSnapshotCursor');
+  });
+
+  it('surfaces localized runnerBinding failure warnings in signInAgentHubGateway while preserving normal success messages', async () => {
+    expect(formatAgentHubSignInMessage({ attempted: true, bound: false, reason: 'RUNNER_NOT_RUNNING' }, false)).toContain('RUNNER_NOT_RUNNING');
+    expect(formatAgentHubSignInMessage({ attempted: true, bound: false, reason: 'RUNNER_NOT_RUNNING' }, false)).toContain('重新绑定');
+    expect(formatAgentHubSignInMessage({ attempted: true, bound: false, reason: 'RUNNER_PORT_CONFLICT' }, true)).toContain('RUNNER_PORT_CONFLICT');
+    expect(formatAgentHubSignInMessage({ attempted: true, bound: false }, true)).toContain('local runner binding failed');
+    expect(formatAgentHubSignInMessage({ attempted: true, bound: true }, false)).toBe('已登录 AgentHub 网关');
+    expect(formatAgentHubSignInMessage(undefined, true)).toBe('Signed in to AgentHub Gateway');
+
+    vi.spyOn(productApiClient, 'getActiveConnectionInfo').mockReturnValue({
+      mode: 'server-hub',
+      hubOrigin: 'http://127.0.0.1:4390',
+      androidOrigin: null,
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            ok: true,
+            runnerBinding: { attempted: true, bound: false, reason: 'RUNNER_BIND_UNREACHABLE' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            ok: true,
+            runnerBinding: { attempted: true, bound: true, alreadyBound: false, deviceId: 'dev-1' },
+          }),
+        ),
+    );
+
+    const warnRes = await signInAgentHubGateway({
+      baseUrl: 'https://hub.example.test',
+      email: 'alice@example.test',
+      password: 'secret',
+      isEn: false,
+    });
+    expect(warnRes.ok).toBe(true);
+    expect(warnRes.message).toContain('RUNNER_BIND_UNREACHABLE');
+    expect(warnRes.message).toContain('重新绑定');
+
+    const okRes = await signInAgentHubGateway({
+      baseUrl: 'https://hub.example.test',
+      email: 'alice@example.test',
+      password: 'secret',
+      isEn: true,
+    });
+    expect(okRes).toEqual({ ok: true, message: 'Signed in to AgentHub Gateway' });
   });
 });

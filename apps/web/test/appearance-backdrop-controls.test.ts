@@ -372,3 +372,94 @@ describe('Custom media onError wiring and prefers-reduced-motion video gating', 
     }
   });
 });
+
+describe('SettingsAppearanceSection Pure Black backdrop conflict toasts', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function invokePureBlackToggle(opts: {
+    locale: 'zh' | 'en';
+    themeMode: 'light' | 'dark';
+    bgMode: OsmatUiPreferences['background']['mode'];
+    nextOn: boolean;
+  }) {
+    let currentPrefs = makePrefs({
+      pureBlack: !opts.nextOn,
+      background: { ...DEFAULT_UI_PREFS.background, mode: opts.bgMode },
+    });
+    const toasts: string[] = [];
+    vi.stubGlobal('document', {
+      documentElement: { dataset: { theme: opts.themeMode } },
+    });
+
+    let tree: ReactNode = null;
+    function Inspector() {
+      tree = SettingsAppearanceSection({
+        themeMode: opts.themeMode,
+        onThemeModeChange: () => {},
+        prefs: currentPrefs,
+        updateUiPrefs: (updater) => {
+          currentPrefs = updater(currentPrefs);
+        },
+        customMediaObjectUrl: '',
+        setCustomMediaObjectUrl: () => {},
+        onToast: (msg) => { toasts.push(msg); },
+      });
+      return null;
+    }
+
+    renderToStaticMarkup(
+      createElement(I18nProvider, { locale: opts.locale, setLocale: () => {} }, createElement(Inspector)),
+    );
+
+    const switchRows = collectElements(
+      tree,
+      (el) => typeof el.props.onChange === 'function' && typeof el.props.checked === 'boolean',
+    );
+    expect(switchRows).toHaveLength(1);
+    (switchRows[0]!.props.onChange as (on: boolean) => void)(opts.nextOn);
+    return { currentPrefs, toasts };
+  }
+
+  it('emits backdrop-conflict toast in Dark Mode when background.mode !== none without mutating backdrop', () => {
+    const enRes = invokePureBlackToggle({ locale: 'en', themeMode: 'dark', bgMode: 'preset', nextOn: true });
+    expect(enRes.currentPrefs.pureBlack).toBe(true);
+    expect(enRes.currentPrefs.background.mode).toBe('preset');
+    expect(enRes.toasts).toEqual(['Enabled — takes effect after switching Background to Solid']);
+
+    const zhRes = invokePureBlackToggle({ locale: 'zh', themeMode: 'dark', bgMode: 'default', nextOn: true });
+    expect(zhRes.currentPrefs.pureBlack).toBe(true);
+    expect(zhRes.currentPrefs.background.mode).toBe('default');
+    expect(zhRes.toasts).toEqual(['已开启，将背景切换为纯色后生效']);
+  });
+
+  it('emits combined toast in Light Mode when background.mode !== none without mutating backdrop', () => {
+    const enRes = invokePureBlackToggle({ locale: 'en', themeMode: 'light', bgMode: 'preset', nextOn: true });
+    expect(enRes.currentPrefs.pureBlack).toBe(true);
+    expect(enRes.currentPrefs.background.mode).toBe('preset');
+    expect(enRes.toasts).toEqual(['Enabled — takes effect in Dark Mode with a Solid background']);
+
+    const zhRes = invokePureBlackToggle({ locale: 'zh', themeMode: 'light', bgMode: 'media', nextOn: true });
+    expect(zhRes.currentPrefs.pureBlack).toBe(true);
+    expect(zhRes.currentPrefs.background.mode).toBe('media');
+    expect(zhRes.toasts).toEqual(['已开启，切换深色模式并将背景设为纯色后生效']);
+  });
+
+  it('emits dark-mode toast in Light Mode with Solid background and stays silent in Dark Mode with Solid or toggle-off', () => {
+    const lightSolid = invokePureBlackToggle({ locale: 'en', themeMode: 'light', bgMode: 'none', nextOn: true });
+    expect(lightSolid.currentPrefs.pureBlack).toBe(true);
+    expect(lightSolid.toasts).toEqual(['Enabled — takes effect in Dark Mode']);
+
+    const darkSolid = invokePureBlackToggle({ locale: 'en', themeMode: 'dark', bgMode: 'none', nextOn: true });
+    expect(darkSolid.currentPrefs.pureBlack).toBe(true);
+    expect(darkSolid.toasts).toEqual([]);
+
+    const turnOff = invokePureBlackToggle({ locale: 'zh', themeMode: 'light', bgMode: 'preset', nextOn: false });
+    expect(turnOff.currentPrefs.pureBlack).toBe(false);
+    expect(turnOff.currentPrefs.background.mode).toBe('preset');
+    expect(turnOff.toasts).toEqual([]);
+  });
+});
+

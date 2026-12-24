@@ -160,7 +160,9 @@ export function shouldRejectRegressiveBackgroundSnapshot(
   if (markers.latestTurn && afterTailTurn && afterTailTurn !== markers.latestTurn && markers.knownTurns.has(afterTailTurn)) {
     return true;
   }
-  const afterLatestMessageId = after.findLast(item => isMessageItem(item) && typeof item?.id === 'string' && item.id)?.id;
+  const afterTailMessage = after.findLast(item => isMessageItem(item));
+  const afterLatestMessageId =
+    typeof afterTailMessage?.id === 'string' && afterTailMessage.id ? afterTailMessage.id : undefined;
   if (markers.latestMessageId && afterLatestMessageId &&
       afterLatestMessageId !== markers.latestMessageId && markers.knownMessageIds.has(afterLatestMessageId)) {
     return true;
