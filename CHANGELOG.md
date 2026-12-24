@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复全局命令面板（`Ctrl+K`）分组连续性：`filterPaletteEntries` 按 `PALETTE_GROUP_ORDER`（`remote`/`pages`/`actions`/`sessions`/`skills`）分桶输出并将 `ah-sidebar`（`Alt+1`）归入 `pages`，消除本地存在会话时重复渲染 `会话` / `Sessions` 分组标题的问题，并补充中英文回归测试。
+
 - Android 安全审批加固：调整 `OnDeviceAgentHelpers.evaluateToolApproval` 顺序，在检查 `sessionAllowedTools` 前先匹配 `HIGH_RISK_SHELL_RE`（`full`/`bypass` 策略仍免审），并在 `OnDeviceAgentRunner.runGuardedToolCall` 中禁止 `HIGH_RISK_SHELL_APPROVAL` 的 `allowInSession` 将工具写入会话白名单；补齐 `AndroidApprovalScopingTest` 回归单测。
 
 ### 2026-12-23 · 远端会话"连接中"卡死与工作站回执收敛

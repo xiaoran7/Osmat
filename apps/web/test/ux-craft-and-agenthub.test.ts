@@ -582,6 +582,13 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
     expect(defaultFiltered.filter((e) => e.capBucket === 'remoteSessions')).toHaveLength(MAX_REMOTE_SESSION_RESULTS);
     expect(defaultFiltered.filter((e) => e.capBucket === 'localSessions')).toHaveLength(MAX_LOCAL_SESSION_RESULTS);
     expect(defaultFiltered.some((e) => e.id === 'ah-sidebar')).toBe(true);
+    const groupRuns = defaultFiltered.reduce<string[]>((acc, item) => {
+      if (acc[acc.length - 1] !== item.group) acc.push(item.group);
+      return acc;
+    }, []);
+    expect(groupRuns).toEqual(['remote', 'sessions']);
+    expect(defaultFiltered[MAX_REMOTE_SESSION_RESULTS]?.id).toBe('ah-sidebar');
+    expect(defaultFiltered[MAX_REMOTE_SESSION_RESULTS + 1]?.id).toBe('sess-local-01');
 
     expect(filterPaletteEntries(entries, 'AuditSession-20').map((e) => e.id)).toEqual(['sess-local-20']);
     expect(filterPaletteEntries(entries, 'RemoteSession-12').map((e) => e.id)).toEqual(['ah-sess-r1-h12']);
@@ -655,7 +662,13 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
       ),
     });
 
+    const extractGroupLabels = (html: string) =>
+      Array.from(html.matchAll(/<div class="cmdk-group-label">([^<]+)<\/div>/g), (m) => m[1]);
+
     const en = renderModals('en');
+    const enGroups = extractGroupLabels(en.paletteHtml);
+    expect(enGroups).toEqual(['AgentHub', 'Pages', 'Actions', 'Sessions', 'Skills']);
+    expect(new Set(enGroups).size).toBe(enGroups.length);
     expect(en.paletteHtml).not.toMatch(/[\u4e00-\u9fff]/);
     expect(en.paletteHtml).toContain('Command Palette');
     expect(en.paletteHtml).toContain('Remote session: RemoteBuild-01');
@@ -672,6 +685,9 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
     expect(MESSAGES.en.checkpointsDiffRetry).toBe('Failed to load diffs. Click to retry.');
 
     const zh = renderModals('zh');
+    const zhGroups = extractGroupLabels(zh.paletteHtml);
+    expect(zhGroups).toEqual(['AgentHub', '页面', '操作', '会话', '技能']);
+    expect(new Set(zhGroups).size).toBe(zhGroups.length);
     expect(zh.paletteHtml).toContain('全局命令面板');
     expect(zh.paletteHtml).toContain('远端会话：RemoteBuild-01');
     expect(zh.paletteHtml).toContain('已置顶');
@@ -682,5 +698,24 @@ describe('@osmat/web v2.5.0 UX craft & first-class AgentHub', () => {
     expect(zh.checkpointsHtml).toContain('正在加载文件差异…');
     expect(zh.checkpointsHtml).toContain('一键回滚文件');
     expect(MESSAGES.zh.checkpointsDiffRetry).toBe('差异加载失败，点击重试');
+
+    const emptySessionsHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(CommandPaletteModal, {
+          store: { ...mockStore, sessions: [] } as unknown as OsmatProductStore,
+          agentHub: mockAgentHub,
+          themeMode: 'light',
+          onOpenAgentHubSidebar: () => {},
+          onOpenSettingsUsage: () => {},
+          onOpenSettingsRunner: () => {},
+          onOpenRemoteSession: () => {},
+          onToggleQuickTheme: () => {},
+        }),
+      ),
+    );
+    expect(extractGroupLabels(emptySessionsHtml)).toEqual(['AgentHub', 'Pages', 'Actions', 'Skills']);
+    expect(emptySessionsHtml).toContain('Alt+1');
   });
 });
