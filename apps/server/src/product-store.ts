@@ -499,7 +499,7 @@ export class ProductStore {
     const source = this.getOrLoadSessionRef(sessionId.trim());
     if (!source) return undefined;
     const explicitEntryId = entryId?.trim() || undefined;
-    const sourceEffectiveLeafId = resolveEffectiveSessionLeafId(source.entries, source.activeLeafId);
+    const effectiveLeafId = resolveEffectiveSessionLeafId(source.entries, source.activeLeafId);
     let sliced: SessionTreeEntry[];
     let resolvedEntryId: string | undefined;
     let branchedActiveLeafId: string | null | undefined;
@@ -513,13 +513,13 @@ export class ProductStore {
       sliced = [];
       branchedActiveLeafId = null;
     } else {
-      const activeSliced = sourceEffectiveLeafId ? sliceEntriesUpToBranch(source.entries, sourceEffectiveLeafId) : [];
+      const activeSliced = effectiveLeafId ? sliceEntriesUpToBranch(source.entries, effectiveLeafId) : [];
       sliced = activeSliced ?? [];
-      resolvedEntryId = activeSliced ? (sourceEffectiveLeafId ?? undefined) : undefined;
+      resolvedEntryId = activeSliced ? (effectiveLeafId ?? undefined) : undefined;
       branchedActiveLeafId = resolvedEntryId;
     }
-    const copyFallbackTodos =
-      source.activeLeafId !== null && resolvedEntryId !== undefined && resolvedEntryId === sourceEffectiveLeafId;
+    const copyFallbackTodos = source.activeLeafId !== null
+      && (effectiveLeafId !== null ? resolvedEntryId === effectiveLeafId : source.entries.length === 0);
     const branchTodos = resolveBranchTodos(source.entries, resolvedEntryId ?? null, copyFallbackTodos ? source.todos : []);
     return this.createSession({
       title: newTitle?.trim() || `${source.title} (分支)`,

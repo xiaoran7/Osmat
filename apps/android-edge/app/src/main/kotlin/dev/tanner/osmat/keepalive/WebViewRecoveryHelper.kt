@@ -3,6 +3,7 @@ package dev.tanner.osmat.keepalive
 import android.os.Handler
 import android.os.Looper
 import android.webkit.WebView
+import androidx.lifecycle.Lifecycle
 import kotlinx.serialization.json.JsonPrimitive
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -77,6 +78,18 @@ internal object WebViewRecoveryHelper {
         if (effectiveCount >= MAX_CONSECUTIVE_RECOVERIES) return false
         return lastRecoveryAtMs <= 0L || (nowMs - lastRecoveryAtMs) >= RECOVERY_COOLDOWN_MS
     }
+
+    fun resolveRecoverySessionKey(
+        pendingDeepLinkSessionKey: String?,
+        floatingSessionKey: String?,
+        activeSessionKey: String?,
+    ): String? = listOf(pendingDeepLinkSessionKey, floatingSessionKey, activeSessionKey)
+        .firstNotNullOfOrNull { it?.trim()?.takeIf(String::isNotEmpty) }
+
+    fun shouldPauseRecoveredWebView(
+        lifecycleState: Lifecycle.State,
+        showingFloatingSession: Boolean,
+    ): Boolean = !lifecycleState.isAtLeast(Lifecycle.State.STARTED) && !showingFloatingSession
 
     fun buildFallbackHtml(serverVersion: String = LoopbackControlServer.SERVER_VERSION): String {
         val safeVer = serverVersion
