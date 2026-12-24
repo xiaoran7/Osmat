@@ -367,7 +367,7 @@ export async function handleOsmatProductRoute(
       ? rawBodyKey
       : clearApiKey
         ? ''
-        : profileSavedKey
+        : profileSavedKey !== undefined
           ? profileSavedKey
           : sameOriginWithPrimary && saved.upstreamApiKey
             ? saved.upstreamApiKey

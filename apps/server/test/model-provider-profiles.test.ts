@@ -171,4 +171,127 @@ describe('Server model provider profiles persistence, migration & probe', () => 
       await srv.shutdown();
     }
   });
+
+  it('does not fall back to active or plugin credentials when probing a specified same-origin profile without a key', async () => {
+    const wsDir = makeTempDir('osmat-profiles-probe-isolation-');
+    const seenRequests: Array<{ url: string; auth: string | null }> = [];
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const auth = new Headers(init?.headers).get('authorization');
+      seenRequests.push({ url, auth });
+      if (!auth) {
+        return new Response(JSON.stringify({ error: { message: 'Missing authorization' } }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({ data: [{ id: 'selfhosted-model', owned_by: 'custom' }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+
+    const srv = createOsmatServer({
+      workspaceRoot: wsDir,
+      autoStartRunner: false,
+      skipAdbProbe: true,
+      fetchImpl: fakeFetch,
+    });
+
+    try {
+      const { url } = await srv.start(0, '127.0.0.1');
+      const sharedOriginBase = 'https://llm.internal.example.com/v1';
+
+      // Configure active profile A (with key) and profile B (same origin, no key)
+      const saveRes = await fetch(`${url}/v1/product/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          modelProfiles: [
+            {
+              id: 'prof_a_with_key',
+              name: 'SelfHosted Keyed',
+              presetId: 'custom',
+              baseUrl: sharedOriginBase,
+              apiKey: 'sk-selfhosted-profile-a-9999',
+              defaultModelId: 'selfhosted-model',
+            },
+            {
+              id: 'prof_b_no_key',
+              name: 'SelfHosted Public',
+              presetId: 'custom',
+              baseUrl: sharedOriginBase,
+              apiKey: '',
+              defaultModelId: 'selfhosted-model',
+            },
+          ],
+          activeModelProfileId: 'prof_a_with_key',
+        }),
+      });
+      expect(saveRes.status).toBe(200);
+
+      // 1. Probing profile B (no key) must NOT inherit active profile A's key
+      const probeBRes = await fetch(`${url}/v1/models/probe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: sharedOriginBase,
+          profileId: 'prof_b_no_key',
+        }),
+      });
+      expect(probeBRes.status).toBe(502);
+      expect(seenRequests.at(-1)).toEqual({
+        url: 'https://llm.internal.example.com/v1/models',
+        auth: null,
+      });
+
+      // 2. Probing an unknown profileId on the same origin must also NOT fall back to active key
+      const probeUnknownRes = await fetch(`${url}/v1/models/probe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: sharedOriginBase,
+          profileId: 'prof_unknown',
+        }),
+      });
+      expect(probeUnknownRes.status).toBe(502);
+      expect(seenRequests.at(-1)).toEqual({
+        url: 'https://llm.internal.example.com/v1/models',
+        auth: null,
+      });
+
+      // 3. Probing profile B with an explicit override apiKey uses that explicit key
+      const probeBExplicitRes = await fetch(`${url}/v1/models/probe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: sharedOriginBase,
+          profileId: 'prof_b_no_key',
+          apiKey: 'sk-explicit-override-1234',
+        }),
+      });
+      expect(probeBExplicitRes.status).toBe(200);
+      expect(seenRequests.at(-1)).toEqual({
+        url: 'https://llm.internal.example.com/v1/models',
+        auth: 'Bearer sk-explicit-override-1234',
+      });
+
+      // 4. Legacy probe without profileId still falls back to active profile A's same-origin key
+      const probeLegacyRes = await fetch(`${url}/v1/models/probe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: sharedOriginBase,
+        }),
+      });
+      expect(probeLegacyRes.status).toBe(200);
+      expect(seenRequests.at(-1)).toEqual({
+        url: 'https://llm.internal.example.com/v1/models',
+        auth: 'Bearer sk-selfhosted-profile-a-9999',
+      });
+    } finally {
+      await srv.shutdown();
+    }
+  });
 });

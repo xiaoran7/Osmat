@@ -296,9 +296,9 @@ export function resolveProfileApiKeyForProbe(params: {
   profileId?: string;
   effectiveBase: string;
   hasSameOrigin: (a: string, b: string) => boolean;
-}): string {
+}): string | undefined {
   const id = cleanLine(params.profileId);
-  if (!id) return '';
+  if (!id) return undefined;
   const profile = params.profiles.find((p) => p.id === id);
   if (!profile || !profile.apiKey.trim()) return '';
   if (profile.baseUrl && !params.hasSameOrigin(params.effectiveBase, profile.baseUrl)) {

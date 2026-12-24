@@ -285,7 +285,7 @@ export function SettingsModelConfigSubView({
       const outcome = await probeEndpointModels({
         baseUrl: upstreamUrlDraft.trim(),
         apiKey: clearStoredKey ? '' : upstreamKeyDraft.trim(),
-        clearApiKey: clearStoredKey,
+        clearApiKey: clearStoredKey || (isNewDraft && !upstreamKeyDraft.trim()),
         savedMaskedKey: effectiveMaskedKey,
         profileId: !isNewDraft ? editingProfileId : undefined,
         signal,
@@ -322,7 +322,7 @@ export function SettingsModelConfigSubView({
       const result = await testModelProviderConnection({
         baseUrl: upstreamUrlDraft.trim(),
         apiKey: clearStoredKey ? '' : upstreamKeyDraft.trim(),
-        clearApiKey: clearStoredKey,
+        clearApiKey: clearStoredKey || (isNewDraft && !upstreamKeyDraft.trim()),
         savedMaskedKey: effectiveMaskedKey,
         profileId: !isNewDraft ? editingProfileId : undefined,
         apiKeyOptional: currentPreset.apiKeyOptional,
