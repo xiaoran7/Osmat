@@ -20,6 +20,10 @@ export function leadRunLimits(service: TeamService | undefined, sessionId: strin
   return own?.team.leadOnly && own.member.role === 'coordinator' ? { context: LEAD_CONTEXT, toolNames: LEAD_TOOLS } : null;
 }
 
+const MAX_REPLY_CHARS = 8_000;
+const clipReply = (reply: string): string => reply.length <= MAX_REPLY_CHARS ? reply
+  : `${reply.slice(0, MAX_REPLY_CHARS)}\n[Truncated: ${reply.length - MAX_REPLY_CHARS} more characters. Ask the member for the rest.]`;
+
 /** Answers on the conversation's current branch, without progress notes beside tool calls and failed turns. */
 export function finalReplies(session: { entries: SessionTreeEntry[]; activeLeafId?: string | null } | null | undefined, limit: number): string[] {
   if (!session) return [];
@@ -138,7 +142,7 @@ export function buildTeamToolsRuntime(
             result = { status, runsLeft, members: members.map(({ name, role, state }) => ({ name, role, state })), posts };
             break;
           }
-          case 'transcript': result = { replies: service.replies(member().team.id, text('name'), 3).map((reply) => reply.slice(0, 8_000)) }; break;
+          case 'transcript': result = { replies: service.replies(member().team.id, text('name'), 3).map(clipReply) }; break;
           case 'stop': service.stopMember(coordinator(), text('name')); result = {}; break;
           case 'end': service.end(coordinator()); result = {}; break;
           default: throw new TeamError(`不支持的操作 "${String(input.action)}"。`);
