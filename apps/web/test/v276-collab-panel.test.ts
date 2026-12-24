@@ -272,6 +272,7 @@ describe('ContextCollabPanel & Right Sidebar Collaboration Integration', () => {
     const afterMergeTree = ContextCollabPanel({ store });
     const html = renderToStaticMarkup(createElement('div', null, afterMergeTree));
 
+    expect(html).toContain('Rebase onto main conflicted on: src/auth.ts.');
     expect(html).toContain('查看冲突意图 (1)');
     expect(html).toContain('[Merged deadbeef] Slot 1 OAuth2 — Preserve PKCE');
     expect(html).toContain('在槽位内执行 <code>git merge main</code> 解决冲突后，再次点击顺序合并');

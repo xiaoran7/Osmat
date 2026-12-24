@@ -10,11 +10,12 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   statSync,
   symlinkSync,
   unlinkSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import type {
   FileChangeLedgerEntry,
   WorkspaceDecisionRecord,
@@ -24,6 +25,7 @@ import type {
 } from '@osmat/protocol';
 import { matchesCollabGlob, normalizeCollabRelPath } from '@osmat/harness';
 import type { SqliteDatabaseLike } from './product-sqlite-schema.js';
+import { createProtectedDataDirContext, resolveJailedWorkspacePath } from './workspace-jail.js';
 
 const DEFAULT_INCLUDE_FILES = ['.env', '.env.local'];
 const MAX_INCLUDE_FILE_BYTES = 2 * 1024 * 1024;
@@ -112,33 +114,39 @@ export function sanitizeBranchSlug(raw: string): string {
 }
 
 export function copyWorktreeIncludes(mainRepoPath: string, worktreePath: string): string[] {
-  const includeFile = join(mainRepoPath, '.worktreeinclude');
+  let realMainRepo: string;
+  let realWorktree: string;
+  try {
+    realMainRepo = realpathSync.native(mainRepoPath);
+    realWorktree = realpathSync.native(worktreePath);
+  } catch {
+    return [];
+  }
+  const dataDirCtx = createProtectedDataDirContext();
   let candidates: string[] = [...DEFAULT_INCLUDE_FILES];
-  if (existsSync(includeFile)) {
-    try {
+  try {
+    const { absPath: includeFile } = resolveJailedWorkspacePath(realMainRepo, '.worktreeinclude', dataDirCtx);
+    const includeLst = lstatSync(includeFile, { throwIfNoEntry: false });
+    if (includeLst?.isFile() && includeLst.size <= MAX_INCLUDE_FILE_BYTES) {
       const raw = readFileSync(includeFile, 'utf8');
       const custom = raw
         .split(/\r?\n/)
         .map((l) => l.trim())
         .filter((l) => l.length > 0 && !l.startsWith('#'));
       if (custom.length > 0) candidates = custom;
-    } catch { /* fallback */ }
-  }
+    }
+  } catch { /* fallback */ }
+
   const copied: string[] = [];
   for (const relRaw of candidates) {
     const cleanRel = normalizeCollabRelPath(relRaw);
-    if (!cleanRel || cleanRel.includes('..') || cleanRel.startsWith('.git/') || cleanRel === '.git' || isAbsolute(cleanRel)) {
-      continue;
-    }
-    const src = resolve(mainRepoPath, cleanRel);
-    const relCheck = relative(mainRepoPath, src);
-    if (!relCheck || relCheck.startsWith('..') || isAbsolute(relCheck)) continue;
-    if (!existsSync(src)) continue;
+    if (!cleanRel || cleanRel.includes('..') || isAbsolute(cleanRel)) continue;
     try {
-      const lst = lstatSync(src);
-      if (lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_INCLUDE_FILE_BYTES) continue;
-      const dst = resolve(worktreePath, cleanRel);
-      if (existsSync(dst)) continue;
+      const { absPath: src } = resolveJailedWorkspacePath(realMainRepo, cleanRel, dataDirCtx);
+      const lst = lstatSync(src, { throwIfNoEntry: false });
+      if (!lst || lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_INCLUDE_FILE_BYTES) continue;
+      const { absPath: dst } = resolveJailedWorkspacePath(realWorktree, cleanRel, dataDirCtx);
+      if (lstatSync(dst, { throwIfNoEntry: false })) continue;
       mkdirSync(dirname(dst), { recursive: true });
       copyFileSync(src, dst);
       copied.push(cleanRel);

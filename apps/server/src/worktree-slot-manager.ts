@@ -154,6 +154,17 @@ export class WorktreeSlotManager {
     return row ? rowToSlot(row) : null;
   }
 
+  isRunnableSlot(slot: WorktreeSlotRecord | null | undefined): slot is WorktreeSlotRecord {
+    if (!slot) return false;
+    if (slot.status !== 'active' && slot.status !== 'conflict') return false;
+    return existsSync(slot.worktreePath) && existsSync(join(slot.worktreePath, '.git'));
+  }
+
+  getActiveSlot(slotId: string): WorktreeSlotRecord | null {
+    const slot = this.getSlot(slotId);
+    return this.isRunnableSlot(slot) ? slot : null;
+  }
+
   findSlotByWorktreePath(rawPath: string): WorktreeSlotRecord | null {
     const target = resolve(rawPath);
     const norm = process.platform === 'win32' ? target.toLowerCase() : target;
@@ -283,13 +294,10 @@ export class WorktreeSlotManager {
 
   async inspectSlotChanges(slot: WorktreeSlotRecord): Promise<WorktreeSlotRecord> {
     if (!existsSync(slot.worktreePath)) {
-      const updated: WorktreeSlotRecord = {
-        ...slot,
-        status: slot.status === 'merged' ? 'merged' : 'removed',
-        updatedAt: new Date().toISOString(),
-      };
-      this.saveSlot(updated);
-      return updated;
+      this.db
+        .prepare("UPDATE worktree_slots SET status = 'removed', updated_at = ? WHERE slot_id = ? AND status NOT IN ('merged', 'removed')")
+        .run(new Date().toISOString(), slot.slotId);
+      return this.getSlot(slot.slotId) ?? { ...slot, status: slot.status === 'merged' ? 'merged' : 'removed' };
     }
 
     const [porcelain, diffNames, numstatCommit, numstatWork] = await Promise.all([
@@ -308,15 +316,15 @@ export class WorktreeSlotManager {
     }
     const cTot = parseNumstatTotals(numstatCommit.stdout);
     const wTot = parseNumstatTotals(numstatWork.stdout);
-    const updated: WorktreeSlotRecord = {
-      ...slot,
-      changedFiles: Array.from(files).sort(),
-      additions: cTot.additions + wTot.additions,
-      deletions: cTot.deletions + wTot.deletions,
-      updatedAt: new Date().toISOString(),
-    };
-    this.saveSlot(updated);
-    return updated;
+    const changedFiles = Array.from(files).sort();
+    const additions = cTot.additions + wTot.additions;
+    const deletions = cTot.deletions + wTot.deletions;
+    this.db
+      .prepare(
+        "UPDATE worktree_slots SET changed_files_json = ?, additions = ?, deletions = ?, updated_at = ? WHERE slot_id = ? AND status NOT IN ('merged', 'removed')",
+      )
+      .run(JSON.stringify(changedFiles), additions, deletions, new Date().toISOString(), slot.slotId);
+    return this.getSlot(slot.slotId) ?? { ...slot, changedFiles, additions, deletions };
   }
 
   async getSlotDiff(slotId: string): Promise<{ ok: boolean; diff?: WorktreeSlotDiffPayload; error?: string }> {
@@ -500,7 +508,7 @@ export class WorktreeSlotManager {
       return result;
     }
     if (opts?.cleanupAfterMerge !== false) {
-      const removed = await this.removeSlot(slotId, { markStatus: 'merged' });
+      const removed = await this.removeSlotSerialized(slotId, { markStatus: 'merged' });
       if (!removed.ok) return { ...result, ok: false, code: 'SLOT_CLEANUP_FAILED', error: removed.error };
       return { ...result, cleanedUp: true };
     }
@@ -665,6 +673,15 @@ export class WorktreeSlotManager {
     slotId: string,
     opts?: { markStatus?: 'removed' | 'merged' },
   ): Promise<{ ok: boolean; error?: string }> {
+    const initial = this.getSlot(slotId);
+    if (!initial) return { ok: false, error: `Slot "${slotId}" not found.` };
+    return this.runQueuedPerRepo(initial.repoKey, () => this.removeSlotSerialized(slotId, opts));
+  }
+
+  private async removeSlotSerialized(
+    slotId: string,
+    opts?: { markStatus?: 'removed' | 'merged' },
+  ): Promise<{ ok: boolean; error?: string }> {
     const slot = this.getSlot(slotId);
     if (!slot) return { ok: false, error: `Slot "${slotId}" not found.` };
 
@@ -690,9 +707,10 @@ export class WorktreeSlotManager {
       this.arbiter.releaseLease(slot.ownerRunId);
     }
 
+    const nextStatus = opts?.markStatus ?? (slot.status === 'merged' ? 'merged' : 'removed');
     this.saveSlot({
       ...slot,
-      status: opts?.markStatus ?? 'removed',
+      status: nextStatus,
       conflictFiles: [],
       conflictIntents: [],
       lastError: undefined,

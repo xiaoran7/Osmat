@@ -83,14 +83,14 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
   const discardTitleId = useId();
   const reqSeqRef = useRef<number>(0);
 
-  const refreshOverview = useCallback(async () => {
+  const refreshOverview = useCallback(async (opts?: { preserveError?: boolean }) => {
     if (store.connectionMode !== 'server-hub') {
       setOverview(null);
       return;
     }
     const seq = ++reqSeqRef.current;
     setLoading(true);
-    setErrorMsg('');
+    if (!opts?.preserveError) setErrorMsg('');
     try {
       const qs = workspacePath ? `?workspacePath=${encodeURIComponent(workspacePath)}` : '';
       const res = await collabFetchJson<{ ok: boolean; overview?: RepoCollabOverview; error?: string }>(
@@ -188,7 +188,7 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
           setLiveConflictIntents((prev) => ({ ...prev, [slot.slotId]: nextIntents }));
         }
         setErrorMsg(res.data?.error || '顺序合并失败，请先查看冲突文件');
-        await refreshOverview();
+        await refreshOverview({ preserveError: true });
       }
     } finally {
       setMergingId(null);

@@ -143,16 +143,25 @@ export function sanitizeSettingsForStorage(settings: ProductSettingsState): Prod
   };
 }
 
+const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
 export function normalizeProductSettings(raw: Record<string, unknown> | Partial<ProductSettingsState> | null | undefined): ProductSettingsState {
-  const src = (raw ?? {}) as Record<string, unknown>;
-  const saved = readLocalJson<Partial<ProductSettingsState>>(LS_PRODUCT_KEYS.settings, DEFAULT_PRODUCT_SETTINGS);
-  const pages = ((Array.isArray(src.sidebarPages) ? src.sidebarPages : saved.sidebarPages) ?? [])
-    .map((p) => String(p) as MainPageId).filter((p) => VALID_PAGES.has(p));
+  const src: Record<string, unknown> = isPlainRecord(raw) ? raw : {};
+  const savedRaw = readLocalJson<Partial<ProductSettingsState>>(LS_PRODUCT_KEYS.settings, DEFAULT_PRODUCT_SETTINGS);
+  const saved: Record<string, unknown> = isPlainRecord(savedRaw) ? savedRaw : {};
+  const rawPages = Array.isArray(src.sidebarPages)
+    ? src.sidebarPages
+    : Array.isArray(saved.sidebarPages)
+      ? saved.sidebarPages
+      : [];
+  const pages = rawPages.map((p) => String(p) as MainPageId).filter((p) => VALID_PAGES.has(p));
   const pickExactStr = (a: unknown, b: unknown, fb: string): string => {
     if (typeof a === 'string') return a.trim();
     if (typeof b === 'string') return b.trim();
     return fb;
   };
+  const savedStr = (value: unknown, fb: string): string => (typeof value === 'string' ? value : fb);
   const upstreamApiKey = typeof src.upstreamApiKey === 'string' ? src.upstreamApiKey : '';
   const hasKeyFromSrc =
     typeof src.hasUpstreamApiKey === 'boolean'
@@ -161,14 +170,14 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
         ? src.hasApiKey
         : upstreamApiKey.trim().length > 0
           ? true
-          : Boolean(saved.hasUpstreamApiKey);
+          : saved.hasUpstreamApiKey === true;
   const maskedFromSrc =
     typeof src.upstreamApiKeyMasked === 'string'
       ? src.upstreamApiKeyMasked
       : typeof src.apiKeyMasked === 'string'
         ? src.apiKeyMasked
         : hasKeyFromSrc
-          ? (saved.upstreamApiKeyMasked ?? '')
+          ? savedStr(saved.upstreamApiKeyMasked, '')
           : '';
   const agentHubToken = typeof src.agentHubToken === 'string' ? src.agentHubToken : '';
   const hasAgentHubAuth =
@@ -176,12 +185,12 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
       ? src.hasAgentHubAuth
       : agentHubToken.trim().length > 0
         ? true
-        : Boolean(saved.hasAgentHubAuth);
+        : saved.hasAgentHubAuth === true;
   const agentHubTokenMasked =
     typeof src.agentHubTokenMasked === 'string'
       ? src.agentHubTokenMasked
       : hasAgentHubAuth
-        ? (saved.agentHubTokenMasked ?? '')
+        ? savedStr(saved.agentHubTokenMasked, '')
         : '';
   const agentHubAuthFingerprint =
     typeof src.agentHubAuthFingerprint === 'string'
@@ -189,20 +198,23 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
       : typeof src.agentHubTokenMasked === 'string'
         ? ''
         : hasAgentHubAuth
-          ? (saved.agentHubAuthFingerprint ?? '')
+          ? savedStr(saved.agentHubAuthFingerprint, '')
           : '';
   return {
-    startInstruction: typeof src.startInstruction === 'string' ? src.startInstruction : (saved.startInstruction ?? ''),
-    defaultModelId: pickExactStr(src.defaultModelId, src.defaultModel, saved.defaultModelId ?? DEFAULT_PRODUCT_SETTINGS.defaultModelId),
+    startInstruction: typeof src.startInstruction === 'string' ? src.startInstruction : savedStr(saved.startInstruction, DEFAULT_PRODUCT_SETTINGS.startInstruction),
+    defaultModelId: pickExactStr(src.defaultModelId, src.defaultModel, savedStr(saved.defaultModelId, DEFAULT_PRODUCT_SETTINGS.defaultModelId)),
     defaultHarnessMode: isHarnessMode(src.defaultHarnessMode) ? src.defaultHarnessMode
       : isHarnessMode(saved.defaultHarnessMode) ? saved.defaultHarnessMode : DEFAULT_PRODUCT_SETTINGS.defaultHarnessMode,
     defaultExecutionPlane: typeof src.defaultExecutionPlane === 'string' && VALID_PLANES.has(src.defaultExecutionPlane as ExecutionPlane)
-      ? (src.defaultExecutionPlane as ExecutionPlane) : (saved.defaultExecutionPlane ?? 'hybrid-auto'),
-    upstreamBaseUrl: pickExactStr(src.upstreamBaseUrl, src.apiBaseUrl, saved.upstreamBaseUrl ?? DEFAULT_PRODUCT_SETTINGS.upstreamBaseUrl),
+      ? (src.defaultExecutionPlane as ExecutionPlane)
+      : typeof saved.defaultExecutionPlane === 'string' && VALID_PLANES.has(saved.defaultExecutionPlane as ExecutionPlane)
+        ? (saved.defaultExecutionPlane as ExecutionPlane)
+        : DEFAULT_PRODUCT_SETTINGS.defaultExecutionPlane,
+    upstreamBaseUrl: pickExactStr(src.upstreamBaseUrl, src.apiBaseUrl, savedStr(saved.upstreamBaseUrl, DEFAULT_PRODUCT_SETTINGS.upstreamBaseUrl)),
     upstreamApiKey,
     hasUpstreamApiKey: hasKeyFromSrc,
     upstreamApiKeyMasked: maskedFromSrc,
-    agentHubBaseUrl: pickExactStr(src.agentHubBaseUrl, undefined, saved.agentHubBaseUrl ?? ''),
+    agentHubBaseUrl: pickExactStr(src.agentHubBaseUrl, undefined, savedStr(saved.agentHubBaseUrl, '')),
     agentHubToken,
     hasAgentHubAuth,
     agentHubTokenMasked,
@@ -671,7 +683,6 @@ export async function truncateProductSessionEntries(
   opts: { keepCount?: number; beforeEntryId?: string; afterEntryId?: string },
 ): Promise<PersistentChatSession | null> {
   if (mode === 'server-hub' || mode === 'android-standalone') {
-    if (mode === 'android-standalone') truncateAndroidSessionOverlay(sessionId, opts);
     const url = `${baseUrl}/v1/sessions/${encodeURIComponent(sessionId)}/truncate`;
     try {
       const res = await fetch(
@@ -687,6 +698,7 @@ export async function truncateProductSessionEntries(
       const data = (await res.json()) as { session?: Record<string, unknown> };
       if (!data.session) return null;
       if (mode === 'android-standalone') {
+        truncateAndroidSessionOverlay(sessionId, opts);
         const mapped = mapAndroidRecordToSession(data.session, readLocalJson(LS_PRODUCT_KEYS.androidOverlay, {}));
         syncAndroidSessionOverlay(mapped);
         return mapped;

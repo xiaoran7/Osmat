@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { requestRemoteV3Json, type RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import { readSessionDraft } from '../utils/experienceContinuity';
 import { readLocalJson, writeLocalJson } from './productAndroidBridge';
@@ -90,17 +90,38 @@ export function readScopedSessionDraft(
 }
 
 const endpointCapabilities = new Map<string, DraftEndpointCapability>();
+const capabilityListeners = new Set<() => void>();
+
+function notifyDraftCapabilityListeners(): void {
+  for (const listener of capabilityListeners) listener();
+}
 
 export function getDraftEndpointCapability(endpoint?: string): DraftEndpointCapability {
   return endpointCapabilities.get(normalizeDraftEndpoint(endpoint)) ?? 'unknown';
 }
 
 export function setDraftEndpointCapability(endpoint: string | undefined, capability: DraftEndpointCapability): void {
-  endpointCapabilities.set(normalizeDraftEndpoint(endpoint), capability);
+  const key = normalizeDraftEndpoint(endpoint);
+  if (endpointCapabilities.get(key) === capability) return;
+  endpointCapabilities.set(key, capability);
+  notifyDraftCapabilityListeners();
 }
 
 export function resetDraftEndpointCapabilities(): void {
+  if (endpointCapabilities.size === 0) return;
   endpointCapabilities.clear();
+  notifyDraftCapabilityListeners();
+}
+
+export function subscribeDraftEndpointCapability(listener: () => void): () => void {
+  capabilityListeners.add(listener);
+  return () => { capabilityListeners.delete(listener); };
+}
+
+export function useDraftEndpointCapability(endpoint?: string): DraftEndpointCapability {
+  const normalized = normalizeDraftEndpoint(endpoint);
+  const getSnapshot = () => getDraftEndpointCapability(normalized);
+  return useSyncExternalStore(subscribeDraftEndpointCapability, getSnapshot, getSnapshot);
 }
 
 function extractDraftSnapshot(payload?: Record<string, unknown>): SharedDraftSnapshot | undefined {
@@ -382,10 +403,11 @@ export function useSharedDraft(
 ) {
   const path = remoteQueuePath(session);
   const endpoint = normalizeDraftEndpoint(scope?.endpoint);
+  const capability = useDraftEndpointCapability(endpoint);
   const storage = buildDraftStorageKey(path, scope);
   const [conflict, setConflict] = useState<SharedDraftSnapshot | null>(null);
   const [status, setStatus] = useState<SharedDraftStatus>(() =>
-    !enabled ? 'disabled' : getDraftEndpointCapability(endpoint) === 'unsupported' ? 'unsupported' : 'idle',
+    !enabled ? 'disabled' : capability === 'unsupported' ? 'unsupported' : 'idle',
   );
   const [errorKind, setErrorKind] = useState<SharedDraftErrorKind | null>(null);
   const conflictRef = useRef<SharedDraftSnapshot | null>(null);
@@ -445,7 +467,6 @@ export function useSharedDraft(
     if (cur) engineRef.current?.resolveUseRemote(cur);
   }, []);
 
-  const capability = getDraftEndpointCapability(endpoint);
   const effectiveStatus: SharedDraftStatus = !enabled
     ? 'disabled'
     : capability === 'unsupported'
