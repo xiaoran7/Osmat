@@ -87,6 +87,7 @@ async function readJsonSafe<T>(filePath: string): Promise<T | null> {
 
 const MAX_BOARD_TAIL_BYTES = 128 * 1024;
 const WORKER_INDEX_TTL_MS = 60_000;
+const WORKER_INDEX_MISS_REFRESH_MS = 5_000;
 const SWARM_SCAN_CONCURRENCY = 16;
 
 async function mapWithConcurrency<T, R>(
@@ -307,12 +308,19 @@ export async function readAntigravitySwarmSummaryByCoordinatorDir(
 interface WorkerIndexCacheEntry {
   root: string;
   rootMtimeMs: number;
+  builtAt: number;
   expiresAt: number;
   map: Map<string, string>;
 }
 
+interface WorkerIndexLookupResult {
+  map: Map<string, string>;
+  fromCache: boolean;
+  builtAt: number;
+}
+
 let cachedWorkerIndex: WorkerIndexCacheEntry | null = null;
-const inFlightWorkerIndex = new Map<string, Promise<Map<string, string>>>();
+const inFlightWorkerIndex = new Map<string, Promise<WorkerIndexLookupResult>>();
 
 function clearWorkerIndexCache(root: string): void {
   if (cachedWorkerIndex?.root === root) {
@@ -320,7 +328,10 @@ function clearWorkerIndexCache(root: string): void {
   }
 }
 
-async function getWorkerToCoordinatorMap(brainRoot?: string): Promise<Map<string, string>> {
+async function getWorkerToCoordinatorMap(
+  brainRoot?: string,
+  forceRefresh = false,
+): Promise<WorkerIndexLookupResult> {
   const root = resolveAntigravityBrainRoot(brainRoot);
   let rootMtimeMs: number;
   try {
@@ -328,42 +339,54 @@ async function getWorkerToCoordinatorMap(brainRoot?: string): Promise<Map<string
     rootMtimeMs = stat.mtimeMs;
   } catch {
     clearWorkerIndexCache(root);
-    return new Map<string, string>();
+    return { map: new Map<string, string>(), fromCache: false, builtAt: Date.now() };
   }
 
   const now = Date.now();
   if (
+    !forceRefresh &&
     cachedWorkerIndex &&
     cachedWorkerIndex.root === root &&
     cachedWorkerIndex.rootMtimeMs === rootMtimeMs &&
     cachedWorkerIndex.expiresAt > now
   ) {
-    return cachedWorkerIndex.map;
+    return { map: cachedWorkerIndex.map, fromCache: true, builtAt: cachedWorkerIndex.builtAt };
+  }
+
+  if (forceRefresh) {
+    clearWorkerIndexCache(root);
   }
 
   const existing = inFlightWorkerIndex.get(root);
   if (existing) return existing;
 
-  const refreshPromise = (async (): Promise<Map<string, string>> => {
+  const refreshPromise = (async (): Promise<WorkerIndexLookupResult> => {
     const map = new Map<string, string>();
+    const startedAt = Date.now();
     try {
       const entries = await fs.readdir(root, { withFileTypes: true });
       const uuidDirs = entries.filter((e) => e.isDirectory() && UUID_RE.test(e.name)).map((e) => e.name.toLowerCase());
       await mapWithConcurrency(uuidDirs, SWARM_SCAN_CONCURRENCY, async (dirId) => {
-        const membersDoc = await readJsonSafe<Record<string, unknown>>(
-          path.join(root, dirId, '.system_generated', 'swarm', 'members.json'),
-        );
+        const swarmDir = path.join(root, dirId, '.system_generated', 'swarm');
+        const membersDoc = await readJsonSafe<Record<string, unknown>>(path.join(swarmDir, 'members.json'));
         if (!membersDoc || typeof membersDoc.members !== 'object' || membersDoc.members === null) return;
+        try {
+          await fs.access(path.join(swarmDir, 'swarm.json'));
+        } catch {
+          return;
+        }
         for (const info of Object.values(membersDoc.members as Record<string, Record<string, unknown>>)) {
           const cid = normalizeAntigravityUuid(typeof info?.conversation_id === 'string' ? info.conversation_id : '');
           if (cid) map.set(cid, dirId);
         }
       });
-      cachedWorkerIndex = { root, rootMtimeMs, expiresAt: Date.now() + WORKER_INDEX_TTL_MS, map };
+      const builtAt = Date.now();
+      cachedWorkerIndex = { root, rootMtimeMs, builtAt, expiresAt: builtAt + WORKER_INDEX_TTL_MS, map };
+      return { map, fromCache: false, builtAt };
     } catch {
       clearWorkerIndexCache(root);
+      return { map, fromCache: false, builtAt: startedAt };
     }
-    return map;
   })().finally(() => {
     if (inFlightWorkerIndex.get(root) === refreshPromise) {
       inFlightWorkerIndex.delete(root);
@@ -372,6 +395,24 @@ async function getWorkerToCoordinatorMap(brainRoot?: string): Promise<Map<string
 
   inFlightWorkerIndex.set(root, refreshPromise);
   return refreshPromise;
+}
+
+async function resolveWorkerSwarm(
+  cleanId: string,
+  root: string,
+  workerMap: Map<string, string>,
+): Promise<AntigravitySwarmSnapshot | null> {
+  const coordId = workerMap.get(cleanId);
+  if (!coordId) return null;
+  const parent = await readAntigravitySwarmByCoordinatorDir(coordId, root);
+  if (!parent) return null;
+  const selfMember = parent.members.find((m) => normalizeAntigravityUuid(m.conversationId) === cleanId);
+  if (!selfMember) return null;
+  return {
+    ...parent,
+    isCurrentWorker: true,
+    currentMemberName: selfMember.name,
+  };
 }
 
 export async function findAntigravitySwarmForConversation(
@@ -392,20 +433,22 @@ export async function findAntigravitySwarmForConversation(
     };
   }
 
-  const workerMap = await getWorkerToCoordinatorMap(root);
-  const coordId = workerMap.get(cleanId);
-  if (!coordId) return null;
-  const parent = await readAntigravitySwarmByCoordinatorDir(coordId, root);
-  if (!parent) {
+  const indexResult = await getWorkerToCoordinatorMap(root);
+  if (indexResult.map.has(cleanId)) {
+    const resolved = await resolveWorkerSwarm(cleanId, root, indexResult.map);
+    if (resolved) return resolved;
     clearWorkerIndexCache(root);
-    return null;
+    if (!indexResult.fromCache) return null;
+    const refreshed = await getWorkerToCoordinatorMap(root, true);
+    return resolveWorkerSwarm(cleanId, root, refreshed.map);
   }
-  const selfMember = parent.members.find((m) => normalizeAntigravityUuid(m.conversationId) === cleanId);
-  return {
-    ...parent,
-    isCurrentWorker: true,
-    currentMemberName: selfMember?.name,
-  };
+
+  if (indexResult.fromCache && Date.now() - indexResult.builtAt >= WORKER_INDEX_MISS_REFRESH_MS) {
+    const refreshed = await getWorkerToCoordinatorMap(root, true);
+    return resolveWorkerSwarm(cleanId, root, refreshed.map);
+  }
+
+  return null;
 }
 
 export async function listAntigravitySwarms(brainRoot?: string): Promise<AntigravitySwarmSummary[]> {

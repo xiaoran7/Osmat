@@ -323,7 +323,7 @@ describe('Osmat v2.7.4 — Running Session Conversation Fallback & Antigravity S
     expect(readdirSpy).toHaveBeenCalledTimes(3);
   });
 
-  it('self-heals stale worker mappings when a cached coordinator swarm is removed', async () => {
+  it('self-heals stale worker mappings immediately when a coordinator is removed or worker moves between existing swarms', async () => {
     const brainRoot = makeTempDir('osmat-agy-stale-');
     const coordA = '55555555-5555-4555-8555-555555555555';
     const coordB = '66666666-6666-4666-8666-666666666666';
@@ -331,44 +331,155 @@ describe('Osmat v2.7.4 — Running Session Conversation Fallback & Antigravity S
 
     const swarmDirA = writeSwarmFixture(brainRoot, {
       coordId: coordA,
-      swarmId: 'swarm-old',
-      title: 'Old Swarm',
+      swarmId: 'swarm-a',
+      title: 'Swarm A',
       createdAt: '2026-12-10T10:00:00Z',
       members: {
         coordinator: { conversation_id: coordA, role: 'coordinator', phase: 'WAITING', killed: false },
-        'worker-1': { conversation_id: workerId, role: 'worker', phase: 'RUNNING', killed: false },
+        'worker-a': { conversation_id: workerId, role: 'worker', phase: 'RUNNING', killed: false },
       },
     });
-    // Pre-create coordB directory so updating its swarm files later does not change brainRoot mtime
-    mkdirSync(join(brainRoot, coordB), { recursive: true });
-
-    const initial = await findAntigravitySwarmForConversation(workerId, brainRoot);
-    expect(initial?.coordinatorConversationId).toBe(coordA);
-
-    // Remove coordA swarm.json without touching brainRoot mtime, and move workerId under coordB
-    rmSync(join(swarmDirA, 'swarm.json'));
-    writeSwarmFixture(brainRoot, {
+    const swarmDirB = writeSwarmFixture(brainRoot, {
       coordId: coordB,
-      swarmId: 'swarm-new',
-      title: 'New Swarm',
+      swarmId: 'swarm-b',
+      title: 'Swarm B',
       createdAt: '2026-12-10T12:00:00Z',
       members: {
         coordinator: { conversation_id: coordB, role: 'coordinator', phase: 'WAITING', killed: false },
-        'worker-1': { conversation_id: workerId, role: 'worker', phase: 'RUNNING', killed: false },
       },
     });
 
-    const readdirSpy = vi.spyOn(fsPromises, 'readdir');
-    // Stale mapping returns null and clears the cache
-    const stale = await findAntigravitySwarmForConversation(workerId, brainRoot);
-    expect(stale).toBeNull();
-    expect(readdirSpy).toHaveBeenCalledTimes(0);
+    let fakeNow = 1_700_000_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
 
-    // Next lookup rebuilds the index and resolves the new coordinator
-    const recovered = await findAntigravitySwarmForConversation(workerId, brainRoot);
-    expect(recovered?.coordinatorConversationId).toBe(coordB);
-    expect(recovered?.swarmId).toBe('swarm-new');
+    const initial = await findAntigravitySwarmForConversation(workerId, brainRoot);
+    expect(initial?.coordinatorConversationId).toBe(coordA);
+    expect(initial?.currentMemberName).toBe('worker-a');
+
+    // Move workerId from A -> B by rewriting only nested members.json (brainRoot mtime unchanged, A's swarm.json still exists)
+    writeFileSync(
+      join(swarmDirA, 'members.json'),
+      JSON.stringify({
+        title: 'Swarm A',
+        members: {
+          coordinator: { conversation_id: coordA, role: 'coordinator', phase: 'WAITING', killed: false },
+        },
+      }),
+      'utf8',
+    );
+    writeFileSync(
+      join(swarmDirB, 'members.json'),
+      JSON.stringify({
+        title: 'Swarm B',
+        members: {
+          coordinator: { conversation_id: coordB, role: 'coordinator', phase: 'WAITING', killed: false },
+          'worker-b': { conversation_id: workerId, role: 'worker', phase: 'RUNNING', killed: false },
+        },
+      }),
+      'utf8',
+    );
+
+    const readdirSpy = vi.spyOn(fsPromises, 'readdir');
+    fakeNow += 6_000;
+    const moved = await findAntigravitySwarmForConversation(workerId, brainRoot);
+    expect(moved?.coordinatorConversationId).toBe(coordB);
+    expect(moved?.swarmId).toBe('swarm-b');
+    expect(moved?.isCurrentWorker).toBe(true);
+    expect(moved?.currentMemberName).toBe('worker-b');
     expect(readdirSpy).toHaveBeenCalledTimes(1);
+
+    // Subsequent poll within 60s TTL hits refreshed cache with 0 rescans
+    fakeNow += 6_000;
+    const cachedB = await findAntigravitySwarmForConversation(workerId, brainRoot);
+    expect(cachedB?.coordinatorConversationId).toBe(coordB);
+    expect(cachedB?.currentMemberName).toBe('worker-b');
+    expect(readdirSpy).toHaveBeenCalledTimes(1);
+
+    // Removing coordB swarm.json and moving workerId back under coordA also recovers immediately
+    rmSync(join(swarmDirB, 'swarm.json'));
+    writeFileSync(
+      join(swarmDirA, 'members.json'),
+      JSON.stringify({
+        title: 'Swarm A',
+        members: {
+          coordinator: { conversation_id: coordA, role: 'coordinator', phase: 'WAITING', killed: false },
+          'worker-a-again': { conversation_id: workerId, role: 'worker', phase: 'RUNNING', killed: false },
+        },
+      }),
+      'utf8',
+    );
+
+    fakeNow += 6_000;
+    const recoveredA = await findAntigravitySwarmForConversation(workerId, brainRoot);
+    expect(recoveredA?.coordinatorConversationId).toBe(coordA);
+    expect(recoveredA?.currentMemberName).toBe('worker-a-again');
+    expect(readdirSpy).toHaveBeenCalledTimes(2);
+
+    // Removing workerId from A without assigning it anywhere else returns null immediately
+    writeFileSync(
+      join(swarmDirA, 'members.json'),
+      JSON.stringify({
+        title: 'Swarm A',
+        members: {
+          coordinator: { conversation_id: coordA, role: 'coordinator', phase: 'WAITING', killed: false },
+        },
+      }),
+      'utf8',
+    );
+    fakeNow += 6_000;
+    const removed = await findAntigravitySwarmForConversation(workerId, brainRoot);
+    expect(removed).toBeNull();
+    expect(readdirSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('refreshes index on cache miss after 5s so a worker joining an existing swarm is discovered promptly', async () => {
+    const brainRoot = makeTempDir('osmat-agy-miss-');
+    const coordA = '12121212-1212-4121-8121-121212121212';
+    const newWorker = '34343434-3434-4343-8343-343434343434';
+
+    const swarmDirA = writeSwarmFixture(brainRoot, {
+      coordId: coordA,
+      swarmId: 'swarm-existing',
+      title: 'Existing Swarm',
+      createdAt: '2026-12-10T10:00:00Z',
+      members: {
+        coordinator: { conversation_id: coordA, role: 'coordinator', phase: 'WAITING', killed: false },
+      },
+    });
+
+    let fakeNow = 1_700_000_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    const readdirSpy = vi.spyOn(fsPromises, 'readdir');
+
+    // Initial lookup misses and populates the cache
+    expect(await findAntigravitySwarmForConversation(newWorker, brainRoot)).toBeNull();
+    expect(readdirSpy).toHaveBeenCalledTimes(1);
+
+    // Add newWorker to existing swarm's nested members.json without changing brainRoot mtime
+    writeFileSync(
+      join(swarmDirA, 'members.json'),
+      JSON.stringify({
+        title: 'Existing Swarm',
+        members: {
+          coordinator: { conversation_id: coordA, role: 'coordinator', phase: 'WAITING', killed: false },
+          'worker-joined': { conversation_id: newWorker, role: 'worker', phase: 'RUNNING', killed: false },
+        },
+      }),
+      'utf8',
+    );
+
+    // Within 5s burst window, miss does not trigger a rescan
+    fakeNow += 2_000;
+    expect(await findAntigravitySwarmForConversation(newWorker, brainRoot)).toBeNull();
+    expect(readdirSpy).toHaveBeenCalledTimes(1);
+
+    // At +6s (>= 5s miss refresh threshold), miss refreshes the index and discovers the joined swarm
+    fakeNow += 4_000;
+    const joined = await findAntigravitySwarmForConversation(newWorker, brainRoot);
+    expect(joined?.coordinatorConversationId).toBe(coordA);
+    expect(joined?.isCurrentWorker).toBe(true);
+    expect(joined?.currentMemberName).toBe('worker-joined');
+    expect(readdirSpy).toHaveBeenCalledTimes(2);
   });
 
   it('lists swarm summaries without reading board.jsonl and falls back cleanly for missing brainRoot', async () => {
