@@ -694,7 +694,7 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
                     onClick={() => void handleTogglePlugin(p)}
                   >
                     {p.enabled !== false ? <IconCheck size={12} /> : null}
-                    <span>{pluginBusyId === p.id ? m.ahInsightsWorking : p.enabled === false ? m.ahInsightsEnabled : m.ahInsightsDisabled}</span>
+                    <span>{pluginBusyId === p.id ? m.ahInsightsWorking : p.enabled === false ? m.ahInsightsEnableAction : m.ahInsightsDisableAction}</span>
                   </button>
                 </div>
                 {p.description ? <span className="muted-text" style={{ fontSize: 12 }}>{p.description}</span> : null}

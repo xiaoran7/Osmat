@@ -255,6 +255,13 @@ describe('Modular i18n catalog parity', () => {
     const enKeys = Object.keys(MESSAGES.en).sort();
     expect(enKeys).toEqual(zhKeys);
   });
+
+  it('uses action verbs for English plugin toggle buttons distinct from status badges', () => {
+    expect(MESSAGES.en.ahInsightsEnabled).toBe('Enabled');
+    expect(MESSAGES.en.ahInsightsDisabled).toBe('Disabled');
+    expect(MESSAGES.en.ahInsightsEnableAction).toBe('Enable');
+    expect(MESSAGES.en.ahInsightsDisableAction).toBe('Disable');
+  });
 });
 
 describe('Secondary panels English render guard (locale="en")', () => {
