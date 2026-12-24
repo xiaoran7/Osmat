@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 远端偏好同步与草稿同步能力响应化：为 `remoteSessionPreferences` 与 `useSharedDraft` 补齐 `useSyncExternalStore` 订阅，并在旧网关不支持对应端点时于远端输入区与设置页"跨设备同步远程草稿"行内展示双语状态提示（业务 404 仍不拉黑网关）。
+
 - Web 侧栏切换性能：`agentHubPreload.ts` 新增单调 `promptTitleVersion` 订阅修订号（仅在新发现/变更 `promptTitle` 或清缓存时递增），`useAgentHubStore.ts` 通过 `usePromptTitleVersion()`（`useSyncExternalStore`）替代 `activePromptTitle` 依赖，消除已缓存远端会话 `A -> B -> A` 切换时的全量 `hydratedSessions` 重建与侧栏行全量重渲染。
 
 ### 2026-12-23 · 远程桌面滚轮合并与直触拖拽尾帧补发

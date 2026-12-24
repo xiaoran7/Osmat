@@ -315,7 +315,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   });
   const {
     selectedModel, setSelectedModel, permissionMode, setPermissionMode, effectiveEffort, setEffort, supportedEfforts,
-    modelOptions: effectiveModelOptions,
+    modelOptions: effectiveModelOptions, composerSyncStatus,
   } = useRemoteComposerPreferences(
     session, modelOptions.length > 0
       ? modelOptions : resolveRemoteAgentModelOptions(null, session.agent, { isEn, currentModelId: session.model }),
@@ -528,6 +528,15 @@ export const AgentHubComposer = memo(function AgentHubComposer({
 
   return (
     <div className="remote-composer-shell ah-composer-shell">
+      {composerSyncStatus === 'unsupported' ? (
+        <div className="ah-queued-banner" role="status" data-composer-sync-capability="unsupported">
+          <span className="ah-queued-text">
+            {isEn
+              ? 'Gateway does not support preference sync · Model, effort & permission changes stay on this device'
+              : '当前网关不支持偏好同步，模型、思考强度与权限修改仅保存在本机'}
+          </span>
+        </div>
+      ) : null}
       {queuedPrompt || queuedAttachmentCount > 0 ? (
         <div className="ah-queued-banner">
           <span className="ah-queued-text">
