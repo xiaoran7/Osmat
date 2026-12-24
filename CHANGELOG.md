@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 浮层焦点管理、模型切换关闭与预选权限保持
+
+- 新增共用浮层焦点钩子 `useComposerPopoverFocus`（`ComposerModelPopover.tsx`）并接入本地与远端 6 处 Portal 输入框浮层（`ComposerRemoteLaunchPermissionControl`、`AgentHubComposerPopover`、`ComposerAddMenuPopover`、`ComposerPermissionPopover`、`ComposerModelControl`、`ComposerRemoteAgentPopover`），打开时自动聚焦搜索框/选中项/首个可用按钮（跳过折叠 `<details>` 内隐藏项），支持方向键/Home/End 移动并在 `Escape` 关闭时恢复焦点至触发按钮。
+- `RemoteModelList` 接入共用 `useImeCompositionGuard`，修复 WebKit/Safari 组合输入结束后的尾随 `Enter` 误选模型。
+- 修复 `ComposerModelControl` 从支持思考强度的模型切换至不支持思考强度的模型后浮层卡在打开状态的问题。
+- 修复 `useRemoteComposerPreferences` 在尚未选择工作区目录前切换模型或思考强度时丢失待持久化 `permissionMode`（误回跳为 `bypassPermissions`）的问题。
+
 ### 2026-12-23 · Magpie 状态、错误、ARIA 与触控热区加固
 
 - Web Magpie 遥测状态与并发保存加固：`useMagpiePluginStore` 显式追踪 `statuslineError`/`dashboardError` 并在隐藏标签页挂载时按 `document.visibilityState` + `visibilitychange` 延后首轮拉取，新增 `saveSeqRef` 序守卫与 `configRef.current` 读取并配合 `MagpieStage`/`MagpieTelemetrySheet` 在保存期间禁用云端 MCP 开关。
