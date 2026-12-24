@@ -743,7 +743,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
           />
         </ComposerInput>
 
-        <ComposerToolbar voice={voice} canSend={canSend && !writeBlocked && !turnTransition && !queueMutating}
+        <ComposerToolbar voice={voice} canSend={canSend && !writeBlocked && !turnTransition} sendDisabled={queueMutating}
           sendLabel={writeBlocked && writeBlockedReason ? writeBlockedReason : willSendNow ? (allowSteer ? copy.sendSteer : copy.sendBtn) : copy.addToQueue}
           onStop={canInterruptTurn ? onInterrupt : undefined}
           stopDisabled={turnTransition === 'stopping' || (cmdBusy && turnTransition !== 'starting')}

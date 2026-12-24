@@ -384,8 +384,13 @@ describe('Remote prompt queue reconnect sync and composer Send gating', () => {
       })),
     );
     const sendBtn = /<button[^>]*class="remote-send-btn"[^>]*>/;
-    expect(renderComposer(false, true).match(sendBtn)?.[0]).not.toContain('disabled');
-    expect(renderComposer(true, true)).not.toMatch(sendBtn);
+    const stopBtn = /<button[^>]*class="remote-interrupt-btn"[^>]*>/;
+    const idleMarkup = renderComposer(false, true);
+    expect(idleMarkup.match(sendBtn)?.[0]).not.toContain('disabled');
+    expect(idleMarkup).not.toMatch(stopBtn);
+    const mutatingMarkup = renderComposer(true, true);
+    expect(mutatingMarkup.match(sendBtn)?.[0]).toContain('disabled=""');
+    expect(mutatingMarkup).not.toMatch(stopBtn);
 
     const onSubmitPrompt = vi.fn(async () => {});
     const findNode = (node: unknown, type: string): ReactElement<Record<string, unknown>> | null => {
