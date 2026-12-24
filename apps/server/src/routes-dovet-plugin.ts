@@ -49,6 +49,7 @@ export interface DovetPluginRouteContext {
   dataDir?: string | null;
   sseCleanups?: Set<() => void>;
   fetchImpl?: typeof fetch;
+  onConfigChanged?: () => void;
 }
 
 function sendDovetError(res: ServerResponse, err: unknown): void {
@@ -331,6 +332,7 @@ export async function handleDovetPluginRoute(
         ...(typeof body.autoDiscoverLocalConfig === 'boolean' ? { autoDiscoverLocalConfig: body.autoDiscoverLocalConfig } : {}),
         ...(typeof body.enableAgentTools === 'boolean' ? { enableAgentTools: body.enableAgentTools } : {}),
       });
+      ctx.onConfigChanged?.();
       sendJson(res, 200, { ok: true, config: updated });
       return true;
     }

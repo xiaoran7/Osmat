@@ -1,0 +1,106 @@
+/**
+ * Unit Tests for Gateway Cold-Boot Asset & Preload Diet (`gateway-asset-preload.test.ts`).
+ * Covers single-icon consolidation, system-first gateway font gating, and interaction-deferred idle preloads.
+ * Author: Tanner
+ */
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { BrandLogo } from '../src/components/BrandLogo';
+import { getAgentBrandMeta } from '../src/lib/agenthubSessionTree';
+import { shouldLoadRemoteWebFonts } from '../src/lib/platformGateway';
+import { intentPreloadHandlers, resetViewPreloaderForTest, scheduleIdlePreloads } from '../src/utils/viewPreloader';
+
+describe('Gateway cold-boot asset and preload diet', () => {
+  afterEach(() => {
+    resetViewPreloaderForTest();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('uses one shared osma-icon-128.png asset across BrandLogo sizes and agenthubSessionTree', () => {
+    vi.stubEnv('VITE_OSMAT_PLATFORM_MODE', '');
+    expect(renderToStaticMarkup(createElement(BrandLogo, { size: 50, variant: 'badge' }))).toContain('src="./icons/osma-icon-128.png"');
+    expect(renderToStaticMarkup(createElement(BrandLogo, { size: 28, variant: 'mark' }))).toContain('src="./icons/osma-icon-128.png"');
+    expect(getAgentBrandMeta('osmat').iconSrc).toBe('./icons/osma-icon-128.png');
+
+    vi.stubEnv('VITE_OSMAT_PLATFORM_MODE', 'gateway');
+    expect(renderToStaticMarkup(createElement(BrandLogo, { size: 46, variant: 'badge' }))).toContain('src="/icons/osma-icon-128.png"');
+    expect(renderToStaticMarkup(createElement(BrandLogo, { size: 26, variant: 'mark' }))).toContain('src="/icons/osma-icon-128.png"');
+    expect(getAgentBrandMeta('osmat').iconSrc).toBe('/icons/osma-icon-128.png');
+  });
+
+  it('disables remote Google Fonts in gateway mode by default while supporting explicit opt-in and non-gateway builds', () => {
+    vi.stubGlobal('document', {});
+    vi.stubGlobal('navigator', { onLine: true });
+    vi.stubGlobal('window', { location: { protocol: 'https:' } });
+
+    vi.stubEnv('VITE_OSMAT_PLATFORM_MODE', 'gateway');
+    vi.stubEnv('VITE_OSMAT_REMOTE_FONTS', '');
+    expect(shouldLoadRemoteWebFonts()).toBe(false);
+
+    vi.stubEnv('VITE_OSMAT_REMOTE_FONTS', 'true');
+    expect(shouldLoadRemoteWebFonts()).toBe(true);
+
+    vi.stubEnv('VITE_OSMAT_PLATFORM_MODE', '');
+    vi.stubEnv('VITE_OSMAT_REMOTE_FONTS', '');
+    expect(shouldLoadRemoteWebFonts()).toBe(true);
+
+    // Android WebView bridge always stays system-first
+    vi.stubGlobal('window', { location: { protocol: 'https:' }, OsmatAndroidBridge: {} });
+    expect(shouldLoadRemoteWebFonts()).toBe(false);
+  });
+
+  it('defers speculative idle preloads until first user interaction in gateway mode while keeping intentPreloadHandlers immediate', () => {
+    const listeners = new Map<string, Set<() => void>>();
+    const setTimeoutSpy = vi.fn(() => 101);
+    const clearTimeoutSpy = vi.fn();
+
+    vi.stubGlobal('navigator', { connection: { saveData: false, effectiveType: '4g' } });
+    vi.stubGlobal('window', {
+      setTimeout: setTimeoutSpy,
+      clearTimeout: clearTimeoutSpy,
+      addEventListener: (event: string, fn: () => void) => {
+        const set = listeners.get(event) ?? new Set();
+        set.add(fn);
+        listeners.set(event, set);
+      },
+      removeEventListener: (event: string, fn: () => void) => {
+        listeners.get(event)?.delete(fn);
+      },
+    });
+
+    vi.stubEnv('VITE_OSMAT_PLATFORM_MODE', 'gateway');
+    const cancelGateway = scheduleIdlePreloads({ magpieEnabled: true });
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
+    expect(listeners.get('pointerdown')?.size).toBe(1);
+    expect(listeners.get('keydown')?.size).toBe(1);
+    expect(listeners.get('touchstart')?.size).toBe(1);
+
+    // First interaction triggers staggered timers and cleans up remaining listeners
+    const firstHandler = Array.from(listeners.get('pointerdown') ?? [])[0];
+    firstHandler?.();
+    expect(setTimeoutSpy).toHaveBeenCalledTimes(3);
+    expect(listeners.get('pointerdown')?.size).toBe(0);
+    expect(listeners.get('keydown')?.size).toBe(0);
+    expect(listeners.get('touchstart')?.size).toBe(0);
+
+    cancelGateway();
+    expect(clearTimeoutSpy).toHaveBeenCalledTimes(3);
+
+    // Non-gateway mode still schedules idle preloads immediately
+    setTimeoutSpy.mockClear();
+    vi.stubEnv('VITE_OSMAT_PLATFORM_MODE', '');
+    const cancelLocal = scheduleIdlePreloads();
+    expect(setTimeoutSpy).toHaveBeenCalledTimes(3);
+    cancelLocal();
+
+    // Hover/focus intent preloading still warms immediately
+    const loader = vi.fn(() => Promise.resolve());
+    const handlers = intentPreloadHandlers(loader);
+    handlers.onPointerEnter();
+    handlers.onFocus();
+    expect(loader).toHaveBeenCalledTimes(1);
+  });
+});

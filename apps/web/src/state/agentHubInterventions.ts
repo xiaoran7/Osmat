@@ -127,8 +127,10 @@ export function reconcileSnapshotInterventions<T extends { runnerId: string; hos
     next[key] = item;
   }
   for (const runner of nextRunners) {
-    if (!runner.online && !opts.gatewayPartial) continue;
-    for (const [key, entry] of extractEntries(runner)) {
+    if ((!runner.online && !opts.gatewayPartial) || clearRunner.has(runner.id)) continue;
+    const rawR = rawById.get(runner.id);
+    if (!rawR) continue;
+    for (const [key, entry] of extractEntries(rawR)) {
       if (authoritative.has(runner.id) || !(key in next)) next[key] = entry;
     }
   }
@@ -337,7 +339,12 @@ export function applyGlobalStreamFrameToInterventions(
       const next: Record<string, GlobalRemoteApproval> = {};
       let changed = false;
       for (const [id, item] of Object.entries(prev)) {
-        if (item.hubSessionId === hubSid && (!evRunnerId || item.runnerId === evRunnerId)) changed = true;
+        if (
+          item.hubSessionId === hubSid &&
+          (!evRunnerId || item.runnerId === evRunnerId) &&
+          (!turn || item.turnId === turn) &&
+          (!binding?.host_generation || item.hostGeneration === binding.host_generation)
+        ) changed = true;
         else next[id] = item;
       }
       return changed ? next : prev;
@@ -406,7 +413,10 @@ export function mergeGlobalPendingApprovals(
       if (receipt?.status === 'accepted' && !(receipt.result && 'response_sent' in receipt.result && receipt.result.response_sent === false)) {
         merged.delete(key);
       } else {
-        app.decision = { approved: action.approved, status: receipt ? 'failed' : 'pending' };
+        app.decision = {
+          approved: action.approved,
+          status: !receipt || receipt.status === 'indeterminate' ? 'pending' : 'failed',
+        };
       }
     }
   }
@@ -430,10 +440,12 @@ export function mergeGlobalPendingQuestions(
   if (activeTarget) {
     for (const q of activePendingQuestions) {
       if (q.hubSessionId !== activeTarget.hubSessionId) continue;
-      const session = sessions.find(item => item.runnerId === activeTarget.runnerId && item.hubSessionId === q.hubSessionId);
-      if (isStaleIntervention(session, q.turnId, q.hostGeneration)) continue;
       const key = questionKey(activeTarget.runnerId, q);
-      if (!merged.has(key)) merged.set(key, { ...q, runnerId: activeTarget.runnerId });
+      const live = merged.get(key);
+      if (live && live.runnerId === activeTarget.runnerId && live.hubSessionId === q.hubSessionId &&
+          live.turnId === q.turnId && live.hostGeneration === q.hostGeneration) {
+        merged.set(key, { ...q, ...live });
+      }
     }
     for (const { command, receipt } of commands) {
       const action = command.command;

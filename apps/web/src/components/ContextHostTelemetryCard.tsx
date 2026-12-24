@@ -8,6 +8,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DeviceSystemSnapshot } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
+import { collectDuplicateRunnerNames, shortRunnerDisambiguator } from '../lib/agenthubRunnerLabels';
 import { isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import {
   fetchLocalDesktopSystemStatus,
@@ -89,12 +90,6 @@ function shortCpuLabel(model: string, cores: number, isEn: boolean): string {
   return clean.length > 26 ? `${clean.slice(0, 26).trim()}… · ${coreText}` : `${clean} · ${coreText}`;
 }
 
-function shortRunnerDisambiguator(runnerId?: string): string | undefined {
-  const clean = (runnerId ?? '').trim();
-  if (!clean) return undefined;
-  return clean.length > 6 ? clean.slice(-6) : clean;
-}
-
 export function buildHostTelemetryTargets(params: {
   canQueryLocalHost: boolean;
   isEn: boolean;
@@ -152,14 +147,10 @@ export function buildHostTelemetryTargets(params: {
     });
   }
 
-  const nameCounts = new Map<string, number>();
+  const duplicateNames = collectDuplicateRunnerNames(list.map((item) => item.deviceName));
   for (const item of list) {
     const norm = item.deviceName.trim().toLowerCase();
-    if (norm) nameCounts.set(norm, (nameCounts.get(norm) ?? 0) + 1);
-  }
-  for (const item of list) {
-    const norm = item.deviceName.trim().toLowerCase();
-    if ((nameCounts.get(norm) ?? 0) > 1) {
+    if (duplicateNames.has(norm)) {
       item.disambiguator = item.isLocalHost
         ? (isEn ? 'Local' : '本机')
         : shortRunnerDisambiguator(item.runnerId ?? item.deviceKey);
@@ -233,36 +224,43 @@ export function ContextHostTelemetryCard({
   const seqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const prevTargetKeyRef = useRef('');
-  const snapshotDeviceKeyRef = useRef('');
   const [loading, setLoading] = useState(false);
-  const [snapshot, setSnapshot] = useState<DeviceSystemSnapshot | null>(null);
+  const [snapshotEntry, setSnapshotEntry] = useState<{
+    deviceKey: string;
+    snapshot: DeviceSystemSnapshot;
+    receivedAtMs: number;
+  } | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [localRunnerOnline, setLocalRunnerOnline] = useState<boolean | null>(null);
   const [isStale, setIsStale] = useState(false);
-  const activeSnapshot = snapshot && snapshotDeviceKeyRef.current === targetDeviceKey ? snapshot : null;
+  const activeEntry = snapshotEntry && snapshotEntry.deviceKey === targetDeviceKey ? snapshotEntry : null;
+  const activeSnapshot = activeEntry?.snapshot ?? null;
+  const activeReceivedAtMs = activeEntry?.receivedAtMs ?? null;
+
+  const applySnapshot = useCallback(
+    (next: DeviceSystemSnapshot | null, atMs: number | null = null, deviceKey = '') => {
+      if (!next || !deviceKey) {
+        setSnapshotEntry(null);
+        return;
+      }
+      const receivedAtMs = typeof atMs === 'number' && Number.isFinite(atMs) ? atMs : Date.now();
+      setSnapshotEntry({ deviceKey, snapshot: next, receivedAtMs });
+    },
+    [],
+  );
 
   useEffect(() => {
     return () => {
       seqRef.current += 1;
       abortRef.current?.abort();
       abortRef.current = null;
-      snapshotDeviceKeyRef.current = '';
     };
   }, []);
 
   useEffect(() => {
-    if (!activeSnapshot) { setIsStale(false); return; }
-    const { ageMs, staleAfterMs, isStale: alreadyStale } = getTelemetryFreshness(activeSnapshot);
-    if (alreadyStale) { setIsStale(true); return; }
-    setIsStale(false);
-    if (ageMs === null) return;
-    const timer = window.setTimeout(() => setIsStale(true), Math.max(50, staleAfterMs - ageMs));
-    return () => window.clearTimeout(timer);
-  }, [activeSnapshot]);
-
-  useEffect(() => {
     if (!canQueryLocalHost) return;
     let alive = true;
+    const controller = new AbortController();
     const probeRunner = async () => {
       try {
         if (isTauriDesktopHost()) {
@@ -273,12 +271,14 @@ export function ContextHostTelemetryCard({
             return;
           }
         }
+        if (!alive || controller.signal.aborted) return;
         const url = resolveHubApiUrl('/v1/desktop/osmat-runner/status');
-        const res = await fetch(url, withAndroidLoopbackAuth(url));
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+        const res = await fetch(url, withAndroidLoopbackAuth(url, { signal }));
         const data = (await res.json().catch(() => null)) as {
           runner?: { running?: boolean; deviceId?: string | null };
         } | null;
-        if (alive && res.ok && data?.runner) {
+        if (alive && !controller.signal.aborted && res.ok && data?.runner) {
           setLocalRunnerOnline(Boolean(data.runner.running));
           if (data.runner.deviceId?.trim()) setLocalRunnerId(data.runner.deviceId.trim());
         }
@@ -287,7 +287,10 @@ export function ContextHostTelemetryCard({
       }
     };
     void probeRunner();
-    return () => { alive = false; };
+    return () => {
+      alive = false;
+      controller.abort();
+    };
   }, [canQueryLocalHost]);
 
   const loadSnapshot = useCallback(
@@ -297,22 +300,19 @@ export function ContextHostTelemetryCard({
       if (!targetDeviceKey) {
         seqRef.current += 1;
         prevTargetKeyRef.current = '';
-        snapshotDeviceKeyRef.current = '';
         setLoading(false);
-        setSnapshot(null);
+        applySnapshot(null);
         setErrorMsg('');
         return;
       }
       if (prevTargetKeyRef.current !== targetDeviceKey) {
         prevTargetKeyRef.current = targetDeviceKey;
-        snapshotDeviceKeyRef.current = '';
-        setSnapshot(null);
+        applySnapshot(null);
       }
       if (!targetIsLocalHost && !targetRunnerId) {
         seqRef.current += 1;
         setLoading(false);
-        snapshotDeviceKeyRef.current = '';
-        setSnapshot(null);
+        applySnapshot(null);
         setErrorMsg(
           isEn
             ? 'Runner not bound on this workstation. Sign in and start Osmat on that computer first.'
@@ -341,8 +341,7 @@ export function ContextHostTelemetryCard({
           const res = await fetchLocalDesktopSystemStatus(force, controller.signal);
           if (res.aborted || isStaleReq()) return;
           if (res.ok && res.snapshot) {
-            snapshotDeviceKeyRef.current = targetDeviceKey;
-            setSnapshot(res.snapshot);
+            applySnapshot(res.snapshot, res.receivedAtMs ?? Date.now(), targetDeviceKey);
             if (res.snapshot.hostname?.trim()) setLocalHostname(res.snapshot.hostname.trim());
           } else {
             setErrorMsg(
@@ -357,8 +356,7 @@ export function ContextHostTelemetryCard({
           const res = await fetchRemoteRunnerSystemStatus(targetRunnerId, force, controller.signal);
           if (res.aborted || isStaleReq()) return;
           if (res.ok && res.snapshot) {
-            snapshotDeviceKeyRef.current = targetDeviceKey;
-            setSnapshot(res.snapshot);
+            applySnapshot(res.snapshot, res.receivedAtMs ?? Date.now(), targetDeviceKey);
             return;
           }
           setErrorMsg(
@@ -377,8 +375,40 @@ export function ContextHostTelemetryCard({
         if (!isStaleReq()) setLoading(false);
       }
     },
-    [isEn, targetDeviceKey, targetIsLocalHost, targetOnline, targetRunnerId],
+    [applySnapshot, isEn, targetDeviceKey, targetIsLocalHost, targetOnline, targetRunnerId],
   );
+
+  useEffect(() => {
+    if (!targetDeviceKey) { setIsStale(false); return; }
+    let timer: number | undefined;
+    const syncFreshness = () => {
+      if (timer !== undefined) { window.clearTimeout(timer); timer = undefined; }
+      if (!activeSnapshot) { setIsStale(false); return false; }
+      const { ageMs, staleAfterMs, isStale: alreadyStale } = getTelemetryFreshness(activeSnapshot, Date.now(), activeReceivedAtMs);
+      if (alreadyStale) { setIsStale(true); return true; }
+      setIsStale(false);
+      if (ageMs !== null) {
+        timer = window.setTimeout(() => setIsStale(true), Math.max(50, staleAfterMs - ageMs));
+      }
+      return false;
+    };
+    syncFreshness();
+    const doc = typeof document !== 'undefined' ? document : null;
+    const win = typeof window !== 'undefined' ? window : null;
+    const handleResume = () => {
+      if (doc && doc.visibilityState !== 'visible') return;
+      if (syncFreshness() && (targetIsLocalHost || (Boolean(targetRunnerId) && targetOnline))) {
+        void loadSnapshot(false);
+      }
+    };
+    doc?.addEventListener?.('visibilitychange', handleResume);
+    win?.addEventListener?.('online', handleResume);
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      doc?.removeEventListener?.('visibilitychange', handleResume);
+      win?.removeEventListener?.('online', handleResume);
+    };
+  }, [activeReceivedAtMs, activeSnapshot, loadSnapshot, targetDeviceKey, targetIsLocalHost, targetOnline, targetRunnerId]);
 
   useEffect(() => {
     void loadSnapshot(false);
