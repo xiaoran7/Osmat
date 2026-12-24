@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复隔离 Worktree 槽位顺序合并冲突恢复与冲突意图持久化：`WorktreeSlotManager.commitAndMerge` 在 `<baseBranch>` 已是槽位 `HEAD` 祖先时跳过重复 `git rebase` 直接 `git merge --no-ff` 并清理槽位；冲突意图合并 `workspace_decisions`（按 `matchesCollabGlob` 匹配并去重）并持久化至 `worktree_slots.conflict_intents_json`（附幂等旧库迁移）；`ContextCollabPanel` 保留 HTTP 409 与刷新后的 `conflictIntents` 并在原生 `<details>` 中展示冲突意图及 `git merge <baseBranch>` 恢复提示。
+
 ### 2026-12-23 · Windows 桌面端窗口销毁串行化与二次启动前台移交
 
 - Windows 宿主抽离 `apps/desktop-win/src-tauri/src/window_lifecycle.rs`：新增有界 `WindowDestroyGate`（上限 `1500ms`）与 UI 线程守卫（`register_ui_thread` / `is_ui_thread`），确保销毁等待仅在后台工作线程执行而不阻塞 Win32 UI 事件循环，在 `release_main_webview` 持有 `window_create_lock()` 期间等待 `WindowEvent::Destroyed` 完成，消除关闭到托盘后立即点击托盘图标重开时的窗口销毁/重建竞态。
