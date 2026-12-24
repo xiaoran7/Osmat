@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 统一多模态图片 Token 估算口径：从 `@osmat/harness` 导出共享常量 `ESTIMATED_TOKENS_PER_IMAGE = 1024`，在 `estimateEntryTokens`、折叠 `savedTokens`（`prepareCheckpoint`）、`estimateTranscriptTokens`、`findFirstKeptEntryId`（兼容无 `tokenEstimate` 历史条目）与 Web `ComposerContextRing`（含历史无估算图片条目与待发送 `store.attachedImages`）中一致计入非助手消息图片估算。
+
 - 修复 Windows 混合 DPI 屏幕切换与最大化跨屏移动后主窗口尺寸与坐标失配的问题：`clamp_placement_to_monitors` 按目标与保存缩放比重算物理宽高再约束至工作区（保持 `window-state.json` v1 兼容），`PlacementTracker::update` 在最大化跨屏或缩放变更时按比例缩放并重锚定恢复坐标，`lib.rs` 在 `WindowEvent::ScaleFactorChanged` 中先于指标同步以事件缩放比与新尺寸纯内存记录窗口状态。
 
 - 修复 `@osmat/mobile-bridge` 的 `replaySkillWithBoundedRepair` 仅在 `assert_app_state` 步骤内校验前台包名的问题：在步骤循环前统一执行前台包名 fail-closed 守卫，拦截 `music_switch`、`smart_shopping`、`course_watch` 及空步骤技能在前台包名不匹配时的越界回放，同时保持预置技能步骤索引与无遥测/匹配回放行为不变。
