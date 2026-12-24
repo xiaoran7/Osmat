@@ -122,7 +122,8 @@ export class TeamService {
     const mentions = this.mentions(team, text).filter((name) => name !== from);
     const done = from !== 'user' && /^\s*\[done\]/i.test(text);
     // Reports and unaddressed user notes would otherwise reach nobody.
-    const to = mentions.length > 0 ? mentions : (done || from === 'user') && from !== COORDINATOR ? [COORDINATOR] : [];
+    const report = done || (from === 'user' && mentions.length === 0);
+    const to = report && from !== COORDINATOR ? [...new Set([...mentions, COORDINATOR])] : mentions;
     const post = this.append(team, from, text, to, done ? 'done' : 'message');
     const author = team.members.find((member) => member.name === from);
     if (author && done) author.state = 'done';

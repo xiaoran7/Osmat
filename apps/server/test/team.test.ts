@@ -40,6 +40,16 @@ function harness() {
 const MINUTE = 60_000;
 
 describe('TeamService', () => {
+  it('sends a completion report to the coordinator even when it mentions someone else', () => {
+    const service = harness().open();
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: 't' });
+    service.spawn(team.id, { name: 'b', task: 't' });
+    expect(service.post(team.id, 'a', '[done] 接口好了，@b 可以接着测').to).toEqual(['b', 'coordinator']);
+    expect(service.post(team.id, 'a', '@b 看一下').to).toEqual(['b']);
+    service.dispose();
+  });
+
   it('briefs a new member and hands its report to the coordinator once it is free', async () => {
     const h = harness();
     const service = h.open();
