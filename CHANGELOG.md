@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Web 远端切号快照中止与代次围栏：`useAgentHubEndpoint` 的 `writeCache` 改为绑定闭包捕获的 `{ hub, account: stableAccount }` 端点身份，并在既有 `useLayoutEffect` 切号时同步触发连接代次递增与快照中止；将快照请求中止与连接代次检查收拢至 `agentHubSnapshot.ts` 的 `createSnapshotRequestRunner`，同时在 `resetConnection` 复位 `loading` 避免未配置网关停留在加载态，杜绝账号/工作区切换窗口内的跨账号串台与缓存污染。
+
 ### 2026-12-23 · 浮层焦点管理、模型切换关闭与预选权限保持
 
 - 新增共用浮层焦点钩子 `useComposerPopoverFocus`（`ComposerModelPopover.tsx`）并接入本地与远端 6 处 Portal 输入框浮层（`ComposerRemoteLaunchPermissionControl`、`AgentHubComposerPopover`、`ComposerAddMenuPopover`、`ComposerPermissionPopover`、`ComposerModelControl`、`ComposerRemoteAgentPopover`），打开时自动聚焦搜索框/选中项/首个可用按钮（跳过折叠 `<details>` 内隐藏项），支持方向键/Home/End 移动并在 `Escape` 关闭时恢复焦点至触发按钮。

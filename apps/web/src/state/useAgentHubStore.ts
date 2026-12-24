@@ -39,7 +39,7 @@ import {
   type HistoryRetryDecision,
 } from './agentHubHistory';
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
-import { canReadLocalRunner, readSessionSnapshots } from './agentHubSnapshot';
+import { canReadLocalRunner, createSnapshotRequestRunner } from './agentHubSnapshot';
 import { resolveGatewaySnapshotFeedback } from './agentHubGatewayFeedback';
 import { createRunnerHelloTracker } from './agentHubHelloTracker';
 import { useAgentHubEndpoint } from './useAgentHubEndpoint';
@@ -78,7 +78,14 @@ export function useAgentHubStore(params: {
 }): AgentHubGlobalStore {
   const { agentHubBaseUrl, initialTarget = null, onToast } = params;
   const network = useNetworkStatus();
-  const { initial, endpointKey, draftScope, writeCache } = useAgentHubEndpoint(params);
+  const connectionEpochRef = useRef<number>(0);
+  const helloEpochRef = useRef<number>(0);
+  const snapshotRunner = useRef(createSnapshotRequestRunner(() => connectionEpochRef.current));
+  const { initial, endpointKey, draftScope, writeCache } = useAgentHubEndpoint(params, () => {
+    connectionEpochRef.current += 1;
+    helloEpochRef.current += 1;
+    snapshotRunner.current.abort();
+  });
   const draftScopeRef = useRef(draftScope); draftScopeRef.current = draftScope;
   const cached = initial.cache;
 
@@ -118,17 +125,14 @@ export function useAgentHubStore(params: {
 
   const globalCursorRef = useRef<number>(resolveInitialStreamAfterCursor(cached?.cachedAt, cached?.cursor));
   const snapshotCursorRef = useRef<number>(0);
-  const snapshotRequest = useRef<AbortController | null>(null);
-  useEffect(() => () => snapshotRequest.current?.abort(), []);
+  useEffect(() => () => snapshotRunner.current.abort(), []);
   const historyRequest = useRef<AbortController | null>(null);
   const pendingRefresh = useRef<{ background: true; preferLocal?: boolean; reconcileGap?: boolean } | null>(null);
   const navigationEpochRef = useRef<number>(0);
-  const connectionEpochRef = useRef<number>(0);
   const resetActionsRef = useRef<() => void>(() => {});
   const autoPreviewedKeysRef = useRef<Set<string>>(new Set());
   const backoffAttemptRef = useRef<number>(0);
   const pendingHistoryRetryRef = useRef<{ key: string; count: number }>({ key: '', count: 0 });
-  const helloEpochRef = useRef<number>(0);
   const helloTrackerRef = useRef(createRunnerHelloTracker());
   const idempotencyRef = useRef(createIdempotencyGuard(1200));
   const timersRef = useRef(createTimerBag());
@@ -170,6 +174,7 @@ export function useAgentHubStore(params: {
     idempotencyRef.current.clear();
     resetActionsRef.current();
     timersRef.current.clearAll();
+    snapshotRunner.current.abort();
     historyRequest.current?.abort();
     pendingRefresh.current = null;
     clearCachedRemoteSessionEvents();
@@ -184,6 +189,7 @@ export function useAgentHubStore(params: {
     activeEventsRef.current = [];
     setActiveTarget(null);
     setLastSyncedAt(null);
+    setLoading(false);
     setError('');
     setRunners([]);
     setSessions([]);
@@ -244,9 +250,7 @@ export function useAgentHubStore(params: {
   }, [writeCache]);
 
   const refreshSnapshot = useCallback(async (opts?: { silent?: boolean; forceHello?: boolean }) => {
-    snapshotRequest.current?.abort();
-    const request = new AbortController();
-    snapshotRequest.current = request;
+    const scope = draftScopeRef.current;
     const hasData = runnersRef.current.length > 0 || sessionsRef.current.length > 0;
     if (!(opts?.silent ?? hasData)) setLoading(true);
     const snapshotStartedAt = Date.now();
@@ -254,81 +258,77 @@ export function useAgentHubStore(params: {
     const current = () => ({
       cursor: globalCursorRef.current, runners: runnersRef.current, sessions: sessionsRef.current,
     });
-    try {
-      await readSessionSnapshots(request.signal, localFirst, current, snap => {
-        if (!snap.configured) {
-          setConfigured(false);
-          resetConnection();
-          return;
-        }
-        setConfigured(true);
-        setLoading(false);
-        setSnapshotPartial(Boolean(snap.gateway));
-        const feedback = resolveGatewaySnapshotFeedback({
-          gateway: snap.gateway, error: snap.error, currentBackoffAttempt: backoffAttemptRef.current,
-          currentGlobalCursor: globalCursorRef.current, currentSnapshotCursor: snapshotCursorRef.current, incomingCursor: snap.cursor,
-        });
-        const { pending, offline } = feedback;
-        if (feedback.nextError !== null) { backoffAttemptRef.current = feedback.nextBackoffAttempt; setError(feedback.nextError); }
-        if (snap.archives !== undefined) {
-          void syncRemoteArchives(snap.archives, snap.runners,
-            (scope, changes) => requestRemoteV3Json('/archives', { scope, changes }, undefined, undefined, AbortSignal.timeout(12_000)),
-            () => onToastRef.current('归档已保存在本机，稍后重试同步'));
-        }
-        if (!snap.gateway) syncPendingChoices(snap.sessions, draftScopeRef.current);
-        const prevRunners = runnersRef.current;
-        const merged = mergeSlimRunnersWithoutFlash(prevRunners, snap.runners);
-        const nextRunners = stabilizeRunners(prevRunners, merged);
-        const nextSessions = stabilizeSessions(sessionsRef.current, snap.sessions, snapshotStartedAt);
-        const runnersChanged = nextRunners !== prevRunners;
-        const sessionsChanged = nextSessions !== sessionsRef.current;
-        if (runnersChanged) {
-          runnersRef.current = nextRunners;
-          setRunners(nextRunners);
-        }
-        if (sessionsChanged) {
-          sessionsRef.current = nextSessions;
-          setSessions(nextSessions);
-        }
-
-        const snapOpts = { snapshotStale: snap.cursor < globalCursorRef.current, gatewayPartial: Boolean(snap.gateway) };
-        setGlobalApprovals((prev) => stabilizeRecordMap(prev, reconcileSnapshotInterventions(prev, prevRunners, snap.runners, nextRunners, snapOpts,
-          (r) => (r.pendingApprovals ?? []).map((app) => [interventionKey(r.id, app.hubSessionId, app.approvalId), { ...app, runnerId: r.id }]))));
-        setGlobalQuestions((prev) => stabilizeRecordMap(prev, reconcileSnapshotInterventions(prev, prevRunners, snap.runners, nextRunners, snapOpts,
-          (r) => (r.pendingQuestions ?? []).map((q) => [questionKey(r.id, q), { ...q, runnerId: r.id }]))));
-
-        const now = Date.now();
-        if (runnersChanged || sessionsChanged || errorRef.current !== '' || fromCacheRef.current || lastSyncedAtRef.current === null) {
-          lastSyncedAtRef.current = now;
-          setLastSyncedAt(now);
-          if (fromCacheRef.current) setFromCache(false);
-        }
-        globalCursorRef.current = feedback.nextGlobalCursor;
-        snapshotCursorRef.current = feedback.nextSnapshotCursor;
-        if (runnersChanged || sessionsChanged || fromCacheRef.current) {
-          writeCache({
-            cachedAt: now, configured: snap.configured, cursor: feedback.cacheCursor,
-            runners: nextRunners, sessions: nextSessions,
-          });
-        }
-        if (!snap.gateway && nextRunners.some((r) => r.online)) {
-          preloadRemoteUsageSummary('7d');
-        }
-        const forceHello = opts?.forceHello === true;
-        const needHelloIds = nextRunners
-          .filter((r) => {
-            if (!r.online || (pending && !r.localDirect)) return false;
-            if (forceHello || !r.hasFullDiscovery || !r.models) return true;
-            return helloTrackerRef.current.isStale(r.id, now);
-          })
-          .map((r) => r.id);
-        if (needHelloIds.length > 0) {
-          void hydrateRunnerHello(needHelloIds, forceHello, pending || offline);
-        }
+    await snapshotRunner.current.read(localFirst, current, snap => {
+      if (!snap.configured) {
+        setConfigured(false);
+        resetConnection();
+        return;
+      }
+      setConfigured(true);
+      setLoading(false);
+      setSnapshotPartial(Boolean(snap.gateway));
+      const feedback = resolveGatewaySnapshotFeedback({
+        gateway: snap.gateway, error: snap.error, currentBackoffAttempt: backoffAttemptRef.current,
+        currentGlobalCursor: globalCursorRef.current, currentSnapshotCursor: snapshotCursorRef.current, incomingCursor: snap.cursor,
       });
-    } finally {
-      if (!request.signal.aborted) setLoading(false);
-    }
+      const { pending, offline } = feedback;
+      if (feedback.nextError !== null) { backoffAttemptRef.current = feedback.nextBackoffAttempt; setError(feedback.nextError); }
+      if (snap.archives !== undefined) {
+        void syncRemoteArchives(snap.archives, snap.runners,
+          (scope, changes) => requestRemoteV3Json('/archives', { scope, changes }, undefined, undefined, AbortSignal.timeout(12_000)),
+          () => onToastRef.current('归档已保存在本机，稍后重试同步'));
+      }
+      if (!snap.gateway) syncPendingChoices(snap.sessions, scope);
+      const prevRunners = runnersRef.current;
+      const merged = mergeSlimRunnersWithoutFlash(prevRunners, snap.runners);
+      const nextRunners = stabilizeRunners(prevRunners, merged);
+      const nextSessions = stabilizeSessions(sessionsRef.current, snap.sessions, snapshotStartedAt);
+      const runnersChanged = nextRunners !== prevRunners;
+      const sessionsChanged = nextSessions !== sessionsRef.current;
+      if (runnersChanged) {
+        runnersRef.current = nextRunners;
+        setRunners(nextRunners);
+      }
+      if (sessionsChanged) {
+        sessionsRef.current = nextSessions;
+        setSessions(nextSessions);
+      }
+
+      const snapOpts = { snapshotStale: snap.cursor < globalCursorRef.current, gatewayPartial: Boolean(snap.gateway) };
+      setGlobalApprovals((prev) => stabilizeRecordMap(prev, reconcileSnapshotInterventions(prev, prevRunners, snap.runners, nextRunners, snapOpts,
+        (r) => (r.pendingApprovals ?? []).map((app) => [interventionKey(r.id, app.hubSessionId, app.approvalId), { ...app, runnerId: r.id }]))));
+      setGlobalQuestions((prev) => stabilizeRecordMap(prev, reconcileSnapshotInterventions(prev, prevRunners, snap.runners, nextRunners, snapOpts,
+        (r) => (r.pendingQuestions ?? []).map((q) => [questionKey(r.id, q), { ...q, runnerId: r.id }]))));
+
+      const now = Date.now();
+      if (runnersChanged || sessionsChanged || errorRef.current !== '' || fromCacheRef.current || lastSyncedAtRef.current === null) {
+        lastSyncedAtRef.current = now;
+        setLastSyncedAt(now);
+        if (fromCacheRef.current) setFromCache(false);
+      }
+      globalCursorRef.current = feedback.nextGlobalCursor;
+      snapshotCursorRef.current = feedback.nextSnapshotCursor;
+      if (runnersChanged || sessionsChanged || fromCacheRef.current) {
+        writeCache({
+          cachedAt: now, configured: snap.configured, cursor: feedback.cacheCursor,
+          runners: nextRunners, sessions: nextSessions,
+        });
+      }
+      if (!snap.gateway && nextRunners.some((r) => r.online)) {
+        preloadRemoteUsageSummary('7d');
+      }
+      const forceHello = opts?.forceHello === true;
+      const needHelloIds = nextRunners
+        .filter((r) => {
+          if (!r.online || (pending && !r.localDirect)) return false;
+          if (forceHello || !r.hasFullDiscovery || !r.models) return true;
+          return helloTrackerRef.current.isStale(r.id, now);
+        })
+        .map((r) => r.id);
+      if (needHelloIds.length > 0) {
+        void hydrateRunnerHello(needHelloIds, forceHello, pending || offline);
+      }
+    }, () => setLoading(false));
   }, [hydrateRunnerHello, resetConnection, writeCache]);
 
   const applyBindings = useCallback((updates: Parameters<typeof applyBindingUpdatesToSessions>[1], observedAtMs?: number) => {
