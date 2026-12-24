@@ -162,6 +162,11 @@ object OsmatWorkOverlayManager {
         return OsmatNotificationHelper.isPersistentKeepAliveEnabled(ctx)
     }
 
+    internal fun shouldCloseSessionWindowOnScreenChange(
+        interactive: Boolean,
+        hasSessionWindow: Boolean,
+    ): Boolean = !interactive && hasSessionWindow
+
     private fun registerScreenStateReceiver(context: Context) {
         if (screenStateReceiver != null) return
         val receiver = object : BroadcastReceiver() {
@@ -171,7 +176,12 @@ object OsmatWorkOverlayManager {
                     Intent.ACTION_SCREEN_OFF -> false
                     else -> return
                 }
-                mainHandler?.post { remote.onScreenInteractiveChanged(interactive) }
+                mainHandler?.post {
+                    if (shouldCloseSessionWindowOnScreenChange(interactive, hasSessionWindow)) {
+                        closeSessionWindow()
+                    }
+                    remote.onScreenInteractiveChanged(interactive)
+                }
             }
         }
         val filter = IntentFilter().apply {

@@ -576,8 +576,13 @@ class MainActivity : FragmentActivity() {
         lastRecoveryAtMs = now
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
-            if (recreate) {
-                val container = rootContainer ?: return@runOnUiThread
+            val container = if (recreate) rootContainer ?: return@runOnUiThread else null
+            pendingDeepLinkSessionKey = WebViewRecoveryHelper.resolveRecoverySessionKey(
+                pendingDeepLinkSessionKey,
+                floatingSessionKey,
+                OsmatNotificationHelper.activeSessionKey,
+            )
+            if (recreate && container != null) {
                 OsmatWorkOverlayManager.closeSessionWindow()
                 dictation.cancel()
                 webView?.apply {
@@ -592,6 +597,9 @@ class MainActivity : FragmentActivity() {
             }
             shouldClearHistoryOnNextFinish = true
             loadWorkbenchSurface(keepAliveService?.boundPort ?: loadedLoopbackPort, keepAliveService?.loopbackToken)
+            if (WebViewRecoveryHelper.shouldPauseRecoveredWebView(lifecycle.currentState, OsmatWorkOverlayManager.showingSession)) {
+                webView?.let { wv -> runCatching { wv.onPause(); wv.pauseTimers() } }
+            }
         }
     }
 

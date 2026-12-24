@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Android 悬浮窗生命周期与 WebView 恢复连续性加固
+
+- 修复 Android WebView 渲染进程崩溃或后台恢复重建时丢弃当前本地/远端会话且在后台空转计时器的问题：`WebViewRecoveryHelper` 新增 `resolveRecoverySessionKey`（按 `pendingDeepLinkSessionKey` > `floatingSessionKey` > `activeSessionKey` 保留会话键）与 `shouldPauseRecoveredWebView`，`MainActivity.recoverWebViewSurface` 在重建重载前写入待恢复会话键，并在 Activity 处于非 `STARTED` 且无悬浮会话展示时立即暂停新 WebView 与计时器。
+- 修复锁屏后已展开悬浮窗滞留后台并抑制任务提醒的问题：`OsmatWorkOverlayManager` 新增 `shouldCloseSessionWindowOnScreenChange` 并在收到 `ACTION_SCREEN_OFF` 时于主线程关闭 `sessionWindow`，归还并暂停 WebView、复位 `showingSession` 以恢复任务完成与审批通知。
+- `AndroidManifest.xml` 为 `MainActivity` 补齐 `smallestScreenSize` 配置变更声明，避免折叠屏展开/折叠或分屏缩放触发 Activity 重建导致当前对话与听写中断。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
