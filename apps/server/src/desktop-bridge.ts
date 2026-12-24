@@ -281,8 +281,19 @@ export class DesktopNativeBridge {
       return { ok: false, driverAvailable: false, windows: [], error: DRIVER_NOT_FOUND_MSG };
     }
     const { json, errorMessage } = await this.runDriverSubcommand(bin, 'list-windows');
-    if (json && Array.isArray(json.windows)) {
-      return { ok: Boolean(json.ok ?? true), driverAvailable: true, windows: json.windows as LiveDesktopWindowInfo[] };
+    if (json) {
+      const windows = Array.isArray(json.windows) ? (json.windows as LiveDesktopWindowInfo[]) : [];
+      const ok = Boolean(json.ok ?? Array.isArray(json.windows));
+      const rawError = optStr(json.error);
+      const error = rawError && rawError.trim().length > 0
+        ? rawError
+        : (ok ? undefined : errorMessage ?? 'Native list-windows failed.');
+      return {
+        ok,
+        driverAvailable: true,
+        windows,
+        ...(error ? { error } : {}),
+      };
     }
     return {
       ok: false,

@@ -4,6 +4,7 @@
 use crate::safety_gate::get_self_pid_and_integrity_cached;
 use crate::uia_and_capture::{check_hwnd_safety_gate_with_snapshot, with_thread_uia};
 use crate::uia_pid_gate::UiaPidGate;
+use crate::uia_selector::{matches_uia_selector, verify_value_readback};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -183,9 +184,14 @@ fn find_safe_uia_element(
                 };
                 let elem_auto = child.CachedAutomationId().map(|b| b.to_string()).unwrap_or_default();
 
-                let matched = target_ref.is_some_and(|r| r.eq_ignore_ascii_case(&ref_label))
-                    || target_auto.is_some_and(|a| !elem_auto.is_empty() && elem_auto.eq_ignore_ascii_case(a))
-                    || target_name.is_some_and(|n| !elem_name.is_empty() && elem_name.eq_ignore_ascii_case(n));
+                let matched = matches_uia_selector(
+                    target_ref,
+                    target_auto,
+                    target_name,
+                    &ref_label,
+                    &elem_auto,
+                    &elem_name,
+                );
 
                 if matched {
                     if is_password {
@@ -302,6 +308,19 @@ pub fn set_value_window_uia(
         let bstr = BSTR::from(value);
         if let Err(e) = pat.SetValue(&bstr) {
             return fail_act("set_value_uia", hwnd_val, format!("ValuePattern::SetValue failed: {e}"));
+        }
+        let readback = match pat.CurrentValue() {
+            Ok(val) => val.to_string(),
+            Err(e) => {
+                return fail_act(
+                    "set_value_uia",
+                    hwnd_val,
+                    format!("VALUE_READBACK_FAILED: ValuePattern::CurrentValue failed: {e}"),
+                );
+            }
+        };
+        if let Err(mismatch) = verify_value_readback(value, &readback) {
+            return fail_act("set_value_uia", hwnd_val, mismatch.format_error());
         }
         DesktopActuationResult {
             ok: true,

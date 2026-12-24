@@ -424,7 +424,7 @@ async fn osmat_host_doctor(app: AppHandle) -> Result<DesktopHostDoctorReport, St
 async fn osmat_desktop_windows() -> Result<Vec<LiveDesktopWindowInfo>, String> {
     tauri::async_runtime::spawn_blocking(list_desktop_windows)
         .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
+        .map_err(|e| format!("spawn_blocking failed: {e}"))?
 }
 
 #[tauri::command]
