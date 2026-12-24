@@ -495,13 +495,13 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
 
     if (signal?.aborted) return finishAborted(turn);
     if (!turnRes.ok) {
+      if (turnRes.streamInterrupted && streamedText.trim()) {
+        appendEntry({ kind: 'assistant', title: `Turn #${turn} (interrupted)`, content: streamedText, modelId: resolvedModel });
+        messages.push({ role: 'assistant', content: streamedText });
+      }
       if (canResumeInterruptedTurn(turnRes, streamResumesUsed, turn, maxTurns)) {
         streamResumesUsed += 1;
         recordGuard('stream-interruption-resume');
-        if (streamedText.trim()) {
-          appendEntry({ kind: 'assistant', title: `Turn #${turn} (interrupted)`, content: streamedText, modelId: resolvedModel });
-          messages.push({ role: 'assistant', content: streamedText });
-        }
         injectGuardNudge('Stream Interruption Resume', STREAM_RESUME_NUDGE);
         continue;
       }

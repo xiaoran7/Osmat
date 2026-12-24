@@ -72,6 +72,7 @@ describe('stream interruption resume', () => {
     expect(requests).toHaveLength(3);
     expect(res.ok).toBe(false);
     expect(res.errorMessage).toContain('interrupted 3 times in a row');
+    expect(res.entries.filter((e) => e.title?.endsWith('(interrupted)')).map((e) => e.content)).toEqual(['a', 'b', 'c']);
   });
 
   it('starts a new budget after a successful turn', async () => {
