@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `AgentHubRemoteCard` 同名远端工作站无区分标识且刷新异常清空已缓存会话的问题：复用 `agenthubRunnerLabels` 构建 `buildRunnerDisplayLabelMap`（同名工作站追加 6 位尾部 ID 后缀，尾部冲突时回退完整 ID，唯一名称保持原样），同步覆盖快捷选目录按钮、活跃会话行、历史恢复候选与 `AgentHubRemoteFolderModal`；将「工作站会话」异常态改为顶部非独占 `role="alert"` 横幅并附带行内「重试」按钮（`loading` 时禁用、无 `agentHub` 时省略），在报错期间继续保留已缓存的在线工作站、活跃会话与可恢复候选，并在空列表报错时隐藏矛盾的已连接空态文案。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
