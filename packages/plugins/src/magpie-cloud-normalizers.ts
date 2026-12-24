@@ -255,6 +255,20 @@ export function normalizeRequestRow(raw: unknown, idx: number): MagpieUsageReque
   };
 }
 
+export function clampQueryLimit(limit: unknown, fallback = 30, min = 1, max = 100): number {
+  const safeFallback = Math.max(min, Math.min(max, Math.floor(fallback)));
+  if (typeof limit !== 'number' || !Number.isFinite(limit)) return safeFallback;
+  return Math.max(min, Math.min(max, Math.floor(limit)));
+}
+
+export function extractMcpRpcError(rawError: unknown, fallback: string): string {
+  if (typeof rawError === 'string') {
+    return nonEmptyStr(rawError) || fallback;
+  }
+  const errObj = asObj(rawError);
+  return nonEmptyStr(errObj.message) || nonEmptyStr(errObj.error) || fallback;
+}
+
 /**
  * Aggregates real per-window usage totals (`24h` | `7d` | `30d`) from Magpie's `series` array
  * when the upstream endpoint always returns a full 30-day series regardless of `?window=`.
@@ -273,6 +287,7 @@ export function summarizeUsageWindowFromSeries(
   errors: number;
   byModel: MagpieUsageBucket[];
   byProvider: MagpieUsageBucket[];
+  byAccount: MagpieUsageBucket[];
 } | null {
   const series = Array.isArray(rawUsage.series) ? rawUsage.series : null;
   if (!series || series.length === 0) return null;
@@ -284,12 +299,15 @@ export function summarizeUsageWindowFromSeries(
 
   const cutoffMs = Date.now() - daysBack * 24 * 60 * 60 * 1000;
   // Series buckets are daily midnight timestamps in local timezone; include buckets whose end-of-day is >= cutoffMs
+  let parseableCount = 0;
   const selected = series.filter((entry) => {
     const eo = asObj(entry);
     const ts = Date.parse(asStr(eo.time));
     if (!Number.isFinite(ts)) return false;
+    parseableCount += 1;
     return ts + 24 * 60 * 60 * 1000 >= cutoffMs;
   });
+  if (parseableCount === 0) return null;
 
   let requests = 0;
   let inputTokens = 0;
@@ -301,6 +319,7 @@ export function summarizeUsageWindowFromSeries(
   let errors = 0;
   const modelMap = new Map<string, MagpieUsageBucket>();
   const providerMap = new Map<string, MagpieUsageBucket>();
+  const accountMap = new Map<string, MagpieUsageBucket>();
 
   const accumulateBucket = (
     map: Map<string, MagpieUsageBucket>,
@@ -310,7 +329,7 @@ export function summarizeUsageWindowFromSeries(
     const bo = asObj(rawVal);
     const prev = map.get(key) ?? {
       key,
-      label: key,
+      label: asStr(bo.label ?? bo.name, key),
       requests: 0,
       inputTokens: 0,
       outputTokens: 0,
@@ -318,9 +337,18 @@ export function summarizeUsageWindowFromSeries(
       totalTokens: 0,
       costUsd: 0,
     };
+    const input = asNum(bo.input_tokens ?? bo.inputTokens ?? bo.input);
+    const output = asNum(bo.output_tokens ?? bo.outputTokens ?? bo.output);
+    const cacheRead = asNum(bo.cache_read_tokens ?? bo.cacheReadTokens ?? bo.cache_read);
+    const cacheWrite = asNum(bo.cache_write_tokens ?? bo.cacheWriteTokens ?? bo.cache_write);
+    const bucketErrors = asOptNum(bo.errors);
     prev.requests += asNum(bo.calls ?? bo.requests ?? bo.count);
-    prev.totalTokens += asNum(bo.tokens ?? bo.totalTokens ?? bo.total_tokens);
+    prev.inputTokens += input;
+    prev.outputTokens += output;
+    prev.cacheReadTokens += cacheRead;
+    prev.totalTokens += resolveUsageTotalTokens(bo, input, output, cacheRead, cacheWrite);
     prev.costUsd += asNum(bo.cost ?? bo.costUsd ?? bo.cost_usd);
+    if (bucketErrors !== undefined) prev.errors = (prev.errors ?? 0) + bucketErrors;
     map.set(key, prev);
   };
 
@@ -343,6 +371,8 @@ export function summarizeUsageWindowFromSeries(
     for (const [k, v] of Object.entries(byMod)) accumulateBucket(modelMap, k, v);
     const byProv = asObj(by.provider);
     for (const [k, v] of Object.entries(byProv)) accumulateBucket(providerMap, k, v);
+    const byAcc = asObj(by.account);
+    for (const [k, v] of Object.entries(byAcc)) accumulateBucket(accountMap, k, v);
   }
 
   return {
@@ -356,5 +386,6 @@ export function summarizeUsageWindowFromSeries(
     errors,
     byModel: Array.from(modelMap.values()).sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 20),
     byProvider: Array.from(providerMap.values()).sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 20),
+    byAccount: Array.from(accountMap.values()).sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 20),
   };
 }

@@ -259,7 +259,7 @@ internal class LoopbackMagpieRoutes(
                             add(
                                 buildJsonObject {
                                     put("name", name)
-                                    put("endpoint", "/v1/magpie/mcp/${URLEncoder.encode(name, StandardCharsets.UTF_8.name())}")
+                                    put("endpoint", "/v1/magpie/mcp/${URLEncoder.encode(name, StandardCharsets.UTF_8.name()).replace("+", "%20")}")
                                     put("enabled", true)
                                 },
                             )
@@ -299,7 +299,7 @@ internal class LoopbackMagpieRoutes(
             if (server !in pluginCfg.enabledMcpServers) {
                 return reply(403, mcpServerNotEnabledBody(server))
             }
-            val args = body["arguments"] ?: buildJsonObject {}
+            val args = body["arguments"].objOrNull() ?: buildJsonObject {}
             val res = magpieClient.callMcpTool(server, tool, args)
             return reply(res.status, res.bodyJson)
         }

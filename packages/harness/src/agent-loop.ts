@@ -32,7 +32,6 @@ import {
   resolveEffectiveLeafId,
   resolvePermissionPolicy,
   seedPriorMessages,
-  validateToolCallArguments,
 } from './agent-loop-helpers.js';
 import {
   parseManualCompactSlashCommand,
@@ -42,17 +41,18 @@ import {
   type PrefetchedSubagentMap,
 } from './agent-loop-subagents.js';
 import {
+  executeProgressiveToolSearch,
+  gateAndActivateToolCall,
+  initializeLoopToolSurface,
+} from './agent-loop-tool-surface.js';
+import {
+  consumePrefetchedToolEntry,
   drainPrefetchedBatch,
-  enforcePreToolApprovalGate,
   evaluatePostTurnCompletionGuards,
   evaluateRepeatCallStep,
   executeExtraToolSafely,
-  executeProgressiveToolSearch,
   handlePostToolApprovalPause,
-  initializeLoopToolSurface,
-  maybeAutoActivateDeferredTool,
   planConcurrentReadonlyPrefetch,
-  resolveToolSchemaForCall,
   skipRemainingBatchToolCalls,
   type PostTurnGuardState,
   type PrefetchedToolMap,
@@ -600,39 +600,14 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         continue;
       }
 
-      const resolvedToolSchema = resolveToolSchemaForCall(call.name, toolSchemaMap, deferredToolPool);
-      if (!resolvedToolSchema && !hasCatchAllExtraExecutor) {
-        const unauthMsg = `[UNAUTHORIZED_TOOL] Tool "${call.name}" is not enabled in this runtime profile${readonlySubagent ? ' (readonly subagent)' : ''}.`;
-        emitToolExchange(call, 'blocked', unauthMsg, true);
-        emitToolEnd(turn, call, 'blocked', true, unauthMsg, toolStartMs);
-        continue;
-      }
-
-      if (call.parseError) {
-        const parseMsg = `Malformed tool JSON arguments: ${call.parseError}`;
-        emitToolExchange(call, 'failed', parseMsg, true);
-        emitToolEnd(turn, call, 'failed', true, parseMsg, toolStartMs);
-        continue;
-      }
-
-      const validationErr = validateToolCallArguments(call, resolvedToolSchema);
-      if (validationErr) {
-        emitToolExchange(call, 'failed', `[VALIDATION_ERROR] ${validationErr}`, true);
-        emitToolEnd(turn, call, 'failed', true, `[VALIDATION_ERROR] ${validationErr}`, toolStartMs, true);
-        continue;
-      }
-
-      const approvalOutcome = await enforcePreToolApprovalGate({
-        call, options, permissionPolicy, sessionAllowedTools, signal, appendEntry,
-        emitToolExchange: (c, st, msg, isErr) => emitToolExchange(c, st, msg, isErr),
-        emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
+      const gateOutcome = await gateAndActivateToolCall({
+        call, toolSchemaMap, deferredToolPool, activeTools, nextSections,
+        hasCatchAllExtraExecutor, readonlySubagent, options, permissionPolicy,
+        sessionAllowedTools, signal, appendEntry, emitToolExchange,
+        emitToolEnd: (c, st, isErr, msg, recoverable) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs, recoverable),
       });
-      if (signal?.aborted || approvalOutcome === 'aborted') break;
-      if (approvalOutcome === 'blocked') continue;
-
-      maybeAutoActivateDeferredTool({
-        callName: call.name, toolSchemaMap, deferredToolPool, activeTools, nextSections, appendEntry,
-      });
+      if (signal?.aborted || gateOutcome === 'aborted') break;
+      if (gateOutcome === 'skip') continue;
 
       let pauseForApproval: { code: string; reason: string } | undefined;
       if (call.name === 'tool_search') {
@@ -662,6 +637,10 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
               maxTurns,
               runLoop: runAdaptiveAgentLoop,
             });
+        if (call.input.readonly === false) {
+          lastKnownContentByPath.clear();
+          readTokensByPath.clear();
+        }
         const child = subOutcome.subResult;
         if (child) {
           accumulateUsage(totalUsage, child.totalUsage);
@@ -682,7 +661,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
             ? (c, opts) => options.extraToolExecutor!({ ...c, name: originalExtraName }, opts)
             : options.extraToolExecutor;
           extraHandled = (await executeExtraToolSafely({
-            call, executor, signal,
+            call, executor, signal, readTokensByPath, lastKnownContentByPath,
             allowFallthrough: hasCatchAllExtraExecutor && !extraToolNames.has(call.name) && toolSchemaMap.has(call.name),
             emitToolExchange: (c, st, msg, isErr) => emitToolExchange(c, st, msg, isErr),
             emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
@@ -691,12 +670,9 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         if (!extraHandled) {
           let outcome: Awaited<ReturnType<typeof dispatchWorkspaceOrCodemodeTool>>;
           if (prefetchedEntry) {
-            consumedToolIndices.add(callIdx);
-            const prefetchedRes = await prefetchedEntry.promise;
-            if (!prefetchedRes.ok) throw prefetchedRes.error;
-            outcome = prefetchedRes.outcome;
-            for (const [k, v] of prefetchedEntry.stagedReadTokens) readTokensByPath.set(k, v);
-            for (const [k, v] of prefetchedEntry.stagedLastKnown) lastKnownContentByPath.set(k, v);
+            outcome = await consumePrefetchedToolEntry({
+              entry: prefetchedEntry, callIdx, consumedToolIndices, readTokensByPath, lastKnownContentByPath,
+            });
           } else {
             outcome = await dispatchWorkspaceOrCodemodeTool({
               call, decision, workspace, codemodeRunner, readTokensByPath, lastKnownContentByPath,

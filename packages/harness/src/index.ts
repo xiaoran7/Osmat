@@ -8,6 +8,7 @@ export {
 } from './adaptive-router.js';
 
 export {
+  ESTIMATED_TOKENS_PER_IMAGE,
   buildPiSovereignSections,
   buildPiSystemDelta,
   estimateEntryTokens,
@@ -117,7 +118,7 @@ export {
   stableJson,
 } from './agent-tools.js';
 export type { BuildToolSchemaOptions } from './agent-tools.js';
-export { initializeLoopToolSurface } from './agent-loop-turn-helpers.js';
+export { initializeLoopToolSurface } from './agent-loop-tool-surface.js';
 
 export {
   estimateTranscriptTokens,

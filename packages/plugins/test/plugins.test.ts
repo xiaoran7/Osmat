@@ -291,4 +291,54 @@ describe('@osmat/plugins', () => {
     const hermesAlias = getDefaultPluginManifests(['hermes']);
     expect(hermesAlias.find((m) => m.id === 'hermes-cloud')?.enabled).toBe(true);
   });
+
+  it('normalizes capitalized owned_by for wire protocol and never demotes frontier models via display_name speed labels', () => {
+    const anthropicCap = classifyMagpieModel({
+      id: 'anthropic/claude-opus-4-6',
+      display_name: 'Claude Opus 4.6 Fast',
+      owned_by: 'Anthropic',
+      reasoning: true,
+      supported_reasoning_levels: [{ effort: 'high' }, { effort: 'xhigh' }],
+      context_window: 1_000_000,
+      max_output_tokens: 64_000,
+      magpie_price: { input: 5, output: 25 },
+    });
+    expect(anthropicCap.preferredWireApi).toBe('anthropic-messages');
+    expect(anthropicCap.tier).toBe('frontier');
+    expect(anthropicCap.tierScore).toBeGreaterThanOrEqual(75);
+
+    const edgeDisplay = classifyMagpieModel({
+      id: 'openai/gpt-5.4-pro',
+      display_name: 'GPT-5.4 Pro Edge',
+      owned_by: 'OpenAI',
+      reasoning: true,
+      supported_reasoning_levels: [{ effort: 'high' }, { effort: 'xhigh' }],
+      context_window: 400_000,
+      max_output_tokens: 64_000,
+      native_endpoints: ['/v1/responses'],
+      magpie_price: { input: 10, output: 40 },
+    });
+    expect(edgeDisplay.tier).toBe('frontier');
+
+    const googleCap = classifyMagpieModel({
+      id: 'google/gemini-2.5-pro',
+      display_name: 'Gemini 2.5 Pro',
+      owned_by: 'Google',
+      reasoning: true,
+    });
+    expect(googleCap.preferredWireApi).toBe('gemini-generate-content');
+
+    const slugDemoted = classifyMagpieModel({
+      id: 'openai/gpt-5-mini',
+      display_name: 'GPT-5 Mini',
+      owned_by: 'OpenAI',
+      reasoning: false,
+      context_window: 128_000,
+      max_output_tokens: 16_384,
+      magpie_price: { input: 0.15, output: 0.6 },
+      native_endpoints: ['/v1/responses'],
+    });
+    expect(slugDemoted.tier).toBe('fast_weak');
+    expect(slugDemoted.tierReasons.some((r) => r.includes('fast-weak-tokens(mini)'))).toBe(true);
+  });
 });

@@ -4,6 +4,7 @@ import dev.tanner.osmat.keepalive.PhoneDirectWireClient.AgentTokenUsage
 import dev.tanner.osmat.keepalive.PhoneDirectWireClient.AgentToolCall
 import dev.tanner.osmat.keepalive.PhoneDirectWireClient.AgentToolSpec
 import dev.tanner.osmat.security.PcSessionContextSupport
+import dev.tanner.osmat.security.PcSessionContextSupport.AgentHubAccountScope
 import dev.tanner.osmat.security.SecureConfigStore.StoredContext
 import dev.tanner.osmat.security.SecureConfigStore.StoredSessionMessage
 import kotlinx.serialization.json.Json
@@ -17,6 +18,7 @@ import kotlinx.serialization.json.put
 
 private val PC_CONTROL_PERSIST_KEYS = listOf(
     "ok", "runnerId", "hubSessionId", "cursor", "reset", "commandId", "status", "state", "code", "local",
+    PcSessionContextSupport.PC_SESSION_ORIGIN_KEY, PcSessionContextSupport.PC_SESSION_AUTH_FP_KEY,
 )
 private val REPLY_PREVIEW_TEXT_KEYS = listOf("text", "content", "message")
 
@@ -126,7 +128,10 @@ internal fun compactPcControlForPersistence(rawJson: String, maxChars: Int = 16_
     return if (effectiveMessage != null) buildPayload(effectiveMessage, null) else baseNoMsg
 }
 
-internal fun sessionContext(history: List<StoredSessionMessage>): StoredContext {
+internal fun sessionContext(
+    history: List<StoredSessionMessage>,
+    activeAccount: AgentHubAccountScope? = null,
+): StoredContext {
     val last = history.indexOfLast { it.role == "compaction" && it.checkpointContext != null }
     val previous = history.getOrNull(last)?.checkpointContext
     val first = previous?.initialRequest?.takeIf { it.isNotEmpty() }
@@ -142,7 +147,11 @@ internal fun sessionContext(history: List<StoredSessionMessage>): StoredContext 
         }
     }
 
-    val mergedPc = PcSessionContextSupport.mergePcSessions(previous?.pcSessions.orEmpty(), tail)
+    val mergedPc = PcSessionContextSupport.mergePcSessions(
+        previous?.pcSessions.orEmpty(),
+        tail,
+        activeAccount = activeAccount,
+    )
     if (mergedPc.sawPcControl) tools.add("pc_control")
     return StoredContext(first, tools.toList(), mergedPc.sessions)
 }

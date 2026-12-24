@@ -20,11 +20,10 @@ import {
   resolveEffectiveLeafId,
   validateToolCallArguments,
 } from './agent-loop-helpers.js';
-import { buildHarnessToolSchemas, dispatchWorkspaceOrCodemodeTool, stableJson } from './agent-tools.js';
+import { resolveToolSchemaForCall } from './agent-loop-tool-surface.js';
+import { dispatchWorkspaceOrCodemodeTool, stableJson } from './agent-tools.js';
 import { verifyClaimReceipt } from './omo-guards.js';
-import { buildPiSystemDelta, sessionBranch } from './pi-sovereign.js';
-import { buildToolSearchSchema } from './production-tool-schemas.js';
-import { rankDeferredTools } from './tool-search.js';
+import { sessionBranch } from './pi-sovereign.js';
 
 /**
  * Osmat Agent Loop Turn Helpers (`agent-loop-turn-helpers.ts`).
@@ -47,6 +46,7 @@ export interface PrefetchedToolEntry {
   startedMs: number;
   stagedReadTokens: Map<string, string>;
   stagedLastKnown: Map<string, string>;
+  stagedLastKnownDeletes: Set<string>;
   promise: Promise<PrefetchedToolOutcome>;
 }
 
@@ -128,10 +128,22 @@ export function planConcurrentReadonlyPrefetch(params: PrefetchGuardParams & {
       const batchCall = toolCalls[k]!;
       const stagedReadTokens = new Map<string, string>();
       const stagedLastKnown = new Map<string, string>();
+      const stagedLastKnownDeletes = new Set<string>();
+      const rawSet = stagedLastKnown.set.bind(stagedLastKnown);
+      const rawDelete = stagedLastKnown.delete.bind(stagedLastKnown);
+      stagedLastKnown.set = (key, value) => {
+        stagedLastKnownDeletes.delete(key);
+        return rawSet(key, value);
+      };
+      stagedLastKnown.delete = (key) => {
+        stagedLastKnownDeletes.add(key);
+        return rawDelete(key);
+      };
       prefetchedByIndex.set(k, {
         startedMs: Date.now(),
         stagedReadTokens,
         stagedLastKnown,
+        stagedLastKnownDeletes,
         promise: dispatchWorkspaceOrCodemodeTool({
           call: batchCall,
           decision: params.decision,
@@ -222,6 +234,22 @@ export async function drainPrefetchedBatch(params: {
   }
 }
 
+export async function consumePrefetchedToolEntry(params: {
+  entry: PrefetchedToolEntry;
+  callIdx: number;
+  consumedToolIndices: Set<number>;
+  readTokensByPath: Map<string, string>;
+  lastKnownContentByPath: Map<string, string>;
+}): Promise<Awaited<ReturnType<typeof dispatchWorkspaceOrCodemodeTool>>> {
+  params.consumedToolIndices.add(params.callIdx);
+  const prefetchedRes = await params.entry.promise;
+  if (!prefetchedRes.ok) throw prefetchedRes.error;
+  for (const [k, v] of params.entry.stagedReadTokens) params.readTokensByPath.set(k, v);
+  for (const k of params.entry.stagedLastKnownDeletes) params.lastKnownContentByPath.delete(k);
+  for (const [k, v] of params.entry.stagedLastKnown) params.lastKnownContentByPath.set(k, v);
+  return prefetchedRes.outcome;
+}
+
 export function skipRemainingBatchToolCalls(params: {
   toolCalls: readonly WireToolCall[];
   fromIndex: number;
@@ -306,202 +334,6 @@ export function evaluatePostTurnCompletionGuards(params: {
   return false;
 }
 
-export function initializeLoopToolSurface(params: {
-  options: Pick<LiveAgentLoopOptions, 'tieredTools' | 'extraTools' | 'extraToolExecutor' | 'priorEntries' | 'activeLeafId'>;
-  decision: HarnessDecision;
-  surface: 'desktop' | 'android';
-  adbConnected: boolean;
-  subagentDepth: number;
-  readonlySubagent: boolean;
-}): {
-  activeTools: WireToolSchema[];
-  deferredToolPool: WireToolSchema[];
-  toolSchemaMap: Map<string, WireToolSchema>;
-  extraToolNames: Set<string>;
-  extraToolAliases: Map<string, string>;
-  hasCatchAllExtraExecutor: boolean;
-} {
-  const { options, decision, surface, adbConnected, subagentDepth, readonlySubagent } = params;
-  const tiered = options.tieredTools ?? decision.resolvedMode === 'pi-sovereign';
-  const baseTools = buildHarnessToolSchemas(decision, {
-    tiered, surface, adbConnected, subagentDepth, readonlyOnly: readonlySubagent,
-  });
-  const rawFullSurfaceTools = tiered && !readonlySubagent
-    ? buildHarnessToolSchemas(decision, { surface, adbConnected, subagentDepth })
-    : [];
-  const fullSurfaceTools = surface === 'android'
-    ? rawFullSurfaceTools.filter((s) => s.name !== 'desktop_inspect' && s.name !== 'desktop_act')
-    : rawFullSurfaceTools;
-  const deferredToolPool: WireToolSchema[] = fullSurfaceTools.filter(
-    (s) => !baseTools.some((bt) => bt.name === s.name),
-  );
-  const builtInNames = new Set([...baseTools, ...deferredToolPool].map((tool) => tool.name));
-  builtInNames.add('tool_search');
-  const usedNames = new Set<string>(builtInNames);
-  const extraResolved: WireToolSchema[] = [];
-  const extraToolAliases = new Map<string, string>();
-  if (options.extraTools?.length && !readonlySubagent) {
-    for (const tool of options.extraTools) {
-      if (!usedNames.has(tool.name)) {
-        usedNames.add(tool.name);
-        extraResolved.push(tool);
-        continue;
-      }
-      let exposedName = `extra__${tool.name}`;
-      let suffix = 2;
-      while (usedNames.has(exposedName)) {
-        exposedName = `extra__${tool.name}__${suffix}`;
-        suffix += 1;
-      }
-      usedNames.add(exposedName);
-      extraToolAliases.set(exposedName, tool.name);
-      extraResolved.push({ ...tool, name: exposedName });
-    }
-  }
-  const activeTools: WireToolSchema[] = [...baseTools];
-  if (tiered) deferredToolPool.push(...extraResolved);
-  else activeTools.push(...extraResolved);
-  if (deferredToolPool.length > 0 && !activeTools.some((t) => t.name === 'tool_search')) {
-    activeTools.push(buildToolSearchSchema());
-  }
-  const toolSchemaMap = new Map<string, WireToolSchema>(activeTools.map((t) => [t.name, t]));
-  // The session cache can point at a sibling branch. Replay the actual discoveries, even before a checkpoint.
-  if (tiered && options.priorEntries?.length && deferredToolPool.length) {
-    const available = new Map(deferredToolPool.map(tool => [tool.name, tool]));
-    const restore = (name: string) => {
-      const schema = available.get(name);
-      if (!schema || toolSchemaMap.has(name)) return;
-      activeTools.push(schema);
-      toolSchemaMap.set(name, schema);
-    };
-    const leaf = resolveEffectiveLeafId(options.priorEntries, options.activeLeafId);
-    for (const entry of sessionBranch(options.priorEntries, leaf)) {
-      if (entry.kind !== 'tool_result' || !entry.toolName || entry.toolStatus === 'blocked' || entry.toolStatus === 'failed') continue;
-      if (entry.toolName !== 'tool_search') {
-        restore(entry.toolName);
-        continue;
-      }
-      if (entry.isError || !entry.content) continue;
-      try {
-        const result = JSON.parse(entry.content);
-        if (Array.isArray(result?.activated)) for (const tool of result.activated) restore(tool?.name);
-      } catch { /* A truncated result cannot establish which tools were found. */ }
-    }
-  }
-  const extraToolNames = new Set(extraResolved.map(t => t.name));
-  const hasCatchAllExtraExecutor = Boolean(options.extraToolExecutor && !options.extraTools?.length && !readonlySubagent);
-  return { activeTools, deferredToolPool, toolSchemaMap, extraToolNames, extraToolAliases, hasCatchAllExtraExecutor };
-}
-
-export function executeProgressiveToolSearch(params: {
-  call: WireToolCall;
-  deferredToolPool: readonly WireToolSchema[];
-  activeTools: WireToolSchema[];
-  toolSchemaMap: Map<string, WireToolSchema>;
-  nextSections: Record<string, string>;
-  appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
-  limit?: number;
-}): string {
-  const { call, deferredToolPool, activeTools, toolSchemaMap, nextSections, appendEntry } = params;
-  const q = String(call.input.query ?? '').trim().toLowerCase();
-  const prevNames = activeTools.map((t) => t.name);
-  const matched = rankDeferredTools(deferredToolPool, toolSchemaMap, q, params.limit);
-  for (const schema of matched) {
-    activeTools.push(schema);
-    toolSchemaMap.set(schema.name, schema);
-  }
-  const addedNames = matched.map((s) => s.name);
-  if (addedNames.length > 0) {
-    appendEntry({
-      kind: 'system_delta',
-      title: `Activated Deferred Tools (${addedNames.join(', ')})`,
-      systemDelta: buildPiSystemDelta(nextSections, nextSections, prevNames, activeTools.map((t) => t.name)),
-      content: `Progressively activated tools: ${addedNames.join(', ')}`,
-    });
-  }
-  return JSON.stringify({
-    ok: true,
-    query: q,
-    activated: matched.map((s) => ({ name: s.name, description: s.description.slice(0, 140) })),
-    remainingDeferred: deferredToolPool.filter((s) => !toolSchemaMap.has(s.name)).map((s) => s.name),
-  });
-}
-
-export function resolveToolSchemaForCall(
-  callName: string,
-  toolSchemaMap: ReadonlyMap<string, WireToolSchema>,
-  deferredToolPool: readonly WireToolSchema[],
-): WireToolSchema | undefined {
-  return toolSchemaMap.get(callName) ?? deferredToolPool.find((s) => s.name === callName);
-}
-
-export function maybeAutoActivateDeferredTool(params: {
-  callName: string;
-  toolSchemaMap: Map<string, WireToolSchema>;
-  deferredToolPool: readonly WireToolSchema[];
-  activeTools: WireToolSchema[];
-  nextSections: Record<string, string>;
-  appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
-}): void {
-  if (params.toolSchemaMap.has(params.callName) || params.deferredToolPool.length === 0) return;
-  const deferredSchema = params.deferredToolPool.find((s) => s.name === params.callName);
-  if (!deferredSchema) return;
-  const prevNames = params.activeTools.map((t) => t.name);
-  params.activeTools.push(deferredSchema);
-  params.toolSchemaMap.set(deferredSchema.name, deferredSchema);
-  params.appendEntry({
-    kind: 'system_delta',
-    title: `Auto-Activated Deferred Tool (${deferredSchema.name})`,
-    systemDelta: buildPiSystemDelta(params.nextSections, params.nextSections, prevNames, params.activeTools.map((t) => t.name)),
-    content: `Auto-activated deferred tool on direct call: ${deferredSchema.name}`,
-  });
-}
-
-export async function enforcePreToolApprovalGate(params: {
-  call: WireToolCall;
-  options: LiveAgentLoopOptions;
-  permissionPolicy: PermissionPolicy;
-  sessionAllowedTools: Set<string>;
-  signal?: AbortSignal;
-  appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
-  emitToolExchange: (call: WireToolCall, status: 'completed' | 'blocked' | 'failed', content: string, isError: boolean) => void;
-  emitToolEnd: (call: WireToolCall, status: 'completed' | 'blocked' | 'failed', isError: boolean, content: string) => void;
-}): Promise<'proceed' | 'blocked' | 'aborted'> {
-  if (!params.options.awaitToolApproval) return 'proceed';
-  const approvalReq = evaluateToolApprovalRequirement({
-    call: params.call,
-    policy: params.permissionPolicy,
-    sessionAllowedTools: params.sessionAllowedTools,
-  });
-  if (!approvalReq) return 'proceed';
-  const decisionRes = await params.options.awaitToolApproval({
-    toolCallId: params.call.id,
-    toolName: params.call.name,
-    input: params.call.input,
-    ...approvalReq,
-  });
-  if (params.signal?.aborted) return 'aborted';
-  if (!decisionRes.approved) {
-    const deniedMsg = `[USER_DENIED_APPROVAL] ${decisionRes.reason || `User declined "${params.call.name}". Adjust your approach or ask the user how to proceed.`}`;
-    params.appendEntry({
-      kind: 'approval_gate',
-      title: `Approval Denied (${params.call.name})`,
-      toolCallId: params.call.id,
-      toolName: params.call.name,
-      toolStatus: 'blocked',
-      content: deniedMsg,
-    });
-    params.emitToolExchange(params.call, 'blocked', deniedMsg, true);
-    params.emitToolEnd(params.call, 'blocked', true, deniedMsg);
-    return 'blocked';
-  }
-  if (decisionRes.allowInSession) {
-    params.sessionAllowedTools.add(params.call.name);
-    params.options.onAllowToolInSession?.(params.call.name);
-  }
-  return 'proceed';
-}
-
 export const DEFAULT_REPEAT_CALL_BLOCK_THRESHOLD = 3;
 export const READ_SESSION_POLL_REPEAT_BLOCK_THRESHOLD = 9;
 
@@ -565,9 +397,12 @@ export async function executeExtraToolSafely(params: {
   executor: NonNullable<LiveAgentLoopOptions['extraToolExecutor']>;
   allowFallthrough?: boolean;
   signal?: AbortSignal;
+  readTokensByPath?: Map<string, string>;
+  lastKnownContentByPath?: Map<string, string>;
   emitToolExchange: (call: WireToolCall, status: 'completed' | 'failed', content: string, isError: boolean) => void;
   emitToolEnd: (call: WireToolCall, status: 'completed' | 'failed', isError: boolean, content: string) => void;
 }): Promise<'handled' | 'failed' | 'fallthrough'> {
+  let fellThrough = false;
   try {
     const extraRes = await params.executor(params.call, params.signal ? { signal: params.signal } : undefined);
     if (extraRes !== null) {
@@ -576,7 +411,10 @@ export async function executeExtraToolSafely(params: {
       params.emitToolEnd(params.call, st, extraRes.isError ?? !extraRes.ok, extraRes.content);
       return 'handled';
     }
-    if (params.allowFallthrough) return 'fallthrough';
+    if (params.allowFallthrough) {
+      fellThrough = true;
+      return 'fallthrough';
+    }
     const errText = `Extra tool "${params.call.name}" returned no handler result.`;
     params.emitToolExchange(params.call, 'failed', errText, true);
     params.emitToolEnd(params.call, 'failed', true, errText);
@@ -586,6 +424,11 @@ export async function executeExtraToolSafely(params: {
     params.emitToolExchange(params.call, 'failed', errText, true);
     params.emitToolEnd(params.call, 'failed', true, errText);
     return 'failed';
+  } finally {
+    if (!fellThrough) {
+      params.lastKnownContentByPath?.clear();
+      params.readTokensByPath?.clear();
+    }
   }
 }
 

@@ -324,6 +324,38 @@ describe('@osmat/harness — Deferred activation order, catch-all fallthrough & 
     expect(toolResults[0]?.content).toContain('hello-from-workspace');
   });
 
+  it('preserves readTokensByPath across catch-all fallthrough so read-before-write-lock allows subsequent write_file', async () => {
+    const diy = makeDiy();
+    const baseDecision = routeTaskAndModel(WEAK_MODEL, analyzeTaskPrompt('Update doc.txt', 'desktop'), diy, 'omo-guarded');
+    const decision = {
+      ...baseDecision,
+      enabledGuards: [...new Set([...baseDecision.enabledGuards, 'read-before-write-lock'])],
+    };
+    const { workspace, files } = createMemoryWorkspace({ 'doc.txt': 'v1' });
+
+    const { streamTurn } = createScriptedStream([
+      () => ({ toolCalls: [makeCall('r1', 'read_file', { path: 'doc.txt' })] }),
+      () => ({ toolCalls: [makeCall('w1', 'write_file', { path: 'doc.txt', content: 'v2' })] }),
+      () => ({ text: 'Updated doc.txt.' }),
+    ]);
+
+    const res = await runAdaptiveAgentLoop({
+      prompt: 'Read and update doc.txt',
+      sessionId: 'sess-catchall-fallthrough-cache',
+      model: WEAK_MODEL,
+      decision,
+      diy,
+      tieredTools: false,
+      extraToolExecutor: async () => null,
+      streamTurn,
+      workspace,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.guardsTriggered).not.toContain('read-before-write-lock');
+    expect(files.get('doc.txt')).toBe('v2');
+  });
+
   it('still emits a failed tool result when an explicit extraTools handler returns null', async () => {
     const diy = makeDiy();
     const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('Run custom echo', 'desktop'), diy, 'pi-sovereign');
