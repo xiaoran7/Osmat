@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `AgentHubRunnerSidecarManager` 关闭与启动竞态导致孤儿 `osmat-runner` 子进程泄漏（新增 `shuttingDown`/`lifecycleGen` 取消守卫并在 `shutdown()`/`stop()` 中等待 `startInFlight` 收尾，`shuttingDown` 后拒绝新启动返回 `503 RUNNER_SHUTTING_DOWN`）；`stop()` 改为强制实时探测 `getStatus(true)` 避免 3 秒缓存误报 `409 EXTERNAL_RUNNER_PROTECTED`；`createOsmatServer().shutdown()` 改为单飞幂等且在 `finally` 中收尾，容错 `ERR_SERVER_NOT_RUNNING`。
+
 - 工作树同步与槽位状态加固：`copyWorktreeIncludes` 复用 `workspace-jail.ts` 规范化主仓库与工作树根路径，阻断 `.worktreeinclude` 及源/目标中间符号链接目录逃逸与悬空目标符号链接覆写；`inspectSlotChanges` 改用受控 `UPDATE` 仅更新变更指标避免旧快照覆写 `merged`/`removed` 状态；`removeSlot` 接入每仓库串行队列 `runQueuedPerRepo`（`mergeSlotSerialized` 内直调私有串行清理防重入死锁）并保留已合并槽位的 `merged` 状态。
 
 - 修复旧版数据目录升级时的技能迁移与记忆回退问题：`ProductStore` 首次启动迁移旧版自定义技能后同步落盘至 `skills/` 再初始化磁盘同步器，防止二次启动或对账误删；`ProductStore` 与 `bootstrapScopedAgentContext` 改为按规范路径 `memory/MEMORY.md`、`memory/USER.md` 是否存在决定是否回退旧根目录文件，避免清空后的 0 字节记忆文件被旧文件复活。
