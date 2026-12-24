@@ -161,8 +161,8 @@ android {
         // allow native execve() of embedded Termux distribution binaries in filesDir/usr/bin.
         @Suppress("ExpiredTargetSdkVersion")
         targetSdk = 28
-        versionCode = 21080
-        versionName = "2.10.8"
+        versionCode = 21090
+        versionName = "2.10.9"
         buildConfigField("boolean", "FCM_CONFIGURED", hasGoogleServicesConfig.toString())
         buildConfigField("String", "WEB_ASSET_STAMP", "\"$webAssetStamp\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -172,14 +172,14 @@ android {
     productFlavors {
         create("arm64") {
             dimension = "abi"
-            versionCode = 21080
+            versionCode = 21090
             ndk {
                 abiFilters += "arm64-v8a"
             }
         }
         create("x86_64") {
             dimension = "abi"
-            versionCode = 21081
+            versionCode = 21091
             ndk {
                 abiFilters += "x86_64"
             }

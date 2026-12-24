@@ -94,7 +94,7 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
       Authorization: 'Bearer magpie-osmat',
-      'User-Agent': 'osmat/2.10.8',
+      'User-Agent': 'osmat/2.10.9',
       'X-Magpie-Session': 'sess_anth_1',
       'anthropic-version': '2023-06-01',
       'x-api-key': 'magpie-osmat',
