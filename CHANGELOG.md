@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复网关模式切换工作区遇 `/v1/auth/me` 瞬态错误仍误报"已切换工作区"并残留 `bootError` 劫持后续退出登录的问题：在 `PlatformGatewayShell` 中分离内部启动加载与上下文 `refreshAccount()`（刷新失败直接抛出而不污染 `bootError`），在 `signOut()`、`notifyAuthExpired()` 与 `onAuthenticated()` 中显式清理 `bootError`，并在网关错误卡片挂载期间监听 `window` `online` 事件自动重试启动加载；`PlatformAccountPanel` 切工作区时统一以 `busyKey.startsWith('ws:')` 锁住全部工作区切换按钮，校验 `refreshAccount()` 返回值与异常并通过 `PlatformInlineErrorBanner` 提供就地重试。
+
 - 修复折叠展开项或切换工具/思考显示偏好触发浏览器收缩钳位（`maxTop < scrollTop`）时阅读锚点漂移与底边自动跟随静默失效的问题：在 `chatViewportStage.ts` 抽离共享 `isBrowserShrinkClamp` 并在 `useChatViewportStage.ts` 收缩钳位帧执行消息锚点恢复；当恢复位置触底或原锚点卡片被偏好隐藏且时间线仍有其他条目时释放陈旧 `readingTop` 以恢复实时跟随，同时保留部分历史重载恢复保护（原生 `OsmatRemoteTimeline`、远端 `AgentHubMainStage` 与 `DovetStage` 共享生效）。
 
 - 修复本地新会话 `GET /v3/remote/events?after=0` 返回空事件列表时丢弃本地结果并无条件回退云端导致未配置返回 503、云端 502 三次重试放大或慢云端阻塞的问题：未配置云端时直接返回本地空事件（HTTP 200），已配置云端时对云端探查限时 `2500ms` 且禁重试（`maxRetries: 0`），保留云端正常历史与 `401`/`403` 鉴权错误，其余超时或 5xx/传输故障优雅回退本地空事件；同步为 `GET /v1/agenthub/overview` 云端会话拉取补齐请求级 `AbortController` 与 `2500ms`/`maxRetries: 0` 上限，避免突破 Web 4000ms 超时丢失本地工作区与 Runner 状态。

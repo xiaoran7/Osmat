@@ -617,22 +617,35 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
   });
 
   const refreshAccount = useCallback(async (): Promise<PlatformAccountView | null> => {
+    const next = await fetchPlatformAccount();
+    syncBootstrapTenantScope(next);
+    setBootError(null);
+    setAccount(next);
+    return next;
+  }, []);
+
+  const loadBootAccount = useCallback(async (): Promise<void> => {
     setBootError(null);
     try {
-      const next = await fetchPlatformAccount();
-      syncBootstrapTenantScope(next);
-      setAccount(next);
-      return next;
+      await refreshAccount();
     } catch (err) {
       setBootError(err);
-      return null;
     }
-  }, []);
+  }, [refreshAccount]);
 
   useEffect(() => {
     if (!enabled || isVerifyEmailRoute || isResetPasswordRoute) return;
-    void refreshAccount();
-  }, [enabled, isResetPasswordRoute, isVerifyEmailRoute, refreshAccount]);
+    void loadBootAccount();
+  }, [enabled, isResetPasswordRoute, isVerifyEmailRoute, loadBootAccount]);
+
+  useEffect(() => {
+    if (!isGatewayErrorView || typeof window === 'undefined') return;
+    const onOnline = () => {
+      void loadBootAccount();
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [isGatewayErrorView, loadBootAccount]);
 
   useEffect(() => {
     syncBootstrapTenantScope(account);
@@ -642,6 +655,7 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
     await performPlatformSignOut();
     setLocaleState(readStoredLocale());
     setAuthNoticeKey('');
+    setBootError(null);
     setAccount(null);
   }, []);
 
@@ -653,6 +667,7 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
         if (expired) {
           setLocaleState(readStoredLocale());
           setAuthNoticeKey('expired');
+          setBootError(null);
           setAccount(null);
         }
       })
@@ -718,7 +733,7 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
               <h1>{isEn ? 'Unable to reach Osmat Gateway' : '暂时无法连接 Osmat 网关'}</h1>
               <p className="osmat-auth-sub">{platformAccountErrorMessage(bootError, isEn)}</p>
             </div>
-            <button type="button" className="osmat-auth-submit" onClick={() => void refreshAccount()}>
+            <button type="button" className="osmat-auth-submit" onClick={() => void loadBootAccount()}>
               <IconRefresh size={16} />
               <span>{isEn ? 'Retry' : '重新连接'}</span>
             </button>
@@ -746,6 +761,7 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
         onAuthenticated={(signedIn) => {
           syncBootstrapTenantScope(signedIn);
           setAuthNoticeKey('');
+          setBootError(null);
           setAccount(signedIn);
         }}
       />
