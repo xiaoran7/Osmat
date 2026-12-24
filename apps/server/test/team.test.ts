@@ -26,8 +26,9 @@ function harness() {
       started.push({ sessionId, prompt });
       running.set(sessionId, { runId, prompt, finish: (result) => { running.delete(sessionId); resolve(result); } });
     }),
-    abort: (runId) => {
-      for (const run of [...running.values()]) if (run.runId === runId) run.finish({ ok: false, error: 'aborted' });
+    abort: (sessionId) => {
+      busy.delete(sessionId);
+      running.get(sessionId)?.finish({ ok: false, error: 'aborted' });
     },
   };
   const finish = async (sessionId: string, result: HeadlessRunResult = { ok: true, reply: '好了' }) => {
@@ -40,6 +41,18 @@ function harness() {
 const MINUTE = 60_000;
 
 describe('TeamService', () => {
+  it('stops a member that is running from its own conversation', async () => {
+    const h = harness();
+    const service = h.open();
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: 't' });
+    await h.finish('s-a');
+    h.busy.add('s-a');
+    service.stopMember(team.id, 'a');
+    expect(h.busy.has('s-a')).toBe(false);
+    service.dispose();
+  });
+
   it('sends a completion report to the coordinator even when it mentions someone else', () => {
     const service = harness().open();
     const team = service.create('lead', { title: 'x' });

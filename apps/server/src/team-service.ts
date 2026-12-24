@@ -33,7 +33,8 @@ export interface TeamHost {
   sessionExists(sessionId: string): boolean;
   sessionState(sessionId: string): 'idle' | 'running' | 'awaiting_approval';
   run(sessionId: string, runId: string, prompt: string): Promise<HeadlessRunResult>;
-  abort(runId: string): void;
+  /** Stops whatever the conversation is running, including a run the user started there. */
+  abort(sessionId: string): void;
 }
 
 interface LiveTeam {
@@ -146,7 +147,7 @@ export class TeamService {
     const member = team.members.find((item) => item.name === rawName.trim().replace(/^@/, '').toLowerCase());
     if (!member || member.role === 'coordinator') throw new TeamError('找不到这个成员。');
     member.state = 'stopped';
-    this.abortSession(member.sessionId);
+    this.host.abort(member.sessionId);
     this.append(team, 'system', `${member.name} 已停止。`, [], 'message');
     this.commit();
   }
@@ -171,7 +172,7 @@ export class TeamService {
     team.status = 'ended';
     for (const member of team.members) {
       if (member.state === 'running') member.state = 'idle';
-      if (member.role === 'worker') this.abortSession(member.sessionId);
+      if (member.role === 'worker') this.host.abort(member.sessionId);
     }
     this.live.delete(team.id);
   }
@@ -280,11 +281,6 @@ export class TeamService {
     if (team.posts.length > MAX_POSTS) team.posts.splice(0, team.posts.length - MAX_POSTS);
     team.updatedAt = post.time;
     return post;
-  }
-
-  private abortSession(sessionId: string): void {
-    const run = this.active.get(sessionId);
-    if (run) this.host.abort(run.runId);
   }
 
   private touch(team: AgentTeam): LiveTeam {
