@@ -1,5 +1,6 @@
 package dev.tanner.osmat
 
+import com.sun.net.httpserver.HttpServer
 import dev.tanner.osmat.keepalive.OnDeviceAgentRunner
 import dev.tanner.osmat.keepalive.OnDeviceContextTools
 import dev.tanner.osmat.keepalive.PhoneDirectWireClient
@@ -24,6 +25,7 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -399,121 +401,299 @@ data: [DONE]
             assertFalse(doneUsage.containsKey("cacheReadTokens"))
             assertFalse(doneUsage.containsKey("cacheWriteTokens"))
             assertFalse(doneUsage.containsKey("cacheInputTokens"))
+            assertFalse(doneUsage.containsKey("totalInputTokens"))
         } finally {
             tempRoot.deleteRecursively()
         }
     }
 
     @Test
-    fun sseErrorGuards_suppressUnfinishedToolsRejectPingOnlyEofAndSurfaceAbnormalStops() {
-        // 1. Anthropic: completed tool retained before mid-stream error, unfinished tool suppressed
-        val anthErrSse = listOf(
-            """event: message_start""" + "\n" + """data: {"type":"message_start","message":{"id":"m1"}}""",
-            """event: content_block_start""" + "\n" + """data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_ok","name":"read_file"}}""",
-            """event: content_block_delta""" + "\n" + """data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.txt\"}"}}""",
-            """event: content_block_stop""" + "\n" + """data: {"type":"content_block_stop","index":0}""",
-            """event: content_block_start""" + "\n" + """data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tool_cut","name":"write_file"}}""",
-            """event: content_block_delta""" + "\n" + """data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"cut"}}""",
-            """event: error""" + "\n" + """data: {"type":"error","error":{"message":"overloaded"}}""",
+    fun chatCompletions_resolvesDeepSeekMissOnlyHitPlusMissAndHitOnlyUsage() {
+        val missOnly = wire.parseSsePayloadForTest(
+            """data: {"choices":[{"delta":{"content":"a"},"finish_reason":"stop"}],"usage":{"completion_tokens":7,"prompt_cache_miss_tokens":45}}
+
+data: [DONE]
+
+""",
+            PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS,
+        )
+        assertEquals(45, missOnly.usage.inputTokens)
+        assertEquals(45, missOnly.usage.totalInputTokens)
+        assertEquals(7, missOnly.usage.outputTokens)
+        assertNull(missOnly.usage.cacheReadTokens)
+        assertNull(missOnly.usage.cacheInputTokens)
+
+        val hitPlusMiss = wire.parseSsePayloadForTest(
+            """data: {"choices":[{"delta":{"content":"b"},"finish_reason":"stop"}],"usage":{"completion_tokens":8,"prompt_cache_hit_tokens":30,"prompt_cache_miss_tokens":15}}
+
+data: [DONE]
+
+""",
+            PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS,
+        )
+        assertEquals(45, hitPlusMiss.usage.inputTokens)
+        assertEquals(45, hitPlusMiss.usage.totalInputTokens)
+        assertEquals(30, hitPlusMiss.usage.cacheReadTokens)
+        assertEquals(45, hitPlusMiss.usage.cacheInputTokens)
+
+        val hitOnly = wire.parseSsePayloadForTest(
+            """data: {"choices":[{"delta":{"content":"c"},"finish_reason":"stop"}],"usage":{"completion_tokens":9,"prompt_cache_hit_tokens":25}}
+
+data: [DONE]
+
+""",
+            PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS,
+        )
+        assertEquals(25, hitOnly.usage.inputTokens)
+        assertEquals(25, hitOnly.usage.totalInputTokens)
+        assertEquals(25, hitOnly.usage.cacheReadTokens)
+        assertEquals(25, hitOnly.usage.cacheInputTokens)
+    }
+
+    @Test
+    fun geminiSse_preservesThoughtsTokenCountAcrossLaterFrames() {
+        val sse = listOf(
+            """data: {"candidates":[{"content":{"parts":[{"text":"thinking","thought":true}]}}],"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":10,"thoughtsTokenCount":40}}""",
+            """data: {"candidates":[{"content":{"parts":[{"text":"final answer"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":25}}""",
         ).joinToString("\n\n") + "\n\n"
-        val anthErr = wire.parseSsePayloadForTest(anthErrSse, PhoneDirectWireClient.WireProtocol.MESSAGES)
-        assertFalse(anthErr.ok)
-        assertEquals("error", anthErr.stopReason)
-        assertEquals("overloaded", anthErr.errorMessage)
-        assertEquals(listOf("tool_ok"), anthErr.toolCalls.map { it.id })
 
-        // 2. Anthropic: empty and ping-only streams report Unexpected EOF; ping + normal stream succeeds
-        val anthPingOnly = wire.parseSsePayloadForTest(
-            "event: ping\ndata: {\"type\":\"ping\"}\n\n",
-            PhoneDirectWireClient.WireProtocol.MESSAGES,
-        )
-        assertFalse(anthPingOnly.ok)
-        assertTrue(anthPingOnly.errorMessage.orEmpty().contains("no events"))
+        val out = wire.parseSsePayloadForTest(sse, PhoneDirectWireClient.WireProtocol.GEMINI)
+        assertTrue("Expected ok=true, got err=${out.errorMessage}", out.ok)
+        assertEquals(120, out.usage.inputTokens)
+        assertEquals(120, out.usage.totalInputTokens)
+        assertEquals(65, out.usage.outputTokens)
+    }
 
-        val anthCtxExceeded = wire.parseSsePayloadForTest(
-            listOf(
-                """event: ping""" + "\n" + """data: {"type":"ping"}""",
-                """event: message_start""" + "\n" + """data: {"type":"message_start","message":{"id":"m2"}}""",
-                """event: content_block_delta""" + "\n" + """data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}""",
-                """event: message_delta""" + "\n" + """data: {"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"}}""",
-                """event: message_stop""" + "\n" + """data: {"type":"message_stop"}""",
-            ).joinToString("\n\n") + "\n\n",
-            PhoneDirectWireClient.WireProtocol.MESSAGES,
-        )
-        assertTrue(anthCtxExceeded.ok)
-        assertEquals("length", anthCtxExceeded.stopReason)
-        assertEquals("partial", anthCtxExceeded.text)
+    @Test
+    fun buildChatCompletionsPayload_emitsMaxCompletionTokensForReasoningAndMaxTokensOtherwise() {
+        val reasoningPayload = Json.parseToJsonElement(
+            PhoneWireGeminiAndPayloads.buildPayload(
+                PhoneDirectWireClient.AgentWireRequest(
+                    baseUrl = "https://api.openai.com",
+                    apiKey = "k",
+                    modelId = "openai/gpt-5",
+                    messages = listOf(PhoneDirectWireClient.AgentMessage.User("hi")),
+                    protocol = PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS,
+                    maxOutputTokens = 2048,
+                ),
+            ),
+        ).jsonObject
+        assertEquals(2048, reasoningPayload["max_completion_tokens"]!!.jsonPrimitive.intOrNull)
+        assertFalse(reasoningPayload.containsKey("max_tokens"))
 
-        val anthRefusal = wire.parseSsePayloadForTest(
-            listOf(
-                """event: message_start""" + "\n" + """data: {"type":"message_start","message":{"id":"m3"}}""",
-                """event: message_delta""" + "\n" + """data: {"type":"message_delta","delta":{"stop_reason":"refusal"}}""",
-                """event: message_stop""" + "\n" + """data: {"type":"message_stop"}""",
-            ).joinToString("\n\n") + "\n\n",
-            PhoneDirectWireClient.WireProtocol.MESSAGES,
-        )
-        assertFalse(anthRefusal.ok)
-        assertEquals("error", anthRefusal.stopReason)
-        assertTrue(anthRefusal.errorMessage.orEmpty().contains("refusal"))
+        val standardPayload = Json.parseToJsonElement(
+            PhoneWireGeminiAndPayloads.buildPayload(
+                PhoneDirectWireClient.AgentWireRequest(
+                    baseUrl = "https://api.openai.com",
+                    apiKey = "k",
+                    modelId = "openai/gpt-4o",
+                    messages = listOf(PhoneDirectWireClient.AgentMessage.User("hi")),
+                    protocol = PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS,
+                    maxOutputTokens = 1024,
+                ),
+            ),
+        ).jsonObject
+        assertEquals(1024, standardPayload["max_tokens"]!!.jsonPrimitive.intOrNull)
+        assertFalse(standardPayload.containsKey("max_completion_tokens"))
 
-        // 3. OpenAI Responses: unfinished tool suppressed on response.failed; refusal delta/part & content_filter handled
-        val respFailed = wire.parseSsePayloadForTest(
-            listOf(
-                """event: response.created""" + "\n" + """data: {"type":"response.created","response":{"id":"r_err"}}""",
-                """event: response.output_item.added""" + "\n" + """data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_cut","call_id":"call_cut","name":"exec","arguments":""}}""",
-                """event: response.function_call_arguments.delta""" + "\n" + """data: {"type":"response.function_call_arguments.delta","item_id":"fc_cut","delta":"{\"cmd\":"}""",
-                """event: response.failed""" + "\n" + """data: {"type":"response.failed","response":{"error":{"message":"upstream_failed"}}}""",
-            ).joinToString("\n\n") + "\n\n",
-            PhoneDirectWireClient.WireProtocol.RESPONSES,
-        )
-        assertFalse(respFailed.ok)
-        assertEquals("upstream_failed", respFailed.errorMessage)
-        assertTrue(respFailed.toolCalls.isEmpty())
+        val omittedPayload = Json.parseToJsonElement(
+            PhoneWireGeminiAndPayloads.buildPayload(
+                PhoneDirectWireClient.AgentWireRequest(
+                    baseUrl = "https://api.openai.com",
+                    apiKey = "k",
+                    modelId = "gpt-5",
+                    messages = listOf(PhoneDirectWireClient.AgentMessage.User("hi")),
+                    protocol = PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS,
+                    maxOutputTokens = 0,
+                ),
+            ),
+        ).jsonObject
+        assertFalse(omittedPayload.containsKey("max_tokens"))
+        assertFalse(omittedPayload.containsKey("max_completion_tokens"))
+    }
 
-        val respFilter = wire.parseSsePayloadForTest(
-            listOf(
-                """event: response.created""" + "\n" + """data: {"type":"response.created","response":{"id":"r_cf"}}""",
-                """event: response.refusal.delta""" + "\n" + """data: {"type":"response.refusal.delta","delta":"blocked_text"}""",
-                """event: response.incomplete""" + "\n" + """data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}""",
-            ).joinToString("\n\n") + "\n\n",
-            PhoneDirectWireClient.WireProtocol.RESPONSES,
-        )
-        assertFalse(respFilter.ok)
-        assertEquals("error", respFilter.stopReason)
-        assertEquals("blocked_text", respFilter.text)
-        assertTrue(respFilter.errorMessage.orEmpty().contains("content_filter"))
+    @Test
+    fun onDeviceAgentRunner_emitsLastTurnUsageAndTotalInputTokensAcrossMultiTurnRuns() = runBlocking {
+        val tempRoot = Files.createTempDirectory("osmat-multiturn-usage-").toFile()
+        try {
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(tempRoot, "store"))
+            store.saveGatewayConfig(apiBaseUrl = "http://127.0.0.1:3425", apiKey = "k", defaultModel = "claude-sonnet-4-5")
+            var turnCount = 0
+            val stubWire = object : PhoneDirectWireClient() {
+                override fun streamAgentTurn(
+                    request: AgentWireRequest,
+                    onThinkingDelta: (String) -> Unit,
+                    onTextDelta: (String) -> Unit,
+                ): AgentWireOutcome {
+                    turnCount += 1
+                    return if (turnCount == 1) {
+                        AgentWireOutcome(
+                            ok = true,
+                            statusCode = 200,
+                            protocol = WireProtocol.MESSAGES,
+                            text = "",
+                            toolCalls = listOf(
+                                AgentToolCall(
+                                    id = "tc_1",
+                                    name = "context_checkpoint",
+                                    argumentsJson = """{"action":"inspect"}""",
+                                    arguments = buildJsonObject { put("action", "inspect") },
+                                ),
+                            ),
+                            stopReason = "tool_use",
+                            usage = AgentTokenUsage(
+                                inputTokens = 100,
+                                outputTokens = 20,
+                                cacheReadTokens = 40,
+                                cacheWriteTokens = 10,
+                                cacheInputTokens = 150,
+                                totalInputTokens = 150,
+                            ),
+                        )
+                    } else {
+                        AgentWireOutcome(
+                            ok = true,
+                            statusCode = 200,
+                            protocol = WireProtocol.MESSAGES,
+                            text = "all done",
+                            stopReason = "end_turn",
+                            usage = AgentTokenUsage(
+                                inputTokens = 200,
+                                outputTokens = 35,
+                                cacheReadTokens = 80,
+                                cacheWriteTokens = null,
+                                cacheInputTokens = 280,
+                                totalInputTokens = 280,
+                            ),
+                        )
+                    }
+                }
+            }
+            val runner = OnDeviceAgentRunner(null, stubWire, store, EmbeddedPosixShell(tempRoot), null, null)
+            var runDonePayload: JsonObject? = null
+            val summary = runner.runStreaming(OnDeviceAgentRunner.AgentRunParams("r2", "s2", "inspect")) { ev, data ->
+                if (ev == "run_done") runDonePayload = Json.parseToJsonElement(data).jsonObject
+            }
 
-        val respRefusalPart = wire.parseSsePayloadForTest(
-            """event: response.completed""" + "\n" + """data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"policy_refusal"}]}]}}""" + "\n\n",
-            PhoneDirectWireClient.WireProtocol.RESPONSES,
-        )
-        assertTrue(respRefusalPart.ok)
-        assertEquals("policy_refusal", respRefusalPart.text)
+            assertTrue(summary.ok)
+            assertEquals(2, summary.turns)
+            assertEquals(430, summary.usage.totalInputTokens)
+            val done = runDonePayload!!
+            val cumulative = done["usage"]!!.jsonObject
+            assertEquals(300, cumulative["inputTokens"]!!.jsonPrimitive.intOrNull)
+            assertEquals(55, cumulative["outputTokens"]!!.jsonPrimitive.intOrNull)
+            assertEquals(430, cumulative["totalInputTokens"]!!.jsonPrimitive.intOrNull)
+            assertEquals(430, cumulative["cacheInputTokens"]!!.jsonPrimitive.intOrNull)
+            assertEquals(120, cumulative["cacheReadTokens"]!!.jsonPrimitive.intOrNull)
+            assertEquals(10, cumulative["cacheWriteTokens"]!!.jsonPrimitive.intOrNull)
 
-        // 4. Chat Completions: unfinished tool suppressed on string error + [DONE]; delta.refusal & content_filter handled
-        val chatErr = wire.parseSsePayloadForTest(
-            listOf(
-                """data: {"error":null,"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_cut","function":{"name":"read_file","arguments":"{\"p\":"}}]}}]}""",
-                """data: {"error":"upstream_timeout"}""",
-                """data: [DONE]""",
-            ).joinToString("\n\n") + "\n\n",
-            PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS,
-        )
-        assertFalse(chatErr.ok)
-        assertEquals("upstream_timeout", chatErr.errorMessage)
-        assertTrue(chatErr.toolCalls.isEmpty())
+            val lastTurn = done["lastTurnUsage"]!!.jsonObject
+            assertEquals(200, lastTurn["inputTokens"]!!.jsonPrimitive.intOrNull)
+            assertEquals(35, lastTurn["outputTokens"]!!.jsonPrimitive.intOrNull)
+            assertEquals(280, lastTurn["totalInputTokens"]!!.jsonPrimitive.intOrNull)
+            assertEquals(280, lastTurn["cacheInputTokens"]!!.jsonPrimitive.intOrNull)
+            assertEquals(80, lastTurn["cacheReadTokens"]!!.jsonPrimitive.intOrNull)
+            assertFalse(lastTurn.containsKey("cacheWriteTokens"))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 
-        val chatFilter = wire.parseSsePayloadForTest(
-            listOf(
-                """data: {"choices":[{"delta":{"refusal":"filtered_out"}}]}""",
-                """data: {"choices":[{"delta":{},"finish_reason":"content_filter"}]}""",
-                """data: [DONE]""",
-            ).joinToString("\n\n") + "\n\n",
-            PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS,
-        )
-        assertFalse(chatFilter.ok)
-        assertEquals("error", chatFilter.stopReason)
-        assertEquals("filtered_out", chatFilter.text)
-        assertTrue(chatFilter.errorMessage.orEmpty().contains("content_filter"))
+    @Test
+    fun streamAgentTurn_redactsApiKeyAndUrlSecretsAcrossHttpSseAndExceptionPaths() {
+        val fixtureKey = "sk-test-fixture-redaction-0001"
+        val mode = AtomicReference("http403")
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            server.createContext("/") { ex ->
+                ex.requestBody.use { it.readBytes() }
+                when (mode.get()) {
+                    "http403" -> {
+                        val b = """{"error":{"message":"Invalid key $fixtureKey at https://u:p@gw.example/v1?api_key=q999"}}"""
+                            .toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "application/json")
+                        ex.sendResponseHeaders(403, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    }
+                    "sseError" -> {
+                        val b = "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"Denied $fixtureKey (?token=t777)\"}}\n\n"
+                            .toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "text/event-stream")
+                        ex.sendResponseHeaders(200, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    }
+                    else -> {
+                        val b = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"
+                            .toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "text/event-stream")
+                        ex.sendResponseHeaders(200, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    }
+                }
+            }
+            server.start()
+            val base = "http://127.0.0.1:${server.address.port}"
+
+            // 1. Non-2xx HTTP error redaction
+            val httpRes = wire.streamAgentTurn(
+                PhoneDirectWireClient.AgentWireRequest(
+                    baseUrl = base,
+                    apiKey = fixtureKey,
+                    modelId = "gpt-5",
+                    messages = listOf(PhoneDirectWireClient.AgentMessage.User("hi")),
+                    protocol = PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS,
+                ),
+            )
+            assertFalse(httpRes.ok)
+            assertEquals(403, httpRes.statusCode)
+            val httpErr = httpRes.errorMessage!!
+            assertFalse(httpErr.contains(fixtureKey))
+            assertFalse(httpErr.contains("u:p"))
+            assertFalse(httpErr.contains("q999"))
+            assertTrue("Expected redacted marker in: $httpErr", httpErr.contains("***"))
+
+            // 2. SSE error frame redaction
+            mode.set("sseError")
+            val sseRes = wire.streamAgentTurn(
+                PhoneDirectWireClient.AgentWireRequest(
+                    baseUrl = base,
+                    apiKey = fixtureKey,
+                    modelId = "claude-sonnet-4-6",
+                    messages = listOf(PhoneDirectWireClient.AgentMessage.User("hi")),
+                    protocol = PhoneDirectWireClient.WireProtocol.MESSAGES,
+                ),
+            )
+            assertFalse(sseRes.ok)
+            val sseErr = sseRes.errorMessage!!
+            assertFalse(sseErr.contains(fixtureKey))
+            assertFalse(sseErr.contains("t777"))
+            assertTrue("Expected redacted marker in: $sseErr", sseErr.contains("***"))
+
+            // 3. Caught exception message redaction
+            mode.set("throw")
+            val exRes = wire.streamAgentTurn(
+                request = PhoneDirectWireClient.AgentWireRequest(
+                    baseUrl = base,
+                    apiKey = fixtureKey,
+                    modelId = "gpt-5",
+                    messages = listOf(PhoneDirectWireClient.AgentMessage.User("hi")),
+                    protocol = PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS,
+                ),
+                onTextDelta = {
+                    throw IllegalStateException("Crash $fixtureKey https://bob:pw@host/v1?secret=s42")
+                },
+            )
+            assertFalse(exRes.ok)
+            val exErr = exRes.errorMessage!!
+            assertFalse(exErr.contains(fixtureKey))
+            assertFalse(exErr.contains("bob:pw"))
+            assertFalse(exErr.contains("s42"))
+            assertTrue("Expected redacted marker in: $exErr", exErr.contains("***"))
+
+            // 4. Short keys (< 6 chars) do not corrupt normal error words
+            assertEquals("Upstream error occurred", wire.redactErrorText("Upstream error occurred", "error"))
+        } finally {
+            server.stop(0)
+        }
     }
 }

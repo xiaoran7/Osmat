@@ -4,7 +4,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
 import { stabilizeSessions } from '../src/state/agentHubDiff';
 import { enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
-import { resolveCodexControlView, syncControlPhaseForSession } from '../src/lib/codexControlView';
+import {
+  applyConfirmedControlToSessions,
+  resolveCodexControlView,
+  resolveControlPhaseAfterCancel,
+  resolveSessionControlTransition,
+  sameProviderSessionId,
+  syncControlPhaseForSession,
+  workstationRestartNotice,
+} from '../src/lib/codexControlView';
+import { AgentHubControlStrip } from '../src/components/AgentHubControlStrip';
 import { idleCodexBinding, releaseSessionControl, takeOverIdleCodex } from '../src/lib/codexTakeover';
 import { formatRemoteErrorCode, type RemoteRunnerInfo, type RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import { useAgentHubActions } from '../src/state/useAgentHubActions';
@@ -495,5 +504,223 @@ describe('Codex handoff', () => {
     expect(readSessionDraft(fromKey)).toBe('');
     expect(migrateAttachments).toHaveBeenCalledTimes(1);
     expect(migrateAttachments).toHaveBeenCalledWith(fromTarget, toTarget);
+  });
+
+  it('preserves releasing phase when cancelling a release wait during releasing_control, while resetting cancelled acquire to readonly', async () => {
+    const releasingSession: RemoteSessionInfo = { ...session, controlConnected: false, executionState: 'releasing_control' };
+    const idleSession: RemoteSessionInfo = { ...session, controlConnected: false, executionState: 'idle' };
+    const controlledSession: RemoteSessionInfo = { ...session, controlConnected: true, executionState: 'idle' };
+
+    expect(resolveControlPhaseAfterCancel([releasingSession], 'pc', 'hub')).toBe('releasing');
+    expect(resolveControlPhaseAfterCancel([idleSession], 'pc', 'hub')).toBe('readonly');
+    expect(resolveControlPhaseAfterCancel([controlledSession], 'pc', 'hub')).toBe('controlled');
+    expect(resolveControlPhaseAfterCancel([], 'pc', 'hub')).toBe('readonly');
+
+    const runCancelled = async (mode: 'acquire' | 'release', active: RemoteSessionInfo, latestInRef: RemoteSessionInfo) => {
+      const stop = new AbortController();
+      const setControlPhase = vi.fn();
+      vi.stubGlobal('fetch', async (url: string, options?: RequestInit) => {
+        if (options?.method === 'POST') {
+          const { client_cmd_id } = JSON.parse(String(options.body));
+          if (mode === 'release') {
+            return Response.json({
+              receipt: { client_cmd_id, status: 'accepted', result: { binding: { ...binding, control_connected: false, execution_state: 'releasing_control' } } },
+            });
+          }
+          return Response.json({ error: 'native_writer_busy' }, { status: 409 });
+        }
+        return snapshot();
+      });
+      let api!: ReturnType<typeof useAgentHubActions>;
+      const Probe = () => {
+        api = useAgentHubActions({
+          runners: [runner],
+          sessionsRef: { current: [latestInRef] },
+          navigationEpochRef: { current: 1 },
+          activeSession: active,
+          activeRunner: runner,
+          canonicalItems: [],
+          optimisticPrompts: [],
+          setOptimisticPrompts: vi.fn(),
+          setSessions: vi.fn(),
+          setActiveTarget: vi.fn(),
+          setControlPhase,
+          setGlobalApprovals: vi.fn(),
+          setGlobalQuestions: vi.fn(),
+          refreshSnapshot: vi.fn(async () => {}),
+          refreshActiveHistory: vi.fn(async () => {}),
+          idempotencyRef: { current: createIdempotencyGuard() },
+          timersRef: { current: createTimerBag() },
+          onToastRef: { current: vi.fn() },
+        });
+        return null;
+      };
+      renderToStaticMarkup(createElement(Probe));
+      await expect(
+        api.changeSessionControl(mode, stop.signal, (phase) => {
+          if (phase === 'settling' || phase === 'waiting') stop.abort();
+        }),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      return setControlPhase.mock.calls.map(([arg]) => arg);
+    };
+
+    const releaseCalls = await runCancelled('release', controlledSession, releasingSession);
+    expect(releaseCalls.at(-1)).toBe('releasing');
+
+    const acquireCalls = await runCancelled('acquire', idleSession, idleSession);
+    expect(acquireCalls.at(-1)).toBe('readonly');
+  });
+
+  it('distinguishes generation-change restart notices from session-switch cleanup and preserves notice across same-render controlConnected changes', () => {
+    const base = {
+      runnerId: 'pc',
+      hubSessionId: 'hub',
+      providerSessionId: id,
+      visible: true,
+      generation: 'g1',
+      controlConnected: true,
+      currentTurnId: null,
+      desktopActive: false,
+    };
+
+    expect(resolveSessionControlTransition(null, base, false)).toEqual({
+      abortActive: false, clearProgress: false, notice: 'keep', clearReleased: false,
+    });
+
+    // Generation bump during active wait sets restart notice even when controlConnected flips on the same render.
+    expect(resolveSessionControlTransition(
+      base,
+      { ...base, generation: 'g2', controlConnected: false },
+      true,
+    )).toEqual({
+      abortActive: true, clearProgress: true, notice: 'restart', clearReleased: false,
+    });
+
+    // Generation bump while idle does not emit a spurious restart alert.
+    expect(resolveSessionControlTransition(
+      base,
+      { ...base, generation: 'g2' },
+      false,
+    )).toEqual({
+      abortActive: false, clearProgress: false, notice: 'keep', clearReleased: false,
+    });
+
+    // Session identity changes (runnerId, hubSessionId, providerSessionId, visible) abort & clear cleanly without leaking restart notices.
+    for (const next of [
+      { ...base, runnerId: 'pc-2', generation: 'g2' },
+      { ...base, hubSessionId: 'hub-2', generation: 'g2' },
+      { ...base, providerSessionId: '99999999-1234-4321-9123-123456789abc', generation: 'g2' },
+      { ...base, visible: false, generation: 'g2' },
+    ]) {
+      expect(resolveSessionControlTransition(base, next, true)).toEqual({
+        abortActive: true, clearProgress: true, notice: 'clear', clearReleased: true,
+      });
+    }
+
+    // Case-only providerSessionId normalization on the same session is not treated as a session switch.
+    expect(resolveSessionControlTransition(base, { ...base, providerSessionId: id.toUpperCase() }, true)).toEqual({
+      abortActive: false, clearProgress: false, notice: 'keep', clearReleased: false,
+    });
+
+    const zhAlert = workstationRestartNotice(false);
+    const enAlert = workstationRestartNotice(true);
+    expect(zhAlert).toContain('工作站已重启');
+    expect(enAlert).toContain('Workstation restarted');
+
+    const htmlZh = renderToStaticMarkup(createElement(AgentHubControlStrip, {
+      control: {
+        start: async () => {},
+        stop: () => {},
+        pending: false,
+        notice: zhAlert,
+        label: null,
+        writerStatus: '',
+        released: false,
+        stopLabel: '停止等待',
+        takeoverLabel: '接管空闲会话',
+      },
+      canRelease: false,
+      canAcquire: true,
+      busy: false,
+      statusNote: '',
+      workspace: session.workspacePath,
+      isEn: false,
+      connected: false,
+      offline: false,
+    }));
+    expect(htmlZh).toContain('role="alert"');
+    expect(htmlZh).toContain('ah-control-error');
+    expect(htmlZh).toContain(zhAlert);
+  });
+
+  it('applies optimistic control updates immediately when providerSessionId UUID casing differs', async () => {
+    expect(sameProviderSessionId(id.toUpperCase(), ` ${id} `)).toBe(true);
+    expect(sameProviderSessionId(undefined, '')).toBe(true);
+    expect(sameProviderSessionId(id, 'other')).toBe(false);
+
+    const upperSession: RemoteSessionInfo = { ...session, providerSessionId: id.toUpperCase(), desktopActive: true };
+    const confirmed = {
+      hubSessionId: 'hub',
+      hostGeneration: 'g',
+      providerSessionId: id.toLowerCase(),
+      controlConnected: true,
+      executionState: 'idle',
+      currentTurnId: null,
+    };
+    const updated = applyConfirmedControlToSessions([upperSession], 'pc', confirmed, 12345);
+    expect(updated[0]).toMatchObject({
+      controlConnected: true,
+      executionState: 'idle',
+      currentTurnId: null,
+      bindingStateAtMs: 12345,
+      desktopActive: false,
+    });
+
+    const unchanged = [upperSession];
+    expect(applyConfirmedControlToSessions(unchanged, 'pc', { ...confirmed, hostGeneration: 'g2' }, 12345)).toBe(unchanged);
+
+    vi.stubGlobal('fetch', async (url: string, options?: RequestInit) => {
+      if (url.endsWith('/sessions')) return snapshot();
+      const { client_cmd_id } = JSON.parse(String(options?.body));
+      return Response.json({ receipt: { client_cmd_id, status: 'accepted', result: { binding: { ...binding, provider_session_id: id.toLowerCase() } } } });
+    });
+
+    let liveSessions: RemoteSessionInfo[] = [upperSession];
+    const setSessions = vi.fn((updater: RemoteSessionInfo[] | ((prev: RemoteSessionInfo[]) => RemoteSessionInfo[])) => {
+      liveSessions = typeof updater === 'function' ? updater(liveSessions) : updater;
+    });
+    let api!: ReturnType<typeof useAgentHubActions>;
+    const Probe = () => {
+      api = useAgentHubActions({
+        runners: [runner],
+        sessionsRef: { current: liveSessions },
+        navigationEpochRef: { current: 1 },
+        activeSession: upperSession,
+        activeRunner: runner,
+        canonicalItems: [],
+        optimisticPrompts: [],
+        setOptimisticPrompts: vi.fn(),
+        setSessions,
+        setActiveTarget: vi.fn(),
+        setControlPhase: vi.fn(),
+        setGlobalApprovals: vi.fn(),
+        setGlobalQuestions: vi.fn(),
+        refreshSnapshot: vi.fn(async () => {}),
+        refreshActiveHistory: vi.fn(async () => {}),
+        idempotencyRef: { current: createIdempotencyGuard() },
+        timersRef: { current: createTimerBag() },
+        onToastRef: { current: vi.fn() },
+      });
+      return null;
+    };
+    renderToStaticMarkup(createElement(Probe));
+    await expect(api.changeSessionControl('acquire', new AbortController().signal, vi.fn())).resolves.toBe('hub');
+    expect(liveSessions[0]).toMatchObject({
+      controlConnected: true,
+      executionState: 'idle',
+      currentTurnId: null,
+      desktopActive: false,
+    });
+    expect(typeof liveSessions[0]?.bindingStateAtMs).toBe('number');
   });
 });

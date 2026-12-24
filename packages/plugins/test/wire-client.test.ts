@@ -596,4 +596,92 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
     expect(events.filter(event => event.type === 'tool_call_ready')).toHaveLength(3);
   });
 
+  it('redacts apiKey and URL credentials across HTTP 401/403, non-SSE 200, SSE error frames, and network errors', async () => {
+    const fixtureKey = 'sk-test-fixture-redaction-0001';
+    const sonnet = getBuiltinModelCatalog().find((m) => m.id === 'anthropic/claude-sonnet-4-6')!;
+    const baseReq = {
+      endpointBase: 'https://api.example.com',
+      apiKey: fixtureKey,
+      sessionId: 'sess_redact',
+      model: sonnet,
+      systemBlocks: [],
+      messages: [{ role: 'user' as const, content: 'Hi' }],
+      tools: [],
+    };
+
+    const cases: Array<{ name: string; fetchImpl: typeof fetch; expectMatch: RegExp }> = [
+      {
+        name: 'HTTP 401 JSON',
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                message: `Invalid key ${fixtureKey} via https://alice:s3cr3t@proxy.example/v1?api_key=q_secret_9`,
+              },
+            }),
+            { status: 401, headers: { 'content-type': 'application/json' } },
+          ),
+        expectMatch: /HTTP 401/,
+      },
+      {
+        name: 'HTTP 403 text',
+        fetchImpl: async () =>
+          new Response(`Forbidden for token ${fixtureKey} (?token=tok_leak_1)`, {
+            status: 403,
+            headers: { 'content-type': 'text/plain' },
+          }),
+        expectMatch: /HTTP 403/,
+      },
+      {
+        name: 'non-SSE HTTP 200',
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ message: `Rejected ${fixtureKey}` }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        expectMatch: /Unexpected HTTP 200 Content-Type/,
+      },
+      {
+        name: 'SSE error frame',
+        fetchImpl: async () =>
+          new Response(
+            sseFrame({ type: 'error', error: { message: `Stream denied for ${fixtureKey}` } }, 'error'),
+            { status: 200, headers: { 'content-type': 'text/event-stream' } },
+          ),
+        expectMatch: /Stream denied for \*\*\*/,
+      },
+      {
+        name: 'network exception',
+        fetchImpl: async () => {
+          throw new Error(`Dial failed with ${fixtureKey} at https://bob:pw99@gw.example/v1?secret=s99`);
+        },
+        expectMatch: /Wire network error/,
+      },
+    ];
+
+    for (const tc of cases) {
+      const errEvents: string[] = [];
+      const res = await streamWireModelTurn({
+        ...baseReq,
+        fetchImpl: tc.fetchImpl,
+        onEvent: (ev) => {
+          if (ev.type === 'error') errEvents.push(ev.message);
+        },
+      });
+      expect(res.ok, tc.name).toBe(false);
+      expect(res.errorMessage, tc.name).toMatch(tc.expectMatch);
+      expect(res.errorMessage, tc.name).not.toContain(fixtureKey);
+      expect(res.errorMessage, tc.name).not.toContain('alice:s3cr3t');
+      expect(res.errorMessage, tc.name).not.toContain('q_secret_9');
+      expect(res.errorMessage, tc.name).not.toContain('tok_leak_1');
+      expect(res.errorMessage, tc.name).not.toContain('bob:pw99');
+      expect(res.errorMessage, tc.name).not.toContain('s99');
+      expect(res.errorMessage, tc.name).toContain('***');
+      expect(errEvents.length, tc.name).toBeGreaterThan(0);
+      for (const msg of errEvents) {
+        expect(msg, tc.name).not.toContain(fixtureKey);
+      }
+    }
+  });
+
 });

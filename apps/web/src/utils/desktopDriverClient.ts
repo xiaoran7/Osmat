@@ -55,7 +55,7 @@ interface ControlProbe {
 export async function probeDesktopControl(target?: { runnerId: string; hubSessionId: string } | null): Promise<ControlProbe> {
   const base = isTauriDesktopHost() ? LOCAL_HUB_ORIGIN : '';
   const query = target ? '?' + new URLSearchParams({ runnerId: target.runnerId, hubSessionId: target.hubSessionId }) : '';
-  const report = await fetchDesktopJson(base + '/v1/desktop/control-status' + query, { method: 'POST' }, 22_000);
+  const { data: report } = await fetchDesktopJson(base + '/v1/desktop/control-status' + query, { method: 'POST' }, 22_000);
   if (report && !Array.isArray(report) && typeof report.ok === 'boolean') {
     return { ...report, ok: report.ok };
   }
@@ -78,26 +78,74 @@ async function tryTauriCandidates<T>(
   return null;
 }
 
+interface DesktopJsonResponse {
+  ok: boolean;
+  status: number;
+  data: Record<string, unknown> | unknown[] | null;
+  error?: string;
+}
+
+function asNonEmptyString(val: unknown): string | undefined {
+  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : undefined;
+}
+
+function extractDesktopError(data: unknown, fallback: string): string {
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    const bag = data as Record<string, unknown>;
+    const nested = bag.result ?? bag.inspection ?? bag.capture ?? bag.verification;
+    const sources = nested && typeof nested === 'object' && !Array.isArray(nested)
+      ? [bag, nested as Record<string, unknown>]
+      : [bag];
+    for (const src of sources) {
+      const err = asNonEmptyString(src.error);
+      const msg = asNonEmptyString(src.message);
+      const detail = asNonEmptyString(src.detail);
+      if (err && msg && err !== msg) return `${err}: ${msg}`;
+      if (err) return err;
+      if (detail) return detail;
+      if (msg) return msg;
+    }
+  }
+  return fallback;
+}
+
 async function fetchDesktopJson(
   path: string,
   init?: RequestInit,
   timeoutMs = 2_400,
-): Promise<Record<string, unknown> | unknown[] | null> {
+): Promise<DesktopJsonResponse> {
   const url = resolveHubApiUrl(path);
   const ctrl = new AbortController();
-  const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
+  const timer = globalThis.setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const res = await fetch(url, withAndroidLoopbackAuth(url, { ...init, signal: ctrl.signal }));
     const ctype = (res.headers.get('content-type') ?? '').toLowerCase();
+    let data: Record<string, unknown> | unknown[] | null = null;
     if (ctype.includes('application/json')) {
-      return (await res.json()) as Record<string, unknown> | unknown[];
+      try {
+        data = (await res.json()) as Record<string, unknown> | unknown[];
+      } catch {
+        return { ok: false, status: res.status, data: null, error: res.ok ? '响应 JSON 解析失败' : `HTTP ${res.status}` };
+      }
     }
-  } catch {
-    // Unreachable
+    if (res.ok && data !== null) {
+      return { ok: true, status: res.status, data };
+    }
+    return {
+      ok: false,
+      status: res.status,
+      data,
+      error: !res.ok ? `HTTP ${res.status}` : '响应格式无效（非 JSON）',
+    };
+  } catch (err) {
+    const isAbort = ctrl.signal.aborted || (err instanceof Error && err.name === 'AbortError');
+    const error = isAbort
+      ? '请求超时，请确认本机桌面服务正在运行。'
+      : (err instanceof Error && err.message ? err.message : '无法连接本机桌面服务。');
+    return { ok: false, status: 0, data: null, error };
   } finally {
-    window.clearTimeout(timer);
+    globalThis.clearTimeout(timer);
   }
-  return null;
 }
 
 function unwrapHostStatus(raw: unknown): DesktopHostDoctorReport | null {
@@ -129,12 +177,12 @@ export async function fetchDesktopSnapshot(): Promise<DesktopSnapshotBundle> {
     return { source: 'tauri-ipc', hostStatus: ipcHost, windows: ipcWins };
   }
 
-  const [httpHostRaw, httpWinsRaw] = await Promise.all([
+  const [httpHostRes, httpWinsRes] = await Promise.all([
     fetchDesktopJson('/v1/desktop/host-status'),
     fetchDesktopJson('/v1/desktop/windows'),
   ]);
-  const httpHost = unwrapHostStatus(httpHostRaw);
-  const httpWins = unwrapWindowsList(httpWinsRaw);
+  const httpHost = unwrapHostStatus(httpHostRes.data);
+  const httpWins = unwrapWindowsList(httpWinsRes.data);
   if (httpHost || httpWins) {
     return {
       source: isTauriDesktopHost() ? 'tauri-ipc' : 'http-hub',
@@ -152,7 +200,7 @@ export async function fetchDesktopSnapshot(): Promise<DesktopSnapshotBundle> {
 
 export async function verifyDesktopFloorJob(): Promise<{
   source: DesktopTelemetrySource;
-  result: FloorJobVerificationResult | null;
+  result: FloorJobVerificationResult;
 }> {
   const ipc = await tryTauriCandidates<FloorJobVerificationResult>([
     'osmat_verify_floor_job',
@@ -162,59 +210,127 @@ export async function verifyDesktopFloorJob(): Promise<{
     return { source: 'tauri-ipc', result: ipc };
   }
 
-  const raw = await fetchDesktopJson(
+  const res = await fetchDesktopJson(
     '/v1/desktop/floor-job-verify',
     { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
     4_000,
   );
-  if (raw && !Array.isArray(raw)) {
-    const candidate = (raw.result ?? raw.verification ?? raw) as Partial<FloorJobVerificationResult>;
+  const source: DesktopTelemetrySource = res.status > 0
+    ? (isTauriDesktopHost() ? 'tauri-ipc' : 'http-hub')
+    : 'disconnected';
+  const fallbackDetail = res.error ?? '无法连接本机桌面服务。';
+
+  if (res.data && !Array.isArray(res.data)) {
+    const candidate = (res.data.result ?? res.data.verification ?? res.data) as Partial<FloorJobVerificationResult>;
     if (typeof candidate.survivingProcessesAfterClose === 'number') {
-      return { source: isTauriDesktopHost() ? 'tauri-ipc' : 'http-hub', result: candidate as FloorJobVerificationResult };
+      const ok = res.ok && candidate.ok === true;
+      return {
+        source,
+        result: {
+          ...(candidate as FloorJobVerificationResult),
+          ok,
+          detail: ok
+            ? (candidate.detail ?? '')
+            : (asNonEmptyString(candidate.detail) ?? extractDesktopError(res.data, fallbackDetail)),
+        },
+      };
     }
   }
 
-  return { source: 'disconnected', result: null };
+  return {
+    source,
+    result: {
+      ok: false,
+      jobKillOnCloseArmed: false,
+      breakawayAllowed: false,
+      windowsHideApplied: false,
+      spawnedChildPid: 0,
+      survivingProcessesAfterClose: 0,
+      durationMs: 0,
+      detail: extractDesktopError(res.data, fallbackDetail),
+    },
+  };
 }
 
 export async function inspectDesktopWindowUia(
   win: LiveDesktopWindowInfo,
-): Promise<DesktopUiaInspectionResult | null> {
+): Promise<DesktopUiaInspectionResult> {
   const ipc = await tryTauriCandidates<DesktopUiaInspectionResult>(
     ['osmat_inspect_uia', 'osmat_desktop_inspect_uia'],
     { hwnd: win.hwnd, maxNodes: 12 },
   );
   if (ipc && Array.isArray(ipc.nodes)) return ipc;
 
-  const raw = await fetchDesktopJson('/v1/desktop/inspect-uia', {
+  const res = await fetchDesktopJson('/v1/desktop/inspect-uia', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ hwnd: win.hwnd, maxNodes: 12 }),
   });
-  if (raw && !Array.isArray(raw)) {
-    const candidate = (raw.result ?? raw.inspection ?? raw) as Partial<DesktopUiaInspectionResult>;
-    if (Array.isArray(candidate.nodes)) return candidate as DesktopUiaInspectionResult;
+  const fallbackError = res.error ?? '无法连接本机桌面服务。';
+
+  if (res.data && !Array.isArray(res.data)) {
+    const candidate = (res.data.result ?? res.data.inspection ?? res.data) as Partial<DesktopUiaInspectionResult>;
+    if (Array.isArray(candidate.nodes)) {
+      const ok = res.ok && candidate.ok === true;
+      return {
+        ...(candidate as DesktopUiaInspectionResult),
+        ok,
+        error: ok
+          ? candidate.error
+          : (asNonEmptyString(candidate.error) ?? extractDesktopError(res.data, fallbackError)),
+      };
+    }
   }
-  return null;
+
+  return {
+    ok: false,
+    hwnd: win.hwnd,
+    epoch: 0,
+    foregroundUnchanged: true,
+    nodeCount: 0,
+    nodes: [],
+    error: extractDesktopError(res.data, fallbackError),
+  };
 }
 
 export async function captureDesktopWindowPrint(
   win: LiveDesktopWindowInfo,
-): Promise<DesktopPrintWindowResult | null> {
+): Promise<DesktopPrintWindowResult> {
   const ipc = await tryTauriCandidates<DesktopPrintWindowResult>(
     ['osmat_capture_window', 'osmat_print_window'],
     { hwnd: win.hwnd },
   );
   if (ipc && typeof ipc.width === 'number') return ipc;
 
-  const raw = await fetchDesktopJson('/v1/desktop/capture-window', {
+  const res = await fetchDesktopJson('/v1/desktop/capture-window', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ hwnd: win.hwnd }),
   });
-  if (raw && !Array.isArray(raw)) {
-    const candidate = (raw.result ?? raw.capture ?? raw) as Partial<DesktopPrintWindowResult>;
-    if (typeof candidate.width === 'number') return candidate as DesktopPrintWindowResult;
+  const fallbackError = res.error ?? '无法连接本机桌面服务。';
+
+  if (res.data && !Array.isArray(res.data)) {
+    const candidate = (res.data.result ?? res.data.capture ?? res.data) as Partial<DesktopPrintWindowResult>;
+    if (typeof candidate.width === 'number') {
+      const ok = res.ok && candidate.ok === true;
+      return {
+        ...(candidate as DesktopPrintWindowResult),
+        ok,
+        error: ok
+          ? candidate.error
+          : (asNonEmptyString(candidate.error) ?? extractDesktopError(res.data, fallbackError)),
+      };
+    }
   }
-  return null;
+
+  return {
+    ok: false,
+    hwnd: win.hwnd,
+    width: 0,
+    height: 0,
+    bytesWritten: 0,
+    outputPath: '',
+    foregroundUnchanged: true,
+    error: extractDesktopError(res.data, fallbackError),
+  };
 }

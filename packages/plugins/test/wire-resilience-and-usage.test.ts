@@ -9,6 +9,7 @@ import {
   parseAnthropicMessagesSse,
   parseOpenAiCompletionsSse,
   parseOpenAiResponsesSse,
+  redactSecretInErrorText,
   streamWireModelTurn,
 } from '../src/index.js';
 
@@ -360,5 +361,20 @@ describe('Wire Client Retry Guards, Responses Dedup & Usage Accounting (@osmat/p
     expect(chatFilter.text).toBe('内容被过滤');
     expect(chatFilter.stopReason).toBe('error');
     expect(chatFilter.streamError).toContain('content_filter');
+  });
+
+  it('redactSecretInErrorText scrubs apiKey (>=6 chars) and URL credentials without corrupting short keys', () => {
+    const key = 'sk-test-fixture-redaction-0001';
+    const raw = `Auth failed for ${key} (repeat ${key}) on https://u:p@host.example/v1?api_key=abc123&token=xyz`;
+    const redacted = redactSecretInErrorText(raw, `  ${key}  `);
+    expect(redacted).not.toContain(key);
+    expect(redacted).not.toContain('u:p');
+    expect(redacted).not.toContain('abc123');
+    expect(redacted).not.toContain('xyz');
+    expect(redacted).toContain('Auth failed for *** (repeat ***) on https://***@host.example/v1?api_key=***&token=***');
+
+    // Keys shorter than 6 chars must not corrupt ordinary error words
+    expect(redactSecretInErrorText('Upstream error occurred', 'error')).toBe('Upstream error occurred');
+    expect(redactSecretInErrorText('Plain error', '')).toBe('Plain error');
   });
 });

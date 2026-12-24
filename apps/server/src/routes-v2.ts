@@ -25,12 +25,14 @@ import type {
   WorkspaceOperations,
 } from '@osmat/protocol';
 import {
+  DurableParkError,
   compileToolsToTypeDeclarations,
   executeCodemodePreset,
   getDefaultCodemodeTools,
   parkRunOnSignal,
   resumeParkedRunWithSignal,
   sliceTranscriptWithGap,
+  type DurableParkErrorCode,
 } from '@osmat/harness';
 import {
   evaluateWindowsDesktopAction,
@@ -592,6 +594,32 @@ export async function handleOsmatV2Route(
       checkpointStep,
       replaySafety,
     });
+    const existingTicket = store.getParkedRun(ticket.parkId);
+    if (existingTicket) {
+      if (existingTicket.status !== 'parked') {
+        sendJson(res, 409, {
+          ok: false,
+          error: 'park_already_terminal',
+          message: `Parked ticket ${existingTicket.parkId} is already ${existingTicket.status} and cannot be re-parked.`,
+        });
+        return true;
+      }
+      const sameParams =
+        existingTicket.sessionId === ticket.sessionId &&
+        existingTicket.reason === ticket.reason &&
+        existingTicket.checkpointStep === ticket.checkpointStep &&
+        existingTicket.replaySafety === ticket.replaySafety;
+      if (!sameParams) {
+        sendJson(res, 409, {
+          ok: false,
+          error: 'park_conflict',
+          message: `Parked ticket ${existingTicket.parkId} already exists with different parameters.`,
+        });
+        return true;
+      }
+      sendJson(res, 200, { ok: true, idempotentReplay: true, ...existingTicket, ticket: existingTicket });
+      return true;
+    }
     store.saveParkedRun(ticket);
     sendJson(res, 200, { ok: true, ...ticket, ticket });
     return true;
@@ -606,11 +634,16 @@ export async function handleOsmatV2Route(
       return true;
     }
     const body = await readJsonBody(req);
-    if (
-      typeof body.wakeSignalKey === 'string' &&
-      body.wakeSignalKey.trim() &&
-      body.wakeSignalKey.trim() !== existingTicket.wakeSignalKey
-    ) {
+    const wakeSignalKey = typeof body.wakeSignalKey === 'string' ? body.wakeSignalKey.trim() : '';
+    if (!wakeSignalKey) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'missing_signal_key',
+        message: 'Non-empty wakeSignalKey is required to resume parked run.',
+      });
+      return true;
+    }
+    if (wakeSignalKey !== existingTicket.wakeSignalKey) {
       sendJson(res, 409, {
         ok: false,
         error: 'signal_key_mismatch',
@@ -626,16 +659,26 @@ export async function handleOsmatV2Route(
           : typeof body.payload === 'string'
             ? body.payload
             : '';
-    if (!rawPayload.trim()) {
-      sendJson(res, 400, {
-        ok: false,
-        error: 'invalid_signal',
-        message: 'Non-empty signalPayload is required to resume parked run.',
-      });
-      return true;
-    }
 
-    const resumed = resumeParkedRunWithSignal(existingTicket, rawPayload.trim());
+    const statusByCode: Record<DurableParkErrorCode, number> = {
+      invalid_signal: 400,
+      already_resumed: 409,
+      park_expired: 410,
+    };
+    let resumed: ParkedRunTicket;
+    try {
+      resumed = resumeParkedRunWithSignal(existingTicket, rawPayload.trim());
+    } catch (err) {
+      if (err instanceof DurableParkError) {
+        sendJson(res, statusByCode[err.code], {
+          ok: false,
+          error: err.code,
+          message: err.message,
+        });
+        return true;
+      }
+      throw err;
+    }
     store.saveParkedRun(resumed);
     sendJson(res, 200, { ok: true, ...resumed, ticket: resumed });
     return true;

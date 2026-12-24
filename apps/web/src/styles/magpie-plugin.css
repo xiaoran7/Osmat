@@ -1,33 +1,5 @@
 /* Osmat v2.4.8 — Magpie Cloud-Only Read-Only Plugin Styles (`magpie-plugin.css`) */
 
-/* Header statusline pill (hidden completely when plugin disabled) */
-.mp-header-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 34px;
-  max-width: 210px;
-  padding: 0 11px;
-  border-radius: 999px;
-  border: 1px solid var(--remote-line);
-  background: var(--remote-surface);
-  color: var(--remote-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
-}
-.mp-header-pill:hover {
-  background: var(--cds-clay-soft);
-  border-color: var(--cds-clay);
-  color: var(--cds-clay-ink);
-}
-.mp-header-pill-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 /* Plugin settings sheet */
 .mp-settings-form {
   display: flex;
@@ -471,11 +443,4 @@
   text-align: center;
   font-size: 13px;
   color: var(--remote-muted);
-}
-
-@media (max-width: 700px) {
-  .mp-header-pill {
-    max-width: 128px;
-    padding: 0 9px;
-  }
 }
