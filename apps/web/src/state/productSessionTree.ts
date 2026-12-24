@@ -291,3 +291,33 @@ export function settleSessionQueue(queues: Record<string, QueuedFollowUpItem[]>,
   const next = pending?.[0] ?? heads.sort((left, right) => left.createdAt - right.createdAt)[0];
   return { queues, next: paused ? undefined : next };
 }
+
+export function mergeLoadedSessionIntoList(
+  previous: readonly PersistentChatSession[],
+  fresh: PersistentChatSession,
+  before: PersistentChatSession | undefined,
+  live: readonly SessionTreeEntry[] | null,
+): { sessions: PersistentChatSession[]; resolved: PersistentChatSession } {
+  const id = fresh.sessionId;
+  let resolved: PersistentChatSession = fresh;
+  const exists = previous.some((session) => session.sessionId === id);
+  const sessions = exists
+    ? previous.map((session) => {
+        if (session.sessionId !== id) return session;
+        if (live) {
+          resolved = mergeStreamingSessionHistory(fresh, session, live);
+          return resolved;
+        }
+        if (session.activeLeafId !== before?.activeLeafId && session.entries.length) {
+          if (!before?.entries.length && session.entries[0]?.kind !== 'user') {
+            resolved = mergeStreamingSessionHistory(fresh, session, session.entries);
+            return resolved;
+          }
+          resolved = session;
+          return session;
+        }
+        return fresh;
+      })
+    : [fresh, ...previous];
+  return { sessions, resolved };
+}

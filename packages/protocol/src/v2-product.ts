@@ -43,6 +43,13 @@ export interface CompiledPromptToolDescriptor {
   description: string;
 }
 
+export interface FrozenMemorySnapshot {
+  memoryEntries: string[];
+  userEntries: string[];
+  memoryLimit: number;
+  userLimit: number;
+}
+
 export interface CompiledSystemPrompt {
   layers: CompiledPromptLayer[];
   combinedText: string;
@@ -58,6 +65,7 @@ export interface CompiledSystemPrompt {
   registeredTools?: CompiledPromptToolDescriptor[];
   tierArchitecture?: PromptTierArchitecture;
   tierSummary?: TieredArchitectureSummary;
+  frozenMemorySnapshot?: FrozenMemorySnapshot;
 }
 
 export type MemoryTargetFile = 'MEMORY.md' | 'USER.md';
