@@ -227,12 +227,12 @@ export interface OsmatProductStore {
   setComposerText: (text: string) => void;
   quotes: QuotedSnippet[];
   addQuote: (label: string, text: string) => void;
-  removeQuote: (id: string, scopeSessionId?: string) => void;
-  clearQuotes: (scopeSessionId?: string) => void;
+  removeQuote: (id: string) => void;
+  clearQuotes: (scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => void;
   attachedImages?: ComposerImageAttachment[];
   addImageAttachments?: (images: ComposerImageAttachment[]) => void;
   removeImageAttachment?: (id: string) => void;
-  clearImageAttachments?: () => void;
+  clearImageAttachments?: (scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => void;
   streamingRun: ActiveStreamingRun | null;
   lastRunAborted?: boolean;
   queuedPrompt: string | null;
@@ -295,6 +295,7 @@ export interface OsmatProductStore {
   terminalHistory: TerminalHistoryItem[];
   commandHistoryRing: string[];
   execTerminalCommand: (command: string, engineOverride?: TerminalEngineKind) => Promise<TerminalExecResult>;
+  cancelTerminalCommand: () => void;
   clearTerminalHistory: () => void;
   sendTerminalToChat: (item: TerminalHistoryItem) => void;
   androidStatus: Record<string, unknown> | null;

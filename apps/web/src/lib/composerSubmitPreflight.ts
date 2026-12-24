@@ -422,7 +422,10 @@ export function submitRemoteWorkspaceLaunch(params: {
   desktop: boolean;
   isPlatformGateway?: boolean;
   isEn: boolean;
-  store: Pick<OsmatProductStore, 'quotes' | 'pushToast' | 'setComposerText' | 'removeQuote' | 'removeImageAttachment'>;
+  store: Pick<
+    OsmatProductStore,
+    'quotes' | 'pushToast' | 'setComposerText' | 'clearQuotes' | 'clearImageAttachments' | 'removeImageAttachment'
+  >;
   composerText: string;
   composerTextRef: MutableRefObject<string>;
   draftScopeKey: string;
@@ -482,26 +485,27 @@ export function submitRemoteWorkspaceLaunch(params: {
   }
   const submittedDraft = composerTextRef.current;
   const submittedScopeKey = draftScopeKey;
-  const submittedQuoteIds = store.quotes.map((quote) => quote.id);
-  const submittedQuoteScope = submittedScopeKey === 'local:welcome'
-    ? ''
-    : (submittedScopeKey.startsWith('local:') ? submittedScopeKey.slice('local:'.length) : '');
+  const submittedScopeSessionId = submittedScopeKey.startsWith('local:')
+    ? (submittedScopeKey.slice(6) === 'welcome' ? '' : submittedScopeKey.slice(6))
+    : '';
+  const submittedQuoteIds = store.quotes.map((q) => q.id);
+  const submittedImageIds = attachedImages.map((img) => img.id);
   let cleared = false;
   const clearSubmittedInputs = () => {
     if (cleared) return;
     cleared = true;
     const currentScopeKey = draftScopeKeyRef?.current ?? submittedScopeKey;
-    if (currentScopeKey === submittedScopeKey) {
-      if (shouldClearSubmittedDraft(composerTextRef.current, submittedDraft)) {
-        composerTextRef.current = '';
-        writeSessionDraft(submittedScopeKey, '');
-        store.setComposerText('');
+    const clearLiveText = currentScopeKey === submittedScopeKey
+      && shouldClearSubmittedDraft(composerTextRef.current, submittedDraft);
+    clearAcceptedLocalDraft(submittedScopeKey, submittedDraft, currentScopeKey, composerTextRef);
+    if (clearLiveText) store.setComposerText('');
+    if (submittedQuoteIds.length > 0) store.clearQuotes(submittedScopeSessionId, submittedQuoteIds);
+    if (submittedImageIds.length > 0) {
+      if (store.clearImageAttachments) store.clearImageAttachments(submittedScopeSessionId, submittedImageIds);
+      else if (currentScopeKey === submittedScopeKey) {
+        for (const id of submittedImageIds) store.removeImageAttachment?.(id);
       }
-    } else if (shouldClearSubmittedDraft(readSessionDraft(submittedScopeKey), submittedDraft)) {
-      writeSessionDraft(submittedScopeKey, '');
     }
-    for (const quoteId of submittedQuoteIds) store.removeQuote(quoteId, submittedQuoteScope);
-    for (const image of attachedImages) store.removeImageAttachment?.(image.id);
   };
   launchingRemoteRef.current = true;
   setLaunchingRemote(true);

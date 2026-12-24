@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RemoteRunnerInfo } from '../src/lib/agenthubRemoteClient';
 import { submitRemoteWorkspaceLaunch } from '../src/lib/composerSubmitPreflight';
 import { createTimerBag } from '../src/state/ephemeralStores';
-import { resolveAttachmentScopeKey } from '../src/state/productSessionTree';
+import { clearScopedItemsInRecord, resolveAttachmentScopeKey } from '../src/state/productSessionTree';
 import { useAgentHubActions, type UseAgentHubActionsParams } from '../src/state/useAgentHubActions';
 import type { ComposerImageAttachment, QuotedSnippet } from '../src/types/product';
 import { createIdempotencyGuard, readSessionDraft, writeSessionDraft } from '../src/utils/experienceContinuity';
@@ -62,24 +62,28 @@ function setupRemoteWelcomeLaunch(runner: RemoteRunnerInfo, initialQuotes: Quote
   const onOpenRemoteSession = vi.fn();
   const selectRemoteSession = vi.fn();
   const activeSessionIdRef = { current: '' };
-  const quotesByScope: Record<string, QuotedSnippet[]> = initialQuotes.length > 0
+  let quotesByScope: Record<string, QuotedSnippet[]> = initialQuotes.length > 0
     ? { [resolveAttachmentScopeKey('')]: [...initialQuotes] }
     : {};
+  const attachedImages = [makeImage('img1', 'a.png', 128, 'AQID'), makeImage('img2', 'b.png', 256, 'BAUG')];
+  let imagesByScope: Record<string, ComposerImageAttachment[]> = {
+    [resolveAttachmentScopeKey('')]: [...attachedImages],
+  };
   const addScopedQuote = (quote: QuotedSnippet, scopeSessionId = activeSessionIdRef.current) => {
     const scope = resolveAttachmentScopeKey(scopeSessionId);
-    quotesByScope[scope] = [...(quotesByScope[scope] ?? []), quote];
+    quotesByScope = { ...quotesByScope, [scope]: [...(quotesByScope[scope] ?? []), quote] };
   };
-  const removeQuote = vi.fn((id: string, scopeSessionId?: string) => {
+  const addScopedImage = (image: ComposerImageAttachment, scopeSessionId = activeSessionIdRef.current) => {
+    const scope = resolveAttachmentScopeKey(scopeSessionId);
+    imagesByScope = { ...imagesByScope, [scope]: [...(imagesByScope[scope] ?? []), image] };
+  };
+  const clearQuotes = vi.fn((scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => {
     const scope = resolveAttachmentScopeKey(scopeSessionId ?? activeSessionIdRef.current);
-    const list = quotesByScope[scope];
-    if (!list) return;
-    const nextList = list.filter((q) => q.id !== id);
-    if (nextList.length === 0) delete quotesByScope[scope];
-    else quotesByScope[scope] = nextList;
+    quotesByScope = clearScopedItemsInRecord(quotesByScope, scope, onlyIds);
   });
-  const clearQuotes = vi.fn((scopeSessionId?: string) => {
+  const clearImageAttachments = vi.fn((scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => {
     const scope = resolveAttachmentScopeKey(scopeSessionId ?? activeSessionIdRef.current);
-    delete quotesByScope[scope];
+    imagesByScope = clearScopedItemsInRecord(imagesByScope, scope, onlyIds);
   });
   const removeImageAttachment = vi.fn();
   const setComposerText = vi.fn();
@@ -99,13 +103,12 @@ function setupRemoteWelcomeLaunch(runner: RemoteRunnerInfo, initialQuotes: Quote
   const composerTextRef = { current: 'launch remote task' };
   const draftScopeKeyRef = { current: 'local:welcome' };
   writeSessionDraft('local:welcome', 'launch remote task');
-  const attachedImages = [makeImage('img1', 'a.png', 128, 'AQID'), makeImage('img2', 'b.png', 256, 'BAUG')];
   const store = {
     get quotes() { return quotesByScope[resolveAttachmentScopeKey(activeSessionIdRef.current)] ?? []; },
     pushToast: onToast,
     setComposerText,
-    removeQuote,
     clearQuotes,
+    clearImageAttachments,
     removeImageAttachment,
   };
   const submit = () => submitRemoteWorkspaceLaunch({
@@ -119,9 +122,10 @@ function setupRemoteWelcomeLaunch(runner: RemoteRunnerInfo, initialQuotes: Quote
     launchingRemoteRef: { current: false }, setLaunchingRemote: vi.fn(), setOpenMenu: vi.fn(), onOpenRemoteSession,
   });
   return {
-    submit, navigationEpochRef, connectionEpochRef, draftScopeKeyRef, activeSessionIdRef, quotesByScope, addScopedQuote,
-    onOpenRemoteSession, selectRemoteSession, composerTextRef, removeQuote, clearQuotes, removeImageAttachment,
-    setComposerText, onToast,
+    submit, navigationEpochRef, connectionEpochRef, draftScopeKeyRef, activeSessionIdRef,
+    getQuotesByScope: () => quotesByScope, getImagesByScope: () => imagesByScope,
+    addScopedQuote, addScopedImage, onOpenRemoteSession, selectRemoteSession, composerTextRef,
+    clearQuotes, clearImageAttachments, removeImageAttachment, setComposerText, onToast,
   };
 }
 
@@ -131,7 +135,7 @@ describe('Remote Welcome launch cleanup & stale connection draft protection', ()
     vi.restoreAllMocks();
   });
 
-  it('removes only submitted Welcome quotes and preserves quotes added in the same scope after click-to-send and before acceptance', async () => {
+  it('clears only submitted Welcome quote and image IDs while preserving items added in the same scope before acceptance', async () => {
     for (const connectInitialPrompt of [false, true]) {
       let resolveConnect!: (res: Response) => void;
       vi.stubGlobal('fetch', vi.fn((_url: RequestInfo | URL, init?: RequestInit) => {
@@ -146,18 +150,22 @@ describe('Remote Welcome launch cleanup & stale connection draft protection', ()
       h.submit();
       await vi.waitFor(() => expect(resolveConnect).toBeTypeOf('function'));
 
-      // User stays on Welcome and adds a new quote after clicking send, before acceptance
+      // User stays on Welcome and adds a new quote and image after clicking send, before acceptance
       const laterQuote = makeQuote('q_later', 'added before acceptance');
+      const laterImage = makeImage('img_later', 'later.png', 64, 'AAAA');
       h.addScopedQuote(laterQuote, '');
-      expect(h.quotesByScope[resolveAttachmentScopeKey('')]?.map((q) => q.id)).toEqual(['q_sub_1', 'q_sub_2', 'q_later']);
+      h.addScopedImage(laterImage, '');
+      expect(h.getQuotesByScope()[resolveAttachmentScopeKey('')]?.map((q) => q.id)).toEqual(['q_sub_1', 'q_sub_2', 'q_later']);
+      expect(h.getImagesByScope()[resolveAttachmentScopeKey('')]?.map((img) => img.id)).toEqual(['img1', 'img2', 'img_later']);
 
       resolveConnect(makeJsonResponse({ receipt: { status: 'accepted' } }));
-      await vi.waitFor(() => expect(h.removeQuote).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(h.clearQuotes).toHaveBeenCalledTimes(1));
 
-      expect(h.clearQuotes).not.toHaveBeenCalled();
-      expect(h.removeQuote.mock.calls).toEqual([['q_sub_1', ''], ['q_sub_2', '']]);
-      expect(h.quotesByScope[resolveAttachmentScopeKey('')]).toEqual([laterQuote]);
-      expect(h.removeImageAttachment.mock.calls).toEqual([['img1'], ['img2']]);
+      expect(h.clearQuotes).toHaveBeenCalledWith('', ['q_sub_1', 'q_sub_2']);
+      expect(h.clearImageAttachments).toHaveBeenCalledWith('', ['img1', 'img2']);
+      expect(h.removeImageAttachment).not.toHaveBeenCalled();
+      expect(h.getQuotesByScope()[resolveAttachmentScopeKey('')]).toEqual([laterQuote]);
+      expect(h.getImagesByScope()[resolveAttachmentScopeKey('')]).toEqual([laterImage]);
     }
   });
 
@@ -175,8 +183,9 @@ describe('Remote Welcome launch cleanup & stale connection draft protection', ()
     await vi.waitFor(() => expect(h.setComposerText).toHaveBeenCalledTimes(1));
 
     expect(h.clearQuotes).not.toHaveBeenCalled();
-    expect(h.removeQuote).not.toHaveBeenCalled();
-    expect(h.quotesByScope[resolveAttachmentScopeKey('')]).toEqual([laterQuote]);
+    expect(h.getQuotesByScope()[resolveAttachmentScopeKey('')]).toEqual([laterQuote]);
+    expect(h.clearImageAttachments).toHaveBeenCalledWith('', ['img1', 'img2']);
+    expect(h.getImagesByScope()[resolveAttachmentScopeKey('')]).toBeUndefined();
   });
 
   it('clears only submitted Welcome draft, quotes, and images when connectInitialPrompt is false and user switches to local session mid-connect', async () => {
@@ -195,12 +204,16 @@ describe('Remote Welcome launch cleanup & stale connection draft protection', ()
     await vi.waitFor(() => expect(dispatchedActions).toEqual(['connect']));
 
     const welcomeLaterQuote = makeQuote('q_welcome_later', 'added on welcome before switch');
+    const welcomeLaterImage = makeImage('img_welcome_later', 'w.png', 64, 'CCCC');
     const localSessionQuote = makeQuote('q_sess2', 'quote in local session 2');
+    const localSessionImage = makeImage('img_sess2', 's2.png', 64, 'DDDD');
     h.addScopedQuote(welcomeLaterQuote, '');
+    h.addScopedImage(welcomeLaterImage, '');
     h.navigationEpochRef.current += 1;
     h.activeSessionIdRef.current = 'sess-2';
     h.draftScopeKeyRef.current = 'local:sess-2';
     h.addScopedQuote(localSessionQuote, 'sess-2');
+    h.addScopedImage(localSessionImage, 'sess-2');
     h.composerTextRef.current = 'draft in local session 2';
     writeSessionDraft('local:sess-2', 'draft in local session 2');
     resolveConnect(makeJsonResponse({ receipt: { status: 'accepted' } }));
@@ -212,14 +225,16 @@ describe('Remote Welcome launch cleanup & stale connection draft protection', ()
     expect(h.composerTextRef.current).toBe('draft in local session 2');
     expect(readSessionDraft('local:sess-2')).toBe('draft in local session 2');
     expect(h.setComposerText).not.toHaveBeenCalled();
-    expect(h.clearQuotes).not.toHaveBeenCalled();
-    expect(h.removeQuote.mock.calls).toEqual([['q1', '']]);
-    expect(h.quotesByScope[resolveAttachmentScopeKey('')]).toEqual([welcomeLaterQuote]);
-    expect(h.quotesByScope[resolveAttachmentScopeKey('sess-2')]).toEqual([localSessionQuote]);
-    expect(h.removeImageAttachment.mock.calls).toEqual([['img1'], ['img2']]);
+    expect(h.clearQuotes).toHaveBeenCalledWith('', ['q1']);
+    expect(h.clearImageAttachments).toHaveBeenCalledWith('', ['img1', 'img2']);
+    expect(h.removeImageAttachment).not.toHaveBeenCalled();
+    expect(h.getQuotesByScope()[resolveAttachmentScopeKey('')]).toEqual([welcomeLaterQuote]);
+    expect(h.getQuotesByScope()[resolveAttachmentScopeKey('sess-2')]).toEqual([localSessionQuote]);
+    expect(h.getImagesByScope()[resolveAttachmentScopeKey('')]).toEqual([welcomeLaterImage]);
+    expect(h.getImagesByScope()[resolveAttachmentScopeKey('sess-2')]).toEqual([localSessionImage]);
   });
 
-  it('prevents stale connection callback from clearing new session draft or quotes when connection epoch advances mid-connect', async () => {
+  it('prevents stale connection callback from clearing new session draft, quotes, or images when connection epoch advances mid-connect', async () => {
     let resolveConnect!: (res: Response) => void;
     vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => { resolveConnect = resolve; })));
 
@@ -239,8 +254,9 @@ describe('Remote Welcome launch cleanup & stale connection draft protection', ()
     expect(readSessionDraft('local:welcome')).toBe('launch remote task');
     expect(h.setComposerText).not.toHaveBeenCalled();
     expect(h.clearQuotes).not.toHaveBeenCalled();
-    expect(h.removeQuote).not.toHaveBeenCalled();
-    expect(h.quotesByScope[resolveAttachmentScopeKey('')]?.map((q) => q.id)).toEqual(['q1']);
+    expect(h.clearImageAttachments).not.toHaveBeenCalled();
+    expect(h.getQuotesByScope()[resolveAttachmentScopeKey('')]?.map((q) => q.id)).toEqual(['q1']);
+    expect(h.getImagesByScope()[resolveAttachmentScopeKey('')]?.map((img) => img.id)).toEqual(['img1', 'img2']);
     expect(h.removeImageAttachment).not.toHaveBeenCalled();
   });
 
@@ -262,8 +278,9 @@ describe('Remote Welcome launch cleanup & stale connection draft protection', ()
     expect(readSessionDraft('local:welcome')).toBe('launch remote task');
     expect(h.setComposerText).not.toHaveBeenCalled();
     expect(h.clearQuotes).not.toHaveBeenCalled();
-    expect(h.removeQuote).not.toHaveBeenCalled();
-    expect(h.quotesByScope[resolveAttachmentScopeKey('')]?.map((q) => q.id)).toEqual(['q1']);
+    expect(h.clearImageAttachments).not.toHaveBeenCalled();
+    expect(h.getQuotesByScope()[resolveAttachmentScopeKey('')]?.map((q) => q.id)).toEqual(['q1']);
+    expect(h.getImagesByScope()[resolveAttachmentScopeKey('')]?.map((img) => img.id)).toEqual(['img1', 'img2']);
     expect(h.removeImageAttachment).not.toHaveBeenCalled();
   });
 
@@ -275,20 +292,21 @@ describe('Remote Welcome launch cleanup & stale connection draft protection', ()
     h.submit();
     await vi.waitFor(() => expect(h.onOpenRemoteSession).toHaveBeenCalledTimes(1));
 
-    expect(h.removeQuote).not.toHaveBeenCalled();
     expect(h.clearQuotes).not.toHaveBeenCalled();
+    expect(h.clearImageAttachments).not.toHaveBeenCalled();
     expect(h.removeImageAttachment).not.toHaveBeenCalled();
 
     resolveConnect(makeJsonResponse({ receipt: { status: 'accepted' } }));
-    await vi.waitFor(() => expect(h.removeQuote).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(h.clearQuotes).toHaveBeenCalledTimes(1));
 
     expect(h.onOpenRemoteSession).toHaveBeenCalledTimes(1);
     expect(h.composerTextRef.current).toBe('');
     expect(readSessionDraft('local:welcome')).toBe('');
     expect(h.setComposerText).toHaveBeenCalledTimes(1);
-    expect(h.clearQuotes).not.toHaveBeenCalled();
-    expect(h.removeQuote).toHaveBeenCalledWith('q1', '');
-    expect(h.quotesByScope[resolveAttachmentScopeKey('')]).toBeUndefined();
-    expect(h.removeImageAttachment).toHaveBeenCalledTimes(2);
+    expect(h.clearQuotes).toHaveBeenCalledWith('', ['q1']);
+    expect(h.clearImageAttachments).toHaveBeenCalledWith('', ['img1', 'img2']);
+    expect(h.getQuotesByScope()[resolveAttachmentScopeKey('')]).toBeUndefined();
+    expect(h.getImagesByScope()[resolveAttachmentScopeKey('')]).toBeUndefined();
+    expect(h.removeImageAttachment).not.toHaveBeenCalled();
   });
 });

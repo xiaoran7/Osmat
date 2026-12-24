@@ -10,6 +10,8 @@
  * Author: Tanner
  */
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type UIEvent } from 'react';
+import '../styles/magpie-plugin.css';
+import '../styles/magpie-stage.css';
 import { useI18n } from '../i18n/messages';
 import { fetchMagpieModelsRemote } from '../lib/magpiePluginClient';
 import {
