@@ -272,11 +272,19 @@ function mergeCandidateRecord(
     ? pickPreferredCandidateTitle(prev, item)
     : pickPreferredCandidateTitle(item, prev);
   const maxTs = Math.max(prevTs, itemTs);
+  const preferredSubs = incomingStale ? prev.subagents : item.subagents;
+  const fallbackSubs = incomingStale ? item.subagents : prev.subagents;
+  const subagents = Array.isArray(preferredSubs) && preferredSubs.length > 0
+    ? preferredSubs
+    : Array.isArray(fallbackSubs) && fallbackSubs.length > 0
+      ? fallbackSubs
+      : undefined;
   return {
     ...merged,
     ...(maxTs > 0 ? { last_activity_at_ms: maxTs } : {}),
     ...(title !== undefined ? { title } : {}),
     ...(wsPath ? { workspace_path: wsPath } : {}),
+    ...(subagents ? { subagents } : {}),
   };
 }
 
