@@ -8,19 +8,24 @@ pub mod host_runtime;
 pub mod hub_auth;
 pub mod power_wake;
 pub mod runner_runtime;
+pub mod single_instance;
 pub(crate) mod tray_and_selftest;
 pub mod win32_shell;
 mod window_events;
 pub mod window_lifecycle;
 pub mod window_state;
+pub mod window_theme;
 
 pub use tray_and_selftest::SelfTestBenchmarkReport;
 
 use host_runtime::{
-    cached_verify_floor_job, ensure_local_hub_online, load_or_create_instance_token,
-    osmat_local_data_dir, send_single_instance_command, send_single_instance_command_with_ack,
-    spawn_coalesced_instance_listener, stop_managed_hub_child, LocalHubBootStatus,
-    SINGLE_INSTANCE_PORT,
+    cached_verify_floor_job, ensure_local_hub_online, osmat_local_data_dir,
+    stop_managed_hub_child, LocalHubBootStatus,
+};
+use single_instance::{
+    load_or_create_instance_token, notify_single_instance_handoff_failed,
+    send_single_instance_command_with_ack_retry, should_notify_handoff_failure,
+    SingleInstanceServer, SINGLE_INSTANCE_PORT,
 };
 use runner_runtime::{
     ensure_osmat_runner_online_if_enabled, get_launch_at_login, get_osmat_runner_status,
@@ -42,14 +47,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
-use tauri::webview::Color;
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use win32_shell::{
     allow_host_set_foreground, clear_caption_hit_rects, force_reveal_and_focus_hwnd_raw,
-    get_zoom_factor, init_theme_preference, initial_window_bg_rgba,
-    install_window_shell_hooks_raw, is_dark_theme_enabled, set_and_persist_theme_preference,
-    set_caption_hit_rects, set_window_dark_theme_raw, set_zoom_factor, CssRect,
+    get_zoom_factor, install_window_shell_hooks_raw, set_caption_hit_rects, set_zoom_factor,
+    CssRect,
 };
+use window_theme::{init_theme_preference, initial_window_bg_color};
 use window_events::{
     emit_window_zoom_event, handle_main_window_metric_event, notify_maximized_state_if_changed,
     reset_emitted_maximized_state, resolve_toggled_maximized_state,
@@ -185,8 +189,7 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
     UNCLOAKED_READY.store(false, Ordering::SeqCst);
     reset_pending_activate_focus(activate_focus);
     window_state::set_pending_restore_maximized(false);
-    let (bg_r, bg_g, bg_b, bg_a) = initial_window_bg_rgba(is_dark_theme_enabled());
-    let initial_bg = Color(bg_r, bg_g, bg_b, bg_a);
+    let initial_bg = initial_window_bg_color();
     let saved_placement = window_state::load_saved_window_placement();
     let build_once = || {
         let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
@@ -343,23 +346,6 @@ fn osmat_update_caption_hit_rects(top_bar_height: f64, rects: Vec<CssRect>) -> b
 fn osmat_update_caption_rects(bar_height: f64, interactive_rects: Vec<CssRect>) -> bool {
     set_caption_hit_rects(bar_height, interactive_rects);
     true
-}
-
-#[tauri::command]
-fn osmat_set_window_theme(app: AppHandle, dark: bool) -> bool {
-    let _ = set_and_persist_theme_preference(dark);
-    if app.get_webview_window("main").is_some() {
-        let handle = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            if let Some(live_win) = handle.get_webview_window("main") {
-                if let Ok(hwnd) = live_win.hwnd() {
-                    let _ = set_window_dark_theme_raw(hwnd.0 as usize, dark);
-                }
-            }
-        });
-        return true;
-    }
-    false
 }
 
 #[tauri::command]
@@ -573,29 +559,41 @@ pub fn run_desktop_host() {
     let is_self_test = opts.self_test_out.is_some() || opts.self_test_stdout;
 
     if opts.quit_running {
-        let _ = send_single_instance_command("QUIT");
+        let _ = send_single_instance_command_with_ack_retry("QUIT");
         return;
     }
 
-    let instance_listener = if is_self_test {
+    let instance_server = if is_self_test {
         None
     } else {
         match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], SINGLE_INSTANCE_PORT))) {
             Ok(listener) => {
                 let token = load_or_create_instance_token();
-                Some((listener, token))
+                Some(SingleInstanceServer::start(listener, token))
             }
-            Err(_) => {
-                if opts.headless_tray {
-                    if send_single_instance_command("PING") {
-                        return;
-                    }
-                } else if let Some(ack) = send_single_instance_command_with_ack("PING") {
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                let handed_off = if opts.headless_tray {
+                    send_single_instance_command_with_ack_retry("PING").is_some()
+                } else if let Some(ack) = send_single_instance_command_with_ack_retry("PING") {
                     let _ = allow_host_set_foreground(ack.host_pid);
-                    if send_single_instance_command("SHOW") {
-                        return;
+                    send_single_instance_command_with_ack_retry("SHOW").is_some()
+                } else {
+                    false
+                };
+                if !handed_off {
+                    eprintln!(
+                        "Osmat single-instance port 127.0.0.1:{SINGLE_INSTANCE_PORT} is already in use and IPC handoff failed after retries; exiting to prevent duplicate host."
+                    );
+                    if should_notify_handoff_failure(handed_off, opts.headless_tray) {
+                        notify_single_instance_handoff_failed(SINGLE_INSTANCE_PORT);
                     }
                 }
+                return;
+            }
+            Err(err) => {
+                eprintln!(
+                    "Osmat failed to bind single-instance port 127.0.0.1:{SINGLE_INSTANCE_PORT}: {err}"
+                );
                 None
             }
         }
@@ -655,7 +653,7 @@ pub fn run_desktop_host() {
             osmat_set_close_to_tray,
             osmat_update_caption_hit_rects,
             osmat_update_caption_rects,
-            osmat_set_window_theme,
+            window_theme::osmat_set_window_theme,
             osmat_release_webview,
             osmat_window_minimize,
             osmat_window_is_maximized,
@@ -698,12 +696,10 @@ pub fn run_desktop_host() {
             if let Err(code) = power_wake::register_system_power_listener() {
                 eprintln!("Osmat power resume listener registration failed: win32 error {code}");
             }
-            if let Some((listener, token)) = instance_listener {
+            if let Some(server) = instance_server {
                 let show_app = handle.clone();
                 let quit_app = handle.clone();
-                spawn_coalesced_instance_listener(
-                    listener,
-                    token,
+                server.attach_callbacks(
                     move || {
                         // Show/focus window immediately (<10ms) and ensure hub & runner health off-thread to prevent 2.7s wake stalls.
                         let _ = open_or_focus_main_window(&show_app, true);
@@ -722,7 +718,7 @@ pub fn run_desktop_host() {
 
             if is_self_test {
                 spawn_self_test_runner(handle, opts.self_test_out.clone(), opts.self_test_stdout);
-            } else {
+            } else if !QUIT_REQUESTED.load(Ordering::SeqCst) {
                 // Start `osmat-runner` immediately without waiting for Codex CLI update latency
                 thread::spawn(|| {
                     let _ = ensure_osmat_runner_online_if_enabled();
@@ -767,19 +763,4 @@ pub fn run_desktop_host() {
         }
         _ => {}
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn initial_bg_color_matches_win32_shell_theme_palette() {
-        let (lr, lg, lb, la) = initial_window_bg_rgba(false);
-        let light = Color(lr, lg, lb, la);
-        assert_eq!((light.0, light.1, light.2, light.3), (247, 249, 252, 255));
-        let (dr, dg, db, da) = initial_window_bg_rgba(true);
-        let dark = Color(dr, dg, db, da);
-        assert_eq!((dark.0, dark.1, dark.2, dark.3), (14, 18, 27, 255));
-    }
 }

@@ -236,7 +236,7 @@ export type ServerHostToolWorkspace = Pick<WorkspaceOperations, 'readFile'> & {
 
 export interface InteractiveTerminalContext {
   workspace: Pick<ServerHostToolWorkspace, 'rootDir'>;
-  shellError?: (command: string) => string | undefined;
+  shellError?: (command: string, cwd?: string) => string | undefined;
   sessionCwds: Map<string, string>;
   skipAdbProbe?: boolean;
   adbBinPath?: string;
@@ -269,7 +269,7 @@ export async function executeInteractiveTerminal(
     };
   }
 
-  const blocked = ctx.shellError?.(command);
+  const blocked = ctx.shellError?.(command, activeCwd);
   if (blocked) {
     return { ok: false, engine, cwd: activeCwd, exitCode: 126, stdout: '', stderr: blocked, durationMs: 0, timedOut: false };
   }
@@ -404,7 +404,7 @@ export async function executeInteractiveTerminal(
 
 export interface ServerHostToolHandlerOptions extends Partial<ExtendedHostToolHandlers> {
   workspace: ServerHostToolWorkspace;
-  shellError?: (command: string) => string | undefined;
+  shellError?: (command: string, cwd?: string) => string | undefined;
   desktopBridge?: DesktopNativeBridge;
   sessionId?: string;
   sessionCwds?: Map<string, string>;
@@ -523,9 +523,9 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
     async globFiles({ pattern, subPath, signal }) {
       const effectiveSignal = combineAbortSignals(options.signal, signal);
       effectiveSignal?.throwIfAborted();
-      const relPaths = await options.workspace.listFilePaths(subPath);
-      effectiveSignal?.throwIfAborted();
       const cleanSub = normalizeSearchSubPath(subPath);
+      const relPaths = await options.workspace.listFilePaths(cleanSub || undefined);
+      effectiveSignal?.throwIfAborted();
       const subPrefix = cleanSub ? `${cleanSub}/` : '';
       const re = globToRegExp(pattern || '**/*');
       const files: string[] = [];
@@ -554,7 +554,8 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
         preFilter = matcher;
       }
 
-      const relPaths = await options.workspace.listFilePaths(subPath);
+      const cleanSub = normalizeSearchSubPath(subPath);
+      const relPaths = await options.workspace.listFilePaths(cleanSub || undefined);
       const matches: GrepSearchMatch[] = [];
       let truncated = false;
       const BATCH_SIZE = 32;
@@ -657,7 +658,8 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
     async symbolSearch({ query, subPath, maxResults, signal }) {
       const effectiveSignal = combineAbortSignals(options.signal, signal);
       effectiveSignal?.throwIfAborted();
-      const relPaths = await options.workspace.listFilePaths(subPath);
+      const cleanSub = normalizeSearchSubPath(subPath);
+      const relPaths = await options.workspace.listFilePaths(cleanSub || undefined);
       effectiveSignal?.throwIfAborted();
       const { hits, truncated } = await searchWorkspaceSymbols({
         rootDir: options.workspace.rootDir,

@@ -263,16 +263,43 @@ describe('harness search tools subPath normalization and AbortSignal handling', 
 
     const hostAc = new AbortController();
     let receivedSignal: AbortSignal | undefined;
-    const hostRes = await runTool(makeCall('symbol_search', { query: 'target', subPath: 'src' }), workspace, {
-      signal: hostAc.signal,
-      hostHandlers: {
-        async symbolSearch(params) {
-          receivedSignal = params.signal;
-          return { ok: true, query: params.query, hits: [] };
-        },
+    const receivedHostSubPaths: Record<string, string | undefined> = {};
+    const hostHandlers: ExtendedHostToolHandlers = {
+      async globFiles(params) {
+        receivedHostSubPaths.globFiles = params.subPath;
+        return { files: [] };
       },
+      async grepSearch(params) {
+        receivedHostSubPaths.grepSearch = params.subPath;
+        return { matches: [] };
+      },
+      async symbolSearch(params) {
+        receivedSignal = params.signal;
+        receivedHostSubPaths.symbolSearch = params.subPath;
+        return { ok: true, query: params.query, hits: [] };
+      },
+    };
+    const hostRes = await runTool(makeCall('symbol_search', { query: 'target', subPath: '/src/' }), workspace, {
+      signal: hostAc.signal,
+      hostHandlers,
     });
     expect(hostRes?.toolStatus).toBe('completed');
     expect(receivedSignal).toBe(hostAc.signal);
+    expect(receivedHostSubPaths.symbolSearch).toBe('src');
+
+    await runTool(makeCall('glob_files', { pattern: '*.ts', subPath: '/apps/web/' }), workspace, { hostHandlers });
+    await runTool(makeCall('grep_search', { query: 'target', subPath: '/apps/web/' }), workspace, { hostHandlers });
+    expect(receivedHostSubPaths.globFiles).toBe('apps/web');
+    expect(receivedHostSubPaths.grepSearch).toBe('apps/web');
+
+    const listedSubPaths: Array<string | undefined> = [];
+    const tracking = createMockWorkspace(
+      { 'apps/web/a.ts': 'export function targetWeb() {}' },
+      { onListFiles: (sub) => listedSubPaths.push(sub) },
+    );
+    await runTool(makeCall('glob_files', { pattern: '*.ts', subPath: '/apps/web/' }), tracking.workspace);
+    await runTool(makeCall('grep_search', { query: 'targetWeb', subPath: '/apps/web/' }), tracking.workspace);
+    await runTool(makeCall('symbol_search', { query: 'targetWeb', subPath: '/apps/web/' }), tracking.workspace);
+    expect(listedSubPaths).toEqual(['apps/web', 'apps/web', 'apps/web']);
   });
 });

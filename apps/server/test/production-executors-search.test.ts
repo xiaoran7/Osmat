@@ -54,10 +54,14 @@ describe('@osmat/server production executors search subPath, nested braces, and 
     const cases: Array<{ pattern: string; subPath: string; expected: string[] }> = [
       { pattern: '*.ts', subPath: 'src', expected: ['src/a.ts', 'src/b.ts', 'src/c.ts'] },
       { pattern: '*.ts', subPath: 'src/', expected: ['src/a.ts', 'src/b.ts', 'src/c.ts'] },
+      { pattern: '*.ts', subPath: '/src', expected: ['src/a.ts', 'src/b.ts', 'src/c.ts'] },
+      { pattern: '*.ts', subPath: '/src/', expected: ['src/a.ts', 'src/b.ts', 'src/c.ts'] },
       { pattern: '*.ts', subPath: './src', expected: ['src/a.ts', 'src/b.ts', 'src/c.ts'] },
       { pattern: '*.ts', subPath: './src/', expected: ['src/a.ts', 'src/b.ts', 'src/c.ts'] },
       { pattern: '*.ts', subPath: 'src\\nested', expected: ['src/nested/deep.ts'] },
+      { pattern: '*.ts', subPath: '/src/nested', expected: ['src/nested/deep.ts'] },
       { pattern: 'src/{a,{b,c}}.ts', subPath: '.', expected: ['src/a.ts', 'src/b.ts', 'src/c.ts'] },
+      { pattern: 'src/{a,{b,c}}.ts', subPath: '/', expected: ['src/a.ts', 'src/b.ts', 'src/c.ts'] },
     ];
 
     for (const tc of cases) {
@@ -80,6 +84,59 @@ describe('@osmat/server production executors search subPath, nested braces, and 
       expect(serverFiles).toEqual(tc.expected);
       expect(harnessFiles).toEqual(tc.expected);
     }
+  });
+
+  it('normalizes leading-slash subPath for real NodeWorkspaceOperations in grepSearch and symbolSearch while still rejecting escapes', async () => {
+    const workspace = await createFixtureWorkspace();
+    const handlers = createServerHostToolHandlers({ workspace });
+    const memoryStore = new DeclarativeMemoryStore();
+    const skillsRegistry = new SkillsRegistry();
+
+    const serverGrep = await handlers.grepSearch!({ query: 'deepSymbol', subPath: '/src/nested' });
+    const serverGrepMatches = Array.isArray(serverGrep) ? serverGrep : serverGrep.matches;
+    expect(serverGrepMatches.map((m) => m.path)).toEqual(['src/nested/deep.ts']);
+
+    const harnessGrep = await dispatchExtendedProductionTool({
+      call: {
+        id: 'grep-leading-slash',
+        name: 'grep_search',
+        input: { query: 'deepSymbol', subPath: '/src/nested' },
+        inputJson: JSON.stringify({ query: 'deepSymbol', subPath: '/src/nested' }),
+      },
+      decision: TEST_DECISION,
+      workspace,
+      memoryStore,
+      skillsRegistry,
+    });
+    expect(harnessGrep?.toolStatus).toBe('completed');
+    expect((JSON.parse(harnessGrep!.content) as { matches: Array<{ path: string }> }).matches.map((m) => m.path)).toEqual([
+      'src/nested/deep.ts',
+    ]);
+
+    const serverSym = await handlers.symbolSearch!({ query: 'deepSymbol', subPath: '/src/nested' });
+    expect(serverSym.ok).toBe(true);
+    expect(serverSym.hits.map((h) => h.path)).toEqual(['src/nested/deep.ts']);
+
+    const harnessSym = await dispatchExtendedProductionTool({
+      call: {
+        id: 'sym-leading-slash',
+        name: 'symbol_search',
+        input: { query: 'deepSymbol', subPath: '/src/nested' },
+        inputJson: JSON.stringify({ query: 'deepSymbol', subPath: '/src/nested' }),
+      },
+      decision: TEST_DECISION,
+      workspace,
+      memoryStore,
+      skillsRegistry,
+    });
+    expect(harnessSym?.toolStatus).toBe('completed');
+    expect((JSON.parse(harnessSym!.content) as { hits: Array<{ path: string }> }).hits.map((h) => h.path)).toEqual([
+      'src/nested/deep.ts',
+    ]);
+
+    await expect(handlers.globFiles!({ pattern: '*.ts', subPath: '../outside' })).rejects.toThrow('WorkspaceBoundaryError');
+    await expect(handlers.grepSearch!({ query: 'deepSymbol', subPath: '/../outside' })).rejects.toThrow('WorkspaceBoundaryError');
+    await expect(handlers.symbolSearch!({ query: 'deepSymbol', subPath: '../outside' })).rejects.toThrow('WorkspaceBoundaryError');
   });
 
   it('aborts server symbolSearch when either options.signal or per-call signal fires', async () => {

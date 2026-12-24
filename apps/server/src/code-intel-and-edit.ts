@@ -7,6 +7,12 @@ import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { extname, join } from 'node:path';
+import {
+  extractRegexCodeOutline,
+  isCodeOutlinePath,
+  matchesSymbolQueryPrefilter,
+  splitSymbolQueryTokens,
+} from '@osmat/harness';
 import type { CodeOutlineSymbol, SymbolSearchHit, WorkspaceEditHunk } from '@osmat/protocol';
 
 const _require = createRequire(import.meta.url);
@@ -276,43 +282,19 @@ export function checkPostEditSyntaxAndLines(
   return out;
 }
 
-const REGEX_SYMBOL_PATTERNS: Array<{ exts: RegExp; re: RegExp; mapKind: (k: string) => CodeOutlineSymbol['kind'] }> = [
-  {
-    exts: /\.(?:rs)$/i,
-    re: /^\s*(pub(?:\([^)]*\))?\s+)?(?:async\s+)?(fn|struct|enum|trait|type|const)\s+([A-Za-z_][A-Za-z0-9_]*)/,
-    mapKind: (k) => (k === 'fn' ? 'function' : (k as CodeOutlineSymbol['kind'])),
-  },
-  {
-    exts: /\.(?:py)$/i,
-    re: /^(\s*)(?:async\s+)?(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)/,
-    mapKind: (k) => (k === 'def' ? 'function' : 'class'),
-  },
-  {
-    exts: /\.(?:kt|java|go)$/i,
-    re: /^\s*(public\s+|export\s+)?(?:suspend\s+)?(fun|func|class|interface|enum|type|object)\s+([A-Za-z_][A-Za-z0-9_]*)/,
-    mapKind: (k) => (k === 'fun' || k === 'func' ? 'function' : k === 'object' ? 'class' : (k as CodeOutlineSymbol['kind'])),
-  },
-  {
-    exts: /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i,
-    re: /^\s*(export\s+(?:default\s+)?)?(?:async\s+)?(function|class|interface|type|enum|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)/,
-    mapKind: (k) => k as CodeOutlineSymbol['kind'],
-  },
-];
-
 export function extractCodeOutlineFromText(relPath: string, rawContent: string): {
   language: string;
   totalLines: number;
   symbols: CodeOutlineSymbol[];
 } {
-  const lf = toLf(rawContent);
-  const lines = lf.length === 0 ? [] : lf.split('\n');
   const ext = extname(relPath).toLowerCase();
-  const language = ext.replace(/^\./, '') || 'text';
-  const symbols: CodeOutlineSymbol[] = [];
-
   if (/\.(?:ts|tsx|js|jsx|mjs|cjs)$/i.test(ext)) {
     const ts = tryLoadTypeScript();
     if (ts) {
+      const lf = toLf(rawContent);
+      const lines = lf.length === 0 ? [] : lf.split('\n');
+      const language = ext.replace(/^\./, '') || 'text';
+      const symbols: CodeOutlineSymbol[] = [];
       const scriptKind =
         ext === '.tsx' ? ts.ScriptKind.TSX
           : ext === '.jsx' ? ts.ScriptKind.JSX
@@ -377,22 +359,8 @@ export function extractCodeOutlineFromText(relPath: string, rawContent: string):
     }
   }
 
-  const rule = REGEX_SYMBOL_PATTERNS.find((r) => r.exts.test(ext));
-  if (rule) {
-    for (let i = 0; i < lines.length && symbols.length < 250; i += 1) {
-      const line = lines[i]!;
-      const m = rule.re.exec(line);
-      if (!m) continue;
-      const exported = Boolean(m[1] && m[1].trim().length > 0);
-      const kind = rule.mapKind(m[2]!);
-      const name = m[3]!;
-      symbols.push({ name, kind, line: i + 1, exported, signature: line.trim().slice(0, 140) });
-    }
-  }
-  return { language, totalLines: lines.length, symbols };
+  return extractRegexCodeOutline(relPath, rawContent);
 }
-
-const CODE_FILE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.rs', '.py', '.kt', '.java', '.go']);
 
 export async function searchWorkspaceSymbols(params: {
   rootDir: string;
@@ -403,9 +371,10 @@ export async function searchWorkspaceSymbols(params: {
 }): Promise<{ hits: SymbolSearchHit[]; truncated: boolean }> {
   const cap = Math.max(1, Math.min(200, Math.floor(params.maxResults ?? 40)));
   const lowerQ = params.query.trim().toLowerCase();
-  if (!lowerQ) return { hits: [], truncated: false };
+  const queryTokens = splitSymbolQueryTokens(params.query);
+  if (!lowerQ || queryTokens.length === 0) return { hits: [], truncated: false };
 
-  const codePaths = params.relPaths.filter((p) => CODE_FILE_EXTS.has(extname(p).toLowerCase()));
+  const codePaths = params.relPaths.filter((p) => isCodeOutlinePath(p));
   const hits: SymbolSearchHit[] = [];
   let truncated = false;
   const BATCH = 20;
@@ -421,7 +390,7 @@ export async function searchWorkspaceSymbols(params: {
           const st = await stat(full);
           if (!st.isFile() || st.size === 0 || st.size > 512 * 1024) return null;
           const raw = await readFile(full, { encoding: 'utf8', signal: params.signal });
-          if (!raw.toLowerCase().includes(lowerQ)) return null;
+          if (!matchesSymbolQueryPrefilter(raw, queryTokens)) return null;
           return { relPath, raw };
         } catch {
           return null;
