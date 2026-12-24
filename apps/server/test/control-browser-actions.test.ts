@@ -20,8 +20,11 @@ const PAGE = `<select aria-label="城市" onchange="document.title=this.value"><
 <button onclick="this.textContent=prompt('新名字')">改名</button>
 <input type="file" aria-label="附件" onchange="document.querySelector('p').textContent='收到 '+this.files[0].name">
 <button onclick="document.querySelector('input').click()">选择文件</button><p>等待中</p><a href="/next">下一页</a>`;
+let slow = false;
 const server = createServer((request, response) => {
   response.setHeader('Content-Type', 'text/html;charset=UTF-8');
+  response.setHeader('Cache-Control', 'no-store');
+  if (slow) return void response.write('<p>');
   response.end(request.url === '/state' ? '<button onclick="history.pushState(2,0);this.textContent=\'第二步\'">第一步</button><script>onpopstate=()=>{document.querySelector("button").textContent="第一步"}</script>' : request.url === '/warn' ? '<input aria-label="草稿"><script>addEventListener("beforeunload",e=>e.preventDefault())</script>' : request.url === '/next' ? '<h1>第二页</h1>' : PAGE);
 });
 const ref = (page: Record<string, unknown>, label: string) => String(page.snapshot).split('\n')
@@ -95,14 +98,18 @@ describe.runIf(hasBrowser)('in a real browser', () => {
     await browser.run({ action: 'close', tabId });
   }, 20_000);
 
-  it('goes back and forward, and says when there is nowhere to go', async () => {
+  it('goes back and forward, and says when there is nowhere to go or the page is slow', async () => {
     await act({ action: 'click', ref: ref(page, 'link') });
     expect((await act({ action: 'back' })).url).toBe(url);
     expect((await act({ action: 'forward' })).url).toBe(`${url}next`);
     await expect(act({ action: 'forward' })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    await act({ action: 'click', ref: ref(await act({ action: 'navigate', url: `${url}slow` }), 'link') });
+    slow = true;
+    await expect(act({ action: 'back' })).rejects.toMatchObject({ code: 'ACTION_RECEIPT_INDETERMINATE', doNotReplay: true });
+    slow = false;
     await act({ action: 'navigate', url: `${url}state` });
     await act({ action: 'click', ref: ref(page, 'button') });
     expect(page.snapshot).toContain('第二步');
     expect((await act({ action: 'back' })).snapshot).toContain('第一步');
-  }, 20_000);
+  }, 40_000);
 });
