@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 工作树同步与槽位状态加固：`copyWorktreeIncludes` 复用 `workspace-jail.ts` 规范化主仓库与工作树根路径，阻断 `.worktreeinclude` 及源/目标中间符号链接目录逃逸与悬空目标符号链接覆写；`inspectSlotChanges` 改用受控 `UPDATE` 仅更新变更指标避免旧快照覆写 `merged`/`removed` 状态；`removeSlot` 接入每仓库串行队列 `runQueuedPerRepo`（`mergeSlotSerialized` 内直调私有串行清理防重入死锁）并保留已合并槽位的 `merged` 状态。
+
 - 修复旧版数据目录升级时的技能迁移与记忆回退问题：`ProductStore` 首次启动迁移旧版自定义技能后同步落盘至 `skills/` 再初始化磁盘同步器，防止二次启动或对账误删；`ProductStore` 与 `bootstrapScopedAgentContext` 改为按规范路径 `memory/MEMORY.md`、`memory/USER.md` 是否存在决定是否回退旧根目录文件，避免清空后的 0 字节记忆文件被旧文件复活。
 
 - 修复本地 MCP 连接池跨项目串台与清理残留：项目级 `.Osmat/mcp.json` stdio 服务默认按 `workspaceRoot` 归一化 `cwd`（相对路径基于工作区解析），配置重载按作用域签名即时淘汰禁用/移除的 stdio 进程与 HTTP 会话（不误伤其他仍引用的作用域），Streamable HTTP 初始化接入连接池单调代次守卫防止 `disposeLocalMcpPool` 竞态回填，stdio 统一独立进程组并复用 `killProcessTreeSafe` 清理子进程树。
