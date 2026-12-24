@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复本机直连（local-direct）在云端滞后时的三处 Codex 对账缺陷：`mergeDedupedRemoteSessions` 在权威本机绑定已接管（`control_connected: true`）或显式回报 `desktop_active: false` 时同步清理顶层与 `binding` 上陈旧的云端 `desktop_active: true`（杜绝 `control_connected: true` 与 `desktop_active: true` 并存）；在 `local-runner-merge.ts` 抽离共享能力投影辅助函数（`projectLocalRunnerCapabilities` / `mergeLocalRunnerHelloCapabilities`）并复用于 `enrichRemoteSessionsResponse` 的既有与新增 Runner 分支（同时保留云端 `workspace_labels` 与 `gateway_history`），避免既有 Runner 丢失 `codex_session_control`、`session_release`、`universal_preview`、`connect_initial_prompt`、`attach_running` 与 `codex_turn_steer`；`fetchLocalConversationSnapshotFallback` 将 `agent`/`unknown`/`remote` 等泛型占位提示视为空提示以继续执行绑定与候选推断，并对未命中候选的 Codex UUID 回退推断为 `codex`（不影响 Antigravity/ClaudeCode/ACP/Osmat）。
+
 ### 2026-12-23 · 修复 Codex 交接折叠作用域分隔符、释放后本机直连轮询与无 ID JSONL 尾部守卫
 
 - 修复 `foldRemoteEvents`（`apps/web/src/lib/agenthubRemoteFold.ts`）构造 `scope` 缺少末尾 `::` 分隔符导致历史条目 ID 拼成 `pc::hub-1user:turn-1`、无法命中核心 `::` 别名去重而在快照切实时流时重复渲染用户消息的问题。
