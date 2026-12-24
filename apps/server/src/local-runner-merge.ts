@@ -396,14 +396,15 @@ export function mergeDedupedRemoteSessions(
     if (provKey) sessionIdxByProviderKey.set(provKey, nextIdx);
   }
 
+  const trimmedRunnerId = liveRunnerId.trim();
   const liveHostGen = liveHostGeneration.trim();
   const matchedBaseIndices = new Set<number>();
   for (const binding of liveSessions) {
     const hid = typeof binding.hub_session_id === 'string' ? binding.hub_session_id : '';
     if (!hid) continue;
     const pid = normalizeProviderSessionKey(binding.provider_session_id);
-    const hubKey = `${liveRunnerId}::${hid}`;
-    const provKey = pid ? `${liveRunnerId}::${pid}` : '';
+    const hubKey = `${trimmedRunnerId}::${hid}`;
+    const provKey = pid ? `${trimmedRunnerId}::${pid}` : '';
     const provider = inferProviderFromBinding(binding);
     const existingIdx =
       sessionIdxByKey.get(hubKey) ??
@@ -486,7 +487,7 @@ export function mergeDedupedRemoteSessions(
     } else {
       const safeWsPath = resolvePreferredWorkspacePath(undefined, binding.workspace_path, pathToWsId) ?? '';
       const negIdx = -(prepended.push({
-        runner_id: liveRunnerId,
+        runner_id: trimmedRunnerId,
         hub_session_id: hid,
         provider,
         online: true,
@@ -506,7 +507,7 @@ export function mergeDedupedRemoteSessions(
     }
   }
 
-  if (liveRunnerId.trim()) {
+  if (trimmedRunnerId) {
     const reconciled = {
       execution_state: 'idle',
       control_connected: false,
@@ -516,7 +517,7 @@ export function mergeDedupedRemoteSessions(
     for (let i = 0; i < merged.length; i++) {
       if (matchedBaseIndices.has(i)) continue;
       const entry = merged[i]!;
-      if (String(entry.runner_id ?? entry.runnerId ?? '') !== liveRunnerId) continue;
+      if (String(entry.runner_id ?? entry.runnerId ?? '') !== trimmedRunnerId) continue;
       const binding = asObj(entry.binding);
       merged[i] = {
         ...entry,

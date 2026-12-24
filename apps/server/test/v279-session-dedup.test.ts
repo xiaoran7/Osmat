@@ -666,5 +666,59 @@ describe('mergeDedupedRemoteSessions', () => {
       current_turn_id: 'turn-2',
       host_generation: 'gen-old',
     });
+
+    const whitespaceOnly = mergeDedupedRemoteSessions(cloudSessions, '   ', 'gen-new', [], new Map());
+    expect(whitespaceOnly[1]).toMatchObject({
+      execution_state: 'running',
+      control_connected: true,
+      current_turn_id: 'turn-2',
+      host_generation: 'gen-old',
+    });
+  });
+
+  it('trims liveRunnerId consistently across live matching and absent-session reconciliation', () => {
+    const cloudSessions = [
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-live',
+        provider_session_id: 'codex_live',
+        execution_state: 'idle',
+        control_connected: false,
+      },
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-absent',
+        provider_session_id: 'codex_absent',
+        execution_state: 'running',
+        control_connected: true,
+        current_turn_id: 'turn-stale',
+        host_generation: 'gen-old',
+      },
+    ];
+    const liveSessions = [
+      {
+        hub_session_id: 'hub-live',
+        provider_session_id: 'codex_live',
+        provider: 'codex',
+        execution_state: 'running',
+        control_connected: true,
+        current_turn_id: 'turn-active',
+      },
+    ];
+
+    const merged = mergeDedupedRemoteSessions(cloudSessions, '  dev_1  ', 'gen-new', liveSessions, new Map());
+    expect(merged).toHaveLength(2);
+    expect(merged.find(s => s.hub_session_id === 'hub-live')).toMatchObject({
+      execution_state: 'running',
+      control_connected: true,
+      current_turn_id: 'turn-active',
+      host_generation: 'gen-new',
+    });
+    expect(merged.find(s => s.hub_session_id === 'hub-absent')).toMatchObject({
+      execution_state: 'idle',
+      control_connected: false,
+      current_turn_id: null,
+      host_generation: 'gen-new',
+    });
   });
 });
