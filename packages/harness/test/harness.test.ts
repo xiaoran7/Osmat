@@ -666,4 +666,21 @@ describe('@osmat/harness — Surface-strict routing & unified host tool filterin
     expect(roAndroid).toContain('phone_screen_observe');
     expect(roAndroid).not.toContain('desktop_inspect');
   });
+
+  it('activates multimodal-context-firewall for explicit text-only models but not when modalities are omitted by gateway', () => {
+    const diy = makeDiy();
+    const task = analyzeTaskPrompt('请分析这张截图里的报错信息', 'desktop');
+
+    const explicitTextOnly = routeTaskAndModel(WEAK_TEXT_ONLY_MODEL, task, diy);
+    expect(explicitTextOnly.enabledGuards).toContain('multimodal-context-firewall');
+
+    const bareOpenAiCompatModel = {
+      ...WEAK_TEXT_ONLY_MODEL,
+      id: 'anthropic/claude-sonnet-4-6',
+      modalities: { input: ['text'] as Array<'text' | 'image' | 'pdf' | 'audio'>, output: ['text'] as Array<'text' | 'image'> },
+      modalitiesUnknown: true,
+    };
+    const unknownModalities = routeTaskAndModel(bareOpenAiCompatModel, task, diy);
+    expect(unknownModalities.enabledGuards).not.toContain('multimodal-context-firewall');
+  });
 });

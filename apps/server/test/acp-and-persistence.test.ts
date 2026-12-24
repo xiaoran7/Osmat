@@ -10,6 +10,7 @@ import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { isCancelRpcLine } from '../src/acp-server.js';
 import { buildOsmatAcpBridgeScript } from '../src/osmat-acp-plugin-bridge.js';
 import { OsmatAcpServer, SERVER_VERSION, createOsmatServer, type OsmatServerHandle } from '../src/index.js';
+import { ProductStore } from '../src/product-store.js';
 
 describe('@osmat/server v0.3 persistence, Magpie discovery, custom codemode & ACP stdio', () => {
   const cleanups: Array<() => Promise<void>> = [];
@@ -711,5 +712,82 @@ describe('@osmat/server v0.3 persistence, Magpie discovery, custom codemode & AC
     expect(histRes).not.toContain('HISTORY_MEM_SECRET_ABC');
     expect(histRes).toContain('GET /v1/memory');
     expect(histRes).toContain('4096');
+  });
+
+  it('projects session forks from activeLeafId across SQLite cold start and scopes todos', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-fork-leaf-'));
+    const wsDir = await mkdtemp(join(tmpdir(), 'osmat-fork-leaf-ws-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+    cleanups.push(() => rm(wsDir, { recursive: true, force: true }));
+
+    const now = '2026-12-23T00:00:00.000Z';
+    const store1 = new ProductStore({ dataDir, workspaceRoot: wsDir });
+    try {
+      store1.createSession({ sessionId: 'sess_multi', title: 'Multi-branch' });
+      store1.appendSessionEntries(
+        'sess_multi',
+        [
+          { id: 'u1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'root prompt' },
+          { id: 'a1', parentId: 'u1', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'root reply' },
+          { id: 'u2a', parentId: 'a1', timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'branch A prompt' },
+          { id: 'a2a', parentId: 'u2a', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'branch A reply' },
+          { id: 'u2b', parentId: 'a1', timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'branch B secret prompt' },
+          { id: 'a2b', parentId: 'u2b', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'branch B secret reply' },
+        ],
+        [{ id: 't-a', title: 'Branch A active task', status: 'in_progress' }],
+      );
+      store1.updateSession('sess_multi', { activeLeafId: 'a2a' });
+
+      store1.createSession({
+        sessionId: 'sess_empty_root',
+        title: 'Empty Root',
+        activeLeafId: null,
+        todos: [{ id: 't-stale', title: 'Stale root task', status: 'pending' }],
+      });
+
+      store1.createSession({
+        sessionId: 'sess_legacy_flat',
+        title: 'Legacy Flat',
+        entries: [
+          { id: 'l1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'legacy 1' },
+          { id: 'l2', parentId: null, timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'legacy 2' },
+        ],
+        todos: [{ id: 't-leg', title: 'Legacy task', status: 'pending' }],
+      });
+      await store1.flush();
+    } finally {
+      store1.close();
+    }
+
+    const store2 = new ProductStore({ dataDir, workspaceRoot: wsDir });
+    try {
+      const forkActive = store2.branchSession('sess_multi');
+      expect(forkActive?.entries.map((e) => e.id)).toEqual(['u1', 'a1', 'u2a', 'a2a']);
+      expect(forkActive?.activeLeafId).toBe('a2a');
+      expect(forkActive?.branchedFromEntryId).toBe('a2a');
+      expect(forkActive?.todos).toEqual([{ id: 't-a', title: 'Branch A active task', status: 'in_progress' }]);
+
+      const forkEarlier = store2.branchSession('sess_multi', 'a1');
+      expect(forkEarlier?.entries.map((e) => e.id)).toEqual(['u1', 'a1']);
+      expect(forkEarlier?.activeLeafId).toBe('a1');
+      expect(forkEarlier?.branchedFromEntryId).toBe('a1');
+      expect(forkEarlier?.todos).toEqual([]);
+
+      const forkEmpty = store2.branchSession('sess_empty_root');
+      expect(forkEmpty?.entries).toEqual([]);
+      expect(forkEmpty?.todos).toEqual([]);
+      expect(forkEmpty?.activeLeafId).toBeNull();
+      expect(forkEmpty?.branchedFromEntryId).toBeUndefined();
+
+      const forkLegacy = store2.branchSession('sess_legacy_flat');
+      expect(forkLegacy?.entries.map((e) => e.id)).toEqual(['l1', 'l2']);
+      expect(forkLegacy?.activeLeafId).toBe('l2');
+      expect(forkLegacy?.branchedFromEntryId).toBe('l2');
+      expect(forkLegacy?.todos).toEqual([{ id: 't-leg', title: 'Legacy task', status: 'pending' }]);
+
+      expect(store2.branchSession('sess_multi', 'missing_entry')).toBeUndefined();
+    } finally {
+      store2.close();
+    }
   });
 });
