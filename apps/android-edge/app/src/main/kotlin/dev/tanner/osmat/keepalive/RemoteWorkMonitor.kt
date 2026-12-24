@@ -237,6 +237,21 @@ internal class RemoteWorkMonitor(
         if (changed) sync()
     }
 
+    fun cancelQuestionFromPush(sessionKey: String?, turnId: String = "") {
+        val cleanSession = sessionKey?.trim().orEmpty()
+        if (cleanSession.isEmpty()) return
+        val cleanTurn = turnId.trim()
+        var changed = false
+        for ((key, work) in watching.entries.toList()) {
+            if (!work.matchesSessionKey(cleanSession)) continue
+            if (!work.matchesTurn(cleanTurn)) continue
+            if (work.state != "waiting_input" || work.approval != null) continue
+            watching[key] = work.copy(state = "running")
+            changed = true
+        }
+        if (changed) sync()
+    }
+
     fun visibleWork() = watching.values.filterNot { it.overlayId in dismissed }.map { work ->
         when {
             !networkAvailable -> work.copy(state = "network_lost")

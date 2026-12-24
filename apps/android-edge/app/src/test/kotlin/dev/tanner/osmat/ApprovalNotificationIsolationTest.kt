@@ -297,4 +297,77 @@ class ApprovalNotificationIsolationTest {
         assertEquals("waiting", current?.state)
         assertEquals("ap-2", current?.approval?.id)
     }
+
+    @Test
+    fun `WorkApproval remote extracts first single-turn approval on blank turn and rejects multi-item blank turn_id`() {
+        val singleTurnHello = Json.parseToJsonElement(
+            """{"pending_approvals":[
+                {"hub_session_id":"hub-b","turn_id":"t-same","host_generation":"g1","approval_id":"ap-1","tool_name":"bash"},
+                {"hub_session_id":"hub-b","turn_id":"t-same","host_generation":"g1","approval_id":"ap-2","tool_name":"edit_file"}
+            ]}""",
+        ) as JsonObject
+        val extracted = WorkApproval.remote(singleTurnHello, "hub-b", "", "g1")
+        assertEquals("ap-1", extracted?.id)
+        assertEquals("t-same", extracted?.turnId)
+
+        // Explicit turn selects first matching candidate while respecting generation & session
+        assertEquals("ap-1", WorkApproval.remote(singleTurnHello, "hub-b", "t-same", "g1")?.id)
+        assertNull(WorkApproval.remote(singleTurnHello, "hub-b", "t-other", "g1"))
+        assertNull(WorkApproval.remote(singleTurnHello, "hub-b", "t-same", "g2"))
+
+        // Multiple items with any blank turn_id remain ambiguous and must return null
+        val mixedBlankHello = Json.parseToJsonElement(
+            """{"pending_approvals":[
+                {"hub_session_id":"hub-b","turn_id":"t-same","host_generation":"g1","approval_id":"ap-1"},
+                {"hub_session_id":"hub-b","turn_id":"","host_generation":"g1","approval_id":"ap-2"}
+            ]}""",
+        ) as JsonObject
+        assertNull(WorkApproval.remote(mixedBlankHello, "hub-b", "", "g1"))
+
+        val allBlankHello = Json.parseToJsonElement(
+            """{"pending_approvals":[
+                {"hub_session_id":"hub-b","turn_id":"","host_generation":"g1","approval_id":"ap-1"},
+                {"hub_session_id":"hub-b","turn_id":"","host_generation":"g1","approval_id":"ap-2"}
+            ]}""",
+        ) as JsonObject
+        assertNull(WorkApproval.remote(allBlankHello, "hub-b", "", "g1"))
+    }
+
+    @Test
+    fun `RemoteWorkMonitor cancelQuestionFromPush clears matching waiting_input without disturbing approvals or mismatched turns`() {
+        var current: RemoteWork? = null
+        val monitor = RemoteWorkMonitor({ current = it }, {})
+        val questionWork = RemoteWork("pc-1", "hub-q", "turn-q", 1_000L, state = "waiting_input", start = true)
+        val approvalWork = RemoteWork("pc-1", "hub-a", "turn-a", 1_000L, state = "waiting", start = true, approval = WorkApproval("ap-1"))
+        val mixedWork = RemoteWork("pc-2", "hub-m", "turn-m", 1_000L, state = "waiting_input", start = true, approval = WorkApproval("ap-2"))
+        monitor.update(questionWork)
+        monitor.update(approvalWork)
+        monitor.update(mixedWork)
+
+        // Blank sessionKey, wrong runner, and wrong turn must be ignored
+        monitor.cancelQuestionFromPush(null, "turn-q")
+        monitor.cancelQuestionFromPush("   ", "turn-q")
+        monitor.cancelQuestionFromPush("ah:pc-2::hub-q", "turn-q")
+        monitor.cancelQuestionFromPush("ah:pc-1::hub-q", "turn-other")
+        assertEquals("waiting_input", monitor.visibleWork().first { it.key == questionWork.key }.state)
+
+        // Active approval entries (waiting or waiting_input with approval != null) must never be cleared
+        monitor.cancelQuestionFromPush("ah:pc-1::hub-a", "turn-a")
+        monitor.cancelQuestionFromPush("ah:pc-2::hub-m", "turn-m")
+        assertEquals("waiting", monitor.visibleWork().first { it.key == approvalWork.key }.state)
+        assertEquals("ap-1", monitor.visibleWork().first { it.key == approvalWork.key }.approval?.id)
+        assertEquals("waiting_input", monitor.visibleWork().first { it.key == mixedWork.key }.state)
+        assertEquals("ap-2", monitor.visibleWork().first { it.key == mixedWork.key }.approval?.id)
+
+        // Exact sessionKey + matching turn transitions waiting_input -> running
+        monitor.cancelQuestionFromPush("ah:pc-1::hub-q", "turn-q")
+        assertEquals("running", monitor.visibleWork().first { it.key == questionWork.key }.state)
+
+        // Runnerless ah::hub suffix match also clears waiting_input when turn matches or is blank
+        monitor.update(questionWork.copy(start = false, state = "waiting_input"))
+        assertEquals("waiting_input", monitor.visibleWork().first { it.key == questionWork.key }.state)
+        monitor.cancelQuestionFromPush("ah::hub-q", "")
+        assertEquals("running", monitor.visibleWork().first { it.key == questionWork.key }.state)
+        assertEquals("ap-1", current?.approval?.id)
+    }
 }

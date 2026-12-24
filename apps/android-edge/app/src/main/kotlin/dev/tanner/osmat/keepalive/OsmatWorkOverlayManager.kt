@@ -449,6 +449,18 @@ object OsmatWorkOverlayManager {
         }
     }
 
+    fun onRemoteQuestionCancelled(questionId: String, sessionKey: String? = null, turnId: String = "") {
+        val cleanId = questionId.trim()
+        val cleanSession = sessionKey?.trim().orEmpty()
+        if (cleanId.isEmpty() || cleanSession.isEmpty()) return
+        val handler = mainHandler
+        if (handler != null) {
+            handler.post { remote.cancelQuestionFromPush(cleanSession, turnId) }
+        } else {
+            remote.cancelQuestionFromPush(cleanSession, turnId)
+        }
+    }
+
     fun onNetworkChanged(available: Boolean) {
         mainHandler?.post { remote.setNetworkAvailable(available) }
     }
