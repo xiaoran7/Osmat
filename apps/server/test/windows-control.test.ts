@@ -4,9 +4,14 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { dispatchDesktopTool } from '@osmat/harness';
-import { ControlBrowser, ControlBrowserError, findControlBrowser } from '../src/control-browser.js';
+import {
+  ControlBrowser,
+  ControlBrowserError,
+  findControlBrowser,
+  resetControlBrowserCacheForTest,
+} from '../src/control-browser.js';
 import { formatControlError, handleControlMcpLine } from '../src/control-mcp.js';
 import { DesktopNativeBridge } from '../src/desktop-bridge.js';
 import { createDesktopHandlers } from '../src/production-executors.js';
@@ -32,6 +37,14 @@ vi.mock('node:child_process', async (importOriginal) => {
   setRealExecFile(actual.execFile);
   resetExecFileMock();
   return { ...actual, execFile: execFileMock };
+});
+
+beforeEach(() => {
+  resetControlBrowserCacheForTest();
+});
+
+afterEach(() => {
+  resetControlBrowserCacheForTest();
 });
 
 it('checks the selected local session only and hides unrelated Runner data', async () => {
@@ -98,13 +111,17 @@ it('respects explicit browser paths including spaces and rejects relative or mis
 
 it('resolves standard install paths without PowerShell, caches hits, invalidates missing files, and isolates overrides', async () => {
   const root = mkdtempSync(join(tmpdir(), 'osmat-browser-cache-'));
+  const hostChromeDir = join(root, 'HostProgramFiles', 'Google', 'Chrome', 'Application');
+  const hostChromeExe = join(hostChromeDir, 'chrome.exe');
   const chromeDir = join(root, 'ProgramFiles', 'Google', 'Chrome', 'Application');
   const chromeExe = join(chromeDir, 'chrome.exe');
   const edgeDir = join(root, 'LocalAppData', 'Microsoft', 'Edge', 'Application');
   const edgeExe = join(edgeDir, 'msedge.exe');
   const overrideExe = join(root, 'custom.exe');
+  mkdirSync(hostChromeDir, { recursive: true });
   mkdirSync(chromeDir, { recursive: true });
   mkdirSync(edgeDir, { recursive: true });
+  writeFileSync(hostChromeExe, '');
   writeFileSync(chromeExe, '');
   writeFileSync(edgeExe, '');
   writeFileSync(overrideExe, '');
@@ -112,12 +129,18 @@ it('resolves standard install paths without PowerShell, caches hits, invalidates
   const platformSpy = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
   vi.stubEnv('OSMAT_CONTROL_BROWSER', '');
   vi.stubEnv('SystemRoot', root);
-  vi.stubEnv('ProgramFiles', join(root, 'ProgramFiles'));
+  vi.stubEnv('ProgramFiles', join(root, 'HostProgramFiles'));
   vi.stubEnv('ProgramFiles(x86)', '');
-  vi.stubEnv('LOCALAPPDATA', join(root, 'LocalAppData'));
+  vi.stubEnv('LOCALAPPDATA', '');
   execFileMock.mockClear();
 
   try {
+    // Simulate a pre-warmed host Chrome cache (as populated by top-level win32 test guard) and verify reset isolates it.
+    expect(await findControlBrowser()).toBe(hostChromeExe);
+    resetControlBrowserCacheForTest();
+    vi.stubEnv('ProgramFiles', join(root, 'ProgramFiles'));
+    vi.stubEnv('LOCALAPPDATA', join(root, 'LocalAppData'));
+
     // Fast-path hits standard install path without invoking PowerShell.
     expect(await findControlBrowser()).toBe(chromeExe);
     expect(execFileMock).not.toHaveBeenCalled();
@@ -475,7 +498,10 @@ it('releases the profile on disconnect but reports unrelated close failures', as
   await expect(browser.close()).rejects.toThrow('other failure');
 });
 
-it.runIf(process.platform === 'win32' && Boolean(await findControlBrowser()))(
+const hasControlBrowser = process.platform === 'win32' && Boolean(await findControlBrowser());
+resetControlBrowserCacheForTest();
+
+it.runIf(hasControlBrowser)(
   'keeps tabs isolated, exercises a real form and reconnects without reusing old tab IDs',
   async () => {
     const server = createServer((request, response) => {

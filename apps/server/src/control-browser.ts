@@ -70,6 +70,10 @@ async function executable(path: string): Promise<boolean> {
 
 let cachedControlBrowser: string | undefined;
 
+export function resetControlBrowserCacheForTest(): void {
+  cachedControlBrowser = undefined;
+}
+
 export async function findControlBrowser(): Promise<string | undefined> {
   const configured = process.env.OSMAT_CONTROL_BROWSER?.trim();
   if (configured) return (await executable(configured)) ? configured : undefined;
