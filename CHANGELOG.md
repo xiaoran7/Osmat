@@ -7,6 +7,12 @@
 ## [Unreleased]
 
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
+### 2026-12-25 · 隔离浏览器补齐常用操作
+
+- `browser` 工具新增 `select`（按值或文字选下拉项）、`wait`（等文字出现或消失，最长 30 秒）、`back` 和 `forward`。
+- 网页弹窗仍默认取消，现在会在结果的 `dialogs` 里列出类型和内容；`click`、`press`、`select` 可用 `onDialog=accept` 确认，`promptText` 填写输入框弹窗。
+- 新增独立工具 `browser_upload`，把本机文件交给网页的文件框，便于客户端单独审批。只接受绝对路径的普通文件，拒绝 `.ssh`、`.git`、`.osmat` 等受保护目录。
+
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
 - 同步 `Osmat v2.10.9` 各端版本号（`#422`）：对齐工作区 `package.json`/`package-lock.json`、Tauri/Cargo、Android `versionCode`/`versionName` 与 `docs/00-INDEX.md`。
