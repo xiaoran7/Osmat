@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
@@ -132,4 +132,122 @@ it('isolates two workers by real root, including stdin, deleted directories and 
     await server.shutdown();
   }
   expect(manager.listTasks(wsB)).toMatchObject([{ status: 'stopped' }]);
+});
+
+it('propagates subdirectory cwd through RepoArbiter, /v1/arbiter/shell, exec_shell, bg_process, and termux_exec', async () => {
+  const workspaceDir = tempDir();
+  mkdirSync(join(workspaceDir, 'packages', 'harness'), { recursive: true });
+  const dataDir = tempDir();
+  const server = createOsmatServer({ port: 0, workspaceDir, dataDir, autoStartRunner: false, skipAdbProbe: true });
+  const { url } = await server.start(0, '127.0.0.1');
+  try {
+    const repoKey = resolveCanonicalRepoIdentity(workspaceDir).repoKey;
+    server.collab.arbiter.acquireLease({
+      runId: 'run-cwd-harness',
+      repoKey,
+      workspacePath: workspaceDir,
+      mode: 'scoped_shared',
+      agentLabel: 'worker',
+      taskTitle: 'Harness work',
+      intentSummary: 'Edit packages/harness',
+      writeScope: { allowGlobs: ['packages/harness/**'] },
+    });
+    server.collab.arbiter.acquireLease({
+      runId: 'run-cwd-root-only',
+      repoKey,
+      workspacePath: workspaceDir,
+      mode: 'scoped_shared',
+      agentLabel: 'worker',
+      taskTitle: 'Root index only',
+      intentSummary: 'Edit root index.ts only',
+      writeScope: { allowGlobs: ['index.ts'] },
+    });
+
+    // Direct RepoArbiter.checkShellCommand with cwd
+    expect(
+      server.collab.arbiter.checkShellCommand({
+        runId: 'run-cwd-harness',
+        repoKey,
+        command: 'echo x > index.ts',
+        cwd: 'packages/harness',
+      }).allowed,
+    ).toBe(true);
+
+    const blockedDirect = server.collab.arbiter.checkShellCommand({
+      runId: 'run-cwd-root-only',
+      repoKey,
+      command: 'echo x > index.ts',
+      cwd: 'packages/harness',
+    });
+    expect(blockedDirect.allowed).toBe(false);
+    expect(blockedDirect.code).toBe('OUT_OF_SCOPE');
+
+    // HTTP POST /v1/arbiter/shell with cwd
+    const okRes = await fetch(`${url}/v1/arbiter/shell`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspacePath: workspaceDir,
+        runId: 'run-cwd-harness',
+        command: 'powershell -Command "Set-Content index.ts ok"',
+        cwd: 'packages/harness',
+      }),
+    });
+    expect(okRes.status).toBe(200);
+
+    const failRes = await fetch(`${url}/v1/arbiter/shell`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspacePath: workspaceDir,
+        runId: 'run-cwd-root-only',
+        command: 'powershell -Command "Set-Content index.ts bad"',
+        cwd: 'packages/harness',
+      }),
+    });
+    expect(failRes.status).toBe(409);
+    expect((await failRes.json()).code).toBe('OUT_OF_SCOPE');
+  } finally {
+    await server.shutdown();
+  }
+
+  // Exercise exec_shell, bg_process, and termux_exec with cwd: 'packages/harness' under writeScope: ['index.ts']
+  const results = new Map<string, string>();
+  const tools = ['exec_shell', 'bg_process', 'termux_exec'];
+  const streamTurn: WireStreamFn = async (req) => {
+    for (const message of req.messages) {
+      if (message.role === 'tool_result') results.set(message.toolCallId, message.content);
+    }
+    const done = results.size > 0;
+    const input = { command: 'echo x > index.ts', cwd: 'packages/harness', action: 'start', engine: 'builtin-shell' };
+    return {
+      ok: true, protocolUsed: 'anthropic-messages', stopReason: done ? 'end_turn' : 'tool_use',
+      thinking: '', text: done ? 'done' : '', resolvedModel: req.model.id, resolvedProvider: 'anthropic',
+      ttftMs: 1, usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      toolCalls: done ? [] : tools.map((name) => ({ name, id: name, input, inputJson: JSON.stringify(input) })),
+    };
+  };
+  const runServer = createOsmatServer({
+    port: 0, workspaceDir, dataDir: tempDir(), autoStartRunner: false, skipAdbProbe: true, streamTurnOverride: streamTurn,
+  });
+  const started = await runServer.start(0, '127.0.0.1');
+  try {
+    const response = await fetch(`${started.url}/v1/runs/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: 'Write in subdir',
+        collabMode: 'scoped_shared',
+        writeScope: { allowGlobs: ['index.ts'] },
+        modelId: 'anthropic/claude-opus-4-6',
+        executionPlane: 'phone-direct-api',
+        disableApprovals: true,
+        tieredTools: false,
+      }),
+    });
+    await response.text();
+    for (const name of tools) expect(results.get(name), `HTTP ${name} with cwd`).toContain('OUT_OF_SCOPE');
+  } finally {
+    await runServer.shutdown();
+  }
 });

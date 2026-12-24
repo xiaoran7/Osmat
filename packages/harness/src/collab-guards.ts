@@ -264,6 +264,7 @@ export function detectDestructiveGitCommand(
   command: string,
   mode: CollabDispatchMode,
   writeScope?: WriteScopeSpec,
+  cwd?: string,
 ): { blocked: boolean; code?: ArbiterConflictCode; matchedRule?: string; reason?: string } {
   const clean = (command ?? '').trim();
   if (!clean) return { blocked: false };
@@ -279,7 +280,7 @@ export function detectDestructiveGitCommand(
         reason: 'This agent is running in readonly mode; mutating git commands are blocked.',
       };
     }
-    return detectShellMutationGuard(clean, mode, writeScope, evaluateWriteScope);
+    return detectShellMutationGuard(clean, mode, writeScope, evaluateWriteScope, 0, cwd);
   }
 
   if (mode === 'scoped_shared') {
@@ -290,7 +291,7 @@ export function detectDestructiveGitCommand(
         }
       }
     }
-    return detectShellMutationGuard(clean, mode, writeScope, evaluateWriteScope);
+    return detectShellMutationGuard(clean, mode, writeScope, evaluateWriteScope, 0, cwd);
   }
 
   if (!hasGit) return { blocked: false };

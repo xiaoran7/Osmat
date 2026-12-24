@@ -6,6 +6,15 @@
  * Author: Tanner
  */
 import type { ArbiterConflictCode, CollabDispatchMode, WriteScopeSpec } from '@osmat/protocol';
+import {
+  extractWindowsCdTarget,
+  hasDotNetFileMutation,
+  inspectWindowsCommandMutation,
+  isWindowsCdCommand,
+  isWindowsEnvDynamic,
+  type MutationExtraction,
+  type ShellToken,
+} from './collab-shell-windows.js';
 
 export interface ShellGuardResult {
   blocked: boolean;
@@ -19,31 +28,15 @@ export type ScopeEvaluator = (
   scope: WriteScopeSpec,
 ) => { allowed: boolean; code?: 'OUT_OF_SCOPE' | 'HOTSPOT_PROTECTED'; reason?: string };
 
-interface ShellToken {
-  value: string;
-  quoted: boolean;
-  dynamic: boolean;
-  hasGlob: boolean;
-}
-
 interface ParsedSegment {
   tokens: ShellToken[];
   redirections: ShellToken[];
   missingRedirTarget: boolean;
 }
 
-interface MutationExtraction {
-  mutating: boolean;
-  rule: string;
-  targets: ShellToken[];
-  unparseable?: string;
-  nestedScript?: string;
-  cwdPrefix?: string;
-}
-
 const MAX_NESTED_DEPTH = 3;
 const NO_MUTATION: MutationExtraction = { mutating: false, rule: '', targets: [] };
-const SAFE_NULL_DEVICES = new Set(['/dev/null', 'nul', 'null']);
+const SAFE_NULL_DEVICES = new Set(['/dev/null', 'nul', 'null', '$null']);
 const WRAPPER_CMDS = new Set(['env', 'command', 'builtin', 'nohup', 'time', 'sudo', 'doas', 'exec', 'nice', 'timeout']);
 const SHELL_INTERPRETERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ash', 'ksh', 'mksh']);
 const NODE_WRITE_RE =
@@ -97,6 +90,25 @@ function joinRelativePrefix(prefix: string, target: string): string {
   const trimmed = target.trim();
   if (!trimmed || trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[a-z]:/i.test(trimmed)) return trimmed;
   return `${prefix}/${trimmed}`;
+}
+
+function normalizeInitialCwd(raw?: string): { prefix: string; invalid: boolean } {
+  const trimmed = (raw ?? '').trim().replaceAll('\\', '/');
+  if (!trimmed || trimmed === '.' || trimmed === './') return { prefix: '', invalid: false };
+  if (trimmed.includes('\0') || trimmed.startsWith('/') || trimmed.startsWith('~') || /^[a-z]:/i.test(trimmed)) {
+    return { prefix: '', invalid: true };
+  }
+  const stack: string[] = [];
+  for (const seg of trimmed.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length === 0) return { prefix: '', invalid: true };
+      stack.pop();
+      continue;
+    }
+    stack.push(seg);
+  }
+  return { prefix: stack.join('/'), invalid: false };
 }
 
 function consumeCommandSub(input: string, start: number, nestedCommands: string[]): number | null {
@@ -259,7 +271,7 @@ function tokenizeSegments(input: string): {
         else i += 1;
         continue;
       }
-      if (c === '\\' && i + 1 < n) {
+      if (c === '\\' && i + 1 < n && ' \t\r\n\'"\\$`;&|<>()#*?[]{}!'.includes(input[i + 1]!)) {
         value += input[i + 1]!;
         i += 2;
         continue;
@@ -367,6 +379,9 @@ function collectPositional(
 }
 
 function inspectCommandMutation(cmd: string, args: ShellToken[], viaXargs: boolean): MutationExtraction {
+  const win = inspectWindowsCommandMutation(cmd, args, viaXargs);
+  if (win) return win;
+
   if (cmd === 'git') {
     let i = 0;
     let gitC: string | undefined;
@@ -547,7 +562,7 @@ function validateScopedTargets(
     };
   }
   for (const tok of targets) {
-    if (tok.dynamic || tok.hasGlob || !tok.value.trim()) {
+    if (tok.dynamic || tok.hasGlob || !tok.value.trim() || (!tok.quoted && isWindowsEnvDynamic(tok.value))) {
       return {
         blocked: true,
         code: 'OUT_OF_SCOPE',
@@ -575,6 +590,7 @@ export function detectShellMutationGuard(
   writeScope: WriteScopeSpec | undefined,
   evaluateScope: ScopeEvaluator,
   depth = 0,
+  initialCwd?: string,
 ): ShellGuardResult {
   if (mode === 'isolated_worktree') return { blocked: false };
   if (depth > MAX_NESTED_DEPTH) {
@@ -596,13 +612,14 @@ export function detectShellMutationGuard(
     };
   }
 
+  const initCwd = normalizeInitialCwd(initialCwd);
+  let cwdPrefix = initCwd.prefix;
+  let cwdInvalid = initCwd.invalid;
+
   for (const sub of nestedCommands) {
-    const nested = detectShellMutationGuard(sub, mode, writeScope, evaluateScope, depth + 1);
+    const nested = detectShellMutationGuard(sub, mode, writeScope, evaluateScope, depth + 1, cwdInvalid ? '..' : cwdPrefix);
     if (nested.blocked) return nested;
   }
-
-  let cwdPrefix = '';
-  let cwdInvalid = false;
 
   for (const seg of segments) {
     if (seg.missingRedirTarget) {
@@ -625,7 +642,7 @@ export function detectShellMutationGuard(
     }
 
     for (const redir of seg.redirections) {
-      if (!redir.dynamic && isSafeNullTarget(redir.value)) continue;
+      if (isSafeNullTarget(redir.value) && (!redir.dynamic || redir.value.trim().toLowerCase() === '$null')) continue;
       if (mode === 'readonly') {
         return {
           blocked: true,
@@ -640,12 +657,39 @@ export function detectShellMutationGuard(
       }
     }
 
+    if (hasDotNetFileMutation(seg.tokens)) {
+      if (mode === 'readonly') {
+        return {
+          blocked: true,
+          code: 'READONLY_MODE',
+          matchedRule: 'readonly_ps_dotnet_io',
+          reason: 'This agent is running in readonly mode; .NET filesystem mutation calls are blocked.',
+        };
+      }
+      if (mode === 'scoped_shared' && writeScope) {
+        return {
+          blocked: true,
+          code: 'OUT_OF_SCOPE',
+          matchedRule: 'ps_dotnet_io_unparseable',
+          reason: '.NET filesystem mutation call cannot be statically verified against writeScope and is blocked fail-closed.',
+        };
+      }
+    }
+
     const unwrapped = unwrapCommand(seg.tokens);
     if (!unwrapped) continue;
 
-    if (unwrapped.cmd === 'cd') {
-      const target = unwrapped.args[0];
-      if (!target || target.dynamic || target.value.startsWith('/') || target.value.startsWith('~') || target.value === '-') {
+    if (unwrapped.cmd === 'cd' || isWindowsCdCommand(unwrapped.cmd)) {
+      const target = extractWindowsCdTarget(unwrapped.cmd, unwrapped.args);
+      if (
+        !target ||
+        target.dynamic ||
+        target.value.startsWith('/') ||
+        target.value.startsWith('\\') ||
+        target.value.startsWith('~') ||
+        /^[a-z]:/i.test(target.value) ||
+        target.value === '-'
+      ) {
         cwdInvalid = true;
       } else {
         cwdPrefix = joinRelativePrefix(cwdPrefix, target.value);
@@ -655,7 +699,14 @@ export function detectShellMutationGuard(
 
     const inspection = inspectCommandMutation(unwrapped.cmd, unwrapped.args, unwrapped.viaXargs);
     if (inspection.nestedScript !== undefined) {
-      const nested = detectShellMutationGuard(inspection.nestedScript, mode, writeScope, evaluateScope, depth + 1);
+      const nested = detectShellMutationGuard(
+        inspection.nestedScript,
+        mode,
+        writeScope,
+        evaluateScope,
+        depth + 1,
+        cwdInvalid ? '..' : cwdPrefix,
+      );
       if (nested.blocked) return nested;
       continue;
     }
