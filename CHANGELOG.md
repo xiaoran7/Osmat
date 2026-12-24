@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 远端异步启动快速中断修复
+
+- 远端提示异步启动中断修复：在 `remoteCommandRetry.ts` 新增 `canInterruptAfterStart` 与 `hasPendingAsyncStart`，修复 HTTP 202 与 SSE `turn/started`/`bindingStateAtMs` 竞态或失败启动已存在 `currentTurnId` 时丢弃 `interrupt` 的问题；空闲会话在 HTTP 202 后及 `+` 浮层在 `starting` 且 `cmdBusy` 期间保持停止按钮可见可用。
+
 ### 2026-12-23 · Web 远端在线态、hostGeneration 与等待态收敛守卫
 
 - 修复 Web 端四类远端状态收敛缺口：`mergeDiscovery`/`mergeSlimRunnersWithoutFlash` 改为要求 `online` 才保留同代发现与待办，离线时清空 `hasFullDiscovery`、待办与候选活跃标记；`hydrateRunnerHello`/`mergeHelloRunners` 按 `hostGeneration` 围栏拦截迟到旧代次 `/hello` 响应；`reconcileSessionSnapshot` 在入站快照缺少 `providerSessionId` 时同样执行 `bindingStateAtMs > snapshotStartedAt` 围栏；`retainMissingSessions`/`sanitizeColdCachedSessions` 与 `deriveAgentHubSessionStatus` 同步清理离线及冷缓存的 `awaiting_*`/`waiting_*` 等待态徽章。

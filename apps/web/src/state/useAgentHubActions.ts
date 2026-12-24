@@ -25,8 +25,10 @@ import {
   buildResolvedCandidateSession,
   buildSendPromptCommand,
   canApplyTurnStart,
+  canInterruptAfterStart,
   createOptimisticCandidateSession,
   executeUnknownOutcomeRetry,
+  hasPendingAsyncStart,
   isUnknownOutcomeError,
   reconcileUnknownCandidateConnect,
   resolveCandidateConnectCommand,
@@ -428,9 +430,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const { runnerId, hubSessionId, currentTurnId } = activeSession;
       const interrupt = action === 'interrupt';
       const liveSession = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId) ?? activeSession;
-      const startingSent = liveSession.executionState === 'connecting' && optimisticPrompts.some(
-        p => p.runnerId === runnerId && p.hubSessionId === hubSessionId && p.status === 'sent',
-      );
+      const startingSent = hasPendingAsyncStart(liveSession, optimisticPrompts);
       if (interrupt && (liveSession.executionState === 'releasing_control' || (!liveSession.controlConnected && !start && !startingSent))) {
         return false;
       }
@@ -457,7 +457,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           const started = await start.request;
           if (connEpoch !== activeConnectionEpochRef.current) return false;
           const current = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId);
-          if (!started.ok || (current && !canApplyTurnStart(current, hostGen, requestedAt, started.data?.receipt?.result?.turn?.id))) {
+          if (!canInterruptAfterStart(current, hostGen, requestedAt, started)) {
             if (epoch === navigationEpochRef.current) setControlPhase(current?.controlConnected ? 'controlled' : 'readonly');
             return false;
           }
