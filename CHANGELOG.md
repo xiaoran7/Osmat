@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 2026-12-23 修复工作区回滚快照缓存失效与检查点截断守卫：可写 `delegate_subagent`、`extraToolExecutor`、`termux_exec`、`exec_shell` 与 `codemode` 执行后统一在 `finally` 中清空 `lastKnownContentByPath` 与 `readTokensByPath`（`codemode` 仅保留本次更新的读令牌并按原型/自有属性无损恢复 `Map` 方法）；`WorkspaceReadResult` 新增 `notFound` 标识，仅 `ENOENT` 将 `write_file` 视为新建文件，二进制或不可读文件继续受 `read-before-write-lock` 保护并跳过残缺检查点；`edit_file` 在后读截断或超过 8 MiB 时跳过生成空 `afterContent` 检查点；`read_file` 限制 8 MiB 缓存上限并将并发只读预取中的缓存驱逐传播回主循环。
+
 - 2026-12-23 修复 `@osmat/harness` 自定义 Codemode 沙箱在脚本超时挂起时未释放全局函数原型 `constructor` 锁的问题：在 `executeCustomCodemodeScript` 中通过一次性 `releaseLock` 守卫包裹 `runWithTimeout`（覆盖崩溃回放干跑与主执行路径），超时后立即恢复四类函数原型构造器并防止迟到任务重复递减并发锁深度；同时将 `AbortSignal`/`AbortController` 加入静态禁用列表与全局遮蔽列表封堵超时后定时唤醒逃逸窗口，并在 `runWithTimeout` 中吸收超时落败 `workPromise` 的迟到拒绝。
 - 修复 `mergeDedupedRemoteSessions` 合并本机 runner 快照时未对账缺失会话的问题：当 `liveRunnerId` 非空且 Cloud 列表中的本机 runner 会话未出现在 `liveSessions` 中（如 runner 重启或会话释放）时，保留原行及 `gateway_history` 元数据，同时将顶层与嵌套 `binding` 同步收敛为 `execution_state: 'idle'`、`control_connected: false`、`current_turn_id: null` 并更新 `host_generation`，其他 runner、已匹配会话及空 `liveRunnerId` 保持不变。
 - 修复 Web 端 `createAgentHubWakeController`（`apps/web/src/state/agentHubWake.ts`）在页面处于后台时丢弃 `online` 事件的问题：新增 `onlineWhileHidden` 锁存标志，后台发生网络恢复后即使在 3 秒内切回前台也立即以 `forceRevive: true`、`staleThresholdMs = 0` 复活远端 SSE 流（含 1 秒冷却尾随唤醒与二次隐藏合并），正常无断网短切后台仍保持 `20_000 ms` 阈值。
