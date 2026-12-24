@@ -6,6 +6,7 @@
  */
 import { realpathSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
+import { isAbsolute, relative, resolve } from 'node:path';
 import { MAX_READ_FILE_BYTES, resolveJailedWorkspacePath, type ProtectedDataDirContext } from './workspace-jail.js';
 import type {
   WorkspaceEditInput,
@@ -278,8 +279,14 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
     });
   }
 
-  readonly shellError = (command: string): string | undefined => {
-    const gate = this.opts.arbiter.checkShellCommand({ runId: this.opts.runId, repoKey: this.opts.repoKey, command });
+  readonly shellError = (command: string, cwd?: string): string | undefined => {
+    const relCwd = normalizeShellCwd(this.rootDir, cwd);
+    const gate = this.opts.arbiter.checkShellCommand({
+      runId: this.opts.runId,
+      repoKey: this.opts.repoKey,
+      command,
+      ...(relCwd ? { cwd: relCwd } : {}),
+    });
     if (!gate.allowed) return `BLOCKED (${gate.code}): ${gate.recoveryInstruction || gate.reason}`;
   };
 
@@ -290,7 +297,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
     signal?: AbortSignal;
     onOutputDelta?: (stream: 'stdout' | 'stderr', chunk: string) => void;
   }): Promise<WorkspaceShellResult> {
-    const msg = this.shellError(params.command);
+    const msg = this.shellError(params.command, params.cwd);
     if (msg) {
       return {
         ok: false,
@@ -308,4 +315,27 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
     }
     return this.inner.execShell(params);
   }
+}
+
+function normalizeShellCwd(rootDir: string, rawCwd?: string): string | undefined {
+  const trimmed = rawCwd?.trim();
+  if (!trimmed) return undefined;
+  if (isAbsolute(trimmed) || /^[a-zA-Z]:/.test(trimmed)) {
+    try {
+      const base = realpathSync(rootDir);
+      let target = resolve(trimmed);
+      try {
+        target = realpathSync(target);
+      } catch {
+        /* non-existent subdir */
+      }
+      const rel = relative(base, target).replaceAll('\\', '/');
+      if (!rel || rel === '.') return undefined;
+      if (rel === '..' || rel.startsWith('../') || isAbsolute(rel) || /^[a-zA-Z]:/.test(rel)) return '..';
+      return rel;
+    } catch {
+      return '..';
+    }
+  }
+  return trimmed;
 }

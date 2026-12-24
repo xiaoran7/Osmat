@@ -761,5 +761,22 @@ describe('syncAndroidWork concurrent single-turn approvals', () => {
     expect(updates[1].state).toBe('waiting');
     expect(updates[1].approval).toBeUndefined();
   });
-});
 
+  it('propagates exact questionId for single waiting_input question and omits when multiple exist', () => {
+    const updates: Array<Record<string, unknown>> = [];
+    const tracked = new Map();
+    const qSession = { ...baseSession, executionState: 'awaiting_input' };
+    const qStore = { ...baseStore, sessions: [qSession], activeSession: qSession };
+    const qA = { runnerId: 'pc-1', hubSessionId: 'hub-1', hostGeneration: 'gen-1', turnId: 'turn-1', questionId: 'q-A', prompt: 'A?' };
+    const qB = { ...qA, questionId: 'q-B', prompt: 'B?' };
+
+    syncAndroidWork({ ...qStore, allPendingQuestions: [qA] as never }, tracked, p => updates.push(JSON.parse(p)));
+    syncAndroidWork({ ...qStore, allPendingQuestions: [qB] as never }, tracked, p => updates.push(JSON.parse(p)));
+    syncAndroidWork({ ...qStore, allPendingQuestions: [qA, qB] as never }, tracked, p => updates.push(JSON.parse(p)));
+    expect(updates.map(u => [u.state, u.questionId])).toEqual([
+      ['waiting_input', 'q-A'],
+      ['waiting_input', 'q-B'],
+      ['waiting_input', undefined],
+    ]);
+  });
+});

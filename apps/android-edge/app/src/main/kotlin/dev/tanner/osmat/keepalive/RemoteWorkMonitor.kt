@@ -41,6 +41,7 @@ internal data class RemoteWork(
     val totalSteps: Int = 0,
     val activityAtMs: Long = 0,
     val approval: WorkApproval? = null,
+    val questionId: String = "",
     val notifyOnFinish: Boolean = true,
     val reconnecting: Boolean = false,
     val pausedMs: Long = 0,
@@ -84,6 +85,7 @@ internal class RemoteWorkMonitor(
     private val watching = linkedMapOf<String, RemoteWork>()
     private val notifiedApprovalIds = linkedSetOf<String>()
     private var checkJob: Job? = null
+    private var refreshJob: Job? = null
     private var client: AgentHubGatewayClient? = null
     private var background = false
     private var networkAvailable = true
@@ -135,6 +137,8 @@ internal class RemoteWorkMonitor(
         if (gateway == null) {
             watching.clear()
             notifiedApprovalIds.clear()
+            refreshJob?.cancel()
+            refreshJob = null
         }
         sync()
     }
@@ -144,6 +148,8 @@ internal class RemoteWorkMonitor(
         notifiedApprovalIds.clear()
         checkJob?.cancel()
         checkJob = null
+        refreshJob?.cancel()
+        refreshJob = null
         slowCheck = false
         resetBackoff()
         publish()
@@ -151,7 +157,11 @@ internal class RemoteWorkMonitor(
 
     fun setNetworkAvailable(available: Boolean) {
         networkAvailable = available
-        if (!available) watching.replaceAll { _, work -> work.copy(state = "unknown", start = false) }
+        if (!available) {
+            refreshJob?.cancel()
+            refreshJob = null
+            watching.replaceAll { _, work -> work.copy(state = "unknown", start = false) }
+        }
         sync()
     }
 
@@ -173,15 +183,17 @@ internal class RemoteWorkMonitor(
             val sameTurn = previous != null && previous.matchesTurn(work.turnId) &&
                 !(work.desktopSessionId.isNotBlank() && previous.turnId.isNotBlank())
             if (work.start && work.active && work.startedAtMs > 0 && !sameTurn) {
+                val initial = work.copy(questionId = if (work.state == "waiting_input") work.questionId.trim() else "")
                 watching.remove(work.key)
-                watching[work.key] = work
-                notifyApprovalIfNeeded(work)
+                watching[work.key] = initial
+                notifyApprovalIfNeeded(initial)
             } else {
                 if (previous == null || !sameTurn) return
                 if (work.completed || work.failed || work.stopped) {
                     watching.remove(work.key)
                     if (previous.notifyOnFinish && !work.stopped) onFinish(previous.copy(state = work.state))
                 } else {
+                    val nextState = if (!fromSnapshot && background && work.running && !previous.active) previous.state else work.state
                     val next = work.copy(
                         turnId = work.turnId.ifBlank { previous.turnId },
                         startedAtMs = previous.startedAtMs,
@@ -189,7 +201,8 @@ internal class RemoteWorkMonitor(
                         title = work.title.takeUnless { it.isBlank() || it == work.hubSessionId } ?: previous.title,
                         deviceName = work.deviceName.ifBlank { previous.deviceName },
                         agent = work.agent.ifBlank { previous.agent },
-                        state = if (!fromSnapshot && background && work.running && !previous.active) previous.state else work.state,
+                        state = nextState,
+                        questionId = if (nextState == "waiting_input") work.questionId.trim() else "",
                     )
                     watching[work.key] = next
                     notifyApprovalIfNeeded(next)
@@ -237,19 +250,54 @@ internal class RemoteWorkMonitor(
         if (changed) sync()
     }
 
-    fun cancelQuestionFromPush(sessionKey: String?, turnId: String = "") {
+    fun cancelQuestionFromPush(questionId: String, sessionKey: String?, turnId: String = "") {
+        val cleanId = questionId.trim()
         val cleanSession = sessionKey?.trim().orEmpty()
         if (cleanSession.isEmpty()) return
         val cleanTurn = turnId.trim()
         var changed = false
+        var needsRefresh = false
         for ((key, work) in watching.entries.toList()) {
             if (!work.matchesSessionKey(cleanSession)) continue
             if (!work.matchesTurn(cleanTurn)) continue
             if (work.state != "waiting_input" || work.approval != null) continue
-            watching[key] = work.copy(state = "running")
-            changed = true
+            val currentQuestionId = work.questionId.trim()
+            if (cleanId.isNotEmpty() && currentQuestionId.isNotEmpty()) {
+                if (currentQuestionId == cleanId) {
+                    watching[key] = work.copy(state = "running", questionId = "")
+                    changed = true
+                }
+            } else {
+                needsRefresh = true
+            }
         }
         if (changed) sync()
+        if (needsRefresh) refreshAuthoritativeState()
+    }
+
+    private fun refreshAuthoritativeState() {
+        val gateway = client ?: return
+        if (!networkAvailable || watching.isEmpty()) return
+        resetBackoff()
+        if (background) {
+            checkJob?.cancel()
+            checkJob = null
+            sync()
+            return
+        }
+        if (refreshJob?.isActive == true) return
+        refreshJob = monitorScope.launch {
+            val requested = watching.toMap()
+            val (status, updates) = withContext(ioDispatcher) {
+                pollGateway(gateway, requested)
+            }
+            if (status == 401 || status == 403) {
+                watching.replaceAll { _, work -> work.copy(state = "auth", start = false) }
+                publish()
+                return@launch
+            }
+            applyPollUpdates(requested, updates)
+        }
     }
 
     fun visibleWork() = watching.values.filterNot { it.overlayId in dismissed }.map { work ->
@@ -272,7 +320,11 @@ internal class RemoteWorkMonitor(
             val latest = watching[work.key] ?: continue
             if (latest.overlayId != work.overlayId || !latest.matchesTurn(work.turnId)) continue
             if (shouldSkipInFlightPollUpdate(requested[work.key], latest, work)) continue
-            val next = if (latest === requested[work.key]) work else latest.copy(state = work.state, approval = work.approval)
+            val next = if (latest === requested[work.key]) work else latest.copy(
+                state = work.state,
+                approval = work.approval,
+                questionId = work.questionId,
+            )
             updatedKeys.add(work.key)
             update(next, fromSnapshot = true)
         }
@@ -492,9 +544,20 @@ internal class RemoteWorkMonitor(
                     val effectiveTurn = turn.ifBlank { work.turnId }
                     WorkApproval.remote(hello, work.hubSessionId, effectiveTurn, generation)
                 } else null
+                val questionId = if (state == "waiting_input") {
+                    val hello = (runner?.get("hello") as? JsonObject)?.takeIf { it["pending_questions"] is JsonArray }
+                        ?: previews[work.runnerId]?.takeIf { it["pending_questions"] is JsonArray }
+                        ?: fetchedHellos.getOrPut(work.runnerId) {
+                            (parseObject(fetchHello(work.runnerId))?.get("hello") as? JsonObject) ?: JsonObject(emptyMap())
+                        }
+                    val generation = binding.text("host_generation").ifBlank { hello.text("host_generation") }
+                    val effectiveTurn = turn.ifBlank { work.turnId }
+                    remoteQuestionId(hello, work.hubSessionId, effectiveTurn, generation)
+                } else ""
                 changes[key] = work.copy(
                     state = state, turnId = work.turnId.ifBlank { turn }.ifBlank { approval?.turnId.orEmpty() }, start = false,
                     approval = approval,
+                    questionId = questionId,
                     activityAtMs = activity,
                     step = if (stale) "" else work.step,
                     steps = if (stale) work.steps.map { if (it.status == "running") it.copy(status = "previous") else it } else work.steps,
@@ -503,8 +566,24 @@ internal class RemoteWorkMonitor(
             return requested.mapNotNull { (key, work) ->
                 val next = changes[key] ?: work.copy(state = if (complete) "stopped" else "offline", start = false)
                 next.takeIf { it.state != work.state || it.turnId != work.turnId || it.activityAtMs != work.activityAtMs ||
-                    it.approval != work.approval }
+                    it.approval != work.approval || it.questionId != work.questionId }
             }
+        }
+
+        internal fun remoteQuestionId(hello: JsonObject?, session: String, turn: String, generation: String): String {
+            if (generation.isBlank() || session.isBlank()) return ""
+            val pending = hello?.get("pending_questions") as? JsonArray ?: return ""
+            val candidates = pending.filterIsInstance<JsonObject>().filter {
+                it.text("hub_session_id") == session &&
+                    it.text("host_generation") == generation &&
+                    it.text("question_id").isNotEmpty()
+            }
+            val matched = if (turn.isNotBlank()) {
+                candidates.filter { it.text("turn_id") == turn }
+            } else {
+                candidates
+            }
+            return matched.singleOrNull()?.text("question_id").orEmpty()
         }
     }
 }

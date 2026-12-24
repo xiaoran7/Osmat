@@ -162,6 +162,11 @@ object OsmatWorkOverlayManager {
         return OsmatNotificationHelper.isPersistentKeepAliveEnabled(ctx)
     }
 
+    internal fun shouldCloseSessionWindowOnScreenChange(
+        interactive: Boolean,
+        hasSessionWindow: Boolean,
+    ): Boolean = !interactive && hasSessionWindow
+
     internal fun onScreenInteractiveChanged(
         interactive: Boolean,
         hasOverlay: () -> Boolean = ::hasSessionWindow,
@@ -169,7 +174,7 @@ object OsmatWorkOverlayManager {
         pauseStoppedWebView: () -> Unit = { activity.get()?.pauseWebViewIfStopped() },
         notifyRemote: (Boolean) -> Unit = remote::onScreenInteractiveChanged,
     ) {
-        if (!interactive && hasOverlay()) {
+        if (shouldCloseSessionWindowOnScreenChange(interactive, hasOverlay())) {
             closeOverlay()
             pauseStoppedWebView()
         }
@@ -455,9 +460,9 @@ object OsmatWorkOverlayManager {
         if (cleanId.isEmpty() || cleanSession.isEmpty()) return
         val handler = mainHandler
         if (handler != null) {
-            handler.post { remote.cancelQuestionFromPush(cleanSession, turnId) }
+            handler.post { remote.cancelQuestionFromPush(cleanId, cleanSession, turnId) }
         } else {
-            remote.cancelQuestionFromPush(cleanSession, turnId)
+            remote.cancelQuestionFromPush(cleanId, cleanSession, turnId)
         }
     }
 

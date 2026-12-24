@@ -190,6 +190,41 @@ describe('RepoArbiter & ArbiterWorkspaceOps (Anti-Clobber & Anti-Revert Kernel)'
     expect(lock3.ok).toBe(true);
   });
 
+  it('enforces readonly non-git and scoped_shared writeScope/hotspot shell guards via RepoArbiter', async () => {
+    const repo = initRealGitRepo();
+    const arbiter = new RepoArbiter();
+    activeClosables.push(arbiter);
+    const { repoKey } = resolveCanonicalRepoIdentity(repo);
+    const sharedOps = new NodeWorkspaceOperations(repo);
+
+    arbiter.acquireLease({
+      runId: 'run-ro', repoKey, workspacePath: repo, mode: 'readonly',
+      agentLabel: 'RO', taskTitle: 'Inspect', writeScope: { allowGlobs: [] },
+    });
+    const roOps = new ArbiterWorkspaceOps(sharedOps, { arbiter, runId: 'run-ro', repoKey });
+    expect((await roOps.execShell({ command: 'echo leak > src/auth.ts' })).error).toContain('READONLY_MODE');
+    expect((await roOps.execShell({ command: 'cat src/auth.ts 2>&1' })).ok).toBe(true);
+
+    arbiter.acquireLease({
+      runId: 'run-sc', repoKey, workspacePath: repo, mode: 'scoped_shared',
+      agentLabel: 'SC', taskTitle: 'Auth only', writeScope: { allowGlobs: ['src/auth.ts'] },
+    });
+    const scOps = new ArbiterWorkspaceOps(sharedOps, { arbiter, runId: 'run-sc', repoKey });
+    expect((await scOps.execShell({ command: 'git mv src/shared.ts src/shared2.ts' })).error).toContain('OUT_OF_SCOPE');
+    expect((await scOps.execShell({ command: 'echo leak > src/shared.ts' })).error).toContain('OUT_OF_SCOPE');
+    expect((await scOps.execShell({ command: 'echo ok >> src/auth.ts' })).ok).toBe(true);
+    expect(readFileSync(join(repo, 'src', 'shared.ts'), 'utf8')).toContain('VERSION = 1');
+
+    arbiter.releaseLease('run-sc');
+    arbiter.acquireLease({
+      runId: 'run-wild', repoKey, workspacePath: repo, mode: 'scoped_shared',
+      agentLabel: 'Wild', taskTitle: 'Wildcard', writeScope: { allowGlobs: ['**'] },
+    });
+    const wildCheck = arbiter.checkShellCommand({ runId: 'run-wild', repoKey, command: 'echo "{}" > package.json' });
+    expect(wildCheck.allowed).toBe(false);
+    expect(wildCheck.code).toBe('HOTSPOT_PROTECTED');
+  });
+
   function setupSharedPair(prefix: string, taskA: [string, string], taskB: [string, string]) {
     const repo = initRealGitRepo();
     const dataDir = makeTempDir(prefix);
