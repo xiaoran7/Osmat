@@ -28,6 +28,8 @@ import { doesBindOutcomeMatchTarget, resolveAutoBindPreflightFailure } from './r
 import type { OsmatHubStore } from './store.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 
+const LOCAL_FALLBACK_CLOUD_TIMEOUT_MS = 2_500;
+
 export interface AgentHubRouteContext {
   workspaceBrowser: RegisteredWorkspaceBrowser;
   agentHubClient: AgentHubGatewayClient;
@@ -441,33 +443,49 @@ export async function handleEmbeddedAgentHubRoute(
   }
 
   if (method === 'GET' && pathname === '/v1/agenthub/overview') {
-    const status = agentHubClient.getStatusSummary();
-    const [workspaces, runner, remoteSnap] = await Promise.all([
-      workspaceBrowser.listWorkspaces(),
-      runnerSidecar.getStatus(),
-      status.configured ? agentHubClient.proxyJson('GET', '/v3/remote/sessions') : Promise.resolve(null),
-    ]);
-    sendJson(res, 200, {
-      ok: true,
-      configured: status.configured,
-      connected: Boolean(remoteSnap?.ok),
-      agentHubBaseUrl: status.baseUrl,
-      hasAuth: status.hasAuth,
-      ...(!status.configured
-        ? { code: 'AGENTHUB_NOT_CONFIGURED' }
-        : remoteSnap && !remoteSnap.ok
-          ? {
-              code: remoteSnap.code,
-              ...(typeof remoteSnap.body.causeCode === 'string' ? { causeCode: remoteSnap.body.causeCode } : {}),
-              ...(typeof remoteSnap.body.message === 'string' ? { message: remoteSnap.body.message } : {}),
-            }
-          : {}),
-      runners: remoteSnap?.ok && Array.isArray(remoteSnap.body.runners) ? remoteSnap.body.runners : [],
-      sessions: remoteSnap?.ok && Array.isArray(remoteSnap.body.sessions) ? remoteSnap.body.sessions : [],
-      runner,
-      workspaces,
-    });
-    return true;
+    const clientAbort = new AbortController();
+    const onClose = (): void => { if (!res.writableEnded) clientAbort.abort(); };
+    if (req.destroyed || res.destroyed || res.writableEnded) clientAbort.abort();
+    else res.once('close', onClose);
+    try {
+      const status = agentHubClient.getStatusSummary();
+      const [workspaces, runner, remoteSnap] = await Promise.all([
+        workspaceBrowser.listWorkspaces(),
+        runnerSidecar.getStatus(),
+        status.configured && !clientAbort.signal.aborted
+          ? agentHubClient.proxyJson('GET', '/v3/remote/sessions', undefined, {
+              timeoutMs: LOCAL_FALLBACK_CLOUD_TIMEOUT_MS,
+              maxRetries: 0,
+              signal: clientAbort.signal,
+            })
+          : Promise.resolve(null),
+      ]);
+      if (!res.writableEnded && !clientAbort.signal.aborted) {
+        sendJson(res, 200, {
+          ok: true,
+          configured: status.configured,
+          connected: Boolean(remoteSnap?.ok),
+          agentHubBaseUrl: status.baseUrl,
+          hasAuth: status.hasAuth,
+          ...(!status.configured
+            ? { code: 'AGENTHUB_NOT_CONFIGURED' }
+            : remoteSnap && !remoteSnap.ok
+              ? {
+                  code: remoteSnap.code,
+                  ...(typeof remoteSnap.body.causeCode === 'string' ? { causeCode: remoteSnap.body.causeCode } : {}),
+                  ...(typeof remoteSnap.body.message === 'string' ? { message: remoteSnap.body.message } : {}),
+                }
+              : {}),
+          runners: remoteSnap?.ok && Array.isArray(remoteSnap.body.runners) ? remoteSnap.body.runners : [],
+          sessions: remoteSnap?.ok && Array.isArray(remoteSnap.body.sessions) ? remoteSnap.body.sessions : [],
+          runner,
+          workspaces,
+        });
+      }
+      return true;
+    } finally {
+      res.off('close', onClose);
+    }
   }
 
   // =========================================================================
@@ -648,6 +666,7 @@ export async function handleEmbeddedAgentHubRoute(
           if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, 404, { ok: false, error: 'local_snapshot_unavailable' });
           return true;
         }
+        let emptyLocalFallback: { status: number; body: Record<string, unknown> } | null = null;
         if (isLocalRunner) {
           const localEv = await localDirect.fetchLocalEventsFallback(
             reqRunner,
@@ -658,17 +677,36 @@ export async function handleEmbeddedAgentHubRoute(
           );
           if (clientAbort.signal.aborted || localEv.status === 499) return true;
           const localEvents = Array.isArray(localEv.body?.events) ? localEv.body.events : [];
-          if (localEv.handled && (localEvents.length > 0 || localEv.body?.truncated === true || afterCur > 0)) {
-            if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, localEv.status, localEv.body);
-            return true;
+          if (localEv.handled) {
+            if (
+              localEvents.length > 0 ||
+              localEv.body?.truncated === true ||
+              afterCur > 0 ||
+              !agentHubClient.getStatusSummary().configured
+            ) {
+              if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, localEv.status, localEv.body);
+              return true;
+            }
+            emptyLocalFallback = localEv;
           }
         }
         if (clientAbort.signal.aborted) return true;
         const cloudQs = new URLSearchParams(forwardSearch.startsWith('?') ? forwardSearch.slice(1) : forwardSearch);
         cloudQs.delete('provider'); cloudQs.delete('native_id'); cloudQs.delete('osmat_gateway');
         const cloudSearch = cloudQs.toString() ? `?${cloudQs.toString()}` : '';
-        const proxied = await agentHubClient.proxyJson('GET', `${safePath}${cloudSearch}`, undefined, { signal: clientAbort.signal });
-        if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, proxied.status, proxied.body);
+        const proxied = await agentHubClient.proxyJson(
+          'GET',
+          `${safePath}${cloudSearch}`,
+          undefined,
+          emptyLocalFallback
+            ? { timeoutMs: LOCAL_FALLBACK_CLOUD_TIMEOUT_MS, maxRetries: 0, signal: clientAbort.signal }
+            : { signal: clientAbort.signal },
+        );
+        const reply =
+          emptyLocalFallback && !proxied.ok && proxied.status !== 401 && proxied.status !== 403
+            ? emptyLocalFallback
+            : proxied;
+        if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, reply.status, reply.body);
         return true;
       } finally {
         res.off('close', onClose);
