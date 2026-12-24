@@ -672,15 +672,16 @@ export interface ActiveRunDescriptor {
   } | null;
 }
 
-export async function fetchActiveProductRuns(baseUrl: string, sessionId?: string): Promise<ActiveRunDescriptor[]> {
+export async function fetchActiveProductRuns(baseUrl: string, sessionId?: string, throwOnError = false): Promise<ActiveRunDescriptor[]> {
   const qs = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
   const url = `${baseUrl}/v1/runs/active${qs}`;
   try {
     const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: AbortSignal.timeout(10_000) }));
-    if (!res.ok) return [];
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = (await res.json()) as { runs?: ActiveRunDescriptor[] };
     return Array.isArray(data.runs) ? data.runs : [];
-  } catch {
+  } catch (err) {
+    if (throwOnError) throw err;
     return [];
   }
 }
@@ -731,8 +732,8 @@ export async function attachActiveProductRunStream(params: {
       await consumeSseResponse(res, params.sessionId, params.modelId, wrappedEmit, params.idleTimeoutMs ?? RUN_SSE_IDLE_TIMEOUT_MS, (seq) => {
         if (seq > lastSeq) { lastSeq = seq; consecutiveFailures = 0; params.onEventId?.(seq); }
       });
-      if (sawTerminal || params.signal.aborted) return true;
-      if (consecutiveFailures >= 2 || totalAttempts >= 7) return true;
+      if (sawTerminal) return true;
+      if (params.signal.aborted || consecutiveFailures >= 2 || totalAttempts >= 7) return false;
       consecutiveFailures += 1;
       await waitRetry(consecutiveFailures - 1);
     } catch (err) {
