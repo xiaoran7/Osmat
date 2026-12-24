@@ -452,18 +452,21 @@ export function mergeDedupedRemoteSessions(
     if (provKey) sessionIdxByProviderKey.set(provKey, nextIdx);
   }
 
+  const trimmedRunnerId = liveRunnerId.trim();
   const liveHostGen = liveHostGeneration.trim();
+  const matchedBaseIndices = new Set<number>();
   for (const binding of liveSessions) {
     const hid = typeof binding.hub_session_id === 'string' ? binding.hub_session_id : '';
     if (!hid) continue;
     const pid = normalizeProviderSessionKey(binding.provider_session_id);
-    const hubKey = `${liveRunnerId}::${hid}`;
-    const provKey = pid ? `${liveRunnerId}::${pid}` : '';
+    const hubKey = `${trimmedRunnerId}::${hid}`;
+    const provKey = pid ? `${trimmedRunnerId}::${pid}` : '';
     const provider = inferProviderFromBinding(binding);
     const existingIdx =
       sessionIdxByKey.get(hubKey) ??
       (provKey ? sessionIdxByProviderKey.get(provKey) : undefined);
     if (existingIdx !== undefined) {
+      if (existingIdx >= 0) matchedBaseIndices.add(existingIdx);
       const prev = getAt(existingIdx);
       const prevBinding = asObj(prev.binding) ?? {};
       const sameHubId = (prevBinding.hub_session_id ?? prev.hub_session_id) === hid;
@@ -561,7 +564,7 @@ export function mergeDedupedRemoteSessions(
           ? binding.desktop_active
           : undefined;
       const negIdx = -(prepended.push({
-        runner_id: liveRunnerId,
+        runner_id: trimmedRunnerId,
         hub_session_id: hid,
         provider,
         online: true,
@@ -580,6 +583,26 @@ export function mergeDedupedRemoteSessions(
       }));
       sessionIdxByKey.set(hubKey, negIdx);
       if (provKey) sessionIdxByProviderKey.set(provKey, negIdx);
+    }
+  }
+
+  if (trimmedRunnerId) {
+    const reconciled = {
+      execution_state: 'idle',
+      control_connected: false,
+      current_turn_id: null,
+      ...(liveHostGen ? { host_generation: liveHostGen } : {}),
+    };
+    for (let i = 0; i < merged.length; i++) {
+      if (matchedBaseIndices.has(i)) continue;
+      const entry = merged[i]!;
+      if (String(entry.runner_id ?? entry.runnerId ?? '') !== trimmedRunnerId) continue;
+      const binding = asObj(entry.binding);
+      merged[i] = {
+        ...entry,
+        ...reconciled,
+        ...(binding ? { binding: { ...binding, ...reconciled } } : {}),
+      };
     }
   }
 
