@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `ProductStore.branchSession`（及未传 `entryId` 的 `POST /v1/sessions/:id/branch`）忽略 `source.activeLeafId` 并克隆全部兄弟分支条目、在空根（`activeLeafId === null`）或历史祖先分叉时泄漏 `source.todos` 的问题：按 `entryId?.trim() || source.activeLeafId` 严格投影目标分支谱系，空根分叉返回 `entries: []`/`todos: []`/`activeLeafId: null`（无 `branchedFromEntryId`），并将无 `todo_write` 时的 `source.todos` 回退限定为活动叶分叉或无 `activeLeafId` 的旧扁平会话。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。

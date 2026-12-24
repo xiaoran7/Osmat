@@ -492,10 +492,18 @@ export class ProductStore {
   branchSession(sessionId: string, entryId?: string, newTitle?: string): PersistentChatSession | undefined {
     const source = this.getOrLoadSessionRef(sessionId.trim());
     if (!source) return undefined;
-    const sliced = sliceEntriesUpToBranch(source.entries, entryId);
+    const trimmedEntryId = entryId?.trim();
+    const effectiveEntryId = trimmedEntryId || (source.activeLeafId !== undefined ? source.activeLeafId : undefined);
+    const sliced = effectiveEntryId === null ? [] : sliceEntriesUpToBranch(source.entries, effectiveEntryId);
     if (sliced === null) return undefined;
-    const resolvedEntryId = entryId?.trim() || sliced.at(-1)?.id;
-    const branchTodos = resolveBranchTodos(source.entries, resolvedEntryId ?? null, source.todos);
+    const resolvedEntryId = effectiveEntryId === null ? null : (effectiveEntryId || sliced.at(-1)?.id);
+    const copyFallbackTodos =
+      (typeof effectiveEntryId === 'string' && effectiveEntryId.length > 0 && effectiveEntryId === source.activeLeafId) ||
+      (source.activeLeafId === undefined && !trimmedEntryId);
+    const branchTodos =
+      effectiveEntryId === null
+        ? []
+        : resolveBranchTodos(source.entries, resolvedEntryId ?? null, copyFallbackTodos ? source.todos : []);
     return this.createSession({
       title: newTitle?.trim() || `${source.title} (分支)`,
       workspaceLabel: source.workspaceLabel,
@@ -509,7 +517,11 @@ export class ProductStore {
       entries: sliced,
       todos: branchTodos,
       parentSessionId: source.sessionId,
-      ...(resolvedEntryId ? { branchedFromEntryId: resolvedEntryId, activeLeafId: resolvedEntryId } : {}),
+      ...(resolvedEntryId === null
+        ? { activeLeafId: null }
+        : resolvedEntryId
+          ? { branchedFromEntryId: resolvedEntryId, activeLeafId: resolvedEntryId }
+          : {}),
       ...(source.allowedTools && source.allowedTools.length > 0 ? { allowedTools: [...source.allowedTools] } : {}),
     });
   }
