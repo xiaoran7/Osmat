@@ -82,7 +82,7 @@ function toWebResponse(
     if (Array.isArray(v)) for (const item of v) respHeaders.append(k, item);
     else respHeaders.set(k, v);
   }
-  if ((status >= 300 && status < 400) || status === 204 || status === 304 || method === 'HEAD') {
+  if (status === 204 || status === 205 || status === 304 || method === 'HEAD') {
     res.resume();
     return new Response(null, { status, headers: respHeaders });
   }
@@ -397,6 +397,7 @@ export function createProxyAwareServerFetch(override?: typeof fetch): typeof fet
       if (!location) {
         return response;
       }
+      await response.body?.cancel().catch(() => undefined);
       if (redirectMode === 'error') {
         throw new TypeError(`Unexpected redirect (${response.status}) with redirect mode "error"`);
       }

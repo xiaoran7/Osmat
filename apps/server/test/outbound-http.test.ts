@@ -3,6 +3,7 @@
  * Author: Tanner
  */
 import { createSign, generateKeyPairSync, randomBytes } from 'node:crypto';
+import { getEventListeners } from 'node:events';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { connect as netConnect, type AddressInfo } from 'node:net';
@@ -124,6 +125,15 @@ describe('outbound-http: CONNECT TLS host verification and proxy redirect handli
   let observedSni: Array<string | false | undefined> = [];
   let proxyLog: Array<{ method: string; url: string; headers: Record<string, string | string[] | undefined>; body: string }> = [];
   let directHits = 0;
+  let streamRedirectAbortedCount = 0;
+  const streamRedirectCloseWaiters: Array<() => void> = [];
+  const waitForStreamRedirectAborts = async (expectedCount: number): Promise<void> => {
+    while (streamRedirectAbortedCount < expectedCount) {
+      await new Promise<void>((resolve) => {
+        streamRedirectCloseWaiters.push(resolve);
+      });
+    }
+  };
 
   beforeAll(async () => {
     // IPv4 203.0.113.10 + IPv6 2001:db8::1 (RFC 5737 / RFC 3849 documentation IPs, not bypassed by shouldBypassProxy)
@@ -166,6 +176,20 @@ describe('outbound-http: CONNECT TLS host verification and proxy redirect handli
       if (parsed.pathname === '/start') {
         res.writeHead(302, { Location: '/final' });
         res.end('redirecting');
+        return;
+      }
+      if (parsed.pathname === '/stream-redirect' || parsed.pathname === '/stream-redirect-bad-scheme') {
+        const targetLocation = parsed.pathname === '/stream-redirect' ? '/final' : 'file:///etc/passwd';
+        res.writeHead(302, { Location: targetLocation, 'Transfer-Encoding': 'chunked' });
+        res.write('still-open-redirect-body');
+        // Intentionally leave the response open to verify cancel() destroys the stream and socket immediately
+        res.once('close', () => {
+          if (!res.writableEnded) {
+            streamRedirectAbortedCount += 1;
+            const waiters = streamRedirectCloseWaiters.splice(0);
+            for (const wake of waiters) wake();
+          }
+        });
         return;
       }
       if (parsed.pathname === '/final') {
@@ -286,6 +310,8 @@ describe('outbound-http: CONNECT TLS host verification and proxy redirect handli
     observedSni = [];
     proxyLog = [];
     directHits = 0;
+    streamRedirectAbortedCount = 0;
+    streamRedirectCloseWaiters.length = 0;
   });
 
   afterAll(async () => {
@@ -341,7 +367,7 @@ describe('outbound-http: CONNECT TLS host verification and proxy redirect handli
     const manualRes = await serverFetch('http://origin-a.test/start', { redirect: 'manual' });
     expect(manualRes.status).toBe(302);
     expect(manualRes.headers.get('location')).toBe('/final');
-    expect(await manualRes.text()).toBe('');
+    expect(await manualRes.text()).toBe('redirecting');
     expect(proxyLog).toHaveLength(1);
 
     await expect(serverFetch('http://origin-a.test/start', { redirect: 'error' })).rejects.toThrow(TypeError);
@@ -502,5 +528,40 @@ describe('outbound-http: CONNECT TLS host verification and proxy redirect handli
     // Overriding a Request-with-body to GET rejects with TypeError
     const postReq = new Request('http://origin-a.test/echo', { method: 'POST', body: 'payload' });
     await expect(serverFetch(postReq, { method: 'GET', redirect: 'follow' })).rejects.toThrow(TypeError);
+  });
+
+  it('cancels unclosed streaming redirect bodies and releases sockets and AbortSignal listeners across follow and error paths', async () => {
+    const serverFetch = createProxyAwareServerFetch();
+    const ac = new AbortController();
+
+    // 1. Follow path: unclosed chunked 302 must be cancelled immediately before following /final
+    const followRes = await serverFetch('http://origin-a.test/stream-redirect', { signal: ac.signal });
+    expect(followRes.status).toBe(200);
+    expect(await followRes.text()).toBe('PROXY_REDIRECT_OK');
+    await waitForStreamRedirectAborts(1);
+    expect(streamRedirectAbortedCount).toBe(1);
+    expect(getEventListeners(ac.signal, 'abort')).toHaveLength(0);
+
+    // 2. redirect: 'error' path: unclosed chunked 302 must be cancelled before throwing TypeError
+    await expect(
+      serverFetch('http://origin-a.test/stream-redirect', { redirect: 'error', signal: ac.signal }),
+    ).rejects.toThrow(TypeError);
+    await waitForStreamRedirectAborts(2);
+    expect(streamRedirectAbortedCount).toBe(2);
+    expect(getEventListeners(ac.signal, 'abort')).toHaveLength(0);
+
+    // 3. Disallowed redirect scheme path: unclosed chunked 302 must be cancelled before throwing TypeError
+    await expect(
+      serverFetch('http://origin-a.test/stream-redirect-bad-scheme', { signal: ac.signal }),
+    ).rejects.toThrow(TypeError);
+    await waitForStreamRedirectAborts(3);
+    expect(streamRedirectAbortedCount).toBe(3);
+    expect(getEventListeners(ac.signal, 'abort')).toHaveLength(0);
+
+    // 4. Multi-hop redirect limit exceeded path must leave zero AbortSignal listeners
+    await expect(
+      serverFetch('http://origin-a.test/loop-21/0', { signal: ac.signal }),
+    ).rejects.toThrow(TypeError);
+    expect(getEventListeners(ac.signal, 'abort')).toHaveLength(0);
   });
 });

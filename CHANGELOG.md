@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复 `apps/server/src/outbound-http.ts` 两项代理与重定向缺陷：`requestViaFreshNodeHttp` 在 HTTPS `CONNECT` 隧道中向 `tlsConnect` 显式透传 `host: rawHost`（IP 字面量仍按 RFC 6066 省略 `servername`），并移除 `httpsRequest` 中遮蔽 `createConnection` 的 `agent: false`，使 IPv4/IPv6 字面量证书按目标 IP 校验并真实走隧道；`createProxyAwareServerFetch` 移除 `redirect: 'follow'` 回退 `NATIVE_GLOBAL_FETCH` 的旁路逻辑，改为在单跳 `requestViaFreshNodeHttp` 外层完整规范化 `Request` 与 `init` 请求体（已消费/已锁定或 `GET`/`HEAD` 携带请求体抛 `TypeError`，`init.body` 优先覆盖，307/308 重放原请求体），按 `redirect` 模式（默认 `'follow'`，上限 20 跳）逐跳重算 `resolveEnvProxyUrl`、拦截非 HTTP(S) 跳转、跨源剥离 `authorization`/`cookie`/`proxy-authorization`/`host`、按标准将 301/302 `POST` 与 303 非 `GET`/`HEAD` 改写为 `GET` 并清空请求体与内容头，保留 `'manual'` 原始 3xx 返回与 `'error'` 抛 `TypeError` 语义（新增 `apps/server/test/outbound-http.test.ts`）。
+- 修复 `apps/server/src/outbound-http.ts` 两项代理与重定向缺陷：`requestViaFreshNodeHttp` 在 HTTPS `CONNECT` 隧道中向 `tlsConnect` 显式透传 `host: rawHost`（IP 字面量仍按 RFC 6066 省略 `servername`），并移除 `httpsRequest` 中遮蔽 `createConnection` 的 `agent: false`，使 IPv4/IPv6 字面量证书按目标 IP 校验并真实走隧道；`toWebResponse` 仅对 `204`/`205`/`304`/`HEAD` 返回空体响应以保留 3xx 流控与销毁句柄；`createProxyAwareServerFetch` 移除 `redirect: 'follow'` 回退 `NATIVE_GLOBAL_FETCH` 的旁路逻辑，改为在单跳 `requestViaFreshNodeHttp` 外层完整规范化 `Request` 与 `init` 请求体（已消费/已锁定或 `GET`/`HEAD` 携带请求体抛 `TypeError`，`init.body` 优先覆盖，307/308 重放原请求体），按 `redirect` 模式（默认 `'follow'`，上限 20 跳）在跟随下一跳及抛错前统一取消丢弃的中间 `Response.body` 以即时释放底层流、socket 与 `AbortSignal` 监听器，逐跳重算 `resolveEnvProxyUrl`、拦截非 HTTP(S) 跳转、跨源剥离 `authorization`/`cookie`/`proxy-authorization`/`host`、按标准将 301/302 `POST` 与 303 非 `GET`/`HEAD` 改写为 `GET` 并清空请求体与内容头，保留 `'manual'` 原始 3xx 返回与 `'error'` 抛 `TypeError` 语义（新增 `apps/server/test/outbound-http.test.ts`）。
 
 ### 2026-12-24 · Stitch Batch 6 审查整合
 
