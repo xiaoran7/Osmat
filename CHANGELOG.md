@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Harness Claim-Receipt 配对与按编辑重触发加固
+
+- 修复 `verifyClaimReceipt` 对非相邻/交错 shell `tool_call`/`tool_result` 的配对逻辑（优先按 `toolCallId`，其次按最近未匹配兼容 `toolName`），要求已完成 `tool_result`（忽略 `running` 且不把未配对 `tool_call` 当作通过证明），并在 `inferExitCode` 中将 `isError === true` 判定为退出码 `1`。
+- 将 `agent-loop` 的粘滞 `receiptNudgeSent` 替换为按编辑维度记录的 `lastReceiptNudgeKey`（`receipt.lastEditEntryId ?? 'no-edit'`），二次编辑同一文件后重新触发回执门禁；提示文案改为结合 `receipt.message` 与修改文件列表，避免命令失败时误报"未运行命令"。
+
 - Harness 重复调用熔断修复：`runAdaptiveAgentLoop` 在 `evaluateRepeatCallStep` 后统一记录调用状态，使未授权工具、畸形 JSON（`parseError`）、Schema 校验失败、审批拒绝及失败/无处理器的 `extraToolExecutor` 调用均计入 `repeat-call-circuit-breaker`，同时保留 `outcome.recoverable` 重置逻辑、`pc_control(read_session)` 9 次阈值与并发预取行为；`evaluateRepeatCallStep` 将 `WireToolCall.inputJson` 与 `parseError` 纳入签名计算，避免不同畸形 JSON 或与合法 `{}` 调用碰撞。
 
 ### 2026-12-23 · Harness Claim-Receipt 全分支扫描与子代理 diffStat 聚合

@@ -211,7 +211,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   let lastCallSig: string | null = null;
   let consecutiveRepeats = 0;
   const postTurnGuardState: PostTurnGuardState = {
-    receiptNudgeSent: false,
+    lastReceiptNudgeKey: null,
     activeRunTodosUpdated: false,
     todoContinuationNudgesUsed: 0,
     lastIncompleteTodoCount: -1,
