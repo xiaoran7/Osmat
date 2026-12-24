@@ -121,7 +121,7 @@ export function ContextBoardPanel({ store, active }: { store: OsmatProductStore;
     <div className="ctx-panel-stack">
       {error ? <p className="ctx-collab-conflict-line" role="alert">{error}</p> : null}
       <form className="ctx-collab-form" onSubmit={(event) => void add(event)}>
-        <label className="ctx-muted-meta" htmlFor={`${formId}-title`}>{isEn ? 'New card. It uses the workspace and model of the open conversation.' : '新卡片，使用当前会话的工作区和模型。'}</label>
+        <label className="ctx-muted-meta" htmlFor={`${formId}-title`}>{isEn ? 'New card title (uses the workspace and model of the open conversation)' : '新卡片标题（使用当前会话的工作区和模型）'}</label>
         <input id={`${formId}-title`} className="ctx-collab-input" maxLength={200} value={title} onChange={(event) => setTitle(event.target.value)} />
         <label className="ctx-muted-meta" htmlFor={`${formId}-body`}>{isEn ? 'Instructions and how to check the result' : '任务说明和验收方法'}</label>
         <textarea id={`${formId}-body`} className="ctx-collab-input" rows={2} value={body} onChange={(event) => setBody(event.target.value)} />
