@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复网关模式切换工作区遇 `/v1/auth/me` 瞬态错误仍误报"已切换工作区"并残留 `bootError` 劫持后续退出登录的问题：在 `PlatformGatewayShell` 中分离内部启动加载与上下文 `refreshAccount()`（刷新失败直接抛出而不污染 `bootError`），在 `signOut()`、`notifyAuthExpired()` 与 `onAuthenticated()` 中显式清理 `bootError`，并在网关错误卡片挂载期间监听 `window` `online` 事件自动重试启动加载；`PlatformAccountPanel` 切工作区时统一以 `busyKey.startsWith('ws:')` 锁住全部工作区切换按钮，校验 `refreshAccount()` 返回值与异常并通过 `PlatformInlineErrorBanner` 提供就地重试。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
