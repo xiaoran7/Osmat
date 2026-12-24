@@ -23,7 +23,8 @@ import type { PrimaryStageId } from '../utils/experienceContinuity';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
 import { isImeComposingEvent, useComboboxAria } from '../utils/useAccessibleOverlay';
 import {
-  IconChat, IconClose, IconDownload, IconKeyboard, IconLayers, IconMonitor, IconMoon, IconPhone,
+  IconKeyboard,
+  IconChat, IconClose, IconDownload, IconLayers, IconMonitor, IconMoon, IconPhone,
   IconPlus, IconRefresh, IconSliders, IconSpark, IconSun, IconTerminal,
 } from './Icons';
 import { resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
