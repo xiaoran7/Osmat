@@ -24,7 +24,7 @@ import type { ProductStore } from './product-store.js';
 import { readJsonFileSafe } from './product-store-io.js';
 import { discoverMagpieModelsReadOnly, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
 import { handleWorkspaceRoute } from './routes-workspaces.js';
-import { resolveAutoBindPreflightFailure } from './runner-status-probe.js';
+import { doesBindOutcomeMatchTarget, resolveAutoBindPreflightFailure } from './runner-status-probe.js';
 import type { OsmatHubStore } from './store.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 
@@ -245,7 +245,7 @@ export async function handleEmbeddedAgentHubRoute(
       forceRebind,
       authFingerprint: summary.authFingerprint,
     });
-    if (bindRes.ok) {
+    if (doesBindOutcomeMatchTarget(bindRes, targetGateway, summary.authFingerprint)) {
       runnerSidecar.syncGatewayHint(targetGateway, summary.authFingerprint);
       ctx.localRunnerDirect?.invalidateAccountCaches();
       if (bindRes.deviceId) {
@@ -406,14 +406,15 @@ export async function handleEmbeddedAgentHubRoute(
               if (codeRes.ok && codeRes.bindingCode) {
                 const targetGateway = codeRes.baseUrl || boundBaseUrl;
                 const bindRes = await runnerSidecar.autoBindToGateway(targetGateway, codeRes.bindingCode, { authFingerprint: summary.authFingerprint });
+                const matchedTarget = doesBindOutcomeMatchTarget(bindRes, targetGateway, summary.authFingerprint);
                 outcome.body.runnerBinding = {
                   attempted: true,
-                  bound: bindRes.ok,
-                  alreadyBound: Boolean(bindRes.alreadyBound),
-                  deviceId: bindRes.deviceId ?? null,
-                  ...(bindRes.error ? { reason: bindRes.error } : {}),
+                  bound: matchedTarget,
+                  alreadyBound: matchedTarget && Boolean(bindRes.alreadyBound),
+                  deviceId: matchedTarget ? (bindRes.deviceId ?? null) : null,
+                  ...(bindRes.error ? { reason: bindRes.error } : (!matchedTarget ? { reason: 'BIND_TARGET_MISMATCH' } : {})),
                 };
-                if (bindRes.ok) {
+                if (matchedTarget) {
                   runnerSidecar.syncGatewayHint(targetGateway, summary.authFingerprint);
                   ctx.localRunnerDirect?.invalidateAccountCaches();
                   if (bindRes.deviceId) {

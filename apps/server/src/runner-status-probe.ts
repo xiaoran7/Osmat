@@ -25,6 +25,7 @@ export interface RunnerBindOutcome {
   alreadyBound?: boolean;
   deviceId?: string | null;
   boundGateway?: string | null;
+  authFingerprint?: string;
   status: DesktopRunnerStatus;
   error?: string;
   message?: string;
@@ -257,5 +258,102 @@ export async function probeLocalRunnerStatus(
     return { ...EMPTY_PROBE };
   } finally {
     clearTimeout(timer);
+  }
+}
+
+export function normalizeRunnerBindGatewayUrl(raw: string | null | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const protocol = parsed.protocol.toLowerCase();
+    const host = parsed.host.toLowerCase();
+    const path = parsed.pathname.replace(/\/+$/, '');
+    return `${protocol}//${host}${path}${parsed.search}`.replace(/\/+$/, '');
+  } catch {
+    return trimmed.toLowerCase().replace(/\/+$/, '');
+  }
+}
+
+export function buildRunnerBindKey(
+  gatewayUrl: string,
+  options: { forceRebind?: boolean; authFingerprint?: string } = {},
+): string {
+  const normGateway = normalizeRunnerBindGatewayUrl(gatewayUrl);
+  const normFp = (options.authFingerprint ?? '').trim();
+  const force = options.forceRebind === true ? '1' : '0';
+  return `${normGateway}\0${normFp}\0${force}`;
+}
+
+export function doesBindOutcomeMatchTarget(
+  outcome: RunnerBindOutcome,
+  targetGateway: string,
+  expectedAuthFingerprint?: string,
+): boolean {
+  if (!outcome.ok) return false;
+  const expectedGateway = normalizeRunnerBindGatewayUrl(targetGateway);
+  const actualGateway = normalizeRunnerBindGatewayUrl(outcome.boundGateway);
+  if (!expectedGateway || actualGateway !== expectedGateway) return false;
+  const expectedFp = (expectedAuthFingerprint ?? '').trim();
+  if (!expectedFp) return true;
+  return (outcome.authFingerprint ?? '').trim() === expectedFp;
+}
+
+interface QueuedTask<T> {
+  key: string;
+  run: () => Promise<T>;
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason: unknown) => void;
+}
+
+/**
+ * Keyed single-flight + FIFO serialized queue:
+ * - Coalesces concurrent calls only when their normalized keys match the active task (with empty queue)
+ *   or the tail pending task.
+ * - Executes mismatched calls sequentially in FIFO order without sharing caller AbortSignals.
+ */
+export class KeyedSerialQueue<T> {
+  private active: { key: string; promise: Promise<T> } | null = null;
+  private pending: Array<QueuedTask<T>> = [];
+
+  public enqueue(key: string, run: () => Promise<T>): Promise<T> {
+    if (!this.active) {
+      return this.start(key, run);
+    }
+    if (this.pending.length === 0 && this.active.key === key) {
+      return this.active.promise;
+    }
+    const tail = this.pending[this.pending.length - 1];
+    if (tail && tail.key === key) {
+      return tail.promise;
+    }
+    let resolve!: (value: T) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    this.pending.push({ key, run, promise, resolve, reject });
+    return promise;
+  }
+
+  private start(key: string, run: () => Promise<T>): Promise<T> {
+    const promise = Promise.resolve()
+      .then(run)
+      .finally(() => {
+        if (this.active?.promise === promise) {
+          this.active = null;
+        }
+        this.drainNext();
+      });
+    this.active = { key, promise };
+    return promise;
+  }
+
+  private drainNext(): void {
+    if (this.active || this.pending.length === 0) return;
+    const next = this.pending.shift()!;
+    this.start(next.key, next.run).then(next.resolve, next.reject);
   }
 }

@@ -332,6 +332,25 @@ export async function probeEndpointModels(params: {
   };
 }
 
+export function formatAgentHubSignInMessage(runnerBinding: unknown, isEn: boolean): string {
+  const rb =
+    runnerBinding && typeof runnerBinding === 'object' && !Array.isArray(runnerBinding)
+      ? (runnerBinding as Record<string, unknown>)
+      : null;
+  if (rb && rb.attempted === true && rb.bound === false) {
+    const reason = typeof rb.reason === 'string' ? rb.reason.trim() : '';
+    if (isEn) {
+      return reason
+        ? `Signed in to AgentHub Gateway, but local runner binding failed (${reason}). Use the rebind button in runner settings.`
+        : 'Signed in to AgentHub Gateway, but local runner binding failed. Use the rebind button in runner settings.';
+    }
+    return reason
+      ? `已登录 AgentHub 网关，但本机执行器绑定失败（${reason}），请在下方执行器卡片点击重新绑定`
+      : '已登录 AgentHub 网关，但本机执行器绑定失败，请在下方执行器卡片点击重新绑定';
+  }
+  return isEn ? 'Signed in to AgentHub Gateway' : '已登录 AgentHub 网关';
+}
+
 export async function signInAgentHubGateway(params: {
   baseUrl: string;
   email: string;
@@ -460,7 +479,7 @@ export async function signInAgentHubGateway(params: {
   if (res.ok) {
     return {
       ok: true,
-      message: isEn ? 'Signed in to AgentHub Gateway' : '已登录 AgentHub 网关',
+      message: formatAgentHubSignInMessage(res.data?.runnerBinding, isEn),
     };
   }
 
