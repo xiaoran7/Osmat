@@ -7,7 +7,7 @@
 ## [Unreleased]
 
 - 模块化拆分次级面板双语词条并补齐英文渲染防线：在 `apps/web/src/i18n/` 下按领域拆出 `collabWorkspaceMessages.ts`、`devicesTerminalMessages.ts`、`agentHubPanelMessages.ts`、`magpieMessages.ts` 并经 `messages.ts` 统一聚合导出（全部文件保持 `<= 800` 行）；为 `ContextCollabPanel`、`DevicesAndNodesPage`、嵌入式设备卡片（`WindowsLiveDriverCard`、`WindowsControlPanel`、`AndroidApkAuditCard`）、AgentHub 次级卡片与图表（`AgentHubRemoteCard`、`AgentHubRemoteFolderModal`、`AgentHubRunnerSidecarCard`、`AgentHubInsightsPanel`、`AgentHubInsightsCharts`）、Magpie 面板（`MagpiePluginSheet`、`MagpieTelemetrySheet`、`MagpieStageTabs`、`MagpieStage`）、`Primitives`、`DetailHelpTip` 及 `RemoteDesktopStageChrome` 接入 `useI18n()`；新增行为级 Vitest 回归套件 `apps/web/test/panel-i18n-en-guard.test.ts` 在 `I18nProvider locale="en"` 下实际渲染上述面板并拦截英文界面中意外泄漏的中文文案。
-
+- 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
 - 同步 `Osmat v2.10.9` 各端版本号（`#422`）：对齐工作区 `package.json`/`package-lock.json`、Tauri/Cargo、Android `versionCode`/`versionName` 与 `docs/00-INDEX.md`。
