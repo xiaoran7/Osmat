@@ -438,7 +438,7 @@ class SecureConfigStore private constructor(
         val existing = listSessions().toMutableList()
         val idx = existing.indexOfFirst { it.id == session.id }
         if (idx >= 0) existing[idx] = session else existing.add(0, session)
-        persistSessions(existing.sortedByDescending { it.updatedAt }.take(SessionStoreSupport.MAX_SESSIONS))
+        persistSessions(SessionStoreSupport.retainSessions(existing))
         session
     }
 
@@ -507,7 +507,7 @@ class SecureConfigStore private constructor(
         val sliced = SessionStoreSupport.resolveTruncatedMessages(current, keepCount, beforeEntryId, afterEntryId) ?: return@synchronized null
         val updated = current.copy(messages = sliced, updatedAt = System.currentTimeMillis())
         existing[idx] = updated
-        persistSessions(existing.sortedByDescending { it.updatedAt }.take(SessionStoreSupport.MAX_SESSIONS))
+        persistSessions(SessionStoreSupport.retainSessions(existing))
         updated
     }
 

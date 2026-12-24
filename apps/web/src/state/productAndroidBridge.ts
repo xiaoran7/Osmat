@@ -403,7 +403,7 @@ export function sliceEntriesByTruncateOpts(
 export function mapAndroidRecordToSession(
   raw: Record<string, unknown>,
   overlay: Record<string, AndroidSessionOverlay>,
-): PersistentChatSession {
+): PersistentChatSession & { entryCount?: number; lastPreview?: string; summaryOnly?: boolean } {
   const sessionId = String(raw.id ?? raw.sessionId ?? `sess_${Date.now()}`);
   const meta = overlay[sessionId] ?? {};
   const createdMs = typeof raw.createdAt === 'number' ? raw.createdAt : Date.now();
@@ -425,7 +425,8 @@ export function mapAndroidRecordToSession(
     ...(typeof m.thinking === 'string' && m.thinking ? { thinking: m.thinking } : {}),
     content: String(m.content ?? ''),
   }));
-  const entries = raw.summary === true
+  const isSummary = raw.summaryOnly === true || raw.summary === true;
+  const entries = isSummary
     ? []
     : structuredEntries.length > 0
       ? structuredEntries
@@ -465,6 +466,9 @@ export function mapAndroidRecordToSession(
     (typeof meta.workspacePath === 'string' && meta.workspacePath.trim()) ||
     undefined;
 
+  const entryCount = typeof raw.entryCount === 'number' && Number.isFinite(raw.entryCount) ? raw.entryCount : undefined;
+  const lastPreview = typeof raw.lastPreview === 'string' ? raw.lastPreview : undefined;
+
   return {
     sessionId,
     title,
@@ -485,6 +489,9 @@ export function mapAndroidRecordToSession(
     updatedAt: toIsoTimestamp(raw.updatedAt, updatedMs),
     entries,
     todos,
+    ...(entryCount !== undefined ? { entryCount } : {}),
+    ...(lastPreview !== undefined ? { lastPreview } : {}),
+    ...(isSummary ? { summaryOnly: true } : {}),
   };
 }
 

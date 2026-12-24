@@ -214,7 +214,7 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
       if (st.ok && st.data?.ok === true) {
         activeConn = { mode: 'android-standalone', hubOrigin: origin, androidOrigin: origin };
         const [sessRes, memRes, skillsRes] = await Promise.all([
-          fetchJson(`${origin}/v1/sessions?summary=1`),
+          fetchJson(`${origin}/v1/sessions?includeArchived=1&summary=1`),
           fetchJson(`${origin}/v1/memory`),
           fetchJson(`${origin}/v1/skills`),
         ]);
