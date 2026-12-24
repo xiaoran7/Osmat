@@ -189,6 +189,138 @@ describe('@osmat/server /v1/desktop/system-status & OpenUU non-secret discovery'
     expect(snap?.disk).toEqual({ mount: 'C:\\', totalBytes: null, freeBytes: null, usedBytes: null, usedPct: null });
   });
 
+  it('probeOpenUuConfigMetadata rejects blocked/credentialed URLs and omits binaryPath while keeping installed=true', () => {
+    const dir = makeDir('osmat-openuu-sanitize-');
+    const fakeBin = join(dir, 'OpenUU.exe');
+    writeFileSync(fakeBin, 'stub', 'utf8');
+    const cfgPath = join(dir, 'config.json');
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        device_code: '555666777',
+        coord_url: 'https://user:pass@relay.1kb.ren:8443/?token=secret',
+        relay_url: 'https://n1.iroh.link/relay',
+      }),
+      'utf8',
+    );
+    const prevBin = process.env.OSMAT_OPENUU_BIN;
+    process.env.OSMAT_OPENUU_BIN = fakeBin;
+    try {
+      const meta = probeOpenUuConfigMetadata([cfgPath]);
+      expect(meta.installed).toBe(true);
+      expect(meta.deviceCode).toBe('555666777');
+      expect(meta.coordUrl).toBeNull();
+      expect(meta.relayUrl).toBeNull();
+      expect(meta.binaryPath).toBeNull();
+
+      // Binary-only installation (no config files) still reports installed: true with binaryPath: null.
+      const binOnly = probeOpenUuConfigMetadata([]);
+      expect(binOnly.installed).toBe(true);
+      expect(binOnly.binaryPath).toBeNull();
+    } finally {
+      if (prevBin === undefined) delete process.env.OSMAT_OPENUU_BIN;
+      else process.env.OSMAT_OPENUU_BIN = prevBin;
+    }
+  });
+
+  it('DesktopNativeBridge.systemStatus and DesktopSystemTelemetryService.getSnapshot sanitize native OpenUU URLs and omit binaryPath', async () => {
+    const dir = makeDir('osmat-driver-openuu-');
+    const fakeBin = join(dir, 'osmat-win-driver.exe');
+    writeFileSync(fakeBin, 'stub', 'utf8');
+    const makeBridge = (openuuPayload: Record<string, unknown>) =>
+      new DesktopNativeBridge({
+        driverBinPath: fakeBin,
+        runnerOverride: async () => ({
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            ok: true,
+            source: 'osmat-win-driver',
+            hostname: 'WIN-WORKSTATION',
+            osName: 'Windows',
+            osVersion: '10.0.26100',
+            arch: 'x86_64',
+            activityState: 'active',
+            idleSeconds: 4,
+            power: { source: 'ac', batteryPct: null, charging: null },
+            cpu: { model: 'Ryzen 9', logicalCores: 16, usagePct: 12.5 },
+            memory: { totalBytes: 34359738368, availableBytes: 17179869184, usedBytes: 17179869184, usedPct: 50 },
+            disk: { mount: 'C:\\', totalBytes: 1000000000, freeBytes: 500000000, usedBytes: 500000000, usedPct: 50 },
+            version: { component: 'osmat-desktop', currentVersion: '2.10.7' },
+            remoteDesktop: { openuu: openuuPayload, sunshineDetected: false, rdpEnabled: false },
+            sampledAt: '2026-12-23T08:00:00Z',
+          }),
+        }),
+      });
+
+    const leakingBridge = makeBridge({
+      installed: true,
+      running: true,
+      serviceInstalled: true,
+      deviceCode: '112233445',
+      coordUrl: 'https://admin:hunter2@coord.example.com/?secret=1',
+      relayUrl: 'https://sub.openuu.org/relay',
+      binaryPath: 'C:\\Users\\Alice\\AppData\\Local\\OpenUU\\OpenUU.exe',
+    });
+
+    const directSnap = await leakingBridge.systemStatus();
+    expect(directSnap?.remoteDesktop?.openuu).toEqual({
+      installed: true,
+      running: true,
+      serviceInstalled: true,
+      deviceCode: '112233445',
+      coordUrl: null,
+      relayUrl: null,
+      binaryPath: null,
+    });
+
+    const origPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      const svc = new DesktopSystemTelemetryService({
+        desktopBridge: leakingBridge,
+        serverVersion: '2.10.7',
+      });
+      const snap = await svc.getSnapshot(true);
+      expect(snap.source).toBe('osmat-win-driver');
+      expect(snap.remoteDesktop?.openuu).toEqual({
+        installed: true,
+        running: true,
+        serviceInstalled: true,
+        deviceCode: '112233445',
+        coordUrl: null,
+        relayUrl: null,
+        binaryPath: null,
+      });
+
+      const validBridge = makeBridge({
+        installed: true,
+        running: false,
+        serviceInstalled: false,
+        deviceCode: '112233445',
+        coordUrl: 'http://100.64.0.42:3340/?token=strip#frag',
+        relayUrl: 'wss://relay.internal.example:8443/',
+        binaryPath: 'C:\\Users\\Alice\\AppData\\Local\\OpenUU\\OpenUU.exe',
+      });
+      const validSvc = new DesktopSystemTelemetryService({
+        desktopBridge: validBridge,
+        serverVersion: '2.10.7',
+      });
+      const validSnap = await validSvc.getSnapshot(true);
+      expect(validSnap.remoteDesktop?.openuu).toEqual({
+        installed: true,
+        running: false,
+        serviceInstalled: false,
+        deviceCode: '112233445',
+        coordUrl: 'http://100.64.0.42:3340',
+        relayUrl: 'wss://relay.internal.example:8443',
+        binaryPath: null,
+      });
+    } finally {
+      Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
+    }
+  });
+
   it('isolates forced probes from non-forced inFlight, coalesces concurrent forced calls, and blocks stale cache overwrites', async () => {
     const frozenCpu = [{ model: 'Test CPU', speed: 3000, times: { user: 100, nice: 0, sys: 50, idle: 850, irq: 0 } }];
     let memCall = 0;

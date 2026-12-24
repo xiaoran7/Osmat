@@ -641,7 +641,7 @@ export async function handleEmbeddedAgentHubRoute(
         if (isLocalRunner) {
           const localEv = await localDirect.fetchLocalEventsFallback(reqRunner, afterCur, limit, reqHub || undefined);
           const localEvents = Array.isArray(localEv.body?.events) ? localEv.body.events : [];
-          if (localEv.handled && (localEvents.length > 0 || afterCur > 0)) {
+          if (localEv.handled && (localEvents.length > 0 || localEv.body?.truncated === true || afterCur > 0)) {
             if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, localEv.status, localEv.body);
             return true;
           }

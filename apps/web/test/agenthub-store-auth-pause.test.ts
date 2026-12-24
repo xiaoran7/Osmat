@@ -81,12 +81,13 @@ const reactHarness = vi.hoisted(() => {
       renderScheduled = false;
       latestResult = null;
     },
-    mount<T>(fn: () => T): { get: () => T; unmount: () => void } {
+    mount<T>(fn: () => T): { get: () => T; rerender: () => T; unmount: () => void } {
       this.reset();
       renderFn = fn;
       render();
       return {
         get: () => latestResult as T,
+        rerender: () => render() as T,
         unmount: () => this.reset(),
       };
     },
@@ -502,6 +503,68 @@ describe('useAgentHubStore auth-expired polling pause', () => {
     expect(detailFetches).toBeGreaterThan(beforeReceiptFetches);
     expect(mounted.get().loadingHistory).toBe(false);
     expect(mounted.get().historyFailed).toBe(false);
+
+    mounted.unmount();
+  });
+
+  it('aborts and epoch-fences old gateway snapshot responses on endpoint switch so stale 401/200 never writes back', async () => {
+    vi.useFakeTimers();
+    setupBrowserGlobals();
+
+    let resolveOldGateway: ((res: Response) => void) | null = null;
+    let oldSignal: AbortSignal | undefined;
+    let currentHub = 'https://hub-old.example.test';
+    let fetchCount = 0;
+
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/v3/remote/sessions')) {
+        fetchCount += 1;
+        if (fetchCount === 1) {
+          oldSignal = init?.signal ?? undefined;
+          return new Promise<Response>((resolve) => {
+            resolveOldGateway = resolve;
+          });
+        }
+        return Promise.resolve(Response.json({
+          ok: true,
+          cursor: 88,
+          runners: [{ id: 'runner-new', online: true, host_generation: 'g-new', device_name: 'NewPC', has_full_discovery: true, models: [] }],
+          sessions: [],
+        }, { status: 200 }));
+      }
+      return Promise.resolve(Response.json({ ok: true }, { status: 200 }));
+    }));
+
+    const mounted = reactHarness.mount(() => useAgentHubStore({
+      agentHubBaseUrl: currentHub,
+      hasAgentHubAuth: true,
+      onToast: () => {},
+    }));
+
+    expect(fetchCount).toBe(1);
+    expect(oldSignal?.aborted).toBe(false);
+
+    // Switch to new gateway while old gateway snapshot is still in flight
+    currentHub = 'https://hub-new.example.test';
+    mounted.rerender();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Old gateway request signal must be aborted by createSnapshotRequestRunner
+    expect(oldSignal?.aborted).toBe(true);
+    expect(mounted.get().runners.map((r) => r.id)).toEqual(['runner-new']);
+    expect(mounted.get().error).toBe('');
+
+    // Even if old gateway resolves late with 401/runners despite abort, epoch + signal fencing blocks write-back and auth pause
+    resolveOldGateway?.(Response.json({ error: 'unauthorized', message: 'Old gateway expired' }, { status: 401 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mounted.get().runners.map((r) => r.id)).toEqual(['runner-new']);
+    expect(mounted.get().error).toBe('');
+
+    // New gateway poller must remain unpaused and keep working
+    preloaderSpy.resync.mockClear();
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(preloaderSpy.resync).toHaveBeenCalled();
 
     mounted.unmount();
   });

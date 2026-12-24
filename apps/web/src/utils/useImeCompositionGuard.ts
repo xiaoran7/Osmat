@@ -44,6 +44,7 @@ export interface ImeCompositionInputProps {
 export interface ImeCompositionGuard extends ImeCompositionInputProps {
   readonly inputProps: ImeCompositionInputProps;
   readonly reset: () => void;
+  readonly isComposing: () => boolean;
   readonly isComposingKeyEvent: (event: ImeKeyboardEventLike) => boolean;
 }
 
@@ -125,6 +126,8 @@ export function createImeCompositionGuard(
     return shouldSuppress;
   };
 
+  const isComposing = () => composing;
+
   const inputProps: ImeCompositionInputProps = {
     onCompositionStart,
     onCompositionEnd,
@@ -135,6 +138,7 @@ export function createImeCompositionGuard(
     ...inputProps,
     inputProps,
     reset,
+    isComposing,
     isComposingKeyEvent,
   };
 }

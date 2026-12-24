@@ -15,30 +15,6 @@
   inherits: false;
   initial-value: 0px;
 }
-
-.mp-header-icon-btn {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 34px;
-  height: 34px;
-  padding: 0;
-  border-radius: 999px;
-  border: 1px solid var(--remote-line);
-  background: var(--well-bg);
-  color: var(--remote-ink);
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.14s var(--ease-out);
-}
-.mp-header-icon-btn:hover { background: var(--remote-hover); border-color: var(--remote-line-strong); }
-.mp-header-icon-btn:active { transform: scale(0.94); }
-.mp-header-icon-btn.active {
-  background: var(--cds-clay-soft);
-  border-color: color-mix(in oklab, var(--cds-clay) 45%, var(--remote-line));
-  color: var(--cds-clay-ink);
-}
 .mp-header-status-dot {
   position: absolute;
   right: 5px;
@@ -661,16 +637,4 @@
 :root[data-glass-active="true"] :is(.mp-model-chip, .mp-stage-root .mp-kpi-tile, .mp-stage-root .mp-ledger-row, .mp-stage-root .mp-mcp-row) {
   background: var(--mg-inner, var(--well-bg));
   border-color: var(--mg-border-soft, var(--remote-line));
-}
-:root[data-glass-active="true"] .mp-header-icon-btn {
-  background: var(--mg-pill);
-  border-color: var(--mg-border);
-  box-shadow: var(--mg-pill-shadow);
-  color: var(--mg-ink-on-pill);
-  backdrop-filter: var(--mg-pill-blur);
-  -webkit-backdrop-filter: var(--mg-pill-blur);
-}
-:root[data-glass-active="true"] .mp-header-icon-btn.active {
-  background: var(--mg-pill-active);
-  color: var(--cds-clay-ink);
 }

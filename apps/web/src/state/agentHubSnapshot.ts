@@ -43,3 +43,33 @@ export async function readSessionSnapshots(
   finished = true;
   apply(response.gateway ? { ...response, ...retainMissingSessions(response, current(), response.gateway.state) } : response);
 }
+
+export function createSnapshotRequestRunner(getEpoch: () => number) {
+  let active: AbortController | null = null;
+  return {
+    abort() {
+      active?.abort();
+      active = null;
+    },
+    async read(
+      localFirst: boolean,
+      current: () => SessionList,
+      apply: (snapshot: Snapshot) => void,
+      onDone?: () => void,
+    ) {
+      active?.abort();
+      const request = new AbortController();
+      active = request;
+      const epoch = getEpoch();
+      const isCurrent = () => !request.signal.aborted && getEpoch() === epoch;
+      try {
+        await readSessionSnapshots(request.signal, localFirst, current, (snap) => {
+          if (isCurrent()) apply(snap);
+        });
+      } finally {
+        if (active === request) active = null;
+        if (isCurrent()) onDone?.();
+      }
+    },
+  };
+}
