@@ -45,7 +45,10 @@ class OnDeviceAgentRunner(
     private val magpieClient: MagpieCloudGatewayClient? = null,
     private val dovetClient: DovetGatewayClient? = null,
     private val crossDeviceBridge: AndroidCrossDeviceBridge? = null,
+    runsActive: () -> Boolean = { false },
 ) {
+
+    internal val dreams = AndroidDreams(configStore, wireClient, posixShell.workspaceRoot, runsActive, ::resolveMagpieHeadersAndMcp)
 
     data class AgentRunParams(
         val runId: String,
@@ -163,11 +166,14 @@ class OnDeviceAgentRunner(
         var currentTodos: JsonArray = existingSession?.todos?.takeIf { it.isNotEmpty() }
             ?.let(OnDeviceAgentHelpers::toTodoJsonArray) ?: JsonArray(emptyList())
 
-        conversation.add(PhoneDirectWireClient.AgentMessage.User(content = effectivePrompt, images = params.images))
+        val useDreams = compactFocus == null && resolvedBaseUrl.trimEnd('/') == storedCfg.apiBaseUrl.trimEnd('/')
+            && resolvedApiKey == storedCfg.apiKey
+        val recall = if (useDreams) dreams.context(effectivePrompt) else ""
+        conversation.add(PhoneDirectWireClient.AgentMessage.User(content = effectivePrompt + recall, images = params.images))
         val pendingPersist = ArrayList<SecureConfigStore.StoredSessionMessage>(8)
         pendingPersist.add(SecureConfigStore.StoredSessionMessage(
             role = "user", content = effectivePrompt, timestampMs = System.currentTimeMillis(),
-            entryId = "${params.runId}_user", imageCount = params.images.size,
+            entryId = "${params.runId}_user", imageCount = params.images.size, dreamEligible = useDreams,
         ))
         fun flushPersistedMessages(): Throwable? {
             if (pendingPersist.isEmpty()) return null
@@ -279,7 +285,7 @@ class OnDeviceAgentRunner(
                 steerSeq += 1
                 conversation.add(message)
                 pendingPersist.add(SecureConfigStore.StoredSessionMessage(
-                    "user", message.content, System.currentTimeMillis(), entryId = "${params.runId}_s$steerSeq", imageCount = message.images.size,
+                    "user", message.content, System.currentTimeMillis(), entryId = "${params.runId}_s$steerSeq", imageCount = message.images.size, dreamEligible = useDreams,
                 ))
             }
             emit("steer_applied", buildJsonObject {
@@ -525,6 +531,7 @@ class OnDeviceAgentRunner(
                 emitRunError(emit, params.runId, params.sessionId, completedTurns, "SESSION_PERSIST_FAILED", errMsg)
                 return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, completedTurns, fullAssistantReply.toString(), currentTodos, errMsg, totalUsage())
             }
+            if (useDreams) dreams.schedule(resolvedModel)
             val usageObj = totalUsage()
             emit("run_done", buildJsonObject {
                 put("type", "run_done"); put("ok", true); put("runId", params.runId); put("sessionId", params.sessionId)

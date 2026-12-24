@@ -64,6 +64,38 @@ describe('Workspace memory', () => {
     }
   });
 
+  it('recalls a synonym, ages out details, and supports disabling recall without losing the summary', async () => {
+    const store = new ProductStore({ workspaceRoot: tmpdir() });
+    const dreams = store.dreams;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const session = store.createSession({ title: 'Style' });
+      store.appendSessionEntries(session.sessionId, [{
+        kind: 'user', content: 'Heading color', parentId: null, id: 'style', harnessMode: 'pi-sovereign',
+        timestamp: new Date().toISOString(),
+      }]);
+      await dreams.run(tmpdir(), async () => JSON.stringify({
+        summary: 'Design system', topics: [
+          { fact: 'Dark blue', keys: ['标题', 'heading'] },
+          { fact: 'Do not leak ' + 'sk-' + 'SensitiveExample'.repeat(2), keys: ['heading'] },
+        ],
+      }));
+      expect(dreams.view(tmpdir()).topics).toHaveLength(1);
+      expect(dreams.context(tmpdir(), '标题')).toContain('Dark blue');
+      expect(dreams.context(tmpdir(), 'HEADING')).toContain('Dark blue');
+      expect(dreams.context(tmpdir(), 'Unrelated')).not.toContain('Dark blue');
+      dreams.change(tmpdir(), 1, { recall: false });
+      expect(dreams.context(tmpdir(), 'heading')).toBe('');
+      dreams.change(tmpdir(), 2, { recall: true });
+      vi.setSystemTime(Date.now() + 91 * 86_400_000);
+      expect(dreams.context(tmpdir(), '标题')).not.toContain('Dark blue');
+      expect(dreams.context(tmpdir(), '标题')).toContain('Design system');
+    } finally {
+      store.close();
+      vi.useRealTimers();
+    }
+  });
+
   it('debounces idle runs, filters other scopes, survives restart, and fences failed or stale writes', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'osmat-dream-'));
     const root = join(dataDir, 'work');

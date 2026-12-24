@@ -298,8 +298,8 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   const tabs = useMemo<ReadonlyArray<TabSpec<HubTabId>>>(() => [
     { id: 'skills', label: isEn ? 'Skills' : '技能库', badge: `${visibleSkills.filter((s) => s.enabled).length}` },
     { id: 'tools', label: isEn ? 'Tools' : '工具范围' },
-    ...(store.connectionMode === 'server-hub' ? [{ id: 'memory' as const, label: isEn ? 'Memory' : '记忆' }] : []),
-  ], [isEn, visibleSkills, store.connectionMode]);
+    ...(store.connectionMode === 'server-hub' || isAndroidStandalone ? [{ id: 'memory' as const, label: isEn ? 'Memory' : '记忆' }] : []),
+  ], [isEn, visibleSkills, store.connectionMode, isAndroidStandalone]);
 
   return (
     <div className="product-subpage-inner">
@@ -319,7 +319,7 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
         >
           {(tab) => {
             if (tab === 'memory') {
-              const root = store.activeSession?.workspacePath || store.selectedWorkspacePath || '';
+              const root = isAndroidStandalone ? '' : store.activeSession?.workspacePath || store.selectedWorkspacePath || '';
               return activeTab === tab
                 ? <WorkspaceMemoryPanel key={JSON.stringify([store.gatewayBaseUrl, root])} store={store} root={root} en={isEn} />
                 : null;
