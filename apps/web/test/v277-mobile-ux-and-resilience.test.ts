@@ -271,12 +271,13 @@ describe('Osmat v2.7.7 — Mobile UX, Replay Dedupe, Silent Queue, Progressive T
     expect(gesturesSrc).toContain('.remote-composer-left');
   });
 
-  it('6. streamlines the three-dot message menu to metadata + Retry on both native and remote tracks', () => {
+  it('6. keeps the three-dot message menu focused on metadata, Edit/Branch (when provided), and Retry', () => {
     const actionSrc = readFileSync(resolve(import.meta.dirname, '../src/components/TimelineMessageActions.tsx'), 'utf8');
-    expect(actionSrc).not.toContain('从此处分支');
     expect(actionSrc).not.toContain('引用到输入');
     expect(actionSrc).toContain('msg-more-meta');
     expect(actionSrc).toContain('重试');
+    expect(actionSrc).toContain('IconEdit');
+    expect(actionSrc).toContain('IconBranch');
 
     const rowHtml = renderToStaticMarkup(
       createElement(

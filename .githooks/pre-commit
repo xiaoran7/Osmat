@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+
+npm run check:lines
+npm run check:css
+npm run check:versions

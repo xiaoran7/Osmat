@@ -274,12 +274,33 @@ export async function executeInteractiveTerminal(
     return { ok: false, engine, cwd: activeCwd, exitCode: 126, stdout: '', stderr: blocked, durationMs: 0, timedOut: false };
   }
 
+  if (ctx.signal?.aborted) {
+    return { ok: false, engine, cwd: activeCwd, exitCode: 130, stdout: '', stderr: 'Command aborted', durationMs: 0, timedOut: false };
+  }
+
   const startedAt = performance.now();
   const timeoutMs = Math.max(50, Math.min(120_000, Math.floor(req.timeoutMs ?? 15_000)));
 
   if (engine === 'shizuku-shell' || engine === 'termux') {
-    const adbOpts = { skipAdbProbe: ctx.skipAdbProbe, adbBinPath: ctx.adbBinPath, adbRunner: ctx.adbRunner };
+    const adbOpts = {
+      skipAdbProbe: ctx.skipAdbProbe,
+      adbBinPath: ctx.adbBinPath,
+      adbRunner: ctx.adbRunner,
+      signal: ctx.signal,
+    };
     const serial = await resolveOnlineAdbSerial(adbOpts);
+    if (ctx.signal?.aborted) {
+      return {
+        ok: false,
+        engine,
+        cwd: activeCwd,
+        exitCode: 130,
+        stdout: '',
+        stderr: 'Command aborted',
+        durationMs: Math.round(performance.now() - startedAt),
+        timedOut: false,
+      };
+    }
     if (!serial) {
       return {
         ok: false,
@@ -306,20 +327,21 @@ export async function executeInteractiveTerminal(
       };
     }
     const adbRes = await runAdbCommand(['-s', serial, 'shell', command], adbOpts, timeoutMs);
+    const aborted = Boolean(adbRes.aborted || ctx.signal?.aborted);
+    const timedOut = !aborted && Boolean(adbRes.timedOut);
+    const exitCode = aborted ? 130 : timedOut ? 124 : adbRes.exitCode;
+    const rawStderr = adbRes.stderr.replace(/\r\n/g, '\n').trimEnd();
+    const stderr = rawStderr || (aborted ? 'Command aborted' : timedOut ? `Command timed out after ${timeoutMs}ms` : '');
     return {
-      ok: adbRes.exitCode === 0,
+      ok: !aborted && !timedOut && exitCode === 0,
       engine,
       cwd: req.cwd?.trim() || '/data/local/tmp',
-      exitCode: adbRes.exitCode,
+      exitCode,
       stdout: adbRes.stdout.replace(/\r\n/g, '\n').trimEnd(),
-      stderr: adbRes.stderr.replace(/\r\n/g, '\n').trimEnd(),
+      stderr,
       durationMs: Math.round(performance.now() - startedAt),
-      timedOut: false,
+      timedOut,
     };
-  }
-
-  if (ctx.signal?.aborted) {
-    return { ok: false, engine, cwd: activeCwd, exitCode: 130, stdout: '', stderr: 'Command aborted', durationMs: 0, timedOut: false };
   }
 
   const isWin = process.platform === 'win32';
@@ -517,6 +539,7 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
     skipAdbProbe: options.skipAdbProbe,
     adbBinPath: options.adbBinPath,
     adbRunner: options.adbRunner,
+    signal: options.signal,
   });
 
   return {
