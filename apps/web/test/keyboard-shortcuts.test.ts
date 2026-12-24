@@ -319,15 +319,66 @@ describe('Ctrl/Cmd+/ global shortcut guard and priority', () => {
     expect(isEditableShortcutTarget({ tagName: 'BUTTON' } as unknown as EventTarget)).toBe(false);
   });
 
-  it('allows Ctrl/Cmd+/ to close the shortcuts modal while blocking Ctrl+K, Ctrl+I, Ctrl+F, Alt+1 when open', () => {
+  it('allows Ctrl/Cmd+/ to close the shortcuts modal even when focused in its search input, while blocking Ctrl+K, Ctrl+I, Ctrl+F, Alt+1 when open', () => {
     const ctx = makeContext({ shortcutsModalOpen: true });
     const doc = makeDoc([{ kind: 'shortcuts' }]);
+    const searchInput = { tagName: 'INPUT' } as unknown as EventTarget;
 
     expect(resolveGlobalShortcutAction(makeKeyEvent({ key: '/', ctrlKey: true }), ctx, doc)).toBe('toggle-shortcuts-modal');
+    expect(resolveGlobalShortcutAction(makeKeyEvent({ key: '/', ctrlKey: true, target: searchInput }), ctx, doc)).toBe('toggle-shortcuts-modal');
+    expect(resolveGlobalShortcutAction(makeKeyEvent({ key: '/', metaKey: true, target: searchInput }), ctx, doc)).toBe('toggle-shortcuts-modal');
     expect(resolveGlobalShortcutAction(makeKeyEvent({ key: 'k', ctrlKey: true }), ctx, doc)).toBeNull();
     expect(resolveGlobalShortcutAction(makeKeyEvent({ key: 'i', ctrlKey: true }), ctx, doc)).toBeNull();
     expect(resolveGlobalShortcutAction(makeKeyEvent({ key: 'f', ctrlKey: true }), ctx, doc)).toBeNull();
     expect(resolveGlobalShortcutAction(makeKeyEvent({ key: '1', altKey: true }), ctx, doc)).toBeNull();
+  });
+
+  it('allows Ctrl/Cmd+/ to close the shortcuts modal opened over Settings, while still blocking opening from Settings or when another dialog covers it', () => {
+    const buttonTarget = { tagName: 'BUTTON' } as unknown as EventTarget;
+    const searchInput = { tagName: 'INPUT' } as unknown as EventTarget;
+    const shortcutsOnlyDoc = makeDoc([{ kind: 'shortcuts' }]);
+
+    // Opening via Ctrl/Cmd+/ remains blocked when Settings is open and shortcuts modal is closed
+    expect(
+      resolveGlobalShortcutAction(
+        makeKeyEvent({ key: '/', ctrlKey: true, target: buttonTarget }),
+        makeContext({ settingsOpen: true, shortcutsModalOpen: false }),
+        makeDoc([]),
+      ),
+    ).toBeNull();
+
+    // Closing via Ctrl/Cmd+/ works when opened from Settings (both button and auto-focused search input)
+    const fromSettingsCtx = makeContext({ settingsOpen: true, shortcutsModalOpen: true });
+    expect(
+      resolveGlobalShortcutAction(
+        makeKeyEvent({ key: '/', ctrlKey: true, target: buttonTarget }),
+        fromSettingsCtx,
+        shortcutsOnlyDoc,
+      ),
+    ).toBe('toggle-shortcuts-modal');
+    expect(
+      resolveGlobalShortcutAction(
+        makeKeyEvent({ key: '/', metaKey: true, target: searchInput }),
+        fromSettingsCtx,
+        shortcutsOnlyDoc,
+      ),
+    ).toBe('toggle-shortcuts-modal');
+
+    // Another covering modal or native dialog[open] still blocks Ctrl/Cmd+/ even if shortcutsModalOpen is true
+    expect(
+      resolveGlobalShortcutAction(
+        makeKeyEvent({ key: '/', ctrlKey: true, target: buttonTarget }),
+        makeContext({ settingsOpen: true, shortcutsModalOpen: true }),
+        makeDoc([{ kind: 'shortcuts' }, { kind: 'other' }]),
+      ),
+    ).toBeNull();
+    expect(
+      resolveGlobalShortcutAction(
+        makeKeyEvent({ key: '/', ctrlKey: true, target: buttonTarget }),
+        makeContext({ checkpointsModalOpen: true, shortcutsModalOpen: true }),
+        shortcutsOnlyDoc,
+      ),
+    ).toBeNull();
   });
 });
 

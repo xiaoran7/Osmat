@@ -111,13 +111,16 @@ export function resolveGlobalShortcutAction(
 
   if (mod && !event.shiftKey && !event.altKey && (event.key === '/' || event.code === 'Slash')) {
     if (event.isComposing || event.repeat) return null;
-    if (isEditableShortcutTarget(event.target)) return null;
-    const hasBlockingModal =
-      context.settingsOpen ||
+    const hasCoveringModal =
       context.commandPaletteOpen ||
       context.checkpointsModalOpen ||
       Boolean(doc?.querySelector(OTHER_NON_SHORTCUTS_DIALOG_SELECTOR));
-    return hasBlockingModal ? null : 'toggle-shortcuts-modal';
+    if (context.shortcutsModalOpen) {
+      return hasCoveringModal ? null : 'toggle-shortcuts-modal';
+    }
+    if (isEditableShortcutTarget(event.target)) return null;
+    if (context.settingsOpen || hasCoveringModal) return null;
+    return 'toggle-shortcuts-modal';
   }
 
   if (!gate.canRunGlobalShortcuts) {
