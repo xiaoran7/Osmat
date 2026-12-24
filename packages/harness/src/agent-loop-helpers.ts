@@ -1,15 +1,17 @@
-import type {
-  ExtendedHostToolHandlers,
-  HarnessDecision,
-  LiveAgentLoopOptions,
-  PermissionPolicy,
-  SessionTreeEntry,
-  TodoChecklistItem,
-  ToolApprovalRequest,
-  WireConversationMessage,
-  WireProtocol,
-  WireToolCall,
-  WireToolSchema,
+import {
+  resolveBranchTodos,
+  type ExtendedHostToolHandlers,
+  type HarnessDecision,
+  type LiveAgentLoopOptions,
+  type LiveAgentLoopResult,
+  type PermissionPolicy,
+  type SessionTreeEntry,
+  type TodoChecklistItem,
+  type ToolApprovalRequest,
+  type WireConversationMessage,
+  type WireProtocol,
+  type WireToolCall,
+  type WireToolSchema,
 } from '@osmat/protocol';
 import { ESTIMATED_TOKENS_PER_IMAGE, estimateEntryTokens, projectSessionBranch } from './pi-sovereign.js';
 
@@ -706,5 +708,31 @@ export function mergeLoopHostHandlers(options: LiveAgentLoopOptions): ExtendedHo
     onMemoryMutated: n.onMemoryMutated ?? options.onMemoryMutated,
     onSkillMutated: n.onSkillMutated ?? options.onSkillMutated,
     drainSteerMessages: n.drainSteerMessages ?? options.drainSteerMessages,
+  };
+}
+
+export const ABORTED_LOOP_MESSAGE = '已停止当前生成';
+
+export function buildEarlyAbortedLoopResult(
+  options: LiveAgentLoopOptions,
+  message = ABORTED_LOOP_MESSAGE,
+): LiveAgentLoopResult {
+  return {
+    ok: false,
+    usedLiveWire: false,
+    protocolUsed: options.model.preferredWireApi,
+    turnsExecuted: 0,
+    resolvedModel: options.model.id,
+    resolvedProvider: options.model.provider,
+    ttftMs: 0,
+    totalUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    entries: [...(options.priorEntries ?? [])],
+    compactionsTriggered: 0,
+    guardsTriggered: [],
+    workspaceFilesModified: [],
+    todos: resolveBranchTodos(options.priorEntries ?? [], options.activeLeafId, options.initialTodos),
+    checkpoints: [],
+    ...(options.memoryStore ? { memoryState: options.memoryStore.getState() } : {}),
+    errorMessage: message,
   };
 }

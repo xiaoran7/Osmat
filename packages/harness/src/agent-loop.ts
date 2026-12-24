@@ -26,6 +26,8 @@ import {
   type WireUserMessage,
 } from '@osmat/protocol';
 import {
+  ABORTED_LOOP_MESSAGE,
+  buildEarlyAbortedLoopResult,
   isContextOverflowError,
   mergeLoopHostHandlers,
   rehydratePriorReadState,
@@ -76,6 +78,10 @@ let loopEntryRunSeq = 0;
 
 export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promise<LiveAgentLoopResult> {
   const { prompt, images, sessionId, decision, diy, streamTurn, workspace, codemodeRunner, signal, onEntry, onStreamDelta, onLoopEvent } = options;
+  if (signal?.aborted) {
+    onLoopEvent?.({ type: 'run_error', sessionId, turn: 0, message: ABORTED_LOOP_MESSAGE, aborted: true });
+    return buildEarlyAbortedLoopResult(options);
+  }
 
   let activeModel: ModelDescriptor = options.model;
   const subagentDepth = options.subagentDepth ?? 0;
@@ -374,9 +380,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
 
   const finishAborted = (turn: number) => {
     finalizeLiveDag('aborted');
-    const message = '已停止当前生成';
-    onLoopEvent?.({ type: 'run_error', sessionId, turn, message, aborted: true });
-    return buildResult(false, turnsExecuted > 0, message);
+    onLoopEvent?.({ type: 'run_error', sessionId, turn, message: ABORTED_LOOP_MESSAGE, aborted: true });
+    return buildResult(false, turnsExecuted > 0, ABORTED_LOOP_MESSAGE);
   };
 
   const manualCompact = parseManualCompactSlashCommand(prompt);

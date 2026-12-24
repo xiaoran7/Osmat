@@ -41,6 +41,7 @@ import { buildLocalMcpToolsRuntime } from './mcp-client.js';
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
 import { magpieToolSchema } from './magpie-plugin-store.js';
 import { maskSecretKey } from './product-store.js';
+import { PRE_LOOP_ABORT_MESSAGE, PreLoopAbortError, raceWithDetachedAbort } from './pre-loop-abort.js';
 import { resolvePreviewPrompt } from './prompt-preview.js';
 import { resolveWorkspaceSkillsAsync } from './skill-sync.js';
 import { resolveModelDescriptor } from './magpie-model-discovery.js';
@@ -441,6 +442,8 @@ export async function handleProductRuntimeRoute(
     const runEpoch = productStore.getSessionEpoch(session.sessionId);
     const requestedRunId = typeof body.runId === 'string' && body.runId.trim() ? body.runId.trim() : undefined;
     const runCtrl = productStore.registerRun(requestedRunId, session.sessionId);
+    const runSignal = runCtrl.abortController.signal;
+    const waitSetup = <T>(p: Promise<T>) => raceWithDetachedAbort(p, runSignal);
     const maxTurns = typeof body.maxTurns === 'number' && Number.isFinite(body.maxTurns) ? Math.max(1, Math.min(64, Math.floor(body.maxTurns))) : 25;
 
     res.socket?.setNoDelay(true);
@@ -535,7 +538,7 @@ export async function handleProductRuntimeRoute(
       let effectiveModelId = requestedModelId;
       let preDiscoveredModel: ModelDescriptor | undefined;
       if (!manual && !effectiveModelId) {
-        const discovered = await discoverMagpieModelsReadOnly(store, endpointBase, apiKey, options.fetchImpl);
+        const discovered = await waitSetup(discoverMagpieModelsReadOnly(store, endpointBase, apiKey, options.fetchImpl));
         preDiscoveredModel = discovered.models[0];
         effectiveModelId = preDiscoveredModel?.id ?? '';
       }
@@ -550,7 +553,7 @@ export async function handleProductRuntimeRoute(
         return true;
       }
 
-      const [model, hostCapabilities] = await Promise.all([
+      const [model, hostCapabilities] = await waitSetup(Promise.all([
         preDiscoveredModel
           ? Promise.resolve(preDiscoveredModel)
           : resolveModelDescriptor({
@@ -559,7 +562,7 @@ export async function handleProductRuntimeRoute(
               fetchImpl: options.fetchImpl,
             }),
         probeHostCapabilities(options, effectiveWsRoot),
-      ]);
+      ]));
 
       const effectiveDiy = { ...store.getDiyProfile(), defaultExecutionPlane: requestedPlane };
       const taskProfile = analyzeTaskPrompt(effectivePrompt, requestedPlane === 'phone-direct-api' ? 'android' : 'desktop');
@@ -572,7 +575,7 @@ export async function handleProductRuntimeRoute(
       // Always provide mtime-cached AGENTS.md so mid-run compaction never loses project rules & breaks upstream KV-Cache!
       const agentsMdContent = readWorkspaceAgentsMd(effectiveWsRoot);
       // Resolve layered builtin + global + project skills without persisting project skills globally
-      const scopedSkills = await resolveWorkspaceSkillsAsync(productStore, effectiveWsRoot);
+      const scopedSkills = await waitSetup(resolveWorkspaceSkillsAsync(productStore, effectiveWsRoot));
 
       const hostHandlers = createServerHostToolHandlers({
         workspace: effectiveWorkspace, desktopBridge, sessionId: session.sessionId, sessionCwds: options.sessionCwds,
@@ -666,11 +669,15 @@ export async function handleProductRuntimeRoute(
         (effectivePermissionPolicy === 'strict' || effectivePermissionPolicy === 'auto' || body.enableApprovals === true);
       let availableModels: ModelDescriptor[] | undefined;
       if (!manual && decision.resolvedMode === 'omo-dag') {
-        const discovered = await discoverMagpieModelsReadOnly(store, endpointBase, apiKey, options.fetchImpl).catch(() => null);
+        const discovered = await waitSetup(discoverMagpieModelsReadOnly(store, endpointBase, apiKey, options.fetchImpl).catch(() => null));
         availableModels = discovered && discovered.models.length > 0 ? discovered.models : getBuiltinModelCatalog(effectiveDiy.tierOverrides);
       }
+      if (runSignal.aborted) {
+        writeSse({ type: 'run_error', sessionId: session.sessionId, turn: 0, message: PRE_LOOP_ABORT_MESSAGE, aborted: true });
+        return true;
+      }
       const isRunStillAuthoritative = (): boolean =>
-        !runCtrl.abortController.signal.aborted &&
+        !runSignal.aborted &&
         productStore.getSessionEpoch(session!.sessionId) === runEpoch &&
         productStore.getActiveRun(session!.sessionId) === runCtrl;
 
@@ -751,11 +758,12 @@ export async function handleProductRuntimeRoute(
           runEpoch,
         );
       }
-      const errMsg = err instanceof Error ? err.message : String(err);
-      writeSse({ type: 'run_error', sessionId: session.sessionId, turn: 0, message: errMsg });
+      const aborted = runSignal.aborted || err instanceof PreLoopAbortError;
+      const errMsg = aborted ? PRE_LOOP_ABORT_MESSAGE : err instanceof Error ? err.message : String(err);
+      writeSse({ type: 'run_error', sessionId: session.sessionId, turn: 0, message: errMsg, ...(aborted ? { aborted: true } : {}) });
       dispatchRunOutcomeFcmPush(options, {
         kind: 'error',
-        aborted: runCtrl.abortController.signal.aborted,
+        aborted,
         sessionId: session.sessionId,
         sessionTitle: session.title,
         runId: runCtrl.runId,
