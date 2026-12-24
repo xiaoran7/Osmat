@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固 Durable Park 唤醒与终态票据校验：`POST /v1/parks/:parkId/signal` 强制校验非空且匹配的 `wakeSignalKey`（缺失返 `400 missing_signal_key`、不匹配返 `409 signal_key_mismatch`）；`POST /v1/runs/:runId/park` 按现有票据拦截终态覆盖（`409 park_already_terminal`）与参数冲突（`409 park_conflict`），并对活跃同参重试幂等返回 `idempotentReplay: true`；`@osmat/harness` 新增同构 `DurableParkError` 并映射重复/过期唤醒为 `409 already_resumed` / `410 park_expired`；`store.saveParkedRun` 将 `expired` 票据显式归因为 `run.status = 'failed'` 与 `'run.expired'` 事件。
+
 ### 2026-12-23 · Android 离线中文听写中断冲刷与有界 Vosk 模型复用
 
 - 修复 Android 离线中文听写（`MandarinDictation` / `OsmatDictation`）在来电抢占音频（`audio.read <= 0`）、`MainActivity.onPause()` 或 `AudioFocus` 丢失时直接丢弃已识别文本的问题：改为保留有界冲刷窗口并冲刷 `confirmed + recognizer.finalResult`，仅在无任何识别文本时上报 `audio-capture` 或超时 `aborted`，同时确保最终文本至多插入原草稿一次且音频全程仅驻留内存不落盘。
