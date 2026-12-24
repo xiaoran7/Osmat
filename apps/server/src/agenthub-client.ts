@@ -205,7 +205,7 @@ export class AgentHubGatewayClient {
   constructor(
     private readonly productStore: ProductStore,
     fetchImpl?: typeof fetch,
-    private readonly boundRoutes?: (baseUrl: string) => readonly string[],
+    private readonly boundRoutes?: (baseUrl: string, authFingerprint?: string) => readonly string[],
   ) {
     this.hasCustomFetch = fetchImpl !== undefined;
     this.fetchImpl = fetchImpl ?? fetch;
@@ -266,7 +266,8 @@ export class AgentHubGatewayClient {
   }
 
   private async sendRemote(base: string, path: string, request: UpstreamRequest): Promise<Response> {
-    const routes = new Set(this.boundRoutes?.(base).map(tailnetOrigin));
+    const authFingerprint = this.getStatusSummary().authFingerprint;
+    const routes = new Set(this.boundRoutes?.(base, authFingerprint).map(tailnetOrigin));
     for (const route of routes) {
       if (!route || route === base) continue;
       const retryUntil = this.retryAt.get(route);
@@ -342,7 +343,8 @@ export class AgentHubGatewayClient {
     const reqSignal = callerSignal ? AbortSignal.any([callerSignal, overallTimeout]) : overallTimeout;
     const connectTimeoutMs = Math.min(TAILNET_CONNECT_MS, Math.max(250, Math.floor(request.timeoutMs / 2)));
     const bodyTimeoutMs = Math.min(TAILNET_BODY_TIMEOUT_MS, Math.max(250, Math.floor(request.timeoutMs / 2)));
-    const routes = new Set(this.boundRoutes?.(base).map(tailnetOrigin));
+    const authFingerprint = this.getStatusSummary().authFingerprint;
+    const routes = new Set(this.boundRoutes?.(base, authFingerprint).map(tailnetOrigin));
 
     for (const route of routes) {
       if (!route || route === base) continue;
