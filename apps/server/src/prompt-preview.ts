@@ -10,7 +10,7 @@ import {
   SessionPromptCache,
   compileThreeTierSystemPrompt,
   computePromptConfigurationHash,
-  peekSessionPromptCache,
+  previewSessionPrompt,
   type CompileSystemPromptParams,
 } from '@osmat/harness';
 
@@ -41,14 +41,10 @@ export function resolvePreviewPrompt(params: {
 
   // Active live session: strictly read-only on `liveCache` (never write or invalidate).
   if (liveCache.has(sessionId)) {
-    let configurationHash: string;
     if (!invalidate) {
-      const peeked = peekSessionPromptCache(liveCache, sessionId, compileParams);
-      if (peeked.fromCache && peeked.prompt) return { prompt: peeked.prompt, fromCache: true };
-      configurationHash = peeked.configurationHash;
-    } else {
-      configurationHash = computePromptConfigurationHash(compileParams);
+      return previewSessionPrompt(liveCache, sessionId, compileParams);
     }
+    const configurationHash = computePromptConfigurationHash(compileParams);
     const prompt = compileThreeTierSystemPrompt({
       ...compileParams,
       previousStablePrefixHash: compileParams.previousStablePrefixHash ?? liveCache.getLastPrefixHash?.(sessionId),
