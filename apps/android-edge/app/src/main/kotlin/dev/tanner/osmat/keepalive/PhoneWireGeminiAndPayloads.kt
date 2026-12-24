@@ -373,11 +373,15 @@ internal object PhoneWireGeminiAndPayloads {
     private fun buildChatCompletionsPayload(req: PhoneDirectWireClient.AgentWireRequest): String {
         val effort = openAiEffort(req)
         val allowReasoningContent = supportsOpenAiReasoningContent(req.modelId, req.baseUrl)
+        val isReasoningModel = OPENAI_REASONING_MODEL_REGEX.containsMatchIn(stripProviderPrefix(req.modelId))
         return buildJsonObject {
             put("model", req.modelId)
             put("stream", true)
             put("stream_options", buildJsonObject { put("include_usage", true) })
             if (effort != null) put("reasoning_effort", effort)
+            if (req.maxOutputTokens > 0) {
+                put(if (isReasoningModel) "max_completion_tokens" else "max_tokens", req.maxOutputTokens)
+            }
             if (req.tools.isNotEmpty()) {
                 put("tools", buildJsonArray {
                     req.tools.forEach { t ->

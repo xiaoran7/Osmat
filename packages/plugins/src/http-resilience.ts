@@ -90,6 +90,13 @@ export function redactUrlSecretsInMessage(rawMessage: string): string {
     .replace(/(https?:\/\/|wss?:\/\/)[^@\s/]+@/gi, '$1***@');
 }
 
+export function redactSecretInErrorText(rawMessage: string, secretToRedact?: string | null): string {
+  const urlRedacted = redactUrlSecretsInMessage(rawMessage);
+  const trimmedSecret = secretToRedact?.trim() ?? '';
+  if (trimmedSecret.length < 6) return urlRedacted;
+  return urlRedacted.replaceAll(trimmedSecret, '***');
+}
+
 export function describeFetchError(err: unknown, timeoutMs?: number): FetchErrorInfo {
   const visited = new Set<unknown>();
   let cur: unknown = err;
