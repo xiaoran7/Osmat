@@ -231,8 +231,8 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     session.agent === 'codex' && session.currentTurnId);
   const canSendGoalNow = codexGoal && session.controlConnected && canSendToRunner;
 
-  const latestActionRef = useRef({ agentHub, currentTurnId: session.currentTurnId });
-  latestActionRef.current = { agentHub, currentTurnId: session.currentTurnId };
+  const latestActionRef = useRef({ agentHub, currentTurnId: session.currentTurnId, draftScopeKey });
+  latestActionRef.current = { agentHub, currentTurnId: session.currentTurnId, draftScopeKey };
 
   const dispatchPayload = useCallback(
     async (payload: AgentHubComposerSubmitPayload, steer = false) => {
@@ -256,10 +256,12 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
 
   const handleRetryOptimistic = useCallback((optId: string) => {
     setSubmission(count => count + 1);
-    const { agentHub: hub } = latestActionRef.current;
+    const { agentHub: hub, draftScopeKey: originScopeKey } = latestActionRef.current;
     const promptText = hub.activeItems.find((item) => item.optimisticId === optId)?.text;
     void hub.retryOptimisticPrompt(optId).then((accepted) => {
-      if (accepted && promptText) composerDraftHandoffRef.current?.clearIfMatches?.(promptText);
+      if (accepted && promptText) {
+        composerDraftHandoffRef.current?.clearIfMatches?.(promptText, originScopeKey);
+      }
     });
   }, []);
   const handleDismissOptimistic = useCallback((optId: string) => {

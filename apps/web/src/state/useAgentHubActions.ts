@@ -587,8 +587,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           found.runnerId, runners, activeRunner, activeSession.hostGeneration, found.retryCommand?.hostGeneration,
         );
         const onAccepted = (turnId?: string) => {
-          const draftKey = draftScope ? buildSessionDraftScopeKey(found, draftScope) : `ah:${found.runnerId}::${found.hubSessionId}`;
-          clearMatchingSessionDraft(draftKey, found.rawText ?? found.text);
+          clearMatchingSessionDraft(buildSessionDraftScopeKey(found, draftScope), found.rawText ?? found.text);
           if (found.acquireControl) {
             if (epoch === navigationEpochRef.current) {
               setControlPhase(p => p === 'interrupting' ? p : transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));

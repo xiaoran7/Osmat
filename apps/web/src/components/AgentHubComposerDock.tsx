@@ -9,7 +9,7 @@ import { isCodexGoalCommand } from '../lib/agentSlashCommands';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
-import { readScopedSessionDraft, useSharedDraft, type DraftScopeIdentity } from '../state/useSharedDraft';
+import { buildSessionDraftScopeKey, readScopedSessionDraft, useSharedDraft, type DraftScopeIdentity } from '../state/useSharedDraft';
 import { readSessionDraft, useDraftPersistence, writeSessionDraft } from '../utils/experienceContinuity';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { AgentHubComposer, type AgentHubComposerSubmitPayload } from './AgentHubComposer';
@@ -19,7 +19,7 @@ type ComposerProps = ComponentProps<typeof AgentHubComposer>;
 export interface ComposerDraftHandoff {
   flush: () => void;
   markMigrated: () => void;
-  clearIfMatches?: (submittedText: string) => void;
+  clearIfMatches?: (submittedText: string, expectedScopeKey: string) => void;
 }
 
 export interface AgentHubComposerDockProps {
@@ -86,6 +86,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     lastItem?.optimisticStatus === 'sent' && (!lastItem.turnId || session.executionState === 'connecting'));
   const turnTransition = agentHub.controlPhase === 'interrupting' ? 'stopping' : starting ? 'starting' : undefined;
 
+  const activeDraftScopeKey = buildSessionDraftScopeKey(session, draftScope);
   const sharedDraft = useSharedDraft(session, syncDrafts, promptDraft, setPromptDraft, draftScope);
   const clearSharedDraft = sharedDraft.clear;
   useDraftPersistence(sessionScopeKey, promptDraft, draftRef);
@@ -101,7 +102,8 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
           draftRef.current = '';
         }
       },
-      clearIfMatches: (submittedText: string) => {
+      clearIfMatches: (submittedText: string, expectedScopeKey: string) => {
+        if (!expectedScopeKey || expectedScopeKey !== activeDraftScopeKey) return;
         const expected = submittedText.trim();
         if (!expected || draftRef.current.trim() !== expected) return;
         draftRef.current = '';
@@ -111,7 +113,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
       },
     };
     return () => { draftHandoffRef.current = null; };
-  }, [clearSharedDraft, draftHandoffRef, sessionScopeKey]);
+  }, [activeDraftScopeKey, clearSharedDraft, draftHandoffRef, sessionScopeKey]);
   useEffect(() => () => {
     if (!migratedRef.current) writeSessionDraft(sessionScopeKey, draftRef.current);
   }, [sessionScopeKey]);
