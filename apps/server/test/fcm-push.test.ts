@@ -281,19 +281,20 @@ describe('Osmat v2.6.0 Firebase Cloud Messaging (FCM HTTP v1) push engine & rout
       body: JSON.stringify({ token: 'valid-android-fcm-device-token-r2-1234567890' }),
     });
 
-    // 1. OAuth recovers from transient UND_ERR_SOCKET on retry; FCM 401 evicts cached token
+    // 1. OAuth recovers from transient UND_ERR_SOCKET; FCM 401 evicts token, refreshes once, and retries
     const send1 = (await (
       await fetch(`${url}/v1/notifications/fcm/test`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ title: 'T1', body: 'B1' }),
       })
-    ).json()) as { ok: boolean; error?: string };
-    expect(send1.ok).toBe(false);
-    expect(send1.error).toBe('HTTP 401');
-    expect(oauthCalls).toBe(2);
+    ).json()) as { ok: boolean; sent: number; failed: number };
+    expect(send1.ok).toBe(true);
+    expect(send1.sent).toBe(1);
+    expect(send1.failed).toBe(0);
+    expect(oauthCalls).toBe(3);
 
-    // 2. Next push re-exchanges OAuth token (evicted after 401) and succeeds
+    // 2. Next push reuses the refreshed OAuth token without another exchange
     const send2 = (await (
       await fetch(`${url}/v1/notifications/fcm/test`, {
         method: 'POST',
