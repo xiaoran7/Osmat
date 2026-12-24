@@ -157,7 +157,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
                 ) : (
                   <>
                     <span className={recoveryStatus ? 'ah-opt-recovery' : 'ah-opt-failed'}>{recoveryStatus || (indeterminate
-                      ? (isEn ? 'Delivery unconfirmed. Check the conversation before resending.' : '执行结果未知，请核对对话后再决定是否重发。')
+                      ? (optimisticError || (isEn ? 'Delivery unconfirmed. Check the conversation before resending.' : '执行结果未知，请核对对话后再决定是否重发。'))
                       : optimisticError || (isEn ? 'Delivery failed' : '发送失败'))}</span>
                     {optimisticId ? (
                       <span className="ah-opt-actions">
@@ -168,7 +168,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
                         ) : null}
                         {(!recoveryStatus || !retryDisabled) && (
                           <button type="button" className="btn btn-compact btn-subtle" disabled={retryDisabled} onClick={() => onRetryOptimistic?.(optimisticId)}>
-                            {indeterminate ? (isEn ? 'Send again' : '重新发送') : (isEn ? 'Retry' : '重试')}
+                            {indeterminate ? (isEn ? 'Check & retry' : '核对并重试') : (isEn ? 'Retry' : '重试')}
                           </button>
                         )}
                         <button type="button" className="btn btn-compact btn-subtle" onClick={() => onDismissOptimistic?.(optimisticId)}>
