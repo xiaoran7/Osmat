@@ -25,10 +25,12 @@ import {
 import { killProcessTreeSafe } from './process-tree.js';
 import { controlMcpEntry } from './control-entry.js';
 import {
+  buildExternalRunnerReusedResult,
   buildHostSupervisedNotRunningResult,
   buildHostSupervisedStartBlockedResult,
   buildRunnerBindKey,
   buildRunnerPortConflictResult,
+  buildRunnerStartFailedResult,
   formatRunnerPortConflictMessage,
   isRunnerSupervisedByHost,
   KeyedSerialQueue,
@@ -36,6 +38,7 @@ import {
   resolveHostSupervisedWaitMs,
   resolveRunnerSupervisor,
   waitForHostSupervisedRunner,
+  waitForStartingRunner,
   type DesktopRunnerState,
   type DesktopRunnerStatus,
   type LocalStatusProbe,
@@ -100,6 +103,7 @@ export class AgentHubRunnerSidecarManager {
   private managedChild: ChildProcess | null = null;
   private lastError: string | null = null;
   private portOccupiedByOther = false;
+  private runnerStarting = false;
   private cachedBinPath: { at: number; value: string | null } | null = null;
   private cachedStatus: { at: number; value: DesktopRunnerStatus } | null = null;
   private statusInFlight: Promise<DesktopRunnerStatus> | null = null;
@@ -205,10 +209,6 @@ export class AgentHubRunnerSidecarManager {
       }
     }
     return out;
-  }
-
-  private readFreshestRunnerText(file: string): string | null {
-    return this.readCandidateRunnerTexts(file)[0] ?? null;
   }
 
   private extractBoundGatewayFromBinding(binding: Record<string, unknown> | null): string | null {
@@ -341,6 +341,7 @@ export class AgentHubRunnerSidecarManager {
       const liveProbe = await this.probeLocalStatusDetailed();
       const portReachable = liveProbe.reachable;
       const portConflict = !managedAlive && liveProbe.portOccupiedByOther;
+      this.runnerStarting = !managedAlive && !portReachable && !portConflict && liveProbe.starting;
       const conflictMsg = formatRunnerPortConflictMessage(this.port);
       this.portOccupiedByOther = portConflict;
       if (portConflict) {
@@ -436,12 +437,7 @@ export class AgentHubRunnerSidecarManager {
       return { ok: true, statusCode: 200, status: current, message: 'Osmat 托管的 osmat-runner 已在运行' };
     }
     if (current.state === 'external_running') {
-      return {
-        ok: true,
-        statusCode: 200,
-        status: current,
-        message: '检测到本机已有外部 Runner 在运行，已自动复用该实例',
-      };
+      return buildExternalRunnerReusedResult(current);
     }
     if (this.portOccupiedByOther || current.portOccupiedByOther) {
       const conflict = buildRunnerPortConflictResult(current);
@@ -450,6 +446,18 @@ export class AgentHubRunnerSidecarManager {
     }
     if (isRunnerSupervisedByHost()) {
       return buildHostSupervisedStartBlockedResult(current);
+    }
+    if (this.runnerStarting) {
+      return waitForStartingRunner({
+        timeoutMs: this.startupTimeoutMs,
+        probe: (ms) => this.probeLocalStatusDetailed(ms),
+        refreshStatus: () => this.getStatus(true),
+        isCancelled: () => this.isStartCancelled(gen),
+        onCancelled: () => this.abortCancelledStart(),
+        onLastError: (msg) => {
+          this.lastError = msg;
+        },
+      });
     }
     if (!current.binaryPath) {
       const msg = '未在本机找到 osmat-runner 可执行文件。请将其放在 ~/.Osmat/runner/、系统 PATH 或通过 OSMAT_RUNNER_BIN 指定路径。';
@@ -552,13 +560,7 @@ export class AgentHubRunnerSidecarManager {
     const finalStatus = await this.getStatus(true);
     const errMsg = this.lastError || stderrTail.trim() || 'agenthub-runner 启动后未在预期时间内就绪';
     this.lastError = errMsg;
-    return {
-      ok: false,
-      statusCode: 502,
-      status: { ...finalStatus, lastError: errMsg },
-      error: 'RUNNER_START_FAILED',
-      message: errMsg,
-    };
+    return buildRunnerStartFailedResult(finalStatus, errMsg);
   }
 
   public async stop(): Promise<RunnerActionResult> {
