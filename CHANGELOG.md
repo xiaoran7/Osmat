@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `AgentHubApprovalCard` 本地 `pending` 反馈遮蔽服务端确认失败长达 15 秒及只读预览会话误点"取消本轮"的问题：提交时记录基准 `approval.decision` 引用，并通过纯函数优先感知新的 `decision.status === 'failed'` 立即展示失败提示与重试按钮、停止 3 秒轮询并清理过期本地反馈（保留对同失败对象重试进入 `pending` 轮询与 15 秒兜底语义）；当 `approval.canDecline === false` 且会话未接管或处于 `releasing_control` 时禁用"取消本轮"按钮、阻止无效 `interrupt` 派发并展示中英文控制权提示（点击中途失控返回 `false` 时诚实显示失败提示而非卡死在加载态）。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
