@@ -7,6 +7,7 @@
 ## [Unreleased]
 
 - 新增模型服务商预设目录、多配置档案持久化与一键测试连接能力：新增 `apps/web/src/constants/modelProviderPresets.ts`（内置 OpenAI、Anthropic、Gemini、DeepSeek、OpenRouter、Ollama、LM Studio 与自定义 OpenAI 兼容接口的默认地址、密钥可选标记与中英提示）、`apps/server/src/model-provider-profiles.ts` 与 `apps/web/src/state/modelProviderProfiles.ts`（支持多配置档案保存、新建/编辑/复制/切换/删除，自动将既有单端点配置平滑迁移为初始激活配置且切换时互不覆盖凭据，服务端与本地持久化均对 API Key 掩码脱敏并保留同源保护）；新增 `apps/web/src/state/modelConnectionTest.ts` 与 `apps/web/src/components/ModelProviderProfileBar.tsx` 接入 `SettingsModelConfigSubView.tsx`，支持一键测试连通性与鉴权并展示毫秒级延迟与中英可操作诊断。
+- 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
