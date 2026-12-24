@@ -294,4 +294,90 @@ describe('Server model provider profiles persistence, migration & probe', () => 
       await srv.shutdown();
     }
   });
+
+  it('copies stored server-side key on same-origin duplicate via copyKeyFromProfileId without clearing active upstreamApiKey', async () => {
+    const wsDir = makeTempDir('osmat-profiles-duplicate-');
+    const srv = createOsmatServer({
+      workspaceRoot: wsDir,
+      autoStartRunner: false,
+      skipAdbProbe: true,
+    });
+
+    try {
+      const { url } = await srv.start(0, '127.0.0.1');
+
+      // Seed active profile with a real server-side API key
+      const seedRes = await fetch(`${url}/v1/product/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          modelProfiles: [
+            {
+              id: 'prof_src',
+              name: 'OpenAI Primary',
+              presetId: 'openai',
+              baseUrl: 'https://api.openai.com',
+              apiKey: 'sk-server-source-key-556677',
+              defaultModelId: 'gpt-4o',
+            },
+          ],
+          activeModelProfileId: 'prof_src',
+        }),
+      });
+      expect(seedRes.status).toBe(200);
+      const seedJson = (await seedRes.json()) as {
+        settings: { modelProfiles: Array<{ id: string; apiKey: string; hasApiKey: boolean; apiKeyMasked: string }> };
+      };
+      // Public response always returns apiKey: '' with hasApiKey: true
+      expect(seedJson.settings.modelProfiles[0]).toMatchObject({
+        id: 'prof_src',
+        apiKey: '',
+        hasApiKey: true,
+      });
+
+      // Duplicate from public profile (apiKey: '') carrying copyKeyFromProfileId -> server copies key safely
+      const dupRes = await fetch(`${url}/v1/product/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          modelProfiles: [
+            {
+              id: 'prof_src',
+              name: 'OpenAI Primary',
+              presetId: 'openai',
+              baseUrl: 'https://api.openai.com',
+              defaultModelId: 'gpt-4o',
+            },
+            {
+              id: 'prof_dup',
+              name: 'OpenAI Primary (Copy)',
+              presetId: 'openai',
+              baseUrl: 'https://api.openai.com',
+              copyKeyFromProfileId: 'prof_src',
+              defaultModelId: 'gpt-4o',
+            },
+            {
+              id: 'prof_cross_origin',
+              name: 'Cross Origin Attempt',
+              presetId: 'custom',
+              baseUrl: 'https://other.example.com',
+              copyKeyFromProfileId: 'prof_src',
+              defaultModelId: 'gpt-4o',
+            },
+          ],
+          activeModelProfileId: 'prof_dup',
+        }),
+      });
+      expect(dupRes.status).toBe(200);
+      const afterDup = srv.productStore.getSettings();
+      expect(afterDup.activeModelProfileId).toBe('prof_dup');
+      expect(afterDup.upstreamApiKey).toBe('sk-server-source-key-556677');
+      expect(afterDup.modelProfiles?.find((p) => p.id === 'prof_src')?.apiKey).toBe('sk-server-source-key-556677');
+      expect(afterDup.modelProfiles?.find((p) => p.id === 'prof_dup')?.apiKey).toBe('sk-server-source-key-556677');
+      // Origin-safe guard: cross-origin copyKeyFromProfileId must NOT leak the key
+      expect(afterDup.modelProfiles?.find((p) => p.id === 'prof_cross_origin')?.apiKey).toBe('');
+    } finally {
+      await srv.shutdown();
+    }
+  });
 });

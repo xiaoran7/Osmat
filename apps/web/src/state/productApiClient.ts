@@ -436,7 +436,16 @@ export async function updateProductSettings(
     const res = await fetchJson(resolveHubApiUrl('/v1/config'), jsonPost('POST', buildAndroidConfigUpdatePayload(patch, nextLocal)));
     if (res.ok && res.data) {
       const cfgObj = (res.data.config as Record<string, unknown> | undefined) ?? res.data;
-      const synced = normalizeProductSettings({ ...nextLocal, ...cfgObj, upstreamApiKey: '', agentHubToken: '' });
+      const synced = normalizeProductSettings({
+        ...nextLocal,
+        ...cfgObj,
+        ...(typeof cfgObj.apiBaseUrl === 'string' ? { upstreamBaseUrl: cfgObj.apiBaseUrl } : {}),
+        ...(typeof cfgObj.hasApiKey === 'boolean' ? { hasUpstreamApiKey: cfgObj.hasApiKey } : {}),
+        ...(typeof cfgObj.apiKeyMasked === 'string' ? { upstreamApiKeyMasked: cfgObj.apiKeyMasked } : {}),
+        ...(typeof cfgObj.defaultModel === 'string' ? { defaultModelId: cfgObj.defaultModel } : {}),
+        upstreamApiKey: '',
+        agentHubToken: '',
+      });
       writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(synced));
       return { ok: true, settings: synced };
     }

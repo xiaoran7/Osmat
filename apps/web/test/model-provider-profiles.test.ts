@@ -20,7 +20,9 @@ import {
   normalizeModelProviderProfiles,
   removeModelProfile,
   sanitizeProfilesForStorage,
+  toProfilePatches,
 } from '../src/state/modelProviderProfiles';
+import { buildAndroidConfigUpdatePayload } from '../src/state/productAndroidBridge';
 import { fetchProductBootstrap, updateProductSettings } from '../src/state/productApiClient';
 import { DEFAULT_PRODUCT_SETTINGS, normalizeProductSettings } from '../src/state/productSseClient';
 import type { OsmatProductStore } from '../src/types/product';
@@ -329,5 +331,71 @@ describe('Model provider presets, saved profiles, and connection test', () => {
     expect(html).toContain('Test Connection');
     expect(html).toContain('type="password"');
     expect(html).toContain('sk-a••••9999');
+  });
+
+  it('forwards modelProfiles and activeModelProfileId in buildAndroidConfigUpdatePayload for same-origin switching', () => {
+    const baseProfiles = [
+      {
+        id: 'prof_a',
+        name: 'SameOrigin A',
+        presetId: 'custom' as const,
+        baseUrl: 'https://llm.internal.example.com/v1',
+        apiKey: '',
+        hasApiKey: true,
+        apiKeyMasked: 'sk-a••••1111',
+        defaultModelId: 'model-a',
+      },
+      {
+        id: 'prof_b',
+        name: 'SameOrigin B',
+        presetId: 'custom' as const,
+        baseUrl: 'https://llm.internal.example.com/v1',
+        apiKey: '',
+        hasApiKey: false,
+        apiKeyMasked: '',
+        defaultModelId: 'model-b',
+      },
+    ];
+    const switched = mergeLocalProfilesPatch(baseProfiles, undefined, 'prof_b');
+    const nextLocal = normalizeProductSettings({
+      ...DEFAULT_PRODUCT_SETTINGS,
+      modelProfiles: switched.modelProfiles,
+      activeModelProfileId: switched.activeModelProfileId,
+      upstreamBaseUrl: switched.activeProfile?.baseUrl ?? '',
+      defaultModelId: switched.activeProfile?.defaultModelId ?? '',
+    });
+    const payload = buildAndroidConfigUpdatePayload({ activeModelProfileId: 'prof_b' }, nextLocal);
+    expect(payload.activeModelProfileId).toBe('prof_b');
+    expect(payload.apiBaseUrl).toBe('https://llm.internal.example.com/v1');
+    expect(payload.defaultModel).toBe('model-b');
+    expect(payload.apiKey).toBeUndefined();
+  });
+
+  it('preserves hasApiKey/apiKeyMasked and emits copyKeyFromProfileId when duplicating a server public profile (apiKey: "", hasApiKey: true)', () => {
+    const publicProfiles = [
+      {
+        id: 'prof_srv_a',
+        name: 'OpenAI Server',
+        presetId: 'openai' as const,
+        baseUrl: 'https://api.openai.com',
+        apiKey: '',
+        hasApiKey: true,
+        apiKeyMasked: 'sk-o••••8888',
+        defaultModelId: 'gpt-4o',
+      },
+    ];
+    const { profiles: nextList, duplicated } = duplicateModelProfile(publicProfiles, 'prof_srv_a', true);
+    expect(duplicated).not.toBeNull();
+    expect(duplicated!.apiKey).toBe('');
+    expect(duplicated!.hasApiKey).toBe(true);
+    expect(duplicated!.apiKeyMasked).toBe('sk-o••••8888');
+
+    const overrides = new Map<string, { copyKeyFromProfileId?: string }>([
+      [duplicated!.id, { copyKeyFromProfileId: 'prof_srv_a' }],
+    ]);
+    const patches = toProfilePatches(nextList, overrides);
+    const dupPatch = patches.find((p) => p.id === duplicated!.id);
+    expect(dupPatch?.copyKeyFromProfileId).toBe('prof_srv_a');
+    expect(dupPatch?.apiKey).toBeUndefined();
   });
 });

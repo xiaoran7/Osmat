@@ -215,8 +215,12 @@ export function SettingsModelConfigSubView({
     busyRef.current = true;
     setBusy(true);
     try {
+      const keyOverrides = new Map<string, { copyKeyFromProfileId?: string }>();
+      if (!duplicated.apiKey.trim()) {
+        keyOverrides.set(duplicated.id, { copyKeyFromProfileId: sourceId });
+      }
       const saved = await store.updateSettings({
-        modelProfiles: toProfilePatches(nextList),
+        modelProfiles: toProfilePatches(nextList, keyOverrides),
         activeModelProfileId: duplicated.id,
       });
       if (!saved) return;

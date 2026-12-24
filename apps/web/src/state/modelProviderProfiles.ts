@@ -30,6 +30,7 @@ export interface ModelProviderProfilePatch {
   baseUrl: string;
   apiKey?: string;
   clearApiKey?: boolean;
+  copyKeyFromProfileId?: string;
   defaultModelId: string;
 }
 
@@ -214,8 +215,12 @@ export function duplicateModelProfile(
     presetId: source.presetId,
     baseUrl: source.baseUrl,
     apiKey: source.apiKey,
-    hasApiKey: Boolean(source.apiKey.trim()),
-    apiKeyMasked: source.apiKey.trim() ? maskLocalApiKey(source.apiKey) : '',
+    hasApiKey: source.hasApiKey || Boolean(source.apiKey.trim()),
+    apiKeyMasked: source.apiKey.trim()
+      ? maskLocalApiKey(source.apiKey)
+      : source.hasApiKey
+        ? source.apiKeyMasked
+        : '',
     defaultModelId: source.defaultModelId,
     updatedAt: new Date().toISOString(),
   };
@@ -240,7 +245,7 @@ export function removeModelProfile(
 
 export function toProfilePatches(
   profiles: ReadonlyArray<ModelProviderProfile>,
-  overrides?: Map<string, { apiKey?: string; clearApiKey?: boolean }>,
+  overrides?: Map<string, { apiKey?: string; clearApiKey?: boolean; copyKeyFromProfileId?: string }>,
 ): ModelProviderProfilePatch[] {
   return profiles.map((p) => {
     const ov = overrides?.get(p.id);
@@ -256,7 +261,9 @@ export function toProfilePatches(
           ? { apiKey: ov.apiKey }
           : p.apiKey.trim()
             ? { apiKey: p.apiKey.trim() }
-            : {}),
+            : ov?.copyKeyFromProfileId?.trim()
+              ? { copyKeyFromProfileId: ov.copyKeyFromProfileId.trim() }
+              : {}),
     };
   });
 }
@@ -271,11 +278,19 @@ export function mergeLocalProfilesPatch(
   const merged: ModelProviderProfile[] = incoming
     ? incoming.map((item) => {
         const prev = prevById.get(item.id);
+        const copySrc =
+          !prev && typeof item.copyKeyFromProfileId === 'string' && item.copyKeyFromProfileId.trim()
+            ? prevById.get(item.copyKeyFromProfileId.trim())
+            : undefined;
         const clear = item.clearApiKey === true;
         const explicitKey = typeof item.apiKey === 'string' && item.apiKey.trim() ? item.apiKey.trim() : '';
-        const apiKey = clear ? '' : explicitKey || prev?.apiKey || '';
-        const hasApiKey = clear ? false : Boolean(apiKey || prev?.hasApiKey);
-        const apiKeyMasked = clear ? '' : apiKey ? maskLocalApiKey(apiKey) : (prev?.apiKeyMasked ?? '');
+        const apiKey = clear ? '' : explicitKey || prev?.apiKey || copySrc?.apiKey || '';
+        const hasApiKey = clear ? false : Boolean(apiKey || prev?.hasApiKey || copySrc?.hasApiKey);
+        const apiKeyMasked = clear
+          ? ''
+          : apiKey
+            ? maskLocalApiKey(apiKey)
+            : (prev?.apiKeyMasked || copySrc?.apiKeyMasked || '');
         return {
           id: item.id,
           name: item.name.trim() || prev?.name || 'Provider',

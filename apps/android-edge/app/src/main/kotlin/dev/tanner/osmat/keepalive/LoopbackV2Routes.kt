@@ -13,6 +13,7 @@ import dev.tanner.osmat.privilege.ShizukuStepExecutor
 import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
 import dev.tanner.osmat.push.OsmatPushManager
 import dev.tanner.osmat.security.BiometricGuard
+import dev.tanner.osmat.security.GatewayModelProfiles
 import dev.tanner.osmat.security.NotificationOwnerHandoff
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.coroutines.runBlocking
@@ -483,6 +484,8 @@ internal class LoopbackV2Routes(
                     defaultModel = body["defaultModel"].strOrNull(),
                     startInstruction = body["startInstruction"].strOrNull(),
                     clearApiKey = body["clearApiKey"].boolOrNull() == true,
+                    modelProfiles = GatewayModelProfiles.parsePatchesFromJson(body["modelProfiles"]),
+                    activeModelProfileId = body["activeModelProfileId"].strOrNull(),
                 ).toPublicJson()
                 magpieClient?.clearDashboardCache()
                 respond(200, buildJsonObject { put("ok", true); put("config", saved); for ((k, v) in saved) put(k, v) }.toString())

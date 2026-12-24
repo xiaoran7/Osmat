@@ -34,6 +34,7 @@ export interface ModelProviderProfilePatch {
   baseUrl?: string;
   apiKey?: string;
   clearApiKey?: boolean;
+  copyKeyFromProfileId?: string;
   defaultModelId?: string;
   updatedAt?: string;
 }
@@ -205,6 +206,13 @@ export function mergeModelProfilesPatch(params: {
       // Origin-safe preservation: keep saved key when endpoint origin is unchanged
       const sameOrigin = !prev?.baseUrl || params.extractOrigin(prev.baseUrl) === params.extractOrigin(baseUrl);
       apiKey = sameOrigin ? prevKey : '';
+    } else if (typeof item.copyKeyFromProfileId === 'string' && cleanLine(item.copyKeyFromProfileId)) {
+      const source = existingById.get(cleanLine(item.copyKeyFromProfileId));
+      const sourceKey = source?.apiKey ?? '';
+      if (sourceKey) {
+        const sameOrigin = !source?.baseUrl || params.extractOrigin(source.baseUrl) === params.extractOrigin(baseUrl);
+        apiKey = sameOrigin ? sourceKey : '';
+      }
     }
 
     next.push({
@@ -280,6 +288,9 @@ export function parseModelProfilesPatchFromBody(body: Record<string, unknown>): 
         ...(typeof rec.baseUrl === 'string' ? { baseUrl: rec.baseUrl } : {}),
         ...(typeof rec.apiKey === 'string' ? { apiKey: rec.apiKey } : {}),
         ...(rec.clearApiKey === true ? { clearApiKey: true } : {}),
+        ...(typeof rec.copyKeyFromProfileId === 'string' && cleanLine(rec.copyKeyFromProfileId)
+          ? { copyKeyFromProfileId: cleanLine(rec.copyKeyFromProfileId) }
+          : {}),
         ...(typeof rec.defaultModelId === 'string' ? { defaultModelId: rec.defaultModelId } : {}),
       });
     }

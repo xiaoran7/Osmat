@@ -86,12 +86,16 @@ class SecureConfigStore private constructor(
         val hasAgentHubAuth: Boolean = false,
         val agentHubTokenMasked: String = "",
         val agentHubAuthFingerprint: String = "",
+        val modelProfiles: List<StoredModelProfile> = emptyList(),
+        val activeModelProfileId: String = "",
     ) {
         fun toPublicJson(): JsonObject = buildJsonObject {
             put("apiBaseUrl", apiBaseUrl); put("hasApiKey", apiKey.isNotBlank()); put("apiKeyMasked", maskApiKey(apiKey))
             put("wireProtocol", wireProtocol); put("defaultModel", defaultModel); put("startInstruction", startInstruction)
             put("agentHubBaseUrl", agentHubBaseUrl); put("hasAgentHubAuth", hasAgentHubAuth); put("agentHubTokenMasked", agentHubTokenMasked)
             put("agentHubAuthFingerprint", agentHubAuthFingerprint)
+            put("modelProfiles", GatewayModelProfiles.toPublicProfilesJson(modelProfiles, ::maskApiKey))
+            put("activeModelProfileId", activeModelProfileId)
         }
     }
 
@@ -263,6 +267,10 @@ class SecureConfigStore private constructor(
             putSecret(KEY_LEGACY_DEFAULT_CLEANED, "true")
         }
         val hub = getAgentHubConfig()
+        val (profiles, activeId) = GatewayModelProfiles.normalizeProfiles(
+            GatewayModelProfiles.decodeStoredProfiles(getSecret(KEY_MODEL_PROFILES)),
+            getSecret(KEY_ACTIVE_MODEL_PROFILE_ID), rawUrl, rawKey, rawModel,
+        )
         return StandaloneGatewayConfig(
             apiBaseUrl = rawUrl.ifEmpty { DEFAULT_API_BASE_URL },
             apiKey = rawKey,
@@ -273,8 +281,13 @@ class SecureConfigStore private constructor(
             hasAgentHubAuth = hub.token.isNotBlank() || hub.cookie.isNotBlank(),
             agentHubTokenMasked = maskApiKey(hub.token.ifBlank { hub.cookie }),
             agentHubAuthFingerprint = computeAgentHubAuthFingerprint(hub.token, hub.cookie),
+            modelProfiles = profiles,
+            activeModelProfileId = activeId,
         )
     }
+
+    fun resolveProfileApiKeyForProbe(profileId: String?, effectiveBase: String): String? =
+        GatewayModelProfiles.resolveProfileApiKeyForProbe(getGatewayConfig().modelProfiles, profileId, effectiveBase)
 
     fun getAgentHubConfig(): AgentHubGatewayConfig = AgentHubGatewayConfig(
         baseUrl = getSecret(KEY_AGENTHUB_BASE_URL)?.trim().orEmpty(),
@@ -415,43 +428,44 @@ class SecureConfigStore private constructor(
     }
 
     fun saveGatewayConfig(
-        apiBaseUrl: String? = null,
-        apiKey: String? = null,
-        wireProtocol: String? = null,
-        defaultModel: String? = null,
-        startInstruction: String? = null,
-        clearApiKey: Boolean = false,
+        apiBaseUrl: String? = null, apiKey: String? = null, wireProtocol: String? = null,
+        defaultModel: String? = null, startInstruction: String? = null, clearApiKey: Boolean = false,
+        modelProfiles: List<ModelProfilePatch>? = null, activeModelProfileId: String? = null,
     ): StandaloneGatewayConfig = synchronized(configLock) {
         putSecret(KEY_LEGACY_DEFAULT_CLEANED, "true")
         val prevPrimaryBase = getSecret(KEY_API_BASE_URL)?.trim().orEmpty()
-        val originChanged = hasOriginChanged(KEY_API_BASE_URL, apiBaseUrl)
-        val effKey = unmaskedSecret(apiKey)
-        if (originChanged) {
-            val magpieCfg = readMagpiePluginConfigUnlocked()
-            val nextPrimaryBase = apiBaseUrl?.trim().orEmpty()
-            val oldPrimaryOrigin = HttpOriginGuard.extractNormalizedOrigin(prevPrimaryBase)
-            val prevMagpieOrigin = HttpOriginGuard.extractNormalizedOrigin(
-                resolveEffectiveMagpieUrl(magpieCfg.reusePrimaryEndpoint, magpieCfg.baseUrl, prevPrimaryBase),
-            )
-            val nextMagpieOrigin = HttpOriginGuard.extractNormalizedOrigin(
-                resolveEffectiveMagpieUrl(magpieCfg.reusePrimaryEndpoint, magpieCfg.baseUrl, nextPrimaryBase),
-            )
-            val boundToOldPrimary = (magpieCfg.reusePrimaryEndpoint && magpieCfg.baseUrl.isBlank()) ||
-                (oldPrimaryOrigin.isNotEmpty() && magpieCfg.credentialOrigin == oldPrimaryOrigin) ||
-                prevMagpieOrigin != nextMagpieOrigin
-            if (boundToOldPrimary) {
-                removeSecret(KEY_MAGPIE_API_KEY)
-                removeSecret(KEY_MAGPIE_CF_ID)
-                removeSecret(KEY_MAGPIE_CF_SECRET)
-                removeSecret(KEY_MAGPIE_CREDENTIAL_ORIGIN)
+        fun handleOriginChange(nextBase: String): Boolean {
+            val changed = prevPrimaryBase.isNotEmpty() && !HttpOriginGuard.isSameOrigin(prevPrimaryBase, nextBase)
+            val m = if (changed) readMagpiePluginConfigUnlocked() else null
+            if (m != null && GatewayModelProfiles.shouldClearBoundMagpieCredentials(prevPrimaryBase, nextBase, m.reusePrimaryEndpoint, m.baseUrl, m.credentialOrigin)) {
+                removeSecret(KEY_MAGPIE_API_KEY); removeSecret(KEY_MAGPIE_CF_ID); removeSecret(KEY_MAGPIE_CF_SECRET); removeSecret(KEY_MAGPIE_CREDENTIAL_ORIGIN)
             }
+            return changed
         }
+        if (modelProfiles != null || activeModelProfileId != null) {
+            GatewayModelProfiles.applyProfileGatewaySave(
+                getGatewayConfig(), modelProfiles, activeModelProfileId, wireProtocol, startInstruction,
+                DEFAULT_WIRE_PROTOCOL, DEFAULT_MODEL_ID, ::putSecret, ::removeSecret, ::handleOriginChange,
+                KEY_MODEL_PROFILES, KEY_ACTIVE_MODEL_PROFILE_ID, KEY_API_BASE_URL, KEY_API_KEY,
+                KEY_WIRE_PROTOCOL, KEY_DEFAULT_MODEL, KEY_START_INSTRUCTION,
+            )
+            return@synchronized getGatewayConfig()
+        }
+        val originChanged = if (apiBaseUrl != null) handleOriginChange(apiBaseUrl.trim()) else false
+        val effKey = unmaskedSecret(apiKey)
         apiBaseUrl?.let { putSecret(KEY_API_BASE_URL, it.trim()) }
         updateSecretField(KEY_API_KEY, effKey, clearApiKey || (originChanged && effKey.isNullOrBlank()))
         if (wireProtocol != null) putSecret(KEY_WIRE_PROTOCOL, wireProtocol.trim().ifEmpty { DEFAULT_WIRE_PROTOCOL })
         else if (originChanged) putSecret(KEY_WIRE_PROTOCOL, DEFAULT_WIRE_PROTOCOL)
         defaultModel?.let { putSecret(KEY_DEFAULT_MODEL, it.trim().ifEmpty { DEFAULT_MODEL_ID }) }
         startInstruction?.let { putSecret(KEY_START_INSTRUCTION, it.take(4_000)) }
+        if (apiBaseUrl != null || apiKey != null || defaultModel != null || clearApiKey) {
+            val (synced, activeId) = GatewayModelProfiles.syncLegacyEndpointIntoProfiles(
+                GatewayModelProfiles.decodeStoredProfiles(getSecret(KEY_MODEL_PROFILES)), getSecret(KEY_ACTIVE_MODEL_PROFILE_ID).orEmpty(),
+                getSecret(KEY_API_BASE_URL).orEmpty(), getSecret(KEY_API_KEY).orEmpty(), getSecret(KEY_DEFAULT_MODEL).orEmpty(),
+            )
+            putSecret(KEY_MODEL_PROFILES, GatewayModelProfiles.encodeStoredProfiles(synced)); putSecret(KEY_ACTIVE_MODEL_PROFILE_ID, activeId)
+        }
         getGatewayConfig()
     }
 
@@ -673,6 +687,8 @@ class SecureConfigStore private constructor(
         private const val KEY_WIRE_PROTOCOL = "gateway_wire_protocol"
         private const val KEY_DEFAULT_MODEL = "gateway_default_model"
         private const val KEY_START_INSTRUCTION = "gateway_start_instruction"
+        private const val KEY_MODEL_PROFILES = "gateway_model_profiles_v1"
+        private const val KEY_ACTIVE_MODEL_PROFILE_ID = "gateway_active_model_profile_id"
         private const val KEY_AGENTHUB_BASE_URL = "agenthub_base_url"
         private const val KEY_AGENTHUB_TOKEN = "agenthub_token"
         private const val KEY_AGENTHUB_COOKIE = "agenthub_cookie"
