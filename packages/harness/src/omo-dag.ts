@@ -189,11 +189,6 @@ export function advanceDagFrontier(
   const byId = new Map<string, DagNodeState>();
   for (const node of next) {
     byId.set(node.id, node);
-  }
-
-  let activeResidents = 0;
-
-  for (const node of next) {
     if (
       node.status === 'completed' ||
       node.status === 'escalated' ||
@@ -201,8 +196,30 @@ export function advanceDagFrontier(
       node.status === 'skipped'
     ) {
       node.residency = 'persisted_only';
-      continue;
     }
+  }
+
+  let skippedChanged = true;
+  while (skippedChanged) {
+    skippedChanged = false;
+    for (const node of next) {
+      if (node.status !== 'pending' && node.status !== 'ready') {
+        continue;
+      }
+      const hasFailedDep = node.dependsOn.some((depId) => {
+        const dep = byId.get(depId);
+        return dep?.status === 'failed' || dep?.status === 'skipped';
+      });
+      if (hasFailedDep) {
+        node.status = 'skipped';
+        node.residency = 'persisted_only';
+        skippedChanged = true;
+      }
+    }
+  }
+
+  let activeResidents = 0;
+  for (const node of next) {
     if (node.status === 'running') {
       node.residency = 'resident';
       activeResidents += 1;
@@ -211,15 +228,6 @@ export function advanceDagFrontier(
 
   for (const node of next) {
     if (node.status !== 'pending' && node.status !== 'ready') {
-      continue;
-    }
-    const hasFailedDep = node.dependsOn.some((depId) => {
-      const dep = byId.get(depId);
-      return dep?.status === 'failed' || dep?.status === 'skipped';
-    });
-    if (hasFailedDep) {
-      node.status = 'skipped';
-      node.residency = 'persisted_only';
       continue;
     }
 
@@ -240,6 +248,76 @@ export function advanceDagFrontier(
       activeResidents += 1;
     } else {
       node.residency = 'queued';
+    }
+  }
+
+  return next;
+}
+
+/**
+ * Transitions all non-terminal DAG nodes into terminal statuses and releases residency
+ * (`persisted_only`) when an orchestration run finishes, fails, or aborts.
+ */
+export function finalizeDagNodes(
+  nodes: DagNodeState[],
+  outcome: 'completed' | 'failed' | 'aborted'
+): DagNodeState[] {
+  const next = cloneDagNodes(nodes);
+  for (const node of next) {
+    if (
+      node.status === 'completed' ||
+      node.status === 'escalated' ||
+      node.status === 'failed' ||
+      node.status === 'skipped'
+    ) {
+      node.residency = 'persisted_only';
+      continue;
+    }
+    if (outcome === 'completed') {
+      node.status = 'completed';
+    } else {
+      node.status = node.status === 'running' ? 'failed' : 'skipped';
+    }
+    node.residency = 'persisted_only';
+  }
+  return next;
+}
+
+/**
+ * Restores transitively skipped downstream nodes reachable from `rootId` back to
+ * `pending` / `queued` when recovering from a partial upstream failure.
+ */
+export function unskipDownstreamDagNodes(
+  nodes: DagNodeState[],
+  rootId: string
+): DagNodeState[] {
+  const next = cloneDagNodes(nodes);
+  const dependentsById = new Map<string, DagNodeState[]>();
+  for (const node of next) {
+    for (const depId of node.dependsOn) {
+      const list = dependentsById.get(depId);
+      if (list) {
+        list.push(node);
+      } else {
+        dependentsById.set(depId, [node]);
+      }
+    }
+  }
+
+  const visited = new Set<string>([rootId]);
+  const queue: string[] = [rootId];
+  while (queue.length > 0) {
+    const currentId = queue.shift()!;
+    const children = dependentsById.get(currentId);
+    if (!children) continue;
+    for (const child of children) {
+      if (visited.has(child.id)) continue;
+      visited.add(child.id);
+      if (child.status === 'skipped') {
+        child.status = 'pending';
+        child.residency = 'queued';
+      }
+      queue.push(child.id);
     }
   }
 

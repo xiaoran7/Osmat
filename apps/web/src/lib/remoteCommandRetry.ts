@@ -119,6 +119,11 @@ export function classifyRemoteCommandResult<TData extends {
     const errorCode = receipt?.code || 'command_rejected';
     return { ...result, ok: false, errorCode, errorMessage: formatRemoteErrorCode(errorCode), outcome: 'failed', clientCmdId };
   }
+  if (command.action === 'resolve_approval' &&
+      ((result.data?.hub_session_id && result.data.hub_session_id !== hubSessionId) ||
+       (receipt?.status === 'accepted' && (!command.approval_id || receipt.result?.approval_id !== command.approval_id)))) {
+    return { ...result, ok: false, data: null, errorCode: 'approval_unconfirmed', errorMessage: '工作站尚未确认审批送达', outcome: 'failed', clientCmdId };
+  }
   if (command.action === 'answer_question' &&
       (!command.question_id || deliveredQuestionId(receipt?.status, receipt?.result) !== command.question_id ||
        (result.data?.hub_session_id && result.data.hub_session_id !== hubSessionId))) {
@@ -212,6 +217,35 @@ export function canApplyTurnStart(
   if (session.hostGeneration && session.hostGeneration !== generation) return false;
   if (session.currentTurnId) return session.currentTurnId === turnId;
   return (session.bindingStateAtMs ?? 0) <= startedAt;
+}
+
+export function canInterruptAfterStart(
+  session: RemoteSessionInfo | undefined,
+  generation: string,
+  requestedAt: number,
+  started: Pick<Awaited<ReturnType<typeof dispatchRemoteCommand>>, 'ok' | 'status' | 'data'>,
+): boolean {
+  if (!session) return started.ok;
+  if (session.hostGeneration && session.hostGeneration !== generation) return false;
+  if (session.executionState === 'releasing_control') return false;
+  if (!started.ok) return Boolean(session.currentTurnId?.trim());
+  const turnId = started.data?.receipt?.result?.turn?.id;
+  if (started.status === 202 && !turnId) return true;
+  return canApplyTurnStart(session, generation, requestedAt, turnId);
+}
+
+export function hasPendingAsyncStart(
+  session: Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId' | 'executionState'>,
+  prompts: ReadonlyArray<Pick<OptimisticRemotePrompt, 'runnerId' | 'hubSessionId' | 'status' | 'turnId'>>,
+): boolean {
+  if (session.executionState === 'releasing_control') return false;
+  return prompts.some(
+    (p) =>
+      p.runnerId === session.runnerId &&
+      p.hubSessionId === session.hubSessionId &&
+      p.status === 'sent' &&
+      (!p.turnId || session.executionState === 'connecting'),
+  );
 }
 
 export function applyDispatchOutcomeToOptimisticPrompt(
@@ -364,6 +398,74 @@ export function buildSendPromptCommand(opts: {
 
 export function isUnknownOutcomeError(errorCode?: string): boolean {
   return errorCode === 'command_outcome_unknown' || errorCode === 'indeterminate';
+}
+
+type ApprovalDispatchOutcome = 'confirmed' | 'pending' | 'already_resolved' | false;
+
+function approvalDecisionKey(key: string, approved: boolean): string {
+  return `${key}:${approved ? 'allow' : 'decline'}`;
+}
+
+export function getOrCreateApprovalCmdId(
+  cmdIds: Map<string, string>,
+  key: string,
+  approved: boolean,
+  createId: () => string,
+): string {
+  const decisionKey = approvalDecisionKey(key, approved);
+  const existing = cmdIds.get(decisionKey);
+  if (existing) return existing;
+  const created = createId();
+  cmdIds.set(decisionKey, created);
+  return created;
+}
+
+function clearApprovalCmdIds(cmdIds: Map<string, string>, key: string, approved?: boolean): void {
+  if (approved === undefined) {
+    cmdIds.delete(approvalDecisionKey(key, true));
+    cmdIds.delete(approvalDecisionKey(key, false));
+    return;
+  }
+  cmdIds.delete(approvalDecisionKey(key, approved));
+}
+
+interface ApprovalSettlement {
+  outcome: ApprovalDispatchOutcome;
+  succeeded: boolean;
+  tactile: 'tick' | 'light' | 'confirm' | 'reject';
+  removeApproval: boolean;
+  toast?: string;
+}
+
+function classifyApprovalDispatchResult(
+  res: Pick<Awaited<ReturnType<typeof dispatchRemoteCommand>>, 'ok' | 'data' | 'errorCode'>,
+): ApprovalDispatchOutcome {
+  if (res.errorCode === 'approval_not_pending') return 'already_resolved';
+  if (res.ok) return res.data?.receipt?.status === 'accepted' ? 'confirmed' : 'pending';
+  if (isUnknownOutcomeError(res.errorCode)) return 'pending';
+  return false;
+}
+
+export function settleApprovalDispatch(
+  cmdIds: Map<string, string>,
+  key: string,
+  approved: boolean,
+  res: Pick<Awaited<ReturnType<typeof dispatchRemoteCommand>>, 'ok' | 'data' | 'errorCode'>,
+): ApprovalSettlement {
+  const outcome = classifyApprovalDispatchResult(res);
+  if (outcome === 'pending') {
+    return { outcome, succeeded: true, tactile: 'tick', removeApproval: false };
+  }
+  if (outcome === 'already_resolved') {
+    clearApprovalCmdIds(cmdIds, key);
+    return { outcome, succeeded: true, tactile: 'light', removeApproval: true, toast: '该审批已在其他端处理或已失效' };
+  }
+  if (outcome === 'confirmed') {
+    clearApprovalCmdIds(cmdIds, key);
+    return { outcome, succeeded: true, tactile: approved ? 'confirm' : 'light', removeApproval: true };
+  }
+  clearApprovalCmdIds(cmdIds, key, approved);
+  return { outcome: false, succeeded: false, tactile: 'reject', removeApproval: false };
 }
 
 export function promptWithReceipt(

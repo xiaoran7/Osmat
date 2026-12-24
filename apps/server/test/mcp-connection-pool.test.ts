@@ -1,12 +1,14 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   configureLocalMcpPool,
   disposeLocalMcpPool,
   getLocalMcpPoolStats,
   invokeLocalMcpServer,
+  loadLocalMcpServers,
   type LocalMcpServerConfig,
 } from '../src/mcp-client.js';
 
@@ -51,6 +53,7 @@ function writeTestStdioServer(dir: string, filename = 'pool-mcp.mjs'): string {
       '    const respond = () => {',
       '      const payload = {',
       '        pid: process.pid,',
+      '        cwd: process.cwd(),',
       '        initCount,',
       '        callCount,',
       '        tag: args.tag ?? null,',
@@ -70,6 +73,7 @@ function writeTestStdioServer(dir: string, filename = 'pool-mcp.mjs'): string {
 
 function parseToolPayload(res: { ok: boolean; result?: unknown }): {
   pid: number;
+  cwd?: string;
   initCount: number;
   callCount: number;
   tag: string | null;
@@ -499,5 +503,265 @@ describe('Managed Persistent MCP Connection Pool & HTTP Session Cache', () => {
     expect(getLocalMcpPoolStats().stdioCount).toBe(2);
     const pid1 = parseToolPayload(r1).pid;
     await expect.poll(() => isPidAlive(pid1), { timeout: 2000 }).toBe(false);
+  });
+
+  it('isolates project stdio cwd per workspace without changing home server cwd', async () => {
+    const root = makeTempDir('osmat-mcp-cwd-');
+    const homeA = join(root, 'home-a');
+    const projA = join(root, 'proj-a');
+    const projB = join(root, 'proj-b');
+    const subB = join(projB, 'sub');
+    mkdirSync(homeA, { recursive: true });
+    mkdirSync(join(projA, '.Osmat'), { recursive: true });
+    mkdirSync(join(projB, '.Osmat'), { recursive: true });
+    mkdirSync(subB, { recursive: true });
+    const script = writeTestStdioServer(root);
+
+    writeFileSync(
+      join(homeA, 'mcp.json'),
+      JSON.stringify({ mcpServers: { homeSrv: { command: process.execPath, args: [script] } } }),
+      'utf8',
+    );
+    writeFileSync(
+      join(projA, '.Osmat', 'mcp.json'),
+      JSON.stringify({ mcpServers: { worker: { command: process.execPath, args: [script] } } }),
+      'utf8',
+    );
+    writeFileSync(
+      join(projB, '.Osmat', 'mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          worker: { command: process.execPath, args: [script] },
+          relWorker: { command: process.execPath, args: [script], cwd: './sub' },
+        },
+      }),
+      'utf8',
+    );
+
+    const serversA = loadLocalMcpServers({ osmatHomeDir: homeA, workspaceRoot: projA });
+    const serversB = loadLocalMcpServers({ osmatHomeDir: homeA, workspaceRoot: projB });
+    expect(serversA.find((s) => s.name === 'homeSrv')?.cwd).toBeUndefined();
+    const workerA = serversA.find((s) => s.name === 'worker')!;
+    const workerB = serversB.find((s) => s.name === 'worker')!;
+    const relWorkerB = serversB.find((s) => s.name === 'relWorker')!;
+    expect(workerA.cwd).toBe(resolve(projA));
+    expect(workerB.cwd).toBe(resolve(projB));
+    expect(relWorkerB.cwd).toBe(resolve(subB));
+
+    const [resA, resB] = await Promise.all([
+      invokeLocalMcpServer(workerA, 'tools/call', { name: 'probe', arguments: {} }),
+      invokeLocalMcpServer(workerB, 'tools/call', { name: 'probe', arguments: {} }),
+    ]);
+    expect(resA.ok && resB.ok).toBe(true);
+    const dataA = parseToolPayload(resA);
+    const dataB = parseToolPayload(resB);
+    expect(dataA.pid).not.toBe(dataB.pid);
+    expect(realpathSync(dataA.cwd!)).toBe(realpathSync(projA));
+    expect(realpathSync(dataB.cwd!)).toBe(realpathSync(projB));
+    expect(getLocalMcpPoolStats().stdioCount).toBe(2);
+  });
+
+  it('evicts disabled or removed stdio and HTTP servers immediately without harming other active scopes', async () => {
+    const root = makeTempDir('osmat-mcp-evict-');
+    const homeA = join(root, 'home-a');
+    const homeB = join(root, 'home-b');
+    const projA = join(root, 'proj-a');
+    const projB = join(root, 'proj-b');
+    mkdirSync(homeA, { recursive: true });
+    mkdirSync(homeB, { recursive: true });
+    mkdirSync(join(projA, '.Osmat'), { recursive: true });
+    mkdirSync(join(projB, '.Osmat'), { recursive: true });
+    const script = writeTestStdioServer(root);
+
+    const deletedSessions: string[] = [];
+    let sessionSeq = 0;
+    const httpSrv = createServer((req, res) => {
+      const sid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'] : '';
+      if (req.method === 'DELETE') {
+        if (sid) deletedSessions.push(sid);
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as { id?: number; method?: string };
+        if (body.method === 'initialize') {
+          const nextSid = `evict-sid-${++sessionSeq}`;
+          res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': nextSid });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26' } }));
+          return;
+        }
+        if (body.method === 'notifications/initialized') {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: sid || 'ok' }] } }));
+      });
+    });
+    await new Promise<void>((r) => httpSrv.listen(0, '127.0.0.1', r));
+    const addr = httpSrv.address();
+    const httpUrl = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}/mcp`;
+
+    try {
+      writeFileSync(join(homeA, 'mcp.json'), JSON.stringify({ mcpServers: { sharedHttp: { url: httpUrl } } }), 'utf8');
+      writeFileSync(join(homeB, 'mcp.json'), JSON.stringify({ mcpServers: { sharedHttp: { url: httpUrl } } }), 'utf8');
+      writeFileSync(
+        join(projA, '.Osmat', 'mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            projStdio: { command: process.execPath, args: [script] },
+            projHttp: { url: httpUrl, headers: { 'x-proj': 'a' } },
+          },
+        }),
+        'utf8',
+      );
+      writeFileSync(join(projB, '.Osmat', 'mcp.json'), JSON.stringify({ mcpServers: {} }), 'utf8');
+
+      const listA = loadLocalMcpServers({ osmatHomeDir: homeA, workspaceRoot: projA });
+      const listB = loadLocalMcpServers({ osmatHomeDir: homeB, workspaceRoot: projB });
+      const stdioRes = await invokeLocalMcpServer(listA.find((s) => s.name === 'projStdio')!, 'tools/call', { name: 'probe', arguments: {} });
+      const projHttpRes = await invokeLocalMcpServer(listA.find((s) => s.name === 'projHttp')!, 'tools/call', { name: 'ping', arguments: {} });
+      const sharedRes = await invokeLocalMcpServer(listB.find((s) => s.name === 'sharedHttp')!, 'tools/call', { name: 'ping', arguments: {} });
+      expect(stdioRes.ok && projHttpRes.ok && sharedRes.ok).toBe(true);
+      const stdioPid = parseToolPayload(stdioRes).pid;
+      expect(getLocalMcpPoolStats()).toEqual({ stdioCount: 1, httpCount: 2 });
+
+      // Disable all three in projA -> projStdio & projHttp evict immediately, sharedHttp stays alive for projB
+      writeFileSync(
+        join(projA, '.Osmat', 'mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            projStdio: { disabled: true },
+            projHttp: { enabled: false },
+            sharedHttp: { disabled: true },
+          },
+        }),
+        'utf8',
+      );
+      expect(loadLocalMcpServers({ osmatHomeDir: homeA, workspaceRoot: projA })).toEqual([]);
+      expect(getLocalMcpPoolStats()).toEqual({ stdioCount: 0, httpCount: 1 });
+      await expect.poll(() => isPidAlive(stdioPid), { timeout: 2000 }).toBe(false);
+      await expect.poll(() => deletedSessions, { timeout: 2000 }).toEqual(['evict-sid-1']);
+
+      // Remove sharedHttp from homeB -> last scope reference gone, evicts immediately with DELETE
+      writeFileSync(join(homeB, 'mcp.json'), JSON.stringify({ mcpServers: {} }), 'utf8');
+      expect(loadLocalMcpServers({ osmatHomeDir: homeB, workspaceRoot: projB })).toEqual([]);
+      expect(getLocalMcpPoolStats()).toEqual({ stdioCount: 0, httpCount: 0 });
+      await expect.poll(() => deletedSessions, { timeout: 2000 }).toEqual(['evict-sid-1', 'evict-sid-2']);
+    } finally {
+      await new Promise<void>((r) => httpSrv.close(() => r()));
+    }
+  });
+
+  it('prevents in-flight HTTP initialize from repopulating pool after disposeLocalMcpPool', async () => {
+    const deletedSessions: string[] = [];
+    let notifyInitStarted!: () => void;
+    const initStarted = new Promise<void>((r) => { notifyInitStarted = r; });
+    let releaseInit!: () => void;
+    const initGate = new Promise<void>((r) => { releaseInit = r; });
+
+    const httpSrv = createServer((req, res) => {
+      const sid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'] : '';
+      if (req.method === 'DELETE') {
+        if (sid) deletedSessions.push(sid);
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as { id?: number; method?: string };
+        if (body.method === 'initialize') {
+          notifyInitStarted();
+          void initGate.then(() => {
+            res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'race-sid-1' });
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26' } }));
+          });
+          return;
+        }
+        if (body.method === 'notifications/initialized') {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: 'unexpected' }] } }));
+      });
+    });
+    await new Promise<void>((r) => httpSrv.listen(0, '127.0.0.1', r));
+    const addr = httpSrv.address();
+    const httpUrl = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}/mcp`;
+
+    try {
+      const cfg: LocalMcpServerConfig = { name: 'http-race', transport: 'http', url: httpUrl };
+      const pending = invokeLocalMcpServer(cfg, 'tools/call', { name: 'ping', arguments: {} });
+      await initStarted;
+      disposeLocalMcpPool();
+      releaseInit();
+
+      const res = await pending;
+      expect(res.ok).toBe(false);
+      expect(getLocalMcpPoolStats().httpCount).toBe(0);
+      await expect.poll(() => deletedSessions, { timeout: 2000 }).toEqual(['race-sid-1']);
+    } finally {
+      await new Promise<void>((r) => httpSrv.close(() => r()));
+    }
+  });
+
+  it('reaps wrapper and grandchild processes on stdio timeout, dispose, and one-shot completion', async () => {
+    const dir = makeTempDir('osmat-mcp-tree-');
+    const wrapperScript = join(dir, 'wrapper-mcp.mjs');
+    writeFileSync(
+      wrapperScript,
+      [
+        "import { spawn } from 'node:child_process';",
+        "import { createInterface } from 'node:readline';",
+        "const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], { stdio: 'ignore' });",
+        'const rl = createInterface({ input: process.stdin });',
+        "rl.on('line', (line) => {",
+        '  if (!line.trim()) return;',
+        '  const msg = JSON.parse(line);',
+        "  if (msg.method === 'initialize') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } } }) + '\\n');",
+        "  } else if (msg.method === 'tools/call') {",
+        '    const delayMs = Number(msg.params?.arguments?.delayMs ?? 0);',
+        '    const send = () => process.stdout.write(JSON.stringify({ jsonrpc: \'2.0\', id: msg.id, result: { content: [{ type: \'text\', text: JSON.stringify({ pid: process.pid, childPid: grandchild.pid }) }] } }) + \'\\n\');',
+        '    if (delayMs > 0) setTimeout(send, delayMs);',
+        '    else send();',
+        '  }',
+        '});',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const cfg: LocalMcpServerConfig = {
+      name: 'wrapper-stdio',
+      transport: 'stdio',
+      command: process.execPath,
+      args: [wrapperScript],
+      timeoutMs: 5_000,
+    };
+
+    const oneShot = await invokeLocalMcpServer(cfg, 'tools/call', { name: 'probe', arguments: {} }, { pooled: false });
+    expect(oneShot.ok).toBe(true);
+    const oneShotData = JSON.parse((oneShot.result as { content: { text: string }[] }).content[0].text) as { pid: number; childPid: number };
+    await expect.poll(() => isPidAlive(oneShotData.pid), { timeout: 2000 }).toBe(false);
+    await expect.poll(() => isPidAlive(oneShotData.childPid), { timeout: 2000 }).toBe(false);
+
+    const pooled = await invokeLocalMcpServer(cfg, 'tools/call', { name: 'probe', arguments: {} });
+    expect(pooled.ok).toBe(true);
+    const pooledData = JSON.parse((pooled.result as { content: { text: string }[] }).content[0].text) as { pid: number; childPid: number };
+    expect(isPidAlive(pooledData.pid)).toBe(true);
+    expect(isPidAlive(pooledData.childPid)).toBe(true);
+
+    const timedOut = await invokeLocalMcpServer({ ...cfg, timeoutMs: 120 }, 'tools/call', { name: 'probe', arguments: { delayMs: 2_000 } });
+    expect(timedOut.ok).toBe(false);
+    await expect.poll(() => isPidAlive(pooledData.pid), { timeout: 2000 }).toBe(false);
+    await expect.poll(() => isPidAlive(pooledData.childPid), { timeout: 2000 }).toBe(false);
   });
 });

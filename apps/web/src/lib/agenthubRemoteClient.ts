@@ -30,8 +30,8 @@ import {
 import {
   resolveHubApiUrl,
   resolveLoopbackStreamAuthHeaders,
-  withAndroidLoopbackAuth,
 } from '../state/productApiClient';
+import { fetchRemoteJson } from './agenthubRemoteFetch';
 import {
   formatRemoteErrorCode,
   parseRunnerHelloData,
@@ -92,27 +92,6 @@ export function makeClientCmdId(): string {
     return crypto.randomUUID();
   }
   return `osmat_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-}
-
-async function fetchRemoteJson<T>(
-  path: string,
-  init: RequestInit = {},
-): Promise<{ ok: boolean; status: number; data: T | null; errorCode?: string; errorMessage?: string; errorPayload?: Record<string, unknown> }> {
-  const url = resolveHubApiUrl(path);
-  const reqInit: RequestInit = { credentials: init.credentials ?? 'same-origin', ...(init.signal ? init : { ...init, signal: AbortSignal.timeout(30_000) }) };
-  const res = await fetch(url, withAndroidLoopbackAuth(url, reqInit));
-  if (res.status === 401 && isPlatformGatewayBuild()) dispatchPlatformAuthExpired();
-  if (!(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
-    return { ok: false, status: res.status, data: null, errorCode: `HTTP_${res.status}`, errorMessage: `网关未返回 JSON 响应 (HTTP ${res.status})` };
-  }
-  const raw = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-  if (!raw) return { ok: false, status: res.status, data: null, errorCode: 'INVALID_JSON', errorMessage: '解析网关响应失败' };
-  if (!res.ok) {
-    const code = String(raw.error ?? raw.code ?? `HTTP_${res.status}`);
-    const fallback = typeof raw.message === 'string' && raw.message.trim() ? raw.message.trim() : code;
-    return { ok: false, status: res.status, data: null, errorCode: code, errorMessage: formatRemoteErrorCode(code, fallback), errorPayload: raw };
-  }
-  return { ok: true, status: res.status, data: raw as unknown as T };
 }
 
 export async function requestRemoteV3Json<T>(
@@ -618,6 +597,8 @@ export async function browseRemoteFsDirs(runnerId: string, path?: string, signal
   return fetchRemoteJson<RemoteFsDirsResponse>(`/v3/remote/runners/${encodeURIComponent(runnerId)}/fs/dirs${qs}`, { signal: remoteRequestSignal(signal) });
 }
 
+const MISSING_ROUTE_404_CODE_RE = /^(?:HTTP_404|INVALID_JSON|not_found|route_not_found|unsupported_endpoint|not_implemented|unsupported|unknown_action|invalid_action)$/i;
+
 export async function fetchSessionFiles(
   runnerId: string, hubSessionId: string, action: 'list' | 'read', path: string, signal?: AbortSignal,
 ) {
@@ -629,13 +610,18 @@ export async function fetchSessionFiles(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ hub_session_id: hubSessionId, action, path }),
-    signal,
+    signal: remoteRequestSignal(signal),
   });
   if (result.ok && result.data) return result.data;
-  if (result.status === 404 || result.status === 501 || result.errorCode === 'unsupported_host_rpc_action') {
+  const errorCode = result.errorCode?.trim();
+  if (
+    result.status === 501 ||
+    errorCode === 'unsupported_host_rpc_action' ||
+    (result.status === 404 && (!errorCode || MISSING_ROUTE_404_CODE_RE.test(errorCode)))
+  ) {
     throw new Error('当前网关或工作站不支持项目文件，请升级后重试');
   }
-  switch (result.errorCode) {
+  switch (errorCode) {
     case 'session_not_bound': throw new Error('请先连接该远端会话，再查看项目文件');
     case 'binary_file': throw new Error('仅支持预览 UTF-8 文本文件');
     case 'workspace_path_forbidden':

@@ -15,6 +15,7 @@ import type {
 import { createHardwareApprovalRequest, signHardwareApproval } from '@osmat/mobile-bridge';
 import { isServerFcmPushEnabled } from './fcm-push.js';
 import { hasProxyForwardingHeaders } from './http-security.js';
+import type { ActiveRunController } from './product-run-registry.js';
 import type { OsmatProductRouteOptions } from './routes-product.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
 import type { OsmatHubStore } from './store.js';
@@ -33,6 +34,80 @@ type PendingDeltaBuffer =
       delta: string;
       bytes: number;
     };
+
+function dispatchCancelApprovalPush(
+  options: OsmatProductRouteOptions,
+  params: { approvalId: string; sessionId?: string; runId?: string },
+): void {
+  if (!options.fcmPush || !params.approvalId.trim()) return;
+  if (!isServerFcmPushEnabled(options.productStore.getSettings())) return;
+  void options.fcmPush
+    .sendNotification({
+      title: '',
+      body: '',
+      type: 'cancel_approval',
+      approvalId: params.approvalId,
+      sessionId: params.sessionId,
+      runId: params.runId,
+    })
+    .catch(() => {});
+}
+
+export function dispatchRunOutcomeFcmPush(
+  options: OsmatProductRouteOptions,
+  params:
+    | {
+        kind: 'reply';
+        aborted: boolean;
+        sessionId: string;
+        sessionTitle?: string;
+        runId: string;
+        deltaEntries: ReadonlyArray<{ kind?: string; content?: unknown }>;
+      }
+    | {
+        kind: 'error';
+        aborted: boolean;
+        sessionId: string;
+        sessionTitle?: string;
+        runId: string;
+        errMsg: string;
+      },
+): void {
+  if (params.aborted || !options.fcmPush) return;
+  const settings = options.productStore.getSettings();
+  if (!isServerFcmPushEnabled(settings)) return;
+  const suppressWhenPcActive = settings.smartPcActiveMute !== false;
+  if (params.kind === 'reply') {
+    const lastAssistant = [...params.deltaEntries]
+      .reverse()
+      .find((e) => e.kind === 'assistant' && typeof e.content === 'string' && e.content.trim().length > 0);
+    const snippet =
+      lastAssistant && typeof lastAssistant.content === 'string'
+        ? lastAssistant.content.replace(/\s+/g, ' ').trim().slice(0, 200)
+        : '智能体已完成本轮任务回复。';
+    void options.fcmPush
+      .sendNotification({
+        title: `Osmat · ${params.sessionTitle || '回复已完成'}`,
+        body: snippet,
+        type: 'reply',
+        sessionId: params.sessionId,
+        runId: params.runId,
+        suppressWhenPcActive,
+      })
+      .catch(() => {});
+    return;
+  }
+  void options.fcmPush
+    .sendNotification({
+      title: `Osmat · ${params.sessionTitle || '任务'} 执行异常`,
+      body: params.errMsg.slice(0, 200) || '本轮任务执行失败，请打开 Osmat 查看。',
+      type: 'alert',
+      sessionId: params.sessionId,
+      runId: params.runId,
+      suppressWhenPcActive,
+    })
+    .catch(() => {});
+}
 
 export function sanitizeIncomingImages(raw: unknown): WireImageAttachment[] | undefined {
   if (!Array.isArray(raw) || raw.length === 0) return undefined;
@@ -68,12 +143,13 @@ export function writeSseFrameWithId(res: ServerResponse, seq: number, ev: RunStr
  */
 export function createDetachedRunEventSink(params: {
   runId: string;
+  runCtrl?: ActiveRunController;
   sessionId: string;
   res: ServerResponse;
   store: OsmatHubStore;
   options: OsmatProductRouteOptions;
 }) {
-  const { runId, sessionId, res, store, options } = params;
+  const { runId, runCtrl, sessionId, res, store, options } = params;
   const { productStore } = options;
 
   let pendingDelta: PendingDeltaBuffer | null = null;
@@ -120,7 +196,7 @@ export function createDetachedRunEventSink(params: {
             turn: cur.turn,
             delta: cur.delta,
           };
-    productStore.pushRunEvent(runId, frame);
+    productStore.pushRunEvent(runId, frame, runCtrl);
   };
 
   const scheduleDeltaFlush = (): void => {
@@ -179,6 +255,7 @@ export function createDetachedRunEventSink(params: {
       return;
     }
     flushPendingDelta();
+    if (runCtrl && productStore.getActiveRun(runId) !== runCtrl) return;
     let frame: RunStreamSseEvent = ev.type === 'run_start' ? { ...ev, runId } : ev;
     if (ev.type === 'approval_needed' && !ev.approvalId) {
       const pendingApproval = createHardwareApprovalRequest({
@@ -193,12 +270,16 @@ export function createDetachedRunEventSink(params: {
       store.upsertApproval(pendingApproval);
       frame = { ...ev, approvalId: pendingApproval.approvalId };
     }
-    productStore.pushRunEvent(runId, frame);
+    productStore.pushRunEvent(runId, frame, runCtrl);
   };
 
   const createApprovalWaiter = (turnRef: () => number, signal: AbortSignal) => {
+    const isRunCurrent = (): boolean => {
+      const active = productStore.getActiveRun(runId);
+      return runCtrl ? active === runCtrl : active?.abortController.signal === signal;
+    };
     const requestApproval = (req: ToolApprovalRequest): Promise<ToolApprovalDecision> => {
-      if (signal.aborted || productStore.getActiveRun(runId)?.abortController.signal !== signal) {
+      if (signal.aborted || !isRunCurrent()) {
         return Promise.resolve({ approved: false, reason: 'Run is no longer active.' });
       }
       flushPendingDelta();
@@ -221,19 +302,23 @@ export function createDetachedRunEventSink(params: {
           settled = true;
           signal.removeEventListener('abort', onAbort);
           if (!dec.approved) store.upsertApproval(signHardwareApproval(pendingApproval, false));
-          publishEvent({
-            type: 'approval_resolved',
-            sessionId,
-            turn: turnRef(),
-            approvalId,
-            toolCallId: req.toolCallId,
-            toolName: req.toolName,
-            approved: dec.approved,
-          });
+          if (isRunCurrent()) {
+            publishEvent({
+              type: 'approval_resolved',
+              sessionId,
+              turn: turnRef(),
+              approvalId,
+              toolCallId: req.toolCallId,
+              toolName: req.toolName,
+              approved: dec.approved,
+            });
+          }
           resolveDecision(dec);
         };
         const onAbort = (): void => {
+          if (settled) return;
           finishDecision({ approved: false, reason: 'Run aborted while waiting for approval.' });
+          dispatchCancelApprovalPush(options, { approvalId, sessionId, runId });
         };
         signal.addEventListener('abort', onAbort, { once: true });
 
@@ -247,7 +332,7 @@ export function createDetachedRunEventSink(params: {
           risk: req.risk,
           createdAt: pendingApproval.createdAt,
           resolve: finishDecision,
-        });
+        }, runCtrl);
 
         publishEvent({
           type: 'approval_needed',
@@ -450,6 +535,11 @@ export async function handleDetachedRunControlRoute(
     }
     const signed = existing?.status === 'pending' ? signHardwareApproval(existing, approved) : existing;
     if (signed && signed !== existing) store.upsertApproval(signed);
+    dispatchCancelApprovalPush(options, {
+      approvalId: storeId,
+      sessionId: liveRes.sessionId ?? scopeSessionId,
+      runId: liveRes.runId ?? existing?.runId ?? scopeRunId,
+    });
     sendJson(res, 200, {
       ok: true,
       resumed: liveRes.found,

@@ -351,7 +351,7 @@ describe('Server ProductSettings FCM gating and post-delivery dedup', () => {
     await p2;
     expect(sent).toHaveLength(0);
 
-    // 3. Both enabled -> approval push sent
+    // 3. Both enabled -> approval push sent, and cancel_approval sent on abort
     currentAc = new AbortController();
     currentSettings = { fcmEnabled: true, notificationsEnabled: true, smartPcActiveMute: false };
     const w3 = sink.createApprovalWaiter(() => 1, currentAc.signal);
@@ -359,8 +359,7 @@ describe('Server ProductSettings FCM gating and post-delivery dedup', () => {
     await Promise.resolve();
     currentAc.abort();
     await p3;
-    expect(sent).toHaveLength(1);
-    expect(sent[0]!.type).toBe('approval');
+    expect(sent.map((p) => p.type)).toEqual(['approval', 'cancel_approval']);
 
     sink.cleanup();
   });
