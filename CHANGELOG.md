@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 双端 Wire 错误脱敏与 Android 模型探测鉴权门控：`@osmat/plugins`（`http-resilience.ts`、`wire-client.ts`）与 Android `PhoneDirectWireClient` 统一对非 2xx 响应体、非 SSE 200 响应、SSE 错误帧及网络异常中的 API Key（长度 `>= 6`）与 URL 凭据执行脱敏；Android `MagpieCloudGatewayClient.probeModelsWithMetadata` 对齐服务端规则，禁用 Magpie 插件时不复用插件密钥且仅对 `https://` 目标附加 Cloudflare Access 请求头。
+
 - 对齐 Android 端用量归一化、`run_done` 事件与多协议 Wire 解析：`MagpiePayloadNormalizer` 引入 `resolveUsageTotalTokens` 避免重复计入包含式缓存并移除空 `24h`/`7d` 窗口旧数据回退，`OnDeviceAgentRunner` 补齐 `lastTurnUsage` 与 `totalInputTokens`，`PhoneDirectWireClient`/`PhoneWireGeminiAndPayloads` 修复 DeepSeek 仅 miss 缓存计数、Gemini 跨帧 `thoughtsTokenCount` 保持及 Chat Completions 输出上限字段。
 
 - Android 原生保活 SSE 策略抽离与断连收敛：新增 `NativeAgentHubStreamPolicy.kt` 承接查询解析、非 2xx 状态分类与共享 `Retry-After`（数字秒 + RFC-1123，上限 60 秒）解析；`setNetworkAvailable(false)` 及上游 3xx/429/5xx 即时断开回环客户端（3xx 暂停后台重试直至 `refreshConnection()`），并在短暂 EOF/网络抖动时保留单次约 4 秒宽限窗，避免 28 秒假在线状态。

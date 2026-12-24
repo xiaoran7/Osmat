@@ -1,5 +1,6 @@
 package dev.tanner.osmat
 
+import com.sun.net.httpserver.HttpServer
 import dev.tanner.osmat.keepalive.OnDeviceAgentRunner
 import dev.tanner.osmat.keepalive.OnDeviceContextTools
 import dev.tanner.osmat.keepalive.PhoneDirectWireClient
@@ -24,6 +25,7 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -594,6 +596,104 @@ data: [DONE]
             assertFalse(lastTurn.containsKey("cacheWriteTokens"))
         } finally {
             tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun streamAgentTurn_redactsApiKeyAndUrlSecretsAcrossHttpSseAndExceptionPaths() {
+        val fixtureKey = "sk-test-fixture-redaction-0001"
+        val mode = AtomicReference("http403")
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            server.createContext("/") { ex ->
+                ex.requestBody.use { it.readBytes() }
+                when (mode.get()) {
+                    "http403" -> {
+                        val b = """{"error":{"message":"Invalid key $fixtureKey at https://u:p@gw.example/v1?api_key=q999"}}"""
+                            .toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "application/json")
+                        ex.sendResponseHeaders(403, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    }
+                    "sseError" -> {
+                        val b = "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"Denied $fixtureKey (?token=t777)\"}}\n\n"
+                            .toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "text/event-stream")
+                        ex.sendResponseHeaders(200, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    }
+                    else -> {
+                        val b = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"
+                            .toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "text/event-stream")
+                        ex.sendResponseHeaders(200, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    }
+                }
+            }
+            server.start()
+            val base = "http://127.0.0.1:${server.address.port}"
+
+            // 1. Non-2xx HTTP error redaction
+            val httpRes = wire.streamAgentTurn(
+                PhoneDirectWireClient.AgentWireRequest(
+                    baseUrl = base,
+                    apiKey = fixtureKey,
+                    modelId = "gpt-5",
+                    messages = listOf(PhoneDirectWireClient.AgentMessage.User("hi")),
+                    protocol = PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS,
+                ),
+            )
+            assertFalse(httpRes.ok)
+            assertEquals(403, httpRes.statusCode)
+            val httpErr = httpRes.errorMessage!!
+            assertFalse(httpErr.contains(fixtureKey))
+            assertFalse(httpErr.contains("u:p"))
+            assertFalse(httpErr.contains("q999"))
+            assertTrue("Expected redacted marker in: $httpErr", httpErr.contains("***"))
+
+            // 2. SSE error frame redaction
+            mode.set("sseError")
+            val sseRes = wire.streamAgentTurn(
+                PhoneDirectWireClient.AgentWireRequest(
+                    baseUrl = base,
+                    apiKey = fixtureKey,
+                    modelId = "claude-sonnet-4-6",
+                    messages = listOf(PhoneDirectWireClient.AgentMessage.User("hi")),
+                    protocol = PhoneDirectWireClient.WireProtocol.MESSAGES,
+                ),
+            )
+            assertFalse(sseRes.ok)
+            val sseErr = sseRes.errorMessage!!
+            assertFalse(sseErr.contains(fixtureKey))
+            assertFalse(sseErr.contains("t777"))
+            assertTrue("Expected redacted marker in: $sseErr", sseErr.contains("***"))
+
+            // 3. Caught exception message redaction
+            mode.set("throw")
+            val exRes = wire.streamAgentTurn(
+                request = PhoneDirectWireClient.AgentWireRequest(
+                    baseUrl = base,
+                    apiKey = fixtureKey,
+                    modelId = "gpt-5",
+                    messages = listOf(PhoneDirectWireClient.AgentMessage.User("hi")),
+                    protocol = PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS,
+                ),
+                onTextDelta = {
+                    throw IllegalStateException("Crash $fixtureKey https://bob:pw@host/v1?secret=s42")
+                },
+            )
+            assertFalse(exRes.ok)
+            val exErr = exRes.errorMessage!!
+            assertFalse(exErr.contains(fixtureKey))
+            assertFalse(exErr.contains("bob:pw"))
+            assertFalse(exErr.contains("s42"))
+            assertTrue("Expected redacted marker in: $exErr", exErr.contains("***"))
+
+            // 4. Short keys (< 6 chars) do not corrupt normal error words
+            assertEquals("Upstream error occurred", wire.redactErrorText("Upstream error occurred", "error"))
+        } finally {
+            server.stop(0)
         }
     }
 }
