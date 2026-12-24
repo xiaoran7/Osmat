@@ -247,9 +247,8 @@ export class LocalOsmatRunnerDirectClient {
       const snapRes = await this.requestLocalApi(status.port, 'GET', '/api/snapshot', undefined, 4_000);
       if (!snapRes.ok) return null;
       const snapObj = unwrapDaemonResult(snapRes.json) ?? {};
-      const sessions = Array.isArray(snapObj.sessions)
-        ? snapObj.sessions.map((s) => asObj(s)).filter((s): s is Record<string, unknown> => Boolean(s))
-        : [];
+      if (!Array.isArray(snapObj.sessions)) return null;
+      const sessions = snapObj.sessions.map((s) => asObj(s)).filter((s): s is Record<string, unknown> => Boolean(s));
       let resolvedStatus = status;
       if (detectBindingHostGenerationMismatch(status.hostGeneration, sessions)) {
         const beforeInv = this.snapGeneration;

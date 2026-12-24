@@ -578,7 +578,10 @@ export async function handleEmbeddedAgentHubRoute(
         proxied.body,
         osmatModels,
       );
-      const binding = runnerSidecar.hasConfirmedBindingFor(agentHubClient.getStatusSummary().baseUrl);
+      const summary = agentHubClient.getStatusSummary();
+      const binding = summary.hasAuth
+        ? runnerSidecar.hasConfirmedBindingFor(summary.baseUrl, summary.authFingerprint)
+        : { bound: false, deviceId: null, boundGateway: null, routes: [] };
       const local = (binding.bound && binding.deviceId === targetRunnerId) || await localDirect.matchesLocalRunnerId(targetRunnerId);
       const body = local && enriched.status === 200 ? withLocalClaudeEfforts(
         enriched.body,
