@@ -36,7 +36,7 @@ export function remoteWorkState(session: RemoteSessionInfo): string {
 }
 
 type WorkStore = Pick<AgentHubGlobalStore, 'configured' | 'fromCache' | 'sessions' | 'activeSession' | 'activeItems' |
-  'activePlanSteps' | 'runners' | 'activeRetry'> & Partial<Pick<AgentHubGlobalStore, 'allPendingApprovals'>>;
+  'activePlanSteps' | 'runners' | 'activeRetry'> & Partial<Pick<AgentHubGlobalStore, 'allPendingApprovals' | 'allPendingQuestions'>>;
 
 const VISIBLE_STEPS = 4;
 
@@ -86,6 +86,7 @@ interface TrackedWork {
   deviceName: string;
   agent: string;
   activityAtMs: number;
+  questionId?: string;
   progress: ReturnType<typeof currentProgress>;
 }
 
@@ -111,15 +112,20 @@ export function syncAndroidWork(
     const key = `ah:${runnerId}::${hubSessionId}`;
     missing.delete(key);
     const previous = tracked.get(key);
-    const pending = agentHub.allPendingApprovals?.find(item => item.runnerId === runnerId && item.hubSessionId === hubSessionId &&
-      item.hostGeneration && item.hostGeneration === session.hostGeneration && item.turnId && item.turnId === session.currentTurnId);
-    if (!selected && !previous && !pending && !showAll) continue;
-    const approval = pending && pending.decision?.status !== 'pending' ? {
-      id: pending.approvalId, turnId: pending.turnId, generation: pending.hostGeneration,
-      tool: pending.toolName, reason: pending.description, target: pending.commandPreview || pending.path,
-      risk: pending.riskLevel, canApprove: pending.canApprove !== false, canDecline: pending.canDecline !== false,
+    const matchingApprovals = agentHub.allPendingApprovals?.filter(item => item.runnerId === runnerId && item.hubSessionId === hubSessionId &&
+      item.hostGeneration && item.hostGeneration === session.hostGeneration && item.turnId && item.turnId === session.currentTurnId) ?? [];
+    const hasPendingApproval = matchingApprovals.length > 0;
+    const actionableApproval = matchingApprovals.find(item => item.decision?.status !== 'pending');
+    const matchingQuestions = agentHub.allPendingQuestions?.filter(item => item.runnerId === runnerId && item.hubSessionId === hubSessionId &&
+      item.hostGeneration && item.hostGeneration === session.hostGeneration && item.turnId && item.turnId === session.currentTurnId) ?? [];
+    if (!selected && !previous && !hasPendingApproval && !showAll) continue;
+    const approval = actionableApproval ? {
+      id: actionableApproval.approvalId, turnId: actionableApproval.turnId, generation: actionableApproval.hostGeneration,
+      tool: actionableApproval.toolName, reason: actionableApproval.description, target: actionableApproval.commandPreview || actionableApproval.path,
+      risk: actionableApproval.riskLevel, canApprove: actionableApproval.canApprove !== false, canDecline: actionableApproval.canDecline !== false,
     } : undefined;
-    const state = pending && session.online ? 'waiting' : remoteWorkState(session);
+    const state = hasPendingApproval && session.online ? 'waiting' : remoteWorkState(session);
+    const questionId = state === 'waiting_input' && matchingQuestions.length === 1 ? (matchingQuestions[0]?.questionId ?? '') : '';
     const live = state === 'running' || state === 'waiting' || state === 'waiting_input';
     const desktopSessionId = (live ? session.desktopSessionId : previous?.desktopSessionId) ?? '';
     const turnId = desktopSessionId ? '' : session.currentTurnId || previous?.turnId || '';
@@ -141,10 +147,10 @@ export function syncAndroidWork(
     const keepProgress = previous && !start && showTools && activityAtMs <= previous.activityAtMs;
     const progress = selected && live ? currentProgress(agentHub, turnId, showTools, isEn)
       : keepProgress ? previous.progress : {};
-    const notifyOnFinish = selected || !!pending || (!start && previous?.notifyOnFinish === true);
+    const notifyOnFinish = selected || hasPendingApproval || (!start && previous?.notifyOnFinish === true);
     const retry = selected ? agentHub.activeRetry : peekRemoteSession(session)?.retries?.get(turnId);
     const sessionInfo = { runnerId, hubSessionId, desktopSessionId, turnId, startedAtMs, state, title, deviceName, agent,
-      activityAtMs, approval, notifyOnFinish, reconnecting: retry?.sinceMs !== undefined, pausedMs: retry?.pausedMs ?? 0 };
+      activityAtMs, approval, ...(questionId ? { questionId } : {}), notifyOnFinish, reconnecting: retry?.sinceMs !== undefined, pausedMs: retry?.pausedMs ?? 0 };
     const update = { ...sessionInfo, progress };
     if (previous && JSON.stringify(previous) === JSON.stringify(update)) continue;
     tracked.set(key, update);
@@ -187,7 +193,7 @@ export function useAppNotifications(params: {
     if (bridge?.syncRemoteWork) syncAndroidWork(agentHub, trackedWork.current, update => bridge.syncRemoteWork!(update),
       showToolActivity, locale === 'en', bridge.isWorkOverlayEnabled?.() === true);
   }, [agentHub.configured, agentHub.fromCache, agentHub.sessions, agentHub.activeSession, agentHub.activeItems,
-    agentHub.activePlanSteps, agentHub.activeRetry, agentHub.runners, agentHub.allPendingApprovals, showToolActivity, locale]);
+    agentHub.activePlanSteps, agentHub.activeRetry, agentHub.runners, agentHub.allPendingApprovals, agentHub.allPendingQuestions, showToolActivity, locale]);
 
   // Local Pending Approval Notification
   const prevApprovalIdRef = useRef<string | null>(null);

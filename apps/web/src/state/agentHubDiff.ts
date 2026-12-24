@@ -46,6 +46,7 @@ export { resolveEffectiveBindingStateAtMs };
 export interface AgentHubGlobalStore {
   configured: boolean;
   loading: boolean;
+  hydratingRunnerIds?: ReadonlySet<string>;
   error: string;
   streamState: 'connected' | 'disconnected';
   browserOnline: boolean;

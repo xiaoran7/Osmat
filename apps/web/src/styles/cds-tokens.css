@@ -381,6 +381,7 @@ body {
 :where(h1, h2, h3) { text-wrap: balance; }
 :where(.card-desc, .muted-text) { text-wrap: pretty; }
 :where(a, button, summary, [tabindex]):focus-visible { outline: 2px solid var(--cds-clay); outline-offset: 2px; }
+.scrollable-code-region:focus-visible { outline: 2px solid var(--cds-clay); outline-offset: -2px; }
 
 code, pre, .mono { font-family: var(--font-mono); }
 strong, b { font-weight: 600; }
