@@ -314,6 +314,32 @@ describe('@osmat/mobile-bridge — Clean-Room Trace Compiler & Hardware Signatur
     const nonMonotonicTypeSteps = nonMonotonic.steps.filter((s) => s.op === 'type_parameter');
     expect(nonMonotonicTypeSteps).toHaveLength(2);
     expect(nonMonotonicTypeSteps.every((s) => s.params?.replay_allowed === false)).toBe(true);
+
+    for (const submitLabel of ['完成', '回车', '搜索', '发送', '前往']) {
+      const chineseSubmit = induceSkillFromTrace({
+        scenarioId: 'smart_shopping',
+        name: `中文软键盘提交键复位-${submitLabel}`,
+        targetPackage: 'com.taobao.taobao',
+        recordedWidth: 1080,
+        recordedHeight: 2400,
+        rawEvents: [
+          { kind: 'tap', x: 540, y: 192, timestampMs: 100, uiLabel: '搜索栏' },
+          { kind: 'tap', x: 320, y: 1800, timestampMs: 400 },
+          { kind: 'tap', x: 960, y: 2232, timestampMs: 700, uiLabel: submitLabel, isSoftKeyboard: true },
+          // Subsequent unlabeled lower-screen tap must become tap_norm_anchor once submit resets focus
+          { kind: 'tap', x: 540, y: 1680, timestampMs: 1_100 },
+        ],
+      });
+
+      const chineseTypeSteps = chineseSubmit.steps.filter((s) => s.op === 'type_parameter');
+      expect(chineseTypeSteps).toHaveLength(1);
+      expect(chineseTypeSteps[0]?.params?.collapsedKeystrokes).toBe(2);
+      expect(chineseTypeSteps[0]?.params?.replay_allowed).toBe(false);
+      expect(chineseSubmit.steps.filter((s) => s.op === 'tap_norm_anchor').map((s) => s.target)).toEqual([
+        '搜索栏',
+        'tap_4',
+      ]);
+    }
   });
 
   it('produces NIST-valid SHA-256 digests and deterministic DER ECDSA P-256 approval receipts', () => {

@@ -31,7 +31,8 @@ const SOFT_KEYBOARD_Y_MAX = 1.0;
 const PAYMENT_LABEL_REGEX =
   /pay|payment|cashier|checkout|password|biometric|fingerprint|支付|付款|收银台|结算|免密|指纹|密码|确认交易|立即购买/i;
 const IME_LABEL_REGEX = /^(?:ime_|keyboard|soft_key)/i;
-const IME_SUBMIT_LABEL_REGEX = /^(?:ime_|keyboard_|soft_key_)?(?:done|enter|search|go|send|submit)$/i;
+const IME_SUBMIT_LABEL_REGEX =
+  /^(?:ime_|keyboard_|soft_key_)?(?:done|enter|search|go|send|submit|完成|回车|搜索|发送|前往)$/i;
 const SEARCH_LABEL_REGEX = /search|query|find|搜索|查找|搜歌|搜商品/i;
 const INPUT_LABEL_REGEX = /input|edit|field|text|输入|编辑框|文本框/i;
 const SUBMIT_LABEL_REGEX = /submit|confirm|next|send|cart|加购|加入购物车|下一节|确定|发送|提交/i;
