@@ -17,18 +17,19 @@ function harness() {
   const running = new Map<string, { runId: string; prompt: string; finish: (result: HeadlessRunResult) => void }>();
   const busy = new Set<string>();
   const deleted = new Set<string>();
-  const started: Array<{ sessionId: string; prompt: string }> = [];
+  const started: Array<{ sessionId: string; prompt: string; workspacePath?: string }> = [];
   const host: TeamHost = {
     createSession: (_team, name) => `s-${name}`,
     sessionExists: (id) => !deleted.has(id),
     replies: (id, limit) => [`${id} 最近 ${limit} 条`],
     sessionState: (id) => (running.has(id) || busy.has(id) ? 'running' : 'idle'),
-    run: (sessionId, runId, prompt) => new Promise((resolve) => {
-      started.push({ sessionId, prompt });
+    run: (sessionId, runId, prompt, workspacePath) => new Promise((resolve) => {
+      started.push({ sessionId, prompt, workspacePath });
       running.set(sessionId, { runId, prompt, finish: (result) => { running.delete(sessionId); resolve(result); } });
     }),
-    abort: (runId) => {
-      for (const run of [...running.values()]) if (run.runId === runId) run.finish({ ok: false, error: 'aborted' });
+    abort: (sessionId) => {
+      busy.delete(sessionId);
+      running.get(sessionId)?.finish({ ok: false, error: 'aborted' });
     },
   };
   const finish = async (sessionId: string, result: HeadlessRunResult = { ok: true, reply: '好了' }) => {
@@ -41,6 +42,53 @@ function harness() {
 const MINUTE = 60_000;
 
 describe('TeamService', () => {
+  it('delivers board messages again when a user message replaced the run', async () => {
+    const h = harness();
+    const service = h.open();
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: '改接口' });
+    h.busy.add('s-a');
+    await h.finish('s-a', { ok: false, error: 'Superseded by a new run in this session.' });
+    expect(h.started).toHaveLength(1);
+    expect(service.get(team.id).posts).toHaveLength(1);
+    h.busy.delete('s-a');
+    service.tick();
+    expect(h.started[1]!.prompt).toBe(h.started[0]!.prompt);
+    service.dispose();
+  });
+
+  it('runs members in the team workspace whatever their conversation was switched to', async () => {
+    const h = harness();
+    const service = h.open();
+    const team = service.create('lead', { title: 'x', workspacePath: '/repo' });
+    service.spawn(team.id, { name: 'a', task: 't' });
+    await h.finish('s-a');
+    expect(h.started.map((run) => run.workspacePath)).toEqual(['/repo', undefined]);
+    service.dispose();
+  });
+
+  it('stops a member that is running from its own conversation', async () => {
+    const h = harness();
+    const service = h.open();
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: 't' });
+    await h.finish('s-a');
+    h.busy.add('s-a');
+    service.stopMember(team.id, 'a');
+    expect(h.busy.has('s-a')).toBe(false);
+    service.dispose();
+  });
+
+  it('sends a completion report to the coordinator even when it mentions someone else', () => {
+    const service = harness().open();
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: 't' });
+    service.spawn(team.id, { name: 'b', task: 't' });
+    expect(service.post(team.id, 'a', '[done] 接口好了，@b 可以接着测').to).toEqual(['b', 'coordinator']);
+    expect(service.post(team.id, 'a', '@b 看一下').to).toEqual(['b']);
+    service.dispose();
+  });
+
   it('briefs a new member and hands its report to the coordinator once it is free', async () => {
     const h = harness();
     const service = h.open();

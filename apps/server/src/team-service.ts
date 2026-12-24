@@ -33,8 +33,9 @@ export interface TeamHost {
   sessionExists(sessionId: string): boolean;
   replies(sessionId: string, limit: number): string[];
   sessionState(sessionId: string): 'idle' | 'running' | 'awaiting_approval';
-  run(sessionId: string, runId: string, prompt: string): Promise<HeadlessRunResult>;
-  abort(runId: string): void;
+  run(sessionId: string, runId: string, prompt: string, workspacePath?: string): Promise<HeadlessRunResult>;
+  /** Stops whatever the conversation is running, including a run the user started there. */
+  abort(sessionId: string): void;
 }
 
 interface LiveTeam {
@@ -123,7 +124,8 @@ export class TeamService {
     const mentions = this.mentions(team, text).filter((name) => name !== from);
     const done = from !== 'user' && /^\s*\[done\]/i.test(text);
     // Reports and unaddressed user notes would otherwise reach nobody.
-    const to = mentions.length > 0 ? mentions : (done || from === 'user') && from !== COORDINATOR ? [COORDINATOR] : [];
+    const report = done || (from === 'user' && mentions.length === 0);
+    const to = report && from !== COORDINATOR ? [...new Set([...mentions, COORDINATOR])] : mentions;
     const post = this.append(team, from, text, to, done ? 'done' : 'message');
     const author = team.members.find((member) => member.name === from);
     if (author && done) author.state = 'done';
@@ -145,7 +147,7 @@ export class TeamService {
     const team = this.requireOpen(teamId);
     const member = this.memberNamed(team, rawName);
     member.state = 'stopped';
-    this.abortSession(member.sessionId);
+    this.host.abort(member.sessionId);
     this.append(team, 'system', `${member.name} 已停止。`, [], 'message');
     this.commit();
   }
@@ -188,7 +190,7 @@ export class TeamService {
     team.status = 'ended';
     for (const member of team.members) {
       if (member.state === 'running') member.state = 'idle';
-      if (member.role === 'worker') this.abortSession(member.sessionId);
+      if (member.role === 'worker') this.host.abort(member.sessionId);
     }
     this.live.delete(team.id);
   }
@@ -222,20 +224,24 @@ export class TeamService {
     }
     team.runsLeft -= 1;
     const firstRun = member.role === 'worker' && !member.briefed;
+    const seenBefore = member.seenSeq;
     member.briefed = true;
     member.seenSeq = this.lastSeq(team);
     member.state = 'running';
     const run = { runId: `team_${randomUUID().replace(/-/g, '').slice(0, 12)}`, teamId: team.id };
     this.active.set(member.sessionId, run);
     this.saveInBackground();
-    void this.execute(team, member, run.runId, this.wakePrompt(team, member, unread, firstRun));
+    void this.execute(team, member, run.runId, this.wakePrompt(team, member, unread, firstRun), () => {
+      member.seenSeq = seenBefore;
+      if (firstRun) member.briefed = false;
+    });
   }
 
-  private async execute(team: AgentTeam, member: TeamMember, runId: string, prompt: string): Promise<void> {
+  private async execute(team: AgentTeam, member: TeamMember, runId: string, prompt: string, redeliver: () => void): Promise<void> {
     const before = this.lastSeq(team);
     let result: HeadlessRunResult;
     try {
-      result = await this.host.run(member.sessionId, runId, prompt);
+      result = await this.host.run(member.sessionId, runId, prompt, member.role === 'worker' ? team.workspacePath : undefined);
     } catch (err) {
       result = { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -244,7 +250,11 @@ export class TeamService {
     this.touch(team);
     // A stop or an ended team already settled this member; its aborted run is not news.
     if (this.stateOf(member) !== 'stopped' && team.status !== 'ended') {
-      if (!result.ok) {
+      if (!result.ok && this.host.sessionState(member.sessionId) !== 'idle') {
+        // A message the user sent there replaced this run; its board messages are delivered again afterwards.
+        if (this.stateOf(member) === 'running') member.state = 'idle';
+        redeliver();
+      } else if (!result.ok) {
         member.state = 'failed';
         this.append(team, 'system', `${member.name} 运行失败：${result.error ?? '未知错误'}`, member.role === 'worker' ? [COORDINATOR] : [], 'error');
       } else if (this.stateOf(member) === 'running') {
@@ -297,11 +307,6 @@ export class TeamService {
     if (team.posts.length > MAX_POSTS) team.posts.splice(0, team.posts.length - MAX_POSTS);
     team.updatedAt = post.time;
     return post;
-  }
-
-  private abortSession(sessionId: string): void {
-    const run = this.active.get(sessionId);
-    if (run) this.host.abort(run.runId);
   }
 
   private touch(team: AgentTeam): LiveTeam {
