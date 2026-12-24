@@ -38,6 +38,7 @@ import {
   deleteProductSkill,
   execProductTerminal,
   fetchAgentHubOverview,
+  fetchHubSessionSummaries,
   fetchProductAndroidStatus,
   fetchProductWorkspaceFiles,
   fetchProductWorkspaceGit,
@@ -47,11 +48,20 @@ import {
   mutateProductMemory,
   patchProductSkill,
   readProductWorkspaceFile,
+  resolveHubApiUrl,
   selectProductWorkspace,
+  sortSessionsList,
   toggleProductSkill,
   updateProductSession,
 } from './productApiClient';
-import { EMPTY_DECLARATIVE_MEMORY } from './productSseClient';
+import {
+  EMPTY_DECLARATIVE_MEMORY,
+  LS_PRODUCT_KEYS,
+  type AndroidSessionOverlay,
+  mapAndroidRecordToSession,
+  readLocalJson,
+  withAndroidLoopbackAuth,
+} from './productSseClient';
 import { fetchProductSkills } from './productSkillsApi';
 
 export const SIDEBAR_WIDTH_KEY = 'osmat-sidebar-width';
@@ -166,10 +176,14 @@ export function mergeBootstrapSessionsPreservingEntries(
   let anyChanged = prev.length !== incoming.length;
   const merged = incoming.map((item, idx) => {
     const existing = prevById.get(item.sessionId);
-    const nextItem =
-      item.entries.length === 0 && existing && existing.entries.length > 0
-        ? { ...item, entries: existing.entries }
-        : item;
+    const canPreserveEntries =
+      item.entries.length === 0 &&
+      Boolean(existing) &&
+      existing!.entries.length > 0 &&
+      existing!.updatedAt === item.updatedAt &&
+      existing!.activeLeafId === item.activeLeafId &&
+      (!item.activeLeafId || existing!.entries.some((e) => e.id === item.activeLeafId));
+    const nextItem = canPreserveEntries ? { ...item, entries: existing!.entries } : item;
     if (
       existing &&
       existing.title === nextItem.title &&
@@ -193,6 +207,102 @@ export function mergeBootstrapSessionsPreservingEntries(
     return nextItem;
   });
   return anyChanged ? merged : prev;
+}
+
+export async function fetchWakeSessionSummaries(
+  connectionMode: ConnectionRuntimeMode,
+): Promise<PersistentChatSession[] | null> {
+  if (connectionMode === 'server-hub') return fetchHubSessionSummaries();
+  if (connectionMode !== 'android-standalone') return null;
+  const url = resolveHubApiUrl('/v1/sessions?summary=1');
+  try {
+    const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: AbortSignal.timeout(3_500) }));
+    if (!res.ok || !(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) return null;
+    const data = (await res.json()) as { sessions?: unknown };
+    if (!Array.isArray(data?.sessions)) return null;
+    const overlay = readLocalJson<Record<string, AndroidSessionOverlay>>(LS_PRODUCT_KEYS.androidOverlay, {});
+    return sortSessionsList(
+      data.sessions.map((record) => mapAndroidRecordToSession(record as Record<string, unknown>, overlay)),
+    );
+  } catch {
+    return null;
+  }
+}
+
+export function shouldReloadActiveSessionOnWake(
+  before: PersistentChatSession | undefined,
+  incoming: PersistentChatSession | undefined,
+  current: PersistentChatSession | undefined,
+): boolean {
+  const target = current ?? before;
+  if (!incoming) return Boolean(target && target.entries.length === 0);
+  if (!before) return incoming.entries.length === 0;
+  if (before.updatedAt !== incoming.updatedAt || before.activeLeafId !== incoming.activeLeafId) {
+    return incoming.entries.length === 0;
+  }
+  if (!target || target.entries.length === 0) return true;
+  if (incoming.activeLeafId && !target.entries.some((e) => e.id === incoming.activeLeafId)) return true;
+  return false;
+}
+
+export function registerWakeFreshnessListeners(params: {
+  connectionMode: ConnectionRuntimeMode;
+  sessionsRef: MutableRefObject<PersistentChatSession[]>;
+  activeSessionIdRef: MutableRefObject<string>;
+  streamingRunRef: MutableRefObject<unknown>;
+  startingRunRef: MutableRefObject<boolean>;
+  deletedSessionIdsRef: MutableRefObject<Set<string>>;
+  setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
+  reattachActiveSessionRun: (sessionId: string) => Promise<boolean>;
+  loadHistory: (sessionId: string) => Promise<void>;
+}): () => void {
+  if (typeof window === 'undefined' || (params.connectionMode !== 'server-hub' && params.connectionMode !== 'android-standalone')) {
+    return () => {};
+  }
+  let refreshing = false;
+  let disposed = false;
+  let lastWakeAt = 0;
+  const onWake = (ev?: Event) => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const now = Date.now();
+    if (ev?.type !== 'online' && now - lastWakeAt < 1_000) return;
+    lastWakeAt = now;
+    const sid = params.activeSessionIdRef.current;
+    const reattachPromise = sid && !params.streamingRunRef.current
+      ? params.reattachActiveSessionRun(sid)
+      : Promise.resolve(Boolean(params.streamingRunRef.current));
+    if (refreshing) return;
+    refreshing = true;
+    const before = params.sessionsRef.current;
+    const beforeActive = sid ? before.find((s) => s.sessionId === sid) : undefined;
+    void fetchWakeSessionSummaries(params.connectionMode)
+      .finally(() => { refreshing = false; })
+      .then(async (rows) => {
+        if (disposed) return;
+        if (rows) {
+          params.setSessions((prev) => (prev === before && !params.streamingRunRef.current
+            ? mergeBootstrapSessionsPreservingEntries(prev, rows)
+            : prev));
+        }
+        const attached = await reattachPromise;
+        if (disposed || attached || !sid || params.activeSessionIdRef.current !== sid || params.deletedSessionIdsRef.current.has(sid)) return;
+        if (params.streamingRunRef.current || params.startingRunRef.current) return;
+        const incomingActive = rows?.find((s) => s.sessionId === sid);
+        const currentActive = params.sessionsRef.current.find((s) => s.sessionId === sid);
+        if (shouldReloadActiveSessionOnWake(beforeActive, incomingActive, currentActive)) {
+          void params.loadHistory(sid);
+        }
+      });
+  };
+  window.addEventListener('focus', onWake);
+  window.addEventListener('online', onWake);
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onWake);
+  return () => {
+    disposed = true;
+    window.removeEventListener('focus', onWake);
+    window.removeEventListener('online', onWake);
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onWake);
+  };
 }
 
 const MAX_RETAINED_SESSION_ENTRIES = 10;
