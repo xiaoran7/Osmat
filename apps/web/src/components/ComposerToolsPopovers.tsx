@@ -5,7 +5,7 @@
  * - Permissions for the local composer
  * Author: Tanner
  */
-import { useEffect, useState, type RefObject } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import { registerOverlayBackHandler } from './Primitives';
 import { createPortal } from 'react-dom';
 import type { WorkspaceTreeFileItem } from '@osmat/protocol';
@@ -13,7 +13,7 @@ import { COMPOSER_PERMISSIONS, localComposerPermission } from '../lib/composerPe
 import { useI18n } from '../i18n/messages';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { OsmatProductStore } from '../types/product';
-import { useComposerPopoverStyle } from './ComposerModelPopover';
+import { useComposerPopoverFocus, useComposerPopoverStyle } from './ComposerModelPopover';
 import { DovetComposerPicker } from './DovetComposerPicker';
 import {
   IconCheck,
@@ -61,10 +61,22 @@ export function ComposerAddMenuPopover({
   useEffect(() => {
     if (subView !== 'overview') return registerOverlayBackHandler(() => setSubView('overview'));
   }, [subView]);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const [files, setFiles] = useState<WorkspaceTreeFileItem[]>([]);
   const [filesLoading, setFilesLoading] = useState(false);
   const boxStyle = useComposerPopoverStyle({
     anchorRef, composerCardRef, isMobile, desiredDesktopWidth: subView === 'overview' ? 276 : 348,
+  });
+  useComposerPopoverFocus({
+    open: true,
+    ready: Boolean(boxStyle),
+    containerRef: popoverRef,
+    triggerRef: anchorRef,
+    focusKey: subView,
+    onEscape: () => {
+      if (subView !== 'overview') setSubView('overview');
+      else onClose();
+    },
   });
 
   const openWorkspaceFiles = () => {
@@ -98,6 +110,7 @@ export function ComposerAddMenuPopover({
 
   return createPortal(
     <div
+      ref={popoverRef}
       data-composer-popover="add"
       className="composer-model-popover is-portaled composer-add-menu"
       role="dialog"
@@ -106,6 +119,7 @@ export function ComposerAddMenuPopover({
     >
       {subView === 'dovet' && dovetPlugin ? (
         <DovetComposerPicker
+          key={dovetPlugin.serviceRevision}
           store={store}
           dovetPlugin={dovetPlugin}
           onBack={() => setSubView('overview')}
@@ -264,15 +278,24 @@ export function ComposerPermissionPopover({
 }) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const permission = localComposerPermission(store.harnessMode);
   const boxStyle = useComposerPopoverStyle({
     anchorRef, composerCardRef, isMobile, desiredDesktopWidth: 264, align: 'end',
+  });
+  useComposerPopoverFocus({
+    open: true,
+    ready: Boolean(boxStyle),
+    containerRef: popoverRef,
+    triggerRef: anchorRef,
+    onEscape: onClose,
   });
 
   if (typeof document === 'undefined') return null;
 
   return createPortal(
     <div
+      ref={popoverRef}
       data-composer-popover="permission"
       className="composer-model-popover is-portaled"
       role="dialog"

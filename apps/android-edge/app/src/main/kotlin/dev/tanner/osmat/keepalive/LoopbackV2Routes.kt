@@ -4,6 +4,7 @@ import android.content.Context
 import dev.tanner.osmat.agenthub.AgentHubGatewayClient
 import dev.tanner.osmat.agenthub.AndroidCrossDeviceBridge
 import dev.tanner.osmat.agenthub.NativeAgentHubKeepAliveStream
+import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.privilege.EmbeddedTermuxBootstrap
 import dev.tanner.osmat.privilege.NowPlayingController
@@ -41,6 +42,7 @@ internal class LoopbackV2Routes(
     private val agentHubClient: AgentHubGatewayClient,
     private val nativeAgentHubStream: NativeAgentHubKeepAliveStream? = null,
     private val crossDeviceBridge: AndroidCrossDeviceBridge? = null,
+    private val magpieClient: MagpieCloudGatewayClient? = null,
 ) {
 
     private fun cleanupAgentHubAccountState() {
@@ -462,6 +464,7 @@ internal class LoopbackV2Routes(
                     startInstruction = body["startInstruction"].strOrNull(),
                     clearApiKey = body["clearApiKey"].boolOrNull() == true,
                 ).toPublicJson()
+                magpieClient?.clearDashboardCache()
                 respond(200, buildJsonObject { put("ok", true); put("config", saved); for ((k, v) in saved) put(k, v) }.toString())
                 return true
             }

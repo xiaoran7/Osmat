@@ -22,7 +22,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const SINGLE_INSTANCE_PORT: u16 = 4392;
 const LOCAL_HUB_PORT: u16 = 4390;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const SINGLE_INSTANCE_ACK: &str = "OSMAT_ACK";
 static HUB_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize)]
@@ -621,31 +620,37 @@ fn parse_authenticated_ipc_line<'a>(line: &'a str, expected_token: &str) -> Opti
     }
 }
 
-fn send_authenticated_command_to_port(port: u16, cmd: &str, token: &str) -> bool {
+fn send_authenticated_command_to_port(
+    port: u16,
+    cmd: &str,
+    token: &str,
+) -> Option<crate::window_lifecycle::SingleInstanceAck> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let timeout = Duration::from_millis(500);
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
-        return false;
-    };
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
     let _ = stream.set_write_timeout(Some(timeout));
     let _ = stream.set_read_timeout(Some(timeout));
     let line = format!("{cmd} {token}\n");
     if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
-        return false;
+        return None;
     }
     let mut ack = String::with_capacity(32);
     let mut reader = BufReader::new(&stream).take(64);
     if reader.read_line(&mut ack).is_err() {
-        return false;
+        return None;
     }
-    ack.trim() == SINGLE_INSTANCE_ACK
+    crate::window_lifecycle::parse_single_instance_ack(&ack)
+}
+
+pub fn send_single_instance_command_with_ack(
+    cmd: &str,
+) -> Option<crate::window_lifecycle::SingleInstanceAck> {
+    let token = read_instance_token()?;
+    send_authenticated_command_to_port(SINGLE_INSTANCE_PORT, cmd, &token)
 }
 
 pub fn send_single_instance_command(cmd: &str) -> bool {
-    let Some(token) = read_instance_token() else {
-        return false;
-    };
-    send_authenticated_command_to_port(SINGLE_INSTANCE_PORT, cmd, &token)
+    send_single_instance_command_with_ack(cmd).is_some()
 }
 
 pub fn spawn_coalesced_instance_listener<S, Q>(
@@ -678,7 +683,7 @@ pub fn spawn_coalesced_instance_listener<S, Q>(
             let Some(cmd) = parse_authenticated_ipc_line(&line, &expected_token) else {
                 continue;
             };
-            let ack = format!("{SINGLE_INSTANCE_ACK}\n");
+            let ack = crate::window_lifecycle::format_single_instance_ack(std::process::id());
             let _ = stream.write_all(ack.as_bytes());
             let _ = stream.flush();
 
@@ -735,8 +740,26 @@ mod tests {
         });
 
         let tok = generate_instance_token();
-        assert!(!send_authenticated_command_to_port(port, "SHOW", &tok));
+        assert_eq!(send_authenticated_command_to_port(port, "SHOW", &tok), None);
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn authenticated_ipc_listener_returns_host_pid_and_rejects_wrong_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        let tok = generate_instance_token();
+        spawn_coalesced_instance_listener(listener, tok.clone(), || {}, || {});
+
+        assert_eq!(send_authenticated_command_to_port(port, "PING", "wrongtoken"), None);
+        let ack = send_authenticated_command_to_port(port, "PING", &tok);
+        assert_eq!(
+            ack,
+            Some(crate::window_lifecycle::SingleInstanceAck {
+                host_pid: Some(std::process::id())
+            })
+        );
+        assert!(send_authenticated_command_to_port(port, "QUIT", &tok).is_some());
     }
 
     #[test]

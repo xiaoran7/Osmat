@@ -77,6 +77,13 @@ class HttpOriginGuard {
             return a == b
         }
 
+        fun extractNormalizedOrigin(rawUrl: String?): String {
+            val (scheme, host, port) = parseOriginTuple(rawUrl) ?: return ""
+            val defaultPort = if (scheme == "https") 443 else 80
+            val formattedHost = if (":" in host) "[$host]" else host
+            return if (port == defaultPort) "$scheme://$formattedHost" else "$scheme://$formattedHost:$port"
+        }
+
         private fun parseOriginTuple(rawUrl: String?): Triple<String, String, Int>? {
             val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null

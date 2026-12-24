@@ -13,6 +13,7 @@ import type {
   WireImageAttachment,
 } from '@osmat/protocol';
 import { createHardwareApprovalRequest, signHardwareApproval } from '@osmat/mobile-bridge';
+import { isServerFcmPushEnabled } from './fcm-push.js';
 import { hasProxyForwardingHeaders } from './http-security.js';
 import type { ActiveRunController } from './product-run-registry.js';
 import type { OsmatProductRouteOptions } from './routes-product.js';
@@ -35,11 +36,12 @@ type PendingDeltaBuffer =
     };
 
 function dispatchCancelApprovalPush(
-  fcmPush: OsmatProductRouteOptions['fcmPush'],
+  options: OsmatProductRouteOptions,
   params: { approvalId: string; sessionId?: string; runId?: string },
 ): void {
-  if (!fcmPush || !params.approvalId.trim()) return;
-  void fcmPush
+  if (!options.fcmPush || !params.approvalId.trim()) return;
+  if (!isServerFcmPushEnabled(options.productStore.getSettings())) return;
+  void options.fcmPush
     .sendNotification({
       title: '',
       body: '',
@@ -47,6 +49,62 @@ function dispatchCancelApprovalPush(
       approvalId: params.approvalId,
       sessionId: params.sessionId,
       runId: params.runId,
+    })
+    .catch(() => {});
+}
+
+export function dispatchRunOutcomeFcmPush(
+  options: OsmatProductRouteOptions,
+  params:
+    | {
+        kind: 'reply';
+        aborted: boolean;
+        sessionId: string;
+        sessionTitle?: string;
+        runId: string;
+        deltaEntries: ReadonlyArray<{ kind?: string; content?: unknown }>;
+      }
+    | {
+        kind: 'error';
+        aborted: boolean;
+        sessionId: string;
+        sessionTitle?: string;
+        runId: string;
+        errMsg: string;
+      },
+): void {
+  if (params.aborted || !options.fcmPush) return;
+  const settings = options.productStore.getSettings();
+  if (!isServerFcmPushEnabled(settings)) return;
+  const suppressWhenPcActive = settings.smartPcActiveMute !== false;
+  if (params.kind === 'reply') {
+    const lastAssistant = [...params.deltaEntries]
+      .reverse()
+      .find((e) => e.kind === 'assistant' && typeof e.content === 'string' && e.content.trim().length > 0);
+    const snippet =
+      lastAssistant && typeof lastAssistant.content === 'string'
+        ? lastAssistant.content.replace(/\s+/g, ' ').trim().slice(0, 200)
+        : '智能体已完成本轮任务回复。';
+    void options.fcmPush
+      .sendNotification({
+        title: `Osmat · ${params.sessionTitle || '回复已完成'}`,
+        body: snippet,
+        type: 'reply',
+        sessionId: params.sessionId,
+        runId: params.runId,
+        suppressWhenPcActive,
+      })
+      .catch(() => {});
+    return;
+  }
+  void options.fcmPush
+    .sendNotification({
+      title: `Osmat · ${params.sessionTitle || '任务'} 执行异常`,
+      body: params.errMsg.slice(0, 200) || '本轮任务执行失败，请打开 Osmat 查看。',
+      type: 'alert',
+      sessionId: params.sessionId,
+      runId: params.runId,
+      suppressWhenPcActive,
     })
     .catch(() => {});
 }
@@ -260,7 +318,7 @@ export function createDetachedRunEventSink(params: {
         const onAbort = (): void => {
           if (settled) return;
           finishDecision({ approved: false, reason: 'Run aborted while waiting for approval.' });
-          dispatchCancelApprovalPush(options.fcmPush, { approvalId, sessionId, runId });
+          dispatchCancelApprovalPush(options, { approvalId, sessionId, runId });
         };
         signal.addEventListener('abort', onAbort, { once: true });
 
@@ -289,7 +347,8 @@ export function createDetachedRunEventSink(params: {
           reason: req.reason,
         });
 
-        if (options.fcmPush) {
+        const approvalSettings = productStore.getSettings();
+        if (options.fcmPush && isServerFcmPushEnabled(approvalSettings)) {
           void options.fcmPush
             .sendNotification({
               title: `等待确认：${req.toolName}`,
@@ -298,7 +357,7 @@ export function createDetachedRunEventSink(params: {
               sessionId,
               runId,
               approvalId,
-              suppressWhenPcActive: productStore.getSettings().smartPcActiveMute !== false,
+              suppressWhenPcActive: approvalSettings.smartPcActiveMute !== false,
             })
             .catch(() => {});
         }
@@ -476,7 +535,7 @@ export async function handleDetachedRunControlRoute(
     }
     const signed = existing?.status === 'pending' ? signHardwareApproval(existing, approved) : existing;
     if (signed && signed !== existing) store.upsertApproval(signed);
-    dispatchCancelApprovalPush(options.fcmPush, {
+    dispatchCancelApprovalPush(options, {
       approvalId: storeId,
       sessionId: liveRes.sessionId ?? scopeSessionId,
       runId: liveRes.runId ?? existing?.runId ?? scopeRunId,

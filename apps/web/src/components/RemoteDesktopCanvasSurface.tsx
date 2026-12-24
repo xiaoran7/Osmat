@@ -4,7 +4,7 @@
  * `POST /v3/remote/runners/:id/desktop` (`action: "input"`), triggering an immediate frame burst after input.
  * Author: Tanner
  */
-import { useCallback, useEffect, useImperativeHandle, useRef, useState, type RefObject, type TouchEvent as ReactTouchEvent } from 'react';
+import { useCallback, useEffect, useId, useImperativeHandle, useRef, useState, type RefObject, type TouchEvent as ReactTouchEvent } from 'react';
 import type { RunnerDesktopInputPayload } from '../lib/remoteDesktopClient';
 import {
   advanceTouchMove,
@@ -17,6 +17,7 @@ import {
   drainPendingTouchActions,
   finishTouchGesture,
   hasPendingTouchDispatch,
+  isCanvasFocusReleaseShortcut,
   mapClientToContainNorm,
   mapDomButtonToRunner,
   normalizeWheelEventDeltas,
@@ -30,6 +31,7 @@ import {
 } from '../lib/remoteDesktopInput';
 
 export interface RemoteDesktopSurfaceHandle {
+  cancelPendingInputs: () => void;
   releaseAllInputs: () => void;
   sendMouse: (action: VirtualMouseAction) => void;
 }
@@ -40,6 +42,7 @@ export interface RemoteDesktopCanvasSurfaceProps {
   gestureMode: TouchGestureMode;
   isEn: boolean;
   onSendInput: (input: RunnerDesktopInputPayload) => void;
+  onReleaseFocus?: () => void;
 }
 
 const TOUCH_THROTTLE_MS = 55;
@@ -50,7 +53,9 @@ export function RemoteDesktopCanvasSurface({
   gestureMode,
   isEn,
   onSendInput,
+  onReleaseFocus,
 }: RemoteDesktopCanvasSurfaceProps) {
+  const focusHintId = useId();
   const multiTouchRef = useRef(false);
   const draggingRef = useRef(false);
   const dragButtonRef = useRef<RunnerMouseButton>('left');
@@ -214,9 +219,13 @@ export function RemoteDesktopCanvasSurface({
     dispatchTouchActions(actions);
   }, [dispatchTouchActions]);
 
-  const releaseAllInputs = useCallback(() => {
+  const cancelPendingInputs = useCallback(() => {
     resetPendingDesktopWheel();
     resetPendingTouchState();
+  }, [resetPendingDesktopWheel, resetPendingTouchState]);
+
+  const releaseAllInputs = useCallback(() => {
+    cancelPendingInputs();
     if (draggingRef.current) {
       draggingRef.current = false;
       if (lastNormPtRef.current) {
@@ -229,7 +238,7 @@ export function RemoteDesktopCanvasSurface({
       }
     }
     flushDirectTouchDrag();
-  }, [flushDirectTouchDrag, onSendInput, resetPendingDesktopWheel, resetPendingTouchState]);
+  }, [cancelPendingInputs, flushDirectTouchDrag, onSendInput]);
 
   const releaseAllInputsRef = useRef(releaseAllInputs);
   releaseAllInputsRef.current = releaseAllInputs;
@@ -278,6 +287,7 @@ export function RemoteDesktopCanvasSurface({
   useImperativeHandle(
     surfaceControlRef,
     () => ({
+      cancelPendingInputs,
       releaseAllInputs,
       sendMouse: (action) => {
         const point = trackpadNormRef.current;
@@ -288,7 +298,7 @@ export function RemoteDesktopCanvasSurface({
         }
       },
     }),
-    [onSendInput, releaseAllInputs],
+    [cancelPendingInputs, onSendInput, releaseAllInputs],
   );
 
   const handleTouchStart = (e: ReactTouchEvent<HTMLCanvasElement>) => {
@@ -383,6 +393,7 @@ export function RemoteDesktopCanvasSurface({
         ref={canvasRef}
         className="rd-canvas"
         aria-label={isEn ? 'Remote desktop' : '远程桌面'}
+        aria-describedby={focusHintId}
         tabIndex={0}
         onContextMenu={(e) => e.preventDefault()}
         onPointerDown={(e) => {
@@ -440,7 +451,7 @@ export function RemoteDesktopCanvasSurface({
           }
         }}
         onKeyDown={(e) => {
-          const payload = buildCanvasKeyInputPayload({
+          const keyEvent = {
             key: e.key,
             code: e.code,
             ctrlKey: e.ctrlKey,
@@ -448,7 +459,19 @@ export function RemoteDesktopCanvasSurface({
             shiftKey: e.shiftKey,
             metaKey: e.metaKey,
             isComposing: e.nativeEvent.isComposing,
-          });
+          };
+          if (isCanvasFocusReleaseShortcut(keyEvent)) {
+            e.preventDefault();
+            e.stopPropagation();
+            releaseAllInputs();
+            if (onReleaseFocus) {
+              onReleaseFocus();
+            } else {
+              canvasRef.current?.blur();
+            }
+            return;
+          }
+          const payload = buildCanvasKeyInputPayload(keyEvent);
           if (!payload) return;
           e.preventDefault();
           flushPendingDesktopWheel();
@@ -459,6 +482,9 @@ export function RemoteDesktopCanvasSurface({
         onTouchEnd={handleTouchEnd}
         onTouchCancel={handleTouchCancel}
       />
+      <span id={focusHintId} className="rd-focus-hint">
+        {isEn ? 'Press Ctrl+Alt+Esc to leave remote desktop' : '按 Ctrl+Alt+Esc 退出远程桌面焦点'}
+      </span>
       {gestureMode === 'trackpad' ? (
         <span
           aria-hidden="true"

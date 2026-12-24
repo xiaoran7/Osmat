@@ -124,6 +124,24 @@ function findButtonByText(node: ReactNode, label: string): { onClick?: () => voi
   return findButtonByText(props.children, label);
 }
 
+function findElement(
+  node: ReactNode,
+  predicate: (el: { type: unknown; props: Record<string, unknown> }) => boolean,
+): { type: unknown; props: Record<string, unknown> } | null {
+  if (!node || typeof node !== 'object') return null;
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const hit = findElement(child, predicate);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (!isValidElement(node)) return null;
+  const props = node.props as Record<string, unknown>;
+  if (predicate({ type: node.type, props })) return { type: node.type, props };
+  return findElement(props.children as ReactNode, predicate);
+}
+
 function collectText(node: ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node);
   if (Array.isArray(node)) return node.map(collectText).join('');
@@ -157,6 +175,34 @@ afterEach(() => {
   harnessBox.current = null;
   vi.unstubAllGlobals();
 });
+
+function createResumeEnv() {
+  const docListeners = new Map<string, Set<() => void>>();
+  const winListeners = new Map<string, Set<() => void>>();
+  const fakeDoc = {
+    visibilityState: 'visible' as 'visible' | 'hidden',
+    addEventListener: (type: string, fn: () => void) => {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type)!.add(fn);
+    },
+    removeEventListener: (type: string, fn: () => void) => {
+      docListeners.get(type)?.delete(fn);
+    },
+  };
+  const fakeWin = {
+    setTimeout,
+    clearTimeout,
+    location: new URL('http://localhost/'),
+    addEventListener: (type: string, fn: () => void) => {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type)!.add(fn);
+    },
+    removeEventListener: (type: string, fn: () => void) => {
+      winListeners.get(type)?.delete(fn);
+    },
+  };
+  return { docListeners, winListeners, fakeDoc, fakeWin };
+}
 
 describe('Hardware telemetry behavioral regressions (#76 + #109 + #107-pick)', () => {
   const stubStore: RemoteDesktopStore = {
@@ -253,6 +299,251 @@ describe('Hardware telemetry behavioral regressions (#76 + #109 + #107-pick)', (
     expect(text).not.toContain('0 B');
   });
 
+  it('DeviceDetailSheet retains keyed snapshot+receivedAtMs across skewed clocks, 504 retry, offline transition, device switch, and late responses', async () => {
+    let nowMs = Date.parse('2026-12-23T10:00:00Z');
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    let mode: 'ok' | 'fail504' | 'recovered' = 'ok';
+    let resolveLateA: ((res: Response) => void) | null = null;
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/r-a/system')) {
+        if (mode === 'fail504') return Promise.resolve(new Response('Gateway Timeout', { status: 504 }));
+        if (mode === 'recovered') {
+          return Promise.resolve(Response.json({
+            system: {
+              ...partialSnap,
+              cpu: { ...partialSnap.cpu, usagePct: 52 },
+              // Leading +120s remote clock; freshness must still track client receivedAtMs
+              sampledAt: new Date(nowMs + 120_000).toISOString(),
+              staleAfterMs: 15_000,
+            },
+          }));
+        }
+        if (resolveLateA) {
+          return new Promise<Response>((resolve) => { resolveLateA = resolve; });
+        }
+        return Promise.resolve(Response.json({
+          system: {
+            ...partialSnap,
+            // Lagging -45s remote clock; must be fresh immediately upon receipt
+            sampledAt: new Date(nowMs - 45_000).toISOString(),
+            staleAfterMs: 15_000,
+          },
+        }));
+      }
+      return Promise.resolve(Response.json({
+        system: {
+          ...partialSnap,
+          hostname: 'Beta-PC',
+          cpu: { ...partialSnap.cpu, model: 'Core i9', usagePct: 19 },
+          sampledAt: new Date(nowMs - 60_000).toISOString(),
+          staleAfterMs: 15_000,
+        },
+      }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('window', { setTimeout, clearTimeout, location: new URL('http://localhost/') });
+
+    try {
+      const h = createHarness();
+      harnessBox.current = h;
+      const renderSheet = (target: { deviceKey: string; deviceName: string; runnerId: string; online: boolean; runningTaskCount: number }) => {
+        resetCursors(h);
+        return DeviceDetailSheet({
+          target,
+          remoteDesktop: stubStore,
+          isEn: false,
+          onClose: () => {},
+          onViewTasks: () => {},
+          onToast: () => {},
+        });
+      };
+
+      const devA = { deviceKey: 'r-a', deviceName: 'Alpha-PC', runnerId: 'r-a', online: true, runningTaskCount: 1 };
+      renderSheet(devA);
+      await new Promise((r) => setTimeout(r, 0));
+      const loadedTree = renderSheet(devA);
+      expect(collectText(loadedTree)).toContain('37%');
+      expect(collectText(loadedTree)).toContain('16.0 GB');
+      // Skewed -45s sampledAt is fresh on arrival because receivedAtMs was written via applySnapshot
+      expect(collectText(loadedTree)).not.toContain('已过期');
+
+      // 1. Same-device 504 manual refresh failure: retain snapshot, mark stale, show inline role="alert" with Retry
+      mode = 'fail504';
+      const refreshBtn = findButtonByText(loadedTree, '刷新');
+      expect(refreshBtn?.onClick).toBeTypeOf('function');
+      refreshBtn?.onClick?.();
+      await new Promise((r) => setTimeout(r, 0));
+      const failedTree = renderSheet(devA);
+      const failedText = collectText(failedTree);
+      expect(failedText).toContain('37%');
+      expect(failedText).toContain('16.0 GB');
+      expect(failedText).toContain('已过期');
+      expect(findElement(failedTree, (el) => el.props.className === 'dev-telemetry-pill is-stale')).not.toBeNull();
+      const alertBox = findElement(failedTree, (el) => el.props.role === 'alert');
+      expect(alertBox).not.toBeNull();
+
+      // Retry from inline alert recovers with new receivedAtMs and clears stale + alert
+      mode = 'recovered';
+      const retryBtn = findButtonByText(alertBox?.props.children as ReactNode, '重试');
+      expect(retryBtn?.onClick).toBeTypeOf('function');
+      retryBtn?.onClick?.();
+      await new Promise((r) => setTimeout(r, 0));
+      const recoveredTree = renderSheet(devA);
+      expect(collectText(recoveredTree)).toContain('52%');
+      expect(collectText(recoveredTree)).not.toContain('已过期');
+      expect(findElement(recoveredTree, (el) => el.props.role === 'alert')).toBeNull();
+
+      // 2. Same-device online: true -> false transition retains snapshot as stale with inline offline alert
+      const devAOffline = { ...devA, online: false, runningTaskCount: 0 };
+      renderSheet(devAOffline);
+      await Promise.resolve();
+      const offlineTree = renderSheet(devAOffline);
+      const offlineText = collectText(offlineTree);
+      expect(offlineText).toContain('52%');
+      expect(offlineText).toContain('已过期');
+      expect(findElement(offlineTree, (el) => el.props.role === 'alert')).not.toBeNull();
+      const remoteBtn = findButtonByText(offlineTree, '远程操控') as { disabled?: boolean } | null;
+      expect(remoteBtn?.disabled).toBe(true);
+
+      // 3. Start a slow request on devA, switch to devB, then resolve devA late: zero cross-device bleed
+      mode = 'ok';
+      resolveLateA = () => {};
+      const slowRetry = findButtonByText(offlineTree, '重试');
+      slowRetry?.onClick?.();
+      const devB = { deviceKey: 'r-b', deviceName: 'Beta-PC', runnerId: 'r-b', online: true, runningTaskCount: 0 };
+      const switchingTree = renderSheet(devB);
+      expect(collectText(switchingTree)).not.toContain('52%');
+      expect(collectText(switchingTree)).not.toContain('Ryzen 9');
+      await new Promise((r) => setTimeout(r, 0));
+      const devBTree = renderSheet(devB);
+      expect(collectText(devBTree)).toContain('19%');
+      expect(collectText(devBTree)).toContain('Core i9');
+      expect(collectText(devBTree)).not.toContain('已过期');
+
+      // Late devA response resolves after devB is active; must be ignored completely
+      resolveLateA?.(Response.json({ system: { ...partialSnap, cpu: { ...partialSnap.cpu, usagePct: 91 } } }));
+      await new Promise((r) => setTimeout(r, 0));
+      const afterLateTree = renderSheet(devB);
+      expect(collectText(afterLateTree)).toContain('19%');
+      expect(collectText(afterLateTree)).not.toContain('91%');
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('ContextHostTelemetryCard retains keyed snapshot+receivedAtMs across skewed clocks, 504 failure, offline transition, device switch, and late responses', async () => {
+    let nowMs = Date.parse('2026-12-23T10:30:00Z');
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    let fail504 = false;
+    let resolveLateA: ((res: Response) => void) | null = null;
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/r-a/system')) {
+        if (fail504) return Promise.resolve(new Response('Gateway Timeout', { status: 504 }));
+        if (resolveLateA) return new Promise<Response>((resolve) => { resolveLateA = resolve; });
+        return Promise.resolve(Response.json({
+          system: {
+            ...partialSnap,
+            sampledAt: new Date(nowMs - 45_000).toISOString(),
+            staleAfterMs: 15_000,
+          },
+        }));
+      }
+      return Promise.resolve(Response.json({
+        system: {
+          ...partialSnap,
+          hostname: 'Beta-PC',
+          cpu: { ...partialSnap.cpu, model: 'Core i9', usagePct: 24 },
+          sampledAt: new Date(nowMs + 90_000).toISOString(),
+          staleAfterMs: 15_000,
+        },
+      }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('window', { setTimeout, clearTimeout, location: new URL('http://localhost/') });
+
+    try {
+      const h = createHarness();
+      harnessBox.current = h;
+      const productStore = {
+        connectionMode: 'platform-gateway',
+        hostCapabilities: { platform: 'browser' },
+        pushToast: () => {}, setSettingsOpen: () => {}, openContextSidebar: () => {},
+      } as unknown as OsmatProductStore;
+
+      const renderCard = (
+        runners: Array<{ id: string; deviceName: string; online: boolean }>,
+        activeRunner: { id: string; deviceName: string; online: boolean },
+      ) => {
+        resetCursors(h);
+        return ContextHostTelemetryCard({
+          store: productStore,
+          agentHub: { runners, sessions: [], activeRunner } as unknown as AgentHubGlobalStore,
+          remoteDesktop: stubStore,
+        });
+      };
+
+      const rA = { id: 'r-a', deviceName: 'Alpha-PC', online: true };
+      const rB = { id: 'r-b', deviceName: 'Beta-PC', online: true };
+      renderCard([rA, rB], rA);
+      await new Promise((r) => setTimeout(r, 0));
+      const loadedTree = renderCard([rA, rB], rA);
+      expect(collectText(loadedTree)).toContain('37%');
+      expect(collectText(loadedTree)).toContain('16.0 GB / 32.0 GB (50%)');
+      expect(collectText(loadedTree)).not.toContain('已过期');
+
+      // 1. Same-device 504 manual refresh failure: retain snapshot, show stale pill and inline alert with Retry
+      fail504 = true;
+      const refreshBtn = findElement(
+        loadedTree,
+        (el) => el.type === 'button' && el.props['aria-label'] === '刷新电脑硬件信息',
+      );
+      expect(refreshBtn?.props.onClick).toBeTypeOf('function');
+      (refreshBtn?.props.onClick as () => void)();
+      await new Promise((r) => setTimeout(r, 0));
+      const failedTree = renderCard([rA, rB], rA);
+      expect(collectText(failedTree)).toContain('37%');
+      expect(collectText(failedTree)).toContain('16.0 GB / 32.0 GB (50%)');
+      expect(findElement(failedTree, (el) => el.props.className === 'ctx-host-fresh-pill is-stale')).not.toBeNull();
+      const alertEl = findElement(failedTree, (el) => el.props.role === 'alert');
+      expect(alertEl).not.toBeNull();
+      expect(findButtonByText(alertEl?.props.children as ReactNode, '重试')).not.toBeNull();
+
+      // 2. Same-device online -> offline transition retains snapshot as stale with inline offline banner
+      fail504 = false;
+      const rAOffline = { ...rA, online: false };
+      renderCard([rAOffline, rB], rAOffline);
+      await Promise.resolve();
+      const offlineTree = renderCard([rAOffline, rB], rAOffline);
+      expect(collectText(offlineTree)).toContain('37%');
+      expect(findElement(offlineTree, (el) => el.props.className === 'ctx-host-fresh-pill is-stale')).not.toBeNull();
+      expect(findElement(offlineTree, (el) => el.props.role === 'alert')).not.toBeNull();
+
+      // 3. Start slow retry on Alpha-PC, switch to Beta-PC, resolve Alpha-PC late: zero bleed + fresh Beta-PC
+      resolveLateA = () => {};
+      const retryBtn = findButtonByText(offlineTree, '重试');
+      retryBtn?.onClick?.();
+      renderCard([rAOffline, rB], rB);
+      const switchingTree = renderCard([rAOffline, rB], rB);
+      expect(collectText(switchingTree)).not.toContain('37%');
+      expect(collectText(switchingTree)).not.toContain('Ryzen 9');
+      await new Promise((r) => setTimeout(r, 0));
+      const devBTree = renderCard([rAOffline, rB], rB);
+      expect(collectText(devBTree)).toContain('24%');
+      expect(collectText(devBTree)).toContain('Core i9');
+      expect(collectText(devBTree)).not.toContain('已过期');
+
+      resolveLateA?.(Response.json({ system: { ...partialSnap, cpu: { ...partialSnap.cpu, usagePct: 88 } } }));
+      await new Promise((r) => setTimeout(r, 0));
+      const afterLateTree = renderCard([rAOffline, rB], rB);
+      expect(collectText(afterLateTree)).toContain('24%');
+      expect(collectText(afterLateTree)).not.toContain('88%');
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
   it('computes freshness strictly from client receivedAtMs across skewed clocks, invalid sampledAt, and missing receipt time', async () => {
     const t0 = Date.parse('2026-12-23T10:00:00Z');
     const laggingSampledAt = new Date(t0 - 45_000).toISOString();
@@ -308,30 +599,7 @@ describe('Hardware telemetry behavioral regressions (#76 + #109 + #107-pick)', (
   it('registers visibilitychange/online resume listeners in DeviceDetailSheet, refreshes stale online snapshots, and cleans up on close', async () => {
     let nowMs = Date.parse('2026-12-23T10:00:00Z');
     const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
-    const docListeners = new Map<string, Set<() => void>>();
-    const winListeners = new Map<string, Set<() => void>>();
-    const fakeDoc = {
-      visibilityState: 'visible' as 'visible' | 'hidden',
-      addEventListener: (type: string, fn: () => void) => {
-        if (!docListeners.has(type)) docListeners.set(type, new Set());
-        docListeners.get(type)!.add(fn);
-      },
-      removeEventListener: (type: string, fn: () => void) => {
-        docListeners.get(type)?.delete(fn);
-      },
-    };
-    const fakeWin = {
-      setTimeout,
-      clearTimeout,
-      location: new URL('http://localhost/'),
-      addEventListener: (type: string, fn: () => void) => {
-        if (!winListeners.has(type)) winListeners.set(type, new Set());
-        winListeners.get(type)!.add(fn);
-      },
-      removeEventListener: (type: string, fn: () => void) => {
-        winListeners.get(type)?.delete(fn);
-      },
-    };
+    const { docListeners, winListeners, fakeDoc, fakeWin } = createResumeEnv();
     const skewedSnap: DeviceSystemSnapshot = {
       ...partialSnap,
       sampledAt: new Date(nowMs - 45_000).toISOString(),
@@ -407,30 +675,7 @@ describe('Hardware telemetry behavioral regressions (#76 + #109 + #107-pick)', (
   it('registers resume listeners in ContextHostTelemetryCard, expires empty sampledAt, skips offline auto-refresh, and cleans up on unmount', async () => {
     let nowMs = Date.parse('2026-12-23T11:00:00Z');
     const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
-    const docListeners = new Map<string, Set<() => void>>();
-    const winListeners = new Map<string, Set<() => void>>();
-    const fakeDoc = {
-      visibilityState: 'visible' as 'visible' | 'hidden',
-      addEventListener: (type: string, fn: () => void) => {
-        if (!docListeners.has(type)) docListeners.set(type, new Set());
-        docListeners.get(type)!.add(fn);
-      },
-      removeEventListener: (type: string, fn: () => void) => {
-        docListeners.get(type)?.delete(fn);
-      },
-    };
-    const fakeWin = {
-      setTimeout,
-      clearTimeout,
-      location: new URL('http://localhost/'),
-      addEventListener: (type: string, fn: () => void) => {
-        if (!winListeners.has(type)) winListeners.set(type, new Set());
-        winListeners.get(type)!.add(fn);
-      },
-      removeEventListener: (type: string, fn: () => void) => {
-        winListeners.get(type)?.delete(fn);
-      },
-    };
+    const { docListeners, winListeners, fakeDoc, fakeWin } = createResumeEnv();
     const noTimestampSnap: DeviceSystemSnapshot = { ...partialSnap, sampledAt: '', staleAfterMs: 10_000 };
     const fetchMock = vi.fn(async () => Response.json({ system: noTimestampSnap }));
     vi.stubGlobal('fetch', fetchMock);

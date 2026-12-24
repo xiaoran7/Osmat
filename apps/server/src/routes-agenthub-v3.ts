@@ -24,6 +24,7 @@ import type { ProductStore } from './product-store.js';
 import { readJsonFileSafe } from './product-store-io.js';
 import { discoverMagpieModelsReadOnly, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
 import { handleWorkspaceRoute } from './routes-workspaces.js';
+import { resolveAutoBindPreflightFailure } from './runner-status-probe.js';
 import type { OsmatHubStore } from './store.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 
@@ -215,7 +216,12 @@ export async function handleEmbeddedAgentHubRoute(
         return true;
       }
     }
-    const runnerState = await runnerSidecar.getStatus(false);
+    const runnerState = await runnerSidecar.getStatus(true);
+    const preflightFailure = resolveAutoBindPreflightFailure(runnerState);
+    if (preflightFailure) {
+      sendJson(res, preflightFailure.statusCode, preflightFailure);
+      return true;
+    }
     if (!runnerState.running && !runnerState.binaryFound) {
       sendJson(res, 502, {
         ok: false,
@@ -246,7 +252,7 @@ export async function handleEmbeddedAgentHubRoute(
         await ctx.crossDeviceBridge?.announceLocalRemoteControl(bindRes.deviceId).catch(() => { /* best effort */ });
       }
     }
-    sendJson(res, bindRes.ok ? 200 : 502, bindRes);
+    sendJson(res, bindRes.statusCode ?? (bindRes.ok ? 200 : 502), bindRes);
     return true;
   }
 
@@ -639,9 +645,16 @@ export async function handleEmbeddedAgentHubRoute(
           return true;
         }
         if (isLocalRunner) {
-          const localEv = await localDirect.fetchLocalEventsFallback(reqRunner, afterCur, limit, reqHub || undefined);
+          const localEv = await localDirect.fetchLocalEventsFallback(
+            reqRunner,
+            afterCur,
+            limit,
+            reqHub || undefined,
+            clientAbort.signal,
+          );
+          if (clientAbort.signal.aborted || localEv.status === 499) return true;
           const localEvents = Array.isArray(localEv.body?.events) ? localEv.body.events : [];
-          if (localEv.handled && (localEvents.length > 0 || afterCur > 0)) {
+          if (localEv.handled && (localEvents.length > 0 || localEv.body?.truncated === true || afterCur > 0)) {
             if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, localEv.status, localEv.body);
             return true;
           }

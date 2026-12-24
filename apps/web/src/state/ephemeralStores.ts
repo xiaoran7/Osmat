@@ -240,6 +240,7 @@ export function createRafBatcher<T>(onFlush: (items: T[]) => void): {
 
 export function createTimerBag(): {
   schedule: (key: string, fn: () => void, delayMs: number) => void;
+  cancel: (key: string) => void;
   clearAll: () => void;
 } {
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -252,6 +253,12 @@ export function createTimerBag(): {
         fn();
       }, delayMs);
       timers.set(key, id);
+    },
+    cancel(key) {
+      const prev = timers.get(key);
+      if (prev === undefined) return;
+      clearTimeout(prev);
+      timers.delete(key);
     },
     clearAll() {
       for (const id of timers.values()) clearTimeout(id);

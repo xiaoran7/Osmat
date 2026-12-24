@@ -3,6 +3,7 @@
  * Author: Tanner
  */
 import { Suspense, lazy, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import '../styles/context-sidebar.css';
 import { useI18n } from '../i18n/messages';
 import { workspaceLeafLabel } from '../lib/agenthubSessionTree';
 import { extractSessionDiffsFromItems } from '../lib/universalDiffParser';
