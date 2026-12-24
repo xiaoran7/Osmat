@@ -3,7 +3,9 @@ import { useI18n } from '../i18n/messages';
 import {
   buildAgentHubSidebarModel,
   type AgentHubSidebarItem,
+  type AgentHubSidebarSubItem,
 } from '../lib/agenthubSessionTree';
+import { canonicalSubagentLookupKeys, subItemMatchesQuery } from '../lib/agenthubSubagentTree';
 import { formatAgentHubBannerError } from '../lib/agenthubWorkspaceFormat';
 import { combineConversations, filterConversations, LOCAL_DEVICE, resolveDeviceFilter, type Conversation } from '../lib/conversationList';
 import {
@@ -69,11 +71,13 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   const showPinned = store.sessionFilter === 'pinned';
   const [batchMode, setBatchMode] = useState<boolean>(false);
   const [batchSelectedKeys, setBatchSelectedKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [expandedOverrides, setExpandedOverrides] = useState<ReadonlyMap<string, boolean>>(() => new Map());
 
   const archiveStore = useArchivedRemoteSessions();
   const undoStackRef = useRef<ArchiveUndoEntry[]>([]);
   useEffect(() => {
     undoStackRef.current.length = 0;
+    setExpandedOverrides(new Map());
   }, [archiveStore.scope]);
 
   const sortedRunners = useMemo(
@@ -235,6 +239,38 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     runners: agentHub.runners,
     resumeCandidate: agentHub.resumeCandidate,
   };
+
+  const handleToggleExpandParent = useCallback((parentKey: string, nextExpanded: boolean) => {
+    triggerTactileFeedback('tick');
+    setExpandedOverrides((prev) => {
+      const next = new Map(prev);
+      next.set(parentKey, nextExpanded);
+      return next;
+    });
+  }, []);
+
+  const handleOpenSubagent = useCallback((sub: AgentHubSidebarSubItem) => {
+    const deps = openDepsRef.current;
+    if (!sub.canOpen) return;
+    triggerTactileFeedback('tick');
+    if (sub.kind === 'bound' && sub.hubSessionId) {
+      if (deps.onOpenRemoteSession) deps.onOpenRemoteSession(sub.runnerId, sub.hubSessionId);
+      else deps.selectRemoteSession(sub.runnerId, sub.hubSessionId);
+      if (deps.isMobile) deps.setDrawerOpen(false);
+      return;
+    }
+    if (sub.candidate) {
+      const runner = deps.runners.find((r) => r.id === sub.runnerId);
+      if (!runner) return;
+      if (deps.isMobile) deps.setDrawerOpen(false);
+      void deps.resumeCandidate(runner, sub.candidate, {
+        onOptimisticOpen: (rid, hid) => {
+          if (deps.onOpenRemoteSession) deps.onOpenRemoteSession(rid, hid);
+          else deps.selectRemoteSession(rid, hid);
+        },
+      });
+    }
+  }, []);
 
   const handleOpenItem = useCallback((item: Conversation) => {
     const deps = openDepsRef.current;
@@ -599,6 +635,14 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
             {(() => {
               const activeTarget = agentHub.activeTarget;
               const activeProviderKey = agentHub.activeSession?.providerSessionId?.toLowerCase();
+              const activeCanonicalKeys = activeTarget && agentHub.activeSession?.providerSessionId
+                ? new Set(canonicalSubagentLookupKeys(
+                    activeTarget.runnerId,
+                    agentHub.activeSession.providerSessionId,
+                    agentHub.activeSession.agent,
+                  ))
+                : null;
+              const searchLower = deferredSearchQuery.trim().toLowerCase();
               const hasActiveRetry = agentHub.activeRetry?.sinceMs !== undefined;
               return visibleItems.map((item) => {
                 const source = item.kind === 'local' ? item.mirror : item;
@@ -607,6 +651,21 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                     (source.hubSessionId === activeTarget.hubSessionId ||
                       (!!source.providerSessionId && activeProviderKey === source.providerSessionId.toLowerCase()))
                   : item.kind === 'local' && item.session.sessionId === store.activeSessionId);
+                const selectedChild = !batchMode && item.kind !== 'local' && activeTarget && item.childItems?.length
+                  ? item.childItems.find((sub) =>
+                      sub.runnerId === activeTarget.runnerId &&
+                      (sub.hubSessionId === activeTarget.hubSessionId ||
+                        (activeCanonicalKeys !== null &&
+                          canonicalSubagentLookupKeys(sub.runnerId, sub.providerSessionId, item.agent, sub.rawId)
+                            .some((ck) => activeCanonicalKeys.has(ck)))))
+                  : undefined;
+                const hasSearchMatchChild = Boolean(
+                  searchLower && item.kind !== 'local' && item.childItems?.some((sub) => subItemMatchesQuery(sub, searchLower)),
+                );
+                const manualExpand = expandedOverrides.get(item.key);
+                const isExpanded = manualExpand !== undefined
+                  ? manualExpand
+                  : Boolean(selectedChild || hasSearchMatchChild);
                 const isChecked = batchMode && batchSelectedKeys.has(item.key);
                 const reconnecting = isSelected && item.status.dotClass === 'running' && hasActiveRetry;
                 const isRenaming = item.kind === 'local' && renamingId === item.session.sessionId;
@@ -625,6 +684,10 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                     isEn={isEn}
                     filterPinnedLabel={t.filterPinned}
                     localActions={localActions}
+                    isExpanded={isExpanded}
+                    selectedChildKey={selectedChild?.key ?? null}
+                    onToggleExpand={handleToggleExpandParent}
+                    onOpenSubagent={handleOpenSubagent}
                     onOpen={handleOpenItem}
                     onWarm={scheduleWarm}
                     onCancelWarm={cancelWarm}

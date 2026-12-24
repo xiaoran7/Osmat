@@ -373,8 +373,10 @@ describe('Partial-page cache state and multi-page history retry', () => {
     warmLoader.clear();
   });
 
-  it('transitions to historyFailed after 5 exhausted retries while keeping page-1 turns visible', async () => {
+  it('transitions to historyFailed after 5 exhausted retries while keeping page-1 turns visible, then recovers on manual reload', async () => {
     const page1Events = [makeMessageEvent(100, 'msg-1', 'Page 1 preserved', 'turn-1')];
+    const page2Events = [makeMessageEvent(400, 'msg-2', 'Page 2 manually recovered', 'turn-2')];
+    let page2ShouldFail = true;
     let page2Requests = 0;
     const fetchMock = vi.fn(async (input: string | URL) => {
       const url = new URL(String(input), 'https://osmat.test');
@@ -387,7 +389,8 @@ describe('Partial-page cache state and multi-page history retry', () => {
           return Response.json({ cursor: 400, has_more: true, events: page1Events });
         }
         page2Requests += 1;
-        return new Response('Bad Gateway', { status: 502 });
+        if (page2ShouldFail) return new Response('Bad Gateway', { status: 502 });
+        return Response.json({ cursor: 400, has_more: false, events: page2Events });
       }
       return Response.json(makeSessionsSnapshot());
     });
@@ -408,9 +411,27 @@ describe('Partial-page cache state and multi-page history retry', () => {
 
     expect(page2Requests).toBe(6); // initial + 5 retries
     expect(store.historyFailed).toBe(true);
+    expect(store.loadingHistory).toBe(false);
     expect(store.activeItems.map(item => item.text)).toEqual(['Page 1 preserved']);
     expect(peekRemoteSession(target)?.cursorMeta.cursor).toBe(0);
     expect(peekRemoteSession(target)?.fetchedAt).toBe(0);
+
+    // Backend recovers -> user triggers manual reload (forceFull = true).
+    page2ShouldFail = false;
+    const reloadPromise = store.refreshActiveHistory(true);
+    await vi.advanceTimersByTimeAsync(600);
+    await reloadPromise;
+    store = renderStore(target);
+
+    expect(page2Requests).toBe(7);
+    expect(store.historyFailed).toBe(false);
+    expect(store.loadingHistory).toBe(false);
+    expect(store.activeItems.map(item => item.text)).toEqual([
+      'Page 1 preserved',
+      'Page 2 manually recovered',
+    ]);
+    expect(peekRemoteSession(target)?.cursorMeta.cursor).toBe(400);
+    expect(peekRemoteSession(target)?.fetchedAt).toBeGreaterThan(0);
   });
 
   it('does not schedule retries or mutate historyState when aborted by switching sessions mid-load', async () => {
@@ -482,5 +503,129 @@ describe('Partial-page cache state and multi-page history retry', () => {
     expect(oldHubEventCalls).toBe(callsAfterSwitch);
     expect(store.historyFailed).toBe(false);
     expect(store.activeItems.map(item => item.text)).toEqual(['Other session']);
+  });
+
+  it('cancels an armed old retry timer immediately when switching sessions', async () => {
+    const page1Events = [makeMessageEvent(100, 'msg-1', 'Session A page 1', 'turn-1')];
+    let oldHubPage2Calls = 0;
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = new URL(String(input), 'https://osmat.test');
+      const hub = url.searchParams.get('hub');
+      if (url.pathname.includes('/sessions/') && url.pathname.endsWith(`/${HUB_ID}`)) {
+        return Response.json(makeDetailResponse(400));
+      }
+      if (url.pathname.includes('/sessions/') && url.pathname.endsWith('/hub-other')) {
+        return Response.json({
+          ...makeDetailResponse(10),
+          binding: { ...makeDetailResponse(10).binding, hub_session_id: 'hub-other', provider_session_id: 'native-other' },
+        });
+      }
+      if (url.pathname.includes('/events')) {
+        if (hub === HUB_ID) {
+          const after = Number(url.searchParams.get('after') ?? '0');
+          if (after === 0) return Response.json({ cursor: 400, has_more: true, events: page1Events });
+          oldHubPage2Calls += 1;
+          return new Response('Bad Gateway', { status: 502 });
+        }
+        return Response.json({
+          cursor: 10,
+          has_more: false,
+          events: [{
+            cursor: 10,
+            runner_id: RUNNER_ID,
+            payload: {
+              type: 'event',
+              event: {
+                kind: 'item/completed',
+                hub_session_id: 'hub-other',
+                raw: { params: { turnId: 't-other', item: { type: 'agentMessage', id: 'm-other', text: 'Session B ready', phase: 'final_answer' } } },
+              },
+            },
+          }],
+        });
+      }
+      return Response.json(makeSessionsSnapshot());
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const targetA = { runnerId: RUNNER_ID, hubSessionId: HUB_ID };
+    let store = renderStore(targetA);
+    await vi.advanceTimersByTimeAsync(10);
+    store = renderStore(targetA);
+    expect(oldHubPage2Calls).toBe(1);
+
+    // Retry timer (900ms) for targetA is now armed while no request is in flight.
+    const retryTimerIdx = setTimeoutSpy.mock.calls.findIndex(([, delay]) => delay === 900);
+    expect(retryTimerIdx).toBeGreaterThanOrEqual(0);
+    const retryTimerId = setTimeoutSpy.mock.results[retryTimerIdx]?.value;
+    expect(retryTimerId).toBeDefined();
+
+    store.selectRemoteSession(RUNNER_ID, 'hub-other');
+    store = renderStore(targetA);
+    expect(clearTimeoutSpy).toHaveBeenCalledWith(retryTimerId);
+
+    // Let Session B load and any immediate background preload settle, then verify no retry fires over 2.5s.
+    await vi.advanceTimersByTimeAsync(10);
+    const callsAfterSwitch = oldHubPage2Calls;
+    await vi.advanceTimersByTimeAsync(2_500);
+    store = renderStore(targetA);
+
+    expect(oldHubPage2Calls).toBe(callsAfterSwitch);
+    expect(store.historyFailed).toBe(false);
+    expect(store.activeItems.map(item => item.text)).toEqual(['Session B ready']);
+    setTimeoutSpy.mockRestore();
+    clearTimeoutSpy.mockRestore();
+  });
+
+  it('preserves failure exits for initial snapshot HTTP failure and empty snapshot timeout without staying stuck loading', async () => {
+    // 1) Initial snapshot HTTP 502 (no partial page) -> immediate historyFailed, never stuck loading.
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = new URL(String(input), 'https://osmat.test');
+      if (url.pathname.includes('/sessions/') && url.pathname.endsWith(`/${HUB_ID}`)) {
+        return Response.json(makeDetailResponse(400));
+      }
+      if (url.pathname.includes('/events')) {
+        return new Response('Bad Gateway', { status: 502 });
+      }
+      return Response.json(makeSessionsSnapshot());
+    }));
+
+    const target = { runnerId: RUNNER_ID, hubSessionId: HUB_ID };
+    let store = renderStore(target);
+    await vi.advanceTimersByTimeAsync(10);
+    store = renderStore(target);
+
+    expect(store.loadingHistory).toBe(false);
+    expect(store.historyFailed).toBe(true);
+
+    // 2) Bound session returning empty events exhausts 5 retries -> exits loading with timeout error.
+    hookState.unmount();
+    resetHooks();
+    clearCachedRemoteSessionEvents();
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = new URL(String(input), 'https://osmat.test');
+      if (url.pathname.includes('/sessions/') && url.pathname.endsWith(`/${HUB_ID}`)) {
+        return Response.json(makeDetailResponse(0));
+      }
+      if (url.pathname.includes('/events')) {
+        return Response.json({ cursor: 0, has_more: false, events: [] });
+      }
+      return Response.json(makeSessionsSnapshot());
+    }));
+
+    store = renderStore(target);
+    await vi.advanceTimersByTimeAsync(10);
+    store = renderStore(target);
+    expect(store.loadingHistory).toBe(true);
+    expect(store.historyFailed).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(7_500);
+    store = renderStore(target);
+    expect(store.loadingHistory).toBe(false);
+    expect(store.historyFailed).toBe(true);
+    expect(store.historyError).toBe('等待工作站同步会话超时，请重试');
   });
 });

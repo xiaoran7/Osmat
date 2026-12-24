@@ -1,7 +1,8 @@
 import {
   dispatchRemoteCommand, fetchRemoteEvents, fetchRemoteEventsPage, fetchRemoteSessionDetail, mergeTranscriptEvents,
-  type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionInfo,
+  type RemoteCommandRecord, type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
+import { isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { extractEventTurnId } from '@xiaoran7/agenthub-remote-core/fold';
 import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
 import { interruptedTurnIds } from '../lib/remoteFollowUps';
@@ -20,6 +21,35 @@ export type HistorySource = () => {
   alreadyPreviewed: Set<string>;
 };
 
+export function shouldWaitForInitialSnapshot(params: {
+  hasHistory: boolean;
+  hasPendingCmd: boolean;
+  bound: boolean;
+  sessionExecutionState?: string;
+  bindingExecutionState?: string;
+  isRunning: boolean;
+}): boolean {
+  if (params.hasHistory) return false;
+  return Boolean(
+    params.hasPendingCmd ||
+    params.bound ||
+    params.sessionExecutionState === 'connecting' ||
+    params.bindingExecutionState === 'connecting' ||
+    params.isRunning,
+  );
+}
+
+export function isAcceptedReceiptForTarget(
+  target: ActiveRemoteTarget | null,
+  runnerId: string,
+  receipt?: { status?: string; result?: { binding?: { hub_session_id?: string } } } | null,
+): boolean {
+  if (!target || target.runnerId !== runnerId || !receipt) return false;
+  const receiptHub = receipt.result?.binding?.hub_session_id;
+  if (receiptHub && receiptHub !== target.hubSessionId) return false;
+  return receipt.status === 'accepted' || receipt.status === 'succeeded';
+}
+
 export function hasLoadedHistory(events: readonly RemoteEventEnvelope[]) {
   return hasTranscriptContent(events) || events.some(frame => interruptedTurnIds(toCoreRemoteEvent(frame).payload.event).length > 0);
 }
@@ -27,6 +57,13 @@ export function hasLoadedHistory(events: readonly RemoteEventEnvelope[]) {
 interface PendingHistoryRetryState {
   key: string;
   count: number;
+}
+
+export interface HistoryRetryDecision {
+  outcome?: 'loading' | 'failed';
+  failureReason?: string;
+  retry?: { next: PendingHistoryRetryState; delayMs: number };
+  reset?: boolean;
 }
 
 export function planHistoryRetry(
@@ -39,6 +76,45 @@ export function planHistoryRetry(
     next: { key: targetKey, count },
     delayMs: count === 1 ? 900 : 1_500,
   };
+}
+
+export function resolveFailedHistoryRetry(
+  prev: PendingHistoryRetryState,
+  targetKey: string,
+  partialPageDisplayed: boolean,
+): HistoryRetryDecision {
+  if (!partialPageDisplayed && prev.key !== targetKey) return {};
+  const retry = planHistoryRetry(prev, targetKey);
+  return retry ? { retry } : { outcome: 'failed' };
+}
+
+export function resolveLoadedHistoryRetry(
+  prev: PendingHistoryRetryState,
+  targetKey: string,
+  detail: { binding?: { provider_session_id?: string | null; execution_state?: string } | null } | null,
+  commands: readonly RemoteCommandRecord[],
+  current: RemoteSessionInfo | undefined,
+  merged: readonly RemoteEventEnvelope[],
+): HistoryRetryDecision {
+  const hasPendingCmd = commands.some(command => !command.receipt);
+  const bound = Boolean(detail?.binding?.provider_session_id || current?.providerSessionId);
+  const awaitingInitialSnapshot = shouldWaitForInitialSnapshot({
+    hasHistory: hasLoadedHistory(merged),
+    hasPendingCmd,
+    bound,
+    sessionExecutionState: current?.executionState,
+    bindingExecutionState: detail?.binding?.execution_state,
+    isRunning: isRemoteSessionRunning(current),
+  });
+  if (hasPendingCmd || awaitingInitialSnapshot) {
+    const retry = planHistoryRetry(prev, targetKey);
+    if (retry) return { retry, outcome: awaitingInitialSnapshot ? 'loading' : undefined };
+    if (awaitingInitialSnapshot && (bound || !detail?.binding)) {
+      return { outcome: 'failed', failureReason: '等待工作站同步会话超时，请重试' };
+    }
+    return {};
+  }
+  return prev.key === targetKey ? { reset: true } : {};
 }
 
 export async function readRemoteHistory(
