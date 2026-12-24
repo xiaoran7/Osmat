@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `OsmatSettingsPage` 移动端下钻与用量副视图切换时因 `.settings-md-detail-inner` 重挂载导致焦点跌落至 `document.body` 的问题（新增 `tabIndex={-1}` 容器焦点接管、`data-settings-cat` 锚点及返回索引/搜索框时的 `requestAnimationFrame` 焦点恢复）；将 `searchOrigin` 严格限定为仅搜索结果行点击写入（桌面左侧导航点击、编辑/清空搜索与 `externalNavTarget` 均重置，避免按 `Escape` 复活旧搜索词）；同步将搜索清除按钮 `aria-label` 本地化为中英双语（`清除搜索` / `Clear search`）。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
