@@ -250,4 +250,78 @@ describe('AgentHub server proxy HTTP 429 Retry-After propagation', () => {
       sessions: [{ hub_session_id: 'local-readable' }],
     });
   });
+
+  it('does not fail over bound Tailnet route 429 to secondary route or base on JSON GET or SSE, preserving Retry-After in 1 request', async () => {
+    const gateway = 'https://gateway.example.org';
+    const tailnetA = 'https://station-a.example.ts.net:3443';
+    const tailnetB = 'https://station-b.example.ts.net:3443';
+
+    root = mkdtempSync(join(tmpdir(), 'osmat-429-tailnet-'));
+    const runnerDir = join(root, 'data', 'runner');
+    mkdirSync(runnerDir, { recursive: true });
+    mkdirSync(join(root, 'ws'), { recursive: true });
+    writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify({ device_id: 'desk-tn' }));
+    writeFileSync(join(runnerDir, 'binding.json'), JSON.stringify({
+      device_id: 'desk-tn',
+      registered: true,
+      gateway,
+      preferred_gateways: [tailnetA, tailnetB],
+    }));
+
+    const calls: string[] = [];
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (!url.pathname.startsWith('/v3/remote/')) return new Response(null, { status: 404 });
+      calls.push(url.href);
+      if (url.origin === tailnetA) {
+        return Response.json(
+          { ok: false, error: 'rate_limited', message: 'Tailnet gateway rate limited' },
+          { status: 429, headers: { 'Retry-After': '60' } },
+        );
+      }
+      if (url.pathname === '/v3/remote/stream') {
+        return new Response('id: 99\ndata: {"ok":true}\n\n', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      return Response.json({ ok: true, cursor: 99, runners: [], sessions: [] });
+    };
+
+    server = createOsmatServer({
+      dataDir: join(root, 'data'),
+      workspaceDir: join(root, 'ws'),
+      agentHubHomeDir: join(root, 'legacy'),
+      skipAdbProbe: true,
+      autoStartRunner: false,
+      fetchImpl: fakeFetch,
+    });
+    server.productStore.updateSettings({
+      agentHubBaseUrl: gateway,
+      agentHubToken: 'tok-tn',
+      agentHubCookie: '',
+    });
+    server.runnerSidecar.syncGatewayHint(gateway, server.productStore.getPublicSettings().agentHubAuthFingerprint);
+    const osmatBase = (await server.start(0)).url;
+
+    // 1. Direct proxyJson with bound Tailnet routes: single request to tailnetA, returns 429 + Retry-After: 60
+    const client = new AgentHubGatewayClient(server.productStore, fakeFetch, () => [tailnetA, tailnetB]);
+    const proxyRes = await client.proxyJson('GET', '/v3/remote/sessions');
+    expect(calls).toEqual([`${tailnetA}/v3/remote/sessions`]);
+    expect(proxyRes).toMatchObject({
+      ok: false,
+      status: 429,
+      code: 'rate_limited',
+      retryAfter: '60',
+      retryAfterMs: 60_000,
+      body: { ok: false, error: 'rate_limited', message: 'Tailnet gateway rate limited' },
+    });
+
+    // 2. SSE /v3/remote/stream with bound Tailnet routes: single request to tailnetA, returns 429 + Retry-After: 60
+    calls.length = 0;
+    const sseRes = await fetch(`${osmatBase}/v3/remote/stream`);
+    expect(calls).toEqual([`${tailnetA}/v3/remote/stream`]);
+    expect(sseRes.status).toBe(429);
+    expect(sseRes.headers.get('retry-after')).toBe('60');
+  });
 });

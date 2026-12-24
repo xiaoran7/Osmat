@@ -50,7 +50,9 @@ const LARGE_PAYLOAD_TIMEOUT_MS = 30_000;
 const SSE_CONNECT_TIMEOUT_MS = 25_000;
 const DEFAULT_GET_MAX_RETRIES = 2;
 const DEFAULT_RETRY_BASE_DELAY_MS = 250;
-const RETRYABLE_GATEWAY_STATUSES = RETRYABLE_TRANSIENT_HTTP_STATUSES;
+const RETRYABLE_GATEWAY_STATUSES = new Set(
+  [...RETRYABLE_TRANSIENT_HTTP_STATUSES].filter((status) => status !== 429),
+);
 const TAILNET_CONNECT_MS = 2_000;
 const TAILNET_BODY_TIMEOUT_MS = 5_000;
 const TAILNET_RETRY_MS = 60_000;
@@ -301,7 +303,7 @@ export class AgentHubGatewayClient {
       await fallback.body?.cancel().catch(() => undefined);
       return { ok: fallback.ok, status: fallback.status, retryAfter: null, text: '' };
     }
-    if (request.skipRetryableBody && fallback.status !== 429 && RETRYABLE_GATEWAY_STATUSES.has(fallback.status)) {
+    if (request.skipRetryableBody && RETRYABLE_GATEWAY_STATUSES.has(fallback.status)) {
       const retryAfter = fallback.headers.get('retry-after');
       await fallback.body?.cancel().catch(() => undefined);
       return { ok: fallback.ok, status: fallback.status, retryAfter, text: '' };
@@ -546,7 +548,7 @@ export class AgentHubGatewayClient {
           if (response.status >= 300 && response.status < 400) {
             return this.fail(502, 'AGENTHUB_REDIRECT_BLOCKED', 'Refusing to follow HTTP redirect on AgentHub proxy request.');
           }
-          if (method === 'GET' && response.status !== 429 && RETRYABLE_GATEWAY_STATUSES.has(response.status) && attempt < maxRetries) {
+          if (method === 'GET' && RETRYABLE_GATEWAY_STATUSES.has(response.status) && attempt < maxRetries) {
             const waitMs = computeRetryDelayMs(attempt, baseDelayMs, response.retryAfter);
             if (waitMs > 0) await delayWithAbort(waitMs, options.signal);
             continue;
