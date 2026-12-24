@@ -150,6 +150,7 @@ export {
 } from './collab-guards.js';
 
 export {
+  CATASTROPHIC_SHELL_RE,
   evaluateToolApprovalRequirement,
   findFirstKeptEntryId,
   isContextOverflowError,
