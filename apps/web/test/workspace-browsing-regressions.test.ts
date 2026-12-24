@@ -51,7 +51,7 @@ async function connectServerHub(extraHandler?: (url: string, init?: RequestInit)
 function makeMinimalStore(overrides: Partial<OsmatProductStore> = {}): OsmatProductStore {
   return {
     connectionMode: 'server-hub',
-    hostCapabilities: { platform: 'darwin', workspaceRoot: '/Users/tanner/secret-host-root' },
+    hostCapabilities: { platform: 'darwin', workspaceRoot: '/Users/example/secret-host-root' },
     rightSidebarOpen: true,
     rightSidebarTab: 'files',
     setRightSidebarOpen: vi.fn(),
@@ -213,19 +213,19 @@ describe('workspace isolation, error recovery, and folder navigation regressions
         error: 'permission_denied',
         message: '无法读取目录。',
         currentPath: '',
-        parentPath: '/Users/tanner',
-        roots: ['/Users/tanner', '/'],
+        parentPath: '/Users/example',
+        roots: ['/Users/example', '/'],
         entries: [],
       }),
     }));
 
-    const res = await browseProductDirectory('/Users/tanner/restricted');
+    const res = await browseProductDirectory('/Users/example/restricted');
     expect(res).toEqual({
       ok: false,
       error: 'permission_denied',
-      currentPath: '/Users/tanner/restricted',
-      parentPath: '/Users/tanner',
-      roots: ['/Users/tanner', '/'],
+      currentPath: '/Users/example/restricted',
+      parentPath: '/Users/example',
+      roots: ['/Users/example', '/'],
       entries: [],
       message: '无法读取目录。',
     });
