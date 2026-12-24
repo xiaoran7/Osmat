@@ -31,6 +31,7 @@ import { useDovetPluginStore } from './state/useDovetPluginStore';
 import { useMagpiePluginStore } from './state/useMagpiePluginStore';
 import { useProductStore } from './state/useProductStore';
 import { useRemoteDesktopStore } from './state/useRemoteDesktopStore';
+import { resolveMobileComposerFolded } from './utils/chatViewportStage';
 import {
   readPersistedStageState,
   writePersistedStageState,
@@ -388,16 +389,14 @@ export function App() {
       const prevTop = lastScrollTopRef.current;
       lastScrollTopRef.current = curTop;
 
-      const distToBottom = el.scrollHeight - curTop - el.clientHeight;
-      if (distToBottom <= 48) {
-        if (composerFolded) setComposerFolded(false);
-        return;
-      }
-      if (curTop < prevTop - 16 && curTop > 40 && document.activeElement?.id !== 'osmat-remote-prompt') {
-        if (!composerFolded) setComposerFolded(true);
-      } else if (curTop > prevTop + 20) {
-        if (composerFolded) setComposerFolded(false);
-      }
+      const nextFolded = resolveMobileComposerFolded({
+        folded: composerFolded,
+        prevTop,
+        curTop,
+        distToBottom: el.scrollHeight - curTop - el.clientHeight,
+        promptFocused: document.activeElement?.id === 'osmat-remote-prompt',
+      });
+      if (nextFolded !== composerFolded) setComposerFolded(nextFolded);
     },
     [composerFolded, isMobile, effectivePrimaryStage, store.activeSession],
   );
