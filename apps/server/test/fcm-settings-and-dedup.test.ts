@@ -146,6 +146,159 @@ describe('Server ProductSettings FCM gating and post-delivery dedup', () => {
     expect(sendAttempts).toBe(1);
   });
 
+  it('coalesces concurrent identical dispatches in-flight, allows immediate retry on failure, and keeps cancel_approval dedup stable by approvalId', async () => {
+    const dataDir = makeTemp('osmat-fcm-inflight-data-');
+    const secDir = makeTemp('osmat-fcm-inflight-sec-');
+    const saPath = writeTestServiceAccount(secDir, 'osmat-inflight-proj');
+
+    let sendCalls = 0;
+    let shouldFailSend = false;
+    let gatePromise: Promise<void> | null = null;
+    let releaseGate: (() => void) | null = null;
+    let sendStarted: (() => void) | null = null;
+
+    const armGate = (): Promise<void> => {
+      gatePromise = new Promise<void>((resolve) => {
+        releaseGate = () => {
+          releaseGate = null;
+          gatePromise = null;
+          resolve();
+        };
+      });
+      return new Promise<void>((resolve) => {
+        sendStarted = resolve;
+      });
+    };
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'ya29.inflight-tok', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === 'https://fcm.googleapis.com/v1/projects/osmat-inflight-proj/messages:send') {
+        sendCalls += 1;
+        sendStarted?.();
+        sendStarted = null;
+        if (gatePromise) await gatePromise;
+        if (shouldFailSend) {
+          return new Response(JSON.stringify({ error: { status: 'INTERNAL' } }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ name: `projects/osmat-inflight-proj/messages/m-${sendCalls}` }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const fcm = new FcmPushService({
+      dataDir,
+      serviceAccountPath: saPath,
+      fetchImpl: mockFetch,
+    });
+    fcm.registerDevice({ token: 'valid-android-fcm-token-inflight-1234567890' });
+
+    // 1. Concurrent identical reply events coalesce into a single in-flight FCM send
+    const firstSendStarted = armGate();
+    const replyPayload = {
+      title: 'Osmat · 并发测试',
+      body: '同一事件并发进入',
+      type: 'reply' as const,
+      sessionId: 'sess_conc_1',
+      runId: 'run_conc_1',
+    };
+    const p1 = fcm.sendNotification(replyPayload);
+    await firstSendStarted;
+    const p2 = fcm.sendNotification(replyPayload);
+    releaseGate?.();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(sendCalls).toBe(1);
+    expect(r1.ok).toBe(true);
+    expect(r1.sent).toBe(1);
+    expect(r2.ok).toBe(true);
+    expect(r2.sent).toBe(1);
+
+    // Subsequent call after completion hits recentDispatches dedup
+    const r3 = await fcm.sendNotification(replyPayload);
+    expect(r3.ok).toBe(true);
+    expect(r3.sent).toBe(0);
+    expect(r3.skippedReason).toBe('deduplicated');
+    expect(sendCalls).toBe(1);
+
+    // 2. Concurrent identical events that fail coalesce into 1 attempt and allow immediate retry
+    shouldFailSend = true;
+    const failSendStarted = armGate();
+    const failPayload = {
+      title: 'Osmat · 失败可重试',
+      body: '首次并发失败后立即重试',
+      type: 'reply' as const,
+      sessionId: 'sess_conc_2',
+      runId: 'run_conc_2',
+    };
+    const fp1 = fcm.sendNotification(failPayload);
+    await failSendStarted;
+    const fp2 = fcm.sendNotification(failPayload);
+    releaseGate?.();
+    const [fr1, fr2] = await Promise.all([fp1, fp2]);
+    expect(sendCalls).toBe(2);
+    expect(fr1.ok).toBe(false);
+    expect(fr1.sent).toBe(0);
+    expect(fr2.ok).toBe(false);
+    expect(fr2.sent).toBe(0);
+
+    // Immediate retry after failure succeeds without being deduplicated
+    shouldFailSend = false;
+    const retryRes = await fcm.sendNotification(failPayload);
+    expect(retryRes.ok).toBe(true);
+    expect(retryRes.sent).toBe(1);
+    expect(retryRes.skippedReason).toBeUndefined();
+    expect(sendCalls).toBe(3);
+
+    // 3. cancel_approval deduplicates stably by approvalId (even when title/body/sessionId/runId differ), both concurrently and post-delivery
+    const cancelStarted = armGate();
+    const cp1 = fcm.sendNotification({
+      type: 'cancel_approval',
+      approvalId: 'appr-stable-42',
+      sessionId: 'sess_a',
+      runId: 'run_a',
+      title: 'Title A',
+      body: 'Body A',
+    });
+    await cancelStarted;
+    const cp2 = fcm.sendNotification({
+      type: 'cancel_approval',
+      approvalId: 'appr-stable-42',
+      sessionId: 'sess_b',
+      runId: 'run_b',
+      title: 'Title B',
+      body: 'Body B',
+    });
+    releaseGate?.();
+    const [cr1, cr2] = await Promise.all([cp1, cp2]);
+    expect(sendCalls).toBe(4);
+    expect(cr1.ok).toBe(true);
+    expect(cr2.ok).toBe(true);
+
+    const cr3 = await fcm.sendNotification({
+      type: 'cancel_approval',
+      approvalId: 'appr-stable-42',
+      sessionId: 'sess_c',
+      runId: 'run_c',
+      title: 'Title C',
+      body: 'Body C',
+    });
+    expect(cr3.ok).toBe(true);
+    expect(cr3.sent).toBe(0);
+    expect(cr3.skippedReason).toBe('deduplicated');
+    expect(sendCalls).toBe(4);
+  });
+
   it('suppresses server-hub reply, error, and approval FCM pushes when fcmEnabled or notificationsEnabled is false', async () => {
     const dataDir = makeTemp('osmat-fcm-gate-data-');
     const wsDir = makeTemp('osmat-fcm-gate-ws-');
