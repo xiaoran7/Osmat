@@ -27,6 +27,17 @@ export interface CanvasKeyEventLike {
   isComposing?: boolean;
 }
 
+export function isCanvasFocusReleaseShortcut(event: CanvasKeyEventLike): boolean {
+  return (
+    event.key === 'Escape' &&
+    event.ctrlKey &&
+    event.altKey &&
+    !event.shiftKey &&
+    !event.metaKey &&
+    !event.isComposing
+  );
+}
+
 export function buildCanvasKeyInputPayload(event: CanvasKeyEventLike): RunnerDesktopInputPayload | null {
   if (!event.key || event.key === 'Unidentified' || event.isComposing || isBareModifierKey(event.key)) {
     return null;
@@ -477,4 +488,69 @@ export function formatRunnerRemoteBadge(
   const rttPart = rttMs > 0 ? ` · ${rttMs}ms` : '';
   const fpsPart = rttMs > 0 || hudFps > 0 ? ` · ${Math.max(0, hudFps)}fps` : '';
   return `${base} · ${qual}${rttPart}${fpsPart}`;
+}
+
+export function shouldFallbackToFullScreenCapture(
+  capturedWindow: number | null,
+  result: { ok: boolean; errorCode?: string },
+): boolean {
+  return capturedWindow !== null && !result.ok && result.errorCode === 'window_not_found';
+}
+
+export function isLatestRequest(
+  requestSeq: number,
+  currentSeq: number,
+  signal?: AbortSignal,
+  mounted = true,
+): boolean {
+  return mounted && requestSeq === currentSeq && !signal?.aborted;
+}
+
+export async function drawJpegBase64ToCanvas(
+  canvas: HTMLCanvasElement,
+  jpegBase64: string,
+  shouldCommit?: () => boolean,
+): Promise<boolean> {
+  const draw = (source: ImageBitmap | HTMLImageElement, width: number, height: number) => {
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    canvas.parentElement?.style.setProperty('--rd-ratio', String(width / height));
+    canvas.getContext('2d')?.drawImage(source, 0, 0, width, height);
+  };
+  const binary = atob(jpegBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: 'image/jpeg' });
+  if (typeof createImageBitmap === 'function') {
+    const bmp = await createImageBitmap(blob);
+    try {
+      if (shouldCommit && !shouldCommit()) return false;
+      draw(bmp, bmp.width, bmp.height);
+      return true;
+    } finally {
+      bmp.close();
+    }
+  }
+  const url = URL.createObjectURL(blob);
+  try {
+    return await new Promise<boolean>((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        if (shouldCommit && !shouldCommit()) {
+          resolve(false);
+          return;
+        }
+        draw(img, img.naturalWidth, img.naturalHeight);
+        resolve(true);
+      };
+      img.onerror = () => reject(new Error('image_decode_failed'));
+      img.src = url;
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }

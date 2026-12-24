@@ -8,7 +8,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import java.net.HttpURLConnection
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ArrayBlockingQueue
@@ -50,7 +49,7 @@ internal class MobileNodeRelayWorker(
     private var relayThread: Thread? = null
 
     @Volatile
-    private var activePollConnection: HttpURLConnection? = null
+    private var activeRelayAbortHook: (() -> Unit)? = null
 
     @Volatile
     private var commandExecutor: ExecutorService? = null
@@ -76,8 +75,8 @@ internal class MobileNodeRelayWorker(
     @Synchronized
     fun stop() {
         if (!relayRunning.compareAndSet(true, false)) return
-        runCatching { activePollConnection?.disconnect() }
-        activePollConnection = null
+        runCatching { activeRelayAbortHook?.invoke() }
+        activeRelayAbortHook = null
         signalWake()
         relayThread?.interrupt()
         relayThread = null
@@ -96,7 +95,7 @@ internal class MobileNodeRelayWorker(
             seenCommandIds.clear()
         }
         authPaused.set(false)
-        runCatching { activePollConnection?.disconnect() }
+        runCatching { activeRelayAbortHook?.invoke() }
         signalWake()
         if (relayRunning.get()) {
             relayThread?.interrupt()
@@ -177,6 +176,7 @@ internal class MobileNodeRelayWorker(
                     "/v3/remote/mobile-nodes/heartbeat",
                     hbPayload,
                     isCancelled = { !relayRunning.get() || resetGeneration.get() != hbGen },
+                    onAbortableConnection = { activeRelayAbortHook = it },
                 )
                 if (resetGeneration.get() != hbGen) {
                     Thread.interrupted()
@@ -212,12 +212,7 @@ internal class MobileNodeRelayWorker(
                 requestBody = null,
                 readTimeoutMs = LONG_POLL_READ_TIMEOUT_MS,
                 isCancelled = { !relayRunning.get() || resetGeneration.get() != pollGen },
-                onConnectionOpened = { conn ->
-                    activePollConnection = conn
-                    if (conn != null && (!relayRunning.get() || resetGeneration.get() != pollGen)) {
-                        runCatching { conn.disconnect() }
-                    }
-                },
+                onAbortableConnection = { activeRelayAbortHook = it },
             )
             if (resetGeneration.get() != pollGen) {
                 Thread.interrupted()

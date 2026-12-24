@@ -48,6 +48,8 @@ export interface OsmatConfigFileSchema {
   upstreamBaseUrl: string;
   agentHubBaseUrl: string;
   smartPcActiveMute?: boolean;
+  fcmEnabled?: boolean;
+  notificationsEnabled?: boolean;
   memoryPrivacy: 'file-only';
   paths: {
     memoryDir: string;
@@ -185,6 +187,20 @@ export function readOsmatConfigOverrides(layout: OsmatHomeLayout): Partial<Produ
       warnings.push('smartPcActiveMute (INVALID_BOOLEAN): must be a boolean');
     }
   }
+  if (raw.fcmEnabled !== undefined) {
+    if (typeof raw.fcmEnabled === 'boolean') {
+      out.fcmEnabled = raw.fcmEnabled;
+    } else {
+      warnings.push('fcmEnabled (INVALID_BOOLEAN): must be a boolean');
+    }
+  }
+  if (raw.notificationsEnabled !== undefined) {
+    if (typeof raw.notificationsEnabled === 'boolean') {
+      out.notificationsEnabled = raw.notificationsEnabled;
+    } else {
+      warnings.push('notificationsEnabled (INVALID_BOOLEAN): must be a boolean');
+    }
+  }
 
   if (warnings.length > 0) {
     console.warn(`[osmat-home] config.json validation warning (${layout.configFile}): ${warnings.join('; ')}`);
@@ -202,6 +218,8 @@ export function syncOsmatConfigFile(layout: OsmatHomeLayout, settings: ProductSe
     upstreamBaseUrl: settings.upstreamBaseUrl,
     agentHubBaseUrl: settings.agentHubBaseUrl,
     smartPcActiveMute: settings.smartPcActiveMute,
+    fcmEnabled: settings.fcmEnabled,
+    notificationsEnabled: settings.notificationsEnabled,
     memoryPrivacy: 'file-only',
     paths: {
       memoryDir: 'memory',

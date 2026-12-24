@@ -18,9 +18,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetClientRect, IsIconic, IsZoomed, SetForegroundWindow, ShowWindow,
-    HTCAPTION, HTCLIENT, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WM_DPICHANGED,
-    LoadIconW, SendMessageW, ICON_BIG, IDI_APPLICATION, WM_SETICON,
+    AllowSetForegroundWindow, BringWindowToTop, GetClientRect, IsIconic, IsZoomed,
+    SetForegroundWindow, ShowWindow, ASFW_ANY, HTCAPTION, HTCLIENT, SW_RESTORE, SW_SHOWMAXIMIZED,
+    SW_SHOWNORMAL, WM_DPICHANGED, LoadIconW, SendMessageW, ICON_BIG, IDI_APPLICATION, WM_SETICON,
     WM_ERASEBKGND, WM_NCDESTROY, WM_NCHITTEST,
 };
 
@@ -390,6 +390,13 @@ pub fn set_window_cloak(hwnd: HWND, cloaked: bool) -> bool {
 
 pub fn set_window_cloak_raw(hwnd_raw: usize, cloaked: bool) -> bool {
     set_window_cloak(HWND(hwnd_raw as *mut c_void), cloaked)
+}
+
+/// Grants Windows foreground activation permission to the authenticated running host PID,
+/// falling back to `ASFW_ANY` only when a legacy host reply omits the PID.
+pub fn allow_host_set_foreground(host_pid: Option<u32>) -> bool {
+    let target_pid = host_pid.filter(|&pid| pid > 0).unwrap_or(ASFW_ANY);
+    unsafe { AllowSetForegroundWindow(target_pid).is_ok() }
 }
 
 /// Uncloaks and guarantees `WS_VISIBLE` while preserving maximized (`IsZoomed`) state,
