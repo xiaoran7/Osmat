@@ -18,6 +18,7 @@ import {
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type Dispatch,
+  type MutableRefObject,
   type SetStateAction,
 } from 'react';
 import { MESSAGES } from '../i18n/messages';
@@ -49,6 +50,11 @@ import {
   syncRemoveRemoteAttachmentById,
   type SerializedAttachmentQueue,
 } from '../lib/composerAttachmentIntake';
+import {
+  exceedsRemoteCommandBudget,
+  REMOTE_PAYLOAD_TOO_LARGE_EN,
+  REMOTE_PAYLOAD_TOO_LARGE_ZH,
+} from '../lib/composerSubmitPreflight';
 import { ComposerInput, ComposerPermissionButton, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
 import {
   AgentHubComposerPopover,
@@ -91,7 +97,10 @@ export interface AgentHubComposerProps {
   cmdBusy: boolean;
   controlPending?: boolean;
   browserOnline: boolean;
+  desktopOccupied?: boolean;
   canDeliverNow?: boolean;
+  canEnqueuePrompt?: boolean;
+  writeBlockedReason?: string;
   canSteer?: boolean;
   runningSend?: RunningSendMode;
   queueLength?: number;
@@ -113,6 +122,7 @@ export interface AgentHubComposerProps {
   onEditQueued: () => void;
   onCancelQueued: () => void;
   onToast?: (message: string) => void;
+  isInputActiveRef?: MutableRefObject<() => boolean>;
 }
 
 export type RemoteAttachmentSizeStatus = 'ok' | 'empty' | 'too_large';
@@ -255,7 +265,10 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   cmdBusy,
   controlPending = false,
   browserOnline,
-  canDeliverNow = browserOnline && session.online && !cmdBusy && !isRemoteRunning,
+  desktopOccupied = false,
+  canDeliverNow = browserOnline && session.online && !cmdBusy && !isRemoteRunning && !desktopOccupied,
+  canEnqueuePrompt = !controlPending && !desktopOccupied,
+  writeBlockedReason = '',
   canSendGoalNow = false,
   contextUsage,
   canSteer = false,
@@ -278,6 +291,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   onEditQueued,
   onCancelQueued,
   onToast,
+  isInputActiveRef,
 }: AgentHubComposerProps) {
   const inputId = useId();
   const locale = isEn ? 'en' : 'zh';
@@ -304,6 +318,17 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   const intakeQueueRef = useRef<SerializedAttachmentQueue | null>(null);
   if (!intakeQueueRef.current) intakeQueueRef.current = createSerializedAttachmentQueue();
   const imeGuard = useImeCompositionGuard({ scopeKey: stageVisible ? sessionScopeKey : null });
+  const voiceActiveRef = useRef(voice.active);
+  voiceActiveRef.current = voice.active;
+  useEffect(() => {
+    if (!isInputActiveRef) return;
+    isInputActiveRef.current = () => {
+      if (imeGuard.isComposing() || voiceActiveRef.current) return true;
+      const el = textareaRef.current;
+      return Boolean(el && typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number' && el.selectionStart !== el.selectionEnd);
+    };
+    return () => { isInputActiveRef.current = () => false; };
+  }, [imeGuard, isInputActiveRef]);
 
   const [openPopover, setOpenPopover] = useState<'attach' | 'perm' | 'model' | 'context' | null>(null);
   useEffect(() => {
@@ -328,6 +353,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   const allowSteer = canSteer && !promptDraft.trimStart().startsWith('/');
   const queueDefault = runningSendIntent(runningSend) === 'queue';
   const willSendNow = canDeliverNow || (canSendGoalNow && isGoalDraft) || (allowSteer && !queueDefault);
+  const writeBlocked = desktopOccupied || controlPending || (!willSendNow && !canEnqueuePrompt);
   const attachmentPreviews = useMemo(() => attachments.flatMap((attachment) => (
     isRasterImageAttachment(attachment)
       ? [{ id: getRemoteAttachmentClientId(attachment), media_type: attachment.media_type, data: attachment.data }]
@@ -460,8 +486,15 @@ export const AgentHubComposer = memo(function AgentHubComposer({
 
   const submit = (alternate = false) => {
     if (voice.active || submitting.current) return;
-    if (controlPending) {
-      onToast?.(isEn ? 'Wait for session control to finish before sending.' : '请等控制权切换完成后再发送');
+    const queueIntent = runningSendIntent(runningSend, alternate) === 'queue';
+    const canDirectNow = canDeliverNow || (canSendGoalNow && isGoalDraft) || (allowSteer && !queueIntent);
+    if (desktopOccupied || controlPending || (!canDirectNow && !canEnqueuePrompt)) {
+      onToast?.(
+        writeBlockedReason ||
+          (desktopOccupied
+            ? (isEn ? 'Active in Codex Desktop. Close or release it on desktop before sending.' : 'Codex 桌面端正在占用此会话，请先在桌面端关闭或释放后再发送')
+            : (isEn ? 'Wait for session control to finish before sending.' : '请等控制权切换完成后再发送')),
+      );
       return;
     }
     const text = promptDraft.trim();
@@ -470,16 +503,33 @@ export const AgentHubComposer = memo(function AgentHubComposer({
       onToast?.(isEn ? 'Send images in a separate message.' : '图片请单独发送');
       return;
     }
+    const prompt = text || (isEn ? 'Inspect the attached file(s).' : '请查看附件内容。');
+    const resolvedModel = selectedModel || (session.agent === 'codex' ? session.model : undefined);
+    const resolvedEffort = effectiveEffort || undefined;
+    const wireAttachments = attachments.length > 0 ? attachments : undefined;
+    if (exceedsRemoteCommandBudget({
+      mode: 'send_prompt',
+      hubSessionId: session.hubSessionId,
+      hostGeneration: session.hostGeneration ?? null,
+      promptText: prompt,
+      attachments: wireAttachments,
+      model: resolvedModel,
+      effort: resolvedEffort,
+      permissionMode,
+    })) {
+      onToast?.(isEn ? REMOTE_PAYLOAD_TOO_LARGE_EN : REMOTE_PAYLOAD_TOO_LARGE_ZH);
+      return;
+    }
     imeGuard.reset();
     submitting.current = true;
     setOpenPopover(null);
     void onSubmitPrompt({
-      prompt: text || (isEn ? 'Inspect the attached file(s).' : '请查看附件内容。'),
-      model: selectedModel || (session.agent === 'codex' ? session.model : undefined),
+      prompt,
+      model: resolvedModel,
       permissionMode,
-      effort: effectiveEffort || undefined,
-      attachments: attachments.length > 0 ? attachments : undefined,
-    }, runningSendIntent(runningSend, alternate) === 'queue').finally(() => { submitting.current = false; });
+      effort: resolvedEffort,
+      attachments: wireAttachments,
+    }, queueIntent).finally(() => { submitting.current = false; });
   };
 
   const handleFormSubmit = (e: FormEvent<HTMLFormElement>) => {
@@ -662,11 +712,13 @@ export const AgentHubComposer = memo(function AgentHubComposer({
             id={inputId}
             rows={1}
             placeholder={
-              isRemoteRunning
-                ? allowSteer && !queueDefault ? copy.remoteSteerPlaceholder : copy.remoteQueuePlaceholder
-                : !browserOnline || !session.online
-                  ? copy.remoteOfflinePlaceholder
-                  : copy.composerPlaceholder
+              desktopOccupied && writeBlockedReason
+                ? writeBlockedReason
+                : isRemoteRunning
+                  ? allowSteer && !queueDefault ? copy.remoteSteerPlaceholder : copy.remoteQueuePlaceholder
+                  : !browserOnline || !session.online
+                    ? copy.remoteOfflinePlaceholder
+                    : copy.composerPlaceholder
             }
             title={runnerLabel}
             value={promptDraft}
@@ -689,8 +741,8 @@ export const AgentHubComposer = memo(function AgentHubComposer({
           />
         </ComposerInput>
 
-        <ComposerToolbar voice={voice} canSend={canSend && !controlPending && !turnTransition}
-          sendLabel={willSendNow ? (allowSteer ? copy.sendSteer : copy.sendBtn) : copy.addToQueue}
+        <ComposerToolbar voice={voice} canSend={canSend && !writeBlocked && !turnTransition}
+          sendLabel={writeBlocked && writeBlockedReason ? writeBlockedReason : willSendNow ? (allowSteer ? copy.sendSteer : copy.sendBtn) : copy.addToQueue}
           onStop={canInterruptTurn ? onInterrupt : undefined}
           stopDisabled={turnTransition === 'stopping' || (cmdBusy && turnTransition !== 'starting')}
           stopLabel={copy.stopBtn}>
@@ -722,6 +774,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
       <AgentHubComposerPopover
         openPopover={attachMenuOpen || permMenuOpen ? openPopover : null}
         popoverRef={popoverRef}
+        triggerRef={openPopover === 'attach' ? plusBtnRef : permBtnRef}
         popoverStyle={popoverStyle}
         isEn={isEn}
         permissionMode={permissionMode}

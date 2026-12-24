@@ -103,6 +103,7 @@ internal class LoopbackMagpieRoutes(
                 cfClientSecretOverride = body["cfClientSecret"].strOrNull(),
                 clearApiKey = body["clearApiKey"].boolOrNull() == true,
                 clearCfSecret = body["clearCfSecret"].boolOrNull() == true,
+                reusePrimaryEndpointOverride = body["reusePrimaryEndpoint"].boolOrNull(),
             )
             return reply(res.status, res.bodyJson)
         }

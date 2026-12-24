@@ -65,7 +65,11 @@ export interface CrossDevicePeerSummary {
 
 export interface LocalPhoneExecutorAdapter {
   isAvailable(): Promise<boolean>;
-  invoke(action: string, params: Record<string, unknown>): Promise<{ ok: boolean; data?: unknown; code?: string; message?: string }>;
+  invoke(
+    action: string,
+    params: Record<string, unknown>,
+    options?: { signal?: AbortSignal },
+  ): Promise<{ ok: boolean; data?: unknown; code?: string; status?: number; message?: string }>;
 }
 
 const BLOCKED_PUBLIC_RELAY_HOSTS = [
@@ -234,6 +238,9 @@ export class CrossDeviceBridge {
       }
     }
 
+    if (options?.signal?.aborted) {
+      return { ok: false, pcs, phones, warning: 'CLIENT_ABORTED' };
+    }
     if (this.localPhoneAdapter && (await this.localPhoneAdapter.isAvailable().catch(() => false))) {
       if (!phones.some((p) => p.transport === 'local-adb')) {
         phones.push({
@@ -453,11 +460,17 @@ export class CrossDeviceBridge {
         const peers = await this.listPeers({ signal });
         return { ok: true, data: { phones: peers.phones, count: peers.phones.length, warning: peers.warning } };
       }
+      if (signal?.aborted) {
+        return { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' };
+      }
       const action = String(input.action ?? 'observe').trim();
       const nodeId = String(input.nodeId ?? input.node_id ?? '').trim();
       const params = (asObject(input.params) ?? input) as Record<string, unknown>;
 
       const peers = await this.listPeers({ signal });
+      if (signal?.aborted) {
+        return { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' };
+      }
       const chosen = nodeId
         ? peers.phones.find((p) => p.id === nodeId && p.online)
         : peers.phones.find((p) => p.online && p.transport === 'platform-mobile-node') ?? peers.phones.find((p) => p.online);
@@ -471,7 +484,7 @@ export class CrossDeviceBridge {
       }
 
       if (chosen.transport === 'local-adb' && this.localPhoneAdapter) {
-        return this.localPhoneAdapter.invoke(action, params);
+        return this.invokeLocalPhoneAdapter(action, params, signal);
       }
 
       const invokeRes = await this.agentHubClient.proxyJson(
@@ -480,11 +493,20 @@ export class CrossDeviceBridge {
         { action, params, timeout_ms: 25_000 },
         { timeoutMs: 30_000, ...(signal ? { signal } : {}) },
       );
-      if (invokeRes.status === 404 || invokeRes.status === 501) {
+      if (invokeRes.status === 501) {
         return {
           ok: false,
-          code: invokeRes.code ?? 'UNSUPPORTED_GATEWAY_FEATURE',
-          message: String(invokeRes.body.message ?? 'Mobile node relay is unavailable or phone is offline.'),
+          code: 'UNSUPPORTED_GATEWAY_FEATURE',
+          status: 501,
+          message: String(invokeRes.body.message ?? 'Gateway does not support /v3/remote/mobile-nodes/:id/invoke yet.'),
+        };
+      }
+      if (invokeRes.status === 404) {
+        return {
+          ok: false,
+          code: invokeRes.code ?? 'MOBILE_NODE_NOT_FOUND',
+          status: 404,
+          message: String(invokeRes.body.message ?? 'Target mobile node was not found or is offline.'),
         };
       }
       return invokeRes.ok
@@ -492,11 +514,48 @@ export class CrossDeviceBridge {
         : {
             ok: false,
             code: invokeRes.code ?? `HTTP_${invokeRes.status}`,
+            status: invokeRes.status,
             message: String(invokeRes.body.message ?? 'Remote phone invocation failed.'),
           };
     }
 
     return { ok: false, code: 'UNKNOWN_CROSS_DEVICE_TOOL', message: `Unknown tool: ${toolName}` };
+  }
+
+  private async invokeLocalPhoneAdapter(
+    action: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<CrossDeviceToolResult> {
+    if (signal?.aborted) {
+      return { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' };
+    }
+    const invokePromise = this.localPhoneAdapter!.invoke(action, params, signal ? { signal } : undefined);
+    if (!signal) return invokePromise;
+    return new Promise<CrossDeviceToolResult>((resolveResult, rejectResult) => {
+      const onAbort = () => {
+        resolveResult({ ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' });
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+      invokePromise.then(
+        (res) => {
+          signal.removeEventListener('abort', onAbort);
+          resolveResult(res);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          if (signal.aborted) {
+            onAbort();
+          } else {
+            rejectResult(err);
+          }
+        },
+      );
+    });
   }
 }
 

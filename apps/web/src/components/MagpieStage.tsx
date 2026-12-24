@@ -10,6 +10,8 @@
  * Author: Tanner
  */
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type UIEvent } from 'react';
+import '../styles/magpie-plugin.css';
+import '../styles/magpie-stage.css';
 import { useI18n } from '../i18n/messages';
 import { fetchMagpieModelsRemote } from '../lib/magpiePluginClient';
 import {
@@ -66,7 +68,10 @@ export function MagpieStage({
   const [mcpTestOutput, setMcpTestOutput] = useState<string>('');
   const [testingServer, setTestingServer] = useState<string | null>(null);
 
-  const { config, dashboard, loadingDashboard, refreshingQuotas, window: win } = magpiePlugin;
+  const { config, dashboard, loadingDashboard, refreshingQuotas, savingConfig, window: win } = magpiePlugin;
+  const refreshError = magpiePlugin.dashboardError || magpiePlugin.statuslineError || null;
+  const isConnected = Boolean(dashboard?.ok) && !refreshError;
+  const errorMessage = refreshError || dashboard?.error || null;
 
   useEffect(() => {
     setModels([]);
@@ -101,6 +106,7 @@ export function MagpieStage({
   }, [visible, activeTab, config.enabled, config.effectiveBaseUrl, modelsRefreshSeq]);
 
   const { unreadCards, activeQuotaCards, issueCards } = partitionMagpieQuotaCards(dashboard?.quotas?.cards ?? []);
+  const degradedSet = useMemo(() => new Set(dashboard?.degradedEndpoints ?? []), [dashboard?.degradedEndpoints]);
   const usage = dashboard?.usage ?? null;
   const requests = dashboard?.recentRequests ?? [];
   const concurrency = dashboard?.concurrency ?? null;
@@ -108,6 +114,14 @@ export function MagpieStage({
   const traces = dashboard?.trace ?? [];
   const mcpServers = dashboard?.mcpServers ?? [];
   const limit = dashboard?.limit ?? null;
+  const quotasHealthy = Boolean(dashboard && dashboard.quotas && dashboard.quotas.ok !== false && !degradedSet.has('quotas'));
+  const usageHealthy = Boolean(dashboard && usage && usage.ok !== false && !degradedSet.has('usage'));
+  const concurrencyHealthy = Boolean(dashboard && concurrency && concurrency.ok !== false && !degradedSet.has('concurrency'));
+  const accountsHealthy = Boolean(dashboard && !degradedSet.has('accounts'));
+  const usageWindowMismatch = Boolean(usage?.window && usage.window !== win);
+  const usageWindowLabel = usageWindowMismatch
+    ? (isEn ? `${usage!.window} · stale` : `${usage!.window} · 旧快照`)
+    : win;
 
   const displayModels = useMemo(() => {
     const base =
@@ -128,13 +142,13 @@ export function MagpieStage({
 
   const stageTabs = useMemo(
     () => [
-      { id: 'quotas' as const, label: isEn ? 'Quotas' : '配额监控', badge: activeQuotaCards.length > 0 ? String(activeQuotaCards.length) : '' },
+      { id: 'quotas' as const, label: isEn ? 'Quotas' : '配额监控', badge: quotasHealthy && activeQuotaCards.length > 0 ? String(activeQuotaCards.length) : '' },
       { id: 'usage' as const, label: isEn ? 'Usage & Ledger' : '用量账本', badge: '' },
-      { id: 'accounts' as const, label: isEn ? 'Accounts & Trace' : '账号与追踪', badge: accounts.length > 0 ? String(accounts.length) : '' },
+      { id: 'accounts' as const, label: isEn ? 'Accounts & Trace' : '账号与追踪', badge: accountsHealthy && accounts.length > 0 ? String(accounts.length) : '' },
       { id: 'models' as const, label: isEn ? 'Models & MCP' : '模型与 MCP', badge: '' },
       { id: 'settings' as const, label: isEn ? 'Gateway Config' : '网关配置', badge: '' },
     ],
-    [accounts.length, activeQuotaCards.length, isEn],
+    [accounts.length, accountsHealthy, activeQuotaCards.length, isEn, quotasHealthy],
   );
 
   const selectStageTab = (next: MagpieStageTabId) => {
@@ -185,14 +199,16 @@ export function MagpieStage({
                     <h2 id="osmat-stage-heading" tabIndex={-1}>
                       {isEn ? 'Magpie Cloud Gateway' : 'Magpie 网关控制台'}
                     </h2>
-                    <span className={`pill ${dashboard?.ok ? 'pill-ok' : config.enabled ? 'pill-warn' : 'pill-muted'}`}>
-                      <span className={`remote-status-dot ${dashboard?.ok ? 'online' : ''}`} />
+                    <span className={`pill ${isConnected ? 'pill-ok' : config.enabled ? 'pill-warn' : 'pill-muted'}`}>
+                      <span className={`remote-status-dot ${isConnected ? 'online' : ''}`} />
                       <span>
-                        {dashboard?.ok
+                        {isConnected
                           ? (isEn ? 'Connected' : '已连通')
-                          : config.enabled
-                            ? (isEn ? 'Pending sync' : '待同步')
-                            : (isEn ? 'Disabled' : '未启用')}
+                          : refreshError
+                            ? (dashboard ? (isEn ? 'Stale' : '数据过期') : (isEn ? 'Sync failed' : '同步失败'))
+                            : config.enabled
+                              ? (isEn ? 'Pending sync' : '待同步')
+                              : (isEn ? 'Disabled' : '未启用')}
                       </span>
                     </span>
                     {dashboard?.hello?.version ? (
@@ -252,8 +268,8 @@ export function MagpieStage({
                 <div className="mp-kpi-tile">
                   <span className="mp-kpi-label">{isEn ? 'Active Quotas' : '活跃配额卡'}</span>
                   <strong className="mp-kpi-val tabular">
-                    <span>{activeQuotaCards.length}</span>
-                    {lowestQuotaPct !== null ? (
+                    <span>{quotasHealthy ? activeQuotaCards.length : '--'}</span>
+                    {quotasHealthy && lowestQuotaPct !== null ? (
                       <span className="mp-kpi-sub">
                         {isEn ? `min ${Math.round(lowestQuotaPct)}%` : `最低 ${Math.round(lowestQuotaPct)}%`}
                       </span>
@@ -261,19 +277,19 @@ export function MagpieStage({
                   </strong>
                 </div>
                 <div className="mp-kpi-tile">
-                  <span className="mp-kpi-label">{isEn ? `Requests (${win})` : `请求数 (${win})`}</span>
-                  <strong className="mp-kpi-val tabular">{formatMagpieOptionalCount(usage?.requests)}</strong>
+                  <span className="mp-kpi-label">{isEn ? `Requests (${usageWindowLabel})` : `请求数 (${usageWindowLabel})`}</span>
+                  <strong className="mp-kpi-val tabular">{formatMagpieOptionalCount(usageHealthy ? usage?.requests : null)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
-                  <span className="mp-kpi-label">{isEn ? `Tokens (${win})` : `总 Token (${win})`}</span>
-                  <strong className="mp-kpi-val tabular">{formatMagpieOptionalTokens(usage?.totalTokens)}</strong>
+                  <span className="mp-kpi-label">{isEn ? `Tokens (${usageWindowLabel})` : `总 Token (${usageWindowLabel})`}</span>
+                  <strong className="mp-kpi-val tabular">{formatMagpieOptionalTokens(usageHealthy ? usage?.totalTokens : null)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
                   <span className="mp-kpi-label">{isEn ? 'Cost / Active' : '预估费用 / 并发'}</span>
                   <strong className="mp-kpi-val tabular">
-                    <span>{formatMagpieOptionalUsd(usage?.costUsd)}</span>
+                    <span>{formatMagpieOptionalUsd(usageHealthy ? usage?.costUsd : null)}</span>
                     <span className="mp-kpi-sub">
-                      · {formatMagpieOptionalCount(concurrency?.active)} {isEn ? 'live' : '并发'}
+                      · {formatMagpieOptionalCount(concurrencyHealthy ? concurrency?.active : null)} {isEn ? 'live' : '并发'}
                     </span>
                   </strong>
                 </div>
@@ -291,6 +307,7 @@ export function MagpieStage({
                     role="tab"
                     tabIndex={selected ? 0 : -1}
                     aria-selected={selected}
+                    aria-controls={`${tabsId}-panel-${tab.id}`}
                     className="mp-stage-tab"
                     onClick={() => selectStageTab(tab.id)}
                     onKeyDown={(e) => handleStageTabKeyDown(e, idx)}
@@ -310,10 +327,10 @@ export function MagpieStage({
             </div>
           ) : null}
 
-          {dashboard?.error && activeTab !== 'settings' ? (
+          {errorMessage && activeTab !== 'settings' ? (
             <div className="mp-notice is-warn" role="alert">
               <IconAlertFence size={14} />
-              <span>{dashboard.error}</span>
+              <span>{errorMessage}</span>
             </div>
           ) : null}
 
@@ -358,15 +375,15 @@ export function MagpieStage({
               <div className="mp-kpi-row">
                 <div className="mp-kpi-tile">
                   <span className="mp-kpi-label">当前并发</span>
-                  <strong className="mp-kpi-val tabular">{formatMagpieOptionalCount(concurrency?.active)}</strong>
+                  <strong className="mp-kpi-val tabular">{formatMagpieOptionalCount(concurrencyHealthy ? concurrency?.active : null)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
                   <span className="mp-kpi-label">排队等待</span>
-                  <strong className="mp-kpi-val tabular">{formatMagpieOptionalCount(concurrency?.waiting)}</strong>
+                  <strong className="mp-kpi-val tabular">{formatMagpieOptionalCount(concurrencyHealthy ? concurrency?.waiting : null)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
                   <span className="mp-kpi-label">上游账号池</span>
-                  <strong className="mp-kpi-val tabular">{accounts.length}</strong>
+                  <strong className="mp-kpi-val tabular">{accountsHealthy ? accounts.length : '--'}</strong>
                 </div>
               </div>
 
@@ -516,6 +533,7 @@ export function MagpieStage({
                             <button
                               type="button"
                               className={`btn btn-compact ${enabled ? 'btn-primary' : 'btn-subtle'}`}
+                              disabled={savingConfig}
                               onClick={() => void magpiePlugin.toggleMcpServer(srv.name)}
                             >
                               {enabled ? <><IconCheck size={12} /><span>已启用</span></> : <span>启用</span>}

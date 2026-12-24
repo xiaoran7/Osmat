@@ -9,7 +9,7 @@ import { isCodexGoalCommand } from '../lib/agentSlashCommands';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
-import { buildSessionDraftScopeKey, readScopedSessionDraft, useSharedDraft, type DraftScopeIdentity } from '../state/useSharedDraft';
+import { buildSessionDraftScopeKey, clearScopedSessionDraft, readScopedSessionDraft, useSharedDraft, type DraftScopeIdentity } from '../state/useSharedDraft';
 import { readSessionDraft, useDraftPersistence, writeSessionDraft } from '../utils/experienceContinuity';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { AgentHubComposer, type AgentHubComposerSubmitPayload } from './AgentHubComposer';
@@ -41,7 +41,10 @@ export interface AgentHubComposerDockProps {
   cmdBusy: boolean;
   controlPending: boolean;
   browserOnline: boolean;
+  desktopOccupied?: boolean;
   canDeliverNow: boolean;
+  canEnqueuePrompt?: boolean;
+  writeBlockedReason?: string;
   canSteer: boolean;
   runningSend?: OsmatChatUiPrefs['runningSend'];
   syncDrafts: boolean;
@@ -67,7 +70,10 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   cmdBusy,
   controlPending,
   browserOnline,
+  desktopOccupied = false,
   canDeliverNow,
+  canEnqueuePrompt = !controlPending && !desktopOccupied,
+  writeBlockedReason = '',
   canSteer,
   runningSend,
   syncDrafts,
@@ -87,7 +93,10 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   const turnTransition = agentHub.controlPhase === 'interrupting' ? 'stopping' : starting ? 'starting' : undefined;
 
   const activeDraftScopeKey = buildSessionDraftScopeKey(session, draftScope);
-  const sharedDraft = useSharedDraft(session, syncDrafts, promptDraft, setPromptDraft, draftScope);
+  const isInputActiveRef = useRef<() => boolean>(() => false);
+  const sharedDraft = useSharedDraft(
+    session, syncDrafts, promptDraft, setPromptDraft, draftScope, () => isInputActiveRef.current(),
+  );
   const clearSharedDraft = sharedDraft.clear;
   useDraftPersistence(sessionScopeKey, promptDraft, draftRef);
   const migratedRef = useRef(false);
@@ -122,19 +131,25 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     async (payload: AgentHubComposerSubmitPayload, queue = true) => {
       const original = draftRef.current;
       const goal = canSendGoalNow && isCodexGoalCommand(payload.prompt);
-      const defer = !goal && !canDeliverNow && (!canSteer || queue || payload.prompt.startsWith('/'));
+      const allowSteerNow = !goal && canSteer && !queue && !payload.prompt.startsWith('/');
+      if (desktopOccupied || (!goal && !canDeliverNow && !allowSteerNow && !canEnqueuePrompt)) {
+        if (writeBlockedReason) agentHub.pushToast?.(writeBlockedReason);
+        return;
+      }
+      const defer = !goal && !canDeliverNow && !allowSteerNow;
       const accepted = defer ? await agentHub.queue.enqueue(payload) : await onDispatchPayload(payload, !goal && canSteer);
       if (!accepted) return;
       if (defer) triggerTactileFeedback('confirm');
       if (draftRef.current === original) {
         draftRef.current = '';
         setPromptDraft('');
+        clearScopedSessionDraft(session, draftScope, original);
         if (readSessionDraft(sessionScopeKey) === original) writeSessionDraft(sessionScopeKey, '');
         sharedDraft.clear();
       }
       if (payload.attachments) agentHub.queue.setAttachments(files => files.filter(file => !payload.attachments?.includes(file)));
     },
-    [agentHub.queue, canDeliverNow, canSendGoalNow, canSteer, onDispatchPayload, sessionScopeKey, sharedDraft],
+    [agentHub, canDeliverNow, canEnqueuePrompt, canSendGoalNow, canSteer, desktopOccupied, draftScope, onDispatchPayload, session, sessionScopeKey, sharedDraft, writeBlockedReason],
   );
 
   const handleInterrupt = useCallback(() => {
@@ -194,7 +209,10 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
         cmdBusy={cmdBusy}
         controlPending={controlPending}
         browserOnline={browserOnline}
+        desktopOccupied={desktopOccupied}
         canDeliverNow={canDeliverNow}
+        canEnqueuePrompt={canEnqueuePrompt}
+        writeBlockedReason={writeBlockedReason}
         canSteer={canSteer}
         runningSend={runningSend}
         queueLength={queued.length}
@@ -214,6 +232,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
         onEditQueued={handleEditQueued}
         onCancelQueued={handleCancelQueued}
         onToast={handleToast}
+        isInputActiveRef={isInputActiveRef}
       />
     </>
   );
