@@ -4,12 +4,19 @@
  * Author: Tanner
  */
 
+import { platformFetch } from './platformGateway';
+
 export type PlatformWebPushStatus =
   | 'unsupported'
   | 'disabled'
   | 'denied'
   | 'subscribed'
-  | 'unsubscribed';
+  | 'unsubscribed'
+  | 'error';
+
+export interface DisablePlatformWebPushOptions {
+  skipServerDelete?: boolean;
+}
 
 function base64UrlToUint8Array(base64Url: string): Uint8Array<ArrayBuffer> {
   const padded = base64Url.padEnd(Math.ceil(base64Url.length / 4) * 4, '=');
@@ -31,7 +38,7 @@ export function isWebPushSupported(): boolean {
 }
 
 async function fetchVapidPublicKey(): Promise<string | null> {
-  const res = await fetch('/v1/push/key', { credentials: 'same-origin', cache: 'no-store' });
+  const res = await platformFetch('/v1/push/key');
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`push_key_${res.status}`);
   const data = (await res.json()) as { public_key?: unknown };
@@ -49,7 +56,7 @@ export async function inspectPlatformWebPush(): Promise<PlatformWebPushStatus> {
     const sub = await reg.pushManager.getSubscription();
     return sub ? 'subscribed' : 'unsubscribed';
   } catch {
-    return 'unsubscribed';
+    return 'error';
   }
 }
 
@@ -64,43 +71,52 @@ export async function enablePlatformWebPush(): Promise<PlatformWebPushStatus> {
   const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
   await navigator.serviceWorker.ready;
   let sub = await reg.pushManager.getSubscription();
+  let createdLocally = false;
   if (!sub) {
     sub = await reg.pushManager.subscribe({
       userVisibleOnly: true,
       applicationServerKey: base64UrlToUint8Array(vapidKey),
     });
+    createdLocally = true;
   }
-  const serialized = sub.toJSON();
-  const payload = {
-    endpoint: serialized.endpoint,
-    keys: {
-      p256dh: serialized.keys?.p256dh ?? '',
-      auth: serialized.keys?.auth ?? '',
-    },
-  };
-  const res = await fetch('/v1/push/subscriptions', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-    credentials: 'same-origin',
-    cache: 'no-store',
-  });
-  if (!res.ok) throw new Error(`push_save_${res.status}`);
-  return 'subscribed';
+  try {
+    const serialized = sub.toJSON();
+    const payload = {
+      endpoint: serialized.endpoint,
+      keys: {
+        p256dh: serialized.keys?.p256dh ?? '',
+        auth: serialized.keys?.auth ?? '',
+      },
+    };
+    const res = await platformFetch('/v1/push/subscriptions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error(`push_save_${res.status}`);
+    return 'subscribed';
+  } catch (err) {
+    if (createdLocally) {
+      await sub.unsubscribe().catch(() => {});
+    }
+    throw err;
+  }
 }
 
-export async function disablePlatformWebPush(): Promise<PlatformWebPushStatus> {
+export async function disablePlatformWebPush(
+  options?: DisablePlatformWebPushOptions,
+): Promise<PlatformWebPushStatus> {
   if (!isWebPushSupported()) return 'unsupported';
   const reg = await navigator.serviceWorker.getRegistration('/sw.js') ?? (await navigator.serviceWorker.getRegistration());
   const sub = reg ? await reg.pushManager.getSubscription() : null;
   if (sub) {
-    await fetch('/v1/push/subscriptions', {
-      method: 'DELETE',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ endpoint: sub.endpoint }),
-      credentials: 'same-origin',
-      cache: 'no-store',
-    }).catch(() => {});
+    if (!options?.skipServerDelete) {
+      await platformFetch('/v1/push/subscriptions', {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ endpoint: sub.endpoint }),
+      }).catch(() => {});
+    }
     await sub.unsubscribe().catch(() => {});
   }
   return Notification.permission === 'denied' ? 'denied' : 'unsubscribed';

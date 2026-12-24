@@ -172,7 +172,12 @@ internal class MobileNodeRelayWorker(
                     })
                 }.toString()
                 val hbGen = resetGeneration.get()
-                val hbRes = agentHubClient.proxyJson("POST", "/v3/remote/mobile-nodes/heartbeat", hbPayload)
+                val hbRes = agentHubClient.proxyJson(
+                    "POST",
+                    "/v3/remote/mobile-nodes/heartbeat",
+                    hbPayload,
+                    isCancelled = { !relayRunning.get() || resetGeneration.get() != hbGen },
+                )
                 if (resetGeneration.get() != hbGen) {
                     Thread.interrupted()
                     lastHeartbeatAtMs = 0L
@@ -328,7 +333,12 @@ internal class MobileNodeRelayWorker(
             put("result", outcome)
         }.toString()
         runCatching {
-            agentHubClient.proxyJson("POST", "/v3/remote/mobile-nodes/$encodedNode/result", replyBody)
+            agentHubClient.proxyJson(
+                "POST",
+                "/v3/remote/mobile-nodes/$encodedNode/result",
+                replyBody,
+                isCancelled = { resetGeneration.get() != expectedGeneration },
+            )
         }
     }
 

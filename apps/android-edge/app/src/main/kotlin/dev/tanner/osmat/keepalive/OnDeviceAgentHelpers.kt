@@ -6,6 +6,8 @@ import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.privilege.NowPlayingController
 import dev.tanner.osmat.privilege.ShizukuStepExecutor
+import dev.tanner.osmat.security.PcSessionContextSupport
+import dev.tanner.osmat.security.PcSessionContextSupport.AgentHubAccountScope
 import dev.tanner.osmat.security.SecureConfigStore
 import dev.tanner.osmat.security.SessionStoreSupport
 import kotlinx.serialization.json.Json
@@ -155,7 +157,11 @@ internal object OnDeviceAgentHelpers {
         val usedIds = HashSet<String>()
         if (storedMessages.isEmpty()) return RehydratedHistory(out, usedIds)
 
-        val history = SessionStoreSupport.trimMessagesAtTurnBoundary(storedMessages, maxSeedMessages)
+        val history = SessionStoreSupport.trimMessagesAtTurnBoundary(
+            storedMessages,
+            maxSeedMessages,
+            activeAccount = activeAgentHubAccount,
+        )
         val pendingCalls = LinkedHashMap<String, String>()
 
         fun flushDanglingCalls() {
@@ -323,7 +329,7 @@ internal object OnDeviceAgentHelpers {
             val content = buildString {
                 append(CHECKPOINT_HEADER)
                 context?.initialRequest?.takeIf { it.isNotBlank() }?.let { appendLine("Initial request: $it") }
-                filterPcSessionsForAccount(context?.pcSessions.orEmpty(), activeAgentHubAccount)
+                PcSessionContextSupport.filterPcSessionsForAccount(context?.pcSessions.orEmpty(), activeAgentHubAccount)
                     .forEach { appendLine("pc_control read_session: $it") }
                 append(summary)
             }
@@ -350,11 +356,12 @@ internal object OnDeviceAgentHelpers {
         sessionAllowedTools: Set<String>,
     ): ToolApprovalRequirement? {
         val policy = permissionPolicy.trim().lowercase(Locale.US).ifEmpty { "auto" }
-        if (policy == "full" || policy == "bypass" || toolName in sessionAllowedTools) return null
+        if (policy == "full" || policy == "bypass") return null
         val cmd = if (toolName == "exec_shell" || toolName == "termux_exec") args["command"].strOrNull().orEmpty() else ""
         if (cmd.isNotBlank() && HIGH_RISK_SHELL_RE.containsMatchIn(cmd)) {
             return ToolApprovalRequirement("HIGH_RISK_SHELL_APPROVAL", "high", "高危终端命令需手动确认：${cmd.trim().take(140)}")
         }
+        if (toolName in sessionAllowedTools) return null
         if (policy == "strict" && toolName in STRICT_APPROVAL_TOOLS) {
             val detail = when {
                 cmd.isNotBlank() -> cmd.trim().take(120)
@@ -460,7 +467,8 @@ internal object OnDeviceAgentHelpers {
         }
         "phone_screen_observe" -> {
             val exec = deps.shizukuExecutor ?: return false to """{"ok":false,"code":"SHIZUKU_UNAVAILABLE","detail":"Screen executor unavailable."}"""
-            val res = exec.observeScreen(args["include_screenshot"].boolOrNull() == true)
+            val mode = args["display_mode"].strOrNull() ?: args["displayMode"].strOrNull()
+            val res = exec.observeScreen(args["include_screenshot"].boolOrNull() == true, displayMode = mode)
             (res["ok"].boolOrNull() == true) to res.toString()
         }
         "phone_screen_act" -> {
@@ -593,7 +601,7 @@ internal object OnDeviceAgentHelpers {
             toolSpec("phone_screen_launch", "Launch an Android app by package name or label via Shizuku.",
                 mapOf("package_name" to ("string" to "Package name or app label"), "display_mode" to ("string" to "main_screen (default) or virtual_display"), "include_screenshot" to ("boolean" to "Include JPEG screenshot")), listOf("package_name")),
             toolSpec("phone_screen_observe", "Observe foreground Android UI elements (#1..#60) and CashierHardFence status.",
-                mapOf("include_screenshot" to ("boolean" to "Include deduplicated JPEG screenshot")), emptyList()),
+                mapOf("include_screenshot" to ("boolean" to "Include deduplicated JPEG screenshot"), "display_mode" to ("string" to "Optional: main_screen or virtual_display (defaults to active display)")), emptyList()),
             toolSpec("phone_screen_act", "Execute UI actions (`tap #id`, `tap \"text\"`, `tap x y`, `swipe x1 y1 x2 y2`, `scroll down|up|left|right`, `type \"...\"`, `key back|home|enter|recent`, `wait ms`).",
                 mapOf("actions" to ("array" to "Ordered list of action strings"), "include_screenshot" to ("boolean" to "Capture screenshot after batch")), listOf("actions")),
             toolSpec("android_media_control", "Read active Android media playback status or dispatch transport controls (`status`, `play`, `pause`, `next`, `previous`, `seek`).",

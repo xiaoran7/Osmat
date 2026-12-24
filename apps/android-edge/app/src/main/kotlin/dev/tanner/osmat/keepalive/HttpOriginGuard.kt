@@ -71,17 +71,17 @@ class HttpOriginGuard {
             )
         }
 
-        fun normalizeOrigin(rawUrl: String?): String {
-            val (scheme, host, port) = parseOriginTuple(rawUrl) ?: return ""
-            val formattedHost = if (host.contains(':')) "[$host]" else host
-            val defaultPort = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
-            return if (defaultPort) "$scheme://$formattedHost" else "$scheme://$formattedHost:$port"
-        }
-
         fun isSameOrigin(urlA: String?, urlB: String?): Boolean {
             val a = parseOriginTuple(urlA) ?: return false
             val b = parseOriginTuple(urlB) ?: return false
             return a == b
+        }
+
+        fun extractNormalizedOrigin(rawUrl: String?): String {
+            val (scheme, host, port) = parseOriginTuple(rawUrl) ?: return ""
+            val defaultPort = if (scheme == "https") 443 else 80
+            val formattedHost = if (":" in host) "[$host]" else host
+            return if (port == defaultPort) "$scheme://$formattedHost" else "$scheme://$formattedHost:$port"
         }
 
         private fun parseOriginTuple(rawUrl: String?): Triple<String, String, Int>? {

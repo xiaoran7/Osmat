@@ -1,14 +1,22 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AgentHubComposerDock } from '../src/components/AgentHubComposerDock';
 import { LiveTurnProgress } from '../src/components/LiveTurnProgress';
 import { I18nProvider } from '../src/i18n/messages';
-import { requestRemoteV3Json } from '../src/lib/agenthubRemoteClient';
+import { requestRemoteV3Json, type RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import { foldRemoteEvents } from '../src/lib/agenthubRemoteFold';
 import { firstPromptTitle } from '../src/lib/codexTranscript';
-import { executeUnknownOutcomeRetry, isUnknownOutcomeError, resolveRemoteCommandRetryStatus } from '../src/lib/remoteCommandRetry';
+import {
+  canInterruptAfterStart,
+  executeUnknownOutcomeRetry,
+  hasPendingAsyncStart,
+  isUnknownOutcomeError,
+  resolveRemoteCommandRetryStatus,
+} from '../src/lib/remoteCommandRetry';
 import { collectTurnRetries, reconnectLabel } from '../src/lib/remoteTurnRetry';
 import { applyPromptReceipt, type OptimisticRemotePrompt } from '../src/state/agentHubFsm';
+import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import { clearCachedRemoteSessionEvents, peekRemoteSession, setCachedRemoteSessionEvents } from '../src/state/agentHubPreload';
 import { promptTitleFromEvents } from '../src/state/remoteSessionTitles';
 import {
@@ -511,5 +519,97 @@ describe('Remote v3 command status check before retry', () => {
       action: 'resend',
       reason: 'detail_unavailable',
     });
+  });
+});
+
+describe('Async start interrupt helpers', () => {
+  const baseSession: RemoteSessionInfo = {
+    hubSessionId: 'hub',
+    runnerId: 'pc',
+    title: 'Demo',
+    agent: 'codex',
+    workspacePath: '/repo',
+    executionState: 'idle',
+    controlConnected: false,
+    hostGeneration: 'gen-1',
+    online: true,
+    currentTurnId: null,
+    bindingStateAtMs: 1000,
+  };
+
+  it('allows interrupt on HTTP 202 across SSE races and on failed start with active turn, while fencing stale receipts', () => {
+    const http202 = { ok: true, status: 202, data: null };
+    // HTTP 202 racing with SSE turn/started
+    expect(canInterruptAfterStart({ ...baseSession, executionState: 'running', currentTurnId: 'turn-sse' }, 'gen-1', 1000, http202)).toBe(true);
+    // HTTP 202 racing with newer bindingStateAtMs
+    expect(canInterruptAfterStart({ ...baseSession, bindingStateAtMs: 2500 }, 'gen-1', 1000, http202)).toBe(true);
+    // Failed HTTP start when SSE already populated currentTurnId
+    expect(canInterruptAfterStart({ ...baseSession, executionState: 'running', currentTurnId: 'turn-live' }, 'gen-1', 1000, { ok: false, status: 504, data: null })).toBe(true);
+    // Failed HTTP start without active currentTurnId
+    expect(canInterruptAfterStart(baseSession, 'gen-1', 1000, { ok: false, status: 504, data: null })).toBe(false);
+    // Host generation mismatch rejected even on HTTP 202 or active turn
+    expect(canInterruptAfterStart({ ...baseSession, currentTurnId: 'turn-sse' }, 'gen-old', 1000, http202)).toBe(false);
+    expect(canInterruptAfterStart({ ...baseSession, currentTurnId: 'turn-sse' }, 'gen-old', 1000, { ok: false, status: 504, data: null })).toBe(false);
+    // releasing_control rejected even on HTTP 202 or active turn
+    expect(canInterruptAfterStart({ ...baseSession, executionState: 'releasing_control', currentTurnId: 'turn-sse' }, 'gen-1', 1000, http202)).toBe(false);
+    // Synchronous stale receipt rejected by canApplyTurnStart delegation
+    const syncOld = { ok: true, status: 200, data: { receipt: { status: 'accepted', result: { turn: { id: 'turn-old' } } } } };
+    expect(canInterruptAfterStart({ ...baseSession, currentTurnId: 'turn-new' }, 'gen-1', 1000, syncOld)).toBe(false);
+    expect(canInterruptAfterStart({ ...baseSession, bindingStateAtMs: 2000 }, 'gen-1', 1000, syncOld)).toBe(false);
+    // Synchronous matching receipt allowed
+    expect(canInterruptAfterStart({ ...baseSession, currentTurnId: 'turn-old' }, 'gen-1', 1000, syncOld)).toBe(true);
+    // Undefined live session falls back to started.ok
+    expect(canInterruptAfterStart(undefined, 'gen-1', 1000, http202)).toBe(true);
+    expect(canInterruptAfterStart(undefined, 'gen-1', 1000, { ok: false, status: 500, data: null })).toBe(false);
+  });
+
+  it('detects pending async starts on idle sessions after HTTP 202 and excludes reconciled or releasing sessions', () => {
+    const sentUnreconciled: OptimisticRemotePrompt = {
+      id: 'opt_1', runnerId: 'pc', hubSessionId: 'hub', text: 'run', createdAt: 1, status: 'sent',
+    };
+    const sentReconciled: OptimisticRemotePrompt = { ...sentUnreconciled, turnId: 'turn-1' };
+    const otherSession: OptimisticRemotePrompt = { ...sentUnreconciled, hubSessionId: 'hub-other' };
+
+    expect(hasPendingAsyncStart(baseSession, [sentUnreconciled])).toBe(true);
+    expect(hasPendingAsyncStart(baseSession, [sentReconciled])).toBe(false);
+    expect(hasPendingAsyncStart({ ...baseSession, executionState: 'connecting' }, [sentReconciled])).toBe(true);
+    expect(hasPendingAsyncStart({ ...baseSession, executionState: 'releasing_control' }, [sentUnreconciled])).toBe(false);
+    expect(hasPendingAsyncStart(baseSession, [{ ...sentUnreconciled, status: 'sending' }, otherSession])).toBe(false);
+  });
+
+  it('keeps Stop visible in AgentHubComposerDock after HTTP 202 on existing idle sessions until reconciled or releasing', () => {
+    const renderDock = (session: RemoteSessionInfo, activeItems: AgentHubGlobalStore['activeItems']) => renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh', setLocale: () => {} }, createElement(AgentHubComposerDock, {
+        agentHub: {
+          startingTurn: false,
+          controlPhase: 'readonly',
+          activeItems,
+          queue: { items: [], busy: false, attachments: [], setAttachments: () => {}, enqueue: async () => true, remove: async () => true, steer: async () => true },
+          sendSessionCommand: async () => true,
+        } as unknown as AgentHubGlobalStore,
+        session,
+        sessionScopeKey: 'ah:pc::hub',
+        runnerLabel: 'pc',
+        modelOptions: [],
+        codexGoal: false,
+        canSendGoalNow: false,
+        isMobile: false,
+        isEn: false,
+        isRemoteRunning: false,
+        cmdBusy: false,
+        controlPending: false,
+        browserOnline: true,
+        canDeliverNow: true,
+        canSteer: false,
+        syncDrafts: false,
+        onDispatchPayload: async () => true,
+      })),
+    );
+    const stopButton = /<button[^>]*class="remote-interrupt-btn"[^>]*>/;
+    const after202 = renderDock(baseSession, [{ id: 'opt_1', kind: 'user', text: 'run', optimisticStatus: 'sent' }]);
+    expect(after202.match(stopButton)?.[0]).toContain('aria-label="停止"');
+    expect(after202.match(stopButton)?.[0]).not.toContain('disabled');
+    expect(renderDock(baseSession, [{ id: 'u1', kind: 'user', text: 'run', turnId: 'turn-1' }])).not.toMatch(stopButton);
+    expect(renderDock({ ...baseSession, executionState: 'releasing_control' }, [{ id: 'opt_1', kind: 'user', text: 'run', optimisticStatus: 'sent' }])).not.toMatch(stopButton);
   });
 });

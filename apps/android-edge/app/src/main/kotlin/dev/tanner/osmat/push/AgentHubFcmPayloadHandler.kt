@@ -168,6 +168,27 @@ internal object AgentHubFcmPayloadHandler {
     }
 
     @Synchronized
+    fun duplicateApproval(approvalId: String?, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val clean = approvalId?.trim().orEmpty()
+        if (clean.isEmpty()) return false
+        pruneExpiredLocked(nowMs)
+        val key = "approval:$clean"
+        val prev = seenEventIds[key]
+        if (prev != null && nowMs - prev <= DEDUP_TTL_MS) {
+            return true
+        }
+        recordSeenLocked(key, nowMs)
+        return false
+    }
+
+    @Synchronized
+    fun clearApprovalDedup(approvalId: String?) {
+        val clean = approvalId?.trim().orEmpty()
+        if (clean.isEmpty()) return
+        seenEventIds.remove("approval:$clean")
+    }
+
+    @Synchronized
     fun duplicateCompletion(key: String, turnId: String, sentAtMs: Long? = null, nowMs: Long = System.currentTimeMillis()): Boolean {
         pruneExpiredLocked(nowMs)
         val observedKey = "observed:$key"
@@ -219,6 +240,14 @@ internal object AgentHubFcmPayloadHandler {
     fun questionNotificationId(questionId: String): Int =
         notificationIdForKey("ah:question:${questionId.trim()}")
 
+    private fun readApprovalId(data: Map<String, String>): String =
+        data["approval_id"]?.trim()?.takeIf { it.isNotEmpty() }
+            ?: data["approvalId"]?.trim().orEmpty()
+
+    internal fun readTurnId(data: Map<String, String>): String =
+        data["turn_id"]?.trim()?.takeIf { it.isNotEmpty() }
+            ?: data["runId"]?.trim().orEmpty()
+
     fun parsePayload(
         data: Map<String, String>,
         fallbackTitle: String? = null,
@@ -238,7 +267,7 @@ internal object AgentHubFcmPayloadHandler {
         }
 
         if (type == "cancel_approval") {
-            val approvalId = data["approval_id"]?.trim().orEmpty()
+            val approvalId = readApprovalId(data)
             return if (approvalId.isNotEmpty()) {
                 ParsedAction.Cancel(
                     notifId = approvalNotificationId(approvalId),
@@ -264,7 +293,7 @@ internal object AgentHubFcmPayloadHandler {
             }
         }
 
-        val approvalId = data["approval_id"]?.trim().orEmpty()
+        val approvalId = readApprovalId(data)
         val questionId = data["question_id"]?.trim().orEmpty()
 
         val title = data["title"]?.trim()?.takeIf { it.isNotEmpty() }
@@ -320,6 +349,8 @@ internal object AgentHubFcmPayloadHandler {
         fallbackTitle: String? = null,
         fallbackBody: String? = null,
         sentAtMs: Long = 0L,
+        onRemotePushFinished: (String, String, Long) -> Unit = OsmatWorkOverlayManager::onRemotePushFinished,
+        deliverNotification: (Context, Int, String, String, String?, String, Boolean) -> Boolean = ::postNotification,
     ): Boolean {
         val type = data["type"]?.trim()?.lowercase()
         val completion = type == "reply" || type == "desktop_idle" || type == "error"
@@ -329,7 +360,7 @@ internal object AgentHubFcmPayloadHandler {
             else -> null
         }
         val action = parsePayload(data, fallbackTitle, body)
-        val turnId = data["turn_id"]?.trim().orEmpty()
+        val turnId = readTurnId(data)
         return when (action) {
             ParsedAction.Ignore -> false
             is ParsedAction.Cancel -> {
@@ -346,9 +377,6 @@ internal object AgentHubFcmPayloadHandler {
             }
             is ParsedAction.Post -> {
                 if (isCanceledTombstone(action.kind, action.targetId)) return false
-                if (completion && action.sessionKey != null) {
-                    OsmatWorkOverlayManager.onRemotePushFinished(action.sessionKey, turnId, sentAtMs)
-                }
                 val allowed = when (type) {
                     "reply", "desktop_idle", "error" -> OsmatNotificationHelper.shouldNotifyTask(context)
                     "approval", "question" -> OsmatNotificationHelper.shouldNotifyTask(context, approval = true)
@@ -357,55 +385,86 @@ internal object AgentHubFcmPayloadHandler {
                 }
                 if (!allowed) return false
                 if (shouldDropDuplicate(action.eventId)) return false
+                val isApproval = action.kind == "approval" && !action.targetId.isNullOrBlank()
+                if (isApproval && duplicateApproval(action.targetId)) return false
                 if (completion && action.sessionKey != null && duplicateCompletion(action.sessionKey, turnId, sentAtMs)) return false
-                if (type != "test" && OsmatNotificationHelper.isSessionInForeground(action.sessionKey)) {
-                    return OsmatNotificationHelper.playAlertSound(context)
+                if (completion && action.sessionKey != null) {
+                    onRemotePushFinished(action.sessionKey, turnId, sentAtMs)
                 }
-                runCatching {
-                    val nm = OsmatNotificationHelper.ensureAlertChannel(context) ?: return false
-                    val tapIntent = Intent(context, MainActivity::class.java).apply {
-                        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                        if (!action.sessionKey.isNullOrBlank()) {
-                            putExtra(OsmatNotificationHelper.EXTRA_SESSION_ID, action.sessionKey)
-                        }
-                    }
-                    val pending = PendingIntent.getActivity(
+                val delivered = if (type != "test" && OsmatNotificationHelper.isSessionInForeground(action.sessionKey)) {
+                    OsmatNotificationHelper.playAlertSound(context)
+                } else {
+                    deliverNotification(
                         context,
-                        tapRequestCodeForNotifId(action.notifId),
-                        tapIntent,
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                        action.notifId,
+                        action.title,
+                        action.body,
+                        action.sessionKey,
+                        action.category,
+                        type == "approval" || type == "question",
                     )
-                    val isIntervention = type == "approval" || type == "question"
-                    val notification = OsmatNotificationHelper.applyOsmaBrand(
-                        context,
-                        NotificationCompat.Builder(context, OsmatNotificationHelper.ALERT_CHANNEL_ID),
-                    )
-                        .setContentTitle(action.title)
-                        .setContentText(action.body)
-                        .setStyle(NotificationCompat.BigTextStyle().setBigContentTitle(action.title).bigText(action.body))
-                        .setCategory(action.category)
-                        .setPriority(NotificationCompat.PRIORITY_MAX)
-                        .setDefaults(NotificationCompat.DEFAULT_ALL)
-                        .setSilent(false)
-                        .setOnlyAlertOnce(false)
-                        .setWhen(System.currentTimeMillis())
-                        .setShowWhen(true)
-                        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                        .setOngoing(false)
-                        .setAutoCancel(true)
-                        .setContentIntent(pending)
-                        .apply {
-                            if (isIntervention) {
-                                addExtras(Bundle().apply { putBoolean(EXTRA_AGENTHUB_INTERVENTION, true) })
-                            }
-                        }
-                        .build()
-                    if (isIntervention) trackActiveInterventionNotification(action.notifId)
-                    nm.notify(action.notifId, notification)
-                    OsmatNotificationHelper.playFallbackSoundIfChannelMuted(context, nm)
-                    true
-                }.getOrDefault(false)
+                }
+                if (!delivered && isApproval) {
+                    clearApprovalDedup(action.targetId)
+                }
+                delivered
             }
         }
     }
+
+    internal fun postNotification(
+        context: Context,
+        notifId: Int,
+        title: String,
+        body: String,
+        sessionKey: String?,
+        category: String = NotificationCompat.CATEGORY_MESSAGE,
+        isIntervention: Boolean = false,
+    ): Boolean = runCatching {
+        val nm = OsmatNotificationHelper.ensureAlertChannel(context) ?: return false
+        val tapIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (!sessionKey.isNullOrBlank()) {
+                putExtra(OsmatNotificationHelper.EXTRA_SESSION_ID, sessionKey)
+            }
+        }
+        val pending = PendingIntent.getActivity(
+            context,
+            tapRequestCodeForNotifId(notifId),
+            tapIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = OsmatNotificationHelper.applyOsmaBrand(
+            context,
+            NotificationCompat.Builder(context, OsmatNotificationHelper.ALERT_CHANNEL_ID),
+        )
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().setBigContentTitle(title).bigText(body))
+            .setCategory(category)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setSilent(false)
+            .setOnlyAlertOnce(false)
+            .setWhen(System.currentTimeMillis())
+            .setShowWhen(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(false)
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .apply {
+                val cleanSession = sessionKey?.trim()?.takeIf { it.isNotEmpty() }
+                if (isIntervention || cleanSession != null) {
+                    addExtras(Bundle().apply {
+                        if (isIntervention) putBoolean(EXTRA_AGENTHUB_INTERVENTION, true)
+                        if (cleanSession != null) putString(OsmatNotificationHelper.EXTRA_SESSION_ID, cleanSession)
+                    })
+                }
+            }
+            .build()
+        if (isIntervention) trackActiveInterventionNotification(notifId)
+        nm.notify(notifId, notification)
+        OsmatNotificationHelper.playFallbackSoundIfChannelMuted(context, nm)
+        true
+    }.getOrDefault(false)
 }

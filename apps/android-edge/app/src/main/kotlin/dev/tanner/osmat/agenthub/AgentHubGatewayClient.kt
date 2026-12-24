@@ -21,8 +21,6 @@ import java.security.MessageDigest
 import java.security.cert.CertPathBuilderException
 import java.security.cert.CertPathValidatorException
 import java.security.cert.CertificateException
-import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ThreadLocalRandom
@@ -599,20 +597,12 @@ class AgentHubGatewayClient(
             randomUnit: Double = ThreadLocalRandom.current().nextDouble(),
             nowEpochMs: Long = System.currentTimeMillis(),
         ): Long {
-            val trimmed = retryAfterHeader?.trim()
-            if (!trimmed.isNullOrEmpty()) {
-                val secs = trimmed.toDoubleOrNull()
-                if (secs != null && secs.isFinite() && secs >= 0.0) {
-                    val ms = (secs * 1000.0).coerceAtMost(MAX_RETRY_AFTER_MS.toDouble()).roundToLong()
-                    return ms.coerceIn(MIN_RETRY_AFTER_MS, MAX_RETRY_AFTER_MS)
-                }
-                val parsedMs = runCatching {
-                    ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
-                }.getOrNull()
-                if (parsedMs != null) {
-                    return (parsedMs - nowEpochMs).coerceIn(MIN_RETRY_AFTER_MS, MAX_RETRY_AFTER_MS)
-                }
-            }
+            NativeAgentHubStreamPolicy.parseRetryAfterMs(
+                retryAfterHeader = retryAfterHeader,
+                minMs = MIN_RETRY_AFTER_MS,
+                maxMs = MAX_RETRY_AFTER_MS,
+                nowEpochMs = nowEpochMs,
+            )?.let { return it }
             val base = RETRY_BACKOFF_MS[attempt.coerceIn(0, RETRY_BACKOFF_MS.lastIndex)]
             val unit = randomUnit.coerceIn(0.0, 1.0)
             return (base * (0.5 + unit * 0.5)).roundToLong()
