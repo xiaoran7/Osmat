@@ -567,12 +567,13 @@ export async function handleOsmatProductRoute(
   if (sessionItemMatch) {
     const sid = decodeURIComponent(sessionItemMatch[1]!);
     if (method === 'GET') {
+      const activeBranchOnly = reqUrl.searchParams.get('branch') === 'active';
       const limitParam = reqUrl.searchParams.get('limit');
       const offsetParam = reqUrl.searchParams.get('offset');
       if (limitParam !== null) {
         const limit = Number.parseInt(limitParam, 10) || 100;
         const offset = Number.parseInt(offsetParam ?? '0', 10) || 0;
-        const page = productStore.getSessionPage(sid, { offset, limit });
+        const page = productStore.getSessionPage(sid, { offset, limit, activeBranchOnly });
         if (!page) sendJson(res, 404, { ok: false, error: 'not_found', message: `Session "${sid}" not found.` });
         else sendJson(res, 200, { ok: true, session: page.session, totalEntries: page.totalEntries, offset, limit });
         return true;
@@ -582,7 +583,6 @@ export async function handleOsmatProductRoute(
         sendJson(res, 404, { ok: false, error: 'not_found', message: `Session "${sid}" not found.` });
         return true;
       }
-      const activeBranchOnly = reqUrl.searchParams.get('branch') === 'active';
       const cacheKey = activeBranchOnly ? `sess:${sid}:active` : `sess:${sid}`;
       const { cache, bootNonce } = getProductResponseCache(productStore);
       const etag = `W/"${activeBranchOnly ? 'sia' : 'si'}-${bootNonce}-${sRev}-${encodeURIComponent(sid)}"`;
