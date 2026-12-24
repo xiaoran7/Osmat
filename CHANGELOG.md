@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `apps/web/src/state/agentHubPreload.ts` 中 `createRemotePreloader().accept()` 的 SSE 信封预过滤：改为解析嵌套 `parsed.payload`（兼容 `event`/`receipt`）并按 `runner_id + hub_session_id` 复合键匹配，避免活跃会话或其他 Runner 突发帧反复触发全量后台目标 `parseDirectSseBatch` 重复解析。
+
 - Web 远端提问对账与跨端竞态清理：对齐 `mergeGlobalPendingQuestions` 与 `mergeGlobalPendingApprovals`，`activePendingQuestions` 仅富化 `globalQuestions` 中仍在架的提问，不再复活已答复卡片；`answerQuestion` 遇 `question_not_pending` 时触发轻触感、移除匹配复合键提问、调度 500ms 快照与历史刷新并弹出中性提示，同时保持瞬时失败返回 `false` 保留用户输入草稿。
 
 - 修复 `AgentHubGatewayClient.sendRemote` 在 Tailnet 60 秒冷却期满后的并发重探风暴：按路由新增半开探测闸门（`probing`），冷却到期后仅放行单个 `GET` 探测 Tailnet，并发 `GET` 与写请求直走公网网关，消除 2 秒级 p95 尖刺与并发写 502（零重复写入）。
