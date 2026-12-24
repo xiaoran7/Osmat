@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 遥测取消穿透与强制采样隔离：为 `routes-agenthub-v3.ts` 非合并远端 GET 代理接入客户端断连 `AbortSignal` 与 `!res.writableEnded` 守卫（保留 `/v3/remote/sessions`、`/hello` 单飞去重与 `DELETE` 行为），分离 `DesktopSystemTelemetryService` 的 `forcedInFlight`/`inFlight` 并按单调序号防旧样本覆盖新缓存，为 `ContextHostTelemetryCard` 的 `probeRunner` 补齐卸载中止与 10s 超时。
+
 - 修复设备硬件遥测新鲜度跨时钟比较与切后台卡死过期态：`fetchLocalDesktopSystemStatus` / `fetchRemoteRunnerSystemStatus` 在本机记录客户端接收时间戳 `receivedAtMs`，`getTelemetryFreshness` 仅按客户端单时钟计算过期并保守处理缺失接收时间；`DeviceDetailSheet` 与 `ContextHostTelemetryCard` 新增 `visibilitychange` / `online` 恢复监听并在过期时按需单次刷新、关闭或卸载即彻底清理。
 
 - 修复 125% CSS 缩放下移动端 `--vvh` 与远程桌面 `.rd-overlay` 纵向溢出：`syncDesktopWindowZoom` 同步写入/清理 `--osmat-css-zoom` 并派发 `osmat-window-zoom-changed`，`useMobileGesturesAndViewport` 按 `getActiveCssZoom()` 缩放 `--vvh` 并监听缩放与窗口尺寸变化，`.rd-overlay` 改用 `var(--vvh, calc(100dvh / var(--osmat-css-zoom, 1)))`。

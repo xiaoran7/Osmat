@@ -498,4 +498,55 @@ describe('Hardware telemetry behavioral regressions (#76 + #109 + #107-pick)', (
       nowSpy.mockRestore();
     }
   });
+
+  it('aborts probeRunner /v1/desktop/osmat-runner/status on unmount and wires a 10s timeout signal', async () => {
+    const capturedSignals = new Map<string, AbortSignal | undefined>();
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      capturedSignals.set(url, init?.signal ?? undefined);
+      return new Promise<Response>(() => {});
+    }));
+    vi.stubGlobal('window', { setTimeout, clearTimeout, location: new URL('http://localhost/') });
+
+    const timeoutController = new AbortController();
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(timeoutController.signal);
+    try {
+      const h1 = createHarness();
+      harnessBox.current = h1;
+      const localStore = {
+        connectionMode: 'local-desktop',
+        hostCapabilities: { platform: 'desktop' },
+        pushToast: () => {}, setSettingsOpen: () => {}, openContextSidebar: () => {},
+      } as unknown as OsmatProductStore;
+
+      resetCursors(h1);
+      ContextHostTelemetryCard({ store: localStore, remoteDesktop: stubStore });
+      await new Promise((r) => setTimeout(r, 0));
+
+      const probeSig1 = capturedSignals.get('/v1/desktop/osmat-runner/status');
+      expect(probeSig1).toBeInstanceOf(AbortSignal);
+      expect(probeSig1?.aborted).toBe(false);
+      expect(timeoutSpy).toHaveBeenCalledWith(10_000);
+
+      // Unmount cleanup must abort the in-flight runner probe fetch.
+      for (const e of h1.effects) e.cleanup?.();
+      expect(probeSig1?.aborted).toBe(true);
+
+      // Timeout signal abort must also abort the composed fetch signal.
+      capturedSignals.clear();
+      const h2 = createHarness();
+      harnessBox.current = h2;
+      resetCursors(h2);
+      ContextHostTelemetryCard({ store: localStore, remoteDesktop: stubStore });
+      await new Promise((r) => setTimeout(r, 0));
+
+      const probeSig2 = capturedSignals.get('/v1/desktop/osmat-runner/status');
+      expect(probeSig2).toBeInstanceOf(AbortSignal);
+      expect(probeSig2?.aborted).toBe(false);
+      timeoutController.abort(new DOMException('Timeout', 'TimeoutError'));
+      expect(probeSig2?.aborted).toBe(true);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
 });
