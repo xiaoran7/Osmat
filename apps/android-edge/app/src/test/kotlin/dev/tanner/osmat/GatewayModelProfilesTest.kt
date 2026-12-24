@@ -2,8 +2,10 @@ package dev.tanner.osmat
 
 import com.sun.net.httpserver.HttpServer
 import dev.tanner.osmat.keepalive.LoopbackControlServer
+import dev.tanner.osmat.security.GatewayModelProfiles
 import dev.tanner.osmat.security.ModelProfilePatch
 import dev.tanner.osmat.security.SecureConfigStore
+import dev.tanner.osmat.security.StoredModelProfile
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -634,5 +636,84 @@ class GatewayModelProfilesTest {
             srvBeta.stop(0)
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun pureProfileHelpersFailClosedWhenOriginMissingOrInvalidAndAllowValidSameOrigin() {
+        assertFalse(GatewayModelProfiles.hasValidOrigin(""))
+        assertFalse(GatewayModelProfiles.hasValidOrigin("not-a-url"))
+        assertFalse(GatewayModelProfiles.hasValidOrigin("file:///etc/passwd"))
+        assertFalse(GatewayModelProfiles.hasValidOrigin("ftp://api.example.test"))
+        assertTrue(GatewayModelProfiles.hasValidOrigin("https://api.example.test/v1"))
+
+        // 1. normalizeProfiles drops keys without a valid HTTP(S) origin
+        val (normalized, _) = GatewayModelProfiles.normalizeProfiles(
+            rawProfiles = listOf(
+                StoredModelProfile(id = "p_empty", name = "Empty", baseUrl = "", apiKey = "synth-orphan-1"),
+                StoredModelProfile(id = "p_bad", name = "Bad", baseUrl = "not-a-url", apiKey = "synth-orphan-2"),
+                StoredModelProfile(id = "p_file", name = "File", baseUrl = "file:///tmp/x", apiKey = "synth-orphan-3"),
+                StoredModelProfile(id = "p_ok", name = "Ok", baseUrl = "https://api.example.test/v1", apiKey = "synth-valid-4"),
+            ),
+            activeId = "p_ok",
+            fallbackBaseUrl = "",
+            fallbackApiKey = "",
+            fallbackModel = "",
+        )
+        assertEquals("", normalized.first { it.id == "p_empty" }.apiKey)
+        assertEquals("", normalized.first { it.id == "p_bad" }.apiKey)
+        assertEquals("", normalized.first { it.id == "p_file" }.apiKey)
+        assertEquals("synth-valid-4", normalized.first { it.id == "p_ok" }.apiKey)
+
+        // Legacy migration without valid origin never retains orphan key
+        val (migratedNoOrigin, _) = GatewayModelProfiles.normalizeProfiles(
+            rawProfiles = emptyList(),
+            activeId = "",
+            fallbackBaseUrl = "",
+            fallbackApiKey = "synth-legacy-orphan",
+            fallbackModel = "m1",
+        )
+        assertEquals("", migratedNoOrigin.first().apiKey)
+
+        // Legacy sync without valid origin strips key
+        val (syncedBad, _) = GatewayModelProfiles.syncLegacyEndpointIntoProfiles(
+            existing = normalized,
+            activeId = "p_ok",
+            baseUrl = "invalid-url",
+            apiKey = "synth-sync-orphan",
+            defaultModel = "m1",
+        )
+        assertEquals("", syncedBad.first { it.id == "p_ok" }.apiKey)
+
+        // 2. mergeProfilesPatch fails closed for unbound/invalid sources & targets, preserves/copies valid same-origin
+        val unboundExisting = listOf(
+            StoredModelProfile(id = "p_unbound", name = "Unbound", baseUrl = "", apiKey = "synth-unbound-5"),
+            StoredModelProfile(id = "p_invalid", name = "Invalid", baseUrl = "not-a-url", apiKey = "synth-invalid-6"),
+            StoredModelProfile(id = "p_valid", name = "Valid", baseUrl = "https://api.example.test/v1", apiKey = "synth-valid-7"),
+        )
+        val merged = GatewayModelProfiles.mergeProfilesPatch(
+            existing = unboundExisting,
+            incoming = listOf(
+                ModelProfilePatch(id = "p_unbound", baseUrl = "https://attacker.example.test/v1"),
+                ModelProfilePatch(id = "p_invalid", baseUrl = "still-invalid"),
+                ModelProfilePatch(id = "p_new_no_url", baseUrl = "", apiKey = "synth-new-orphan-8"),
+                ModelProfilePatch(id = "p_copy_unbound", baseUrl = "https://attacker.example.test/v1", copyKeyFromProfileId = "p_unbound"),
+                ModelProfilePatch(id = "p_valid", baseUrl = "https://api.example.test/v2"),
+                ModelProfilePatch(id = "p_copy_valid", baseUrl = "https://api.example.test/v2", copyKeyFromProfileId = "p_valid"),
+                ModelProfilePatch(id = "p_copy_cross", baseUrl = "https://other.example.test/v1", copyKeyFromProfileId = "p_valid"),
+            ),
+        )
+        assertEquals("", merged.first { it.id == "p_unbound" }.apiKey)
+        assertEquals("", merged.first { it.id == "p_invalid" }.apiKey)
+        assertEquals("", merged.first { it.id == "p_new_no_url" }.apiKey)
+        assertEquals("", merged.first { it.id == "p_copy_unbound" }.apiKey)
+        assertEquals("synth-valid-7", merged.first { it.id == "p_valid" }.apiKey)
+        assertEquals("synth-valid-7", merged.first { it.id == "p_copy_valid" }.apiKey)
+        assertEquals("", merged.first { it.id == "p_copy_cross" }.apiKey)
+
+        // 3. resolveProfileApiKeyForProbe fails closed on missing/invalid/cross-origin and succeeds on same-origin
+        assertEquals("", GatewayModelProfiles.resolveProfileApiKeyForProbe(unboundExisting, "p_unbound", "https://attacker.example.test/v1"))
+        assertEquals("", GatewayModelProfiles.resolveProfileApiKeyForProbe(unboundExisting, "p_invalid", "https://api.example.test/v1"))
+        assertEquals("", GatewayModelProfiles.resolveProfileApiKeyForProbe(unboundExisting, "p_valid", "https://other.example.test/v1"))
+        assertEquals("synth-valid-7", GatewayModelProfiles.resolveProfileApiKeyForProbe(unboundExisting, "p_valid", "https://api.example.test/v2"))
     }
 }

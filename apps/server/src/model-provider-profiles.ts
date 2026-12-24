@@ -57,6 +57,36 @@ function cleanLine(value: unknown): string {
   return typeof value === 'string' ? value.replace(/[\r\n]+/g, '').trim() : '';
 }
 
+export function extractValidProfileOrigin(rawUrl: string | undefined): string {
+  const trimmed = cleanLine(rawUrl);
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (!parsed.hostname) return '';
+    const origin = parsed.origin.toLowerCase();
+    return origin && origin !== 'null' ? origin : '';
+  } catch {
+    return '';
+  }
+}
+
+function hasValidSameProfileOrigin(
+  urlA: string | undefined,
+  urlB: string | undefined,
+  extractOrigin?: (url: string) => string,
+): boolean {
+  const validA = extractValidProfileOrigin(urlA);
+  const validB = extractValidProfileOrigin(urlB);
+  if (!validA || !validB) return false;
+  if (extractOrigin) {
+    const a = cleanLine(extractOrigin(urlA ?? '')).toLowerCase();
+    const b = cleanLine(extractOrigin(urlB ?? '')).toLowerCase();
+    return Boolean(a && b && a !== 'null' && b !== 'null' && a === b);
+  }
+  return validA === validB;
+}
+
 function normalizePresetId(value: unknown, baseUrl: string): string {
   const raw = cleanLine(value).toLowerCase();
   if (VALID_PRESETS.has(raw)) return raw;
@@ -129,7 +159,7 @@ export function normalizeStoredProfiles(
       const baseUrl = cleanLine(rec.baseUrl);
       const presetId = normalizePresetId(rec.presetId, baseUrl);
       const name = cleanLine(rec.name) || defaultProfileName(presetId, baseUrl);
-      const apiKey = cleanLine(rec.apiKey);
+      const apiKey = extractValidProfileOrigin(baseUrl) ? cleanLine(rec.apiKey) : '';
       const defaultModelId = cleanLine(rec.defaultModelId);
       const updatedAt = cleanLine(rec.updatedAt) || undefined;
       list.push({
@@ -146,18 +176,18 @@ export function normalizeStoredProfiles(
   }
 
   // Backward-compatible migration: preserve existing single-endpoint config as initial active profile
-  if (
-    list.length === 0 &&
-    (fallback.upstreamBaseUrl.trim() || fallback.upstreamApiKey.trim() || fallback.defaultModelId.trim())
-  ) {
-    const presetId = inferServerPresetId(fallback.upstreamBaseUrl);
+  const fallbackBaseUrl = cleanLine(fallback.upstreamBaseUrl);
+  const fallbackApiKey = extractValidProfileOrigin(fallbackBaseUrl) ? cleanLine(fallback.upstreamApiKey) : '';
+  const fallbackDefaultModel = cleanLine(fallback.defaultModelId);
+  if (list.length === 0 && (fallbackBaseUrl || fallbackApiKey || fallbackDefaultModel)) {
+    const presetId = inferServerPresetId(fallbackBaseUrl);
     list.push({
       id: MIGRATED_PROFILE_ID,
-      name: defaultProfileName(presetId, fallback.upstreamBaseUrl),
+      name: defaultProfileName(presetId, fallbackBaseUrl),
       presetId,
-      baseUrl: cleanLine(fallback.upstreamBaseUrl),
-      apiKey: cleanLine(fallback.upstreamApiKey),
-      defaultModelId: cleanLine(fallback.defaultModelId),
+      baseUrl: fallbackBaseUrl,
+      apiKey: fallbackApiKey,
+      defaultModelId: fallbackDefaultModel,
     });
   }
 
@@ -197,20 +227,21 @@ export function mergeModelProfilesPatch(params: {
     const hasExplicitNewKey =
       rawIncomingKey.length > 0 && !isMaskedPlaceholder(rawIncomingKey, params.maskSecret(prevKey));
 
+    const hasValidTargetOrigin = Boolean(extractValidProfileOrigin(baseUrl));
     let apiKey = '';
-    if (item.clearApiKey === true) {
+    if (item.clearApiKey === true || !hasValidTargetOrigin) {
       apiKey = '';
     } else if (hasExplicitNewKey) {
       apiKey = rawIncomingKey;
     } else if (prevKey) {
-      // Origin-safe preservation: keep saved key when endpoint origin is unchanged
-      const sameOrigin = !prev?.baseUrl || params.extractOrigin(prev.baseUrl) === params.extractOrigin(baseUrl);
+      // Fail-closed origin binding: keep saved key only when both previous and target origins are valid and identical
+      const sameOrigin = Boolean(prev && hasValidSameProfileOrigin(prev.baseUrl, baseUrl, params.extractOrigin));
       apiKey = sameOrigin ? prevKey : '';
     } else if (typeof item.copyKeyFromProfileId === 'string' && cleanLine(item.copyKeyFromProfileId)) {
       const source = existingById.get(cleanLine(item.copyKeyFromProfileId));
       const sourceKey = source?.apiKey ?? '';
-      if (sourceKey) {
-        const sameOrigin = !source?.baseUrl || params.extractOrigin(source.baseUrl) === params.extractOrigin(baseUrl);
+      if (sourceKey && source) {
+        const sameOrigin = hasValidSameProfileOrigin(source.baseUrl, baseUrl, params.extractOrigin);
         apiKey = sameOrigin ? sourceKey : '';
       }
     }
@@ -242,11 +273,13 @@ export function syncLegacySingleEndpointIntoProfiles(
   const idx = list.findIndex((p) => p.id === activeProfileId);
   const targetIdx = idx >= 0 ? idx : 0;
   const target = list[targetIdx]!;
+  const cleanBase = cleanLine(nextEndpoint.upstreamBaseUrl);
+  const cleanKey = extractValidProfileOrigin(cleanBase) ? cleanLine(nextEndpoint.upstreamApiKey) : '';
   list[targetIdx] = {
     ...target,
-    baseUrl: nextEndpoint.upstreamBaseUrl,
-    apiKey: nextEndpoint.upstreamApiKey,
-    defaultModelId: nextEndpoint.defaultModelId,
+    baseUrl: cleanBase,
+    apiKey: cleanKey,
+    defaultModelId: cleanLine(nextEndpoint.defaultModelId),
     updatedAt: new Date().toISOString(),
   };
   return { modelProfiles: list, activeModelProfileId: target.id };
@@ -312,7 +345,10 @@ export function resolveProfileApiKeyForProbe(params: {
   if (!id) return undefined;
   const profile = params.profiles.find((p) => p.id === id);
   if (!profile || !profile.apiKey.trim()) return '';
-  if (profile.baseUrl && !params.hasSameOrigin(params.effectiveBase, profile.baseUrl)) {
+  if (!extractValidProfileOrigin(profile.baseUrl) || !extractValidProfileOrigin(params.effectiveBase)) {
+    return '';
+  }
+  if (!params.hasSameOrigin(params.effectiveBase, profile.baseUrl)) {
     return '';
   }
   return profile.apiKey;

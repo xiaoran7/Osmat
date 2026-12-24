@@ -14,8 +14,11 @@ import { SettingsModelConfigSubView } from '../src/components/SettingsModelConfi
 import { testModelProviderConnection } from '../src/state/modelConnectionTest';
 import {
   MIGRATED_PROFILE_ID,
+  checkProfileSaveOriginBinding,
   createProfileFromPreset,
   duplicateModelProfile,
+  extractValidProfileOrigin,
+  hasSameProfileOrigin,
   mergeLocalProfilesPatch,
   normalizeModelProviderProfiles,
   removeModelProfile,
@@ -397,5 +400,101 @@ describe('Model provider presets, saved profiles, and connection test', () => {
     const dupPatch = patches.find((p) => p.id === duplicated!.id);
     expect(dupPatch?.copyKeyFromProfileId).toBe('prof_srv_a');
     expect(dupPatch?.apiKey).toBeUndefined();
+  });
+
+  it('fails closed on missing/invalid origin in local profile helpers and flags save-time origin issues', () => {
+    expect(extractValidProfileOrigin('')).toBe('');
+    expect(extractValidProfileOrigin('not-a-url')).toBe('');
+    expect(extractValidProfileOrigin('file:///tmp/x')).toBe('');
+    expect(extractValidProfileOrigin('https://api.example.test/v1')).toBe('https://api.example.test');
+    expect(hasSameProfileOrigin('https://api.example.test/v1', 'https://api.example.test/v2')).toBe(true);
+    expect(hasSameProfileOrigin('', 'https://api.example.test/v1')).toBe(false);
+    expect(hasSameProfileOrigin('not-a-url', 'still-bad')).toBe(false);
+
+    // Save-time origin binding checks
+    expect(
+      checkProfileSaveOriginBinding({
+        baseUrl: '',
+        hasExplicitNewKey: true,
+        hasStoredKey: false,
+        clearStoredKey: false,
+      }),
+    ).toBe('missing_origin_for_key');
+    expect(
+      checkProfileSaveOriginBinding({
+        baseUrl: 'not-a-url',
+        previousBaseUrl: 'https://api.example.test',
+        hasExplicitNewKey: false,
+        hasStoredKey: true,
+        clearStoredKey: false,
+      }),
+    ).toBe('missing_origin_for_key');
+    expect(
+      checkProfileSaveOriginBinding({
+        baseUrl: 'https://other.example.test',
+        previousBaseUrl: 'https://api.example.test',
+        hasExplicitNewKey: false,
+        hasStoredKey: true,
+        clearStoredKey: false,
+      }),
+    ).toBe('origin_changed_key_not_reused');
+    expect(
+      checkProfileSaveOriginBinding({
+        baseUrl: 'https://api.example.test/v2',
+        previousBaseUrl: 'https://api.example.test/v1',
+        hasExplicitNewKey: false,
+        hasStoredKey: true,
+        clearStoredKey: false,
+      }),
+    ).toBeNull();
+    expect(
+      checkProfileSaveOriginBinding({
+        baseUrl: '',
+        previousBaseUrl: 'https://api.example.test',
+        hasExplicitNewKey: false,
+        hasStoredKey: true,
+        clearStoredKey: true,
+      }),
+    ).toBeNull();
+
+    // normalizeModelProviderProfiles strips credentials on missing/invalid origin
+    const normalized = normalizeModelProviderProfiles({
+      rawProfiles: [
+        { id: 'p_empty', baseUrl: '', apiKey: 'synth-orphan-1', hasApiKey: true, apiKeyMasked: 'synt••••an-1' },
+        { id: 'p_ok', baseUrl: 'https://api.example.test/v1', apiKey: 'synth-valid-2', hasApiKey: true },
+      ],
+      rawActiveId: 'p_ok',
+      fallback: { upstreamBaseUrl: '', upstreamApiKey: '', hasUpstreamApiKey: false, upstreamApiKeyMasked: '', defaultModelId: '' },
+    });
+    expect(normalized.modelProfiles.find((p) => p.id === 'p_empty')).toMatchObject({
+      apiKey: '',
+      hasApiKey: false,
+      apiKeyMasked: '',
+    });
+    expect(normalized.modelProfiles.find((p) => p.id === 'p_ok')).toMatchObject({
+      apiKey: 'synth-valid-2',
+      hasApiKey: true,
+    });
+
+    // mergeLocalProfilesPatch fails closed on missing/invalid/cross-origin and preserves valid same-origin
+    const merged = mergeLocalProfilesPatch(
+      [
+        { id: 'p_unbound', name: 'Unbound', presetId: 'custom', baseUrl: '', apiKey: 'synth-unbound', hasApiKey: true, apiKeyMasked: 'synt••••ound', defaultModelId: '' },
+        { id: 'p_valid', name: 'Valid', presetId: 'custom', baseUrl: 'https://api.example.test/v1', apiKey: 'synth-valid', hasApiKey: true, apiKeyMasked: 'synt••••alid', defaultModelId: '' },
+      ],
+      [
+        { id: 'p_unbound', name: 'Unbound', presetId: 'custom', baseUrl: 'https://attacker.example.test', defaultModelId: '' },
+        { id: 'p_new_bad', name: 'NoUrl', presetId: 'custom', baseUrl: '', apiKey: 'synth-orphan', defaultModelId: '' },
+        { id: 'p_copy_unbound', name: 'CopyUnbound', presetId: 'custom', baseUrl: 'https://attacker.example.test', copyKeyFromProfileId: 'p_unbound', defaultModelId: '' },
+        { id: 'p_valid', name: 'Valid', presetId: 'custom', baseUrl: 'https://api.example.test/v2', defaultModelId: '' },
+        { id: 'p_copy_valid', name: 'CopyValid', presetId: 'custom', baseUrl: 'https://api.example.test/v2', copyKeyFromProfileId: 'p_valid', defaultModelId: '' },
+      ],
+      'p_valid',
+    );
+    expect(merged.modelProfiles.find((p) => p.id === 'p_unbound')?.hasApiKey).toBe(false);
+    expect(merged.modelProfiles.find((p) => p.id === 'p_new_bad')?.hasApiKey).toBe(false);
+    expect(merged.modelProfiles.find((p) => p.id === 'p_copy_unbound')?.hasApiKey).toBe(false);
+    expect(merged.modelProfiles.find((p) => p.id === 'p_valid')?.apiKey).toBe('synth-valid');
+    expect(merged.modelProfiles.find((p) => p.id === 'p_copy_valid')?.apiKey).toBe('synth-valid');
   });
 });

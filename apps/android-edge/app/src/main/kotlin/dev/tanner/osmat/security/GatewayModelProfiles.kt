@@ -57,6 +57,9 @@ object GatewayModelProfiles {
     private fun cleanLine(raw: String?): String =
         raw?.replace("\r", "")?.replace("\n", "")?.trim().orEmpty()
 
+    fun hasValidOrigin(rawUrl: String?): Boolean =
+        HttpOriginGuard.extractNormalizedOrigin(rawUrl).isNotEmpty()
+
     fun inferPresetId(baseUrl: String): String {
         val trimmed = baseUrl.trim().lowercase()
         if (trimmed.isEmpty()) return "custom"
@@ -138,13 +141,14 @@ object GatewayModelProfiles {
             if (id.isEmpty() || !seen.add(id)) continue
             val baseUrl = cleanLine(item.baseUrl)
             val presetId = normalizePresetId(item.presetId, baseUrl)
+            val apiKey = if (hasValidOrigin(baseUrl)) cleanLine(item.apiKey) else ""
             list.add(
                 StoredModelProfile(
                     id = id,
                     name = cleanLine(item.name).ifEmpty { defaultProfileName(presetId, baseUrl) },
                     presetId = presetId,
                     baseUrl = baseUrl,
-                    apiKey = cleanLine(item.apiKey),
+                    apiKey = apiKey,
                     defaultModelId = cleanLine(item.defaultModelId),
                     updatedAt = cleanLine(item.updatedAt),
                 ),
@@ -152,16 +156,19 @@ object GatewayModelProfiles {
             if (list.size >= MAX_PROFILES) break
         }
 
-        if (list.isEmpty() && (fallbackBaseUrl.isNotBlank() || fallbackApiKey.isNotBlank() || fallbackModel.isNotBlank())) {
-            val presetId = inferPresetId(fallbackBaseUrl)
+        val cleanFallbackBase = cleanLine(fallbackBaseUrl)
+        val cleanFallbackKey = if (hasValidOrigin(cleanFallbackBase)) cleanLine(fallbackApiKey) else ""
+        val cleanFallbackModel = cleanLine(fallbackModel)
+        if (list.isEmpty() && (cleanFallbackBase.isNotBlank() || cleanFallbackKey.isNotBlank() || cleanFallbackModel.isNotBlank())) {
+            val presetId = inferPresetId(cleanFallbackBase)
             list.add(
                 StoredModelProfile(
                     id = MIGRATED_PROFILE_ID,
-                    name = defaultProfileName(presetId, fallbackBaseUrl),
+                    name = defaultProfileName(presetId, cleanFallbackBase),
                     presetId = presetId,
-                    baseUrl = cleanLine(fallbackBaseUrl),
-                    apiKey = cleanLine(fallbackApiKey),
-                    defaultModelId = cleanLine(fallbackModel),
+                    baseUrl = cleanFallbackBase,
+                    apiKey = cleanFallbackKey,
+                    defaultModelId = cleanFallbackModel,
                 ),
             )
         }
@@ -197,17 +204,18 @@ object GatewayModelProfiles {
             val hasExplicitNewKey = rawIncomingKey.isNotEmpty() && !LoopbackHttpSupport.isMaskedSecretPlaceholder(rawIncomingKey)
             val prevKey = prev?.apiKey.orEmpty()
 
+            val hasValidTargetOrigin = hasValidOrigin(baseUrl)
             val apiKey = when {
-                item.clearApiKey -> ""
+                item.clearApiKey || !hasValidTargetOrigin -> ""
                 hasExplicitNewKey -> rawIncomingKey
                 prevKey.isNotEmpty() -> {
-                    val sameOrigin = prev == null || prev.baseUrl.isBlank() || HttpOriginGuard.isSameOrigin(prev.baseUrl, baseUrl)
+                    val sameOrigin = prev != null && HttpOriginGuard.isSameOrigin(prev.baseUrl, baseUrl)
                     if (sameOrigin) prevKey else ""
                 }
                 !item.copyKeyFromProfileId.isNullOrBlank() -> {
                     val src = existingById[cleanLine(item.copyKeyFromProfileId)]
                     val srcKey = src?.apiKey.orEmpty()
-                    val sameOrigin = src != null && (src.baseUrl.isBlank() || HttpOriginGuard.isSameOrigin(src.baseUrl, baseUrl))
+                    val sameOrigin = src != null && HttpOriginGuard.isSameOrigin(src.baseUrl, baseUrl)
                     if (srcKey.isNotEmpty() && sameOrigin) srcKey else ""
                 }
                 else -> ""
@@ -242,9 +250,11 @@ object GatewayModelProfiles {
         val list = existing.toMutableList()
         val idx = list.indexOfFirst { it.id == activeId }.let { if (it >= 0) it else 0 }
         val target = list[idx]
+        val cleanBase = cleanLine(baseUrl)
+        val cleanKey = if (hasValidOrigin(cleanBase)) cleanLine(apiKey) else ""
         list[idx] = target.copy(
-            baseUrl = cleanLine(baseUrl),
-            apiKey = cleanLine(apiKey),
+            baseUrl = cleanBase,
+            apiKey = cleanKey,
             defaultModelId = cleanLine(defaultModel),
             updatedAt = Instant.now().toString(),
         )
@@ -309,7 +319,7 @@ object GatewayModelProfiles {
         if (id.isEmpty()) return null
         val profile = profiles.firstOrNull { it.id == id } ?: return ""
         if (profile.apiKey.isBlank()) return ""
-        if (profile.baseUrl.isNotBlank() && !HttpOriginGuard.isSameOrigin(effectiveBase, profile.baseUrl)) {
+        if (!HttpOriginGuard.isSameOrigin(effectiveBase, profile.baseUrl)) {
             return ""
         }
         return profile.apiKey

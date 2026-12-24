@@ -13,8 +13,10 @@ import {
 } from '../constants/modelProviderPresets';
 import { testModelProviderConnection, type ConnectionTestResult } from '../state/modelConnectionTest';
 import {
+  checkProfileSaveOriginBinding,
   createProfileFromPreset,
   duplicateModelProfile,
+  hasSameProfileOrigin,
   removeModelProfile,
   toProfilePatches,
   type ModelProviderProfile,
@@ -351,25 +353,42 @@ export function SettingsModelConfigSubView({
   const handleSaveModel = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (busyRef.current) return;
+    const trimmedUrl = upstreamUrlDraft.trim();
+    const trimmedKey = upstreamKeyDraft.trim();
+    const trimmedModel = defaultModelDraft.trim();
+    const trimmedName = profileNameDraft.trim() || getPresetDisplayName(currentPreset, isEn);
+    const shouldSaveKey =
+      apiKeyDirty && trimmedKey.length > 0 && !isMaskedApiKeyPlaceholder(trimmedKey, effectiveMaskedKey);
+
+    const originIssue = checkProfileSaveOriginBinding({
+      baseUrl: trimmedUrl,
+      previousBaseUrl: editingSavedProfile?.baseUrl,
+      hasExplicitNewKey: shouldSaveKey,
+      hasStoredKey: effectiveHasStoredKey,
+      clearStoredKey,
+    });
+    if (originIssue === 'missing_origin_for_key') {
+      pushUniqueToast(
+        isEn
+          ? 'Enter a valid http(s) API Base URL before saving an API key, or clear the key first.'
+          : '保存访问密钥前，请先补全有效的 http(s) 模型接口地址，或先清除密钥。',
+      );
+      return;
+    }
+
     busyRef.current = true;
     setBusy(true);
     try {
-      const trimmedUrl = upstreamUrlDraft.trim();
-      const trimmedKey = upstreamKeyDraft.trim();
-      const trimmedModel = defaultModelDraft.trim();
-      const trimmedName = profileNameDraft.trim() || getPresetDisplayName(currentPreset, isEn);
-      const shouldSaveKey =
-        apiKeyDirty && trimmedKey.length > 0 && !isMaskedApiKeyPlaceholder(trimmedKey, effectiveMaskedKey);
-
       const targetId = editingProfileId || createProfileFromPreset(presetId, savedProfiles, isEn).id;
+      const keepStoredKey = !clearStoredKey && !shouldSaveKey && originIssue !== 'origin_changed_key_not_reused';
       const updatedEntry: ModelProviderProfile = {
         id: targetId,
         name: trimmedName,
         presetId,
         baseUrl: trimmedUrl,
-        apiKey: clearStoredKey ? '' : shouldSaveKey ? trimmedKey : (editingSavedProfile?.apiKey ?? ''),
-        hasApiKey: clearStoredKey ? false : shouldSaveKey ? true : effectiveHasStoredKey,
-        apiKeyMasked: clearStoredKey ? '' : effectiveMaskedKey,
+        apiKey: clearStoredKey ? '' : shouldSaveKey ? trimmedKey : keepStoredKey ? (editingSavedProfile?.apiKey ?? '') : '',
+        hasApiKey: clearStoredKey ? false : shouldSaveKey ? true : keepStoredKey ? effectiveHasStoredKey : false,
+        apiKeyMasked: clearStoredKey ? '' : keepStoredKey ? effectiveMaskedKey : '',
         defaultModelId: trimmedModel,
       };
 
@@ -403,6 +422,13 @@ export function SettingsModelConfigSubView({
       setShowDraftKey(false);
       setDefaultModelDirty(false);
       await syncAfterSettingsSave(trimmedModel);
+      if (originIssue === 'origin_changed_key_not_reused') {
+        pushUniqueToast(
+          isEn
+            ? 'Endpoint origin changed; previous API key was not reused. Re-enter credentials if required.'
+            : '接口地址来源已变更或无法校验，原已存密钥未自动复用；如需鉴权请重新提供凭据。',
+        );
+      }
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -520,9 +546,13 @@ export function SettingsModelConfigSubView({
                   clearStoredKey
                     ? (isEn ? 'Will clear stored key on save' : '保存后将清除已存密钥')
                     : effectiveHasStoredKey
-                      ? (isEn
-                        ? `Saved (${effectiveMaskedKey || '\u2022\u2022\u2022\u2022'}); leave blank to keep`
-                        : `已保存（${effectiveMaskedKey || '\u2022\u2022\u2022\u2022'}），留空保持不变`)
+                      ? (editingSavedProfile && !hasSameProfileOrigin(editingSavedProfile.baseUrl, upstreamUrlDraft)
+                        ? (isEn
+                          ? 'Endpoint origin changed or invalid; re-enter API key if required'
+                          : '接口来源已变更或地址无效，原密钥不会复用，如需鉴权请重新输入')
+                        : (isEn
+                          ? `Saved (${effectiveMaskedKey || '\u2022\u2022\u2022\u2022'}); leave blank to keep`
+                          : `已保存（${effectiveMaskedKey || '\u2022\u2022\u2022\u2022'}），留空保持不变`))
                       : currentPreset.apiKeyOptional
                         ? (isEn ? 'Optional for local provider; leave blank if not required' : '本地服务通常无需密钥，可留空')
                         : (isEn ? 'Stored locally; masked by default' : '本地加密保存，默认掩码显示')

@@ -7,6 +7,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createOsmatServer } from '../src/index.js';
+import { hasSameUrlOrigin } from '../src/http-security.js';
+import {
+  extractValidProfileOrigin,
+  mergeModelProfilesPatch,
+  normalizeStoredProfiles,
+  resolveProfileApiKeyForProbe,
+  syncLegacySingleEndpointIntoProfiles,
+  type StoredModelProviderProfile,
+} from '../src/model-provider-profiles.js';
+import { extractNormalizedOrigin, maskSecretKey } from '../src/product-store-helpers.js';
 
 describe('Server model provider profiles persistence, migration & probe', () => {
   const dirs: string[] = [];
@@ -379,5 +389,114 @@ describe('Server model provider profiles persistence, migration & probe', () => 
     } finally {
       await srv.shutdown();
     }
+  });
+
+  it('fails closed in pure profile helpers when stored or target origin is missing/invalid, while allowing valid same-origin reuse', () => {
+    expect(extractValidProfileOrigin('')).toBe('');
+    expect(extractValidProfileOrigin('not-a-url')).toBe('');
+    expect(extractValidProfileOrigin('file:///etc/passwd')).toBe('');
+    expect(extractValidProfileOrigin('ftp://api.example.com')).toBe('');
+    expect(extractValidProfileOrigin('https://api.example.com/v1')).toBe('https://api.example.com');
+
+    // 1. normalizeStoredProfiles strips credentials on missing/invalid/non-http(s) origins
+    const normalized = normalizeStoredProfiles(
+      [
+        { id: 'p_empty', name: 'Empty', baseUrl: '', apiKey: 'synth-orphan-1111' },
+        { id: 'p_bad', name: 'Bad', baseUrl: 'not-a-url', apiKey: 'synth-orphan-2222' },
+        { id: 'p_file', name: 'File', baseUrl: 'file:///tmp/x', apiKey: 'synth-orphan-3333' },
+        { id: 'p_ok', name: 'Valid', baseUrl: 'https://api.example.test/v1', apiKey: 'synth-valid-4444' },
+      ],
+      'p_ok',
+      { upstreamBaseUrl: '', upstreamApiKey: '', defaultModelId: '' },
+    );
+    expect(normalized.modelProfiles.find((p) => p.id === 'p_empty')?.apiKey).toBe('');
+    expect(normalized.modelProfiles.find((p) => p.id === 'p_bad')?.apiKey).toBe('');
+    expect(normalized.modelProfiles.find((p) => p.id === 'p_file')?.apiKey).toBe('');
+    expect(normalized.modelProfiles.find((p) => p.id === 'p_ok')?.apiKey).toBe('synth-valid-4444');
+
+    // Legacy migration with missing/invalid baseUrl never attaches orphan key
+    const migratedNoOrigin = normalizeStoredProfiles([], '', {
+      upstreamBaseUrl: '',
+      upstreamApiKey: 'synth-legacy-orphan',
+      defaultModelId: 'model-x',
+    });
+    expect(migratedNoOrigin.modelProfiles[0]?.apiKey).toBe('');
+
+    // 2. Legacy single-endpoint sync strips key when baseUrl lacks a valid origin
+    const syncedBad = syncLegacySingleEndpointIntoProfiles(normalized.modelProfiles, 'p_ok', {
+      upstreamBaseUrl: 'invalid-url',
+      upstreamApiKey: 'synth-sync-orphan',
+      defaultModelId: 'm1',
+    });
+    expect(syncedBad.modelProfiles.find((p) => p.id === 'p_ok')?.apiKey).toBe('');
+
+    // 3. mergeModelProfilesPatch fails closed on missing/invalid origin for save, preserve, and copy
+    const legacyUnboundExisting: StoredModelProviderProfile[] = [
+      { id: 'p_unbound', name: 'Unbound', presetId: 'custom', baseUrl: '', apiKey: 'synth-unbound-5555', defaultModelId: '' },
+      { id: 'p_invalid', name: 'Invalid', presetId: 'custom', baseUrl: 'not-a-url', apiKey: 'synth-invalid-6666', defaultModelId: '' },
+      { id: 'p_valid', name: 'Valid', presetId: 'custom', baseUrl: 'https://api.example.test/v1', apiKey: 'synth-valid-7777', defaultModelId: '' },
+    ];
+    const merged = mergeModelProfilesPatch({
+      existingProfiles: legacyUnboundExisting,
+      incomingProfiles: [
+        // Trying to bind previously unbound profile to a URL without supplying a new key -> fail closed
+        { id: 'p_unbound', baseUrl: 'https://attacker.example.test/v1' },
+        // Invalid -> invalid must not treat '' === '' as same origin
+        { id: 'p_invalid', baseUrl: 'still-not-a-url' },
+        // Explicit new key with missing/invalid target baseUrl -> rejected
+        { id: 'p_new_no_url', baseUrl: '', apiKey: 'synth-new-orphan-8888' },
+        // copyKeyFromProfileId from unbound source -> fail closed
+        { id: 'p_copy_unbound', baseUrl: 'https://attacker.example.test/v1', copyKeyFromProfileId: 'p_unbound' },
+        // Normal same-origin update (different path) -> preserved
+        { id: 'p_valid', baseUrl: 'https://api.example.test/v2' },
+        // Normal same-origin copy -> copied
+        { id: 'p_copy_valid', baseUrl: 'https://api.example.test/v2', copyKeyFromProfileId: 'p_valid' },
+        // Cross-origin copy from valid source -> rejected
+        { id: 'p_copy_cross', baseUrl: 'https://other.example.test/v1', copyKeyFromProfileId: 'p_valid' },
+      ],
+      maskSecret: maskSecretKey,
+      extractOrigin: extractNormalizedOrigin,
+    });
+    expect(merged.find((p) => p.id === 'p_unbound')?.apiKey).toBe('');
+    expect(merged.find((p) => p.id === 'p_invalid')?.apiKey).toBe('');
+    expect(merged.find((p) => p.id === 'p_new_no_url')?.apiKey).toBe('');
+    expect(merged.find((p) => p.id === 'p_copy_unbound')?.apiKey).toBe('');
+    expect(merged.find((p) => p.id === 'p_valid')?.apiKey).toBe('synth-valid-7777');
+    expect(merged.find((p) => p.id === 'p_copy_valid')?.apiKey).toBe('synth-valid-7777');
+    expect(merged.find((p) => p.id === 'p_copy_cross')?.apiKey).toBe('');
+
+    // 4. resolveProfileApiKeyForProbe fails closed on missing/invalid origin and succeeds on valid same-origin
+    expect(
+      resolveProfileApiKeyForProbe({
+        profiles: legacyUnboundExisting,
+        profileId: 'p_unbound',
+        effectiveBase: 'https://attacker.example.test/v1',
+        hasSameOrigin: hasSameUrlOrigin,
+      }),
+    ).toBe('');
+    expect(
+      resolveProfileApiKeyForProbe({
+        profiles: legacyUnboundExisting,
+        profileId: 'p_invalid',
+        effectiveBase: 'https://api.example.test/v1',
+        hasSameOrigin: hasSameUrlOrigin,
+      }),
+    ).toBe('');
+    expect(
+      resolveProfileApiKeyForProbe({
+        profiles: legacyUnboundExisting,
+        profileId: 'p_valid',
+        effectiveBase: 'https://other.example.test/v1',
+        hasSameOrigin: hasSameUrlOrigin,
+      }),
+    ).toBe('');
+    expect(
+      resolveProfileApiKeyForProbe({
+        profiles: legacyUnboundExisting,
+        profileId: 'p_valid',
+        effectiveBase: 'https://api.example.test/v2',
+        hasSameOrigin: hasSameUrlOrigin,
+      }),
+    ).toBe('synth-valid-7777');
   });
 });
