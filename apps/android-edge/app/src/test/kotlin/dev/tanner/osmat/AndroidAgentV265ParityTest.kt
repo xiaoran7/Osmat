@@ -370,6 +370,7 @@ class AndroidAgentV265ParityTest {
 
         val mode = AtomicReference("steer")
         val turnGate = CountDownLatch(1)
+        val abortHookReady = CountDownLatch(1)
         val allowTurn2 = CountDownLatch(1)
         val abortHookCalled = AtomicBoolean(false)
         val turnCount = AtomicInteger(0)
@@ -400,7 +401,7 @@ class AndroidAgentV265ParityTest {
                             abortHookCalled.set(true)
                             abortLatch.countDown()
                         }
-                        turnGate.countDown()
+                        abortHookReady.countDown()
                         abortLatch.await(5, TimeUnit.SECONDS)
                         AgentWireOutcome(ok = false, statusCode = 0, protocol = request.protocol, errorMessage = "aborted")
                     }
@@ -490,6 +491,7 @@ class AndroidAgentV265ParityTest {
                 mode.set("abort")
                 turnCount.set(0)
                 val (abortRunId, _) = startDetachedAndDisconnect(port, """{"prompt":"Hang","sessionId":"s_abort"}""")
+                assertTrue("Abort run must register connection abort hook before aborting", abortHookReady.await(5, TimeUnit.SECONDS))
                 val abortDeadline = System.currentTimeMillis() + 3_000
                 while (!abortHookCalled.get() && System.currentTimeMillis() < abortDeadline) {
                     val (abCode, abBody) = httpReq(port, "POST", "/v1/runs/$abortRunId/abort", "{}")
