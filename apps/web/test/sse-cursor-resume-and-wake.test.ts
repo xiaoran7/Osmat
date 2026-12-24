@@ -266,6 +266,76 @@ describe('SSE cursor resume in streamProductRun and attachActiveProductRunStream
     const firstHeaders = new Headers((fetch2.mock.calls[0] as unknown as [string, RequestInit])[1]?.headers);
     expect(firstHeaders.get('Last-Event-ID')).toBe('2');
   });
+
+  it('returns false on non-terminal SSE EOF retry exhaustion, true only on terminal events, and preserves streamProductRun throw', async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Non-terminal SSE EOF exhausts retries -> attachActiveProductRunStream returns false
+      let eofAttempts = 0;
+      vi.stubGlobal('fetch', vi.fn(async () => {
+        eofAttempts += 1;
+        return makeResettingSseResponse(
+          eofAttempts === 1
+            ? [sseFrame(1, 'text_delta', { type: 'text_delta', runId: 'run-eof', sessionId: 'sess-1', delta: 'partial' })]
+            : [],
+          { 'X-Osmat-Run-Id': 'run-eof' },
+        );
+      }));
+      const eofEvents: NormalizedRunStreamEvent[] = [];
+      const eofPromise = attachActiveProductRunStream({
+        eventsUrl: 'http://127.0.0.1:4390/v1/runs/run-eof/events?after=0',
+        sessionId: 'sess-1',
+        modelId: 'gpt-5.4',
+        signal: new AbortController().signal,
+        onEvent: (ev) => eofEvents.push(ev),
+      });
+      await vi.runAllTimersAsync();
+      expect(await eofPromise).toBe(false);
+      expect(eofAttempts).toBe(3);
+      expect(eofEvents.map((e) => e.type)).toEqual(['text_delta']);
+
+      // 2. run_done and run_error -> attachActiveProductRunStream returns true
+      for (const terminalEvent of ['run_done', 'run_error'] as const) {
+        vi.stubGlobal('fetch', vi.fn(async () => makeResettingSseResponse(
+          [sseFrame(1, terminalEvent, terminalEvent === 'run_done'
+            ? { type: 'run_done', runId: 'run-term', sessionId: 'sess-1', turnsExecuted: 1, resolvedModel: 'gpt-5.4' }
+            : { type: 'run_error', runId: 'run-term', sessionId: 'sess-1', message: 'boom' })],
+          { 'X-Osmat-Run-Id': 'run-term' },
+        )));
+        const ok = await attachActiveProductRunStream({
+          eventsUrl: 'http://127.0.0.1:4390/v1/runs/run-term/events?after=0',
+          sessionId: 'sess-1',
+          modelId: 'gpt-5.4',
+          signal: new AbortController().signal,
+          onEvent: () => {},
+        });
+        expect(ok).toBe(true);
+      }
+
+      // 3. streamProductRun still throws on non-terminal EOF retry exhaustion
+      let initialAttempts = 0;
+      vi.stubGlobal('fetch', vi.fn(async () => {
+        initialAttempts += 1;
+        return makeResettingSseResponse(
+          initialAttempts === 1
+            ? [sseFrame(1, 'text_delta', { type: 'text_delta', runId: 'run-init-eof', sessionId: 'sess-1', delta: 'half' })]
+            : [],
+          { 'X-Osmat-Run-Id': 'run-init-eof', 'X-Osmat-Session-Id': 'sess-1' },
+        );
+      }));
+      const streamErrPromise = streamProductRun(baseStreamParams(new AbortController().signal, () => {})).then(
+        () => null,
+        (err: unknown) => err,
+      );
+      await vi.runAllTimersAsync();
+      const caught = await streamErrPromise;
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toBe('SSE stream ended before completion');
+      expect(initialAttempts).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('Stale summary invalidation and wake freshness re-hydration', () => {

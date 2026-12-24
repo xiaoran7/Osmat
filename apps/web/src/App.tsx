@@ -1,9 +1,9 @@
 /** Osmat workbench and stage navigation. Author: Tanner */
-import { Suspense, lazy, useCallback, useEffect, useRef, useState, type UIEvent } from 'react';
+import { lazy, useCallback, useEffect, useRef, useState, type UIEvent } from 'react';
 import { DynamicBackdrop } from './components/DynamicBackdrop';
 import { bindExternalLinks, localPageUrl } from './utils/externalLinks';
 import { resolveHubApiUrl } from './state/productApiClient';
-import { OsmatErrorBoundary } from './components/OsmatErrorBoundary';
+import { LazyStageSlot } from './components/LazyStageSlot';
 import { OsmatRemoteComposer } from './components/OsmatRemoteComposer';
 import { OsmatRemoteHeader } from './components/OsmatRemoteHeader';
 import { OsmatRemoteSidebar } from './components/OsmatRemoteSidebar';
@@ -20,7 +20,7 @@ import {
   resolveOsmatTheme,
   type OsmatThemeMode,
 } from './components/Primitives';
-import { I18nProvider, type OsmatLocale } from './i18n/messages';
+import { I18nProvider, MESSAGES, type OsmatLocale } from './i18n/messages';
 import { setHeaderScrolledFast } from './state/ephemeralStores';
 import { applyUiPrefsToDom, dispatchOsmatNotification, useUiPreferences } from './state/uiPreferences';
 import { useAndroidPushAndDeepLink } from './state/androidPushSync';
@@ -336,9 +336,9 @@ export function App() {
         openSettingsAt('plugins', 'runner');
       } else if (qPage === 'prompts' || qPage === 'review' || qPage === 'files') {
         store.openContextSidebar(qPage);
-      } else if (qPage === 'terminal' || qPage === 'devices' || qPage === 'processes') {
+      } else if (qPage === 'devices' || qPage === 'processes') {
         if (isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile)) {
-          store.openContextSidebar(qPage === 'processes' ? 'devices' : qPage);
+          store.openContextSidebar('devices');
         } else {
           store.openContextSidebar('overview');
         }
@@ -529,6 +529,8 @@ export function App() {
     return () => window.removeEventListener('osmat:android-resumed', onAndroidResumed);
   }, []);
 
+  const msg = MESSAGES[prefs.locale];
+
   return (
     <I18nProvider locale={prefs.locale} setLocale={setLocale}>
       <a href="#osmat-main-content" className="skip-link visually-hidden">
@@ -582,16 +584,7 @@ export function App() {
             >
               {agentHub.activeSession ? (
                 <div className={`osmat-stage-pane${showRemoteSession ? '' : ' is-cached-hidden'}`} inert={!showRemoteSession || undefined} aria-hidden={!showRemoteSession}>
-                <OsmatErrorBoundary scope="agenthub-stage">
-                  <Suspense
-                    fallback={
-                      <div className="ah-rendering-stage" role="status" aria-live="polite" style={{ padding: 20 }}>
-                        <span className="osmat-text-shimmer is-inline">
-                          {prefs.locale === 'en' ? 'Loading session…' : '正在加载会话…'}
-                        </span>
-                      </div>
-                    }
-                  >
+                  <LazyStageSlot scope="agenthub-stage" locale={prefs.locale} loadingLabel={msg.lazyLoadingSession} onDismiss={agentHub.clearRemoteTarget}>
                     <AgentHubMainStage
                       key={`${agentHub.activeSession.runnerId}:${agentHub.activeSession.hubSessionId}`}
                       stageVisible={showRemoteSession && !store.settingsOpen}
@@ -601,8 +594,7 @@ export function App() {
                       chatPrefs={prefs.chat}
                       onScroll={handleChatScroll}
                     />
-                  </Suspense>
-                </OsmatErrorBoundary>
+                  </LazyStageSlot>
                 </div>
               ) : null}
 
@@ -612,7 +604,7 @@ export function App() {
                   aria-hidden={!showDovetStage ? true : undefined}
                   inert={!showDovetStage || undefined}
                 >
-                  <Suspense fallback={null}>
+                  <LazyStageSlot scope="dovet-stage" locale={prefs.locale} loadingLabel={msg.lazyLoadingDovet} onDismiss={() => { backStage(); }}>
                     <DovetStage
                       key={dovetPlugin.serviceRevision}
                       store={store}
@@ -621,7 +613,7 @@ export function App() {
                       onOpenSettings={() => store.setSettingsOpen(true)}
                       onBringToChat={handleBringDovetToChat}
                     />
-                  </Suspense>
+                  </LazyStageSlot>
                 </div>
               ) : null}
 
@@ -631,12 +623,12 @@ export function App() {
                   aria-hidden={!showMagpieStage ? true : undefined}
                   inert={!showMagpieStage || undefined}
                 >
-                  <Suspense fallback={null}>
+                  <LazyStageSlot scope="magpie-stage" locale={prefs.locale} loadingLabel={msg.lazyLoadingMagpie} onDismiss={() => { backStage(); }}>
                     <MagpieStage
                       store={store} magpiePlugin={magpiePlugin} visible={showMagpieStage}
                       onBackToChat={backStage} onScroll={handleChatScroll}
                     />
-                  </Suspense>
+                  </LazyStageSlot>
                 </div>
               ) : null}
 
@@ -699,7 +691,7 @@ export function App() {
             </div>
 
             {store.rightSidebarOpen ? (
-              <Suspense fallback={null}>
+              <LazyStageSlot scope="context-sidebar" locale={prefs.locale} loadingLabel={msg.lazyLoadingSidebar} fallbackVariant="sidebar" onDismiss={() => store.setRightSidebarOpen(false)}>
                 <OsmatContextSidebar
                   store={store}
                   agentHub={agentHub}
@@ -710,13 +702,13 @@ export function App() {
                   isMobile={isMobile}
                   isOverlay={isMobile || isCompactOverlay}
                 />
-              </Suspense>
+              </LazyStageSlot>
             ) : null}
           </div>
         </main>
 
         {store.commandPaletteOpen ? (
-          <Suspense fallback={null}>
+          <LazyStageSlot scope="command-palette" locale={prefs.locale} loadingLabel={msg.lazyLoadingCommandPalette} fallbackVariant="modal" onDismiss={() => store.setCommandPaletteOpen(false)}>
             <CommandPaletteModal
               store={store}
               localChatId={localChatId}
@@ -730,17 +722,24 @@ export function App() {
               onOpenRemoteSession={openRemoteSessionWithTransition}
               onToggleQuickTheme={toggleQuickTheme}
             />
-          </Suspense>
+          </LazyStageSlot>
         ) : null}
         {store.checkpointsModalOpen ? (
-          <Suspense fallback={null}>
+          <LazyStageSlot scope="checkpoints-modal" locale={prefs.locale} loadingLabel={msg.lazyLoadingCheckpoints} fallbackVariant="modal" onDismiss={() => store.setCheckpointsModalOpen(false)}>
             <CheckpointsModal store={store} />
-          </Suspense>
+          </LazyStageSlot>
         ) : null}
       </div>
 
       {settingsWarmed || store.settingsOpen ? (
-        <Suspense fallback={<SettingsLoadingShell open={store.settingsOpen} isMobile={isMobile} />}>
+        <LazyStageSlot
+          scope="settings-page"
+          locale={prefs.locale}
+          fallbackVariant={store.settingsOpen ? 'modal' : 'stage'}
+          fallback={<SettingsLoadingShell open={store.settingsOpen} isMobile={isMobile} locale={prefs.locale} />}
+          onDismiss={() => store.setSettingsOpen(false)}
+          dismissLabel={msg.errorBoundaryClose}
+        >
           <OsmatSettingsPage
             open={store.settingsOpen}
             store={store}
@@ -760,7 +759,7 @@ export function App() {
             setCustomMediaObjectUrl={setCustomMediaObjectUrl}
             externalNavTarget={settingsNavTarget}
           />
-        </Suspense>
+        </LazyStageSlot>
       ) : null}
       {store.connectionMode !== 'platform-gateway' ? (
         <LocalIntegrationPromptDialog store={store} onRefreshMagpiePlugin={magpiePlugin.reloadConfig} />

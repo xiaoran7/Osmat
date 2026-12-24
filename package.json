@@ -1,6 +1,6 @@
 {
   "name": "osmat-monorepo",
-  "version": "2.10.7",
+  "version": "2.10.9",
   "private": true,
   "description": "Osmat (Osmanthus + t) — Adaptive Harness Cross-Platform Agent Ecosystem (Phone Direct API + Cloud Hub + Self-Hosted DIY Workbench)",
   "author": "Tanner",
@@ -20,12 +20,14 @@
     "typecheck": "npm run build:core && tsc -b packages/protocol packages/harness packages/mobile-bridge packages/plugins apps/server apps/web",
     "test": "vitest run && npm --workspace @xiaoran7/agenthub-remote-core test",
     "check:lines": "node scripts/check-line-limits.mjs",
+    "check:css": "node scripts/check-css-guardrails.mjs",
     "check:versions": "node scripts/check-version-sync.mjs",
+    "hooks:install": "git config core.hooksPath .githooks",
     "smoke:viewport": "node scripts/smoke-viewport.mjs",
     "release:sync": "node scripts/release-sync.mjs",
     "verify:agenthub-compat": "node scripts/stage-agenthub-runner.mjs --verify-only",
     "sync:agenthub": "node scripts/sync-agenthub.mjs",
-    "verify": "npm run check:lines && npm run check:versions && npm run verify:agenthub-compat && npm run typecheck && npm run test && npm run build",
+    "verify": "npm run check:lines && npm run check:css && npm run check:versions && npm run verify:agenthub-compat && npm run typecheck && npm run test && npm run build",
     "build:core": "npm --workspace @xiaoran7/agenthub-remote-core run build"
   },
   "devDependencies": {

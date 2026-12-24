@@ -190,3 +190,103 @@
     min-height: 30px;
   }
 }
+
+/* 11. Scoped Error Boundary & Lazy Stage Loading Fallbacks */
+.osmat-error-boundary {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  min-height: 200px;
+  text-align: center;
+  color: var(--remote-ink);
+}
+.osmat-error-boundary.is-recovering {
+  min-height: 160px;
+  color: var(--remote-secondary);
+}
+.osmat-error-title {
+  font-size: 0.94rem;
+  font-weight: 600;
+  color: var(--remote-ink);
+}
+.osmat-error-desc {
+  margin: 0;
+  max-width: 380px;
+  font-size: 0.84rem;
+  font-weight: 400;
+  color: var(--remote-secondary);
+}
+.osmat-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+.osmat-error-btn-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+.osmat-error-details-wrap {
+  width: min(520px, 100%);
+  text-align: left;
+  margin-top: 4px;
+}
+.osmat-error-details-panel {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.osmat-error-copy-hint {
+  margin: 0;
+  font-size: 0.76rem;
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--remote-secondary);
+}
+.osmat-error-details-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 140px;
+  max-height: 240px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--remote-line);
+  background: var(--remote-surface-strong, var(--cds-surface-1));
+  color: var(--remote-ink);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 400;
+  line-height: 1.5;
+  resize: vertical;
+  user-select: text;
+  overscroll-behavior: contain;
+}
+.osmat-lazy-fallback.is-stage {
+  display: flex;
+  flex: 1 1 auto;
+  padding: 20px;
+  min-height: 160px;
+}
+.osmat-lazy-sidebar-stack {
+  padding: 16px;
+}
+.osmat-lazy-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 220;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(10, 15, 13, 0.44);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}

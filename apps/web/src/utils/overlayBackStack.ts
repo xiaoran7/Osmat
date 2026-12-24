@@ -1,6 +1,7 @@
 /**
  * Osmat — Global Overlay Back-Stack (`overlayBackStack.ts`).
  * Manages LIFO overlay dismissal handlers for Android hardware back and modal/tooltip layering.
+ * Kept in `utils/` so both `useNativeModalDialog` and `Primitives.tsx` share one stack without circular imports.
  * Author: Tanner
  */
 const overlayBackStack: Array<() => void> = [];

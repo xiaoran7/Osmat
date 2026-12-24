@@ -69,11 +69,20 @@ export interface AdbExecInvocation {
   args: string[];
   windowsHide: true;
   timeoutMs: number;
+  signal?: AbortSignal;
+}
+
+export interface AdbExecResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  timedOut?: boolean;
+  aborted?: boolean;
 }
 
 export type AdbCommandRunner = (
   invocation: AdbExecInvocation,
-) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
+) => Promise<AdbExecResult>;
 
 export interface AndroidApkInspectorOptions {
   apkSearchDir?: string;
@@ -435,22 +444,100 @@ function resolveAdbBinary(explicitBin?: string): string {
   return 'adb';
 }
 
+export async function execAdbFile(
+  invocation: AdbExecInvocation,
+  maxBuffer: number,
+  runner?: AdbCommandRunner,
+): Promise<AdbExecResult> {
+  if (invocation.signal?.aborted) {
+    return { stdout: '', stderr: 'Command aborted', exitCode: 130, aborted: true, timedOut: false };
+  }
+  if (runner) {
+    try {
+      return await runner(invocation);
+    } catch (err) {
+      const errObj = err as { code?: unknown; name?: unknown };
+      if (invocation.signal?.aborted || errObj?.code === 'ABORT_ERR' || errObj?.name === 'AbortError') {
+        return { stdout: '', stderr: 'Command aborted', exitCode: 130, aborted: true, timedOut: false };
+      }
+      throw err;
+    }
+  }
+  return new Promise((resolveRun) => {
+    try {
+      execFile(
+        invocation.command,
+        invocation.args,
+        {
+          windowsHide: true,
+          timeout: invocation.timeoutMs,
+          maxBuffer,
+          ...(invocation.signal ? { signal: invocation.signal } : {}),
+        },
+        (err, stdout, stderr) => {
+          const outStr = typeof stdout === 'string' ? stdout : String(stdout ?? '');
+          const errStr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
+          if (!err) {
+            resolveRun({ stdout: outStr, stderr: errStr, exitCode: 0, timedOut: false, aborted: false });
+            return;
+          }
+          const errObj = err as NodeJS.ErrnoException & { killed?: boolean };
+          if (invocation.signal?.aborted || errObj.code === 'ABORT_ERR' || errObj.name === 'AbortError') {
+            resolveRun({
+              stdout: outStr,
+              stderr: [errStr.trimEnd(), 'Command aborted'].filter(Boolean).join('\n'),
+              exitCode: 130,
+              aborted: true,
+              timedOut: false,
+            });
+            return;
+          }
+          if (errObj.killed && errObj.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+            resolveRun({
+              stdout: outStr,
+              stderr: [errStr.trimEnd(), `Command timed out after ${invocation.timeoutMs}ms`].filter(Boolean).join('\n'),
+              exitCode: 124,
+              timedOut: true,
+              aborted: false,
+            });
+            return;
+          }
+          const code = typeof errObj.code === 'number' ? Number(errObj.code) : 1;
+          resolveRun({
+            stdout: outStr,
+            stderr: errStr || err.message,
+            exitCode: code,
+            timedOut: false,
+            aborted: false,
+          });
+        },
+      );
+    } catch (err) {
+      const errObj = err as { code?: unknown; name?: unknown };
+      if (invocation.signal?.aborted || errObj?.code === 'ABORT_ERR' || errObj?.name === 'AbortError') {
+        resolveRun({ stdout: '', stderr: 'Command aborted', exitCode: 130, aborted: true, timedOut: false });
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err ?? 'Failed to execute ADB command');
+      resolveRun({ stdout: '', stderr: message, exitCode: 1, timedOut: false, aborted: false });
+    }
+  });
+}
+
 function execReadOnlyAdb(
   command: string,
   args: string[],
   runner?: AdbCommandRunner,
-): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  const invocation: AdbExecInvocation = { command, args, windowsHide: true, timeoutMs: ADB_TIMEOUT_MS };
-  if (runner) return runner(invocation);
-  return new Promise((resolveRun) => {
-    execFile(command, args, { windowsHide: true, timeout: ADB_TIMEOUT_MS, maxBuffer: ADB_MAX_BUFFER_BYTES }, (err, stdout, stderr) => {
-      resolveRun({
-        stdout: typeof stdout === 'string' ? stdout : String(stdout ?? ''),
-        stderr: typeof stderr === 'string' ? stderr : String(stderr ?? ''),
-        exitCode: err ? 1 : 0,
-      });
-    });
-  });
+  signal?: AbortSignal,
+): Promise<AdbExecResult> {
+  const invocation: AdbExecInvocation = {
+    command,
+    args,
+    windowsHide: true,
+    timeoutMs: ADB_TIMEOUT_MS,
+    ...(signal ? { signal } : {}),
+  };
+  return execAdbFile(invocation, ADB_MAX_BUFFER_BYTES, runner);
 }
 
 function parseAdbDevicesOutput(stdout: string): ConnectedAdbDeviceInfo[] {
@@ -469,8 +556,9 @@ function parseAdbDevicesOutput(stdout: string): ConnectedAdbDeviceInfo[] {
  * Cached for 2.5s when using host adb (bypassed whenever a custom `adbRunner` is injected).
  */
 export async function listConnectedAdbDevicesFast(
-  options: Pick<AndroidApkInspectorOptions, 'skipAdbProbe' | 'adbBinPath' | 'adbRunner'> = {},
+  options: Pick<AndroidApkInspectorOptions, 'skipAdbProbe' | 'adbBinPath' | 'adbRunner'> & { signal?: AbortSignal } = {},
 ): Promise<ConnectedAdbDeviceInfo[]> {
+  if (options.signal?.aborted) return [];
   if (options.skipAdbProbe && !options.adbRunner) return [];
   const adbCmd = resolveAdbBinary(options.adbBinPath);
   if (!options.adbRunner) {
@@ -479,9 +567,10 @@ export async function listConnectedAdbDevicesFast(
       return cached.devices.map((d) => ({ ...d }));
     }
   }
-  const listed = await execReadOnlyAdb(adbCmd, ['devices'], options.adbRunner);
+  const listed = await execReadOnlyAdb(adbCmd, ['devices'], options.adbRunner, options.signal);
+  if (listed.aborted || options.signal?.aborted) return [];
   const parsed = listed.exitCode === 0 && listed.stdout.trim() ? parseAdbDevicesOutput(listed.stdout) : [];
-  if (!options.adbRunner) {
+  if (!options.adbRunner && !listed.timedOut) {
     fastAdbDevicesCache.set(adbCmd, { at: Date.now(), devices: parsed });
   }
   return parsed.map((d) => ({ ...d }));

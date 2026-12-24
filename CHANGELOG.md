@@ -8,6 +8,14 @@
 
 - 修复 `WorktreeSlotManager` 合并后清理失败覆写 `status` 为 `error`、泄漏 `ownerRunId` 租约与损坏 `.git` 指针导致槽位卡死的问题：`mergeSlotSerialized` 在 `commitAndMerge` 成功后立即持久化 `status: "merged"`、清空冲突与错误字段并释放租约，使清理失败后重试稳定返回 `ALREADY_MERGED`；`removeSlotSerialized` 对已合并或 `markStatus: "merged"` 槽位在卸载失败时保留 `merged` 状态并跳过 `restoreSlotLink`；在 `worktree-git-helpers.ts` 抽离 `removeWorktreeDirectory`，在任何文件修改前通过 `git worktree list --porcelain -z` 识别并拒绝卸载被 `git worktree lock` 锁定的工作树，再解链 `node_modules` 联接/符号链接并尝试 `git worktree remove --force`，仅在确认 `.git` 指针/管理元数据缺失或损坏且通过 `isPathInsideRoot` 与 `realpathSync.native` 严格校验受控根目录归属（拒绝根目录自身、目标符号链接及越界路径）后才回退 `rmSync`，随后执行 `git worktree prune`、删除 `osmat/slot/*` 分支并落库终态。
 
+### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
+
+- 同步 `Osmat v2.10.9` 各端版本号（`#422`）：对齐工作区 `package.json`/`package-lock.json`、Tauri/Cargo、Android `versionCode`/`versionName` 与 `docs/00-INDEX.md`。
+- 服务端与协作稳健性（`#370`、`#390`、`#405`）：代理 CONNECT 透传 TLS 主机与重定向体销毁；ADB `AbortSignal`/超时与同步 spawn 容错；按规范化 `workspacePath` 隔离 Intent-CAS 账本/读快照与锁。
+- Web 会话、恢复与清理（`#379`、`#381`、`#400`、`#403`、`#407`、`#409`、`#411`、`#413`、`#416`）：活跃会话缓存固定防驱逐与直连重试去重；活跃回合尾部思考流光精确门控；抽离 `useNativeModalDialog` 与 `LazyStageSlot` 并完整整合 `#408` 错误边界双语与凭据脱敏诊断复制；补齐 `DovetStage`/工作区文件行内错误恢复、SSE 续接终态审批核对与时间线行内编辑/分支；清理不可达终端页与孤立 `AgentHubTurnDiffRollup`/`copyLabels`。
+- Android 端加固与清理（`#396`、`#412`、`#418`）：`WorkspacePathGuard` 改用 `Path.toRealPath()` 统一防软链接与悬空软链接逃逸并去重目录循环；Android 回环 SSE 队列溢出快速断连与序号跳号守卫；移除未使用 `SignedMigrationImporter` 与过时路线图引用。
+- Windows 桌面与门禁（`#398`、`#401`、`#404`）：`check:lines` 升级 CRLF 为硬失败并新增 `check:css`（`!important <= 90`）与 `.githooks/pre-commit`；临时启动失败武装 Hub Watchdog；`win-driver` 抽离共享 `UiaPidGate` 安全门控模块。
+
 ### 2026-12-24 · Stitch Batch 6 审查整合
 
 - 修复 `POST /v1/checkpoints/:id/rollback` 在异常捕获外调用 `getCheckpoint` 导致损坏压缩快照返回 HTTP 500 及缺失 SQLite `checkpoint_blobs` 行或外置 JSON 快照文件时静默回退空串覆盖工作区文件的问题：新增仅读元数据的 `ProductStore.getCheckpointMeta` 供路由做存在性与工作区鉴权，在 `ProductSqliteEngine.getCheckpointWithBlobs` 对非截断（`truncated !== 1`）缺失 blob 行快速抛错，在 `loadPersistedCheckpoints` 中对缺失/损坏外置 JSON 快照标记 `blobCorrupt` 并阻止 SQLite 迁移或异步落盘伪造空快照，统一返回 HTTP 409 `rollback_failed` 且不改写工作区文件。
@@ -557,6 +565,12 @@
 
 - 修复手机端切换"全部设备"与"全部 Agent"时 Antigravity 等批量子代理平铺为左栏同级会话的问题：抽离 `apps/web/src/lib/agenthubSubagentTree.ts`，完整解析 Runner `/hello` `DiscoverySubagent` 字段（`id`/`description`/`kind`/`depth`/`execution_state`）与可选 `parentProviderSessionId`，并在同设备（`runnerId`）与账号作用域内严格按可信父子 ID（含 `claude_sub_<parent>__<id>`）将子代理嵌套至父会话下，绝不按标题合并或删数据；父项迟到/缺失、同名独立会话、解绑重连与历史会话均完整可找回。
 - 左栏父会话支持按需展开/收起子代理列表、查看运行中进度与待审批聚合、定位当前选中子代理及搜索命中自动展开；`AgentHubSwarmPanel` 接入 `resolveRemoteSubagentFamily`，手机/远端 Runner 查看子代理时可直接展示同族状态并一键"返回主会话"；同步修复 `agentHubDiff.ts` 子代理状态字段深比较与 `local-runner-merge.ts` 合并候选保留非空 `subagents`。
+
+## [2.10.9] - 2026-12-25
+
+- 工作区、桌面端、Hub 和 Android 同步至 2.10.9，Android ARM64 版本码 21090，x86_64 版本码 21091。
+
+## [2.10.8] - 2026-12-23
 
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 

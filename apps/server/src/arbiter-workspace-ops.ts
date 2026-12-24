@@ -94,6 +94,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
     const gate = this.opts.arbiter.checkWriteAllowed({
       runId: this.opts.runId,
       repoKey: this.opts.repoKey,
+      workspacePath: this.rootDir,
       relPath: disk.relPath,
       fileExists: disk.exists,
       currentDiskHash: disk.hash,
@@ -134,6 +135,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
       const nextHash = computeContentReadToken(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
       this.opts.arbiter.recordFileChange({
         repoKey: this.opts.repoKey,
+        workspacePath: this.rootDir,
         relPath: disk.relPath,
         prevHash: disk.hash,
         nextHash,
@@ -146,7 +148,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
         changedSummary: params.changedSummary,
       });
       return { ok: true, relPath: disk.relPath, nextHash, result };
-    });
+    }, this.rootDir);
   }
 
   listFiles(subPath?: string, options?: { includeLineCounts?: boolean }): Promise<WorkspaceFileEntry[]> {
@@ -169,6 +171,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
       this.opts.arbiter.recordReadSnapshot({
         runId: this.opts.runId,
         repoKey: this.opts.repoKey,
+        workspacePath: this.rootDir,
         relPath: res.path,
         readHash: res.readToken,
       });
@@ -197,6 +200,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
       if (res.ok) {
         this.opts.arbiter.recordFileChange({
           repoKey: this.opts.repoKey,
+          workspacePath: this.rootDir,
           relPath: res.path,
           prevHash: disk.hash,
           nextHash: res.nextReadToken,
@@ -209,7 +213,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
         });
       }
       return res;
-    });
+    }, this.rootDir);
   }
 
   async editFile(input: WorkspaceEditInput): Promise<WorkspaceEditResult> {
@@ -230,6 +234,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
       if (res.ok) {
         this.opts.arbiter.recordFileChange({
           repoKey: this.opts.repoKey,
+          workspacePath: this.rootDir,
           relPath: res.path,
           prevHash: disk.hash,
           nextHash: res.nextReadToken ?? '',
@@ -242,7 +247,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
         });
       }
       return res;
-    });
+    }, this.rootDir);
   }
 
   async deleteFile(params: { path: string; readToken?: string }) {
@@ -263,6 +268,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
       if (res.ok) {
         this.opts.arbiter.recordFileChange({
           repoKey: this.opts.repoKey,
+          workspacePath: this.rootDir,
           relPath: res.path,
           prevHash: disk.hash,
           nextHash: 'DELETED',
@@ -276,7 +282,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
         });
       }
       return res;
-    });
+    }, this.rootDir);
   }
 
   readonly shellError = (command: string, cwd?: string): string | undefined => {
