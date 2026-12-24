@@ -8,6 +8,14 @@
 
 - 修复托管 `osmat-runner` 进程存活但本地 HTTP 无响应时桌面看门狗与侧车不回收、不自愈且误报运行中的问题：在 `apps/desktop-win/crates/osmat-runner/src/watchdog.rs` 新增连续 HTTP 探活失败计数（`MANAGED_PROBE_FAILURE_THRESHOLD = 3`、`record_managed_probe_failure`，失败时将 `idle_streak` 归零收紧至 5 秒轮询确认，恢复或手动重置代次时清零）及纯函数 `classify_runner_lifecycle_state` / `resolve_runner_status_last_error`；`apps/desktop-win/src-tauri/src/runner_runtime.rs` 的 `spawn_runner_watchdog_once` 对存活托管子进程持续执行 `probe_runner_http_status`，连续失败达阈值后写入无响应 `last_error`、在 `runner_lock()` 下回收僵死子进程并进入既有退避与冷却恢复流，`stop_osmat_runner_interactive` 与 `start_osmat_runner_locked` 在早退前检查 `is_managed_runner_alive()` 以彻底回收僵死子进程；Node 侧在 `apps/server/src/runner-status-probe.ts` 新增 `classifyManagedRunnerStatus` 并接入 `AgentHubRunnerSidecarManager.getStatus` / `doStart`，在非 `daemon_starting` 窗口下对无响应托管子进程上报 `stopped`（`running: false`、保留 `pid` 与无响应 `lastError`）并在 `start` / `autoStartIfAvailable` 重启前先回收僵死子进程，保持既有 4 态协议不变并继续保护 `external_running`。
 
+### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
+
+- 同步 `Osmat v2.10.9` 各端版本号（`#422`）：对齐工作区 `package.json`/`package-lock.json`、Tauri/Cargo、Android `versionCode`/`versionName` 与 `docs/00-INDEX.md`。
+- 服务端与协作稳健性（`#370`、`#390`、`#405`）：代理 CONNECT 透传 TLS 主机与重定向体销毁；ADB `AbortSignal`/超时与同步 spawn 容错；按规范化 `workspacePath` 隔离 Intent-CAS 账本/读快照与锁。
+- Web 会话、恢复与清理（`#379`、`#381`、`#400`、`#403`、`#407`、`#409`、`#411`、`#413`、`#416`）：活跃会话缓存固定防驱逐与直连重试去重；活跃回合尾部思考流光精确门控；抽离 `useNativeModalDialog` 与 `LazyStageSlot` 并完整整合 `#408` 错误边界双语与凭据脱敏诊断复制；补齐 `DovetStage`/工作区文件行内错误恢复、SSE 续接终态审批核对与时间线行内编辑/分支；清理不可达终端页与孤立 `AgentHubTurnDiffRollup`/`copyLabels`。
+- Android 端加固与清理（`#396`、`#412`、`#418`）：`WorkspacePathGuard` 改用 `Path.toRealPath()` 统一防软链接与悬空软链接逃逸并去重目录循环；Android 回环 SSE 队列溢出快速断连与序号跳号守卫；移除未使用 `SignedMigrationImporter` 与过时路线图引用。
+- Windows 桌面与门禁（`#398`、`#401`、`#404`）：`check:lines` 升级 CRLF 为硬失败并新增 `check:css`（`!important <= 90`）与 `.githooks/pre-commit`；临时启动失败武装 Hub Watchdog；`win-driver` 抽离共享 `UiaPidGate` 安全门控模块。
+
 ### 2026-12-24 · Stitch Batch 6 审查整合
 
 - 修复 `POST /v1/checkpoints/:id/rollback` 在异常捕获外调用 `getCheckpoint` 导致损坏压缩快照返回 HTTP 500 及缺失 SQLite `checkpoint_blobs` 行或外置 JSON 快照文件时静默回退空串覆盖工作区文件的问题：新增仅读元数据的 `ProductStore.getCheckpointMeta` 供路由做存在性与工作区鉴权，在 `ProductSqliteEngine.getCheckpointWithBlobs` 对非截断（`truncated !== 1`）缺失 blob 行快速抛错，在 `loadPersistedCheckpoints` 中对缺失/损坏外置 JSON 快照标记 `blobCorrupt` 并阻止 SQLite 迁移或异步落盘伪造空快照，统一返回 HTTP 409 `rollback_failed` 且不改写工作区文件。
@@ -557,6 +565,12 @@
 
 - 修复手机端切换"全部设备"与"全部 Agent"时 Antigravity 等批量子代理平铺为左栏同级会话的问题：抽离 `apps/web/src/lib/agenthubSubagentTree.ts`，完整解析 Runner `/hello` `DiscoverySubagent` 字段（`id`/`description`/`kind`/`depth`/`execution_state`）与可选 `parentProviderSessionId`，并在同设备（`runnerId`）与账号作用域内严格按可信父子 ID（含 `claude_sub_<parent>__<id>`）将子代理嵌套至父会话下，绝不按标题合并或删数据；父项迟到/缺失、同名独立会话、解绑重连与历史会话均完整可找回。
 - 左栏父会话支持按需展开/收起子代理列表、查看运行中进度与待审批聚合、定位当前选中子代理及搜索命中自动展开；`AgentHubSwarmPanel` 接入 `resolveRemoteSubagentFamily`，手机/远端 Runner 查看子代理时可直接展示同族状态并一键"返回主会话"；同步修复 `agentHubDiff.ts` 子代理状态字段深比较与 `local-runner-merge.ts` 合并候选保留非空 `subagents`。
+
+## [2.10.9] - 2026-12-25
+
+- 工作区、桌面端、Hub 和 Android 同步至 2.10.9，Android ARM64 版本码 21090，x86_64 版本码 21091。
+
+## [2.10.8] - 2026-12-23
 
 ### 2026-12-23 · Wave-1 Stitch 速赢整合与协作技能
 

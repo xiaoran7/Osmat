@@ -230,12 +230,18 @@
   .msg-more-menu .msg-more-item { min-height: 40px; }
 }
 
-.msg-action-btn:hover,
+.msg-action-btn:hover:not(:disabled),
 .msg-action-btn.is-active,
-.ah-msg-copy-btn:hover,
+.ah-msg-copy-btn:hover:not(:disabled),
 .ah-msg-copy-btn.is-active {
   background: var(--remote-hover);
   color: var(--remote-ink);
+}
+
+.msg-action-btn:disabled,
+.ah-msg-copy-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
 }
 
 .msg-action-btn.is-copied,
