@@ -221,7 +221,7 @@ export function useProductStore(options?: {
   const {
     agents: rawAgents, setAgents, workspaces, setWorkspaces, switchSessionBranchLeaf,
     refreshAgentHub, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
-    memory, setMemory, mutateMemory, skills, setSkills, skillsSyncSeqRef, reconcileSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
+    memory, setMemory, mutateMemory, skills, setSkills, skillsSyncSeqRef, connectionModeRef, reconcileSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
     terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
     commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat,
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
@@ -285,6 +285,7 @@ export function useProductStore(options?: {
     const requestScope = resolveBootstrapSwrScopeKey();
     const requestEpoch = getBootstrapSwrScopeEpoch();
     const startSkillsSeq = skillsSyncSeqRef.current;
+    const startConnectionMode = connectionModeRef.current;
     const isCurrentBootstrap = () =>
       seq === bootstrapSeqRef.current
       && resolveBootstrapSwrScopeKey() === requestScope
@@ -293,11 +294,14 @@ export function useProductStore(options?: {
       const boot = await fetchProductBootstrap();
       if (!isCurrentBootstrap()) return;
     setServerVersion(boot.serverVersion);
+    connectionModeRef.current = boot.connectionMode;
     setConnectionMode(boot.connectionMode); setConnectionLabel(boot.connectionLabel);
     setSessionsUnavailable(Boolean(boot.sessionsUnavailable));
     if (!boot.sessionsUnavailable) setSessions((prev) => mergeBootstrapSessionsPreservingEntries(prev, boot.sessions));
     setMemory(boot.memory);
-    if (!bootstrappedOnceRef.current || skillsSyncSeqRef.current === startSkillsSeq) setSkills(reconcileSkills(boot.skills));
+    if (skillsSyncSeqRef.current === startSkillsSeq || boot.connectionMode !== startConnectionMode) {
+      setSkills(reconcileSkills(boot.skills));
+    }
     setBootstrapSeq((n) => n + 1);
     setCheckpoints(boot.checkpoints); setSettings(boot.settings); setHostCapabilities(boot.hostCapabilities);
     setOsmatHome(boot.osmatHome ?? null);
@@ -384,7 +388,7 @@ export function useProductStore(options?: {
       }
       pushToast('初始化连接失败，已切换到本地模式');
     }
-  }, [applyRestoredSessionConfig, loadHistory, pushToast, reconcileSkills, restoreComposer, setActiveSessionId, setPendingRestoreSessionId, skillsSyncSeqRef]);
+  }, [applyRestoredSessionConfig, connectionModeRef, loadHistory, pushToast, reconcileSkills, restoreComposer, setActiveSessionId, setPendingRestoreSessionId, skillsSyncSeqRef]);
   useEffect(() => { void refreshBootstrap(); }, [refreshBootstrap]);
   useDesktopLocalHubWakeup(connectionMode, refreshBootstrap);
 

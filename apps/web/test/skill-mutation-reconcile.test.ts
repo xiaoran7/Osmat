@@ -320,4 +320,67 @@ describe('useProductStore refreshBootstrap skill reconciliation', () => {
       vi.resetModules();
     }
   });
+
+  it('ignores stale initial bootstrap skills after a committed toggle in SWR-hydrated android-standalone mode', async () => {
+    vi.resetModules();
+    const firstBootReq = createDeferred<ReturnType<typeof makeMockBootstrap>>();
+    const stateValues: unknown[] = [];
+
+    vi.doMock('react', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('react')>();
+      return {
+        ...actual,
+        useState: (initial: unknown) => {
+          const idx = stateValues.length;
+          stateValues.push(typeof initial === 'function' ? (initial as () => unknown)() : initial);
+          const setter = (next: unknown) => {
+            stateValues[idx] = typeof next === 'function' ? (next as (prev: unknown) => unknown)(stateValues[idx]) : next;
+          };
+          return [stateValues[idx], setter];
+        },
+        useRef: (initial: unknown) => ({ current: initial }),
+        useCallback: <T extends (...args: never[]) => unknown>(fn: T) => fn,
+        useMemo: <T>(fn: () => T) => fn(),
+        useEffect: () => {},
+      };
+    });
+    vi.doMock('../src/state/productApiClient', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../src/state/productApiClient')>();
+      return {
+        ...actual,
+        readCachedProductBootstrap: () => makeMockBootstrap('android-standalone', [makeSkill('a', false)]),
+        fetchProductBootstrap: vi.fn(() => firstBootReq.promise),
+        toggleProductSkill: vi.fn(async (_id: string, enabled: boolean) => ({
+          ok: true,
+          skills: [makeSkill('a', enabled)],
+        })),
+      };
+    });
+
+    try {
+      const { useProductStore } = await import('../src/state/useProductStore');
+      const store = useProductStore();
+
+      // First bootstrap starts while already in SWR-hydrated android-standalone mode
+      const pFirstBoot = store.refreshBootstrap();
+
+      // User toggles a -> true and it commits before the slow model-probe bootstrap finishes
+      await store.toggleSkill('a', true);
+      const skillsIdx = stateValues.findIndex(
+        (v) => Array.isArray(v) && v.length === 1 && (v[0] as SkillDocument)?.id === 'a',
+      );
+      expect(skillsIdx).toBeGreaterThanOrEqual(0);
+      expect((stateValues[skillsIdx] as SkillDocument[]).find((s) => s.id === 'a')?.enabled).toBe(true);
+
+      // Stale first bootstrap arrives with pre-toggle a=false: must NOT overwrite committed a=true
+      firstBootReq.resolve(makeMockBootstrap('android-standalone', [makeSkill('a', false)]));
+      await pFirstBoot;
+
+      expect((stateValues[skillsIdx] as SkillDocument[]).find((s) => s.id === 'a')?.enabled).toBe(true);
+    } finally {
+      vi.doUnmock('react');
+      vi.doUnmock('../src/state/productApiClient');
+      vi.resetModules();
+    }
+  });
 });
