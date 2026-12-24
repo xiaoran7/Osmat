@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `@osmat/plugins` Magpie 遥测聚合、重试分类、模型分级与 MCP 边界守卫：`summarizeUsageWindowFromSeries` 补齐分桶 `inputTokens`/`outputTokens`/`cacheReadTokens`/`errors` 与 `byAccount` 聚合（并在全序列无合法时间戳时返回 `null` 以回退 `totals`/`summary`），`MagpieCloudClient.getUsage` 返回真实 `windowed.byAccount`；`describeFetchError` 遍历完整 `cause`/`AggregateError.errors` 链识别嵌套 `TimeoutError`/`AbortError` 使超时重试封顶 2 次，同时 `fetchWithIdempotentRetry` 与 `MagpieCloudClient` 对非有限 `maxRetries`/`retryBaseDelayMs` 做有限值守卫；`resolveWireProtocol` 统一小写匹配 `provider` 且 `classifyMagpieModel` 仅基于 `raw.id` 判定 `FAST_WEAK_TOKENS`；新增 `clampQueryLimit` 与 `extractMcpRpcError` 修复 `getUsageRequests`/`getTrace` 整数 `limit` 裁剪及 `listMcpTools`/`callMcpTool` 字符串或空消息 JSON-RPC 错误透出。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
