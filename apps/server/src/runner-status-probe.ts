@@ -59,6 +59,7 @@ export interface DesktopRunnerStatus {
 export interface LocalStatusProbe {
   reachable: boolean;
   portOccupiedByOther: boolean;
+  starting: boolean;
   remoteConnected: boolean | null;
   remoteTransport: string | null;
   remoteEndpoint: string | null;
@@ -71,6 +72,7 @@ export const HOST_SUPERVISED_POLL_INTERVAL_MS = 250;
 const EMPTY_PROBE: LocalStatusProbe = {
   reachable: false,
   portOccupiedByOther: false,
+  starting: false,
   remoteConnected: null,
   remoteTransport: null,
   remoteEndpoint: null,
@@ -137,6 +139,76 @@ export function buildHostSupervisedStartBlockedResult(status: DesktopRunnerStatu
   };
 }
 
+export function buildExternalRunnerReusedResult(status: DesktopRunnerStatus): RunnerActionResult {
+  return {
+    ok: true,
+    statusCode: 200,
+    status,
+    message: '检测到本机已有外部 Runner 在运行，已自动复用该实例',
+  };
+}
+
+export function buildRunnerStartFailedResult(
+  status: DesktopRunnerStatus,
+  message: string,
+): RunnerActionResult {
+  return {
+    ok: false,
+    statusCode: 502,
+    status: { ...status, lastError: message },
+    error: 'RUNNER_START_FAILED',
+    message,
+  };
+}
+
+export async function waitForStartingRunner(options: {
+  timeoutMs: number;
+  probe: (timeoutMs: number) => Promise<LocalStatusProbe>;
+  refreshStatus: () => Promise<DesktopRunnerStatus>;
+  isCancelled: () => boolean;
+  onCancelled: () => Promise<RunnerActionResult>;
+  onLastError: (message: string | null) => void;
+  pollIntervalMs?: number;
+}): Promise<RunnerActionResult> {
+  const { timeoutMs, probe, refreshStatus, isCancelled, onCancelled, onLastError, pollIntervalMs = 120 } = options;
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  const handleOutcome = async (next: LocalStatusProbe): Promise<RunnerActionResult | null> => {
+    if (isCancelled()) return onCancelled();
+    if (next.reachable) {
+      const status = await refreshStatus();
+      if (isCancelled()) return onCancelled();
+      return buildExternalRunnerReusedResult(status);
+    }
+    if (next.portOccupiedByOther) {
+      const status = await refreshStatus();
+      if (isCancelled()) return onCancelled();
+      const conflict = buildRunnerPortConflictResult(status);
+      onLastError(conflict.message ?? null);
+      return conflict;
+    }
+    return null;
+  };
+
+  while (Date.now() < deadline) {
+    if (isCancelled()) return onCancelled();
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(pollIntervalMs, remaining)));
+    if (isCancelled()) return onCancelled();
+    const probeTimeout = Math.min(600, Math.max(50, deadline - Date.now()));
+    const done = await handleOutcome(await probe(probeTimeout));
+    if (done) return done;
+  }
+
+  if (isCancelled()) return onCancelled();
+  const finalDone = await handleOutcome(await probe(600));
+  if (finalDone) return finalDone;
+  const finalStatus = await refreshStatus();
+  const errMsg = 'agenthub-runner 启动后未在预期时间内就绪';
+  onLastError(errMsg);
+  return buildRunnerStartFailedResult(finalStatus, errMsg);
+}
+
 export async function waitForHostSupervisedRunner(
   initialStatus: DesktopRunnerStatus,
   refreshStatus: () => Promise<DesktopRunnerStatus>,
@@ -161,6 +233,10 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function isJsonContentType(headers: Headers | undefined): boolean {
   const ct = headers?.get('content-type')?.toLowerCase() ?? '';
   return ct.includes('application/json');
+}
+
+function isRunnerDaemonStartingPayload(raw: Record<string, unknown>): boolean {
+  return raw.type === 'error' && isPlainObject(raw.result) && raw.result.code === 'daemon_starting';
 }
 
 function isRunnerStatusPayload(raw: Record<string, unknown>, body: Record<string, unknown>): boolean {
@@ -220,6 +296,9 @@ export async function probeLocalRunnerStatus(
     if (res.status === 200) {
       const raw = await readJsonObject(res);
       if (!raw) return { ...EMPTY_PROBE, portOccupiedByOther: true };
+      if (isRunnerDaemonStartingPayload(raw)) {
+        return { ...EMPTY_PROBE, starting: true };
+      }
       const body = isPlainObject(raw.result) ? raw.result : raw;
       if (!isRunnerStatusPayload(raw, body)) {
         return { ...EMPTY_PROBE, portOccupiedByOther: true };
@@ -227,6 +306,7 @@ export async function probeLocalRunnerStatus(
       return {
         reachable: true,
         portOccupiedByOther: false,
+        starting: false,
         remoteConnected: typeof body.remote_connected === 'boolean' ? body.remote_connected : null,
         remoteTransport:
           typeof body.remote_transport === 'string' && body.remote_transport.trim()

@@ -125,6 +125,16 @@ fn has_json_content_type(raw: &[u8]) -> bool {
     })
 }
 
+fn is_runner_daemon_starting_json(val: &serde_json::Value) -> bool {
+    val.get("type").and_then(|v| v.as_str()) == Some("error")
+        && val
+            .get("result")
+            .and_then(|v| v.as_object())
+            .and_then(|obj| obj.get("code"))
+            .and_then(|v| v.as_str())
+            == Some("daemon_starting")
+}
+
 fn is_runner_status_json(val: &serde_json::Value, result: &serde_json::Value) -> bool {
     val.get("type").and_then(|v| v.as_str()) == Some("status")
         || result.get("type").and_then(|v| v.as_str()) == Some("status")
@@ -172,12 +182,18 @@ pub fn probe_runner_http_api_status(
         "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\n{auth_header}Connection: close\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
-        return RunnerHttpStatusProbe::default();
+        return RunnerHttpStatusProbe {
+            port_occupied_by_other: true,
+            ..RunnerHttpStatusProbe::default()
+        };
     }
     let mut raw = Vec::with_capacity(2048);
     let _ = (&mut stream).take(32 * 1024).read_to_end(&mut raw);
     if raw.len() < 12 {
-        return RunnerHttpStatusProbe::default();
+        return RunnerHttpStatusProbe {
+            port_occupied_by_other: true,
+            ..RunnerHttpStatusProbe::default()
+        };
     }
 
     let head = String::from_utf8_lossy(&raw[..raw.len().min(256)]);
@@ -209,6 +225,9 @@ pub fn probe_runner_http_api_status(
             };
             if !val.is_object() {
                 probe.port_occupied_by_other = true;
+                return probe;
+            }
+            if is_runner_daemon_starting_json(&val) {
                 return probe;
             }
             let result = val
@@ -534,5 +553,99 @@ pub fn probe_local_runner_live(
         running_exe_path,
         running_kind,
         legacy_autostart_entries,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::probe_runner_http_api_status;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    fn serve_bytes_once(
+        payload: &'static [u8],
+        delay_before_close_ms: u64,
+    ) -> super::RunnerHttpStatusProbe {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                let _ = stream.read(&mut req);
+                if !payload.is_empty() {
+                    let _ = stream.write_all(payload);
+                    let _ = stream.flush();
+                }
+                if delay_before_close_ms > 0 {
+                    thread::sleep(Duration::from_millis(delay_before_close_ms));
+                }
+            }
+        });
+        let probe = probe_runner_http_api_status(port, None, 150);
+        let _ = srv.join();
+        probe
+    }
+
+    #[test]
+    fn marks_silent_tcp_listener_as_occupied() {
+        let probe = serve_bytes_once(b"", 250);
+        assert!(!probe.reachable);
+        assert!(probe.port_occupied_by_other);
+        assert_eq!(probe.status_code, None);
+    }
+
+    #[test]
+    fn marks_short_non_http_banner_as_occupied() {
+        let probe = serve_bytes_once(b"HELLO\r\n", 0);
+        assert!(!probe.reachable);
+        assert!(probe.port_occupied_by_other);
+        assert_eq!(probe.status_code, None);
+    }
+
+    #[test]
+    fn classifies_daemon_starting_as_not_reachable_and_not_occupied() {
+        let bare = serve_bytes_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 49\r\n\r\n{\"type\":\"error\",\"result\":{\"code\":\"daemon_starting\"}}",
+            0,
+        );
+        assert!(!bare.reachable);
+        assert!(!bare.port_occupied_by_other);
+        assert_eq!(bare.status_code, Some(200));
+
+        let enriched = serve_bytes_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 78\r\n\r\n{\"type\":\"error\",\"result\":{\"code\":\"daemon_starting\",\"remote_transport\":\"relay\"}}",
+            0,
+        );
+        assert!(!enriched.reachable);
+        assert!(!enriched.port_occupied_by_other);
+        assert_eq!(enriched.status_code, Some(200));
+    }
+
+    #[test]
+    fn keeps_other_errors_and_generic_json_occupied_and_genuine_status_reachable() {
+        let other_err = serve_bytes_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 45\r\n\r\n{\"type\":\"error\",\"result\":{\"code\":\"other_err\"}}",
+            0,
+        );
+        assert!(!other_err.reachable);
+        assert!(other_err.port_occupied_by_other);
+
+        let generic_ok = serve_bytes_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+            0,
+        );
+        assert!(!generic_ok.reachable);
+        assert!(generic_ok.port_occupied_by_other);
+
+        let status = serve_bytes_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 54\r\n\r\n{\"type\":\"status\",\"result\":{\"host_generation\":\"gen-7\"}}",
+            0,
+        );
+        assert!(status.reachable);
+        assert!(!status.port_occupied_by_other);
+        assert_eq!(status.host_generation.as_deref(), Some("gen-7"));
     }
 }

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 对齐 Node（`runner-status-probe.ts` / `agenthub-runner-sidecar.ts`）与 Rust（`osmat-runner/src/process_probe.rs`）本机 Runner 端口探测契约：将 `osmat-runner` 冷启动期返回的 HTTP 200 `{"type":"error","result":{"code":"daemon_starting"}}` 识别为启动中而非端口冲突（`AgentHubRunnerSidecarManager.start()` 在 `startupTimeoutMs` 内等待就绪并复用，不重复拉起子进程且超时以 `502 RUNNER_START_FAILED` 干净退出）；Rust 侧在 TCP 建连后若写入/刷新失败或回包不足 12 字节（静默监听或短非 HTTP 横幅）则标记 `port_occupied_by_other: true`，阻止绑定失败崩溃循环，并保留既有 `running_pid`/`managed_pid` 抑制与非 Runner 响应拦截。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。
