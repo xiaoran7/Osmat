@@ -315,10 +315,15 @@ describe('lead mode', () => {
       entry('u', null, '任务', { kind: 'user' }),
       entry('p', 'u', '我先看看', { toolCalls: [{ id: 'c', name: 'read_file', input: {} }] }),
       entry('a', 'p', '答复'),
-      entry('e', 'a', '模型报错', { toolStatus: 'failed' }),
+      entry('u2', 'a', '继续', { kind: 'user' }),
+      entry('p2', 'u2', '完整汇报', { toolCalls: [{ id: 'c2', name: 'team', input: {} }] }),
+      entry('z2', 'p2', ''),
+      entry('u3', 'z2', '再来', { kind: 'user' }),
+      entry('p3', 'u3', '开始处理', { toolCalls: [{ id: 'c3', name: 'read_file', input: {} }] }),
+      entry('e', 'p3', '模型报错', { toolStatus: 'failed' }),
       entry('old', 'u', '另一分支'),
     ];
-    expect(finalReplies({ entries, activeLeafId: 'e' }, 3)).toEqual(['答复']);
+    expect(finalReplies({ entries, activeLeafId: 'e' }, 3)).toEqual(['答复', '完整汇报']);
   });
 
   it('limits only the coordinator, and only while it is switched on', async () => {

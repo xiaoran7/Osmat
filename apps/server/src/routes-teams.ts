@@ -24,12 +24,19 @@ const MAX_REPLY_CHARS = 8_000;
 const clipReply = (reply: string): string => reply.length <= MAX_REPLY_CHARS ? reply
   : `${reply.slice(0, MAX_REPLY_CHARS)}\n[Truncated: ${reply.length - MAX_REPLY_CHARS} more characters. Ask the member for the rest.]`;
 
-/** Answers on the conversation's current branch, without progress notes beside tool calls and failed turns. */
+/** The last text of each run on the conversation's current branch; it may sit beside a final tool call. Failed runs have no answer. */
 export function finalReplies(session: { entries: SessionTreeEntry[]; activeLeafId?: string | null } | null | undefined, limit: number): string[] {
   if (!session) return [];
-  return sessionBranch(session.entries, resolveEffectiveLeafId(session.entries, session.activeLeafId))
-    .filter((entry) => entry.kind === 'assistant' && entry.content?.trim() && !entry.toolCalls?.length && entry.toolStatus !== 'failed')
-    .slice(-limit).map((entry) => entry.content!.trim());
+  const replies: string[] = [];
+  let reply = '';
+  const settle = () => { if (reply) replies.push(reply); reply = ''; };
+  for (const entry of sessionBranch(session.entries, resolveEffectiveLeafId(session.entries, session.activeLeafId))) {
+    // Guard nudges inside a run are stored as blocked user entries.
+    if (entry.kind === 'user' && entry.toolStatus !== 'blocked') settle();
+    else if (entry.kind === 'assistant') reply = entry.toolStatus === 'failed' ? '' : entry.content?.trim() || reply;
+  }
+  settle();
+  return replies.slice(-limit);
 }
 
 export function createTeamService(store: OsmatHubStore, options: OsmatProductRouteOptions, dataDir: string | null): TeamService {
