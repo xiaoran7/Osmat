@@ -143,7 +143,9 @@ export class BoardService {
     if (card.sessionId && !this.host.sessionExists(card.sessionId)) delete card.sessionId;
     const runId = `card_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.active.set(card.id, runId);
-    void this.execute(card, runId, followUp ?? `${card.title}\n\n${card.body}`.trim());
+    // Without a conversation to continue, the run has not seen the card yet.
+    const task = card.sessionId && followUp ? [followUp] : [card.title, card.body, followUp];
+    void this.execute(card, runId, task.filter(Boolean).join('\n\n'));
   }
 
   private async execute(card: BoardCard, runId: string, prompt: string): Promise<void> {

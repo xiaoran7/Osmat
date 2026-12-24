@@ -58,6 +58,15 @@ describe('BoardService', () => {
     service.dispose();
   });
 
+  it('includes the card itself when a follow-up has no conversation to continue', () => {
+    const h = harness();
+    const service = h.open();
+    const [card] = service.add([{ title: 'a', body: '说明' }]);
+    service.run(card!.id, '只改接口');
+    expect(h.started[0]!.prompt).toBe('a\n\n说明\n\n只改接口');
+    service.dispose();
+  });
+
   it('keeps the chosen number running and does not retry failures by itself', async () => {
     const h = harness();
     const service = h.open();
