@@ -350,7 +350,48 @@ describe('@osmat/plugins', () => {
     expect(bareClaude.modalitiesUnknown).toBe(true);
     expect(bareClaude.contextWindowUnknown).toBe(true);
     expect(bareClaude.maxOutputTokensUnknown).toBe(true);
+    expect(bareClaude.reasoningUnknown).toBe(true);
+    expect(bareClaude.supportedEffortsUnknown).toBe(true);
     expect(bareClaude.supportedEfforts).toEqual([]);
+
+    const explicitNoReasoning = classifyMagpieModel({
+      id: 'anthropic/claude-sonnet-4-6',
+      owned_by: 'anthropic',
+      reasoning: false,
+      supportedEfforts: [],
+    });
+    expect(explicitNoReasoning.reasoning).toBe(false);
+    expect(explicitNoReasoning.supportedEfforts).toEqual([]);
+    expect(explicitNoReasoning.reasoningUnknown).toBeUndefined();
+    expect(explicitNoReasoning.supportedEffortsUnknown).toBeUndefined();
+
+    const explicitReasoningFalseOnly = classifyMagpieModel({
+      id: 'anthropic/claude-sonnet-4-6',
+      owned_by: 'anthropic',
+      reasoning: false,
+    });
+    expect(explicitReasoningFalseOnly.reasoning).toBe(false);
+    expect(explicitReasoningFalseOnly.supportedEfforts).toEqual([]);
+    expect(explicitReasoningFalseOnly.reasoningUnknown).toBeUndefined();
+    expect(explicitReasoningFalseOnly.supportedEffortsUnknown).toBeUndefined();
+
+    const explicitEmptyEffortsOnly = classifyMagpieModel({
+      id: 'anthropic/claude-sonnet-4-6',
+      owned_by: 'anthropic',
+      supported_reasoning_levels: [],
+    });
+    expect(explicitEmptyEffortsOnly.supportedEfforts).toEqual([]);
+    expect(explicitEmptyEffortsOnly.supportedEffortsUnknown).toBeUndefined();
+
+    const explicitParamsNoReasoning = classifyMagpieModel({
+      id: 'anthropic/claude-sonnet-4-6',
+      owned_by: 'anthropic',
+      supported_parameters: ['tools', 'max_tokens'],
+    });
+    expect(explicitParamsNoReasoning.reasoning).toBe(false);
+    expect(explicitParamsNoReasoning.supportedEfforts).toEqual([]);
+    expect(explicitParamsNoReasoning.reasoningUnknown).toBeUndefined();
+    expect(explicitParamsNoReasoning.supportedEffortsUnknown).toBeUndefined();
 
     const bareGemini = classifyMagpieModel({ id: 'google/gemini-2.5-pro', owned_by: 'google' });
     expect(bareGemini.preferredWireApi).toBe('openai-completions');

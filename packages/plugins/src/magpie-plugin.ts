@@ -170,6 +170,14 @@ export function classifyMagpieModel(
   const reasoning = Boolean(
     raw.reasoning || hasReasoningEffortParam || hasIncludeReasoningParam || supportedEfforts.some((effort) => effort !== 'none'),
   );
+  const reasoningUnknown =
+    typeof raw.reasoning !== 'boolean' &&
+    supportedParams === null &&
+    !supportedEfforts.some((effort) => effort !== 'none');
+  const supportedEffortsUnknown =
+    declared === undefined &&
+    supportedParams === null &&
+    raw.reasoning !== false;
   if (supportedEfforts.includes('xhigh')) {
     score += 14;
     reasons.push('reasoning:xhigh-effort');
@@ -295,6 +303,8 @@ export function classifyMagpieModel(
     ...(modalitiesUnknown ? { modalitiesUnknown: true } : {}),
     ...(contextWindowUnknown ? { contextWindowUnknown: true } : {}),
     ...(maxOutputTokensUnknown ? { maxOutputTokensUnknown: true } : {}),
+    ...(reasoningUnknown ? { reasoningUnknown: true } : {}),
+    ...(supportedEffortsUnknown ? { supportedEffortsUnknown: true } : {}),
     preferredWireApi,
     ...(isVirtualGroup ? { isVirtualGroup: true } : {}),
     ...(price ? { price } : {}),

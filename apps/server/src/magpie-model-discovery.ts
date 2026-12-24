@@ -450,8 +450,10 @@ function backfillModelDescriptorFromBuiltin(
   builtin: ModelDescriptor,
 ): ModelDescriptor {
   const needsModalities = Boolean(live.modalitiesUnknown);
-  const needsEfforts = live.supportedEfforts.length === 0 && builtin.supportedEfforts.length > 0;
-  const needsReasoning = !live.reasoning && builtin.reasoning;
+  const needsReasoning = Boolean(live.reasoningUnknown) && builtin.reasoning;
+  const effectiveReasoning = live.reasoning || needsReasoning;
+  const needsEfforts =
+    Boolean(live.supportedEffortsUnknown) && effectiveReasoning && builtin.supportedEfforts.length > 0;
   const needsContext = Boolean(live.contextWindowUnknown);
   const needsMaxOut = Boolean(live.maxOutputTokensUnknown);
   const needsDisplayName = live.displayName === live.id && builtin.displayName !== builtin.id;
@@ -477,6 +479,8 @@ function backfillModelDescriptorFromBuiltin(
   if (needsModalities) delete merged.modalitiesUnknown;
   if (needsContext) delete merged.contextWindowUnknown;
   if (needsMaxOut) delete merged.maxOutputTokensUnknown;
+  if (needsReasoning) delete merged.reasoningUnknown;
+  if (needsEfforts) delete merged.supportedEffortsUnknown;
   return merged;
 }
 

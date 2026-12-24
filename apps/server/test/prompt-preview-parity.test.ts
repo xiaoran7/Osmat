@@ -494,4 +494,88 @@ describe('Side-effect-free /v1/prompt/compile parity with /v1/runs/stream', () =
     expect(capturedTurns[2]!.model.contextWindow).toBe(1_000_000);
     expect(capturedTurns[2]!.model.preferredWireApi).toBe('anthropic-messages');
   });
+
+  it('respects explicit reasoning:false and empty effort arrays during backfill and omits reasoning_effort from actual /v1/chat/completions wire bodies', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'osmat-reasoning-presence-data-'));
+    const workspaceDir = mkdtempSync(join(tmpdir(), 'osmat-reasoning-presence-ws-'));
+    tempDirs.push(dataDir, workspaceDir);
+
+    let mode: 'explicit-disabled' | 'reasoning-false-only' | 'empty-efforts-only' | 'bare-omitted' = 'explicit-disabled';
+    const capturedBodies: Array<Record<string, unknown>> = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/v1/models')) {
+        const entry =
+          mode === 'explicit-disabled'
+            ? { id: 'anthropic/claude-sonnet-4-6', owned_by: 'anthropic', reasoning: false, supportedEfforts: [] }
+            : mode === 'reasoning-false-only'
+              ? { id: 'anthropic/claude-sonnet-4-6', owned_by: 'anthropic', reasoning: false }
+              : mode === 'empty-efforts-only'
+                ? { id: 'anthropic/claude-sonnet-4-6', owned_by: 'anthropic', supported_reasoning_levels: [] }
+                : { id: 'anthropic/claude-sonnet-4-6', owned_by: 'anthropic' };
+        return new Response(JSON.stringify({ data: [entry] }), { status: 200, headers: JSON_HEADERS });
+      }
+      if (url.endsWith('/v1/chat/completions')) {
+        capturedBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        const sse = [
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: null }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 20, completion_tokens: 4 } })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('');
+        return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      return new Response('{}', { status: 404, headers: JSON_HEADERS });
+    };
+
+    server = createOsmatServer({
+      port: 0,
+      dataDir,
+      workspaceDir,
+      skipAdbProbe: true,
+      magpieUrl: 'https://proxy.example.com/v1',
+      fetchImpl: mockFetch,
+    });
+    const { url } = await server.start(0, '127.0.0.1');
+
+    const runStream = async (sessionId: string, extra?: Record<string, unknown>): Promise<void> => {
+      const res = await fetch(`${url}/v1/runs/stream`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({
+          sessionId,
+          modelId: 'anthropic/claude-sonnet-4-6',
+          prompt: 'Verify reasoning_effort wire body handling.',
+          disableApprovals: true,
+          ...extra,
+        }),
+      });
+      expect(res.status).toBe(200);
+      await res.text();
+    };
+
+    // 1. Explicit reasoning: false + supportedEfforts: [] -> must NOT backfill or send reasoning_effort
+    mode = 'explicit-disabled';
+    await runStream('sess_reasoning_disabled', { effort: 'high' });
+    expect(capturedBodies).toHaveLength(1);
+    expect(capturedBodies[0]!.reasoning_effort).toBeUndefined();
+
+    // 2. Explicit reasoning: false (omitting efforts) -> must NOT backfill efforts or send reasoning_effort
+    mode = 'reasoning-false-only';
+    await runStream('sess_reasoning_false_only', { effort: 'high' });
+    expect(capturedBodies).toHaveLength(2);
+    expect(capturedBodies[1]!.reasoning_effort).toBeUndefined();
+
+    // 3. Explicit supported_reasoning_levels: [] (omitting reasoning) -> must NOT backfill efforts or send reasoning_effort
+    mode = 'empty-efforts-only';
+    await runStream('sess_empty_efforts_only', { effort: 'high' });
+    expect(capturedBodies).toHaveLength(3);
+    expect(capturedBodies[2]!.reasoning_effort).toBeUndefined();
+
+    // 4. Bare gateway entry (omits both reasoning & efforts) -> backfills builtin capabilities and sends reasoning_effort
+    mode = 'bare-omitted';
+    await runStream('sess_bare_omitted', { effort: 'high' });
+    expect(capturedBodies).toHaveLength(4);
+    expect(capturedBodies[3]!.reasoning_effort).toBe('high');
+  });
 });
