@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 本机直连事件与代次恢复：新增 `translateLocalEventsResponse` 与 `detectBindingHostGenerationMismatch`，将 `EventsAfter::SnapshotRequired` 映射为 `truncated: true` 并在 `/v3/remote/events` 短路返回、准确透传 `has_more` 防止分页丢事件，同时在 `fetchLocalSnapshotLight` 中检测到会话绑定代次不一致时强制刷新侧车状态并以最新已验证的 `hostGeneration` 为准，避免旧绑定回退在线工作站代次。
+
 - Windows 隔离浏览器发现异步化与缓存：`apps/server/src/control-browser.ts` 将 `registeredBrowsers` 改为异步 `execFile`、`executable` 改为 `fs/promises.stat`，`findControlBrowser` 优先扫描标准安装目录再回退 PowerShell 并缓存有效路径（文件缺失时自动失效、`OSMAT_CONTROL_BROWSER` 显式覆盖隔离、未找到不缓存），消除 `control_status` 并发检测时的事件循环阻塞。
 
 - 磁盘技能异步同步与 TTL/签名缓存：在 `osmat-home.ts` 新增基于 `node:fs/promises` 的异步签名与加载器，修复 `DiskSkillSynchronizer.reconcileIfStale()` 未变更签名超过 2s 仍全量重载的缺陷，新增 TTL 优先、并发单飞去重与变更代次防脏写的 `reconcileIfStaleAsync()` 及 32 项有界项目技能缓存 `resolveWorkspaceSkillsAsync()`，并将 `/v1/product/bootstrap`、`/v1/skills`、`/v1/prompt/compile` 与 `/v1/runs/stream` 热路径切换为异步无阻塞读取。
