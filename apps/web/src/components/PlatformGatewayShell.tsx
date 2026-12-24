@@ -23,6 +23,7 @@ import {
   type PlatformAccountView,
 } from '../lib/platformGateway';
 import { clearPlatformTenantCaches } from '../lib/platformCacheReset';
+import { setBootstrapSwrTenantScope } from '../state/productAndroidBridge';
 import { disablePlatformWebPush } from '../lib/platformPush';
 import { readStoredOsmatTheme, applyOsmatTheme, resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
 import { BrandLogo } from './BrandLogo';
@@ -38,9 +39,16 @@ import {
 
 export { VerifyEmailView };
 
+function syncBootstrapTenantScope(account: PlatformAccountView | null | undefined): void {
+  setBootstrapSwrTenantScope(
+    account ? `${account.user.user_id}:${account.workspace?.workspace_owner_id ?? ''}` : '',
+  );
+}
+
 export async function performPlatformSignOut(): Promise<void> {
   await disablePlatformWebPush().catch(() => {});
   await logoutPlatformAccount().catch(() => {});
+  setBootstrapSwrTenantScope('');
   clearPlatformTenantCaches();
 }
 
@@ -48,6 +56,7 @@ export async function recheckPlatformAuthSession(): Promise<boolean> {
   const acc = await fetchPlatformAccount();
   if (acc) return false;
   await disablePlatformWebPush({ skipServerDelete: true }).catch(() => {});
+  setBootstrapSwrTenantScope('');
   clearPlatformTenantCaches();
   return true;
 }
@@ -587,6 +596,7 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
     setBootError(null);
     try {
       const next = await fetchPlatformAccount();
+      syncBootstrapTenantScope(next);
       setAccount(next);
       return next;
     } catch (err) {
@@ -599,6 +609,10 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
     if (!enabled || isVerifyEmailRoute || isResetPasswordRoute) return;
     void refreshAccount();
   }, [enabled, isResetPasswordRoute, isVerifyEmailRoute, refreshAccount]);
+
+  useEffect(() => {
+    syncBootstrapTenantScope(account);
+  }, [account]);
 
   const signOut = useCallback(async () => {
     await performPlatformSignOut();
@@ -633,7 +647,10 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
     () => ({
       enabled,
       account: account ?? null,
-      setAccount: (next: PlatformAccountView | null) => setAccount(next),
+      setAccount: (next: PlatformAccountView | null) => {
+        syncBootstrapTenantScope(next);
+        setAccount(next);
+      },
       refreshAccount,
       signOut,
       notifyAuthExpired,
@@ -703,6 +720,7 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
         onToggleTheme={toggleTheme}
         notice={authNotice}
         onAuthenticated={(signedIn) => {
+          syncBootstrapTenantScope(signedIn);
           setAuthNoticeKey('');
           setAccount(signedIn);
         }}

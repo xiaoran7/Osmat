@@ -15,11 +15,11 @@ import type {
 } from '../types/product';
 import {
   LS_PRODUCT_KEYS, type AndroidSessionOverlay, type ProductBootstrapPayload, type ProductTerminalExecParams,
-  buildAndroidConfigUpdatePayload, buildAndroidHostCapabilities,
-  getAndroidLoopbackToken, getDesktopHubToken, isAndroidLoopbackHostRuntime,
+  buildAndroidConfigUpdatePayload, buildAndroidHostCapabilities, bumpBootstrapSwrScopeEpoch,
+  getAndroidLoopbackToken, getBootstrapSwrScopeEpoch, getDesktopHubToken, isAndroidLoopbackHostRuntime,
   isAndroidLoopbackRequestUrl, mapAndroidRecordToSession, parseAndroidProbedModels,
   patchAndroidSessionOverlay, readBootstrapSwrSnapshot, readLocalJson, removeAndroidSessionOverlay,
-  resetAndroidLoopbackTokenCacheForTest, resolveLoopbackStreamAuthHeaders, runProductTerminalExec, setDesktopHubToken, sortSessionsList, syncAndroidSessionOverlay,
+  resetAndroidLoopbackTokenCacheForTest, resolveBootstrapSwrScopeKey, resolveLoopbackStreamAuthHeaders, runProductTerminalExec, setDesktopHubToken, sortSessionsList, syncAndroidSessionOverlay,
   withAndroidLoopbackAuth, writeBootstrapSwrSnapshot, writeLocalJson,
 } from './productAndroidBridge';
 import {
@@ -70,6 +70,10 @@ export function getStoredGatewayBaseUrl(): string {
 }
 
 export function setStoredGatewayBaseUrl(url: string): void {
+  bootstrapInFlight = null;
+  bootstrapInFlightScope = '';
+  bootstrapInFlightEpoch = -1;
+  bumpBootstrapSwrScopeEpoch();
   if (typeof window === 'undefined') return;
   const cleaned = url.trim().replace(/\/+$/, '');
   try { if (!cleaned) window.localStorage.removeItem(GATEWAY_BASE_STORAGE_KEY); else window.localStorage.setItem(GATEWAY_BASE_STORAGE_KEY, cleaned); }
@@ -132,9 +136,13 @@ export const persistLocalSessionTurn = (
   sessionId: string, incomingEntries: SessionTreeEntry[], todos?: TodoChecklistItem[], autoTitle?: string,
 ) => saveStandaloneSessionTurn(activeConn.mode, sessionId, incomingEntries, todos, autoTitle);
 
-async function probeDirectModelsIfConfigured(settings: ProductSettingsState): Promise<ModelDescriptor[]> {
-  if (activeConn.mode === 'android-standalone') {
-    const probed = await fetchJson(resolveHubApiUrl('/v1/models/probe'), {}, 6_000);
+async function probeDirectModelsIfConfigured(
+  settings: ProductSettingsState,
+  androidOrigin: string | null = activeConn.mode === 'android-standalone' ? activeConn.hubOrigin : null,
+): Promise<ModelDescriptor[]> {
+  if (androidOrigin !== null) {
+    const probeUrl = androidOrigin ? `${androidOrigin}/v1/models/probe` : resolveHubApiUrl('/v1/models/probe');
+    const probed = await fetchJson(probeUrl, {}, 6_000);
     const parsed = probed.ok ? parseAndroidProbedModels(probed.data) : [];
     if (parsed.length > 0) return parsed;
   }
@@ -159,25 +167,42 @@ export function readCachedProductBootstrap(): ProductBootstrapPayload | null {
   });
 }
 
-function writeCachedProductBootstrap(payload: ProductBootstrapPayload): void {
-  writeBootstrapSwrSnapshot(payload, sanitizeSettingsForStorage);
+function writeCachedProductBootstrap(payload: ProductBootstrapPayload, expectedScope?: string, expectedEpoch?: number): void {
+  writeBootstrapSwrSnapshot(payload, sanitizeSettingsForStorage, expectedScope, expectedEpoch);
 }
 
 let bootstrapInFlight: Promise<ProductBootstrapPayload> | null = null;
+let bootstrapInFlightScope = '';
+let bootstrapInFlightEpoch = -1;
 
 export function fetchProductBootstrap(): Promise<ProductBootstrapPayload> {
-  if (bootstrapInFlight) return bootstrapInFlight;
-  const run = fetchProductBootstrapInternal().finally(() => {
-    if (bootstrapInFlight === run) bootstrapInFlight = null;
+  const scope = resolveBootstrapSwrScopeKey();
+  const epoch = getBootstrapSwrScopeEpoch();
+  if (bootstrapInFlight && bootstrapInFlightScope === scope && bootstrapInFlightEpoch === epoch) {
+    return bootstrapInFlight;
+  }
+  const run = fetchProductBootstrapInternal(scope, epoch).finally(() => {
+    if (bootstrapInFlight === run) {
+      bootstrapInFlight = null;
+      bootstrapInFlightScope = '';
+      bootstrapInFlightEpoch = -1;
+    }
   });
   bootstrapInFlight = run;
+  bootstrapInFlightScope = scope;
+  bootstrapInFlightEpoch = epoch;
   return run;
 }
 
-async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload> {
+async function fetchProductBootstrapInternal(requestScope: string, requestEpoch: number): Promise<ProductBootstrapPayload> {
+  const isScopeCurrent = (): boolean =>
+    resolveBootstrapSwrScopeKey() === requestScope && getBootstrapSwrScopeEpoch() === requestEpoch;
+
   if (isPlatformGatewayBuild()) {
-    activeConn = { mode: 'platform-gateway', hubOrigin: '', androidOrigin: null };
     const [mem, skills] = await Promise.all([getStandaloneMemoryStore(), getStandaloneSkillsRegistry()]);
+    if (isScopeCurrent()) {
+      activeConn = { mode: 'platform-gateway', hubOrigin: '', androidOrigin: null };
+    }
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
     return {
       serverVersion: clientVersion,
@@ -211,7 +236,6 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
     for (const origin of origins) {
       const st = await fetchJson(`${origin}/v1/android/status`);
       if (st.ok && st.data?.ok === true) {
-        activeConn = { mode: 'android-standalone', hubOrigin: origin, androidOrigin: origin };
         const [sessRes, memRes, skillsRes] = await Promise.all([
           fetchJson(`${origin}/v1/sessions?includeArchived=1&summary=1`),
           fetchJson(`${origin}/v1/memory`),
@@ -231,8 +255,7 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
         const cfgObj = (st.data.config as Record<string, unknown> | undefined) ?? {};
         const { workspaceRoot: wsRoot, hostCapabilities } = buildAndroidHostCapabilities(st.data);
         const settings = normalizeProductSettings({ ...cfgObj, defaultExecutionPlane: 'phone-direct-api' });
-        writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(settings));
-        const models = await probeDirectModelsIfConfigured(settings);
+        const models = await probeDirectModelsIfConfigured(settings, origin);
         const androidPayload: ProductBootstrapPayload = {
           serverVersion: typeof st.data.version === 'string' ? st.data.version : '',
           connectionMode: 'android-standalone', connectionLabel: '手机本地运行中',
@@ -245,7 +268,11 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
           agents: DEFAULT_BUILTIN_AGENTS,
           workspaces: wsRoot ? [{ id: 'ws-android', path: wsRoot, label: wsRoot.split('/').pop() || 'workspace', exists: true }] : [],
         };
-        if (rawList) writeCachedProductBootstrap(androidPayload);
+        if (isScopeCurrent()) {
+          activeConn = { mode: 'android-standalone', hubOrigin: origin, androidOrigin: origin };
+          writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(settings));
+          if (rawList) writeCachedProductBootstrap(androidPayload, requestScope, requestEpoch);
+        }
         return androidPayload;
       }
     }
@@ -265,7 +292,6 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
   for (const origin of hubCandidates) {
     const res = await fetchJson(`${origin}/v1/product/bootstrap?includeArchived=1&summary=1&fast=1`, {}, onAndroid && origin === LOCAL_HUB_ORIGIN ? 900 : 4_500);
     if (res.ok && res.data?.ok === true && Array.isArray(res.data.sessions)) {
-      activeConn = { mode: 'server-hub', hubOrigin: origin, androidOrigin: onAndroid ? '' : null };
       const androidRes = onAndroid ? await fetchJson('/v1/android/status', {}, 1_200) : null;
       const androidStatus = androidRes?.ok && androidRes.data ? androidRes.data : null;
       const baseCaps = (res.data.hostCapabilities as ProductHostCapabilities | undefined) ?? DEFAULT_HOST_CAPABILITIES;
@@ -273,7 +299,6 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
         ? { ...baseCaps, ...(androidStatus.shizuku ? { shizuku: androidStatus.shizuku as NativeShizukuLiveStatus } : {}), ...(androidStatus.termux ? { termux: androidStatus.termux as NativeTermuxLiveStatus } : {}) }
         : baseCaps;
       const settings = normalizeProductSettings(res.data.settings as Record<string, unknown>);
-      writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(settings));
       const discoveryObj = (res.data.magpieDiscovery as { fallbackUsed?: boolean } | undefined) ?? {};
       const rawModels = Array.isArray(res.data.models) && !discoveryObj.fallbackUsed
         ? (res.data.models as ModelDescriptor[])
@@ -296,7 +321,11 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
         workspaces: rawWorkspaces,
         osmatHome: (res.data.osmatHome as OsmatHomeMetadata | undefined) ?? null,
       };
-      writeCachedProductBootstrap(hubPayload);
+      if (isScopeCurrent()) {
+        activeConn = { mode: 'server-hub', hubOrigin: origin, androidOrigin: onAndroid ? '' : null };
+        writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(settings));
+        writeCachedProductBootstrap(hubPayload, requestScope, requestEpoch);
+      }
       return hubPayload;
     }
   }
@@ -306,13 +335,15 @@ async function fetchProductBootstrapInternal(): Promise<ProductBootstrapPayload>
     if (customAndroid) return customAndroid;
   }
 
-  activeConn = { mode: 'browser-local', hubOrigin: '', androidOrigin: null };
   const offlineSettings = normalizeProductSettings(null);
   const [directModels, offlineMem, offlineSkills] = await Promise.all([
-    probeDirectModelsIfConfigured(offlineSettings),
+    probeDirectModelsIfConfigured(offlineSettings, null),
     getStandaloneMemoryStore(),
     getStandaloneSkillsRegistry(),
   ]);
+  if (isScopeCurrent()) {
+    activeConn = { mode: 'browser-local', hubOrigin: '', androidOrigin: null };
+  }
   return {
     serverVersion: '',
     connectionMode: 'browser-local', connectionLabel: '未连接本机服务',
