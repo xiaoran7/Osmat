@@ -154,11 +154,10 @@ describe('NodeWorkspaceOperations guards, range deletion, and shell cache', () =
     expect(await ws.listFilePaths()).toEqual(['initial.txt']);
 
     // 3. Timed-out command that wrote a file before timing out still invalidates cache
-    const timeoutCmd = process.platform === 'win32'
-      ? "Set-Content -Path 'before-timeout.txt' -Value 'x'; Start-Sleep -Seconds 5"
-      : "printf 'x' > before-timeout.txt && sleep 5";
-    const timeoutRes = await ws.execShell({ command: timeoutCmd, timeoutMs: 120 });
+    const timeoutCmd = `node -e "require('node:fs').writeFileSync('before-timeout.txt','x');setTimeout(()=>{},10000)"`;
+    const timeoutMs = process.platform === 'win32' ? 1800 : 400;
+    const timeoutRes = await ws.execShell({ command: timeoutCmd, timeoutMs });
     expect(timeoutRes.timedOut).toBe(true);
     expect(await ws.listFilePaths()).toEqual(['before-timeout.txt', 'initial.txt']);
-  });
+  }, 15_000);
 });

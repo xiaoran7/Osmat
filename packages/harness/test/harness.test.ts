@@ -9,6 +9,7 @@ import {
   PI_CORE_TOOLS,
   advanceDagFrontier,
   analyzeTaskPrompt,
+  buildHarnessToolSchemas,
   buildInteractiveRunTrace,
   buildPiSystemDelta,
   checkNoSleepPollingCommand,
@@ -575,5 +576,94 @@ describe('@osmat/harness — Interactive Run Traces & Live/Zero-Mock Turn Stream
     expect(uncfgRes.usedLiveApi).toBe(false);
     expect(uncfgRes.error).toContain('UPSTREAM_UNCONFIGURED');
     expect(uncfgStreamed.length).toBe(1);
+  });
+});
+
+describe('@osmat/harness — Surface-strict routing & unified host tool filtering', () => {
+  const PHONE_TOOLS = [
+    'termux_exec',
+    'phone_screen_launch',
+    'phone_screen_observe',
+    'phone_screen_act',
+    'android_media_control'
+  ];
+  const DESKTOP_TOOLS = ['desktop_inspect', 'desktop_act'];
+
+  it('keeps desktop and web UI-keyword prompts off phone-direct-api while preserving Android and explicit DIY routing', () => {
+    const diy = makeDiy();
+    for (const prompt of ['帮我看看购物车页面的布局问题', '暂停按钮点击没反应', 'Fix the deeplink handler on login']) {
+      const desktopDecision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt(prompt, 'desktop'), diy);
+      expect(desktopDecision.executionPlane).toBe('workstation-remote');
+
+      const webDecision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt(prompt, 'web'), diy);
+      expect(webDecision.executionPlane).toBe('cloud-hub');
+
+      const androidDecision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt(prompt, 'android'), diy);
+      expect(androidDecision.executionPlane).toBe('phone-direct-api');
+    }
+
+    const explicitPhoneDiy = makeDiy({ defaultExecutionPlane: 'phone-direct-api' });
+    const forced = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('检查桌面配置', 'desktop'), explicitPhoneDiy);
+    expect(forced.executionPlane).toBe('phone-direct-api');
+
+    const checkoutDesktop = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('帮我排查购物车下单付款按钮', 'desktop'), diy);
+    expect(checkoutDesktop.executionPlane).toBe('workstation-remote');
+    expect(checkoutDesktop.enabledGuards).toContain('financial-checkout-fence');
+  });
+
+  it('enforces unified host filtering across readonlyOnly, !tiered, pi-sovereign, and OMO while preserving zero-option catalog', () => {
+    const diy = makeDiy();
+    const piDesktop = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('帮我看看购物车页面的布局问题', 'desktop'), diy, 'pi-sovereign');
+    const omoGuarded = routeTaskAndModel(WEAK_TEXT_ONLY_MODEL, analyzeTaskPrompt('检查配置', 'desktop'), diy, 'omo-guarded');
+    const omoDag = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('检查配置', 'desktop'), diy, 'omo-dag');
+    const androidDecision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('打开学习通刷课', 'android'), diy, 'pi-sovereign');
+
+    // Legacy zero-option calls return the full 26/25 catalog without colliding with host-filtered cache entries.
+    const unfiltered = buildHarnessToolSchemas(piDesktop);
+    const desktopUntiered = buildHarnessToolSchemas(piDesktop, { surface: 'desktop', adbConnected: false });
+    expect(unfiltered).toHaveLength(26);
+    expect(buildHarnessToolSchemas({ ...piDesktop, selfCompactionEnabled: false })).toHaveLength(25);
+    expect(buildHarnessToolSchemas(piDesktop)).toBe(unfiltered);
+    expect(desktopUntiered.map((s) => s.name)).not.toEqual(expect.arrayContaining(PHONE_TOOLS));
+    expect(desktopUntiered.map((s) => s.name)).toEqual(expect.arrayContaining(DESKTOP_TOOLS));
+
+    // Desktop pi-sovereign without ADB exposes 7 core tools and zero Android tools.
+    const piTiered = buildHarnessToolSchemas(piDesktop, { tiered: true, surface: 'desktop', adbConnected: false });
+    expect(piTiered).toHaveLength(7);
+    for (const phoneTool of PHONE_TOOLS) {
+      expect(piTiered.some((s) => s.name === phoneTool)).toBe(false);
+    }
+
+    // Desktop OMO modes omit all 5 dead Android tools; omo-guarded also omits codemode in both tiered and untiered host-filtered builds.
+    for (const tiered of [true, false]) {
+      const guardedNames = buildHarnessToolSchemas(omoGuarded, { tiered, surface: 'desktop', adbConnected: false }).map((s) => s.name);
+      const dagNames = buildHarnessToolSchemas(omoDag, { tiered, surface: 'desktop', adbConnected: false }).map((s) => s.name);
+      for (const phoneTool of PHONE_TOOLS) {
+        expect(guardedNames).not.toContain(phoneTool);
+        expect(dagNames).not.toContain(phoneTool);
+      }
+      expect(guardedNames).not.toContain('codemode');
+      expect(dagNames).toContain('codemode');
+      expect(guardedNames).toEqual(expect.arrayContaining(DESKTOP_TOOLS));
+      expect(dagNames).toEqual(expect.arrayContaining(DESKTOP_TOOLS));
+    }
+
+    // Desktop with ADB connected retains phone tools; readonlyOnly honors host capabilities.
+    const adbUntiered = buildHarnessToolSchemas(piDesktop, { surface: 'desktop', adbConnected: true }).map((s) => s.name);
+    expect(adbUntiered).toEqual(expect.arrayContaining([...PHONE_TOOLS, ...DESKTOP_TOOLS]));
+    const roNoAdb = buildHarnessToolSchemas(piDesktop, { readonlyOnly: true, surface: 'desktop', adbConnected: false }).map((s) => s.name);
+    expect(roNoAdb).toContain('desktop_inspect');
+    expect(roNoAdb).not.toContain('phone_screen_observe');
+    const roWithAdb = buildHarnessToolSchemas(piDesktop, { readonlyOnly: true, surface: 'desktop', adbConnected: true }).map((s) => s.name);
+    expect(roWithAdb).toEqual(expect.arrayContaining(['desktop_inspect', 'phone_screen_observe']));
+
+    // Android surface strips desktop tools across all branches while retaining phone tools.
+    const androidUntiered = buildHarnessToolSchemas(androidDecision, { surface: 'android' }).map((s) => s.name);
+    expect(androidUntiered).toEqual(expect.arrayContaining(PHONE_TOOLS));
+    expect(androidUntiered).not.toContain('desktop_inspect');
+    expect(androidUntiered).not.toContain('desktop_act');
+    const roAndroid = buildHarnessToolSchemas(androidDecision, { readonlyOnly: true, surface: 'android' }).map((s) => s.name);
+    expect(roAndroid).toContain('phone_screen_observe');
+    expect(roAndroid).not.toContain('desktop_inspect');
   });
 });

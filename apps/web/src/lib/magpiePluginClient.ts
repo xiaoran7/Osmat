@@ -24,10 +24,21 @@ export interface MagpieRequestOptions {
   signal?: AbortSignal;
 }
 
+export interface MagpieDashboardRequestOptions extends MagpieRequestOptions {
+  forceRefresh?: boolean;
+}
+
+export interface MagpieModelsResult {
+  ok: boolean;
+  models: Array<{ id: string; provider?: string }>;
+  error?: string;
+}
+
 export interface MagpieProbeDraft {
   reusePrimaryEndpoint?: boolean;
   baseUrl?: string;
   apiKey?: string;
+  clearApiKey?: boolean;
   cfClientId?: string;
   cfClientSecret?: string;
 }
@@ -332,10 +343,11 @@ export async function fetchMagpieStatusline(options?: MagpieRequestOptions): Pro
 
 export async function fetchMagpieDashboard(
   window = '24h',
-  options?: MagpieRequestOptions,
+  options?: MagpieDashboardRequestOptions,
 ): Promise<MagpieDashboardSnapshot | null> {
+  const refreshQuery = options?.forceRefresh === true ? '&refresh=1' : '';
   const res = await fetchMagpieJson<Record<string, unknown>>(
-    `/v1/plugins/magpie/dashboard?window=${encodeURIComponent(window)}`,
+    `/v1/plugins/magpie/dashboard?window=${encodeURIComponent(window)}${refreshQuery}`,
     { signal: options?.signal },
   );
   if (!res.data) return null;
@@ -516,20 +528,44 @@ export async function listMagpieMcpToolsRemote(
   return { ok: false, server, tools: [], error: res.message ?? String(res.data?.error ?? 'MCP tools/list 失败') };
 }
 
-export async function fetchMagpieModelsRemote(
+export async function fetchMagpieModelsResultRemote(
   options?: MagpieRequestOptions,
-): Promise<Array<{ id: string; provider?: string }>> {
-  const res = await fetchMagpieJson<{ ok?: boolean; models?: Array<{ id?: string; owned_by?: string; provider?: string }> }>(
+): Promise<MagpieModelsResult> {
+  const res = await fetchMagpieJson<{
+    ok?: boolean;
+    models?: Array<{ id?: string; owned_by?: string; provider?: string }>;
+    error?: string;
+    message?: string;
+  }>(
     '/v1/plugins/magpie/models',
     { signal: options?.signal },
   );
-  if (!res.ok || !Array.isArray(res.data?.models)) return [];
-  return res.data.models
+  if (!res.ok || res.data?.ok === false || !Array.isArray(res.data?.models)) {
+    const rawMsg =
+      res.message ??
+      (typeof res.data?.message === 'string' && res.data.message.trim() ? res.data.message.trim() : undefined) ??
+      (typeof res.data?.error === 'string' && res.data.error.trim() ? res.data.error.trim() : undefined) ??
+      res.error;
+    return {
+      ok: false,
+      models: [],
+      error: rawMsg || '拉取网关模型目录失败',
+    };
+  }
+  const models = res.data.models
     .filter((m) => typeof m?.id === 'string' && m.id.trim().length > 0)
     .map((m) => ({
       id: String(m.id),
       provider: typeof m.provider === 'string' ? m.provider : typeof m.owned_by === 'string' ? m.owned_by : undefined,
     }));
+  return { ok: true, models };
+}
+
+export async function fetchMagpieModelsRemote(
+  options?: MagpieRequestOptions,
+): Promise<Array<{ id: string; provider?: string }>> {
+  const res = await fetchMagpieModelsResultRemote(options);
+  return res.ok ? res.models : [];
 }
 
 export async function callMagpieMcpRemote(

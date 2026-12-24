@@ -101,8 +101,9 @@ class TailByteRing {
   }
 }
 
-const failRead = (path: string, error: string): WorkspaceReadResult => ({
+const failRead = (path: string, error: string, notFound?: boolean): WorkspaceReadResult => ({
   ok: false, path, content: '', totalLines: 0, returnedLines: 0, startLine: 1, endLine: 0, truncated: false, lineEnding: 'LF', readToken: '', error,
+  ...(notFound ? { notFound: true } : {}),
 });
 const failWrite = (path: string, error: string, lineEnding: 'LF' | 'CRLF' = 'LF', nextReadToken = ''): WorkspaceWriteResult => ({
   ok: false, path, bytesWritten: 0, created: false, lineEnding, diffStat: emptyDiff(), nextReadToken, error,
@@ -399,7 +400,8 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
         lineEnding, readToken, hashlineFormatted,
       };
     } catch (err) {
-      return failRead(resolved.relPath, errMsg(err));
+      const code = typeof err === 'object' && err !== null && 'code' in err ? (err as { code?: unknown }).code : undefined;
+      return failRead(resolved.relPath, errMsg(err), code === 'ENOENT');
     }
   }
 

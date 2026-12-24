@@ -284,8 +284,11 @@ export class ProductSqliteEngine {
 
   private migrateLegacyJsonIfNeeded(maxCheckpoints: number): void {
     const migrated = this.stGetKv.get('legacy_json_migrated');
-    const { hasAnyLegacy, legacySessionsExists } = inspectLegacyJsonFiles(this.dataDir);
-    if (migrated && !legacySessionsExists) return;
+    if (migrated) {
+      cleanupLegacySessionsFile(this.dataDir);
+      return;
+    }
+    const { hasAnyLegacy } = inspectLegacyJsonFiles(this.dataDir);
     if (!hasAnyLegacy) {
       this.stSetKv.run('legacy_json_migrated', '1');
       return;
@@ -446,26 +449,54 @@ export class ProductSqliteEngine {
     }
   }
 
-  private writeSessionFullSync(s: PersistentChatSession): void {
-    const preview = derivePreview(s.entries);
-    if (this.ftsMode !== 'none') this.clearSessionFtsByRowIds(s.sessionId);
+  private runUpsertSession(
+    s: Partial<SessionSummaryRow> & { sessionId: string },
+    todos: TodoChecklistItem[],
+    entryCount: number,
+    lastPreview: string,
+  ): string {
+    const title = s.title ?? '新建对话';
     this.stUpsertSession.run(
-      s.sessionId, s.title, s.pinned ? 1 : 0, s.archived ? 1 : 0,
-      s.workspaceLabel, s.workspacePath ?? null,
-      s.agentId ?? 'osmat', s.strengthProfile ?? 'auto', s.effort ?? '',
-      s.modelId, s.harnessMode, s.executionPlane,
-      s.createdAt, s.updatedAt,
-      s.parentSessionId ?? null, s.branchedFromEntryId ?? null,
-      encodeActiveLeafId(s.activeLeafId), encodeAllowedTools(s.allowedTools),
-      JSON.stringify(s.todos), s.entries.length, preview,
+      s.sessionId,
+      title,
+      s.pinned ? 1 : 0,
+      s.archived ? 1 : 0,
+      s.workspaceLabel ?? '.osmat-workspace',
+      s.workspacePath ?? null,
+      s.agentId ?? 'osmat',
+      s.strengthProfile ?? 'auto',
+      s.effort ?? '',
+      s.modelId ?? '',
+      s.harnessMode ?? 'auto',
+      s.executionPlane ?? 'hybrid-auto',
+      s.createdAt ?? '',
+      s.updatedAt ?? '',
+      s.parentSessionId ?? null,
+      s.branchedFromEntryId ?? null,
+      encodeActiveLeafId(s.activeLeafId),
+      encodeAllowedTools(s.allowedTools),
+      JSON.stringify(todos),
+      entryCount,
+      lastPreview,
     );
+    return title;
+  }
+
+  private writeSessionFullSync(s: PersistentChatSession): void {
+    const entries = Array.isArray(s.entries) ? s.entries : [];
+    const todos = Array.isArray(s.todos) ? s.todos : [];
+    const preview = derivePreview(entries);
+    if (this.ftsMode !== 'none') this.clearSessionFtsByRowIds(s.sessionId);
+    const title = this.runUpsertSession(s, todos, entries.length, preview);
     this.stDeleteSessionEntries.run(s.sessionId);
-    if (this.ftsMode !== 'none') this.upsertSessionTitleFts(s.sessionId, s.title);
-    for (let i = 0; i < s.entries.length; i += 1) {
-      const e = s.entries[i]!;
-      const res = this.stUpsertEntry.run(s.sessionId, e.id, i, e.kind, JSON.stringify(e));
+    if (this.ftsMode !== 'none') this.upsertSessionTitleFts(s.sessionId, title);
+    for (let i = 0; i < entries.length; i += 1) {
+      const e = entries[i]!;
+      const entryId = e.id ?? `entry_${i}`;
+      const entryKind = e.kind ?? 'system';
+      const res = this.stUpsertEntry.run(s.sessionId, entryId, i, entryKind, JSON.stringify(e));
       if (this.ftsMode !== 'none' && e.content && res.lastInsertRowid !== undefined) {
-        this.stInsertFtsWithRowId.run(Number(res.lastInsertRowid), s.sessionId, e.id, tokenizeForFts(e.content));
+        this.stInsertFtsWithRowId.run(Number(res.lastInsertRowid), s.sessionId, entryId, tokenizeForFts(e.content));
       }
     }
   }
@@ -473,9 +504,17 @@ export class ProductSqliteEngine {
   private writeCheckpointSync(cp: FileCheckpointRecord, maxCheckpoints: number): void {
     const isTruncated = (cp as { truncated?: boolean }).truncated === true ? 1 : 0;
     this.stInsertCheckpoint.run(
-      cp.checkpointId, cp.sessionId, cp.workspacePath ?? null, cp.filePath,
-      cp.existedBefore ? 1 : 0, cp.additions, cp.deletions, cp.diffPatch,
-      cp.createdAt, cp.rolledBack ? 1 : 0, isTruncated,
+      cp.checkpointId,
+      cp.sessionId ?? '',
+      cp.workspacePath ?? null,
+      cp.filePath ?? '',
+      cp.existedBefore ? 1 : 0,
+      cp.additions ?? 0,
+      cp.deletions ?? 0,
+      cp.diffPatch ?? '',
+      cp.createdAt ?? '',
+      cp.rolledBack ? 1 : 0,
+      isTruncated,
     );
     const bEnc = encodeBlob(cp.beforeContent ?? '');
     const aEnc = encodeBlob(cp.afterContent ?? '');
@@ -542,24 +581,16 @@ export class ProductSqliteEngine {
   }
 
   scheduleUpdateSessionMeta(meta: SessionSummaryRow): void {
+    const todos = Array.isArray(meta.todos) ? [...meta.todos] : [];
     const snap: SessionSummaryRow = {
       ...meta,
-      todos: [...meta.todos],
+      todos,
       ...(meta.allowedTools ? { allowedTools: [...meta.allowedTools] } : {}),
     };
     this.enqueue('upsertSession', () => {
-      this.stUpsertSession.run(
-        snap.sessionId, snap.title, snap.pinned ? 1 : 0, snap.archived ? 1 : 0,
-        snap.workspaceLabel, snap.workspacePath ?? null,
-        snap.agentId, snap.strengthProfile ?? 'auto', snap.effort ?? '',
-        snap.modelId, snap.harnessMode, snap.executionPlane,
-        snap.createdAt, snap.updatedAt,
-        snap.parentSessionId ?? null, snap.branchedFromEntryId ?? null,
-        encodeActiveLeafId(snap.activeLeafId), encodeAllowedTools(snap.allowedTools),
-        JSON.stringify(snap.todos), snap.entryCount, snap.lastPreview,
-      );
+      const title = this.runUpsertSession(snap, snap.todos, snap.entryCount ?? 0, snap.lastPreview ?? '');
       if (this.ftsMode !== 'none') {
-        this.upsertSessionTitleFts(snap.sessionId, snap.title);
+        this.upsertSessionTitleFts(snap.sessionId, title);
       }
     });
   }

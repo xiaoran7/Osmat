@@ -365,3 +365,85 @@ export function mergeLoadedSessionIntoList(
     : [fresh, ...previous];
   return { sessions, resolved };
 }
+
+export function migrateScopedItemsInRecord<T>(
+  record: Record<string, T[]>,
+  fromScope: string,
+  toScope: string,
+): Record<string, T[]> {
+  const source = record[fromScope];
+  if (!source || source.length === 0) return record;
+  const next = { ...record, [toScope]: [...(record[toScope] ?? []), ...source] };
+  delete next[fromScope];
+  return next;
+}
+
+export function buildLiveRunPlaceholderSession(
+  live: { sessionId: string; startedAt?: string },
+  defaults: {
+    modelId: string;
+    harnessMode: PersistentChatSession['harnessMode'];
+    executionPlane: PersistentChatSession['executionPlane'];
+  },
+): PersistentChatSession {
+  const nowIso = live.startedAt || new Date().toISOString();
+  return {
+    sessionId: live.sessionId,
+    title: '正在执行的对话',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    pinned: false,
+    archived: false,
+    workspaceLabel: '',
+    modelId: defaults.modelId,
+    agentId: 'osmat',
+    strengthProfile: 'auto',
+    harnessMode: defaults.harnessMode,
+    executionPlane: defaults.executionPlane,
+    entries: [],
+    todos: [],
+  };
+}
+
+const MAX_RETAINED_SESSION_ENTRIES = 10;
+
+/** Records a session as recently opened/hydrated (mutates caller-owned ref array outside React state updaters). */
+export function recordHydratedSession(lruOrder: string[], sessionId: string): void {
+  const idx = lruOrder.indexOf(sessionId);
+  if (idx >= 0) lruOrder.splice(idx, 1);
+  lruOrder.push(sessionId);
+  if (lruOrder.length > 64) lruOrder.splice(0, lruOrder.length - 64);
+}
+
+/** Pure helper keeping full message arrays for the active, streaming, and 10 most recent hydrated sessions (metadata preserved). */
+export function pruneCachedSessionEntries(
+  lruOrder: readonly string[],
+  sessions: PersistentChatSession[],
+  activeId: string,
+  streamingId: string | null,
+  enabled: boolean,
+): PersistentChatSession[] {
+  if (!enabled || sessions.length <= MAX_RETAINED_SESSION_ENTRIES) return sessions;
+  const hydratedById = new Map<string, PersistentChatSession>();
+  for (const s of sessions) if (s.entries.length > 0) hydratedById.set(s.sessionId, s);
+  if (hydratedById.size <= MAX_RETAINED_SESSION_ENTRIES) return sessions;
+  const keep = new Set<string>([activeId]);
+  if (streamingId) keep.add(streamingId);
+  for (let i = lruOrder.length - 1; i >= 0 && keep.size < MAX_RETAINED_SESSION_ENTRIES; i -= 1) {
+    const sid = lruOrder[i]!;
+    if (hydratedById.has(sid)) keep.add(sid);
+  }
+  if (keep.size < MAX_RETAINED_SESSION_ENTRIES) {
+    for (const s of sessions) {
+      if (keep.size >= MAX_RETAINED_SESSION_ENTRIES) break;
+      if (s.entries.length > 0) keep.add(s.sessionId);
+    }
+  }
+  let changed = false;
+  const pruned = sessions.map((s) => {
+    if (s.entries.length === 0 || keep.has(s.sessionId)) return s;
+    changed = true;
+    return { ...s, entries: [] };
+  });
+  return changed ? pruned : sessions;
+}
