@@ -381,6 +381,31 @@ class EmbeddedPosixShell(
         private val FORBIDDEN_META_CHARS = charArrayOf('|', '&', ';', '`', '>', '<', '\n', '\r', '\u0000')
         private val WM_READONLY_OPS: Set<String?> = setOf(null, "size", "density")
         private val SETTINGS_READONLY_OPS: Set<String> = setOf("get", "list")
+        private val READONLY_DUMPSYS_SERVICES: Set<String> = setOf(
+            "activity",
+            "battery",
+            "display",
+            "gfxinfo",
+            "meminfo",
+            "cpuinfo",
+            "power",
+            "thermalservice",
+            "wifi",
+            "connectivity",
+            "package",
+            "diskstats",
+        )
+        private val SENSITIVE_DUMPSYS_SERVICES: Set<String> = setOf(
+            "notification",
+            "clipboard",
+            "autofill",
+            "account",
+            "credential",
+            "trust",
+            "sms",
+            "telecom",
+            "iphonesubinfo",
+        )
         private val DUMPSYS_MUTATING_ARGS: Set<String> = setOf(
             "set",
             "reset",
@@ -455,10 +480,20 @@ class EmbeddedPosixShell(
                 "Binary '$bin' is not allowlisted for shizuku-shell. Allowed: ${SHIZUKU_SHELL_BINARIES.joinToString(", ")}"
             }
             tokens[0] = bin
-            if (bin == "cmd" && tokens.getOrNull(1) == "package") {
+            if (bin == "cmd") {
+                val svc = tokens.getOrNull(1).orEmpty()
+                require(svc == "package") {
+                    "Disallowed `cmd $svc` in shizuku-shell; only `cmd package` queries are allowed."
+                }
                 val op = tokens.getOrNull(2).orEmpty()
                 require(op in ShizukuShellUserService.ALLOWED_CMD_PACKAGE_OPS) {
                     "Disallowed `cmd package $op` in shizuku-shell."
+                }
+            }
+            if (bin == "dumpsys") {
+                val service = extractDumpsysService(tokens)
+                require(service != null && service !in SENSITIVE_DUMPSYS_SERVICES) {
+                    "Disallowed `dumpsys ${service ?: "<all>"}` in shizuku-shell."
                 }
             }
             return tokens
@@ -474,7 +509,22 @@ class EmbeddedPosixShell(
             else -> false
         }
 
+        private fun extractDumpsysService(tokens: List<String>): String? {
+            var i = 1
+            while (i < tokens.size) {
+                val tok = tokens[i]
+                when {
+                    tok == "-t" || tok == "--priority" || tok == "--skip" -> i += 2
+                    tok.startsWith("-") -> i += 1
+                    else -> return tok.lowercase(Locale.US)
+                }
+            }
+            return null
+        }
+
         private fun isReadOnlyDumpsysTokens(tokens: List<String>): Boolean {
+            val service = extractDumpsysService(tokens) ?: return false
+            if (service !in READONLY_DUMPSYS_SERVICES) return false
             for (i in 1 until tokens.size) {
                 val arg = tokens[i].lowercase(Locale.US).trimStart('-')
                 if (arg in DUMPSYS_MUTATING_ARGS ||

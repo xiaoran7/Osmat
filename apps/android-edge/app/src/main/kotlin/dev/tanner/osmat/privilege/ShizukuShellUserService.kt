@@ -251,11 +251,11 @@ class ShizukuShellUserService internal constructor(
         require('/' !in rawBin && rawBin in ALLOWED_BINARIES) { "Disallowed Shizuku binary: $rawBin" }
         require(args.all { it.length <= MAX_ARG_CHARS && '\u0000' !in it }) { "Malformed argv item" }
         if (rawBin == "cmd") {
-            require(args.size >= 2) { "cmd requires a service name" }
-            if (args[1] == "package") {
-                require(args.size >= 3 && args[2] in ALLOWED_CMD_PACKAGE_OPS) {
-                    "Disallowed cmd package op: ${args.getOrNull(2)}"
-                }
+            require(args.size >= 2 && args[1] == "package") {
+                "Disallowed cmd service: ${args.getOrNull(1)}"
+            }
+            require(args.size >= 3 && args[2] in ALLOWED_CMD_PACKAGE_OPS) {
+                "Disallowed cmd package op: ${args.getOrNull(2)}"
             }
         }
         return rawBin
