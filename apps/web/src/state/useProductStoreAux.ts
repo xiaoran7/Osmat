@@ -257,7 +257,7 @@ export function registerWakeFreshnessListeners(params: {
   deletedSessionIdsRef: MutableRefObject<Set<string>>;
   setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
   reattachActiveSessionRun: (sessionId: string) => Promise<boolean>;
-  loadHistory: (sessionId: string) => Promise<void>;
+  loadHistory: (sessionId: string) => Promise<unknown>;
 }): () => void {
   if (typeof window === 'undefined' || (params.connectionMode !== 'server-hub' && params.connectionMode !== 'android-standalone')) {
     return () => {};

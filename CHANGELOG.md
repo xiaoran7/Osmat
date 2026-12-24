@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 跨会话全文检索与安卓回环对齐：新增 `sessionSearchClient.ts` 与 `SidebarSearchHits.tsx`，在 `server-hub`/`android-standalone` 模式下为侧边栏与 `Ctrl+K` 命令面板接入 `GET /v1/sessions/search` 防抖分页检索，支持跳转非活跃分支（自动定位最深叶节点、展开折叠历史并高亮滚入视口）；Android 回环路由补齐 `GET /v1/sessions/search` 大小写不敏感标题/正文检索与分页响应。
+
 - 修复 AgentHub 会话遇 HTTP 401/403 鉴权失效后 `useAgentHubStore` 仍持续后台轮询 `/v3/remote/sessions` 与定时 `preloader.resync()` 的问题，并将鉴权暂停与单次 `osmat:hub-token-ready` 恢复逻辑收拢至 `remoteStreamGuard.ts`（同时通过 `createSnapshotRequestRunner` 的 `AbortSignal` 与连接代次围栏阻止旧网关在途快照写回，429/5xx 保持原有退避重试，手动刷新仍可用）；同步修复同源 Cookie 鉴权模式下重新登录触发 `osmat:hub-token-ready` 时 `remoteStreamGuard` 未先清空 `blockedAuthSig` 导致 SSE 重连卡顿 45 秒的问题。
 
 - 修复远端消息未知回执重试沿用工作站重启前旧 `hostGeneration` 导致首击 409 `host_generation_mismatch` 的问题：`retryOptimisticPrompt` 与 `executeUnknownOutcomeRetry` 改为从同一 Runner 的在线快照解析最新 `hostGeneration`，保留原 `clientCmdId` 幂等去重、对账成功 `onReconciled` 收尾与确认回执后的匹配草稿清理（校验原会话与账号作用域避免跨会话误清），并在 202/再次未知回执/网络异常时刷新持久化 `retryCommand.hostGeneration`。
