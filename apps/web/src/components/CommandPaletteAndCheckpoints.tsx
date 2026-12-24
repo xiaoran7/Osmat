@@ -26,6 +26,7 @@ import {
   IconPlus, IconRefresh, IconSliders, IconSpark, IconSun,
 } from './Icons';
 import { resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
+import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 import { highlightMatch } from './TimelineToolGroupCard';
 
 function useSyncedModalDialog(
@@ -494,7 +495,8 @@ export function CommandPaletteModal({
 }
 
 export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const isEn = locale === 'en';
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [scope, setScope] = useState<'session' | 'all'>('session');
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -563,13 +565,18 @@ export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
                 </button>
               </div>
               {diffs.patch(cp) ? (
-                <div className="tool-bounded-scroll" style={{ maxHeight: 200, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                <ScrollableCodeRegion
+                  as="div"
+                  className="tool-bounded-scroll"
+                  style={{ maxHeight: 200, display: 'flex', flexDirection: 'column', gap: 2 }}
+                  aria-label={isEn ? `Checkpoint diff for ${cp.filePath}` : `检查点差异：${cp.filePath}`}
+                >
                   {diffs.patch(cp).split('\n').map((ln, idx) => {
                     const add = ln.startsWith('+') && !ln.startsWith('+++');
                     const del = ln.startsWith('-') && !ln.startsWith('---');
                     return <div key={idx} className={add ? 'remote-diff-chunk add' : del ? 'remote-diff-chunk del' : ''} style={{ padding: '1px 6px', borderRadius: 4 }}>{ln || ' '}</div>;
                   })}
-                </div>
+                </ScrollableCodeRegion>
               ) : null}
             </section>
           ))

@@ -67,3 +67,40 @@ export function resolveReadingTop(
   if (maxTop - top <= epsilon) return null;
   return saved === null ? null : top;
 }
+
+export const MOBILE_COMPOSER_UNFOLD_DIST_PX = 48;
+// Exceeds unfold threshold (48px) + mobile dock collapse delta (~96px) to prevent fold/unfold bounce.
+export const MOBILE_COMPOSER_FOLD_DIST_PX = 160;
+export const MOBILE_COMPOSER_FOLD_SCROLL_UP_PX = 16;
+export const MOBILE_COMPOSER_FOLD_MIN_TOP_PX = 40;
+export const MOBILE_COMPOSER_UNFOLD_SCROLL_DOWN_PX = 20;
+
+export interface MobileComposerFoldInput {
+  folded: boolean;
+  prevTop: number;
+  curTop: number;
+  distToBottom: number;
+  promptFocused: boolean;
+}
+
+export function resolveMobileComposerFolded(input: MobileComposerFoldInput): boolean {
+  const { folded, prevTop, curTop, distToBottom, promptFocused } = input;
+  if (curTop > prevTop) {
+    if (
+      distToBottom <= MOBILE_COMPOSER_UNFOLD_DIST_PX ||
+      curTop > prevTop + MOBILE_COMPOSER_UNFOLD_SCROLL_DOWN_PX
+    ) {
+      return false;
+    }
+    return folded;
+  }
+  if (
+    curTop < prevTop - MOBILE_COMPOSER_FOLD_SCROLL_UP_PX &&
+    curTop > MOBILE_COMPOSER_FOLD_MIN_TOP_PX &&
+    distToBottom >= MOBILE_COMPOSER_FOLD_DIST_PX &&
+    !promptFocused
+  ) {
+    return true;
+  }
+  return folded;
+}

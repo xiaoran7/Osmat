@@ -17,7 +17,9 @@ import {
   formatRemoteErrorCode,
   parseDirectSseBatch,
   registerAgentHubFcmToken,
+  resolvePositiveFrameCursor,
   sendAgentHubFcmTestPush,
+  subscribeRemoteStream,
   unregisterAgentHubFcmToken,
   type RemoteEventEnvelope,
 } from '../src/lib/agenthubRemoteClient';
@@ -651,5 +653,66 @@ describe('AgentHub remote-core forward contract', () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it('prefers positive safe-integer SSE cursor over zero and falls back cleanly on invalid frame.id', async () => {
+    expect(resolvePositiveFrameCursor(0, '42')).toBe(42);
+    expect(resolvePositiveFrameCursor(55, undefined)).toBe(55);
+    expect(resolvePositiveFrameCursor(55, '42')).toBe(55);
+    expect(resolvePositiveFrameCursor(0, undefined)).toBe(0);
+    expect(resolvePositiveFrameCursor(-1, '42')).toBe(42);
+    expect(resolvePositiveFrameCursor(0, '-7')).toBe(0);
+    expect(resolvePositiveFrameCursor(0, 'abc')).toBe(0);
+    expect(resolvePositiveFrameCursor(0, '3.14')).toBe(0);
+    expect(resolvePositiveFrameCursor(0, '   ')).toBe(0);
+    expect(resolvePositiveFrameCursor(0, '9007199254740993')).toBe(0);
+    expect(resolvePositiveFrameCursor(Number.NaN, 'abc')).toBe(0);
+
+    const origFetch = globalThis.fetch;
+    const received: RemoteEventEnvelope[] = [];
+    const ssePayload = [
+      'id: 42\nevent: message\ndata: {"cursor":0,"runner_id":"r1","payload":{"type":"event","event":{"kind":"approval/requested"}}}\n\n',
+      'event: message\ndata: {"cursor":55,"runner_id":"r1","payload":{"type":"event","event":{"kind":"turn/started"}}}\n\n',
+      'event: message\ndata: {"cursor":0,"runner_id":"r1","payload":{"type":"ready"}}\n\n',
+      'id: -7\nevent: message\ndata: {"cursor":0,"runner_id":"r1","payload":{"type":"event","event":{"kind":"neg_id"}}}\n\n',
+      'id: not-a-number\nevent: message\ndata: {"cursor":0,"runner_id":"r1","payload":{"type":"event","event":{"kind":"nan_id"}}}\n\n',
+    ].join('');
+
+    let resolveAll!: () => void;
+    const allReceived = new Promise<void>((resolve) => {
+      resolveAll = resolve;
+    });
+
+    globalThis.fetch = vi.fn(async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(ssePayload));
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }) as typeof fetch;
+
+    const unsub = subscribeRemoteStream(0, (env) => {
+      received.push(env);
+      if (received.length >= 5) resolveAll();
+    });
+    try {
+      await allReceived;
+    } finally {
+      unsub();
+      globalThis.fetch = origFetch;
+    }
+
+    expect(received.map((e) => e.cursor)).toEqual([42, 55, 0, 0, 0]);
+    expect(received[2]?.payload).toEqual({ type: 'ready' });
+    expect(received[3]?.payload).toEqual({ type: 'event', event: { kind: 'neg_id' } });
+    expect(received[4]?.payload).toEqual({ type: 'event', event: { kind: 'nan_id' } });
+
+    const snapshotCursor = 100;
+    const isBlockedBySnapshotGuard = (frame: RemoteEventEnvelope) =>
+      frame.cursor > 0 && frame.cursor <= snapshotCursor;
+    expect(isBlockedBySnapshotGuard(received[0]!)).toBe(true);
+    expect(isBlockedBySnapshotGuard(received[1]!)).toBe(true);
+    expect(isBlockedBySnapshotGuard(received[2]!)).toBe(false);
   });
 });

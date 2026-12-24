@@ -1,13 +1,14 @@
 // Author: Tanner
 // Osmat v2.0.1 — Anti-Flash DWMWA_CLOAK + Dual-Theme Brush + Explicit SW_SHOWNORMAL + Snap Layouts
 
+use crate::window_theme::{
+    is_dark_theme_enabled, set_theme_preference_only, DARK_BG_RGB, LIGHT_BG_RGB,
+};
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
-use std::fs;
 use std::mem::size_of;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -28,40 +29,20 @@ const OSMAT_SUBCLASS_ID: usize = 0x054D_4154;
 const MAX_TOP_BAR_CSS_HEIGHT: f64 = 120.0;
 const MAX_INTERACTIVE_RECTS: usize = 64;
 const MAX_CSS_COORD: f64 = 16_384.0;
-const WINDOW_THEME_FILE: &str = "window-theme.json";
-const PERSONALIZE_REG_SUBKEY: &str =
-    "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
-const APPS_USE_LIGHT_THEME_VALUE: &str = "AppsUseLightTheme";
 
-// Lock-free hot-path atomics for WM_NCHITTEST (125-1000Hz mouse moves) & WM_ERASEBKGND
-static IS_DARK: AtomicBool = AtomicBool::new(false);
+// Lock-free hot-path atomics for WM_NCHITTEST (125-1000Hz mouse moves)
 static CACHED_DPI: AtomicU32 = AtomicU32::new(96);
 static CACHED_ZOOM_MILLIS: AtomicU32 = AtomicU32::new(1000);
 static TOP_BAR_PX: AtomicI32 = AtomicI32::new(28);
-static THEME_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const fn win32_rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
-// Osmanthus Slate light #f7f9fc -> RGB(247, 249, 252); Deep Slate Night dark #0e121b -> RGB(14, 18, 27)
-pub const LIGHT_BG_RGB: (u8, u8, u8) = (247, 249, 252);
-pub const DARK_BG_RGB: (u8, u8, u8) = (14, 18, 27);
 const OSMAT_MINT_BG_COLORREF: COLORREF =
     win32_rgb(LIGHT_BG_RGB.0, LIGHT_BG_RGB.1, LIGHT_BG_RGB.2);
 const OSMAT_FOREST_DARK_BG_COLORREF: COLORREF =
     win32_rgb(DARK_BG_RGB.0, DARK_BG_RGB.1, DARK_BG_RGB.2);
-
-pub const fn initial_window_bg_rgba(dark: bool) -> (u8, u8, u8, u8) {
-    let (r, g, b) = if dark { DARK_BG_RGB } else { LIGHT_BG_RGB };
-    (r, g, b, 255)
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-struct PersistedWindowTheme {
-    dark: bool,
-}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -230,130 +211,6 @@ pub fn get_zoom_factor() -> f64 {
     (CACHED_ZOOM_MILLIS.load(Ordering::Relaxed).clamp(750, 1350) as f64) / 1000.0
 }
 
-pub fn is_dark_theme_enabled() -> bool {
-    IS_DARK.load(Ordering::Relaxed)
-}
-
-pub fn set_theme_preference_only(dark: bool) {
-    IS_DARK.store(dark, Ordering::Relaxed);
-}
-
-fn load_persisted_window_theme_from(base_dir: &Path) -> Option<bool> {
-    let raw = fs::read_to_string(base_dir.join(WINDOW_THEME_FILE)).ok()?;
-    serde_json::from_str::<PersistedWindowTheme>(&raw)
-        .ok()
-        .map(|pref| pref.dark)
-}
-
-fn save_persisted_window_theme_to(base_dir: &Path, dark: bool) -> bool {
-    if fs::create_dir_all(base_dir).is_err() {
-        return false;
-    }
-    let Ok(json) = serde_json::to_string(&PersistedWindowTheme { dark }) else {
-        return false;
-    };
-    let seq = THEME_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = base_dir.join(format!(
-        "{WINDOW_THEME_FILE}.tmp.{}.{seq}",
-        std::process::id()
-    ));
-    let target_path = base_dir.join(WINDOW_THEME_FILE);
-    if fs::write(&tmp_path, format!("{json}\n")).is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return false;
-    }
-    if fs::rename(&tmp_path, &target_path).is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return false;
-    }
-    true
-}
-
-#[cfg(windows)]
-fn read_windows_apps_dark_theme() -> Option<bool> {
-    use windows::core::PCWSTR;
-    use windows::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
-        REG_VALUE_TYPE,
-    };
-    let subkey_w: Vec<u16> = PERSONALIZE_REG_SUBKEY
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let value_w: Vec<u16> = APPS_USE_LIGHT_THEME_VALUE
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut hkey = HKEY::default();
-    let opened = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey_w.as_ptr()),
-            Some(0),
-            KEY_READ,
-            &mut hkey,
-        )
-    };
-    if opened.is_err() {
-        return None;
-    }
-    let mut reg_type = REG_VALUE_TYPE(0);
-    let mut raw: u32 = 0;
-    let mut len = size_of::<u32>() as u32;
-    let ok = unsafe {
-        RegQueryValueExW(
-            hkey,
-            PCWSTR(value_w.as_ptr()),
-            None,
-            Some(&mut reg_type),
-            Some((&mut raw as *mut u32).cast::<u8>()),
-            Some(&mut len),
-        )
-    }
-    .is_ok();
-    unsafe {
-        let _ = RegCloseKey(hkey);
-    }
-    if ok && reg_type == REG_DWORD && len == size_of::<u32>() as u32 {
-        Some(raw == 0)
-    } else {
-        None
-    }
-}
-
-#[cfg(not(windows))]
-fn read_windows_apps_dark_theme() -> Option<bool> {
-    None
-}
-
-fn resolve_initial_dark_theme_with<F>(base_dir: &Path, system_dark_probe: F) -> bool
-where
-    F: FnOnce() -> Option<bool>,
-{
-    load_persisted_window_theme_from(base_dir)
-        .or_else(system_dark_probe)
-        .unwrap_or(false)
-}
-
-pub fn init_theme_preference_from(base_dir: &Path) -> bool {
-    let dark = resolve_initial_dark_theme_with(base_dir, read_windows_apps_dark_theme);
-    IS_DARK.store(dark, Ordering::Relaxed);
-    dark
-}
-
-pub fn init_theme_preference() -> bool {
-    static THEME_INIT: Once = Once::new();
-    THEME_INIT.call_once(|| {
-        let _ = init_theme_preference_from(&crate::host_runtime::osmat_local_data_dir());
-    });
-    is_dark_theme_enabled()
-}
-
-pub fn set_and_persist_theme_preference(dark: bool) -> bool {
-    set_theme_preference_only(dark);
-    save_persisted_window_theme_to(&crate::host_runtime::osmat_local_data_dir(), dark)
-}
-
 pub fn set_window_dark_theme(hwnd: HWND, dark: bool) -> bool {
     set_theme_preference_only(dark);
     if hwnd.0.is_null() {
@@ -427,7 +284,7 @@ pub fn install_window_shell_hooks_raw(hwnd_raw: usize) -> bool {
 }
 
 pub fn install_window_shell_hooks(hwnd: HWND) -> bool {
-    let is_dark = IS_DARK.load(Ordering::Relaxed);
+    let is_dark = is_dark_theme_enabled();
     let _ = set_window_dark_theme(hwnd, is_dark);
     let corner_pref = DWMWCP_ROUND.0 as u32;
     unsafe {
@@ -484,7 +341,7 @@ unsafe extern "system" fn osmat_subclass_proc(
                 if unsafe { GetClientRect(hwnd, &mut rc).is_ok() } {
                     let hdc = HDC(wparam.0 as *mut c_void);
                     let (light_raw, dark_raw) = bg_brushes();
-                    let raw = if IS_DARK.load(Ordering::Relaxed) {
+                    let raw = if is_dark_theme_enabled() {
                         dark_raw
                     } else {
                         light_raw
@@ -611,45 +468,13 @@ mod tests {
 
     #[test]
     fn initial_window_bg_matches_win32_erase_brushes() {
-        let (lr, lg, lb, la) = initial_window_bg_rgba(false);
+        let (lr, lg, lb, la) = crate::window_theme::initial_window_bg_rgba(false);
         assert_eq!((lr, lg, lb, la), (247, 249, 252, 255));
         assert_eq!(win32_rgb(lr, lg, lb), OSMAT_MINT_BG_COLORREF);
 
-        let (dr, dg, db, da) = initial_window_bg_rgba(true);
+        let (dr, dg, db, da) = crate::window_theme::initial_window_bg_rgba(true);
         assert_eq!((dr, dg, db, da), (14, 18, 27, 255));
         assert_eq!(win32_rgb(dr, dg, db), OSMAT_FOREST_DARK_BG_COLORREF);
-    }
-
-    #[test]
-    fn theme_file_persists_round_trip_and_falls_back_on_missing_or_corrupted_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "osmat-window-theme-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-
-        // Missing file falls back to system probe, then false (light).
-        assert_eq!(load_persisted_window_theme_from(&dir), None);
-        assert!(resolve_initial_dark_theme_with(&dir, || Some(true)));
-        assert!(!resolve_initial_dark_theme_with(&dir, || Some(false)));
-        assert!(!resolve_initial_dark_theme_with(&dir, || None));
-
-        // Round-trip save and reload overrides system probe.
-        assert!(save_persisted_window_theme_to(&dir, true));
-        assert_eq!(load_persisted_window_theme_from(&dir), Some(true));
-        assert!(resolve_initial_dark_theme_with(&dir, || Some(false)));
-
-        assert!(save_persisted_window_theme_to(&dir, false));
-        assert_eq!(load_persisted_window_theme_from(&dir), Some(false));
-        assert!(!resolve_initial_dark_theme_with(&dir, || Some(true)));
-
-        // Corrupted JSON falls back cleanly to system probe, then false.
-        fs::write(dir.join(WINDOW_THEME_FILE), b"{not-valid-json").expect("write corrupted theme");
-        assert_eq!(load_persisted_window_theme_from(&dir), None);
-        assert!(resolve_initial_dark_theme_with(&dir, || Some(true)));
-        assert!(!resolve_initial_dark_theme_with(&dir, || None));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
