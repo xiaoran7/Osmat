@@ -10,9 +10,12 @@ import { buildAgentHubSidebarModel, type AgentHubSidebarItem } from '../src/lib/
 import {
   conversationSelectionKey,
   filterConversations,
+  isSidebarScopeHydrating,
+  LOCAL_DEVICE,
   partitionConversationsByTab,
   pickVisibleBatchItems,
 } from '../src/lib/conversationList';
+import { createRunnerHelloTracker } from '../src/state/agentHubHelloTracker';
 import type { RemoteDiscoveryCandidate, RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import type { GlobalRemoteApproval, GlobalRemoteQuestion } from '../src/state/agentHubFsm';
 import { lookupPendingCount, stabilizePendingCounts } from '../src/state/useVisibleApprovals';
@@ -427,5 +430,135 @@ describe('Sidebar tab-scoped agent counts, visible batch actions & promotion-sta
     const selected = new Set([conversationSelectionKey(cand), conversationSelectionKey(noProvider)]);
     const picked = pickVisibleBatchItems([promoted, noProvider], selected);
     expect(picked.map((it) => it.key)).toEqual([promoted.key, noProvider.key]);
+  });
+});
+
+describe('Sidebar loading gate scoped to hydrating runners', () => {
+  it('tracks active hydrating runner IDs across beginAttempt, finishAttempt (success/failure/stale), and clear', () => {
+    const snapshots: string[][] = [];
+    const tracker = createRunnerHelloTracker(1_500, 20_000, (ids) => {
+      snapshots.push([...ids].sort());
+    });
+    expect(tracker.activeRunnerIds().size).toBe(0);
+
+    const a1 = tracker.beginAttempt('ws-a', 10_000);
+    expect(a1.allowed).toBe(true);
+    expect([...tracker.activeRunnerIds()]).toEqual(['ws-a']);
+
+    // Forced retry replaces token for same runner without duplicate membership notification
+    const a2 = tracker.beginAttempt('ws-a', 10_100, true);
+    expect(a2.allowed).toBe(true);
+    expect(snapshots).toHaveLength(1);
+
+    // Stale token finish must not clear active runner
+    if (a1.allowed) expect(tracker.finishAttempt('ws-a', a1.token, false, 10_200)).toBe(false);
+    expect(tracker.activeRunnerIds().has('ws-a')).toBe(true);
+
+    // Latest token failure removes runner so sidebar can fall back to empty state instead of hanging
+    if (a2.allowed) expect(tracker.finishAttempt('ws-a', a2.token, false, 10_300)).toBe(true);
+    expect(tracker.activeRunnerIds().size).toBe(0);
+
+    // clear() resets active runner set
+    const b1 = tracker.beginAttempt('ws-b', 12_000);
+    expect(b1.allowed).toBe(true);
+    expect(tracker.activeRunnerIds().has('ws-b')).toBe(true);
+    tracker.clear();
+    expect(tracker.activeRunnerIds().size).toBe(0);
+    expect(snapshots).toEqual([['ws-a'], [], ['ws-b'], []]);
+  });
+
+  it('scopes isSidebarScopeHydrating to selected device, online status, tab, and LOCAL_DEVICE', () => {
+    const wsA = makeRunner('ws-a', 'Workstation A');
+    const wsB = { ...makeRunner('ws-b', 'Workstation B'), hasFullDiscovery: false, discoveryPending: false };
+    const wsOffline = { ...makeRunner('ws-off', 'Offline WS'), online: false, discoveryPending: true };
+    const localPending = { ...makeRunner('local-1', 'This device'), localDirect: true, discoveryPending: true };
+    const hydrating = new Set(['ws-b', 'ws-off']);
+
+    // Per-device remote hydration: ws-b hydrates, ws-a does not
+    expect(isSidebarScopeHydrating({ loading: false, device: 'ws-b', runners: [wsA, wsB], hydratingRunnerIds: hydrating })).toBe(true);
+    expect(isSidebarScopeHydrating({ loading: false, device: 'ws-a', runners: [wsA, wsB], hydratingRunnerIds: hydrating })).toBe(false);
+
+    // All-device empty hydration picks up online hydrating remote runner
+    expect(isSidebarScopeHydrating({ loading: false, device: 'all', runners: [wsA, wsB], hydratingRunnerIds: hydrating })).toBe(true);
+
+    // Failed /hello fallback: once ws-b is removed from hydratingRunnerIds, hydrating exits
+    expect(isSidebarScopeHydrating({ loading: false, device: 'ws-b', runners: [wsA, wsB], hydratingRunnerIds: new Set() })).toBe(false);
+    expect(isSidebarScopeHydrating({ loading: false, device: 'all', runners: [wsA, wsB], hydratingRunnerIds: new Set() })).toBe(false);
+
+    // Offline runners never trigger syncing shimmer
+    expect(isSidebarScopeHydrating({ loading: true, device: 'ws-off', runners: [wsOffline], hydratingRunnerIds: hydrating })).toBe(false);
+    expect(isSidebarScopeHydrating({ loading: false, device: 'all', runners: [wsOffline], hydratingRunnerIds: hydrating })).toBe(false);
+
+    // Archived and pinned tabs never trigger syncing shimmer
+    expect(isSidebarScopeHydrating({ loading: true, device: 'ws-b', runners: [wsB], hydratingRunnerIds: hydrating, showArchived: true })).toBe(false);
+    expect(isSidebarScopeHydrating({ loading: true, device: 'ws-b', runners: [wsB], hydratingRunnerIds: hydrating, showPinned: true })).toBe(false);
+
+    // LOCAL_DEVICE without a hydrating local runner never triggers remote shimmer
+    expect(isSidebarScopeHydrating({ loading: true, device: LOCAL_DEVICE, runners: [wsB], hydratingRunnerIds: hydrating })).toBe(false);
+    expect(isSidebarScopeHydrating({ loading: false, device: LOCAL_DEVICE, runners: [localPending, wsB] })).toBe(true);
+  });
+
+  it('renders syncing shimmer during empty remote hydration, keeps loaded sessions visible, and falls back after /hello settles', () => {
+    const wsA = makeRunner('ws-a', 'Workstation A');
+    const wsB = { ...makeRunner('ws-b', 'Workstation B'), hasFullDiscovery: false, discoveryPending: false };
+    const wsOffline = { ...makeRunner('ws-off', 'Offline WS'), online: false };
+    const sessionA = makeSession({ runnerId: 'ws-a', hubSessionId: 'hub-a', title: 'Loaded Session A' });
+
+    const renderPanel = (hubOverrides: Partial<AgentHubGlobalStore>, storeOverrides: Partial<OsmatProductStore> = {}) =>
+      renderToStaticMarkup(
+        createElement(I18nProvider, { locale: 'en', setLocale: () => {} },
+          createElement(SidebarAgentHubPanel, {
+            store: { ...makeStubStore(), ...storeOverrides } as OsmatProductStore,
+            agentHub: {
+              configured: true,
+              loading: false,
+              error: '',
+              runners: [wsB],
+              onlineRunners: [wsB],
+              sessions: [],
+              activeTarget: null,
+              activeSession: null,
+              allPendingApprovals: [],
+              allPendingQuestions: [],
+              pendingCountForSession: () => 0,
+              selectRemoteSession: () => {},
+              resumeCandidate: async () => {},
+              ...hubOverrides,
+            } as unknown as AgentHubGlobalStore,
+            isMobile: false,
+          })),
+      );
+
+    // 1. All-device empty hydration with online remote runner hydrating -> shows syncing shimmer
+    const hydratingEmptyHtml = renderPanel({ hydratingRunnerIds: new Set(['ws-b']) });
+    expect(hydratingEmptyHtml).toContain('ah-sb-loading-hint');
+    expect(hydratingEmptyHtml).toContain('Loading workstation sessions');
+    expect(hydratingEmptyHtml).not.toContain('No conversations yet');
+
+    // 2. Failed /hello fallback -> hydratingRunnerIds cleared -> shows emptySessions
+    const settledEmptyHtml = renderPanel({ hydratingRunnerIds: new Set() });
+    expect(settledEmptyHtml).not.toContain('ah-sb-loading-hint');
+    expect(settledEmptyHtml).toContain('No conversations yet');
+
+    // 3. Offline runner never triggers syncing shimmer
+    const offlineHtml = renderPanel({ runners: [wsOffline], onlineRunners: [], hydratingRunnerIds: new Set(['ws-off']) });
+    expect(offlineHtml).not.toContain('ah-sb-loading-hint');
+    expect(offlineHtml).toContain('No conversations yet');
+
+    // 4. Already loaded sessions stay visible while another online runner is still hydrating
+    const loadedHtml = renderPanel({
+      runners: [wsA, wsB],
+      onlineRunners: [wsA, wsB],
+      sessions: [sessionA],
+      hydratingRunnerIds: new Set(['ws-b']),
+    });
+    expect(loadedHtml).toContain('Loaded Session A');
+    expect(loadedHtml).not.toContain('ah-sb-loading-hint');
+
+    // 5. Archived and pinned tabs never trigger syncing shimmer
+    const archivedHtml = renderPanel({ hydratingRunnerIds: new Set(['ws-b']) }, { sessionFilter: 'archived' });
+    const pinnedHtml = renderPanel({ hydratingRunnerIds: new Set(['ws-b']) }, { sessionFilter: 'pinned' });
+    expect(archivedHtml).not.toContain('ah-sb-loading-hint');
+    expect(pinnedHtml).not.toContain('ah-sb-loading-hint');
   });
 });

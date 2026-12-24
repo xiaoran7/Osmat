@@ -4,6 +4,7 @@
  * and actionable auth-expired / rate-limit feedback across `401`, `403`, `429`, and `5xx`.
  * Author: Tanner
  */
+import { DEFAULT_RETRY_AFTER_CAP_MS } from '@osmat/plugins';
 import type { RemoteSessionInfo, RemoteSessionsSnapshot } from '../lib/agenthubRemoteFold';
 import { isAnyLiveExecutionState } from '../lib/agenthubSessionTree';
 
@@ -15,6 +16,7 @@ export interface RemoteGatewayStatus {
   error?: string;
   message?: string;
   authError?: boolean;
+  retryAfterMs?: number;
 }
 
 type SessionList = Pick<RemoteSessionsSnapshot, 'cursor' | 'runners' | 'sessions'>;
@@ -77,12 +79,18 @@ export function parseSnapshotGateway(raw: Record<string, unknown>): RemoteGatewa
       : status === 401 || status === 403
         ? true
         : undefined;
+    const retryAfterMs = typeof raw.gateway_retry_after_ms === 'number'
+      && Number.isFinite(raw.gateway_retry_after_ms)
+      && raw.gateway_retry_after_ms >= 0
+      ? Math.min(DEFAULT_RETRY_AFTER_CAP_MS, Math.round(raw.gateway_retry_after_ms))
+      : undefined;
     return {
       state: 'unavailable',
       ...(status !== undefined ? { status } : {}),
       ...(error !== undefined ? { error } : {}),
       ...(message !== undefined ? { message } : {}),
       ...(authError !== undefined ? { authError } : {}),
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     };
   }
   if (raw.has_more === true || raw.truncated === true) return { state: 'partial' };
@@ -108,7 +116,11 @@ export function formatGatewayFeedbackMessage(gateway: RemoteGatewayStatus, fallb
   }
   if (isGatewayRateLimited(gateway)) {
     const status = gateway.status ?? 429;
-    return `AgentHub 网关请求过于频繁，正在退避重试 (HTTP ${status}${codePart})${detailPart}`;
+    const waitSec = typeof gateway.retryAfterMs === 'number' && gateway.retryAfterMs > 0
+      ? Math.max(1, Math.ceil(gateway.retryAfterMs / 1000))
+      : 0;
+    const waitPart = waitSec > 0 ? `，约 ${waitSec} 秒后自动重试` : '，正在退避重试';
+    return `AgentHub 网关请求过于频繁${waitPart} (HTTP ${status}${codePart})${detailPart}`;
   }
   if (gateway.message) {
     return gateway.status ? `${gateway.message} (HTTP ${gateway.status})` : gateway.message;
@@ -131,6 +143,7 @@ export interface GatewaySnapshotFeedbackResult {
   pending: boolean;
   offline: boolean;
   authError: boolean;
+  retryAfterMs?: number;
   nextBackoffAttempt: number;
   nextError: string | null;
   nextGlobalCursor: number;
@@ -161,6 +174,7 @@ export function resolveGatewaySnapshotFeedback(
       pending: false,
       offline: true,
       authError: isGatewayAuthError(gateway),
+      ...(gateway.retryAfterMs !== undefined ? { retryAfterMs: gateway.retryAfterMs } : {}),
       nextBackoffAttempt: currentBackoffAttempt + 1,
       nextError: formatGatewayFeedbackMessage(gateway, error),
       nextGlobalCursor: currentGlobalCursor,

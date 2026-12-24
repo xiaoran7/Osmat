@@ -15,6 +15,7 @@ import {
   symlinkSync,
   unlinkSync,
 } from 'node:fs';
+import { access } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import type {
   FileChangeLedgerEntry,
@@ -102,6 +103,63 @@ export function parseNumstatTotals(raw: string): { additions: number; deletions:
     if (Number.isFinite(delN)) deletions += delN;
   }
   return { additions, deletions };
+}
+
+export function parseNumstatZ(raw: string): { files: string[]; additions: number; deletions: number } {
+  const files: string[] = [];
+  let additions = 0;
+  let deletions = 0;
+  for (const entry of raw.split('\0')) {
+    if (!entry) continue;
+    const firstTab = entry.indexOf('\t');
+    if (firstTab === -1) continue;
+    const secondTab = entry.indexOf('\t', firstTab + 1);
+    if (secondTab === -1) continue;
+    const addN = Number.parseInt(entry.slice(0, firstTab), 10);
+    const delN = Number.parseInt(entry.slice(firstTab + 1, secondTab), 10);
+    if (Number.isFinite(addN)) additions += addN;
+    if (Number.isFinite(delN)) deletions += delN;
+    const filePath = entry.slice(secondTab + 1);
+    if (filePath) files.push(filePath);
+  }
+  return { files, additions, deletions };
+}
+
+export function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(Math.floor(concurrency) || 1, items.length));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  let failed = false;
+
+  const worker = async (): Promise<void> => {
+    while (!failed) {
+      const idx = nextIndex;
+      if (idx >= items.length) return;
+      nextIndex += 1;
+      try {
+        results[idx] = await fn(items[idx]!, idx);
+      } catch (err) {
+        failed = true;
+        throw err;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: limit }, () => worker()));
+  return results;
 }
 
 export function sanitizeBranchSlug(raw: string): string {
@@ -310,4 +368,118 @@ export function rowToSlot(row: Record<string, unknown>): WorktreeSlotRecord {
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
+}
+
+export type SlotProbeResult =
+  | { kind: 'missing'; slot: WorktreeSlotRecord }
+  | {
+      kind: 'inspected';
+      slot: WorktreeSlotRecord;
+      changedFiles: string[];
+      additions: number;
+      deletions: number;
+      changed: boolean;
+    };
+
+async function pathExistsAsync(targetPath: string): Promise<boolean> {
+  try {
+    await access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function probeSlotChanges(slot: WorktreeSlotRecord): Promise<SlotProbeResult> {
+  if (!(await pathExistsAsync(slot.worktreePath))) {
+    return { kind: 'missing', slot };
+  }
+
+  const [porcelain, numstatCommit, numstatWork] = await Promise.all([
+    execGit(slot.worktreePath, ['status', '--porcelain=v1', '-z', '--untracked-files=all']),
+    execGit(slot.worktreePath, ['diff', '--numstat', '--no-renames', '-z', `${slot.baseBranch}...HEAD`]),
+    execGit(slot.worktreePath, ['diff', '--numstat', 'HEAD']),
+  ]);
+
+  const failed = [porcelain, numstatCommit, numstatWork].find((result) => !result.ok);
+  if (failed) throw new Error(failed.stderr.trim());
+  const cStat = parseNumstatZ(numstatCommit.stdout);
+  const files = new Set(cStat.files);
+  for (const f of parsePorcelainPaths(porcelain.stdout)) {
+    if (slot.linkedNodeModules && (f === 'node_modules' || f.startsWith('node_modules/'))) continue;
+    files.add(f);
+  }
+  const wTot = parseNumstatTotals(numstatWork.stdout);
+  const changedFiles = Array.from(files).sort();
+  const additions = cStat.additions + wTot.additions;
+  const deletions = cStat.deletions + wTot.deletions;
+  const changed =
+    additions !== slot.additions ||
+    deletions !== slot.deletions ||
+    !sameStringArray(changedFiles, slot.changedFiles);
+  return { kind: 'inspected', slot, changedFiles, additions, deletions, changed };
+}
+
+function selectSlotById(db: SqliteDatabaseLike, slotId: string): WorktreeSlotRecord | null {
+  const row = db.prepare('SELECT * FROM worktree_slots WHERE slot_id = ?').get(slotId);
+  return row ? rowToSlot(row) : null;
+}
+
+export function applySlotProbeUpdates(
+  db: SqliteDatabaseLike,
+  probes: readonly SlotProbeResult[],
+  opts?: { readUnchanged?: boolean; batch?: boolean },
+): WorktreeSlotRecord[] {
+  if (!probes.some((p) => p.kind === 'missing' || p.changed)) {
+    return opts?.readUnchanged ? probes.map((p) => selectSlotById(db, p.slot.slotId) ?? p.slot) : probes.map((p) => p.slot);
+  }
+  const nowIso = new Date().toISOString();
+  const markRemovedStmt = db.prepare(
+    "UPDATE worktree_slots SET status = 'removed', updated_at = ? WHERE slot_id = ? AND status NOT IN ('merged', 'removed')",
+  );
+  const updateStatsStmt = db.prepare(
+    "UPDATE worktree_slots SET changed_files_json = ?, additions = ?, deletions = ?, updated_at = ? WHERE slot_id = ? AND status NOT IN ('merged', 'removed')",
+  );
+  const results = new Array<WorktreeSlotRecord>(probes.length);
+
+  const runUpdates = () => {
+    for (let i = 0; i < probes.length; i += 1) {
+      const probe = probes[i]!;
+      if (probe.kind === 'missing') {
+        const res = markRemovedStmt.run(nowIso, probe.slot.slotId);
+        results[i] =
+          Number(res.changes ?? 0) > 0
+            ? { ...probe.slot, status: 'removed', updatedAt: nowIso }
+            : (selectSlotById(db, probe.slot.slotId) ?? { ...probe.slot, status: probe.slot.status === 'merged' ? 'merged' : 'removed' });
+      } else if (!probe.changed) {
+        results[i] = opts?.readUnchanged ? (selectSlotById(db, probe.slot.slotId) ?? probe.slot) : probe.slot;
+      } else {
+        const res = updateStatsStmt.run(
+          JSON.stringify(probe.changedFiles),
+          probe.additions,
+          probe.deletions,
+          nowIso,
+          probe.slot.slotId,
+        );
+        results[i] =
+          Number(res.changes ?? 0) > 0
+            ? { ...probe.slot, changedFiles: probe.changedFiles, additions: probe.additions, deletions: probe.deletions, updatedAt: nowIso }
+            : (selectSlotById(db, probe.slot.slotId) ?? { ...probe.slot, changedFiles: probe.changedFiles, additions: probe.additions, deletions: probe.deletions });
+      }
+    }
+  };
+
+  if (opts?.batch) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      runUpdates();
+      db.exec('COMMIT');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+  } else {
+    runUpdates();
+  }
+  return results;
 }
