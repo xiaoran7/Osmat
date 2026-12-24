@@ -223,6 +223,7 @@
 .remote-runner-status { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--remote-secondary); }
 .remote-status-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--remote-muted); }
 .remote-status-dot.online { background: var(--remote-green); box-shadow: 0 0 0 3px rgba(31, 122, 90, 0.16); }
+.remote-status-dot.warn { background: var(--warn-ink, var(--remote-amber)); box-shadow: 0 0 0 3px color-mix(in oklab, var(--warn-ink, var(--remote-amber)) 20%, transparent); }
 .remote-insights-entry-btn {
   margin-left: auto; min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid var(--remote-line);
   background: var(--remote-surface); color: var(--cds-clay-ink); font-size: 11.5px; font-weight: 600; cursor: pointer;

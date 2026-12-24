@@ -109,8 +109,12 @@ export const DovetStage = memo(function DovetStage({
   const [submission, setSubmission] = useState(0);
   const [search, setSearch] = useState('');
   const [dragging, setDragging] = useState(false);
-  const [copiedId, setCopiedId] = useState<number | null>(null);
-  const [pullingId, setPullingId] = useState<number | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [pullingId, setPullingId] = useState<string | null>(null);
+  const messageKey = useCallback(
+    (item: DovetMessageItem) => `${dovetPlugin.serviceRevision}:${item.room}:${item.id}`,
+    [dovetPlugin.serviceRevision],
+  );
   const [createOpen, setCreateOpen] = useState(false);
   const [lightboxItem, setLightboxItem] = useState<DovetMessageItem | null>(null);
   const [confirmDeleteRoom, setConfirmDeleteRoom] = useState<string | null>(null);
@@ -273,7 +277,8 @@ export const DovetStage = memo(function DovetStage({
       onBringToChat(label, (item.text ?? '').slice(0, 1200));
       return;
     }
-    setPullingId(item.id);
+    const itemKey = messageKey(item);
+    setPullingId(itemKey);
     try {
       const pulled = await dovetPlugin.pullMessageToWorkspace({
         messageId: item.id,
@@ -292,9 +297,9 @@ export const DovetStage = memo(function DovetStage({
           : `已拉取「${pulled.fileName}」到工作区 ${pulled.relativePath}，可直接提问`,
       );
     } finally {
-      setPullingId(null);
+      setPullingId((cur) => (cur === itemKey ? null : cur));
     }
-  }, [dovetPlugin, onBringToChat, store, isEn]);
+  }, [dovetPlugin, messageKey, onBringToChat, store, isEn]);
 
   const statusText =
     dovetPlugin.streamState === 'live'
@@ -457,10 +462,11 @@ export const DovetStage = memo(function DovetStage({
               const previewSrc = isImage && item.cache && item.name ? buildDovetFileProxyUrl(item.cache, item.name, false) : '';
               const downloadUrl = item.cache && item.name ? buildDovetFileProxyUrl(item.cache, item.name, true) : '';
               const tone = resolveSenderTone(item.sender);
-              const pulling = pullingId === item.id;
+              const itemKey = messageKey(item);
+              const pulling = pullingId === itemKey;
 
               return (
-                <article key={`${activeRoom}:${item.id}`} data-message-id={item.id} className={`dovet-msg-card${isSelf ? ' is-self' : ''}`}>
+                <article key={itemKey} data-message-id={item.id} className={`dovet-msg-card${isSelf ? ' is-self' : ''}`}>
                   <header className="dovet-msg-head">
                     <span className={`dovet-sender-pill is-${tone}`}>{resolveSenderLabel(item)}</span>
                     {item.meta?.summary ? <span className="dovet-meta-chip">{item.meta.summary}</span> : null}
@@ -514,13 +520,13 @@ export const DovetStage = memo(function DovetStage({
                         onClick={() =>
                           void copyTextUniversal(item.text ?? '').then((ok) => {
                             if (!ok) return;
-                            setCopiedId(item.id);
-                            window.setTimeout(() => setCopiedId((cur) => (cur === item.id ? null : cur)), 1500);
+                            setCopiedId(itemKey);
+                            window.setTimeout(() => setCopiedId((cur) => (cur === itemKey ? null : cur)), 1500);
                           })
                         }
                       >
-                        {copiedId === item.id ? <IconCheck size={13} /> : <IconCopy size={13} />}
-                        <span>{copiedId === item.id ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy' : '复制')}</span>
+                        {copiedId === itemKey ? <IconCheck size={13} /> : <IconCopy size={13} />}
+                        <span>{copiedId === itemKey ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy' : '复制')}</span>
                       </button>
                     ) : downloadUrl ? (
                       <a className="dovet-act-btn" href={downloadUrl} download={item.name}>

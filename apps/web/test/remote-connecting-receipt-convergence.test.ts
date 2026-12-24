@@ -6,8 +6,8 @@ import { deriveAgentHubSessionStatus } from '../src/lib/agenthubSessionTree';
 import {
   applyDispatchOutcomeToOptimisticPrompt,
   executeUnknownOutcomeRetry,
-  reconcileUnknownCandidateConnect,
 } from '../src/lib/remoteCommandRetry';
+import { reconcileUnknownCandidateConnect } from '../src/lib/remoteCandidateConnect';
 import {
   buildConnectingSessionPlaceholder,
   includePendingLaunches,

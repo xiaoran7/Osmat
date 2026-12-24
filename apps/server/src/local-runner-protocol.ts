@@ -230,7 +230,10 @@ export function translateLocalEventsResponse(
     typeof unwrapped?.cursor === 'number' && Number.isFinite(unwrapped.cursor)
       ? unwrapped.cursor
       : afterCursor;
-  const hasMore = unwrapped?.has_more === true || (clampedLimit > 0 && rawEvents.length >= clampedLimit);
+  const hasMore =
+    typeof unwrapped?.has_more === 'boolean'
+      ? unwrapped.has_more
+      : clampedLimit > 0 && rawEvents.length >= clampedLimit;
   return {
     handled: true,
     status: 200,

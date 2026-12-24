@@ -9,6 +9,13 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { useI18n } from '../i18n/messages';
 import {
+  resolveNotificationChannelStatus,
+  resolveNtfyInvalidUrlToast,
+  resolveNtfySaveToast,
+  resolveTestAlertFallbackToast,
+  validateNtfyServerUrl,
+} from '../state/notificationValidation';
+import {
   dispatchOsmatNotification,
   ensureNotificationPermission,
   hasAndroidNotificationBridge,
@@ -24,10 +31,8 @@ import type { OsmatProductStore } from '../types/product';
 import { isMobilePlatformContext, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import {
   IconAlertFence,
-  IconArrowLeft,
   IconBell,
   IconChat,
-  IconCheck,
   IconPhone,
   IconSend,
   IconShieldKey,
@@ -41,6 +46,7 @@ import {
 } from './Primitives';
 import { SettingsFcmPushPanel } from './SettingsFcmPushPanel';
 import { SettingsKeepAliveSubPanel } from './SettingsKeepAliveSubPanel';
+import { SettingsNtfySubPanel } from './SettingsNtfySubPanel';
 
 export function SettingsNotificationsPanel({
   store,
@@ -119,6 +125,9 @@ export function SettingsNotificationsPanel({
           },
         }));
         syncNativeAlertsEnabled(true);
+        if (store.connectionMode === 'server-hub') {
+          void store.updateSettings({ notificationsEnabled: true });
+        }
         store.pushToast(isEn ? 'Notification permission granted & enabled' : '已获取通知权限并开启通知');
       } else if (next === 'blocked' || next === 'prompt') {
         pendingEnableFieldRef.current = null;
@@ -171,6 +180,9 @@ export function SettingsNotificationsPanel({
       pendingEnableFieldRef.current = null;
       updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, enabled: false } }));
       syncNativeAlertsEnabled(false);
+      if (store.connectionMode === 'server-hub') {
+        void store.updateSettings({ notificationsEnabled: false });
+      }
       store.pushToast(
         inTauriDesktop
           ? (isEn ? 'Desktop alerts paused' : '已暂停桌面提醒')
@@ -180,6 +192,9 @@ export function SettingsNotificationsPanel({
     }
     if (inTauriDesktop) {
       updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, enabled: true } }));
+      if (store.connectionMode === 'server-hub') {
+        void store.updateSettings({ notificationsEnabled: true });
+      }
       store.pushToast(isEn ? 'Desktop alerts enabled' : '已开启桌面提醒');
       return;
     }
@@ -190,6 +205,9 @@ export function SettingsNotificationsPanel({
       pendingEnableFieldRef.current = null;
       updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, enabled: true } }));
       syncNativeAlertsEnabled(true);
+      if (store.connectionMode === 'server-hub') {
+        void store.updateSettings({ notificationsEnabled: true });
+      }
       store.pushToast(isEn ? 'Notifications enabled' : '已开启通知');
       return;
     }
@@ -230,6 +248,9 @@ export function SettingsNotificationsPanel({
     if (inTauriDesktop || readNotificationPermissionState() === 'granted') {
       updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, enabled: true, [field]: true } }));
       syncNativeAlertsEnabled(true);
+      if (store.connectionMode === 'server-hub') {
+        void store.updateSettings({ notificationsEnabled: true });
+      }
       return;
     }
     const res = await requestNotificationPermissionAction();
@@ -238,6 +259,9 @@ export function SettingsNotificationsPanel({
     if (res === 'granted' || fresh === 'granted') {
       updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, enabled: true, [field]: true } }));
       syncNativeAlertsEnabled(true);
+      if (store.connectionMode === 'server-hub') {
+        void store.updateSettings({ notificationsEnabled: true });
+      }
     } else if (res === 'pending') {
       pendingEnableFieldRef.current = field;
     } else {
@@ -272,38 +296,47 @@ export function SettingsNotificationsPanel({
 
   const handleSaveNtfy = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    const validated = validateNtfyServerUrl(ntfyServerDraft);
+    if (!validated.ok) {
+      store.pushToast(resolveNtfyInvalidUrlToast(isEn));
+      return;
+    }
     const cleanTopic = ntfyTopicDraft.trim();
     const hadTopicBefore = Boolean(prefs.notifications.ntfyTopic.trim());
+    const nextEnabled = cleanTopic ? (hadTopicBefore ? prefs.notifications.ntfyEnabled : true) : false;
     setNtfyDirty(false);
     updateUiPrefs((p) => ({
       ...p,
       notifications: {
         ...p.notifications,
-        ntfyServer: ntfyServerDraft.trim() || 'https://ntfy.sh',
+        ntfyServer: validated.normalizedUrl,
         ntfyTopic: cleanTopic,
         ntfyToken: ntfyTokenDraft.trim(),
-        ntfyEnabled: cleanTopic ? (hadTopicBefore ? p.notifications.ntfyEnabled : true) : false,
+        ntfyEnabled: nextEnabled,
       },
     }));
-    store.pushToast(
-      cleanTopic
-        ? (isEn ? 'Push notification settings saved & enabled' : '已保存并开启 ntfy 远程推送')
-        : (isEn ? 'Cleared ntfy topic' : '已清除 ntfy 推送配置'),
-    );
+    store.pushToast(resolveNtfySaveToast({ cleanTopic, nextEnabled, isEn }));
   };
 
   const handleSendTestPush = async () => {
     if (busyRef.current) return;
+    const cleanTopic = ntfyTopicDraft.trim();
+    const shouldTestNtfy = Boolean(prefs.notifications.ntfyEnabled && cleanTopic);
+    const validatedServer = shouldTestNtfy ? validateNtfyServerUrl(ntfyServerDraft) : null;
+    if (validatedServer && !validatedServer.ok) {
+      store.pushToast(resolveNtfyInvalidUrlToast(isEn));
+      return;
+    }
     busyRef.current = true;
     setBusy(true);
     try {
       await ensureNotificationPermission();
       const nextNotif = {
         ...prefs.notifications,
-        ntfyServer: ntfyServerDraft.trim() || 'https://ntfy.sh',
-        ntfyTopic: ntfyTopicDraft.trim(),
+        ntfyServer: validatedServer && validatedServer.ok ? validatedServer.normalizedUrl : prefs.notifications.ntfyServer,
+        ntfyTopic: cleanTopic,
         ntfyToken: ntfyTokenDraft.trim(),
-        ntfyEnabled: Boolean(ntfyTopicDraft.trim()),
+        ntfyEnabled: prefs.notifications.ntfyEnabled,
       };
       const res = await dispatchOsmatNotification(
         isEn ? 'Osmat Test Alert' : 'Osmat 测试提醒',
@@ -316,7 +349,7 @@ export function SettingsNotificationsPanel({
       else if (res.localShown && res.ntfyError) store.pushToast(isEn ? `Local shown, ntfy failed (${res.ntfyError})` : `本机提醒已送达，但 ntfy 失败（${res.ntfyError}）`);
       else if (res.localShown) store.pushToast(isEn ? 'Test alert delivered' : '已发送测试提醒');
       else if (res.ntfyError) store.pushToast(isEn ? `ntfy failed: ${res.ntfyError}` : `ntfy 推送失败：${res.ntfyError}`);
-      else store.pushToast(isEn ? 'Allow browser notifications first' : '请先在浏览器权限中允许通知');
+      else store.pushToast(resolveTestAlertFallbackToast({ inTauriDesktop, showMobileOnly, isEn }));
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -401,93 +434,58 @@ export function SettingsNotificationsPanel({
 
   if (subView === 'ntfy') {
     return (
-      <div className="settings-pane-stack">
-        <div className="settings-sub-back-bar">
-          <button type="button" className="btn btn-compact btn-subtle" onClick={() => setSubView('main')}>
-            <IconArrowLeft size={14} />
-            <span>{isEn ? 'Back to Notifications' : '返回通知与提醒'}</span>
-          </button>
-          <strong>{t.rowNtfy}</strong>
-        </div>
-
-        <SettingsSection title={t.rowNtfy}>
-          <SettingsSwitchRow
-            title={isEn ? 'Enable ntfy Push' : '启用 ntfy 远程推送'}
-            detail={t.rowNtfyDetail}
-            checked={prefs.notifications.ntfyEnabled}
-            onChange={(on) => updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, ntfyEnabled: on } }))}
-          />
-          <SettingsDivider />
-          <form onSubmit={handleSaveNtfy} className="settings-inline-pad settings-inline-form">
-            <div className="settings-two-col">
-              <div className="settings-form-field">
-                <label htmlFor={`${baseId}-ntfy-srv`}>{isEn ? 'Server URL' : '推送服务地址'}</label>
-                <div className="field-shell">
-                  <input
-                    id={`${baseId}-ntfy-srv`}
-                    type="url"
-                    className="field-input mono"
-                    placeholder="https://ntfy.sh"
-                    value={ntfyServerDraft}
-                    onChange={(e) => {
-                      setNtfyServerDraft(e.target.value);
-                      setNtfyDirty(true);
-                    }}
-                  />
-                </div>
-              </div>
-              <div className="settings-form-field">
-                <label htmlFor={`${baseId}-ntfy-topic`}>{isEn ? 'Topic Name' : '订阅频道 (Topic)'}</label>
-                <div className="field-shell">
-                  <input
-                    id={`${baseId}-ntfy-topic`}
-                    type="text"
-                    className="field-input mono"
-                    placeholder={isEn ? 'e.g. osmat-alerts' : '例如 osmat-private-alerts'}
-                    value={ntfyTopicDraft}
-                    onChange={(e) => {
-                      setNtfyTopicDraft(e.target.value);
-                      setNtfyDirty(true);
-                    }}
-                  />
-                </div>
-              </div>
-            </div>
-            <div className="settings-form-field">
-              <label htmlFor={`${baseId}-ntfy-tok`}>{isEn ? 'Access Token (Optional)' : '访问令牌（可选）'}</label>
-              <div className="field-shell">
-                <input
-                  id={`${baseId}-ntfy-tok`}
-                  type="password"
-                  className="field-input mono"
-                  placeholder="tk_..."
-                  value={ntfyTokenDraft}
-                  onChange={(e) => {
-                    setNtfyTokenDraft(e.target.value);
-                    setNtfyDirty(true);
-                  }}
-                />
-              </div>
-            </div>
-            <div className="settings-inline-actions">
-              <button type="button" className="btn btn-compact btn-subtle" disabled={busy} onClick={() => void handleSendTestPush()}>
-                <IconSend size={13} />
-                <span>{isEn ? 'Send Test' : '发送测试通知'}</span>
-              </button>
-              <button type="submit" className="btn btn-compact btn-primary">
-                <IconCheck size={14} />
-                <span>{isEn ? 'Save Push Config' : '保存推送配置'}</span>
-              </button>
-            </div>
-          </form>
-        </SettingsSection>
-      </div>
+      <SettingsNtfySubPanel
+        baseId={baseId}
+        ntfyEnabled={prefs.notifications.ntfyEnabled}
+        ntfyServerDraft={ntfyServerDraft}
+        ntfyTopicDraft={ntfyTopicDraft}
+        ntfyTokenDraft={ntfyTokenDraft}
+        busy={busy}
+        onBack={() => setSubView('main')}
+        onToggleEnabled={(on) => {
+          if (!on) {
+            updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, ntfyEnabled: false } }));
+            return;
+          }
+          const candidateTopic = ntfyTopicDraft.trim() || prefs.notifications.ntfyTopic.trim();
+          if (!candidateTopic) {
+            store.pushToast(isEn ? 'Enter a topic name before enabling ntfy push' : '请先填写订阅频道 (Topic) 后再开启 ntfy 推送');
+            return;
+          }
+          const validated = validateNtfyServerUrl(ntfyServerDraft);
+          if (!validated.ok) {
+            store.pushToast(resolveNtfyInvalidUrlToast(isEn));
+            return;
+          }
+          setNtfyDirty(false);
+          updateUiPrefs((p) => ({
+            ...p,
+            notifications: {
+              ...p.notifications,
+              ntfyServer: validated.normalizedUrl,
+              ntfyTopic: candidateTopic,
+              ntfyToken: ntfyTokenDraft.trim(),
+              ntfyEnabled: true,
+            },
+          }));
+        }}
+        onChangeServer={(v) => { setNtfyServerDraft(v); setNtfyDirty(true); }}
+        onChangeTopic={(v) => { setNtfyTopicDraft(v); setNtfyDirty(true); }}
+        onChangeToken={(v) => { setNtfyTokenDraft(v); setNtfyDirty(true); }}
+        onSave={handleSaveNtfy}
+        onSendTest={() => void handleSendTestPush()}
+      />
     );
   }
 
-  const ntfyActive = prefs.notifications.ntfyEnabled && Boolean(prefs.notifications.ntfyTopic.trim());
+  const channelStatus = resolveNotificationChannelStatus(
+    prefs.notifications,
+    store.settings,
+    store.connectionMode === 'server-hub',
+  );
+  const { masterEnabled, ntfyConfigured, ntfyActive, fcmConfigured, fcmActive } = channelStatus;
   const effectivePermState: NotificationPermissionState = inTauriDesktop ? 'granted' : permState;
-  const masterNotifChecked = prefs.notifications.enabled !== false && (inTauriDesktop || effectivePermState === 'granted');
+  const masterNotifChecked = masterEnabled && (inTauriDesktop || effectivePermState === 'granted');
 
   const masterNotifDetail = inTauriDesktop
     ? (masterNotifChecked
@@ -737,8 +735,12 @@ export function SettingsNotificationsPanel({
                   ? 'WeChat-style non-persistent mobile alerts delivered directly via Firebase Cloud Messaging'
                   : '通过 Firebase Cloud Messaging 向手机发送非驻留弹窗通知（无需常驻后台通知栏）'
               }
-              value={prefs.notifications.fcmEnabled !== false ? (isEn ? 'Enabled' : '已开启') : (isEn ? 'Off' : '已关闭')}
-              badgeTone={prefs.notifications.fcmEnabled !== false ? 'ok' : 'muted'}
+              value={
+                fcmActive
+                  ? (isEn ? 'Enabled' : '已开启')
+                  : (fcmConfigured && !masterEnabled ? (isEn ? 'Paused' : '已暂停') : (isEn ? 'Off' : '已关闭'))
+              }
+              badgeTone={fcmActive ? 'ok' : 'muted'}
               onClick={() => setSubView('fcm')}
             />
             <SettingsDivider />
@@ -752,7 +754,11 @@ export function SettingsNotificationsPanel({
               ? t.rowNtfyDetail
               : (isEn ? 'Forward desktop alerts to your phone via ntfy when away from PC' : '离开电脑时，通过 ntfy 频道将任务提醒推送至手机')
           }
-          value={ntfyActive ? prefs.notifications.ntfyTopic.trim() : (isEn ? 'Off' : '未开启')}
+          value={
+            ntfyActive
+              ? prefs.notifications.ntfyTopic.trim()
+              : (ntfyConfigured && !masterEnabled ? (isEn ? 'Paused' : '已暂停') : (isEn ? 'Off' : '未开启'))
+          }
           badgeTone={ntfyActive ? 'ok' : 'muted'}
           onClick={() => setSubView('ntfy')}
         />

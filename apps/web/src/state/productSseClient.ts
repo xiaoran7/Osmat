@@ -65,6 +65,8 @@ export const DEFAULT_PRODUCT_SETTINGS: ProductSettingsState = {
   hasUpstreamApiKey: false, upstreamApiKeyMasked: '',
   sidebarPages: ['chat', 'terminal', 'prompts', 'devices'],
   smartPcActiveMute: true,
+  fcmEnabled: true,
+  notificationsEnabled: true,
 };
 
 export type NormalizedRunStreamEvent = RunStreamSseEvent & { runId?: string; finalText?: string };
@@ -224,6 +226,12 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
     smartPcActiveMute: typeof src.smartPcActiveMute === 'boolean'
       ? src.smartPcActiveMute
       : (typeof saved.smartPcActiveMute === 'boolean' ? saved.smartPcActiveMute : true),
+    fcmEnabled: typeof src.fcmEnabled === 'boolean'
+      ? src.fcmEnabled
+      : (typeof saved.fcmEnabled === 'boolean' ? saved.fcmEnabled : true),
+    notificationsEnabled: typeof src.notificationsEnabled === 'boolean'
+      ? src.notificationsEnabled
+      : (typeof saved.notificationsEnabled === 'boolean' ? saved.notificationsEnabled : true),
   };
 }
 
@@ -439,8 +447,11 @@ export function normalizeIncomingFrame(
       finalText: typeof raw.text === 'string' ? raw.text : undefined,
     });
   } else if (type === 'run_error') {
-    emit({ type: 'run_error', runId, sessionId, turn, message: String(raw.message ?? raw.error ?? 'Run failed.'),
-      ...(raw.aborted === true ? { aborted: true } : {}) });
+    emit({
+      type: 'run_error', runId, sessionId, turn, message: String(raw.message ?? raw.error ?? 'Run failed.'),
+      ...(typeof raw.code === 'string' && raw.code.trim() ? { code: raw.code.trim() } : {}),
+      ...(raw.aborted === true ? { aborted: true } : {}),
+    });
   }
 }
 

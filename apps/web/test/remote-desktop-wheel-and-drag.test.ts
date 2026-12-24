@@ -43,6 +43,7 @@ async function mountCanvasSurfaceHarness(initialProps: {
   let refIdx = 0;
   let stateIdx = 0;
   let effectIdx = 0;
+  let idIdx = 0;
   let imperativeHandle: Record<string, unknown> | null = null;
 
   const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
@@ -82,6 +83,7 @@ async function mountCanvasSurfaceHarness(initialProps: {
     const actual = await vi.importActual<typeof import('react')>('react');
     return {
       ...actual,
+      useId: () => `:rd-test-${idIdx++}:`,
       useRef: <T,>(init: T) => {
         const idx = refIdx++;
         if (!refs[idx]) refs[idx] = { current: init };
@@ -143,6 +145,7 @@ async function mountCanvasSurfaceHarness(initialProps: {
     refIdx = 0;
     stateIdx = 0;
     effectIdx = 0;
+    idIdx = 0;
     const tree = RemoteDesktopCanvasSurface(currentProps) as ReactElement<{ children: ReactElement[] }>;
     const children = Array.isArray(tree.props.children) ? tree.props.children : [tree.props.children];
     const canvasEl = children[0] as ReactElement<Record<string, (...args: unknown[]) => void>>;

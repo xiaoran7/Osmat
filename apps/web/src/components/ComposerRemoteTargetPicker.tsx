@@ -6,7 +6,7 @@
  *   and syncs Agent choices immediately into the composer bar with unmistakable feedback.
  * Author: Tanner
  */
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
 import {
@@ -18,9 +18,8 @@ import {
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
-import { isImeComposingEvent, resolveListboxNavigationIndex, usePortaledPopoverFocus } from '../utils/useAccessibleOverlay';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
-import { useComposerPopoverStyle } from './ComposerModelPopover';
+import { useComposerPopoverFocus, useComposerPopoverStyle } from './ComposerModelPopover';
 import {
   IconCheck,
   IconClose,
@@ -407,6 +406,8 @@ function unavailableReason(choice: RemoteAgentChoice, isEn: boolean) {
   return isEn ? 'Unavailable for new chats' : '暂时无法新建对话';
 }
 
+let remoteAgentListboxSeq = 0;
+
 export function ComposerRemoteAgentPopover({
   runners,
   localAgents,
@@ -420,6 +421,7 @@ export function ComposerRemoteAgentPopover({
   onSelectRemote,
   onSelectLocal,
   onOpenWorkstationSettings,
+  onClose,
 }: {
   runners: readonly RemoteRunnerInfo[];
   localAgents: OsmatProductStore['agents'];
@@ -433,19 +435,22 @@ export function ComposerRemoteAgentPopover({
   onSelectRemote: (runner: RemoteRunnerInfo, choice: RemoteAgentChoice) => void;
   onSelectLocal: (id: string) => void;
   onOpenWorkstationSettings?: () => void;
+  onClose?: () => void;
 }) {
-  const listboxId = useId();
-  const panelRef = useRef<HTMLDivElement | null>(null);
+  const listboxIdRef = useRef<string | null>(null);
+  if (!listboxIdRef.current) {
+    remoteAgentListboxSeq += 1;
+    listboxIdRef.current = `osmat-remote-agent-lb-${remoteAgentListboxSeq}`;
+  }
+  const listboxId = listboxIdRef.current;
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const boxStyle = useComposerPopoverStyle({ anchorRef, isMobile, desiredDesktopWidth: 298 });
-  usePortaledPopoverFocus({
+  useComposerPopoverFocus({
     open: true,
     ready: Boolean(boxStyle),
-    panelRef,
+    containerRef: popoverRef,
     triggerRef: anchorRef,
-    initialFocus: () =>
-      panelRef.current?.querySelector<HTMLElement>('[role="option"][aria-selected="true"]:not(:disabled)') ??
-      panelRef.current?.querySelector<HTMLElement>('[role="option"]:not(:disabled)') ??
-      panelRef.current,
+    onEscape: onClose,
   });
   const devices = [...runners].sort((left, right) =>
     Number(Boolean(right.localDirect)) - Number(Boolean(left.localDirect)) || Number(right.online) - Number(left.online));
@@ -458,19 +463,6 @@ export function ComposerRemoteAgentPopover({
   const emptyRunners = runnerGroups.filter((group) => group.choices.length === 0);
   const hasLocalOptions = !hideLocalAgents && localAgents.length > 0;
   const hasAnyOptions = hasLocalOptions || populatedRunners.length > 0;
-
-  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (isImeComposingEvent(event)) return;
-    const options = Array.from(panelRef.current?.querySelectorAll<HTMLElement>('[role="option"]:not(:disabled)') ?? []);
-    const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
-    const currentIdx = activeEl ? options.indexOf(activeEl) : -1;
-    const nextIdx = resolveListboxNavigationIndex(options.length, currentIdx, event.key);
-    if (nextIdx === null) return;
-    event.preventDefault();
-    const target = options[nextIdx];
-    target?.focus();
-    target?.scrollIntoView?.({ block: 'nearest' });
-  };
 
   const option = (id: string, label: string, reason: string | undefined, select: () => void, runnerId?: string) => {
     const selected = runnerId === currentRunnerId && currentAgentId === id;
@@ -488,14 +480,13 @@ export function ComposerRemoteAgentPopover({
 
   const panel = (
     <div
-      ref={panelRef}
+      ref={popoverRef}
       tabIndex={-1}
       data-composer-popover="remote-agent"
       className={`composer-model-popover composer-remote-agent-popover${typeof document !== 'undefined' ? ' is-portaled' : ''}`}
       style={boxStyle ?? (typeof document !== 'undefined' ? { position: 'fixed', left: 12, right: 12, bottom: 92, visibility: 'hidden' } : undefined)}
       role="dialog"
       aria-label={isEn ? 'Choose agent' : '选择 Agent'}
-      onKeyDown={handleKeyDown}
     >
       {hasAnyOptions ? (
         <div className="composer-tier-list" role="listbox" aria-label={isEn ? 'Choose agent' : '选择 Agent'}>
