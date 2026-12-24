@@ -469,4 +469,36 @@ class DovetGatewayClientTest {
             wsDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `clears stale authCode when serverUrl is cleared back to default origin unless new authCode is provided`() {
+        val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey())
+        val client = DovetGatewayClient(store, json)
+
+        // 1. Configure custom relay with authCode
+        client.saveConfig(
+            enabled = true,
+            serverUrl = "https://relay-a.example.com",
+            authCode = "relay-a-secret",
+        )
+        assertEquals("https://relay-a.example.com", client.getConfig().effectiveServerUrl())
+        assertEquals("relay-a-secret", client.getConfig().authCode)
+
+        // 2. Clearing serverUrl to "" resets to DEFAULT_SERVER_URL and MUST wipe stale authCode
+        client.saveConfig(serverUrl = "")
+        assertEquals(DovetGatewayClient.DEFAULT_SERVER_URL, client.getConfig().effectiveServerUrl())
+        assertEquals("", client.getConfig().authCode)
+        assertEquals(false, client.publicConfigJson()["hasAuthCode"]?.jsonPrimitive?.booleanOrNull)
+
+        // 3. Clearing serverUrl to "" WITH a new authCode stores the new authCode for default origin
+        client.saveConfig(serverUrl = "https://relay-b.example.com", authCode = "relay-b-secret")
+        client.saveConfig(serverUrl = "", authCode = "default-origin-secret")
+        assertEquals(DovetGatewayClient.DEFAULT_SERVER_URL, client.getConfig().effectiveServerUrl())
+        assertEquals("default-origin-secret", client.getConfig().authCode)
+
+        // 4. Switching from default origin to a custom relay without new authCode wipes default-origin authCode
+        client.saveConfig(serverUrl = "https://relay-c.example.com")
+        assertEquals("https://relay-c.example.com", client.getConfig().effectiveServerUrl())
+        assertEquals("", client.getConfig().authCode)
+    }
 }
