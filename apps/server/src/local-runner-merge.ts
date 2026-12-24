@@ -86,14 +86,13 @@ export function mergeRunnerWorkspaces(
   const seenIds = new Set<string>();
   const seenPaths = new Set<string>();
   const workspaceLabels: Record<string, string> = {};
+  const cloudLabelById = new Map<string, string>();
 
   if (cloudLabelsRaw) {
     for (const [id, label] of Object.entries(cloudLabelsRaw)) {
       const cleanId = id.trim();
       if (!cleanId || typeof label !== 'string') continue;
-      workspaceLabels[cleanId] = label;
-      const key = canonicalWorkspacePathKey(label);
-      if (key) seenPaths.add(key);
+      cloudLabelById.set(cleanId, label);
     }
   }
   for (const item of Array.isArray(cloudWorkspacesRaw) ? cloudWorkspacesRaw : []) {
@@ -102,6 +101,12 @@ export function mergeRunnerWorkspaces(
     if (!ws || seenIds.has(ws)) continue;
     seenIds.add(ws);
     workspaces.push(ws);
+    const cloudLabel = cloudLabelById.get(ws);
+    if (cloudLabel) {
+      workspaceLabels[ws] = cloudLabel;
+      const key = canonicalWorkspacePathKey(cloudLabel);
+      if (key) seenPaths.add(key);
+    }
     if (!isRemoteWorkspaceId(ws)) {
       const key = canonicalWorkspacePathKey(ws);
       if (key) seenPaths.add(key);
@@ -112,7 +117,11 @@ export function mergeRunnerWorkspaces(
     if (!ws) continue;
     const label = typeof localLabels[ws] === 'string' ? localLabels[ws] : '';
     if (seenIds.has(ws)) {
-      if (!workspaceLabels[ws] && label) workspaceLabels[ws] = label;
+      if (!workspaceLabels[ws] && label) {
+        workspaceLabels[ws] = label;
+        const labelKey = canonicalWorkspacePathKey(label);
+        if (labelKey) seenPaths.add(labelKey);
+      }
       continue;
     }
     const pathKey = canonicalWorkspacePathKey(label || (isRemoteWorkspaceId(ws) ? '' : ws));
