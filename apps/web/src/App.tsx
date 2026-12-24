@@ -15,7 +15,6 @@ import { RemoteDesktopOverlayHost } from './components/RemoteDesktopOverlayHost'
 import { SettingsLoadingShell } from './components/SettingsLoadingShell';
 import {
   applyOsmatTheme,
-  consumeTopOverlayBack,
   readStoredOsmatTheme,
   resolveOsmatTheme,
   type OsmatThemeMode,
@@ -36,7 +35,7 @@ import {
   writePersistedStageState,
   type PrimaryStageId,
 } from './utils/experienceContinuity';
-import { resolveGlobalShortcutAction } from './utils/globalShortcutGuard';
+import { useAppGlobalShortcuts } from './utils/useAppGlobalShortcuts';
 import { createHysteresisLatch, triggerTactileFeedback } from './utils/interactionPhysics';
 import {
   isMobilePlatformContext,
@@ -54,6 +53,7 @@ import {
   preloadCommandPalette,
   preloadContextSidebar,
   preloadDovetStage,
+  preloadKeyboardShortcuts,
   preloadMagpieStage,
   preloadSettingsPage,
   scheduleIdlePreloads,
@@ -78,6 +78,7 @@ const CommandPaletteModal = lazy(() =>
 const CheckpointsModal = lazy(() =>
   preloadCommandPalette().then((m) => ({ default: m.CheckpointsModal })),
 );
+const KeyboardShortcutsModal = lazy(() => preloadKeyboardShortcuts().then((m) => ({ default: m.KeyboardShortcutsModal })));
 const OsmatSettingsPage = lazy(() =>
   preloadSettingsPage().then((m) => ({ default: m.OsmatSettingsPage })),
 );
@@ -144,6 +145,7 @@ export function App() {
   const themeModeRef = useRef<OsmatThemeMode>(themeMode);
   themeModeRef.current = themeMode;
   const [composerFolded, setComposerFolded] = useState<boolean>(false);
+  const [shortcutsModalOpen, setShortcutsModalOpen] = useState<boolean>(false);
   const [settingsWarmed, setSettingsWarmed] = useState<boolean>(isSettingsChunkReady);
   const [dovetStageMounted, setDovetStageMounted] = useState<boolean>(() => initialStage.stage === 'dovet');
   const [magpieStageMounted, setMagpieStageMounted] = useState<boolean>(() => initialStage.stage === 'magpie');
@@ -414,74 +416,17 @@ export function App() {
   const { setFindInChatOpen } = store;
   useEffect(() => { setFindInChatOpen(false); }, [localChatId, setFindInChatOpen]);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      const s = storeRef.current;
-
-      if (event.key === 'Escape') {
-        if (event.defaultPrevented || event.isComposing) return;
-        if (consumeTopOverlayBack()) {
-          event.preventDefault();
-          return;
-        }
-        if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) {
-          return;
-        }
-        if (s.commandPaletteOpen) {
-          event.preventDefault();
-          s.setCommandPaletteOpen(false);
-        } else if (s.checkpointsModalOpen) {
-          event.preventDefault();
-          s.setCheckpointsModalOpen(false);
-        } else if (s.settingsOpen) {
-          event.preventDefault();
-          s.setSettingsOpen(false);
-        } else if (s.findInChatOpen) {
-          event.preventDefault();
-          s.setFindInChatOpen(false);
-        } else if ((isMobile || isCompactOverlay) && s.rightSidebarOpen) {
-          event.preventDefault();
-          if (s.rightSidebarTab !== 'overview') s.setRightSidebarTab('overview');
-          else s.setRightSidebarOpen(false);
-        } else if (isMobile && s.drawerOpen) {
-          event.preventDefault();
-          s.setDrawerOpen(false);
-        } else if (stageBackRef.current()) event.preventDefault();
-        return;
-      }
-
-      const action = resolveGlobalShortcutAction(event, {
-        settingsOpen: s.settingsOpen,
-        commandPaletteOpen: s.commandPaletteOpen,
-        checkpointsModalOpen: s.checkpointsModalOpen,
-        dovetEnabled: dovetEnabledRef.current,
-        hasLocalChat: Boolean(localChatId),
-      });
-      if (!action) return;
-
-      event.preventDefault();
-      if (action === 'toggle-command-palette') {
-        s.setCommandPaletteOpen(!s.commandPaletteOpen);
-      } else if (action === 'focus-sidebar-search') {
-        if (isMobile) s.setDrawerOpen(true);
-        else if (s.sidebarCollapsed) s.toggleSidebarCollapsed();
-        window.requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.ah-sb-search-box input')?.focus());
-      } else if (action === 'open-dovet') {
-        switchStageRef.current('dovet');
-        window.requestAnimationFrame(() => document.getElementById('osmat-main-content')?.focus({ preventScroll: true }));
-      } else if (action === 'toggle-left-sidebar') {
-        if (isMobile) s.setDrawerOpen(!s.drawerOpen);
-        else s.toggleSidebarCollapsed();
-      } else if (action === 'toggle-right-sidebar') {
-        s.setRightSidebarOpen(!s.rightSidebarOpen);
-      } else if (action === 'toggle-find-in-chat') {
-        s.setFindInChatOpen(!s.findInChatOpen);
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isCompactOverlay, isMobile, localChatId]);
+  useAppGlobalShortcuts({
+    storeRef,
+    switchStageRef,
+    stageBackRef,
+    dovetEnabledRef,
+    isCompactOverlay,
+    isMobile,
+    localChatId,
+    shortcutsModalOpen,
+    setShortcutsModalOpen,
+  });
 
   useTauriDesktopLifecycle(
     `${primaryStage}:${store.activeSessionId}:${store.sidebarCollapsed}:${store.rightSidebarOpen}:${store.settingsOpen}:${settingsWarmed}:${prefs.chat.zoomPct}`,
@@ -498,7 +443,7 @@ export function App() {
   }, [store, switchPrimaryStage]);
 
   const chatVisible = effectivePrimaryStage === 'local' && !store.settingsOpen && !store.commandPaletteOpen &&
-    !store.checkpointsModalOpen && !remoteDesktop.activeDesktopTarget && !remoteDesktop.detailTarget &&
+    !store.checkpointsModalOpen && !shortcutsModalOpen && !remoteDesktop.activeDesktopTarget && !remoteDesktop.detailTarget &&
     !(isMobile && (store.drawerOpen || store.rightSidebarOpen));
   const activeKey = agentHub.activeSession ? `ah:${agentHub.activeSession.runnerId}::${agentHub.activeSession.hubSessionId}` : localChatId ?? '';
   useAndroidPushAndDeepLink({
@@ -737,6 +682,7 @@ export function App() {
               onOpenSettingsRunner={() => openSettingsAt('plugins', 'runner')}
               onOpenRemoteSession={openRemoteSessionWithTransition}
               onToggleQuickTheme={toggleQuickTheme}
+              onOpenShortcuts={() => setShortcutsModalOpen(true)}
             />
           </Suspense>
         ) : null}
@@ -746,6 +692,12 @@ export function App() {
           </Suspense>
         ) : null}
       </div>
+
+      {shortcutsModalOpen ? (
+        <Suspense fallback={null}>
+          <KeyboardShortcutsModal open={shortcutsModalOpen} onClose={() => setShortcutsModalOpen(false)} />
+        </Suspense>
+      ) : null}
 
       {settingsWarmed || store.settingsOpen ? (
         <Suspense fallback={<SettingsLoadingShell open={store.settingsOpen} isMobile={isMobile} />}>
@@ -757,6 +709,7 @@ export function App() {
             dovetPlugin={dovetPlugin}
             remoteDesktop={remoteDesktop}
             onOpenDovetStage={() => switchPrimaryStage('dovet')}
+            onOpenShortcuts={() => setShortcutsModalOpen(true)}
             isMobile={isMobile}
             inTauriHost={inTauriHost}
             themeMode={themeMode}

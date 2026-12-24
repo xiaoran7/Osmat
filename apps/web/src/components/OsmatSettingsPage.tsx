@@ -68,6 +68,7 @@ export interface OsmatSettingsPageProps {
   dovetPlugin?: DovetPluginStore;
   remoteDesktop?: RemoteDesktopStore;
   onOpenDovetStage?: () => void;
+  onOpenShortcuts?: () => void;
   isMobile?: boolean;
   inTauriHost?: boolean;
   themeMode: OsmatThemeMode;
@@ -96,6 +97,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
   dovetPlugin,
   remoteDesktop,
   onOpenDovetStage,
+  onOpenShortcuts,
   isMobile = false,
   inTauriHost = isTauriDesktopHost(),
   themeMode,
@@ -298,7 +300,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
               label: t.secChat,
               summary: isEn ? 'Thinking, Tools & Drafts' : '思考过程 · 工具合并 · 草稿',
               icon: <IconChat size={16} />,
-              keywords: `${t.secChat} steer queue reasoning 思考过程 tool 工具合并 draft 草稿 代码换行`,
+              keywords: `${t.secChat} steer queue reasoning 思考过程 tool 工具合并 draft 草稿 代码换行 shortcuts 快捷键 keyboard 键盘`,
             },
             {
               id: 'notifications',
@@ -353,7 +355,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
         label: t.secChat,
         summary: isEn ? 'Thinking, Tools & Skills' : '思考过程 · 工具合并 · 技能',
         icon: <IconChat size={16} />,
-        keywords: `${t.secChat} steer queue reasoning 思考过程 tool 工具合并 上下文 压缩 compact context 技能 skills .osmat 配置 目录 代码换行`,
+        keywords: `${t.secChat} steer queue reasoning 思考过程 tool 工具合并 上下文 压缩 compact context 技能 skills .osmat 配置 目录 代码换行 shortcuts 快捷键 keyboard 键盘`,
       },
       {
         id: 'notifications',
@@ -436,6 +438,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
               settingsOpen={isOpen}
               isMobile={isMobile}
               draftEndpoint={activeDraftEndpoint}
+              onOpenShortcuts={onOpenShortcuts}
             />
           );
         case 'notifications':
@@ -512,6 +515,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
             settingsOpen={isOpen}
             isMobile={isMobile}
             draftEndpoint={activeDraftEndpoint}
+            onOpenShortcuts={onOpenShortcuts}
           />
         );
       case 'notifications':

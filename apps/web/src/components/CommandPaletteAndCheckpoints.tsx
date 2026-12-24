@@ -7,6 +7,7 @@ import {
   useEffect, useLayoutEffect, useMemo, useRef, useState,
   type KeyboardEvent as ReactKeyboardEvent, type RefObject,
 } from 'react';
+import { formatShortcutLabel } from '../constants/keyboardShortcuts';
 import { useI18n } from '../i18n/messages';
 import { getAgentBrandMeta } from '../lib/agenthubSessionTree';
 import {
@@ -22,7 +23,7 @@ import type { PrimaryStageId } from '../utils/experienceContinuity';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
 import { isImeComposingEvent, useComboboxAria } from '../utils/useAccessibleOverlay';
 import {
-  IconChat, IconClose, IconDownload, IconLayers, IconMonitor, IconMoon, IconPhone,
+  IconChat, IconClose, IconDownload, IconKeyboard, IconLayers, IconMonitor, IconMoon, IconPhone,
   IconPlus, IconRefresh, IconSliders, IconSpark, IconSun, IconTerminal,
 } from './Icons';
 import { resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
@@ -128,6 +129,7 @@ export function CommandPaletteModal({
   onOpenSettingsRunner,
   onOpenRemoteSession,
   onToggleQuickTheme,
+  onOpenShortcuts,
 }: {
   store: OsmatProductStore;
   localChatId?: string;
@@ -140,6 +142,7 @@ export function CommandPaletteModal({
   onOpenSettingsRunner?: () => void;
   onOpenRemoteSession?: (runnerId: string, hubSessionId: string) => void;
   onToggleQuickTheme: () => void;
+  onOpenShortcuts?: () => void;
 }) {
   const { t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -312,6 +315,18 @@ export function CommandPaletteModal({
         keywords: 'refresh sync bootstrap 刷新 同步 重连',
         run: () => { close(); void (isPlatformGateway && agentHub ? agentHub.refreshSnapshot({ forceHello: true }) : store.refreshBootstrap()); },
       },
+      ...(onOpenShortcuts
+        ? ([
+            {
+              id: 'act-shortcuts',
+              group: 'actions',
+              label: t.cmdkKeyboardShortcuts,
+              badge: formatShortcutLabel(['Mod', '/']),
+              keywords: 'keyboard shortcuts hotkeys keybinding cheatsheet help 快捷键 键盘 热键 帮助',
+              run: () => { close(); onOpenShortcuts(); },
+            },
+          ] as PaletteEntry[])
+        : []),
       {
         id: 'act-settings', group: 'actions', label: t.cmdkOpenSettings, keywords: 'settings api key magpie 设置 网关',
         run: () => { close(); store.setSettingsOpen(true); },
@@ -347,7 +362,7 @@ export function CommandPaletteModal({
       });
     }
     return list;
-  }, [store, localChatId, agentHub, resolvedTheme, isPlatformGateway, showMobileOnly, t, onOpenAgentHubSidebar, onOpenSettingsUsage, onOpenSettingsRunner, onOpenRemoteSession, onToggleQuickTheme, onSwitchStage]);
+  }, [store, localChatId, agentHub, resolvedTheme, isPlatformGateway, showMobileOnly, t, onOpenAgentHubSidebar, onOpenSettingsUsage, onOpenSettingsRunner, onOpenRemoteSession, onToggleQuickTheme, onOpenShortcuts, onSwitchStage]);
 
   const messageEntries = useMemo<PaletteEntry[]>(() => {
     const clean = query.trim();
@@ -465,6 +480,7 @@ export function CommandPaletteModal({
                     ) : item.group === 'skills' ? <IconSpark size={14} />
                     : item.id === 'act-theme' ? (resolvedTheme === 'dark' ? <IconSun size={14} /> : <IconMoon size={14} />)
                     : item.id === 'act-settings' ? <IconSliders size={14} />
+                    : item.id === 'act-shortcuts' ? <IconKeyboard size={14} />
                     : item.id === 'act-refresh' ? <IconRefresh size={14} />
                     : item.id === 'act-export' ? <IconDownload size={14} />
                     : item.id === 'act-checkpoints' ? <IconLayers size={14} />
