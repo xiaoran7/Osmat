@@ -102,11 +102,13 @@ export function App() {
     connectionMode: store.connectionMode,
     primaryBaseUrl: store.settings.upstreamBaseUrl,
     onToast: store.pushToast,
+    onToolsChanged: () => { void store.refreshCompiledPrompt(true); },
   });
   const dovetPlugin = useDovetPluginStore({
     connectionMode: store.connectionMode,
     isDovetStageActive: primaryStage === 'dovet',
     onToast: store.pushToast,
+    onToolsChanged: () => { void store.refreshCompiledPrompt(true); },
     onIncomingOsmatItem: (item) => {
       if (!prefsRef.current.notifications.notifyReplies) return;
       const body = item.type === 'file' ? (item.name || '新文件') : (item.text || '').slice(0, 80);

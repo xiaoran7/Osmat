@@ -1,11 +1,53 @@
 // Author: Tanner
 // Osmat — Bounded Main Window Teardown Gate & Authenticated Single-Instance IPC ACK Parsing
 
+use std::env;
+use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::thread::ThreadId;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub const FALLBACK_UNCLOAK_TIMEOUT_MS: u64 = 1200;
 pub const WINDOW_DESTROY_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const SINGLE_INSTANCE_ACK_PREFIX: &str = "OSMAT_ACK";
+
+static PENDING_ACTIVATE_FOCUS: AtomicBool = AtomicBool::new(false);
+static UI_THREAD_ID: OnceLock<ThreadId> = OnceLock::new();
+
+pub fn register_ui_thread() {
+    let _ = UI_THREAD_ID.set(std::thread::current().id());
+}
+
+pub fn is_ui_thread() -> bool {
+    UI_THREAD_ID
+        .get()
+        .is_some_and(|&id| id == std::thread::current().id())
+}
+
+pub fn reset_pending_activate_focus(activate_focus: bool) {
+    PENDING_ACTIVATE_FOCUS.store(activate_focus, Ordering::SeqCst);
+}
+
+pub fn merge_pending_activate_focus(activate_focus: bool) {
+    PENDING_ACTIVATE_FOCUS.fetch_or(activate_focus, Ordering::SeqCst);
+}
+
+pub fn take_pending_activate_focus() -> bool {
+    PENDING_ACTIVATE_FOCUS.swap(false, Ordering::SeqCst)
+}
+
+pub fn write_recovery_crash_log(reason: &str) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let log_dir = env::temp_dir().join("osmat-desktop");
+    let _ = fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join("crash.log");
+    let entry = format!("[{ts}] RecoveryBudget exhausted (max=1): {reason}\n");
+    let _ = fs::write(log_path, entry);
+}
 
 #[derive(Default)]
 struct DestroyGateState {
@@ -232,5 +274,34 @@ mod tests {
         ] {
             assert_eq!(parse_single_instance_ack(invalid), None, "should reject {invalid:?}");
         }
+    }
+
+    #[test]
+    fn pending_activate_focus_consumes_once_and_merges_with_logical_or() {
+        reset_pending_activate_focus(true);
+        assert!(take_pending_activate_focus());
+        assert!(!take_pending_activate_focus());
+
+        // Background open followed by foreground wake while still cloaked preserves focus.
+        reset_pending_activate_focus(false);
+        merge_pending_activate_focus(true);
+        merge_pending_activate_focus(false);
+        assert!(take_pending_activate_focus());
+        assert!(!take_pending_activate_focus());
+
+        // Self-test unfocused open stays unfocused.
+        reset_pending_activate_focus(false);
+        assert!(!take_pending_activate_focus());
+
+        assert_eq!(FALLBACK_UNCLOAK_TIMEOUT_MS, 1200);
+        assert!(FALLBACK_UNCLOAK_TIMEOUT_MS < 1500);
+    }
+
+    #[test]
+    fn ui_thread_guard_distinguishes_registered_thread_from_worker_threads() {
+        register_ui_thread();
+        assert!(is_ui_thread());
+        let worker_saw_ui = thread::spawn(is_ui_thread).join().expect("worker thread");
+        assert!(!worker_saw_ui);
     }
 }

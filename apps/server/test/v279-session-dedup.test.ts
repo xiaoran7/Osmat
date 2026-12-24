@@ -237,4 +237,233 @@ describe('mergeDedupedRemoteSessions', () => {
     expect((merged[0]?.binding as Record<string, unknown>)?.control_connected).toBe(true);
     expect((merged[0]?.binding as Record<string, unknown>)?.current_turn_id).toBe('turn-live-9');
   });
+
+  it('preserves running controlled binding on cross-ID collision with newer idle live preview and syncs host_generation', () => {
+    const cloudSessions = [
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-cloud-running',
+        provider_session_id: 'codex_thread_1',
+        provider: 'codex',
+        gateway_history: true,
+        online: true,
+        host_generation: 'gen-1',
+        workspace_path: 'ws-proj-0123456789abcdef',
+        control_connected: true,
+        execution_state: 'running',
+        current_turn_id: 'turn-active-7',
+        last_activity_at_ms: 1_700_000_010_000,
+        binding: {
+          hub_session_id: 'hub-cloud-running',
+          provider_session_id: 'codex_thread_1',
+          host_generation: 'gen-1',
+          workspace_path: 'ws-proj-0123456789abcdef',
+          control_connected: true,
+          execution_state: 'running',
+          current_turn_id: 'turn-active-7',
+          last_activity_at_ms: 1_700_000_010_000,
+        },
+      },
+    ];
+    const idlePreviewLive = [
+      {
+        hub_session_id: 'hub-local-preview',
+        provider_session_id: 'codex_thread_1',
+        provider: 'codex',
+        workspace_path: 'D:/work/proj',
+        control_connected: false,
+        execution_state: 'idle',
+        current_turn_id: null,
+        last_activity_at_ms: 1_700_000_090_000,
+      },
+    ];
+
+    const merged = mergeDedupedRemoteSessions(
+      cloudSessions,
+      'dev_1',
+      'gen-2',
+      idlePreviewLive,
+      new Map(),
+    );
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.hub_session_id).toBe('hub-cloud-running');
+    expect(merged[0]?.gateway_history).toBe(true);
+    expect(merged[0]?.execution_state).toBe('running');
+    expect(merged[0]?.control_connected).toBe(true);
+    expect(merged[0]?.current_turn_id).toBe('turn-active-7');
+    expect(merged[0]?.online).toBe(true);
+    expect(merged[0]?.host_generation).toBe('gen-2');
+    expect(merged[0]?.workspace_path).toBe('ws-proj-0123456789abcdef');
+    expect(merged[0]?.last_activity_at_ms).toBe(1_700_000_090_000);
+    const binding = merged[0]?.binding as Record<string, unknown>;
+    expect(binding?.hub_session_id).toBe('hub-cloud-running');
+    expect(binding?.execution_state).toBe('running');
+    expect(binding?.control_connected).toBe(true);
+    expect(binding?.current_turn_id).toBe('turn-active-7');
+    expect(binding?.host_generation).toBe('gen-2');
+    expect(binding?.last_activity_at_ms).toBe(1_700_000_090_000);
+  });
+
+  it('prevents hybrid identity when incomingStale is true on a cross-ID collision with equal priority', () => {
+    const cloudSessions = [
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-cloud-fresh',
+        provider_session_id: 'codex_stale_col',
+        provider: 'codex',
+        gateway_history: true,
+        online: true,
+        host_generation: 'gen-1',
+        control_connected: true,
+        execution_state: 'running',
+        current_turn_id: 'turn-fresh',
+        last_activity_at_ms: 1_700_000_080_000,
+        binding: {
+          hub_session_id: 'hub-cloud-fresh',
+          provider_session_id: 'codex_stale_col',
+          host_generation: 'gen-1',
+          control_connected: true,
+          execution_state: 'running',
+          current_turn_id: 'turn-fresh',
+          last_activity_at_ms: 1_700_000_080_000,
+        },
+      },
+    ];
+    const staleEqualPriorityLive = [
+      {
+        hub_session_id: 'hub-local-stale-id',
+        provider_session_id: 'codex_stale_col',
+        provider: 'codex',
+        control_connected: true,
+        execution_state: 'running',
+        current_turn_id: 'turn-old',
+        last_activity_at_ms: 1_700_000_020_000,
+      },
+    ];
+
+    const merged = mergeDedupedRemoteSessions(
+      cloudSessions,
+      'dev_1',
+      'gen-2',
+      staleEqualPriorityLive,
+      new Map(),
+    );
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.hub_session_id).toBe('hub-cloud-fresh');
+    expect(merged[0]?.gateway_history).toBe(true);
+    expect(merged[0]?.current_turn_id).toBe('turn-fresh');
+    expect(merged[0]?.host_generation).toBe('gen-2');
+    const binding = merged[0]?.binding as Record<string, unknown>;
+    expect(binding?.hub_session_id).toBe('hub-cloud-fresh');
+    expect(binding?.current_turn_id).toBe('turn-fresh');
+    expect(binding?.host_generation).toBe('gen-2');
+  });
+
+  it('synchronizes nested binding.host_generation on rollover and preserves existing generation when liveHostGeneration is empty', () => {
+    const cloudSessions = [
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-same-1',
+        provider_session_id: 'codex_gen_1',
+        provider: 'codex',
+        online: true,
+        host_generation: 'gen-1',
+        control_connected: true,
+        execution_state: 'running',
+        last_activity_at_ms: 1_700_000_010_000,
+        binding: {
+          hub_session_id: 'hub-same-1',
+          provider_session_id: 'codex_gen_1',
+          host_generation: 'gen-1',
+          control_connected: true,
+          execution_state: 'running',
+          last_activity_at_ms: 1_700_000_010_000,
+        },
+      },
+    ];
+    const liveSessions = [
+      {
+        hub_session_id: 'hub-same-1',
+        provider_session_id: 'codex_gen_1',
+        provider: 'codex',
+        control_connected: true,
+        execution_state: 'idle',
+        last_activity_at_ms: 1_700_000_050_000,
+      },
+      {
+        hub_session_id: 'hub-prepend-new',
+        provider_session_id: 'codex_gen_2',
+        provider: 'codex',
+        control_connected: false,
+        execution_state: 'idle',
+        last_activity_at_ms: 1_700_000_060_000,
+      },
+    ];
+
+    const rolled = mergeDedupedRemoteSessions(cloudSessions, 'dev_1', 'gen-2', liveSessions, new Map());
+    expect(rolled).toHaveLength(2);
+    const prependedRow = rolled.find(s => s.hub_session_id === 'hub-prepend-new');
+    const sameIdRow = rolled.find(s => s.hub_session_id === 'hub-same-1');
+    expect(prependedRow?.host_generation).toBe('gen-2');
+    expect((prependedRow?.binding as Record<string, unknown>)?.host_generation).toBe('gen-2');
+    expect(sameIdRow?.execution_state).toBe('idle');
+    expect(sameIdRow?.host_generation).toBe('gen-2');
+    expect((sameIdRow?.binding as Record<string, unknown>)?.host_generation).toBe('gen-2');
+
+    const emptyGenMerged = mergeDedupedRemoteSessions(cloudSessions, 'dev_1', '', [
+      {
+        hub_session_id: 'hub-same-1',
+        provider_session_id: 'codex_gen_1',
+        provider: 'codex',
+        control_connected: true,
+        execution_state: 'idle',
+        last_activity_at_ms: 1_700_000_050_000,
+      },
+    ], new Map());
+    expect(emptyGenMerged).toHaveLength(1);
+    expect(emptyGenMerged[0]?.host_generation).toBe('gen-1');
+    expect((emptyGenMerged[0]?.binding as Record<string, unknown>)?.host_generation).toBe('gen-1');
+  });
+
+  it('allows legitimate newer local rebind with equal priority to take over hub_session_id and clear gateway_history', () => {
+    const cloudSessions = [
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-cloud-old',
+        provider_session_id: 'codex_rebind_1',
+        provider: 'codex',
+        gateway_history: true,
+        online: true,
+        host_generation: 'gen-1',
+        control_connected: true,
+        execution_state: 'idle',
+        last_activity_at_ms: 1_700_000_010_000,
+        binding: {
+          hub_session_id: 'hub-cloud-old',
+          provider_session_id: 'codex_rebind_1',
+          host_generation: 'gen-1',
+          control_connected: true,
+          execution_state: 'idle',
+          last_activity_at_ms: 1_700_000_010_000,
+        },
+      },
+    ];
+    const reboundLive = [
+      {
+        hub_session_id: 'hub-local-rebound',
+        provider_session_id: 'codex_rebind_1',
+        provider: 'codex',
+        control_connected: true,
+        execution_state: 'idle',
+        last_activity_at_ms: 1_700_000_090_000,
+      },
+    ];
+
+    const merged = mergeDedupedRemoteSessions(cloudSessions, 'dev_1', 'gen-2', reboundLive, new Map());
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.hub_session_id).toBe('hub-local-rebound');
+    expect(merged[0]?.gateway_history).toBe(false);
+    expect(merged[0]?.host_generation).toBe('gen-2');
+    expect((merged[0]?.binding as Record<string, unknown>)?.host_generation).toBe('gen-2');
+  });
 });

@@ -63,6 +63,7 @@ function useSyncedModalDialog(
 export type PaletteGroupKey = 'remote' | 'pages' | 'actions' | 'sessions' | 'skills';
 export type PaletteCapBucket = 'remoteSessions' | 'localSessions';
 
+export const PALETTE_GROUP_ORDER: readonly PaletteGroupKey[] = ['remote', 'pages', 'actions', 'sessions', 'skills'];
 export const MAX_REMOTE_SESSION_RESULTS = 8;
 export const MAX_LOCAL_SESSION_RESULTS = 15;
 
@@ -82,9 +83,15 @@ export function filterPaletteEntries(entries: readonly PaletteEntry[], query: st
     ? entries.filter((item) => `${item.label} ${item.keywords}`.toLowerCase().includes(q))
     : entries;
 
+  const buckets: Record<PaletteGroupKey, PaletteEntry[]> = {
+    remote: [],
+    pages: [],
+    actions: [],
+    sessions: [],
+    skills: [],
+  };
   let remoteCount = 0;
   let localCount = 0;
-  const result: PaletteEntry[] = [];
   for (const item of matched) {
     if (item.capBucket === 'remoteSessions') {
       if (remoteCount >= MAX_REMOTE_SESSION_RESULTS) continue;
@@ -93,9 +100,9 @@ export function filterPaletteEntries(entries: readonly PaletteEntry[], query: st
       if (localCount >= MAX_LOCAL_SESSION_RESULTS) continue;
       localCount += 1;
     }
-    result.push(item);
+    buckets[item.group].push(item);
   }
-  return result;
+  return PALETTE_GROUP_ORDER.flatMap((group) => buckets[group]);
 }
 
 export function CommandPaletteModal({
@@ -159,18 +166,6 @@ export function CommandPaletteModal({
   const allItems = useMemo<PaletteEntry[]>(() => {
     const close = () => dialogRef.current?.close();
     const list: PaletteEntry[] = [
-      ...(onOpenAgentHubSidebar
-        ? ([
-            {
-              id: 'ah-sidebar',
-              group: 'sessions',
-              label: t.cmdkOpenAllChats,
-              badge: 'Alt+1',
-              keywords: 'agenthub workstation runner remote pc conversations chats 工作站 电脑 远端 列表 全部对话',
-              run: () => { close(); onOpenAgentHubSidebar(); },
-            },
-          ] as PaletteEntry[])
-        : []),
       ...(onOpenSettingsUsage
         ? ([
             {
@@ -206,6 +201,18 @@ export function CommandPaletteModal({
               run: () => { close(); onOpenRemoteSession(sess.runnerId, sess.hubSessionId); },
             };
           })
+        : []),
+      ...(onOpenAgentHubSidebar
+        ? ([
+            {
+              id: 'ah-sidebar',
+              group: 'pages',
+              label: t.cmdkOpenAllChats,
+              badge: 'Alt+1',
+              keywords: 'agenthub workstation runner remote pc conversations chats 工作站 电脑 远端 列表 全部对话',
+              run: () => { close(); onOpenAgentHubSidebar(); },
+            },
+          ] as PaletteEntry[])
         : []),
       {
         id: 'nav-overview', group: 'pages',
