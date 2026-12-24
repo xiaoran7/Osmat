@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Magpie 脱敏凭据保护、主端点切换、强刷缓存驱逐与双端一致性修复
+
+- 修复 `PATCH /v1/plugins/magpie/config`、`POST /v1/plugins/magpie/probe` 与 `MagpiePluginStore.updateConfig` 未忽略含 `••••` 的脱敏占位符导致覆盖真实 `apiKey`/`cfClientSecret` 并触发 Undici `ByteString` 异常（HTTP 502）的问题，统一复用 `isMaskedApiKeyPlaceholder`。
+- 修复 Node（`MagpiePluginStore.resolveTargetBaseUrl`）与 Android（`SecureConfigStore.resolveEffectiveMagpieUrl`、`MagpieCloudGatewayClient.resolveEffectiveConnection`）在 `reusePrimaryEndpoint: true` 时仍优先回退到残留自定义 `baseUrl` 的问题，确保复用主网关时严格解析至主地址、关闭时严格使用自定义地址。
+- 修复 Node `GET /v1/plugins/magpie/dashboard?refresh=1` 在上游故障时未删除 `state.cache` 对应条目导致后续普通读取误命中旧 `ok: true` 缓存的问题；统一 `readJsonBody` 在 JSON 语法错误或非对象载荷时抛出 `HttpPayloadError(400, 'invalid_json', ...)`，避免 `sendMagpieError` 误报 HTTP 502；同步补齐 Android `LoopbackMagpieRoutes` 的 `POST /mcp/call` 参数对象校验（`.objOrNull()`）与 `GET /mcp` 路径空格 `%20` 编码。
+
 ### 2026-12-23 · ACP Wire 回显、历史折叠与取消栅栏统一
 
 - 统一 `OsmatAcpServer` 与内置 ACP 插件桥接的 `session/update` 线缆 `sessionId` 回显（原样回显调用方传入的未加前缀 ID，同时保持内部规范化查找与 JSON-RPC 响应向后兼容）。

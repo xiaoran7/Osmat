@@ -343,11 +343,8 @@ class SecureConfigStore private constructor(
         )
     }
 
-    private fun resolveEffectiveMagpieUrl(reusePrimary: Boolean, customBaseUrl: String, primaryBaseUrl: String): String {
-        val custom = customBaseUrl.trim()
-        if (!reusePrimary) return custom
-        return custom.ifEmpty { primaryBaseUrl.trim() }
-    }
+    private fun resolveEffectiveMagpieUrl(reusePrimary: Boolean, customBaseUrl: String, primaryBaseUrl: String): String =
+        if (reusePrimary) primaryBaseUrl.trim() else customBaseUrl.trim()
 
     fun saveMagpiePluginConfig(
         enabled: Boolean? = null,
