@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ModelDescriptor, OsmatDiyProfile, SessionTreeEntry, WireStreamFn, WireTurnRequest, WireTurnResult, WorkspaceOperations } from '@osmat/protocol';
 import { analyzeTaskPrompt, routeTaskAndModel, runAdaptiveAgentLoop, seedPriorMessages } from '../src/index.js';
+import { prepareCheckpoint } from '../src/agent-context.js';
 import { collectCompactionCarryover, extractIdentifiers, extractUserRules } from '../src/compaction-carryover.js';
 import { announcesNextStep, describeMissingReport, resolveSubagentReport } from '../src/turn-continuation.js';
 
@@ -149,6 +150,23 @@ describe('compaction carryover', () => {
     expect(out.userRules).toHaveLength(12);
     expect(out.userRules.at(-1)).toContain('file-39');
     expect(out.identifiers.length).toBeLessThanOrEqual(16);
+  });
+  it('keeps mentioned paths that the read-file list has no room for', () => {
+    const base = { timestamp: '', harnessMode: 'pi-sovereign' as const };
+    const pad = 'context '.repeat(60);
+    const entries: SessionTreeEntry[] = [
+      { ...base, id: 'u1', parentId: null, kind: 'user', content: `Start ${pad}` },
+      { ...base, id: 'a1', parentId: 'u1', kind: 'assistant', content: `Compared \`src/f0.ts\` with \`src/f15.ts\` ${pad}` },
+      { ...base, id: 'u2', parentId: 'a1', kind: 'user', content: 'Next' },
+      { ...base, id: 'a2', parentId: 'u2', kind: 'assistant', content: 'Ok' },
+    ];
+    const staged = prepareCheckpoint({
+      request: { trigger: 'manual', summary: '', goal: 'g', keepRecentTurns: 1 }, entries, leaf: 'a2', messages: seedPriorMessages(entries),
+      system: [], protocol: 'anthropic-messages', currentPromptId: 'u2', currentPrompt: 'Next',
+      readFiles: new Set(Array.from({ length: 16 }, (_, i) => `src/f${i}.ts`)), modifiedFiles: [], todos: [], constraints: [],
+    });
+    expect(staged.compaction.identifiers).toEqual(['src/f15.ts']);
+    expect(staged.summary).toContain('src/f15.ts');
   });
   it('carries an early rule and identifier through repeated compactions and a cold reload', async () => {
     const pad = 'verbose audit trace context '.repeat(40);

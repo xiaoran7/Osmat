@@ -8,6 +8,7 @@ import {
   findAssistantCutEntryId,
   findFirstKeptEntryId,
   isCountedUserTurnEntry,
+  MAX_SUMMARY_READ_FILES,
   isManualCompactMetaEntry,
   messagesFromProjection,
 } from './agent-loop-helpers.js';
@@ -267,7 +268,7 @@ export function prepareCheckpoint(params: {
     const { userRules, identifiers } = collectCompactionCarryover({
       oldEntries: old,
       prior: previous?.compaction,
-      knownFiles: [...params.readFiles, ...mergedModifiedFiles],
+      knownFiles: [...[...params.readFiles].slice(0, MAX_SUMMARY_READ_FILES), ...mergedModifiedFiles],
     });
     const resume = baseResume.slice();
     if (first?.content && first.id !== cutEntryId) resume.unshift(`Initial request: ${compactSingleLine(first.content, 220)}`);

@@ -533,6 +533,8 @@ export function evaluateToolApprovalRequirement(params: {
   return null;
 }
 
+export const MAX_SUMMARY_READ_FILES = 12;
+
 export function buildStructuredCompactionSummary(params: {
   goal: string;
   readFiles: Iterable<string>;
@@ -576,7 +578,7 @@ export function buildStructuredCompactionSummary(params: {
   if (nextSteps.length > 0) {
     parts.push(`Next steps: ${nextSteps.join('; ')}`);
   }
-  const readArr = Array.from(params.readFiles).slice(0, 12);
+  const readArr = Array.from(params.readFiles).slice(0, MAX_SUMMARY_READ_FILES);
   if (readArr.length > 0) parts.push(`Read files: ${readArr.join(', ')}`);
   if (params.modifiedFiles.length > 0) parts.push(`Modified files: ${params.modifiedFiles.join(', ')}`);
   if (params.identifiers?.length) parts.push(`Identifiers mentioned earlier: ${params.identifiers.join(', ')}`);
