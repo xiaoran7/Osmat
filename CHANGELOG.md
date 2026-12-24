@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `AgentHubGatewayClient.sendRemote` 在 Tailnet 60 秒冷却期满后的并发重探风暴：按路由新增半开探测闸门（`probing`），冷却到期后仅放行单个 `GET` 探测 Tailnet，并发 `GET` 与写请求直走公网网关，消除 2 秒级 p95 尖刺与并发写 502（零重复写入）。
+
 - 修复 Web 端远端审批与提问对账缺陷：`reconcileSnapshotInterventions` 改从原始 `incomingRunners` 提取待办（保留离线/代次变更清理与全量发现权威替换），避免已处理审批/提问在后续精简 `/v3/remote/sessions` 轮询中复活；同时为 `turn/completed` 审批清理补齐 `turn` 与 `host_generation` 围栏，防止迟到完成帧误删新轮次活跃审批。
 
 - 修复本机直连 Runner 快照失效与完整发现权威性：`LocalOsmatRunnerDirectClient.invalidateSnapshotCaches` 同步清空 `inFlightLiveSnap`/`inFlightLightSnap`，桌面端 `POST /v1/desktop/osmat-runner/start` 与 `/stop` 立即触发 `invalidateRunnerStatusCache()`；抽离 `buildLocalDirectDiscovery`，在本地 `/api/discover` 返回完整目录时明确输出 `has_more: false` 与 `truncated: false`（不被陈旧云端分页标志覆盖），保留部分发现场景的防误剪保护。
