@@ -383,10 +383,11 @@ class ShizukuShellUserService internal constructor(
             "credential",
             "trust",
             "sms",
+            "isms",
             "telecom",
             "iphonesubinfo",
         )
-        private val DUMPSYS_TWO_TOKEN_FLAGS: Set<String> = setOf("-t", "-T", "--timeout", "--priority", "--skip")
+        private val DUMPSYS_TWO_TOKEN_FLAGS: Set<String> = setOf("-t", "-T", "--timeout", "--priority")
         private val DUMPSYS_NO_ARG_FLAGS: Set<String> = setOf("--proto", "--pid", "--thread", "-l", "--help")
         private val DUMPSYS_SERVICE_NAME_REGEX = Regex("""^[a-zA-Z][a-zA-Z0-9_.:/-]*$""")
 
@@ -405,7 +406,6 @@ class ShizukuShellUserService internal constructor(
                     }
                     tok in DUMPSYS_NO_ARG_FLAGS ||
                         tok.startsWith("--priority=") ||
-                        tok.startsWith("--skip=") ||
                         tok.startsWith("--timeout=") ||
                         ((tok.startsWith("-t") || tok.startsWith("-T")) &&
                             tok.length > 2 &&

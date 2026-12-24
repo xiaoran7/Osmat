@@ -654,8 +654,11 @@ class ShizukuAndCashierFenceTest {
             listOf("dumpsys", "-T", "5000", "notification"),
             listOf("dumpsys", "-T", "5000", "clipboard"),
             listOf("dumpsys", "--timeout", "5", "notification"),
+            listOf("dumpsys", "--skip", "battery", "meminfo"),
+            listOf("dumpsys", "--skip=battery", "meminfo"),
             listOf("dumpsys", "--unknown", "5000", "notification"),
             listOf("dumpsys", "5000", "notification"),
+            listOf("dumpsys", "isms"),
         )) {
             val err = runCatching { svc.validateAllowedArgv(disallowed) }.exceptionOrNull()
             assertTrue("Expected IllegalArgumentException for $disallowed, got $err", err is IllegalArgumentException)

@@ -422,6 +422,8 @@ class EmbeddedTermuxAndPosixShellTest {
                 listOf("dumpsys", "window"),
                 listOf("dumpsys", "deviceidle"),
                 listOf("dumpsys", "notification", "--noredact"),
+                listOf("dumpsys", "--skip", "battery", "meminfo"),
+                listOf("dumpsys", "isms"),
                 listOf("dumpsys", "clipboard"),
                 listOf("dumpsys", "autofill"),
             )) {
@@ -442,6 +444,8 @@ class EmbeddedTermuxAndPosixShellTest {
                 "dumpsys -T 5000 clipboard",
                 "dumpsys -T5000 notification",
                 "dumpsys --timeout 5 notification",
+                "dumpsys --skip battery meminfo",
+                "dumpsys --skip=battery meminfo",
                 "dumpsys --unknown 5000 notification",
                 "dumpsys 5000 notification",
                 "dumpsys clipboard",
@@ -450,6 +454,7 @@ class EmbeddedTermuxAndPosixShellTest {
                 "dumpsys credential",
                 "dumpsys trust",
                 "dumpsys sms",
+                "dumpsys isms",
                 "dumpsys telecom",
                 "dumpsys iphonesubinfo",
             )
