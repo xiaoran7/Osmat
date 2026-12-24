@@ -436,7 +436,8 @@ class SecureConfigStore private constructor(
         }
         apiBaseUrl?.let { putSecret(KEY_API_BASE_URL, it.trim()) }
         updateSecretField(KEY_API_KEY, effKey, clearApiKey || (originChanged && effKey.isNullOrBlank()))
-        wireProtocol?.let { putSecret(KEY_WIRE_PROTOCOL, it.trim().ifEmpty { DEFAULT_WIRE_PROTOCOL }) }
+        if (wireProtocol != null) putSecret(KEY_WIRE_PROTOCOL, wireProtocol.trim().ifEmpty { DEFAULT_WIRE_PROTOCOL })
+        else if (originChanged) putSecret(KEY_WIRE_PROTOCOL, DEFAULT_WIRE_PROTOCOL)
         defaultModel?.let { putSecret(KEY_DEFAULT_MODEL, it.trim().ifEmpty { DEFAULT_MODEL_ID }) }
         startInstruction?.let { putSecret(KEY_START_INSTRUCTION, it.take(4_000)) }
         getGatewayConfig()
@@ -496,6 +497,14 @@ class SecureConfigStore private constructor(
         val existing = listSessions().toMutableList()
         val idx = existing.indexOfFirst { it.id == session.id }
         if (idx >= 0) existing[idx] = session else existing.add(0, session)
+        persistSessions(SessionStoreSupport.retainSessions(existing))
+        session
+    }
+
+    fun createSessionIfAbsent(session: StoredSessionRecord): StoredSessionRecord? = synchronized(fileLock) {
+        val existing = listSessions().toMutableList()
+        if (existing.any { it.id == session.id }) return@synchronized null
+        existing.add(0, session)
         persistSessions(existing.sortedByDescending { it.updatedAt }.take(SessionStoreSupport.MAX_SESSIONS))
         session
     }
@@ -557,7 +566,7 @@ class SecureConfigStore private constructor(
         val sliced = SessionStoreSupport.resolveTruncatedMessages(current, keepCount, beforeEntryId, afterEntryId) ?: return@synchronized null
         val updated = current.copy(messages = sliced, updatedAt = System.currentTimeMillis())
         existing[idx] = updated
-        persistSessions(existing.sortedByDescending { it.updatedAt }.take(SessionStoreSupport.MAX_SESSIONS))
+        persistSessions(SessionStoreSupport.retainSessions(existing))
         updated
     }
 

@@ -149,8 +149,9 @@ class MagpieCloudGatewayClient(
             (rawOverride.isEmpty() || HttpOriginGuard.isSameOrigin(targetBase, primaryBase))
         val sameOriginWithPlugin = effPlugin != null && effPlugin.baseUrl.isNotBlank() &&
             HttpOriginGuard.isSameOrigin(targetBase, effPlugin.baseUrl)
-        val cfId = if (sameOriginWithPlugin) effPlugin.cfClientId else ""
-        val cfSec = if (sameOriginWithPlugin) effPlugin.cfClientSecret else ""
+        val canUsePluginCf = sameOriginWithPlugin && targetBase.startsWith("https://", ignoreCase = true)
+        val cfId = if (canUsePluginCf) effPlugin.cfClientId else ""
+        val cfSec = if (canUsePluginCf) effPlugin.cfClientSecret else ""
 
         val rawKeyOverride = apiKeyOverride?.trim().orEmpty()
         val savedMasked = primary.toPublicJson()["apiKeyMasked"].strOrNull().orEmpty()

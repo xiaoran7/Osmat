@@ -711,4 +711,71 @@ class MagpieCloudGatewayClientTest {
             srv1.stop(0); srv2.stop(0)
         }
     }
+
+    @Test
+    fun `probeModelsWithMetadata excludes disabled plugin key and omits CF Access headers on local http probes`() {
+        val lastAuth = AtomicReference<String?>(null)
+        val lastXApiKey = AtomicReference<String?>(null)
+        val lastCfId = AtomicReference<String?>(null)
+        val lastCfSec = AtomicReference<String?>(null)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            server.createContext("/v1/models") { ex ->
+                lastAuth.set(ex.requestHeaders.getFirst("Authorization"))
+                lastXApiKey.set(ex.requestHeaders.getFirst("x-api-key"))
+                lastCfId.set(ex.requestHeaders.getFirst("CF-Access-Client-Id"))
+                lastCfSec.set(ex.requestHeaders.getFirst("CF-Access-Client-Secret"))
+                val b = """{"data":[{"id":"gpt-5"}]}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, b.size.toLong())
+                ex.responseBody.use { it.write(b) }
+            }
+            server.start()
+
+            val localBase = "http://127.0.0.1:${server.address.port}"
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey())
+            store.saveGatewayConfig(apiBaseUrl = "https://other.example.com", apiKey = "sk-primary-other")
+            store.saveMagpiePluginConfig(
+                enabled = false,
+                reusePrimaryEndpoint = false,
+                baseUrl = localBase,
+                apiKey = "sk-test-fixture-redaction-0001",
+                cfClientId = "cf-id-fixture",
+                cfClientSecret = "cf-sec-fixture",
+            )
+            val client = MagpieCloudGatewayClient(store)
+
+            // 1. Disabled plugin key must NOT be reused on same-origin probe; CF headers omitted on http://
+            val disabledRes = client.probeModelsWithMetadata(baseUrlOverride = localBase, explicitProbe = true)
+            assertTrue("Expected local http probe to succeed, got: ${disabledRes.bodyJson}", disabledRes.ok)
+            assertNull("Disabled plugin key must not be sent in Authorization", lastAuth.get())
+            assertNull("Disabled plugin key must not be sent in x-api-key", lastXApiKey.get())
+            assertNull("CF-Access-Client-Id must not be sent on http://", lastCfId.get())
+            assertNull("CF-Access-Client-Secret must not be sent on http://", lastCfSec.get())
+
+            // 2. Enabled plugin reuses plugin key on same-origin local http:// probe while still omitting CF headers
+            store.saveMagpiePluginConfig(
+                enabled = true,
+                reusePrimaryEndpoint = true,
+                baseUrl = localBase,
+                apiKey = "sk-test-fixture-redaction-0001",
+                cfClientId = "cf-id-fixture",
+                cfClientSecret = "cf-sec-fixture",
+            )
+            val enabledRes = client.probeModelsWithMetadata(baseUrlOverride = localBase, explicitProbe = true)
+            assertTrue("Expected enabled local http probe to succeed, got: ${enabledRes.bodyJson}", enabledRes.ok)
+            assertEquals("Bearer sk-test-fixture-redaction-0001", lastAuth.get())
+            assertEquals("sk-test-fixture-redaction-0001", lastXApiKey.get())
+            assertNull("CF-Access-Client-Id must still be omitted on local http://", lastCfId.get())
+            assertNull("CF-Access-Client-Secret must still be omitted on local http://", lastCfSec.get())
+
+            // 3. Public cleartext http:// endpoint remains rejected by validateEndpoint
+            val publicHttpRes = client.probeModelsWithMetadata(baseUrlOverride = "http://public.example.com", explicitProbe = true)
+            assertFalse(publicHttpRes.ok)
+            assertEquals(400, publicHttpRes.status)
+            assertEquals("invalid_api_url", publicHttpRes.errorCode)
+        } finally {
+            server.stop(0)
+        }
+    }
 }

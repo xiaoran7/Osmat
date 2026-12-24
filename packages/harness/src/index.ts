@@ -29,9 +29,11 @@ export {
   advanceDagFrontier,
   cloneDagNodes,
   escalateDagNode,
+  finalizeDagNodes,
   parseEscalationSignal,
   planFrontierDag,
   resolveModelForDagCategory,
+  unskipDownstreamDagNodes,
 } from './omo-dag.js';
 
 export {
