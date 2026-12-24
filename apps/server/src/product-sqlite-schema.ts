@@ -382,17 +382,19 @@ export function probeFtsTableAvailable(db: SqliteDatabaseLike): boolean {
   }
 }
 
+const PRODUCT_SQLITE_SCHEMA_VERSION = 8;
+
 export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | 'none' {
   db.exec(PRODUCT_SQLITE_PRAGMAS_SQL);
   const verRow = db.prepare('PRAGMA user_version').get();
   const userVer = Number(verRow?.user_version ?? 0);
-  if (userVer >= 7) {
+  if (userVer >= PRODUCT_SQLITE_SCHEMA_VERSION) {
     return probeFtsTableAvailable(db) ? 'unicode61' : 'none';
   }
 
   db.exec('BEGIN IMMEDIATE');
   try {
-    const needsFtsRebuild = userVer > 0 && (userVer < 4 || !probeFtsTableAvailable(db));
+    const needsFtsRebuild = userVer > 0;
     if (userVer > 0 && userVer < 4) {
       db.exec('DROP TABLE IF EXISTS session_fts;');
     }
@@ -435,7 +437,7 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
     if (needsFtsRebuild && ftsMode === 'unicode61') {
       rebuildSessionFtsIndex(db);
     }
-    db.exec('PRAGMA user_version = 7;');
+    db.exec(`PRAGMA user_version = ${PRODUCT_SQLITE_SCHEMA_VERSION};`);
     db.exec('COMMIT');
     return ftsMode;
   } catch (err) {
@@ -445,6 +447,7 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
 }
 
 function rebuildSessionFtsIndex(db: SqliteDatabaseLike): void {
+  db.exec('DELETE FROM session_fts;');
   const stAllocTitleSeq = db.prepare('INSERT INTO session_title_fts_seq DEFAULT VALUES');
   const stInsertFts = db.prepare('INSERT INTO session_fts (rowid, session_id, entry_id, body) VALUES (?, ?, ?, ?)');
   const stInsertTitleMap = db.prepare('INSERT INTO session_title_fts_map (session_id, fts_rowid) VALUES (?, ?)');
