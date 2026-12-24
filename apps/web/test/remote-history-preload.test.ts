@@ -752,4 +752,46 @@ describe('Recent remote sessions', () => {
       loader.clear();
     }
   });
+
+  it('forces gap reconciliation on equal-cursor resync and wake while keeping routine poll fast path', async () => {
+    vi.useFakeTimers();
+    const active = session('shown', 8, true);
+    const live = session('live', 7, true);
+    const sessions = [active, live];
+    const base = snapshot('live', 400);
+    const missed = {
+      cursor: 405, runner_id: runner.id,
+      payload: { type: 'event', event: {
+        kind: 'item/completed', hub_session_id: 'live',
+        raw: { params: { turnId: 'turn', item: { type: 'agentMessage', id: 'tail-405', text: 'Tail 405' } } },
+      } },
+    };
+    let phase: 'init' | 'resync' = 'init';
+    let resyncEventCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      if (path.includes('/sessions/')) return Response.json(detail(live, 400));
+      if (phase === 'resync') resyncEventCalls += 1;
+      return Response.json({ events: phase === 'init' ? [base] : [missed], has_more: false });
+    }));
+    const loader = createRemotePreloader(historySource(sessions));
+    try {
+      loader.update(sessions, active);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(peekRemoteSession(live)?.cursorMeta).toMatchObject({ cursor: 400, lastPolledGlobalCursor: 500 });
+
+      phase = 'resync';
+      const skipped = await readRemoteHistory(live, peekRemoteSession(live)!, new AbortController().signal, historySource(sessions));
+      expect(resyncEventCalls).toBe(0);
+      expect(skipped?.events.map(e => e.cursor)).toEqual([400]);
+
+      loader.resync();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(resyncEventCalls).toBe(1);
+      expect(peekRemoteSession(live)?.events.map(e => e.cursor)).toEqual([400, 405]);
+      expect(foldRemoteEvents(peekRemoteSession(live)!.events, 'live').items.filter(m => m.text === 'Tail 405')).toHaveLength(1);
+    } finally {
+      loader.clear();
+      await vi.runAllTimersAsync();
+    }
+  });
 });

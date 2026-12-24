@@ -150,7 +150,7 @@ const BLOCKED_OPENUU_RELAY_HOSTS = [
   'stun.cloudflare.com',
 ];
 
-function normalizeHttpUrl(raw: unknown): string | null {
+export function normalizeHttpUrl(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 256) return null;
@@ -215,7 +215,7 @@ export function probeOpenUuConfigMetadata(candidatePaths?: string[]): DeviceRemo
     deviceCode,
     coordUrl,
     relayUrl,
-    binaryPath,
+    binaryPath: null,
   };
 }
 
@@ -270,6 +270,9 @@ function friendlyOsName(): string {
 export class DesktopSystemTelemetryService {
   private cached: { at: number; snapshot: DeviceSystemSnapshot } | null = null;
   private inFlight: Promise<DeviceSystemSnapshot> | null = null;
+  private forcedInFlight: Promise<DeviceSystemSnapshot> | null = null;
+  private collectSeq = 0;
+  private cachedSeq = 0;
   private readonly desktopBridge?: DesktopNativeBridge;
   private readonly serverVersion: string;
   private readonly openUuConfigPaths?: string[];
@@ -299,11 +302,28 @@ export class DesktopSystemTelemetryService {
         staleAfterMs: this.cached.snapshot.staleAfterMs ?? DEFAULT_TELEMETRY_STALE_AFTER_MS,
       };
     }
+    if (force) {
+      if (this.forcedInFlight) {
+        return this.forcedInFlight;
+      }
+      const seq = ++this.collectSeq;
+      const run = this.collectFreshSnapshot(seq).finally(() => {
+        if (this.forcedInFlight === run) {
+          this.forcedInFlight = null;
+        }
+      });
+      this.forcedInFlight = run;
+      return run;
+    }
+    if (this.forcedInFlight) {
+      return this.forcedInFlight;
+    }
     if (this.inFlight) {
       return this.inFlight;
     }
 
-    const run = this.collectFreshSnapshot().finally(() => {
+    const seq = ++this.collectSeq;
+    const run = this.collectFreshSnapshot(seq).finally(() => {
       if (this.inFlight === run) {
         this.inFlight = null;
       }
@@ -312,7 +332,15 @@ export class DesktopSystemTelemetryService {
     return run;
   }
 
-  private async collectFreshSnapshot(): Promise<DeviceSystemSnapshot> {
+  private recordSnapshot(seq: number, snapshot: DeviceSystemSnapshot): DeviceSystemSnapshot {
+    if (seq >= this.cachedSeq) {
+      this.cachedSeq = seq;
+      this.cached = { at: Date.now(), snapshot };
+    }
+    return snapshot;
+  }
+
+  private async collectFreshSnapshot(seq: number): Promise<DeviceSystemSnapshot> {
     if (process.platform === 'win32' && this.desktopBridge) {
       const nativeSnap = await this.desktopBridge.systemStatus().catch(() => null);
       if (nativeSnap && nativeSnap.ok) {
@@ -327,8 +355,7 @@ export class DesktopSystemTelemetryService {
           cached: false,
           staleAfterMs: nativeSnap.staleAfterMs ?? DEFAULT_TELEMETRY_STALE_AFTER_MS,
         };
-        this.cached = { at: Date.now(), snapshot: merged };
-        return merged;
+        return this.recordSnapshot(seq, merged);
       }
     }
 
@@ -370,7 +397,6 @@ export class DesktopSystemTelemetryService {
       cached: false,
       staleAfterMs: DEFAULT_TELEMETRY_STALE_AFTER_MS,
     };
-    this.cached = { at: Date.now(), snapshot };
-    return snapshot;
+    return this.recordSnapshot(seq, snapshot);
   }
 }

@@ -94,6 +94,11 @@ export class PlatformAccountError extends Error {
   }
 }
 
+export function isPermanentVerificationTokenError(error: unknown): boolean {
+  return error instanceof PlatformAccountError
+    && (error.status === 400 || error.status === 404 || error.status === 410);
+}
+
 export interface PlatformGatewayContextValue {
   enabled: boolean;
   account: PlatformAccountView | null;
@@ -118,6 +123,17 @@ export function usePlatformGateway(): PlatformGatewayContextValue {
 
 export function isPlatformGatewayBuild(): boolean {
   return import.meta.env.VITE_OSMAT_PLATFORM_MODE === 'gateway';
+}
+
+export function shouldLoadRemoteWebFonts(): boolean {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+  if (!window.location?.protocol?.startsWith('http')) return false;
+  if ((window as unknown as { OsmatAndroidBridge?: unknown }).OsmatAndroidBridge) return false;
+  if (isPlatformGatewayBuild()) {
+    return import.meta.env.VITE_OSMAT_REMOTE_FONTS === 'true';
+  }
+  return true;
 }
 
 export function publicAssetUrl(relPath: string): string {

@@ -73,6 +73,7 @@ export function ComposerAddMenuPopover({
     void store
       .listWorkspaceTree('')
       .then((items) => setFiles(items.slice(0, 40)))
+      .catch(() => setFiles([]))
       .finally(() => setFilesLoading(false));
   };
 

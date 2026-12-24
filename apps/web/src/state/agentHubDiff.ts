@@ -5,6 +5,7 @@ import type { useRemotePromptQueue } from './useRemotePromptQueue';
 import type { CachedRemoteSessionEntry } from './agentHubPreload';
 import { sameEventValue } from './agentHubEventCompare';
 import { sameTranscriptImages } from '../lib/agenthubRemoteFold';
+import { subagentsEqual } from '../lib/agenthubSubagentTree';
 import { firstPromptTitle } from '../lib/codexTranscript';
 import {
   extractSnapshotItemsArray, finalAnswerTurn, hasTranscriptContent, shouldRejectRegressiveBackgroundSnapshot,
@@ -35,7 +36,7 @@ import type {
   LaunchWorkspaceOptions,
   SendRemotePromptOptions,
 } from './useAgentHubActions';
-import { isCodexNativeThreadId, isLiveRunningExecutionState, preserveFinishedCodexTurn, resolveWireWorkspaceId, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
+import { isAnyLiveExecutionState, isCodexNativeThreadId, preserveFinishedCodexTurn, resolveWireWorkspaceId, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
 import { computeResumeStartCursor } from '../lib/agenthubRemoteClient';
 import { reconcileSessionSnapshot, resolveEffectiveBindingStateAtMs } from './sessionStateFence';
 
@@ -67,6 +68,7 @@ export interface AgentHubGlobalStore {
   activePendingQuestions: RemotePendingQuestion[];
   loadingHistory: boolean;
   historyFailed: boolean;
+  historyError?: string;
   hasPendingOptimisticPrompt: boolean;
   queue: ReturnType<typeof useRemotePromptQueue>; endpointKey?: string; draftScope?: { endpoint?: string; account?: string; explicitAccount?: boolean };
   launchingKey: string | null;
@@ -154,7 +156,8 @@ function candidatesEqual(
       ca.resumable !== cb.resumable ||
       ca.desktopActive !== cb.desktopActive ||
       ca.archived !== cb.archived ||
-      (ca.subagents?.length ?? 0) !== (cb.subagents?.length ?? 0)
+      ca.parentProviderSessionId !== cb.parentProviderSessionId ||
+      !subagentsEqual(ca.subagents, cb.subagents)
     ) {
       return false;
     }
@@ -249,13 +252,20 @@ function runnerEqual(a: RemoteRunnerInfo, b: RemoteRunnerInfo): boolean {
 
 // Only an authoritative discovery can remove entries. A partial page may still update or add them.
 function mergeDiscovery(prev: RemoteRunnerInfo, incoming: RemoteRunnerInfo) {
-  if (incoming.hasFullDiscovery) return incoming.candidates;
-  const keepActivity = incoming.hostGeneration
-    ? prev.hostGeneration === incoming.hostGeneration : prev.online && incoming.online;
+  if (incoming.hasFullDiscovery) {
+    return incoming.online ? incoming.candidates : clearCachedDiscoveryStatus(incoming.candidates);
+  }
+  const keepActivity = incoming.online && (incoming.hostGeneration
+    ? prev.hostGeneration === incoming.hostGeneration : prev.online);
   const previous = keepActivity ? prev.candidates : clearCachedDiscoveryStatus(prev.candidates);
   if (!incoming.candidates.length) return previous;
   const byId = new Map(previous.map(item => [item.providerSessionId.toLowerCase(), item]));
-  for (const item of incoming.candidates) byId.set(item.providerSessionId.toLowerCase(), item);
+  for (const item of incoming.candidates) {
+    byId.set(
+      item.providerSessionId.toLowerCase(),
+      incoming.online ? item : { ...item, executionState: undefined, desktopActive: undefined },
+    );
+  }
   return Array.from(byId.values());
 }
 
@@ -267,7 +277,7 @@ export function mergeSlimRunnersWithoutFlash(
   return incomingRunners.map((r) => {
     const prev = prevById.get(r.id);
     if (!prev) return r;
-    const sameGen = Boolean(prev.hostGeneration && r.hostGeneration && prev.hostGeneration === r.hostGeneration);
+    const sameOnlineGen = r.online && Boolean(prev.hostGeneration && r.hostGeneration && prev.hostGeneration === r.hostGeneration);
     return {
       ...r,
       ...(r.localDirect !== undefined || prev.localDirect !== undefined
@@ -281,14 +291,18 @@ export function mergeSlimRunnersWithoutFlash(
       connectInitialPrompt: r.connectInitialPrompt ?? prev.connectInitialPrompt,
       universalPreview: r.universalPreview ?? prev.universalPreview,
       codexSessionControl: r.codexSessionControl ?? prev.codexSessionControl,
-      codexGoal: r.codexGoal ?? (sameGen ? prev.codexGoal : undefined),
+      codexGoal: r.codexGoal ?? (sameOnlineGen ? prev.codexGoal : undefined),
       sessionRelease: r.sessionRelease ?? prev.sessionRelease,
       attachRunning: r.attachRunning ?? prev.attachRunning,
       candidates: mergeDiscovery(prev, r),
-      pendingApprovals: r.hasFullDiscovery ? r.pendingApprovals : (r.pendingApprovals?.length ? r.pendingApprovals : (sameGen ? prev.pendingApprovals : undefined)),
-      pendingQuestions: r.hasFullDiscovery ? r.pendingQuestions : (r.pendingQuestions?.length ? r.pendingQuestions : (sameGen ? prev.pendingQuestions : undefined)),
+      pendingApprovals: r.online
+        ? (r.hasFullDiscovery ? r.pendingApprovals : (r.pendingApprovals?.length ? r.pendingApprovals : (sameOnlineGen ? prev.pendingApprovals : undefined)))
+        : undefined,
+      pendingQuestions: r.online
+        ? (r.hasFullDiscovery ? r.pendingQuestions : (r.pendingQuestions?.length ? r.pendingQuestions : (sameOnlineGen ? prev.pendingQuestions : undefined)))
+        : undefined,
       discoveryPending: r.hasFullDiscovery ? false : r.discoveryPending && prev.discoveryPending && !prev.candidates.length,
-      hasFullDiscovery: r.hasFullDiscovery || Boolean(!r.candidates.length && prev.hasFullDiscovery && sameGen),
+      hasFullDiscovery: r.online && (r.hasFullDiscovery || Boolean(!r.candidates.length && prev.hasFullDiscovery && sameOnlineGen)),
     };
   });
 }
@@ -334,7 +348,8 @@ function sessionEqual(a: RemoteSessionInfo, b: RemoteSessionInfo): boolean {
     a.lastActivityAtMs === b.lastActivityAtMs &&
     a.hasExplicitTitle === b.hasExplicitTitle &&
     a.desktopActive === b.desktopActive &&
-    (a.subagents?.length ?? 0) === (b.subagents?.length ?? 0)
+    a.parentProviderSessionId === b.parentProviderSessionId &&
+    subagentsEqual(a.subagents, b.subagents)
   );
 }
 
@@ -486,13 +501,24 @@ export function stabilizeRecordMap<T>(
   return prev;
 }
 
+export function isStaleHelloResponse(
+  current: Pick<RemoteRunnerInfo, 'hostGeneration'>,
+  fresh: Pick<RemoteRunnerInfo, 'hostGeneration'>,
+  expectedGen?: string,
+): boolean {
+  if (!current.hostGeneration || !fresh.hostGeneration) return false;
+  if (fresh.hostGeneration === current.hostGeneration) return false;
+  return expectedGen === undefined || current.hostGeneration !== expectedGen;
+}
+
 export function mergeHelloRunners(
   prev: RemoteRunnerInfo[],
   updatedById: ReadonlyMap<string, RemoteRunnerInfo>,
+  expectedGenById?: ReadonlyMap<string, string>,
 ): RemoteRunnerInfo[] {
   const next = prev.map((r) => {
     const fresh = updatedById.get(r.id);
-    if (!fresh) return r;
+    if (!fresh || isStaleHelloResponse(r, fresh, expectedGenById?.get(r.id))) return r;
     return {
       ...r,
       online: fresh.online,
@@ -562,11 +588,18 @@ export function includePendingLaunches(
   for (const prompt of prompts) {
     if (!prompt.launch || sessions.some(session =>
       session.runnerId === prompt.runnerId && session.hubSessionId === prompt.hubSessionId)) continue;
+    const base = buildConnectingSessionPlaceholder(prompt, runners);
+    const executionState = prompt.status === 'failed'
+      ? 'error'
+      : prompt.status === 'sent'
+        ? (base.online ? 'running' : 'idle')
+        : (base.online ? 'connecting' : 'error');
     pending.push({
-      ...buildConnectingSessionPlaceholder(prompt, runners),
+      ...base,
       title: firstPromptTitle(prompt.text) || prompt.launch.label,
       agent: prompt.launch.agentType ?? 'agenthub',
       workspacePath: prompt.launch.workspacePath,
+      executionState,
       lastActivityAtMs: prompt.createdAt,
     });
   }
@@ -581,13 +614,14 @@ export function buildConnectingSessionPlaceholder(
   const candidate = runner?.candidates.find((entry) =>
     entry.providerSessionId === target.hubSessionId && isCodexNativeThreadId(entry.providerSessionId, entry.provider),
   );
+  const online = Boolean(runner?.online);
   return {
     hubSessionId: target.hubSessionId,
     runnerId: target.runnerId,
     title: candidate ? sanitizeSessionTitle(candidate.title, 'Codex') : '正在连接远端会话…',
     agent: candidate ? 'codex' : 'agenthub',
     workspacePath: candidate?.workspacePath || runner?.workspaces[0] || '.',
-    executionState: candidate?.executionState || 'connecting',
+    executionState: candidate?.executionState || (online ? 'connecting' : 'idle'),
     providerSessionId: candidate?.providerSessionId,
     desktopActive: candidate?.desktopActive,
     lastActivityAtMs: candidate?.lastActivityAtMs,
@@ -595,7 +629,7 @@ export function buildConnectingSessionPlaceholder(
     totalTokens: candidate?.totalTokens,
     controlConnected: false,
     hostGeneration: runner?.hostGeneration ?? '',
-    online: Boolean(runner?.online),
+    online,
   };
 }
 
@@ -694,7 +728,7 @@ export function sanitizeColdCachedSessions(
   if (!sessions || sessions.length === 0) return [];
   if (cachedAt && nowMs - cachedAt <= COLD_CACHE_LIVE_BADGE_TTL_MS) return [...sessions];
   return sessions.map((s) =>
-    s.desktopActive || isLiveRunningExecutionState(s.executionState)
+    s.desktopActive || isAnyLiveExecutionState(s.executionState)
       ? { ...s, executionState: 'idle', desktopActive: false, currentTurnId: null }
       : s,
   );

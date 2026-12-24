@@ -12,9 +12,9 @@ import kotlinx.serialization.json.put
 import java.io.OutputStream
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Dispatcher for Osmat Android Edge v2.6.5 Session, Detached Run Stream, Active Run Replay,
@@ -27,7 +27,6 @@ internal class LoopbackSessionAndRunRoutes(
     private val configStore: SecureConfigStore,
     private val agentRunner: OnDeviceAgentRunner,
     private val runRegistry: AndroidRunRegistry,
-    private val runCounter: AtomicLong,
     private val onRunWakeAcquire: (() -> Unit)?,
     private val onRunWakeRelease: (() -> Unit)?,
     private val onInlineApprovalNeeded: ((approvalId: String, summary: String, sessionId: String?) -> Unit)? = null,
@@ -55,7 +54,11 @@ internal class LoopbackSessionAndRunRoutes(
         when {
             method == "GET" && path == "/v1/sessions" -> {
                 val summary = req.query["summary"] == "1" || req.query["summary"].equals("true", ignoreCase = true)
+                val includeArchived = req.query["includeArchived"] == "1" ||
+                    req.query["includeArchived"].equals("true", ignoreCase = true)
                 val list = configStore.listSessions()
+                    .let { records -> if (includeArchived) records else records.filterNot { it.archived } }
+                    .sortedWith(compareByDescending<SecureConfigStore.StoredSessionRecord> { it.pinned }.thenByDescending { it.updatedAt })
                 respond(
                     200,
                     buildJsonObject {
@@ -73,10 +76,10 @@ internal class LoopbackSessionAndRunRoutes(
                 }
                 val id = body["id"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
                     ?: body["sessionId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: "sess-${System.currentTimeMillis()}"
+                    ?: generateSessionId()
                 val title = body["title"].strOrNull()?.trim()?.ifEmpty { "New Session" } ?: "New Session"
                 val modelId = body["modelId"].strOrNull() ?: configStore.getGatewayConfig().defaultModel
-                val saved = configStore.upsertSession(
+                val saved = configStore.createSessionIfAbsent(
                     SecureConfigStore.StoredSessionRecord(
                         id = id,
                         title = title,
@@ -87,6 +90,18 @@ internal class LoopbackSessionAndRunRoutes(
                         effort = body["effort"].strOrNull()?.trim().orEmpty(),
                     ),
                 )
+                if (saved == null) {
+                    respond(
+                        409,
+                        buildJsonObject {
+                            put("ok", false)
+                            put("code", "SESSION_ALREADY_EXISTS")
+                            put("error", "SESSION_ALREADY_EXISTS")
+                            put("message", "Session \"$id\" already exists.")
+                        }.toString(),
+                    )
+                    return true
+                }
                 respond(200, buildJsonObject { put("ok", true); put("session", saved.toJson()) }.toString())
                 return true
             }
@@ -406,7 +421,7 @@ internal class LoopbackSessionAndRunRoutes(
             ?.value?.removePrefix("Bearer ")?.trim()
             ?.takeIf { it.isNotEmpty() && !LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
         val requestedRunId = body["runId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
-            ?: "run-${runCounter.getAndIncrement()}"
+            ?: generateRunId()
         val sessionId = body["sessionId"].strOrNull()?.trim()?.ifEmpty { "default" } ?: "default"
         val maxTurns = body["maxTurns"].intOrNull() ?: OnDeviceAgentRunner.DEFAULT_MAX_TURNS
         val truncateBeforeEntryId = body["truncateBeforeEntryId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
@@ -556,5 +571,11 @@ internal class LoopbackSessionAndRunRoutes(
 
     companion object {
         private val SSE_PING_BYTES = ": ping\n\n".toByteArray(StandardCharsets.UTF_8)
+
+        internal fun generateRunId(): String =
+            "run-${System.currentTimeMillis()}-${UUID.randomUUID().toString().replace("-", "").take(8)}"
+
+        internal fun generateSessionId(): String =
+            "sess-${System.currentTimeMillis()}-${UUID.randomUUID().toString().replace("-", "").take(8)}"
     }
 }

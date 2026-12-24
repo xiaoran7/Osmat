@@ -138,21 +138,40 @@ describe('Dovet multi-relay isolation, SSE teardown, and origin-bound auth', () 
     const relayB = await startMiniRelay();
     relays.push(relayA, relayB);
 
+    const wsDir = makeDir('osmat-dovet-sse-ws-');
     const srv = createOsmatServer({
       port: 0,
       dataDir: makeDir('osmat-dovet-sse-data-'),
-      workspaceDir: makeDir('osmat-dovet-sse-ws-'),
+      workspaceDir: wsDir,
       skipAdbProbe: true,
       dovetLocalConfigPaths: [],
     });
     servers.push(srv);
     const { url } = await srv.start(0, '127.0.0.1');
 
+    const sessionRes = await fetch(`${url}/v1/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Dovet SSE + Cache Test', workspacePath: wsDir }),
+    });
+    const { session } = (await sessionRes.json()) as { session: { sessionId: string } };
+    const compilePrompt = async () => {
+      const res = await fetch(`${url}/v1/prompt/compile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: session.sessionId, workspacePath: wsDir }),
+      });
+      return (await res.json()) as { ok: boolean; fromCache: boolean; prompt: { registeredTools?: Array<{ name: string }> } };
+    };
+
     await fetch(`${url}/v1/plugins/dovet/config`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled: true, serverUrl: relayA.url, authCode: 'auth-a' }),
+      body: JSON.stringify({ enabled: true, serverUrl: relayA.url, authCode: 'auth-a', enableAgentTools: true }),
     });
+    const initialCompiled = await compilePrompt();
+    expect(initialCompiled.prompt.registeredTools?.some((t) => t.name === 'dovet_deliver')).toBe(true);
+    expect((await compilePrompt()).fromCache).toBe(true);
 
     const openSseAndWaitConnected = async () => {
       const ac = new AbortController();
@@ -181,12 +200,15 @@ describe('Dovet multi-relay isolation, SSE teardown, and origin-bound auth', () 
     expect(chunkAfterCosmetic.done).toBe(false);
     expect(stream1.decoder.decode(chunkAfterCosmetic.value)).toContain('STILL_OPEN');
 
-    // 2. Switching serverUrl from Relay A to Relay B closes active SSE bridge & prevents Relay A leaks
+    // 2. Switching serverUrl from Relay A to Relay B closes active SSE bridge, prevents Relay A leaks, AND invalidates promptCache
     await fetch(`${url}/v1/plugins/dovet/config`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ serverUrl: relayB.url }),
     });
+    const afterSwitchCompiled = await compilePrompt();
+    expect(afterSwitchCompiled.fromCache).toBe(false);
+    expect((await compilePrompt()).fromCache).toBe(true);
     relayA.pushEvent({ event: 'receive', data: { id: 2, type: 'text', room: 'osmat', sender: 'phone', text: 'LEAK_A', time: 2 } });
     let leaked = false;
     let closed = false;
@@ -199,7 +221,7 @@ describe('Dovet multi-relay isolation, SSE teardown, and origin-bound auth', () 
     expect(leaked).toBe(false);
     stream1.ac.abort();
 
-    // 3. Disabling plugin closes active SSE bridge on Relay B
+    // 3. Disabling plugin closes active SSE bridge on Relay B AND invalidates promptCache (removes dovet_deliver)
     const stream2 = await openSseAndWaitConnected();
     await fetch(`${url}/v1/plugins/dovet/config`, {
       method: 'PATCH',
@@ -209,6 +231,9 @@ describe('Dovet multi-relay isolation, SSE teardown, and origin-bound auth', () 
     const afterDisable = await stream2.reader.read();
     expect(afterDisable.done).toBe(true);
     stream2.ac.abort();
+    const afterDisableCompiled = await compilePrompt();
+    expect(afterDisableCompiled.fromCache).toBe(false);
+    expect(afterDisableCompiled.prompt.registeredTools?.some((t) => t.name === 'dovet_deliver')).toBe(false);
   });
 
   it('binds envAuth and local.authCode strictly to matching origins or unoverridden default origin', () => {
