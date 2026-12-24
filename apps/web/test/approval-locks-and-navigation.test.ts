@@ -5,6 +5,7 @@ import { I18nProvider } from '../src/i18n/messages';
 import { OsmatRemoteHeader } from '../src/components/OsmatRemoteHeader';
 import { OsmatRemoteSidebar } from '../src/components/OsmatRemoteSidebar';
 import { useProductRunActions, type ProductRunActionsDeps } from '../src/state/productRunActions';
+import { createRunStreamEventProcessor } from '../src/state/productRunStreamProcessor';
 import { useProductStore } from '../src/state/useProductStore';
 import { fetchProductBootstrap, resolveProductApprovalDetailed } from '../src/state/productApiClient';
 import type { OsmatProductStore, PendingRuntimeApproval } from '../src/types/product';
@@ -352,5 +353,166 @@ describe('Web native approval locks, 404/409 clearing, gateway switch cleanup, a
     (sidebarReviewBtns[0]!.props.onClick as () => void)();
     expect(onSwitchStage).toHaveBeenCalledWith('local', { clearRemote: true });
     expect(selectSession).toHaveBeenCalledWith('sess_approval');
+  });
+});
+
+describe('productRunStreamProcessor approval_resolved identifier guards', () => {
+  function setupStreamProcessor(initialPending: PendingRuntimeApproval | null = null) {
+    let currentApproval: PendingRuntimeApproval | null = initialPending;
+    const processor = createRunStreamEventProcessor(
+      {
+        liveEntriesRef: { current: [] },
+        sessionsRef: { current: [] },
+        streamingRunRef: { current: null },
+        runEpochRef: { current: 1 },
+        manualAbortedRef: { current: false },
+        deletedSessionIdsRef: { current: new Set<string>() },
+        setSessions: () => {},
+        setStreamingRun: () => {},
+        setLastRunAborted: () => {},
+        setCheckpoints: () => {},
+        setCompiledPrompt: () => {},
+        setPendingApproval: (updater) => {
+          currentApproval = typeof updater === 'function' ? updater(currentApproval) : updater;
+        },
+        pushToast: () => {},
+      },
+      {
+        sid: 'sess_approval',
+        initialRunId: 'run_1',
+        myEpoch: 1,
+        initialModel: 'anthropic/claude-opus-4-6',
+        initialMode: 'pi-sovereign',
+        initialEntries: [],
+      },
+    );
+    return { processor, getPending: () => currentApproval };
+  }
+
+  it('keeps pendingApproval when approval_resolved omits approvalId and toolCallId does not match', () => {
+    const { processor, getPending } = setupStreamProcessor();
+    processor.handleEvent({
+      type: 'approval_needed',
+      runId: 'run_1',
+      sessionId: 'sess_approval',
+      turn: 1,
+      toolCallId: 'tool-call-A',
+      toolName: 'exec_shell',
+      code: 'APPROVAL_REQUIRED',
+      reason: 'Confirm command A',
+    });
+    expect(getPending()?.id).toBe('tool-call-A');
+    expect(getPending()?.approvalId).toBeUndefined();
+
+    processor.handleEvent({
+      type: 'approval_resolved',
+      runId: 'run_1',
+      sessionId: 'sess_approval',
+      turn: 1,
+      toolCallId: 'tool-call-B',
+      toolName: 'exec_shell',
+      approved: true,
+    });
+    expect(getPending()?.id).toBe('tool-call-A');
+  });
+
+  it('clears pendingApproval when approval_resolved omits approvalId and toolCallId matches', () => {
+    const { processor, getPending } = setupStreamProcessor();
+    processor.handleEvent({
+      type: 'approval_needed',
+      runId: 'run_1',
+      sessionId: 'sess_approval',
+      turn: 1,
+      toolCallId: 'tool-call-A',
+      toolName: 'exec_shell',
+      code: 'APPROVAL_REQUIRED',
+      reason: 'Confirm command A',
+    });
+
+    processor.handleEvent({
+      type: 'approval_resolved',
+      runId: 'run_1',
+      sessionId: 'sess_approval',
+      turn: 1,
+      toolCallId: 'tool-call-A',
+      toolName: 'exec_shell',
+      approved: true,
+    });
+    expect(getPending()).toBeNull();
+  });
+
+  it('clears pendingApproval when approval_resolved has a non-empty approvalId matching prev.approvalId or prev.id', () => {
+    const byApprovalId = setupStreamProcessor();
+    byApprovalId.processor.handleEvent({
+      type: 'approval_needed',
+      runId: 'run_1',
+      sessionId: 'sess_approval',
+      turn: 1,
+      approvalId: 'apr_match_1',
+      toolCallId: 'tool-call-C',
+      toolName: 'exec_shell',
+      code: 'APPROVAL_REQUIRED',
+      reason: 'Confirm command C',
+    });
+    byApprovalId.processor.handleEvent({
+      type: 'approval_resolved',
+      runId: 'run_1',
+      sessionId: 'sess_approval',
+      turn: 1,
+      approvalId: 'apr_match_1',
+      toolCallId: 'unrelated-tool-call',
+      toolName: 'exec_shell',
+      approved: true,
+    });
+    expect(byApprovalId.getPending()).toBeNull();
+
+    const byPrevId = setupStreamProcessor(makePending({ id: 'apr_id_only', approvalId: undefined }));
+    byPrevId.processor.handleEvent({
+      type: 'approval_resolved',
+      runId: 'run_1',
+      sessionId: 'sess_approval',
+      turn: 1,
+      approvalId: 'apr_id_only',
+      toolCallId: '',
+      toolName: 'exec_shell',
+      approved: true,
+    });
+    expect(byPrevId.getPending()).toBeNull();
+  });
+
+  it('keeps pendingApproval when approval_resolved has undefined approvalId and empty toolCallId', () => {
+    const withToolId = setupStreamProcessor();
+    withToolId.processor.handleEvent({
+      type: 'approval_needed',
+      runId: 'run_1',
+      sessionId: 'sess_approval',
+      turn: 1,
+      toolCallId: 'tool-call-D',
+      toolName: 'exec_shell',
+      code: 'APPROVAL_REQUIRED',
+      reason: 'Confirm command D',
+    });
+    withToolId.processor.handleEvent({
+      type: 'approval_resolved',
+      runId: 'run_1',
+      sessionId: 'sess_approval',
+      turn: 1,
+      toolCallId: '',
+      toolName: 'exec_shell',
+      approved: true,
+    });
+    expect(withToolId.getPending()?.id).toBe('tool-call-D');
+
+    const withEmptyPrevId = setupStreamProcessor(makePending({ id: '', approvalId: undefined }));
+    withEmptyPrevId.processor.handleEvent({
+      type: 'approval_resolved',
+      runId: 'run_1',
+      sessionId: 'sess_approval',
+      turn: 1,
+      toolCallId: '',
+      toolName: 'exec_shell',
+      approved: true,
+    });
+    expect(withEmptyPrevId.getPending()).not.toBeNull();
   });
 });
