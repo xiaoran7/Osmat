@@ -324,6 +324,7 @@ class MainActivity : FragmentActivity() {
     override fun onStop() {
         super.onStop()
         if (isChangingConfigurations) return
+        dictation.onStop()
         OsmatWorkOverlayManager.onAppForegroundChanged(applicationContext, false)
         if (!OsmatWorkOverlayManager.showingSession) {
             webView?.let { wv ->
@@ -335,9 +336,14 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        dictation.onTrimMemory(level)
+    }
+
     override fun onDestroy() {
         OsmatWorkOverlayManager.detachActivity(this)
-        dictation.cancel()
+        dictation.onDestroy()
         OsmatProactivePermissionCoordinator.onActivityDestroyed()
         OsmatPushManager.setOnTokenReadyListener(null)
         fileChooser.onDestroy()

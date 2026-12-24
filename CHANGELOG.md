@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · Android 离线中文听写中断冲刷与有界 Vosk 模型复用
+
+- 修复 Android 离线中文听写（`MandarinDictation` / `OsmatDictation`）在来电抢占音频（`audio.read <= 0`）、`MainActivity.onPause()` 或 `AudioFocus` 丢失时直接丢弃已识别文本的问题：改为保留有界冲刷窗口并冲刷 `confirmed + recognizer.finalResult`，仅在无任何识别文本时上报 `audio-capture` 或超时 `aborted`，同时确保最终文本至多插入原草稿一次且音频全程仅驻留内存不落盘。
+- 引入单槽有界 `VoskModelCache` 与启动前置 `stopped` 检查：取消启动在分配 `Recognizer` 前即早退，连续重试直接复用缓存的 `vosk-model-small-cn-0.22` 模型避免撞上 30 秒超时；空闲超时、`MainActivity.onStop()`、`onDestroy()` 与 `onTrimMemory()` 确定性关闭并释放模型以控制峰值内存。
+- Web 端 `useComposerVoice` 在 `visibilitychange` 切后台且已有预览文本或具备 Android 原生冲刷桥接时触发优雅 `finish()` 而非硬取消，`startDictation` 在 `audio-capture` / `aborted` 中断时将非空 `preview` 抢救为单次 `final`。
+
 - 双端 Wire 错误脱敏与 Android 模型探测鉴权门控：`@osmat/plugins`（`http-resilience.ts`、`wire-client.ts`）与 Android `PhoneDirectWireClient` 统一对非 2xx 响应体、非 SSE 200 响应、SSE 错误帧及网络异常中的 API Key（长度 `>= 6`）与 URL 凭据执行脱敏；Android `MagpieCloudGatewayClient.probeModelsWithMetadata` 对齐服务端规则，禁用 Magpie 插件时不复用插件密钥且仅对 `https://` 目标附加 Cloudflare Access 请求头。
 
 - 对齐 Android 端用量归一化、`run_done` 事件与多协议 Wire 解析：`MagpiePayloadNormalizer` 引入 `resolveUsageTotalTokens` 避免重复计入包含式缓存并移除空 `24h`/`7d` 窗口旧数据回退，`OnDeviceAgentRunner` 补齐 `lastTurnUsage` 与 `totalInputTokens`，`PhoneDirectWireClient`/`PhoneWireGeminiAndPayloads` 修复 DeepSeek 仅 miss 缓存计数、Gemini 跨帧 `thoughtsTokenCount` 保持及 Chat Completions 输出上限字段。
