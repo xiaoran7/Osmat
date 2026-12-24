@@ -67,6 +67,8 @@ export interface ModelDescriptor {
     input: Array<'text' | 'image' | 'pdf' | 'audio'>;
     output: Array<'text' | 'image'>;
   };
+  /** True when the upstream gateway omitted input modality metadata and Osmat fell back locally. */
+  modalitiesUnknown?: boolean;
   preferredWireApi: WireProtocol;
   isVirtualGroup?: boolean;
   price?: ModelPricePerMillion;

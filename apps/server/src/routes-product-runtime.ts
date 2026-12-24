@@ -18,7 +18,7 @@ import {
   analyzeTaskPrompt, formatShanghaiDate, initializeLoopToolSurface,
   parseManualCompactSlashCommand, routeTaskAndModel, runAdaptiveAgentLoop,
 } from '@osmat/harness';
-import { MagpieCloudClient, classifyMagpieModel, getBuiltinModelCatalog } from '@osmat/plugins';
+import { MagpieCloudClient, getBuiltinModelCatalog } from '@osmat/plugins';
 import { listConnectedAdbDevicesFast } from './android-apk-inspector.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
 import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
@@ -43,6 +43,7 @@ import { magpieToolSchema } from './magpie-plugin-store.js';
 import { maskSecretKey } from './product-store.js';
 import { resolvePreviewPrompt } from './prompt-preview.js';
 import { resolveWorkspaceSkillsAsync } from './skill-sync.js';
+import { resolveModelDescriptor } from './magpie-model-discovery.js';
 import { discoverMagpieModelsReadOnly, hasSameUrlOrigin, isMaskedApiKeyPlaceholder, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
 import type { OsmatHubStore } from './store.js';
 import { NodeWorkspaceOperations } from './workspace-ops.js';
@@ -184,26 +185,6 @@ export async function probeHostCapabilities(
   return { ...(await runProbe()) };
 }
 
-async function resolveModelDescriptor(params: {
-  requestedModelId: string;
-  store: OsmatHubStore;
-  upstreamBaseUrl: string;
-  upstreamApiKey: string;
-  probeLiveMagpie: boolean;
-  fetchImpl?: typeof fetch;
-}): Promise<ModelDescriptor> {
-  const diy = params.store.getDiyProfile();
-  if (params.probeLiveMagpie) {
-    const discovered = await discoverMagpieModelsReadOnly(params.store, params.upstreamBaseUrl, params.upstreamApiKey, params.fetchImpl);
-    const liveHit = discovered.models.find((m) => m.id === params.requestedModelId);
-    if (liveHit) return liveHit;
-  } else {
-    const builtin = getBuiltinModelCatalog(diy.tierOverrides).find((m) => m.id === params.requestedModelId);
-    if (builtin) return builtin;
-  }
-  return classifyMagpieModel({ id: params.requestedModelId }, diy.tierOverrides[params.requestedModelId]);
-}
-
 export async function handleProductRuntimeRoute(
   req: IncomingMessage,
   res: ServerResponse,
@@ -242,7 +223,8 @@ export async function handleProductRuntimeRoute(
       requestedModelId, store,
       upstreamBaseUrl: resolveEffectiveUpstreamBase(settings.upstreamBaseUrl || options.magpieUrl),
       upstreamApiKey: settings.upstreamApiKey,
-      probeLiveMagpie: false,
+      probeLiveMagpie: Boolean(options.magpieUrl || settings.upstreamBaseUrl),
+      fetchImpl: options.fetchImpl,
     });
     const diy = { ...store.getDiyProfile(), defaultExecutionPlane: executionPlane };
     const samplePrompt = typeof body.prompt === 'string' && body.prompt.trim() ? body.prompt.trim() : 'Inspect workspace and verify changes.';
@@ -404,6 +386,10 @@ export async function handleProductRuntimeRoute(
       body.permissionPolicy === 'strict' || body.permissionPolicy === 'full' || body.permissionPolicy === 'auto'
         ? body.permissionPolicy
         : undefined;
+    const explicitBodyEffort = body.effort === '' ? '' : isReasoningEffort(body.effort) ? body.effort : undefined;
+    const requestedEffort = explicitBodyEffort !== undefined
+      ? explicitBodyEffort
+      : (isReasoningEffort(session?.effort) ? session.effort : '');
     const requestedPlane: ExecutionPlane = typeof body.executionPlane === 'string' ? (body.executionPlane as ExecutionPlane) : (session?.executionPlane ?? settings.defaultExecutionPlane);
     let requestedWsPath: string | undefined;
     if (typeof body.workspacePath === 'string' && body.workspacePath.trim()) {
@@ -421,6 +407,7 @@ export async function handleProductRuntimeRoute(
       session = productStore.createSession({
         sessionId: requestedSessionId, title: autoTitle,
         workspacePath: requestedWsPath, agentId: requestedAgentId, strengthProfile,
+        ...(explicitBodyEffort !== undefined ? { effort: explicitBodyEffort } : {}),
         modelId: requestedModelId, harnessMode: requestedMode, executionPlane: requestedPlane,
       });
     } else {
@@ -440,6 +427,7 @@ export async function handleProductRuntimeRoute(
         ...(shouldRetitle ? { title: autoTitle } : {}),
         ...(requestedWsPath ? { workspacePath: requestedWsPath } : {}),
         ...(explicitActiveLeaf !== undefined ? { activeLeafId: explicitActiveLeaf } : {}),
+        ...(explicitBodyEffort !== undefined ? { effort: explicitBodyEffort } : {}),
         agentId: requestedAgentId, strengthProfile,
         modelId: requestedModelId, harnessMode: requestedMode, executionPlane: requestedPlane,
       }) ?? session;
@@ -578,8 +566,8 @@ export async function handleProductRuntimeRoute(
       if (attachedImages) taskProfile.hasVisualInput = true;
       const decision = routeTaskAndModel(model, taskProfile, effectiveDiy, requestedMode);
       runCtrl.acceptsSteerImages = !decision.enabledGuards.includes('multimodal-context-firewall');
-      if (isReasoningEffort(body.effort) && model.supportedEfforts.includes(body.effort)) {
-        decision.recommendedEffort = body.effort;
+      if (isReasoningEffort(requestedEffort) && model.supportedEfforts.includes(requestedEffort)) {
+        decision.recommendedEffort = requestedEffort;
       }
       // Always provide mtime-cached AGENTS.md so mid-run compaction never loses project rules & breaks upstream KV-Cache!
       const agentsMdContent = readWorkspaceAgentsMd(effectiveWsRoot);

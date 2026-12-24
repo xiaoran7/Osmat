@@ -17,10 +17,24 @@ export interface RawMagpieModel {
   supported_reasoning_levels?: Array<string | { effort: string }>;
   supportedReasoningEfforts?: Array<string | { reasoningEffort: string }>;
   supportedEfforts?: string[];
+  supported_parameters?: string[];
   context_window?: number;
+  context_length?: number;
+  max_model_len?: number;
   max_output_tokens?: number;
+  max_completion_tokens?: number;
+  top_provider?: {
+    context_length?: number;
+    max_completion_tokens?: number;
+  };
   native_endpoints?: string[];
+  endpoints?: string[];
   modalities?: { input?: string[]; output?: string[] };
+  architecture?: {
+    modality?: string;
+    input_modalities?: string[];
+    output_modalities?: string[];
+  };
   service_tiers?: string[];
   web_search?: boolean;
   tool_call?: boolean;
@@ -48,6 +62,13 @@ function tokenizeSlug(value: string): string[] {
   return value.toLowerCase().split(/[/\-_.:@\s]+/).filter(Boolean);
 }
 
+function firstPositiveFinite(...values: unknown[]): number | undefined {
+  for (const value of values) {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
+  }
+  return undefined;
+}
+
 function resolveWireProtocol(endpoints: string[] | undefined, provider: string, lowerId: string): WireProtocol {
   const lowerProvider = provider.toLowerCase();
   const isGoogleGemini = lowerProvider === 'google' || lowerProvider === 'gemini' || lowerId.includes('gemini');
@@ -59,8 +80,6 @@ function resolveWireProtocol(endpoints: string[] | undefined, provider: string, 
     if (endpoints.some((ep) => ep.includes('/v1beta'))) return 'gemini-generate-content';
     return 'openai-completions';
   }
-  if (lowerProvider === 'anthropic') return 'anthropic-messages';
-  if (lowerProvider === 'google' || lowerProvider === 'gemini') return 'gemini-generate-content';
   return 'openai-completions';
 }
 
@@ -135,9 +154,21 @@ export function classifyMagpieModel(
 
   // Signal 2: Reasoning capability & effort ceiling
   const declared = readReasoningEfforts(raw)?.map(level => level.toLowerCase());
-  const supportedEfforts = REASONING_EFFORTS.filter(level => declared?.includes(level));
+  const supportedParams = Array.isArray(raw.supported_parameters)
+    ? new Set(raw.supported_parameters.filter((p): p is string => typeof p === 'string').map((p) => p.trim().toLowerCase()))
+    : null;
+  const hasReasoningEffortParam = Boolean(
+    supportedParams?.has('reasoning') || supportedParams?.has('reasoning_effort'),
+  );
+  const hasIncludeReasoningParam = Boolean(supportedParams?.has('include_reasoning'));
+  const supportedEfforts =
+    declared !== undefined
+      ? REASONING_EFFORTS.filter((level) => declared.includes(level))
+      : hasReasoningEffortParam
+        ? (['low', 'medium', 'high'] as const).slice()
+        : [];
   const reasoning = Boolean(
-    raw.reasoning || supportedEfforts.some((effort) => effort !== 'none'),
+    raw.reasoning || hasReasoningEffortParam || hasIncludeReasoningParam || supportedEfforts.some((effort) => effort !== 'none'),
   );
   if (supportedEfforts.includes('xhigh')) {
     score += 14;
@@ -170,13 +201,11 @@ export function classifyMagpieModel(
 
   // Signal 4: Context window & max output token capacity
   const contextWindow =
-    typeof raw.context_window === 'number' && Number.isFinite(raw.context_window) && raw.context_window > 0
-      ? raw.context_window
-      : 128_000;
+    firstPositiveFinite(raw.context_window, raw.context_length, raw.max_model_len, raw.top_provider?.context_length)
+    ?? 128_000;
   const maxOutputTokens =
-    typeof raw.max_output_tokens === 'number' && Number.isFinite(raw.max_output_tokens) && raw.max_output_tokens > 0
-      ? raw.max_output_tokens
-      : 8_192;
+    firstPositiveFinite(raw.max_output_tokens, raw.top_provider?.max_completion_tokens, raw.max_completion_tokens)
+    ?? 8_192;
   if (contextWindow >= 300_000 && maxOutputTokens >= 32_000) {
     score += 10;
     reasons.push(`capacity:large-context(${Math.round(contextWindow / 1000)}k)`);
@@ -189,7 +218,7 @@ export function classifyMagpieModel(
   }
 
   // Signal 5: Native wire protocol endpoint fidelity
-  const rawEndpoints = raw.native_endpoints ?? (raw as { endpoints?: string[] }).endpoints;
+  const rawEndpoints = raw.native_endpoints ?? raw.endpoints;
   const preferredWireApi = resolveWireProtocol(rawEndpoints, provider, lowerId);
   if (
     preferredWireApi === 'anthropic-messages' ||
@@ -215,14 +244,29 @@ export function classifyMagpieModel(
     reasons.push(`override:pinned-${overrideTier}`);
   }
 
-  const rawInputs = raw.modalities?.input ?? ['text'];
-  const inputModalities = rawInputs.filter((m): m is 'text' | 'image' | 'pdf' | 'audio' =>
-    VALID_INPUT_MODALITIES.has(m as 'text' | 'image' | 'pdf' | 'audio'),
-  );
-  const rawOutputs = raw.modalities?.output ?? ['text'];
-  const outputModalities = rawOutputs.filter((m): m is 'text' | 'image' =>
-    VALID_OUTPUT_MODALITIES.has(m as 'text' | 'image'),
-  );
+  const declaredInputs =
+    Array.isArray(raw.modalities?.input) && raw.modalities.input.length > 0
+      ? raw.modalities.input
+      : Array.isArray(raw.architecture?.input_modalities) && raw.architecture.input_modalities.length > 0
+        ? raw.architecture.input_modalities
+        : undefined;
+  const modalitiesUnknown = declaredInputs === undefined;
+  const inputModalities = (declaredInputs ?? ['text'])
+    .map((m) => (typeof m === 'string' ? m.trim().toLowerCase() : ''))
+    .filter((m): m is 'text' | 'image' | 'pdf' | 'audio' =>
+      VALID_INPUT_MODALITIES.has(m as 'text' | 'image' | 'pdf' | 'audio'),
+    );
+  const declaredOutputs =
+    Array.isArray(raw.modalities?.output) && raw.modalities.output.length > 0
+      ? raw.modalities.output
+      : Array.isArray(raw.architecture?.output_modalities) && raw.architecture.output_modalities.length > 0
+        ? raw.architecture.output_modalities
+        : undefined;
+  const outputModalities = (declaredOutputs ?? ['text'])
+    .map((m) => (typeof m === 'string' ? m.trim().toLowerCase() : ''))
+    .filter((m): m is 'text' | 'image' =>
+      VALID_OUTPUT_MODALITIES.has(m as 'text' | 'image'),
+    );
 
   return {
     id: raw.id,
@@ -239,6 +283,7 @@ export function classifyMagpieModel(
       input: inputModalities.length > 0 ? inputModalities : ['text'],
       output: outputModalities.length > 0 ? outputModalities : ['text'],
     },
+    ...(modalitiesUnknown ? { modalitiesUnknown: true } : {}),
     preferredWireApi,
     ...(isVirtualGroup ? { isVirtualGroup: true } : {}),
     ...(price ? { price } : {}),

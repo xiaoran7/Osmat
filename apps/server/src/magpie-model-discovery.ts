@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
-import type { MagpieDiscoveryResult } from '@osmat/protocol';
+import type { MagpieDiscoveryResult, ModelDescriptor } from '@osmat/protocol';
 import {
   classifyMagpieModel,
+  getBuiltinModelCatalog,
   redactUrlSecretsInMessage,
   sanitizeUrlForError,
   validateMagpieEndpoint,
@@ -53,7 +54,9 @@ function isChatCapableMagpieModel(item: unknown): item is RawMagpieModel {
   ) {
     return false;
   }
-  const outMods = (candidate.modalities as { output?: unknown } | undefined)?.output;
+  const outMods =
+    (candidate.modalities as { output?: unknown } | undefined)?.output ??
+    (candidate.architecture as { output_modalities?: unknown } | undefined)?.output_modalities;
   if (Array.isArray(outMods) && outMods.length > 0 && !outMods.includes('text')) return false;
   return true;
 }
@@ -438,3 +441,66 @@ export async function discoverMagpieModelsReadOnly(
   }
   return runProbe();
 }
+
+const DEFAULT_FALLBACK_CONTEXT_WINDOW = 128_000;
+const DEFAULT_FALLBACK_MAX_OUTPUT_TOKENS = 8_192;
+
+function backfillModelDescriptorFromBuiltin(
+  live: ModelDescriptor,
+  builtin: ModelDescriptor,
+): ModelDescriptor {
+  const needsModalities = Boolean(live.modalitiesUnknown);
+  const needsEfforts = live.supportedEfforts.length === 0 && builtin.supportedEfforts.length > 0;
+  const needsReasoning = !live.reasoning && builtin.reasoning;
+  const needsContext = live.contextWindow === DEFAULT_FALLBACK_CONTEXT_WINDOW && builtin.contextWindow !== DEFAULT_FALLBACK_CONTEXT_WINDOW;
+  const needsMaxOut = live.maxOutputTokens === DEFAULT_FALLBACK_MAX_OUTPUT_TOKENS && builtin.maxOutputTokens !== DEFAULT_FALLBACK_MAX_OUTPUT_TOKENS;
+  const needsDisplayName = live.displayName === live.id && builtin.displayName !== builtin.id;
+  const needsPrice = live.price === undefined && builtin.price !== undefined;
+
+  if (!needsModalities && !needsEfforts && !needsReasoning && !needsContext && !needsMaxOut && !needsDisplayName && !needsPrice) {
+    return live;
+  }
+
+  const merged: ModelDescriptor = {
+    ...live,
+    ...(needsDisplayName ? { displayName: builtin.displayName } : {}),
+    ...(needsContext ? { contextWindow: builtin.contextWindow } : {}),
+    ...(needsMaxOut ? { maxOutputTokens: builtin.maxOutputTokens } : {}),
+    ...(needsReasoning ? { reasoning: true } : {}),
+    ...(needsEfforts ? { supportedEfforts: [...builtin.supportedEfforts] } : {}),
+    ...(needsModalities
+      ? { modalities: { input: [...builtin.modalities.input], output: [...builtin.modalities.output] } }
+      : {}),
+    ...(needsPrice && builtin.price ? { price: { ...builtin.price } } : {}),
+    preferredWireApi: live.preferredWireApi,
+  };
+  if (needsModalities) delete merged.modalitiesUnknown;
+  return merged;
+}
+
+export async function resolveModelDescriptor(params: {
+  requestedModelId: string;
+  store: OsmatHubStore;
+  upstreamBaseUrl: string;
+  upstreamApiKey: string;
+  probeLiveMagpie: boolean;
+  fetchImpl?: typeof fetch;
+}): Promise<ModelDescriptor> {
+  const diy = params.store.getDiyProfile();
+  const builtin = getBuiltinModelCatalog(diy.tierOverrides).find((m) => m.id === params.requestedModelId);
+  if (params.probeLiveMagpie) {
+    const discovered = await discoverMagpieModelsReadOnly(
+      params.store,
+      params.upstreamBaseUrl,
+      params.upstreamApiKey,
+      params.fetchImpl,
+    );
+    const liveHit = discovered.models.find((m) => m.id === params.requestedModelId);
+    if (liveHit) {
+      return builtin ? backfillModelDescriptorFromBuiltin(liveHit, builtin) : liveHit;
+    }
+  }
+  if (builtin) return builtin;
+  return classifyMagpieModel({ id: params.requestedModelId }, diy.tierOverrides[params.requestedModelId]);
+}
+
