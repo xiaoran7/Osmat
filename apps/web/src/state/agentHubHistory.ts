@@ -55,6 +55,17 @@ export function hasLoadedHistory(events: readonly RemoteEventEnvelope[]) {
   return hasTranscriptContent(events) || events.some(frame => interruptedTurnIds(toCoreRemoteEvent(frame).payload.event).length > 0);
 }
 
+export function shouldPreferLocalBackgroundPoll(params: {
+  session: Pick<RemoteSessionInfo, 'agent' | 'controlConnected'> | null | undefined;
+  runner: Pick<RemoteRunnerInfo, 'localDirect'> | null | undefined;
+  activeSessionRunning: boolean;
+  events: readonly RemoteEventEnvelope[];
+}): boolean {
+  if (params.session?.agent !== 'codex' || !params.runner?.localDirect) return false;
+  if (!params.session.controlConnected) return true;
+  return !params.activeSessionRunning && !finalAnswerTurn(params.events);
+}
+
 interface PendingHistoryRetryState {
   key: string;
   count: number;

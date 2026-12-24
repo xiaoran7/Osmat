@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-23 · 修复 Codex 交接折叠作用域分隔符、释放后本机直连轮询与无 ID JSONL 尾部守卫
+
+- 修复 `foldRemoteEvents`（`apps/web/src/lib/agenthubRemoteFold.ts`）构造 `scope` 缺少末尾 `::` 分隔符导致历史条目 ID 拼成 `pc::hub-1user:turn-1`、无法命中核心 `::` 别名去重而在快照切实时流时重复渲染用户消息的问题。
+- 抽离纯函数 `shouldPreferLocalBackgroundPoll`（`apps/web/src/state/agentHubHistory.ts`）并接入 `useAgentHubStore.ts`，使本机直连（`localDirect`）Runner 上已释放或预览态的 Codex 会话在桌面端运行中及已有历史 `final_answer` 后均启用 `preferLocal=true` 后台轮询，持续同步桌面端新轮次。
+- 修复 `shouldRejectRegressiveBackgroundSnapshot`（`apps/web/src/state/agentHubSnapshotGuard.ts`）校验 `afterLatestMessageId` 时跳过无 ID JSONL 尾部消息而误匹配旧 ID 的问题：改为检查实际末尾消息条目，放行包含新无 ID JSONL 尾部的递增快照，同时保留对真正回退前缀与末尾旧 ID 快照的拦截。
+
 - 修复 Android 息屏场景下悬浮工作窗残留导致活动会话横幅通知被降级与 WebView 定时器未暂停的问题：`OsmatWorkOverlayManager.shouldOpenSessionWindow` 与 `openSessionWindow` 新增屏幕交互态（`PowerManager.isInteractive`）门控，收到 `Intent.ACTION_SCREEN_OFF` 时关闭已展开浮窗并暂停已停止 `MainActivity` 的 WebView 定时器；`OsmatNotificationHelper.taskInForeground` 同步按屏幕交互态门控，确保息屏期间 `osmat_alerts_v3` 正常弹出高优先级横幅提醒。
 
 - 修复 `AgentHubApprovalCard` 本地 `pending` 反馈遮蔽服务端确认失败长达 15 秒及只读预览会话误点"取消本轮"的问题：提交时记录基准 `approval.decision` 引用，并通过纯函数优先感知新的 `decision.status === 'failed'` 立即展示失败提示与重试按钮、停止 3 秒轮询并清理过期本地反馈（保留对同失败对象重试进入 `pending` 轮询与 15 秒兜底语义）；当 `approval.canDecline === false` 且会话未接管或处于 `releasing_control` 时禁用"取消本轮"按钮、阻止无效 `interrupt` 派发并展示中英文控制权提示（点击中途失控返回 `false` 时诚实显示失败提示而非卡死在加载态）。

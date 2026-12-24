@@ -16,6 +16,9 @@ import {
 import { AgentHubControlStrip } from '../src/components/AgentHubControlStrip';
 import { idleCodexBinding, releaseSessionControl, takeOverIdleCodex } from '../src/lib/codexTakeover';
 import { formatRemoteErrorCode, type RemoteRunnerInfo, type RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
+import { foldRemoteEvents } from '../src/lib/agenthubRemoteFold';
+import { shouldPreferLocalBackgroundPoll } from '../src/state/agentHubHistory';
+import { shouldRejectRegressiveBackgroundSnapshot } from '../src/state/agentHubSnapshotGuard';
 import { useAgentHubActions } from '../src/state/useAgentHubActions';
 import { createTimerBag } from '../src/state/ephemeralStores';
 import { migrateStagedAttachmentsMap, remoteQueuePath } from '../src/state/useRemotePromptQueue';
@@ -734,5 +737,56 @@ describe('Codex handoff', () => {
       desktopActive: false,
     });
     expect(typeof liveSessions[0]?.bindingStateAtMs).toBe('number');
+  });
+
+  it('deduplicates snapshot-to-live user prompts with :: scope and keeps released Codex polls local-direct', () => {
+    const snap = (cursor: number, items: Array<Record<string, unknown>>) => ({
+      cursor, runner_id: 'pc',
+      payload: { type: 'event', event: { kind: 'history/snapshot', hub_session_id: 'hub-1', raw: { params: { items } } } },
+    });
+    const finalTurnEvents = [
+      snap(1, [
+        { kind: 'message', role: 'user', id: 'user:turn-1', turn_id: 'turn-1', text: 'check handoff' },
+        { kind: 'message', role: 'assistant', id: 'msg-1', turn_id: 'turn-1', phase: 'final_answer', text: 'done 1' },
+      ]),
+      {
+        cursor: 2, runner_id: 'pc',
+        payload: { type: 'event', event: { kind: 'item/completed', hub_session_id: 'hub-1',
+          raw: { params: { turnId: 'turn-1', item: { type: 'userMessage', id: 'native-u1', text: 'check handoff' } } } } },
+      },
+    ];
+    const userItems = foldRemoteEvents(finalTurnEvents, 'hub-1', [], 'turn-1').items.filter(item => item.kind === 'user');
+    expect(userItems.map(item => item.id)).toEqual(['pc::hub-1::user:turn-1']);
+
+    const finalSnapshot = [finalTurnEvents[0]!];
+    const localRunner = { ...runner, localDirect: true };
+    const released = { ...session, agent: 'codex', controlConnected: false };
+    const controlled = { ...session, agent: 'codex', controlConnected: true };
+    expect(shouldPreferLocalBackgroundPoll({ session: released, runner: localRunner, activeSessionRunning: true, events: finalSnapshot })).toBe(true);
+    expect(shouldPreferLocalBackgroundPoll({ session: released, runner: localRunner, activeSessionRunning: false, events: finalSnapshot })).toBe(true);
+    expect(shouldPreferLocalBackgroundPoll({ session: released, runner, activeSessionRunning: false, events: [] })).toBe(false);
+    expect(shouldPreferLocalBackgroundPoll({ session: { ...released, agent: 'claude' }, runner: localRunner, activeSessionRunning: false, events: [] })).toBe(false);
+    expect(shouldPreferLocalBackgroundPoll({ session: controlled, runner: localRunner, activeSessionRunning: true, events: [] })).toBe(false);
+    expect(shouldPreferLocalBackgroundPoll({ session: controlled, runner: localRunner, activeSessionRunning: false, events: finalSnapshot })).toBe(false);
+    expect(shouldPreferLocalBackgroundPoll({ session: controlled, runner: localRunner, activeSessionRunning: false, events: [] })).toBe(true);
+  });
+
+  it('accepts newer ID-less JSONL tail snapshots while still blocking genuine regressions', () => {
+    const msg = (role: 'user' | 'assistant', text: string, id?: string) => ({ kind: 'message', role, text, ...(id ? { id } : {}) });
+    const snap = (cursor: number, items: Array<Record<string, unknown>>) => ({
+      cursor, runner_id: 'pc',
+      payload: { type: 'event', event: { kind: 'history/snapshot', hub_session_id: 'hub-1', raw: { params: { items } } } },
+    });
+    const prev = [snap(10, [msg('user', 'q1', 'u1'), msg('assistant', 'ans1', 'a1'), msg('user', 'q2', 'u2'), msg('assistant', 'ans2', 'a2')])];
+    const newerIdlessTail = [snap(0, [
+      msg('user', 'q1', 'u1'), msg('assistant', 'ans1', 'a1'),
+      msg('user', 'q2'), msg('assistant', 'ans2'), msg('user', 'q3 from desktop'), msg('assistant', 'ans3 from desktop'),
+    ])];
+    const olderTailId = [snap(0, [msg('user', 'q0', 'u0'), msg('assistant', 'ans0', 'a0'), msg('user', 'q1', 'u1'), msg('assistant', 'ans1', 'a1')])];
+    const idlessPrefix = [snap(0, [msg('user', 'q1'), msg('assistant', 'ans1')])];
+    const idlessFull = [snap(10, [msg('user', 'q1'), msg('assistant', 'ans1'), msg('user', 'q2')])];
+    expect(shouldRejectRegressiveBackgroundSnapshot(prev, newerIdlessTail, true)).toBe(false);
+    expect(shouldRejectRegressiveBackgroundSnapshot(prev, olderTailId, true)).toBe(true);
+    expect(shouldRejectRegressiveBackgroundSnapshot(idlessFull, idlessPrefix, true)).toBe(true);
   });
 });
