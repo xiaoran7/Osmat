@@ -167,12 +167,15 @@ jobs:
       - name: Run Windows Rust workspace tests
         working-directory: apps/desktop-win
         shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'test-rust.log'
           npm run test:rust 2>&1 | Tee-Object -FilePath $log
           $code = $LASTEXITCODE
           if ($code -ne 0) {
-            Get-Content $log | Select-String -Pattern 'error(\[|:)|FAILED|panicked at|assertion|test result:' | Select-Object -Last 20 | ForEach-Object {
+            Get-Content $log | Select-String -CaseSensitive -Pattern 'error(\[|:)|FAILED|panicked at|test result:' | Select-Object -Last 20 | ForEach-Object {
               Write-Output "::error::$($_.Line)"
             }
             exit $code
