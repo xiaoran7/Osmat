@@ -32,7 +32,6 @@ import {
   resolveEffectiveLeafId,
   resolvePermissionPolicy,
   seedPriorMessages,
-  validateToolCallArguments,
 } from './agent-loop-helpers.js';
 import {
   parseManualCompactSlashCommand,
@@ -42,16 +41,17 @@ import {
   type PrefetchedSubagentMap,
 } from './agent-loop-subagents.js';
 import {
+  executeProgressiveToolSearch,
+  gateAndActivateToolCall,
+  initializeLoopToolSurface,
+} from './agent-loop-tool-surface.js';
+import {
   consumePrefetchedToolEntry,
   drainPrefetchedBatch,
-  enforcePreToolApprovalGate,
   evaluatePostTurnCompletionGuards,
   evaluateRepeatCallStep,
   executeExtraToolSafely,
-  executeProgressiveToolSearch,
   handlePostToolApprovalPause,
-  initializeLoopToolSurface,
-  maybeAutoActivateDeferredTool,
   planConcurrentReadonlyPrefetch,
   skipRemainingBatchToolCalls,
   type PostTurnGuardState,
@@ -564,12 +564,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       if (signal?.aborted) break;
       const call = turnRes.toolCalls[callIdx]!;
 
-      maybeAutoActivateDeferredTool({
-        callName: call.name, toolSchemaMap, deferredToolPool, activeTools, nextSections, appendEntry,
-      });
-
       const prefetch = {
-        callIdx, toolCalls: turnRes.toolCalls, toolSchemaMap, decision, permissionPolicy, sessionAllowedTools,
+        callIdx, toolCalls: turnRes.toolCalls, toolSchemaMap, deferredToolPool, decision, permissionPolicy, sessionAllowedTools,
         lastCallName, lastCallSig, lastCallInput, consecutiveRepeats, signal: batchAbort.signal,
       };
       planConcurrentReadonlyPrefetch({
@@ -604,34 +600,14 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         continue;
       }
 
-      if (!toolSchemaMap.has(call.name) && !hasCatchAllExtraExecutor) {
-        const unauthMsg = `[UNAUTHORIZED_TOOL] Tool "${call.name}" is not enabled in this runtime profile${readonlySubagent ? ' (readonly subagent)' : ''}.`;
-        emitToolExchange(call, 'blocked', unauthMsg, true);
-        emitToolEnd(turn, call, 'blocked', true, unauthMsg, toolStartMs);
-        continue;
-      }
-
-      if (call.parseError) {
-        const parseMsg = `Malformed tool JSON arguments: ${call.parseError}`;
-        emitToolExchange(call, 'failed', parseMsg, true);
-        emitToolEnd(turn, call, 'failed', true, parseMsg, toolStartMs);
-        continue;
-      }
-
-      const validationErr = validateToolCallArguments(call, toolSchemaMap.get(call.name));
-      if (validationErr) {
-        emitToolExchange(call, 'failed', `[VALIDATION_ERROR] ${validationErr}`, true);
-        emitToolEnd(turn, call, 'failed', true, `[VALIDATION_ERROR] ${validationErr}`, toolStartMs, true);
-        continue;
-      }
-
-      const approvalOutcome = await enforcePreToolApprovalGate({
-        call, options, permissionPolicy, sessionAllowedTools, signal, appendEntry,
-        emitToolExchange: (c, st, msg, isErr) => emitToolExchange(c, st, msg, isErr),
-        emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
+      const gateOutcome = await gateAndActivateToolCall({
+        call, toolSchemaMap, deferredToolPool, activeTools, nextSections,
+        hasCatchAllExtraExecutor, readonlySubagent, options, permissionPolicy,
+        sessionAllowedTools, signal, appendEntry, emitToolExchange,
+        emitToolEnd: (c, st, isErr, msg, recoverable) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs, recoverable),
       });
-      if (signal?.aborted || approvalOutcome === 'aborted') break;
-      if (approvalOutcome === 'blocked') continue;
+      if (signal?.aborted || gateOutcome === 'aborted') break;
+      if (gateOutcome === 'skip') continue;
 
       let pauseForApproval: { code: string; reason: string } | undefined;
       if (call.name === 'tool_search') {
@@ -677,61 +653,66 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         const st = pauseForApproval ? 'blocked' : subOutcome.ok ? 'completed' : 'failed';
         emitToolExchange(call, st, subOutcome.content, !subOutcome.ok, subOutcome.diffStat);
         emitToolEnd(turn, call, st, !subOutcome.ok, subOutcome.content, toolStartMs);
-      } else if (options.extraToolExecutor && (extraToolNames.has(call.name) || hasCatchAllExtraExecutor)) {
-        const originalExtraName = extraToolAliases.get(call.name);
-        const executor: NonNullable<LiveAgentLoopOptions['extraToolExecutor']> = originalExtraName
-          ? (c, opts) => options.extraToolExecutor!({ ...c, name: originalExtraName }, opts)
-          : options.extraToolExecutor;
-        await executeExtraToolSafely({
-          call, executor, signal, readTokensByPath, lastKnownContentByPath,
-          emitToolExchange: (c, st, msg, isErr) => emitToolExchange(c, st, msg, isErr),
-          emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
-        });
       } else {
-        let outcome: Awaited<ReturnType<typeof dispatchWorkspaceOrCodemodeTool>>;
-        if (prefetchedEntry) {
-          outcome = await consumePrefetchedToolEntry({
-            entry: prefetchedEntry, callIdx, consumedToolIndices, readTokensByPath, lastKnownContentByPath,
-          });
-        } else {
-          outcome = await dispatchWorkspaceOrCodemodeTool({
-            call, decision, workspace, codemodeRunner, readTokensByPath, lastKnownContentByPath,
-            sessionId, nextCheckpointId: () => `${sessionId}-cp-${String(++checkpointSeq).padStart(2, '0')}`,
-            hostHandlers, memoryStore, skillsRegistry, signal,
-            onShellOutputDelta: (stream, delta) => {
-              onLoopEvent?.({ type: 'tool_output_delta', sessionId, turn, toolCallId: call.id, toolName: call.name, stream, delta });
-            },
-          });
+        let extraHandled = false;
+        if (options.extraToolExecutor && (extraToolNames.has(call.name) || hasCatchAllExtraExecutor)) {
+          const originalExtraName = extraToolAliases.get(call.name);
+          const executor: NonNullable<LiveAgentLoopOptions['extraToolExecutor']> = originalExtraName
+            ? (c, opts) => options.extraToolExecutor!({ ...c, name: originalExtraName }, opts)
+            : options.extraToolExecutor;
+          extraHandled = (await executeExtraToolSafely({
+            call, executor, signal, readTokensByPath, lastKnownContentByPath,
+            allowFallthrough: hasCatchAllExtraExecutor && !extraToolNames.has(call.name) && toolSchemaMap.has(call.name),
+            emitToolExchange: (c, st, msg, isErr) => emitToolExchange(c, st, msg, isErr),
+            emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
+          })) !== 'fallthrough';
         }
+        if (!extraHandled) {
+          let outcome: Awaited<ReturnType<typeof dispatchWorkspaceOrCodemodeTool>>;
+          if (prefetchedEntry) {
+            outcome = await consumePrefetchedToolEntry({
+              entry: prefetchedEntry, callIdx, consumedToolIndices, readTokensByPath, lastKnownContentByPath,
+            });
+          } else {
+            outcome = await dispatchWorkspaceOrCodemodeTool({
+              call, decision, workspace, codemodeRunner, readTokensByPath, lastKnownContentByPath,
+              sessionId, nextCheckpointId: () => `${sessionId}-cp-${String(++checkpointSeq).padStart(2, '0')}`,
+              hostHandlers, memoryStore, skillsRegistry, signal,
+              onShellOutputDelta: (stream, delta) => {
+                onLoopEvent?.({ type: 'tool_output_delta', sessionId, turn, toolCallId: call.id, toolName: call.name, stream, delta });
+              },
+            });
+          }
 
-        if (outcome.recoverable) {
-          lastCallName = '';
-          lastCallInput = null;
-          lastCallSig = null;
-          consecutiveRepeats = 0;
-        }
+          if (outcome.recoverable) {
+            lastCallName = '';
+            lastCallInput = null;
+            lastCallSig = null;
+            consecutiveRepeats = 0;
+          }
 
-        if (outcome.guardTriggered) recordGuard(outcome.guardTriggered);
-        if (outcome.readPath) readFilesSet.add(outcome.readPath);
-        if (outcome.modifiedPath) recordModified(outcome.modifiedPath);
-        if (outcome.modifiedPaths) {
-          for (const mp of outcome.modifiedPaths) recordModified(mp);
-        }
-        if (outcome.checkpoint) {
-          checkpoints.push(outcome.checkpoint);
-          const sseCheckpoint = { ...outcome.checkpoint, beforeContent: '', afterContent: '' };
-          onLoopEvent?.({ type: 'checkpoint_created', sessionId, checkpoint: sseCheckpoint });
-        }
-        if (outcome.todosUpdated) {
-          postTurnGuardState.activeRunTodosUpdated = true;
-          todos = outcome.todosUpdated;
-          onLoopEvent?.({ type: 'todo_update', sessionId, todos });
-        }
+          if (outcome.guardTriggered) recordGuard(outcome.guardTriggered);
+          if (outcome.readPath) readFilesSet.add(outcome.readPath);
+          if (outcome.modifiedPath) recordModified(outcome.modifiedPath);
+          if (outcome.modifiedPaths) {
+            for (const mp of outcome.modifiedPaths) recordModified(mp);
+          }
+          if (outcome.checkpoint) {
+            checkpoints.push(outcome.checkpoint);
+            const sseCheckpoint = { ...outcome.checkpoint, beforeContent: '', afterContent: '' };
+            onLoopEvent?.({ type: 'checkpoint_created', sessionId, checkpoint: sseCheckpoint });
+          }
+          if (outcome.todosUpdated) {
+            postTurnGuardState.activeRunTodosUpdated = true;
+            todos = outcome.todosUpdated;
+            onLoopEvent?.({ type: 'todo_update', sessionId, todos });
+          }
 
-        emitToolExchange(call, outcome.toolStatus, outcome.content, outcome.isError, outcome.diffStat, outcome.images);
-        emitToolEnd(turn, call, outcome.toolStatus, outcome.isError, outcome.content, toolStartMs, outcome.recoverable);
+          emitToolExchange(call, outcome.toolStatus, outcome.content, outcome.isError, outcome.diffStat, outcome.images);
+          emitToolEnd(turn, call, outcome.toolStatus, outcome.isError, outcome.content, toolStartMs, outcome.recoverable);
 
-        pauseForApproval = outcome.pauseForApproval;
+          pauseForApproval = outcome.pauseForApproval;
+        }
       }
 
       if (pauseForApproval) {
