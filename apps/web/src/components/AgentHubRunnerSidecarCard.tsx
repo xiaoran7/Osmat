@@ -20,6 +20,7 @@ import {
   stopDesktopOsmatRunner,
   takeoverDesktopLegacyRunner,
   type DesktopOsmatRunnerStatus,
+  type DesktopRunnerActionOutcome,
 } from '../utils/tauriHostBridge';
 import { IconAlertFence, IconCheck, IconMonitor, IconPlay, IconRefresh, IconStop } from './Icons';
 
@@ -94,6 +95,57 @@ export async function requestAutoBindRunner(
     message: data.message,
     error: data.error,
   };
+}
+
+export interface AutoBindRunnerDeps {
+  inTauri: boolean;
+  currentStatus: DesktopOsmatRunnerStatus | null;
+  workspacePath?: string;
+  forceRebind: boolean;
+  startDesktopRunner: (workspacePath?: string) => Promise<DesktopRunnerActionOutcome | null>;
+  requestAutoBind: (forceRebind: boolean) => Promise<Awaited<ReturnType<typeof requestAutoBindRunner>>>;
+  setStatus: (status: DesktopOsmatRunnerStatus) => void;
+  loadStatus: () => Promise<void>;
+  pushToast: (message: string) => void;
+}
+
+export async function executeAutoBindRunner(deps: AutoBindRunnerDeps): Promise<void> {
+  const {
+    inTauri,
+    currentStatus,
+    workspacePath,
+    forceRebind,
+    startDesktopRunner,
+    requestAutoBind,
+    setStatus,
+    loadStatus,
+    pushToast,
+  } = deps;
+  if (inTauri && !currentStatus?.running) {
+    const started = await startDesktopRunner(workspacePath);
+    if (started?.status) setStatus(started.status);
+    if (!started || !started.ok || !started.status.running) {
+      pushToast(started?.message || started?.error || '启动 osmat-runner 失败');
+      return;
+    }
+  }
+  const data = await requestAutoBind(forceRebind);
+  if (inTauri) {
+    await loadStatus();
+  } else if (data.status) {
+    setStatus(data.status);
+  } else {
+    await loadStatus();
+  }
+  pushToast(
+    data.message ??
+      data.error ??
+      (data.ok
+        ? forceRebind
+          ? '已重新绑定本机 osmat-runner 至当前平台网关'
+          : '已复用平台账号绑定本机 osmat-runner'
+        : `绑定失败 (HTTP ${data.statusCode})`),
+  );
 }
 
 export function AgentHubRunnerSidecarCard({
@@ -202,18 +254,17 @@ export function AgentHubRunnerSidecarCard({
   const handleAutoBindRunner = async (forceRebind = false) => {
     setActionBusy(true);
     try {
-      const data = await requestAutoBindRunner(forceRebind);
-      if (data.status) setStatus(data.status);
-      else await loadStatus();
-      store.pushToast(
-        data.message ??
-          data.error ??
-          (data.ok
-            ? forceRebind
-              ? '已重新绑定本机 osmat-runner 至当前平台网关'
-              : '已复用平台账号绑定本机 osmat-runner'
-            : `绑定失败 (HTTP ${data.statusCode})`),
-      );
+      await executeAutoBindRunner({
+        inTauri,
+        currentStatus: status,
+        workspacePath: store.selectedWorkspacePath || undefined,
+        forceRebind,
+        startDesktopRunner: startDesktopOsmatRunner,
+        requestAutoBind: requestAutoBindRunner,
+        setStatus,
+        loadStatus,
+        pushToast: store.pushToast,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       store.pushToast(`复用平台账号绑定失败：${msg || '无法连接本机服务'}`);

@@ -21,6 +21,7 @@ export interface RunnerActionResult {
 
 export interface RunnerBindOutcome {
   ok: boolean;
+  statusCode?: number;
   alreadyBound?: boolean;
   deviceId?: string | null;
   boundGateway?: string | null;
@@ -34,6 +35,7 @@ export interface DesktopRunnerStatus {
   running: boolean;
   managedByOsmat: boolean;
   supervisedBy: 'tauri-host' | 'osmat-server';
+  portOccupiedByOther?: boolean;
   binaryFound: boolean;
   binaryName: string | null;
   binaryPath: string | null;
@@ -94,6 +96,37 @@ export function formatRunnerPortConflictMessage(port: number): string {
   return `端口 127.0.0.1:${port} 已被其他非 Runner 服务占用，无法启动或复用 osmat-runner；请释放该端口或通过 OSMAT_RUNNER_PORT 指定其他端口。`;
 }
 
+export function buildRunnerPortConflictResult(status: DesktopRunnerStatus): RunnerActionResult {
+  const message = formatRunnerPortConflictMessage(status.port);
+  return {
+    ok: false,
+    statusCode: 409,
+    status: { ...status, portOccupiedByOther: true, lastError: message },
+    error: 'RUNNER_PORT_CONFLICT',
+    message,
+  };
+}
+
+export function buildHostSupervisedNotRunningResult(status: DesktopRunnerStatus): RunnerActionResult {
+  return {
+    ok: false,
+    statusCode: 409,
+    status,
+    error: 'RUNNER_NOT_RUNNING',
+    message: '本机 osmat-runner 由桌面宿主托管且当前未启动，请先在设置中启动后再绑定。',
+  };
+}
+
+export function resolveAutoBindPreflightFailure(status: DesktopRunnerStatus): RunnerActionResult | null {
+  if (status.portOccupiedByOther) {
+    return buildRunnerPortConflictResult(status);
+  }
+  if (status.supervisedBy === 'tauri-host' && !status.running) {
+    return buildHostSupervisedNotRunningResult(status);
+  }
+  return null;
+}
+
 export function buildHostSupervisedStartBlockedResult(status: DesktopRunnerStatus): RunnerActionResult {
   return {
     ok: false,
@@ -112,7 +145,7 @@ export async function waitForHostSupervisedRunner(
 ): Promise<DesktopRunnerStatus> {
   let current = initialStatus;
   const deadline = Date.now() + Math.max(0, waitMs);
-  while (!current.running && Date.now() < deadline) {
+  while (!current.running && !current.portOccupiedByOther && Date.now() < deadline) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     await new Promise((resolve) => setTimeout(resolve, Math.min(pollIntervalMs, remaining)));
