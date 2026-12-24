@@ -13,7 +13,7 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as Reac
 import '../styles/magpie-plugin.css';
 import '../styles/magpie-stage.css';
 import { useI18n } from '../i18n/messages';
-import { fetchMagpieModelsRemote } from '../lib/magpiePluginClient';
+import { fetchMagpieModelsResultRemote } from '../lib/magpiePluginClient';
 import {
   formatMagpieHttpStatus,
   formatMagpieMcpTestOutput,
@@ -62,11 +62,14 @@ export function MagpieStage({
   );
   const [models, setModels] = useState<Array<{ id: string; provider?: string }>>([]);
   const [loadingModels, setLoadingModels] = useState<boolean>(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
   const [modelsRefreshSeq, setModelsRefreshSeq] = useState<number>(0);
   const loadedModelsKeyRef = useRef<string>('');
   const [modelSearch, setModelSearch] = useState<string>('');
   const [mcpTestOutput, setMcpTestOutput] = useState<string>('');
   const [testingServer, setTestingServer] = useState<string | null>(null);
+  const mcpProbeAbortRef = useRef<AbortController | null>(null);
+  const mcpProbeSeqRef = useRef<number>(0);
 
   const { config, dashboard, loadingDashboard, refreshingQuotas, savingConfig, window: win } = magpiePlugin;
   const refreshError = magpiePlugin.dashboardError || magpiePlugin.statuslineError || null;
@@ -75,8 +78,20 @@ export function MagpieStage({
 
   useEffect(() => {
     setModels([]);
+    setModelsError(null);
     loadedModelsKeyRef.current = '';
+    mcpProbeSeqRef.current += 1;
+    mcpProbeAbortRef.current?.abort();
+    mcpProbeAbortRef.current = null;
+    setTestingServer(null);
+    setMcpTestOutput('');
   }, [config.effectiveBaseUrl, config.enabled]);
+
+  useEffect(() => () => {
+    mcpProbeSeqRef.current += 1;
+    mcpProbeAbortRef.current?.abort();
+    mcpProbeAbortRef.current = null;
+  }, []);
 
   useEffect(() => {
     if (!visible || !config.enabled) return;
@@ -92,11 +107,17 @@ export function MagpieStage({
     if (loadedModelsKeyRef.current === reqKey) return;
     const controller = new AbortController();
     setLoadingModels(true);
-    void fetchMagpieModelsRemote({ signal: controller.signal })
-      .then((list) => {
-        if (!controller.signal.aborted) {
-          setModels(list);
+    setModelsError(null);
+    void fetchMagpieModelsResultRemote({ signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        if (res.ok) {
+          setModels(res.models);
+          setModelsError(null);
           loadedModelsKeyRef.current = reqKey;
+        } else {
+          setModels([]);
+          setModelsError(res.error || '拉取网关模型目录失败');
         }
       })
       .finally(() => {
@@ -124,14 +145,10 @@ export function MagpieStage({
     : win;
 
   const displayModels = useMemo(() => {
-    const base =
-      models.length > 0
-        ? models
-        : (store.models ?? []).map((m) => ({ id: m.id, provider: m.provider }));
     const q = modelSearch.trim().toLowerCase();
-    if (!q) return base;
-    return base.filter((m) => `${m.id} ${m.provider ?? ''}`.toLowerCase().includes(q));
-  }, [modelSearch, models, store.models]);
+    if (!q) return models;
+    return models.filter((m) => `${m.id} ${m.provider ?? ''}`.toLowerCase().includes(q));
+  }, [modelSearch, models]);
 
   const lowestQuotaPct = useMemo(() => {
     const vals = activeQuotaCards
@@ -174,12 +191,22 @@ export function MagpieStage({
   };
 
   const handleTestMcp = async (serverName: string) => {
+    if (!config.enabled || !config.effectiveBaseUrl) return;
+    const seq = ++mcpProbeSeqRef.current;
+    mcpProbeAbortRef.current?.abort();
+    const controller = new AbortController();
+    mcpProbeAbortRef.current = controller;
     setTestingServer(serverName);
     setMcpTestOutput('');
     try {
-      setMcpTestOutput(formatMagpieMcpTestOutput(serverName, await magpiePlugin.listMcpTools(serverName)));
+      const res = await magpiePlugin.listMcpTools(serverName, { signal: controller.signal });
+      if (seq !== mcpProbeSeqRef.current || controller.signal.aborted) return;
+      setMcpTestOutput(formatMagpieMcpTestOutput(serverName, res));
     } finally {
-      setTestingServer(null);
+      if (seq === mcpProbeSeqRef.current) {
+        if (mcpProbeAbortRef.current === controller) mcpProbeAbortRef.current = null;
+        setTestingServer(null);
+      }
     }
   };
 
@@ -238,8 +265,8 @@ export function MagpieStage({
                       className="btn btn-compact btn-subtle"
                       disabled={loadingDashboard || (activeTab === 'models' && loadingModels)}
                       onClick={() => {
-                        void magpiePlugin.refreshDashboard(win);
-                        if (activeTab === 'models' || loadedModelsKeyRef.current) {
+                        void magpiePlugin.refreshDashboard(win, { forceRefresh: true });
+                        if (activeTab === 'models' || loadedModelsKeyRef.current || modelsError) {
                           setModelsRefreshSeq((n) => n + 1);
                         }
                       }}
@@ -484,11 +511,33 @@ export function MagpieStage({
                     ) : null}
                   </div>
                 </div>
+                {modelsError ? (
+                  <div className="mp-notice is-warn" role="alert">
+                    <IconAlertFence size={14} />
+                    <span style={{ flex: 1 }}>
+                      {isEn ? `Failed to load gateway models: ${modelsError}` : `拉取网关模型目录失败：${modelsError}`}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-compact btn-subtle"
+                      style={{ flexShrink: 0 }}
+                      disabled={loadingModels}
+                      onClick={() => setModelsRefreshSeq((n) => n + 1)}
+                    >
+                      <IconRefresh size={12} className={loadingModels ? 'is-spinning' : undefined} />
+                      <span>{isEn ? 'Retry' : '重试'}</span>
+                    </button>
+                  </div>
+                ) : null}
                 {loadingModels && displayModels.length === 0 ? (
-                  <div className="mp-empty">正在拉取网关模型目录…</div>
-                ) : displayModels.length === 0 ? (
-                  <div className="mp-empty">暂无匹配的模型目录</div>
-                ) : (
+                  <div className="mp-empty">{isEn ? 'Loading gateway model catalog…' : '正在拉取网关模型目录…'}</div>
+                ) : !modelsError && displayModels.length === 0 ? (
+                  <div className="mp-empty">
+                    {modelSearch.trim()
+                      ? (isEn ? 'No matching gateway models' : '暂无匹配的网关模型')
+                      : (isEn ? 'No models returned by this Magpie gateway' : '当前网关未返回可用模型目录')}
+                  </div>
+                ) : displayModels.length > 0 ? (
                   <div className="mp-models-grid">
                     {displayModels.slice(0, 48).map((m) => (
                       <div key={m.id} className="mp-model-chip">
@@ -500,7 +549,7 @@ export function MagpieStage({
                       </div>
                     ))}
                   </div>
-                )}
+                ) : null}
               </div>
 
               <div className="mp-card">

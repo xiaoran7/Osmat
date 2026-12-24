@@ -3,7 +3,7 @@
  * Pure matcher exported for deterministic unit testing; zero native colorful Emoji; weights 400/500/600.
  * Author: Tanner
  */
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import type { SkillDocument, WorkspaceTreeFileItem } from '@osmat/protocol';
 import type { NativeSlashCommand } from '../lib/agentSlashCommands';
 import { formatRemoteAgentDisplayName } from '../lib/agenthubWorkspaceFormat';
@@ -246,18 +246,42 @@ export interface WorkspaceFilesCacheController {
   }): Promise<void>;
 }
 
+function mergeWorkspaceFilesByPath(
+  primary: WorkspaceTreeFileItem[],
+  secondary: WorkspaceTreeFileItem[],
+): WorkspaceTreeFileItem[] {
+  if (secondary.length === 0) return primary;
+  if (primary.length === 0) return secondary;
+  const seen = new Set(primary.map((item) => item.path));
+  const extra = secondary.filter((item) => !seen.has(item.path));
+  return extra.length > 0 ? [...primary, ...extra] : primary;
+}
+
 export function createWorkspaceFilesCacheController(
   initialPath: string,
   onChange: (next: WorkspaceFilesState) => void,
 ): WorkspaceFilesCacheController {
   let state: WorkspaceFilesState = { path: initialPath, files: [] };
+  let activeWorkspacePath = initialPath;
+  let workspaceEpoch = 0;
+  let rootReqSeq = 0;
   let loadedCacheKey = '';
-  let reqSeq = 0;
+  let inFlightRootKey = '';
   const fetchedSubDirs = new Set<string>();
+  const subDirSeqs = new Map<string, number>();
 
   const setState = (next: WorkspaceFilesState) => {
     state = next;
     onChange(next);
+  };
+
+  const resetTracking = (nextWorkspacePath: string) => {
+    workspaceEpoch += 1;
+    activeWorkspacePath = nextWorkspacePath;
+    loadedCacheKey = '';
+    inFlightRootKey = '';
+    fetchedSubDirs.clear();
+    subDirSeqs.clear();
   };
 
   return {
@@ -265,53 +289,75 @@ export function createWorkspaceFilesCacheController(
       return state.path === workspacePath ? state.files : [];
     },
     resetForWorkspace(workspacePath: string) {
-      reqSeq += 1;
-      loadedCacheKey = '';
-      fetchedSubDirs.clear();
+      resetTracking(workspacePath);
       setState({ path: workspacePath, files: [] });
     },
     async ensureLoaded({ workspacePath, cacheKey, activeAtQuery, listWorkspaceTree }) {
       if (!workspacePath) {
+        resetTracking('');
         if (state.files.length > 0 || state.path !== '') setState({ path: '', files: [] });
-        loadedCacheKey = '';
-        fetchedSubDirs.clear();
         return;
       }
-      if (loadedCacheKey !== cacheKey) {
-        loadedCacheKey = cacheKey;
-        fetchedSubDirs.clear();
-        const seq = ++reqSeq;
-        try {
-          const files = await listWorkspaceTree('', { recursive: true, workspacePath });
-          if (seq === reqSeq && Array.isArray(files)) {
-            setState({ path: workspacePath, files });
-          }
-        } catch {
-          if (seq === reqSeq && loadedCacheKey === cacheKey) {
-            loadedCacheKey = '';
-          }
-        }
-        return;
+      if (activeWorkspacePath !== workspacePath) {
+        resetTracking(workspacePath);
       }
+      const epoch = workspaceEpoch;
+      const tasks: Promise<void>[] = [];
+
+      if (loadedCacheKey !== cacheKey && inFlightRootKey !== cacheKey) {
+        inFlightRootKey = cacheKey;
+        fetchedSubDirs.clear();
+        subDirSeqs.clear();
+        const rootSeq = ++rootReqSeq;
+        tasks.push(
+          (async () => {
+            try {
+              const files = await listWorkspaceTree('', { recursive: true, workspacePath, throwOnError: true });
+              if (epoch !== workspaceEpoch || rootSeq !== rootReqSeq) return;
+              if (inFlightRootKey === cacheKey) inFlightRootKey = '';
+              if (!Array.isArray(files)) return;
+              loadedCacheKey = cacheKey;
+              const existing = state.path === workspacePath ? state.files : [];
+              setState({ path: workspacePath, files: mergeWorkspaceFilesByPath(files, existing) });
+            } catch {
+              if (epoch === workspaceEpoch && rootSeq === rootReqSeq && inFlightRootKey === cacheKey) {
+                inFlightRootKey = '';
+              }
+            }
+          })(),
+        );
+      }
+
       const slashIdx = activeAtQuery.lastIndexOf('/');
       if (slashIdx > 0) {
         const subDir = activeAtQuery.slice(0, slashIdx).replace(/^\/+/, '');
         const currentFiles = state.path === workspacePath ? state.files : [];
         if (subDir && !fetchedSubDirs.has(subDir) && !currentFiles.some((f) => f.path.startsWith(`${subDir}/`))) {
           fetchedSubDirs.add(subDir);
-          const seq = ++reqSeq;
-          try {
-            const more = await listWorkspaceTree(subDir, { recursive: false, workspacePath });
-            if (seq !== reqSeq || !Array.isArray(more) || more.length === 0 || state.path !== workspacePath) return;
-            const seen = new Set(state.files.map((x) => x.path));
-            const added = more.filter((x) => !seen.has(x.path));
-            if (added.length > 0) {
-              setState({ path: workspacePath, files: [...state.files, ...added] });
-            }
-          } catch {
-            if (seq === reqSeq) fetchedSubDirs.delete(subDir);
-          }
+          const subSeq = (subDirSeqs.get(subDir) ?? 0) + 1;
+          subDirSeqs.set(subDir, subSeq);
+          tasks.push(
+            (async () => {
+              try {
+                const more = await listWorkspaceTree(subDir, { recursive: false, workspacePath, throwOnError: true });
+                if (epoch !== workspaceEpoch || subDirSeqs.get(subDir) !== subSeq || !Array.isArray(more) || more.length === 0) return;
+                const base = state.path === workspacePath ? state.files : [];
+                const merged = mergeWorkspaceFilesByPath(base, more);
+                if (merged !== base || state.path !== workspacePath) {
+                  setState({ path: workspacePath, files: merged });
+                }
+              } catch {
+                if (epoch === workspaceEpoch && subDirSeqs.get(subDir) === subSeq) {
+                  fetchedSubDirs.delete(subDir);
+                }
+              }
+            })(),
+          );
         }
+      }
+
+      if (tasks.length > 0) {
+        await Promise.all(tasks);
       }
     },
   };
@@ -328,7 +374,7 @@ export function useComposerAutocompleteController(params: {
   codexGoal?: boolean;
   disableFileMention?: boolean;
   isCurrentSessionRunning: boolean;
-  store: Pick<OsmatProductStore, 'skills' | 'checkpoints' | 'listWorkspaceTree' | 'setComposerText' | 'openWelcome' | 'openContextSidebar' | 'pushToast' | 'sendPrompt'>;
+  store: Pick<OsmatProductStore, 'skills' | 'checkpoints' | 'listWorkspaceTree' | 'setComposerText' | 'openWelcome' | 'openContextSidebar' | 'pushToast' | 'sendPrompt'> & Partial<Pick<OsmatProductStore, 'connectionMode'>>;
   isEn: boolean;
   writeDraft: (scope: string, text: string) => void;
 }) {
@@ -392,7 +438,7 @@ export function useComposerAutocompleteController(params: {
     return m ? (m[2] ?? '') : null;
   }, [disabled, disableFileMention, composerText, effectiveCursor]);
 
-  const cacheKey = `${currentWsPath}|${store.checkpoints?.length ?? 0}`;
+  const cacheKey = `${currentWsPath}|${store.connectionMode ?? ''}|${store.checkpoints?.length ?? 0}`;
   useEffect(() => {
     if (disabled || activeAtQuery === null) return;
     void wsCacheRef.current?.ensureLoaded({
@@ -477,6 +523,8 @@ export const ComposerSlashAndFileMenu = memo(function ComposerSlashAndFileMenu({
   isEn,
   agentId,
   agentLabel,
+  listboxId,
+  getOptionId,
 }: {
   match: ComposerAutocompleteMatch | null;
   activeIndex: number;
@@ -485,7 +533,13 @@ export const ComposerSlashAndFileMenu = memo(function ComposerSlashAndFileMenu({
   isEn: boolean;
   agentId?: string;
   agentLabel?: string;
+  listboxId?: string;
+  getOptionId?: (idx: number) => string;
 }) {
+  const autoId = useId();
+  const resolvedListboxId = listboxId ?? `composer-slash-lb-${autoId}`;
+  const headerId = `${resolvedListboxId}-label`;
+  const resolveOptionId = (idx: number) => (getOptionId ? getOptionId(idx) : `${resolvedListboxId}-opt-${idx}`);
   const activeOptionRef = useRef<HTMLButtonElement | null>(null);
   const mouseDownSelectedIdRef = useRef<string | null>(null);
 
@@ -508,9 +562,7 @@ export const ComposerSlashAndFileMenu = memo(function ComposerSlashAndFileMenu({
 
   return (
     <div
-      role="listbox"
       className="composer-slash-menu"
-      aria-label={match.mode === 'slash' ? (isEn ? 'Slash commands' : '斜杠命令') : (isEn ? 'Workspace files' : '工作区文件')}
       style={{
         display: 'flex',
         flexDirection: 'column',
@@ -526,6 +578,7 @@ export const ComposerSlashAndFileMenu = memo(function ComposerSlashAndFileMenu({
       }}
     >
       <div
+        id={headerId}
         style={{
           display: 'flex',
           alignItems: 'center',
@@ -544,69 +597,77 @@ export const ComposerSlashAndFileMenu = memo(function ComposerSlashAndFileMenu({
             : (isEn ? 'Workspace Files' : '引用工作区文件')}
         </span>
       </div>
-      {match.items.map((item, idx) => {
-        const selected = idx === activeIndex;
-        return (
-          <button
-            key={item.id}
-            ref={selected ? activeOptionRef : undefined}
-            type="button"
-            role="option"
-            aria-selected={selected}
-            onMouseEnter={() => onHoverIndex(idx)}
-            onMouseDown={(e) => {
-              e.preventDefault();
-              mouseDownSelectedIdRef.current = item.id;
-              onSelect(item);
-            }}
-            onClick={() => {
-              if (mouseDownSelectedIdRef.current === item.id) {
+      <div
+        id={resolvedListboxId}
+        role="listbox"
+        aria-labelledby={headerId}
+        style={{ display: 'flex', flexDirection: 'column', gap: 2 }}
+      >
+        {match.items.map((item, idx) => {
+          const selected = idx === activeIndex;
+          return (
+            <button
+              key={item.id}
+              id={resolveOptionId(idx)}
+              ref={selected ? activeOptionRef : undefined}
+              type="button"
+              role="option"
+              aria-selected={selected}
+              onMouseEnter={() => onHoverIndex(idx)}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                mouseDownSelectedIdRef.current = item.id;
+                onSelect(item);
+              }}
+              onClick={() => {
+                if (mouseDownSelectedIdRef.current === item.id) {
+                  mouseDownSelectedIdRef.current = null;
+                  return;
+                }
                 mouseDownSelectedIdRef.current = null;
-                return;
-              }
-              mouseDownSelectedIdRef.current = null;
-              onSelect(item);
-            }}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 10,
-              width: '100%',
-              textAlign: 'left',
-              padding: '6px 9px',
-              borderRadius: 8,
-              border: 'none',
-              cursor: 'pointer',
-              background: selected ? 'var(--remote-surface-2, rgba(15, 23, 42, 0.06))' : 'transparent',
-              color: 'var(--remote-ink)',
-            }}
-          >
-            <span style={{ display: 'flex', alignItems: 'baseline', gap: 8, minWidth: 0, overflow: 'hidden' }}>
-              <span className="mono" style={{ fontSize: 12.5, fontWeight: 600, flexShrink: 0 }}>
-                {item.label}
+                onSelect(item);
+              }}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                width: '100%',
+                textAlign: 'left',
+                padding: '6px 9px',
+                borderRadius: 8,
+                border: 'none',
+                cursor: 'pointer',
+                background: selected ? 'var(--remote-surface-2, rgba(15, 23, 42, 0.06))' : 'transparent',
+                color: 'var(--remote-ink)',
+              }}
+            >
+              <span style={{ display: 'flex', alignItems: 'baseline', gap: 8, minWidth: 0, overflow: 'hidden' }}>
+                <span className="mono" style={{ fontSize: 12.5, fontWeight: 600, flexShrink: 0 }}>
+                  {item.label}
+                </span>
+                <span
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 400,
+                    color: 'var(--remote-secondary)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {item.description}
+                </span>
               </span>
-              <span
-                style={{
-                  fontSize: 12,
-                  fontWeight: 400,
-                  color: 'var(--remote-secondary)',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {item.description}
-              </span>
-            </span>
-            {match.mode === 'file' && item.badge ? (
-              <span className="pill" style={{ fontSize: 10.5, flexShrink: 0 }}>
-                {item.badge}
-              </span>
-            ) : null}
-          </button>
-        );
-      })}
+              {match.mode === 'file' && item.badge ? (
+                <span className="pill" style={{ fontSize: 10.5, flexShrink: 0 }}>
+                  {item.badge}
+                </span>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 });

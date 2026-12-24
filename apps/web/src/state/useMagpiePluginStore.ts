@@ -63,6 +63,7 @@ export function shouldClearMagpieTelemetryOnConfigChange(
 
 export interface MagpiePluginStore {
   config: PublicMagpiePluginConfig;
+  configLoaded?: boolean;
   statusline: MagpieStatuslinePayload | null;
   dashboard: MagpieDashboardSnapshot | null;
   statuslineError?: string | null;
@@ -77,10 +78,13 @@ export interface MagpiePluginStore {
   reloadConfig: () => Promise<void>;
   saveConfig: (patch: MagpiePluginConfigPatch) => Promise<boolean>;
   probeConnection: (draft?: MagpieProbeDraft, options?: MagpieRequestOptions) => Promise<MagpieProbeOutcome>;
-  refreshDashboard: (windowOverride?: MagpieUsageWindow) => Promise<void>;
+  refreshDashboard: (windowOverride?: MagpieUsageWindow, options?: { forceRefresh?: boolean }) => Promise<void>;
   refreshQuotas: () => Promise<void>;
   toggleMcpServer: (serverName: string) => Promise<void>;
-  listMcpTools: (server: string) => Promise<{ ok: boolean; server: string; tools: Array<{ name: string; description?: string }>; error?: string }>;
+  listMcpTools: (
+    server: string,
+    options?: MagpieRequestOptions,
+  ) => Promise<{ ok: boolean; server: string; tools: Array<{ name: string; description?: string }>; error?: string }>;
   invokeMcpTool: (server: string, tool: string, args?: Record<string, unknown>) => Promise<MagpieMcpCallResult>;
   fetchSessionRoute: (sessionId: string) => Promise<import('@osmat/protocol').MagpieSessionRouteResponse | null>;
 }
@@ -93,6 +97,7 @@ export function useMagpiePluginStore(params: {
 }): MagpiePluginStore {
   const { connectionMode, primaryBaseUrl, onToast, onToolsChanged } = params;
   const [config, setConfig] = useState<PublicMagpiePluginConfig>(DEFAULT_MAGPIE_PUBLIC_CONFIG);
+  const [configLoaded, setConfigLoaded] = useState<boolean>(() => connectionMode === 'platform-gateway');
   const [statusline, setStatusline] = useState<MagpieStatuslinePayload | null>(null);
   const [dashboard, setDashboard] = useState<MagpieDashboardSnapshot | null>(null);
   const [statuslineError, setStatuslineError] = useState<string | null>(null);
@@ -148,13 +153,19 @@ export function useMagpiePluginStore(params: {
     configGenRef.current += 1;
     configAbortRef.current?.abort();
     configAbortRef.current = null;
-    if (isMagpieModeBlocked(connectionMode)) return;
+    if (isMagpieModeBlocked(connectionMode)) {
+      if (connectionMode === 'platform-gateway') setConfigLoaded(true);
+      return;
+    }
     const gen = configGenRef.current;
     const controller = new AbortController();
     configAbortRef.current = controller;
     const cfg = await fetchMagpiePluginConfig({ signal: controller.signal });
     if (gen !== configGenRef.current || controller.signal.aborted) return;
-    if (cfg) setConfig(cfg);
+    if (cfg) {
+      setConfig(cfg);
+      setConfigLoaded(true);
+    }
   }, [connectionMode]);
 
   useEffect(() => {
@@ -231,7 +242,7 @@ export function useMagpiePluginStore(params: {
     };
   }, [config.enabled, config.effectiveBaseUrl, connectionMode]);
 
-  const refreshDashboard = useCallback(async (winOverride?: MagpieUsageWindow) => {
+  const refreshDashboard = useCallback(async (winOverride?: MagpieUsageWindow, options?: { forceRefresh?: boolean }) => {
     if (!enabledRef.current || !effectiveBaseUrlRef.current || isMagpieModeBlocked(connectionModeRef.current)) {
       return;
     }
@@ -243,7 +254,10 @@ export function useMagpiePluginStore(params: {
     dashboardAbortRef.current = controller;
     setLoadingDashboard(true);
     try {
-      const snap = await fetchMagpieDashboard(win, { signal: controller.signal });
+      const snap = await fetchMagpieDashboard(win, {
+        signal: controller.signal,
+        ...(options?.forceRefresh === true ? { forceRefresh: true } : {}),
+      });
       if (gen !== dashboardGenRef.current || controller.signal.aborted || !enabledRef.current) return;
       if (snap) {
         setDashboard(snap);
@@ -286,6 +300,7 @@ export function useMagpiePluginStore(params: {
       }
       configRef.current = updated;
       setConfig(updated);
+      setConfigLoaded(true);
       if (shouldClearMagpieTelemetryOnConfigChange(prevConfig, updated, patch)) {
         abortAndInvalidateTelemetry();
         setDashboard(null);
@@ -329,7 +344,30 @@ export function useMagpiePluginStore(params: {
       const cards = await refreshMagpieQuotasRemote({ signal: controller.signal });
       if (gen !== quotasGenRef.current || controller.signal.aborted || !enabledRef.current) return;
       if (cards) {
-        setDashboard((prev) => (prev ? { ...prev, quotas: { ok: true, cards } } : prev));
+        const nowIso = new Date().toISOString();
+        setDashboard((prev) =>
+          prev
+            ? { ...prev, quotas: { ok: true, updatedAt: nowIso, cards } }
+            : {
+                ok: true,
+                configured: true,
+                enabled: enabledRef.current,
+                probedAt: nowIso,
+                effectiveBaseUrl: effectiveBaseUrlRef.current,
+                heldKeyMode: false,
+                degradedEndpoints: [],
+                hello: null,
+                statusline: null,
+                limit: null,
+                quotas: { ok: true, updatedAt: nowIso, cards },
+                accounts: [],
+                usage: null,
+                recentRequests: [],
+                concurrency: null,
+                trace: [],
+                mcpServers: [],
+              },
+        );
         onToastRef.current('已刷新 Magpie 配额快照');
       } else {
         onToastRef.current('刷新配额失败（若当前为受限 Caller Key，仅支持查看个人额度）');
@@ -352,7 +390,10 @@ export function useMagpiePluginStore(params: {
     }
   }, [saveConfig]);
 
-  const listMcpTools = useCallback((server: string) => listMagpieMcpToolsRemote(server), []);
+  const listMcpTools = useCallback(
+    (server: string, options?: MagpieRequestOptions) => listMagpieMcpToolsRemote(server, options),
+    [],
+  );
 
   const invokeMcpTool = useCallback(
     (server: string, tool: string, args: Record<string, unknown> = {}) => callMagpieMcpRemote(server, tool, args),
@@ -366,6 +407,7 @@ export function useMagpiePluginStore(params: {
 
   return useMemo<MagpiePluginStore>(() => ({
     config,
+    configLoaded,
     statusline,
     dashboard,
     statuslineError,
@@ -387,7 +429,7 @@ export function useMagpiePluginStore(params: {
     invokeMcpTool,
     fetchSessionRoute,
   }), [
-    config, statusline, dashboard, statuslineError, dashboardError, windowVal, sheetOpen, loadingDashboard,
+    config, configLoaded, statusline, dashboard, statuslineError, dashboardError, windowVal, sheetOpen, loadingDashboard,
     refreshingQuotas, savingConfig, reloadConfig, saveConfig, probeConnection,
     refreshDashboard, refreshQuotas, toggleMcpServer, listMcpTools, invokeMcpTool, fetchSessionRoute,
   ]);

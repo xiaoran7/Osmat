@@ -419,16 +419,21 @@ open class PhoneDirectWireClient(
                         u?.get("cache_creation_input_tokens").intOrNull()?.let { st.cacheWriteTokens = it }
                     }
                     "content_block_start" -> {
-                        val idx = (payload["index"].intOrNull() ?: 0).toString()
+                        val blockIdx = payload["index"].intOrNull() ?: 0
+                        val idx = blockIdx.toString()
                         val block = payload["content_block"].objOrNull() ?: return
                         when (block["type"].strOrNull()) {
                             "thinking" -> {
-                                val acc = st.activeThinking.getOrPut(idx) { PhoneWireSseProcessors.ThinkingAccumulator() }
+                                val acc = st.activeThinking.getOrPut(idx) {
+                                    PhoneWireSseProcessors.ThinkingAccumulator(index = blockIdx, seq = st.thinkingSeq++)
+                                }
                                 block["thinking"].strOrNull()?.takeIf { it.isNotEmpty() }?.let { acc.text.append(it); st.emitThinking(it) }
                                 block["signature"].strOrNull()?.takeIf { it.isNotEmpty() }?.let { acc.signature.append(it) }
                             }
                             "redacted_thinking" -> block["data"].strOrNull()?.takeIf { it.isNotEmpty() }?.let {
-                                st.thinkingBlocks.add(AgentThinkingBlock(redactedData = it))
+                                st.indexedThinkingBlocks.add(
+                                    PhoneWireSseProcessors.IndexedThinkingBlock(blockIdx, st.thinkingSeq++, AgentThinkingBlock(redactedData = it)),
+                                )
                             }
                             "text" -> block["text"].strOrNull()?.let(st::emitText)
                             "tool_use" -> {
@@ -442,15 +447,20 @@ open class PhoneDirectWireClient(
                         }
                     }
                     "content_block_delta" -> {
-                        val idx = (payload["index"].intOrNull() ?: 0).toString()
+                        val blockIdx = payload["index"].intOrNull() ?: 0
+                        val idx = blockIdx.toString()
                         val delta = payload["delta"].objOrNull() ?: return
                         val dType = delta["type"].strOrNull() ?: if (delta["text"].strOrNull() != null) "text_delta" else ""
                         when (dType) {
                             "thinking_delta" -> delta["thinking"].strOrNull()?.takeIf { it.isNotEmpty() }?.let {
-                                st.activeThinking.getOrPut(idx) { PhoneWireSseProcessors.ThinkingAccumulator() }.text.append(it); st.emitThinking(it)
+                                st.activeThinking.getOrPut(idx) {
+                                    PhoneWireSseProcessors.ThinkingAccumulator(index = blockIdx, seq = st.thinkingSeq++)
+                                }.text.append(it); st.emitThinking(it)
                             }
                             "signature_delta" -> delta["signature"].strOrNull()?.takeIf { it.isNotEmpty() }?.let {
-                                st.activeThinking.getOrPut(idx) { PhoneWireSseProcessors.ThinkingAccumulator() }.signature.append(it)
+                                st.activeThinking.getOrPut(idx) {
+                                    PhoneWireSseProcessors.ThinkingAccumulator(index = blockIdx, seq = st.thinkingSeq++)
+                                }.signature.append(it)
                             }
                             "text_delta" -> delta["text"].strOrNull()?.let(st::emitText)
                             "input_json_delta" -> delta["partial_json"].strOrNull()?.let {
@@ -462,7 +472,13 @@ open class PhoneDirectWireClient(
                         val idx = (payload["index"].intOrNull() ?: 0).toString()
                         st.activeThinking.remove(idx)?.let { acc ->
                             if (acc.text.isNotEmpty() || acc.signature.isNotEmpty()) {
-                                st.thinkingBlocks.add(AgentThinkingBlock(acc.text.toString(), acc.signature.toString()))
+                                st.indexedThinkingBlocks.add(
+                                    PhoneWireSseProcessors.IndexedThinkingBlock(
+                                        acc.index,
+                                        acc.seq,
+                                        AgentThinkingBlock(acc.text.toString(), acc.signature.toString()),
+                                    ),
+                                )
                             }
                         }
                         st.toolAccumulators.remove(idx)?.let { finalizeCall(it.id, it.name, it.args.toString(), it.fallbackObj) }
@@ -502,7 +518,7 @@ open class PhoneDirectWireClient(
                     if (firstChoice != null) st.sawAnyChatChoice = true
                     val delta = firstChoice?.get("delta").objOrNull()
                     if (delta != null) {
-                        (delta["reasoning_content"].strOrNull() ?: delta["reasoning"].strOrNull())?.let { st.emitThinking(it, trackReasoning = true) }
+                        (delta["reasoning_content"].strOrNull()?.takeIf(String::isNotEmpty) ?: delta["reasoning"].strOrNull())?.let { st.emitThinking(it, trackReasoning = true) }
                         delta["content"].strOrNull()?.let(st::emitText)
                         delta["refusal"].strOrNull()?.let(st::emitText)
                         val calls = delta["tool_calls"].arrOrNull()
@@ -616,11 +632,18 @@ open class PhoneDirectWireClient(
             }
         }
 
+        var isFirstLine = true
         while (true) {
-            val line = reader.readLine()
-            if (line == null) {
+            val rawLine = reader.readLine()
+            if (rawLine == null) {
                 dispatchFrame()
                 break
+            }
+            val line = if (isFirstLine) {
+                isFirstLine = false
+                if (rawLine.startsWith('\uFEFF')) rawLine.substring(1) else rawLine
+            } else {
+                rawLine
             }
             if (line.isEmpty()) {
                 dispatchFrame()
@@ -638,7 +661,19 @@ open class PhoneDirectWireClient(
         }
 
         st.activeThinking.values.forEach { acc ->
-            if (acc.text.isNotEmpty() || acc.signature.isNotEmpty()) st.thinkingBlocks.add(AgentThinkingBlock(acc.text.toString(), acc.signature.toString()))
+            if (acc.text.isNotEmpty() || acc.signature.isNotEmpty()) {
+                st.indexedThinkingBlocks.add(
+                    PhoneWireSseProcessors.IndexedThinkingBlock(
+                        acc.index,
+                        acc.seq,
+                        AgentThinkingBlock(acc.text.toString(), acc.signature.toString()),
+                    ),
+                )
+            }
+        }
+        if (st.indexedThinkingBlocks.isNotEmpty()) {
+            st.indexedThinkingBlocks.sortWith(compareBy<PhoneWireSseProcessors.IndexedThinkingBlock> { it.index }.thenBy { it.seq })
+            st.indexedThinkingBlocks.forEach { st.thinkingBlocks.add(it.block) }
         }
         val remainingResponses = st.pendingResponses.values.distinct()
         if (st.streamError == null) {

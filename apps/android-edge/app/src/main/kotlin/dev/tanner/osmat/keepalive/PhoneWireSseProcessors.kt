@@ -16,6 +16,14 @@ internal object PhoneWireSseProcessors {
     internal class ThinkingAccumulator(
         val text: StringBuilder = StringBuilder(),
         val signature: StringBuilder = StringBuilder(),
+        val index: Int = 0,
+        val seq: Int = 0,
+    )
+
+    internal data class IndexedThinkingBlock(
+        val index: Int,
+        val seq: Int,
+        val block: PhoneDirectWireClient.AgentThinkingBlock,
     )
 
     internal class ToolAccumulator(
@@ -39,6 +47,8 @@ internal object PhoneWireSseProcessors {
         val textBuf = StringBuilder()
         val pendingGeminiThought = StringBuilder()
         val thinkingBlocks = ArrayList<PhoneDirectWireClient.AgentThinkingBlock>(2)
+        val indexedThinkingBlocks = ArrayList<IndexedThinkingBlock>(2)
+        var thinkingSeq = 0
         val activeThinking = LinkedHashMap<String, ThinkingAccumulator>()
         val toolAccumulators = LinkedHashMap<String, ToolAccumulator>()
         val pendingResponses = LinkedHashMap<String, ToolAccumulator>()

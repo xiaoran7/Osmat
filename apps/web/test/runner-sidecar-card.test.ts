@@ -5,14 +5,76 @@
  * - Normalized gateway URL comparison & one-click re-bind button with `{ forceRebind: true }`
  * Author: Tanner
  */
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const hookHarness = vi.hoisted(() => {
+  const states: unknown[] = [];
+  let stateCursor = 0;
+  let effectPrevDeps: unknown[] | undefined;
+  let pendingEffect: (() => void) | null = null;
+  return {
+    reset() {
+      states.length = 0;
+      stateCursor = 0;
+      effectPrevDeps = undefined;
+      pendingEffect = null;
+    },
+    beginRender() {
+      stateCursor = 0;
+      pendingEffect = null;
+    },
+    useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
+      const idx = stateCursor++;
+      if (!(idx in states)) {
+        states[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
+      }
+      const setter = (next: T | ((prev: T) => T)) => {
+        states[idx] = typeof next === 'function' ? (next as (prev: T) => T)(states[idx] as T) : next;
+      };
+      return [states[idx] as T, setter];
+    },
+    useCallback<T extends (...args: never[]) => unknown>(fn: T): T {
+      return fn;
+    },
+    useEffect(fn: () => void, deps?: unknown[]) {
+      const changed =
+        !deps ||
+        !effectPrevDeps ||
+        deps.length !== effectPrevDeps.length ||
+        deps.some((d, i) => !Object.is(d, effectPrevDeps![i]));
+      if (changed) {
+        effectPrevDeps = deps ? [...deps] : undefined;
+        pendingEffect = fn;
+      }
+    },
+    flushEffect() {
+      const fn = pendingEffect;
+      pendingEffect = null;
+      fn?.();
+    },
+  };
+});
+
+vi.mock('react', async () => {
+  const actual = await vi.importActual<typeof import('react')>('react');
+  return {
+    ...actual,
+    useState: hookHarness.useState,
+    useCallback: hookHarness.useCallback,
+    useEffect: hookHarness.useEffect,
+  };
+});
+
 import {
+  AgentHubRunnerSidecarCard,
   executeAutoBindRunner,
   isGatewayMismatch,
   normalizeGatewayUrl,
   requestAutoBindRunner,
+  resolveRunnerBindAction,
   resolveRunnerStateBadge,
 } from '../src/components/AgentHubRunnerSidecarCard';
+import type { OsmatProductStore } from '../src/types/product';
 import {
   resolveLocalRunnerReadiness,
   resolveLocalRunnerReadinessDisplay,
@@ -68,11 +130,17 @@ describe('AgentHubRunnerSidecarCard offline badge and gateway re-bind', () => {
     });
   });
 
-  it('preserves badges for external_running, stopped, and binary_missing', () => {
+  it('shows warning offline badge for external_running when remoteConnected is false and preserves other badges', () => {
     expect(resolveRunnerStateBadge(makeStatus({ state: 'external_running', remoteConnected: false }))).toEqual({
       cls: 'pill-warn',
-      label: '检测到外部独立 Runner',
+      label: '外部运行 · 远程离线',
     });
+    for (const remoteConnected of [true, null, undefined] as const) {
+      expect(resolveRunnerStateBadge(makeStatus({ state: 'external_running', remoteConnected }))).toEqual({
+        cls: 'pill-warn',
+        label: '检测到外部独立 Runner',
+      });
+    }
     expect(resolveRunnerStateBadge(makeStatus({ state: 'stopped', running: false }))).toEqual({
       cls: 'pill-muted',
       label: '已内置 · 待启动',
@@ -81,6 +149,34 @@ describe('AgentHubRunnerSidecarCard offline badge and gateway re-bind', () => {
       cls: 'pill-danger',
       label: '未检测到 osmat-runner',
     });
+  });
+
+  it('resolves rebind action with forceRebind: true for same-gateway remoteConnected=false runners as well as unbound and mismatched gateways', () => {
+    expect(resolveRunnerBindAction(makeStatus({ boundGateway: null, remoteConnected: false }), true, 'https://hub.example.test')).toEqual({
+      forceRebind: false,
+      idleLabel: '复用平台账号一键绑定',
+      busyLabel: '绑定中…',
+    });
+    expect(resolveRunnerBindAction(makeStatus({ boundGateway: 'https://old.example.test', remoteConnected: true }), true, 'https://new.example.test')).toEqual({
+      forceRebind: true,
+      idleLabel: '重新绑定当前网关',
+      busyLabel: '重新绑定中…',
+    });
+    // Revoked / account-switched on same gateway: boundGateway matches, remoteConnected === false
+    expect(resolveRunnerBindAction(makeStatus({ state: 'managed_running', boundGateway: 'https://hub.example.test', remoteConnected: false }), true, 'https://hub.example.test')).toEqual({
+      forceRebind: true,
+      idleLabel: '重新绑定当前网关',
+      busyLabel: '重新绑定中…',
+    });
+    expect(resolveRunnerBindAction(makeStatus({ state: 'external_running', boundGateway: 'https://hub.example.test', remoteConnected: false }), true, 'https://hub.example.test')).toEqual({
+      forceRebind: true,
+      idleLabel: '重新绑定当前网关',
+      busyLabel: '重新绑定中…',
+    });
+    // Online or unknown on same gateway -> button hidden
+    expect(resolveRunnerBindAction(makeStatus({ boundGateway: 'https://hub.example.test', remoteConnected: true }), true, 'https://hub.example.test')).toBeNull();
+    expect(resolveRunnerBindAction(makeStatus({ boundGateway: 'https://hub.example.test', remoteConnected: null }), true, 'https://hub.example.test')).toBeNull();
+    expect(resolveRunnerBindAction(makeStatus({ boundGateway: 'https://hub.example.test', remoteConnected: false }), false, 'https://hub.example.test')).toBeNull();
   });
 
   it('normalizes gateway URLs by trimming whitespace, lowercasing scheme/host, and stripping trailing slashes', () => {
@@ -247,6 +343,107 @@ describe('AgentHubRunnerSidecarCard offline badge and gateway re-bind', () => {
     expect(setStatus).toHaveBeenCalledWith(webStatus);
     expect(loadStatus).not.toHaveBeenCalled();
     expect(pushToast).toHaveBeenCalledWith('web bound');
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    hookHarness.reset();
+  });
+
+  it('renders rebind button with forceRebind: true for same-gateway offline runner and refreshes on agentHubAuthFingerprint/agentHubBaseUrl changes', async () => {
+    hookHarness.reset();
+    const offlineRunner = makeStatus({
+      state: 'external_running',
+      managedByOsmat: false,
+      boundGateway: 'https://hub.example.test',
+      remoteConnected: false,
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/v1/desktop/osmat-runner/status')) {
+        return new Response(JSON.stringify({ ok: true, runner: offlineRunner }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/v1/desktop/osmat-runner/auto-bind')) {
+        return new Response(
+          JSON.stringify({ ok: true, status: { ...offlineRunner, remoteConnected: true }, message: 'rebound' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url} (${init?.method ?? 'GET'})`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const makeStore = (authFingerprint: string, baseUrl: string) =>
+      ({
+        connectionMode: 'server-hub',
+        hostCapabilities: { platform: 'linux' },
+        selectedWorkspacePath: '',
+        pushToast: vi.fn(),
+        settings: {
+          hasAgentHubAuth: true,
+          agentHubAuthFingerprint: authFingerprint,
+          agentHubBaseUrl: baseUrl,
+        },
+      }) as unknown as OsmatProductStore;
+
+    const findButtons = (node: unknown, out: Array<{ props: Record<string, unknown> }> = []) => {
+      if (!node || typeof node !== 'object') return out;
+      if (Array.isArray(node)) {
+        for (const item of node) findButtons(item, out);
+        return out;
+      }
+      const el = node as { type?: unknown; props?: Record<string, unknown> };
+      if (el.type === 'button' && el.props) out.push({ props: el.props });
+      if (el.props?.children) findButtons(el.props.children, out);
+      return out;
+    };
+    const extractText = (node: unknown): string => {
+      if (typeof node === 'string' || typeof node === 'number') return String(node);
+      if (Array.isArray(node)) return node.map(extractText).join('');
+      if (node && typeof node === 'object' && 'props' in node) {
+        return extractText((node as { props?: { children?: unknown } }).props?.children);
+      }
+      return '';
+    };
+
+    // Initial mount loads status
+    hookHarness.beginRender();
+    AgentHubRunnerSidecarCard({ store: makeStore('fp-account-a', 'https://hub.example.test') });
+    hookHarness.flushEffect();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Re-render with populated offline status -> rebind button must appear and send forceRebind: true
+    hookHarness.beginRender();
+    const tree = AgentHubRunnerSidecarCard({ store: makeStore('fp-account-a', 'https://hub.example.test') });
+    hookHarness.flushEffect();
+    const rebindBtn = findButtons(tree).find((b) => extractText(b.props.children).includes('重新绑定当前网关'));
+    expect(rebindBtn).toBeDefined();
+    await (rebindBtn!.props.onClick as () => Promise<void>)();
+    const bindCall = fetchMock.mock.calls.find(([u]) => String(u).includes('/v1/desktop/osmat-runner/auto-bind'));
+    expect(bindCall).toBeDefined();
+    expect(JSON.parse(String(bindCall![1]?.body))).toEqual({ forceRebind: true });
+
+    const statusCountBefore = fetchMock.mock.calls.filter(([u]) => String(u).includes('/v1/desktop/osmat-runner/status')).length;
+
+    // Changing agentHubAuthFingerprint triggers a fresh status load
+    hookHarness.beginRender();
+    AgentHubRunnerSidecarCard({ store: makeStore('fp-account-b', 'https://hub.example.test') });
+    hookHarness.flushEffect();
+    await new Promise((r) => setTimeout(r, 0));
+    const statusCountAfterFp = fetchMock.mock.calls.filter(([u]) => String(u).includes('/v1/desktop/osmat-runner/status')).length;
+    expect(statusCountAfterFp).toBe(statusCountBefore + 1);
+
+    // Changing agentHubBaseUrl triggers another fresh status load
+    hookHarness.beginRender();
+    AgentHubRunnerSidecarCard({ store: makeStore('fp-account-b', 'https://hub2.example.test') });
+    hookHarness.flushEffect();
+    await new Promise((r) => setTimeout(r, 0));
+    const statusCountAfterUrl = fetchMock.mock.calls.filter(([u]) => String(u).includes('/v1/desktop/osmat-runner/status')).length;
+    expect(statusCountAfterUrl).toBe(statusCountAfterFp + 1);
   });
 });
 

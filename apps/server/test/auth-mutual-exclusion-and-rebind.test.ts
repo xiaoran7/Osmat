@@ -298,4 +298,201 @@ describe('Server auth mutual exclusion, same-gateway auto-bind rebind & local ru
     await direct.fetchLiveSnapshot();
     expect(snapHits).toBe(beforeHits + 2);
   });
+
+  it('invalidates localRunnerDirect & runnerSidecar caches on /v1/product/settings credential/URL change', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'osmat-settings-inval-'));
+    cleanups.push(async () => rmSync(tempDir, { recursive: true, force: true }));
+
+    const runnerDir = join(tempDir, 'runner');
+    mkdirSync(runnerDir, { recursive: true });
+    writeFileSync(join(runnerDir, 'local-web.token'), '1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef\n', 'utf8');
+
+    let runnerSnapHits = 0;
+    const fakeRunner = await startStubServer((method, url) => {
+      if (method === 'GET' && url === '/api/status') {
+        return { status: 200, body: { ok: true, device_id: 'dev-cache-1', device_name: 'Dev-Box', host_generation: 'gen-1' } };
+      }
+      if (method === 'GET' && url === '/api/snapshot') {
+        runnerSnapHits += 1;
+        return { status: 200, body: { ok: true, result: { sessions: [], pending_approvals: [], pending_questions: [], cursor: runnerSnapHits } } };
+      }
+      return { status: 404, body: { ok: false } };
+    });
+    cleanups.push(fakeRunner.close);
+
+    const fakeGateway = await startStubServer((method, url) => {
+      if (method === 'GET' && url.startsWith('/v3/remote/sessions')) {
+        return { status: 200, body: { ok: true, cursor: 1, runners: [] } };
+      }
+      return { status: 404, body: { ok: false } };
+    });
+    cleanups.push(fakeGateway.close);
+
+    const hub = createOsmatServer({
+      workspaceDir: tempDir,
+      dataDir: tempDir,
+      agentHubHomeDir: join(tempDir, 'legacy-agenthub'),
+      autoStartRunner: false,
+      skipAdbProbe: true,
+      agentHubRunnerPort: fakeRunner.port,
+      fetchImpl: fetch,
+    });
+    const started = await hub.start(0, '127.0.0.1');
+    cleanups.push(() => hub.shutdown());
+
+    hub.productStore.updateSettings({ agentHubBaseUrl: fakeGateway.url, agentHubToken: 'tok-acct-a' });
+
+    // Warm localRunnerDirect snapshot cache via /v3/remote/sessions
+    const r1 = await fetch(`${started.url}/v3/remote/sessions`);
+    expect(r1.status).toBe(200);
+    const hitsAfterWarm = runnerSnapHits;
+    expect(hitsAfterWarm).toBeGreaterThanOrEqual(1);
+
+    // Unrelated settings update must NOT invalidate localRunnerDirect cache
+    const unrelated = await fetch(`${started.url}/v1/product/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ defaultModelId: 'gpt-5-mini' }),
+    });
+    expect(unrelated.status).toBe(200);
+    await fetch(`${started.url}/v3/remote/sessions`);
+    expect(runnerSnapHits).toBe(hitsAfterWarm);
+
+    // Updating agentHubToken via /v1/product/settings MUST invalidate caches so next request re-fetches
+    const switched = await fetch(`${started.url}/v1/product/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentHubToken: 'tok-acct-b' }),
+    });
+    expect(switched.status).toBe(200);
+    await fetch(`${started.url}/v3/remote/sessions`);
+    expect(runnerSnapHits).toBeGreaterThan(hitsAfterWarm);
+  });
+
+  it('prevents Account B on the same Gateway origin from inheriting Account A Tailnet routes or /hello local trust', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'osmat-fp-routes-'));
+    cleanups.push(async () => rmSync(tempDir, { recursive: true, force: true }));
+
+    const runnerDir = join(tempDir, 'runner');
+    mkdirSync(runnerDir, { recursive: true });
+    const claudeDir = join(tempDir, 'claude-cfg');
+    mkdirSync(claudeDir, { recursive: true });
+    const prevClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    cleanups.push(async () => {
+      if (prevClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prevClaudeDir;
+    });
+
+    const gatewayBase = 'https://gw.example.com';
+    const tailnetBase = 'https://gw-a.ts.net';
+    const upstreamBase = 'https://upstream.example.com';
+    writeFileSync(
+      join(claudeDir, 'settings.json'),
+      JSON.stringify({
+        model: 'claude-sonnet-4-6',
+        env: {
+          ANTHROPIC_BASE_URL: upstreamBase,
+          CLAUDE_CODE_MODEL_CAPABILITIES: 'claude-sonnet-4-6=effort',
+        },
+      }),
+      'utf8',
+    );
+    writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify({ device_id: 'dev-tailnet-1' }), 'utf8');
+    writeFileSync(
+      join(runnerDir, 'binding.json'),
+      JSON.stringify({
+        device_id: 'dev-tailnet-1',
+        gateway: gatewayBase,
+        registered: true,
+        preferred_gateways: [tailnetBase],
+      }),
+      'utf8',
+    );
+
+    const seenUrls: string[] = [];
+    const customFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      seenUrls.push(url);
+      if (url.includes('/v3/remote/runners/dev-tailnet-1/hello')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            hello: {
+              models: {
+                agents: {
+                  claude_code: [{ id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6' }],
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/v3/remote/sessions')) {
+        return new Response(JSON.stringify({ ok: true, cursor: 1, runners: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 404, headers: { 'Content-Type': 'application/json' } });
+    };
+
+    const hub = createOsmatServer({
+      workspaceDir: tempDir,
+      dataDir: tempDir,
+      agentHubHomeDir: join(tempDir, 'legacy-agenthub'),
+      autoStartRunner: false,
+      skipAdbProbe: true,
+      agentHubRunnerPort: 1, // unreachable so matchesLocalRunnerId is false and /hello relies on hasConfirmedBindingFor
+      fetchImpl: customFetch,
+    });
+    const started = await hub.start(0, '127.0.0.1');
+    cleanups.push(() => hub.shutdown());
+
+    // Account A owns gateway-sync.json fingerprint
+    hub.productStore.updateSettings({
+      upstreamBaseUrl: upstreamBase,
+      agentHubBaseUrl: gatewayBase,
+      agentHubToken: 'tok-acct-a',
+    });
+    const fpA = hub.productStore.getPublicSettings().agentHubAuthFingerprint;
+    hub.runnerSidecar.syncGatewayHint(gatewayBase, fpA);
+
+    // Account A uses Tailnet route and receives local Claude effort enrichment on /hello
+    seenUrls.length = 0;
+    const sessA = await fetch(`${started.url}/v3/remote/sessions`);
+    expect(sessA.status).toBe(200);
+    expect(seenUrls.some((u) => u.startsWith(tailnetBase))).toBe(true);
+
+    const helloA = await fetch(`${started.url}/v3/remote/runners/dev-tailnet-1/hello`);
+    expect(helloA.status).toBe(200);
+    const helloAJson = (await helloA.json()) as {
+      hello?: { models?: { agents?: { claude_code?: Array<{ is_default?: boolean }> } } };
+    };
+    expect(helloAJson.hello?.models?.agents?.claude_code?.[0]?.is_default).toBe(true);
+
+    // Switch to Account B on the SAME gateway origin via /v1/product/settings
+    const patchB = await fetch(`${started.url}/v1/product/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentHubToken: 'tok-acct-b' }),
+    });
+    expect(patchB.status).toBe(200);
+
+    // Account B must NOT use Account A's Tailnet route
+    seenUrls.length = 0;
+    const sessB = await fetch(`${started.url}/v3/remote/sessions`);
+    expect(sessB.status).toBe(200);
+    expect(seenUrls.some((u) => u.startsWith(tailnetBase))).toBe(false);
+    expect(seenUrls.some((u) => u.startsWith(gatewayBase))).toBe(true);
+
+    // Account B must NOT inherit local-runner trust on /hello
+    const helloB = await fetch(`${started.url}/v3/remote/runners/dev-tailnet-1/hello`);
+    expect(helloB.status).toBe(200);
+    const helloBJson = (await helloB.json()) as {
+      hello?: { models?: { agents?: { claude_code?: Array<{ is_default?: boolean }> } } };
+    };
+    expect(helloBJson.hello?.models?.agents?.claude_code?.[0]?.is_default).toBeUndefined();
+  });
 });

@@ -423,8 +423,8 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
   const isDiff = cleanLang === 'diff' || cleanLang === 'patch';
   const diffLines = useMemo(() => (isDiff ? code.split('\n') : null), [isDiff, code]);
   const highlightedNodes = useMemo(
-    () => (!isDiff && !findQuery ? getCachedHighlightedTokens(code, cleanLang) : null),
-    [isDiff, findQuery, code, cleanLang],
+    () => (!isStreaming && !isDiff && !findQuery ? getCachedHighlightedTokens(code, cleanLang) : null),
+    [isStreaming, isDiff, findQuery, code, cleanLang],
   );
   const lineCount = diffLines ? diffLines.length : countLinesFast(code);
   const autoWrap = globalWrap === 'narrow' && !isDiff && !/^(logs?|csv|tsv|console|output)$/.test(cleanLang)
