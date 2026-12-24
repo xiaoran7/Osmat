@@ -35,8 +35,7 @@ const ANNOUNCE_EN = /^(?:(?:ok|okay|now|next|then|first)\s+)?(?:let me|i'll|i wi
 const NOT_ANNOUNCEMENT = /如果|要是|的话|是否|要不要|需要我|等你|等您|先到这|先这样|关注|留意|\bif\b|\bwhether\b|\bonce you\b|\bwhen you\b|\bwould you\b|\blet me know\b/;
 
 export function announcesNextStep(text: string): boolean {
-  const body = text.replace(/[\s*_`]+$/, '');
-  if (/[:：]$/.test(body)) return true;
+  const body = text.replace(/```[\s\S]*?(?:```|$)/g, '').replace(/[\s*_`:：]+$/, '');
   if (!body || /[?？]$/.test(body)) return false;
   const lastSentence = body
     .replace(/[。．.!！…~～]+$/, '')

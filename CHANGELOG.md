@@ -14,6 +14,7 @@
 - 新增 `announced-step-continuation` 守卫：`omo-guarded` 与 `omo-dag` 模式下，模型宣布下一步却没有调用工具时提醒继续，每次运行最多 2 次。
 - 守卫提醒不再计入"保留最近轮数"的用户轮次，也不再写入检查点的对话摘要。
 - 机制参考 `yetone/alma`（MIT），代码按 Osmat 结构独立实现，来源登记在 `docs/01-BENCHMARK-SYNTHESIS.md`。
+- 修正"宣布下一步"判断：结尾冒号不再单独触发提醒，代码围栏内的文字不参与判断，条件句和语法示例不会引发多余的模型轮次。
 
 ### 2026-12-24 · Stitch Batch 6 审查整合
 
