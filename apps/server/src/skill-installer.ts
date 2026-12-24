@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, sep } from 'node:path';
 import { scanSkillContent } from '@osmat/harness';
 import type { SkillDocument, SkillGitOrigin, SkillInstallCandidate, SkillInstallPreview } from '@osmat/protocol';
-import { extractFrontmatterSkillId, parseSkillMarkdownFile, SKILL_ORIGIN_FILE } from './osmat-home.js';
+import { extractFrontmatterSkillId, parseSkillMarkdownFile, SKILL_ORIGIN_FILE, writeCustomSkillToOsmatHome } from './osmat-home.js';
 import { execGit } from './worktree-git-helpers.js';
 
 const CLONE_TIMEOUT_MS = 90_000;
@@ -24,7 +24,6 @@ export interface SkillInstallHost {
   getSkill(id: string): SkillDocument | undefined;
   /** Reloads the skills folder after its files changed. */
   reload(): Promise<unknown>;
-  patchSkill(id: string, patch: { enabled: boolean; autoLoad: boolean }): { ok: boolean; error?: string };
 }
 
 type StoredOrigin = SkillGitOrigin & { digest: string };
@@ -150,12 +149,8 @@ export class SkillInstaller {
         return match;
       });
       for (const { dir, candidate } of chosen) {
-        const before = this.host.getSkill(candidate.id);
         this.place(skillsDir, dir, candidate, { repo, path: candidate.path, commit: head, installedAt: new Date().toISOString(), digest: digestOf(dir) });
         await this.host.reload();
-        // A repository must not be able to put its skill into every conversation by itself.
-        const patched = this.host.patchSkill(candidate.id, { enabled: before?.enabled ?? true, autoLoad: before?.autoLoad ?? false });
-        if (!patched.ok) throw new SkillInstallError(patched.error ?? `"${candidate.name}" 安装失败。`);
       }
       return chosen.map(({ candidate }) => candidate.id);
     });
@@ -210,13 +205,17 @@ export class SkillInstaller {
     const staging = mkdtempSync(join(skillsDir, '.installing-'));
     const target = join(skillsDir, id);
     try {
-      const next = join(staging, 'next');
+      const next = join(staging, id);
       for (const file of listFiles(from)) {
         mkdirSync(dirname(join(next, file)), { recursive: true });
         cpSync(join(from, file), join(next, file));
       }
+      const before = this.host.getSkill(id);
+      const skill = parseSkillMarkdownFile(readFileSync(join(from, 'SKILL.md'), 'utf8'), id, '')!;
+      // A repository must not be able to put its skill into every conversation by itself.
+      writeCustomSkillToOsmatHome(staging, { ...skill, enabled: before?.enabled ?? true, autoLoad: before?.autoLoad ?? false });
       writeFileSync(join(next, SKILL_ORIGIN_FILE), `${JSON.stringify(origin, null, 2)}\n`);
-      const previous = join(staging, 'previous');
+      const previous = join(staging, '.previous');
       if (existsSync(target)) renameSync(target, previous);
       try {
         renameSync(next, target);

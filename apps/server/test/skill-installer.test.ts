@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { loadDiskSkillsFromOsmatHome } from '../src/osmat-home.js';
 import { ProductStore } from '../src/product-store.js';
 import { normalizeSkillRepo, SkillInstaller } from '../src/skill-installer.js';
 
@@ -16,6 +17,7 @@ let dir = '';
 let origin = '';
 let store: ProductStore;
 let installer: SkillInstaller;
+let published: boolean[] = [];
 
 const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: origin, encoding: 'utf8' }).trim();
 const write = (path: string, text: string) => { mkdirSync(dirname(join(origin, path)), { recursive: true }); writeFileSync(join(origin, path), text); };
@@ -28,11 +30,14 @@ beforeEach(() => {
   git('init', '-q');
   write('skills/report/SKILL.md', '---\nname: 周报\ndescription: >\n  整理本周\n  提交记录。\nautoLoad: true\nmetadata:\n  a: b\n---\n# 周报\n运行 scripts/run.sh。\n');
   write('skills/report/scripts/run.sh', 'echo ok\n');
+  published = [];
   store = new ProductStore({ dataDir: join(dir, 'data'), workspaceRoot: dir });
   installer = new SkillInstaller({
     getSkill: (id) => store.getSkill(id),
-    reload: () => store.syncDiskSkillsIfStaleAsync(true),
-    patchSkill: (id, patch) => store.patchSkill(id, patch),
+    reload: () => {
+      published.push(...loadDiskSkillsFromOsmatHome(store.skillsDir!).map((skill) => skill.autoLoad));
+      return store.syncDiskSkillsIfStaleAsync(true);
+    },
   }, store.skillsDir, () => pathToFileURL(origin).href);
 });
 afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
@@ -45,6 +50,7 @@ describe('SkillInstaller', () => {
     expect(preview.commit).toBe(head);
     expect(preview.skills).toMatchObject([{ id: 'report', name: '周报', summary: '整理本周 提交记录。', path: 'skills/report', fileCount: 2, scanStatus: 'clean', installed: false }]);
     expect(await installer.install(REPO, head, ['skills/report'])).toEqual(['report']);
+    expect(published).toEqual([false]);
     const skill = store.getSkill('report')!;
     expect(skill).toMatchObject({ enabled: true, autoLoad: false, directory: join(store.skillsDir!, 'report') });
     expect(readFileSync(join(skill.directory!, 'scripts/run.sh'), 'utf8')).toBe('echo ok\n');

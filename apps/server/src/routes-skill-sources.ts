@@ -16,7 +16,6 @@ export async function handleSkillSourcesRoute(req: IncomingMessage, res: ServerR
   const installer = new SkillInstaller({
     getSkill: (id) => productStore.getSkill(id),
     reload: () => productStore.syncDiskSkillsIfStaleAsync(true),
-    patchSkill: (id, patch) => productStore.patchSkill(id, patch),
   }, productStore.skillsDir);
   try {
     if (!match[1] && req.method === 'GET') {
