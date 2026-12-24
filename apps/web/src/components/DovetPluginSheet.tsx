@@ -42,11 +42,32 @@ export function DovetPluginSheet({
   const [defaultRoom, setDefaultRoom] = useState(config.defaultRoom);
   const [senderName, setSenderName] = useState(config.senderName);
   const [probing, setProbing] = useState(false);
-  const probingRef = useRef(false);
   const [probeResult, setProbeResult] = useState<DovetProbeResult | null>(null);
+  const dirtyRef = useRef(false);
+  const wasOpenRef = useRef(false);
+  const probeSeqRef = useRef(0);
+  const probeAbortRef = useRef<AbortController | null>(null);
+
+  const invalidateProbe = () => {
+    probeSeqRef.current += 1;
+    probeAbortRef.current?.abort();
+    probeAbortRef.current = null;
+    setProbing(false);
+    setProbeResult(null);
+  };
 
   useEffect(() => {
-    if (!open) return;
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!open) {
+      dirtyRef.current = false;
+      probeSeqRef.current += 1;
+      probeAbortRef.current?.abort();
+      probeAbortRef.current = null;
+      setProbing(false);
+      return;
+    }
+    if (!justOpened && dirtyRef.current) return;
     setEnabled(config.enabled);
     setEnableAgentTools(config.enableAgentTools);
     setAutoDiscover(config.autoDiscoverLocalConfig);
@@ -55,8 +76,14 @@ export function DovetPluginSheet({
     setClearAuth(false);
     setDefaultRoom(config.defaultRoom);
     setSenderName(config.senderName);
-    setProbeResult(null);
+    if (justOpened) setProbeResult(null);
   }, [open, config]);
+
+  useEffect(() => () => {
+    probeSeqRef.current += 1;
+    probeAbortRef.current?.abort();
+    probeAbortRef.current = null;
+  }, []);
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
@@ -70,6 +97,7 @@ export function DovetPluginSheet({
       senderName: senderName.trim() || 'Osma',
     });
     if (ok) {
+      dirtyRef.current = false;
       setAuthDraft('');
       setClearAuth(false);
       onToast(
@@ -81,15 +109,22 @@ export function DovetPluginSheet({
   };
 
   const handleProbe = async () => {
-    if (probingRef.current) return;
-    probingRef.current = true;
+    probeSeqRef.current += 1;
+    probeAbortRef.current?.abort();
+    const seq = probeSeqRef.current;
+    const controller = new AbortController();
+    probeAbortRef.current = controller;
     setProbing(true);
     setProbeResult(null);
     try {
-      const res = await dovetPlugin.probeConnection({
-        ...(serverUrl.trim() ? { serverUrl: serverUrl.trim() } : {}),
-        ...(clearAuth ? { clearAuthCode: true } : authDraft.trim() ? { authCode: authDraft.trim() } : {}),
-      });
+      const res = await dovetPlugin.probeConnection(
+        {
+          ...(serverUrl.trim() ? { serverUrl: serverUrl.trim() } : {}),
+          ...(clearAuth ? { clearAuthCode: true } : authDraft.trim() ? { authCode: authDraft.trim() } : {}),
+        },
+        { signal: controller.signal },
+      );
+      if (seq !== probeSeqRef.current || controller.signal.aborted) return;
       setProbeResult(res);
       onToast(
         res.ok
@@ -99,8 +134,9 @@ export function DovetPluginSheet({
           : (res.message ?? 'Dovet 服务探测失败'),
       );
     } finally {
-      probingRef.current = false;
-      setProbing(false);
+      if (seq === probeSeqRef.current) {
+        setProbing(false);
+      }
     }
   };
 
@@ -114,7 +150,7 @@ export function DovetPluginSheet({
           : (isEn ? 'Enter your relay URL' : '请填写中转服务地址');
 
   const formBody = (
-      <form className="mp-settings-form" onSubmit={(e) => void handleSave(e)}>
+      <form className="mp-settings-form" noValidate onSubmit={(e) => void handleSave(e)}>
         <div className="ht-settings-group">
           <SettingsSwitchRow
             icon={<IconDovet size={15} />}
@@ -125,7 +161,7 @@ export function DovetPluginSheet({
                 : '开启顶栏 Dovet 工作台、对话内收件箱选图/文件与一键推手机'
             }
             checked={enabled}
-            onChange={setEnabled}
+            onChange={(next) => { dirtyRef.current = true; setEnabled(next); invalidateProbe(); }}
           />
           <SettingsDivider />
           <SettingsSwitchRow
@@ -137,7 +173,7 @@ export function DovetPluginSheet({
                 : '让 Osma 原生收发成品与手机素材（内置硬安全围栏 + 杂项拦截护栏）'
             }
             checked={enableAgentTools}
-            onChange={setEnableAgentTools}
+            onChange={(next) => { dirtyRef.current = true; setEnableAgentTools(next); }}
           />
           <SettingsDivider />
           <SettingsSwitchRow
@@ -151,7 +187,7 @@ export function DovetPluginSheet({
                     : 'Windows / Linux 下自动只读探测本机 Dovet 桌面端配置，免重复填写')
             }
             checked={autoDiscover}
-            onChange={setAutoDiscover}
+            onChange={(next) => { dirtyRef.current = true; setAutoDiscover(next); invalidateProbe(); }}
           />
         </div>
 
@@ -163,7 +199,7 @@ export function DovetPluginSheet({
             <input
               type="url"
               value={serverUrl}
-              onChange={(e) => setServerUrl(e.target.value)}
+              onChange={(e) => { dirtyRef.current = true; setServerUrl(e.target.value); invalidateProbe(); }}
               placeholder={config.effectiveServerUrl || 'https://clip.example.org'}
             />
           </label>
@@ -175,7 +211,7 @@ export function DovetPluginSheet({
                 <button
                   type="button"
                   className="remote-card-mini-copy"
-                  onClick={() => { setClearAuth(true); setAuthDraft(''); }}
+                  onClick={() => { dirtyRef.current = true; setClearAuth(true); setAuthDraft(''); invalidateProbe(); }}
                 >
                   {isEn ? 'Clear saved' : '清除已存密码'}
                 </button>
@@ -184,7 +220,12 @@ export function DovetPluginSheet({
             <input
               type="password"
               value={authDraft}
-              onChange={(e) => { setAuthDraft(e.target.value); if (clearAuth) setClearAuth(false); }}
+              onChange={(e) => {
+                dirtyRef.current = true;
+                setAuthDraft(e.target.value);
+                if (clearAuth) setClearAuth(false);
+                invalidateProbe();
+              }}
               placeholder={
                 config.hasAuthCode && !clearAuth
                   ? `${isEn ? 'Saved' : '已配置'} (${config.authCodePreview || '••••'}) — ${isEn ? 'leave blank to keep' : '留空保持不变'}`
@@ -200,7 +241,7 @@ export function DovetPluginSheet({
               <input
                 type="text"
                 value={defaultRoom}
-                onChange={(e) => setDefaultRoom(e.target.value)}
+                onChange={(e) => { dirtyRef.current = true; setDefaultRoom(e.target.value); }}
                 placeholder="osmat"
               />
             </label>
@@ -209,7 +250,7 @@ export function DovetPluginSheet({
               <input
                 type="text"
                 value={senderName}
-                onChange={(e) => setSenderName(e.target.value)}
+                onChange={(e) => { dirtyRef.current = true; setSenderName(e.target.value); }}
                 placeholder="Osma"
               />
             </label>
@@ -222,7 +263,11 @@ export function DovetPluginSheet({
         </div>
 
         {probeResult ? (
-          <div className={`dovet-probe-card${probeResult.ok ? ' is-ok' : ' is-err'}`} role="status">
+          <div
+            key={probeResult.ok ? 'probe-ok' : 'probe-err'}
+            className={`dovet-probe-card${probeResult.ok ? ' is-ok' : ' is-err'}`}
+            role={probeResult.ok ? 'status' : 'alert'}
+          >
             <div className="dovet-probe-head">
               <strong>{probeResult.ok ? (isEn ? 'Relay Reachable' : '中转连通正常') : (isEn ? 'Probe Failed' : '连通探测失败')}</strong>
               <span className="tabular">{probeResult.latencyMs} ms</span>
