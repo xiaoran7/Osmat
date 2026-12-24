@@ -77,10 +77,13 @@ export interface MagpiePluginStore {
   reloadConfig: () => Promise<void>;
   saveConfig: (patch: MagpiePluginConfigPatch) => Promise<boolean>;
   probeConnection: (draft?: MagpieProbeDraft, options?: MagpieRequestOptions) => Promise<MagpieProbeOutcome>;
-  refreshDashboard: (windowOverride?: MagpieUsageWindow) => Promise<void>;
+  refreshDashboard: (windowOverride?: MagpieUsageWindow, options?: { forceRefresh?: boolean }) => Promise<void>;
   refreshQuotas: () => Promise<void>;
   toggleMcpServer: (serverName: string) => Promise<void>;
-  listMcpTools: (server: string) => Promise<{ ok: boolean; server: string; tools: Array<{ name: string; description?: string }>; error?: string }>;
+  listMcpTools: (
+    server: string,
+    options?: MagpieRequestOptions,
+  ) => Promise<{ ok: boolean; server: string; tools: Array<{ name: string; description?: string }>; error?: string }>;
   invokeMcpTool: (server: string, tool: string, args?: Record<string, unknown>) => Promise<MagpieMcpCallResult>;
   fetchSessionRoute: (sessionId: string) => Promise<import('@osmat/protocol').MagpieSessionRouteResponse | null>;
 }
@@ -231,7 +234,7 @@ export function useMagpiePluginStore(params: {
     };
   }, [config.enabled, config.effectiveBaseUrl, connectionMode]);
 
-  const refreshDashboard = useCallback(async (winOverride?: MagpieUsageWindow) => {
+  const refreshDashboard = useCallback(async (winOverride?: MagpieUsageWindow, options?: { forceRefresh?: boolean }) => {
     if (!enabledRef.current || !effectiveBaseUrlRef.current || isMagpieModeBlocked(connectionModeRef.current)) {
       return;
     }
@@ -243,7 +246,10 @@ export function useMagpiePluginStore(params: {
     dashboardAbortRef.current = controller;
     setLoadingDashboard(true);
     try {
-      const snap = await fetchMagpieDashboard(win, { signal: controller.signal });
+      const snap = await fetchMagpieDashboard(win, {
+        signal: controller.signal,
+        ...(options?.forceRefresh === true ? { forceRefresh: true } : {}),
+      });
       if (gen !== dashboardGenRef.current || controller.signal.aborted || !enabledRef.current) return;
       if (snap) {
         setDashboard(snap);
@@ -329,7 +335,30 @@ export function useMagpiePluginStore(params: {
       const cards = await refreshMagpieQuotasRemote({ signal: controller.signal });
       if (gen !== quotasGenRef.current || controller.signal.aborted || !enabledRef.current) return;
       if (cards) {
-        setDashboard((prev) => (prev ? { ...prev, quotas: { ok: true, cards } } : prev));
+        const nowIso = new Date().toISOString();
+        setDashboard((prev) =>
+          prev
+            ? { ...prev, quotas: { ok: true, updatedAt: nowIso, cards } }
+            : {
+                ok: true,
+                configured: true,
+                enabled: enabledRef.current,
+                probedAt: nowIso,
+                effectiveBaseUrl: effectiveBaseUrlRef.current,
+                heldKeyMode: false,
+                degradedEndpoints: [],
+                hello: null,
+                statusline: null,
+                limit: null,
+                quotas: { ok: true, updatedAt: nowIso, cards },
+                accounts: [],
+                usage: null,
+                recentRequests: [],
+                concurrency: null,
+                trace: [],
+                mcpServers: [],
+              },
+        );
         onToastRef.current('已刷新 Magpie 配额快照');
       } else {
         onToastRef.current('刷新配额失败（若当前为受限 Caller Key，仅支持查看个人额度）');
@@ -352,7 +381,10 @@ export function useMagpiePluginStore(params: {
     }
   }, [saveConfig]);
 
-  const listMcpTools = useCallback((server: string) => listMagpieMcpToolsRemote(server), []);
+  const listMcpTools = useCallback(
+    (server: string, options?: MagpieRequestOptions) => listMagpieMcpToolsRemote(server, options),
+    [],
+  );
 
   const invokeMcpTool = useCallback(
     (server: string, tool: string, args: Record<string, unknown> = {}) => callMagpieMcpRemote(server, tool, args),

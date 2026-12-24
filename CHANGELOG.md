@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Magpie 控制台手动强制刷新、空快照配额回填、诚实模型目录与 MCP 探测并发防护：`fetchMagpieDashboard` 与 `refreshDashboard` 支持可选 `forceRefresh`（仅在 `MagpieStage` / `MagpieTelemetrySheet` 手动刷新点击时附加 `&refresh=1` 绕过服务端 8s 缓存，自动加载与窗口切换保持默认缓存读取）；`refreshQuotas` 在 `dashboard` 为 `null` 时按返回配额卡水合最小诚实快照并在写入状态后弹出提示；新增结构化 `fetchMagpieModelsResultRemote`（保留 `fetchMagpieModelsRemote` 向后兼容），`MagpieStage` 模型页仅在 `ok: true` 时写入 `loadedModelsKeyRef`、移除 `store.models` 伪造回退并以 `role="alert"` 展示可重试错误或诚实空目录；`listMcpTools` 透传 `AbortSignal`，`handleTestMcp` 与 `handleQuickMcpPing` 补齐 `AbortController` 与单调序号守卫并在切换端点/禁用/卸载时中止并清理陈旧输出。
+
 - 加固远端历史合并守卫（`mergeHistoryWithLiveEvents`）：检查 `merged` 中最后一个 `history/snapshot`（排除其后已保留在 `merged` 尾部的实时游标事件），防止迟到旧快照后紧跟 `turn/completed`/`error` 尾帧时误覆盖实时回复；同时拒绝非 `truncatedReset` 且 `live` 已有正文时的空快速恢复页，保留 `truncatedReset === true` 与 `replay_epoch` 变更重置语义（`apps/web/test/history-merge-guards.test.ts`）。
 
 - 修复云网关 Web Push 通知点击在认证子路由与未登录/启动态丢失远端会话深链的问题：`apps/web/public/sw.js` 优先将通知投递至已打开的工作台标签页，仅存在 `/verify-email` 或 `/reset-password` 标签页时改用 `client.navigate(targetUrl)` 并聚焦（不可用或失败时回退 `clients.openWindow(targetUrl)`）；`PlatformGatewayShell` 在未登录、启动骨架与网关错误态下监听并校验同源 `osmat:open-remote-session` 消息，经 `syncRemoteDeepLinkTargetToWindow` 写入 `window.location.search` 保留至登录完成由 `useWebPushDeepLink` 消费，并在登录挂载后自动卸载预认证监听。
