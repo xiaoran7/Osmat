@@ -32,6 +32,7 @@ import { MAX_RUN_BODY_BYTES } from './product-run-registry.js';
 import {
   createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
 } from './production-executors.js';
+import { buildScheduleToolsRuntime } from './routes-schedules.js';
 import { parseDispatchMode, type PrepareRunWorkspaceResult } from './routes-collab.js';
 import { buildBgProcessToolsRuntime } from './bg-process-manager.js';
 import { readWorkspaceAgentsMd } from './context-bootstrap.js';
@@ -69,6 +70,7 @@ function sessionToolRuntimes(
     buildBgProcessToolsRuntime({ workspaceRoot, shellError: lease?.shellError, readonly: lease?.mode === 'readonly' }),
     buildDovetAgentToolsRuntime({ dovetPluginStore, workspaceRoot, sessionId, dataDir: productStore.dataDir, fetchImpl, workspace: lease?.workspace }),
     buildCrossDeviceAgentToolsRuntime(crossDeviceBridge),
+    buildScheduleToolsRuntime(options.schedules, sessionId, productStore.getSession(sessionId) ?? undefined),
   ];
 }
 

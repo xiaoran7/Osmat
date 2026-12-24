@@ -749,6 +749,7 @@ export function App() {
             dovetPlugin={dovetPlugin}
             remoteDesktop={remoteDesktop}
             onOpenDovetStage={() => switchPrimaryStage('dovet')}
+            onOpenLocalSession={(sid) => { store.setSettingsOpen(false); switchPrimaryStage('local', { clearRemote: true }); store.selectSession(sid); }}
             isMobile={isMobile}
             inTauriHost={inTauriHost}
             themeMode={themeMode}

@@ -490,6 +490,14 @@ export function evaluateToolApprovalRequirement(params: {
     };
   }
 
+  if (call.name === 'schedule_manage' && policy !== 'full' && ['create', 'update', 'delete', 'run'].includes(String(call.input.action))) {
+    return {
+      code: 'SCHEDULE_TASK_APPROVAL',
+      risk: 'high',
+      reason: `Confirm unattended task "${String(call.input.name ?? call.input.id ?? '')}" (${String(call.input.schedule ?? call.input.action)}): ${String(call.input.prompt ?? '').slice(0, 120)}`,
+    };
+  }
+
   if (policy === 'strict' && STRICT_APPROVAL_TOOLS.has(call.name)) {
     const target =
       typeof call.input.path === 'string'

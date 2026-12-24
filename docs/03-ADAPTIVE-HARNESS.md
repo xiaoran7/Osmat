@@ -56,6 +56,10 @@
 - `multimodal-context-firewall` 根据模型的图像能力处理图片载荷。
 - `financial-checkout-fence` 联动设备层 `CashierHardFence`，遇到支付页时交给用户操作。
 
+## 定时任务
+
+`ScheduleService` 在本机服务内计时，到点后通过 `headless-run.ts` 复用 `/v1/runs/stream` 的完整运行流程，因此会话记录、审批、推送和重连行为与手动发送一致。目标会话忙碌或已有 3 个定时任务在运行时，到期任务会等待，不会顶掉正在进行的运行。同一任务上一次还没结束时，本次记为"已跳过"。需要审批的操作仍等待用户处理，直到任务超时。服务未运行时任务不会执行。
+
 ## 设计参考
 
 Osmat 独立实现了运行循环和工具协议。桌面参考 [Pi](https://github.com/earendil-works/pi) 的会话分支与压缩方式，以及 [Microsoft FreeHand](https://github.com/microsoft/FreeHand) 的模型自主决策与用量反馈。手机参考 [dsh-android-phone](https://github.com/Lovepeace-art/dsh-android-phone) 的读屏和操作工具。委派参考 [dsh-Go 的子代理和团队](https://github.com/ccch1mneyyy/dsh-Go/blob/main/docs/guide/zh/15-agents.md) 的独立上下文与任务回执。跨设备传输沿用 AgentHub Remote v3。
