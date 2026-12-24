@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 桌面托盘重开本地对话连续性：在 `osmat.v25.stage-state`（`PersistedStageState`）中持久化 `lastLocalSessionId`（兼容缺失或非字符串旧载荷），并在 `useProductStoreAux.ts` 新增纯函数 `resolveBootstrapLocalSession` 按 `?session=` > 活跃未归档/未删除 `lastLocalSessionId` 恢复本地会话；冷启动期间保留待恢复 ID 跨越 `browser-local`/`sessionsUnavailable` 唤醒重试并按需触发 `loadHistory`，在新建对话（`openWelcome`）、归档/删除当前会话及切换网关（`saveGatewayBaseUrl`）时清零，避免回退欢迎页与跨网关串台。
+
 - 修复侧边栏单条本地会话归档与恢复绕过统一 LIFO 撤销栈的问题：抽离 `sidebarArchiveController.ts`，将 `SidebarAgentHubPanel` 传给 `LocalSessionActions` 的单条本地归档/恢复改为经 `store.archiveSession(id, archived, true)` 执行并入栈 `undoStackRef`（与远端单条及批量归档共享作用域校验与幂等撤销），同步补齐单条本地恢复的「撤销」按钮与切号/在途作用域守卫，保留 `useProductStore.archiveSession` 对非侧边栏调用方的向后兼容。
 
 - 补齐本机直连 `/v3/remote/events` 的 `snapshot_required` 契约与缓存失效：`translateLocalEventsResponse` 严格按有限非负整数解析 `snapshot.cursor`（缺失或非法时回退 `afterCursor`）并补充返回 `snapshot_required: true`、`truncated: true`、`has_more: false`；`LocalOsmatRunnerDirectClient.fetchLocalEventsFallback` 收到 `snapshot_required` 时同步失效本机 light/live 快照缓存，确保客户端随后的 `after=0` 快照重置读取最新工作站状态。

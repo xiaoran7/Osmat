@@ -10,6 +10,7 @@ export type PrimaryStageId = 'local' | 'dovet' | 'magpie';
 export interface PersistedStageState {
   stage: PrimaryStageId;
   lastRemoteTarget: { runnerId: string; hubSessionId: string } | null;
+  lastLocalSessionId: string | null;
 }
 
 const STAGE_STORAGE_KEY = 'osmat.v25.stage-state';
@@ -161,6 +162,7 @@ export function readPersistedStageState(): PersistedStageState {
   const fallback: PersistedStageState = {
     stage: 'local',
     lastRemoteTarget: null,
+    lastLocalSessionId: null,
   };
   const raw = safeGetStorage('local', STAGE_STORAGE_KEY);
   if (!raw) return fallback;
@@ -177,14 +179,20 @@ export function readPersistedStageState(): PersistedStageState {
       tgt && typeof tgt.runnerId === 'string' && tgt.runnerId && typeof tgt.hubSessionId === 'string' && tgt.hubSessionId
         ? { runnerId: tgt.runnerId, hubSessionId: tgt.hubSessionId }
         : null;
-    return { stage, lastRemoteTarget };
+    const rawLocalId = typeof parsed.lastLocalSessionId === 'string' ? parsed.lastLocalSessionId.trim() : '';
+    return { stage, lastRemoteTarget, lastLocalSessionId: rawLocalId || null };
   } catch {
     return fallback;
   }
 }
 
 export function writePersistedStageState(next: PersistedStageState): void {
-  safeSetStorage('local', STAGE_STORAGE_KEY, JSON.stringify(next));
+  const rawLocalId = typeof next.lastLocalSessionId === 'string' ? next.lastLocalSessionId.trim() : '';
+  safeSetStorage('local', STAGE_STORAGE_KEY, JSON.stringify({
+    stage: next.stage,
+    lastRemoteTarget: next.lastRemoteTarget,
+    lastLocalSessionId: rawLocalId || null,
+  }));
 }
 
 /* ==========================================================================
