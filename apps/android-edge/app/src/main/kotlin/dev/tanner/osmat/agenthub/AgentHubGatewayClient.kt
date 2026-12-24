@@ -59,6 +59,11 @@ class AgentHubGatewayClient(
     )
 
     private val inFlightGets = ConcurrentHashMap<String, CompletableFuture<GatewayCallResult>>()
+    private val activeSseConnections = ActiveSseConnectionRegistry()
+
+    fun disconnectActiveSseStreams(): Int = activeSseConnections.disconnectAll()
+
+    internal fun activeSseStreamCount(): Int = activeSseConnections.activeCount
 
     fun statusJson(): JsonObject {
         val cfg = configStore.getAgentHubConfig()
@@ -185,6 +190,7 @@ class AgentHubGatewayClient(
             }
 
             inFlightGets.clear()
+            disconnectActiveSseStreams()
             configStore.saveAgentHubConfig(
                 baseUrl = validated.baseUrl,
                 token = if (cookie != null) null else bodyToken,
@@ -222,6 +228,7 @@ class AgentHubGatewayClient(
 
     fun logout() {
         inFlightGets.clear()
+        disconnectActiveSseStreams()
         configStore.saveAgentHubConfig(clearAuth = true)
     }
 
@@ -273,7 +280,11 @@ class AgentHubGatewayClient(
         }
         val isLongPoll = querySuffix.contains("wait_ms=", ignoreCase = true)
         val allowRetry = upperMethod == "GET" && !isLongPoll
-        val coalesce = allowRetry && isCancelled == null && onAbortableConnection == null && isCoalesceableReadPath(normalizedPath)
+        val coalesce = allowRetry &&
+            readTimeoutMs == READ_TIMEOUT_MS &&
+            isCancelled == null &&
+            onAbortableConnection == null &&
+            isCoalesceableReadPath(normalizedPath)
         if (!coalesce) {
             return executeProxyJson(
                 upperMethod, normalizedPath, targetUrl, requestBody, validated, cfg,
@@ -368,7 +379,8 @@ class AgentHubGatewayClient(
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                 val bodyText = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
                 val contentType = conn.contentType
-                if (code !in 200..299) {
+                val res = AgentHubResponseValidator.validateJsonResponse(code, bodyText, contentType, json)
+                if (!res.ok) {
                     shouldDisconnect = true
                 } else if (upperMethod == "POST") {
                     if (normalizedPath == "/v3/remote/push/fcm/register") {
@@ -377,11 +389,6 @@ class AgentHubGatewayClient(
                         runCatching { onFcmSyncStateChanged?.invoke(false) }
                     }
                 }
-                val res = GatewayCallResult(
-                    ok = code in 200..299,
-                    status = code,
-                    bodyJson = wrapJsonOrError(bodyText, code in 200..299, "HTTP_$code", contentType),
-                )
                 if (allowRetry && code in RETRYABLE_HTTP_STATUS && attempt + 1 < maxAttempts) {
                     nextRetryDelayMs = computeRetryDelayMs(attempt, conn.getHeaderField("Retry-After"))
                     lastResult = res
@@ -457,6 +464,7 @@ class AgentHubGatewayClient(
                 if (!lastEventId.isNullOrBlank()) setRequestProperty("Last-Event-ID", lastEventId)
                 attachCredentials(this, validated.isHttps, cfg)
             }
+            activeSseConnections.register(conn)
             val code = LoopbackHttpSupport.readResponseCodeSafely(conn)
             if (code in 300..399) {
                 headersWritten = true
@@ -473,6 +481,12 @@ class AgentHubGatewayClient(
                 val errBody = conn.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
                 headersWritten = true
                 writeRawJson(clientOutput, code, wrapJsonOrError(errBody, false, "HTTP_$code"), loopbackHost, boundPort)
+                return
+            }
+            val invalidSseErr = AgentHubResponseValidator.validateSseContentTypeErrorJson(conn.contentType)
+            if (invalidSseErr != null) {
+                headersWritten = true
+                writeRawJson(clientOutput, 502, invalidSseErr, loopbackHost, boundPort)
                 return
             }
             val replayEpoch = conn.getHeaderField("x-agenthub-replay-epoch")?.trim()?.takeIf { it.isNotEmpty() }
@@ -511,6 +525,7 @@ class AgentHubGatewayClient(
                 runCatching { writeRawJson(clientOutput, 502, errJson, loopbackHost, boundPort) }
             }
         } finally {
+            activeSseConnections.unregister(conn)
             runCatching { conn?.disconnect() }
         }
     }
@@ -536,27 +551,7 @@ class AgentHubGatewayClient(
         ok: Boolean,
         fallbackCode: String,
         contentType: String? = null,
-    ): String {
-        val trimmed = raw.trim()
-        val looksJsonContainer = (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
-            (trimmed.startsWith("[") && trimmed.endsWith("]"))
-        if (looksJsonContainer) {
-            // Fast zero-DOM pass-through for large responses (e.g. /hello with 1000+ sessions or
-            // multi-MB history/snapshot payloads) and explicit application/json 2xx replies so Android's
-            // bounded JVM heap never OOM/ANRs re-serializing millions of JsonElement AST nodes.
-            val isJsonContentType = contentType?.contains("json", ignoreCase = true) == true
-            if ((ok && isJsonContentType) || trimmed.length > FAST_PASS_JSON_THRESHOLD_CHARS) {
-                return trimmed
-            }
-            val valid = runCatching { json.parseToJsonElement(trimmed) }.isSuccess
-            if (valid) return trimmed
-        }
-        return buildJsonObject {
-            put("ok", ok)
-            if (!ok) put("error", fallbackCode)
-            if (trimmed.isNotEmpty()) put("message", trimmed.take(500))
-        }.toString()
-    }
+    ): String = AgentHubResponseValidator.wrapJsonOrError(raw, ok, fallbackCode, contentType, json)
 
     private fun writeRawJson(output: OutputStream, status: Int, body: String, host: String, port: Int) {
         val reason = LoopbackHttpCodec.reasonPhrase(status)
@@ -573,7 +568,6 @@ class AgentHubGatewayClient(
         private const val READ_TIMEOUT_MS = 20_000
         private const val LARGE_READ_TIMEOUT_MS = 30_000
         internal const val SSE_READ_TIMEOUT_MS = 65_000
-        private const val FAST_PASS_JSON_THRESHOLD_CHARS = 32 * 1024
         private const val MAX_IDEMPOTENT_GET_ATTEMPTS = 3
         private const val MIN_RETRY_AFTER_MS = 50L
         internal const val MAX_RETRY_AFTER_MS = 2_000L
