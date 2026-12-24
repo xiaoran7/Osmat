@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Windows 遥测与远控端点安全加固：在 `osmat-win-driver`、`osmat-runner` 与 `@osmat/server` 统一复用 OpenUU URL 清洗逻辑（拦截内嵌凭据、8 个公共中继/STUN 域名及其子域、非 HTTP/WS 协议与超长输入，剥离 query/fragment），并在原生驱动与服务端桥接中统一隐藏本机 `binaryPath` 路径（保持 `installed` 布尔语义兼容）。
+
 - 无障碍侧栏宽度单指针控制：`SidebarResizer` 新增 4px 拖拽阈值识别与点击展开的同级步进浮层（收窄 `-32px` / 恢复默认 / 加宽 `+32px`，按钮 `28×28px`，支持右侧栏窄视口限宽、Esc/外部点击/双击复位关闭），满足 WCAG 2.2 SC 2.5.7 与 SC 2.5.8 并保留拖拽、双击复位与方向键微调。
 
 - 跨设备委派重置游标与 Android 裁剪折叠：Desktop（`validateAndEnrichReadSessionPage`）与 Android（`AndroidCrossDevicePcClient`）在网关返回严格布尔 `reset: true` 时接受 `cursor < after` 并保留 `reset: true`，非重置回退仍返回 `CURSOR_REGRESSION`；双端上下文检查点（`pcSessionNotes` / `sessionContext`）按 `reset: true` 重置游标并将并发会话保留上限由 3 扩至 8（优先保留未决 `commandId` 与 `running` 会话）；Android 160 条裁剪将丢弃的 `pc_control` 游标折叠进 `checkpointContext.pcSessions`（抽离 `PcSessionContextSupport.kt`），16 KiB 持久化压缩保留 `reset` 并在首条回复超限时截断预览附加 `replyTruncated: true`。
