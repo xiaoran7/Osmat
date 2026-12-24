@@ -3,6 +3,7 @@
  * Normalizes network failures and timeouts into structured results while preserving caller-initiated AbortSignal cancellations.
  * Author: Tanner
  */
+import { parseRetryAfterMs } from '@osmat/plugins';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
 import { formatRemoteErrorCode } from './agenthubRemoteFold';
 import { dispatchPlatformAuthExpired, isPlatformGatewayBuild } from './platformGateway';
@@ -14,6 +15,7 @@ export interface RemoteJsonResult<T> {
   errorCode?: string;
   errorMessage?: string;
   errorPayload?: Record<string, unknown>;
+  retryAfterMs?: number;
 }
 
 const DEFAULT_REMOTE_TIMEOUT_MS = 30_000;
@@ -71,6 +73,7 @@ export async function fetchRemoteJson<T>(
   }
 
   if (res.status === 401 && isPlatformGatewayBuild()) dispatchPlatformAuthExpired();
+  const retryAfterMs = res.ok ? undefined : (parseRetryAfterMs(res.headers.get('retry-after')) ?? undefined);
   if (!(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
     return {
       ok: false,
@@ -78,6 +81,7 @@ export async function fetchRemoteJson<T>(
       data: null,
       errorCode: `HTTP_${res.status}`,
       errorMessage: `网关未返回 JSON 响应 (HTTP ${res.status})`,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     };
   }
   const raw = (await res.json().catch(() => null)) as Record<string, unknown> | null;
@@ -88,6 +92,7 @@ export async function fetchRemoteJson<T>(
       data: null,
       errorCode: 'INVALID_JSON',
       errorMessage: '解析网关响应失败',
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     };
   }
   if (!res.ok) {
@@ -100,6 +105,7 @@ export async function fetchRemoteJson<T>(
       errorCode: code,
       errorMessage: formatRemoteErrorCode(code, fallback),
       errorPayload: raw,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     };
   }
   return { ok: true, status: res.status, data: raw as unknown as T };

@@ -212,7 +212,14 @@ export async function fetchRemoteSessionsSnapshot(
       runners: [],
       sessions: [],
       error: res.errorMessage ?? res.errorCode ?? '无法拉取远端会话',
-      gateway: { state: 'unavailable', status: res.status, error: res.errorCode, message: res.errorMessage, authError: res.status === 401 || res.status === 403 },
+      gateway: {
+        state: 'unavailable',
+        status: res.status,
+        error: res.errorCode,
+        message: res.errorMessage,
+        authError: res.status === 401 || res.status === 403,
+        ...(res.retryAfterMs !== undefined ? { retryAfterMs: res.retryAfterMs } : {}),
+      },
     };
   }
   const raw = res.data;
@@ -454,12 +461,13 @@ export async function fetchRemoteEvents(
   data: { events: RemoteEventEnvelope[]; cursor: number; serverCursor: number; truncatedReset: boolean } | null;
   errorCode?: string;
   errorMessage?: string;
+  retryAfterMs?: number;
 }> {
   let accumulated: RemoteEvent[] = (options?.existingEvents ?? []).map(toCoreRemoteEvent);
   let lastStatus = 200;
   let lastServerCursor = 0;
   const errState: {
-    failedRes: { status: number; errorCode?: string; errorMessage?: string } | null;
+    failedRes: { status: number; errorCode?: string; errorMessage?: string; retryAfterMs?: number } | null;
   } = { failedRes: null };
 
   try {
@@ -482,7 +490,7 @@ export async function fetchRemoteEvents(
         );
         lastStatus = res.status;
         if (!res.ok || !res.data) {
-          errState.failedRes = { status: res.status, errorCode: res.errorCode, errorMessage: res.errorMessage };
+          errState.failedRes = { status: res.status, errorCode: res.errorCode, errorMessage: res.errorMessage, retryAfterMs: res.retryAfterMs };
           throw new Error(res.errorCode || `HTTP_${res.status}`);
         }
         if (!res.data.truncated && (res.data.has_more || res.data.events?.length >= 1000)
@@ -533,6 +541,7 @@ export async function fetchRemoteEvents(
         data: null,
         errorCode: errState.failedRes.errorCode,
         errorMessage: errState.failedRes.errorMessage,
+        ...(errState.failedRes.retryAfterMs !== undefined ? { retryAfterMs: errState.failedRes.retryAfterMs } : {}),
       };
     }
     const msg = err instanceof Error ? err.message : String(err);

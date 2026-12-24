@@ -155,8 +155,8 @@ describe('AgentHub multi-route reads', () => {
     expect(send.mock.calls.every(([url]) => url.startsWith(tailnet))).toBe(true);
   });
 
-  it('fails over JSON GET and SSE from Tailnet on 502/503/429 in one pass, cools down, and recovers after cooldown', async () => {
-    for (const status of [502, 503, 429] as const) {
+  it('fails over JSON GET and SSE from Tailnet on 502/503 in one pass, cools down, and recovers after cooldown', async () => {
+    for (const status of [502, 503] as const) {
       const calls: Array<{ origin: string; pathname: string; headers: Headers }> = [];
       const cancelledBodies: number[] = [];
       let tailnetStatus: number = status;
@@ -366,6 +366,7 @@ describe('AgentHub multi-route reads', () => {
       gateway_error: 'rate_limited',
       gateway_message: 'Slow down',
       gateway_auth_error: false,
+      gateway_retry_after_ms: 0,
       sessions: [{ hub_session_id: 'local-chat' }],
     });
     expect(limited.cursor).toBeUndefined();
