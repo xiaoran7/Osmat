@@ -152,6 +152,10 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
     return this.inner.listFiles(subPath, options);
   }
 
+  listFilePaths(subPath?: string): Promise<string[]> {
+    return this.inner.listFilePaths(subPath);
+  }
+
   async readFile(params: {
     path: string;
     offsetLine?: number;

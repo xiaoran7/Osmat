@@ -361,16 +361,30 @@ export function SettingsSwitchRow({
   detail,
   checked,
   onChange,
+  disabled = false,
 }: {
   icon?: ReactNode;
   title: string;
   detail?: string;
   checked: boolean;
   onChange: (next: boolean) => void;
+  disabled?: boolean;
 }) {
   return (
-    <div className="ht-row ht-row-interactive ht-row-host">
-      <button type="button" role="switch" aria-checked={checked} aria-label={title} className="ht-row-stretch-btn" onClick={() => { triggerTactileFeedback('tick'); onChange(!checked); }} />
+    <div className={`ht-row ht-row-interactive ht-row-host${disabled ? ' ht-row-disabled' : ''}`}>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={title}
+        disabled={disabled}
+        className="ht-row-stretch-btn"
+        onClick={() => {
+          if (disabled) return;
+          triggerTactileFeedback('tick');
+          onChange(!checked);
+        }}
+      />
       {icon ? <span className="ht-icon-tile">{icon}</span> : null}
       <span className="ht-row-main">
         <span className="ht-row-title">{title}</span>

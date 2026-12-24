@@ -9,7 +9,7 @@
 import { execFile } from 'node:child_process';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
-import { isReasoningEffort, parseContextPolicy } from '@osmat/protocol';
+import { deriveBranchPromptKey, isReasoningEffort, parseContextPolicy, resolveBranchTodos } from '@osmat/protocol';
 import type {
   ExecutionPlane, HarnessMode, ModelDescriptor, ModelStrengthProfile, PermissionPolicy, ProductHostCapabilities,
   TerminalEngineKind, WireToolSchema,
@@ -24,6 +24,7 @@ import { createProxyAwareServerFetch } from './outbound-http.js';
 import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
 import {
   createDetachedRunEventSink,
+  dispatchRunOutcomeFcmPush,
   handleDetachedRunControlRoute,
   sanitizeIncomingImages,
 } from './product-run-stream.js';
@@ -276,9 +277,9 @@ export async function handleProductRuntimeRoute(
       memory: productStore.getMemoryState(),
       startInstruction, activeToolNames: activeTools.map(tool => tool.name), conversationDate: conversationDate(existingSession?.createdAt),
     };
-
+    const branchKey = deriveBranchPromptKey(existingSession?.entries ?? [], effectiveActiveLeafId);
     const { prompt: basePrompt, fromCache } = resolvePreviewPrompt({
-      liveCache: productStore.promptCache, sessionId, compileParams, invalidate: body.invalidate === true,
+      liveCache: productStore.promptCache, sessionId, branchKey, compileParams, invalidate: body.invalidate === true,
     });
     const prompt = { ...basePrompt, deferredToolNames, registeredTools };
     sendJson(res, 200, { ok: true, ...(sessionId ? { sessionId } : {}), fromCache, prompt, ...prompt });
@@ -709,7 +710,7 @@ export async function handleProductRuntimeRoute(
             sessionId: session!.sessionId,
           }),
         endpointBase, apiKey: apiKey || 'magpie-osmat', maxTurns,
-        priorEntries: session.entries, initialTodos: session.todos,
+        priorEntries: session.entries, initialTodos: resolveBranchTodos(session.entries, effectiveActiveLeafId, session.todos),
         conversationDate: conversationDate(session.createdAt),
         promptCache: productStore.promptCache, memoryStore: productStore.memoryStore, skillsRegistry: scopedSkills.registry,
         startInstruction: settings.startInstruction, ...(coordinationContext ? { coordinationContext } : {}), agentsMdContent, hostCapabilities, hostHandlers,
@@ -728,25 +729,14 @@ export async function handleProductRuntimeRoute(
       if (isRunStillAuthoritative()) {
         productStore.appendSessionEntriesFast(session.sessionId, deltaEntries, loopRes.todos, runEpoch);
       }
-      if (!runCtrl.abortController.signal.aborted && options.fcmPush) {
-        const lastAssistant = [...deltaEntries]
-          .reverse()
-          .find((e) => e.kind === 'assistant' && typeof e.content === 'string' && e.content.trim().length > 0);
-        const snippet =
-          lastAssistant && typeof lastAssistant.content === 'string'
-            ? lastAssistant.content.replace(/\s+/g, ' ').trim().slice(0, 200)
-            : '智能体已完成本轮任务回复。';
-        void options.fcmPush
-          .sendNotification({
-            title: `Osmat · ${session.title || '回复已完成'}`,
-            body: snippet,
-            type: 'reply',
-            sessionId: session.sessionId,
-            runId: runCtrl.runId,
-            suppressWhenPcActive: productStore.getSettings().smartPcActiveMute !== false,
-          })
-          .catch(() => {});
-      }
+      dispatchRunOutcomeFcmPush(options, {
+        kind: 'reply',
+        aborted: runCtrl.abortController.signal.aborted,
+        sessionId: session.sessionId,
+        sessionTitle: session.title,
+        runId: runCtrl.runId,
+        deltaEntries,
+      });
     } catch (err) {
       sink.flushPendingDelta();
       const stillAuth =
@@ -775,18 +765,14 @@ export async function handleProductRuntimeRoute(
       }
       const errMsg = err instanceof Error ? err.message : String(err);
       writeSse({ type: 'run_error', sessionId: session.sessionId, turn: 0, message: errMsg });
-      if (!runCtrl.abortController.signal.aborted && options.fcmPush) {
-        void options.fcmPush
-          .sendNotification({
-            title: `Osmat · ${session.title || '任务'} 执行异常`,
-            body: errMsg.slice(0, 200) || '本轮任务执行失败，请打开 Osmat 查看。',
-            type: 'alert',
-            sessionId: session.sessionId,
-            runId: runCtrl.runId,
-            suppressWhenPcActive: productStore.getSettings().smartPcActiveMute !== false,
-          })
-          .catch(() => {});
-      }
+      dispatchRunOutcomeFcmPush(options, {
+        kind: 'error',
+        aborted: runCtrl.abortController.signal.aborted,
+        sessionId: session.sessionId,
+        sessionTitle: session.title,
+        runId: runCtrl.runId,
+        errMsg,
+      });
     } finally {
       releaseCollabLease?.();
       sink.cleanup();

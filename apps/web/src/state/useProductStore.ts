@@ -23,6 +23,7 @@ import {
   WELCOME_ATTACHMENT_SCOPE,
 } from './productSessionTree';
 import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBridge';
+import { clearBootstrapSwrSnapshot, getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './productAndroidBridge';
 import {
   DEFAULT_BUILTIN_AGENTS, DEFAULT_HOST_CAPABILITIES, DEFAULT_PRODUCT_SETTINGS,
   branchProductSession, compileProductPrompt, createProductSession, deleteProductSession,
@@ -150,12 +151,14 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
   const bootstrappedOnceRef = useRef<boolean>(false);
   const promptCompileSeqRef = useRef<number>(0);
   const selectSessionSeqRef = useRef<number>(0);
+  const bootstrapSeqRef = useRef<number>(0);
   const settingsRef = useRef<ProductSettingsState>(DEFAULT_PRODUCT_SETTINGS);
   const workspaceExplicitlyClearedRef = useRef<boolean>(false);
   const sendPromptRef = useRef<
     (overrideText?: string, targetSessionId?: string, opts?: SendPromptOptions) => Promise<boolean>
   >(async () => false);
   const reattachActiveSessionRunRef = useRef<(sessionId: string) => Promise<boolean>>(async () => false);
+  const refreshCompiledPromptRef = useRef<(invalidate?: boolean, overrideLeafId?: string | null) => Promise<void>>(async () => {});
   const composerRef = useRef({ agentId: selectedAgentId, modelId: selectedModelId, effort: effortLevel, models });
 
   composerRef.current = { agentId: selectedAgentId, modelId: selectedModelId, effort: effortLevel, models };
@@ -209,7 +212,7 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
   } = useProductStoreAux({
     connectionMode, bootstrapSeq, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
-    setSessions, activeSessionIdRef, setHostCapabilities, addQuote, pushToast,
+    setSessions, activeSessionIdRef, setCompiledPrompt, refreshCompiledPromptRef, setHostCapabilities, addQuote, pushToast,
   });
   const agents = rawAgents.length > 0 ? rawAgents : DEFAULT_BUILTIN_AGENTS;
   useEffect(() => {
@@ -250,8 +253,16 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
   }, []);
 
   const refreshBootstrap = useCallback(async () => {
+    const seq = ++bootstrapSeqRef.current;
+    const requestScope = resolveBootstrapSwrScopeKey();
+    const requestEpoch = getBootstrapSwrScopeEpoch();
+    const isCurrentBootstrap = () =>
+      seq === bootstrapSeqRef.current
+      && resolveBootstrapSwrScopeKey() === requestScope
+      && getBootstrapSwrScopeEpoch() === requestEpoch;
     try {
       const boot = await fetchProductBootstrap();
+      if (!isCurrentBootstrap()) return;
     setServerVersion(boot.serverVersion);
     setConnectionMode(boot.connectionMode); setConnectionLabel(boot.connectionLabel);
     setSessionsUnavailable(Boolean(boot.sessionsUnavailable));
@@ -292,6 +303,7 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
         } else if (boot.connectionMode === 'android-standalone' || boot.connectionMode === 'server-hub') {
           const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
           void fetchActiveProductRuns(base).then((runs) => {
+            if (!isCurrentBootstrap()) return;
             const live = runs.find((r) => !r.finished && r.sessionId);
             if (!live || activeSessionIdRef.current || deletedSessionIdsRef.current.has(live.sessionId)) return;
             const liveSession = sessionsRef.current.find((s) => s.sessionId === live.sessionId)
@@ -338,6 +350,7 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
       }
     }
     } catch (err) {
+      if (!isCurrentBootstrap()) return;
       console.warn('[osmat] Failed to refresh bootstrap:', err);
       setConnectionMode('browser-local');
       setConnectionLabel('未连接本机服务');
@@ -365,15 +378,21 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
     };
   }, [connectionMode, refreshBootstrap]);
 
-  const refreshCompiledPrompt = useCallback(async (invalidate = false) => {
+  const refreshCompiledPrompt = useCallback(async (invalidate = false, overrideLeafId?: string | null) => {
     const seq = ++promptCompileSeqRef.current;
+    const targetLeafId = overrideLeafId !== undefined
+      ? overrideLeafId
+      : sessionsRef.current.find((s) => s.sessionId === activeSessionId)?.activeLeafId;
     const compiled = await compileProductPrompt({
-      sessionId: activeSessionId || undefined, modelId: selectedModelId, strengthProfile,
+      sessionId: activeSessionId || undefined,
+      ...(targetLeafId !== undefined ? { activeLeafId: targetLeafId } : {}),
+      modelId: selectedModelId, strengthProfile,
       workspacePath: selectedWorkspacePath || undefined, harnessMode, executionPlane,
       startInstruction: settings.startInstruction, memory, skills, hostCapabilities, models, invalidate,
     });
     if (seq === promptCompileSeqRef.current) setCompiledPrompt(compiled);
   }, [activeSessionId, selectedModelId, strengthProfile, selectedWorkspacePath, harnessMode, executionPlane, settings.startInstruction, memory, skills, hostCapabilities, models]);
+  refreshCompiledPromptRef.current = refreshCompiledPrompt;
   useEffect(() => {
     if ((!rightSidebarOpen || rightSidebarTab !== 'prompts') && !modals.settings) return;
     const timer = setTimeout(() => { void refreshCompiledPrompt(false); }, 180);
@@ -381,10 +400,24 @@ export function useProductStore(options?: { onOpenModelSettings?: () => void }):
   }, [refreshCompiledPrompt, rightSidebarOpen, rightSidebarTab, modals.settings]);
 
   const saveGatewayBaseUrl = useCallback(async (url: string) => {
-    setPendingApproval(null); setStoredGatewayBaseUrl(url); setGatewayBaseUrl(getStoredGatewayBaseUrl());
+    setPendingApproval(null);
+    selectSessionAbortRef.current?.abort();
+    selectSessionAbortRef.current = null;
+    selectSessionSeqRef.current += 1;
+    setStoredGatewayBaseUrl(url);
+    clearBootstrapSwrSnapshot();
+    setGatewayBaseUrl(getStoredGatewayBaseUrl());
+    setActiveSessionId('');
+    sessionsRef.current = [];
+    setSessions([]);
+    setSettings(DEFAULT_PRODUCT_SETTINGS);
+    setWorkspaces([]);
+    setHistory(null);
+    hydratedSessionLruRef.current = [];
+    deletedSessionIdsRef.current.clear();
     await refreshBootstrap();
     pushToast(url.trim() ? '已保存服务地址并重新连接' : '已恢复默认本机自动连接');
-  }, [refreshBootstrap, pushToast]);
+  }, [refreshBootstrap, pushToast, setActiveSessionId]);
 
   const activeSession = useMemo(() => sessions.find((s) => s.sessionId === activeSessionId) ?? null, [sessions, activeSessionId]);
 

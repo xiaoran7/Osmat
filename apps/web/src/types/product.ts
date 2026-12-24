@@ -50,6 +50,8 @@ export interface ProductSettingsState {
   agentHubAuthFingerprint?: string;
   sidebarPages: MainPageId[];
   smartPcActiveMute?: boolean;
+  fcmEnabled?: boolean;
+  notificationsEnabled?: boolean;
 }
 
 export type ProductSettingsPatch = Partial<ProductSettingsState> & {
