@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
@@ -25,6 +26,15 @@ it.each([
   ['isolated_worktree', 'git checkout main'],
 ] as const)('uses the %s Git rule for shell, background and Termux commands over HTTP and ACP', async (collabMode, command) => {
   const workspaceDir = tempDir();
+  if (collabMode === 'isolated_worktree') {
+    const git = (args: string[]) => execFileSync('git', args, { cwd: workspaceDir, windowsHide: true, stdio: 'pipe' });
+    git(['init']);
+    git(['config', 'user.email', 'test@osmat.dev']);
+    git(['config', 'user.name', 'Osmat Test']);
+    writeFileSync(join(workspaceDir, 'README.md'), 'init\n');
+    git(['add', '.']);
+    git(['commit', '-m', 'init']);
+  }
   const dataDir = tempDir();
   const results = new Map<string, string>();
   const tools = ['exec_shell', 'bg_process', 'termux_exec'];
@@ -47,7 +57,15 @@ it.each([
     port: 0, workspaceDir, dataDir, autoStartRunner: false, skipAdbProbe: true, streamTurnOverride: streamTurn,
   });
   const { url } = await server.start(0, '127.0.0.1');
-  const params = { prompt: 'Inspect workspace', collabMode, writeScope: { allowGlobs: ['src/**'] } };
+  const slotId = collabMode === 'isolated_worktree'
+    ? (await server.collab.slots.createSlot({ repoPath: workspaceDir, taskTitle: 'Shell guard slot' })).slot?.slotId
+    : undefined;
+  const params = {
+    prompt: 'Inspect workspace',
+    collabMode,
+    writeScope: { allowGlobs: ['src/**'] },
+    ...(slotId ? { slotId } : {}),
+  };
   try {
     const response = await fetch(`${url}/v1/runs/stream`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },

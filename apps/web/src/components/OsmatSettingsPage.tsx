@@ -9,6 +9,7 @@ import { memo, Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, u
 import { createPortal } from 'react-dom';
 import { useI18n } from '../i18n/messages';
 import { usePlatformGateway } from '../lib/platformGateway';
+import { getStoredGatewayBaseUrl } from '../state/productApiClient';
 import type { OsmatUiPreferences, UpdateUiPrefsFn } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
@@ -224,6 +225,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
   const localizedConn = formatLocalizedConnectionLabel(store, locale, t);
   const isPlatformGateway = store.connectionMode === 'platform-gateway';
   const platformCtx = usePlatformGateway();
+  const activeDraftEndpoint = agentHub?.draftScope?.endpoint || getStoredGatewayBaseUrl();
   const showMobileOnly = !isPlatformGateway && isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
 
   const onlineRunnersCount = (agentHub?.runners ?? []).filter((r) => r.online).length;
@@ -388,7 +390,16 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
             </div>
           );
         case 'chat':
-          return <SettingsChatPanel store={store} prefs={prefs} updateUiPrefs={updateUiPrefs} settingsOpen={isOpen} isMobile={isMobile} />;
+          return (
+            <SettingsChatPanel
+              store={store}
+              prefs={prefs}
+              updateUiPrefs={updateUiPrefs}
+              settingsOpen={isOpen}
+              isMobile={isMobile}
+              draftEndpoint={activeDraftEndpoint}
+            />
+          );
         case 'notifications':
           return <PlatformNotificationsPanel store={store} prefs={prefs} updateUiPrefs={updateUiPrefs} />;
         case 'appearance':
@@ -455,7 +466,16 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
           />
         );
       case 'chat':
-        return <SettingsChatPanel store={store} prefs={prefs} updateUiPrefs={updateUiPrefs} settingsOpen={isOpen} isMobile={isMobile} />;
+        return (
+          <SettingsChatPanel
+            store={store}
+            prefs={prefs}
+            updateUiPrefs={updateUiPrefs}
+            settingsOpen={isOpen}
+            isMobile={isMobile}
+            draftEndpoint={activeDraftEndpoint}
+          />
+        );
       case 'notifications':
         return <SettingsNotificationsPanel store={store} prefs={prefs} updateUiPrefs={updateUiPrefs} settingsOpen={isOpen} isMobile={isMobile} />;
       case 'plugins':

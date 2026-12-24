@@ -495,30 +495,24 @@ pub fn drag_window_point(
         return fail_act("drag_point", hwnd_val, reason);
     }
     unsafe {
-        if let Err(err) = verify_safe_point_in_window(hwnd, hwnd_val, x, y) {
-            return fail_act("drag_point", hwnd_val, err);
-        }
-        if let Err(err) = verify_safe_point_in_window(hwnd, hwnd_val, to_x, to_y) {
-            return fail_act("drag_point", hwnd_val, err);
-        }
         let mk_mouse = |flags| INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
         };
-        if SetCursorPos(x, y).is_err() {
-            return fail_act("drag_point", hwnd_val, "SetCursorPos(start) failed.");
+        let drag_res = crate::drag::run_guarded_drag(
+            x,
+            y,
+            to_x,
+            to_y,
+            |px, py| verify_safe_point_in_window(hwnd, hwnd_val, px, py),
+            |px, py| SetCursorPos(px, py).is_ok(),
+            || SendInput(&[mk_mouse(MOUSEEVENTF_LEFTDOWN)], size_of::<INPUT>() as i32) == 1,
+            || SendInput(&[mk_mouse(MOUSEEVENTF_LEFTUP)], size_of::<INPUT>() as i32) == 1,
+            || std::thread::sleep(std::time::Duration::from_millis(8)),
+        );
+        if let Err(err) = drag_res {
+            return fail_act("drag_point", hwnd_val, err);
         }
-        if SendInput(&[mk_mouse(MOUSEEVENTF_LEFTDOWN)], size_of::<INPUT>() as i32) != 1 {
-            return fail_act("drag_point", hwnd_val, "SendInput(LEFTDOWN) failed.");
-        }
-        let steps = 8i32;
-        for step in 1..=steps {
-            let nx = x + ((to_x - x) * step) / steps;
-            let ny = y + ((to_y - y) * step) / steps;
-            let _ = SetCursorPos(nx, ny);
-            std::thread::sleep(std::time::Duration::from_millis(8));
-        }
-        let _ = SendInput(&[mk_mouse(MOUSEEVENTF_LEFTUP)], size_of::<INPUT>() as i32);
         DesktopActuationResult {
             ok: true,
             action: "drag_point".to_string(),

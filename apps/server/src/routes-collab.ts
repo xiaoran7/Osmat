@@ -12,6 +12,7 @@ import type {
   CollabDispatchMode,
   RepoCollabOverview,
   WorkspaceOperations,
+  WorktreeSlotRecord,
   WriteScopeSpec,
 } from '@osmat/protocol';
 import {
@@ -168,11 +169,63 @@ export class CollabRuntime {
     };
   }
 
+  resolveRunWorkspaceTarget(input: {
+    workspaceRoot: string;
+    slotId?: string;
+    collabMode?: CollabDispatchMode;
+  }):
+    | { ok: true; effectiveRoot: string; matchedSlot: WorktreeSlotRecord | null }
+    | { ok: false; code: 'INVALID_WORKTREE_SLOT'; error: string } {
+    const cleanSlotId = input.slotId?.trim() || '';
+    if (cleanSlotId) {
+      const slot = this.slots.getActiveSlot(cleanSlotId);
+      if (!slot) {
+        const existing = this.slots.getSlot(cleanSlotId);
+        const detail = existing
+          ? `Worktree slot "${cleanSlotId}" is not runnable (status: ${existing.status}) or its worktree directory is missing on disk.`
+          : `Worktree slot "${cleanSlotId}" does not exist.`;
+        return {
+          ok: false,
+          code: 'INVALID_WORKTREE_SLOT',
+          error: `INVALID_WORKTREE_SLOT: ${detail} Create or select an active worktree slot first.`,
+        };
+      }
+      return { ok: true, effectiveRoot: slot.worktreePath, matchedSlot: slot };
+    }
+
+    const pathSlot = this.slots.findSlotByWorktreePath(input.workspaceRoot);
+    const matchedSlot = this.slots.isRunnableSlot(pathSlot) ? pathSlot : null;
+    if (input.collabMode === 'isolated_worktree' && !matchedSlot) {
+      return {
+        ok: false,
+        code: 'INVALID_WORKTREE_SLOT',
+        error: 'INVALID_WORKTREE_SLOT: isolated_worktree mode requires an active worktree slotId or active worktree workspaceRoot. Create or select an active worktree slot first.',
+      };
+    }
+
+    return {
+      ok: true,
+      effectiveRoot: matchedSlot?.worktreePath ?? input.workspaceRoot,
+      matchedSlot,
+    };
+  }
+
   prepareRunWorkspace(input: PrepareRunWorkspaceInput): PrepareRunWorkspaceResult {
-    const matchedSlot =
-      (input.slotId ? this.slots.getSlot(input.slotId) : null) ??
-      this.slots.findSlotByWorktreePath(input.workspaceRoot);
-    const effectiveRoot = matchedSlot?.worktreePath ?? input.workspaceRoot;
+    const target = this.resolveRunWorkspaceTarget(input);
+    if (!target.ok) {
+      return {
+        ok: false,
+        code: target.code,
+        error: target.error,
+        effectiveRoot: input.workspaceRoot,
+        workspace: input.baseWorkspace,
+        coordinationContext: '',
+        repoKey: resolveCanonicalRepoIdentity(input.workspaceRoot).repoKey,
+        mode: input.collabMode ?? 'isolated_worktree',
+        release: () => {},
+      };
+    }
+    const { matchedSlot, effectiveRoot } = target;
     const identity = resolveCanonicalRepoIdentity(effectiveRoot);
     const activeLeases = this.arbiter.listActiveLeases(identity.repoKey).filter((l) => l.runId !== input.runId);
     const mode: CollabDispatchMode = matchedSlot
