@@ -19,10 +19,16 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { triggerTactileFeedback, useHoverIntent } from '../utils/interactionPhysics';
+import { triggerTactileFeedback } from '../utils/interactionPhysics';
+import {
+  consumeTopOverlayBack,
+  hasActiveOverlayBack,
+  registerOverlayBackHandler,
+} from '../utils/overlayBackStack';
 import { syncDesktopWindowTheme } from '../utils/tauriHostBridge';
 import { useBottomSheetPhysics } from '../utils/useBottomSheetPhysics';
 import { DetailHelpToggletip } from './DetailHelpTip';
+import { useHoverTooltip } from './HoverTooltip';
 import { IconChevronRight, IconClose, IconMoon, IconSun } from './Icons';
 
 export type OsmatThemeMode = 'light' | 'dark' | 'system';
@@ -65,6 +71,7 @@ export function applyOsmatTheme(mode: OsmatThemeMode): 'light' | 'dark' {
   const resolved = resolveOsmatTheme(mode);
   if (typeof document !== 'undefined') {
     document.documentElement.dataset.theme = resolved;
+    document.documentElement.dataset.themeMode = mode;
     const meta = document.querySelector('meta[name="color-scheme"]') as HTMLMetaElement | null;
     if (meta) meta.content = mode === 'system' ? 'light dark' : resolved;
   }
@@ -80,34 +87,15 @@ export function applyOsmatTheme(mode: OsmatThemeMode): 'light' | 'dark' {
         bridge?.setSystemBarTheme?.(resolved === 'dark');
       }
     } catch { /* ignore */ }
-    void syncDesktopWindowTheme(resolved === 'dark');
+    void syncDesktopWindowTheme(resolved === 'dark', mode);
   }
   return resolved;
 }
 
 /* ==========================================================================
-   0. Global Overlay Back-Stack (Android Hardware Back closes top BottomSheet)
+   0. Global Overlay Back-Stack (re-exported from utils/overlayBackStack)
    ========================================================================== */
-const overlayBackStack: Array<() => void> = [];
-
-export function registerOverlayBackHandler(onClose: () => void): () => void {
-  overlayBackStack.push(onClose);
-  return () => {
-    const idx = overlayBackStack.lastIndexOf(onClose);
-    if (idx !== -1) overlayBackStack.splice(idx, 1);
-  };
-}
-
-export function hasActiveOverlayBack(): boolean {
-  return overlayBackStack.length > 0;
-}
-
-export function consumeTopOverlayBack(): boolean {
-  const top = overlayBackStack.at(-1);
-  if (!top) return false;
-  top();
-  return true;
-}
+export { consumeTopOverlayBack, hasActiveOverlayBack, registerOverlayBackHandler };
 
 /* ==========================================================================
    1. Hermes-Twin `SegmentedControl<T>` (Recessed Pill Track + Raised Thumb)
@@ -446,8 +434,8 @@ export function SettingsInfoRow({ title, value }: { title: string; value: string
    5. HelpTip, ModalDialog, ZeroShiftTabs & ThemeToggleButton
    ========================================================================== */
 export function HelpTip({ label, content }: { id?: string; label: string; content: ReactNode }) {
-  const { open, scheduleOpen, scheduleClose, openImmediately, closeImmediately, toggleImmediately } =
-    useHoverIntent({ openDelayMs: 150, closeDelayMs: 220 });
+  const { open, triggerProps, tooltipProps, closeImmediately, toggle } =
+    useHoverTooltip({ openDelayMs: 150, closeDelayMs: 220 });
   const wrapRef = useRef<HTMLSpanElement | null>(null);
   const popRef = useRef<HTMLSpanElement | null>(null);
   const [shiftX, setShiftX] = useState<number>(0);
@@ -470,34 +458,28 @@ export function HelpTip({ label, content }: { id?: string; label: string; conten
   }, [open]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || typeof document === 'undefined') return;
     const onPointerDown = (e: PointerEvent) => {
-      if (wrapRef.current && e.target instanceof Node && !wrapRef.current.contains(e.target)) closeImmediately();
+      if (wrapRef.current && e.target instanceof Node && !wrapRef.current.contains(e.target)) {
+        closeImmediately();
+      }
     };
-    const unregisterBack = registerOverlayBackHandler(() => closeImmediately());
     document.addEventListener('pointerdown', onPointerDown);
     return () => {
-      unregisterBack();
       document.removeEventListener('pointerdown', onPointerDown);
     };
   }, [closeImmediately, open]);
 
   return (
-    <span
-      ref={wrapRef}
-      className="helptip-inline-wrap"
-      onPointerEnter={(e) => { if (e.pointerType !== 'touch') scheduleOpen(); }}
-      onPointerLeave={(e) => { if (e.pointerType !== 'touch') scheduleClose(); }}
-    >
+    <span ref={wrapRef} className="helptip-inline-wrap">
       <button
         type="button"
         className="helptip-trigger"
         aria-label={label}
         aria-expanded={open}
         aria-describedby={open ? tipId : undefined}
-        onFocus={openImmediately}
-        onBlur={scheduleClose}
-        onClick={(e) => { e.stopPropagation(); toggleImmediately(); }}
+        {...triggerProps}
+        onClick={(e) => { e.stopPropagation(); toggle(); }}
       >
         ?
       </button>
@@ -505,11 +487,9 @@ export function HelpTip({ label, content }: { id?: string; label: string; conten
         <span
           ref={popRef}
           id={tipId}
-          role="tooltip"
           className="helptip-popover"
           style={shiftX !== 0 ? { transform: `translateX(calc(-50% + ${shiftX}px))` } : undefined}
-          onPointerEnter={(e) => { if (e.pointerType !== 'touch') openImmediately(); }}
-          onPointerLeave={(e) => { if (e.pointerType !== 'touch') scheduleClose(); }}
+          {...tooltipProps}
         >
           {content}
         </span>
