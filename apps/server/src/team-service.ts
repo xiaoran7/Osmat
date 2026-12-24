@@ -250,8 +250,8 @@ export class TeamService {
     this.touch(team);
     // A stop or an ended team already settled this member; its aborted run is not news.
     if (this.stateOf(member) !== 'stopped' && team.status !== 'ended') {
-      if (!result.ok && this.host.sessionState(member.sessionId) !== 'idle') {
-        // A message the user sent there replaced this run; its board messages are delivered again afterwards.
+      if (result.superseded) {
+        // Its board messages are delivered again once the conversation is free.
         if (this.stateOf(member) === 'running') member.state = 'idle';
         redeliver();
       } else if (!result.ok) {
