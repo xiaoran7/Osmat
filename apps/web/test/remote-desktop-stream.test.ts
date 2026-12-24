@@ -67,7 +67,7 @@ describe('desktop stream control path', () => {
     };
   };
 
-  function stubBrowser(onFetch: (method: string, init: RequestInit) => Response): void {
+  function stubBrowser(onFetch: (method: string, init: RequestInit) => Response | Promise<Response>): void {
     const page = { addEventListener: () => undefined, removeEventListener: () => undefined };
     vi.stubGlobal('window', { ...page, setTimeout, clearTimeout, location: new URL('http://localhost/') });
     vi.stubGlobal('document', { ...page, hidden: false });
@@ -106,7 +106,7 @@ describe('desktop stream control path', () => {
   it('applies a window switch made while the stream was opening and rejects input until then', async () => {
     const abort = new AbortController();
     const posts: unknown[] = [];
-    let accepted: boolean | undefined;
+    let accepted: Promise<boolean> | undefined;
     stubBrowser((method, init) => {
       if (method === 'POST') {
         posts.push(JSON.parse(String(init.body)));
@@ -119,7 +119,116 @@ describe('desktop stream control path', () => {
     });
     const stream = new DesktopStream(options(abort.signal));
     await stream.run();
-    expect(accepted).toBe(false);
+    expect(await accepted).toBe(false);
     expect(posts).toEqual([{ config: { hwnd: 0, max_width: 1280, fps: 60 } }]);
+  });
+
+  /** A connected stream whose records and control replies are driven by the test. */
+  function liveStream() {
+    const abort = new AbortController();
+    const posts: Array<{ inputs?: RunnerDesktopInputPayload[] }> = [];
+    const connections: ReadableStreamDefaultController<Uint8Array>[] = [];
+    const held: Array<() => void> = [];
+    const state = { holdPosts: false };
+    stubBrowser((method, init) => {
+      if (method === 'POST') {
+        const body = JSON.parse(String(init.body)) as (typeof posts)[number];
+        if (body.inputs) posts.push(body);
+        const reply = new Response('{}');
+        return body.inputs && state.holdPosts ? new Promise((resolve) => held.push(() => resolve(reply))) : reply;
+      }
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          connections.push(controller);
+          init.signal?.addEventListener('abort', () => controller.error(new Error('aborted')));
+        },
+      });
+      return new Response(body, { headers: { 'content-type': 'application/octet-stream' } });
+    });
+    vi.stubGlobal('requestAnimationFrame', (paint: () => void) => {
+      queueMicrotask(paint);
+      return 1;
+    });
+    vi.stubGlobal('VideoDecoder', class {
+      state = 'configured';
+      decodeQueueSize = 0;
+      constructor(private readonly init: { output: (frame: unknown) => void }) {}
+      configure() {}
+      close() { this.state = 'closed'; }
+      decode() { this.init.output({ displayWidth: 4, displayHeight: 2, close: () => undefined }); }
+    });
+    const canvas = { width: 0, height: 0, getContext: () => ({ drawImage: () => undefined }) } as unknown as HTMLCanvasElement;
+    const stream = new DesktopStream({ ...options(abort.signal), getCanvas: () => canvas });
+    const done = stream.run();
+    const meta = (value: object) => wire(0, 0, 0, [...new TextEncoder().encode(JSON.stringify(value))]);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+    return {
+      stream, posts, held, connections, state, settle,
+      async open(index: number) {
+        await vi.waitFor(() => expect(connections.length).toBe(index + 1), { timeout: 3_000 });
+        connections[index]!.enqueue(meta({ type: 'stream', stream_id: `dst_${index}` }));
+        await settle();
+      },
+      async picture(index: number, hwnd: number) {
+        connections[index]!.enqueue(meta({ type: 'config', codec: 'avc1.4d402a', width: 4, height: 2, hwnd }));
+        connections[index]!.enqueue(wire(1, 1, 1_000, [1]));
+        await settle();
+      },
+      async stop() {
+        abort.abort();
+        await done;
+      },
+    };
+  }
+  const click: RunnerDesktopInputPayload = { kind: 'click', x: 0.5, y: 0.5, button: 'left' };
+  const release: RunnerDesktopInputPayload = { kind: 'mouseup', x: 0.5, y: 0.5, button: 'left' };
+
+  it('refuses input until a new connection has painted its first picture', async () => {
+    const live = liveStream();
+    await live.open(0);
+    expect(await live.stream.sendInput(click)).toBe(false);
+    await live.picture(0, 7);
+    expect(await live.stream.sendInput(click)).toBe(true);
+
+    live.connections[0]!.close();
+    await live.open(1);
+    expect(await live.stream.sendInput(click)).toBe(false);
+    expect(await live.stream.sendInput(release)).toBe(false);
+    expect(live.posts).toHaveLength(1);
+    await live.picture(1, 7);
+    expect(await live.stream.sendInput(click)).toBe(true);
+    await live.stop();
+  });
+
+  it('refuses input after a window switch until the new window is painted', async () => {
+    const live = liveStream();
+    await live.open(0);
+    await live.picture(0, 7);
+    live.stream.updateConfig({ hwnd: 0 });
+    // A late picture of the previous window does not count.
+    live.connections[0]!.enqueue(wire(1, 2, 2_000, [1]));
+    await live.settle();
+    expect(await live.stream.sendInput(click)).toBe(false);
+    expect(await live.stream.sendInput(release)).toBe(true);
+    await live.picture(0, 0);
+    expect(await live.stream.sendInput(click)).toBe(true);
+    await live.stop();
+  });
+
+  it('drops queued input on cancel but still releases the button', async () => {
+    const live = liveStream();
+    await live.open(0);
+    await live.picture(0, 7);
+    live.state.holdPosts = true;
+    const first = live.stream.sendInput({ ...click, kind: 'mousedown' });
+    const queued = live.stream.sendInput({ kind: 'text', text: 'late' });
+    void live.stream.sendInput(release);
+    live.stream.cancelInputs();
+    expect(await queued).toBe(false);
+    live.held[0]!();
+    expect(await first).toBe(true);
+    await live.settle();
+    expect(live.posts.map((post) => post.inputs)).toEqual([[{ ...click, kind: 'mousedown' }], [release]]);
+    await live.stop();
   });
 });

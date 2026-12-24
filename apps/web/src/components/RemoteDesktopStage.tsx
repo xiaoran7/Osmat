@@ -124,6 +124,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
     latestMove.current = null;
     pendingWheelRef.current = null;
     surfaceControlRef.current?.cancelPendingInputs();
+    streamRef.current?.cancelInputs();
     inputAbortRef.current?.abort();
     inputAbortRef.current = null;
   }, []);
@@ -552,7 +553,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       idleStreakRef.current = 0;
       const hwnd = activeHwndRef.current;
       if (streamRef.current) {
-        return Promise.resolve(streamRef.current.sendInput(hwnd ? { ...input, hwnd } : input));
+        return streamRef.current.sendInput(hwnd ? { ...input, hwnd } : input);
       }
       const isRelease = input.kind === 'mouseup';
       const epoch = inputEpochRef.current;

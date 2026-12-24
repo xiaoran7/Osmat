@@ -140,6 +140,8 @@ export class DesktopStream {
   /** What the current connection asked for when it opened. */
   private openedConfig: DesktopStreamConfig;
   private inputs: RunnerDesktopInputPayload[] = [];
+  /** Settled together with the queued inputs: true once the gateway took them. */
+  private inputWaiters: Array<(delivered: boolean) => void> = [];
   private inputInFlight = false;
   private ackInFlight = false;
   private ackTimer: number | undefined;
@@ -159,6 +161,9 @@ export class DesktopStream {
   private rttMs = 0;
   private ready = false;
   private gotPicture = false;
+  /** Window (0 = full screen) the arriving pictures belong to, and the one on the canvas. */
+  private incomingHwnd: number | null = null;
+  private shownHwnd: number | null = null;
 
   constructor(private readonly opts: DesktopStreamOptions) {
     this.config = this.openedConfig = opts.config;
@@ -199,12 +204,28 @@ export class DesktopStream {
     }
   }
 
-  /** Returns false while reconnecting: replaying input later would act on a changed screen. */
-  sendInput(input: RunnerDesktopInputPayload): boolean {
-    if (!this.streamId) return false;
+  /**
+   * Resolves to whether the input was delivered. Input is only accepted for the picture the user
+   * is looking at: until this connection has painted the requested window, the canvas is stale.
+   */
+  sendInput(input: RunnerDesktopInputPayload): Promise<boolean> {
+    // The runner releases held buttons when a connection ends, so only a live one needs `mouseup`.
+    const current = input.kind === 'mouseup' ? this.shownHwnd !== null : this.shownHwnd === this.config.hwnd;
+    if (!current) return Promise.resolve(false);
     enqueueDesktopInput(this.inputs, input);
+    const delivered = new Promise<boolean>((resolve) => this.inputWaiters.push(resolve));
     this.flushInputs();
-    return true;
+    return delivered;
+  }
+
+  /** Drops input that has not been sent yet, except button releases. */
+  cancelInputs(): void {
+    this.inputs = this.inputs.filter((input) => input.kind === 'mouseup');
+    this.settleInputs(false);
+  }
+
+  private settleInputs(delivered: boolean): void {
+    for (const settle of this.inputWaiters.splice(0)) settle(delivered);
   }
 
   updateConfig(patch: Partial<DesktopStreamConfig>): void {
@@ -260,6 +281,8 @@ export class DesktopStream {
       this.connection = null;
       this.streamId = '';
       this.inputs = [];
+      this.settleInputs(false);
+      this.incomingHwnd = this.shownHwnd = null;
       this.lastSeq = 0;
       this.clockOffsetMs = null;
       this.ackedSeq = 0;
@@ -296,6 +319,12 @@ export class DesktopStream {
         colorSpace: { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false },
       };
       this.closeDecoder();
+      if (this.incomingHwnd !== Number(meta.hwnd)) {
+        this.incomingHwnd = Number(meta.hwnd);
+        // A decoded picture of the previous window must not pass for the new one.
+        this.frame?.close();
+        this.frame = null;
+      }
     } else if (meta.type === 'input_error') this.opts.onInputError(String(meta.code));
     else if (meta.type === 'error') return String(meta.code);
     else if (meta.type === 'end') return String(meta.reason);
@@ -373,6 +402,7 @@ export class DesktopStream {
     }
     canvas.getContext('2d')?.drawImage(frame, 0, 0, width, height);
     frame.close();
+    this.shownHwnd = this.incomingHwnd;
     this.reportStats();
   };
 
@@ -409,7 +439,9 @@ export class DesktopStream {
     if (this.inputInFlight || this.inputs.length === 0) return;
     this.inputInFlight = true;
     const batch = this.inputs.splice(0, 64);
-    void this.post({ inputs: batch }).finally(() => {
+    const waiters = this.inputs.length === 0 ? this.inputWaiters.splice(0) : [];
+    void this.post({ inputs: batch }).then((delivered) => {
+      for (const settle of waiters) settle(delivered);
       this.inputInFlight = false;
       this.flushInputs();
     });
