@@ -266,6 +266,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const latestActionRef = useRef({
     agentHub,
     currentTurnId: session.currentTurnId,
+    draftScopeKey,
     desktopOccupied,
     releasing,
     canDeliverNow,
@@ -274,6 +275,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   latestActionRef.current = {
     agentHub,
     currentTurnId: session.currentTurnId,
+    draftScopeKey,
     desktopOccupied,
     releasing,
     canDeliverNow,
@@ -304,7 +306,13 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const handleRetryOptimistic = useCallback((optId: string) => {
     if (latestActionRef.current.retryBlocked) return;
     setSubmission(count => count + 1);
-    void latestActionRef.current.agentHub.retryOptimisticPrompt(optId);
+    const { agentHub: hub, draftScopeKey: originScopeKey } = latestActionRef.current;
+    const promptText = hub.activeItems.find((item) => item.optimisticId === optId)?.text;
+    void hub.retryOptimisticPrompt(optId).then((accepted) => {
+      if (accepted && promptText) {
+        composerDraftHandoffRef.current?.clearIfMatches?.(promptText, originScopeKey);
+      }
+    });
   }, []);
   const handleDismissOptimistic = useCallback((optId: string) => {
     latestActionRef.current.agentHub.dismissOptimisticPrompt(optId);

@@ -50,6 +50,8 @@ export interface ProductSettingsState {
   agentHubAuthFingerprint?: string;
   sidebarPages: MainPageId[];
   smartPcActiveMute?: boolean;
+  fcmEnabled?: boolean;
+  notificationsEnabled?: boolean;
 }
 
 export type ProductSettingsPatch = Partial<ProductSettingsState> & {
@@ -127,6 +129,12 @@ export interface PendingRuntimeApproval {
 export interface ScopedQueuedPrompt {
   sessionId: string;
   text: string;
+}
+
+export interface SearchJumpTarget {
+  sessionId: string;
+  entryId: string;
+  query?: string;
 }
 
 export interface OsmatProductStore {
@@ -211,6 +219,9 @@ export interface OsmatProductStore {
   deleteSession: (id: string) => Promise<void>;
   branchFromEntry: (sessionId: string, entryId: string) => Promise<void>;
   switchSessionBranchLeaf?: (sessionId: string, leafId: string) => Promise<void>;
+  searchJumpTarget?: SearchJumpTarget | null;
+  clearSearchJumpTarget?: () => void;
+  jumpToSessionEntry?: (sessionId: string, entryId?: string, query?: string) => Promise<void>;
   exportSessionMarkdown: (sessionId: string) => Promise<void>;
 
   // Composer, Tiering, Streaming, Steer & Quotes

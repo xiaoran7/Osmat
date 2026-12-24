@@ -3,7 +3,7 @@
  * Zero exposed sprawling plugin forms on entry and zero floating BottomSheet popups.
  * Author: Tanner
  */
-import { Suspense, lazy, useEffect, useState } from 'react';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
 import { DEFAULT_UI_PREFS, type OsmatUiPreferences } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
@@ -351,17 +351,102 @@ export function SettingsSystemPanel({
   const isAndroidHost = store.hostCapabilities.platform === 'android' || store.connectionMode === 'android-standalone';
   const [runnerAutoStart, setRunnerAutoStart] = useState(true);
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
+  const [runnerAutoStartPending, setRunnerAutoStartPending] = useState(false);
+  const [launchAtLoginPending, setLaunchAtLoginPending] = useState(false);
+  const runnerAutoStartPendingRef = useRef(false);
+  const launchAtLoginPendingRef = useRef(false);
+  const runnerAutoStartSeqRef = useRef(0);
+  const launchAtLoginSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   useEffect(() => {
     if (!inTauriHost) return;
     let alive = true;
+    const runnerSeqAtLoad = runnerAutoStartSeqRef.current;
+    const loginSeqAtLoad = launchAtLoginSeqRef.current;
     void getDesktopOsmatRunnerStatus().then((st) => {
       if (!alive || !st) return;
-      if (typeof st.autoStartWithOsmat === 'boolean') setRunnerAutoStart(st.autoStartWithOsmat);
-      if (typeof st.launchAtLogin === 'boolean') setLaunchAtLogin(st.launchAtLogin);
+      if (typeof st.autoStartWithOsmat === 'boolean' && runnerAutoStartSeqRef.current === runnerSeqAtLoad) {
+        setRunnerAutoStart(st.autoStartWithOsmat);
+      }
+      if (typeof st.launchAtLogin === 'boolean' && launchAtLoginSeqRef.current === loginSeqAtLoad) {
+        setLaunchAtLogin(st.launchAtLogin);
+      }
     });
     return () => { alive = false; };
   }, [inTauriHost]);
+
+  const handleToggleRunnerAutoStart = async (on: boolean) => {
+    if (runnerAutoStartPendingRef.current) return;
+    const prev = runnerAutoStart;
+    const seq = ++runnerAutoStartSeqRef.current;
+    runnerAutoStartPendingRef.current = true;
+    setRunnerAutoStartPending(true);
+    setRunnerAutoStart(on);
+    try {
+      const res = await setDesktopRunnerAutoStart(on);
+      if (!mountedRef.current || seq !== runnerAutoStartSeqRef.current) return;
+      if (res.ok) {
+        const applied = typeof res.status?.autoStartWithOsmat === 'boolean' ? res.status.autoStartWithOsmat : on;
+        setRunnerAutoStart(applied);
+        store.pushToast(
+          applied
+            ? (isEn ? 'osmat-runner auto-start enabled' : '已开启随 Osmat 自动启动 osmat-runner')
+            : (isEn ? 'osmat-runner auto-start disabled' : '已关闭 osmat-runner 自动启动'),
+        );
+      } else {
+        setRunnerAutoStart(prev);
+        store.pushToast(
+          isEn
+            ? `Failed to update osmat-runner auto-start: ${res.error || 'Desktop IPC error'}`
+            : `更新 osmat-runner 自动启动失败：${res.error || '桌面端调用异常'}`,
+        );
+      }
+    } finally {
+      if (seq === runnerAutoStartSeqRef.current) {
+        runnerAutoStartPendingRef.current = false;
+        if (mountedRef.current) setRunnerAutoStartPending(false);
+      }
+    }
+  };
+
+  const handleToggleLaunchAtLogin = async (on: boolean) => {
+    if (launchAtLoginPendingRef.current) return;
+    const prev = launchAtLogin;
+    const seq = ++launchAtLoginSeqRef.current;
+    launchAtLoginPendingRef.current = true;
+    setLaunchAtLoginPending(true);
+    setLaunchAtLogin(on);
+    try {
+      const res = await setDesktopLaunchAtLogin(on);
+      if (!mountedRef.current || seq !== launchAtLoginSeqRef.current) return;
+      if (res.ok) {
+        setLaunchAtLogin(res.enabled);
+        store.pushToast(
+          res.enabled
+            ? (isEn ? 'Launch at login enabled' : '已开启开机静默驻留托盘')
+            : (isEn ? 'Launch at login disabled' : '已取消开机自启'),
+        );
+      } else {
+        setLaunchAtLogin(prev);
+        store.pushToast(
+          isEn
+            ? `Failed to update launch at login: ${res.error || 'Desktop IPC error'}`
+            : `更新开机自启设置失败：${res.error || '桌面端调用异常'}`,
+        );
+      }
+    } finally {
+      if (seq === launchAtLoginSeqRef.current) {
+        launchAtLoginPendingRef.current = false;
+        if (mountedRef.current) setLaunchAtLoginPending(false);
+      }
+    }
+  };
   const powerInfo = (store.androidStatus?.power as { cgroupFrozen?: boolean } | undefined) ?? {};
   const shizukuRaw = (store.androidStatus?.shizuku as { binderAlive?: boolean; permissionGranted?: boolean; armed?: boolean } | undefined) ?? {};
   const shizukuReady = Boolean(shizukuRaw.binderAlive || store.hostCapabilities.shizuku?.binderAlive);
@@ -390,13 +475,8 @@ export function SettingsSystemPanel({
                     : '启动 Osmat 时自动拉起本机执行器，电脑只需启动一个 Osmat 即可承接手机远程会话'
                 }
                 checked={runnerAutoStart}
-                onChange={(on) => {
-                  setRunnerAutoStart(on);
-                  void setDesktopRunnerAutoStart(on).then((st) => {
-                    if (st && typeof st.autoStartWithOsmat === 'boolean') setRunnerAutoStart(st.autoStartWithOsmat);
-                    store.pushToast(on ? (isEn ? 'osmat-runner auto-start enabled' : '已开启随 Osmat 自动启动 osmat-runner') : (isEn ? 'osmat-runner auto-start disabled' : '已关闭 osmat-runner 自动启动'));
-                  });
-                }}
+                disabled={runnerAutoStartPending}
+                onChange={(on) => { void handleToggleRunnerAutoStart(on); }}
               />
               <SettingsDivider />
               <SettingsSwitchRow
@@ -408,13 +488,8 @@ export function SettingsSystemPanel({
                     : '登录 Windows 时静默驻留托盘（不弹主窗、空载 < 20 MB），随时响应手机远程控制'
                 }
                 checked={launchAtLogin}
-                onChange={(on) => {
-                  setLaunchAtLogin(on);
-                  void setDesktopLaunchAtLogin(on).then((applied) => {
-                    setLaunchAtLogin(applied);
-                    store.pushToast(applied ? (isEn ? 'Launch at login enabled' : '已开启开机静默驻留托盘') : (isEn ? 'Launch at login disabled' : '已取消开机自启'));
-                  });
-                }}
+                disabled={launchAtLoginPending}
+                onChange={(on) => { void handleToggleLaunchAtLogin(on); }}
               />
               <SettingsDivider />
             </>

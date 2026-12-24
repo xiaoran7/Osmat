@@ -21,8 +21,11 @@ import {
 import {
   coalesceStageWheelInput,
   computeIdleBackoffMs,
+  drawJpegBase64ToCanvas,
   formatRunnerRemoteBadge,
+  isLatestRequest,
   pruneAndComputeHudFps,
+  shouldFallbackToFullScreenCapture,
   type PendingStageWheel,
   type RemoteQualityPreset,
   type TouchGestureMode,
@@ -45,54 +48,7 @@ export interface RemoteDesktopStageProps {
   onToast: (msg: string) => void;
 }
 
-export async function drawJpegBase64ToCanvas(
-  canvas: HTMLCanvasElement,
-  jpegBase64: string,
-  shouldCommit?: () => boolean,
-): Promise<boolean> {
-  const draw = (source: ImageBitmap | HTMLImageElement, width: number, height: number) => {
-    if (canvas.width !== width || canvas.height !== height) {
-      canvas.width = width;
-      canvas.height = height;
-    }
-    canvas.parentElement?.style.setProperty('--rd-ratio', String(width / height));
-    canvas.getContext('2d')?.drawImage(source, 0, 0, width, height);
-  };
-  const binary = atob(jpegBase64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  const blob = new Blob([bytes], { type: 'image/jpeg' });
-  if (typeof createImageBitmap === 'function') {
-    const bmp = await createImageBitmap(blob);
-    try {
-      if (shouldCommit && !shouldCommit()) return false;
-      draw(bmp, bmp.width, bmp.height);
-      return true;
-    } finally {
-      bmp.close();
-    }
-  }
-  const url = URL.createObjectURL(blob);
-  try {
-    return await new Promise<boolean>((resolve, reject) => {
-      const img = new Image();
-      img.onload = () => {
-        if (shouldCommit && !shouldCommit()) {
-          resolve(false);
-          return;
-        }
-        draw(img, img.naturalWidth, img.naturalHeight);
-        resolve(true);
-      };
-      img.onerror = () => reject(new Error('image_decode_failed'));
-      img.src = url;
-    });
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-}
+export { drawJpegBase64ToCanvas };
 
 export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }: RemoteDesktopStageProps) {
   const runnerId = target.runnerId?.trim() ?? '';
@@ -121,6 +77,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const surfaceControlRef = useRef<RemoteDesktopSurfaceHandle | null>(null);
   const activeHwndRef = useRef<number | null>(null);
   const qualityRef = useRef<RemoteQualityPreset>(quality);
@@ -129,6 +86,12 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
   const frameEpochRef = useRef(0);
   const drawSeqRef = useRef(0);
   const captureAbortRef = useRef<AbortController | null>(null);
+  const windowSwitchSeqRef = useRef(0);
+  const windowSwitchAbortRef = useRef<AbortController | null>(null);
+  const windowsRefreshSeqRef = useRef(0);
+  const windowsRefreshAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const onToastRef = useRef(onToast);
   const idleStreakRef = useRef(0);
   const frameTimestampsRef = useRef<number[]>([]);
   const wakeTimerRef = useRef<number | null>(null);
@@ -136,6 +99,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
 
   activeHwndRef.current = activeHwnd;
   qualityRef.current = quality;
+  onToastRef.current = onToast;
 
   useEffect(() => {
     if (!mobileControls) return;
@@ -204,6 +168,17 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
     inputAbortRef.current = null;
   }, []);
 
+  const releaseInputsBeforeTransition = useCallback(() => {
+    surfaceControlRef.current?.releaseAllInputs();
+    cancelPendingInputs();
+  }, [cancelPendingInputs]);
+
+  const cancelPendingWindowSwitch = useCallback(() => {
+    windowSwitchSeqRef.current += 1;
+    windowSwitchAbortRef.current?.abort();
+    windowSwitchAbortRef.current = null;
+  }, []);
+
   const syncHudFps = useCallback((now: number, didDraw: boolean) => {
     const next = pruneAndComputeHudFps(frameTimestampsRef.current, now, didDraw);
     frameTimestampsRef.current = next.timestamps;
@@ -229,6 +204,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
   }, [wakeCaptureLoop]);
 
   useEffect(() => {
+    mountedRef.current = true;
     const onBlur = () => cancelPendingInputs();
     const onVisibility = () => {
       if (typeof document !== 'undefined' && document.hidden) {
@@ -238,16 +214,32 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
     window.addEventListener('blur', onBlur);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      mountedRef.current = false;
+      cancelPendingWindowSwitch();
+      windowsRefreshSeqRef.current += 1;
+      windowsRefreshAbortRef.current?.abort();
+      windowsRefreshAbortRef.current = null;
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [cancelPendingInputs]);
+  }, [cancelPendingInputs, cancelPendingWindowSwitch]);
 
   const refreshWindows = useCallback(async () => {
     if (!runnerId) return;
-    const res = await fetchRunnerDesktopWindows(runnerId);
-    if (res.ok && res.data) {
-      setWindows(res.data);
+    const seq = ++windowsRefreshSeqRef.current;
+    windowsRefreshAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    windowsRefreshAbortRef.current = ctrl;
+    try {
+      const res = await fetchRunnerDesktopWindows(runnerId, ctrl.signal);
+      if (!isLatestRequest(seq, windowsRefreshSeqRef.current, ctrl.signal, mountedRef.current)) return;
+      if (res.ok && res.data) {
+        setWindows(res.data);
+      }
+    } finally {
+      if (windowsRefreshAbortRef.current === ctrl) {
+        windowsRefreshAbortRef.current = null;
+      }
     }
   }, [runnerId]);
 
@@ -379,9 +371,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       }
 
       setStatusText(isEn ? 'Loading first desktop frame…' : '正在拉取首帧桌面画面…');
-      void fetchRunnerDesktopWindows(runnerId, ctrl.signal).then((winRes) => {
-        if (!cancelled && winRes.ok && winRes.data) setWindows(winRes.data);
-      });
+      void refreshWindows();
 
       let consecutiveErrors = 0;
       let didOpen = false;
@@ -430,6 +420,18 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
         }
 
         if (!frameRes.ok || !frameRes.data) {
+          if (shouldFallbackToFullScreenCapture(capturedWindow, frameRes)) {
+            cancelPendingWindowSwitch();
+            releaseInputsBeforeTransition();
+            activeHwndRef.current = null;
+            setActiveHwnd(null);
+            lastHashRef.current = '';
+            idleStreakRef.current = 0;
+            consecutiveErrors = 0;
+            void refreshWindows();
+            onToastRef.current(isEn ? 'Target window closed; switched to full desktop.' : '目标窗口已关闭，已自动切换回整屏桌面');
+            continue;
+          }
           consecutiveErrors += 1;
           const maxErrs = didOpen ? 6 : 2;
           if (consecutiveErrors >= maxErrs) {
@@ -534,12 +536,16 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       }
       captureAbortRef.current?.abort();
       captureAbortRef.current = null;
+      cancelPendingWindowSwitch();
+      windowsRefreshSeqRef.current += 1;
+      windowsRefreshAbortRef.current?.abort();
+      windowsRefreshAbortRef.current = null;
       ctrl.abort();
       wakeCaptureLoop();
       cancelPendingInputs();
       surfaceControlRef.current?.releaseAllInputs();
     };
-  }, [cancelPendingInputs, isEn, mobileControls, runnerId, sessionNonce, syncHudFps, wakeCaptureLoop]);
+  }, [cancelPendingInputs, cancelPendingWindowSwitch, isEn, mobileControls, refreshWindows, releaseInputsBeforeTransition, runnerId, sessionNonce, syncHudFps, wakeCaptureLoop]);
 
   const handleSendInput = useCallback(
     (input: RunnerDesktopInputPayload) => {
@@ -559,7 +565,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       }
       inputQueue.current = inputQueue.current.then(async () => {
         if (wheelEntry && pendingWheelRef.current === wheelEntry) pendingWheelRef.current = null;
-        if (!runnerId || hwnd !== activeHwndRef.current || (!overlayRef.current && !isRelease)) return false;
+        if (!runnerId || (!isRelease && (hwnd !== activeHwndRef.current || !overlayRef.current))) return false;
         if (!isRelease && (epoch !== inputEpochRef.current || (typeof document !== 'undefined' && document.hidden))) {
           return false;
         }
@@ -582,7 +588,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
           return false;
         }
         if (!result.ok || !result.data?.applied) {
-          if (overlayRef.current) {
+          if (overlayRef.current && !(isRelease && result.errorCode === 'window_not_found')) {
             setInputError(result.error || (isEn ? 'Remote input failed' : '远端输入失败'));
           }
           return false;
@@ -600,13 +606,14 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
   );
 
   const handleSelectFullScreen = useCallback(() => {
-    cancelPendingInputs();
+    cancelPendingWindowSwitch();
+    releaseInputsBeforeTransition();
     activeHwndRef.current = null;
     setActiveHwnd(null);
     setInputError('');
     setWindowsDrawerOpen(false);
     interruptCapture();
-  }, [cancelPendingInputs, interruptCapture]);
+  }, [cancelPendingWindowSwitch, interruptCapture, releaseInputsBeforeTransition]);
 
   const toggleWindows = () => {
     setPanel(null);
@@ -618,19 +625,30 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
   const handleSelectWindow = useCallback(
     async (win: RunnerDesktopWindow) => {
       if (!runnerId) return;
-      const result = await focusRunnerDesktopWindow(runnerId, win.hwnd);
-      if (!result.ok || !result.data?.focused) {
-        setInputError(result.error || (isEn ? 'Cannot focus window' : '无法切换到该窗口'));
-        return;
+      const seq = ++windowSwitchSeqRef.current;
+      windowSwitchAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      windowSwitchAbortRef.current = ctrl;
+      try {
+        const result = await focusRunnerDesktopWindow(runnerId, win.hwnd, ctrl.signal);
+        if (!isLatestRequest(seq, windowSwitchSeqRef.current, ctrl.signal, mountedRef.current)) return;
+        if (!result.ok || !result.data?.focused) {
+          setInputError(result.error || (isEn ? 'Cannot focus window' : '无法切换到该窗口'));
+          return;
+        }
+        releaseInputsBeforeTransition();
+        activeHwndRef.current = win.hwnd;
+        setActiveHwnd(win.hwnd);
+        setInputError('');
+        setWindowsDrawerOpen(false);
+        interruptCapture();
+      } finally {
+        if (windowSwitchAbortRef.current === ctrl) {
+          windowSwitchAbortRef.current = null;
+        }
       }
-      cancelPendingInputs();
-      activeHwndRef.current = win.hwnd;
-      setActiveHwnd(win.hwnd);
-      setInputError('');
-      setWindowsDrawerOpen(false);
-      interruptCapture();
     },
-    [cancelPendingInputs, interruptCapture, isEn, runnerId],
+    [interruptCapture, isEn, releaseInputsBeforeTransition, runnerId],
   );
 
   const handleSyncClipboard = useCallback(async () => {
@@ -687,6 +705,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
           releaseCanvasBacking();
           onClose();
         }}
+        closeButtonRef={closeButtonRef}
       />
 
       <div className="rd-stage-body">
@@ -726,6 +745,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
               gestureMode={gestureMode}
               isEn={isEn}
               onSendInput={handleSendInput}
+              onReleaseFocus={() => closeButtonRef.current?.focus()}
             />
           </>
         )}

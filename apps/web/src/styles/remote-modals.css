@@ -306,6 +306,8 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
   background: transparent; cursor: pointer; z-index: 1; border-radius: inherit;
 }
 .ht-row-stretch-btn:focus-visible { outline: 2px solid var(--cds-clay); outline-offset: -2px; }
+.ht-row-stretch-btn:disabled { cursor: not-allowed; }
+.ht-row-disabled { opacity: 0.6; }
 .ht-row-host > :not(.ht-row-stretch-btn) { position: relative; z-index: 2; pointer-events: none; }
 .ht-detail-help-anchor { display: inline-flex; align-items: center; flex-shrink: 0; pointer-events: auto; }
 .ht-detail-help-trigger {

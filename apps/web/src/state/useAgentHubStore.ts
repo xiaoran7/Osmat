@@ -41,6 +41,7 @@ import {
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
 import { canReadLocalRunner, createSnapshotRequestRunner } from './agentHubSnapshot';
 import { resolveGatewaySnapshotFeedback } from './agentHubGatewayFeedback';
+import { createAuthPauseGuard, startAuthGuardedInterval, startAuthGuardedPoller } from '../lib/remoteStreamGuard';
 import { createRunnerHelloTracker } from './agentHubHelloTracker';
 import { useAgentHubEndpoint } from './useAgentHubEndpoint';
 import { androidWorkBridge } from './notificationsBridge';
@@ -81,10 +82,12 @@ export function useAgentHubStore(params: {
   const connectionEpochRef = useRef<number>(0);
   const helloEpochRef = useRef<number>(0);
   const snapshotRunner = useRef(createSnapshotRequestRunner(() => connectionEpochRef.current));
+  const authGuardRef = useRef(createAuthPauseGuard());
   const { initial, endpointKey, draftScope, writeCache } = useAgentHubEndpoint(params, () => {
     connectionEpochRef.current += 1;
     helloEpochRef.current += 1;
     snapshotRunner.current.abort();
+    authGuardRef.current.setPaused(false);
   });
   const draftScopeRef = useRef(draftScope); draftScopeRef.current = draftScope;
   const cached = initial.cache;
@@ -191,6 +194,7 @@ export function useAgentHubStore(params: {
     setLastSyncedAt(null);
     setLoading(false);
     setError('');
+    authGuardRef.current.setPaused(false);
     setRunners([]);
     setSessions([]);
     setActiveEvents([]);
@@ -272,10 +276,14 @@ export function useAgentHubStore(params: {
         currentGlobalCursor: globalCursorRef.current, currentSnapshotCursor: snapshotCursorRef.current, incomingCursor: snap.cursor,
       });
       const { pending, offline } = feedback;
-      if (feedback.nextError !== null) { backoffAttemptRef.current = feedback.nextBackoffAttempt; setError(feedback.nextError); }
+      if (feedback.nextError !== null) {
+        backoffAttemptRef.current = feedback.nextBackoffAttempt;
+        authGuardRef.current.setPaused(feedback.authError);
+        setError(feedback.nextError);
+      }
       if (snap.archives !== undefined) {
         void syncRemoteArchives(snap.archives, snap.runners,
-          (scope, changes) => requestRemoteV3Json('/archives', { scope, changes }, undefined, undefined, AbortSignal.timeout(12_000)),
+          (archiveScope, changes) => requestRemoteV3Json('/archives', { scope: archiveScope, changes }, undefined, undefined, AbortSignal.timeout(12_000)),
           () => onToastRef.current('归档已保存在本机，稍后重试同步'));
       }
       if (!snap.gateway) syncPendingChoices(snap.sessions, scope);
@@ -454,28 +462,20 @@ export function useAgentHubStore(params: {
   // Silent flicker-free background recovery & live drift-sync with exponential backoff on error
   useEffect(() => {
     if (!configured || !network.online) return;
-    let disposed = false;
-    let pollTimer: ReturnType<typeof setTimeout> | null = null;
-    const scheduleNext = () => {
-      if (disposed) return;
-      const needsRecovery = Boolean(errorRef.current) || streamStateRef.current !== 'connected';
-      const delayMs = needsRecovery ? computeAgentHubBackoffMs(backoffAttemptRef.current) : VISIBLE_SYNC_INTERVAL_MS;
-      pollTimer = setTimeout(() => {
-        pollTimer = null;
-        if (disposed) return;
-        if (inBackground()) {
-          scheduleNext();
-          return;
-        }
-        void refreshSnapshot({ silent: true }).finally(scheduleNext);
-      }, delayMs);
-    };
-    scheduleNext();
-    return () => {
-      disposed = true;
-      if (pollTimer !== null) clearTimeout(pollTimer);
-    };
+    return startAuthGuardedPoller(authGuardRef.current, {
+      getDelayMs: () => (Boolean(errorRef.current) || streamStateRef.current !== 'connected' ? computeAgentHubBackoffMs(backoffAttemptRef.current) : VISIBLE_SYNC_INTERVAL_MS),
+      isBackground: inBackground,
+      onPoll: () => refreshSnapshot({ silent: true }),
+    });
   }, [configured, endpointKey, error, network.online, refreshSnapshot, streamState]);
+
+  useEffect(() => {
+    if (!configured || !network.online) return;
+    return authGuardRef.current.bindTokenReady(() => {
+      backoffAttemptRef.current = 0;
+      void refreshSnapshot({ silent: true, forceHello: true });
+    });
+  }, [configured, network.online, refreshSnapshot]);
 
   // Global single-flight SSE listener powered by `@xiaoran7/agenthub-remote-core/transport`
   useEffect(() => {
@@ -587,7 +587,7 @@ export function useAgentHubStore(params: {
     const detachWake = createAgentHubWakeController({
       isHidden: inBackground,
       onWake: ({ staleThresholdMs }) => {
-        if (disposed) return;
+        if (disposed || authGuardRef.current.isPaused()) return;
         backoffAttemptRef.current = 0;
         reviveRemoteStreams(staleThresholdMs);
         preloader.resync();
@@ -641,10 +641,9 @@ export function useAgentHubStore(params: {
   }, [activeTarget, configured, fromCache, hydratedSessions, network.online, preloader, nativeIds, localId]);
   useEffect(() => {
     if (!configured || !network.online) return;
-    const timer = window.setInterval(() => {
+    return startAuthGuardedInterval(authGuardRef.current, streamState === 'connected' ? VISIBLE_SYNC_INTERVAL_MS : 3_500, () => {
       if (!inBackground()) preloader.resync();
-    }, streamState === 'connected' ? VISIBLE_SYNC_INTERVAL_MS : 3_500);
-    return () => window.clearInterval(timer);
+    });
   }, [configured, network.online, preloader, streamState]);
   const activeSession = useMemo<RemoteSessionInfo | null>(() => !activeTarget ? null
     : hydratedSessions.find((s) => s.runnerId === activeTarget.runnerId && s.hubSessionId === activeTarget.hubSessionId) ??

@@ -106,6 +106,25 @@ internal class LoopbackSessionAndRunRoutes(
                 return true
             }
 
+            method == "GET" && path == "/v1/sessions/search" -> {
+                val q = req.query["q"]?.trim().orEmpty()
+                val limit = req.query["limit"]?.toIntOrNull()?.coerceIn(1, 100) ?: 20
+                val offset = req.query["offset"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                val hits = configStore.searchSessions(q, limit, offset)
+                respond(
+                    200,
+                    buildJsonObject {
+                        put("ok", true)
+                        put("query", q)
+                        put("hits", buildJsonArray { hits.forEach { add(it.toJson()) } })
+                        put("count", hits.size)
+                        put("offset", offset)
+                        put("limit", limit)
+                    }.toString(),
+                )
+                return true
+            }
+
             path.startsWith("/v1/sessions/") -> {
                 return handleSessionSubRoute(method, path, parseBody, respond)
             }
