@@ -17,8 +17,8 @@
 
 ### 2026-12-25 · 远程桌面推流
 
-- 桌面服务（`apps/server/src/agenthub-client.ts`）与 Android 回环服务（`AgentHubGatewayClient.kt`）支持转发 AgentHub 桌面画面流 `GET /v3/remote/runners/:id/desktop/stream`：二进制数据边收边转，观看端断开即关闭上游；保留网关错误码，非视频响应返回 `desktop_stream_unsupported`，供前端改用逐帧 JPEG。
 - 远程操控网页端新增持续推流（`apps/web/src/lib/remoteDesktopStream.ts`）：H.264 画面由 WebCodecs 解码，每次只绘制最新一帧；解码跟不上时跳到下一个关键帧，断线后保留最后画面并自动重连。鼠标键盘改走独立的有序队列，相邻移动与滚轮合并，移动采样间隔由 45/110ms 降到 16ms。旧版 runner 或不支持 WebCodecs 的浏览器继续使用逐帧 JPEG。
+- 桌面服务（`apps/server/src/agenthub-client.ts`）与 Android 回环服务（`AgentHubGatewayClient.kt`）支持转发 AgentHub 桌面画面流 `GET /v3/remote/runners/:id/desktop/stream`：二进制数据边收边转，观看端断开即关闭上游；保留网关错误码，非视频响应返回 `desktop_stream_unsupported`，供前端改用逐帧 JPEG。开流有副作用，桌面服务会先拒绝不可信的浏览器来源，再连接网关。
 - 修复 `apps/server/src/outbound-http.ts` 直连或经代理读取响应时没有背压：读取方变慢时暂停接收，数据不再无上限堆积在内存中。
 
 ### 2026-12-24 · Stitch Batch 6 审查整合

@@ -1,5 +1,5 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { createServer, type RequestListener, type Server } from 'node:http';
+import { createServer, request, type RequestListener, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -58,6 +58,32 @@ describe('desktop video stream proxy', () => {
     expect([...(await reader.read()).value!]).toEqual([9, 8]);
     abort.abort();
     await closed;
+  });
+
+  it('refuses an untrusted browser origin before contacting the gateway', async () => {
+    let opened = 0;
+    const url = await start((_req, res) => {
+      opened += 1;
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      res.end();
+    });
+    // `fetch` drops Sec-Fetch-Site and Origin overrides, so the request is sent by hand.
+    const open = (headers: Record<string, string>) =>
+      new Promise<number>((resolve, reject) => {
+        request(url, { headers }, (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        }).on('error', reject).end();
+      });
+    expect(await open({ Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site' })).toBe(403);
+    expect(await open({ Origin: 'null' })).toBe(403);
+    expect(await open({ 'Sec-Fetch-Site': 'cross-site' })).toBe(403);
+    expect(await open({ 'Sec-Fetch-Site': 'same-site' })).toBe(403);
+    expect(opened).toBe(0);
+    expect(await open({ Origin: 'http://tauri.localhost', 'Sec-Fetch-Site': 'cross-site' })).toBe(200);
+    expect(await open({ Origin: new URL(url).origin })).toBe(200);
+    expect(await open({ 'Sec-Fetch-Site': 'same-origin' })).toBe(200);
+    expect(opened).toBe(3);
   });
 
   it('keeps the gateway error code so the client can choose the JPEG path', async () => {
