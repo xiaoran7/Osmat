@@ -659,8 +659,26 @@ export async function handleEmbeddedAgentHubRoute(
     }
 
     if (method === 'GET' || method === 'DELETE') {
+      const extraHeaders = safePath.endsWith('/desktop') ? { 'x-osmat-no-compress': '1' } : undefined;
+      const isCoalescedGet =
+        method === 'GET' &&
+        (safePath === '/v3/remote/sessions' || /^\/v3\/remote\/runners\/[^/]+\/hello$/i.test(safePath));
+      if (method === 'GET' && !isCoalescedGet) {
+        const clientAbort = new AbortController();
+        const onClose = (): void => { if (!res.writableEnded) clientAbort.abort(); };
+        if (req.destroyed || res.destroyed || res.writableEnded) clientAbort.abort();
+        else res.once('close', onClose);
+        try {
+          if (clientAbort.signal.aborted) return true;
+          const proxied = await agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`, undefined, { signal: clientAbort.signal });
+          if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, proxied.status, proxied.body, extraHeaders);
+          return true;
+        } finally {
+          res.off('close', onClose);
+        }
+      }
       const proxied = await agentHubClient.proxyJson(method, `${safePath}${forwardSearch}`);
-      sendJson(res, proxied.status, proxied.body, safePath.endsWith('/desktop') ? { 'x-osmat-no-compress': '1' } : undefined);
+      if (!res.writableEnded) sendJson(res, proxied.status, proxied.body, extraHeaders);
       return true;
     }
     if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
