@@ -124,6 +124,7 @@ export {
   dispatchWorkspaceOrCodemodeTool,
   normalizeWorkspacePath,
   stableJson,
+  LEAD_TOOLS,
 } from './agent-tools.js';
 export type { BuildToolSchemaOptions } from './agent-tools.js';
 export { initializeLoopToolSurface } from './agent-loop-tool-surface.js';

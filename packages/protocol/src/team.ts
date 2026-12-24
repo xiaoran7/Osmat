@@ -40,6 +40,8 @@ export interface AgentTeam {
   title: string;
   workspacePath?: string;
   status: TeamStatus;
+  /** The coordinator directs only: its runs get no tools that write files or run programs. */
+  leadOnly?: boolean;
   members: TeamMember[];
   posts: TeamPost[];
   /** Automatic runs left before the team pauses. */

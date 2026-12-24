@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WireStreamFn } from '@osmat/protocol';
 import type { HeadlessRunResult } from '../src/headless-run.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
-import { buildTeamToolsRuntime } from '../src/routes-teams.js';
+import { buildTeamToolsRuntime, leadRunLimits } from '../src/routes-teams.js';
 import { TeamService, type TeamHost } from '../src/team-service.js';
 
 let dir: string;
@@ -21,6 +21,7 @@ function harness() {
   const host: TeamHost = {
     createSession: (_team, name) => `s-${name}`,
     sessionExists: (id) => !deleted.has(id),
+    replies: (id, limit) => [`${id} 最近 ${limit} 条`],
     sessionState: (id) => (running.has(id) || busy.has(id) ? 'running' : 'idle'),
     run: (sessionId, runId, prompt) => new Promise((resolve) => {
       started.push({ sessionId, prompt });
@@ -222,21 +223,41 @@ describe('TeamService', () => {
   });
 });
 
+describe('lead mode', () => {
+  it('limits only the coordinator, and only while it is switched on', async () => {
+    const h = harness();
+    const service = h.open();
+    const team = service.create('lead', { title: 'x', leadOnly: true });
+    service.spawn(team.id, { name: 'a', task: 't' });
+    const limits = leadRunLimits(service, 'lead')!;
+    expect(limits.toolNames.has('team')).toBe(true);
+    for (const name of ['write_file', 'edit_file', 'exec_shell', 'bg_process', 'codemode', 'delegate_subagent', 'desktop_act', 'schedule_manage']) expect(limits.toolNames.has(name)).toBe(false);
+    expect(leadRunLimits(service, 's-a')).toBeNull();
+    const read = await buildTeamToolsRuntime(service, 'lead')!.execute({ name: 'team', input: { action: 'transcript', name: '@a' } });
+    expect(JSON.parse(read!.content).replies).toEqual(['s-a 最近 3 条']);
+    service.setLeadOnly(team.id, false);
+    expect(leadRunLimits(service, 'lead')).toBeNull();
+    service.dispose();
+  });
+});
+
 describe('hub integration', () => {
   let hub: OsmatServerHandle | undefined;
   afterEach(async () => { await hub?.shutdown(); hub = undefined; });
 
   it('runs a member through the real agent loop and wakes the coordinator conversation', async () => {
-    const script = [
+    const offered: string[][] = [];
+    const script: Array<Record<string, string>> = [
       { action: 'start', title: '目标' },
       { action: 'spawn', name: 'docs', task: '写文档' },
     ];
     const streamTurnOverride: WireStreamFn = async (request) => {
+      offered.push((request.tools ?? []).map((tool) => tool.name));
       const input = script.shift();
       if (!input) request.onEvent?.({ type: 'text_delta', delta: '成员回复' });
       return {
         ok: true, text: input ? '' : '成员回复', thinking: '',
-        toolCalls: input ? [{ id: `call-${input.action}`, name: 'team', input }] : [],
+        toolCalls: input ? [{ id: `call-${input.action}`, name: input.command ? 'exec_shell' : 'team', input }] : [],
         stopReason: input ? 'tool_use' : 'end_turn',
         usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
       } as unknown as Awaited<ReturnType<WireStreamFn>>;
@@ -257,6 +278,15 @@ describe('hub integration', () => {
       const wake = hub!.productStore.getSession(lead)!.entries.filter((entry) => entry.kind === 'user');
       expect(wake.at(-1)!.content).toContain('docs: 成员回复');
     }, { timeout: 15_000 });
+    const lead1 = await fetch(`${url}/v1/teams/${team.id}/lead`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"enabled":true}' });
+    expect(lead1.status).toBe(200);
+    script.push({ command: 'echo hi' });
+    const events = await (await fetch(`${url}/v1/runs/stream`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId: lead, prompt: '直接改吧', permissionPolicy: 'full' }),
+    })).text();
+    expect(events).toContain('[UNAUTHORIZED_TOOL] Tool \\"exec_shell\\"');
+    expect(offered.at(-1)).toContain('team');
+    expect(offered.at(-1)).not.toContain('exec_shell');
     expect((await fetch(`${url}/v1/teams/${team.id}/end`, { method: 'POST' })).status).toBe(200);
     expect(JSON.parse(await readFile(join(dir, 'teams.json'), 'utf8')).teams[0].status).toBe('ended');
   }, 30_000);

@@ -328,6 +328,8 @@ export interface LiveAgentLoopOptions extends ExtendedHostToolHandlers {
   permissionPolicy?: PermissionPolicy;
   subagentDepth?: number;
   readonlySubagent?: boolean;
+  /** Limits the run to these tools; everything else is neither offered nor executed. */
+  allowedToolNames?: ReadonlySet<string>;
   sessionAllowedTools?: string[];
   onAllowToolInSession?: (toolName: string) => void;
   availableModels?: ModelDescriptor[];

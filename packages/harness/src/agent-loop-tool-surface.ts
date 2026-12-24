@@ -26,7 +26,7 @@ import { rankDeferredTools } from './tool-search.js';
  */
 
 export function initializeLoopToolSurface(params: {
-  options: Pick<LiveAgentLoopOptions, 'tieredTools' | 'extraTools' | 'extraToolExecutor' | 'priorEntries' | 'activeLeafId'>;
+  options: Pick<LiveAgentLoopOptions, 'tieredTools' | 'allowedToolNames' | 'extraTools' | 'extraToolExecutor' | 'priorEntries' | 'activeLeafId'>;
   decision: HarnessDecision;
   surface: 'desktop' | 'android';
   adbConnected: boolean;
@@ -42,14 +42,15 @@ export function initializeLoopToolSurface(params: {
 } {
   const { options, decision, surface, adbConnected, subagentDepth, readonlySubagent } = params;
   const tiered = options.tieredTools ?? decision.resolvedMode === 'pi-sovereign';
+  const allowed = (tool: WireToolSchema) => !options.allowedToolNames || options.allowedToolNames.has(tool.name);
   const baseTools = buildHarnessToolSchemas(decision, {
     tiered, surface, adbConnected, subagentDepth, readonlyOnly: readonlySubagent,
-  });
+  }).filter(allowed);
   const fullSurfaceTools = tiered && !readonlySubagent
     ? buildHarnessToolSchemas(decision, { surface, adbConnected, subagentDepth })
     : [];
   const deferredToolPool: WireToolSchema[] = fullSurfaceTools.filter(
-    (s) => !baseTools.some((bt) => bt.name === s.name),
+    (s) => allowed(s) && !baseTools.some((bt) => bt.name === s.name),
   );
   const builtInNames = new Set([...baseTools, ...deferredToolPool].map((tool) => tool.name));
   builtInNames.add('tool_search');
@@ -57,7 +58,7 @@ export function initializeLoopToolSurface(params: {
   const extraResolved: WireToolSchema[] = [];
   const extraToolAliases = new Map<string, string>();
   if (options.extraTools?.length && !readonlySubagent) {
-    for (const tool of options.extraTools) {
+    for (const tool of options.extraTools.filter(allowed)) {
       if (!usedNames.has(tool.name)) {
         usedNames.add(tool.name);
         extraResolved.push(tool);
@@ -105,7 +106,7 @@ export function initializeLoopToolSurface(params: {
     }
   }
   const extraToolNames = new Set(extraResolved.map(t => t.name));
-  const hasCatchAllExtraExecutor = Boolean(options.extraToolExecutor && !options.extraTools?.length && !readonlySubagent);
+  const hasCatchAllExtraExecutor = Boolean(options.extraToolExecutor && !options.extraTools?.length && !options.allowedToolNames && !readonlySubagent);
   return { activeTools, deferredToolPool, toolSchemaMap, extraToolNames, extraToolAliases, hasCatchAllExtraExecutor };
 }
 
