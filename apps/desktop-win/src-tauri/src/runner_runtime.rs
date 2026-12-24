@@ -3,15 +3,17 @@
 // Delegates config, unified launch spec, live process probing & migration to `osmat-runner` workspace crate.
 
 use osmat_runner::{
-    build_unified_runner_launch_spec, configured_runner_port, default_windows_startup_dir,
-    disable_legacy_startup_after_start, discover_osmat_runner_binary_full,
-    ensure_runner_identity_initialized, format_cooldown_last_error, format_port_conflict_message,
-    has_valid_runner_identity, inspect_runner_meta, is_ephemeral_workspace_path,
-    legacy_agenthub_home_dir,
+    build_unified_runner_launch_spec, classify_runner_lifecycle_state, configured_runner_port,
+    default_windows_startup_dir, disable_legacy_startup_after_start,
+    discover_osmat_runner_binary_full, ensure_runner_identity_initialized,
+    format_cooldown_last_error, format_port_conflict_message, has_valid_runner_identity,
+    inspect_runner_meta, is_ephemeral_workspace_path, legacy_agenthub_home_dir,
     load_runner_prefs_from, migrate_legacy_config_between, migrate_legacy_runtime_state_between,
     osmat_runner_home_dir, probe_local_runner_live, probe_runner_http_api_status,
-    save_runner_prefs_to, terminate_verified_legacy_runner, try_arm_watchdog_after_failed_boot,
-    try_disarm_watchdog_for_stop, OsmatRunnerPrefs, RunnerWatchdogState,
+    resolve_runner_status_last_error, save_runner_prefs_to, terminate_verified_legacy_runner,
+    try_arm_watchdog_after_failed_boot, try_arm_watchdog_and_clear_stop,
+    try_clear_stop_on_auto_start, try_disarm_watchdog_for_stop, OsmatRunnerPrefs,
+    RunnerWatchdogState, MANAGED_UNRESPONSIVE_LAST_ERROR_MSG,
 };
 use osmat_win_driver::FloorJobCage;
 use serde::Serialize;
@@ -39,31 +41,6 @@ static RUNNER_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
 static WATCHDOG_ARMED: AtomicBool = AtomicBool::new(false);
 static WATCHDOG_RESET_GEN: AtomicU64 = AtomicU64::new(0);
-
-fn try_clear_stop_on_auto_start(
-    enabled: bool,
-    shutting_down: &AtomicBool,
-    stop_requested: &AtomicBool,
-) -> bool {
-    if !enabled || shutting_down.load(Ordering::SeqCst) {
-        return false;
-    }
-    stop_requested.store(false, Ordering::SeqCst);
-    true
-}
-
-fn try_arm_watchdog_and_clear_stop(
-    shutting_down: &AtomicBool,
-    stop_requested: &AtomicBool,
-    watchdog_armed: &AtomicBool,
-) -> bool {
-    if shutting_down.load(Ordering::SeqCst) {
-        return false;
-    }
-    stop_requested.store(false, Ordering::SeqCst);
-    watchdog_armed.store(true, Ordering::SeqCst);
-    true
-}
 
 fn runner_err(code: &str, message: String, status: OsmatRunnerStatus) -> RunnerActionOutcome {
     RunnerActionOutcome { ok: false, status, message, error: Some(code.to_string()) }
@@ -247,23 +224,6 @@ pub fn stop_managed_runner() {
     reap_managed_runner_locked();
 }
 
-fn classify_runner_lifecycle_state(
-    managed_pid: Option<u32>,
-    http_reachable: bool,
-    external_pid: Option<u32>,
-    binary_found: bool,
-) -> &'static str {
-    if managed_pid.is_some() {
-        "managed_running"
-    } else if http_reachable || external_pid.is_some() {
-        "external_running"
-    } else if binary_found {
-        "stopped"
-    } else {
-        "binary_missing"
-    }
-}
-
 fn build_osmat_runner_status() -> (OsmatRunnerStatus, bool) {
     let exe_dir = env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
     let osmat_dir = osmat_runner_home_dir();
@@ -283,17 +243,16 @@ fn build_osmat_runner_status() -> (OsmatRunnerStatus, bool) {
     );
     let port_conflict = managed_pid.is_none() && live.port_occupied_by_other && live.running_pid.is_none();
     let conflict_msg = format_port_conflict_message(port);
-    let last_error = if port_conflict {
-        Some(conflict_msg)
-    } else {
-        let prev = get_last_error();
-        if prev.as_deref() == Some(conflict_msg.as_str()) {
-            set_last_error(None);
-            None
-        } else {
-            prev
-        }
-    };
+    let (last_error, clear_stored) = resolve_runner_status_last_error(
+        managed_pid,
+        live.http_reachable,
+        port_conflict,
+        &conflict_msg,
+        get_last_error(),
+    );
+    if clear_stored {
+        set_last_error(None);
+    }
 
     let status = OsmatRunnerStatus {
         state: state.to_string(),
@@ -357,10 +316,29 @@ fn spawn_runner_watchdog_once() {
                 continue;
             }
             if is_managed_runner_alive().is_some() {
-                if wd.record_healthy(Instant::now(), true) {
-                    set_last_error(None);
+                let port = configured_runner_port();
+                if probe_runner_http_status(port, 1_500) {
+                    if wd.record_healthy(Instant::now(), true)
+                        || get_last_error().as_deref() == Some(MANAGED_UNRESPONSIVE_LAST_ERROR_MSG)
+                    {
+                        set_last_error(None);
+                    }
+                    continue;
                 }
-                continue;
+                if !wd.record_managed_probe_failure() {
+                    continue;
+                }
+                if APP_SHUTTING_DOWN.load(Ordering::SeqCst)
+                    || RUNNER_STOP_REQUESTED.load(Ordering::SeqCst)
+                    || wd.sync_reset_epoch(WATCHDOG_RESET_GEN.load(Ordering::SeqCst), Instant::now())
+                {
+                    continue;
+                }
+                set_last_error(Some(MANAGED_UNRESPONSIVE_LAST_ERROR_MSG.to_string()));
+                {
+                    let _guard = runner_lock().lock().unwrap_or_else(|e| e.into_inner());
+                    reap_managed_runner_locked();
+                }
             }
             wd.record_unmanaged_check();
             let port = configured_runner_port();
@@ -434,6 +412,9 @@ fn start_osmat_runner_locked(workspace_path: Option<String>, bump_reset_gen: boo
             message: "检测到外部旧版 Runner 已在运行，已只读复用（关闭旧版后将自动接管启动 osmat-runner）".to_string(),
             error: None,
         };
+    }
+    if is_managed_runner_alive().is_some() {
+        reap_managed_runner_locked();
     }
     if port_conflict {
         let msg = format_port_conflict_message(current.port);
@@ -644,7 +625,7 @@ pub fn stop_osmat_runner_interactive() -> RunnerActionOutcome {
         );
     }
     notify_watchdog_wake();
-    if current.state != "managed_running" {
+    if current.state != "managed_running" && is_managed_runner_alive().is_none() {
         return RunnerActionOutcome {
             ok: true,
             status: current,
@@ -786,7 +767,8 @@ mod tests {
         assert_eq!(outcome.error.as_deref(), Some("APP_SHUTTING_DOWN"));
         assert!(shutting_down.load(Ordering::SeqCst), "shutdown flag must remain irreversible");
         assert_eq!(classify_runner_lifecycle_state(None, false, Some(47524), true), "external_running");
-        assert_eq!(classify_runner_lifecycle_state(Some(100), false, Some(100), true), "managed_running");
+        assert_eq!(classify_runner_lifecycle_state(Some(100), true, Some(100), true), "managed_running");
+        assert_eq!(classify_runner_lifecycle_state(Some(100), false, Some(100), true), "stopped");
         assert_eq!(classify_runner_lifecycle_state(None, false, None, true), "stopped");
         assert_eq!(classify_runner_lifecycle_state(None, false, None, false), "binary_missing");
         assert!(should_arm_runner_watchdog(true, true, true));
