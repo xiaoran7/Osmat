@@ -18,7 +18,6 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.security.InvalidAlgorithmParameterException
 import java.security.KeyStore
-import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
@@ -277,16 +276,8 @@ class SecureConfigStore private constructor(
     }
 
     fun getAgentHubConfig(): AgentHubGatewayConfig = synchronized(configLock) {
-        readAgentHubConfigUnlocked()
+        AgentHubConfigSupport.read(::getSecret)
     }
-
-    private fun readAgentHubConfigUnlocked(): AgentHubGatewayConfig = AgentHubGatewayConfig(
-        baseUrl = getSecret(KEY_AGENTHUB_BASE_URL)?.trim().orEmpty(),
-        token = getSecret(KEY_AGENTHUB_TOKEN)?.trim().orEmpty(),
-        cookie = getSecret(KEY_AGENTHUB_COOKIE)?.trim().orEmpty(),
-        cfClientId = getSecret(KEY_AGENTHUB_CF_ID)?.trim().orEmpty(),
-        cfClientSecret = getSecret(KEY_AGENTHUB_CF_SECRET)?.trim().orEmpty(),
-    )
 
     fun saveAgentHubConfig(
         baseUrl: String? = null,
@@ -297,28 +288,10 @@ class SecureConfigStore private constructor(
         clearAuth: Boolean = false,
         clearCfSecret: Boolean = false,
     ): AgentHubGatewayConfig = synchronized(configLock) {
-        val originChanged = hasOriginChanged(KEY_AGENTHUB_BASE_URL, baseUrl)
-        val effToken = unmaskedSecret(token); val effCookie = unmaskedSecret(cookie); val effCf = unmaskedSecret(cfClientSecret)
-        val shouldClearAuth = clearAuth || (originChanged && effToken.isNullOrBlank() && effCookie.isNullOrBlank())
-        val shouldClearCf = clearCfSecret || (originChanged && effCf.isNullOrBlank())
-        if (shouldClearAuth) {
-            removeSecret(KEY_AGENTHUB_TOKEN); removeSecret(KEY_AGENTHUB_COOKIE)
-        } else if (!effToken.isNullOrBlank()) {
-            removeSecret(KEY_AGENTHUB_COOKIE)
-            if (originChanged) removeSecret(KEY_AGENTHUB_TOKEN)
-        } else if (!effCookie.isNullOrBlank()) {
-            removeSecret(KEY_AGENTHUB_TOKEN)
-            if (originChanged) removeSecret(KEY_AGENTHUB_COOKIE)
-        }
-        if (shouldClearCf || (originChanged && !effCf.isNullOrBlank())) removeSecret(KEY_AGENTHUB_CF_SECRET)
-        baseUrl?.let { putSecret(KEY_AGENTHUB_BASE_URL, it.trim()) }
-        if (!shouldClearAuth) {
-            if (!effToken.isNullOrBlank()) putSecret(KEY_AGENTHUB_TOKEN, effToken.trim())
-            else if (!effCookie.isNullOrBlank()) putSecret(KEY_AGENTHUB_COOKIE, effCookie.trim())
-        }
-        cfClientId?.let { putSecret(KEY_AGENTHUB_CF_ID, it.trim()) }
-        if (!shouldClearCf && !effCf.isNullOrBlank()) putSecret(KEY_AGENTHUB_CF_SECRET, effCf.trim())
-        readAgentHubConfigUnlocked()
+        AgentHubConfigSupport.save(
+            ::getSecret, ::putSecret, ::removeSecret,
+            baseUrl, token, cookie, cfClientId, cfClientSecret, clearAuth, clearCfSecret,
+        )
     }
 
     fun getMagpiePluginConfig(): MagpiePluginConfig = synchronized(configLock) {
@@ -689,11 +662,6 @@ class SecureConfigStore private constructor(
         private const val KEY_WIRE_PROTOCOL = "gateway_wire_protocol"
         private const val KEY_DEFAULT_MODEL = "gateway_default_model"
         private const val KEY_START_INSTRUCTION = "gateway_start_instruction"
-        private const val KEY_AGENTHUB_BASE_URL = "agenthub_base_url"
-        private const val KEY_AGENTHUB_TOKEN = "agenthub_token"
-        private const val KEY_AGENTHUB_COOKIE = "agenthub_cookie"
-        private const val KEY_AGENTHUB_CF_ID = "agenthub_cf_id"
-        private const val KEY_AGENTHUB_CF_SECRET = "agenthub_cf_secret"
         private const val KEY_MAGPIE_ENABLED = "magpie_plugin_enabled"
         private const val KEY_MAGPIE_REUSE_PRIMARY = "magpie_plugin_reuse_primary"
         private const val KEY_MAGPIE_BASE_URL = "magpie_plugin_base_url"
@@ -716,14 +684,8 @@ class SecureConfigStore private constructor(
         }
 
         @JvmStatic
-        fun computeAgentHubAuthFingerprint(token: String, cookie: String): String {
-            val cleanToken = token.replace("\r", "").replace("\n", "").trim()
-            val cleanCookie = cookie.replace("\r", "").replace("\n", "").trim()
-            if (cleanToken.isEmpty() && cleanCookie.isEmpty()) return ""
-            val digest = MessageDigest.getInstance("SHA-256")
-                .digest("$cleanToken\u0000$cleanCookie".toByteArray(StandardCharsets.UTF_8))
-            return digest.take(8).joinToString("") { "%02x".format(it) }
-        }
+        fun computeAgentHubAuthFingerprint(token: String, cookie: String): String =
+            AgentHubConfigSupport.computeAuthFingerprint(token, cookie)
 
         @JvmStatic
         fun shouldSuppressDuplicatePush(hermesInstalled: Boolean, handoffCompleted: Boolean): Boolean =
