@@ -720,11 +720,11 @@ export function useAgentHubStore(params: {
   }, [activeCommands, activeFolded, activeTarget, optimisticPrompts]);
 
   const selectRemoteSession = useCallback((runnerId: string, hubSessionId: string) => {
-    navigationEpochRef.current += 1;
-    applyExplicitRemoteSelection({ runnerId, hubSessionId }, {
+    const result = applyExplicitRemoteSelection({ runnerId, hubSessionId }, {
       nativeIds: nativeRef.current.ids, runners: runnersRef.current, sessions: sessionsRef.current,
-      fromCache: fromCacheRef.current, onSelectNative: nativeRef.current.select, setActiveTarget,
+      fromCache: fromCacheRef.current, activeTargetRef, onSelectNative: nativeRef.current.select, setActiveTarget,
     });
+    if (result.changed) navigationEpochRef.current += 1;
   }, []);
   const warmRemoteSession = useCallback((runnerId: string, hubSessionId: string) => preloader.warm({ runnerId, hubSessionId }), [preloader]);
   const clearRemoteTarget = useCallback(() => {

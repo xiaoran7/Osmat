@@ -5,7 +5,11 @@
 import type { RemoteRunnerInfo, RemoteSessionInfo } from './agenthubRemoteClient';
 import { idleCodexBinding, isIdleState } from './codexTakeover';
 import { transitionControlFsm, type AgentHubControlPhase } from '../state/agentHubFsm';
-import { reconcileSessionSnapshot } from '../state/sessionStateFence';
+import {
+  isActiveSessionState,
+  reconcileSessionSnapshot,
+  resolveEffectiveBindingStateAtMs,
+} from '../state/sessionStateFence';
 
 export interface CodexControlViewInput {
   session: RemoteSessionInfo;
@@ -81,7 +85,7 @@ export function applyConfirmedControlToSessions(
   sessions: readonly RemoteSessionInfo[],
   runnerId: string,
   confirmed: ConfirmedControlBinding | RemoteSessionInfo,
-  observedAt: number,
+  requestStartedAt: number,
 ): RemoteSessionInfo[] {
   let matched = false;
   let changed = false;
@@ -93,7 +97,9 @@ export function applyConfirmedControlToSessions(
     if (
       item.hostGeneration !== confirmed.hostGeneration ||
       !sameProviderSessionId(item.providerSessionId, confirmed.providerSessionId) ||
-      item.currentTurnId
+      item.currentTurnId ||
+      resolveEffectiveBindingStateAtMs(item) > requestStartedAt ||
+      (!confirmed.controlConnected && (Boolean(item.desktopActive) || isActiveSessionState(item)))
     ) {
       return item;
     }
@@ -103,8 +109,8 @@ export function applyConfirmedControlToSessions(
       controlConnected: confirmed.controlConnected,
       executionState: confirmed.executionState,
       currentTurnId: confirmed.currentTurnId,
-      bindingStateAtMs: observedAt,
-      desktopActive: false,
+      bindingStateAtMs: requestStartedAt,
+      ...(confirmed.controlConnected ? { desktopActive: false } : {}),
     };
   });
   if (matched) return changed ? next : (sessions as RemoteSessionInfo[]);
@@ -115,8 +121,8 @@ export function applyConfirmedControlToSessions(
     ...sessions,
     {
       ...confirmed,
-      bindingStateAtMs: observedAt,
-      desktopActive: false,
+      bindingStateAtMs: requestStartedAt,
+      ...(confirmed.controlConnected ? { desktopActive: false } : {}),
     },
   ];
 }

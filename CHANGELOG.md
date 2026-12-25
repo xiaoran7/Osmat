@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Codex 会话在接管、释放或中断期间重复点击当前活跃会话误增 `navigationEpochRef` 导致 `controlPhase` 卡死在过渡态，以及迟到 HTTP 释放确认覆写 Codex 桌面端活跃轮次的问题：`applyExplicitRemoteSelection` 改为返回 `{ changed, nativeId }` 并复用 `activeTargetRef` 判定真实目标变更或原生移交，`selectRemoteSession` 仅在目标实际变化时递增 `navigationEpochRef`；`changeSessionControl` 改为在发起控制请求前采集本机时钟 `requestStartedAt` 并传入 `applyConfirmedControlToSessions`，按 `resolveEffectiveBindingStateAtMs` 与 `isActiveSessionState`/`desktopActive` 拦截过期确认且仅在 `controlConnected: true` 时清除 `desktopActive`，同步补充回归测试（`apps/web/test/codex-control-epoch-and-fence.test.ts`）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
