@@ -11,14 +11,15 @@ import {
   PLATFORM_AUTH_EXPIRED_EVENT,
   PlatformGatewayContext,
   confirmPlatformPasswordReset,
-  consumeUrlHashToken,
   fetchPlatformAccount,
   fetchPlatformAuthStatus,
   isPlatformGatewayBuild,
   loginPlatformAccount,
   logoutPlatformAccount,
   platformAccountErrorMessage,
+  readUrlHashToken,
   requestPlatformPasswordReset,
+  scrubUrlHashToken,
   setupPlatformAdmin,
   type PlatformAccountView,
 } from '../lib/platformGateway';
@@ -65,6 +66,15 @@ export async function recheckPlatformAuthSession(): Promise<boolean> {
   return true;
 }
 
+export function applyFetchedPlatformAccount(next: PlatformAccountView | null): PlatformAccountView | null {
+  syncBootstrapTenantScope(next);
+  if (!next) {
+    clearPlatformTenantCaches();
+    void disablePlatformWebPush({ skipServerDelete: true }).catch(() => {});
+  }
+  return next;
+}
+
 const BASIC_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function validateGatewayEmail(raw: string, isEn: boolean, forgot = false): string {
@@ -89,7 +99,7 @@ export function ResetPasswordView({
   onToggleTheme: () => void;
 }) {
   const isEn = locale === 'en';
-  const [token] = useState(() => consumeUrlHashToken());
+  const [token] = useState(() => readUrlHashToken());
   const validToken = /^[A-Za-z0-9_-]{43}$/.test(token);
   const [password, setPassword] = useState('');
   const [showPw, setShowPw] = useState(false);
@@ -98,6 +108,10 @@ export function ResetPasswordView({
   const pwRef = useRef<HTMLInputElement | null>(null);
 
   useDocumentMetadata({ locale, title: resolveGatewayDocumentTitle('reset-password', locale) });
+
+  useEffect(() => {
+    scrubUrlHashToken();
+  }, []);
 
   const onSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -206,7 +220,7 @@ function BootSkeleton({ locale }: { locale: 'zh' | 'en' }) {
           <div className="osmat-skeleton-card" style={{ height: 22, width: 180 }} />
         </div>
         <div className="osmat-boot-stage">
-          <BrandLogo size={46} variant="badge" />
+          <BrandLogo size={46} variant="mono" />
           <div className="osmat-skeleton-card" style={{ height: 26, width: 220 }} />
           <div className="osmat-skeleton-card" style={{ height: 96, width: 'min(680px, 100%)', borderRadius: 20 }} />
         </div>
@@ -617,8 +631,7 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
   });
 
   const refreshAccount = useCallback(async (): Promise<PlatformAccountView | null> => {
-    const next = await fetchPlatformAccount();
-    syncBootstrapTenantScope(next);
+    const next = applyFetchedPlatformAccount(await fetchPlatformAccount());
     setBootError(null);
     setAccount(next);
     return next;

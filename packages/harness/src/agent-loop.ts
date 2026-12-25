@@ -36,9 +36,9 @@ import {
   seedPriorMessages,
 } from './agent-loop-helpers.js';
 import {
+  executeDelegatedSubagentForLoop,
   parseManualCompactSlashCommand,
   planConcurrentReadonlySubagents,
-  runIsolatedDelegatedSubagent,
   runOmoDagPreludeForLoop,
   type PrefetchedSubagentMap,
 } from './agent-loop-subagents.js';
@@ -652,34 +652,18 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         emitToolExchange(call, 'completed', cp.content, false);
         emitToolEnd(turn, call, 'completed', false, cp.content, toolStartMs);
       } else if (call.name === 'delegate_subagent') {
-        if (prefetchedSub) consumedSubagentIndices.add(callIdx);
-        const subOutcome = prefetchedSub
-          ? await prefetchedSub.promise
-          : await runIsolatedDelegatedSubagent({
-              call,
-              parentOptions: options,
-              parentHostHandlers: hostHandlers,
-              sessionAllowedTools,
-              subagentDepth,
-              maxTurns,
-              runLoop: runAdaptiveAgentLoop,
-            });
-        if (call.input.readonly === false) {
-          lastKnownContentByPath.clear();
-          readTokensByPath.clear();
-        }
-        const child = subOutcome.subResult;
-        if (child) {
-          accumulateUsage(totalUsage, child.totalUsage);
-          for (const p of child.workspaceFilesModified) recordModified(p);
-          for (const guard of child.guardsTriggered) recordGuard(guard);
-          if (child.checkpoints) checkpoints.push(...child.checkpoints);
-          pauseForApproval = child.pausedForApproval;
-        }
+        const sub = await executeDelegatedSubagentForLoop({
+          call, callIdx, prefetchedSub, consumedSubagentIndices,
+          parentOptions: options, parentHostHandlers: hostHandlers,
+          sessionAllowedTools, subagentDepth, maxTurns, runLoop: runAdaptiveAgentLoop,
+          lastKnownContentByPath, readTokensByPath, totalUsage,
+          recordModified, recordGuard, checkpoints, appendEntry,
+        });
+        pauseForApproval = sub.pauseForApproval;
         if (signal?.aborted) break;
-        const st = pauseForApproval ? 'blocked' : subOutcome.ok ? 'completed' : 'failed';
-        emitToolExchange(call, st, subOutcome.content, !subOutcome.ok, subOutcome.diffStat);
-        emitToolEnd(turn, call, st, !subOutcome.ok, subOutcome.content, toolStartMs);
+        const st = pauseForApproval ? 'blocked' : sub.outcome.ok ? 'completed' : 'failed';
+        emitToolExchange(call, st, sub.outcome.content, !sub.outcome.ok, sub.outcome.diffStat);
+        emitToolEnd(turn, call, st, !sub.outcome.ok, sub.outcome.content, toolStartMs);
       } else {
         let extraHandled = false;
         if (options.extraToolExecutor && (extraToolNames.has(call.name) || hasCatchAllExtraExecutor)) {

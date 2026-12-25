@@ -4,6 +4,7 @@ import type {
   CompiledSystemPrompt,
   DeclarativeMemoryState,
   FrozenMemorySnapshot,
+  FrozenRuntimeSnapshot,
   HarnessDecision,
   ModelDescriptor,
   ModelStrengthProfile,
@@ -46,6 +47,7 @@ export interface CompileSystemPromptParams {
   conversationDate?: string;
   previousStablePrefixHash?: string;
   compiledAt?: string;
+  frozenRuntimeSnapshot?: FrozenRuntimeSnapshot;
 }
 
 export { PI_STRONG_CORE_TOOLS };
@@ -249,16 +251,16 @@ function buildContextLayer(params: CompileSystemPromptParams): CompiledPromptLay
 }
 
 function buildCapabilitySnapshotBlock(
-  decision: HarnessDecision,
+  runtimeSnapshot: FrozenRuntimeSnapshot,
   caps?: ProductHostCapabilities,
 ): string {
   const lines: string[] = [
     `platform=${caps?.platform ?? 'browser'}`,
-    `executionPlane=${decision.executionPlane}`,
-    `activeGuards=${decision.enabledGuards.join(',') || 'none'}`,
+    `executionPlane=${runtimeSnapshot.executionPlane}`,
+    `activeGuards=${runtimeSnapshot.enabledGuards.join(',') || 'none'}`,
   ];
-  if (typeof caps?.gitDirtyCount === 'number') {
-    lines.push(`gitDirtyFiles=${caps.gitDirtyCount}`);
+  if (typeof runtimeSnapshot.gitDirtyCount === 'number') {
+    lines.push(`gitDirtyFiles=${runtimeSnapshot.gitDirtyCount}`);
   }
   if (caps?.shizuku) {
     const s = caps.shizuku;
@@ -295,9 +297,29 @@ function snapshotFrozenMemory(
   };
 }
 
+function snapshotFrozenRuntime(
+  decision: HarnessDecision,
+  caps?: ProductHostCapabilities,
+  existing?: FrozenRuntimeSnapshot,
+): FrozenRuntimeSnapshot {
+  if (existing) {
+    return {
+      executionPlane: existing.executionPlane,
+      enabledGuards: [...existing.enabledGuards],
+      ...(typeof existing.gitDirtyCount === 'number' ? { gitDirtyCount: existing.gitDirtyCount } : {}),
+    };
+  }
+  return {
+    executionPlane: decision.executionPlane,
+    enabledGuards: [...decision.enabledGuards],
+    ...(typeof caps?.gitDirtyCount === 'number' ? { gitDirtyCount: caps.gitDirtyCount } : {}),
+  };
+}
+
 function buildVolatileLayer(
   params: CompileSystemPromptParams,
   frozenMemorySnapshot: FrozenMemorySnapshot,
+  frozenRuntimeSnapshot: FrozenRuntimeSnapshot,
 ): {
   layer: CompiledPromptLayer;
   activeSkillIds: string[];
@@ -347,7 +369,7 @@ function buildVolatileLayer(
     blocks.push(`<codemode_runtime_api>\n${PRODUCTION_CODEMODE_DTS}\n</codemode_runtime_api>`);
   }
 
-  blocks.push(buildCapabilitySnapshotBlock(params.decision, params.capabilities));
+  blocks.push(buildCapabilitySnapshotBlock(frozenRuntimeSnapshot, params.capabilities));
 
   const dateStr = params.conversationDate?.trim() || formatShanghaiDate();
   blocks.push(`Conversation started: ${dateStr} (Asia/Shanghai, UTC+08:00)`);
@@ -383,7 +405,16 @@ export function compileThreeTierSystemPrompt(
   const stableLayer = buildStableLayer(params.model, params.decision, tierArchitecture);
   const contextLayer = buildContextLayer(params);
   const frozenMemorySnapshot = snapshotFrozenMemory(params.memory);
-  const { layer: volatileLayer, activeSkillIds } = buildVolatileLayer(params, frozenMemorySnapshot);
+  const frozenRuntimeSnapshot = snapshotFrozenRuntime(
+    params.decision,
+    params.capabilities,
+    params.frozenRuntimeSnapshot,
+  );
+  const { layer: volatileLayer, activeSkillIds } = buildVolatileLayer(
+    params,
+    frozenMemorySnapshot,
+    frozenRuntimeSnapshot,
+  );
 
   const layers: CompiledPromptLayer[] = [stableLayer, contextLayer, volatileLayer];
   const systemBlocks = layers.map((l) => l.content).filter((text) => text.length > 0);
@@ -433,6 +464,7 @@ export function compileThreeTierSystemPrompt(
     tierArchitecture,
     tierSummary,
     frozenMemorySnapshot,
+    frozenRuntimeSnapshot,
   };
 }
 
@@ -454,9 +486,9 @@ export function computePromptConfigurationHash(params: CompileSystemPromptParams
   const { model, decision, capabilities } = params;
   const activeSkillsFingerprint = computeActiveSkillsFingerprint(params.skills);
   return computeDeterministicPrefixHash(JSON.stringify([
-    model.id, model.provider, decision.resolvedMode, decision.executionPlane, params.strengthProfile ?? 'auto',
-    decision.enabledGuards, decision.hashlineEnabled, decision.selfCompactionEnabled,
-    capabilities?.platform, capabilities?.workspaceRoot, capabilities?.gitBranch, capabilities?.gitDirtyCount,
+    model.id, model.provider, decision.resolvedMode, params.strengthProfile ?? 'auto',
+    decision.hashlineEnabled, decision.selfCompactionEnabled,
+    capabilities?.platform, capabilities?.workspaceRoot, capabilities?.gitBranch,
     params.agentsMdContent?.trim(), params.diy?.customSystemPreamble?.trim(), params.startInstruction?.trim(),
     params.activeToolNames ?? decision.activeTools, params.conversationDate, activeSkillsFingerprint,
   ]));
@@ -487,9 +519,13 @@ function compileForSessionCache(
   const memory = cached?.frozenMemorySnapshot
     ? snapshotFrozenMemory(cached.frozenMemorySnapshot)
     : params.memory;
+  const frozenRuntimeSnapshot = cached?.frozenRuntimeSnapshot
+    ? snapshotFrozenRuntime(params.decision, params.capabilities, cached.frozenRuntimeSnapshot)
+    : params.frozenRuntimeSnapshot;
   const prompt = compileThreeTierSystemPrompt({
     ...params,
     memory,
+    frozenRuntimeSnapshot,
     previousStablePrefixHash: params.previousStablePrefixHash ?? cache.getLastPrefixHash?.(sessionId, branchKey),
   });
   prompt.configurationHash = configurationHash;
@@ -508,7 +544,7 @@ export function previewSessionPrompt(
   return { prompt, fromCache: false };
 }
 
-// Memory stays session-frozen until compaction or explicit refresh; active skills & Git snapshot are hashed.
+// Memory and runtime snapshot stay session-frozen until compaction or explicit refresh; active skills & branch are hashed.
 export function getOrCompileSessionPrompt(
   cache: PromptCachePort,
   sessionId: string,

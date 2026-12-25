@@ -12,7 +12,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { PersistentChatSession } from '@osmat/protocol';
 import { AgentHubControlStrip } from '../src/components/AgentHubControlStrip';
 import { AgentHubRemoteCard } from '../src/components/AgentHubRemoteCard';
@@ -57,6 +57,7 @@ import {
 import { writeCachedAgentHubSnapshot } from '../src/state/agentHubFsm';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import type { OsmatProductStore } from '../src/types/product';
+import { makeRemoteTestSession, mountAgentHubActions, stubDeferredCommandFetch } from './helpers/agentHubActionsHarness';
 
 function createStubStore(overrides: Partial<OsmatProductStore> = {}): OsmatProductStore {
   return {
@@ -768,5 +769,25 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     expect(stripHtml).toContain('Active in Codex Desktop');
     expect(stripHtml).not.toContain('Take over');
     expect(stripHtml).not.toContain('Release control');
+  });
+
+  it('blocks same-tick double-clicks in sendOptimisticPrompt per session while keeping other sessions unblocked', async () => {
+    const sA = makeRemoteTestSession('hub_a');
+    const sB = makeRemoteTestSession('hub_b');
+    const { posts, resolveAll } = stubDeferredCommandFetch();
+    try {
+      const { actions, getPrompts } = mountAgentHubActions(sA, [sA, sB]);
+      const p1 = actions.sendOptimisticPrompt('继续这一步');
+      const p2 = actions.sendOptimisticPrompt('继续这一步');
+      expect(await p2).toBe(false);
+      expect(posts).toHaveLength(1);
+      expect(getPrompts()).toHaveLength(1);
+      const pB = actions.sendOptimisticPrompt('另一会话', true, sB);
+      expect(posts.map((x) => x.hub)).toEqual(['hub_a', 'hub_b']);
+      resolveAll();
+      expect(await Promise.all([p1, pB])).toEqual([true, true]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

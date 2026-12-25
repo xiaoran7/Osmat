@@ -567,4 +567,190 @@ describe('Desktop local-direct readback, receipt reconciliation, has_more, and A
     expect(readSnapReq.status).toBe(200);
     expect(readSnapReq.body).toMatchObject({ cursor: 42, has_more: false });
   });
+
+  it('propagates reset:true on journal reset and byte-cap eviction through readSessionDirect and executePcControlAction while keeping normal pages unflagged', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'osmat-local-reset-'));
+    cleanups.push(async () => rmSync(tempDir, { recursive: true, force: true }));
+
+    const runnerId = 'runner-snapshot-reset';
+    let mode: 'normal' | 'reset' | 'eviction' = 'normal';
+    const { port } = await startServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/api/events') {
+        res.writeHead(200, JSON_HEADERS);
+        if (mode === 'reset') {
+          res.end(JSON.stringify({
+            type: 'events',
+            result: { status: 'snapshot_required', snapshot: { cursor: 3, sessions: [] } },
+          }));
+          return;
+        }
+        if (mode === 'eviction') {
+          res.end(JSON.stringify({
+            type: 'events',
+            result: { status: 'snapshot_required', snapshot: { cursor: 250, sessions: [] } },
+          }));
+          return;
+        }
+        res.end(JSON.stringify({
+          type: 'events',
+          result: {
+            status: 'events',
+            cursor: 12,
+            has_more: false,
+            events: [
+              { cursor: 12, payload: { type: 'event', event: { kind: 'reply', hub_session_id: 'hub-reset', text: 'ok' } } },
+            ],
+          },
+        }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/snapshot') {
+        const cursor = mode === 'reset' ? 3 : mode === 'eviction' ? 250 : 12;
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({
+          type: 'snapshot',
+          result: {
+            cursor,
+            sessions: [{ hub_session_id: 'hub-reset', execution_state: 'idle' }],
+            pending_approvals: [],
+            pending_questions: [],
+          },
+        }));
+        return;
+      }
+      res.writeHead(404, JSON_HEADERS);
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+
+    const store = new ProductStore({ dataDir: tempDir, workspaceRoot: tempDir });
+    cleanups.push(async () => store.close());
+    const gateway = new AgentHubGatewayClient(store);
+    const localDirect = makeLocalDirectClient(port, runnerId);
+    const bridge = new CrossDeviceBridge(gateway, undefined, undefined, tempDir, localDirect);
+
+    // Normal incremental page must not set `reset`
+    const normalDirect = await localDirect.readSessionDirect(runnerId, 'hub-reset', 10);
+    expect(normalDirect.status).toBe(200);
+    expect(normalDirect.body).toMatchObject({ cursor: 12, has_more: false, replies: [{ cursor: 12, text: 'ok' }] });
+    expect('reset' in normalDirect.body).toBe(false);
+
+    // Journal reset (cursor 3 < after 100) must return HTTP 200 with reset: true instead of 502 CURSOR_REGRESSION
+    mode = 'reset';
+    const resetDirect = await localDirect.readSessionDirect(runnerId, 'hub-reset', 100);
+    expect(resetDirect.status).toBe(200);
+    expect(resetDirect.body).toMatchObject({ cursor: 3, reset: true, has_more: false, replies: [] });
+
+    const resetPc = await bridge.executeTool('pc_control', {
+      action: 'read_session',
+      runnerId,
+      hubSessionId: 'hub-reset',
+      after: 100,
+    });
+    expect(resetPc.ok).toBe(true);
+    expect(resetPc.data).toMatchObject({
+      runnerId,
+      hubSessionId: 'hub-reset',
+      cursor: 3,
+      reset: true,
+      has_more: false,
+      replies: [],
+    });
+
+    // Byte-cap eviction (cursor 250 > after 10) must surface reset: true instead of an unflagged empty page
+    mode = 'eviction';
+    const evictDirect = await localDirect.readSessionDirect(runnerId, 'hub-reset', 10);
+    expect(evictDirect.status).toBe(200);
+    expect(evictDirect.body).toMatchObject({ cursor: 250, reset: true, has_more: false, replies: [] });
+
+    const evictPc = await bridge.executeTool('pc_control', {
+      action: 'read_session',
+      runnerId,
+      hubSessionId: 'hub-reset',
+      after: 10,
+    });
+    expect(evictPc.ok).toBe(true);
+    expect(evictPc.data).toMatchObject({
+      runnerId,
+      hubSessionId: 'hub-reset',
+      cursor: 250,
+      reset: true,
+      has_more: false,
+      replies: [],
+    });
+  });
+
+  it('invalidates local snapshot caches immediately when readSessionDirect observes snapshot_required', async () => {
+    const runnerId = 'runner-snapshot-cache-invalidation';
+    let currentCursor = 100;
+    let snapshotRequests = 0;
+
+    const { port } = await startServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/api/events') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({
+          type: 'events',
+          result: { status: 'snapshot_required', snapshot: { cursor: currentCursor, sessions: [] } },
+        }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/snapshot') {
+        snapshotRequests += 1;
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({
+          type: 'snapshot',
+          result: {
+            cursor: currentCursor,
+            sessions: [{
+              hub_session_id: 'hub-cache',
+              provider: 'codex',
+              provider_session_id: 'prov-cache-1',
+              execution_state: 'idle',
+            }],
+            pending_approvals: [],
+            pending_questions: [],
+          },
+        }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/conversation') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({
+          type: 'conversation',
+          result: [{ role: 'assistant', text: 'snapshot-ready' }],
+        }));
+        return;
+      }
+      res.writeHead(404, JSON_HEADERS);
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+
+    const client = makeLocalDirectClient(port, runnerId);
+
+    // Prime the 2,000 ms light snapshot cache with cursor=100
+    const primed = await client.fetchLocalConversationSnapshotFallback(runnerId, 'hub-cache');
+    expect(primed.status).toBe(200);
+    expect(primed.body.cursor).toBe(100);
+    expect(snapshotRequests).toBe(1);
+
+    // Immediate second call serves cached cursor=100 without hitting /api/snapshot again
+    const cached = await client.fetchLocalConversationSnapshotFallback(runnerId, 'hub-cache');
+    expect(cached.status).toBe(200);
+    expect(cached.body.cursor).toBe(100);
+    expect(snapshotRequests).toBe(1);
+
+    // Runner restarts and resets journal cursor to 3; readSessionDirect observes snapshot_required
+    currentCursor = 3;
+    const readReset = await client.readSessionDirect(runnerId, 'hub-cache', 100);
+    expect(readReset.status).toBe(200);
+    expect(readReset.body).toMatchObject({ cursor: 3, reset: true, has_more: false });
+    expect(snapshotRequests).toBe(2);
+
+    // Immediate snapshot fallback must refetch /api/snapshot and return fresh cursor=3
+    const refreshed = await client.fetchLocalConversationSnapshotFallback(runnerId, 'hub-cache');
+    expect(refreshed.status).toBe(200);
+    expect(refreshed.body.cursor).toBe(3);
+    expect(snapshotRequests).toBe(3);
+  });
 });

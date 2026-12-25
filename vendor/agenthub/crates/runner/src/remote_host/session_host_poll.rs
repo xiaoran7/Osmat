@@ -370,8 +370,16 @@ impl<T: NativeTransport> NativeSessionHost<T> {
                                     hub_session_id: binding.hub_session_id.clone(),
                                     host_generation: self.generation.clone(),
                                     turn_id: turn_id.into(),
-                                    can_approve: PendingApproval::decision(available_decisions.as_deref(), true).is_some(),
-                                    can_decline: PendingApproval::decision(available_decisions.as_deref(), false).is_some(),
+                                    can_approve: PendingApproval::decision(
+                                        available_decisions.as_deref(),
+                                        true,
+                                    )
+                                    .is_some(),
+                                    can_decline: PendingApproval::decision(
+                                        available_decisions.as_deref(),
+                                        false,
+                                    )
+                                    .is_some(),
                                     tool_name: tool_name.clone(),
                                     command_preview: command_preview.clone(),
                                     path: path.clone(),

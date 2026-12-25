@@ -209,6 +209,37 @@ function pcSessionNotes(branch: SessionTreeEntry[]) {
   );
 }
 
+const FAILED_TOOL_FOLD_HEAD_CHARS = 120;
+const FAILED_TOOL_FOLD_TAIL_CHARS = 120;
+
+function formatFoldedToolResultSummary(
+  entry: SessionTreeEntry,
+  requestSummary: string,
+  allowFailed: boolean,
+): string | null {
+  if (entry.kind !== 'tool_result') return null;
+  const hasImages = Boolean(entry.images?.length);
+  const raw = entry.content ?? '';
+  if (!hasImages && raw.startsWith('[Folded ')) return null;
+  const isFailed = Boolean(entry.isError || entry.toolStatus === 'failed');
+  if (!isFailed) {
+    if (!hasImages && raw.length <= 240) return null;
+    return `[Folded by context_checkpoint: ${requestSummary.slice(0, 140)}]`;
+  }
+  if (!allowFailed) return null;
+  if (raw.length > FAILED_TOOL_FOLD_HEAD_CHARS + FAILED_TOOL_FOLD_TAIL_CHARS) {
+    const omitted = raw.length - FAILED_TOOL_FOLD_HEAD_CHARS - FAILED_TOOL_FOLD_TAIL_CHARS;
+    const head = raw.slice(0, FAILED_TOOL_FOLD_HEAD_CHARS).trimEnd();
+    const tail = raw.slice(raw.length - FAILED_TOOL_FOLD_TAIL_CHARS).trimStart();
+    const folded = `[Folded failed tool_result]\n${head}\n...[${omitted} chars omitted; use context_checkpoint recall for full output]...\n${tail}`;
+    if (folded.length < raw.length) return folded;
+  }
+  if (!hasImages) return null;
+  return raw
+    ? `${raw}\n[Images omitted by context_checkpoint; use context_checkpoint recall for full output]`
+    : '[Folded failed tool_result: images omitted; use context_checkpoint recall for full output]';
+}
+
 // A checkpoint is a view of the active branch. Original tool outputs remain searchable.
 export function prepareCheckpoint(params: {
   request: CheckpointRequest;
@@ -250,7 +281,7 @@ export function prepareCheckpoint(params: {
   const toolSchemaTokens = estimateToolSchemasTokens(params.tools);
   const tokensBefore = estimateTranscriptTokens(system, messages, protocol) + toolSchemaTokens;
 
-  const stageForCut = (cutEntryId: string | null) => {
+  const stageForCut = (cutEntryId: string | null, foldAllKeptToolResults = false) => {
     const cut = Math.max(0, history.findIndex(entry => entry.id === cutEntryId));
     const kept = history.slice(cut);
     const old = history.slice(0, cut);
@@ -302,12 +333,12 @@ export function prepareCheckpoint(params: {
       }
     }
     if (batches < request.keepRecentTurns) protectedStart = 0;
+    const foldLimit = foldAllKeptToolResults ? kept.length : protectedStart;
     const edits: ContextEditPayload[] = [];
-    for (let index = 0; index < protectedStart; index++) {
+    for (let index = 0; index < foldLimit; index++) {
       const entry = kept[index]!;
-      if (entry.kind !== 'tool_result' || entry.isError || entry.toolStatus === 'failed') continue;
-      if (!entry.images?.length && (entry.content?.length ?? 0) <= 240) continue;
-      const foldedSummary = `[Folded by context_checkpoint: ${request.summary.slice(0, 140)}]`;
+      const foldedSummary = formatFoldedToolResultSummary(entry, request.summary, foldAllKeptToolResults);
+      if (!foldedSummary) continue;
       edits.push({ targetEntryId: entry.id, action: 'fold', foldedSummary,
         savedTokens: Math.max(0, estimateEntryTokens(entry) - Math.ceil(foldedSummary.length / 4)) });
       kept[index] = { ...entry, content: foldedSummary, images: undefined };
@@ -328,7 +359,8 @@ export function prepareCheckpoint(params: {
     return { projected, edits, summary, compaction };
   };
 
-  const staged = stageForCut(firstKeptEntryId);
+  let candidateCutId = firstKeptEntryId;
+  let staged = stageForCut(firstKeptEntryId);
   if (
     (request.trigger === 'overflow-recovery' || request.trigger === 'threshold') &&
     !request.foldOnly &&
@@ -338,8 +370,16 @@ export function prepareCheckpoint(params: {
     const initialCutIdx = Math.max(0, history.findIndex(entry => entry.id === firstKeptEntryId));
     const assistantCutIdx = assistantCutId ? history.findIndex(entry => entry.id === assistantCutId) : -1;
     if (assistantCutId && assistantCutIdx > initialCutIdx) {
-      return stageForCut(assistantCutId);
+      candidateCutId = assistantCutId;
+      staged = stageForCut(assistantCutId);
     }
+  }
+  if (
+    request.trigger === 'overflow-recovery' &&
+    !request.foldOnly &&
+    staged.compaction.tokensAfter >= staged.compaction.tokensBefore
+  ) {
+    return stageForCut(candidateCutId, true);
   }
   return staged;
 }

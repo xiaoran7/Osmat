@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProductSqliteEngine, tryLoadNodeSqlite } from '../src/product-sqlite.js';
+import { buildFtsMatchQuery } from '../src/product-sqlite-schema.js';
 
 type InternalSqlite = {
   db: { prepare: (sql: string) => { all: (...args: unknown[]) => Array<Record<string, unknown>>; get: (...args: unknown[]) => Record<string, unknown> | undefined } };
@@ -160,5 +161,106 @@ describe('ProductSqliteEngine FTS5 pagination & one-time index repair migrations
     expect(titleMapsSecond).toEqual(titleMapsFirst);
     expect(reopened.searchSessions('旧版遗留标题', 10).map((h) => h.sessionId)).toEqual(['sess_legacy']);
     expect(reopened.searchSessions('SharedToken', 1, 5)).toEqual([]);
+  });
+
+  it('quotes each whitespace segment as an adjacent FTS5 phrase and skips standalone punctuation', () => {
+    expect(buildFtsMatchQuery('数据库')).toBe('"数 据 库"');
+    expect(buildFtsMatchQuery('  数据库   迁移  ')).toBe('"数 据 库" "迁 移"');
+    expect(buildFtsMatchQuery('SQLite数据库')).toBe('"SQLite 数 据 库"');
+    expect(buildFtsMatchQuery('product-sqlite.ts')).toBe('"product-sqlite.ts"');
+    expect(buildFtsMatchQuery('/v1/sessions')).toBe('"/v1/sessions"');
+    expect(buildFtsMatchQuery('数据库 - 迁移')).toBe('"数 据 库" "迁 移"');
+    expect(buildFtsMatchQuery('foo"bar')).toBe('"foo""bar"');
+    expect(buildFtsMatchQuery('"数据库"')).toBe('""" 数 据 库 """');
+    expect(buildFtsMatchQuery('   ')).toBe('');
+    expect(buildFtsMatchQuery('--- / ...')).toBe('');
+  });
+
+  it('matches adjacent CJK phrases, rejects scattered-character false positives, and preserves mixed/path/punctuation/quote/LIKE/pagination/ranking contracts', async () => {
+    if (!tryLoadNodeSqlite()) return;
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-sqlite-cjk-phrase-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const engine = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    cleanups.push(async () => { engine.close(); });
+
+    engine.scheduleCreateSession(makeSqliteSession(
+      'sess_exact_older',
+      '数据库迁移记录',
+      '2026-12-20T00:00:01Z',
+      [{ id: 'e_exact_1', content: '使用 SQLite数据库 完成迁移，参考 apps/server/src/product-sqlite.ts 与 /v1/sessions' }],
+    ));
+    engine.scheduleCreateSession(makeSqliteSession(
+      'sess_scattered_newer',
+      '常规发布检查',
+      '2026-12-20T00:09:00Z',
+      [{ id: 'e_scat_1', content: '本轮统计数量共 12 项，依据最新工单要求已全部入仓库归档，不涉及迁徙或移动。' }],
+    ));
+    engine.scheduleCreateSession(makeSqliteSession(
+      'sess_exact_spaced_mixed',
+      'SQLite 数据库 专项',
+      '2026-12-20T00:03:00Z',
+      [{ id: 'e_mix_1', content: '计划下周启动 数据库 增量 迁移 与 foo"bar 引号测试 🚀 100% snake_case' }],
+    ));
+    engine.scheduleCreateSession({
+      ...makeSqliteSession(
+        'sess_exact_pinned',
+        '置顶数据库归档',
+        '2026-12-20T00:00:00Z',
+        [{ id: 'e_pin_1', content: '置顶会话里的数据库记录' }],
+      ),
+      pinned: true,
+    });
+    engine.scheduleCreateSession(makeSqliteSession(
+      'sess_exact_newest',
+      '最新数据库巡检',
+      '2026-12-20T00:08:00Z',
+      [{ id: 'e_new_1', content: '今日数据库巡检正常' }],
+    ));
+    engine.flushSync();
+
+    const internal = engine as unknown as InternalSqlite;
+    const likeSpy = vi.spyOn(internal.stSearchLike, 'all');
+
+    // Exact CJK phrase: rejects newer scattered-character session and preserves pinned DESC, updated_at DESC
+    expect(engine.searchSessions('数据库', 10).map((h) => h.sessionId)).toEqual([
+      'sess_exact_pinned',
+      'sess_exact_newest',
+      'sess_exact_spaced_mixed',
+      'sess_exact_older',
+    ]);
+
+    // Pagination over CJK phrase hits
+    expect(engine.searchSessions('数据库', 2, 0).map((h) => h.sessionId)).toEqual(['sess_exact_pinned', 'sess_exact_newest']);
+    expect(engine.searchSessions('数据库', 2, 2).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed', 'sess_exact_older']);
+    expect(engine.searchSessions('数据库', 2, 4)).toEqual([]);
+
+    // Multi-term space-separated CJK & punctuation separator ("数据库 - 迁移")
+    expect(engine.searchSessions('数据库 迁移', 10).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed', 'sess_exact_older']);
+    expect(engine.searchSessions('数据库 - 迁移', 10).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed', 'sess_exact_older']);
+
+    // Mixed CJK+ASCII matches both adjacent and space-separated variants
+    expect(engine.searchSessions('SQLite数据库', 10).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed', 'sess_exact_older']);
+
+    // File paths hit FTS5 directly without LIKE fallback
+    expect(engine.searchSessions('product-sqlite.ts', 10).map((h) => h.sessionId)).toEqual(['sess_exact_older']);
+    expect(engine.searchSessions('/v1/sessions', 10).map((h) => h.sessionId)).toEqual(['sess_exact_older']);
+
+    // Embedded double quotes do not raise FTS5 syntax errors or fall back to LIKE
+    expect(engine.searchSessions('foo"bar', 10).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed']);
+    expect(engine.searchSessions('"数据库"', 10).map((h) => h.sessionId)).toEqual([
+      'sess_exact_pinned',
+      'sess_exact_newest',
+      'sess_exact_spaced_mixed',
+      'sess_exact_older',
+    ]);
+    expect(likeSpy).not.toHaveBeenCalled();
+
+    // Emoji and literal % / _ still route through LIKE fallback accurately
+    expect(engine.searchSessions('🚀', 10).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed']);
+    expect(engine.searchSessions('100%', 10).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed']);
+    expect(engine.searchSessions('snake_case', 10).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed']);
+    expect(likeSpy).toHaveBeenCalledTimes(3);
+    likeSpy.mockRestore();
   });
 });

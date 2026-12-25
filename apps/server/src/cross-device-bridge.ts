@@ -11,7 +11,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { WireToolSchema } from '@osmat/protocol';
 import type { AgentHubGatewayClient } from './agenthub-client.js';
-import type { DesktopSystemTelemetryService } from './desktop-system-telemetry.js';
+import { isBlockedOpenuuRelayHost, type DesktopSystemTelemetryService } from './desktop-system-telemetry.js';
 import type { LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
 import {
   asObject,
@@ -72,17 +72,6 @@ export interface LocalPhoneExecutorAdapter {
   ): Promise<{ ok: boolean; data?: unknown; code?: string; status?: number; message?: string }>;
 }
 
-const BLOCKED_PUBLIC_RELAY_HOSTS = [
-  '1kb.ren',
-  'openuu.org',
-  'iroh.network',
-  'iroh.link',
-  'iroh.computer',
-  'n0.computer',
-  'stun.l.google.com',
-  'stun.cloudflare.com',
-];
-
 function isStrictPrivateOrTailnetHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (h === 'localhost' || h === '::1' || h.endsWith('.ts.net')) return true;
@@ -109,8 +98,8 @@ export function sanitizeRemoteControlUrl(
     const u = new URL(clean);
     if (u.username || u.password) return { isTailnet: false, normalized: '' };
     const proto = u.protocol.toLowerCase();
-    const host = u.hostname.toLowerCase();
-    if (BLOCKED_PUBLIC_RELAY_HOSTS.some((banned) => host === banned || host.endsWith(`.${banned}`))) {
+    const host = u.hostname.toLowerCase().replace(/\.+$/, '');
+    if (!host || isBlockedOpenuuRelayHost(host)) {
       return { isTailnet: false, normalized: '' };
     }
     const isTailnet = isStrictPrivateOrTailnetHost(host);

@@ -41,6 +41,7 @@ export interface UseCompiledPromptSyncParams {
 export interface UseCompiledPromptSyncResult {
   compiledPrompt: CompiledSystemPrompt | null;
   setCompiledPrompt: Dispatch<SetStateAction<CompiledSystemPrompt | null>>;
+  promptCompileSeqRef: MutableRefObject<number>;
   refreshCompiledPrompt: (invalidate?: boolean, overrideLeafId?: string | null) => Promise<void>;
   resetCompiledPrompt: () => void;
 }
@@ -136,6 +137,7 @@ export function useCompiledPromptSync(params: UseCompiledPromptSyncParams): UseC
   return {
     compiledPrompt,
     setCompiledPrompt,
+    promptCompileSeqRef,
     refreshCompiledPrompt,
     resetCompiledPrompt,
   };

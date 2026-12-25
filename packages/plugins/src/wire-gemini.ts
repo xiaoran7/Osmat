@@ -146,22 +146,36 @@ export function buildGeminiGenerateContentBody(request: WireTurnRequest): Record
 
   const systemText = request.systemBlocks.filter(Boolean).join('\n\n');
   const generationConfig: Record<string, unknown> = {};
+  const modelMaxOut =
+    request.model.maxOutputTokens && request.model.maxOutputTokens > 0 ? request.model.maxOutputTokens : undefined;
+  const effort = request.effort;
   const thinkingBudget =
-    request.model.reasoning && request.effort && request.effort !== 'none'
-      ? request.effort === 'low'
-        ? 1024
-        : request.effort === 'medium'
-          ? 4096
-          : request.effort === 'xhigh'
-            ? 16384
-            : 8192
+    request.model.reasoning &&
+    effort &&
+    effort !== 'none' &&
+    request.model.supportedEfforts.includes(effort)
+      ? effort === 'minimal'
+        ? 512
+        : effort === 'low'
+          ? 1024
+          : effort === 'medium'
+            ? 4096
+            : effort === 'xhigh'
+              ? 16384
+              : 8192
       : 0;
   if (thinkingBudget > 0) {
     const requestedMax = request.maxOutputTokens && request.maxOutputTokens > 0 ? request.maxOutputTokens : 4096;
-    generationConfig.maxOutputTokens = Math.max(requestedMax, thinkingBudget + 4096);
-    generationConfig.thinkingConfig = { includeThoughts: true, thinkingBudget };
+    let maxOutputTokens = Math.max(requestedMax, thinkingBudget + 4096);
+    if (modelMaxOut !== undefined) maxOutputTokens = Math.min(maxOutputTokens, modelMaxOut);
+    generationConfig.maxOutputTokens = maxOutputTokens;
+    if (maxOutputTokens > 1024) {
+      const cappedBudget = thinkingBudget >= maxOutputTokens ? Math.max(512, maxOutputTokens - 1024) : thinkingBudget;
+      generationConfig.thinkingConfig = { includeThoughts: true, thinkingBudget: cappedBudget };
+    }
   } else if (request.maxOutputTokens !== undefined && request.maxOutputTokens > 0) {
-    generationConfig.maxOutputTokens = request.maxOutputTokens;
+    generationConfig.maxOutputTokens =
+      modelMaxOut !== undefined ? Math.min(request.maxOutputTokens, modelMaxOut) : request.maxOutputTokens;
   }
 
   return {
@@ -261,20 +275,22 @@ export async function parseGeminiGenerateContentSse(
           }
         } else {
           if (typeof part.text === 'string' && part.text.length > 0) {
+            pendingThoughtText = '';
             ctx.markFirstDelta();
             outcome.text += part.text;
             ctx.onEvent?.({ type: 'text_delta', delta: part.text });
           }
           if (!hasFnCall && partThoughtSig) {
+            pendingThoughtText = '';
             thinkingBlocks.push({
               type: 'thinking',
-              thinking: pendingThoughtText,
+              thinking: '',
               thoughtSignature: partThoughtSig,
             });
-            pendingThoughtText = '';
           }
         }
         if (hasFnCall && fc) {
+          pendingThoughtText = '';
           ctx.markFirstDelta();
           globalGeminiCallSeq += 1;
           const callId =

@@ -5,8 +5,9 @@
  * - Remote Control reuses `osmat-runner` & `AgentHub` authenticated channel (zero third-party names).
  * Author: Tanner
  */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
+import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
 import { DEFAULT_UI_PREFS, type OsmatCrossDevicePrefs, type OsmatUiPreferences } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
@@ -138,7 +139,18 @@ export function SettingsCrossDevicePanel({
     }
   };
 
-  const onlineRunners = (agentHub?.runners ?? []).filter((r) => r.online);
+  const onlineRunners = useMemo(
+    () => (agentHub?.runners ?? []).filter((r) => r.online),
+    [agentHub?.runners],
+  );
+  const onlineRunnerLabels = useMemo(
+    () => buildDeviceDisplayLabelMap(onlineRunners.map((r) => ({ id: r.id, name: r.deviceName }))),
+    [onlineRunners],
+  );
+  const onlinePhoneLabels = useMemo(
+    () => buildDeviceDisplayLabelMap(onlinePhones.map((p) => ({ id: p.id, name: p.name }))),
+    [onlinePhones],
+  );
 
   return (
     <div className="settings-pane-stack">
@@ -248,7 +260,7 @@ export function SettingsCrossDevicePanel({
           title={isEn ? 'Online Same-Account PCs' : '当前同账号在线电脑'}
           value={
             onlineRunners.length > 0
-              ? onlineRunners.map((r) => r.deviceName || r.id).join(' · ')
+              ? onlineRunners.map((r) => onlineRunnerLabels.get(r.id) ?? (r.deviceName || r.id)).join(' · ')
               : (isEn ? 'None online yet' : '暂无在线工作站')
           }
         />
@@ -257,7 +269,7 @@ export function SettingsCrossDevicePanel({
           title={isEn ? 'Online Same-Account Phones' : '当前同账号在线手机'}
           value={
             onlinePhones.length > 0
-              ? onlinePhones.map((p) => p.name || p.id).join(' · ')
+              ? onlinePhones.map((p) => onlinePhoneLabels.get(p.id) ?? (p.name || p.id)).join(' · ')
               : (isEn ? 'None online yet' : '暂无在线手机节点')
           }
         />

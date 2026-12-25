@@ -1,4 +1,4 @@
-import type { CompactionPayload, ContextEditPayload, DagNodeState, HarnessMode, ResolvedHarnessMode, SessionTreeEntry } from './harness.js';
+import type { CompactionPayload, ContextEditPayload, DagNodeState, GuardrailId, HarnessMode, ResolvedHarnessMode, SessionTreeEntry } from './harness.js';
 import type { WireTokenUsage, WireUserMessage } from './m1.js';
 import type { ExecutionPlane, ReasoningEffort } from './model.js';
 
@@ -50,6 +50,12 @@ export interface FrozenMemorySnapshot {
   userLimit: number;
 }
 
+export interface FrozenRuntimeSnapshot {
+  executionPlane: ExecutionPlane;
+  enabledGuards: GuardrailId[];
+  gitDirtyCount?: number;
+}
+
 export interface CompiledSystemPrompt {
   layers: CompiledPromptLayer[];
   combinedText: string;
@@ -67,6 +73,7 @@ export interface CompiledSystemPrompt {
   tierArchitecture?: PromptTierArchitecture;
   tierSummary?: TieredArchitectureSummary;
   frozenMemorySnapshot?: FrozenMemorySnapshot;
+  frozenRuntimeSnapshot?: FrozenRuntimeSnapshot;
 }
 
 export type MemoryTargetFile = 'MEMORY.md' | 'USER.md';
@@ -115,6 +122,8 @@ export interface SkillDocument {
   autoLoad: boolean;
   builtin: boolean;
   source?: SkillSource;
+  /** Folder on disk holding the skill's scripts and reference files. */
+  directory?: string;
   requiresTools: string[];
   content: string;
   contentTokenEstimate?: number;
@@ -480,7 +489,7 @@ export interface ExtendedHostToolHandlers {
   }) => Promise<WebSearchResult>;
   onTodoUpdate?: (todos: TodoChecklistItem[]) => void;
   onCheckpointCreated?: (checkpoint: FileCheckpointRecord) => void;
-  onMemoryMutated?: (state: DeclarativeMemoryState) => void;
+  onMemoryMutated?: (state: DeclarativeMemoryState, target?: MemoryTargetFile) => void;
   onSkillMutated?: (skills: SkillDocument[]) => void;
   drainSteerMessages?: () => WireUserMessage[];
 }

@@ -575,7 +575,7 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
       ...(params.branchParentId !== undefined ? { branchParentId: params.branchParentId } : {}),
       contextPolicy: parseContextPolicy(readStoredUiPrefs().chat.contextPolicy),
       enableApprovals: true,
-      harnessMode: params.harnessMode, executionPlane: params.executionPlane, effort: params.effort || undefined,
+      harnessMode: params.harnessMode, executionPlane: params.executionPlane, effort: params.effort ?? '',
       upstreamBaseUrl: params.settings.upstreamBaseUrl, apiBaseUrl: params.settings.upstreamBaseUrl,
       ...(params.settings.upstreamApiKey ? { upstreamApiKey: params.settings.upstreamApiKey, apiKey: params.settings.upstreamApiKey } : {}),
     }),

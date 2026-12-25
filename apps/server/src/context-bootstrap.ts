@@ -61,9 +61,10 @@ export interface ScopedAgentContext {
   skillsRegistry: SkillsRegistryPort;
   agentsMdContent?: string;
   persistMemoryFiles: (target?: MemoryTargetFile) => void;
+  reloadMemoryFromDisk: () => DeclarativeMemoryStore;
   persistSkills: () => void;
-  refreshDiskSkills: () => void;
-  refreshWorkspaceContext: () => { agentsMdContent?: string };
+  refreshDiskSkills: (workspaceDir?: string) => void;
+  refreshWorkspaceContext: (workspaceDir?: string) => { agentsMdContent?: string };
 }
 
 export function bootstrapScopedAgentContext(options: {
@@ -78,22 +79,26 @@ export function bootstrapScopedAgentContext(options: {
 
   const legacyMemoryPath = join(layout.rootDir, 'MEMORY.md');
   const legacyUserPath = join(layout.rootDir, 'USER.md');
-  const memoryRaw = existsSync(layout.memoryFile)
-    ? readFileSync(layout.memoryFile, 'utf8')
-    : (existsSync(legacyMemoryPath) ? readFileSync(legacyMemoryPath, 'utf8') : '');
-  const userRaw = existsSync(layout.userMemoryFile)
-    ? readFileSync(layout.userMemoryFile, 'utf8')
-    : (existsSync(legacyUserPath) ? readFileSync(legacyUserPath, 'utf8') : '');
+  const loadMemoryStoreFromDisk = (): DeclarativeMemoryStore => {
+    const memoryRaw = existsSync(layout.memoryFile)
+      ? readFileSync(layout.memoryFile, 'utf8')
+      : (existsSync(legacyMemoryPath) ? readFileSync(legacyMemoryPath, 'utf8') : '');
+    const userRaw = existsSync(layout.userMemoryFile)
+      ? readFileSync(layout.userMemoryFile, 'utf8')
+      : (existsSync(legacyUserPath) ? readFileSync(legacyUserPath, 'utf8') : '');
+    return new DeclarativeMemoryStore({ memoryRaw, userRaw });
+  };
 
-  const memoryStore = new DeclarativeMemoryStore({ memoryRaw, userRaw });
+  let memoryStore = loadMemoryStoreFromDisk();
   const skillsDirExisted = existsSync(layout.skillsDir);
   const diskSkills = skillsDirExisted ? loadDiskSkillsFromOsmatHome(layout.skillsDir, 'global') : [];
   const baseSkillsRegistry = new SkillsRegistry(mergeSeedSkills(null, diskSkills, { hasDiskSkillsDir: skillsDirExisted }));
   const skillSync = new DiskSkillSynchronizer(layout.skillsDir);
-  const projectSkillsDir = join(workspaceDir, '.Osmat', 'skills');
 
   let projectById = new Map<string, SkillDocument>();
-  const refreshProjectSkills = (): void => {
+  const refreshProjectSkills = (targetWorkspaceDir?: string): void => {
+    const effectiveWorkspaceDir = targetWorkspaceDir?.trim() ? resolve(targetWorkspaceDir.trim()) : workspaceDir;
+    const projectSkillsDir = join(effectiveWorkspaceDir, '.Osmat', 'skills');
     const projectSkills = !sameRealPath(layout.skillsDir, projectSkillsDir)
       ? loadDiskSkillsFromOsmatHome(projectSkillsDir, 'project')
       : [];
@@ -177,14 +182,14 @@ export function bootstrapScopedAgentContext(options: {
     skillSync.markClean();
   };
 
-  const refreshDiskSkills = (): void => {
+  const refreshDiskSkills = (targetWorkspaceDir?: string): void => {
     skillSync.reconcileIfStale(baseSkillsRegistry, () => undefined);
-    refreshProjectSkills();
+    refreshProjectSkills(targetWorkspaceDir);
   };
 
   const agentsMdContent = readWorkspaceAgentsMd(workspaceDir);
 
-  return {
+  const ctx: ScopedAgentContext = {
     osmatHomeDir,
     workspaceDir,
     layout,
@@ -192,10 +197,19 @@ export function bootstrapScopedAgentContext(options: {
     skillsRegistry,
     ...(agentsMdContent !== undefined ? { agentsMdContent } : {}),
     persistMemoryFiles,
+    reloadMemoryFromDisk: () => {
+      memoryStore = loadMemoryStoreFromDisk();
+      ctx.memoryStore = memoryStore;
+      return memoryStore;
+    },
     persistSkills,
     refreshDiskSkills,
-    refreshWorkspaceContext: () => ({
-      agentsMdContent: readWorkspaceAgentsMd(workspaceDir),
-    }),
+    refreshWorkspaceContext: (targetWorkspaceDir?: string) => {
+      const effectiveWorkspaceDir = targetWorkspaceDir?.trim() ? resolve(targetWorkspaceDir.trim()) : workspaceDir;
+      return {
+        agentsMdContent: readWorkspaceAgentsMd(effectiveWorkspaceDir),
+      };
+    },
   };
+  return ctx;
 }
