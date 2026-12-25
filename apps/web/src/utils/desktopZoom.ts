@@ -10,12 +10,29 @@ interface DesktopZoomTauriBridge {
 }
 
 const confirmedNativeZoomByHost = new WeakMap<object, number>();
+const zoomQueueByHost = new WeakMap<object, Promise<void>>();
 
 function clearCssZoom(): void {
   if (typeof document === 'undefined') return;
   const style = document.documentElement.style as CSSStyleDeclaration & { zoom?: string };
   style.zoom = '';
   style.removeProperty('--osmat-css-zoom');
+}
+
+function applyCssZoom(safe: number): void {
+  if (typeof document !== 'undefined') {
+    const style = document.documentElement.style as CSSStyleDeclaration & { zoom?: string };
+    const isReset = Math.abs(safe - 1) < 0.005;
+    style.zoom = isReset ? '' : String(safe);
+    if (isReset) {
+      style.removeProperty('--osmat-css-zoom');
+    } else {
+      style.setProperty('--osmat-css-zoom', String(safe));
+    }
+  }
+  if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(OSMAT_WINDOW_ZOOM_EVENT, { detail: { zoom: safe } }));
+  }
 }
 
 export function getActiveCssZoom(): number {
@@ -35,36 +52,32 @@ export async function syncDesktopWindowZoom(factor: number): Promise<void> {
       : undefined;
 
   if (internals && typeof internals.invoke === 'function') {
-    const confirmedNative = confirmedNativeZoomByHost.get(internals) ?? 1;
-    try {
-      const ok = await internals.invoke<boolean>('osmat_window_set_zoom', { factor: safe });
-      if (ok) {
-        confirmedNativeZoomByHost.set(internals, safe);
+    const invoke = internals.invoke;
+    const run = async (): Promise<void> => {
+      try {
+        const ok = await invoke.call(internals, 'osmat_window_set_zoom', { factor: safe });
+        if (ok) {
+          confirmedNativeZoomByHost.set(internals, safe);
+          clearCssZoom();
+          return;
+        }
+      } catch {
+        // Fallback handled below when native zoom is still at 1x
+      }
+      // Read the latest confirmed native zoom after the native call settles so rapid
+      // consecutive updates never act on a stale pre-await snapshot.
+      const confirmedNative = confirmedNativeZoomByHost.get(internals) ?? 1;
+      if (Math.abs(confirmedNative - 1) >= 0.005) {
         clearCssZoom();
         return;
       }
-    } catch {
-      // Fallback handled below when native zoom is still at 1x
-    }
-    // Native zoom already active at a non-1x factor: keep the consistent previous native state
-    // rather than stacking CSS zoom on top of the retained native scale.
-    if (Math.abs(confirmedNative - 1) >= 0.005) {
-      clearCssZoom();
-      return;
-    }
+      applyCssZoom(safe);
+    };
+    const prev = zoomQueueByHost.get(internals);
+    const next = prev ? prev.then(run, run) : run();
+    zoomQueueByHost.set(internals, next);
+    return next;
   }
 
-  if (typeof document !== 'undefined') {
-    const style = document.documentElement.style as CSSStyleDeclaration & { zoom?: string };
-    const isReset = Math.abs(safe - 1) < 0.005;
-    style.zoom = isReset ? '' : String(safe);
-    if (isReset) {
-      style.removeProperty('--osmat-css-zoom');
-    } else {
-      style.setProperty('--osmat-css-zoom', String(safe));
-    }
-  }
-  if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
-    window.dispatchEvent(new CustomEvent(OSMAT_WINDOW_ZOOM_EVENT, { detail: { zoom: safe } }));
-  }
+  applyCssZoom(safe);
 }

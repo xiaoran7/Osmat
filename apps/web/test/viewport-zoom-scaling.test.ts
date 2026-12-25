@@ -272,4 +272,76 @@ describe('CSS zoom viewport height (--vvh) and --osmat-css-zoom scaling', () => 
     expect(nativeZoom * getActiveCssZoom()).toBeCloseTo(0.9, 6);
     expect(dispatchedZoomEvents).toEqual([{ zoom: 0.9 }]);
   });
+
+  it('serializes rapid consecutive zoom updates per host and reads confirmed native zoom after await', async () => {
+    const { win, doc, style, cssVars, dispatchedZoomEvents } = createDomHarness();
+    let nativeZoom = 1;
+    const startedFactors: number[] = [];
+    const pending: Array<{ factor: number; resolve: (ok: boolean) => void }> = [];
+
+    const invoke = vi.fn(
+      (cmd: string, args?: Record<string, unknown>) =>
+        new Promise<boolean>((resolve) => {
+          if (cmd !== 'osmat_window_set_zoom') {
+            resolve(false);
+            return;
+          }
+          const factor = Number(args?.factor ?? 1);
+          startedFactors.push(factor);
+          pending.push({
+            factor,
+            resolve: (ok: boolean) => {
+              if (ok) nativeZoom = factor;
+              resolve(ok);
+            },
+          });
+        }),
+    );
+    win.__TAURI_INTERNALS__ = { invoke };
+    (globalThis as { window?: unknown }).window = win;
+    (globalThis as { document?: unknown }).document = doc;
+
+    // 1. From default 1x, fire A=1.1 and immediately fire B=0.9 before A settles.
+    const reqA = syncDesktopWindowZoom(1.1);
+    const reqB = syncDesktopWindowZoom(0.9);
+
+    // B must wait for A to settle rather than racing concurrently against A.
+    expect(startedFactors).toEqual([1.1]);
+    expect(pending).toHaveLength(1);
+
+    // A succeeds -> native becomes 1.1; then B starts and fails (returns false).
+    pending.shift()!.resolve(true);
+    await reqA;
+
+    expect(startedFactors).toEqual([1.1, 0.9]);
+    expect(pending).toHaveLength(1);
+    pending.shift()!.resolve(false);
+    await reqB;
+
+    // B must read post-await confirmed native zoom (1.1), NOT stack CSS 0.9 (no 0.99),
+    // and NOT dispatch a misleading zoom: 0.9 event.
+    expect(nativeZoom).toBe(1.1);
+    expect(style.zoom).toBe('');
+    expect(cssVars.has('--osmat-css-zoom')).toBe(false);
+    expect(getActiveCssZoom()).toBe(1);
+    expect(nativeZoom * getActiveCssZoom()).toBeCloseTo(1.1, 6);
+    expect(dispatchedZoomEvents).toEqual([]);
+
+    // 2. Rapid A=1.0 then B=0.9 both succeed in FIFO order without an earlier receipt overwriting B.
+    const reqC = syncDesktopWindowZoom(1);
+    const reqD = syncDesktopWindowZoom(0.9);
+    await Promise.resolve();
+    expect(startedFactors).toEqual([1.1, 0.9, 1]);
+
+    pending.shift()!.resolve(true);
+    await reqC;
+    expect(startedFactors).toEqual([1.1, 0.9, 1, 0.9]);
+    pending.shift()!.resolve(true);
+    await reqD;
+
+    expect(nativeZoom).toBe(0.9);
+    expect(style.zoom).toBe('');
+    expect(getActiveCssZoom()).toBe(1);
+    expect(dispatchedZoomEvents).toEqual([]);
+  });
 });
