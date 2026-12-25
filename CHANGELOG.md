@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复同压缩纪元内因工作区文件修改（`gitDirtyCount`）、提及结账关键词触发守卫（`enabledGuards`）或 Android `hybrid-auto` 切换执行面（`executionPlane`）导致 `systemBlocks[2]` 与 `configurationHash` 变更并击穿上游对话 KV 缓存的问题：在 `@osmat/protocol` 的 `CompiledSystemPrompt` 新增可选 `frozenRuntimeSnapshot`（`FrozenRuntimeSnapshot`），从 `computePromptConfigurationHash` 移除该三项易变运行态字段，在 `compileForSessionCache` 与 `buildCapabilitySnapshotBlock` 中按纪元复用冻结快照（对缺失该字段的旧缓存条目干净回退至实时值），保持 `previewSessionPrompt`/`resolvePreviewPrompt` 只读一致、实时安全守卫与显式会话失效语义不变，并补齐四协议前缀一致性回归测试。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
