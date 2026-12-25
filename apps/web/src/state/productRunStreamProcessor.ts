@@ -57,6 +57,27 @@ export function isMissingModelErrorText(text: string): boolean {
   );
 }
 
+function mergeCompiledPromptEvent(
+  prev: CompiledSystemPrompt | null,
+  next: CompiledSystemPrompt,
+): CompiledSystemPrompt {
+  if (!prev) return next;
+  const registeredTools = next.registeredTools ?? prev.registeredTools;
+  let deferredToolNames = next.deferredToolNames;
+  if (deferredToolNames === undefined && prev.deferredToolNames !== undefined) {
+    const activeSet = new Set(next.activeToolNames);
+    deferredToolNames = prev.deferredToolNames.filter((name) => !activeSet.has(name));
+  }
+  if (registeredTools === next.registeredTools && deferredToolNames === next.deferredToolNames) {
+    return next;
+  }
+  return {
+    ...next,
+    ...(registeredTools !== undefined ? { registeredTools } : {}),
+    ...(deferredToolNames !== undefined ? { deferredToolNames } : {}),
+  };
+}
+
 export interface StreamEventProcessorDeps {
   liveEntriesRef: MutableRefObject<SessionTreeEntry[]>;
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
@@ -199,7 +220,7 @@ export function createRunStreamEventProcessor(
     } else if (ev.type === 'turn_start') {
       if (ev.turn > 1) flushCompletedAssistantSegment();
     } else if (ev.type === 'prompt_compiled') {
-      setCompiledPrompt(ev.prompt);
+      setCompiledPrompt((prev) => mergeCompiledPromptEvent(prev, ev.prompt));
     } else if (ev.type === 'thinking_delta') {
       accThinking += ev.delta;
       scheduleStreamDelta();
