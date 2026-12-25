@@ -32,7 +32,7 @@ import {
 } from './productApiClient';
 import { fetchActiveProductRuns } from './productSseClient';
 import { resetStateForGatewaySwitch } from './productGatewaySwitch';
-import { useProductRunActions, type SendPromptOptions } from './productRunActions';
+import { tagCompiledPromptPreview, useProductRunActions, type SendPromptOptions } from './productRunActions';
 import { useProductSessionActions } from './useProductSessionActions';
 import {
   applyBootstrapModelReconciliation, applySelectedAgentChange, localComposerDefaults, readLocalMode,
@@ -405,7 +405,7 @@ export function useProductStore(options?: {
       workspacePath: selectedWorkspacePath || undefined, harnessMode, executionPlane,
       startInstruction: settings.startInstruction, memory, skills, hostCapabilities, models, invalidate,
     });
-    if (seq === promptCompileSeqRef.current) setCompiledPrompt(compiled);
+    if (seq === promptCompileSeqRef.current) setCompiledPrompt(tagCompiledPromptPreview(compiled, { sessionId: activeSessionId, modelId: selectedModelId, strengthProfile, harnessMode, executionPlane, workspacePath: selectedWorkspacePath || undefined }));
   }, [activeSessionId, selectedModelId, strengthProfile, selectedWorkspacePath, harnessMode, executionPlane, settings.startInstruction, memory, skills, hostCapabilities, models]);
   refreshCompiledPromptRef.current = refreshCompiledPrompt;
   useEffect(() => {
