@@ -706,10 +706,10 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
         closeErr = err;
       } finally {
         productStore.abortAllActiveRuns();
-        const cleanupResults = await Promise.allSettled([runnerSidecar.shutdown(), stopAllBackgroundProcesses()]);
+        const cleanupResults = await Promise.allSettled([runnerSidecar.shutdown(), stopAllBackgroundProcesses(), disposeLocalMcpPool()]);
         await Promise.all([store.flush(), productStore.flush()]);
         productStore.close();
-        collab.close(); disposeQuickJsWarmPool(); disposeLocalMcpPool();
+        collab.close(); disposeQuickJsWarmPool();
         if (closeErr) throw closeErr;
         for (const result of cleanupResults) if (result.status === 'rejected') throw result.reason;
       }

@@ -26,6 +26,7 @@ import {
   IconHistory,
   IconMonitor,
   IconPhone,
+  IconPlug,
   IconPlugins,
   IconShieldKey,
   IconSliders,
@@ -44,13 +45,14 @@ import {
 } from './Primitives';
 import { SettingsCrossDevicePanel } from './SettingsCrossDevicePanel';
 import { SettingsSchedulesPanel } from './SettingsSchedulesPanel';
+import { SettingsLocalMcpPanel } from './SettingsLocalMcpPanel';
 import { ClientUpdateRow } from './ClientUpdateRow';
 
 const MagpieTelemetrySheet = lazy(() =>
   import('./MagpieTelemetrySheet').then((m) => ({ default: m.MagpieTelemetrySheet })),
 );
 
-export type PluginSubView = 'root' | 'host-status' | 'runner' | 'cross-device' | 'magpie' | 'magpie-telemetry' | 'dovet' | 'schedules';
+export type PluginSubView = 'root' | 'host-status' | 'runner' | 'cross-device' | 'local-mcp' | 'magpie' | 'magpie-telemetry' | 'dovet' | 'schedules';
 
 interface AndroidSettingsBridge {
   openPowerWhitelistSettings?: () => boolean;
@@ -168,6 +170,15 @@ export function SettingsPluginsPanel({
         prefs={prefs}
         updateUiPrefs={updateUiPrefs}
         isMobile={isMobile}
+        onBack={() => setSubView('root')}
+      />
+    );
+  }
+
+  if (subView === 'local-mcp') {
+    return (
+      <SettingsLocalMcpPanel
+        store={store}
         onBack={() => setSubView('root')}
       />
     );
@@ -325,9 +336,18 @@ export function SettingsPluginsPanel({
         </SettingsSection>
       ) : null}
 
-      {magpiePlugin || dovetPlugin ? (
-        <SettingsSection title={isEn ? 'Extension Modules' : '云端与互传插件'}>
-          {magpiePlugin ? (
+      <SettingsSection title={isEn ? 'Extension Modules & Local MCP' : '本地 MCP 与扩展插件'}>
+        <SettingsNavRow
+          icon={<IconPlug size={15} />}
+          title={isEn ? 'Local MCP' : '本地 MCP 服务'}
+          detail={isEn ? 'Live status, tool discovery, Reconnect and validated mcp.json editor' : '查看全局/工作区 MCP 实时连接状态、工具数量、单服重连与校验编辑器'}
+          value="mcp.json"
+          badgeTone="muted"
+          onClick={() => setSubView('local-mcp')}
+        />
+        {magpiePlugin ? (
+          <>
+            <SettingsDivider />
             <SettingsNavRow
               icon={<IconSpark size={15} />}
               title={isEn ? 'Magpie Cloud Gateway' : 'Magpie 云端网关插件'}
@@ -336,22 +356,22 @@ export function SettingsPluginsPanel({
               badgeTone={magpiePlugin.config.enabled ? 'ok' : 'muted'}
               onClick={() => setSubView('magpie')}
             />
-          ) : null}
-          {dovetPlugin ? (
-            <>
-              {magpiePlugin ? <SettingsDivider /> : null}
-              <SettingsNavRow
-                icon={<IconDovet size={15} />}
-                title={isEn ? 'Dovet Cross-Device Relay' : 'Dovet 跨端互传插件'}
-                detail={isEn ? 'Transfer finished deliverables and media between phone and PC' : '跨设备收发最终成品文件、截图与手机分享素材'}
-                value={dovetPlugin.config.enabled ? (isEn ? 'Enabled' : '已启用') : (isEn ? 'Off' : '未启用')}
-                badgeTone={dovetPlugin.config.enabled ? 'ok' : 'muted'}
-                onClick={() => setSubView('dovet')}
-              />
-            </>
-          ) : null}
-        </SettingsSection>
-      ) : null}
+          </>
+        ) : null}
+        {dovetPlugin ? (
+          <>
+            <SettingsDivider />
+            <SettingsNavRow
+              icon={<IconDovet size={15} />}
+              title={isEn ? 'Dovet Cross-Device Relay' : 'Dovet 跨端互传插件'}
+              detail={isEn ? 'Transfer finished deliverables and media between phone and PC' : '跨设备收发最终成品文件、截图与手机分享素材'}
+              value={dovetPlugin.config.enabled ? (isEn ? 'Enabled' : '已启用') : (isEn ? 'Off' : '未启用')}
+              badgeTone={dovetPlugin.config.enabled ? 'ok' : 'muted'}
+              onClick={() => setSubView('dovet')}
+            />
+          </>
+        ) : null}
+      </SettingsSection>
     </div>
   );
 }

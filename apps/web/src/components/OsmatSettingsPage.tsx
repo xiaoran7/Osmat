@@ -69,6 +69,7 @@ export interface OsmatSettingsPageProps {
   remoteDesktop?: RemoteDesktopStore;
   onOpenDovetStage?: () => void;
   onOpenLocalSession?: (sessionId: string) => void;
+  onOpenShortcuts?: () => void;
   isMobile?: boolean;
   inTauriHost?: boolean;
   themeMode: OsmatThemeMode;
@@ -98,6 +99,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
   remoteDesktop,
   onOpenDovetStage,
   onOpenLocalSession,
+  onOpenShortcuts,
   isMobile = false,
   inTauriHost = isTauriDesktopHost(),
   themeMode,
@@ -300,7 +302,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
               label: t.secChat,
               summary: isEn ? 'Thinking, Tools & Drafts' : '思考过程 · 工具合并 · 草稿',
               icon: <IconChat size={16} />,
-              keywords: `${t.secChat} steer queue reasoning 思考过程 tool 工具合并 draft 草稿 代码换行`,
+              keywords: `${t.secChat} steer queue reasoning 思考过程 tool 工具合并 draft 草稿 代码换行 shortcuts 快捷键 keyboard 键盘`,
             },
             {
               id: 'notifications',
@@ -346,16 +348,16 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
       {
         id: 'plugins',
         label: isEn ? 'Runner, Devices & Plugins' : '执行器、跨端与插件',
-        summary: isEn ? 'Runner · Cross-Device · Dovet' : 'osmat-runner · 跨端互控 · 插件',
+        summary: isEn ? 'Runner · Local MCP · Plugins' : 'osmat-runner · 本地 MCP · 插件',
         icon: <IconPlugins size={16} />,
-        keywords: 'plugin 插件 magpie dovet runner osmat-runner 跨端 远程操控 手机操控电脑 电脑操控手机 定时任务 schedule cron 自动化 本机电脑状态 cpu 内存 磁盘 硬件 窗口巡检',
+        keywords: 'plugin 插件 mcp local_mcp mcp.json 本地 magpie dovet runner osmat-runner 跨端 远程操控 手机操控电脑 电脑操控手机 定时任务 schedule cron 自动化 本机电脑状态 cpu 内存 磁盘 硬件 窗口巡检',
       },
       {
         id: 'chat',
         label: t.secChat,
         summary: isEn ? 'Thinking, Tools & Skills' : '思考过程 · 工具合并 · 技能',
         icon: <IconChat size={16} />,
-        keywords: `${t.secChat} steer queue reasoning 思考过程 tool 工具合并 上下文 压缩 compact context 技能 skills .osmat 配置 目录 代码换行`,
+        keywords: `${t.secChat} steer queue reasoning 思考过程 tool 工具合并 上下文 压缩 compact context 技能 skills .osmat 配置 目录 代码换行 shortcuts 快捷键 keyboard 键盘`,
       },
       {
         id: 'notifications',
@@ -438,6 +440,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
               settingsOpen={isOpen}
               isMobile={isMobile}
               draftEndpoint={activeDraftEndpoint}
+              onOpenShortcuts={onOpenShortcuts}
             />
           );
         case 'notifications':
@@ -514,6 +517,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
             settingsOpen={isOpen}
             isMobile={isMobile}
             draftEndpoint={activeDraftEndpoint}
+            onOpenShortcuts={onOpenShortcuts}
           />
         );
       case 'notifications':

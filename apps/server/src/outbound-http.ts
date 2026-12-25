@@ -108,6 +108,8 @@ function toWebResponse(
         if (streamClosed) return;
         try {
           controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+          // Lets a slow reader hold back the sender instead of queueing without limit.
+          if ((controller.desiredSize ?? 0) <= 0) bodyStream.pause();
         } catch {
           streamClosed = true;
           signal?.removeEventListener('abort', onStreamAbort);
@@ -125,6 +127,9 @@ function toWebResponse(
         signal?.removeEventListener('abort', onStreamAbort);
         try { controller.error(err); } catch { /* closed */ }
       });
+    },
+    pull() {
+      bodyStream.resume();
     },
     cancel() {
       streamClosed = true;

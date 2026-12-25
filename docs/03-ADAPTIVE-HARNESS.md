@@ -27,6 +27,8 @@
 
 后两项接受模型编写的 `summary`、可选的 `goal`、`nextSteps` 和 `keepRecentTurns`。当前批次的工具全部返回后才应用。阈值压缩及溢出恢复只提交估算用量确实减少的检查点。提供方报告窗口溢出时最多重试一次。
 
+桌面检查点单独保留两类内容，多次压缩后仍然携带：`userRules` 是用户消息中带有"不要"、"必须"、"只允许"等措辞的原句，最多 12 条；`identifiers` 是早期对话里反引号或链接中的路径、分支、版本和网址，最多 16 个。两者由代码提取，不增加模型调用。超出上限时保留最近提到的内容，按措辞识别会漏掉没有这类词的要求。
+
 桌面沿 `parentId` 找到当前分支，基于最近的检查点和折叠记录还原模型输入。Android 在本地存储中追加检查点，超过每会话 160 条记录时，优先保留最近的摘要及完整对话轮次。回查范围受本地保留期限制。
 
 压缩时保留最初请求的前 220 个字符，以及最近 3 个工作站会话各自的最新状态和续读参数。重开时桌面按分支的原始工具记录恢复发现顺序，手机从最近的检查点和后续工具结果恢复。两端均按当前宿主提供的工具清单筛选。
@@ -42,6 +44,13 @@
 | Chat Completions | 保留工具调用 ID，按模型能力回传推理字段。 | 读取 `cached_tokens`，兼容 DeepSeek 的命中和未命中计数。 |
 | Gemini | 保留函数调用的思考签名，手机先发送同批函数结果再附截图。 | 使用 `cachedContentTokenCount` 和 `promptTokenCount`。 |
 
+## 中断与收尾
+
+以下行为适用于桌面运行循环的所有模式：
+
+- 模型开始输出后连接中断时，保留已收到的正文并继续下一轮，中断回复里的工具调用一律不执行。连续中断第 3 次时报错结束。提供方返回的错误和用户取消不续跑。续跑占用本次运行的轮数。
+- 委派的子任务在最后一轮收到写报告的提醒。没有报告时，回执标明 `INCOMPLETE` 并列出已执行的工具次数。
+
 ## 显式 OMO 模式与设备边界
 
 桌面可选 `omo-guarded` 或 `omo-dag`。前者启用编辑和完成检查，后者支持多模型任务依赖、并发配额与升级。Android 在显式 OMO 模式下启用重复调用限制和待办提醒。各项检查按模式、模型能力和设备场景启用。
@@ -52,6 +61,7 @@
 - `repeat-call-circuit-breaker` 在连续第三次收到同参调用时拦截执行。
 - `no-sleep-polling-guard` 拦截用 `sleep`、`Start-Sleep` 或本机 `ping` 实现的等待循环。
 - `boulder-todo-continuation` 提醒模型处理未完成的待办。
+- `announced-step-continuation` 在模型宣布下一步却没有调用工具时提醒继续，每次运行最多 2 次。仅桌面可用，`auto` 模式默认不启用。
 - `claim-receipt-verifier` 核对最近一次修改之后是否有验证成功的记录。
 - `multimodal-context-firewall` 根据模型的图像能力处理图片载荷。
 - `financial-checkout-fence` 联动设备层 `CashierHardFence`，遇到支付页时交给用户操作。
@@ -62,4 +72,4 @@
 
 ## 设计参考
 
-Osmat 独立实现了运行循环和工具协议。桌面参考 [Pi](https://github.com/earendil-works/pi) 的会话分支与压缩方式，以及 [Microsoft FreeHand](https://github.com/microsoft/FreeHand) 的模型自主决策与用量反馈。手机参考 [dsh-android-phone](https://github.com/Lovepeace-art/dsh-android-phone) 的读屏和操作工具。委派参考 [dsh-Go 的子代理和团队](https://github.com/ccch1mneyyy/dsh-Go/blob/main/docs/guide/zh/15-agents.md) 的独立上下文与任务回执。跨设备传输沿用 AgentHub Remote v3。
+Osmat 独立实现了运行循环和工具协议。桌面参考 [Pi](https://github.com/earendil-works/pi) 的会话分支与压缩方式，以及 [Microsoft FreeHand](https://github.com/microsoft/FreeHand) 的模型自主决策与用量反馈。手机参考 [dsh-android-phone](https://github.com/Lovepeace-art/dsh-android-phone) 的读屏和操作工具。检查点保留用户规则和标识符、中断续跑以及子任务报告轮次参考 [Alma](https://github.com/yetone/alma)（MIT）。委派参考 [dsh-Go 的子代理和团队](https://github.com/ccch1mneyyy/dsh-Go/blob/main/docs/guide/zh/15-agents.md) 的独立上下文与任务回执。跨设备传输沿用 AgentHub Remote v3。
