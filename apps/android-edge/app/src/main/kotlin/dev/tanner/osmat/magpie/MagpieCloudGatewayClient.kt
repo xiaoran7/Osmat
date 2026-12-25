@@ -307,7 +307,7 @@ class MagpieCloudGatewayClient(
             mapOf(
                 "hello" to Callable { executeRaw(validated, conn, "GET", "/api/hello", null, emptyMap(), 3_500) },
                 "limit" to Callable { executeRaw(validated, conn, "GET", "/v1/magpie/limit", null, emptyMap(), 3_500) },
-                "statusline" to Callable { executeRaw(validated, conn, "GET", "/v1/magpie/statusline?format=json", null, emptyMap(), 3_500) },
+                "statusline" to Callable { executeRaw(validated, conn, "GET", "/v1/magpie/statusline?format=json", null, emptyMap(), 3_500, allowPlainText = true) },
                 "models" to Callable {
                     executeRaw(
                         validated,
@@ -349,7 +349,7 @@ class MagpieCloudGatewayClient(
             put("heldKey", heldKey)
             if (hello.ok) parseObj(hello.bodyJson)?.let { put("hello", it) }
             if (limitObj != null) put("limit", limitObj)
-            if (statusline.ok) parseObj(statusline.bodyJson)?.let { put("statusline", it) }
+            if (statusline.ok) put("statusline", MagpiePayloadNormalizer.normalizeStatuslinePayload(json, statusline.bodyJson, statusline.rawText.ifBlank { statusline.bodyJson }))
             if (!reachable) {
                 put("error", errCode!!)
                 if (invalidResp) put("code", errCode)
@@ -463,8 +463,8 @@ class MagpieCloudGatewayClient(
             "trace" to "/v1/magpie/trace?limit=25",
             "mcp" to "/v1/magpie/mcp",
         )
-        val tasks = endpoints.mapValues { (_, path) ->
-            Callable { executeRaw(validated, eff, "GET", path, null, emptyMap(), 4_500) }
+        val tasks = endpoints.mapValues { (name, path) ->
+            Callable { executeRaw(validated, eff, "GET", path, null, emptyMap(), 4_500, allowPlainText = name == "statusline") }
         }
         val resMap = runConcurrentCalls(tasks, 6_000L)
         return MagpiePayloadNormalizer.buildDashboardSnapshot(json, resMap, validated.baseUrl, enabled, normWin)
@@ -539,11 +539,12 @@ class MagpieCloudGatewayClient(
         bodyJson: String? = null,
         extraHeaders: Map<String, String> = emptyMap(),
         timeoutMs: Int = 8_000,
+        allowPlainText: Boolean = false,
     ): GatewayCallResult {
         val eff = resolveEffectiveConnection()
         val validated = validateEndpoint(eff.baseUrl, eff.cfClientId.isNotBlank() || eff.cfClientSecret.isNotBlank())
             ?: return invalidEndpointResult(eff.baseUrl)
-        return executeRaw(validated, eff, method, upstreamPath, bodyJson, extraHeaders, timeoutMs)
+        return executeRaw(validated, eff, method, upstreamPath, bodyJson, extraHeaders, timeoutMs, allowPlainText = allowPlainText)
     }
 
     private fun runConcurrentCalls(
@@ -579,6 +580,7 @@ class MagpieCloudGatewayClient(
         extraHeaders: Map<String, String>,
         timeoutMs: Int,
         omitBearerAuth: Boolean = false,
+        allowPlainText: Boolean = false,
     ): GatewayCallResult {
         var conn: HttpURLConnection? = null
         var shouldDisconnect = false
@@ -618,7 +620,7 @@ class MagpieCloudGatewayClient(
             val ok = code in 200..299
             if (ok) {
                 val allowMcpSse = extraHeaders["Accept"]?.contains("text/event-stream", ignoreCase = true) == true
-                MagpiePayloadNormalizer.validateSuccessBody(json, rawText, conn.contentType.orEmpty(), allowMcpSse)
+                MagpiePayloadNormalizer.validateSuccessBody(json, rawText, conn.contentType.orEmpty(), allowMcpSse, allowPlainText)
                     ?.let { return it }
                 return GatewayCallResult(ok = true, status = code, bodyJson = rawText, rawText = rawText)
             }

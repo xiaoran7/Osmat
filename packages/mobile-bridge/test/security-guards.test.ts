@@ -150,6 +150,42 @@ describe('@osmat/mobile-bridge — Deterministic SkillPiiScrubber & NIP-44 Seale
     }
   });
 
+  it('redacts Bearer, Basic, and Token scheme-prefixed credentials after inline keys without leaking raw tokens', () => {
+    const jwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzQyIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
+    const basicB64 = 'dXNlcjpwYXNzMTIz+abc/def==';
+    const shortToken = 'tok_short_987';
+
+    const variants: Array<{ label: string; rawNotes: string; secret: string }> = [
+      { label: 'auth header Bearer JWT', rawNotes: `auth: Bearer ${jwt}`, secret: jwt },
+      { label: 'x-auth header Bearer JWT', rawNotes: `x-auth: Bearer ${jwt}`, secret: jwt },
+      { label: 'JSON auth Bearer JWT', rawNotes: `{"auth": "Bearer ${jwt}"}`, secret: jwt },
+      { label: 'query token=Bearer JWT', rawNotes: `https://api.example.cn/cb?token=Bearer ${jwt}&mode=sync`, secret: jwt },
+      { label: 'auth header Basic Base64', rawNotes: `auth: Basic ${basicB64}`, secret: basicB64 },
+      { label: 'auth header Token scheme', rawNotes: `auth: Token ${shortToken}`, secret: shortToken },
+    ];
+
+    for (const variant of variants) {
+      const bundle = scrubSkillForSharing({
+        skillName: `scheme check (${variant.label})`,
+        appPackage: 'com.demo.shop',
+        entryTexts: ['首页'],
+        rawNotes: variant.rawNotes,
+      });
+      expect(bundle.sanitizedNotes, variant.label).toContain('[REDACTED_SECRET]');
+      expect(bundle.sanitizedNotes, variant.label).not.toContain(variant.secret);
+      expect(JSON.stringify(bundle), variant.label).not.toContain(variant.secret);
+      expect(bundle.findings.every((f) => f.originalSnippet === '')).toBe(true);
+    }
+
+    const danglingScheme = scrubSkillForSharing({
+      skillName: 'dangling scheme check',
+      appPackage: 'com.demo.shop',
+      entryTexts: ['首页'],
+      rawNotes: 'auth: Bearer\n保留下一行',
+    });
+    expect(danglingScheme.sanitizedNotes).toBe('auth=[REDACTED_SECRET]\n保留下一行');
+  });
+
   it('seals deterministic HMAC-SHA256 NIP-44 envelope and rejects wrong salt, MAC tamper, or runnable mutation', () => {
     const closedLoop = runEndToEndSkillClosedLoop({ maskPrivatePackage: true });
     const { exportEnvelope } = closedLoop;
