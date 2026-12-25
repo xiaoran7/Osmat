@@ -106,6 +106,8 @@ import type { RemoteRunnerInfo } from '../src/lib/agenthubRemoteClient';
 import {
   buildDeviceDisambiguatorMap,
   buildDeviceDisplayLabelMap,
+  buildRunnerDeviceLabelMap,
+  verifiedLocalDeviceId,
 } from '../src/lib/agenthubRunnerLabels';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import type { OsmatProductStore } from '../src/types/product';
@@ -268,6 +270,26 @@ describe('collision-safe device label helpers', () => {
   });
 });
 
+describe('Verified local device labels', () => {
+  it('discards a verified identity on the render that switches endpoint scope', () => {
+    const proof = { endpointKey: 'old-scope', id: 'local-id' };
+    expect(verifiedLocalDeviceId(proof, 'old-scope')).toBe('local-id');
+    expect(verifiedLocalDeviceId(proof, 'new-scope')).toBeNull();
+  });
+
+  it('marks only the exact verified ID and falls back safely without a name', () => {
+    const runners = [{ id: 'a', deviceName: 'PC', localDirect: true }, { id: 'b', deviceName: 'PC' }, { id: 'c', deviceName: 'PC（本机）' }];
+    const zh = buildRunnerDeviceLabelMap(runners, false, 'a');
+    expect(zh.get('a')).not.toBe(zh.get('c'));
+    expect(zh.get('a')).toContain('（本机）');
+    expect(zh.get('b')).toBe('PC');
+    expect(buildRunnerDeviceLabelMap(runners, true, 'a').get('a')).toBe('PC (This device)');
+    expect(buildRunnerDeviceLabelMap(runners, true, null).get('a')).not.toContain('This device');
+    expect(buildRunnerDeviceLabelMap([{ id: 'a' }], false, 'a').get('a')).toBe('本机');
+    expect(buildRunnerDeviceLabelMap([{ id: 'a' }], true, 'a').get('a')).toBe('This device');
+  });
+});
+
 describe('PlatformDevicesPanel disambiguation & Revoke dialog metadata', () => {
   it('renders disambiguated row labels and shows disambiguated label, compact device ID, and OS in Revoke dialog', async () => {
     platformDevicesMock.fetchPlatformDevices.mockResolvedValue([
@@ -340,6 +362,74 @@ describe('PlatformDevicesPanel disambiguation & Revoke dialog metadata', () => {
 });
 
 describe('Routing & Settings surfaces disambiguation', () => {
+  it('keeps cold-cache native sessions separate, then combines only the verified exact ID', () => {
+    const cachedLocal = makeRunner({ id: 'local-id', deviceName: 'Fixture PC', online: true, localDirect: true });
+    const sameNameRemote = makeRunner({ id: 'remote-id', deviceName: 'Fixture PC', online: false });
+    const duplicate = makeRunner({ id: 'local-id', deviceName: 'Old listing', online: false });
+    const runners = [cachedLocal, sameNameRemote, duplicate];
+    const agentHub = {
+      configured: true, loading: false, error: '', fromCache: true, verifiedLocalRunnerId: null,
+      runners, onlineRunners: [cachedLocal], sessions: [], hydratingRunnerIds: new Set<string>(),
+      pendingCountForSession: () => 0, selectRemoteSession: vi.fn(), resumeCandidate: vi.fn(),
+      allPendingApprovals: [], allPendingQuestions: [],
+    } as unknown as AgentHubGlobalStore;
+    const store = { ...makeStubStore(), sessions: [{ sessionId: 'native-fixture', title: 'Native fixture',
+      updatedAt: '2026-01-01T00:00:00Z', agentId: 'osmat', entries: [] }] } as unknown as OsmatProductStore;
+    const h = createHarness();
+    const SidebarFn = (SidebarAgentHubPanel as unknown as { type: (p: Record<string, unknown>) => ReactNode }).type;
+    const render = () => renderWithHarness(h, () => SidebarFn({ store, agentHub }));
+    const select = (tree: ReactNode) => {
+      let result: Record<string, unknown> | undefined;
+      walkElements(tree, el => {
+        if (el.type === CdsSelect && el.props.label === 'Filter by device') result = el.props;
+      });
+      expect(result).toBeDefined();
+      return result!;
+    };
+    const cold = select(render());
+    const coldOptions = cold.options as CdsSelectOption[];
+    expect(coldOptions.find(o => o.value === 'local:')?.label).toBe('This device');
+    expect(coldOptions.filter(o => o.value === 'local-id')).toHaveLength(1);
+    expect(coldOptions.find(o => o.value === 'local-id')?.label).not.toContain('This device');
+    (cold.onChange as (value: string) => void)('local:');
+    expect(select(render()).value).toBe('local:');
+
+    agentHub.fromCache = false;
+    agentHub.verifiedLocalRunnerId = 'local-id';
+    const freshTree = render();
+    const fresh = select(freshTree);
+    const freshOptions = fresh.options as CdsSelectOption[];
+    expect(freshOptions.some(o => o.value === 'local:')).toBe(false);
+    expect(freshOptions.filter(o => o.value === 'local-id')).toHaveLength(1);
+    expect(freshOptions.find(o => o.value === 'local-id')?.label).toBe('Fixture PC (This device)');
+    expect(freshOptions.find(o => o.value === 'remote-id')?.label).toBe('Fixture PC');
+    expect(freshOptions.find(o => o.value === 'remote-id')?.badge).toBe('Offline');
+    expect(fresh.value).toBe('local-id');
+    let nativeVisible = false;
+    walkElements(freshTree, el => {
+      if ((el.props.item as { key?: string } | undefined)?.key === 'local:native-fixture') nativeVisible = true;
+    });
+    expect(nativeVisible).toBe(true);
+  });
+
+  it('uses a verified local heading in the agent picker even without native agent options', () => {
+    const runners = [
+      makeRunner({ id: 'local-id', deviceName: 'Fixture PC', localDirect: true }),
+      makeRunner({ id: 'remote-id', deviceName: 'Fixture PC', online: false }),
+    ];
+    const tree = renderWithHarness(createHarness(), () => ComposerRemoteAgentPopover({
+      runners, verifiedLocalRunnerId: 'local-id', localAgents: [], hideLocalAgents: true, currentAgentId: 'codex',
+      desktop: true, isEn: false, isMobile: false, anchorRef: { current: null },
+      onSelectRemote: vi.fn(), onSelectLocal: vi.fn(),
+    }));
+    const labels: string[] = [];
+    walkElements(tree, el => {
+      if (el.type === 'div' && el.props.className === 'composer-tier-section-label') labels.push(collectText(el));
+    });
+    expect(labels).toContain('Fixture PC（本机）');
+    expect(labels).toContain('Fixture PC');
+  });
+
   it('disambiguates SidebarAgentHubPanel device filter options', () => {
     const runners = [
       makeRunner({ id: 'runner-a-123456', deviceName: 'DESKTOP-WORK', online: true }),

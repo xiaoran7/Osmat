@@ -39,6 +39,7 @@ import {
   type HistoryRetryDecision,
 } from './agentHubHistory';
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
+import { verifiedLocalDeviceId } from '../lib/agenthubRunnerLabels';
 import { canReadLocalRunner, createSnapshotRequestRunner } from './agentHubSnapshot';
 import { resolveGatewaySnapshotFeedback } from './agentHubGatewayFeedback';
 import { createAuthPauseGuard, startAuthGuardedInterval, startAuthGuardedPoller } from '../lib/remoteStreamGuard';
@@ -102,6 +103,8 @@ export function useAgentHubStore(params: {
   const [sessions, setSessions] = useState<RemoteSessionInfo[]>(() => sanitizeColdCachedSessions(cached?.cachedAt, cached?.sessions));
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() => cached?.cachedAt ?? null);
   const [fromCache, setFromCache] = useState<boolean>(() => Boolean(cached));
+  const [verifiedLocalDevice, setVerifiedLocalDevice] = useState<{ endpointKey: string; id: string | null } | null>(null);
+  const verifiedLocalRunnerId = verifiedLocalDeviceId(verifiedLocalDevice, endpointKey);
   const [snapshotPartial, setSnapshotPartial] = useState<boolean>(false);
   const [activeTarget, setActiveTarget] = useState<ActiveRemoteTarget | null>(initial.changed ? null : initialTarget);
   const nativeIds = useMemo(() => new Set(params.native?.sessions.map(session => session.sessionId)), [params.native?.sessions]);
@@ -204,7 +207,7 @@ export function useAgentHubStore(params: {
     setGlobalApprovals({});
     setGlobalQuestions({});
     setOptimisticPrompts([]);
-    setFromCache(false);
+    setFromCache(false); setVerifiedLocalDevice(null);
     setSnapshotPartial(false);
     writeCache({ cachedAt: Date.now(), configured: false, cursor: 0, runners: [], sessions: [] });
   }, [writeCache]);
@@ -274,6 +277,7 @@ export function useAgentHubStore(params: {
       setConfigured(true);
       setLoading(false);
       setSnapshotPartial(Boolean(snap.gateway));
+      if (!snap.gateway && !snap.error) setVerifiedLocalDevice({ endpointKey, id: canReadLocalRunner() ? snap.runners.find(r => r.localDirect && r.online)?.id ?? null : null });
       const feedback = resolveGatewaySnapshotFeedback({
         gateway: snap.gateway, error: snap.error, currentBackoffAttempt: backoffAttemptRef.current,
         currentGlobalCursor: globalCursorRef.current, currentSnapshotCursor: snapshotCursorRef.current, incomingCursor: snap.cursor,
@@ -771,7 +775,7 @@ export function useAgentHubStore(params: {
   return useMemo<AgentHubGlobalStore>(() => ({
     queue, endpointKey, draftScope,
     configured, loading, hydratingRunnerIds, error, streamState, browserOnline: network.online, gatewayPhase, controlPhase,
-    lastSyncedAt, fromCache, snapshotPartial, runners: titledRunners, onlineRunners, sessions: hydratedSessions, activeTarget, activeSession, activeRunner,
+    lastSyncedAt, fromCache, verifiedLocalRunnerId, snapshotPartial, runners: titledRunners, onlineRunners, sessions: hydratedSessions, activeTarget, activeSession, activeRunner,
     activeItems, activeContext, activePlanSteps: activeFolded.planSteps, activeRetry: activeFolded.retry,
     activePendingApprovals, activeNativeCommands: activeFolded.nativeCommands,
     activePendingQuestions: allPendingQuestions.filter(q => q.runnerId === activeTarget?.runnerId && q.hubSessionId === activeTarget.hubSessionId),
@@ -787,7 +791,7 @@ export function useAgentHubStore(params: {
     answerQuestion: actions.answerQuestion, delegateOsmatToRunner: actions.delegateOsmatToRunner, pushToast,
   }), [
     queue, endpointKey, draftScope, actions, activeContext, activeFolded, activeItems, activePendingApprovals, activeRunner, activeSession, activeTarget,
-    allPendingApprovals, titledRunners, allPendingQuestions, clearRemoteTarget, configured, controlPhase, error, fromCache, snapshotPartial, gatewayPhase,
+    allPendingApprovals, titledRunners, allPendingQuestions, clearRemoteTarget, configured, controlPhase, error, fromCache, verifiedLocalRunnerId, snapshotPartial, gatewayPhase,
     hasPendingOptimisticPrompt, hydratedSessions, hydratingRunnerIds, lastSyncedAt, loading, loadingHistory, historyState, historyError, network.online, onlineRunners, switching,
     pendingCountForSession, pushToast, refreshActiveHistory, refreshSnapshot, selectRemoteSession, warmRemoteSession, streamState,
   ]);
