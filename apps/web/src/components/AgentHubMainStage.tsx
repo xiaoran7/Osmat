@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type UIEvent } from 'react';
 import { useI18n } from '../i18n/messages';
 import { codexDisplayItem } from '../lib/codexTranscript';
+import { buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import { splitThinkingContent } from '../lib/agenthubRemoteFold';
 import { stabilizeLiveProgressItems } from '../lib/remoteFoldLineage';
@@ -228,7 +229,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   };
 
   const resolvedRunner =
-    agentHub.activeRunner ?? agentHub.runners.find((r) => r.id === session.runnerId) ?? null;
+    agentHub.activeRunner ?? agentHub.runners?.find((r) => r.id === session.runnerId) ?? null;
   const composerDraftHandoffRef = useRef<ComposerDraftHandoff | null>(null);
   const control = useSessionControl(agentHub, session, stageVisible, isEn, composerDraftHandoffRef);
   const cmdBusy = agentHub.cmdBusy || control.pending;
@@ -338,7 +339,8 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     composerDraftHandoffRef.current?.addQuote?.(label, text);
   }, []);
 
-  const runnerLabel = resolvedRunner?.deviceName || session.runnerId;
+  const runnerLabel = buildRunnerDeviceLabelMap([...(agentHub.runners ?? []), ...(resolvedRunner?.id === session.runnerId ? [resolvedRunner] : [])],
+    isEn, agentHub.verifiedLocalRunnerId).get(session.runnerId) || session.runnerId;
   const sameDevice = resolvedRunner?.id === session.runnerId && resolvedRunner.localDirect && typeof window !== 'undefined' &&
     localPageUrl(new URL(resolveHubApiUrl('/'), window.location.href).href);
   const remoteLinks = useMemo(() => sameDevice ? null : { runnerId: session.runnerId, showPage: setPageUrl },

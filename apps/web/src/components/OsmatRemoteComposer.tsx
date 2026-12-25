@@ -519,7 +519,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
               </button>
               {openMenu === 'remote-agent' && (
                 <ComposerRemoteAgentPopover
-                  runners={agentHub?.runners ?? []} localAgents={store.agents} desktop={desktop}
+                  runners={agentHub?.runners ?? []} localAgents={store.agents} desktop={desktop} verifiedLocalRunnerId={agentHub?.verifiedLocalRunnerId}
                   hideLocalAgents={isPlatformGateway}
                   currentRunnerId={activeRemoteLaunch?.runnerId} currentAgentId={activeRemoteAgentId || store.selectedAgentId}
                   isEn={isEn} isMobile={isMobile} anchorRef={agentWrapRef} onClose={() => setOpenMenu(null)}
