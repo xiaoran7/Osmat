@@ -477,8 +477,18 @@ fn osmat_get_local_hub_token() -> String {
 }
 
 #[tauri::command]
-fn osmat_notify_desktop(app: AppHandle, title: String, body: String) -> bool {
-    desktop_actions::notify(&app, &title, &body).unwrap_or(false)
+fn osmat_notify_desktop(
+    app: AppHandle,
+    title: String,
+    body: String,
+    target: Option<desktop_actions::DesktopNotificationTarget>,
+) -> bool {
+    desktop_actions::notify(&app, &title, &body, target).unwrap_or(false)
+}
+
+#[tauri::command]
+fn osmat_take_pending_notification_target() -> Option<desktop_actions::DesktopNotificationTarget> {
+    desktop_actions::take_pending_notification_target()
 }
 
 #[tauri::command]
@@ -669,6 +679,7 @@ pub fn run_desktop_host() {
             osmat_ensure_local_hub,
             osmat_get_local_hub_token,
             osmat_notify_desktop,
+            osmat_take_pending_notification_target,
             desktop_actions::osmat_open_external,
             file_links::osmat_file_link,
             osmat_runner_status,
