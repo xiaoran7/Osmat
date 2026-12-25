@@ -21,6 +21,7 @@ import { rejectUntrustedOrigin } from './http-security.js';
 import { isRemoteWorkspaceId, type LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
 import { tryHandleLocalRunnerFsRoute } from './local-runner-fs.js';
 import { listOsmatSessionCandidates, withLocalClaudeEfforts } from './local-runner-merge.js';
+import { isSyntheticLocalRunnerId, syntheticRunnerUnavailableResult } from './local-runner-protocol.js';
 import type { ProductStore } from './product-store.js';
 import { readJsonFileSafe } from './product-store-io.js';
 import { discoverMagpieModelsReadOnly, hasSameUrlOrigin, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
@@ -37,6 +38,12 @@ function mergeProxyHeaders(
 ): Record<string, string> | undefined {
   if (!proxied.retryAfter) return extraHeaders;
   return { ...(extraHeaders ?? {}), 'Retry-After': proxied.retryAfter };
+}
+
+function sendSyntheticRunnerUnavailable(res: ServerResponse): true {
+  const unavailable = syntheticRunnerUnavailableResult();
+  if (!res.writableEnded) sendJson(res, unavailable.status, unavailable.body);
+  return true;
 }
 
 export interface AgentHubRouteContext {
@@ -571,17 +578,13 @@ export async function handleEmbeddedAgentHubRoute(
     if (cmdMatch) {
       const targetRunnerId = decodeURIComponent(cmdMatch[1]!);
       const body = await readJsonBody(req, 30_000, MAX_REMOTE_COMMAND_BYTES);
-      if (!localDirect) {
-        const proxied = await agentHubClient.proxyJson('POST', `${safePath}${forwardSearch}`, body);
-        sendJson(res, proxied.status, proxied.body, mergeProxyHeaders(proxied));
-        return true;
-      }
-      const direct = await localDirect.executeCommandDirect(targetRunnerId, body);
-      if (direct.handled) {
+      const direct = localDirect ? await localDirect.executeCommandDirect(targetRunnerId, body) : null;
+      if (direct?.handled) {
         sendJson(res, direct.status, direct.body);
         return true;
       }
-      const rawCmd = body.command as Record<string, unknown> | undefined;
+      if (isSyntheticLocalRunnerId(targetRunnerId)) return sendSyntheticRunnerUnavailable(res);
+      const rawCmd = localDirect ? (body.command as Record<string, unknown> | undefined) : undefined;
       if (rawCmd?.action === 'connect' && !isRemoteWorkspaceId(rawCmd.workspace_path)) {
         sendJson(res, 400, {
           ok: false,
@@ -605,11 +608,16 @@ export async function handleEmbeddedAgentHubRoute(
     }
 
     // Merge live local `osmat-runner` discovery (real-time running states) & models into `/hello`.
+    if (helloMatch && !localDirect && isSyntheticLocalRunnerId(decodeURIComponent(helloMatch[1]!))) {
+      return sendSyntheticRunnerUnavailable(res);
+    }
     if (helloMatch && localDirect) {
       const targetRunnerId = decodeURIComponent(helloMatch[1]!);
-      const localMatches = await localDirect.matchesLocalRunnerId(targetRunnerId);
+      const isSyntheticLocal = isSyntheticLocalRunnerId(targetRunnerId);
+      const localMatches = isSyntheticLocal || await localDirect.matchesLocalRunnerId(targetRunnerId);
+      const unavailable = isSyntheticLocal ? syntheticRunnerUnavailableResult() : null;
       const [proxied, osmatModels] = await Promise.all([
-        agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`),
+        unavailable ? Promise.resolve(unavailable) : agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`),
         resolveLiveOsmatModels(ctx),
         ...(localMatches ? [localDirect.fetchLiveSnapshot().catch(() => null)] : []),
       ]);
@@ -630,13 +638,17 @@ export async function handleEmbeddedAgentHubRoute(
         resolveEffectiveUpstreamBase(ctx.productStore.getSettings().upstreamBaseUrl || ctx.magpieUrl),
         osmatModels,
       ) : enriched.body;
-      sendJson(res, enriched.status, body, enriched.status === 429 ? mergeProxyHeaders(proxied) : undefined);
+      const proxyHeaders = enriched.status === 429 && 'retryAfter' in proxied ? mergeProxyHeaders(proxied) : undefined;
+      sendJson(res, enriched.status, body, proxyHeaders);
       return true;
     }
 
     // Local-First Session Detail: serve local osmat-runner in ~5ms before hitting Cloud.
     const detailMatch = method === 'GET' ? /^\/v3\/remote\/sessions\/([^/]+)\/([^/]+)$/.exec(safePath) : null;
     const gatewayHistory = reqUrl.searchParams.get('osmat_gateway') === '1';
+    if (detailMatch && !localDirect && isSyntheticLocalRunnerId(decodeURIComponent(detailMatch[1]!))) {
+      return sendSyntheticRunnerUnavailable(res);
+    }
     if (detailMatch && localDirect) {
       const targetRunnerId = decodeURIComponent(detailMatch[1]!);
       const targetHubId = decodeURIComponent(detailMatch[2]!);
@@ -653,6 +665,7 @@ export async function handleEmbeddedAgentHubRoute(
           }
         }
         if (clientAbort.signal.aborted) return true;
+        if (isSyntheticLocalRunnerId(targetRunnerId)) return sendSyntheticRunnerUnavailable(res);
         const proxied = await agentHubClient.proxyJson('GET', gatewayHistory ? safePath : `${safePath}${forwardSearch}`, undefined, { signal: clientAbort.signal });
         if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, proxied.status, proxied.body, mergeProxyHeaders(proxied));
         return true;
@@ -662,6 +675,10 @@ export async function handleEmbeddedAgentHubRoute(
     }
 
     // Local-First Events & Instant Conversation Snapshot: ~10-70ms loopback instead of waiting on Cloud replay.
+    if (method === 'GET' && safePath === '/v3/remote/events' && !localDirect) {
+      const reqRunner = reqUrl.searchParams.get('runner') ?? reqUrl.searchParams.get('runner_id') ?? '';
+      if (isSyntheticLocalRunnerId(reqRunner)) return sendSyntheticRunnerUnavailable(res);
+    }
     if (method === 'GET' && safePath === '/v3/remote/events' && localDirect) {
       const reqRunner = reqUrl.searchParams.get('runner') ?? reqUrl.searchParams.get('runner_id') ?? '';
       const reqHub = reqUrl.searchParams.get('hub') ?? reqUrl.searchParams.get('hub_session_id') ?? '';
@@ -705,6 +722,7 @@ export async function handleEmbeddedAgentHubRoute(
               localEvents.length > 0 ||
               localEv.body?.truncated === true ||
               afterCur > 0 ||
+              isSyntheticLocalRunnerId(reqRunner) ||
               !agentHubClient.getStatusSummary().configured
             ) {
               if (!res.writableEnded && !clientAbort.signal.aborted) sendJson(res, localEv.status, localEv.body);
@@ -714,6 +732,7 @@ export async function handleEmbeddedAgentHubRoute(
           }
         }
         if (clientAbort.signal.aborted) return true;
+        if (isSyntheticLocalRunnerId(reqRunner)) return sendSyntheticRunnerUnavailable(res);
         const cloudQs = new URLSearchParams(forwardSearch.startsWith('?') ? forwardSearch.slice(1) : forwardSearch);
         cloudQs.delete('provider'); cloudQs.delete('native_id'); cloudQs.delete('osmat_gateway');
         const cloudSearch = cloudQs.toString() ? `?${cloudQs.toString()}` : '';
