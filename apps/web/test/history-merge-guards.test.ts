@@ -7,10 +7,14 @@ import {
 import { historyFetchWindow } from '../src/state/agentHubDiff';
 import {
   mergeHistoryWithLiveEvents,
+  mergeStreamFrames,
   reconcileHistoryRefresh,
   type readRemoteHistory,
 } from '../src/state/agentHubHistory';
-import { shouldRejectRegressiveBackgroundSnapshot } from '../src/state/agentHubSnapshotGuard';
+import {
+  missingStreamContent,
+  shouldRejectRegressiveBackgroundSnapshot,
+} from '../src/state/agentHubSnapshotGuard';
 import type { CachedRemoteSessionEntry } from '../src/state/agentHubPreload';
 
 type HistoryReadResult = NonNullable<Awaited<ReturnType<typeof readRemoteHistory>>>;
@@ -491,5 +495,141 @@ describe('mergeHistoryWithLiveEvents trailing snapshot and empty fast-resume gua
     expect(percentile(r1aLatenciesMs, 0.95)).toBeLessThan(5);
     expect(percentile(r1bLatenciesMs, 0.5)).toBeLessThan(1);
     expect(percentile(r1bLatenciesMs, 0.95)).toBeLessThan(5);
+  });
+
+  it('rejects turnless delayed snapshots that only add a user message or tool after a live completed assistant reply', () => {
+    const baseItems = [
+      { kind: 'message', role: 'user', text: 'u1' },
+      { kind: 'message', role: 'assistant', text: 'a1' },
+    ];
+    const base = makeSnapshot(10, baseItems);
+    const liveReply = makeEvent(11, 'item/completed', {
+      item: { type: 'agentMessage', id: 'a2', text: 'a2' },
+    });
+    const live = [base, liveReply];
+    const liveWithoutId = [
+      base,
+      makeEvent(11, 'item/completed', { item: { type: 'agentMessage', text: 'a2' } }),
+    ];
+    const cached = makeCached([base], 10);
+
+    const delayedUserOnlySnapshot = makeSnapshot(12, [
+      ...baseItems,
+      { kind: 'message', role: 'user', text: 'u2' },
+    ]);
+    const delayedToolOnlySnapshot = makeSnapshot(12, [
+      ...baseItems,
+      { kind: 'tool', label: 'bash', text: 'ls' },
+    ]);
+
+    // Direct guard must reject both user-only and tool-only delayed snapshots (with or without item id)
+    expect(missingStreamContent(live, delayedUserOnlySnapshot)).toBe(true);
+    expect(missingStreamContent(liveWithoutId, delayedUserOnlySnapshot)).toBe(true);
+    expect(missingStreamContent(live, delayedToolOnlySnapshot)).toBe(true);
+
+    // HTTP refresh path must reject delayed user-only snapshot and preserve a2
+    expect(
+      mergeHistoryWithLiveEvents(makeHistoryResult([delayedUserOnlySnapshot], 12), cached, live),
+    ).toBeNull();
+    const reconciled = reconcileHistoryRefresh({
+      result: makeHistoryResult([delayedUserOnlySnapshot], 12),
+      cachedHit: cached,
+      liveEvents: live,
+      isBackground: false,
+      currentSession: undefined,
+      detailRequestedAt: 2_000,
+      runnerId: RUNNER_ID,
+    });
+    expect(reconciled.nextEvents).toBeNull();
+
+    // SSE replay path must skip delayed user-only snapshot and keep live a2
+    const sseMerged = mergeStreamFrames(cached, live, [delayedUserOnlySnapshot]);
+    expect(sseMerged).toEqual(live);
+    const folded = foldRemoteEvents(sseMerged, HUB_SESSION_ID).items;
+    expect(folded.some((item) => item.kind === 'assistant' && item.text === 'a2')).toBe(true);
+    expect(folded.some((item) => item.kind === 'user' && item.text === 'u2')).toBe(false);
+  });
+
+  it('accepts turnless snapshots when a new assistant reply arrives, including duplicate assistant text without stable IDs', () => {
+    const baseItems = [
+      { kind: 'message', role: 'user', text: 'u1' },
+      { kind: 'message', role: 'assistant', text: 'OK' },
+    ];
+    const base = makeSnapshot(10, baseItems);
+    const cached = makeCached([base], 10);
+
+    // Distinct new assistant reply advances normally on both HTTP and SSE paths
+    const liveDistinct = [
+      base,
+      makeEvent(11, 'item/completed', { item: { type: 'agentMessage', text: 'a2' } }),
+    ];
+    const advancedSnapshot = makeSnapshot(12, [
+      ...baseItems,
+      { kind: 'message', role: 'user', text: 'u2' },
+      { kind: 'message', role: 'assistant', text: 'a2' },
+    ]);
+    expect(missingStreamContent(liveDistinct, advancedSnapshot)).toBe(false);
+    expect(
+      mergeHistoryWithLiveEvents(makeHistoryResult([advancedSnapshot], 12), cached, liveDistinct)?.map((e) => e.cursor),
+    ).toEqual([12]);
+    const sseAdvanced = mergeStreamFrames(cached, liveDistinct, [advancedSnapshot]);
+    expect(sseAdvanced.at(-1)?.cursor).toBe(12);
+    const foldedAdvanced = foldRemoteEvents(sseAdvanced, HUB_SESSION_ID).items;
+    expect(foldedAdvanced.map((item) => [item.kind, item.text])).toEqual([
+      ['user', 'u1'],
+      ['assistant', 'OK'],
+      ['user', 'u2'],
+      ['assistant', 'a2'],
+    ]);
+
+    // Duplicate assistant text without stable IDs must not be misclassified as an old entry
+    const liveDuplicate = [
+      base,
+      makeEvent(11, 'item/completed', { item: { type: 'agentMessage', text: 'OK' } }),
+    ];
+    const duplicateAssistantSnapshot = makeSnapshot(12, [
+      ...baseItems,
+      { kind: 'message', role: 'user', text: 'u2' },
+      { kind: 'message', role: 'assistant', text: 'OK' },
+    ]);
+    expect(missingStreamContent(liveDuplicate, duplicateAssistantSnapshot)).toBe(false);
+
+    // Stale snapshot with only new user message after duplicate-text assistant reply is still rejected
+    const staleAfterDuplicate = makeSnapshot(12, [
+      ...baseItems,
+      { kind: 'message', role: 'user', text: 'u2' },
+    ]);
+    expect(missingStreamContent(liveDuplicate, staleAfterDuplicate)).toBe(true);
+  });
+
+  it('preserves turnless user-only and tool-only completion behavior when no assistant reply is unconfirmed', () => {
+    const baseItems = [
+      { kind: 'message', role: 'user', text: 'u1' },
+      { kind: 'message', role: 'assistant', text: 'a1' },
+    ];
+    const base = makeSnapshot(10, baseItems);
+
+    // Unconfirmed tail has only a completed userMessage: new user entry passes, tool-only is rejected
+    const liveUserOnly = [
+      base,
+      makeEvent(11, 'item/completed', { item: { type: 'userMessage', text: 'u2' } }),
+    ];
+    const snapshotWithUser = makeSnapshot(12, [
+      ...baseItems,
+      { kind: 'message', role: 'user', text: 'u2' },
+    ]);
+    const snapshotWithToolOnly = makeSnapshot(12, [
+      ...baseItems,
+      { kind: 'tool', label: 'bash', text: 'pwd' },
+    ]);
+    expect(missingStreamContent(liveUserOnly, snapshotWithUser)).toBe(false);
+    expect(missingStreamContent(liveUserOnly, snapshotWithToolOnly)).toBe(true);
+
+    // Unconfirmed tail has only a completed tool item: new tool entry passes
+    const liveToolOnly = [
+      base,
+      makeEvent(11, 'item/completed', { item: { type: 'commandExecution', command: 'pwd' } }),
+    ];
+    expect(missingStreamContent(liveToolOnly, snapshotWithToolOnly)).toBe(false);
   });
 });

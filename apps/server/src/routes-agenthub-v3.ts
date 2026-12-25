@@ -25,6 +25,7 @@ import {
   normalizeCommandReceiptResponse,
   syntheticRunnerUnavailableResult,
 } from './local-runner-protocol.js';
+import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import type { ProductStore } from './product-store.js';
 import { readJsonFileSafe } from './product-store-io.js';
 import {
@@ -59,6 +60,7 @@ export interface AgentHubRouteContext {
   crossDeviceBridge?: CrossDeviceBridge;
   productStore: ProductStore;
   store?: OsmatHubStore;
+  magpiePluginStore?: MagpiePluginStore;
   magpieUrl?: string;
   fetchImpl?: typeof fetch;
 }
@@ -77,7 +79,8 @@ async function resolveLiveOsmatModels(ctx: AgentHubRouteContext): Promise<Array<
       settings.upstreamBaseUrl.trim() && hasSameUrlOrigin(endpointBase, settings.upstreamBaseUrl),
     );
     const apiKey = (sameOriginWithSaved ? settings.upstreamApiKey : '') || 'magpie-osmat';
-    const discovered = await discoverMagpieModelsReadOnly(ctx.store, baseRaw, apiKey, ctx.fetchImpl);
+    const extraHeaders = ctx.magpiePluginStore?.modelHeaders(endpointBase);
+    const discovered = await discoverMagpieModelsReadOnly(ctx.store, baseRaw, apiKey, ctx.fetchImpl, { extraHeaders });
     if (!discovered.fallbackUsed && discovered.models.length > 0) {
       return discovered.models.map((m) => ({
         id: m.id,
@@ -530,11 +533,17 @@ export async function handleEmbeddedAgentHubRoute(
 
     // Merge live local `osmat-runner` status & bindings into `/v3/remote/sessions` (prefetch local in parallel with cloud).
     if (method === 'GET' && safePath === '/v3/remote/sessions' && localDirect) {
-      localDirect.prefetchLightSnapshot();
-      const proxied = await agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`);
-      const enriched = await localDirect.enrichRemoteSessionsResponse(proxied.status, proxied.body, false, proxied.retryAfterMs);
-      sendJson(res, enriched.status, enriched.body, enriched.status === 429 ? mergeProxyHeaders(proxied) : undefined);
-      return true;
+      return withClientAbort(res, async (signal) => {
+        if (signal.aborted) return true;
+        localDirect.prefetchLightSnapshot();
+        const proxied = await agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`, undefined, { signal });
+        if (signal.aborted) return true;
+        const enriched = await localDirect.enrichRemoteSessionsResponse(proxied.status, proxied.body, false, proxied.retryAfterMs);
+        if (!res.writableEnded && !res.destroyed && !signal.aborted) {
+          sendJson(res, enriched.status, enriched.body, enriched.status === 429 ? mergeProxyHeaders(proxied) : undefined);
+        }
+        return true;
+      });
     }
 
     // Merge live local `osmat-runner` discovery (real-time running states) & models into `/hello`.
@@ -543,34 +552,44 @@ export async function handleEmbeddedAgentHubRoute(
     }
     if (helloMatch && localDirect) {
       const targetRunnerId = decodeURIComponent(helloMatch[1]!);
-      const isSyntheticLocal = isSyntheticLocalRunnerId(targetRunnerId);
-      const localMatches = isSyntheticLocal || await localDirect.matchesLocalRunnerId(targetRunnerId);
-      const unavailable = isSyntheticLocal ? syntheticRunnerUnavailableResult() : null;
-      const proxyOpts = localMatches ? { timeoutMs: LOCAL_FALLBACK_CLOUD_TIMEOUT_MS, maxRetries: 0 } : undefined;
-      const [proxied, osmatModels] = await Promise.all([
-        unavailable ? Promise.resolve(unavailable) : agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`, undefined, proxyOpts),
-        resolveLiveOsmatModels(ctx),
-        ...(localMatches ? [localDirect.fetchLiveSnapshot().catch(() => null)] : []),
-      ]);
-      const retryAfterMs = 'retryAfterMs' in proxied ? proxied.retryAfterMs : undefined;
-      const enriched = await localDirect.enrichRemoteRunnerHelloResponse(
-        targetRunnerId, proxied.status, proxied.body, osmatModels, isSyntheticLocal, retryAfterMs,
-      );
-      const summary = agentHubClient.getStatusSummary();
-      const binding = summary.hasAuth
-        ? runnerSidecar.hasConfirmedBindingFor(summary.baseUrl, summary.authFingerprint)
-        : { bound: false, deviceId: null, boundGateway: null, routes: [] };
-      const local = (binding.bound && binding.deviceId === targetRunnerId) || await localDirect.matchesLocalRunnerId(targetRunnerId);
-      const body = local && enriched.status === 200 ? withLocalClaudeEfforts(
-        enriched.body,
-        readJsonFileSafe(join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'settings.json')),
-        resolveEffectiveUpstreamBase(ctx.productStore.getSettings().upstreamBaseUrl || ctx.magpieUrl),
-        osmatModels,
-      ) : enriched.body;
-      const proxyHeaders = (enriched.status === 429 || proxied.status === 429) && 'retryAfter' in proxied
-        ? mergeProxyHeaders(proxied) : undefined;
-      sendJson(res, enriched.status, body, proxyHeaders);
-      return true;
+      return withClientAbort(res, async (signal) => {
+        if (signal.aborted) return true;
+        const isSyntheticLocal = isSyntheticLocalRunnerId(targetRunnerId);
+        const localMatches = isSyntheticLocal || await localDirect.matchesLocalRunnerId(targetRunnerId);
+        if (signal.aborted) return true;
+        const unavailable = isSyntheticLocal ? syntheticRunnerUnavailableResult() : null;
+        const proxyOpts = localMatches
+          ? { timeoutMs: LOCAL_FALLBACK_CLOUD_TIMEOUT_MS, maxRetries: 0, signal }
+          : { signal };
+        const [proxied, osmatModels] = await Promise.all([
+          unavailable ? Promise.resolve(unavailable) : agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`, undefined, proxyOpts),
+          resolveLiveOsmatModels(ctx),
+          ...(localMatches ? [localDirect.fetchLiveSnapshot().catch(() => null)] : []),
+        ]);
+        if (signal.aborted) return true;
+        const retryAfterMs = 'retryAfterMs' in proxied ? proxied.retryAfterMs : undefined;
+        const enriched = await localDirect.enrichRemoteRunnerHelloResponse(
+          targetRunnerId, proxied.status, proxied.body, osmatModels, isSyntheticLocal, retryAfterMs,
+        );
+        if (signal.aborted) return true;
+        const summary = agentHubClient.getStatusSummary();
+        const binding = summary.hasAuth
+          ? runnerSidecar.hasConfirmedBindingFor(summary.baseUrl, summary.authFingerprint)
+          : { bound: false, deviceId: null, boundGateway: null, routes: [] };
+        const local = (binding.bound && binding.deviceId === targetRunnerId) || await localDirect.matchesLocalRunnerId(targetRunnerId);
+        const body = local && enriched.status === 200 ? withLocalClaudeEfforts(
+          enriched.body,
+          readJsonFileSafe(join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'settings.json')),
+          resolveEffectiveUpstreamBase(ctx.productStore.getSettings().upstreamBaseUrl || ctx.magpieUrl),
+          osmatModels,
+        ) : enriched.body;
+        const proxyHeaders = (enriched.status === 429 || proxied.status === 429) && 'retryAfter' in proxied
+          ? mergeProxyHeaders(proxied) : undefined;
+        if (!res.writableEnded && !res.destroyed && !signal.aborted) {
+          sendJson(res, enriched.status, body, proxyHeaders);
+        }
+        return true;
+      });
     }
 
     // Local-First Session Detail: serve local osmat-runner in ~5ms before hitting Cloud.
