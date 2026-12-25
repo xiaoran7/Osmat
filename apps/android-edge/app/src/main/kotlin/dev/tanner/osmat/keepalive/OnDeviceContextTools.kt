@@ -17,11 +17,15 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 private val PC_CONTROL_PERSIST_KEYS = listOf(
-    "ok", "runnerId", "hubSessionId", "cursor", "reset", "commandId", "status", "state", "code", "local",
+    "ok", "runnerId", "hubSessionId", "cursor", "reset", "has_more", "commandId", "status", "state", "code", "local",
     PcSessionContextSupport.PC_SESSION_ORIGIN_KEY, PcSessionContextSupport.PC_SESSION_AUTH_FP_KEY,
 )
 private val REPLY_PREVIEW_TEXT_KEYS = listOf("text", "content", "message")
 private val MEMORY_MANAGE_TOOL_RE = Regex("^(?:extra__)?memory_manage(?:__[a-z0-9_-]+)?$", RegexOption.IGNORE_CASE)
+private val TOOL_SEARCH_SEP_RE = Regex("[^\\p{L}\\p{N}]+")
+
+private fun tokenizeSearchText(text: String): List<String> =
+    text.lowercase().split(TOOL_SEARCH_SEP_RE).filter { it.isNotEmpty() }
 
 internal fun isMemoryManageToolName(toolName: String?): Boolean {
     val clean = toolName?.trim().orEmpty()
@@ -171,8 +175,30 @@ internal class OnDeviceContextTools(
         "phone_screen_observe", "phone_screen_act", "memory_manage", "tool_search", "context_checkpoint")
     val active = catalog.filterTo(mutableListOf()) { !minimal || it.name in core }
     private fun activate(query: String): List<AgentToolSpec> {
-        val matched = catalog.filter { tool ->
-            query == "*" || tool.name.contains(query, true) || tool.description.contains(query, true)
+        val trimmed = query.trim()
+        val matched = when {
+            trimmed == "*" -> catalog
+            trimmed.startsWith("select:", ignoreCase = true) -> {
+                val requested = trimmed.substring(7)
+                    .split(',')
+                    .map { it.trim().lowercase() }
+                    .filter { it.isNotEmpty() }
+                    .toSet()
+                if (requested.isEmpty()) emptyList()
+                else catalog.filter { it.name.lowercase() in requested }
+            }
+            else -> {
+                val queryTokens = tokenizeSearchText(trimmed)
+                if (queryTokens.isEmpty()) {
+                    emptyList()
+                } else {
+                    catalog.filter { tool ->
+                        if (tool.name.contains(trimmed, ignoreCase = true)) return@filter true
+                        val haystackTokens = tokenizeSearchText("${tool.name} ${tool.description}")
+                        queryTokens.all { token -> haystackTokens.any { it.contains(token) } }
+                    }
+                }
+            }
         }
         active.addAll(matched.filterNot { it in active })
         return matched

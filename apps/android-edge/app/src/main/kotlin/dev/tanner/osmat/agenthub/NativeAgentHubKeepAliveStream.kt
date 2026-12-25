@@ -81,6 +81,7 @@ class NativeAgentHubKeepAliveStream(
     private val upstreamConnecting = AtomicBoolean(false)
     private val initialConnectPending = AtomicBoolean(false)
     private val authPaused = AtomicBoolean(false)
+    private val redirectPaused = AtomicBoolean(false)
     private val networkAvailable = AtomicBoolean(true)
     private val reconnectCount = AtomicInteger(0)
     private val nextLocalSeq = AtomicLong(1L)
@@ -119,6 +120,8 @@ class NativeAgentHubKeepAliveStream(
     val isRunning: Boolean
         get() = running.get()
 
+    private fun isPaused(): Boolean = authPaused.get() || redirectPaused.get()
+
     fun telemetry(): KeepAliveTelemetry {
         val (count, bytes) = synchronized(ringLock) { ring.size to ringTotalBytes }
         return KeepAliveTelemetry(
@@ -130,7 +133,7 @@ class NativeAgentHubKeepAliveStream(
             reconnectCount = reconnectCount.get(),
             bufferedBytes = bytes,
             sessionGeneration = sessionGeneration.get(),
-            authPaused = authPaused.get(),
+            authPaused = isPaused(),
             networkAvailable = networkAvailable.get(),
         )
     }
@@ -139,6 +142,7 @@ class NativeAgentHubKeepAliveStream(
     fun start() {
         if (!running.compareAndSet(false, true)) return
         authPaused.set(false)
+        redirectPaused.set(false)
         initialConnectPending.set(true)
         workerThread = Thread({ runUpstreamLoop() }, "osmat-native-ah-sse").apply {
             isDaemon = true
@@ -172,11 +176,14 @@ class NativeAgentHubKeepAliveStream(
      */
     fun refreshConnection(clearBuffer: Boolean = false) {
         authPaused.set(false)
+        redirectPaused.set(false)
         if (clearBuffer) {
+            upstreamConnected.set(false)
             synchronized(ringLock) {
                 clearRingAndCursorsLocked()
+                sessionGeneration.incrementAndGet()
             }
-            bumpGenerationAndDisconnectClients()
+            disconnectClients()
         }
         if (running.get() && networkAvailable.get()) {
             initialConnectPending.set(true)
@@ -199,10 +206,12 @@ class NativeAgentHubKeepAliveStream(
             return
         }
         if (!prev) {
-            if (running.get()) initialConnectPending.set(true)
+            redirectPaused.set(false)
+            if (running.get() && !authPaused.get()) initialConnectPending.set(true)
             signalWake()
         } else if (forceRefresh) {
-            if (running.get()) initialConnectPending.set(true)
+            redirectPaused.set(false)
+            if (running.get() && !authPaused.get()) initialConnectPending.set(true)
             interruptUpstream()
         }
     }
@@ -227,11 +236,15 @@ class NativeAgentHubKeepAliveStream(
         signalWake()
     }
 
-    private fun bumpGenerationAndDisconnectClients() {
-        sessionGeneration.incrementAndGet()
+    private fun disconnectClients() {
         for (sub in subscribers) {
             runCatching { sub.onInvalidate() }
         }
+    }
+
+    private fun bumpGenerationAndDisconnectClients() {
+        sessionGeneration.incrementAndGet()
+        disconnectClients()
     }
 
     private fun clearRingOnlyLocked() {
@@ -271,7 +284,7 @@ class NativeAgentHubKeepAliveStream(
             while (
                 running.get() &&
                 !upstreamConnected.get() &&
-                !authPaused.get() &&
+                !isPaused() &&
                 networkAvailable.get() &&
                 (upstreamConnecting.get() || initialConnectPending.get())
             ) {
@@ -296,7 +309,7 @@ class NativeAgentHubKeepAliveStream(
         boundPort: Int,
         requestedEpoch: String? = null,
     ): Boolean {
-        if (!running.get() || authPaused.get() || !networkAvailable.get()) return false
+        if (!running.get() || isPaused() || !networkAvailable.get()) return false
         val cfg = configStore.getAgentHubConfig()
         val validated = AgentHubGatewayClient.validateBaseUrl(cfg.baseUrl) ?: return false
         val hasAuth = cfg.token.isNotBlank() || cfg.cookie.isNotBlank()
@@ -429,17 +442,23 @@ class NativeAgentHubKeepAliveStream(
         oldestRetainedCursor = oldestRetainedCursor,
     )
 
-    private fun recordAndBroadcast(upstreamId: String?, eventName: String?, wireBytes: ByteArray) {
+    private fun recordAndBroadcast(
+        upstreamId: String?,
+        eventName: String?,
+        wireBytes: ByteArray,
+        expectedGeneration: Long,
+    ): Boolean {
         val cleanId = upstreamId?.trim()?.takeIf { it.isNotEmpty() }
         val cursorVal = cleanId?.toLongOrNull()?.takeIf { it >= 0L }
-        val evt = BufferedSseEvent(
-            localSeq = nextLocalSeq.getAndIncrement(),
-            upstreamId = cleanId,
-            eventName = eventName,
-            wireBytes = wireBytes,
-            cursorValue = cursorVal,
-        )
-        synchronized(ringLock) {
+        val evt = synchronized(ringLock) {
+            if (sessionGeneration.get() != expectedGeneration) return false
+            val created = BufferedSseEvent(
+                localSeq = nextLocalSeq.getAndIncrement(),
+                upstreamId = cleanId,
+                eventName = eventName,
+                wireBytes = wireBytes,
+                cursorValue = cursorVal,
+            )
             if (cleanId != null) {
                 lastUpstreamEventId = cleanId
             }
@@ -464,7 +483,7 @@ class NativeAgentHubKeepAliveStream(
                     ringEvicted = true
                 }
                 if (wireBytes.size <= maxRingBytes && maxRingCapacity > 0) {
-                    ring.addLast(evt)
+                    ring.addLast(created)
                     ringTotalBytes += wireBytes.size
                     oldestRetainedCursor = ring.firstOrNull { it.cursorValue != null }?.cursorValue
                 } else {
@@ -472,10 +491,13 @@ class NativeAgentHubKeepAliveStream(
                     ringEvicted = true
                 }
             }
+            created
         }
+        if (sessionGeneration.get() != expectedGeneration) return false
         for (sub in subscribers) {
             runCatching { sub.onEvent(evt) }
         }
+        return true
     }
 
     private fun buildUpstreamStreamUrl(baseUrl: String): Pair<String, String?> {
@@ -497,7 +519,7 @@ class NativeAgentHubKeepAliveStream(
         var transientFailedRetries = 0
         while (running.get()) {
             val seqBefore = currentWakeSeq()
-            if (!networkAvailable.get() || authPaused.get()) {
+            if (!networkAvailable.get() || isPaused()) {
                 transientFailedRetries = 0
                 parkUpstreamLoop(0L, seqBefore)
                 backoffMs = INITIAL_BACKOFF_MS
@@ -514,6 +536,7 @@ class NativeAgentHubKeepAliveStream(
                 continue
             }
 
+            var loopGeneration = sessionGeneration.get()
             val (targetUrl, sentCursor) = buildUpstreamStreamUrl(validated.baseUrl)
             val hadCursorOrEpoch = sentCursor != null || lastReplayEpoch != null
             var conn: HttpURLConnection? = null
@@ -549,8 +572,14 @@ class NativeAgentHubKeepAliveStream(
                     transientDisconnectedSinceNanos = null
                     transientFailedRetries = 0
                     when (val directive = NativeAgentHubStreamPolicy.classifyNon2xx(code, retryAfterHeader)) {
-                        UpstreamHttpDirective.PauseAuthOrRedirect -> {
+                        UpstreamHttpDirective.PauseAuth -> {
                             authPaused.set(true)
+                            bumpGenerationAndDisconnectClients()
+                            signalConnectWaiters()
+                            continue
+                        }
+                        UpstreamHttpDirective.PauseRedirect -> {
+                            redirectPaused.set(true)
                             bumpGenerationAndDisconnectClients()
                             signalConnectWaiters()
                             continue
@@ -584,116 +613,94 @@ class NativeAgentHubKeepAliveStream(
                     }
                 }
 
+                val invalidSseErr = AgentHubResponseValidator.validateSseContentTypeErrorJson(conn.contentType)
+                if (invalidSseErr != null) {
+                    upstreamConnected.set(false)
+                    upstreamConnecting.set(false)
+                    initialConnectPending.set(false)
+                    runCatching { conn.disconnect() }
+                    activeConnection = null
+                    transientDisconnectedSinceNanos = null
+                    transientFailedRetries = 0
+                    bumpGenerationAndDisconnectClients()
+                    signalConnectWaiters()
+                    waitInterruptibly(jitteredDelay(backoffMs), seqBefore)
+                    backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
+                    continue
+                }
+
                 val epoch = conn.getHeaderField("x-agenthub-replay-epoch")?.trim()?.takeIf { it.isNotEmpty() }
                 var epochChanged = false
+                var staleGeneration = false
                 synchronized(ringLock) {
-                    val prevEpoch = lastReplayEpoch
-                    if (epoch != null && prevEpoch != null && prevEpoch != epoch) {
-                        clearRingAndCursorsLocked()
-                        lastReplayEpoch = epoch
-                        epochChanged = true
-                    } else if (epoch != null) {
-                        lastReplayEpoch = epoch
+                    if (sessionGeneration.get() != loopGeneration) {
+                        staleGeneration = true
+                    } else {
+                        val prevEpoch = lastReplayEpoch
+                        if (epoch != null && prevEpoch != null && prevEpoch != epoch) {
+                            clearRingAndCursorsLocked()
+                            lastReplayEpoch = epoch
+                            epochChanged = true
+                            loopGeneration = sessionGeneration.incrementAndGet()
+                        } else if (epoch != null) {
+                            lastReplayEpoch = epoch
+                        }
+                        if (sessionGeneration.get() == loopGeneration) {
+                            upstreamConnected.set(true)
+                        } else {
+                            staleGeneration = true
+                        }
                     }
                 }
+                if (staleGeneration) {
+                    continue
+                }
                 if (epochChanged) {
-                    bumpGenerationAndDisconnectClients()
+                    disconnectClients()
                 }
                 connectedAtMs = System.currentTimeMillis()
                 transientDisconnectedSinceNanos = null
                 transientFailedRetries = 0
-                upstreamConnected.set(true)
                 upstreamConnecting.set(false)
                 initialConnectPending.set(false)
                 signalConnectWaiters()
                 subscribers.forEach { it.onHeartbeat() }
 
                 BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).use { reader ->
-                    var blockBuf = StringBuilder(256)
-                    var curId: String? = null
-                    var curCursorComment: String? = null
-                    var curEvent: String? = null
-                    var hasDataOrEvent = false
-                    var hasCursorComment = false
-                    var blockOverflowed = false
-
-                    while (running.get()) {
-                        val line = reader.readLine() ?: break
-                        if (line.isEmpty()) {
-                            if (blockBuf.isNotEmpty() || blockOverflowed) {
-                                val effectiveId = curId?.takeIf { it.isNotBlank() } ?: curCursorComment
-                                if (blockOverflowed) {
-                                    receivedAnyFrame = true
-                                    synchronized(ringLock) {
-                                        if (effectiveId != null) {
-                                            lastUpstreamEventId = effectiveId
-                                            effectiveId.toLongOrNull()?.takeIf { it >= 0L }?.let { c ->
-                                                if (lastNumericCursor == null || c >= lastNumericCursor!!) lastNumericCursor = c
-                                            }
+                    NativeSseFrameReader.readFrames(
+                        reader = reader,
+                        isActive = { running.get() && sessionGeneration.get() == loopGeneration },
+                        onAnyFrame = { receivedAnyFrame = true },
+                        onOverflow = { effectiveId ->
+                            var active = false
+                            synchronized(ringLock) {
+                                if (sessionGeneration.get() == loopGeneration) {
+                                    active = true
+                                    if (effectiveId != null) {
+                                        lastUpstreamEventId = effectiveId
+                                        effectiveId.toLongOrNull()?.takeIf { it >= 0L }?.let { c ->
+                                            if (lastNumericCursor == null || c >= lastNumericCursor!!) lastNumericCursor = c
                                         }
-                                        clearRingOnlyLocked()
-                                        ringEvicted = true
                                     }
-                                    bumpGenerationAndDisconnectClients()
-                                } else if (hasDataOrEvent || hasCursorComment) {
-                                    blockBuf.append('\n')
-                                    receivedAnyFrame = true
-                                    val wireBytes = blockBuf.toString().toByteArray(StandardCharsets.UTF_8)
-                                    recordAndBroadcast(effectiveId, curEvent, wireBytes)
-                                }
-                                if (blockBuf.capacity() > MAX_BLOCK_BUF_CAPACITY) {
-                                    blockBuf = StringBuilder(256)
-                                } else {
-                                    blockBuf.setLength(0)
-                                }
-                                curId = null
-                                curCursorComment = null
-                                curEvent = null
-                                hasDataOrEvent = false
-                                hasCursorComment = false
-                                blockOverflowed = false
-                            }
-                            continue
-                        }
-                        if (line.startsWith(":")) {
-                            receivedAnyFrame = true
-                            val cStr = NativeAgentHubStreamPolicy.parseCursorComment(line)
-                            if (cStr != null) {
-                                curCursorComment = cStr
-                                hasCursorComment = true
-                                if (!blockOverflowed) {
-                                    if (blockBuf.length + line.length + 1 <= MAX_IN_FLIGHT_BLOCK_CHARS) {
-                                        blockBuf.append(line).append('\n')
-                                    } else {
-                                        blockOverflowed = true
-                                        blockBuf = StringBuilder(256)
-                                    }
+                                    clearRingOnlyLocked()
+                                    ringEvicted = true
+                                    loopGeneration = sessionGeneration.incrementAndGet()
                                 }
                             }
-                            continue
-                        }
-                        if (line.startsWith("id:")) {
-                            curId = line.substring(3).trim()
-                        } else if (line.startsWith("event:")) {
-                            curEvent = line.substring(6).trim()
-                            hasDataOrEvent = true
-                        } else if (line.startsWith("data:")) {
-                            hasDataOrEvent = true
-                        }
-                        if (!blockOverflowed) {
-                            if (blockBuf.length + line.length + 1 <= MAX_IN_FLIGHT_BLOCK_CHARS) {
-                                blockBuf.append(line).append('\n')
-                            } else {
-                                blockOverflowed = true
-                                blockBuf = StringBuilder(256)
-                            }
-                        }
-                    }
+                            if (active) disconnectClients()
+                            active
+                        },
+                        onFrame = { effectiveId, eventName, wireBytes ->
+                            recordAndBroadcast(effectiveId, eventName, wireBytes, loopGeneration)
+                        },
+                    )
                 }
             } catch (_: Exception) {
                 // Socket timeout, network switch, or refresh interruption -> reconnect cleanly
             } finally {
-                if (connectedAtMs > 0L && running.get() && networkAvailable.get() && !authPaused.get()) {
+                if (connectedAtMs > 0L && running.get() && networkAvailable.get() && !isPaused() &&
+                    sessionGeneration.get() == loopGeneration
+                ) {
                     transientDisconnectedSinceNanos = System.nanoTime()
                 }
                 upstreamConnected.set(false)
@@ -706,7 +713,7 @@ class NativeAgentHubKeepAliveStream(
 
             if (!running.get()) break
             reconnectCount.incrementAndGet()
-            if (networkAvailable.get() && !authPaused.get()) {
+            if (networkAvailable.get() && !isPaused()) {
                 val nowNanos = System.nanoTime()
                 if (connectedAtMs > 0L) {
                     transientFailedRetries = 0
@@ -759,8 +766,6 @@ class NativeAgentHubKeepAliveStream(
         const val DEFAULT_RING_CAPACITY = 512
         const val DEFAULT_MAX_RING_BYTES = 6 * 1024 * 1024
         const val DEFAULT_MAX_SINGLE_FRAME_BYTES = 512 * 1024
-        private const val MAX_BLOCK_BUF_CAPACITY = 64 * 1024
-        private const val MAX_IN_FLIGHT_BLOCK_CHARS = 4 * 1024 * 1024
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val INITIAL_CONNECT_WAIT_MS = 1_500L
         private const val INITIAL_BACKOFF_MS = 1_000L

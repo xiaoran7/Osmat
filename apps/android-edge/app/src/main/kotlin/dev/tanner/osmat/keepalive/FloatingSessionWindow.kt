@@ -140,6 +140,7 @@ internal class FloatingSessionWindow(
     }
 
     fun close() {
+        root.dismissImeAndResetPadding()
         if (browser.parent === root.content) root.content.removeView(browser)
         if (browser.parent == null) parent.addView(browser, originalLayout)
         if (root.isAttachedToWindow) manager.removeViewImmediate(root)

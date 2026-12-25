@@ -274,7 +274,7 @@ export async function fetchWakeSessionSummaries(
 ): Promise<PersistentChatSession[] | null> {
   if (connectionMode === 'server-hub') return fetchHubSessionSummaries();
   if (connectionMode !== 'android-standalone') return null;
-  const url = resolveHubApiUrl('/v1/sessions?summary=1');
+  const url = resolveHubApiUrl('/v1/sessions?includeArchived=1&summary=1');
   try {
     const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: AbortSignal.timeout(3_500) }));
     if (!res.ok || !(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) return null;
