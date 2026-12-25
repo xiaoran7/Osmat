@@ -173,7 +173,7 @@ describe('ComposerContextRing fold/compaction math and usage separation', () => 
     expect(summary.segments.find((s) => s.id === 'messages')!.tokens).toBe(730);
     expect(summary.usedTokens).toBe(3030);
 
-    // Post-compaction context_edit omitting a kept tool entry reduces reallocated toolsTokens
+    // Post-compaction context_edit omitting a kept tool entry reduces both toolsTokens and total usedTokens
     const withPostEdit: SessionTreeEntry[] = [
       ...baseEntries,
       {
@@ -186,8 +186,8 @@ describe('ComposerContextRing fold/compaction math and usage separation', () => 
       activeSession: { sessionId: 'sess-kept-edit', title: 'Kept Edit', entries: withPostEdit, activeLeafId: 'ce_post', todos: [] } as never,
     }), '');
     expect(editedSummary.segments.find((s) => s.id === 'tools')!.tokens).toBe(40);
-    expect(editedSummary.segments.find((s) => s.id === 'messages')!.tokens).toBe(990);
-    expect(editedSummary.usedTokens).toBe(3030);
+    expect(editedSummary.segments.find((s) => s.id === 'messages')!.tokens).toBe(730);
+    expect(editedSummary.usedTokens).toBe(2770);
 
     // Unknown firstKeptEntryId falls back to latestCompactionIdx + 1 with zero kept tool reallocation
     const unknownKeptEntries: SessionTreeEntry[] = [
@@ -204,6 +204,83 @@ describe('ComposerContextRing fold/compaction math and usage separation', () => 
     }), '');
     expect(unknownKeptSummary.segments.find((s) => s.id === 'tools')!.tokens).toBe(0);
     expect(unknownKeptSummary.segments.find((s) => s.id === 'messages')!.tokens).toBe(1030);
+  });
+
+  it('reduces total context on foldOnly compaction after full compaction while keeping full cutoff and tool split', () => {
+    const compiledPrompt = {
+      layers: [], combinedText: '', systemBlocks: [], totalTokens: 2000, stablePrefixHash: 'h-full-fold',
+      cachePrefixPreserved: true, compiledAt: '2026-12-25T00:00:00Z', activeSkillIds: [], activeToolNames: [],
+    };
+    const fullCompaction: CompactionPayload = {
+      trigger: 'threshold', goal: 'Continue work', constraints: [], done: ['Full summary'], inProgress: [],
+      keyDecisions: [], nextSteps: [], readFiles: [], modifiedFiles: [],
+      tokensBefore: 7000, tokensAfter: 3000, firstKeptEntryId: 'u2',
+    };
+    const foldedSummary = 'F'.repeat(76); // ceil(76 / 3.8) = 20 tokens
+    const foldOnlyCompaction: CompactionPayload = {
+      trigger: 'threshold', goal: 'Continue work', constraints: [], done: ['Full summary'], inProgress: [],
+      keyDecisions: [], nextSteps: [], readFiles: [], modifiedFiles: [],
+      tokensBefore: 3000, tokensAfter: 2220, firstKeptEntryId: 'u2', foldOnly: true,
+    };
+
+    const fullEntries: SessionTreeEntry[] = [
+      { id: 'u1', parentId: null, timestamp: '2026-12-25T00:00:00Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'Old', tokenEstimate: 500 },
+      { id: 'u2', parentId: 'u1', timestamp: '2026-12-25T00:01:00Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'Kept', tokenEstimate: 50 },
+      { id: 'tr1', parentId: 'u2', timestamp: '2026-12-25T00:01:01Z', kind: 'tool_result', harnessMode: 'pi-sovereign', toolName: 'exec_shell', content: 'X'.repeat(3000), tokenEstimate: 800 },
+      { id: 'c_full', parentId: 'tr1', timestamp: '2026-12-25T00:01:02Z', kind: 'compaction', harnessMode: 'pi-sovereign', content: 'Full summary', compaction: fullCompaction },
+    ];
+
+    const afterFull = computeContextUsageBreakdown(makeStore({
+      compiledPrompt,
+      activeSession: { sessionId: 'sess-full-fold', title: 'Full->Fold', entries: fullEntries, activeLeafId: 'c_full', todos: [] } as never,
+    }), '');
+    expect(afterFull.usedTokens).toBe(3000);
+    expect(afterFull.segments.find((s) => s.id === 'tools')!.tokens).toBe(800);
+    expect(afterFull.segments.find((s) => s.id === 'messages')!.tokens).toBe(200);
+
+    const chainedEntries: SessionTreeEntry[] = [
+      ...fullEntries,
+      {
+        id: 'ce_fold', parentId: 'c_full', timestamp: '2026-12-25T00:02:00Z', kind: 'context_edit', harnessMode: 'pi-sovereign',
+        contextEdit: { targetEntryId: 'tr1', action: 'fold', foldedSummary, savedTokens: 780 }, tokenEstimate: 0,
+      },
+      {
+        id: 'c_fold', parentId: 'ce_fold', timestamp: '2026-12-25T00:02:01Z', kind: 'compaction', harnessMode: 'pi-sovereign',
+        content: 'Fold checkpoint', compaction: foldOnlyCompaction,
+      },
+    ];
+
+    const afterFold = computeContextUsageBreakdown(makeStore({
+      compiledPrompt,
+      activeSession: { sessionId: 'sess-full-fold', title: 'Full->Fold', entries: chainedEntries, activeLeafId: 'c_fold', todos: [] } as never,
+    }), '');
+    expect(afterFold.usedTokens).toBe(2220);
+    expect(afterFold.segments.find((s) => s.id === 'tools')!.tokens).toBe(20);
+    expect(afterFold.segments.find((s) => s.id === 'messages')!.tokens).toBe(200);
+
+    // Entries appended between full and foldOnly, and after foldOnly, are counted accurately without double counting
+    const withIntermediateAndTrailing: SessionTreeEntry[] = [
+      ...fullEntries,
+      { id: 'u3', parentId: 'c_full', timestamp: '2026-12-25T00:01:30Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'Mid', tokenEstimate: 100 },
+      { id: 'tr2', parentId: 'u3', timestamp: '2026-12-25T00:01:31Z', kind: 'tool_result', harnessMode: 'pi-sovereign', toolName: 'read_file', content: 'Mid tool', tokenEstimate: 300 },
+      {
+        id: 'ce_fold2', parentId: 'tr2', timestamp: '2026-12-25T00:02:00Z', kind: 'context_edit', harnessMode: 'pi-sovereign',
+        contextEdit: { targetEntryId: 'tr1', action: 'fold', foldedSummary, savedTokens: 780 }, tokenEstimate: 0,
+      },
+      {
+        id: 'c_fold2', parentId: 'ce_fold2', timestamp: '2026-12-25T00:02:01Z', kind: 'compaction', harnessMode: 'pi-sovereign',
+        content: 'Fold checkpoint', compaction: { ...foldOnlyCompaction, tokensAfter: 2620 },
+      },
+      { id: 'u4', parentId: 'c_fold2', timestamp: '2026-12-25T00:03:00Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'After', tokenEstimate: 40 },
+    ];
+    const afterTrailing = computeContextUsageBreakdown(makeStore({
+      compiledPrompt,
+      activeSession: { sessionId: 'sess-full-fold-mid', title: 'Full->Mid->Fold->After', entries: withIntermediateAndTrailing, activeLeafId: 'u4', todos: [] } as never,
+    }), '');
+    // compactedBase = 2620 - 2000 = 620; active tools before c_fold2 = tr1(20) + tr2(300) = 320; messages = 300 + u4(40) = 340
+    expect(afterTrailing.segments.find((s) => s.id === 'tools')!.tokens).toBe(320);
+    expect(afterTrailing.segments.find((s) => s.id === 'messages')!.tokens).toBe(340);
+    expect(afterTrailing.usedTokens).toBe(2660);
   });
 
   it('clamps memory deduction to compiledTotal without a 40% cap for high-memory prompts', () => {
