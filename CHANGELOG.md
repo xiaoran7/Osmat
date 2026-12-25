@@ -15,6 +15,10 @@
   - 删除模型服务商配置前需确认，并提示已存密钥会一并删除及将切换到的配置。
   - Android 保存模型配置时，若已存配置因密钥库临时故障读不出来，则中止保存，不再覆盖掉已存密钥。
   - Gemini 预设的模型列表改为请求 `/v1beta/openai/models`；模型配置超过 32 个时返回明确错误，不再静默丢弃新配置。
+  - 多个会话同时等待审批时，每条审批只通知一次；后台会话的新审批不再漏报，切换会话也不再重复响铃。
+  - 隔离损坏的数据库时不再执行 checkpoint，保留 `-wal` 原始内容。
+  - 模型配置地址中内嵌的账号密码（`https://user:pass@host`）在服务端、Web 和 Android 三端统一去除，不再随模型配置保存，也不再下发或写入浏览器存储。
+  - Android 保存配置时先保存模型设置：保存失败时不再改动 AgentHub 登录状态。
   - 平台账号切换与缓存清理逻辑抽到 `apps/web/src/lib/platformAccountScope.ts`，`PlatformGatewayShell.tsx` 保持在 800 行以内。
 
 - 修复自托管 Web 网关模式登出、会话过期或切换账号/工作区时 `clearPlatformTenantCaches` 仅清理浏览器存储而遗留四个模块级内存缓存导致跨账号串台的问题：扩展 `clearPlatformTenantCaches`（`apps/web/src/lib/platformCacheReset.ts`）同步调用 `clearAgentHubInsightsCache`、`clearCachedRemoteSessionEvents`、`clearAllQuestionDrafts` 与 `disconnectArchiveSync`（并补齐 `archivedSessionsStore` 遗留作用域内存缓存清理，同时保留 `osmat.v24.ui-prefs`/`osmat-theme`/侧栏布局偏好）；在 `PlatformGatewayShell` 追踪租户作用域切换并在 `account` 由非空转为 `null` 的卸载后 `useEffect` 边沿兜底清理缓存，新增回归测试 `apps/web/test/platform-tenant-isolation.test.ts`。

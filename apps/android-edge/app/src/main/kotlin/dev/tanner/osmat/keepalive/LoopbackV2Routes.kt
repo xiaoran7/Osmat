@@ -466,6 +466,17 @@ internal class LoopbackV2Routes(
                     respond(400, """{"ok":false,"error":"too_many_model_profiles","message":"最多保存 ${GatewayModelProfiles.MAX_PROFILES} 个模型服务商配置，请先删除不用的配置"}""")
                     return true
                 }
+                // Runs first: it aborts when stored secrets are unreadable, before any AgentHub state changes.
+                configStore.saveGatewayConfig(
+                    apiBaseUrl = body["apiBaseUrl"].strOrNull(),
+                    apiKey = body["apiKey"].strOrNull(),
+                    wireProtocol = body["wireProtocol"].strOrNull(),
+                    defaultModel = body["defaultModel"].strOrNull(),
+                    startInstruction = body["startInstruction"].strOrNull(),
+                    clearApiKey = body["clearApiKey"].boolOrNull() == true,
+                    modelProfiles = profilePatches,
+                    activeModelProfileId = body["activeModelProfileId"].strOrNull(),
+                )
                 if (body.containsKey("agentHubBaseUrl") ||
                     body.containsKey("agentHubToken") ||
                     body.containsKey("agentHubCookie") ||
@@ -491,16 +502,7 @@ internal class LoopbackV2Routes(
                     }
                     nativeAgentHubStream?.refreshConnection(clearBuffer = true)
                 }
-                val saved = configStore.saveGatewayConfig(
-                    apiBaseUrl = body["apiBaseUrl"].strOrNull(),
-                    apiKey = body["apiKey"].strOrNull(),
-                    wireProtocol = body["wireProtocol"].strOrNull(),
-                    defaultModel = body["defaultModel"].strOrNull(),
-                    startInstruction = body["startInstruction"].strOrNull(),
-                    clearApiKey = body["clearApiKey"].boolOrNull() == true,
-                    modelProfiles = profilePatches,
-                    activeModelProfileId = body["activeModelProfileId"].strOrNull(),
-                ).toPublicJson()
+                val saved = configStore.getGatewayConfig().toPublicJson()
                 magpieClient?.clearDashboardCache()
                 respond(200, buildJsonObject { put("ok", true); put("config", saved); for ((k, v) in saved) put(k, v) }.toString())
                 return true
