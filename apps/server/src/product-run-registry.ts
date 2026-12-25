@@ -28,6 +28,9 @@ const FINISHED_RUN_TTL_MS = 60_000;
 const MAX_RECENT_FINISHED_RUNS = 32;
 export const MAX_RUN_BODY_BYTES = 32 * 1024 * 1024;
 
+/** Error of a run that another run in the same conversation replaced. */
+export const SUPERSEDED_IN_SESSION = 'Superseded by a new run in this session.';
+
 export class ProductRunRegistry {
   private readonly activeRuns = new Map<string, ActiveRunController>();
   private readonly activeRunsBySession = new Map<string, ActiveRunController>();
@@ -106,7 +109,7 @@ export class ProductRunRegistry {
     const cleanRunId = runId?.trim() || `run_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const priorSessionRun = this.activeRunsBySession.get(sessionId);
     if (priorSessionRun) {
-      this.terminateRunWithError(priorSessionRun, 'Superseded by a new run in this session.');
+      this.terminateRunWithError(priorSessionRun, SUPERSEDED_IN_SESSION);
     }
     const priorSameId = this.activeRuns.get(cleanRunId);
     if (priorSameId && priorSameId !== priorSessionRun) {
