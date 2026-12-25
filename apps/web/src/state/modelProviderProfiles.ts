@@ -62,6 +62,32 @@ export function hasSameProfileOrigin(urlA: string | undefined, urlB: string | un
   return Boolean(a && b && a === b);
 }
 
+export function normalizeProfileBaseUrl(rawUrl: string | undefined): string {
+  const cleaned = cleanBaseUrl(rawUrl);
+  if (!cleaned) return '';
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (!parsed.hostname) return '';
+    const origin = parsed.origin.toLowerCase();
+    if (!origin || origin === 'null') return '';
+    const pathname = parsed.pathname
+      .replace(/\/+$/, '')
+      .replace(/\/v1\/(?:models|chat\/completions|responses|messages)$/i, '/v1')
+      .replace(/(?<!\/openai)\/v1$/i, '')
+      .replace(/\/+$/, '');
+    return `${origin}${pathname}${parsed.search}`;
+  } catch {
+    return '';
+  }
+}
+
+export function hasSameProfileBaseUrl(urlA: string | undefined, urlB: string | undefined): boolean {
+  const a = normalizeProfileBaseUrl(urlA);
+  const b = normalizeProfileBaseUrl(urlB);
+  return Boolean(a && b && a === b);
+}
+
 export function resolveDraftProfileModels<T>(params: {
   isNewDraft: boolean;
   editingProfileId: string;
@@ -74,8 +100,10 @@ export function resolveDraftProfileModels<T>(params: {
   if (params.probedModels !== null) return params.probedModels;
   const isEditingActive = !params.isNewDraft && Boolean(params.editingProfileId) && params.editingProfileId === params.activeProfileId;
   if (!isEditingActive) return [];
-  if (params.editingProfileBaseUrl && !hasSameProfileOrigin(params.editingProfileBaseUrl, params.draftBaseUrl)) {
-    return [];
+  const savedRaw = (params.editingProfileBaseUrl ?? '').trim();
+  const draftRaw = params.draftBaseUrl.trim();
+  if (savedRaw || draftRaw) {
+    if (!hasSameProfileBaseUrl(savedRaw, draftRaw)) return [];
   }
   return params.storeModels;
 }

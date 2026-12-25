@@ -631,7 +631,7 @@ describe('Web model-fetch pipeline & toast deduplication (Issue #2)', () => {
     expect(nextEffort).toBe('high');
     expect(window.localStorage.getItem(composerKey('effort', 'osmat'))).toBe('high');
 
-    // 3) resolveDraftProfileModels isolates new, non-active, and origin-changed drafts from store.models
+    // 3) resolveDraftProfileModels isolates new, non-active, origin-changed, and same-origin path-changed drafts from store.models
     const storeModels = [{ id: 'openai/gpt-5.4' }];
     const probed = [{ id: 'deepseek/deepseek-r1' }];
     expect(resolveDraftProfileModels({
@@ -660,12 +660,50 @@ describe('Web model-fetch pipeline & toast deduplication (Issue #2)', () => {
       probedModels: null,
       storeModels,
     })).toEqual([]);
+    // Same origin but different API path must NOT reuse active catalog
+    expect(resolveDraftProfileModels({
+      isNewDraft: false,
+      editingProfileId: 'p1',
+      activeProfileId: 'p1',
+      editingProfileBaseUrl: 'https://example.invalid/catalog-a',
+      draftBaseUrl: 'https://example.invalid/catalog-b',
+      probedModels: null,
+      storeModels,
+    })).toEqual([]);
+    expect(resolveDraftProfileModels({
+      isNewDraft: false,
+      editingProfileId: 'p1',
+      activeProfileId: 'p1',
+      editingProfileBaseUrl: 'https://example.invalid/openai',
+      draftBaseUrl: 'https://example.invalid/openai/v1',
+      probedModels: null,
+      storeModels,
+    })).toEqual([]);
+    expect(resolveDraftProfileModels({
+      isNewDraft: false,
+      editingProfileId: 'p1',
+      activeProfileId: 'p1',
+      editingProfileBaseUrl: '',
+      draftBaseUrl: 'https://example.invalid/catalog-b',
+      probedModels: null,
+      storeModels,
+    })).toEqual([]);
+    // Equivalent normalized base URLs (trailing slash, host casing, default port, /v1 alias) keep storeModels
     expect(resolveDraftProfileModels({
       isNewDraft: false,
       editingProfileId: 'p1',
       activeProfileId: 'p1',
       editingProfileBaseUrl: 'https://api.openai.com/v1',
-      draftBaseUrl: 'https://api.openai.com/v1',
+      draftBaseUrl: 'https://API.OPENAI.COM:443/v1/',
+      probedModels: null,
+      storeModels,
+    })).toEqual(storeModels);
+    expect(resolveDraftProfileModels({
+      isNewDraft: false,
+      editingProfileId: 'p1',
+      activeProfileId: 'p1',
+      editingProfileBaseUrl: 'https://example.invalid/catalog-a',
+      draftBaseUrl: 'https://example.invalid/catalog-a/',
       probedModels: null,
       storeModels,
     })).toEqual(storeModels);
