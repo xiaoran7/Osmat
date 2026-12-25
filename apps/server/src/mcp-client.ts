@@ -19,6 +19,7 @@ import {
   deleteHttpSessionEntry,
   disposeLocalMcpPool,
   getHttpSessionPool,
+  getHttpSignatureVersion,
   getLocalMcpPoolStats,
   reconcileMcpPoolScope,
   setHttpSessionEntry,
@@ -551,15 +552,23 @@ async function invokeHttpMcp(
 
   const pool = getHttpSessionPool(fetchImpl);
   const key = buildMcpServerSignature(cfg);
+  const startEpoch = pool.epoch;
+  const startSigVersion = getHttpSignatureVersion(pool, key);
+  const isCallInvalidated = (): boolean =>
+    pool.epoch !== startEpoch || getHttpSignatureVersion(pool, key) !== startSigVersion;
   const teardown = (sid: string) => {
     void sendBoundedHttpSessionDelete(fn, cfg.url!, cfg.headers, sid, timeoutMs);
   };
 
   // Single-flight HTTP initialization decoupled from any individual caller's AbortSignal.
   const initializeSession = (): Promise<{ ok: boolean; session?: CachedHttpSession; error?: string }> => {
+    if (isCallInvalidated()) {
+      return Promise.resolve({ ok: false, error: `MCP HTTP session invalidated for "${cfg.name}".` });
+    }
     const existing = pool.inFlightInit.get(key);
     if (existing) return existing;
-    const startEpoch = pool.epoch;
+    const initEpoch = pool.epoch;
+    const initSigVersion = getHttpSignatureVersion(pool, key);
     let task!: Promise<{ ok: boolean; session?: CachedHttpSession; error?: string }>;
     task = (async () => {
       let activeSessionId: string | undefined;
@@ -585,7 +594,11 @@ async function invokeHttpMcp(
           if (activeSessionId) teardown(activeSessionId);
           return { ok: false, error: initialized.error };
         }
-        if (pool.epoch !== startEpoch || pool.inFlightInit.get(key) !== task) {
+        if (
+          pool.epoch !== initEpoch ||
+          getHttpSignatureVersion(pool, key) !== initSigVersion ||
+          pool.inFlightInit.get(key) !== task
+        ) {
           if (activeSessionId) teardown(activeSessionId);
           return { ok: false, error: `MCP HTTP session invalidated during initialization for "${cfg.name}".` };
         }
@@ -624,9 +637,12 @@ async function invokeHttpMcp(
       if (pool.sessions.get(key) === session) {
         deleteHttpSessionEntry(pool.sessions, key, false);
       }
-      if (usedWarmSession) {
+      if (usedWarmSession && !isCallInvalidated()) {
         const reinit = await awaitWithCallerAbort(initializeSession(), signal);
         if (!reinit.ok || !reinit.session) return { ok: false, error: reinit.error };
+        if (isCallInvalidated()) {
+          return { ok: false, error: `MCP HTTP session invalidated for "${cfg.name}".` };
+        }
         session = reinit.session;
         call = await postRpc({ jsonrpc: '2.0', id: session.nextId++, method, params }, session.sessionId, signal);
         if (!call.ok && call.status === 404 && session.sessionId && pool.sessions.get(key) === session) {

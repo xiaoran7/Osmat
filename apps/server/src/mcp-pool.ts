@@ -433,10 +433,15 @@ export interface HttpSessionPool {
   epoch: number;
   sessions: Map<string, CachedHttpSession>;
   inFlightInit: Map<string, Promise<{ ok: boolean; session?: CachedHttpSession; error?: string }>>;
+  signatureVersions: Map<string, number>;
 }
 
 function createHttpSessionPool(): HttpSessionPool {
-  return { epoch: 0, sessions: new Map(), inFlightInit: new Map() };
+  return { epoch: 0, sessions: new Map(), inFlightInit: new Map(), signatureVersions: new Map() };
+}
+
+export function getHttpSignatureVersion(pool: HttpSessionPool, key: string): number {
+  return pool.signatureVersions.get(key) ?? 0;
 }
 
 const defaultHttpSessionPool = createHttpSessionPool();
@@ -508,6 +513,13 @@ function clearHttpPool(pool: HttpSessionPool): void {
     deleteHttpSessionEntry(pool.sessions, key, true);
   }
   pool.inFlightInit.clear();
+  pool.signatureVersions.clear();
+}
+
+function evictHttpSignature(pool: HttpSessionPool, sig: string): void {
+  pool.signatureVersions.set(sig, (pool.signatureVersions.get(sig) ?? 0) + 1);
+  pool.inFlightInit.delete(sig);
+  deleteHttpSessionEntry(pool.sessions, sig, true);
 }
 
 function isSignatureReferenced(sig: string): boolean {
@@ -521,8 +533,7 @@ function evictSignatureFromPools(sig: string): void {
   const conn = stdioPool.get(sig);
   if (conn) conn.dispose();
 
-  defaultHttpSessionPool.inFlightInit.delete(sig);
-  deleteHttpSessionEntry(defaultHttpSessionPool.sessions, sig, true);
+  evictHttpSignature(defaultHttpSessionPool, sig);
 
   for (const ref of [...activeCustomPoolRefs]) {
     const pool = ref.deref();
@@ -530,8 +541,7 @@ function evictSignatureFromPools(sig: string): void {
       activeCustomPoolRefs.delete(ref);
       continue;
     }
-    pool.inFlightInit.delete(sig);
-    deleteHttpSessionEntry(pool.sessions, sig, true);
+    evictHttpSignature(pool, sig);
   }
 }
 

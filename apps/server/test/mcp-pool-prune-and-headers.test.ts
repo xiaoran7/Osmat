@@ -322,4 +322,94 @@ describe('MCP pool base-layer pruning and case-insensitive HTTP header merging',
       await srv.close();
     }
   });
+
+  it('does not re-initialize or re-pool an evicted HTTP signature when an in-flight warm call returns 404 after sibling scope eviction', async () => {
+    const root = makeTempDir('osmat-mcp-inflight-evict-');
+    const home = join(root, 'home');
+    const projA = join(root, 'proj-a');
+    const projB = join(root, 'proj-b');
+    mkdirSync(home, { recursive: true });
+    mkdirSync(join(projA, '.Osmat'), { recursive: true });
+    mkdirSync(join(projB, '.Osmat'), { recursive: true });
+
+    let initCalls = 0;
+    let toolCalls = 0;
+    const deletedSessions: string[] = [];
+    let notifyWarmCallStarted!: () => void;
+    const warmCallStarted = new Promise<void>((r) => { notifyWarmCallStarted = r; });
+    let releaseWarmCall!: () => void;
+    const warmCallGate = new Promise<void>((r) => { releaseWarmCall = r; });
+
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const headers = new Headers(init?.headers);
+      if (init?.method === 'DELETE') {
+        deletedSessions.push(headers.get('mcp-session-id') ?? '');
+        return new Response(null, { status: 204 });
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as { id?: number; method?: string };
+      if (body.method === 'initialize') {
+        initCalls += 1;
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } } }),
+          { status: 200, headers: { 'content-type': 'application/json', 'mcp-session-id': `mock-sid-${initCalls}` } },
+        );
+      }
+      if (body.method === 'notifications/initialized') {
+        return new Response(null, { status: 202 });
+      }
+      toolCalls += 1;
+      if (toolCalls === 1) {
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: 'warm-ok' }] } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      // Second call suspends in-flight on the warm session until sibling scope evicts & deletes it.
+      notifyWarmCallStarted();
+      await warmCallGate;
+      return new Response('session expired after delete', { status: 404 });
+    };
+
+    const mcpUrl = 'https://mcp.interleave.test/rpc';
+    writeFileSync(
+      join(home, 'mcp.json'),
+      JSON.stringify({ mcpServers: { globalHttp: { url: mcpUrl, headers: { Authorization: 'Bearer token-v1' } } } }),
+      'utf8',
+    );
+    writeFileSync(join(projA, '.Osmat', 'mcp.json'), JSON.stringify({ mcpServers: {} }), 'utf8');
+    writeFileSync(join(projB, '.Osmat', 'mcp.json'), JSON.stringify({ mcpServers: {} }), 'utf8');
+
+    const listA = loadLocalMcpServers({ osmatHomeDir: home, workspaceRoot: projA });
+    loadLocalMcpServers({ osmatHomeDir: home, workspaceRoot: projB });
+    const oldCfg = listA[0]!;
+
+    // 1. Warm up the pooled HTTP session with oldCfg (token-v1).
+    const first = await invokeLocalMcpServer(oldCfg, 'tools/call', { name: 'ping', arguments: {} }, { fetchImpl: mockFetch });
+    expect(first.ok).toBe(true);
+    expect(initCalls).toBe(1);
+    expect(getLocalMcpPoolStats(mockFetch)).toEqual({ stdioCount: 0, httpCount: 1 });
+
+    // 2. Start an in-flight warm call that suspends before receiving a response.
+    const inFlightCall = invokeLocalMcpServer(oldCfg, 'tools/call', { name: 'ping', arguments: {} }, { fetchImpl: mockFetch });
+    await warmCallStarted;
+
+    // 3. While suspended, disable/rotate the global config and reload in sibling Project B.
+    writeFileSync(
+      join(home, 'mcp.json'),
+      JSON.stringify({ mcpServers: { globalHttp: { url: mcpUrl, headers: { Authorization: 'Bearer token-v2' } } } }),
+      'utf8',
+    );
+    loadLocalMcpServers({ osmatHomeDir: home, workspaceRoot: projB });
+    expect(getLocalMcpPoolStats(mockFetch)).toEqual({ stdioCount: 0, httpCount: 0 });
+    await expect.poll(() => deletedSessions, { timeout: 2000 }).toEqual(['mock-sid-1']);
+
+    // 4. Release the suspended warm call with HTTP 404 -> must NOT re-initialize or re-pool oldCfg.
+    releaseWarmCall();
+    const res = await inFlightCall;
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('HTTP 404');
+    expect(initCalls).toBe(1);
+    expect(toolCalls).toBe(2);
+    expect(getLocalMcpPoolStats(mockFetch)).toEqual({ stdioCount: 0, httpCount: 0 });
+  });
 });
