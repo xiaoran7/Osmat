@@ -409,6 +409,10 @@ export function buildBgProcessToolsRuntime(options: {
       const cwd = typeof call.input.cwd === 'string' ? call.input.cwd : undefined;
       const error = options.shellError?.(command, cwd);
       if (error) return { ok: false, isError: true, content: JSON.stringify({ ok: false, error }) };
+      if (options.readonly) {
+        const readonlyError = 'BLOCKED (READONLY_MODE): Cannot start background processes in readonly mode.';
+        return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: readonlyError }) };
+      }
       const res = manager.startTask({
         workspaceRoot: options.workspaceRoot,
         command,

@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复只读协作模式下 `bg_process(action="stop")` 缺少只读守卫导致只读会话可终止同工作区写会话后台进程的问题（`apps/server/src/bg-process-manager.ts`）：在 `buildBgProcessToolsRuntime` 的 `stop` 分支前置 `options.readonly` 校验，返回与 `write_stdin` 一致的 `BLOCKED (READONLY_MODE)` 错误并保留只读 `list`/`logs`、写会话 `stop` 及服务端关闭回收语义；在 `apps/server/test/collab-shell.test.ts` 补齐运行时、HTTP `/v1/runs/stream` 与 ACP `session/prompt` 回归测试。
+- 修复只读协作模式下 `bg_process(action="start" | "stop")` 缺少完整只读守卫导致只读会话可拉起非变异长驻进程占满后台槽位或终止同工作区写会话后台进程的问题（`apps/server/src/bg-process-manager.ts`）：在 `buildBgProcessToolsRuntime` 的 `start`（`shellError` 之后）与 `stop` 分支补齐 `options.readonly` 校验，返回与 `write_stdin` 一致的 `BLOCKED (READONLY_MODE)` 错误并保留只读 `list`/`logs`、写会话 `start`/`stop`、破坏性 Git 优先拦截及服务端关闭回收语义；在 `apps/server/test/collab-shell.test.ts` 补齐运行时、HTTP `/v1/runs/stream` 与 ACP `session/prompt` 回归测试。
 - **整合并修复 7 个遗留 PR（#541、#555、#496、#503、#561、#420、#483）**：
   - 数据库损坏恢复后，未导入过的旧会话文件 `product-sessions.json` 不再在后续启动时被删除（`product-sqlite.ts` 以 `skipped` 标记区分"跳过"与"已迁移"）。
   - Android 仅在主密钥永久失效或损坏时重建密钥并清空密文；密钥库临时故障保留已存凭据。

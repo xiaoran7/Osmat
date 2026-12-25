@@ -116,6 +116,8 @@ it('isolates two workers by real root, including stdin, deleted directories and 
       expect((await call(b, action, first.taskId)).error).toContain('Unknown background taskId');
     }
     const reader = buildBgProcessToolsRuntime({ workspaceRoot: alias, manager, readonly: true });
+    expect((await call(reader, 'start')).error).toContain('READONLY_MODE');
+    expect((await call(a, 'list')).tasks.map((t: { taskId: string }) => t.taskId)).toEqual([first.taskId]);
     expect((await call(reader, 'write_stdin', first.taskId)).error).toContain('READONLY_MODE');
     expect((await call(reader, 'stop', first.taskId)).error).toContain('READONLY_MODE');
     expect((await call(reader, 'stop', 'bg_nonexistent')).error).toContain('READONLY_MODE');
@@ -255,7 +257,7 @@ it('propagates subdirectory cwd through RepoArbiter, /v1/arbiter/shell, exec_she
   }
 });
 
-it('blocks bg_process stop in readonly mode over HTTP and ACP without terminating live tasks', async () => {
+it('blocks bg_process start and stop in readonly mode over HTTP and ACP without spawning or terminating tasks', async () => {
   const workspaceDir = tempDir();
   const dataDir = tempDir();
   const started = manager.startTask({
@@ -273,12 +275,16 @@ it('blocks bg_process stop in readonly mode over HTTP and ACP without terminatin
       if (message.role === 'tool_result') results.set(message.toolCallId, message.content);
     }
     const done = results.size > 0;
-    const input = { action: 'stop', taskId };
+    const startInput = { action: 'start', command: `node -e "setTimeout(() => process.exit(), 30000)"` };
+    const stopInput = { action: 'stop', taskId };
     return {
       ok: true, protocolUsed: 'anthropic-messages', stopReason: done ? 'end_turn' : 'tool_use',
       thinking: '', text: done ? 'done' : '', resolvedModel: req.model.id, resolvedProvider: 'anthropic',
       ttftMs: 1, usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
-      toolCalls: done ? [] : [{ name: 'bg_process', id: 'stop_live', input, inputJson: JSON.stringify(input) }],
+      toolCalls: done ? [] : [
+        { name: 'bg_process', id: 'start_readonly', input: startInput, inputJson: JSON.stringify(startInput) },
+        { name: 'bg_process', id: 'stop_live', input: stopInput, inputJson: JSON.stringify(stopInput) },
+      ],
     };
   };
 
@@ -291,7 +297,7 @@ it('blocks bg_process stop in readonly mode over HTTP and ACP without terminatin
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        prompt: 'Stop background process',
+        prompt: 'Start and stop background processes',
         collabMode: 'readonly',
         modelId: 'anthropic/claude-opus-4-6',
         executionPlane: 'phone-direct-api',
@@ -300,7 +306,9 @@ it('blocks bg_process stop in readonly mode over HTTP and ACP without terminatin
       }),
     });
     await response.text();
+    expect(results.get('start_readonly'), 'HTTP readonly bg_process start').toContain('READONLY_MODE');
     expect(results.get('stop_live'), 'HTTP readonly bg_process stop').toContain('READONLY_MODE');
+    expect(manager.listTasks(workspaceDir).map((t) => t.taskId)).toEqual([taskId]);
     expect(manager.getLogs(taskId, 200, workspaceDir)).toMatchObject({ ok: true, task: { status: 'running' } });
     results.clear();
 
@@ -310,9 +318,11 @@ it('blocks bg_process stop in readonly mode over HTTP and ACP without terminatin
     await acp.handleRpcLine(JSON.stringify({
       id: 2,
       method: 'session/prompt',
-      params: { prompt: 'Stop background process', collabMode: 'readonly', sessionId },
+      params: { prompt: 'Start and stop background processes', collabMode: 'readonly', sessionId },
     }));
+    expect(results.get('start_readonly'), 'ACP readonly bg_process start').toContain('READONLY_MODE');
     expect(results.get('stop_live'), 'ACP readonly bg_process stop').toContain('READONLY_MODE');
+    expect(manager.listTasks(workspaceDir).map((t) => t.taskId)).toEqual([taskId]);
     expect(manager.getLogs(taskId, 200, workspaceDir)).toMatchObject({ ok: true, task: { status: 'running' } });
   } finally {
     await server.shutdown();
