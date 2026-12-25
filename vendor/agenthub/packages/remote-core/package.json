@@ -1,6 +1,6 @@
 {
   "name": "@xiaoran7/agenthub-remote-core",
-  "version": "2.8.79",
+  "version": "2.8.81",
   "description": "Zero-dependency headless Remote v3 protocol, resilient SSE transport, event folding, live turn progress, session preloader, chat viewport stage, and ACP contract core for AgentHub and compatible clients.",
   "author": "Tanner",
   "license": "MIT",

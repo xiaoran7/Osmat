@@ -149,7 +149,13 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
         );
         const blocks = sameItems && hit!.optsKey === optsKey
           ? hit!.blocks
-          : buildTurnRenderBlocks(turn.items, { mergeAdjacentTools, showReasoning, showToolActivity, isStreaming: isTailStreaming });
+          : buildTurnRenderBlocks(turn.items, {
+              mergeAdjacentTools,
+              showReasoning,
+              showToolActivity,
+              isStreaming: isTailStreaming,
+              previousBlocks: hit?.blocks,
+            });
         const cachedRetry = sameItems
           ? hit!.retryPayload
           : retryPayload(turn.items.find(item => item.kind === 'user'));
@@ -717,6 +723,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
           browserOnline={agentHub.browserOnline}
           desktopOccupied={desktopOccupied}
           canDeliverNow={canDeliverNow}
+          canRetryQueueHeadNow={!retryBlocked}
           canEnqueuePrompt={canEnqueuePrompt}
           writeBlockedReason={writeBlockedReason}
           canSteer={canSteer}

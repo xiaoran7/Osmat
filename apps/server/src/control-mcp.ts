@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { buildExtendedDeviceAndStateSchemas, dispatchDesktopTool } from '@osmat/harness';
-import { ControlBrowser, ControlBrowserError, browserTool } from './control-browser.js';
+import { ControlBrowser, ControlBrowserError, browserTool, browserUploadTool } from './control-browser.js';
 import { DesktopNativeBridge } from './desktop-bridge.js';
 import { createDesktopHandlers } from './production-executors.js';
 import { SERVER_VERSION } from './routes-v2.js';
@@ -17,6 +17,7 @@ const tools = [
   },
   ...buildExtendedDeviceAndStateSchemas().filter(tool => tool.name === 'desktop_inspect' || tool.name === 'desktop_act'),
   browserTool,
+  browserUploadTool,
 ];
 
 const driver = new DesktopNativeBridge();
@@ -66,6 +67,7 @@ async function call(name: string, input: Record<string, unknown>) {
     const { screenshotPngBase64, ...data } = await browser.run(input);
     return result(data, false, typeof screenshotPngBase64 === 'string' ? screenshotPngBase64 : undefined);
   }
+  if (name === 'browser_upload') return result(await browser.upload(input));
   if (name !== 'desktop_inspect' && name !== 'desktop_act') return result('Unknown tool', true);
   if (name === 'desktop_inspect') {
     if (typeof input.action !== 'string' || !['list_windows', 'inspect_uia', 'capture_window'].includes(input.action)) {

@@ -374,7 +374,8 @@ pub(crate) fn normalize_antigravity_records(records: &[Value]) -> Vec<Value> {
                 let trimmed_raw = raw.trim_start();
                 let (clean_out, failed) = clean_antigravity_tool_output(raw);
                 let clean_trimmed = clean_out.trim_start();
-                let starts_bg_marker = trimmed_raw.starts_with("Tool is running as a background task")
+                let starts_bg_marker = trimmed_raw
+                    .starts_with("Tool is running as a background task")
                     || clean_trimmed.starts_with("Tool is running as a background task");
                 let looks_like_tool_output =
                     trimmed_raw.starts_with("Created At:") || starts_bg_marker;

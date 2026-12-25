@@ -23,6 +23,7 @@ import {
   parseDirectSseBatch,
   reviveContentStreams,
   resolveLiveActivityLabelFromItems,
+  settledConversationItems,
   shouldShowLowerLiveShimmer,
   splitMarkdownBlocks,
   upsertSnapshotSessions,
@@ -30,8 +31,10 @@ import {
   validateAcpPluginManifest,
   validateAcpSessionUpdateNotification,
   type AgentPlugin,
+  type ConversationItem,
   type RemoteBinding,
   type RemoteCommand,
+  type RemoteCommandRecord,
   type RemoteEvent,
   type RemotePendingApproval,
   type RemotePendingQuestion,
@@ -729,4 +732,352 @@ test("formatOutputSpeed prefers measured decode speed and falls back to floor", 
 
   const empty = formatOutputSpeed({});
   assert.equal(empty.value, "--");
+});
+
+test("settledConversationItems early-returns without scanning events when no command awaits turn start", () => {
+  const items: ConversationItem[] = [
+    { id: "cmd-null", kind: "user", text: "pending" },
+    { id: "cmd-turn1", kind: "user", text: "turn 1" },
+    { id: "msg-1", kind: "assistant", text: "reply" },
+  ];
+  const makePromptCmd = (
+    id: string,
+    receipt: RemoteCommandRecord["receipt"],
+  ): RemoteCommandRecord => ({
+    command: {
+      client_cmd_id: id,
+      hub_session_id: "hub-1",
+      host_generation: "1",
+      command: { action: "send_prompt", text: "hi" },
+    },
+    receipt,
+  });
+  const nullReceiptCmd = makePromptCmd("cmd-null", null);
+  const acceptedTurn1Cmd = makePromptCmd("cmd-turn1", {
+    status: "accepted",
+    result: { turn: { id: "turn-1" } },
+  });
+
+  // 1. Empty commands: returns same items reference without touching events.
+  const throwingEvents = new Proxy([] as RemoteEvent[], {
+    get(_target, prop) {
+      if (prop === "length") throw new Error("events should not be scanned");
+      return undefined;
+    },
+  });
+  assert.equal(
+    settledConversationItems(items, throwingEvents, [], "turn-1"),
+    items,
+  );
+
+  // 2. Accepted command for a different turn (or activeTurnId === null): no event scan.
+  assert.equal(
+    settledConversationItems(
+      items,
+      throwingEvents,
+      [acceptedTurn1Cmd],
+      "turn-2",
+    ),
+    items,
+  );
+  assert.equal(
+    settledConversationItems(items, throwingEvents, [acceptedTurn1Cmd], null),
+    items,
+  );
+
+  // 3. Only receipt === null commands: filters without scanning events.
+  const nullOnly = settledConversationItems(
+    items,
+    throwingEvents,
+    [nullReceiptCmd],
+    "turn-1",
+  );
+  assert.deepEqual(
+    nullOnly.map((i) => i.id),
+    ["cmd-turn1", "msg-1"],
+  );
+
+  // 4. Mixed null-receipt + accepted active-turn command: scans events and filters both before turn starts.
+  const beforeStart = settledConversationItems(
+    items,
+    [],
+    [nullReceiptCmd, acceptedTurn1Cmd],
+    "turn-1",
+  );
+  assert.deepEqual(
+    beforeStart.map((i) => i.id),
+    ["msg-1"],
+  );
+
+  // 5. Once turn-1 appears after the latest non-empty history/snapshot, acceptedTurn1Cmd is settled.
+  const turnEvent: RemoteEvent = {
+    cursor: 1,
+    runner_id: "r1",
+    payload: {
+      type: "event",
+      event: {
+        hub_session_id: "hub-1",
+        kind: "item/agentMessage/delta",
+        raw: { params: { turnId: "turn-1", delta: "hi" } },
+      },
+    } as RemoteEvent["payload"],
+  };
+  assert.equal(
+    settledConversationItems(items, [turnEvent], [acceptedTurn1Cmd], "turn-1"),
+    items,
+  );
+
+  // 6. A newer non-empty history/snapshot resets seenTurnIds.
+  const snapshotEvent: RemoteEvent = {
+    cursor: 2,
+    runner_id: "r1",
+    payload: {
+      type: "event",
+      event: {
+        hub_session_id: "hub-1",
+        kind: "history/snapshot",
+        raw: { params: { items: [{ id: "h1" }] } },
+      },
+    } as RemoteEvent["payload"],
+  };
+  const afterSnapshot = settledConversationItems(
+    items,
+    [turnEvent, snapshotEvent],
+    [acceptedTurn1Cmd],
+    "turn-1",
+  );
+  assert.deepEqual(
+    afterSnapshot.map((i) => i.id),
+    ["cmd-null", "msg-1"],
+  );
+});
+
+test("parseDirectSseBatch rejects same-runner frames missing verified hub_session_id and falls back to binding.hub_session_id", () => {
+  const bindingB: RemoteBinding = {
+    hub_session_id: "hub-B",
+    provider_session_id: "prov-B",
+    workspace_path: "/repo",
+    host_generation: "gen-1",
+    control_connected: true,
+    execution_state: "running",
+    current_turn_id: "turn-B1",
+  };
+  const bindingA: RemoteBinding = {
+    hub_session_id: "hub-A",
+    provider_session_id: "prov-A",
+    workspace_path: "/repo",
+    host_generation: "gen-1",
+    control_connected: true,
+    execution_state: "running",
+    current_turn_id: "turn-A1",
+  };
+
+  // Same-runner event omitting top-level hub_session_id with binding.hub_session_id === "hub-B"
+  // and another omitting both top-level and binding hub_session_id must not leak into "hub-A".
+  const leaked = parseDirectSseBatch(
+    [
+      {
+        id: "4",
+        event: "remote",
+        data: JSON.stringify({
+          cursor: 4,
+          runner_id: "runner-1",
+          payload: {
+            type: "event",
+            event: {
+              kind: "turn/started",
+              binding: bindingB,
+              raw: { params: { turnId: "turn-B1" } },
+            },
+          },
+        }),
+      },
+      {
+        id: "5",
+        event: "remote",
+        data: JSON.stringify({
+          cursor: 5,
+          runner_id: "runner-1",
+          payload: {
+            type: "event",
+            event: {
+              kind: "item/agentMessage/delta",
+              raw: { params: { itemId: "m-unattributed", delta: "leak" } },
+            },
+          },
+        }),
+      },
+      {
+        id: "6",
+        event: "remote",
+        data: JSON.stringify({
+          cursor: 6,
+          runner_id: "runner-1",
+          payload: {
+            type: "receipt",
+            receipt: {
+              status: "accepted",
+              result: { binding: bindingB },
+            },
+          },
+        }),
+      },
+      {
+        id: "7",
+        event: "remote",
+        data: JSON.stringify({
+          cursor: 7,
+          runner_id: "runner-1",
+          payload: {
+            type: "receipt",
+            receipt: { status: "accepted" },
+          },
+        }),
+      },
+    ],
+    "runner-1",
+    "hub-A",
+  );
+  assert.equal(leaked.relevant, false);
+  assert.equal(leaked.needsDetailReconcile, false);
+  assert.equal(leaked.events.length, 0);
+  assert.equal(leaked.latestBinding, null);
+
+  // Same-runner frames omitting top-level hub_session_id whose binding matches "hub-A"
+  // are accepted via binding fallback, and runner-level frames remain handled.
+  const matched = parseDirectSseBatch(
+    [
+      {
+        id: "8",
+        event: "remote",
+        data: JSON.stringify({
+          cursor: 8,
+          runner_id: "runner-1",
+          payload: {
+            type: "event",
+            event: {
+              kind: "turn/started",
+              binding: bindingA,
+            },
+          },
+        }),
+      },
+      {
+        id: "9",
+        event: "remote",
+        data: JSON.stringify({
+          cursor: 9,
+          runner_id: "runner-1",
+          payload: {
+            type: "receipt",
+            receipt: {
+              status: "accepted",
+              result: { binding: bindingA },
+            },
+          },
+        }),
+      },
+      {
+        id: "10",
+        event: "remote",
+        data: JSON.stringify({
+          cursor: 10,
+          runner_id: "runner-1",
+          payload: { type: "ready", pending_approvals: [] },
+        }),
+      },
+      {
+        id: "11",
+        event: "remote",
+        data: JSON.stringify({
+          cursor: 11,
+          runner_id: "runner-1",
+          payload: { type: "session_detached", hub_session_id: "hub-A" },
+        }),
+      },
+    ],
+    "runner-1",
+    "hub-A",
+  );
+  assert.equal(matched.relevant, true);
+  assert.equal(matched.needsDetailReconcile, true);
+  assert.equal(matched.latestBinding?.hub_session_id, "hub-A");
+  assert.deepEqual(
+    matched.events.map((ev) => ev.cursor),
+    [8, 9, 10],
+  );
+});
+
+test("upsertSnapshotSessions rejects stale host_generation overwrites and applies host_generation transitions", () => {
+  const gen2Idle: RemoteBinding = {
+    hub_session_id: "hub-A",
+    provider_session_id: "native-A",
+    workspace_path: "ws-alpha",
+    host_generation: "gen-2",
+    control_connected: true,
+    execution_state: "idle",
+    current_turn_id: null,
+  };
+  const gen1Running: RemoteBinding = {
+    ...gen2Idle,
+    host_generation: "gen-1",
+    execution_state: "running",
+    current_turn_id: "turn-A1-stale",
+  };
+  const gen1Idle: RemoteBinding = {
+    ...gen2Idle,
+    host_generation: "gen-1",
+  };
+
+  // 1. RC-UPSERT-STALE-GEN-OVERWRITE: runner hello is gen-2; stale gen-1 running must be ignored.
+  const snapGen2 = {
+    cursor: 5,
+    runners: [
+      {
+        runner_id: "r1",
+        online: true,
+        revoked: false,
+        hello: { host_generation: "gen-2", workspaces: ["ws-alpha"] },
+      },
+    ],
+    sessions: [{ runner_id: "r1", online: true, binding: gen2Idle }],
+  };
+  const afterStale = upsertSnapshotSessions(snapGen2, [
+    { runnerId: "r1", binding: gen1Running },
+  ]);
+  assert.equal(afterStale, snapGen2);
+  assert.equal(afterStale.sessions[0]?.binding.host_generation, "gen-2");
+  assert.equal(afterStale.sessions[0]?.binding.execution_state, "idle");
+
+  // 2. Stale gen-1 brand-new session insert is also ignored when runner hello is gen-2.
+  const afterStaleNew = upsertSnapshotSessions(snapGen2, [
+    {
+      runnerId: "r1",
+      binding: { ...gen1Running, hub_session_id: "hub-stale-new" },
+    },
+  ]);
+  assert.equal(afterStaleNew, snapGen2);
+  assert.equal(afterStaleNew.sessions.length, 1);
+
+  // 3. RC-UPSERT-OMITS-HOST-GENERATION-UPDATE: only host_generation changes (gen-1 -> gen-2) must update.
+  const snapGen1Session = {
+    cursor: 5,
+    runners: [
+      {
+        runner_id: "r1",
+        online: true,
+        revoked: false,
+        hello: { host_generation: "gen-2", workspaces: ["ws-alpha"] },
+      },
+    ],
+    sessions: [{ runner_id: "r1", online: true, binding: gen1Idle }],
+  };
+  const afterGenTransition = upsertSnapshotSessions(snapGen1Session, [
+    { runnerId: "r1", binding: gen2Idle },
+  ]);
+  assert.notEqual(afterGenTransition, snapGen1Session);
+  assert.equal(
+    afterGenTransition.sessions[0]?.binding.host_generation,
+    "gen-2",
+  );
 });
