@@ -92,21 +92,92 @@ export function foldCwdTargets(base: CwdState, overrides: readonly ShellToken[],
   return state;
 }
 
+function isShellWordBoundary(ch: string | undefined): boolean {
+  return !ch || ' \t\r\n;|&(){}'.includes(ch);
+}
+
+function isCommandPosition(input: string, idx: number, minIdx: number, allowCloseParen: boolean): boolean {
+  let j = idx - 1;
+  while (j >= minIdx && (input[j] === ' ' || input[j] === '\t')) j -= 1;
+  if (j < minIdx) return true;
+  const prev = input[j]!;
+  if (';&|({\n!'.includes(prev) || (allowCloseParen && prev === ')')) return true;
+  let k = j;
+  while (k >= minIdx && !isShellWordBoundary(input[k])) k -= 1;
+  const word = input.slice(k + 1, j + 1);
+  return word === 'then' || word === 'do' || word === 'else' || word === 'elif';
+}
+
 function consumeCommandSub(input: string, start: number, nestedCommands: string[]): number | null {
   const ch = input[start]!;
   if (ch === '$' && input[start + 1] === '(') {
     let depth = 1;
-    let i = start + 2;
+    let caseDepth = 0;
+    const bodyStart = start + 2;
+    let i = bodyStart;
     while (i < input.length && depth > 0) {
-      if (input[i] === '\\') {
+      const c = input[i]!;
+      if (c === '\\') {
         i += 2;
         continue;
       }
-      if (input[i] === '(') depth += 1;
-      else if (input[i] === ')') depth -= 1;
+      if (c === "'") {
+        i += 1;
+        while (i < input.length && input[i] !== "'") i += 1;
+        if (i < input.length) i += 1;
+        continue;
+      }
+      if (c === '"') {
+        i += 1;
+        while (i < input.length && input[i] !== '"') {
+          if (input[i] === '\\' && i + 1 < input.length) {
+            i += 2;
+            continue;
+          }
+          if (input[i] === '$' && input[i + 1] === '(') {
+            const innerEnd = consumeCommandSub(input, i, []);
+            if (innerEnd !== null) {
+              i = innerEnd;
+              continue;
+            }
+          }
+          i += 1;
+        }
+        if (i < input.length) i += 1;
+        continue;
+      }
+      if (
+        input.startsWith('case', i) &&
+        isShellWordBoundary(input[i + 4]) &&
+        isCommandPosition(input, i, bodyStart, caseDepth > 0)
+      ) {
+        caseDepth += 1;
+        i += 4;
+        continue;
+      }
+      if (
+        caseDepth > 0 &&
+        input.startsWith('esac', i) &&
+        (i === bodyStart || isShellWordBoundary(input[i - 1])) &&
+        isShellWordBoundary(input[i + 4])
+      ) {
+        caseDepth -= 1;
+        i += 4;
+        continue;
+      }
+      if (c === '(') {
+        depth += 1;
+        i += 1;
+        continue;
+      }
+      if (c === ')') {
+        if (depth > 1 || caseDepth === 0) depth -= 1;
+        i += 1;
+        continue;
+      }
       i += 1;
     }
-    nestedCommands.push(input.slice(start + 2, depth === 0 ? i - 1 : i));
+    nestedCommands.push(input.slice(bodyStart, depth === 0 ? i - 1 : i));
     return i;
   }
   if (ch === '`') {
@@ -118,6 +189,22 @@ function consumeCommandSub(input: string, start: number, nestedCommands: string[
     return i < input.length ? i + 1 : i;
   }
   return null;
+}
+
+function extractCommandSubsFromText(text: string, nestedCommands: string[]): void {
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === '\\' && i + 1 < text.length && '$`\\'.includes(text[i + 1]!)) {
+      i += 2;
+      continue;
+    }
+    const subEnd = consumeCommandSub(text, i, nestedCommands);
+    if (subEnd !== null) {
+      i = subEnd;
+      continue;
+    }
+    i += 1;
+  }
 }
 
 export function tokenizeSegments(input: string): {
@@ -132,6 +219,9 @@ export function tokenizeSegments(input: string): {
   let missingRedirTarget = false;
   let expectingRedirTarget = false;
   let expectingInputRedir = false;
+  let expectingHeredocDelim = false;
+  let heredocStripTabs = false;
+  const pendingHeredocs: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean; segIndex: number }> = [];
   let pendingPrevOp: SegmentSeparator = 'start';
   let pendingEnters = 0;
   let pendingExits = 0;
@@ -142,6 +232,7 @@ export function tokenizeSegments(input: string): {
       expectingRedirTarget = false;
     }
     expectingInputRedir = false;
+    expectingHeredocDelim = false;
     if (tokens.length > 0 || redirections.length > 0 || missingRedirTarget || nestedCommands.length > 0) {
       segments.push({
         tokens,
@@ -182,6 +273,47 @@ export function tokenizeSegments(input: string): {
     if (ch === '\n' || ch === ';') {
       flushSegment(';');
       i += 1;
+      if (ch === '\n' && pendingHeredocs.length > 0) {
+        while (pendingHeredocs.length > 0 && i < n) {
+          const hd = pendingHeredocs.shift()!;
+          const bodyStart = i;
+          let bodyEnd = n;
+          while (i < n) {
+            const lineStart = i;
+            let nl = input.indexOf('\n', i);
+            if (nl === -1) nl = n;
+            let rawLine = input.slice(lineStart, nl);
+            if (rawLine.endsWith('\r')) rawLine = rawLine.slice(0, -1);
+            const candidate = hd.stripTabs ? rawLine.replace(/^\t+/, '') : rawLine;
+            i = nl < n ? nl + 1 : n;
+            if (candidate === hd.delimiter) {
+              bodyEnd = lineStart;
+              break;
+            }
+          }
+          if (!hd.quoted && bodyEnd > bodyStart) {
+            const bodyNested: string[] = [];
+            extractCommandSubsFromText(input.slice(bodyStart, bodyEnd), bodyNested);
+            if (bodyNested.length > 0) {
+              const owner = segments[hd.segIndex] ?? segments[segments.length - 1];
+              if (owner) {
+                owner.nestedCommands.push(...bodyNested);
+              } else {
+                segments.push({
+                  tokens: [],
+                  redirections: [],
+                  missingRedirTarget: false,
+                  nestedCommands: bodyNested,
+                  prevOp: ';',
+                  nextOp: ';',
+                  subshellEnters: 0,
+                  subshellExits: 0,
+                });
+              }
+            }
+          }
+        }
+      }
       continue;
     }
     if (ch === '(') {
@@ -223,9 +355,13 @@ export function tokenizeSegments(input: string): {
       if (input[i + 1] === '>') {
         expectingRedirTarget = true;
         i += 2;
+      } else if (input[i + 1] === '<' && input[i + 2] !== '<') {
+        expectingHeredocDelim = true;
+        heredocStripTabs = input[i + 2] === '-';
+        i += heredocStripTabs ? 3 : 2;
       } else {
         expectingInputRedir = true;
-        i += input[i + 1] === '<' ? (input[i + 2] === '<' || input[i + 2] === '-' ? 3 : 2) : 1;
+        i += input[i + 1] === '<' && input[i + 2] === '<' ? 3 : 1;
       }
       continue;
     }
@@ -233,8 +369,14 @@ export function tokenizeSegments(input: string): {
       const hasFd = ch !== '>';
       const opIdx = hasFd ? i + 1 : i;
       if (input[opIdx] === '<') {
-        expectingInputRedir = true;
-        i = opIdx + 1;
+        if (input[opIdx + 1] === '<' && input[opIdx + 2] !== '<') {
+          expectingHeredocDelim = true;
+          heredocStripTabs = input[opIdx + 2] === '-';
+          i = opIdx + (heredocStripTabs ? 3 : 2);
+        } else {
+          expectingInputRedir = true;
+          i = opIdx + (input[opIdx + 1] === '<' && input[opIdx + 2] === '<' ? 3 : 1);
+        }
         continue;
       }
       if (input[opIdx + 1] === '&') {
@@ -291,6 +433,12 @@ export function tokenizeSegments(input: string): {
         else i += 1;
         continue;
       }
+      if (c === '\\' && expectingHeredocDelim && i + 1 < n && input[i + 1] !== '\n') {
+        quoted = true;
+        value += input[i + 1]!;
+        i += 2;
+        continue;
+      }
       if (c === '\\' && i + 1 < n && ' \t\r\n\'"\\$`;&|<>()#*?[]{}!'.includes(input[i + 1]!)) {
         value += input[i + 1]!;
         i += 2;
@@ -313,6 +461,16 @@ export function tokenizeSegments(input: string): {
     if (expectingRedirTarget) {
       redirections.push(tok);
       expectingRedirTarget = false;
+    } else if (expectingHeredocDelim) {
+      expectingHeredocDelim = false;
+      if (tok.value.length > 0) {
+        pendingHeredocs.push({
+          delimiter: tok.value,
+          stripTabs: heredocStripTabs,
+          quoted: tok.quoted,
+          segIndex: segments.length,
+        });
+      }
     } else if (expectingInputRedir) {
       expectingInputRedir = false;
     } else {
@@ -400,12 +558,13 @@ export function unwrapCommand(rawTokens: ShellToken[]): UnwrappedCommand | null 
     let base = cmdBasename(tok.value);
     if (
       base !== 'git' &&
+      base !== 'eval' &&
       !tok.quoted &&
       tok.value.includes('\\') &&
-      !/^[a-z]:\\/i.test(tok.value) &&
-      tok.value.replaceAll('\\', '').toLowerCase().replace(/\.exe$/, '') === 'git'
+      !/^[a-z]:\\/i.test(tok.value)
     ) {
-      base = 'git';
+      const unescaped = tok.value.replaceAll('\\', '').toLowerCase().replace(/\.exe$/, '');
+      if (unescaped === 'git' || unescaped === 'eval') base = unescaped;
     }
     if (base === 'xargs') {
       viaXargs = true;

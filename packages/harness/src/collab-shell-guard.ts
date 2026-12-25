@@ -123,6 +123,21 @@ function inspectCommandMutation(cmd: string, args: ShellToken[], viaXargs: boole
     return makeMutation(`git_${sub}`, pos, undefined, parsed.cwdOverrides);
   }
 
+  if (cmd === 'eval') {
+    const evalArgs = args[0]?.value === '--' ? args.slice(1) : args;
+    if (evalArgs.length === 0) return NO_MUTATION;
+    const script = evalArgs.map((t) => t.value).join(' ');
+    const hasDynamic =
+      viaXargs || evalArgs.some((t) => t.dynamic && (!t.quoted || /^\s*\$/.test(t.value)));
+    if (hasDynamic) {
+      return {
+        ...makeMutation('inline_eval', [], 'eval uses dynamic script expansion.'),
+        nestedScript: script,
+      };
+    }
+    return { mutating: false, rule: 'inline_eval', targets: [], nestedScript: script };
+  }
+
   if (SHELL_INTERPRETERS.has(cmd)) {
     for (let i = 0; i < args.length; i += 1) {
       const v = args[i]!.value;
@@ -527,7 +542,7 @@ export function detectShellMutationGuard(
         segCwd.invalid ? '..' : segCwd.prefix,
       );
       if (nested.blocked) return nested;
-      continue;
+      if (!inspection.mutating) continue;
     }
 
     if (!inspection.mutating) continue;
