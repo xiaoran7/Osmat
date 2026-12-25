@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+- **整合并修复 7 个遗留 PR（#541、#555、#496、#503、#561、#420、#483）**：
+  - 数据库损坏恢复后，未导入过的旧会话文件 `product-sessions.json` 不再在后续启动时被删除（`product-sqlite.ts` 以 `skipped` 标记区分"跳过"与"已迁移"）。
+  - Android 仅在主密钥永久失效或损坏时重建密钥并清空密文；密钥库临时故障保留已存凭据。
+  - Windows 驱动卡片断线提示改用双语词典文案，英文界面不再出现中文超时错误。
+  - 其他标签页保存别的会话草稿时，不再丢弃当前会话尚未保存的输入。
+  - 原生审批只保留按会话索引的一套状态；后台会话的审批每 4 秒核对一次，在别处处理后自动移除。
+  - 删除模型服务商配置前需确认，并提示已存密钥会一并删除及将切换到的配置。
+  - 平台账号切换与缓存清理逻辑抽到 `apps/web/src/lib/platformAccountScope.ts`，`PlatformGatewayShell.tsx` 保持在 800 行以内。
+
 - 修复自托管 Web 网关模式登出、会话过期或切换账号/工作区时 `clearPlatformTenantCaches` 仅清理浏览器存储而遗留四个模块级内存缓存导致跨账号串台的问题：扩展 `clearPlatformTenantCaches`（`apps/web/src/lib/platformCacheReset.ts`）同步调用 `clearAgentHubInsightsCache`、`clearCachedRemoteSessionEvents`、`clearAllQuestionDrafts` 与 `disconnectArchiveSync`（并补齐 `archivedSessionsStore` 遗留作用域内存缓存清理，同时保留 `osmat.v24.ui-prefs`/`osmat-theme`/侧栏布局偏好）；在 `PlatformGatewayShell` 追踪租户作用域切换并在 `account` 由非空转为 `null` 的卸载后 `useEffect` 边沿兜底清理缓存，新增回归测试 `apps/web/test/platform-tenant-isolation.test.ts`。
 
 - 新增模型服务商预设目录、多配置档案持久化与一键测试连接能力：新增 `apps/web/src/constants/modelProviderPresets.ts`（内置 OpenAI、Anthropic、Gemini、DeepSeek、OpenRouter、Ollama、LM Studio 与自定义 OpenAI 兼容接口的默认地址、密钥可选标记与中英提示）、`apps/server/src/model-provider-profiles.ts` 与 `apps/web/src/state/modelProviderProfiles.ts`（支持多配置档案保存、新建/编辑/复制/切换/删除，自动将既有单端点配置平滑迁移为初始激活配置且切换时互不覆盖凭据，服务端与本地持久化均对 API Key 掩码脱敏并保留同源保护）；新增 `apps/web/src/state/modelConnectionTest.ts` 与 `apps/web/src/components/ModelProviderProfileBar.tsx` 接入 `SettingsModelConfigSubView.tsx`，支持一键测试连通性与鉴权并展示毫秒级延迟与中英可操作诊断。
