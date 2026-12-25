@@ -15,10 +15,7 @@ import {
   resolveRemoteCommandRetryStatus,
 } from '../src/lib/remoteCommandRetry';
 import { collectTurnRetries, reconnectLabel } from '../src/lib/remoteTurnRetry';
-import { applyPromptReceipt, type AgentHubControlPhase, type OptimisticRemotePrompt } from '../src/state/agentHubFsm';
-import { createTimerBag } from '../src/state/ephemeralStores';
-import { useAgentHubActions, type ActiveRemoteTarget } from '../src/state/useAgentHubActions';
-import { createIdempotencyGuard } from '../src/utils/experienceContinuity';
+import { applyPromptReceipt, type OptimisticRemotePrompt } from '../src/state/agentHubFsm';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import { clearCachedRemoteSessionEvents, peekRemoteSession, setCachedRemoteSessionEvents } from '../src/state/agentHubPreload';
 import { promptTitleFromEvents } from '../src/state/remoteSessionTitles';
@@ -30,6 +27,7 @@ import {
   type RemoteQueueScope,
 } from '../src/state/useRemotePromptQueue';
 import { draftAction } from '../src/state/useSharedDraft';
+import { makeRemoteTestSession, mountAgentHubActions, stubDeferredCommandFetch } from './helpers/agentHubActionsHarness';
 
 const target = { runnerId: 'pc', hubSessionId: 'hub' };
 const frame = (cursor: number, kind: string, params: object, hub = 'hub') => ({
@@ -707,89 +705,83 @@ describe('Remote prompt queue FIFO serialization and retryMap preservation', () 
   });
 });
 
-describe('Retry reconciliation authoritative binding & stale turn fencing', () => {
+describe('sendOptimisticPrompt synchronous per-session in-flight lock', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
-  const makeSession = (hubSessionId: string): RemoteSessionInfo => ({
-    runnerId: 'pc', hubSessionId, title: hubSessionId, online: true, hostGeneration: 'g1',
-    workspacePath: 'ws-1', agent: 'codex', controlConnected: true, executionState: 'idle',
-    currentTurnId: null, providerSessionId: `prov_${hubSessionId}`,
+  it('deduplicates same-tick calls per session, does not block other sessions, and releases after completion', async () => {
+    const sessionA = makeRemoteTestSession('hub_a');
+    const sessionB = makeRemoteTestSession('hub_b');
+    const { posts, resolveCmd } = stubDeferredCommandFetch();
+
+    const { actions, getPrompts } = mountAgentHubActions(sessionA, [sessionA, sessionB]);
+    const p1 = actions.sendOptimisticPrompt('继续这一步');
+    const p2 = actions.sendOptimisticPrompt('继续这一步');
+    expect(await p2).toBe(false);
+    expect(posts).toHaveLength(1);
+    expect(posts[0]?.url).toContain('/v3/remote/runners/pc/commands');
+    expect(new Set(posts.map((p) => p.cmdId)).size).toBe(1);
+    expect(getPrompts()).toHaveLength(1);
+
+    const pOther = actions.sendOptimisticPrompt('其他会话消息', true, sessionB);
+    expect(posts).toHaveLength(2);
+    expect(posts[1]?.hub).toBe('hub_b');
+    expect(getPrompts()).toHaveLength(2);
+
+    resolveCmd(posts[0]!.cmdId);
+    resolveCmd(posts[1]!.cmdId);
+    expect(await p1).toBe(true);
+    expect(await pOther).toBe(true);
+
+    const pNext = actions.sendOptimisticPrompt('下一条');
+    expect(posts).toHaveLength(3);
+    resolveCmd(posts[2]!.cmdId);
+    expect(await pNext).toBe(true);
   });
 
-  it('keeps completed turns idle with synced controlPhase across session switches and skips running fallback on succeeded without binding', async () => {
-    const retryCommand = { hostGeneration: 'g1', command: { action: 'send_prompt', text: '已完成回合' } };
-    const basePrompt: OptimisticRemotePrompt = {
-      id: 'opt_done', runnerId: 'pc', hubSessionId: 'hub_a', text: '已完成回合',
-      clientCmdId: 'cmd_done_rec', createdAt: 1, status: 'failed', errorCode: 'indeterminate',
-      acquireControl: true, retryCommand,
-    };
-    const runCase = async (binding: Record<string, unknown> | null, receiptStatus: 'succeeded' | 'accepted', switchMidFlight = false) => {
-      let sessions = [makeSession('hub_a'), makeSession('hub_b')];
-      let prompts = [{ ...basePrompt }];
-      let phase: AgentHubControlPhase = 'controlled';
-      const navigationEpochRef = { current: 1 };
-      const activeTargetRef: { current: ActiveRemoteTarget | null } = { current: { runnerId: 'pc', hubSessionId: 'hub_a' } };
-      const refreshActiveHistory = vi.fn(async () => {});
-      const setControlPhaseSpy = vi.fn((u: AgentHubControlPhase | ((p: AgentHubControlPhase) => AgentHubControlPhase)) => {
-        phase = typeof u === 'function' ? u(phase) : u;
-      });
-      let postCount = 0;
-      let resolveDetail!: (res: Response) => void;
-      vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) => (
-        init?.method === 'POST'
-          ? (postCount += 1, Promise.resolve(Response.json({ receipt: { status: 'accepted' } })))
-          : new Promise<Response>((resolve) => { resolveDetail = resolve; })
-      )));
-      let retryOptimisticPrompt!: ReturnType<typeof useAgentHubActions>['retryOptimisticPrompt'];
-      renderToStaticMarkup(createElement(function Harness() {
-        retryOptimisticPrompt = useAgentHubActions({
-          runners: [], sessionsRef: { current: sessions }, navigationEpochRef, connectionEpochRef: { current: 1 },
-          activeTargetRef, activeSession: sessions[0]!, activeRunner: null, canonicalItems: [], optimisticPrompts: prompts,
-          setOptimisticPrompts: (u) => { prompts = typeof u === 'function' ? u(prompts) : u; },
-          setSessions: (u) => { sessions = typeof u === 'function' ? u(sessions) : u; },
-          setActiveTarget: vi.fn(), setControlPhase: setControlPhaseSpy, setGlobalApprovals: vi.fn(), setGlobalQuestions: vi.fn(),
-          refreshSnapshot: vi.fn(async () => {}), refreshActiveHistory,
-          idempotencyRef: { current: createIdempotencyGuard() }, timersRef: { current: createTimerBag() }, onToastRef: { current: vi.fn() },
-        }).retryOptimisticPrompt;
-        return null;
-      }));
-      const promise = retryOptimisticPrompt('opt_done');
-      await vi.waitFor(() => expect(resolveDetail).toBeTypeOf('function'));
-      if (switchMidFlight) {
-        navigationEpochRef.current += 1;
-        activeTargetRef.current = { runnerId: 'pc', hubSessionId: 'hub_b' };
+  it('releases lock after failure, thrown exception, and connection reset without letting stale epochs unlock newer sends', async () => {
+    const sessionA = makeRemoteTestSession('hub_a');
+    let failOnce = true;
+    let throwOnce = false;
+    const resolvers: Array<() => void> = [];
+    const cmdIds: string[] = [];
+    vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { client_cmd_id: string };
+      cmdIds.push(body.client_cmd_id);
+      if (failOnce) {
+        failOnce = false;
+        return Promise.resolve(Response.json({ error: 'runner_offline' }, { status: 400 }));
       }
-      resolveDetail(Response.json({
-        binding, cursor: 20,
-        commands: [{
-          command: { client_cmd_id: 'cmd_done_rec', hub_session_id: 'hub_a', host_generation: 'g1', command: retryCommand.command },
-          receipt: { status: receiptStatus, result: { turn: { id: 'turn_old_1' } } },
-        }],
-      }));
-      expect(await promise).toBe(true);
-      expect(postCount).toBe(0);
-      expect(prompts[0]).toMatchObject({ status: 'sent', turnId: 'turn_old_1' });
-      return { sessionA: sessions[0]!, phase, setControlPhaseSpy, refreshActiveHistory };
-    };
+      return new Promise<Response>((resolve) => {
+        resolvers.push(() => resolve(Response.json({ receipt: { client_cmd_id: body.client_cmd_id, status: 'accepted' } })));
+      });
+    }));
 
-    const idleBinding = { hub_session_id: 'hub_a', execution_state: 'idle', control_connected: false, current_turn_id: null };
-    const active = await runCase(idleBinding, 'succeeded');
-    expect(active.sessionA).toMatchObject({ executionState: 'idle', currentTurnId: null, controlConnected: false });
-    expect(active.phase).toBe('readonly');
-    expect(active.refreshActiveHistory).toHaveBeenCalledWith(true);
+    const { actions, connectionEpochRef } = mountAgentHubActions(sessionA, [sessionA], () => {
+      if (throwOnce) {
+        throwOnce = false;
+        throw new Error('boom');
+      }
+    });
+    expect(await actions.sendOptimisticPrompt('首次失败')).toBe(false);
 
-    const switched = await runCase(idleBinding, 'succeeded', true);
-    expect(switched.sessionA).toMatchObject({ executionState: 'idle', currentTurnId: null, controlConnected: false });
-    expect(switched.setControlPhaseSpy).not.toHaveBeenCalled();
-    expect(switched.refreshActiveHistory).not.toHaveBeenCalled();
+    throwOnce = true;
+    await expect(actions.sendOptimisticPrompt('抛出异常')).rejects.toThrow('boom');
 
-    const succeededNoBinding = await runCase(null, 'succeeded');
-    expect(succeededNoBinding.sessionA).toMatchObject({ executionState: 'idle', currentTurnId: null });
-    const inFlightNoBinding = await runCase(null, 'accepted');
-    expect(inFlightNoBinding.sessionA).toMatchObject({ executionState: 'running', currentTurnId: 'turn_old_1', controlConnected: true });
+    const pOld = actions.sendOptimisticPrompt('旧连接发送');
+    connectionEpochRef.current += 1;
+    actions.resetActionState();
+    const pNew = actions.sendOptimisticPrompt('新连接发送');
+    expect(cmdIds).toHaveLength(3);
+
+    resolvers[0]!();
+    expect(await pOld).toBe(false);
+    expect(await actions.sendOptimisticPrompt('新连接重复点击')).toBe(false);
+    expect(cmdIds).toHaveLength(3);
+
+    resolvers[1]!();
+    expect(await pNew).toBe(true);
   });
 });
-

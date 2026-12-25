@@ -1,4 +1,10 @@
 import { isInsideMarkdownFence } from "./markdown-blocks.js";
+import {
+  getVerifiedItemPrefixNode,
+  isNonEmptyHistorySnapshot,
+  isVerifiedEventPrefix,
+  recordItemPrefixNode,
+} from "./remote-event-lineage.js";
 import type {
   ConversationItem,
   MessageImage,
@@ -9,13 +15,15 @@ import type {
 } from "./remote-types.js";
 import {
   extractCommandAttachmentImages,
+  parseWireMessageImages,
+  userMessageDedupKey,
+} from "./message-images.js";
+import {
   extractEventTurnId,
   foldEventsInto,
   looksLikeBackgroundTaskOutput,
   markFoldDirty,
   mutableItem,
-  parseWireMessageImages,
-  userMessageDedupKey,
   type ConversationFold,
 } from "./remote-transcript-events.js";
 
@@ -66,6 +74,9 @@ interface TranscriptCache {
   result: ConversationItem[];
   resultIndexByFoldIndex: number[];
   turnActive: boolean;
+  eventsLength: number;
+  firstEvent: RemoteEvent | undefined;
+  lastEvent: RemoteEvent | undefined;
 }
 
 const commandArrayKeyCache = new WeakMap<
@@ -135,7 +146,16 @@ export function conversationItems(
   const cached = transcriptCaches.get(scope);
   const previous = cached?.fold ?? null;
   const commandsKey = commandKey(commands);
+  // O(1) boundary sentinel (length/first/last) under the immutable-return
+  // contract for event arrays; catches push/pop and boundary replacements.
+  const prevEventsUnmutated =
+    cached !== undefined &&
+    cached.fold.events.length === cached.eventsLength &&
+    (cached.eventsLength === 0 ||
+      (cached.fold.events[0] === cached.firstEvent &&
+        cached.fold.events[cached.eventsLength - 1] === cached.lastEvent));
   const canContinue =
+    prevEventsUnmutated &&
     resumableFold(previous, events, scope, commandsKey) &&
     previous!.activeTurnId === activeTurnId;
   const prevFoldLen = previous?.items.length ?? 0;
@@ -148,7 +168,15 @@ export function conversationItems(
         commandsKey,
         activeTurnId,
       );
-  const turnActive = (fold.currentTurnId ?? activeTurnId) !== null;
+  const staleExternalTurn =
+    activeTurnId !== null &&
+    fold.lastCompletedTurnId !== undefined &&
+    (fold.lastCompletedTurnId === null ||
+      fold.lastCompletedTurnId === activeTurnId ||
+      fold.seenTurnIds.has(activeTurnId));
+  const turnActive =
+    fold.currentTurnId !== null ||
+    (activeTurnId !== null && !staleExternalTurn);
 
   // Incremental output fast path: reuse the immutable prefix of already-stabilized
   // conversation items and only recompute items from `dirtyStart` onward.
@@ -198,12 +226,20 @@ export function conversationItems(
         result.push(stable);
         resultIndexByFoldIndex.push(result.length);
       }
+      recordItemPrefixNode(
+        result,
+        getVerifiedItemPrefixNode(cached.result) ?? null,
+        prevResCount,
+      );
       cacheTranscript(scope, {
         fold,
         items: itemMap,
         result,
         resultIndexByFoldIndex,
         turnActive,
+        eventsLength: events.length,
+        firstEvent: events.length > 0 ? events[0] : undefined,
+        lastEvent: events.length > 0 ? events[events.length - 1] : undefined,
       });
       return result;
     }
@@ -238,12 +274,16 @@ export function conversationItems(
     result.push(stable);
     resultIndexByFoldIndex[index + 1] = result.length;
   }
+  recordItemPrefixNode(result, null, 0);
   cacheTranscript(scope, {
     fold,
     items: nextCache,
     result,
     resultIndexByFoldIndex,
     turnActive,
+    eventsLength: events.length,
+    firstEvent: events.length > 0 ? events[0] : undefined,
+    lastEvent: events.length > 0 ? events[events.length - 1] : undefined,
   });
   return result;
 }
@@ -274,13 +314,6 @@ function commandKey(commands: RemoteCommandRecord[]): string {
   return key;
 }
 
-function eventsArePrefixOf(prefix: RemoteEvent[], all: RemoteEvent[]): boolean {
-  for (let index = 0; index < prefix.length; index++) {
-    if (prefix[index] !== all[index]) return false;
-  }
-  return true;
-}
-
 function buildConversationItems(
   events: RemoteEvent[],
   commands: RemoteCommandRecord[],
@@ -296,6 +329,7 @@ function buildConversationItems(
     renderedPromptCmdIds: new Set(),
     promptedTurnIds: new Set(),
     currentTurnId: null,
+    lastCompletedTurnId: undefined,
     seenTurnIds: new Set(),
     activeTurnId,
     runningToolsByTurn: new Map(),
@@ -313,6 +347,7 @@ function buildConversationItems(
             Record<string, unknown>
           >)
         : undefined,
+    historyItemCount: 0,
   };
   if (fold.history) foldHistoryInto(fold, fold.history, scope);
   foldEventsInto(fold, events, lastHistoryIndex + 1);
@@ -322,12 +357,7 @@ function buildConversationItems(
 
 function lastHistoryIndexIn(events: RemoteEvent[], from = 0): number {
   for (let index = events.length - 1; index >= from; index--) {
-    const native = events[index]!.payload.event;
-    if (
-      native?.kind === "history/snapshot" &&
-      Array.isArray(native.raw?.params?.items) &&
-      (native.raw.params.items as unknown[]).length > 0
-    ) {
+    if (isNonEmptyHistorySnapshot(events[index]!)) {
       return index;
     }
   }
@@ -353,7 +383,7 @@ function resumableFold(
       : previous.history !== undefined &&
         previous.history ===
           events[previous.historyIndex]?.payload.event?.raw?.params?.items) &&
-    eventsArePrefixOf(previous.events, events)
+    isVerifiedEventPrefix(previous.events, events)
   );
 }
 
@@ -370,6 +400,7 @@ function continueFold(
     renderedPromptCmdIds: previous.renderedPromptCmdIds,
     promptedTurnIds: previous.promptedTurnIds,
     currentTurnId: previous.currentTurnId,
+    lastCompletedTurnId: previous.lastCompletedTurnId,
     seenTurnIds: previous.seenTurnIds,
     activeTurnId: previous.activeTurnId,
     runningToolsByTurn: previous.runningToolsByTurn,
@@ -382,6 +413,7 @@ function continueFold(
     planSteps: previous.planSteps,
     historyIndex: previous.historyIndex,
     history: previous.history,
+    historyItemCount: previous.historyItemCount,
     dirtyFrom: previous.items.length,
   };
   for (const id of previous.trailingPromptIds) {
@@ -454,16 +486,24 @@ function foldHistoryInto(
 ): void {
   let pendingThoughts: string[] = [];
   let pendingThoughtId = "";
+  let pendingThoughtRawId: string | undefined;
+  const usedIds = new Set<string>();
 
   const flushThoughts = () => {
     if (pendingThoughts.length === 0) return;
-    fold.items.push({
+    const thoughtItem: ConversationItem = {
       id: pendingThoughtId,
       kind: "assistant",
       text: `<thinking>${pendingThoughts.join("\n\n")}</thinking>`,
-    });
+    };
+    fold.items.push(thoughtItem);
+    usedIds.add(thoughtItem.id);
+    if (pendingThoughtRawId && !fold.byId.has(pendingThoughtRawId)) {
+      fold.byId.set(pendingThoughtRawId, thoughtItem);
+    }
     pendingThoughts = [];
     pendingThoughtId = "";
+    pendingThoughtRawId = undefined;
   };
 
   for (const [index, entry] of history.entries()) {
@@ -475,15 +515,25 @@ function foldHistoryInto(
         : typeof entry.content === "string"
           ? entry.content
           : "";
-    const entryId =
+    const rawId =
       typeof entry.id === "string" && entry.id.length > 0
-        ? `${scope}${entry.id}`
+        ? entry.id
+        : undefined;
+    const canUseCanonicalId =
+      rawId !== undefined && !fold.byId.has(rawId) && !usedIds.has(rawId);
+    const entryId = canUseCanonicalId
+      ? rawId
+      : rawId !== undefined
+        ? `${scope}${rawId}-${index}`
         : `${scope}history-${index}`;
 
     if (kind === "thinking") {
       const trimmed = value.trim();
       if (trimmed) {
-        if (pendingThoughts.length === 0) pendingThoughtId = entryId;
+        if (pendingThoughts.length === 0) {
+          pendingThoughtId = entryId;
+          pendingThoughtRawId = canUseCanonicalId ? rawId : undefined;
+        }
         pendingThoughts.push(trimmed);
       }
       continue;
@@ -502,12 +552,16 @@ function foldHistoryInto(
       const mergedText = `<thinking>${pendingThoughts.join("\n\n")}</thinking>\n\n${value}`;
       pendingThoughts = [];
       pendingThoughtId = "";
-      fold.items.push({
+      pendingThoughtRawId = undefined;
+      const mergedItem: ConversationItem = {
         id: entryId,
         kind: "assistant",
         text: mergedText,
         ...(entryImages ? { images: entryImages } : {}),
-      });
+      };
+      fold.items.push(mergedItem);
+      usedIds.add(mergedItem.id);
+      if (canUseCanonicalId) fold.byId.set(rawId, mergedItem);
       continue;
     }
 
@@ -538,8 +592,11 @@ function foldHistoryInto(
       }
     }
     fold.items.push(item);
+    usedIds.add(item.id);
+    if (canUseCanonicalId) fold.byId.set(rawId, item);
   }
   flushThoughts();
+  fold.historyItemCount = fold.items.length;
 }
 
 function commandPromptPayload(
@@ -592,7 +649,8 @@ function appendUnansweredPrompts(
   }
   if (!hasAwaiting) return;
   const unclaimedLiveUsers = new Map<string, number>();
-  for (const item of fold.items) {
+  for (let i = fold.historyItemCount; i < fold.items.length; i++) {
+    const item = fold.items[i]!;
     if (
       item.kind === "user" &&
       fold.byId.has(item.id) &&
@@ -633,7 +691,9 @@ function appendUnansweredPrompts(
         fold.activeTurnId,
         fold.seenTurnIds,
       ) &&
-      !(acceptedTurnId !== undefined && fold.byId.has(`user:${acceptedTurnId}`)) &&
+      !(
+        acceptedTurnId !== undefined && fold.byId.has(`user:${acceptedTurnId}`)
+      ) &&
       !fold.renderedPromptCmdIds.has(command.command.client_cmd_id)
     ) {
       const { images, nonImageLabels } = extractCommandAttachmentImages(
@@ -669,12 +729,33 @@ export function settledConversationItems(
   commands: RemoteCommandRecord[],
   activeTurnId: string | null = null,
 ): ConversationItem[] {
+  if (commands.length === 0) return items;
+  let needsSeenTurnIds = false;
+  let hasNullReceipt = false;
+  for (const command of commands) {
+    if (commandPromptPayload(command) === null) continue;
+    const receipt = command.receipt;
+    if (receipt === null) {
+      hasNullReceipt = true;
+    } else if (
+      activeTurnId !== null &&
+      receipt.status === "accepted" &&
+      receipt.result?.turn?.id === activeTurnId
+    ) {
+      needsSeenTurnIds = true;
+      break;
+    }
+  }
+  if (!needsSeenTurnIds && !hasNullReceipt) return items;
+
   const seenTurnIds = new Set<string>();
-  const start = lastHistoryIndexIn(events) + 1;
-  for (let i = start; i < events.length; i++) {
-    const p = events[i]!.payload.event?.raw?.params ?? {};
-    const tid = extractEventTurnId(p);
-    if (tid) seenTurnIds.add(tid);
+  if (needsSeenTurnIds) {
+    const start = lastHistoryIndexIn(events) + 1;
+    for (let i = start; i < events.length; i++) {
+      const p = events[i]!.payload.event?.raw?.params ?? {};
+      const tid = extractEventTurnId(p);
+      if (tid) seenTurnIds.add(tid);
+    }
   }
   const pendingIds = new Set<string>();
   for (const command of commands) {

@@ -12,7 +12,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { PersistentChatSession } from '@osmat/protocol';
 import { AgentHubControlStrip } from '../src/components/AgentHubControlStrip';
 import { AgentHubRemoteCard } from '../src/components/AgentHubRemoteCard';
@@ -54,9 +54,10 @@ import {
   stabilizeRunners,
   stabilizeSessions,
 } from '../src/state/agentHubDiff';
-import { applyBindingUpdatesToSessions, applyPromptReceipt, writeCachedAgentHubSnapshot } from '../src/state/agentHubFsm';
+import { writeCachedAgentHubSnapshot } from '../src/state/agentHubFsm';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import type { OsmatProductStore } from '../src/types/product';
+import { makeRemoteTestSession, mountAgentHubActions, stubDeferredCommandFetch } from './helpers/agentHubActionsHarness';
 
 function createStubStore(overrides: Partial<OsmatProductStore> = {}): OsmatProductStore {
   return {
@@ -770,27 +771,23 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     expect(stripHtml).not.toContain('Release control');
   });
 
-  it('preserves active Turn 2 when stale receipt bindings are gated by cursor floor while still reconciling optimistic prompts by client_cmd_id', () => {
-    const turn2: RemoteSessionInfo = {
-      runnerId: 'pc', hubSessionId: 'hub-1', title: 'Turn 2', agent: 'codex', workspacePath: 'ws-1',
-      executionState: 'running', controlConnected: true, hostGeneration: 'gen-1', online: true,
-      currentTurnId: 'turn-2', bindingStateAtMs: 5_000,
-    };
-    const pendingTurn1 = [{
-      id: 'opt-1', runnerId: 'pc', hubSessionId: 'hub-1', text: 'turn 1',
-      clientCmdId: 'cmd-turn-1', createdAt: 1_000, status: 'sending' as const,
-    }];
-    const staleReceipt = {
-      client_cmd_id: 'cmd-turn-1', status: 'succeeded',
-      result: { turn: { id: 'turn-1' }, binding: { hub_session_id: 'hub-1', execution_state: 'idle', control_connected: false, current_turn_id: null } },
-    };
-    const reconciled = applyPromptReceipt(pendingTurn1, 'pc', staleReceipt);
-    expect(reconciled[0]).toMatchObject({ status: 'sent', turnId: 'turn-1' });
-    const snapshotCursor = 50;
-    const staleCursor = 30;
-    const gatedSessions = staleCursor > 0 && staleCursor <= snapshotCursor
-      ? [turn2]
-      : applyBindingUpdatesToSessions([turn2], [{ runnerId: 'pc', binding: staleReceipt.result.binding }], [], 9_000);
-    expect(gatedSessions[0]).toMatchObject({ executionState: 'running', currentTurnId: 'turn-2', controlConnected: true });
+  it('blocks same-tick double-clicks in sendOptimisticPrompt per session while keeping other sessions unblocked', async () => {
+    const sA = makeRemoteTestSession('hub_a');
+    const sB = makeRemoteTestSession('hub_b');
+    const { posts, resolveAll } = stubDeferredCommandFetch();
+    try {
+      const { actions, getPrompts } = mountAgentHubActions(sA, [sA, sB]);
+      const p1 = actions.sendOptimisticPrompt('继续这一步');
+      const p2 = actions.sendOptimisticPrompt('继续这一步');
+      expect(await p2).toBe(false);
+      expect(posts).toHaveLength(1);
+      expect(getPrompts()).toHaveLength(1);
+      const pB = actions.sendOptimisticPrompt('另一会话', true, sB);
+      expect(posts.map((x) => x.hub)).toEqual(['hub_a', 'hub_b']);
+      resolveAll();
+      expect(await Promise.all([p1, pB])).toEqual([true, true]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

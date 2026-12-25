@@ -604,6 +604,7 @@
 .ah-diff-viewer {
   max-height: 260px;
   overflow: auto;
+  overscroll-behavior: contain;
   border-radius: 9px;
   border: 1px solid var(--remote-line);
   background: var(--remote-code-bg);
@@ -611,7 +612,7 @@
   line-height: 1.55;
   padding: 6px 0;
 }
-.ah-diff-line { padding: 0 10px; white-space: pre; }
+.ah-diff-line { width: 100%; min-width: max-content; padding: 0 10px; white-space: pre; }
 .ah-diff-line.is-add { background: var(--ok-tint); color: var(--remote-green); }
 .ah-diff-line.is-del { background: var(--danger-tint); color: var(--danger-ink); }
 .ah-diff-line.is-hunk { color: var(--cds-clay-ink); background: var(--cds-clay-soft); }

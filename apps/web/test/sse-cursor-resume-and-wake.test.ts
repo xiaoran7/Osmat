@@ -407,7 +407,7 @@ describe('Stale summary invalidation and wake freshness re-hydration', () => {
       }
       if (url.includes('/v1/memory')) return Response.json({ ok: true, memoryMd: '', userMd: '' });
       if (url.includes('/v1/skills')) return Response.json({ ok: true, skills: [] });
-      if (url.includes('/v1/sessions?summary=1')) {
+      if (url.includes('/v1/sessions?includeArchived=1&summary=1')) {
         return Response.json({
           ok: true,
           sessions: [{
@@ -538,7 +538,7 @@ describe('Stale summary invalidation and wake freshness re-hydration', () => {
       if (url.includes('/v1/android/status')) return Response.json({ ok: true, version: '2.10.7', config: {} });
       if (url.includes('/v1/memory')) return Response.json({ ok: true, memoryMd: '', userMd: '' });
       if (url.includes('/v1/skills')) return Response.json({ ok: true, skills: [] });
-      if (url.includes('/v1/sessions?summary=1')) {
+      if (url.includes('/v1/sessions?includeArchived=1&summary=1')) {
         return Response.json({
           ok: true,
           sessions: [{
@@ -575,5 +575,120 @@ describe('Stale summary invalidation and wake freshness re-hydration', () => {
     expect(androidSessionsRef.current[0]?.entries).toEqual([]);
     expect(androidLoadHistory).toHaveBeenCalledWith('and-1');
     disposeAndroid();
+  });
+
+  it('requests includeArchived=1 on Android standalone wake and preserves archived sessions in sessionsRef', async () => {
+    const docListeners = new Map<string, Set<(ev?: Event) => void>>();
+    const storage = installMockStorage();
+    vi.stubGlobal('window', {
+      localStorage: storage,
+      location: { origin: 'http://127.0.0.1:4391', hostname: '127.0.0.1', port: '4391', pathname: '/', search: '', hash: '' },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    vi.stubGlobal('document', {
+      visibilityState: 'visible',
+      addEventListener: (type: string, fn: (ev?: Event) => void) => {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: (ev?: Event) => void) => {
+        docListeners.get(type)?.delete(fn);
+      },
+    });
+
+    const requestedSessionUrls: string[] = [];
+    const activeRecord = {
+      id: 'and-active',
+      title: 'Active Task',
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_060_000,
+      activeLeafId: 'e1',
+      archived: false,
+      summary: true,
+    };
+    const archivedRecord = {
+      id: 'and-archived',
+      title: 'Archived Task',
+      createdAt: 1_699_999_000_000,
+      updatedAt: 1_700_000_000_000,
+      activeLeafId: 'a1',
+      archived: true,
+      summary: true,
+    };
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/v1/android/status')) return Response.json({ ok: true, version: '2.10.9', config: {} });
+      if (url.includes('/v1/memory')) return Response.json({ ok: true, memoryMd: '', userMd: '' });
+      if (url.includes('/v1/skills')) return Response.json({ ok: true, skills: [] });
+      if (url.includes('/v1/sessions')) {
+        requestedSessionUrls.push(url);
+        const includeArchived = url.includes('includeArchived=1') || url.includes('includeArchived=true');
+        return Response.json({
+          ok: true,
+          sessions: includeArchived ? [activeRecord, archivedRecord] : [activeRecord],
+        });
+      }
+      return Response.json({ ok: false }, { status: 404 });
+    }));
+
+    expect((await fetchProductBootstrap()).connectionMode).toBe('android-standalone');
+    requestedSessionUrls.length = 0;
+
+    const wakeRows = await fetchWakeSessionSummaries('android-standalone');
+    expect(requestedSessionUrls).toHaveLength(1);
+    expect(requestedSessionUrls[0]).toContain('/v1/sessions?includeArchived=1&summary=1');
+    expect(wakeRows?.map((s) => ({ id: s.sessionId, archived: s.archived }))).toEqual([
+      { id: 'and-active', archived: false },
+      { id: 'and-archived', archived: true },
+    ]);
+
+    const e1 = makeEntry('e1', null, 'user', 'active');
+    const a1 = makeEntry('a1', null, 'user', 'archived');
+    const sessionsRef = {
+      current: [
+        makeSession({
+          sessionId: 'and-active',
+          title: 'Active Task',
+          updatedAt: new Date(1_700_000_060_000).toISOString(),
+          activeLeafId: 'e1',
+          archived: false,
+          entries: [e1],
+        }),
+        makeSession({
+          sessionId: 'and-archived',
+          title: 'Archived Task',
+          updatedAt: new Date(1_700_000_000_000).toISOString(),
+          activeLeafId: 'a1',
+          archived: true,
+          entries: [a1],
+        }),
+      ],
+    };
+
+    const dispose = registerWakeFreshnessListeners({
+      connectionMode: 'android-standalone',
+      sessionsRef,
+      activeSessionIdRef: { current: 'and-active' },
+      streamingRunRef: { current: null },
+      startingRunRef: { current: false },
+      deletedSessionIdsRef: { current: new Set<string>() },
+      setSessions: (updater) => {
+        sessionsRef.current = typeof updater === 'function' ? updater(sessionsRef.current) : updater;
+      },
+      reattachActiveSessionRun: vi.fn(async () => false),
+      loadHistory: vi.fn(async () => {}),
+    });
+
+    for (const fn of docListeners.get('visibilitychange') ?? []) fn({ type: 'visibilitychange' } as Event);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(requestedSessionUrls).toHaveLength(2);
+    expect(requestedSessionUrls[1]).toContain('/v1/sessions?includeArchived=1&summary=1');
+    expect(sessionsRef.current.map((s) => ({ id: s.sessionId, archived: s.archived }))).toEqual([
+      { id: 'and-active', archived: false },
+      { id: 'and-archived', archived: true },
+    ]);
+    expect(sessionsRef.current.find((s) => s.sessionId === 'and-archived')?.entries).toEqual([a1]);
+    dispose();
   });
 });

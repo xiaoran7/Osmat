@@ -39,11 +39,28 @@ class NativeAgentHubStreamPolicyTest {
     }
 
     @Test
+    fun sanitizesNumericAndRfc1123RetryAfterAndRejectsHeaderInjection() {
+        assertEquals("0", NativeAgentHubStreamPolicy.sanitizeRetryAfterHeader("0"))
+        assertEquals("15", NativeAgentHubStreamPolicy.sanitizeRetryAfterHeader(" 15\r\n "))
+        assertEquals("1.5", NativeAgentHubStreamPolicy.sanitizeRetryAfterHeader("1.5"))
+        assertEquals(
+            "Tue, 14 Nov 2023 22:14:00 GMT",
+            NativeAgentHubStreamPolicy.sanitizeRetryAfterHeader(" Tue, 14 Nov 2023 22:14:00 GMT \r\n"),
+        )
+        assertNull(NativeAgentHubStreamPolicy.sanitizeRetryAfterHeader("10\r\nX-Injected: evil"))
+        assertNull(NativeAgentHubStreamPolicy.sanitizeRetryAfterHeader("-5"))
+        assertNull(NativeAgentHubStreamPolicy.sanitizeRetryAfterHeader("NaN"))
+        assertNull(NativeAgentHubStreamPolicy.sanitizeRetryAfterHeader("invalid"))
+        assertNull(NativeAgentHubStreamPolicy.sanitizeRetryAfterHeader("   "))
+        assertNull(NativeAgentHubStreamPolicy.sanitizeRetryAfterHeader(null))
+    }
+
+    @Test
     fun classifiesNon2xxStatusesAndTransientGraceWindow() {
-        assertEquals(UpstreamHttpDirective.PauseAuthOrRedirect, NativeAgentHubStreamPolicy.classifyNon2xx(302, null))
-        assertEquals(UpstreamHttpDirective.PauseAuthOrRedirect, NativeAgentHubStreamPolicy.classifyNon2xx(307, null))
-        assertEquals(UpstreamHttpDirective.PauseAuthOrRedirect, NativeAgentHubStreamPolicy.classifyNon2xx(401, null))
-        assertEquals(UpstreamHttpDirective.PauseAuthOrRedirect, NativeAgentHubStreamPolicy.classifyNon2xx(403, null))
+        assertEquals(UpstreamHttpDirective.PauseRedirect, NativeAgentHubStreamPolicy.classifyNon2xx(302, null))
+        assertEquals(UpstreamHttpDirective.PauseRedirect, NativeAgentHubStreamPolicy.classifyNon2xx(307, null))
+        assertEquals(UpstreamHttpDirective.PauseAuth, NativeAgentHubStreamPolicy.classifyNon2xx(401, null))
+        assertEquals(UpstreamHttpDirective.PauseAuth, NativeAgentHubStreamPolicy.classifyNon2xx(403, null))
         assertEquals(UpstreamHttpDirective.ResetCursorAndRetry, NativeAgentHubStreamPolicy.classifyNon2xx(400, null))
         assertEquals(
             UpstreamHttpDirective.DisconnectAndBackoff(5_000L),

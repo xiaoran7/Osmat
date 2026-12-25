@@ -84,7 +84,7 @@ export function ComposerAddMenuPopover({
     setFilesLoading(true);
     void store
       .listWorkspaceTree('')
-      .then((items) => setFiles(items.slice(0, 40)))
+      .then((items) => setFiles(items.filter((f) => !f.isDir).slice(0, 24)))
       .catch(() => setFiles([]))
       .finally(() => setFilesLoading(false));
   };
@@ -143,7 +143,7 @@ export function ComposerAddMenuPopover({
             </div>
           ) : (
             <div className="composer-ws-dirs">
-              {files.filter((f) => !f.isDir).slice(0, 24).map((file) => (
+              {files.map((file) => (
                 <button
                   key={file.path}
                   type="button"
