@@ -8,6 +8,7 @@
 import { clearAgentHubInsightsCache } from './agenthubInsightsCache';
 import { clearCachedRemoteSessionEvents } from '../state/agentHubPreload';
 import { disconnectArchiveSync } from '../state/archivedSessionsStore';
+import { resetEphemeralTenantStores } from '../state/ephemeralStores';
 import { clearBootstrapSwrSnapshot, LS_PRODUCT_KEYS } from '../state/productAndroidBridge';
 import { clearAllQuestionDrafts } from '../state/questionDraftStore';
 import { invalidateSessionDraftMirror, resetScrollPositionMemory } from '../utils/experienceContinuity';
@@ -78,6 +79,7 @@ function collectTenantDynamicKeys(storage: Storage | undefined): string[] {
 export function clearPlatformTenantCaches(): void {
   resetScrollPositionMemory();
   invalidateSessionDraftMirror();
+  resetEphemeralTenantStores();
   clearBootstrapSwrSnapshot();
   clearAgentHubInsightsCache();
   clearCachedRemoteSessionEvents();

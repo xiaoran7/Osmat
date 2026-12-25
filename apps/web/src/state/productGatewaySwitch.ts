@@ -20,9 +20,8 @@ import {
   setStoredGatewayBaseUrl,
 } from './productApiClient';
 import { EMPTY_DECLARATIVE_MEMORY } from './productSseClient';
-import {
-  lastTurnUsageBySession, lastUsageBySession, setStreamingDeltaSnapshot,
-} from './ephemeralStores';
+import { resetEphemeralTenantStores } from './ephemeralStores';
+import { invalidateSessionDraftMirror } from '../utils/experienceContinuity';
 
 export interface GatewaySwitchResetDeps {
   runEpochRef: MutableRefObject<number>;
@@ -81,16 +80,15 @@ export function resetStateForGatewaySwitch(deps: GatewaySwitchResetDeps, url: st
   deps.setLastRunAborted(false);
   deps.streamingRunRef.current = null;
   deps.setStreamingRun(null);
-  setStreamingDeltaSnapshot(null);
   deps.liveEntriesRef.current = [];
   deps.activeRunSettledRef.current = null;
 
-  // 2. Clear queued prompts, pending approvals, and per-session token usage caches.
+  // 2. Clear queued prompts, pending approvals, ephemeral composer/usage/streaming stores, and draft scope.
   deps.queuedBySessionRef.current = {};
   deps.setQueuedBySession({});
   deps.clearAllApprovals();
-  lastUsageBySession.clear();
-  lastTurnUsageBySession.clear();
+  resetEphemeralTenantStores();
+  invalidateSessionDraftMirror();
 
   // 3. Reset all gateway-scoped state slices before persisting the new gateway URL.
   deps.setActiveSessionId('');

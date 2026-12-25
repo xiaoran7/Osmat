@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复登出、切账号与切换网关时内存输入态与草稿作用域键未同步重置导致的跨租户输入残留与草稿复活问题（`ephemeralStores.ts`、`experienceContinuity.ts`、`ComposerAuxiliaryBars.tsx`、`platformCacheReset.ts`、`productGatewaySwitch.ts`）：新增 `resetEphemeralTenantStores()` 同步清空 `currentComposerText`、会话用量 Map 与 `currentStreamingDelta` 并通知订阅方；将 `lastActiveDraftScopeKey` 与 `syncComposerDraftScope` 收敛至 `experienceContinuity.ts` 并在 `invalidateSessionDraftMirror()` 中同步归零；修复 `useDraftPersistence` 在检测到 `draftInvalidationEpoch` 变更时立即取消挂起的 180ms 防抖并同步 `invalidationEpochRef` 与 `scopeSnapshotRef` 至已清空态；在 `clearPlatformTenantCaches()` 与 `resetStateForGatewaySwitch()` 中统一复用上述清理入口，并在 `apps/web/test/platform-tenant-isolation.test.ts` 补齐 `Welcome -> Welcome`、`Session A -> Welcome` 与网关切换回归测试。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。

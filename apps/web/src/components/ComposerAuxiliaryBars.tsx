@@ -32,7 +32,11 @@ import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 import type { RemoteLaunchTarget } from './ComposerRemoteTargetPicker';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { getSessionActiveBranchEntries } from '../state/productSessionTree';
-import { readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
+import {
+  resetComposerDraftScope as resetComposerDraftScopeForTest,
+  syncComposerDraftScope,
+  writeSessionDraft,
+} from '../utils/experienceContinuity';
 import { AgentHubRemoteFolderModal } from './AgentHubRemoteFolderModal';
 import { IconClose, IconPlus, IconShieldKey } from './Icons';
 import { RemoteMessageImages } from './RemoteMessageImages';
@@ -124,30 +128,7 @@ function formatBytesCompact(size: number): string {
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/**
- * Module-level active draft scope tracker so unmounting the Welcome composer and mounting
- * the Session dock composer (or vice versa) always flushes the outgoing scope first and
- * restores `readSessionDraft(incomingScope)` without clobbering target drafts.
- */
-let lastActiveDraftScopeKey: string | null = null;
-
-export function resetComposerDraftScopeForTest(): void {
-  lastActiveDraftScopeKey = null;
-}
-
-export function syncComposerDraftScope(
-  nextScopeKey: string,
-  currentText: string,
-  setComposerText: (next: string) => void,
-): void {
-  if (lastActiveDraftScopeKey === nextScopeKey) return;
-  const previous = lastActiveDraftScopeKey;
-  lastActiveDraftScopeKey = nextScopeKey;
-  if (previous === null && currentText) return;
-  if (previous !== null) writeSessionDraft(previous, currentText);
-  const restored = readSessionDraft(nextScopeKey);
-  if (restored !== currentText) setComposerText(restored);
-}
+export { resetComposerDraftScopeForTest, syncComposerDraftScope };
 
 export interface AttachFilesToComposerOptions {
   queue?: SerializedAttachmentQueue;

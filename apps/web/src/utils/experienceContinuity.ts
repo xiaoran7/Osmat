@@ -203,6 +203,7 @@ let persistedDraftMirrorHydrated = false;
 let draftMirrorRevision = 0;
 let draftGlobalRevision = 0;
 let draftInvalidationEpoch = 0;
+let lastActiveDraftScopeKey: string | null = null;
 const draftScopeRevisions = new Map<string, number>();
 let boundDraftStorageWindow: Window | null = null;
 
@@ -238,8 +239,27 @@ function clearDraftMirrorCache(): void {
   draftScopeRevisions.clear();
 }
 
+export function resetComposerDraftScope(): void {
+  lastActiveDraftScopeKey = null;
+}
+
+export function syncComposerDraftScope(
+  nextScopeKey: string,
+  currentText: string,
+  setComposerText: (next: string) => void,
+): void {
+  if (lastActiveDraftScopeKey === nextScopeKey) return;
+  const previous = lastActiveDraftScopeKey;
+  lastActiveDraftScopeKey = nextScopeKey;
+  if (previous === null && currentText) return;
+  if (previous !== null) writeSessionDraft(previous, currentText);
+  const restored = readSessionDraft(nextScopeKey);
+  if (restored !== currentText) setComposerText(restored);
+}
+
 export function invalidateSessionDraftMirror(): void {
   clearDraftMirrorCache();
+  lastActiveDraftScopeKey = null;
   draftInvalidationEpoch += 1;
 }
 
@@ -285,6 +305,7 @@ export function resetSessionDraftCacheForTest(): void {
   draftMirrorRevision = 0;
   draftGlobalRevision = 0;
   draftInvalidationEpoch = 0;
+  lastActiveDraftScopeKey = null;
   draftScopeRevisions.clear();
 }
 
@@ -460,7 +481,14 @@ export function useDraftPersistence(
       return;
     }
     if (isInvalidated()) {
+      clearTimer();
       invalidationEpochRef.current = draftInvalidationEpoch;
+      scopeSnapshotRef.current = {
+        scopeKey,
+        text: '',
+        revision: getDraftScopeRevision(scopeKey),
+      };
+      return;
     }
     if (getMirroredSessionDraft(scopeKey) === text) {
       clearTimer();
