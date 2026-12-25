@@ -95,14 +95,16 @@ export function isAnyLiveExecutionState(raw: string | undefined): boolean {
   return isLiveRunningExecutionState(raw) || isLiveWaitingExecutionState(raw);
 }
 
-export function isTerminalExecutionState(state: string): boolean {
-  return /^(completed|done|failed|error|interrupted|stopped|cancelled|canceled|exited|terminated)$/u.test(state);
+const TERMINAL_EXECUTION_STATE_RE = /^(?:completed|done|failed|error|interrupted|stopped|cancelled|canceled|exited|terminated)$/iu;
+
+export function isTerminalExecutionState(state: string | undefined): boolean {
+  return TERMINAL_EXECUTION_STATE_RE.test((state ?? '').trim());
 }
 
 export function preserveFinishedCodexTurn(previous: RemoteSessionInfo | undefined, incoming: RemoteSessionInfo) {
   if (!previous || !previous.controlConnected || !incoming.controlConnected ||
       previous.hostGeneration !== incoming.hostGeneration || previous.providerSessionId !== incoming.providerSessionId ||
-      previous.currentTurnId !== null || incoming.currentTurnId !== null ||
+      (previous.currentTurnId ?? null) !== null || (incoming.currentTurnId ?? null) !== null ||
       !isTerminalExecutionState(previous.executionState) || !isLiveRunningExecutionState(incoming.executionState)) return incoming;
   return { ...incoming, executionState: previous.executionState, bindingStateAtMs: previous.bindingStateAtMs };
 }
@@ -172,9 +174,55 @@ export interface CandidateConnectPlan {
   command?: Record<string, unknown>;
 }
 
+function scoreExistingCandidateSibling(runner: RemoteRunnerInfo, session: RemoteSessionInfo): [number, number, number, number, number] {
+  const runnerGen = runner.hostGeneration.trim();
+  const sessGen = session.hostGeneration.trim();
+  const staleGen = Boolean(runnerGen && sessGen && sessGen !== runnerGen);
+  const genRank = !runnerGen ? 1 : sessGen === runnerGen ? 2 : !sessGen ? 1 : 0;
+  const activeControlRank = !staleGen && session.controlConnected ? 1 : 0;
+  const onlineRank = !staleGen && session.online ? 1 : 0;
+  const state = session.executionState.trim().toLowerCase();
+  const stateRank = staleGen || !state || state === 'unknown' || state === 'releasing_control'
+    ? 0
+    : isAnyLiveExecutionState(state)
+      ? 2
+      : 1;
+  const activityAt = Math.max(session.lastActivityAtMs ?? 0, session.bindingStateAtMs ?? 0);
+  return [genRank, activeControlRank, onlineRank, stateRank, activityAt];
+}
+
+function selectBestExistingCandidateSession(
+  runner: RemoteRunnerInfo,
+  sessions: ReadonlyArray<RemoteSessionInfo>,
+  pidLower: string,
+): RemoteSessionInfo | undefined {
+  if (!pidLower) return undefined;
+  let best: RemoteSessionInfo | undefined;
+  let bestScore: [number, number, number, number, number] | undefined;
+  for (const session of sessions) {
+    if (session.runnerId !== runner.id || session.providerSessionId?.trim().toLowerCase() !== pidLower) continue;
+    const score = scoreExistingCandidateSibling(runner, session);
+    if (!bestScore) {
+      best = session;
+      bestScore = score;
+      continue;
+    }
+    for (let i = 0; i < score.length; i++) {
+      if (score[i]! !== bestScore[i]!) {
+        if (score[i]! > bestScore[i]!) {
+          best = session;
+          bestScore = score;
+        }
+        break;
+      }
+    }
+  }
+  return best;
+}
+
 /**
  * Aligns candidate click routing with AgentHub Web (`useRemoteLaunch.ts`):
- * - Reuses any already-bound session for `(runner.id, cand.providerSessionId)` (avoids `native_session_already_bound`).
+ * - Reuses the highest-ranked already-bound session for `(runner.id, cand.providerSessionId)` (avoids `native_session_already_bound`).
  * - Prefers `preview` when `runner.universalPreview`, `codex_session_control` on Codex threads, or `cand.resumable === false`.
  * - Omits `agent_type` on preview/resume and preserves Codex UUID as `hub_session_id`.
  */
@@ -186,9 +234,7 @@ export function resolveCandidateConnectPlan(params: {
 }): CandidateConnectPlan {
   const { runner, candidate, sessions, makeFallbackHubId } = params;
   const pidLower = candidate.providerSessionId.trim().toLowerCase();
-  const existing = sessions.find(
-    (s) => s.runnerId === runner.id && s.providerSessionId?.trim().toLowerCase() === pidLower,
-  );
+  const existing = selectBestExistingCandidateSession(runner, sessions, pidLower);
   if (existing) {
     return { kind: 'existing', hubSessionId: existing.hubSessionId };
   }
@@ -413,7 +459,7 @@ export function enrichSessionsWithRunners(
 
     const staleBinding = runner?.hostGeneration && sess.hostGeneration && runner.hostGeneration !== sess.hostGeneration;
     const controlConnected = !staleBinding && sess.controlConnected;
-    const currentTurnId = staleBinding ? null : sess.currentTurnId;
+    const currentTurnId = staleBinding ? null : (sess.currentTurnId ?? null);
     const rawState = staleBinding ? 'unknown' : sess.executionState.trim().toLowerCase();
     const candState = (cand?.executionState || '').trim().toLowerCase();
     const candidateAt = cand?.lastActivityAtMs;
@@ -433,11 +479,11 @@ export function enrichSessionsWithRunners(
     const runnerOffline = runner ? !runner.online || (sess.gatewayHistory && !sess.online) : !sess.online;
 
     let resolvedState = staleBinding ? 'idle' : rawState || 'unknown';
-    const finishedControlledTurn = controlConnected && currentTurnId === null && rawState === 'running' &&
+    const finishedControlledTurn = controlConnected && !currentTurnId && rawState === 'running' &&
       codexTurnKnown && candState === 'idle' && cand?.desktopActive === false &&
       (candidateAt ?? 0) >= (sess.lastActivityAtMs ?? 0);
     // Codex reports unknown after closing a thread. Its catalog timestamp may predate the release.
-    const idlePreview = rawState === 'unknown' && !controlConnected && currentTurnId === null && !sess.desktopActive &&
+    const idlePreview = rawState === 'unknown' && !controlConnected && !currentTurnId && !sess.desktopActive &&
       cand?.provider === 'codex' && cand.desktopActive === false &&
       (candState === '' || candState === 'idle' || candIsTerminal);
     if (finishedControlledTurn || idlePreview) {

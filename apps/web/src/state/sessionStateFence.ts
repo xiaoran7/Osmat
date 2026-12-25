@@ -65,10 +65,13 @@ export function reconcileSessionSnapshot(
     old.hostGeneration === incoming.hostGeneration &&
     (old.providerSessionId === incoming.providerSessionId || !incoming.providerSessionId)
   ) {
-    if (resolveEffectiveBindingStateAtMs(old) > snapshotStartedAt) {
+    const oldAtMs = resolveEffectiveBindingStateAtMs(old);
+    const goingOffline = old.online && !incoming.online;
+    if (!goingOffline && oldAtMs > snapshotStartedAt) {
       return old;
     }
     const changed =
+      old.online !== incoming.online ||
       old.controlConnected !== incoming.controlConnected ||
       old.executionState !== incoming.executionState ||
       (old.currentTurnId ?? null) !== (incoming.currentTurnId ?? null);
@@ -85,7 +88,7 @@ export function reconcileSessionSnapshot(
     if (changed || old.bindingStateAtMs !== undefined) {
       return {
         ...incoming,
-        bindingStateAtMs: changed ? snapshotStartedAt : old.bindingStateAtMs,
+        bindingStateAtMs: changed ? Math.max(snapshotStartedAt, oldAtMs) : old.bindingStateAtMs,
         ...(incoming.controlConnected ? { desktopActive: false } : {}),
       };
     }

@@ -436,7 +436,9 @@ pub fn respond_daemon_interaction(
             if let Some(cmd) = step.as_ref().and_then(|s| {
                 s.pointer("/requestedInteraction/runCommand/proposedCommandLine")
                     .or_else(|| s.pointer("/requestedInteraction/runCommand/commandLine"))
-                    .or_else(|| s.pointer("/metadata/requestedInteraction/runCommand/proposedCommandLine"))
+                    .or_else(|| {
+                        s.pointer("/metadata/requestedInteraction/runCommand/proposedCommandLine")
+                    })
                     .or_else(|| s.pointer("/metadata/requestedInteraction/runCommand/commandLine"))
                     .or_else(|| s.pointer("/runCommand/proposedCommandLine"))
                     .or_else(|| s.pointer("/runCommand/commandLine"))
@@ -456,7 +458,9 @@ pub fn respond_daemon_interaction(
             let mut fp = json!({ "allow": approved });
             if let Some(uri) = step.as_ref().and_then(|s| {
                 s.pointer("/requestedInteraction/filePermission/absolutePathUri")
-                    .or_else(|| s.pointer("/metadata/requestedInteraction/filePermission/absolutePathUri"))
+                    .or_else(|| {
+                        s.pointer("/metadata/requestedInteraction/filePermission/absolutePathUri")
+                    })
                     .and_then(Value::as_str)
             }) {
                 fp["absolutePathUri"] = json!(uri);
@@ -566,7 +570,9 @@ pub(crate) fn emit_waiting_interaction(
             .map(|arr| {
                 arr.iter()
                     .filter_map(|o| {
-                        let label = o.as_str().or_else(|| o.get("text").and_then(Value::as_str))?;
+                        let label = o
+                            .as_str()
+                            .or_else(|| o.get("text").and_then(Value::as_str))?;
                         let mut opt = json!({ "label": label });
                         if let Some(desc) = o
                             .get("description")
@@ -635,8 +641,19 @@ pub(crate) fn emit_waiting_interaction(
             .to_owned();
         Some(("approval_interaction", "Approval", s))
     } else if let Some(mcp) = req.get("mcp") {
-        let srv = mcp.get("serverName").or_else(|| mcp.get("server")).and_then(Value::as_str).unwrap_or("").trim();
-        let tool = mcp.get("toolName").or_else(|| mcp.get("tool")).or_else(|| mcp.get("name")).and_then(Value::as_str).unwrap_or("").trim();
+        let srv = mcp
+            .get("serverName")
+            .or_else(|| mcp.get("server"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let tool = mcp
+            .get("toolName")
+            .or_else(|| mcp.get("tool"))
+            .or_else(|| mcp.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         let s = match (srv.is_empty(), tool.is_empty()) {
             (false, false) => format!("MCP: {srv} / {tool}"),
             (true, false) => format!("MCP: {tool}"),

@@ -509,4 +509,74 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
     expect(overrideProbe.status).toBe(200);
     expect(seenAuths.every((a) => a === null)).toBe(true);
   });
+
+  it('authorizes GET /v1/plugins/dovet/file/* with ?osmat_token=, hardens headers, and rejects invalid/non-GET/other routes', async () => {
+    const dataDir = makeDir('osmat-dovet-token-data-');
+    const wsDir = makeDir('osmat-dovet-token-ws-');
+    const apiToken = ['osmat', 'dovet', 'test', 'token'].join('-');
+    const uuid = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const seenAuths: Array<{ url: string; auth: string | null }> = [];
+    const srv = createOsmatServer({
+      port: 0,
+      dataDir,
+      workspaceDir: wsDir,
+      apiToken,
+      skipAdbProbe: true,
+      dovetLocalConfigPaths: [],
+      fetchImpl: createMockDovetRelayFetch(seenAuths),
+    });
+    servers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    const cfgRes = await fetch(`${url}/v1/plugins/dovet/config`, {
+      method: 'PATCH',
+      headers: { ...JSON_HEADERS, 'X-Osmat-Token': apiToken },
+      body: JSON.stringify({ enabled: true, serverUrl: 'https://clip-r2.example.com', authCode: 'relay-secret' }),
+    });
+    expect(cfgRes.status).toBe(200);
+
+    // Valid query token on inline & download GET /v1/plugins/dovet/file/<32-hex>/<name>
+    const inlineRes = await fetch(`${url}/v1/plugins/dovet/file/${uuid}/notes.txt?osmat_token=${encodeURIComponent(apiToken)}`);
+    expect(inlineRes.status).toBe(200);
+    expect(inlineRes.headers.get('referrer-policy')).toBe('no-referrer');
+    expect(inlineRes.headers.get('cache-control')).toBe('private, no-store');
+    expect(await inlineRes.text()).toBe('hello from phone');
+
+    const downloadRes = await fetch(
+      `${url}/v1/plugins/dovet/file/${uuid}/notes.txt?download=1&osmat_token=${encodeURIComponent(apiToken)}`,
+    );
+    expect(downloadRes.status).toBe(200);
+    expect(downloadRes.headers.get('content-disposition')).toContain('attachment');
+    expect(downloadRes.headers.get('referrer-policy')).toBe('no-referrer');
+    expect(downloadRes.headers.get('cache-control')).toBe('private, no-store');
+
+    // Missing or wrong token returns 401
+    expect((await fetch(`${url}/v1/plugins/dovet/file/${uuid}/notes.txt`)).status).toBe(401);
+    expect((await fetch(`${url}/v1/plugins/dovet/file/${uuid}/notes.txt?osmat_token=wrong-token`)).status).toBe(401);
+
+    // Non-32-hex path returns 401 even with valid query token
+    expect(
+      (await fetch(`${url}/v1/plugins/dovet/file/not-a-32-hex-uuid/notes.txt?osmat_token=${encodeURIComponent(apiToken)}`)).status,
+    ).toBe(401);
+
+    // Non-GET method on file proxy and query token on non-whitelisted routes return 401
+    expect(
+      (await fetch(`${url}/v1/plugins/dovet/file/${uuid}/notes.txt?osmat_token=${encodeURIComponent(apiToken)}`, { method: 'POST' })).status,
+    ).toBe(401);
+    expect(
+      (await fetch(`${url}/v1/plugins/dovet/config?osmat_token=${encodeURIComponent(apiToken)}`)).status,
+    ).toBe(401);
+    expect(
+      (
+        await fetch(`${url}/v1/plugins/dovet/send?osmat_token=${encodeURIComponent(apiToken)}`, {
+          method: 'POST',
+          headers: JSON_HEADERS,
+          body: JSON.stringify({ text: 'hi' }),
+        })
+      ).status,
+    ).toBe(401);
+
+    // Tokenless SSE stream returns 401
+    expect((await fetch(`${url}/v1/plugins/dovet/stream`)).status).toBe(401);
+  });
 });
