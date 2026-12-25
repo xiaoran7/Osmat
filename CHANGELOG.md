@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 加固 Windows `FloorJobCage` 进程笼启动与回收边界（`apps/desktop-win/crates/win-driver/src/floor_job.rs`）：`FloorJobCage::spawn_command` 改用 `CREATE_NO_WINDOW | CREATE_SUSPENDED` 挂起拉起子进程，在完成 `AssignProcessToJobObject` 后经 `CreateToolhelp32Snapshot`/`OpenThread`/`ResumeThread` 恢复主线程，任一步骤失败立即 `kill` + `wait` 避免挂起孤儿；`exec_jailed_command` 保留 `tracked_pids` 全量列表按全部子/孙进程统计 `surviving_processes_after_close`（任一存活即置 `ok: false`），并以有界 `PipeCollector` 替代无界 `JoinHandle::join()` 防止继承管道句柄导致退出期挂死，补充快速退出、早期孙进程回收、多 PID 存活统计与有界管道排空回归单测。
 - **整合并修复 7 个遗留 PR（#541、#555、#496、#503、#561、#420、#483）**：
   - 数据库损坏恢复后，未导入过的旧会话文件 `product-sessions.json` 不再在后续启动时被删除（`product-sqlite.ts` 以 `skipped` 标记区分"跳过"与"已迁移"）。
   - Android 仅在主密钥永久失效或损坏时重建密钥并清空密文；密钥库临时故障保留已存凭据。
