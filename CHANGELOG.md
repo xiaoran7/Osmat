@@ -6,7 +6,17 @@
 
 ## [Unreleased]
 
-- 修复草稿同步在切换会话卸载时丢弃在途 `save_draft` 回执及重连后未重置草稿能力缓存的问题：`createSharedDraftSync` 在 `!active` 早退前先以单调修订号守卫落盘已确认的 `saved.revision`（保留卸载后本地编辑或 `clear()` 产生的 `dirty: true`，并跳过文本不匹配或低修订号迟到回执且不触发已卸载 UI 回调），消除返回续写时的误报 409 冲突；`useAgentHubStore` 的 `resetConnection()` 通过 `useAgentHubEndpoint.ts` 抽离的 `resetRemoteConnectionCaches()` 同步调用 `resetDraftEndpointCapabilities()`，使升级后的网关在重连时无需刷新页面即可恢复草稿同步。
+- 修复草稿同步在切换会话卸载时丢弃在途 `save_draft` 回执及重连后未重置草稿能力缓存的问题：`createSharedDraftSync` 在 `!active` 早退前先以单调修订号与作用域编辑代次守卫落盘已确认的 `saved.revision`（仅推进已确认修订号，保留卸载后同作用域新实例编辑或 `clear()` 产生的 `dirty: true`，并跳过文本不匹配或低修订号迟到回执且不触发已卸载 UI 回调），消除返回续写时的误报 409 冲突与未保存草稿被误覆盖问题；`useAgentHubStore` 的 `resetConnection()` 通过 `useAgentHubEndpoint.ts` 抽离的 `resetRemoteConnectionCaches()` 同步调用 `resetDraftEndpointCapabilities()`，使升级后的网关在重连时无需刷新页面即可恢复草稿同步。
+
+### 2026-12-25 · 工作区记忆与手机梦游
+
+- 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。
+- 独立 Android 端支持工作区记忆、自动梦游、手动总结与跨会话召回。手机的工作区摘要保存在应用私有目录。
+- 手机和 Hub 在摘要以外保留最多 12 条带主题词和同义词的细节，按命中词数和时间选取最多 3 条。支持单独关闭引用记忆，手动设为通用偏好，或在远端会话的附件菜单中预览并插入草稿。
+- 修正 Android 断线重连测试的 HTTP 日期精度。503 的 Retry-After 取整秒后仍留足一秒，保留原有 800 毫秒断言。
+
+- Osmat Hub 新增按工作区隔离的记忆摘要。可立即总结或开启空闲 2 分钟后的自动梦游，支持来源回看、编辑、清除和跨会话召回。只向已配置的模型发送筛选后的用户文字和已有摘要，默认关闭自动整理。
+- 视口回归在每个场景启动前清理上个场景保存的会话选择，确保欢迎页和已打开会话按顺序验收。
 
 ### 2026-12-25 · 审查整合批次（Batch 10，共 4 项）
 
