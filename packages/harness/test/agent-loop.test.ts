@@ -771,4 +771,28 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
     expect(res.entries.filter((e) => e.title === 'Claim-Receipt Verification Gate')).toHaveLength(2);
     expect(res.entries.at(-1)?.receiptCheck?.passed).toBe(true);
   });
+
+  it('preserves grep_search truncated flag on desktop host path and fails fast on invalid regex', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('search files', 'desktop'), diy);
+    const { workspace } = createMemoryWorkspace({ 'a.ts': 'export const alpha = 1;\n' });
+    let hostCalls = 0;
+    const base = { prompt: 'search', model: FRONTIER_MODEL, decision, diy, workspace };
+    const { streamTurn } = createScriptedStream([
+      () => ({ toolCalls: [makeCall('g1', 'grep_search', { query: 'alpha', maxResults: 1 }), makeCall('g2', 'grep_search', { query: '[unclosed', isRegex: true })] }),
+      () => ({ text: 'done' }),
+    ]);
+    const res = await runAdaptiveAgentLoop({
+      ...base, sessionId: 'sess-grep-host', streamTurn,
+      hostHandlers: { grepSearch: async () => ({ matches: [{ path: 'a.ts', line: 1, text: `hit-${++hostCalls}` }], truncated: true }) },
+    });
+    const tools = res.entries.filter((e) => e.kind === 'tool_result' && e.toolName === 'grep_search');
+    expect(hostCalls).toBe(1);
+    expect(JSON.parse(tools[0]!.content)).toMatchObject({ ok: true, count: 1, truncated: true });
+    expect(tools[1]!.toolStatus).toBe('failed');
+    expect(tools[1]!.content).toContain('Invalid regex');
+    const { streamTurn: st2 } = createScriptedStream([() => ({ toolCalls: [makeCall('g3', 'grep_search', { query: 'alpha' })] }), () => ({ text: 'ok' })]);
+    const res2 = await runAdaptiveAgentLoop({ ...base, sessionId: 'sess-grep-arr', streamTurn: st2, hostHandlers: { grepSearch: async () => [{ path: 'a.ts', line: 1, text: 'alpha' }] } });
+    expect(JSON.parse(res2.entries.find((e) => e.kind === 'tool_result' && e.toolName === 'grep_search')!.content)).toMatchObject({ ok: true, count: 1, truncated: false });
+  });
 });
