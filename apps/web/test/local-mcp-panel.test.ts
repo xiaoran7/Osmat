@@ -403,12 +403,12 @@ describe('SettingsLocalMcpPanel Cross-Scope Save Fencing', () => {
   it('switches a server off in its own file, reading that file first and leaving the open editor alone', async () => {
     const files: Record<string, string> = {
       global: '{"mcpServers":{"g":{"command":"node"}}}',
-      workspace: '{"mcpServers":{"w":{"command":"node","env":{"K":"v"}}}}',
+      workspace: '{"mcpServers":{"constructor":{"command":"node","env":{"K":"v"}}}}',
     };
     const harness = await mountLocalMcpPanelHarness({
       fetchStatus: async () => ({
         ok: true,
-        servers: [{ name: 'w', scope: 'workspace', source: 'project', transport: 'stdio', status: 'connected', toolCount: 0, tools: [], error: null, checkedAt: '' }],
+        servers: [{ name: 'constructor', scope: 'workspace', source: 'project', transport: 'stdio', status: 'connected', toolCount: 0, tools: [], error: null, checkedAt: '' }],
         configPaths: { global: '', workspace: '' }, configErrors: [], checkedAt: '',
       }),
       fetchConfig: async (scope) => ({ ok: true, scope, path: scope, exists: true, content: files[scope]!, valid: true }),
@@ -416,17 +416,21 @@ describe('SettingsLocalMcpPanel Cross-Scope Save Fencing', () => {
     });
     activeCleanup = harness.cleanup;
     const { ModernSwitch } = await import('../src/components/Primitives');
-    const flip = () => (harness.render().elements.find((el) => el.type === ModernSwitch)!.props.onChange as (next: boolean) => void)(false);
+    const flip = () => {
+      const toggle = harness.render().elements.find((el) => el.type === ModernSwitch)!;
+      expect(toggle.props.disabled).toBe(false);
+      (toggle.props.onChange as (next: boolean) => void)(false);
+    };
 
     harness.render();
     await flushMicrotasks();
     harness.render();
     // Changed on disk after the panel was opened.
-    files.workspace = '{"mcpServers":{"w":{"command":"node","env":{"K":"v2"}}}}';
+    files.workspace = '{"mcpServers":{"constructor":{"command":"node","env":{"K":"v2"}}}}';
     flip();
     await flushMicrotasks(20);
     expect(harness.saveLocalMcpConfig).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(files.workspace)).toEqual({ mcpServers: { w: { command: 'node', env: { K: 'v2' }, disabled: true } } });
+    expect(JSON.parse(files.workspace)).toEqual({ mcpServers: { constructor: { command: 'node', env: { K: 'v2' }, disabled: true } } });
     expect(harness.render().textarea?.props.value).toBe(files.global);
   });
 

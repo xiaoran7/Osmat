@@ -159,7 +159,7 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
   }, [loadConfig, scope]);
 
   const handleReconnect = async (serverName: string) => {
-    if (!isServerHub || reconnectingMap[serverName]) return;
+    if (!isServerHub || reconnectingMap[serverName] === true) return;
     const targetWorkspace = activeWorkspace;
     setReconnectingMap((prev) => ({ ...prev, [serverName]: true }));
     try {
@@ -347,8 +347,8 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
             ) : (
               <div>
                 {servers.map((srv, idx) => {
-                  const reconnecting = Boolean(reconnectingMap[srv.name]);
-                  const toolsExpanded = Boolean(expandedTools[srv.name]);
+                  const reconnecting = reconnectingMap[srv.name] === true;
+                  const toolsExpanded = expandedTools[srv.name] === true;
                   const statusTone =
                     srv.status === 'connected'
                       ? 'pill pill-ok'
@@ -426,7 +426,7 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
                               type="button"
                               className="local-mcp-tools-toggle"
                               aria-expanded={toolsExpanded}
-                              onClick={() => setExpandedTools((prev) => ({ ...prev, [srv.name]: !prev[srv.name] }))}
+                              onClick={() => setExpandedTools((prev) => ({ ...prev, [srv.name]: !toolsExpanded }))}
                             >
                               {toolsExpanded
                                 ? (isEn ? 'Hide discovered tools' : '收起已发现工具')
