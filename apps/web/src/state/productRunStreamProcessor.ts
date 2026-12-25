@@ -241,9 +241,9 @@ export function createRunStreamEventProcessor(
     if (!dirtyDelta) return;
     dirtyDelta = false;
     if (ctx.myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(ctx.sid)) return;
-    if (streamingRunRef.current && streamingRunRef.current.sessionId === ctx.sid) {
-      streamingRunRef.current = { ...streamingRunRef.current, thinkingText: accThinking, assistantText: accText };
-    }
+    const cur = streamingRunRef.current;
+    if (!cur || cur.sessionId !== ctx.sid) return;
+    streamingRunRef.current = { ...cur, thinkingText: accThinking, assistantText: accText };
     setStreamingDeltaSnapshot(buildDeltaSnapshot());
   };
 
@@ -434,6 +434,11 @@ export function createRunStreamEventProcessor(
 
   return {
     handleEvent,
+    cancelPendingDelta: () => {
+      if (deltaRafId !== null) { window.cancelAnimationFrame(deltaRafId); deltaRafId = null; }
+      dirtyDelta = false;
+      if (liveEntriesRef.current === liveEntries) liveEntriesRef.current = [];
+    },
     finalizeTail: () => {
       if (liveEntriesRef.current === liveEntries) liveEntriesRef.current = [];
       if (deltaRafId !== null) { window.cancelAnimationFrame(deltaRafId); deltaRafId = null; }

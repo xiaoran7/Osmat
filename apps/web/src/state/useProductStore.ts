@@ -23,16 +23,17 @@ import {
   resolveAttachmentScopeKey, WELCOME_ATTACHMENT_SCOPE,
 } from './productSessionTree';
 import { useSessionSearchJump } from './useSessionSearchJump';
-import { clearBootstrapSwrSnapshot, getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './productAndroidBridge';
+import { getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './productAndroidBridge';
 import {
   DEFAULT_BUILTIN_AGENTS, DEFAULT_HOST_CAPABILITIES, DEFAULT_PRODUCT_SETTINGS,
   branchProductSession, compileProductPrompt, createProductSession, deleteProductSession,
   exportProductSessionMarkdown, fetchProductBootstrap, fetchProductSession, getActiveConnectionInfo,
   getStoredGatewayBaseUrl, readCachedProductBootstrap, resolveHubApiUrl,
-  rollbackProductCheckpoint, setStoredGatewayBaseUrl, sortSessionsList,
+  rollbackProductCheckpoint, sortSessionsList,
   updateProductSession, updateProductSettings,
 } from './productApiClient';
 import { abortActiveProductRun, fetchActiveProductRuns } from './productSseClient';
+import { resetStateForGatewaySwitch } from './productGatewaySwitch';
 import { tagCompiledPromptPreview, useProductRunActions, type SendPromptOptions } from './productRunActions';
 import {
   applyBootstrapModelReconciliation, applySelectedAgentChange, localComposerDefaults, readLocalMode,
@@ -413,26 +414,6 @@ export function useProductStore(options?: {
     return () => clearTimeout(timer);
   }, [refreshCompiledPrompt, rightSidebarOpen, rightSidebarTab, modals.settings]);
 
-  const saveGatewayBaseUrl = useCallback(async (url: string) => {
-    setPendingApproval(null);
-    selectSessionAbortRef.current?.abort();
-    selectSessionAbortRef.current = null;
-    selectSessionSeqRef.current += 1;
-    setStoredGatewayBaseUrl(url);
-    clearBootstrapSwrSnapshot();
-    setGatewayBaseUrl(getStoredGatewayBaseUrl());
-    setActiveSessionId('');
-    sessionsRef.current = [];
-    setSessions([]);
-    setSettings(DEFAULT_PRODUCT_SETTINGS);
-    setWorkspaces([]);
-    setHistory(null);
-    hydratedSessionLruRef.current = [];
-    deletedSessionIdsRef.current.clear();
-    await refreshBootstrap();
-    pushToast(url.trim() ? '已保存服务地址并重新连接' : '已恢复默认本机自动连接');
-  }, [refreshBootstrap, pushToast, setActiveSessionId]);
-
   const activeSession = useMemo(() => sessions.find((s) => s.sessionId === activeSessionId) ?? null, [sessions, activeSessionId]);
 
   const applySessionSelection = useCallback((id: string) => {
@@ -575,6 +556,20 @@ export function useProductStore(options?: {
     runAbortRef, manualAbortedRef, startingRunRef, runEpochRef, activeRunSettledRef,
     deletedSessionIdsRef, sendPromptRef,
   });
+
+  const saveGatewayBaseUrl = useCallback(async (url: string) => {
+    resetStateForGatewaySwitch({
+      runEpochRef, runAbortRef, manualAbortedRef, setLastRunAborted, streamingRunRef, setStreamingRun,
+      liveEntriesRef, activeRunSettledRef, queuedBySessionRef, setQueuedBySession, setPendingApproval,
+      selectSessionAbortRef, selectSessionSeqRef, promptCompileSeqRef, setActiveSessionId, sessionsRef,
+      setSessions, setSessionsUnavailable, settingsRef, setSettings, setWorkspaces, setSelectedWorkspacePathState,
+      workspaceExplicitlyClearedRef, setHistory, setCheckpoints, setMemory, setSkills, setModels, composerRef,
+      setOsmatHome, setCompiledPrompt, setServerVersion, setHostCapabilities, setMagpieConnected, setAgents,
+      setAndroidStatus, hydratedSessionLruRef, deletedSessionIdsRef, setGatewayBaseUrl,
+    }, url);
+    await refreshBootstrap();
+    pushToast(url.trim() ? '已保存服务地址并重新连接' : '已恢复默认本机自动连接');
+  }, [refreshBootstrap, pushToast, setActiveSessionId, setAgents, setAndroidStatus, setMemory, setSkills, setWorkspaces]);
 
   const promoteQueuedPromptToSteer = useCallback(async (itemId: string) => {
     const target = Object.values(queuedBySessionRef.current).flat().find((it) => it.id === itemId);

@@ -109,10 +109,11 @@ class MagpieCloudGatewayClientTest {
             }
             server.createContext("/v1/magpie/mcp/web-search") { ex ->
                 val reqBody = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                val reqId = Json.parseToJsonElement(reqBody).jsonObject["id"]?.jsonPrimitive?.content ?: "1"
                 val resp = if ("tools/list" in reqBody) {
-                    """{"jsonrpc":"2.0","id":"1","result":{"tools":[{"name":"search","description":"Web search"}]}}"""
+                    """{"jsonrpc":"2.0","id":"$reqId","result":{"tools":[{"name":"search","description":"Web search"}]}}"""
                 } else {
-                    "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ANDROID_MCP_OK\"}]}}\n\n"
+                    "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"$reqId\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ANDROID_MCP_OK\"}]}}\n\n"
                 }
                 val b = resp.toByteArray(StandardCharsets.UTF_8)
                 ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
@@ -475,7 +476,7 @@ class MagpieCloudGatewayClientTest {
                   "series": [
                     {"time":"$tenDaysAgoIso","calls":10,"input":1000,"output":500,"cache_read":0,"cache_write":0,"cost":0.5,"errors":1,"by":{"model":{"old-model":{"calls":10,"tokens":1500,"cost":0.5}},"provider":{"legacy":{"calls":10,"tokens":1500,"cost":0.5}}}},
                     {"time":"$threeDaysAgoIso","calls":5,"input":400,"output":200,"cache_read":100,"cache_write":50,"cost":0.3,"errors":0,"by":{"model":{"gpt-5.4":{"calls":5,"tokens":750,"cost":0.3}},"provider":{"openai":{"calls":5,"tokens":750,"cost":0.3}}}},
-                    {"time":"$todayIso","calls":3,"input":300,"output":150,"cache_read":50,"cache_write":25,"cost":0.2,"errors":0,"by":{"model":{"claude-opus-4-6":{"calls":3,"tokens":525,"cost":0.2}},"provider":{"anthropic":{"calls":3,"tokens":525,"cost":0.2}}}}
+                    {"time":"$todayIso","calls":3,"input":300,"output":150,"cache_read":50,"cache_write":25,"cost":0.2,"errors":0,"by":{"model":{"claude-opus-4-6":{"calls":3,"tokens":525,"cost":0.2}},"provider":{"anthropic":{"calls":3,"tokens":525,"cost":0.2}},"account":{"acct-a":{"calls":3,"tokens":525,"cost":0.2}}}}
                   ],
                   "by_account": {"acct-a": {"requests": 8, "input_tokens": 700, "output_tokens": 350, "cost_usd": 0.5}}
                 }"""

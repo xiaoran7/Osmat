@@ -518,8 +518,7 @@ pub(crate) fn emit_step_events(
         // Only genuine background tasks carry the explicit Antigravity marker; normal
         // foreground steps also pass through CORTEX_STEP_STATUS_RUNNING and must NOT
         // be tagged `background: true` (which creates duplicate status rows & leaks).
-        let is_bg_running =
-            !terminal && raw_out.contains("Tool is running as a background task");
+        let is_bg_running = !terminal && raw_out.contains("Tool is running as a background task");
 
         if is_bg_running {
             if !state.background_tools.contains_key(&step_idx)
