@@ -34,6 +34,8 @@
 
 - 修复队列消息编辑或重试回滚期间切换会话/卸载组件导致附件丢失的问题：`useRemotePromptQueue.ts` 为 `setAttachments` 新增可选 `targetOverride` 与 `endpointRef` 跨端点写回阻断；`AgentHubComposerDock.tsx` 在 `handleEditQueued` 与 `handleRetryQueued` 捕获原会话目标，并在 `appendQueuedToDraft` 的 `!isSameActiveScope` 分支以追加方式将队列附件恢复至原会话暂存区（零跨会话/跨账号串台），补充跨模块 Vitest 回归测试（`apps/web/test/remote-prompt-queue-reconcile.test.ts`）。
 
+- 修复草稿持久化外部写入与卸载未刷盘导致的草稿复活、重输丢失及切页丢字问题（`apps/web/src/utils/experienceContinuity.ts`、`apps/web/src/components/AgentHubComposerDock.tsx`、`apps/web/src/lib/platformCacheReset.ts`）：在 `experienceContinuity.ts` 维护模块级 `persistedDraftMirror` 与作用域修订号，在 `readSessionDraft`、`writeSessionDraft` 与 `migrateSessionDraft` 每次调用时同步镜像，监听跨标签页 `storage` 事件即时同步或失效镜像，并在登出/切工作区缓存清理时同步失效内存镜像；更新 `useDraftPersistence` 改为对比共享镜像（保持 180 ms 防抖且键入期零同步 `localStorage` 读），在组件卸载或 `scopeKey` 切换清理时按脏状态刷盘，移除 `AgentHubComposerDock` 中冗余的手工卸载 `useEffect`（保留 `draftHandoffRef.markMigrated` 安全交接），并补充行为回归测试 `apps/web/test/draft-persistence-cache-sync.test.ts`。
+
 ### 2026-12-25 · 工作区记忆与手机梦游
 
 - 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。
