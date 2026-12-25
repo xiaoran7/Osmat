@@ -432,7 +432,7 @@ describe('@osmat/server managed runner HTTP liveness & hung-child recovery', () 
     expect(await waitForPidExit(spawnedPid)).toBe(true);
   });
 
-  it('surfaces start() failures immediately via default getStatus() without waiting for the 3s cache TTL', async () => {
+  it('surfaces missing-binary start() failure immediately via default getStatus() without waiting for the 3s cache TTL', async () => {
     const wsDir = makeTmp('osmat-runner-immediate-err-');
     vi.stubEnv('OSMAT_RUNNER_SUPERVISED_BY_HOST', '0');
     vi.stubEnv('PATH', '');
@@ -456,8 +456,11 @@ describe('@osmat/server managed runner HTTP liveness & hung-child recovery', () 
 
     const immediateStatus = await missingBinSidecar.getStatus();
     expect(immediateStatus.lastError).toBe(missingStart.message);
+  });
 
-    // Also verify startup timeout invalidates the cached status immediately
+  it('surfaces startup timeout failure immediately via default getStatus() without waiting for the 3s cache TTL', async () => {
+    vi.stubEnv('OSMAT_RUNNER_SUPERVISED_BY_HOST', '0');
+
     const timeoutWs = makeTmp('osmat-runner-timeout-err-');
     const pidLog = join(timeoutWs, 'spawned-pids.log');
     writeFileSync(

@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 加固本机 `osmat-runner` Sidecar 生命周期安全（`apps/server/src/runner-status-probe.ts`、`apps/server/src/agenthub-runner-sidecar.ts`）：在 `stop()` 中按是否实际回收托管子进程判定外部保护，避免并发 `startInFlight` 绕过 `409 EXTERNAL_RUNNER_PROTECTED`（若并发启动已拉起托管子进程仍正常回收并返回 `200`）；新增 `setLastError` 同步失效 `cachedStatus` 使 `GET /v1/desktop/osmat-runner/status` 即刻暴露启动失败；`waitForStartingRunner` 正确返回托管运行态并在超时时通过 `onTimeout` 回收滞留托管子进程；`doStart()` 改用 `isValidRunnerIdentityFile` 按随包 Rust Runner 完整契约（版本、Ed25519 公私钥与 `device_id` 一致性、RFC 3339 `created_at`）校验身份文件，损坏时先原子重命名备份再重初始化，并显式清除继承的 `AGENT_PLATFORM_IDENTITY` 环境变量（仅在托管身份文件校验通过时设置）。
+- 加固本机 `osmat-runner` Sidecar 生命周期安全（`apps/server/src/runner-status-probe.ts`、`apps/server/src/agenthub-runner-sidecar.ts`、`apps/server/src/process-tree.ts`）：在 `stop()` 中按是否实际回收托管子进程判定外部保护，避免并发 `startInFlight` 绕过 `409 EXTERNAL_RUNNER_PROTECTED`（若并发启动已拉起托管子进程仍正常回收并返回 `200`）；新增 `setLastError` 同步失效 `cachedStatus` 使 `GET /v1/desktop/osmat-runner/status` 即刻暴露启动失败；`waitForStartingRunner` 正确返回托管运行态并在超时时通过 `onTimeout` 回收滞留托管子进程；`doStart()` 改用 `isValidRunnerIdentityFile` 按随包 Rust Runner 完整契约（版本、Ed25519 公私钥与 `device_id` 一致性、RFC 3339 `created_at`）校验身份文件，损坏时先原子重命名备份再重初始化，并显式清除继承的 `AGENT_PLATFORM_IDENTITY` 环境变量（仅在托管身份文件校验通过时设置）；`killProcessTreeSafe` 在 Windows 下优先解析 `%SystemRoot%\System32\taskkill.exe` 绝对路径，避免最小 `PATH` 环境下杀进程树报 `ENOENT`。
 
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
