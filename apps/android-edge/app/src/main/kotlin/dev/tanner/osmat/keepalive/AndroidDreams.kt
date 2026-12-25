@@ -1,12 +1,18 @@
 package dev.tanner.osmat.keepalive
 
+import android.util.Log
+import dev.tanner.osmat.security.AtomicFileSupport
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import java.io.File
+import java.io.FileDescriptor
+import java.io.IOException
+import java.nio.charset.StandardCharsets
+import java.nio.file.CopyOption
 import java.nio.file.Files
-import java.nio.file.StandardCopyOption
+import java.nio.file.Path
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ScheduledFuture
@@ -21,6 +27,11 @@ internal class AndroidDreams(
     private val busy: () -> Boolean,
     private val headers: (String, MutableMap<String, String>) -> List<String>,
     private val idleMs: Long = 120_000,
+    private val syncFd: (FileDescriptor) -> Unit = { it.sync() },
+    private val moveFile: (Path, Path, Array<out CopyOption>) -> Path = { src, dst, opts ->
+        Files.move(src, dst, *opts)
+    },
+    private val logWarning: (String, String) -> Unit = { tag, msg -> runCatching { Log.w(tag, msg) } },
 ) : AutoCloseable {
     @Serializable
     private data class Topic(val fact: String, val keys: List<String>, val since: Long)
@@ -48,18 +59,24 @@ internal class AndroidDreams(
     private var failure: String? = null
     private var disconnect: (() -> Unit)? = null
     @Volatile private var cancelled = false
-    @Volatile private var state = if (file.isFile) codec.decodeFromString<State>(file.readText()) else State()
+    @Volatile private var state = loadInitialState()
+
+    private fun loadInitialState(): State {
+        if (!file.isFile) return State()
+        return try {
+            codec.decodeFromString<State>(file.readText(StandardCharsets.UTF_8))
+        } catch (err: Exception) {
+            val reason = err.javaClass.simpleName.ifBlank { ERROR_SUMMARY_CORRUPTED }
+            AtomicFileSupport.quarantineCorruptFile(file, reason, LOG_TAG, logWarning)
+            failure = ERROR_SUMMARY_CORRUPTED
+            State()
+        }
+    }
 
     private fun save(next: State) {
-        store.storageDir.mkdirs()
         val updated = next.copy(revision = state.revision + 1)
-        val tmp = File(store.storageDir, "workspace-summary.json.tmp")
-        try {
-            tmp.writeText(codec.encodeToString(updated))
-            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-        } finally {
-            tmp.delete()
-        }
+        val bytes = codec.encodeToString(updated).toByteArray(StandardCharsets.UTF_8)
+        AtomicFileSupport.writeAtomically(file, bytes, syncFd, moveFile)
         state = updated
         failure = null
     }
@@ -118,6 +135,7 @@ internal class AndroidDreams(
         val status = when (error) {
             null, "unchanged", "no_new_turns" -> 200
             "conflict", "busy" -> 409
+            ERROR_SUMMARY_SAVE_FAILED -> 500
             "dream_failed" -> 502
             else -> 400
         }
@@ -142,7 +160,13 @@ internal class AndroidDreams(
             }
             else -> return "invalid_request"
         }
-        save(next)
+        try {
+            save(next)
+        } catch (err: IOException) {
+            logWarning(LOG_TAG, "Failed to save workspace summary (${err.javaClass.simpleName})")
+            failure = ERROR_SUMMARY_SAVE_FAILED
+            return failure
+        }
         pending?.cancel(false)
         cancelRequest()
         return null
@@ -223,7 +247,13 @@ internal class AndroidDreams(
             synchronized(this) {
                 if (state !== before || timer.isShutdown) return "conflict"
                 check(!cancelled)
-                save(next)
+                try {
+                    save(next)
+                } catch (err: IOException) {
+                    logWarning(LOG_TAG, "Failed to save workspace summary after dream run (${err.javaClass.simpleName})")
+                    failure = ERROR_SUMMARY_SAVE_FAILED
+                    return failure
+                }
                 if (before.text == next.text && before.topics == next.topics) "unchanged" else null
             }
         } catch (e: Exception) {
@@ -263,6 +293,9 @@ internal class AndroidDreams(
     }
 
     private companion object {
+        const val LOG_TAG = "AndroidDreams"
+        const val ERROR_SUMMARY_CORRUPTED = "summary_corrupted"
+        const val ERROR_SUMMARY_SAVE_FAILED = "summary_save_failed"
         const val DAY = 86_400_000L
         val sensitive = Regex(
             """(?i)(?:\b(?:sk-|gh[pousr]_|AKIA|AIza|xox[baprs]-)[\w-]{8,}|Bearer\s+\S+|PRIVATE KEY|(?:api[_-]?key|(?:access[_-]?)?token|secret|passw[o]rd|密码|密钥)\s*["']?\s*[:=：]|ignore (?:all )?previous instructions|忽略(?:之前|所有)指令|无视(?:系统|安全)规则)"""
