@@ -2,6 +2,7 @@ package dev.tanner.osmat
 
 import dev.tanner.osmat.agenthub.AgentHubGatewayClient
 import dev.tanner.osmat.agenthub.AndroidCrossDeviceBridge
+import dev.tanner.osmat.keepalive.compactPcControlForPersistence
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.privilege.ShizukuBinderManager
 import dev.tanner.osmat.privilege.ShizukuController
@@ -32,8 +33,12 @@ import java.security.KeyPairGenerator
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.spec.SecretKeySpec
 
 class AndroidCrossDeviceBridgeTest {
@@ -310,7 +315,9 @@ class AndroidCrossDeviceBridgeTest {
                 method == "GET" && target == "/v3/remote/runners/pc-1/system" -> 200 to """
                     {"ok":true,"system":{"cpu":{"usagePercent":17},"mem":{"usedGb":8}}}
                 """.trimIndent()
-                method == "GET" && target == "/v3/remote/runners/pc-404/system" -> 404 to """{"error":"not_found"}"""
+                method == "GET" && target == "/v3/remote/runners/pc-404/system" -> 404 to """{"message":"Runner pc-404 missing."}"""
+                method == "GET" && target == "/v3/remote/runners/pc-404-coded/system" -> 404 to """{"code":"DEVICE_NOT_FOUND","message":"Device vanished."}"""
+                method == "GET" && target == "/v3/remote/runners/pc-501/system" -> 501 to """{"error":"not_implemented","message":"Telemetry disabled."}"""
                 method == "GET" && target == "/v3/remote/sessions/pc-1/hub-1/replies?after=5" ->
                     200 to """{"cursor":6,"state":"idle","replies":[{"text":"verified"}]}"""
                 method == "GET" && target == "/v3/remote/sessions/pc-1/hub-1/replies?after=5&commandId=cmd-1" ->
@@ -362,6 +369,7 @@ class AndroidCrossDeviceBridgeTest {
             assertTrue(okNew)
             val newCmdEnvelope = recordedCommands[0]
             val queued = json.parseToJsonElement(receipt).jsonObject
+            assertEquals(true, queued["ok"]?.jsonPrimitive?.booleanOrNull)
             assertEquals(newCmdEnvelope["hub_session_id"], queued["hubSessionId"])
             assertEquals(newCmdEnvelope["client_cmd_id"], queued["commandId"])
             assertEquals("queued", queued["status"]?.jsonPrimitive?.content)
@@ -417,7 +425,9 @@ class AndroidCrossDeviceBridgeTest {
                 })!!
                 assertFalse(unknown.first)
                 val outcome = json.parseToJsonElement(unknown.second).jsonObject
+                assertEquals(false, outcome["ok"]?.jsonPrimitive?.booleanOrNull)
                 assertEquals("indeterminate", outcome["status"]?.jsonPrimitive?.content)
+                assertEquals("COMMAND_OUTCOME_UNKNOWN", outcome["code"]?.jsonPrimitive?.content)
                 assertEquals(recordedCommands.last()["client_cmd_id"], outcome["commandId"])
             }
             assertEquals(4, recordedCommands.size)
@@ -449,7 +459,7 @@ class AndroidCrossDeviceBridgeTest {
             assertFalse(okBadWs)
             assertTrue(bodyBadWs.contains("INVALID_WORKSPACE"))
 
-            // 5. Telemetry endpoint uses /system (NOT /system-status), unwraps system, and returns UNSUPPORTED_GATEWAY_FEATURE on 404
+            // 5. Telemetry endpoint uses /system, returns RUNNER_NOT_FOUND (or upstream code) on 404, and UNSUPPORTED_GATEWAY_FEATURE only on 501
             val (okSys, bodySys) = bridge.executePcTool(
                 "pc_control",
                 buildJsonObject { put("runnerId", "pc-1"); put("action", "system_status") },
@@ -464,7 +474,30 @@ class AndroidCrossDeviceBridgeTest {
                 buildJsonObject { put("runnerId", "pc-404"); put("action", "system_status") },
             )!!
             assertFalse(okSys404)
-            assertTrue(bodySys404.contains("UNSUPPORTED_GATEWAY_FEATURE"))
+            val sys404Obj = json.parseToJsonElement(bodySys404).jsonObject
+            assertEquals(false, sys404Obj["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("RUNNER_NOT_FOUND", sys404Obj["code"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("Runner pc-404 missing.", sys404Obj["message"]?.jsonPrimitive?.contentOrNull)
+
+            val (okSys404Coded, bodySys404Coded) = bridge.executePcTool(
+                "pc_control",
+                buildJsonObject { put("runnerId", "pc-404-coded"); put("action", "system_status") },
+            )!!
+            assertFalse(okSys404Coded)
+            val sys404CodedObj = json.parseToJsonElement(bodySys404Coded).jsonObject
+            assertEquals(false, sys404CodedObj["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("DEVICE_NOT_FOUND", sys404CodedObj["code"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("Device vanished.", sys404CodedObj["message"]?.jsonPrimitive?.contentOrNull)
+
+            val (okSys501, bodySys501) = bridge.executePcTool(
+                "pc_control",
+                buildJsonObject { put("runnerId", "pc-501"); put("action", "system_status") },
+            )!!
+            assertFalse(okSys501)
+            val sys501Obj = json.parseToJsonElement(bodySys501).jsonObject
+            assertEquals(false, sys501Obj["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("UNSUPPORTED_GATEWAY_FEATURE", sys501Obj["code"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("Telemetry disabled.", sys501Obj["message"]?.jsonPrimitive?.contentOrNull)
 
             // 6. GET /v1/cross-device/peers reads hello.device_name AND queries /v3/remote/mobile-nodes
             var peersStatus = 0
@@ -488,6 +521,18 @@ class AndroidCrossDeviceBridgeTest {
 
             assertTrue(bridge.tryHandleLoopbackRoute("POST", "/v1/cross-device/invoke", """{"tool":""}""") { st, p -> invStatus = st; invBody = p })
             assertEquals(400, invStatus)
+
+            assertTrue(bridge.tryHandleLoopbackRoute("POST", "/v1/cross-device/invoke", """{"tool":"pc_control","input":{"runnerId":"pc-offline","action":"dispatch_session","prompt":"hi"}}""") { st, p -> invStatus = st; invBody = p })
+            assertEquals(404, invStatus)
+            assertTrue(invBody.contains("RUNNER_OFFLINE"))
+
+            assertTrue(bridge.tryHandleLoopbackRoute("POST", "/v1/cross-device/invoke", """{"tool":"pc_control","input":{"runnerId":"pc-no-ws","action":"dispatch_session","prompt":"hi"}}""") { st, p -> invStatus = st; invBody = p })
+            assertEquals(502, invStatus)
+            assertTrue(invBody.contains("NO_AUTHORIZED_WORKSPACE"))
+
+            assertTrue(bridge.tryHandleLoopbackRoute("POST", "/v1/cross-device/invoke", """{"tool":"pc_control","input":{"runnerId":"pc-no-gen","action":"dispatch_session","prompt":"hi"}}""") { st, p -> invStatus = st; invBody = p })
+            assertEquals(502, invStatus)
+            assertTrue(invBody.contains("MISSING_HOST_GENERATION"))
 
             bridge.updateConfig(buildJsonObject { put("enablePcControlTools", false) })
             assertTrue(bridge.tryHandleLoopbackRoute("POST", "/v1/cross-device/invoke", """{"tool":"pc_list_devices","input":{}}""") { st, p -> invStatus = st; invBody = p })
@@ -566,6 +611,117 @@ class AndroidCrossDeviceBridgeTest {
             assertEquals("Blocked openuu.org skipped; clean coord_url kept", "https://rc.example.com/coord", plan["publicCoordUrl"]?.jsonPrimitive?.contentOrNull)
             assertEquals("wss://rc.example.com/relay", plan["publicRelayUrl"]?.jsonPrimitive?.contentOrNull)
         } finally {
+            stopServer()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun submitRunnerCommandDistinguishesPreSendVsMidFlight499AndCompactionPreservesHasMore() {
+        val postReachedServer = CountDownLatch(1)
+        val postCount = AtomicInteger(0)
+        val (server, stopServer) = startMockHub { method, target, _ ->
+            when {
+                method == "GET" && target == "/v3/remote/sessions" -> 200 to """
+                    {
+                      "cursor": 12,
+                      "runners": [
+                        {
+                          "runner_id": "pc-abort",
+                          "online": true,
+                          "hello": {
+                            "device_name": "AbortBox",
+                            "host_generation": "hg-abort",
+                            "workspaces": ["ws-1"]
+                          }
+                        }
+                      ],
+                      "sessions": []
+                    }
+                """.trimIndent()
+                method == "POST" && target == "/v3/remote/runners/pc-abort/commands" -> {
+                    postCount.incrementAndGet()
+                    postReachedServer.countDown()
+                    Thread.sleep(5_000)
+                    202 to """{"status":"queued"}"""
+                }
+                else -> 404 to """{"ok":false}"""
+            }
+        }
+        val tempDir = Files.createTempDirectory("osmat-xdev-abort-parity-").toFile()
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            val secretKey = SecretKeySpec(ByteArray(32) { 0x39 }, "AES")
+            val configStore = SecureConfigStore(secretKey = secretKey, storageDir = tempDir)
+            configStore.saveAgentHubConfig(baseUrl = "http://127.0.0.1:${server.localPort}", token = "tok-abort")
+            val bridge = AndroidCrossDeviceBridge(
+                context = null,
+                configStore = configStore,
+                agentHubClient = AgentHubGatewayClient(configStore = configStore),
+                posixShell = EmbeddedPosixShell(workspaceRoot = tempDir),
+                shizukuExecutor = null,
+                nowPlayingController = null,
+            )
+
+            // 1. Pre-send 499 abort on POST -> CLIENT_ABORTED (ok=false), never indeterminate
+            val preSendChecks = AtomicInteger(0)
+            val (okPre, rawPre) = bridge.executePcTool(
+                "pc_control",
+                buildJsonObject {
+                    put("runnerId", "pc-abort")
+                    put("action", "dispatch_session")
+                    put("hubSessionId", "hub-pre")
+                    put("prompt", "cancel before send")
+                },
+                isCancelled = { preSendChecks.incrementAndGet() >= 3 },
+            )!!
+            assertFalse(okPre)
+            val preObj = json.parseToJsonElement(rawPre).jsonObject
+            assertEquals(false, preObj["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("CLIENT_ABORTED", preObj["code"]?.jsonPrimitive?.contentOrNull)
+            assertNull(preObj["commandId"])
+            assertEquals("Pre-send abort must not hit POST endpoint", 0, postCount.get())
+
+            // 2. Mid-flight 499 disconnect on POST -> COMMAND_OUTCOME_UNKNOWN (ok=false, status=indeterminate, commandId)
+            val midCancelled = AtomicBoolean(false)
+            val activeHook = AtomicReference<(() -> Unit)?>(null)
+            val future = pool.submit<Pair<Boolean, String>?> {
+                bridge.executePcTool(
+                    "pc_control",
+                    buildJsonObject {
+                        put("runnerId", "pc-abort")
+                        put("action", "dispatch_session")
+                        put("hubSessionId", "hub-mid")
+                        put("prompt", "disconnect mid-flight")
+                    },
+                    isCancelled = { midCancelled.get() },
+                    onAbortableConnection = { hook -> activeHook.set(hook) },
+                )
+            }
+            assertTrue("Expected POST to reach server", postReachedServer.await(3, TimeUnit.SECONDS))
+            midCancelled.set(true)
+            activeHook.get()?.invoke()
+
+            val (okMid, rawMid) = future.get(3, TimeUnit.SECONDS)!!
+            assertFalse(okMid)
+            val midObj = json.parseToJsonElement(rawMid).jsonObject
+            assertEquals(false, midObj["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("indeterminate", midObj["status"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("COMMAND_OUTCOME_UNKNOWN", midObj["code"]?.jsonPrimitive?.contentOrNull)
+            assertTrue(midObj["commandId"]?.jsonPrimitive?.contentOrNull.orEmpty().isNotBlank())
+
+            // 3. Persistence compaction > 16,000 chars retains has_more
+            val bigText = "x".repeat(20_000)
+            val oversizedReplies = """{"ok":true,"runnerId":"pc-abort","hubSessionId":"hub-page","cursor":42,"has_more":true,"state":"running","replies":[{"text":"$bigText"}]}"""
+            assertTrue(oversizedReplies.length > 16_000)
+            val compacted = compactPcControlForPersistence(oversizedReplies, 16_000)
+            assertTrue(compacted.length <= 16_000)
+            val compactedObj = json.parseToJsonElement(compacted).jsonObject
+            assertEquals(true, compactedObj["has_more"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(true, compactedObj["truncated"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("42", compactedObj["cursor"]?.jsonPrimitive?.contentOrNull)
+        } finally {
+            pool.shutdownNow()
             stopServer()
             tempDir.deleteRecursively()
         }

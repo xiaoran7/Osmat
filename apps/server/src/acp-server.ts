@@ -20,10 +20,11 @@ import {
 } from '@osmat/plugins';
 import { formatToolContentForAcp, isMemoryToolName, redactMemoryToolInput } from './acp-memory-redaction.js';
 import {
+  DEFAULT_ACP_IMAGE_PROMPT,
   appendLoopEntriesToAcpHistory,
   asObject,
   attachAcpStdioServer,
-  extractPromptText,
+  extractPromptPayload,
   isCancelRpcLine,
   normalizeAcpSessionId,
   readAcpMetaString,
@@ -441,11 +442,12 @@ export class OsmatAcpServer {
       emit(formatRpcResult(reqId, { stopReason: 'cancelled', sessionId: session.sessionId }));
       return out;
     }
-    const promptText = extractPromptText(params);
-    if (!promptText) {
+    const { text: rawPromptText, images: promptImages } = extractPromptPayload(params);
+    if (!rawPromptText && !promptImages?.length) {
       emit(formatRpcError(reqId, -32602, 'Invalid params: non-empty prompt is required.'));
       return out;
     }
+    const promptText = rawPromptText || DEFAULT_ACP_IMAGE_PROMPT;
 
     const requestedBaseUrl = readStringParam(params, 'apiBaseUrl', 'baseUrl');
     const effectiveBaseUrl = requestedBaseUrl || this.apiBaseUrl;
@@ -569,8 +571,9 @@ export class OsmatAcpServer {
         harnessMode: decision.resolvedMode,
         modelId: model.id,
       });
-      session.context.refreshDiskSkills();
-      const refreshed = session.context.refreshWorkspaceContext();
+      session.memoryStore = session.context.reloadMemoryFromDisk();
+      session.context.refreshDiskSkills(prep.workspace.rootDir);
+      const refreshed = session.context.refreshWorkspaceContext(prep.workspace.rootDir);
       const hostHandlers = createServerHostToolHandlers({
         shellError: prep.shellError,
         workspace: prep.workspace,
@@ -578,7 +581,7 @@ export class OsmatAcpServer {
         sessionId: session.sessionId,
         sessionCwds: this.sessionCwds,
         signal: abort.signal,
-        onMemoryMutated: () => { session.context.persistMemoryFiles(); },
+        onMemoryMutated: (_state, target) => { session.context.persistMemoryFiles(target); },
         onSkillMutated: () => { session.context.persistSkills(); },
       });
 
@@ -595,6 +598,7 @@ export class OsmatAcpServer {
       ]);
       const loopRes = await runAdaptiveAgentLoop({
         prompt: promptText,
+        ...(promptImages ? { images: promptImages } : {}),
         sessionId: session.sessionId,
         model,
         decision,
@@ -662,7 +666,7 @@ export class OsmatAcpServer {
                 toolCallId: ev.toolCallId,
                 toolName: ev.toolName,
                 status: 'in_progress',
-                content: [{ type: 'content', content: { type: 'text', text: ev.delta } }],
+                content: [{ type: 'content', content: { type: 'text', text: formatToolContentForAcp(ev.toolName, ev.delta) } }],
               });
             }
           } else if (ev.type === 'tool_end') {
