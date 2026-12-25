@@ -64,7 +64,7 @@ export interface CrossDevicePeerSummary {
 }
 
 export interface LocalPhoneExecutorAdapter {
-  isAvailable(): Promise<boolean>;
+  isAvailable(options?: { signal?: AbortSignal }): Promise<boolean>;
   invoke(
     action: string,
     params: Record<string, unknown>,
@@ -175,6 +175,9 @@ export class CrossDeviceBridge {
   ): Promise<{ ok: boolean; pcs: CrossDevicePeerSummary[]; phones: CrossDevicePeerSummary[]; warning?: string }> {
     const pcs: CrossDevicePeerSummary[] = [];
     const phones: CrossDevicePeerSummary[] = [];
+    if (options?.signal?.aborted) {
+      return { ok: false, pcs, phones, warning: 'CLIENT_ABORTED' };
+    }
     const status = this.agentHubClient.getStatusSummary();
     const proxyOpts = options?.signal ? { signal: options.signal } : {};
     let warning: string | undefined;
@@ -206,6 +209,9 @@ export class CrossDeviceBridge {
       }
     }
 
+    if (options?.signal?.aborted) {
+      return { ok: false, pcs, phones, warning: 'CLIENT_ABORTED' };
+    }
     if (this.localRunnerDirect) {
       sessions = await this.localRunnerDirect.enrichRemoteSessionsResponse(sessions.status, sessions.body, 'catalog');
     }
@@ -230,7 +236,10 @@ export class CrossDeviceBridge {
     if (options?.signal?.aborted) {
       return { ok: false, pcs, phones, warning: 'CLIENT_ABORTED' };
     }
-    if (this.localPhoneAdapter && (await this.localPhoneAdapter.isAvailable().catch(() => false))) {
+    if (this.localPhoneAdapter && (await this.localPhoneAdapter.isAvailable(proxyOpts).catch(() => false))) {
+      if (options?.signal?.aborted) {
+        return { ok: false, pcs, phones, warning: 'CLIENT_ABORTED' };
+      }
       if (!phones.some((p) => p.transport === 'local-adb')) {
         phones.push({
           id: 'local-adb',
@@ -425,7 +434,13 @@ export class CrossDeviceBridge {
         };
       }
       if (toolName === 'pc_list_devices') {
+        if (signal?.aborted) {
+          return { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' };
+        }
         const peers = await this.listPeers({ signal });
+        if (!peers.ok || signal?.aborted) {
+          return { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' };
+        }
         return { ok: true, data: { pcs: peers.pcs, count: peers.pcs.length, warning: peers.warning } };
       }
       return executePcControlAction({
@@ -446,7 +461,13 @@ export class CrossDeviceBridge {
         };
       }
       if (toolName === 'remote_phone_list') {
+        if (signal?.aborted) {
+          return { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' };
+        }
         const peers = await this.listPeers({ signal });
+        if (!peers.ok || signal?.aborted) {
+          return { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' };
+        }
         return { ok: true, data: { phones: peers.phones, count: peers.phones.length, warning: peers.warning } };
       }
       if (signal?.aborted) {
@@ -457,7 +478,7 @@ export class CrossDeviceBridge {
       const params = (asObject(input.params) ?? input) as Record<string, unknown>;
 
       const peers = await this.listPeers({ signal });
-      if (signal?.aborted) {
+      if (!peers.ok || signal?.aborted) {
         return { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' };
       }
       const chosen = nodeId
