@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复远端会话失败消息重试时前置移除气泡且未等待异步发送完成的问题（`apps/web/src/state/useAgentHubActions.ts`、`apps/web/src/lib/remoteCommandRetry.ts`）：在 `sendOptimisticPrompt` 命中 `releasing_control`、缺少 `host_generation` 或并发发送锁时保留原失败气泡与附件并弹出明确 Toast 提示，仅在通过全部校验并获取发送锁后通过 `replaceOptimisticId` 原子替换旧气泡，并在 `retryOptimisticPrompt` 中 `await sendOptimisticPrompt(...)` 保持 `retryingPromptIdsRef` 防重入保护直至异步发送结束；新增回归测试 `apps/web/test/remote-prompt-retry-lock.test.ts`。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
