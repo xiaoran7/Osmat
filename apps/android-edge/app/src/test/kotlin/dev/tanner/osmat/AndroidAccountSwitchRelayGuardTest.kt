@@ -2,6 +2,8 @@ package dev.tanner.osmat
 
 import android.content.ContextWrapper
 import android.content.SharedPreferences
+import dev.tanner.osmat.agenthub.AgentHubGatewayClient
+import dev.tanner.osmat.agenthub.MobileNodeRelayWorker
 import dev.tanner.osmat.keepalive.LoopbackControlServer
 import dev.tanner.osmat.keepalive.OnDeviceToolPersistenceSupport
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
@@ -304,6 +306,89 @@ class AndroidAccountSwitchRelayGuardTest {
             }
         } finally {
             releaseSlowUnregister.countDown()
+            OsmatPushManager.awaitPendingFcmOps(1_000L)
+            runCatching { mockGateway.close() }
+            gwThread.interrupt()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `MobileNodeRelayWorker reference-counts concurrent account switch suspensions`() {
+        val tempRoot = Files.createTempDirectory("osmat-relay-refcount-").toFile()
+        val hbArrived = CountDownLatch(1)
+        val mockGateway = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val gwPort = mockGateway.localPort
+        val gwThread = Thread {
+            while (!mockGateway.isClosed) {
+                val client = runCatching { mockGateway.accept() }.getOrNull() ?: break
+                Thread {
+                    client.use { sock ->
+                        val reader = sock.getInputStream().bufferedReader(StandardCharsets.UTF_8)
+                        val reqLine = reader.readLine() ?: return@use
+                        while (true) {
+                            val h = reader.readLine() ?: break
+                            if (h.isEmpty()) break
+                        }
+                        if (reqLine.startsWith("POST /v3/remote/mobile-nodes/heartbeat ")) {
+                            hbArrived.countDown()
+                        }
+                        val body = if (reqLine.contains("/poll")) """{"command":null}""" else """{"ok":true}"""
+                        val bytes = body.toByteArray(StandardCharsets.UTF_8)
+                        val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                        runCatching {
+                            sock.getOutputStream().write(resp.toByteArray(StandardCharsets.UTF_8))
+                            sock.getOutputStream().write(bytes)
+                            sock.getOutputStream().flush()
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val store = SecureConfigStore(
+            secretKey = SecureConfigStore.generateJvmTestKey(),
+            storageDir = File(tempRoot, "store"),
+        )
+        try {
+            store.saveAgentHubConfig(baseUrl = "http://127.0.0.1:$gwPort", token = "tok-refcount")
+            val worker = MobileNodeRelayWorker(
+                nodeId = "node-refcount",
+                configStore = store,
+                agentHubClient = AgentHubGatewayClient(store),
+                json = json,
+                isRemoteControlAllowed = { true },
+                executeCommand = { _, _ -> buildJsonObject { put("ok", true) } },
+            )
+            worker.start()
+            try {
+                // Two concurrent account switches suspend the relay twice
+                worker.suspendForAccountChange()
+                worker.suspendForAccountChange()
+                assertEquals(2, worker.accountSwitchSuspendCountForTest())
+
+                // First switch resumes -> count drops to 1, relay must remain suspended
+                worker.resumeAfterAccountChange()
+                assertEquals(1, worker.accountSwitchSuspendCountForTest())
+                assertFalse(
+                    worker.handlePollBody(
+                        """{"command":{"command_id":"cmd-while-suspended","action":"observe","params":{}}}""",
+                        inline = true,
+                    ),
+                )
+
+                // Second switch resumes -> count drops to 0, relay wakes and heartbeats
+                worker.resumeAfterAccountChange()
+                assertEquals(0, worker.accountSwitchSuspendCountForTest())
+                assertTrue("Relay must resume and heartbeat after final resume", hbArrived.await(3, TimeUnit.SECONDS))
+
+                // Extra resume must clamp at 0 and never go negative
+                worker.resumeAfterAccountChange()
+                assertEquals(0, worker.accountSwitchSuspendCountForTest())
+            } finally {
+                worker.stop()
+            }
+        } finally {
             runCatching { mockGateway.close() }
             gwThread.interrupt()
             tempRoot.deleteRecursively()

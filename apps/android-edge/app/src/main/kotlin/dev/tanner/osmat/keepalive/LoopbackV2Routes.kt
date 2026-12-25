@@ -75,25 +75,6 @@ internal class LoopbackV2Routes(
             (!effCookie.isNullOrEmpty() && (effCookie != previous.cookie || previous.token.isNotEmpty()))
     }
 
-    private fun unregisterCachedTokenAsync(
-        previousHubConfig: SecureConfigStore.AgentHubGatewayConfig?,
-    ) {
-        if (previousHubConfig == null) return
-        val appContext = context ?: return
-        if (previousHubConfig.baseUrl.isBlank() ||
-            (previousHubConfig.token.isBlank() && previousHubConfig.cookie.isBlank())
-        ) {
-            return
-        }
-        Thread(
-            { runCatching { OsmatPushManager.unregisterCachedTokenBestEffort(appContext, previousHubConfig) } },
-            "osmat-fcm-unregister",
-        ).apply {
-            isDaemon = true
-            start()
-        }
-    }
-
     private fun quiesceAgentHubAccountState(
         previousHubConfig: SecureConfigStore.AgentHubGatewayConfig? = null,
     ) {
@@ -102,7 +83,7 @@ internal class LoopbackV2Routes(
         OsmatPushManager.resetAgentHubSyncState()
         OsmatWorkOverlayManager.resetRemoteAccountState()
         AgentHubFcmPayloadHandler.resetForAccountSwitch(context)
-        unregisterCachedTokenAsync(previousHubConfig)
+        OsmatPushManager.unregisterCachedTokenAsync(context, previousHubConfig)
     }
 
     fun tryHandle(
@@ -676,6 +657,9 @@ internal class LoopbackV2Routes(
                 val forwardQuery = LoopbackHttpCodec.stripQueryParam(req.rawQuery, "osmat_token")
                 val pathWithQuery = if (forwardQuery.isNotEmpty()) "$normalizedPath?$forwardQuery" else normalizedPath
                 val reqBody = if (method == "POST" || method == "PUT" || method == "PATCH") req.body else null
+                if (method == "POST" && normalizedPath == "/v3/remote/push/fcm/register") {
+                    OsmatPushManager.awaitPendingFcmOps()
+                }
                 val res = agentHubClient.proxyJson(method, pathWithQuery, reqBody)
                 respond(res.status, res.bodyJson, retryAfter = res.retryAfter)
                 return true

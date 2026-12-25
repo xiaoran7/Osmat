@@ -330,6 +330,155 @@ class FcmAccountSwitchUnregisterTest {
         assertNotNull(OsmatPushManager.lastSyncedAgentHubFingerprintForTest())
     }
 
+    @Test
+    fun `OsmatPushManager serializes queued unregister before subsequent native and loopback FCM register`() {
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        val unregisterEntered = CountDownLatch(1)
+        val releaseUnregister = CountDownLatch(1)
+        val nativeRegDone = CountDownLatch(1)
+        val tempRoot = Files.createTempDirectory("osmat-fcm-serial-").toFile()
+        val mockGateway = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val gwPort = mockGateway.localPort
+        val gwThread = Thread {
+            while (!mockGateway.isClosed) {
+                val client = runCatching { mockGateway.accept() }.getOrNull() ?: break
+                Thread {
+                    client.use { sock ->
+                        val input = sock.getInputStream()
+                        fun readHeaderLine(): String? {
+                            val out = java.io.ByteArrayOutputStream()
+                            while (true) {
+                                val b = input.read()
+                                if (b == -1) return if (out.size() == 0) null else out.toString(StandardCharsets.UTF_8)
+                                if (b == '\n'.code) break
+                                if (b != '\r'.code) out.write(b)
+                            }
+                            return out.toString(StandardCharsets.UTF_8)
+                        }
+                        val reqLine = readHeaderLine() ?: return@use
+                        val headers = LinkedHashMap<String, String>()
+                        var contentLen = 0
+                        while (true) {
+                            val h = readHeaderLine() ?: break
+                            if (h.isEmpty()) break
+                            val idx = h.indexOf(':')
+                            if (idx > 0) {
+                                val k = h.substring(0, idx).trim().lowercase()
+                                val v = h.substring(idx + 1).trim()
+                                headers[k] = v
+                                if (k == "content-length") contentLen = v.toIntOrNull() ?: 0
+                            }
+                        }
+                        if (contentLen > 0) {
+                            input.readNBytes(contentLen)
+                        }
+                        val auth = headers["authorization"].orEmpty()
+                        val (status, body) = when {
+                            reqLine.startsWith("POST /v3/remote/push/fcm/unregister ") -> {
+                                unregisterEntered.countDown()
+                                releaseUnregister.await(5, TimeUnit.SECONDS)
+                                events.add("unregister:$auth")
+                                "200 OK" to """{"ok":true}"""
+                            }
+                            reqLine.startsWith("POST /v3/remote/push/fcm/register ") -> {
+                                events.add("register:$auth")
+                                "200 OK" to """{"ok":true}"""
+                            }
+                            else -> "404 Not Found" to """{"ok":false}"""
+                        }
+                        val bytes = body.toByteArray(StandardCharsets.UTF_8)
+                        val resp = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                        runCatching {
+                            sock.getOutputStream().write(resp.toByteArray(StandardCharsets.UTF_8))
+                            sock.getOutputStream().write(bytes)
+                            sock.getOutputStream().flush()
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val prefs = InMemorySharedPreferences().apply {
+            edit()
+                .putString("fcm_token", "fcm-same-device-token")
+                .putBoolean("agenthub_fcm_sync_enabled", true)
+                .apply()
+        }
+        val testCtx = TestPrefsContext(prefs)
+        val store = SecureConfigStore(
+            secretKey = SecureConfigStore.generateJvmTestKey(),
+            storageDir = File(tempRoot, "store"),
+        )
+        try {
+            val shizukuManager = ShizukuBinderManager(context = null, controller = ShizukuController())
+            val posixShell = EmbeddedPosixShell(workspaceRoot = File(tempRoot, "ws"), shizukuManager = shizukuManager)
+            val shizukuExecutor = ShizukuStepExecutor(testCtx, shizukuManager)
+            LoopbackControlServer(
+                context = testCtx,
+                requestedPort = 0,
+                configStore = store,
+                shizukuManager = shizukuManager,
+                posixShell = posixShell,
+                shizukuExecutor = shizukuExecutor,
+            ).use { server ->
+                server.start()
+
+                fun post(path: String, jsonBody: String): Int {
+                    val conn = (URI("${server.baseUrl}$path").toURL().openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                        server.authToken?.let { setRequestProperty("X-Osmat-Token", it) }
+                    }
+                    conn.outputStream.use { it.write(jsonBody.toByteArray(StandardCharsets.UTF_8)) }
+                    return conn.responseCode
+                }
+
+                // Seed Account A, then switch on the same origin to Account B (enqueues unregister for tok-a)
+                assertEquals(200, post("/v1/config", """{"agentHubBaseUrl":"http://127.0.0.1:$gwPort","agentHubToken":"tok-a"}"""))
+                assertEquals(200, post("/v1/config", """{"agentHubBaseUrl":"http://127.0.0.1:$gwPort","agentHubToken":"tok-b"}"""))
+                assertTrue("Expected queued unregister to start", unregisterEntered.await(2, TimeUnit.SECONDS))
+
+                // Immediately enqueue native FCM register AND issue a WebView-proxied /v3/remote/push/fcm/register
+                OsmatPushManager.enqueueAgentHubFcmOp {
+                    OsmatPushManager.syncTokenToAgentHubNow(
+                        enabled = true,
+                        cfg = store.getAgentHubConfig(),
+                        token = "fcm-same-device-token",
+                        force = false,
+                    ) { body ->
+                        AgentHubGatewayClient(store).proxyJson("POST", "/v3/remote/push/fcm/register", body)
+                    }
+                    nativeRegDone.countDown()
+                }
+                val proxyRegCode = AtomicInteger(0)
+                val proxyRegThread = Thread {
+                    proxyRegCode.set(post("/v3/remote/push/fcm/register", """{"token":"fcm-same-device-token"}"""))
+                }.apply { isDaemon = true; start() }
+
+                // While unregister is still blocked, neither register may have hit the gateway yet
+                Thread.sleep(100L)
+                assertTrue("Register must not race ahead of pending unregister, saw: $events", events.isEmpty())
+
+                // Release unregister -> unregister completes first, then both registers run strictly afterward
+                releaseUnregister.countDown()
+                assertTrue("Expected queued native register to finish", nativeRegDone.await(3, TimeUnit.SECONDS))
+                proxyRegThread.join(3_000L)
+                assertEquals(200, proxyRegCode.get())
+                assertEquals(3, events.size)
+                assertEquals("unregister:Bearer tok-a", events[0])
+                assertEquals("register:Bearer tok-b", events[1])
+                assertEquals("register:Bearer tok-b", events[2])
+            }
+        } finally {
+            releaseUnregister.countDown()
+            OsmatPushManager.awaitPendingFcmOps(1_000L)
+            runCatching { mockGateway.close() }
+            gwThread.interrupt()
+            tempRoot.deleteRecursively()
+        }
+    }
+
     private class TestPrefsContext(
         private val prefs: SharedPreferences,
     ) : ContextWrapper(null) {
