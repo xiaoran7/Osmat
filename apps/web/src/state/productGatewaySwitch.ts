@@ -1,0 +1,125 @@
+/**
+ * Osmat — Gateway Switch Client-Side State Reset Helper (`productGatewaySwitch.ts`).
+ * Extracted from `useProductStore.ts` to keep store orchestration under the 800-line ceiling
+ * while guaranteeing full cross-gateway isolation on `saveGatewayBaseUrl`.
+ * Author: Tanner
+ */
+import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
+import type {
+  CompiledSystemPrompt, DeclarativeMemoryState, EmbeddedAgentDescriptor, FileCheckpointRecord,
+  ModelDescriptor, PersistentChatSession, ProductHostCapabilities, SessionTreeEntry,
+  SkillDocument, WorkspaceDirectoryEntry,
+} from '@osmat/protocol';
+import type {
+  ActiveStreamingRun, OsmatHomeMetadata, PendingRuntimeApproval, ProductSettingsState,
+  QueuedFollowUpItem,
+} from '../types/product';
+import { clearBootstrapSwrSnapshot } from './productAndroidBridge';
+import {
+  DEFAULT_HOST_CAPABILITIES, DEFAULT_PRODUCT_SETTINGS, getStoredGatewayBaseUrl,
+  setStoredGatewayBaseUrl,
+} from './productApiClient';
+import { EMPTY_DECLARATIVE_MEMORY } from './productSseClient';
+import {
+  lastTurnUsageBySession, lastUsageBySession, setStreamingDeltaSnapshot,
+} from './ephemeralStores';
+
+export interface GatewaySwitchResetDeps {
+  runEpochRef: MutableRefObject<number>;
+  runAbortRef: MutableRefObject<AbortController | null>;
+  manualAbortedRef: MutableRefObject<boolean>;
+  setLastRunAborted: Dispatch<SetStateAction<boolean>>;
+  streamingRunRef: MutableRefObject<ActiveStreamingRun | null>;
+  setStreamingRun: Dispatch<SetStateAction<ActiveStreamingRun | null>>;
+  liveEntriesRef: MutableRefObject<SessionTreeEntry[]>;
+  activeRunSettledRef: MutableRefObject<Promise<void> | null>;
+  queuedBySessionRef: MutableRefObject<Record<string, QueuedFollowUpItem[]>>;
+  setQueuedBySession: Dispatch<SetStateAction<Record<string, QueuedFollowUpItem[]>>>;
+  setPendingApproval: Dispatch<SetStateAction<PendingRuntimeApproval | null>>;
+  selectSessionAbortRef: MutableRefObject<AbortController | null>;
+  selectSessionSeqRef: MutableRefObject<number>;
+  promptCompileSeqRef: MutableRefObject<number>;
+  setActiveSessionId: (id: string) => void;
+  sessionsRef: MutableRefObject<PersistentChatSession[]>;
+  setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
+  setSessionsUnavailable: Dispatch<SetStateAction<boolean | undefined>>;
+  settingsRef: MutableRefObject<ProductSettingsState>;
+  setSettings: Dispatch<SetStateAction<ProductSettingsState>>;
+  setWorkspaces: Dispatch<SetStateAction<WorkspaceDirectoryEntry[]>>;
+  setSelectedWorkspacePathState: Dispatch<SetStateAction<string>>;
+  workspaceExplicitlyClearedRef: MutableRefObject<boolean>;
+  setHistory: Dispatch<SetStateAction<{ id: string; state: 'loading' | 'failed' } | null>>;
+  setCheckpoints: Dispatch<SetStateAction<FileCheckpointRecord[]>>;
+  setMemory: Dispatch<SetStateAction<DeclarativeMemoryState>>;
+  setSkills: Dispatch<SetStateAction<SkillDocument[]>>;
+  setModels: Dispatch<SetStateAction<ModelDescriptor[]>>;
+  composerRef: MutableRefObject<{ models: ModelDescriptor[] }>;
+  setOsmatHome: Dispatch<SetStateAction<OsmatHomeMetadata | null>>;
+  setCompiledPrompt: Dispatch<SetStateAction<CompiledSystemPrompt | null>>;
+  setServerVersion: Dispatch<SetStateAction<string>>;
+  setHostCapabilities: Dispatch<SetStateAction<ProductHostCapabilities>>;
+  setMagpieConnected: Dispatch<SetStateAction<boolean>>;
+  setAgents: Dispatch<SetStateAction<EmbeddedAgentDescriptor[]>>;
+  setAndroidStatus: Dispatch<SetStateAction<Record<string, unknown> | null>>;
+  hydratedSessionLruRef: MutableRefObject<string[]>;
+  deletedSessionIdsRef: MutableRefObject<Set<string>>;
+  setGatewayBaseUrl: Dispatch<SetStateAction<string>>;
+}
+
+export function resetStateForGatewaySwitch(deps: GatewaySwitchResetDeps, url: string): void {
+  // 1. Fence active runs and in-flight session/prompt loads before aborting.
+  deps.runEpochRef.current += 1;
+  deps.selectSessionSeqRef.current += 1;
+  deps.promptCompileSeqRef.current += 1;
+
+  deps.selectSessionAbortRef.current?.abort();
+  deps.selectSessionAbortRef.current = null;
+  deps.runAbortRef.current?.abort();
+  deps.runAbortRef.current = null;
+
+  deps.manualAbortedRef.current = false;
+  deps.setLastRunAborted(false);
+  deps.streamingRunRef.current = null;
+  deps.setStreamingRun(null);
+  setStreamingDeltaSnapshot(null);
+  deps.liveEntriesRef.current = [];
+  deps.activeRunSettledRef.current = null;
+
+  // 2. Clear queued prompts, pending approvals, and per-session token usage caches.
+  deps.queuedBySessionRef.current = {};
+  deps.setQueuedBySession({});
+  deps.setPendingApproval(null);
+  lastUsageBySession.clear();
+  lastTurnUsageBySession.clear();
+
+  // 3. Reset all gateway-scoped state slices before persisting the new gateway URL.
+  deps.setActiveSessionId('');
+  deps.sessionsRef.current = [];
+  deps.setSessions([]);
+  deps.setSessionsUnavailable(undefined);
+  deps.settingsRef.current = DEFAULT_PRODUCT_SETTINGS;
+  deps.setSettings(DEFAULT_PRODUCT_SETTINGS);
+  deps.setWorkspaces([]);
+  deps.workspaceExplicitlyClearedRef.current = false;
+  deps.setSelectedWorkspacePathState('');
+  deps.setHistory(null);
+  deps.setCheckpoints([]);
+  deps.setMemory(EMPTY_DECLARATIVE_MEMORY);
+  deps.setSkills([]);
+  deps.composerRef.current.models = [];
+  deps.setModels([]);
+  deps.setOsmatHome(null);
+  deps.setCompiledPrompt(null);
+  deps.setServerVersion('');
+  deps.setHostCapabilities(DEFAULT_HOST_CAPABILITIES);
+  deps.setMagpieConnected(false);
+  deps.setAgents([]);
+  deps.setAndroidStatus(null);
+  deps.hydratedSessionLruRef.current = [];
+  deps.deletedSessionIdsRef.current.clear();
+
+  // 4. Switch stored gateway URL and drop previous gateway's SWR snapshot.
+  setStoredGatewayBaseUrl(url);
+  clearBootstrapSwrSnapshot();
+  deps.setGatewayBaseUrl(getStoredGatewayBaseUrl());
+}

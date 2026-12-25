@@ -1,5 +1,6 @@
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
+import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
 import {
   buildAgentHubSidebarModel,
   type AgentHubSidebarItem,
@@ -209,8 +210,9 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
       });
     }
     if (hasSeparateLocal) opts.push({ value: LOCAL_DEVICE, label: isEn ? 'This device' : '本机', icon: <IconMonitor size={14} /> });
+    const runnerLabels = buildDeviceDisplayLabelMap(sortedRunners.map((r) => ({ id: r.id, name: r.deviceName })));
     for (const r of sortedRunners) {
-      const name = r.deviceName || r.id;
+      const name = runnerLabels.get(r.id) ?? (r.deviceName || r.id);
       const stateLabel = r.online ? (isEn ? 'Online' : '在线') : (isEn ? 'Offline' : '离线');
       opts.push({
         value: r.id,

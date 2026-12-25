@@ -2,13 +2,13 @@ package dev.tanner.osmat.keepalive
 
 import dev.tanner.osmat.dovet.DovetGatewayClient
 import dev.tanner.osmat.dovet.DovetGuards
+import dev.tanner.osmat.dovet.DovetHttpTransport
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
 import java.io.OutputStream
-import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
@@ -86,6 +86,14 @@ internal class LoopbackDovetRoutes(
             )
             return reply(res.status, res.bodyJson)
         }
+
+        fun requireEnabled(): Boolean {
+            if (dovetClient.getConfig().enabled) return true
+            reply(409, DovetHttpTransport.errorBody("DOVET_PLUGIN_DISABLED", "Dovet 插件未启用。"))
+            return false
+        }
+
+        if (!requireEnabled()) return true
 
         // On-device Android Loopback signals lightweight visible-only poll mode cleanly without holding socket threads.
         if (req.method == "GET" && req.path == "/v1/plugins/dovet/stream") {
@@ -276,8 +284,13 @@ internal class LoopbackDovetRoutes(
     private fun decodeSegment(raw: String): String =
         LoopbackHttpCodec.decodeUrlPath(raw)
 
-    private fun headerDecoded(headers: Map<String, String>, key: String): String? {
+    internal fun headerDecoded(headers: Map<String, String>, key: String): String? {
         val raw = headers.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value ?: return null
-        return runCatching { URLDecoder.decode(raw, StandardCharsets.UTF_8.name()) }.getOrDefault(raw).trim()
+        val decoded = if ('%' in raw) {
+            runCatching { LoopbackHttpCodec.decodeUrlPath(raw) }.getOrDefault(raw)
+        } else {
+            raw
+        }
+        return decoded.trim()
     }
 }

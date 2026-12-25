@@ -7,6 +7,7 @@ import {
   buildOpenAiResponsesBody,
   classifyMagpieModel,
   parseGeminiGenerateContentSse,
+  parseOpenAiResponsesSse,
   resolveGeminiStreamUrl,
   resolveWireEndpointUrl,
   streamWireModelTurn,
@@ -405,18 +406,24 @@ describe('@osmat/plugins Gemini thoughtSignature, multimodal batching & Anthropi
     expect(emptyGem.streamError).toContain('no events');
   });
 
-  it('raises Gemini maxOutputTokens strictly above thinkingBudget across efforts and preserves non-reasoning/none configs', () => {
+  it('raises Gemini maxOutputTokens above thinkingBudget, clamps to model limits, gates on supportedEfforts, and maps minimal effort', () => {
+    const fullGeminiModel: ModelDescriptor = {
+      ...GEMINI_MODEL,
+      maxOutputTokens: 65_536,
+      supportedEfforts: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+    };
     const baseReq: WireTurnRequest = {
       endpointBase: 'https://generativelanguage.googleapis.com/v1beta',
       apiKey: 'k',
       sessionId: 's_gem_budget',
-      model: GEMINI_MODEL,
+      model: fullGeminiModel,
       systemBlocks: [],
       tools: [],
       messages: [{ role: 'user', content: 'hi' }],
     };
 
     const cases: Array<{ effort: WireTurnRequest['effort']; maxOutputTokens?: number; expectedBudget: number; expectedMax: number }> = [
+      { effort: 'minimal', maxOutputTokens: undefined, expectedBudget: 512, expectedMax: 4608 },
       { effort: 'low', maxOutputTokens: undefined, expectedBudget: 1024, expectedMax: 5120 },
       { effort: 'low', maxOutputTokens: 8192, expectedBudget: 1024, expectedMax: 8192 },
       { effort: 'medium', maxOutputTokens: 4096, expectedBudget: 4096, expectedMax: 8192 },
@@ -436,7 +443,37 @@ describe('@osmat/plugins Gemini thoughtSignature, multimodal batching & Anthropi
       expect(gen.maxOutputTokens).toBeGreaterThan(gen.thinkingConfig.thinkingBudget);
     }
 
-    // effort: 'none' and non-reasoning models preserve caller maxOutputTokens without adding thinkingConfig
+    // Model maxOutputTokens clamping caps both maxOutputTokens and thinkingBudget strictly below limit
+    const clampedHigh = buildGeminiGenerateContentBody({
+      ...baseReq,
+      model: GEMINI_MODEL,
+      effort: 'high',
+      maxOutputTokens: 8192,
+    });
+    expect(clampedHigh.generationConfig).toEqual({
+      maxOutputTokens: 8192,
+      thinkingConfig: { includeThoughts: true, thinkingBudget: 7168 },
+    });
+
+    // Unsupported effort in supportedEfforts omits thinkingConfig and still clamps maxOutputTokens
+    const unsupportedEffort = buildGeminiGenerateContentBody({
+      ...baseReq,
+      model: GEMINI_MODEL,
+      effort: 'xhigh',
+      maxOutputTokens: 20_000,
+    });
+    expect(unsupportedEffort.generationConfig).toEqual({ maxOutputTokens: 8192 });
+
+    // Small model maxOutputTokens (<= 1024) disables thinkingConfig cleanly
+    const smallLimit = buildGeminiGenerateContentBody({
+      ...baseReq,
+      model: { ...fullGeminiModel, maxOutputTokens: 1024 },
+      effort: 'minimal',
+      maxOutputTokens: 4096,
+    });
+    expect(smallLimit.generationConfig).toEqual({ maxOutputTokens: 1024 });
+
+    // effort: 'none' and non-reasoning models preserve caller maxOutputTokens (clamped) without adding thinkingConfig
     const noneBody = buildGeminiGenerateContentBody({ ...baseReq, effort: 'none', maxOutputTokens: 2048 });
     expect(noneBody.generationConfig).toEqual({ maxOutputTokens: 2048 });
 
@@ -447,5 +484,151 @@ describe('@osmat/plugins Gemini thoughtSignature, multimodal batching & Anthropi
       maxOutputTokens: 3000,
     });
     expect(nonReasoningBody.generationConfig).toEqual({ maxOutputTokens: 3000 });
+  });
+
+  it('preserves trailing parallel OpenAI Responses tool arguments over 1-byte UTF-8 chunks and keeps keyless fallback', async () => {
+    const byteStream = (text: string): ReadableStream<Uint8Array> => {
+      const bytes = new TextEncoder().encode(text);
+      let i = 0;
+      return new ReadableStream({
+        pull(ctrl) {
+          if (i >= bytes.length) { ctrl.close(); return; }
+          ctrl.enqueue(bytes.subarray(i, i + 1));
+          i += 1;
+        },
+      });
+    };
+
+    const parallelSse = [
+      `data: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_par', model: 'gpt-5.2-codex' } })}\n\n`,
+      `data: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'read_file', arguments: '' } })}\n\n`,
+      `data: ${JSON.stringify({ type: 'response.function_call_arguments.delta', item_id: 'fc_1', output_index: 0, delta: '{"path":"a.ts"}' })}\n\n`,
+      `data: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'read_file', arguments: '{"path":"a.ts"}' } })}\n\n`,
+      `data: ${JSON.stringify({ type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', id: 'fc_2', call_id: 'call_2', name: 'read_file', arguments: '' } })}\n\n`,
+      `data: ${JSON.stringify({ type: 'response.function_call_arguments.delta', item_id: 'fc_2', output_index: 1, delta: '{"path":"中文.ts",' })}\n\n`,
+      `data: ${JSON.stringify({ type: 'response.function_call_arguments.delta', item_id: 'fc_2', output_index: 1, delta: '"line":42}' })}\n\n`,
+      `data: ${JSON.stringify({
+        type: 'response.completed',
+        response: {
+          status: 'completed',
+          output: [
+            { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'read_file', arguments: '{"path":"a.ts"}' },
+            { type: 'function_call', id: 'fc_2', call_id: 'call_2', name: 'read_file', arguments: '' },
+          ],
+          usage: { input_tokens: 50, output_tokens: 12 },
+        },
+      })}\n\n`,
+    ].join('');
+
+    const parsed = await parseOpenAiResponsesSse(byteStream(parallelSse), { markFirstDelta: () => {} });
+    expect(parsed.streamError).toBeUndefined();
+    expect(parsed.stopReason).toBe('tool_use');
+    expect(parsed.toolCalls.map((tc) => ({ id: tc.id, name: tc.name, input: tc.input }))).toEqual([
+      { id: 'call_1', name: 'read_file', input: { path: 'a.ts' } },
+      { id: 'call_2', name: 'read_file', input: { path: '中文.ts', line: 42 } },
+    ]);
+
+    // Proxy frames omitting both item_id and output_index still match the sole pending item
+    const keylessSse = [
+      `data: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'fc_solo', call_id: 'call_solo', name: 'ping', arguments: '' } })}\n\n`,
+      `data: ${JSON.stringify({ type: 'response.function_call_arguments.delta', delta: '{"ok":true}' })}\n\n`,
+      `data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed', output: [{ type: 'function_call', id: 'fc_solo', call_id: 'call_solo', name: 'ping', arguments: '' }] } })}\n\n`,
+    ].join('');
+    const keylessParsed = await parseOpenAiResponsesSse(byteStream(keylessSse), { markFirstDelta: () => {} });
+    expect(keylessParsed.streamError).toBeUndefined();
+    expect(keylessParsed.toolCalls.map((tc) => ({ id: tc.id, input: tc.input }))).toEqual([
+      { id: 'call_solo', input: { ok: true } },
+    ]);
+  });
+
+  it('replays Gemini non-thought text thoughtSignature on text part after thoughts and flushes pendingThoughtText on functionCall', async () => {
+    const stream = sseStreamFromChunks([
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Internal reasoning', thought: true }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Visible answer', thoughtSignature: 'SIG_TEXT_PART_1' }] }, finishReason: 'STOP' }] })}\n\n`,
+    ]);
+    const parsed = await parseGeminiGenerateContentSse(stream, { markFirstDelta: () => {} });
+    expect(parsed.streamError).toBeUndefined();
+    expect(parsed.thinking).toBe('Internal reasoning');
+    expect(parsed.text).toBe('Visible answer');
+    expect(parsed.thinkingBlocks).toEqual([{ type: 'thinking', thinking: '', thoughtSignature: 'SIG_TEXT_PART_1' }]);
+
+    const replayBody = buildGeminiGenerateContentBody({
+      endpointBase: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'k',
+      sessionId: 's_gem_sig',
+      model: GEMINI_MODEL,
+      systemBlocks: [],
+      tools: [],
+      messages: [
+        { role: 'user', content: 'Explain' },
+        { role: 'assistant', content: parsed.text, thinkingBlocks: parsed.thinkingBlocks },
+      ],
+    });
+    const modelParts = (replayBody.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>)[1]!.parts;
+    expect(modelParts).toEqual([{ text: 'Visible answer', thoughtSignature: 'SIG_TEXT_PART_1' }]);
+    expect(modelParts.some((p) => p.thought === true)).toBe(false);
+
+    // hasFnCall flushes unsigned pendingThoughtText so subsequent thoughtSignature does not inherit stale thought text
+    const fnFlushStream = sseStreamFromChunks([
+      `data: ${JSON.stringify({
+        candidates: [{
+          content: {
+            parts: [
+              { text: 'Stale thought', thought: true },
+              { functionCall: { id: 'fc_1', name: 'read_file', args: { path: 'x.ts' } }, thoughtSignature: 'SIG_FC_1' },
+              { text: '', thought: true, thoughtSignature: 'SIG_AFTER_FC' },
+            ],
+          },
+          finishReason: 'STOP',
+        }],
+      })}\n\n`,
+    ]);
+    const fnParsed = await parseGeminiGenerateContentSse(fnFlushStream, { markFirstDelta: () => {} });
+    expect(fnParsed.toolCalls[0]?.thoughtSignature).toBe('SIG_FC_1');
+    expect(fnParsed.thinkingBlocks).toEqual([{ type: 'thinking', thinking: '', thoughtSignature: 'SIG_AFTER_FC' }]);
+  });
+
+  it('preserves Anthropic empty-text signed thinking blocks before tool_use and maps minimal effort to 1024', () => {
+    const body = buildAnthropicMessagesBody({
+      endpointBase: 'https://api.anthropic.com',
+      apiKey: 'k',
+      sessionId: 's_anth_empty',
+      model: { ...CLAUDE_MODEL, maxOutputTokens: 16_384 },
+      effort: 'minimal',
+      systemBlocks: [],
+      tools: [],
+      messages: [
+        { role: 'user', content: 'run' },
+        {
+          role: 'assistant',
+          content: '',
+          thinkingBlocks: [
+            { type: 'thinking', thinking: '', signature: 'sig_empty_1' },
+            { type: 'thinking', thinking: '', signature: '' },
+            { type: 'thinking', thinking: '' },
+          ],
+          toolCalls: [{ id: 'toolu_1', name: 'read_file', input: { path: 'a.ts' } }],
+        },
+        { role: 'tool_result', toolCallId: 'toolu_1', toolName: 'read_file', content: 'ok' },
+        {
+          role: 'assistant',
+          content: '',
+          thinking: '',
+          thinkingSignature: 'sig_legacy_empty',
+          toolCalls: [{ id: 'toolu_2', name: 'read_file', input: { path: 'b.ts' } }],
+        },
+        { role: 'tool_result', toolCallId: 'toolu_2', toolName: 'read_file', content: 'ok2' },
+      ],
+    });
+    expect(body.thinking).toEqual({ type: 'enabled', budget_tokens: 1024 });
+    const msgs = body.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+    expect(msgs[1]!.content).toEqual([
+      { type: 'thinking', thinking: '', signature: 'sig_empty_1' },
+      { type: 'tool_use', id: 'toolu_1', name: 'read_file', input: { path: 'a.ts' } },
+    ]);
+    expect(msgs[3]!.content).toEqual([
+      { type: 'thinking', thinking: '', signature: 'sig_legacy_empty' },
+      { type: 'tool_use', id: 'toolu_2', name: 'read_file', input: { path: 'b.ts' } },
+    ]);
   });
 });
