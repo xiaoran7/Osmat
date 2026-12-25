@@ -20,6 +20,65 @@ import java.net.URI
  * Author: Tanner
  */
 internal object MagpieModelProbeSupport {
+    private val URL_QUERY_SECRET_REGEX =
+        Regex("""([?&](?:auth|token|osmat_token|api_key|key|password|secret)=)[^&\s)'"]+""", RegexOption.IGNORE_CASE)
+    private val URL_USERINFO_SECRET_REGEX =
+        Regex("""(https?://|wss?://)[^@\s/]+@""", RegexOption.IGNORE_CASE)
+
+    data class ModelProbeSpec(
+        val path: String,
+        val extraHeaders: Map<String, String>,
+        val omitBearerAuth: Boolean,
+    )
+
+    fun isNativeGeminiProbeEndpoint(rawBaseUrl: String): Boolean {
+        val trimmed = rawBaseUrl.trim()
+        if (trimmed.isEmpty()) return false
+        val uri = runCatching { URI(trimmed) }.getOrNull()
+        val host = uri?.host?.lowercase().orEmpty()
+        val path = (uri?.path ?: trimmed.substringBefore('?').substringBefore('#')).trimEnd('/').lowercase()
+        if (path.endsWith("/openai") || path.contains("/openai/")) return false
+        return host == "generativelanguage.googleapis.com" ||
+            path.endsWith("/v1beta") ||
+            path.endsWith("/v1beta/models")
+    }
+
+    fun isBareOpenAiProbeEndpoint(rawBaseUrl: String): Boolean {
+        val trimmed = rawBaseUrl.trim()
+        if (trimmed.isEmpty()) return false
+        val uri = runCatching { URI(trimmed) }.getOrNull()
+        val path = (uri?.path ?: trimmed.substringBefore('?').substringBefore('#')).trimEnd('/').lowercase()
+        return path.endsWith("/openai")
+    }
+
+    fun resolveModelProbeSpec(rawBaseUrl: String, apiKey: String): ModelProbeSpec {
+        val trimmedKey = apiKey.trim()
+        if (isNativeGeminiProbeEndpoint(rawBaseUrl)) {
+            val headers = LinkedHashMap<String, String>().apply {
+                if (trimmedKey.isNotEmpty()) put("x-goog-api-key", trimmedKey)
+            }
+            return ModelProbeSpec(
+                path = "/v1beta/models",
+                extraHeaders = headers,
+                omitBearerAuth = true,
+            )
+        }
+        val path = if (isBareOpenAiProbeEndpoint(rawBaseUrl)) "/models" else "/v1/models"
+        val headers = LinkedHashMap<String, String>().apply {
+            put("X-Magpie-Prices", "1")
+            put("X-Magpie-Drawers", "1")
+            if (trimmedKey.isNotEmpty()) {
+                put("x-api-key", trimmedKey)
+                put("anthropic-version", "2023-06-01")
+            }
+        }
+        return ModelProbeSpec(
+            path = path,
+            extraHeaders = headers,
+            omitBearerAuth = false,
+        )
+    }
+
     fun isMaskedApiKeyPlaceholder(rawKey: String, savedMasked: String = ""): Boolean =
         LoopbackHttpSupport.isMaskedSecretPlaceholder(rawKey, savedMasked)
 
@@ -71,31 +130,52 @@ internal object MagpieModelProbeSupport {
             !lower.startsWith("tts-")
     }
 
+    private fun redactSecrets(raw: String, vararg secrets: String): String {
+        var redacted = raw
+            .replace(URL_QUERY_SECRET_REGEX, "$1***")
+            .replace(URL_USERINFO_SECRET_REGEX, "$1***@")
+        for (secret in secrets) {
+            val trimmed = secret.trim()
+            if (trimmed.length >= 6) {
+                redacted = redacted.replace(trimmed, "***")
+            }
+        }
+        return redacted
+    }
+
     fun formatModelProbeFailure(
         json: Json,
         endpointUrl: String,
         res: MagpieCloudGatewayClient.GatewayCallResult,
         secretToRedact: String,
+        cfClientSecretToRedact: String = "",
     ): String {
+        val safeEndpointUrl = redactSecrets(endpointUrl, secretToRedact, cfClientSecretToRedact)
         val code = res.errorCode.orEmpty()
         if (code == "UPSTREAM_DNS_ERROR" || code == "UPSTREAM_TIMEOUT" || code == "UPSTREAM_CONNECTION_REFUSED") {
             val parsed = json.parseObjectOrNull(res.bodyJson)
-            return parsed?.get("message").strOrNull() ?: "无法连接模型网关。"
+            val msg = parsed?.get("message").strOrNull() ?: "无法连接模型网关。"
+            return redactSecrets(msg, secretToRedact, cfClientSecretToRedact)
         }
         if (code == "MAGPIE_REDIRECT_BLOCKED") {
             return "模型网关返回了重定向响应，已出于安全原因拦截，请核对完整接口地址。"
         }
-        val detail = extractSafeErrorDetail(json, res.rawText.ifBlank { res.bodyJson }, secretToRedact)
+        val detail = extractSafeErrorDetail(json, res.rawText.ifBlank { res.bodyJson }, secretToRedact, cfClientSecretToRedact)
         return when (res.status) {
             401, 403 -> "模型网关鉴权失败 (HTTP ${res.status})${if (detail.isNotEmpty()) "：$detail" else ""}，请检查访问密钥 (API Key)。"
-            404 -> "模型列表接口不存在 (HTTP 404)：$endpointUrl，请检查模型接口地址。"
+            404 -> "模型列表接口不存在 (HTTP 404)：$safeEndpointUrl，请检查模型接口地址。"
             429 -> "模型网关请求受限 (HTTP 429)${if (detail.isNotEmpty()) "：$detail" else ""}，请稍后重试。"
             in 400..599 -> "模型网关返回错误 (HTTP ${res.status})${if (detail.isNotEmpty()) "：$detail" else ""}。"
-            else -> if (detail.isNotEmpty()) "无法连接模型网关：$detail" else "无法连接模型网关（$endpointUrl）。"
+            else -> if (detail.isNotEmpty()) "无法连接模型网关：$detail" else "无法连接模型网关（$safeEndpointUrl）。"
         }
     }
 
-    fun extractSafeErrorDetail(json: Json, raw: String, secretToRedact: String): String {
+    fun extractSafeErrorDetail(
+        json: Json,
+        raw: String,
+        secretToRedact: String,
+        cfClientSecretToRedact: String = "",
+    ): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
         val parsed = json.parseObjectOrNull(trimmed)
@@ -104,8 +184,7 @@ internal object MagpieModelProbeSupport {
             ?: parsed?.get("message").strOrNull()?.trim()
             ?: errEl.strOrNull()?.trim()
             ?: trimmed.replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim()
-        val redacted = if (secretToRedact.length >= 6) extracted.replace(secretToRedact, "***") else extracted
-        return redacted.take(180)
+        return redactSecrets(extracted, secretToRedact, cfClientSecretToRedact).take(180)
     }
 
     fun describeInvalidEndpoint(rawUrl: String): String {

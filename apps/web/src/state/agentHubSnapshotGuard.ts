@@ -34,6 +34,11 @@ export function extractSnapshotItemsArray(env: RemoteEventEnvelope | undefined):
   return null;
 }
 
+export function hasLoadedSnapshot(events: readonly RemoteEventEnvelope[]): boolean {
+  const items = extractSnapshotItemsArray(events.findLast(event => extractSnapshotItemsArray(event)));
+  return Boolean(items?.some(hasMessageBody));
+}
+
 export function hasTranscriptContent(events: readonly RemoteEventEnvelope[]): boolean {
   return events.some(event => {
     const native = event.payload.event as { kind?: string; raw?: { params?: Record<string, unknown> } } | undefined;
@@ -90,9 +95,30 @@ function isMessageItem(item: HistoryItem | undefined): boolean {
   return Boolean(item && item.kind !== 'tool' && (item.role === 'assistant' || item.role === 'user' || !item.role));
 }
 
+function latestFinalAnswerForTurn(
+  events: readonly RemoteEventEnvelope[],
+  snapshotItems: HistoryItem[] | null,
+  turn: string,
+): { text?: string } | undefined {
+  const startIndex = snapshotItems ? events.findLastIndex(event => extractSnapshotItemsArray(event)) + 1 : 0;
+  for (let i = events.length - 1; i >= startIndex; i--) {
+    const native = toCoreRemoteEvent(events[i]!).payload.event;
+    if (native?.kind !== 'item/completed') continue;
+    const params = native.raw?.params;
+    const item = params?.item as { phase?: string; text?: string } | undefined;
+    if (params && item?.phase === 'final_answer' && extractEventTurnId(params) === turn) {
+      return { text: typeof item.text === 'string' ? item.text : undefined };
+    }
+  }
+  const match = snapshotItems?.findLast(item => item?.turn_id === turn && item.phase === 'final_answer');
+  return match ? { text: match.text } : undefined;
+}
+
 function collectEventMarkers(events: readonly RemoteEventEnvelope[], before: HistoryItem[] | null) {
   const knownTurns = new Set<string>();
   const knownMessageIds = new Set<string>();
+  const trailingTurns: string[] = [];
+  const trailingMessageIds: string[] = [];
   let latestTurn: string | undefined;
   let latestMessageId: string | undefined;
 
@@ -104,9 +130,13 @@ function collectEventMarkers(events: readonly RemoteEventEnvelope[], before: His
       } else if (item?.role === 'user') {
         latestTurn = undefined;
       }
-      if (isMessageItem(item) && typeof item.id === 'string' && item.id) {
-        knownMessageIds.add(item.id);
-        latestMessageId = item.id;
+      if (isMessageItem(item)) {
+        if (typeof item.id === 'string' && item.id) {
+          knownMessageIds.add(item.id);
+          latestMessageId = item.id;
+        } else {
+          latestMessageId = undefined;
+        }
       }
     }
   }
@@ -121,15 +151,21 @@ function collectEventMarkers(events: readonly RemoteEventEnvelope[], before: His
     const turn = extractEventTurnId(params);
     if (turn) {
       knownTurns.add(turn);
+      trailingTurns.push(turn);
       latestTurn = turn;
+    } else if (item.type === 'userMessage') {
+      latestTurn = undefined;
     }
     if (typeof item.id === 'string' && item.id) {
       knownMessageIds.add(item.id);
+      trailingMessageIds.push(item.id);
       latestMessageId = item.id;
+    } else {
+      latestMessageId = undefined;
     }
   }
 
-  return { knownTurns, knownMessageIds, latestTurn, latestMessageId };
+  return { knownTurns, knownMessageIds, trailingTurns, trailingMessageIds, latestTurn, latestMessageId };
 }
 
 export function shouldRejectRegressiveBackgroundSnapshot(
@@ -137,38 +173,44 @@ export function shouldRejectRegressiveBackgroundSnapshot(
 ): boolean {
   if (!prev.length || prev === next) return false;
   if (!hasTranscriptContent(next)) return hasTranscriptContent(prev);
-  const snapshot = next.findLast(event => extractSnapshotItemsArray(event));
-  if (!snapshot || prev.includes(snapshot)) return false;
-  const after = extractSnapshotItemsArray(snapshot)!;
   const before = extractSnapshotItemsArray(prev.findLast(event => extractSnapshotItemsArray(event)));
+  const snapshot = next.findLast(event => extractSnapshotItemsArray(event));
+  if (!snapshot) return Boolean(before?.some(hasMessageBody));
+  if (prev.includes(snapshot)) return false;
+  const after = extractSnapshotItemsArray(snapshot)!;
+
+  const prevMarkers = collectEventMarkers(prev, before);
+  const nextMarkers = collectEventMarkers(next, after);
 
   // Codex same-turn final_answer regression guard (compaction can leave an earlier final_answer in the same turn).
   const turn = finalAnswerTurn(prev);
-  const afterTailTurn = after.findLast(item => item?.turn_id || item?.role === 'user')?.turn_id;
-  if (turn && afterTailTurn && afterTailTurn !== turn && before?.some(item => item?.turn_id === afterTailTurn)) return true;
-  if (turn && afterTailTurn === turn) {
+  const nextFinalTurn = finalAnswerTurn(next);
+  const nextTailTurn = nextMarkers.latestTurn;
+  if (turn && nextTailTurn && nextTailTurn !== turn && prevMarkers.knownTurns.has(nextTailTurn)) return true;
+  if (turn && nextTailTurn === turn) {
     const last = before?.at(-1);
-    const answer = after.findLast(item => item?.turn_id === turn && item.phase === 'final_answer');
-    if (!answer) return true;
-    if (last?.phase === 'final_answer' && last.text !== answer.text &&
+    const answer = latestFinalAnswerForTurn(next, after, turn);
+    if (!answer && nextFinalTurn !== turn) return true;
+    if (answer && last?.phase === 'final_answer' && last.text !== answer.text &&
         before?.some(item => item?.turn_id === turn && item.phase === 'final_answer' && item.text === answer.text)) return true;
   }
 
   // Provider-agnostic turn & message ID regression guard for Codex, Claude, ACP, and Osmat
   // across both gateway (direct === false) and direct (direct === true) connections.
-  const markers = collectEventMarkers(prev, before);
-  if (markers.latestTurn && afterTailTurn && afterTailTurn !== markers.latestTurn && markers.knownTurns.has(afterTailTurn)) {
+  if (prevMarkers.latestTurn && nextMarkers.latestTurn &&
+      nextMarkers.latestTurn !== prevMarkers.latestTurn && prevMarkers.knownTurns.has(nextMarkers.latestTurn)) {
     return true;
   }
-  const afterTailMessage = after.findLast(item => isMessageItem(item));
-  const afterLatestMessageId =
-    typeof afterTailMessage?.id === 'string' && afterTailMessage.id ? afterTailMessage.id : undefined;
-  if (markers.latestMessageId && afterLatestMessageId &&
-      afterLatestMessageId !== markers.latestMessageId && markers.knownMessageIds.has(afterLatestMessageId)) {
+  if (prevMarkers.latestMessageId && nextMarkers.latestMessageId &&
+      nextMarkers.latestMessageId !== prevMarkers.latestMessageId && prevMarkers.knownMessageIds.has(nextMarkers.latestMessageId)) {
     return true;
   }
 
   // Shorter-prefix snapshot guard for both gateway and direct connections.
   if (!before || after.length >= before.length) return false;
+  if (nextMarkers.trailingTurns.some(t => !before.some(item => item?.turn_id === t)) ||
+      nextMarkers.trailingMessageIds.some(id => !before.some(item => isMessageItem(item) && item.id === id))) {
+    return false;
+  }
   return after.every((item, index) => sameEventValue(item, before[index]));
 }
