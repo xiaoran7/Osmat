@@ -70,14 +70,9 @@ export function WorkspaceMemoryPanel({ store, root, en }: {
 
   async function savePreference() {
     setPending('preference');
-    const body = store.connectionMode === 'android-standalone'
-      ? { operation: 'append', target: 'user', content: preference }
-      : { action: 'add', target: 'USER.md', content: preference };
-    const response = await fetchProductJson(resolveHubApiUrl('/v1/memory'), {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-    });
+    const result = await store.mutateMemory({ action: 'add', target: 'USER.md', content: preference });
     setPending('');
-    if (response.ok && response.data?.ok) {
+    if (result.ok) {
       setPreference('');
       setStatus(en ? 'Saved in USER.md.' : '已保存到 USER.md');
     } else {
