@@ -449,7 +449,7 @@ export class DesktopNativeBridge {
     const openuu = (rd.openuu ?? {}) as Record<string, unknown>;
     const optPct = (v: unknown): number | null => {
       const n = optNum(v);
-      return n === undefined ? null : Math.max(0, Math.min(100, n));
+      return n !== undefined && n >= 0 && n <= 100 ? n : null;
     };
     const optNonNeg = (v: unknown): number | null => {
       const n = optNum(v);
