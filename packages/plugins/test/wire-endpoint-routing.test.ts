@@ -108,6 +108,7 @@ describe('Wire client direct native vs OpenAI-compatible endpoint routing', () =
     expect(resolveModelListUrl('https://generativelanguage.googleapis.com/v1beta/openai/')).toBe(
       'https://generativelanguage.googleapis.com/v1beta/openai/models',
     );
+    expect(resolveModelListUrl('https://gateway.example/openai')).toBe('https://gateway.example/openai/v1/models');
     expect(resolveModelListUrl('https://api.openai.com')).toBe('https://api.openai.com/v1/models');
   });
 });
