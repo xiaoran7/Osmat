@@ -61,6 +61,8 @@ describe('Web model-fetch pipeline & toast deduplication (Issue #2)', () => {
     expect(normalizeModelEndpointBase('https://cpa.example.com/v1/models')).toBe('https://cpa.example.com');
     expect(normalizeModelEndpointBase('https://cpa.example.com/v1/chat/completions/')).toBe('https://cpa.example.com');
     expect(normalizeModelEndpointBase('https://api.example.com/proxy/v1/')).toBe('https://api.example.com/proxy');
+    expect(normalizeModelEndpointBase('https://api.example.com/openai/v1/models')).toBe('https://api.example.com/openai/v1');
+    expect(normalizeModelEndpointBase('https://user:pass@api.example.com/v1')).toBe('https://api.example.com');
   });
 
   it('detects masked API key placeholders without rejecting real keys', () => {

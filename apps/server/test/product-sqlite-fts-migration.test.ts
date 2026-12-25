@@ -3,10 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProductSqliteEngine, tryLoadNodeSqlite } from '../src/product-sqlite.js';
-import { buildFtsMatchQuery } from '../src/product-sqlite-schema.js';
+import { buildFtsMatchQuery, buildSessionSearchPlan, rowToLikeSearchHit } from '../src/product-sqlite-schema.js';
 
 type InternalSqlite = {
   db: { prepare: (sql: string) => { all: (...args: unknown[]) => Array<Record<string, unknown>>; get: (...args: unknown[]) => Record<string, unknown> | undefined } };
+  ftsMode: 'trigram' | 'unicode61' | 'none';
+  stSearchFtsLike: { all: (...args: unknown[]) => Array<Record<string, unknown>> };
   stSearchLike: { all: (...args: unknown[]) => Array<Record<string, unknown>> };
 };
 
@@ -256,11 +258,247 @@ describe('ProductSqliteEngine FTS5 pagination & one-time index repair migrations
     ]);
     expect(likeSpy).not.toHaveBeenCalled();
 
-    // Emoji and literal % / _ still route through LIKE fallback accurately
+    // Pure emoji and unanchored symbol queries (e.g. 100%) route through LIKE fallback;
+    // anchored symbol queries (e.g. snake_case) route through guaranteed-superset FTS5 pre-filter + LIKE
+    const ftsLikeSpy = vi.spyOn(internal.stSearchFtsLike, 'all');
     expect(engine.searchSessions('🚀', 10).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed']);
     expect(engine.searchSessions('100%', 10).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed']);
+    expect(likeSpy).toHaveBeenCalledTimes(2);
+    expect(ftsLikeSpy).not.toHaveBeenCalled();
+
     expect(engine.searchSessions('snake_case', 10).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed']);
-    expect(likeSpy).toHaveBeenCalledTimes(3);
+    expect(ftsLikeSpy).toHaveBeenCalledTimes(1);
+    expect(likeSpy).toHaveBeenCalledTimes(2);
+    ftsLikeSpy.mockRestore();
+    likeSpy.mockRestore();
+  });
+
+  it('classifies search plans across plain text, anchored symbol queries, unanchored/pure symbols, and disabled FTS', () => {
+    expect(buildSessionSearchPlan('alpha beta', true)).toEqual({
+      mode: 'fts',
+      ftsQuery: '"alpha" "beta"',
+      likePattern: '%alpha beta%',
+    });
+    expect(buildSessionSearchPlan('session_entries', true)).toEqual({
+      mode: 'fts-like',
+      ftsQuery: '"entries"*',
+      likePattern: '%session\\_entries%',
+    });
+    expect(buildSessionSearchPlan('fix_abc', true)).toEqual({
+      mode: 'fts-like',
+      ftsQuery: '"abc"*',
+      likePattern: '%fix\\_abc%',
+    });
+    expect(buildSessionSearchPlan('foo_bar_baz', true)).toEqual({
+      mode: 'fts-like',
+      ftsQuery: '"bar" "baz"*',
+      likePattern: '%foo\\_bar\\_baz%',
+    });
+    expect(buildSessionSearchPlan('100%', true)).toEqual({
+      mode: 'like',
+      ftsQuery: '',
+      likePattern: '%100\\%%',
+    });
+    expect(buildSessionSearchPlan('abc_', true)).toEqual({
+      mode: 'like',
+      ftsQuery: '',
+      likePattern: '%abc\\_%',
+    });
+    expect(buildSessionSearchPlan('100% pass', true)).toEqual({
+      mode: 'fts-like',
+      ftsQuery: '"pass"*',
+      likePattern: '%100\\% pass%',
+    });
+    expect(buildSessionSearchPlan('100%完成', true)).toEqual({
+      mode: 'fts-like',
+      ftsQuery: '"完 成"',
+      likePattern: '%100\\%完成%',
+    });
+    expect(buildSessionSearchPlan('🚀 deploy_prod', true)).toEqual({
+      mode: 'fts-like',
+      ftsQuery: '"deploy" "prod"*',
+      likePattern: '%🚀 deploy\\_prod%',
+    });
+    expect(buildSessionSearchPlan('x_a', true)).toEqual({
+      mode: 'like',
+      ftsQuery: '',
+      likePattern: '%x\\_a%',
+    });
+    expect(buildSessionSearchPlan('🚀', true)).toEqual({
+      mode: 'like',
+      ftsQuery: '',
+      likePattern: '%🚀%',
+    });
+    expect(buildSessionSearchPlan('%%', true)).toEqual({
+      mode: 'like',
+      ftsQuery: '',
+      likePattern: '%\\%\\%%',
+    });
+    expect(buildSessionSearchPlan('session_entries', false)).toEqual({
+      mode: 'like',
+      ftsQuery: '',
+      likePattern: '%session\\_entries%',
+    });
+  });
+
+  it('matches stSearchLike identically for snake_case, percent signs, mixed emoji+word, embedded substrings in historical entries, title hits, pagination, and fallbacks', async () => {
+    if (!tryLoadNodeSqlite()) return;
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-sqlite-fts-like-equiv-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const engine = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    cleanups.push(async () => { engine.close(); });
+
+    engine.scheduleCreateSession({
+      ...makeSqliteSession('sess_pinned_snake', '置顶会话', '2026-12-20T00:00:01Z', [
+        { id: 'e_old', content: 'early reference to session_entries table' },
+        { id: 'e_latest', content: 'latest reference to session_entries and workspace_path with 100% pass' },
+      ]),
+      pinned: true,
+    });
+    engine.scheduleCreateSession(makeSqliteSession('sess_title_snake', 'Fix workspace_path sync', '2026-12-20T00:05:00Z', [
+      { id: 'e_title_1', content: 'unrelated body text only' },
+    ]));
+    engine.scheduleCreateSession(makeSqliteSession('sess_false_pos', 'Regular discussion', '2026-12-20T00:06:00Z', [
+      { id: 'e_fp_1', content: 'session entries without underscore and workspace path spaced and 100 dollars and deploy_prod without rocket' },
+    ]));
+    engine.scheduleCreateSession(makeSqliteSession('sess_mixed_emoji', 'Release notes', '2026-12-20T00:04:00Z', [
+      { id: 'e_em_1', content: 'shipped 🚀 deploy_prod with 100% coverage and %% literal' },
+    ]));
+    engine.scheduleCreateSession(makeSqliteSession('sess_entry_snake', 'Second match', '2026-12-20T00:03:00Z', [
+      { id: 'e_s2_1', content: 'checked workspace_path and session_entries again' },
+    ]));
+    // Historical entries (NOT in title and NOT in last_preview) where the symbol query is embedded inside longer tokens
+    engine.scheduleCreateSession(makeSqliteSession('sess_hist_embed_under', 'Unrelated history A', '2026-12-20T00:07:00Z', [
+      { id: 'e_hist_under', content: 'prefix_abc later in older turn' },
+      { id: 'e_hist_under_tail', content: 'ordinary follow up message as last preview' },
+    ]));
+    engine.scheduleCreateSession(makeSqliteSession('sess_hist_embed_both', 'Unrelated history B', '2026-12-20T00:07:30Z', [
+      { id: 'e_hist_both', content: 'prefix_abcdef later in older turn' },
+      { id: 'e_hist_both_tail', content: 'ordinary follow up message as last preview' },
+    ]));
+    engine.scheduleCreateSession(makeSqliteSession('sess_title_and_hist_embed', 'Discuss fix_abc issue', '2026-12-20T00:07:45Z', [
+      { id: 'e_title_hist_under', content: 'historical prefix_abc detail' },
+      { id: 'e_title_hist_tail', content: 'ordinary closing message' },
+    ]));
+    engine.scheduleCreateSession(makeSqliteSession('sess_hist_embed_pct', 'Weekly report', '2026-12-20T00:08:00Z', [
+      { id: 'e_hist_pct', content: 'progress reached 2100% passed and 2100%完成后通知 with xabc_end' },
+      { id: 'e_hist_pct_tail', content: 'normal summary message' },
+    ]));
+    engine.flushSync();
+
+    const internal = engine as unknown as InternalSqlite;
+    const directLike = (query: string, limit = 20, offset = 0) => {
+      const clean = query.trim();
+      const plan = buildSessionSearchPlan(clean, false);
+      return internal.stSearchLike
+        .all(plan.likePattern, plan.likePattern, plan.likePattern, limit, offset)
+        .map((row) => rowToLikeSearchHit(row, clean));
+    };
+
+    const prefilterQueries = [
+      'session_entries',
+      'workspace_path',
+      'fix_abc',
+      '100% pass',
+      '100%完成',
+      '🚀 deploy_prod',
+    ];
+    const likeOnlyQueries = [
+      '100%',
+      'abc_',
+      '🚀',
+      '%%',
+    ];
+    const expectedByQuery = new Map(
+      [...prefilterQueries, ...likeOnlyQueries].map((q) => [q, directLike(q, 20, 0)]),
+    );
+    const expectedPage0 = directLike('workspace_path', 2, 0);
+    const expectedPage1 = directLike('workspace_path', 2, 2);
+    const expectedPage2 = directLike('workspace_path', 2, 4);
+
+    const likeSpy = vi.spyOn(internal.stSearchLike, 'all');
+    const ftsLikeSpy = vi.spyOn(internal.stSearchFtsLike, 'all');
+
+    for (const q of prefilterQueries) {
+      likeSpy.mockClear();
+      ftsLikeSpy.mockClear();
+      const actual = engine.searchSessions(q, 20, 0);
+      expect(ftsLikeSpy).toHaveBeenCalledTimes(1);
+      expect(likeSpy).not.toHaveBeenCalled();
+      expect(actual).toEqual(expectedByQuery.get(q));
+    }
+
+    // Verify embedded-token historical hits & entryId preservation (even when title also matches)
+    expect(engine.searchSessions('fix_abc', 20, 0).map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['sess_title_and_hist_embed', 'e_title_hist_under'],
+      ['sess_hist_embed_both', 'e_hist_both'],
+      ['sess_hist_embed_under', 'e_hist_under'],
+    ]);
+    expect(engine.searchSessions('100% pass', 20, 0).map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['sess_pinned_snake', 'e_latest'],
+      ['sess_hist_embed_pct', 'e_hist_pct'],
+    ]);
+    expect(engine.searchSessions('100%完成', 20, 0).map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['sess_hist_embed_pct', 'e_hist_pct'],
+    ]);
+
+    // Verify latest-entry deduplication and false-positive rejection explicitly
+    const snakeHits = engine.searchSessions('session_entries', 20, 0);
+    expect(snakeHits.map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['sess_pinned_snake', 'e_latest'],
+      ['sess_entry_snake', 'e_s2_1'],
+    ]);
+
+    // Verify pagination equivalence on workspace_path (pinned, title hit, entry hit)
+    expect(engine.searchSessions('workspace_path', 2, 0)).toEqual(expectedPage0);
+    expect(engine.searchSessions('workspace_path', 2, 2)).toEqual(expectedPage1);
+    expect(engine.searchSessions('workspace_path', 2, 4)).toEqual(expectedPage2);
+
+    // Unanchored symbol / pure symbol / pure emoji queries fall back to stSearchLike and match embedded tokens in historical entries
+    for (const q of likeOnlyQueries) {
+      likeSpy.mockClear();
+      ftsLikeSpy.mockClear();
+      const actual = engine.searchSessions(q, 20, 0);
+      expect(ftsLikeSpy).not.toHaveBeenCalled();
+      expect(likeSpy).toHaveBeenCalledTimes(1);
+      expect(actual).toEqual(expectedByQuery.get(q));
+    }
+    expect(engine.searchSessions('100%', 20, 0).map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['sess_pinned_snake', 'e_latest'],
+      ['sess_hist_embed_pct', 'e_hist_pct'],
+      ['sess_mixed_emoji', 'e_em_1'],
+    ]);
+    expect(engine.searchSessions('abc_', 20, 0).map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['sess_hist_embed_pct', 'e_hist_pct'],
+    ]);
+
+    // Falls back to stSearchLike when stSearchFtsLike throws
+    ftsLikeSpy.mockImplementationOnce(() => {
+      throw new Error('simulated fts error');
+    });
+    likeSpy.mockClear();
+    expect(engine.searchSessions('session_entries', 10).map((h) => h.sessionId)).toEqual([
+      'sess_pinned_snake',
+      'sess_entry_snake',
+    ]);
+    expect(likeSpy).toHaveBeenCalledTimes(1);
+
+    // Falls back to stSearchLike when ftsMode is 'none'
+    const prevMode = internal.ftsMode;
+    internal.ftsMode = 'none';
+    ftsLikeSpy.mockClear();
+    likeSpy.mockClear();
+    expect(engine.searchSessions('workspace_path', 10).map((h) => h.sessionId)).toEqual([
+      'sess_pinned_snake',
+      'sess_title_snake',
+      'sess_entry_snake',
+    ]);
+    expect(ftsLikeSpy).not.toHaveBeenCalled();
+    expect(likeSpy).toHaveBeenCalledTimes(1);
+    internal.ftsMode = prevMode;
+
+    ftsLikeSpy.mockRestore();
     likeSpy.mockRestore();
   });
 });

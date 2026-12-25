@@ -2,12 +2,13 @@
  * Osmat v2.4.0 — Bilingual Hermes-Twin Right Sidebar & Mobile BottomSheet (`OsmatContextSidebar.tsx`).
  * Author: Tanner
  */
+import type { FileCheckpointRecord } from '@osmat/protocol';
 import { Suspense, lazy, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import '../styles/context-sidebar.css';
 import { useI18n } from '../i18n/messages';
 import { workspaceLeafLabel } from '../lib/agenthubSessionTree';
 import { extractNativeFallbackToolDiffs } from '../lib/reviewPanelHelpers';
-import { extractSessionDiffsFromItems } from '../lib/universalDiffParser';
+import { extractSessionDiffsFromItems, type ParsedDiffStats } from '../lib/universalDiffParser';
 import {
   RIGHT_SIDEBAR_DEFAULT_WIDTH,
   clampRightSidebarWidth,
@@ -59,6 +60,9 @@ const DevicesAndNodesPage = lazy(() =>
 const PromptSkillsMemoryPage = lazy(() =>
   (preloadContextPanel('prompts') as Promise<typeof import('./PromptSkillsMemoryPage')>).then((m) => ({ default: m.PromptSkillsMemoryPage })),
 );
+
+const EMPTY_DIFFS: readonly ParsedDiffStats[] = [];
+const EMPTY_CHECKPOINTS: readonly FileCheckpointRecord[] = [];
 
 function ContextPanelSkeleton() {
   return (
@@ -116,36 +120,45 @@ export function OsmatContextSidebar({
     dismissThresholdPx: 68,
   });
 
-  const activeRemoteSession = agentHub?.activeSession ?? null;
-  const activeRemoteItems = agentHub?.activeItems;
-  const remoteDiffCount = useMemo(
-    () =>
-      store.rightSidebarOpen && activeRemoteSession && activeRemoteItems
-        ? extractSessionDiffsFromItems(activeRemoteItems).length
-        : 0,
-    [activeRemoteItems, activeRemoteSession, store.rightSidebarOpen],
-  );
-  const sessionCheckpoints = useMemo(
-    () =>
-      store.activeSession
-        ? store.checkpoints.filter((c) => c.sessionId === store.activeSession!.sessionId)
-        : store.checkpoints,
-    [store.activeSession, store.checkpoints],
-  );
-  const nativeReviewCount = useMemo(() => {
-    if (!store.rightSidebarOpen || activeRemoteSession) return 0;
-    const fallbackCount = store.activeSession
-      ? extractNativeFallbackToolDiffs(store.activeSession.entries, sessionCheckpoints).length
-      : 0;
-    return sessionCheckpoints.length + fallbackCount;
-  }, [activeRemoteSession, sessionCheckpoints, store.activeSession, store.rightSidebarOpen]);
-
-  if (!store.rightSidebarOpen) return null;
-
   const tab: RightSidebarTabId =
     isPlatformGateway && (store.rightSidebarTab === 'collab' || store.rightSidebarTab === 'prompts' || store.rightSidebarTab === 'devices')
       ? 'overview'
       : store.rightSidebarTab;
+  const needsReviewDiffs = store.rightSidebarOpen && (tab === 'overview' || tab === 'review');
+
+  const activeRemoteSession = agentHub?.activeSession ?? null;
+  const hasActiveRemote = Boolean(activeRemoteSession);
+  const activeRemoteItems = agentHub?.activeItems;
+  const remoteSessionDiffs = useMemo<readonly ParsedDiffStats[]>(
+    () =>
+      needsReviewDiffs && hasActiveRemote && activeRemoteItems
+        ? extractSessionDiffsFromItems(activeRemoteItems)
+        : EMPTY_DIFFS,
+    [activeRemoteItems, hasActiveRemote, needsReviewDiffs],
+  );
+  const sessionCheckpoints = useMemo<readonly FileCheckpointRecord[]>(
+    () => {
+      if (!needsReviewDiffs || hasActiveRemote) return EMPTY_CHECKPOINTS;
+      return store.activeSession
+        ? store.checkpoints.filter((c) => c.sessionId === store.activeSession!.sessionId)
+        : store.checkpoints;
+    },
+    [hasActiveRemote, needsReviewDiffs, store.activeSession, store.checkpoints],
+  );
+  const nativeFallbackToolDiffs = useMemo<readonly ParsedDiffStats[]>(
+    () =>
+      needsReviewDiffs && !hasActiveRemote && store.activeSession
+        ? extractNativeFallbackToolDiffs(store.activeSession.entries, sessionCheckpoints)
+        : EMPTY_DIFFS,
+    [hasActiveRemote, needsReviewDiffs, sessionCheckpoints, store.activeSession],
+  );
+  const nativeReviewCount =
+    needsReviewDiffs && !hasActiveRemote
+      ? sessionCheckpoints.length + nativeFallbackToolDiffs.length
+      : 0;
+
+  if (!store.rightSidebarOpen) return null;
+
   const isDrilled = tab !== 'overview';
   const tabTitles: Record<RightSidebarTabId, string> = {
     overview: t.auxTitle,
@@ -158,7 +171,7 @@ export function OsmatContextSidebar({
     devices: t.tabDevices,
   };
 
-  const reviewCount = activeRemoteSession ? remoteDiffCount : nativeReviewCount;
+  const reviewCount = activeRemoteSession ? remoteSessionDiffs.length : nativeReviewCount;
   const activeTodos =
     store.streamingRun && store.streamingRun.todos.length > 0
       ? store.streamingRun.todos
@@ -413,7 +426,15 @@ export function OsmatContextSidebar({
                   {mountedTab === 'collab' ? <ContextCollabPanel store={store} /> : null}
                   {mountedTab === 'team' ? <ContextTeamPanel store={store} active={active} /> : null}
                   {mountedTab === 'board' ? <ContextBoardPanel store={store} active={active} /> : null}
-                  {mountedTab === 'review' ? <ContextReviewPanel store={store} agentHub={agentHub} /> : null}
+                  {mountedTab === 'review' ? (
+                    <ContextReviewPanel
+                      store={store}
+                      agentHub={agentHub}
+                      active={active}
+                      remoteSessionDiffs={remoteSessionDiffs}
+                      nativeFallbackToolDiffs={nativeFallbackToolDiffs}
+                    />
+                  ) : null}
                   {mountedTab === 'files' ? (
                     <ContextWorkspaceFilesPanel
                       key={activeRemoteSession ? `${activeRemoteSession.runnerId}:${activeRemoteSession.hubSessionId}` : rawWs}

@@ -52,7 +52,9 @@ internal object OnDeviceAgentHelpers {
     )
 
     private val STRICT_APPROVAL_TOOLS = setOf(
-        "exec_shell", "termux_exec", "write_file", "edit_file", "delete_file", "phone_screen_act", "phone_screen_launch", "pc_control",
+        "exec_shell", "termux_exec", "write_file", "edit_file", "delete_file",
+        "phone_screen_act", "phone_screen_launch", "pc_control",
+        "dovet_deliver", "dovet_pull", "dovet_pull_file", "magpie_mcp",
     )
 
     data class RehydratedHistory(
@@ -492,7 +494,9 @@ internal object OnDeviceAgentHelpers {
         }
         if (toolName in sessionAllowedTools) return null
         if (policy == "strict" && toolName in STRICT_APPROVAL_TOOLS) {
+            val pluginDetail = OnDevicePluginToolDispatch.formatPluginApprovalDetail(toolName, args)
             val detail = when {
+                pluginDetail != null -> pluginDetail
                 cmd.isNotBlank() -> cmd.trim().take(120)
                 args["package_name"].strOrNull() != null -> args["package_name"].strOrNull().orEmpty()
                 args["actions"].arrOrNull() != null -> args["actions"].arrOrNull()?.joinToString(", ") { it.strOrNull().orEmpty() }.orEmpty().take(120)
@@ -560,6 +564,8 @@ internal object OnDeviceAgentHelpers {
         onTodoUpdated: (JsonArray) -> Unit,
         onShellDelta: (stream: String, delta: String) -> Unit,
         onActiveProcess: ((Process?) -> Unit)?,
+        isCancelled: (() -> Boolean)? = null,
+        onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     ): Pair<Boolean, String> = when (name) {
         "list_files" -> OnDeviceFileAndSkillTools.executeListFiles(deps.posixShell.workspaceRoot, args)
         "read_file" -> OnDeviceFileAndSkillTools.executeReadFile(deps.posixShell.workspaceRoot, args)
@@ -567,8 +573,8 @@ internal object OnDeviceAgentHelpers {
         "edit_file" -> OnDeviceFileAndSkillTools.executeEditFile(deps.posixShell.workspaceRoot, args)
         "delete_file" -> OnDeviceWebAndSearchTools.executeDeleteFile(deps.posixShell.workspaceRoot, args)
         "grep_search" -> OnDeviceWebAndSearchTools.executeGrepSearch(deps.posixShell.workspaceRoot, args)
-        "web_fetch" -> OnDeviceWebAndSearchTools.executeWebFetch(args)
-        "web_search" -> OnDeviceWebAndSearchTools.executeWebSearch(args)
+        "web_fetch" -> OnDeviceWebAndSearchTools.executeWebFetch(args, isCancelled, onAbortableConnection)
+        "web_search" -> OnDeviceWebAndSearchTools.executeWebSearch(args, isCancelled, onAbortableConnection)
         "skill_view" -> OnDeviceFileAndSkillTools.executeSkillView(deps.configStore, args)
         "android_notifications_read" -> OnDeviceFileAndSkillTools.executeReadNotifications(args)
         "phone_assist_read" -> OnDeviceFileAndSkillTools.executeReadAssistSnapshot()
@@ -656,33 +662,8 @@ internal object OnDeviceAgentHelpers {
                 client.callMcpTool(server, args["tool"].strOrNull()?.trim().orEmpty(), args["arguments"] ?: buildJsonObject {}).let { it.ok to it.bodyJson.take(16_000) }
             }
         }
-        "dovet_deliver" -> {
-            val client = deps.dovetClient ?: return false to """{"ok":false,"code":"DOVET_PLUGIN_DISABLED","error":"Dovet plugin is unavailable."}"""
-            val res = client.deliver(
-                workspaceRoot = deps.posixShell.workspaceRoot,
-                relPath = args["path"].strOrNull(),
-                text = args["text"].strOrNull(),
-                summary = args["summary"].strOrNull(),
-                room = args["room"].strOrNull(),
-                senderNameOverride = args["senderName"].strOrNull(),
-                allowSidecar = args["allowSidecar"].boolOrNull() == true,
-            )
-            res.ok to res.bodyJson.take(12_000)
-        }
-        "dovet_inbox", "dovet_list_inbox" -> {
-            val client = deps.dovetClient ?: return false to """{"ok":false,"code":"DOVET_PLUGIN_DISABLED","error":"Dovet plugin is unavailable."}"""
-            client.listMessages(room = args["room"].strOrNull(), limit = args["limit"].intOrNull() ?: 20, includeRooms = true).let { it.ok to it.bodyJson.take(16_000) }
-        }
-        "dovet_pull", "dovet_pull_file" -> {
-            val client = deps.dovetClient ?: return false to """{"ok":false,"code":"DOVET_PLUGIN_DISABLED","error":"Dovet plugin is unavailable."}"""
-            val messageId = args["messageId"].intOrNull() ?: args["messageId"].strOrNull()?.toIntOrNull() ?: -1
-            val dest = args["targetPath"].strOrNull() ?: args["destPath"].strOrNull()
-            client.pullFile(workspaceRoot = deps.posixShell.workspaceRoot, messageId = messageId, room = args["room"].strOrNull(), destPath = dest).let { it.ok to it.bodyJson.take(12_000) }
-        }
-        "dovet_rooms" -> {
-            val client = deps.dovetClient ?: return false to """{"ok":false,"code":"DOVET_PLUGIN_DISABLED","error":"Dovet plugin is unavailable."}"""
-            client.listRooms().let { it.ok to it.bodyJson.take(12_000) }
-        }
+        "dovet_deliver", "dovet_inbox", "dovet_list_inbox", "dovet_pull", "dovet_pull_file", "dovet_rooms" ->
+            OnDevicePluginToolDispatch.executeDovetTool(deps.dovetClient, deps.posixShell.workspaceRoot, name, args)
         "pc_list_devices", "pc_control" -> {
             deps.crossDeviceBridge?.executePcTool(name, args)
                 ?: (false to """{"ok":false,"code":"CROSS_DEVICE_UNAVAILABLE","error":"Cross-device PC control bridge unavailable."}""")

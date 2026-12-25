@@ -29,6 +29,12 @@ type ActiveReceipt =
   | { kind: 'uia'; hwnd: number; exeName: string; data: DesktopUiaInspectionResult }
   | { kind: 'capture'; hwnd: number; exeName: string; data: DesktopPrintWindowResult };
 
+function formatLocalClockTime(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string } = {}) {
   const { locale, m } = useI18n();
   const isNonWindowsHost = Boolean(hostPlatform && hostPlatform !== 'win32' && hostPlatform !== 'windows' && hostPlatform !== 'browser');
@@ -38,104 +44,166 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
   const [windows, setWindows] = useState<LiveDesktopWindowInfo[]>([]);
   const [windowsError, setWindowsError] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(!isNonWindowsHost);
+  const [sampledAt, setSampledAt] = useState<number | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [driverUnavailable, setDriverUnavailable] = useState<boolean>(false);
   const [floorBusy, setFloorBusy] = useState<boolean>(false);
   const [floorReceipt, setFloorReceipt] = useState<FloorJobVerificationResult | null>(null);
   const [busyHwnd, setBusyHwnd] = useState<number | null>(null);
   const [receipt, setReceipt] = useState<ActiveReceipt | null>(null);
-  const refreshEpochRef = useRef(0);
-  const receiptEpochRef = useRef(0);
+  const mountedRef = useRef<boolean>(true);
+  const reqSeqRef = useRef<number>(0);
+  const snapshotAbortRef = useRef<AbortController | null>(null);
+  const floorSeqRef = useRef<number>(0);
+  const floorAbortRef = useRef<AbortController | null>(null);
+  const windowActionSeqRef = useRef<number>(0);
+  const windowActionAbortRef = useRef<AbortController | null>(null);
   const activeHwndsRef = useRef<Set<number>>(new Set());
 
   const refreshSnapshot = useCallback(async () => {
-    const reqEpoch = ++refreshEpochRef.current;
+    snapshotAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    snapshotAbortRef.current = ctrl;
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     try {
-      const bundle = await fetchDesktopSnapshot();
-      if (refreshEpochRef.current !== reqEpoch) return;
-      const disconnected = bundle.source === 'disconnected' || bundle.hostStatus?.driverAvailable === false;
-      const listFailed = bundle.windowsOk === false;
-      const nextWindows = disconnected || listFailed ? [] : bundle.windows;
-      const nextHwnds = new Set(nextWindows.map((w) => w.hwnd));
-      activeHwndsRef.current = nextHwnds;
-      if (disconnected || listFailed) {
-        receiptEpochRef.current += 1;
-        setBusyHwnd(null);
-      } else {
-        setBusyHwnd((prev) => (prev !== null && nextHwnds.has(prev) ? prev : null));
+      const bundle = await fetchDesktopSnapshot(ctrl.signal);
+      if (!mountedRef.current || ctrl.signal.aborted || bundle.aborted || seq !== reqSeqRef.current) {
+        return;
       }
+      const unavailable = bundle.hostStatus?.driverAvailable === false;
+      const disconnected = bundle.source === 'disconnected' || unavailable;
+      const listFailed = bundle.windowsOk === false;
       setSource(bundle.source);
-      setHostStatus(bundle.hostStatus);
-      setWindows(nextWindows);
-      setWindowsError(!disconnected && listFailed ? (bundle.windowsError?.trim() ?? '') : null);
-      setReceipt((prev) => {
-        if (!prev || disconnected || listFailed) return null;
-        return nextHwnds.has(prev.hwnd) ? prev : null;
-      });
+      setDriverUnavailable(unavailable);
       if (disconnected) {
-        setFloorReceipt(null);
+        const customReason = unavailable
+          && bundle.hostStatus?.error
+          && !/crates\/win-driver|osmat-win-driver/i.test(bundle.hostStatus.error)
+          ? bundle.hostStatus.error
+          : '';
+        setRefreshError(customReason);
+        setWindowsError(null);
+        setHostStatus((prev) => prev ?? bundle.hostStatus);
+      } else if (listFailed) {
+        activeHwndsRef.current = new Set();
+        windowActionSeqRef.current += 1;
+        windowActionAbortRef.current?.abort();
+        setBusyHwnd(null);
+        setRefreshError(null);
+        setHostStatus(bundle.hostStatus);
+        setWindows([]);
+        setWindowsError(bundle.windowsError?.trim() ?? '');
+        setReceipt(null);
+      } else {
+        const nextHwnds = new Set(bundle.windows.map((w) => w.hwnd));
+        activeHwndsRef.current = nextHwnds;
+        setBusyHwnd((prev) => (prev !== null && nextHwnds.has(prev) ? prev : null));
+        setRefreshError(null);
+        setWindowsError(null);
+        setSampledAt(Date.now());
+        setHostStatus(bundle.hostStatus);
+        setWindows(bundle.windows);
+        setReceipt((prev) => (prev && nextHwnds.has(prev.hwnd) ? prev : null));
       }
     } finally {
-      if (refreshEpochRef.current === reqEpoch) {
+      if (mountedRef.current && seq === reqSeqRef.current) {
         setLoading(false);
       }
     }
   }, []);
 
   useEffect(() => {
-    if (isNonWindowsHost) return;
-    void refreshSnapshot();
+    mountedRef.current = true;
+    if (!isNonWindowsHost) {
+      void refreshSnapshot();
+    }
+    return () => {
+      mountedRef.current = false;
+      snapshotAbortRef.current?.abort();
+      floorAbortRef.current?.abort();
+      windowActionAbortRef.current?.abort();
+    };
   }, [isNonWindowsHost, refreshSnapshot]);
 
   const handleFloorJobVerify = async () => {
+    floorAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    floorAbortRef.current = ctrl;
+    const seq = ++floorSeqRef.current;
     setFloorBusy(true);
     try {
-      const outcome = await verifyDesktopFloorJob();
+      const outcome = await verifyDesktopFloorJob(ctrl.signal);
+      if (!mountedRef.current || ctrl.signal.aborted || seq !== floorSeqRef.current) return;
       setFloorReceipt(outcome.result);
     } finally {
-      setFloorBusy(false);
+      if (mountedRef.current && seq === floorSeqRef.current) {
+        setFloorBusy(false);
+      }
     }
   };
 
   const handleInspectUia = async (win: LiveDesktopWindowInfo) => {
-    const reqEpoch = ++receiptEpochRef.current;
+    windowActionAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    windowActionAbortRef.current = ctrl;
+    const seq = ++windowActionSeqRef.current;
     setBusyHwnd(win.hwnd);
     try {
-      const data = await inspectDesktopWindowUia(win);
-      if (receiptEpochRef.current === reqEpoch && activeHwndsRef.current.has(win.hwnd)) {
-        setReceipt({ kind: 'uia', hwnd: win.hwnd, exeName: win.exeName, data });
+      const data = await inspectDesktopWindowUia(win, ctrl.signal);
+      if (
+        !mountedRef.current ||
+        ctrl.signal.aborted ||
+        seq !== windowActionSeqRef.current ||
+        !activeHwndsRef.current.has(win.hwnd)
+      ) {
+        return;
       }
+      setReceipt({ kind: 'uia', hwnd: win.hwnd, exeName: win.exeName, data });
     } finally {
-      if (receiptEpochRef.current === reqEpoch) {
+      if (mountedRef.current && seq === windowActionSeqRef.current) {
         setBusyHwnd(null);
       }
     }
   };
 
   const handleCaptureWindow = async (win: LiveDesktopWindowInfo) => {
-    const reqEpoch = ++receiptEpochRef.current;
+    windowActionAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    windowActionAbortRef.current = ctrl;
+    const seq = ++windowActionSeqRef.current;
     setBusyHwnd(win.hwnd);
     try {
-      const data = await captureDesktopWindowPrint(win);
-      if (receiptEpochRef.current === reqEpoch && activeHwndsRef.current.has(win.hwnd)) {
-        setReceipt({ kind: 'capture', hwnd: win.hwnd, exeName: win.exeName, data });
+      const data = await captureDesktopWindowPrint(win, ctrl.signal);
+      if (
+        !mountedRef.current ||
+        ctrl.signal.aborted ||
+        seq !== windowActionSeqRef.current ||
+        !activeHwndsRef.current.has(win.hwnd)
+      ) {
+        return;
       }
+      setReceipt({ kind: 'capture', hwnd: win.hwnd, exeName: win.exeName, data });
     } finally {
-      if (receiptEpochRef.current === reqEpoch) {
+      if (mountedRef.current && seq === windowActionSeqRef.current) {
         setBusyHwnd(null);
       }
     }
   };
 
   const windowsErrorText = windowsError === null ? null : (windowsError || m.winListFailedFallback);
-
+  const refreshErrorText =
+    refreshError === null
+      ? ''
+      : (refreshError || (driverUnavailable ? m.winDriverNotReadyCached : m.winDisconnectedCached));
+  const isStatusError =
+    source === 'disconnected' ||
+    driverUnavailable ||
+    hostStatus?.driverAvailable === false ||
+    Boolean(windowsErrorText);
+  const hasCachedDiagnostics = sampledAt !== null || windows.length > 0 || receipt !== null || floorReceipt !== null;
   const activeReceipt =
-    receipt &&
-    !windowsErrorText &&
-    source !== 'disconnected' &&
-    hostStatus?.driverAvailable !== false &&
-    windows.some((w) => w.hwnd === receipt.hwnd)
-      ? receipt
-      : null;
+    receipt && !windowsErrorText && windows.some((w) => w.hwnd === receipt.hwnd) ? receipt : null;
 
   return (
     <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }} aria-label={m.winCardAria}>
@@ -149,10 +217,10 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
           />
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <span className={`pill ${source === 'disconnected' || hostStatus?.driverAvailable === false || windowsErrorText ? 'pill-danger' : 'pill-ok'}`}>
+          <span className={`pill ${isStatusError ? 'pill-danger' : 'pill-ok'}`}>
             <span className="pulse-dot" />
             <span>
-              {hostStatus?.driverAvailable === false
+              {driverUnavailable || hostStatus?.driverAvailable === false
                 ? m.winDriverNotReady
                 : windowsErrorText
                   ? (windowsErrorText.includes('DESKTOP_LOCKED')
@@ -170,10 +238,43 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
         </div>
       </div>
 
+      {refreshErrorText && hasCachedDiagnostics ? (
+        <div
+          role="alert"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 8,
+            padding: '8px 10px',
+            borderRadius: 10,
+            border: '1px solid var(--danger-border)',
+            background: 'var(--danger-tint)',
+            color: 'var(--danger-ink)',
+            fontSize: '0.8rem',
+          }}
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, overflowWrap: 'anywhere' }}>
+            <IconAlertFence size={13} style={{ flexShrink: 0 }} />
+            <span>{refreshErrorText}</span>
+          </span>
+          {sampledAt !== null ? (
+            <span className="pill pill-warn tabular" style={{ flexShrink: 0 }}>
+              {m.winCachedSampleAt(formatLocalClockTime(sampledAt))}
+            </span>
+          ) : null}
+        </div>
+      ) : sampledAt !== null ? (
+        <div className="muted-text tabular" style={{ fontSize: '0.75rem' }}>
+          {m.winRecentSampleAt(formatLocalClockTime(sampledAt))}
+        </div>
+      ) : null}
+
       {windows.length === 0 ? (
-        hostStatus && !hostStatus.driverAvailable ? (
+        driverUnavailable || (hostStatus && !hostStatus.driverAvailable) ? (
           <div className="muted-text" style={{ fontSize: 13 }}>
-            {hostStatus.error && !/crates\/win-driver|osmat-win-driver/i.test(hostStatus.error)
+            {hostStatus?.error && !/crates\/win-driver|osmat-win-driver/i.test(hostStatus.error)
               ? hostStatus.error
               : m.winDriverNotReadyDetail}
           </div>

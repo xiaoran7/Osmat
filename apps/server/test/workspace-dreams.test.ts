@@ -211,4 +211,98 @@ describe('Workspace memory', () => {
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  it('reads activeLeafId from in-memory summaries without calling getSession or evicting hotSessions', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'osmat-dream-hot-'));
+    const root = join(dataDir, 'work');
+    const otherRoot = join(dataDir, 'other');
+    const store = new ProductStore({ dataDir, workspaceRoot: root });
+    try {
+      const oldTs = '2026-01-01T00:00:00.000Z';
+      for (let i = 0; i < 40; i += 1) {
+        const id = `hist-${i}`;
+        store.createSession({ sessionId: id, workspacePath: root, agentId: 'osmat' });
+        store.appendSessionEntries(id, [{
+          id: `${id}-u1`, parentId: null, timestamp: oldTs,
+          kind: 'user', harnessMode: 'pi-sovereign', content: `History ${i}`, memoryWorkspace: root,
+        }]);
+      }
+      store.dreams.change(root, 0, { text: 'Baseline summary' });
+      const freshTs = new Date(Date.now() + 60_000).toISOString();
+      store.createSession({ sessionId: 'other-hot', workspacePath: otherRoot, agentId: 'osmat' });
+      store.appendSessionEntries('other-hot', [{
+        id: 'other-u1', parentId: null, timestamp: freshTs,
+        kind: 'user', harnessMode: 'pi-sovereign', content: 'Active in another workspace', memoryWorkspace: otherRoot,
+      }]);
+      store.appendSessionEntries('hist-0', [{
+        id: 'hist-0-u2', parentId: 'hist-0-u1', timestamp: freshTs,
+        kind: 'user', harnessMode: 'pi-sovereign', content: 'Prefer concise headings', memoryWorkspace: root,
+      }]);
+      await store.flush();
+
+      const hotSessions = (store as unknown as { hotSessions: Map<string, unknown> }).hotSessions;
+      expect(hotSessions.has('other-hot')).toBe(true);
+      expect(hotSessions.has('hist-0')).toBe(true);
+
+      const getSessionSpy = vi.spyOn(store, 'getSession');
+      const res = await store.dreams.run(root, async () => JSON.stringify({ summary: 'Concise headings' }));
+      expect(res).toBeUndefined();
+      expect(store.dreams.view(root).text).toBe('Concise headings');
+      expect(getSessionSpy).not.toHaveBeenCalled();
+      expect(hotSessions.has('other-hot')).toBe(true);
+    } finally {
+      store.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns conflict when activeLeafId switches or workspace session membership changes mid-run', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'osmat-dream-conflict-'));
+    const root = join(dataDir, 'work');
+    const otherRoot = join(dataDir, 'other');
+    const store = new ProductStore({ dataDir, workspaceRoot: root });
+    try {
+      const ts = new Date().toISOString();
+      store.createSession({ sessionId: 'branch-src', workspacePath: root, agentId: 'osmat' });
+      store.appendSessionEntries('branch-src', [
+        { id: 'e1', parentId: null, timestamp: ts, kind: 'user', harnessMode: 'pi-sovereign', content: 'Root prompt', memoryWorkspace: root },
+        { id: 'e2', parentId: 'e1', timestamp: ts, kind: 'user', harnessMode: 'pi-sovereign', content: 'Branch A', memoryWorkspace: root },
+        { id: 'e3', parentId: 'e1', timestamp: ts, kind: 'user', harnessMode: 'pi-sovereign', content: 'Branch B', memoryWorkspace: root },
+      ]);
+
+      // Mid-run activeLeafId branch switch
+      let release!: (value: string) => void;
+      let pending = store.dreams.run(root, () => new Promise<string>(resolve => { release = resolve; }));
+      store.updateSession('branch-src', { activeLeafId: 'e2' });
+      release('{"summary":"Stale branch"}');
+      expect(await pending).toBe('conflict');
+      expect(store.dreams.view(root).text).toBe('');
+
+      // Mid-run session addition
+      pending = store.dreams.run(root, () => new Promise<string>(resolve => { release = resolve; }));
+      store.createSession({ sessionId: 'added-mid-run', workspacePath: root, agentId: 'osmat' });
+      release('{"summary":"Missed new session"}');
+      expect(await pending).toBe('conflict');
+      expect(store.dreams.view(root).text).toBe('');
+
+      // Mid-run workspace move
+      pending = store.dreams.run(root, () => new Promise<string>(resolve => { release = resolve; }));
+      store.updateSession('added-mid-run', { workspacePath: otherRoot });
+      release('{"summary":"Moved session"}');
+      expect(await pending).toBe('conflict');
+      expect(store.dreams.view(root).text).toBe('');
+
+      // Mid-run activeLeafId transition from undefined (follow latest) to null (explicit empty root)
+      store.updateSession('branch-src', { activeLeafId: '' });
+      expect(store.listSessionSummaries().find(s => s.sessionId === 'branch-src')?.activeLeafId).toBeUndefined();
+      pending = store.dreams.run(root, () => new Promise<string>(resolve => { release = resolve; }));
+      store.updateSession('branch-src', { activeLeafId: null });
+      release('{"summary":"Stale root switch"}');
+      expect(await pending).toBe('conflict');
+      expect(store.dreams.view(root).text).toBe('');
+    } finally {
+      store.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });
