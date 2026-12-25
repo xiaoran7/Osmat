@@ -25,7 +25,7 @@ export interface OsmatNotificationDispatchPrefs {
 }
 
 export interface OsmatNotificationMetadata {
-  type?: 'reply' | 'approval' | 'test' | 'alert';
+  type?: 'reply' | 'approval' | 'error' | 'test' | 'alert';
   sessionId?: string;
   approvalId?: string;
   runnerId?: string;

@@ -2,21 +2,34 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-type ActivityEffectHarness = {
-  cleanups: Array<() => void>;
+type MinimalHookHarness = {
+  state: unknown;
+  initialized: boolean;
+  cleanup: (() => void) | void;
+  pendingEffect: (() => void | (() => void)) | null;
 };
-
-let activeEffectHarness: ActivityEffectHarness | null = null;
+let activeHookHarness: MinimalHookHarness | null = null;
 
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
   return {
     ...actual,
+    useState<T>(initial: T | (() => T)) {
+      const h = activeHookHarness;
+      if (!h) return actual.useState(initial);
+      if (!h.initialized) {
+        h.state = typeof initial === 'function' ? (initial as () => T)() : initial;
+        h.initialized = true;
+      }
+      const setState = (next: T | ((prev: T) => T)) => {
+        h.state = typeof next === 'function' ? (next as (prev: T) => T)(h.state as T) : next;
+      };
+      return [h.state as T, setState] as const;
+    },
     useEffect(create: () => void | (() => void), deps?: unknown[]) {
-      const harness = activeEffectHarness;
-      if (!harness) return actual.useEffect(create, deps);
-      const cleanup = create();
-      if (typeof cleanup === 'function') harness.cleanups.push(cleanup);
+      const h = activeHookHarness;
+      if (!h) return actual.useEffect(create, deps);
+      h.pendingEffect = create;
     },
   };
 });
@@ -49,19 +62,21 @@ import {
   withAndroidLoopbackAuth,
   type NormalizedRunStreamEvent,
 } from '../src/state/productSseClient';
-import { useDesktopActivityReporter } from '../src/state/useDesktopActivityReporter';
-import { runPreReleaseFlush } from '../src/utils/experienceContinuity';
+import { resolveActiveCaptionPayload } from '../src/utils/tauriHostBridge';
+import { createAgentHubWakeController, type WakeExecutionContext } from '../src/state/agentHubWake';
+import { registerWakeFreshnessListeners } from '../src/state/useProductStoreAux';
+import { OSMAT_POWER_RESUMED_EVENT, useNetworkStatus } from '../src/utils/experienceContinuity';
 
 const origWindow = (globalThis as { window?: unknown }).window;
 const origDocument = (globalThis as { document?: unknown }).document;
-const origFetch = globalThis.fetch;
+const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
 
 afterEach(() => {
-  activeEffectHarness = null;
+  activeHookHarness = null;
   resetAndroidLoopbackTokenCacheForTest();
   (globalThis as { window?: unknown }).window = origWindow;
   (globalThis as { document?: unknown }).document = origDocument;
-  globalThis.fetch = origFetch;
+  if (origNavigatorDesc) Object.defineProperty(globalThis, 'navigator', origNavigatorDesc);
 });
 
 describe('@osmat/web desktop agent UI parity', () => {
@@ -429,162 +444,171 @@ describe('@osmat/web desktop agent UI parity', () => {
     expect(mobileBrowserHtml).not.toContain('桌面窗口与显示');
   });
 
-  it('awaits keepalive inactive presence during runPreReleaseFlush, deduplicates teardown events, and unregisters on unmount', async () => {
-    const winListeners = new Map<string, Set<() => void>>();
-    const docListeners = new Map<string, Set<() => void>>();
-    let hidden = false;
-    let focused = true;
-
-    const dispatchWin = (type: string) => {
-      for (const fn of Array.from(winListeners.get(type) ?? [])) fn();
+  it('suppresses titlebar caption hit-testing while .remote-drawer-backdrop.open is active and restores it on close', () => {
+    let backdropClasses: Set<string> | null = null;
+    const matchesSelector = (selector: string): boolean => {
+      if (!backdropClasses) return false;
+      return selector.split(',').some((part) => {
+        const trimmed = part.trim();
+        if (trimmed === '.remote-drawer-backdrop.open') {
+          return backdropClasses!.has('remote-drawer-backdrop') && backdropClasses!.has('open');
+        }
+        if (trimmed === '.remote-drawer-backdrop') {
+          return backdropClasses!.has('remote-drawer-backdrop');
+        }
+        return false;
+      });
     };
 
     (globalThis as { window?: unknown }).window = {
-      location: { hostname: '127.0.0.1', protocol: 'http:', port: '4390', origin: 'http://127.0.0.1:4390', pathname: '/', search: '' },
-      __TAURI_INTERNALS__: { invoke: vi.fn() },
-      addEventListener: (type: string, fn: () => void) => {
-        if (!winListeners.has(type)) winListeners.set(type, new Set());
-        winListeners.get(type)!.add(fn);
-      },
-      removeEventListener: (type: string, fn: () => void) => {
-        winListeners.get(type)?.delete(fn);
-      },
+      getComputedStyle: () => ({ display: 'flex', visibility: 'visible' }),
     };
     (globalThis as { document?: unknown }).document = {
-      get hidden() {
-        return hidden;
-      },
-      hasFocus: () => focused,
-      addEventListener: (type: string, fn: () => void) => {
-        if (!docListeners.has(type)) docListeners.set(type, new Set());
-        docListeners.get(type)!.add(fn);
-      },
-      removeEventListener: (type: string, fn: () => void) => {
-        docListeners.get(type)?.delete(fn);
-      },
+      querySelector: (selector: string) => (matchesSelector(selector) ? { nodeName: 'DIV' } : null),
     };
 
-    const requests: Array<{ url: string; init?: RequestInit; body: Record<string, unknown> }> = [];
-    const pendingInactiveResolvers: Array<(status?: number) => void> = [];
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
-      requests.push({ url: String(input), init, body });
-      if (body.active === false) {
-        const status = await new Promise<number>((resolve) => {
-          pendingInactiveResolvers.push((code = 200) => resolve(code));
-        });
-        return new Response(JSON.stringify({ ok: status >= 200 && status < 300, accepted: status < 300 }), { status });
-      }
-      return new Response(JSON.stringify({ ok: true, accepted: true }), { status: 200 });
-    }) as unknown as typeof fetch;
+    const fakeTopbar = {
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 680, height: 52 }),
+      querySelectorAll: () => [
+        { getBoundingClientRect: () => ({ x: 12, y: 8, width: 36, height: 36 }) },
+      ],
+    } as unknown as HTMLElement;
 
-    const mountReporter = (mode: OsmatProductStore['connectionMode']) => {
-      const harness: ActivityEffectHarness = { cleanups: [] };
-      activeEffectHarness = harness;
-      useDesktopActivityReporter(mode);
-      activeEffectHarness = null;
-      return () => {
-        for (const cleanup of harness.cleanups.splice(0)) cleanup();
-      };
-    };
-
-    // 1. Non-server-hub mode sends nothing and registers no pre-release flush handler
-    const unmountBrowserLocal = mountReporter('browser-local');
-    await runPreReleaseFlush(180);
-    unmountBrowserLocal();
-    expect(requests).toHaveLength(0);
-
-    // 2. Active server-hub desktop session awaits inactive keepalive POST during runPreReleaseFlush
-    const unmountFirst = mountReporter('server-hub');
-    expect(requests).toHaveLength(1);
-    expect(requests[0]!.url).toContain('/v1/desktop/presence');
-    expect(requests[0]!.body).toMatchObject({ active: true, focused: true, visible: true, platform: 'tauri-desktop' });
-    const firstClientId = requests[0]!.body.clientId;
-
-    let flushResolved = false;
-    const flushPromise = runPreReleaseFlush(180).then(() => {
-      flushResolved = true;
+    // 1. Mounted closed backdrop (OsmatRemoteSidebar keeps .remote-drawer-backdrop in DOM without .open)
+    backdropClasses = new Set(['remote-drawer-backdrop']);
+    const closedPayload = resolveActiveCaptionPayload(fakeTopbar);
+    expect(closedPayload).toEqual({
+      barHeight: 52,
+      interactiveRects: [{ x: 12, y: 8, width: 36, height: 36 }],
     });
-    await Promise.resolve();
-    expect(requests).toHaveLength(2);
-    expect(requests[1]!.init?.keepalive).toBe(true);
-    expect(requests[1]!.body).toMatchObject({ active: false, clientId: firstClientId, focused: false, visible: true });
-    expect(flushResolved).toBe(false);
 
-    // Duplicate blur, pagehide, and unmount while/after flushing do not send duplicate inactive requests
-    dispatchWin('blur');
-    dispatchWin('pagehide');
-    unmountFirst();
-    expect(requests).toHaveLength(2);
-
-    pendingInactiveResolvers.shift()!(200);
-    await flushPromise;
-    expect(flushResolved).toBe(true);
-
-    // 3. Prior blur still in-flight: runPreReleaseFlush awaits the same in-flight inactive POST without resolving early or duplicating
-    const unmountSecond = mountReporter('server-hub');
-    expect(requests).toHaveLength(3);
-    expect(requests[2]!.body.active).toBe(true);
-    dispatchWin('blur');
-    expect(requests).toHaveLength(4);
-    expect(requests[3]!.body.active).toBe(false);
-    expect(requests[3]!.init?.keepalive).toBeUndefined();
-
-    let secondFlushResolved = false;
-    const secondFlushPromise = runPreReleaseFlush(180).then(() => {
-      secondFlushResolved = true;
+    // 2. Adding .open suppresses caption hit-testing over the drawer backdrop
+    backdropClasses.add('open');
+    expect(resolveActiveCaptionPayload(fakeTopbar)).toEqual({
+      barHeight: 0,
+      interactiveRects: [],
     });
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(secondFlushResolved).toBe(false);
-    expect(requests).toHaveLength(4);
 
-    pendingInactiveResolvers.shift()!(200);
-    await secondFlushPromise;
-    expect(secondFlushResolved).toBe(true);
-    expect(requests).toHaveLength(4);
-
-    // Already-succeeded blur does not send a duplicate request on subsequent flush
-    await runPreReleaseFlush(180);
-    expect(requests).toHaveLength(4);
-
-    // Unmount unregisters flush handler: subsequent focus/flush does not invoke stale handler
-    unmountSecond();
-    hidden = false;
-    focused = true;
-    await runPreReleaseFlush(180);
-    expect(requests).toHaveLength(4);
-    expect(winListeners.get('blur')?.size ?? 0).toBe(0);
-    expect(winListeners.get('pagehide')?.size ?? 0).toBe(0);
-    expect(docListeners.get('visibilitychange')?.size ?? 0).toBe(0);
-
-    // 4. Prior blur in-flight fails: runPreReleaseFlush retries once with keepalive: true and awaits retry completion
-    const unmountThird = mountReporter('server-hub');
-    expect(requests).toHaveLength(5);
-    expect(requests[4]!.body.active).toBe(true);
-    dispatchWin('blur');
-    expect(requests).toHaveLength(6);
-    expect(requests[5]!.body.active).toBe(false);
-    expect(requests[5]!.init?.keepalive).toBeUndefined();
-
-    let thirdFlushResolved = false;
-    const thirdFlushPromise = runPreReleaseFlush(180).then(() => {
-      thirdFlushResolved = true;
+    // 3. Removing .open from the mounted backdrop restores normal caption hit-testing
+    backdropClasses.delete('open');
+    expect(resolveActiveCaptionPayload(fakeTopbar)).toEqual({
+      barHeight: 52,
+      interactiveRects: [{ x: 12, y: 8, width: 36, height: 36 }],
     });
-    await Promise.resolve();
-    expect(thirdFlushResolved).toBe(false);
 
-    pendingInactiveResolvers.shift()!(500);
-    for (let i = 0; i < 4; i += 1) await Promise.resolve();
-    expect(thirdFlushResolved).toBe(false);
-    expect(requests).toHaveLength(7);
-    expect(requests[6]!.body.active).toBe(false);
-    expect(requests[6]!.init?.keepalive).toBe(true);
+    // 4. Dynamically mounted .remote-drawer-backdrop.open (OsmatContextSidebar) suppresses, and unmounting restores
+    backdropClasses = new Set(['remote-drawer-backdrop', 'open']);
+    expect(resolveActiveCaptionPayload(fakeTopbar)).toEqual({
+      barHeight: 0,
+      interactiveRects: [],
+    });
+    backdropClasses = null;
+    expect(resolveActiveCaptionPayload(fakeTopbar)).toEqual({
+      barHeight: 52,
+      interactiveRects: [{ x: 12, y: 8, width: 36, height: 36 }],
+    });
+  });
 
-    pendingInactiveResolvers.shift()!(200);
-    await thirdFlushPromise;
-    expect(thirdFlushResolved).toBe(true);
-    unmountThird();
-    expect(requests).toHaveLength(7);
+  it('guards useNetworkStatus against offline power-resumed and synthetic online events', () => {
+    const win = new EventTarget();
+    let onlineFlag = false;
+    (globalThis as { window?: unknown }).window = win;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { get onLine() { return onlineFlag; } },
+    });
+
+    const harness: MinimalHookHarness = { state: undefined, initialized: false, cleanup: undefined, pendingEffect: null };
+    activeHookHarness = harness;
+    const initial = useNetworkStatus();
+    expect(initial).toEqual({ online: false, lastChangedAt: null });
+    harness.cleanup = harness.pendingEffect?.();
+    harness.pendingEffect = null;
+
+    // Power-resume while offline keeps status offline
+    win.dispatchEvent(new CustomEvent(OSMAT_POWER_RESUMED_EVENT));
+    expect(harness.state).toEqual({ online: false, lastChangedAt: null });
+
+    // Synthetic/spurious browser online event while navigator.onLine is false does not flip online to true
+    win.dispatchEvent(new Event('online'));
+    expect(harness.state).toEqual({ online: false, lastChangedAt: null });
+
+    // Real online recovery flips status to true
+    onlineFlag = true;
+    win.dispatchEvent(new Event('online'));
+    expect(harness.state).toMatchObject({ online: true });
+    expect(typeof (harness.state as { lastChangedAt: number | null }).lastChangedAt).toBe('number');
+
+    // Subsequent offline event flips status back to false
+    onlineFlag = false;
+    win.dispatchEvent(new Event('offline'));
+    expect(harness.state).toMatchObject({ online: false });
+
+    harness.cleanup?.();
+  });
+
+  it('skips agentHubWake and store wake refresh on offline osmat:power-resumed and revives immediately when online', () => {
+    const win = new EventTarget();
+    Object.defineProperty(win, 'location', {
+      configurable: true,
+      value: new URL('http://127.0.0.1:4390/'),
+    });
+    const doc = new EventTarget();
+    Object.defineProperty(doc, 'visibilityState', { configurable: true, value: 'visible' });
+    let onlineFlag = false;
+    (globalThis as { window?: unknown }).window = win;
+    (globalThis as { document?: unknown }).document = doc;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { get onLine() { return onlineFlag; } },
+    });
+
+    const origFetch = globalThis.fetch;
+    const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ sessions: [] }), { status: 200 }));
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    const wakes: WakeExecutionContext[] = [];
+    const detachWake = createAgentHubWakeController({
+      isHidden: () => false,
+      onWake: (ctx) => wakes.push(ctx),
+    }).attach(doc as unknown as Document, win as unknown as Window);
+
+    const reattachSpy = vi.fn(async () => false);
+    const detachStoreWake = registerWakeFreshnessListeners({
+      connectionMode: 'server-hub',
+      sessionsRef: { current: [] },
+      activeSessionIdRef: { current: 's1' },
+      streamingRunRef: { current: null },
+      startingRunRef: { current: false },
+      deletedSessionIdsRef: { current: new Set() },
+      setSessions: vi.fn(),
+      reattachActiveSessionRun: reattachSpy,
+      loadHistory: vi.fn(async () => {}),
+    });
+
+    try {
+      // Offline resume triggers zero wake or refresh callbacks
+      win.dispatchEvent(new CustomEvent(OSMAT_POWER_RESUMED_EVENT));
+      expect(wakes).toHaveLength(0);
+      expect(reattachSpy).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Online resume triggers immediate force-revive and store wake refresh
+      onlineFlag = true;
+      win.dispatchEvent(new CustomEvent(OSMAT_POWER_RESUMED_EVENT));
+      expect(wakes).toHaveLength(1);
+      expect(wakes[0]).toMatchObject({
+        reason: 'power-resumed',
+        forceRevive: true,
+        staleThresholdMs: 0,
+      });
+      expect(reattachSpy).toHaveBeenCalledTimes(1);
+      expect(reattachSpy).toHaveBeenCalledWith('s1');
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      detachWake();
+      detachStoreWake();
+      globalThis.fetch = origFetch;
+    }
   });
 });

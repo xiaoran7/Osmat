@@ -3,6 +3,8 @@ package dev.tanner.osmat
 import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
 import dev.tanner.osmat.magpie.MagpiePayloadNormalizer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
@@ -644,5 +646,120 @@ class MagpiePayloadNormalizerTest {
         assertFalse(normalizedMismatch.ok)
         assertEquals(502, normalizedMismatch.status)
         assertEquals("MAGPIE_INVALID_RESPONSE", normalizedMismatch.errorCode)
+    }
+
+    @Test
+    fun normalizeUsageSummary_preservesNullForOmittedMetricsAndReadsExplicitZeroAndCostUsd() {
+        val nowMs = Instant.parse("2026-12-23T12:00:00Z").toEpochMilli()
+        val directRaw = buildJsonObject {
+            put("totals", buildJsonObject { put("requests", 0); put("costUsd", 0.25) })
+            put("by_model", buildJsonObject { put("gpt-5", buildJsonObject { put("requests", 0) }) })
+        }
+        val direct = MagpiePayloadNormalizer.normalizeUsageSummary(directRaw, window = "30d")
+        assertEquals(0L, direct["requests"]!!.jsonPrimitive.longOrNull)
+        assertEquals(0.25, direct["costUsd"]!!.jsonPrimitive.doubleOrNull!!, 0.0001)
+        for (k in listOf("inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "totalTokens", "errors")) {
+            assertEquals("direct $k should be null", JsonNull, direct[k])
+        }
+        val directBucket = direct["byModel"]!!.jsonArray[0].jsonObject
+        assertEquals(0L, directBucket["requests"]!!.jsonPrimitive.longOrNull)
+        assertEquals(JsonNull, directBucket["totalTokens"])
+        assertEquals(JsonNull, directBucket["costUsd"])
+
+        val seriesRaw = buildJsonObject {
+            put(
+                "series",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("time", "2026-12-23T00:00:00Z")
+                            put("costUsd", 0.75)
+                            put(
+                                "by",
+                                buildJsonObject {
+                                    put(
+                                        "model",
+                                        buildJsonObject {
+                                            put("unknown-tok", buildJsonObject { put("calls", 1) })
+                                            put("zero-tok", buildJsonObject { put("calls", 1); put("totalTokens", 0) })
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+        }
+        val windowed = MagpiePayloadNormalizer.normalizeUsageSummary(seriesRaw, window = "24h", nowMs = nowMs)
+        assertEquals(0.75, windowed["costUsd"]!!.jsonPrimitive.doubleOrNull!!, 0.0001)
+        assertEquals(JsonNull, windowed["requests"])
+        assertEquals(JsonNull, windowed["totalTokens"])
+        assertEquals(JsonNull, windowed["errors"])
+        val models = windowed["byModel"]!!.jsonArray
+        assertEquals("zero-tok", models[0].jsonObject["key"]!!.jsonPrimitive.content)
+        assertEquals(0L, models[0].jsonObject["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals("unknown-tok", models[1].jsonObject["key"]!!.jsonPrimitive.content)
+        assertEquals(JsonNull, models[1].jsonObject["totalTokens"])
+    }
+
+    @Test
+    fun validateSuccessBody_andNormalizeStatuslinePayload_handlePlainTextAndRejectHtml() {
+        val json = Json { ignoreUnknownKeys = true }
+        val longLine = "opus 42% | today \$1.23 | 12345678901234567890123456789012345678901234567890"
+        assertNull(MagpiePayloadNormalizer.validateSuccessBody(json, longLine, "text/plain; charset=utf-8", false, allowPlainText = true))
+        assertNotNull(MagpiePayloadNormalizer.validateSuccessBody(json, longLine, "text/plain", false, allowPlainText = false))
+        assertNotNull(MagpiePayloadNormalizer.validateSuccessBody(json, "   ", "text/plain", false, allowPlainText = true))
+        assertNotNull(MagpiePayloadNormalizer.validateSuccessBody(json, "<html>err</html>", "text/html", false, allowPlainText = true))
+        assertNotNull(MagpiePayloadNormalizer.validateSuccessBody(json, "<!DOCTYPE html><html></html>", "text/plain", false, allowPlainText = true))
+
+        val plainNorm = MagpiePayloadNormalizer.normalizeStatuslinePayload(json, longLine)
+        assertEquals(true, plainNorm["ok"]!!.jsonPrimitive.booleanOrNull)
+        assertEquals(longLine, plainNorm["text"]!!.jsonPrimitive.content)
+        assertEquals(longLine.take(64), plainNorm["compact"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun buildDashboardSnapshot_countsAccountsConcurrencyAndTraceInAnyOk() {
+        val json = Json { ignoreUnknownKeys = true }
+        val fail = MagpieCloudGatewayClient.GatewayCallResult(false, 503, """{"ok":false}""", errorCode = "HTTP_503")
+        val okJson = MagpieCloudGatewayClient.GatewayCallResult(true, 200, """{"ok":true}""", rawText = """{"ok":true}""")
+        val keys = listOf("hello", "limit", "statusline", "quotas", "accounts", "usage", "usage_requests", "concurrency", "trace", "mcp")
+        for (onlyOk in listOf("accounts", "concurrency", "trace")) {
+            val resMap = keys.associateWith { if (it == onlyOk) okJson else fail }
+            val (res, anyOk) = MagpiePayloadNormalizer.buildDashboardSnapshot(json, resMap, "http://127.0.0.1:3425", true, "24h")
+            assertTrue("expected anyOk=true when only $onlyOk succeeds", anyOk)
+            val snap = json.parseToJsonElement(res.bodyJson).jsonObject
+            assertEquals(true, snap["ok"]!!.jsonPrimitive.booleanOrNull)
+            assertEquals(9, snap["degradedEndpoints"]!!.jsonArray.size)
+            assertFalse(snap["degradedEndpoints"]!!.jsonArray.any { it.jsonPrimitive.content == onlyOk })
+        }
+    }
+
+    @Test
+    fun normalizeMcpResults_propagateMessagelessJsonRpcErrorsWith502() {
+        val json = Json { ignoreUnknownKeys = true }
+        val errFieldBody = """{"jsonrpc":"2.0","id":"1","error":{"code":-32601,"error":"Method not found"}}"""
+        val codeOnlyBody = """{"jsonrpc":"2.0","id":"1","error":{"code":-32000}}"""
+        for ((body, expectedErr) in listOf(errFieldBody to "Method not found", codeOnlyBody to "MCP tools/list error")) {
+            val rawRes = MagpieCloudGatewayClient.GatewayCallResult(true, 200, body, rawText = body)
+            val toolsRes = MagpiePayloadNormalizer.normalizeMcpToolsResult(json, "srv", rawRes, "1")
+            assertFalse(toolsRes.ok)
+            assertEquals(502, toolsRes.status)
+            assertEquals("MCP_RPC_ERROR", toolsRes.errorCode)
+            assertEquals(expectedErr, json.parseToJsonElement(toolsRes.bodyJson).jsonObject["error"]!!.jsonPrimitive.content)
+        }
+        for ((body, expectedErr) in listOf(errFieldBody to "Method not found", codeOnlyBody to "MCP error")) {
+            val rpcObj = json.parseToJsonElement(body).jsonObject
+            val callRes = MagpiePayloadNormalizer.normalizeMcpCallResult("srv", "ping", rpcObj, body)
+            assertFalse(callRes.ok)
+            assertEquals(502, callRes.status)
+            assertEquals("MCP_RPC_ERROR", callRes.errorCode)
+            assertEquals(expectedErr, json.parseToJsonElement(callRes.bodyJson).jsonObject["error"]!!.jsonPrimitive.content)
+        }
+        val nullErrObj = json.parseToJsonElement("""{"jsonrpc":"2.0","id":"1","error":null,"result":{"content":[{"type":"text","text":"OK"}]}}""").jsonObject
+        val okCall = MagpiePayloadNormalizer.normalizeMcpCallResult("srv", "ping", nullErrObj, "")
+        assertTrue(okCall.ok)
+        assertEquals(200, okCall.status)
     }
 }
