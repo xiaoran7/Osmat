@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Windows SAPI 听写生命周期安全与响应问题（`apps/desktop-win/src-tauri/src/dictation.rs`）：以 `DictationState` + `lock_state` 统一恢复中毒互斥锁并保持 `Dictation::cancel` 对窗口销毁非阻塞；重启或先取消再启动时由新工作线程顺序 `join` 前一线程后再初始化 COM/音频设备；补齐识别激活前 `Signal::Stop` 立即回发空 `final` 事件及单次唤醒排空全部排队 `SPEVENT` 循环，并补充对应单元测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
