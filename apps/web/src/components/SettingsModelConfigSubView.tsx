@@ -13,9 +13,11 @@ import {
 } from '../constants/modelProviderPresets';
 import { testModelProviderConnection, type ConnectionTestResult } from '../state/modelConnectionTest';
 import {
+  buildDeleteProfileConfirmMessage,
   checkProfileSaveOriginBinding,
   createProfileFromPreset,
   duplicateModelProfile,
+  hasEmbeddedUrlCredentials,
   hasSameProfileOrigin,
   removeModelProfile,
   toProfilePatches,
@@ -246,6 +248,15 @@ export function SettingsModelConfigSubView({
       activeProfileId,
       targetId,
     );
+    const confirmMsg = buildDeleteProfileConfirmMessage({
+      profile: removed,
+      isActive: targetId === activeProfileId,
+      nextActiveProfile: activeProfile,
+      isEn,
+    });
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(confirmMsg)) {
+      return;
+    }
     busyRef.current = true;
     setBusy(true);
     try {
@@ -283,6 +294,14 @@ export function SettingsModelConfigSubView({
   };
 
   const handleFetchModels = async () => {
+    if (hasEmbeddedUrlCredentials(upstreamUrlDraft)) {
+      pushUniqueToast(
+        isEn
+          ? 'API Base URL must not contain embedded credentials (user:pass@). Enter credentials in the API Key field instead.'
+          : '模型接口地址不能包含内嵌认证信息（如 user:pass@），请将凭据填写在访问密钥栏中。',
+      );
+      return;
+    }
     const guard = probeGuardRef.current!;
     const { seq, signal } = guard.start();
     setProbingModels(true);
@@ -319,6 +338,14 @@ export function SettingsModelConfigSubView({
   };
 
   const handleTestConnection = async () => {
+    if (hasEmbeddedUrlCredentials(upstreamUrlDraft)) {
+      pushUniqueToast(
+        isEn
+          ? 'API Base URL must not contain embedded credentials (user:pass@). Enter credentials in the API Key field instead.'
+          : '模型接口地址不能包含内嵌认证信息（如 user:pass@），请将凭据填写在访问密钥栏中。',
+      );
+      return;
+    }
     const guard = probeGuardRef.current!;
     const { seq, signal } = guard.start();
     setTestingConn(true);
@@ -367,6 +394,14 @@ export function SettingsModelConfigSubView({
       hasStoredKey: effectiveHasStoredKey,
       clearStoredKey,
     });
+    if (originIssue === 'embedded_url_credentials') {
+      pushUniqueToast(
+        isEn
+          ? 'API Base URL must not contain embedded credentials (user:pass@). Enter credentials in the API Key field instead.'
+          : '模型接口地址不能包含内嵌认证信息（如 user:pass@），请将凭据填写在访问密钥栏中。',
+      );
+      return;
+    }
     if (originIssue === 'missing_origin_for_key') {
       pushUniqueToast(
         isEn

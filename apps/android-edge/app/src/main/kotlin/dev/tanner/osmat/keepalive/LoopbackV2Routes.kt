@@ -486,14 +486,26 @@ internal class LoopbackV2Routes(
                     }
                     nativeAgentHubStream?.refreshConnection(clearBuffer = true)
                 }
+                val parsedModelProfiles = GatewayModelProfiles.parsePatchesFromJson(body["modelProfiles"])
+                val rawApiBaseUrl = body["apiBaseUrl"].strOrNull()
+                val hasEmbeddedEndpointCreds =
+                    HttpOriginGuard.hasEmbeddedUrlCredentials(rawApiBaseUrl) ||
+                        parsedModelProfiles?.any { HttpOriginGuard.hasEmbeddedUrlCredentials(it.baseUrl) } == true
+                if (hasEmbeddedEndpointCreds) {
+                    respond(
+                        400,
+                        """{"ok":false,"error":"EMBEDDED_URL_CREDENTIALS_NOT_ALLOWED","message":"Endpoint base URL must not contain embedded credentials (user:pass@). Put credentials in the API Key field instead."}""",
+                    )
+                    return true
+                }
                 val saved = configStore.saveGatewayConfig(
-                    apiBaseUrl = body["apiBaseUrl"].strOrNull(),
+                    apiBaseUrl = rawApiBaseUrl,
                     apiKey = body["apiKey"].strOrNull(),
                     wireProtocol = body["wireProtocol"].strOrNull(),
                     defaultModel = body["defaultModel"].strOrNull(),
                     startInstruction = body["startInstruction"].strOrNull(),
                     clearApiKey = body["clearApiKey"].boolOrNull() == true,
-                    modelProfiles = GatewayModelProfiles.parsePatchesFromJson(body["modelProfiles"]),
+                    modelProfiles = parsedModelProfiles,
                     activeModelProfileId = body["activeModelProfileId"].strOrNull(),
                 ).toPublicJson()
                 magpieClient?.clearDashboardCache()

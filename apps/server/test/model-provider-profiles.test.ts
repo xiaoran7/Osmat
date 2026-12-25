@@ -10,10 +10,13 @@ import { createOsmatServer } from '../src/index.js';
 import { hasSameUrlOrigin } from '../src/http-security.js';
 import {
   extractValidProfileOrigin,
+  hasEmbeddedUrlCredentials,
   mergeModelProfilesPatch,
   normalizeStoredProfiles,
   resolveProfileApiKeyForProbe,
+  stripEmbeddedUrlCredentials,
   syncLegacySingleEndpointIntoProfiles,
+  toPublicModelProfiles,
   type StoredModelProviderProfile,
 } from '../src/model-provider-profiles.js';
 import {
@@ -597,5 +600,143 @@ describe('Server model provider profiles persistence, migration & probe', () => 
     expect(
       savedToDefaultUrl.modelProfiles?.find((p) => p.id === savedToDefaultUrl.activeModelProfileId)?.apiKey ?? '',
     ).toBe('');
+  });
+
+  it('rejects embedded URL credentials on save/probe without echoing and sanitizes legacy active & inactive profiles', async () => {
+    const activeSecret = ['synth', 'active', 'pass', '991'].join('_');
+    const inactiveSecret = ['synth', 'inactive', 'pass', '882'].join('_');
+    const activeCredUrl = `https://alice:${activeSecret}@active.example.test/v1`;
+    const inactiveCredUrl = `https://bob:${inactiveSecret}@inactive.example.test/v1`;
+
+    expect(hasEmbeddedUrlCredentials(activeCredUrl)).toBe(true);
+    expect(hasEmbeddedUrlCredentials('https://api.example.test/v1/user@domain')).toBe(false);
+    expect(stripEmbeddedUrlCredentials(activeCredUrl)).toBe('https://active.example.test/v1');
+    expect(extractValidProfileOrigin(activeCredUrl)).toBe('');
+    expect(extractNormalizedOrigin(activeCredUrl)).toBe('');
+
+    // Legacy stored active + inactive profiles with embedded credentials are sanitized in normalization and public projection
+    const rawLegacyProfiles: StoredModelProviderProfile[] = [
+      {
+        id: 'prof_active',
+        name: 'Active',
+        presetId: 'custom',
+        baseUrl: activeCredUrl,
+        apiKey: 'synth-active-key',
+        defaultModelId: 'model-a',
+      },
+      {
+        id: 'prof_inactive',
+        name: 'Inactive',
+        presetId: 'custom',
+        baseUrl: inactiveCredUrl,
+        apiKey: 'synth-inactive-key',
+        defaultModelId: 'model-b',
+      },
+    ];
+    const directPublic = toPublicModelProfiles(rawLegacyProfiles, maskSecretKey);
+    const directPublicJson = JSON.stringify(directPublic);
+    expect(directPublicJson).not.toContain(activeSecret);
+    expect(directPublicJson).not.toContain(inactiveSecret);
+    expect(directPublic.find((p) => p.id === 'prof_active')?.baseUrl).toBe('https://active.example.test/v1');
+    expect(directPublic.find((p) => p.id === 'prof_inactive')?.baseUrl).toBe('https://inactive.example.test/v1');
+
+    const normalized = normalizeStoredProfiles(rawLegacyProfiles, 'prof_active', {
+      upstreamBaseUrl: '',
+      upstreamApiKey: '',
+      defaultModelId: '',
+    });
+    expect(normalized.modelProfiles[0]?.apiKey).toBe('');
+    expect(normalized.modelProfiles[1]?.apiKey).toBe('');
+
+    const emptyDefaults = buildDefaultProductSettings('');
+    const pubSettings = toPublicProductSettings({
+      ...emptyDefaults.defaultSettings,
+      upstreamBaseUrl: activeCredUrl,
+      upstreamApiKey: 'synth-active-key',
+      modelProfiles: rawLegacyProfiles,
+      activeModelProfileId: 'prof_active',
+    });
+    const pubSettingsJson = JSON.stringify(pubSettings);
+    expect(pubSettingsJson).not.toContain(activeSecret);
+    expect(pubSettingsJson).not.toContain(inactiveSecret);
+    expect(pubSettings.upstreamBaseUrl).toBe('https://active.example.test/v1');
+    expect(pubSettings.modelProfiles.find((p) => p.id === 'prof_inactive')?.baseUrl).toBe('https://inactive.example.test/v1');
+
+    // HTTP POST /v1/product/settings rejects embedded credentials in active OR inactive profile without echoing
+    const dataDir = mkdtempSync(join(tmpdir(), 'osmat-embed-cred-srv-'));
+    dirs.push(dataDir);
+    let upstreamFetchCalls = 0;
+    const srv = createOsmatServer({
+      dataDir,
+      autoStartRunner: false,
+      skipAdbProbe: true,
+      fetchImpl: (async () => {
+        upstreamFetchCalls += 1;
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }) as typeof fetch,
+    });
+    const { port } = await srv.start(0, '127.0.0.1');
+    try {
+      const base = `http://127.0.0.1:${port}`;
+      // Seed clean profile first
+      const seedRes = await fetch(`${base}/v1/product/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          activeModelProfileId: 'prof_clean',
+          modelProfiles: [
+            { id: 'prof_clean', name: 'Clean', presetId: 'openai', baseUrl: 'https://api.openai.com/v1', defaultModelId: 'gpt-4o' },
+          ],
+        }),
+      });
+      expect(seedRes.status).toBe(200);
+
+      // Attempt to save with embedded credentials in INACTIVE profile
+      const badInactiveRes = await fetch(`${base}/v1/product/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          activeModelProfileId: 'prof_clean',
+          modelProfiles: [
+            { id: 'prof_clean', name: 'Clean', presetId: 'openai', baseUrl: 'https://api.openai.com/v1', defaultModelId: 'gpt-4o' },
+            { id: 'prof_bad', name: 'Bad', presetId: 'custom', baseUrl: inactiveCredUrl, defaultModelId: 'm1' },
+          ],
+        }),
+      });
+      expect(badInactiveRes.status).toBe(400);
+      const badInactiveText = await badInactiveRes.text();
+      expect(badInactiveText).toContain('EMBEDDED_URL_CREDENTIALS_NOT_ALLOWED');
+      expect(badInactiveText).not.toContain(inactiveSecret);
+      expect(badInactiveText).not.toContain('bob:');
+
+      // Attempt to save with embedded credentials in top-level upstreamBaseUrl
+      const badTopRes = await fetch(`${base}/v1/product/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ upstreamBaseUrl: activeCredUrl }),
+      });
+      expect(badTopRes.status).toBe(400);
+      const badTopText = await badTopRes.text();
+      expect(badTopText).not.toContain(activeSecret);
+      expect(badTopText).not.toContain('alice:');
+
+      // Stored state remained untouched
+      expect(srv.productStore.getPublicSettings().modelProfiles).toHaveLength(1);
+      expect(srv.productStore.getPublicSettings().upstreamBaseUrl).toBe('https://api.openai.com/v1');
+
+      // POST /v1/models/probe also rejects embedded credentials without echoing or calling upstream fetch
+      const badProbeRes = await fetch(`${base}/v1/models/probe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ baseUrl: activeCredUrl }),
+      });
+      expect(badProbeRes.status).toBe(400);
+      const badProbeText = await badProbeRes.text();
+      expect(badProbeText).toContain('MAGPIE_CREDENTIALS_IN_URL');
+      expect(badProbeText).not.toContain(activeSecret);
+      expect(upstreamFetchCalls).toBe(0);
+    } finally {
+      await srv.shutdown();
+    }
   });
 });

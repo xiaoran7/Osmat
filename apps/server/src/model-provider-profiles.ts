@@ -52,18 +52,50 @@ const VALID_PRESETS = new Set([
 
 const MIGRATED_PROFILE_ID = 'profile_migrated_default';
 const MAX_PROFILES = 32;
+const EMBEDDED_URL_CREDS_RE = /^([a-z][a-z0-9+.-]*:\/\/)[^@\s/]+@/i;
+const SCHEMELESS_USERINFO_RE = /^[^@\s/]+@/;
 
 function cleanLine(value: unknown): string {
   return typeof value === 'string' ? value.replace(/[\r\n]+/g, '').trim() : '';
 }
 
-export function extractValidProfileOrigin(rawUrl: string | undefined): string {
+export function hasEmbeddedUrlCredentials(rawUrl: string | undefined): boolean {
+  const trimmed = cleanLine(rawUrl);
+  if (!trimmed) return false;
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.username !== '' || parsed.password !== '') return true;
+  } catch {
+    // Fall through to regex check for malformed URLs
+  }
+  return EMBEDDED_URL_CREDS_RE.test(trimmed) || SCHEMELESS_USERINFO_RE.test(trimmed);
+}
+
+export function stripEmbeddedUrlCredentials(rawUrl: string | undefined): string {
   const trimmed = cleanLine(rawUrl);
   if (!trimmed) return '';
   try {
     const parsed = new URL(trimmed);
+    if (parsed.username === '' && parsed.password === '') return trimmed;
+    parsed.username = '';
+    parsed.password = '';
+    const stripped = parsed.toString();
+    return !trimmed.endsWith('/') && stripped.endsWith('/') ? stripped.slice(0, -1) : stripped;
+  } catch {
+    if (EMBEDDED_URL_CREDS_RE.test(trimmed)) return trimmed.replace(EMBEDDED_URL_CREDS_RE, '$1');
+    if (SCHEMELESS_USERINFO_RE.test(trimmed)) return trimmed.replace(SCHEMELESS_USERINFO_RE, '');
+    return trimmed;
+  }
+}
+
+export function extractValidProfileOrigin(rawUrl: string | undefined): string {
+  const trimmed = cleanLine(rawUrl);
+  if (!trimmed || hasEmbeddedUrlCredentials(trimmed)) return '';
+  try {
+    const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
-    if (!parsed.hostname) return '';
+    if (!parsed.hostname || parsed.username !== '' || parsed.password !== '') return '';
     const origin = parsed.origin.toLowerCase();
     return origin && origin !== 'null' ? origin : '';
   } catch {
@@ -156,10 +188,11 @@ export function normalizeStoredProfiles(
       const id = cleanLine(rec.id);
       if (!id || seen.has(id)) continue;
       seen.add(id);
-      const baseUrl = cleanLine(rec.baseUrl);
+      const rawBaseUrl = cleanLine(rec.baseUrl);
+      const baseUrl = rawBaseUrl;
       const presetId = normalizePresetId(rec.presetId, baseUrl);
       const name = cleanLine(rec.name) || defaultProfileName(presetId, baseUrl);
-      const apiKey = extractValidProfileOrigin(baseUrl) ? cleanLine(rec.apiKey) : '';
+      const apiKey = extractValidProfileOrigin(rawBaseUrl) ? cleanLine(rec.apiKey) : '';
       const defaultModelId = cleanLine(rec.defaultModelId);
       const updatedAt = cleanLine(rec.updatedAt) || undefined;
       list.push({
@@ -176,8 +209,9 @@ export function normalizeStoredProfiles(
   }
 
   // Backward-compatible migration: preserve existing single-endpoint config as initial active profile
-  const fallbackBaseUrl = cleanLine(fallback.upstreamBaseUrl);
-  const fallbackApiKey = extractValidProfileOrigin(fallbackBaseUrl) ? cleanLine(fallback.upstreamApiKey) : '';
+  const rawFallbackBaseUrl = cleanLine(fallback.upstreamBaseUrl);
+  const fallbackBaseUrl = rawFallbackBaseUrl;
+  const fallbackApiKey = extractValidProfileOrigin(rawFallbackBaseUrl) ? cleanLine(fallback.upstreamApiKey) : '';
   const fallbackDefaultModel = cleanLine(fallback.defaultModelId);
   if (list.length === 0 && (fallbackBaseUrl || fallbackApiKey || fallbackDefaultModel)) {
     const presetId = inferServerPresetId(fallbackBaseUrl);
@@ -216,7 +250,8 @@ export function mergeModelProfilesPatch(params: {
     if (!id || seen.has(id)) continue;
     seen.add(id);
     const prev = existingById.get(id);
-    const baseUrl = typeof item.baseUrl === 'string' ? cleanLine(item.baseUrl) : (prev?.baseUrl ?? '');
+    const rawBaseUrl = typeof item.baseUrl === 'string' ? cleanLine(item.baseUrl) : (prev?.baseUrl ?? '');
+    const baseUrl = stripEmbeddedUrlCredentials(rawBaseUrl);
     const presetId = normalizePresetId(item.presetId ?? prev?.presetId, baseUrl);
     const name = cleanLine(item.name) || prev?.name || defaultProfileName(presetId, baseUrl);
     const defaultModelId =
@@ -227,7 +262,7 @@ export function mergeModelProfilesPatch(params: {
     const hasExplicitNewKey =
       rawIncomingKey.length > 0 && !isMaskedPlaceholder(rawIncomingKey, params.maskSecret(prevKey));
 
-    const hasValidTargetOrigin = Boolean(extractValidProfileOrigin(baseUrl));
+    const hasValidTargetOrigin = Boolean(extractValidProfileOrigin(rawBaseUrl));
     let apiKey = '';
     if (item.clearApiKey === true || !hasValidTargetOrigin) {
       apiKey = '';
@@ -285,12 +320,12 @@ export function resolveUnifiedEndpointAndProfiles(
       defaultModelId: active.defaultModelId,
     };
   }
-  const cleanBase = cleanLine(fallback.upstreamBaseUrl);
+  const rawCleanBase = cleanLine(fallback.upstreamBaseUrl);
   return {
     modelProfiles,
     activeModelProfileId,
-    upstreamBaseUrl: cleanBase,
-    upstreamApiKey: extractValidProfileOrigin(cleanBase) ? cleanLine(fallback.upstreamApiKey) : '',
+    upstreamBaseUrl: rawCleanBase,
+    upstreamApiKey: extractValidProfileOrigin(rawCleanBase) ? cleanLine(fallback.upstreamApiKey) : '',
     defaultModelId: cleanLine(fallback.defaultModelId),
   };
 }
@@ -307,8 +342,9 @@ export function syncLegacySingleEndpointIntoProfiles(
   const idx = list.findIndex((p) => p.id === activeProfileId);
   const targetIdx = idx >= 0 ? idx : 0;
   const target = list[targetIdx]!;
-  const cleanBase = cleanLine(nextEndpoint.upstreamBaseUrl);
-  const cleanKey = extractValidProfileOrigin(cleanBase) ? cleanLine(nextEndpoint.upstreamApiKey) : '';
+  const rawCleanBase = cleanLine(nextEndpoint.upstreamBaseUrl);
+  const cleanBase = rawCleanBase;
+  const cleanKey = extractValidProfileOrigin(rawCleanBase) ? cleanLine(nextEndpoint.upstreamApiKey) : '';
   const cleanModel = cleanLine(nextEndpoint.defaultModelId);
   list[targetIdx] = {
     ...target,
@@ -334,7 +370,7 @@ export function toPublicModelProfiles(
     id: p.id,
     name: p.name,
     presetId: p.presetId,
-    baseUrl: p.baseUrl,
+    baseUrl: stripEmbeddedUrlCredentials(p.baseUrl),
     apiKey: '',
     hasApiKey: p.apiKey.trim().length > 0,
     apiKeyMasked: maskSecret(p.apiKey),

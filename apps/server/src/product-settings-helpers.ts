@@ -9,6 +9,7 @@ import {
   extractValidProfileOrigin,
   mergeModelProfilesPatch,
   resolveUnifiedEndpointAndProfiles,
+  stripEmbeddedUrlCredentials,
   syncLegacySingleEndpointIntoProfiles,
   toPublicModelProfiles,
   type ModelProviderProfilePatch,
@@ -66,6 +67,7 @@ export function extractNormalizedOrigin(rawUrl: string | undefined): string {
   try {
     const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (parsed.username !== '' || parsed.password !== '') return '';
     const origin = parsed.origin.toLowerCase();
     return origin === 'null' ? '' : origin;
   } catch {
@@ -163,7 +165,7 @@ export function toPublicProductSettings(settings: ProductSettings): PublicProduc
   });
   return {
     ...rest,
-    upstreamBaseUrl: unified.upstreamBaseUrl,
+    upstreamBaseUrl: stripEmbeddedUrlCredentials(unified.upstreamBaseUrl),
     defaultModelId: unified.defaultModelId,
     sidebarPages: [...rest.sidebarPages],
     upstreamApiKey: '',

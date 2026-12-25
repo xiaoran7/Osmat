@@ -16,7 +16,7 @@ import type {
 } from '@osmat/protocol';
 import type { ConnectionRuntimeMode, MainPageId, ProductEffortLevel, ProductSettingsState } from '../types/product';
 import { getSessionActiveBranchEntries } from './productSessionTree';
-import { resolveUnifiedWebEndpointAndProfiles, sanitizeProfilesForStorage } from './modelProviderProfiles';
+import { resolveUnifiedWebEndpointAndProfiles, sanitizeProfilesForStorage, stripEmbeddedUrlCredentials } from './modelProviderProfiles';
 import {
   LS_PRODUCT_KEYS, type AndroidSessionOverlay,
   getAndroidLoopbackToken, getDesktopHubToken, isAndroidLoopbackHostRuntime,
@@ -140,7 +140,7 @@ export async function mutateStandaloneSkills(
 }
 
 export function sanitizeSettingsForStorage(settings: ProductSettingsState): ProductSettingsState {
-  return { ...settings, upstreamApiKey: '', agentHubToken: '', modelProfiles: sanitizeProfilesForStorage(settings.modelProfiles) };
+  return { ...settings, upstreamBaseUrl: stripEmbeddedUrlCredentials(settings.upstreamBaseUrl), upstreamApiKey: '', agentHubToken: '', modelProfiles: sanitizeProfilesForStorage(settings.modelProfiles) };
 }
 
 const isPlainRecord = (v: unknown): v is Record<string, unknown> =>

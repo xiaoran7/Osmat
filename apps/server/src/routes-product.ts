@@ -24,7 +24,7 @@ import type { FcmPushService } from './fcm-push.js';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { invalidateMagpieDashboardCache } from './routes-magpie-plugin.js';
 import { maskSecretKey, type ProductSettings, type ProductStore } from './product-store.js';
-import { parseModelProfilesPatchFromBody } from './model-provider-profiles.js';
+import { hasEmbeddedUrlCredentials, parseModelProfilesPatchFromBody } from './model-provider-profiles.js';
 import { handleModelProbeRoute } from './routes-product-models.js';
 import { handleWorkspaceDreams } from './routes-workspace-dreams.js';
 import { handleProductSkillsRoute } from './routes-skills.js';
@@ -303,6 +303,18 @@ export async function handleOsmatProductRoute(
         ? rawHubCfSecret
         : '';
     const profilesPatch = parseModelProfilesPatchFromBody(body);
+    const hasEmbeddedCredsInEndpoints =
+      (typeof body.upstreamBaseUrl === 'string' && hasEmbeddedUrlCredentials(body.upstreamBaseUrl)) ||
+      (typeof body.apiBaseUrl === 'string' && hasEmbeddedUrlCredentials(body.apiBaseUrl)) ||
+      Boolean(profilesPatch.modelProfiles?.some((p) => typeof p.baseUrl === 'string' && hasEmbeddedUrlCredentials(p.baseUrl)));
+    if (hasEmbeddedCredsInEndpoints) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'EMBEDDED_URL_CREDENTIALS_NOT_ALLOWED',
+        message: 'Endpoint base URL must not contain embedded credentials (user:pass@). Put credentials in the API Key field instead.',
+      });
+      return true;
+    }
     const patch: Partial<ProductSettings> & { modelProfilePatches?: ReturnType<typeof parseModelProfilesPatchFromBody>['modelProfiles'] } = {
       ...(typeof body.startInstruction === 'string' ? { startInstruction: body.startInstruction } : {}),
       ...(typeof body.defaultModelId === 'string' ? { defaultModelId: body.defaultModelId } : {}),

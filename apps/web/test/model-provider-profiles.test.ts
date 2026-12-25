@@ -14,20 +14,27 @@ import { SettingsModelConfigSubView } from '../src/components/SettingsModelConfi
 import { testModelProviderConnection } from '../src/state/modelConnectionTest';
 import {
   MIGRATED_PROFILE_ID,
+  buildDeleteProfileConfirmMessage,
   checkProfileSaveOriginBinding,
   createProfileFromPreset,
   duplicateModelProfile,
   extractValidProfileOrigin,
+  hasEmbeddedUrlCredentials,
   hasSameProfileOrigin,
   mergeLocalProfilesPatch,
   normalizeModelProviderProfiles,
   removeModelProfile,
   sanitizeProfilesForStorage,
+  stripEmbeddedUrlCredentials,
   toProfilePatches,
 } from '../src/state/modelProviderProfiles';
 import { buildAndroidConfigUpdatePayload } from '../src/state/productAndroidBridge';
 import { fetchProductBootstrap, updateProductSettings } from '../src/state/productApiClient';
-import { DEFAULT_PRODUCT_SETTINGS, normalizeProductSettings } from '../src/state/productSseClient';
+import {
+  DEFAULT_PRODUCT_SETTINGS,
+  normalizeProductSettings,
+  sanitizeSettingsForStorage,
+} from '../src/state/productSseClient';
 import type { OsmatProductStore } from '../src/types/product';
 
 describe('Model provider presets, saved profiles, and connection test', () => {
@@ -603,5 +610,124 @@ describe('Model provider presets, saved profiles, and connection test', () => {
     expect(crossOriginUpdated.settings.modelProfiles?.[0]?.baseUrl).toBe('https://other.example.test/v1');
     expect(crossOriginUpdated.settings.modelProfiles?.[0]?.apiKey).toBe('');
     expect(crossOriginUpdated.settings.modelProfiles?.[0]?.hasApiKey).toBe(false);
+  });
+
+  it('rejects embedded URL credentials on save and strips them from active & inactive profiles in storage and normalization', async () => {
+    const activeSecret = ['synth', 'web', 'active', '701'].join('_');
+    const inactiveSecret = ['synth', 'web', 'inactive', '702'].join('_');
+    const activeCredUrl = `https://u1:${activeSecret}@active.example.test/v1`;
+    const inactiveCredUrl = `https://u2:${inactiveSecret}@inactive.example.test/v1`;
+
+    expect(hasEmbeddedUrlCredentials(activeCredUrl)).toBe(true);
+    expect(hasEmbeddedUrlCredentials('https://api.example.test/v1/user@domain')).toBe(false);
+    expect(stripEmbeddedUrlCredentials(activeCredUrl)).toBe('https://active.example.test/v1');
+    expect(extractValidProfileOrigin(activeCredUrl)).toBe('');
+    expect(
+      checkProfileSaveOriginBinding({
+        baseUrl: activeCredUrl,
+        hasExplicitNewKey: false,
+        hasStoredKey: false,
+        clearStoredKey: false,
+      }),
+    ).toBe('embedded_url_credentials');
+
+    // sanitizeProfilesForStorage & sanitizeSettingsForStorage strip BOTH active and inactive profiles
+    const rawProfiles = [
+      {
+        id: 'prof_active',
+        name: 'Active',
+        presetId: 'custom' as const,
+        baseUrl: activeCredUrl,
+        apiKey: 'synth-k1',
+        hasApiKey: true,
+        apiKeyMasked: 'synt••••k1',
+        defaultModelId: 'm1',
+      },
+      {
+        id: 'prof_inactive',
+        name: 'Inactive',
+        presetId: 'custom' as const,
+        baseUrl: inactiveCredUrl,
+        apiKey: 'synth-k2',
+        hasApiKey: true,
+        apiKeyMasked: 'synt••••k2',
+        defaultModelId: 'm2',
+      },
+    ];
+    const sanitizedProfiles = sanitizeProfilesForStorage(rawProfiles);
+    const sanitizedJson = JSON.stringify(sanitizedProfiles);
+    expect(sanitizedJson).not.toContain(activeSecret);
+    expect(sanitizedJson).not.toContain(inactiveSecret);
+    expect(sanitizedProfiles[0]?.baseUrl).toBe('https://active.example.test/v1');
+    expect(sanitizedProfiles[1]?.baseUrl).toBe('https://inactive.example.test/v1');
+
+    const sanitizedSettings = sanitizeSettingsForStorage({
+      ...DEFAULT_PRODUCT_SETTINGS,
+      upstreamBaseUrl: activeCredUrl,
+      modelProfiles: rawProfiles,
+      activeModelProfileId: 'prof_active',
+    });
+    expect(JSON.stringify(sanitizedSettings)).not.toContain(activeSecret);
+    expect(JSON.stringify(sanitizedSettings)).not.toContain(inactiveSecret);
+    expect(sanitizedSettings.upstreamBaseUrl).toBe('https://active.example.test/v1');
+
+    // normalizeProductSettings sanitizes legacy active & inactive profiles read from storage/server
+    const normalized = normalizeProductSettings({
+      activeModelProfileId: 'prof_active',
+      modelProfiles: rawProfiles,
+    });
+    expect(normalized.upstreamBaseUrl).toBe('https://active.example.test/v1');
+    expect(normalized.upstreamApiKey).toBe('');
+    expect(normalized.hasUpstreamApiKey).toBe(false);
+    expect(normalized.modelProfiles?.[1]?.baseUrl).toBe('https://inactive.example.test/v1');
+    expect(normalized.modelProfiles?.[1]?.apiKey).toBe('');
+    expect(normalized.modelProfiles?.[1]?.hasApiKey).toBe(false);
+
+    // updateProductSettings rejects embedded credentials in active or inactive profile without echoing
+    const rejected = await updateProductSettings(
+      {
+        activeModelProfileId: 'prof_clean',
+        modelProfiles: [
+          { id: 'prof_clean', name: 'Clean', presetId: 'openai', baseUrl: 'https://api.openai.com/v1', defaultModelId: 'gpt-4o' },
+          { id: 'prof_bad', name: 'Bad', presetId: 'custom', baseUrl: inactiveCredUrl, defaultModelId: 'm2' },
+        ],
+      },
+      DEFAULT_PRODUCT_SETTINGS,
+    );
+    expect(rejected.ok).toBe(false);
+    expect(rejected.error ?? '').not.toContain(inactiveSecret);
+    expect(rejected.settings.modelProfiles ?? []).toHaveLength(0);
+  });
+
+  it('formats profile deletion confirmation copy with profile name, key loss warning, and next active profile', () => {
+    const activeZh = buildDeleteProfileConfirmMessage({
+      profile: { id: 'p1', name: 'OpenAI 生产' },
+      isActive: true,
+      nextActiveProfile: { name: 'Ollama 本地' },
+      isEn: false,
+    });
+    expect(activeZh).toContain('OpenAI 生产');
+    expect(activeZh).toContain('已存密钥将一并删除');
+    expect(activeZh).toContain('Ollama 本地');
+
+    const inactiveZh = buildDeleteProfileConfirmMessage({
+      profile: { id: 'p2', name: 'DeepSeek 备用' },
+      isActive: false,
+      nextActiveProfile: { name: 'OpenAI 生产' },
+      isEn: false,
+    });
+    expect(inactiveZh).toContain('DeepSeek 备用');
+    expect(inactiveZh).toContain('已存密钥将一并删除');
+    expect(inactiveZh).not.toContain('自动切换');
+
+    const activeEn = buildDeleteProfileConfirmMessage({
+      profile: { id: 'p1', name: 'OpenAI Prod' },
+      isActive: true,
+      nextActiveProfile: { name: 'Local Ollama' },
+      isEn: true,
+    });
+    expect(activeEn).toContain('OpenAI Prod');
+    expect(activeEn).toContain('saved API key');
+    expect(activeEn).toContain('Local Ollama');
   });
 });

@@ -35,14 +35,46 @@ export interface ModelProviderProfilePatch {
 }
 
 export const MIGRATED_PROFILE_ID = 'profile_migrated_default';
+const EMBEDDED_URL_CREDS_RE = /^([a-z][a-z0-9+.-]*:\/\/)[^@\s/]+@/i;
+const SCHEMELESS_USERINFO_RE = /^[^@\s/]+@/;
 
-export function extractValidProfileOrigin(rawUrl: string | undefined): string {
+export function hasEmbeddedUrlCredentials(rawUrl: string | undefined): boolean {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.replace(/[\r\n]+/g, '').trim() : '';
+  if (!trimmed) return false;
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.username !== '' || parsed.password !== '') return true;
+  } catch {
+    // Fall through to regex check for malformed URLs
+  }
+  return EMBEDDED_URL_CREDS_RE.test(trimmed) || SCHEMELESS_USERINFO_RE.test(trimmed);
+}
+
+export function stripEmbeddedUrlCredentials(rawUrl: string | undefined): string {
   const trimmed = typeof rawUrl === 'string' ? rawUrl.replace(/[\r\n]+/g, '').trim() : '';
   if (!trimmed) return '';
   try {
     const parsed = new URL(trimmed);
+    if (parsed.username === '' && parsed.password === '') return trimmed;
+    parsed.username = '';
+    parsed.password = '';
+    const stripped = parsed.toString();
+    return !trimmed.endsWith('/') && stripped.endsWith('/') ? stripped.slice(0, -1) : stripped;
+  } catch {
+    if (EMBEDDED_URL_CREDS_RE.test(trimmed)) return trimmed.replace(EMBEDDED_URL_CREDS_RE, '$1');
+    if (SCHEMELESS_USERINFO_RE.test(trimmed)) return trimmed.replace(SCHEMELESS_USERINFO_RE, '');
+    return trimmed;
+  }
+}
+
+export function extractValidProfileOrigin(rawUrl: string | undefined): string {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.replace(/[\r\n]+/g, '').trim() : '';
+  if (!trimmed || hasEmbeddedUrlCredentials(trimmed)) return '';
+  try {
+    const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
-    if (!parsed.hostname) return '';
+    if (!parsed.hostname || parsed.username !== '' || parsed.password !== '') return '';
     const origin = parsed.origin.toLowerCase();
     return origin && origin !== 'null' ? origin : '';
   } catch {
@@ -56,7 +88,11 @@ export function hasSameProfileOrigin(urlA: string | undefined, urlB: string | un
   return Boolean(a && b && a === b);
 }
 
-export type ProfileSaveOriginIssue = 'missing_origin_for_key' | 'origin_changed_key_not_reused' | null;
+export type ProfileSaveOriginIssue =
+  | 'embedded_url_credentials'
+  | 'missing_origin_for_key'
+  | 'origin_changed_key_not_reused'
+  | null;
 
 export function checkProfileSaveOriginBinding(params: {
   baseUrl: string;
@@ -65,6 +101,9 @@ export function checkProfileSaveOriginBinding(params: {
   hasStoredKey: boolean;
   clearStoredKey: boolean;
 }): ProfileSaveOriginIssue {
+  if (hasEmbeddedUrlCredentials(params.baseUrl)) {
+    return 'embedded_url_credentials';
+  }
   if (params.clearStoredKey) return null;
   const hasValidTarget = Boolean(extractValidProfileOrigin(params.baseUrl));
   if (!hasValidTarget && (params.hasExplicitNewKey || params.hasStoredKey)) {
@@ -78,6 +117,29 @@ export function checkProfileSaveOriginBinding(params: {
     return 'origin_changed_key_not_reused';
   }
   return null;
+}
+
+export function buildDeleteProfileConfirmMessage(params: {
+  profile: Pick<ModelProviderProfile, 'id' | 'name'>;
+  isActive: boolean;
+  nextActiveProfile: Pick<ModelProviderProfile, 'name'> | null;
+  isEn: boolean;
+}): string {
+  const { profile, isActive, nextActiveProfile, isEn } = params;
+  if (isEn) {
+    const base = `Delete profile "${profile.name}"? Its saved API key will also be permanently deleted.`;
+    if (!isActive) return base;
+    if (nextActiveProfile) {
+      return `${base} Active profile will switch to "${nextActiveProfile.name}".`;
+    }
+    return `${base} No active profile will remain until you configure a new endpoint.`;
+  }
+  const base = `删除配置"${profile.name}"？已存密钥将一并删除且无法恢复。`;
+  if (!isActive) return base;
+  if (nextActiveProfile) {
+    return `${base}删除当前配置后将自动切换至"${nextActiveProfile.name}"。`;
+  }
+  return `${base}删除后将无可用配置，需重新填写模型接口。`;
 }
 
 export function maskLocalApiKey(raw: string): string {
@@ -129,8 +191,9 @@ export function normalizeModelProviderProfiles(params: {
     const id = typeof rec.id === 'string' ? rec.id.trim() : '';
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    const baseUrl = typeof rec.baseUrl === 'string' ? rec.baseUrl.trim() : '';
-    const hasValidOrigin = Boolean(extractValidProfileOrigin(baseUrl));
+    const rawBaseUrl = typeof rec.baseUrl === 'string' ? rec.baseUrl.trim() : '';
+    const baseUrl = stripEmbeddedUrlCredentials(rawBaseUrl);
+    const hasValidOrigin = Boolean(extractValidProfileOrigin(rawBaseUrl));
     const presetId = getModelProviderPreset(
       typeof rec.presetId === 'string' && rec.presetId.trim() ? rec.presetId : inferPresetIdFromBaseUrl(baseUrl),
     ).id;
@@ -163,8 +226,9 @@ export function normalizeModelProviderProfiles(params: {
   }
 
   // Backward-compatible migration of legacy single-endpoint settings
-  const fallbackBaseUrl = params.fallback.upstreamBaseUrl.trim();
-  const fallbackHasValidOrigin = Boolean(extractValidProfileOrigin(fallbackBaseUrl));
+  const rawFallbackBaseUrl = params.fallback.upstreamBaseUrl.trim();
+  const fallbackBaseUrl = stripEmbeddedUrlCredentials(rawFallbackBaseUrl);
+  const fallbackHasValidOrigin = Boolean(extractValidProfileOrigin(rawFallbackBaseUrl));
   const fallbackApiKey = fallbackHasValidOrigin ? params.fallback.upstreamApiKey : '';
   const fallbackHasApiKey =
     fallbackHasValidOrigin && (params.fallback.hasUpstreamApiKey || fallbackApiKey.trim().length > 0);
@@ -208,6 +272,7 @@ export function sanitizeProfilesForStorage(
   if (!Array.isArray(profiles)) return [];
   return profiles.map((p) => ({
     ...p,
+    baseUrl: stripEmbeddedUrlCredentials(p.baseUrl),
     apiKey: '',
   }));
 }
@@ -335,8 +400,9 @@ export function mergeLocalProfilesPatch(
           !prev && typeof item.copyKeyFromProfileId === 'string' && item.copyKeyFromProfileId.trim()
             ? prevById.get(item.copyKeyFromProfileId.trim())
             : undefined;
-        const baseUrl = item.baseUrl.trim();
-        const hasValidTarget = Boolean(extractValidProfileOrigin(baseUrl));
+        const rawBaseUrl = item.baseUrl.trim();
+        const baseUrl = stripEmbeddedUrlCredentials(rawBaseUrl);
+        const hasValidTarget = Boolean(extractValidProfileOrigin(rawBaseUrl));
         const clear = item.clearApiKey === true || !hasValidTarget;
         const explicitKey = typeof item.apiKey === 'string' && item.apiKey.trim() ? item.apiKey.trim() : '';
         const canReusePrev = Boolean(prev && hasSameProfileOrigin(prev.baseUrl, baseUrl));
@@ -416,8 +482,9 @@ export function resolveUnifiedWebEndpointAndProfiles(params: {
       defaultModelId: active.defaultModelId,
     };
   }
-  const cleanBase = params.fallback.upstreamBaseUrl.trim();
-  const hasValidOrigin = Boolean(extractValidProfileOrigin(cleanBase));
+  const rawCleanBase = params.fallback.upstreamBaseUrl.trim();
+  const cleanBase = stripEmbeddedUrlCredentials(rawCleanBase);
+  const hasValidOrigin = Boolean(extractValidProfileOrigin(rawCleanBase));
   const apiKey = hasValidOrigin ? params.fallback.upstreamApiKey : '';
   const hasApiKey = hasValidOrigin && (params.fallback.hasUpstreamApiKey || apiKey.trim().length > 0);
   const apiKeyMasked = hasApiKey
@@ -462,9 +529,10 @@ export function syncLegacySingleEndpointIntoLocalProfiles(
       defaultModelId: base.defaultModelId,
     },
   });
-  const nextBase = typeof patch.upstreamBaseUrl === 'string' ? patch.upstreamBaseUrl.trim() : current.upstreamBaseUrl;
+  const rawNextBase = typeof patch.upstreamBaseUrl === 'string' ? patch.upstreamBaseUrl.trim() : current.upstreamBaseUrl;
+  const nextBase = stripEmbeddedUrlCredentials(rawNextBase);
   const nextModel = typeof patch.defaultModelId === 'string' ? patch.defaultModelId.trim() : current.defaultModelId;
-  const hasValidTarget = Boolean(extractValidProfileOrigin(nextBase));
+  const hasValidTarget = Boolean(extractValidProfileOrigin(rawNextBase));
   const explicitKey = typeof patch.upstreamApiKey === 'string' ? patch.upstreamApiKey.trim() : '';
   const sameValidOrigin = hasSameProfileOrigin(current.upstreamBaseUrl, nextBase);
   const clear = patch.clearUpstreamApiKey === true || !hasValidTarget;

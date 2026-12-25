@@ -13,7 +13,7 @@ import type {
 import type {
   ConnectionRuntimeMode, OsmatHomeMetadata, ProductSettingsPatch, ProductSettingsState, ShizukuControlAction, TermuxControlAction,
 } from '../types/product';
-import { mergeLocalProfilesPatch, syncLegacySingleEndpointIntoLocalProfiles } from './modelProviderProfiles';
+import { hasEmbeddedUrlCredentials, mergeLocalProfilesPatch, syncLegacySingleEndpointIntoLocalProfiles } from './modelProviderProfiles';
 import {
   LS_PRODUCT_KEYS, type AndroidSessionOverlay, type ProductBootstrapPayload, type ProductTerminalExecParams,
   buildAndroidConfigUpdatePayload, buildAndroidHostCapabilities, bumpBootstrapSwrScopeEpoch,
@@ -389,6 +389,12 @@ export async function updateProductSettings(
 ): Promise<{ ok: boolean; settings: ProductSettingsState; error?: string }> {
   const base = currentSettings ?? normalizeProductSettings(null);
   const { clearUpstreamApiKey, clearAgentHubToken, clearAgentHubCookie, ...restPatch } = patch;
+  const hasEmbeddedCreds =
+    (typeof restPatch.upstreamBaseUrl === 'string' && hasEmbeddedUrlCredentials(restPatch.upstreamBaseUrl)) ||
+    Boolean(restPatch.modelProfiles?.some((p) => hasEmbeddedUrlCredentials(p.baseUrl)));
+  if (hasEmbeddedCreds) {
+    return { ok: false, settings: base, error: 'Endpoint base URL must not contain embedded credentials (user:pass@).' };
+  }
   const hasProfileUpdate =
     Array.isArray(restPatch.modelProfiles) || typeof restPatch.activeModelProfileId === 'string';
   const hasLegacyEndpointUpdate =

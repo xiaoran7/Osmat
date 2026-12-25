@@ -89,7 +89,7 @@ class SecureConfigStore private constructor(
         val activeModelProfileId: String = "",
     ) {
         fun toPublicJson(): JsonObject = buildJsonObject {
-            put("apiBaseUrl", apiBaseUrl); put("hasApiKey", apiKey.isNotBlank()); put("apiKeyMasked", maskApiKey(apiKey))
+            put("apiBaseUrl", HttpOriginGuard.stripEmbeddedUrlCredentials(apiBaseUrl)); put("hasApiKey", apiKey.isNotBlank()); put("apiKeyMasked", maskApiKey(apiKey))
             put("wireProtocol", wireProtocol); put("defaultModel", defaultModel); put("startInstruction", startInstruction)
             put("agentHubBaseUrl", agentHubBaseUrl); put("hasAgentHubAuth", hasAgentHubAuth); put("agentHubTokenMasked", agentHubTokenMasked)
             put("agentHubAuthFingerprint", agentHubAuthFingerprint)
