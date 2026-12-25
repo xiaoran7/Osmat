@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 加固 `BackgroundProcessManager`（`apps/server/src/bg-process-manager.ts`）的 POSIX 进程组清理与 `cwd` 目录校验：为 `ManagedBackgroundTask` 新增 `needsGroupCleanup` 追踪标记（POSIX 仅在 `killProcessTreeSafe` 成功或 `-pid` 探测确认无存活成员后清零），使 `stopTask`、`stopTasksForWorkspace` 与 `stopAll` 在父 Shell 提前退出后仍能彻底回收孙进程且重复停止幂等防 PID 复用，并在 `pruneHistory` 中保留进程组仍存活的任务；为 `resolveConfinedCwd` 补齐 `realpathSync.native`/`statSync().isDirectory()` 异常捕获与 `startTask` 同步 `spawn()` 容错，普通文件、悬空软链接与无效目录统一返回结构化 `{ ok: false, error }` 而不再抛出未处理 `ENOTDIR`，新增回归测试 `apps/server/test/bg-process-manager.test.ts`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

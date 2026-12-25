@@ -7,7 +7,7 @@
  * Author: Tanner
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve } from 'node:path';
 import type { WireToolSchema } from '@osmat/protocol';
 import { CATASTROPHIC_SHELL_RE } from '@osmat/harness';
@@ -38,6 +38,7 @@ interface ManagedBackgroundTask {
   cwd: string;
   workspaceRoot: string;
   child: ChildProcess;
+  needsGroupCleanup: boolean;
   status: 'running' | 'exited' | 'stopped' | 'error';
   exitCode: number | null;
   startedAt: string;
@@ -81,13 +82,34 @@ function normalizeWorkspaceRoot(workspaceRoot: string): string | null {
   }
 }
 
+function isPosixProcessGroupAlive(pid: number | null | undefined): boolean {
+  if (process.platform === 'win32' || !pid || pid <= 0) return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
 function resolveConfinedCwd(realRoot: string, requestedCwd?: string): { cwd?: string; error?: string } {
   if (!requestedCwd || !requestedCwd.trim()) return { cwd: realRoot };
-  const candidate = isAbsolute(requestedCwd.trim())
-    ? resolve(requestedCwd.trim())
-    : resolve(realRoot, requestedCwd.trim());
-  if (!existsSync(candidate)) return { error: `Working directory does not exist: ${requestedCwd}` };
-  const realCand = realpathSync(candidate);
+  const trimmed = requestedCwd.trim();
+  const candidate = isAbsolute(trimmed) ? resolve(trimmed) : resolve(realRoot, trimmed);
+  let realCand: string;
+  try {
+    realCand = realpathSync.native(candidate);
+    if (!statSync(realCand).isDirectory()) {
+      return { error: `Working directory is not a directory: ${requestedCwd}` };
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return { error: `Working directory does not exist: ${requestedCwd}` };
+    if (code === 'ENOTDIR') return { error: `Working directory is not a directory: ${requestedCwd}` };
+    return {
+      error: `Working directory is not accessible: ${requestedCwd} (${err instanceof Error ? err.message : String(err)})`,
+    };
+  }
   const rel = relative(realRoot, realCand);
   if (rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel)) {
     return { error: `Working directory escapes workspace root: ${requestedCwd}` };
@@ -124,7 +146,12 @@ export class BackgroundProcessManager {
     if (this.tasks.size <= MAX_RETAINED_TASKS) return;
     for (const [id, t] of this.tasks) {
       if (this.tasks.size <= MAX_RETAINED_TASKS) break;
-      if (t.status !== 'running') this.tasks.delete(id);
+      if (t.status === 'running') continue;
+      if (t.needsGroupCleanup) {
+        if (isPosixProcessGroupAlive(t.child.pid)) continue;
+        t.needsGroupCleanup = false;
+      }
+      this.tasks.delete(id);
     }
   }
 
@@ -153,13 +180,18 @@ export class BackgroundProcessManager {
     const shellArgs = isWin
       ? ['-NoProfile', '-NonInteractive', '-Command', `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ${command}`]
       : ['-c', command];
-    const child = spawn(shellBin, shellArgs, {
-      cwd: cwdCheck.cwd,
-      windowsHide: true,
-      detached: !isWin,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, OSMAT_BG_TASK: '1' },
-    });
+    let child: ChildProcess;
+    try {
+      child = spawn(shellBin, shellArgs, {
+        cwd: cwdCheck.cwd,
+        windowsHide: true,
+        detached: !isWin,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, OSMAT_BG_TASK: '1' },
+      });
+    } catch (err) {
+      return { ok: false, error: `Failed to start background process: ${err instanceof Error ? err.message : String(err)}` };
+    }
 
     this.seq += 1;
     const taskId = `bg_${Date.now().toString(36)}_${this.seq}`;
@@ -170,6 +202,7 @@ export class BackgroundProcessManager {
       cwd: cwdCheck.cwd,
       workspaceRoot,
       child,
+      needsGroupCleanup: !isWin && typeof child.pid === 'number' && child.pid > 0,
       status: 'running',
       exitCode: null,
       startedAt: new Date().toISOString(),
@@ -186,11 +219,13 @@ export class BackgroundProcessManager {
         managed.status = 'error';
         managed.endedAt = new Date().toISOString();
       }
+      if (!isPosixProcessGroupAlive(managed.child.pid)) managed.needsGroupCleanup = false;
     });
     child.once('close', (code) => {
       managed.exitCode = typeof code === 'number' ? code : -1;
       if (managed.status === 'running') managed.status = 'exited';
       managed.endedAt = managed.endedAt ?? new Date().toISOString();
+      if (!isPosixProcessGroupAlive(managed.child.pid)) managed.needsGroupCleanup = false;
     });
 
     this.tasks.set(taskId, managed);
@@ -242,14 +277,18 @@ export class BackgroundProcessManager {
   ): Promise<{ ok: true; task: BackgroundTaskSnapshot } | { ok: false; error: string }> {
     const task = this.getOwnedTask(taskId, workspaceRoot);
     if (!task) return { ok: false, error: `Unknown background taskId "${taskId}".` };
-    if (task.status === 'running') {
+    if (task.status === 'running' || task.needsGroupCleanup) {
+      const wasRunning = task.status === 'running';
       try {
         await killProcessTreeSafe(task.child.pid ?? null, task.child);
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
-      task.status = 'stopped';
-      task.endedAt = new Date().toISOString();
+      task.needsGroupCleanup = false;
+      if (wasRunning) {
+        task.status = 'stopped';
+        task.endedAt = new Date().toISOString();
+      }
     }
     return { ok: true, task: toSnapshot(task) };
   }
@@ -265,10 +304,10 @@ export class BackgroundProcessManager {
   }
 
   private async stopRunning(root?: string): Promise<void> {
-    const running = Array.from(this.tasks.values()).filter(
-      (task) => task.status === 'running' && (!root || task.workspaceRoot === root),
+    const targets = Array.from(this.tasks.values()).filter(
+      (task) => (task.status === 'running' || task.needsGroupCleanup) && (!root || task.workspaceRoot === root),
     );
-    const results = await Promise.all(running.map((task) => this.stopTask(task.taskId)));
+    const results = await Promise.all(targets.map((task) => this.stopTask(task.taskId)));
     for (const result of results) if (!result.ok) throw new Error(result.error);
   }
 }
