@@ -123,4 +123,19 @@ describe('Osmat Product Invariants & Anti-Regression Guardrails', () => {
     }
     expect(agentHubStage).not.toContain('已连接远端工作站实时流');
   });
+
+  it('clears default-backdrop shimmer gradient and preserves light ink under prefers-reduced-motion', () => {
+    const liveProgressCss = readRepoFile('apps/web/src/styles/live-progress.css');
+    const reducedMotionIdx = liveProgressCss.indexOf('@media (prefers-reduced-motion: reduce)');
+    expect(reducedMotionIdx).toBeGreaterThan(-1);
+    const reducedMotionBlock = liveProgressCss.slice(reducedMotionIdx);
+
+    expect(reducedMotionBlock).toMatch(
+      /\.remote-text-shimmer\s*\{[^}]*background-image:\s*none;[^}]*background-clip:\s*border-box;/s,
+    );
+    expect(reducedMotionBlock).toMatch(
+      /:root\[data-backdrop-kind="default"\]:not\(\[data-theme="dark"\]\)\s+\.remote-live-progress\s+\.remote-text-shimmer\s*\{[^}]*background-image:\s*none;[^}]*color:\s*rgba\(232,\s*240,\s*236,\s*0\.84\);/s,
+    );
+    expect(reducedMotionBlock).not.toContain('!important');
+  });
 });
