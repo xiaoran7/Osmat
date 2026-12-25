@@ -7,6 +7,8 @@
 ## [Unreleased]
 
 - 修复 Android 网关陈旧 keep-alive EOF 状态码处理、远控回退门控、登录 `Retry-After` 透传与 Cloudflare Client ID 清理：`AgentHubGatewayClient` 在 `login`、`executeProxyJson` 与 `proxySseStream` 中对 `code < 100` 统一抛出 `IOException`（幂等 GET 自动带 `Connection: close` 重试，非重试请求与 SSE 返回结构化 HTTP 502 而非 `-1`）；`AndroidCrossDevicePcClient.isIndeterminateStatus` 将 `status < 100` 归类为 `indeterminate`，`resolveRemoteControlSession` 仅在 `404`/`405`/`501` 时回退 `/v3/remote/runners/:id/system` 并在 `401`/`403`/`429`/`499`/`5xx` 直接返回含 `status`/`code`/`message` 的结构化 `ok: false`；`LoopbackV2Routes` 的 `POST /v1/agenthub/login` 透传 `retryAfter = res.retryAfter`；`AgentHubConfigSupport.save` 在切换网关源（无非空替换）、`clearCfSecret` 或传入空白值时同步清除 `KEY_CF_ID`，并补充 JVM 回归单测。
+- 修复 `TeamService.execute`（`apps/server/src/team-service.ts`）在团队成员已发布 `[done]` 或已向团队看板发送进度留言后被并发事件取代（`result.superseded`）仍无条件触发 `redeliver()` 导致丢失 `done` 状态或重复派活的问题：已完成的成员保持 `done` 状态并跳过重投，已发非 `[done]` 看板留言的成员收敛为 `idle` 并跳过重投，未发看板留言的被取代运行仍保留原有重投与 `runsLeft` 退回语义，同时保持协调者通过新 `@name` 留言继续唤醒 `done` 成员；补充 `apps/server/test/team.test.ts` 回归测试。
+- 修复 Dovet 实时 SSE 桥接（`apps/server/src/routes-dovet-plugin.ts`）中已替换旧 WebSocket 干扰活跃连接的问题：`scheduleReconnect` 先校验 `closed || authFailed || activeWs !== ws` 再清理 `connectTimer`，`open` 监听遇到陈旧连接时关闭旧套接字并直接返回，`message` 监听补齐 `authFailed || activeWs !== ws` 守卫，防止迟到事件取消新连接超时定时器、重复推送或误置鉴权失败状态，并在 `apps/server/test/dovet-plugin-routes.test.ts` 补充回归测试。
 - 修复 GitHub bug report 模板无法直接附加截图的问题：将日志与截图字段分离，扩充凭据与本地信息脱敏提醒（#592）。
 
 - **集成 62 个已审查 PR（2026-12-25）**：
