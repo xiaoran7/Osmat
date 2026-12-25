@@ -4,7 +4,16 @@
  * for browsers without `HTMLDialogElement.prototype.closedBy` (`modern-web-guidance: light-dismiss-a-dialog`).
  * Author: Tanner
  */
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from 'react';
 import type { DovetChannelAccent, DovetChannelKind, DovetChannelUpsertInput, DovetMessageItem } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { buildDovetFileProxyUrl } from '../lib/dovetPluginClient';
@@ -39,12 +48,18 @@ function NativeLightDismissDialog({
   );
 }
 
-const ACCENTS: ReadonlyArray<{ id: DovetChannelAccent; label: string; color: string }> = [
-  { id: 'osmanthus', label: '金桂', color: '#c68b2c' },
-  { id: 'blue', label: '晴空', color: '#3b82f6' },
-  { id: 'emerald', label: '青岚', color: '#10b981' },
-  { id: 'violet', label: '暮紫', color: '#8b5cf6' },
-  { id: 'amber', label: '暖琥', color: '#f59e0b' },
+const CHANNEL_KINDS: ReadonlyArray<{ id: DovetChannelKind; zh: string; en: string }> = [
+  { id: 'meeting', zh: '多 Agent 会议室', en: 'Meeting' },
+  { id: 'agent', zh: '智能体专属', en: 'Agent' },
+  { id: 'custom', zh: '自定义互传', en: 'Custom' },
+];
+
+const ACCENTS: ReadonlyArray<{ id: DovetChannelAccent; zh: string; en: string; color: string }> = [
+  { id: 'osmanthus', zh: '金桂', en: 'Osmanthus', color: '#c68b2c' },
+  { id: 'blue', zh: '晴空', en: 'Blue', color: '#3b82f6' },
+  { id: 'emerald', zh: '青岚', en: 'Emerald', color: '#10b981' },
+  { id: 'violet', zh: '暮紫', en: 'Violet', color: '#8b5cf6' },
+  { id: 'amber', zh: '暖琥', en: 'Amber', color: '#f59e0b' },
 ];
 
 export const DOVET_ROOM_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/;
@@ -72,8 +87,13 @@ export function DovetCreateChannelDialog({
   const { locale } = useI18n();
   const isEn = locale === 'en';
   const titleId = useId();
-  const slugInputId = `${titleId.replace(/:/g, '')}-slug`;
+  const baseId = titleId.replace(/:/g, '');
+  const slugInputId = `${baseId}-slug`;
   const slugErrorId = `${slugInputId}-error`;
+  const kindLabelId = `${baseId}-kind-label`;
+  const accentLabelId = `${baseId}-accent-label`;
+  const kindOptionId = (id: DovetChannelKind) => `${baseId}-kind-${id}`;
+  const accentOptionId = (id: DovetChannelAccent) => `${baseId}-accent-${id}`;
   const [slug, setSlug] = useState('');
   const [slugError, setSlugError] = useState('');
   const [title, setTitle] = useState('');
@@ -117,6 +137,41 @@ export function DovetCreateChannelDialog({
     }
   };
 
+  const activeKindIdx = CHANNEL_KINDS.findIndex((item) => item.id === kind);
+  const rovingKindIdx = activeKindIdx >= 0 ? activeKindIdx : 0;
+  const activeAccentIdx = ACCENTS.findIndex((item) => item.id === accent);
+  const rovingAccentIdx = activeAccentIdx >= 0 ? activeAccentIdx : 0;
+
+  const handleKindKeyDown = (idx: number, e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % CHANNEL_KINDS.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + CHANNEL_KINDS.length) % CHANNEL_KINDS.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = CHANNEL_KINDS.length - 1;
+    if (nextIdx < 0) return;
+    const next = CHANNEL_KINDS[nextIdx];
+    if (next) {
+      e.preventDefault();
+      setKind(next.id);
+      document.getElementById(kindOptionId(next.id))?.focus();
+    }
+  };
+
+  const handleAccentKeyDown = (idx: number, e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % ACCENTS.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + ACCENTS.length) % ACCENTS.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = ACCENTS.length - 1;
+    if (nextIdx < 0) return;
+    const next = ACCENTS[nextIdx];
+    if (next) {
+      e.preventDefault();
+      setAccent(next.id);
+      document.getElementById(accentOptionId(next.id))?.focus();
+    }
+  };
+
   return (
     <NativeLightDismissDialog open={open} onClose={onClose} ariaLabel={isEn ? 'New Dovet Channel' : '新建 Dovet 频道'}>
       <div className="dovet-dialog-shell">
@@ -153,22 +208,27 @@ export function DovetCreateChannelDialog({
             />
           </label>
           <div className="dovet-field">
-            <span className="dovet-field-label">{isEn ? 'Channel Kind' : '频道类型'}</span>
-            <div className="dovet-kind-pills">
-              {([
-                ['meeting', isEn ? 'Meeting' : '多 Agent 会议室'],
-                ['agent', isEn ? 'Agent' : '智能体专属'],
-                ['custom', isEn ? 'Custom' : '自定义互传'],
-              ] as const).map(([k, label]) => (
-                <button
-                  key={k}
-                  type="button"
-                  className={`dovet-kind-pill${kind === k ? ' active' : ''}`}
-                  onClick={() => setKind(k)}
-                >
-                  {label}
-                </button>
-              ))}
+            <span id={kindLabelId} className="dovet-field-label">{isEn ? 'Channel Kind' : '频道类型'}</span>
+            <div className="dovet-kind-pills" role="radiogroup" aria-labelledby={kindLabelId}>
+              {CHANNEL_KINDS.map((item, idx) => {
+                const selected = kind === item.id;
+                const label = isEn ? item.en : item.zh;
+                return (
+                  <button
+                    key={item.id}
+                    id={kindOptionId(item.id)}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    tabIndex={idx === rovingKindIdx ? 0 : -1}
+                    className={`dovet-kind-pill${selected ? ' active' : ''}`}
+                    onClick={() => setKind(item.id)}
+                    onKeyDown={(e) => handleKindKeyDown(idx, e)}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
             </div>
           </div>
           <label className="dovet-field">
@@ -181,19 +241,28 @@ export function DovetCreateChannelDialog({
             />
           </label>
           <div className="dovet-field">
-            <span className="dovet-field-label">{isEn ? 'Accent Color' : '频道标识色'}</span>
-            <div className="dovet-accent-row">
-              {ACCENTS.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={`dovet-accent-dot${accent === item.id ? ' active' : ''}`}
-                  style={{ '--dot-color': item.color } as React.CSSProperties}
-                  aria-label={item.label}
-                  title={item.label}
-                  onClick={() => setAccent(item.id)}
-                />
-              ))}
+            <span id={accentLabelId} className="dovet-field-label">{isEn ? 'Accent Color' : '频道标识色'}</span>
+            <div className="dovet-accent-row" role="radiogroup" aria-labelledby={accentLabelId}>
+              {ACCENTS.map((item, idx) => {
+                const selected = accent === item.id;
+                const label = isEn ? item.en : item.zh;
+                return (
+                  <button
+                    key={item.id}
+                    id={accentOptionId(item.id)}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    tabIndex={idx === rovingAccentIdx ? 0 : -1}
+                    className={`dovet-accent-dot${selected ? ' active' : ''}`}
+                    style={{ '--dot-color': item.color } as CSSProperties}
+                    aria-label={label}
+                    title={label}
+                    onClick={() => setAccent(item.id)}
+                    onKeyDown={(e) => handleAccentKeyDown(idx, e)}
+                  />
+                );
+              })}
             </div>
           </div>
           <footer className="dovet-dialog-foot">

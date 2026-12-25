@@ -7,6 +7,12 @@
 ## [Unreleased]
 
 - 加固四张诊断面板（`WindowsLiveDriverCard`、`DevicesAndNodesPage`、`AgentHubRunnerSidecarCard`、`PlatformDevicesPanel`）及对应桌面/平台请求封装（`desktopDriverClient.ts`、`platformGateway.ts`）：`fetchDesktopJson` 与桌面探测函数支持调用方 `AbortSignal` 并区分主动取消与超时；四张面板补齐单调请求序号守卫、`AbortController`/卸载清理与本地客户端 `sampledAt` 采样时间展示，瞬断或 HTTP 502 时保留上次已加载诊断与回执并展示行内错误横幅；`DevicesAndNodesPage` 为 Shizuku 控屏与 MediaSession 补齐 IPC 异常捕获、行内告警与旧截图延续标记；`AgentHubRunnerSidecarCard` 在缺失 `deviceId` 时省略空括号；`PlatformDevicesPanel` 撤销弹窗迁移至 `useNativeModalDialog` 并补齐 `aria-labelledby` 与卸载后静默抑制错误提示。
+- 为 Dovet 新建频道弹窗（`DovetCreateChannelDialog`）的频道类型与标识色选择器补齐 `role="radiogroup"` / `aria-labelledby` / `role="radio"` / `aria-checked`、漫游 `tabIndex`、`ArrowLeft`/`ArrowRight`/`Home`/`End` 键盘焦点切换与中英文双语色标名称；为输入框 Dovet 收件箱选择器（`DovetComposerPicker`）的频道切换器补齐 `role="tablist"` / `role="tab"` / `aria-selected` / `aria-controls` / `role="tabpanel"` / `aria-labelledby` 与方向键导航，并新增无障碍回归测试 `apps/web/test/a11y-dovet-pickers.test.ts`。
+- 修复远程桌面只读 `POST /v3/remote/runners/:id/desktop` 代理未透传客户端中止信号的问题（`apps/server/src/routes-agenthub-v3.ts`）：抽离共享 `withClientAbort` 辅助函数并在 `GET` 代理路径与只读桌面 `POST` 操作（`capture`、`screen_info`、`list_windows`、`clipboard_get`）复用，客户端断连时立即取消上游 `agentHubClient.proxyJson` 请求并释放连接；保留变更类 `POST`/`PUT`/`PATCH`（如 `input`、`focus_window`、`/queue`）上游自然完成语义并为全部分支补齐 `!res.writableEnded` 写响应守卫，同步保持 `x-osmat-no-compress: 1` 与 `Retry-After` 透传，新增回归测试 `apps/server/test/remote-desktop-proxy-abort.test.ts`。
+- 修复 `archivedSessionsStore`（`apps/web/src/state/archivedSessionsStore.ts`）在同账号作用域（`scope`）下切换网关源（`activeGatewayOrigin`）且旧网关归档补丁仍在途时，因 `sending` 锁按裸 `scope` 键控导致新网关冲刷被阻塞并返回 `noop`、待同步归档滞留本地的问题：改为按 `capKey`（`origin::scope`）键控在途锁，防止同作用域旧源迟到响应误删新源待发队列，并在旧请求释锁后自动排空当前活跃源待发项（补充网关切换、快速回切 `A -> B -> A` 与旧源失败隔离回归测试）。
+- 修复 AgentHub 远端审批在跨轮次/工作站重启复用 `approvalId` 及重试失败后的状态错乱问题：新增复合尝试键 `approvalAttemptKey`（含 `runnerId`、`hubSessionId`、`approvalId`、`hostGeneration`、`turnId`）、本地发送尝试元数据记录（`rememberApprovalCommandAttempt` / `clearApprovalCommandAttempts`）与带代次/轮次围栏的 `removeApproval`，同步接入流帧回执/事件清理、`mergeGlobalPendingApprovals` 指令合并（对缺失 `turn`/`host_generation` 的历史成功回执与 SSE `receipt` 均采用一致的 `isFenceConfirmed` 确认规则，不可确认时不删当前轮次待审批、以权威快照为准）、`useVisibleApprovals`、`useAgentHubActions`（幂等锁、指令 ID、尝试记录与移除）及 `AgentHubMainStage`/`AgentHubApprovalCard`（兼容省略 `turn_id`/`host_generation` 的旧版 Runner 帧，无 `hub_session_id` 时仅清理唯一匹配）；为审批 `decision` 附带 `clientCmdId` 并改用值与指令 ID 比较，消除快照刷新将重试等待态误重置回失败态的问题，补充 `apps/web/test/approval-attempt-fencing.test.ts` 回归测试。
+- 修复 Windows 桌面端退出期重启丢实例与退出过程误开窗/显窗竞态：`SingleInstanceServer` 新增 `shutdown()`，在 `request_app_quit()` 开头（及 `ExitRequested`/`Exit` 兜底）同步关闭 `127.0.0.1:4392` 监听并拒绝继续回复 `OSMAT_ACK`（释放全局单实例锁后再执行 `shutdown()`/`join()` 避免与 `QUIT` 回调循环等待）；`open_or_focus_main_window`、1200ms 兜底定时器与 `osmat_first_frame_ready` 在 `QUIT_REQUESTED` 置位后立即短路不再建窗或显窗，并补齐 `PENDING_RESTORE_MAXIMIZED` 事件守卫回归测试。
+- 统一工具 Schema Token 估算与会话级提示词同步：在 `@osmat/harness` 新增并导出同构 `estimateToolSchemasTokens` 供 `contextMeter`、`prepareCheckpoint` 与 `compileThreeTierSystemPrompt` 共用，在 `@osmat/protocol` 的 `CompiledSystemPrompt` 与 `CompactionPayload` 新增可选 `toolSchemaTokens` 字段（保持 `totalTokens` 仅计三层文本向后兼容，并在压缩记录中显式落盘已计入的工具 Schema Token）；在 `agent-loop.ts`、`routes-product-runtime.ts` 与 `productSseClient.ts` 传入 `toolSchemas: activeTools`（`stageCompaction` 同步传入 `tools: activeTools`）；Web 端 `ComposerContextRing` 将 `toolSchemaTokens` 纳入 `System & Tools` 并仅从 `tokensAfter` 扣除压缩记录实际落盘的 `compaction.toolSchemaTokens` 以兼容历史旧压缩记录，抽离 `useCompiledPromptSync` 在切换会话与重置网关地址时立即清空旧提示词并按序作废在途编译，在 `bootstrapped` 后无需打开提示词侧栏即可防抖水合活跃会话，并在 `productRunStreamProcessor` 为 `prompt_compiled` 增加 `ctx.sid === activeSessionIdRef.current` 守卫防止后台会话串台。
 
 ### 2026-12-25 · 合并审查批次
 
@@ -84,7 +90,6 @@
 - 数据目录写成 8.3 短名或 `subst` 盘符时，也能认出真实路径下的文件。
 - 拒绝上传 `AppData` 下的 gcloud、GitHub CLI、Windows 凭据，以及 Chrome、Edge、Firefox 等浏览器的用户数据。
 - `osmat_control.rs` 是 Osmat 在 `vendor/agenthub` 内的专有文件，上游没有；`agenthub-compat.json` 只更新校验值，上游提交不变。
->>>>>>> origin/main
 
 ### 2026-12-25 · 工作区记忆与手机梦游
 
@@ -113,7 +118,6 @@
 
 - `vendor/agenthub` 升级到上游 `65c675a6`（`2.8.81`）：随包 Runner 新增 Windows 桌面 H.264 推流（DXGI 截屏、码率与分辨率自适应、输入执行回执），配合新版网关后远程操控不再逐帧拉取 JPEG；同时带入上游 `2.8.80`、`2.8.81` 的会话与状态修复，以及单窗口截图卡住时无法松键或断开、重发冲突命令拒绝回执时断线的修复。Osmat 独有的 Codex 控制注入、命令输出合并和会话分段识别均保留。
 - 适配新版共享核心：历史消息按原始 ID 与实时更新合并，界面 ID 仍带会话前缀，时间与耗时不受影响，重复 ID 的消息各自显示正确时间（`apps/web/src/lib/agenthubRemoteFold.ts`、`remoteHistoryIds.ts`）；会话 ID 缺失或为空的回执或回合结束事件仍会触发历史核对（`apps/web/src/lib/remoteStreamGuard.ts`、`apps/web/src/state/agentHubPreload.ts`）。
->>>>>>> origin/main
 
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
