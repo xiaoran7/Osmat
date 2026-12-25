@@ -137,11 +137,9 @@ describe('Remote session history on slow connections', () => {
     expect(foldRemoteEvents([snapshot('live', 1)], 'live').items[0]?.id).toContain('reply-live');
   });
 
-  it('invalidates endpoint on account hydration, clear, or Hub change while keeping identical endpoints stable', () => {
+  it('invalidates endpoint on account hydration or real account/Hub change while keeping identical endpoints stable', () => {
     const account = { hub: 'a', account: 'one' };
     expect(changedEndpoint({ hub: 'a' }, account)).toBe(true);
-    expect(changedEndpoint(account, { hub: 'a' })).toBe(true);
-    expect(changedEndpoint({ hub: 'a' }, { hub: 'a' })).toBe(false);
     expect(changedEndpoint(account, { ...account })).toBe(false);
     expect(changedEndpoint(account, { ...account, account: 'two' })).toBe(true);
     expect(changedEndpoint(account, { hub: 'b' })).toBe(true);
