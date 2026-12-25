@@ -136,6 +136,8 @@ export interface ClaimReceiptCheck {
 }
 
 export interface SessionTreeEntry {
+  /** Original workspace for dream evidence. null excludes this turn from future consolidation. */
+  memoryWorkspace?: string | null;
   id: string;
   parentId: string | null;
   timestamp: string;

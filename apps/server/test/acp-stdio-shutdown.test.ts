@@ -1,5 +1,5 @@
-import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -427,21 +427,14 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
   ])(
     'keeps the event loop alive until shutdownTimeoutMs and exits with $expectedCode on real $signal when dispose() hangs',
     async ({ signal, expectedCode }) => {
-      const root = makeTempDir('osmat-acp-real-signal-');
       const serverDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-      const distHelperPath = join(serverDir, 'dist', 'acp-session-helpers.js');
-      const srcHelperPath = join(serverDir, 'src', 'acp-session-helpers.ts');
-      if (!existsSync(distHelperPath) || statSync(srcHelperPath).mtimeMs > statSync(distHelperPath).mtimeMs) {
-        const tscBin = resolve(serverDir, '../../node_modules/typescript/bin/tsc');
-        execFileSync(process.execPath, [tscBin, '-b', serverDir], { stdio: 'pipe' });
-      }
-      const helperUrl = pathToFileURL(distHelperPath).href;
-
+      const moduleUrl = pathToFileURL(join(serverDir, 'dist/acp-session-helpers.js')).href;
+      const root = makeTempDir('osmat-acp-real-signal-');
       const runnerScript = join(root, 'runner.mjs');
       writeFileSync(
         runnerScript,
         [
-          `import { attachAcpStdioServer } from ${JSON.stringify(helperUrl)};`,
+          `import { attachAcpStdioServer } from ${JSON.stringify(moduleUrl)};`,
           'attachAcpStdioServer(',
           '  {',
           '    handleRpcLine: async () => [],',
@@ -458,6 +451,7 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
       );
 
       const child = spawn(process.execPath, [runnerScript], {
+        cwd: serverDir,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       if (child.pid) spawnedPids.add(child.pid);
