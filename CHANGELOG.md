@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `ComposerContextRing` 上下文占比计算中 `foldOnly: true` 折叠检查点归零工具 Token、全量压缩丢弃保留区间工具 Token 及高记忆占比重复计入的问题（`apps/web/src/components/ComposerContextRing.tsx`）：回溯压缩边界时跳过 `foldOnly: true` 条目，全量压缩含 `tokensAfter` 时按 `[firstKeptIdx, latestCompactionIdx)` 结合 `editsByTarget` 将保留工具 Token 从 `compactedBaseTokens` 重分配至 `tools`，并移除系统提示扣除记忆的 40% 上限改为按 `compiledTotal` 钳制使 `system + memory` 等于 `compiledTotal + toolSchemaTokens`，同步更新与补充 `apps/web/test/composer-context-ring.test.ts` 回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

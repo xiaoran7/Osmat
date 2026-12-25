@@ -105,8 +105,137 @@ describe('ComposerContextRing fold/compaction math and usage separation', () => 
 
     const summary = computeContextUsageBreakdown(store, '');
     expect(summary.segments.find((s) => s.id === 'memory')!.tokens).toBe(1000);
-    expect(summary.segments.find((s) => s.id === 'system')!.tokens).toBe(1200);
+    expect(summary.segments.find((s) => s.id === 'system')!.tokens).toBe(1000);
     expect(summary.segments.find((s) => s.id === 'messages')!.tokens).toBe(1500);
+    expect(summary.usedTokens).toBe(3500);
+  });
+
+  it('skips foldOnly compaction entries and preserves tool tokens with context_edit applied', () => {
+    const foldedSummary = '[Folded exec_shell]';
+    const foldOnlyCompaction: CompactionPayload = {
+      trigger: 'threshold', goal: 'Fold old outputs', constraints: [], done: [], inProgress: [],
+      keyDecisions: [], nextSteps: [], readFiles: [], modifiedFiles: [],
+      tokensBefore: 4200, tokensAfter: 2200, firstKeptEntryId: 'u1', foldOnly: true,
+    };
+    const entries: SessionTreeEntry[] = [
+      { id: 'u1', parentId: null, timestamp: '2026-12-25T00:00:00Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'Check logs', tokenEstimate: 20 },
+      { id: 't1', parentId: 'u1', timestamp: '2026-12-25T00:00:01Z', kind: 'tool_result', harnessMode: 'pi-sovereign', toolName: 'exec_shell', content: 'X'.repeat(2000), tokenEstimate: 500 },
+      { id: 't2', parentId: 't1', timestamp: '2026-12-25T00:00:02Z', kind: 'tool_result', harnessMode: 'pi-sovereign', toolName: 'read_file', content: 'Y'.repeat(300), tokenEstimate: 98 },
+      {
+        id: 'ce1', parentId: 't2', timestamp: '2026-12-25T00:00:03Z', kind: 'context_edit', harnessMode: 'pi-sovereign',
+        contextEdit: { targetEntryId: 't1', action: 'fold', foldedSummary, savedTokens: 495 }, tokenEstimate: 0,
+      },
+      {
+        id: 'c1', parentId: 'ce1', timestamp: '2026-12-25T00:00:04Z', kind: 'compaction', harnessMode: 'pi-sovereign',
+        content: 'Fold checkpoint', compaction: foldOnlyCompaction,
+      },
+    ];
+
+    const summary = computeContextUsageBreakdown(makeStore({
+      compiledPrompt: {
+        layers: [], combinedText: '', systemBlocks: [], totalTokens: 2000, stablePrefixHash: 'h-fold',
+        cachePrefixPreserved: true, compiledAt: '2026-12-25T00:00:00Z', activeSkillIds: [], activeToolNames: [],
+      },
+      activeSession: { sessionId: 'sess-fold-only', title: 'Fold Only', entries, activeLeafId: 'c1', todos: [] } as never,
+    }), '');
+
+    const expectedFoldedTokens = Math.ceil(foldedSummary.length / 3.8);
+    expect(summary.segments.find((s) => s.id === 'tools')!.tokens).toBe(expectedFoldedTokens + 98);
+    expect(summary.segments.find((s) => s.id === 'messages')!.tokens).toBe(20);
+  });
+
+  it('reallocates kept tool tokens from compactedBaseTokens on full compaction with tokensAfter', () => {
+    const compiledPrompt = {
+      layers: [], combinedText: '', systemBlocks: [], totalTokens: 2000, stablePrefixHash: 'h-kept',
+      cachePrefixPreserved: true, compiledAt: '2026-12-25T00:00:00Z', activeSkillIds: [], activeToolNames: [],
+    };
+    const compaction: CompactionPayload = {
+      trigger: 'threshold', goal: 'Continue work', constraints: [], done: ['Done'], inProgress: [],
+      keyDecisions: [], nextSteps: [], readFiles: [], modifiedFiles: [],
+      tokensBefore: 6000, tokensAfter: 3000, firstKeptEntryId: 'u2',
+    };
+    const baseEntries: SessionTreeEntry[] = [
+      { id: 'u1', parentId: null, timestamp: '2026-12-25T00:00:00Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'Old', tokenEstimate: 400 },
+      { id: 'u2', parentId: 'u1', timestamp: '2026-12-25T00:01:00Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'Kept prompt', tokenEstimate: 50 },
+      { id: 'tc1', parentId: 'u2', timestamp: '2026-12-25T00:01:01Z', kind: 'tool_call', harnessMode: 'pi-sovereign', toolName: 'read_file', content: '', tokenEstimate: 40 },
+      { id: 'tr1', parentId: 'tc1', timestamp: '2026-12-25T00:01:02Z', kind: 'tool_result', harnessMode: 'pi-sovereign', toolName: 'read_file', content: 'Body', tokenEstimate: 260 },
+      { id: 'c1', parentId: 'tr1', timestamp: '2026-12-25T00:01:03Z', kind: 'compaction', harnessMode: 'pi-sovereign', content: 'Summary', compaction },
+      { id: 'u3', parentId: 'c1', timestamp: '2026-12-25T00:02:00Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'Next', tokenEstimate: 30 },
+    ];
+
+    const summary = computeContextUsageBreakdown(makeStore({
+      compiledPrompt,
+      activeSession: { sessionId: 'sess-kept-tools', title: 'Kept Tools', entries: baseEntries, activeLeafId: 'u3', todos: [] } as never,
+    }), '');
+
+    // compactedBaseTokens = 3000 - 2000 = 1000; kept tools = 40 + 260 = 300 -> messages = 700 + 30, tools = 300
+    expect(summary.segments.find((s) => s.id === 'tools')!.tokens).toBe(300);
+    expect(summary.segments.find((s) => s.id === 'messages')!.tokens).toBe(730);
+    expect(summary.usedTokens).toBe(3030);
+
+    // Post-compaction context_edit omitting a kept tool entry reduces reallocated toolsTokens
+    const withPostEdit: SessionTreeEntry[] = [
+      ...baseEntries,
+      {
+        id: 'ce_post', parentId: 'u3', timestamp: '2026-12-25T00:02:01Z', kind: 'context_edit', harnessMode: 'pi-sovereign',
+        contextEdit: { targetEntryId: 'tr1', action: 'omit', savedTokens: 260 }, tokenEstimate: 0,
+      },
+    ];
+    const editedSummary = computeContextUsageBreakdown(makeStore({
+      compiledPrompt,
+      activeSession: { sessionId: 'sess-kept-edit', title: 'Kept Edit', entries: withPostEdit, activeLeafId: 'ce_post', todos: [] } as never,
+    }), '');
+    expect(editedSummary.segments.find((s) => s.id === 'tools')!.tokens).toBe(40);
+    expect(editedSummary.segments.find((s) => s.id === 'messages')!.tokens).toBe(990);
+    expect(editedSummary.usedTokens).toBe(3030);
+
+    // Unknown firstKeptEntryId falls back to latestCompactionIdx + 1 with zero kept tool reallocation
+    const unknownKeptEntries: SessionTreeEntry[] = [
+      ...baseEntries.slice(0, 4),
+      {
+        ...baseEntries[4]!,
+        compaction: { ...compaction, firstKeptEntryId: 'missing-id' },
+      },
+      baseEntries[5]!,
+    ];
+    const unknownKeptSummary = computeContextUsageBreakdown(makeStore({
+      compiledPrompt,
+      activeSession: { sessionId: 'sess-unknown-kept', title: 'Unknown Kept', entries: unknownKeptEntries, activeLeafId: 'u3', todos: [] } as never,
+    }), '');
+    expect(unknownKeptSummary.segments.find((s) => s.id === 'tools')!.tokens).toBe(0);
+    expect(unknownKeptSummary.segments.find((s) => s.id === 'messages')!.tokens).toBe(1030);
+  });
+
+  it('clamps memory deduction to compiledTotal without a 40% cap for high-memory prompts', () => {
+    const compiledPrompt = {
+      layers: [], combinedText: '', systemBlocks: [], totalTokens: 2000, toolSchemaTokens: 400,
+      stablePrefixHash: 'h-mem', cachePrefixPreserved: true, compiledAt: '2026-12-25T00:00:00Z',
+      activeSkillIds: [], activeToolNames: [],
+    };
+
+    // memoryTokens = ceil(4500 / 3) = 1500 (> 40% of 2000, <= 2000)
+    const highMemory = computeContextUsageBreakdown(makeStore({
+      memory: { memoryEntries: [], userEntries: [], memoryChars: 4500, memoryLimit: 6000, userChars: 0, userLimit: 1375, updatedAt: '' },
+      compiledPrompt,
+    }), '');
+    const highSys = highMemory.segments.find((s) => s.id === 'system')!.tokens;
+    const highMem = highMemory.segments.find((s) => s.id === 'memory')!.tokens;
+    expect(highMem).toBe(1500);
+    expect(highSys).toBe(900);
+    expect(highSys + highMem).toBe(2400);
+    expect(highMemory.usedTokens).toBe(2400);
+
+    // memoryTokens = ceil(9000 / 3) = 3000 (> 100% of compiledTotal = 2000)
+    const overflowMemory = computeContextUsageBreakdown(makeStore({
+      memory: { memoryEntries: [], userEntries: [], memoryChars: 9000, memoryLimit: 10000, userChars: 0, userLimit: 1375, updatedAt: '' },
+      compiledPrompt,
+    }), '');
+    const overSys = overflowMemory.segments.find((s) => s.id === 'system')!.tokens;
+    const overMem = overflowMemory.segments.find((s) => s.id === 'memory')!.tokens;
+    expect(overMem).toBe(2000);
+    expect(overSys).toBe(400);
+    expect(overSys + overMem).toBe(2400);
+    expect(overflowMemory.usedTokens).toBe(2400);
   });
 
   it('keeps live compaction_done totals identical to cold session reload and respects firstKeptEntryId', () => {

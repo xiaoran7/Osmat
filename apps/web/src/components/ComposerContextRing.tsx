@@ -68,17 +68,19 @@ function computeBaseSessionContext(store: OsmatProductStore): BaseSessionContext
   const compiledTotal = store.compiledPrompt?.totalTokens ?? 0;
   const toolSchemaTokens = store.compiledPrompt?.toolSchemaTokens ?? 0;
   const enabledSkillCount = (store.skills ?? []).filter((s) => s.enabled).length;
+  const effectiveMemoryTokens = compiledTotal > 0 ? Math.min(memoryTokens, compiledTotal) : memoryTokens;
   const systemPromptTokens = compiledTotal > 0
-    ? Math.max(400, compiledTotal - Math.min(memoryTokens, Math.round(compiledTotal * 0.4)))
+    ? Math.max(0, compiledTotal - effectiveMemoryTokens)
     : Math.max(1_200, 1_400 + enabledSkillCount * 140);
   const systemTokens = systemPromptTokens + toolSchemaTokens;
 
   const entries = getSessionActiveBranchEntries(store.activeSession?.entries ?? [], store.activeSession?.activeLeafId);
   let startIndex = 0;
+  let keptRangeStart = -1;
   let compactedBaseTokens = 0;
   let latestCompactionIdx = -1;
   for (let i = entries.length - 1; i >= 0; i -= 1) {
-    if (entries[i]?.kind === 'compaction') {
+    if (entries[i]?.kind === 'compaction' && !entries[i]?.compaction?.foldOnly) {
       latestCompactionIdx = i;
       break;
     }
@@ -93,7 +95,7 @@ function computeBaseSessionContext(store: OsmatProductStore): BaseSessionContext
         ? compactionEntry.compaction.toolSchemaTokens
         : 0;
     const promptBaseTokens =
-      (compiledTotal > 0 ? compiledTotal : systemPromptTokens + memoryTokens) + recordedSchemaTokens;
+      (compiledTotal > 0 ? compiledTotal : systemPromptTokens + effectiveMemoryTokens) + recordedSchemaTokens;
     const tokensAfter = compactionEntry.compaction?.tokensAfter;
     const hasValidTokensAfter = typeof tokensAfter === 'number' && Number.isFinite(tokensAfter) && tokensAfter > 0;
     const firstKeptId = compactionEntry.compaction?.firstKeptEntryId ?? null;
@@ -101,6 +103,9 @@ function computeBaseSessionContext(store: OsmatProductStore): BaseSessionContext
 
     if (hasValidTokensAfter) {
       compactedBaseTokens = Math.max(0, tokensAfter - promptBaseTokens);
+      if (firstKeptIdx >= 0 && firstKeptIdx < latestCompactionIdx) {
+        keptRangeStart = firstKeptIdx;
+      }
       startIndex = firstKeptIdx > latestCompactionIdx ? firstKeptIdx : latestCompactionIdx + 1;
     } else {
       compactedBaseTokens =
@@ -111,8 +116,9 @@ function computeBaseSessionContext(store: OsmatProductStore): BaseSessionContext
     }
   }
 
+  const editScanStart = keptRangeStart >= 0 ? keptRangeStart : startIndex;
   let editsByTarget: Map<string, ContextEditPayload> | null = null;
-  for (let i = startIndex; i < entries.length; i += 1) {
+  for (let i = editScanStart; i < entries.length; i += 1) {
     const entry = entries[i];
     if (entry?.kind === 'context_edit' && entry.contextEdit) {
       if (!editsByTarget) editsByTarget = new Map();
@@ -128,20 +134,37 @@ function computeBaseSessionContext(store: OsmatProductStore): BaseSessionContext
         (entry.toolInput ? estimateTextTokens(JSON.stringify(entry.toolInput)) : 0) +
         (entry.kind !== 'assistant' ? (entry.images?.length ?? 0) * ESTIMATED_TOKENS_PER_IMAGE : 0);
 
-  let messagesTokens = compactedBaseTokens;
+  const estimateActiveEntry = (entry: SessionTreeEntry): number => {
+    const edit = editsByTarget?.get(entry.id);
+    if (edit?.action === 'omit') return 0;
+    if (edit?.action === 'fold') {
+      return edit.foldedSummary !== undefined
+        ? estimateTextTokens(edit.foldedSummary)
+        : edit.savedTokens > 0
+          ? Math.max(16, estimateEntry(entry) - Math.max(0, edit.savedTokens))
+          : estimateTextTokens('[context folded]');
+    }
+    return estimateEntry(entry);
+  };
+
   let toolsTokens = 0;
+  if (keptRangeStart >= 0) {
+    let keptToolsTokens = 0;
+    for (let i = keptRangeStart; i < latestCompactionIdx; i += 1) {
+      const entry = entries[i];
+      if (!entry || (entry.kind !== 'tool_call' && entry.kind !== 'tool_result')) continue;
+      keptToolsTokens += estimateActiveEntry(entry);
+    }
+    const reallocatedTools = Math.min(compactedBaseTokens, keptToolsTokens);
+    compactedBaseTokens -= reallocatedTools;
+    toolsTokens += reallocatedTools;
+  }
+
+  let messagesTokens = compactedBaseTokens;
   for (let i = startIndex; i < entries.length; i += 1) {
     const entry = entries[i];
     if (!entry || entry.kind === 'context_edit' || entry.kind === 'compaction') continue;
-    const edit = editsByTarget?.get(entry.id);
-    if (edit?.action === 'omit') continue;
-    const est = edit?.action === 'fold'
-      ? (edit.foldedSummary !== undefined
-          ? estimateTextTokens(edit.foldedSummary)
-          : (edit.savedTokens > 0
-              ? Math.max(16, estimateEntry(entry) - Math.max(0, edit.savedTokens))
-              : estimateTextTokens('[context folded]')))
-      : estimateEntry(entry);
+    const est = estimateActiveEntry(entry);
     if (entry.kind === 'tool_call' || entry.kind === 'tool_result') {
       toolsTokens += est;
     } else if (entry.kind === 'user' || entry.kind === 'assistant') {
@@ -153,7 +176,7 @@ function computeBaseSessionContext(store: OsmatProductStore): BaseSessionContext
     maxTokens,
     modelLabel,
     systemTokens,
-    memoryTokens,
+    memoryTokens: effectiveMemoryTokens,
     messagesTokens,
     toolsTokens,
   };
