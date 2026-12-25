@@ -490,6 +490,32 @@ export function evaluateToolApprovalRequirement(params: {
     };
   }
 
+  if (call.name === 'schedule_manage' && policy !== 'full' && ['create', 'update', 'delete', 'run'].includes(String(call.input.action))) {
+    return {
+      code: 'SCHEDULE_TASK_APPROVAL',
+      risk: 'high',
+      reason: `Confirm unattended task "${String(call.input.name ?? call.input.id ?? '')}" (${String(call.input.schedule ?? call.input.action)}): ${String(call.input.prompt ?? '').slice(0, 120)}`,
+    };
+  }
+
+  if (call.name === 'team' && policy !== 'full' && call.input.action === 'spawn') {
+    return {
+      code: 'TEAM_MEMBER_APPROVAL',
+      risk: 'high',
+      reason: `Confirm background team member "${String(call.input.name ?? '')}": ${String(call.input.task ?? '').slice(0, 120)}`,
+    };
+  }
+
+  // Cards run unattended, and with automatic runs on an added card starts at once.
+  if (call.name === 'board' && policy !== 'full' && call.input.action !== 'list') {
+    const cards = Array.isArray(call.input.cards) ? call.input.cards.map((card) => String(card?.title ?? '')).join(', ') : '';
+    return {
+      code: 'BOARD_CARD_APPROVAL',
+      risk: 'high',
+      reason: `Confirm task board ${String(call.input.action)}: ${(cards || String(call.input.text ?? call.input.title ?? call.input.id ?? '')).slice(0, 160)}`,
+    };
+  }
+
   if (policy === 'strict' && STRICT_APPROVAL_TOOLS.has(call.name)) {
     const target =
       typeof call.input.path === 'string'
