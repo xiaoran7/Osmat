@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `AgentHubGatewayClient.sendUpstream`（`apps/server/src/agenthub-client.ts`）在 `fetchImpl` 分支为 SSE 请求注入 `Connection: close` 导致 Node 24 undici 将 Tailnet SSE 流中意外断连静默转为正常 EOF 而跳过路由冷却的问题：改为仅在 `forceFreshSocket && !isSse` 时附加 `Connection: close`（保持 `requestViaFreshNodeHttp` 与 `proxySseStream` 错误驱动冷却逻辑不变），并在 `apps/server/test/agenthub-tailnet-sse-failover.test.ts` 补齐不发送 `Connection: close` 的回归断言。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
