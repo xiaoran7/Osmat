@@ -5,6 +5,7 @@ import type {
   CodemodePresetId,
   CodemodeToolSpec
 } from '@osmat/protocol';
+import { stableJson } from './agent-tools.js';
 import { getPresetCodemodeSource } from './codemode-custom.js';
 
 const DEFAULT_CODEMODE_TOOLS: readonly CodemodeToolSpec[] = [
@@ -171,7 +172,7 @@ export function findClosestToolSuggestion(unknownProp: string, knownTools: strin
   return bestName;
 }
 
-export interface PriorJournalSeed { seq: number; toolName: string; result: unknown; resultPreview: string; }
+export interface PriorJournalSeed { seq: number; toolName: string; argsKey?: string; result: unknown; resultPreview: string; }
 export type ToolHandlerMap = Record<string, (args: Record<string, unknown>) => { result: unknown; durationMs: number }>;
 
 export function createGuardedToolsProxy(
@@ -198,7 +199,7 @@ export function createGuardedToolsProxy(
         const seq = ++seqCounter;
         const argsPreview = JSON.stringify(rawArgs);
         const cached = priorJournal?.get(seq);
-        if (cached && cached.toolName === prop) {
+        if (cached && cached.toolName === prop && (cached.argsKey === undefined || cached.argsKey === stableJson(rawArgs))) {
           journalOut.push({
             seq, toolName: prop, argsPreview, replayedFromJournal: true,
             replaySafety: spec.replaySafety, durationMs: 0.4, resultPreview: cached.resultPreview
@@ -368,25 +369,41 @@ export function executeCodemodePreset(
   if (options?.simulateCrashReplay) {
     const dryJournal: CodemodeJournalEntry[] = [];
     const seedResults = new Map<number, unknown>();
+    const seedArgsKeys = new Map<number, string>();
+    const specByName = new Map(specs.map((s) => [s.name, s]));
+    const dryBoundaryErr = new Error('Codemode dry pass stopped before unsafe tool.');
+    let dryStoppedBeforeUnsafe = false;
     let seedSeq = 0;
     const recordingHandlers: ToolHandlerMap = {};
     for (const [name, fn] of Object.entries(buildDefaultCodemodeHandlers())) {
+      const isUnsafe = specByName.get(name)?.replaySafety === 'unsafe';
       recordingHandlers[name] = (args) => {
+        if (dryStoppedBeforeUnsafe || isUnsafe) {
+          dryStoppedBeforeUnsafe = true;
+          throw dryBoundaryErr;
+        }
         seedSeq += 1;
         const out = fn(args);
+        seedArgsKeys.set(seedSeq, stableJson(args));
         seedResults.set(seedSeq, out.result);
         return out;
       };
     }
-    executePresetBody(presetId, createGuardedToolsProxy(specs, recordingHandlers, dryJournal));
-    const checkpointLimit = Math.max(1, dryJournal.length - 1);
-    priorJournal = new Map<number, PriorJournalSeed>();
-    for (const entry of dryJournal) {
-      if (entry.seq <= checkpointLimit) {
-        priorJournal.set(entry.seq, {
-          seq: entry.seq, toolName: entry.toolName,
-          result: seedResults.get(entry.seq), resultPreview: entry.resultPreview
-        });
+    try {
+      executePresetBody(presetId, createGuardedToolsProxy(specs, recordingHandlers, dryJournal));
+    } catch (err) {
+      if (err !== dryBoundaryErr) throw err;
+    }
+    if (dryJournal.length > 0) {
+      const checkpointLimit = dryStoppedBeforeUnsafe ? dryJournal.length : Math.max(1, dryJournal.length - 1);
+      priorJournal = new Map<number, PriorJournalSeed>();
+      for (const entry of dryJournal) {
+        if (entry.seq <= checkpointLimit) {
+          priorJournal.set(entry.seq, {
+            seq: entry.seq, toolName: entry.toolName, argsKey: seedArgsKeys.get(entry.seq),
+            result: seedResults.get(entry.seq), resultPreview: entry.resultPreview
+          });
+        }
       }
     }
   }
