@@ -76,7 +76,7 @@ export function SettingsUsagePanel({
           <SettingsSection title={isEn ? 'Multi-Workstation Analytics' : '多机工作站真实用量'}>
             <div className="settings-inline-pad">
               <Suspense fallback={<div className="osmat-skeleton-card" style={{ height: 220 }} />}>
-                <AgentHubInsightsPanel runners={runners} onToast={store.pushToast} />
+                <AgentHubInsightsPanel key={agentHub?.endpointKey ?? 'none'} runners={runners} onToast={store.pushToast} />
               </Suspense>
             </div>
           </SettingsSection>

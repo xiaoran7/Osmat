@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.SharedPreferences
 import androidx.core.app.NotificationCompat
 import dev.tanner.osmat.keepalive.OsmatNotificationHelper
+import dev.tanner.osmat.keepalive.matchesAgentHubSessionKey
 import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
 import org.junit.Before
 import org.junit.Test
@@ -240,10 +241,58 @@ class AgentHubFcmPayloadHandlerTest {
     }
 
     @Test
-    fun `handleIncoming gates onRemotePushFinished behind allowed, eventId dedup, and duplicateCompletion`() {
+    fun `matchesAgentHubSessionKey matches runnerless and runner-qualified symmetrically without cross-runner collisions`() {
+        assertTrue(matchesAgentHubSessionKey("sess_1", "  sess_1  "))
+        assertTrue(matchesAgentHubSessionKey("ah:pc-1::hub-1", "ah:pc-1::hub-1"))
+        assertTrue(matchesAgentHubSessionKey("ah::hub-1", "ah:pc-1::hub-1"))
+        assertTrue(matchesAgentHubSessionKey("ah:pc-1::hub-1", "ah::hub-1"))
+        assertTrue(matchesAgentHubSessionKey("ah::hub-1", "ah::hub-1"))
+        assertTrue(matchesAgentHubSessionKey("  ah::hub-1  ", "  ah:pc-1::hub-1  "))
+
+        assertFalse(matchesAgentHubSessionKey("ah:pc-1::hub-1", "ah:pc-2::hub-1"))
+        assertFalse(matchesAgentHubSessionKey("ah:pc-1::hub-1", "ah::hub-2"))
+        assertFalse(matchesAgentHubSessionKey("ah::hub-1", "hub-1"))
+        assertFalse(matchesAgentHubSessionKey("ah::", "ah::"))
+        assertFalse(matchesAgentHubSessionKey("ah::", "ah:pc-1::hub-1"))
+        assertFalse(matchesAgentHubSessionKey("ah:pc-1::", "ah:pc-1::"))
+        assertFalse(matchesAgentHubSessionKey("ah:", "ah:"))
+        assertFalse(matchesAgentHubSessionKey("", ""))
+        assertFalse(matchesAgentHubSessionKey(null, "ah::hub-1"))
+    }
+
+    @Test
+    fun `duplicateCompletion deduplicates across runnerless and runner-qualified keys while isolating distinct runners`() {
+        // Runner-qualified named turn followed by runnerless named turn & blank turn
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion("ah:pc-1::hub-1", "turn-1", nowMs = 10_000L))
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion("ah::hub-1", "turn-1", nowMs = 10_200L))
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion("ah::hub-1", "", sentAtMs = 10_100L, nowMs = 10_300L))
+        // Distinct explicit runner with the same hubSessionId is isolated
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion("ah:pc-2::hub-1", "turn-1", nowMs = 10_400L))
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion("ah:pc-2::hub-1", "turn-2", nowMs = 10_500L))
+
+        AgentHubFcmPayloadHandler.clearDedupCacheForTest()
+
+        // Runnerless named turn followed by runner-qualified named turn
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion("ah::hub-2", "turn-a", nowMs = 20_000L))
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion("ah:pc-1::hub-2", "turn-a", nowMs = 20_500L))
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion("ah:pc-1::hub-2", "", sentAtMs = 20_100L, nowMs = 20_600L))
+
+        AgentHubFcmPayloadHandler.clearDedupCacheForTest()
+
+        // Runnerless blank turn followed by runner-qualified named turn within skew window
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion("ah::hub-3", "", sentAtMs = 31_000L, nowMs = 30_000L))
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion("ah:pc-1::hub-3", "turn-x", sentAtMs = null, nowMs = 31_500L))
+        // Next distinct turn is allowed
+        assertFalse(AgentHubFcmPayloadHandler.duplicateCompletion("ah:pc-1::hub-3", "turn-y", sentAtMs = null, nowMs = 32_000L))
+    }
+
+    @Test
+    fun `handleIncoming cleans up remote state before mute exit while keeping eventId and duplicateCompletion gates`() {
         val prefs = TestInMemoryPrefs()
         val ctx = TestPrefsContext(prefs)
         val evicted = mutableListOf<Triple<String, String, Long>>()
+        var deliveredCount = 0
+        var soundCount = 0
         val basePayload = mapOf(
             "type" to "reply",
             "event_id" to "evt-reply-1",
@@ -253,7 +302,7 @@ class AgentHubFcmPayloadHandlerTest {
             "body" to "Done",
         )
 
-        // 1. Reply alerts disabled (!allowed) -> must NOT evict active monitor entry
+        // 1. Reply alerts muted (!allowed) -> still evicts active monitor entry once, suppresses delivery & sound, returns false
         OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = false, approvals = true)
         assertFalse(
             AgentHubFcmPayloadHandler.handleIncoming(
@@ -261,41 +310,195 @@ class AgentHubFcmPayloadHandlerTest {
                 data = basePayload,
                 sentAtMs = 10_000L,
                 onRemotePushFinished = { k, t, s -> evicted.add(Triple(k, t, s)) },
+                deliverNotification = { _, _, _, _, _, _, _ -> deliveredCount++; true },
+                playAlertSound = { soundCount++; true },
             ),
         )
-        assertTrue(evicted.isEmpty())
-
-        // 2. Re-enable reply alerts -> valid push passes all gates and invokes onRemotePushFinished once
-        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = true, approvals = true)
-        AgentHubFcmPayloadHandler.handleIncoming(
-            context = ctx,
-            data = basePayload,
-            sentAtMs = 10_000L,
-            onRemotePushFinished = { k, t, s -> evicted.add(Triple(k, t, s)) },
-        )
         assertEquals(listOf(Triple("ah:pc-1::hub-1", "turn-1", 10_000L)), evicted)
+        assertEquals(0, deliveredCount)
+        assertEquals(0, soundCount)
 
-        // 3. Replayed event_id -> blocked by shouldDropDuplicate, must NOT call onRemotePushFinished again
+        // 2. Replayed event_id (even after re-enabling reply alerts) -> blocked by shouldDropDuplicate
+        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = true, approvals = true)
         assertFalse(
             AgentHubFcmPayloadHandler.handleIncoming(
                 context = ctx,
                 data = basePayload,
                 sentAtMs = 10_000L,
                 onRemotePushFinished = { k, t, s -> evicted.add(Triple(k, t, s)) },
+                deliverNotification = { _, _, _, _, _, _, _ -> deliveredCount++; true },
             ),
         )
         assertEquals(1, evicted.size)
+        assertEquals(0, deliveredCount)
 
-        // 4. Different event_id for the same completed turn -> blocked by duplicateCompletion, must NOT evict
+        // 3. Different event_id (and runnerless key) for the same completed turn -> blocked by duplicateCompletion
         assertFalse(
             AgentHubFcmPayloadHandler.handleIncoming(
                 context = ctx,
-                data = basePayload + ("event_id" to "evt-reply-1-dup"),
+                data = (basePayload - "runner_id") + ("event_id" to "evt-reply-1-dup"),
                 sentAtMs = 10_500L,
                 onRemotePushFinished = { k, t, s -> evicted.add(Triple(k, t, s)) },
+                deliverNotification = { _, _, _, _, _, _, _ -> deliveredCount++; true },
             ),
         )
         assertEquals(1, evicted.size)
+        assertEquals(0, deliveredCount)
+
+        // 4. Subsequent distinct turn with alerts enabled -> evicts once and delivers notification
+        assertTrue(
+            AgentHubFcmPayloadHandler.handleIncoming(
+                context = ctx,
+                data = basePayload + mapOf("event_id" to "evt-reply-2", "turn_id" to "turn-2"),
+                sentAtMs = 20_000L,
+                onRemotePushFinished = { k, t, s -> evicted.add(Triple(k, t, s)) },
+                deliverNotification = { _, _, _, _, _, _, _ -> deliveredCount++; true },
+            ),
+        )
+        assertEquals(2, evicted.size)
+        assertEquals(1, deliveredCount)
+    }
+
+    @Test
+    fun `handleIncoming cleans up muted desktop_idle and error completions while keeping non-completions gated by allowed`() {
+        val ctx = TestPrefsContext(TestInMemoryPrefs())
+        val evicted = mutableListOf<Triple<String, String, Long>>()
+        var deliveredCount = 0
+
+        // Master alerts disabled -> desktop_idle and error still clear remote overlay state without delivering
+        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = false, replies = true, approvals = true)
+        assertFalse(
+            AgentHubFcmPayloadHandler.handleIncoming(
+                context = ctx,
+                data = mapOf(
+                    "type" to "desktop_idle",
+                    "event_id" to "evt-idle-1",
+                    "hub_session_id" to "hub-idle",
+                    "turn_id" to "turn-idle",
+                    "body" to "Idle",
+                ),
+                sentAtMs = 30_000L,
+                onRemotePushFinished = { k, t, s -> evicted.add(Triple(k, t, s)) },
+                deliverNotification = { _, _, _, _, _, _, _ -> deliveredCount++; true },
+            ),
+        )
+        assertFalse(
+            AgentHubFcmPayloadHandler.handleIncoming(
+                context = ctx,
+                data = mapOf(
+                    "type" to "error",
+                    "event_id" to "evt-err-1",
+                    "runner_id" to "pc-1",
+                    "hub_session_id" to "hub-err",
+                    "turn_id" to "turn-err",
+                    "body" to "Failed",
+                ),
+                sentAtMs = 31_000L,
+                onRemotePushFinished = { k, t, s -> evicted.add(Triple(k, t, s)) },
+                deliverNotification = { _, _, _, _, _, _, _ -> deliveredCount++; true },
+            ),
+        )
+        assertEquals(
+            listOf(
+                Triple("ah::hub-idle", "turn-idle", 30_000L),
+                Triple("ah:pc-1::hub-err", "turn-err", 31_000L),
+            ),
+            evicted,
+        )
+        assertEquals(0, deliveredCount)
+
+        // Non-completion pushes (approval / question / test) remain gated by allowed before dedup & delivery
+        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = true, approvals = false)
+        val approvalPayload = mapOf(
+            "type" to "approval",
+            "event_id" to "evt-ap-muted",
+            "runner_id" to "pc-1",
+            "hub_session_id" to "hub-1",
+            "approval_id" to "ap-muted",
+            "body" to "npm test",
+        )
+        assertFalse(
+            AgentHubFcmPayloadHandler.handleIncoming(
+                context = ctx,
+                data = approvalPayload,
+                deliverNotification = { _, _, _, _, _, _, _ -> deliveredCount++; true },
+            ),
+        )
+        assertEquals(0, deliveredCount)
+
+        // Re-enabling approvals still allows the previously muted approval to deliver (not consumed while muted)
+        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = true, approvals = true)
+        assertTrue(
+            AgentHubFcmPayloadHandler.handleIncoming(
+                context = ctx,
+                data = approvalPayload,
+                deliverNotification = { _, _, _, _, _, _, _ -> deliveredCount++; true },
+            ),
+        )
+        assertEquals(1, deliveredCount)
+    }
+
+    @Test
+    fun `handleIncoming suppresses heads-up banner for runnerless completion matching active foreground session`() {
+        val ctx = TestPrefsContext(TestInMemoryPrefs())
+        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = true, approvals = true)
+        val prevVisible = OsmatNotificationHelper.isForegroundVisible
+        val prevSession = OsmatNotificationHelper.activeSessionKey
+        val prevScreen = OsmatNotificationHelper.screenInteractiveProvider
+        var deliveredCount = 0
+        var soundCount = 0
+        val evicted = mutableListOf<String>()
+        try {
+            OsmatNotificationHelper.isForegroundVisible = true
+            OsmatNotificationHelper.screenInteractiveProvider = { true }
+            OsmatNotificationHelper.activeSessionKey = "ah:pc-1::hub-99"
+
+            assertTrue(
+                AgentHubFcmPayloadHandler.handleIncoming(
+                    context = ctx,
+                    data = mapOf(
+                        "type" to "reply",
+                        "event_id" to "evt-fg-runnerless",
+                        "hub_session_id" to "hub-99",
+                        "turn_id" to "turn-fg",
+                        "body" to "Done",
+                    ),
+                    sentAtMs = 40_000L,
+                    onRemotePushFinished = { k, _, _ -> evicted.add(k) },
+                    deliverNotification = { _, _, _, _, _, _, _ -> deliveredCount++; true },
+                    playAlertSound = { soundCount++; true },
+                ),
+            )
+            assertEquals(listOf("ah::hub-99"), evicted)
+            assertEquals(0, deliveredCount)
+            assertEquals(1, soundCount)
+
+            // Foreground + muted reply: clears remote state once without playing sound or delivering banner
+            OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = false, approvals = true)
+            assertFalse(
+                AgentHubFcmPayloadHandler.handleIncoming(
+                    context = ctx,
+                    data = mapOf(
+                        "type" to "reply",
+                        "event_id" to "evt-fg-runnerless-muted",
+                        "hub_session_id" to "hub-99",
+                        "turn_id" to "turn-fg-2",
+                        "body" to "Done 2",
+                    ),
+                    sentAtMs = 45_000L,
+                    onRemotePushFinished = { k, _, _ -> evicted.add(k) },
+                    deliverNotification = { _, _, _, _, _, _, _ -> deliveredCount++; true },
+                    playAlertSound = { soundCount++; true },
+                ),
+            )
+            assertEquals(listOf("ah::hub-99", "ah::hub-99"), evicted)
+            assertEquals(0, deliveredCount)
+            assertEquals(1, soundCount)
+        } finally {
+            OsmatNotificationHelper.isForegroundVisible = prevVisible
+            OsmatNotificationHelper.activeSessionKey = prevSession
+            OsmatNotificationHelper.screenInteractiveProvider = prevScreen
+        }
     }
 
     @Test

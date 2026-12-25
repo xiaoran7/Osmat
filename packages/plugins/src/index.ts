@@ -2,8 +2,11 @@ export * from './http-resilience.js';
 export * from './magpie-plugin.js';
 export {
   normalizeBucketList,
+  normalizeConcurrencyPayload,
   normalizeQuotaWindow,
   normalizeRequestRow,
+  normalizeUsageSummary,
+  resolveOptionalUsageTotalTokens,
   resolveUsageTotalTokens,
   summarizeUsageWindowFromSeries,
 } from './magpie-cloud-normalizers.js';

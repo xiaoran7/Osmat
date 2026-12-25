@@ -14,6 +14,8 @@ const NAME: &str = "osmat_control";
 const ENTRY: &str = "osmat-control.mjs";
 const DRIVER: &str = "osmat-win-driver.exe";
 const PLAYWRIGHT: &str = "node_modules/playwright-core";
+// Codex drops every other variable; the control server needs the data folders to protect them.
+const ENV_VARS: &[&str] = &["OSMAT_CONTROL_BROWSER", "OSMAT_HOME", "OSMAT_DATA_DIR"];
 const RUNTIME_FILES: &[&str] = &["node.exe", ENTRY, DRIVER, "NODE-LICENSE.txt"];
 const BROWSER_FILES: &[&str] = &[
     "package.json",
@@ -52,6 +54,43 @@ pub fn manage(action: &str) -> io::Result<State> {
     apply(action, &codex.join("config.toml"), &root, install)
 }
 
+#[cfg(any(windows, test))]
+fn normalize_windows_path(path: &Path) -> String {
+    let mut normalized = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    while normalized.len() > 3 && normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    normalized
+}
+
+#[cfg(any(windows, test))]
+fn paths_match_windows(a: &Path, b: &Path) -> bool {
+    normalize_windows_path(a) == normalize_windows_path(b)
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        paths_match_windows(a, b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn is_cli_runtime_name(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        name.get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("cli-"))
+    }
+    #[cfg(not(windows))]
+    {
+        name.starts_with("cli-")
+    }
+}
+
 fn registration(doc: &DocumentMut, root: &Path) -> (State, Option<PathBuf>) {
     let Some(server) = doc.get("mcp_servers").and_then(|servers| servers.get(NAME)) else {
         return (State::Absent, None);
@@ -66,16 +105,20 @@ fn registration(doc: &DocumentMut, root: &Path) -> (State, Option<PathBuf>) {
     let Some(args) = server.get("args").and_then(Item::as_array) else {
         return external;
     };
-    let legacy = dir == root;
-    let managed = dir.parent() == Some(root)
+    let legacy = paths_match(dir, root);
+    let managed = dir.parent().is_some_and(|parent| paths_match(parent, root))
         && dir
             .file_name()
-            .is_some_and(|s| s.to_string_lossy().starts_with("cli-"));
+            .is_some_and(|s| is_cli_runtime_name(&s.to_string_lossy()));
     if !(managed || legacy)
-        || command != dir.join("node.exe")
+        || !paths_match(command, &dir.join("node.exe"))
         || server.get("url").is_some()
         || args.len() != 1
-        || args.get(0).and_then(|v| v.as_str()).map(Path::new) != Some(&dir.join(ENTRY))
+        || !args
+            .get(0)
+            .and_then(|v| v.as_str())
+            .map(Path::new)
+            .is_some_and(|entry| paths_match(entry, &dir.join(ENTRY)))
     {
         return external;
     }
@@ -167,9 +210,16 @@ fn configure(doc: &mut DocumentMut, dir: &Path, action: &str) -> io::Result<()> 
     server
         .entry("omit_tools_from")
         .or_insert(value(Array::from_iter(["code_mode", "deferred"])));
-    server
+    let env_vars = server
         .entry("env_vars")
-        .or_insert(value(Array::from_iter(["OSMAT_CONTROL_BROWSER"])));
+        .or_insert(value(Array::new()))
+        .as_array_mut()
+        .ok_or_else(invalid)?;
+    for name in ENV_VARS {
+        if !env_vars.iter().any(|v| v.as_str() == Some(name)) {
+            env_vars.push(*name);
+        }
+    }
     if action == "enable" && server.get("enabled").and_then(Item::as_bool) == Some(false) {
         server.insert("enabled", value(true));
     }
@@ -222,24 +272,42 @@ fn apply(action: &str, path: &Path, root: &Path, install: &Path) -> io::Result<S
         return Err(io::Error::other("Codex 配置已变化，请重新检测"));
     }
     file.persist(path).map_err(|err| err.error)?;
-    if let Some(runtime) = runtime {
-        let _ = runtime.keep();
-    }
-    // A running Windows CLI holds node.exe open. Keep its entire runtime in that case.
-    if let Some(dir) = previous.filter(|p| p != root && p.join("osmat-version").is_file()) {
+    let active = runtime.map(|rt| rt.keep());
+    // Only clean up the previous managed runtime explicitly replaced/removed by this config.toml
+    // so sibling CODEX_HOME profiles sharing the same control root keep their own runtimes intact.
+    if let Some(dir) = previous
+        .filter(|p| !paths_match(p, root) && !active.as_deref().is_some_and(|a| paths_match(p, a)))
+    {
         remove_unused_runtime(root, &dir);
     }
     Ok(registration(&doc, root).0)
 }
 
 fn remove_unused_runtime(root: &Path, dir: &Path) {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
     let (Ok(root), Ok(path), Some(name)) =
         (root.canonicalize(), dir.canonicalize(), dir.file_name())
     else {
         return;
     };
-    if path == root.join(name) && fs::remove_file(path.join("node.exe")).is_ok() {
-        let _ = fs::remove_dir_all(path);
+    if !is_cli_runtime_name(&name.to_string_lossy()) || !paths_match(&path, &root.join(name)) {
+        return;
+    }
+    match fs::remove_file(path.join("node.exe")) {
+        Ok(()) => {
+            let _ = fs::remove_dir_all(path);
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let _ = fs::remove_dir_all(path);
+        }
+        Err(_) => {
+            // A running Windows CLI holds node.exe open. Keep its entire runtime in that case.
+        }
     }
 }
 
@@ -279,9 +347,24 @@ mod tests {
             assert_eq!(run("update"), State::Ready);
             assert_eq!(current(), first);
             fs::write(first.join("osmat-version"), "0.1.0").unwrap();
+            let mut doc = read();
+            doc["mcp_servers"][NAME]["env_vars"] =
+                value(Array::from_iter(["OSMAT_CONTROL_BROWSER", "MINE"]));
+            fs::write(&path, doc.to_string()).unwrap();
             assert_eq!(run("status"), State::Outdated);
             assert_eq!(run("update"), State::Ready);
             assert_ne!(first, current());
+            let doc = read();
+            let names = doc["mcp_servers"][NAME]["env_vars"].as_array().unwrap();
+            assert_eq!(
+                names.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>(),
+                [
+                    "OSMAT_CONTROL_BROWSER",
+                    "MINE",
+                    "OSMAT_HOME",
+                    "OSMAT_DATA_DIR"
+                ]
+            );
             fs::remove_file(current().join(DRIVER)).unwrap();
             assert_eq!(run("status"), State::Incomplete);
             assert_eq!(run("repair"), State::Ready);
@@ -350,5 +433,190 @@ mod tests {
         assert!(run("enable").is_err());
         assert_eq!(read_config(&path).unwrap(), "# preserved\n");
         assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn windows_path_matching_is_case_insensitive_and_normalizes_separators() {
+        assert!(paths_match_windows(
+            Path::new(r"C:\Users\Alice\.Osmat\control\cli-abc\node.exe"),
+            Path::new(r"c:\users\alice\.osmat\control\CLI-ABC\NODE.EXE"),
+        ));
+        assert!(paths_match_windows(
+            Path::new(r"C:/Users/Alice/.Osmat/control/cli-abc/osmat-control.mjs"),
+            Path::new(r"c:\Users\Alice\.Osmat\control\cli-abc\OSMAT-CONTROL.MJS"),
+        ));
+        assert!(paths_match_windows(
+            Path::new(r"C:\Users\Alice\.Osmat\control\"),
+            Path::new(r"c:\users\alice\.osmat\control"),
+        ));
+        assert!(!paths_match_windows(
+            Path::new(r"C:\Users\Alice\.Osmat\control\cli-abc\node.exe"),
+            Path::new(r"D:\Other\control\cli-abc\node.exe"),
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registration_classifies_windows_path_casing_variants_as_managed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("control");
+        let path = temp.path().join("config.toml");
+        make_bundle(temp.path(), true);
+        assert_eq!(
+            apply("enable", &path, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+
+        let mut doc = read_config(&path).unwrap().parse::<DocumentMut>().unwrap();
+        let active_dir = registration(&doc, &root).1.unwrap();
+        let upper_command = active_dir.join("NODE.EXE").to_string_lossy().to_uppercase();
+        let lower_entry = active_dir.join(ENTRY).to_string_lossy().to_lowercase();
+        doc["mcp_servers"][NAME]["command"] = value(upper_command);
+        doc["mcp_servers"][NAME]["args"] = value(Array::from_iter([lower_entry]));
+        assert_eq!(registration(&doc, &root).0, State::Ready);
+    }
+
+    #[test]
+    fn repair_and_remove_clean_previous_runtime_even_when_node_exe_is_missing_without_touching_status(
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("control");
+        let path = temp.path().join("config.toml");
+        make_bundle(temp.path(), true);
+
+        assert_eq!(
+            apply("enable", &path, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+        let doc = read_config(&path).unwrap().parse::<DocumentMut>().unwrap();
+        let first = registration(&doc, &root).1.unwrap();
+
+        let unrelated = root.join("keep-user-dir");
+        fs::create_dir_all(&unrelated).unwrap();
+
+        // Simulate a partially broken runtime missing both node.exe and osmat-version.
+        fs::remove_file(first.join("node.exe")).unwrap();
+        fs::remove_file(first.join("osmat-version")).unwrap();
+
+        // Read-only status must not delete anything.
+        assert_eq!(
+            apply("status", &path, &root, temp.path()).unwrap(),
+            State::Incomplete
+        );
+        assert!(first.exists());
+
+        // Repair replaces the broken runtime and removes the old directory even though node.exe is absent.
+        assert_eq!(
+            apply("repair", &path, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+        let doc = read_config(&path).unwrap().parse::<DocumentMut>().unwrap();
+        let second = registration(&doc, &root).1.unwrap();
+        assert_ne!(second, first);
+        assert!(!first.exists());
+        assert!(second.exists());
+        assert!(unrelated.exists());
+
+        // Remove cleans up its own runtime even if node.exe was already missing.
+        fs::remove_file(second.join("node.exe")).unwrap();
+        assert_eq!(
+            apply("remove", &path, &root, temp.path()).unwrap(),
+            State::Absent
+        );
+        assert!(!second.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn shared_root_multiple_configs_preserve_sibling_runtimes_across_enable_update_and_remove() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("control");
+        let config_a = temp.path().join("codex-a").join("config.toml");
+        let config_b = temp.path().join("codex-b").join("config.toml");
+        make_bundle(temp.path(), true);
+
+        let current = |cfg: &Path| {
+            let doc = read_config(cfg).unwrap().parse::<DocumentMut>().unwrap();
+            registration(&doc, &root).1
+        };
+
+        // Enable A, then enable B sharing the same control root: B must not delete A's runtime.
+        assert_eq!(
+            apply("enable", &config_a, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+        let dir_a1 = current(&config_a).unwrap();
+        assert_eq!(
+            apply("enable", &config_b, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+        let dir_b1 = current(&config_b).unwrap();
+        assert_ne!(dir_a1, dir_b1);
+        assert!(dir_a1.exists());
+        assert!(dir_b1.exists());
+        assert_eq!(
+            apply("status", &config_a, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+
+        // Update A when outdated: removes dir_a1 only, keeping dir_b1 intact.
+        fs::write(dir_a1.join("osmat-version"), "0.1.0").unwrap();
+        assert_eq!(
+            apply("update", &config_a, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+        let dir_a2 = current(&config_a).unwrap();
+        assert_ne!(dir_a2, dir_a1);
+        assert!(!dir_a1.exists());
+        assert!(dir_a2.exists());
+        assert!(dir_b1.exists());
+        assert_eq!(
+            apply("status", &config_b, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+
+        // No-op update on Ready B must preserve both A and B.
+        assert_eq!(
+            apply("update", &config_b, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+        assert!(dir_a2.exists());
+        assert!(dir_b1.exists());
+
+        // Update B when outdated: removes dir_b1 only, keeping dir_a2 intact.
+        fs::write(dir_b1.join("osmat-version"), "0.1.0").unwrap();
+        assert_eq!(
+            apply("update", &config_b, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+        let dir_b2 = current(&config_b).unwrap();
+        assert_ne!(dir_b2, dir_b1);
+        assert!(!dir_b1.exists());
+        assert!(dir_b2.exists());
+        assert!(dir_a2.exists());
+
+        // Remove A (and repeated remove on Absent A) must remove dir_a2 only, keeping B Ready.
+        assert_eq!(
+            apply("remove", &config_a, &root, temp.path()).unwrap(),
+            State::Absent
+        );
+        assert!(!dir_a2.exists());
+        assert!(dir_b2.exists());
+        assert_eq!(
+            apply("remove", &config_a, &root, temp.path()).unwrap(),
+            State::Absent
+        );
+        assert!(dir_b2.exists());
+        assert_eq!(
+            apply("status", &config_b, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+
+        // Finally remove B: cleans up dir_b2.
+        assert_eq!(
+            apply("remove", &config_b, &root, temp.path()).unwrap(),
+            State::Absent
+        );
+        assert!(!dir_b2.exists());
     }
 }

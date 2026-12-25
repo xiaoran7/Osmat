@@ -1,9 +1,19 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { afterEach, expect, it, vi } from 'vitest';
-import { killProcessTreeSafe } from '../src/process-tree.js';
+import { killProcessTreeSafe, resolveWindowsTaskkillPath } from '../src/process-tree.js';
 
 afterEach(() => vi.restoreAllMocks());
+
+it('prefers %SystemRoot%\\System32\\taskkill.exe when present and falls back to taskkill.exe', () => {
+  expect(resolveWindowsTaskkillPath({ SystemRoot: 'D:\\Win' }, (p) => p === 'D:\\Win\\System32\\taskkill.exe')).toBe(
+    'D:\\Win\\System32\\taskkill.exe',
+  );
+  expect(resolveWindowsTaskkillPath({}, (p) => p === 'C:\\Windows\\System32\\taskkill.exe')).toBe(
+    'C:\\Windows\\System32\\taskkill.exe',
+  );
+  expect(resolveWindowsTaskkillPath({ SystemRoot: 'C:\\Windows' }, () => false)).toBe('taskkill.exe');
+});
 
 it('waits for the shell, child and grandchild to disappear before returning', async () => {
   const worker = `

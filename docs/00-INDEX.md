@@ -18,7 +18,7 @@
 | [07-DEEP-DIVE-PI-DURABLE-CODEMODE.md](07-DEEP-DIVE-PI-DURABLE-CODEMODE.md) | 桌面防闪白、Durable 与 QuickJS | `@osmat/harness`、`@osmat/server` | `127.0.0.1` 禁 Cookie、`DWMWA_CLOAK` 首帧锁、`ToolPark` 零内存挂起、`quickjs-wasi` 64 MiB 沙箱 |
 | [08-DEEP-DIVE-WINDOWS-DESKTOP-AND-MEMORY.md](08-DEEP-DIVE-WINDOWS-DESKTOP-AND-MEMORY.md) | Win32 免抢焦点、Floor Job 与记忆 | `apps/desktop-win`、`@osmat/plugins` | `CDP -> UIA/PrintWindow -> 两跳 SendInput`、`KeePassXC`/UAC/`SelfSet` 禁控、`FloorJobCage`、`Kibitzer` 门禁 |
 | [09-DEEP-DIVE-ANDROID-APK-TERMUX-AND-PII.md](09-DEEP-DIVE-ANDROID-APK-TERMUX-AND-PII.md) | Android 回环、内置 Termux 与脱敏 | `apps/android-edge`、`@osmat/mobile-bridge` | 砍除 Chaquopy、回环 FGS 防息屏冻结、vivo `fast_freezer` 引导、内置 Termux、`SkillPiiScrubber` |
-| [10-DEVICE-TELEMETRY-AND-REMOTE-DESKTOP.md](10-DEVICE-TELEMETRY-AND-REMOTE-DESKTOP.md) | 硬件遥测与远程操控 | `@osmat/web`、`win-driver`、`@osmat/server` | 按需硬件快照（零 `ready` 膨胀）、Runner 隧道 JPEG 增量远控与后端公共中继校验 |
+| [10-DEVICE-TELEMETRY-AND-REMOTE-DESKTOP.md](10-DEVICE-TELEMETRY-AND-REMOTE-DESKTOP.md) | 硬件遥测与远程操控 | `@osmat/web`、`win-driver`、`@osmat/server` | 按需硬件快照（零 `ready` 膨胀）、Runner 隧道 H.264 推流远控（旧端 JPEG 增量回退）与后端公共中继校验 |
 | [11-OSMAT-RUNNER-AND-SUPERSET-ROADMAP.md](11-OSMAT-RUNNER-AND-SUPERSET-ROADMAP.md) | Osmat 超集演进与 `osmat-runner` 集成 | `desktop-win`、`server`、`android-edge` | PC/手机单应用闭环、8 大实测缺口、P0–P4 随启内置 `osmat-runner` 与平滑替代 AgentHub 路线 |
 | [12-MULTI-AGENT-COLLABORATION.md](12-MULTI-AGENT-COLLABORATION.md) | 多 Agent 并行协作与双轨防撞仲裁 | `protocol`、`harness`、`server`、`web` | 双轨智能分流、WriteScope 领地、Intent-CAS 防回滚、Worktree 槽位/冲突雷达与顺序合并台 |
 
@@ -31,4 +31,4 @@
 3. **前缀 KV 缓存单调追加**：单次压缩纪元内根系统提示词保持只读冻结，模式移交与增量状态仅追加尾部条目，压缩边界才刷新根前缀。
 4. **Magpie 只读与 AgentHub SSOT**：Magpie 插件严禁触碰 `:3430` 控制面或重启宿主服务；AgentHub Remote v3 与 Rust Runner 统一通过仓内 `vendor/agenthub`（npm workspace）与 `agenthub-compat.json` 锁定。
 5. **移动端最小提权与支付硬阻断**：默认 `armed = false`，高危操作强制绑定 StrongBox/TEE EC P-256 签名；命中收银台、内嵌支付 SDK 或密码输入页时在驱动层无条件阻断自动注入并移交物理主屏。
-6. **配置局部容错与单文件行数红线**：JSONC 配置单叶错误仅剪枝回退该字段并输出 `DiyConfigDiagnostic`，绝不致白屏或拒启；`check:lines` 强制全仓单文件 `<= 800` 行并对 CRLF 输出警告。
+6. **配置局部容错与单文件行数红线**：JSONC 配置单叶错误仅剪枝回退该字段并输出 `DiyConfigDiagnostic`，绝不致白屏或拒启；`check:lines` 强制全仓单文件 `<= 800` 行并执行严格 LF（禁 CRLF）门禁。

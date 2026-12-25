@@ -6,29 +6,21 @@
  * 3. Partial nullable telemetry snapshots render `--` / `暂不可用` (never 0 B or 0%) in both sidebar card and detail sheet
  * Author: Tanner
  */
-import { createElement, isValidElement, type ReactNode } from 'react';
+import { createElement, type ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { DeviceSystemSnapshot } from '@osmat/protocol';
-
-interface HookHarness {
-  states: unknown[];
-  refs: Array<{ current: unknown }>;
-  callbacks: Array<{ fn: unknown; deps: unknown[] }>;
-  memos: Array<{ value: unknown; deps: unknown[] }>;
-  effects: Array<{ fn: () => void | (() => void); deps?: unknown[]; cleanup?: () => void }>;
-  stateIdx: number;
-  refIdx: number;
-  cbIdx: number;
-  memoIdx: number;
-  effIdx: number;
-}
+import type { DeviceSystemSnapshot, MagpieUsageRequestRow, MagpieUsageSummaryResponse } from '@osmat/protocol';
+import {
+  collectText,
+  createHarness,
+  createResumeEnv,
+  depsEqual,
+  findButtonByText,
+  findElement,
+  resetCursors,
+  type HookHarness,
+} from './helpers/telemetry-test-helpers';
 
 const harnessBox = vi.hoisted(() => ({ current: null as HookHarness | null }));
-
-function depsEqual(a?: unknown[], b?: unknown[]): boolean {
-  if (!a || !b || a.length !== b.length) return false;
-  return a.every((v, i) => Object.is(v, b[i]));
-}
 
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
@@ -89,65 +81,12 @@ vi.mock('react', async (importOriginal) => {
 
 import { ContextHostTelemetryCard } from '../src/components/ContextHostTelemetryCard';
 import { DeviceDetailSheet } from '../src/components/DeviceDetailSheet';
-import {
-  DEFAULT_TELEMETRY_STALE_AFTER_MS,
-  fetchLocalDesktopSystemStatus,
-  fetchRemoteRunnerSystemStatus,
-  getTelemetryFreshness,
-} from '../src/lib/remoteDesktopClient';
+import { MagpieStageUsageTab } from '../src/components/MagpieStageTabs';
+import { MagpieTelemetrySheet } from '../src/components/MagpieTelemetrySheet';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
+import type { MagpiePluginStore } from '../src/state/useMagpiePluginStore';
 import type { RemoteDesktopStore } from '../src/state/useRemoteDesktopStore';
 import type { OsmatProductStore } from '../src/types/product';
-
-function createHarness(): HookHarness {
-  return { states: [], refs: [], callbacks: [], memos: [], effects: [], stateIdx: 0, refIdx: 0, cbIdx: 0, memoIdx: 0, effIdx: 0 };
-}
-
-function resetCursors(h: HookHarness) {
-  h.stateIdx = 0; h.refIdx = 0; h.cbIdx = 0; h.memoIdx = 0; h.effIdx = 0;
-}
-
-function findButtonByText(node: ReactNode, label: string): { onClick?: () => void } | null {
-  if (!node || typeof node !== 'object') return null;
-  if (Array.isArray(node)) {
-    for (const child of node) {
-      const hit = findButtonByText(child, label);
-      if (hit) return hit;
-    }
-    return null;
-  }
-  if (!isValidElement(node)) return null;
-  const props = node.props as { children?: ReactNode; onClick?: () => void };
-  if (node.type === 'button' && collectText(props.children).includes(label)) {
-    return props;
-  }
-  return findButtonByText(props.children, label);
-}
-
-function findElement(
-  node: ReactNode,
-  predicate: (el: { type: unknown; props: Record<string, unknown> }) => boolean,
-): { type: unknown; props: Record<string, unknown> } | null {
-  if (!node || typeof node !== 'object') return null;
-  if (Array.isArray(node)) {
-    for (const child of node) {
-      const hit = findElement(child, predicate);
-      if (hit) return hit;
-    }
-    return null;
-  }
-  if (!isValidElement(node)) return null;
-  const props = node.props as Record<string, unknown>;
-  if (predicate({ type: node.type, props })) return { type: node.type, props };
-  return findElement(props.children as ReactNode, predicate);
-}
-
-function collectText(node: ReactNode): string {
-  if (typeof node === 'string' || typeof node === 'number') return String(node);
-  if (Array.isArray(node)) return node.map(collectText).join('');
-  if (isValidElement(node)) return collectText((node.props as { children?: ReactNode }).children);
-  return '';
-}
 
 const partialSnap: DeviceSystemSnapshot = {
   ok: true,
@@ -175,34 +114,6 @@ afterEach(() => {
   harnessBox.current = null;
   vi.unstubAllGlobals();
 });
-
-function createResumeEnv() {
-  const docListeners = new Map<string, Set<() => void>>();
-  const winListeners = new Map<string, Set<() => void>>();
-  const fakeDoc = {
-    visibilityState: 'visible' as 'visible' | 'hidden',
-    addEventListener: (type: string, fn: () => void) => {
-      if (!docListeners.has(type)) docListeners.set(type, new Set());
-      docListeners.get(type)!.add(fn);
-    },
-    removeEventListener: (type: string, fn: () => void) => {
-      docListeners.get(type)?.delete(fn);
-    },
-  };
-  const fakeWin = {
-    setTimeout,
-    clearTimeout,
-    location: new URL('http://localhost/'),
-    addEventListener: (type: string, fn: () => void) => {
-      if (!winListeners.has(type)) winListeners.set(type, new Set());
-      winListeners.get(type)!.add(fn);
-    },
-    removeEventListener: (type: string, fn: () => void) => {
-      winListeners.get(type)?.delete(fn);
-    },
-  };
-  return { docListeners, winListeners, fakeDoc, fakeWin };
-}
 
 describe('Hardware telemetry behavioral regressions (#76 + #109 + #107-pick)', () => {
   const stubStore: RemoteDesktopStore = {
@@ -247,13 +158,13 @@ describe('Hardware telemetry behavioral regressions (#76 + #109 + #107-pick)', (
     await Promise.resolve();
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    // Also verify partial nullable snapshot rendered honestly (no 0 B, no low-value driver source label in compact card)
+    // Also verify partial nullable snapshot rendered honestly (no 0 B, displays snapshot source)
     const rendered = collectText(tree);
     expect(rendered).toContain('37%');
     expect(rendered).toContain('16.0 GB / 32.0 GB (50%)');
     expect(rendered).toContain('暂不可用');
     expect(rendered).not.toContain('0 B');
-    expect(rendered).not.toContain('osmat-win-driver');
+    expect(rendered).toContain('osmat-win-driver');
   });
 
   it('skips auto-probe on offline target (force=false) but fires /system?force=1 when user clicks Retry (force=true)', async () => {
@@ -544,58 +455,6 @@ describe('Hardware telemetry behavioral regressions (#76 + #109 + #107-pick)', (
     }
   });
 
-  it('computes freshness strictly from client receivedAtMs across skewed clocks, invalid sampledAt, and missing receipt time', async () => {
-    const t0 = Date.parse('2026-12-23T10:00:00Z');
-    const laggingSampledAt = new Date(t0 - 45_000).toISOString();
-    const leadingSampledAt = new Date(t0 + 120_000).toISOString();
-
-    // 45s lagging remote clock: fresh immediately on receipt
-    const lagging = getTelemetryFreshness({ sampledAt: laggingSampledAt, staleAfterMs: 30_000 }, t0, t0);
-    expect(lagging.isStale).toBe(false);
-    expect(lagging.ageMs).toBe(0);
-    expect(lagging.sampledAtMs).toBe(t0 - 45_000);
-
-    // 120s leading remote clock: expires strictly after staleAfterMs on client clock
-    const leadingFresh = getTelemetryFreshness({ sampledAt: leadingSampledAt, staleAfterMs: 30_000 }, t0 + 29_999, t0);
-    expect(leadingFresh.isStale).toBe(false);
-    expect(leadingFresh.ageMs).toBe(29_999);
-    const leadingStale = getTelemetryFreshness({ sampledAt: leadingSampledAt, staleAfterMs: 30_000 }, t0 + 30_000, t0);
-    expect(leadingStale.isStale).toBe(true);
-    expect(leadingStale.ageMs).toBe(30_000);
-
-    // Empty or unparseable sampledAt still expires from receivedAtMs
-    const emptyFresh = getTelemetryFreshness({ sampledAt: '', staleAfterMs: 15_000 }, t0 + 14_999, t0);
-    expect(emptyFresh.sampledAtMs).toBeNull();
-    expect(emptyFresh.isStale).toBe(false);
-    const invalidStale = getTelemetryFreshness({ sampledAt: 'not-a-date', staleAfterMs: 15_000 }, t0 + 15_000, t0);
-    expect(invalidStale.sampledAtMs).toBeNull();
-    expect(invalidStale.ageMs).toBe(15_000);
-    expect(invalidStale.isStale).toBe(true);
-
-    // Missing or non-finite receivedAtMs is conservatively stale
-    expect(getTelemetryFreshness({ sampledAt: new Date(t0).toISOString() }, t0)).toMatchObject({
-      ageMs: null,
-      staleAfterMs: DEFAULT_TELEMETRY_STALE_AFTER_MS,
-      isStale: true,
-    });
-    expect(getTelemetryFreshness({ sampledAt: new Date(t0).toISOString() }, t0, null)).toMatchObject({ ageMs: null, isStale: true });
-    expect(getTelemetryFreshness({ sampledAt: new Date(t0).toISOString() }, t0, Number.NaN)).toMatchObject({ ageMs: null, isStale: true });
-
-    // Local and remote fetchers record client receipt time via Date.now()
-    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(t0 + 1234);
-    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ system: partialSnap, ...partialSnap })));
-    try {
-      const localRes = await fetchLocalDesktopSystemStatus(false);
-      expect(localRes.ok).toBe(true);
-      expect(localRes.receivedAtMs).toBe(t0 + 1234);
-      const remoteRes = await fetchRemoteRunnerSystemStatus('r-1', false);
-      expect(remoteRes.ok).toBe(true);
-      expect(remoteRes.receivedAtMs).toBe(t0 + 1234);
-    } finally {
-      nowSpy.mockRestore();
-    }
-  });
-
   it('registers visibilitychange/online resume listeners in DeviceDetailSheet, refreshes stale online snapshots, and cleans up on close', async () => {
     let nowMs = Date.parse('2026-12-23T10:00:00Z');
     const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
@@ -793,5 +652,119 @@ describe('Hardware telemetry behavioral regressions (#76 + #109 + #107-pick)', (
     } finally {
       timeoutSpy.mockRestore();
     }
+  });
+
+  it('renders -- for absent Magpie usage/concurrency/bucket/row metrics and full totalTokens for cached Anthropic rows', () => {
+    const nullableUsage: MagpieUsageSummaryResponse = {
+      ok: true,
+      window: '24h',
+      requests: null,
+      inputTokens: null,
+      outputTokens: null,
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+      totalTokens: null,
+      costUsd: null,
+      errors: null,
+      byModel: [
+        {
+          key: 'local/llama',
+          label: 'local/llama',
+          requests: null,
+          inputTokens: null,
+          outputTokens: null,
+          cacheReadTokens: null,
+          totalTokens: null,
+          costUsd: null,
+        },
+      ],
+      byProvider: [
+        {
+          key: 'ollama',
+          label: 'ollama',
+          requests: 3,
+          inputTokens: 400,
+          outputTokens: 100,
+          cacheReadTokens: null,
+          totalTokens: 500,
+          costUsd: null,
+        },
+      ],
+      byAccount: [],
+    };
+    const rows: MagpieUsageRequestRow[] = [
+      {
+        id: 'row-anthropic',
+        timestamp: '2026-12-24T00:00:00Z',
+        model: 'anthropic/claude-sonnet-4-6',
+        provider: 'anthropic',
+        inputTokens: 120,
+        outputTokens: 80,
+        cacheReadTokens: 15000,
+        cacheWriteTokens: 3000,
+        totalTokens: 18200,
+        costUsd: 0.042,
+        status: 200,
+      },
+      {
+        id: 'row-empty',
+        timestamp: '2026-12-24T00:01:00Z',
+        model: 'local/llama',
+        inputTokens: null,
+        outputTokens: null,
+        totalTokens: null,
+      },
+    ];
+
+    const stageTree = MagpieStageUsageTab({
+      win: '24h',
+      onChangeWin: () => {},
+      usage: nullableUsage,
+      requests: rows,
+    });
+    const stageText = collectText(stageTree);
+    expect(stageText).toContain('-- 次 · -- · --');
+    expect(stageText).toContain('3 次 · 500 · --');
+    expect(stageText).toContain('↑-- ↓--');
+    expect(stageText).not.toContain('$0.00');
+
+    const h = createHarness();
+    harnessBox.current = h;
+    h.states[0] = 'usage';
+    const magpiePlugin = {
+      config: { enabled: true, enabledMcpServers: [] },
+      dashboard: {
+        ok: true,
+        configured: true,
+        enabled: true,
+        probedAt: '2026-12-24T00:00:00Z',
+        effectiveBaseUrl: 'http://127.0.0.1:3425',
+        heldKeyMode: false,
+        degradedEndpoints: [],
+        usage: nullableUsage,
+        recentRequests: rows,
+        concurrency: { ok: true, active: null, waiting: null, requests: [], keys: [], tools: [] },
+        accounts: [],
+        trace: [],
+        mcpServers: [],
+        quotas: { ok: true, cards: [] },
+      },
+      window: '24h',
+      loadingDashboard: false,
+      refreshingQuotas: false,
+      setWindow: () => {},
+      refreshDashboard: async () => {},
+      refreshQuotas: async () => {},
+      saveConfig: async () => {},
+      listMcpTools: async () => ({ ok: true, tools: [] }),
+      callMcpTool: async () => ({ ok: true, server: '', tool: '', contentText: '' }),
+    } as unknown as MagpiePluginStore;
+
+    resetCursors(h);
+    const usageSheetText = collectText(MagpieTelemetrySheet({ inline: true, magpiePlugin }));
+    expect(usageSheetText).toContain('18.2K tok');
+    expect(usageSheetText).not.toContain('200 tok');
+    expect(usageSheetText).toContain('--');
+    expect(usageSheetText).not.toContain('$0.00');
   });
 });

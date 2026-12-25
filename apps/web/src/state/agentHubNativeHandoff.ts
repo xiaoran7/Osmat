@@ -7,6 +7,11 @@ import type { RemoteRunnerInfo, RemoteSessionInfo } from '../lib/agenthubRemoteC
 import { nativeSessionId } from '../lib/conversationList';
 import type { ActiveRemoteTarget } from './useAgentHubActions';
 
+export interface ExplicitRemoteSelectionResult {
+  changed: boolean;
+  nativeId?: string;
+}
+
 export function applyExplicitRemoteSelection(
   target: ActiveRemoteTarget,
   state: {
@@ -14,19 +19,33 @@ export function applyExplicitRemoteSelection(
     runners: readonly Pick<RemoteRunnerInfo, 'id' | 'localDirect'>[];
     sessions: readonly Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId' | 'providerSessionId' | 'agent'>[];
     fromCache: boolean;
+    activeTargetRef?: { current: ActiveRemoteTarget | null };
     onSelectNative?: (sessionId: string) => void;
     setActiveTarget: (updater: (prev: ActiveRemoteTarget | null) => ActiveRemoteTarget | null) => void;
   },
-): string | undefined {
+): ExplicitRemoteSelectionResult {
   const localId = state.fromCache ? undefined : state.runners.find(r => r.localDirect)?.id;
   const match = state.sessions.find(s => s.runnerId === target.runnerId && s.hubSessionId === target.hubSessionId);
   const nativeId = localId ? nativeSessionId(state.nativeIds, localId, match) : undefined;
   if (nativeId && state.onSelectNative) {
+    if (state.activeTargetRef) state.activeTargetRef.current = null;
     state.setActiveTarget(prev => (prev === null ? prev : null));
     state.onSelectNative(nativeId);
-    return nativeId;
+    return { changed: true, nativeId };
   }
-  state.setActiveTarget(prev =>
-    prev?.runnerId === target.runnerId && prev.hubSessionId === target.hubSessionId ? prev : target);
-  return undefined;
+  const sameAsRef =
+    state.activeTargetRef !== undefined &&
+    state.activeTargetRef.current?.runnerId === target.runnerId &&
+    state.activeTargetRef.current.hubSessionId === target.hubSessionId;
+  if (sameAsRef) {
+    return { changed: false };
+  }
+  let changed = state.activeTargetRef !== undefined;
+  if (state.activeTargetRef) state.activeTargetRef.current = target;
+  state.setActiveTarget(prev => {
+    const same = prev?.runnerId === target.runnerId && prev.hubSessionId === target.hubSessionId;
+    if (!same) changed = true;
+    return same ? prev : target;
+  });
+  return { changed };
 }
