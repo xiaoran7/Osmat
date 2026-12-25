@@ -53,7 +53,8 @@ import { rememberSentImages } from './remotePromptImages';
 import type { createIdempotencyGuard } from '../utils/experienceContinuity';
 import type { createTimerBag } from './ephemeralStores';
 import {
-  applyBindingUpdatesToSessions, approvalAttemptKey, clearApprovalCommandAttempts, questionAttemptKey, rememberApprovalCommandAttempt, removeApproval, removeQuestion, remoteUserKey,
+  applyBindingUpdatesToSessions, approvalAttemptKey, clearApprovalCommandAttempts, clearQuestionCommandAttempts,
+  questionAttemptKey, rememberApprovalCommandAttempt, rememberQuestionCommandAttempt, removeApproval, removeQuestion, remoteUserKey,
   transitionControlFsm,
   type AgentHubControlPhase,
   type GlobalRemoteApproval,
@@ -163,6 +164,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     sendingPromptSessionsRef.current.clear();
     approvalCmdIdsRef.current.clear();
     clearApprovalCommandAttempts();
+    clearQuestionCommandAttempts();
     clearAllQuestionDrafts();
     if (candidateCmdIdsRef.current.size > 0) {
       sessionsRef.current = prunePendingCandidateSessions(sessionsRef.current, candidateCmdIdsRef.current);
@@ -726,6 +728,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       if (!idempotencyRef.current.tryAcquire(guardKey)) return 'failed';
 
       const clientCmdId = getOrCreateQuestionCmdId(guardKey, answer, makeClientCmdId);
+      rememberQuestionCommandAttempt(clientCmdId, { runnerId: rid, hubSessionId: question.hubSessionId, questionId: question.questionId, hostGeneration: hostGen, turnId: question.turnId });
       setResolvingIds((prev) => new Set(prev).add(guardKey));
       const epoch = activeConnectionEpochRef.current;
       let succeeded = false;

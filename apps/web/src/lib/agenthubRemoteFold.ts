@@ -257,6 +257,7 @@ export interface RemotePendingQuestion {
   header?: string;
   options: RemoteQuestionOption[];
   multiSelect: boolean;
+  answerState?: { status: 'pending' | 'failed' | 'rejected'; clientCmdId?: string; error?: string };
 }
 
 export interface RemoteTranscriptItem {

@@ -8,6 +8,7 @@
  * Author: Tanner
  */
 import { clearAgentHubInsightsCache } from './agenthubInsightsCache';
+import { clearApprovalCommandAttempts, clearQuestionCommandAttempts } from '../state/agentHubFsm';
 import { clearCachedRemoteSessionEvents } from '../state/agentHubPreload';
 import { disconnectArchiveSync, resetArchiveCapabilities } from '../state/archivedSessionsStore';
 import { clearBootstrapSwrSnapshot, LS_PRODUCT_KEYS } from '../state/productAndroidBridge';
@@ -84,6 +85,8 @@ export function clearPlatformTenantCaches(): void {
   clearBootstrapSwrSnapshot();
   clearAgentHubInsightsCache();
   clearCachedRemoteSessionEvents();
+  clearApprovalCommandAttempts();
+  clearQuestionCommandAttempts();
   clearAllQuestionDrafts();
   if (typeof window === 'undefined') {
     disconnectArchiveSync();

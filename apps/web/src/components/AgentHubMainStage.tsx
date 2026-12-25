@@ -697,6 +697,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
               <AgentHubQuestionCard
                 key={attemptKey}
                 question={question}
+                session={session}
                 busy={interventionsBlocked || resolvingIds.has(attemptKey)}
                 offline={!agentHub.browserOnline || !session.online}
                 isEn={isEn}
