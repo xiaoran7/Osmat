@@ -130,11 +130,13 @@ export function resolveGlobalShortcutAction(
     return null;
   }
 
-  if (event.altKey && !mod && (key === '1' || key === '2')) {
-    return 'focus-sidebar-search';
-  }
-  if (event.altKey && !mod && key === '3' && context.dovetEnabled) {
-    return 'open-dovet';
+  if (event.altKey && !mod && !event.isComposing && !isEditableShortcutTarget(event.target)) {
+    if (key === '1' || key === '2' || event.code === 'Digit1' || event.code === 'Digit2') {
+      return 'focus-sidebar-search';
+    }
+    if ((key === '3' || event.code === 'Digit3') && context.dovetEnabled) {
+      return 'open-dovet';
+    }
   }
   if (mod && !event.shiftKey && !event.altKey && key === 'b') {
     return 'toggle-left-sidebar';

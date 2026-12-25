@@ -41,11 +41,10 @@ import { isAnyLiveExecutionState, isCodexNativeThreadId, preserveFinishedCodexTu
 import { computeResumeStartCursor } from '../lib/agenthubRemoteClient';
 import { reconcileSessionSnapshot, resolveEffectiveBindingStateAtMs } from './sessionStateFence';
 import {
-  ensurePrevFirstSeenOrder,
   normalizeRunnerInterventions,
   pendingApprovalsEqual,
   pendingQuestionsEqual,
-  preserveFirstSeenAtMs,
+  reconcileRunnerInterventionEntries,
 } from './agentHubInterventionOrder';
 
 export { resolveEffectiveBindingStateAtMs };
@@ -445,6 +444,8 @@ function transcriptItemEqual(a: MergedRemoteTranscriptItem, b: MergedRemoteTrans
     a.optimisticErrorCode === b.optimisticErrorCode &&
     a.optimisticId === b.optimisticId &&
     a.optimisticError === b.optimisticError &&
+    a.optimisticRawText === b.optimisticRawText &&
+    a.optimisticAttachments === b.optimisticAttachments &&
     sameTranscriptImages(a.images, b.images)
   );
 }
@@ -567,18 +568,9 @@ export function reconcileRunnerInterventions<
   prev: Record<string, T>,
   updatedById: ReadonlyMap<string, RemoteRunnerInfo>,
   extractItems: (runner: RemoteRunnerInfo) => Array<[string, T]>,
+  opts?: { stale?: boolean; prevGenById?: ReadonlyMap<string, string> },
 ): Record<string, T> {
-  const stampedPrev = ensurePrevFirstSeenOrder(prev);
-  const next: Record<string, T> = {};
-  for (const [id, item] of Object.entries(stampedPrev)) {
-    if (!updatedById.has(item.runnerId)) next[id] = item;
-  }
-  for (const fresh of updatedById.values()) {
-    for (const [id, entry] of extractItems(fresh)) {
-      next[id] = preserveFirstSeenAtMs(stampedPrev[id], entry);
-    }
-  }
-  return stabilizeRecordMap(prev, next);
+  return stabilizeRecordMap(prev, reconcileRunnerInterventionEntries(prev, updatedById, extractItems, opts));
 }
 
 /** Exponential backoff schedule (3s -> 6s -> 12s -> 24s -> 30s) for silent background recovery. */

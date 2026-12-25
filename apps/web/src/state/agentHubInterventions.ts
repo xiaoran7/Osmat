@@ -521,13 +521,11 @@ export function mergeGlobalPendingApprovals(
         (receipt?.result?.binding as { host_generation?: string } | undefined)?.host_generation ||
         (receipt?.result as { host_generation?: string } | undefined)?.host_generation;
       const cmdTurn = recorded?.turnId || extractCommandTurnId(command, receipt);
-      if (!sameOptionalFence(cmdGen, app.hostGeneration) || !sameOptionalFence(cmdTurn, app.turnId)) continue;
+      // Real Runner `resolve_approval` receipts (`session_host_exec.rs`) omit `turn_id`.
+      // Defer to the authoritative snapshot when turn or generation cannot be confirmed.
+      if (!isFenceConfirmed(cmdGen, app.hostGeneration) || !isFenceConfirmed(cmdTurn, app.turnId)) continue;
       if (receipt?.status === 'accepted' && !(receipt.result && 'response_sent' in receipt.result && receipt.result.response_sent === false)) {
-        // Real Runner `resolve_approval` receipts (`session_host_exec.rs`) omit `turn_id`.
-        // Defer to the authoritative snapshot when turn or generation cannot be confirmed.
-        if (isFenceConfirmed(cmdGen, app.hostGeneration) && isFenceConfirmed(cmdTurn, app.turnId)) {
-          merged.delete(key);
-        }
+        merged.delete(key);
       } else {
         const nextStatus: 'pending' | 'failed' = !receipt || receipt.status === 'indeterminate' ? 'pending' : 'failed';
         const nextCmdId = command.client_cmd_id || undefined;

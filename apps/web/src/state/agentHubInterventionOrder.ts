@@ -216,3 +216,53 @@ export function selectUrgentRemoteIntervention(
       : null;
   return { top, approvalCount, questionCount, totalCount };
 }
+
+/**
+ * Reconciles pending approvals or questions for refreshed runners, preserving
+ * stale `/hello` cursor fencing (`opts.stale` / `opts.prevGenById`) and monotonic
+ * `firstSeenAtMs` arrival order across refreshes without mutating `prev` when no
+ * incoming entries are applied.
+ */
+export function reconcileRunnerInterventionEntries<
+  T extends { runnerId: string; hostGeneration?: string; turnId?: string; firstSeenAtMs?: number },
+>(
+  prev: Record<string, T>,
+  updatedById: ReadonlyMap<string, RemoteRunnerInfo>,
+  extractItems: (runner: RemoteRunnerInfo) => Array<[string, T]>,
+  opts?: { stale?: boolean; prevGenById?: ReadonlyMap<string, string> },
+): Record<string, T> {
+  const stale = Boolean(opts?.stale);
+  const next: Record<string, T> = {};
+  for (const [id, item] of Object.entries(prev)) {
+    const fresh = updatedById.get(item.runnerId);
+    if (!fresh) {
+      next[id] = item;
+      continue;
+    }
+    if (!stale) continue;
+    const prevGen = opts?.prevGenById?.get(fresh.id);
+    const genChanged = Boolean(prevGen && fresh.hostGeneration && prevGen !== fresh.hostGeneration);
+    const keepPrev = genChanged
+      ? Boolean(item.hostGeneration && item.hostGeneration === fresh.hostGeneration)
+      : !(item.hostGeneration && fresh.hostGeneration && item.hostGeneration !== fresh.hostGeneration);
+    if (keepPrev) next[id] = item;
+  }
+  const incoming: Array<[string, T]> = [];
+  for (const fresh of updatedById.values()) {
+    for (const [id, entry] of extractItems(fresh)) {
+      if (!stale || !(id in next)) incoming.push([id, entry]);
+    }
+  }
+  if (incoming.length === 0) return next;
+  const stampedPrev = ensurePrevFirstSeenOrder(prev);
+  if (stampedPrev !== prev) {
+    for (const id of Object.keys(next)) {
+      const stamped = stampedPrev[id];
+      if (stamped !== undefined) next[id] = stamped;
+    }
+  }
+  for (const [id, entry] of incoming) {
+    next[id] = preserveFirstSeenAtMs(stampedPrev[id], entry);
+  }
+  return next;
+}

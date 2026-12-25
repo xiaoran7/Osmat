@@ -5,6 +5,7 @@
  * Author: Tanner
  */
 import type { MutableRefObject } from 'react';
+import { expandSlashCommandPrompt } from '@osmat/harness';
 import { MAX_REMOTE_ATTACHMENT_BYTES, MAX_REMOTE_COMMAND_BYTES } from '@osmat/protocol';
 import { DEFAULT_PERMISSION, remotePermissionSettings, type ComposerPermission } from './composerPermissions';
 import { isCodexGoalCommand } from './agentSlashCommands';
@@ -435,7 +436,7 @@ export function submitRemoteWorkspaceLaunch(params: {
   store: Pick<
     OsmatProductStore,
     'quotes' | 'pushToast' | 'setComposerText' | 'clearQuotes' | 'clearImageAttachments' | 'removeImageAttachment'
-  >;
+  > & Partial<Pick<OsmatProductStore, 'commands'>>;
   composerText: string;
   composerTextRef: MutableRefObject<string>;
   draftScopeKey: string;
@@ -477,11 +478,14 @@ export function submitRemoteWorkspaceLaunch(params: {
     setOpenMenu('workspace');
     return;
   }
+  const expandedText = composerText.trim()
+    ? expandSlashCommandPrompt(composerText, store.commands ?? []).text
+    : composerText;
   const preflight = preflightRemoteLaunch({
     runner,
     workspacePath: activeRemoteLaunch.workspacePath,
     agentType: activeRemoteAgentId,
-    text: composerText,
+    text: expandedText,
     quotes: store.quotes,
     images: attachedImages,
     model: remoteModelId || undefined,
