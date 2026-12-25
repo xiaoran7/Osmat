@@ -81,17 +81,37 @@ impl<T: NativeTransport> NativeSessionHost<T> {
                     return Err(NativeError::rejected("session_control_releasing"));
                 }
                 if existing.control_connected && *mode != ConnectMode::Preview {
-                    // Already connected to this exact native session; re-enqueue history and context usage idempotently.
-                    self.enqueue_session_history_and_usage(&existing, None);
+                    let active_turn = existing.current_turn_id.is_some()
+                        || existing.execution_state.is_active_turn();
+                    let provider_response = json!({
+                        "thread": {
+                            "id": existing.provider_session_id,
+                            "cwd": existing.workspace_path,
+                            "status": existing.execution_state.provider_status()
+                        }
+                    });
+                    if let Some(init) = initial_prompt {
+                        if active_turn {
+                            return Err(NativeError::rejected("session_busy_or_unknown"));
+                        }
+                        return self.dispatch_initial_prompt(
+                            hub_id,
+                            &command.client_cmd_id,
+                            init,
+                            model.as_deref(),
+                            permission_mode.as_deref(),
+                            &existing,
+                            enqueue_history,
+                            None,
+                            provider_response,
+                        );
+                    }
+                    if enqueue_history && !active_turn {
+                        self.enqueue_session_history_and_usage(&existing, None);
+                    }
                     return Ok(json!({
                         "binding": existing,
-                        "provider_response": {
-                            "thread": {
-                                "id": existing.provider_session_id,
-                                "cwd": existing.workspace_path,
-                                "status": { "type": "idle" }
-                            }
-                        }
+                        "provider_response": provider_response
                     }));
                 }
             }
@@ -336,37 +356,18 @@ impl<T: NativeTransport> NativeSessionHost<T> {
             }
 
             if let Some(init) = initial_prompt {
-                // Dispatch `turn/start` BEFORE loading disk transcript history so the
-                // Agent begins working immediately, then preserve exact event ordering
-                // (`history/snapshot` ahead of the new `userMessage`).
-                let effective_model = init.model.as_deref().or(model.as_deref());
-                let effective_perm = init
-                    .permission_mode
-                    .as_deref()
-                    .or(permission_mode.as_deref());
-                let pre_len = self.pending_historical_events.len();
-                match self.dispatch_turn_for_session(
+                match self.dispatch_initial_prompt(
                     hub_id,
                     &command.client_cmd_id,
-                    &init.text,
-                    init.effort.as_deref(),
-                    effective_model,
-                    effective_perm,
-                    &init.attachments,
-                    true,
+                    init,
+                    model.as_deref(),
+                    permission_mode.as_deref(),
+                    &binding,
+                    should_enqueue_history,
+                    turns_source,
+                    sanitized_response,
                 ) {
-                    Ok(mut turn_result) => {
-                        if should_enqueue_history {
-                            let new_user_events: Vec<HostEvent> =
-                                self.pending_historical_events.drain(pre_len..).collect();
-                            self.enqueue_session_history_and_usage(&binding, turns_source);
-                            self.pending_historical_events.extend(new_user_events);
-                        }
-                        let updated_binding = self.sessions.get(hub_id).cloned().unwrap_or(binding);
-                        turn_result["binding"] = json!(updated_binding);
-                        turn_result["provider_response"] = sanitized_response;
-                        return Ok(turn_result);
-                    }
+                    Ok(turn_result) => return Ok(turn_result),
                     Err(err) => {
                         if *mode == ConnectMode::Create && !had_existing {
                             self.sessions.remove(hub_id);
@@ -388,7 +389,7 @@ impl<T: NativeTransport> NativeSessionHost<T> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_turn_for_session(
+    pub(super) fn dispatch_turn_for_session(
         &mut self,
         hub_id: &str,
         client_cmd_id: &str,

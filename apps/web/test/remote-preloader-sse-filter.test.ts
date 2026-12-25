@@ -168,6 +168,7 @@ describe('Remote preloader SSE envelope pre-filter', () => {
       { event: 'remote', id: '23', data: JSON.stringify({ cursor: 23, payload: { type: 'event', event: { hub_session_id: 'bg-1' } } }) },
       { event: 'remote', id: '24', data: JSON.stringify({ runner_id: 'desk', cursor: 24, payload: { type: 'event', event: { kind: 'turn/completed' } } }) },
       { event: 'remote', id: '25', data: JSON.stringify({ runner_id: 'desk', cursor: 25, payload: { type: 'receipt', receipt: { status: 'accepted' } } }) },
+      makeReceiptFrame('', 25),
       { event: 'remote', id: '26', data: '{malformed-json' },
       { event: 'remote', id: '27', data: '' },
     ];
