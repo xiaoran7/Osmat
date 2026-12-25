@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `scripts/smoke-viewport.mjs` 在共享浏览器配置目录顺序执行 4 个视口场景时未清理 `osmat.v25.stage-state`、`osmat.v25.session-drafts` 与 `osmat.v25.scroll-positions` 导致后 3 个场景因残留 `lastLocalSessionId` 自动进入会话页并隐藏欢迎页 `.is-remote-agent-trigger` 的问题，在不改动生产持久化行为的前提下恢复跨场景隔离。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
