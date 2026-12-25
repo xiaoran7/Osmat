@@ -380,7 +380,7 @@ export function useDraftPersistence(
 ) {
   const latestRef = useRef(latest);
   latestRef.current = latest;
-  const mountInvalidationEpochRef = useRef(draftInvalidationEpoch);
+  const invalidationEpochRef = useRef(draftInvalidationEpoch);
   const scopeKeyRef = useRef(scopeKey);
   const scopeSnapshotRef = useRef<{ scopeKey: string; text: string; revision: number }>({
     scopeKey,
@@ -397,7 +397,7 @@ export function useDraftPersistence(
   scopeKeyRef.current = scopeKey;
   const timerRef = useRef<number | null>(null);
 
-  const isInvalidatedMount = () => mountInvalidationEpochRef.current !== draftInvalidationEpoch;
+  const isInvalidated = () => invalidationEpochRef.current !== draftInvalidationEpoch;
 
   const clearTimer = () => {
     if (timerRef.current !== null) {
@@ -408,7 +408,7 @@ export function useDraftPersistence(
 
   const flushScope = (targetScope: string, nextText: string) => {
     clearTimer();
-    if (!targetScope || isInvalidatedMount()) return;
+    if (!targetScope || isInvalidated()) return;
     if (getMirroredSessionDraft(targetScope) === nextText) {
       return;
     }
@@ -422,7 +422,8 @@ export function useDraftPersistence(
   };
 
   useEffect(() => {
-    if (!enabled || !scopeKey || isInvalidatedMount()) return;
+    if (!enabled || !scopeKey) return;
+    invalidationEpochRef.current = draftInvalidationEpoch;
     readSessionDraft(scopeKey);
     scopeSnapshotRef.current = {
       scopeKey,
@@ -436,7 +437,7 @@ export function useDraftPersistence(
     window.addEventListener('pagehide', flush);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      if (isInvalidatedMount()) {
+      if (isInvalidated()) {
         clearTimer();
       } else if (scopeKeyRef.current === scopeKey) {
         flushScope(scopeKey, latestRef.current.current);
@@ -455,9 +456,12 @@ export function useDraftPersistence(
   }, [scopeKey, enabled]);
 
   useEffect(() => {
-    if (!enabled || !scopeKey || isInvalidatedMount()) {
+    if (!enabled || !scopeKey) {
       clearTimer();
       return;
+    }
+    if (isInvalidated()) {
+      invalidationEpochRef.current = draftInvalidationEpoch;
     }
     if (getMirroredSessionDraft(scopeKey) === text) {
       clearTimer();

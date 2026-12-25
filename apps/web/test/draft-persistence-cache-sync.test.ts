@@ -467,5 +467,37 @@ describe('shared draft cache sync and unmount flush regressions', () => {
     unmountHarness(harness);
     harness = null;
     expect(readSessionDraft(nextTenantScope)).toBe('tenant B fresh draft');
+
+    // 4. Composer that stays mounted across workspace switch does not flush old draft
+    //    on parent re-render or scope switch, yet resumes persisting new workspace input
+    harness = createHookHarness();
+    const wsAScope = 'local:welcome';
+    const stayedMountedLatest = { current: 'tenant A welcome draft' };
+    renderHook(harness, wsAScope, stayedMountedLatest.current, stayedMountedLatest);
+    vi.advanceTimersByTime(180);
+    expect(readSessionDraft(wsAScope)).toBe('tenant A welcome draft');
+
+    clearPlatformTenantCaches();
+    expect(env.store.has(DRAFTS_KEY)).toBe(false);
+    env.setItemSpy.mockClear();
+
+    // Parent re-render with unchanged props (e.g. refreshAccount) must not write back
+    renderHook(harness, wsAScope, stayedMountedLatest.current, stayedMountedLatest);
+    vi.advanceTimersByTime(200);
+    expect(env.setItemSpy).not.toHaveBeenCalled();
+
+    // Switching to a new workspace session must not flush the old tenant draft,
+    // and typing in the new session persists normally
+    stayedMountedLatest.current = '';
+    renderHook(harness, 'local:ws-b-session', '', stayedMountedLatest);
+    expect(env.setItemSpy).not.toHaveBeenCalled();
+    expect(readSessionDraft(wsAScope)).toBe('');
+
+    stayedMountedLatest.current = 'workspace B draft';
+    renderHook(harness, 'local:ws-b-session', stayedMountedLatest.current, stayedMountedLatest);
+    vi.advanceTimersByTime(100);
+    unmountHarness(harness);
+    harness = null;
+    expect(readSessionDraft('local:ws-b-session')).toBe('workspace B draft');
   });
 });
