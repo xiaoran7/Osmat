@@ -502,6 +502,8 @@ export function buildLocalSessionEnvelope(
 ): Record<string, unknown> {
   const trimmedRunnerId = runnerId.trim();
   const liveHostGen = hostGeneration.trim();
+  const bindingHostGen = typeof binding.host_generation === 'string' ? binding.host_generation.trim() : '';
+  const resolvedHostGen = bindingHostGen || liveHostGen;
   const hid = typeof binding.hub_session_id === 'string' ? binding.hub_session_id : '';
   const provider = inferProviderFromBinding(binding);
   const safeWsPath = resolvePreferredWorkspacePath(undefined, binding.workspace_path, pathToWsId) ?? '';
@@ -518,7 +520,7 @@ export function buildLocalSessionEnvelope(
     provider,
     online: true,
     local_direct: true,
-    host_generation: liveHostGen,
+    host_generation: resolvedHostGen,
     workspace_path: safeWsPath,
     execution_state: binding.execution_state ?? 'idle',
     control_connected: controlConnected,
@@ -528,7 +530,7 @@ export function buildLocalSessionEnvelope(
       ...binding,
       ...(desktopActive !== undefined ? { desktop_active: desktopActive } : {}),
       ...(activityAtMs > 0 ? { last_activity_at_ms: activityAtMs } : {}),
-      ...(liveHostGen ? { host_generation: liveHostGen } : {}),
+      ...(resolvedHostGen ? { host_generation: resolvedHostGen } : {}),
       ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
     },
   };
