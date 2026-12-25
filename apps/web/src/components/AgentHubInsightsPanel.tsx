@@ -42,6 +42,7 @@ import {
   MAX_TREND_BUCKETS,
 } from './AgentHubInsightsCharts';
 import { SegmentedControl } from './Primitives';
+import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT } from '../utils/experienceContinuity';
 
 export interface InsightsOutputSpeedSummary {
   label: string;
@@ -293,8 +294,12 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', onVisibilityChange);
     }
+    const onPowerResumed = () => {
+      if (isBrowserOnline()) checkStale();
+    };
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('online', checkStale);
+      window.addEventListener(OSMAT_POWER_RESUMED_EVENT, onPowerResumed);
     }
     return () => {
       clearTimeout(timer);
@@ -303,6 +308,7 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
       }
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
         window.removeEventListener('online', checkStale);
+        window.removeEventListener(OSMAT_POWER_RESUMED_EVENT, onPowerResumed);
       }
     };
   }, [lastFetchedAt, isStale]);

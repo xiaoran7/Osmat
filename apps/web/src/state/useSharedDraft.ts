@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { requestRemoteV3Json, type RemoteSessionInfo } from '../lib/agenthubRemoteClient';
-import { readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
+import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT, readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
 import { readLocalJson, writeLocalJson } from './productAndroidBridge';
 import { remoteQueuePath } from './useRemotePromptQueue';
 
@@ -462,6 +462,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
   };
 
   const refresh = () => { void reconcile(); };
+  const onPowerResumed = () => { if (isBrowserOnline()) refresh(); };
   const onStorage = (e: StorageEvent) => {
     if (e.key !== null && e.key !== storageKey) return;
     sync = null;
@@ -478,6 +479,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', refresh);
     if (typeof window !== 'undefined') {
       window.addEventListener('online', refresh);
+      window.addEventListener(OSMAT_POWER_RESUMED_EVENT, onPowerResumed);
       window.addEventListener('storage', onStorage);
     }
   };
@@ -510,6 +512,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', refresh);
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', refresh);
+      window.removeEventListener(OSMAT_POWER_RESUMED_EVENT, onPowerResumed);
       window.removeEventListener('storage', onStorage);
     }
   };

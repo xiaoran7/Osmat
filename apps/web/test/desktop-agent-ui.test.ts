@@ -1,6 +1,39 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+type MinimalHookHarness = {
+  state: unknown;
+  initialized: boolean;
+  cleanup: (() => void) | void;
+  pendingEffect: (() => void | (() => void)) | null;
+};
+let activeHookHarness: MinimalHookHarness | null = null;
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>();
+  return {
+    ...actual,
+    useState<T>(initial: T | (() => T)) {
+      const h = activeHookHarness;
+      if (!h) return actual.useState(initial);
+      if (!h.initialized) {
+        h.state = typeof initial === 'function' ? (initial as () => T)() : initial;
+        h.initialized = true;
+      }
+      const setState = (next: T | ((prev: T) => T)) => {
+        h.state = typeof next === 'function' ? (next as (prev: T) => T)(h.state as T) : next;
+      };
+      return [h.state as T, setState] as const;
+    },
+    useEffect(create: () => void | (() => void), deps?: unknown[]) {
+      const h = activeHookHarness;
+      if (!h) return actual.useEffect(create, deps);
+      h.pendingEffect = create;
+    },
+  };
+});
+
 import type { SessionTreeEntry, SkillDocument, WorkspaceTreeFileItem } from '@osmat/protocol';
 import { attachFilesToComposerQuotes, readImageFilesAsAttachments } from '../src/components/ComposerAuxiliaryBars';
 import {
@@ -30,14 +63,20 @@ import {
   type NormalizedRunStreamEvent,
 } from '../src/state/productSseClient';
 import { resolveActiveCaptionPayload } from '../src/utils/tauriHostBridge';
+import { createAgentHubWakeController, type WakeExecutionContext } from '../src/state/agentHubWake';
+import { registerWakeFreshnessListeners } from '../src/state/useProductStoreAux';
+import { OSMAT_POWER_RESUMED_EVENT, useNetworkStatus } from '../src/utils/experienceContinuity';
 
 const origWindow = (globalThis as { window?: unknown }).window;
 const origDocument = (globalThis as { document?: unknown }).document;
+const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
 
 afterEach(() => {
+  activeHookHarness = null;
   resetAndroidLoopbackTokenCacheForTest();
   (globalThis as { window?: unknown }).window = origWindow;
   (globalThis as { document?: unknown }).document = origDocument;
+  if (origNavigatorDesc) Object.defineProperty(globalThis, 'navigator', origNavigatorDesc);
 });
 
 describe('@osmat/web desktop agent UI parity', () => {
@@ -468,5 +507,108 @@ describe('@osmat/web desktop agent UI parity', () => {
       barHeight: 52,
       interactiveRects: [{ x: 12, y: 8, width: 36, height: 36 }],
     });
+  });
+
+  it('guards useNetworkStatus against offline power-resumed and synthetic online events', () => {
+    const win = new EventTarget();
+    let onlineFlag = false;
+    (globalThis as { window?: unknown }).window = win;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { get onLine() { return onlineFlag; } },
+    });
+
+    const harness: MinimalHookHarness = { state: undefined, initialized: false, cleanup: undefined, pendingEffect: null };
+    activeHookHarness = harness;
+    const initial = useNetworkStatus();
+    expect(initial).toEqual({ online: false, lastChangedAt: null });
+    harness.cleanup = harness.pendingEffect?.();
+    harness.pendingEffect = null;
+
+    // Power-resume while offline keeps status offline
+    win.dispatchEvent(new CustomEvent(OSMAT_POWER_RESUMED_EVENT));
+    expect(harness.state).toEqual({ online: false, lastChangedAt: null });
+
+    // Synthetic/spurious browser online event while navigator.onLine is false does not flip online to true
+    win.dispatchEvent(new Event('online'));
+    expect(harness.state).toEqual({ online: false, lastChangedAt: null });
+
+    // Real online recovery flips status to true
+    onlineFlag = true;
+    win.dispatchEvent(new Event('online'));
+    expect(harness.state).toMatchObject({ online: true });
+    expect(typeof (harness.state as { lastChangedAt: number | null }).lastChangedAt).toBe('number');
+
+    // Subsequent offline event flips status back to false
+    onlineFlag = false;
+    win.dispatchEvent(new Event('offline'));
+    expect(harness.state).toMatchObject({ online: false });
+
+    harness.cleanup?.();
+  });
+
+  it('skips agentHubWake and store wake refresh on offline osmat:power-resumed and revives immediately when online', () => {
+    const win = new EventTarget();
+    Object.defineProperty(win, 'location', {
+      configurable: true,
+      value: new URL('http://127.0.0.1:4390/'),
+    });
+    const doc = new EventTarget();
+    Object.defineProperty(doc, 'visibilityState', { configurable: true, value: 'visible' });
+    let onlineFlag = false;
+    (globalThis as { window?: unknown }).window = win;
+    (globalThis as { document?: unknown }).document = doc;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { get onLine() { return onlineFlag; } },
+    });
+
+    const origFetch = globalThis.fetch;
+    const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ sessions: [] }), { status: 200 }));
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    const wakes: WakeExecutionContext[] = [];
+    const detachWake = createAgentHubWakeController({
+      isHidden: () => false,
+      onWake: (ctx) => wakes.push(ctx),
+    }).attach(doc as unknown as Document, win as unknown as Window);
+
+    const reattachSpy = vi.fn(async () => false);
+    const detachStoreWake = registerWakeFreshnessListeners({
+      connectionMode: 'server-hub',
+      sessionsRef: { current: [] },
+      activeSessionIdRef: { current: 's1' },
+      streamingRunRef: { current: null },
+      startingRunRef: { current: false },
+      deletedSessionIdsRef: { current: new Set() },
+      setSessions: vi.fn(),
+      reattachActiveSessionRun: reattachSpy,
+      loadHistory: vi.fn(async () => {}),
+    });
+
+    try {
+      // Offline resume triggers zero wake or refresh callbacks
+      win.dispatchEvent(new CustomEvent(OSMAT_POWER_RESUMED_EVENT));
+      expect(wakes).toHaveLength(0);
+      expect(reattachSpy).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Online resume triggers immediate force-revive and store wake refresh
+      onlineFlag = true;
+      win.dispatchEvent(new CustomEvent(OSMAT_POWER_RESUMED_EVENT));
+      expect(wakes).toHaveLength(1);
+      expect(wakes[0]).toMatchObject({
+        reason: 'power-resumed',
+        forceRevive: true,
+        staleThresholdMs: 0,
+      });
+      expect(reattachSpy).toHaveBeenCalledTimes(1);
+      expect(reattachSpy).toHaveBeenCalledWith('s1');
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      detachWake();
+      detachStoreWake();
+      globalThis.fetch = origFetch;
+    }
   });
 });

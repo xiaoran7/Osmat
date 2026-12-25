@@ -6,7 +6,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { composerKey } from './composerPreferences';
-import { safeSetStorage } from '../utils/experienceContinuity';
+import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT, safeSetStorage } from '../utils/experienceContinuity';
 import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import type {
   CompiledSystemPrompt,
@@ -333,8 +333,9 @@ export function registerWakeFreshnessListeners(params: {
   let lastWakeAt = 0;
   const onWake = (ev?: Event) => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (ev?.type === OSMAT_POWER_RESUMED_EVENT && !isBrowserOnline()) return;
     const now = Date.now();
-    if (ev?.type !== 'online' && now - lastWakeAt < 1_000) return;
+    if (ev?.type !== 'online' && ev?.type !== OSMAT_POWER_RESUMED_EVENT && now - lastWakeAt < 1_000) return;
     lastWakeAt = now;
     const sid = params.activeSessionIdRef.current;
     const reattachPromise = sid && !params.streamingRunRef.current
@@ -367,12 +368,14 @@ export function registerWakeFreshnessListeners(params: {
   const timer = params.connectionMode === 'server-hub' ? setInterval(onWake, 30_000) : undefined;
   window.addEventListener('focus', onWake);
   window.addEventListener('online', onWake);
+  window.addEventListener(OSMAT_POWER_RESUMED_EVENT, onWake);
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onWake);
   return () => {
     disposed = true;
     clearInterval(timer);
     window.removeEventListener('focus', onWake);
     window.removeEventListener('online', onWake);
+    window.removeEventListener(OSMAT_POWER_RESUMED_EVENT, onWake);
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onWake);
   };
 }
