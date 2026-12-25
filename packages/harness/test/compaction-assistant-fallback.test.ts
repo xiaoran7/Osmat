@@ -431,4 +431,239 @@ describe('@osmat/harness — overflow latest-batch tool_result folding fallback'
     expect(result.compactionsTriggered).toBe(0);
     expect(result.entries.filter((e) => e.kind === 'compaction' || e.kind === 'context_edit')).toHaveLength(0);
   });
+
+  it('escalates to stage 2 latest-batch folding on multi-turn oversized read_file overflow, preserving signatures, reload parity, and recallSession', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(TEST_MODEL, analyzeTaskPrompt('inspect small then huge file'), diy, 'pi-sovereign');
+    const hugeBody = `HUGE_HEAD ${'HUGE_LOG_NEEDLE_99 '.repeat(1260)} HUGE_TAIL`;
+    const workspace = makeWorkspace({
+      'small.txt': 'SMALL_FILE_BODY '.repeat(150),
+      'huge.log': hugeBody,
+    });
+    const signedHugeCall = [
+      call('c2', 'read_file', { path: 'huge.log' }, { thoughtSignature: 'gem-sig-2' }),
+    ];
+    const providerCharLimit = 16_000;
+    const { requests, streamTurn } = makeScriptedStream([
+      () => ({ toolCalls: [call('c1', 'read_file', { path: 'small.txt' })] }),
+      () => ({
+        toolCalls: signedHugeCall,
+        thinkingBlocks: [
+          { type: 'thinking', thinking: 'inspect huge log next', signature: 'anth-sig-2' },
+          { type: 'redacted_thinking', data: 'redacted-turn-2' },
+        ],
+      }),
+      (req) => (JSON.stringify(req.messages).length > providerCharLimit
+        ? { ok: false, stopReason: 'error', errorMessage: 'HTTP 400 context_length_exceeded' }
+        : { text: 'unexpected' }),
+      (req) => (JSON.stringify(req.messages).length > providerCharLimit
+        ? { ok: false, stopReason: 'error', errorMessage: 'HTTP 400 context_length_exceeded' }
+        : { text: 'unexpected stage1 fit' }),
+      (req) => {
+        expect(JSON.stringify(req.messages).length).toBeLessThan(providerCharLimit);
+        return { text: 'Recovered via stage 2 folding.' };
+      },
+    ]);
+
+    const result = await runAdaptiveAgentLoop({
+      sessionId: 'ovf-multi-stage2-normal',
+      prompt: 'inspect small then huge file',
+      model: TEST_MODEL,
+      decision,
+      workspace,
+      diy,
+      streamTurn,
+      contextPolicy: { thresholdPct: 0 },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(requests).toHaveLength(5);
+    expect(result.compactionsTriggered).toBe(1);
+    expect(result.entries.filter((e) => e.kind === 'compaction')).toHaveLength(1);
+    const edits = result.entries.filter((e) => e.kind === 'context_edit');
+    expect(edits).toHaveLength(1);
+    expect(edits[0]?.contextEdit?.action).toBe('fold');
+
+    // Stage 1 (request index 3) pruned turn 1 but kept turn 2 unfolded.
+    const stage1Tool = requests[3]!.messages.find((m) => m.role === 'tool_result');
+    expect(stage1Tool?.toolCallId).toBe('c2');
+    expect(stage1Tool?.content).toContain('HUGE_LOG_NEEDLE_99');
+
+    // Stage 2 (request index 4) folded turn 2 at the signed assistant boundary.
+    const stage2Msgs = requests[4]!.messages;
+    expect(stage2Msgs).toMatchObject([
+      { role: 'user', content: expect.stringContaining('[Context Checkpoint Summary]') },
+      {
+        role: 'assistant',
+        toolCalls: [{ id: 'c2', name: 'read_file', thoughtSignature: 'gem-sig-2' }],
+        thinkingBlocks: [
+          { type: 'thinking', thinking: 'inspect huge log next', signature: 'anth-sig-2' },
+          { type: 'redacted_thinking', data: 'redacted-turn-2' },
+        ],
+      },
+      { role: 'tool_result', toolCallId: 'c2', toolName: 'read_file', isError: false, content: expect.stringContaining('[Folded by context_checkpoint:') },
+    ]);
+    expect(seedPriorMessages(result.entries).slice(0, -1)).toEqual(stage2Msgs);
+
+    const recalled = recallSession(result.entries, result.entries.at(-1)!.id, 'HUGE_LOG_NEEDLE_99');
+    expect(recalled).toHaveLength(1);
+    expect(recalled[0]?.tool).toBe('read_file');
+  });
+
+  it('escalates to stage 2 folding for multi-turn oversized failed tool_result and preserves head/tail excerpt and recallSession', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(TEST_MODEL, analyzeTaskPrompt('inspect then run failing build'), diy, 'pi-sovereign');
+    const workspace = makeWorkspace({ 'small.txt': 'SMALL_NOTE '.repeat(220) });
+    const headMarker = 'MULTI_ERR_HEAD: ReferenceError in loop.ts:88 ';
+    const tailMarker = ' MULTI_ERR_TAIL: build exited with code 2';
+    const hugeFailedLog = `${headMarker}${'MULTI_FAILED_NEEDLE_77 '.repeat(1050)}${tailMarker}`;
+    const providerCharLimit = 16_000;
+    const { requests, streamTurn } = makeScriptedStream([
+      () => ({ toolCalls: [call('c1', 'read_file', { path: 'small.txt' })] }),
+      () => ({ toolCalls: [call('err2', 'run_build', {})] }),
+      (req) => (JSON.stringify(req.messages).length > providerCharLimit
+        ? { ok: false, stopReason: 'error', errorMessage: '400 maximum context length exceeded' }
+        : { text: 'unexpected' }),
+      (req) => (JSON.stringify(req.messages).length > providerCharLimit
+        ? { ok: false, stopReason: 'error', errorMessage: '400 maximum context length exceeded' }
+        : { text: 'unexpected stage1 fit' }),
+      (req) => {
+        expect(JSON.stringify(req.messages).length).toBeLessThan(providerCharLimit);
+        return { text: 'Recovered failed build output via stage 2.' };
+      },
+    ]);
+
+    const result = await runAdaptiveAgentLoop({
+      sessionId: 'ovf-multi-stage2-failed',
+      prompt: 'inspect then run failing build',
+      model: TEST_MODEL,
+      decision,
+      workspace,
+      diy,
+      streamTurn,
+      contextPolicy: { thresholdPct: 0 },
+      extraTools: [{ name: 'run_build', description: 'run build', inputSchema: { type: 'object', properties: {} } }],
+      extraToolExecutor: async () => ({ ok: false, content: hugeFailedLog }),
+    });
+
+    expect(result.ok).toBe(true);
+    expect(requests).toHaveLength(5);
+    expect(result.compactionsTriggered).toBe(1);
+    const stage2Msgs = requests[4]!.messages;
+    const folded = stage2Msgs.find((m) => m.role === 'tool_result');
+    expect(folded).toMatchObject({ role: 'tool_result', toolCallId: 'err2', toolName: 'run_build', isError: true });
+    expect(folded?.content).toContain('[Folded failed tool_result]');
+    expect(folded?.content).toContain(headMarker.trim());
+    expect(folded?.content).toContain(tailMarker.trim());
+    expect(seedPriorMessages(result.entries).slice(0, -1)).toEqual(stage2Msgs);
+
+    const recalled = recallSession(result.entries, result.entries.at(-1)!.id, 'MULTI_FAILED_NEEDLE_77');
+    expect(recalled).toHaveLength(1);
+    expect(recalled[0]?.tool).toBe('run_build');
+  });
+
+  it('completes normal multi-turn overflow in one retry without folding the unread latest batch', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(TEST_MODEL, analyzeTaskPrompt('read old log then check latest note'), diy, 'pi-sovereign');
+    const latestUnread = `LATEST_UNREAD_MARKER ${'detail '.repeat(55)}`;
+    const workspace = makeWorkspace({
+      'old-big.log': 'OLD_HISTORY_LINE '.repeat(1200),
+      'latest.txt': latestUnread,
+    });
+    const providerCharLimit = 16_000;
+    const { requests, streamTurn } = makeScriptedStream([
+      () => ({ toolCalls: [call('c1', 'read_file', { path: 'old-big.log' })] }),
+      () => ({ toolCalls: [call('c2', 'read_file', { path: 'latest.txt' })] }),
+      (req) => (JSON.stringify(req.messages).length > providerCharLimit
+        ? { ok: false, stopReason: 'error', errorMessage: 'HTTP 400 context_length_exceeded' }
+        : { text: 'unexpected' }),
+      (req) => {
+        expect(JSON.stringify(req.messages).length).toBeLessThan(providerCharLimit);
+        return { text: 'Read latest.txt intact on stage 1.' };
+      },
+    ]);
+
+    const result = await runAdaptiveAgentLoop({
+      sessionId: 'ovf-multi-stage1-only',
+      prompt: 'read old log then check latest note',
+      model: TEST_MODEL,
+      decision,
+      workspace,
+      diy,
+      streamTurn,
+      contextPolicy: { thresholdPct: 0 },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(requests).toHaveLength(4);
+    expect(result.compactionsTriggered).toBe(1);
+    const retryTool = requests[3]!.messages.find((m) => m.role === 'tool_result');
+    expect(retryTool?.toolCallId).toBe('c2');
+    expect(retryTool?.content).toContain('LATEST_UNREAD_MARKER');
+    expect(retryTool?.content).not.toContain('[Folded ');
+    expect(result.entries.filter((e) => e.kind === 'context_edit')).toHaveLength(0);
+  });
+
+  it('rolls back with zero commits when stage 2 also overflows, and ignores forceFoldAllToolResults on non-overflow triggers', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(TEST_MODEL, analyzeTaskPrompt('inspect small then huge file'), diy, 'pi-sovereign');
+    const workspace = makeWorkspace({
+      'small.txt': 'SMALL_FILE_BODY '.repeat(150),
+      'huge.log': 'HUGE_DATA '.repeat(2600),
+    });
+    const { requests, streamTurn } = makeScriptedStream([
+      () => ({ toolCalls: [call('c1', 'read_file', { path: 'small.txt' })] }),
+      () => ({ toolCalls: [call('c2', 'read_file', { path: 'huge.log' })] }),
+      () => ({ ok: false, stopReason: 'error', errorMessage: 'HTTP 400 context_length_exceeded' }),
+      () => ({ ok: false, stopReason: 'error', errorMessage: 'HTTP 400 context_length_exceeded' }),
+      () => ({ ok: false, stopReason: 'error', errorMessage: 'HTTP 400 context_length_exceeded' }),
+    ]);
+
+    const failed = await runAdaptiveAgentLoop({
+      sessionId: 'ovf-multi-stage2-rollback',
+      prompt: 'inspect small then huge file',
+      model: TEST_MODEL,
+      decision,
+      workspace,
+      diy,
+      streamTurn,
+      contextPolicy: { thresholdPct: 0 },
+    });
+
+    expect(failed.ok).toBe(false);
+    expect(requests).toHaveLength(5);
+    expect(failed.compactionsTriggered).toBe(0);
+    expect(failed.entries.filter((e) => e.kind === 'compaction' || e.kind === 'context_edit')).toHaveLength(0);
+
+    const shot = { mediaType: 'image/png' as const, dataBase64: 'AAAA', name: 'shot.png' };
+    const entries: SessionTreeEntry[] = [
+      mk('u1', null, 'user', 'turn 1'),
+      mk('a1', 'u1', 'assistant', 'step 1', { toolCalls: [call('k1', 'read_file')] }),
+      mk('t1', 'a1', 'tool_result', 'old '.repeat(200), { toolCallId: 'k1', toolName: 'read_file' }),
+      mk('a2', 't1', 'assistant', 'step 2', { toolCalls: [call('k2', 'desktop_screenshot')] }),
+      mk('t2', 'a2', 'tool_result', 'ok', { toolCallId: 'k2', toolName: 'desktop_screenshot', images: [shot] }),
+    ];
+    for (const [trigger, foldOnly] of [
+      ['threshold', false],
+      ['manual', false],
+      ['model-self-checkpoint', false],
+      ['overflow-recovery', true],
+    ] as const) {
+      const staged = prepareCheckpoint({
+        request: { trigger, summary: 'Context limit', goal: 'fix', keepRecentTurns: 1, foldOnly, forceFoldAllToolResults: true },
+        entries,
+        leaf: 't2',
+        messages: messagesFromProjection(entries),
+        system: ['sys'],
+        protocol: 'anthropic-messages',
+        currentPromptId: 'u1',
+        currentPrompt: 'fix',
+        readFiles: new Set(),
+        modifiedFiles: [],
+        todos: [],
+        constraints: [],
+      });
+      expect(staged.projected.find((m) => m.role === 'tool_result' && m.toolCallId === 'k2')?.images).toHaveLength(1);
+    }
+  });
 });
