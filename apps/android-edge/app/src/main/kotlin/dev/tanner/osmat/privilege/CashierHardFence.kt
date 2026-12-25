@@ -105,6 +105,7 @@ object CashierHardFence {
         visibleTexts: List<String>,
         hasPasswordNode: Boolean,
         additionalPackages: Collection<String> = emptyList(),
+        additionalActivities: Collection<String> = emptyList(),
     ): FenceVerdict {
         if (hasPasswordNode) {
             return blockedVerdict(
@@ -127,27 +128,39 @@ object CashierHardFence {
 
         val hasWeChat = normalizedPkg == WECHAT_PACKAGE ||
             additionalPackages.any { it.trim().equals(WECHAT_PACKAGE, ignoreCase = true) }
-        if (normalizedActivity.isNotEmpty()) {
+        val normalizedActivities = LinkedHashSet<String>()
+        if (normalizedActivity.isNotEmpty()) normalizedActivities.add(normalizedActivity)
+        for (extra in additionalActivities) {
+            val norm = extra.trim().lowercase()
+            if (norm.isNotEmpty()) normalizedActivities.add(norm)
+        }
+        if (normalizedActivities.isNotEmpty()) {
             if (hasWeChat) {
-                val matchedWeChatToken = WECHAT_FINANCE_ACTIVITY_TOKENS.firstOrNull { token ->
-                    normalizedActivity.contains(token)
+                for (act in normalizedActivities) {
+                    val matchedWeChatToken = WECHAT_FINANCE_ACTIVITY_TOKENS.firstOrNull { token ->
+                        act.contains(token)
+                    }
+                    if (matchedWeChatToken != null) {
+                        return blockedVerdict(
+                            reasonCode = "WECHAT_PAY_ACTIVITY_BLOCKED",
+                            matchedSignal = "$WECHAT_PACKAGE/$matchedWeChatToken",
+                        )
+                    }
                 }
-                if (matchedWeChatToken != null) {
+            }
+            for (act in normalizedActivities) {
+                val matchedCashierToken = GLOBAL_CASHIER_ACTIVITY_TOKENS.firstOrNull { token ->
+                    act.contains(token)
+                }
+                if (matchedCashierToken != null) {
+                    val hostLabel = act.substringBefore('/', missingDelimiterValue = "").ifEmpty {
+                        normalizedPkg.ifEmpty { "host" }
+                    }
                     return blockedVerdict(
-                        reasonCode = "WECHAT_PAY_ACTIVITY_BLOCKED",
-                        matchedSignal = "$WECHAT_PACKAGE/$matchedWeChatToken",
+                        reasonCode = "PAYMENT_ACTIVITY_BLOCKED",
+                        matchedSignal = "$hostLabel/$matchedCashierToken",
                     )
                 }
-            }
-            val matchedCashierToken = GLOBAL_CASHIER_ACTIVITY_TOKENS.firstOrNull { token ->
-                normalizedActivity.contains(token)
-            }
-            if (matchedCashierToken != null) {
-                val hostLabel = normalizedPkg.ifEmpty { "host" }
-                return blockedVerdict(
-                    reasonCode = "PAYMENT_ACTIVITY_BLOCKED",
-                    matchedSignal = "$hostLabel/$matchedCashierToken",
-                )
             }
         }
 
@@ -193,7 +206,8 @@ object CashierHardFence {
         if (raw.isEmpty()) return ""
         val sb = StringBuilder(raw.length)
         for (ch in raw) {
-            if (!ch.isWhitespace() && ch != '\u200B' && ch != '\u200C' && ch != '\u200D' && ch != '\uFEFF') {
+            val type = Character.getType(ch)
+            if (!ch.isWhitespace() && type != Character.FORMAT.toInt() && type != Character.CONTROL.toInt()) {
                 sb.append(ch)
             }
         }

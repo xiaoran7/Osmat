@@ -512,7 +512,10 @@ class ShizukuStepExecutor(
         height: Int,
     ): ShizukuUiTreeParser.ParsedUiScreen {
         if (!controller.canDumpUiXml(displayId)) {
-            val topComp = queryTopComponentForDisplay(displayId)
+            val visibleComps = queryVisibleComponentsForDisplay(displayId)
+            val topComp = visibleComps.firstOrNull()
+            val visiblePackages = visibleComps.mapTo(LinkedHashSet()) { it.first }
+            val visibleActivities = visibleComps.mapTo(LinkedHashSet()) { it.second }
             if (topComp != null) {
                 activePackage = topComp.first
                 activeActivity = topComp.second
@@ -527,9 +530,14 @@ class ShizukuStepExecutor(
                 elements = emptyList(),
                 totalElements = 0,
                 uiTreeNote = if (topComp != null) "virtual_display_visual_only" else NOTE_VD_TOP_UNKNOWN,
+                allRawPackages = visiblePackages,
+                allRawActivities = visibleActivities,
             )
         }
-        val topComp = queryTopComponentForDisplay(0)
+        val visibleComps = queryVisibleComponentsForDisplay(0)
+        val topComp = visibleComps.firstOrNull()
+        val visiblePackages = visibleComps.mapTo(LinkedHashSet()) { it.first }
+        val visibleActivities = visibleComps.mapTo(LinkedHashSet()) { it.second }
         if (topComp != null) {
             activePackage = topComp.first
             activeActivity = topComp.second
@@ -546,6 +554,8 @@ class ShizukuStepExecutor(
                 elements = emptyList(),
                 totalElements = 0,
                 uiTreeNote = "$NOTE_UI_DUMP_ERROR_PREFIX${dump.error ?: "unknown"}",
+                allRawPackages = visiblePackages,
+                allRawActivities = visibleActivities,
             )
         }
         val parsed = ShizukuUiTreeParser.parse(
@@ -561,17 +571,18 @@ class ShizukuStepExecutor(
         return if (topComp != null) {
             parsed.copy(
                 activity = topComp.second,
-                allRawPackages = parsed.allRawPackages + topComp.first,
+                allRawPackages = parsed.allRawPackages + visiblePackages,
+                allRawActivities = parsed.allRawActivities + visibleActivities,
             )
         } else {
             parsed
         }
     }
 
-    private suspend fun queryTopComponentForDisplay(displayId: Int): Pair<String, String>? {
+    private suspend fun queryVisibleComponentsForDisplay(displayId: Int): List<Pair<String, String>> {
         val res = backend.exec(listOf("dumpsys", "activity", "activities"), timeoutMs = 4_000L, idempotent = true)
-        if (!res.ok || res.stdout.isBlank()) return null
-        return ShizukuDisplayInspector.parseTopComponentForDisplay(res.stdout, displayId)
+        if (!res.ok || res.stdout.isBlank()) return emptyList()
+        return ShizukuDisplayInspector.parseVisibleComponentsForDisplay(res.stdout, displayId)
     }
 
     private suspend fun resolveComponentOrViaCmd(query: String): Pair<String, String>? {
@@ -638,6 +649,7 @@ class ShizukuStepExecutor(
             visibleTexts = screen.allVisibleLabels(),
             hasPasswordNode = screen.hasPasswordNode,
             additionalPackages = screen.allPackages(),
+            additionalActivities = screen.allActivities(),
         )
         if (verdict.blocked) return verdict
         if (screen.displayId > 0 && screen.uiTreeNote == NOTE_VD_TOP_UNKNOWN) {

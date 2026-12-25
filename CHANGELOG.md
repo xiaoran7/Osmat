@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固 Android `CashierHardFence` 分屏多活动检测与不可见 Unicode 字符防绕过（`ShizukuDisplayInspector.kt`、`ShizukuUiTreeParser.kt`、`ShizukuStepExecutor.kt`、`CashierHardFence.kt`）：新增 `parseVisibleComponentsForDisplay` 单次解析目标 `Display #N` 下全部 `topResumedActivity=`/`ResumedActivity:`/`mResumedActivity:`/`mFocusedApp=` 组件并优先排序 `topResumedActivity=`，将全部可见包名与活动名透传至 `CashierHardFence.evaluateScreen`（新增 `additionalActivities` 参数）覆盖主屏与虚拟屏分屏场景；`stripAllWhitespace` 改为剥离全部 Unicode `Character.FORMAT`（如 `U+00AD`/`U+2060`/`U+200E`/`U+202E`）与 `Character.CONTROL`（如 `U+0000`/`U+001F`）字符同时保持 `SAFE_PRE_CHECKOUT_PHRASES` 放行，新增回归单测 `CashierFenceMultiWindowAndUnicodeTest.kt`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
