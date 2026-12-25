@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复远程桌面快速切机与断连重连期间已中止 `DesktopStream` 仍绘制旧帧或触发迟到回调的问题（`apps/web/src/lib/remoteDesktopStream.ts`、`apps/web/src/components/RemoteDesktopStage.tsx`）：在 `DesktopStream` 中新增 `clearPendingFrame()` 并在 `connectOnce()`/`run()` 的 `finally` 与窗口切换时统一取消待绘 `requestAnimationFrame` 并关闭暂存 `VideoFrame`，在 `show()` 与 `paint()` 入口补齐中止与连接存活守卫；新增 `guardDesktopStreamCallbacks` 在 `RemoteDesktopStage` 中按 `cancelled` 屏蔽迟到回调，并在 `runnerId` effect 初始化与清理阶段同步重置 `streaming`、`reconnecting`、`rttMs`、`activeHwnd` 与 `windows`，补充回归单测（`apps/web/test/remote-desktop-stream.test.ts`）。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
