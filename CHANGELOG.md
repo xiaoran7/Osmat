@@ -48,6 +48,8 @@
 - `vendor/agenthub` 升级到上游 `65c675a6`（`2.8.81`）：随包 Runner 新增 Windows 桌面 H.264 推流（DXGI 截屏、码率与分辨率自适应、输入执行回执），配合新版网关后远程操控不再逐帧拉取 JPEG；同时带入上游 `2.8.80`、`2.8.81` 的会话与状态修复，以及单窗口截图卡住时无法松键或断开、重发冲突命令拒绝回执时断线的修复。Osmat 独有的 Codex 控制注入、命令输出合并和会话分段识别均保留。
 - 适配新版共享核心：历史消息按原始 ID 与实时更新合并，界面 ID 仍带会话前缀，时间与耗时不受影响，重复 ID 的消息各自显示正确时间（`apps/web/src/lib/agenthubRemoteFold.ts`、`remoteHistoryIds.ts`）；会话 ID 缺失或为空的回执或回合结束事件仍会触发历史核对（`apps/web/src/lib/remoteStreamGuard.ts`、`apps/web/src/state/agentHubPreload.ts`）。
 
+- 加固 `BackgroundProcessManager`（`apps/server/src/bg-process-manager.ts`）的 POSIX 进程组清理与 `cwd` 目录校验：为 POSIX 任务引入轻量 `/bin/sh` 进程组守护句柄（`PosixProcessGroupHandle`），通过状态管道（fd 3）即时回报内层 Shell 退出码、通过继承哨兵管道（fd 5）持续持有该进程组直至全部后代自然收尾后释放所有权，使 `stopTask`、`stopTasksForWorkspace` 与 `stopAll` 在父 Shell 提前退出后仍能彻底回收孙进程且在后代自然退出与 PGID 复用后绝不误杀无关进程，并在 `pruneHistory` 中保留句柄仍活跃的任务；为 `resolveConfinedCwd` 补齐 `realpathSync.native`/`statSync().isDirectory()` 异常捕获与 `startTask` 同步 `spawn()` 容错，普通文件、悬空软链接与无效目录统一返回结构化 `{ ok: false, error }` 而不再抛出未处理 `ENOTDIR`，新增回归测试 `apps/server/test/bg-process-manager.test.ts`。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
