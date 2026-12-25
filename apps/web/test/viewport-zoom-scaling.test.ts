@@ -217,4 +217,59 @@ describe('CSS zoom viewport height (--vvh) and --osmat-css-zoom scaling', () => 
     expect(resolveEffectiveDesktopZoom('android', 'android-standalone', true, 110)).toBe(1);
     expect(resolveEffectiveDesktopZoom('browser', 'browser-local', true, 110)).toBe(1);
   });
+
+  it('keeps previous native zoom without stacking CSS zoom when a subsequent native set_zoom fails', async () => {
+    const { win, doc, style, cssVars, dispatchedZoomEvents } = createDomHarness();
+    let nativeZoom = 1;
+    let mode: 'succeed' | 'false' | 'throw' = 'succeed';
+    const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd !== 'osmat_window_set_zoom') return false;
+      if (mode === 'throw') throw new Error('webview busy');
+      if (mode === 'false') return false;
+      nativeZoom = Number(args?.factor ?? 1);
+      return true;
+    });
+    win.__TAURI_INTERNALS__ = { invoke };
+    (globalThis as { window?: unknown }).window = win;
+    (globalThis as { document?: unknown }).document = doc;
+
+    // 1. Native 110% succeeds
+    await syncDesktopWindowZoom(1.1);
+    expect(nativeZoom).toBe(1.1);
+    expect(style.zoom).toBe('');
+    expect(cssVars.has('--osmat-css-zoom')).toBe(false);
+    expect(getActiveCssZoom()).toBe(1);
+    expect(nativeZoom * getActiveCssZoom()).toBeCloseTo(1.1, 6);
+
+    // 2. Subsequent 90% returns false: must not stack CSS 0.9 on top of native 1.1 (no 0.99 combined scale)
+    mode = 'false';
+    await syncDesktopWindowZoom(0.9);
+    expect(nativeZoom).toBe(1.1);
+    expect(style.zoom).toBe('');
+    expect(cssVars.has('--osmat-css-zoom')).toBe(false);
+    expect(getActiveCssZoom()).toBe(1);
+    expect(nativeZoom * getActiveCssZoom()).toBeCloseTo(1.1, 6);
+    expect(dispatchedZoomEvents).toEqual([]);
+
+    // 3. Subsequent 90% throws: also keeps consistent native 1.1 state without misleading event
+    mode = 'throw';
+    await syncDesktopWindowZoom(0.9);
+    expect(style.zoom).toBe('');
+    expect(cssVars.has('--osmat-css-zoom')).toBe(false);
+    expect(getActiveCssZoom()).toBe(1);
+    expect(dispatchedZoomEvents).toEqual([]);
+
+    // 4. After native resets to 100%, a later native 90% failure can safely fall back to CSS zoom 0.9
+    mode = 'succeed';
+    await syncDesktopWindowZoom(1);
+    expect(nativeZoom).toBe(1);
+
+    mode = 'false';
+    await syncDesktopWindowZoom(0.9);
+    expect(style.zoom).toBe('0.9');
+    expect(cssVars.get('--osmat-css-zoom')).toBe('0.9');
+    expect(getActiveCssZoom()).toBe(0.9);
+    expect(nativeZoom * getActiveCssZoom()).toBeCloseTo(0.9, 6);
+    expect(dispatchedZoomEvents).toEqual([{ zoom: 0.9 }]);
+  });
 });

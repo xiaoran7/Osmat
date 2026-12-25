@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复 Windows 桌面端窄窗/粗指针视口在 110% 缩放下循环震荡并隐藏"桌面窗口与显示"设置，以及原生 `win.set_zoom` 失败回退 CSS 缩放时无边框标题栏按钮热区二次缩放的问题：`App.tsx` 缩放同步与 `SettingsSystemPanel` 改用 `isMobilePlatformContext` 门控；Rust 侧导出 `win32_shell::sanitize_zoom_factor`，`osmat_window_set_zoom` 仅在 `win.set_zoom` 成功后再写入 `CACHED_ZOOM_MILLIS` 并发出 `osmat-window-zoom-changed`，托盘重建窗口恢复缩放失败时将 `CACHED_ZOOM_MILLIS` 复位为 `1.0`。
+- 修复 Windows 桌面端窄窗/粗指针视口在 110% 缩放下循环震荡并隐藏"桌面窗口与显示"设置，以及原生 `win.set_zoom` 失败回退 CSS 缩放时无边框标题栏按钮热区二次缩放与叠加缩放的问题：`App.tsx` 缩放同步与 `SettingsSystemPanel` 改用 `isMobilePlatformContext` 门控；Rust 侧导出 `win32_shell::sanitize_zoom_factor`，`osmat_window_set_zoom` 仅在 `win.set_zoom` 成功后再写入 `CACHED_ZOOM_MILLIS` 并发出 `osmat-window-zoom-changed`，托盘重建窗口恢复缩放失败时将 `CACHED_ZOOM_MILLIS` 复位为 `1.0`；Web 侧将桌面缩放逻辑抽离至 `apps/web/src/utils/desktopZoom.ts` 并按 Tauri 宿主实例追踪已确认原生倍数，在原生已处于非 1 倍且后续 `set_zoom` 失败时保持一致旧状态、不叠加 CSS 目标倍数也不派发失真缩放事件。
 
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
