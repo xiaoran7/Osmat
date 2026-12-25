@@ -12,17 +12,19 @@ import { useI18n } from '../i18n/messages';
 import {
   fetchLocalMcpConfig,
   fetchLocalMcpStatus,
+  importLocalMcpServers,
   reconnectLocalMcpServerApi,
   saveLocalMcpConfig,
   validateLocalMcpJsonClient,
   type LocalMcpConfigError,
+  type LocalMcpImportSelection,
   type LocalMcpScope,
   type LocalMcpServerStatus,
 } from '../state/localMcpApi';
 import { editLocalMcpJson, type LocalMcpEdit } from '../state/localMcpEdit';
 import type { OsmatProductStore } from '../types/product';
-import { IconAlertFence, IconArrowLeft, IconCheck, IconPlug, IconPlus, IconRefresh, IconTrash } from './Icons';
-import { LocalMcpAddDialog, LocalMcpRemoveDialog } from './LocalMcpDialogs';
+import { IconAlertFence, IconArrowLeft, IconCheck, IconDownload, IconPlug, IconPlus, IconRefresh, IconTrash } from './Icons';
+import { LocalMcpAddDialog, LocalMcpImportDialog, LocalMcpRemoveDialog } from './LocalMcpDialogs';
 import { ModernSwitch, SegmentedControl, SettingsDivider, SettingsSection } from './Primitives';
 import '../styles/local-mcp.css';
 
@@ -67,6 +69,7 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
   const [serverSaveError, setServerSaveError] = useState<string>('');
 
   const [addingFor, setAddingFor] = useState<string | null>(null);
+  const [importingFor, setImportingFor] = useState<string | null>(null);
   const [removing, setRemoving] = useState<LocalMcpServerStatus | null>(null);
 
   const mountedRef = useRef(true);
@@ -267,6 +270,65 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
     if (problem && mountedRef.current) store.pushToast(problem);
   };
 
+  const handleImportServers = async (
+    targetScope: LocalMcpScope,
+    selections: LocalMcpImportSelection[],
+  ): Promise<string> => {
+    const targetWorkspace = activeWorkspace;
+    if (isDirty && targetScope === scope) {
+      return isEn ? 'Save or reset your changes in the editor below first.' : '下方编辑器里有未保存的改动，请先保存或还原。';
+    }
+    const saveSeq = ++saveSeqRef.current;
+    const startConfigSeq = configSeqRef.current;
+    const startStatusSeq = statusSeqRef.current;
+    setSavingConfig(true);
+    setServerSaveError('');
+    try {
+      if (isDirty) {
+        const current = await fetchLocalMcpConfig(targetScope, targetWorkspace || undefined);
+        if (current.ok && current.path === configPath) {
+          return isEn ? 'Save or reset your changes in the editor below first.' : '下方编辑器里有未保存的改动，请先保存或还原。';
+        }
+      }
+      const res = await importLocalMcpServers({
+        scope: targetScope,
+        selections,
+        workspacePath: targetWorkspace || undefined,
+      });
+      if (!res.ok) {
+        return isEn
+          ? (res.message || 'Failed to import MCP servers.')
+          : (res.messageZh || res.message || '导入 MCP 服务失败。');
+      }
+      if (!mountedRef.current) return '';
+      const isOpenFile = scopeRef.current === targetScope || (Boolean(res.path) && res.path === configPath);
+      if (isOpenFile && workspaceRef.current === targetWorkspace && configSeqRef.current === startConfigSeq && typeof res.content === 'string') {
+        setEditorText(res.content);
+        setSavedText(res.content);
+        setConfigExists(true);
+        if (res.path) setConfigPath(res.path);
+        setEditorContext({ scope: scopeRef.current, workspace: targetWorkspace });
+      }
+      if (res.servers && workspaceRef.current === targetWorkspace && statusSeqRef.current === startStatusSeq) {
+        setLoadedStatus({ workspace: targetWorkspace, servers: res.servers, configErrors: res.configErrors ?? [] });
+        setStatusError('');
+      }
+      const appliedCount = (res.imported?.length ?? 0) + (res.overwritten?.length ?? 0);
+      const skippedCount = res.skipped?.length ?? 0;
+      store.pushToast(
+        isEn
+          ? `Imported ${appliedCount} MCP server${appliedCount === 1 ? '' : 's'}${skippedCount > 0 ? ` (${skippedCount} skipped)` : ''}`
+          : `已导入 ${appliedCount} 项 MCP 服务${skippedCount > 0 ? `（跳过 ${skippedCount} 项）` : ''}`,
+      );
+      if (appliedCount > 0) void store.refreshCompiledPrompt(true);
+      return '';
+    } finally {
+      if (mountedRef.current && saveSeq === saveSeqRef.current) {
+        setSavingConfig(false);
+      }
+    }
+  };
+
   const validationErrorMessage = serverSaveError || (!clientValidation.ok ? (clientValidation.message ?? '') : '');
 
   const editingBlocked = savingConfig || loadingConfig || loadingStatus;
@@ -291,6 +353,10 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
             >
               <IconRefresh size={13} />
               <span>{loadingStatus ? (isEn ? 'Probing…' : '探测中…') : (isEn ? 'Refresh' : '刷新状态')}</span>
+            </button>
+            <button type="button" className="btn btn-compact btn-subtle" disabled={editingBlocked} onClick={() => setImportingFor(activeWorkspace)}>
+              <IconDownload size={13} />
+              <span>{isEn ? 'Import' : '导入'}</span>
             </button>
             <button type="button" className="btn btn-compact btn-subtle" disabled={editingBlocked} onClick={() => setAddingFor(activeWorkspace)}>
               <IconPlus size={13} />
@@ -343,8 +409,8 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
                   <IconPlug size={16} />
                   <span>
                     {isEn
-                      ? 'No local MCP servers configured yet. Use Add above, or edit mcp.json below.'
-                      : '暂未配置本地 MCP 服务。点右上角"添加"，或在下方直接编辑 mcp.json。'}
+                      ? 'No local MCP servers configured yet. Use Import or Add above, or edit mcp.json below.'
+                      : '暂未配置本地 MCP 服务。点右上角"导入"或"添加"，或在下方直接编辑 mcp.json。'}
                   </span>
                 </div>
               </div>
@@ -549,6 +615,15 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
               canUseWorkspace={Boolean(activeWorkspace)}
               onClose={() => setAddingFor(null)}
               onAdd={(targetScope, name, entry) => editServer(targetScope, { type: 'add', name, entry })}
+            />
+          ) : null}
+          {importingFor === activeWorkspace ? (
+            <LocalMcpImportDialog
+              canUseWorkspace={Boolean(activeWorkspace)}
+              workspacePath={activeWorkspace || undefined}
+              initialScope={scope}
+              onClose={() => setImportingFor(null)}
+              onImport={handleImportServers}
             />
           ) : null}
           {removing && servers.includes(removing) ? (

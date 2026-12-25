@@ -414,3 +414,135 @@ export async function saveLocalMcpConfig(
     column: typeof res.data?.column === 'number' ? res.data.column : undefined,
   };
 }
+
+export type LocalMcpConflictAction = 'skip' | 'overwrite';
+
+export interface LocalMcpDiscoveredSourceSummary {
+  sourceId: string;
+  sourceLabel: string;
+  found: boolean;
+  serverCount: number;
+  skippedMalformed?: boolean;
+}
+
+export interface LocalMcpDiscoveredCandidate {
+  sourceId: string;
+  sourceLabel: string;
+  name: string;
+  transport: 'stdio' | 'http';
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  url?: string;
+  envKeys: string[];
+  headerKeys: string[];
+  disabled: boolean;
+  conflict: {
+    global: boolean;
+    workspace: boolean;
+  };
+}
+
+export interface LocalMcpDiscoverResponse {
+  ok: boolean;
+  sources: LocalMcpDiscoveredSourceSummary[];
+  candidates: LocalMcpDiscoveredCandidate[];
+  checkedAt: string;
+  error?: string;
+  message?: string;
+  messageZh?: string;
+}
+
+export interface LocalMcpImportSelection {
+  sourceId: string;
+  serverName: string;
+  conflictAction?: LocalMcpConflictAction;
+}
+
+export interface LocalMcpImportResponse {
+  ok: boolean;
+  scope?: LocalMcpScope;
+  path?: string;
+  saved?: boolean;
+  imported?: string[];
+  overwritten?: string[];
+  skipped?: string[];
+  content?: string;
+  servers?: LocalMcpServerStatus[];
+  configPaths?: { global: string; workspace: string | null };
+  configErrors?: LocalMcpConfigError[];
+  checkedAt?: string;
+  error?: string;
+  message?: string;
+  messageZh?: string;
+}
+
+export async function discoverLocalMcpConfigs(
+  workspacePath?: string,
+  signal?: AbortSignal,
+): Promise<LocalMcpDiscoverResponse> {
+  const url = resolveHubApiUrl(`/v1/mcp/local/discover${buildQuery({ workspacePath })}`);
+  const res = await fetchProductJson(url, { method: 'GET', signal }, 10_000);
+  if (res.ok && res.data?.ok === true) {
+    return {
+      ok: true,
+      sources: Array.isArray(res.data.sources) ? (res.data.sources as LocalMcpDiscoveredSourceSummary[]) : [],
+      candidates: Array.isArray(res.data.candidates) ? (res.data.candidates as LocalMcpDiscoveredCandidate[]) : [],
+      checkedAt: typeof res.data.checkedAt === 'string' ? res.data.checkedAt : new Date().toISOString(),
+    };
+  }
+  return {
+    ok: false,
+    sources: [],
+    candidates: [],
+    checkedAt: new Date().toISOString(),
+    error: typeof res.data?.error === 'string' ? res.data.error : 'discover_failed',
+    message: typeof res.data?.message === 'string' ? res.data.message : 'Failed to scan local MCP configs.',
+    messageZh: typeof res.data?.messageZh === 'string' ? res.data.messageZh : undefined,
+  };
+}
+
+export async function importLocalMcpServers(
+  params: {
+    scope: LocalMcpScope;
+    selections: LocalMcpImportSelection[];
+    workspacePath?: string;
+  },
+  signal?: AbortSignal,
+): Promise<LocalMcpImportResponse> {
+  const url = resolveHubApiUrl('/v1/mcp/local/import');
+  const res = await fetchProductJson(
+    url,
+    {
+      ...jsonPost('POST', {
+        scope: params.scope,
+        selections: params.selections,
+        ...(params.workspacePath?.trim() ? { workspacePath: params.workspacePath.trim() } : {}),
+      }),
+      signal,
+    },
+    18_000,
+  );
+  if (res.ok && res.data?.ok === true) {
+    return {
+      ok: true,
+      scope: params.scope,
+      path: typeof res.data.path === 'string' ? res.data.path : undefined,
+      saved: Boolean(res.data.saved),
+      imported: Array.isArray(res.data.imported) ? (res.data.imported as string[]) : [],
+      overwritten: Array.isArray(res.data.overwritten) ? (res.data.overwritten as string[]) : [],
+      skipped: Array.isArray(res.data.skipped) ? (res.data.skipped as string[]) : [],
+      content: typeof res.data.content === 'string' ? res.data.content : undefined,
+      servers: Array.isArray(res.data.servers) ? (res.data.servers as LocalMcpServerStatus[]) : [],
+      configPaths: res.data.configPaths as { global: string; workspace: string | null } | undefined,
+      configErrors: Array.isArray(res.data.configErrors) ? (res.data.configErrors as LocalMcpConfigError[]) : [],
+      checkedAt: typeof res.data.checkedAt === 'string' ? res.data.checkedAt : undefined,
+    };
+  }
+  return {
+    ok: false,
+    error: typeof res.data?.error === 'string' ? res.data.error : 'import_failed',
+    message: typeof res.data?.message === 'string' ? res.data.message : 'Failed to import MCP servers.',
+    messageZh: typeof res.data?.messageZh === 'string' ? res.data.messageZh : undefined,
+  };
+}
