@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Android WebView 在 `server-hub` 模式下重复触发本地通知及服务端运行异常推送类型误标为 `alert` 的问题（`apps/web/src/state/useAppNotifications.ts`、`apps/server/src/fcm-push.ts`、`apps/server/src/product-run-stream.ts`、`apps/server/src/routes-notifications.ts`）：新增 `resolveWebViewAlertOwnership` 归属判定，在存在 Android 桥接且启用 FCM（`fcmEnabled !== false`）时抑制 `server-hub` 本地回复/审批的重复 WebView `postAlertNotification`（关闭 `fcmEnabled` 时仍保留本地回退并维持 `android-standalone` 既有行为），并在任意连接模式下启用 `agentHubFcmEnabled` 时抑制 AgentHub 远端审批/提问的重复本地通知；服务端 `FcmPushType`、`dispatchRunOutcomeFcmPush`、`/v1/notifications/fcm/send` 及前端通知元数据统一支持并下发规范的 `type: "error"`，使 Android `AgentHubFcmPayloadHandler` 正常执行 `notifyReplies = false` 过滤、`duplicateCompletion` 去重、`onRemotePushFinished` 回调与前台同会话提示音播放。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
