@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Android 悬浮会话窗（`OsmatWorkOverlayView`、`FloatingSessionWindow`）在输入法展开、横竖屏旋转、拖拽与关闭时残留底部内边距、丢失静息纵向坐标或未收起软键盘的问题：新增纯函数 `resolveImeInsetAction` 在可见零 inset 回调时清零 `bottomPadding` 且不回落 `params.y`；`resize()` 布局前清零内边距并在展开态附着时调用 `requestApplyInsets()`；`dragListener()` 经 `resolveDragCoordinates` 在输入法抬升横向拖拽时保留静息 `panel.top` 并在释放/取消后重新请求 inset；抽离 `dismissImeAndResetPadding()` 统一在折叠与 `FloatingSessionWindow.close()` 卸载前清焦点、隐藏软键盘并重置内边距，并补齐 JVM 单元测试（`WorkOverlayGesturesAndDockTest`）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
