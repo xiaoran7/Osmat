@@ -29,7 +29,8 @@ function resolveRealPathOrAncestor(targetPath: string): string {
     probe = parent;
   }
   try {
-    const realBase = realpathSync(probe);
+    // Only the native call expands Windows 8.3 names and subst drives.
+    const realBase = realpathSync.native(probe);
     return tailSegments.length > 0 ? join(realBase, ...tailSegments) : realBase;
   } catch {
     return abs;
@@ -58,7 +59,7 @@ export function isProtectedDataPath(
   if (skipRealpathFallback) return false;
   try {
     if (ctx.protectedDataDirReal && existsSync(absOrReal)) {
-      return isPathInsideRoot(ctx.protectedDataDirReal, realpathSync(absOrReal));
+      return isPathInsideRoot(ctx.protectedDataDirReal, realpathSync.native(absOrReal));
     }
   } catch { /* ignore */ }
   return false;
