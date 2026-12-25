@@ -6,8 +6,6 @@
 
 ## [Unreleased]
 
-- **工作区文件列举与 Git Diff 边界加固**：`listWorkspaceFiles` 对越界 `subPath`（含词法 `..` 与逃逸软链）返回 `forbidden_path`（HTTP 403），仅对工作区内不存在或非目录路径保留 HTTP 200 空列表；软链条目保留逻辑路径并校验目标安全边界，递归列举严格限定在 `subPath` 目录内且防自指/父指循环。`workspace-git-diff` 对无提交（unborn HEAD）仓库改用 Git 空树 `4b825dc642cb6eb9a060e54bf8d69288fbee4904` 对比并支持非 SHA-1 无覆写回退及溢出强制逐文件回退，修复含 `" and "` 的二进制文件名被误拆产生幽灵条目的问题，并补齐超 320 行未跟踪文件的 `truncated: true` 标记。
-
 ### 2026-12-25 · 文档归档与索引同步
 
 - 将 2026-12-23 全天增量变更无损归档至 [docs/CHANGELOG-2026-12-23.md](docs/CHANGELOG-2026-12-23.md)，为 `CHANGELOG.md` 留出 800 行门禁余量，保留全部版本号标题与历史链接。
