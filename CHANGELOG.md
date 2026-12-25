@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复远端预加载器（`createRemotePreloader`）在 HTTP 429 冷却期内仍向受限网关发包并丢弃 `Retry-After` 退避信号的问题：在 `apps/web/src/lib/rateLimitCooldown.ts` 新增纯辅助函数 `bindRateLimitCooldown(tracker, endpointKey)`；在 `apps/web/src/state/agentHubPreload.ts` 为 `createRemotePreloader` 接入可选 `rateLimit` 冷却门控，统一在 `load`、`warm` 与 `fetchAndCommit` 中结合 `canReadPureLocalHistory` 阻断冷却期远端请求（保留 `accept` 本地 SSE 帧合并与纯本地直连快照 `localOnly` 读取）并向 `readRemoteHistory` 透传 `{ localOnly, onRateLimited }`；在 `apps/web/src/state/useAgentHubStore.ts` 零净增行数接入 `bindRateLimitCooldown(rateLimitRef.current, endpointKey)` 并补充跨模块 Vitest 回归测试（`apps/web/test/remote-preloader-rate-limit.test.ts`）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
