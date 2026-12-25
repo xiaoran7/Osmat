@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复远端 `sendPrompt` 瞬断注入伪造错误消息/误清待审批卡片，以及 Android 长运行超过 1024 事件后重连遇到 HTTP `410 replay_gap` 永久阻断续接的问题：抽离共享断连对账模块 `apps/web/src/state/productRunDisconnectReconciler.ts`，在 `sendPrompt` 与 `reattachActiveSessionRun` 断连退出前统一经 `fetchActiveProductRuns` 探测服务端活动运行，确认仍在后台运行或探测瞬时失败时取消挂起增量、跳过 `appendErrorTextIfEmpty` 与 `finalizeTail`、保留/刷新 `pendingApproval` 并暂停后续队列；抽离 `apps/web/src/state/productSseReplayRecovery.ts`，在 `attachActiveProductRunStream` 收到 HTTP `410`（`error: "replay_gap"`、`resyncRequired: true`）时调用 `onReplayGap` 拉取权威会话快照补齐历史、将游标推进至 `latestSeq` 并在有界上限（单次最多 2 次）内立即续接实时流，补充 Vitest 回归测试。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
