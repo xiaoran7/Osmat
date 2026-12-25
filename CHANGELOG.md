@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 加固 Android 独立存储原子写入与回环异常隔离（`apps/android-edge`）：抽离共享 `AtomicFileSupport`（同目录 `.tmp` + `flush` + `fsync` + `ATOMIC_MOVE` 原子替换与失败清理），统一 `SessionDiskStore.writeSession` 及 `SecureConfigStore.writeMemoryMd`/`writeUserMd` 落盘路径；`POST`/`PUT /v1/memory` 改为先同时校验 `memoryMd` 与 `userMd` 长度上限再落盘；`SecureConfigStore.commitSessionUpdate` 在新会话落盘成功后立即发布 `sessionsSnapshot` 再逐文件 `runCatching` 清理驱逐旧文件（保留显式 `deleteSession` 快速抛错）；`LoopbackControlServer` 隔离读请求与写响应套接字 `IOException`（在 `TrackingOutputStream` 追踪 `writeFailed`），使响应写出前的本地存储 `IOException` 稳定返回 HTTP 500 JSON，同时客户端断连仍静默关闭。
+- 加固 Android 独立存储原子写入与回环异常隔离（`apps/android-edge`）：抽离共享 `AtomicFileSupport`（同目录 `.tmp` + `flush` + `fsync` + `ATOMIC_MOVE` 原子替换与失败清理），统一 `SessionDiskStore.writeSession` 及 `SecureConfigStore.writeMemoryMd`/`writeUserMd` 落盘路径；`POST`/`PUT /v1/memory` 改为先同时校验 `memoryMd` 与 `userMd` 长度上限再落盘；`SecureConfigStore.commitSessionUpdate` 委托 `SessionDiskStore.evictSessions` 逐文件清理驱逐旧文件并持久化待清理驱逐清单（`sessions-pending-evictions.json`），在后续变更与重启 `loadAll` 时过滤并重试清理（避免已驱逐会话重新出现，若清单自身落盘失败则保留一致快照并快速抛出 `IOException`，同时保留显式 `deleteSession` 快速抛错）；`LoopbackControlServer` 隔离读请求与写响应套接字 `IOException`（在 `TrackingOutputStream` 追踪 `writeFailed`），使响应写出前的本地存储 `IOException` 稳定返回 HTTP 500 JSON，同时客户端断连仍静默关闭。
 
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 

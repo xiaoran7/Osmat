@@ -328,6 +328,138 @@ class AndroidAtomicStorageAndErrorIsolationTest {
     }
 
     @Test
+    fun failedEvictionThenDeleteNormalSessionDoesNotResurrectEvictedSessionOnReload() {
+        val dir = Files.createTempDirectory("osmat-evict-reload-").toFile()
+        try {
+            val key = SecureConfigStore.generateJvmTestKey()
+            val blockedFileName = SessionDiskStore.sessionFileName("sess_1")
+            val blockSess1Delete = AtomicBoolean(true)
+            fun openStore(): SecureConfigStore = SecureConfigStore(
+                secretKey = key,
+                backingMap = LinkedHashMap(),
+                storageDir = dir,
+                sessionDiskStoreFactory = { d, j ->
+                    SessionDiskStore(
+                        storageDir = d,
+                        json = j,
+                        deleteFile = { f ->
+                            if (blockSess1Delete.get() && f.name == blockedFileName) {
+                                false
+                            } else {
+                                Files.deleteIfExists(f.toPath())
+                            }
+                        },
+                    )
+                },
+            )
+
+            val store = openStore()
+            for (i in 1..SessionStoreSupport.MAX_SESSIONS) {
+                store.upsertSession(sampleSession("sess_$i", i * 1_000L))
+            }
+            assertEquals(SessionStoreSupport.MAX_SESSIONS, store.listSessions().size)
+
+            // Evict sess_1 by inserting sess_51 while sess_1 unlink fails.
+            store.upsertSession(sampleSession("sess_51", 51_000L))
+            assertEquals(SessionStoreSupport.MAX_SESSIONS, store.listSessions().size)
+            assertNull(store.getSession("sess_1"))
+            assertNotNull(store.getSession("sess_51"))
+            assertTrue(File(File(dir, "sessions"), blockedFileName).isFile)
+            assertTrue(File(dir, SessionDiskStore.PENDING_EVICTIONS_FILE).isFile)
+
+            // Explicitly delete normal session sess_51 while sess_1 unlink is still failing.
+            assertTrue(store.deleteSession("sess_51"))
+            assertEquals(SessionStoreSupport.MAX_SESSIONS - 1, store.listSessions().size)
+            assertNull(store.getSession("sess_51"))
+            assertNull(store.getSession("sess_1"))
+
+            // Reload while sess_1 unlink is STILL blocked: sess_1 must NOT reappear.
+            val reloadedStillBlocked = openStore()
+            assertEquals(SessionStoreSupport.MAX_SESSIONS - 1, reloadedStillBlocked.listSessions().size)
+            assertNull("Evicted sess_1 must not resurrect on reload while still blocked", reloadedStillBlocked.getSession("sess_1"))
+            assertNotNull(reloadedStillBlocked.getSession("sess_2"))
+            assertNotNull(reloadedStillBlocked.getSession("sess_50"))
+
+            // Reload once sess_1 unlink succeeds: stale file & pending-evictions marker are cleaned up.
+            blockSess1Delete.set(false)
+            val reloadedUnblocked = openStore()
+            assertEquals(SessionStoreSupport.MAX_SESSIONS - 1, reloadedUnblocked.listSessions().size)
+            assertNull("Evicted sess_1 must stay absent after cleanup reload", reloadedUnblocked.getSession("sess_1"))
+            assertFalse("Stale sess_1 file must be deleted once unblocked", File(File(dir, "sessions"), blockedFileName).exists())
+            assertFalse(
+                "Pending evictions marker must be removed once drained",
+                File(dir, SessionDiskStore.PENDING_EVICTIONS_FILE).exists(),
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun recreatingPendingEvictedIdClearsMarkerAndDoubleFaultFailsFastConsistently() {
+        val dir = Files.createTempDirectory("osmat-evict-edge-").toFile()
+        try {
+            val key = SecureConfigStore.generateJvmTestKey()
+            val blockedSess1 = SessionDiskStore.sessionFileName("sess_1")
+            val blockedSess2 = SessionDiskStore.sessionFileName("sess_2")
+            val store = SecureConfigStore(
+                secretKey = key,
+                backingMap = LinkedHashMap(),
+                storageDir = dir,
+                sessionDiskStoreFactory = { d, j ->
+                    SessionDiskStore(
+                        storageDir = d,
+                        json = j,
+                        deleteFile = { f ->
+                            if (f.name == blockedSess1 || f.name == blockedSess2) {
+                                false
+                            } else {
+                                Files.deleteIfExists(f.toPath())
+                            }
+                        },
+                    )
+                },
+            )
+            for (i in 1..SessionStoreSupport.MAX_SESSIONS) {
+                store.upsertSession(sampleSession("sess_$i", i * 1_000L))
+            }
+
+            // Evict sess_1 with blocked delete, then explicitly recreate sess_1 with a newer timestamp.
+            store.upsertSession(sampleSession("sess_51", 51_000L))
+            assertNull(store.getSession("sess_1"))
+            assertTrue(File(dir, SessionDiskStore.PENDING_EVICTIONS_FILE).isFile)
+
+            // Delete sess_51 first so recreating sess_1 fits without evicting sess_2 yet.
+            assertTrue(store.deleteSession("sess_51"))
+            store.upsertSession(sampleSession("sess_1", 60_000L))
+            assertNotNull(store.getSession("sess_1"))
+            assertEquals(60_000L, store.getSession("sess_1")?.updatedAt)
+            assertFalse(
+                "Recreating sess_1 must clear it from pending evictions",
+                File(dir, SessionDiskStore.PENDING_EVICTIONS_FILE).exists(),
+            )
+            val reopened = SecureConfigStore(key, LinkedHashMap(), dir)
+            assertEquals(60_000L, reopened.getSession("sess_1")?.updatedAt)
+
+            // Double-fault: block sess_2 unlink AND obstruct pending-evictions .tmp with a directory.
+            val obstructingTmp = File(dir, "${SessionDiskStore.PENDING_EVICTIONS_FILE}.tmp")
+            assertTrue(obstructingTmp.mkdirs())
+            var err: Throwable? = null
+            try {
+                store.upsertSession(sampleSession("sess_52", 61_000L))
+            } catch (t: Throwable) {
+                err = t
+            }
+            assertTrue("Expected IOException when eviction state cannot be persisted, got $err", err is IOException)
+            assertNotNull("Newly written sess_52 must remain visible in snapshot", store.getSession("sess_52"))
+            assertNotNull("Unpersisted failed eviction sess_2 must remain in snapshot to match disk", store.getSession("sess_2"))
+            assertTrue(obstructingTmp.delete())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun loopbackServerReturnsHttp500JsonOnStorageIoExceptionAndClosesQuietlyOnDisconnect() {
         val tempRoot = Files.createTempDirectory("osmat-loopback-io-").toFile()
         val failSync = AtomicBoolean(false)

@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
-import android.util.Log
 import dev.tanner.osmat.keepalive.HttpOriginGuard
 import dev.tanner.osmat.keepalive.LoopbackHttpSupport
 import kotlinx.serialization.Serializable
@@ -16,6 +15,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
 import java.io.FileDescriptor
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.security.InvalidAlgorithmParameterException
@@ -627,6 +627,7 @@ class SecureConfigStore private constructor(
         synchronized(sessionStateLock) {
             sessionsSnapshot = filtered
         }
+        sessionDiskStore.reconcilePendingEvictions()
         true
     }
 
@@ -648,20 +649,22 @@ class SecureConfigStore private constructor(
         if (updated.id in nextIds) {
             sessionDiskStore.writeSession(updated)
         }
-        synchronized(sessionStateLock) {
-            sessionsSnapshot = next
+        val evictedIds = previous.mapNotNull { old -> old.id.takeIf { it !in nextIds } }
+        val unpersistedFailures = sessionDiskStore.evictSessions(evictedIds)
+        val published = if (unpersistedFailures.isEmpty()) {
+            next
+        } else {
+            next + previous.filter { it.id in unpersistedFailures }
         }
-        for (old in previous) {
-            if (old.id !in nextIds) {
-                runCatching { sessionDiskStore.deleteSession(old.id) }.onFailure { err ->
-                    runCatching { Log.w(LOG_TAG, "Failed to delete evicted session ${old.id}", err) }
-                }
-            }
+        synchronized(sessionStateLock) {
+            sessionsSnapshot = published
+        }
+        if (unpersistedFailures.isNotEmpty()) {
+            throw IOException("Failed to persist eviction state for sessions: ${unpersistedFailures.joinToString()}")
         }
     }
 
     companion object {
-        private const val LOG_TAG = "OsmatConfigStore"
         const val PREFS_NAME = "dev.tanner.osmat.secure_prefs"
         const val MASTER_KEY_ALIAS = "osmat.aes256.config.v1"
         const val LEGACY_PACKAGE = NotificationOwnerHandoff.LEGACY_PACKAGE

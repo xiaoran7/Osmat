@@ -1,5 +1,6 @@
 package dev.tanner.osmat.security
 
+import android.util.Log
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -23,6 +24,9 @@ internal class SessionDiskStore(
 ) {
     val sessionsDir: File get() = File(storageDir, SESSIONS_DIR_NAME)
     val legacyFile: File get() = File(storageDir, LEGACY_SESSIONS_FILE)
+    val pendingEvictionsFile: File get() = File(storageDir, PENDING_EVICTIONS_FILE)
+
+    private val pendingEvictionIds = LinkedHashSet<String>()
 
     fun sessionFile(sessionId: String): File = File(sessionsDir, sessionFileName(sessionId))
 
@@ -30,6 +34,14 @@ internal class SessionDiskStore(
         val target = sessionFile(record.id)
         val bytes = json.encodeToString(record).toByteArray(StandardCharsets.UTF_8)
         AtomicFileSupport.writeAtomically(target, bytes, syncFd)
+        if (pendingEvictionIds.remove(record.id)) {
+            try {
+                persistPendingEvictionsOrThrow()
+            } catch (err: IOException) {
+                pendingEvictionIds.add(record.id)
+                throw err
+            }
+        }
     }
 
     fun deleteSession(sessionId: String) {
@@ -41,6 +53,45 @@ internal class SessionDiskStore(
         }
     }
 
+    /**
+     * Attempts to delete [evictedIds] plus any previously pending eviction deletes, persisting
+     * remaining failures to [pendingEvictionsFile] so subsequent mutations and restarts never
+     * resurrect evicted sessions. Returns any newly evicted IDs whose failure could not be
+     * durably recorded (so the caller can keep memory consistent and fail fast).
+     */
+    fun evictSessions(evictedIds: Collection<String>): Set<String> {
+        if (evictedIds.isEmpty() && pendingEvictionIds.isEmpty()) return emptySet()
+        val previouslyPending = HashSet(pendingEvictionIds)
+        val candidates = LinkedHashSet<String>(pendingEvictionIds.size + evictedIds.size)
+        candidates.addAll(pendingEvictionIds)
+        candidates.addAll(evictedIds)
+
+        val newlyFailed = LinkedHashSet<String>()
+        for (id in candidates) {
+            runCatching { deleteSession(id) }
+                .onSuccess { pendingEvictionIds.remove(id) }
+                .onFailure { err ->
+                    pendingEvictionIds.add(id)
+                    if (id !in previouslyPending) {
+                        newlyFailed.add(id)
+                    }
+                    runCatching { Log.w(LOG_TAG, "Failed to delete evicted session $id", err) }
+                }
+        }
+        return if (persistPendingEvictions()) {
+            emptySet()
+        } else {
+            pendingEvictionIds.removeAll(newlyFailed)
+            newlyFailed
+        }
+    }
+
+    fun reconcilePendingEvictions() {
+        if (pendingEvictionIds.isNotEmpty()) {
+            evictSessions(emptyList())
+        }
+    }
+
     private fun deleteFileStrictly(file: File) {
         if (!file.exists()) return
         val deleted = deleteFile(file)
@@ -49,7 +100,38 @@ internal class SessionDiskStore(
         }
     }
 
+    private fun loadPendingEvictions() {
+        pendingEvictionIds.clear()
+        if (!pendingEvictionsFile.isFile) return
+        val ids = runCatching {
+            json.decodeFromString<List<String>>(
+                pendingEvictionsFile.readText(StandardCharsets.UTF_8),
+            )
+        }.getOrNull() ?: return
+        pendingEvictionIds.addAll(ids)
+    }
+
+    private fun persistPendingEvictionsOrThrow() {
+        if (pendingEvictionIds.isEmpty()) {
+            deleteFileStrictly(pendingEvictionsFile)
+            val tmp = File(storageDir, "$PENDING_EVICTIONS_FILE.tmp")
+            if (tmp.exists()) {
+                deleteFileStrictly(tmp)
+            }
+            return
+        }
+        val bytes = json.encodeToString(pendingEvictionIds.toList()).toByteArray(StandardCharsets.UTF_8)
+        AtomicFileSupport.writeAtomically(pendingEvictionsFile, bytes, syncFd)
+    }
+
+    private fun persistPendingEvictions(): Boolean = runCatching {
+        persistPendingEvictionsOrThrow()
+    }.onFailure { err ->
+        runCatching { Log.w(LOG_TAG, "Failed to persist pending session evictions", err) }
+    }.isSuccess
+
     fun loadAll(): List<SecureConfigStore.StoredSessionRecord> {
+        loadPendingEvictions()
         val byId = LinkedHashMap<String, SecureConfigStore.StoredSessionRecord>()
         readExistingSessions(byId)
 
@@ -79,14 +161,18 @@ internal class SessionDiskStore(
             }
         }
 
+        if (pendingEvictionIds.isNotEmpty()) {
+            for (id in pendingEvictionIds) {
+                byId.remove(id)
+            }
+            reconcilePendingEvictions()
+        }
+
         val retained = SessionStoreSupport.retainSessions(byId.values.toList())
         if (retained.size < byId.size) {
             val retainedIds = retained.mapTo(HashSet(retained.size * 2)) { it.id }
-            for (id in byId.keys) {
-                if (id !in retainedIds) {
-                    runCatching { deleteSession(id) }
-                }
-            }
+            val overflowIds = byId.keys.filter { it !in retainedIds }
+            evictSessions(overflowIds)
         }
         return retained
     }
@@ -107,8 +193,10 @@ internal class SessionDiskStore(
     }
 
     companion object {
+        private const val LOG_TAG = "OsmatSessionDiskStore"
         const val SESSIONS_DIR_NAME = "sessions"
         const val LEGACY_SESSIONS_FILE = "sessions.json"
+        const val PENDING_EVICTIONS_FILE = "sessions-pending-evictions.json"
 
         fun sessionFileName(sessionId: String): String = "${sha256Hex(sessionId)}.json"
 
