@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 加固 ACP 私有记忆脱敏、并发会话磁盘记忆重载与 Worktree 槽位上下文刷新（`acp-memory-redaction.ts`、`context-bootstrap.ts`、`acp-server.ts`、`packages/protocol/src/v2-product.ts`、`packages/harness/src/production-tools.ts`）：在服务端与插件桥接器同步补齐 `memoryEntries`/`userEntries` 标记识别、拒绝携带原始正文键（`memoryBody`/`memoryMd`/`userMd`/`entries`/`memoryEntries`/`userEntries`/`memories`）的混合伪装脱敏信封（含 `{"redacted":true` 前缀截断串），并在 `acp-server.ts` 对非记忆工具的 `tool_output_delta` 流式分片统一走 `formatToolContentForAcp` 脱敏；`ScopedAgentContext` 新增 `reloadMemoryFromDisk()` 并在每轮 ACP `session/prompt` 前重载磁盘 `MEMORY.md`/`USER.md`，`onMemoryMutated` 扩展可选 `target?: MemoryTargetFile`（向后兼容单参回调）以按目标文件精确落盘防止并发会话互相覆写；`refreshDiskSkills`/`refreshWorkspaceContext` 支持可选 `workspaceDir` 并在 Worktree 槽位运行时指向 `prep.workspace.rootDir`，补充回归测试 `apps/server/test/acp-redaction-memory-worktree.test.ts`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

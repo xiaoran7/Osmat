@@ -478,7 +478,7 @@ export interface ExtendedHostToolHandlers {
   }) => Promise<WebSearchResult>;
   onTodoUpdate?: (todos: TodoChecklistItem[]) => void;
   onCheckpointCreated?: (checkpoint: FileCheckpointRecord) => void;
-  onMemoryMutated?: (state: DeclarativeMemoryState) => void;
+  onMemoryMutated?: (state: DeclarativeMemoryState, target?: MemoryTargetFile) => void;
   onSkillMutated?: (skills: SkillDocument[]) => void;
   drainSteerMessages?: () => WireUserMessage[];
 }
