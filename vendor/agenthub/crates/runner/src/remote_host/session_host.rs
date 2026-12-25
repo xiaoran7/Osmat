@@ -410,6 +410,41 @@ impl<T: NativeTransport> NativeSessionHost<T> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_initial_prompt(
+        &mut self,
+        hub_id: &str,
+        client_cmd_id: &str,
+        init: &InitialPrompt,
+        model: Option<&str>,
+        permission_mode: Option<&str>,
+        binding: &SessionBinding,
+        enqueue_history: bool,
+        turns_source: Option<&Vec<Value>>,
+        provider_response: Value,
+    ) -> Result<Value, NativeError> {
+        let pre_len = self.pending_historical_events.len();
+        let mut turn_result = self.dispatch_turn_for_session(
+            hub_id,
+            client_cmd_id,
+            &init.text,
+            init.effort.as_deref(),
+            init.model.as_deref().or(model),
+            init.permission_mode.as_deref().or(permission_mode),
+            &init.attachments,
+            true,
+        )?;
+        if enqueue_history {
+            let new_user_events: Vec<HostEvent> =
+                self.pending_historical_events.drain(pre_len..).collect();
+            self.enqueue_session_history_and_usage(binding, turns_source);
+            self.pending_historical_events.extend(new_user_events);
+        }
+        turn_result["binding"] = json!(self.sessions.get(hub_id).unwrap_or(binding));
+        turn_result["provider_response"] = provider_response;
+        Ok(turn_result)
+    }
+
     /// Actual provider model/list response, with no invented availability or fallback catalog.
     ///
     /// `data` stays the flat list the console has always consumed. `agents`

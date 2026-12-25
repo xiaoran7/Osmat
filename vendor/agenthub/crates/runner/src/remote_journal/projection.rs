@@ -8,86 +8,6 @@ const MAX_PROJECTED_HISTORY_IMAGE_BYTES: usize = 900 * 1024;
 const MAX_PROJECTED_USER_CONTENT_BYTES: usize = 65_536;
 pub(crate) const MAX_PROJECTED_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-fn bound_utf8_string(mut text: String, max_bytes: usize) -> String {
-    if text.len() > max_bytes {
-        crate::collectors::truncate_utf8_bytes(&mut text, max_bytes);
-    }
-    text
-}
-
-fn bound_chars(text: &str, max_chars: usize) -> String {
-    text.chars().take(max_chars).collect()
-}
-
-fn json_escaped_byte_len(text: &str) -> usize {
-    let mut len = 2usize; // surrounding quotes
-    for byte in text.bytes() {
-        len += match byte {
-            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
-            0x00..=0x1f => 6, // \u00XX
-            _ => 1,
-        };
-    }
-    len
-}
-
-fn bound_utf8_json_escaped(mut text: String, max_escaped_bytes: usize) -> (String, bool) {
-    if json_escaped_byte_len(&text) <= max_escaped_bytes {
-        return (text, false);
-    }
-    let budget = max_escaped_bytes.saturating_sub(2);
-    let mut acc = 0usize;
-    let mut cut = 0usize;
-    for (idx, ch) in text.char_indices() {
-        let ch_json_len = if ch.is_ascii() {
-            match ch as u8 {
-                b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
-                0x00..=0x1f => 6,
-                _ => 1,
-            }
-        } else {
-            ch.len_utf8()
-        };
-        if acc.saturating_add(ch_json_len) > budget {
-            break;
-        }
-        acc += ch_json_len;
-        cut = idx + ch.len_utf8();
-    }
-    text.truncate(cut);
-    (text, true)
-}
-
-fn bound_json_strings(value: &mut Value, max_per_string: usize, remaining_bytes: &mut usize) {
-    match value {
-        Value::String(text) => {
-            let cap = max_per_string.min(*remaining_bytes);
-            if json_escaped_byte_len(text) > cap {
-                let (bounded, _) = bound_utf8_json_escaped(std::mem::take(text), cap);
-                *text = bounded;
-            }
-            *remaining_bytes = remaining_bytes.saturating_sub(json_escaped_byte_len(text));
-        }
-        Value::Array(items) => {
-            for item in items {
-                bound_json_strings(item, max_per_string, remaining_bytes);
-            }
-        }
-        Value::Object(map) => {
-            // Never truncate schema-validated image objects in place (which would corrupt
-            // `media_type`/`data` and trigger Gateway `unsafe_provider_event`); drop `images` instead.
-            map.remove("images");
-            for (key, val) in map.iter_mut() {
-                if matches!(key.as_str(), "type" | "kind" | "role" | "status" | "media_type") {
-                    continue;
-                }
-                bound_json_strings(val, max_per_string, remaining_bytes);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn enforce_projected_frame_cap(frame: &mut Value, max_bytes: usize) -> Result<()> {
     if serde_json::to_vec(frame)?.len() <= max_bytes {
         return Ok(());
@@ -183,7 +103,16 @@ pub(crate) fn projected_remote_receipt(receipt: &CommandReceipt) -> Value {
         if let Some(turn_id) = result.pointer("/turn/id").and_then(Value::as_str) {
             projected.insert("turn".into(), json!({"id":turn_id}));
         }
-        for key in ["approval_id", "question_id", "response_sent", "detached", "ok", "interrupted", "already_completed", "stale_turn"] {
+        for key in [
+            "approval_id",
+            "question_id",
+            "response_sent",
+            "detached",
+            "ok",
+            "interrupted",
+            "already_completed",
+            "stale_turn",
+        ] {
             if let Some(value) = result.get(key) {
                 projected.insert(key.into(), value.clone());
             }
@@ -271,8 +200,8 @@ pub(crate) fn projected_event_raw(event: &crate::remote_host::HostEvent) -> Opti
     let params = event.raw.get("params")?;
     match event.kind.as_str() {
         "history/snapshot" => params.get("items").and_then(Value::as_array).map(|items| {
-            let mut text_budget = MAX_PROJECTED_HISTORY_TOTAL_BYTES
-                .saturating_sub(MAX_PROJECTED_HISTORY_IMAGE_BYTES);
+            let mut text_budget =
+                MAX_PROJECTED_HISTORY_TOTAL_BYTES.saturating_sub(MAX_PROJECTED_HISTORY_IMAGE_BYTES);
             let mut truncated = items.len() > MAX_PROJECTED_HISTORY_ITEMS;
             let start_idx = items.len().saturating_sub(MAX_PROJECTED_HISTORY_ITEMS);
             let window = &items[start_idx..];
@@ -755,7 +684,12 @@ pub(crate) fn projected_event_raw(event: &crate::remote_host::HostEvent) -> Opti
                 }
                 "fileChange" => {
                     let mut file_item = json!({"id": id, "type": "fileChange"});
-                    for (key, max_chars) in [("path", 1024usize), ("name", 256), ("description", 512), ("status", 256)] {
+                    for (key, max_chars) in [
+                        ("path", 1024usize),
+                        ("name", 256),
+                        ("description", 512),
+                        ("status", 256),
+                    ] {
                         if let Some(value) = item.get(key).and_then(Value::as_str) {
                             file_item[key] = json!(bound_chars(value, max_chars));
                         }
@@ -773,7 +707,14 @@ pub(crate) fn projected_event_raw(event: &crate::remote_host::HostEvent) -> Opti
                 }
                 item_type @ ("toolCall" | "mcpToolCall") => {
                     let mut tool_item = json!({"id": id, "type": item_type});
-                    for (key, max_chars) in [("name", 256usize), ("tool", 256), ("server", 256), ("description", 512), ("status", 256), ("input", 65_536)] {
+                    for (key, max_chars) in [
+                        ("name", 256usize),
+                        ("tool", 256),
+                        ("server", 256),
+                        ("description", 512),
+                        ("status", 256),
+                        ("input", 65_536),
+                    ] {
                         if let Some(value) = item.get(key).and_then(Value::as_str) {
                             tool_item[key] = json!(bound_chars(value, max_chars));
                         }

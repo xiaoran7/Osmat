@@ -3,6 +3,8 @@
  * BottomSheet Guard, Desktop/Mobile Capability Gating, Vendor Icons & Magpie UI Boundaries.
  * Author: Tanner
  */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { WorkspaceDirectoryEntry } from '@osmat/protocol';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -14,6 +16,7 @@ import { MagpiePluginSheet } from '../src/components/MagpiePluginSheet';
 import { MagpieStage } from '../src/components/MagpieStage';
 import { ModelVendorIcon, resolveModelVendorIcon } from '../src/components/ModelVendorIcon';
 import { OsmatContextSidebar } from '../src/components/OsmatContextSidebar';
+import { OsmatWelcome } from '../src/components/OsmatWelcome';
 import { SegmentedControl, registerOverlayBackHandler } from '../src/components/Primitives';
 import { PromptSkillsMemoryPage } from '../src/components/PromptSkillsMemoryPage';
 import { SettingsAppearanceSection } from '../src/components/SettingsAppearanceSection';
@@ -716,5 +719,49 @@ describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', (
     );
     expect(mobileEn).toContain('Pure Black Dark Mode');
     expect(mobileEn).not.toContain('Pure Black Dark Mode (OLED)');
+  });
+
+  it('matches default wallpaper contrast and baseline ink rules for both mobile h1 and desktop h2 welcome headings', () => {
+    const fakeStore = {
+      connectionMode: 'platform-gateway',
+      bootstrapped: true,
+      magpieConnected: true,
+      models: [],
+      settings: { upstreamBaseUrl: '', upstreamApiKey: '', hasUpstreamApiKey: false },
+      setSettingsOpen: () => {},
+    } as unknown as OsmatProductStore;
+
+    const mobileHtml = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh', setLocale: () => {} }, createElement(OsmatWelcome, { store: fakeStore, isMobile: true })),
+    );
+    const desktopHtml = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh', setLocale: () => {} }, createElement(OsmatWelcome, { store: fakeStore, isMobile: false })),
+    );
+    expect(mobileHtml).toMatch(/<div class="remote-welcome is-minimal-home">[\s\S]*<h1 class="welcome-minimal-title">/);
+    expect(desktopHtml).toMatch(/<div class="remote-welcome is-minimal-home">[\s\S]*<h2 class="welcome-minimal-title">/);
+
+    const webRoot = resolve(import.meta.dirname, '..');
+    const parseCssBlocks = (css: string) =>
+      Array.from(css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}@]+)\{([^{}]+)\}/g), (m) => ({
+        selector: m[1].trim().replace(/\s+/g, ' '),
+        body: m[2].trim(),
+      }));
+
+    const backdropBlocks = parseCssBlocks(readFileSync(resolve(webRoot, 'src/styles/acrylic-and-backdrop.css'), 'utf8'));
+    const contrastBlock = backdropBlocks.find((b) =>
+      b.selector.startsWith(':root[data-backdrop-kind="default"] :is(') &&
+      /color:\s*#f8fbf9\b/i.test(b.body) &&
+      /text-shadow:\s*0 2px 14px rgba\(10, 14, 24, 0\.78\),\s*0 1px 3px rgba\(8, 12, 22, 0\.86\)/i.test(b.body),
+    );
+    expect(contrastBlock).toBeDefined();
+    expect(contrastBlock!.body).not.toMatch(/!\s*important/i);
+    const isArgs = contrastBlock!.selector.match(/:is\(([^)]+)\)/)?.[1].split(',').map((s) => s.trim()) ?? [];
+    expect(isArgs).toEqual(expect.arrayContaining(['.remote-welcome h1', '.remote-welcome h2', '.welcome-minimal-title', '.ht-section-label']));
+
+    const composerBlocks = parseCssBlocks(readFileSync(resolve(webRoot, 'src/styles/remote-timeline-composer.css'), 'utf8'));
+    const baselineBlock = composerBlocks.find((b) =>
+      b.selector === '.remote-welcome :is(h1, h2)' && /color:\s*var\(--remote-ink\)/i.test(b.body),
+    );
+    expect(baselineBlock).toBeDefined();
   });
 });

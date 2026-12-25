@@ -7,7 +7,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetWindowThreadProcessId, WindowFromPoint,
 };
 
-pub(super) fn check_window(hwnd: HWND) -> Result<(), String> {
+pub(in crate::remote_network) fn check_window(hwnd: HWND) -> Result<(), String> {
     unsafe {
         if IsWindow(hwnd) == 0 {
             return Err("window_not_found".into());
@@ -166,17 +166,21 @@ fn keyboard_inputs(params: &Value) -> Result<Vec<INPUT>, String> {
     Ok(inputs)
 }
 
+fn button_flags(params: &Value) -> Result<(u32, u32), String> {
+    match params["button"].as_str().unwrap_or("left") {
+        "right" => Ok((MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)),
+        "middle" => Ok((MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP)),
+        "left" => Ok((MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)),
+        _ => Err("invalid_desktop_input".into()),
+    }
+}
+
 fn prepare_inputs(params: &Value, hwnd: HWND) -> Result<Vec<INPUT>, String> {
     let kind = params["kind"].as_str().unwrap_or_default();
     if matches!(kind, "key" | "text") {
         return keyboard_inputs(params);
     }
-    let (down, up) = match params["button"].as_str().unwrap_or("left") {
-        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-        "left" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-        _ => return Err("invalid_desktop_input".into()),
-    };
+    let (down, up) = button_flags(params)?;
     let mut inputs = vec![mouse_position(params, hwnd)?];
     match kind {
         "move" => {}
@@ -203,6 +207,12 @@ fn prepare_inputs(params: &Value, hwnd: HWND) -> Result<Vec<INPUT>, String> {
     Ok(inputs)
 }
 
+/// Lets go of a button this process pressed. It never moves the pointer or
+/// targets a window, so callers must own the press.
+pub(in crate::remote_network) fn release_button(params: &Value) -> Result<(), String> {
+    send_inputs(&[mouse_input(0, 0, 0, button_flags(params)?.1)])
+}
+
 pub(super) fn dispatch_input(params: &Value) -> Result<(), String> {
     let hwnd = match params.get("hwnd") {
         None => null_mut(),
@@ -217,6 +227,10 @@ pub(super) fn dispatch_input(params: &Value) -> Result<(), String> {
         return Err("window_not_focused".into());
     }
     check_window(foreground)?;
+    send_inputs(&inputs)
+}
+
+fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
     let sent = unsafe {
         SendInput(
             inputs.len() as u32,

@@ -142,6 +142,19 @@ export class MagpiePluginStore {
     };
   }
 
+  public modelHeaders(endpointBase: string): Record<string, string> | undefined {
+    if (!this.config.enabled) return;
+    const connection = this.resolveEffectiveConnection();
+    if (!connection.baseUrl || !hasSameUrlOrigin(endpointBase, connection.baseUrl)) return;
+    const headers: Record<string, string> = {};
+    if (connection.pinnedAccount) headers['X-Magpie-Account'] = connection.pinnedAccount;
+    if (endpointBase.toLowerCase().startsWith('https://') && connection.cfClientId && connection.cfClientSecret) {
+      headers['CF-Access-Client-Id'] = connection.cfClientId;
+      headers['CF-Access-Client-Secret'] = connection.cfClientSecret;
+    }
+    return Object.keys(headers).length ? headers : undefined;
+  }
+
   public resolveEffectiveConnection(override?: { reusePrimaryEndpoint?: boolean }): {
     baseUrl: string;
     apiKey: string;
@@ -207,7 +220,8 @@ export class MagpiePluginStore {
   }
 
   public updateConfig(patch: MagpiePluginConfigPatch): PublicMagpiePluginConfig {
-    const prevOrigin = extractNormalizedOrigin(this.resolveTargetBaseUrl(this.config));
+    const prevTargetUrl = this.resolveTargetBaseUrl(this.config);
+    const prevOrigin = extractNormalizedOrigin(prevTargetUrl);
 
     const nextEnabled = typeof patch.enabled === 'boolean' ? patch.enabled : this.config.enabled;
     const nextReusePrimary =
@@ -215,9 +229,11 @@ export class MagpiePluginStore {
     const hasBaseUrlPatch = typeof patch.baseUrl === 'string';
     const rawNextBaseUrl = hasBaseUrlPatch ? stripCredentialCrLf(patch.baseUrl!) : this.config.baseUrl;
 
-    const nextOrigin = extractNormalizedOrigin(
-      this.resolveTargetBaseUrl({ reusePrimaryEndpoint: nextReusePrimary, baseUrl: rawNextBaseUrl }),
-    );
+    const candidateTargetUrl = this.resolveTargetBaseUrl({
+      reusePrimaryEndpoint: nextReusePrimary,
+      baseUrl: rawNextBaseUrl,
+    });
+    const nextOrigin = extractNormalizedOrigin(candidateTargetUrl);
     const originChanged = prevOrigin !== nextOrigin;
     const credOriginChanged = Boolean(this.config.credentialOrigin && this.config.credentialOrigin !== nextOrigin);
     const clearStaleCreds = originChanged || credOriginChanged;
@@ -252,14 +268,27 @@ export class MagpiePluginStore {
       nextCfClientSecret = cleanCfSecret;
     }
 
+    const hasEffectiveCfHeaders = Boolean(nextCfClientId.trim() || nextCfClientSecret.trim());
     let nextBaseUrl = rawNextBaseUrl;
     if (hasBaseUrlPatch && rawNextBaseUrl) {
-      const hasEffectiveCfHeaders = Boolean(nextCfClientId.trim() || nextCfClientSecret.trim());
-      const validation = validateMagpieEndpoint(rawNextBaseUrl, hasEffectiveCfHeaders);
+      const validation = validateMagpieEndpoint(rawNextBaseUrl, !nextReusePrimary && hasEffectiveCfHeaders);
       if (!validation.ok) {
         throw new MagpieCloudError(400, validation.code, validation.message);
       }
       nextBaseUrl = validation.normalizedBaseUrl;
+    }
+
+    const effectiveTargetUrl = this.resolveTargetBaseUrl({
+      reusePrimaryEndpoint: nextReusePrimary,
+      baseUrl: nextBaseUrl,
+    });
+    const effectiveTargetChanged = prevTargetUrl !== effectiveTargetUrl;
+    const enablingPlugin = patch.enabled === true && !this.config.enabled;
+    if (effectiveTargetUrl && (hasEffectiveCfHeaders || effectiveTargetChanged || enablingPlugin)) {
+      const effectiveValidation = validateMagpieEndpoint(effectiveTargetUrl, hasEffectiveCfHeaders);
+      if (!effectiveValidation.ok) {
+        throw new MagpieCloudError(400, effectiveValidation.code, effectiveValidation.message);
+      }
     }
 
     this.config.enabled = nextEnabled;

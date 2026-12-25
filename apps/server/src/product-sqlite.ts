@@ -10,12 +10,11 @@
  */
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import type { FileCheckpointRecord, PersistentChatSession, SessionTreeEntry, TodoChecklistItem } from '@osmat/protocol';
+import { deriveBranchPreview, type FileCheckpointRecord, type PersistentChatSession, type SessionTreeEntry, type TodoChecklistItem } from '@osmat/protocol';
 import {
   buildFtsMatchQuery,
   cleanupLegacySessionsFile,
   decodeBlob,
-  derivePreview,
   encodeActiveLeafId,
   encodeAllowedTools,
   encodeBlob,
@@ -509,7 +508,7 @@ export class ProductSqliteEngine {
   private writeSessionFullSync(s: PersistentChatSession): void {
     const entries = Array.isArray(s.entries) ? s.entries : [];
     const todos = Array.isArray(s.todos) ? s.todos : [];
-    const preview = derivePreview(entries);
+    const preview = deriveBranchPreview(entries, s.activeLeafId);
     if (this.ftsMode !== 'none') this.clearSessionFtsByRowIds(s.sessionId);
     const title = this.runUpsertSession(s, todos, entries.length, preview);
     this.stDeleteSessionEntries.run(s.sessionId);

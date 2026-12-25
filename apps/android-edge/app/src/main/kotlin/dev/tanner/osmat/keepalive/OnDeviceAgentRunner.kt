@@ -11,6 +11,7 @@ import dev.tanner.osmat.privilege.ShizukuStepExecutor
 import dev.tanner.osmat.security.PcSessionContextSupport
 import dev.tanner.osmat.security.PcSessionContextSupport.AgentHubAccountScope
 import dev.tanner.osmat.security.SecureConfigStore
+import dev.tanner.osmat.security.SessionTruncateResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -45,7 +46,10 @@ class OnDeviceAgentRunner(
     private val magpieClient: MagpieCloudGatewayClient? = null,
     private val dovetClient: DovetGatewayClient? = null,
     private val crossDeviceBridge: AndroidCrossDeviceBridge? = null,
+    runsActive: () -> Boolean = { false },
 ) {
+
+    internal val dreams = AndroidDreams(configStore, wireClient, posixShell.workspaceRoot, runsActive, ::resolveMagpieHeadersAndMcp)
 
     data class AgentRunParams(
         val runId: String,
@@ -64,6 +68,7 @@ class OnDeviceAgentRunner(
         val enableApprovals: Boolean = true,
         val thresholdPct: Int = 78,
         val keepRecentTurns: Int = 2,
+        val initialSessionEpoch: Long? = null,
     )
 
     class AgentRunControl(
@@ -103,6 +108,12 @@ class OnDeviceAgentRunner(
         runControl: AgentRunControl? = null,
         onSseEvent: (event: String, dataJson: String) -> Unit,
     ): AgentRunSummary = withContext(Dispatchers.IO) {
+        var sessionEpoch = params.initialSessionEpoch ?: configStore.getSessionEpoch(params.sessionId)
+        val checkCancelled: suspend () -> Unit = {
+            if (runControl?.isCancelled?.invoke() == true) throw CancellationException("Run aborted by user.")
+            currentCoroutineContext().ensureActive()
+        }
+        checkCancelled()
         val storedCfg = configStore.getGatewayConfig()
         val explicitBaseUrl = params.apiBaseUrl?.trim()?.takeIf { it.isNotEmpty() }
         val resolvedBaseUrl = explicitBaseUrl ?: storedCfg.apiBaseUrl
@@ -147,8 +158,23 @@ class OnDeviceAgentRunner(
             return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, 0, "", JsonArray(emptyList()), msg)
         }
 
+        checkCancelled()
+        if (configStore.getSessionEpoch(params.sessionId) != sessionEpoch) {
+            throw CancellationException("Session mutated before run started.")
+        }
         if (!params.truncateBeforeEntryId.isNullOrBlank()) {
-            runCatching { configStore.truncateSession(params.sessionId, beforeEntryId = params.truncateBeforeEntryId) }
+            val trunc = runCatching {
+                configStore.truncateSessionWithEpoch(
+                    sessionId = params.sessionId,
+                    beforeEntryId = params.truncateBeforeEntryId,
+                    expectedEpoch = sessionEpoch,
+                )
+            }.getOrNull()
+            when (trunc) {
+                is SessionTruncateResult.Truncated -> sessionEpoch = trunc.newEpoch
+                is SessionTruncateResult.Fenced -> throw CancellationException("Session mutated before run started.")
+                is SessionTruncateResult.NotFound, null -> Unit
+            }
         }
 
         val existingSession = configStore.getSession(params.sessionId)
@@ -163,11 +189,14 @@ class OnDeviceAgentRunner(
         var currentTodos: JsonArray = existingSession?.todos?.takeIf { it.isNotEmpty() }
             ?.let(OnDeviceAgentHelpers::toTodoJsonArray) ?: JsonArray(emptyList())
 
-        conversation.add(PhoneDirectWireClient.AgentMessage.User(content = effectivePrompt, images = params.images))
+        val useDreams = compactFocus == null && resolvedBaseUrl.trimEnd('/') == storedCfg.apiBaseUrl.trimEnd('/')
+            && resolvedApiKey == storedCfg.apiKey
+        val recall = if (useDreams) dreams.context(effectivePrompt) else ""
+        conversation.add(PhoneDirectWireClient.AgentMessage.User(content = effectivePrompt + recall, images = params.images))
         val pendingPersist = ArrayList<SecureConfigStore.StoredSessionMessage>(8)
         pendingPersist.add(SecureConfigStore.StoredSessionMessage(
             role = "user", content = effectivePrompt, timestampMs = System.currentTimeMillis(),
-            entryId = "${params.runId}_user", imageCount = params.images.size,
+            entryId = "${params.runId}_user", imageCount = params.images.size, dreamEligible = useDreams,
         ))
         fun flushPersistedMessages(): Throwable? {
             if (pendingPersist.isEmpty()) return null
@@ -177,6 +206,7 @@ class OnDeviceAgentRunner(
                     sessionId = params.sessionId, modelId = resolvedModel, newMessages = batch,
                     todos = OnDeviceAgentHelpers.toStoredTodos(currentTodos), titleHint = effectivePrompt,
                     activeAccount = activeAgentHubAccount(),
+                    expectedEpoch = sessionEpoch,
                 )
             }
             if (result.isSuccess) {
@@ -279,7 +309,7 @@ class OnDeviceAgentRunner(
                 steerSeq += 1
                 conversation.add(message)
                 pendingPersist.add(SecureConfigStore.StoredSessionMessage(
-                    "user", message.content, System.currentTimeMillis(), entryId = "${params.runId}_s$steerSeq", imageCount = message.images.size,
+                    "user", message.content, System.currentTimeMillis(), entryId = "${params.runId}_s$steerSeq", imageCount = message.images.size, dreamEligible = useDreams,
                 ))
             }
             emit("steer_applied", buildJsonObject {
@@ -295,11 +325,6 @@ class OnDeviceAgentRunner(
             if (msgs.isEmpty()) return false
             applySteerMessages(turn, msgs)
             return true
-        }
-
-        val checkCancelled: suspend () -> Unit = {
-            if (runControl?.isCancelled?.invoke() == true) throw CancellationException("Run aborted by user.")
-            currentCoroutineContext().ensureActive()
         }
 
         try {
@@ -525,6 +550,7 @@ class OnDeviceAgentRunner(
                 emitRunError(emit, params.runId, params.sessionId, completedTurns, "SESSION_PERSIST_FAILED", errMsg)
                 return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, completedTurns, fullAssistantReply.toString(), currentTodos, errMsg, totalUsage())
             }
+            if (useDreams) dreams.schedule(resolvedModel)
             val usageObj = totalUsage()
             emit("run_done", buildJsonObject {
                 put("type", "run_done"); put("ok", true); put("runId", params.runId); put("sessionId", params.sessionId)

@@ -10,7 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { hasTodoWriteEntries, resolveBranchTodos, resolveEffectiveSessionLeafId, truncateSessionTreeEntries } from '@osmat/protocol';
+import { deriveBranchPreview, hasTodoWriteEntries, resolveBranchTodos, resolveEffectiveSessionLeafId, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryState, FileCheckpointRecord,
   MemoryMutationResult, MemoryTargetFile, PersistentChatSession, RunStreamSseEvent,
@@ -25,14 +25,15 @@ import {
   syncOsmatConfigFile,
   type OsmatHomeLayout,
 } from './osmat-home.js';
+import { WorkspaceDreams } from './workspace-dreams.js';
 import { ProductRunRegistry } from './product-run-registry.js';
 import {
-  isCorruptSqliteError, ProductSqliteEngine, quarantineCorruptSqliteFiles, tryLoadNodeSqlite,
+  ProductSqliteEngine, tryLoadNodeSqlite,
   type SessionSearchHit, type SessionSummaryRow,
 } from './product-sqlite.js';
 import {
   applyOriginSafeSettingsPatch, applySessionMetaPatch, buildBranchedSessionInput, buildDefaultProductSettings, buildNewSessionRecord,
-  cloneEntry, cloneSession, derivePreview, formatSessionExportMarkdown,
+  cloneEntry, cloneSession, formatSessionExportMarkdown, loadSqliteBootSnapshot,
   maskSecretKey, mergeSeedSkills, normalizeProductSettings, searchHotSessionsInMemory, sessionToSummaryRow,
   stripCheckpointBlobs, summaryRowToSession, toPublicProductSettings,
   type ActiveRunController, type ActiveRunSummary, type CreateSessionInput, type PendingRunApprovalState, type SessionRunSettings,
@@ -59,6 +60,7 @@ const MAX_HOT_SESSIONS = 32;
 
 export class ProductStore {
   readonly dataDir: string | null;
+  readonly dreams: WorkspaceDreams;
   readonly osmatHome: OsmatHomeLayout | null;
   readonly promptCache = new SessionPromptCache();
   readonly memoryStore: DeclarativeMemoryStore;
@@ -87,6 +89,7 @@ export class ProductStore {
     if (this.dataDir) mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
 
     const rawWs = options.workspaceRoot?.trim();
+    this.dreams = new WorkspaceDreams(this, rawWs || '.osmat-workspace');
     this.workspaceLabel = rawWs ? basename(resolve(rawWs)) || rawWs : '.osmat-workspace';
     const { defaultSettings, defaultUpstreamBaseUrl, defaultAgentHubBaseUrl } = buildDefaultProductSettings(options.magpieUrl);
     this.defaultUpstreamBaseUrl = defaultUpstreamBaseUrl;
@@ -101,34 +104,17 @@ export class ProductStore {
     let loadedSkills: SkillDocument[] | null = null;
 
     if (this.sqlite) {
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        loadedSettings = null;
-        loadedSkills = null;
-        try {
-          loadedSettings = this.sqlite.getKvJson<Partial<ProductSettings>>('settings');
-          loadedSkills = this.sqlite.getKvJson<SkillDocument[]>('skills');
-          for (const meta of this.sqlite.listSessionMeta(true)) this.sessionMeta.set(meta.sessionId, meta);
-          // Load checkpoint metadata ONLY (zero large blobs loaded into RAM at boot!)
-          for (const rec of this.sqlite.listCheckpointsMeta().reverse()) {
-            this.checkpointsMeta.push(rec);
-            this.checkpointsMetaById.set(rec.checkpointId, rec);
-          }
-          break;
-        } catch (err) {
-          const sqliteEngine = this.sqlite;
-          if (attempt > 0 || !this.dataDir || !isCorruptSqliteError(err)) {
-            sqliteEngine.close();
-            throw err;
-          }
-          this.sessionMeta.clear();
-          this.checkpointsMeta.length = 0;
-          this.checkpointsMetaById.clear();
-          const { backupPath } = quarantineCorruptSqliteFiles(sqliteEngine.dbPath, () => {
-            sqliteEngine.close();
-          });
-          console.error(`[ProductStore] Quarantined corrupt SQLite database to "${backupPath}" during startup read; reopening clean database.`);
-          this.sqlite = new ProductSqliteEngine(this.dataDir, { maxCheckpoints: MAX_CHECKPOINTS });
-        }
+      const boot = loadSqliteBootSnapshot(
+        this.sqlite,
+        this.dataDir ? () => new ProductSqliteEngine(this.dataDir!, { maxCheckpoints: MAX_CHECKPOINTS }) : null,
+      );
+      this.sqlite = boot.sqlite;
+      loadedSettings = boot.settings;
+      loadedSkills = boot.skills;
+      for (const meta of boot.sessionMetas) this.sessionMeta.set(meta.sessionId, meta);
+      for (const rec of boot.checkpointsMeta) {
+        this.checkpointsMeta.push(rec);
+        this.checkpointsMetaById.set(rec.checkpointId, rec);
       }
     } else if (this.dataDir) {
       loadedSettings = readJsonFileSafe<Partial<ProductSettings>>(join(this.dataDir, 'product-settings.json'));
@@ -213,6 +199,7 @@ export class ProductStore {
     return this.skillSync.reconcileIfStaleAsync(this.skillsRegistry, this.commitGlobalSkills, force);
   }
 
+  get skillsDir(): string | null { return this.osmatHome?.skillsDir ?? null; }
   getRevision(): number { return this.revision; }
   isSqliteEnabled(): boolean { return this.sqlite !== null; }
   private bumpRevision(): void { this.revision += 1; }
@@ -435,10 +422,13 @@ export class ProductStore {
     const hot = this.hotSessions.get(cleanId);
     const { changed, invalidateCache } = applySessionMetaPatch(meta, patch, hot);
     const full = hot ?? this.getOrLoadSessionRef(cleanId);
-    if (full && meta.activeLeafId !== prevLeafId && !Array.isArray(patch.todos)) {
-      const projected = resolveBranchTodos(full.entries, meta.activeLeafId, meta.todos);
-      meta.todos = projected;
-      full.todos = projected.map((t) => ({ ...t }));
+    if (full && meta.activeLeafId !== prevLeafId) {
+      meta.lastPreview = deriveBranchPreview(full.entries, meta.activeLeafId);
+      if (!Array.isArray(patch.todos)) {
+        const projected = resolveBranchTodos(full.entries, meta.activeLeafId, meta.todos);
+        meta.todos = projected;
+        full.todos = projected.map((t) => ({ ...t }));
+      }
     }
     if (changed) {
       if (invalidateCache) this.promptCache.invalidate(cleanId);
@@ -512,7 +502,7 @@ export class ProductStore {
     existing.updatedAt = now;
     meta.updatedAt = now;
     meta.entryCount = existing.entries.length;
-    meta.lastPreview = derivePreview(existing.entries);
+    meta.lastPreview = deriveBranchPreview(existing.entries, existing.activeLeafId);
     this.bumpSessionRevision(cleanId);
 
     if (this.sqlite) {
@@ -573,7 +563,7 @@ export class ProductStore {
     existing.updatedAt = now;
     meta.updatedAt = now;
     meta.entryCount = existing.entries.length;
-    meta.lastPreview = derivePreview(existing.entries);
+    meta.lastPreview = deriveBranchPreview(existing.entries, existing.activeLeafId);
     this.promptCache.invalidate(cleanId);
     this.bumpSessionRevision(cleanId);
     if (this.sqlite) this.sqlite.scheduleCreateSession(cloneSession(existing));
@@ -794,6 +784,7 @@ export class ProductStore {
   }
 
   close(): void {
+    this.dreams.close();
     this.sqlite?.close();
   }
 }

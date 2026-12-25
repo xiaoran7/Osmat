@@ -29,6 +29,10 @@ import java.nio.charset.StandardCharsets
 internal object DovetHttpTransport {
     private const val MAX_JSON_RESP_BYTES = 4 * 1024 * 1024
     private val RETRYABLE_GET_STATUS = setOf(502, 503, 504)
+    private val UPLOAD_UUID_RE = Regex("^[A-Za-z0-9._-]{1,64}$")
+
+    internal fun isValidUploadUuid(uuid: String): Boolean =
+        uuid != "." && uuid != ".." && UPLOAD_UUID_RE.matches(uuid)
 
     data class RawHttpResp(
         val ok: Boolean,
@@ -261,9 +265,12 @@ internal object DovetHttpTransport {
         val envCode = obj["code"].intOrNull()
         if (envCode != null && envCode >= 400) {
             val errEl = obj["error"]
-            val msg = obj["message"].strOrNull()
-                ?: errEl.objOrNull()?.get("message").strOrNull()
-                ?: errEl.strOrNull()
+            val errObj = errEl.objOrNull()
+            val msg = obj["message"].strOrNull()?.takeIf { it.isNotBlank() }
+                ?: obj["msg"].strOrNull()?.takeIf { it.isNotBlank() }
+                ?: errObj?.get("message").strOrNull()?.takeIf { it.isNotBlank() }
+                ?: errObj?.get("msg").strOrNull()?.takeIf { it.isNotBlank() }
+                ?: errEl.strOrNull()?.takeIf { it.isNotBlank() }
                 ?: "$fallback (code $envCode)"
             if (envCode == 401 || envCode == 403) return null to (envCode to errorBody("DOVET_AUTH_FAILED", msg))
             val status = if (envCode in 400..599) envCode else 502
@@ -310,6 +317,7 @@ internal object DovetHttpTransport {
         if (initErr != null) return initErr
         val uuid = initObj?.get("result").objOrNull()?.get("uuid").strOrNull()?.trim().orEmpty()
         if (uuid.isEmpty()) return 502 to errorBody("DOVET_UPLOAD_INIT_FAILED", "未获取到上传会话 UUID。")
+        if (!isValidUploadUuid(uuid)) return 502 to errorBody("DOVET_UPLOAD_INIT_FAILED", "上传会话 UUID 格式无效。")
 
         val chunkFailure = feedChunks { slice ->
             val chunkResp = requestText(

@@ -5,14 +5,20 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, resolve } from 'node:path';
-import { isReasoningEffort, resolveBranchTodos, resolveEffectiveSessionLeafId } from '@osmat/protocol';
+import {
+  deriveBranchPreview,
+  isReasoningEffort,
+  projectActiveBranchEntries,
+  resolveBranchTodos,
+  resolveEffectiveSessionLeafId,
+} from '@osmat/protocol';
 import type {
   ExecutionPlane, FileCheckpointRecord, HarnessMode, ModelStrengthProfile,
   PersistentChatSession, RunStreamSseEvent, SessionTreeEntry, SkillDocument, ToolApprovalDecision, WireUserMessage,
 } from '@osmat/protocol';
 import { getBuiltinSkills } from '@osmat/harness';
-import type { SessionSearchHit, SessionSummaryRow } from './product-sqlite.js';
-import { extractRawSnippet } from './product-sqlite-schema.js';
+import type { ProductSqliteEngine, SessionSearchHit, SessionSummaryRow } from './product-sqlite.js';
+import { extractRawSnippet, isCorruptSqliteError, quarantineCorruptSqliteFiles } from './product-sqlite-schema.js';
 
 export const DEFAULT_SIDEBAR_PAGES = ['chat', 'terminal', 'prompts', 'devices'] as const;
 export const VALID_MODES = new Set<HarnessMode>(['auto', 'pi-sovereign', 'omo-guarded', 'omo-dag']);
@@ -124,8 +130,12 @@ export const stripCredentialCrLf = (raw: string): string => raw.replace(/[\r\n]+
 export function extractNormalizedOrigin(rawUrl: string | undefined): string {
   const trimmed = rawUrl ? stripCredentialCrLf(rawUrl) : '';
   if (!trimmed) return '';
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   try {
-    return new URL(trimmed).origin.toLowerCase();
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    const origin = parsed.origin.toLowerCase();
+    return origin === 'null' ? '' : origin;
   } catch {
     return '';
   }
@@ -169,16 +179,6 @@ export const cloneSession = (s: PersistentChatSession): PersistentChatSession =>
   ...(s.allowedTools ? { allowedTools: [...s.allowedTools] } : {}),
 });
 
-export function derivePreview(entries: readonly SessionTreeEntry[]): string {
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const e = entries[i]!;
-    if ((e.kind === 'assistant' || e.kind === 'user') && e.content) {
-      return e.content.replace(/\s+/g, ' ').trim().slice(0, 140);
-    }
-  }
-  return '';
-}
-
 export function sessionToSummaryRow(s: PersistentChatSession): SessionSummaryRow {
   return {
     sessionId: s.sessionId,
@@ -201,7 +201,7 @@ export function sessionToSummaryRow(s: PersistentChatSession): SessionSummaryRow
     ...(s.allowedTools && s.allowedTools.length > 0 ? { allowedTools: [...s.allowedTools] } : {}),
     todos: s.todos.map((t) => ({ ...t })),
     entryCount: s.entries.length,
-    lastPreview: derivePreview(s.entries),
+    lastPreview: deriveBranchPreview(s.entries, s.activeLeafId),
   };
 }
 
@@ -462,25 +462,25 @@ export function toPublicProductSettings(settings: ProductSettings): PublicProduc
 export function applyOriginSafeSettingsPatch(
   current: ProductSettings,
   patch: Partial<ProductSettings>,
-  defaults: { defaultUpstreamBaseUrl: string; defaultAgentHubBaseUrl: string },
+  _defaults?: { defaultUpstreamBaseUrl?: string; defaultAgentHubBaseUrl?: string },
 ): ProductSettings {
   const sanitizedPatch: Partial<ProductSettings> = { ...patch };
 
   if (typeof patch.upstreamBaseUrl === 'string') {
-    const prevOrigin = extractNormalizedOrigin(current.upstreamBaseUrl || defaults.defaultUpstreamBaseUrl);
-    const nextUrl = stripCredentialCrLf(patch.upstreamBaseUrl);
-    const nextOrigin = extractNormalizedOrigin(nextUrl || defaults.defaultUpstreamBaseUrl);
+    const prevOrigin = extractNormalizedOrigin(current.upstreamBaseUrl);
+    const nextOrigin = extractNormalizedOrigin(patch.upstreamBaseUrl);
+    const sameValidOrigin = Boolean(prevOrigin && nextOrigin && prevOrigin === nextOrigin);
     const hasExplicitKey = typeof patch.upstreamApiKey === 'string' && stripCredentialCrLf(patch.upstreamApiKey).length > 0;
-    if (prevOrigin !== nextOrigin && !hasExplicitKey) {
+    if (!sameValidOrigin && !hasExplicitKey) {
       sanitizedPatch.upstreamApiKey = '';
     }
   }
 
   if (typeof patch.agentHubBaseUrl === 'string') {
-    const prevHubOrigin = extractNormalizedOrigin(current.agentHubBaseUrl || defaults.defaultAgentHubBaseUrl);
-    const nextHubUrl = stripCredentialCrLf(patch.agentHubBaseUrl);
-    const nextHubOrigin = extractNormalizedOrigin(nextHubUrl || defaults.defaultAgentHubBaseUrl);
-    if (prevHubOrigin !== nextHubOrigin) {
+    const prevHubOrigin = extractNormalizedOrigin(current.agentHubBaseUrl);
+    const nextHubOrigin = extractNormalizedOrigin(patch.agentHubBaseUrl);
+    const sameValidHubOrigin = Boolean(prevHubOrigin && nextHubOrigin && prevHubOrigin === nextHubOrigin);
+    if (!sameValidHubOrigin) {
       if (!(typeof patch.agentHubToken === 'string' && stripCredentialCrLf(patch.agentHubToken).length > 0)) {
         sanitizedPatch.agentHubToken = '';
       }
@@ -489,6 +489,9 @@ export function applyOriginSafeSettingsPatch(
       }
       if (!(typeof patch.agentHubCfClientSecret === 'string' && stripCredentialCrLf(patch.agentHubCfClientSecret).length > 0)) {
         sanitizedPatch.agentHubCfClientSecret = '';
+      }
+      if (!(typeof patch.agentHubCfClientId === 'string' && stripCredentialCrLf(patch.agentHubCfClientId).length > 0)) {
+        sanitizedPatch.agentHubCfClientId = '';
       }
     }
   }
@@ -681,6 +684,12 @@ export function searchHotSessionsInMemory(
 }
 
 export function formatSessionExportMarkdown(session: PersistentChatSession): { markdown: string; filename: string } {
+  const activeEntries = projectActiveBranchEntries(session.entries, session.activeLeafId);
+  const activeTodos = resolveBranchTodos(
+    session.entries,
+    session.activeLeafId,
+    session.activeLeafId === null ? [] : session.todos,
+  );
   const lines: string[] = [
     `# ${session.title}`, '',
     `- **Session ID**: \`${session.sessionId}\``,
@@ -691,15 +700,15 @@ export function formatSessionExportMarkdown(session: PersistentChatSession): { m
     ...(session.parentSessionId ? [`- **Branched From**: \`${session.parentSessionId}\` (${session.branchedFromEntryId ?? 'latest'})`] : []),
     '',
   ];
-  if (session.todos.length > 0) {
+  if (activeTodos.length > 0) {
     lines.push('## Checklist', '');
-    for (const item of session.todos) {
+    for (const item of activeTodos) {
       lines.push(`- [${item.status === 'completed' ? 'x' : item.status === 'in_progress' ? '-' : ' '}] ${item.title}`);
     }
     lines.push('');
   }
   lines.push('## Transcript', '');
-  for (const entry of session.entries) {
+  for (const entry of activeEntries) {
     if (entry.kind === 'user') lines.push(`### User (${entry.timestamp})`, '', entry.content ?? '', '');
     else if (entry.kind === 'assistant') {
       lines.push(`### Assistant — ${entry.modelId ?? session.modelId} (${entry.timestamp})`, '');
@@ -717,4 +726,40 @@ export function formatSessionExportMarkdown(session: PersistentChatSession): { m
   }
   const slug = session.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'session';
   return { markdown: `${lines.join('\n').trimEnd()}\n`, filename: `osmat-${slug}-${session.sessionId.slice(-6)}.md` };
+}
+
+export interface SqliteBootSnapshot {
+  sqlite: ProductSqliteEngine;
+  settings: Partial<ProductSettings> | null;
+  skills: SkillDocument[] | null;
+  sessionMetas: SessionSummaryRow[];
+  checkpointsMeta: FileCheckpointRecord[];
+}
+
+export function loadSqliteBootSnapshot(
+  initialSqlite: ProductSqliteEngine,
+  reopenSqlite: (() => ProductSqliteEngine) | null,
+): SqliteBootSnapshot {
+  let sqlite = initialSqlite;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const settings = sqlite.getKvJson<Partial<ProductSettings>>('settings');
+      const skills = sqlite.getKvJson<SkillDocument[]>('skills');
+      const sessionMetas = sqlite.listSessionMeta(true);
+      // Load checkpoint metadata ONLY (zero large blobs loaded into RAM at boot!)
+      const checkpointsMeta = sqlite.listCheckpointsMeta().reverse();
+      return { sqlite, settings, skills, sessionMetas, checkpointsMeta };
+    } catch (err) {
+      if (attempt > 0 || !reopenSqlite || !isCorruptSqliteError(err)) {
+        sqlite.close();
+        throw err;
+      }
+      const { backupPath } = quarantineCorruptSqliteFiles(sqlite.dbPath, () => {
+        sqlite.close();
+      });
+      console.error(`[ProductStore] Quarantined corrupt SQLite database to "${backupPath}" during startup read; reopening clean database.`);
+      sqlite = reopenSqlite();
+    }
+  }
+  throw new Error('SQLite startup read failed unexpectedly');
 }

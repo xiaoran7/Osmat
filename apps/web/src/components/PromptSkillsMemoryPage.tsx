@@ -3,13 +3,14 @@
  * - Skill cards are collapsed by default, showing only title + concise description + enable switch.
  * - Clicking a skill drills into a clean detail sub-view displaying ONLY its tools and each tool's description
  *   (never dumps raw internal markdown playbooks).
- * - Agent memory is strictly private on disk (`.Osmat/memory/`) and never exposed in the GUI.
+ * - Workspace summaries are loaded only on demand, separately from the private memory files.
  * Author: Tanner
  */
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { analyzeTaskPrompt, buildHarnessToolSchemas, routeTaskAndModel } from '@osmat/harness';
 import { DEFAULT_DIY_PROFILE, classifyMagpieModel } from '@osmat/plugins';
 import type { CompiledPromptToolDescriptor, SkillCategory, SkillDocument } from '@osmat/protocol';
+import { WorkspaceMemoryPanel } from './WorkspaceMemoryPanel';
 import { useI18n } from '../i18n/messages';
 import { loadSkillForEdit, updateProductSession } from '../state/productApiClient';
 import type { OsmatProductStore } from '../types/product';
@@ -22,9 +23,10 @@ import {
   IconFileText,
   IconPlus,
 } from './Icons';
+import { SkillInstallPanel } from './SkillInstallPanel';
 import { ModernSwitch, ZeroShiftTabs, registerOverlayBackHandler, type TabSpec } from './Primitives';
 
-type HubTabId = 'skills' | 'tools';
+type HubTabId = 'skills' | 'tools' | 'memory';
 
 const FALLBACK_TOOL_DESCRIPTIONS = {
   glob_files: '按路径模式快速查找工作区内的匹配文件',
@@ -154,7 +156,7 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   const [creatingSkill, setCreatingSkill] = useState<boolean>(false);
 
   useEffect(() => {
-    if (activeTab !== 'tools' && !store.compiledPrompt) void store.refreshCompiledPrompt(false);
+    if (activeTab === 'skills' && !store.compiledPrompt) void store.refreshCompiledPrompt(false);
   }, [activeTab, store.compiledPrompt, store.refreshCompiledPrompt]);
 
   useEffect(() => {
@@ -299,7 +301,8 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   const tabs = useMemo<ReadonlyArray<TabSpec<HubTabId>>>(() => [
     { id: 'skills', label: isEn ? 'Skills' : '技能库', badge: `${visibleSkills.filter((s) => s.enabled).length}` },
     { id: 'tools', label: isEn ? 'Tools' : '工具范围' },
-  ], [isEn, visibleSkills]);
+    ...(store.connectionMode === 'server-hub' || isAndroidStandalone ? [{ id: 'memory' as const, label: isEn ? 'Memory' : '记忆' }] : []),
+  ], [isEn, visibleSkills, store.connectionMode, isAndroidStandalone]);
 
   return (
     <div className="product-subpage-inner">
@@ -318,6 +321,12 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
           minHeight={420}
         >
           {(tab) => {
+            if (tab === 'memory') {
+              const root = isAndroidStandalone ? '' : store.activeSession?.workspacePath || store.selectedWorkspacePath || '';
+              return activeTab === tab
+                ? <WorkspaceMemoryPanel key={JSON.stringify([store.gatewayBaseUrl, root])} store={store} root={root} en={isEn} />
+                : null;
+            }
             if (tab === 'skills') {
               if (creatingMode) {
                 return (
@@ -612,6 +621,10 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                       );
                     })}
                   </div>
+
+                  {store.connectionMode === 'server-hub' ? (
+                    <SkillInstallPanel onInstalled={() => { void store.refreshBootstrap().then(() => store.refreshCompiledPrompt(true)); }} />
+                  ) : null}
 
                   <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                     <button

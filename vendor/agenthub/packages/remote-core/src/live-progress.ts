@@ -250,7 +250,9 @@ export function formatWebToolActionPhrase(
   ) {
     const summary =
       desc ||
-      cleanPhraseArg(extractJsonStringArg(cmd, ["toolSummary", "description"])) ||
+      cleanPhraseArg(
+        extractJsonStringArg(cmd, ["toolSummary", "description"]),
+      ) ||
       inlineArg ||
       cleanPhraseArg(cmd);
     return summary
@@ -430,7 +432,10 @@ export function resolveWebLiveActivityLabel(
     if (
       t.status === "running" &&
       t.background !== true &&
-      !(t.background !== false && looksLikeBackgroundTaskOutput(t.output ?? t.text))
+      !(
+        t.background !== false &&
+        looksLikeBackgroundTaskOutput(t.output ?? t.text)
+      )
     ) {
       const phrase = formatWebToolActionPhrase(t);
       if (phrase) return phrase;
@@ -561,7 +566,10 @@ export function resolveLiveActivityLabelFromItems(
     if (
       t.status === "running" &&
       t.background !== true &&
-      !(t.background !== false && looksLikeBackgroundTaskOutput(t.output ?? t.text))
+      !(
+        t.background !== false &&
+        looksLikeBackgroundTaskOutput(t.output ?? t.text)
+      )
     ) {
       const phrase = formatWebToolActionPhrase({
         id: t.id,
