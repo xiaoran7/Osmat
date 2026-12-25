@@ -110,6 +110,8 @@ const RETRYABLE_NET_CODES = new Set([
   'EHOSTUNREACH',
   'EPROTO',
   'PROXY_CONNECT_FAILED',
+  'Z_BUF_ERROR',
+  'ERR_STREAM_PREMATURE_CLOSE',
 ]);
 
 export function sanitizeUrlForError(rawUrl: string): string {
@@ -223,7 +225,9 @@ export function describeFetchError(err: unknown, timeoutMs?: number): FetchError
     lower.includes('other side closed') ||
     lower.includes('socket hang up') ||
     lower.includes('terminated') ||
-    lower.includes('econnreset');
+    lower.includes('econnreset') ||
+    lower.includes('premature close') ||
+    lower.includes('unexpected end');
 
   const cleanMsg =
     specificMsg ||
