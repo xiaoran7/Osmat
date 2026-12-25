@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 加固 Android 独立存储原子写入与回环异常隔离（`apps/android-edge`）：抽离共享 `AtomicFileSupport`（同目录 `.tmp` + `flush` + `fsync` + `ATOMIC_MOVE` 原子替换与失败清理），统一 `SessionDiskStore.writeSession` 及 `SecureConfigStore.writeMemoryMd`/`writeUserMd` 落盘路径；`POST`/`PUT /v1/memory` 改为先同时校验 `memoryMd` 与 `userMd` 长度上限再落盘；`SecureConfigStore.commitSessionUpdate` 在新会话落盘成功后立即发布 `sessionsSnapshot` 再逐文件 `runCatching` 清理驱逐旧文件（保留显式 `deleteSession` 快速抛错）；`LoopbackControlServer` 隔离读请求与写响应套接字 `IOException`（在 `TrackingOutputStream` 追踪 `writeFailed`），使响应写出前的本地存储 `IOException` 稳定返回 HTTP 500 JSON，同时客户端断连仍静默关闭。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

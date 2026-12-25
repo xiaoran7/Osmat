@@ -4,12 +4,9 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileDescriptor
-import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
-import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
 /**
@@ -30,32 +27,9 @@ internal class SessionDiskStore(
     fun sessionFile(sessionId: String): File = File(sessionsDir, sessionFileName(sessionId))
 
     fun writeSession(record: SecureConfigStore.StoredSessionRecord) {
-        if (!sessionsDir.isDirectory && !sessionsDir.mkdirs() && !sessionsDir.isDirectory) {
-            throw IOException("Failed to create sessions directory: ${sessionsDir.absolutePath}")
-        }
         val target = sessionFile(record.id)
-        val tmp = File(sessionsDir, "${target.name}.tmp")
         val bytes = json.encodeToString(record).toByteArray(StandardCharsets.UTF_8)
-        try {
-            FileOutputStream(tmp).use { fos ->
-                fos.write(bytes)
-                fos.flush()
-                syncFd(fos.fd)
-            }
-            try {
-                Files.move(
-                    tmp.toPath(),
-                    target.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
-                )
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            }
-        } catch (t: Throwable) {
-            if (tmp.isFile) runCatching { Files.deleteIfExists(tmp.toPath()) }
-            throw t
-        }
+        AtomicFileSupport.writeAtomically(target, bytes, syncFd)
     }
 
     fun deleteSession(sessionId: String) {

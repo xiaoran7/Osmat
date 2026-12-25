@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.util.Log
 import dev.tanner.osmat.keepalive.HttpOriginGuard
 import dev.tanner.osmat.keepalive.LoopbackHttpSupport
 import kotlinx.serialization.Serializable
@@ -14,6 +15,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
+import java.io.FileDescriptor
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.security.InvalidAlgorithmParameterException
@@ -39,6 +41,7 @@ class SecureConfigStore private constructor(
     private val writer: (String, String?) -> Unit,
     val storageDir: File,
     sessionDiskStoreFactory: (File, Json) -> SessionDiskStore = { dir, j -> SessionDiskStore(dir, j) },
+    private val syncFd: (FileDescriptor) -> Unit = { it.sync() },
 ) {
     private constructor(appContext: Context, prefs: SharedPreferences) : this(
         keyProvider = { getOrCreateAndroidMasterKey() },
@@ -67,6 +70,7 @@ class SecureConfigStore private constructor(
         secretKey: SecretKey,
         backingMap: MutableMap<String, String>,
         storageDir: File,
+        syncFd: (FileDescriptor) -> Unit = { it.sync() },
         sessionDiskStoreFactory: (File, Json) -> SessionDiskStore,
     ) : this(
         keyProvider = { secretKey },
@@ -74,6 +78,7 @@ class SecureConfigStore private constructor(
         writer = { k, v -> if (v == null) backingMap.remove(k) else backingMap[k] = v },
         storageDir = storageDir,
         sessionDiskStoreFactory = sessionDiskStoreFactory,
+        syncFd = syncFd,
     )
 
     data class StandaloneGatewayConfig(
@@ -466,8 +471,8 @@ class SecureConfigStore private constructor(
 
     fun writeMemoryMd(content: String): Result<String> = synchronized(memoryFileLock) {
         if (content.length > MAX_MEMORY_CHARS) return@synchronized Result.failure(IllegalArgumentException("MEMORY.md length (${content.length}) exceeds cap ($MAX_MEMORY_CHARS chars)."))
-        storageDir.mkdirs(); val f = File(storageDir, FILE_MEMORY_MD)
-        f.writeText(content, StandardCharsets.UTF_8)
+        val f = File(storageDir, FILE_MEMORY_MD)
+        AtomicFileSupport.writeAtomically(f, content.toByteArray(StandardCharsets.UTF_8), syncFd)
         cachedMemoryMd = content; cachedMemoryStamp = fileStamp(f); Result.success(content)
     }
 
@@ -480,8 +485,8 @@ class SecureConfigStore private constructor(
 
     fun writeUserMd(content: String): Result<String> = synchronized(memoryFileLock) {
         if (content.length > MAX_USER_CHARS) return@synchronized Result.failure(IllegalArgumentException("USER.md length (${content.length}) exceeds cap ($MAX_USER_CHARS chars)."))
-        storageDir.mkdirs(); val f = File(storageDir, FILE_USER_MD)
-        f.writeText(content, StandardCharsets.UTF_8)
+        val f = File(storageDir, FILE_USER_MD)
+        AtomicFileSupport.writeAtomically(f, content.toByteArray(StandardCharsets.UTF_8), syncFd)
         cachedUserMd = content; cachedUserStamp = fileStamp(f); Result.success(content)
     }
 
@@ -643,17 +648,20 @@ class SecureConfigStore private constructor(
         if (updated.id in nextIds) {
             sessionDiskStore.writeSession(updated)
         }
-        for (old in previous) {
-            if (old.id !in nextIds) {
-                sessionDiskStore.deleteSession(old.id)
-            }
-        }
         synchronized(sessionStateLock) {
             sessionsSnapshot = next
+        }
+        for (old in previous) {
+            if (old.id !in nextIds) {
+                runCatching { sessionDiskStore.deleteSession(old.id) }.onFailure { err ->
+                    runCatching { Log.w(LOG_TAG, "Failed to delete evicted session ${old.id}", err) }
+                }
+            }
         }
     }
 
     companion object {
+        private const val LOG_TAG = "OsmatConfigStore"
         const val PREFS_NAME = "dev.tanner.osmat.secure_prefs"
         const val MASTER_KEY_ALIAS = "osmat.aes256.config.v1"
         const val LEGACY_PACKAGE = NotificationOwnerHandoff.LEGACY_PACKAGE
