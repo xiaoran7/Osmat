@@ -289,6 +289,7 @@ describe('telemetry sanitization, honest runner state, resume recovery & Windows
     const stubRemote: RemoteDesktopStore = {
       detailTarget: null, activeDesktopTarget: null,
       openDeviceDetail: () => {}, closeDeviceDetail: () => {}, openRemoteDesktop: () => {}, closeRemoteDesktop: () => {},
+      dismissAllOverlays: () => {},
     };
     const target: ActiveDeviceDetailTarget = {
       deviceKey: 'local-host', deviceName: 'Workstation-A', isLocalHost: true, online: true, runningTaskCount: 0,
@@ -352,6 +353,7 @@ describe('telemetry sanitization, honest runner state, resume recovery & Windows
     const stubRemote: RemoteDesktopStore = {
       detailTarget: null, activeDesktopTarget: null,
       openDeviceDetail: () => {}, closeDeviceDetail: () => {}, openRemoteDesktop: () => {}, closeRemoteDesktop: () => {},
+      dismissAllOverlays: () => {},
     };
     resetCursors(h);
     DeviceDetailSheet({
@@ -398,6 +400,7 @@ describe('telemetry sanitization, honest runner state, resume recovery & Windows
     const stubRemote: RemoteDesktopStore = {
       detailTarget: null, activeDesktopTarget: null,
       openDeviceDetail: () => {}, closeDeviceDetail: () => {}, openRemoteDesktop: () => {}, closeRemoteDesktop: () => {},
+      dismissAllOverlays: () => {},
     };
     const target: ActiveDeviceDetailTarget = {
       deviceKey: 'local-host', deviceName: 'Workstation-A', isLocalHost: true, online: true, runningTaskCount: 0,
