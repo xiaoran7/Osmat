@@ -476,11 +476,13 @@ export function applyBindingUpdatesToSessions(
       ? Math.max(curBindingAt, effectiveObservedAtMs)
       : cur.bindingStateAtMs;
     const bindingCursor = sameBindingIdentity
-      ? (isFenceableTransition || curCursor !== undefined
-          ? (stateChanged || isActiveOwned || updCursor !== undefined
-              ? maxPositiveCursor(curCursor, updCursor)
-              : curCursor)
-          : cur.bindingCursor)
+      ? (updCursor === undefined && stateChanged
+          ? undefined
+          : isFenceableTransition || curCursor !== undefined
+            ? (stateChanged || isActiveOwned || updCursor !== undefined
+                ? maxPositiveCursor(curCursor, updCursor)
+                : curCursor)
+            : cur.bindingCursor)
       : (isFenceableTransition ? updCursor : undefined);
     if (
       cur.executionState !== resolvedExec ||

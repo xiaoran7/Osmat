@@ -187,11 +187,13 @@ export function reconcileSessionSnapshot(
       (old.currentTurnId ?? null) !== (incoming.currentTurnId ?? null);
     const fenceableTransition = isFenceableStateTransition(old, incoming);
     const nextBindingCursor =
-      fenceableTransition || oldCursor !== undefined
-        ? (changed || isFenceableActiveSession(incoming)
-            ? maxPositiveCursor(oldCursor, snapCursor)
-            : oldCursor)
-        : undefined;
+      snapCursor === undefined && changed
+        ? undefined
+        : fenceableTransition || oldCursor !== undefined
+          ? (changed || isFenceableActiveSession(incoming)
+              ? maxPositiveCursor(oldCursor, snapCursor)
+              : oldCursor)
+          : undefined;
     if (old.bindingStateAtMs !== undefined || (changed && fenceableTransition)) {
       const nextAtMs =
         changed && snapshotStartedAt !== undefined

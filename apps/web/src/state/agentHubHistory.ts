@@ -12,6 +12,7 @@ import {
 } from './agentHubDiff';
 import { confirmedMessageIndex, hasLoadedSnapshot, missingStreamContent } from './agentHubSnapshotGuard';
 import { cachePreparedTranscript, peekRemoteSession, type CachedRemoteSessionEntry } from './agentHubPreload';
+import { normalizePositiveCursor } from './sessionStateFence';
 import type { ActiveRemoteTarget } from './useAgentHubActions';
 
 export type HistorySource = () => {
@@ -409,9 +410,15 @@ export function reconcileHistoryRefresh(params: {
   runnerId: string;
 }) {
   const { result, cachedHit, liveEvents, isBackground, currentSession, detailRequestedAt, runnerId } = params;
+  const detailCursor = normalizePositiveCursor(result.detail?.cursor);
   const bindingUpdate =
     result.detail?.binding && resolveEffectiveBindingStateAtMs(currentSession) <= detailRequestedAt
-      ? { runnerId, binding: result.detail.binding, provider: result.detail.provider }
+      ? {
+          runnerId,
+          binding: result.detail.binding,
+          provider: result.detail.provider,
+          ...(detailCursor !== undefined ? { cursor: detailCursor } : {}),
+        }
       : null;
   const merged = mergeHistoryWithLiveEvents(result, cachedHit, liveEvents);
   const nextEvents =
@@ -446,9 +453,15 @@ export function resolvePreloadedAdoption(params: {
     return null;
   }
   const snapshot = cachedHit.bindingSnapshot;
+  const snapshotCursor = normalizePositiveCursor(snapshot?.cursor);
   const bindingUpdate =
     snapshot && resolveEffectiveBindingStateAtMs(currentSession) <= snapshot.requestedAt
-      ? { runnerId: snapshot.runnerId, binding: snapshot.binding, provider: snapshot.provider }
+      ? {
+          runnerId: snapshot.runnerId,
+          binding: snapshot.binding,
+          provider: snapshot.provider,
+          ...(snapshotCursor !== undefined ? { cursor: snapshotCursor } : {}),
+        }
       : null;
   return {
     events: cachedHit.events,

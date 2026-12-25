@@ -12,9 +12,12 @@ import {
   type StreamFrame,
 } from '../src/lib/agenthubRemoteClient';
 import { enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
+import { applyConfirmedControlToSessions } from '../src/lib/codexControlView';
 import { applyAcceptedTurnStartToSessions } from '../src/lib/remoteCommandRetry';
 import { stabilizeSessions } from '../src/state/agentHubDiff';
 import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
+import { reconcileHistoryRefresh, resolvePreloadedAdoption } from '../src/state/agentHubHistory';
+import type { CachedRemoteSessionEntry } from '../src/state/agentHubPreload';
 import { reconcileSessionSnapshot } from '../src/state/sessionStateFence';
 
 const makeRunner = (
@@ -400,5 +403,263 @@ describe('SSE binding cursor fencing and ownership gates', () => {
     const reconciled = stabilizeSessions(optimistic, [preSendIdleSnap], 1_700_000_015_000, 105);
     expect(reconciled[0]?.executionState).toBe('running');
     expect(reconciled[0]?.currentTurnId).toBe('turn-new');
+  });
+
+  it('clears stale bindingCursor on confirmed control takeover/release so older high-cursor snapshots cannot roll back control', () => {
+    const idleWithOldCursor = makeSession({
+      executionState: 'idle',
+      controlConnected: false,
+      currentTurnId: null,
+      bindingStateAtMs: 1_700_000_010_000,
+      bindingCursor: 100,
+    });
+    const takenOver = applyConfirmedControlToSessions(
+      [idleWithOldCursor],
+      'ws-a',
+      {
+        hubSessionId: 'hub-a',
+        hostGeneration: 'gen-ws-a',
+        providerSessionId: 'prov-a',
+        controlConnected: true,
+        executionState: 'idle',
+        currentTurnId: null,
+      },
+      1_700_000_020_000,
+    );
+    expect(takenOver[0]?.controlConnected).toBe(true);
+    expect(takenOver[0]?.bindingStateAtMs).toBe(1_700_000_020_000);
+    expect(takenOver[0]?.bindingCursor).toBeUndefined();
+
+    // An in-flight /sessions snapshot started BEFORE takeover (T=15s < T=20s) whose global cursor
+    // advanced to 105 due to another workstation's event must NOT roll back controlConnected to false.
+    const inFlightPreTakeover = makeSession({
+      executionState: 'idle',
+      controlConnected: false,
+      currentTurnId: null,
+    });
+    const afterStaleSnap = stabilizeSessions(takenOver, [inFlightPreTakeover], 1_700_000_015_000, 105);
+    expect(afterStaleSnap[0]?.controlConnected).toBe(true);
+
+    // Same invariant on release: clearing bindingCursor fences out pre-release high-cursor snapshots.
+    const controlledWithCursor = makeSession({
+      executionState: 'releasing_control',
+      controlConnected: true,
+      currentTurnId: null,
+      bindingStateAtMs: 1_700_000_025_000,
+      bindingCursor: 120,
+    });
+    const released = applyConfirmedControlToSessions(
+      [controlledWithCursor],
+      'ws-a',
+      {
+        hubSessionId: 'hub-a',
+        hostGeneration: 'gen-ws-a',
+        providerSessionId: 'prov-a',
+        controlConnected: false,
+        executionState: 'idle',
+        currentTurnId: null,
+      },
+      1_700_000_030_000,
+    );
+    expect(released[0]?.controlConnected).toBe(false);
+    expect(released[0]?.bindingCursor).toBeUndefined();
+
+    const inFlightPreRelease = makeSession({
+      executionState: 'idle',
+      controlConnected: true,
+      currentTurnId: null,
+    });
+    const afterPreReleaseSnap = stabilizeSessions(released, [inFlightPreRelease], 1_700_000_028_000, 125);
+    expect(afterPreReleaseSnap[0]?.controlConnected).toBe(false);
+  });
+
+  it('clears stale bindingCursor on cursorless state-changing binding updates while preserving cursor on no-op updates', () => {
+    const runner = makeRunner('ws-a');
+    const idleWithOldCursor = makeSession({
+      executionState: 'idle',
+      controlConnected: false,
+      currentTurnId: null,
+      bindingStateAtMs: 1_700_000_010_000,
+      bindingCursor: 100,
+    });
+
+    // Cursorless metadata-only update (stateChanged === false) keeps existing bindingCursor.
+    const afterMetadataOnly = applyBindingUpdatesToSessions(
+      [idleWithOldCursor],
+      [
+        makeBindingUpdate({
+          runnerId: 'ws-a',
+          binding: {
+            execution_state: 'idle',
+            control_connected: false,
+            current_turn_id: null,
+            title: 'Renamed title',
+          },
+        }),
+      ],
+      [runner],
+      1_700_000_012_000,
+    );
+    expect(afterMetadataOnly[0]?.title).toBe('Renamed title');
+    expect(afterMetadataOnly[0]?.bindingCursor).toBe(100);
+
+    // Cursorless state change (idle -> running, controlConnected -> true) clears stale bindingCursor.
+    const afterCursorlessStart = applyBindingUpdatesToSessions(
+      afterMetadataOnly,
+      [
+        makeBindingUpdate({
+          runnerId: 'ws-a',
+          binding: {
+            execution_state: 'running',
+            control_connected: true,
+            current_turn_id: 'turn-77',
+          },
+        }),
+      ],
+      [runner],
+      1_700_000_020_000,
+    );
+    expect(afterCursorlessStart[0]?.executionState).toBe('running');
+    expect(afterCursorlessStart[0]?.currentTurnId).toBe('turn-77');
+    expect(afterCursorlessStart[0]?.bindingCursor).toBeUndefined();
+
+    // An older in-flight snapshot (T=15s < T=20s) with global cursor 108 (> old 100) must NOT roll it back.
+    const staleInFlight = makeSession({
+      executionState: 'idle',
+      controlConnected: false,
+      currentTurnId: null,
+    });
+    const reconciled = stabilizeSessions(afterCursorlessStart, [staleInFlight], 1_700_000_015_000, 108);
+    expect(reconciled[0]?.executionState).toBe('running');
+    expect(reconciled[0]?.currentTurnId).toBe('turn-77');
+  });
+
+  it('forwards positive detail.cursor in reconcileHistoryRefresh and resolvePreloadedAdoption so authoritative idle settles running turns', () => {
+    const runner = makeRunner('ws-a');
+    const runningSession = makeSession({
+      executionState: 'running',
+      controlConnected: true,
+      currentTurnId: 'turn-42',
+      bindingStateAtMs: 1_700_000_010_000,
+      bindingCursor: 120,
+    });
+
+    // 1. reconcileHistoryRefresh forwards positive result.detail.cursor (160 > 120)
+    const idleBinding = {
+      hub_session_id: 'hub-a',
+      provider_session_id: 'prov-a',
+      workspace_path: '/work/osmat',
+      host_generation: 'gen-ws-a',
+      execution_state: 'idle',
+      control_connected: true,
+      current_turn_id: null,
+    } as SnapshotBindingUpdate['binding'];
+    const refreshed = reconcileHistoryRefresh({
+      result: {
+        events: [],
+        commands: [],
+        detail: {
+          runner_id: 'ws-a',
+          provider: 'codex',
+          cursor: 160,
+          replay_epoch: 'epoch-1',
+          binding: idleBinding,
+        } as never,
+        direct: false,
+        truncatedReset: false,
+        cursorMeta: { cursor: 160, lastPolledGlobalCursor: 160, replayEpoch: 'epoch-1' },
+      },
+      cachedHit: null,
+      liveEvents: [],
+      isBackground: false,
+      currentSession: runningSession,
+      detailRequestedAt: 1_700_000_020_000,
+      runnerId: 'ws-a',
+    });
+    expect(refreshed.bindingUpdate?.cursor).toBe(160);
+
+    const settledFromHistory = applyBindingUpdatesToSessions(
+      [runningSession],
+      refreshed.bindingUpdate ? [refreshed.bindingUpdate] : [],
+      [runner],
+      1_700_000_020_000,
+    );
+    expect(settledFromHistory[0]?.executionState).toBe('idle');
+    expect(settledFromHistory[0]?.currentTurnId).toBeNull();
+    expect(settledFromHistory[0]?.bindingCursor).toBe(160);
+
+    // 2. Non-positive detail.cursor (0) is omitted
+    const zeroCursorRefreshed = reconcileHistoryRefresh({
+      result: {
+        events: [],
+        commands: [],
+        detail: {
+          runner_id: 'ws-a',
+          provider: 'codex',
+          cursor: 0,
+          replay_epoch: 'epoch-1',
+          binding: idleBinding,
+        } as never,
+        direct: false,
+        truncatedReset: false,
+        cursorMeta: { cursor: 0, lastPolledGlobalCursor: 0, replayEpoch: 'epoch-1' },
+      },
+      cachedHit: null,
+      liveEvents: [],
+      isBackground: false,
+      currentSession: runningSession,
+      detailRequestedAt: 1_700_000_020_000,
+      runnerId: 'ws-a',
+    });
+    expect(zeroCursorRefreshed.bindingUpdate?.cursor).toBeUndefined();
+
+    // 3. resolvePreloadedAdoption forwards positive bindingSnapshot.cursor so preloaded idle settles running turn
+    const cachedHit: CachedRemoteSessionEntry = {
+      events: [
+        {
+          cursor: 165,
+          runner_id: 'ws-a',
+          payload: {
+            type: 'event',
+            event: {
+              kind: 'history/snapshot',
+              hub_session_id: 'hub-a',
+              raw: {
+                params: {
+                  items: [{ kind: 'message', role: 'assistant', id: 'a1', text: 'Done' }],
+                },
+              },
+            },
+          },
+        } as never,
+      ],
+      commands: [],
+      cursor: 165,
+      cursorMeta: { cursor: 165, lastPolledGlobalCursor: 165, replayEpoch: 'epoch-1' },
+      fetchedAt: 1_700_000_020_000,
+      bindingSnapshot: {
+        runnerId: 'ws-a',
+        provider: 'codex',
+        binding: idleBinding,
+        cursor: 165,
+        requestedAt: 1_700_000_019_500,
+      },
+    };
+    const adopted = resolvePreloadedAdoption({
+      cachedHit,
+      currentSession: runningSession,
+      now: 1_700_000_020_500,
+    });
+    expect(adopted?.bindingUpdate?.cursor).toBe(165);
+
+    const settledFromPreload = applyBindingUpdatesToSessions(
+      [runningSession],
+      adopted?.bindingUpdate ? [adopted.bindingUpdate] : [],
+      [runner],
+      adopted?.requestedAt,
+    );
+    expect(settledFromPreload[0]?.executionState).toBe('idle');
+    expect(settledFromPreload[0]?.currentTurnId).toBeNull();
+    expect(settledFromPreload[0]?.bindingCursor).toBe(165);
   });
 });
