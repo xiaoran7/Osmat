@@ -50,8 +50,8 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use win32_shell::{
     allow_host_set_foreground, clear_caption_hit_rects, force_reveal_and_focus_hwnd_raw,
-    get_zoom_factor, install_window_shell_hooks_raw, set_caption_hit_rects, set_zoom_factor,
-    CssRect,
+    get_zoom_factor, install_window_shell_hooks_raw, sanitize_zoom_factor, set_caption_hit_rects,
+    set_zoom_factor, CssRect,
 };
 use window_theme::{init_theme_preference, initial_window_bg_color};
 use window_events::{
@@ -232,8 +232,8 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
     RECOVERY_RETRIES_USED.store(0, Ordering::SeqCst);
 
     let saved_zoom = get_zoom_factor();
-    if (saved_zoom - 1.0).abs() > 0.001 {
-        let _ = win.set_zoom(saved_zoom);
+    if (saved_zoom - 1.0).abs() > 0.001 && win.set_zoom(saved_zoom).is_err() {
+        set_zoom_factor(1.0);
     }
 
     let cloak_verified = {
@@ -400,13 +400,13 @@ fn osmat_window_close(app: AppHandle) -> bool {
 
 #[tauri::command]
 fn osmat_window_set_zoom(app: AppHandle, factor: f64) -> bool {
-    let safe_factor = set_zoom_factor(factor);
+    let safe_factor = sanitize_zoom_factor(factor);
     if let Some(win) = app.get_webview_window("main") {
-        let ok = win.set_zoom(safe_factor).is_ok();
-        if ok {
+        if win.set_zoom(safe_factor).is_ok() {
+            set_zoom_factor(safe_factor);
             emit_window_zoom_event(&win, safe_factor);
+            return true;
         }
-        return ok;
     }
     false
 }
@@ -423,7 +423,7 @@ async fn osmat_host_doctor(app: AppHandle) -> Result<DesktopHostDoctorReport, St
 async fn osmat_desktop_windows() -> Result<Vec<LiveDesktopWindowInfo>, String> {
     tauri::async_runtime::spawn_blocking(list_desktop_windows)
         .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
+        .map_err(|e| format!("spawn_blocking failed: {e}"))?
 }
 
 #[tauri::command]

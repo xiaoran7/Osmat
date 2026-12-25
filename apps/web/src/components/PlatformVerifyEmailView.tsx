@@ -7,9 +7,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   confirmPlatformEmailVerification,
-  consumeUrlHashToken,
   isPermanentVerificationTokenError,
   platformAccountErrorMessage,
+  readUrlHashToken,
+  scrubUrlHashToken,
 } from '../lib/platformGateway';
 import { resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
 import { BrandLogo } from './BrandLogo';
@@ -76,7 +77,7 @@ export function VerifyEmailView({
   onToggleTheme: () => void;
 }) {
   const isEn = locale === 'en';
-  const [token] = useState(() => consumeUrlHashToken());
+  const [token] = useState(() => readUrlHashToken());
   const validToken = /^[A-Za-z0-9_-]{43}$/.test(token);
   const [state, setState] = useState<VerifyEmailState>(
     validToken ? { status: 'checking', retrying: false } : { status: 'invalid' },
@@ -86,6 +87,10 @@ export function VerifyEmailView({
   const mountedRef = useRef(true);
 
   useDocumentMetadata({ locale, title: resolveGatewayDocumentTitle('verify-email', locale) });
+
+  useEffect(() => {
+    scrubUrlHashToken();
+  }, []);
 
   const runVerification = useCallback((retrying: boolean) => {
     if (!validToken || inFlightRef.current) return;

@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    io::{BufReader, BufWriter, Read, Write},
+    io::BufWriter,
     path::Path,
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
@@ -11,15 +11,13 @@ use std::{
 use serde_json::{Value, json};
 
 use super::{
-    BoundedLine, ChildJob, CollectorError, DEFAULT_COLLECTOR_TIMEOUT, MAX_PROTOCOL_LINE_BYTES,
-    ProtocolRead,
+    ChildJob, CollectorError, DEFAULT_COLLECTOR_TIMEOUT, MAX_PROTOCOL_LINE_BYTES, ProtocolRead,
     codex_shared::{
         ManagedHubGuard, SharedCodexTarget, WsFrameWriter, build_unix_proxy_command,
         connect_loopback_ws_channel, connect_or_spawn_managed_hub, resolve_shared_target,
-        spawn_stdio_reader,
     },
-    configure_process_group, read_bounded_line, resolve_codex_app_server_binary,
-    sanitize_protocol_message,
+    configure_process_group, resolve_codex_app_server_binary, sanitize_protocol_message,
+    stdio_transport::{spawn_json_line_reader, write_json_line},
 };
 
 enum CodexTransport {
@@ -204,7 +202,7 @@ impl CodexAppServer {
             .ok_or_else(|| CollectorError::MissingStdio {
                 program: program.clone(),
             })?;
-        let (receiver, reader) = spawn_stdio_reader(stdout);
+        let (receiver, reader) = spawn_json_line_reader(stdout, false);
         let mut server = Self {
             program,
             transport: CodexTransport::StdioChild {
@@ -385,19 +383,7 @@ impl CodexAppServer {
     fn send(&mut self, message: &Value) -> Result<(), CollectorError> {
         match &mut self.transport {
             CodexTransport::StdioChild { stdin, .. } => {
-                serde_json::to_writer(&mut *stdin, message).map_err(|source| {
-                    CollectorError::InvalidJson {
-                        program: self.program.clone(),
-                        source,
-                    }
-                })?;
-                stdin
-                    .write_all(b"\n")
-                    .and_then(|_| stdin.flush())
-                    .map_err(|source| CollectorError::Io {
-                        program: self.program.clone(),
-                        source,
-                    })
+                write_json_line(stdin, &self.program, message)
             }
             CodexTransport::LoopbackWs { writer, .. } => writer.send_json(message, &self.program),
         }
@@ -527,38 +513,6 @@ impl Drop for CodexAppServer {
             } => {
                 writer.shutdown();
                 managed_hub.take();
-            }
-        }
-    }
-}
-
-pub(crate) fn read_protocol(stdout: impl Read, sender: mpsc::Sender<ProtocolRead>) {
-    let mut reader = BufReader::new(stdout);
-    loop {
-        match read_bounded_line(&mut reader) {
-            BoundedLine::Eof => {
-                let _ = sender.send(ProtocolRead::Eof);
-                return;
-            }
-            BoundedLine::TooLarge => {
-                let _ = sender.send(ProtocolRead::LineTooLarge);
-                return;
-            }
-            BoundedLine::Line(line) => match serde_json::from_str(&line) {
-                Ok(message) => {
-                    if sender.send(ProtocolRead::Message(message)).is_err() {
-                        return;
-                    }
-                    crate::remote_host::wake::notify();
-                }
-                Err(error) => {
-                    let _ = sender.send(ProtocolRead::InvalidJson(error));
-                    return;
-                }
-            },
-            BoundedLine::Io(error) => {
-                let _ = sender.send(ProtocolRead::Io(error));
-                return;
             }
         }
     }
