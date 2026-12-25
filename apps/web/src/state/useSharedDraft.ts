@@ -118,6 +118,24 @@ function bumpDraftEditGeneration(storageKey: string): number {
   return nextDraftEditGeneration;
 }
 
+function markStorageKeyDirty(storageKey: string, ensureEntry: boolean): void {
+  bumpDraftEditGeneration(storageKey);
+  const existing = readLocalJson<Sync | null>(storageKey, null);
+  if (existing) {
+    if (!existing.dirty) writeLocalJson(storageKey, { revision: existing.revision, dirty: true });
+  } else if (ensureEntry) {
+    writeLocalJson(storageKey, { revision: 0, dirty: true });
+  }
+}
+
+export function markSharedDraftDirty(
+  targetSession: Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'>,
+  draftScope?: DraftScopeIdentity,
+  ensureEntry = false,
+): void {
+  markStorageKeyDirty(buildDraftStorageKey(remoteQueuePath(targetSession), draftScope), ensureEntry);
+}
+
 function notifyDraftCapabilityListeners(): void {
   for (const listener of capabilityListeners) listener();
 }
@@ -519,13 +537,7 @@ export function useSharedDraft(
     latest.current = value;
     const engine = engineRef.current;
     if (!enabled || !engine) {
-      bumpDraftEditGeneration(storage);
-      const existing = readLocalJson<Sync | null>(storage, null);
-      if (existing) {
-        if (!existing.dirty) writeLocalJson(storage, { revision: existing.revision, dirty: true });
-      } else if (enabled) {
-        writeLocalJson(storage, { revision: 0, dirty: true });
-      }
+      markStorageKeyDirty(storage, enabled);
       return;
     }
     engine.notifyLocalChange(Boolean(conflictRef.current));

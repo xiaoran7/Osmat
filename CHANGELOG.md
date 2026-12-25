@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复远端队列跨会话草稿恢复被远端空草稿覆盖与 `enqueue` 超时后已排空入轮被误报失败的问题：在 `apps/web/src/state/useSharedDraft.ts` 新增 `markSharedDraftDirty`（递增编辑代次并写入 `osmat.draft-sync:*` 脏标记），在 `AgentHubComposerDock.tsx` 的 `handleEditQueued`/`handleRetryQueued` 捕获 `draftScope` 并在离焦 `appendQueuedToDraft` 写入非空草稿时标记脏状态以保住恢复文本与跨账号隔离；在 `apps/web/src/state/useRemotePromptQueue.ts` 新增 `hasAcceptedEnqueueReceipt` 并在 `executeRemoteQueueRequest` 对结果不明且列表已排空的 `enqueue` 请求复核会话详情 `detail.commands` 中的 `send_prompt` 已受理/已成功回执（缺失、`rejected`/`failed`/`indeterminate`、详情拉取失败或切换作用域仍严格返回 `false`），新增行为回归测试 `apps/web/test/queue-draft-recovery-and-enqueue-reconcile.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
