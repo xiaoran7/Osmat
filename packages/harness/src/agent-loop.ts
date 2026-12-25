@@ -38,6 +38,7 @@ import {
 import {
   parseManualCompactSlashCommand,
   planConcurrentReadonlySubagents,
+  propagateSubagentDenialEntries,
   runIsolatedDelegatedSubagent,
   runOmoDagPreludeForLoop,
   type PrefetchedSubagentMap,
@@ -653,6 +654,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
           for (const p of child.workspaceFilesModified) recordModified(p);
           for (const guard of child.guardsTriggered) recordGuard(guard);
           if (child.checkpoints) checkpoints.push(...child.checkpoints);
+          propagateSubagentDenialEntries({ call, childEntries: child.entries, appendEntry });
           pauseForApproval = child.pausedForApproval;
         }
         if (signal?.aborted) break;

@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复隔离委派子 Agent（`runIsolatedDelegatedSubagent`）未回传会话级授权与前置审批拒绝审计记录的问题：`packages/harness/src/agent-loop-subagents.ts` 为子 `runLoop` 包装 `onAllowToolInSession` 回调，在命中 `sessionAllowedTools.has(toolName)` 时短路去重后再写入父级 `Set` 并透传 `parentOptions.onAllowToolInSession`，避免父级与后续兄弟子 Agent 重复弹窗及并发只读子 Agent 重复持久化；新增 `propagateSubagentDenialEntries` 并由 `packages/harness/src/agent-loop.ts` 在合并 `delegate_subagent` 结果时仅将子级 `[USER_DENIED_APPROVAL]` `approval_gate` 拒绝条目归属角色与调用 ID 后写入父会话记录（不复制 `CASHIER_HARD_FENCE_BLOCKED` 暂停门控，保留 `CATASTROPHIC_SHELL_RE` 与 `CashierHardFence` 硬确认边界），并新增回归测试 `packages/harness/test/subagent-approval.test.ts`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

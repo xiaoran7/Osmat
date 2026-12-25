@@ -135,6 +135,11 @@ export async function runIsolatedDelegatedSubagent(
     subagentDepth: subagentDepth + 1,
     readonlySubagent: readonly,
     sessionAllowedTools: Array.from(sessionAllowedTools),
+    onAllowToolInSession: (toolName) => {
+      if (sessionAllowedTools.has(toolName)) return;
+      sessionAllowedTools.add(toolName);
+      parentOptions.onAllowToolInSession?.(toolName);
+    },
     promptCache: new SessionPromptCache(),
     hostHandlers: isolatedHandlers,
     drainSteerMessages: undefined,
@@ -179,6 +184,25 @@ export async function runIsolatedDelegatedSubagent(
       ...(subRes.errorMessage ? { error: subRes.errorMessage } : {}),
     }),
   };
+}
+
+export function propagateSubagentDenialEntries(params: {
+  call: WireToolCall;
+  childEntries: readonly SessionTreeEntry[];
+  appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
+}): void {
+  const role = String(params.call.input.role ?? 'Specialist').trim() || 'Specialist';
+  for (const entry of params.childEntries) {
+    if (entry.kind !== 'approval_gate' || !entry.content?.startsWith('[USER_DENIED_APPROVAL]')) continue;
+    params.appendEntry({
+      kind: 'approval_gate',
+      title: `Subagent Approval Denied (${role}, ${params.call.id}: ${entry.toolName ?? 'tool'})`,
+      toolCallId: entry.toolCallId ?? params.call.id,
+      toolName: entry.toolName,
+      toolStatus: 'blocked',
+      content: entry.content,
+    });
+  }
 }
 
 export interface LiveOmoDagPreludeResult {
