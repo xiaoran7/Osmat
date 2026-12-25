@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 端侧 `OnDeviceContextTools.activate`（`tool_search`）仅做整串字面子串匹配导致多词能力检索与 `select:` 语法零命中的问题：新增大小写无关的 `select:name1,name2` 精确按名激活与按 `_`/`-`/非字母数字分词的多词匹配（同时保留 `*` 全量激活、直接工具名子串命中、空令牌/纯标点/空 `select:` 返回空列表与 `active` 去重），同步完善 `tool_search` 参数说明并补齐 JVM 回归测试。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。

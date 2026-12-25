@@ -571,8 +571,8 @@ internal object OnDeviceAgentHelpers {
         dovetEnabled: Boolean = false,
     ): List<PhoneDirectWireClient.AgentToolSpec> {
         val base = mutableListOf(
-            toolSpec("tool_search", "Activate installed tools by keyword or * for all.",
-                mapOf("query" to ("string" to "Tool name or capability")), listOf("query")),
+            toolSpec("tool_search", "Activate installed tools by keywords, select:name1,name2, or * for all.",
+                mapOf("query" to ("string" to "Tool name, capability keywords, select:name1,name2, or *")), listOf("query")),
             toolSpec("context_checkpoint", "Inspect context and cache, recall original messages, or compact after this batch.",
                 mapOf("action" to ("string" to "inspect | recall | fold_outputs | handoff_phase"),
                     "query" to ("string" to "Keyword for recall"), "summary" to ("string" to "Facts to keep when compacting"),
