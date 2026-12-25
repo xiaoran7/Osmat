@@ -2,6 +2,7 @@ package dev.tanner.osmat.keepalive
 
 import dev.tanner.osmat.agenthub.FailFastSseQueue
 import dev.tanner.osmat.agenthub.NativeAgentHubStreamPolicy
+import dev.tanner.osmat.security.BranchSessionResult
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
@@ -252,7 +253,7 @@ internal class LoopbackSessionAndRunRoutes(
                     return true
                 }
                 "DELETE" -> {
-                    runRegistry.abortSessionRun(sessionId)
+                    runRegistry.abortSessionRunAndAwait(sessionId, "Session deleted.")
                     val deleted = configStore.deleteSession(sessionId)
                     respond(200, buildJsonObject { put("ok", true); put("deleted", deleted) }.toString())
                     return true
@@ -269,6 +270,7 @@ internal class LoopbackSessionAndRunRoutes(
                     respond(400, """{"ok":false,"error":"invalid_json"}""")
                     return true
                 }
+                runRegistry.abortSessionRunAndAwait(sessionId, "Session truncated.")
                 val updated = configStore.truncateSession(
                     sessionId = sessionId,
                     keepCount = body["keepCount"].intOrNull(),
@@ -291,11 +293,24 @@ internal class LoopbackSessionAndRunRoutes(
                 val entryId = body["entryId"].strOrNull().orEmpty()
                 val newSessionId = body["newSessionId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
                 val newTitle = body["newTitle"].strOrNull() ?: body["title"].strOrNull()
-                val branched = configStore.branchSession(sessionId, entryId, newSessionId, newTitle)
-                if (branched == null) {
-                    respond(404, """{"ok":false,"error":"not_found","message":"Session or entry not found."}""")
-                } else {
-                    respond(200, buildJsonObject { put("ok", true); put("session", branched.toJson()) }.toString())
+                when (val result = configStore.branchSessionWithResult(sessionId, entryId, newSessionId, newTitle)) {
+                    is BranchSessionResult.NotFound -> {
+                        respond(404, """{"ok":false,"error":"not_found","message":"Session or entry not found."}""")
+                    }
+                    is BranchSessionResult.AlreadyExists -> {
+                        respond(
+                            409,
+                            buildJsonObject {
+                                put("ok", false)
+                                put("code", "SESSION_ALREADY_EXISTS")
+                                put("error", "SESSION_ALREADY_EXISTS")
+                                put("message", "Session \"${result.sessionId}\" already exists.")
+                            }.toString(),
+                        )
+                    }
+                    is BranchSessionResult.Success -> {
+                        respond(200, buildJsonObject { put("ok", true); put("session", result.session.toJson()) }.toString())
+                    }
                 }
                 true
             }

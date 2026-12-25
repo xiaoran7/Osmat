@@ -397,37 +397,14 @@ internal object SessionStoreSupport {
         entryId: String,
         newSessionId: String? = null,
         newTitle: String? = null,
-    ): Pair<SecureConfigStore.StoredSessionRecord, List<SecureConfigStore.StoredSessionRecord>>? {
-        val source = existing.firstOrNull { it.id == sourceSessionId } ?: return null
+    ): BranchSessionResult {
+        val source = existing.firstOrNull { it.id == sourceSessionId } ?: return BranchSessionResult.NotFound
         val sliced = if (entryId.isBlank()) {
             sanitizeTrailingDanglingTools(source.messages)
         } else {
-            sliceInclusiveAtEntry(source, projectEntries(source), entryId) ?: return null
+            sliceInclusiveAtEntry(source, projectEntries(source), entryId) ?: return BranchSessionResult.NotFound
         }
-        val now = System.currentTimeMillis()
-        val id = newSessionId?.trim()?.takeIf { it.isNotEmpty() }
-            ?: "sess-$now-${entrySeq.getAndIncrement()}"
-        val title = newTitle?.trim()?.takeIf { it.isNotEmpty() } ?: "${source.title} (分支)"
-        val branched = SecureConfigStore.StoredSessionRecord(
-            id = id,
-            title = title,
-            modelId = source.modelId,
-            createdAt = now,
-            updatedAt = now,
-            messages = sliced,
-            pinned = false,
-            archived = false,
-            harnessMode = source.harnessMode,
-            executionPlane = source.executionPlane,
-            strengthProfile = source.strengthProfile,
-            effort = source.effort,
-            todos = source.todos,
-        )
-        val mutable = existing.toMutableList()
-        val dupIdx = mutable.indexOfFirst { it.id == id }
-        if (dupIdx >= 0) mutable[dupIdx] = branched else mutable.add(0, branched)
-        val sorted = retainSessions(mutable)
-        return branched to sorted
+        return SessionMutationFencing.createBranchResult(existing, source, sliced, newSessionId, newTitle)
     }
 
     fun exportSessionMarkdown(record: SecureConfigStore.StoredSessionRecord): Pair<String, String> {

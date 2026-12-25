@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Android 本地会话并发删除/截断复活与分支 ID 静默覆写缺陷（`apps/android-edge`）：抽离 `SessionMutationFencing.kt` 提供内存态按会话单调代次（`SessionEpochTracker`）、`SessionAppendResult` 与 `BranchSessionResult`；`AndroidRunRegistry` 新增有界 `abortSessionRunAndAwait`（默认 1,500 ms）并在 `DELETE /v1/sessions/:id` 与 `POST /v1/sessions/:id/truncate` 写盘前等待活跃运行收尾；`SecureConfigStore` 在 `sessionIoLock` 内于删除与截断提交时递增会话代次并在 `appendStructuredMessages` 校验 `expectedEpoch`，使 `OnDeviceAgentRunner` 迟到 `finally` 刷盘被安全围栏而不复活已删会话或污染截断历史（单独调用 `POST /v1/runs/:id/abort` 仍正常刷盘）；`branchSessionInList` 改为拒绝重复显式 `newSessionId`、省略 ID 改用 UUID 生成，`POST /v1/sessions/:id/branch` 冲突时返回 HTTP 409 `SESSION_ALREADY_EXISTS`，并补充并发与围栏 JVM 回归测试（`AndroidSessionMutationFencingTest.kt`）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

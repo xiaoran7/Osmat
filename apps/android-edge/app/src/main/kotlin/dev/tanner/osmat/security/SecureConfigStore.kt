@@ -200,6 +200,7 @@ class SecureConfigStore private constructor(
     private val memoryFileLock = Any()
     private val sessionStateLock = Any()
     private val sessionIoLock = Any()
+    private val sessionEpochs = SessionEpochTracker()
     private val configLock = Any()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val sessionDiskStore = sessionDiskStoreFactory(storageDir, json)
@@ -529,16 +530,20 @@ class SecureConfigStore private constructor(
         session
     }
 
+    internal fun getSessionEpoch(sessionId: String): Long = synchronized(sessionIoLock) {
+        sessionEpochs.current(sessionId)
+    }
+
     fun appendSessionTurn(sessionId: String, modelId: String, userText: String, assistantText: String): StoredSessionRecord {
         val now = System.currentTimeMillis()
-        return appendStructuredMessages(
+        return (appendStructuredMessages(
             sessionId = sessionId, modelId = modelId,
             newMessages = listOf(
                 StoredSessionMessage(role = "user", content = userText, timestampMs = now),
                 StoredSessionMessage(role = "assistant", content = assistantText, timestampMs = now + 1),
             ),
             titleHint = userText,
-        )
+        ) as SessionAppendResult.Appended).session
     }
 
     internal fun appendStructuredMessages(
@@ -548,11 +553,15 @@ class SecureConfigStore private constructor(
         todos: List<StoredTodoItem>? = null,
         titleHint: String? = null,
         activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
-    ): StoredSessionRecord = synchronized(sessionIoLock) {
+        expectedEpoch: Long? = null,
+    ): SessionAppendResult = synchronized(sessionIoLock) {
+        if (expectedEpoch != null && !sessionEpochs.matches(sessionId, expectedEpoch)) {
+            return@synchronized SessionAppendResult.Fenced(expectedEpoch, sessionEpochs.current(sessionId))
+        }
         val previous = ensureSessionsLoaded()
         val (updated, all) = SessionStoreSupport.appendStructuredMessagesToList(previous, sessionId, modelId, newMessages, todos, titleHint, activeAccount)
         commitSessionUpdate(updated, previous, all)
-        updated
+        SessionAppendResult.Appended(updated)
     }
 
     fun patchSessionMetadata(
@@ -595,26 +604,32 @@ class SecureConfigStore private constructor(
         existing[idx] = updated
         val next = SessionStoreSupport.retainSessions(existing)
         commitSessionUpdate(updated, previous, next)
+        sessionEpochs.bump(sessionId)
         updated
     }
 
-    fun branchSession(
+    fun branchSession(sourceSessionId: String, entryId: String, newSessionId: String? = null, newTitle: String? = null): StoredSessionRecord? =
+        (branchSessionWithResult(sourceSessionId, entryId, newSessionId, newTitle) as? BranchSessionResult.Success)?.session
+
+    fun branchSessionWithResult(
         sourceSessionId: String,
         entryId: String,
         newSessionId: String? = null,
         newTitle: String? = null,
-    ): StoredSessionRecord? = synchronized(sessionIoLock) {
+    ): BranchSessionResult = synchronized(sessionIoLock) {
         val previous = ensureSessionsLoaded()
-        val (branched, all) = SessionStoreSupport.branchSessionInList(previous, sourceSessionId, entryId, newSessionId, newTitle)
-            ?: return@synchronized null
-        commitSessionUpdate(branched, previous, all)
-        branched
+        val result = SessionStoreSupport.branchSessionInList(previous, sourceSessionId, entryId, newSessionId, newTitle)
+        if (result is BranchSessionResult.Success) {
+            commitSessionUpdate(result.session, previous, result.allSessions)
+        }
+        result
     }
 
     fun exportSessionMarkdown(sessionId: String): Pair<String, String>? =
         getSession(sessionId)?.let(SessionStoreSupport::exportSessionMarkdown)
 
     fun deleteSession(sessionId: String): Boolean = synchronized(sessionIoLock) {
+        sessionEpochs.bump(sessionId)
         val previous = ensureSessionsLoaded()
         val filtered = previous.filterNot { it.id == sessionId }
         if (filtered.size == previous.size) return@synchronized false

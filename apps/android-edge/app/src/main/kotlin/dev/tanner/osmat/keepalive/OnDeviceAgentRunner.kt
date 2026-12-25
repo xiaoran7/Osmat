@@ -150,6 +150,7 @@ class OnDeviceAgentRunner(
         if (!params.truncateBeforeEntryId.isNullOrBlank()) {
             runCatching { configStore.truncateSession(params.sessionId, beforeEntryId = params.truncateBeforeEntryId) }
         }
+        val sessionEpoch = configStore.getSessionEpoch(params.sessionId)
 
         val existingSession = configStore.getSession(params.sessionId)
         fun activeAgentHubAccount(): AgentHubAccountScope? =
@@ -177,6 +178,7 @@ class OnDeviceAgentRunner(
                     sessionId = params.sessionId, modelId = resolvedModel, newMessages = batch,
                     todos = OnDeviceAgentHelpers.toStoredTodos(currentTodos), titleHint = effectivePrompt,
                     activeAccount = activeAgentHubAccount(),
+                    expectedEpoch = sessionEpoch,
                 )
             }
             if (result.isSuccess) {
