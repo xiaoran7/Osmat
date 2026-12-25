@@ -6,7 +6,7 @@ import {
   Network, OctagonAlert, PanelLeftClose, PanelLeftOpen, PanelRight,
   Paperclip, PencilLine, Play, Plug, Plus, Quote, RefreshCw, Search, Send, SendHorizontal,
   ShieldCheck, ShoppingCart, Slash, SlidersHorizontal, Smartphone, Sparkles, Square,
-  SquareCheck, SquareCode, Sun, Terminal, Trash2, User, Workflow, X, type LucideIcon, type LucideProps,
+  SquareCheck, SquareCode, Sun, Terminal, Trash2, Workflow, X, type LucideIcon, type LucideProps,
 } from 'lucide-react';
 import { publicAssetUrl } from '../lib/platformGateway';
 
@@ -84,7 +84,6 @@ export const IconSwarm = icon(Network);
 export const IconTerminal = icon(Terminal);
 export const IconTopology = icon(Workflow);
 export const IconTrash = icon(Trash2);
-export const IconUser = icon(User);
 
 export function IconSidebarLeft({ direction = 'collapse', size = 18, ...props }: IconProps & { direction?: 'collapse' | 'expand' }) {
   const Glyph = direction === 'expand' ? PanelLeftOpen : PanelLeftClose;

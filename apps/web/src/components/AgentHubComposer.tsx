@@ -22,7 +22,8 @@ import {
   type SetStateAction,
 } from 'react';
 import { MESSAGES } from '../i18n/messages';
-import { MAX_REMOTE_ATTACHMENT_BYTES } from '@osmat/protocol';
+import { expandSlashCommandPrompt } from '@osmat/harness';
+import { MAX_REMOTE_ATTACHMENT_BYTES, type SlashCommandDocument } from '@osmat/protocol';
 import { runningSendIntent } from '../lib/sendIntent';
 import type { RunningSendMode } from '../state/uiPreferences';
 import type { RemoteDraft } from '../state/useRemotePromptQueue';
@@ -103,6 +104,7 @@ export interface AgentHubComposerProps {
   modelOptions?: ReadonlyArray<RemoteAgentModelChoice>;
   codexGoal?: boolean;
   nativeCommands?: ReadonlyArray<NativeSlashCommand>;
+  customCommands?: ReadonlyArray<SlashCommandDocument>;
   isMobile: boolean;
   isEn: boolean;
   stageVisible?: boolean;
@@ -151,7 +153,7 @@ export { computeOpenSlashDraft };
 export const AgentHubComposer = memo(function AgentHubComposer({
   session,
   codexGoal,
-  nativeCommands,
+  nativeCommands, customCommands,
   runnerLabel,
   modelOptions = [],
   isMobile,
@@ -230,7 +232,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
     isInputActiveRef.current = () => {
       if (imeGuard.isComposing() || voiceActiveRef.current) return true;
       const el = textareaRef.current;
-      return Boolean(el && typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number' && el.selectionStart !== el.selectionEnd);
+      return Boolean(el && typeof document !== 'undefined' && document.activeElement === el);
     };
     return () => { isInputActiveRef.current = () => false; };
   }, [imeGuard, isInputActiveRef]);
@@ -293,10 +295,10 @@ export const AgentHubComposer = memo(function AgentHubComposer({
         isEn,
         agentId: session.agent,
         codexGoal,
-        nativeCommands,
+        nativeCommands, customCommands,
         disableFileMention: true,
       }),
-    [effectiveCursor, isEn, promptDraft, session.agent, codexGoal, nativeCommands],
+    [effectiveCursor, isEn, promptDraft, session.agent, codexGoal, nativeCommands, customCommands],
   );
   const slashTokenKey = rawSlashMatch ? `${rawSlashMatch.mode}:${rawSlashMatch.tokenStart}:${rawSlashMatch.query}` : null;
   useEffect(() => {
@@ -409,11 +411,19 @@ export const AgentHubComposer = memo(function AgentHubComposer({
     }
     const text = promptDraft.trim();
     if (!text && attachments.length === 0 && !hasQuotes) return;
-    if (isGoalDraft && attachments.length) {
-      onToast?.(isEn ? 'Send images in a separate message.' : '图片请单独发送');
+    const prompt = text
+      ? expandSlashCommandPrompt(text, customCommands ?? []).text
+      : (hasQuotes ? '' : (isEn ? 'Inspect the attached file(s).' : '请查看附件内容。'));
+    if ((isGoalDraft || (codexGoal && isCodexGoalCommand(prompt))) && (attachments.length > 0 || hasQuotes)) {
+      onToast?.(
+        attachments.length > 0 && hasQuotes
+          ? (isEn ? 'Send images and quotes in a separate message.' : '图片和引用请单独发送')
+          : hasQuotes
+            ? (isEn ? 'Send quotes in a separate message.' : '引用请单独发送')
+            : (isEn ? 'Send images in a separate message.' : '图片请单独发送'),
+      );
       return;
     }
-    const prompt = text || (hasQuotes ? '' : (isEn ? 'Inspect the attached file(s).' : '请查看附件内容。'));
     const resolvedModel = selectedModel || (session.agent === 'codex' ? session.model : undefined);
     const resolvedEffort = effectiveEffort || undefined;
     const wireAttachments = attachments.length > 0 ? attachments : undefined;
@@ -474,7 +484,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
     session.executionState !== 'releasing_control' &&
     (turnTransition === 'starting' || turnTransition === 'stopping' || (isRemoteRunning && session.controlConnected));
 
-  const hasSlashCommands = hasAvailableSlashCommands({ agentId: session.agent, codexGoal, nativeCommands, disableFileMention: true });
+  const hasSlashCommands = hasAvailableSlashCommands({ agentId: session.agent, codexGoal, nativeCommands, customCommands, disableFileMention: true });
   const openSlashMenu = () => {
     setOpenPopover(null);
     if (!hasSlashCommands) return;

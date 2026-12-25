@@ -1,0 +1,47 @@
+name: Feature request
+description: Suggest an idea or improvement for Osmat
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement to Osmat!
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what is difficult or impossible today? Please describe the use case rather than only the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed feature
+      description: What would you like Osmat to do? How would it work from a user's point of view?
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform(s)
+      description: Which platform does this apply to?
+      options:
+        - Android
+        - Windows
+        - Web
+        - Relay / gateway / runner
+        - All platforms
+        - Other / not sure
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Have you tried a workaround or another approach? What did you consider, and why does it fall short?
+  - type: textarea
+    id: additional
+    attributes:
+      label: Additional context
+      description: Examples, mockups, links, or anything else that helps explain the request.

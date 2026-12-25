@@ -136,6 +136,11 @@ vi.mock('react', async (importOriginal) => {
       if (!h) return actual.useContext(ctx as never);
       return ctx._currentValue as T;
     },
+    useId() {
+      const h = harnessBox.current;
+      if (!h) return actual.useId();
+      return `:h${h.cursor++}:`;
+    },
   };
 });
 
@@ -290,9 +295,11 @@ describe('Unified quote trays across Osmat native and AgentHub remote', () => {
     expect(trayHtml).toContain('Codex');
   });
 
-  it('wires Quote actions on AgentHubMessageCard, AgentHubToolCard, and AgentHubActivityGroup', () => {
+  it('wires Quote actions on AgentHubMessageCard (assistant & user via MessageActionRow), AgentHubToolCard, and AgentHubActivityGroup', () => {
     const onQuote = vi.fn();
     const CardComp = (AgentHubMessageCard as unknown as { type: (p: Record<string, unknown>) => ReactElement }).type;
+    const RowComp = (MessageActionRow as unknown as { type: (p: Record<string, unknown>) => ReactElement }).type;
+
     const hMsg = createHarness();
     activeHarnesses.push(hMsg);
     const msgTree = renderWithHarness(hMsg, () => CardComp({
@@ -304,13 +311,39 @@ describe('Unified quote trays across Osmat native and AgentHub remote', () => {
       isEn: true,
       onQuote,
     }));
-    let msgQuoteBtn: ReactElement<Record<string, unknown>> | null = null;
+    let assistantRowProps: Record<string, unknown> | null = null;
     walk(msgTree, (el) => {
-      if (el.type === 'button' && el.props['aria-label'] === 'Quote reply') msgQuoteBtn = el;
+      if (el.type === MessageActionRow) assistantRowProps = el.props;
+    });
+    expect(assistantRowProps).not.toBeNull();
+    expect(assistantRowProps!.onQuote).toBe(onQuote);
+    const hRow = createHarness();
+    activeHarnesses.push(hRow);
+    const assistantRowTree = renderWithHarness(hRow, () => RowComp(assistantRowProps!));
+    let msgQuoteBtn: ReactElement<Record<string, unknown>> | null = null;
+    walk(assistantRowTree, (el) => {
+      if (el.type === 'button' && el.props['aria-label'] === 'Quote') msgQuoteBtn = el;
     });
     expect(msgQuoteBtn).not.toBeNull();
     (msgQuoteBtn!.props.onClick as () => void)();
-    expect(onQuote).toHaveBeenCalledWith('Codex', 'Remote assistant answer');
+    expect(onQuote).toHaveBeenCalledWith('Reply', 'Remote assistant answer');
+
+    // User message also passes onQuote into MessageActionRow
+    const hUserMsg = createHarness();
+    activeHarnesses.push(hUserMsg);
+    const userMsgTree = renderWithHarness(hUserMsg, () => CardComp({
+      item: { id: 'u1', kind: 'user', text: 'Remote user prompt' },
+      agent: 'codex',
+      runnerLabel: 'PC-1',
+      isEn: true,
+      onQuote,
+    }));
+    let userRowProps: Record<string, unknown> | null = null;
+    walk(userMsgTree, (el) => {
+      if (el.type === MessageActionRow) userRowProps = el.props;
+    });
+    expect(userRowProps).not.toBeNull();
+    expect(userRowProps!.onQuote).toBe(onQuote);
 
     // Tool card quote button truncates payload to 800 chars and passes displayLabel
     const longOutput = 'x'.repeat(950);
@@ -346,6 +379,174 @@ describe('Unified quote trays across Osmat native and AgentHub remote', () => {
       }),
     );
     expect(groupHtml).toContain('ah-tool-card');
+  });
+
+  it('rejects /goal commands when quotes are attached in AgentHubComposer and AgentHubComposerDock while preserving quotes and draft', async () => {
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    const noop = () => {};
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        addEventListener: noop,
+        removeEventListener: noop,
+        requestAnimationFrame: noop,
+        cancelAnimationFrame: noop,
+        setTimeout: globalThis.setTimeout.bind(globalThis),
+        clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: { addEventListener: noop, removeEventListener: noop, visibilityState: 'visible' },
+    });
+    const hComp = createHarness();
+    const hDock = createHarness();
+    activeHarnesses.push(hComp, hDock);
+    try {
+      // 1) AgentHubComposer form submit rejects /goal + hasQuotes before calling onSubmitPrompt
+      const ComposerFn = (AgentHubComposer as unknown as { type: (p: Record<string, unknown>) => ReactElement }).type;
+      const composerSubmitSpy = vi.fn(async () => {});
+      const composerToasts: string[] = [];
+      const composerTree = renderWithHarness(hComp, () => ComposerFn({
+        session: makeRemoteSession({ hubSessionId: 'hub_goal_comp' }),
+        runnerLabel: 'PC-1',
+        codexGoal: true,
+        canSendGoalNow: true,
+        isMobile: false,
+        isEn: true,
+        isRemoteRunning: true,
+        cmdBusy: false,
+        browserOnline: true,
+        canDeliverNow: false,
+        canEnqueuePrompt: true,
+        canSteer: true,
+        promptDraft: '/goal ship',
+        queuedPrompt: '',
+        attachments: [],
+        hasQuotes: true,
+        setAttachments: vi.fn(),
+        onPromptDraftChange: vi.fn(),
+        onSubmitPrompt: composerSubmitSpy,
+        onInterrupt: vi.fn(),
+        onFlushQueuedNow: vi.fn(),
+        onEditQueued: vi.fn(),
+        onCancelQueued: vi.fn(),
+        onToast: (m: string) => composerToasts.push(m),
+      }));
+      let formEl: ReactElement<Record<string, unknown>> | null = null;
+      walk(composerTree, (el) => {
+        if (el.type === 'form') formEl = el;
+      });
+      expect(formEl).not.toBeNull();
+      (formEl!.props.onSubmit as (e: { preventDefault: () => void }) => void)({ preventDefault: noop });
+      expect(composerSubmitSpy).not.toHaveBeenCalled();
+      expect(composerToasts).toContain('Send quotes in a separate message.');
+
+      // 2) AgentHubComposerDock rejects /goal + quotes before formatQuotedPrompt, preserving quotes and draft,
+      //    and dispatches /goal along the Goal path (steer=false) once quotes are removed.
+      const DockFn = (AgentHubComposerDock as unknown as { type: (p: AgentHubComposerDockProps) => ReactElement }).type;
+      const dispatched: Array<{ payload: AgentHubComposerSubmitPayload; steer?: boolean }> = [];
+      const enqueued: AgentHubComposerSubmitPayload[] = [];
+      const dockToasts: string[] = [];
+      const handoffRef: { current: ComposerDraftHandoff | null } = { current: null };
+      const goalSession = makeRemoteSession({ hubSessionId: 'hub_goal_dock' });
+      const dockProps: AgentHubComposerDockProps = {
+        agentHub: {
+          activeItems: [],
+          startingTurn: false,
+          controlPhase: 'idle',
+          pushToast: (m: string) => dockToasts.push(m),
+          sendSessionCommand: vi.fn(async () => true),
+          queue: {
+            items: [],
+            busy: false,
+            attachments: [],
+            setAttachments: vi.fn(),
+            enqueue: vi.fn(async (p: AgentHubComposerSubmitPayload) => {
+              enqueued.push(p);
+              return true;
+            }),
+            remove: vi.fn(async () => true),
+            steer: vi.fn(async () => true),
+          },
+        } as unknown as AgentHubComposerDockProps['agentHub'],
+        session: goalSession,
+        sessionScopeKey: `ep:${goalSession.runnerId}:${goalSession.hubSessionId}`,
+        draftHandoffRef: handoffRef,
+        runnerLabel: 'PC-1',
+        modelOptions: [],
+        codexGoal: true,
+        canSendGoalNow: true,
+        isMobile: false,
+        isEn: true,
+        isRemoteRunning: true,
+        cmdBusy: false,
+        controlPending: false,
+        browserOnline: true,
+        canDeliverNow: false,
+        canEnqueuePrompt: true,
+        canSteer: true,
+        syncDrafts: false,
+        onDispatchPayload: vi.fn(async (p: AgentHubComposerSubmitPayload, steer?: boolean) => {
+          dispatched.push({ payload: p, steer });
+          return true;
+        }),
+      };
+
+      const renderDock = () => {
+        const tree = renderWithHarness(hDock, () => DockFn(dockProps));
+        flushEffects(hDock);
+        let trayQuotes: ReadonlyArray<QuotedSnippet> = [];
+        let onRemove: ((id: string) => void) | null = null;
+        let composerProps: Record<string, unknown> | null = null;
+        walk(tree, (el) => {
+          if (el.type === ComposerQuotesTray) {
+            trayQuotes = el.props.quotes as ReadonlyArray<QuotedSnippet>;
+            onRemove = el.props.onRemove as (id: string) => void;
+          }
+          if (el.type === AgentHubComposer) composerProps = el.props;
+        });
+        return { trayQuotes, onRemove, composerProps: composerProps! };
+      };
+
+      const initial = renderDock();
+      (initial.composerProps.onPromptDraftChange as (v: string) => void)('/goal ship');
+      handoffRef.current!.addQuote!('Quote', 'context');
+      const withQuote = renderDock();
+      expect(withQuote.trayQuotes).toHaveLength(1);
+      expect(withQuote.composerProps.promptDraft).toBe('/goal ship');
+
+      await (withQuote.composerProps.onSubmitPrompt as (p: AgentHubComposerSubmitPayload, queue?: boolean) => Promise<void>)(
+        { prompt: '/goal ship' },
+        false,
+      );
+      expect(dispatched).toHaveLength(0);
+      expect(enqueued).toHaveLength(0);
+      expect(dockToasts).toContain('Send quotes in a separate message.');
+
+      // Both quote and draft remain intact after rejection
+      const afterReject = renderDock();
+      expect(afterReject.trayQuotes).toHaveLength(1);
+      expect(afterReject.composerProps.promptDraft).toBe('/goal ship');
+
+      // Removing the quote allows /goal ship to dispatch via the Goal path (steer=false)
+      afterReject.onRemove!(afterReject.trayQuotes[0]!.id);
+      const withoutQuote = renderDock();
+      expect(withoutQuote.trayQuotes).toHaveLength(0);
+      await (withoutQuote.composerProps.onSubmitPrompt as (p: AgentHubComposerSubmitPayload, queue?: boolean) => Promise<void>)(
+        { prompt: '/goal ship' },
+        false,
+      );
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]!.payload.prompt).toBe('/goal ship');
+      expect(dispatched[0]!.steer).toBe(false);
+    } finally {
+      unmountHarness(hComp);
+      unmountHarness(hDock);
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWindow });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDocument });
+    }
   });
 
   it('manages per-session remote quotes in AgentHubComposerDock, merges with formatQuotedPrompt, enforces byte budget, and clears only on acceptance', async () => {

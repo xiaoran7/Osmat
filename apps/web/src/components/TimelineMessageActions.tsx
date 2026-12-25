@@ -158,6 +158,8 @@ interface MessageActionRowProps {
   timestampLabel?: string;
   modelLabel?: string;
   retryDisabled?: boolean;
+  isEn?: boolean;
+  copyAriaLabel?: string;
 }
 
 function sameRenderedBranchInfo(a?: BranchSiblingInfo | null, b?: BranchSiblingInfo | null): boolean {
@@ -184,6 +186,8 @@ function areMessageActionRowPropsEqual(prev: MessageActionRowProps, next: Messag
     prev.timestampLabel === next.timestampLabel &&
     prev.modelLabel === next.modelLabel &&
     prev.retryDisabled === next.retryDisabled &&
+    prev.isEn === next.isEn &&
+    prev.copyAriaLabel === next.copyAriaLabel &&
     sameRenderedBranchInfo(prev.branchSiblingInfo, next.branchSiblingInfo)
   );
 }
@@ -192,9 +196,13 @@ export const MessageActionRow = memo(function MessageActionRow({
   content, quoteLabel, entryId, onQuote, onBranchEntry,
   onSendToDovet: _onSendToDovet, onRegenerate, onEditResend, onRetry, onRetryEntry,
   branchSiblingInfo, onSwitchBranch, align = 'start', timestampLabel, modelLabel, retryDisabled = false, compact = false,
+  isEn: isEnProp, copyAriaLabel,
 }: MessageActionRowProps) {
   const { locale, t } = useI18n();
-  const isEn = locale === 'en';
+  const isEn = isEnProp ?? (locale === 'en');
+  const copyBtnText = isEnProp === undefined ? t.copyBtn : (isEn ? 'Copy' : '复制');
+  const copiedBtnText = isEnProp === undefined ? t.copiedBtn : (isEn ? 'Copied' : '已复制');
+  const branchBtnText = isEnProp === undefined ? t.branchBtn : (isEn ? 'Branch here' : '从此处分支');
   const [copied, setCopied] = useState(false);
   const copyCtrlRef = useRef<ReturnType<typeof createCopyFeedbackController> | null>(null);
   useEffect(() => {
@@ -279,12 +287,12 @@ export const MessageActionRow = memo(function MessageActionRow({
         <button
           type="button"
           className={compact ? 'msg-more-item' : `msg-action-btn is-icon-only${copied ? ' is-copied' : ''}`}
-          aria-label={copied ? t.copiedBtn : t.copyBtn}
-          title={copied ? t.copiedBtn : t.copyBtn}
+          aria-label={copied ? copiedBtnText : (copyAriaLabel ?? copyBtnText)}
+          title={copied ? copiedBtnText : copyBtnText}
           onClick={() => { void copyCtrlRef.current?.copy(content, quoteLabel); }}
         >
           {copied ? <IconCheck size={15} /> : <IconCopy size={15} />}
-          {compact && (copied ? t.copiedBtn : t.copyBtn)}
+          {compact && (copied ? copiedBtnText : copyBtnText)}
         </button>
       ) : null}
       {!compact && quoteHandler ? (
@@ -328,7 +336,7 @@ export const MessageActionRow = memo(function MessageActionRow({
           editDisabled={editDisabled}
           branch={branchHandler}
           branchDisabled={branchDisabled}
-          branchLabel={t.branchBtn}
+          branchLabel={branchBtnText}
           retry={retryHandler}
           retryDisabled={retryDisabled}
         >

@@ -6,15 +6,14 @@
  * - Renders authentic provider brand icon (`AgentHubBrandIcon`), Markdown body, images, and copy action.
  * Author: Tanner
  */
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useMemo } from 'react';
 import { Image as ImageIcon } from 'lucide-react';
 import { splitThinkingContent, type ConversationItem } from '../lib/agenthubRemoteFold';
 import { getAgentBrandMeta } from '../lib/agenthubSessionTree';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
 import type { AgentHubComposerSubmitPayload } from './AgentHubComposer';
 import { AgentHubThinkingAccordion } from './AgentHubThinkingAccordion';
-import { IconCheck, IconCopy, IconQuote } from './Icons';
-import { MessageMoreMenu } from './TimelineMessageActions';
+import { MessageActionRow } from './TimelineMessageActions';
 import { copyTextUniversal, MarkdownView } from './MarkdownView';
 import { TurnDuration } from './LiveTurnProgress';
 import { RemoteMessageImages } from './RemoteMessageImages';
@@ -63,6 +62,7 @@ export interface AgentHubMessageCardProps {
   timestampLabel?: string;
   showTimestamp?: boolean;
   isStreaming?: boolean;
+  isMobile?: boolean;
   isEn?: boolean;
   showReasoning?: boolean;
   isContinuation?: boolean;
@@ -93,6 +93,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
   timestampLabel,
   showTimestamp = true,
   isStreaming = false,
+  isMobile = false,
   isEn = false,
   showReasoning = true,
   isContinuation = false,
@@ -111,17 +112,6 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
   retryDisabled = false,
   onQuote,
 }: AgentHubMessageCardProps) {
-  const [copied, setCopied] = useState(false);
-  const copyCtrlRef = useRef<ReturnType<typeof createCopyFeedbackController> | null>(null);
-  useEffect(() => {
-    const ctrl = createCopyFeedbackController(setCopied);
-    copyCtrlRef.current = ctrl;
-    return () => {
-      ctrl.dispose();
-      if (copyCtrlRef.current === ctrl) copyCtrlRef.current = null;
-    };
-  }, []);
-
   const parsed = useMemo(() => {
     const raw = answerTextOverride !== undefined ? answerTextOverride : item.text;
     if (item.kind !== 'assistant') {
@@ -130,6 +120,11 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
     return splitThinkingContent(raw, isStreaming);
   }, [answerTextOverride, isStreaming, item.kind, item.text]);
 
+  const handleRetryPrompt = useMemo(
+    () => (onRetryPrompt ? () => onRetryPrompt(retryPayload) : undefined),
+    [onRetryPrompt, retryPayload],
+  );
+
   if (item.kind === 'user') {
     const hasImages = Boolean(item.images && item.images.length > 0);
     const hasText = Boolean(parsed.cleanText.trim());
@@ -137,6 +132,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
     const unavailable = imageNames?.filter(name => !item.images?.some(image => image.name === name));
     return (
       <div className="ah-msg-row is-user" data-message-id={item.id}>
+        {showTimestamp && timestampLabel ? <div className="user-msg-time tabular">{timestampLabel}</div> : null}
         {hasImages ? (
           <div className="user-msg-media-row">
             <RemoteMessageImages images={item.images} align="user" isEn={isEn} />
@@ -184,6 +180,20 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
             ) : null}
           </div>
         ) : null}
+        {!showStatus ? (
+          <MessageActionRow
+            content={parsed.cleanText}
+            quoteLabel={isEn ? 'User' : '用户消息'}
+            entryId={item.id}
+            align="end"
+            compact={isMobile}
+            isEn={isEn}
+            timestampLabel={timestampLabel || undefined}
+            onQuote={onQuote}
+            onRetry={handleRetryPrompt}
+            retryDisabled={retryDisabled}
+          />
+        ) : null}
       </div>
     );
   }
@@ -194,44 +204,19 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
 
   const brand = getAgentBrandMeta(agent);
 
-  const handleCopy = () => {
-    const copyText = parsed.cleanText.trim() || parsed.thinking || '';
-    if (!copyText) return;
-    void copyCtrlRef.current?.copy(copyText, isEn ? 'Reply' : '回复');
-  };
-
   const actionButtons = (
-    <div className="msg-action-row">
-      {parsed.cleanText.trim() ? (
-        <button
-          type="button"
-          className={`ah-msg-copy-btn${copied ? ' is-copied' : ''}`}
-          aria-label={copied ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy reply' : '复制回复')}
-          title={copied ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy' : '复制')}
-          onClick={handleCopy}
-        >
-          {copied ? <IconCheck size={15} /> : <IconCopy size={15} />}
-        </button>
-      ) : null}
-      {parsed.cleanText.trim() && onQuote ? (
-        <button
-          type="button"
-          className="ah-msg-copy-btn"
-          aria-label={isEn ? 'Quote reply' : '引用回复'}
-          title={isEn ? 'Quote' : '引用'}
-          onClick={() => onQuote(brand.label, parsed.cleanText.trim())}
-        >
-          <IconQuote size={15} />
-        </button>
-      ) : null}
-      {onRetryPrompt ? (
-        <MessageMoreMenu isEn={isEn} align="start" buttonClass="ah-msg-copy-btn"
-          timestampLabel={timestampLabel || undefined}
-          modelLabel={brand.label}
-          retry={() => onRetryPrompt(retryPayload)}
-          retryDisabled={retryDisabled} />
-      ) : null}
-    </div>
+    <MessageActionRow
+      content={parsed.cleanText}
+      quoteLabel={isEn ? 'Reply' : '回复'}
+      copyAriaLabel={isEn ? 'Copy reply' : '复制回复'}
+      entryId={item.id}
+      isEn={isEn}
+      timestampLabel={timestampLabel || undefined}
+      modelLabel={brand.label}
+      onQuote={onQuote}
+      onRetry={handleRetryPrompt}
+      retryDisabled={retryDisabled}
+    />
   );
 
   return (
