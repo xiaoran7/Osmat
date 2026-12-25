@@ -104,15 +104,26 @@ export function LocalSessionActions({ session, store, onRename }: SessionProps &
       {open ? (
         <div ref={popoverRef} className="session-menu-popover" role="menu" tabIndex={-1}
           onKeyDown={handleMenuKeyDown} onClick={closeMenu}>
-          <button type="button" role="menuitem" className="session-menu-item" onClick={onRename}>{t.rename}</button>
-          <button type="button" role="menuitem" className="session-menu-item" onClick={() => void store.togglePinSession(id)}>
+          <button type="button" role="menuitem" className="session-menu-item"
+            onClick={event => { event?.stopPropagation?.(); closeMenu(); onRename(); }}>
+            {t.rename}
+          </button>
+          <button type="button" role="menuitem" className="session-menu-item"
+            onClick={event => { event?.stopPropagation?.(); closeAndRestoreFocus(); void store.togglePinSession(id); }}>
             {session.pinned ? t.unpinChat : t.pinChat}
           </button>
-          <button type="button" role="menuitem" className="session-menu-item" onClick={() => void store.exportSessionMarkdown(id)}>{t.exportMd}</button>
-          <button type="button" role="menuitem" className="session-menu-item" onClick={() => void store.archiveSession(id, !session.archived)}>
+          <button type="button" role="menuitem" className="session-menu-item"
+            onClick={event => { event?.stopPropagation?.(); closeAndRestoreFocus(); void store.exportSessionMarkdown(id); }}>
+            {t.exportMd}
+          </button>
+          <button type="button" role="menuitem" className="session-menu-item"
+            onClick={event => { event?.stopPropagation?.(); closeMenu(); void store.archiveSession(id, !session.archived); }}>
             {session.archived ? t.unarchiveChat : t.archiveChat}
           </button>
-          <button type="button" role="menuitem" className="session-menu-item danger" onClick={() => void store.deleteSession(id)}>{t.deleteChat}</button>
+          <button type="button" role="menuitem" className="session-menu-item danger"
+            onClick={event => { event?.stopPropagation?.(); closeMenu(); void store.deleteSession(id); }}>
+            {t.deleteChat}
+          </button>
         </div>
       ) : null}
     </div>

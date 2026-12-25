@@ -14,7 +14,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { isValidElement, type Context, type ReactElement, type ReactNode } from 'react';
+import type { Context } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 interface EffectRecord {
@@ -91,7 +91,6 @@ vi.mock('react', async (importOriginal) => {
   };
 });
 
-import type { PersistentChatSession } from '@osmat/protocol';
 import { LocalSessionActions, SessionRenameInput, type LocalSessionStoreActions } from '../src/components/LocalSessionActions';
 import { OsmatRemoteSidebar } from '../src/components/OsmatRemoteSidebar';
 import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
@@ -101,8 +100,17 @@ import type { Conversation } from '../src/lib/conversationList';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import type { OsmatProductStore } from '../src/types/product';
 import { consumeTopOverlayBack } from '../src/utils/overlayBackStack';
-
-type AnyEl = ReactElement<Record<string, unknown>>;
+import {
+  FakeNode,
+  attachRef,
+  collectElements,
+  findElement,
+  installFakeDocument,
+  makeKeyEvent,
+  makeLocalActions,
+  makeLocalSession,
+  type AnyEl,
+} from './a11y-sidebar-test-helpers';
 
 function createHarness(locale: 'zh' | 'en' = 'en'): HookHarness {
   return { locale, states: [], refs: [], effects: [], stateCursor: 0, refCursor: 0, effectCursor: 0 };
@@ -136,170 +144,6 @@ function unmountHarness(h: HookHarness): void {
     eff.cleanup?.();
     eff.cleanup = undefined;
   }
-}
-
-function collectElements(node: ReactNode, pred: (el: AnyEl) => boolean, out: AnyEl[] = []): AnyEl[] {
-  if (Array.isArray(node)) {
-    for (const child of node) collectElements(child, pred, out);
-    return out;
-  }
-  if (!isValidElement(node)) return out;
-  const el = node as AnyEl;
-  if (pred(el)) out.push(el);
-  if (el.props && 'children' in el.props) collectElements(el.props.children as ReactNode, pred, out);
-  return out;
-}
-
-function findElement(node: ReactNode, pred: (el: AnyEl) => boolean): AnyEl | null {
-  return collectElements(node, pred)[0] ?? null;
-}
-
-class FakeNode {
-  readonly tagName: string;
-  readonly attrs = new Map<string, string>();
-  readonly children: FakeNode[] = [];
-  parent: FakeNode | null = null;
-  isConnected = true;
-  style: Record<string, string> = {};
-  focusCalls = 0;
-  constructor(tag: string, attrs: Record<string, string> = {}) {
-    this.tagName = tag.toUpperCase();
-    for (const [k, v] of Object.entries(attrs)) this.attrs.set(k, v);
-  }
-  append(...nodes: FakeNode[]): this {
-    for (const n of nodes) {
-      n.parent = this;
-      this.children.push(n);
-    }
-    return this;
-  }
-  getAttribute(name: string): string | null {
-    return this.attrs.get(name) ?? null;
-  }
-  hasAttribute(name: string): boolean {
-    return this.attrs.has(name);
-  }
-  contains(target: unknown): boolean {
-    if (target === this) return true;
-    return this.children.some((c) => c.contains(target));
-  }
-  closest(selector: string): FakeNode | null {
-    let cur: FakeNode | null = this;
-    while (cur) {
-      if (selector === '[role="tablist"]' && cur.getAttribute('role') === 'tablist') return cur;
-      if (selector === '[inert]' && cur.hasAttribute('inert')) return cur;
-      if (selector === '.ah-tree-row' && (cur.getAttribute('class') ?? '').includes('ah-tree-row')) return cur;
-      if (selector === 'nav' && cur.tagName === 'NAV') return cur;
-      cur = cur.parent;
-    }
-    return null;
-  }
-  querySelectorAll(selector: string): FakeNode[] {
-    const out: FakeNode[] = [];
-    const visit = (n: FakeNode) => {
-      for (const c of n.children) {
-        if (matchesSimpleSelector(c, selector)) out.push(c);
-        visit(c);
-      }
-    };
-    visit(this);
-    return out;
-  }
-  querySelector(selector: string): FakeNode | null {
-    return this.querySelectorAll(selector)[0] ?? null;
-  }
-  focus(): void {
-    this.focusCalls++;
-    if (typeof document !== 'undefined') {
-      (document as unknown as { activeElement: unknown }).activeElement = this;
-    }
-  }
-  getBoundingClientRect() {
-    return { top: 0, left: 0, bottom: 100, right: 100, width: 100, height: 100 };
-  }
-}
-
-function matchesSimpleSelector(node: FakeNode, selector: string): boolean {
-  return selector.split(',').some((raw) => {
-    const s = raw.trim();
-    if (s === '[role="menuitem"]:not([disabled])') {
-      return node.getAttribute('role') === 'menuitem' && !node.hasAttribute('disabled');
-    }
-    if (s === '[role="tab"]:not([disabled])') {
-      return node.getAttribute('role') === 'tab' && !node.hasAttribute('disabled');
-    }
-    if (s === '.session-menu-popover') return (node.getAttribute('class') ?? '').includes('session-menu-popover');
-    if (s === '.mobile-menu-btn') return (node.getAttribute('class') ?? '').includes('mobile-menu-btn');
-    if (s === '.ah-tree-row-main') return (node.getAttribute('class') ?? '').includes('ah-tree-row-main');
-    if (s.startsWith('button:not([disabled])')) return node.tagName === 'BUTTON' && !node.hasAttribute('disabled');
-    if (s.startsWith('input:not([disabled])')) return node.tagName === 'INPUT' && !node.hasAttribute('disabled');
-    return false;
-  });
-}
-
-function installFakeDocument(root?: FakeNode) {
-  const body = root ?? new FakeNode('body');
-  const listeners = new Map<string, Set<(ev: unknown) => void>>();
-  const fakeDoc = {
-    body,
-    activeElement: body as unknown,
-    addEventListener: (type: string, fn: (ev: unknown) => void) => {
-      if (!listeners.has(type)) listeners.set(type, new Set());
-      listeners.get(type)!.add(fn);
-    },
-    removeEventListener: (type: string, fn: (ev: unknown) => void) => {
-      listeners.get(type)?.delete(fn);
-    },
-    dispatchEvent: (type: string, ev: unknown) => {
-      for (const fn of listeners.get(type) ?? []) fn(ev);
-    },
-    querySelector: (selector: string) => body.querySelector(selector),
-    querySelectorAll: (selector: string) => body.querySelectorAll(selector),
-  };
-  vi.stubGlobal('document', fakeDoc);
-  return fakeDoc;
-}
-
-function makeLocalSession(overrides: Partial<PersistentChatSession> = {}): PersistentChatSession {
-  return {
-    sessionId: 'sess-1',
-    title: 'Quarterly roadmap',
-    agentId: 'codex',
-    createdAt: '2026-12-25T00:00:00Z',
-    updatedAt: '2026-12-25T00:00:00Z',
-    messages: [],
-    pinned: false,
-    archived: false,
-    ...overrides,
-  } as PersistentChatSession;
-}
-
-function makeLocalActions(): LocalSessionStoreActions {
-  return {
-    renameSession: vi.fn(async () => {}),
-    togglePinSession: vi.fn(async () => {}),
-    exportSessionMarkdown: vi.fn(async () => {}),
-    archiveSession: vi.fn(async () => {}),
-    deleteSession: vi.fn(async () => {}),
-  };
-}
-
-function makeKeyEvent(key: string, extra: Record<string, unknown> = {}) {
-  return {
-    key,
-    timeStamp: 1000,
-    preventDefault: vi.fn(),
-    stopPropagation: vi.fn(),
-    nativeEvent: { isComposing: false, keyCode: 0 },
-    ...extra,
-  };
-}
-
-function attachRef(el: AnyEl | null, node: FakeNode): void {
-  const ref = el?.props?.ref as { current: unknown } | ((v: unknown) => void) | undefined;
-  if (!ref) return;
-  if (typeof ref === 'function') ref(node);
-  else ref.current = node;
 }
 
 afterEach(() => {
@@ -426,6 +270,105 @@ describe('LocalSessionActions accessibility & keyboard focus', () => {
     flushEffects(h);
     expect(rendered.menuEl).toBeNull();
     expect(doc.activeElement).toBe(outsideTarget);
+
+    unmountHarness(h);
+  });
+
+  it('restores trigger focus when keyboard-activating row-preserving menuitems (export/pin) without stealing focus on rename/archive/delete', () => {
+    const doc = installFakeDocument();
+    const session = makeLocalSession({ title: 'Release notes', pinned: false, archived: false });
+    const store = makeLocalActions();
+    const renameInputNode = new FakeNode('input', { class: 'inline-rename-input' });
+    const onRename = vi.fn(() => {
+      renameInputNode.focus();
+    });
+    const h = createHarness('en');
+
+    const rootNode = new FakeNode('div');
+    const triggerNode = new FakeNode('button', { class: 'ah-tree-copy-btn' });
+    const popoverNode = new FakeNode('div', { role: 'menu', class: 'session-menu-popover' });
+    const itemNodes = [0, 1, 2, 3, 4].map((i) => new FakeNode('button', { role: 'menuitem', 'data-idx': String(i) }));
+    popoverNode.append(...itemNodes);
+    rootNode.append(triggerNode, popoverNode);
+    doc.body.append(rootNode, renameInputNode);
+
+    const renderAndBind = () => {
+      const tree = renderWithHarness(h, () => LocalSessionActions({ session, store, onRename }));
+      attachRef(tree as AnyEl, rootNode);
+      const triggerEl = findElement(tree, (el) => el.type === 'button' && el.props['aria-haspopup'] === 'menu');
+      attachRef(triggerEl, triggerNode);
+      const menuEl = findElement(tree, (el) => el.props.role === 'menu');
+      if (menuEl) attachRef(menuEl, popoverNode);
+      const menuItemEls = menuEl ? collectElements(menuEl, (el) => el.props.role === 'menuitem') : [];
+      return { tree, triggerEl, menuEl, menuItemEls };
+    };
+
+    const openMenu = () => {
+      let r = renderAndBind();
+      flushEffects(h);
+      (r.triggerEl!.props.onClick as () => void)();
+      r = renderAndBind();
+      flushEffects(h);
+      expect(r.menuEl).not.toBeNull();
+      expect(doc.activeElement).toBe(itemNodes[0]);
+      return r;
+    };
+
+    // 1. ArrowDown x2 -> activate Export Markdown (index 2) -> restores focus to trigger
+    let rendered = openMenu();
+    const onKeyDownExport = rendered.menuEl!.props.onKeyDown as (ev: unknown) => void;
+    onKeyDownExport(makeKeyEvent('ArrowDown'));
+    onKeyDownExport(makeKeyEvent('ArrowDown'));
+    expect(doc.activeElement).toBe(itemNodes[2]);
+    const exportStop = vi.fn();
+    (rendered.menuItemEls[2]!.props.onClick as (ev: unknown) => void)({ stopPropagation: exportStop });
+    expect(exportStop).toHaveBeenCalled();
+    expect(store.exportSessionMarkdown).toHaveBeenCalledWith(session.sessionId);
+    rendered = renderAndBind();
+    flushEffects(h);
+    expect(rendered.menuEl).toBeNull();
+    expect(doc.activeElement).toBe(triggerNode);
+
+    // 2. ArrowDown x1 -> activate Toggle Pin (index 1) -> restores focus to trigger while row stays connected
+    rendered = openMenu();
+    (rendered.menuEl!.props.onKeyDown as (ev: unknown) => void)(makeKeyEvent('ArrowDown'));
+    expect(doc.activeElement).toBe(itemNodes[1]);
+    (rendered.menuItemEls[1]!.props.onClick as (ev: unknown) => void)({ stopPropagation: vi.fn() });
+    expect(store.togglePinSession).toHaveBeenCalledWith(session.sessionId);
+    rendered = renderAndBind();
+    flushEffects(h);
+    expect(rendered.menuEl).toBeNull();
+    expect(doc.activeElement).toBe(triggerNode);
+
+    // 3. Activate Rename (index 0) -> closes menu WITHOUT stealing focus from the new inline rename input
+    rendered = openMenu();
+    const focusBeforeRename = triggerNode.focusCalls;
+    (rendered.menuItemEls[0]!.props.onClick as (ev: unknown) => void)({ stopPropagation: vi.fn() });
+    expect(onRename).toHaveBeenCalledTimes(1);
+    rendered = renderAndBind();
+    flushEffects(h);
+    expect(rendered.menuEl).toBeNull();
+    expect(doc.activeElement).toBe(renameInputNode);
+    expect(triggerNode.focusCalls).toBe(focusBeforeRename);
+
+    // 4. Activate Archive (index 3) & Delete (index 4) -> close without forcing focus onto a disappearing trigger
+    rendered = openMenu();
+    const focusBeforeArchive = triggerNode.focusCalls;
+    (rendered.menuItemEls[3]!.props.onClick as (ev: unknown) => void)({ stopPropagation: vi.fn() });
+    expect(store.archiveSession).toHaveBeenCalledWith(session.sessionId, true);
+    rendered = renderAndBind();
+    flushEffects(h);
+    expect(rendered.menuEl).toBeNull();
+    expect(triggerNode.focusCalls).toBe(focusBeforeArchive);
+
+    rendered = openMenu();
+    const focusBeforeDelete = triggerNode.focusCalls;
+    (rendered.menuItemEls[4]!.props.onClick as (ev: unknown) => void)({ stopPropagation: vi.fn() });
+    expect(store.deleteSession).toHaveBeenCalledWith(session.sessionId);
+    rendered = renderAndBind();
+    flushEffects(h);
+    expect(rendered.menuEl).toBeNull();
+    expect(triggerNode.focusCalls).toBe(focusBeforeDelete);
 
     unmountHarness(h);
   });
