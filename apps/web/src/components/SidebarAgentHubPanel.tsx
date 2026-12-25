@@ -137,13 +137,13 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     selectedRunnerId,
     runners: sortedRunners,
     hasSeparateLocal,
-    lastLocalRunnerId: localRunner?.id ?? lastLocalRunnerIdRef.current,
+    lastLocalRunnerId: lastLocalRunnerIdRef.current,
   });
   useEffect(() => {
-    if (selectedRunnerId === LOCAL_DEVICE && localRunner?.id) {
+    if (localRunner?.id && device === localRunner.id && selectedRunnerId !== localRunner.id) {
       setSelectedRunnerId(localRunner.id);
     }
-  }, [localRunner?.id, selectedRunnerId]);
+  }, [device, localRunner?.id, selectedRunnerId]);
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const warmTimerRef = useRef<number | null>(null);
   useEffect(() => () => { if (warmTimerRef.current !== null) window.clearTimeout(warmTimerRef.current); }, []);
@@ -191,11 +191,12 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   const deviceOptions = useMemo<CdsSelectOption[]>(() => {
     const opts: CdsSelectOption[] = [];
     if (deviceCount > 1 || device !== 'all') {
-      const anyOnline = agentHub.onlineRunners.length > 0;
+      const onlineDeviceCount = agentHub.onlineRunners.length + Number(hasSeparateLocal);
+      const anyOnline = onlineDeviceCount > 0;
       opts.push({
         value: 'all',
         label: isEn ? 'All devices' : '全部设备',
-        badge: `${agentHub.onlineRunners.length}/${sortedRunners.length}`,
+        badge: `${onlineDeviceCount}/${deviceCount}`,
         icon: <span className={`remote-status-dot ${anyOnline ? 'online' : ''}`} />,
       });
     }
