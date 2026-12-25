@@ -27,6 +27,11 @@
 
 - 修复侧边栏嵌套子代理与展开态问题：在 `nestSubagentSidebarItems` 中补齐嵌套子代理声明的多级（最深 8 层、防环去重）子孙节点合成与父会话实时状态上浮（按待审批 > 待输入 > 运行中优先级同步更新 `activeCount` 与置顶排序）；在 `deriveSubagentStatus` 中将等待态按 `runnerOnline` 门控（保留 `pendingCount > 0` 待审批）；将 `SidebarAgentHubPanel` / `SidebarSessionRow` 的展开覆写键切换为稳定的 `conversationSelectionKey(item)`，候选会话绑定后保持展开态不折叠。
 
+### 2026-12-25 · Android 会话键对称匹配与静音态浮窗清理
+
+- 抽离共享对称会话键匹配器 `matchesAgentHubSessionKey`（`apps/android-edge`），统一 `isSessionInForeground`、`shouldCancelSessionNotification`、`RemoteWork.matchesSessionKey` 与 `AgentHubFcmPayloadHandler.duplicateCompletion`：支持无 `runner_id` 的 `ah::<hubSessionId>` 与带 `runner_id` 的 `ah:<runnerId>::<hubSessionId>` 对称匹配，同时拒绝不同显式 Runner 碰撞与非法空键 `ah::`。
+- `AgentHubFcmPayloadHandler.handleIncoming` 对完成类推送（`reply`/`desktop_idle`/`error`）在去重后、通知静音/权限门控前先触发 `onRemotePushFinished` 清理悬浮窗状态，同时保持静音或拒权时不弹出通知、不播提示音并返回 `false`，非完成类推送门控与既有去重/墓碑语义不变。
+
 ### 2026-12-25 · 补齐 Windows 浏览器上传防护
 
 - 用 `OSMAT_HOME` 或 `OSMAT_DATA_DIR` 自定义数据目录并经 Codex 启动时，隔离浏览器现在能收到这两个变量，拒绝上传该目录里的文件。已启用的 CLI 配置在 Osmat 升级后首次启动时补上，保留用户自己加的变量。
