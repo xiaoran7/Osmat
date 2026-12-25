@@ -49,12 +49,16 @@ pub use context_usage::*;
 pub mod execution;
 pub(crate) use crate::lru_cache;
 pub(crate) use crate::lru_cache::*;
-pub use execution::*;
+pub(crate) use execution::ProtocolRead;
+pub use execution::{NO_TURN_TIMEOUT, run_agent_session_turn_streaming};
+#[cfg(test)]
+use execution::{apply_turn_options, read_child_output};
 pub(crate) mod meta_disk_cache;
 pub mod process;
 pub(crate) use process::*;
 pub mod provider_binary;
 pub use provider_binary::*;
+pub(crate) mod stdio_transport;
 pub mod stream_parser;
 pub(crate) use stream_parser::*;
 pub mod workspace;

@@ -3,6 +3,7 @@ package dev.tanner.osmat.privilege
 import android.app.Notification
 import android.app.assist.AssistContent
 import android.app.assist.AssistStructure
+import android.content.Context
 import android.os.Build
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
@@ -15,6 +16,7 @@ import android.service.voice.VoiceInteractionSessionService
 import android.text.InputType
 import dev.tanner.osmat.keepalive.LoopbackControlServer
 import dev.tanner.osmat.keepalive.OsmatKeepAliveService
+import dev.tanner.osmat.keepalive.OsmatNotificationHelper
 import dev.tanner.osmat.security.NotificationOwnerHandoff
 import dev.tanner.osmat.security.SecureConfigStore
 import java.util.ArrayDeque
@@ -261,12 +263,7 @@ class OsmatQuickTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val snap = OsmatKeepAliveService.stateLatch.snapshot()
-        if (snap.isRunning || snap.isStarting) {
-            OsmatKeepAliveService.stop(applicationContext)
-        } else {
-            OsmatKeepAliveService.start(applicationContext)
-        }
+        toggleKeepAliveFromTile(applicationContext)
         syncTileState()
     }
 
@@ -279,5 +276,14 @@ class OsmatQuickTileService : TileService() {
             tile.subtitle = if (active) "127.0.0.1:${LoopbackControlServer.DEFAULT_PORT}" else "Stopped"
         }
         tile.updateTile()
+    }
+
+    companion object {
+        internal fun toggleKeepAliveFromTile(context: Context): Boolean {
+            val snap = OsmatKeepAliveService.stateLatch.snapshot()
+            val targetEnabled = !(snap.isRunning || snap.isStarting)
+            OsmatNotificationHelper.syncPersistentKeepAlive(context, enabled = targetEnabled)
+            return targetEnabled
+        }
     }
 }

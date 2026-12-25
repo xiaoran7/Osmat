@@ -184,14 +184,14 @@ function formatAnthropicMessages(
       const replayThinkingBlocks: Array<Record<string, unknown>> = [];
       if (Array.isArray(msg.thinkingBlocks) && msg.thinkingBlocks.length > 0) {
         for (const tb of msg.thinkingBlocks) {
-          if (tb.type === 'thinking' && tb.thinking && tb.signature) {
+          if (tb.type === 'thinking' && typeof tb.thinking === 'string' && Boolean(tb.signature)) {
             replayThinkingBlocks.push({ type: 'thinking', thinking: tb.thinking, signature: tb.signature });
           } else if (tb.type === 'redacted_thinking' && tb.data) {
             replayThinkingBlocks.push({ type: 'redacted_thinking', data: tb.data });
           }
         }
       } else {
-        if (msg.thinking && msg.thinkingSignature) {
+        if (typeof msg.thinking === 'string' && Boolean(msg.thinkingSignature)) {
           replayThinkingBlocks.push({ type: 'thinking', thinking: msg.thinking, signature: msg.thinkingSignature });
         }
         if (msg.redactedThinking) {
@@ -282,7 +282,15 @@ export function buildAnthropicMessagesBody(request: WireTurnRequest): Record<str
       supportsAnthropicExtendedThinking(request.model.id),
   );
   let budgetTokens =
-    request.effort === 'low' ? 2048 : request.effort === 'medium' ? 4096 : request.effort === 'xhigh' ? 16384 : 8192;
+    request.effort === 'minimal'
+      ? 1024
+      : request.effort === 'low'
+        ? 2048
+        : request.effort === 'medium'
+          ? 4096
+          : request.effort === 'xhigh'
+            ? 16384
+            : 8192;
   let safeMaxTokens = Math.min(requestedMax, modelMaxOut);
   if (enableThinking) {
     safeMaxTokens = Math.min(Math.max(safeMaxTokens, budgetTokens + 4096), modelMaxOut);

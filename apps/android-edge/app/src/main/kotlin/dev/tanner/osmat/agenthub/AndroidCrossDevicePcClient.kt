@@ -139,7 +139,7 @@ internal class AndroidCrossDevicePcClient(
                 }
                 true to enriched.toString()
             }
-            "system_status" -> executeSystemStatus(encoded, isCancelled, onAbortableConnection)
+            "system_status" -> executeSystemStatus(runnerId, encoded, isCancelled, onAbortableConnection)
             "remote_control_info" -> {
                 val plan = resolveRemoteControlSession(runnerId, runnerId, isCancelled, onAbortableConnection)
                 (plan["ok"].asBooleanOrNull() == true) to plan.toString()
@@ -151,6 +151,7 @@ internal class AndroidCrossDevicePcClient(
     }
 
     private fun executeSystemStatus(
+        runnerId: String,
         encodedRunnerId: String,
         isCancelled: (() -> Boolean)? = null,
         onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
@@ -160,8 +161,28 @@ internal class AndroidCrossDevicePcClient(
             isCancelled = isCancelled,
             onAbortableConnection = onAbortableConnection,
         )
-        if (res.status == 404 || res.status == 501) {
-            return false to """{"ok":false,"code":"UNSUPPORTED_GATEWAY_FEATURE","message":"Target runner or gateway does not support /v3/remote/runners/:id/system telemetry."}"""
+        if (res.status == 501) {
+            val parsed = json.parseObjectOrNull(res.bodyJson)
+            val message = parsed?.get("message").asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: "Target runner or gateway does not support /v3/remote/runners/:id/system telemetry."
+            return false to buildJsonObject {
+                put("ok", false)
+                put("code", "UNSUPPORTED_GATEWAY_FEATURE")
+                put("message", message)
+            }.toString()
+        }
+        if (res.status == 404) {
+            val parsed = json.parseObjectOrNull(res.bodyJson)
+            val code = parsed?.get("code").asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: parsed?.get("error").asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() && it != "HTTP_404" }
+                ?: "RUNNER_NOT_FOUND"
+            val message = parsed?.get("message").asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: "Target runner \"$runnerId\" was not found."
+            return false to buildJsonObject {
+                put("ok", false)
+                put("code", code)
+                put("message", message)
+            }.toString()
         }
         if (!res.ok) {
             return false to res.bodyJson.take(12_000)
@@ -252,6 +273,16 @@ internal class AndroidCrossDevicePcClient(
             isCancelled = isCancelled,
             onAbortableConnection = onAbortableConnection,
         )
+        if (!res.ok && res.status == 499) {
+            val abortBody = json.parseObjectOrNull(res.bodyJson)
+            if (abortBody != null && abortBody["pre_send_abort"].asBooleanOrNull() == true) {
+                return false to buildJsonObject {
+                    put("ok", false)
+                    put("code", abortBody["code"].asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: "CLIENT_ABORTED")
+                    put("message", abortBody["message"].asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: "Request cancelled by caller.")
+                }.toString()
+            }
+        }
         if (!res.ok && !isIndeterminateStatus(res.status)) return false to res.bodyJson.take(12_000)
         val ack = if (res.ok) json.parseObjectOrNull(res.bodyJson) else null
         val reportedStatus = ack?.get("status").asStringOrNull()?.trim().orEmpty()
@@ -260,6 +291,7 @@ internal class AndroidCrossDevicePcClient(
         val validAccepted = res.ok && reportedStatus == "accepted" && (returnedCmdId.isEmpty() || returnedCmdId == cmdId)
         val acceptedOrQueued = validQueued || validAccepted
         return acceptedOrQueued to buildJsonObject {
+            put("ok", acceptedOrQueued)
             put("status", if (acceptedOrQueued) reportedStatus else "indeterminate")
             if (!acceptedOrQueued) {
                 put("code", "COMMAND_OUTCOME_UNKNOWN")

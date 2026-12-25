@@ -214,13 +214,14 @@ open class PhoneDirectWireClient(
         onThinkingDelta: (String) -> Unit = {},
         onTextDelta: (String) -> Unit = {},
     ): AgentWireOutcome {
+        val bareOpenAiBase = PhoneWireGeminiAndPayloads.isBareOpenAiBase(request.baseUrl)
         val cleanBase = PhoneWireGeminiAndPayloads.resolveCleanBase(request.baseUrl)
         val validatedEndpoint = AgentHubGatewayClient.validateBaseUrl(cleanBase)
             ?: return errorOutcome(
                 request.protocol, 400,
                 "INSECURE_CLEARTEXT_OR_INVALID_URL: Cleartext http:// to public hosts is forbidden; use https:// or private LAN/Tailnet.",
             )
-        val targetUrl = PhoneWireGeminiAndPayloads.resolveTargetUrl(validatedEndpoint.baseUrl, request.protocol, request.modelId)
+        val targetUrl = PhoneWireGeminiAndPayloads.resolveTargetUrl(validatedEndpoint.baseUrl, request.protocol, request.modelId, bareOpenAiBase)
         val bodyBytes = buildAgentPayload(request).toByteArray(StandardCharsets.UTF_8)
         var firstDeltaEmitted = false
 
