@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `@osmat/harness` 多轮对话中最新一轮超大工具输出触发上下文溢出时未折叠最新批次导致运行中止的问题（`packages/harness/src/agent-context.ts`、`packages/harness/src/agent-loop.ts`）：在 `CheckpointRequest` 新增 `forceFoldAllToolResults` 升级选项并抽离同构两阶段溢出恢复辅助函数 `recoverContextOverflow`；阶段一保持温和裁剪以保护普通溢出场景下未读的最新工具输出，若阶段一重试仍报上下文溢出且恢复预算未耗尽，则校验严格缩减（`stage2.compaction.tokensAfter < stage1.compaction.tokensAfter`）与可提交守卫后升级至最紧合法助手批次边界并折叠全部保留工具输出（含失败与带图结果），仅在重试成功后原子提交胜出阶段，失败零提交，保留签名助手边界、`seedPriorMessages` 重放一致性与 `recallSession` 原文召回，补充 `packages/harness/test/compaction-assistant-fallback.test.ts` 回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
