@@ -1,19 +1,20 @@
 // Author: Tanner
 // Osmat v0.5.0 (M2) — Win32 FloorJobCage (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, zero breakaway, CREATE_NO_WINDOW)
 
+use crate::floor_job_pipe::PipeCollector;
 use serde::Serialize;
 use std::ffi::c_void;
-use std::io::{self, Read};
 use std::mem::{align_of, offset_of, size_of};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::{Error as WinError, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, HANDLE, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, HANDLE, WAIT_TIMEOUT,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
@@ -186,6 +187,55 @@ impl Drop for FloorJobCage {
     }
 }
 
+const MAX_THREAD_RESUME_ATTEMPTS: usize = 8;
+
+enum ThreadResumeOutcome {
+    Resumed,
+    NotSuspended,
+    Gone,
+    Failed(String),
+}
+
+fn resume_thread_until_running<F>(mut resume_once: F) -> Result<bool, String>
+where
+    F: FnMut() -> Result<u32, String>,
+{
+    for _ in 0..MAX_THREAD_RESUME_ATTEMPTS {
+        let prev = resume_once()?;
+        if prev == 0 {
+            return Ok(false);
+        }
+        if prev == 1 {
+            return Ok(true);
+        }
+    }
+    Err(format!(
+        "thread remained suspended after {MAX_THREAD_RESUME_ATTEMPTS} ResumeThread attempts"
+    ))
+}
+
+fn resume_threads_with<F>(pid: u32, thread_ids: &[u32], mut resume_tid: F) -> Result<(), String>
+where
+    F: FnMut(u32) -> ThreadResumeOutcome,
+{
+    let mut resumed_count = 0usize;
+    let mut last_err: Option<String> = None;
+    for &tid in thread_ids {
+        match resume_tid(tid) {
+            ThreadResumeOutcome::Resumed => resumed_count += 1,
+            ThreadResumeOutcome::NotSuspended | ThreadResumeOutcome::Gone => {}
+            ThreadResumeOutcome::Failed(err) => last_err = Some(err),
+        }
+    }
+    if resumed_count > 0 {
+        Ok(())
+    } else {
+        Err(last_err.unwrap_or_else(|| {
+            format!("No suspended thread was resumed for jailed child PID {pid}")
+        }))
+    }
+}
+
 fn resume_child_primary_thread(pid: u32) -> Result<(), String> {
     if pid == 0 {
         return Err("Cannot resume primary thread for PID 0".to_string());
@@ -214,47 +264,99 @@ fn resume_child_primary_thread(pid: u32) -> Result<(), String> {
             }
         }
         let _ = CloseHandle(snap);
-
-        if thread_ids.is_empty() {
-            return Err(format!("No suspended thread found for jailed child PID {pid}"));
-        }
-
-        for tid in thread_ids {
-            let thread_handle = OpenThread(THREAD_SUSPEND_RESUME, false, tid)
-                .map_err(|e| format!("OpenThread({tid}) failed for PID {pid}: {e}"))?;
-            if thread_handle.is_invalid() {
-                return Err(format!("OpenThread({tid}) returned invalid HANDLE for PID {pid}"));
-            }
-            let prev_suspend_count = ResumeThread(thread_handle);
-            let resume_err = if prev_suspend_count == u32::MAX {
-                Some(WinError::from_thread())
-            } else {
-                None
-            };
-            let _ = CloseHandle(thread_handle);
-            if let Some(err) = resume_err {
-                return Err(format!("ResumeThread({tid}) failed for PID {pid}: {err}"));
-            }
-        }
     }
-    Ok(())
+
+    if thread_ids.is_empty() {
+        return Err(format!("No suspended thread found for jailed child PID {pid}"));
+    }
+
+    resume_threads_with(pid, &thread_ids, |tid| unsafe {
+        let thread_handle = match OpenThread(THREAD_SUSPEND_RESUME, false, tid) {
+            Ok(h) if !h.is_invalid() => h,
+            Ok(_) => {
+                return ThreadResumeOutcome::Failed(format!(
+                    "OpenThread({tid}) returned invalid HANDLE for PID {pid}"
+                ));
+            }
+            Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => {
+                return ThreadResumeOutcome::Gone;
+            }
+            Err(e) => {
+                return ThreadResumeOutcome::Failed(format!(
+                    "OpenThread({tid}) failed for PID {pid}: {e}"
+                ));
+            }
+        };
+        let outcome = resume_thread_until_running(|| {
+            let prev = ResumeThread(thread_handle);
+            if prev == u32::MAX {
+                Err(format!(
+                    "ResumeThread({tid}) failed for PID {pid}: {}",
+                    WinError::from_thread()
+                ))
+            } else {
+                Ok(prev)
+            }
+        });
+        let _ = CloseHandle(thread_handle);
+        match outcome {
+            Ok(true) => ThreadResumeOutcome::Resumed,
+            Ok(false) => ThreadResumeOutcome::NotSuspended,
+            Err(err) => ThreadResumeOutcome::Failed(err),
+        }
+    })
 }
 
-fn count_surviving_pids_with<F>(pids: &[u32], mut is_running: F) -> usize
-where
-    F: FnMut(u32) -> bool,
-{
-    let mut seen = Vec::with_capacity(pids.len());
-    let mut surviving = 0usize;
-    for &pid in pids {
-        if pid != 0 && !seen.contains(&pid) {
-            seen.push(pid);
-            if is_running(pid) {
-                surviving += 1;
+#[derive(Default)]
+struct TrackedProcessHandles {
+    seen_pids: Vec<u32>,
+    handles: Vec<HANDLE>,
+}
+
+impl TrackedProcessHandles {
+    fn track_pids(&mut self, pids: &[u32]) {
+        for &pid in pids {
+            if pid == 0 || self.seen_pids.contains(&pid) {
+                continue;
+            }
+            self.seen_pids.push(pid);
+            unsafe {
+                if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                    if !h.is_invalid() {
+                        self.handles.push(h);
+                    }
+                }
             }
         }
     }
-    surviving
+
+    fn wait_and_count_surviving(&self, reap_deadline: Instant) -> usize {
+        for &h in &self.handles {
+            let rem_ms = reap_deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(500) as u32;
+            unsafe {
+                let _ = WaitForSingleObject(h, rem_ms);
+            }
+        }
+        self.handles
+            .iter()
+            .filter(|&&h| unsafe { WaitForSingleObject(h, 0) == WAIT_TIMEOUT })
+            .count()
+    }
+}
+
+impl Drop for TrackedProcessHandles {
+    fn drop(&mut self) {
+        for h in self.handles.drain(..) {
+            if !h.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+    }
 }
 
 pub fn is_pid_running(pid: u32) -> bool {
@@ -379,105 +481,6 @@ pub fn verify_floor_job_kernel_reap() -> FloorJobVerificationResult {
     }
 }
 
-fn read_bounded_and_drain_into<R: Read, F: FnMut(&[u8])>(
-    mut reader: R,
-    limit: usize,
-    mut on_bytes: F,
-) {
-    let mut captured = 0usize;
-    let mut chunk = [0u8; 8192];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                let remaining = limit.saturating_sub(captured);
-                if remaining > 0 {
-                    let take = n.min(remaining);
-                    on_bytes(&chunk[..take]);
-                    captured += take;
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-}
-
-#[cfg(test)]
-fn read_bounded_and_drain<R: Read>(r: R, limit: u64) -> String {
-    let mut buf = Vec::new();
-    read_bounded_and_drain_into(r, limit.min(usize::MAX as u64) as usize, |bytes| {
-        buf.extend_from_slice(bytes);
-    });
-    String::from_utf8_lossy(&buf).into_owned()
-}
-
-struct PipeState {
-    buf: Vec<u8>,
-    finished: bool,
-}
-
-struct PipeCollector {
-    shared: Arc<(Mutex<PipeState>, Condvar)>,
-}
-
-impl PipeCollector {
-    fn spawn<R: Read + Send + 'static>(pipe: Option<R>, limit: usize) -> Self {
-        let Some(reader) = pipe else {
-            return Self {
-                shared: Arc::new((
-                    Mutex::new(PipeState {
-                        buf: Vec::new(),
-                        finished: true,
-                    }),
-                    Condvar::new(),
-                )),
-            };
-        };
-        let shared = Arc::new((
-            Mutex::new(PipeState {
-                buf: Vec::new(),
-                finished: false,
-            }),
-            Condvar::new(),
-        ));
-        let bg = Arc::clone(&shared);
-        thread::spawn(move || {
-            read_bounded_and_drain_into(reader, limit, |bytes| {
-                let (lock, _) = &*bg;
-                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                state.buf.extend_from_slice(bytes);
-            });
-            let (lock, cvar) = &*bg;
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            state.finished = true;
-            cvar.notify_all();
-        });
-        Self { shared }
-    }
-
-    fn collect_until(self, deadline: Instant) -> String {
-        let (lock, cvar) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while !state.finished {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            if rem.is_zero() {
-                break;
-            }
-            let (guard, wait_res) = cvar
-                .wait_timeout(state, rem)
-                .unwrap_or_else(|e| e.into_inner());
-            state = guard;
-            if wait_res.timed_out() {
-                break;
-            }
-        }
-        String::from_utf8_lossy(&state.buf).into_owned()
-    }
-}
-
 pub fn exec_jailed_command(
     program: &str,
     args: &[String],
@@ -508,11 +511,11 @@ pub fn exec_jailed_command(
     let proc_handle = HANDLE(child.as_raw_handle() as *mut c_void);
     let wait_res = unsafe { WaitForSingleObject(proc_handle, wait_ms) };
     let timed_out = wait_res == WAIT_TIMEOUT;
-    let mut tracked_pids = if timed_out {
-        cage.active_pids()
-    } else {
-        Vec::new()
-    };
+    let mut tracked = TrackedProcessHandles::default();
+    tracked.track_pids(&[spawned_pid]);
+    if timed_out {
+        tracked.track_pids(&cage.active_pids());
+    }
     let exit_code = if timed_out {
         let _ = cage.terminate(1);
         let _ = child.wait();
@@ -524,46 +527,18 @@ pub fn exec_jailed_command(
         }
     };
 
-    for pid in cage.active_pids() {
-        if pid != 0 && !tracked_pids.contains(&pid) {
-            tracked_pids.push(pid);
-        }
-    }
-    if spawned_pid != 0 && !tracked_pids.contains(&spawned_pid) {
-        tracked_pids.push(spawned_pid);
-    }
-    let mut sync_handles = Vec::with_capacity(tracked_pids.len());
-    for &pid in &tracked_pids {
-        if pid != 0 {
-            unsafe {
-                if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-                    if !h.is_invalid() {
-                        sync_handles.push(h);
-                    }
-                }
-            }
-        }
-    }
+    tracked.track_pids(&cage.active_pids());
 
     drop(child);
     drop(cage);
 
     let reap_deadline = Instant::now() + Duration::from_millis(500);
-    for h in sync_handles {
-        let rem_ms = reap_deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .min(500) as u32;
-        unsafe {
-            let _ = WaitForSingleObject(h, rem_ms);
-            let _ = CloseHandle(h);
-        }
-    }
+    let surviving = tracked.wait_and_count_surviving(reap_deadline);
+    drop(tracked);
 
     let pipe_deadline = Instant::now() + Duration::from_millis(PIPE_DRAIN_TIMEOUT_MS);
     let stdout = out_collector.collect_until(pipe_deadline);
     let stderr = err_collector.collect_until(pipe_deadline);
-    let surviving = count_surviving_pids_with(&tracked_pids, is_pid_running);
 
     Ok(JailedCommandResult {
         ok: !timed_out && exit_code == 0 && surviving == 0,
@@ -580,7 +555,6 @@ pub fn exec_jailed_command(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     #[test]
     fn active_pids_tracks_multiple_assigned_processes_without_narrowed_provenance() {
@@ -610,21 +584,6 @@ mod tests {
         let _ = cage.terminate(1);
         let _ = p1.wait();
         let _ = p2.wait();
-    }
-
-    #[test]
-    fn read_bounded_and_drain_prevents_broken_pipe_above_limit() {
-        let (mut reader, mut writer) = io::pipe().expect("io::pipe");
-        let writer_thread = thread::spawn(move || {
-            let chunk = vec![b'x'; 64 * 1024];
-            // Write 2.5 MiB (> 2 MiB cap) and assert zero BrokenPipe errors.
-            for _ in 0..40 {
-                writer.write_all(&chunk).expect("pipe write must not EPIPE");
-            }
-        });
-        let captured = read_bounded_and_drain(&mut reader, 2 * 1024 * 1024);
-        writer_thread.join().expect("writer thread join");
-        assert_eq!(captured.len(), 2 * 1024 * 1024);
     }
 
     #[test]
@@ -708,44 +667,60 @@ mod tests {
     }
 
     #[test]
-    fn count_surviving_pids_reports_grandchild_and_deduplicates() {
-        assert_eq!(
-            count_surviving_pids_with(&[100, 200], |pid| pid == 200),
-            1
-        );
-        assert_eq!(
-            count_surviving_pids_with(&[100, 200, 200, 0, 300], |pid| pid == 200 || pid == 300),
-            2
-        );
-        assert_eq!(
-            count_surviving_pids_with(&[100, 200, 0], |_| false),
-            0
-        );
+    fn tracked_process_handles_deduplicates_and_counts_live_handles() {
         let self_pid = std::process::id();
-        assert_eq!(
-            count_surviving_pids_with(&[0, self_pid, self_pid], is_pid_running),
-            1
-        );
+        let mut tracked = TrackedProcessHandles::default();
+        tracked.track_pids(&[0, self_pid, self_pid]);
+        tracked.track_pids(&[self_pid]);
+        assert_eq!(tracked.handles.len(), 1);
+        assert_eq!(tracked.wait_and_count_surviving(Instant::now()), 1);
     }
 
     #[test]
-    fn bounded_pipe_collector_returns_captured_output_after_deadline() {
-        let (reader, mut writer) = io::pipe().expect("io::pipe");
-        let collector = PipeCollector::spawn(Some(reader), 1024);
-        writer
-            .write_all(b"partial output before hang")
-            .expect("write partial output");
-        writer.flush().expect("flush partial output");
+    fn resume_thread_until_running_handles_nested_suspend_and_cap() {
+        let mut seq = [3u32, 2, 1].into_iter();
+        let mut calls = 0usize;
+        let resumed = resume_thread_until_running(|| {
+            calls += 1;
+            Ok(seq.next().unwrap())
+        })
+        .expect("nested suspend count must unwind to running");
+        assert!(resumed);
+        assert_eq!(calls, 3);
 
-        let started = Instant::now();
-        let captured = collector.collect_until(started + Duration::from_millis(120));
-        let elapsed = started.elapsed();
+        assert!(!resume_thread_until_running(|| Ok(0)).expect("running thread returns false"));
 
-        assert_eq!(captured, "partial output before hang");
-        assert!(
-            elapsed < Duration::from_millis(1_000),
-            "collect_until must return promptly after deadline, took {elapsed:?}"
-        );
-        drop(writer);
+        let mut capped_calls = 0usize;
+        let err = resume_thread_until_running(|| {
+            capped_calls += 1;
+            Ok(2)
+        })
+        .expect_err("persistent suspend count must fail after attempt cap");
+        assert_eq!(capped_calls, MAX_THREAD_RESUME_ATTEMPTS);
+        assert!(err.contains("remained suspended"));
+    }
+
+    #[test]
+    fn resume_threads_with_accepts_single_resumed_and_ignores_transient_gone_threads() {
+        assert!(resume_threads_with(42, &[10, 20], |tid| match tid {
+            10 => ThreadResumeOutcome::Resumed,
+            20 => ThreadResumeOutcome::Gone,
+            _ => unreachable!(),
+        })
+        .is_ok());
+
+        assert!(resume_threads_with(42, &[10, 20], |tid| match tid {
+            10 => ThreadResumeOutcome::NotSuspended,
+            20 => ThreadResumeOutcome::Resumed,
+            _ => unreachable!(),
+        })
+        .is_ok());
+
+        assert!(resume_threads_with(42, &[10, 20], |tid| match tid {
+            10 => ThreadResumeOutcome::NotSuspended,
+            20 => ThreadResumeOutcome::Gone,
+            _ => unreachable!(),
+        })
+        .is_err());
     }
 }
