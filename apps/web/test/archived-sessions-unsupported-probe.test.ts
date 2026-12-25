@@ -443,4 +443,45 @@ describe('archivedSessionsStore — unsupported gateway endpoint probing', () =>
     expect(warnings).toEqual(['unsupported']);
     expect(getArchiveSyncCapability()).toMatchObject({ status: 'unsupported', localOnly: true });
   });
+
+  it('ignores stale in-flight archive sync 404 after clearPlatformTenantCaches() and same-scope re-login', async () => {
+    const origin = 'https://inflight-archive-gw.example.com';
+    const runners = [{ id: 'r1' }];
+    const oldWarnings: Array<ArchiveFailureKind | undefined> = [];
+    let rejectOld!: (err: unknown) => void;
+    let resolveNew!: (snap: { scope: string; revision: number; keys: string[] }) => void;
+    const sendOld = () => new Promise<{ scope: string; revision: number; keys: string[] }>((_resolve, reject) => {
+      rejectOld = reject;
+    });
+    let newCalls = 0;
+    const sendNew = () => {
+      newCalls += 1;
+      return new Promise<{ scope: string; revision: number; keys: string[] }>((resolve) => {
+        resolveNew = resolve;
+      });
+    };
+
+    await syncRemoteArchives({ scope: 'acct-alice', revision: 0, keys: [] }, runners, sendOld, (k) => oldWarnings.push(k), origin);
+    writeArchivedRemoteSessionKeys(new Set(['p:r1:old-1']));
+
+    // Reset tenant caches while the previous generation's archive patch is still in-flight.
+    clearPlatformTenantCaches();
+
+    // Re-login to the same logical scope and trigger a fresh archive write before the old patch rejects.
+    await syncRemoteArchives({ scope: 'acct-alice', revision: 0, keys: [] }, runners, sendNew, undefined, origin);
+    writeArchivedRemoteSessionKeys(new Set(['p:r1:new-1']));
+    expect(newCalls).toBe(1);
+
+    // Late 404 from the previous generation must not mark unsupported or fire warnings.
+    rejectOld(Object.assign(new Error('HTTP_404'), { status: 404, code: 'HTTP_404' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(getArchiveSyncCapability().status).toBe('unknown');
+    expect(oldWarnings).toEqual([]);
+
+    resolveNew({ scope: 'acct-alice', revision: 1, keys: ['p:r1:new-1'] });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(getArchiveSyncCapability().status).toBe('supported');
+  });
 });

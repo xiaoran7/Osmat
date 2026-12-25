@@ -19,6 +19,7 @@ const TENANT_LOCAL_STORAGE_KEYS: readonly string[] = [
   'osmat.v25.agenthub-snapshot-cache',
   'osmat.v25.stage-state',
   'osmat.v25.session-drafts',
+  'osmat.draft-sync-lru',
   'osmat.v26.remote-launch-agent',
   PLATFORM_PUSH_OWNER_STORAGE_KEY,
   ...Object.values(LS_PRODUCT_KEYS),
