@@ -220,26 +220,29 @@ internal class OnDeviceContextTools(
                 }
                 "recall" -> {
                     if (query.isEmpty()) return failure("query required")
+                    val allHistory = history()
+                    val toolCallNames = PcSessionContextSupport.buildToolCallNameIndex(allHistory)
                     buildJsonArray {
                         var matches = 0
-                        for (entry in history().asReversed()) {
-                            if (entry.role == "compaction" || entry.toolName == "context_checkpoint" || isMemoryManageToolName(entry.toolName)) continue
-                            if (!PcSessionContextSupport.isToolMessageVisibleForAccount(entry, activeAgentHubAccount)) continue
+                        for (entry in allHistory.asReversed()) {
+                            val resolvedToolName = PcSessionContextSupport.resolveStoredToolName(entry, toolCallNames)
+                            if (entry.role == "compaction" || resolvedToolName == "context_checkpoint" || isMemoryManageToolName(resolvedToolName)) continue
+                            if (!PcSessionContextSupport.isToolMessageVisibleForAccount(entry, activeAgentHubAccount, toolCallNames)) continue
                             val at = entry.content.indexOf(query, ignoreCase = true)
                             if (at < 0) continue
                             val isToolEntry = SessionStoreSupport.isToolRole(entry.role)
-                            val isRemotePcEntry = isToolEntry && PcSessionContextSupport.isRemotePcToolName(entry.toolName)
-                            val entryAccount = if (isRemotePcEntry) {
-                                activeAgentHubAccount?.takeIf { it.isConfigured }
+                            val isRemotePcEntry = isToolEntry && PcSessionContextSupport.isRemotePcToolName(resolvedToolName)
+                            val entryAccount = when {
+                                isRemotePcEntry -> activeAgentHubAccount?.takeIf { it.isConfigured }
                                     ?: PcSessionContextSupport.extractAccountScopeFromJson(entry.content)
-                            } else {
-                                null
+                                isToolEntry -> PcSessionContextSupport.extractAccountScopeFromJson(entry.content)
+                                else -> null
                             }
                             add(buildJsonObject {
                                 put("id", entry.entryId)
                                 put("role", entry.role)
-                                if (isToolEntry && entry.toolName.isNotBlank()) {
-                                    put("toolName", entry.toolName)
+                                if (isToolEntry && resolvedToolName.isNotBlank()) {
+                                    put("toolName", resolvedToolName)
                                 }
                                 if (entryAccount != null && entryAccount.isConfigured) {
                                     put(PcSessionContextSupport.PC_SESSION_ORIGIN_KEY, entryAccount.origin)

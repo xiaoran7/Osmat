@@ -287,7 +287,9 @@ internal object OnDeviceAgentHelpers {
                                 },
                             )
                         }
-                        !PcSessionContextSupport.isRemotePcToolName(resolvedName) -> out.add(msg)
+                        !PcSessionContextSupport.isRemotePcToolName(resolvedName) &&
+                            resolvedName.isNotEmpty() &&
+                            !PcSessionContextSupport.payloadHasMismatchedAccountTag(msg.content, activeAccount) -> out.add(msg)
                         else -> {
                             val visible = when {
                                 !activeAccount.isConfigured -> false

@@ -74,6 +74,49 @@ internal object PcSessionContextSupport {
     fun isContextCheckpointToolName(toolName: String?): Boolean =
         toolName?.trim()?.equals(CONTEXT_CHECKPOINT_TOOL_NAME, ignoreCase = true) == true
 
+    fun buildToolCallNameIndex(
+        messages: List<SecureConfigStore.StoredSessionMessage>,
+    ): Map<String, String> {
+        val index = HashMap<String, String>()
+        for (msg in messages) {
+            if (msg.toolCalls.isEmpty()) continue
+            for (tc in msg.toolCalls) {
+                val cid = tc.id.trim()
+                val name = tc.name.trim()
+                if (cid.isNotEmpty() && name.isNotEmpty()) index[cid] = name
+            }
+        }
+        return index
+    }
+
+    fun resolveStoredToolName(
+        msg: SecureConfigStore.StoredSessionMessage,
+        toolCallNames: Map<String, String> = emptyMap(),
+    ): String {
+        val direct = msg.toolName.trim()
+        if (direct.isNotEmpty()) return direct
+        val cid = msg.toolCallId.trim()
+        return if (cid.isNotEmpty()) toolCallNames[cid]?.trim().orEmpty() else ""
+    }
+
+    private fun hasAccountTag(obj: JsonObject): Boolean =
+        PC_SESSION_ORIGIN_KEY in obj || PC_SESSION_AUTH_FP_KEY in obj
+
+    fun payloadHasMismatchedAccountTag(
+        rawContent: String,
+        activeAccount: AgentHubAccountScope,
+    ): Boolean {
+        if (!rawContent.contains(PC_SESSION_ORIGIN_KEY) && !rawContent.contains(PC_SESSION_AUTH_FP_KEY)) return false
+        val parsed = runCatching { json.parseToJsonElement(rawContent) }.getOrNull() ?: return false
+        return when (parsed) {
+            is JsonObject -> hasAccountTag(parsed) && !pcSessionMatchesAccount(parsed, activeAccount)
+            is JsonArray -> parsed.any { elem ->
+                elem is JsonObject && hasAccountTag(elem) && !pcSessionMatchesAccount(elem, activeAccount)
+            }
+            else -> false
+        }
+    }
+
     fun extractAccountScopeFromJson(rawJson: String): AgentHubAccountScope? {
         val obj = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull() ?: return null
         val origin = HttpOriginGuard.extractNormalizedOrigin(obj[PC_SESSION_ORIGIN_KEY].strOrNull())
@@ -86,10 +129,9 @@ internal object PcSessionContextSupport {
         item: JsonObject,
         activeAccount: AgentHubAccountScope,
     ): Boolean {
-        val hasAccountTag = PC_SESSION_ORIGIN_KEY in item || PC_SESSION_AUTH_FP_KEY in item
         val itemToolName = item["toolName"].strOrNull()?.trim().orEmpty()
         val itemRole = item["role"].strOrNull()?.trim().orEmpty()
-        val requiresAccountMatch = hasAccountTag ||
+        val requiresAccountMatch = hasAccountTag(item) ||
             isRemotePcToolName(itemToolName) ||
             (SessionStoreSupport.isToolRole(itemRole) && itemToolName.isEmpty())
         if (!requiresAccountMatch) return true
@@ -139,8 +181,7 @@ internal object PcSessionContextSupport {
                 }
             }
             is JsonObject -> {
-                val hasAccountTag = PC_SESSION_ORIGIN_KEY in parsed || PC_SESSION_AUTH_FP_KEY in parsed
-                if (!hasAccountTag || pcSessionMatchesAccount(parsed, activeAccount)) {
+                if (!hasAccountTag(parsed) || pcSessionMatchesAccount(parsed, activeAccount)) {
                     SanitizedToolResult(rawContent, isError, redacted = false)
                 } else {
                     SanitizedToolResult(
@@ -163,30 +204,33 @@ internal object PcSessionContextSupport {
     fun visibleToolContentForAccount(
         msg: SecureConfigStore.StoredSessionMessage,
         activeAccount: AgentHubAccountScope?,
+        toolCallNames: Map<String, String> = emptyMap(),
     ): String? {
         if (!SessionStoreSupport.isToolRole(msg.role) || activeAccount == null) return msg.content
-        if (isRemotePcToolName(msg.toolName)) {
-            return if (isToolMessageVisibleForAccount(msg, activeAccount)) msg.content else null
-        }
-        if (isContextCheckpointToolName(msg.toolName)) {
+        val resolvedName = resolveStoredToolName(msg, toolCallNames)
+        if (isContextCheckpointToolName(resolvedName)) {
             val sanitized = sanitizeContextCheckpointContentForAccount(msg.content, msg.isError, activeAccount)
             return if (sanitized.fullyRedacted) null else sanitized.content
         }
-        return msg.content
+        return if (isToolMessageVisibleForAccount(msg, activeAccount, toolCallNames)) msg.content else null
     }
 
     fun isToolMessageVisibleForAccount(
         msg: SecureConfigStore.StoredSessionMessage,
         activeAccount: AgentHubAccountScope?,
+        toolCallNames: Map<String, String> = emptyMap(),
     ): Boolean {
         if (!SessionStoreSupport.isToolRole(msg.role) || activeAccount == null) return true
-        if (isContextCheckpointToolName(msg.toolName)) {
+        val resolvedName = resolveStoredToolName(msg, toolCallNames)
+        if (isContextCheckpointToolName(resolvedName)) {
             return !sanitizeContextCheckpointContentForAccount(msg.content, msg.isError, activeAccount).redacted
         }
-        if (!isRemotePcToolName(msg.toolName)) return true
-        if (!activeAccount.isConfigured) return false
-        val obj = runCatching { json.parseToJsonElement(msg.content) as? JsonObject }.getOrNull() ?: return false
-        return pcSessionMatchesAccount(obj, activeAccount)
+        if (isRemotePcToolName(resolvedName) || resolvedName.isEmpty()) {
+            if (!activeAccount.isConfigured) return false
+            val obj = runCatching { json.parseToJsonElement(msg.content) as? JsonObject }.getOrNull() ?: return false
+            return pcSessionMatchesAccount(obj, activeAccount)
+        }
+        return !payloadHasMismatchedAccountTag(msg.content, activeAccount)
     }
 
     fun redactedCrossAccountToolContent(toolName: String): String = buildJsonObject {

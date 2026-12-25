@@ -752,9 +752,10 @@ internal object SessionStoreSupport {
             val updatedIso = Instant.ofEpochMilli(record.updatedAt).toString()
             var matchedMessage = false
             var projectedByMsgIdx: Map<Int, String>? = null
+            val toolCallNames = if (activeAccount != null) PcSessionContextSupport.buildToolCallNameIndex(record.messages) else emptyMap()
             for (idx in record.messages.indices.reversed()) {
                 val msg = record.messages[idx]
-                val visibleContent = PcSessionContextSupport.visibleToolContentForAccount(msg, activeAccount) ?: continue
+                val visibleContent = PcSessionContextSupport.visibleToolContentForAccount(msg, activeAccount, toolCallNames) ?: continue
                 val body = when {
                     visibleContent.contains(clean, ignoreCase = true) -> visibleContent
                     extractEffectiveThinking(msg).contains(clean, ignoreCase = true) -> extractEffectiveThinking(msg)
