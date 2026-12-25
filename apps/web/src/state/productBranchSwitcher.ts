@@ -9,6 +9,7 @@ import type { MainPageId } from '../types/product';
 import { clearSessionRunUsage } from './ephemeralStores';
 import { branchProductSession, sortSessionsList, updateProductSession } from './productApiClient';
 import { captureGatewayScopeGuard, type GatewayScopeGuard } from './productGatewaySwitch';
+import { applyConfirmedSessionPatch } from './sessionPatchMerge';
 
 export type BranchCompletionDecision = 'discard' | 'merge-only' | 'merge-and-activate';
 
@@ -79,13 +80,7 @@ export function createBranchSwitcher(
         return;
       }
       clearSessionRunUsage(sid);
-      setSessions((prev) =>
-        prev.map((s) =>
-          s.sessionId === sid
-            ? { ...s, activeLeafId: leaf, ...(Array.isArray(updated.todos) ? { todos: updated.todos } : {}) }
-            : s,
-        ),
-      );
+      setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated, { fields: { activeLeafId: leaf }, syncTodos: true }));
       if (!hooks?.activeSessionIdRef || hooks.activeSessionIdRef.current === sid) {
         hooks?.setCompiledPrompt?.(null);
         void hooks?.refreshCompiledPrompt?.(false, leaf);
