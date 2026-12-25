@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { estimateTextTokens, type PersistentChatSession, type SessionTreeEntry, type SkillDocument } from '@osmat/protocol';
 import { appendLiveEntry, getSessionActiveBranchEntries, mergeStreamingSessionHistory } from '../src/state/productSessionTree';
-import { createBranchSwitcher, resolveBootstrapLocalSession } from '../src/state/useProductStoreAux';
+import { createBranchSwitcher, registerWakeFreshnessListeners, resolveBootstrapLocalSession } from '../src/state/useProductStoreAux';
 import {
   fetchCheckpointDiffs, fetchProductBootstrap, fetchProductSession, loadSkillForEdit, patchProductSkill,
 } from '../src/state/productApiClient';
@@ -328,6 +328,193 @@ it('restores pending local session across browser-local retry, loads history, an
     store = renderStore();
     expect(store.activeSessionId).toBe('');
     expect(store.persistedLocalSessionId).toBeNull();
+  } finally {
+    vi.doUnmock('react');
+    vi.resetModules();
+  }
+});
+
+it('gates wake freshness listeners until live bootstrap completes', async () => {
+  const winListeners = new Map<string, Set<(ev?: Event) => void>>();
+  const docListeners = new Map<string, Set<(ev?: Event) => void>>();
+  vi.stubGlobal('window', {
+    location: { origin: 'http://127.0.0.1:4390', hostname: '127.0.0.1', port: '4390', pathname: '/', search: '', hash: '' },
+    addEventListener: (type: string, fn: (ev?: Event) => void) => {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type)!.add(fn);
+    },
+    removeEventListener: (type: string, fn: (ev?: Event) => void) => { winListeners.get(type)?.delete(fn); },
+  });
+  vi.stubGlobal('document', {
+    visibilityState: 'visible',
+    addEventListener: (type: string, fn: (ev?: Event) => void) => {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type)!.add(fn);
+    },
+    removeEventListener: (type: string, fn: (ev?: Event) => void) => { docListeners.get(type)?.delete(fn); },
+  });
+
+  const fetchSpy = vi.fn(async () => Response.json({ ok: true, sessions: [chatSession('sess-wake')] }));
+  vi.stubGlobal('fetch', fetchSpy);
+  const reattach = vi.fn(async () => false);
+  const loadHistory = vi.fn(async () => {});
+  const sessionsRef = { current: [chatSession('sess-wake')] };
+
+  const disposeBefore = registerWakeFreshnessListeners({
+    connectionMode: 'server-hub',
+    bootstrapped: false,
+    sessionsRef,
+    activeSessionIdRef: { current: 'sess-wake' },
+    streamingRunRef: { current: null },
+    startingRunRef: { current: false },
+    deletedSessionIdsRef: { current: new Set<string>() },
+    setSessions: () => {},
+    reattachActiveSessionRun: reattach,
+    loadHistory,
+  });
+
+  expect(winListeners.get('focus')?.size ?? 0).toBe(0);
+  expect(winListeners.get('online')?.size ?? 0).toBe(0);
+  expect(docListeners.get('visibilitychange')?.size ?? 0).toBe(0);
+  expect(fetchSpy).not.toHaveBeenCalled();
+  expect(reattach).not.toHaveBeenCalled();
+  expect(loadHistory).not.toHaveBeenCalled();
+  disposeBefore();
+
+  const disposeAfter = registerWakeFreshnessListeners({
+    connectionMode: 'server-hub',
+    bootstrapped: true,
+    sessionsRef,
+    activeSessionIdRef: { current: 'sess-wake' },
+    streamingRunRef: { current: null },
+    startingRunRef: { current: false },
+    deletedSessionIdsRef: { current: new Set<string>() },
+    setSessions: () => {},
+    reattachActiveSessionRun: reattach,
+    loadHistory,
+  });
+  for (const fn of winListeners.get('focus') ?? []) fn({ type: 'focus' } as Event);
+  await new Promise((r) => setTimeout(r, 10));
+  expect(fetchSpy).toHaveBeenCalledTimes(1);
+  expect(reattach).toHaveBeenCalledWith('sess-wake');
+  expect(loadHistory).toHaveBeenCalledWith('sess-wake');
+  disposeAfter();
+});
+
+it('automatically retries a failed cold-start session load once live bootstrap succeeds', async () => {
+  vi.resetModules();
+  const storageMap = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => storageMap.get(k) ?? null,
+    setItem: (k: string, v: string) => { storageMap.set(k, v); },
+    removeItem: (k: string) => { storageMap.delete(k); },
+    clear: () => { storageMap.clear(); },
+  };
+  vi.stubGlobal('localStorage', mockStorage);
+  vi.stubGlobal('window', {
+    location: { origin: 'http://localhost:4390', href: 'http://localhost:4390/', search: '', pathname: '/' },
+    localStorage: mockStorage,
+    sessionStorage: mockStorage,
+    matchMedia: () => ({ matches: false }),
+    requestAnimationFrame: () => 0,
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  });
+
+  const cachedSession = chatSession('sess-cold-1');
+  const hydratedSession = chatSession('sess-cold-1', { entries: [entry('e-rec', null, 'user')] });
+  let hubReady = false;
+  let sessionFetchCalls = 0;
+
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+    const url = String(input);
+    if (url.includes('/v1/sessions/sess-cold-1')) {
+      sessionFetchCalls += 1;
+      if (!hubReady) return Response.json({ ok: false, error: 'starting' }, { status: 503 });
+      return Response.json({ ok: true, session: hydratedSession });
+    }
+    if (url.includes('/v1/product/bootstrap')) {
+      return Response.json({ ok: true, sessions: [cachedSession], memory: {}, skills: [], settings: {}, models: [], agents: [], workspaces: [] });
+    }
+    if (url.includes('/v1/runs/active')) return Response.json({ ok: true, runs: [] });
+    return Response.json({ ok: true });
+  }));
+
+  const stateSlots: unknown[] = [];
+  const refSlots: Array<{ current: unknown }> = [];
+  let stateIdx = 0;
+  let refIdx = 0;
+  vi.doMock('react', async () => {
+    const actual = await vi.importActual<typeof import('react')>('react');
+    return {
+      ...actual,
+      useState: <T,>(initial: T | (() => T)) => {
+        const i = stateIdx++;
+        if (!(i in stateSlots)) stateSlots[i] = typeof initial === 'function' ? (initial as () => T)() : initial;
+        const setter = (next: T | ((prev: T) => T)) => {
+          stateSlots[i] = typeof next === 'function' ? (next as (prev: T) => T)(stateSlots[i] as T) : next;
+        };
+        return [stateSlots[i] as T, setter] as const;
+      },
+      useRef: <T,>(initial: T) => {
+        const i = refIdx++;
+        if (!(i in refSlots)) refSlots[i] = { current: initial };
+        return refSlots[i] as { current: T };
+      },
+      useCallback: <T extends (...args: never[]) => unknown>(fn: T) => fn,
+      useMemo: <T,>(fn: () => T) => fn(),
+      useEffect: () => {},
+      useLayoutEffect: () => {},
+    };
+  });
+
+  try {
+    const { BOOTSTRAP_SWR_KEY, LS_PRODUCT_KEYS, resolveBootstrapSwrScopeKey } = await import('../src/state/productAndroidBridge');
+    mockStorage.setItem(BOOTSTRAP_SWR_KEY, JSON.stringify({
+      cachedAt: Date.now(),
+      scopeKey: resolveBootstrapSwrScopeKey(),
+      serverVersion: '2.10.9',
+      connectionMode: 'server-hub',
+      connectionLabel: '本机服务已就绪',
+      hubOrigin: 'http://localhost:4390',
+      androidOrigin: null,
+      sessions: [cachedSession],
+      settings: {},
+    }));
+
+    const { useProductStore } = await import('../src/state/useProductStore');
+    const renderStore = (): OsmatProductStore => {
+      stateIdx = 0;
+      refIdx = 0;
+      return useProductStore();
+    };
+
+    // Cold-start SWR hydrates session list and primes activeConn before live bootstrap
+    let store = renderStore();
+    expect(store.connectionMode).toBe('server-hub');
+    expect(store.bootstrapped).toBe(false);
+    expect(store.sessions.map((s) => s.sessionId)).toEqual(['sess-cold-1']);
+
+    // User clicks cached session while hub is still starting -> load fails cleanly without local writes
+    store.selectSession('sess-cold-1');
+    await new Promise((r) => setTimeout(r, 10));
+    store = renderStore();
+    expect(sessionFetchCalls).toBe(1);
+    expect(store.activeSessionId).toBe('sess-cold-1');
+    expect(store.sessionHistory).toBe('failed');
+    expect(mockStorage.getItem(LS_PRODUCT_KEYS.sessions)).toBeNull();
+
+    // Live bootstrap settles -> automatically retries loadHistory and recovers transcript
+    hubReady = true;
+    await store.refreshBootstrap();
+    await new Promise((r) => setTimeout(r, 10));
+    store = renderStore();
+    expect(sessionFetchCalls).toBe(2);
+    expect(store.bootstrapped).toBe(true);
+    expect(store.sessionHistory).toBeUndefined();
+    expect(store.sessions.find((s) => s.sessionId === 'sess-cold-1')?.entries.map((e) => e.id)).toEqual(['e-rec']);
   } finally {
     vi.doUnmock('react');
     vi.resetModules();
