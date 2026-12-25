@@ -44,18 +44,26 @@ export async function sampleNodeCpuUsagePct(
   delayMs = 150,
   readCpus: typeof cpus = cpus,
 ): Promise<number | null> {
-  const snap = () => {
-    let idle = 0;
-    let total = 0;
-    for (const c of readCpus()) {
-      idle += c.times.idle;
-      total += c.times.user + c.times.nice + c.times.sys + c.times.irq + c.times.idle;
+  const snap = (): { idle: number; total: number } | null => {
+    try {
+      const list = readCpus();
+      if (!Array.isArray(list) || list.length === 0) return null;
+      let idle = 0;
+      let total = 0;
+      for (const c of list) {
+        idle += c.times.idle;
+        total += c.times.user + c.times.nice + c.times.sys + c.times.irq + c.times.idle;
+      }
+      return { idle, total };
+    } catch {
+      return null;
     }
-    return { idle, total };
   };
   const a = snap();
+  if (!a) return null;
   await new Promise((r) => setTimeout(r, delayMs));
   const b = snap();
+  if (!b) return null;
   const dTotal = Math.max(0, b.total - a.total);
   const dIdle = Math.max(0, b.idle - a.idle);
   if (dTotal === 0) return null;
@@ -74,8 +82,9 @@ export function sampleNodeDisk(readStatfs: typeof statfsSync = statfsSync): Devi
     if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
       return { mount, totalBytes: null, freeBytes: null, usedBytes: null, usedPct: null };
     }
-    const rawFree = Number(st.bavail ?? st.bfree ?? 0) * bsize;
-    const freeBytes = Number.isFinite(rawFree) ? Math.max(0, Math.min(totalBytes, rawFree)) : null;
+    const rawBlocks = st.bavail ?? st.bfree;
+    const rawFree = rawBlocks === undefined || rawBlocks === null ? Number.NaN : Number(rawBlocks) * bsize;
+    const freeBytes = Number.isFinite(rawFree) && rawFree >= 0 ? Math.min(totalBytes, rawFree) : null;
     const usedBytes = freeBytes !== null ? Math.max(0, totalBytes - freeBytes) : null;
     const usedPct = usedBytes !== null ? round1((usedBytes / totalBytes) * 100) : null;
     return { mount, totalBytes, freeBytes, usedBytes, usedPct };
@@ -88,12 +97,22 @@ function sampleNodeMemory(
   readTotalMem: typeof totalmem = totalmem,
   readFreeMem: typeof freemem = freemem,
 ): DeviceMemoryTelemetry {
-  const totalMem = readTotalMem();
+  let totalMem: number;
+  try {
+    totalMem = readTotalMem();
+  } catch {
+    return { totalBytes: null, availableBytes: null, usedBytes: null, usedPct: null };
+  }
   if (!Number.isFinite(totalMem) || totalMem <= 0) {
     return { totalBytes: null, availableBytes: null, usedBytes: null, usedPct: null };
   }
-  const rawFree = readFreeMem();
-  const availMem = Number.isFinite(rawFree) ? Math.max(0, Math.min(rawFree, totalMem)) : null;
+  let rawFree: number;
+  try {
+    rawFree = readFreeMem();
+  } catch {
+    return { totalBytes: totalMem, availableBytes: null, usedBytes: null, usedPct: null };
+  }
+  const availMem = Number.isFinite(rawFree) && rawFree >= 0 ? Math.min(rawFree, totalMem) : null;
   const usedMem = availMem !== null ? Math.max(0, totalMem - availMem) : null;
   const usedPct = usedMem !== null ? round1((usedMem / totalMem) * 100) : null;
   return { totalBytes: totalMem, availableBytes: availMem, usedBytes: usedMem, usedPct };
@@ -370,8 +389,14 @@ export class DesktopSystemTelemetryService {
     }
 
     const readCpus = this.probes?.cpus ?? cpus;
-    const cpuList = readCpus();
-    const cpuUsagePct = await sampleNodeCpuUsagePct(140, readCpus);
+    let cpuList: ReturnType<typeof cpus> = [];
+    try {
+      const raw = readCpus();
+      if (Array.isArray(raw)) cpuList = raw;
+    } catch {
+      cpuList = [];
+    }
+    const cpuUsagePct = cpuList.length > 0 ? await sampleNodeCpuUsagePct(140, readCpus) : null;
     const memory = sampleNodeMemory(this.probes?.totalmem ?? totalmem, this.probes?.freemem ?? freemem);
     const disk = sampleNodeDisk(this.probes?.statfsSync ?? statfsSync);
     const power = sampleLinuxPower(this.probes?.powerSupplyDir);
