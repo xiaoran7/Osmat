@@ -484,6 +484,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       const abortedAfterProbe = wasAborted || manualAbortedRef.current || abortCtrl.signal.aborted || deletedSessionIdsRef.current.has(cleanId);
       const keepActiveState = !sawTerminal && !abortedAfterProbe && (probeFailed || Boolean(stillActive));
       if (!keepActiveState) processor.finalizeTail();
+      else processor.cancelPendingDelta();
       if (myEpoch === runEpochRef.current) {
         streamingRunRef.current = null;
         runAbortRef.current = null;

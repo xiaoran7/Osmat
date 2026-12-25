@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `reattachActiveSessionRun` 非终态断流（`keepActiveState` 为真）时未取消流式处理器挂起 `requestAnimationFrame` 导致过期 `streamingDeltaSnapshot` 在下一帧复活并污染 `ComposerContextRing` 实时 token 估算的问题：`productRunStreamProcessor.ts` 在 `flushStreamDelta()` 守卫 `streamingRunRef.current?.sessionId === ctx.sid` 并新增 `cancelPendingDelta()`，`productRunActions.ts` 在 `keepActiveState` 分支调用 `processor.cancelPendingDelta()`，同时保持未完成消息不落盘、队列暂停与 `pendingApproval` 保留契约不变，并补充跨模块 Vitest 回归测试（`apps/web/test/reattach-terminal-contract.test.ts`）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
