@@ -7,6 +7,10 @@
 ## [Unreleased]
 
 - 加固技能仓库安装器的防 SSRF 与错误脱敏边界（`apps/server/src/skill-installer.ts`、`apps/server/src/ssrf-fetch.ts`）：导出 `verifyResolvedDnsIsPublic`，在 `normalizeSkillRepo` 中调用 `validateSafePublicUrl` 拒绝回环、RFC1918、链路本地、CGNAT/Tailnet 及 `.local`/`.localhost`/`.internal` 地址；在 `withClone` 与 `latestCommits` 调用 `git` 前对 `https:` 目标执行 DNS 公网解析预检（保留测试专用 `file://` 覆盖）；在 `SkillInstaller.git` 启用 `-c http.followRedirects=false` 阻断 HTTP 重定向；移除 `withClone` 面向客户端的原始 `git` stderr 回显（保留缺失 Git 的 `ENOENT` 提示并在服务端记录日志），补充回归测试。
+
+## [2.11.1] - 2026-12-25
+
+- 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
