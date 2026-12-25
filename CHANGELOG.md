@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 补齐 `apps/web/public/manifest.webmanifest` 图标声明（新增 `/icons/osma-icon-192.png` `192x192` `any maskable` 与 `/icons/osma-icon-64.png` `64x64`，恢复 Chromium PWA 可安装性），并将 `apps/web/index.html` 的 `rel="icon"` 指向 `./icons/osma-icon-64.png`（网关构建自动改写为 `/icons/osma-icon-64.png` 兼容 `/verify-email`/`/reset-password` 等子路由）、`PlatformGatewayShell` 瞬态 `BootSkeleton` 改用内联 SVG `BrandLogo`（`variant="mono"`），消除冷启动重复拉取 `osma-icon-128.png` 并将无缓存首屏传输量压低至 600 KB 以内，同步在 `apps/web/test/gateway-asset-preload.test.ts` 补充清单与图标契约测试。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
