@@ -400,7 +400,9 @@ export function useProductStore(options?: {
 
   const activeSession = useMemo(() => sessions.find((s) => s.sessionId === activeSessionId) ?? null, [sessions, activeSessionId]);
   const { compiledPrompt, setCompiledPrompt, promptCompileSeqRef, refreshCompiledPrompt, resetCompiledPrompt } = useCompiledPromptSync({
-    bootstrapped, activeSessionId, activeLeafId: activeSession?.activeLeafId, sessionsRef,
+    bootstrapped, activeSessionId, activeLeafId: activeSession?.activeLeafId,
+    isActiveSessionRunning: Boolean(activeSessionId && streamingRun?.sessionId === activeSessionId),
+    sessionsRef,
     selectedModelId, strengthProfile, selectedWorkspacePath, harnessMode, executionPlane,
     startInstruction: settings.startInstruction, memory, skills, hostCapabilities, models,
     refreshCompiledPromptRef,
@@ -544,7 +546,7 @@ export function useProductStore(options?: {
     setSessions, setStreamingRun, setLastRunAborted, setQueuedBySession, setCheckpoints,
     setCompiledPrompt, setActiveSessionId, enqueuePrompt, removeQueuedPrompt, pushToast, refreshAgentHub,
     onOpenModelSettings: openModelSettings,
-    refreshBootstrap, activeSessionIdRef, sessionsRef, streamingRunRef, queuedBySessionRef,
+    refreshBootstrap, activeSessionIdRef, promptCompileSeqRef, sessionsRef, streamingRunRef, queuedBySessionRef,
     runAbortRef, manualAbortedRef, startingRunRef, runEpochRef, activeRunSettledRef,
     deletedSessionIdsRef, sendPromptRef,
   });
