@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android WebView 前台运行时跨会话提醒（如前台查看会话 A 时后台会话 B 的审批或回复完成）被整应用焦点门控吞掉横幅与直达跳转、仅播放提示音的问题：`dispatchOsmatNotification`（`apps/web/src/state/notificationsBridge.ts`）在携带非空 `meta.sessionId` 且存在 `OsmatAndroidBridge` 时直接委托 `bridge.postAlertNotification(title, body, sessionId)`，由原生 `OsmatNotificationHelper.postAlertNotification` 按 `isSessionInForeground(cleanSessionId)` 执行会话级门控并保留 `osmat_alerts_v3` 横幅与 `EXTRA_SESSION_ID` 跳转；无 `meta.sessionId` 的 Android 提醒、桌面 Tauri、Web 浏览器及 `nativeAlreadyHandlesAlert=true` 路径保持原语义，并在旧版两参桥接前台抛错时安全回退 `playAlertSound()`。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
