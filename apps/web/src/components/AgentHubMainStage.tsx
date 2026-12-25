@@ -318,10 +318,12 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     if (latestActionRef.current.retryBlocked) return;
     setSubmission(count => count + 1);
     const { agentHub: hub, draftScopeKey: originScopeKey } = latestActionRef.current;
-    const promptText = hub.activeItems.find((item) => item.optimisticId === optId)?.text;
+    const optItem = hub.activeItems.find((item) => item.optimisticId === optId);
+    const promptText = optItem?.optimisticRawText ?? optItem?.text ?? '';
+    const attachments = optItem?.optimisticAttachments;
     void hub.retryOptimisticPrompt(optId).then((accepted) => {
-      if (accepted && promptText) {
-        composerDraftHandoffRef.current?.clearIfMatches?.(promptText, originScopeKey);
+      if (accepted && (promptText || attachments?.length)) {
+        composerDraftHandoffRef.current?.clearIfMatches?.(promptText, originScopeKey, attachments);
       }
     });
   }, []);
@@ -604,6 +606,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                             timestampLabel={timestampLabel || undefined}
                             showTimestamp={showTimestamps}
                             isStreaming={streaming && block === lastBlock}
+                            isMobile={isMobile}
                             isEn={isEn}
                             showReasoning={showReasoning}
                             isContinuation={isContinuationAssistant}
@@ -703,7 +706,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
           })}
         </div>
         <AgentHubComposerDock
-          key={`${agentHub.endpointKey ?? '0'}:${session.runnerId}:${session.hubSessionId}`}
+          key={`${agentHub.endpointKey ?? '0'}:${draftScopeKey}`}
           agentHub={agentHub}
           session={session}
           sessionScopeKey={draftScopeKey}

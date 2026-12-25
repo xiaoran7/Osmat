@@ -6,7 +6,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { composerKey } from './composerPreferences';
-import { safeSetStorage } from '../utils/experienceContinuity';
+import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT, safeSetStorage } from '../utils/experienceContinuity';
 import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import type {
   CompiledSystemPrompt,
@@ -63,6 +63,7 @@ import { getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './bootst
 import { fetchProductSkills } from './productSkillsApi';
 import { createBranchSwitcher, type BranchSwitcherHooks } from './productBranchSwitcher';
 import { createProductSkillMutations } from './productSkillMutations';
+import { useProductCommandsState } from './productCommandsApi';
 import { pruneCachedSessionEntries, recordHydratedSession } from './productSessionTree';
 
 export { createBranchSwitcher, pruneCachedSessionEntries, recordHydratedSession, type BranchSwitcherHooks };
@@ -230,11 +231,15 @@ export function upsertDeduplicatedToast(
 export function mergeBootstrapSessionsPreservingEntries(
   prev: PersistentChatSession[],
   incoming: PersistentChatSession[],
+  deletedSessionIds?: ReadonlySet<string>,
 ): PersistentChatSession[] {
-  if (prev.length === 0) return incoming;
+  const filteredIncoming = deletedSessionIds && deletedSessionIds.size > 0
+    ? incoming.filter((s) => !deletedSessionIds.has(s.sessionId))
+    : incoming;
+  if (prev.length === 0) return filteredIncoming;
   const prevById = new Map(prev.map((s) => [s.sessionId, s]));
-  let anyChanged = prev.length !== incoming.length;
-  const merged = incoming.map((item, idx) => {
+  let anyChanged = prev.length !== filteredIncoming.length;
+  const merged = filteredIncoming.map((item, idx) => {
     const existing = prevById.get(item.sessionId);
     const canPreserveEntries =
       item.entries.length === 0 &&
@@ -307,6 +312,7 @@ export function shouldReloadActiveSessionOnWake(
 
 export function registerWakeFreshnessListeners(params: {
   connectionMode: ConnectionRuntimeMode;
+  bootstrapped?: boolean;
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
   activeSessionIdRef: MutableRefObject<string>;
   streamingRunRef: MutableRefObject<unknown>;
@@ -316,7 +322,11 @@ export function registerWakeFreshnessListeners(params: {
   reattachActiveSessionRun: (sessionId: string) => Promise<boolean>;
   loadHistory: (sessionId: string) => Promise<unknown>;
 }): () => void {
-  if (typeof window === 'undefined' || (params.connectionMode !== 'server-hub' && params.connectionMode !== 'android-standalone')) {
+  if (
+    typeof window === 'undefined'
+    || params.bootstrapped === false
+    || (params.connectionMode !== 'server-hub' && params.connectionMode !== 'android-standalone')
+  ) {
     return () => {};
   }
   let refreshing = false;
@@ -324,8 +334,9 @@ export function registerWakeFreshnessListeners(params: {
   let lastWakeAt = 0;
   const onWake = (ev?: Event) => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (ev?.type === OSMAT_POWER_RESUMED_EVENT && !isBrowserOnline()) return;
     const now = Date.now();
-    if (ev?.type !== 'online' && now - lastWakeAt < 1_000) return;
+    if (ev?.type !== 'online' && ev?.type !== OSMAT_POWER_RESUMED_EVENT && now - lastWakeAt < 1_000) return;
     lastWakeAt = now;
     const sid = params.activeSessionIdRef.current;
     const reattachPromise = sid && !params.streamingRunRef.current
@@ -341,7 +352,7 @@ export function registerWakeFreshnessListeners(params: {
         if (disposed) return;
         if (rows) {
           params.setSessions((prev) => (prev === before && !params.streamingRunRef.current
-            ? mergeBootstrapSessionsPreservingEntries(prev, rows)
+            ? mergeBootstrapSessionsPreservingEntries(prev, rows, params.deletedSessionIdsRef.current)
             : prev));
         }
         const attached = await reattachPromise;
@@ -358,12 +369,14 @@ export function registerWakeFreshnessListeners(params: {
   const timer = params.connectionMode === 'server-hub' ? setInterval(onWake, 30_000) : undefined;
   window.addEventListener('focus', onWake);
   window.addEventListener('online', onWake);
+  window.addEventListener(OSMAT_POWER_RESUMED_EVENT, onWake);
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onWake);
   return () => {
     disposed = true;
     clearInterval(timer);
     window.removeEventListener('focus', onWake);
     window.removeEventListener('online', onWake);
+    window.removeEventListener(OSMAT_POWER_RESUMED_EVENT, onWake);
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onWake);
   };
 }
@@ -535,6 +548,9 @@ export function useProductStoreAux(params: {
     [pushToast],
   );
   const { toggleSkill, createSkill, patchSkill, deleteSkill, reconcileSkills } = skillMutations;
+  const { commands, refreshCommands, createCommand, patchCommand, deleteCommand } = useProductCommandsState({
+    connectionMode, selectedWorkspacePath, bootstrapSeq, pushToast,
+  });
 
   useEffect(() => {
     skillMutations.syncScope();
@@ -657,6 +673,7 @@ export function useProductStoreAux(params: {
     agents, setAgents, workspaces, setWorkspaces, switchSessionBranchLeaf,
     refreshAgentHub, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
     memory, setMemory, mutateMemory, skills, setSkills, skillsSyncSeqRef, connectionModeRef, reconcileSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
+    commands, refreshCommands, createCommand, patchCommand, deleteCommand,
     terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
     commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat,
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,

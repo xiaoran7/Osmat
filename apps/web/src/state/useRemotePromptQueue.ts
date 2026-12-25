@@ -10,6 +10,7 @@ import { isTerminalExecutionState } from '../lib/agenthubSessionTree';
 import type { SendRemotePromptOptions } from './useAgentHubActions';
 import type { OptimisticRemotePrompt } from './agentHubFsm';
 import { rememberSentImages } from './remotePromptImages';
+import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT } from '../utils/experienceContinuity';
 
 export type RemoteDraft = Pick<SendRemotePromptOptions, 'attachments' | 'model' | 'effort' | 'permissionMode'> & { prompt: string };
 type Target = Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'>;
@@ -395,14 +396,17 @@ export function useRemotePromptQueue(
   useEffect(() => {
     if (!ready || !path) return;
     const refresh = () => { if (!document.hidden) void request({ action: 'list' }); };
+    const onPowerResumed = () => { if (isBrowserOnline()) refresh(); };
     refresh();
     const timer = window.setInterval(refresh, items.length ? 3500 : 18000);
     document.addEventListener('visibilitychange', refresh);
     window.addEventListener('online', refresh);
+    window.addEventListener(OSMAT_POWER_RESUMED_EVENT, onPowerResumed);
     return () => {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', refresh);
       window.removeEventListener('online', refresh);
+      window.removeEventListener(OSMAT_POWER_RESUMED_EVENT, onPowerResumed);
     };
   }, [idle, items.length, online, path, ready, request]);
   const enqueue = useCallback(async (draft: RemoteDraft) => {

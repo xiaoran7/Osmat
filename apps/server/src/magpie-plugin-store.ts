@@ -180,7 +180,7 @@ export class MagpiePluginStore {
     );
 
     let apiKey =
-      override?.reusePrimaryEndpoint === true
+      effectiveReusePrimary
         ? ''
         : storedCredsMatchOrigin
           ? this.config.apiKey.trim()
@@ -190,7 +190,7 @@ export class MagpiePluginStore {
         apiKey = primary.upstreamApiKey.trim();
       }
     }
-    if (!apiKey && override?.reusePrimaryEndpoint === true && storedCredsMatchOrigin) {
+    if (!apiKey && effectiveReusePrimary && storedCredsMatchOrigin) {
       apiKey = this.config.apiKey.trim();
     }
 
@@ -242,7 +242,8 @@ export class MagpiePluginStore {
     const cleanApiKey =
       rawApiKey && !isMaskedApiKeyPlaceholder(rawApiKey, maskSecretKey(this.config.apiKey)) ? rawApiKey : '';
     let nextApiKey = this.config.apiKey;
-    if (patch.clearApiKey || (clearStaleCreds && !cleanApiKey)) {
+    const enablingReusePrimary = nextReusePrimary && !this.config.reusePrimaryEndpoint;
+    if (patch.clearApiKey || ((clearStaleCreds || enablingReusePrimary) && !cleanApiKey)) {
       nextApiKey = '';
     } else if (cleanApiKey) {
       nextApiKey = cleanApiKey;

@@ -10,8 +10,7 @@ import { resolve } from 'node:path';
 import type {
   EmbeddedAgentDescriptor, ExecutionPlane, HarnessMode, MemoryTargetFile, ModelStrengthProfile, WireStreamFn,
 } from '@osmat/protocol';
-import { sessionBranch } from '@osmat/harness';
-import { estimateTextTokens, isReasoningEffort } from '@osmat/protocol';
+import { estimateTextTokens, isReasoningEffort, projectActiveBranchEntries } from '@osmat/protocol';
 import type { AdbCommandRunner } from './android-apk-inspector.js';
 import type { CollabRuntime } from './routes-collab.js';
 import type { CrossDeviceBridge } from './cross-device-bridge.js';
@@ -28,7 +27,8 @@ import { MAX_PROFILES, parseModelProfilesPatchFromBody } from './model-provider-
 import { handleModelProbeRoute } from './routes-product-models.js';
 import { handleWorkspaceDreams } from './routes-workspace-dreams.js';
 import { handleProductSkillsRoute } from './routes-skills.js';
-import { openOsmatHomeInExplorer, resolveDefaultOsmatHomeDir } from './osmat-home.js';
+import { handleProductCommandsRoute } from './routes-commands.js';
+import { openOsmatHomeInExplorer, resolveDefaultOsmatHomeDir, serializeOsmatHomeMetadata } from './osmat-home.js';
 import { connectLocalIntegration, discoverLocalIntegrations } from './local-integrations.js';
 import { getOrCreateWorkspaceOps, handleProductRuntimeRoute, probeHostCapabilities } from './routes-product-runtime.js';
 import { handleLocalMcpRoute } from './routes-local-mcp.js';
@@ -39,6 +39,7 @@ import {
   invalidateMagpieDiscoveryCache,
   isMaskedApiKeyPlaceholder,
   readJsonBody,
+  resolveEffectiveUpstreamBase,
   sendJson,
 } from './routes-v2.js';
 import { handleSkillSourcesRoute } from './routes-skill-sources.js';
@@ -135,14 +136,16 @@ export async function handleOsmatProductRoute(
         useCache: !forceRefresh,
         allowStale: !forceRefresh,
         timeoutMs: fastMode ? 800 : 3_500,
+        extraHeaders: options.magpiePluginStore?.modelHeaders(resolveEffectiveUpstreamBase(effectiveMagpieUrl)),
       }),
       probeHostCapabilities(fastMode ? { ...options, skipAdbProbe: true } : options),
       options.workspaceBrowser ? options.workspaceBrowser.listWorkspaces() : Promise.resolve([]),
       productStore.syncDiskSkillsIfStaleAsync(forceRefresh),
     ]);
     const wsSig = workspaces.map((w) => w.path).join('|');
+    const modelsSig = discovery.models.map((m) => m.id).join('|');
     const dynHash = createHash('sha256')
-      .update(`${discovery.errorCode ?? ''}\0${discovery.endpoint ?? ''}\0${hostCapabilities.gitBranch ?? ''}\0${wsSig}`)
+      .update(`${discovery.errorCode ?? ''}\0${discovery.endpoint ?? ''}\0${modelsSig}\0${hostCapabilities.gitBranch ?? ''}\0${wsSig}`)
       .digest('hex')
       .slice(0, 16);
     const { cache, bootNonce } = getProductResponseCache(productStore);
@@ -166,49 +169,15 @@ export async function handleOsmatProductRoute(
       magpieDiscovery: summaryMode ? { ...discovery, models: undefined } : discovery,
       agents: [getBuiltinOsmatAgent()],
       workspaces,
-      osmatHome: productStore.osmatHome
-        ? {
-            rootDir: productStore.osmatHome.rootDir,
-            configFile: productStore.osmatHome.configFile,
-            memoryDir: productStore.osmatHome.memoryDir,
-            skillsDir: productStore.osmatHome.skillsDir,
-            memoryPrivacy: productStore.osmatHome.memoryPrivacy,
-            initialized: productStore.osmatHome.initialized,
-          }
-        : {
-            rootDir: resolveDefaultOsmatHomeDir(),
-            configFile: `${resolveDefaultOsmatHomeDir()}/config.json`,
-            memoryDir: `${resolveDefaultOsmatHomeDir()}/memory`,
-            skillsDir: `${resolveDefaultOsmatHomeDir()}/skills`,
-            memoryPrivacy: 'file-only' as const,
-            initialized: false,
-          },
+      osmatHome: serializeOsmatHomeMetadata(productStore.osmatHome),
     }));
     return true;
   }
 
   if (method === 'GET' && pathname === '/v1/osmat-home') {
-    const layout = productStore.osmatHome;
-    const fallbackRoot = resolveDefaultOsmatHomeDir();
     sendJson(res, 200, {
       ok: true,
-      osmatHome: layout
-        ? {
-            rootDir: layout.rootDir,
-            configFile: layout.configFile,
-            memoryDir: layout.memoryDir,
-            skillsDir: layout.skillsDir,
-            memoryPrivacy: layout.memoryPrivacy,
-            initialized: layout.initialized,
-          }
-        : {
-            rootDir: fallbackRoot,
-            configFile: `${fallbackRoot}/config.json`,
-            memoryDir: `${fallbackRoot}/memory`,
-            skillsDir: `${fallbackRoot}/skills`,
-            memoryPrivacy: 'file-only' as const,
-            initialized: false,
-          },
+      osmatHome: serializeOsmatHomeMetadata(productStore.osmatHome),
     });
     return true;
   }
@@ -475,8 +444,7 @@ export async function handleOsmatProductRoute(
       cache.send(req, res, cacheKey, etag, () => {
         const session = productStore.getSession(sid)!;
         if (!activeBranchOnly) return { ok: true, session };
-        const leaf = session.activeLeafId === undefined ? session.entries.at(-1)?.id ?? null : session.activeLeafId;
-        return { ok: true, session: { ...session, entries: sessionBranch(session.entries, leaf) } };
+        return { ok: true, session: { ...session, entries: projectActiveBranchEntries(session.entries, session.activeLeafId) } };
       });
       return true;
     }
@@ -605,6 +573,7 @@ export async function handleOsmatProductRoute(
   if (await handleLocalMcpRoute(req, res, reqUrl, options)) return true;
   if (await handleSkillSourcesRoute(req, res, reqUrl, productStore)) return true;
   if (await handleProductSkillsRoute(req, res, reqUrl, options)) return true;
+  if (await handleProductCommandsRoute(req, res, reqUrl, options)) return true;
 
   return handleProductRuntimeRoute(req, res, pathname, method, store, options);
 }
