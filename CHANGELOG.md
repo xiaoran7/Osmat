@@ -11,6 +11,8 @@
 - 将 2026-12-23 全天增量变更无损归档至 [docs/CHANGELOG-2026-12-23.md](docs/CHANGELOG-2026-12-23.md)，为 `CHANGELOG.md` 留出 800 行门禁余量，保留全部版本号标题与历史链接。
 - 同步 `docs/00-INDEX.md`：更新 `10-DEVICE-TELEMETRY-AND-REMOTE-DESKTOP.md` 条目为 H.264 推流远控（旧端 JPEG 增量回退），并将 `check:lines` 描述同步为严格 LF（禁 CRLF）门禁。
 
+- 修复 Codex 会话在接管、释放或中断期间重复点击当前活跃会话误增 `navigationEpochRef` 导致 `controlPhase` 卡死在过渡态，以及迟到 HTTP 释放确认覆写 Codex 桌面端活跃轮次的问题：`applyExplicitRemoteSelection` 改为返回 `{ changed, nativeId }` 并复用 `activeTargetRef` 判定真实目标变更或原生移交，`selectRemoteSession` 仅在目标实际变化时递增 `navigationEpochRef`；`releaseSessionControl`/`takeOverIdleCodex` 改为在发起最后一次确认请求前采集本机时钟 `confirmedAt` 并随结果返回，`applyConfirmedControlToSessions` 按 `confirmedAt`、`resolveEffectiveBindingStateAtMs` 与 `isActiveSessionState`/`desktopActive` 拦截过期确认，避免 `releasing_control`/`connecting` 中间态阻挡最终确认且仅在 `controlConnected: true` 时清除 `desktopActive`，同步补充回归测试（`apps/web/test/codex-control-epoch-and-fence.test.ts`）。
+
 ### 2026-12-25 · 补齐 Windows 浏览器上传防护
 
 - 用 `OSMAT_HOME` 或 `OSMAT_DATA_DIR` 自定义数据目录并经 Codex 启动时，隔离浏览器现在能收到这两个变量，拒绝上传该目录里的文件。已启用的 CLI 配置在 Osmat 升级后首次启动时补上，保留用户自己加的变量。
@@ -51,6 +53,7 @@
 
 - `vendor/agenthub` 升级到上游 `65c675a6`（`2.8.81`）：随包 Runner 新增 Windows 桌面 H.264 推流（DXGI 截屏、码率与分辨率自适应、输入执行回执），配合新版网关后远程操控不再逐帧拉取 JPEG；同时带入上游 `2.8.80`、`2.8.81` 的会话与状态修复，以及单窗口截图卡住时无法松键或断开、重发冲突命令拒绝回执时断线的修复。Osmat 独有的 Codex 控制注入、命令输出合并和会话分段识别均保留。
 - 适配新版共享核心：历史消息按原始 ID 与实时更新合并，界面 ID 仍带会话前缀，时间与耗时不受影响，重复 ID 的消息各自显示正确时间（`apps/web/src/lib/agenthubRemoteFold.ts`、`remoteHistoryIds.ts`）；会话 ID 缺失或为空的回执或回合结束事件仍会触发历史核对（`apps/web/src/lib/remoteStreamGuard.ts`、`apps/web/src/state/agentHubPreload.ts`）。
+>>>>>>> origin/main
 
 - 加固 `BackgroundProcessManager`（`apps/server/src/bg-process-manager.ts`）的 POSIX 进程组清理与 `cwd` 目录校验：为 POSIX 任务引入轻量 `/bin/sh` 进程组守护句柄（`PosixProcessGroupHandle`），通过状态管道（fd 3）即时回报内层 Shell 退出码、通过继承哨兵管道（fd 5）持续持有该进程组直至全部后代自然收尾后释放所有权，使 `stopTask`、`stopTasksForWorkspace` 与 `stopAll` 在父 Shell 提前退出后仍能彻底回收孙进程且在后代自然退出与 PGID 复用后绝不误杀无关进程，并在 `pruneHistory` 中保留句柄仍活跃的任务；为 `resolveConfinedCwd` 补齐 `realpathSync.native`/`statSync().isDirectory()` 异常捕获与 `startTask` 同步 `spawn()` 容错，普通文件、悬空软链接与无效目录统一返回结构化 `{ ok: false, error }` 而不再抛出未处理 `ENOTDIR`，新增回归测试 `apps/server/test/bg-process-manager.test.ts`。
 
