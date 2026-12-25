@@ -111,6 +111,24 @@ describe('TeamService', () => {
     service.dispose();
   });
 
+  it('counts a report whose recipient was stopped afterwards, but not a self mention', async () => {
+    const h = harness();
+    const service = h.open();
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: 't' });
+    service.spawn(team.id, { name: 'b', task: 't' });
+    service.post(team.id, 'a', '@b 接口已改好');
+    service.stopMember(team.id, 'b');
+    await h.finish('s-a', { ok: true, reply: '查完了' });
+    expect(service.get(team.id).posts.filter((post) => post.kind === 'result')).toHaveLength(0);
+
+    service.spawn(team.id, { name: 'c', task: 't' });
+    service.post(team.id, 'c', '@c 记一下进度');
+    await h.finish('s-c', { ok: true, reply: '做完了' });
+    expect(service.get(team.id).posts.at(-1)).toMatchObject({ kind: 'result', text: 'c: 做完了' });
+    service.dispose();
+  });
+
   it('does not repeat the final reply after a [done] report', async () => {
     const h = harness();
     const service = h.open();

@@ -7,7 +7,7 @@
 ## [Unreleased]
 
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
-- 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报或显式 `@` 提及才算已汇报。
+- 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
 - Android 会话检索摘要继续折叠不换行空格、全角空格等 Unicode 空白，长串空白不再把命中附近的文字挤出预览。
 - 修复只读协作模式下 `bg_process(action="start" | "stop")` 缺少完整只读守卫导致只读会话可拉起非变异长驻进程占满后台槽位或终止同工作区写会话后台进程的问题（`apps/server/src/bg-process-manager.ts`）：在 `buildBgProcessToolsRuntime` 的 `start`（`shellError` 之后）与 `stop` 分支补齐 `options.readonly` 校验，返回与 `write_stdin` 一致的 `BLOCKED (READONLY_MODE)` 错误并保留只读 `list`/`logs`、写会话 `start`/`stop`、破坏性 Git 优先拦截及服务端关闭回收语义；在 `apps/server/test/collab-shell.test.ts` 补齐运行时、HTTP `/v1/runs/stream` 与 ACP `session/prompt` 回归测试。
