@@ -513,11 +513,11 @@ class SessionDiskStoreTest {
             val futureTs = System.currentTimeMillis() + 600_000L
             store.upsertSession(sampleSession("mono_1", futureTs, "future"))
 
-            val archived = store.patchSessionMetadata("mono_1", archived = true)
+            val archived = requireNotNull(store.patchSessionMetadata("mono_1", archived = true))
             assertTrue(archived.archived)
             assertEquals(futureTs, archived.updatedAt)
 
-            val renamed = store.patchSessionMetadata("mono_1", title = "Renamed Future")
+            val renamed = requireNotNull(store.patchSessionMetadata("mono_1", title = "Renamed Future"))
             assertEquals("Renamed Future", renamed.title)
             assertTrue("Non-archive patch must not regress updatedAt", renamed.updatedAt >= futureTs)
 
