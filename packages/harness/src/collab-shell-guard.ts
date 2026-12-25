@@ -49,6 +49,13 @@ const PYTHON_WRITE_RE =
   /\b(?:open\s*\([^)]*['"][^'"]*[wax+]|write_text|write_bytes|(?:os|pathlib)\.(?:remove|unlink|rename|replace|mkdir|makedirs|rmdir|chmod|chown|truncate|symlink|link)|shutil\.(?:copy|copy2|copyfile|copytree|move|rmtree)|\.unlink\s*\(|\.write\s*\(|\.mkdir\s*\(|\.rmdir\s*\(|\.rename\s*\(|\.replace\s*\(|\.touch\s*\()/i;
 const PERL_RUBY_WRITE_RE =
   /\b(?:open\s*\([^)]*[>]|unlink|rename|mkdir|rmdir|File\.write|File\.open\s*\([^)]*['"][wax+]|File\.delete|FileUtils\.)/i;
+const SCRIPT_INTERPRETER_WRITE_RES: Record<string, RegExp> = {
+  node: NODE_WRITE_RE,
+  python: PYTHON_WRITE_RE,
+  python3: PYTHON_WRITE_RE,
+  perl: PERL_RUBY_WRITE_RE,
+  ruby: PERL_RUBY_WRITE_RE,
+};
 
 const POSITIONAL_MUTATORS: Record<string, ReadonlySet<string>> = {
   rm: new Set(),
@@ -382,6 +389,64 @@ function collectShellStdinScripts(
   return { scripts, opaque };
 }
 
+function scriptInterpreterReadsStdin(cmd: string, args: ShellToken[]): boolean {
+  const valueFlags =
+    cmd === 'node'
+      ? new Set(['-e', '--eval', '-p', '--print', '-r', '--require', '--import', '--loader', '-C', '--conditions', '--env-file'])
+      : cmd === 'ruby'
+        ? new Set(['-e', '-I', '-r', '-C', '-E', '-K', '-F'])
+        : cmd === 'perl'
+          ? new Set(['-e', '-E', '-I', '-M', '-m', '-f'])
+          : new Set(['-c', '-m', '-W', '-X']);
+  let endOpts = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const v = args[i]!.value;
+    if (!endOpts && v === '--') {
+      endOpts = true;
+      continue;
+    }
+    if (!endOpts && v.startsWith('-') && v.length > 1) {
+      if (
+        (cmd === 'node' &&
+          (v === '-e' || v === '--eval' || v === '-p' || v === '--print' || v.startsWith('--eval=') || v.startsWith('--print='))) ||
+        ((cmd === 'python' || cmd === 'python3') && (v === '-c' || v === '-m')) ||
+        (cmd === 'ruby' && v === '-e') ||
+        (cmd === 'perl' && (v === '-e' || v === '-E' || /^-[a-zA-Z]*[eE]$/.test(v)))
+      ) {
+        return false;
+      }
+      if (valueFlags.has(v) && i + 1 < args.length) i += 1;
+      continue;
+    }
+    if (v !== '-') return false;
+  }
+  return true;
+}
+
+function inspectScriptInterpreterStdin(
+  seg: ParsedSegment,
+  prevSeg: ParsedSegment | undefined,
+  cmd: string,
+  args: ShellToken[],
+): MutationExtraction | null {
+  const re = SCRIPT_INTERPRETER_WRITE_RES[cmd];
+  if (!re || !scriptInterpreterReadsStdin(cmd, args)) return null;
+  const scripts: string[] = [...seg.heredocs.map((h) => h.body), ...seg.hereStrings.map((t) => t.value)];
+  if (seg.prevOp === '|') {
+    scripts.push(...extractStaticStdoutScripts(prevSeg).scripts);
+  }
+  for (const ps of seg.processSubs) {
+    const subTok = tokenizeSegments(ps);
+    if (!subTok.unclosedQuote && subTok.segments.length === 1) {
+      scripts.push(...extractStaticStdoutScripts(subTok.segments[0]).scripts);
+    }
+  }
+  if (scripts.some((s) => re.test(s))) {
+    return makeMutation('inline_script_write', [], `Stdin ${cmd} script performs file mutation.`);
+  }
+  return null;
+}
+
 export function detectGitPolicyGuard(command: string, mode: CollabDispatchMode, depth = 0): ShellGuardResult {
   if (depth > MAX_NESTED_DEPTH) {
     return {
@@ -614,7 +679,10 @@ export function detectShellMutationGuard(
     }
 
     const segCwd = foldCwdTargets(cwdState, unwrapped.cwdOverrides, unwrapped.cwdOverrideInvalid);
-    const inspection = inspectCommandMutation(unwrapped.cmd, unwrapped.args, unwrapped.viaXargs);
+    const baseInspection = inspectCommandMutation(unwrapped.cmd, unwrapped.args, unwrapped.viaXargs);
+    const inspection = !baseInspection.mutating
+      ? (inspectScriptInterpreterStdin(seg, segments[segIdx - 1], unwrapped.cmd, unwrapped.args) ?? baseInspection)
+      : baseInspection;
     if (inspection.nestedScript !== undefined) {
       const nested = detectShellMutationGuard(
         inspection.nestedScript,

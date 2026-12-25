@@ -223,4 +223,37 @@ describe('collab shell & git guard edge cases (eval, heredoc, case in command su
       expect(detectDestructiveGitCommand(cmd, 'readonly').blocked, `ro: ${cmd}`).toBe(false);
     }
   });
+
+  it('reuses write-regex checks for node, python, python3, perl, and ruby scripts passed via heredoc, here-string, pipe, or process substitution', () => {
+    for (const cmd of [
+      "node <<'EOF'\nrequire('fs').writeFileSync('packages/protocol/pwn.ts', 'x')\nEOF",
+      "python <<'EOF'\nopen('packages/protocol/pwn.ts', 'w').write('x')\nEOF",
+      "python3 <<'EOF'\nopen('packages/protocol/pwn.ts', 'w').write('x')\nEOF",
+      "cat <<'EOF' | python3 -\nopen('packages/protocol/pwn.ts', 'w').write('x')\nEOF",
+      "perl <<'EOF'\nunlink('packages/protocol/pwn.ts')\nEOF",
+      "ruby <<'EOF'\nFile.write('packages/protocol/pwn.ts', 'x')\nEOF",
+      'node <<< "require(\'fs\').writeFileSync(\'pwn.ts\', \'x\')"',
+      'python3 <(echo "open(\'pwn.ts\', \'w\').write(\'x\')")',
+    ]) {
+      const ro = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(ro.blocked, `readonly: ${cmd}`).toBe(true);
+      expect(ro.code, `readonly: ${cmd}`).toBe('READONLY_MODE');
+
+      const scoped = detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope);
+      expect(scoped.blocked, `scoped_shared: ${cmd}`).toBe(true);
+      expect(scoped.code, `scoped_shared: ${cmd}`).toBe('OUT_OF_SCOPE');
+    }
+
+    // Safe read-only interpreter heredocs and data piped into explicit inline/file scripts remain allowed
+    for (const cmd of [
+      "node <<'EOF'\nconsole.log(\"don't fail\")\nEOF",
+      "python3 <<'EOF'\nprint(\"don't fail\")\nEOF",
+      "cat <<'EOF' | python3 -c \"import sys; print(sys.stdin.read())\"\nopen('x', 'w')\nEOF",
+      "cat <<'EOF' | node parse.js\nfs.writeFileSync('x', 'y')\nEOF",
+    ]) {
+      expect(detectDestructiveGitCommand(cmd, 'readonly').blocked, `readonly: ${cmd}`).toBe(false);
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope).blocked, `scoped_shared: ${cmd}`).toBe(false);
+      expect(detectDestructiveGitCommand(cmd, 'isolated_worktree').blocked, `isolated_worktree: ${cmd}`).toBe(false);
+    }
+  });
 });
