@@ -6,6 +6,7 @@
  */
 import { memo, useCallback, useEffect, useRef, useState, type ComponentProps, type MutableRefObject } from 'react';
 import { isCodexGoalCommand } from '../lib/agentSlashCommands';
+import { useSlashCommands } from '../state/productCommandsApi';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
@@ -83,6 +84,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   onDispatchPayload,
 }: AgentHubComposerDockProps) {
   const [promptDraft, setPromptDraft] = useState<string>(() => readScopedSessionDraft(session, draftScope));
+  const customCommands = useSlashCommands(session.workspacePath);
   const draftRef = useRef(promptDraft);
   draftRef.current = promptDraft;
   const activeScopeKeyRef = useRef(sessionScopeKey);
@@ -314,6 +316,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
         codexGoal={codexGoal}
         canSendGoalNow={canSendGoalNow}
         nativeCommands={nativeCommands}
+        customCommands={customCommands}
         isMobile={isMobile}
         isEn={isEn}
         isRemoteRunning={isRemoteRunning}

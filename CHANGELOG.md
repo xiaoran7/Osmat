@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 新增文件化 Markdown 自定义斜杠命令支持（`~/.Osmat/commands/*.md` 全局目录与 `<workspace>/.Osmat/commands/*.md` 项目目录，项目级优先覆盖同名全局命令）：在 `@osmat/protocol` 新增零依赖 `SlashCommandDocument` / `SlashCommandScope` 契约，在 `@osmat/harness` 新增同构 Frontmatter 解析与 `$ARGUMENTS` 纯文本展开（禁 shell 执行、禁覆盖内置 `/compact`/`/new`/`/review`/`/tree` 并拦截路径穿越）；在服务端 `osmat-home.ts` 初始化 `commands/` 并通过 `command-sync.ts` 与 `routes-commands.ts` 提供 `GET/POST/PATCH/DELETE /v1/commands`（严格校验已注册 `workspacePath`，项目命令写操作返回 HTTP 409 只读保护）；前端在 Osmat 原生与 AgentHub 远端双轨输入栏 `/` 补全中展示 `项目`/`全局` 徽标并在发送前展开 `$ARGUMENTS`，在 `PromptSkillsMemoryPage` 新增「命令」页签（抽离 `CommandsHubTab.tsx`）支持全局命令增删改与项目命令只读查看。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
