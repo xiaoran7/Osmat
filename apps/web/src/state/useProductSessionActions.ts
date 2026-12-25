@@ -22,6 +22,7 @@ import {
 } from './productApiClient';
 import { runGuardedBranchFromEntry } from './productBranchSwitcher';
 import { captureGatewayScopeGuard } from './productGatewaySwitch';
+import { applyConfirmedSessionPatch } from './sessionPatchMerge';
 import { abortActiveProductRun } from './productSseClient';
 import type { SendPromptOptions } from './productRunActions';
 import { clearSessionRunUsage, setStreamingDeltaSnapshot } from './ephemeralStores';
@@ -127,7 +128,9 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     if (!updated) {
       if (prevTitle !== undefined) setSessions((prev) => prev.map((s) => (s.sessionId === id ? { ...s, title: prevTitle } : s)));
       pushToast('重命名对话失败，请检查服务连接');
+      return;
     }
+    setSessions((prev) => applyConfirmedSessionPatch(prev, id, updated));
   }, [gatewayScopeSeqRef, sessionsRef, setSessions, pushToast]);
 
   const togglePinSession = useCallback(async (id: string) => {
@@ -141,7 +144,9 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     if (!updated) {
       setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === id ? { ...s, pinned: prevPinned } : s))));
       pushToast('更新置顶状态失败，请检查服务连接');
+      return;
     }
+    setSessions((prev) => applyConfirmedSessionPatch(prev, id, updated, { sort: true }));
   }, [gatewayScopeSeqRef, sessionsRef, setSessions, pushToast]);
 
   const archiveSession = useCallback(async (id: string, archived = true, fromMirror = false) => {
@@ -152,7 +157,7 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
       if (!fromMirror) pushToast(archived ? '归档对话失败，请检查服务连接' : '恢复对话失败，请检查服务连接');
       return false;
     }
-    setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === id ? { ...s, archived } : s))));
+    setSessions((prev) => applyConfirmedSessionPatch(prev, id, updated, { fields: { archived }, sort: true }));
     if (fromMirror) return true;
     if (archived && activeSessionIdRef.current === id) setActiveSessionId('');
     else if (archived && pendingRestoreSessionIdRef.current === id) setPendingRestoreSessionId(null);
