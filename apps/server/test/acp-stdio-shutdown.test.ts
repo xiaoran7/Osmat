@@ -427,57 +427,14 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
   ])(
     'keeps the event loop alive until shutdownTimeoutMs and exits with $expectedCode on real $signal when dispose() hangs',
     async ({ signal, expectedCode }) => {
+      const serverDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+      const moduleUrl = pathToFileURL(join(serverDir, 'dist/acp-session-helpers.js')).href;
       const root = makeTempDir('osmat-acp-real-signal-');
-      const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
-      const helpersUrl = pathToFileURL(resolve(repoRoot, 'apps/server/src/acp-session-helpers.ts')).href;
-      const aliases: Record<string, string> = {
-        '@osmat/protocol': pathToFileURL(resolve(repoRoot, 'packages/protocol/src/index.ts')).href,
-        '@osmat/harness/prefix-hash': pathToFileURL(resolve(repoRoot, 'packages/harness/src/prefix-hash.ts')).href,
-        '@osmat/harness/unified-diff': pathToFileURL(resolve(repoRoot, 'packages/harness/src/unified-diff.ts')).href,
-        '@osmat/harness': pathToFileURL(resolve(repoRoot, 'packages/harness/src/index.ts')).href,
-        '@osmat/mobile-bridge': pathToFileURL(resolve(repoRoot, 'packages/mobile-bridge/src/index.ts')).href,
-        '@osmat/plugins': pathToFileURL(resolve(repoRoot, 'packages/plugins/src/index.ts')).href,
-      };
-      const loaderScript = join(root, 'ts-loader.mjs');
-      writeFileSync(
-        loaderScript,
-        [
-          "import { existsSync, readFileSync } from 'node:fs';",
-          "import { stripTypeScriptTypes } from 'node:module';",
-          "import { dirname, resolve as resolvePath } from 'node:path';",
-          "import { fileURLToPath, pathToFileURL } from 'node:url';",
-          `const ALIASES = ${JSON.stringify(aliases)};`,
-          'export async function resolve(specifier, context, nextResolve) {',
-          '  if (Object.hasOwn(ALIASES, specifier)) return { url: ALIASES[specifier], shortCircuit: true };',
-          "  if (specifier.startsWith('.') && specifier.endsWith('.js') && context.parentURL?.startsWith('file:')) {",
-          "    const candidate = resolvePath(dirname(fileURLToPath(context.parentURL)), specifier.replace(/\\.js$/, '.ts'));",
-          '    if (existsSync(candidate)) return { url: pathToFileURL(candidate).href, shortCircuit: true };',
-          '  }',
-          '  return nextResolve(specifier, context);',
-          '}',
-          'export async function load(url, context, nextLoad) {',
-          "  if (url.startsWith('file:') && url.endsWith('.ts')) {",
-          "    const source = readFileSync(fileURLToPath(url), 'utf8');",
-          "    const outputText = stripTypeScriptTypes(source, { mode: 'transform' });",
-          "    return { format: 'module', source: outputText, shortCircuit: true };",
-          '  }',
-          '  return nextLoad(url, context);',
-          '}',
-        ].join('\n'),
-        'utf8',
-      );
-      const registerScript = join(root, 'register.mjs');
-      writeFileSync(
-        registerScript,
-        `import { register } from 'node:module';\nregister(${JSON.stringify(pathToFileURL(loaderScript).href)});\n`,
-        'utf8',
-      );
-
       const runnerScript = join(root, 'runner.mjs');
       writeFileSync(
         runnerScript,
         [
-          `import { attachAcpStdioServer } from ${JSON.stringify(helpersUrl)};`,
+          `import { attachAcpStdioServer } from ${JSON.stringify(moduleUrl)};`,
           'attachAcpStdioServer(',
           '  {',
           '    handleRpcLine: async () => [],',
@@ -493,7 +450,8 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
         'utf8',
       );
 
-      const child = spawn(process.execPath, ['--import', pathToFileURL(registerScript).href, runnerScript], {
+      const child = spawn(process.execPath, [runnerScript], {
+        cwd: serverDir,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       if (child.pid) spawnedPids.add(child.pid);
