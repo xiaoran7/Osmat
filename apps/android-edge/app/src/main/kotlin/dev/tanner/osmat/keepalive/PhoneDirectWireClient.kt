@@ -369,6 +369,7 @@ open class PhoneDirectWireClient(
     ): AgentWireOutcome {
         val slotsById = mutableMapOf<String, Int>()
         val slotsByIndex = mutableMapOf<Int, Int>()
+        val slotExplicitIndex = mutableMapOf<Int, Int>()
         val positions = mutableMapOf<Int, Int>()
         var activeSlot = 0
         var nextSlot = 0
@@ -531,8 +532,14 @@ open class PhoneDirectWireClient(
                             val incomingId = tcObj["id"].strOrNull().orEmpty()
                             val existingById = if (incomingId.isNotEmpty()) slotsById[incomingId] else null
                             var slot = when {
+                                explicitIdx != null -> {
+                                    val idSlot = existingById?.takeIf { s ->
+                                        val prevIdx = slotExplicitIndex[s]
+                                        prevIdx == null || prevIdx == explicitIdx
+                                    }
+                                    idSlot ?: slotsByIndex[explicitIdx] ?: explicitIdx
+                                }
                                 existingById != null -> existingById
-                                explicitIdx != null -> slotsByIndex[explicitIdx] ?: explicitIdx
                                 calls.size == 1 && incomingId.isEmpty() -> activeSlot
                                 else -> positions[arrPos] ?: arrPos
                             }
@@ -540,7 +547,10 @@ open class PhoneDirectWireClient(
                             if (incomingId.isNotEmpty() && occupied.isNotEmpty() && occupied != incomingId) slot = nextSlot
                             nextSlot = maxOf(nextSlot, slot + 1)
                             if (incomingId.isNotEmpty()) slotsById[incomingId] = slot
-                            if (explicitIdx != null) slotsByIndex[explicitIdx] = slot
+                            if (explicitIdx != null) {
+                                slotsByIndex[explicitIdx] = slot
+                                slotExplicitIndex[slot] = explicitIdx
+                            }
                             positions[arrPos] = slot
                             activeSlot = slot
                             val slotKey = slot.toString()

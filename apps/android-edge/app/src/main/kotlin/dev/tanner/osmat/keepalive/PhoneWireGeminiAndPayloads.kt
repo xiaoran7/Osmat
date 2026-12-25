@@ -40,6 +40,7 @@ internal object PhoneWireGeminiAndPayloads {
     private val GEMINI_MODEL_REGEX = Regex("(?:^|/)gemini-", RegexOption.IGNORE_CASE)
     private val OPENAI_MAX_COMPLETION_TOKENS_MODEL_REGEX = Regex("^(?:o[134](?:$|[-._])|gpt-5)", RegexOption.IGNORE_CASE)
     private val OPENAI_REASONING_EFFORT_MODEL_REGEX = Regex("^(?:o[134](?:$|[-._])|gpt-5|deepseek-r1|qwq)", RegexOption.IGNORE_CASE)
+    private val OPENAI_NON_REASONING_MODEL_REGEX = Regex("^(?:gpt-3\\.5|gpt-4(?!\\d))", RegexOption.IGNORE_CASE)
 
     fun isBareOpenAiBase(rawBaseUrl: String): Boolean =
         rawBaseUrl.trim().trimEnd('/').endsWith("/openai", ignoreCase = true)
@@ -143,9 +144,12 @@ internal object PhoneWireGeminiAndPayloads {
     private fun openAiEffort(req: PhoneDirectWireClient.AgentWireRequest): String? {
         val model = stripProviderPrefix(req.modelId).lowercase()
         val eff = req.reasoningEffort?.trim()?.lowercase()
+        when (eff) {
+            "minimal", "max", "ultra", "persistent" ->
+                return if (req.thinkingBudgetTokens <= 0 && OPENAI_NON_REASONING_MODEL_REGEX.containsMatchIn(model)) null else eff
+        }
         if (req.thinkingBudgetTokens <= 0 && !OPENAI_REASONING_EFFORT_MODEL_REGEX.containsMatchIn(model)) return null
         return when (eff) {
-            "minimal", "max", "ultra", "persistent" -> eff
             "none" -> if (model.startsWith("o")) null else eff
             "xhigh" -> if (model.startsWith("o")) "high" else eff
             "low", "medium", "high" -> eff
