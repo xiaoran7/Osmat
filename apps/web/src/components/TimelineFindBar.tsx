@@ -5,6 +5,7 @@
  */
 import { memo, useEffect, useRef, type RefObject } from 'react';
 import { getActiveCssZoom } from '../utils/tauriHostBridge';
+import { isImeComposingEvent } from '../utils/useAccessibleOverlay';
 import {
   locateActiveFindMark,
   resolveMatchAnchorMessageId,
@@ -169,6 +170,7 @@ export const TimelineFindBar = memo(function TimelineFindBar({
           value={query}
           onChange={(e) => onQueryChange(e.target.value)}
           onKeyDown={(e) => {
+            if (isImeComposingEvent(e)) return;
             if (e.key === 'Escape') {
               e.preventDefault();
               e.stopPropagation();

@@ -6,6 +6,7 @@
 import type { MergedToolItem, TimelineBlock } from '../components/TimelineToolGroupCard';
 import { toolPreview } from '../components/ToolActivitySummary';
 import { visitMarkdownHighlightSegments } from '../components/markdownInlineParser';
+import { extractAllToolDiffs } from '../lib/universalDiffParser';
 
 export interface TimelineFindMatch {
   blockId: string;
@@ -65,6 +66,7 @@ function collectToolItemOccurrenceCount(item: MergedToolItem, lowerQuery: string
   if (item.argSummary) {
     count += countCaseInsensitiveOccurrences(toolPreview(item.toolName, item.argSummary), lowerQuery);
   }
+  const hasDiff = Boolean(extractAllToolDiffs(item)?.diffs[0]);
   const rawInput = item.rawInput;
   if (rawInput && Object.keys(rawInput).length > 0) {
     const commandKey = typeof rawInput.command === 'string' ? 'command' : 'cmd';
@@ -74,13 +76,15 @@ function collectToolItemOccurrenceCount(item: MergedToolItem, lowerQuery: string
     if (typeof shell === 'string') {
       count += countCaseInsensitiveOccurrences(shell, lowerQuery);
     }
-    const rest: Record<string, unknown> = { ...rawInput };
-    if (typeof shell === 'string') delete rest[commandKey];
-    if (Object.keys(rest).length > 0) {
-      count += countCaseInsensitiveOccurrences(JSON.stringify(rest, null, 2), lowerQuery);
+    if (!hasDiff) {
+      const rest: Record<string, unknown> = { ...rawInput };
+      if (typeof shell === 'string') delete rest[commandKey];
+      if (Object.keys(rest).length > 0) {
+        count += countCaseInsensitiveOccurrences(JSON.stringify(rest, null, 2), lowerQuery);
+      }
     }
   }
-  if (item.outputText) {
+  if (!hasDiff && item.outputText) {
     count += countCaseInsensitiveOccurrences(item.outputText, lowerQuery);
   }
   return count;
