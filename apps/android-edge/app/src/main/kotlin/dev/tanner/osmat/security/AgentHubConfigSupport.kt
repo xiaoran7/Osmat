@@ -44,8 +44,12 @@ internal object AgentHubConfigSupport {
         val effToken = token?.takeUnless { LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
         val effCookie = cookie?.takeUnless { LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
         val effCf = cfClientSecret?.takeUnless { LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
+        val trimmedCfId = cfClientId?.trim()
         val shouldClearAuth = clearAuth || (originChanged && effToken.isNullOrBlank() && effCookie.isNullOrBlank())
         val shouldClearCf = clearCfSecret || (originChanged && effCf.isNullOrBlank())
+        val shouldRemoveCfId = originChanged ||
+            (clearCfSecret && trimmedCfId.isNullOrEmpty()) ||
+            (cfClientId != null && trimmedCfId.isNullOrEmpty())
 
         // Clear stale credentials BEFORE writing the new base URL or replacement credentials.
         if (shouldClearAuth) {
@@ -58,6 +62,9 @@ internal object AgentHubConfigSupport {
             removeSecret(KEY_TOKEN)
             if (originChanged) removeSecret(KEY_COOKIE)
         }
+        if (shouldRemoveCfId) {
+            removeSecret(KEY_CF_ID)
+        }
         if (shouldClearCf || (originChanged && !effCf.isNullOrBlank())) {
             removeSecret(KEY_CF_SECRET)
         }
@@ -67,7 +74,9 @@ internal object AgentHubConfigSupport {
             if (!effToken.isNullOrBlank()) putSecret(KEY_TOKEN, effToken.trim())
             else if (!effCookie.isNullOrBlank()) putSecret(KEY_COOKIE, effCookie.trim())
         }
-        cfClientId?.let { putSecret(KEY_CF_ID, it.trim()) }
+        if (!trimmedCfId.isNullOrEmpty()) {
+            putSecret(KEY_CF_ID, trimmedCfId)
+        }
         if (!shouldClearCf && !effCf.isNullOrBlank()) {
             putSecret(KEY_CF_SECRET, effCf.trim())
         }

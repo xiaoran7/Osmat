@@ -169,9 +169,17 @@ class FcmAccountSwitchUnregisterTest {
                 assertEquals(1, regCalls.get())
                 assertNotNull(OsmatPushManager.lastSyncedAgentHubFingerprintForTest())
 
-                // 2. /v1/config auth swap -> unregisters prior Account A token, resets sync state, preserves agentHubFcmSyncEnabled
+                fun waitForUnregisters(expected: Int) {
+                    val deadline = System.currentTimeMillis() + 2_000L
+                    while (unregisters.size < expected && System.currentTimeMillis() < deadline) {
+                        Thread.sleep(15L)
+                    }
+                    assertEquals(expected, unregisters.size)
+                }
+
+                // 2. /v1/config auth swap -> unregisters prior Account A token asynchronously, resets sync state, preserves agentHubFcmSyncEnabled
                 assertEquals(200, post("/v1/config", """{"agentHubBaseUrl":"http://127.0.0.1:$gwPort","agentHubToken":"tok-acct-a2"}"""))
-                assertEquals(1, unregisters.size)
+                waitForUnregisters(1)
                 assertEquals("Bearer tok-acct-a", unregisters[0].authHeader)
                 assertTrue(unregisters[0].body.contains("fcm-device-token-1"))
                 assertTrue(OsmatPushManager.isAgentHubFcmSyncEnabled(testCtx))
@@ -182,16 +190,16 @@ class FcmAccountSwitchUnregisterTest {
                 assertEquals(1, unregisters.size)
                 assertEquals("tok-acct-a2", store.getAgentHubConfig().token)
 
-                // 4. Successful /v1/agenthub/login to Account B -> unregisters prior tok-acct-a2, preserves sync enabled
+                // 4. Successful /v1/agenthub/login to Account B -> unregisters prior tok-acct-a2 asynchronously, preserves sync enabled
                 assertEquals(200, post("/v1/agenthub/login", """{"baseUrl":"http://127.0.0.1:$gwPort","email":"b@example.com","password":"ok"}"""))
-                assertEquals(2, unregisters.size)
+                waitForUnregisters(2)
                 assertEquals("Bearer tok-acct-a2", unregisters[1].authHeader)
                 assertEquals("agent_pulse_session=cookie_acct_b", store.getAgentHubConfig().cookie)
                 assertTrue(OsmatPushManager.isAgentHubFcmSyncEnabled(testCtx))
 
-                // 5. /v1/agenthub/logout -> unregisters Account B cookie, preserves agentHubFcmSyncEnabled
+                // 5. /v1/agenthub/logout -> unregisters Account B cookie asynchronously, preserves agentHubFcmSyncEnabled
                 assertEquals(200, post("/v1/agenthub/logout", "{}"))
-                assertEquals(3, unregisters.size)
+                waitForUnregisters(3)
                 assertNull(unregisters[2].authHeader)
                 assertEquals("agent_pulse_session=cookie_acct_b", unregisters[2].cookieHeader)
                 assertEquals("", store.getAgentHubConfig().cookie)

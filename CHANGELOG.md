@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 切换 AgentHub 账号时的跨账号 PC 结果落盘泄漏、移动节点中继竞态/假死、跨源切换残留 `KEY_CF_ID` 与 `/replies` 非 2xx 状态丢失：抽离 `OnDeviceToolPersistenceSupport.kt` 承接工具落盘格式化与记忆脱敏（将 `OnDeviceAgentRunner.kt` 压降至 800 行以下），`pcAccountChanged` 时统一落盘 `CROSS_ACCOUNT_REDACTED`（`isError = true`、`imageCount = 0`）并遵循 `checkpointSanitizedAfter`；在 `MobileNodeRelayWorker.kt` 与 `AndroidCrossDeviceBridge.kt` 新增两阶段挂起/恢复接口 `suspendForAccountChange()`/`resumeAfterAccountChange()`（保留 `resetRelayForAccountChange()` 向后兼容），`LoopbackV2Routes.kt` 在 `POST /v1/agenthub/login`、`PUT /v1/config` 与 `POST /v1/agenthub/logout` 保存凭据前先挂起中继、断开活跃 SSE 并在守护线程异步执行 `OsmatPushManager.unregisterCachedTokenBestEffort`，在 `finally` 中恢复中继并清 `authPaused`（保留 `AgentHubGatewayClient.login` 的 `beforeSave` 钩子）；`AgentHubConfigSupport.kt` 在跨源切换、`clearCfSecret` 未传新 `cfClientId` 或显式传空 `cfClientId` 时同步清理 `KEY_CF_ID`；`AndroidCrossDevicePcClient.kt` 与 `AndroidCrossDeviceBridge.kt` 统一规范化非 2xx `/replies` 负载（含 `ok: false`、`status`、`code`、`error`、`message` 且上限 12,000 字符）并在 `handleLoopbackInvoke` 中透传上游 4xx/5xx 状态码与错误码映射，补充并更新 JVM 单元测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

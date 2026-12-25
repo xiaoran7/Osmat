@@ -55,17 +55,54 @@ internal class LoopbackV2Routes(
             previous.token != next.token ||
             previous.cookie != next.cookie
 
-    private fun cleanupAgentHubAccountState(
+    private fun willAgentHubAuthOrOriginChange(
+        previous: SecureConfigStore.AgentHubGatewayConfig,
+        reqBaseUrl: String?,
+        reqToken: String?,
+        reqCookie: String?,
+        clearAuth: Boolean,
+    ): Boolean {
+        if (clearAuth) return true
+        val effToken = reqToken?.takeUnless { LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }?.trim()
+        val effCookie = reqCookie?.takeUnless { LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }?.trim()
+        val nextBaseUrl = reqBaseUrl?.trim() ?: previous.baseUrl
+        val originChanged = reqBaseUrl != null &&
+            previous.baseUrl.isNotEmpty() &&
+            !HttpOriginGuard.isSameOrigin(previous.baseUrl, reqBaseUrl.trim())
+        return originChanged ||
+            nextBaseUrl != previous.baseUrl ||
+            (!effToken.isNullOrEmpty() && (effToken != previous.token || previous.cookie.isNotEmpty())) ||
+            (!effCookie.isNullOrEmpty() && (effCookie != previous.cookie || previous.token.isNotEmpty()))
+    }
+
+    private fun unregisterCachedTokenAsync(
+        previousHubConfig: SecureConfigStore.AgentHubGatewayConfig?,
+    ) {
+        if (previousHubConfig == null) return
+        val appContext = context ?: return
+        if (previousHubConfig.baseUrl.isBlank() ||
+            (previousHubConfig.token.isBlank() && previousHubConfig.cookie.isBlank())
+        ) {
+            return
+        }
+        Thread(
+            { runCatching { OsmatPushManager.unregisterCachedTokenBestEffort(appContext, previousHubConfig) } },
+            "osmat-fcm-unregister",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun quiesceAgentHubAccountState(
         previousHubConfig: SecureConfigStore.AgentHubGatewayConfig? = null,
     ) {
+        crossDeviceBridge?.suspendRelayForAccountChange()
         agentHubClient.disconnectActiveSseStreams()
-        if (previousHubConfig != null) {
-            OsmatPushManager.unregisterCachedTokenBestEffort(context, previousHubConfig)
-        }
         OsmatPushManager.resetAgentHubSyncState()
         OsmatWorkOverlayManager.resetRemoteAccountState()
         AgentHubFcmPayloadHandler.resetForAccountSwitch(context)
-        crossDeviceBridge?.resetRelayForAccountChange()
+        unregisterCachedTokenAsync(previousHubConfig)
     }
 
     fun tryHandle(
@@ -485,20 +522,46 @@ internal class LoopbackV2Routes(
                     body["clearAgentHubAuth"].boolOrNull() == true
                 ) {
                     val prevHub = configStore.getAgentHubConfig()
-                    val nextHub = configStore.saveAgentHubConfig(
-                        baseUrl = body["agentHubBaseUrl"].strOrNull(),
-                        token = body["agentHubToken"].strOrNull(),
-                        cookie = body["agentHubCookie"].strOrNull(),
-                        cfClientId = body["agentHubCfClientId"].strOrNull(),
-                        cfClientSecret = body["agentHubCfClientSecret"].strOrNull(),
-                        clearAuth = body["clearAgentHubAuth"].boolOrNull() == true,
+                    val reqBaseUrl = body["agentHubBaseUrl"].strOrNull()
+                    val reqToken = body["agentHubToken"].strOrNull()
+                    val reqCookie = body["agentHubCookie"].strOrNull()
+                    val clearAuth = body["clearAgentHubAuth"].boolOrNull() == true
+                    val willChange = willAgentHubAuthOrOriginChange(
+                        previous = prevHub,
+                        reqBaseUrl = reqBaseUrl,
+                        reqToken = reqToken,
+                        reqCookie = reqCookie,
+                        clearAuth = clearAuth,
                     )
-                    val authOrOriginChanged = body["clearAgentHubAuth"].boolOrNull() == true ||
-                        hasAgentHubAuthOrOriginChanged(prevHub, nextHub)
-                    if (authOrOriginChanged) {
-                        cleanupAgentHubAccountState(prevHub)
+                    if (willChange) {
+                        quiesceAgentHubAccountState(prevHub)
+                        try {
+                            configStore.saveAgentHubConfig(
+                                baseUrl = reqBaseUrl,
+                                token = reqToken,
+                                cookie = reqCookie,
+                                cfClientId = body["agentHubCfClientId"].strOrNull(),
+                                cfClientSecret = body["agentHubCfClientSecret"].strOrNull(),
+                                clearAuth = clearAuth,
+                            )
+                        } finally {
+                            crossDeviceBridge?.resumeRelayAfterAccountChange()
+                        }
                     } else {
-                        crossDeviceBridge?.wakeRelay()
+                        val nextHub = configStore.saveAgentHubConfig(
+                            baseUrl = reqBaseUrl,
+                            token = reqToken,
+                            cookie = reqCookie,
+                            cfClientId = body["agentHubCfClientId"].strOrNull(),
+                            cfClientSecret = body["agentHubCfClientSecret"].strOrNull(),
+                            clearAuth = clearAuth,
+                        )
+                        if (hasAgentHubAuthOrOriginChanged(prevHub, nextHub)) {
+                            quiesceAgentHubAccountState(prevHub)
+                            crossDeviceBridge?.resumeRelayAfterAccountChange()
+                        } else {
+                            crossDeviceBridge?.wakeRelay()
+                        }
                     }
                     nativeAgentHubStream?.refreshConnection(clearBuffer = true)
                 }
@@ -519,17 +582,25 @@ internal class LoopbackV2Routes(
                     return true
                 }
                 val prevHub = configStore.getAgentHubConfig()
-                val res = agentHubClient.login(
-                    baseUrlOverride = body["baseUrl"].strOrNull(),
-                    email = body["email"].strOrNull().orEmpty(),
-                    password = body["password"].strOrNull().orEmpty(),
-                    cfClientId = body["cfClientId"].strOrNull(),
-                    cfClientSecret = body["cfClientSecret"].strOrNull(),
-                    beforeSave = { nextHub ->
-                        val prevToUnregister = if (hasAgentHubAuthOrOriginChanged(prevHub, nextHub)) prevHub else null
-                        cleanupAgentHubAccountState(prevToUnregister)
-                    },
-                )
+                var relaySuspended = false
+                val res = try {
+                    agentHubClient.login(
+                        baseUrlOverride = body["baseUrl"].strOrNull(),
+                        email = body["email"].strOrNull().orEmpty(),
+                        password = body["password"].strOrNull().orEmpty(),
+                        cfClientId = body["cfClientId"].strOrNull(),
+                        cfClientSecret = body["cfClientSecret"].strOrNull(),
+                        beforeSave = { nextHub ->
+                            val prevToUnregister = if (hasAgentHubAuthOrOriginChanged(prevHub, nextHub)) prevHub else null
+                            quiesceAgentHubAccountState(prevToUnregister)
+                            relaySuspended = true
+                        },
+                    )
+                } finally {
+                    if (relaySuspended) {
+                        crossDeviceBridge?.resumeRelayAfterAccountChange()
+                    }
+                }
                 if (res.ok) {
                     nativeAgentHubStream?.refreshConnection(clearBuffer = true)
                 }
@@ -547,8 +618,12 @@ internal class LoopbackV2Routes(
 
             method == "POST" && path == "/v1/agenthub/logout" -> {
                 val prevHub = configStore.getAgentHubConfig()
-                agentHubClient.logout()
-                cleanupAgentHubAccountState(prevHub)
+                quiesceAgentHubAccountState(prevHub)
+                try {
+                    agentHubClient.logout()
+                } finally {
+                    crossDeviceBridge?.resumeRelayAfterAccountChange()
+                }
                 nativeAgentHubStream?.refreshConnection(clearBuffer = true)
                 respond(200, """{"ok":true,"authenticated":false}""")
                 return true

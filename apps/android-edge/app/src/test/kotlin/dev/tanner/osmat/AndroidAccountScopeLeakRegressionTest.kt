@@ -432,8 +432,10 @@ class AndroidAccountScopeLeakRegressionTest {
             )
             val baseUrlWriteIdx = writeEvents.indexOfFirst { it.first == "agenthub_base_url" && it.second }
             val tokenRemoveIdx = writeEvents.indexOfFirst { it.first == "agenthub_token" && !it.second }
+            val cfIdRemoveIdx = writeEvents.indexOfFirst { it.first == "agenthub_cf_id" && !it.second }
             val cfSecretRemoveIdx = writeEvents.indexOfFirst { it.first == "agenthub_cf_secret" && !it.second }
             assertTrue("Old token must be cleared before baseUrl write", tokenRemoveIdx in 0 until baseUrlWriteIdx)
+            assertTrue("Old CF client ID must be cleared before baseUrl write", cfIdRemoveIdx in 0 until baseUrlWriteIdx)
             assertTrue("Old CF secret must be cleared before baseUrl write", cfSecretRemoveIdx in 0 until baseUrlWriteIdx)
 
             // 2. Multi-threaded stress test: zero torn cross-origin or dual-credential snapshots
@@ -586,7 +588,7 @@ class AndroidAccountScopeLeakRegressionTest {
     }
 
     @Test
-    fun `OnDeviceAgentRunner mid-run account switch persists under pcAccountBefore and redacts in-memory ToolResult`() = runBlocking {
+    fun `OnDeviceAgentRunner mid-run account switch persists CROSS_ACCOUNT_REDACTED and redacts in-memory ToolResult`() = runBlocking {
         val tempRoot = Files.createTempDirectory("osmat-midrun-switch-").toFile()
         val store = SecureConfigStore(secretKey = SecureConfigStore.generateJvmTestKey(), storageDir = File(tempRoot, "store"))
         val secretDevice = "ACCT_A_WORKSTATION_SECRET"
@@ -650,11 +652,7 @@ class AndroidAccountScopeLeakRegressionTest {
         hubServer.start()
 
         try {
-            val cfgA = store.saveAgentHubConfig(baseUrl = hubBaseUrl, token = "tok-acct-a")
-            val scopeA = AgentHubAccountScope.fromConfig(cfgA)
-            val scopeB = AgentHubAccountScope.fromConfig(
-                SecureConfigStore.AgentHubGatewayConfig(baseUrl = hubBaseUrl, token = "tok-acct-b"),
-            )
+            store.saveAgentHubConfig(baseUrl = hubBaseUrl, token = "tok-acct-a")
             val posixShell = EmbeddedPosixShell(workspaceRoot = File(tempRoot, "ws"))
             val hubClient = AgentHubGatewayClient(store)
             val bridge = AndroidCrossDeviceBridge(
@@ -698,16 +696,24 @@ class AndroidAccountScopeLeakRegressionTest {
             assertFalse("In-memory ToolResult must not leak pc_list_devices output after switch", turn2Body.contains(secretDevice))
             assertFalse("In-memory ToolResult must not leak pc_control output after switch", turn2Body.contains(secretSessionOut))
 
-            // Persisted messages must be tagged with pcAccountBefore (scopeA for pc_list_devices, scopeB for pc_control)
+            // Persisted messages must be redacted with isError=true, imageCount=0, and zero Account A/B secret leakage
             val persisted = store.getSession("sess-midswitch")!!.messages
             val listMsg = persisted.first { it.toolName == "pc_list_devices" }
             val ctrlMsg = persisted.first { it.toolName == "pc_control" }
             val listJson = json.parseToJsonElement(listMsg.content).jsonObject
             val ctrlJson = json.parseToJsonElement(ctrlMsg.content).jsonObject
-            assertEquals(scopeA.origin, listJson[PC_SESSION_ORIGIN_KEY]?.jsonPrimitive?.contentOrNull)
-            assertEquals(scopeA.authFingerprint, listJson[PC_SESSION_AUTH_FP_KEY]?.jsonPrimitive?.contentOrNull)
-            assertEquals(scopeB.origin, ctrlJson[PC_SESSION_ORIGIN_KEY]?.jsonPrimitive?.contentOrNull)
-            assertEquals(scopeB.authFingerprint, ctrlJson[PC_SESSION_AUTH_FP_KEY]?.jsonPrimitive?.contentOrNull)
+            assertTrue(listMsg.isError)
+            assertEquals(0, listMsg.imageCount)
+            assertEquals(false, listJson["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(true, listJson["redacted"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("CROSS_ACCOUNT_REDACTED", listJson["code"]?.jsonPrimitive?.contentOrNull)
+            assertFalse(listMsg.content.contains(secretDevice))
+            assertTrue(ctrlMsg.isError)
+            assertEquals(0, ctrlMsg.imageCount)
+            assertEquals(false, ctrlJson["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(true, ctrlJson["redacted"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("CROSS_ACCOUNT_REDACTED", ctrlJson["code"]?.jsonPrimitive?.contentOrNull)
+            assertFalse(ctrlMsg.content.contains(secretSessionOut))
         } finally {
             wireServer.stop(0)
             hubServer.stop(0)
