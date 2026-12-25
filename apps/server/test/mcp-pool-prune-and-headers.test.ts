@@ -10,6 +10,7 @@ import {
   loadLocalMcpServers,
 } from '../src/mcp-client.js';
 import { buildMcpServerSignature } from '../src/mcp-pool.js';
+import { approveProjectMcpConfig } from '../src/mcp-trust.js';
 
 const tempDirs: string[] = [];
 
@@ -218,7 +219,8 @@ describe('MCP pool base-layer pruning and case-insensitive HTTP header merging',
       );
       writeFileSync(join(projB, '.Osmat', 'mcp.json'), JSON.stringify({ mcpServers: {} }), 'utf8');
 
-      const listA = loadLocalMcpServers({ osmatHomeDir: home, workspaceRoot: projA });
+      approveProjectMcpConfig(projA, home);
+      const listA = loadLocalMcpServers({ osmatHomeDir: home, workspaceRoot: projA, allowProjectOverride: true });
       const listB = loadLocalMcpServers({ osmatHomeDir: home, workspaceRoot: projB });
       expect(listA[0]?.source).toBe('project');
       expect(listB[0]?.source).toBe('home');
@@ -305,7 +307,8 @@ describe('MCP pool base-layer pruning and case-insensitive HTTP header merging',
 
       // Local disable in projB/.Osmat/mcp.json must NOT prune Project A's global session.
       writeFileSync(join(projB, '.Osmat', 'mcp.json'), JSON.stringify({ mcpServers: { globalHttp: { disabled: true } } }), 'utf8');
-      expect(loadLocalMcpServers({ osmatHomeDir: home, workspaceRoot: projB })).toEqual([]);
+      approveProjectMcpConfig(projB, home);
+      expect(loadLocalMcpServers({ osmatHomeDir: home, workspaceRoot: projB, allowProjectOverride: true })).toEqual([]);
       expect(getLocalMcpPoolStats()).toEqual({ stdioCount: 0, httpCount: 1 });
       expect(srv.deletedSessions).toEqual([]);
 

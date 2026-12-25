@@ -11,6 +11,7 @@ import dev.tanner.osmat.privilege.ShizukuStepExecutor
 import dev.tanner.osmat.security.PcSessionContextSupport
 import dev.tanner.osmat.security.PcSessionContextSupport.AgentHubAccountScope
 import dev.tanner.osmat.security.SecureConfigStore
+import dev.tanner.osmat.security.SessionAppendResult
 import dev.tanner.osmat.security.SessionTruncateResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -211,7 +212,7 @@ class OnDeviceAgentRunner(
             role = "user", content = effectivePrompt, timestampMs = System.currentTimeMillis(),
             entryId = "${params.runId}_user", imageCount = params.images.size, dreamEligible = useDreams,
         ))
-        fun flushPersistedMessages(): Throwable? {
+        fun flushPersistedMessages(abortOnFenced: Boolean = true): Throwable? {
             if (pendingPersist.isEmpty()) return null
             val batch = pendingPersist.toList()
             val result = runCatching {
@@ -224,8 +225,17 @@ class OnDeviceAgentRunner(
                 )
             }
             if (result.isSuccess) {
-                pendingPersist.subList(0, batch.size).clear()
-                return null
+                return when (result.getOrThrow()) {
+                    is SessionAppendResult.Appended -> {
+                        pendingPersist.subList(0, batch.size).clear()
+                        null
+                    }
+                    is SessionAppendResult.Fenced -> {
+                        pendingPersist.clear()
+                        if (abortOnFenced) throw CancellationException("Session mutated during run.")
+                        null
+                    }
+                }
             }
             val err = result.exceptionOrNull()
             if (err is CancellationException) throw err
@@ -620,7 +630,7 @@ class OnDeviceAgentRunner(
             })
             AgentRunSummary(true, params.runId, params.sessionId, resolvedModel, completedTurns, fullAssistantReply.toString(), currentTodos, usage = usageObj)
         } finally {
-            flushPersistedMessages()
+            flushPersistedMessages(abortOnFenced = false)
         }
     }
 
