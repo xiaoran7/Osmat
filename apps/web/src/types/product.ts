@@ -14,7 +14,7 @@ import type { QueuedFollowUpItem } from '../state/productSessionTree';
 export type { QueuedFollowUpItem };
 
 export type MainPageId = 'chat' | 'terminal' | 'prompts' | 'devices';
-export type RightSidebarTabId = 'overview' | 'collab' | 'review' | 'files' | 'prompts' | 'devices';
+export type RightSidebarTabId = 'overview' | 'collab' | 'team' | 'board' | 'review' | 'files' | 'prompts' | 'devices';
 export type SessionFilterKind = 'all' | 'pinned' | 'archived';
 export type ConnectionRuntimeMode = 'server-hub' | 'android-standalone' | 'browser-local' | 'platform-gateway';
 export type ProductEffortLevel = ReasoningEffort | '';
