@@ -283,10 +283,9 @@ export function useSidebarWindowing(params: UseSidebarWindowingParams): UseSideb
       rowObserverRef.current?.observe(el);
       const measured = Math.round(el.getBoundingClientRect?.().height ?? 0);
       if (measured > 0) {
-        const prevHeight = heightCacheRef.current.get(key);
-        if (prevHeight === undefined) {
-          heightCacheRef.current.set(key, measured);
-        } else if (Math.abs(measured - prevHeight) >= 0.5) {
+        const cachedHeight = heightCacheRef.current.get(key);
+        const prevHeight = cachedHeight ?? defaultRowHeight;
+        if (Math.abs(measured - prevHeight) >= 0.5) {
           const scrollEl = scrollContainerRef.current;
           if (scrollEl && scrollEl.scrollTop > 0) {
             const keys = itemKeysRef.current;
@@ -299,10 +298,13 @@ export function useSidebarWindowing(params: UseSidebarWindowingParams): UseSideb
             if (Math.abs(delta) >= 0.5) scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + delta);
           }
           heightCacheRef.current.set(key, measured);
+          scheduleMeasureBump();
+        } else if (cachedHeight === undefined) {
+          heightCacheRef.current.set(key, measured);
         }
       }
     }
-  }, [defaultRowHeight, gap, scrollContainerRef]);
+  }, [defaultRowHeight, gap, scheduleMeasureBump, scrollContainerRef]);
 
   const range = useMemo(
     () =>
