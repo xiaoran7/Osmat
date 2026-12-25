@@ -7,6 +7,10 @@
 ## [Unreleased]
 
 - 加固 Magpie 插件状态守卫并对齐设置页、遥测抽屉与全屏控制台视图状态（`useMagpiePluginStore.ts`、`SettingsUsagePanel.tsx`、`MagpieTelemetrySheet.tsx`、`MagpieStage.tsx`、`MagpieStageTabs.tsx`）：切离 `server-hub` 进入 `browser-local`/`platform-gateway` 阻塞模式时同步将 `config` 及相关 ref 重置为 `DEFAULT_MAGPIE_PUBLIC_CONFIG` 并关闭遥测抽屉、停止全部请求；`refreshQuotas` 发起前中止并作废在途 `refreshDashboard`（清 `loadingDashboard`），`saveConfig` 在 `PATCH` 返回后再次递增 `configGenRef` 并中止在途 `reloadConfig` 防旧响应回写；`SettingsUsagePanel` 依据 `enabled`/`effectiveBaseUrl`/错误与健康状态展示准确的 `未启用`/`未配置`/`待同步`/`数据过期`/`同步失败`/`已接入` 徽章，且关闭态下渲染配置引导而非内联挂载遥测面板；`MagpieTelemetrySheet` 按 `enabled && effectiveBaseUrl` 门控刷新按钮、补齐关闭态徽章与提示并为 `估算费用`/`缓存命中` 补齐旧窗口后缀；`MagpieStage` 与 `MagpieStageUsageTab` 为 `预估费用 / 并发` 补齐窗口标签、对降级用量掩码为 `--` 与不可用提示并为错窗分布标题标注旧快照后缀，补充回归测试 `apps/web/test/magpie-store-guards-and-view-states.test.ts`。
+
+## [2.11.1] - 2026-12-25
+
+- 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
