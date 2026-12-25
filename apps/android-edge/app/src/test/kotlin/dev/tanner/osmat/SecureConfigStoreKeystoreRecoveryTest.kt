@@ -2,6 +2,7 @@ package dev.tanner.osmat
 
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import dev.tanner.osmat.security.AndroidMasterKeySupport
+import dev.tanner.osmat.security.ModelProfilePatch
 import dev.tanner.osmat.security.SecureConfigStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -160,6 +161,39 @@ class SecureConfigStoreKeystoreRecoveryTest {
             } finally {
                 storageDir.deleteRecursively()
             }
+        }
+    }
+
+    @Test
+    fun profileSave_abortsWhenSavedProfilesAreTemporarilyUnreadable() {
+        val key = SecureConfigStore.generateJvmTestKey()
+        val backingMap = LinkedHashMap<String, String>()
+        val storageDir = Files.createTempDirectory("osmat-profile-transient").toFile()
+        try {
+            val patch = ModelProfilePatch(id = "p1", name = "Main", baseUrl = "https://api.example.com")
+            SecureConfigStore(keyProvider = { key }, keyResetter = null, backingMap = backingMap, storageDir = storageDir)
+                .saveGatewayConfig(modelProfiles = listOf(patch.copy(apiKey = "sk-existing")), activeModelProfileId = "p1")
+
+            // A restarted app has a cold cache: its first Keystore call (a write) works, the next (reading profiles) fails.
+            val calls = AtomicInteger(0)
+            val store = SecureConfigStore(
+                keyProvider = { if (calls.incrementAndGet() == 2) throw ProviderException("keystore daemon down") else key },
+                keyResetter = null,
+                backingMap = backingMap,
+                storageDir = storageDir,
+            )
+            val renamed = listOf(patch.copy(name = "Renamed"))
+            try {
+                store.saveGatewayConfig(modelProfiles = renamed, activeModelProfileId = "p1")
+                fail("Expected the save to abort while saved profiles are unreadable")
+            } catch (_: IllegalStateException) {
+            }
+
+            val saved = store.saveGatewayConfig(modelProfiles = renamed, activeModelProfileId = "p1")
+            assertEquals("Renamed", saved.modelProfiles.single().name)
+            assertEquals("sk-existing", saved.modelProfiles.single().apiKey)
+        } finally {
+            storageDir.deleteRecursively()
         }
     }
 

@@ -363,6 +363,7 @@ class SecureConfigStore private constructor(
         modelProfiles: List<ModelProfilePatch>? = null, activeModelProfileId: String? = null,
     ): StandaloneGatewayConfig = synchronized(configLock) {
         putSecret(KEY_LEGACY_DEFAULT_CLEANED, "true")
+        secrets.requireReadable(KEY_MODEL_PROFILES, KEY_ACTIVE_MODEL_PROFILE_ID, KEY_API_BASE_URL, KEY_API_KEY, KEY_DEFAULT_MODEL)
         val current = getGatewayConfig()
         val prevPrimaryBase = current.apiBaseUrl
         fun handleOriginChange(nextBase: String): Boolean {

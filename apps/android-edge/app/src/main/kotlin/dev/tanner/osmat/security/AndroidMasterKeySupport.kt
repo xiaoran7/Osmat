@@ -106,6 +106,15 @@ internal object AndroidMasterKeySupport {
             return decrypted
         }
 
+        /** [get] reports a transient decrypt failure as null; callers about to overwrite these keys must stop instead. */
+        fun requireReadable(vararg keys: String) {
+            for (key in keys) {
+                check(get(key) != null || synchronized(lock) { reader(key) } == null) {
+                    "Stored secret $key is temporarily unreadable"
+                }
+            }
+        }
+
         fun remove(key: String) {
             synchronized(lock) {
                 cache.remove(key)
