@@ -67,10 +67,13 @@ export function accumulateUsage(total: WireTokenUsage, turn: WireTokenUsage) {
   total.outputTokens += turn.outputTokens;
   total.cacheReadTokens += turn.cacheReadTokens;
   total.cacheWriteTokens += turn.cacheWriteTokens;
-  if (turn.totalInputTokens !== undefined) {
-    total.totalInputTokens = (total.totalInputTokens ?? Math.max(0, prevInputTokens)) + turn.totalInputTokens;
-  } else if (total.totalInputTokens !== undefined) {
-    total.totalInputTokens += turn.inputTokens;
+  const turnTotalInput =
+    turn.totalInputTokens ??
+    (turn.cacheInputTokens !== undefined ? Math.max(turn.inputTokens, turn.cacheInputTokens) : turn.inputTokens);
+  if (total.totalInputTokens !== undefined) {
+    total.totalInputTokens += turnTotalInput;
+  } else if (turn.totalInputTokens !== undefined || turnTotalInput > turn.inputTokens) {
+    total.totalInputTokens = Math.max(0, prevInputTokens) + turnTotalInput;
   }
   if (turn.cacheInputTokens !== undefined) {
     total.cacheInputTokens = (total.cacheInputTokens ?? 0) + turn.cacheInputTokens;
@@ -256,6 +259,7 @@ export function prepareCheckpoint(params: {
   const branch = sessionBranch(entries, leaf);
   const { activeEntries } = projectBranchEntries(branch);
   const previous = activeEntries.findLast(entry => entry.kind === 'compaction');
+  const previousFull = activeEntries.findLast(entry => entry.kind === 'compaction' && !entry.compaction?.foldOnly);
   const history = activeEntries.filter(entry => entry.kind !== 'compaction' && !isManualCompactMetaEntry(entry));
   const firstKeptEntryId = request.foldOnly ? history[0]?.id ?? null
     : findFirstKeptEntryId(history, request.keepRecentTurns, params.keepRecentTokens);
@@ -340,10 +344,18 @@ export function prepareCheckpoint(params: {
     const current = kept.findIndex(entry => entry.id === params.currentPromptId);
     if (current >= 0) kept[current] = { ...kept[current]!, content: params.currentPrompt };
     const projected = messagesFromProjection(kept, false);
-    projected.unshift({ role: 'user', content: `[Context Checkpoint Summary]\n${summary}` });
+    if (request.foldOnly) {
+      if (previousFull?.content) {
+        projected.unshift({ role: 'user', content: `[Context Checkpoint Summary]\n${previousFull.content}` });
+      }
+    } else {
+      projected.unshift({ role: 'user', content: `[Context Checkpoint Summary]\n${summary}` });
+    }
     const tokensAfter = estimateTranscriptTokens(system, projected, protocol);
     const compaction: CompactionPayload = {
-      trigger: request.trigger, goal: effectiveGoal, constraints: params.constraints,
+      trigger: request.trigger,
+      ...(request.foldOnly ? { foldOnly: true } : {}),
+      goal: effectiveGoal, constraints: params.constraints,
       ...(userRules.length > 0 ? { userRules } : {}),
       ...(identifiers.length > 0 ? { identifiers } : {}),
       done, inProgress, keyDecisions, nextSteps,
@@ -412,7 +424,9 @@ export function evaluateContextCheckpointCall(params: {
 }
 
 export function canCommitStagedCompaction(staged: StagedCheckpoint, signal?: AbortSignal): boolean {
-  return !signal?.aborted && staged.compaction.tokensAfter < staged.compaction.tokensBefore;
+  if (signal?.aborted) return false;
+  if (staged.compaction.foldOnly && staged.edits.length === 0) return false;
+  return staged.compaction.tokensAfter < staged.compaction.tokensBefore;
 }
 
 export function commitStagedCompaction(params: {
@@ -422,7 +436,7 @@ export function commitStagedCompaction(params: {
   messages: WireConversationMessage[];
   appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
   onLoopEvent?: (event: RunStreamSseEvent) => void;
-  onCommitted: () => void;
+  onCommitted: (compaction: CompactionPayload) => void;
 }): CompactionPayload | undefined {
   if (!canCommitStagedCompaction(params.staged, params.signal)) return undefined;
   const { projected, edits, summary, compaction } = params.staged;
@@ -445,6 +459,6 @@ export function commitStagedCompaction(params: {
     compaction,
     edits,
   });
-  params.onCommitted();
+  params.onCommitted(compaction);
   return compaction;
 }

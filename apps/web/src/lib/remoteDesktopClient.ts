@@ -362,8 +362,17 @@ export function sanitizeDeviceSystemSnapshot(
     power: candidate.power ?? { source: 'unknown', batteryPct: null, charging: null },
     cpu: {
       model: typeof candidate.cpu.model === 'string' ? candidate.cpu.model : '',
-      logicalCores: typeof candidate.cpu.logicalCores === 'number' && candidate.cpu.logicalCores >= 1 ? Math.round(candidate.cpu.logicalCores) : 1,
-      ...(typeof candidate.cpu.physicalCores === 'number' && candidate.cpu.physicalCores >= 1 ? { physicalCores: Math.round(candidate.cpu.physicalCores) } : {}),
+      logicalCores:
+        typeof candidate.cpu.logicalCores === 'number' &&
+        Number.isFinite(candidate.cpu.logicalCores) &&
+        candidate.cpu.logicalCores >= 1
+          ? Math.round(candidate.cpu.logicalCores)
+          : null,
+      ...(typeof candidate.cpu.physicalCores === 'number' &&
+      Number.isFinite(candidate.cpu.physicalCores) &&
+      candidate.cpu.physicalCores >= 1
+        ? { physicalCores: Math.round(candidate.cpu.physicalCores) }
+        : {}),
       usagePct: optPct(candidate.cpu.usagePct),
     },
     memory: {

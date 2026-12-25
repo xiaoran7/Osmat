@@ -197,6 +197,7 @@ vi.mock('../src/state/archivedSessionsStore', () => ({
 }));
 
 vi.mock('../src/state/remoteSessionPreferences', () => ({
+  resetRemoteComposerCapabilities: vi.fn(),
   setRemotePreferenceScope: (...args: unknown[]) => mockSetRemotePreferenceScope(...args),
   syncPendingChoices: (...args: unknown[]) => mockSyncPendingChoices(...args),
 }));
