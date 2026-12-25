@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复远程桌面画布键盘处理（`apps/web/src/lib/remoteDesktopInput.ts`、`apps/web/src/components/RemoteDesktopCanvasSurface.tsx`）未过滤输入法组合键（`Process` / `keyCode: 229`）、`Dead`、`AltGraph` 及 Runner 不支持按键（`CapsLock`/`NumLock`/`ScrollLock`/`ContextMenu`/`Ctrl+-`/`Ctrl+/` 等）导致触发 HTTP 400 `unsupported_input_key` 报错横幅、误注入 `KeyA` 与拦截浏览器缩放的问题：`CanvasKeyEventLike` 新增 `keyCode` 并在 `onKeyDown` 透传 `e.nativeEvent.keyCode`，`isCanvasFocusReleaseShortcut` 增加 `keyCode !== 229` 守卫，`buildCanvasKeyInputPayload` 在检查 `code` 与调用 `e.preventDefault()` 前优先过滤输入法/死键并按 Runner 白名单（`Enter`/`Backspace`/`Tab`/`Escape`/`Esc`/`Delete`/`Arrow*`/`Home`/`End`/`PageUp`/`PageDown`/`Space`/`' '`/`F1`–`F12`/`KeyA`–`KeyZ`/`Digit0`–`Digit9`/单 ASCII 字母数字）约束 `kind: "key"` 载荷，保留未修饰可打印文本（含中文与 `-`/`/`）转发，并新增 `apps/web/test/remote-desktop-input.test.ts` 回归测试。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
