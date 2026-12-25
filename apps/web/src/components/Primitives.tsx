@@ -118,6 +118,7 @@ export function SegmentedControl<T extends string>({
   mode = 'radio',
   idPrefix,
   panelId,
+  disabled = false,
 }: {
   ariaLabel: string;
   options: ReadonlyArray<SegmentOption<T>>;
@@ -128,6 +129,7 @@ export function SegmentedControl<T extends string>({
   mode?: 'radio' | 'tab';
   idPrefix?: string;
   panelId?: (value: T) => string;
+  disabled?: boolean;
 }) {
   const generatedId = useId().replace(/:/g, '');
   const baseId = idPrefix ?? generatedId;
@@ -135,6 +137,7 @@ export function SegmentedControl<T extends string>({
   const itemId = (val: T) => `${baseId}-${isTabMode ? 'tab' : 'seg'}-${val}`;
 
   const handleKeyDown = (idx: number, e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (disabled) return;
     let nextIdx = -1;
     if (e.key === 'ArrowRight') nextIdx = (idx + 1) % options.length;
     else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + options.length) % options.length;
@@ -155,6 +158,7 @@ export function SegmentedControl<T extends string>({
     <div
       role={isTabMode ? 'tablist' : 'radiogroup'}
       aria-label={ariaLabel}
+      aria-disabled={disabled || undefined}
       className={`ht-seg-track${compact ? ' is-compact' : ''}${isScrollable ? ' is-scrollable' : ''}`}
     >
       {options.map((opt, idx) => {
@@ -168,9 +172,11 @@ export function SegmentedControl<T extends string>({
             aria-checked={isTabMode ? undefined : selected}
             aria-selected={isTabMode ? selected : undefined}
             aria-controls={panelId?.(opt.value)}
+            disabled={disabled}
             tabIndex={selected ? 0 : -1}
             className={`ht-seg-btn${selected ? ' active' : ''}`}
             onClick={() => {
+              if (disabled) return;
               if (!selected) triggerControlHaptic('tick');
               onChange(opt.value);
             }}

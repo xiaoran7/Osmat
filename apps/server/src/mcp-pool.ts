@@ -510,6 +510,10 @@ function evictSignatureFromPools(sig: string): void {
   }
 }
 
+export function evictMcpServerFromPool(cfg: McpPoolServerConfig): void {
+  evictSignatureFromPools(buildMcpServerSignature(cfg));
+}
+
 export function reconcileMcpPoolScope(scopeKey: string, activeSignatures: Iterable<string>): void {
   const prev = scopeSignatures.get(scopeKey);
   const next = new Set(activeSignatures);
