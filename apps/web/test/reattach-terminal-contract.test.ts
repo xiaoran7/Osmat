@@ -2,6 +2,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PersistentChatSession } from '@osmat/protocol';
+import { getStreamingDeltaSnapshot } from '../src/state/ephemeralStores';
 import { fetchProductBootstrap } from '../src/state/productApiClient';
 import { LS_PRODUCT_KEYS } from '../src/state/productAndroidBridge';
 import { DEFAULT_PRODUCT_SETTINGS } from '../src/state/productSseClient';
@@ -552,6 +553,85 @@ describe('reattachActiveSessionRun server-confirmed terminal contract', () => {
     expect(await h.reattach('sess-dual-3')).toBe(false);
     expect(activeCalls).toBe(4);
     expect(h.getPendingApproval()).toBeNull();
+  });
+
+  it('cancels pending rAF and prevents stale streamingDeltaSnapshot resurrection on non-terminal disconnect', async () => {
+    installMockWindow('4390');
+    let nextRafId = 10;
+    const queuedRafs = new Map<number, FrameRequestCallback>();
+    const capturedCallbacks: FrameRequestCallback[] = [];
+    const cancelledRafIds: number[] = [];
+    const win = window as unknown as {
+      requestAnimationFrame: (cb: FrameRequestCallback) => number;
+      cancelAnimationFrame: (id: number) => void;
+    };
+    win.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      const id = nextRafId++;
+      capturedCallbacks.push(cb);
+      queuedRafs.set(id, cb);
+      return id;
+    };
+    win.cancelAnimationFrame = (id: number) => {
+      cancelledRafIds.push(id);
+      queuedRafs.delete(id);
+    };
+
+    let activeCalls = 0;
+    let eventsCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/v1/product/bootstrap')) {
+        return Response.json({ ok: true, sessions: [], memory: {}, skills: [], settings: {} });
+      }
+      if (url.includes('/v1/runs/active')) {
+        activeCalls += 1;
+        return Response.json({
+          ok: true,
+          runs: [{
+            runId: 'run-raf-1',
+            sessionId: 'sess-raf-1',
+            startedAt: '2026-12-23T00:00:10Z',
+            finished: false,
+            lastSeq: activeCalls === 1 ? 1 : 2,
+            pendingApproval: { approvalId: 'appr-raf-1', toolCallId: 'tc-r1', toolName: 'exec_shell', code: 'shell', reason: 'Run command', risk: 'high' },
+          }],
+        });
+      }
+      if (url.includes('/v1/runs/run-raf-1/events')) {
+        eventsCalls += 1;
+        return makeSseResponse(
+          eventsCalls === 1
+            ? ['id: 1\nevent: text_delta\ndata: {"runId":"run-raf-1","sessionId":"sess-raf-1","turn":1,"delta":"stale partial output"}\n\n']
+            : [],
+          'run-raf-1',
+        );
+      }
+      return Response.json({ ok: false }, { status: 404 });
+    }));
+    expect((await fetchProductBootstrap()).connectionMode).toBe('server-hub');
+
+    vi.useFakeTimers();
+    const h = createHarness('server-hub', 'sess-raf-1', 'queued after raf');
+    const promise = h.reattach('sess-raf-1');
+    await vi.runAllTimersAsync();
+    expect(await promise).toBe(true);
+
+    // Pending rAF scheduled by text_delta must be cancelled on non-terminal exit
+    expect(capturedCallbacks.length).toBeGreaterThan(0);
+    expect(cancelledRafIds).toEqual([10]);
+    expect(queuedRafs.size).toBe(0);
+    expect(getStreamingDeltaSnapshot()).toBeNull();
+
+    // Even if a stale rAF callback fires asynchronously after disconnect, snapshot stays null
+    for (const cb of capturedCallbacks) cb(16);
+    expect(getStreamingDeltaSnapshot()).toBeNull();
+
+    // Existing keepActiveState contracts remain intact
+    expect(h.getSessions()[0]?.entries.map((e) => e.id)).toEqual(['u1']);
+    expect(h.getPendingApproval()).toMatchObject({ approvalId: 'appr-raf-1', runId: 'run-raf-1' });
+    expect(h.deps.streamingRunRef.current).toBeNull();
+    expect(h.sendPromptMock).not.toHaveBeenCalled();
+    expect(h.getQueued()).toEqual([expect.objectContaining({ id: 'q-1', paused: true })]);
   });
 
   it('leaves browser-local mode unaffected', async () => {

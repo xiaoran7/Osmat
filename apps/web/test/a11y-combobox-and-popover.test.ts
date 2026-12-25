@@ -6,11 +6,121 @@
  * AgentHubComposer, ComposerToolsPopovers, ContextUsageButton, and ComposerRemoteAgentPopover.
  * Author: Tanner
  */
-import { createElement, type ReactElement, type ReactNode } from 'react';
+import { createElement, type Context, type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+type HookHarness = {
+  cursor: number;
+  states: unknown[];
+  refs: Array<{ current: unknown }>;
+  memos: Array<{ value: unknown; deps?: unknown[] }>;
+  effects: Array<{ deps?: unknown[]; cleanup?: (() => void) | void }>;
+  pendingEffects: Array<{ index: number; create: () => void | (() => void); deps?: unknown[]; layout?: boolean }>;
+};
+
+const harnessRef = vi.hoisted(() => ({ current: null as HookHarness | null }));
+
+function depsChanged(prev?: unknown[], next?: unknown[]): boolean {
+  if (!prev || !next || prev.length !== next.length) return true;
+  for (let i = 0; i < prev.length; i += 1) {
+    if (!Object.is(prev[i], next[i])) return true;
+  }
+  return false;
+}
+
+function createHookHarness(): HookHarness {
+  return { cursor: 0, states: [], refs: [], memos: [], effects: [], pendingEffects: [] };
+}
+
+function flushHarnessEffects(h: HookHarness, filter?: (e: { layout?: boolean }) => boolean): void {
+  const remaining: HookHarness['pendingEffects'] = [];
+  for (const eff of h.pendingEffects) {
+    if (filter && !filter(eff)) {
+      remaining.push(eff);
+      continue;
+    }
+    const prev = h.effects[eff.index];
+    if (!prev || depsChanged(prev.deps, eff.deps)) {
+      prev?.cleanup?.();
+      const cleanup = eff.create();
+      h.effects[eff.index] = { deps: eff.deps, cleanup };
+    }
+  }
+  h.pendingEffects = remaining;
+}
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>();
+  return {
+    ...actual,
+    useState<T>(initial: T | (() => T)) {
+      const h = harnessRef.current;
+      if (!h) return actual.useState(initial);
+      const idx = h.cursor++;
+      if (!(idx in h.states)) {
+        h.states[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
+      }
+      const setState = (next: T | ((prev: T) => T)) => {
+        h.states[idx] = typeof next === 'function' ? (next as (prev: T) => T)(h.states[idx] as T) : next;
+      };
+      return [h.states[idx] as T, setState] as const;
+    },
+    useRef<T>(initial: T) {
+      const h = harnessRef.current;
+      if (!h) return actual.useRef(initial);
+      const idx = h.cursor++;
+      if (!h.refs[idx]) h.refs[idx] = { current: initial };
+      return h.refs[idx] as { current: T };
+    },
+    useMemo<T>(factory: () => T, deps?: unknown[]) {
+      const h = harnessRef.current;
+      if (!h) return actual.useMemo(factory, deps);
+      const idx = h.cursor++;
+      const prev = h.memos[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        const value = factory();
+        h.memos[idx] = { value, deps };
+        return value;
+      }
+      return prev.value as T;
+    },
+    useCallback<T extends (...args: never[]) => unknown>(fn: T, deps?: unknown[]) {
+      const h = harnessRef.current;
+      if (!h) return actual.useCallback(fn, deps ?? []);
+      const idx = h.cursor++;
+      const prev = h.memos[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        h.memos[idx] = { value: fn, deps };
+        return fn;
+      }
+      return prev.value as T;
+    },
+    useEffect(create: () => void | (() => void), deps?: unknown[]) {
+      const h = harnessRef.current;
+      if (!h) return actual.useEffect(create, deps);
+      const idx = h.cursor++;
+      h.pendingEffects.push({ index: idx, create, deps, layout: false });
+    },
+    useLayoutEffect(create: () => void | (() => void), deps?: unknown[]) {
+      const h = harnessRef.current;
+      if (!h) return actual.useLayoutEffect(create, deps);
+      const idx = h.cursor++;
+      h.pendingEffects.push({ index: idx, create, deps, layout: true });
+    },
+    useId() {
+      if (!harnessRef.current) return actual.useId();
+      return 'cmdk-test';
+    },
+    useContext<T>(ctx: Context<T>) {
+      if (!harnessRef.current) return actual.useContext(ctx);
+      return (ctx as unknown as { _currentValue: T })._currentValue;
+    },
+  };
+});
+
 import { AgentHubComposer } from '../src/components/AgentHubComposer';
-import { CheckpointsModal, CommandPaletteModal } from '../src/components/CommandPaletteAndCheckpoints';
+import { CheckpointsModal, CommandPaletteModal, clampPaletteActiveIndex } from '../src/components/CommandPaletteAndCheckpoints';
 import { ContextUsageButton } from '../src/components/ComposerContextRing';
 import { ComposerRemoteAgentPopover } from '../src/components/ComposerRemoteTargetPicker';
 import { ComposerSlashAndFileMenu } from '../src/components/ComposerSlashAndFileMenu';
@@ -259,6 +369,181 @@ describe('CommandPaletteModal & CheckpointsModal accessibility', () => {
     onKeyDown({ key: 'Enter', isComposing: false, nativeEvent: { isComposing: false, keyCode: 13 }, preventDefault: preventReal, timeStamp: 500 });
     expect(preventReal).toHaveBeenCalledTimes(1);
     expect(openContextSidebar).toHaveBeenCalledWith('overview');
+  });
+
+  it('clamps stale activeIdx when filtered results shrink under an unchanged query and normalizes state across regrowth, empty results, and IME guards', () => {
+    expect(clampPaletteActiveIndex(4, 2)).toBe(0);
+    expect(clampPaletteActiveIndex(-1, 2)).toBe(0);
+    expect(clampPaletteActiveIndex(1, 2)).toBe(1);
+    expect(clampPaletteActiveIndex(0, 0)).toBe(-1);
+
+    vi.stubGlobal('window', {
+      requestAnimationFrame: () => 0,
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+    });
+
+    const selectSession = vi.fn();
+    const setActivePage = vi.fn();
+    const makeSessions = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        sessionId: `s-${i + 1}`,
+        title: `TargetItem ${i + 1}`,
+        modelId: 'openai/gpt-5',
+        pinned: false,
+        archived: false,
+      }));
+
+    const h = createHookHarness();
+    harnessRef.current = h;
+    try {
+      const renderPalette = (sessionCount: number) => {
+        h.cursor = 0;
+        h.pendingEffects = [];
+        const store = makeStubStore({
+          sessions: makeSessions(sessionCount),
+          selectSession,
+          setActivePage,
+        });
+        return CommandPaletteModal({ store, themeMode: 'light', onToggleQuickTheme: () => {} });
+      };
+
+      const scrolledSelectors: string[] = [];
+      const scrollSpy = vi.fn();
+      const querySelectorSpy = vi.fn((selector: string) => {
+        scrolledSelectors.push(selector);
+        return { scrollIntoView: scrollSpy };
+      });
+      const attachListRef = (tree: ReactNode) => {
+        const listbox = findElement(tree, (el) => el.props.role === 'listbox');
+        const refObj = (listbox as unknown as { props?: { ref?: { current: unknown } } })?.props?.ref
+          ?? (listbox as unknown as { ref?: { current: unknown } })?.ref;
+        if (refObj && typeof refObj === 'object') {
+          refObj.current = { querySelector: querySelectorSpy };
+        }
+      };
+
+      const getInput = (t: ReactNode) => findElement(t, (el) => el.type === 'input' && el.props.type === 'search')!;
+      const getOptions = (t: ReactNode) => collectElements(t, (el) => el.props.role === 'option');
+      const fireKey = (t: ReactNode, event: Record<string, unknown>) => {
+        (getInput(t).props.onKeyDown as (e: Record<string, unknown>) => void)(event);
+      };
+      const stepDown = (sessionCount: number, steps: number, tsBase: number) => {
+        for (let step = 0; step < steps; step += 1) {
+          fireKey(tree, { key: 'ArrowDown', isComposing: false, preventDefault: vi.fn(), timeStamp: tsBase + step * 10 });
+          tree = renderPalette(sessionCount);
+          attachListRef(tree);
+          flushHarnessEffects(h);
+        }
+      };
+
+      // 1. Mount with 6 matching sessions, set query to 'targetitem', move activeIdx to 4
+      let tree = renderPalette(6);
+      attachListRef(tree);
+      flushHarnessEffects(h);
+      (getInput(tree).props.onChange as (e: { target: { value: string } }) => void)({ target: { value: 'targetitem' } });
+      tree = renderPalette(6);
+      attachListRef(tree);
+      flushHarnessEffects(h);
+      stepDown(6, 4, 100);
+
+      let options = getOptions(tree);
+      let input = getInput(tree);
+      expect(options).toHaveLength(6);
+      expect(input.props['aria-activedescendant']).toBe(options[4]!.props.id);
+      expect(options[4]!.props['aria-selected']).toBe(true);
+      expect(options[4]!.props['data-active']).toBe('true');
+
+      // 2. Shrink filtered results from 6 -> 3 while query stays 'targetitem' (stale activeIdx=4 before effects flush)
+      scrolledSelectors.length = 0;
+      scrollSpy.mockClear();
+      tree = renderPalette(3);
+      attachListRef(tree);
+      options = getOptions(tree);
+      input = getInput(tree);
+      expect(options).toHaveLength(3);
+      expect(input.props['aria-activedescendant']).toBe(options[0]!.props.id);
+      expect(options.map((o) => [o.props['aria-selected'], o.props['data-active']])).toEqual([
+        [true, 'true'],
+        [false, 'false'],
+        [false, 'false'],
+      ]);
+
+      // Layout effect scrolls to clamped option 0
+      flushHarnessEffects(h, (eff) => Boolean(eff.layout));
+      expect(scrolledSelectors).toEqual(['[data-cmdk-idx="0"]']);
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+
+      // IME guards remain intact on clamped option 0 (composing + <50ms post-compositionEnd window)
+      const preventIme = vi.fn();
+      fireKey(tree, { key: 'Enter', isComposing: true, preventDefault: preventIme, timeStamp: 900 });
+      fireKey(tree, { key: 'Enter', nativeEvent: { keyCode: 229 }, preventDefault: preventIme, timeStamp: 910 });
+      expect(preventIme).not.toHaveBeenCalled();
+      expect(selectSession).not.toHaveBeenCalled();
+
+      (input.props.onCompositionEnd as (e: { timeStamp: number }) => void)({ timeStamp: 1000 });
+      const preventPostComp = vi.fn();
+      fireKey(tree, { key: 'Enter', isComposing: false, preventDefault: preventPostComp, timeStamp: 1030 });
+      expect(preventPostComp).toHaveBeenCalledTimes(1);
+      expect(selectSession).not.toHaveBeenCalled();
+
+      // Confirmed Enter (>= 50ms) executes clamped option 0 (s-1)
+      const preventEnter = vi.fn();
+      fireKey(tree, { key: 'Enter', isComposing: false, preventDefault: preventEnter, timeStamp: 1060 });
+      expect(preventEnter).toHaveBeenCalledTimes(1);
+      expect(selectSession).toHaveBeenCalledWith('s-1');
+
+      // ArrowUp from stale activeIdx=4 on 3 items steps from clamped 0 -> 2 (not 0)
+      fireKey(tree, { key: 'ArrowUp', isComposing: false, preventDefault: vi.fn(), timeStamp: 1100 });
+      tree = renderPalette(3);
+      options = getOptions(tree);
+      expect(getInput(tree).props['aria-activedescendant']).toBe(options[2]!.props.id);
+      expect(options[2]!.props['aria-selected']).toBe(true);
+      expect(options[2]!.props['data-active']).toBe('true');
+
+      // ArrowDown from stale activeIdx=4 on 3 items steps from clamped 0 -> 1 (not 2)
+      tree = renderPalette(6);
+      flushHarnessEffects(h);
+      stepDown(6, 2, 1200);
+      expect(getOptions(tree)[4]!.props['aria-selected']).toBe(true);
+      tree = renderPalette(3);
+      fireKey(tree, { key: 'ArrowDown', isComposing: false, preventDefault: vi.fn(), timeStamp: 1250 });
+      tree = renderPalette(3);
+      options = getOptions(tree);
+      expect(getInput(tree).props['aria-activedescendant']).toBe(options[1]!.props.id);
+      expect(options[1]!.props['aria-selected']).toBe(true);
+      expect(options[1]!.props['data-active']).toBe('true');
+
+      // 3. Shrink from 6 (activeIdx=4) -> 2, flush effects (normalizing activeIdx to 0), then grow back to 6:
+      // focus must stay at 0 rather than jumping back to stale index 4.
+      tree = renderPalette(6);
+      flushHarnessEffects(h);
+      stepDown(6, 3, 1300);
+      expect(getOptions(tree)[4]!.props['aria-selected']).toBe(true);
+
+      tree = renderPalette(2);
+      flushHarnessEffects(h);
+      tree = renderPalette(6);
+      options = getOptions(tree);
+      expect(getInput(tree).props['aria-activedescendant']).toBe(options[0]!.props.id);
+      expect(options[0]!.props['aria-selected']).toBe(true);
+      expect(options[4]!.props['aria-selected']).toBe(false);
+
+      // 4. Empty filtered results: safeActiveIdx === -1, no aria-activedescendant, no scrollIntoView DOM query, Enter is no-op
+      querySelectorSpy.mockClear();
+      selectSession.mockClear();
+      tree = renderPalette(0);
+      flushHarnessEffects(h);
+      input = getInput(tree);
+      expect(input.props['aria-expanded']).toBe(false);
+      expect(input.props['aria-activedescendant']).toBeUndefined();
+      expect(querySelectorSpy).not.toHaveBeenCalled();
+      fireKey(tree, { key: 'Enter', isComposing: false, preventDefault: vi.fn(), timeStamp: 1500 });
+      expect(selectSession).not.toHaveBeenCalled();
+    } finally {
+      harnessRef.current = null;
+      vi.unstubAllGlobals();
+    }
   });
 });
 

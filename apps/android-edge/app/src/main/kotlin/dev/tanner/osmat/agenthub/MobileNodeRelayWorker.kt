@@ -40,6 +40,7 @@ internal class MobileNodeRelayWorker(
     private val authPaused = AtomicBoolean(false)
     private val networkAvailable = AtomicBoolean(true)
     private val resetGeneration = AtomicLong(0L)
+    private val networkGeneration = AtomicLong(0L)
     private val seenCommandIds = LinkedHashSet<String>()
     private val wakeLock = ReentrantLock()
     private val wakeCondition = wakeLock.newCondition()
@@ -104,9 +105,13 @@ internal class MobileNodeRelayWorker(
 
     fun currentResetGeneration(): Long = resetGeneration.get()
 
-    fun setNetworkAvailable(available: Boolean) {
+    fun setNetworkAvailable(available: Boolean, networkChanged: Boolean = false) {
         val prev = networkAvailable.getAndSet(available)
-        if (!available || !prev) {
+        if (!available || networkChanged) {
+            networkGeneration.incrementAndGet()
+            runCatching { activeRelayAbortHook?.invoke() }
+            signalWake()
+        } else if (!prev) {
             signalWake()
         }
     }
@@ -171,11 +176,17 @@ internal class MobileNodeRelayWorker(
                     })
                 }.toString()
                 val hbGen = resetGeneration.get()
+                val hbNetGen = networkGeneration.get()
                 val hbRes = agentHubClient.proxyJson(
                     "POST",
                     "/v3/remote/mobile-nodes/heartbeat",
                     hbPayload,
-                    isCancelled = { !relayRunning.get() || resetGeneration.get() != hbGen },
+                    isCancelled = {
+                        !relayRunning.get() ||
+                            resetGeneration.get() != hbGen ||
+                            networkGeneration.get() != hbNetGen ||
+                            !networkAvailable.get()
+                    },
                     onAbortableConnection = { activeRelayAbortHook = it },
                 )
                 if (resetGeneration.get() != hbGen) {
@@ -183,6 +194,10 @@ internal class MobileNodeRelayWorker(
                     lastHeartbeatAtMs = 0L
                     errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
                     unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
+                    continue
+                }
+                if (networkGeneration.get() != hbNetGen || !networkAvailable.get()) {
+                    errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
                     continue
                 }
                 if (hbRes.status == 401 || hbRes.status == 403) {
@@ -195,7 +210,7 @@ internal class MobileNodeRelayWorker(
                     continue
                 }
                 if (!hbRes.ok) {
-                    waitInterruptibly(errorBackoffMs, seqBefore)
+                    waitInterruptibly(computeFailureDelayMs(hbRes, errorBackoffMs), seqBefore)
                     errorBackoffMs = (errorBackoffMs * 2).coerceAtMost(MAX_ERROR_BACKOFF_MS)
                     continue
                 }
@@ -205,13 +220,19 @@ internal class MobileNodeRelayWorker(
             }
 
             val pollGen = resetGeneration.get()
+            val pollNetGen = networkGeneration.get()
             val pollStart = System.currentTimeMillis()
             val pollRes = agentHubClient.proxyJson(
                 method = "GET",
                 pathWithQuery = "/v3/remote/mobile-nodes/$encodedNode/poll?wait_ms=$LONG_POLL_WAIT_MS",
                 requestBody = null,
                 readTimeoutMs = LONG_POLL_READ_TIMEOUT_MS,
-                isCancelled = { !relayRunning.get() || resetGeneration.get() != pollGen },
+                isCancelled = {
+                    !relayRunning.get() ||
+                        resetGeneration.get() != pollGen ||
+                        networkGeneration.get() != pollNetGen ||
+                        !networkAvailable.get()
+                },
                 onAbortableConnection = { activeRelayAbortHook = it },
             )
             if (resetGeneration.get() != pollGen) {
@@ -219,6 +240,10 @@ internal class MobileNodeRelayWorker(
                 lastHeartbeatAtMs = 0L
                 errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
                 unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
+                continue
+            }
+            if (networkGeneration.get() != pollNetGen || !networkAvailable.get()) {
+                errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
                 continue
             }
             if (pollRes.status == 401 || pollRes.status == 403) {
@@ -231,7 +256,7 @@ internal class MobileNodeRelayWorker(
                 continue
             }
             if (!pollRes.ok) {
-                waitInterruptibly(errorBackoffMs, seqBefore)
+                waitInterruptibly(computeFailureDelayMs(pollRes, errorBackoffMs), seqBefore)
                 errorBackoffMs = (errorBackoffMs * 2).coerceAtMost(MAX_ERROR_BACKOFF_MS)
                 continue
             }
@@ -335,6 +360,20 @@ internal class MobileNodeRelayWorker(
                 isCancelled = { resetGeneration.get() != expectedGeneration },
             )
         }
+    }
+
+    private fun computeFailureDelayMs(
+        res: AgentHubGatewayClient.GatewayCallResult,
+        fallbackBackoffMs: Long,
+    ): Long {
+        if (res.status == 429 || res.status == 503) {
+            NativeAgentHubStreamPolicy.parseRetryAfterMs(
+                retryAfterHeader = res.retryAfter,
+                minMs = NativeAgentHubStreamPolicy.MIN_RETRY_AFTER_MS,
+                maxMs = NativeAgentHubStreamPolicy.MAX_BACKGROUND_RETRY_AFTER_MS,
+            )?.let { return it }
+        }
+        return fallbackBackoffMs
     }
 
     private fun waitInterruptibly(delayMs: Long, expectedWakeSeq: Long) {
