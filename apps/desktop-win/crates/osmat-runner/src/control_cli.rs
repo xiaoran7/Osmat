@@ -232,19 +232,9 @@ fn apply(action: &str, path: &Path, root: &Path, install: &Path) -> io::Result<S
     let (state, previous) = registration(&doc, root);
     let runtime = match action {
         "status" => return Ok(state),
-        "update" if state == State::Ready => {
-            sweep_unused_runtimes(root, previous.as_deref());
-            return Ok(state);
-        }
         "update" if !matches!(state, State::Outdated | State::Incomplete) => return Ok(state),
-        "enable" if state == State::Ready => {
-            sweep_unused_runtimes(root, previous.as_deref());
-            return Ok(state);
-        }
-        "remove" if state == State::Absent => {
-            sweep_unused_runtimes(root, None);
-            return Ok(state);
-        }
+        "enable" if state == State::Ready => return Ok(state),
+        "remove" if state == State::Absent => return Ok(state),
         _ if state == State::External => {
             return Err(io::Error::other("同名 MCP 服务由其他配置管理"))
         }
@@ -274,53 +264,29 @@ fn apply(action: &str, path: &Path, root: &Path, install: &Path) -> io::Result<S
     }
     file.persist(path).map_err(|err| err.error)?;
     let active = runtime.map(|rt| rt.keep());
-    // Sweep orphaned cli-* runtimes except the active one; skip any runtime whose node.exe is locked.
-    sweep_unused_runtimes(root, active.as_deref());
+    // Only clean up the previous managed runtime explicitly replaced/removed by this config.toml
+    // so sibling CODEX_HOME profiles sharing the same control root keep their own runtimes intact.
+    if let Some(dir) = previous
+        .filter(|p| !paths_match(p, root) && !active.as_deref().is_some_and(|a| paths_match(p, a)))
+    {
+        remove_unused_runtime(root, &dir);
+    }
     Ok(registration(&doc, root).0)
 }
 
-fn sweep_unused_runtimes(root: &Path, active: Option<&Path>) {
-    let Ok(canonical_root) = root.canonicalize() else {
-        return;
-    };
-    let canonical_active = match active {
-        Some(path) => match path.canonicalize() {
-            Ok(canonical) => Some(canonical),
-            Err(_) => return,
-        },
-        None => None,
-    };
-    let Ok(entries) = fs::read_dir(&canonical_root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if !kind.is_dir() {
-            continue;
-        }
-        if !is_cli_runtime_name(&entry.file_name().to_string_lossy()) {
-            continue;
-        }
-        let path = entry.path();
-        if canonical_active
-            .as_deref()
-            .is_some_and(|active_dir| paths_match(&path, active_dir))
-        {
-            continue;
-        }
-        remove_unused_runtime(&canonical_root, &path);
-    }
-}
-
 fn remove_unused_runtime(root: &Path, dir: &Path) {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
     let (Ok(root), Ok(path), Some(name)) =
         (root.canonicalize(), dir.canonicalize(), dir.file_name())
     else {
         return;
     };
-    if !paths_match(&path, &root.join(name)) {
+    if !is_cli_runtime_name(&name.to_string_lossy()) || !paths_match(&path, &root.join(name)) {
         return;
     }
     match fs::remove_file(path.join("node.exe")) {
@@ -472,58 +438,161 @@ mod tests {
         let root = temp.path().join("control");
         let path = temp.path().join("config.toml");
         make_bundle(temp.path(), true);
-        assert_eq!(apply("enable", &path, &root, temp.path()).unwrap(), State::Ready);
+        assert_eq!(
+            apply("enable", &path, &root, temp.path()).unwrap(),
+            State::Ready
+        );
 
         let mut doc = read_config(&path).unwrap().parse::<DocumentMut>().unwrap();
         let active_dir = registration(&doc, &root).1.unwrap();
-        let upper_command = active_dir
-            .join("NODE.EXE")
-            .to_string_lossy()
-            .to_uppercase();
-        let lower_entry = active_dir
-            .join(ENTRY)
-            .to_string_lossy()
-            .to_lowercase();
+        let upper_command = active_dir.join("NODE.EXE").to_string_lossy().to_uppercase();
+        let lower_entry = active_dir.join(ENTRY).to_string_lossy().to_lowercase();
         doc["mcp_servers"][NAME]["command"] = value(upper_command);
         doc["mcp_servers"][NAME]["args"] = value(Array::from_iter([lower_entry]));
         assert_eq!(registration(&doc, &root).0, State::Ready);
     }
 
     #[test]
-    fn apply_sweeps_orphaned_cli_dirs_including_missing_node_exe_without_touching_status() {
+    fn repair_and_remove_clean_previous_runtime_even_when_node_exe_is_missing_without_touching_status(
+    ) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("control");
         let path = temp.path().join("config.toml");
         make_bundle(temp.path(), true);
 
-        assert_eq!(apply("enable", &path, &root, temp.path()).unwrap(), State::Ready);
+        assert_eq!(
+            apply("enable", &path, &root, temp.path()).unwrap(),
+            State::Ready
+        );
         let doc = read_config(&path).unwrap().parse::<DocumentMut>().unwrap();
-        let active = registration(&doc, &root).1.unwrap();
-
-        // Create two orphaned cli-* directories: one with node.exe and one missing node.exe,
-        // plus an unrelated directory that must never be deleted.
-        let orphan_with_node = root.join("cli-orphan-with-node");
-        fs::create_dir_all(&orphan_with_node).unwrap();
-        fs::write(orphan_with_node.join("node.exe"), b"node").unwrap();
-        fs::write(orphan_with_node.join("stale.txt"), b"stale").unwrap();
-
-        let orphan_missing_node = root.join("cli-orphan-missing-node");
-        fs::create_dir_all(&orphan_missing_node).unwrap();
-        fs::write(orphan_missing_node.join("leftover.txt"), b"leftover").unwrap();
+        let first = registration(&doc, &root).1.unwrap();
 
         let unrelated = root.join("keep-user-dir");
         fs::create_dir_all(&unrelated).unwrap();
 
-        // Read-only status must not perform cleanup scans.
-        assert_eq!(apply("status", &path, &root, temp.path()).unwrap(), State::Ready);
-        assert!(orphan_with_node.exists());
-        assert!(orphan_missing_node.exists());
+        // Simulate a partially broken runtime missing both node.exe and osmat-version.
+        fs::remove_file(first.join("node.exe")).unwrap();
+        fs::remove_file(first.join("osmat-version")).unwrap();
 
-        // Mutating/maintenance apply sweeps all orphaned cli-* dirs while keeping active and unrelated.
-        assert_eq!(apply("update", &path, &root, temp.path()).unwrap(), State::Ready);
-        assert!(active.exists());
+        // Read-only status must not delete anything.
+        assert_eq!(
+            apply("status", &path, &root, temp.path()).unwrap(),
+            State::Incomplete
+        );
+        assert!(first.exists());
+
+        // Repair replaces the broken runtime and removes the old directory even though node.exe is absent.
+        assert_eq!(
+            apply("repair", &path, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+        let doc = read_config(&path).unwrap().parse::<DocumentMut>().unwrap();
+        let second = registration(&doc, &root).1.unwrap();
+        assert_ne!(second, first);
+        assert!(!first.exists());
+        assert!(second.exists());
         assert!(unrelated.exists());
-        assert!(!orphan_with_node.exists());
-        assert!(!orphan_missing_node.exists());
+
+        // Remove cleans up its own runtime even if node.exe was already missing.
+        fs::remove_file(second.join("node.exe")).unwrap();
+        assert_eq!(
+            apply("remove", &path, &root, temp.path()).unwrap(),
+            State::Absent
+        );
+        assert!(!second.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn shared_root_multiple_configs_preserve_sibling_runtimes_across_enable_update_and_remove() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("control");
+        let config_a = temp.path().join("codex-a").join("config.toml");
+        let config_b = temp.path().join("codex-b").join("config.toml");
+        make_bundle(temp.path(), true);
+
+        let current = |cfg: &Path| {
+            let doc = read_config(cfg).unwrap().parse::<DocumentMut>().unwrap();
+            registration(&doc, &root).1
+        };
+
+        // Enable A, then enable B sharing the same control root: B must not delete A's runtime.
+        assert_eq!(
+            apply("enable", &config_a, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+        let dir_a1 = current(&config_a).unwrap();
+        assert_eq!(
+            apply("enable", &config_b, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+        let dir_b1 = current(&config_b).unwrap();
+        assert_ne!(dir_a1, dir_b1);
+        assert!(dir_a1.exists());
+        assert!(dir_b1.exists());
+        assert_eq!(
+            apply("status", &config_a, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+
+        // Update A when outdated: removes dir_a1 only, keeping dir_b1 intact.
+        fs::write(dir_a1.join("osmat-version"), "0.1.0").unwrap();
+        assert_eq!(
+            apply("update", &config_a, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+        let dir_a2 = current(&config_a).unwrap();
+        assert_ne!(dir_a2, dir_a1);
+        assert!(!dir_a1.exists());
+        assert!(dir_a2.exists());
+        assert!(dir_b1.exists());
+        assert_eq!(
+            apply("status", &config_b, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+
+        // No-op update on Ready B must preserve both A and B.
+        assert_eq!(
+            apply("update", &config_b, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+        assert!(dir_a2.exists());
+        assert!(dir_b1.exists());
+
+        // Update B when outdated: removes dir_b1 only, keeping dir_a2 intact.
+        fs::write(dir_b1.join("osmat-version"), "0.1.0").unwrap();
+        assert_eq!(
+            apply("update", &config_b, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+        let dir_b2 = current(&config_b).unwrap();
+        assert_ne!(dir_b2, dir_b1);
+        assert!(!dir_b1.exists());
+        assert!(dir_b2.exists());
+        assert!(dir_a2.exists());
+
+        // Remove A (and repeated remove on Absent A) must remove dir_a2 only, keeping B Ready.
+        assert_eq!(
+            apply("remove", &config_a, &root, temp.path()).unwrap(),
+            State::Absent
+        );
+        assert!(!dir_a2.exists());
+        assert!(dir_b2.exists());
+        assert_eq!(
+            apply("remove", &config_a, &root, temp.path()).unwrap(),
+            State::Absent
+        );
+        assert!(dir_b2.exists());
+        assert_eq!(
+            apply("status", &config_b, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+
+        // Finally remove B: cleans up dir_b2.
+        assert_eq!(
+            apply("remove", &config_b, &root, temp.path()).unwrap(),
+            State::Absent
+        );
+        assert!(!dir_b2.exists());
     }
 }
