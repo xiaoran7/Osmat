@@ -42,6 +42,17 @@ interface PendingDeepLinkState {
   target: RemoteDeepLinkTarget;
   source: 'query' | 'sw';
   awaitingRefresh: boolean;
+  refreshed: boolean;
+}
+
+function invokeRefreshSnapshot(
+  onRefreshSnapshot: NonNullable<UseWebPushDeepLinkParams['onRefreshSnapshot']>,
+): Promise<void> {
+  try {
+    return Promise.resolve(onRefreshSnapshot()).catch(() => {});
+  } catch {
+    return Promise.resolve();
+  }
 }
 
 function sameRemoteDeepLinkTarget(a: RemoteDeepLinkTarget | null, b: RemoteDeepLinkTarget | null): boolean {
@@ -76,7 +87,7 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
     if (!isGateway && !isPlatformGatewayBuild()) return null;
     const initial = parseRemoteDeepLinkSearch(window.location.search);
     initialTargetRef.current = initial;
-    return initial ? { target: initial, source: 'query', awaitingRefresh: false } : null;
+    return initial ? { target: initial, source: 'query', awaitingRefresh: false, refreshed: false } : null;
   });
 
   const latestRef = useRef({
@@ -115,7 +126,7 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
         setPending((prev) =>
           prev && sameRemoteDeepLinkTarget(prev.target, committed)
             ? prev
-            : { target: committed, source: 'query', awaitingRefresh: false },
+            : { target: committed, source: 'query', awaitingRefresh: false, refreshed: false },
         );
       }
     }
@@ -139,9 +150,15 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
         }
         // Brand-new session not yet in cached snapshot: refresh before deciding whether it exists
         if (cur.onRefreshSnapshot) {
-          setPending({ target, source: 'sw', awaitingRefresh: true });
-          void Promise.resolve(cur.onRefreshSnapshot()).finally(() => {
-            setPending((prev) => (prev && prev.target === target ? { ...prev, awaitingRefresh: false } : prev));
+          const nextPending: PendingDeepLinkState = {
+            target,
+            source: 'sw',
+            awaitingRefresh: true,
+            refreshed: true,
+          };
+          setPending(nextPending);
+          void invokeRefreshSnapshot(cur.onRefreshSnapshot).finally(() => {
+            setPending((prev) => (prev === nextPending ? { ...prev, awaitingRefresh: false } : prev));
           });
           return;
         }
@@ -152,7 +169,7 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
           return;
         }
       }
-      setPending({ target, source: 'sw', awaitingRefresh: false });
+      setPending({ target, source: 'sw', awaitingRefresh: false, refreshed: false });
     };
     sw.addEventListener('message', onMessage);
     return () => {
@@ -171,13 +188,27 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
     }
     if (!configured || fromCache || lastSyncedAt === null) return;
     const resolved = resolveRemoteDeepLinkTarget(pending.target, sessions);
-    commitPendingTargetRef.current = null;
-    setPending((prev) => (prev === pending ? null : prev));
     if (resolved) {
+      commitPendingTargetRef.current = null;
+      setPending((prev) => (prev === pending ? null : prev));
       latestRef.current.onCloseSettings();
       latestRef.current.onOpenRemoteSession(resolved.runnerId, resolved.hubSessionId);
       return;
     }
+    if (!pending.refreshed && latestRef.current.onRefreshSnapshot) {
+      const nextPending: PendingDeepLinkState = {
+        ...pending,
+        awaitingRefresh: true,
+        refreshed: true,
+      };
+      setPending((prev) => (prev === pending ? nextPending : prev));
+      void invokeRefreshSnapshot(latestRef.current.onRefreshSnapshot).finally(() => {
+        setPending((prev) => (prev === nextPending ? { ...prev, awaitingRefresh: false } : prev));
+      });
+      return;
+    }
+    commitPendingTargetRef.current = null;
+    setPending((prev) => (prev === pending ? null : prev));
     if (pending.source === 'query') {
       latestRef.current.onClearRemoteTarget();
       if (isGateway) syncRemoteDeepLinkToWindow(null);

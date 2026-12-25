@@ -500,4 +500,186 @@ describe('useWebPushDeepLink review guards', () => {
     expect(harness.states[0]).toBeNull();
     expect(location.search).toBe('?runner=pc-1&session=hub-b');
   });
+
+  it('refreshes snapshot once before opening a brand-new session received during pre-app Suspense sync on an already-hydrated snapshot', async () => {
+    const swListeners = new Set<(event: MessageEvent) => void>();
+    const location = {
+      origin: 'https://gateway.osmat.example',
+      pathname: '/',
+      search: '',
+      hash: '',
+    };
+    const replaceState = vi.fn((_state: unknown, _title: string, url: string) => {
+      const parsed = new URL(url, location.origin);
+      location.pathname = parsed.pathname;
+      location.search = parsed.search;
+      location.hash = parsed.hash;
+    });
+    vi.stubGlobal('window', {
+      location,
+      history: { state: null, replaceState },
+    });
+    vi.stubGlobal('navigator', {
+      serviceWorker: {
+        addEventListener: (_type: string, fn: (event: MessageEvent) => void) => swListeners.add(fn),
+        removeEventListener: (_type: string, fn: (event: MessageEvent) => void) => swListeners.delete(fn),
+      },
+    });
+
+    const detachPreApp = attachPreAppWebPushDeepLinkSync();
+    try {
+      // Pre-app Suspense window receives push for brand-new session B
+      for (const fn of swListeners) {
+        fn({
+          data: {
+            type: OSMAT_OPEN_REMOTE_SESSION_MESSAGE,
+            runnerId: 'pc-1',
+            sessionId: 'hub-b',
+          },
+        } as MessageEvent);
+      }
+      expect(location.search).toBe('?runner=pc-1&session=hub-b');
+
+      let resolveRefresh!: () => void;
+      const onRefreshSnapshot = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveRefresh = resolve;
+          }),
+      );
+      const onOpenRemoteSession = vi.fn();
+      const onClearRemoteTarget = vi.fn();
+      const onCloseSettings = vi.fn();
+
+      // Hook mounts already hydrated with only session A
+      let currentParams: UseWebPushDeepLinkParams = {
+        connectionMode: 'platform-gateway',
+        primaryStage: 'local',
+        activeTarget: null,
+        configured: true,
+        fromCache: false,
+        lastSyncedAt: 1000,
+        sessions: [{ runnerId: 'pc-1', hubSessionId: 'hub-a' }],
+        onRefreshSnapshot,
+        onOpenRemoteSession: (runnerId, hubSessionId) => {
+          onOpenRemoteSession(runnerId, hubSessionId);
+          currentParams = { ...currentParams, activeTarget: { runnerId, hubSessionId } };
+        },
+        onClearRemoteTarget,
+        onCloseSettings,
+      };
+      const render = () => {
+        harness.stateIdx = 0;
+        harness.refIdx = 0;
+        harness.effIdx = 0;
+        useWebPushDeepLink(currentParams);
+      };
+      harness.rerender = render;
+      render();
+
+      // Must trigger one refresh rather than immediately rejecting B
+      expect(onRefreshSnapshot).toHaveBeenCalledTimes(1);
+      expect(onClearRemoteTarget).not.toHaveBeenCalled();
+      expect(onOpenRemoteSession).not.toHaveBeenCalled();
+      expect(location.search).toBe('?runner=pc-1&session=hub-b');
+
+      // Snapshot refresh completes and now contains session B
+      currentParams = {
+        ...currentParams,
+        lastSyncedAt: 2000,
+        sessions: [
+          { runnerId: 'pc-1', hubSessionId: 'hub-a' },
+          { runnerId: 'pc-1', hubSessionId: 'hub-b' },
+        ],
+      };
+      resolveRefresh();
+      await Promise.resolve();
+      await Promise.resolve();
+      render();
+
+      expect(onRefreshSnapshot).toHaveBeenCalledTimes(1);
+      expect(onClearRemoteTarget).not.toHaveBeenCalled();
+      expect(onCloseSettings).toHaveBeenCalledTimes(1);
+      expect(onOpenRemoteSession).toHaveBeenCalledTimes(1);
+      expect(onOpenRemoteSession).toHaveBeenCalledWith('pc-1', 'hub-b');
+      expect(harness.states[0]).toBeNull();
+      expect(location.search).toBe('?runner=pc-1&session=hub-b');
+    } finally {
+      detachPreApp();
+    }
+  });
+
+  it('rejects and clears a still-missing query target after a single bounded snapshot refresh', async () => {
+    const location = {
+      origin: 'https://gateway.osmat.example',
+      pathname: '/',
+      search: '?runner=pc-1&session=hub-missing',
+      hash: '',
+    };
+    const replaceState = vi.fn((_state: unknown, _title: string, url: string) => {
+      const parsed = new URL(url, location.origin);
+      location.pathname = parsed.pathname;
+      location.search = parsed.search;
+      location.hash = parsed.hash;
+    });
+    vi.stubGlobal('window', {
+      location,
+      history: { state: null, replaceState },
+    });
+    vi.stubGlobal('navigator', {
+      serviceWorker: {
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+
+    let resolveRefresh!: () => void;
+    const onRefreshSnapshot = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveRefresh = resolve;
+        }),
+    );
+    const onOpenRemoteSession = vi.fn();
+    const onClearRemoteTarget = vi.fn();
+    const onCloseSettings = vi.fn();
+
+    let currentParams: UseWebPushDeepLinkParams = {
+      connectionMode: 'platform-gateway',
+      primaryStage: 'local',
+      activeTarget: null,
+      configured: true,
+      fromCache: false,
+      lastSyncedAt: 1000,
+      sessions: [{ runnerId: 'pc-1', hubSessionId: 'hub-a' }],
+      onRefreshSnapshot,
+      onOpenRemoteSession,
+      onClearRemoteTarget,
+      onCloseSettings,
+    };
+    const render = () => {
+      harness.stateIdx = 0;
+      harness.refIdx = 0;
+      harness.effIdx = 0;
+      useWebPushDeepLink(currentParams);
+    };
+    harness.rerender = render;
+    render();
+
+    expect(onRefreshSnapshot).toHaveBeenCalledTimes(1);
+    expect(onClearRemoteTarget).not.toHaveBeenCalled();
+
+    // Refresh completes but target still does not exist
+    currentParams = { ...currentParams, lastSyncedAt: 2000 };
+    resolveRefresh();
+    await Promise.resolve();
+    await Promise.resolve();
+    render();
+
+    expect(onRefreshSnapshot).toHaveBeenCalledTimes(1);
+    expect(onOpenRemoteSession).not.toHaveBeenCalled();
+    expect(onClearRemoteTarget).toHaveBeenCalledTimes(1);
+    expect(harness.states[0]).toBeNull();
+    expect(location.search).toBe('');
+  });
 });
