@@ -754,4 +754,30 @@ describe('HTTP /v1/collab/* and /v1/arbiter/* Routes', () => {
     expect(mergeRes.status).toBe(200);
     expect(existsSync(join(repo, 'src', 'http-slot.ts'))).toBe(true);
   });
+
+  it('blocks unread /v1/arbiter/check on dirty tracked files until read and supports sessionId continuity', async () => {
+    const repo = initRealGitRepo();
+    const dataDir = makeTempDir('osmat-http-dirty-');
+    const server = createOsmatServer({ port: 0, workspaceDir: repo, dataDir, skipAdbProbe: true, autoStartRunner: false });
+    activeServers.push(server);
+    const { url } = await server.start(0, '127.0.0.1');
+    const post = (ep: string, payload: Record<string, unknown>) =>
+      fetch(`${url}/v1/arbiter/${ep}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+
+    writeFileSync(join(repo, 'src', 'auth.ts'), 'export function login() { return "user-wip"; }\n', 'utf8');
+    const dirtyChk = await post('check', { workspacePath: repo, runId: 'hook-1', relPath: 'src/auth.ts' });
+    expect(dirtyChk.status).toBe(409);
+    const dirtyBody = (await dirtyChk.json()) as { code: string; recoveryInstruction: string };
+    expect(dirtyBody.code).toBe('STALE_READ_CONFLICT');
+    expect(dirtyBody.recoveryInstruction).toContain('read_file');
+
+    expect((await post('read', { workspacePath: repo, runId: 'hook-1', sessionId: 'sess-http', relPath: 'src/auth.ts' })).status).toBe(200);
+    expect((await post('check', { workspacePath: repo, runId: 'hook-1', sessionId: 'sess-http', relPath: 'src/auth.ts' })).status).toBe(200);
+    writeFileSync(join(repo, 'src', 'auth.ts'), 'export function login() { return "sess-t1"; }\n', 'utf8');
+    expect((await post('record', { workspacePath: repo, runId: 'hook-1', sessionId: 'sess-http', relPath: 'src/auth.ts', intentSummary: 'Turn 1' })).status).toBe(200);
+
+    expect((await post('check', { workspacePath: repo, runId: 'hook-2', sessionId: 'sess-http', relPath: 'src/auth.ts' })).status).toBe(200);
+    expect((await post('check', { workspacePath: repo, runId: 'hook-3', sessionId: 'sess-other', relPath: 'src/auth.ts' })).status).toBe(409);
+    expect((await post('check', { workspacePath: repo, runId: 'hook-4', relPath: 'src/auth.ts' })).status).toBe(409);
+  });
 });

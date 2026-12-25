@@ -141,6 +141,7 @@ export const COLLAB_DDL_SQL = `
     prev_hash TEXT NOT NULL,
     next_hash TEXT NOT NULL,
     author_run_id TEXT NOT NULL,
+    author_session_id TEXT,
     author_label TEXT NOT NULL,
     task_title TEXT NOT NULL,
     intent_summary TEXT NOT NULL,
@@ -207,6 +208,9 @@ export function ensureCollabSchema(db: SqliteDatabaseLike): void {
   if (!cols.some((col) => String(col.name ?? '') === 'workspace_path')) {
     db.exec("ALTER TABLE file_change_ledger ADD COLUMN workspace_path TEXT NOT NULL DEFAULT ''");
   }
+  if (!cols.some((col) => String(col.name ?? '') === 'author_session_id')) {
+    db.exec('ALTER TABLE file_change_ledger ADD COLUMN author_session_id TEXT');
+  }
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_change_ledger_workspace ON file_change_ledger(repo_key, workspace_path, rel_path, created_at DESC)',
   );
@@ -266,6 +270,9 @@ export function rowToLedgerEntry(row: Record<string, unknown>): FileChangeLedger
     prevHash: String(row.prev_hash),
     nextHash: String(row.next_hash),
     authorRunId: String(row.author_run_id),
+    ...(typeof row.author_session_id === 'string' && row.author_session_id
+      ? { authorSessionId: row.author_session_id }
+      : {}),
     authorLabel: String(row.author_label),
     taskTitle: String(row.task_title),
     intentSummary: String(row.intent_summary),
