@@ -326,7 +326,42 @@ fn parse_launch_at_login_exe(command: &str) -> Option<PathBuf> {
 }
 
 #[cfg(any(windows, test))]
-fn is_valid_launch_at_login_entry(is_reg_sz: bool, raw_utf16: &[u8]) -> bool {
+fn normalize_exe_path_for_compare(path: &Path) -> String {
+    let replaced = path.to_string_lossy().replace('/', "\\");
+    let stripped = if let Some(rest) = replaced.strip_prefix(r"\\?\") {
+        if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+        {
+            format!(r"\\{}", &rest[4..])
+        } else {
+            rest.to_string()
+        }
+    } else {
+        replaced
+    };
+    #[cfg(windows)]
+    {
+        stripped.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        stripped
+    }
+}
+
+#[cfg(any(windows, test))]
+fn launch_at_login_exe_matches(entry_exe: &Path, expected_exe: &Path) -> bool {
+    if !entry_exe.is_file() {
+        return false;
+    }
+    let lhs = fs::canonicalize(entry_exe).unwrap_or_else(|_| entry_exe.to_path_buf());
+    let rhs = fs::canonicalize(expected_exe).unwrap_or_else(|_| expected_exe.to_path_buf());
+    normalize_exe_path_for_compare(&lhs) == normalize_exe_path_for_compare(&rhs)
+}
+
+#[cfg(any(windows, test))]
+fn is_valid_launch_at_login_entry(is_reg_sz: bool, raw_utf16: &[u8], expected_exe: &Path) -> bool {
     if !is_reg_sz {
         return false;
     }
@@ -336,7 +371,7 @@ fn is_valid_launch_at_login_entry(is_reg_sz: bool, raw_utf16: &[u8]) -> bool {
     let Some(exe_path) = parse_launch_at_login_exe(&command) else {
         return false;
     };
-    exe_path.is_file()
+    launch_at_login_exe_matches(&exe_path, expected_exe)
 }
 
 #[cfg(any(windows, test))]
@@ -357,6 +392,9 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 pub fn get_launch_at_login() -> bool {
     use windows::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, KEY_READ, REG_VALUE_TYPE,
+    };
+    let Ok(current_exe) = env::current_exe() else {
+        return false;
     };
     let subkey = to_wide_null(RUN_REG_SUBKEY);
     let value_name = to_wide_null(RUN_REG_VALUE_NAME);
@@ -409,7 +447,7 @@ pub fn get_launch_at_login() -> bool {
         return false;
     }
     buf.truncate(size as usize);
-    is_valid_launch_at_login_entry(val_type == REG_SZ, &buf)
+    is_valid_launch_at_login_entry(val_type == REG_SZ, &buf, &current_exe)
 }
 
 #[cfg(not(windows))]
@@ -603,6 +641,10 @@ mod tests {
             .collect()
     }
 
+    fn is_valid_cmd(is_reg_sz: bool, cmd: &str, expected_exe: &Path) -> bool {
+        is_valid_launch_at_login_entry(is_reg_sz, &encode_utf16_le_nul(cmd), expected_exe)
+    }
+
     #[test]
     fn launch_at_login_command_parsing_and_file_existence_check() {
         let dir = env::temp_dir().join(format!("osmat-autostart-test-{}", std::process::id()));
@@ -617,23 +659,18 @@ mod tests {
             parse_launch_at_login_exe(&valid_cmd),
             Some(existing_exe.clone())
         );
-        assert!(is_valid_launch_at_login_entry(
-            true,
-            &encode_utf16_le_nul(&valid_cmd)
-        ));
-        // Non-REG_SZ type must be rejected even when the binary exists.
-        assert!(!is_valid_launch_at_login_entry(
-            false,
-            &encode_utf16_le_nul(&valid_cmd)
-        ));
+        assert!(is_valid_cmd(true, &valid_cmd, &existing_exe));
+        // Non-REG_SZ type must be rejected even when the binary exists and matches.
+        assert!(!is_valid_cmd(false, &valid_cmd, &existing_exe));
 
         // Relocated or deleted portable binary must report disabled.
         let missing_cmd = format_launch_at_login_command(&missing_exe);
-        assert_eq!(parse_launch_at_login_exe(&missing_cmd), Some(missing_exe));
-        assert!(!is_valid_launch_at_login_entry(
-            true,
-            &encode_utf16_le_nul(&missing_cmd)
-        ));
+        assert_eq!(
+            parse_launch_at_login_exe(&missing_cmd),
+            Some(missing_exe.clone())
+        );
+        assert!(!is_valid_cmd(true, &missing_cmd, &missing_exe));
+        assert!(!is_valid_cmd(true, &missing_cmd, &existing_exe));
 
         // Malformed commands and invalid UTF-16 byte lengths must be rejected.
         for bad in [
@@ -649,9 +686,88 @@ mod tests {
                 "should reject {bad:?}"
             );
         }
-        assert!(!is_valid_launch_at_login_entry(true, &[0u8; 3]));
+        assert!(!is_valid_launch_at_login_entry(
+            true,
+            &[0u8; 3],
+            &existing_exe
+        ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_at_login_rejects_stale_binary_and_matches_windows_path_variants() {
+        let dir = env::temp_dir().join(format!("osmat-autostart-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let old_dir = dir.join("v1");
+        let new_dir = dir.join("v2");
+        fs::create_dir_all(&old_dir).expect("create old dir");
+        fs::create_dir_all(&new_dir).expect("create new dir");
+        let old_exe = old_dir.join("osmat-desktop.exe");
+        let new_exe = new_dir.join("osmat-desktop.exe");
+        fs::write(&old_exe, b"MZ").expect("write old exe");
+        fs::write(&new_exe, b"MZ").expect("write new exe");
+
+        // Stale binary left on disk after a portable upgrade must report disabled.
+        let old_cmd = format_launch_at_login_command(&old_exe);
+        assert!(!is_valid_cmd(true, &old_cmd, &new_exe));
+
+        // Matching current executable must report enabled.
+        let new_cmd = format_launch_at_login_command(&new_exe);
+        assert!(is_valid_cmd(true, &new_cmd, &new_exe));
+
+        #[cfg(windows)]
+        {
+            let canon_new = fs::canonicalize(&new_exe).expect("canonicalize new exe");
+            let canon_str = canon_new.to_string_lossy();
+            let plain_str = canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str);
+            let plain_new = PathBuf::from(plain_str);
+
+            // Case-variant paths must match on Windows.
+            let upper_cmd = format_launch_at_login_command(Path::new(&plain_str.to_uppercase()));
+            assert!(is_valid_cmd(true, &upper_cmd, &plain_new));
+
+            // \\?\ extended-length prefix variants must match plain drive paths in both directions.
+            let verbatim_cmd = format_launch_at_login_command(&canon_new);
+            let plain_cmd = format_launch_at_login_command(&plain_new);
+            assert!(is_valid_cmd(true, &verbatim_cmd, &plain_new));
+            assert!(is_valid_cmd(true, &plain_cmd, &canon_new));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_exe_path_strips_verbatim_prefixes_and_normalizes_slashes() {
+        let plain =
+            normalize_exe_path_for_compare(Path::new(r"C:\Program Files\Osmat\osmat-desktop.exe"));
+        let verbatim = normalize_exe_path_for_compare(Path::new(
+            r"\\?\C:\Program Files\Osmat\osmat-desktop.exe",
+        ));
+        let forward_slash =
+            normalize_exe_path_for_compare(Path::new("C:/Program Files/Osmat/osmat-desktop.exe"));
+        assert_eq!(verbatim, plain);
+        assert_eq!(forward_slash, plain);
+
+        let unc = normalize_exe_path_for_compare(Path::new(
+            r"\\fileserver\share\Osmat\osmat-desktop.exe",
+        ));
+        let verbatim_unc = normalize_exe_path_for_compare(Path::new(
+            r"\\?\UNC\fileserver\share\Osmat\osmat-desktop.exe",
+        ));
+        let lower_verbatim_unc = normalize_exe_path_for_compare(Path::new(
+            r"\\?\unc\fileserver\share\Osmat\osmat-desktop.exe",
+        ));
+        assert_eq!(verbatim_unc, unc);
+        assert_eq!(lower_verbatim_unc, unc);
+
+        #[cfg(windows)]
+        {
+            let lower_plain = normalize_exe_path_for_compare(Path::new(
+                r"c:\program files\osmat\osmat-desktop.exe",
+            ));
+            assert_eq!(lower_plain, plain);
+        }
     }
 
     #[test]

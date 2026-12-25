@@ -7,6 +7,11 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_RESUME_DEBOUNCE: Duration = Duration::from_secs(1);
 pub const PBT_APMRESUMESUSPEND: u32 = 0x0007;
 pub const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
+pub const POWER_RESUMED_EVENT: &str = "osmat:power-resumed";
+
+pub fn build_power_resumed_bridge_script() -> String {
+    format!("window.dispatchEvent(new CustomEvent('{POWER_RESUMED_EVENT}'))")
+}
 
 type ResumeCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -278,6 +283,19 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn power_resumed_bridge_script_dispatches_custom_event_only() {
+        let script = build_power_resumed_bridge_script();
+        assert!(
+            script.contains("new CustomEvent('osmat:power-resumed')"),
+            "expected dedicated custom event dispatch, got: {script}"
+        );
+        assert!(
+            !script.contains("new Event('online')"),
+            "must not synthesize browser online event, got: {script}"
+        );
+    }
 
     #[test]
     fn resume_event_predicate_matches_only_resume_events() {

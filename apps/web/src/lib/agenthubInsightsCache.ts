@@ -24,6 +24,8 @@ export interface InsightsApiResult<T> {
   data: T | null;
   fetchedAt?: number;
   fresh?: boolean;
+  superseded?: boolean;
+  aborted?: boolean;
   errorCode?: string;
   errorMessage?: string;
 }
@@ -39,6 +41,13 @@ interface CacheEntry<T> {
   fetchedAt: number;
 }
 
+interface InFlightEntry<T> {
+  promise: Promise<InsightsApiResult<T>>;
+  controller: AbortController;
+  subscribers: number;
+  invalidated: boolean;
+}
+
 export const INSIGHTS_FRESH_TTL_MS = 60_000;
 const STALE_MAX_MS = 10 * 60_000;
 
@@ -46,10 +55,22 @@ const summaryCache = new Map<UsagePeriod, CacheEntry<RemoteUsageSummaryResponse>
 const runnerUsageCache = new Map<string, CacheEntry<RemoteRunnerUsageResponse>>();
 const capsCache = new Map<string, CacheEntry<RemoteCapabilitiesResponse>>();
 const pluginsCache = new Map<string, CacheEntry<RemotePluginsResponse>>();
-const inFlight = new Map<string, Promise<InsightsApiResult<unknown>>>();
+const inFlight = new Map<string, InFlightEntry<unknown>>();
 const nextGeneration = new Map<string, number>();
 const committedGeneration = new Map<string, number>();
 let cacheEpoch = 0;
+
+function supersededResult<T>(): InsightsApiResult<T> {
+  return { ok: false, status: 0, data: null, fresh: false, superseded: true, errorCode: 'SUPERSEDED' };
+}
+
+function abortedResult<T>(): InsightsApiResult<T> {
+  return { ok: false, status: 0, data: null, fresh: false, aborted: true, errorCode: 'ABORTED' };
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError');
+}
 
 function readCache<T>(map: Map<string, CacheEntry<T>>, key: string): CachedInsightsMeta<T> | null {
   const hit = map.get(key);
@@ -78,7 +99,7 @@ function commitIfLatest<T>(
   if (!res.ok || !res.data) return { ...res, fresh: false };
   const latestCommitted = committedGeneration.get(logicalKey) ?? 0;
   if (token.epoch !== cacheEpoch || token.gen < latestCommitted) {
-    return { ...res, fresh: false };
+    return supersededResult<T>();
   }
   const fetchedAt = Date.now();
   committedGeneration.set(logicalKey, token.gen);
@@ -86,14 +107,74 @@ function commitIfLatest<T>(
   return { ...res, fetchedAt, fresh: true };
 }
 
-function coalesce<T>(key: string, run: () => Promise<InsightsApiResult<T>>): Promise<InsightsApiResult<T>> {
-  const existing = inFlight.get(key) as Promise<InsightsApiResult<T>> | undefined;
-  if (existing) return existing;
-  const p = run().finally(() => {
-    if (inFlight.get(key) === p) inFlight.delete(key);
+function coalesce<T>(
+  key: string,
+  run: (signal: AbortSignal) => Promise<InsightsApiResult<T>>,
+  signal?: AbortSignal,
+): Promise<InsightsApiResult<T>> {
+  if (signal?.aborted) return Promise.resolve(abortedResult<T>());
+
+  let entry = inFlight.get(key) as InFlightEntry<T> | undefined;
+  if (entry) {
+    entry.subscribers += 1;
+  } else {
+    const controller = new AbortController();
+    const created: InFlightEntry<T> = {
+      promise: null as unknown as Promise<InsightsApiResult<T>>,
+      controller,
+      subscribers: 1,
+      invalidated: false,
+    };
+    created.promise = run(controller.signal)
+      .catch((err): InsightsApiResult<T> => {
+        if (created.invalidated) return supersededResult<T>();
+        if (controller.signal.aborted || isAbortError(err)) return abortedResult<T>();
+        throw err;
+      })
+      .finally(() => {
+        if (inFlight.get(key) === created) inFlight.delete(key);
+      });
+    inFlight.set(key, created as InFlightEntry<unknown>);
+    entry = created;
+  }
+
+  if (!signal) {
+    return entry.promise.finally(() => {
+      entry.subscribers = Math.max(0, entry.subscribers - 1);
+    });
+  }
+
+  return new Promise<InsightsApiResult<T>>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      entry.subscribers = Math.max(0, entry.subscribers - 1);
+      if (entry.subscribers === 0 && !entry.controller.signal.aborted) {
+        if (inFlight.get(key) === entry) inFlight.delete(key);
+        entry.controller.abort();
+      }
+      resolve(abortedResult<T>());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    entry.promise.then(
+      (res) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        entry.subscribers = Math.max(0, entry.subscribers - 1);
+        resolve(res);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        entry.subscribers = Math.max(0, entry.subscribers - 1);
+        reject(err);
+      },
+    );
   });
-  inFlight.set(key, p as Promise<InsightsApiResult<unknown>>);
-  return p;
 }
 
 export function getCachedUsageSummaryMeta(period: UsagePeriod): CachedInsightsMeta<RemoteUsageSummaryResponse> | null {
@@ -131,69 +212,123 @@ export function getCachedRemotePlugins(runnerId?: string): RemotePluginsResponse
 export async function fetchCachedUsageSummary(
   period: UsagePeriod,
   force = false,
+  signal?: AbortSignal,
 ): Promise<InsightsApiResult<RemoteUsageSummaryResponse>> {
+  if (signal?.aborted) return abortedResult<RemoteUsageSummaryResponse>();
   const summaryMap = summaryCache as unknown as Map<string, CacheEntry<RemoteUsageSummaryResponse>>;
   if (!force) {
     const hit = readCache(summaryMap, period);
     if (hit?.fresh) return { ok: true, status: 200, data: hit.data, fetchedAt: hit.fetchedAt, fresh: true };
   }
   const logicalKey = `summary:${period}`;
-  return coalesce(`${logicalKey}:${force ? '1' : '0'}`, async () => {
-    const token = allocateGeneration(logicalKey);
-    const res = await fetchRemoteUsageSummary(period, force);
-    return commitIfLatest(logicalKey, token, summaryMap, period, res);
-  });
+  return coalesce(
+    `${logicalKey}:${force ? '1' : '0'}`,
+    async (upstreamSignal) => {
+      const token = allocateGeneration(logicalKey);
+      const res = await fetchRemoteUsageSummary(period, force, upstreamSignal);
+      return commitIfLatest(logicalKey, token, summaryMap, period, res);
+    },
+    signal,
+  );
 }
 
 export async function fetchCachedRunnerUsage(
   runnerId: string,
   period: UsagePeriod,
   force = false,
+  signal?: AbortSignal,
 ): Promise<InsightsApiResult<RemoteRunnerUsageResponse>> {
+  if (signal?.aborted) return abortedResult<RemoteRunnerUsageResponse>();
   const key = `${runnerId}::${period}`;
   if (!force) {
     const hit = readCache(runnerUsageCache, key);
     if (hit?.fresh) return { ok: true, status: 200, data: hit.data, fetchedAt: hit.fetchedAt, fresh: true };
   }
   const logicalKey = `runnerUsage:${key}`;
-  return coalesce(`${logicalKey}:${force ? '1' : '0'}`, async () => {
-    const token = allocateGeneration(logicalKey);
-    const res = await fetchRemoteRunnerUsage(runnerId, period, force);
-    return commitIfLatest(logicalKey, token, runnerUsageCache, key, res);
-  });
+  return coalesce(
+    `${logicalKey}:${force ? '1' : '0'}`,
+    async (upstreamSignal) => {
+      const token = allocateGeneration(logicalKey);
+      const res = await fetchRemoteRunnerUsage(runnerId, period, force, upstreamSignal);
+      return commitIfLatest(logicalKey, token, runnerUsageCache, key, res);
+    },
+    signal,
+  );
 }
 
 export async function fetchCachedRunnerCapabilities(
   runnerId: string,
   force = false,
+  signal?: AbortSignal,
 ): Promise<InsightsApiResult<RemoteCapabilitiesResponse>> {
+  if (signal?.aborted) return abortedResult<RemoteCapabilitiesResponse>();
   if (!force) {
     const hit = readCache(capsCache, runnerId);
     if (hit?.fresh) return { ok: true, status: 200, data: hit.data, fetchedAt: hit.fetchedAt, fresh: true };
   }
   const logicalKey = `caps:${runnerId}`;
-  return coalesce(`${logicalKey}:${force ? '1' : '0'}`, async () => {
-    const token = allocateGeneration(logicalKey);
-    const res = await fetchRemoteRunnerCapabilities(runnerId, force);
-    return commitIfLatest(logicalKey, token, capsCache, runnerId, res);
-  });
+  return coalesce(
+    `${logicalKey}:${force ? '1' : '0'}`,
+    async (upstreamSignal) => {
+      const token = allocateGeneration(logicalKey);
+      const res = await fetchRemoteRunnerCapabilities(runnerId, force, upstreamSignal);
+      return commitIfLatest(logicalKey, token, capsCache, runnerId, res);
+    },
+    signal,
+  );
 }
 
 export async function fetchCachedRemotePlugins(
   runnerId?: string,
   force = false,
+  signal?: AbortSignal,
 ): Promise<InsightsApiResult<RemotePluginsResponse>> {
+  if (signal?.aborted) return abortedResult<RemotePluginsResponse>();
   const key = runnerId || '__all__';
   if (!force) {
     const hit = readCache(pluginsCache, key);
     if (hit?.fresh) return { ok: true, status: 200, data: hit.data, fetchedAt: hit.fetchedAt, fresh: true };
   }
   const logicalKey = `plugins:${key}`;
-  return coalesce(`${logicalKey}:${force ? '1' : '0'}`, async () => {
-    const token = allocateGeneration(logicalKey);
-    const res = await fetchRemotePlugins(runnerId, force);
-    return commitIfLatest(logicalKey, token, pluginsCache, key, res);
-  });
+  return coalesce(
+    `${logicalKey}:${force ? '1' : '0'}`,
+    async (upstreamSignal) => {
+      const token = allocateGeneration(logicalKey);
+      const res = await fetchRemotePlugins(runnerId, force, upstreamSignal);
+      return commitIfLatest(logicalKey, token, pluginsCache, key, res);
+    },
+    signal,
+  );
+}
+
+export function invalidateRemotePluginsCache(): void {
+  const pluginLogicalKeys = new Set<string>(['plugins:__all__']);
+  for (const cacheKey of pluginsCache.keys()) {
+    pluginLogicalKeys.add(`plugins:${cacheKey}`);
+  }
+  for (const key of nextGeneration.keys()) {
+    if (key.startsWith('plugins:')) pluginLogicalKeys.add(key);
+  }
+  for (const key of committedGeneration.keys()) {
+    if (key.startsWith('plugins:')) pluginLogicalKeys.add(key);
+  }
+  const toAbort: InFlightEntry<unknown>[] = [];
+  for (const [flightKey, entry] of [...inFlight.entries()]) {
+    if (!flightKey.startsWith('plugins:')) continue;
+    pluginLogicalKeys.add(flightKey.replace(/:[01]$/, ''));
+    entry.invalidated = true;
+    inFlight.delete(flightKey);
+    toAbort.push(entry);
+  }
+  pluginsCache.clear();
+  for (const logicalKey of pluginLogicalKeys) {
+    const next = Math.max(nextGeneration.get(logicalKey) ?? 0, committedGeneration.get(logicalKey) ?? 0) + 1;
+    nextGeneration.set(logicalKey, next);
+    committedGeneration.set(logicalKey, next);
+  }
+  for (const entry of toAbort) {
+    if (!entry.controller.signal.aborted) entry.controller.abort();
+  }
 }
 
 /**
@@ -212,7 +347,12 @@ export function clearAgentHubInsightsCache(): void {
   runnerUsageCache.clear();
   capsCache.clear();
   pluginsCache.clear();
+  const entries = [...inFlight.values()];
   inFlight.clear();
   nextGeneration.clear();
   committedGeneration.clear();
+  for (const entry of entries) {
+    entry.invalidated = true;
+    if (!entry.controller.signal.aborted) entry.controller.abort();
+  }
 }

@@ -162,6 +162,7 @@ const wakeSpy = vi.hoisted(() => ({
 }));
 
 const streamSpy = vi.hoisted(() => ({
+  onReady: null as ((runnerIds: readonly string[]) => void) | null,
   onRawFrames: null as ((frames: ReadonlyArray<{ id?: string; event?: string; data: string }>) => void) | null,
 }));
 
@@ -209,11 +210,13 @@ vi.mock('../src/lib/agenthubRemoteClient', async (importOriginal) => {
       _onState?: unknown,
       _onResync?: unknown,
       _onBindings?: unknown,
-      _onReady?: unknown,
+      onReady?: (runnerIds: readonly string[]) => void,
       onRawFrames?: (frames: ReadonlyArray<{ id?: string; event?: string; data: string }>) => void,
     ) => {
+      streamSpy.onReady = onReady ?? null;
       streamSpy.onRawFrames = onRawFrames ?? null;
       return () => {
+        if (streamSpy.onReady === onReady) streamSpy.onReady = null;
         if (streamSpy.onRawFrames === onRawFrames) streamSpy.onRawFrames = null;
       };
     },
@@ -287,6 +290,7 @@ describe('Web HTTP 429 Retry-After cooldown gating', () => {
     preloaderSpy.clear.mockReset();
     preloaderSpy.update.mockReset();
     wakeSpy.trigger = null;
+    streamSpy.onReady = null;
     streamSpy.onRawFrames = null;
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -721,5 +725,72 @@ describe('Web HTTP 429 Retry-After cooldown gating', () => {
     expect(resolveRateLimitedPollDelayMs(pollTracker, 'ep-poll', 24_000, now)).toBe(24_000);
     pollTracker.record('ep-poll', 60_000, now);
     expect(resolveRateLimitedPollDelayMs(pollTracker, 'ep-poll', 20_000, now)).toBe(60_000);
+  });
+
+  it('forwards localOnly on throttled trailing /hello retries, blocks cloud /hello during 429 cooldown, and resumes after expiry', async () => {
+    vi.useFakeTimers();
+    setupBrowserGlobals();
+
+    let rateLimited = true;
+    const localHelloUrls: string[] = [];
+    const cloudHelloUrls: string[] = [];
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'https://osmat.example.test');
+      if (url.pathname === '/v3/remote/sessions') {
+        if (rateLimited) {
+          return Response.json({
+            ok: true, local_direct: true, gateway_unavailable: true, gateway_status: 429,
+            gateway_error: 'rate_limited', gateway_auth_error: false, gateway_retry_after_ms: 60_000,
+            runners: [{ runner_id: 'runner-local', local_direct: true, online: true }],
+            sessions: [],
+          });
+        }
+        return Response.json({
+          ok: true, cursor: 88,
+          runners: [{ runner_id: 'runner-local', local_direct: true, online: true }, { runner_id: 'cloud-1', online: true }],
+          sessions: [],
+        });
+      }
+      if (url.pathname.endsWith('/hello')) {
+        if (url.searchParams.get('osmat_local') === '1') localHelloUrls.push(url.pathname + url.search);
+        else cloudHelloUrls.push(url.pathname + url.search);
+        return Response.json({ ok: true, runner: { runner_id: 'runner-local', online: true, local_direct: true } });
+      }
+      return Response.json({ ok: true }, { status: 200 });
+    }));
+
+    const mounted = reactHarness.mount(() => useAgentHubStore({
+      agentHubBaseUrl: 'https://hub-hello-429.example.test',
+      hasAgentHubAuth: true,
+      agentHubAuthFingerprint: 'fp-hello-429',
+      onToast: () => {},
+    }));
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(localHelloUrls.length).toBe(1);
+    expect(cloudHelloUrls).toEqual([]);
+
+    // Rapid localOnly hydration cycles within HELLO_READY_THROTTLE_MS (1500ms) schedule trailing retries
+    for (let i = 0; i < 3; i += 1) {
+      await mounted.get().refreshSnapshot({ silent: true });
+      await vi.advanceTimersByTimeAsync(100);
+      await mounted.get().refreshSnapshot({ silent: true });
+      await vi.advanceTimersByTimeAsync(1_700);
+    }
+    expect(localHelloUrls.length).toBeGreaterThanOrEqual(4);
+    expect(cloudHelloUrls).toEqual([]);
+
+    // Non-local SSE-triggered /hello is blocked while 429 cooldown is active
+    streamSpy.onReady?.(['cloud-1']);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(cloudHelloUrls).toEqual([]);
+
+    // After 60s cooldown expiry, normal cloud /hello resumes
+    rateLimited = false;
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(cloudHelloUrls).toContain('/v3/remote/runners/cloud-1/hello');
+
+    mounted.unmount();
   });
 });

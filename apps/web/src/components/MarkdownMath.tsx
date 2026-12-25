@@ -5,7 +5,7 @@
  * chats and remote AgentHub transcripts with zero initial-bundle overhead.
  * Author: Tanner
  */
-import { memo, useEffect, useState, type ReactNode } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { normalizeLatexDelimiters } from '@xiaoran7/agenthub-remote-core/chat-ux';
 
 export { normalizeLatexDelimiters };
@@ -159,19 +159,3 @@ export const MathFormula = memo(function MathFormula({
     />
   );
 });
-
-export function renderTextWithInlineMath(
-  plain: string,
-  renderPlain: (segment: string, key: string) => ReactNode,
-  keyPrefix: string,
-): ReactNode {
-  const parts = splitInlineMathSegments(plain);
-  if (!parts) return renderPlain(plain, `${keyPrefix}-p`);
-  return parts.map((part, idx) =>
-    part.type === 'math' ? (
-      <MathFormula key={`${keyPrefix}-m-${idx}`} tex={part.value} />
-    ) : (
-      <span key={`${keyPrefix}-t-${idx}`}>{renderPlain(part.value, `${keyPrefix}-tp-${idx}`)}</span>
-    ),
-  );
-}

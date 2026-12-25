@@ -702,7 +702,7 @@ pub fn run_desktop_host() {
                 let eval_handle = resume_handle.clone();
                 thread::spawn(move || {
                     if let Some(win) = eval_handle.get_webview_window("main") {
-                        let _ = win.eval("window.dispatchEvent(new Event('online'))");
+                        let _ = win.eval(power_wake::build_power_resumed_bridge_script());
                     }
                 });
             });

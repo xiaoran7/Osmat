@@ -16,8 +16,9 @@ pub use config::{
     ensure_runner_identity_initialized, has_valid_runner_identity, inspect_runner_meta,
     is_ephemeral_workspace_path, legacy_agenthub_home_dir, load_runner_prefs_from,
     migrate_legacy_config_between, migrate_legacy_runtime_state_between, osmat_home_root,
-    osmat_runner_home_dir, read_freshest_local_web_token, save_runner_prefs_to, OsmatRunnerPrefs,
-    RunnerPublicMeta, UnifiedRunnerLaunchSpec, DEFAULT_RUNNER_PORT,
+    osmat_runner_home_dir, read_freshest_local_web_token, redact_diagnostic_endpoint_url,
+    save_runner_prefs_to, OsmatRunnerPrefs, RunnerPublicMeta, UnifiedRunnerLaunchSpec,
+    DEFAULT_RUNNER_PORT,
 };
 pub use discovery::{
     discover_local_agent_providers, file_modified_epoch_ms, filter_clean_workspaces,

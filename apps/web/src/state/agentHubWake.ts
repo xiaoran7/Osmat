@@ -4,11 +4,13 @@
  * and coalesces rapid bursts with a 1 s leading-plus-trailing window.
  * Author: Tanner
  */
+import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT } from '../utils/experienceContinuity';
+
 export const WAKE_COOLDOWN_MS = 1_000;
 export const DEFAULT_WAKE_STALE_THRESHOLD_MS = 20_000;
 export const MIN_HIDDEN_FORCE_REVIVE_MS = 3_000;
 
-export type WakeTriggerReason = 'visibility' | 'online';
+export type WakeTriggerReason = 'visibility' | 'online' | 'power-resumed';
 
 export interface WakeExecutionContext {
   reason: WakeTriggerReason;
@@ -51,10 +53,11 @@ export function createAgentHubWakeController(options: AgentHubWakeOptions) {
     pending = null;
     onWake({ reason, forceRevive, staleThresholdMs: forceRevive ? 0 : staleThresholdMs, hiddenDurationMs });
   };
+  const isForceReviveReason = (reason: WakeTriggerReason) => reason === 'online' || reason === 'power-resumed';
   const trigger = (reason: WakeTriggerReason) => {
     if (disposed) return;
     if (isHidden()) {
-      if (reason === 'online' || pending?.forceRevive) latchedForceRevive = true;
+      if (isForceReviveReason(reason) || pending?.forceRevive) latchedForceRevive = true;
       hiddenAtMs ??= now();
       cancelPending();
       return;
@@ -62,7 +65,7 @@ export function createAgentHubWakeController(options: AgentHubWakeOptions) {
     const currentNow = now();
     const hiddenDurationMs = hiddenAtMs !== null ? Math.max(0, currentNow - hiddenAtMs) : null;
     hiddenAtMs = null;
-    const forceRevive = reason === 'online' || latchedForceRevive || (hiddenDurationMs !== null && hiddenDurationMs >= minHiddenForceReviveMs);
+    const forceRevive = isForceReviveReason(reason) || latchedForceRevive || (hiddenDurationMs !== null && hiddenDurationMs >= minHiddenForceReviveMs);
     if (lastWakeAtMs === null || currentNow - lastWakeAtMs >= cooldownMs) {
       cancelPending();
       executeWake(reason, forceRevive, hiddenDurationMs);
@@ -89,6 +92,10 @@ export function createAgentHubWakeController(options: AgentHubWakeOptions) {
 
   const handleVisibilityChange = () => trigger('visibility');
   const handleOnline = () => trigger('online');
+  const handlePowerResumed = () => {
+    if (!isBrowserOnline()) return;
+    trigger('power-resumed');
+  };
   const dispose = () => { disposed = true; latchedForceRevive = false; cancelPending(); };
   const attach = (
     doc: Pick<Document, 'addEventListener' | 'removeEventListener'> | null = typeof document !== 'undefined' ? document : null,
@@ -96,11 +103,13 @@ export function createAgentHubWakeController(options: AgentHubWakeOptions) {
   ) => {
     doc?.addEventListener('visibilitychange', handleVisibilityChange);
     win?.addEventListener('online', handleOnline);
+    win?.addEventListener(OSMAT_POWER_RESUMED_EVENT, handlePowerResumed);
     return () => {
       doc?.removeEventListener('visibilitychange', handleVisibilityChange);
       win?.removeEventListener('online', handleOnline);
+      win?.removeEventListener(OSMAT_POWER_RESUMED_EVENT, handlePowerResumed);
       dispose();
     };
   };
-  return { handleVisibilityChange, handleOnline, hasPendingTrailingWake: () => pendingTimer !== null, dispose, attach };
+  return { handleVisibilityChange, handleOnline, handlePowerResumed, hasPendingTrailingWake: () => pendingTimer !== null, dispose, attach };
 }
