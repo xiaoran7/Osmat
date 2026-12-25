@@ -18,7 +18,6 @@ import type {
   NativeTermuxLiveStatus,
   PersistentChatSession,
   ProductHostCapabilities,
-  SkillCategory,
   SkillDocument,
   TerminalEngineKind,
   TerminalExecResult,
@@ -35,8 +34,6 @@ import type {
 } from '../types/product';
 import {
   browseProductDirectory,
-  createProductSkill,
-  deleteProductSkill,
   execProductTerminal,
   fetchAgentHubOverview,
   fetchHubSessionSummaries,
@@ -47,12 +44,10 @@ import {
   invokeProductShizuku,
   invokeProductTermux,
   mutateProductMemory,
-  patchProductSkill,
   readProductWorkspaceFile,
   resolveHubApiUrl,
   selectProductWorkspace,
   sortSessionsList,
-  toggleProductSkill,
   updateProductSession,
 } from './productApiClient';
 import {
@@ -64,8 +59,10 @@ import {
   setDesktopHubToken,
   withAndroidLoopbackAuth,
 } from './productSseClient';
+import { getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './bootstrapSwrCache';
 import { fetchProductSkills } from './productSkillsApi';
 import { createBranchSwitcher, type BranchSwitcherHooks } from './productBranchSwitcher';
+import { createProductSkillMutations } from './productSkillMutations';
 import { pruneCachedSessionEntries, recordHydratedSession } from './productSessionTree';
 
 export { createBranchSwitcher, pruneCachedSessionEntries, recordHydratedSession, type BranchSwitcherHooks };
@@ -357,11 +354,14 @@ export function registerWakeFreshnessListeners(params: {
         }
       });
   };
+  // Runs and conversations the hub starts itself reach an already focused window this way.
+  const timer = params.connectionMode === 'server-hub' ? setInterval(onWake, 30_000) : undefined;
   window.addEventListener('focus', onWake);
   window.addEventListener('online', onWake);
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onWake);
   return () => {
     disposed = true;
+    clearInterval(timer);
     window.removeEventListener('focus', onWake);
     window.removeEventListener('online', onWake);
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onWake);
@@ -517,75 +517,39 @@ export function useProductStoreAux(params: {
   );
 
   const skillsSyncSeqRef = useRef(0);
+  const connectionModeRef = useRef(connectionMode);
+  connectionModeRef.current = connectionMode;
+  const selectedWorkspacePathRef = useRef(selectedWorkspacePath);
+  selectedWorkspacePathRef.current = selectedWorkspacePath;
+  const skillMutations = useMemo(
+    () =>
+      createProductSkillMutations({
+        skillsSyncSeqRef,
+        setSkills,
+        pushToast,
+        getConnectionMode: () => connectionModeRef.current,
+        getSelectedWorkspacePath: () => selectedWorkspacePathRef.current,
+        getScopeKey: () =>
+          `${connectionModeRef.current}\0${selectedWorkspacePathRef.current.trim()}\0${resolveBootstrapSwrScopeKey()}\0${getBootstrapSwrScopeEpoch()}`,
+      }),
+    [pushToast],
+  );
+  const { toggleSkill, createSkill, patchSkill, deleteSkill, reconcileSkills } = skillMutations;
+
   useEffect(() => {
+    skillMutations.syncScope();
     if (connectionMode !== 'server-hub') return;
     const seq = ++skillsSyncSeqRef.current;
     const ctrl = new AbortController();
     void fetchProductSkills(selectedWorkspacePath || undefined, ctrl.signal).then((scoped) => {
       if (seq !== skillsSyncSeqRef.current || ctrl.signal.aborted || !scoped) return;
-      setSkills(scoped);
+      setSkills(skillMutations.reconcileSkills(scoped));
     });
     return () => {
       skillsSyncSeqRef.current += 1;
       ctrl.abort();
     };
-  }, [connectionMode, selectedWorkspacePath, bootstrapSeq]);
-
-  const syncScopedSkillsAfterMutation = useCallback(
-    async (fallbackSkills: SkillDocument[]) => {
-      const ws = selectedWorkspacePath.trim();
-      if (connectionMode === 'server-hub' && ws) {
-        const seq = ++skillsSyncSeqRef.current;
-        const scoped = await fetchProductSkills(ws);
-        if (seq !== skillsSyncSeqRef.current) return;
-        if (scoped) {
-          setSkills(scoped);
-          return;
-        }
-      }
-      setSkills(fallbackSkills);
-    },
-    [connectionMode, selectedWorkspacePath],
-  );
-
-  const toggleSkill = useCallback(
-    async (id: string, enabled: boolean) => {
-      const res = await toggleProductSkill(id, enabled);
-      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
-      if (!res.ok && res.error) pushToast(res.error);
-    },
-    [pushToast, syncScopedSkillsAfterMutation],
-  );
-
-  const createSkill = useCallback(
-    async (input: { name: string; category: SkillCategory; summary: string; content: string; autoLoad?: boolean }) => {
-      const res = await createProductSkill(input);
-      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
-      pushToast(res.ok ? `已添加技能 "${input.name}"` : (res.error ?? '技能内容未通过安全检查'));
-      return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
-    },
-    [pushToast, syncScopedSkillsAfterMutation],
-  );
-
-  const patchSkill = useCallback(
-    async (id: string, patch: Partial<SkillDocument>) => {
-      const res = await patchProductSkill(id, patch);
-      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
-      if (!res.ok && res.error) pushToast(res.error);
-      return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
-    },
-    [pushToast, syncScopedSkillsAfterMutation],
-  );
-
-  const deleteSkill = useCallback(
-    async (id: string) => {
-      const res = await deleteProductSkill(id);
-      if (res.ok) await syncScopedSkillsAfterMutation(res.skills);
-      pushToast(res.ok ? '已删除自定义技能' : (res.error ?? '删除失败'));
-      return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
-    },
-    [pushToast, syncScopedSkillsAfterMutation],
-  );
+  }, [connectionMode, selectedWorkspacePath, bootstrapSeq, skillMutations]);
 
   const execTerminalCommand = useCallback(
     async (command: string, engineOverride?: TerminalEngineKind): Promise<TerminalExecResult> => {
@@ -692,7 +656,7 @@ export function useProductStoreAux(params: {
   return {
     agents, setAgents, workspaces, setWorkspaces, switchSessionBranchLeaf,
     refreshAgentHub, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
-    memory, setMemory, mutateMemory, skills, setSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
+    memory, setMemory, mutateMemory, skills, setSkills, skillsSyncSeqRef, connectionModeRef, reconcileSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
     terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
     commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat,
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
