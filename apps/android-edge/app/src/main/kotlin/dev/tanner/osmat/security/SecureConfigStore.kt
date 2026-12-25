@@ -498,8 +498,13 @@ class SecureConfigStore private constructor(
 
     fun getSession(sessionId: String): StoredSessionRecord? = listSessions().firstOrNull { it.id == sessionId }
 
-    internal fun searchSessions(query: String, limit: Int = 20, offset: Int = 0): List<SessionStoreSupport.SessionSearchHit> =
-        SessionStoreSupport.searchSessions(listSessions(), query, limit, offset)
+    internal fun searchSessions(
+        query: String,
+        limit: Int = 20,
+        offset: Int = 0,
+        includeArchived: Boolean = false,
+    ): List<SessionSearchSupport.SessionSearchHit> =
+        SessionSearchSupport.searchSessions(listSessions(), query, limit, offset, includeArchived)
 
     fun upsertSession(session: StoredSessionRecord): StoredSessionRecord = synchronized(sessionIoLock) {
         val previous = ensureSessionsLoaded()

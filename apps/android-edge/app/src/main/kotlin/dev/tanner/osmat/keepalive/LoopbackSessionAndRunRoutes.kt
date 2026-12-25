@@ -112,7 +112,9 @@ internal class LoopbackSessionAndRunRoutes(
                 val q = req.query["q"]?.trim().orEmpty()
                 val limit = req.query["limit"]?.toIntOrNull()?.coerceIn(1, 100) ?: 20
                 val offset = req.query["offset"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-                val hits = configStore.searchSessions(q, limit, offset)
+                val includeArchived = req.query["includeArchived"] == "1" ||
+                    req.query["includeArchived"].equals("true", ignoreCase = true)
+                val hits = configStore.searchSessions(q, limit, offset, includeArchived)
                 respond(
                     200,
                     buildJsonObject {
