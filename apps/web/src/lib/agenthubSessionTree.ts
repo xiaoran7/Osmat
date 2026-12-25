@@ -95,14 +95,16 @@ export function isAnyLiveExecutionState(raw: string | undefined): boolean {
   return isLiveRunningExecutionState(raw) || isLiveWaitingExecutionState(raw);
 }
 
-export function isTerminalExecutionState(state: string): boolean {
-  return /^(completed|done|failed|error|interrupted|stopped|cancelled|canceled|exited|terminated)$/u.test(state);
+const TERMINAL_EXECUTION_STATE_RE = /^(?:completed|done|failed|error|interrupted|stopped|cancelled|canceled|exited|terminated)$/iu;
+
+export function isTerminalExecutionState(state: string | undefined): boolean {
+  return TERMINAL_EXECUTION_STATE_RE.test((state ?? '').trim());
 }
 
 export function preserveFinishedCodexTurn(previous: RemoteSessionInfo | undefined, incoming: RemoteSessionInfo) {
   if (!previous || !previous.controlConnected || !incoming.controlConnected ||
       previous.hostGeneration !== incoming.hostGeneration || previous.providerSessionId !== incoming.providerSessionId ||
-      previous.currentTurnId !== null || incoming.currentTurnId !== null ||
+      (previous.currentTurnId ?? null) !== null || (incoming.currentTurnId ?? null) !== null ||
       !isTerminalExecutionState(previous.executionState) || !isLiveRunningExecutionState(incoming.executionState)) return incoming;
   return { ...incoming, executionState: previous.executionState, bindingStateAtMs: previous.bindingStateAtMs };
 }
@@ -457,7 +459,7 @@ export function enrichSessionsWithRunners(
 
     const staleBinding = runner?.hostGeneration && sess.hostGeneration && runner.hostGeneration !== sess.hostGeneration;
     const controlConnected = !staleBinding && sess.controlConnected;
-    const currentTurnId = staleBinding ? null : sess.currentTurnId;
+    const currentTurnId = staleBinding ? null : (sess.currentTurnId ?? null);
     const rawState = staleBinding ? 'unknown' : sess.executionState.trim().toLowerCase();
     const candState = (cand?.executionState || '').trim().toLowerCase();
     const candidateAt = cand?.lastActivityAtMs;
@@ -476,11 +478,11 @@ export function enrichSessionsWithRunners(
     const runnerOffline = runner ? !runner.online || (sess.gatewayHistory && !sess.online) : !sess.online;
 
     let resolvedState = staleBinding ? 'idle' : rawState || 'unknown';
-    const finishedControlledTurn = controlConnected && currentTurnId === null && rawState === 'running' &&
+    const finishedControlledTurn = controlConnected && !currentTurnId && rawState === 'running' &&
       codexTurnKnown && candState === 'idle' && cand?.desktopActive === false &&
       (candidateAt ?? 0) >= (sess.lastActivityAtMs ?? 0);
     // Codex reports unknown after closing a thread. Its catalog timestamp may predate the release.
-    const idlePreview = rawState === 'unknown' && !controlConnected && currentTurnId === null && !sess.desktopActive &&
+    const idlePreview = rawState === 'unknown' && !controlConnected && !currentTurnId && !sess.desktopActive &&
       cand?.provider === 'codex' && cand.desktopActive === false &&
       (candState === '' || candState === 'idle' || candIsTerminal);
     if (finishedControlledTurn || idlePreview) {
