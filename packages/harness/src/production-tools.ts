@@ -266,7 +266,7 @@ export async function dispatchDesktopTool(
   if (name === 'desktop_inspect') {
     const action: DesktopInspectAction =
       input.action === 'inspect_uia' || input.action === 'capture_window' ? input.action : 'list_windows';
-    const hwnd = typeof input.hwnd === 'string' && input.hwnd.trim() ? input.hwnd.trim() : undefined;
+    const hwnd = (typeof input.hwnd === 'string' || typeof input.hwnd === 'number' ? String(input.hwnd).trim() : '') || undefined;
     if (hostHandlers?.desktopInspect) {
       const res = { ...(await hostHandlers.desktopInspect({ action, hwnd })) };
       const ok = res.ok !== false;
@@ -281,7 +281,7 @@ export async function dispatchDesktopTool(
       }
       return { toolStatus: ok ? 'completed' : 'failed', isError: !ok, ...(images ? { images } : {}), content: JSON.stringify(res) };
     }
-    return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: false, action, driverAvailable: false, detail: 'Windows Desktop UIA/PrintWindow host driver is not attached.' }) };
+    return { toolStatus: 'failed', isError: true, content: JSON.stringify({ ok: false, action, driverAvailable: false, error: 'Windows desktop inspection driver is not attached in this runtime.' }) };
   }
 
   const validActs = new Set<DesktopActAction>(['focus_window', 'invoke_uia', 'set_value_uia', 'click_point', 'scroll_point', 'drag_point', 'send_keys']);
