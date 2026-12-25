@@ -433,6 +433,12 @@
   font-size: 0.8125rem;
   color: var(--remote-secondary);
 }
+.ah-assistant-continuation-time {
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--remote-muted);
+}
 .ah-system-notice {
   display: flex;
   align-items: flex-start;
