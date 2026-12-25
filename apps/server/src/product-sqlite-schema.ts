@@ -15,7 +15,8 @@ import type {
   TodoChecklistItem,
 } from '@osmat/protocol';
 import {
-  loadPersistedCheckpoints, loadPersistedSessions, readJsonFileSafe,
+  loadPersistedCheckpoints, loadPersistedSessions, readJsonFileStrict,
+  validateJsonArray, validatePlainJsonObject,
   type PersistedCheckpointRecord,
 } from './product-store-io.js';
 
@@ -518,10 +519,18 @@ export function loadLegacyJsonMigrationData(dataDir: string, maxCheckpoints: num
   return {
     hasAnyLegacy,
     legacySessionsExists,
-    sessions: loadPersistedSessions(dataDir, { cleanupLegacy: false }),
-    checkpoints: loadPersistedCheckpoints(dataDir, maxCheckpoints),
-    settings: readJsonFileSafe<Record<string, unknown>>(join(dataDir, 'product-settings.json')),
-    skills: readJsonFileSafe<SkillDocument[]>(join(dataDir, 'product-skills.json')),
+    sessions: loadPersistedSessions(dataDir, { cleanupLegacy: false, strictSessionFiles: true }),
+    checkpoints: loadPersistedCheckpoints(dataDir, maxCheckpoints, { strict: true }),
+    settings: readJsonFileStrict(
+      join(dataDir, 'product-settings.json'),
+      validatePlainJsonObject,
+      'legacy product-settings.json',
+    ),
+    skills: readJsonFileStrict(
+      join(dataDir, 'product-skills.json'),
+      validateJsonArray<SkillDocument>,
+      'legacy product-skills.json',
+    ),
   };
 }
 

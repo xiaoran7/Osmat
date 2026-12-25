@@ -9,6 +9,7 @@ import type {
   ParkedRunTicket,
 } from '@osmat/protocol';
 import type { OsmatHubEvent, StoredRunRecord } from './store.js';
+import { CorruptJsonFileError, quarantineCorruptJsonFile } from './product-store-io.js';
 
 export interface PersistedHubSnapshot {
   schemaVersion: 1;
@@ -43,16 +44,26 @@ async function renameAtomically(tmpPath: string, targetPath: string): Promise<vo
   }
 }
 
-function parseSnapshotText(raw: string): PersistedHubSnapshot | null {
+function parseSnapshotText(raw: string, filePath: string): PersistedHubSnapshot {
   const trimmed = raw.trim();
-  if (!trimmed) return null;
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    return parsed as PersistedHubSnapshot;
-  } catch {
-    return null;
+  if (!trimmed) {
+    const backupPath = quarantineCorruptJsonFile(filePath, 'empty file', 'state.json');
+    throw new CorruptJsonFileError(filePath, 'empty file', backupPath);
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    const reason = `malformed JSON: ${detail}`;
+    const backupPath = quarantineCorruptJsonFile(filePath, reason, 'state.json');
+    throw new CorruptJsonFileError(filePath, reason, backupPath);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const backupPath = quarantineCorruptJsonFile(filePath, 'expected JSON object', 'state.json');
+    throw new CorruptJsonFileError(filePath, 'expected JSON object', backupPath);
+  }
+  return parsed as PersistedHubSnapshot;
 }
 
 /**
@@ -90,21 +101,31 @@ export class OsmatDiskPersistence {
   }
 
   loadSnapshot(): PersistedHubSnapshot | null {
-    if (!existsSync(this.statePath)) return null;
+    let raw: string;
     try {
-      return parseSnapshotText(readFileSync(this.statePath, 'utf8'));
-    } catch {
-      return null;
+      raw = readFileSync(this.statePath, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return null;
+      const detail = err instanceof Error ? err.message : String(err);
+      const reason = `unreadable file: ${detail}`;
+      const backupPath = quarantineCorruptJsonFile(this.statePath, reason, 'state.json');
+      throw new CorruptJsonFileError(this.statePath, reason, backupPath);
     }
+    return parseSnapshotText(raw, this.statePath);
   }
 
   async loadSnapshotAsync(): Promise<PersistedHubSnapshot | null> {
-    if (!existsSync(this.statePath)) return null;
+    let raw: string;
     try {
-      return parseSnapshotText(await readFile(this.statePath, 'utf8'));
-    } catch {
-      return null;
+      raw = await readFile(this.statePath, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return null;
+      const detail = err instanceof Error ? err.message : String(err);
+      const reason = `unreadable file: ${detail}`;
+      const backupPath = quarantineCorruptJsonFile(this.statePath, reason, 'state.json');
+      throw new CorruptJsonFileError(this.statePath, reason, backupPath);
     }
+    return parseSnapshotText(raw, this.statePath);
   }
 
   scheduleSave(): void {

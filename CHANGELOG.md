@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `state.json` 与旧版迁移 JSON（`product-settings.json`、`product-skills.json`、`product-checkpoints.json`、`sessions/*.json`）损坏时被静默忽略并遭后续落盘覆盖或提前写入 `legacy_json_migrated = "1"` 的问题：在 `apps/server/src/product-store-io.ts` 抽离共享 `CorruptJsonFileError`、`quarantineCorruptJsonFile`（复用原子重命名与 copy-and-remove 回退并以 `0o600` 权限隔离至 `<path>.corrupt.<timestamp>.bak`）及带根结构校验的 `readJsonFileStrict`；`OsmatDiskPersistence`（`loadSnapshot` / `loadSnapshotAsync`）仅对 `ENOENT` 返回 `null`，遇空文件/畸形/非对象/不可读 `state.json` 立即隔离并抛出 `CorruptJsonFileError`，`OsmatHubStore` 改为先加载快照再绑定 `snapshotProvider` 防止空默认值覆写；`loadLegacyJsonMigrationData` 与 `ProductSqliteEngine.migrateLegacyJsonIfNeeded` 遇损坏旧版文件立即隔离并中止事务（保持 `legacy_json_migrated` 未置位以便修复后重试），同时保留 `readJsonFileSafe` 对外部配置文件只读无副作用语义、既有外置检查点 `blobCorrupt` 保护与 `product-sessions.json` 隔离行为，并新增回归测试 `apps/server/test/corrupt-json-quarantine.test.ts`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

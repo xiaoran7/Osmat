@@ -84,35 +84,116 @@ async function writeAtomicAsync(filePath: string, content: string): Promise<void
   }
 }
 
-function backupCorruptLegacySessionsFile(legacyPath: string, reason: string): void {
-  const baseBackupPath = `${legacyPath}.corrupt.${Date.now()}.bak`;
+export class CorruptJsonFileError extends Error {
+  readonly filePath: string;
+  readonly backupPath: string | null;
+  readonly reason: string;
+
+  constructor(filePath: string, reason: string, backupPath: string | null) {
+    const location = backupPath
+      ? `quarantined to ${backupPath}`
+      : 'quarantine backup failed; original file left intact';
+    super(`Corrupt JSON file ${filePath} (${reason}); ${location}`);
+    this.name = 'CorruptJsonFileError';
+    this.filePath = filePath;
+    this.backupPath = backupPath;
+    this.reason = reason;
+  }
+}
+
+export function quarantineCorruptJsonFile(filePath: string, reason: string, label?: string): string | null {
+  const baseBackupPath = `${filePath}.corrupt.${Date.now()}.bak`;
   const backupPath = existsSync(baseBackupPath)
-    ? `${legacyPath}.corrupt.${Date.now()}.${randomUUID().slice(0, 8)}.bak`
+    ? `${filePath}.corrupt.${Date.now()}.${randomUUID().slice(0, 8)}.bak`
     : baseBackupPath;
+  const tag = label || filePath;
   try {
-    renameSync(legacyPath, backupPath);
+    renameSync(filePath, backupPath);
     try { chmodSync(backupPath, 0o600); } catch { /* ignore */ }
-    console.warn(`[product-store-io] Preserved corrupt legacy product-sessions.json (${reason}) at ${backupPath}`);
-    return;
+    console.warn(`[product-store-io] Preserved corrupt ${tag} (${reason}) at ${backupPath}`);
+    return backupPath;
   } catch {
     // Fall back to copy-and-remove when renameSync fails (e.g., cross-device or transient lock)
   }
   try {
-    copyFileSync(legacyPath, backupPath);
+    copyFileSync(filePath, backupPath);
     try { chmodSync(backupPath, 0o600); } catch { /* ignore */ }
-    rmSync(legacyPath, { force: true });
-    console.warn(`[product-store-io] Preserved corrupt legacy product-sessions.json (${reason}) at ${backupPath}`);
+    rmSync(filePath, { force: true });
+    console.warn(`[product-store-io] Preserved corrupt ${tag} (${reason}) at ${backupPath}`);
+    return backupPath;
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    console.warn(`[product-store-io] Failed to back up corrupt legacy product-sessions.json (${reason}); leaving original intact: ${detail}`);
+    console.warn(`[product-store-io] Failed to back up corrupt ${tag} (${reason}); leaving original intact: ${detail}`);
+    return null;
   }
+}
+
+export type StrictJsonValidator<T> = (parsed: unknown) => { ok: true; value: T } | { ok: false; reason: string };
+
+export const validatePlainJsonObject: StrictJsonValidator<Record<string, unknown>> = (parsed) =>
+  parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? { ok: true, value: parsed as Record<string, unknown> }
+    : { ok: false, reason: 'expected JSON object' };
+
+export const validateJsonArray = <T>(parsed: unknown): { ok: true; value: T[] } | { ok: false; reason: string } =>
+  Array.isArray(parsed)
+    ? { ok: true, value: parsed as T[] }
+    : { ok: false, reason: 'expected JSON array' };
+
+export const validateSessionJsonObject: StrictJsonValidator<PersistentChatSession> = (parsed) => {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, reason: 'expected JSON object' };
+  }
+  const sessionId = (parsed as { sessionId?: unknown }).sessionId;
+  if (typeof sessionId !== 'string' || !sessionId.trim()) {
+    return { ok: false, reason: 'missing non-empty sessionId' };
+  }
+  return { ok: true, value: parsed as PersistentChatSession };
+};
+
+export function readJsonFileStrict<T>(
+  filePath: string,
+  validate: StrictJsonValidator<T>,
+  label?: string,
+): T | null {
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return null;
+    const detail = err instanceof Error ? err.message : String(err);
+    const reason = `unreadable file: ${detail}`;
+    const backupPath = quarantineCorruptJsonFile(filePath, reason, label);
+    throw new CorruptJsonFileError(filePath, reason, backupPath);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    const backupPath = quarantineCorruptJsonFile(filePath, 'empty file', label);
+    throw new CorruptJsonFileError(filePath, 'empty file', backupPath);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    const reason = `malformed JSON: ${detail}`;
+    const backupPath = quarantineCorruptJsonFile(filePath, reason, label);
+    throw new CorruptJsonFileError(filePath, reason, backupPath);
+  }
+  const checked = validate(parsed);
+  if (!checked.ok) {
+    const backupPath = quarantineCorruptJsonFile(filePath, checked.reason, label);
+    throw new CorruptJsonFileError(filePath, checked.reason, backupPath);
+  }
+  return checked.value;
 }
 
 export function loadPersistedSessions(
   dataDir: string,
-  options?: { cleanupLegacy?: boolean },
+  options?: { cleanupLegacy?: boolean; strictSessionFiles?: boolean },
 ): PersistentChatSession[] {
   const cleanupLegacy = options?.cleanupLegacy ?? true;
+  const strictSessionFiles = options?.strictSessionFiles ?? false;
   const byId = new Map<string, PersistentChatSession>();
   const legacyPath = join(dataDir, 'product-sessions.json');
   const hadLegacyFile = existsSync(legacyPath);
@@ -121,7 +202,7 @@ export function loadPersistedSessions(
     try {
       const raw = readFileSync(legacyPath, 'utf8').trim();
       if (!raw) {
-        backupCorruptLegacySessionsFile(legacyPath, 'empty file');
+        quarantineCorruptJsonFile(legacyPath, 'empty file', 'legacy product-sessions.json');
       } else {
         const parsed: unknown = JSON.parse(raw);
         if (Array.isArray(parsed)) {
@@ -130,26 +211,31 @@ export function loadPersistedSessions(
             if (s?.sessionId?.trim()) byId.set(s.sessionId, s);
           }
         } else {
-          backupCorruptLegacySessionsFile(legacyPath, 'expected JSON array');
+          quarantineCorruptJsonFile(legacyPath, 'expected JSON array', 'legacy product-sessions.json');
         }
       }
     } catch {
-      backupCorruptLegacySessionsFile(legacyPath, 'malformed JSON or unreadable file');
+      quarantineCorruptJsonFile(legacyPath, 'malformed JSON or unreadable file', 'legacy product-sessions.json');
     }
   }
   const sessionsDir = join(dataDir, 'sessions');
   if (existsSync(sessionsDir)) {
+    let files: string[] = [];
     try {
-      for (const file of readdirSync(sessionsDir)) {
-        if (!file.endsWith('.json')) continue;
-        const s = readJsonFileSafe<PersistentChatSession>(join(sessionsDir, file));
-        if (!s?.sessionId?.trim()) continue;
-        const prev = byId.get(s.sessionId);
-        if (!prev || (s.updatedAt ?? '') >= (prev.updatedAt ?? '')) {
-          byId.set(s.sessionId, s);
-        }
-      }
+      files = readdirSync(sessionsDir).sort();
     } catch { /* ignore */ }
+    for (const file of files) {
+      if (!file.endsWith('.json')) continue;
+      const sessionPath = join(sessionsDir, file);
+      const s = strictSessionFiles
+        ? readJsonFileStrict(sessionPath, validateSessionJsonObject, `legacy sessions/${file}`)
+        : readJsonFileSafe<PersistentChatSession>(sessionPath);
+      if (!s?.sessionId?.trim()) continue;
+      const prev = byId.get(s.sessionId);
+      if (!prev || (s.updatedAt ?? '') >= (prev.updatedAt ?? '')) {
+        byId.set(s.sessionId, s);
+      }
+    }
   }
   if (hasValidLegacyArray && cleanupLegacy) {
     try {
@@ -168,10 +254,21 @@ export function loadPersistedSessions(
 
 export type PersistedCheckpointRecord = FileCheckpointRecord & { blobCorrupt?: boolean };
 
-export function loadPersistedCheckpoints(dataDir: string, maxCheckpoints: number): PersistedCheckpointRecord[] {
-  const loaded = readJsonFileSafe<Array<FileCheckpointRecord & { blobExternalized?: boolean; truncated?: boolean }>>(
-    join(dataDir, 'product-checkpoints.json'),
-  );
+export function loadPersistedCheckpoints(
+  dataDir: string,
+  maxCheckpoints: number,
+  options?: { strict?: boolean },
+): PersistedCheckpointRecord[] {
+  const checkpointsPath = join(dataDir, 'product-checkpoints.json');
+  const loaded = options?.strict
+    ? readJsonFileStrict(
+      checkpointsPath,
+      validateJsonArray<FileCheckpointRecord & { blobExternalized?: boolean; truncated?: boolean }>,
+      'legacy product-checkpoints.json',
+    )
+    : readJsonFileSafe<Array<FileCheckpointRecord & { blobExternalized?: boolean; truncated?: boolean }>>(
+      checkpointsPath,
+    );
   if (!Array.isArray(loaded)) return [];
   const blobsDir = join(dataDir, 'checkpoints');
   return loaded.slice(-maxCheckpoints).map((raw) => {
