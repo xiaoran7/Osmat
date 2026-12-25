@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Windows 休眠唤醒后无条件向 WebView2 注入合成浏览器 `online` 事件导致离线设备误报在线并触发无效重连风暴的问题：Rust 端 `power_wake::build_power_resumed_bridge_script` 改派发专用自定义事件 `osmat:power-resumed`；Web 端 `useNetworkStatus` 在 `online` 回调中核对 `navigator.onLine`，六个唤醒协调器（`agentHubWake`、`useProductStoreAux`、`PlatformGatewayShell`、`useSharedDraft`、`useRemotePromptQueue`、`AgentHubInsightsPanel`）监听 `osmat:power-resumed` 并在在线时即时恢复、离线时静默跳过，同时保留原有 `online` 与 `visibilitychange` 监听并补充 Rust 与 Web 回归单测。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

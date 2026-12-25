@@ -618,6 +618,12 @@ export function createIdempotencyGuard(cooldownMs = 1200) {
 /* ==========================================================================
    6. Offline-First Network Status Hook
    ========================================================================== */
+export const OSMAT_POWER_RESUMED_EVENT = 'osmat:power-resumed';
+
+export function isBrowserOnline(): boolean {
+  return typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+}
+
 export interface NetworkStatusState {
   online: boolean;
   lastChangedAt: number | null;
@@ -625,13 +631,16 @@ export interface NetworkStatusState {
 
 export function useNetworkStatus(): NetworkStatusState {
   const [status, setStatus] = useState<NetworkStatusState>(() => ({
-    online: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+    online: isBrowserOnline(),
     lastChangedAt: null,
   }));
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const onOnline = () => setStatus({ online: true, lastChangedAt: Date.now() });
+    const onOnline = () => {
+      const online = isBrowserOnline();
+      setStatus((prev) => (!online && !prev.online ? prev : { online, lastChangedAt: Date.now() }));
+    };
     const onOffline = () => setStatus({ online: false, lastChangedAt: Date.now() });
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
