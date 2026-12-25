@@ -7,6 +7,10 @@
 ## [Unreleased]
 
 - 修复同 URL 的 AgentHub 网关重启后游标回落被前端 `Math.max` 永久锁死的问题（`agentHubGatewayFeedback.ts`、`useAgentHubStore.ts`）：在 `resolveGatewaySnapshotFeedback` 中增加游标回退确认检测（SSE 重连或网关离线后首次回落立即重置，静默重启或冷刷新在连续两次且无新 SSE 推进时重置，支持归零重启并保留单次乱序快照与持续 SSE 突发保护），重置时同步下调 `globalCursorRef`、`snapshotCursorRef` 与缓存游标以恢复实时 SSE 帧消费并清理过期审批/提问，补充回归单测。
+
+## [2.11.1] - 2026-12-25
+
+- 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
