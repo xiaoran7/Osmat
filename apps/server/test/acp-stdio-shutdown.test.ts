@@ -1,10 +1,10 @@
-import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { fileURLToPath } from 'node:url';
-import ts from 'typescript';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { OsmatAcpServer } from '../src/acp-server.js';
@@ -429,23 +429,19 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
     'keeps the event loop alive until shutdownTimeoutMs and exits with $expectedCode on real $signal when dispose() hangs',
     async ({ signal, expectedCode }) => {
       const root = makeTempDir('osmat-acp-real-signal-');
-      const srcDir = resolve(dirname(fileURLToPath(import.meta.url)), '../src');
-      writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
-      for (const file of ['acp-memory-redaction.ts', 'acp-session-helpers.ts']) {
-        const compiled = ts.transpileModule(readFileSync(join(srcDir, file), 'utf8'), {
-          compilerOptions: {
-            module: ts.ModuleKind.ESNext,
-            target: ts.ScriptTarget.ES2023,
-          },
-        });
-        writeFileSync(join(root, file.replace(/\.ts$/, '.js')), compiled.outputText, 'utf8');
+      const serverDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+      const srcHelperPath = join(serverDir, 'src', 'acp-session-helpers.ts');
+      const distHelperPath = join(serverDir, 'dist', 'acp-session-helpers.js');
+      if (!existsSync(distHelperPath) || statSync(srcHelperPath).mtimeMs > statSync(distHelperPath).mtimeMs) {
+        const tscBin = createRequire(import.meta.url).resolve('typescript/bin/tsc');
+        execFileSync(process.execPath, [tscBin, '-b', '--force', serverDir], { stdio: 'pipe' });
       }
 
       const runnerScript = join(root, 'runner.mjs');
       writeFileSync(
         runnerScript,
         [
-          "import { attachAcpStdioServer } from './acp-session-helpers.js';",
+          `import { attachAcpStdioServer } from ${JSON.stringify(pathToFileURL(distHelperPath).href)};`,
           'attachAcpStdioServer(',
           '  {',
           '    handleRpcLine: async () => [],',
