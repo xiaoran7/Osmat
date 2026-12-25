@@ -200,10 +200,8 @@ export function detectDestructiveGitCommand(
   const clean = (command ?? '').trim();
   if (!clean) return { blocked: false };
 
-  if (/\bgit\b/i.test(clean)) {
-    const gitCheck = detectGitPolicyGuard(clean, mode);
-    if (gitCheck.blocked) return gitCheck;
-  }
+  const gitCheck = detectGitPolicyGuard(clean, mode);
+  if (gitCheck.blocked) return gitCheck;
 
   if (mode === 'isolated_worktree') return { blocked: false };
   return detectShellMutationGuard(clean, mode, writeScope, evaluateWriteScope, 0, cwd);

@@ -8,11 +8,17 @@
  */
 import { isWindowsEnvDynamic, type ShellToken } from './collab-shell-windows.js';
 
+export type SegmentSeparator = 'start' | 'end' | ';' | '&&' | '||' | '|' | '&';
+
 export interface ParsedSegment {
   tokens: ShellToken[];
   redirections: ShellToken[];
   missingRedirTarget: boolean;
   nestedCommands: string[];
+  prevOp: SegmentSeparator;
+  nextOp: SegmentSeparator;
+  subshellEnters: number;
+  subshellExits: number;
 }
 
 export interface CwdState {
@@ -126,19 +132,38 @@ export function tokenizeSegments(input: string): {
   let missingRedirTarget = false;
   let expectingRedirTarget = false;
   let expectingInputRedir = false;
+  let pendingPrevOp: SegmentSeparator = 'start';
+  let pendingEnters = 0;
+  let pendingExits = 0;
 
-  const flushSegment = () => {
+  const flushSegment = (op?: SegmentSeparator) => {
     if (expectingRedirTarget) {
       missingRedirTarget = true;
       expectingRedirTarget = false;
     }
     expectingInputRedir = false;
     if (tokens.length > 0 || redirections.length > 0 || missingRedirTarget || nestedCommands.length > 0) {
-      segments.push({ tokens, redirections, missingRedirTarget, nestedCommands });
+      segments.push({
+        tokens,
+        redirections,
+        missingRedirTarget,
+        nestedCommands,
+        prevOp: pendingPrevOp,
+        nextOp: op ?? 'end',
+        subshellEnters: pendingEnters,
+        subshellExits: pendingExits,
+      });
       tokens = [];
       redirections = [];
       nestedCommands = [];
       missingRedirTarget = false;
+      pendingEnters = 0;
+      pendingExits = 0;
+      if (op) pendingPrevOp = op;
+    } else if (op && op !== 'end') {
+      const last = segments[segments.length - 1];
+      if (last && last.nextOp === 'end') last.nextOp = op;
+      pendingPrevOp = op;
     }
   };
 
@@ -154,14 +179,33 @@ export function tokenizeSegments(input: string): {
       while (i < n && input[i] !== '\n') i += 1;
       continue;
     }
-    if (ch === '\n' || ch === ';' || ch === '(' || ch === ')' || ch === '{' || ch === '}') {
+    if (ch === '\n' || ch === ';') {
+      flushSegment(';');
+      i += 1;
+      continue;
+    }
+    if (ch === '(') {
+      flushSegment();
+      pendingEnters += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      flushSegment();
+      if (pendingEnters > 0) pendingEnters -= 1;
+      else pendingExits += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '{' || ch === '}') {
       flushSegment();
       i += 1;
       continue;
     }
     if (ch === '|') {
-      flushSegment();
-      i += input[i + 1] === '|' || input[i + 1] === '&' ? 2 : 1;
+      const isOr = input[i + 1] === '|';
+      flushSegment(isOr ? '||' : '|');
+      i += isOr || input[i + 1] === '&' ? 2 : 1;
       continue;
     }
     if (ch === '&') {
@@ -169,8 +213,9 @@ export function tokenizeSegments(input: string): {
         expectingRedirTarget = true;
         i += input[i + 2] === '>' ? 3 : 2;
       } else {
-        flushSegment();
-        i += input[i + 1] === '&' ? 2 : 1;
+        const isAnd = input[i + 1] === '&';
+        flushSegment(isAnd ? '&&' : '&');
+        i += isAnd ? 2 : 1;
       }
       continue;
     }
@@ -352,7 +397,16 @@ export function unwrapCommand(rawTokens: ShellToken[]): UnwrappedCommand | null 
       idx += 1;
       continue;
     }
-    const base = cmdBasename(tok.value);
+    let base = cmdBasename(tok.value);
+    if (
+      base !== 'git' &&
+      !tok.quoted &&
+      tok.value.includes('\\') &&
+      !/^[a-z]:\\/i.test(tok.value) &&
+      tok.value.replaceAll('\\', '').toLowerCase().replace(/\.exe$/, '') === 'git'
+    ) {
+      base = 'git';
+    }
     if (base === 'xargs') {
       viaXargs = true;
       idx = skipFlagsWithValues(rawTokens, idx + 1, new Set(['-I', '-n', '-L', '-P', '-d', '-E'])).idx;

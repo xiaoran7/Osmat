@@ -14,6 +14,7 @@ import {
   normalizeInitialCwd,
   tokenizeSegments,
   unwrapCommand,
+  type CwdState,
 } from './collab-shell-tokenizer.js';
 import {
   extractWindowsCdTarget,
@@ -115,7 +116,7 @@ function inspectCommandMutation(cmd: string, args: ShellToken[], viaXargs: boole
     const parsed = parseGitInvocation(args);
     const sub = parsed.subcommand;
     if (sub !== 'mv' && sub !== 'rm') return NO_MUTATION;
-    if (parsed.cwdOverrideInvalid) return makeMutation(`git_${sub}`, [], `git -C is missing directory argument for git ${sub}.`);
+    if (parsed.cwdOverrideInvalid) return makeMutation(`git_${sub}`, [], `git -C/--work-tree cannot be safely verified for git ${sub}.`);
     const { pos } = collectPositional(parsed.subcommandArgs, new Set());
     if (sub === 'mv' && pos.length < 2) return makeMutation('git_mv', [], 'git mv requires source and destination paths.');
     if (pos.length === 0) return makeMutation(`git_${sub}`, [], `git ${sub} has no parseable target paths.`);
@@ -299,8 +300,23 @@ function validateScopedTargets(
 }
 
 export function detectGitPolicyGuard(command: string, mode: CollabDispatchMode, depth = 0): ShellGuardResult {
-  if (depth > MAX_NESTED_DEPTH) return { blocked: false };
-  const { segments } = tokenizeSegments(command);
+  if (depth > MAX_NESTED_DEPTH) {
+    return {
+      blocked: true,
+      code: 'DESTRUCTIVE_GIT_BLOCKED',
+      matchedRule: 'nested_git_depth_exceeded',
+      reason: 'Shell command nesting exceeded safe git policy inspection depth and was blocked fail-closed.',
+    };
+  }
+  const { segments, unclosedQuote } = tokenizeSegments(command);
+  if (unclosedQuote) {
+    return {
+      blocked: true,
+      code: 'DESTRUCTIVE_GIT_BLOCKED',
+      matchedRule: 'unparseable_git_quotes',
+      reason: 'Shell command contains unclosed quotes and was blocked fail-closed.',
+    };
+  }
   for (const seg of segments) {
     for (const sub of seg.nestedCommands) {
       const nested = detectGitPolicyGuard(sub, mode, depth + 1);
@@ -351,8 +367,56 @@ export function detectShellMutationGuard(
   }
 
   let cwdState = normalizeInitialCwd(initialCwd);
+  let dirStack: CwdState[] = [];
+  let cwdChangedInList = false;
+  let cwdConditional = false;
+  const subshellStack: Array<{
+    cwdState: CwdState;
+    dirStack: CwdState[];
+    cwdChangedInList: boolean;
+    cwdConditional: boolean;
+  }> = [];
 
   for (const seg of segments) {
+    for (let e = 0; e < seg.subshellExits; e += 1) {
+      const parent = subshellStack.pop();
+      if (parent) {
+        cwdState = parent.cwdState;
+        dirStack = parent.dirStack;
+        cwdChangedInList = parent.cwdChangedInList;
+        cwdConditional = parent.cwdConditional;
+      } else {
+        cwdState = { prefix: '', invalid: true };
+        dirStack = [];
+        cwdChangedInList = false;
+        cwdConditional = false;
+      }
+    }
+
+    if (seg.prevOp === '||') {
+      if (cwdChangedInList) {
+        cwdState = { prefix: '', invalid: true };
+        dirStack = [];
+      }
+    } else if (seg.prevOp === ';') {
+      if (cwdConditional) {
+        cwdState = { prefix: '', invalid: true };
+        dirStack = [];
+      }
+      cwdChangedInList = false;
+      cwdConditional = false;
+    }
+
+    for (let n = 0; n < seg.subshellEnters; n += 1) {
+      subshellStack.push({
+        cwdState: { ...cwdState },
+        dirStack: [...dirStack],
+        cwdChangedInList,
+        cwdConditional,
+      });
+      cwdChangedInList = false;
+      cwdConditional = false;
+    }
     for (const sub of seg.nestedCommands) {
       const nested = detectShellMutationGuard(
         sub,
@@ -422,7 +486,30 @@ export function detectShellMutationGuard(
     const unwrapped = unwrapCommand(seg.tokens);
     if (!unwrapped) continue;
 
-    if (unwrapped.cmd === 'cd' || isWindowsCdCommand(unwrapped.cmd)) {
+    const isPopd = unwrapped.cmd === 'popd' || unwrapped.cmd === 'pop-location';
+    const isPushd = unwrapped.cmd === 'pushd' || unwrapped.cmd === 'push-location';
+    if (unwrapped.cmd === 'cd' || isWindowsCdCommand(unwrapped.cmd) || isPopd) {
+      if (seg.prevOp === '|' || seg.nextOp === '|' || seg.nextOp === '&') {
+        cwdState = { prefix: '', invalid: true };
+        dirStack = [];
+        continue;
+      }
+      cwdChangedInList = true;
+      if (seg.prevOp === '&&' || seg.prevOp === '||') {
+        cwdConditional = true;
+      }
+      if (isPopd) {
+        if (unwrapped.args.length === 0 && dirStack.length > 0) {
+          cwdState = dirStack.pop()!;
+        } else {
+          cwdState = { prefix: '', invalid: true };
+          dirStack = [];
+        }
+        continue;
+      }
+      if (isPushd) {
+        dirStack.push({ ...cwdState });
+      }
       const target = extractWindowsCdTarget(unwrapped.cmd, unwrapped.args);
       cwdState = applyCwdTarget(cwdState, target);
       continue;

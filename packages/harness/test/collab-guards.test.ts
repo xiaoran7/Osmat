@@ -568,6 +568,106 @@ describe('Multi-Agent Collaboration Guardrails (isomorphic)', () => {
     expect(detectDestructiveGitCommand('git switch -c slot-feature', 'isolated_worktree').blocked).toBe(false);
   });
 
+  it('fails closed on deep nesting, unclosed quotes, obfuscated git, -- branch targets, branch -m/-M, and --work-tree', () => {
+    const srcScope = { allowGlobs: ['src/**'] };
+
+    // Deep nesting and unclosed quotes fail closed in isolated_worktree
+    for (const [cmd, expectedRule] of [
+      ['echo $(echo $(echo $(echo $(git push origin main))))', 'nested_git_depth_exceeded'],
+      ['sh -c \'sh -c "sh -c \\"sh -c \\\\\\"git push origin main\\\\\\"\\""\'', 'nested_git_depth_exceeded'],
+      ['git push origin "main', 'unparseable_git_quotes'],
+      ['echo "unclosed', 'unparseable_git_quotes'],
+    ] as const) {
+      const res = detectDestructiveGitCommand(cmd, 'isolated_worktree');
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('DESTRUCTIVE_GIT_BLOCKED');
+      expect(res.matchedRule, cmd).toBe(expectedRule);
+    }
+
+    // Quoted or backslash-escaped git binary names cannot bypass /\bgit\b/ pre-pruning
+    for (const [cmd, mode] of [
+      ["'g''it' push origin main", 'isolated_worktree'],
+      ['g\\it push origin main', 'isolated_worktree'],
+      ["'g''it' reset --hard", 'scoped_shared'],
+      ['g\\it reset --hard', 'scoped_shared'],
+      ["'g''it' commit -m 'x'", 'readonly'],
+      ['g\\it commit -m "x"', 'readonly'],
+    ] as const) {
+      const res = detectDestructiveGitCommand(cmd, mode, srcScope);
+      expect(res.blocked, `${mode}: ${cmd}`).toBe(true);
+      expect(res.code, `${mode}: ${cmd}`).toBe('DESTRUCTIVE_GIT_BLOCKED');
+    }
+
+    // `--` end-of-options and branch rename (-m/-M/--move) in isolated_worktree
+    for (const cmd of [
+      'git branch -D -- main',
+      'git switch -- main',
+      'git branch -m main backup',
+      'git branch -M main',
+      'git branch --move main backup',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'isolated_worktree');
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('DESTRUCTIVE_GIT_BLOCKED');
+    }
+    expect(detectDestructiveGitCommand('git branch -m slot-a slot-b', 'isolated_worktree').blocked).toBe(false);
+    expect(detectDestructiveGitCommand('git checkout -- main', 'isolated_worktree').blocked).toBe(false);
+
+    // `--work-tree` fails closed for git rm / git mv in scoped_shared
+    for (const cmd of [
+      'git --work-tree=packages/protocol rm src/ok.ts',
+      'git --work-tree packages/protocol rm src/ok.ts',
+      'git --work-tree=packages/protocol mv src/ok.ts src/ok2.ts',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope);
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('OUT_OF_SCOPE');
+    }
+  });
+
+  it('isolates cwdState across subshells, pipelines, conditionals, and popd/pop-location in scoped_shared mode', () => {
+    const srcScope = { allowGlobs: ['src/**'] };
+    const wildcardScope = { allowGlobs: ['**'] };
+
+    for (const cmd of [
+      '(cd src) && touch package.json',
+      'cd src | touch package.json',
+      'false && cd src || touch package.json',
+      'pushd src && popd && touch package.json',
+      'push-location src; pop-location; set-content package.json hi',
+      'cd src || touch package.json',
+      'false && cd src; touch package.json',
+      'true || cd src; touch package.json',
+      'cd src & touch package.json',
+      '((cd src) && touch package.json)',
+      'popd && touch ok.ts',
+      'pushd src && popd -n && touch package.json',
+      'false && { cd src; } || touch package.json',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope);
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('OUT_OF_SCOPE');
+    }
+
+    // Restored root cwd also enforces hotspot protection under wildcard scope
+    for (const cmd of ['(cd src) && touch package.json', 'pushd src && popd && touch package.json']) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared', wildcardScope);
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('HOTSPOT_PROTECTED');
+    }
+
+    // Legitimate in-scope subshell, pushd/popd, pipeline, and conditional chains remain allowed
+    for (const cmd of [
+      '(cd src && touch ok.ts) && touch src/ok2.ts',
+      'pushd src && touch ok.ts && popd && touch src/ok2.ts',
+      'test -d src && cd src && touch ok.ts',
+      'cd src && echo hi | tee ok.ts',
+      'cd src; test -f ok.ts || touch ok.ts',
+    ]) {
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope).blocked, cmd).toBe(false);
+    }
+  });
+
   it('formats Intent-CAS anti-revert feedback and tail decision deltas cleanly', () => {
     const entries: FileChangeLedgerEntry[] = [
       {

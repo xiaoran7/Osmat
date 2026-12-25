@@ -159,6 +159,16 @@ export function parseGitInvocation(args: readonly ShellToken[]): ParsedGitInvoca
       i += 1;
       continue;
     }
+    if (v === '--work-tree') {
+      cwdOverrideInvalid = true;
+      i += i + 1 < args.length ? 2 : 1;
+      continue;
+    }
+    if (v.startsWith('--work-tree=')) {
+      cwdOverrideInvalid = true;
+      i += 1;
+      continue;
+    }
     if (GIT_VALUE_GLOBAL_FLAGS.has(v)) {
       i += i + 1 < args.length ? 2 : 1;
       continue;
@@ -188,23 +198,34 @@ export function parseGitInvocation(args: readonly ShellToken[]): ParsedGitInvoca
   };
 }
 
-function hasBranchMutationFlag(args: readonly ShellToken[], includeMove: boolean): boolean {
+function hasBranchMutationFlag(args: readonly ShellToken[], mode: 'delete' | 'move' | 'move_or_copy'): boolean {
+  const includeMove = mode !== 'delete';
+  const includeCopy = mode === 'move_or_copy';
   const shortRe = includeMove ? /^-[a-zA-Z]*[dDmM][a-zA-Z]*$/ : /^-[a-zA-Z]*[dD][a-zA-Z]*$/;
   for (const tok of args) {
     const v = tok.value;
     if (v === '--') break;
-    if (v === '--delete' || (includeMove && (v === '--move' || v === '--copy')) || shortRe.test(v)) {
+    if (v === '--delete' || (includeMove && v === '--move') || (includeCopy && v === '--copy') || shortRe.test(v)) {
       return true;
     }
   }
   return false;
 }
 
-function hasMainBranchTarget(args: readonly ShellToken[], valueFlags: ReadonlySet<string>): boolean {
+function hasMainBranchTarget(
+  args: readonly ShellToken[],
+  valueFlags: ReadonlySet<string>,
+  stopAtDoubleDash = false,
+): boolean {
+  let endOpts = false;
   for (let i = 0; i < args.length; i += 1) {
     const v = args[i]!.value;
-    if (v === '--') break;
-    if (v.startsWith('-') && v.length > 1) {
+    if (!endOpts && v === '--') {
+      if (stopAtDoubleDash) break;
+      endOpts = true;
+      continue;
+    }
+    if (!endOpts && v.startsWith('-') && v.length > 1) {
       if (valueFlags.has(v) && i + 1 < args.length) i += 1;
       continue;
     }
@@ -286,7 +307,7 @@ export function evaluateGitCommandPolicy(parsed: ParsedGitInvocation, mode: Coll
   if (mode === 'readonly') {
     if (sub === 'checkout' && firstArg === '--help') return { blocked: false };
     if (sub === 'stash' && (firstArg === 'list' || firstArg === 'show')) return { blocked: false };
-    if (READONLY_MUTATING_SUBCOMMANDS.has(sub) || (sub === 'branch' && hasBranchMutationFlag(args, true))) {
+    if (READONLY_MUTATING_SUBCOMMANDS.has(sub) || (sub === 'branch' && hasBranchMutationFlag(args, 'move_or_copy'))) {
       return blockedGit('readonly_git_mutation', 'This agent is running in readonly mode; mutating git commands are blocked.');
     }
     return { blocked: false };
@@ -348,14 +369,14 @@ export function evaluateGitCommandPolicy(parsed: ParsedGitInvocation, mode: Coll
       'Worktree slot workers may not push directly; finish changes and submit via Osmat sequential Merge Queue.',
     );
   }
-  if ((sub === 'checkout' || sub === 'switch') && hasMainBranchTarget(args, CHECKOUT_REQUIRED_VALUE_FLAGS)) {
+  if ((sub === 'checkout' || sub === 'switch') && hasMainBranchTarget(args, CHECKOUT_REQUIRED_VALUE_FLAGS, sub === 'checkout')) {
     return blockedGit(
       'git_switch_main_from_slot',
       'Worktree slot workers must remain on their isolated slot branch instead of switching to main/master.',
     );
   }
-  if (sub === 'branch' && hasBranchMutationFlag(args, false) && hasMainBranchTarget(args, new Set())) {
-    return blockedGit('git_delete_main_branch', 'Deleting main/master from a worktree slot is forbidden.');
+  if (sub === 'branch' && hasBranchMutationFlag(args, 'move') && hasMainBranchTarget(args, new Set(), false)) {
+    return blockedGit('git_delete_main_branch', 'Deleting or renaming main/master from a worktree slot is forbidden.');
   }
   return { blocked: false };
 }
