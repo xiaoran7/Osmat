@@ -20,7 +20,6 @@ import {
   type AdbCommandRunner, type AdbExecInvocation, type AndroidApkInspectorOptions,
 } from './android-apk-inspector.js';
 import { createAdbPhoneHandlers, parseUiAutomatorXml } from './adb-screen-executor.js';
-import { stopAllBackgroundProcesses } from './bg-process-manager.js';
 import { AgentHubGatewayClient } from './agenthub-client.js';
 import { AgentHubRunnerSidecarManager } from './agenthub-runner-sidecar.js';
 import { CrossDeviceBridge } from './cross-device-bridge.js';
@@ -33,8 +32,7 @@ import { DovetPluginStore } from './dovet-plugin-store.js';
 import { FcmPushService, OSMAT_FCM_CHANNEL_ID, buildSignedGoogleJwtAssertion, type FcmPushServiceOptions } from './fcm-push.js';
 import { LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
 import { MagpiePluginStore } from './magpie-plugin-store.js';
-import { disposeLocalMcpPool } from './mcp-client.js';
-import { ensureOsmatAcpPluginInstalled, removeLocalHubRuntimeFile, writeLocalHubRuntimeFile } from './osmat-acp-plugin-bridge.js';
+import { ensureOsmatAcpPluginInstalled, writeLocalHubRuntimeFile } from './osmat-acp-plugin-bridge.js';
 import { OsmatDiskPersistence, type PersistedHubSnapshot } from './persistence.js';
 import { migrateLegacyRunnerConfig, resolveDefaultOsmatHomeDir, syncRunnerGatewayHint, type LegacyRunnerMigrationResult, type OsmatHomeLayout } from './osmat-home.js';
 import { killProcessTreeSafe } from './process-tree.js';
@@ -44,7 +42,8 @@ import {
   createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
   executeSafeWebFetch, stripHtmlToCleanText, validateSafePublicUrl,
 } from './production-executors.js';
-import { disposeQuickJsWarmPool, executeQuickJsWasiCodemode, type QuickJsCodemodeOptions } from './quickjs-runner.js';
+import { executeQuickJsWasiCodemode, type QuickJsCodemodeOptions } from './quickjs-runner.js';
+import { createServerShutdown } from './server-shutdown.js';
 import { handleEmbeddedAgentHubRoute } from './routes-agenthub-v3.js';
 import { handleDovetPluginRoute } from './routes-dovet-plugin.js';
 import { handleMagpiePluginRoute } from './routes-magpie-plugin.js';
@@ -629,37 +628,20 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
   });
 
   let stopRemoteControlAnnounce: (() => void) | null = null;
-  let shutdownPromise: Promise<void> | null = null;
-  const shutdown = () => {
-    if (shutdownPromise) return shutdownPromise;
-    shutdownPromise = (async () => {
+  const shutdown = createServerShutdown({
+    server,
+    dataDir: options.dataDir,
+    sseCleanups,
+    stopRemoteControlAnnounce: () => {
       stopRemoteControlAnnounce?.();
       stopRemoteControlAnnounce = null;
-      automation.dispose(); productStore.abortAllActiveRuns();
-      removeLocalHubRuntimeFile(options.dataDir);
-      for (const cleanup of [...sseCleanups]) cleanup();
-      server.closeAllConnections?.();
-      let closeErr: unknown = null;
-      try {
-        if (server.listening) {
-          await new Promise<void>((resolveStop, rejectStop) => {
-            server.close((err) => (err && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING' ? rejectStop(err) : resolveStop()));
-          });
-        }
-      } catch (err) {
-        closeErr = err;
-      } finally {
-        productStore.abortAllActiveRuns();
-        const cleanupResults = await Promise.allSettled([runnerSidecar.shutdown(), stopAllBackgroundProcesses(), disposeLocalMcpPool()]);
-        await Promise.all([store.flush(), productStore.flush()]);
-        productStore.close();
-        collab.close(); disposeQuickJsWarmPool();
-        if (closeErr) throw closeErr;
-        for (const result of cleanupResults) if (result.status === 'rejected') throw result.reason;
-      }
-    })();
-    return shutdownPromise;
-  };
+    },
+    automation,
+    runnerSidecar,
+    store,
+    productStore,
+    collab,
+  });
   shutdownHubFn = shutdown;
 
   return Object.assign(server, {
