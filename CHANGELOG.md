@@ -17,6 +17,8 @@
 
 - 修复 Codex 会话在接管、释放或中断期间重复点击当前活跃会话误增 `navigationEpochRef` 导致 `controlPhase` 卡死在过渡态，以及迟到 HTTP 释放确认覆写 Codex 桌面端活跃轮次的问题：`applyExplicitRemoteSelection` 改为返回 `{ changed, nativeId }` 并复用 `activeTargetRef` 判定真实目标变更或原生移交，`selectRemoteSession` 仅在目标实际变化时递增 `navigationEpochRef`；`releaseSessionControl`/`takeOverIdleCodex` 改为在发起最后一次确认请求前采集本机时钟 `confirmedAt` 并随结果返回，`applyConfirmedControlToSessions` 按 `confirmedAt`、`resolveEffectiveBindingStateAtMs` 与 `isActiveSessionState`/`desktopActive` 拦截过期确认，避免 `releasing_control`/`connecting` 中间态阻挡最终确认且仅在 `controlConnected: true` 时清除 `desktopActive`，同步补充回归测试（`apps/web/test/codex-control-epoch-and-fence.test.ts`）。
 
+- 修复客户端时钟领先工作站时钟时远端 Codex 桌面会话状态滞留问题：`reconcileSessionSnapshot` 保持非 Osmat 接管的桌面预览快照不打客户端 `bindingStateAtMs` 时间戳，`enrichSessionsWithRunners` 严格仅在工作站时钟域（`cand.lastActivityAtMs` 与 `sess.lastActivityAtMs`）内比较活动新鲜度，确保桌面回合结束即时回落空闲且释放控制后的新 PC 回合即时点亮"桌面端运行中"，同时保留既有防闪烁围栏。
+
 ### 2026-12-25 · 补齐 Windows 浏览器上传防护
 
 - 用 `OSMAT_HOME` 或 `OSMAT_DATA_DIR` 自定义数据目录并经 Codex 启动时，隔离浏览器现在能收到这两个变量，拒绝上传该目录里的文件。已启用的 CLI 配置在 Osmat 升级后首次启动时补上，保留用户自己加的变量。
