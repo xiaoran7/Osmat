@@ -12,7 +12,6 @@ import type {
   DovetPluginConfigPatch,
   DovetProbeResult,
   DovetPullWorkspaceResult,
-  DovetRoomSummary,
   PublicDovetPluginConfig,
 } from '@osmat/protocol';
 import {
@@ -137,10 +136,6 @@ export async function probeDovetPlugin(
 
 export async function fetchDovetChannels(): Promise<DovetApiOutcome<{ ok: boolean; channels: DovetChannelRecord[] }>> {
   return fetchDovetJson('/v1/plugins/dovet/channels');
-}
-
-export async function fetchDovetRooms(): Promise<DovetApiOutcome<{ ok: boolean; rooms: DovetRoomSummary[] }>> {
-  return fetchDovetJson('/v1/plugins/dovet/rooms');
 }
 
 export async function upsertDovetChannelRemote(

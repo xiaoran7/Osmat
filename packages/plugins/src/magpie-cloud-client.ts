@@ -29,6 +29,7 @@ import {
   delayWithAbort,
   describeFetchError,
   fetchWithIdempotentRetry,
+  redactSecretsInErrorText,
   sanitizeUrlForError,
 } from './http-resilience.js';
 import {
@@ -167,6 +168,10 @@ export class MagpieCloudClient {
     return this.baseUrl;
   }
 
+  private redactErrorText(raw: string): string {
+    return redactSecretsInErrorText(raw, [this.apiKey, this.cfClientSecret]);
+  }
+
   private buildHeaders(extra?: Record<string, string>): Record<string, string> {
     const headers: Record<string, string> = {
       Accept: 'application/json',
@@ -212,7 +217,7 @@ export class MagpieCloudClient {
       return new MagpieCloudError(
         502,
         'MAGPIE_GATEWAY_UNREACHABLE',
-        `Magpie Gateway unreachable (${sanitizeUrlForError(url)}): ${info.detail}`,
+        this.redactErrorText(`Magpie Gateway unreachable (${sanitizeUrlForError(url)}): ${info.detail}`),
         info.code,
       );
     };
@@ -271,8 +276,12 @@ export class MagpieCloudClient {
       if (!res.ok) {
         const obj = asObj(parsed);
         const errObj = asObj(obj.error);
-        const errCode = nonEmptyStr(errObj.code) || nonEmptyStr(obj.code) || nonEmptyStr(obj.error) || `HTTP_${res.status}`;
-        const errMsg = nonEmptyStr(errObj.message) || nonEmptyStr(obj.message) || `Magpie Gateway returned HTTP ${res.status}`;
+        const errCode = this.redactErrorText(
+          nonEmptyStr(errObj.code) || nonEmptyStr(obj.code) || nonEmptyStr(obj.error) || `HTTP_${res.status}`,
+        );
+        const errMsg = this.redactErrorText(
+          nonEmptyStr(errObj.message) || nonEmptyStr(obj.message) || `Magpie Gateway returned HTTP ${res.status}`,
+        );
         throw new MagpieCloudError(res.status, errCode, errMsg);
       }
       const hasJsonObject = parsed !== null && typeof parsed === 'object';
@@ -579,7 +588,12 @@ export class MagpieCloudClient {
       );
     }
     if (rpcObj.error !== undefined && rpcObj.error !== null) {
-      return { ok: false, server: cleanServer, tools: [], error: extractMcpRpcError(rpcObj.error, 'MCP tools/list error') };
+      return {
+        ok: false,
+        server: cleanServer,
+        tools: [],
+        error: this.redactErrorText(extractMcpRpcError(rpcObj.error, 'MCP tools/list error')),
+      };
     }
     const resultObj = asObj(rpcObj.result);
     const rawTools = Array.isArray(resultObj.tools) ? resultObj.tools : [];
@@ -624,19 +638,27 @@ export class MagpieCloudClient {
       );
     }
     if (rpcObj.error !== undefined && rpcObj.error !== null) {
-      return { ok: false, server: cleanServer, tool: toolName, contentText: '', error: extractMcpRpcError(rpcObj.error, 'MCP error'), raw: rpcObj };
+      return {
+        ok: false,
+        server: cleanServer,
+        tool: toolName,
+        contentText: '',
+        error: this.redactErrorText(extractMcpRpcError(rpcObj.error, 'MCP error')),
+        raw: rpcObj,
+      };
     }
     const resultObj = asObj(rpcObj.result);
     const contentArr = Array.isArray(resultObj.content) ? resultObj.content : [];
     const textParts = contentArr.map((c) => asStr(asObj(c).text)).filter(Boolean);
     const contentText = textParts.length > 0 ? textParts.join('\n') : JSON.stringify(rpcObj.result ?? res.json ?? res.text);
     if (resultObj.isError === true) {
+      const safeContent = this.redactErrorText(contentText);
       return {
         ok: false,
         server: cleanServer,
         tool: toolName,
-        contentText,
-        error: contentText || 'MCP tool returned isError=true',
+        contentText: safeContent,
+        error: safeContent || 'MCP tool returned isError=true',
         raw: rpcObj.result ?? rpcObj,
       };
     }
@@ -647,6 +669,15 @@ export class MagpieCloudClient {
    * Aggregates read-only telemetry for the Osmat Magpie plugin drawer with automatic `gateway_key_held` downgrade.
    */
   public async fetchDashboardSnapshot(window = '24h', signal?: AbortSignal): Promise<MagpieDashboardSnapshot> {
+    const createAbortedError = (): MagpieCloudError =>
+      new MagpieCloudError(
+        502,
+        'MAGPIE_REQUEST_ABORTED',
+        `Magpie Gateway request aborted (${sanitizeUrlForError(this.baseUrl)})`,
+        'ABORT_ERR',
+      );
+    if (signal?.aborted) throw createAbortedError();
+
     let heldKeyMode = false;
     const degradedEndpoints: string[] = [];
     let firstFailureMsg = '';
@@ -655,9 +686,13 @@ export class MagpieCloudClient {
       try {
         return await fn();
       } catch (err) {
+        if (err instanceof MagpieCloudError && err.errorCode === 'MAGPIE_REQUEST_ABORTED') throw err;
+        if (signal?.aborted) throw createAbortedError();
         if (err instanceof MagpieCloudError && err.isHeldKey) heldKeyMode = true;
         if (!firstFailureMsg) {
-          firstFailureMsg = err instanceof MagpieCloudError ? err.message : describeFetchError(err, this.timeoutMs).detail;
+          firstFailureMsg = this.redactErrorText(
+            err instanceof MagpieCloudError ? err.message : describeFetchError(err, this.timeoutMs).detail,
+          );
         }
         degradedEndpoints.push(name);
         return null;
@@ -677,6 +712,7 @@ export class MagpieCloudClient {
         capture('trace', () => this.getTrace(25, signal)),
         capture('mcp', () => this.listMcpServers(signal)),
       ]);
+    if (signal?.aborted) throw createAbortedError();
 
     if (limit && (limit.held || limit.full === false)) {
       heldKeyMode = true;

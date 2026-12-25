@@ -15,6 +15,7 @@ import {
   getCachedRunnerUsageMeta,
   getCachedUsageSummaryMeta,
   INSIGHTS_FRESH_TTL_MS,
+  invalidateRemotePluginsCache,
 } from '../lib/agenthubInsightsCache';
 import {
   formatInsightsCacheHitRate,
@@ -24,7 +25,7 @@ import {
   formatOptionalErrors,
   formatOptionalUsd,
 } from '../lib/agenthubInsightsFormatting';
-import { collectDuplicateRunnerNames, formatRunnerDisplayLabel } from '../lib/agenthubRunnerLabels';
+import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
 import {
   formatOutputSpeed,
   runRemotePluginAction,
@@ -40,8 +41,14 @@ import {
 export { formatInsightsCacheHitRate };
 import { getMessages, useI18n, type OsmatLocale } from '../i18n/messages';
 import { IconAlertFence, IconCheck, IconRefresh } from './Icons';
-import { InsightsActivityHeatmap, InsightsTrendChart } from './AgentHubInsightsCharts';
+import {
+  InsightsActivityHeatmap,
+  InsightsTrendChart,
+  MAX_HEATMAP_DAYS,
+  MAX_TREND_BUCKETS,
+} from './AgentHubInsightsCharts';
 import { SegmentedControl } from './Primitives';
+import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT } from '../utils/experienceContinuity';
 
 export interface InsightsOutputSpeedSummary {
   label: string;
@@ -122,6 +129,7 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
   const [lastFetchedAt, setLastFetchedAt] = useState<number | null>(() => initialSummary?.fetchedAt ?? null);
   const [isStale, setIsStale] = useState<boolean>(() => (initialSummary ? !initialSummary.fresh : false));
   const loadSeqRef = useRef<number>(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
   const scopeRunnerExists = useMemo(
     () => scopeRunnerId === 'all' || runners.some((r) => r.id === scopeRunnerId),
@@ -136,6 +144,10 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
   const loadData = useCallback(async (force = false) => {
     if (!scopeRunnerExists) return;
     const seq = ++loadSeqRef.current;
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const { signal } = controller;
     // Hydrate immediately from SWR cache (AgentHub v2.8.37 zero-wait switching)
     let hadCached = false;
     let cachedFresh = false;
@@ -194,7 +206,7 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
       }
     };
     const markLoaded = (res: { fetchedAt?: number; fresh?: boolean }) => {
-      setLastFetchedAt(res.fetchedAt ?? Date.now());
+      if (typeof res.fetchedAt === 'number') setLastFetchedAt(res.fetchedAt);
       setIsStale(res.fresh === false);
     };
 
@@ -202,15 +214,15 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
     setErrorMsg('');
     try {
       if (subTab === 'usage' && scopeRunnerId === 'all') {
-        const res = await fetchCachedUsageSummary(period, force);
-        if (seq !== loadSeqRef.current) return;
+        const res = await fetchCachedUsageSummary(period, force, signal);
+        if (seq !== loadSeqRef.current || signal.aborted || res.superseded || res.aborted) return;
         if (!res.ok || !res.data) return handleFailure(m.ahInsightsFetchSummaryErr, res);
         setUsageDigest(res.data.aggregate);
         setSummaryRunners(Array.isArray(res.data.runners) ? res.data.runners : []);
         markLoaded(res);
       } else if (subTab === 'usage') {
-        const res = await fetchCachedRunnerUsage(scopeRunnerId, period, force);
-        if (seq !== loadSeqRef.current) return;
+        const res = await fetchCachedRunnerUsage(scopeRunnerId, period, force, signal);
+        if (seq !== loadSeqRef.current || signal.aborted || res.superseded || res.aborted) return;
         if (!res.ok || !res.data) return handleFailure(m.ahInsightsFetchRunnerUsageErr, res);
         setUsageDigest(res.data.usage);
         setSummaryRunners([]);
@@ -223,29 +235,36 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
           setIsStale(false);
           return;
         }
-        const res = await fetchCachedRunnerCapabilities(selectedCapRunner, force);
-        if (seq !== loadSeqRef.current) return;
+        const res = await fetchCachedRunnerCapabilities(selectedCapRunner, force, signal);
+        if (seq !== loadSeqRef.current || signal.aborted || res.superseded || res.aborted) return;
         if (!res.ok || !res.data) return handleFailure(m.ahInsightsFetchCapsErr, res);
         setCaps(res.data);
         markLoaded(res);
       } else {
-        const res = await fetchCachedRemotePlugins(scopeRunnerId === 'all' ? undefined : scopeRunnerId, force);
-        if (seq !== loadSeqRef.current) return;
+        const res = await fetchCachedRemotePlugins(scopeRunnerId === 'all' ? undefined : scopeRunnerId, force, signal);
+        if (seq !== loadSeqRef.current || signal.aborted || res.superseded || res.aborted) return;
         if (!res.ok || !res.data) return handleFailure(m.ahInsightsFetchPluginsErr, res);
         setPlugins(flattenRemotePlugins(res.data));
         markLoaded(res);
       }
     } catch (err) {
-      if (seq !== loadSeqRef.current) return;
+      if (seq !== loadSeqRef.current || signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
       const message = err instanceof Error && err.message.trim() ? err.message.trim() : m.ahInsightsFetchGenericErr;
       handleFailure(m.ahInsightsFetchFailedShort, { errorMessage: message });
     } finally {
-      if (seq === loadSeqRef.current) setLoading(false);
+      if (seq === loadSeqRef.current) {
+        if (loadAbortRef.current === controller) loadAbortRef.current = null;
+        setLoading(false);
+      }
     }
   }, [subTab, period, scopeRunnerId, scopeRunnerExists, selectedCapRunner, m]);
 
   useEffect(() => {
     void loadData(false);
+    return () => {
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+    };
   }, [loadData]);
 
   useEffect(() => {
@@ -267,8 +286,12 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', onVisibilityChange);
     }
+    const onPowerResumed = () => {
+      if (isBrowserOnline()) checkStale();
+    };
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('online', checkStale);
+      window.addEventListener(OSMAT_POWER_RESUMED_EVENT, onPowerResumed);
     }
     return () => {
       clearTimeout(timer);
@@ -277,11 +300,16 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
       }
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
         window.removeEventListener('online', checkStale);
+        window.removeEventListener(OSMAT_POWER_RESUMED_EVENT, onPowerResumed);
       }
     };
   }, [lastFetchedAt, isStale]);
 
-  useEffect(() => () => { loadSeqRef.current += 1; }, []);
+  useEffect(() => () => {
+    loadSeqRef.current += 1;
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+  }, []);
 
   useEffect(() => {
     if (!scopeRunnerExists) {
@@ -295,6 +323,7 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
       const nextEnabled = plugin.enabled === false;
       const res = await toggleRemotePlugin(plugin.id, nextEnabled);
       if (res.ok) {
+        invalidateRemotePluginsCache();
         onToast(m.ahInsightsPluginToggled(plugin.label || plugin.name || plugin.id, nextEnabled));
         await loadData(true);
       } else {
@@ -314,6 +343,7 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
     try {
       const res = await runRemotePluginAction(selectedCapRunner, { action: 'refresh' });
       if (res.ok) {
+        invalidateRemotePluginsCache();
         onToast(m.ahInsightsPluginSynced);
         await loadData(true);
       } else {
@@ -333,11 +363,11 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
     [metric],
   );
   const seriesMaxVal = useMemo(
-    () => Math.max(1e-9, ...(usageDigest?.series ?? []).map((p) => metricValue(p))),
+    () => Math.max(1e-9, ...(usageDigest?.series ?? []).slice(-MAX_TREND_BUCKETS).map((p) => metricValue(p))),
     [usageDigest?.series, metricValue],
   );
   const heatMaxTokens = useMemo(
-    () => Math.max(1, ...(usageDigest?.heat ?? []).map((d) => d.tokens || 0)),
+    () => Math.max(1, ...(usageDigest?.heat ?? []).slice(-MAX_HEATMAP_DAYS).map((d) => d.tokens || 0)),
     [usageDigest?.heat],
   );
   const rankRows = useMemo(() => {
@@ -357,22 +387,21 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
     () => (usageDigest ? resolveInsightsOutputSpeed(usageDigest, locale) : null),
     [usageDigest, locale],
   );
-  const duplicateRunnerNames = useMemo(
-    () => collectDuplicateRunnerNames(runners.map((r) => (r.deviceName ?? '').trim() || r.id)),
+  const runnerDisplayLabels = useMemo(
+    () => buildDeviceDisplayLabelMap(runners.map((r) => ({ id: r.id, name: r.deviceName }))),
     [runners],
   );
-  const duplicateSummaryRunnerNames = useMemo(() => {
-    const merged = new Set(duplicateRunnerNames);
-    for (const norm of collectDuplicateRunnerNames(summaryRunners.map((r) => (r.device_name ?? '').trim() || r.runner))) {
-      merged.add(norm);
-    }
-    return merged;
-  }, [duplicateRunnerNames, summaryRunners]);
+  const summaryRunnerDisplayLabels = useMemo(
+    () => buildDeviceDisplayLabelMap([
+      ...runners.map((r) => ({ id: r.id, name: r.deviceName })),
+      ...summaryRunners.map((r) => ({ id: r.runner, name: r.device_name })),
+    ]),
+    [runners, summaryRunners],
+  );
   const capFallbackLabel = useMemo(() => {
     if (subTab !== 'capabilities' || scopeRunnerId !== 'all' || !selectedCapRunner) return null;
-    const matched = runners.find((r) => r.id === selectedCapRunner);
-    return matched ? formatRunnerDisplayLabel(matched.deviceName, matched.id, duplicateRunnerNames) : selectedCapRunner;
-  }, [subTab, scopeRunnerId, selectedCapRunner, runners, duplicateRunnerNames]);
+    return runnerDisplayLabels.get(selectedCapRunner) ?? selectedCapRunner;
+  }, [subTab, scopeRunnerId, selectedCapRunner, runnerDisplayLabels]);
   const fetchedAtText = useMemo(() => formatInsightsFetchedAt(lastFetchedAt), [lastFetchedAt]);
   const showStaleBadge = lastFetchedAt !== null && isStale;
   const hasActiveData =
@@ -406,7 +435,7 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
               <option value="all">{m.ahInsightsScopeAll}</option>
               {runners.map((r) => (
                 <option key={r.id} value={r.id}>
-                  {formatRunnerDisplayLabel(r.deviceName, r.id, duplicateRunnerNames) + (r.online ? m.ahInsightsRunnerOnline : m.ahInsightsRunnerOffline)}
+                  {(runnerDisplayLabels.get(r.id) ?? ((r.deviceName ?? '').trim() || r.id)) + (r.online ? m.ahInsightsRunnerOnline : m.ahInsightsRunnerOffline)}
                 </option>
               ))}
             </select>
@@ -611,7 +640,7 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
                   <div key={r.runner} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12.5 }}>
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                       <span className={`remote-status-dot ${r.online ? 'online' : ''}`} />
-                      <span>{formatRunnerDisplayLabel(r.device_name, r.runner, duplicateSummaryRunnerNames)}</span>
+                      <span>{summaryRunnerDisplayLabels.get(r.runner) ?? ((r.device_name ?? '').trim() || r.runner)}</span>
                     </span>
                     <span className="muted-text tabular mono">
                       {r.usage ? `${formatOptionalCompactTokens(r.usage.tokens)} · ${formatOptionalUsd(r.usage.cost)}` : r.stale_reason || m.ahInsightsNoCache}

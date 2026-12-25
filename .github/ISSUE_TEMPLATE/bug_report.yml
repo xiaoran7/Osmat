@@ -1,0 +1,92 @@
+name: Bug report
+description: Report a problem with Osmat
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to fill out this bug report!
+        Please remove API keys, tokens, passwords, device/pairing/auth codes, endpoint URLs with embedded credentials, local file paths/usernames, and other secrets from any logs or screenshots before submitting.
+  - type: input
+    id: osmat-version
+    attributes:
+      label: Osmat version
+      description: Which version of Osmat are you running?
+      placeholder: "e.g. v2.5.8, or the commit hash if built from source"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      description: Where did the problem occur?
+      options:
+        - Android
+        - Windows
+        - Web
+        - Relay / gateway / runner
+        - Server / gateway
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: os-version
+    attributes:
+      label: OS / device / browser
+      description: Your operating system version, device, or browser, as relevant.
+      placeholder: "e.g. Android 15, Windows 11, Chrome 130 on macOS"
+  - type: input
+    id: gateway-runner-version
+    attributes:
+      label: Gateway / runner / Relay version
+      description: If the problem involves a gateway, runner, or the Relay server, which version is it running? Leave blank if not relevant.
+      placeholder: "e.g. version number or commit hash"
+  - type: input
+    id: provider
+    attributes:
+      label: Model provider
+      description: Which model provider or endpoint were you using, if relevant? Do not include your API key.
+      placeholder: "e.g. provider name and model"
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: What steps lead to the problem?
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What actually happened?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Paste relevant logs. Please remove API keys, tokens, passwords, device/pairing/auth codes, endpoint URLs with embedded credentials, local file paths/usernames, and other secrets first.
+      render: shell
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots
+      description: Attach screenshots here. Please remove or cover API keys, tokens, passwords, device/pairing/auth codes, local file paths/usernames, and other private content first.
+      placeholder: "Drag and drop screenshots here"
+  - type: textarea
+    id: additional
+    attributes:
+      label: Additional context
+      description: Anything else that might help, such as how often it happens or whether it started after an update.

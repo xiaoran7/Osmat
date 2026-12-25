@@ -33,6 +33,37 @@ export interface SettingsUsagePanelProps {
   onOpenMagpieConfig?: () => void;
 }
 
+function getMagpieRowBadge(
+  magpiePlugin: MagpiePluginStore,
+  isEn: boolean,
+  m: ReturnType<typeof useI18n>['m'],
+): { value: string; badgeTone: 'ok' | 'warn' | 'muted' } {
+  const { config, dashboard, statusline, dashboardError, statuslineError } = magpiePlugin;
+  if (!config.enabled) {
+    return { value: isEn ? 'Off' : '未启用', badgeTone: 'muted' };
+  }
+  if (!config.effectiveBaseUrl) {
+    return { value: isEn ? 'Unconfigured' : '未配置', badgeTone: 'warn' };
+  }
+  const hasHealthySnapshot = Boolean(dashboard?.ok || statusline?.ok);
+  const hasError = Boolean(
+    dashboardError ||
+    statuslineError ||
+    (dashboard && !dashboard.ok) ||
+    (statusline && !statusline.ok),
+  );
+  if (hasError) {
+    return {
+      value: hasHealthySnapshot ? m.mpStaleData : m.mpSyncFailed,
+      badgeTone: 'warn',
+    };
+  }
+  if (hasHealthySnapshot) {
+    return { value: isEn ? 'Connected' : '已接入', badgeTone: 'ok' };
+  }
+  return { value: isEn ? 'Pending' : '待同步', badgeTone: 'muted' };
+}
+
 export function SettingsUsagePanel({
   store,
   agentHub,
@@ -42,7 +73,7 @@ export function SettingsUsagePanel({
   onOpenPlatformLogin,
   onOpenMagpieConfig,
 }: SettingsUsagePanelProps) {
-  const { locale } = useI18n();
+  const { locale, m } = useI18n();
   const isEn = locale === 'en';
 
   const runners = agentHub?.runners ?? [];
@@ -88,17 +119,34 @@ export function SettingsUsagePanel({
   if (subView === 'magpie' && magpiePlugin) {
     return (
       <div className="settings-pane-stack">
-        <SettingsSection title={isEn ? 'Magpie Cloud Telemetry' : 'Magpie 云端只读遥测'}>
-          <div className="settings-inline-pad">
-            <Suspense fallback={<div className="osmat-skeleton-card" style={{ height: 220 }} />}>
-              <MagpieTelemetrySheet
-                inline
-                magpiePlugin={magpiePlugin}
-                onOpenSettings={() => onOpenMagpieConfig?.()}
-              />
-            </Suspense>
-          </div>
-        </SettingsSection>
+        {!magpiePlugin.config.enabled ? (
+          <SettingsSection title={isEn ? 'Magpie Plugin Disabled' : 'Magpie 插件未启用'}>
+            <div className="settings-inline-pad settings-inline-form">
+              <p className="muted-text" style={{ margin: 0, fontSize: 13, lineHeight: 1.55 }}>
+                {m.mpEnableInSettingsHint}
+              </p>
+              {onOpenMagpieConfig ? (
+                <div className="settings-inline-actions" style={{ justifyContent: 'flex-start' }}>
+                  <button type="button" className="btn btn-compact btn-primary" onClick={onOpenMagpieConfig}>
+                    {isEn ? 'Configure Magpie' : '前往配置 Magpie'}
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          </SettingsSection>
+        ) : (
+          <SettingsSection title={isEn ? 'Magpie Cloud Telemetry' : 'Magpie 云端只读遥测'}>
+            <div className="settings-inline-pad">
+              <Suspense fallback={<div className="osmat-skeleton-card" style={{ height: 220 }} />}>
+                <MagpieTelemetrySheet
+                  inline
+                  magpiePlugin={magpiePlugin}
+                  onOpenSettings={() => onOpenMagpieConfig?.()}
+                />
+              </Suspense>
+            </div>
+          </SettingsSection>
+        )}
       </div>
     );
   }
@@ -153,19 +201,22 @@ export function SettingsUsagePanel({
           badgeTone={agentHubConnected ? 'ok' : 'muted'}
           onClick={() => onNavigate('workstations')}
         />
-        {magpiePlugin ? (
-          <>
-            <SettingsDivider />
-            <SettingsNavRow
-              icon={<IconSpark size={15} />}
-              title={isEn ? 'Magpie Quotas & Ledger' : 'Magpie 配额与用量账本'}
-              detail={isEn ? 'Upstream gateway remaining quota, route latency & daily ledger' : '查看 Magpie 云端网关配额余量、通道健康与每日调用账本'}
-              value={magpiePlugin.config.enabled ? (isEn ? 'Connected' : '已接入') : (isEn ? 'Off' : '未启用')}
-              badgeTone={magpiePlugin.config.enabled ? 'ok' : 'muted'}
-              onClick={() => onNavigate('magpie')}
-            />
-          </>
-        ) : null}
+        {magpiePlugin ? (() => {
+          const magpieBadge = getMagpieRowBadge(magpiePlugin, isEn, m);
+          return (
+            <>
+              <SettingsDivider />
+              <SettingsNavRow
+                icon={<IconSpark size={15} />}
+                title={isEn ? 'Magpie Quotas & Ledger' : 'Magpie 配额与用量账本'}
+                detail={isEn ? 'Upstream gateway remaining quota, route latency & daily ledger' : '查看 Magpie 云端网关配额余量、通道健康与每日调用账本'}
+                value={magpieBadge.value}
+                badgeTone={magpieBadge.badgeTone}
+                onClick={() => onNavigate('magpie')}
+              />
+            </>
+          );
+        })() : null}
         <SettingsDivider />
         <SettingsNavRow
           icon={<IconChat size={15} />}

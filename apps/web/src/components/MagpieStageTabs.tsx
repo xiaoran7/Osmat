@@ -195,6 +195,7 @@ export interface MagpieStageUsageTabProps {
   usage: MagpieUsageSummaryResponse | null;
   usageHealthy?: boolean;
   usageWindowMismatch?: boolean;
+  usageWindowLabel?: string;
   requests: MagpieUsageRequestRow[];
 }
 
@@ -204,13 +205,15 @@ export function MagpieStageUsageTab({
   usage,
   usageHealthy,
   usageWindowMismatch,
+  usageWindowLabel,
   requests,
 }: MagpieStageUsageTabProps) {
-  const { m } = useI18n();
-  const effectiveUsageHealthy = usageHealthy ?? Boolean(usage && usage.ok !== false);
-  const effectiveWindowMismatch = usageWindowMismatch ?? Boolean(usage?.window && usage.window !== win);
-  const mismatchSuffix = effectiveUsageHealthy && effectiveWindowMismatch && usage?.window
-    ? m.mpStaleSnapshotSuffix(usage.window)
+  const { locale, m } = useI18n();
+  const isEn = locale === 'en';
+  const isUsageHealthy = usageHealthy ?? Boolean(usage && usage.ok !== false);
+  const windowMismatch = usageWindowMismatch ?? Boolean(usage?.window && usage.window !== win);
+  const windowSuffix = isUsageHealthy && windowMismatch
+    ? (usage?.window ? m.mpStaleSnapshotSuffix(usage.window) : usageWindowLabel ? ` (${usageWindowLabel})` : '')
     : '';
   return (
     <div className="mp-pane">
@@ -229,21 +232,29 @@ export function MagpieStageUsageTab({
         {usage ? (
           <span className="mp-muted tabular">
             {m.mpUsageLineSummary(
-              formatMagpieOptionalTokens(effectiveUsageHealthy ? usage.inputTokens : null),
-              formatMagpieOptionalTokens(effectiveUsageHealthy ? usage.outputTokens : null),
-              formatMagpieOptionalTokens(effectiveUsageHealthy ? usage.cacheReadTokens : null),
+              formatMagpieOptionalTokens(isUsageHealthy ? usage.inputTokens : null),
+              formatMagpieOptionalTokens(isUsageHealthy ? usage.outputTokens : null),
+              formatMagpieOptionalTokens(isUsageHealthy ? usage.cacheReadTokens : null),
             )}
-            {mismatchSuffix}
+            {windowSuffix}
           </span>
         ) : null}
       </div>
 
-      {effectiveUsageHealthy && usage && (usage.byModel.length > 0 || usage.byProvider.length > 0) ? (
+      {usage && !isUsageHealthy ? (
+        <div className="mp-card">
+          <div className="mp-empty">
+            {isEn
+              ? 'Usage breakdown is unavailable while the usage endpoint is degraded.'
+              : '用量接口当前降级，暂不展示模型与渠道分布明细。'}
+          </div>
+        </div>
+      ) : usage && (usage.byModel.length > 0 || usage.byProvider.length > 0) ? (
         <div className="mp-breakdown-grid">
           {usage.byModel.length > 0 ? (
             <div className="mp-card">
               <div className="mp-card-head">
-                <strong>{m.mpByModelTitle}</strong>
+                <strong>{m.mpByModelTitle}{windowSuffix}</strong>
                 <span className="mp-muted tabular">{m.mpModelsCount(usage.byModel.length)}</span>
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
@@ -276,7 +287,7 @@ export function MagpieStageUsageTab({
           {usage.byProvider.length > 0 ? (
             <div className="mp-card">
               <div className="mp-card-head">
-                <strong>{m.mpByProviderTitle}</strong>
+                <strong>{m.mpByProviderTitle}{windowSuffix}</strong>
                 <span className="mp-muted tabular">{m.mpProvidersCount(usage.byProvider.length)}</span>
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>

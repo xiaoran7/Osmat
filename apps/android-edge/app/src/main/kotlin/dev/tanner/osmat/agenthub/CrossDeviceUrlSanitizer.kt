@@ -53,7 +53,7 @@ internal object CrossDeviceUrlSanitizer {
     fun isTailnetOrPrivateHost(host: String): Boolean {
         val h = host.lowercase(Locale.ROOT).trim('[', ']').trimEnd('.')
         if (h.isEmpty()) return false
-        if (h == "localhost" || h == "::1" || h.endsWith(".ts.net") || h.endsWith(".local")) {
+        if (h == "localhost" || h == "::1" || h.endsWith(".ts.net")) {
             return true
         }
         val parts = h.split('.')
@@ -102,7 +102,7 @@ internal object CrossDeviceUrlSanitizer {
         if (!schemeAllowed) return null
 
         val port = uri.port
-        if (port < -1 || port > 65535) return null
+        if (port != -1 && port !in 1..65535) return null
         val cleanPath = (uri.rawPath ?: "").trimEnd('/')
         val hostPart = if (':' in normalizedHost) "[$normalizedHost]" else normalizedHost
         val portPart = if (port in 1..65535) ":$port" else ""

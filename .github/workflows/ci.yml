@@ -55,7 +55,7 @@ jobs:
           if echo "${CHANGED_FILES}" | grep -Eq '^(apps/android-edge/|packages/protocol/|\.github/workflows/ci\.yml$)'; then
             ANDROID="true"
           fi
-          if echo "${CHANGED_FILES}" | grep -Eq '^(apps/desktop-win/|packages/protocol/|vendor/agenthub/|\.github/workflows/ci\.yml$)'; then
+          if echo "${CHANGED_FILES}" | grep -Eq '^(apps/desktop-win/|apps/server/|packages/protocol/|vendor/agenthub/|scripts/bundle-desktop-hub\.mjs$|package\.json$|package-lock\.json$|\.github/workflows/ci\.yml$)'; then
             DESKTOP="true"
           fi
 
