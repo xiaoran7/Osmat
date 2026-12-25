@@ -29,12 +29,15 @@ import {
   withAndroidLoopbackAuth,
   type NormalizedRunStreamEvent,
 } from '../src/state/productSseClient';
+import { resolveActiveCaptionPayload } from '../src/utils/tauriHostBridge';
 
 const origWindow = (globalThis as { window?: unknown }).window;
+const origDocument = (globalThis as { document?: unknown }).document;
 
 afterEach(() => {
   resetAndroidLoopbackTokenCacheForTest();
   (globalThis as { window?: unknown }).window = origWindow;
+  (globalThis as { document?: unknown }).document = origDocument;
 });
 
 describe('@osmat/web desktop agent UI parity', () => {
@@ -400,5 +403,70 @@ describe('@osmat/web desktop agent UI parity', () => {
     // 4. Mobile browser hides Desktop Window & Display
     const mobileBrowserHtml = renderSystem(makeSystemStore('browser', 'browser-local'), false, true);
     expect(mobileBrowserHtml).not.toContain('桌面窗口与显示');
+  });
+
+  it('suppresses titlebar caption hit-testing while .remote-drawer-backdrop.open is active and restores it on close', () => {
+    let backdropClasses: Set<string> | null = null;
+    const matchesSelector = (selector: string): boolean => {
+      if (!backdropClasses) return false;
+      return selector.split(',').some((part) => {
+        const trimmed = part.trim();
+        if (trimmed === '.remote-drawer-backdrop.open') {
+          return backdropClasses!.has('remote-drawer-backdrop') && backdropClasses!.has('open');
+        }
+        if (trimmed === '.remote-drawer-backdrop') {
+          return backdropClasses!.has('remote-drawer-backdrop');
+        }
+        return false;
+      });
+    };
+
+    (globalThis as { window?: unknown }).window = {
+      getComputedStyle: () => ({ display: 'flex', visibility: 'visible' }),
+    };
+    (globalThis as { document?: unknown }).document = {
+      querySelector: (selector: string) => (matchesSelector(selector) ? { nodeName: 'DIV' } : null),
+    };
+
+    const fakeTopbar = {
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 680, height: 52 }),
+      querySelectorAll: () => [
+        { getBoundingClientRect: () => ({ x: 12, y: 8, width: 36, height: 36 }) },
+      ],
+    } as unknown as HTMLElement;
+
+    // 1. Mounted closed backdrop (OsmatRemoteSidebar keeps .remote-drawer-backdrop in DOM without .open)
+    backdropClasses = new Set(['remote-drawer-backdrop']);
+    const closedPayload = resolveActiveCaptionPayload(fakeTopbar);
+    expect(closedPayload).toEqual({
+      barHeight: 52,
+      interactiveRects: [{ x: 12, y: 8, width: 36, height: 36 }],
+    });
+
+    // 2. Adding .open suppresses caption hit-testing over the drawer backdrop
+    backdropClasses.add('open');
+    expect(resolveActiveCaptionPayload(fakeTopbar)).toEqual({
+      barHeight: 0,
+      interactiveRects: [],
+    });
+
+    // 3. Removing .open from the mounted backdrop restores normal caption hit-testing
+    backdropClasses.delete('open');
+    expect(resolveActiveCaptionPayload(fakeTopbar)).toEqual({
+      barHeight: 52,
+      interactiveRects: [{ x: 12, y: 8, width: 36, height: 36 }],
+    });
+
+    // 4. Dynamically mounted .remote-drawer-backdrop.open (OsmatContextSidebar) suppresses, and unmounting restores
+    backdropClasses = new Set(['remote-drawer-backdrop', 'open']);
+    expect(resolveActiveCaptionPayload(fakeTopbar)).toEqual({
+      barHeight: 0,
+      interactiveRects: [],
+    });
+    backdropClasses = null;
+    expect(resolveActiveCaptionPayload(fakeTopbar)).toEqual({
+      barHeight: 52,
+      interactiveRects: [{ x: 12, y: 8, width: 36, height: 36 }],
+    });
   });
 });

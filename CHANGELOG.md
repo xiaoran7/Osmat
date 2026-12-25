@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Windows 桌面端打开左右抽屉遮罩（`.remote-drawer-backdrop.open`）时顶栏标题栏命中测试仍拦截顶部点击导致误拖拽或最大化窗口的问题（`apps/web/src/utils/tauriHostBridge.ts`）：将 `.remote-drawer-backdrop.open` 纳入共享标题栏抑制选择器，并在 `bodyObserver` 中监听 `.remote-drawer-backdrop` 的 `class` 切换与节点增删，确保抽屉打开时即时抑制标题栏命中、关闭后立即恢复；补充 `apps/web/test/desktop-agent-ui.test.ts` 与 `apps/web/test/tauri-host-bridge-events.test.ts` 回归测试。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
