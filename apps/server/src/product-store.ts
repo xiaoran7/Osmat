@@ -27,7 +27,7 @@ import {
 } from './osmat-home.js';
 import { ProductRunRegistry } from './product-run-registry.js';
 import {
-  ProductSqliteEngine, tryLoadNodeSqlite,
+  isCorruptSqliteError, ProductSqliteEngine, quarantineCorruptSqliteFiles, tryLoadNodeSqlite,
   type SessionSearchHit, type SessionSummaryRow,
 } from './product-sqlite.js';
 import {
@@ -67,7 +67,7 @@ export class ProductStore {
   private readonly workspaceLabel: string;
   private readonly defaultUpstreamBaseUrl: string;
   private readonly defaultAgentHubBaseUrl: string;
-  private readonly sqlite: ProductSqliteEngine | null = null;
+  private sqlite: ProductSqliteEngine | null = null;
   private readonly sessionMeta = new Map<string, SessionSummaryRow>();
   private readonly hotSessions = new Map<string, PersistentChatSession>();
   private readonly sessionEntryIndex = new Map<string, Map<string, number>>();
@@ -101,16 +101,34 @@ export class ProductStore {
     let loadedSkills: SkillDocument[] | null = null;
 
     if (this.sqlite) {
-      loadedSettings = this.sqlite.getKvJson<Partial<ProductSettings>>('settings');
-      loadedSkills = this.sqlite.getKvJson<SkillDocument[]>('skills');
-      const metas = this.sqlite.listSessionMeta(true);
-      for (const meta of metas) this.sessionMeta.set(meta.sessionId, meta);
-      // Load checkpoint metadata ONLY (zero large blobs loaded into RAM at boot!)
-      const cps = this.sqlite.listCheckpointsMeta();
-      for (let i = cps.length - 1; i >= 0; i -= 1) {
-        const rec = cps[i]!;
-        this.checkpointsMeta.push(rec);
-        this.checkpointsMetaById.set(rec.checkpointId, rec);
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        loadedSettings = null;
+        loadedSkills = null;
+        try {
+          loadedSettings = this.sqlite.getKvJson<Partial<ProductSettings>>('settings');
+          loadedSkills = this.sqlite.getKvJson<SkillDocument[]>('skills');
+          for (const meta of this.sqlite.listSessionMeta(true)) this.sessionMeta.set(meta.sessionId, meta);
+          // Load checkpoint metadata ONLY (zero large blobs loaded into RAM at boot!)
+          for (const rec of this.sqlite.listCheckpointsMeta().reverse()) {
+            this.checkpointsMeta.push(rec);
+            this.checkpointsMetaById.set(rec.checkpointId, rec);
+          }
+          break;
+        } catch (err) {
+          const sqliteEngine = this.sqlite;
+          if (attempt > 0 || !this.dataDir || !isCorruptSqliteError(err)) {
+            sqliteEngine.close();
+            throw err;
+          }
+          this.sessionMeta.clear();
+          this.checkpointsMeta.length = 0;
+          this.checkpointsMetaById.clear();
+          const { backupPath } = quarantineCorruptSqliteFiles(sqliteEngine.dbPath, () => {
+            sqliteEngine.close();
+          });
+          console.error(`[ProductStore] Quarantined corrupt SQLite database to "${backupPath}" during startup read; reopening clean database.`);
+          this.sqlite = new ProductSqliteEngine(this.dataDir, { maxCheckpoints: MAX_CHECKPOINTS });
+        }
       }
     } else if (this.dataDir) {
       loadedSettings = readJsonFileSafe<Partial<ProductSettings>>(join(this.dataDir, 'product-settings.json'));
