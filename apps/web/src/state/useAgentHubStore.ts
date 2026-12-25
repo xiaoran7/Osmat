@@ -35,7 +35,7 @@ import {
 } from './agentHubPreload';
 import {
   applyHistoryRetryDecision, canReadPureLocalHistory, hasLoadedHistory, isAcceptedReceiptForTarget, reconcileHistoryRefresh,
-  readRemoteHistory, resolveActiveContextUsage, resolveActiveFoldedTranscript, resolveFailedHistoryRetry, resolveLoadedHistoryRetry, shouldPreferLocalBackgroundPoll,
+  readRemoteHistory, resolveActiveContextUsage, resolveActiveFoldedTranscript, resolveFailedHistoryRetry, resolveLoadedHistoryRetry, resolvePreloadedAdoption, shouldPreferLocalBackgroundPoll,
   type HistoryRetryDecision,
 } from './agentHubHistory';
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
@@ -393,11 +393,12 @@ export function useAgentHubStore(params: {
       if (!forceFull && !opts?.reconcileGap && await preloader.waitInFlight(target, request.signal)) {
         if (request.signal.aborted || activeTargetRef.current !== target) return;
         cachedHit = getCachedRemoteSessionEvents(target.runnerId, target.hubSessionId);
-        const currentSession = sessionsRef.current.find((s) => s.runnerId === target.runnerId && s.hubSessionId === target.hubSessionId);
-        if (cachedHit && hasLoadedHistory(cachedHit.events) && !cachedHit.direct && cachedHit.cursorMeta.lastPolledGlobalCursor >= 0 && !cachedHit.commands.some(c => !c.receipt) && currentSession?.providerSessionId && Date.now() - cachedHit.fetchedAt < 2_500) {
-          const nextEvents = stabilizeEvents(activeEventsRef.current, cachedHit.events);
+        const adopted = resolvePreloadedAdoption({ cachedHit, currentSession: sessionsRef.current.find((s) => s.runnerId === target.runnerId && s.hubSessionId === target.hubSessionId) });
+        if (adopted) {
+          if (adopted.bindingUpdate) applyBindings([adopted.bindingUpdate], adopted.requestedAt);
+          const nextEvents = stabilizeEvents(activeEventsRef.current, adopted.events);
           if (nextEvents !== activeEventsRef.current) { activeEventsRef.current = nextEvents; setActiveEvents(nextEvents); }
-          setActiveCommands(prev => stabilizeCommands(prev, cachedHit!.commands));
+          setActiveCommands(prev => stabilizeCommands(prev, adopted.commands));
           outcome = 'ready';
           return;
         }
