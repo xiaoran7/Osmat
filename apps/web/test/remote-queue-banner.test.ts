@@ -5,6 +5,7 @@ import { AgentHubComposer, type AgentHubComposerProps } from '../src/components/
 import { AgentHubComposerDock, type AgentHubComposerDockProps } from '../src/components/AgentHubComposerDock';
 import { I18nProvider } from '../src/i18n/messages';
 import type { RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
+import { resolveCodexControlView, type CodexControlViewInput } from '../src/lib/codexControlView';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import {
   formatRemoteQueueError,
@@ -610,5 +611,166 @@ describe('AgentHubComposerDock behavioral retry, edit draftRef sync, and Cmd+Ent
     expect(indetProps.agentHub.pushToast).toHaveBeenCalledWith(
       'Delivery outcome unknown. Check transcript before retrying.',
     );
+  });
+
+  function resolveQueuedControlView(overrides: Partial<CodexControlViewInput> = {}) {
+    return resolveCodexControlView({
+      session: baseSession,
+      runner: null,
+      sessions: [baseSession],
+      controlPhase: 'controlled',
+      browserOnline: true,
+      fromCache: false,
+      isEn: true,
+      waiting: false,
+      isRemoteRunning: false,
+      releasing: false,
+      hasQueued: true,
+      hasPendingOptimisticPrompt: false,
+      cmdBusy: false,
+      controlPending: false,
+      controlNotice: '',
+      controlReleased: false,
+      ...overrides,
+    });
+  }
+
+  it('wires real resolveCodexControlView(hasQueued: true) to unblock idle queue-head retry for 2-item and 1-item queues while keeping new submits enqueued', async () => {
+    const control = resolveQueuedControlView();
+    expect(control.canDeliverNow).toBe(false);
+    expect(control.retryBlocked).toBe(false);
+    expect(control.canEnqueuePrompt).toBe(true);
+
+    // 2-item paused queue on idle session: head retries directly, queued[1] stays intact, new submit enqueues
+    const onDispatch2 = vi.fn(async () => true);
+    const props2 = createDockProps({
+      canDeliverNow: control.canDeliverNow,
+      canRetryQueueHeadNow: !control.retryBlocked,
+      canEnqueuePrompt: control.canEnqueuePrompt,
+      desktopOccupied: control.desktopOccupied,
+      writeBlockedReason: control.writeBlockedReason,
+      onDispatchPayload: onDispatch2,
+    });
+    props2.agentHub.queue.items = [
+      { id: 'q-head', state: 'failed', error: 'runner_offline', command: { text: 'Head prompt' } },
+      { id: 'q-second', state: 'waiting', command: { text: 'Second waiting prompt' } },
+    ];
+
+    const { renderDock } = await renderDockWithHooks(props2);
+    const rendered2 = renderDock(props2);
+    expect(rendered2.composerProps.retryDisabledReason).toBeUndefined();
+
+    await rendered2.composerProps.onRetryQueued?.();
+    expect(props2.agentHub.queue.remove).toHaveBeenCalledWith('q-head');
+    expect(onDispatch2).toHaveBeenCalledTimes(1);
+    expect(onDispatch2).toHaveBeenCalledWith({ prompt: 'Head prompt', attachments: undefined }, false);
+    expect(props2.agentHub.queue.enqueue).not.toHaveBeenCalled();
+
+    // New composer submission while items remain queued must still enqueue behind waiting items
+    await rendered2.composerProps.onSubmitPrompt({ prompt: 'Third follow-up' }, true);
+    expect(props2.agentHub.queue.enqueue).toHaveBeenCalledTimes(1);
+    expect(props2.agentHub.queue.enqueue).toHaveBeenCalledWith({ prompt: 'Third follow-up' });
+    expect(onDispatch2).toHaveBeenCalledTimes(1);
+
+    // 1-item paused queue on idle session: direct single-write dispatch (no remove+enqueue fallback)
+    const onDispatch1 = vi.fn(async () => true);
+    const props1 = createDockProps({
+      canDeliverNow: control.canDeliverNow,
+      canRetryQueueHeadNow: !control.retryBlocked,
+      canEnqueuePrompt: control.canEnqueuePrompt,
+      onDispatchPayload: onDispatch1,
+    });
+    props1.agentHub.queue.items = [
+      { id: 'q-only', state: 'failed', error: 'runner_offline', command: { text: 'Only head prompt' } },
+    ];
+    const rendered1 = renderDock(props1);
+    expect(rendered1.composerProps.retryDisabledReason).toBeUndefined();
+    await rendered1.composerProps.onRetryQueued?.();
+    expect(props1.agentHub.queue.remove).toHaveBeenCalledWith('q-only');
+    expect(onDispatch1).toHaveBeenCalledTimes(1);
+    expect(props1.agentHub.queue.enqueue).not.toHaveBeenCalled();
+
+    // Deterministic 30-run verification: 0 deadlocks on idle 2-item queue head
+    for (let i = 0; i < 30; i += 1) {
+      const dispatch = vi.fn(async () => true);
+      const runProps = createDockProps({
+        canDeliverNow: control.canDeliverNow,
+        canRetryQueueHeadNow: !control.retryBlocked,
+        canEnqueuePrompt: control.canEnqueuePrompt,
+        onDispatchPayload: dispatch,
+      });
+      runProps.agentHub.queue.items = [
+        { id: `q-h-${i}`, state: 'failed', error: 'runner_offline', command: { text: `Head ${i}` } },
+        { id: `q-t-${i}`, state: 'waiting', command: { text: `Tail ${i}` } },
+      ];
+      const view = renderDock(runProps);
+      expect(view.composerProps.retryDisabledReason).toBeUndefined();
+      await view.composerProps.onRetryQueued?.();
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(runProps.agentHub.queue.enqueue).not.toHaveBeenCalled();
+    }
+  });
+
+  it('blocks non-head queued[1] on idle sessions and preserves blocking tooltips when session is running, waiting, offline, or desktop occupied', async () => {
+    const idleControl = resolveQueuedControlView();
+    const nonHeadProps = createDockProps({
+      canDeliverNow: idleControl.canDeliverNow,
+      canRetryQueueHeadNow: !idleControl.retryBlocked,
+      canEnqueuePrompt: idleControl.canEnqueuePrompt,
+    });
+    nonHeadProps.agentHub.queue.items = [
+      { id: 'q-1', state: 'waiting', command: { text: 'First item' } },
+      { id: 'q-2', state: 'failed', error: 'runner_offline', command: { text: 'Second failed item' } },
+    ];
+
+    const { renderDock } = await renderDockWithHooks(nonHeadProps);
+    const initial = renderDock(nonHeadProps);
+    initial.composerProps.onQueueIndexChange?.(1);
+    const secondView = renderDock(nonHeadProps);
+
+    expect(secondView.composerProps.queueIndex).toBe(1);
+    expect(secondView.composerProps.retryDisabledReason).toBe(
+      'Retry or clear earlier queued messages first so queued order is preserved.',
+    );
+    await secondView.composerProps.onRetryQueued?.();
+    expect(nonHeadProps.agentHub.queue.remove).not.toHaveBeenCalled();
+    expect(nonHeadProps.onDispatchPayload).not.toHaveBeenCalled();
+    expect(nonHeadProps.agentHub.queue.enqueue).not.toHaveBeenCalled();
+    expect(nonHeadProps.agentHub.pushToast).toHaveBeenCalledWith(secondView.composerProps.retryDisabledReason);
+
+    const blockedScenarios: Array<{ label: string; input: Partial<CodexControlViewInput> }> = [
+      { label: 'running', input: { isRemoteRunning: true } },
+      { label: 'awaiting approval', input: { waiting: true } },
+      { label: 'offline', input: { browserOnline: false } },
+      {
+        label: 'desktop occupied',
+        input: { session: { ...baseSession, controlConnected: false, desktopActive: true } },
+      },
+    ];
+    for (const scenario of blockedScenarios) {
+      const blockedControl = resolveQueuedControlView(scenario.input);
+      expect(blockedControl.retryBlocked, scenario.label).toBe(true);
+      const blockedProps = createDockProps({
+        session: scenario.input.session ?? baseSession,
+        browserOnline: scenario.input.browserOnline ?? true,
+        isRemoteRunning: scenario.input.isRemoteRunning ?? false,
+        canDeliverNow: blockedControl.canDeliverNow,
+        canRetryQueueHeadNow: !blockedControl.retryBlocked,
+        canEnqueuePrompt: blockedControl.canEnqueuePrompt,
+        desktopOccupied: blockedControl.desktopOccupied,
+        writeBlockedReason: blockedControl.writeBlockedReason,
+      });
+      blockedProps.agentHub.queue.items = [
+        { id: 'q-head-blocked', state: 'failed', error: 'runner_offline', command: { text: 'Blocked head' } },
+        { id: 'q-tail-blocked', state: 'waiting', command: { text: 'Blocked tail' } },
+      ];
+      const view = renderDock(blockedProps);
+      view.composerProps.onQueueIndexChange?.(0);
+      const headView = renderDock(blockedProps);
+      expect(headView.composerProps.retryDisabledReason, scenario.label).toBeTruthy();
+      await headView.composerProps.onRetryQueued?.();
+      expect(blockedProps.agentHub.queue.remove, scenario.label).not.toHaveBeenCalled();
+      expect(blockedProps.onDispatchPayload, scenario.label).not.toHaveBeenCalled();
+    }
   });
 });

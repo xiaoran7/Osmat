@@ -35,6 +35,8 @@ internal object MagpiePayloadNormalizer {
 
     private const val DAY_MS = 86_400_000L
     private val HTML_PREFIX_REGEX = Regex("^<(?:!doctype\\s+html|html\\b)", RegexOption.IGNORE_CASE)
+    private val SSE_BLOCK_SPLIT_REGEX = Regex("\\r?\\n\\r?\\n")
+    private val SSE_LINE_SPLIT_REGEX = Regex("\\r?\\n")
 
     fun validateSuccessBody(
         json: Json,
@@ -160,12 +162,10 @@ internal object MagpiePayloadNormalizer {
         val cleanWin = window.trim().ifEmpty { "24h" }
         val windowed = summarizeUsageWindowFromSeries(o, cleanWin, nowMs)
         if (windowed != null) {
-            val byAccount = normalizeBucketList(o["by_account"] ?: o["byAccount"] ?: o["accounts"]).take(20)
             return buildJsonObject {
                 put("ok", true)
                 put("window", cleanWin)
                 for ((k, v) in windowed) put(k, v)
-                put("byAccount", JsonArray(byAccount))
             }
         }
         val totals = o["totals"].objOrNull() ?: o["summary"].objOrNull() ?: o
@@ -198,6 +198,7 @@ internal object MagpiePayloadNormalizer {
         json: Json,
         server: String,
         res: MagpieCloudGatewayClient.GatewayCallResult,
+        expectedId: String? = null,
     ): MagpieCloudGatewayClient.GatewayCallResult {
         if (!res.ok) {
             return MagpieCloudGatewayClient.GatewayCallResult(
@@ -212,7 +213,7 @@ internal object MagpiePayloadNormalizer {
                 errorCode = res.errorCode,
             )
         }
-        val rpcObj = parseMcpRpcEnvelope(json, res.rawText.ifBlank { res.bodyJson })
+        val rpcObj = parseMcpRpcEnvelope(json, res.rawText.ifBlank { res.bodyJson }, expectedId)
         if (rpcObj == null || (!rpcObj.containsKey("result") && !rpcObj.containsKey("error"))) {
             return MagpieCloudGatewayClient.GatewayCallResult(
                 ok = false,
@@ -327,23 +328,50 @@ internal object MagpiePayloadNormalizer {
         )
     }
 
-    fun parseMcpRpcEnvelope(json: Json, raw: String): JsonObject? {
+    fun parseMcpRpcEnvelope(json: Json, raw: String, expectedId: String? = null): JsonObject? {
         val trimmed = raw.trim()
         if (trimmed.startsWith("{")) return json.parseObjectOrNull(trimmed)
-        if ("data:" in trimmed) {
-            val lines = trimmed.lineSequence()
+        if ("data:" !in raw) return null
+
+        val candidates = ArrayList<JsonObject>()
+        for (block in raw.split(SSE_BLOCK_SPLIT_REGEX)) {
+            val dataLines = block
+                .split(SSE_LINE_SPLIT_REGEX)
                 .filter { it.startsWith("data:") }
-                .map { it.removePrefix("data:").trim() }
-                .toList()
-            var fallback: JsonObject? = null
-            for (i in lines.indices.reversed()) {
-                val parsed = json.parseObjectOrNull(lines[i]) ?: continue
-                if (parsed.containsKey("result") || parsed.containsKey("error")) return parsed
-                if (fallback == null) fallback = parsed
+                .map { it.removePrefix("data:").removePrefix(" ") }
+            if (dataLines.isEmpty()) continue
+            val joined = json.parseObjectOrNull(dataLines.joinToString("\n"))
+            if (joined != null && joined.isNotEmpty()) {
+                candidates.add(joined)
+                continue
             }
-            return fallback
+            if (dataLines.size > 1) {
+                for (line in dataLines) {
+                    val parsed = json.parseObjectOrNull(line.trim())
+                    if (parsed != null && parsed.isNotEmpty()) candidates.add(parsed)
+                }
+            }
         }
-        return null
+
+        var matchedIdFrame: JsonObject? = null
+        var idlessResultFrame: JsonObject? = null
+        var fallback: JsonObject? = null
+        for (i in candidates.indices.reversed()) {
+            val cand = candidates[i]
+            val hasPayload = cand.containsKey("result") || cand.containsKey("error")
+            if (expectedId == null) {
+                if (hasPayload) return cand
+                if (fallback == null) fallback = cand
+                continue
+            }
+            val candId = cand["id"].strOrNull()
+            val hasExplicitId = candId != null
+            if (hasExplicitId && candId != expectedId) continue
+            if (hasExplicitId && hasPayload) return cand
+            if (hasExplicitId && matchedIdFrame == null) matchedIdFrame = cand
+            if (!hasExplicitId && hasPayload && idlessResultFrame == null) idlessResultFrame = cand
+        }
+        return if (expectedId == null) fallback else matchedIdFrame ?: idlessResultFrame
     }
 
     fun buildDashboardSnapshot(
@@ -437,10 +465,14 @@ internal object MagpiePayloadNormalizer {
         if (daysBack == 0) return null
 
         val cutoffMs = nowMs - daysBack * DAY_MS
+        var parseableCount = 0
         val selected = series.filter { entry ->
             val ts = parseIsoTimestampMs(entry.objOrNull()?.get("time").strOrNull())
-            ts != null && ts + DAY_MS >= cutoffMs
+            if (ts == null) return@filter false
+            parseableCount += 1
+            ts + DAY_MS >= cutoffMs
         }
+        if (parseableCount == 0) return null
 
         var requests = 0.0
         var inputTokens = 0.0
@@ -452,13 +484,27 @@ internal object MagpiePayloadNormalizer {
         var errors = 0.0
         val modelMap = LinkedHashMap<String, MutableUsageBucket>()
         val providerMap = LinkedHashMap<String, MutableUsageBucket>()
+        val accountMap = LinkedHashMap<String, MutableUsageBucket>()
 
-        fun accumulate(map: MutableMap<String, MutableUsageBucket>, key: String, rawVal: JsonElement) {
+        fun accumulateBucket(map: MutableMap<String, MutableUsageBucket>, key: String, rawVal: JsonElement) {
             val bo = rawVal.objOrNull() ?: buildJsonObject {}
-            val prev = map.getOrPut(key) { MutableUsageBucket(key = key, label = key) }
+            val prev = map.getOrPut(key) {
+                MutableUsageBucket(key = key, label = firstNonEmptyStr(bo, "label", "name") ?: key)
+            }
+            val input = firstNum(bo, "input_tokens", "inputTokens", "input")
+            val output = firstNum(bo, "output_tokens", "outputTokens", "output")
+            val cacheRead = firstNum(bo, "cache_read_tokens", "cacheReadTokens", "cache_read")
+            val cacheWrite = firstNum(bo, "cache_write_tokens", "cacheWriteTokens", "cache_write")
+            val bucketErrors = firstOptNum(bo, "errors")
             prev.requests += firstNum(bo, "calls", "requests", "count")
-            prev.totalTokens += firstNum(bo, "tokens", "totalTokens", "total_tokens")
+            prev.inputTokens += input
+            prev.outputTokens += output
+            prev.cacheReadTokens += cacheRead
+            prev.totalTokens += resolveUsageTotalTokens(bo, input, output, cacheRead, cacheWrite)
             prev.costUsd += firstNum(bo, "cost", "costUsd", "cost_usd")
+            if (bucketErrors != null) {
+                prev.errors = (prev.errors ?: 0.0) + bucketErrors
+            }
         }
 
         for (item in selected) {
@@ -476,12 +522,14 @@ internal object MagpiePayloadNormalizer {
             costUsd += firstNum(eo, "cost", "cost_usd")
             errors += firstNum(eo, "errors")
             val by = eo["by"].objOrNull() ?: continue
-            by["model"].objOrNull()?.forEach { (k, v) -> accumulate(modelMap, k, v) }
-            by["provider"].objOrNull()?.forEach { (k, v) -> accumulate(providerMap, k, v) }
+            by["model"].objOrNull()?.forEach { (k, v) -> accumulateBucket(modelMap, k, v) }
+            by["provider"].objOrNull()?.forEach { (k, v) -> accumulateBucket(providerMap, k, v) }
+            by["account"].objOrNull()?.forEach { (k, v) -> accumulateBucket(accountMap, k, v) }
         }
 
         val byModel = modelMap.values.sortedByDescending { it.totalTokens }.take(20).map { it.toJson() }
         val byProvider = providerMap.values.sortedByDescending { it.totalTokens }.take(20).map { it.toJson() }
+        val byAccount = accountMap.values.sortedByDescending { it.totalTokens }.take(20).map { it.toJson() }
 
         return buildJsonObject {
             putNumber("requests", requests)
@@ -494,6 +542,7 @@ internal object MagpiePayloadNormalizer {
             putNumber("errors", errors)
             put("byModel", JsonArray(byModel))
             put("byProvider", JsonArray(byProvider))
+            put("byAccount", JsonArray(byAccount))
         }
     }
 

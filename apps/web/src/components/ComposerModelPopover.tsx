@@ -334,7 +334,7 @@ export function useComposerPopoverFocus({
   const onEscapeRef = useRef(onEscape);
   onEscapeRef.current = onEscape;
   const triggerRefLatest = useRef(triggerRef);
-  triggerRefLatest.current = triggerRef;
+  if (open) triggerRefLatest.current = triggerRef;
   const keyboardDismissRef = useRef(false);
   const pointerOutsideRef = useRef(false);
   const fallbackTriggerRef = useRef<HTMLElement | null>(null);

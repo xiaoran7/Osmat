@@ -40,6 +40,30 @@ const INITIAL_WINDOW_BLOCKS = 48;
 const EMPTY_TOOL_ITEMS: MergedToolItem[] = [];
 const EMPTY_THINKING_SEGMENTS: string[] = [];
 
+export function SearchHitBadge({
+  isEn,
+  onDismiss,
+}: {
+  isEn: boolean;
+  onDismiss?: () => void;
+}) {
+  return (
+    <span className="search-hit-badge">
+      <span>{isEn ? 'Search match' : '搜索定位结果'}</span>
+      {onDismiss ? (
+        <button
+          type="button"
+          className="search-hit-dismiss"
+          aria-label={isEn ? 'Clear search highlight' : '清除搜索定位'}
+          onClick={onDismiss}
+        >
+          <IconClose size={11} />
+        </button>
+      ) : null}
+    </span>
+  );
+}
+
 export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   store,
   magpiePlugin,
@@ -166,11 +190,16 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     sessionScopeKey,
     hasItems: turns.length > 0 || isStreamingSession,
     isLoading: store.sessionHistory === 'loading' && !entries.length,
-    isSearchActive: Boolean(findQuery) || Boolean(activeJumpTarget),
+    isSearchActive: Boolean(findQuery),
     contentVersion,
     submission: liveRun?.submittedEntryId,
     historyStart: hiddenEarlierCount,
   });
+
+  useEffect(() => {
+    if (!activeJumpTarget) return;
+    setWindowLimit((prev) => (prev < visibleBlocks.length ? visibleBlocks.length : prev));
+  }, [activeJumpTarget, visibleBlocks.length]);
 
   const scrolledJumpKeyRef = useRef<string>('');
   useEffect(() => {
@@ -180,18 +209,10 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     }
     const jumpKey = `${activeJumpTarget.sessionId}:${activeJumpTarget.entryId}`;
     if (scrolledJumpKeyRef.current === jumpKey) return;
-    const container = timelineRef.current;
-    if (!container) return;
-    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-      ? CSS.escape(activeJumpTarget.entryId)
-      : activeJumpTarget.entryId.replace(/"/g, '\\"');
-    const targetEl = container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`);
-    if (!targetEl) return;
-    scrolledJumpKeyRef.current = jumpKey;
-    const reduced = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    targetEl.scrollIntoView({ block: 'center', behavior: reduced ? 'instant' : 'smooth' });
-  }, [activeJumpTarget, entries.length, visibleBlocks.length]);
+    if (viewportStage.jumpToMessage(activeJumpTarget.entryId, 0)) {
+      scrolledJumpKeyRef.current = jumpKey;
+    }
+  }, [activeJumpTarget, entries.length, visibleBlocks.length, viewportStage.jumpToMessage]);
   const expandHistory = (start: number) => {
     viewportStage.keepHistoryPosition(start);
     setWindowLimit(visibleBlocks.length - start);
@@ -283,6 +304,13 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
 
   if (!session) return null;
 
+  const renderSearchHitBadge = () => (
+    <SearchHitBadge
+      isEn={locale === 'en'}
+      onDismiss={store.clearSearchJumpTarget}
+    />
+  );
+
   const renderBlock = (block: TimelineBlock, showActions: boolean, durationMs?: number) => {
     if (block.kind === 'tool_group') {
       const matchedToolHit = activeJumpTarget && block.items.some((i) => i.id === activeJumpTarget.entryId);
@@ -300,6 +328,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
         return (
           <div key={block.id} data-message-id={activeJumpTarget.entryId} className="search-hit-target search-hit-tool-wrap">
             {card}
+            {renderSearchHitBadge()}
           </div>
         );
       }
@@ -324,7 +353,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
               <RemoteMessageImages images={wireImages} align="user" isEn={locale === 'en'} />
             </div>
           ) : null}
-          {isEditing || Boolean(text.trim()) ? (
+          {isEditing || Boolean(text.trim()) || isJumpHit ? (
             <article className={`remote-message user${isJumpHit ? ' search-hit-target' : ''}`}>
               {isEditing ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%' }}>
@@ -361,7 +390,12 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
                   </div>
                 </div>
               ) : (
-                <div className="remote-message-body" style={{ whiteSpace: 'pre-wrap' }}>{highlightMatch(text, entryHighlightQuery)}</div>
+                <>
+                  {Boolean(text.trim()) ? (
+                    <div className="remote-message-body" style={{ whiteSpace: 'pre-wrap' }}>{highlightMatch(text, entryHighlightQuery)}</div>
+                  ) : null}
+                  {isJumpHit ? renderSearchHitBadge() : null}
+                </>
               )}
             </article>
           ) : null}
@@ -469,21 +503,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
               />
             ) : null}
             {durationMs !== undefined && showActions ? <TurnDuration durationMs={durationMs} isEn={locale === 'en'} /> : null}
-            {isJumpHit ? (
-              <span className="search-hit-badge">
-                <span>{locale === 'en' ? 'Search match' : '搜索定位结果'}</span>
-                {store.clearSearchJumpTarget ? (
-                  <button
-                    type="button"
-                    className="search-hit-dismiss"
-                    aria-label={locale === 'en' ? 'Clear search highlight' : '清除搜索定位'}
-                    onClick={() => store.clearSearchJumpTarget?.()}
-                  >
-                    <IconClose size={11} />
-                  </button>
-                ) : null}
-              </span>
-            ) : null}
+            {isJumpHit ? renderSearchHitBadge() : null}
           </footer>}
           {showSuggestedReplies && isLatestAssistant && !findQuery ? (
             <div className="timeline-followup-row">

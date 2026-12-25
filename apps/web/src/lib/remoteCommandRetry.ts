@@ -19,7 +19,13 @@ import { readSessionDraft, writeSessionDraft } from '../utils/experienceContinui
 
 export type RemoteCommandDeliveryOutcome = 'executed' | 'not_delivered' | 'indeterminate' | 'failed';
 
-const PRE_DELIVERY_5XX_CODES = new Set(['runner_offline', 'agenthub_not_configured']);
+const PRE_DELIVERY_5XX_CODES = new Set([
+  'runner_offline',
+  'agenthub_not_configured',
+  'daemon_starting',
+  'host_queue_timeout',
+  'host_not_running',
+]);
 export const UNKNOWN_OUTCOME_MESSAGE = '未收到工作站回执，请核对会话。重试将沿用原指令。';
 
 export function isBrowserOffline(): boolean {

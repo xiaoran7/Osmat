@@ -763,12 +763,13 @@ describe('@osmat/server /v1/plugins/magpie/* cloud-only read-only plugin routes'
     expect(legacyCfg.config.effectiveBaseUrl).toBe('https://gw.example.com/v1');
 
     // Primary endpoint fallback with embedded credentials is also stripped in effectiveBaseUrl
-    legacySrv.productStore.updateSettings({ upstreamBaseUrl: 'https://primUser:primPass@primary.example.com/v1' });
-    await fetch(`${legacyUrl}/v1/plugins/magpie/config`, {
+    const switchReuseRes = await fetch(`${legacyUrl}/v1/plugins/magpie/config`, {
       method: 'PATCH',
       headers: JSON_HEADERS,
       body: JSON.stringify({ reusePrimaryEndpoint: true, baseUrl: '' }),
     });
+    expect(switchReuseRes.status).toBe(200);
+    legacySrv.productStore.updateSettings({ upstreamBaseUrl: 'https://primUser:primPass@primary.example.com/v1' });
     const inheritedText = await (await fetch(`${legacyUrl}/v1/plugins/magpie/config`)).text();
     expect(inheritedText).not.toContain('primUser');
     expect(inheritedText).not.toContain('primPass');
