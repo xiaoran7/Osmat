@@ -354,7 +354,7 @@ export function prepareCheckpoint(params: {
       ...(identifiers.length > 0 ? { identifiers } : {}),
       done, inProgress, keyDecisions, nextSteps,
       readFiles: [...params.readFiles], modifiedFiles: mergedModifiedFiles,
-      tokensBefore, tokensAfter: tokensAfter + toolSchemaTokens, firstKeptEntryId: cutEntryId,
+      tokensBefore, tokensAfter: tokensAfter + toolSchemaTokens, toolSchemaTokens, firstKeptEntryId: cutEntryId,
     };
     return { projected, edits, summary, compaction };
   };

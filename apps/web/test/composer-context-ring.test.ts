@@ -286,12 +286,7 @@ describe('ComposerContextRing fold/compaction math and usage separation', () => 
     expect(attachedDiff).toBe(2 * ESTIMATED_TOKENS_PER_IMAGE);
   });
 
-  it('includes compiledPrompt.toolSchemaTokens in System & Tools and matches compaction.tokensAfter without double-counting', () => {
-    const compaction: CompactionPayload = {
-      trigger: 'manual', goal: 'Unify tool schema tokens', constraints: [], done: ['Step 1'], inProgress: [],
-      keyDecisions: [], nextSteps: [], readFiles: [], modifiedFiles: [],
-      tokensBefore: 6500, tokensAfter: 3500, firstKeptEntryId: null,
-    };
+  it('includes compiledPrompt.toolSchemaTokens in System & Tools and handles both legacy and new compaction records accurately', () => {
     const compiledPrompt = {
       layers: [], combinedText: '', systemBlocks: [], totalTokens: 2000, toolSchemaTokens: 781,
       stablePrefixHash: 'h-tools', cachePrefixPreserved: true, compiledAt: '2026-12-24T00:00:00Z',
@@ -302,16 +297,51 @@ describe('ComposerContextRing fold/compaction math and usage separation', () => 
     expect(preCompaction.segments.find((s) => s.id === 'system')!.tokens).toBe(2781);
     expect(preCompaction.usedTokens).toBe(2781);
 
-    const postCompaction = computeContextUsageBreakdown(makeStore({
+    // 1. Legacy compaction record (pre-upgrade: tokensAfter = 3500 excludes toolSchemaTokens, field omitted)
+    const legacyCompaction: CompactionPayload = {
+      trigger: 'manual', goal: 'Legacy record before schema metering', constraints: [], done: ['Step 1'], inProgress: [],
+      keyDecisions: [], nextSteps: [], readFiles: [], modifiedFiles: [],
+      tokensBefore: 6500, tokensAfter: 3500, firstKeptEntryId: null,
+    };
+    const legacyPostCompaction = computeContextUsageBreakdown(makeStore({
       compiledPrompt,
       activeSession: {
-        sessionId: 'sess-compact-tools', title: 'Compact Tools', activeLeafId: 'c1', todos: [],
-        entries: [{ id: 'c1', parentId: null, timestamp: '2026-12-24T00:00:00Z', kind: 'compaction', harnessMode: 'pi-sovereign', content: 'Summary', compaction }],
+        sessionId: 'sess-compact-legacy', title: 'Compact Legacy', activeLeafId: 'c-legacy', todos: [],
+        entries: [{ id: 'c-legacy', parentId: null, timestamp: '2026-12-24T00:00:00Z', kind: 'compaction', harnessMode: 'pi-sovereign', content: 'Summary', compaction: legacyCompaction }],
       } as never,
     }), '');
-    expect(postCompaction.segments.find((s) => s.id === 'system')!.tokens).toBe(2781);
-    expect(postCompaction.segments.find((s) => s.id === 'messages')!.tokens).toBe(3500 - 2781);
-    expect(postCompaction.usedTokens).toBe(3500);
+    expect(legacyPostCompaction.segments.find((s) => s.id === 'system')!.tokens).toBe(2781);
+    expect(legacyPostCompaction.segments.find((s) => s.id === 'messages')!.tokens).toBe(1500);
+    expect(legacyPostCompaction.usedTokens).toBe(4281);
+
+    // 2. New compaction record (tokensAfter = 4281 includes toolSchemaTokens = 781)
+    const newCompaction: CompactionPayload = {
+      trigger: 'manual', goal: 'Unify tool schema tokens', constraints: [], done: ['Step 1'], inProgress: [],
+      keyDecisions: [], nextSteps: [], readFiles: [], modifiedFiles: [],
+      tokensBefore: 7281, tokensAfter: 4281, toolSchemaTokens: 781, firstKeptEntryId: null,
+    };
+    const newPostCompaction = computeContextUsageBreakdown(makeStore({
+      compiledPrompt,
+      activeSession: {
+        sessionId: 'sess-compact-new', title: 'Compact New', activeLeafId: 'c-new', todos: [],
+        entries: [{ id: 'c-new', parentId: null, timestamp: '2026-12-24T00:00:00Z', kind: 'compaction', harnessMode: 'pi-sovereign', content: 'Summary', compaction: newCompaction }],
+      } as never,
+    }), '');
+    expect(newPostCompaction.segments.find((s) => s.id === 'system')!.tokens).toBe(2781);
+    expect(newPostCompaction.segments.find((s) => s.id === 'messages')!.tokens).toBe(1500);
+    expect(newPostCompaction.usedTokens).toBe(4281);
+
+    // 3. New compaction record when active tool schemas grow after compaction (781 -> 1500): history stays 1500, total reflects new tools
+    const expandedToolsPostCompaction = computeContextUsageBreakdown(makeStore({
+      compiledPrompt: { ...compiledPrompt, toolSchemaTokens: 1500 },
+      activeSession: {
+        sessionId: 'sess-compact-expanded', title: 'Compact Expanded', activeLeafId: 'c-new', todos: [],
+        entries: [{ id: 'c-new', parentId: null, timestamp: '2026-12-24T00:00:00Z', kind: 'compaction', harnessMode: 'pi-sovereign', content: 'Summary', compaction: newCompaction }],
+      } as never,
+    }), '');
+    expect(expandedToolsPostCompaction.segments.find((s) => s.id === 'system')!.tokens).toBe(3500);
+    expect(expandedToolsPostCompaction.segments.find((s) => s.id === 'messages')!.tokens).toBe(1500);
+    expect(expandedToolsPostCompaction.usedTokens).toBe(5000);
   });
 
   it('ignores background session prompt_compiled SSE events when activeSessionIdRef points to another session', () => {

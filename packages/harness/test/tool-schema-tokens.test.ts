@@ -104,6 +104,8 @@ describe('@osmat/harness — Tool Schema Token Metering', () => {
 
     const cpWithoutTools = prepareCheckpoint(cpArgs);
     const cpWithTools = prepareCheckpoint({ ...cpArgs, tools });
+    expect(cpWithoutTools.compaction.toolSchemaTokens).toBe(0);
+    expect(cpWithTools.compaction.toolSchemaTokens).toBe(expectedSchemaTokens);
     expect(cpWithTools.compaction.tokensBefore - cpWithoutTools.compaction.tokensBefore).toBe(expectedSchemaTokens);
     expect(cpWithTools.compaction.tokensAfter - cpWithoutTools.compaction.tokensAfter).toBe(expectedSchemaTokens);
   });

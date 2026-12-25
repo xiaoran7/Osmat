@@ -92,6 +92,8 @@ export interface CompactionPayload {
   modifiedFiles: string[];
   tokensBefore: number;
   tokensAfter: number;
+  /** Tool JSON schema tokens included in `tokensBefore`/`tokensAfter` (undefined on legacy records). */
+  toolSchemaTokens?: number;
   firstKeptEntryId: string | null;
 }
 
