@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复未水合会话发送消息时父节点丢失及 Android 独立模式唤醒同步丢弃已归档会话的问题：在 `apps/web/src/state/productSessionTree.ts` 抽离纯函数 `resolveSubmittedUserParentId` 并接入 `productRunActions.ts` 的 `sendPrompt`，仅在非截断且本地 `entries` 为空时回退至 `curSession.activeLeafId`（保留显式 `branchParentId`、全分支截断与 `activeLeafId: null` 的 `null` 语义），防止 `mergeStreamingSessionHistory` 隐藏实时回复；在 `useProductStoreAux.ts` 的 `fetchWakeSessionSummaries` 为 `android-standalone` 摘要请求补齐 `includeArchived=1` 以在唤醒同步后保留已归档会话，并补充对应 Vitest 行为回归测试。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

@@ -19,7 +19,7 @@ import type {
 import { getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
   getSessionActiveBranchEntries, mergeSessionEntriesPreservingLive,
-  resolveAttachmentScopeKey, settleSessionQueue,
+  resolveAttachmentScopeKey, resolveSubmittedUserParentId, settleSessionQueue,
 } from './productSessionTree';
 import {
   createProductSession, fetchProductSession, getActiveConnectionInfo, persistLocalSessionTurn,
@@ -254,7 +254,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       fallbackMode = toResolvedMode(harnessMode, strengthProfile);
       userEntry = {
         id: `${runId}_user`,
-        parentId: opts?.branchParentId !== undefined ? opts.branchParentId : (activeBranchEntries.at(-1)?.id ?? null),
+        parentId: resolveSubmittedUserParentId(curSession, activeBranchEntries, opts),
         timestamp: nowIso,
         kind: 'user',
         harnessMode: fallbackMode,
