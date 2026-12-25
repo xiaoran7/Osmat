@@ -56,6 +56,8 @@
 
 - 修复 `DetailHelpToggletip` 在支持 Popover API 但不支持 CSS `position-area` 的浏览器（Firefox、旧版 WebView）中受 UA `[popover]` 默认 `inset: 0; margin: auto` 影响被居中到视口中央的问题：在 `apps/web/src/styles/remote-modals.css` 补齐 `@supports not (position-area: block-start)` 回退规则（默认重置 `inset: auto; margin: 0` 并底边居中兜底，`[data-fallback-pos="anchored"]` 清除 `bottom`/`transform`），在 `apps/web/src/components/DetailHelpTip.tsx` 中对不支持 `position-area: block-start` 的环境按触发器与浮层尺寸计算带 14px 视口边距钳制的上优先/下翻转坐标（支持 `resize` 与捕获阶段 `scroll` 重算，关闭或零尺寸时清理回退坐标；原生支持 `position-area` 的浏览器保持零开销无操作），并补充行为回归测试 `apps/web/test/detail-help-tip-fallback.test.ts`。
 
+- 修复多轮同会话跨回合误报 `STALE_READ_CONFLICT` 与未读写入覆盖未提交人工修改的问题：`file_change_ledger` 新增可空 `author_session_id` 列及 `ensureCollabSchema` 幂等迁移（同步扩展 `FileChangeLedgerEntry`、`RecordChangeInput`、`ArbiterWorkspaceOpsOptions` 与 `/v1/arbiter/read|check|record` 透传 `sessionId`），`RepoArbiter.checkWriteAllowed` 仅在最新账本条目归属同一 `sessionId` 且磁盘哈希匹配 `nextHash` 时放行同会话续写（磁盘被外部修改、跨会话或缺失 `sessionId` 仍严格阻断）；并在 `ArbiterWorkspaceOps.checkWrite` 与 `POST /v1/arbiter/check` 增加仅针对未读已存在文件的单文件 Git 脏状态守卫（`git --literal-pathspecs status --porcelain=v1 -z -- <relPath>`），拦截未读覆盖已追踪未提交本地改动并提示先调用 `read_file` 保留人工修改（非 Git 目录与已有读快照路径零子进程开销）。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
