@@ -376,4 +376,129 @@ describe('collectWorkspaceGitDiff', () => {
     expect(entry).toMatchObject({ status: 'untracked', added: 400, removed: 0, truncated: true });
     expect(entry?.patch.endsWith('\n... (diff patch truncated)')).toBe(true);
   });
+
+  it('reconciles RD (staged rename then working-tree delete) into one deleted entry with real diff content', async () => {
+    const dir = makeTempDir();
+    initGitRepo(dir);
+
+    writeFileSync(join(dir, 'old-name.txt'), 'line 1\nline 2\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: dir, windowsHide: true });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, windowsHide: true });
+
+    execFileSync('git', ['mv', 'old-name.txt', 'new-name.txt'], { cwd: dir, windowsHide: true });
+    unlinkSync(join(dir, 'new-name.txt'));
+
+    const res = await collectWorkspaceGitDiff(dir);
+    expect(res.files).toHaveLength(1);
+    expect(res.files[0]).toMatchObject({
+      filePath: 'new-name.txt',
+      oldPath: 'old-name.txt',
+      status: 'deleted',
+      added: 0,
+      removed: 2,
+    });
+    expect(res.files[0]?.patch).toContain('-line 1');
+    expect(res.files[0]?.patch).toContain('-line 2');
+    expect(res.files.some((f) => f.filePath === 'old-name.txt')).toBe(false);
+    expect(res.totalAdded).toBe(0);
+    expect(res.totalRemoved).toBe(2);
+  });
+
+  it('reconciles D + ?? (git rm --cached with modified and identical working-tree files) into single modified entries', async () => {
+    const dir = makeTempDir();
+    initGitRepo(dir);
+
+    writeFileSync(join(dir, 'recreated.txt'), 'orig 1\norig 2\n', 'utf8');
+    writeFileSync(join(dir, 'identical.txt'), 'same 1\nsame 2\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: dir, windowsHide: true });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, windowsHide: true });
+
+    execFileSync('git', ['rm', '--cached', 'recreated.txt', 'identical.txt'], { cwd: dir, windowsHide: true });
+    writeFileSync(join(dir, 'recreated.txt'), 'orig 1\nnew 2\nnew 3\n', 'utf8');
+
+    const res = await collectWorkspaceGitDiff(dir);
+    expect(res.files).toHaveLength(2);
+    const mod = res.files.find((f) => f.filePath === 'recreated.txt');
+    const same = res.files.find((f) => f.filePath === 'identical.txt');
+    expect(mod).toMatchObject({ status: 'modified', added: 2, removed: 1 });
+    expect(mod?.patch).toContain('-orig 2');
+    expect(mod?.patch).toContain('+new 2');
+    expect(mod?.patch).toContain('+new 3');
+    expect(same).toMatchObject({ status: 'modified', added: 0, removed: 0 });
+    expect(same?.patch).toContain('--- a/identical.txt');
+    expect(same?.patch).toContain('+++ b/identical.txt');
+  });
+
+  it('emits binary patch for D + ?? when either HEAD or working-tree file is binary', async () => {
+    const dir = makeTempDir();
+    initGitRepo(dir);
+
+    writeFileSync(join(dir, 'blob.bin'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+    execFileSync('git', ['add', '.'], { cwd: dir, windowsHide: true });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, windowsHide: true });
+
+    execFileSync('git', ['rm', '--cached', 'blob.bin'], { cwd: dir, windowsHide: true });
+    writeFileSync(join(dir, 'blob.bin'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x02, 0x03]));
+
+    const res = await collectWorkspaceGitDiff(dir);
+    expect(res.files).toHaveLength(1);
+    expect(res.files[0]).toMatchObject({ filePath: 'blob.bin', status: 'modified', added: 0, removed: 0 });
+    expect(res.files[0]?.patch).toContain('(binary file)');
+  });
+
+  it('preserves separate untracked entry when R oldPath is recreated in the working tree', async () => {
+    const dir = makeTempDir();
+    initGitRepo(dir);
+
+    writeFileSync(join(dir, 'src.txt'), 'original\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: dir, windowsHide: true });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, windowsHide: true });
+
+    execFileSync('git', ['mv', 'src.txt', 'dst.txt'], { cwd: dir, windowsHide: true });
+    writeFileSync(join(dir, 'src.txt'), 'brand new\n', 'utf8');
+
+    const res = await collectWorkspaceGitDiff(dir);
+    expect(res.files).toHaveLength(2);
+    const ren = res.files.find((f) => f.filePath === 'dst.txt');
+    const unt = res.files.find((f) => f.filePath === 'src.txt');
+    expect(ren).toMatchObject({ status: 'renamed', oldPath: 'src.txt' });
+    expect(unt).toMatchObject({ status: 'untracked', added: 1, removed: 0 });
+    expect(unt?.patch).toContain('+brand new');
+  });
+
+  it('enforces subdirectory root and symlink safety for D + ?? and handles RD during bulk diff overflow', async () => {
+    const root = makeTempDir();
+    const repo = join(root, 'repo');
+    const sub = join(repo, 'sub');
+    const outside = join(root, 'outside');
+    mkdirSync(sub, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    initGitRepo(repo);
+
+    writeFileSync(join(outside, 'secret.txt'), 'OUTSIDE_SECRET\n', 'utf8');
+    writeFileSync(join(sub, 'escape.txt'), 'tracked\n', 'utf8');
+    writeFileSync(join(sub, 'safe.txt'), 'before\n', 'utf8');
+    writeFileSync(join(sub, 'rd-old.txt'), 'rd-a\nrd-b\n', 'utf8');
+    writeFileSync(join(sub, 'huge.txt'), 'x\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: repo, windowsHide: true });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, windowsHide: true });
+
+    execFileSync('git', ['rm', '--cached', 'sub/escape.txt', 'sub/safe.txt'], { cwd: repo, windowsHide: true });
+    unlinkSync(join(sub, 'escape.txt'));
+    symlinkSync(join(outside, 'secret.txt'), join(sub, 'escape.txt'), 'file');
+    writeFileSync(join(sub, 'safe.txt'), 'before\nafter\n', 'utf8');
+    execFileSync('git', ['mv', 'sub/rd-old.txt', 'sub/rd-new.txt'], { cwd: repo, windowsHide: true });
+    unlinkSync(join(sub, 'rd-new.txt'));
+    writeFileSync(join(sub, 'huge.txt'), `${'0123456789abcdef'.repeat(300_000)}\n`, 'utf8');
+
+    const res = await collectWorkspaceGitDiff(sub);
+    expect(res.files.some((f) => f.filePath === 'escape.txt' || f.patch.includes('OUTSIDE_SECRET'))).toBe(false);
+    expect(res.files.some((f) => f.filePath === 'rd-old.txt')).toBe(false);
+    const safe = res.files.find((f) => f.filePath === 'safe.txt');
+    const rd = res.files.find((f) => f.filePath === 'rd-new.txt');
+    expect(safe).toMatchObject({ status: 'modified', added: 1, removed: 0 });
+    expect(safe?.patch).toContain('+after');
+    expect(rd).toMatchObject({ status: 'deleted', oldPath: 'rd-old.txt', added: 0, removed: 2 });
+    expect(rd?.patch).toContain('-rd-a');
+  });
 });

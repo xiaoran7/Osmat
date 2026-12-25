@@ -9,6 +9,7 @@ import '../styles/dovet-overlays.css';
 import type { DovetProbeResult } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
+import { useAbortableProbe } from '../utils/useAbortableProbe';
 import { IconCheck, IconDovet, IconRefresh, IconShieldKey, IconSpark } from './Icons';
 import { BottomSheet, SettingsDivider, SettingsSwitchRow } from './Primitives';
 
@@ -41,30 +42,17 @@ export function DovetPluginSheet({
   const [clearAuth, setClearAuth] = useState(false);
   const [defaultRoom, setDefaultRoom] = useState(config.defaultRoom);
   const [senderName, setSenderName] = useState(config.senderName);
-  const [probing, setProbing] = useState(false);
-  const [probeResult, setProbeResult] = useState<DovetProbeResult | null>(null);
+  const { running: probing, result: probeResult, run: runProbe, invalidate: invalidateProbe } =
+    useAbortableProbe<DovetProbeResult>();
   const dirtyRef = useRef(false);
   const wasOpenRef = useRef(false);
-  const probeSeqRef = useRef(0);
-  const probeAbortRef = useRef<AbortController | null>(null);
-
-  const invalidateProbe = () => {
-    probeSeqRef.current += 1;
-    probeAbortRef.current?.abort();
-    probeAbortRef.current = null;
-    setProbing(false);
-    setProbeResult(null);
-  };
 
   useEffect(() => {
     const justOpened = open && !wasOpenRef.current;
     wasOpenRef.current = open;
     if (!open) {
       dirtyRef.current = false;
-      probeSeqRef.current += 1;
-      probeAbortRef.current?.abort();
-      probeAbortRef.current = null;
-      setProbing(false);
+      invalidateProbe();
       return;
     }
     if (!justOpened && dirtyRef.current) return;
@@ -76,14 +64,8 @@ export function DovetPluginSheet({
     setClearAuth(false);
     setDefaultRoom(config.defaultRoom);
     setSenderName(config.senderName);
-    if (justOpened) setProbeResult(null);
+    if (justOpened) invalidateProbe();
   }, [open, config]);
-
-  useEffect(() => () => {
-    probeSeqRef.current += 1;
-    probeAbortRef.current?.abort();
-    probeAbortRef.current = null;
-  }, []);
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
@@ -109,35 +91,23 @@ export function DovetPluginSheet({
   };
 
   const handleProbe = async () => {
-    probeSeqRef.current += 1;
-    probeAbortRef.current?.abort();
-    const seq = probeSeqRef.current;
-    const controller = new AbortController();
-    probeAbortRef.current = controller;
-    setProbing(true);
-    setProbeResult(null);
-    try {
-      const res = await dovetPlugin.probeConnection(
+    const res = await runProbe((signal) =>
+      dovetPlugin.probeConnection(
         {
           ...(serverUrl.trim() ? { serverUrl: serverUrl.trim() } : {}),
           ...(clearAuth ? { clearAuthCode: true } : authDraft.trim() ? { authCode: authDraft.trim() } : {}),
         },
-        { signal: controller.signal },
-      );
-      if (seq !== probeSeqRef.current || controller.signal.aborted) return;
-      setProbeResult(res);
-      onToast(
-        res.ok
-          ? (isEn
-              ? `Connected to Dovet Relay v${res.protocolVersion ?? 2} (${res.latencyMs}ms)`
-              : `已连通 Dovet Relay v${res.protocolVersion ?? 2}（${res.latencyMs}ms，${res.roomsCount ?? 0} 个频道）`)
-          : (res.message ?? 'Dovet 服务探测失败'),
-      );
-    } finally {
-      if (seq === probeSeqRef.current) {
-        setProbing(false);
-      }
-    }
+        { signal },
+      ),
+    );
+    if (!res) return;
+    onToast(
+      res.ok
+        ? (isEn
+            ? `Connected to Dovet Relay v${res.protocolVersion ?? 2} (${res.latencyMs}ms)`
+            : `已连通 Dovet Relay v${res.protocolVersion ?? 2}（${res.latencyMs}ms，${res.roomsCount ?? 0} 个频道）`)
+        : (res.message ?? 'Dovet 服务探测失败'),
+    );
   };
 
   const sourceLabel =

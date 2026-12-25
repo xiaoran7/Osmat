@@ -265,8 +265,8 @@ function attachDovetLiveSseBridge(
       const ws = new WsCtor(client.buildWsPushUrl('*'));
       activeWs = ws;
       const scheduleReconnect = () => {
-        clearConnectTimer();
         if (closed || authFailed || activeWs !== ws) return;
+        clearConnectTimer();
         activeWs = null;
         attempt += 1;
         const delayMs = Math.min(30_000, 1_500 * Math.min(16, 2 ** Math.min(attempt - 1, 4)));
@@ -286,13 +286,16 @@ function attachDovetLiveSseBridge(
       }, WS_CONNECT_TIMEOUT_MS);
       connectTimer.unref?.();
       ws.addEventListener('open', () => {
+        if (closed || authFailed || activeWs !== ws) {
+          try { ws.close(); } catch { /* ignore */ }
+          return;
+        }
         clearConnectTimer();
-        if (closed) { try { ws.close(); } catch { /* ignore */ } return; }
         attempt = 0;
         writeSseEvent(res, { type: 'connected', mode: 'ws' });
       });
       ws.addEventListener('message', (evt) => {
-        if (closed || typeof evt.data !== 'string') return;
+        if (closed || authFailed || activeWs !== ws || typeof evt.data !== 'string') return;
         let parsed: Record<string, unknown>;
         try { parsed = JSON.parse(evt.data) as Record<string, unknown>; } catch { return; }
         const evName = parsed.event;
