@@ -5,7 +5,7 @@
  * the threshold, keeping focus, hover, subagent expansion, and batch selection intact.
  * Author: Tanner
  */
-import { useCallback, useMemo, useState, type ReactNode, type RefObject } from 'react';
+import { useCallback, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import {
   SIDEBAR_WINDOW_OVERSCAN,
   SIDEBAR_WINDOW_THRESHOLD,
@@ -32,6 +32,7 @@ export function SidebarVirtualList<T>({
   overscan = SIDEBAR_WINDOW_OVERSCAN,
 }: SidebarVirtualListProps<T>) {
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
+  const rowRefCallbacks = useRef<Map<string, (el: HTMLElement | null) => void>>(new Map());
   const itemKeys = useMemo(() => items.map(getKey), [items, getKey]);
   const pinnedIndex = useMemo(
     () => (focusedKey ? itemKeys.indexOf(focusedKey) : -1),
@@ -52,6 +53,21 @@ export function SidebarVirtualList<T>({
     overscan,
     pinnedIndex,
   });
+
+  const getRowRef = useCallback(
+    (key: string) => {
+      let cb = rowRefCallbacks.current.get(key);
+      if (!cb) {
+        cb = (el: HTMLElement | null) => {
+          measureRowRef(key, el);
+          if (!el) rowRefCallbacks.current.delete(key);
+        };
+        rowRefCallbacks.current.set(key, cb);
+      }
+      return cb;
+    },
+    [measureRowRef],
+  );
 
   const handleFocusCapture = useCallback((key: string) => {
     setFocusedKey((prev) => (prev === key ? prev : key));
@@ -89,7 +105,7 @@ export function SidebarVirtualList<T>({
             className="ah-sb-virtual-row"
             data-row-key={key}
             style={VIRTUAL_ROW_STYLE}
-            ref={(el) => measureRowRef(key, el)}
+            ref={getRowRef(key)}
             onFocusCapture={() => handleFocusCapture(key)}
             onBlurCapture={(e) => handleBlurCapture(key, e.currentTarget, e.relatedTarget)}
           >

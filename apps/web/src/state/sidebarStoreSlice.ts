@@ -53,7 +53,7 @@ export interface SidebarAgentHubSlice {
   hydratingRunnerIds?: ReadonlySet<string>;
   error: string;
   runners: readonly RemoteRunnerInfo[];
-  onlineRunnerCount: number;
+  verifiedLocalRunnerId: string | null;
   sessions: readonly RemoteSessionInfo[];
   activeTarget: ActiveRemoteTarget | null;
   activeSessionProviderId?: string;
@@ -101,7 +101,7 @@ export function extractSidebarAgentHubSlice(agentHub: AgentHubGlobalStore): Side
     hydratingRunnerIds: agentHub.hydratingRunnerIds,
     error: agentHub.error ?? '',
     runners: agentHub.runners ?? EMPTY_REMOTE_RUNNERS,
-    onlineRunnerCount: agentHub.onlineRunners?.length ?? 0,
+    verifiedLocalRunnerId: agentHub.verifiedLocalRunnerId ?? null,
     sessions: agentHub.sessions ?? EMPTY_REMOTE_SESSIONS,
     activeTarget: agentHub.activeTarget ?? null,
     activeSessionProviderId: agentHub.activeSession?.providerSessionId,
@@ -215,7 +215,7 @@ export function useSidebarStoreSlice(
   const hydratingRunnerIds = agentHub.hydratingRunnerIds;
   const error = agentHub.error ?? '';
   const runners = agentHub.runners ?? EMPTY_REMOTE_RUNNERS;
-  const onlineRunnerCount = agentHub.onlineRunners?.length ?? 0;
+  const verifiedLocalRunnerId = agentHub.verifiedLocalRunnerId ?? null;
   const remoteSessions = agentHub.sessions ?? EMPTY_REMOTE_SESSIONS;
   const activeTarget = agentHub.activeTarget ?? null;
   const activeSessionProviderId = agentHub.activeSession?.providerSessionId;
@@ -230,7 +230,7 @@ export function useSidebarStoreSlice(
       hydratingRunnerIds,
       error,
       runners,
-      onlineRunnerCount,
+      verifiedLocalRunnerId,
       sessions: remoteSessions,
       activeTarget,
       activeSessionProviderId,
@@ -245,7 +245,7 @@ export function useSidebarStoreSlice(
       hydratingRunnerIds,
       error,
       runners,
-      onlineRunnerCount,
+      verifiedLocalRunnerId,
       remoteSessions,
       activeTarget,
       activeSessionProviderId,

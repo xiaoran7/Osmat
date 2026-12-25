@@ -1,6 +1,6 @@
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
-import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
+import { buildRunnerDeviceLabelMap, uniqueRunnerDevices } from '../lib/agenthubRunnerLabels';
 import {
   buildAgentHubSidebarModel,
   type AgentHubSidebarItem,
@@ -131,11 +131,17 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
 
   const sortedRunners = useMemo(
     () =>
-      [...hub.runners].sort((a, b) => {
-        if (a.online !== b.online) return a.online ? -1 : 1;
-        return (a.deviceName || a.id).localeCompare(b.deviceName || b.id);
-      }),
-    [hub.runners],
+      uniqueRunnerDevices(hub.runners, hub.verifiedLocalRunnerId)
+        .map((runner) => (runner.localDirect && runner.id !== hub.verifiedLocalRunnerId ? { ...runner, localDirect: false } : runner))
+        .sort((a, b) => {
+          if (a.online !== b.online) return a.online ? -1 : 1;
+          return (a.deviceName || a.id).localeCompare(b.deviceName || b.id);
+        }),
+    [hub.runners, hub.verifiedLocalRunnerId],
+  );
+  const runnerLabels = useMemo(
+    () => buildRunnerDeviceLabelMap(sortedRunners, isEn, hub.verifiedLocalRunnerId),
+    [sortedRunners, isEn, hub.verifiedLocalRunnerId],
   );
 
   const remote = useMemo(
@@ -169,15 +175,14 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
       reconcileConversations(
         prevConversationsMapRef.current,
         combineConversations(
-          product.sessions,
-          remote.items,
-          localRunner,
-          product.streamingSessionId,
-          nativeApprovalSessionIds,
-          isEn,
-        ),
+          product.sessions, remote.items, localRunner,
+          product.streamingSessionId, nativeApprovalSessionIds, isEn,
+        ).map((item) => {
+          const label = runnerLabels.get(item.runnerId);
+          return label && label !== item.runnerLabel ? { ...item, runnerLabel: label } : item;
+        }),
       ),
-    [product.sessions, remote.items, localRunner, product.streamingSessionId, nativeApprovalSessionIds, isEn],
+    [product.sessions, remote.items, localRunner, product.streamingSessionId, nativeApprovalSessionIds, isEn, runnerLabels],
   );
   useEffect(() => {
     prevConversationsMapRef.current = reconciledConversations.byKey;
@@ -247,7 +252,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   const deviceOptions = useMemo<CdsSelectOption[]>(() => {
     const opts: CdsSelectOption[] = [];
     if (deviceCount > 1 || device !== 'all') {
-      const onlineDeviceCount = hub.onlineRunnerCount + Number(hasSeparateLocal);
+      const onlineDeviceCount = sortedRunners.filter((runner) => runner.online).length + Number(hasSeparateLocal);
       const anyOnline = onlineDeviceCount > 0;
       opts.push({
         value: 'all',
@@ -257,7 +262,6 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
       });
     }
     if (hasSeparateLocal) opts.push({ value: LOCAL_DEVICE, label: isEn ? 'This device' : '本机', icon: <IconMonitor size={14} /> });
-    const runnerLabels = buildDeviceDisplayLabelMap(sortedRunners.map((r) => ({ id: r.id, name: r.deviceName })));
     for (const r of sortedRunners) {
       const name = runnerLabels.get(r.id) ?? (r.deviceName || r.id);
       const stateLabel = r.online ? (isEn ? 'Online' : '在线') : (isEn ? 'Offline' : '离线');
@@ -277,7 +281,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
       });
     }
     return opts;
-  }, [hub.onlineRunnerCount, device, isEn, sortedRunners, hasSeparateLocal, deviceCount]);
+  }, [device, isEn, sortedRunners, hasSeparateLocal, deviceCount, runnerLabels]);
 
   const agentSelectOptions = useMemo<CdsSelectOption[]>(
     () =>

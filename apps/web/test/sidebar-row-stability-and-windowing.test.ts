@@ -11,8 +11,10 @@ import type { PersistentChatSession } from '@osmat/protocol';
 interface HookHarness {
   refs: Array<{ current: unknown }>;
   memos: Array<{ value: unknown; deps?: unknown[] }>;
+  states: unknown[];
   refIdx: number;
   memoIdx: number;
+  stateIdx: number;
 }
 
 const harnessBox = vi.hoisted(() => ({ current: null as HookHarness | null }));
@@ -56,10 +58,39 @@ vi.mock('react', async (importOriginal) => {
       h.memos[idx] = { value: fn, deps };
       return fn;
     },
+    useState<T>(init: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
+      const h = harnessBox.current;
+      if (!h) return actual.useState(init);
+      const idx = h.stateIdx++;
+      if (!(idx in h.states)) {
+        h.states[idx] = typeof init === 'function' ? (init as () => T)() : init;
+      }
+      const setState = (next: T | ((prev: T) => T)) => {
+        h.states[idx] = typeof next === 'function' ? (next as (prev: T) => T)(h.states[idx] as T) : next;
+      };
+      return [h.states[idx] as T, setState];
+    },
+    useEffect(effect: () => void | (() => void), deps?: unknown[]) {
+      const h = harnessBox.current;
+      if (!h) return actual.useEffect(effect, deps);
+      // Run effect synchronously on mount/dep change in harness so prevConversationsMapRef commits
+      const idx = h.memoIdx++;
+      const prev = h.memos[idx];
+      if (!prev || !deps || !prev.deps || !depsEqual(prev.deps, deps)) {
+        effect();
+        h.memos[idx] = { value: null, deps };
+      }
+    },
+    useDeferredValue<T>(value: T): T {
+      const h = harnessBox.current;
+      if (!h) return actual.useDeferredValue(value);
+      return value;
+    },
   };
 });
 
 import { I18nProvider } from '../src/i18n/messages';
+import { CdsSelect, type CdsSelectOption } from '../src/components/CdsSelect';
 import { OsmatRemoteSidebar } from '../src/components/OsmatRemoteSidebar';
 import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
 import { SidebarSessionRow } from '../src/components/SidebarSessionRow';
@@ -85,13 +116,14 @@ import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import type { OsmatProductStore } from '../src/types/product';
 
 function createHarness(): HookHarness {
-  return { refs: [], memos: [], refIdx: 0, memoIdx: 0 };
+  return { refs: [], memos: [], states: [], refIdx: 0, memoIdx: 0, stateIdx: 0 };
 }
 
 function runWithHarness<T>(h: HookHarness, fn: () => T): T {
   harnessBox.current = h;
   h.refIdx = 0;
   h.memoIdx = 0;
+  h.stateIdx = 0;
   try {
     return fn();
   } finally {
@@ -539,5 +571,154 @@ describe('Sidebar row reference stability, store slice isolation, and windowing'
     expect(m500.afterRerenderedRows).toBe(1);
     expect(m1000.beforeRerenderedRows).toBe(1000);
     expect(m1000.afterRerenderedRows).toBe(1);
+  });
+
+  it('projects verifiedLocalRunnerId through narrow slice, deduplicates runner counts, ignores stale localDirect, and reconciles labeled rows', () => {
+    const cachedLocal: RemoteRunnerInfo = { ...makeRunner('local-id'), deviceName: 'Fixture PC', online: true, localDirect: true };
+    const duplicateLocal: RemoteRunnerInfo = { ...makeRunner('local-id'), deviceName: 'Old listing', online: false, localDirect: false };
+    const sameNameRemote: RemoteRunnerInfo = { ...makeRunner('remote-id'), deviceName: 'Fixture PC', online: false, localDirect: false };
+    const staleOtherLocal: RemoteRunnerInfo = { ...makeRunner('stale-id'), deviceName: 'Stale PC', online: true, localDirect: true };
+    const runners = [cachedLocal, duplicateLocal, sameNameRemote, staleOtherLocal];
+    const remoteSessions = [
+      ...makeRemoteSessions(1, 'local-id'),
+      ...makeRemoteSessions(1, 'remote-id'),
+    ];
+    const { store, agentHub } = makeBaseStores(remoteSessions, runners);
+    store.sessions = [makeLocalSession(0)];
+    agentHub.onlineRunners = [cachedLocal, cachedLocal, staleOtherLocal];
+    agentHub.verifiedLocalRunnerId = null;
+
+    // 1. Slice projects verifiedLocalRunnerId and only invalidates when it changes
+    const sliceHarness = createHarness();
+    const coldSlices = runWithHarness(sliceHarness, () => useSidebarStoreSlice(store, agentHub));
+    expect(coldSlices.agentHubSlice.verifiedLocalRunnerId).toBeNull();
+    const coldStreamSlices = runWithHarness(sliceHarness, () =>
+      useSidebarStoreSlice(store, { ...agentHub, activeItems: [{ id: 'tok-1' }] } as unknown as AgentHubGlobalStore),
+    );
+    expect(Object.is(coldStreamSlices.agentHubSlice, coldSlices.agentHubSlice)).toBe(true);
+
+    // 2. Render SidebarAgentHubPanel with ONLY productSlice & agentHubSlice (no agentHub/store props)
+    const PanelInner = (SidebarAgentHubPanel as unknown as { type: (p: Record<string, unknown>) => ReactNode }).type;
+    const panelHarness = createHarness();
+    const renderPanel = (slices: ReturnType<typeof useSidebarStoreSlice>) => {
+      let tree: ReactNode = null;
+      function Capture() {
+        tree = runWithHarness(panelHarness, () =>
+          PanelInner({ productSlice: slices.productSlice, agentHubSlice: slices.agentHubSlice }),
+        );
+        return null;
+      }
+      renderToStaticMarkup(createElement(I18nProvider, { locale: 'en', setLocale: () => {}, children: createElement(Capture) }));
+      return tree;
+    };
+
+    const collectSelectOptions = (tree: ReactNode): CdsSelectOption[] => {
+      const sel = findElementByType(tree, CdsSelect);
+      expect(sel).not.toBeNull();
+      return (sel!.props as { options: CdsSelectOption[] }).options;
+    };
+    const collectRows = (tree: ReactNode): Map<string, Conversation> => {
+      const map = new Map<string, Conversation>();
+      const walk = (node: ReactNode) => {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) { node.forEach(walk); return; }
+        const el = node as ReactElement<{ item?: Conversation; items?: Conversation[]; children?: ReactNode }>;
+        if (el.type === SidebarSessionRow && el.props.item) {
+          map.set(conversationSelectionKey(el.props.item), el.props.item);
+        } else if (el.type === SidebarVirtualList && Array.isArray(el.props.items)) {
+          for (const item of el.props.items) {
+            map.set(conversationSelectionKey(item), item);
+          }
+        }
+        walk(el.props?.children);
+      };
+      walk(tree);
+      return map;
+    };
+
+    // Cold cache (verifiedLocalRunnerId === null): stale localDirect must NOT merge native sessions or show "(This device)"
+    const coldTree = renderPanel(coldSlices);
+    const coldOpts = collectSelectOptions(coldTree);
+    // 3 unique runners (2 online: local-id, stale-id) + 1 separate local = 3/4
+    expect(coldOpts.find((o) => o.value === 'all')?.badge).toBe('3/4');
+    expect(coldOpts.find((o) => o.value === 'local:')?.label).toBe('This device');
+    expect(coldOpts.filter((o) => o.value === 'local-id')).toHaveLength(1);
+    expect(coldOpts.find((o) => o.value === 'local-id')?.label).not.toContain('This device');
+    expect(coldOpts.find((o) => o.value === 'stale-id')?.label).not.toContain('This device');
+    // Same-name different-ID runners are disambiguated
+    expect(coldOpts.find((o) => o.value === 'local-id')?.label).not.toBe(coldOpts.find((o) => o.value === 'remote-id')?.label);
+    const coldRows = collectRows(coldTree);
+
+    // Verified exact ID: merges native sessions into local-id, labels only local-id as "(This device)", keeps stale-id & remote-id separate
+    const verifiedSlices = runWithHarness(sliceHarness, () =>
+      useSidebarStoreSlice(store, { ...agentHub, verifiedLocalRunnerId: 'local-id' }),
+    );
+    expect(verifiedSlices.agentHubSlice.verifiedLocalRunnerId).toBe('local-id');
+    expect(Object.is(verifiedSlices.agentHubSlice, coldSlices.agentHubSlice)).toBe(false);
+
+    const verifiedTree = renderPanel(verifiedSlices);
+    const verifiedOpts = collectSelectOptions(verifiedTree);
+    // 3 unique runners (2 online), no separate local = 2/3
+    expect(verifiedOpts.find((o) => o.value === 'all')?.badge).toBe('2/3');
+    expect(verifiedOpts.some((o) => o.value === 'local:')).toBe(false);
+    expect(verifiedOpts.find((o) => o.value === 'local-id')?.label).toBe('Fixture PC (This device)');
+    expect(verifiedOpts.find((o) => o.value === 'remote-id')?.label).toBe('Fixture PC');
+    expect(verifiedOpts.find((o) => o.value === 'stale-id')?.label).toBe('Stale PC');
+
+    // Conversation rows receive updated runnerLabel before reconciliation
+    const verifiedRows = collectRows(verifiedTree);
+    const localRow = verifiedRows.get('local:loc-0');
+    const localRemoteRow = [...verifiedRows.values()].find((it) => it.kind !== 'local' && it.runnerId === 'local-id');
+    const remoteRow = [...verifiedRows.values()].find((it) => it.kind !== 'local' && it.runnerId === 'remote-id');
+    expect(localRow?.runnerLabel).toBe('Fixture PC (This device)');
+    expect(localRemoteRow?.runnerLabel).toBe('Fixture PC (This device)');
+    expect(remoteRow?.runnerLabel).toBe('Fixture PC');
+
+    // Re-rendering with same verifiedLocalRunnerId reuses exact Conversation object references
+    const stableTree = renderPanel(verifiedSlices);
+    const stableRows = collectRows(stableTree);
+    for (const [key, item] of verifiedRows) {
+      expect(Object.is(stableRows.get(key), item)).toBe(true);
+    }
+    const localRemoteKey = conversationSelectionKey(localRemoteRow!);
+    expect(Object.is(coldRows.get(localRemoteKey), verifiedRows.get(localRemoteKey))).toBe(false);
+  });
+
+  it('keeps stable per-row ref callbacks in SidebarVirtualList across re-renders so ResizeObserver is not churned', () => {
+    const items = Array.from({ length: 60 }, (_, i) => ({ id: `row-${i}` }));
+    const scrollContainerRef = { current: null as HTMLElement | null };
+    const virtualHarness = createHarness();
+    const renderVirtual = () =>
+      runWithHarness(virtualHarness, () =>
+        SidebarVirtualList({
+          items,
+          getKey: (it) => it.id,
+          renderItem: (it, key) => createElement('div', { key }, it.id),
+          scrollContainerRef,
+        }),
+      );
+
+    const extractRowRefs = (tree: ReactNode): Map<string, unknown> => {
+      const refs = new Map<string, unknown>();
+      const walk = (node: ReactNode) => {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) { node.forEach(walk); return; }
+        const el = node as ReactElement<{ 'data-row-key'?: string; ref?: unknown; children?: ReactNode }>;
+        if (el.props?.['data-row-key']) {
+          refs.set(el.props['data-row-key'], el.props.ref);
+        }
+        walk(el.props?.children);
+      };
+      walk(tree);
+      return refs;
+    };
+
+    const refs1 = extractRowRefs(renderVirtual());
+    const refs2 = extractRowRefs(renderVirtual());
+    expect(refs1.size).toBeGreaterThan(10);
+    for (const [key, refFn] of refs1) {
+      expect(typeof refFn).toBe('function');
+      expect(Object.is(refs2.get(key), refFn)).toBe(true);
+    }
   });
 });
