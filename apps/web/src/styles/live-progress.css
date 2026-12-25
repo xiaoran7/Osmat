@@ -202,6 +202,7 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   overflow: auto;
+  overscroll-behavior: contain;
   scrollbar-gutter: stable;
   max-height: 8lh;
   margin-block: 5px;

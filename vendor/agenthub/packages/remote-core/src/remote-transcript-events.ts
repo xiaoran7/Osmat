@@ -1,12 +1,8 @@
 import {
   extractCommandAttachmentImages,
-  imageListFingerprint,
-  isRasterImageAttachment,
-  isRasterImageMime,
   matchesRecentCommandUserItem,
   parseWireMessageImages,
   stripRedundantDehydratedImageLabels,
-  userMessageDedupKey,
 } from "./message-images.js";
 import type {
   ConversationItem,
@@ -15,16 +11,6 @@ import type {
   RemoteCommandRecord,
   RemoteEvent,
 } from "./remote-types.js";
-
-export {
-  extractCommandAttachmentImages,
-  imageListFingerprint,
-  isRasterImageAttachment,
-  isRasterImageMime,
-  parseWireMessageImages,
-  stripRedundantDehydratedImageLabels,
-  userMessageDedupKey,
-};
 
 export function looksLikeBackgroundTaskOutput(raw?: string): boolean {
   if (!raw) return false;
@@ -57,6 +43,7 @@ export interface ConversationFold {
   renderedPromptCmdIds: Set<string>;
   promptedTurnIds: Set<string>;
   currentTurnId: string | null;
+  lastCompletedTurnId: string | null | undefined;
   seenTurnIds: Set<string>;
   activeTurnId: string | null;
   runningToolsByTurn: Map<string, ConversationItem>;
@@ -66,6 +53,7 @@ export interface ConversationFold {
   scope: string;
   historyIndex: number;
   history: Array<Record<string, unknown>> | undefined;
+  historyItemCount: number;
   frozen: WeakSet<ConversationItem>;
   trailingPromptIds: string[];
   planSteps: PlanStepEntry[];
@@ -316,29 +304,43 @@ export function foldEventsInto(
     if (evtTurnId) fold.seenTurnIds.add(evtTurnId);
 
     if (native.kind === "turn/started") {
-      const turn = p.turn as { id?: string } | undefined;
-      const turnId = turn?.id ?? evtTurnId;
+      const turnId = evtTurnId;
       fold.currentTurnId = turnId ?? null;
+      fold.lastCompletedTurnId = undefined;
       const command = prompts.get(turnId ?? "");
-      if (command?.command.command.action === "send_prompt") {
+      const action = command?.command.command;
+      const prompt =
+        action?.action === "send_prompt"
+          ? action
+          : action?.action === "connect"
+            ? action.initial_prompt
+            : undefined;
+      if (command && prompt) {
         const { images, nonImageLabels } = extractCommandAttachmentImages(
-          command.command.command.attachments,
+          prompt.attachments,
         );
         const attNames = nonImageLabels.join(" ");
-        const fullText = [attNames, command.command.command.text]
+        const fullText = [attNames, prompt.text]
           .filter((part) => part && part.trim().length > 0)
           .join("\n");
-        renderedPromptCmdIds.add(command.command.client_cmd_id);
-        if (turnId) fold.promptedTurnIds.add(turnId);
-        result.push({
-          id: command.command.client_cmd_id,
-          kind: "user",
-          text: fullText,
-          ...(images ? { images } : {}),
-        });
+        if (
+          (fullText || images) &&
+          !(turnId && items.has(`user:${turnId}`)) &&
+          !renderedPromptCmdIds.has(command.command.client_cmd_id)
+        ) {
+          renderedPromptCmdIds.add(command.command.client_cmd_id);
+          if (turnId) fold.promptedTurnIds.add(turnId);
+          result.push({
+            id: command.command.client_cmd_id,
+            kind: "user",
+            text: fullText,
+            ...(images ? { images } : {}),
+          });
+        }
       }
     } else if (native.kind === "turn/completed") {
       fold.currentTurnId = null;
+      fold.lastCompletedTurnId = evtTurnId ?? null;
       closeOpenThinkingAndToolsOnTurnComplete(fold);
     } else if (native.kind === "turn/plan/updated") {
       const rawPlan = Array.isArray(p.plan)
@@ -395,12 +397,18 @@ export function foldEventsInto(
       if (existingUser) {
         if (userImages?.length && !existingUser.images?.length) {
           existingUser.images = userImages;
-          existingUser.text = stripRedundantDehydratedImageLabels(existingUser.text, userImages);
+          existingUser.text = stripRedundantDehydratedImageLabels(
+            existingUser.text,
+            userImages,
+          );
         }
         continue;
       }
       const userText =
-        item.content?.filter((c) => c.type === "text" && c.text).map((c) => c.text).join("\n") ??
+        item.content
+          ?.filter((c) => c.type === "text" && c.text)
+          .map((c) => c.text)
+          .join("\n") ??
         item.text ??
         "";
       const effectiveTurnId = evtTurnId ?? fold.currentTurnId ?? undefined;
@@ -413,31 +421,43 @@ export function foldEventsInto(
       }
       const lastUser = lastUserIndex >= 0 ? result[lastUserIndex] : undefined;
       const hasAssistantAfterLastUser =
-        lastUserIndex >= 0 && result.slice(lastUserIndex + 1).some((e) => e.kind === "assistant");
+        lastUserIndex >= 0 &&
+        result.slice(lastUserIndex + 1).some((e) => e.kind === "assistant");
       const matchesRecentCommandUser = Boolean(
         lastUser &&
-          matchesRecentCommandUserItem(
-            lastUser,
-            userText,
-            userImages,
-            renderedPromptCmdIds,
-            hasAssistantAfterLastUser,
-          ),
+        matchesRecentCommandUserItem(
+          lastUser,
+          userText,
+          userImages,
+          renderedPromptCmdIds,
+          hasAssistantAfterLastUser,
+        ),
       );
       const alreadyRenderedFromCommand =
-        (effectiveTurnId !== undefined && fold.promptedTurnIds.has(effectiveTurnId)) ||
+        (effectiveTurnId !== undefined &&
+          fold.promptedTurnIds.has(effectiveTurnId)) ||
         matchesRecentCommandUser;
       if (alreadyRenderedFromCommand) {
-        if (lastUser && !hasAssistantAfterLastUser && userImages?.length && !lastUser.images?.length) {
+        if (
+          lastUser &&
+          !hasAssistantAfterLastUser &&
+          userImages?.length &&
+          !lastUser.images?.length
+        ) {
           const copy = mutableItem(fold, lastUser);
           copy.images = userImages;
-          copy.text = stripRedundantDehydratedImageLabels(copy.text, userImages);
+          copy.text = stripRedundantDehydratedImageLabels(
+            copy.text,
+            userImages,
+          );
         }
       } else if (userText || userImages) {
         const target: ConversationItem = {
           id,
           kind: "user",
-          text: userImages ? stripRedundantDehydratedImageLabels(userText, userImages) : userText,
+          text: userImages
+            ? stripRedundantDehydratedImageLabels(userText, userImages)
+            : userText,
           ...(userImages ? { images: userImages } : {}),
         };
         items.set(id, target);

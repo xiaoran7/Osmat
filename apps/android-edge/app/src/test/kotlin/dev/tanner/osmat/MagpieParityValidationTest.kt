@@ -148,6 +148,15 @@ class MagpieParityValidationTest {
     }
 
     private fun httpRequest(port: Int, method: String, path: String, bodyJson: String? = null): Pair<Int, String> {
+        if (method == "PATCH") {
+            val req = java.net.http.HttpRequest.newBuilder(URI("http://127.0.0.1:$port$path"))
+                .header("Content-Type", "application/json; charset=utf-8")
+                .method(method, java.net.http.HttpRequest.BodyPublishers.ofString(bodyJson.orEmpty(), StandardCharsets.UTF_8))
+                .build()
+            val res = java.net.http.HttpClient.newHttpClient()
+                .send(req, java.net.http.HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+            return res.statusCode() to res.body()
+        }
         val conn = (URI("http://127.0.0.1:$port$path").toURL().openConnection() as HttpURLConnection).apply {
             requestMethod = method
             if (bodyJson != null) {
@@ -269,5 +278,175 @@ class MagpieParityValidationTest {
         } finally {
             primarySrv.stop(0); customSrv.stop(0)
         }
+    }
+
+    @Test
+    fun `rejects insecure or credential-bearing Magpie config saves with HTTP 400 and strips legacy URL credentials on read`() {
+        val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey())
+        store.saveGatewayConfig(apiBaseUrl = "http://127.0.0.1:3425", apiKey = "sk-primary-local")
+
+        LoopbackControlServer(requestedPort = 0, configStore = store).use { loopback ->
+            val port = loopback.start()
+
+            // 1. Save valid local http:// standalone endpoint
+            val (initCode, _) = httpRequest(
+                port,
+                "PATCH",
+                "/v1/plugins/magpie/config",
+                """{"enabled":true,"reusePrimaryEndpoint":false,"baseUrl":"http://127.0.0.1:3425","apiKey":"mp-local-key"}""",
+            )
+            assertEquals(200, initCode)
+
+            // 2. Patching CF Access headers without baseUrl onto http:// must fail with 400 MAGPIE_CF_REQUIRES_HTTPS
+            val (cfHttpCode, cfHttpBody) = httpRequest(
+                port,
+                "PATCH",
+                "/v1/plugins/magpie/config",
+                """{"cfClientId":"cf-id-1","cfClientSecret":"cf-sec-1"}""",
+            )
+            assertEquals(400, cfHttpCode)
+            val cfHttpJson = Json.parseToJsonElement(cfHttpBody).jsonObject
+            assertEquals(false, cfHttpJson["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("MAGPIE_CF_REQUIRES_HTTPS", cfHttpJson["code"]?.jsonPrimitive?.content)
+
+            // Prior valid config must be unchanged
+            val afterCfFail = store.getMagpiePluginConfig()
+            assertEquals("http://127.0.0.1:3425", afterCfFail.baseUrl)
+            assertEquals("mp-local-key", afterCfFail.apiKey)
+            assertEquals("", afterCfFail.cfClientId)
+            assertEquals("", afterCfFail.cfClientSecret)
+
+            // 3. Embedded user:pass@ credentials must be rejected with 400 MAGPIE_INVALID_OR_INSECURE_URL and never echoed
+            val (credsCode, credsBody) = httpRequest(
+                port,
+                "PATCH",
+                "/v1/plugins/magpie/config",
+                """{"reusePrimaryEndpoint":false,"baseUrl":"https://alice:topsecret@magpie.example.com"}""",
+            )
+            assertEquals(400, credsCode)
+            val credsJson = Json.parseToJsonElement(credsBody).jsonObject
+            assertEquals("MAGPIE_INVALID_OR_INSECURE_URL", credsJson["code"]?.jsonPrimitive?.content)
+            assertFalse(credsBody.contains("topsecret"))
+            assertEquals("http://127.0.0.1:3425", store.getMagpiePluginConfig().baseUrl)
+
+            // 4. Control port :3430 and public cleartext http:// must be rejected with 400 MAGPIE_INVALID_OR_INSECURE_URL
+            for (badUrl in listOf("http://127.0.0.1:3430", "http://public.example.com:3425")) {
+                val (badCode, badBody) = httpRequest(
+                    port,
+                    "PATCH",
+                    "/v1/plugins/magpie/config",
+                    """{"reusePrimaryEndpoint":false,"baseUrl":"$badUrl"}""",
+                )
+                assertEquals(400, badCode)
+                assertEquals(
+                    "MAGPIE_INVALID_OR_INSECURE_URL",
+                    Json.parseToJsonElement(badBody).jsonObject["code"]?.jsonPrimitive?.content,
+                )
+            }
+
+            // 5. Switching standalone -> reusePrimaryEndpoint=true against a primary URL containing userinfo
+            // must be rejected on save with sanitized 400 (instead of saving 200 and failing at runtime)
+            store.saveGatewayConfig(
+                apiBaseUrl = "https://demo:placeholder@relay.example/v1",
+                apiKey = "sk-primary-userinfo",
+            )
+            val (reuseUserinfoCode, reuseUserinfoBody) = httpRequest(
+                port,
+                "PATCH",
+                "/v1/plugins/magpie/config",
+                """{"reusePrimaryEndpoint":true}""",
+            )
+            assertEquals(400, reuseUserinfoCode)
+            assertEquals(
+                "MAGPIE_INVALID_OR_INSECURE_URL",
+                Json.parseToJsonElement(reuseUserinfoBody).jsonObject["code"]?.jsonPrimitive?.content,
+            )
+            assertFalse(reuseUserinfoBody.contains("demo"))
+            assertFalse(reuseUserinfoBody.contains("placeholder"))
+            val afterReuseReject = store.getMagpiePluginConfig()
+            assertFalse(afterReuseReject.reusePrimaryEndpoint)
+            assertEquals("http://127.0.0.1:3425", afterReuseReject.baseUrl)
+
+            // Enabling while already reusing a primary URL with userinfo is also rejected, while disabling still succeeds
+            store.saveMagpiePluginConfig(enabled = false, reusePrimaryEndpoint = true)
+            val (enableUserinfoCode, enableUserinfoBody) = httpRequest(
+                port,
+                "PATCH",
+                "/v1/plugins/magpie/config",
+                """{"enabled":true}""",
+            )
+            assertEquals(400, enableUserinfoCode)
+            assertEquals(
+                "MAGPIE_INVALID_OR_INSECURE_URL",
+                Json.parseToJsonElement(enableUserinfoBody).jsonObject["code"]?.jsonPrimitive?.content,
+            )
+            assertFalse(enableUserinfoBody.contains("demo"))
+            assertFalse(enableUserinfoBody.contains("placeholder"))
+            assertFalse(store.getMagpiePluginConfig().enabled)
+
+            val (disableCode, _) = httpRequest(
+                port,
+                "PATCH",
+                "/v1/plugins/magpie/config",
+                """{"enabled":false}""",
+            )
+            assertEquals(200, disableCode)
+
+            // 6. Defense-in-depth read stripping: legacy stored credentials in URL are never echoed by GET /config
+            store.saveGatewayConfig(apiBaseUrl = "http://127.0.0.1:3425", apiKey = "sk-primary-local")
+            store.saveMagpiePluginConfig(
+                reusePrimaryEndpoint = false,
+                baseUrl = "https://legacyuser:legacypass@magpie-legacy.example.com:3425/v1",
+            )
+            assertEquals("https://magpie-legacy.example.com:3425/v1", store.getMagpiePluginConfig().baseUrl)
+            val (getCode, getBody) = httpRequest(port, "GET", "/v1/plugins/magpie/config")
+            assertEquals(200, getCode)
+            assertFalse(getBody.contains("legacyuser"))
+            assertFalse(getBody.contains("legacypass"))
+            val cfgObj = Json.parseToJsonElement(getBody).jsonObject["config"]!!.jsonObject
+            assertEquals("https://magpie-legacy.example.com:3425/v1", cfgObj["baseUrl"]?.jsonPrimitive?.content)
+            assertEquals("https://magpie-legacy.example.com:3425/v1", cfgObj["effectiveBaseUrl"]?.jsonPrimitive?.content)
+        }
+    }
+
+    @Test
+    fun `preserves standalone Magpie secrets when primary gateway origin changes but still wipes when reusePrimaryEndpoint is true`() {
+        val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey())
+        store.saveGatewayConfig(apiBaseUrl = "https://gateway-a.example.com", apiKey = "sk-primary-a")
+        store.saveMagpiePluginConfig(
+            enabled = true,
+            reusePrimaryEndpoint = false,
+            baseUrl = "https://gateway-a.example.com",
+            apiKey = "mp-standalone-secret",
+            cfClientId = "cf-standalone-id",
+            cfClientSecret = "cf-standalone-secret",
+        )
+        val before = store.getMagpiePluginConfig()
+        assertEquals("https://gateway-a.example.com", before.credentialOrigin)
+
+        // Changing primary gateway origin while reusePrimaryEndpoint == false must preserve standalone Magpie secrets
+        store.saveGatewayConfig(apiBaseUrl = "https://gateway-b.example.com", apiKey = "sk-primary-b")
+        val afterStandalone = store.getMagpiePluginConfig()
+        assertFalse(afterStandalone.reusePrimaryEndpoint)
+        assertEquals("https://gateway-a.example.com", afterStandalone.baseUrl)
+        assertEquals("mp-standalone-secret", afterStandalone.apiKey)
+        assertEquals("cf-standalone-id", afterStandalone.cfClientId)
+        assertEquals("cf-standalone-secret", afterStandalone.cfClientSecret)
+        assertEquals("https://gateway-a.example.com", afterStandalone.credentialOrigin)
+
+        // Switching to reusePrimaryEndpoint == true and changing primary origin must still wipe bound Magpie secrets
+        store.saveMagpiePluginConfig(
+            reusePrimaryEndpoint = true,
+            apiKey = "mp-reused-secret",
+            cfClientId = "cf-reused-id",
+            cfClientSecret = "cf-reused-secret",
+        )
+        store.saveGatewayConfig(apiBaseUrl = "https://gateway-c.example.com", apiKey = "sk-primary-c")
+        val afterReused = store.getMagpiePluginConfig()
+        assertTrue(afterReused.reusePrimaryEndpoint)
+        assertEquals("", afterReused.apiKey)
+        assertEquals("", afterReused.cfClientId)
+        assertEquals("", afterReused.cfClientSecret)
+        assertEquals("", afterReused.credentialOrigin)
     }
 }

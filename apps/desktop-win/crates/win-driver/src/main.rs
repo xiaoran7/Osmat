@@ -19,6 +19,8 @@ struct WindowListEnvelope {
     ok: bool,
     count: usize,
     windows: Vec<LiveDesktopWindowInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -80,14 +82,23 @@ fn main() {
             let error = state.require_ready().err();
             emit_json(&serde_json::json!({"ok":error.is_none(), "state":state, "error":error}));
         }
-        "list-windows" => {
-            let windows = list_desktop_windows();
-            emit_json(&WindowListEnvelope {
+        "list-windows" => match list_desktop_windows() {
+            Ok(windows) => emit_json(&WindowListEnvelope {
                 ok: true,
                 count: windows.len(),
                 windows,
-            });
-        }
+                error: None,
+            }),
+            Err(err) => {
+                emit_json(&WindowListEnvelope {
+                    ok: false,
+                    count: 0,
+                    windows: Vec::new(),
+                    error: Some(err),
+                });
+                std::process::exit(1);
+            }
+        },
         "inspect-uia" => {
             let mut hwnd: Option<u64> = None;
             let mut max_nodes: usize = 40;
