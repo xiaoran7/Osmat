@@ -23,6 +23,7 @@ import type {
 export {
   applyGlobalStreamFrameToInterventions,
   approvalAttemptKey,
+  clearApprovalCommandAttempts,
   extractInitialGlobalInterventions,
   interventionKey,
   isRemoteFrameForSession,
@@ -34,8 +35,10 @@ export {
   questionAttemptKey,
   questionKey,
   reconcileSnapshotInterventions,
+  rememberApprovalCommandAttempt,
   removeApproval,
   removeQuestion,
+  type ApprovalCommandAttempt,
   type GlobalRemoteApproval,
   type GlobalRemoteQuestion,
 } from './agentHubInterventions';

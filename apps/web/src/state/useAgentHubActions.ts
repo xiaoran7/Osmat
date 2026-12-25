@@ -51,7 +51,7 @@ import { rememberSentImages } from './remotePromptImages';
 import type { createIdempotencyGuard } from '../utils/experienceContinuity';
 import type { createTimerBag } from './ephemeralStores';
 import {
-  approvalAttemptKey, questionAttemptKey, removeApproval, removeQuestion, remoteUserKey,
+  approvalAttemptKey, clearApprovalCommandAttempts, questionAttemptKey, rememberApprovalCommandAttempt, removeApproval, removeQuestion, remoteUserKey,
   transitionControlFsm,
   type AgentHubControlPhase,
   type GlobalRemoteApproval,
@@ -159,6 +159,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     retryingPromptIdsRef.current.clear();
     sendingPromptSessionsRef.current.clear();
     approvalCmdIdsRef.current.clear();
+    clearApprovalCommandAttempts();
     clearAllQuestionDrafts();
     if (candidateCmdIdsRef.current.size > 0) {
       sessionsRef.current = prunePendingCandidateSessions(sessionsRef.current, candidateCmdIdsRef.current);
@@ -678,6 +679,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       if (!idempotencyRef.current.tryAcquire(guardKey)) return false;
 
       const clientCmdId = getOrCreateApprovalCmdId(approvalCmdIdsRef.current, key, approved, makeClientCmdId);
+      rememberApprovalCommandAttempt(clientCmdId, { runnerId: rid, hubSessionId: approval.hubSessionId, approvalId: approval.approvalId, hostGeneration: hostGen, turnId: approval.turnId });
       setResolvingIds((prev) => new Set(prev).add(key));
       const epoch = activeConnectionEpochRef.current;
       let succeeded = false;

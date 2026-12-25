@@ -119,8 +119,10 @@ import type { RemoteCommandRecord, RemotePendingApproval, RemoteRunnerInfo, Remo
 import {
   applyGlobalStreamFrameToInterventions,
   approvalAttemptKey,
+  clearApprovalCommandAttempts,
   interventionKey,
   mergeGlobalPendingApprovals,
+  rememberApprovalCommandAttempt,
   type GlobalRemoteApproval,
 } from '../src/state/agentHubFsm';
 import { useAgentHubActions } from '../src/state/useAgentHubActions';
@@ -207,6 +209,7 @@ function makeAgentHub(overrides: Partial<AgentHubGlobalStore> = {}): AgentHubGlo
 
 afterEach(() => {
   activeHarness = null;
+  clearApprovalCommandAttempts();
   vi.useRealTimers();
   vi.clearAllMocks();
 });
@@ -253,6 +256,88 @@ describe('composite approval attempt fencing and value-based retry guard', () =>
       receipt: { status: 'accepted', result: { turn: { id: 't2' } } },
     };
     expect(mergeGlobalPendingApprovals({ [mapKey]: turn2 }, target, [turn2], new Map(), [liveCmd])).toHaveLength(0);
+  });
+
+  it('does not delete a live turn-2 approval with a real Runner accepted receipt that omits turn_id (same gen/session), and honors local attempt fencing', () => {
+    const target = { runnerId: 'r1', hubSessionId: 'hub-1' };
+    const turn2 = makeApproval({ hostGeneration: 'g1', turnId: 't2' });
+    const mapKey = interventionKey('r1', 'hub-1', 'ap-1');
+
+    // Exact Runner `session_host_exec.rs` wire shape: no `turn_id` on command or receipt.
+    const realTurn1AcceptedCmd = {
+      command: {
+        hub_session_id: 'hub-1',
+        host_generation: 'g1',
+        client_cmd_id: 'cmd-t1-real',
+        command: { action: 'resolve_approval', approval_id: 'ap-1', approved: true },
+      },
+      receipt: { status: 'accepted', result: { approval_id: 'ap-1', response_sent: true } },
+    } as unknown as RemoteCommandRecord;
+
+    // 1. Without any local attempt record (e.g. reload or other client), fail closed and defer to snapshot.
+    const withoutLocal = mergeGlobalPendingApprovals({ [mapKey]: turn2 }, target, [turn2], new Map(), [realTurn1AcceptedCmd]);
+    expect(withoutLocal).toHaveLength(1);
+    expect(withoutLocal[0]?.turnId).toBe('t2');
+    expect(withoutLocal[0]?.decision).toBeUndefined();
+
+    // 2. With local attempt metadata recorded for turn 1, both merge and SSE receipt frames fence turn 2.
+    rememberApprovalCommandAttempt('cmd-t1-real', {
+      runnerId: 'r1',
+      hubSessionId: 'hub-1',
+      approvalId: 'ap-1',
+      hostGeneration: 'g1',
+      turnId: 't1',
+    });
+    const staleTurn1RejectedCmd: RemoteCommandRecord = {
+      command: {
+        hub_session_id: 'hub-1',
+        host_generation: 'g1',
+        client_cmd_id: 'cmd-t1-real',
+        command: { action: 'resolve_approval', approval_id: 'ap-1', approved: true },
+      },
+      receipt: { status: 'rejected', code: 'command_rejected' },
+    };
+    const withLocalStale = mergeGlobalPendingApprovals(
+      { [mapKey]: turn2 }, target, [turn2], new Map(), [realTurn1AcceptedCmd, staleTurn1RejectedCmd],
+    );
+    expect(withLocalStale).toHaveLength(1);
+    expect(withLocalStale[0]?.decision).toBeUndefined();
+
+    let approvals: Record<string, GlobalRemoteApproval> = { [mapKey]: turn2 };
+    applyGlobalStreamFrameToInterventions(
+      {
+        runner_id: 'r1',
+        payload: {
+          receipt: {
+            client_cmd_id: 'cmd-t1-real',
+            status: 'accepted',
+            hub_session_id: 'hub-1',
+            result: { approval_id: 'ap-1', response_sent: true },
+          },
+        },
+      },
+      (u) => { approvals = u(approvals); }, () => {}, () => {},
+    );
+    expect(approvals[mapKey]?.turnId).toBe('t2');
+
+    // 3. When this client records a turn-2 attempt, the real turn-less Runner receipt confirms and clears turn 2.
+    rememberApprovalCommandAttempt('cmd-t2-real', {
+      runnerId: 'r1',
+      hubSessionId: 'hub-1',
+      approvalId: 'ap-1',
+      hostGeneration: 'g1',
+      turnId: 't2',
+    });
+    const realTurn2AcceptedCmd = {
+      command: {
+        hub_session_id: 'hub-1',
+        host_generation: 'g1',
+        client_cmd_id: 'cmd-t2-real',
+        command: { action: 'resolve_approval', approval_id: 'ap-1', approved: true },
+      },
+      receipt: { status: 'accepted', result: { approval_id: 'ap-1', response_sent: true } },
+    } as unknown as RemoteCommandRecord;
+    expect(mergeGlobalPendingApprovals({ [mapKey]: turn2 }, target, [turn2], new Map(), [realTurn2AcceptedCmd])).toHaveLength(0);
   });
 
   it('prevents stale gen-1 or turn-1 approval_resolved events and receipts from deleting a live gen-2/turn-2 approval', () => {

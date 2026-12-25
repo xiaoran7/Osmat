@@ -53,6 +53,45 @@ export function removeQuestion(
   return next;
 }
 
+export interface ApprovalCommandAttempt {
+  runnerId: string;
+  hubSessionId: string;
+  approvalId: string;
+  hostGeneration?: string;
+  turnId?: string;
+}
+
+const MAX_APPROVAL_CMD_ATTEMPTS = 256;
+const approvalCmdAttempts = new Map<string, ApprovalCommandAttempt>();
+
+export function rememberApprovalCommandAttempt(clientCmdId: string, attempt: ApprovalCommandAttempt): void {
+  if (!clientCmdId) return;
+  approvalCmdAttempts.delete(clientCmdId);
+  approvalCmdAttempts.set(clientCmdId, attempt);
+  if (approvalCmdAttempts.size > MAX_APPROVAL_CMD_ATTEMPTS) {
+    const oldest = approvalCmdAttempts.keys().next().value;
+    if (oldest !== undefined) approvalCmdAttempts.delete(oldest);
+  }
+}
+
+export function clearApprovalCommandAttempts(): void {
+  approvalCmdAttempts.clear();
+}
+
+function lookupApprovalCommandAttempt(
+  clientCmdId: unknown,
+  runnerId: string,
+  hubSessionId: string,
+  approvalId: string,
+): ApprovalCommandAttempt | undefined {
+  if (typeof clientCmdId !== 'string' || !clientCmdId) return undefined;
+  const recorded = approvalCmdAttempts.get(clientCmdId);
+  if (!recorded || recorded.approvalId !== approvalId) return undefined;
+  if (runnerId && recorded.runnerId && recorded.runnerId !== runnerId) return undefined;
+  if (hubSessionId && recorded.hubSessionId && recorded.hubSessionId !== hubSessionId) return undefined;
+  return recorded;
+}
+
 export function approvalAttemptKey(
   runnerId: string,
   a: Pick<RemotePendingApproval, 'hubSessionId' | 'approvalId' | 'hostGeneration' | 'turnId'>,
@@ -286,8 +325,9 @@ export function applyGlobalStreamFrameToInterventions(
       (typeof payload.hub_session_id === 'string' ? payload.hub_session_id : '');
     if (typeof resObj.approval_id === 'string' && receipt.status === 'accepted' && resObj.response_sent !== false) {
       const id = resObj.approval_id;
-      const generation = resObj.host_generation ?? receipt.host_generation ?? receiptBinding?.host_generation ?? payload.host_generation;
-      const turn = resObj.turn_id ?? (resObj.turn as { id?: string } | undefined)?.id ?? receipt.turn_id ?? receiptBinding?.current_turn_id;
+      const recorded = lookupApprovalCommandAttempt(receipt.client_cmd_id, frameRunner, receiptHubSid, id);
+      const generation = recorded?.hostGeneration ?? resObj.host_generation ?? receipt.host_generation ?? receiptBinding?.host_generation ?? payload.host_generation;
+      const turn = recorded?.turnId ?? resObj.turn_id ?? (resObj.turn as { id?: string } | undefined)?.id ?? receipt.turn_id ?? receiptBinding?.current_turn_id;
       setApprovals((prev) => removeApproval(prev, frameRunner, id, (a) =>
         (!receiptHubSid || a.hubSessionId === receiptHubSid) &&
         sameOptionalFence(generation, a.hostGeneration) &&
@@ -431,20 +471,23 @@ export function mergeGlobalPendingApprovals(
       if (action.action !== 'resolve_approval' || command.hub_session_id !== activeTarget.hubSessionId) continue;
       const key = interventionKey(activeTarget.runnerId, command.hub_session_id, action.approval_id);
       const app = merged.get(key);
+      if (!app || app.runnerId !== activeTarget.runnerId || app.hubSessionId !== command.hub_session_id) continue;
+      const recorded = lookupApprovalCommandAttempt(command.client_cmd_id, activeTarget.runnerId, command.hub_session_id, action.approval_id);
       const cmdGen =
+        recorded?.hostGeneration ||
         command.host_generation ||
         (receipt?.result?.binding as { host_generation?: string } | undefined)?.host_generation ||
         (receipt?.result as { host_generation?: string } | undefined)?.host_generation;
-      const cmdTurn = extractCommandTurnId(command, receipt);
-      if (
-        !app ||
-        app.runnerId !== activeTarget.runnerId ||
-        app.hubSessionId !== command.hub_session_id ||
-        !sameOptionalFence(cmdGen, app.hostGeneration) ||
-        !sameOptionalFence(cmdTurn, app.turnId)
-      ) continue;
+      const cmdTurn = recorded?.turnId || extractCommandTurnId(command, receipt);
+      if (!sameOptionalFence(cmdGen, app.hostGeneration) || !sameOptionalFence(cmdTurn, app.turnId)) continue;
       if (receipt?.status === 'accepted' && !(receipt.result && 'response_sent' in receipt.result && receipt.result.response_sent === false)) {
-        merged.delete(key);
+        // Real Runner `resolve_approval` receipts (`session_host_exec.rs`) omit `turn_id`.
+        // Defer to the authoritative snapshot when turn or generation cannot be confirmed.
+        const genConfirmed = !app.hostGeneration || Boolean(cmdGen && cmdGen === app.hostGeneration);
+        const turnConfirmed = !app.turnId || Boolean(cmdTurn && cmdTurn === app.turnId);
+        if (genConfirmed && turnConfirmed) {
+          merged.delete(key);
+        }
       } else {
         const nextStatus: 'pending' | 'failed' = !receipt || receipt.status === 'indeterminate' ? 'pending' : 'failed';
         const nextCmdId = command.client_cmd_id || undefined;
