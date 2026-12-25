@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复会话侧边栏键盘焦点管理、读屏语义与触控热区无障碍问题（`useAccessibleOverlay.ts`、`LocalSessionActions.tsx`、`SidebarAgentHubPanel.tsx`、`OsmatRemoteSidebar.tsx`、`agenthub-v263.css`、`remote-shell.css`）：抽离 `handleRovingTabKeyDown` 与 `useMenuPopoverKeyboard` 共享辅助函数；为本地会话更多操作按钮提供区分化的中英双语 `aria-label`，打开菜单后聚焦首个 `menuitem`、支持 `ArrowDown`/`ArrowUp`/`Home`/`End` 巡航并在 `Escape`/`Tab` 或返回栈关闭时归还焦点至触发按钮；内联重命名 `Enter`/`Escape` 结束时将焦点归还至 `.ah-tree-row-main`；清空搜索按钮 `.remote-search-clear` 归还焦点至搜索框，归档视图 `role="tablist"` 补齐漫游 `tabIndex` 与方向键/`Home`/`End` 切换，加载提示 `.ah-sb-loading-hint` 补齐 `role="status"`；移动端抽屉 `#osmat-remote-sidebar` 打开时将焦点移入抽屉、关闭且无其他浮层接管时归还至 `.mobile-menu-btn`；在 `@media (pointer: coarse)` 下将 `.ah-tree-sub-toggle` 与 `.remote-search-clear` 放大至 `34px x 34px`、`.ah-tree-subrow` 设为 `min-height: 36px`（零新增 `!important`），并补充 Vitest 回归测试 `apps/web/test/a11y-sidebar-focus-and-touch.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

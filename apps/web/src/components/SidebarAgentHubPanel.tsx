@@ -32,6 +32,7 @@ import { getNativeApprovalsList } from '../state/nativeApprovalStore';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
+import { handleRovingTabKeyDown } from '../utils/useAccessibleOverlay';
 import { preloadAgentHubMain } from '../utils/viewPreloader';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
 import { CdsSelect, type CdsSelectOption } from './CdsSelect';
@@ -95,8 +96,15 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     setVisibleCount(PAGE_SIZE);
     setExpandClicks(0);
   };
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const showArchived = store.sessionFilter === 'archived';
   const showPinned = store.sessionFilter === 'pinned';
+  const activeArchiveTab: 'all' | 'pinned' | 'archived' = showArchived ? 'archived' : showPinned ? 'pinned' : 'all';
+  const selectArchiveTab = (next: 'all' | 'pinned' | 'archived') => {
+    store.setSessionFilter(next);
+    setBatchSelectedKeys(new Set());
+    resetPagination();
+  };
   const [batchMode, setBatchMode] = useState<boolean>(false);
   const [batchSelectedKeys, setBatchSelectedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [expandedOverrides, setExpandedOverrides] = useState<ReadonlyMap<string, boolean>>(() => new Map());
@@ -487,6 +495,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
             <IconSearch size={13} className="ah-sb-search-icon" />
           </span>
           <input
+            ref={searchInputRef}
             type="search"
             value={searchQuery}
             onChange={(e) => {
@@ -502,7 +511,12 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
               type="button"
               className="remote-search-clear"
               aria-label={isEn ? 'Clear search' : '清空搜索'}
-              onClick={() => { setSearchQuery(''); resetPagination(); setBatchSelectedKeys(new Set()); }}
+              onClick={() => {
+                setSearchQuery('');
+                resetPagination();
+                setBatchSelectedKeys(new Set());
+                searchInputRef.current?.focus({ preventScroll: true });
+              }}
             >
               <IconClose size={11} />
             </button>
@@ -511,38 +525,47 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
 
         {/* Archive Filter & Batch Archive Bar */}
         <div className="ah-sb-archive-bar">
-          <div className="ah-sb-archive-tabs" role="tablist" aria-label={isEn ? 'Session archive view' : '会话归档视图'}>
+          <div
+            className="ah-sb-archive-tabs"
+            role="tablist"
+            aria-label={isEn ? 'Session archive view' : '会话归档视图'}
+            onKeyDown={(e) => handleRovingTabKeyDown(
+              e,
+              hasPinnedItems || showPinned ? (['all', 'pinned', 'archived'] as const) : (['all', 'archived'] as const),
+              activeArchiveTab,
+              selectArchiveTab,
+            )}
+          >
             <button
               type="button"
               role="tab"
-              aria-selected={!showArchived && !showPinned}
-              className={`ah-sb-archive-tab${!showArchived && !showPinned ? ' active' : ''}`}
-              onClick={() => {
-                store.setSessionFilter('all');
-                setBatchSelectedKeys(new Set());
-                resetPagination();
-              }}
+              tabIndex={activeArchiveTab === 'all' ? 0 : -1}
+              aria-selected={activeArchiveTab === 'all'}
+              className={`ah-sb-archive-tab${activeArchiveTab === 'all' ? ' active' : ''}`}
+              onClick={() => selectArchiveTab('all')}
             >
               <span>{t.filterAll}</span>
               <span className="tabular">{activeFiltered.length}</span>
             </button>
             {hasPinnedItems || showPinned ? (
-              <button type="button" role="tab" aria-selected={showPinned}
-                className={`ah-sb-archive-tab${showPinned ? ' active' : ''}`}
-                onClick={() => { store.setSessionFilter('pinned'); resetPagination(); setBatchSelectedKeys(new Set()); }}>
+              <button
+                type="button"
+                role="tab"
+                tabIndex={activeArchiveTab === 'pinned' ? 0 : -1}
+                aria-selected={activeArchiveTab === 'pinned'}
+                className={`ah-sb-archive-tab${activeArchiveTab === 'pinned' ? ' active' : ''}`}
+                onClick={() => selectArchiveTab('pinned')}
+              >
                 <span>{t.filterPinned}</span>
               </button>
             ) : null}
             <button
               type="button"
               role="tab"
-              aria-selected={showArchived}
-              className={`ah-sb-archive-tab${showArchived ? ' active' : ''}`}
-              onClick={() => {
-                store.setSessionFilter('archived');
-                setBatchSelectedKeys(new Set());
-                resetPagination();
-              }}
+              tabIndex={activeArchiveTab === 'archived' ? 0 : -1}
+              aria-selected={activeArchiveTab === 'archived'}
+              className={`ah-sb-archive-tab${activeArchiveTab === 'archived' ? ' active' : ''}`}
+              onClick={() => selectArchiveTab('archived')}
             >
               <span>{t.filterArchived}</span>
             </button>
@@ -632,7 +655,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
           </button>
         ) : null}
         {visibleItems.length === 0 && !showCrossSessionSearch && scopeHydrating ? (
-          <div className="ah-sb-loading-hint">
+          <div className="ah-sb-loading-hint" role="status">
             <span className="remote-session-shimmer-label">
               {isEn ? 'Loading workstation sessions…' : '正在同步工作站会话…'}
             </span>
