@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 统一 Osmat 原生与 AgentHub 远端双轨的消息操作行与行内时间戳展示（`AgentHubMessageCard.tsx`、`AgentHubMainStage.tsx`、`OsmatRemoteTimeline.tsx`、`TimelineMessageActions.tsx`、`ux-v269.css`、`messages.ts`）：在 `AgentHubMessageCard` 用户与助手分支统一复用 `MessageActionRow`（新增可选 `isEn` 与 `copyAriaLabel` 并纳入 memo 比较器），已落盘的 AgentHub 用户气泡外侧补齐复制按钮与 `MessageMoreMenu`（`sending`/`failed` 乐观发送态隐藏），透传 `isMobile` 对齐移动端紧凑折叠与 40px 触控热区；解除 AgentHub 助手底栏 `MessageMoreMenu` 对 `onRetryPrompt` 的强绑定，无重试载荷时仍可查看时间与模型元信息；开启 `showTimestamps` 时双轨同步在用户气泡顶部与非续接助手头部渲染等宽数字行内时间，并同步更新中英文设置项说明与回归测试。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。

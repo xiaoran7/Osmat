@@ -603,6 +603,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                             timestampLabel={timestampLabel || undefined}
                             showTimestamp={showTimestamps}
                             isStreaming={streaming && block === lastBlock}
+                            isMobile={isMobile}
                             isEn={isEn}
                             showReasoning={showReasoning}
                             isContinuation={isContinuationAssistant}

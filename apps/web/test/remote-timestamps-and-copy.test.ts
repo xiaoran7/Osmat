@@ -9,7 +9,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentHubMainStage } from '../src/components/AgentHubMainStage';
 import { AgentHubMessageCard, createCopyFeedbackController } from '../src/components/AgentHubMessageCard';
 import { copyTextUniversal } from '../src/components/MarkdownView';
+import { OsmatRemoteTimeline } from '../src/components/OsmatRemoteTimeline';
+import { MessageActionRow } from '../src/components/TimelineMessageActions';
 import { formatEntryTime } from '../src/components/TimelineToolGroupCard';
+import type { OsmatProductStore } from '../src/types/product';
 import { I18nProvider } from '../src/i18n/messages';
 import { foldRemoteEvents, type RemoteSessionInfo } from '../src/lib/agenthubRemoteFold';
 import { readRemoteTimestamp } from '../src/lib/remoteHistoryIds';
@@ -126,10 +129,13 @@ describe('Remote message timestamps & universal clipboard feedback', () => {
         createElement(AgentHubMainStage, { agentHub: hub, session, isMobile: false, chatPrefs: { ...DEFAULT_UI_PREFS.chat, showTimestamps } })),
     );
     const stageOn = renderStage(true);
+    const stageOff = renderStage(false);
     const escapedSec = expectedSecLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    expect(stageOn).toContain(`<div class="user-msg-time tabular">${expectedIsoLabel}</div>`);
     expect(stageOn).toContain(`<span class="tabular">${expectedSecLabel}</span>`);
     expect(stageOn.match(new RegExp(`<span class="tabular">${escapedSec}</span>`, 'g'))).toHaveLength(1);
-    expect(renderStage(false)).not.toContain(`<span class="tabular">${expectedSecLabel}</span>`);
+    expect(stageOff).not.toContain(`<div class="user-msg-time tabular">${expectedIsoLabel}</div>`);
+    expect(stageOff).not.toContain(`<span class="tabular">${expectedSecLabel}</span>`);
 
     // Card respects showTimestamp for inline header while keeping timestampLabel available for menu
     const cardShown = renderToStaticMarkup(createElement(AgentHubMessageCard, {
@@ -211,5 +217,124 @@ describe('Remote message timestamps & universal clipboard feedback', () => {
     await expect(run).resolves.toBe(false);
     await vi.advanceTimersByTimeAsync(2000);
     expect(states2).toEqual([]);
+  });
+
+  it('unifies MessageActionRow and inline timestamps across AgentHub and Osmat native timelines', () => {
+    const ts = '2026-12-22T09:15:00.000Z';
+    const expectedTime = formatEntryTime(ts);
+
+    // 1. AgentHub settled user message renders copy + overflow outside .ah-user-bubble on desktop, compact on mobile
+    const userDesktop = renderToStaticMarkup(createElement(AgentHubMessageCard, {
+      item: { id: 'u-settled', kind: 'user', text: 'Inspect logs' },
+      agent: 'codex',
+      runnerLabel: 'demo-pc',
+      timestampLabel: expectedTime,
+      showTimestamp: true,
+      isMobile: false,
+      isEn: true,
+    }));
+    const userBubble = /<div class="ah-user-bubble">([\s\S]*?)<\/div>/.exec(userDesktop);
+    expect(userBubble).not.toBeNull();
+    expect(userBubble![1]).not.toContain('msg-action-row');
+    expect(userDesktop).toContain(`<div class="user-msg-time tabular">${expectedTime}</div>`);
+    expect(userDesktop).toContain('msg-action-row is-align-end');
+    expect(userDesktop).toContain('aria-label="Copy"');
+    expect(userDesktop).toContain('aria-label="More message actions"');
+
+    const userMobile = renderToStaticMarkup(createElement(AgentHubMessageCard, {
+      item: { id: 'u-mobile', kind: 'user', text: 'Inspect logs' },
+      agent: 'codex',
+      runnerLabel: 'demo-pc',
+      timestampLabel: expectedTime,
+      showTimestamp: false,
+      isMobile: true,
+      isEn: false,
+    }));
+    expect(userMobile).not.toContain('user-msg-time');
+    expect(userMobile).toContain('msg-more-wrap');
+    expect(userMobile).toContain('aria-label="更多消息操作"');
+    expect(userMobile).not.toContain('aria-label="复制"');
+
+    // 2. Optimistic sending/failed user bubbles hide MessageActionRow
+    for (const optimisticStatus of ['sending', 'failed'] as const) {
+      const optHtml = renderToStaticMarkup(createElement(AgentHubMessageCard, {
+        item: { id: `u-${optimisticStatus}`, kind: 'user', text: 'Pending prompt' },
+        agent: 'codex',
+        runnerLabel: 'demo-pc',
+        optimisticStatus,
+        optimisticId: `opt-${optimisticStatus}`,
+      }));
+      expect(optHtml).not.toContain('msg-action-row');
+    }
+
+    // 3. AgentHub assistant footer shows MessageMoreMenu even without onRetryPrompt and suppresses duplicate continuation timestamp
+    const assistantNoRetry = renderToStaticMarkup(createElement(AgentHubMessageCard, {
+      item: { id: 'a-old', kind: 'assistant', text: 'Historical reply.' },
+      agent: 'codex',
+      runnerLabel: 'demo-pc',
+      timestampLabel: expectedTime,
+      showTimestamp: false,
+      showFooterActions: true,
+      isEn: true,
+    }));
+    expect(assistantNoRetry).not.toContain(`<span class="tabular">${expectedTime}</span>`);
+    expect(assistantNoRetry).toContain('aria-label="Copy reply"');
+    expect(assistantNoRetry).toContain('aria-label="More message actions"');
+
+    const assistantCont = renderToStaticMarkup(createElement(AgentHubMessageCard, {
+      item: { id: 'a-cont', kind: 'assistant', text: 'Follow-up block.' },
+      agent: 'codex',
+      runnerLabel: 'demo-pc',
+      timestampLabel: expectedTime,
+      showTimestamp: true,
+      isContinuation: true,
+      showFooterActions: true,
+    }));
+    expect(assistantCont).not.toContain('ah-assistant-head');
+    expect(assistantCont).not.toContain(`<span class="tabular">${expectedTime}</span>`);
+    expect(assistantCont).toContain('msg-more-wrap');
+
+    // 4. Osmat native timeline toggles inline tabular timestamps on both user and assistant messages
+    const nativeStore = {
+      activeSession: {
+        sessionId: 's-native',
+        title: 'Native Time',
+        modelId: 'm1',
+        todos: [],
+        entries: [
+          { id: 'nu1', parentId: null, timestamp: ts, kind: 'user', harnessMode: 'auto', content: 'Hello native' },
+          { id: 'na1', parentId: 'nu1', timestamp: ts, kind: 'assistant', harnessMode: 'auto', content: 'Hi there' },
+        ],
+      },
+      models: [{ id: 'm1', displayName: 'Osmat Model', provider: 'openai' }],
+      streamingRun: null,
+      findInChatOpen: false,
+      findInChatQuery: '',
+      lastRunAborted: false,
+      addQuote: () => {},
+      branchFromEntry: async () => {},
+      pushToast: () => {},
+      sendPrompt: async () => true,
+      setFindInChatOpen: () => {},
+      setFindInChatQuery: () => {},
+    } as unknown as OsmatProductStore;
+    const renderNative = (showTimestamps: boolean) => renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en', setLocale: () => {} },
+        createElement(OsmatRemoteTimeline, { store: nativeStore, isMobile: false, chatPrefs: { ...DEFAULT_UI_PREFS.chat, showTimestamps } })),
+    );
+    const nativeOn = renderNative(true);
+    const nativeOff = renderNative(false);
+    expect(nativeOn).toContain(`<div class="user-msg-time tabular">${expectedTime}</div>`);
+    expect(nativeOn).toContain(`<div class="remote-turn-tag tabular">Osmat Model · ${expectedTime}</div>`);
+    expect(nativeOff).not.toContain('user-msg-time');
+    expect(nativeOff).not.toContain('remote-turn-tag');
+    expect(nativeOff).toContain('aria-label="More message actions"');
+
+    // 5. MessageActionRow memo comparator detects isEn changes
+    const compare = (MessageActionRow as unknown as { compare?: (a: Record<string, unknown>, b: Record<string, unknown>) => boolean }).compare;
+    expect(typeof compare).toBe('function');
+    const baseProps = { content: 'hi', quoteLabel: 'User', entryId: 'e1', isEn: false };
+    expect(compare!(baseProps, { ...baseProps })).toBe(true);
+    expect(compare!(baseProps, { ...baseProps, isEn: true })).toBe(false);
   });
 });

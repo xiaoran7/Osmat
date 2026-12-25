@@ -362,6 +362,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
         : undefined;
       return (
         <div key={entry.id} data-message-id={entry.id} className="remote-user-row">
+          {timeText ? <div className="user-msg-time tabular">{timeText}</div> : null}
           {wireImages ? (
             <div className="user-msg-media-row">
               <RemoteMessageImages images={wireImages} align="user" isEn={locale === 'en'} />
@@ -464,7 +465,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     return (
       <article key={entry.id} data-message-id={entry.id} className={`remote-message assistant${isJumpHit ? ' search-hit-target' : ''}`}>
         {timeText ? (
-          <div className="remote-turn-tag">{modelName} · {timeText}</div>
+          <div className="remote-turn-tag tabular">{modelName} · {timeText}</div>
         ) : null}
         <div className="remote-message-body">
           {showInlineThinking && entry.thinking ? (
