@@ -556,18 +556,31 @@ export function mergeHelloRunners(
 /**
  * Reconciles pending approvals or questions for refreshed runners while keeping reference stability.
  */
-export function reconcileRunnerInterventions<T extends { runnerId: string }>(
+export function reconcileRunnerInterventions<T extends { runnerId: string; hostGeneration?: string }>(
   prev: Record<string, T>,
   updatedById: ReadonlyMap<string, RemoteRunnerInfo>,
   extractItems: (runner: RemoteRunnerInfo) => Array<[string, T]>,
+  opts?: { stale?: boolean; prevGenById?: ReadonlyMap<string, string> },
 ): Record<string, T> {
+  const stale = Boolean(opts?.stale);
   const next: Record<string, T> = {};
   for (const [id, item] of Object.entries(prev)) {
-    if (!updatedById.has(item.runnerId)) next[id] = item;
+    const fresh = updatedById.get(item.runnerId);
+    if (!fresh) {
+      next[id] = item;
+      continue;
+    }
+    if (!stale) continue;
+    const prevGen = opts?.prevGenById?.get(fresh.id);
+    const genChanged = Boolean(prevGen && fresh.hostGeneration && prevGen !== fresh.hostGeneration);
+    const keepPrev = genChanged
+      ? Boolean(item.hostGeneration && item.hostGeneration === fresh.hostGeneration)
+      : !(item.hostGeneration && fresh.hostGeneration && item.hostGeneration !== fresh.hostGeneration);
+    if (keepPrev) next[id] = item;
   }
   for (const fresh of updatedById.values()) {
     for (const [id, entry] of extractItems(fresh)) {
-      next[id] = entry;
+      if (!stale || !(id in next)) next[id] = entry;
     }
   }
   return stabilizeRecordMap(prev, next);

@@ -222,6 +222,7 @@ export function useAgentHubStore(params: {
         continue;
       }
       const expectedGen = runnersRef.current.find(runner => runner.id === id)?.hostGeneration ?? '';
+      const helloStartCursor = globalCursorRef.current;
       void fetchRemoteRunnerHello(id, AbortSignal.timeout(15_000), localOnly).catch(() => null).then(res => {
         if (epoch !== helloEpochRef.current) return;
         const current = runnersRef.current.find(runner => runner.id === id);
@@ -247,10 +248,11 @@ export function useAgentHubStore(params: {
           });
         }
         if (runner) {
+          const helloOpts = { stale: helloStartCursor < globalCursorRef.current, prevGenById: new Map([[id, current.hostGeneration ?? expectedGen]]) };
           setGlobalApprovals((prev) => reconcileRunnerInterventions(prev, updatedById, (fresh) =>
-            (fresh.pendingApprovals ?? []).map((app) => [interventionKey(fresh.id, app.hubSessionId, app.approvalId), { ...app, runnerId: fresh.id }])));
+            (fresh.pendingApprovals ?? []).map((app) => [interventionKey(fresh.id, app.hubSessionId, app.approvalId), { ...app, runnerId: fresh.id }]), helloOpts));
           setGlobalQuestions((prev) => reconcileRunnerInterventions(prev, updatedById, (fresh) =>
-            (fresh.pendingQuestions ?? []).map((q) => [questionKey(fresh.id, q), { ...q, runnerId: fresh.id }])));
+            (fresh.pendingQuestions ?? []).map((q) => [questionKey(fresh.id, q), { ...q, runnerId: fresh.id }]), helloOpts));
         }
       });
     }
