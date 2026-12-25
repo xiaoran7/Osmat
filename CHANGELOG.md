@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 统一工具 Schema Token 估算与会话级提示词同步：在 `@osmat/harness` 新增并导出同构 `estimateToolSchemasTokens` 供 `contextMeter`、`prepareCheckpoint` 与 `compileThreeTierSystemPrompt` 共用，在 `@osmat/protocol` 的 `CompiledSystemPrompt` 与 `CompactionPayload` 新增可选 `toolSchemaTokens` 字段（保持 `totalTokens` 仅计三层文本向后兼容，并在压缩记录中显式落盘已计入的工具 Schema Token）；在 `agent-loop.ts`、`routes-product-runtime.ts` 与 `productSseClient.ts` 传入 `toolSchemas: activeTools`（`stageCompaction` 同步传入 `tools: activeTools`）；Web 端 `ComposerContextRing` 将 `toolSchemaTokens` 纳入 `System & Tools` 并仅从 `tokensAfter` 扣除压缩记录实际落盘的 `compaction.toolSchemaTokens` 以兼容历史旧压缩记录，抽离 `useCompiledPromptSync` 在切换会话与重置网关地址时立即清空旧提示词并按序作废在途编译，在 `bootstrapped` 后无需打开提示词侧栏即可防抖水合活跃会话，并在 `productRunStreamProcessor` 为 `prompt_compiled` 增加 `ctx.sid === activeSessionIdRef.current` 守卫防止后台会话串台。
+
 ### 2026-12-25 · 合并审查批次
 
 - 修复侧边栏嵌套子代理与展开态问题：在 `nestSubagentSidebarItems` 中补齐嵌套子代理声明的多级（最深 8 层、防环去重）子孙节点合成与父会话实时状态上浮（按待审批 > 待输入 > 运行中优先级同步更新 `activeCount` 与置顶排序）；在 `deriveSubagentStatus` 中将等待态按 `runnerOnline` 门控（保留 `pendingCount > 0` 待审批）；将 `SidebarAgentHubPanel` / `SidebarSessionRow` 的展开覆写键切换为稳定的 `conversationSelectionKey(item)`，候选会话绑定后保持展开态不折叠。

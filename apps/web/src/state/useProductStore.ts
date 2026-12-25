@@ -5,7 +5,7 @@
  * - Collapsible Right Context Sidebar (`Overview`, `Review`, `Files`, `Terminal`, `Prompts`, `Devices`, `Processes`)
  * Author: Tanner
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import type {
   CompiledSystemPrompt, ExecutionPlane, FileCheckpointRecord,
   HarnessMode, ModelDescriptor, ModelStrengthProfile,
@@ -25,14 +25,15 @@ import { useSessionSearchJump } from './useSessionSearchJump';
 import { getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './productAndroidBridge';
 import {
   DEFAULT_BUILTIN_AGENTS, DEFAULT_HOST_CAPABILITIES, DEFAULT_PRODUCT_SETTINGS,
-  compileProductPrompt, fetchProductBootstrap, fetchProductSession, getActiveConnectionInfo,
+  fetchProductBootstrap, fetchProductSession, getActiveConnectionInfo,
   getStoredGatewayBaseUrl, readCachedProductBootstrap, resolveHubApiUrl,
   rollbackProductCheckpoint, sortSessionsList,
   updateProductSession, updateProductSettings,
 } from './productApiClient';
+import { useCompiledPromptSync } from './useCompiledPromptSync';
 import { fetchActiveProductRuns } from './productSseClient';
 import { resetStateForGatewaySwitch } from './productGatewaySwitch';
-import { tagCompiledPromptPreview, useProductRunActions, type SendPromptOptions } from './productRunActions';
+import { useProductRunActions, type SendPromptOptions } from './productRunActions';
 import { useProductSessionActions } from './useProductSessionActions';
 import {
   applyBootstrapModelReconciliation, applySelectedAgentChange, localComposerDefaults, readLocalMode,
@@ -131,7 +132,6 @@ export function useProductStore(options?: {
   const [requestedApproval, setPendingApproval] = useState<PendingRuntimeApproval | null>(null);
   const pendingApproval = useVisibleApprovals(requestedApproval ? [requestedApproval] : [])[0] ?? null;
   const [checkpoints, setCheckpoints] = useState<FileCheckpointRecord[]>([]);
-  const [compiledPrompt, setCompiledPrompt] = useState<CompiledSystemPrompt | null>(null);
   const [bootstrapSeq, setBootstrapSeq] = useState<number>(0);
   const { toasts, pushToast, dismissToast, pauseToast, resumeToast } = useProductToasts();
 
@@ -155,7 +155,6 @@ export function useProductStore(options?: {
   const activeRunSettledRef = useRef<Promise<void> | null>(null);
   const deletedSessionIdsRef = useRef<Set<string>>(new Set());
   const bootstrappedOnceRef = useRef<boolean>(false);
-  const promptCompileSeqRef = useRef<number>(0);
   const selectSessionSeqRef = useRef<number>(0);
   const gatewayScopeSeqRef = useRef<number>(0);
   const bootstrapSeqRef = useRef<number>(0);
@@ -166,6 +165,11 @@ export function useProductStore(options?: {
   >(async () => false);
   const reattachActiveSessionRunRef = useRef<(sessionId: string) => Promise<boolean>>(async () => false);
   const refreshCompiledPromptRef = useRef<(invalidate?: boolean, overrideLeafId?: string | null) => Promise<void>>(async () => {});
+  const setCompiledPromptRef = useRef<Dispatch<SetStateAction<CompiledSystemPrompt | null>>>(() => {});
+  const resetCompiledPromptRef = useRef<() => void>(() => {});
+  const setCompiledPromptProxy = useCallback<Dispatch<SetStateAction<CompiledSystemPrompt | null>>>((next) => {
+    setCompiledPromptRef.current(next);
+  }, []);
   const composerRef = useRef({ agentId: selectedAgentId, modelId: selectedModelId, effort: effortLevel, models });
 
   composerRef.current = { agentId: selectedAgentId, modelId: selectedModelId, effort: effortLevel, models };
@@ -180,8 +184,10 @@ export function useProductStore(options?: {
     setPendingRestoreSessionIdState(next);
   }, []);
   const setActiveSessionId = useCallback((id: string) => {
+    const changed = activeSessionIdRef.current !== id;
     activeSessionIdRef.current = id;
     setActiveSessionIdState(id);
+    if (changed) resetCompiledPromptRef.current();
     if (pendingRestoreSessionIdRef.current !== null) setPendingRestoreSessionId(null);
   }, [setPendingRestoreSessionId]);
   useEffect(() => () => { runAbortRef.current?.abort(); }, []);
@@ -228,7 +234,7 @@ export function useProductStore(options?: {
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
   } = useProductStoreAux({
     connectionMode, bootstrapSeq, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
-    setSessions, activeSessionIdRef, setCompiledPrompt, refreshCompiledPromptRef, setHostCapabilities, addQuote, pushToast,
+    setSessions, activeSessionIdRef, setCompiledPrompt: setCompiledPromptProxy, refreshCompiledPromptRef, setHostCapabilities, addQuote, pushToast,
   });
   const agents = rawAgents.length > 0 ? rawAgents : DEFAULT_BUILTIN_AGENTS;
   useEffect(() => {
@@ -393,28 +399,15 @@ export function useProductStore(options?: {
   useEffect(() => { void refreshBootstrap(); }, [refreshBootstrap]);
   useDesktopLocalHubWakeup(connectionMode, refreshBootstrap);
 
-  const refreshCompiledPrompt = useCallback(async (invalidate = false, overrideLeafId?: string | null) => {
-    const seq = ++promptCompileSeqRef.current;
-    const targetLeafId = overrideLeafId !== undefined
-      ? overrideLeafId
-      : sessionsRef.current.find((s) => s.sessionId === activeSessionId)?.activeLeafId;
-    const compiled = await compileProductPrompt({
-      sessionId: activeSessionId || undefined,
-      ...(targetLeafId !== undefined ? { activeLeafId: targetLeafId } : {}),
-      modelId: selectedModelId, strengthProfile,
-      workspacePath: selectedWorkspacePath || undefined, harnessMode, executionPlane,
-      startInstruction: settings.startInstruction, memory, skills, hostCapabilities, models, invalidate,
-    });
-    if (seq === promptCompileSeqRef.current) setCompiledPrompt(tagCompiledPromptPreview(compiled, { sessionId: activeSessionId, modelId: selectedModelId, strengthProfile, harnessMode, executionPlane, workspacePath: selectedWorkspacePath || undefined }));
-  }, [activeSessionId, selectedModelId, strengthProfile, selectedWorkspacePath, harnessMode, executionPlane, settings.startInstruction, memory, skills, hostCapabilities, models]);
-  refreshCompiledPromptRef.current = refreshCompiledPrompt;
-  useEffect(() => {
-    if ((!rightSidebarOpen || rightSidebarTab !== 'prompts') && !modals.settings) return;
-    const timer = setTimeout(() => { void refreshCompiledPrompt(false); }, 180);
-    return () => clearTimeout(timer);
-  }, [refreshCompiledPrompt, rightSidebarOpen, rightSidebarTab, modals.settings]);
-
   const activeSession = useMemo(() => sessions.find((s) => s.sessionId === activeSessionId) ?? null, [sessions, activeSessionId]);
+  const { compiledPrompt, setCompiledPrompt, promptCompileSeqRef, refreshCompiledPrompt, resetCompiledPrompt } = useCompiledPromptSync({
+    bootstrapped, activeSessionId, activeLeafId: activeSession?.activeLeafId, sessionsRef,
+    selectedModelId, strengthProfile, selectedWorkspacePath, harnessMode, executionPlane,
+    startInstruction: settings.startInstruction, memory, skills, hostCapabilities, models,
+    refreshCompiledPromptRef,
+  });
+  setCompiledPromptRef.current = setCompiledPrompt;
+  resetCompiledPromptRef.current = resetCompiledPrompt;
 
   const applySessionSelection = useCallback((id: string) => {
     setActiveSessionId(id); setActivePageState('chat'); setDrawerOpen(false);
