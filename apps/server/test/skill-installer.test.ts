@@ -3,7 +3,7 @@
  * Author: Tanner
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -148,6 +148,13 @@ describe('SkillInstaller', () => {
     expect(store.deleteSkill('report').ok).toBe(true);
     expect(existsSync(join(store.skillsDir!, 'report'))).toBe(false);
     expect(installer.origins()).toEqual([]);
+  });
+
+  it('follows a skill folder that is renamed without other changes', async () => {
+    await installer.install(REPO, commit(), ['skills/report']);
+    renameSync(join(store.skillsDir!, 'report'), join(store.skillsDir!, 'moved'));
+    await store.syncDiskSkillsIfStaleAsync(true);
+    expect(store.getSkill('report')!.directory).toBe(join(store.skillsDir!, 'moved'));
   });
 
   it('scans scripts that contain NUL bytes', async () => {
