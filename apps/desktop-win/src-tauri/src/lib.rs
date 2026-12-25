@@ -230,7 +230,7 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
     };
 
     if let Some(ref saved) = saved_placement {
-        if !window_state::apply_saved_window_placement(&win, saved) {
+        if !window_state::apply_saved_window_placement(app, &win, saved) {
             let _ = win.center();
         }
     }

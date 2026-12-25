@@ -2,8 +2,11 @@
 // Osmat — Unit tests for persisted main window placement, DPI rescaling, and flush gate
 
 use super::*;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::thread;
+
+static APPLY_GUARD_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn placement_atomic_roundtrip_and_corrupt_fallback() {
@@ -297,6 +300,7 @@ fn pending_restore_maximized_guards_events_until_ui_thread_maximize_finishes() {
 
 #[test]
 fn placement_guard_preserves_maximized_during_initial_setup_and_pending_restore() {
+    let _lock = APPLY_GUARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut tracker = PlacementTracker::default();
     let seeded = WindowPlacement {
         version: WINDOW_STATE_VERSION,
@@ -397,4 +401,159 @@ fn flush_gate_completes_on_matching_token_and_bounds_timeout() {
     assert!(!ok);
     assert!(elapsed >= Duration::from_millis(45));
     assert!(elapsed < Duration::from_millis(250));
+}
+
+#[test]
+fn cross_dpi_reapply_predicate_handles_valid_epsilon_and_invalid_scales() {
+    assert!(should_reapply_position_after_dpi_change(Some(1.0), Some(1.5)));
+    assert!(should_reapply_position_after_dpi_change(Some(2.0), Some(1.25)));
+    assert!(should_reapply_position_after_dpi_change(
+        Some(1.0),
+        Some(1.0 + 2e-6)
+    ));
+
+    assert!(!should_reapply_position_after_dpi_change(Some(1.0), Some(1.0)));
+    assert!(!should_reapply_position_after_dpi_change(
+        Some(1.0),
+        Some(1.0 + 5e-7)
+    ));
+    assert!(!should_reapply_position_after_dpi_change(None, Some(1.5)));
+    assert!(!should_reapply_position_after_dpi_change(Some(1.0), None));
+    assert!(!should_reapply_position_after_dpi_change(None, None));
+    assert!(!should_reapply_position_after_dpi_change(
+        Some(f64::NAN),
+        Some(1.5)
+    ));
+    assert!(!should_reapply_position_after_dpi_change(
+        Some(1.0),
+        Some(f64::INFINITY)
+    ));
+    assert!(!should_reapply_position_after_dpi_change(
+        Some(f64::NEG_INFINITY),
+        Some(1.5)
+    ));
+    assert!(!should_reapply_position_after_dpi_change(
+        Some(0.0),
+        Some(1.5)
+    ));
+    assert!(!should_reapply_position_after_dpi_change(
+        Some(1.0),
+        Some(-1.25)
+    ));
+}
+
+#[test]
+fn apply_placement_sequence_guards_non_maximized_events_reapplies_on_dpi_change_and_releases_guard() {
+    let _lock = APPLY_GUARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let clamped = WindowPlacement {
+        version: WINDOW_STATE_VERSION,
+        x: 1960,
+        y: 120,
+        width: 1600,
+        height: 960,
+        maximized: false,
+        scale_factor: 1.5,
+    };
+
+    let tracker = RefCell::new(PlacementTracker::default());
+    tracker.borrow_mut().seed(clamped.clone());
+
+    let scale = Cell::new(Some(1.0));
+    let calls: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    let pos_count = Cell::new(0usize);
+
+    apply_placement_sequence(
+        &clamped,
+        || scale.get(),
+        |x, y| {
+            assert!(APPLYING_SAVED_PLACEMENT.load(Ordering::SeqCst));
+            calls.borrow_mut().push(format!("pos:{x},{y}"));
+            let idx = pos_count.get();
+            pos_count.set(idx + 1);
+            if idx == 0 {
+                // Simulate cross-DPI monitor transition emitting synchronous Moved and ScaleFactorChanged
+                // on a non-maximized window while ApplyingPlacementGuard is held.
+                scale.set(Some(1.5));
+                let applying = APPLYING_SAVED_PLACEMENT.load(Ordering::SeqCst);
+                assert!(should_skip_window_event_update(applying, false, false));
+                if !should_skip_window_event_update(applying, false, false) {
+                    let _ = tracker
+                        .borrow_mut()
+                        .update(1960, 120, 1280, 820, false, false, 1.0);
+                }
+                if !should_skip_window_event_update(applying, false, false) {
+                    let _ = tracker
+                        .borrow_mut()
+                        .update(1984, 144, 1920, 1230, false, false, 1.5);
+                }
+            }
+        },
+        |w, h| {
+            assert!(APPLYING_SAVED_PLACEMENT.load(Ordering::SeqCst));
+            calls.borrow_mut().push(format!("size:{w}x{h}"));
+            let applying = APPLYING_SAVED_PLACEMENT.load(Ordering::SeqCst);
+            assert!(should_skip_window_event_update(applying, false, false));
+            if !should_skip_window_event_update(applying, false, false) {
+                let _ = tracker
+                    .borrow_mut()
+                    .update(1984, 144, w, h, false, false, 1.5);
+            }
+        },
+    );
+
+    // Guard must be released after completion.
+    assert!(!APPLYING_SAVED_PLACEMENT.load(Ordering::SeqCst));
+    assert_eq!(
+        *calls.borrow(),
+        vec![
+            "pos:1960,120".to_string(),
+            "size:1600x960".to_string(),
+            "pos:1960,120".to_string(),
+        ]
+    );
+    assert_eq!(tracker.borrow().current, Some(clamped));
+
+    // Subsequent user move/resize after guard release records normally.
+    assert!(!should_skip_window_event_update(
+        APPLYING_SAVED_PLACEMENT.load(Ordering::SeqCst),
+        false,
+        false
+    ));
+    let updated = tracker
+        .borrow_mut()
+        .update(2040, 160, 1680, 1000, false, false, 1.5)
+        .expect("normal update after guard release");
+    assert_eq!(
+        (updated.x, updated.y, updated.width, updated.height),
+        (2040, 160, 1680, 1000)
+    );
+}
+
+#[test]
+fn apply_placement_sequence_skips_reapply_when_scale_unchanged_or_invalid() {
+    let _lock = APPLY_GUARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let clamped = WindowPlacement {
+        version: WINDOW_STATE_VERSION,
+        x: 120,
+        y: 80,
+        width: 1400,
+        height: 900,
+        maximized: false,
+        scale_factor: 1.0,
+    };
+
+    for scale_value in [Some(1.0), None, Some(f64::NAN), Some(0.0)] {
+        let calls: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        apply_placement_sequence(
+            &clamped,
+            || scale_value,
+            |x, y| calls.borrow_mut().push(format!("pos:{x},{y}")),
+            |w, h| calls.borrow_mut().push(format!("size:{w}x{h}")),
+        );
+        assert!(!APPLYING_SAVED_PLACEMENT.load(Ordering::SeqCst));
+        assert_eq!(
+            *calls.borrow(),
+            vec!["pos:120,80".to_string(), "size:1400x900".to_string()]
+        );
+    }
 }
