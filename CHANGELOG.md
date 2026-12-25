@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Windows 桌面端退出期重启丢实例与退出过程误开窗/显窗竞态：`SingleInstanceServer` 新增 `shutdown()`，在 `request_app_quit()` 开头（及 `ExitRequested`/`Exit` 兜底）同步关闭 `127.0.0.1:4392` 监听并拒绝继续回复 `OSMAT_ACK`（释放全局单实例锁后再执行 `shutdown()`/`join()` 避免与 `QUIT` 回调循环等待）；`open_or_focus_main_window`、1200ms 兜底定时器与 `osmat_first_frame_ready` 在 `QUIT_REQUESTED` 置位后立即短路不再建窗或显窗，并补齐 `PENDING_RESTORE_MAXIMIZED` 事件守卫回归测试。
 - 统一工具 Schema Token 估算与会话级提示词同步：在 `@osmat/harness` 新增并导出同构 `estimateToolSchemasTokens` 供 `contextMeter`、`prepareCheckpoint` 与 `compileThreeTierSystemPrompt` 共用，在 `@osmat/protocol` 的 `CompiledSystemPrompt` 与 `CompactionPayload` 新增可选 `toolSchemaTokens` 字段（保持 `totalTokens` 仅计三层文本向后兼容，并在压缩记录中显式落盘已计入的工具 Schema Token）；在 `agent-loop.ts`、`routes-product-runtime.ts` 与 `productSseClient.ts` 传入 `toolSchemas: activeTools`（`stageCompaction` 同步传入 `tools: activeTools`）；Web 端 `ComposerContextRing` 将 `toolSchemaTokens` 纳入 `System & Tools` 并仅从 `tokensAfter` 扣除压缩记录实际落盘的 `compaction.toolSchemaTokens` 以兼容历史旧压缩记录，抽离 `useCompiledPromptSync` 在切换会话与重置网关地址时立即清空旧提示词并按序作废在途编译，在 `bootstrapped` 后无需打开提示词侧栏即可防抖水合活跃会话，并在 `productRunStreamProcessor` 为 `prompt_compiled` 增加 `ctx.sid === activeSessionIdRef.current` 守卫防止后台会话串台。
 
 ### 2026-12-25 · 合并审查批次
