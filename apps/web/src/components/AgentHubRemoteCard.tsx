@@ -10,7 +10,7 @@
 import { useMemo, useState } from 'react';
 import { useI18n } from '../i18n/messages';
 import { formatCompactTokens, type RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
-import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
+import { buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';
 import { isLiveWaitingExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { formatAgentHubBannerError } from '../lib/agenthubWorkspaceFormat';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
@@ -24,11 +24,11 @@ import { SegmentedControl } from './Primitives';
 type HubCardTab = 'insights' | 'sessions' | 'runner';
 
 export function buildRunnerDisplayLabelMap(
-  runners: ReadonlyArray<Pick<RemoteRunnerInfo, 'id' | 'deviceName'>>,
+  runners: ReadonlyArray<Pick<RemoteRunnerInfo, 'id' | 'deviceName' | 'localDirect'>>,
+  isEn = false,
+  verifiedLocalRunnerId?: string | null,
 ): Map<string, string> {
-  return buildDeviceDisplayLabelMap(
-    runners.map((runner) => ({ id: runner.id, name: runner.deviceName })),
-  );
+  return buildRunnerDeviceLabelMap(runners, isEn, verifiedLocalRunnerId);
 }
 
 export function AgentHubRemoteCard({
@@ -50,8 +50,8 @@ export function AgentHubRemoteCard({
   const onlineRunners = agentHub?.onlineRunners ?? [];
   const sessions = agentHub?.sessions ?? [];
   const runnerDisplayLabelById = useMemo(
-    () => buildRunnerDisplayLabelMap([...runners, ...onlineRunners]),
-    [runners, onlineRunners],
+    () => buildRunnerDisplayLabelMap([...runners, ...onlineRunners], isEn, agentHub?.verifiedLocalRunnerId),
+    [runners, onlineRunners, isEn, agentHub?.verifiedLocalRunnerId],
   );
   const formattedError = useMemo(
     () => (errorMsg ? formatAgentHubBannerError(errorMsg, isEn) : null),

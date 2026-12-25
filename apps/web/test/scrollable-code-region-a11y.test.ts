@@ -238,7 +238,7 @@ describe('ScrollableCodeRegion viewer migrations', () => {
     } as unknown as OsmatProductStore;
 
     const enHtml = renderWithLocale('en', createElement(CheckpointsModal, { store }));
-    expect(enHtml).toContain('class="scrollable-code-region tool-bounded-scroll"');
+    expect(enHtml).toContain('class="scrollable-code-region ah-diff-viewer mono"');
     expect(enHtml).toContain('role="region"');
     expect(enHtml).toContain('tabindex="0"');
     expect(enHtml).toContain('aria-label="Checkpoint diff for src/index.ts"');
