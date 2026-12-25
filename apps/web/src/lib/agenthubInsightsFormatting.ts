@@ -108,29 +108,54 @@ function computeRowPromptTokens(
   return input + cacheRead + cacheWrite;
 }
 
+type BreakdownRateResult =
+  | { kind: 'empty' }
+  | { kind: 'incomplete' }
+  | { kind: 'unclassified' }
+  | { kind: 'complete'; cacheRead: number; prompt: number };
+
+const TOTAL_MATCH_EPSILON = 1e-6;
+
+function totalsMatch(actual: number, expected: number): boolean {
+  return Math.abs(actual - expected) <= TOTAL_MATCH_EPSILON;
+}
+
 function computeWeightedBreakdownRate(
   rows: ReadonlyArray<RemoteUsageRankRow> | undefined,
-): { cacheRead: number; prompt: number } | null {
-  if (!Array.isArray(rows) || rows.length === 0) return null;
-  let totalRead = 0;
+  expectedInput: number,
+  expectedCacheRead: number,
+  expectedCacheWrite: number,
+): BreakdownRateResult {
+  if (!Array.isArray(rows) || rows.length === 0) return { kind: 'empty' };
+  let sumInput = 0;
+  let sumRead = 0;
+  let sumWrite = 0;
   let totalPrompt = 0;
   let hasClassified = false;
-  let hasUsableRows = false;
   for (const row of rows) {
     const safeIn = asFiniteNonNegative(row.input);
     const safeRead = asFiniteNonNegative(row.cache_read);
-    if (safeIn === null || safeRead === null) continue;
-    const safeWrite = asFiniteNonNegative(row.cache_write) ?? 0;
+    if (safeIn === null || safeRead === null) return { kind: 'incomplete' };
+    const rawWrite = row.cache_write;
+    const safeWrite = rawWrite === undefined || rawWrite === null ? 0 : asFiniteNonNegative(rawWrite);
+    if (safeWrite === null) return { kind: 'incomplete' };
+    sumInput += safeIn;
+    sumRead += safeRead;
+    sumWrite += safeWrite;
     const mode = classifyInsightsCacheAccounting(row.id, row.name, row.agent);
     if (mode !== null) hasClassified = true;
     const effectiveMode: CacheAccountingMode = mode ?? 'exclusive';
-    const prompt = computeRowPromptTokens(safeIn, safeRead, safeWrite, effectiveMode);
-    if (prompt <= 0) continue;
-    hasUsableRows = true;
-    totalRead += safeRead;
-    totalPrompt += prompt;
+    totalPrompt += computeRowPromptTokens(safeIn, safeRead, safeWrite, effectiveMode);
   }
-  return hasClassified && hasUsableRows ? { cacheRead: totalRead, prompt: totalPrompt } : null;
+  if (
+    !totalsMatch(sumInput, expectedInput) ||
+    !totalsMatch(sumRead, expectedCacheRead) ||
+    !totalsMatch(sumWrite, expectedCacheWrite)
+  ) {
+    return { kind: 'incomplete' };
+  }
+  if (!hasClassified) return { kind: 'unclassified' };
+  return { kind: 'complete', cacheRead: sumRead, prompt: totalPrompt };
 }
 
 export function formatInsightsCacheHitRate(
@@ -144,17 +169,25 @@ export function formatInsightsCacheHitRate(
   if (safeIn === null || safeRead === null) return '--';
   const safeWrite = asFiniteNonNegative(cacheWrite) ?? 0;
 
+  let hasIncompleteBreakdown = false;
   if (options?.digest?.by) {
-    const byProv = computeWeightedBreakdownRate(options.digest.by.provider);
-    if (byProv) return formatRatioPercent(byProv.cacheRead, byProv.prompt);
-    const byMod = computeWeightedBreakdownRate(options.digest.by.model);
-    if (byMod) return formatRatioPercent(byMod.cacheRead, byMod.prompt);
+    const byProv = computeWeightedBreakdownRate(options.digest.by.provider, safeIn, safeRead, safeWrite);
+    if (byProv.kind === 'complete') return formatRatioPercent(byProv.cacheRead, byProv.prompt);
+    if (byProv.kind === 'incomplete') hasIncompleteBreakdown = true;
+
+    const byMod = computeWeightedBreakdownRate(options.digest.by.model, safeIn, safeRead, safeWrite);
+    if (byMod.kind === 'complete') return formatRatioPercent(byMod.cacheRead, byMod.prompt);
+    if (byMod.kind === 'incomplete') hasIncompleteBreakdown = true;
   }
 
-  const mode: CacheAccountingMode =
+  const explicitMode =
     options?.cacheAccounting ??
-    classifyInsightsCacheAccounting(options?.provider, options?.model) ??
-    'exclusive';
-  const prompt = computeRowPromptTokens(safeIn, safeRead, safeWrite, mode);
-  return formatRatioPercent(safeRead, prompt);
+    classifyInsightsCacheAccounting(options?.provider, options?.model);
+  if (explicitMode) {
+    return formatRatioPercent(safeRead, computeRowPromptTokens(safeIn, safeRead, safeWrite, explicitMode));
+  }
+  if (hasIncompleteBreakdown) {
+    return safeRead === 0 && safeIn > 0 ? '0%' : '--';
+  }
+  return formatRatioPercent(safeRead, computeRowPromptTokens(safeIn, safeRead, safeWrite, 'exclusive'));
 }

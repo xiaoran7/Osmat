@@ -381,6 +381,72 @@ describe('Web usage unknown metrics, ledger cache reads, and scope race guards',
         }),
       }),
     ).toBe('80.0%');
+
+    // Truncated top-20 leaderboard must NOT extrapolate to global KPI (input=1000, cache_read=100 vs 20x 5/5)
+    const makeRankRow = (id: string, input: number, cacheRead: number, cacheWrite = 0) => ({
+      id,
+      name: id,
+      calls: 1,
+      input,
+      output: 10,
+      cache_read: cacheRead,
+      cache_write: cacheWrite,
+      tokens: input + 10,
+      cost: 0.01,
+      errors: 0,
+      floor_out: 0,
+      floor_ms: 0,
+      floor_n: 0,
+    });
+    const truncatedProviders = Array.from({ length: 20 }, (_, i) => makeRankRow(`openai-${i + 1}`, 5, 5));
+    expect(
+      formatInsightsCacheHitRate(1000, 100, 0, {
+        digest: makeDigest({
+          input: 1000,
+          cache_read: 100,
+          cache_write: 0,
+          by: { provider: truncatedProviders, model: [], agent: [] },
+        }),
+      }),
+    ).toBe('--');
+    const truncatedModels = Array.from({ length: 20 }, (_, i) => makeRankRow(`gpt-5-${i + 1}`, 5, 5));
+    expect(
+      formatInsightsCacheHitRate(1000, 100, 0, {
+        digest: makeDigest({
+          input: 1000,
+          cache_read: 100,
+          cache_write: 0,
+          by: { provider: [], model: truncatedModels, agent: [] },
+        }),
+      }),
+    ).toBe('--');
+    // Complete 20-row leaderboard matching top-level totals is still provably complete
+    const complete20Providers = Array.from({ length: 20 }, (_, i) => makeRankRow(`openai-${i + 1}`, 50, 40));
+    expect(
+      formatInsightsCacheHitRate(1000, 800, 0, {
+        digest: makeDigest({
+          input: 1000,
+          cache_read: 800,
+          cache_write: 0,
+          by: { provider: complete20Providers, model: [], agent: [] },
+        }),
+      }),
+    ).toBe('80.0%');
+    // Mixed complete providers (OpenAI inclusive 1000/800 + Anthropic exclusive 4000/3000) => 3800 / 8000 = 47.5%
+    expect(
+      formatInsightsCacheHitRate(5000, 3800, 0, {
+        digest: makeDigest({
+          input: 5000,
+          cache_read: 3800,
+          cache_write: 0,
+          by: {
+            provider: [makeRankRow('openai', 1000, 800, 0), makeRankRow('anthropic', 4000, 3000, 0)],
+            model: truncatedModels,
+            agent: [],
+          },
+        }),
+      }),
+    ).toBe('47.5%');
   });
 
   it('renders omitted AgentHubInsightsPanel metrics as unknown (--) and guards MagpieStageUsageTab / MagpieTelemetrySheet', async () => {
