@@ -147,6 +147,9 @@
   padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--remote-muted); cursor: pointer;
 }
 .remote-search-clear:hover { background: var(--remote-hover); color: var(--remote-ink); }
+@media (pointer: coarse) {
+  .remote-search-clear { width: 34px; height: 34px; }
+}
 
 /* Pending Hardware Approvals Queue */
 .remote-attention-queue {
