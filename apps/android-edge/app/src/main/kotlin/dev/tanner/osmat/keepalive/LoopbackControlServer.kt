@@ -391,6 +391,7 @@ class LoopbackControlServer(
         val wantsKeepAlive = "close" !in connTokens &&
             (req.httpVersion == "HTTP/1.1" || "keep-alive" in connTokens)
         val canKeepAlive = allowKeepAlive && connectionPool.activeCount < 32 && wantsKeepAlive
+        val isRemoteStream = req.path == "/v3/remote/stream" || AgentHubGatewayClient.isDesktopStream(req.method, req.path)
 
         val port = boundPort
         val hostHeader = headerValue(req.rawHeaders, "host")
@@ -468,8 +469,8 @@ class LoopbackControlServer(
             sessionAndRunRoutes.tryHandle(sock, req, safeHeaders, output, LOOPBACK_HOST, port, canKeepAlive && req.path != "/v1/runs/stream" && !req.path.endsWith("/events")) ->
                 return canKeepAlive && req.path != "/v1/runs/stream" && !req.path.endsWith("/events")
 
-            v2Routes.tryHandle(sock, req, safeHeaders, output, LOOPBACK_HOST, port, canKeepAlive && req.path != "/v3/remote/stream") ->
-                return canKeepAlive && req.path != "/v3/remote/stream"
+            v2Routes.tryHandle(sock, req, safeHeaders, output, LOOPBACK_HOST, port, canKeepAlive && !isRemoteStream) ->
+                return canKeepAlive && !isRemoteStream
 
             req.method == "GET" && req.path == "/v1/runs" -> {
                 val snapshot = synchronized(runs) { runs.values.toList() }

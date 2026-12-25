@@ -5,6 +5,7 @@
  * Author: Tanner
  */
 import { useCallback, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { useI18n, type OsmatMessageBundle } from '../i18n/messages';
 import {
   browseRemoteFsDirs,
   createRemoteFsDir,
@@ -16,21 +17,21 @@ import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { IconAlertFence, IconArrowLeft, IconCheck, IconFolder, IconPlus, IconRefresh } from './Icons';
 import { BottomSheet } from './Primitives';
 
-function requestError(error: unknown) {
-  return error instanceof Error && error.name === 'TimeoutError' ? '请求超时，请刷新目录后重试' : '网络连接失败，请稍后重试';
+function requestError(error: unknown, m: OsmatMessageBundle) {
+  return error instanceof Error && error.name === 'TimeoutError' ? m.ahFolderTimeout : m.ahFolderNetworkErr;
 }
 
-function folderError(code: string | undefined, fallback: string) {
+function folderError(code: string | undefined, fallback: string, m: OsmatMessageBundle, isEn: boolean) {
   switch (code) {
-    case 'invalid_folder_name': return '文件夹名称无效，请检查特殊字符或保留名称';
-    case 'invalid_body': return '目录请求格式不匹配，请检查网关版本';
+    case 'invalid_folder_name': return m.ahFolderInvalidName;
+    case 'invalid_body': return m.ahFolderInvalidBody;
     case 'already_exists':
-    case 'folder_already_exists': return '同名文件或目录已存在';
+    case 'folder_already_exists': return m.ahFolderAlreadyExists;
     case 'workspace_path_forbidden':
-    case 'permission_denied': return '没有权限访问该目录';
-    case 'runner_offline': return '工作站已离线，请重新连接';
-    case 'path_not_found': return '目录不存在，请刷新后重试';
-    default: return code ? `${fallback}（${code}）` : fallback;
+    case 'permission_denied': return m.ahFolderForbidden;
+    case 'runner_offline': return m.ahFolderRunnerOffline;
+    case 'path_not_found': return m.ahFolderNotFound;
+    default: return code ? (isEn ? `${fallback} (${code})` : `${fallback}（${code}）`) : fallback;
   }
 }
 
@@ -51,6 +52,8 @@ export function AgentHubRemoteFolderModal({
   onToast,
   onSelected,
 }: AgentHubRemoteFolderModalProps) {
+  const { locale, m } = useI18n();
+  const isEn = locale === 'en';
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -73,19 +76,19 @@ export function AgentHubRemoteFolderModal({
       const res = await browseRemoteFsDirs(runnerId, targetPath, request.signal);
       if (request.signal.aborted) return;
       if (!res.ok || !res.data || res.data.ok === false) {
-        setErrorMsg(folderError(res.data?.error ?? res.errorCode, '无法读取远端目录'));
+        setErrorMsg(folderError(res.data?.error ?? res.errorCode, m.ahFolderFallbackRead, m, isEn));
         return;
       }
       setListing(res.data);
     } catch (error) {
-      if (!request.signal.aborted) setErrorMsg(requestError(error));
+      if (!request.signal.aborted) setErrorMsg(requestError(error, m));
     } finally {
       if (!request.signal.aborted) {
         pending.current = null;
         setLoading(false);
       }
     }
-  }, [runnerId]);
+  }, [runnerId, m, isEn]);
 
   useLayoutEffect(() => {
     setListing(null);
@@ -108,18 +111,18 @@ export function AgentHubRemoteFolderModal({
     const cleanName = newDirName.trim();
     const current = listing?.current_path;
     if (!cleanName || !current || cleanName.includes('/') || cleanName.includes('\\') || cleanName === '.' || cleanName === '..') {
-      onToast('请输入合法的文件夹名称');
+      onToast(m.ahFolderEnterValidName);
       return;
     }
     await runAction(async (signal) => {
       const res = await createRemoteFsDir(runnerId, current, cleanName, signal);
       if (signal.aborted) return;
       if (res.ok && res.data?.ok) {
-        onToast(`已新建目录 ${cleanName}`);
+        onToast(m.ahFolderCreated(cleanName));
         setNewDirName('');
         void loadDir(res.data.created_path || current);
       } else {
-        onToast(folderError(res.data?.error ?? res.errorCode, '创建目录失败'));
+        onToast(folderError(res.data?.error ?? res.errorCode, m.ahFolderCreateFailed, m, isEn));
       }
     });
   };
@@ -134,11 +137,11 @@ export function AgentHubRemoteFolderModal({
       if (res.ok && res.data?.ok && res.data.workspace_id) {
         const displayPath = normalizeReadableWorkspacePath(res.data.display_path || current);
         const label = extractWorkspaceBasename(displayPath) || res.data.label || displayPath;
-        onToast(`已授权工作目录：${label}`);
+        onToast(m.ahFolderAuthorized(label));
         onSelected({ workspacePath: res.data.workspace_id, displayPath, label });
         onClose();
       } else {
-        onToast(folderError(res.data?.error ?? res.errorCode, '授权工作目录失败'));
+        onToast(folderError(res.data?.error ?? res.errorCode, m.ahFolderAuthorizeFailed, m, isEn));
       }
     });
   };
@@ -150,7 +153,7 @@ export function AgentHubRemoteFolderModal({
     try {
       await action(request.signal);
     } catch (error) {
-      if (!request.signal.aborted) onToast(requestError(error));
+      if (!request.signal.aborted) onToast(requestError(error, m));
     } finally {
       if (!request.signal.aborted) {
         pending.current = null;
@@ -163,8 +166,8 @@ export function AgentHubRemoteFolderModal({
     <BottomSheet
       open={open}
       onClose={onClose}
-      title={`远端目录浏览 · ${runnerLabel}`}
-      subtitle="受 Runner fs_guard 保护，选择目录后可直接在远端工作站启动新会话。"
+      title={m.ahFolderSheetTitle(runnerLabel)}
+      subtitle={m.ahFolderSheetSubtitle}
     >
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         {listing?.roots && listing.roots.length > 0 ? (
@@ -185,19 +188,19 @@ export function AgentHubRemoteFolderModal({
             onClick={() => listing?.parent_path && void loadDir(listing.parent_path)}
           >
             <IconArrowLeft size={13} />
-            <span>上一级</span>
+            <span>{m.ahFolderParent}</span>
           </button>
           <span className="mono muted-text" style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>
-            {listing?.display_path || listing?.current_path || (loading ? '加载中…' : '目录不可用')}
+            {listing?.display_path || listing?.current_path || (loading ? m.ahFolderLoadingShort : m.ahFolderUnavailable)}
           </span>
-          <button type="button" className="btn btn-compact btn-subtle" aria-label="刷新目录" disabled={loading || busy} onClick={() => void loadDir(listing?.current_path)}>
+          <button type="button" className="btn btn-compact btn-subtle" aria-label={m.ahFolderRefreshAria} disabled={loading || busy} onClick={() => void loadDir(listing?.current_path)}>
             <IconRefresh size={13} />
           </button>
         </div>
 
         {errorMsg ? (
           <div className="stat-tile" role="alert" style={{ gap: 6, minWidth: 0, overflow: 'hidden' }}>
-            <span className="pill pill-danger"><IconAlertFence size={12} /><span>目录读取受限</span></span>
+            <span className="pill pill-danger"><IconAlertFence size={12} /><span>{m.ahFolderRestrictedBadge}</span></span>
             <span className="muted-text mono" style={{ fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{errorMsg}</span>
           </div>
         ) : null}
@@ -206,7 +209,7 @@ export function AgentHubRemoteFolderModal({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 240, overflowY: 'auto' }}>
             {(listing?.entries ?? []).length === 0 ? (
               <div className="muted-text" style={{ fontSize: 12.5, padding: '12px 4px' }}>
-                {loading ? '正在读取远端目录…' : '当前目录下暂无子文件夹。'}
+                {loading ? m.ahFolderReading : m.ahFolderEmpty}
               </div>
             ) : (
               (listing?.entries ?? []).map((entry) => (
@@ -232,8 +235,8 @@ export function AgentHubRemoteFolderModal({
             type="text"
             className="field-input"
             style={{ flex: 1, minWidth: 0 }}
-            aria-label="新文件夹名称"
-            placeholder="在当前位置新建文件夹…"
+            aria-label={m.ahFolderNewAria}
+            placeholder={m.ahFolderNewPlaceholder}
             disabled={!canAct}
             value={newDirName}
             onChange={(e) => setNewDirName(e.target.value)}
@@ -246,7 +249,7 @@ export function AgentHubRemoteFolderModal({
           />
           <button type="submit" className="btn btn-compact btn-subtle" disabled={!canAct || !newDirName.trim()}>
             <IconPlus size={13} />
-            <span>新建</span>
+            <span>{m.ahFolderNewBtn}</span>
           </button>
         </form>
 
@@ -258,7 +261,7 @@ export function AgentHubRemoteFolderModal({
           onClick={() => void handleAuthorizeCurrent()}
         >
           <IconCheck size={14} />
-          <span>{busy ? '授权中…' : '选择当前目录并启动远端会话'}</span>
+          <span>{busy ? m.ahFolderAuthorizing : m.ahFolderSelectAndStart}</span>
         </button>
       </div>
     </BottomSheet>

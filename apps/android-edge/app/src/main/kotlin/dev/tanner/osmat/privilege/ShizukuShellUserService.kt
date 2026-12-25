@@ -24,6 +24,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
 import java.util.Collections
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -251,11 +252,17 @@ class ShizukuShellUserService internal constructor(
         require('/' !in rawBin && rawBin in ALLOWED_BINARIES) { "Disallowed Shizuku binary: $rawBin" }
         require(args.all { it.length <= MAX_ARG_CHARS && '\u0000' !in it }) { "Malformed argv item" }
         if (rawBin == "cmd") {
-            require(args.size >= 2) { "cmd requires a service name" }
-            if (args[1] == "package") {
-                require(args.size >= 3 && args[2] in ALLOWED_CMD_PACKAGE_OPS) {
-                    "Disallowed cmd package op: ${args.getOrNull(2)}"
-                }
+            require(args.size >= 2 && args[1] == "package") {
+                "Disallowed cmd service: ${args.getOrNull(1)}"
+            }
+            require(args.size >= 3 && args[2] in ALLOWED_CMD_PACKAGE_OPS) {
+                "Disallowed cmd package op: ${args.getOrNull(2)}"
+            }
+        }
+        if (rawBin == "dumpsys") {
+            val service = extractDumpsysService(args)
+            require(service != null && service !in SENSITIVE_DUMPSYS_SERVICES) {
+                "Disallowed dumpsys service: ${service ?: "<all/invalid>"}"
             }
         }
         return rawBin
@@ -368,6 +375,47 @@ class ShizukuShellUserService internal constructor(
             "uname",
         )
         val ALLOWED_CMD_PACKAGE_OPS: Set<String> = setOf("resolve-activity", "list", "path", "dump")
+        internal val SENSITIVE_DUMPSYS_SERVICES: Set<String> = setOf(
+            "notification",
+            "clipboard",
+            "autofill",
+            "account",
+            "credential",
+            "trust",
+            "sms",
+            "isms",
+            "telecom",
+            "iphonesubinfo",
+        )
+        private val DUMPSYS_TWO_TOKEN_FLAGS: Set<String> = setOf("-t", "-T", "--timeout", "--priority")
+        private val DUMPSYS_NO_ARG_FLAGS: Set<String> = setOf("--proto", "--pid", "--thread", "-l", "--help")
+        private val DUMPSYS_SERVICE_NAME_REGEX = Regex("""^[a-zA-Z][a-zA-Z0-9_.:/-]*$""")
+
+        internal fun extractDumpsysService(tokens: List<String>): String? {
+            var i = 1
+            while (i < tokens.size) {
+                val tok = tokens[i]
+                when {
+                    tok == "--" -> {
+                        val candidate = tokens.getOrNull(i + 1) ?: return null
+                        return candidate.takeIf { DUMPSYS_SERVICE_NAME_REGEX.matches(it) }?.lowercase(Locale.US)
+                    }
+                    tok in DUMPSYS_TWO_TOKEN_FLAGS -> {
+                        if (i + 1 >= tokens.size) return null
+                        i += 2
+                    }
+                    tok in DUMPSYS_NO_ARG_FLAGS ||
+                        tok.startsWith("--priority=") ||
+                        tok.startsWith("--timeout=") ||
+                        ((tok.startsWith("-t") || tok.startsWith("-T")) &&
+                            tok.length > 2 &&
+                            tok.substring(2).all { it.isDigit() }) -> i += 1
+                    tok.startsWith("-") -> return null
+                    else -> return tok.takeIf { DUMPSYS_SERVICE_NAME_REGEX.matches(it) }?.lowercase(Locale.US)
+                }
+            }
+            return null
+        }
 
         internal fun resolveExpectedOwnerUid(context: Context): Int? = runCatching {
             context.packageManager.getApplicationInfo(OSMAT_PACKAGE_NAME, 0).uid.takeIf { it > 0 }
