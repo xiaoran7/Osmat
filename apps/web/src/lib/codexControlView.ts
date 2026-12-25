@@ -7,7 +7,6 @@ import { idleCodexBinding, isIdleState } from './codexTakeover';
 import { transitionControlFsm, type AgentHubControlPhase } from '../state/agentHubFsm';
 import {
   isActiveSessionState,
-  reconcileSessionSnapshot,
   resolveEffectiveBindingStateAtMs,
 } from '../state/sessionStateFence';
 
@@ -221,12 +220,6 @@ export function syncControlPhaseForSession(
     releasingControl,
   });
 }
-
-/**
- * Preserves binding timestamp fencing while keeping `incoming.desktopActive` intact
- * for snapshots taken at or after the last observed binding state update.
- */
-export const stabilizeSessionBinding = reconcileSessionSnapshot;
 
 /**
  * Pure selector deriving Codex desktop occupancy, control strip status note,

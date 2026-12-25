@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { dispatchRemoteCommand, fetchRemoteSessionDetail, formatRemoteErrorCode } from '../src/lib/agenthubRemoteClient';
-import { executeUnknownOutcomeRetry, isUnknownOutcomeError } from '../src/lib/remoteCommandRetry';
+import {
+  executeUnknownOutcomeRetry,
+  isUnknownOutcomeError,
+  resolveRemoteCommandRetryStatus,
+} from '../src/lib/remoteCommandRetry';
 import { applyPromptReceipt, type OptimisticRemotePrompt } from '../src/state/agentHubFsm';
 
 describe('executeUnknownOutcomeRetry idempotency and terminal_failure ID rotation', () => {
@@ -187,6 +191,139 @@ describe('executeUnknownOutcomeRetry idempotency and terminal_failure ID rotatio
     expect(terminalPrompts[0]).toMatchObject({
       status: 'failed',
       clientCmdId: 'cmd_ind_1',
+      errorCode: 'turn_changed',
+      retryCommand: undefined,
+    });
+  });
+
+  it('preserves unknown-outcome state on not_found (truncated 200-command detail history) + 503 runner_offline until a same-ID terminal receipt or recovery arrives', async () => {
+    const command = { action: 'send_prompt', text: '截断历史后重试', acquire_control: true };
+    const truncatedHistory = Array.from({ length: 200 }, (_, idx) => ({
+      command: {
+        client_cmd_id: `cmd_recent_${idx}`,
+        hub_session_id: 'hub_trunc',
+        host_generation: 'g1',
+        command: { action: 'send_prompt', text: `recent ${idx}` },
+      },
+      receipt: { client_cmd_id: `cmd_recent_${idx}`, status: 'succeeded' },
+    }));
+    expect(resolveRemoteCommandRetryStatus({ commands: truncatedHistory }, 'cmd_orig_truncated', 'hub_trunc')).toEqual({
+      action: 'resend',
+      reason: 'not_found',
+    });
+
+    const makePrompt = (id: string): OptimisticRemotePrompt => ({
+      id,
+      runnerId: 'pc',
+      hubSessionId: 'hub_trunc',
+      text: '截断历史后重试',
+      clientCmdId: 'cmd_orig_truncated',
+      createdAt: 100,
+      status: 'failed',
+      errorCode: 'command_outcome_unknown',
+      errorMessage: '未收到工作站回执，请核对会话。重试将沿用原指令。',
+      retryCommand: { hostGeneration: 'g1', command },
+    });
+
+    let prompts = [makePrompt('opt_trunc_1')];
+    const toasts: string[] = [];
+    const postedCmdIds: string[] = [];
+    let runnerOnline = false;
+
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { client_cmd_id: string };
+        postedCmdIds.push(body.client_cmd_id);
+        if (!runnerOnline) {
+          return Response.json({ error: 'runner_offline', message: '工作站已离线' }, { status: 503 });
+        }
+        return Response.json({
+          receipt: {
+            client_cmd_id: body.client_cmd_id,
+            status: 'accepted',
+            result: { turn: { id: 'turn_trunc_dedup' } },
+          },
+        });
+      }
+      return Response.json({ binding: null, cursor: 250, commands: truncatedHistory });
+    }));
+
+    // Retry #1: detail succeeds with 200 newer commands (not_found), POST gets 503 runner_offline without terminal receipt
+    const firstOutcome = await executeUnknownOutcomeRetry({
+      prompt: prompts[0]!,
+      currentHostGeneration: 'g2',
+      inFlightIds: new Set(),
+      setOptimisticPrompts: (u) => { prompts = u(prompts); },
+      refreshActiveHistory: async () => {},
+      onToast: (msg) => toasts.push(msg),
+      fetchDetail: fetchRemoteSessionDetail,
+      dispatchCommand: dispatchRemoteCommand,
+    });
+
+    const expectedOfflineMsg = formatRemoteErrorCode('runner_offline');
+    expect(firstOutcome).toBe('resent_failed');
+    expect(postedCmdIds).toEqual(['cmd_orig_truncated']);
+    expect(toasts).toEqual([expectedOfflineMsg]);
+    expect(isUnknownOutcomeError(prompts[0]?.errorCode)).toBe(true);
+    expect(prompts[0]).toMatchObject({
+      status: 'failed',
+      clientCmdId: 'cmd_orig_truncated',
+      errorCode: 'command_outcome_unknown',
+      errorMessage: expectedOfflineMsg,
+      retryCommand: { hostGeneration: 'g2', command },
+    });
+
+    // Retry #2 after runner recovers: still routes through unknown-outcome retry with the original clientCmdId
+    runnerOnline = true;
+    const secondOutcome = await executeUnknownOutcomeRetry({
+      prompt: prompts[0]!,
+      currentHostGeneration: 'g2',
+      inFlightIds: new Set(),
+      setOptimisticPrompts: (u) => { prompts = u(prompts); },
+      refreshActiveHistory: async () => {},
+      fetchDetail: fetchRemoteSessionDetail,
+      dispatchCommand: dispatchRemoteCommand,
+    });
+
+    expect(secondOutcome).toBe('resent_ok');
+    expect(postedCmdIds).toEqual(['cmd_orig_truncated', 'cmd_orig_truncated']);
+    expect(prompts[0]).toMatchObject({
+      status: 'sent',
+      clientCmdId: 'cmd_orig_truncated',
+      turnId: 'turn_trunc_dedup',
+      errorCode: undefined,
+      retryCommand: undefined,
+    });
+
+    // Same-ID terminal receipt on a not_found resend clears unknown-outcome state
+    let terminalPrompts = [makePrompt('opt_trunc_term')];
+    const terminalOutcome = await executeUnknownOutcomeRetry({
+      prompt: terminalPrompts[0]!,
+      currentHostGeneration: 'g2',
+      inFlightIds: new Set(),
+      setOptimisticPrompts: (u) => { terminalPrompts = u(terminalPrompts); },
+      refreshActiveHistory: async () => {},
+      fetchDetail: async () => ({
+        ok: true,
+        status: 200,
+        data: { binding: null, cursor: 250, commands: truncatedHistory },
+      }),
+      dispatchCommand: async () => ({
+        ok: false,
+        status: 200,
+        data: { receipt: { client_cmd_id: 'cmd_orig_truncated', status: 'rejected', code: 'turn_changed' } },
+        errorCode: 'turn_changed',
+        errorMessage: '当前回合已变更',
+        outcome: 'failed' as const,
+        clientCmdId: 'cmd_orig_truncated',
+      }),
+    });
+
+    expect(terminalOutcome).toBe('resent_failed');
+    expect(isUnknownOutcomeError(terminalPrompts[0]?.errorCode)).toBe(false);
+    expect(terminalPrompts[0]).toMatchObject({
+      status: 'failed',
+      clientCmdId: 'cmd_orig_truncated',
       errorCode: 'turn_changed',
       retryCommand: undefined,
     });

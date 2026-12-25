@@ -143,8 +143,28 @@ export type RemoteCommandRetryDecision =
   | { action: 'reconcile'; reason: 'in_flight' | 'committed'; status: string; turnId?: string }
   | { action: 'resend'; reason: 'detail_unavailable' | 'not_found' | 'terminal_failure' | 'indeterminate'; status?: string; errorCode?: string };
 
-export function retainUnreconciled(prompts: OptimisticRemotePrompt[]): OptimisticRemotePrompt[] {
-  return prompts.filter((prompt, index) => index >= prompts.length - 15 || prompt.status !== 'sent' || !prompt.turnId);
+export function retainUnreconciled(prompts: OptimisticRemotePrompt[], excludeId?: string): OptimisticRemotePrompt[] {
+  return prompts.filter(
+    (prompt, index) =>
+      prompt.id !== excludeId && (index >= prompts.length - 15 || prompt.status !== 'sent' || !prompt.turnId),
+  );
+}
+
+export function getSendPromptBlockReason(
+  executionState: string | undefined,
+  hostGen: string,
+  sessionLocked: boolean,
+): string | null {
+  if (executionState === 'releasing_control') {
+    return '会话正在释放控制权，请稍候重试';
+  }
+  if (!hostGen) {
+    return '该 Runner 尚未就绪（缺少 host_generation），请稍候自动同步';
+  }
+  if (sessionLocked) {
+    return '当前会话正在发送指令，请稍候重试';
+  }
+  return null;
 }
 
 export function canApplyTurnStart(
@@ -586,7 +606,9 @@ export async function executeUnknownOutcomeRetry(
     }
 
     const unreconciledPriorAttempt =
-      decision.reason === 'detail_unavailable' || decision.reason === 'indeterminate';
+      decision.reason === 'detail_unavailable' ||
+      decision.reason === 'indeterminate' ||
+      decision.reason === 'not_found';
     if (decision.reason === 'terminal_failure') {
       activeClientCmdId = makeCmdId();
       setOptimisticPrompts((prev) =>
