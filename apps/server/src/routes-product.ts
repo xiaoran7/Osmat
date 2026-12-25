@@ -109,13 +109,8 @@ function getBuiltinOsmatAgent(): EmbeddedAgentDescriptor {
   };
 }
 
-function buildBootstrapDynamicHash(
-  discovery: { errorCode?: string; endpoint?: string; models: ReadonlyArray<{ id: string }> },
-  hostCapabilities: { gitBranch?: string },
-  workspaces: ReadonlyArray<WorkspaceDirectoryEntry>,
-): string {
-  const modelSig = discovery.models.map((m) => m.id).join('\x1f');
-  const wsSig = workspaces
+function buildBootstrapWorkspacesSig(workspaces: ReadonlyArray<WorkspaceDirectoryEntry>): string {
+  return workspaces
     .map((w) => [
       w.id,
       w.path,
@@ -129,10 +124,6 @@ function buildBootstrapDynamicHash(
       w.gitLastCommitHash ?? '',
     ].join('\x1f'))
     .join('\x1e');
-  return createHash('sha256')
-    .update(`${discovery.errorCode ?? ''}\0${discovery.endpoint ?? ''}\0${hostCapabilities.gitBranch ?? ''}\0${modelSig}\0${wsSig}`)
-    .digest('hex')
-    .slice(0, 16);
 }
 
 export async function handleOsmatProductRoute(
@@ -167,7 +158,12 @@ export async function handleOsmatProductRoute(
       options.workspaceBrowser ? options.workspaceBrowser.listWorkspaces(forceRefresh) : Promise.resolve([]),
       productStore.syncDiskSkillsIfStaleAsync(forceRefresh),
     ]);
-    const dynHash = buildBootstrapDynamicHash(discovery, hostCapabilities, workspaces);
+    const wsSig = buildBootstrapWorkspacesSig(workspaces);
+    const modelsSig = discovery.models.map((m) => m.id).join('|');
+    const dynHash = createHash('sha256')
+      .update(`${discovery.errorCode ?? ''}\0${discovery.endpoint ?? ''}\0${modelsSig}\0${hostCapabilities.gitBranch ?? ''}\0${wsSig}`)
+      .digest('hex')
+      .slice(0, 16);
     const { cache, bootNonce } = getProductResponseCache(productStore);
     const etag = `W/"b-${bootNonce}-${productStore.getRevision()}-${store.getRevision()}-${summaryMode ? 1 : 0}-${includeArchived ? 1 : 0}-${fastMode ? 1 : 0}-${discovery.connected ? 1 : 0}-${discovery.discoveredCount}-${hostCapabilities.gitDirtyCount ?? 0}-${hostCapabilities.adbDevicesCount ?? 0}-${hostCapabilities.desktopDriverAvailable ? 1 : 0}-${dynHash}"`;
     const cacheKey = `bootstrap:${productStore.dataDir ?? 'mem'}:${includeArchived ? 1 : 0}:${summaryMode ? 1 : 0}:${fastMode ? 1 : 0}`;
