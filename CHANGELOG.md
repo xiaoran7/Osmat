@@ -8,6 +8,11 @@
 
 - 修复 Android 活跃会话处于前台且设备为静音/振动/零音量/勿扰或 1500 ms 提示音防抖态时，审批提醒将 `playAlertSound` 返回 `false` 误判为投递失败并清空审批去重导致轮询持续 `RETRY`、切后台后补发重复横幅的问题：`OsmatWorkOverlayManager.handlePolledApproval` 与 `AgentHubFcmPayloadHandler.handleIncoming` 在前台会话命中时继续尽力调用提示音并将该次审批视为已处理（`delivered = true`），保留后台通知投递失败时的去重回滚与重试路径，并补充 JVM 回归测试。
 
+### 2026-12-25 · 同步 AgentHub 2.8.81
+
+- `vendor/agenthub` 升级到上游 `65c675a6`（`2.8.81`）：随包 Runner 新增 Windows 桌面 H.264 推流（DXGI 截屏、码率与分辨率自适应、输入执行回执），配合新版网关后远程操控不再逐帧拉取 JPEG；同时带入上游 `2.8.80`、`2.8.81` 的会话与状态修复，以及单窗口截图卡住时无法松键或断开、重发冲突命令拒绝回执时断线的修复。Osmat 独有的 Codex 控制注入、命令输出合并和会话分段识别均保留。
+- 适配新版共享核心：历史消息按原始 ID 与实时更新合并，界面 ID 仍带会话前缀，时间与耗时不受影响，重复 ID 的消息各自显示正确时间（`apps/web/src/lib/agenthubRemoteFold.ts`、`remoteHistoryIds.ts`）；会话 ID 缺失或为空的回执或回合结束事件仍会触发历史核对（`apps/web/src/lib/remoteStreamGuard.ts`、`apps/web/src/state/agentHubPreload.ts`）。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
@@ -15,6 +20,13 @@
 - **长任务连续性与远程桌面推流（`#424`、`#431`、`#432`）**：借鉴 Alma 补齐宣布步骤续行、流中断自动续接与压缩结转清单（无 `node:*`/DOM 耦合）；打通桌面服务/Android 回环/Web 端 H.264 桌面画面推流与自动重连（含来源校验、慢消费者背压、首帧输入门控、配置串行合并与 `input_result` 回执防丢草稿，旧端自动优雅回退 JPEG）。
 
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
+
+### 2026-12-25 · 常驻助手
+
+- 设置里的"执行器、跨端与插件"新增"常驻助手"：每个助手有自己的设定、对话和 `MEMORY.md`，`USER.md` 与其他会话共用。模型和工作区以它的对话为准。
+- 可以重开对话，设定、记忆、运行模式和定时任务会跟过去，旧对话保留为普通会话；"始终允许"的工具授权不带走。旧对话已被删除时，定时任务会跟过去但先停用，由用户重新开启。删除助手会删掉它的记忆并停用它的定时任务，对话保留。助手运行时不能忘掉记忆，避免旧内容被写回。
+- 在助手的对话里新建定时任务，默认在这个对话里运行。
+- 新增 `/v1/bots` 接口；定时任务、团队、看板和助手的服务统一由 `createAutomation` 创建。
 
 ### 2026-12-25 · 任务看板
 

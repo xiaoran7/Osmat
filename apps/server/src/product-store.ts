@@ -35,7 +35,7 @@ import {
   cloneEntry, cloneSession, derivePreview, formatSessionExportMarkdown,
   maskSecretKey, mergeSeedSkills, normalizeProductSettings, searchHotSessionsInMemory, sessionToSummaryRow,
   stripCheckpointBlobs, summaryRowToSession, toPublicProductSettings,
-  type ActiveRunController, type ActiveRunSummary, type CreateSessionInput, type PendingRunApprovalState,
+  type ActiveRunController, type ActiveRunSummary, type CreateSessionInput, type PendingRunApprovalState, type SessionRunSettings,
   type PersistentChatSessionSummary, type ProductSettings, type ProductStoreOptions,
   type PublicProductSettings, type UpdateSessionPatch,
 } from './product-store-helpers.js';
@@ -372,6 +372,14 @@ export class ProductStore {
   /** Zero-copy scalar accessor for hot paths that only inspect session workspace/metadata. */
   getSessionWorkspacePath(id: string): string | undefined {
     return this.sessionMeta.get(id.trim())?.workspacePath;
+  }
+
+  /** Null for an unknown conversation; never loads its entries. */
+  getSessionRunSettings(id: string): SessionRunSettings | null {
+    const meta = this.sessionMeta.get(id.trim());
+    if (!meta) return null;
+    const { modelId, workspacePath, agentId, strengthProfile, effort, harnessMode, executionPlane } = meta;
+    return { modelId, workspacePath, agentId, strengthProfile, effort, harnessMode, executionPlane };
   }
 
   /** Undefined for an unknown conversation; never loads its entries. */

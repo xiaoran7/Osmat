@@ -92,6 +92,14 @@ export class ScheduleService {
     if (running?.runId) this.host.abort(running.runId);
   }
 
+  /** Points tasks that continue `from` at another conversation, or switches them off when there is none. */
+  retarget(from: string, to: string | null): void {
+    const tasks = this.tasks.filter((task) => task.sessionId === from);
+    if (tasks.length === 0) return;
+    for (const task of tasks) Object.assign(task, to ? { sessionId: to } : { enabled: false, nextRunAt: null });
+    this.commit();
+  }
+
   runNow(id: string): ScheduleRunRecord {
     const task = this.require(id);
     if (this.active.has(id)) throw new ScheduleError('这个任务正在运行。');
