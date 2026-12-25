@@ -8,6 +8,14 @@
 import type { ArbiterConflictCode, CollabDispatchMode, WriteScopeSpec } from '@osmat/protocol';
 import { evaluateGitCommandPolicy, parseGitInvocation } from './collab-git-parser.js';
 import {
+  collectShellStdinScripts,
+  inspectScriptInterpreterStdin,
+  NODE_WRITE_RE,
+  PERL_RUBY_WRITE_RE,
+  PYTHON_WRITE_RE,
+  SHELL_INTERPRETERS,
+} from './collab-shell-stdin.js';
+import {
   applyCwdTarget,
   foldCwdTargets,
   joinRelativePrefix,
@@ -15,7 +23,6 @@ import {
   tokenizeSegments,
   unwrapCommand,
   type CwdState,
-  type ParsedSegment,
 } from './collab-shell-tokenizer.js';
 import {
   extractWindowsCdTarget,
@@ -42,20 +49,6 @@ export type ScopeEvaluator = (
 const MAX_NESTED_DEPTH = 3;
 const NO_MUTATION: MutationExtraction = { mutating: false, rule: '', targets: [] };
 const SAFE_NULL_DEVICES = new Set(['/dev/null', 'nul', 'null', '$null']);
-const SHELL_INTERPRETERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ash', 'ksh', 'mksh']);
-const NODE_WRITE_RE =
-  /\b(?:writeFile|writeFileSync|appendFile|appendFileSync|rmSync|unlink|unlinkSync|rename|renameSync|mkdir|mkdirSync|copyFile|copyFileSync|cpSync|truncate|truncateSync|chmod|chmodSync|chown|chownSync|symlink|symlinkSync|link|linkSync|createWriteStream|openSync)\b|\bfs\s*\.\s*(?:promises\s*\.\s*)?(?:write|append|rm|unlink|rename|mkdir|copy|cp|truncate|chmod|chown|symlink|link|open|createWriteStream)/i;
-const PYTHON_WRITE_RE =
-  /\b(?:open\s*\([^)]*['"][^'"]*[wax+]|write_text|write_bytes|(?:os|pathlib)\.(?:remove|unlink|rename|replace|mkdir|makedirs|rmdir|chmod|chown|truncate|symlink|link)|shutil\.(?:copy|copy2|copyfile|copytree|move|rmtree)|\.unlink\s*\(|\.write\s*\(|\.mkdir\s*\(|\.rmdir\s*\(|\.rename\s*\(|\.replace\s*\(|\.touch\s*\()/i;
-const PERL_RUBY_WRITE_RE =
-  /\b(?:open\s*\([^)]*[>]|unlink|rename|mkdir|rmdir|File\.write|File\.open\s*\([^)]*['"][wax+]|File\.delete|FileUtils\.)/i;
-const SCRIPT_INTERPRETER_WRITE_RES: Record<string, RegExp> = {
-  node: NODE_WRITE_RE,
-  python: PYTHON_WRITE_RE,
-  python3: PYTHON_WRITE_RE,
-  perl: PERL_RUBY_WRITE_RE,
-  ruby: PERL_RUBY_WRITE_RE,
-};
 
 const POSITIONAL_MUTATORS: Record<string, ReadonlySet<string>> = {
   rm: new Set(),
@@ -116,7 +109,12 @@ function collectPositional(
   return { pos, targetDir, flags };
 }
 
-function inspectCommandMutation(cmd: string, args: ShellToken[], viaXargs: boolean): MutationExtraction {
+function inspectCommandMutation(
+  cmd: string,
+  args: ShellToken[],
+  viaXargs: boolean,
+  xargsReplaceStr?: string,
+): MutationExtraction {
   const win = inspectWindowsCommandMutation(cmd, args, viaXargs);
   if (win) return win;
 
@@ -145,13 +143,34 @@ function inspectCommandMutation(cmd: string, args: ShellToken[], viaXargs: boole
     return { mutating: false, rule: 'inline_eval', targets: [], nestedScript: script };
   }
 
+  if (cmd === 'trap') {
+    let idx = 0;
+    while (idx < args.length && (args[idx]!.value === '-p' || args[idx]!.value === '-l')) idx += 1;
+    if (args[idx]?.value === '--') idx += 1;
+    const rest = args.slice(idx);
+    if (rest.length < 2) return NO_MUTATION;
+    const actionTok = rest[0]!;
+    if (actionTok.value === '-' || !actionTok.value.trim()) return NO_MUTATION;
+    if (viaXargs || actionTok.dynamic) {
+      return {
+        ...makeMutation('inline_trap', [], 'trap uses dynamic script expansion.'),
+        nestedScript: actionTok.value,
+      };
+    }
+    return { mutating: false, rule: 'inline_trap', targets: [], nestedScript: actionTok.value };
+  }
+
   if (SHELL_INTERPRETERS.has(cmd)) {
     for (let i = 0; i < args.length; i += 1) {
       const v = args[i]!.value;
       if (v === '-c' || /^-[a-zA-Z]*c$/.test(v)) {
         const scriptTok = args[i + 1];
         if (!scriptTok) return makeMutation('inline_shell', [], `${cmd} -c missing script argument.`);
-        if (scriptTok.dynamic && (!scriptTok.quoted || /^\s*\$/.test(scriptTok.value))) {
+        const hasXargsSub = Boolean(xargsReplaceStr && scriptTok.value.includes(xargsReplaceStr));
+        const hasDynamicCmd =
+          scriptTok.dynamic &&
+          (!scriptTok.quoted || /^\s*\$/.test(scriptTok.value) || scriptTok.value.includes('$(') || scriptTok.value.includes('`'));
+        if (hasXargsSub || hasDynamicCmd) {
           return makeMutation('inline_shell', [], `${cmd} -c uses dynamic script expansion.`);
         }
         return { mutating: false, rule: 'inline_shell', targets: [], nestedScript: scriptTok.value };
@@ -321,132 +340,6 @@ function validateScopedTargets(
   return { blocked: false };
 }
 
-function extractStaticStdoutScripts(seg: ParsedSegment | undefined): { scripts: string[]; opaque: boolean } {
-  if (!seg) return { scripts: [], opaque: true };
-  const up = unwrapCommand(seg.tokens);
-  if (!up) return { scripts: [], opaque: true };
-  if (up.cmd === 'cat') {
-    const hasFileArg = up.args.some((t) => t.value !== '-' && !t.value.startsWith('-'));
-    const scripts = [...seg.heredocs.map((h) => h.body), ...seg.hereStrings.map((t) => t.value)];
-    const opaque = hasFileArg || scripts.length === 0 || seg.hereStrings.some((t) => t.dynamic);
-    return { scripts, opaque };
-  }
-  if (up.cmd === 'echo') {
-    let idx = 0;
-    while (idx < up.args.length && /^-[neE]+$/.test(up.args[idx]!.value)) idx += 1;
-    const rest = up.args.slice(idx);
-    return { scripts: [rest.map((t) => t.value).join(' ')], opaque: rest.some((t) => t.dynamic) };
-  }
-  if (up.cmd === 'printf') {
-    const rest = up.args[0]?.value === '--' ? up.args.slice(1) : up.args;
-    if (rest.length === 0) return { scripts: [], opaque: false };
-    const opaque = rest.some((t) => t.dynamic);
-    if (rest.length >= 2 && /^%s(?:\\n|\n)?$/.test(rest[0]!.value)) {
-      return { scripts: [rest.slice(1).map((t) => t.value).join('\n')], opaque };
-    }
-    return { scripts: [rest.map((t) => t.value).join(' ')], opaque };
-  }
-  return { scripts: [], opaque: true };
-}
-
-function collectShellStdinScripts(
-  seg: ParsedSegment,
-  prevSeg: ParsedSegment | undefined,
-  cmd: string,
-  hasInlineScript: boolean,
-): { scripts: string[]; opaque: boolean } {
-  const isShell = SHELL_INTERPRETERS.has(cmd);
-  const isSource = cmd === 'source' || cmd === '.';
-  if (!isShell && !isSource) return { scripts: [], opaque: false };
-
-  const scripts: string[] = [];
-  let opaque = false;
-
-  if (isShell && !hasInlineScript) {
-    for (const hd of seg.heredocs) scripts.push(hd.body);
-    for (const hs of seg.hereStrings) {
-      scripts.push(hs.value);
-      if (hs.dynamic) opaque = true;
-    }
-    if (seg.prevOp === '|') {
-      const piped = extractStaticStdoutScripts(prevSeg);
-      scripts.push(...piped.scripts);
-      if (piped.opaque) opaque = true;
-    }
-  }
-
-  for (const ps of seg.processSubs) {
-    const subTok = tokenizeSegments(ps);
-    if (subTok.unclosedQuote || subTok.segments.length !== 1) {
-      opaque = true;
-    } else {
-      const extracted = extractStaticStdoutScripts(subTok.segments[0]);
-      scripts.push(...extracted.scripts);
-      if (extracted.opaque) opaque = true;
-    }
-  }
-
-  return { scripts, opaque };
-}
-
-function scriptInterpreterReadsStdin(cmd: string, args: ShellToken[]): boolean {
-  const valueFlags =
-    cmd === 'node'
-      ? new Set(['-e', '--eval', '-p', '--print', '-r', '--require', '--import', '--loader', '-C', '--conditions', '--env-file'])
-      : cmd === 'ruby'
-        ? new Set(['-e', '-I', '-r', '-C', '-E', '-K', '-F'])
-        : cmd === 'perl'
-          ? new Set(['-e', '-E', '-I', '-M', '-m', '-f'])
-          : new Set(['-c', '-m', '-W', '-X']);
-  let endOpts = false;
-  for (let i = 0; i < args.length; i += 1) {
-    const v = args[i]!.value;
-    if (!endOpts && v === '--') {
-      endOpts = true;
-      continue;
-    }
-    if (!endOpts && v.startsWith('-') && v.length > 1) {
-      if (
-        (cmd === 'node' &&
-          (v === '-e' || v === '--eval' || v === '-p' || v === '--print' || v.startsWith('--eval=') || v.startsWith('--print='))) ||
-        ((cmd === 'python' || cmd === 'python3') && (v === '-c' || v === '-m')) ||
-        (cmd === 'ruby' && v === '-e') ||
-        (cmd === 'perl' && (v === '-e' || v === '-E' || /^-[a-zA-Z]*[eE]$/.test(v)))
-      ) {
-        return false;
-      }
-      if (valueFlags.has(v) && i + 1 < args.length) i += 1;
-      continue;
-    }
-    if (v !== '-') return false;
-  }
-  return true;
-}
-
-function inspectScriptInterpreterStdin(
-  seg: ParsedSegment,
-  prevSeg: ParsedSegment | undefined,
-  cmd: string,
-  args: ShellToken[],
-): MutationExtraction | null {
-  const re = SCRIPT_INTERPRETER_WRITE_RES[cmd];
-  if (!re || !scriptInterpreterReadsStdin(cmd, args)) return null;
-  const scripts: string[] = [...seg.heredocs.map((h) => h.body), ...seg.hereStrings.map((t) => t.value)];
-  if (seg.prevOp === '|') {
-    scripts.push(...extractStaticStdoutScripts(prevSeg).scripts);
-  }
-  for (const ps of seg.processSubs) {
-    const subTok = tokenizeSegments(ps);
-    if (!subTok.unclosedQuote && subTok.segments.length === 1) {
-      scripts.push(...extractStaticStdoutScripts(subTok.segments[0]).scripts);
-    }
-  }
-  if (scripts.some((s) => re.test(s))) {
-    return makeMutation('inline_script_write', [], `Stdin ${cmd} script performs file mutation.`);
-  }
-  return null;
-}
-
 export function detectGitPolicyGuard(command: string, mode: CollabDispatchMode, depth = 0): ShellGuardResult {
   if (depth > MAX_NESTED_DEPTH) {
     return {
@@ -478,12 +371,30 @@ export function detectGitPolicyGuard(command: string, mode: CollabDispatchMode, 
       if (check.blocked) return check;
       continue;
     }
-    const inspection = inspectCommandMutation(unwrapped.cmd, unwrapped.args, unwrapped.viaXargs);
+    const inspection = inspectCommandMutation(unwrapped.cmd, unwrapped.args, unwrapped.viaXargs, unwrapped.xargsReplaceStr);
     if (inspection.nestedScript !== undefined) {
       const nested = detectGitPolicyGuard(inspection.nestedScript, mode, depth + 1);
       if (nested.blocked) return nested;
     }
-    const stdinScripts = collectShellStdinScripts(seg, segments[segIdx - 1], unwrapped.cmd, inspection.nestedScript !== undefined);
+    if (
+      mode === 'isolated_worktree' &&
+      inspection.mutating &&
+      (inspection.rule === 'inline_shell' || inspection.rule === 'inline_eval' || inspection.rule === 'inline_trap')
+    ) {
+      return {
+        blocked: true,
+        code: 'DESTRUCTIVE_GIT_BLOCKED',
+        matchedRule: `unverifiable_${inspection.rule}`,
+        reason: inspection.unparseable ?? 'Inline shell execution uses dynamic script expansion and was blocked fail-closed.',
+      };
+    }
+    const stdinScripts = collectShellStdinScripts(
+      seg,
+      segments[segIdx - 1],
+      unwrapped.cmd,
+      unwrapped.args,
+      inspection.nestedScript !== undefined,
+    );
     for (const script of stdinScripts.scripts) {
       const nested = detectGitPolicyGuard(script, mode, depth + 1);
       if (nested.blocked) return nested;
@@ -679,7 +590,7 @@ export function detectShellMutationGuard(
     }
 
     const segCwd = foldCwdTargets(cwdState, unwrapped.cwdOverrides, unwrapped.cwdOverrideInvalid);
-    const baseInspection = inspectCommandMutation(unwrapped.cmd, unwrapped.args, unwrapped.viaXargs);
+    const baseInspection = inspectCommandMutation(unwrapped.cmd, unwrapped.args, unwrapped.viaXargs, unwrapped.xargsReplaceStr);
     const inspection = !baseInspection.mutating
       ? (inspectScriptInterpreterStdin(seg, segments[segIdx - 1], unwrapped.cmd, unwrapped.args) ?? baseInspection)
       : baseInspection;
@@ -696,7 +607,13 @@ export function detectShellMutationGuard(
       if (!inspection.mutating) continue;
     }
 
-    const stdinScripts = collectShellStdinScripts(seg, segments[segIdx - 1], unwrapped.cmd, inspection.nestedScript !== undefined);
+    const stdinScripts = collectShellStdinScripts(
+      seg,
+      segments[segIdx - 1],
+      unwrapped.cmd,
+      unwrapped.args,
+      inspection.nestedScript !== undefined,
+    );
     for (const script of stdinScripts.scripts) {
       const nested = detectShellMutationGuard(
         script,
