@@ -31,9 +31,12 @@ import {
   type ActiveRunDescriptor,
 } from './productSseClient';
 import {
-  createRunStreamEventProcessor, mapHarnessToPermissionPolicy, toResolvedMode,
+  buildCompiledPromptScopeKey, createRunStreamEventProcessor, mapHarnessToPermissionPolicy,
+  tagCompiledPromptPreview, toResolvedMode,
   type StreamEventProcessorContext,
 } from './productRunStreamProcessor';
+
+export { tagCompiledPromptPreview };
 
 export interface SendPromptOptions {
   queuedId?: string;
@@ -308,8 +311,17 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     const runPlane = targetSession?.executionPlane ?? executionPlane;
     const permissionPolicy = mapHarnessToPermissionPolicy(runHarness);
 
+    const promptScopeKey = buildCompiledPromptScopeKey({
+      sessionId: sid,
+      modelId: runModelId,
+      strengthProfile: runProfile,
+      harnessMode: runHarness,
+      executionPlane: runPlane,
+      workspacePath: runWsPath,
+    });
     const processor = createStreamEventProcessor({
-      sid, initialRunId: runId, myEpoch, initialModel: runModelId, initialMode: fallbackMode, initialEntries: [userEntry],
+      sid, initialRunId: runId, myEpoch, initialModel: runModelId, initialMode: fallbackMode,
+      initialEntries: [userEntry], promptScopeKey,
     });
 
     try {
@@ -443,13 +455,26 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       setPendingApproval((prev) => (prev?.runId === live.runId || prev?.sessionId === cleanId ? null : prev));
     }
 
+    const reattachModelId = curSession?.modelId || selectedModelId;
+    const reattachProfile = curSession?.strengthProfile ?? strengthProfile;
+    const reattachHarness = curSession?.harnessMode ?? harnessMode;
+    const reattachPlane = curSession?.executionPlane ?? executionPlane;
+    const reattachWsPath = curSession?.workspacePath || selectedWorkspacePath || undefined;
     const processor = createStreamEventProcessor({
       sid: cleanId,
       initialRunId: live.runId,
       myEpoch,
-      initialModel: curSession?.modelId || selectedModelId,
-      initialMode: toResolvedMode(curSession?.harnessMode ?? harnessMode, curSession?.strengthProfile ?? strengthProfile),
+      initialModel: reattachModelId,
+      initialMode: toResolvedMode(reattachHarness, reattachProfile),
       initialEntries: [],
+      promptScopeKey: buildCompiledPromptScopeKey({
+        sessionId: cleanId,
+        modelId: reattachModelId,
+        strengthProfile: reattachProfile,
+        harnessMode: reattachHarness,
+        executionPlane: reattachPlane,
+        workspacePath: reattachWsPath,
+      }),
     });
     let sawTerminal = false;
     try {
@@ -521,8 +546,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     }
     return true;
   }, [
-    activeSessionIdRef, connectionMode, createStreamEventProcessor, deletedSessionIdsRef, dequeueAndSendNext, harnessMode, pushToast,
-    refreshBootstrap, runAbortRef, runEpochRef, selectedModelId, sessionsRef, setLastRunAborted, setPendingApproval, setSessions,
+    activeSessionIdRef, connectionMode, createStreamEventProcessor, deletedSessionIdsRef, dequeueAndSendNext, executionPlane, harnessMode, pushToast,
+    refreshBootstrap, runAbortRef, runEpochRef, selectedModelId, selectedWorkspacePath, sessionsRef, setLastRunAborted, setPendingApproval, setSessions,
     setStreamingRun, startingRunRef, streamingRunRef, strengthProfile, activeRunSettledRef, manualAbortedRef,
   ]);
 

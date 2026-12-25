@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复 `tool_search` 驼峰与中文查询召回、失败后自动激活延迟工具的会话续接回放及 Web `prompt_compiled` SSE 工具元数据保留：`packages/harness/src/tool-search.ts` 与 `agent-loop-tool-surface.ts` 改为保留原始大小写直至 `splitSearchTokens` 完成驼峰（`([a-z0-9])([A-Z])`）与缩写词（`([A-Z]+)([A-Z][a-z])`）分词后再转小写，对长度 `>= 2` 的连续中文片段同步生成完整词与 2 字重叠二元组，并在 `TOOL_SEARCH_ALIASES` 补齐天气、查询、桌面、截图、后台、进程、搜索、网页、文件、终端、手机、记忆、技能、待办、子代理等中文别名（9 条基准查询召回率由 `0/9` 提升至 `9/9`）；`initializeLoopToolSurface` 按分支顺序同步回放 `system_delta` 的 `toolsAdded`，使经 `tool_search` 或 `maybeAutoActivateDeferredTool` 激活但首次执行失败的延迟工具在续接时仍按追加顺序保留（被拦截或校验失败的工具继续排除）；`apps/web/src/state/productRunStreamProcessor.ts` 在处理精简 `prompt_compiled` SSE 事件时改为函数式合并前态，保留 `registeredTools` 并按最新 `activeToolNames` 过滤 `deferredToolNames`，同步补充 Harness 与 Web 回归测试。
+- 修复 `tool_search` 驼峰与中文查询召回、失败后自动激活延迟工具的会话续接回放及 Web `prompt_compiled` SSE 工具元数据保留：`packages/harness/src/tool-search.ts` 与 `agent-loop-tool-surface.ts` 改为保留原始大小写直至 `splitSearchTokens` 完成驼峰（`([a-z0-9])([A-Z])`）与缩写词（`([A-Z]+)([A-Z][a-z])`）分词后再转小写，对长度 `>= 2` 的连续中文片段同步生成完整词与 2 字重叠二元组，并在 `TOOL_SEARCH_ALIASES` 补齐天气、查询、桌面、截图、后台、进程、搜索、网页、文件、终端、手机、记忆、技能、待办、子代理等中文别名（9 条基准查询召回率由 `0/9` 提升至 `9/9`）；`initializeLoopToolSurface` 按分支顺序同步回放 `system_delta` 的 `toolsAdded`，使经 `tool_search` 或 `maybeAutoActivateDeferredTool` 激活但首次执行失败的延迟工具在续接时仍按追加顺序保留（被拦截或校验失败的工具继续排除）；`apps/web/src/state/productRunStreamProcessor.ts`、`productRunActions.ts` 与 `useProductStore.ts` 为 `compiledPrompt` 增加会话/运行/作用域来源校验，仅在同会话同运行或已验证同工具目录预览下保留 `registeredTools` 并按最新 `activeToolNames` 过滤 `deferredToolNames`，跨会话/跨运行/作用域切换时清空旧元数据，同步补充 Harness 与 Web 回归测试。
 
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
