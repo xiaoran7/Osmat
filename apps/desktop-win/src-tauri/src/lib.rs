@@ -152,10 +152,12 @@ fn uncloak_and_reveal_main(app: &AppHandle, expected_gen: u64, activate_focus: b
         }
         if plan.maximize {
             let _ = live_win.maximize();
-            window_state::set_pending_restore_maximized(false);
         }
-        if plan.show && plan.focus {
+        if plan.show {
             let _ = live_win.show();
+        }
+        if plan.maximize {
+            window_state::set_pending_restore_maximized(false);
         }
         if plan.uncloak {
             if let Ok(hwnd) = live_win.hwnd() {

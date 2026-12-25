@@ -21,7 +21,7 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GetClientRect, IsIconic, IsZoomed,
     SetForegroundWindow, ShowWindow, ASFW_ANY, HTCAPTION, HTCLIENT, SHOW_WINDOW_CMD, SW_RESTORE,
-    SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_DPICHANGED, LoadIconW, SendMessageW,
+    SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNORMAL, WM_DPICHANGED, LoadIconW, SendMessageW,
     ICON_BIG, IDI_APPLICATION, WM_SETICON, WM_ERASEBKGND, WM_NCDESTROY, WM_NCHITTEST,
 };
 
@@ -262,7 +262,7 @@ pub fn select_show_window_cmd(
     activate_focus: bool,
 ) -> Option<SHOW_WINDOW_CMD> {
     if !activate_focus {
-        return (!is_iconic).then_some(SW_SHOWNOACTIVATE);
+        return (!is_iconic).then_some(SW_SHOWNA);
     }
     if is_iconic {
         Some(SW_RESTORE)
@@ -533,8 +533,8 @@ mod tests {
         assert_eq!(select_show_window_cmd(true, false, true), Some(SW_RESTORE));
         assert_eq!(select_show_window_cmd(true, true, true), Some(SW_RESTORE));
 
-        assert_eq!(select_show_window_cmd(false, false, false), Some(SW_SHOWNOACTIVATE));
-        assert_eq!(select_show_window_cmd(false, true, false), Some(SW_SHOWNOACTIVATE));
+        assert_eq!(select_show_window_cmd(false, false, false), Some(SW_SHOWNA));
+        assert_eq!(select_show_window_cmd(false, true, false), Some(SW_SHOWNA));
         assert_eq!(select_show_window_cmd(true, false, false), None);
         assert_eq!(select_show_window_cmd(true, true, false), None);
     }

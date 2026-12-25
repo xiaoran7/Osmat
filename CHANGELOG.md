@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复 Windows 桌面端首帧显示竞态与失焦抢焦问题：在 `window_lifecycle.rs` 引入同步状态机 `WindowRevealMachine`（`Closed`/`Cloaked`/`Revealed`）追踪窗口代次并合并隐藏期聚焦请求，`open_or_focus_main_window` 通过 `initialization_script` 注入 `window.__OSMAT_WINDOW_GEN__` 并由 `tauriHostBridge.ts` 透传至 `osmat_first_frame_ready`，确保每代窗口仅首次显示一次、阻断 1200ms 兜底后迟到回调与 WebView 重载重显且不丢并发托盘唤醒；在 `win32_shell.rs` 新增 `select_show_window_cmd` 使 `activate_focus == false` 时改用 `SW_SHOWNOACTIVATE`（最小化时跳过 `ShowWindow`）并在 `lib.rs` 跳过 `unminimize()`/`show()`/`set_focus()`，同时将 `PENDING_RESTORE_MAXIMIZED` 清理推迟至主线程 `live_win.maximize()` 完成后。
+- 修复 Windows 桌面端首帧显示竞态与失焦抢焦问题：在 `window_lifecycle.rs` 引入同步状态机 `WindowRevealMachine`（`Closed`/`Cloaked`/`Revealed`）追踪窗口代次并合并隐藏期聚焦请求，`open_or_focus_main_window` 通过 `initialization_script` 注入 `window.__OSMAT_WINDOW_GEN__` 并由 `tauriHostBridge.ts` 透传至 `osmat_first_frame_ready`，确保每代窗口仅首次显示一次、阻断 1200ms 兜底后迟到回调与 WebView 重载重显且不丢并发托盘唤醒；在 `win32_shell.rs` 新增 `select_show_window_cmd` 使 `activate_focus == false` 时改用 `SW_SHOWNA`（保留最大化态且不激活，最小化时跳过 `ShowWindow`），在 `lib.rs` 保留 `live_win.show()` 以同步 `tao` 的 `WindowFlags::VISIBLE`（仅跳过 `unminimize()`/`set_focus()`），并将 `PENDING_RESTORE_MAXIMIZED` 清理推迟至主线程 `live_win.maximize()` 与 `live_win.show()` 完成后。
 
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
