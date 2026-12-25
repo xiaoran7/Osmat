@@ -38,6 +38,20 @@ internal object OnDeviceFileAndSkillTools {
     private val BINARY_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "zip", "gz", "tar", "apk", "so", "bin", "wasm", "pdf", "mp3", "mp4", "db", "sqlite")
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val skillsLock = Any()
+    private var skillsCache: SkillsCacheEntry? = null
+
+    private data class SkillsFileFingerprint(
+        val canonicalPath: String,
+        val exists: Boolean,
+        val length: Long,
+        val lastModified: Long,
+    )
+
+    private data class SkillsCacheEntry(
+        val fingerprint: SkillsFileFingerprint,
+        val skills: List<StoredSkillDocument>,
+        val enabledPrompt: String,
+    )
 
     @Serializable
     data class StoredSkillDocument(
@@ -69,18 +83,75 @@ internal object OnDeviceFileAndSkillTools {
         return m.groupValues.getOrNull(1)?.trim().orEmpty()
     }
 
-    fun listSkills(configStore: SecureConfigStore): List<StoredSkillDocument> = synchronized(skillsLock) {
-        val file = File(configStore.storageDir, FILE_SKILLS_JSON)
-        if (!file.isFile) return@synchronized emptyList()
-        runCatching { json.decodeFromString<List<StoredSkillDocument>>(file.readText(StandardCharsets.UTF_8)) }
-            .getOrDefault(emptyList())
+    private fun fingerprintOf(file: File): SkillsFileFingerprint {
+        val canonicalPath = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+        return if (file.isFile) {
+            SkillsFileFingerprint(
+                canonicalPath = canonicalPath,
+                exists = true,
+                length = file.length(),
+                lastModified = file.lastModified(),
+            )
+        } else {
+            SkillsFileFingerprint(
+                canonicalPath = canonicalPath,
+                exists = false,
+                length = -1L,
+                lastModified = 0L,
+            )
+        }
     }
 
-    private fun persistSkillsLocked(configStore: SecureConfigStore, skills: List<StoredSkillDocument>) {
+    private fun buildEnabledSkillsPrompt(skills: List<StoredSkillDocument>): String {
+        val enabled = skills.filter { it.enabled }
+        if (enabled.isEmpty()) return ""
+        return buildString {
+            appendLine("\n[Installed Skills — call `skill_view` for full instructions]")
+            for (skill in enabled.take(24)) {
+                val desc = skill.description.ifBlank { skill.content.lineSequence().firstOrNull { it.isNotBlank() }?.take(120).orEmpty() }
+                appendLine("- ${skill.id} (${skill.name}): $desc")
+            }
+        }
+    }
+
+    private fun loadSkillsEntryLocked(configStore: SecureConfigStore): SkillsCacheEntry {
+        val file = File(configStore.storageDir, FILE_SKILLS_JSON)
+        val fp = fingerprintOf(file)
+        skillsCache?.let { cached ->
+            if (cached.fingerprint == fp) return cached
+        }
+        if (!fp.exists) {
+            val emptyEntry = SkillsCacheEntry(fp, emptyList(), "")
+            skillsCache = emptyEntry
+            return emptyEntry
+        }
+        val decoded = runCatching {
+            json.decodeFromString<List<StoredSkillDocument>>(file.readText(StandardCharsets.UTF_8))
+        }.getOrNull()
+        if (decoded == null) {
+            if (skillsCache?.fingerprint?.canonicalPath == fp.canonicalPath) {
+                skillsCache = null
+            }
+            return SkillsCacheEntry(fp, emptyList(), "")
+        }
+        val entry = SkillsCacheEntry(fp, decoded, buildEnabledSkillsPrompt(decoded))
+        skillsCache = entry
+        return entry
+    }
+
+    fun listSkills(configStore: SecureConfigStore): List<StoredSkillDocument> = synchronized(skillsLock) {
+        loadSkillsEntryLocked(configStore).skills
+    }
+
+    private fun persistSkillsLocked(
+        configStore: SecureConfigStore,
+        skills: List<StoredSkillDocument>,
+    ): List<StoredSkillDocument> {
         configStore.storageDir.mkdirs()
+        val trimmed = skills.take(MAX_SKILLS)
         val target = File(configStore.storageDir, FILE_SKILLS_JSON)
         val tmp = File(configStore.storageDir, "$FILE_SKILLS_JSON.tmp")
-        val bytes = json.encodeToString(skills.take(MAX_SKILLS)).toByteArray(StandardCharsets.UTF_8)
+        val bytes = json.encodeToString(trimmed).toByteArray(StandardCharsets.UTF_8)
         FileOutputStream(tmp).use { fos ->
             fos.write(bytes)
             fos.flush()
@@ -90,17 +161,24 @@ internal object OnDeviceFileAndSkillTools {
             target.writeBytes(bytes)
             runCatching { tmp.delete() }
         }
+        skillsCache = SkillsCacheEntry(
+            fingerprint = fingerprintOf(target),
+            skills = trimmed,
+            enabledPrompt = buildEnabledSkillsPrompt(trimmed),
+        )
+        return trimmed
     }
 
-    fun upsertSkill(
+    private fun upsertSkillLocked(
         configStore: SecureConfigStore,
+        current: List<StoredSkillDocument>,
         id: String,
         name: String,
         description: String,
         category: String,
         content: String,
-        enabled: Boolean = true,
-    ): StoredSkillDocument = synchronized(skillsLock) {
+        enabled: Boolean,
+    ): Pair<StoredSkillDocument, List<StoredSkillDocument>> {
         val cleanName = name.trim().ifEmpty { id.trim() }.take(80)
         val cleanId = id.trim()
             .ifEmpty { cleanName.lowercase(Locale.US).replace(Regex("[^a-z0-9_-]+"), "-").trim('-') }
@@ -117,42 +195,95 @@ internal object OnDeviceFileAndSkillTools {
             source = "user",
             updatedAt = Instant.now().toString(),
         )
-        val current = listSkills(configStore).filterNot { it.id == cleanId }.toMutableList()
-        current.add(0, doc)
-        persistSkillsLocked(configStore, current)
-        doc
+        val next = current.filterNot { it.id == cleanId }.toMutableList()
+        next.add(0, doc)
+        val persisted = persistSkillsLocked(configStore, next)
+        return doc to persisted
     }
+
+    private fun toggleSkillLocked(
+        configStore: SecureConfigStore,
+        current: List<StoredSkillDocument>,
+        id: String,
+        enabled: Boolean,
+    ): Pair<StoredSkillDocument?, List<StoredSkillDocument>> {
+        val cleanId = id.trim()
+        val idx = current.indexOfFirst { it.id == cleanId }
+        if (idx < 0) return null to current
+        val next = current.toMutableList()
+        val updated = next[idx].copy(enabled = enabled, updatedAt = Instant.now().toString())
+        next[idx] = updated
+        val persisted = persistSkillsLocked(configStore, next)
+        return updated to persisted
+    }
+
+    private fun deleteSkillWithList(
+        configStore: SecureConfigStore,
+        id: String,
+    ): Pair<Boolean, List<StoredSkillDocument>> = synchronized(skillsLock) {
+        val cleanId = id.trim()
+        val current = loadSkillsEntryLocked(configStore).skills
+        val next = current.filterNot { it.id == cleanId }
+        if (next.size == current.size) return@synchronized false to current
+        val persisted = persistSkillsLocked(configStore, next)
+        true to persisted
+    }
+
+    private fun upsertSkillWithList(
+        configStore: SecureConfigStore,
+        id: String,
+        name: String,
+        description: String,
+        category: String,
+        content: String,
+        enabled: Boolean = true,
+    ): Pair<StoredSkillDocument, List<StoredSkillDocument>> = synchronized(skillsLock) {
+        val current = loadSkillsEntryLocked(configStore).skills
+        upsertSkillLocked(configStore, current, id, name, description, category, content, enabled)
+    }
+
+    private fun patchSkillWithList(
+        configStore: SecureConfigStore,
+        skillId: String,
+        body: JsonObject,
+    ): Pair<StoredSkillDocument?, List<StoredSkillDocument>> = synchronized(skillsLock) {
+        val current = loadSkillsEntryLocked(configStore).skills
+        val existing = current.firstOrNull { it.id == skillId }
+        if (body["content"].strOrNull() != null || body["name"].strOrNull() != null || existing == null) {
+            upsertSkillLocked(
+                configStore = configStore,
+                current = current,
+                id = skillId,
+                name = body["name"].strOrNull() ?: existing?.name ?: skillId,
+                description = body["description"].strOrNull() ?: existing?.description.orEmpty(),
+                category = body["category"].strOrNull() ?: existing?.category ?: "custom",
+                content = body["content"].strOrNull() ?: existing?.content.orEmpty(),
+                enabled = body["enabled"].boolOrNull() ?: existing?.enabled ?: true,
+            )
+        } else {
+            toggleSkillLocked(configStore, current, skillId, body["enabled"].boolOrNull() ?: !existing.enabled)
+        }
+    }
+
+    fun upsertSkill(
+        configStore: SecureConfigStore,
+        id: String,
+        name: String,
+        description: String,
+        category: String,
+        content: String,
+        enabled: Boolean = true,
+    ): StoredSkillDocument = upsertSkillWithList(configStore, id, name, description, category, content, enabled).first
 
     fun toggleSkill(configStore: SecureConfigStore, id: String, enabled: Boolean): StoredSkillDocument? = synchronized(skillsLock) {
-        val cleanId = id.trim()
-        val current = listSkills(configStore).toMutableList()
-        val idx = current.indexOfFirst { it.id == cleanId }
-        if (idx < 0) return@synchronized null
-        val updated = current[idx].copy(enabled = enabled, updatedAt = Instant.now().toString())
-        current[idx] = updated
-        persistSkillsLocked(configStore, current)
-        updated
+        val current = loadSkillsEntryLocked(configStore).skills
+        toggleSkillLocked(configStore, current, id, enabled).first
     }
 
-    fun deleteSkill(configStore: SecureConfigStore, id: String): Boolean = synchronized(skillsLock) {
-        val cleanId = id.trim()
-        val current = listSkills(configStore)
-        val next = current.filterNot { it.id == cleanId }
-        if (next.size == current.size) return@synchronized false
-        persistSkillsLocked(configStore, next)
-        true
-    }
+    fun deleteSkill(configStore: SecureConfigStore, id: String): Boolean = deleteSkillWithList(configStore, id).first
 
-    fun renderEnabledSkillsPrompt(configStore: SecureConfigStore): String {
-        val enabled = listSkills(configStore).filter { it.enabled }
-        if (enabled.isEmpty()) return ""
-        return buildString {
-            appendLine("\n[Installed Skills — call `skill_view` for full instructions]")
-            for (skill in enabled.take(24)) {
-                val desc = skill.description.ifBlank { skill.content.lineSequence().firstOrNull { it.isNotBlank() }?.take(120).orEmpty() }
-                appendLine("- ${skill.id} (${skill.name}): $desc")
-            }
-        }
+    fun renderEnabledSkillsPrompt(configStore: SecureConfigStore): String = synchronized(skillsLock) {
+        loadSkillsEntryLocked(configStore).enabledPrompt
     }
 
     fun tryHandleSkillsRoute(
@@ -188,7 +319,7 @@ internal object OnDeviceFileAndSkillTools {
                     respond(400, """{"ok":false,"error":"skill_name_required"}""")
                     return true
                 }
-                val saved = upsertSkill(
+                val (saved, all) = upsertSkillWithList(
                     configStore = configStore,
                     id = id,
                     name = name,
@@ -197,7 +328,6 @@ internal object OnDeviceFileAndSkillTools {
                     content = content,
                     enabled = body["enabled"].boolOrNull() ?: true,
                 )
-                val all = listSkills(configStore)
                 respond(200, buildJsonObject {
                     put("ok", true)
                     put("skill", saved.toJsonObject())
@@ -213,25 +343,11 @@ internal object OnDeviceFileAndSkillTools {
                     respond(400, """{"ok":false,"error":"invalid_json"}""")
                     return true
                 }
-                val existing = listSkills(configStore).firstOrNull { it.id == skillId }
-                val updated = if (body["content"].strOrNull() != null || body["name"].strOrNull() != null || existing == null) {
-                    upsertSkill(
-                        configStore = configStore,
-                        id = skillId,
-                        name = body["name"].strOrNull() ?: existing?.name ?: skillId,
-                        description = body["description"].strOrNull() ?: existing?.description.orEmpty(),
-                        category = body["category"].strOrNull() ?: existing?.category ?: "custom",
-                        content = body["content"].strOrNull() ?: existing?.content.orEmpty(),
-                        enabled = body["enabled"].boolOrNull() ?: existing?.enabled ?: true,
-                    )
-                } else {
-                    toggleSkill(configStore, skillId, body["enabled"].boolOrNull() ?: !existing.enabled)
-                }
+                val (updated, all) = patchSkillWithList(configStore, skillId, body)
                 if (updated == null) {
                     respond(404, """{"ok":false,"error":"skill_not_found"}""")
                     return true
                 }
-                val all = listSkills(configStore)
                 respond(200, buildJsonObject {
                     put("ok", true)
                     put("skill", updated.toJsonObject())
@@ -242,8 +358,7 @@ internal object OnDeviceFileAndSkillTools {
             method == "DELETE" && path.startsWith("/v1/skills/") -> {
                 val rawId = path.removePrefix("/v1/skills/").trim('/')
                 val skillId = runCatching { URLDecoder.decode(rawId, "UTF-8") }.getOrDefault(rawId)
-                val deleted = deleteSkill(configStore, skillId)
-                val all = listSkills(configStore)
+                val (deleted, all) = deleteSkillWithList(configStore, skillId)
                 respond(if (deleted) 200 else 404, buildJsonObject {
                     put("ok", deleted)
                     put("skills", buildJsonArray { all.forEach { add(it.toJsonObject()) } })
