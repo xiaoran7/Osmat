@@ -7,6 +7,7 @@
  */
 import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useI18n } from '../i18n/messages';
+import { annotateUnifiedLines } from '../lib/universalDiffParser';
 import { localPageUrl } from '../utils/externalLinks';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { IconMonitor } from './Icons';
@@ -422,12 +423,15 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
   const cleanLang = lang.trim().toLowerCase().split(/\s+/)[0] ?? '';
   const displayLang = EXTENDED_LANG_LABELS[cleanLang] ?? (cleanLang || (locale === 'en' ? 'Text' : '文本'));
   const isDiff = cleanLang === 'diff' || cleanLang === 'patch';
-  const diffLines = useMemo(() => (isDiff ? code.split('\n') : null), [isDiff, code]);
+  const annotatedDiffLines = useMemo(
+    () => (isDiff ? annotateUnifiedLines(code.split('\n')).lines : null),
+    [isDiff, code],
+  );
   const highlightedNodes = useMemo(
     () => (!isStreaming && !isDiff && !findQuery ? getCachedHighlightedTokens(code, cleanLang) : null),
     [isStreaming, isDiff, findQuery, code, cleanLang],
   );
-  const lineCount = diffLines ? diffLines.length : countLinesFast(code);
+  const lineCount = annotatedDiffLines ? annotatedDiffLines.length : countLinesFast(code);
   const autoWrap = globalWrap === 'narrow' && !isDiff && !/^(logs?|csv|tsv|console|output)$/.test(cleanLang)
     && lineCount <= 16 && code.length <= 1200 && !/\t|[^\n]{241}/.test(code);
   const wrapped = wrapOverride ?? (globalWrap === 'always' || autoWrap);
@@ -486,18 +490,23 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
           : (locale === 'en' ? `${displayLang} code block` : `${displayLang} 代码块`)}
       >
         <code>
-          {diffLines
-            ? diffLines.map((ln, idx) => {
-                const add = ln.startsWith('+') && !ln.startsWith('+++');
-                const del = ln.startsWith('-') && !ln.startsWith('---');
-                const hunk = ln.startsWith('@@');
+          {annotatedDiffLines
+            ? annotatedDiffLines.map((ln, idx) => {
+                const kindCls =
+                  ln.kind === 'add'
+                    ? ' add'
+                    : ln.kind === 'del'
+                      ? ' del'
+                      : ln.kind === 'hunk'
+                        ? ' hunk'
+                        : '';
                 return (
                   <span
                     key={idx}
-                    className={`md-diff-line${add ? ' add' : del ? ' del' : hunk ? ' hunk' : ''}`}
+                    className={`md-diff-line${kindCls}`}
                   >
-                    {highlightFind(ln, findQuery, `dl-${idx}`)}
-                    {idx < diffLines.length - 1 ? '\n' : null}
+                    {highlightFind(ln.text, findQuery, `dl-${idx}`)}
+                    {idx < annotatedDiffLines.length - 1 ? '\n' : null}
                   </span>
                 );
               })

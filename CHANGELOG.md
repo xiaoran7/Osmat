@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复统一差异（Unified Diff）块行预算解析、Markdown 围栏 diff 高亮、大补丁渐进展开收起与横向滚动高亮裁切问题：`universalDiffParser` 现追踪 `@@` 块新旧行预算并识别 Git 扩展头（`old mode`/`new file mode`/`rename from`/`Binary files` 等），在块内正确将 `--- ` 与 `+++ ` 归类为删/增且不再误拆单文件，`buildParsedFromUnified` 在首个 `@@` 处停止扫描头路径；`MarkdownCodeAndBlocks` 复用 `annotateUnifiedLines` 保留 `----`/`--- old comment`/`+++i` 高亮与原文复制；`UnifiedDiffViewer` 改为按 `200` 行分批展开、按需展开全部与收起至初始行数并在 `lines` 变化时复位；`.ah-diff-line` 与 `.ah-diff-line.has-gutter` 补齐 `width: 100%; min-width: max-content` 防横向滚动背景截断。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
