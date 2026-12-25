@@ -19,7 +19,8 @@ import { collectTurnRetries, type TurnRetries } from '../lib/remoteTurnRetry';
 import { shouldRejectRegressiveBackgroundSnapshot } from './agentHubDiff';
 import { isRemoteFrameForSession } from './agentHubFsm';
 import { clearPromptImages, restorePromptImages } from './remotePromptImages';
-import { hasLoadedHistory, mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory, type HistorySource } from './agentHubHistory';
+import { canReadPureLocalHistory, hasLoadedHistory, mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory, type HistorySource } from './agentHubHistory';
+import type { BoundRateLimitCooldown } from '../lib/rateLimitCooldown';
 import type { ActiveRemoteTarget } from './useAgentHubActions';
 
 export interface CachedRemoteSessionEntry {
@@ -42,7 +43,12 @@ const INTENT_PRELOAD_FRESH_MS = 15_000;
 const sessionEventCache = new Map<string, CachedRemoteSessionEntry & { estBytes?: number }>();
 let totalCacheBytes = 0;
 let cacheEpoch = 0;
+let activeCacheKey: string | null = null;
 let promptTitleVersion = 0;
+
+export function setActiveRemoteCacheKey(key: string | null): void {
+  activeCacheKey = key || null;
+}
 const promptTitleListeners = new Set<() => void>();
 
 function bumpPromptTitleVersion(): void {
@@ -170,9 +176,15 @@ export function setCachedRemoteSessionEvents(
     promptTitle = promptTitleFromEvents(events) ||
       (launch?.action === 'connect' ? firstPromptTitle(launch.initial_prompt?.text ?? '') : undefined);
   }
-  const incremental = prev?.events.length && events[prev.events.length - 1] === prev.events.at(-1);
-  const retries = collectTurnRetries(incremental ? events.slice(prev.events.length) : events, hubSessionId,
-    prev?.direct || options?.direct || prev?.cursorMeta.replayEpoch === nextMeta.replayEpoch ? prev?.retries : undefined);
+  const incremental = Boolean(prev?.events.length && events[prev.events.length - 1] === prev.events.at(-1));
+  const reuseRetries = incremental
+    ? Boolean(prev?.direct || options?.direct || prev?.cursorMeta.replayEpoch === nextMeta.replayEpoch)
+    : Boolean(!prev?.direct && !options?.direct && prev?.cursorMeta.replayEpoch === nextMeta.replayEpoch && !events.some(ev => ev.cursor <= 0));
+  const retries = collectTurnRetries(
+    incremental ? events.slice(prev!.events.length) : events,
+    hubSessionId,
+    reuseRetries ? prev?.retries : undefined,
+  );
   const estBytes = prev?.events === events ? (prev.estBytes ?? estimateEventsBytes(events)) : estimateEventsBytes(events);
   const preservedPrepared = prev && prev.events === events && prev.commands === nextCommands ? prev.prepared : undefined;
   if (prev) totalCacheBytes = Math.max(0, totalCacheBytes - (prev.estBytes ?? 0));
@@ -191,10 +203,16 @@ export function setCachedRemoteSessionEvents(
   });
   totalCacheBytes += estBytes;
   while (sessionEventCache.size > 1 && (sessionEventCache.size > MAX_PRELOAD_ENTRIES || totalCacheBytes > MAX_PRELOAD_BYTES)) {
-    const oldest = sessionEventCache.entries().next().value;
-    if (!oldest) break;
-    sessionEventCache.delete(oldest[0]);
-    totalCacheBytes = Math.max(0, totalCacheBytes - (oldest[1].estBytes ?? 0));
+    let victim: [string, CachedRemoteSessionEntry & { estBytes?: number }] | undefined;
+    for (const entry of sessionEventCache.entries()) {
+      if (entry[0] !== activeCacheKey) {
+        victim = entry;
+        break;
+      }
+    }
+    if (!victim) break;
+    sessionEventCache.delete(victim[0]);
+    totalCacheBytes = Math.max(0, totalCacheBytes - (victim[1].estBytes ?? 0));
   }
   if (promptTitle !== prevPromptTitle) bumpPromptTitleVersion();
 }
@@ -305,7 +323,8 @@ export function migrateCachedRemoteSessionEvents(
   toHubSessionId: string,
 ): boolean {
   if (!fromHubSessionId || !toHubSessionId || fromHubSessionId === toHubSessionId) return false;
-  const source = sessionEventCache.get(remoteSessionCacheKey(runnerId, fromHubSessionId));
+  const sourceKey = remoteSessionCacheKey(runnerId, fromHubSessionId);
+  const source = sessionEventCache.get(sourceKey);
   if (!source || (source.events.length === 0 && source.commands.length === 0)) return false;
   const targetKey = remoteSessionCacheKey(runnerId, toHubSessionId);
   const target = sessionEventCache.get(targetKey);
@@ -316,17 +335,21 @@ export function migrateCachedRemoteSessionEvents(
   }
   const migratedEvents = source.events.map(ev => rewriteMigratedEvent(ev, fromHubSessionId, toHubSessionId));
   const migratedCommands = source.commands.map(cmd => rewriteMigratedCommand(cmd, fromHubSessionId, toHubSessionId));
+  if (activeCacheKey === sourceKey) {
+    activeCacheKey = targetKey;
+  }
   setCachedRemoteSessionEvents(runnerId, toHubSessionId, migratedEvents, 0, {
     commands: migratedCommands,
     direct: source.direct,
     cursorMeta: { cursor: 0, lastPolledGlobalCursor: -1, replayEpoch: undefined },
     preserveHttpCursor: true,
   });
-  return true;
+  return sessionEventCache.has(targetKey);
 }
 
 export function clearCachedRemoteSessionEvents(): void {
   cacheEpoch += 1;
+  activeCacheKey = null;
   sessionEventCache.clear();
   totalCacheBytes = 0;
   clearPromptImages();
@@ -433,24 +456,41 @@ function isSaveDataEnabled(): boolean {
 
 type InFlightPreload = { promise: Promise<boolean>; controller: AbortController; kind: 'pool' | 'warm' };
 
-export function createRemotePreloader(source: HistorySource) {
+export function createRemotePreloader(
+  source: HistorySource,
+  rateLimit?: Pick<BoundRateLimitCooldown, 'isCoolingDown'> & { onRateLimited?: (retryAfterMs: number) => void },
+) {
   const targets = new Map<string, WarmSession>();
   const inFlight = new Map<string, InFlightPreload>();
   const queue: string[] = [];
   let activeCount = 0;
   let lastActiveKey = '';
 
+  function resolveRateLimitGate(target: ActiveRemoteTarget): { blocked: boolean; localOnly: boolean } {
+    const coolingDown = Boolean(rateLimit?.isCoolingDown());
+    if (!coolingDown) return { blocked: false, localOnly: false };
+    const context = source();
+    const localOnly = canReadPureLocalHistory(target, context.runners, context.sessions);
+    return { blocked: !localOnly, localOnly };
+  }
+
   async function fetchAndCommit(target: ActiveRemoteTarget, turn: string | null, signal: AbortSignal, reconcileGap = false): Promise<boolean> {
+    const { blocked, localOnly } = resolveRateLimitGate(target);
+    if (blocked) return false;
     const epoch = cacheEpoch;
     const cached = peekRemoteSession(target) ?? null;
-    const result = await readRemoteHistory(target, cached, signal, source, undefined, false, true, reconcileGap);
+    const result = await readRemoteHistory(target, cached, signal, source, undefined, false, true, reconcileGap, {
+      localOnly,
+      onRateLimited: rateLimit?.onRateLimited,
+    });
     if (!result || signal.aborted || epoch !== cacheEpoch) return false;
     const live = peekRemoteSession(target)?.events ?? [];
     const events = mergeHistoryWithLiveEvents(result, cached, live);
     if (!events || (!result.truncatedReset && shouldRejectRegressiveBackgroundSnapshot(live, events, result.direct || cached?.direct))) return false;
     setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, events,
       Math.max(result.cursorMeta.cursor, events.at(-1)?.cursor ?? 0), result);
-    const entry = peekRemoteSession(target)!;
+    const entry = peekRemoteSession(target);
+    if (!entry) return false;
     entry.prepared = {
       turn,
       transcript: foldRemoteEvents(events, target.hubSessionId, entry.commands, turn, entry.retries),
@@ -496,6 +536,10 @@ export function createRemotePreloader(source: HistorySource) {
   }
 
   function load(target: WarmSession, reconcileGap = false) {
+    if (resolveRateLimitGate(target).blocked) {
+      target.fingerprint = '';
+      return;
+    }
     if (target.request) {
       target.refreshPending = true;
       if (reconcileGap) target.reconcileGapPending = true;
@@ -524,6 +568,7 @@ export function createRemotePreloader(source: HistorySource) {
     const next = new Set(recent.map(item => remoteSessionCacheKey(item.runnerId, item.hubSessionId)));
     const activeKey = active ? remoteSessionCacheKey(active.runnerId, active.hubSessionId) : '';
     lastActiveKey = activeKey;
+    setActiveRemoteCacheKey(activeKey || null);
     for (const [key, target] of targets) {
       if (next.has(key)) continue;
       // Preserve an in-flight preload when the user clicks that exact session so refreshActiveHistory can adopt it.
@@ -553,7 +598,7 @@ export function createRemotePreloader(source: HistorySource) {
   }
 
   function warm(target: ActiveRemoteTarget) {
-    if (isSaveDataEnabled()) return;
+    if (isSaveDataEnabled() || resolveRateLimitGate(target).blocked) return;
     const key = remoteSessionCacheKey(target.runnerId, target.hubSessionId);
     if (inFlight.has(key) || targets.get(key)?.request) return;
     const cached = peekRemoteSession(target);
@@ -623,7 +668,7 @@ export function createRemotePreloader(source: HistorySource) {
           payload?.type === 'event' ? payload.event?.hub_session_id
             : payload?.type === 'receipt' ? payload.receipt?.hub_session_id
               : undefined;
-        if (typeof runnerId === 'string' && typeof hubSessionId === 'string') {
+        if (typeof runnerId === 'string' && typeof hubSessionId === 'string' && hubSessionId) {
           seenTargetKeys.add(remoteSessionCacheKey(runnerId, hubSessionId));
         } else {
           mustPassAll = true; break;

@@ -10,7 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { hasTodoWriteEntries, resolveBranchTodos, resolveEffectiveSessionLeafId, truncateSessionTreeEntries } from '@osmat/protocol';
+import { deriveBranchPreview, hasTodoWriteEntries, resolveBranchTodos, resolveEffectiveSessionLeafId, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryState, FileCheckpointRecord,
   MemoryMutationResult, MemoryTargetFile, PersistentChatSession, RunStreamSseEvent,
@@ -33,10 +33,10 @@ import {
 } from './product-sqlite.js';
 import {
   applyOriginSafeSettingsPatch, applySessionMetaPatch, buildBranchedSessionInput, buildDefaultProductSettings, buildNewSessionRecord,
-  cloneEntry, cloneSession, derivePreview, formatSessionExportMarkdown,
+  cloneEntry, cloneSession, formatSessionExportMarkdown,
   maskSecretKey, mergeSeedSkills, normalizeProductSettings, searchHotSessionsInMemory, sessionToSummaryRow,
   stripCheckpointBlobs, summaryRowToSession, toPublicProductSettings,
-  type ActiveRunController, type ActiveRunSummary, type CreateSessionInput, type PendingRunApprovalState,
+  type ActiveRunController, type ActiveRunSummary, type CreateSessionInput, type PendingRunApprovalState, type SessionRunSettings,
   type PersistentChatSessionSummary, type ProductSettings, type ProductStoreOptions,
   type PublicProductSettings, type UpdateSessionPatch,
 } from './product-store-helpers.js';
@@ -198,6 +198,7 @@ export class ProductStore {
     return this.skillSync.reconcileIfStaleAsync(this.skillsRegistry, this.commitGlobalSkills, force);
   }
 
+  get skillsDir(): string | null { return this.osmatHome?.skillsDir ?? null; }
   getRevision(): number { return this.revision; }
   isSqliteEnabled(): boolean { return this.sqlite !== null; }
   private bumpRevision(): void { this.revision += 1; }
@@ -377,6 +378,19 @@ export class ProductStore {
     return this.sessionMeta.get(id.trim())?.workspacePath;
   }
 
+  /** Null for an unknown conversation; never loads its entries. */
+  getSessionRunSettings(id: string): SessionRunSettings | null {
+    const meta = this.sessionMeta.get(id.trim());
+    if (!meta) return null;
+    const { modelId, workspacePath, agentId, strengthProfile, effort, harnessMode, executionPlane } = meta;
+    return { modelId, workspacePath, agentId, strengthProfile, effort, harnessMode, executionPlane };
+  }
+
+  /** Undefined for an unknown conversation; never loads its entries. */
+  getSessionEntryCount(id: string): number | undefined {
+    return this.sessionMeta.get(id.trim())?.entryCount;
+  }
+
   /** Zero-copy existence check used on error recovery paths. */
   hasSessionUserPrompt(id: string, prompt: string): boolean {
     const found = this.getOrLoadSessionRef(id.trim());
@@ -407,10 +421,13 @@ export class ProductStore {
     const hot = this.hotSessions.get(cleanId);
     const { changed, invalidateCache } = applySessionMetaPatch(meta, patch, hot);
     const full = hot ?? this.getOrLoadSessionRef(cleanId);
-    if (full && meta.activeLeafId !== prevLeafId && !Array.isArray(patch.todos)) {
-      const projected = resolveBranchTodos(full.entries, meta.activeLeafId, meta.todos);
-      meta.todos = projected;
-      full.todos = projected.map((t) => ({ ...t }));
+    if (full && meta.activeLeafId !== prevLeafId) {
+      meta.lastPreview = deriveBranchPreview(full.entries, meta.activeLeafId);
+      if (!Array.isArray(patch.todos)) {
+        const projected = resolveBranchTodos(full.entries, meta.activeLeafId, meta.todos);
+        meta.todos = projected;
+        full.todos = projected.map((t) => ({ ...t }));
+      }
     }
     if (changed) {
       if (invalidateCache) this.promptCache.invalidate(cleanId);
@@ -484,7 +501,7 @@ export class ProductStore {
     existing.updatedAt = now;
     meta.updatedAt = now;
     meta.entryCount = existing.entries.length;
-    meta.lastPreview = derivePreview(existing.entries);
+    meta.lastPreview = deriveBranchPreview(existing.entries, existing.activeLeafId);
     this.bumpSessionRevision(cleanId);
 
     if (this.sqlite) {
@@ -545,7 +562,7 @@ export class ProductStore {
     existing.updatedAt = now;
     meta.updatedAt = now;
     meta.entryCount = existing.entries.length;
-    meta.lastPreview = derivePreview(existing.entries);
+    meta.lastPreview = deriveBranchPreview(existing.entries, existing.activeLeafId);
     this.promptCache.invalidate(cleanId);
     this.bumpSessionRevision(cleanId);
     if (this.sqlite) this.sqlite.scheduleCreateSession(cloneSession(existing));

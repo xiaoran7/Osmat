@@ -5,8 +5,9 @@
  */
 import {
   useEffect, useLayoutEffect, useMemo, useRef, useState,
-  type KeyboardEvent as ReactKeyboardEvent, type RefObject,
+  type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
+import { formatShortcutLabel } from '../constants/keyboardShortcuts';
 import { useI18n } from '../i18n/messages';
 import { getAgentBrandMeta } from '../lib/agenthubSessionTree';
 import {
@@ -21,53 +22,15 @@ import type { OsmatProductStore } from '../types/product';
 import type { PrimaryStageId } from '../utils/experienceContinuity';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
 import { isImeComposingEvent, useComboboxAria } from '../utils/useAccessibleOverlay';
+import { useNativeModalDialog } from '../utils/useNativeModalDialog';
 import {
+  IconKeyboard,
   IconChat, IconClose, IconDownload, IconLayers, IconMonitor, IconMoon, IconPhone,
-  IconPlus, IconRefresh, IconSliders, IconSpark, IconSun, IconTerminal,
+  IconPlus, IconRefresh, IconSliders, IconSpark, IconSun,
 } from './Icons';
 import { resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
 import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 import { highlightMatch } from './TimelineToolGroupCard';
-
-function useSyncedModalDialog(
-  dialogRef: RefObject<HTMLDialogElement | null>,
-  open: boolean,
-  onClose: () => void
-) {
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    else if (!open && dialog.open) dialog.close();
-  }, [dialogRef, open]);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    const handleClose = () => { dialog.returnValue = ''; onClose(); };
-    dialog.addEventListener('close', handleClose);
-
-    let pressedOutside = false;
-    const isOutside = (e: PointerEvent) => {
-      const r = dialog.getBoundingClientRect();
-      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-    };
-    let onDown: ((e: PointerEvent) => void) | undefined;
-    let onUp: ((e: PointerEvent) => void) | undefined;
-    if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
-      onDown = (e: PointerEvent) => { pressedOutside = e.target === dialog && isOutside(e); };
-      onUp = (e: PointerEvent) => { if (pressedOutside && isOutside(e)) dialog.close(); pressedOutside = false; };
-      dialog.addEventListener('pointerdown', onDown);
-      dialog.addEventListener('pointerup', onUp);
-    }
-
-    return () => {
-      dialog.removeEventListener('close', handleClose);
-      if (onDown) dialog.removeEventListener('pointerdown', onDown);
-      if (onUp) dialog.removeEventListener('pointerup', onUp);
-    };
-  }, [dialogRef, onClose]);
-}
 
 export type PaletteGroupKey = 'remote' | 'pages' | 'actions' | 'sessions' | 'messages' | 'skills';
 export type PaletteCapBucket = 'remoteSessions' | 'localSessions';
@@ -86,6 +49,11 @@ export interface PaletteEntry {
   badge?: string;
   keywords: string;
   run: () => void;
+}
+
+export function clampPaletteActiveIndex(activeIndex: number, itemCount: number): number {
+  if (itemCount <= 0) return -1;
+  return activeIndex >= 0 && activeIndex < itemCount ? activeIndex : 0;
 }
 
 export function filterPaletteEntries(entries: readonly PaletteEntry[], query: string): PaletteEntry[] {
@@ -129,6 +97,7 @@ export function CommandPaletteModal({
   onOpenSettingsRunner,
   onOpenRemoteSession,
   onToggleQuickTheme,
+  onOpenShortcuts,
 }: {
   store: OsmatProductStore;
   localChatId?: string;
@@ -141,6 +110,7 @@ export function CommandPaletteModal({
   onOpenSettingsRunner?: () => void;
   onOpenRemoteSession?: (runnerId: string, hubSessionId: string) => void;
   onToggleQuickTheme: () => void;
+  onOpenShortcuts?: () => void;
 }) {
   const { t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -152,7 +122,9 @@ export function CommandPaletteModal({
   const [activeIdx, setActiveIdx] = useState<number>(0);
   const [messageHits, setMessageHits] = useState<SessionSearchHit[]>([]);
 
-  useSyncedModalDialog(dialogRef, store.commandPaletteOpen, () => store.setCommandPaletteOpen(false));
+  useNativeModalDialog(dialogRef, store.commandPaletteOpen, () => store.setCommandPaletteOpen(false), {
+    resetReturnValue: true,
+  });
 
   useEffect(() => {
     if (!store.commandPaletteOpen) {
@@ -313,6 +285,18 @@ export function CommandPaletteModal({
         keywords: 'refresh sync bootstrap 刷新 同步 重连',
         run: () => { close(); void (isPlatformGateway && agentHub ? agentHub.refreshSnapshot({ forceHello: true }) : store.refreshBootstrap()); },
       },
+      ...(onOpenShortcuts
+        ? ([
+            {
+              id: 'act-shortcuts',
+              group: 'actions',
+              label: t.cmdkKeyboardShortcuts,
+              badge: formatShortcutLabel(['Mod', '/']),
+              keywords: 'keyboard shortcuts hotkeys keybinding cheatsheet help 快捷键 键盘 热键 帮助',
+              run: () => { close(); onOpenShortcuts(); },
+            },
+          ] as PaletteEntry[])
+        : []),
       {
         id: 'act-settings', group: 'actions', label: t.cmdkOpenSettings, keywords: 'settings api key magpie 设置 网关',
         run: () => { close(); store.setSettingsOpen(true); },
@@ -348,7 +332,7 @@ export function CommandPaletteModal({
       });
     }
     return list;
-  }, [store, localChatId, agentHub, resolvedTheme, isPlatformGateway, showMobileOnly, t, onOpenAgentHubSidebar, onOpenSettingsUsage, onOpenSettingsRunner, onOpenRemoteSession, onToggleQuickTheme, onSwitchStage]);
+  }, [store, localChatId, agentHub, resolvedTheme, isPlatformGateway, showMobileOnly, t, onOpenAgentHubSidebar, onOpenSettingsUsage, onOpenSettingsRunner, onOpenRemoteSession, onToggleQuickTheme, onOpenShortcuts, onSwitchStage]);
 
   const messageEntries = useMemo<PaletteEntry[]>(() => {
     const clean = query.trim();
@@ -375,9 +359,11 @@ export function CommandPaletteModal({
     [allItems, query, messageEntries],
   );
 
+  const safeActiveIdx = clampPaletteActiveIndex(activeIdx, filtered.length);
+
   const combobox = useComboboxAria({
     open: store.commandPaletteOpen && filtered.length > 0,
-    activeIndex: activeIdx,
+    activeIndex: safeActiveIdx,
     itemCount: filtered.length,
   });
 
@@ -397,22 +383,29 @@ export function CommandPaletteModal({
 
   useEffect(() => { setActiveIdx(0); }, [query]);
 
+  useEffect(() => {
+    if (activeIdx !== 0 && (filtered.length === 0 || activeIdx >= filtered.length || activeIdx < 0)) {
+      setActiveIdx(0);
+    }
+  }, [filtered.length, activeIdx]);
+
   useLayoutEffect(() => {
-    listRef.current?.querySelector<HTMLElement>(`[data-cmdk-idx="${activeIdx}"]`)?.scrollIntoView({ block: 'nearest' });
-  }, [activeIdx]);
+    if (safeActiveIdx < 0) return;
+    listRef.current?.querySelector<HTMLElement>(`[data-cmdk-idx="${safeActiveIdx}"]`)?.scrollIntoView({ block: 'nearest' });
+  }, [safeActiveIdx]);
 
   const handleInputKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
     if (isImeComposingEvent(e)) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      if (filtered.length > 0) setActiveIdx((p) => (p + 1) % filtered.length);
+      if (filtered.length > 0) setActiveIdx((p) => (clampPaletteActiveIndex(p, filtered.length) + 1) % filtered.length);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      if (filtered.length > 0) setActiveIdx((p) => (p - 1 + filtered.length) % filtered.length);
+      if (filtered.length > 0) setActiveIdx((p) => (clampPaletteActiveIndex(p, filtered.length) - 1 + filtered.length) % filtered.length);
     } else if (e.key === 'Enter') {
       e.preventDefault();
       if (lastCompEndRef.current !== null && Math.abs(e.timeStamp - lastCompEndRef.current) < 50) return;
-      filtered[activeIdx]?.run();
+      if (safeActiveIdx >= 0) filtered[safeActiveIdx]?.run();
     }
   };
 
@@ -451,10 +444,10 @@ export function CommandPaletteModal({
                   id={combobox.getOptionId(idx)}
                   type="button"
                   role="option"
-                  aria-selected={idx === activeIdx}
+                  aria-selected={idx === safeActiveIdx}
                   data-cmdk-idx={idx}
                   className={`cmdk-item${item.snippet ? ' cmdk-item-with-snippet' : ''}`}
-                  data-active={idx === activeIdx ? 'true' : 'false'}
+                  data-active={idx === safeActiveIdx ? 'true' : 'false'}
                   onMouseEnter={() => setActiveIdx(idx)}
                   onClick={item.run}
                 >
@@ -462,10 +455,11 @@ export function CommandPaletteModal({
                     {item.group === 'remote' ? <IconMonitor size={14} />
                     : item.group === 'messages' ? <IconChat size={14} />
                     : item.group === 'pages' ? (
-                      item.id === 'nav-terminal' ? <IconTerminal size={14} /> : item.id === 'nav-prompts' ? <IconSpark size={14} /> : item.id === 'nav-devices' ? <IconPhone size={14} /> : <IconChat size={14} />
+                      item.id === 'nav-prompts' ? <IconSpark size={14} /> : item.id === 'nav-devices' ? <IconPhone size={14} /> : <IconChat size={14} />
                     ) : item.group === 'skills' ? <IconSpark size={14} />
                     : item.id === 'act-theme' ? (resolvedTheme === 'dark' ? <IconSun size={14} /> : <IconMoon size={14} />)
                     : item.id === 'act-settings' ? <IconSliders size={14} />
+                    : item.id === 'act-shortcuts' ? <IconKeyboard size={14} />
                     : item.id === 'act-refresh' ? <IconRefresh size={14} />
                     : item.id === 'act-export' ? <IconDownload size={14} />
                     : item.id === 'act-checkpoints' ? <IconLayers size={14} />
@@ -499,9 +493,12 @@ export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
   const isEn = locale === 'en';
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [scope, setScope] = useState<'session' | 'all'>('session');
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
+  const inFlightRollbackIdsRef = useRef<Set<string>>(new Set());
 
-  useSyncedModalDialog(dialogRef, store.checkpointsModalOpen, () => store.setCheckpointsModalOpen(false));
+  useNativeModalDialog(dialogRef, store.checkpointsModalOpen, () => store.setCheckpointsModalOpen(false), {
+    resetReturnValue: true,
+  });
 
   const sessionId = store.activeSession?.sessionId ?? '';
   const sessionList = useMemo(
@@ -512,8 +509,26 @@ export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
   const diffs = useCheckpointDiffs(effectiveList, scope === 'session' ? sessionId : '', store.checkpointsModalOpen);
 
   const handleRollback = async (checkpointId: string) => {
-    setBusyId(checkpointId);
-    try { await store.rollbackCheckpoint(checkpointId); } finally { setBusyId(null); }
+    if (inFlightRollbackIdsRef.current.has(checkpointId)) return;
+    inFlightRollbackIdsRef.current.add(checkpointId);
+    setBusyIds((prev) => {
+      const next = new Set(prev);
+      next.add(checkpointId);
+      return next;
+    });
+    try {
+      await store.rollbackCheckpoint(checkpointId);
+    } catch {
+      // Store handles user-facing error feedback; prevent unhandled rejection on click handler.
+    } finally {
+      inFlightRollbackIdsRef.current.delete(checkpointId);
+      setBusyIds((prev) => {
+        if (!prev.has(checkpointId)) return prev;
+        const next = new Set(prev);
+        next.delete(checkpointId);
+        return next;
+      });
+    }
   };
 
   return (
@@ -560,8 +575,8 @@ export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
                   </span>
                   {cp.rolledBack ? <span className="pill pill-muted">{t.checkpointsRolledBack}</span> : null}
                 </div>
-                <button type="button" className="btn btn-compact btn-primary" disabled={cp.rolledBack || busyId === cp.checkpointId} onClick={() => void handleRollback(cp.checkpointId)}>
-                  <span>{cp.rolledBack ? t.checkpointsRestored : busyId === cp.checkpointId ? t.checkpointsRollingBack : t.checkpointsRollbackBtn}</span>
+                <button type="button" className="btn btn-compact btn-primary" disabled={cp.rolledBack || busyIds.has(cp.checkpointId)} onClick={() => void handleRollback(cp.checkpointId)}>
+                  <span>{cp.rolledBack ? t.checkpointsRestored : busyIds.has(cp.checkpointId) ? t.checkpointsRollingBack : t.checkpointsRollbackBtn}</span>
                 </button>
               </div>
               {diffs.patch(cp) ? (

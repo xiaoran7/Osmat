@@ -23,16 +23,17 @@ import {
   resolveAttachmentScopeKey, WELCOME_ATTACHMENT_SCOPE,
 } from './productSessionTree';
 import { useSessionSearchJump } from './useSessionSearchJump';
-import { clearBootstrapSwrSnapshot, getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './productAndroidBridge';
+import { getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './productAndroidBridge';
 import {
   DEFAULT_BUILTIN_AGENTS, DEFAULT_HOST_CAPABILITIES, DEFAULT_PRODUCT_SETTINGS,
   branchProductSession, compileProductPrompt, createProductSession, deleteProductSession,
   exportProductSessionMarkdown, fetchProductBootstrap, fetchProductSession, getActiveConnectionInfo,
   getStoredGatewayBaseUrl, readCachedProductBootstrap, resolveHubApiUrl,
-  rollbackProductCheckpoint, setStoredGatewayBaseUrl, sortSessionsList,
+  rollbackProductCheckpoint, sortSessionsList,
   updateProductSession, updateProductSettings,
 } from './productApiClient';
 import { abortActiveProductRun, fetchActiveProductRuns } from './productSseClient';
+import { resetStateForGatewaySwitch } from './productGatewaySwitch';
 import { useProductRunActions, type SendPromptOptions } from './productRunActions';
 import {
   applyBootstrapModelReconciliation, applySelectedAgentChange, localComposerDefaults, readLocalMode,
@@ -71,14 +72,14 @@ export function useProductStore(options?: {
     setModals(m => m.find === open ? m : { ...m, find: open });
   }, []);
 
-  // Route legacy page switches (`terminal` / `prompts` / `devices`) smoothly into the Right Context Sidebar
+  // Route legacy page switches (`prompts` / `devices`; retired `terminal` -> `overview`) into the Right Context Sidebar
   const setActivePage = useCallback((page: MainPageId) => {
     if (page === 'chat') {
       setActivePageState('chat');
       return;
     }
     setActivePageState('chat');
-    setRightSidebarTab(page);
+    setRightSidebarTab(page === 'terminal' ? 'overview' : page);
     setRightSidebarOpen(true);
   }, [setRightSidebarOpen]);
 
@@ -221,7 +222,7 @@ export function useProductStore(options?: {
   const {
     agents: rawAgents, setAgents, workspaces, setWorkspaces, switchSessionBranchLeaf,
     refreshAgentHub, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
-    memory, setMemory, mutateMemory, skills, setSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
+    memory, setMemory, mutateMemory, skills, setSkills, skillsSyncSeqRef, connectionModeRef, reconcileSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
     terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
     commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat,
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
@@ -284,6 +285,8 @@ export function useProductStore(options?: {
     const seq = ++bootstrapSeqRef.current;
     const requestScope = resolveBootstrapSwrScopeKey();
     const requestEpoch = getBootstrapSwrScopeEpoch();
+    const startSkillsSeq = skillsSyncSeqRef.current;
+    const startConnectionMode = connectionModeRef.current;
     const isCurrentBootstrap = () =>
       seq === bootstrapSeqRef.current
       && resolveBootstrapSwrScopeKey() === requestScope
@@ -292,10 +295,15 @@ export function useProductStore(options?: {
       const boot = await fetchProductBootstrap();
       if (!isCurrentBootstrap()) return;
     setServerVersion(boot.serverVersion);
+    connectionModeRef.current = boot.connectionMode;
     setConnectionMode(boot.connectionMode); setConnectionLabel(boot.connectionLabel);
     setSessionsUnavailable(Boolean(boot.sessionsUnavailable));
     if (!boot.sessionsUnavailable) setSessions((prev) => mergeBootstrapSessionsPreservingEntries(prev, boot.sessions));
-    setMemory(boot.memory); setSkills(boot.skills); setBootstrapSeq((n) => n + 1);
+    setMemory(boot.memory);
+    if (skillsSyncSeqRef.current === startSkillsSeq || boot.connectionMode !== startConnectionMode) {
+      setSkills(reconcileSkills(boot.skills));
+    }
+    setBootstrapSeq((n) => n + 1);
     setCheckpoints(boot.checkpoints); setSettings(boot.settings); setHostCapabilities(boot.hostCapabilities);
     setOsmatHome(boot.osmatHome ?? null);
     composerRef.current.models = boot.models;
@@ -381,7 +389,7 @@ export function useProductStore(options?: {
       }
       pushToast('初始化连接失败，已切换到本地模式');
     }
-  }, [applyRestoredSessionConfig, loadHistory, pushToast, restoreComposer, setActiveSessionId, setPendingRestoreSessionId]);
+  }, [applyRestoredSessionConfig, connectionModeRef, loadHistory, pushToast, reconcileSkills, restoreComposer, setActiveSessionId, setPendingRestoreSessionId, skillsSyncSeqRef]);
   useEffect(() => { void refreshBootstrap(); }, [refreshBootstrap]);
   useDesktopLocalHubWakeup(connectionMode, refreshBootstrap);
 
@@ -405,26 +413,6 @@ export function useProductStore(options?: {
     const timer = setTimeout(() => { void refreshCompiledPrompt(false); }, 180);
     return () => clearTimeout(timer);
   }, [refreshCompiledPrompt, rightSidebarOpen, rightSidebarTab, modals.settings]);
-
-  const saveGatewayBaseUrl = useCallback(async (url: string) => {
-    setPendingApproval(null);
-    selectSessionAbortRef.current?.abort();
-    selectSessionAbortRef.current = null;
-    selectSessionSeqRef.current += 1;
-    setStoredGatewayBaseUrl(url);
-    clearBootstrapSwrSnapshot();
-    setGatewayBaseUrl(getStoredGatewayBaseUrl());
-    setActiveSessionId('');
-    sessionsRef.current = [];
-    setSessions([]);
-    setSettings(DEFAULT_PRODUCT_SETTINGS);
-    setWorkspaces([]);
-    setHistory(null);
-    hydratedSessionLruRef.current = [];
-    deletedSessionIdsRef.current.clear();
-    await refreshBootstrap();
-    pushToast(url.trim() ? '已保存服务地址并重新连接' : '已恢复默认本机自动连接');
-  }, [refreshBootstrap, pushToast, setActiveSessionId]);
 
   const activeSession = useMemo(() => sessions.find((s) => s.sessionId === activeSessionId) ?? null, [sessions, activeSessionId]);
 
@@ -569,6 +557,20 @@ export function useProductStore(options?: {
     deletedSessionIdsRef, sendPromptRef,
   });
 
+  const saveGatewayBaseUrl = useCallback(async (url: string) => {
+    resetStateForGatewaySwitch({
+      runEpochRef, runAbortRef, manualAbortedRef, setLastRunAborted, streamingRunRef, setStreamingRun,
+      liveEntriesRef, activeRunSettledRef, queuedBySessionRef, setQueuedBySession, setPendingApproval,
+      selectSessionAbortRef, selectSessionSeqRef, promptCompileSeqRef, setActiveSessionId, sessionsRef,
+      setSessions, setSessionsUnavailable, settingsRef, setSettings, setWorkspaces, setSelectedWorkspacePathState,
+      workspaceExplicitlyClearedRef, setHistory, setCheckpoints, setMemory, setSkills, setModels, composerRef,
+      setOsmatHome, setCompiledPrompt, setServerVersion, setHostCapabilities, setMagpieConnected, setAgents,
+      setAndroidStatus, hydratedSessionLruRef, deletedSessionIdsRef, setGatewayBaseUrl,
+    }, url);
+    await refreshBootstrap();
+    pushToast(url.trim() ? '已保存服务地址并重新连接' : '已恢复默认本机自动连接');
+  }, [refreshBootstrap, pushToast, setActiveSessionId, setAgents, setAndroidStatus, setMemory, setSkills, setWorkspaces]);
+
   const promoteQueuedPromptToSteer = useCallback(async (itemId: string) => {
     const target = Object.values(queuedBySessionRef.current).flat().find((it) => it.id === itemId);
     if (!target || activeSessionIdRef.current !== target.sessionId) return;
@@ -587,6 +589,10 @@ export function useProductStore(options?: {
   useEffect(() => {
     if ((connectionMode !== 'server-hub' && connectionMode !== 'android-standalone') || !activeSessionId) return;
     void reattachActiveSessionRun(activeSessionId);
+    if (connectionMode !== 'server-hub') return;
+    // The hub also starts runs itself (schedules, team wake-ups); show them and keep a send from replacing them.
+    const timer = window.setInterval(() => { if (!document.hidden) void reattachActiveSessionRun(activeSessionId); }, 4_000);
+    return () => window.clearInterval(timer);
   }, [connectionMode, activeSessionId, reattachActiveSessionRun]);
 
   useEffect(() => registerWakeFreshnessListeners({

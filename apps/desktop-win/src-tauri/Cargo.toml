@@ -1,6 +1,6 @@
 [package]
 name = "osmat-desktop"
-version = "2.10.7"
+version = "2.10.9"
 edition = "2021"
 authors = ["Tanner"]
 license = "MIT"
@@ -37,6 +37,7 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Gdi",
   "Win32_Media_Audio",
   "Win32_Media_Speech",
+  "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_LibraryLoader",
   "Win32_System_Power",

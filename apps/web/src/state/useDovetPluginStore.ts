@@ -87,6 +87,7 @@ export interface DovetPluginStore {
   totalUnread: number;
   osmatUnread: number;
   streamState: 'idle' | 'live' | 'poll' | 'reconnecting' | 'error';
+  streamNonce?: number;
   loadingRoom: boolean;
   loadingOlderRooms?: ReadonlySet<string>;
   sending: boolean;
@@ -102,6 +103,7 @@ export interface DovetPluginStore {
   ) => Promise<DovetProbeResult>;
   refreshRoom: (room?: string, opts?: { silent?: boolean }) => Promise<void>;
   refreshChannels: () => Promise<void>;
+  reconnectStream?: () => void;
   loadOlderMessages: (room?: string) => Promise<void>;
   sendText: (text: string, opts?: { room?: string; summary?: string; sessionId?: string; clientMessageId?: string }) => Promise<boolean>;
   deliverFile: (path: string, opts?: { workspacePath?: string; room?: string; summary?: string; clientMessageId?: string }) => Promise<boolean>;
@@ -138,6 +140,7 @@ export function useDovetPluginStore(params: {
   const [unreadByRoom, setUnreadByRoom] = useState(() => new Map<string, number>());
   const [loadingOlderRooms, setLoadingOlderRooms] = useState(() => new Set<string>());
   const [streamState, setStreamState] = useState<'idle' | 'live' | 'poll' | 'reconnecting' | 'error'>('idle');
+  const [streamNonce, setStreamNonce] = useState<number>(0);
   const [loadingRoom, setLoadingRoom] = useState<boolean>(false);
   const [textSendingCount, setTextSendingCount] = useState<number>(0);
   const [fileSendingCount, setFileSendingCount] = useState<number>(0);
@@ -375,6 +378,7 @@ export function useDovetPluginStore(params: {
       setStreamState('idle');
       return;
     }
+    if (streamNonce > 0) setStreamState('reconnecting');
     void refreshChannels();
     void refreshRoom('osmat', { silent: true });
     if (activeRoomRef.current !== 'osmat') void refreshRoom(activeRoomRef.current, { silent: true });
@@ -476,7 +480,23 @@ export function useDovetPluginStore(params: {
       unsubscribe();
       setStreamState('idle');
     };
-  }, [config.enabled, revision, connectionMode, clearRoomTracking, recordSeenIds, refreshChannels, refreshRoom, removeMessage]);
+  }, [config.enabled, revision, streamNonce, connectionMode, clearRoomTracking, recordSeenIds, refreshChannels, refreshRoom, removeMessage]);
+
+  useEffect(() => {
+    if (connectionMode === 'browser-local' || connectionMode === 'platform-gateway') return;
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    const onHubTokenReady = () => {
+      if (configRef.current.enabled) setStreamNonce((n) => n + 1);
+      else void reloadConfig();
+    };
+    window.addEventListener('osmat:hub-token-ready', onHubTokenReady);
+    return () => window.removeEventListener('osmat:hub-token-ready', onHubTokenReady);
+  }, [connectionMode, reloadConfig]);
+
+  const reconnectStream = useCallback(() => {
+    if (!configRef.current.enabled || connectionMode === 'browser-local') return;
+    setStreamNonce((n) => n + 1);
+  }, [connectionMode]);
 
   const loadOlderMessages = useCallback(async (roomOverride?: string) => {
     const room = roomOverride ?? activeRoomRef.current;
@@ -743,6 +763,7 @@ export function useDovetPluginStore(params: {
     totalUnread,
     osmatUnread,
     streamState,
+    streamNonce,
     loadingRoom,
     loadingOlderRooms,
     sending,
@@ -755,6 +776,7 @@ export function useDovetPluginStore(params: {
     probeConnection,
     refreshRoom,
     refreshChannels,
+    reconnectStream,
     loadOlderMessages,
     sendText,
     deliverFile,
@@ -766,8 +788,8 @@ export function useDovetPluginStore(params: {
     markRoomRead,
   }), [
     config, configLoaded, revision, roomScopeKey, channels, activeRoom, roomPages, unreadByRoom,
-    totalUnread, osmatUnread, streamState, loadingRoom, loadingOlderRooms, sending, sendingText, uploadingFiles, savingConfig,
-    selectRoom, reloadConfig, saveConfig, probeConnection, refreshRoom, refreshChannels,
+    totalUnread, osmatUnread, streamState, streamNonce, loadingRoom, loadingOlderRooms, sending, sendingText, uploadingFiles, savingConfig,
+    selectRoom, reloadConfig, saveConfig, probeConnection, refreshRoom, refreshChannels, reconnectStream,
     loadOlderMessages, sendText, deliverFile, uploadFiles, pullMessageToWorkspace,
     createChannel, deleteChannel, revokeMessage, markRoomRead,
   ]);

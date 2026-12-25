@@ -8,6 +8,8 @@ pub mod floor_job;
 pub mod safety_gate;
 pub mod system_telemetry;
 pub mod uia_and_capture;
+mod uia_pid_gate;
+pub mod uia_selector;
 pub mod window_capture;
 
 pub use actuation::{

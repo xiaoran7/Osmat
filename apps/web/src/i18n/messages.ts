@@ -5,6 +5,10 @@
  * Author: Tanner
  */
 import { createContext, createElement, useContext, useMemo, type ReactNode } from 'react';
+import { AGENTHUB_PANEL_MESSAGES_EN, AGENTHUB_PANEL_MESSAGES_ZH } from './agentHubPanelMessages';
+import { COLLAB_WORKSPACE_MESSAGES_EN, COLLAB_WORKSPACE_MESSAGES_ZH } from './collabWorkspaceMessages';
+import { DEVICES_TERMINAL_MESSAGES_EN, DEVICES_TERMINAL_MESSAGES_ZH } from './devicesTerminalMessages';
+import { MAGPIE_MESSAGES_EN, MAGPIE_MESSAGES_ZH } from './magpieMessages';
 import { MODAL_MESSAGES_EN, MODAL_MESSAGES_ZH } from './modalMessages';
 
 export type OsmatLocale = 'zh' | 'en';
@@ -158,9 +162,10 @@ export const MESSAGES = {
     // Auxiliary Panel
     auxTitle: '辅助面板',
     tabCollab: '并行协作',
+    tabTeam: 'Agent 团队',
+    tabBoard: '任务看板',
     tabFiles: '项目文件',
     tabReview: '变更记录',
-    tabTerminal: '内置终端',
     tabPrompts: '技能与工具',
     tabDevices: '设备协同',
     tabProcesses: '后台进程',
@@ -312,7 +317,34 @@ export const MESSAGES = {
     clearMediaBtn: '移除壁纸',
     mediaUrlPlaceholder: '或粘贴图片 / 视频直链地址…',
     applyUrlBtn: '应用链接',
+
+    // Error Boundary & Lazy Stage Loading
+    errorBoundaryRecovering: '正在恢复界面…',
+    errorBoundaryTitle: '此区域暂时无法显示',
+    errorBoundaryDesc: '你可以重试恢复当前区域，或刷新页面。',
+    errorBoundaryRetry: '重试',
+    errorBoundaryReload: '刷新页面',
+    errorBoundaryBackToChat: '返回对话',
+    errorBoundaryClose: '关闭',
+    errorBoundaryCopyReport: '复制诊断报告',
+    errorBoundaryCopied: '已复制报告',
+    errorBoundaryCopyFallbackHint: '当前环境无法访问剪贴板，请手动全选下方诊断信息并复制。',
+    errorBoundaryTechnicalDetails: '技术详情',
+    errorBoundaryHideDetails: '收起技术详情',
+    errorBoundaryDetailsAriaLabel: '诊断报告内容',
+    lazyLoadingDefault: '正在加载界面…',
+    lazyLoadingSession: '正在加载会话…',
+    lazyLoadingDovet: '正在加载 Dovet…',
+    lazyLoadingMagpie: '正在加载 Magpie…',
+    lazyLoadingSidebar: '正在加载辅助侧栏…',
+    lazyLoadingCommandPalette: '正在加载命令面板…',
+    lazyLoadingCheckpoints: '正在加载检查点…',
+    lazyLoadingSettings: '正在加载设置…',
     ...MODAL_MESSAGES_ZH,
+    ...COLLAB_WORKSPACE_MESSAGES_ZH,
+    ...DEVICES_TERMINAL_MESSAGES_ZH,
+    ...AGENTHUB_PANEL_MESSAGES_ZH,
+    ...MAGPIE_MESSAGES_ZH,
   },
   en: {
     // Shell & Sidebar
@@ -462,9 +494,10 @@ export const MESSAGES = {
     // Auxiliary Panel
     auxTitle: 'Context Panel',
     tabCollab: 'Parallel Collab',
+    tabTeam: 'Agent team',
+    tabBoard: 'Task board',
     tabFiles: 'Workspace Files',
     tabReview: 'Changes',
-    tabTerminal: 'Terminal',
     tabPrompts: 'Skills & Tools',
     tabDevices: 'Devices',
     tabProcesses: 'CLI Processes',
@@ -616,24 +649,58 @@ export const MESSAGES = {
     clearMediaBtn: 'Remove Media',
     mediaUrlPlaceholder: 'Or paste direct image / video URL…',
     applyUrlBtn: 'Apply URL',
+
+    // Error Boundary & Lazy Stage Loading
+    errorBoundaryRecovering: 'Recovering view…',
+    errorBoundaryTitle: 'This view could not be displayed',
+    errorBoundaryDesc: 'You can retry loading this section or reload the page.',
+    errorBoundaryRetry: 'Retry',
+    errorBoundaryReload: 'Reload',
+    errorBoundaryBackToChat: 'Return to Chat',
+    errorBoundaryClose: 'Close',
+    errorBoundaryCopyReport: 'Copy Diagnostic Report',
+    errorBoundaryCopied: 'Copied',
+    errorBoundaryCopyFallbackHint: 'Clipboard access is unavailable here. Select and copy the diagnostic report below.',
+    errorBoundaryTechnicalDetails: 'Technical details',
+    errorBoundaryHideDetails: 'Hide technical details',
+    errorBoundaryDetailsAriaLabel: 'Diagnostic report details',
+    lazyLoadingDefault: 'Loading view…',
+    lazyLoadingSession: 'Loading session…',
+    lazyLoadingDovet: 'Loading Dovet…',
+    lazyLoadingMagpie: 'Loading Magpie…',
+    lazyLoadingSidebar: 'Loading sidebar…',
+    lazyLoadingCommandPalette: 'Loading command palette…',
+    lazyLoadingCheckpoints: 'Loading checkpoints…',
+    lazyLoadingSettings: 'Loading settings…',
     ...MODAL_MESSAGES_EN,
+    ...COLLAB_WORKSPACE_MESSAGES_EN,
+    ...DEVICES_TERMINAL_MESSAGES_EN,
+    ...AGENTHUB_PANEL_MESSAGES_EN,
+    ...MAGPIE_MESSAGES_EN,
   },
 } as const;
 
 export type MessageCatalog = (typeof MESSAGES)['zh'];
+export type OsmatMessageBundle = MessageCatalog;
 
-interface I18nContextValue {
+export function getMessages(locale: OsmatLocale): MessageCatalog {
+  return MESSAGES[locale] as MessageCatalog;
+}
+
+export interface I18nContextValue {
   locale: OsmatLocale;
   t: MessageCatalog;
+  m: MessageCatalog;
   setLocale: (next: OsmatLocale) => void;
 }
 
 const defaultI18n: I18nContextValue = {
   locale: 'zh',
   t: MESSAGES.zh,
+  m: MESSAGES.zh,
   setLocale: () => {},
 };
-const I18nContext = createContext(defaultI18n);
+export const I18nContext = createContext<I18nContextValue | null>(null);
 
 export function I18nProvider({
   locale = defaultI18n.locale,
@@ -645,10 +712,14 @@ export function I18nProvider({
   children: ReactNode;
 }) {
   const catalog = MESSAGES[locale] as MessageCatalog;
-  const value = useMemo(() => ({ locale, t: catalog, setLocale }), [locale, catalog, setLocale]);
+  const value = useMemo(() => ({ locale, t: catalog, m: catalog, setLocale }), [locale, catalog, setLocale]);
   return createElement(I18nContext.Provider, { value }, children);
 }
 
 export function useI18n(): I18nContextValue {
-  return useContext(I18nContext);
+  try {
+    return useContext(I18nContext) ?? defaultI18n;
+  } catch {
+    return defaultI18n;
+  }
 }

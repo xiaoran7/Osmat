@@ -21,6 +21,10 @@ export const OSMAT_REUSED_SOCKET_ERROR_SYMBOL = Symbol.for('osmat.reusedSocketEr
 const NATIVE_GLOBAL_FETCH = globalThis.fetch;
 const KEEP_ALIVE_HTTP_AGENT = new HttpAgent({ keepAlive: true, keepAliveMsecs: 20_000, timeout: 25_000, maxSockets: 16 });
 const KEEP_ALIVE_HTTPS_AGENT = new HttpsAgent({ keepAlive: true, keepAliveMsecs: 20_000, timeout: 25_000, maxSockets: 16 });
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECT_HOPS = 20;
+const CROSS_ORIGIN_STRIPPED_HEADERS = ['authorization', 'cookie', 'proxy-authorization', 'host'] as const;
+const BODY_STRIPPED_HEADERS = ['content-encoding', 'content-language', 'content-location', 'content-type', 'content-length'] as const;
 
 function shouldBypassProxy(hostname: string, noProxyRaw: string): boolean {
   const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -78,7 +82,7 @@ function toWebResponse(
     if (Array.isArray(v)) for (const item of v) respHeaders.append(k, item);
     else respHeaders.set(k, v);
   }
-  if ((status >= 300 && status < 400) || status === 204 || status === 304 || method === 'HEAD') {
+  if (status === 204 || status === 205 || status === 304 || method === 'HEAD') {
     res.resume();
     return new Response(null, { status, headers: respHeaders });
   }
@@ -104,6 +108,8 @@ function toWebResponse(
         if (streamClosed) return;
         try {
           controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+          // Lets a slow reader hold back the sender instead of queueing without limit.
+          if ((controller.desiredSize ?? 0) <= 0) bodyStream.pause();
         } catch {
           streamClosed = true;
           signal?.removeEventListener('abort', onStreamAbort);
@@ -121,6 +127,9 @@ function toWebResponse(
         signal?.removeEventListener('abort', onStreamAbort);
         try { controller.error(err); } catch { /* closed */ }
       });
+    },
+    pull() {
+      bodyStream.resume();
     },
     cancel() {
       streamClosed = true;
@@ -234,7 +243,7 @@ export function requestViaFreshNodeHttp(params: FreshNodeHttpParams): Promise<Re
           return;
         }
         if (head.length > 0) socket.unshift(head);
-        const tlsSocket = tlsConnect({ socket, ...(isIP(rawHost) === 0 ? { servername: rawHost } : {}) });
+        const tlsSocket = tlsConnect({ socket, host: rawHost, ...(isIP(rawHost) === 0 ? { servername: rawHost } : {}) });
         cleanups.push(() => tlsSocket.destroy());
         tlsSocket.once('error', rejectOnce);
         dispatchInner(httpsRequest, {
@@ -243,7 +252,6 @@ export function requestViaFreshNodeHttp(params: FreshNodeHttpParams): Promise<Re
           port,
           path: `${url.pathname || '/'}${url.search || ''}`,
           method,
-          agent: false,
           headers: reqHeaders,
           createConnection: () => tlsSocket,
         });
@@ -291,6 +299,45 @@ function normalizeNodeBody(rawBody: RequestInit['body']): { supported: true; bod
   return { supported: false };
 }
 
+async function resolveNormalizedBody(
+  input: string | URL | Request,
+  init: RequestInit | undefined,
+  method: string,
+  signal: AbortSignal | undefined,
+  headers: Headers,
+): Promise<{ supported: true; body?: string | Uint8Array } | { supported: false }> {
+  if (init !== undefined && init.body !== undefined) {
+    if (init.body instanceof Blob) {
+      if (init.body.type && !headers.has('content-type')) {
+        headers.set('content-type', init.body.type);
+      }
+      return { supported: true, body: new Uint8Array(await init.body.arrayBuffer()) };
+    }
+    return normalizeNodeBody(init.body);
+  }
+  if (!(input instanceof Request) || input.body === null) {
+    return { supported: true, body: undefined };
+  }
+  if (method === 'GET' || method === 'HEAD') {
+    throw new TypeError('Request with GET/HEAD method cannot have body.');
+  }
+  if (input.bodyUsed || input.body.locked) {
+    throw new TypeError('Cannot fetch a Request whose body has already been used or locked.');
+  }
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new DOMException('Request aborted', 'AbortError');
+  }
+  return { supported: true, body: new Uint8Array(await input.arrayBuffer()) };
+}
+
+function headersToRecord(headers: Headers): Record<string, string> {
+  const record: Record<string, string> = {};
+  headers.forEach((v, k) => {
+    record[k] = v;
+  });
+  return record;
+}
+
 /**
  * Returns a proxy-aware, fresh-socket-capable `fetch` implementation for `@osmat/server` outbound clients.
  * - Preserves explicit `override` (tests / callers) verbatim.
@@ -314,38 +361,76 @@ export function createProxyAwareServerFetch(override?: typeof fetch): typeof fet
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return NATIVE_GLOBAL_FETCH(input, init);
     }
-    const proxyUrl = resolveEnvProxyUrl(parsed);
+    const initialProxyUrl = resolveEnvProxyUrl(parsed);
     const forceFresh = Boolean((init as Record<symbol, unknown> | undefined)?.[OSMAT_FRESH_SOCKET_SYMBOL]);
-    if (!proxyUrl && !forceFresh) {
-      return NATIVE_GLOBAL_FETCH(input, init);
-    }
-    if (init?.redirect === 'follow') {
-      return NATIVE_GLOBAL_FETCH(input, init);
-    }
-    const normalizedBody = normalizeNodeBody(init?.body);
-    if (!normalizedBody.supported) {
+    if (!initialProxyUrl && !forceFresh) {
       return NATIVE_GLOBAL_FETCH(input, init);
     }
 
-    const mergedHeaders = new Headers(input instanceof Request ? input.headers : undefined);
+    const redirectMode = init?.redirect ?? (input instanceof Request ? input.redirect : 'follow');
+    const currentHeaders = new Headers(input instanceof Request ? input.headers : undefined);
     if (init?.headers) {
       const extra = new Headers(init.headers);
-      extra.forEach((v, k) => mergedHeaders.set(k, v));
+      extra.forEach((v, k) => currentHeaders.set(k, v));
     }
-    const headerRecord: Record<string, string> = {};
-    mergedHeaders.forEach((v, k) => {
-      headerRecord[k] = v;
-    });
-    const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
-    const accept = (mergedHeaders.get('accept') ?? '').toLowerCase();
-    return requestViaFreshNodeHttp({
-      url: parsed,
-      method,
-      headers: headerRecord,
-      body: normalizedBody.body,
-      signal: init?.signal ?? (input instanceof Request ? input.signal : undefined),
-      proxyUrl,
-      isSse: accept.includes('text/event-stream'),
-    });
+    let currentUrl = parsed;
+    let currentMethod = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const normalizedBody = await resolveNormalizedBody(input, init, currentMethod, signal, currentHeaders);
+    if (!normalizedBody.supported) {
+      return NATIVE_GLOBAL_FETCH(input, init);
+    }
+    let currentBody = normalizedBody.body;
+    const isSse = (currentHeaders.get('accept') ?? '').toLowerCase().includes('text/event-stream');
+
+    for (let hops = 0; ; hops += 1) {
+      const proxyUrl = hops === 0 ? initialProxyUrl : resolveEnvProxyUrl(currentUrl);
+      const response = await requestViaFreshNodeHttp({
+        url: currentUrl,
+        method: currentMethod,
+        headers: headersToRecord(currentHeaders),
+        body: currentBody,
+        signal,
+        proxyUrl,
+        isSse,
+      });
+
+      if (!REDIRECT_STATUSES.has(response.status) || redirectMode === 'manual') {
+        return response;
+      }
+      const location = response.headers.get('location');
+      if (!location) {
+        return response;
+      }
+      await response.body?.cancel().catch(() => undefined);
+      if (redirectMode === 'error') {
+        throw new TypeError(`Unexpected redirect (${response.status}) with redirect mode "error"`);
+      }
+      if (hops >= MAX_REDIRECT_HOPS) {
+        throw new TypeError(`Too many redirects (exceeded ${MAX_REDIRECT_HOPS} hops)`);
+      }
+
+      let nextUrl: URL;
+      try {
+        nextUrl = new URL(location, currentUrl);
+      } catch {
+        throw new TypeError(`Invalid redirect Location URL: ${location}`);
+      }
+      if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
+        throw new TypeError(`Unsupported redirect protocol: ${nextUrl.protocol}`);
+      }
+      if (nextUrl.origin !== currentUrl.origin) {
+        for (const key of CROSS_ORIGIN_STRIPPED_HEADERS) currentHeaders.delete(key);
+      }
+      if (
+        ((response.status === 301 || response.status === 302) && currentMethod === 'POST') ||
+        (response.status === 303 && currentMethod !== 'GET' && currentMethod !== 'HEAD')
+      ) {
+        currentMethod = 'GET';
+        currentBody = undefined;
+        for (const key of BODY_STRIPPED_HEADERS) currentHeaders.delete(key);
+      }
+      currentUrl = nextUrl;
+    }
   }) as typeof fetch;
 }

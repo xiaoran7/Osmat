@@ -120,6 +120,33 @@ describe('@osmat/plugins DovetRelayClient & guardrails', () => {
     const redirProbe = await redirectClient.probe();
     expect(redirProbe.ok).toBe(false);
     expect(redirProbe.error).toBe('DOVET_REDIRECT_BLOCKED');
+
+    // Opaque redirect (status 0 under redirect: 'manual') must also classify as DOVET_REDIRECT_BLOCKED (HTTP 502)
+    let opaqueBodyCancelled = false;
+    const opaqueRedirectClient = new DovetRelayClient({
+      serverUrl: 'https://clip.example.com',
+      authCode: 'secret-code',
+      fetchImpl: (async () =>
+        ({
+          type: 'opaqueredirect',
+          status: 0,
+          ok: false,
+          headers: new Headers(),
+          body: {
+            cancel: async () => {
+              opaqueBodyCancelled = true;
+            },
+          },
+        }) as unknown as Response) as typeof fetch,
+    });
+    await expect(opaqueRedirectClient.listRooms()).rejects.toMatchObject({
+      code: 'DOVET_REDIRECT_BLOCKED',
+      status: 502,
+    });
+    expect(opaqueBodyCancelled).toBe(true);
+    const opaqueProbe = await opaqueRedirectClient.probe();
+    expect(opaqueProbe.ok).toBe(false);
+    expect(opaqueProbe.error).toBe('DOVET_REDIRECT_BLOCKED');
   });
 
   it('hardens security fence against NTFS ADS, trailing dots, *.env, plaintext public HTTP, surrogate truncation, and dual-path checks', async () => {

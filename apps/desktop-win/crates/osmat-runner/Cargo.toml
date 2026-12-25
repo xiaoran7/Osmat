@@ -1,6 +1,6 @@
 [package]
 name = "osmat-runner"
-version = "2.10.7"
+version = "2.10.9"
 edition = "2021"
 authors = ["Tanner"]
 license = "MIT"

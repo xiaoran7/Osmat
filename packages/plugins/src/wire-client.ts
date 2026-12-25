@@ -33,7 +33,7 @@ import {
 } from './http-resilience.js';
 
 /**
- * Multi-Protocol SSE Wire Client (`v2.10.7`):
+ * Multi-Protocol SSE Wire Client (`v2.10.9`):
  * Supports Anthropic `/v1/messages`, OpenAI `/v1/responses` (Codex / GPT-5+),
  * OpenAI `/v1/chat/completions`, and native Google Gemini `/v1beta/...:streamGenerateContent`
  * using pure Web-standard `fetch`, `ReadableStream`, and `TextDecoder` (zero `node:*` runtime imports).
@@ -43,7 +43,7 @@ import {
 
 const DEFAULT_ENDPOINT_BASE = 'http://127.0.0.1:3425';
 const DEFAULT_CALLER_KEY = 'magpie-osmat';
-const OSMAT_WIRE_USER_AGENT = 'osmat/2.10.7';
+const OSMAT_WIRE_USER_AGENT = 'osmat/2.10.9';
 const RETRYABLE_WIRE_STATUS = new Set([429, 502, 503, 504, 520, 522, 524, 529]);
 const WIRE_MAX_RETRIES = 2;
 const WIRE_RETRY_DELAYS_MS = [600, 1500];
@@ -184,14 +184,14 @@ function formatAnthropicMessages(
       const replayThinkingBlocks: Array<Record<string, unknown>> = [];
       if (Array.isArray(msg.thinkingBlocks) && msg.thinkingBlocks.length > 0) {
         for (const tb of msg.thinkingBlocks) {
-          if (tb.type === 'thinking' && tb.thinking && tb.signature) {
+          if (tb.type === 'thinking' && typeof tb.thinking === 'string' && Boolean(tb.signature)) {
             replayThinkingBlocks.push({ type: 'thinking', thinking: tb.thinking, signature: tb.signature });
           } else if (tb.type === 'redacted_thinking' && tb.data) {
             replayThinkingBlocks.push({ type: 'redacted_thinking', data: tb.data });
           }
         }
       } else {
-        if (msg.thinking && msg.thinkingSignature) {
+        if (typeof msg.thinking === 'string' && Boolean(msg.thinkingSignature)) {
           replayThinkingBlocks.push({ type: 'thinking', thinking: msg.thinking, signature: msg.thinkingSignature });
         }
         if (msg.redactedThinking) {
@@ -282,7 +282,15 @@ export function buildAnthropicMessagesBody(request: WireTurnRequest): Record<str
       supportsAnthropicExtendedThinking(request.model.id),
   );
   let budgetTokens =
-    request.effort === 'low' ? 2048 : request.effort === 'medium' ? 4096 : request.effort === 'xhigh' ? 16384 : 8192;
+    request.effort === 'minimal'
+      ? 1024
+      : request.effort === 'low'
+        ? 2048
+        : request.effort === 'medium'
+          ? 4096
+          : request.effort === 'xhigh'
+            ? 16384
+            : 8192;
   let safeMaxTokens = Math.min(requestedMax, modelMaxOut);
   if (enableThinking) {
     safeMaxTokens = Math.min(Math.max(safeMaxTokens, budgetTokens + 4096), modelMaxOut);
@@ -715,6 +723,7 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
           ttftMs,
           usage: outcome.usage,
           errorMessage: safeStreamError,
+          ...(firstDeltaMs !== undefined && outcome.streamError.startsWith('Unexpected EOF:') ? { streamInterrupted: true } : {}),
         };
       }
 
@@ -755,13 +764,16 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
         ? `Wire request aborted: ${safeDetail}`
         : `Wire network error (${protocol}): ${safeDetail}`;
       request.onEvent?.({ type: 'error', message: errorMessage });
-      return createErrorTurnResult(
+      const failed = createErrorTurnResult(
         protocol,
         request.model.id,
         request.model.provider,
         errorMessage,
         firstDeltaMs ?? 0,
       );
+      const interrupted = !request.signal?.aborted && firstDeltaMs !== undefined &&
+        (isTransientWireNetworkError(err) || /idle timeout|terminated/i.test(info.detail));
+      return interrupted ? { ...failed, streamInterrupted: true } : failed;
     }
   }
   return createErrorTurnResult(protocol, request.model.id, request.model.provider, 'Wire request failed after retries.');

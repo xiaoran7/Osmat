@@ -1,0 +1,301 @@
+/**
+ * Installs skills from Git repositories into `<skillsDir>/<id>/` (`skill-installer.ts`).
+ * Author: Tanner
+ */
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, relative, sep } from 'node:path';
+import { scanSkillContent } from '@osmat/harness';
+import type { SkillDocument, SkillGitOrigin, SkillInstallCandidate, SkillInstallPreview } from '@osmat/protocol';
+import { extractFrontmatterSkillId, parseSkillMarkdownFile, sanitizeSkillSlug, SKILL_ORIGIN_FILE, writeCustomSkillToOsmatHome } from './osmat-home.js';
+import { execGit } from './worktree-git-helpers.js';
+
+const CLONE_TIMEOUT_MS = 90_000;
+const MAX_SEARCH_DEPTH = 5;
+const MAX_CANDIDATES = 200;
+const MAX_FILES = 300;
+const MAX_TOTAL_BYTES = 10 * 1024 * 1024;
+const MAX_SKILL_MD_BYTES = 256 * 1024;
+
+export class SkillInstallError extends Error {}
+
+export interface SkillInstallHost {
+  getSkill(id: string): SkillDocument | undefined;
+  /** Reloads the skills folder after its files changed. */
+  reload(): Promise<unknown>;
+}
+
+type StoredOrigin = SkillGitOrigin & { digest: string };
+
+/** Accepts `owner/repo` for GitHub, or an https address without credentials. */
+export function normalizeSkillRepo(input: unknown): string {
+  const text = typeof input === 'string' ? input.trim() : '';
+  if (/^[\w.-]+\/[\w.-]+$/.test(text)) return `https://github.com/${text.replace(/\.git$/, '')}`;
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new SkillInstallError('请填写 GitHub 的 "作者/仓库"，或完整的 https 仓库地址。');
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+    throw new SkillInstallError('仓库地址须以 https:// 开头，且不能带账号、密码或参数。');
+  }
+  const path = url.pathname.replace(/\/+$/, '').replace(/\.git$/, '');
+  if (path.split('/').length < 3 || (url.hostname === 'github.com' && path.split('/').length !== 3)) {
+    throw new SkillInstallError('请填写仓库首页的地址，不要带分支或文件夹。');
+  }
+  return `https://${url.host}${path}`;
+}
+
+/** On Unix a backslash is an ordinary character of a file name and must stay one. */
+function slashPath(from: string, to: string): string {
+  return relative(from, to).split(sep).join('/');
+}
+
+/** Relative paths of the regular files under `dir`; links are left out so nothing outside it is ever copied. */
+function listFiles(dir: string): string[] {
+  const files: string[] = [];
+  const walk = (current: string): void => {
+    for (const entry of readdirSync(current, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      if (files.length > MAX_FILES || entry.name === '.git' || entry.name === 'node_modules' || entry.name === SKILL_ORIGIN_FILE) continue;
+      const full = join(current, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile()) files.push(slashPath(dir, full));
+    }
+  };
+  walk(dir);
+  return files;
+}
+
+/** Windows may still hold a file for a moment; what was done before must not be reported as failed because of that. */
+function removeTemp(dir: string): void {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  } catch (err) {
+    console.warn(`[osmat-hub] could not remove ${dir}`, err);
+  }
+}
+
+function findSkillDirs(root: string): string[] {
+  const found: string[] = [];
+  const walk = (dir: string, depth: number): void => {
+    if (found.length >= MAX_CANDIDATES) return;
+    const entries = readdirSync(dir, { withFileTypes: true });
+    if (entries.some((entry) => entry.isFile() && entry.name === 'SKILL.md')) {
+      found.push(dir);
+      return;
+    }
+    if (depth >= MAX_SEARCH_DEPTH) return;
+    for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      if (entry.isDirectory() && entry.name !== '.git' && entry.name !== 'node_modules') walk(join(dir, entry.name), depth + 1);
+    }
+  };
+  walk(root, 0);
+  return found;
+}
+
+/** Switching a skill on or off rewrites its frontmatter, so only what the user would call its content counts. */
+function digestOf(dir: string): string {
+  const hash = createHash('sha256');
+  for (const file of listFiles(dir)) {
+    const raw = readFileSync(join(dir, file));
+    const parsed = file === 'SKILL.md' ? parseSkillMarkdownFile(raw.toString('utf8'), 'skill', '') : null;
+    hash.update(`${file}\0`).update(parsed ? JSON.stringify([parsed.name, parsed.summary, parsed.content, parsed.category, parsed.requiresTools]) : raw).update('\0');
+  }
+  return hash.digest('hex');
+}
+
+/** One download at a time for the whole process. */
+let busy = false;
+
+export class SkillInstaller {
+  constructor(
+    private readonly host: SkillInstallHost,
+    private readonly skillsDir: string | null,
+    private readonly cloneUrl: (repo: string) => string = (repo) => repo,
+  ) {}
+
+  /** Installed skills with where they came from. */
+  origins(): Array<SkillGitOrigin & { id: string }> {
+    if (!this.skillsDir || !existsSync(this.skillsDir)) return [];
+    return readdirSync(this.skillsDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+      .flatMap((entry) => {
+        const origin = this.originOf(entry.name);
+        return origin ? [{ id: entry.name, repo: origin.repo, path: origin.path, commit: origin.commit, installedAt: origin.installedAt }] : [];
+      });
+  }
+
+  /** The newest commit of each repository in use, or an error for one that cannot be reached. */
+  async latestCommits(): Promise<Record<string, { commit?: string; error?: string }>> {
+    const repos = [...new Set(this.origins().map((origin) => origin.repo))];
+    return Object.fromEntries(await Promise.all(repos.map(async (repo) => {
+      const res = await this.git(tmpdir(), repo, ['ls-remote', '--', this.cloneUrl(repo), 'HEAD'], 20_000);
+      const commit = /^([0-9a-f]{40,64})\s/.exec(res.stdout)?.[1];
+      return [repo, res.ok && commit ? { commit } : { error: '无法读取仓库。' }] as const;
+    })));
+  }
+
+  async preview(input: unknown): Promise<SkillInstallPreview> {
+    const repo = normalizeSkillRepo(input);
+    return this.withClone(repo, async (root, commit) => ({ repo, commit, skills: this.inspect(repo, root).map(({ candidate }) => candidate) }));
+  }
+
+  /** `commit` and `localDigests` (by path) are what the user looked at; anything that changed since has to be looked at again. */
+  async install(input: unknown, commit: unknown, paths: unknown, localDigests: unknown = {}): Promise<string[]> {
+    const repo = normalizeSkillRepo(input);
+    const skillsDir = this.skillsDir;
+    if (!skillsDir) throw new SkillInstallError('当前服务没有数据目录，不能安装技能。');
+    if (!Array.isArray(paths) || paths.length === 0) throw new SkillInstallError('请至少选择一个技能。');
+    return this.withClone(repo, async (root, head) => {
+      if (head !== commit) throw new SkillInstallError('仓库在你查看之后有更新，请重新查看再安装。');
+      const found = this.inspect(repo, root);
+      const chosen = [...new Set(paths)].map((path) => {
+        const match = found.find(({ candidate }) => candidate.path === path);
+        if (!match) throw new SkillInstallError(`仓库里没有 "${String(path)}"。`);
+        if (match.candidate.problem) throw new SkillInstallError(`"${match.candidate.name}" 不能安装：${match.candidate.problem}`);
+        const seen = Object.entries(localDigests ?? {}).find(([path]) => path === match.candidate.path)?.[1];
+        if (match.candidate.localDigest !== seen) throw new SkillInstallError(`"${match.candidate.name}" 在你查看之后有改动，请重新查看再安装。`);
+        return match;
+      });
+      // Nothing else runs between the check above and the last replacement.
+      for (const { dir, candidate } of chosen) {
+        this.place(skillsDir, dir, candidate, { repo, path: candidate.path, commit: head, installedAt: new Date().toISOString(), digest: digestOf(dir) });
+      }
+      await this.host.reload();
+      return chosen.map(({ candidate }) => candidate.id);
+    });
+  }
+
+  private inspect(repo: string, root: string): Array<{ dir: string; candidate: SkillInstallCandidate }> {
+    const seen = new Set<string>();
+    return findSkillDirs(root).map((dir) => {
+      const path = slashPath(root, dir);
+      if (statSync(join(dir, 'SKILL.md')).size > MAX_SKILL_MD_BYTES) {
+        const name = path ? basename(path) : basename(repo);
+        return {
+          dir,
+          candidate: { id: sanitizeSkillSlug(name), name, summary: '', path, fileCount: 0, scanStatus: 'clean', scanFindings: [], problem: 'SKILL.md 超过 256 KB。', installed: false, modified: false },
+        };
+      }
+      const files = listFiles(dir);
+      const raw = readFileSync(join(dir, 'SKILL.md'), 'utf8');
+      // An id cut at a dash changes when it is normalized again, and the folder must keep matching it.
+      const id = sanitizeSkillSlug(extractFrontmatterSkillId(raw, path ? basename(path) : basename(repo)));
+      const parsed = parseSkillMarkdownFile(raw, id, '');
+      const findings: string[] = [];
+      let totalBytes = 0;
+      let lfs = false;
+      if (files.length <= MAX_FILES) {
+        for (const file of files) {
+          const { size } = statSync(join(dir, file));
+          totalBytes += size;
+          if (totalBytes > MAX_TOTAL_BYTES) break;
+          // UTF-16 scripts and padded ones carry NUL bytes and still run; without them their commands are readable here.
+          const content = readFileSync(join(dir, file), 'utf8').replaceAll('\0', '');
+          lfs ||= content.startsWith('version https://git-lfs.github.com/spec/');
+          findings.push(...scanSkillContent(content).findings.map((finding) => `${file}: ${finding}`));
+        }
+      }
+      const blocked = findings.some((finding) => finding.includes('[BLOCKED]'));
+      const origin = this.originOf(id);
+      const installed = origin?.repo === repo && origin.path === path;
+      const localDigest = installed ? digestOf(join(this.skillsDir!, id)) : undefined;
+      const existing = this.host.getSkill(id);
+      const problem = !parsed ? 'SKILL.md 是空的。'
+        : files.length > MAX_FILES || totalBytes > MAX_TOTAL_BYTES ? `文件超过 ${MAX_FILES} 个或 ${MAX_TOTAL_BYTES / 1024 / 1024} MB。`
+          : lfs ? '包含 Git LFS 文件，暂不支持。'
+          : blocked ? '安全扫描发现危险内容。'
+            : seen.has(id) ? '仓库里有同名技能。'
+              : existing?.builtin ? '与内置技能同名。'
+                : !installed && (existing || (this.skillsDir && existsSync(join(this.skillsDir, id)))) ? '已有同名技能，请先删除它。'
+                  : undefined;
+      seen.add(id);
+      return {
+        dir,
+        candidate: {
+          id, name: parsed?.name ?? id, summary: parsed?.summary ?? '', path, fileCount: files.length,
+          scanStatus: blocked ? 'blocked' : findings.length > 0 ? 'warn' : 'clean', scanFindings: findings, problem, installed,
+          modified: installed && localDigest !== origin.digest, localDigest,
+        },
+      };
+    });
+  }
+
+  private place(skillsDir: string, from: string, { id }: SkillInstallCandidate, origin: StoredOrigin): void {
+    mkdirSync(skillsDir, { recursive: true });
+    // Dot folders are ignored by the skill loader, so a half-copied skill is never picked up.
+    const staging = mkdtempSync(join(skillsDir, '.installing-'));
+    const target = join(skillsDir, id);
+    try {
+      const next = join(staging, id);
+      for (const file of listFiles(from)) {
+        mkdirSync(dirname(join(next, file)), { recursive: true });
+        cpSync(join(from, file), join(next, file));
+      }
+      const before = this.host.getSkill(id);
+      const skill = parseSkillMarkdownFile(readFileSync(join(from, 'SKILL.md'), 'utf8'), id, '')!;
+      // A repository must not be able to put its skill into every conversation by itself.
+      writeCustomSkillToOsmatHome(staging, { ...skill, id, enabled: before?.enabled ?? true, autoLoad: before?.autoLoad ?? false });
+      writeFileSync(join(next, SKILL_ORIGIN_FILE), `${JSON.stringify(origin, null, 2)}\n`);
+      const previous = join(staging, '.previous');
+      if (existsSync(target)) renameSync(target, previous);
+      try {
+        renameSync(next, target);
+      } catch (err) {
+        if (existsSync(previous)) renameSync(previous, target);
+        throw err;
+      }
+    } finally {
+      removeTemp(staging);
+    }
+  }
+
+  private originOf(id: string): StoredOrigin | null {
+    const file = this.skillsDir ? join(this.skillsDir, id, SKILL_ORIGIN_FILE) : '';
+    if (!file || !existsSync(file) || !existsSync(join(dirname(file), 'SKILL.md'))) return null;
+    try {
+      const origin = JSON.parse(readFileSync(file, 'utf8')) as StoredOrigin;
+      return typeof origin.repo === 'string' && typeof origin.path === 'string' && typeof origin.commit === 'string' ? origin : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async withClone<T>(repo: string, use: (root: string, commit: string) => Promise<T>): Promise<T> {
+    if (busy) throw new SkillInstallError('正在处理另一个仓库，请稍后再试。');
+    const dir = mkdtempSync(join(tmpdir(), 'osmat-skill-'));
+    busy = true;
+    try {
+      const root = join(dir, 'repo');
+      const cloned = await this.git(dir, repo, ['clone', '--quiet', '--no-checkout', '--template=', '--depth', '1', '--no-tags', '--no-recurse-submodules', '--', this.cloneUrl(repo), root], CLONE_TIMEOUT_MS);
+      if (/ENOENT/.test(cloned.stderr)) throw new SkillInstallError('这台机器没有安装 Git，安装后才能从仓库安装技能。');
+      if (!cloned.ok) throw new SkillInstallError(`无法下载仓库：${cloned.stderr.trim().split('\n').at(-1)?.slice(0, 300) || '未知错误'}`);
+      const head = await execGit(root, ['rev-parse', 'HEAD']);
+      if (!head.ok) throw new SkillInstallError('仓库是空的。');
+      // This file outranks the repository's own .gitattributes: files are written as stored, and no content filter set up on this machine runs on them.
+      mkdirSync(join(root, '.git/info'), { recursive: true });
+      writeFileSync(join(root, '.git/info/attributes'), '* -filter -text -eol -ident -working-tree-encoding\n');
+      const checkedOut = await this.git(root, repo, ['reset', '--hard', '--quiet'], CLONE_TIMEOUT_MS);
+      if (!checkedOut.ok) throw new SkillInstallError('无法取出仓库里的文件。');
+      // Links are checked out as small text files on every system; drop them so they are neither shown nor installed.
+      const tracked = await execGit(root, ['ls-files', '-s', '-z']);
+      if (!tracked.ok) throw new SkillInstallError('无法读取仓库的文件列表。');
+      for (const line of tracked.stdout.split('\0')) if (line.startsWith('120000 ')) rmSync(join(root, line.slice(line.indexOf('\t') + 1)), { force: true });
+      return await use(root, head.stdout.trim());
+    } finally {
+      busy = false;
+      removeTemp(dir);
+    }
+  }
+
+  private git(cwd: string, repo: string, args: string[], timeoutMs: number) {
+    const scheme = new URL(this.cloneUrl(repo)).protocol.slice(0, -1);
+    const config = [
+      'core.symlinks=false', 'core.autocrlf=false', 'core.fsmonitor=false', 'core.hooksPath=/dev/null', 'submodule.recurse=false',
+      'protocol.allow=never', `protocol.${scheme}.allow=always`,
+    ].flatMap((entry) => ['-c', entry]);
+    return execGit(cwd, [...config, ...args], timeoutMs, { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' });
+  }
+}

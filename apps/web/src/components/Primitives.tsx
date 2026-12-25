@@ -19,6 +19,7 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { useI18n } from '../i18n/messages';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import {
   consumeTopOverlayBack,
@@ -27,6 +28,7 @@ import {
 } from '../utils/overlayBackStack';
 import { syncDesktopWindowTheme } from '../utils/tauriHostBridge';
 import { useBottomSheetPhysics } from '../utils/useBottomSheetPhysics';
+import { useNativeModalDialog } from '../utils/useNativeModalDialog';
 import { DetailHelpToggletip } from './DetailHelpTip';
 import { useHoverTooltip } from './HoverTooltip';
 import { IconChevronRight, IconClose, IconMoon, IconSun } from './Icons';
@@ -117,6 +119,7 @@ export function SegmentedControl<T extends string>({
   mode = 'radio',
   idPrefix,
   panelId,
+  disabled = false,
 }: {
   ariaLabel: string;
   options: ReadonlyArray<SegmentOption<T>>;
@@ -127,6 +130,7 @@ export function SegmentedControl<T extends string>({
   mode?: 'radio' | 'tab';
   idPrefix?: string;
   panelId?: (value: T) => string;
+  disabled?: boolean;
 }) {
   const generatedId = useId().replace(/:/g, '');
   const baseId = idPrefix ?? generatedId;
@@ -134,6 +138,7 @@ export function SegmentedControl<T extends string>({
   const itemId = (val: T) => `${baseId}-${isTabMode ? 'tab' : 'seg'}-${val}`;
 
   const handleKeyDown = (idx: number, e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (disabled) return;
     let nextIdx = -1;
     if (e.key === 'ArrowRight') nextIdx = (idx + 1) % options.length;
     else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + options.length) % options.length;
@@ -154,6 +159,7 @@ export function SegmentedControl<T extends string>({
     <div
       role={isTabMode ? 'tablist' : 'radiogroup'}
       aria-label={ariaLabel}
+      aria-disabled={disabled || undefined}
       className={`ht-seg-track${compact ? ' is-compact' : ''}${isScrollable ? ' is-scrollable' : ''}`}
     >
       {options.map((opt, idx) => {
@@ -167,9 +173,11 @@ export function SegmentedControl<T extends string>({
             aria-checked={isTabMode ? undefined : selected}
             aria-selected={isTabMode ? selected : undefined}
             aria-controls={panelId?.(opt.value)}
+            disabled={disabled}
             tabIndex={selected ? 0 : -1}
             className={`ht-seg-btn${selected ? ' active' : ''}`}
             onClick={() => {
+              if (disabled) return;
               if (!selected) triggerControlHaptic('tick');
               onChange(opt.value);
             }}
@@ -242,6 +250,7 @@ export function BottomSheet({
   fixedTop,
   children,
 }: BottomSheetProps) {
+  const { t } = useI18n();
   const titleId = useId().replace(/:/g, '');
   const panelRef = useRef<HTMLDivElement | null>(null);
   const backdropPointerDownRef = useRef<boolean>(false);
@@ -293,7 +302,7 @@ export function BottomSheet({
             <h2 id={titleId}>{title}</h2>
             {subtitle ? <p>{subtitle}</p> : null}
           </div>
-          <button type="button" className="ht-sheet-close" aria-label="关闭面板" onClick={onClose}>
+          <button type="button" className="ht-sheet-close" aria-label={t.closeSheetAria} onClick={onClose}>
             <IconClose size={15} />
           </button>
         </div>
@@ -513,64 +522,9 @@ export function ModalDialog({
   subtitle?: string;
   children: ReactNode;
 }) {
+  const { t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    else if (!open && dialog.open) dialog.close();
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    return registerOverlayBackHandler(() => {
-      const dialog = dialogRef.current;
-      if (dialog?.open) dialog.close();
-      else onCloseRef.current();
-    });
-  }, [open]);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    const handleClose = () => onCloseRef.current();
-    dialog.addEventListener('close', handleClose);
-
-    let onPointerDown: ((event: PointerEvent) => void) | undefined;
-    let onClick: ((event: MouseEvent) => void) | undefined;
-    if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
-      let pointerDownOutside = false;
-      const isOutside = (clientX: number, clientY: number) => {
-        const rect = dialog.getBoundingClientRect();
-        return (
-          clientY < rect.top ||
-          clientY > rect.top + rect.height ||
-          clientX < rect.left ||
-          clientX > rect.left + rect.width
-        );
-      };
-      onPointerDown = (event: PointerEvent) => {
-        pointerDownOutside = event.target === dialog && isOutside(event.clientX, event.clientY);
-      };
-      onClick = (event: MouseEvent) => {
-        const shouldClose =
-          pointerDownOutside && event.target === dialog && isOutside(event.clientX, event.clientY);
-        pointerDownOutside = false;
-        if (shouldClose) dialog.close();
-      };
-      dialog.addEventListener('pointerdown', onPointerDown);
-      dialog.addEventListener('click', onClick);
-    }
-
-    return () => {
-      dialog.removeEventListener('close', handleClose);
-      if (onPointerDown) dialog.removeEventListener('pointerdown', onPointerDown);
-      if (onClick) dialog.removeEventListener('click', onClick);
-    };
-  }, []);
+  useNativeModalDialog(dialogRef, open, onClose);
 
   return (
     <dialog
@@ -585,7 +539,7 @@ export function ModalDialog({
             <h2 id={titleId} className="section-title" style={{ margin: 0 }}>{title}</h2>
             {subtitle ? <div className="muted-text">{subtitle}</div> : null}
           </div>
-          <button type="button" className="remote-modal-close" onClick={() => dialogRef.current?.close()} aria-label="关闭弹窗">
+          <button type="button" className="remote-modal-close" onClick={() => dialogRef.current?.close()} aria-label={t.closeDialogAria}>
             <IconClose size={15} />
           </button>
         </div>
@@ -650,6 +604,7 @@ export function ZeroShiftTabs<T extends string>({
 }
 
 export function ThemeToggleButton() {
+  const { t } = useI18n();
   const [resolved, setResolved] = useState<'light' | 'dark'>(() => resolveOsmatTheme(readStoredOsmatTheme()));
 
   useEffect(() => {
@@ -669,8 +624,17 @@ export function ThemeToggleButton() {
   };
 
   return (
-    <button type="button" className="btn btn-compact" onClick={handleToggle} aria-label={resolved === 'dark' ? '切换到浅色外观' : '切换到深色外观'}>
-      {resolved === 'dark' ? (<><IconSun size={15} /><span>浅色</span></>) : (<><IconMoon size={15} /><span>深色</span></>)}
+    <button
+      type="button"
+      className="btn btn-compact"
+      onClick={handleToggle}
+      aria-label={resolved === 'dark' ? t.switchToLightAria : t.switchToDarkAria}
+    >
+      {resolved === 'dark' ? (
+        <><IconSun size={15} /><span>{t.themeLightShort}</span></>
+      ) : (
+        <><IconMoon size={15} /><span>{t.themeDarkShort}</span></>
+      )}
     </button>
   );
 }

@@ -32,6 +32,10 @@ import { MAX_RUN_BODY_BYTES } from './product-run-registry.js';
 import {
   createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
 } from './production-executors.js';
+import { buildScheduleToolsRuntime } from './routes-schedules.js';
+import { buildBoardToolsRuntime } from './routes-board.js';
+import { botRunContext } from './routes-bots.js';
+import { buildTeamToolsRuntime, leadRunLimits } from './routes-teams.js';
 import { parseDispatchMode, type PrepareRunWorkspaceResult } from './routes-collab.js';
 import { buildBgProcessToolsRuntime } from './bg-process-manager.js';
 import { readWorkspaceAgentsMd } from './context-bootstrap.js';
@@ -40,6 +44,7 @@ import { buildDovetAgentToolsRuntime, composeExtraToolRuntimes } from './dovet-a
 import { buildLocalMcpToolsRuntime } from './mcp-client.js';
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
 import { magpieToolSchema } from './magpie-plugin-store.js';
+import { isRealUserTurnEntry } from './workspace-dreams.js';
 import { dreamSummarizer } from './routes-workspace-dreams.js';
 import { maskSecretKey } from './product-store.js';
 import { PRE_LOOP_ABORT_MESSAGE, PreLoopAbortError, raceWithDetachedAbort } from './pre-loop-abort.js';
@@ -70,6 +75,9 @@ function sessionToolRuntimes(
     buildBgProcessToolsRuntime({ workspaceRoot, shellError: lease?.shellError, readonly: lease?.mode === 'readonly' }),
     buildDovetAgentToolsRuntime({ dovetPluginStore, workspaceRoot, sessionId, dataDir: productStore.dataDir, fetchImpl, workspace: lease?.workspace }),
     buildCrossDeviceAgentToolsRuntime(crossDeviceBridge),
+    buildScheduleToolsRuntime(options.schedules, sessionId, { ...productStore.getSession(sessionId), ...(options.bots?.forSession(sessionId) ? { target: 'session' } : {}) }),
+    buildTeamToolsRuntime(options.teams, sessionId, productStore.getSession(sessionId) ?? undefined),
+    buildBoardToolsRuntime(options.board, productStore.getSession(sessionId) ?? undefined),
   ];
 }
 
@@ -247,19 +255,19 @@ export async function handleProductRuntimeRoute(
     const { activeTools, deferredToolPool, toolSchemaMap } = initializeLoopToolSurface({
       decision, surface: decision.executionPlane === 'phone-direct-api' ? 'android' : 'desktop', adbConnected,
       subagentDepth: 0, readonlySubagent: false,
-      options: { tieredTools: useTieredTools, extraTools, priorEntries: existingSession?.entries, activeLeafId: effectiveActiveLeafId },
+      options: { tieredTools: useTieredTools, extraTools, allowedToolNames: leadRunLimits(options.teams, sessionId ?? '')?.toolNames, priorEntries: existingSession?.entries, activeLeafId: effectiveActiveLeafId },
     });
     const deferredTools = deferredToolPool.filter((tool) => !toolSchemaMap.has(tool.name));
     const deferredToolNames = deferredTools.map((tool) => tool.name);
     const registeredTools = [...activeTools, ...deferredTools].map(({ name, description }) => ({ name, description }));
-    const startInstruction = typeof body.startInstruction === 'string' ? body.startInstruction : settings.startInstruction;
+    const own = botRunContext(options, sessionId ?? '', typeof body.startInstruction === 'string' ? body.startInstruction : settings.startInstruction);
     const agentsMdContent = readWorkspaceAgentsMd(resolvedWsRoot);
 
     const compileParams = {
       model, decision, diy, strengthProfile, capabilities, agentsMdContent,
       skills: (await resolveWorkspaceSkillsAsync(productStore, resolvedWsRoot)).skills,
-      memory: productStore.getMemoryState(),
-      startInstruction, activeToolNames: activeTools.map(tool => tool.name), conversationDate: conversationDate(existingSession?.createdAt),
+      memory: own.memoryStore.getState(),
+      startInstruction: own.startInstruction, activeToolNames: activeTools.map(tool => tool.name), conversationDate: conversationDate(existingSession?.createdAt),
     };
     const branchKey = deriveBranchPromptKey(existingSession?.entries ?? [], effectiveActiveLeafId);
     const { prompt: basePrompt, fromCache } = resolvePreviewPrompt({
@@ -498,6 +506,8 @@ export async function handleProductRuntimeRoute(
       }
       releaseCollabLease = collabPrep?.release;
       const effectiveWorkspace = baseWorkspace;
+      const lead = leadRunLimits(options.teams, session.sessionId);
+      const own = botRunContext(options, session.sessionId, settings.startInstruction);
       const guardedWorkspace = collabPrep?.workspace ?? baseWorkspace;
 
       // External CLIs (Claude Code / Codex / Gemini CLI / OpenCode) run through the official
@@ -675,7 +685,7 @@ export async function handleProductRuntimeRoute(
       const useDreams = !manual && endpointBase === resolveEffectiveUpstreamBase(configuredStoredBase) && !hasExplicitRunKey
         && !requestedSlotId && (!session.workspacePath || !!requestedWsPath);
       const coordinationContext = [
-        collabPrep?.coordinationContext, useDreams && productStore.dreams.context(effectiveWsRoot, effectivePrompt),
+        collabPrep?.coordinationContext, lead?.context, useDreams && productStore.dreams.context(effectiveWsRoot, effectivePrompt),
       ].filter(Boolean).join('\n\n');
       const loopRes = await runAdaptiveAgentLoop({
         prompt: effectivePrompt, images: attachedImages, sessionId: session.sessionId, runId: runCtrl.runId, model, decision, diy: effectiveDiy,
@@ -686,7 +696,7 @@ export async function handleProductRuntimeRoute(
         ...(availableModels ? { availableModels } : {}),
         ...(effectiveActiveLeafId !== undefined ? { activeLeafId: effectiveActiveLeafId } : {}),
         ...(enableLiveApprovals ? { awaitToolApproval: sink.createApprovalWaiter(() => currentTurnNum, runCtrl.abortController.signal) } : {}),
-        extraTools: composedExtras.extraTools,
+        extraTools: composedExtras.extraTools, allowedToolNames: lead?.toolNames,
         extraToolExecutor: composedExtras.extraToolExecutor,
         streamTurn: streamTurnWithMagpie,
         workspace: guardedWorkspace,
@@ -697,18 +707,18 @@ export async function handleProductRuntimeRoute(
             productionOnly: true,
             signal: cmOpts?.signal ?? runCtrl.abortController.signal,
             hostHandlers,
-            memoryStore: productStore.memoryStore,
+            memoryStore: own.memoryStore,
             sessionId: session!.sessionId,
           }),
         endpointBase, apiKey: apiKey || 'magpie-osmat', maxTurns,
         priorEntries: session.entries, initialTodos: resolveBranchTodos(session.entries, effectiveActiveLeafId, session.todos),
         conversationDate: conversationDate(session.createdAt),
-        promptCache: productStore.promptCache, memoryStore: productStore.memoryStore, skillsRegistry: scopedSkills.registry,
-        startInstruction: settings.startInstruction, ...(coordinationContext ? { coordinationContext } : {}), agentsMdContent, hostCapabilities, hostHandlers,
+        promptCache: productStore.promptCache, memoryStore: own.memoryStore, skillsRegistry: scopedSkills.registry,
+        startInstruction: own.startInstruction, ...(coordinationContext ? { coordinationContext } : {}), agentsMdContent, hostCapabilities, hostHandlers,
         signal: runCtrl.abortController.signal,
         onEntry: (entry) => {
           if (isRunStillAuthoritative()) {
-            if (entry.kind === 'user') entry.memoryWorkspace = useDreams ? effectiveWsRoot : null;
+            if (isRealUserTurnEntry(entry)) entry.memoryWorkspace = useDreams ? effectiveWsRoot : null;
             productStore.appendSessionEntriesFast(session!.sessionId, [entry], undefined, runEpoch);
             streamedPersistCount += 1;
           }

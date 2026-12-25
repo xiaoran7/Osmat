@@ -23,6 +23,7 @@ import {
   IconFileText,
   IconPlus,
 } from './Icons';
+import { SkillInstallPanel } from './SkillInstallPanel';
 import { ModernSwitch, ZeroShiftTabs, registerOverlayBackHandler, type TabSpec } from './Primitives';
 
 type HubTabId = 'skills' | 'tools' | 'memory';
@@ -60,7 +61,9 @@ const FALLBACK_TOOL_DESCRIPTIONS = {
   remote_phone_list: '列出当前在线的跨端手机节点与已连接 ADB 设备',
   remote_phone_control: '向指定在线手机节点或 ADB 设备委派受控操作',
   magpie_mcp: '调用云端 Magpie MCP 扩展工具与托管服务',
-  local_mcp: '调用 ~/.Osmat/mcp.json 配置的本地 stdio 或 Streamable HTTP MCP 服务',
+  local_mcp: '调用全局 ~/.Osmat/mcp.json 与工作区 .Osmat/mcp.json 配置的本地 MCP 服务（可在 设置 > 本地 MCP 服务 中查看状态、重连与编辑）',
+  team: '组建多个 Agent 的团队，通过共享留言板派活、互相唤醒和汇报',
+  schedule_manage: '新建和管理一次性、固定间隔或 cron 定时任务，到点自动运行',
   bg_process: '在工作区内启停长运行后台进程（开发服务器/构建/监听），查看实时日志与发送 stdin',
   android_notifications_read: '读取手机端 Tier 0 本地通知缓冲（自动脱敏支付与密码通知）',
   phone_assist_read: '读取手机端 Tier 1 前台识屏文本快照（无需 Shizuku，受收银台围栏保护）',
@@ -101,7 +104,7 @@ const ANDROID_NATIVE_TOOL_SCHEMAS: ReadonlyArray<CompiledPromptToolDescriptor> =
 
 function classifyToolGroup(name: string): string {
   if (['list_files', 'glob_files', 'grep_search', 'code_outline', 'symbol_search', 'read_file', 'write_file', 'edit_file', 'delete_file'].includes(name)) return '工作区代码';
-  if (['exec_shell', 'bg_process', 'termux_exec', 'codemode', 'delegate_subagent'].includes(name)) return '终端与沙箱';
+  if (['exec_shell', 'bg_process', 'schedule_manage', 'team', 'board', 'termux_exec', 'codemode', 'delegate_subagent'].includes(name)) return '终端与沙箱';
   if (name.startsWith('phone_screen_') || name.startsWith('android_') || name === 'phone_assist_read') return '手机控屏';
   if (name.startsWith('desktop_')) return 'Windows 桌面';
   if (name === 'pc_list_devices' || name === 'pc_control' || name === 'remote_phone_list' || name === 'remote_phone_control') return '跨端工作站';
@@ -618,6 +621,10 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                       );
                     })}
                   </div>
+
+                  {store.connectionMode === 'server-hub' ? (
+                    <SkillInstallPanel onInstalled={() => { void store.refreshBootstrap().then(() => store.refreshCompiledPrompt(true)); }} />
+                  ) : null}
 
                   <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                     <button

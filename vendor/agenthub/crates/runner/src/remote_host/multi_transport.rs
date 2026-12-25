@@ -771,7 +771,10 @@ impl MultiProviderTransport {
             {
                 server.respond_by_key(&actual_id, result)
             } else {
-                let d = result.get("decision").and_then(Value::as_str).unwrap_or("decline");
+                let d = result
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    .unwrap_or("decline");
                 server.respond_permission(id, d)
             };
             res.map_err(|e| log_fail("acp", e))?;

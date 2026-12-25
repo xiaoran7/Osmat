@@ -34,13 +34,28 @@ function compileGlobSegment(segment: string): string {
       parts.push('[^/]');
       i += 1;
     } else if (ch === '{') {
-      const closeIdx = segment.indexOf('}', i + 1);
+      let depth = 1;
+      let altStart = i + 1;
+      const alts: string[] = [];
+      let closeIdx = -1;
+      for (let j = i + 1; j < segment.length; j += 1) {
+        const inner = segment[j]!;
+        if (inner === '{') {
+          depth += 1;
+        } else if (inner === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            alts.push(segment.slice(altStart, j));
+            closeIdx = j;
+            break;
+          }
+        } else if (inner === ',' && depth === 1) {
+          alts.push(segment.slice(altStart, j));
+          altStart = j + 1;
+        }
+      }
       if (closeIdx !== -1) {
-        const alts = segment
-          .slice(i + 1, closeIdx)
-          .split(',')
-          .map((alt) => compileGlobSegment(alt));
-        parts.push(`(?:${alts.join('|')})`);
+        parts.push(`(?:${alts.map((alt) => compileGlobSegment(alt)).join('|')})`);
         i = closeIdx + 1;
       } else {
         parts.push('\\{');
@@ -58,6 +73,18 @@ function compileGlobSegment(segment: string): string {
     }
   }
   return parts.join('');
+}
+
+export function normalizeSearchSubPath(subPath?: string): string {
+  if (!subPath) return '';
+  const normalized = subPath
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/\/+/g, '/')
+    .replace(/^\/+/, '')
+    .replace(/^(?:\.\/)+/, '')
+    .replace(/^\/+|\/+$/g, '');
+  return normalized === '.' ? '' : normalized;
 }
 
 export function globToRegExp(globPattern: string): RegExp {
@@ -293,7 +320,7 @@ export function buildExtendedDeviceAndStateSchemas(): WireToolSchema[] {
     },
     {
       name: 'skill_view',
-      description: 'Load the full Markdown playbook for an available skill by skillId.',
+      description: 'Load the full Markdown playbook for an available skill by skillId. Files the playbook mentions are under the returned `directory`; read or run them with a shell command, since file tools only reach the workspace.',
       inputSchema: {
         type: 'object',
         properties: { skillId: { type: 'string', description: 'Skill identifier from <available_skills>.' } },

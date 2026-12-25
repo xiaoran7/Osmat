@@ -24,10 +24,12 @@ import { intentPreloadHandlers, preloadContextPanel } from '../utils/viewPreload
 import {
   IconArrowLeft,
   IconCheck,
+  IconCheckSquare,
   IconChevronRight,
   IconClose,
   IconFileText,
   IconLayers,
+  IconSwarm,
   IconMonitor,
   IconPhone,
   IconRefresh,
@@ -35,6 +37,12 @@ import {
   IconTopology,
 } from './Icons';
 
+const ContextTeamPanel = lazy(() =>
+  (preloadContextPanel('team') as Promise<typeof import('./ContextTeamPanel')>).then((m) => ({ default: m.ContextTeamPanel })),
+);
+const ContextBoardPanel = lazy(() =>
+  (preloadContextPanel('board') as Promise<typeof import('./ContextBoardPanel')>).then((m) => ({ default: m.ContextBoardPanel })),
+);
 const ContextCollabPanel = lazy(() =>
   (preloadContextPanel('collab') as Promise<typeof import('./ContextCollabPanel')>).then((m) => ({ default: m.ContextCollabPanel })),
 );
@@ -49,9 +57,6 @@ const DevicesAndNodesPage = lazy(() =>
 );
 const PromptSkillsMemoryPage = lazy(() =>
   (preloadContextPanel('prompts') as Promise<typeof import('./PromptSkillsMemoryPage')>).then((m) => ({ default: m.PromptSkillsMemoryPage })),
-);
-const TerminalAndPrivilegePage = lazy(() =>
-  (preloadContextPanel('terminal') as Promise<typeof import('./TerminalAndPrivilegePage')>).then((m) => ({ default: m.TerminalAndPrivilegePage })),
 );
 
 function ContextPanelSkeleton() {
@@ -123,17 +128,17 @@ export function OsmatContextSidebar({
   if (!store.rightSidebarOpen) return null;
 
   const tab: RightSidebarTabId =
-    (showMobileOnly && store.rightSidebarTab === 'terminal') ||
-    (isPlatformGateway && (store.rightSidebarTab === 'collab' || store.rightSidebarTab === 'prompts' || store.rightSidebarTab === 'devices' || store.rightSidebarTab === 'terminal'))
+    isPlatformGateway && (store.rightSidebarTab === 'collab' || store.rightSidebarTab === 'prompts' || store.rightSidebarTab === 'devices')
       ? 'overview'
       : store.rightSidebarTab;
   const isDrilled = tab !== 'overview';
   const tabTitles: Record<RightSidebarTabId, string> = {
     overview: t.auxTitle,
     collab: t.tabCollab,
+    team: t.tabTeam,
+    board: t.tabBoard,
     review: t.tabReview,
     files: t.tabFiles,
-    terminal: t.tabTerminal,
     prompts: t.tabPrompts,
     devices: t.tabDevices,
   };
@@ -265,6 +270,30 @@ export function OsmatContextSidebar({
                   </button>
                 ) : null}
 
+                {store.connectionMode === 'server-hub' && !activeRemoteSession ? (
+                  <button type="button" className="ctx-nav-row" {...intentPreloadHandlers(() => preloadContextPanel('team'))} onClick={() => store.setRightSidebarTab('team')}>
+                    <span className="ctx-nav-left">
+                      <span className="ctx-nav-tile"><IconSwarm size={15} /></span>
+                      <span>{t.tabTeam}</span>
+                    </span>
+                    <span className="ctx-nav-right">
+                      <IconChevronRight size={14} />
+                    </span>
+                  </button>
+                ) : null}
+
+                {store.connectionMode === 'server-hub' && !activeRemoteSession ? (
+                  <button type="button" className="ctx-nav-row" {...intentPreloadHandlers(() => preloadContextPanel('board'))} onClick={() => store.setRightSidebarTab('board')}>
+                    <span className="ctx-nav-left">
+                      <span className="ctx-nav-tile"><IconCheckSquare size={15} /></span>
+                      <span>{t.tabBoard}</span>
+                    </span>
+                    <span className="ctx-nav-right">
+                      <IconChevronRight size={14} />
+                    </span>
+                  </button>
+                ) : null}
+
                 {!isPlatformGateway || activeRemoteSession ? (
                   <button type="button" className="ctx-nav-row" {...intentPreloadHandlers(() => preloadContextPanel('files'))} onClick={() => store.setRightSidebarTab('files')}>
                     <span className="ctx-nav-left">
@@ -370,6 +399,8 @@ export function OsmatContextSidebar({
               >
                 <Suspense fallback={<ContextPanelSkeleton />}>
                   {mountedTab === 'collab' ? <ContextCollabPanel store={store} /> : null}
+                  {mountedTab === 'team' ? <ContextTeamPanel store={store} active={active} /> : null}
+                  {mountedTab === 'board' ? <ContextBoardPanel store={store} active={active} /> : null}
                   {mountedTab === 'review' ? <ContextReviewPanel store={store} agentHub={agentHub} /> : null}
                   {mountedTab === 'files' ? (
                     <ContextWorkspaceFilesPanel
@@ -381,7 +412,6 @@ export function OsmatContextSidebar({
                       dovetPlugin={activeRemoteSession ? undefined : dovetPlugin}
                     />
                   ) : null}
-                  {mountedTab === 'terminal' && !showMobileOnly ? <div className="ctx-embedded-page"><TerminalAndPrivilegePage store={store} /></div> : null}
                   {mountedTab === 'prompts' ? <div className="ctx-embedded-page"><PromptSkillsMemoryPage store={store} isMobile={isMobile} /></div> : null}
                   {mountedTab === 'devices' ? <div className="ctx-embedded-page"><DevicesAndNodesPage store={store} agentHub={agentHub} /></div> : null}
                 </Suspense>

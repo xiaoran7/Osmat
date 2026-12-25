@@ -4,6 +4,7 @@
  * Author: Tanner
  */
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import { formatShortcutLabel } from '../constants/keyboardShortcuts';
 import { useI18n } from '../i18n/messages';
 import { openOsmatHomeFolder } from '../state/productConfigActions';
 import type { OsmatUiPreferences, RunningSendMode } from '../state/uiPreferences';
@@ -15,6 +16,7 @@ import {
   IconCopy,
   IconFileText,
   IconFolder,
+  IconKeyboard,
   IconSliders,
 } from './Icons';
 import {
@@ -42,6 +44,7 @@ export function SettingsChatPanel({
   settingsOpen = true,
   isMobile = false,
   draftEndpoint,
+  onOpenShortcuts,
 }: {
   store: OsmatProductStore;
   prefs: OsmatUiPreferences;
@@ -49,6 +52,7 @@ export function SettingsChatPanel({
   settingsOpen?: boolean;
   isMobile?: boolean;
   draftEndpoint?: string;
+  onOpenShortcuts?: () => void;
 }) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
@@ -396,6 +400,18 @@ export function SettingsChatPanel({
           value={`${readingEnabledCount}/3`}
           onClick={() => setSubView('display')}
         />
+        {onOpenShortcuts ? (
+          <>
+            <SettingsDivider />
+            <SettingsNavRow
+              icon={<IconKeyboard size={15} />}
+              title={t.shortcutsTitle}
+              detail={isEn ? 'View navigation, composer, command palette, and panel shortcuts' : '查看导航、输入、命令面板与窗口快捷键一览'}
+              value={formatShortcutLabel(['Mod', '/'])}
+              onClick={onOpenShortcuts}
+            />
+          </>
+        ) : null}
       </SettingsSection>
     </div>
   );

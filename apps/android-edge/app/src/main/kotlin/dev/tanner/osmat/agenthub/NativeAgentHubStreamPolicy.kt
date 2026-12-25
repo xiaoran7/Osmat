@@ -5,6 +5,9 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.BlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToLong
 
 /**
@@ -23,8 +26,11 @@ data class ParsedRelayQuery(
 )
 
 sealed interface UpstreamHttpDirective {
-    /** HTTP 300..399, 401, 403: pause upstream retries until explicit `refreshConnection()`. */
-    object PauseAuthOrRedirect : UpstreamHttpDirective
+    /** HTTP 401, 403: pause upstream retries until explicit `refreshConnection()`. */
+    object PauseAuth : UpstreamHttpDirective
+
+    /** HTTP 300..399: pause upstream retries until network recovery/handover or explicit `refreshConnection()`. */
+    object PauseRedirect : UpstreamHttpDirective
 
     /** HTTP 400: clear cursor/epoch state and disconnect clients before retrying. */
     object ResetCursorAndRetry : UpstreamHttpDirective
@@ -34,6 +40,53 @@ sealed interface UpstreamHttpDirective {
 
     /** Other non-2xx responses: wake connect waiters and retry with exponential backoff. */
     object BackoffOnly : UpstreamHttpDirective
+}
+
+/**
+ * Bounded per-client SSE queue that fails fast on overflow instead of evicting the oldest frame.
+ * Once overflowed or invalidated, all subsequent producer inserts are rejected and a single
+ * [closeSignal] sentinel is queued so the writer loop disconnects without advancing cursors past gaps.
+ */
+class FailFastSseQueue<T : Any>(
+    private val queue: BlockingQueue<T>,
+    private val closeSignal: T,
+) {
+    private val writeLock = Any()
+    private val overflowed = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
+
+    val isOverflowed: Boolean
+        get() = overflowed.get()
+
+    val isClosed: Boolean
+        get() = closed.get()
+
+    fun offerEvent(signal: T): Boolean = synchronized(writeLock) {
+        if (overflowed.get() || closed.get()) return false
+        if (queue.offer(signal)) return true
+        overflowed.set(true)
+        closed.set(true)
+        queue.clear()
+        queue.offer(closeSignal)
+        false
+    }
+
+    fun offerControl(signal: T): Boolean = synchronized(writeLock) {
+        if (overflowed.get() || closed.get()) return false
+        queue.offer(signal)
+    }
+
+    fun invalidate() {
+        synchronized(writeLock) {
+            closed.set(true)
+            queue.clear()
+            queue.offer(closeSignal)
+        }
+    }
+
+    fun poll(): T? = queue.poll()
+
+    fun poll(timeout: Long, unit: TimeUnit): T? = queue.poll(timeout, unit)
 }
 
 object NativeAgentHubStreamPolicy {
@@ -62,6 +115,25 @@ object NativeAgentHubStreamPolicy {
             }
         }
         return ParsedRelayQuery(true, after, epoch)
+    }
+
+    private val NUMERIC_RETRY_AFTER_REGEX = Regex("^\\d+(?:\\.\\d+)?$")
+
+    /**
+     * Sanitizes a `Retry-After` header value for safe HTTP forwarding.
+     * Strips CR/LF, trims whitespace, and accepts only non-negative numeric seconds or valid RFC-1123 HTTP-dates.
+     */
+    fun sanitizeRetryAfterHeader(raw: String?): String? {
+        val cleaned = raw?.replace("\r", "")?.replace("\n", "")?.trim().orEmpty()
+        if (cleaned.isEmpty()) return null
+        if (NUMERIC_RETRY_AFTER_REGEX.matches(cleaned)) {
+            val secs = cleaned.toDoubleOrNull()
+            if (secs != null && secs.isFinite() && secs >= 0.0) return cleaned
+        }
+        val validDate = runCatching {
+            ZonedDateTime.parse(cleaned, DateTimeFormatter.RFC_1123_DATE_TIME)
+        }.isSuccess
+        return if (validDate) cleaned else null
     }
 
     /**
@@ -95,8 +167,11 @@ object NativeAgentHubStreamPolicy {
         retryAfterHeader: String?,
         nowEpochMs: Long = System.currentTimeMillis(),
     ): UpstreamHttpDirective = when {
-        statusCode in 300..399 || statusCode == 401 || statusCode == 403 -> {
-            UpstreamHttpDirective.PauseAuthOrRedirect
+        statusCode == 401 || statusCode == 403 -> {
+            UpstreamHttpDirective.PauseAuth
+        }
+        statusCode in 300..399 -> {
+            UpstreamHttpDirective.PauseRedirect
         }
         statusCode == 400 -> {
             UpstreamHttpDirective.ResetCursorAndRetry
@@ -207,5 +282,15 @@ object NativeAgentHubStreamPolicy {
         val firstAfterIdx = ring.indexOfFirst { it.cursorValue != null && it.cursorValue > needleNum }
         if (firstAfterIdx < 0) return null
         return ring.subList(firstAfterIdx, ring.size)
+    }
+
+    fun hasSequenceGap(
+        lastSentSeq: Long,
+        candidateSeq: Long,
+        requireFromZero: Boolean = false,
+    ): Boolean {
+        if (candidateSeq <= lastSentSeq) return false
+        if (!requireFromZero && lastSentSeq <= 0L) return false
+        return candidateSeq != lastSentSeq + 1L
     }
 }

@@ -5,7 +5,13 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, resolve } from 'node:path';
-import { isReasoningEffort, resolveBranchTodos, resolveEffectiveSessionLeafId } from '@osmat/protocol';
+import {
+  deriveBranchPreview,
+  isReasoningEffort,
+  projectActiveBranchEntries,
+  resolveBranchTodos,
+  resolveEffectiveSessionLeafId,
+} from '@osmat/protocol';
 import type {
   ExecutionPlane, FileCheckpointRecord, HarnessMode, ModelStrengthProfile,
   PersistentChatSession, RunStreamSseEvent, SessionTreeEntry, SkillDocument, ToolApprovalDecision, WireUserMessage,
@@ -100,6 +106,12 @@ export type CreateSessionInput = Partial<Pick<
   | 'activeLeafId' | 'allowedTools'
 >>;
 
+/** What a run of a conversation takes from it. "Always allow" grants are left out: they belong to that one conversation. */
+export type SessionRunSettings = Pick<
+  PersistentChatSession,
+  'modelId' | 'workspacePath' | 'agentId' | 'strengthProfile' | 'effort' | 'harnessMode' | 'executionPlane'
+>;
+
 export type UpdateSessionPatch = Partial<Pick<
   PersistentChatSession,
   'title' | 'pinned' | 'archived' | 'workspaceLabel' | 'workspacePath' | 'agentId' | 'strengthProfile'
@@ -142,6 +154,8 @@ export function cloneEntry(entry: SessionTreeEntry): SessionTreeEntry {
           compaction: {
             ...entry.compaction,
             constraints: [...entry.compaction.constraints],
+            ...(entry.compaction.userRules ? { userRules: [...entry.compaction.userRules] } : {}),
+            ...(entry.compaction.identifiers ? { identifiers: [...entry.compaction.identifiers] } : {}),
             done: [...entry.compaction.done],
             inProgress: [...entry.compaction.inProgress],
             keyDecisions: [...entry.compaction.keyDecisions],
@@ -160,16 +174,6 @@ export const cloneSession = (s: PersistentChatSession): PersistentChatSession =>
   todos: s.todos.map((t) => ({ ...t })),
   ...(s.allowedTools ? { allowedTools: [...s.allowedTools] } : {}),
 });
-
-export function derivePreview(entries: readonly SessionTreeEntry[]): string {
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const e = entries[i]!;
-    if ((e.kind === 'assistant' || e.kind === 'user') && e.content) {
-      return e.content.replace(/\s+/g, ' ').trim().slice(0, 140);
-    }
-  }
-  return '';
-}
 
 export function sessionToSummaryRow(s: PersistentChatSession): SessionSummaryRow {
   return {
@@ -193,7 +197,7 @@ export function sessionToSummaryRow(s: PersistentChatSession): SessionSummaryRow
     ...(s.allowedTools && s.allowedTools.length > 0 ? { allowedTools: [...s.allowedTools] } : {}),
     todos: s.todos.map((t) => ({ ...t })),
     entryCount: s.entries.length,
-    lastPreview: derivePreview(s.entries),
+    lastPreview: deriveBranchPreview(s.entries, s.activeLeafId),
   };
 }
 
@@ -673,6 +677,12 @@ export function searchHotSessionsInMemory(
 }
 
 export function formatSessionExportMarkdown(session: PersistentChatSession): { markdown: string; filename: string } {
+  const activeEntries = projectActiveBranchEntries(session.entries, session.activeLeafId);
+  const activeTodos = resolveBranchTodos(
+    session.entries,
+    session.activeLeafId,
+    session.activeLeafId === null ? [] : session.todos,
+  );
   const lines: string[] = [
     `# ${session.title}`, '',
     `- **Session ID**: \`${session.sessionId}\``,
@@ -683,15 +693,15 @@ export function formatSessionExportMarkdown(session: PersistentChatSession): { m
     ...(session.parentSessionId ? [`- **Branched From**: \`${session.parentSessionId}\` (${session.branchedFromEntryId ?? 'latest'})`] : []),
     '',
   ];
-  if (session.todos.length > 0) {
+  if (activeTodos.length > 0) {
     lines.push('## Checklist', '');
-    for (const item of session.todos) {
+    for (const item of activeTodos) {
       lines.push(`- [${item.status === 'completed' ? 'x' : item.status === 'in_progress' ? '-' : ' '}] ${item.title}`);
     }
     lines.push('');
   }
   lines.push('## Transcript', '');
-  for (const entry of session.entries) {
+  for (const entry of activeEntries) {
     if (entry.kind === 'user') lines.push(`### User (${entry.timestamp})`, '', entry.content ?? '', '');
     else if (entry.kind === 'assistant') {
       lines.push(`### Assistant — ${entry.modelId ?? session.modelId} (${entry.timestamp})`, '');

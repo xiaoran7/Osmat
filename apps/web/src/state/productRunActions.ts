@@ -19,7 +19,7 @@ import type {
 import { getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
   getSessionActiveBranchEntries, mergeSessionEntriesPreservingLive,
-  resolveAttachmentScopeKey, settleSessionQueue,
+  resolveAttachmentScopeKey, resolveSubmittedUserParentId, settleSessionQueue,
 } from './productSessionTree';
 import {
   createProductSession, fetchProductSession, getActiveConnectionInfo, persistLocalSessionTurn,
@@ -28,6 +28,7 @@ import {
 import {
   abortActiveProductRun, attachActiveProductRunStream, fetchActiveProductRuns,
   steerActiveProductRun, streamProductRun, syncAndroidSessionOverlay, truncateProductSessionEntries,
+  type ActiveRunDescriptor,
 } from './productSseClient';
 import {
   createRunStreamEventProcessor, mapHarnessToPermissionPolicy, toResolvedMode,
@@ -93,6 +94,25 @@ export interface ProductRunActionsDeps {
   sendPromptRef: MutableRefObject<
     (overrideText?: string, targetSessionId?: string, opts?: SendPromptOptions) => Promise<boolean>
   >;
+}
+
+function toPendingRuntimeApproval(
+  runId: string,
+  sessionId: string,
+  pa: NonNullable<ActiveRunDescriptor['pendingApproval']>,
+): PendingRuntimeApproval {
+  return {
+    id: pa.approvalId || pa.toolCallId,
+    approvalId: pa.approvalId,
+    runId,
+    sessionId,
+    toolName: pa.toolName,
+    title: `${pa.toolName} 需要你的确认`,
+    detail: pa.reason,
+    risk: pa.risk || pa.code,
+    code: pa.code,
+    ...(pa.input ? { input: pa.input } : {}),
+  };
 }
 
 export function useProductRunActions(deps: ProductRunActionsDeps) {
@@ -182,6 +202,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     let resolveRunSettled!: () => void;
     let runSettledPromise!: Promise<void>;
 
+    const entryEpoch = runEpochRef.current;
     try {
       if (!sid) {
         const created = await createProductSession({
@@ -189,6 +210,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
           agentId: selectedAgentId || 'osmat', strengthProfile,
           modelId: selectedModelId, effort: effortLevel, harnessMode, executionPlane,
         });
+        if (runEpochRef.current !== entryEpoch) return false;
         sid = created.sessionId;
         deletedSessionIdsRef.current.delete(sid);
         setSessions((prev) => sortSessionsList([created, ...prev.filter((s) => s.sessionId !== sid)]));
@@ -207,6 +229,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
         if (connectionMode !== 'server-hub') {
           const truncated = await truncateProductSessionEntries(base, connectionMode, sid, { beforeEntryId: opts.truncateBeforeEntryId });
+          if (runEpochRef.current !== entryEpoch) return false;
           backendAlreadyTruncated = connectionMode === 'android-standalone' && truncated !== null;
         }
         setSessions((prev) =>
@@ -234,7 +257,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       fallbackMode = toResolvedMode(harnessMode, strengthProfile);
       userEntry = {
         id: `${runId}_user`,
-        parentId: opts?.branchParentId !== undefined ? opts.branchParentId : (activeBranchEntries.at(-1)?.id ?? null),
+        parentId: resolveSubmittedUserParentId(curSession, activeBranchEntries, opts),
         timestamp: nowIso,
         kind: 'user',
         harnessMode: fallbackMode,
@@ -272,6 +295,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       setStreamingDeltaSnapshot({ runId, sessionId: sid, thinkingText: '', assistantText: '' });
       setStreamingRun(initRun);
     } catch (err) {
+      if (runEpochRef.current !== entryEpoch) return false;
       pushToast(err instanceof Error && err.message ? `新建对话失败：${err.message}` : '新建对话失败，请稍后重试');
       return false;
     } finally {
@@ -301,6 +325,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         ...(!backendAlreadyTruncated && opts?.truncateBeforeEntryId ? { truncateBeforeEntryId: opts.truncateBeforeEntryId } : {}),
         ...(opts?.branchParentId !== undefined ? { branchParentId: opts.branchParentId } : {}),
         settings, hostCapabilities, models, signal: abortCtrl.signal, onEvent: event => {
+          if (myEpoch !== runEpochRef.current) return;
           if (opts?.queuedId && (event.type === 'run_start' || event.type === 'run_done')) {
             removeQueuedPrompt(opts.queuedId);
           }
@@ -308,7 +333,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         },
       });
     } catch (err) {
-      if (!abortCtrl.signal.aborted) {
+      if (!abortCtrl.signal.aborted && myEpoch === runEpochRef.current) {
         const msg = err instanceof Error ? err.message : String(err);
         pushToast(`连接中断：${msg}`);
         processor.appendErrorTextIfEmpty(`连接中断：${msg}`);
@@ -324,31 +349,35 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         runAbortRef.current = null;
         setStreamingDeltaSnapshot(null);
         setStreamingRun(null);
+        setPendingApproval((prev) => (prev && (prev.runId === effectiveRunId || prev.runId === runId) ? null : prev));
       }
-      setPendingApproval((prev) => (prev && (prev.runId === effectiveRunId || prev.runId === runId) ? null : prev));
       try {
-        if (!wasDeleted) {
+        if (myEpoch === runEpochRef.current && !wasDeleted) {
           if (connectionMode === 'server-hub') {
             const canonical = await fetchProductSession(sid);
-            if (myEpoch === runEpochRef.current && !deletedSessionIdsRef.current.has(sid) && canonical) {
-              const keepLive = sawRunError && !canonical.entries.some((e) => e.id === userEntry.id);
-              const nextSess = keepLive
-                ? { ...canonical, entries: mergeSessionEntriesPreservingLive(canonical.entries, liveEntries), activeLeafId: liveEntries.at(-1)?.id ?? userEntry.id }
-                : canonical;
-              if (nextSess.entries.length > 0) {
-                setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === sid ? nextSess : s))));
+            if (myEpoch === runEpochRef.current) {
+              if (!deletedSessionIdsRef.current.has(sid) && canonical) {
+                const keepLive = sawRunError && !canonical.entries.some((e) => e.id === userEntry.id);
+                const nextSess = keepLive
+                  ? { ...canonical, entries: mergeSessionEntriesPreservingLive(canonical.entries, liveEntries), activeLeafId: liveEntries.at(-1)?.id ?? userEntry.id }
+                  : canonical;
+                if (nextSess.entries.length > 0) {
+                  setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === sid ? nextSess : s))));
+                }
               }
+              if (runAgentId !== 'osmat') void refreshAgentHub(false);
+              if (mutatedStateTools) void refreshBootstrap();
             }
-            if (runAgentId !== 'osmat') void refreshAgentHub(false);
-            if (mutatedStateTools) void refreshBootstrap();
           } else if (connectionMode === 'android-standalone') {
             persistLocalSessionTurn(sid, liveEntries, accTodos, autoTitle);
             const canonical = await fetchProductSession(sid);
-            if (myEpoch === runEpochRef.current && !deletedSessionIdsRef.current.has(sid) && canonical && canonical.entries.length > 0) {
-              syncAndroidSessionOverlay(canonical);
-              setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === sid ? canonical : s))));
+            if (myEpoch === runEpochRef.current) {
+              if (!deletedSessionIdsRef.current.has(sid) && canonical && canonical.entries.length > 0) {
+                syncAndroidSessionOverlay(canonical);
+                setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === sid ? canonical : s))));
+              }
+              if (mutatedStateTools) void refreshBootstrap();
             }
-            if (mutatedStateTools) void refreshBootstrap();
           } else {
             const saved = persistLocalSessionTurn(sid, liveEntries, accTodos, autoTitle);
             if (myEpoch === runEpochRef.current && !deletedSessionIdsRef.current.has(sid) && saved) {
@@ -360,8 +389,10 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         resolveRunSettled();
         if (activeRunSettledRef.current === runSettledPromise) activeRunSettledRef.current = null;
       }
-      const paused = wasAborted || sawRunError || !!opts?.queuedId && queuedBySessionRef.current[sid]?.[0]?.id === opts.queuedId;
-      await dequeueAndSendNext(sid, paused, myEpoch);
+      if (myEpoch === runEpochRef.current) {
+        const paused = wasAborted || sawRunError || !!opts?.queuedId && queuedBySessionRef.current[sid]?.[0]?.id === opts.queuedId;
+        await dequeueAndSendNext(sid, paused, myEpoch);
+      }
     }
     return true;
   }, [
@@ -378,10 +409,23 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     const cleanId = sessionId.trim();
     if (!cleanId || (connectionMode !== 'server-hub' && connectionMode !== 'android-standalone') || streamingRunRef.current || startingRunRef.current) return false;
     if (deletedSessionIdsRef.current.has(cleanId)) return false;
+    const entryEpoch = runEpochRef.current;
     const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
-    const activeRuns = await fetchActiveProductRuns(base, cleanId);
+    let activeRuns: ActiveRunDescriptor[];
+    try {
+      activeRuns = await fetchActiveProductRuns(base, cleanId, true);
+    } catch {
+      return false;
+    }
+    if (runEpochRef.current !== entryEpoch) return false;
     const live = activeRuns.find((r) => r.sessionId === cleanId && !r.finished);
-    if (!live || activeSessionIdRef.current !== cleanId || streamingRunRef.current || startingRunRef.current || deletedSessionIdsRef.current.has(cleanId)) return false;
+    if (!live) {
+      if (!streamingRunRef.current && !startingRunRef.current) {
+        setPendingApproval((prev) => (prev?.sessionId === cleanId ? null : prev));
+      }
+      return false;
+    }
+    if (activeSessionIdRef.current !== cleanId || streamingRunRef.current || startingRunRef.current || deletedSessionIdsRef.current.has(cleanId)) return false;
 
     const myEpoch = ++runEpochRef.current;
     const abortCtrl = new AbortController();
@@ -407,19 +451,9 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     setStreamingRun(initRun);
 
     if (live.pendingApproval) {
-      const pa = live.pendingApproval;
-      setPendingApproval({
-        id: pa.approvalId || pa.toolCallId,
-        approvalId: pa.approvalId,
-        runId: live.runId,
-        sessionId: cleanId,
-        toolName: pa.toolName,
-        title: `${pa.toolName} 需要你的确认`,
-        detail: pa.reason,
-        risk: pa.risk || pa.code,
-        code: pa.code,
-        ...(pa.input ? { input: pa.input } : {}),
-      });
+      setPendingApproval(toPendingRuntimeApproval(live.runId, cleanId, live.pendingApproval));
+    } else {
+      setPendingApproval((prev) => (prev?.runId === live.runId || prev?.sessionId === cleanId ? null : prev));
     }
 
     const processor = createStreamEventProcessor({
@@ -430,47 +464,83 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       initialMode: toResolvedMode(curSession?.harnessMode ?? harnessMode, curSession?.strengthProfile ?? strengthProfile),
       initialEntries: [],
     });
+    let sawTerminal = false;
     try {
       const eventsUrl = `${base}/v1/runs/${encodeURIComponent(live.runId)}/events?after=0`;
-      await attachActiveProductRunStream({
+      const reachedTerminal = await attachActiveProductRunStream({
         eventsUrl,
         sessionId: cleanId,
         modelId: curSession?.modelId || selectedModelId,
         signal: abortCtrl.signal,
-        onEvent: processor.handleEvent,
+        onEvent: (ev) => {
+          if (ev.type === 'run_done' || ev.type === 'run_error') sawTerminal = true;
+          processor.handleEvent(ev);
+        },
       });
-    } catch { processor.appendErrorTextIfEmpty('连接中断'); }
-    finally {
-      processor.finalizeTail();
+      if (reachedTerminal) sawTerminal = true;
+    } catch {
+      // Non-terminal transport failure; reconcile against server active runs below.
+    } finally {
+      const wasDeleted = deletedSessionIdsRef.current.has(cleanId);
+      const wasAborted = manualAbortedRef.current || abortCtrl.signal.aborted || wasDeleted;
+      let stillActive: ActiveRunDescriptor | undefined;
+      let probeFailed = false;
+      if (myEpoch === runEpochRef.current && !sawTerminal && !wasAborted) {
+        try {
+          const runs = await fetchActiveProductRuns(base, cleanId, true);
+          stillActive = runs.find((r) => r.runId === live.runId && !r.finished)
+            ?? runs.find((r) => r.sessionId === cleanId && !r.finished);
+        } catch {
+          probeFailed = true;
+        }
+      }
+      const abortedAfterProbe = wasAborted || manualAbortedRef.current || abortCtrl.signal.aborted || deletedSessionIdsRef.current.has(cleanId);
+      const keepActiveState = !sawTerminal && !abortedAfterProbe && (probeFailed || Boolean(stillActive));
+      if (!keepActiveState) processor.finalizeTail();
+      else processor.cancelPendingDelta();
       if (myEpoch === runEpochRef.current) {
         streamingRunRef.current = null;
         runAbortRef.current = null;
         setStreamingDeltaSnapshot(null);
         setStreamingRun(null);
-      }
-      setPendingApproval((prev) => (prev?.runId === live.runId ? null : prev));
-      try {
-        if (!deletedSessionIdsRef.current.has(cleanId)) {
-          const canonical = await fetchProductSession(cleanId);
-          if (myEpoch === runEpochRef.current && canonical && canonical.entries.length > 0) {
-            if (connectionMode === 'android-standalone') syncAndroidSessionOverlay(canonical);
-            setSessions((prev) => sortSessionsList(
-              prev.some((s) => s.sessionId === cleanId) ? prev.map((s) => (s.sessionId === cleanId ? canonical : s)) : [canonical, ...prev],
-            ));
+        if (keepActiveState) {
+          if (stillActive) {
+            if (stillActive.pendingApproval) {
+              setPendingApproval(toPendingRuntimeApproval(stillActive.runId, cleanId, stillActive.pendingApproval));
+            } else {
+              setPendingApproval((prev) => (prev?.runId === live.runId || prev?.runId === stillActive.runId ? null : prev));
+            }
           }
-          if (processor.getState().mutatedStateTools) void refreshBootstrap();
+          pushToast('连接已断开，任务仍在后台运行，恢复连接或切回页面后将自动续接');
+        } else {
+          setPendingApproval((prev) => (prev?.runId === live.runId ? null : prev));
+        }
+      }
+      try {
+        if (myEpoch === runEpochRef.current && !keepActiveState && !deletedSessionIdsRef.current.has(cleanId)) {
+          const canonical = await fetchProductSession(cleanId);
+          if (myEpoch === runEpochRef.current) {
+            if (!deletedSessionIdsRef.current.has(cleanId) && canonical && canonical.entries.length > 0) {
+              if (connectionMode === 'android-standalone') syncAndroidSessionOverlay(canonical);
+              setSessions((prev) => sortSessionsList(
+                prev.some((s) => s.sessionId === cleanId) ? prev.map((s) => (s.sessionId === cleanId ? canonical : s)) : [canonical, ...prev],
+              ));
+            }
+            if (processor.getState().mutatedStateTools) void refreshBootstrap();
+          }
         }
       } finally {
         resolveRunSettled();
         if (activeRunSettledRef.current === runSettledPromise) activeRunSettledRef.current = null;
       }
-      const wasAborted = manualAbortedRef.current || abortCtrl.signal.aborted || deletedSessionIdsRef.current.has(cleanId);
-      await dequeueAndSendNext(cleanId, wasAborted || processor.getState().sawRunError, myEpoch);
+      if (myEpoch === runEpochRef.current) {
+        await dequeueAndSendNext(cleanId, keepActiveState || abortedAfterProbe || processor.getState().sawRunError, myEpoch);
+      }
     }
     return true;
   }, [
-    connectionMode, createStreamEventProcessor, deletedSessionIdsRef, dequeueAndSendNext, harnessMode, refreshBootstrap, runAbortRef,
-    runEpochRef, selectedModelId, sessionsRef, setLastRunAborted, setPendingApproval, setSessions,
+    activeSessionIdRef, connectionMode, createStreamEventProcessor, deletedSessionIdsRef, dequeueAndSendNext, harnessMode, pushToast,
+    refreshBootstrap, runAbortRef, runEpochRef, selectedModelId, sessionsRef, setLastRunAborted, setPendingApproval, setSessions,
     setStreamingRun, startingRunRef, streamingRunRef, strengthProfile, activeRunSettledRef, manualAbortedRef,
   ]);
 
