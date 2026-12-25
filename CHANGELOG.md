@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复多工作区共享全局 MCP 配置禁用/轮换凭据后的会话与子进程泄漏及首字母大写 HTTP 请求头重复触发 415 的问题：`apps/server/src/mcp-pool.ts` 在 `scopeSignatures` 中按 `baseFile` 拆分追踪 `baseSigs` 与 `projectSigs` 来源，并在 `reconcileMcpPoolScope`（保持可选 `provenance` 向后兼容）中按最新 `baseFile` 快照立即清理同 `baseFile` 兄弟工作区的失效全局签名（保留项目级覆盖）与即时驱逐无引用 HTTP 会话（发 `DELETE`）及 stdio 子进程；`buildMcpServerSignature` 将请求头键名归一化为小写；`apps/server/src/mcp-client.ts` 由 `loadLocalMcpServers` 传入 `baseFile` 快照与分层签名，并新增 `mergeHttpHeaders` 在 `invokeHttpMcp` 与 `sendBoundedHttpSessionDelete` 中按大小写无关合并请求头，补充回归测试 `apps/server/test/mcp-pool-prune-and-headers.test.ts`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

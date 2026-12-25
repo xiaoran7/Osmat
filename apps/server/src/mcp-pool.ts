@@ -58,6 +58,16 @@ function canonicalEntries(rec?: Record<string, string>): [string, string][] {
   return Object.entries(rec).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
+function canonicalHeaderEntries(rec?: Record<string, string>): [string, string][] {
+  if (!rec) return [];
+  const normalized: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    const key = k.trim().toLowerCase();
+    if (key) normalized[key] = v;
+  }
+  return canonicalEntries(normalized);
+}
+
 export function buildMcpServerSignature(cfg: McpPoolServerConfig): string {
   return JSON.stringify({
     transport: cfg.transport,
@@ -66,7 +76,7 @@ export function buildMcpServerSignature(cfg: McpPoolServerConfig): string {
     cwd: cfg.cwd ?? '',
     env: canonicalEntries(cfg.env),
     url: cfg.url ?? '',
-    headers: canonicalEntries(cfg.headers),
+    headers: canonicalHeaderEntries(cfg.headers),
   });
 }
 
@@ -347,8 +357,21 @@ export class PooledStdioConnection {
   }
 }
 
+interface ScopeSignatureRecord {
+  baseFile: string;
+  baseSigs: Set<string>;
+  projectSigs: Set<string>;
+}
+
+export interface McpPoolScopeProvenance {
+  baseFile?: string;
+  baseFileSignatures?: Iterable<string>;
+  baseSignatures?: Iterable<string>;
+  projectSignatures?: Iterable<string>;
+}
+
 const stdioPool = new Map<string, PooledStdioConnection>();
-const scopeSignatures = new Map<string, Set<string>>();
+const scopeSignatures = new Map<string, ScopeSignatureRecord>();
 let exitHookRegistered = false;
 
 function ensureProcessExitCleanup(): void {
@@ -485,9 +508,9 @@ function clearHttpPool(pool: HttpSessionPool): void {
   pool.inFlightInit.clear();
 }
 
-function isSignatureReferencedByOtherScope(sig: string, excludeScopeKey: string): boolean {
-  for (const [otherKey, sigs] of scopeSignatures) {
-    if (otherKey !== excludeScopeKey && sigs.has(sig)) return true;
+function isSignatureReferenced(sig: string): boolean {
+  for (const record of scopeSignatures.values()) {
+    if (record.baseSigs.has(sig) || record.projectSigs.has(sig)) return true;
   }
   return false;
 }
@@ -510,17 +533,58 @@ function evictSignatureFromPools(sig: string): void {
   }
 }
 
-export function reconcileMcpPoolScope(scopeKey: string, activeSignatures: Iterable<string>): void {
+export function reconcileMcpPoolScope(
+  scopeKey: string,
+  activeSignatures: Iterable<string>,
+  provenance?: McpPoolScopeProvenance,
+): void {
   const prev = scopeSignatures.get(scopeKey);
-  const next = new Set(activeSignatures);
-  if (next.size > 0) {
-    scopeSignatures.set(scopeKey, next);
+  const hasSplitProvenance =
+    provenance?.baseSignatures !== undefined || provenance?.projectSignatures !== undefined;
+  const resolvedBaseFile = provenance?.baseFile ?? '';
+  const nextBaseSigs = hasSplitProvenance ? new Set(provenance?.baseSignatures ?? []) : new Set<string>();
+  const nextProjectSigs = hasSplitProvenance
+    ? new Set(provenance?.projectSignatures ?? [])
+    : new Set(activeSignatures);
+
+  const candidates = new Set<string>();
+  if (prev) {
+    for (const sig of prev.baseSigs) {
+      if (!nextBaseSigs.has(sig) && !nextProjectSigs.has(sig)) candidates.add(sig);
+    }
+    for (const sig of prev.projectSigs) {
+      if (!nextBaseSigs.has(sig) && !nextProjectSigs.has(sig)) candidates.add(sig);
+    }
+  }
+
+  if (nextBaseSigs.size > 0 || nextProjectSigs.size > 0) {
+    scopeSignatures.set(scopeKey, {
+      baseFile: resolvedBaseFile,
+      baseSigs: nextBaseSigs,
+      projectSigs: nextProjectSigs,
+    });
   } else {
     scopeSignatures.delete(scopeKey);
   }
-  if (!prev) return;
-  for (const sig of prev) {
-    if (!next.has(sig) && !isSignatureReferencedByOtherScope(sig, scopeKey)) {
+
+  if (resolvedBaseFile && provenance?.baseFileSignatures !== undefined) {
+    const latestBaseFileSigs = new Set(provenance.baseFileSignatures);
+    for (const [otherKey, record] of [...scopeSignatures.entries()]) {
+      if (otherKey === scopeKey || record.baseFile !== resolvedBaseFile) continue;
+      for (const sig of [...record.baseSigs]) {
+        if (!latestBaseFileSigs.has(sig)) {
+          record.baseSigs.delete(sig);
+          candidates.add(sig);
+        }
+      }
+      if (record.baseSigs.size === 0 && record.projectSigs.size === 0) {
+        scopeSignatures.delete(otherKey);
+      }
+    }
+  }
+
+  for (const sig of candidates) {
+    if (!isSignatureReferenced(sig)) {
       evictSignatureFromPools(sig);
     }
   }
