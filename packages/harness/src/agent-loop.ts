@@ -438,8 +438,10 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     if (toolsChanged || skillsDirty || cacheInvalidated) {
       if (toolsChanged) wireTools = activeTools.slice();
       if (toolsChanged || skillsDirty) branchSlot.detachForPromptChange(entries, lastEntryId);
-      frozenSkills = skillsRegistry.list();
-      skillsDirty = false;
+      if (skillsDirty || cacheInvalidated) {
+        frozenSkills = skillsRegistry.list();
+        skillsDirty = false;
+      }
       const refreshed = resolveSystemPrompt();
       activePrompt = refreshed.prompt;
       if (!refreshed.fromCache) {

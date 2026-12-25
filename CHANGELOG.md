@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复纪元内系统提示词缓存漂移与冷会话预览失步（`packages/protocol/src/v2-product.ts`、`packages/harness/src/system-prompt-engine.ts`、`packages/harness/src/agent-loop.ts`、`apps/server/src/prompt-preview.ts`）：在 `FrozenRuntimeSnapshot` 补齐可选的 `platform`、`shizuku`、`termux`、`desktopDriverAvailable` 与 `adbDevicesCount` 并在 `snapshotFrozenRuntime` / `buildCapabilitySnapshotBlock` 按纪元冻结（兼容缺少新增字段的旧缓存条目）；将 `agent-loop.ts` 中 `frozenSkills = skillsRegistry.list()` 收敛为仅在 `skillsDirty || cacheInvalidated` 时刷新（保留非折叠压缩刷新）；在 `prompt-preview.ts` 为每个 `liveCache` 实例一次性桥接 `invalidate` 与 `invalidateAll` 到 `isolatedPreviewCaches`，使冷会话预览即时响应 `ProductStore` / `AcpServer` 失效，并补充行为回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
