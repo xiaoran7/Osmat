@@ -8,6 +8,16 @@
 
 - 修复跨会话流式输出期间时间线编辑重发静默丢稿及异步分支劫持会话/跨网关串台问题：`OsmatRemoteTimeline` 保留单会话 `isStreamingSession` 用于历史块缓存与流式视图，同时派生全局运行态 `isAnySessionStreaming = store.streamingRun !== null` 统一控制保存重发、重试与重新生成按钮禁用态，并在内联编辑提交时等待 `editUserEntryAndRerun` 返回非 `false` 后再关闭编辑框；`productRunActions` 与 `types/product.ts` 将 `editUserEntryAndRerun`、`regenerateFromEntry` 与 `retryLastTurn` 返回契约升级为 `Promise<boolean>`，命中全局运行锁时弹出明确提示并返回 `false`；抽离 `evaluateBranchCompletion` / `runGuardedBranchFromEntry`（`productBranchSwitcher.ts`）与会话生命周期操作钩子 `useProductSessionActions`（`useProductSessionActions.ts`）接入 `useProductStore` 与 `saveGatewayBaseUrl` 网关作用域代次，在途分支跨网关响应静默丢弃、同网关切会话后仅合并入列表而不覆盖 `activeSessionId`，保持 `useProductStore.ts` 低于 800 行门禁，并补齐跨模块 Vitest 回归测试（`timeline-edit-branch-actions.test.ts`、`branch-navigation-gateway-guards.test.ts`）。
 
+### 2026-12-25 · 工作区记忆与手机梦游
+
+- 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。
+- 独立 Android 端支持工作区记忆、自动梦游、手动总结与跨会话召回。手机的工作区摘要保存在应用私有目录。
+- 手机和 Hub 在摘要以外保留最多 12 条带主题词和同义词的细节，按命中词数和时间选取最多 3 条。支持单独关闭引用记忆，手动设为通用偏好，或在远端会话的附件菜单中预览并插入草稿。
+- 修正 Android 断线重连测试的 HTTP 日期精度。503 的 Retry-After 取整秒后仍留足一秒，保留原有 800 毫秒断言。
+
+- Osmat Hub 新增按工作区隔离的记忆摘要。可立即总结或开启空闲 2 分钟后的自动梦游，支持来源回看、编辑、清除和跨会话召回。只向已配置的模型发送筛选后的用户文字和已有摘要，默认关闭自动整理。
+- 视口回归在每个场景启动前清理上个场景保存的会话选择，确保欢迎页和已打开会话按顺序验收。
+
 ### 2026-12-25 · 审查整合批次（Batch 10，共 4 项）
 
 - **切源凭据隔离与思考强度契约（`#475`）**：`applyOriginSafeSettingsPatch` 对历史凭据来源判定改为 fail-closed（切源/置空同步清理 `upstreamApiKey` 与全部 AgentHub 凭据，兼容无协议头 URL）；`GET /v1/product/bootstrap` 与 `resolveLiveOsmatModels` 接入 `hasSameUrlOrigin` 守卫；保留 `POST /v1/runs/stream` 显式 `effort: ""` 重置与回退模型 `supportedEfforts`。
