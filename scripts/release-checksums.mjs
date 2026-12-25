@@ -158,6 +158,8 @@ export function verifyReleaseChecksums(options = {}) {
       typeof asset !== 'object' ||
       typeof asset.file !== 'string' ||
       !SAFE_ASSET_NAME_RE.test(asset.file) ||
+      asset.file === '.' ||
+      asset.file === '..' ||
       typeof asset.size !== 'number' ||
       !Number.isSafeInteger(asset.size) ||
       asset.size <= 0 ||
@@ -165,6 +167,9 @@ export function verifyReleaseChecksums(options = {}) {
       !SHA256_HEX_RE.test(asset.sha256)
     ) {
       throw new Error(`Invalid asset entry in latest.json for "${asset?.file ?? 'unknown'}".`);
+    }
+    if (manifestByFile.has(asset.file)) {
+      throw new Error(`Duplicate asset filename in latest.json: "${asset.file}".`);
     }
     manifestByFile.set(asset.file, asset);
   }

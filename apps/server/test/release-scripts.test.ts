@@ -381,6 +381,40 @@ describe('release-sync.mjs latest.json emission and freshness checks', () => {
     rmSync(checksumPath);
     expect(() => verifyReleaseChecksums({ rootDir, deliverablesDir })).toThrow(/Missing checksum manifest/);
 
+    // Duplicate asset filenames across targets in latest.json fail fast even if the later target matches SHA256.txt and disk.
+    const latestPath = join(deliverablesDir, 'latest.json');
+    const validZipHash = sha256Of(zipPath);
+    const validZipSize = originalZip.length;
+    const singleZipManifest = `${validZipHash}  Osmat-v2.10.7-windows-x64.zip\n`;
+    writeFileSync(checksumPath, singleZipManifest, 'utf8');
+
+    const badHash = `${validZipHash[0] === 'a' ? 'b' : 'a'}${validZipHash.slice(1)}`;
+    writeFileSync(
+      latestPath,
+      JSON.stringify({
+        version: 'v2.10.7',
+        assets: {
+          androidArm64: { file: 'Osmat-v2.10.7-windows-x64.zip', size: validZipSize, sha256: badHash },
+          windowsDesktop: { file: 'Osmat-v2.10.7-windows-x64.zip', size: validZipSize, sha256: validZipHash },
+        },
+      }),
+      'utf8',
+    );
+    expect(() => verifyReleaseChecksums({ rootDir, deliverablesDir })).toThrow(/Duplicate asset filename in latest\.json: "Osmat-v2\.10\.7-windows-x64\.zip"/);
+
+    writeFileSync(
+      latestPath,
+      JSON.stringify({
+        version: 'v2.10.7',
+        assets: {
+          androidArm64: { file: 'Osmat-v2.10.7-windows-x64.zip', size: validZipSize + 1, sha256: validZipHash },
+          windowsDesktop: { file: 'Osmat-v2.10.7-windows-x64.zip', size: validZipSize, sha256: validZipHash },
+        },
+      }),
+      'utf8',
+    );
+    expect(() => verifyReleaseChecksums({ rootDir, deliverablesDir })).toThrow(/Duplicate asset filename in latest\.json: "Osmat-v2\.10\.7-windows-x64\.zip"/);
+
     // Formatter enforces deterministic sorting and rejects duplicates.
     const formatted = formatChecksumManifest([
       { file: 'Osmat-v2.10.7-windows-x64.zip', sha256: 'b'.repeat(64) },
