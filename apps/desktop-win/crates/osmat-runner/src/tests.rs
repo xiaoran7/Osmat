@@ -720,3 +720,40 @@ fn legacy_startup_stays_intact_on_failed_start_and_surfaces_backup_errors() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn parse_loopback_hub_endpoint_handles_multibyte_utf8_and_strict_loopback() {
+    assert_eq!(discovery::parse_loopback_hub_endpoint("中文中"), None);
+    assert_eq!(discovery::parse_loopback_hub_endpoint("ab中文中"), None);
+    assert_eq!(discovery::parse_loopback_hub_endpoint("😀😀"), None);
+    assert_eq!(
+        discovery::parse_loopback_hub_endpoint("http://中文:4390"),
+        None
+    );
+    assert_eq!(
+        discovery::parse_loopback_hub_endpoint("http://0.0.0.0:4390"),
+        None
+    );
+    assert_eq!(
+        discovery::parse_loopback_hub_endpoint("http://[::]:4390"),
+        None
+    );
+    assert_eq!(
+        discovery::parse_loopback_hub_endpoint("http://::1:4390"),
+        None
+    );
+    assert_eq!(
+        discovery::parse_loopback_hub_endpoint("HTTP://[::1]:4390/"),
+        Some((
+            std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 4390)),
+            "[::1]:4390".to_string(),
+        ))
+    );
+    assert_eq!(
+        discovery::parse_loopback_hub_endpoint("http://127.0.0.1:4390"),
+        Some((
+            std::net::SocketAddr::from(([127, 0, 0, 1], 4390)),
+            "127.0.0.1:4390".to_string(),
+        ))
+    );
+}

@@ -1,7 +1,6 @@
 import { createReadStream } from 'node:fs';
 import { stat as fsStat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { MobileScenarioId, WireStreamFn } from '@osmat/protocol';
@@ -20,7 +19,6 @@ import {
   type AdbCommandRunner, type AdbExecInvocation, type AndroidApkInspectorOptions,
 } from './android-apk-inspector.js';
 import { createAdbPhoneHandlers, parseUiAutomatorXml } from './adb-screen-executor.js';
-import { stopAllBackgroundProcesses } from './bg-process-manager.js';
 import { AgentHubGatewayClient } from './agenthub-client.js';
 import { AgentHubRunnerSidecarManager } from './agenthub-runner-sidecar.js';
 import { CrossDeviceBridge } from './cross-device-bridge.js';
@@ -31,9 +29,8 @@ import { StaticAssetCache } from './http-perf.js';
 import { DovetPluginStore } from './dovet-plugin-store.js';
 import { FcmPushService, OSMAT_FCM_CHANNEL_ID, buildSignedGoogleJwtAssertion, type FcmPushServiceOptions } from './fcm-push.js';
 import { LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
+import { createHubLifecycle, isMatchingEntryPath } from './hub-lifecycle.js';
 import { MagpiePluginStore } from './magpie-plugin-store.js';
-import { disposeLocalMcpPool } from './mcp-client.js';
-import { ensureOsmatAcpPluginInstalled, removeLocalHubRuntimeFile, writeLocalHubRuntimeFile } from './osmat-acp-plugin-bridge.js';
 import { OsmatDiskPersistence, type PersistedHubSnapshot } from './persistence.js';
 import { migrateLegacyRunnerConfig, resolveDefaultOsmatHomeDir, syncRunnerGatewayHint, type LegacyRunnerMigrationResult, type OsmatHomeLayout } from './osmat-home.js';
 import { killProcessTreeSafe } from './process-tree.js';
@@ -43,7 +40,7 @@ import {
   createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
   executeSafeWebFetch, stripHtmlToCleanText, validateSafePublicUrl,
 } from './production-executors.js';
-import { disposeQuickJsWarmPool, executeQuickJsWasiCodemode, type QuickJsCodemodeOptions } from './quickjs-runner.js';
+import { executeQuickJsWasiCodemode, type QuickJsCodemodeOptions } from './quickjs-runner.js';
 import { handleEmbeddedAgentHubRoute } from './routes-agenthub-v3.js';
 import { handleDovetPluginRoute } from './routes-dovet-plugin.js';
 import { handleMagpiePluginRoute } from './routes-magpie-plugin.js';
@@ -680,38 +677,21 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     for (const cleanup of [...sseCleanups]) cleanup();
   });
 
-  let stopRemoteControlAnnounce: (() => void) | null = null;
-  let shutdownPromise: Promise<void> | null = null;
-  const shutdown = () => {
-    if (shutdownPromise) return shutdownPromise;
-    shutdownPromise = (async () => {
-      stopRemoteControlAnnounce?.();
-      stopRemoteControlAnnounce = null;
-      automation.dispose(); productStore.abortAllActiveRuns();
-      removeLocalHubRuntimeFile(options.dataDir);
-      for (const cleanup of [...sseCleanups]) cleanup();
-      server.closeAllConnections?.();
-      let closeErr: unknown = null;
-      try {
-        if (server.listening) {
-          await new Promise<void>((resolveStop, rejectStop) => {
-            server.close((err) => (err && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING' ? rejectStop(err) : resolveStop()));
-          });
-        }
-      } catch (err) {
-        closeErr = err;
-      } finally {
-        productStore.abortAllActiveRuns();
-        const cleanupResults = await Promise.allSettled([runnerSidecar.shutdown(), stopAllBackgroundProcesses(), disposeLocalMcpPool()]);
-        await Promise.all([store.flush(), productStore.flush()]);
-        productStore.close();
-        collab.close(); disposeQuickJsWarmPool();
-        if (closeErr) throw closeErr;
-        for (const result of cleanupResults) if (result.status === 'rejected') throw result.reason;
-      }
-    })();
-    return shutdownPromise;
-  };
+  const { start, shutdown } = createHubLifecycle({
+    server,
+    configuredPort,
+    dataDir: options.dataDir,
+    apiToken: options.apiToken,
+    autoStartRunner: options.autoStartRunner,
+    workspaceRootDir: workspace.rootDir,
+    sseCleanups,
+    automation,
+    store,
+    productStore,
+    collab,
+    runnerSidecar,
+    crossDeviceBridge,
+  });
   shutdownHubFn = shutdown;
 
   return Object.assign(server, {
@@ -726,32 +706,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     fcmPush,
     configuredPort,
     staticDir,
-    start: (port = configuredPort, host = '127.0.0.1') =>
-      new Promise<{ port: number; url: string }>((resolveStart, rejectStart) => {
-        server.once('error', rejectStart);
-        server.listen(port, host, () => {
-          server.removeListener('error', rejectStart);
-          const addr = server.address() as AddressInfo | null;
-          const boundPort = addr?.port ?? port;
-          const boundUrl = `http://${host}:${boundPort}`;
-          const hubToken = (options.apiToken ?? process.env.OSMAT_API_TOKEN ?? '').trim();
-          writeLocalHubRuntimeFile(options.dataDir, { url: boundUrl, pid: process.pid, version: SERVER_VERSION, token: hubToken || undefined });
-          if (!process.env.VITEST && process.env.OSMAT_DISABLE_ACP_PLUGIN_SYNC !== '1') {
-            ensureOsmatAcpPluginInstalled({ version: SERVER_VERSION, dataDir: options.dataDir });
-          }
-          const shouldAutoStart =
-            options.autoStartRunner === true ||
-            (options.autoStartRunner !== false && process.env.OSMAT_AUTO_START_RUNNER === '1');
-          if (shouldAutoStart) {
-            void runnerSidecar.autoStartIfAvailable(workspace.rootDir).catch(() => { /* best effort */ });
-          }
-          if (!process.env.VITEST) {
-            stopRemoteControlAnnounce = crossDeviceBridge.startPeriodicRemoteControlAnnounce(async () => (await runnerSidecar.getStatus()).deviceId);
-          }
-          automation.start();
-          resolveStart({ port: boundPort, url: boundUrl });
-        });
-      }),
+    start,
     shutdown,
   });
 }
@@ -765,8 +720,7 @@ function shutdownAndExit(shutdown: () => Promise<void>, exitCode = 0): void {
   });
 }
 
-const isMainModule =
-  process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+const isMainModule = isMatchingEntryPath(process.argv[1], fileURLToPath(import.meta.url));
 
 if (isMainModule) {
   const dataDir = process.env.OSMAT_DATA_DIR?.trim() || resolveDefaultOsmatHomeDir();

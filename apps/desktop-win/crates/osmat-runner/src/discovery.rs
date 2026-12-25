@@ -167,7 +167,10 @@ fn sanitize_header_token(raw: Option<&str>) -> Option<String> {
 
 pub(crate) fn parse_loopback_hub_endpoint(raw: &str) -> Option<(SocketAddr, String)> {
     let trimmed = raw.trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("http://") {
+    if !trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
         return None;
     }
     let authority = trimmed[7..].trim_end_matches('/');
