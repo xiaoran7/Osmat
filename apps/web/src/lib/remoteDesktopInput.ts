@@ -262,11 +262,15 @@ export function advanceTouchMove(
   surfaceSize: { width: number; height: number },
   moveThresholdPx = 6,
 ): { actions: TouchGestureAction[]; nextTrackpadNorm: { x: number; y: number } } {
-  const dx = clientX - state.lastX;
-  const dy = clientY - state.lastY;
   if (Math.hypot(clientX - state.startX, clientY - state.startY) > moveThresholdPx) {
     state.moved = true;
   }
+  if (gestureMode === 'scroll' && !state.moved) {
+    return { actions: [], nextTrackpadNorm: trackpadNorm };
+  }
+
+  const dx = clientX - state.lastX;
+  const dy = clientY - state.lastY;
   state.lastX = clientX;
   state.lastY = clientY;
 
