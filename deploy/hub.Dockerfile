@@ -28,7 +28,7 @@ FROM node:22-bookworm-slim
 WORKDIR /app
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends tini \
+ && apt-get install -y --no-install-recommends tini git ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /opt/data /opt/workspace /app/apps/web /app/apps/server \
     /app/packages/protocol /app/packages/harness /app/packages/mobile-bridge /app/packages/plugins \

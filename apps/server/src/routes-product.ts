@@ -38,6 +38,7 @@ import {
   readJsonBody,
   sendJson,
 } from './routes-v2.js';
+import { handleSkillSourcesRoute } from './routes-skill-sources.js';
 import type { OsmatHubStore } from './store.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 import { NodeWorkspaceOperations } from './workspace-ops.js';
@@ -652,6 +653,8 @@ export async function handleOsmatProductRoute(
     });
     return true;
   }
+
+  if (await handleSkillSourcesRoute(req, res, reqUrl, productStore)) return true;
 
   if (method === 'GET' && pathname === '/v1/skills') {
     const wsParam = reqUrl.searchParams.get('workspacePath')?.trim();
