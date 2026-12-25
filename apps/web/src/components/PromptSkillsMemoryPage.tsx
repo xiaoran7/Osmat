@@ -59,7 +59,7 @@ const FALLBACK_TOOL_DESCRIPTIONS = {
   remote_phone_list: '列出当前在线的跨端手机节点与已连接 ADB 设备',
   remote_phone_control: '向指定在线手机节点或 ADB 设备委派受控操作',
   magpie_mcp: '调用云端 Magpie MCP 扩展工具与托管服务',
-  local_mcp: '调用 ~/.Osmat/mcp.json 配置的本地 stdio 或 Streamable HTTP MCP 服务',
+  local_mcp: '调用全局 ~/.Osmat/mcp.json 与工作区 .Osmat/mcp.json 配置的本地 MCP 服务（可在 设置 > 本地 MCP 服务 中查看状态、重连与编辑）',
   bg_process: '在工作区内启停长运行后台进程（开发服务器/构建/监听），查看实时日志与发送 stdin',
   android_notifications_read: '读取手机端 Tier 0 本地通知缓冲（自动脱敏支付与密码通知）',
   phone_assist_read: '读取手机端 Tier 1 前台识屏文本快照（无需 Shizuku，受收银台围栏保护）',
