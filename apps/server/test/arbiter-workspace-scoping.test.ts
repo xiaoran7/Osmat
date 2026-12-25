@@ -762,4 +762,31 @@ describe('Session-scoped CAS continuity and single-file Git dirty guard', () => 
     expect((await plainOps.writeFile({ path: 'src/note.ts', content: 'export const N = 2;\n' })).ok).toBe(true);
     expect(readFileSync(join(plainDir, 'src', 'note.ts'), 'utf8')).toContain('N = 2');
   });
+
+  it('blocks unread writes on dirty tracked paths with glob characters like [id] via --literal-pathspecs', async () => {
+    const repo = initGitRepo();
+    const git = (args: string[]) => execFileSync('git', args, { cwd: repo, windowsHide: true, stdio: 'pipe' });
+    mkdirSync(join(repo, 'app', '[id]'), { recursive: true });
+    const routeFile = join(repo, 'app', '[id]', 'page.tsx');
+    writeFileSync(routeFile, 'export default function Page() { return "v1"; }\n', 'utf8');
+    git(['--literal-pathspecs', 'add', '--', 'app/[id]/page.tsx']);
+    git(['commit', '-m', 'feat: add dynamic route']);
+    writeFileSync(routeFile, 'export default function Page() { return "human-wip"; }\n', 'utf8');
+
+    const dataDir = makeTempDir('osmat-dirty-glob-');
+    const arbiter = new RepoArbiter(dataDir);
+    activeClosables.push(arbiter);
+    const { repoKey } = resolveCanonicalRepoIdentity(repo);
+    const ops = new ArbiterWorkspaceOps(new NodeWorkspaceOperations(repo, { dataDir }), {
+      arbiter,
+      runId: 'run-dirty-glob',
+      sessionId: 'sess-dirty-glob',
+      repoKey,
+    });
+
+    const blocked = await ops.writeFile({ path: 'app/[id]/page.tsx', content: 'export default function Page() { return "agent"; }\n' });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.error).toContain('STALE_READ_CONFLICT');
+    expect(readFileSync(routeFile, 'utf8')).toContain('human-wip');
+  });
 });

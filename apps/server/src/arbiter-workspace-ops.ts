@@ -29,12 +29,16 @@ const execFileAsync = promisify(execFile);
 
 export async function isTrackedFileDirtyInGit(workspaceRoot: string, relPath: string): Promise<boolean> {
   try {
-    const { stdout } = await execFileAsync('git', ['status', '--porcelain=v1', '-z', '--', relPath], {
-      cwd: workspaceRoot,
-      windowsHide: true,
-      timeout: 5_000,
-      maxBuffer: 64 * 1024,
-    });
+    const { stdout } = await execFileAsync(
+      'git',
+      ['--literal-pathspecs', 'status', '--porcelain=v1', '-z', '--', relPath],
+      {
+        cwd: workspaceRoot,
+        windowsHide: true,
+        timeout: 5_000,
+        maxBuffer: 64 * 1024,
+      },
+    );
     const first = stdout.split('\0').find((entry) => entry.length >= 3);
     if (!first) return false;
     const xy = first.slice(0, 2);
