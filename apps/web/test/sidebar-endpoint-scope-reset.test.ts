@@ -97,7 +97,7 @@ vi.mock('../src/state/archivedSessionsStore', async (importOriginal) => {
 import { OsmatRemoteSidebar } from '../src/components/OsmatRemoteSidebar';
 import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
 import { SidebarSessionRow } from '../src/components/SidebarSessionRow';
-import { resolveDeviceFilter } from '../src/lib/conversationList';
+import { LOCAL_DEVICE, resolveDeviceFilter } from '../src/lib/conversationList';
 import type { RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import type { OsmatProductStore } from '../src/types/product';
@@ -342,11 +342,11 @@ describe('SidebarAgentHubPanel endpoint key & scope state reset', () => {
     const h = createHarness();
     harnessBox.current = h;
 
-    const renderPanel = () => {
+    const renderPanel = (currentHub: AgentHubGlobalStore = hub) => {
       h.stateIdx = 0;
       h.refIdx = 0;
       h.effectIdx = 0;
-      return PanelFn({ store, agentHub: hub, isMobile: false });
+      return PanelFn({ store, agentHub: currentHub, isMobile: false });
     };
 
     renderPanel();
@@ -367,7 +367,7 @@ describe('SidebarAgentHubPanel endpoint key & scope state reset', () => {
 
     // Simulate logout / disconnectArchiveSync changing archiveStore.scope while endpointKey stays '0'
     archiveScopeBox.scope = 'osmat.archivedRemoteSessions.v1';
-    renderPanel();
+    renderPanel(makeHub({ endpointKey: '0', runners: [], sessions: [] }));
     flushEffects(h);
 
     expect(h.states[0]).toBe('all');
@@ -380,6 +380,66 @@ describe('SidebarAgentHubPanel endpoint key & scope state reset', () => {
     expect((h.states[7] as ReadonlyMap<string, boolean>).size).toBe(0);
     expect((h.refs[0]!.current as unknown[]).length).toBe(0);
     expect(h.refs[1]!.current).toBeUndefined();
+  });
+
+  it('restores lastLocalRunnerIdRef after same-endpoint archive scope hydration so brief disconnect keeps local history', () => {
+    const localSession = {
+      sessionId: 'local-hist-1',
+      title: 'Local History Task',
+      agentId: 'osmat',
+      updatedAt: '2026-12-25T10:00:00.000Z',
+      archived: false,
+      pinned: false,
+    };
+    const store = {
+      ...makeStore(),
+      sessions: [localSession],
+    } as unknown as OsmatProductStore;
+    const localRunner = makeRunner('runner-local-same', 'This Mac', { localDirect: true });
+    const h = createHarness();
+    harnessBox.current = h;
+
+    const renderPanel = (runners: RemoteRunnerInfo[], sessions: RemoteSessionInfo[]) => {
+      h.stateIdx = 0;
+      h.refIdx = 0;
+      h.effectIdx = 0;
+      return PanelFn({
+        store,
+        agentHub: makeHub({ endpointKey: '0', runners, sessions }),
+        isMobile: false,
+      });
+    };
+
+    // 1. Initial mount before archive scope hydrates
+    archiveScopeBox.scope = 'osmat.archivedRemoteSessions.v1';
+    renderPanel([localRunner], []);
+    flushEffects(h);
+    expect(h.refs[1]!.current).toBe('runner-local-same');
+
+    // 2. Archive scope hydrates within the SAME endpoint while localRunner keeps the exact same id
+    archiveScopeBox.scope = 'osmat.archivedRemoteSessions.v1:scope-tenant-a';
+    renderPanel([localRunner], []);
+    flushEffects(h);
+    expect(h.refs[1]!.current).toBe('runner-local-same');
+
+    // 3. User selects the local runner
+    h.states[0] = 'runner-local-same';
+    renderPanel([localRunner], []);
+    flushEffects(h);
+
+    // 4. Brief runner list disconnect while local session history is still present
+    expect(resolveDeviceFilter({
+      selectedRunnerId: 'runner-local-same',
+      runners: [],
+      hasSeparateLocal: true,
+      lastLocalRunnerId: h.refs[1]!.current as string | undefined,
+    })).toBe(LOCAL_DEVICE);
+
+    const treeWhileDisconnected = renderPanel([], []);
+    flushEffects(h);
+
+    const html = renderToStaticMarkup(treeWhileDisconnected);
+    expect(html).toContain('Local History Task');
   });
 
   it('preserves a same-tenant runner filter via resolveDeviceFilter when the runner temporarily goes offline', () => {

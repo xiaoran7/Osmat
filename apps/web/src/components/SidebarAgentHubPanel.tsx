@@ -142,7 +142,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   const localRunner = sortedRunners.find(runner => runner.localDirect);
   useEffect(() => {
     if (localRunner?.id) lastLocalRunnerIdRef.current = localRunner.id;
-  }, [localRunner?.id]);
+  }, [localRunner?.id, archiveStore.scope, agentHub.endpointKey]);
   const nativeApprovalSessionIds = useMemo(() => {
     const ids = new Set<string>();
     for (const item of getNativeApprovalsList(store)) {
