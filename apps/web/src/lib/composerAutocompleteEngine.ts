@@ -3,7 +3,8 @@
  * Hosts deterministic matching, draft/cursor helpers, workspace file cache controller, and slash capability gating.
  * Author: Tanner
  */
-import type { SkillDocument, WorkspaceTreeFileItem } from '@osmat/protocol';
+import type { SkillDocument, SlashCommandDocument, WorkspaceTreeFileItem } from '@osmat/protocol';
+import { BUILTIN_SLASH_COMMAND_IDS } from '@osmat/harness';
 import type { NativeSlashCommand } from './agentSlashCommands';
 import type { OsmatProductStore } from '../types/product';
 
@@ -31,12 +32,14 @@ export function hasAvailableSlashCommands(params: {
   agentId?: string;
   codexGoal?: boolean;
   nativeCommands?: ReadonlyArray<NativeSlashCommand>;
+  customCommands?: ReadonlyArray<SlashCommandDocument>;
   disableFileMention?: boolean;
 }): boolean {
-  const { agentId, codexGoal, nativeCommands, disableFileMention = false } = params;
+  const { agentId, codexGoal, nativeCommands, customCommands, disableFileMention = false } = params;
   const localOsmat = !disableFileMention && (!agentId || agentId === 'osmat');
   if (localOsmat) return true;
   if (codexGoal) return true;
+  if (customCommands && customCommands.length > 0) return true;
   return Boolean(nativeCommands?.some((cmd) => cmd.name.trim().length > 0));
 }
 
@@ -77,9 +80,12 @@ export function resolveComposerAutocomplete(params: {
   agentId?: string;
   codexGoal?: boolean;
   nativeCommands?: ReadonlyArray<NativeSlashCommand>;
+  customCommands?: ReadonlyArray<SlashCommandDocument>;
   disableFileMention?: boolean;
 }): ComposerAutocompleteMatch | null {
-  const { text, skills, workspaceFiles, isEn, agentId, codexGoal, nativeCommands, disableFileMention = false } = params;
+  const {
+    text, skills, workspaceFiles, isEn, agentId, codexGoal, nativeCommands, customCommands, disableFileMention = false,
+  } = params;
   const cursor = typeof params.cursorIndex === 'number' ? Math.max(0, Math.min(text.length, params.cursorIndex)) : text.length;
   const beforeCursor = text.slice(0, cursor);
   const localOsmat = !disableFileMention && (!agentId || agentId === 'osmat');
@@ -150,6 +156,18 @@ export function resolveComposerAutocomplete(params: {
             },
           ];
 
+    const customCommandItems: ComposerAutocompleteItem[] = (customCommands ?? [])
+      .filter((cmd) => cmd.id && !BUILTIN_SLASH_COMMAND_IDS.has(cmd.id))
+      .map((cmd) => ({
+        id: `cmd-custom:${cmd.id}`,
+        mode: 'slash' as const,
+        label: `/${cmd.id}`,
+        description: cmd.description || (isEn ? 'Custom Markdown slash command' : '自定义 Markdown 斜杠命令'),
+        badge: cmd.scope === 'project' ? (isEn ? 'Project' : '项目') : (isEn ? 'Global' : '全局'),
+        action: 'insert_text' as const,
+        insertText: `/${cmd.id} `,
+      }));
+
     const skillItems: ComposerAutocompleteItem[] = (localOsmat ? skills : [])
       .filter((s) => s.enabled)
       .map((s) => ({
@@ -162,7 +180,7 @@ export function resolveComposerAutocomplete(params: {
         insertText: `[Skill: ${s.name}] `,
       }));
 
-    const all = [...builtins, ...skillItems];
+    const all = [...builtins, ...customCommandItems, ...skillItems];
     const scored = all
       .map((item, orderIdx) => {
         const key = `${item.label.slice(1)} ${item.description}`;

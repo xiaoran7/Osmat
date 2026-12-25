@@ -9,7 +9,7 @@
  * Adheres to `ui-design` Rules 1, 10, 11 and `modern-web-guidance` accessible `tabs` pattern.
  * Author: Tanner
  */
-import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useEffect, useId, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import '../styles/magpie-plugin.css';
 import { useI18n } from '../i18n/messages';
 import { formatCompactTokens, formatUsd } from '../lib/agenthubRemoteClient';
@@ -31,6 +31,7 @@ import {
   selectMagpieDisplayWindows,
 } from '../lib/magpieStageHelpers';
 import type { MagpiePluginStore, MagpieUsageWindow } from '../state/useMagpiePluginStore';
+import { useAbortableProbe } from '../utils/useAbortableProbe';
 import { IconAlertFence, IconCheck, IconChevronRight, IconRefresh, IconSliders } from './Icons';
 import { BottomSheet, SegmentedControl } from './Primitives';
 import { ScrollableCodeRegion } from './ScrollableCodeRegion';
@@ -57,32 +58,25 @@ export function MagpieTelemetrySheet({
   ];
   const baseId = useId().replace(/:/g, '');
   const [activeTab, setActiveTab] = useState<MagpieTabId>('quotas');
-  const [mcpTestOutput, setMcpTestOutput] = useState<string>('');
-  const [testingServer, setTestingServer] = useState<string | null>(null);
-  const mcpProbeAbortRef = useRef<AbortController | null>(null);
-  const mcpProbeSeqRef = useRef<number>(0);
+  const {
+    activeKey: testingServer,
+    result: mcpTestOutput,
+    run: runMcpProbe,
+    invalidate: invalidateMcpProbe,
+  } = useAbortableProbe<string, string>();
 
   const { config, dashboard, loadingDashboard, refreshingQuotas, savingConfig, window: win } = magpiePlugin;
   const telemetryVersion = magpiePlugin.telemetryVersion ?? 0;
   const refreshError = magpiePlugin.dashboardError || magpiePlugin.statuslineError || null;
   const hasHealthySnapshot = Boolean(dashboard?.ok);
   const errorMessage = refreshError || dashboard?.error || null;
-  const isConnected = hasHealthySnapshot && !errorMessage;
+  const canRefresh = config.enabled && Boolean(config.effectiveBaseUrl);
+  const isConnected = config.enabled && hasHealthySnapshot && !errorMessage;
   const hasErrorState = Boolean(errorMessage) || Boolean(dashboard && !dashboard.ok);
 
   useEffect(() => {
-    mcpProbeSeqRef.current += 1;
-    mcpProbeAbortRef.current?.abort();
-    mcpProbeAbortRef.current = null;
-    setTestingServer(null);
-    setMcpTestOutput('');
+    invalidateMcpProbe();
   }, [config.enabled, config.effectiveBaseUrl, telemetryVersion]);
-
-  useEffect(() => () => {
-    mcpProbeSeqRef.current += 1;
-    mcpProbeAbortRef.current?.abort();
-    mcpProbeAbortRef.current = null;
-  }, []);
 
   useEffect(() => {
     if (!inline || !config.enabled) return;
@@ -104,22 +98,10 @@ export function MagpieTelemetrySheet({
 
   const handleQuickMcpPing = async (serverName: string) => {
     if (!config.enabled || !config.effectiveBaseUrl) return;
-    const seq = ++mcpProbeSeqRef.current;
-    mcpProbeAbortRef.current?.abort();
-    const controller = new AbortController();
-    mcpProbeAbortRef.current = controller;
-    setTestingServer(serverName);
-    setMcpTestOutput('');
-    try {
-      const res = await magpiePlugin.listMcpTools(serverName, { signal: controller.signal });
-      if (seq !== mcpProbeSeqRef.current || controller.signal.aborted) return;
-      setMcpTestOutput(formatMagpieMcpTestOutput(serverName, res, locale));
-    } finally {
-      if (seq === mcpProbeSeqRef.current) {
-        if (mcpProbeAbortRef.current === controller) mcpProbeAbortRef.current = null;
-        setTestingServer(null);
-      }
-    }
+    await runMcpProbe(async (signal) => {
+      const res = await magpiePlugin.listMcpTools(serverName, { signal });
+      return formatMagpieMcpTestOutput(serverName, res, locale);
+    }, serverName);
   };
 
   const cards = dashboard?.quotas?.cards ?? [];
@@ -146,7 +128,9 @@ export function MagpieTelemetrySheet({
           <div className="mp-telemetry-host">
             <span className={`remote-status-dot ${isConnected ? 'online' : ''}`} />
             <span className="mono">{config.effectiveBaseUrl || m.mpUnconfiguredAddress}</span>
-            {hasErrorState ? (
+            {!config.enabled ? (
+              <span className="pill pill-muted">{locale === 'en' ? 'Disabled' : '未启用'}</span>
+            ) : hasErrorState ? (
               <span className="pill pill-warn">{hasHealthySnapshot ? m.mpStaleData : m.mpSyncFailed}</span>
             ) : null}
             {dashboard?.hello?.version ? <span className="pill pill-muted mono">v{dashboard.hello.version}</span> : null}
@@ -156,7 +140,7 @@ export function MagpieTelemetrySheet({
             <button
               type="button"
               className="btn btn-compact btn-subtle"
-              disabled={loadingDashboard}
+              disabled={!canRefresh || loadingDashboard}
               onClick={() => void magpiePlugin.refreshDashboard(win, { forceRefresh: true })}
             >
               <IconRefresh size={13} />
@@ -240,7 +224,7 @@ export function MagpieTelemetrySheet({
                   <button
                     type="button"
                     className="btn btn-compact btn-subtle"
-                    disabled={refreshingQuotas}
+                    disabled={!canRefresh || refreshingQuotas}
                     onClick={() => void magpiePlugin.refreshQuotas()}
                   >
                     <IconRefresh size={12} />
@@ -273,11 +257,13 @@ export function MagpieTelemetrySheet({
 
               {cards.length === 0 ? (
                 <div className="mp-empty">
-                  {loadingDashboard
-                    ? m.mpLoadingQuotaCards
-                    : dashboard?.heldKeyMode
-                      ? m.mpHeldKeyNoGlobalQuotas
-                      : m.mpNoQuotaCards}
+                  {!config.enabled
+                    ? m.mpEnableInSettingsHint
+                    : loadingDashboard
+                      ? m.mpLoadingQuotaCards
+                      : dashboard?.heldKeyMode
+                        ? m.mpHeldKeyNoGlobalQuotas
+                        : m.mpNoQuotaCards}
                 </div>
               ) : (
                 <>
@@ -445,11 +431,11 @@ export function MagpieTelemetrySheet({
                   <strong className="mp-kpi-num">{formatMagpieOptionalTokens(usageHealthy ? usage?.totalTokens : null)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
-                  <span className="mp-kpi-label">{m.mpKpiEstCost}</span>
+                  <span className="mp-kpi-label">{m.mpKpiEstCost}{usageMismatchSuffix}</span>
                   <strong className="mp-kpi-num">{formatMagpieOptionalUsd(usageHealthy ? usage?.costUsd : null)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
-                  <span className="mp-kpi-label">{m.mpKpiCacheHit}</span>
+                  <span className="mp-kpi-label">{m.mpKpiCacheHit}{usageMismatchSuffix}</span>
                   <strong className="mp-kpi-num">{formatMagpieOptionalTokens(usageHealthy ? usage?.cacheReadTokens : null)}</strong>
                 </div>
               </div>

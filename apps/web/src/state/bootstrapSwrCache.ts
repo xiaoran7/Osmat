@@ -76,6 +76,8 @@ export function readBootstrapSwrSnapshot(deps: {
       serverVersion: typeof parsed.serverVersion === 'string' ? parsed.serverVersion : '',
       connectionMode: parsed.connectionMode === 'server-hub' || parsed.connectionMode === 'android-standalone' ? parsed.connectionMode : 'browser-local',
       connectionLabel: typeof parsed.connectionLabel === 'string' ? parsed.connectionLabel : '已从缓存恢复…',
+      ...(typeof parsed.hubOrigin === 'string' ? { hubOrigin: parsed.hubOrigin } : {}),
+      ...(parsed.androidOrigin === null || typeof parsed.androidOrigin === 'string' ? { androidOrigin: parsed.androidOrigin } : {}),
       sessions: parsed.sessions,
       memory: parsed.memory ?? {
         memoryEntries: [], userEntries: [], memoryChars: 0, memoryLimit: 2200, userChars: 0, userLimit: 1375, updatedAt: '',
@@ -129,6 +131,8 @@ export function writeBootstrapSwrSnapshot(
       serverVersion: payload.serverVersion,
       connectionMode: payload.connectionMode,
       connectionLabel: payload.connectionLabel,
+      ...(typeof payload.hubOrigin === 'string' ? { hubOrigin: payload.hubOrigin } : {}),
+      ...(payload.androidOrigin === null || typeof payload.androidOrigin === 'string' ? { androidOrigin: payload.androidOrigin } : {}),
       sessions: slimSessions,
       memory: payload.memory,
       skills: payload.skills.slice(0, 40),

@@ -18,6 +18,10 @@ import type { ConnectionRuntimeMode, MainPageId, ProductEffortLevel, ProductSett
 import { getSessionActiveBranchEntries } from './productSessionTree';
 import { resolveUnifiedWebEndpointAndProfiles, sanitizeProfilesForStorage } from './modelProviderProfiles';
 import {
+  buildAttachEventsHeaders, runAttachActiveRunLoop,
+  type OnReplayGapCallback, type ReplayGapInfo,
+} from './productSseReplayRecovery';
+import {
   LS_PRODUCT_KEYS, type AndroidSessionOverlay,
   getAndroidLoopbackToken, getDesktopHubToken, isAndroidLoopbackHostRuntime,
   isAndroidLoopbackRequestUrl, isDesktopLocalHubRequestUrl, mapAndroidRecordToSession,
@@ -79,8 +83,9 @@ export interface StreamProductRunParams {
   truncateBeforeEntryId?: string; branchParentId?: string | null; executionPlane: ExecutionPlane;
   effort: ProductEffortLevel; settings: ProductSettingsState; hostCapabilities: ProductHostCapabilities;
   models: ModelDescriptor[]; signal: AbortSignal; onEvent: (event: NormalizedRunStreamEvent) => void;
-  idleTimeoutMs?: number;
+  onReplayGap?: OnReplayGapCallback; idleTimeoutMs?: number;
 }
+export type { OnReplayGapCallback, ReplayGapInfo };
 
 let localPromptCache: SessionPromptCache | null = null;
 let localMemoryStore: DeclarativeMemoryStore | null = null;
@@ -629,6 +634,7 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
     signal: params.signal,
     onEvent: wrappedEmit,
     onEventId: (seq) => { if (seq > lastSeq) lastSeq = seq; },
+    onReplayGap: params.onReplayGap,
     idleTimeoutMs: params.idleTimeoutMs,
     initialLastSeq: lastSeq,
   });
@@ -686,64 +692,22 @@ export async function fetchActiveProductRuns(baseUrl: string, sessionId?: string
   }
 }
 
-export async function attachActiveProductRunStream(params: {
+export function attachActiveProductRunStream(params: {
   eventsUrl: string; sessionId: string; modelId: string; signal: AbortSignal;
-  onEvent: (event: NormalizedRunStreamEvent) => void;
-  onEventId?: (seq: number) => void;
-  idleTimeoutMs?: number;
-  initialLastSeq?: number;
+  onEvent: (event: NormalizedRunStreamEvent) => void; onEventId?: (seq: number) => void;
+  onReplayGap?: OnReplayGapCallback; idleTimeoutMs?: number; initialLastSeq?: number;
 }): Promise<boolean> {
-  let lastSeq =
-    typeof params.initialLastSeq === 'number' && Number.isSafeInteger(params.initialLastSeq) && params.initialLastSeq > 0
-      ? params.initialLastSeq
-      : 0;
-  let sawTerminal = false;
-  const wrappedEmit = (ev: NormalizedRunStreamEvent) => {
-    if (ev.type === 'run_done' || ev.type === 'run_error') sawTerminal = true;
-    params.onEvent(ev);
-  };
-  const waitRetry = (attempt: number) => new Promise<void>((resolve) => {
-    if (params.signal.aborted) { resolve(); return; }
-    const waitMs = Math.round(800 * 2 ** Math.min(attempt, 3) * (0.5 + Math.random() * 0.5));
-    const onAbort = () => { clearTimeout(t); resolve(); };
-    const t = setTimeout(() => { params.signal.removeEventListener('abort', onAbort); resolve(); }, waitMs);
-    params.signal.addEventListener('abort', onAbort, { once: true });
+  return runAttachActiveRunLoop({
+    ...params,
+    defaultIdleTimeoutMs: RUN_SSE_IDLE_TIMEOUT_MS,
+    buildRequestInit: (url, lastSeq, signal) => withAndroidLoopbackAuth(url, {
+      method: 'GET',
+      headers: buildAttachEventsHeaders(lastSeq),
+      signal,
+    }),
+    fetchWithTimeout: fetchWithHeaderTimeout,
+    consumeSse: consumeSseResponse,
   });
-  let consecutiveFailures = 0;
-  for (let totalAttempts = 0; totalAttempts < 8; totalAttempts += 1) {
-    if (params.signal.aborted) return false;
-    const url = lastSeq > 0
-      ? (/([?&]after=)\d+/.test(params.eventsUrl)
-        ? params.eventsUrl.replace(/([?&]after=)\d+/, `$1${lastSeq}`)
-        : `${params.eventsUrl}${params.eventsUrl.includes('?') ? '&' : '?'}after=${lastSeq}`)
-      : params.eventsUrl;
-    const headers: Record<string, string> = { Accept: 'text/event-stream', ...(lastSeq > 0 ? { 'Last-Event-ID': String(lastSeq) } : {}) };
-    const reqInit = withAndroidLoopbackAuth(url, { method: 'GET', headers, signal: params.signal });
-    try {
-      const res = await fetchWithHeaderTimeout(url, reqInit, 20_000);
-      if (!res.ok) {
-        if ((res.status === 429 || res.status >= 500) && consecutiveFailures < 2 && totalAttempts < 7) {
-          consecutiveFailures += 1;
-          await waitRetry(consecutiveFailures - 1);
-          continue;
-        }
-        return false;
-      }
-      await consumeSseResponse(res, params.sessionId, params.modelId, wrappedEmit, params.idleTimeoutMs ?? RUN_SSE_IDLE_TIMEOUT_MS, (seq) => {
-        if (seq > lastSeq) { lastSeq = seq; consecutiveFailures = 0; params.onEventId?.(seq); }
-      });
-      if (sawTerminal) return true;
-      if (params.signal.aborted || consecutiveFailures >= 2 || totalAttempts >= 7) return false;
-      consecutiveFailures += 1;
-      await waitRetry(consecutiveFailures - 1);
-    } catch (err) {
-      if (params.signal.aborted) return false;
-      if (sawTerminal || consecutiveFailures >= 2 || totalAttempts >= 7) throw err;
-      consecutiveFailures += 1;
-      await waitRetry(consecutiveFailures - 1);
-    }
-  }
-  return false;
 }
 
 export async function truncateProductSessionEntries(
