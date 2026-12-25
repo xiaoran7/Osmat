@@ -12,6 +12,7 @@ import { isAbsolute, relative, resolve } from 'node:path';
 import type { WireToolSchema } from '@osmat/protocol';
 import { CATASTROPHIC_SHELL_RE } from '@osmat/harness';
 import { killProcessTreeSafe } from './process-tree.js';
+import { decodeUtf8Tail } from './utf8-output.js';
 
 const MAX_CONCURRENT_TASKS = 6;
 const MAX_RETAINED_TASKS = 24;
@@ -63,14 +64,17 @@ interface ManagedBackgroundTask {
   endedAt?: string;
   chunks: Buffer[];
   totalBytes: number;
+  overflow: boolean;
 }
 
 function appendLogChunk(task: ManagedBackgroundTask, chunk: Buffer): void {
   if (chunk.length === 0) return;
   if (chunk.length >= MAX_LOG_BYTES) {
+    const droppedBytes = task.totalBytes > 0 || chunk.length > MAX_LOG_BYTES;
     task.chunks.length = 0;
-    task.chunks.push(chunk.subarray(chunk.length - MAX_LOG_BYTES));
+    task.chunks.push(chunk.length > MAX_LOG_BYTES ? chunk.subarray(chunk.length - MAX_LOG_BYTES) : chunk);
     task.totalBytes = MAX_LOG_BYTES;
+    if (droppedBytes) task.overflow = true;
     return;
   }
   task.chunks.push(chunk);
@@ -78,14 +82,19 @@ function appendLogChunk(task: ManagedBackgroundTask, chunk: Buffer): void {
   while (task.totalBytes > MAX_LOG_BYTES && task.chunks.length > 1) {
     const dropped = task.chunks.shift()!;
     task.totalBytes -= dropped.length;
+    task.overflow = true;
   }
 }
 
 function readTaskLogTail(task: ManagedBackgroundTask, maxChars: number): string {
   if (task.chunks.length === 0) return '';
   const buf = task.chunks.length === 1 ? task.chunks[0]! : Buffer.concat(task.chunks, task.totalBytes);
-  const text = buf.toString('utf8');
-  return text.length > maxChars ? text.slice(text.length - maxChars) : text;
+  const text = decodeUtf8Tail(buf, task.overflow);
+  if (text.length <= maxChars) return text;
+  let start = text.length - maxChars;
+  const code = text.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+  return text.slice(start);
 }
 
 function normalizeWorkspaceRoot(workspaceRoot: string): string | null {
@@ -234,6 +243,7 @@ export class BackgroundProcessManager {
       startedAt: new Date().toISOString(),
       chunks: [],
       totalBytes: 0,
+      overflow: false,
     };
 
     child.stdin?.on('error', (err) => appendLogChunk(managed, Buffer.from(err.message)));

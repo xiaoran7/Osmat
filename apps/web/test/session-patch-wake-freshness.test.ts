@@ -168,25 +168,206 @@ function makeSession(overrides: Partial<PersistentChatSession> = {}): Persistent
 const flush = () => new Promise((r) => setTimeout(r, 10));
 
 describe('sessionPatchMerge helper & all six web session PATCH callers', () => {
-  it('merges confirmed updatedAt and todos while preserving hydrated entries', () => {
-    const hydrated = makeSession();
-    const serverReply: PersistentChatSession = {
+  it('merges confirmed updatedAt with freshness fencing and opt-in syncTodos while preserving hydrated entries', () => {
+    const existingTodo = { id: 't_cur', title: 'Current todo', status: 'in_progress' as const };
+    const syncedTodo = { id: 't1', title: 'Synced todo', status: 'pending' as const };
+    const oldTodo = { id: 't_old', title: 'Stale todo', status: 'pending' as const };
+    const hydrated = makeSession({ updatedAt: '2026-12-25T00:02:00Z', todos: [existingTodo] });
+
+    // Default (syncTodos omitted): advances updatedAt when fresh, preserves existing todos & entries
+    const newerReply: PersistentChatSession = {
       ...hydrated,
       updatedAt: '2026-12-25T00:05:00Z',
       entries: [],
-      todos: [{ id: 't1', title: 'Synced todo', status: 'pending' }],
+      todos: [syncedTodo],
     };
-    const merged = applyConfirmedSessionPatch([hydrated], 'sess_1', serverReply, { fields: { title: 'Renamed' } });
-    expect(merged[0]?.title).toBe('Renamed');
-    expect(merged[0]?.updatedAt).toBe('2026-12-25T00:05:00Z');
-    expect(merged[0]?.entries).toBe(hydrated.entries);
-    expect(merged[0]?.todos).toEqual([{ id: 't1', title: 'Synced todo', status: 'pending' }]);
+    const mergedDefault = applyConfirmedSessionPatch([hydrated], 'sess_1', newerReply, { fields: { title: 'Renamed' } });
+    expect(mergedDefault[0]?.title).toBe('Renamed');
+    expect(mergedDefault[0]?.updatedAt).toBe('2026-12-25T00:05:00Z');
+    expect(mergedDefault[0]?.entries).toBe(hydrated.entries);
+    expect(mergedDefault[0]?.todos).toEqual([existingTodo]);
+
+    // Opt-in syncTodos: copies todos when response is not older than current updatedAt
+    const mergedBranch = applyConfirmedSessionPatch([hydrated], 'sess_1', newerReply, {
+      fields: { activeLeafId: 'e1' },
+      syncTodos: true,
+    });
+    expect(mergedBranch[0]?.updatedAt).toBe('2026-12-25T00:05:00Z');
+    expect(mergedBranch[0]?.todos).toEqual([syncedTodo]);
+    expect(mergedBranch[0]?.entries).toBe(hydrated.entries);
+
+    // Delayed/stale PATCH (00:01 / old todo) against current (00:02 / current todo): must not regress updatedAt or todos
+    const staleReply: PersistentChatSession = {
+      ...hydrated,
+      updatedAt: '2026-12-25T00:01:00Z',
+      entries: [],
+      todos: [oldTodo],
+    };
+    const prevList = [hydrated];
+    expect(applyConfirmedSessionPatch(prevList, 'sess_1', staleReply)).toBe(prevList);
+    const staleBranch = applyConfirmedSessionPatch(prevList, 'sess_1', staleReply, {
+      fields: { activeLeafId: 'leaf_b' },
+      syncTodos: true,
+    });
+    expect(staleBranch[0]?.activeLeafId).toBe('leaf_b');
+    expect(staleBranch[0]?.updatedAt).toBe('2026-12-25T00:02:00Z');
+    expect(staleBranch[0]?.todos).toEqual([existingTodo]);
+    expect(staleBranch[0]?.entries).toBe(hydrated.entries);
+
+    // Millisecond precision ISO comparison: 00:02:00.500Z > 00:02:00Z (avoid lexicographical 'Z' > '.' bug)
+    const subSecond = applyConfirmedSessionPatch(prevList, 'sess_1', {
+      ...hydrated,
+      updatedAt: '2026-12-25T00:02:00.500Z',
+      entries: [],
+    });
+    expect(subSecond[0]?.updatedAt).toBe('2026-12-25T00:02:00.500Z');
 
     const seq = createSessionPatchSequence();
     const t1 = seq.next('sess_1');
     const t2 = seq.next('sess_1');
     expect(seq.isCurrent('sess_1', t1)).toBe(false);
     expect(seq.isCurrent('sess_1', t2)).toBe(true);
+  });
+
+  it('does not regress updatedAt or todos when delayed renameSession/togglePinSession settles after a newer server snapshot', async () => {
+    const e1 = makeEntry('e1', null, 'user', 'hi');
+    const e2 = makeEntry('e2', 'e1', 'assistant', 'reply');
+    const oldTodo = { id: 't_old', title: 'Old step', status: 'pending' as const };
+    const newTodo = { id: 't_new', title: 'New progress', status: 'completed' as const };
+    const newerTodo = { id: 't_newer', title: 'Latest progress', status: 'in_progress' as const };
+
+    let sessions = [
+      makeSession({
+        updatedAt: '2026-12-25T00:00:30Z',
+        entries: [e1],
+        activeLeafId: 'e1',
+        todos: [oldTodo],
+      }),
+    ];
+    const sessionsRef = { current: sessions };
+    const setSessions = (upd: PersistentChatSession[] | ((prev: PersistentChatSession[]) => PersistentChatSession[])) => {
+      sessions = typeof upd === 'function' ? upd(sessions) : upd;
+      sessionsRef.current = sessions;
+    };
+
+    let actions!: ReturnType<typeof useProductSessionActions>;
+    function ActionsProbe() {
+      actions = useProductSessionActions({
+        connectionMode: 'server-hub',
+        selectedWorkspacePath: '/ws/a',
+        selectedAgentId: 'osmat',
+        strengthProfile: 'auto',
+        selectedModelId: 'm1',
+        effortLevel: '',
+        harnessMode: 'auto',
+        executionPlane: 'cloud-hub',
+        sessionsRef,
+        activeSessionIdRef: { current: 'sess_1' },
+        pendingRestoreSessionIdRef: { current: null },
+        selectSessionSeqRef: { current: 0 },
+        gatewayScopeSeqRef: { current: 0 },
+        deletedSessionIdsRef: { current: new Set<string>() },
+        quotesByScopeRef: { current: {} },
+        imagesByScopeRef: { current: {} },
+        queuedBySessionRef: { current: {} },
+        streamingRunRef: { current: null },
+        runAbortRef: { current: null },
+        manualAbortedRef: { current: false },
+        runEpochRef: { current: 0 },
+        activeRunSettledRef: { current: null },
+        sendPromptRef: { current: async () => false },
+        setSessions,
+        setActiveSessionId: vi.fn(),
+        setPendingRestoreSessionId: vi.fn(),
+        setActivePageState: vi.fn(),
+        setDrawerOpen: vi.fn(),
+        setQuotesByScope: vi.fn(),
+        setImagesByScope: vi.fn(),
+        setQueuedBySession: vi.fn(),
+        clearSessionApproval: vi.fn(),
+        setLastRunAborted: vi.fn(),
+        setStreamingRun: vi.fn(),
+        clearQuotes: vi.fn(),
+        clearImageAttachments: vi.fn(),
+        pushToast: vi.fn(),
+      });
+      return null;
+    }
+    renderToStaticMarkup(createElement(ActionsProbe));
+
+    const renamePatch = Promise.withResolvers<PersistentChatSession | null>();
+    const pinPatch = Promise.withResolvers<PersistentChatSession | null>();
+    const freshPinPatch = Promise.withResolvers<PersistentChatSession | null>();
+    vi.spyOn(api, 'updateProductSession')
+      .mockReturnValueOnce(renamePatch.promise)
+      .mockReturnValueOnce(pinPatch.promise)
+      .mockReturnValueOnce(freshPinPatch.promise);
+
+    // 1. renameSession in-flight while a newer server snapshot (00:02 / newTodo / e2) arrives
+    const renameDone = actions.renameSession('sess_1', 'Renamed');
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.sessionId === 'sess_1'
+          ? { ...s, updatedAt: '2026-12-25T00:02:00Z', entries: [e1, e2], activeLeafId: 'e2', todos: [newTodo] }
+          : s,
+      ),
+    );
+    renamePatch.resolve({
+      ...sessions[0]!,
+      title: 'Renamed',
+      updatedAt: '2026-12-25T00:01:00Z',
+      todos: [oldTodo],
+      entries: [],
+    });
+    await renameDone;
+    expect(sessions[0]?.title).toBe('Renamed');
+    expect(sessions[0]?.updatedAt).toBe('2026-12-25T00:02:00Z');
+    expect(sessions[0]?.todos).toEqual([newTodo]);
+    expect(sessions[0]?.entries).toEqual([e1, e2]);
+    // Subsequent wake with server summary at 00:02 must not falsely trigger history reload
+    expect(
+      shouldReloadActiveSessionOnWake(
+        sessions[0],
+        { ...sessions[0]!, updatedAt: '2026-12-25T00:02:00Z', activeLeafId: 'e2', entries: [] },
+        sessions[0],
+      ),
+    ).toBe(false);
+
+    // 2. togglePinSession in-flight while a newer server snapshot (00:04 / newerTodo) arrives
+    const pinDone = actions.togglePinSession('sess_1');
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.sessionId === 'sess_1'
+          ? { ...s, updatedAt: '2026-12-25T00:04:00Z', todos: [newerTodo] }
+          : s,
+      ),
+    );
+    pinPatch.resolve({
+      ...sessions[0]!,
+      pinned: true,
+      updatedAt: '2026-12-25T00:03:00Z',
+      todos: [oldTodo],
+      entries: [],
+    });
+    await pinDone;
+    expect(sessions[0]?.pinned).toBe(true);
+    expect(sessions[0]?.updatedAt).toBe('2026-12-25T00:04:00Z');
+    expect(sessions[0]?.todos).toEqual([newerTodo]);
+    expect(sessions[0]?.entries).toEqual([e1, e2]);
+
+    // 3. Even when togglePinSession returns a newer updatedAt (00:05), it does not overwrite todos
+    const freshPinDone = actions.togglePinSession('sess_1');
+    freshPinPatch.resolve({
+      ...sessions[0]!,
+      pinned: false,
+      updatedAt: '2026-12-25T00:05:00Z',
+      todos: [oldTodo],
+      entries: [],
+    });
+    await freshPinDone;
+    expect(sessions[0]?.pinned).toBe(false);
+    expect(sessions[0]?.updatedAt).toBe('2026-12-25T00:05:00Z');
+    expect(sessions[0]?.todos).toEqual([newerTodo]);
   });
 
   it('updates updatedAt in createBranchSwitcher, renameSession, togglePinSession, and archiveSession without wiping entries', async () => {

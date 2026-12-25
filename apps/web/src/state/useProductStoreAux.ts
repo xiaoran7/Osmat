@@ -62,6 +62,7 @@ import {
 import { getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './bootstrapSwrCache';
 import { fetchProductSkills } from './productSkillsApi';
 import { createBranchSwitcher, type BranchSwitcherHooks } from './productBranchSwitcher';
+import { captureGatewayScopeGuard } from './productGatewaySwitch';
 import { createProductSkillMutations } from './productSkillMutations';
 import { useProductCommandsState } from './productCommandsApi';
 import { pruneCachedSessionEntries, recordHydratedSession } from './productSessionTree';
@@ -399,6 +400,7 @@ export function useProductStoreAux(params: {
   workspaceExplicitlyClearedRef?: MutableRefObject<boolean>;
   setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
   activeSessionIdRef: MutableRefObject<string>;
+  gatewayScopeSeqRef?: MutableRefObject<number>;
   sessionPatchSeqRef?: MutableRefObject<SessionPatchSequence>;
   setCompiledPrompt?: Dispatch<SetStateAction<CompiledSystemPrompt | null>>;
   refreshCompiledPromptRef?: MutableRefObject<(invalidate?: boolean, overrideLeafId?: string | null) => Promise<void>>;
@@ -408,7 +410,7 @@ export function useProductStoreAux(params: {
 }) {
   const {
     connectionMode, bootstrapSeq = 0, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
-    setSessions, activeSessionIdRef, sessionPatchSeqRef: externalPatchSeqRef, setCompiledPrompt, refreshCompiledPromptRef,
+    setSessions, activeSessionIdRef, gatewayScopeSeqRef, sessionPatchSeqRef: externalPatchSeqRef, setCompiledPrompt, refreshCompiledPromptRef,
     setHostCapabilities, addQuote, pushToast,
   } = params;
   const localPatchSeqRef = useRef<SessionPatchSequence>(createSessionPatchSequence());
@@ -421,8 +423,9 @@ export function useProductStoreAux(params: {
         activeSessionIdRef,
         setCompiledPrompt,
         refreshCompiledPrompt: (invalidate, overrideLeafId) => refreshCompiledPromptRef?.current(invalidate, overrideLeafId),
+        captureGatewayScopeGuard: () => captureGatewayScopeGuard(gatewayScopeSeqRef),
       }),
-    [setSessions, pushToast, activeSessionIdRef, setCompiledPrompt, refreshCompiledPromptRef],
+    [setSessions, pushToast, activeSessionIdRef, setCompiledPrompt, refreshCompiledPromptRef, gatewayScopeSeqRef],
   );
   const [workspaces, setWorkspaces] = useState<WorkspaceDirectoryEntry[]>([]);
   const [memory, setMemory] = useState<DeclarativeMemoryState>(EMPTY_DECLARATIVE_MEMORY);
@@ -461,14 +464,13 @@ export function useProductStoreAux(params: {
       setTerminalCwd('');
       safeSetStorage('local', composerKey('workspace'), '');
       if (sid) {
+        const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
         const token = patchSeqRef.current.next(sid);
         setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, workspacePath: '', workspaceLabel: '' } : s)));
-        void updateProductSession(sid, { workspacePath: '', workspaceLabel: '' })
-          .then((updated) => {
-            if (!updated || !patchSeqRef.current.isCurrent(sid, token)) return;
-            setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated));
-          })
-          .catch(() => {});
+        void updateProductSession(sid, { workspacePath: '', workspaceLabel: '' }).then((updated) => {
+          if (!updated || !scopeGuard.isCurrent() || !patchSeqRef.current.isCurrent(sid, token)) return;
+          setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated));
+        }).catch(() => {});
       }
       pushToast('已切换为不使用工作区');
       return { ok: true };
@@ -487,14 +489,13 @@ export function useProductStoreAux(params: {
     setTerminalCwd(res.workspace.path);
     if (res.workspaces) setWorkspaces(res.workspaces);
     if (sid) {
+      const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
       const token = patchSeqRef.current.next(sid);
       setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, workspacePath: res.workspace!.path, workspaceLabel: res.workspace!.label } : s)));
-      void updateProductSession(sid, { workspacePath: res.workspace.path, workspaceLabel: res.workspace.label })
-        .then((updated) => {
-          if (!updated || !patchSeqRef.current.isCurrent(sid, token)) return;
-          setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated));
-        })
-        .catch(() => {});
+      void updateProductSession(sid, { workspacePath: res.workspace.path, workspaceLabel: res.workspace.label }).then((updated) => {
+        if (!updated || !scopeGuard.isCurrent() || !patchSeqRef.current.isCurrent(sid, token)) return;
+        setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated));
+      }).catch(() => {});
     }
     const gitSuffix = res.workspace.gitBranch ? ` (${res.workspace.gitBranch})` : '';
     pushToast(
@@ -503,7 +504,7 @@ export function useProductStoreAux(params: {
         : `已切换工作区：${res.workspace.label}${gitSuffix}`,
     );
     return { ok: true };
-  }, [activeSessionIdRef, cancelTerminalCommand, pushToast, setSelectedWorkspacePathState, setSessions, workspaceExplicitlyClearedRef]);
+  }, [activeSessionIdRef, cancelTerminalCommand, gatewayScopeSeqRef, pushToast, setSelectedWorkspacePathState, setSessions, workspaceExplicitlyClearedRef]);
 
   const refreshWorkspaceGit = useCallback(async (path?: string) => {
     const target = (path ?? selectedWorkspacePath).trim();
