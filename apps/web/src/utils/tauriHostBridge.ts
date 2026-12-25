@@ -402,15 +402,6 @@ export async function takeoverDesktopLegacyRunner(
   }
 }
 
-export async function getDesktopLaunchAtLogin(): Promise<boolean> {
-  if (!isTauriDesktopHost()) return false;
-  try {
-    return await invokeTauriCommand<boolean>('osmat_get_launch_at_login');
-  } catch {
-    return false;
-  }
-}
-
 export async function setDesktopLaunchAtLogin(enabled: boolean): Promise<DesktopLaunchAtLoginResult> {
   if (!isTauriDesktopHost()) {
     return { ok: false, enabled: false, error: 'Desktop host unavailable' };

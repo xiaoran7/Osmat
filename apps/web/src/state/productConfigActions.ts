@@ -722,25 +722,3 @@ export async function sendFcmPushNotification(params: {
       : res.networkError || 'Firebase 推送请求失败',
   };
 }
-
-let lastAutoSyncedFcmKey = '';
-
-export async function syncAndroidFcmTokenToHubIfReady(force = false): Promise<boolean> {
-  const conn = getActiveConnectionInfo();
-  if (conn.mode !== 'server-hub') return false;
-  const androidFcm = readAndroidFcmBridgeStatus();
-  if (!androidFcm?.hasToken || !androidFcm.token) {
-    if (androidFcm?.configured) requestAndroidFcmTokenRefresh();
-    return false;
-  }
-  const syncKey = `${conn.hubOrigin || ''}|${androidFcm.token}`;
-  if (!force && syncKey === lastAutoSyncedFcmKey) return true;
-  const res = await registerFcmDeviceToken({
-    token: androidFcm.token,
-    deviceName: androidFcm.deviceName,
-    platform: 'android',
-    appVersion: androidFcm.appVersion,
-  });
-  if (res.ok) lastAutoSyncedFcmKey = syncKey;
-  return res.ok;
-}

@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 清理 12 个模块中 13 个无调用方运行时导出及其级联死状态与冗余导入（`productConfigActions.ts` 移除 `syncAndroidFcmTokenToHubIfReady` 与 `lastAutoSyncedFcmKey`；`viewPreloader.ts` 移除 `onSettingsChunkReady`、`settingsReadyListeners`、`preloadMagpieTelemetry` 与 `cache.magpieTelemetry` 并保留 `isSettingsChunkReady`/`settingsReady`；同步移除 `bootstrapProductEmbeddedTermux`、`formatSessionTokens`、`getDesktopLaunchAtLogin`、`parsePlanStepsFromParams`、`renderTextWithInlineMath`、`readRunnerDesktopClipboard`、`fetchDovetRooms`、`isMemoryBearingToolOrPayload`、`stabilizeSessionBinding` 与 `IconUser`），为贴近 800 行门禁的文件释放行数余量且保持运行时行为不变。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
