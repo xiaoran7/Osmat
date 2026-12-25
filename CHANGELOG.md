@@ -7,6 +7,10 @@
 ## [Unreleased]
 
 - 修复快捷键弹窗列表区（`.shortcuts-body`）在 125% 缩放与移动端溢出时无法通过键盘聚焦滚动的问题（`KeyboardShortcutsModal.tsx`、`modalMessages.ts`、`product-v2.css`）：为 `.shortcuts-body` 补充 `tabIndex={0}`、`role="region"`、中英文 `aria-label` 与内嵌 `:focus-visible` 焦点环，并将手写 `<dialog>` 生命周期效果统一复用 `useNativeModalDialog`，保留 Escape 优先关闭与焦点回退并补充回归单测。
+
+## [2.11.1] - 2026-12-25
+
+- 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
