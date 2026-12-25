@@ -7,6 +7,10 @@
 ## [Unreleased]
 
 - 修复工作树槽位在合并过程中意外崩溃后长期卡在 `merging` 状态并占用端口偏移的问题（`apps/server/src/worktree-git-helpers.ts`、`apps/server/src/worktree-slot-manager.ts`）：在 `WorktreeSlotManager` 启动建表后同步调用 `reconcileInterruptedMerges`，将工作目录与 `.git` 仍存在的残留 `merging` 槽位恢复为 `active` 并写入中断提示，将目录或 `.git` 已缺失的槽位标记为 `removed` 以释放 `portOffset`；在 `mergeSlotSerialized` 遇到 `MAIN_WORKING_TREE_DIRTY` 或 `MAIN_BRANCH_MISMATCH` 时若槽位仍处于 `merging` 则重置为 `active`；在 `createSlot` 执行 `git worktree add` 前尽力执行 `git worktree prune` 清理崩溃残留注册，并在 `apps/server/test/worktree-conflict-recovery-and-intents.test.ts` 补充崩溃恢复回归测试。
+
+## [2.11.1] - 2026-12-25
+
+- 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
