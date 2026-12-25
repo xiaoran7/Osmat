@@ -9,7 +9,7 @@ import { createServer as createHttpsServer } from 'node:https';
 import { connect as netConnect, type AddressInfo } from 'node:net';
 import { getCACertificates, setDefaultCACertificates, type TLSSocket } from 'node:tls';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { createProxyAwareServerFetch } from '../src/outbound-http.js';
+import { createProxyAwareServerFetch, requestViaFreshNodeHttp } from '../src/outbound-http.js';
 
 function derLen(len: number): Buffer {
   if (len < 0x80) return Buffer.from([len]);
@@ -563,5 +563,36 @@ describe('outbound-http: CONNECT TLS host verification and proxy redirect handli
       serverFetch('http://origin-a.test/loop-21/0', { signal: ac.signal }),
     ).rejects.toThrow(TypeError);
     expect(getEventListeners(ac.signal, 'abort')).toHaveLength(0);
+  });
+});
+
+describe('outbound-http: response backpressure', () => {
+  it('holds the sender back while nobody reads, then delivers every byte', async () => {
+    const total = 128;
+    let sent = 0;
+    const server = createHttpServer((_req, res) => {
+      const pump = (): void => {
+        while (sent < total) {
+          sent += 1;
+          if (!res.write(Buffer.alloc(1024 * 1024))) {
+            res.once('drain', pump);
+            return;
+          }
+        }
+        res.end();
+      };
+      pump();
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    try {
+      const url = new URL(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`);
+      const res = await requestViaFreshNodeHttp({ url, method: 'GET', headers: {}, proxyUrl: null });
+      await new Promise((r) => setTimeout(r, 500));
+      expect(sent).toBeLessThan(total / 2);
+      expect((await res.arrayBuffer()).byteLength).toBe(total * 1024 * 1024);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
   });
 });
