@@ -39,6 +39,7 @@ import {
   invalidateMagpieDiscoveryCache,
   isMaskedApiKeyPlaceholder,
   readJsonBody,
+  resolveEffectiveUpstreamBase,
   sendJson,
 } from './routes-v2.js';
 import { handleSkillSourcesRoute } from './routes-skill-sources.js';
@@ -135,14 +136,16 @@ export async function handleOsmatProductRoute(
         useCache: !forceRefresh,
         allowStale: !forceRefresh,
         timeoutMs: fastMode ? 800 : 3_500,
+        extraHeaders: options.magpiePluginStore?.modelHeaders(resolveEffectiveUpstreamBase(effectiveMagpieUrl)),
       }),
       probeHostCapabilities(fastMode ? { ...options, skipAdbProbe: true } : options),
       options.workspaceBrowser ? options.workspaceBrowser.listWorkspaces() : Promise.resolve([]),
       productStore.syncDiskSkillsIfStaleAsync(forceRefresh),
     ]);
     const wsSig = workspaces.map((w) => w.path).join('|');
+    const modelsSig = discovery.models.map((m) => m.id).join('|');
     const dynHash = createHash('sha256')
-      .update(`${discovery.errorCode ?? ''}\0${discovery.endpoint ?? ''}\0${hostCapabilities.gitBranch ?? ''}\0${wsSig}`)
+      .update(`${discovery.errorCode ?? ''}\0${discovery.endpoint ?? ''}\0${modelsSig}\0${hostCapabilities.gitBranch ?? ''}\0${wsSig}`)
       .digest('hex')
       .slice(0, 16);
     const { cache, bootNonce } = getProductResponseCache(productStore);
