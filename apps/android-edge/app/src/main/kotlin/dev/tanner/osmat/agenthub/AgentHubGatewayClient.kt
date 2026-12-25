@@ -240,7 +240,7 @@ class AgentHubGatewayClient(
         isCancelled: (() -> Boolean)? = null,
         onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     ): GatewayCallResult {
-        if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled)) return AgentHubHttpCancelSupport.clientAbortedResult()
+        if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled)) return AgentHubHttpCancelSupport.clientAbortedResult(preSend = true)
         val cfg = configStore.getAgentHubConfig()
         val validated = validateBaseUrl(cfg.baseUrl)
             ?: return GatewayCallResult(
@@ -336,10 +336,10 @@ class AgentHubGatewayClient(
         var nextRetryDelayMs = 0L
 
         for (attempt in 0 until maxAttempts) {
-            if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled)) return AgentHubHttpCancelSupport.clientAbortedResult()
+            if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled)) return AgentHubHttpCancelSupport.clientAbortedResult(preSend = true)
             if (attempt > 0 && nextRetryDelayMs > 0L) {
                 if (!AgentHubHttpCancelSupport.sleepWithCancel(nextRetryDelayMs, isCancelled)) {
-                    return AgentHubHttpCancelSupport.clientAbortedResult()
+                    return AgentHubHttpCancelSupport.clientAbortedResult(preSend = true)
                 }
                 nextRetryDelayMs = 0L
             }
@@ -362,7 +362,7 @@ class AgentHubGatewayClient(
                 }
                 if (!AgentHubHttpCancelSupport.registerAbortableConnection(conn, isCancelled, onAbortableConnection, abortedByHook)) {
                     shouldDisconnect = true
-                    return AgentHubHttpCancelSupport.clientAbortedResult()
+                    return AgentHubHttpCancelSupport.clientAbortedResult(preSend = true)
                 }
                 if (conn.doOutput && requestBody != null) {
                     conn.outputStream.use { it.write(requestBody.toByteArray(StandardCharsets.UTF_8)) }

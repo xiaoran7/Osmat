@@ -307,9 +307,10 @@ class AndroidCrossDeviceBridge(
                 "INVALID_SESSION_CURSOR",
                 "UNSUPPORTED_ACTION",
                 "INVALID_WORKSPACE",
-                "NO_AUTHORIZED_WORKSPACE",
-                "MISSING_HOST_GENERATION",
                 -> 400
+                "RUNNER_OFFLINE",
+                "NO_ONLINE_PHONE_NODE",
+                -> 404
                 else -> 502
             }
         }
