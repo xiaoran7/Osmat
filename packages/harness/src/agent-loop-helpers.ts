@@ -549,6 +549,8 @@ export function evaluateToolApprovalRequirement(params: {
   return null;
 }
 
+export const MAX_SUMMARY_READ_FILES = 12;
+
 export function buildStructuredCompactionSummary(params: {
   goal: string;
   readFiles: Iterable<string>;
@@ -560,9 +562,14 @@ export function buildStructuredCompactionSummary(params: {
   inProgress?: string[];
   nextSteps?: string[];
   resumeState?: string[];
+  userRules?: string[];
+  identifiers?: string[];
 }): string {
   const parts: string[] = [];
   parts.push(`Goal: ${params.goal.slice(0, 220)}`);
+  if (params.userRules?.length) {
+    parts.push(`User rules (verbatim, oldest first; a later rule overrides an earlier one):\n${params.userRules.map((item) => `- ${item}`).join('\n')}`);
+  }
   const decisions = (params.keyDecisions ?? []).map((item) => item.trim()).filter(Boolean);
   if (decisions.length > 0) {
     parts.push(`Key decisions:\n${decisions.map((item) => `- ${item}`).join('\n')}`);
@@ -587,9 +594,10 @@ export function buildStructuredCompactionSummary(params: {
   if (nextSteps.length > 0) {
     parts.push(`Next steps: ${nextSteps.join('; ')}`);
   }
-  const readArr = Array.from(params.readFiles).slice(0, 12);
+  const readArr = Array.from(params.readFiles).slice(0, MAX_SUMMARY_READ_FILES);
   if (readArr.length > 0) parts.push(`Read files: ${readArr.join(', ')}`);
   if (params.modifiedFiles.length > 0) parts.push(`Modified files: ${params.modifiedFiles.join(', ')}`);
+  if (params.identifiers?.length) parts.push(`Identifiers mentioned earlier: ${params.identifiers.join(', ')}`);
   const resumeState = (params.resumeState ?? []).map((item) => item.trim()).filter(Boolean);
   if (resumeState.length > 0) {
     parts.push(`Resume state:\n${resumeState.join('\n')}`);
@@ -605,11 +613,16 @@ export function isManualCompactMetaEntry(entry: SessionTreeEntry): boolean {
   return isManualCompactUserEntry(entry) || (entry.kind === 'assistant' && entry.title === 'Manual Compaction');
 }
 
+export function isGuardNudgeEntry(entry: SessionTreeEntry): boolean {
+  return entry.kind === 'user' && entry.toolStatus === 'blocked' && (entry.content ?? '').startsWith('[GUARD:');
+}
+
 export function isCountedUserTurnEntry(entry: SessionTreeEntry): boolean {
   return (
     entry.kind === 'user' &&
     entry.title !== 'Live Steer Instruction' &&
     entry.title !== 'Owner Approval Note' &&
+    !isGuardNudgeEntry(entry) &&
     !isManualCompactUserEntry(entry)
   );
 }
