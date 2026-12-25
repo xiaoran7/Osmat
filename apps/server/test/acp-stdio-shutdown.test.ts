@@ -431,21 +431,19 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
       const root = makeTempDir('osmat-acp-real-signal-');
       const srcDir = resolve(dirname(fileURLToPath(import.meta.url)), '../src');
       writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
-      for (const file of ['acp-memory-redaction.ts', 'acp-session-helpers.ts']) {
-        const compiled = ts.transpileModule(readFileSync(join(srcDir, file), 'utf8'), {
-          compilerOptions: {
-            module: ts.ModuleKind.ESNext,
-            target: ts.ScriptTarget.ES2023,
-          },
-        });
-        writeFileSync(join(root, file.replace(/\.ts$/, '.js')), compiled.outputText, 'utf8');
-      }
+      const compiled = ts.transpileModule(readFileSync(join(srcDir, 'acp-stdio-loop.ts'), 'utf8'), {
+        compilerOptions: {
+          module: ts.ModuleKind.ESNext,
+          target: ts.ScriptTarget.ES2023,
+        },
+      });
+      writeFileSync(join(root, 'acp-stdio-loop.js'), compiled.outputText, 'utf8');
 
       const runnerScript = join(root, 'runner.mjs');
       writeFileSync(
         runnerScript,
         [
-          "import { attachAcpStdioServer } from './acp-session-helpers.js';",
+          "import { attachAcpStdioServer } from './acp-stdio-loop.js';",
           'attachAcpStdioServer(',
           '  {',
           '    handleRpcLine: async () => [],',
