@@ -17,7 +17,7 @@
   - Gemini 预设的模型列表改为请求 `/v1beta/openai/models`，`/openai` 与 `/openai/v1` 地址在测试连接、AgentHub 与对话中各按原路径请求；测试连接与保存一样先去除地址中的账号密码；模型配置超过 32 个时返回明确错误，不再静默丢弃新配置。
   - 多个会话同时等待审批时，每条审批只通知一次；后台会话的新审批不再漏报，切换会话也不再重复响铃。
   - 隔离损坏的数据库时不再执行 checkpoint，保留 `-wal` 原始内容。
-  - 模型配置地址中内嵌的账号密码（`https://user:pass@host`）在服务端、Web 和 Android 三端统一去除，不再随模型配置保存，也不再下发或写入浏览器存储。
+  - 模型配置地址中内嵌的账号密码（`https://user:pass@host`）在服务端、Web 和 Android 三端统一去除，不再随模型配置保存，也不再下发或写入浏览器存储；`https:/user:pass@host` 等等价写法同样处理，无法识别且含 `@` 的地址不保留原值。
   - Android 保存配置时先保存模型设置：保存失败时不再改动 AgentHub 登录状态。
   - 平台账号切换与缓存清理逻辑抽到 `apps/web/src/lib/platformAccountScope.ts`，`PlatformGatewayShell.tsx` 保持在 800 行以内。
 

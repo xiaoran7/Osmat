@@ -437,6 +437,9 @@ describe('Server model provider profiles persistence, migration & probe', () => 
       upstreamBaseUrl: 'https://user:hunter2@api.example.com',
     });
     expect(JSON.stringify(toPublicProductSettings(legacy))).not.toContain('hunter2');
+    for (const upstreamBaseUrl of ['https:/user:hunter2@api.example.com', 'https:user:hunter2@api.example.com', 'https:\\\\user:hunter2@api.example.com']) {
+      expect(toPublicProductSettings({ ...legacy, upstreamBaseUrl }).upstreamBaseUrl).toBe('https://api.example.com');
+    }
   });
 
   it('fails closed in pure profile helpers when stored or target origin is missing/invalid, while allowing valid same-origin reuse', () => {

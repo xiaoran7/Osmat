@@ -612,7 +612,8 @@ describe('Model provider presets, saved profiles, and connection test', () => {
       fallback: { upstreamBaseUrl: '', upstreamApiKey: '', hasUpstreamApiKey: false, upstreamApiKeyMasked: '', defaultModelId: '' },
     });
     expect(modelProfiles[0]!.baseUrl).toBe('https://api.example.test/v1');
-    const dirty = [{ ...modelProfiles[0]!, baseUrl: 'https://user:hunter2@api.example.test/v1' }];
-    expect(JSON.stringify(sanitizeProfilesForStorage(dirty))).not.toContain('hunter2');
+    for (const baseUrl of ['https://user:hunter2@api.example.test/v1', 'https:/user:hunter2@api.example.test/v1', 'user:hunter2@api.example.test/v1']) {
+      expect(JSON.stringify(sanitizeProfilesForStorage([{ ...modelProfiles[0]!, baseUrl }]))).not.toContain('hunter2');
+    }
   });
 });

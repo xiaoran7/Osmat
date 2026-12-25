@@ -4,6 +4,7 @@
  * and seamlessly migrates legacy single-endpoint settings into an initial active profile.
  * Author: Tanner
  */
+import { stripUrlCredentials } from '@osmat/plugins';
 
 export interface StoredModelProviderProfile {
   id: string;
@@ -59,7 +60,7 @@ function cleanLine(value: unknown): string {
 
 /** Drops `user:pass@` from an endpoint: profile URLs are returned and cached in clear text. */
 export function cleanBaseUrl(value: unknown): string {
-  return cleanLine(value).replace(/^(https?:\/\/)[^/?#\\]*@/i, '$1');
+  return stripUrlCredentials(typeof value === 'string' ? value : '');
 }
 
 export function extractValidProfileOrigin(rawUrl: string | undefined): string {

@@ -8,6 +8,23 @@
  * Author: Tanner
  */
 
+/**
+ * Removes `user:pass@` from an endpoint using the parser that later sends the request, so spellings such as
+ * `https:/user:pass@host` are covered too. Text that is not an http(s) URL but may hold credentials becomes ''.
+ */
+export function stripUrlCredentials(raw: string): string {
+  const clean = raw.replace(/[\t\r\n]+/g, '').trim();
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(clean);
+  } catch { /* handled below */ }
+  if (parsed?.protocol !== 'http:' && parsed?.protocol !== 'https:') return clean.includes('@') ? '' : clean;
+  if (!parsed.username && !parsed.password) return clean;
+  parsed.username = '';
+  parsed.password = '';
+  return parsed.pathname === '/' && !parsed.search && !parsed.hash ? parsed.origin : parsed.href;
+}
+
 export interface FetchErrorInfo {
   code: string;
   detail: string;

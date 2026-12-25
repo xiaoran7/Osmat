@@ -770,4 +770,21 @@ class GatewayModelProfilesTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `strips embedded URL credentials in every spelling lenient parsers accept`() {
+        val strip = dev.tanner.osmat.keepalive.HttpOriginGuard.Companion::stripEmbeddedUrlCredentials
+        for (raw in listOf(
+            "https://user:p@ss@api.example.com/v1",
+            "https:/user:pass@api.example.com/v1",
+            "https:user:pass@api.example.com/v1",
+            "https:\\\\user:pass@api.example.com/v1",
+            "HTTPS://user:pass@api.example.com/v1/",
+            "ht\ttps://user:pass@api.example.com/v1",
+        )) {
+            assertEquals("https://api.example.com/v1", strip(raw))
+        }
+        assertEquals("", strip("user:pass@api.example.com"))
+        assertEquals("https://api.example.com/@org/v1", strip("https://api.example.com/@org/v1"))
+    }
 }

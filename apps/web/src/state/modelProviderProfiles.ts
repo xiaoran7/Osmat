@@ -4,6 +4,7 @@
  * and safe stripping of raw secrets before localStorage persistence.
  * Author: Tanner
  */
+import { stripUrlCredentials } from '@osmat/plugins';
 import {
   getModelProviderPreset,
   getPresetDisplayName,
@@ -38,7 +39,7 @@ export const MIGRATED_PROFILE_ID = 'profile_migrated_default';
 
 /** Drops `user:pass@` from an endpoint: profile URLs are returned and cached in clear text. */
 export function cleanBaseUrl(value: string | undefined): string {
-  return (value ?? '').trim().replace(/^(https?:\/\/)[^/?#\\]*@/i, '$1');
+  return stripUrlCredentials(value ?? '');
 }
 
 export function extractValidProfileOrigin(rawUrl: string | undefined): string {
