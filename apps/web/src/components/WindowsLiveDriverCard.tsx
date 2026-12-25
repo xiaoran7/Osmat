@@ -42,13 +42,16 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
   const [floorReceipt, setFloorReceipt] = useState<FloorJobVerificationResult | null>(null);
   const [busyHwnd, setBusyHwnd] = useState<number | null>(null);
   const [receipt, setReceipt] = useState<ActiveReceipt | null>(null);
+  const refreshEpochRef = useRef(0);
   const receiptEpochRef = useRef(0);
   const activeHwndsRef = useRef<Set<number>>(new Set());
 
   const refreshSnapshot = useCallback(async () => {
+    const reqEpoch = ++refreshEpochRef.current;
     setLoading(true);
     try {
       const bundle = await fetchDesktopSnapshot();
+      if (refreshEpochRef.current !== reqEpoch) return;
       const disconnected = bundle.source === 'disconnected' || bundle.hostStatus?.driverAvailable === false;
       const listFailed = bundle.windowsOk === false;
       const nextWindows = disconnected || listFailed ? [] : bundle.windows;
@@ -63,11 +66,7 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
       setSource(bundle.source);
       setHostStatus(bundle.hostStatus);
       setWindows(nextWindows);
-      setWindowsError(
-        !disconnected && listFailed
-          ? (bundle.windowsError?.trim() || m.winListFailedFallback)
-          : null,
-      );
+      setWindowsError(!disconnected && listFailed ? (bundle.windowsError?.trim() ?? '') : null);
       setReceipt((prev) => {
         if (!prev || disconnected || listFailed) return null;
         return nextHwnds.has(prev.hwnd) ? prev : null;
@@ -76,9 +75,11 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
         setFloorReceipt(null);
       }
     } finally {
-      setLoading(false);
+      if (refreshEpochRef.current === reqEpoch) {
+        setLoading(false);
+      }
     }
-  }, [m.winListFailedFallback]);
+  }, []);
 
   useEffect(() => {
     if (isNonWindowsHost) return;
@@ -125,9 +126,11 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
     }
   };
 
+  const windowsErrorText = windowsError === null ? null : (windowsError || m.winListFailedFallback);
+
   const activeReceipt =
     receipt &&
-    !windowsError &&
+    !windowsErrorText &&
     source !== 'disconnected' &&
     hostStatus?.driverAvailable !== false &&
     windows.some((w) => w.hwnd === receipt.hwnd)
@@ -146,15 +149,15 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
           />
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <span className={`pill ${source === 'disconnected' || hostStatus?.driverAvailable === false || windowsError ? 'pill-danger' : 'pill-ok'}`}>
+          <span className={`pill ${source === 'disconnected' || hostStatus?.driverAvailable === false || windowsErrorText ? 'pill-danger' : 'pill-ok'}`}>
             <span className="pulse-dot" />
             <span>
               {hostStatus?.driverAvailable === false
                 ? m.winDriverNotReady
-                : windowsError
-                  ? (windowsError.includes('DESKTOP_LOCKED')
+                : windowsErrorText
+                  ? (windowsErrorText.includes('DESKTOP_LOCKED')
                       ? m.winDesktopLocked
-                      : windowsError.includes('DESKTOP_DISCONNECTED')
+                      : windowsErrorText.includes('DESKTOP_DISCONNECTED')
                         ? m.winDesktopDisconnected
                         : m.winScanBlocked)
                   : formatDesktopSourceLabel(source, locale)}
@@ -182,7 +185,7 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
           <div className="muted-text" style={{ fontSize: 13 }}>
             {m.winDisconnectedDetail}
           </div>
-        ) : windowsError ? (
+        ) : windowsErrorText ? (
           <div
             role="alert"
             style={{
@@ -195,7 +198,7 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
             }}
           >
             <IconAlertFence size={14} style={{ flexShrink: 0, marginTop: 2 }} />
-            <span>{windowsError}</span>
+            <span>{windowsErrorText}</span>
           </div>
         ) : (
           <div className="muted-text" style={{ fontSize: 13 }}>
