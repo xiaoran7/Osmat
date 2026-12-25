@@ -70,6 +70,7 @@ const apiMocks = vi.hoisted(() => ({
   fetchProductBootstrap: vi.fn(),
   fetchSessionFiles: vi.fn(),
   abortActiveProductRun: vi.fn(),
+  fetchActiveProductRuns: vi.fn(),
   steerActiveProductRun: vi.fn(),
   streamProductRun: vi.fn(),
 }));
@@ -165,6 +166,7 @@ vi.mock('../src/state/productSseClient', async (importOriginal) => {
   return {
     ...actual,
     abortActiveProductRun: apiMocks.abortActiveProductRun,
+    fetchActiveProductRuns: apiMocks.fetchActiveProductRuns,
     steerActiveProductRun: apiMocks.steerActiveProductRun,
     streamProductRun: apiMocks.streamProductRun,
   };
@@ -185,6 +187,7 @@ import {
 } from '../src/i18n/storeToastMessages';
 import { createBranchSwitcher, runGuardedBranchFromEntry } from '../src/state/productBranchSwitcher';
 import { useProductRunActions } from '../src/state/productRunActions';
+import { reconcileDetachedRunDisconnect } from '../src/state/productRunDisconnectReconciler';
 import { createRunStreamEventProcessor } from '../src/state/productRunStreamProcessor';
 import { createProductSkillMutations } from '../src/state/productSkillMutations';
 import { useProductSessionActions } from '../src/state/useProductSessionActions';
@@ -702,6 +705,61 @@ describe('Shared locale resolver & modular store toast catalog', () => {
       } else {
         expect(disconnectedMsg).toBe('远端会话尚未连接');
         expect(toasts[0]).toBe('已引用 docs/README.md');
+      }
+    }
+  });
+
+  it('localizes productRunDisconnectReconciler background-running and connection-interrupted toasts in EN and ZH', async () => {
+    for (const locale of ['en', 'zh'] as const) {
+      setDocumentLang(locale === 'en' ? 'en' : 'zh-CN');
+      const toasts: string[] = [];
+      const appendedErrors: string[] = [];
+      const baseParams = () => ({
+        connectionMode: 'server-hub' as const,
+        baseUrl: 'http://127.0.0.1:4310',
+        sessionId: 'sess-1',
+        runIds: ['run-1'],
+        myEpoch: 1,
+        runEpochRef: { current: 1 },
+        manualAbortedRef: { current: false },
+        deletedSessionIdsRef: { current: new Set<string>() },
+        signal: new AbortController().signal,
+        sawTerminal: false,
+        processor: {
+          cancelPendingDelta: vi.fn(),
+          finalizeTail: vi.fn(),
+          appendErrorTextIfEmpty: (msg: string) => appendedErrors.push(msg),
+        },
+        streamingRunRef: { current: null },
+        runAbortRef: { current: null },
+        setStreamingRun: vi.fn(),
+        upsertApproval: vi.fn(),
+        clearRunApproval: vi.fn(),
+        pushToast: (msg: string) => toasts.push(msg),
+      });
+
+      apiMocks.fetchActiveProductRuns.mockResolvedValueOnce([
+        { runId: 'run-1', sessionId: 'sess-1', finished: false, startedAt: '2026-12-25T00:00:00Z' },
+      ]);
+      const bgRes = await reconcileDetachedRunDisconnect(baseParams());
+      expect(bgRes.keepActiveState).toBe(true);
+
+      apiMocks.fetchActiveProductRuns.mockResolvedValueOnce([]);
+      const errRes = await reconcileDetachedRunDisconnect({
+        ...baseParams(),
+        streamError: new Error('ECONNRESET'),
+      });
+      expect(errRes.keepActiveState).toBe(false);
+
+      expect(toasts).toHaveLength(2);
+      expect(appendedErrors).toEqual([toasts[1]]);
+      expect(toasts[1]).toContain('ECONNRESET');
+      if (locale === 'en') {
+        expect(toasts[0]).not.toMatch(CJK_RE);
+        expect(toasts[1]).toBe('Connection interrupted: ECONNRESET');
+      } else {
+        expect(toasts[0]).toMatch(CJK_RE);
+        expect(toasts[1]).toBe('连接中断：ECONNRESET');
       }
     }
   });

@@ -5,13 +5,6 @@
  * orphan/late-arriving-parent, same-title independent, and historical sessions recoverable.
  * Author: Tanner
  */
-import {
-  formatSubagentKind,
-  formatSubagentTitle,
-  isSubagentRunning,
-  subagentPreviewSessionId,
-  type DiscoverySubagent,
-} from '@xiaoran7/agenthub-remote-core/subagents';
 import type {
   RemoteDiscoveryCandidate,
   RemoteRunnerInfo,
@@ -19,6 +12,23 @@ import type {
   RemoteSubagentInfo,
 } from './agenthubRemoteFold';
 import type { AgentHubSidebarItem, SessionLiveStatus } from './agenthubSessionTree';
+import {
+  canonicalSubagentLookupKeys,
+  inferClaudeSubagentParentId,
+  parseDiscoverySubagents,
+  parseParentProviderSessionId,
+  RUNNING_EXECUTION_STATE_RE,
+  subagentsEqual,
+  WAITING_EXECUTION_STATE_RE,
+} from './agenthubSubagentHelpers';
+
+export {
+  canonicalSubagentLookupKeys,
+  inferClaudeSubagentParentId,
+  parseDiscoverySubagents,
+  parseParentProviderSessionId,
+  subagentsEqual,
+};
 
 export interface AgentHubSidebarSubItem {
   key: string;
@@ -68,165 +78,6 @@ export interface RemoteSubagentFamily {
   runningCount: number;
 }
 
-const CLAUDE_SUB_ID_RE = /^claude_sub_(.+?)__(.+)$/i;
-
-export function parseParentProviderSessionId(raw: Record<string, unknown> | null | undefined): string | undefined {
-  if (!raw) return undefined;
-  const candidate =
-    raw.parent_provider_session_id ??
-    raw.parentProviderSessionId ??
-    raw.parent_session_id ??
-    raw.parentSessionId;
-  if (typeof candidate !== 'string') return undefined;
-  const clean = candidate.trim();
-  return clean || undefined;
-}
-
-export function inferClaudeSubagentParentId(providerSessionId: string | undefined): string | undefined {
-  const clean = (providerSessionId ?? '').trim();
-  if (!clean) return undefined;
-  const m = CLAUDE_SUB_ID_RE.exec(clean);
-  if (!m?.[1]) return undefined;
-  return `claude_${m[1]}`;
-}
-
-/**
- * Generates runner-scoped canonical lookup keys for a session or subagent ID.
- * Handles provider prefix variants (`antigravity_`, `ag_`, `claude_`) strictly within the same `runnerId`.
- * Never uses titles or cross-runner keys.
- */
-export function canonicalSubagentLookupKeys(
-  runnerId: string,
-  providerSessionId: string | undefined,
-  provider?: string,
-  rawSubId?: string,
-): string[] {
-  if (!runnerId) return [];
-  const keys = new Set<string>();
-  const add = (id: string | undefined) => {
-    const clean = (id ?? '').trim().toLowerCase();
-    if (!clean) return;
-    keys.add(`${runnerId}/${clean}`);
-    const prov = (provider ?? '').trim().toLowerCase();
-    const isAg = prov.includes('antigravity') || prov === 'agy' || clean.startsWith('antigravity_') || clean.startsWith('ag_');
-    if (isAg) {
-      const stripped = clean.replace(/^(?:antigravity|ag)[_:-]/, '');
-      if (stripped) {
-        keys.add(`${runnerId}/${stripped}`);
-        keys.add(`${runnerId}/antigravity_${stripped}`);
-      }
-    }
-    const isClaude = prov.includes('claude') || clean.startsWith('claude_');
-    if (isClaude && !clean.startsWith('claude_sub_')) {
-      const stripped = clean.replace(/^claude_/, '');
-      if (stripped) {
-        keys.add(`${runnerId}/${stripped}`);
-        keys.add(`${runnerId}/claude_${stripped}`);
-      }
-    }
-  };
-  add(providerSessionId);
-  add(rawSubId);
-  return [...keys];
-}
-
-export function parseDiscoverySubagents(
-  rawSubs: unknown,
-  parentProviderSessionId: string,
-  parentProvider?: string,
-): RemoteSubagentInfo[] {
-  if (!Array.isArray(rawSubs) || rawSubs.length === 0) return [];
-  const out: RemoteSubagentInfo[] = [];
-  const seen = new Set<string>();
-  for (const raw of rawSubs) {
-    if (!raw || typeof raw !== 'object') continue;
-    const rec = raw as Record<string, unknown>;
-    const rawId = typeof rec.id === 'string' ? rec.id.trim() : '';
-    const explicitPid = typeof rec.provider_session_id === 'string'
-      ? rec.provider_session_id.trim()
-      : typeof rec.providerSessionId === 'string'
-        ? rec.providerSessionId.trim()
-        : '';
-    if (!rawId && !explicitPid) continue;
-    const wireSub: DiscoverySubagent = {
-      id: rawId || explicitPid,
-      provider_session_id: explicitPid || undefined,
-      kind: typeof rec.kind === 'string' ? rec.kind : undefined,
-      agent_type: typeof rec.agent_type === 'string' ? rec.agent_type : undefined,
-      description: typeof rec.description === 'string' ? rec.description : undefined,
-      parent: typeof rec.parent === 'string' ? rec.parent : undefined,
-      depth: typeof rec.depth === 'number' ? rec.depth : undefined,
-      execution_state: typeof rec.execution_state === 'string'
-        ? rec.execution_state
-        : rec.is_running === true
-          ? 'running'
-          : undefined,
-      model: typeof rec.model === 'string' ? rec.model : undefined,
-      total_tokens: typeof rec.total_tokens === 'number' ? rec.total_tokens : undefined,
-      last_activity_at_ms: typeof rec.last_activity_at_ms === 'number' ? rec.last_activity_at_ms : undefined,
-    };
-    const previewId = subagentPreviewSessionId(wireSub, parentProviderSessionId, parentProvider);
-    const dedupKey = previewId.toLowerCase();
-    if (!dedupKey || seen.has(dedupKey)) continue;
-    seen.add(dedupKey);
-    const explicitTitle = typeof rec.title === 'string' ? rec.title.trim() : '';
-    const description = typeof rec.description === 'string' ? rec.description.trim() : '';
-    const kind = formatSubagentKind(wireSub);
-    const title = explicitTitle || formatSubagentTitle(wireSub);
-    const executionState = isSubagentRunning(wireSub)
-      ? 'running'
-      : (typeof wireSub.execution_state === 'string' && wireSub.execution_state.trim()
-        ? wireSub.execution_state.trim().toLowerCase()
-        : 'idle');
-    const depth = typeof wireSub.depth === 'number' && Number.isFinite(wireSub.depth)
-      ? Math.max(1, Math.min(8, Math.trunc(wireSub.depth)))
-      : 1;
-    out.push({
-      ...(rawId ? { id: rawId } : {}),
-      providerSessionId: previewId,
-      title: title || undefined,
-      ...(description ? { description } : {}),
-      ...(kind && kind !== 'subagent' ? { kind } : {}),
-      ...(wireSub.parent?.trim() ? { parent: wireSub.parent.trim() } : {}),
-      ...(depth > 1 ? { depth } : {}),
-      executionState,
-      model: wireSub.model ?? undefined,
-      totalTokens: wireSub.total_tokens ?? undefined,
-      lastActivityAtMs: wireSub.last_activity_at_ms ?? undefined,
-    });
-  }
-  return out;
-}
-
-export function subagentsEqual(
-  a: ReadonlyArray<RemoteSubagentInfo> | undefined,
-  b: ReadonlyArray<RemoteSubagentInfo> | undefined,
-): boolean {
-  if (a === b) return true;
-  if (!a || !b) return (a?.length ?? 0) === (b?.length ?? 0);
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    const sa = a[i]!;
-    const sb = b[i]!;
-    if (
-      sa.providerSessionId !== sb.providerSessionId ||
-      sa.id !== sb.id ||
-      sa.title !== sb.title ||
-      sa.description !== sb.description ||
-      sa.kind !== sb.kind ||
-      sa.parent !== sb.parent ||
-      sa.depth !== sb.depth ||
-      sa.executionState !== sb.executionState ||
-      sa.model !== sb.model ||
-      sa.totalTokens !== sb.totalTokens ||
-      sa.lastActivityAtMs !== sb.lastActivityAtMs
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
 function deriveSubagentStatus(
   executionState: string | undefined,
   runnerOnline: boolean,
@@ -240,7 +91,7 @@ function deriveSubagentStatus(
   if (runnerOnline && (st === 'awaiting_input' || st === 'waiting_input')) {
     return { dotClass: 'waiting', badgeLabel: isEn ? 'Input' : '待输入', badgeKind: 'waiting' };
   }
-  if (runnerOnline && /^(?:running|active|streaming|executing|thinking|working|busy|in_progress|inprogress|generating)$/i.test(st)) {
+  if (runnerOnline && RUNNING_EXECUTION_STATE_RE.test(st)) {
     return { dotClass: 'running', badgeLabel: isEn ? 'Working' : '运行中', badgeKind: 'shimmer' };
   }
   return { dotClass: 'idle', badgeLabel: '', badgeKind: 'none' };
@@ -578,64 +429,163 @@ export function resolveRemoteSubagentFamily(
       canonicalSubagentLookupKeys(runnerId, s.providerSessionId, s.agent).some((k) => keys.has(k)),
     );
   };
+  const findCandByCanonical = (pid: string, provider?: string, rawId?: string) => {
+    const keys = new Set(canonicalSubagentLookupKeys(runnerId, pid, provider, rawId));
+    return runnerCandidates.find((c) =>
+      canonicalSubagentLookupKeys(runnerId, c.providerSessionId, c.provider).some((k) => keys.has(k)),
+    );
+  };
+  const resolveDeclaredSubs = (
+    bound: RemoteSessionInfo | undefined,
+    cand: RemoteDiscoveryCandidate | undefined,
+  ): ReadonlyArray<RemoteSubagentInfo> =>
+    bound?.subagents?.length ? bound.subagents : (cand?.subagents ?? []);
 
-  // Helper to assemble members list from a parent candidate / session
+  interface FamilyParentRef {
+    pid: string;
+    agent: string;
+    bound?: RemoteSessionInfo;
+    cand?: RemoteDiscoveryCandidate;
+  }
+
+  const findDirectParent = (
+    pid: string,
+    agent: string,
+    bound?: RemoteSessionInfo,
+    cand?: RemoteDiscoveryCandidate,
+  ): FamilyParentRef | null => {
+    const nodeKeys = new Set(canonicalSubagentLookupKeys(runnerId, pid, agent));
+    for (const c of runnerCandidates) {
+      if (!c.subagents?.length) continue;
+      if (canonicalSubagentLookupKeys(runnerId, c.providerSessionId, c.provider).some((k) => nodeKeys.has(k))) continue;
+      if (c.subagents.some((sub) =>
+        canonicalSubagentLookupKeys(runnerId, sub.providerSessionId, c.provider, sub.id).some((k) => nodeKeys.has(k)),
+      )) {
+        const pBound = findBoundByCanonical(c.providerSessionId, c.provider);
+        return {
+          pid: pBound?.providerSessionId || c.providerSessionId,
+          agent: pBound?.agent || c.provider,
+          bound: pBound,
+          cand: c,
+        };
+      }
+    }
+    for (const s of runnerSessions) {
+      if (!s.providerSessionId || !s.subagents?.length) continue;
+      if (canonicalSubagentLookupKeys(runnerId, s.providerSessionId, s.agent).some((k) => nodeKeys.has(k))) continue;
+      if (s.subagents.some((sub) =>
+        canonicalSubagentLookupKeys(runnerId, sub.providerSessionId, s.agent, sub.id).some((k) => nodeKeys.has(k)),
+      )) {
+        const pCand = findCandByCanonical(s.providerSessionId, s.agent);
+        return { pid: s.providerSessionId, agent: s.agent, bound: s, cand: pCand };
+      }
+    }
+    const explicitParentId =
+      bound?.parentProviderSessionId || cand?.parentProviderSessionId || inferClaudeSubagentParentId(pid);
+    if (explicitParentId) {
+      const pBound = findBoundByCanonical(explicitParentId, agent);
+      const pCand = findCandByCanonical(explicitParentId, agent);
+      if (pBound || pCand) {
+        const pPid = pBound?.providerSessionId || pCand?.providerSessionId || explicitParentId;
+        const pAgent = pBound?.agent || pCand?.provider || agent;
+        if (!canonicalSubagentLookupKeys(runnerId, pPid, pAgent).some((k) => nodeKeys.has(k))) {
+          return { pid: pPid, agent: pAgent, bound: pBound, cand: pCand };
+        }
+      }
+    }
+    return null;
+  };
+
+  // BFS-expand all descendant subagents (cycle-safe, max depth 8)
   const buildMembers = (
-    parentPid: string,
-    parentAgent: string,
-    declaredSubs: ReadonlyArray<RemoteSubagentInfo>,
+    rootPid: string,
+    rootAgent: string,
+    rootDeclaredSubs: ReadonlyArray<RemoteSubagentInfo>,
   ): RemoteSubagentFamilyMember[] => {
     const members: RemoteSubagentFamilyMember[] = [];
-    const seen = new Set<string>();
-    const addMember = (m: RemoteSubagentFamilyMember, rawId?: string) => {
-      const keys = canonicalSubagentLookupKeys(runnerId, m.providerSessionId, parentAgent, rawId);
+    const seen = new Set<string>(canonicalSubagentLookupKeys(runnerId, rootPid, rootAgent));
+    const queue: Array<{ pid: string; agent: string; depth: number; declaredSubs: ReadonlyArray<RemoteSubagentInfo> }> = [
+      { pid: rootPid, agent: rootAgent, depth: 0, declaredSubs: rootDeclaredSubs },
+    ];
+    const addMember = (
+      m: RemoteSubagentFamilyMember,
+      agent: string,
+      declaredSubs: ReadonlyArray<RemoteSubagentInfo>,
+      rawId?: string,
+    ) => {
+      const keys = canonicalSubagentLookupKeys(runnerId, m.providerSessionId, agent, rawId);
       if (keys.some((k) => seen.has(k))) return;
       for (const k of keys) seen.add(k);
       members.push(m);
+      if (m.depth < 8) queue.push({ pid: m.providerSessionId, agent, depth: m.depth, declaredSubs });
     };
 
-    for (const sub of declaredSubs) {
-      const bound = findBoundByCanonical(sub.providerSessionId, parentAgent, sub.id);
-      const execState = (bound?.executionState && bound.executionState !== 'unknown'
-        ? bound.executionState
-        : sub.executionState) ?? 'idle';
-      const isRunning = /^(?:running|active|streaming|executing|thinking|working|busy|in_progress|inprogress|generating)$/i.test(execState);
-      const isWaiting = /^(?:awaiting_permission|waiting_approval|awaiting_input|waiting_input)$/i.test(execState);
-      addMember({
-        providerSessionId: bound?.providerSessionId || sub.providerSessionId,
-        rawId: sub.id,
-        title: sub.description || sub.title || bound?.title || sub.kind || sub.providerSessionId.slice(0, 12),
-        kind: sub.kind,
-        model: bound?.model ?? sub.model,
-        executionState: execState,
-        isRunning,
-        isWaiting,
-        depth: sub.depth ?? 1,
-        lastActivityAtMs: Math.max(bound?.lastActivityAtMs ?? 0, sub.lastActivityAtMs ?? 0) || undefined,
-        hubSessionId: bound?.hubSessionId,
-      }, sub.id);
-    }
+    for (let head = 0; head < queue.length; head += 1) {
+      const node = queue[head]!;
+      const nextDepth = Math.min(8, node.depth + 1);
 
-    // Also include any bound sessions / candidates explicitly referencing this parent
-    const parentKeys = new Set(canonicalSubagentLookupKeys(runnerId, parentPid, parentAgent));
-    for (const s of runnerSessions) {
-      const pid = s.providerSessionId;
-      if (!pid) continue;
-      const pRef = s.parentProviderSessionId || inferClaudeSubagentParentId(pid);
-      if (!pRef) continue;
-      if (!canonicalSubagentLookupKeys(runnerId, pRef, s.agent).some((k) => parentKeys.has(k))) continue;
-      const execState = s.executionState || 'idle';
-      addMember({
-        providerSessionId: pid,
-        title: s.title,
-        model: s.model,
-        executionState: execState,
-        isRunning: /^(?:running|active|streaming|executing|thinking|working|busy|in_progress)$/i.test(execState),
-        isWaiting: /^(?:awaiting_permission|waiting_approval|awaiting_input|waiting_input)$/i.test(execState),
-        depth: 1,
-        lastActivityAtMs: s.lastActivityAtMs,
-        hubSessionId: s.hubSessionId,
-      });
+      for (const sub of node.declaredSubs) {
+        const bound = findBoundByCanonical(sub.providerSessionId, node.agent, sub.id);
+        const cand = findCandByCanonical(sub.providerSessionId, node.agent, sub.id);
+        const execState = (bound?.executionState && bound.executionState !== 'unknown'
+          ? bound.executionState
+          : sub.executionState) ?? 'idle';
+        const memberAgent = bound?.agent || cand?.provider || node.agent;
+        addMember({
+          providerSessionId: bound?.providerSessionId || sub.providerSessionId,
+          rawId: sub.id,
+          title: sub.description || sub.title || bound?.title || sub.kind || sub.providerSessionId.slice(0, 12),
+          kind: sub.kind,
+          model: bound?.model ?? sub.model,
+          executionState: execState,
+          isRunning: RUNNING_EXECUTION_STATE_RE.test(execState),
+          isWaiting: WAITING_EXECUTION_STATE_RE.test(execState),
+          depth: Math.min(8, Math.max(nextDepth, sub.depth ?? nextDepth)),
+          lastActivityAtMs: Math.max(bound?.lastActivityAtMs ?? 0, sub.lastActivityAtMs ?? 0) || undefined,
+          hubSessionId: bound?.hubSessionId,
+        }, memberAgent, resolveDeclaredSubs(bound, cand), sub.id);
+      }
+
+      const nodeKeys = new Set(canonicalSubagentLookupKeys(runnerId, node.pid, node.agent));
+      for (const s of runnerSessions) {
+        const pid = s.providerSessionId;
+        if (!pid) continue;
+        const pRef = s.parentProviderSessionId || inferClaudeSubagentParentId(pid);
+        if (!pRef || !canonicalSubagentLookupKeys(runnerId, pRef, s.agent).some((k) => nodeKeys.has(k))) continue;
+        const execState = s.executionState || 'idle';
+        addMember({
+          providerSessionId: pid,
+          title: s.title,
+          model: s.model,
+          executionState: execState,
+          isRunning: RUNNING_EXECUTION_STATE_RE.test(execState),
+          isWaiting: WAITING_EXECUTION_STATE_RE.test(execState),
+          depth: nextDepth,
+          lastActivityAtMs: s.lastActivityAtMs,
+          hubSessionId: s.hubSessionId,
+        }, s.agent, resolveDeclaredSubs(s, findCandByCanonical(pid, s.agent)));
+      }
+
+      for (const c of runnerCandidates) {
+        const pRef = c.parentProviderSessionId || inferClaudeSubagentParentId(c.providerSessionId);
+        if (!pRef || !canonicalSubagentLookupKeys(runnerId, pRef, c.provider).some((k) => nodeKeys.has(k))) continue;
+        const bound = findBoundByCanonical(c.providerSessionId, c.provider);
+        const execState = (bound?.executionState && bound.executionState !== 'unknown'
+          ? bound.executionState
+          : c.executionState) ?? 'idle';
+        const memberAgent = bound?.agent || c.provider;
+        addMember({
+          providerSessionId: bound?.providerSessionId || c.providerSessionId,
+          title: bound?.title || c.title || c.providerSessionId.slice(0, 12),
+          model: bound?.model ?? c.model,
+          executionState: execState,
+          isRunning: RUNNING_EXECUTION_STATE_RE.test(execState),
+          isWaiting: WAITING_EXECUTION_STATE_RE.test(execState),
+          depth: nextDepth,
+          lastActivityAtMs: Math.max(bound?.lastActivityAtMs ?? 0, c.lastActivityAtMs ?? 0) || undefined,
+          hubSessionId: bound?.hubSessionId,
+        }, memberAgent, resolveDeclaredSubs(bound, c));
+      }
     }
 
     members.sort((a, b) =>
@@ -647,49 +597,33 @@ export function resolveRemoteSubagentFamily(
     return members;
   };
 
-  // 1. Check if currentSession is a child of a known parent candidate or bound session
-  for (const cand of runnerCandidates) {
-    if (!cand.subagents?.length) continue;
-    const match = cand.subagents.find((sub) =>
-      canonicalSubagentLookupKeys(runnerId, sub.providerSessionId, cand.provider, sub.id).some((k) => currentKeys.has(k)),
-    );
-    if (!match) continue;
-    const parentBound = findBoundByCanonical(cand.providerSessionId, cand.provider);
-    const members = buildMembers(cand.providerSessionId, cand.provider, cand.subagents);
-    return {
-      runnerId,
-      parentProviderSessionId: parentBound?.providerSessionId || cand.providerSessionId,
-      parentHubSessionId: parentBound?.hubSessionId,
-      parentTitle: parentBound?.title || cand.title || cand.providerSessionId.slice(0, 12),
-      parentWorkspacePath: parentBound?.workspacePath || cand.workspacePath,
-      parentProvider: parentBound?.agent || cand.provider,
-      isViewingSubagent: true,
-      activeSubagentId: currentPid,
-      subagents: members,
-      runningCount: members.filter((m) => m.isRunning).length,
-    };
-  }
-
-  const explicitParentId = currentSession.parentProviderSessionId || inferClaudeSubagentParentId(currentPid);
-  if (explicitParentId) {
-    const parentKeys = new Set(canonicalSubagentLookupKeys(runnerId, explicitParentId, currentSession.agent));
-    const parentCand = runnerCandidates.find((c) =>
-      canonicalSubagentLookupKeys(runnerId, c.providerSessionId, c.provider).some((k) => parentKeys.has(k)),
-    );
-    const parentBound = runnerSessions.find((s) =>
-      canonicalSubagentLookupKeys(runnerId, s.providerSessionId, s.agent).some((k) => parentKeys.has(k)),
-    );
-    if (parentCand || parentBound) {
-      const parentPid = parentBound?.providerSessionId || parentCand?.providerSessionId || explicitParentId;
-      const parentAgent = parentBound?.agent || parentCand?.provider || currentSession.agent;
-      const members = buildMembers(parentPid, parentAgent, parentBound?.subagents ?? parentCand?.subagents ?? []);
+  // 1. Check if currentSession is a child/grandchild and walk up to its root parent (cycle-safe, max 8 hops)
+  const selfCand = findCandByCanonical(currentPid, currentSession.agent);
+  const firstParent = findDirectParent(currentPid, currentSession.agent, currentSession, selfCand);
+  if (firstParent) {
+    const visited = new Set<string>(currentKeys);
+    let rootRef = firstParent;
+    let cycle = false;
+    for (let hop = 0; hop < 8; hop += 1) {
+      const keys = canonicalSubagentLookupKeys(runnerId, rootRef.pid, rootRef.agent);
+      if (keys.some((k) => visited.has(k))) {
+        cycle = true;
+        break;
+      }
+      for (const k of keys) visited.add(k);
+      const next = findDirectParent(rootRef.pid, rootRef.agent, rootRef.bound, rootRef.cand);
+      if (!next) break;
+      rootRef = next;
+    }
+    if (!cycle) {
+      const members = buildMembers(rootRef.pid, rootRef.agent, resolveDeclaredSubs(rootRef.bound, rootRef.cand));
       return {
         runnerId,
-        parentProviderSessionId: parentPid,
-        parentHubSessionId: parentBound?.hubSessionId,
-        parentTitle: parentBound?.title || parentCand?.title || parentPid.slice(0, 12),
-        parentWorkspacePath: parentBound?.workspacePath || parentCand?.workspacePath || currentSession.workspacePath,
-        parentProvider: parentAgent,
+        parentProviderSessionId: rootRef.pid,
+        parentHubSessionId: rootRef.bound?.hubSessionId,
+        parentTitle: rootRef.bound?.title || rootRef.cand?.title || rootRef.pid.slice(0, 12),
+        parentWorkspacePath: rootRef.bound?.workspacePath || rootRef.cand?.workspacePath || currentSession.workspacePath,
+        parentProvider: rootRef.agent,
         isViewingSubagent: true,
         activeSubagentId: currentPid,
         subagents: members,
@@ -699,11 +633,7 @@ export function resolveRemoteSubagentFamily(
   }
 
   // 2. Otherwise, check if currentSession is a parent with subagents
-  const selfCand = runnerCandidates.find((c) =>
-    canonicalSubagentLookupKeys(runnerId, c.providerSessionId, c.provider).some((k) => currentKeys.has(k)),
-  );
-  const declaredSubs = currentSession.subagents?.length ? currentSession.subagents : (selfCand?.subagents ?? []);
-  const members = buildMembers(currentPid, currentSession.agent, declaredSubs);
+  const members = buildMembers(currentPid, currentSession.agent, resolveDeclaredSubs(currentSession, selfCand));
   if (members.length === 0) return null;
 
   return {

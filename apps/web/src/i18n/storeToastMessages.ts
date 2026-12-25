@@ -22,8 +22,6 @@ export const STORE_TOAST_MESSAGES_ZH = {
   // Run stream processor
   toastContextCheckpointSaved: '已保存上下文检查点',
   toastSteerApplied: '已按你的补充要求调整方向',
-  toastRunIncomplete: (detail: string) => `执行未完成：${detail}`,
-  runEncounteredError: (detail: string) => `执行遇到问题：${detail}`,
 
   // Session CRUD & export actions
   toastRenameSessionFailed: '重命名对话失败，请检查服务连接',
@@ -101,8 +99,6 @@ export const STORE_TOAST_MESSAGES_EN = {
   // Run stream processor
   toastContextCheckpointSaved: 'Context checkpoint saved',
   toastSteerApplied: 'Adjusted direction based on your follow-up',
-  toastRunIncomplete: (detail: string) => `Run incomplete: ${detail}`,
-  runEncounteredError: (detail: string) => `Run encountered an error: ${detail}`,
 
   // Session CRUD & export actions
   toastRenameSessionFailed: 'Failed to rename conversation. Please check the service connection.',
