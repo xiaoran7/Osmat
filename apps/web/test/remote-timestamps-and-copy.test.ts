@@ -75,6 +75,25 @@ describe('Remote message timestamps & universal clipboard feedback', () => {
     expect(folded.items.find((it) => it.id.endsWith('a1'))?.timestamp).toBe(secTs * 1000);
     expect(folded.items.find((it) => it.id.endsWith('a2'))?.timestamp).toBeUndefined();
 
+    const frame = (cursor: number, kind: string, params: Record<string, unknown>) => ({
+      cursor, runner_id: 'r1', payload: { type: 'event', event: { kind, hub_session_id: 's1', raw: { params } } },
+    });
+    const entry = (id: string, text: string, timestamp: string | number) =>
+      ({ id, kind: 'message', role: 'assistant', text, timestamp });
+    const repeated = foldRemoteEvents([frame(1, 'history/snapshot', { items: [
+      entry('same-2', 'First', isoTs), entry('same', 'Second', secTs), entry('same', 'Third', secTs + 60),
+    ] })], 's1').items;
+    expect(new Set(repeated.map((it) => it.id)).size).toBe(3);
+    expect(repeated.map((it) => it.timestamp)).toEqual([isoTs, secTs * 1000, (secTs + 60) * 1000]);
+
+    const history = frame(1, 'history/snapshot', { items: [entry('a1', 'Logs', isoTs)] });
+    const delta = frame(2, 'item/agentMessage/delta', { itemId: 'a1', delta: ' look' });
+    const completed = frame(3, 'item/completed', { item: { type: 'agentMessage', id: 'a1', text: 'Logs look clean.' } });
+    const continued = [[history, delta], [history, delta, completed]].map((events) => foldRemoteEvents(events, 's1').items);
+    expect(continued.map((items) => items.map((it) => [it.id, it.text, it.timestamp]))).toEqual([
+      [['r1::s1::a1', 'Logs look', isoTs]], [['r1::s1::a1', 'Logs look clean.', isoTs]],
+    ]);
+
     const optimisticTs = 1_766_395_000_000;
     const merged = mergeOptimisticTranscript([], [{
       id: 'opt-1', runnerId: 'r1', hubSessionId: 's1', text: 'Queued prompt', createdAt: optimisticTs, status: 'sending',

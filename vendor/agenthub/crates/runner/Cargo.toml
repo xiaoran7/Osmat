@@ -12,7 +12,7 @@ default = ["desktop-ui"]
 # Enables the native Windows system tray icon, custom tray popup menu, and
 # embedded WebView2 desktop console. Disable with `--no-default-features` when
 # embedding the runner headlessly inside a host desktop app (e.g. Osmat).
-desktop-ui = ["dep:webview2-com", "dep:windows"]
+desktop-ui = ["dep:webview2-com"]
 
 [dependencies]
 anyhow.workspace = true
@@ -48,11 +48,16 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = { version = "0.38.2", optional = true }
-windows = { version = "0.61.3", optional = true, features = [
+windows = { version = "0.61.3", features = [
   "Win32_Foundation",
   "Win32_Globalization",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
   "Win32_Graphics_Dwm",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
+  "Win32_Media_MediaFoundation",
   "Win32_System_Com",
   "Win32_System_DataExchange",
   "Win32_System_JobObjects",
@@ -73,6 +78,7 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
+  "Win32_Storage_Xps",
   "Win32_System_Console",
   "Win32_System_DataExchange",
   "Win32_System_IO",

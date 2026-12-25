@@ -63,7 +63,7 @@ npm run acp          # 启动标准 AgentHub Runner ACP stdio JSON-RPC 2.0 插�
 
 Windows 桌面版在仓库根目录运行 `npm --workspace @osmat/desktop-win run build:host`。构建会编译 Web、Hub、驱动和工作站 Runner，把 Node.js 及许可文件放在桌面程序旁。首次构建需要下载 Cargo 依赖，若 Node.js 安装目录缺少 LICENSE，还会获取相同版本的许可文件。运行 `apps/desktop-win/target/release/osmat-desktop.exe` 即可使用本机工作站。托盘模式也会运行 Hub，Runner 启动选项可在设置中调整。
 
-Windows 工作站与 Web、Server 共用仓内的 [AgentHub 2.8.79 源码](vendor/agenthub)，上游为 [xiaoran7/agenthub](https://github.com/xiaoran7/agenthub)，遵循 [MIT 许可](vendor/agenthub/LICENSE)。[源码锁](agenthub-compat.json) 记录上游提交和集成后的内容摘要。
+Windows 工作站与 Web、Server 共用仓内的 [AgentHub 2.8.81 源码](vendor/agenthub)，上游为 [xiaoran7/agenthub](https://github.com/xiaoran7/agenthub)，遵循 [MIT 许可](vendor/agenthub/LICENSE)。[源码锁](agenthub-compat.json) 记录上游提交和集成后的内容摘要。
 
 Windows 的内置 Runner 可为本机 Codex 会话加载桌面和隔离浏览器工具。在"设置 → 插件与工作站 → 本机执行器"点击"检测连接"，可查看本机组件和选中会话的工具状态。点击"为 CLI 启用"后，新开的普通 Codex CLI 也会加载这组工具。组件随 Windows 端升级，可在同一处修复或移除注册。手机接入该工作站后可让 Codex 调用 `control_status`。锁屏时隔离浏览器可继续工作，桌面操作需先解锁。浏览器由 [Microsoft Playwright](https://github.com/microsoft/playwright) 的 `playwright-core`（Apache-2.0）驱动本机 Chrome 或 Edge，每个控制进程使用独立的临时配置。
 

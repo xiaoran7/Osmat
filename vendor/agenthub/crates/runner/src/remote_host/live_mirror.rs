@@ -329,14 +329,8 @@ impl LiveTranscriptMirror {
                     ));
                 }
             } else {
-                // Unchanged sessions must not consume the disk-parse budget.
-                entry.next_check_at = if entry.active_until.is_some_and(|until| now < until) {
-                    now + MIRROR_ACTIVE_INTERVAL
-                } else {
-                    entry.active_until = None;
-                    now + MIRROR_CALM_INTERVAL
-                };
-                continue;
+                // Unchanged sessions skip the disk-parse budget but still report status below.
+                entry.missing_streak = 0;
             }
 
             let primary = if provider == AgentType::Codex {
