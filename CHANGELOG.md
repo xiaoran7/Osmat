@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 加固 Windows `FloorJobCage` 进程笼启动与回收边界（`apps/desktop-win/crates/win-driver/src/floor_job.rs`）：`FloorJobCage::spawn_command` 改用 `CREATE_NO_WINDOW | CREATE_SUSPENDED` 挂起拉起子进程，在完成 `AssignProcessToJobObject` 后经 `CreateToolhelp32Snapshot`/`OpenThread`/`ResumeThread` 恢复主线程，任一步骤失败立即 `kill` + `wait` 避免挂起孤儿；`exec_jailed_command` 保留 `tracked_pids` 全量列表按全部子/孙进程统计 `surviving_processes_after_close`（任一存活即置 `ok: false`），并以有界 `PipeCollector` 替代无界 `JoinHandle::join()` 防止继承管道句柄导致退出期挂死，补充快速退出、早期孙进程回收、多 PID 存活统计与有界管道排空回归单测。
 - 优化开源项目入口：英文 README 默认展示使用场景、发布版下载、安装与权限边界；保留完整中文说明，新增 Android 与 Harness 英文使用指南，避免将开发分支功能误作已发布版本或宣称未经测量的性能收益。
 - 为 Dovet 新建频道弹窗（`DovetCreateChannelDialog`）的频道类型与标识色选择器补齐 `role="radiogroup"` / `aria-labelledby` / `role="radio"` / `aria-checked`、漫游 `tabIndex`、`ArrowLeft`/`ArrowRight`/`Home`/`End` 键盘焦点切换与中英文双语色标名称；为输入框 Dovet 收件箱选择器（`DovetComposerPicker`）的频道切换器补齐 `role="tablist"` / `role="tab"` / `aria-selected` / `aria-controls` / `role="tabpanel"` / `aria-labelledby` 与方向键导航，并新增无障碍回归测试 `apps/web/test/a11y-dovet-pickers.test.ts`。
 - 修复远程桌面只读 `POST /v3/remote/runners/:id/desktop` 代理未透传客户端中止信号的问题（`apps/server/src/routes-agenthub-v3.ts`）：抽离共享 `withClientAbort` 辅助函数并在 `GET` 代理路径与只读桌面 `POST` 操作（`capture`、`screen_info`、`list_windows`、`clipboard_get`）复用，客户端断连时立即取消上游 `agentHubClient.proxyJson` 请求并释放连接；保留变更类 `POST`/`PUT`/`PATCH`（如 `input`、`focus_window`、`/queue`）上游自然完成语义并为全部分支补齐 `!res.writableEnded` 写响应守卫，同步保持 `x-osmat-no-compress: 1` 与 `Retry-After` 透传，新增回归测试 `apps/server/test/remote-desktop-proxy-abort.test.ts`。
