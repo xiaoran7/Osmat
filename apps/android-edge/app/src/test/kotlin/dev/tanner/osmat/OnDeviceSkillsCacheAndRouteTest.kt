@@ -12,12 +12,16 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 
 /**
  * Regression tests for [OnDeviceFileAndSkillTools] in-memory skills cache,
@@ -103,10 +107,9 @@ class OnDeviceSkillsCacheAndRouteTest {
 
             val skillsFile = File(dir, "skills.json")
 
-            // 1. Out-of-band external edit invalidates cache via length/lastModified fingerprint
+            // 1. Out-of-band external edit invalidates cache without artificial mtime bumping
             val externalJson = """[{"id":"beta","name":"Beta","description":"External edit","category":"custom","content":"v2 body","enabled":true,"builtIn":false,"source":"user","updatedAt":"2026-12-25T00:00:00Z"}]"""
             skillsFile.writeText(externalJson, StandardCharsets.UTF_8)
-            skillsFile.setLastModified(skillsFile.lastModified() + 5_000L)
 
             val afterExternalEdit = OnDeviceFileAndSkillTools.listSkills(store)
             assertEquals(listOf("beta"), afterExternalEdit.map { it.id })
@@ -114,9 +117,20 @@ class OnDeviceSkillsCacheAndRouteTest {
             assertTrue(promptAfterExternal.contains("- beta (Beta): External edit"))
             assertFalse(promptAfterExternal.contains("alpha"))
 
+            // 1b. Same-length, identical-mtime atomic replace (mv) invalidates cache via fileKey (inode)
+            val originalAttrs = Files.readAttributes(skillsFile.toPath(), BasicFileAttributes::class.java)
+            val sameLenJson = """[{"id":"zeta","name":"Zeta","description":"External edit","category":"custom","content":"v2 body","enabled":true,"builtIn":false,"source":"user","updatedAt":"2026-12-25T00:00:00Z"}]"""
+            assertEquals(externalJson.toByteArray(StandardCharsets.UTF_8).size, sameLenJson.toByteArray(StandardCharsets.UTF_8).size)
+            val replacementTmp = File(dir, "skills.external.tmp")
+            replacementTmp.writeText(sameLenJson, StandardCharsets.UTF_8)
+            Files.setLastModifiedTime(replacementTmp.toPath(), originalAttrs.lastModifiedTime())
+            Files.move(replacementTmp.toPath(), skillsFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            val afterAtomicReplace = OnDeviceFileAndSkillTools.listSkills(store)
+            assertEquals(listOf("zeta"), afterAtomicReplace.map { it.id })
+            assertTrue(OnDeviceFileAndSkillTools.renderEnabledSkillsPrompt(store).contains("- zeta (Zeta): External edit"))
+
             // 2. Corrupt JSON returns emptyList/"" without caching permanent error state over a later valid write
             skillsFile.writeText("{not-valid-json", StandardCharsets.UTF_8)
-            skillsFile.setLastModified(skillsFile.lastModified() + 5_000L)
             assertTrue(OnDeviceFileAndSkillTools.listSkills(store).isEmpty())
             assertEquals("", OnDeviceFileAndSkillTools.renderEnabledSkillsPrompt(store))
 
@@ -252,6 +266,75 @@ class OnDeviceSkillsCacheAndRouteTest {
             assertEquals(64, skillsArr.size)
             assertEquals("skill-67", skillsArr.first().jsonObject["id"]?.jsonPrimitive?.contentOrNull)
         } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun persistFailureInvalidatesSkillsCache() {
+        val (store, dir) = newStore("osmat-skills-write-fail-")
+        try {
+            OnDeviceFileAndSkillTools.upsertSkill(
+                configStore = store,
+                id = "alpha",
+                name = "Alpha",
+                description = "Initial",
+                category = "custom",
+                content = "v1 body",
+                enabled = true,
+            )
+            val cachedBefore = OnDeviceFileAndSkillTools.listSkills(store)
+            assertSame(cachedBefore, OnDeviceFileAndSkillTools.listSkills(store))
+
+            // 1. Make storageDir read-only so write fails while skills.json keeps the exact same fingerprint
+            assertTrue(dir.setWritable(false))
+            var threwOnDirReadOnly = false
+            try {
+                OnDeviceFileAndSkillTools.upsertSkill(
+                    configStore = store,
+                    id = "beta",
+                    name = "Beta",
+                    description = "Should fail",
+                    category = "custom",
+                    content = "fail",
+                    enabled = true,
+                )
+            } catch (_: IOException) {
+                threwOnDirReadOnly = true
+            } finally {
+                dir.setWritable(true)
+            }
+            assertTrue("Expected IOException when storageDir is read-only", threwOnDirReadOnly)
+
+            // Cache must have been cleared even though skills.json on disk has the identical fingerprint
+            val reloadedAfterWriteFail = OnDeviceFileAndSkillTools.listSkills(store)
+            assertNotSame("skillsCache must be invalidated on persist failure", cachedBefore, reloadedAfterWriteFail)
+            assertEquals(listOf("alpha"), reloadedAfterWriteFail.map { it.id })
+
+            // 2. Replace target with a directory so tmp.renameTo(target) fails and fallback target.writeBytes throws
+            val skillsFile = File(dir, "skills.json")
+            assertTrue(skillsFile.delete())
+            assertTrue(skillsFile.mkdir())
+            var threwOnFallbackWrite = false
+            try {
+                OnDeviceFileAndSkillTools.upsertSkill(
+                    configStore = store,
+                    id = "gamma",
+                    name = "Gamma",
+                    description = "Fallback fail",
+                    category = "custom",
+                    content = "fail",
+                    enabled = true,
+                )
+            } catch (_: IOException) {
+                threwOnFallbackWrite = true
+            } finally {
+                skillsFile.deleteRecursively()
+            }
+            assertTrue("Expected IOException on fallback target.writeBytes failure", threwOnFallbackWrite)
+            assertTrue(OnDeviceFileAndSkillTools.listSkills(store).isEmpty())
+        } finally {
+            dir.setWritable(true)
             dir.deleteRecursively()
         }
     }

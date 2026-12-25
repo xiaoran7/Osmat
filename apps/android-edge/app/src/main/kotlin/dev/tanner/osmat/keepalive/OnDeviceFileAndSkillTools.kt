@@ -15,6 +15,9 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
 import java.time.Instant
 import java.util.Locale
 
@@ -44,7 +47,8 @@ internal object OnDeviceFileAndSkillTools {
         val canonicalPath: String,
         val exists: Boolean,
         val length: Long,
-        val lastModified: Long,
+        val lastModified: Instant,
+        val fileKey: Any?,
     )
 
     private data class SkillsCacheEntry(
@@ -85,20 +89,40 @@ internal object OnDeviceFileAndSkillTools {
 
     private fun fingerprintOf(file: File): SkillsFileFingerprint {
         val canonicalPath = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
-        return if (file.isFile) {
-            SkillsFileFingerprint(
-                canonicalPath = canonicalPath,
-                exists = true,
-                length = file.length(),
-                lastModified = file.lastModified(),
-            )
-        } else {
-            SkillsFileFingerprint(
-                canonicalPath = canonicalPath,
-                exists = false,
-                length = -1L,
-                lastModified = 0L,
-            )
+        fun missing() = SkillsFileFingerprint(
+            canonicalPath = canonicalPath,
+            exists = false,
+            length = -1L,
+            lastModified = Instant.EPOCH,
+            fileKey = null,
+        )
+        return try {
+            val attrs = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+            if (attrs.isRegularFile) {
+                SkillsFileFingerprint(
+                    canonicalPath = canonicalPath,
+                    exists = true,
+                    length = attrs.size(),
+                    lastModified = attrs.lastModifiedTime().toInstant(),
+                    fileKey = attrs.fileKey(),
+                )
+            } else {
+                missing()
+            }
+        } catch (_: NoSuchFileException) {
+            missing()
+        } catch (_: Throwable) {
+            if (file.isFile) {
+                SkillsFileFingerprint(
+                    canonicalPath = canonicalPath,
+                    exists = true,
+                    length = file.length(),
+                    lastModified = Instant.ofEpochMilli(file.lastModified()),
+                    fileKey = null,
+                )
+            } else {
+                missing()
+            }
         }
     }
 
@@ -152,14 +176,19 @@ internal object OnDeviceFileAndSkillTools {
         val target = File(configStore.storageDir, FILE_SKILLS_JSON)
         val tmp = File(configStore.storageDir, "$FILE_SKILLS_JSON.tmp")
         val bytes = json.encodeToString(trimmed).toByteArray(StandardCharsets.UTF_8)
-        FileOutputStream(tmp).use { fos ->
-            fos.write(bytes)
-            fos.flush()
-            runCatching { fos.fd.sync() }
-        }
-        if (!tmp.renameTo(target)) {
-            target.writeBytes(bytes)
-            runCatching { tmp.delete() }
+        try {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (!tmp.renameTo(target)) {
+                target.writeBytes(bytes)
+                runCatching { tmp.delete() }
+            }
+        } catch (t: Throwable) {
+            skillsCache = null
+            throw t
         }
         skillsCache = SkillsCacheEntry(
             fingerprint = fingerprintOf(target),
