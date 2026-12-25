@@ -563,6 +563,7 @@ export function RemoteDesktopCanvasSurface({
           const payload = buildCanvasKeyInputPayload(keyEvent);
           if (!payload) return;
           e.preventDefault();
+          e.stopPropagation();
           flushPendingDesktopWheel();
           onSendInput(payload);
         }}

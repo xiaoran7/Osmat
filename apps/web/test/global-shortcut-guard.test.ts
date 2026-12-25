@@ -4,16 +4,22 @@
  * no dialog open, only CommandPaletteModal open, CheckpointsModal open, and another dialog[open] modal.
  * Author: Tanner
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   ANY_OPEN_DIALOG_SELECTOR,
+  NATIVE_OPEN_DIALOG_SELECTOR,
   OTHER_OPEN_DIALOG_SELECTOR,
   evaluateModalShortcutGate,
+  handleGlobalEscapePrecheck,
   resolveGlobalShortcutAction,
   type GlobalShortcutContext,
   type GlobalShortcutKeyEventLike,
   type ModalShortcutDocLike,
 } from '../src/utils/globalShortcutGuard';
+import {
+  buildCanvasKeyInputPayload,
+  isCanvasFocusReleaseShortcut,
+} from '../src/lib/remoteDesktopInput';
 
 function makeKeyEvent(overrides: Partial<GlobalShortcutKeyEventLike>): GlobalShortcutKeyEventLike {
   return {
@@ -151,5 +157,122 @@ describe('Global shortcut modal dialog guard', () => {
     const doc = makeDoc([]);
     expect(resolveGlobalShortcutAction(makeKeyEvent({ key: '3', altKey: true }), makeContext({ dovetEnabled: false }), doc)).toBeNull();
     expect(resolveGlobalShortcutAction(makeKeyEvent({ key: 'f', ctrlKey: true }), makeContext({ hasLocalChat: false }), doc)).toBeNull();
+  });
+
+  it('blocks Ctrl+K/B/I/F and shell shortcuts when .rd-overlay is active while preserving remote key payload forwarding and Escape back consumption', () => {
+    const fakeEl = {} as Element;
+    const selectorMatchesOverlay = (selector: string, classToken: string): boolean =>
+      selector.split(',').some((part) => part.trim() === classToken);
+    const rdOverlayDoc: ModalShortcutDocLike = {
+      querySelector(selector: string): Element | null {
+        return selectorMatchesOverlay(selector, '.rd-overlay') ? fakeEl : null;
+      },
+    };
+    const ctx = makeContext();
+
+    expect(OTHER_OPEN_DIALOG_SELECTOR).toContain('.rd-overlay');
+    expect(ANY_OPEN_DIALOG_SELECTOR).toContain('.rd-overlay');
+    expect(NATIVE_OPEN_DIALOG_SELECTOR).toBe('dialog[open]');
+    expect(evaluateModalShortcutGate(ctx, rdOverlayDoc)).toEqual({
+      canToggleCommandPalette: false,
+      canRunGlobalShortcuts: false,
+    });
+
+    const remoteShortcuts = [
+      { key: 'k', code: 'KeyK', ctrlKey: true },
+      { key: 'b', code: 'KeyB', ctrlKey: true },
+      { key: 'i', code: 'KeyI', ctrlKey: true },
+      { key: 'f', code: 'KeyF', ctrlKey: true },
+    ];
+    for (const shortcut of remoteShortcuts) {
+      expect(resolveGlobalShortcutAction(makeKeyEvent(shortcut), ctx, rdOverlayDoc)).toBeNull();
+      expect(
+        buildCanvasKeyInputPayload({
+          key: shortcut.key,
+          code: shortcut.code,
+          ctrlKey: shortcut.ctrlKey,
+          altKey: false,
+          shiftKey: false,
+          metaKey: false,
+        }),
+      ).toEqual({
+        kind: 'key',
+        key: shortcut.key,
+        code: shortcut.code,
+        state: 'press',
+        ctrl: true,
+        alt: false,
+        shift: false,
+        meta: false,
+      });
+    }
+    for (const { event } of SHELL_SHORTCUTS) {
+      expect(resolveGlobalShortcutAction(event, ctx, rdOverlayDoc)).toBeNull();
+    }
+
+    const consumeTopOverlayBack = vi.fn(() => true);
+    const escEvent = { defaultPrevented: false, isComposing: false, preventDefault: vi.fn() };
+    expect(handleGlobalEscapePrecheck(escEvent, consumeTopOverlayBack, rdOverlayDoc)).toBe(true);
+    expect(consumeTopOverlayBack).toHaveBeenCalledTimes(1);
+    expect(escEvent.preventDefault).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks all global shortcuts when .ht-sheet-backdrop is active while still letting Escape trigger consumeTopOverlayBack', () => {
+    const fakeEl = {} as Element;
+    const sheetBackdropDoc: ModalShortcutDocLike = {
+      querySelector(selector: string): Element | null {
+        return selector.split(',').some((part) => part.trim() === '.ht-sheet-backdrop') ? fakeEl : null;
+      },
+    };
+    const ctx = makeContext();
+
+    expect(OTHER_OPEN_DIALOG_SELECTOR).toContain('.ht-sheet-backdrop');
+    expect(ANY_OPEN_DIALOG_SELECTOR).toContain('.ht-sheet-backdrop');
+    expect(evaluateModalShortcutGate(ctx, sheetBackdropDoc)).toEqual({
+      canToggleCommandPalette: false,
+      canRunGlobalShortcuts: false,
+    });
+
+    expect(resolveGlobalShortcutAction(makeKeyEvent({ key: 'k', ctrlKey: true }), ctx, sheetBackdropDoc)).toBeNull();
+    expect(resolveGlobalShortcutAction(makeKeyEvent({ key: 'k', metaKey: true }), ctx, sheetBackdropDoc)).toBeNull();
+    for (const { event } of SHELL_SHORTCUTS) {
+      expect(resolveGlobalShortcutAction(event, ctx, sheetBackdropDoc)).toBeNull();
+    }
+
+    const consumeTopOverlayBack = vi.fn(() => true);
+    const escEvent = { defaultPrevented: false, isComposing: false, preventDefault: vi.fn() };
+    expect(handleGlobalEscapePrecheck(escEvent, consumeTopOverlayBack, sheetBackdropDoc)).toBe(true);
+    expect(consumeTopOverlayBack).toHaveBeenCalledTimes(1);
+    expect(escEvent.preventDefault).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns null from resolveGlobalShortcutAction when event.defaultPrevented is true and preserves Ctrl+Alt+Esc focus release', () => {
+    const ctx = makeContext();
+    const doc = makeDoc([]);
+
+    expect(
+      resolveGlobalShortcutAction(
+        makeKeyEvent({ key: 'k', ctrlKey: true, defaultPrevented: true }),
+        ctx,
+        doc,
+      ),
+    ).toBeNull();
+    for (const { event } of SHELL_SHORTCUTS) {
+      expect(
+        resolveGlobalShortcutAction({ ...event, defaultPrevented: true }, ctx, doc),
+      ).toBeNull();
+    }
+
+    expect(
+      isCanvasFocusReleaseShortcut({
+        key: 'Escape',
+        code: 'Escape',
+        ctrlKey: true,
+        altKey: true,
+        shiftKey: false,
+        metaKey: false,
+        isComposing: false,
+      }),
+    ).toBe(true);
   });
 });

@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复远程桌面浮层（`.rd-overlay`）与底部抽屉（`.ht-sheet-backdrop`）激活时 `Ctrl+K/B/I/F` 等全局快捷键穿透触发本地命令面板或侧栏的问题：在 `apps/web/src/utils/globalShortcutGuard.ts` 中将 `OTHER_OPEN_DIALOG_SELECTOR` 与 `ANY_OPEN_DIALOG_SELECTOR` 扩展对齐 `.rd-overlay`/`.ht-sheet-backdrop`（与 `tauriHostBridge.ts` 保持一致），在 `handleGlobalEscapePrecheck` 中保留 `NATIVE_OPEN_DIALOG_SELECTOR = 'dialog[open]'` 以确保 `Escape` 仍可经 `consumeTopOverlayBack()` 关闭非原生浮层，并在 `resolveGlobalShortcutAction` 入口拦截 `event.defaultPrevented === true`；同步在 `apps/web/src/components/RemoteDesktopCanvasSurface.tsx` 转发常规远端按键时于 `e.preventDefault()` 后补齐 `e.stopPropagation()`，并补充跨模块回归测试。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
