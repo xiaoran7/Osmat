@@ -122,15 +122,23 @@ export class DovetPluginStore {
     };
     if (typeof raw.credentialOrigin === 'string') {
       loaded.credentialOrigin = extractNormalizedOrigin(raw.credentialOrigin);
-    } else if (loaded.authCode) {
-      loaded.credentialOrigin = extractNormalizedOrigin(this.resolveTargetServerUrl(loaded).serverUrl);
+    } else if (loaded.authCode && loaded.serverUrl) {
+      const migratedOrigin = extractNormalizedOrigin(loaded.serverUrl);
+      if (migratedOrigin) {
+        loaded.credentialOrigin = migratedOrigin;
+        try {
+          this.persist(loaded);
+        } catch {
+          /* ignore migration I/O error; in-memory binding remains enforced */
+        }
+      }
     }
     return loaded;
   }
 
-  private persist(): void {
+  private persist(cfg: StoredDovetPluginConfig = this.config): void {
     if (!this.configFile) return;
-    writeAtomicUtf8Sync(this.configFile, `${JSON.stringify(this.config, null, 2)}\n`);
+    writeAtomicUtf8Sync(this.configFile, `${JSON.stringify(cfg, null, 2)}\n`);
   }
 
   private discoverLocalConfig(autoDiscover = this.config.autoDiscoverLocalConfig): DiscoveredLocalConfig | null {

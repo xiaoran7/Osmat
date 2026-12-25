@@ -106,11 +106,12 @@ describe('DovetPluginStore origin binding, atomic updates & env URL resilience',
     expect(persisted.credentialOrigin).toBe('');
   });
 
-  it('loads legacy dovet-plugin.json without credentialOrigin, preserves same-origin authCode, and isolates origin switches', () => {
-    // 1. Legacy file with saved serverUrl and no credentialOrigin
+  it('migrates legacy dovet-plugin.json only when explicit serverUrl is saved, persists atomically, and fails closed across restarts when origin is missing', async () => {
+    // 1. Legacy file with explicit saved serverUrl and no credentialOrigin: migrates and persists atomically
     const savedDir = makeDir('osmat-dovet-legacy-saved-');
+    const savedConfigPath = join(savedDir, 'dovet-plugin.json');
     writeFileSync(
-      join(savedDir, 'dovet-plugin.json'),
+      savedConfigPath,
       JSON.stringify({
         enabled: true,
         serverUrl: 'https://relay-legacy.example.com/base',
@@ -122,12 +123,21 @@ describe('DovetPluginStore origin binding, atomic updates & env URL resilience',
     expect(savedStore.resolveEffectiveConnection().authCode).toBe('legacy-saved-token');
     expect(savedStore.getRawConfig()).not.toHaveProperty('credentialOrigin');
 
-    // 2. Legacy file with empty serverUrl relying on discovered local config
+    const migratedDisk = JSON.parse(readFileSync(savedConfigPath, 'utf8')) as Record<string, unknown>;
+    expect(migratedDisk.credentialOrigin).toBe('https://relay-legacy.example.com');
+
+    // Restarting from the migrated file keeps same-origin authCode
+    const restartedSavedStore = new DovetPluginStore({ dataDir: savedDir, localConfigPaths: [], env: {} });
+    expect(restartedSavedStore.resolveEffectiveConnection().authCode).toBe('legacy-saved-token');
+
+    // 2. Legacy file with empty serverUrl relying on discovered local config or env: fails closed even across restarts
     const localDir = makeDir('osmat-dovet-legacy-local-');
+    const wsDir = makeDir('osmat-dovet-legacy-ws-');
     const localCfgPath = join(localDir, 'config.json');
+    const legacyLocalPath = join(localDir, 'dovet-plugin.json');
     writeFileSync(localCfgPath, JSON.stringify({ server_url: 'https://relay-a.example.com' }), 'utf8');
     writeFileSync(
-      join(localDir, 'dovet-plugin.json'),
+      legacyLocalPath,
       JSON.stringify({
         enabled: true,
         serverUrl: '',
@@ -136,15 +146,74 @@ describe('DovetPluginStore origin binding, atomic updates & env URL resilience',
       }),
       'utf8',
     );
-    const discoveredStore = new DovetPluginStore({ dataDir: localDir, localConfigPaths: [localCfgPath], env: {} });
-    expect(discoveredStore.resolveEffectiveConnection().authCode).toBe('legacy-discovered-token');
 
-    // Switching local config to origin B immediately withholds the legacy token
+    const discoveredStore = new DovetPluginStore({ dataDir: localDir, localConfigPaths: [localCfgPath], env: {} });
+    expect(discoveredStore.resolveEffectiveConnection().serverUrl).toBe('https://relay-a.example.com');
+    expect(discoveredStore.resolveEffectiveConnection().authCode).toBe('');
+
+    // Switching local config to origin B in-process AND restarting from the same legacy file must stay fail-closed
     writeFileSync(localCfgPath, JSON.stringify({ server_url: 'https://relay-b.example.com' }), 'utf8');
     expect(discoveredStore.resolveEffectiveConnection().serverUrl).toBe('https://relay-b.example.com');
     expect(discoveredStore.resolveEffectiveConnection().authCode).toBe('');
 
-    // 3. Explicit credentialOrigin is normalized on load
+    const restartedLocalStore = new DovetPluginStore({ dataDir: localDir, localConfigPaths: [localCfgPath], env: {} });
+    expect(restartedLocalStore.resolveEffectiveConnection().serverUrl).toBe('https://relay-b.example.com');
+    expect(restartedLocalStore.resolveEffectiveConnection().authCode).toBe('');
+
+    // End-to-end restarted server with legacy empty-serverUrl file must send zero Authorization headers to relay B
+    const seenAuths: Array<{ url: string; auth: string | null }> = [];
+    const srv = createOsmatServer({
+      port: 0,
+      dataDir: localDir,
+      workspaceDir: wsDir,
+      skipAdbProbe: true,
+      dovetLocalConfigPaths: [localCfgPath],
+      fetchImpl: (async (input, init) => {
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        seenAuths.push({ url: String(input), auth: hdrs.Authorization ?? null });
+        return new Response(JSON.stringify({ code: 200, result: { rooms: [{ room: 'osmat', count: 0 }] } }), { status: 200 });
+      }) as typeof fetch,
+    });
+    servers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+    const roomsRes = await fetch(`${url}/v1/plugins/dovet/rooms`);
+    expect(roomsRes.status).toBe(200);
+    expect(seenAuths).toEqual([{ url: 'https://relay-b.example.com/rooms', auth: null }]);
+
+    // Re-submitting authCode explicitly binds and persists credentialOrigin to origin B across restarts
+    restartedLocalStore.updateConfig({ authCode: 'rebound-token-b' });
+    const persistedB = JSON.parse(readFileSync(legacyLocalPath, 'utf8')) as Record<string, unknown>;
+    expect(persistedB.credentialOrigin).toBe('https://relay-b.example.com');
+    const afterRebindRestart = new DovetPluginStore({ dataDir: localDir, localConfigPaths: [localCfgPath], env: {} });
+    expect(afterRebindRestart.resolveEffectiveConnection().authCode).toBe('rebound-token-b');
+
+    // Switching to origin C after rebind still withholds the B-bound token even after restart
+    writeFileSync(localCfgPath, JSON.stringify({ server_url: 'https://relay-c.example.com' }), 'utf8');
+    const afterSwitchCRestart = new DovetPluginStore({ dataDir: localDir, localConfigPaths: [localCfgPath], env: {} });
+    expect(afterSwitchCRestart.resolveEffectiveConnection().serverUrl).toBe('https://relay-c.example.com');
+    expect(afterSwitchCRestart.resolveEffectiveConnection().authCode).toBe('');
+
+    // 3. Legacy file with empty serverUrl + OSMAT_DOVET_URL also fails closed across restarts
+    const envDir = makeDir('osmat-dovet-legacy-env-');
+    writeFileSync(
+      join(envDir, 'dovet-plugin.json'),
+      JSON.stringify({ enabled: true, serverUrl: '', authCode: 'legacy-env-token' }),
+      'utf8',
+    );
+    const envStoreA = new DovetPluginStore({
+      dataDir: envDir,
+      localConfigPaths: [],
+      env: { OSMAT_DOVET_URL: 'https://relay-env-a.example.com' },
+    });
+    expect(envStoreA.resolveEffectiveConnection().authCode).toBe('');
+    const envStoreB = new DovetPluginStore({
+      dataDir: envDir,
+      localConfigPaths: [],
+      env: { OSMAT_DOVET_URL: 'https://relay-env-b.example.com' },
+    });
+    expect(envStoreB.resolveEffectiveConnection().authCode).toBe('');
+
+    // 4. Explicit credentialOrigin is normalized on load
     const normDir = makeDir('osmat-dovet-norm-origin-');
     writeFileSync(
       join(normDir, 'dovet-plugin.json'),
