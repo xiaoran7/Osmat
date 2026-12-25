@@ -9,6 +9,7 @@ use crate::{
 };
 use osmat_win_driver::{count_descendant_processes_by_name, get_own_memory_mb};
 use serde::Serialize;
+use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -17,6 +18,41 @@ use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::AppHandle;
+
+#[derive(Debug, Clone)]
+pub(crate) struct HostLaunchOptions {
+    pub(crate) headless_tray: bool,
+    pub(crate) quit_running: bool,
+    pub(crate) self_test_out: Option<PathBuf>,
+    pub(crate) self_test_stdout: bool,
+}
+
+pub(crate) fn parse_launch_options() -> HostLaunchOptions {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut opts = HostLaunchOptions {
+        headless_tray: false,
+        quit_running: false,
+        self_test_out: None,
+        self_test_stdout: false,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--headless-tray" => opts.headless_tray = true,
+            "--quit" => opts.quit_running = true,
+            "--self-test-json" => opts.self_test_stdout = true,
+            "--self-test-out" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    opts.self_test_out = Some(PathBuf::from(p));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    opts
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

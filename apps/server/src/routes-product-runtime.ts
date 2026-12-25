@@ -267,7 +267,7 @@ export async function handleProductRuntimeRoute(
       model, decision, diy, strengthProfile, capabilities, agentsMdContent,
       skills: (await resolveWorkspaceSkillsAsync(productStore, resolvedWsRoot)).skills,
       memory: own.memoryStore.getState(),
-      startInstruction: own.startInstruction, activeToolNames: activeTools.map(tool => tool.name), conversationDate: conversationDate(existingSession?.createdAt),
+      startInstruction: own.startInstruction, activeToolNames: activeTools.map(tool => tool.name), toolSchemas: activeTools, conversationDate: conversationDate(existingSession?.createdAt),
     };
     const branchKey = deriveBranchPromptKey(existingSession?.entries ?? [], effectiveActiveLeafId);
     const { prompt: basePrompt, fromCache } = resolvePreviewPrompt({
