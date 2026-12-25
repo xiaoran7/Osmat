@@ -12,10 +12,13 @@ import {
   probeOpenUuConfigMetadata,
   type OsmatServerHandle,
 } from '../src/index.js';
+import { sanitizeRemoteControlUrl } from '../src/cross-device-bridge.js';
 import { DesktopNativeBridge } from '../src/desktop-bridge.js';
 import {
   DEFAULT_TELEMETRY_STALE_AFTER_MS,
   DesktopSystemTelemetryService,
+  isBlockedOpenuuRelayHost,
+  normalizeHttpUrl,
   sampleLinuxPower,
   sampleNodeCpuUsagePct,
   sampleNodeDisk,
@@ -366,6 +369,123 @@ describe('@osmat/server /v1/desktop/system-status & OpenUU non-secret discovery'
     } finally {
       globalThis.setTimeout = origSetTimeout;
     }
+  });
+
+  it('blocks trailing-dot, multi-dot, and dot-only public relay hosts across normalizeHttpUrl and sanitizeRemoteControlUrl', () => {
+    const blockedUrls = [
+      'https://relay.1kb.ren./',
+      'https://sub.openuu.org./',
+      'https://relay.1kb.ren../',
+      'HTTPS://RELAY.1KB.REN./relay',
+      'https://./',
+    ];
+    for (const url of blockedUrls) {
+      expect(normalizeHttpUrl(url)).toBeNull();
+      expect(sanitizeRemoteControlUrl(url, 'relay', 'public').normalized).toBe('');
+      expect(sanitizeRemoteControlUrl(url, 'coord').normalized).toBe('');
+    }
+    expect(isBlockedOpenuuRelayHost('relay.1kb.ren.')).toBe(true);
+    expect(isBlockedOpenuuRelayHost('sub.openuu.org..')).toBe(true);
+    expect(isBlockedOpenuuRelayHost('...')).toBe(true);
+    expect(isBlockedOpenuuRelayHost('')).toBe(true);
+    expect(isBlockedOpenuuRelayHost('coord.example.com')).toBe(false);
+
+    // Valid private, Tailnet, and self-hosted coord/relay URLs remain accepted.
+    expect(normalizeHttpUrl('https://coord.example.com/')).toBe('https://coord.example.com');
+    expect(normalizeHttpUrl('http://100.64.1.2:8787/')).toBe('http://100.64.1.2:8787');
+    expect(sanitizeRemoteControlUrl('http://100.64.1.2:8787/', 'coord', 'tailnet')).toEqual({
+      isTailnet: true,
+      normalized: 'http://100.64.1.2:8787',
+    });
+    expect(sanitizeRemoteControlUrl('https://host.tailnet.ts.net/', 'relay', 'tailnet')).toEqual({
+      isTailnet: true,
+      normalized: 'https://host.tailnet.ts.net',
+    });
+    expect(sanitizeRemoteControlUrl('wss://relay.internal.example:8443/', 'relay', 'public')).toEqual({
+      isTailnet: false,
+      normalized: 'wss://relay.internal.example:8443',
+    });
+  });
+
+  it('DesktopNativeBridge.systemStatus rejects trailing-dot relay URLs, negative idleSeconds, and out-of-range batteryPct to null', async () => {
+    const dir = makeDir('osmat-driver-bounds-');
+    const fakeBin = join(dir, 'osmat-win-driver.exe');
+    writeFileSync(fakeBin, 'stub', 'utf8');
+    const runWith = async (overrides: Record<string, unknown>) => {
+      const bridge = new DesktopNativeBridge({
+        driverBinPath: fakeBin,
+        runnerOverride: async () => ({
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            ok: true,
+            source: 'osmat-win-driver',
+            hostname: 'WIN-WORKSTATION',
+            osName: 'Windows',
+            osVersion: '10.0.26100',
+            arch: 'x86_64',
+            activityState: 'active',
+            idleSeconds: 0,
+            power: { source: 'battery', batteryPct: 85, charging: false },
+            cpu: { model: 'Ryzen 9', logicalCores: 16, usagePct: 120 },
+            memory: { totalBytes: 34359738368, availableBytes: 17179869184, usedBytes: 17179869184, usedPct: 50 },
+            disk: { mount: 'C:\\', totalBytes: 1000000000, freeBytes: 500000000, usedBytes: 500000000, usedPct: 50 },
+            version: { component: 'osmat-desktop', currentVersion: '2.10.9' },
+            remoteDesktop: {
+              openuu: {
+                installed: true,
+                running: true,
+                serviceInstalled: true,
+                deviceCode: '112233445',
+                coordUrl: 'https://relay.1kb.ren./',
+                relayUrl: 'https://sub.openuu.org../',
+              },
+              sunshineDetected: false,
+              rdpEnabled: false,
+            },
+            sampledAt: '2026-12-24T08:00:00Z',
+            ...overrides,
+          }),
+        }),
+      });
+      return bridge.systemStatus();
+    };
+
+    const invalidSnap = await runWith({
+      idleSeconds: -5,
+      power: { source: 'battery', batteryPct: 255, charging: false },
+    });
+    expect(invalidSnap?.idleSeconds).toBeNull();
+    expect(invalidSnap?.power.batteryPct).toBeNull();
+    expect(invalidSnap?.cpu.usagePct).toBe(100);
+    expect(invalidSnap?.remoteDesktop?.openuu?.coordUrl).toBeNull();
+    expect(invalidSnap?.remoteDesktop?.openuu?.relayUrl).toBeNull();
+
+    const negBatterySnap = await runWith({
+      power: { source: 'battery', batteryPct: -1, charging: false },
+    });
+    expect(negBatterySnap?.power.batteryPct).toBeNull();
+
+    const validBoundarySnap = await runWith({
+      idleSeconds: 0,
+      power: { source: 'battery', batteryPct: 100, charging: true },
+      remoteDesktop: {
+        openuu: {
+          installed: true,
+          running: true,
+          serviceInstalled: true,
+          deviceCode: '112233445',
+          coordUrl: 'https://coord.example.com/',
+          relayUrl: 'http://100.64.0.42:3340/',
+        },
+        sunshineDetected: false,
+        rdpEnabled: false,
+      },
+    });
+    expect(validBoundarySnap?.idleSeconds).toBe(0);
+    expect(validBoundarySnap?.power.batteryPct).toBe(100);
+    expect(validBoundarySnap?.remoteDesktop?.openuu?.coordUrl).toBe('https://coord.example.com');
+    expect(validBoundarySnap?.remoteDesktop?.openuu?.relayUrl).toBe('http://100.64.0.42:3340');
   });
 
   it('sampleNodeDisk reports 0 free bytes and 100% used when bavail is 0 despite positive bfree, while preserving nullish fallback', () => {

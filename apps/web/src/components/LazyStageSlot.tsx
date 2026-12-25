@@ -17,6 +17,7 @@ export interface LazyStageSlotProps {
   fallback?: ReactNode;
   onDismiss?: () => void;
   dismissLabel?: string;
+  resetKey?: string | number | null;
   children: ReactNode;
 }
 
@@ -86,6 +87,7 @@ export function LazyStageSlot({
   fallback,
   onDismiss,
   dismissLabel,
+  resetKey,
   children,
 }: LazyStageSlotProps) {
   const { locale: ctxLocale } = useI18n();
@@ -107,6 +109,7 @@ export function LazyStageSlot({
       onDismiss={onDismiss}
       dismissLabel={resolvedDismissLabel}
       variant={fallbackVariant}
+      resetKey={resetKey}
     >
       <Suspense fallback={resolvedFallback}>{children}</Suspense>
     </OsmatErrorBoundary>

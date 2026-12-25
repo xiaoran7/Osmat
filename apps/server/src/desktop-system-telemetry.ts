@@ -155,6 +155,12 @@ const BLOCKED_OPENUU_RELAY_HOSTS = [
   'stun.cloudflare.com',
 ];
 
+export function isBlockedOpenuuRelayHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/\.+$/, '');
+  if (!normalized) return true;
+  return BLOCKED_OPENUU_RELAY_HOSTS.some((b) => normalized === b || normalized.endsWith(`.${b}`));
+}
+
 export function normalizeHttpUrl(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
@@ -166,8 +172,7 @@ export function normalizeHttpUrl(raw: unknown): string | null {
     if (proto !== 'http:' && proto !== 'https:' && proto !== 'ws:' && proto !== 'wss:') {
       return null;
     }
-    const host = parsed.hostname.toLowerCase();
-    if (BLOCKED_OPENUU_RELAY_HOSTS.some((b) => host === b || host.endsWith(`.${b}`))) {
+    if (isBlockedOpenuuRelayHost(parsed.hostname)) {
       return null;
     }
     const cleanPath = parsed.pathname === '/' ? '' : parsed.pathname;

@@ -13,6 +13,7 @@ import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.PathInterpolator
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import androidx.core.animation.doOnEnd
@@ -48,6 +49,17 @@ internal class OsmatWorkOverlayView(
         val startProgress: Float,
         val targetProgress: Float,
         val durationMs: Long,
+    )
+
+    internal data class ImeInsetAction(
+        val targetY: Int,
+        val bottomPadding: Int,
+    )
+
+    internal data class DragCoordinates(
+        val panelLeft: Int,
+        val panelTop: Int,
+        val windowY: Int,
     )
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
@@ -119,7 +131,11 @@ internal class OsmatWorkOverlayView(
         cancelMotion()
         collapseProgress = if (dock == Dock.NONE) 0f else 1f
         resetVisualTransform()
+        content.setPadding(0, 0, 0, 0)
         layoutWindow()
+        if (shouldRequestInsetsForDock(dock, isAttachedToWindow)) {
+            requestApplyInsets()
+        }
     }
 
     private fun movePanel(x: Int, y: Int) {
@@ -132,9 +148,9 @@ internal class OsmatWorkOverlayView(
     override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && dock == Dock.NONE && motion == null) {
             val ime = insets.getInsets(WindowInsets.Type.ime()).bottom
-            if (insets.isVisible(WindowInsets.Type.ime()) && ime == 0) return super.onApplyWindowInsets(insets)
+            val imeVisible = insets.isVisible(WindowInsets.Type.ime())
             val winHeight = height.takeIf { it > 0 } ?: params.height
-            val (top, overlap) = computeImeAdjustment(
+            val action = resolveImeInsetAction(
                 panelTop = panel.top,
                 panelHeight = panel.height(),
                 safeTop = safeBounds.top,
@@ -142,10 +158,11 @@ internal class OsmatWorkOverlayView(
                 windowY = params.y,
                 windowHeight = winHeight,
                 imeBottomInset = ime,
+                imeVisible = imeVisible,
             )
-            content.setPadding(0, 0, 0, overlap)
-            if (top != params.y) {
-                params.y = top
+            content.setPadding(0, 0, 0, action.bottomPadding)
+            if (action.targetY != params.y) {
+                params.y = action.targetY
                 if (isAttachedToWindow) manager.updateViewLayout(this, params)
             }
         }
@@ -218,6 +235,17 @@ internal class OsmatWorkOverlayView(
         controls.handle.alpha = 1f
     }
 
+    internal fun dismissImeAndResetPadding() {
+        runDismissImeAndResetPadding(
+            clearFocus = content::clearFocus,
+            hideSoftInput = {
+                context.getSystemService(InputMethodManager::class.java)
+                    ?.hideSoftInputFromWindow(windowToken, 0)
+            },
+            resetPadding = { content.setPadding(0, 0, 0, 0) },
+        )
+    }
+
     private fun transition(next: Dock) {
         val plan = computeInterruptibleTransition(
             currentDock = dock,
@@ -231,10 +259,7 @@ internal class OsmatWorkOverlayView(
         if (plan.nextDock != Dock.NONE) onDockChanged(plan.nextDock)
         onExpanded(plan.opening)
         if (!plan.opening) {
-            content.clearFocus()
-            context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
-                ?.hideSoftInputFromWindow(windowToken, 0)
-            content.setPadding(0, 0, 0, 0)
+            dismissImeAndResetPadding()
         }
         if (!ValueAnimator.areAnimatorsEnabled() || plan.durationMs <= 0L) {
             collapseProgress = plan.targetProgress
@@ -301,16 +326,18 @@ internal class OsmatWorkOverlayView(
     }
 
     fun dragListener(): OnTouchListener {
-        var x = 0
-        var y = 0
+        var startWindowX = 0
+        var startWindowY = 0
+        var startPanelTop = 0
         var startX = 0f
         var startY = 0f
         var dragging = false
         return OnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    x = params.x
-                    y = params.y
+                    startWindowX = params.x
+                    startWindowY = params.y
+                    startPanelTop = panel.top
                     startX = event.rawX
                     startY = event.rawY
                     dragging = false
@@ -321,27 +348,46 @@ internal class OsmatWorkOverlayView(
                     if (abs(dx) > slop || abs(dy) > slop) dragging = true
                     if (dragging && motion == null) {
                         if (dock == Dock.NONE) {
-                            movePanel(x + dx, y + dy)
+                            val drag = resolveDragCoordinates(
+                                startWindowX = startWindowX,
+                                startWindowY = startWindowY,
+                                startPanelTop = startPanelTop,
+                                dx = dx,
+                                dy = dy,
+                                slop = slop,
+                                panelWidth = panel.width(),
+                                panelHeight = panel.height(),
+                                safeLeft = safeBounds.left,
+                                safeTop = safeBounds.top,
+                                safeRight = safeBounds.right,
+                                safeBottom = safeBounds.bottom,
+                            )
+                            panel.offsetTo(drag.panelLeft, drag.panelTop)
                             handleTop = clampHandleTop(
                                 panel.centerY() - handleHeight / 2,
                                 handleHeight,
                                 safeBounds.top,
                                 safeBounds.bottom,
                             )
-                            params.x = panel.left
-                            params.y = panel.top
+                            params.x = drag.panelLeft
+                            params.y = drag.windowY
                         } else {
-                            handleTop = clampHandleTop(y + dy, handleHeight, safeBounds.top, safeBounds.bottom)
+                            handleTop = clampHandleTop(startWindowY + dy, handleHeight, safeBounds.top, safeBounds.bottom)
                             movePanel(panel.left, handleTop + handleHeight / 2 - panel.height() / 2)
                             params.x = if (dock == Dock.RIGHT) displayBounds.right - handleWidth else displayBounds.left
                             params.y = handleTop
                         }
                         if (isAttachedToWindow) manager.updateViewLayout(this, params)
                         if (event.actionMasked == MotionEvent.ACTION_UP) {
-                            val relLeft = if (dock == Dock.NONE) panel.left - safeBounds.left else params.x - displayBounds.left
-                            val activeWidth = if (dock == Dock.NONE) panel.width() else handleWidth
-                            val activeSpan = if (dock == Dock.NONE) safeBounds.width() else displayBounds.width()
-                            transition(resolveDock(relLeft, activeWidth, activeSpan, slop, dx, dock, dy))
+                            val wasExpanded = dock == Dock.NONE
+                            val relLeft = if (wasExpanded) panel.left - safeBounds.left else params.x - displayBounds.left
+                            val activeWidth = if (wasExpanded) panel.width() else handleWidth
+                            val activeSpan = if (wasExpanded) safeBounds.width() else displayBounds.width()
+                            val nextDock = resolveDock(relLeft, activeWidth, activeSpan, slop, dx, dock, dy)
+                            transition(nextDock)
+                            if (wasExpanded && shouldRequestInsetsForDock(nextDock, isAttachedToWindow)) {
+                                requestApplyInsets()
+                            }
                         }
                     } else if (event.actionMasked == MotionEvent.ACTION_UP) {
                         if (dragging && dock != Dock.NONE) {
@@ -356,6 +402,9 @@ internal class OsmatWorkOverlayView(
                     if (dragging && motion == null) {
                         dragging = false
                         layoutWindow()
+                        if (shouldRequestInsetsForDock(dock, isAttachedToWindow)) {
+                            requestApplyInsets()
+                        }
                     }
                 }
             }
@@ -439,6 +488,82 @@ internal class OsmatWorkOverlayView(
             val top = minOf(panelTop, keyboardTop - panelHeight).coerceAtLeast(safeTop)
             val overlap = (top + panelHeight - keyboardTop).coerceAtLeast(0)
             return top to overlap
+        }
+
+        internal fun resolveImeInsetAction(
+            panelTop: Int,
+            panelHeight: Int,
+            safeTop: Int,
+            safeBottom: Int,
+            windowY: Int,
+            windowHeight: Int,
+            imeBottomInset: Int,
+            imeVisible: Boolean,
+        ): ImeInsetAction {
+            if (imeVisible && imeBottomInset <= 0) {
+                return ImeInsetAction(targetY = windowY, bottomPadding = 0)
+            }
+            val (top, overlap) = computeImeAdjustment(
+                panelTop = panelTop,
+                panelHeight = panelHeight,
+                safeTop = safeTop,
+                safeBottom = safeBottom,
+                windowY = windowY,
+                windowHeight = windowHeight,
+                imeBottomInset = imeBottomInset,
+            )
+            return ImeInsetAction(targetY = top, bottomPadding = overlap)
+        }
+
+        internal fun shouldRequestInsetsForDock(dock: Dock, attachedToWindow: Boolean): Boolean =
+            dock == Dock.NONE && attachedToWindow
+
+        internal fun resolveDragCoordinates(
+            startWindowX: Int,
+            startWindowY: Int,
+            startPanelTop: Int,
+            dx: Int,
+            dy: Int,
+            slop: Int,
+            panelWidth: Int,
+            panelHeight: Int,
+            safeLeft: Int,
+            safeTop: Int,
+            safeRight: Int,
+            safeBottom: Int,
+        ): DragCoordinates {
+            fun clamp(x: Int, y: Int) = OsmatWorkOverlayManager.clampOverlayPosition(
+                x = x,
+                y = y,
+                viewWidthPx = panelWidth,
+                viewHeightPx = panelHeight,
+                screenWidthPx = safeRight,
+                screenHeightPx = safeBottom,
+                topMinPx = safeTop,
+                edgeMarginPx = 0,
+                leftMinPx = safeLeft,
+            )
+            val preserveRestingTop = startWindowY != startPanelTop && abs(dy) <= slop
+            val (clampedLeft, clampedWindowY) = clamp(
+                startWindowX + dx,
+                if (preserveRestingTop) startWindowY else startWindowY + dy,
+            )
+            val clampedPanelTop = if (preserveRestingTop) clamp(clampedLeft, startPanelTop).second else clampedWindowY
+            return DragCoordinates(
+                panelLeft = clampedLeft,
+                panelTop = clampedPanelTop,
+                windowY = clampedWindowY,
+            )
+        }
+
+        internal fun runDismissImeAndResetPadding(
+            clearFocus: () -> Unit,
+            hideSoftInput: () -> Unit,
+            resetPadding: () -> Unit,
+        ) {
+            clearFocus()
+            hideSoftInput()
+            resetPadding()
         }
 
         internal fun computeInterruptibleTransition(

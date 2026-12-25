@@ -23,6 +23,7 @@ import {
   unskipDownstreamDagNodes,
 } from './omo-dag.js';
 import { SessionPromptCache } from './system-prompt-engine.js';
+import { resolveSubagentReport } from './turn-continuation.js';
 
 /**
  * Isolated subagent delegation, `/compact [focus]` manual slash command parsing,
@@ -135,6 +136,11 @@ export async function runIsolatedDelegatedSubagent(
     subagentDepth: subagentDepth + 1,
     readonlySubagent: readonly,
     sessionAllowedTools: Array.from(sessionAllowedTools),
+    onAllowToolInSession: (toolName) => {
+      if (sessionAllowedTools.has(toolName)) return;
+      sessionAllowedTools.add(toolName);
+      parentOptions.onAllowToolInSession?.(toolName);
+    },
     promptCache: new SessionPromptCache(),
     hostHandlers: isolatedHandlers,
     drainSteerMessages: undefined,
@@ -175,10 +181,29 @@ export async function runIsolatedDelegatedSubagent(
       modelUsed: subRes.resolvedModel,
       turnsExecuted: subRes.turnsExecuted,
       filesModified: subRes.workspaceFilesModified,
-      report: lastReply.slice(0, 8_000),
+      report: resolveSubagentReport(subRes, lastReply).slice(0, 8_000),
       ...(subRes.errorMessage ? { error: subRes.errorMessage } : {}),
     }),
   };
+}
+
+export function propagateSubagentDenialEntries(params: {
+  call: WireToolCall;
+  childEntries: readonly SessionTreeEntry[];
+  appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
+}): void {
+  const role = String(params.call.input.role ?? 'Specialist').trim() || 'Specialist';
+  for (const entry of params.childEntries) {
+    if (entry.kind !== 'approval_gate' || !entry.content?.startsWith('[USER_DENIED_APPROVAL]')) continue;
+    params.appendEntry({
+      kind: 'approval_gate',
+      title: `Subagent Approval Denied (${role}, ${params.call.id}: ${entry.toolName ?? 'tool'})`,
+      toolCallId: entry.toolCallId ?? params.call.id,
+      toolName: entry.toolName,
+      toolStatus: 'blocked',
+      content: entry.content,
+    });
+  }
 }
 
 export interface LiveOmoDagPreludeResult {
@@ -432,4 +457,53 @@ export async function runOmoDagPreludeForLoop(params: {
     activeModel: dagPrelude.activeModel,
     modelChanged: dagPrelude.activeModel.id !== params.activeModel.id,
   };
+}
+
+export async function executeDelegatedSubagentForLoop(params: {
+  call: WireToolCall;
+  callIdx: number;
+  prefetchedSub?: { startedMs: number; promise: Promise<PrefetchedSubagentOutcome> };
+  consumedSubagentIndices: Set<number>;
+  parentOptions: LiveAgentLoopOptions;
+  parentHostHandlers: ExtendedHostToolHandlers;
+  sessionAllowedTools: Set<string>;
+  subagentDepth: number;
+  maxTurns: number;
+  runLoop: (opts: LiveAgentLoopOptions) => Promise<LiveAgentLoopResult>;
+  lastKnownContentByPath: Map<string, string>;
+  readTokensByPath: Map<string, string>;
+  totalUsage: LiveAgentLoopResult['totalUsage'];
+  recordModified: (normPath: string) => void;
+  recordGuard: (guardId: string) => void;
+  checkpoints: FileCheckpointRecord[];
+  appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
+}): Promise<{ outcome: PrefetchedSubagentOutcome; pauseForApproval?: { code: string; reason: string } }> {
+  const { call, callIdx, prefetchedSub, consumedSubagentIndices } = params;
+  if (prefetchedSub) consumedSubagentIndices.add(callIdx);
+  const outcome = prefetchedSub
+    ? await prefetchedSub.promise
+    : await runIsolatedDelegatedSubagent({
+        call,
+        parentOptions: params.parentOptions,
+        parentHostHandlers: params.parentHostHandlers,
+        sessionAllowedTools: params.sessionAllowedTools,
+        subagentDepth: params.subagentDepth,
+        maxTurns: params.maxTurns,
+        runLoop: params.runLoop,
+      });
+  if (call.input.readonly === false) {
+    params.lastKnownContentByPath.clear();
+    params.readTokensByPath.clear();
+  }
+  let pauseForApproval: { code: string; reason: string } | undefined;
+  const child = outcome.subResult;
+  if (child) {
+    accumulateUsage(params.totalUsage, child.totalUsage);
+    for (const p of child.workspaceFilesModified) params.recordModified(p);
+    for (const guard of child.guardsTriggered) params.recordGuard(guard);
+    if (child.checkpoints) params.checkpoints.push(...child.checkpoints);
+    propagateSubagentDenialEntries({ call, childEntries: child.entries, appendEntry: params.appendEntry });
+    pauseForApproval = child.pausedForApproval;
+  }
+  return { outcome, pauseForApproval };
 }

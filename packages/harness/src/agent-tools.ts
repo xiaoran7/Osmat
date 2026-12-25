@@ -73,6 +73,9 @@ const READONLY_SUBAGENT_TOOLS = new Set([
   'phone_screen_observe',
 ]);
 
+/** Tools of a conversation that directs an agent team without doing the work itself. */
+export const LEAD_TOOLS: ReadonlySet<string> = new Set([...READONLY_SUBAGENT_TOOLS, 'todo_write', 'memory_manage', 'context_checkpoint', 'team']);
+
 const PHONE_ONLY_TOOLS = new Set([
   'termux_exec',
   'phone_screen_launch',

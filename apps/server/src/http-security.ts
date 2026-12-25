@@ -280,6 +280,8 @@ export function isAllowedLocalOrTauriOrigin(
   return false;
 }
 
+const DOVET_FILE_PROXY_PATH_RE = /^\/v1\/plugins\/dovet\/file\/[0-9a-f]{32}(?:\/.+)?$/i;
+
 export function isApiTokenAuthorized(
   req: IncomingMessage,
   reqUrl: URL,
@@ -289,16 +291,39 @@ export function isApiTokenAuthorized(
   const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
   const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
   const customToken = typeof req.headers['x-osmat-token'] === 'string' ? req.headers['x-osmat-token'].trim() : '';
-  const isSseGet =
+  const allowQueryToken =
     (req.method ?? 'GET').toUpperCase() === 'GET' &&
-    (reqUrl.pathname === '/v1/events' || reqUrl.pathname === '/v3/remote/stream' || reqUrl.pathname === '/v1/plugins/dovet/stream');
-  const queryToken = isSseGet ? (reqUrl.searchParams.get('osmat_token')?.trim() ?? '') : '';
+    (reqUrl.pathname === '/v1/events' ||
+      reqUrl.pathname === '/v3/remote/stream' ||
+      reqUrl.pathname === '/v1/plugins/dovet/stream' ||
+      DOVET_FILE_PROXY_PATH_RE.test(reqUrl.pathname));
+  const queryToken = allowQueryToken ? (reqUrl.searchParams.get('osmat_token')?.trim() ?? '') : '';
   const candidate = customToken || bearer || queryToken;
   if (!candidate) return false;
   const expectedBuf = Buffer.from(expectedToken, 'utf8');
   const candidateBuf = Buffer.from(candidate, 'utf8');
   if (expectedBuf.length !== candidateBuf.length) return false;
   return timingSafeEqual(expectedBuf, candidateBuf);
+}
+
+/**
+ * For GET routes with side effects, which `enforceCookieFreeOriginSafety` treats as plain reads.
+ * Browsers omit `Origin` on no-cors GETs, so `Sec-Fetch-Site` decides when it is absent.
+ */
+export function rejectUntrustedOrigin(req: IncomingMessage, res: ServerResponse): boolean {
+  const origin = String(req.headers.origin ?? '').trim();
+  const site = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase();
+  const trusted = origin
+    ? isAllowedLocalOrTauriOrigin(origin, req.socket.localPort, req.headers.host)
+    : site === '' || site === 'same-origin' || site === 'none';
+  if (trusted) return false;
+  sendJson(res, 403, {
+    ok: false,
+    error: 'cross_site_blocked',
+    code: 'cross_site_blocked',
+    message: 'Untrusted Origin blocked.',
+  });
+  return true;
 }
 
 /**

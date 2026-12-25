@@ -36,9 +36,9 @@ import {
   seedPriorMessages,
 } from './agent-loop-helpers.js';
 import {
+  executeDelegatedSubagentForLoop,
   parseManualCompactSlashCommand,
   planConcurrentReadonlySubagents,
-  runIsolatedDelegatedSubagent,
   runOmoDagPreludeForLoop,
   type PrefetchedSubagentMap,
 } from './agent-loop-subagents.js';
@@ -64,6 +64,7 @@ import { DeclarativeMemoryStore, SkillsRegistry } from './memory-and-skills.js';
 import { cloneDagNodes, finalizeDagNodes } from './omo-dag.js';
 import { buildPiSystemDelta, estimateEntryTokens } from './pi-sovereign.js';
 import { createBranchPromptSlotTracker } from './prompt-branch-slot.js';
+import { canResumeInterruptedTurn, describeTurnFailure, FINAL_REPORT_NUDGE, STREAM_RESUME_NUDGE } from './turn-continuation.js';
 import { getOrCompileSessionPrompt, SessionPromptCache } from './system-prompt-engine.js';
 
 export { estimateTranscriptTokens, runCompressionCommitFence, type CompressionCommitOutcome } from './agent-loop-helpers.js';
@@ -225,9 +226,11 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     activeRunTodosUpdated: false,
     todoContinuationNudgesUsed: 0,
     lastIncompleteTodoCount: -1,
+    announcedStepNudgesUsed: 0,
   };
   let lastCheckSize = 0;
   let overflowRecoveriesUsed = 0;
+  let streamResumesUsed = 0;
   let liveDagNodes: DagNodeState[] | null = null;
 
   const recordGuard = (guardId: string): void => {
@@ -315,6 +318,10 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     return true;
   };
 
+  const injectGuardNudge = (title: string, content: string): void => {
+    appendEntry({ kind: 'user', title, content, toolStatus: 'blocked' });
+    messages.push({ role: 'user', content });
+  };
   const meter = () => contextMeter(activePrompt.systemBlocks, activeTools, messages, activeModel.contextWindow, totalUsage, protocolUsed);
   const stageCompaction = (request: CheckpointRequest, baselineMessages: WireConversationMessage[] = messages): StagedCheckpoint =>
     prepareCheckpoint({
@@ -444,6 +451,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         lastCheckSize = meter().estimatedTokens;
       }
     }
+    if (subagentDepth > 0 && turn > 1 && turn === maxTurns) injectGuardNudge('Final Report Turn', FINAL_REPORT_NUDGE);
+    let streamedText = '';
     const invokeWireTurn = (overrideMessages?: WireConversationMessage[]) =>
       streamTurn({
         endpointBase, apiKey, sessionId, model: activeModel, effort: decision.recommendedEffort,
@@ -454,6 +463,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
             onStreamDelta?.({ kind: 'thinking', text: event.delta, turn });
             onLoopEvent?.({ type: 'thinking_delta', sessionId, turn, delta: event.delta });
           } else if (event.type === 'text_delta') {
+            streamedText += event.delta;
             onStreamDelta?.({ kind: 'text', text: event.delta, turn });
             onLoopEvent?.({ type: 'text_delta', sessionId, turn, delta: event.delta });
           }
@@ -485,13 +495,24 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
 
     if (signal?.aborted) return finishAborted(turn);
     if (!turnRes.ok) {
-      const errMsg = turnRes.errorMessage ?? 'Wire stream turn failed.';
+      if (turnRes.streamInterrupted && streamedText.trim()) {
+        appendEntry({ kind: 'assistant', title: `Turn #${turn} (interrupted)`, content: streamedText, modelId: resolvedModel });
+        messages.push({ role: 'assistant', content: streamedText });
+      }
+      if (canResumeInterruptedTurn(turnRes, streamResumesUsed, turn, maxTurns)) {
+        streamResumesUsed += 1;
+        recordGuard('stream-interruption-resume');
+        injectGuardNudge('Stream Interruption Resume', STREAM_RESUME_NUDGE);
+        continue;
+      }
+      const errMsg = describeTurnFailure(turnRes, streamResumesUsed);
       const errEntry = appendEntry({ kind: 'assistant', title: `Turn #${turn} Error`, content: errMsg, modelId: resolvedModel, toolStatus: 'failed' });
       finalizeLiveDag('failed', errEntry);
       onLoopEvent?.({ type: 'run_error', sessionId, turn, message: errMsg });
       return buildResult(false, turnsExecuted > 1, errMsg);
     }
 
+    streamResumesUsed = 0;
     const assistantEntry = appendEntry({
       kind: 'assistant',
       title: `Turn #${turn} (${resolvedModel})`,
@@ -631,34 +652,18 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         emitToolExchange(call, 'completed', cp.content, false);
         emitToolEnd(turn, call, 'completed', false, cp.content, toolStartMs);
       } else if (call.name === 'delegate_subagent') {
-        if (prefetchedSub) consumedSubagentIndices.add(callIdx);
-        const subOutcome = prefetchedSub
-          ? await prefetchedSub.promise
-          : await runIsolatedDelegatedSubagent({
-              call,
-              parentOptions: options,
-              parentHostHandlers: hostHandlers,
-              sessionAllowedTools,
-              subagentDepth,
-              maxTurns,
-              runLoop: runAdaptiveAgentLoop,
-            });
-        if (call.input.readonly === false) {
-          lastKnownContentByPath.clear();
-          readTokensByPath.clear();
-        }
-        const child = subOutcome.subResult;
-        if (child) {
-          accumulateUsage(totalUsage, child.totalUsage);
-          for (const p of child.workspaceFilesModified) recordModified(p);
-          for (const guard of child.guardsTriggered) recordGuard(guard);
-          if (child.checkpoints) checkpoints.push(...child.checkpoints);
-          pauseForApproval = child.pausedForApproval;
-        }
+        const sub = await executeDelegatedSubagentForLoop({
+          call, callIdx, prefetchedSub, consumedSubagentIndices,
+          parentOptions: options, parentHostHandlers: hostHandlers,
+          sessionAllowedTools, subagentDepth, maxTurns, runLoop: runAdaptiveAgentLoop,
+          lastKnownContentByPath, readTokensByPath, totalUsage,
+          recordModified, recordGuard, checkpoints, appendEntry,
+        });
+        pauseForApproval = sub.pauseForApproval;
         if (signal?.aborted) break;
-        const st = pauseForApproval ? 'blocked' : subOutcome.ok ? 'completed' : 'failed';
-        emitToolExchange(call, st, subOutcome.content, !subOutcome.ok, subOutcome.diffStat);
-        emitToolEnd(turn, call, st, !subOutcome.ok, subOutcome.content, toolStartMs);
+        const st = pauseForApproval ? 'blocked' : sub.outcome.ok ? 'completed' : 'failed';
+        emitToolExchange(call, st, sub.outcome.content, !sub.outcome.ok, sub.outcome.diffStat);
+        emitToolEnd(turn, call, st, !sub.outcome.ok, sub.outcome.content, toolStartMs);
       } else {
         let extraHandled = false;
         if (options.extraToolExecutor && (extraToolNames.has(call.name) || hasCatchAllExtraExecutor)) {
@@ -762,7 +767,6 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       appendEntry({ kind: 'user', title: 'Owner Approval Note', content: note });
       messages.push({ role: 'user', content: note });
     }
-
     if (signal?.aborted) return finishAborted(turn);
 
     if (pendingCheckpoint) {

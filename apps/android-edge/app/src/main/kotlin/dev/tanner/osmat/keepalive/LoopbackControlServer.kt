@@ -239,7 +239,7 @@ class LoopbackControlServer(
             agentHubClient.disconnectActiveSseStreams()
         }
         nativeAgentHubStream.setNetworkAvailable(available, forceRefresh = networkChanged)
-        crossDeviceBridge.setNetworkAvailable(available)
+        crossDeviceBridge.setNetworkAvailable(available, networkChanged = networkChanged)
     }
 
     fun notifyNetworkChanged() {
@@ -288,18 +288,42 @@ class LoopbackControlServer(
         var wroteBytes: Boolean = false
             private set
 
+        @Volatile
+        var writeFailed: Boolean = false
+            private set
+
         override fun write(b: Int) {
             wroteBytes = true
-            out.write(b)
+            try {
+                out.write(b)
+            } catch (e: java.io.IOException) {
+                writeFailed = true
+                throw e
+            }
         }
 
         override fun write(b: ByteArray, off: Int, len: Int) {
             if (len > 0) wroteBytes = true
-            out.write(b, off, len)
+            try {
+                out.write(b, off, len)
+            } catch (e: java.io.IOException) {
+                writeFailed = true
+                throw e
+            }
+        }
+
+        override fun flush() {
+            try {
+                out.flush()
+            } catch (e: java.io.IOException) {
+                writeFailed = true
+                throw e
+            }
         }
 
         fun resetTurn() {
             wroteBytes = false
+            writeFailed = false
         }
     }
 
@@ -315,21 +339,23 @@ class LoopbackControlServer(
                 sock.soTimeout = if (handled == 0) 30_000 else KEEPALIVE_IDLE_TIMEOUT_MS
                 val keepAlive = try {
                     dispatchClientRequest(sock, input, trackedOut, allowKeepAlive = handled + 1 < MAX_KEEPALIVE_REQUESTS)
-                } catch (_: java.io.IOException) {
-                    false
                 } catch (err: Exception) {
-                    runCatching { Log.e(LOG_TAG, "Loopback request error", err) }
-                    if (!trackedOut.wroteBytes) {
-                        runCatching {
-                            val errJson = buildJsonObject {
-                                put("ok", false)
-                                put("error", "internal_error")
-                                put("message", err.message ?: "Unhandled loopback exception")
-                            }.toString()
-                            respondJson(trackedOut, 500, errJson, keepAlive = false)
+                    if (err is java.io.IOException && (trackedOut.wroteBytes || trackedOut.writeFailed)) {
+                        false
+                    } else {
+                        runCatching { Log.e(LOG_TAG, "Loopback request error", err) }
+                        if (!trackedOut.wroteBytes && !trackedOut.writeFailed) {
+                            runCatching {
+                                val errJson = buildJsonObject {
+                                    put("ok", false)
+                                    put("error", "internal_error")
+                                    put("message", err.message ?: "Unhandled loopback exception")
+                                }.toString()
+                                respondJson(trackedOut, 500, errJson, keepAlive = false)
+                            }
                         }
+                        false
                     }
-                    false
                 }
                 if (!keepAlive) break
                 handled += 1
@@ -345,6 +371,8 @@ class LoopbackControlServer(
     ): Boolean {
         val req = try {
             LoopbackHttpCodec.readRequest(input) ?: return false
+        } catch (_: java.io.IOException) {
+            return false
         } catch (e: LoopbackHttpCodec.HttpProtocolException) {
             val errJson = buildJsonObject {
                 put("ok", false)
@@ -363,6 +391,7 @@ class LoopbackControlServer(
         val wantsKeepAlive = "close" !in connTokens &&
             (req.httpVersion == "HTTP/1.1" || "keep-alive" in connTokens)
         val canKeepAlive = allowKeepAlive && connectionPool.activeCount < 32 && wantsKeepAlive
+        val isRemoteStream = req.path == "/v3/remote/stream" || AgentHubGatewayClient.isDesktopStream(req.method, req.path)
 
         val port = boundPort
         val hostHeader = headerValue(req.rawHeaders, "host")
@@ -440,8 +469,8 @@ class LoopbackControlServer(
             sessionAndRunRoutes.tryHandle(sock, req, safeHeaders, output, LOOPBACK_HOST, port, canKeepAlive && req.path != "/v1/runs/stream" && !req.path.endsWith("/events")) ->
                 return canKeepAlive && req.path != "/v1/runs/stream" && !req.path.endsWith("/events")
 
-            v2Routes.tryHandle(sock, req, safeHeaders, output, LOOPBACK_HOST, port, canKeepAlive && req.path != "/v3/remote/stream") ->
-                return canKeepAlive && req.path != "/v3/remote/stream"
+            v2Routes.tryHandle(sock, req, safeHeaders, output, LOOPBACK_HOST, port, canKeepAlive && !isRemoteStream) ->
+                return canKeepAlive && !isRemoteStream
 
             req.method == "GET" && req.path == "/v1/runs" -> {
                 val snapshot = synchronized(runs) { runs.values.toList() }
