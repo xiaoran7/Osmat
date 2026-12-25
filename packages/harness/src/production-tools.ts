@@ -709,7 +709,7 @@ export async function dispatchExtendedProductionTool(params: {
       content: typeof input.content === 'string' ? input.content : undefined,
       oldText: typeof input.oldText === 'string' ? input.oldText : undefined,
     });
-    if (res.ok && action !== 'read') hostHandlers?.onMemoryMutated?.(res.state);
+    if (res.ok && action !== 'read') hostHandlers?.onMemoryMutated?.(res.state, res.target);
     const { state, entries, ...receipt } = res;
     const query = String(input.query ?? '').toLowerCase().trim();
     const result = action === 'read'

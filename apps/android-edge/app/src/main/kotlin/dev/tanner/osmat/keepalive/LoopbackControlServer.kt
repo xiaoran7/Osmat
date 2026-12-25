@@ -154,6 +154,7 @@ class LoopbackControlServer(
         context = context, wireClient = wireClient, configStore = configStore, posixShell = posixShell,
         shizukuExecutor = shizukuExecutor, nowPlayingController = nowPlayingController,
         streamHub = streamHub, magpieClient = magpieClient, dovetClient = dovetClient, crossDeviceBridge = crossDeviceBridge,
+        runsActive = { runRegistry.listActiveRuns().isNotEmpty() },
     )
     private val sessionAndRunRoutes = LoopbackSessionAndRunRoutes(
         json = json, configStore = configStore, agentRunner = agentRunner,
@@ -239,7 +240,7 @@ class LoopbackControlServer(
             agentHubClient.disconnectActiveSseStreams()
         }
         nativeAgentHubStream.setNetworkAvailable(available, forceRefresh = networkChanged)
-        crossDeviceBridge.setNetworkAvailable(available)
+        crossDeviceBridge.setNetworkAvailable(available, networkChanged = networkChanged)
     }
 
     fun notifyNetworkChanged() {
@@ -247,6 +248,7 @@ class LoopbackControlServer(
     }
 
     override fun close() {
+        agentRunner.dreams.close()
         runRegistry.close()
         crossDeviceBridge.close()
         nativeAgentHubStream.close()
@@ -288,18 +290,42 @@ class LoopbackControlServer(
         var wroteBytes: Boolean = false
             private set
 
+        @Volatile
+        var writeFailed: Boolean = false
+            private set
+
         override fun write(b: Int) {
             wroteBytes = true
-            out.write(b)
+            try {
+                out.write(b)
+            } catch (e: java.io.IOException) {
+                writeFailed = true
+                throw e
+            }
         }
 
         override fun write(b: ByteArray, off: Int, len: Int) {
             if (len > 0) wroteBytes = true
-            out.write(b, off, len)
+            try {
+                out.write(b, off, len)
+            } catch (e: java.io.IOException) {
+                writeFailed = true
+                throw e
+            }
+        }
+
+        override fun flush() {
+            try {
+                out.flush()
+            } catch (e: java.io.IOException) {
+                writeFailed = true
+                throw e
+            }
         }
 
         fun resetTurn() {
             wroteBytes = false
+            writeFailed = false
         }
     }
 
@@ -315,21 +341,23 @@ class LoopbackControlServer(
                 sock.soTimeout = if (handled == 0) 30_000 else KEEPALIVE_IDLE_TIMEOUT_MS
                 val keepAlive = try {
                     dispatchClientRequest(sock, input, trackedOut, allowKeepAlive = handled + 1 < MAX_KEEPALIVE_REQUESTS)
-                } catch (_: java.io.IOException) {
-                    false
                 } catch (err: Exception) {
-                    runCatching { Log.e(LOG_TAG, "Loopback request error", err) }
-                    if (!trackedOut.wroteBytes) {
-                        runCatching {
-                            val errJson = buildJsonObject {
-                                put("ok", false)
-                                put("error", "internal_error")
-                                put("message", err.message ?: "Unhandled loopback exception")
-                            }.toString()
-                            respondJson(trackedOut, 500, errJson, keepAlive = false)
+                    if (err is java.io.IOException && (trackedOut.wroteBytes || trackedOut.writeFailed)) {
+                        false
+                    } else {
+                        runCatching { Log.e(LOG_TAG, "Loopback request error", err) }
+                        if (!trackedOut.wroteBytes && !trackedOut.writeFailed) {
+                            runCatching {
+                                val errJson = buildJsonObject {
+                                    put("ok", false)
+                                    put("error", "internal_error")
+                                    put("message", err.message ?: "Unhandled loopback exception")
+                                }.toString()
+                                respondJson(trackedOut, 500, errJson, keepAlive = false)
+                            }
                         }
+                        false
                     }
-                    false
                 }
                 if (!keepAlive) break
                 handled += 1
@@ -345,6 +373,8 @@ class LoopbackControlServer(
     ): Boolean {
         val req = try {
             LoopbackHttpCodec.readRequest(input) ?: return false
+        } catch (_: java.io.IOException) {
+            return false
         } catch (e: LoopbackHttpCodec.HttpProtocolException) {
             val errJson = buildJsonObject {
                 put("ok", false)
@@ -431,6 +461,12 @@ class LoopbackControlServer(
                 sock.soTimeout = 0
                 handleSseStream(req, safeHeaders, output)
                 return false
+            }
+
+            req.path == "/v1/memory/dream" && (req.method == "GET" || req.method == "POST") -> {
+                val (status, body) = agentRunner.dreams.handle(req)
+                respondJson(output, status, body, canKeepAlive, false)
+                return canKeepAlive
             }
 
             magpieRoutes.tryHandle(req, output, LOOPBACK_HOST, port, canKeepAlive) -> return canKeepAlive

@@ -220,6 +220,7 @@ class DovetGatewayClient(
 
     fun listRooms(): CallResult {
         val cfg = getConfig()
+        if (!cfg.enabled) return disabledError()
         val base = resolveValidatedBaseUrl(cfg.effectiveServerUrl()).getOrElse { return urlErrorResult(it) }
         val resp = httpRequest("GET", "$base/rooms", headers = buildHeaders(cfg.authCode, cfg.senderId, cfg.senderName))
         val (envObj, envErr) = parseEnvelope(resp, "读取 Dovet 对象列表失败")
@@ -230,7 +231,7 @@ class DovetGatewayClient(
 
     fun listChannels(): CallResult {
         val cfg = getConfig()
-        if (!cfg.enabled) return errorResult(400, "DOVET_PLUGIN_DISABLED", "Dovet 插件未启用。")
+        if (!cfg.enabled) return disabledError()
         val base = resolveValidatedBaseUrl(cfg.effectiveServerUrl()).getOrElse { return urlErrorResult(it) }
         val resp = httpRequest("GET", "$base/channels", headers = buildHeaders(cfg.authCode, cfg.senderId, cfg.senderName))
         if (resp.status == 404) {
@@ -251,6 +252,7 @@ class DovetGatewayClient(
         pinned: Boolean,
     ): CallResult {
         val cfg = getConfig()
+        if (!cfg.enabled) return disabledError()
         val base = resolveValidatedBaseUrl(cfg.effectiveServerUrl()).getOrElse { return urlErrorResult(it) }
         val normRoom = DovetGuards.normalizeRoom(room, cfg.defaultRoom)
             ?: return errorResult(400, "DOVET_INVALID_ROOM", "房间标识格式无效。")
@@ -276,6 +278,7 @@ class DovetGatewayClient(
 
     fun deleteChannel(room: String): CallResult {
         val cfg = getConfig()
+        if (!cfg.enabled) return disabledError()
         val base = resolveValidatedBaseUrl(cfg.effectiveServerUrl()).getOrElse { return urlErrorResult(it) }
         val normRoom = DovetGuards.normalizeRoom(room, "")
             ?: return errorResult(400, "DOVET_INVALID_ROOM", "房间标识格式无效。")
@@ -555,8 +558,11 @@ class DovetGatewayClient(
         destPath: String? = null,
     ): CallResult {
         val cfg = getConfig()
-        if (!cfg.enabled) return errorResult(409, "DOVET_PLUGIN_DISABLED", "Dovet 插件未启用。")
+        if (!cfg.enabled) return disabledError()
         if (messageId < 0) return errorResult(400, "DOVET_INVALID_MESSAGE_ID", "无效的 Dovet 消息 ID。")
+        if (destPath != null && destPath.trim().isNotEmpty()) {
+            DovetGuards.validatePullRelativePath(destPath)?.let { return errorResult(it.status, it.code, it.message) }
+        }
         val targetRoom = DovetGuards.normalizeRoom(room, cfg.defaultRoom)
             ?: return errorResult(400, "DOVET_INVALID_ROOM", "房间标识格式无效。")
 
@@ -574,17 +580,12 @@ class DovetGatewayClient(
         val cache = item["cache"].strOrNull()?.trim().orEmpty()
         if (cache.isEmpty()) return errorResult(400, "DOVET_INVALID_FILE", "消息缺少文件缓存标识。")
         val safeName = DovetGuards.sanitizeFileName(item["name"].strOrNull() ?: "dovet-$messageId.bin")
-        val rawDest = destPath?.trim()?.takeIf { it.isNotEmpty() }?.replace('\\', '/')?.trimStart('/')
-            ?: ".dovet-inbox/$safeName"
-        if (rawDest.contains('\u0000') || rawDest.split('/').any { it == ".." }) {
-            return errorResult(400, "DOVET_INVALID_DEST_PATH", "目标保存路径非法。")
+        val (pullTarget, jailErr) = DovetGuards.resolveSafePullDestination(workspaceRoot, destPath, safeName)
+        if (jailErr != null || pullTarget == null) {
+            return errorResult(jailErr?.status ?: 403, jailErr?.code ?: "DOVET_FORBIDDEN_PATH", jailErr?.message ?: "目标保存路径非法。")
         }
-
-        val rootCanon = workspaceRoot.canonicalFile
-        val destFile = File(rootCanon, rawDest).canonicalFile
-        if (!DovetGuards.isWithinDir(rootCanon, destFile)) {
-            return errorResult(403, "DOVET_PATH_OUTSIDE_WORKSPACE", "保存路径超出工作区目录边界。")
-        }
+        val rootCanon = pullTarget.rootDir
+        val destFile = pullTarget.destFile
 
         val encCache = URLEncoder.encode(cache, StandardCharsets.UTF_8.name()).replace("+", "%20")
         val encName = URLEncoder.encode(safeName, StandardCharsets.UTF_8.name()).replace("+", "%20")
@@ -610,9 +611,17 @@ class DovetGatewayClient(
             if (dl.status == 413) return errorResult(413, "DOVET_FILE_TOO_LARGE", "下载文件超过 256 MB 限制。")
             return mapUpstreamError(DovetHttpTransport.RawHttpResp(false, dl.status, "", dl.errorMessage), "从 Dovet 下载文件失败")
         }
+        if (Files.isSymbolicLink(destFile.toPath())) {
+            runCatching { tmp.delete() }
+            return errorResult(403, "DOVET_SYMLINK_ESCAPE", "目标路径为符号链接，已拒绝覆盖写入。")
+        }
         runCatching {
             Files.move(tmp.toPath(), destFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
         }.onFailure {
+            if (Files.isSymbolicLink(destFile.toPath())) {
+                runCatching { tmp.delete() }
+                return errorResult(403, "DOVET_SYMLINK_ESCAPE", "目标路径为符号链接，已拒绝覆盖写入。")
+            }
             tmp.inputStream().use { ins -> destFile.outputStream().use { outs -> ins.copyTo(outs, DovetGuards.STREAM_CHUNK_BYTES) } }
             runCatching { tmp.delete() }
         }
@@ -686,6 +695,7 @@ class DovetGatewayClient(
 
     fun revokeMessage(id: Int, room: String? = null): CallResult {
         val cfg = getConfig()
+        if (!cfg.enabled) return disabledError()
         val base = resolveValidatedBaseUrl(cfg.effectiveServerUrl()).getOrElse { return urlErrorResult(it) }
         val targetRoom = DovetGuards.normalizeRoom(room, cfg.defaultRoom)
             ?: return errorResult(400, "DOVET_INVALID_ROOM", "房间标识格式无效。")
@@ -739,6 +749,9 @@ class DovetGatewayClient(
         val (st, body) = DovetHttpTransport.mapUpstreamErrorPair(resp, fallback)
         return CallResult(false, st, body)
     }
+
+    private fun disabledError(): CallResult =
+        errorResult(409, "DOVET_PLUGIN_DISABLED", "Dovet 插件未启用。")
 
     private fun errorResult(status: Int, code: String, message: String): CallResult =
         CallResult(false, status, DovetHttpTransport.errorBody(code, message))

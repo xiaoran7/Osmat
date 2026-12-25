@@ -3,6 +3,7 @@
  * 1-shot 220ms auto-retry, collapsed technical details, and `SettingsLoadingShell` i18n.
  * Author: Tanner
  */
+import { readFileSync } from 'node:fs';
 import { createElement, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -311,5 +312,160 @@ describe('LazyStageSlot & OsmatErrorBoundary localized recovery', () => {
       createElement(SettingsLoadingShell, { open: true, isMobile: false, locale: 'en' }),
     );
     expect(settingsEn).toContain(`aria-label="${MESSAGES.en.lazyLoadingSettings}"`);
+  });
+
+  it('resets error boundary state when resetKey switches to another remote session and grants a fresh auto-retry', () => {
+    vi.useFakeTimers();
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    (globalThis as { window?: unknown }).window = {
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      location: { reload: vi.fn() },
+    };
+
+    const sessionAProps: OsmatErrorBoundaryProps = {
+      scope: 'agenthub-stage',
+      locale: 'zh',
+      resetKey: 'runner-1:session-a',
+      children: createElement('div', null, 'session-a-content'),
+    };
+    const boundary = createMountedBoundary(sessionAProps);
+
+    // Session A fails and exhausts its 1-shot 220ms auto-retry
+    boundary.state = {
+      ...boundary.state,
+      ...OsmatErrorBoundary.getDerivedStateFromError(new Error('Session A transient')),
+    };
+    boundary.componentDidCatch(new Error('Session A transient'), { componentStack: '' });
+    expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(220);
+    expect(boundary.state.autoRetryCount).toBe(1);
+
+    boundary.state = {
+      ...boundary.state,
+      ...OsmatErrorBoundary.getDerivedStateFromError(new Error('Session A fatal')),
+    };
+    boundary.componentDidCatch(new Error('Session A fatal'), { componentStack: '' });
+    expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
+    expect(renderToStaticMarkup(boundary.render())).toContain('data-error-scope="agenthub-stage"');
+
+    // Re-rendering within the same session (same resetKey) keeps the error fallback locked
+    const sameSessionPrevProps = boundary.props;
+    boundary.props = { ...sessionAProps };
+    boundary.componentDidUpdate(sameSessionPrevProps);
+    expect(boundary.state.hasError).toBe(true);
+    expect(boundary.state.autoRetryCount).toBe(1);
+
+    // Switching resetKey to healthy session B resets error state and renders session B immediately
+    const prevPropsBeforeSwitch = boundary.props;
+    boundary.props = {
+      ...sessionAProps,
+      resetKey: 'runner-1:session-b',
+      children: createElement('div', null, 'session-b-healthy'),
+    };
+    boundary.componentDidUpdate(prevPropsBeforeSwitch);
+    expect(boundary.state).toMatchObject({
+      hasError: false,
+      errorMessage: '',
+      errorStack: '',
+      componentStack: '',
+      autoRetryCount: 0,
+      detailsOpen: false,
+      copyStatus: 'idle',
+    });
+    expect(renderToStaticMarkup(boundary.render())).toContain('session-b-healthy');
+
+    // If session B later throws, it still gets a full 1-shot 220ms auto-retry
+    boundary.state = {
+      ...boundary.state,
+      ...OsmatErrorBoundary.getDerivedStateFromError(new Error('Session B transient')),
+    };
+    boundary.componentDidCatch(new Error('Session B transient'), { componentStack: '' });
+    expect(setTimeoutSpy).toHaveBeenCalledTimes(2);
+    expect(renderToStaticMarkup(boundary.render())).toContain('role="status"');
+    vi.advanceTimersByTime(220);
+    expect(boundary.state.hasError).toBe(false);
+    expect(boundary.state.autoRetryCount).toBe(1);
+    expect(renderToStaticMarkup(boundary.render())).toContain('session-b-healthy');
+  });
+
+  it('cancels pending 220ms retry timer when switching resetKey mid-countdown', () => {
+    vi.useFakeTimers();
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    (globalThis as { window?: unknown }).window = {
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      location: { reload: vi.fn() },
+    };
+
+    const boundary = createMountedBoundary({
+      scope: 'agenthub-stage',
+      locale: 'en',
+      resetKey: 'runner-1:session-a',
+      children: createElement('div', null, 'session-a'),
+    });
+
+    boundary.state = {
+      ...boundary.state,
+      ...OsmatErrorBoundary.getDerivedStateFromError(new Error('Session A glitch')),
+    };
+    boundary.componentDidCatch(new Error('Session A glitch'), { componentStack: '' });
+    expect(boundary.state.hasError).toBe(true);
+    expect(boundary.state.autoRetryCount).toBe(0);
+
+    // Switch to session B before the 220ms timer fires
+    const prevProps = boundary.props;
+    boundary.props = {
+      ...prevProps,
+      resetKey: 'runner-1:session-b',
+      children: createElement('div', null, 'session-b-ready'),
+    };
+    boundary.componentDidUpdate(prevProps);
+
+    expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+    expect(boundary.state.hasError).toBe(false);
+    expect(boundary.state.autoRetryCount).toBe(0);
+    expect(renderToStaticMarkup(boundary.render())).toContain('session-b-ready');
+
+    // Advancing past 220ms must not fire the stale timer or increment autoRetryCount
+    vi.advanceTimersByTime(500);
+    expect(boundary.state.hasError).toBe(false);
+    expect(boundary.state.autoRetryCount).toBe(0);
+  });
+
+  it('forwards resetKey from LazyStageSlot to OsmatErrorBoundary and binds session resetKey in App.tsx', () => {
+    let capturedResetKey: string | number | null | undefined;
+    const origRender = OsmatErrorBoundary.prototype.render;
+    const renderSpy = vi.spyOn(OsmatErrorBoundary.prototype, 'render').mockImplementation(function (
+      this: OsmatErrorBoundary,
+    ) {
+      capturedResetKey = this.props.resetKey;
+      return origRender.call(this);
+    });
+
+    try {
+      const html = renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'en', setLocale: () => {} },
+          createElement(
+            LazyStageSlot,
+            { scope: 'agenthub-stage', resetKey: 'runner-9:hub-42' },
+            createElement('div', null, 'remote-stage-ok'),
+          ),
+        ),
+      );
+      expect(html).toContain('remote-stage-ok');
+      expect(capturedResetKey).toBe('runner-9:hub-42');
+    } finally {
+      renderSpy.mockRestore();
+    }
+
+    const appSource = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+    const stageSlotMatch = appSource.match(/<LazyStageSlot[\s\S]*?scope="agenthub-stage"[\s\S]*?>/);
+    expect(stageSlotMatch).not.toBeNull();
+    expect(stageSlotMatch![0]).toContain(
+      'resetKey={`${agentHub.activeSession.runnerId}:${agentHub.activeSession.hubSessionId}`}',
+    );
   });
 });

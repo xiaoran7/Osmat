@@ -2,8 +2,9 @@
  * Osmat Cloud Platform Devices, Web Push Notifications & Audit Panels (`PlatformDevicesAndAuditPanels.tsx`).
  * Author: Tanner
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
+import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
 import { clientVersion } from '../lib/clientRelease';
 import {
   createPlatformDeviceBinding,
@@ -11,6 +12,7 @@ import {
   fetchPlatformDevices,
   platformAccountErrorMessage,
   revokePlatformDevice,
+  usePlatformGateway,
   type PlatformAuditEvent,
   type PlatformAuditScope,
   type PlatformDeviceRecord,
@@ -86,6 +88,13 @@ export function PlatformDevicesPanel({
 
   const bindingExpiry = binding ? evaluateBindingExpiry(binding.expires_at, nowMs) : null;
   const bindingExpired = bindingExpiry?.expired ?? false;
+  const deviceLabelById = useMemo(
+    () => buildDeviceDisplayLabelMap((devices ?? []).map((dev) => ({ id: dev.device_id, name: dev.display_name }))),
+    [devices],
+  );
+  const pendingRevokeLabel = pendingRevoke
+    ? (deviceLabelById.get(pendingRevoke.device_id) ?? (pendingRevoke.display_name?.trim() || pendingRevoke.device_id))
+    : '';
 
   const loadDevices = useCallback(async () => {
     setDevicesLoading(true);
@@ -277,7 +286,7 @@ export function PlatformDevicesPanel({
           </>
         ) : (
           devices.map((dev) => {
-            const label = dev.display_name?.trim() || dev.device_id;
+            const label = deviceLabelById.get(dev.device_id) ?? (dev.display_name?.trim() || dev.device_id);
             const statusText = dev.revoked
               ? (isEn ? 'Revoked' : '已撤销')
               : dev.online
@@ -316,7 +325,14 @@ export function PlatformDevicesPanel({
       <ContextHostTelemetryCard store={store} agentHub={agentHub} remoteDesktop={remoteDesktop} variant="spacious" />
 
       <dialog ref={dialogRef} className="platform-confirm-dialog" onClose={() => setPendingRevoke(null)}>
-        <h3>{isEn ? `Revoke "${pendingRevoke?.display_name || pendingRevoke?.device_id || ''}"?` : `撤销设备 "${pendingRevoke?.display_name || pendingRevoke?.device_id || ''}"？`}</h3>
+        <h3>{isEn ? `Revoke "${pendingRevokeLabel}"?` : `撤销设备 "${pendingRevokeLabel}"？`}</h3>
+        {pendingRevoke ? (
+          <div className="platform-confirm-meta">
+            <span className="platform-confirm-id mono">{pendingRevoke.device_id}</span>
+            {pendingRevoke.os ? <span>{pendingRevoke.os}</span> : null}
+            {pendingRevoke.runner_version ? <span className="tabular">v{pendingRevoke.runner_version}</span> : null}
+          </div>
+        ) : null}
         <p>{isEn ? 'Existing session history is preserved. You can pair the workstation again later with a new binding code.' : '历史对话记录将完整保留。撤销后可随时使用新的绑定码重新配对。'}</p>
         <div className="platform-confirm-actions">
           <button type="button" className="btn btn-compact btn-subtle" onClick={() => setPendingRevoke(null)}>
@@ -355,19 +371,22 @@ export function PlatformNotificationsPanel({
 }) {
   const { locale } = useI18n();
   const isEn = locale === 'en';
+  const { account } = usePlatformGateway();
+  const currentUserId = account?.user.user_id;
   const [pushStatus, setPushStatus] = useState<PlatformWebPushStatus | 'loading'>('loading');
   const [pushBusy, setPushBusy] = useState(false);
 
   useEffect(() => {
     let active = true;
-    void inspectPlatformWebPush().then((st) => { if (active) setPushStatus(st); });
+    setPushStatus('loading');
+    void inspectPlatformWebPush(currentUserId).then((st) => { if (active) setPushStatus(st); });
     return () => { active = false; };
-  }, []);
+  }, [currentUserId]);
 
   const togglePush = async (next: boolean) => {
     setPushBusy(true);
     try {
-      const result = next ? await enablePlatformWebPush() : await disablePlatformWebPush();
+      const result = next ? await enablePlatformWebPush(currentUserId) : await disablePlatformWebPush();
       setPushStatus(result);
       store.pushToast(
         result === 'subscribed'
