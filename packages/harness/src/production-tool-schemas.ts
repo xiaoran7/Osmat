@@ -341,6 +341,11 @@ export function buildExtendedDeviceAndStateSchemas(): WireToolSchema[] {
           content: { type: 'string' },
           enabled: { type: 'boolean', description: 'Enable or disable the skill (used with toggle or patch).' },
           autoLoad: { type: 'boolean', description: 'Whether to auto-load full skill content in prompts.' },
+          requiresTools: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional tool names required for this skill (pass [] on patch to clear).',
+          },
         },
         required: ['action'],
       },
