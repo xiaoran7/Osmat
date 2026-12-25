@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 网关陈旧 keep-alive EOF 状态码处理、远控回退门控、登录 `Retry-After` 透传与 Cloudflare Client ID 清理：`AgentHubGatewayClient` 在 `login`、`executeProxyJson` 与 `proxySseStream` 中对 `code < 100` 统一抛出 `IOException`（幂等 GET 自动带 `Connection: close` 重试，非重试请求与 SSE 返回结构化 HTTP 502 而非 `-1`）；`AndroidCrossDevicePcClient.isIndeterminateStatus` 将 `status < 100` 归类为 `indeterminate`，`resolveRemoteControlSession` 仅在 `404`/`405`/`501` 时回退 `/v3/remote/runners/:id/system` 并在 `401`/`403`/`429`/`499`/`5xx` 直接返回含 `status`/`code`/`message` 的结构化 `ok: false`；`LoopbackV2Routes` 的 `POST /v1/agenthub/login` 透传 `retryAfter = res.retryAfter`；`AgentHubConfigSupport.save` 在切换网关源（无非空替换）、`clearCfSecret` 或传入空白值时同步清除 `KEY_CF_ID`，并补充 JVM 回归单测。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
