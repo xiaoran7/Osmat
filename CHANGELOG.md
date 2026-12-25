@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Markdown 行内文件路径徽章与非桌面端本地文件链接（`MarkdownFileLink.tsx`、`MarkdownCodeAndBlocks.tsx`）：抽离 `isInlineFilePath` 放宽对 `:line`/`:line:col`/`#L`、目录/文件名空格、CJK/Unicode 与 `@scope` 路径的 `.md-path-pill` 匹配并继续拒绝 URL、Shell 命令、控制字符、非法 Windows 文件名字符、空段与首尾空格；在 `MD_LINK_TOKEN_SOURCE` 中支持未加尖括号的含空格 Windows 盘符链接（不改变捕获组索引与 `isSafeHref` 安全过滤）；`windowsFilePath` 改为仅解码合法 UTF-8 百分号编码段以保留字面 `%`（如 `100% done.md`）并延续非法字符校验；非桌面端且无 `runnerId` 点击文件链接时在弹窗 `role="status"` 中展示中英文提示说明，并补充单元测试 `apps/web/test/markdown-file-paths-and-links.test.ts`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

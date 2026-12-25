@@ -10,7 +10,7 @@ import { useI18n } from '../i18n/messages';
 import { localPageUrl } from '../utils/externalLinks';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { IconMonitor } from './Icons';
-import { MarkdownFileLink, windowsFilePath } from './MarkdownFileLink';
+import { MarkdownFileLink, isInlineFilePath, windowsFilePath } from './MarkdownFileLink';
 import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 import {
   EXTENDED_LANG_LABELS,
@@ -139,7 +139,7 @@ export function isSafeImageSrc(rawSrc: string): boolean {
 }
 
 const MD_IMAGE_TOKEN_SOURCE = '!\\[([^\\]\\n]*)\\]\\(((?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
-const MD_LINK_TOKEN_SOURCE = '\\[([^\\]\\n]+)\\]\\((<[^<>\\n]+>|(?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
+const MD_LINK_TOKEN_SOURCE = '\\[([^\\]\\n]+)\\]\\((<[^<>\\n]+>|(?:\\/?[a-zA-Z]:[\\\\/][^()\\n]+)|(?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
 function inlineSpanAtom(delimiter: string) {
   return '(?:`[^`\\n]+`|`(?![^`\\n]+`)|\\\\.|[^`\\\\\\n' + delimiter + '])';
 }
@@ -176,10 +176,8 @@ const INLINE_TOKEN_POOL: readonly RegExp[] = [
   new RegExp(INLINE_TOKEN_SOURCE, 'g'),
 ];
 
-const FILE_BADGE_RE = /^(?:[a-z]:)?[\\/]?(?:[\w.-]+[\\/])+[\w.-]+\.[a-z0-9]{1,8}(?:#L\d+(?:-L?\d+)?)?$/i;
-
 function inlineCode(text: string, query: string, key: string) {
-  const path = FILE_BADGE_RE.test(text);
+  const path = isInlineFilePath(text);
   return (
     <code key={key} className={path ? 'md-inline-code md-path-pill' : 'md-inline-code'}>
       {path && !query
