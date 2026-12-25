@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 加固设置切源凭据隔离与思考强度契约：`applyOriginSafeSettingsPatch` 与 `POST /v1/product/settings` 在 `upstreamBaseUrl` 切源或置空时清理 `upstreamApiKey`，在 `agentHubBaseUrl` 切源（含无协议头 URL）时同步清理 `agentHubToken`/`agentHubCookie`/`agentHubCfClientSecret`/`agentHubCfClientId` 并兼容 `clearAgentHubCfClientSecret` 标志；`GET /v1/product/bootstrap` 与 `resolveLiveOsmatModels` 接入 `hasSameUrlOrigin` 守卫防止向回退 `magpieUrl` 透传跨源密钥；`productSseClient.ts` 在 `POST /v1/runs/stream` 中保留显式 `effort: ""` 重置以即时清理服务端陈旧 `session.effort`；`resolveRemoteAgentModelOptions` 透传 `fallbackOsmatModels.supportedEfforts` 至 `reasoningEfforts`，`?osmat_local` 快速 `/hello` 路径改为注入 `resolveLiveOsmatModels(ctx)` 实时目录。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

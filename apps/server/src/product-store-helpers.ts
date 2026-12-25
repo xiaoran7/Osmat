@@ -118,8 +118,10 @@ export const stripCredentialCrLf = (raw: string): string => raw.replace(/[\r\n]+
 export function extractNormalizedOrigin(rawUrl: string | undefined): string {
   const trimmed = rawUrl ? stripCredentialCrLf(rawUrl) : '';
   if (!trimmed) return '';
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   try {
-    return new URL(trimmed).origin.toLowerCase();
+    const origin = new URL(candidate).origin.toLowerCase();
+    return origin === 'null' ? '' : origin;
   } catch {
     return '';
   }
@@ -459,20 +461,24 @@ export function applyOriginSafeSettingsPatch(
   const sanitizedPatch: Partial<ProductSettings> = { ...patch };
 
   if (typeof patch.upstreamBaseUrl === 'string') {
-    const prevOrigin = extractNormalizedOrigin(current.upstreamBaseUrl || defaults.defaultUpstreamBaseUrl);
+    const prevUrl = stripCredentialCrLf(current.upstreamBaseUrl);
+    const prevOrigin = extractNormalizedOrigin(prevUrl || defaults.defaultUpstreamBaseUrl);
     const nextUrl = stripCredentialCrLf(patch.upstreamBaseUrl);
     const nextOrigin = extractNormalizedOrigin(nextUrl || defaults.defaultUpstreamBaseUrl);
+    const originChanged = !nextUrl || prevOrigin !== nextOrigin || (!nextOrigin && prevUrl !== nextUrl);
     const hasExplicitKey = typeof patch.upstreamApiKey === 'string' && stripCredentialCrLf(patch.upstreamApiKey).length > 0;
-    if (prevOrigin !== nextOrigin && !hasExplicitKey) {
+    if (originChanged && !hasExplicitKey) {
       sanitizedPatch.upstreamApiKey = '';
     }
   }
 
   if (typeof patch.agentHubBaseUrl === 'string') {
-    const prevHubOrigin = extractNormalizedOrigin(current.agentHubBaseUrl || defaults.defaultAgentHubBaseUrl);
+    const prevHubUrl = stripCredentialCrLf(current.agentHubBaseUrl);
+    const prevHubOrigin = extractNormalizedOrigin(prevHubUrl || defaults.defaultAgentHubBaseUrl);
     const nextHubUrl = stripCredentialCrLf(patch.agentHubBaseUrl);
     const nextHubOrigin = extractNormalizedOrigin(nextHubUrl || defaults.defaultAgentHubBaseUrl);
-    if (prevHubOrigin !== nextHubOrigin) {
+    const hubOriginChanged = !nextHubUrl || prevHubOrigin !== nextHubOrigin || (!nextHubOrigin && prevHubUrl !== nextHubUrl);
+    if (hubOriginChanged) {
       if (!(typeof patch.agentHubToken === 'string' && stripCredentialCrLf(patch.agentHubToken).length > 0)) {
         sanitizedPatch.agentHubToken = '';
       }
@@ -481,6 +487,9 @@ export function applyOriginSafeSettingsPatch(
       }
       if (!(typeof patch.agentHubCfClientSecret === 'string' && stripCredentialCrLf(patch.agentHubCfClientSecret).length > 0)) {
         sanitizedPatch.agentHubCfClientSecret = '';
+      }
+      if (!(typeof patch.agentHubCfClientId === 'string' && stripCredentialCrLf(patch.agentHubCfClientId).length > 0)) {
+        sanitizedPatch.agentHubCfClientId = '';
       }
     }
   }

@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -283,5 +283,187 @@ describe('AgentHub same-gateway credential isolation & SHA-256 auth fingerprint'
     const rPost503 = await client.proxyJson('POST', '/v3/remote/runners/r1/commands', { command: { action: 'interrupt' } }, { retryBaseDelayMs: 1 });
     expect(rPost503.status).toBe(503);
     expect(send).toHaveBeenCalledTimes(7);
+  });
+
+  it('clears credentials on origin change or empty upstreamBaseUrl, handles scheme-less URLs, and honors clearAgentHubCfClientSecret', async () => {
+    root = mkdtempSync(join(tmpdir(), 'osmat-origin-creds-'));
+    mkdirSync(join(root, 'ws'), { recursive: true });
+    server = createOsmatServer({
+      dataDir: join(root, 'data'),
+      workspaceDir: join(root, 'ws'),
+      agentHubHomeDir: join(root, 'legacy'),
+      magpieUrl: 'http://127.0.0.1:3430',
+      skipAdbProbe: true,
+      autoStartRunner: false,
+    });
+    const started = await server.start(0);
+
+    // Seed settings on Origin A
+    const seedRes = await fetch(`${started.url}/v1/product/settings`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        upstreamBaseUrl: 'http://127.0.0.1:3430/v1',
+        upstreamApiKey: 'sk-origin-a-secret',
+        agentHubBaseUrl: 'hub-a.example.com',
+        agentHubToken: 'tok-origin-a',
+        agentHubCfClientId: 'cf-id-origin-a',
+        agentHubCfClientSecret: 'cf-sec-origin-a',
+      }),
+    });
+    expect(seedRes.status).toBe(200);
+    expect(server.productStore.getSettings()).toMatchObject({
+      upstreamApiKey: 'sk-origin-a-secret',
+      agentHubToken: 'tok-origin-a',
+      agentHubCfClientId: 'cf-id-origin-a',
+      agentHubCfClientSecret: 'cf-sec-origin-a',
+    });
+
+    // Clearing upstreamBaseUrl to "" must clear upstreamApiKey even when default magpieUrl matches previous origin
+    const clearUrlRes = await fetch(`${started.url}/v1/product/settings`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ upstreamBaseUrl: '' }),
+    });
+    expect(clearUrlRes.status).toBe(200);
+    expect(server.productStore.getSettings().upstreamApiKey).toBe('');
+
+    // Switching scheme-less agentHubBaseUrl to another host must clear token, cookie, cfClientId, and cfClientSecret
+    const switchHubRes = await fetch(`${started.url}/v1/product/settings`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ agentHubBaseUrl: 'hub-b.example.com' }),
+    });
+    expect(switchHubRes.status).toBe(200);
+    expect(server.productStore.getSettings()).toMatchObject({
+      agentHubBaseUrl: 'hub-b.example.com',
+      agentHubToken: '',
+      agentHubCookie: '',
+      agentHubCfClientId: '',
+      agentHubCfClientSecret: '',
+    });
+
+    // clearAgentHubCfClientSecret alias clears agentHubCfClientSecret
+    await fetch(`${started.url}/v1/product/settings`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ agentHubCfClientId: 'cf-id-b', agentHubCfClientSecret: 'cf-sec-b' }),
+    });
+    expect(server.productStore.getSettings().agentHubCfClientSecret).toBe('cf-sec-b');
+    const clearCfRes = await fetch(`${started.url}/v1/product/settings`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ clearAgentHubCfClientSecret: true }),
+    });
+    expect(clearCfRes.status).toBe(200);
+    expect(server.productStore.getSettings().agentHubCfClientSecret).toBe('');
+  });
+
+  it('guards fallback model discovery with hasSameUrlOrigin and populates live Osmat models on ?osmat_local /hello', async () => {
+    root = mkdtempSync(join(tmpdir(), 'osmat-fallback-discovery-'));
+    const runnerDir = join(root, 'data', 'runner');
+    mkdirSync(runnerDir, { recursive: true });
+    mkdirSync(join(root, 'ws'), { recursive: true });
+    writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify({ device_id: 'desk-local' }));
+
+    const seenModelAuthHeaders: string[] = [];
+    const fallbackMagpieUrl = 'http://127.0.0.1:43430';
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/status') return Response.json({ host_generation: 'gen-1' });
+      if (url.pathname === '/api/snapshot') return Response.json({ sessions: [] });
+      if (url.pathname === '/api/discover') return Response.json({ candidates: [], has_more: false });
+      if (url.pathname === '/v1/models') {
+        const headers = new Headers(init?.headers);
+        seenModelAuthHeaders.push(headers.get('authorization') ?? '');
+        return Response.json({
+          data: [{ id: 'openai/gpt-5.4', display_name: 'GPT-5.4', supported_reasoning_levels: ['low', 'medium', 'high'] }],
+        });
+      }
+      return Response.json({});
+    };
+
+    server = createOsmatServer({
+      dataDir: join(root, 'data'),
+      workspaceDir: join(root, 'ws'),
+      agentHubHomeDir: join(root, 'legacy'),
+      magpieUrl: fallbackMagpieUrl,
+      skipAdbProbe: true,
+      autoStartRunner: false,
+      fetchImpl: fetchMock,
+    });
+    // Simulate persisted legacy settings where upstreamBaseUrl is empty but a stale upstreamApiKey remains
+    server.productStore.updateSettings({ upstreamBaseUrl: '', upstreamApiKey: 'sk-leaked-from-other-origin' });
+    const started = await server.start(0);
+
+    // 1. GET /v1/product/bootstrap must NOT send settings.upstreamApiKey to fallback options.magpieUrl
+    const bootRes = await fetch(`${started.url}/v1/product/bootstrap?refresh=1`);
+    expect(bootRes.status).toBe(200);
+    expect(seenModelAuthHeaders.length).toBeGreaterThanOrEqual(1);
+    expect(seenModelAuthHeaders.every((h) => !h.includes('sk-leaked-from-other-origin'))).toBe(true);
+
+    // 2. GET /v3/remote/runners/:id/hello?osmat_local=1 must return live Osmat models with supported_reasoning_levels
+    // and still never leak settings.upstreamApiKey to fallback ctx.magpieUrl
+    const helloRes = await fetch(`${started.url}/v3/remote/runners/desk-local/hello?osmat_local=1`);
+    expect(helloRes.status).toBe(200);
+    const helloJson = (await helloRes.json()) as {
+      gateway_pending?: boolean;
+      hello?: { models?: { agents?: { osmat?: Array<{ id: string; supported_reasoning_levels?: string[] }> } } };
+    };
+    expect(helloJson.gateway_pending).toBe(true);
+    const osmatModels = helloJson.hello?.models?.agents?.osmat ?? [];
+    expect(osmatModels).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: 'openai/gpt-5.4', supported_reasoning_levels: ['low', 'medium', 'high'] }),
+      ]),
+    );
+    expect(seenModelAuthHeaders.every((h) => !h.includes('sk-leaked-from-other-origin'))).toBe(true);
+  });
+
+  it('clears stale session.effort on POST /v1/runs/stream when client sends explicit empty-string effort reset', async () => {
+    root = mkdtempSync(join(tmpdir(), 'osmat-effort-reset-'));
+    mkdirSync(join(root, 'ws'), { recursive: true });
+    let observedEffort: string | undefined;
+    server = createOsmatServer({
+      dataDir: join(root, 'data'),
+      workspaceDir: join(root, 'ws'),
+      agentHubHomeDir: join(root, 'legacy'),
+      skipAdbProbe: true,
+      autoStartRunner: false,
+      streamTurnOverride: async (params) => {
+        observedEffort = params.reasoningEffort;
+        return {
+          text: 'done',
+          toolCalls: [],
+          stopReason: 'end_turn',
+          usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+    const session = server.productStore.createSession({
+      sessionId: 'sess_effort_reset',
+      modelId: 'openai/gpt-5.4',
+      effort: 'high',
+    });
+    expect(session.effort).toBe('high');
+    const started = await server.start(0);
+
+    const streamRes = await fetch(`${started.url}/v1/runs/stream`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        sessionId: 'sess_effort_reset',
+        prompt: 'reset effort now',
+        modelId: 'openai/gpt-5.4',
+        harnessMode: 'pi-sovereign',
+        executionPlane: 'cloud-hub',
+        effort: '',
+      }),
+    });
+    expect(streamRes.status).toBe(200);
+    await streamRes.text();
+
+    expect(observedEffort).toBeUndefined();
+    expect(server.productStore.getSession('sess_effort_reset')?.effort).toBe('');
   });
 });
