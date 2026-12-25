@@ -130,6 +130,8 @@ describe('Side-effect-free /v1/prompt/compile parity with /v1/runs/stream', () =
     expect([...prev1.activeToolNames].sort()).toEqual([...liveCompiled2!.prompt.activeToolNames].sort());
     expect(prev1.configurationHash).toBe(liveCompiled2!.prompt.configurationHash);
     expect(prev1.stablePrefixHash).toBe(liveCompiled2!.prompt.stablePrefixHash);
+    expect(liveCompiled2!.prompt.toolSchemaTokens).toBeGreaterThan(0);
+    expect(prev1.toolSchemaTokens).toBe(liveCompiled2!.prompt.toolSchemaTokens);
     expect(prev1.registeredTools?.some((t) => t.name === 'bg_process')).toBe(true);
     expect(server.productStore.promptCache.get(sessionId)?.registeredTools).toBeUndefined();
 
@@ -145,6 +147,7 @@ describe('Side-effect-free /v1/prompt/compile parity with /v1/runs/stream', () =
     expect(prevOverride.cachePrefixPreserved).toBe(false);
     expect(prevOverride.activeToolNames).toContain('bg_process');
     expect(prevOverride.activeToolNames).toContain('todo_write');
+    expect(prevOverride.toolSchemaTokens).toBeGreaterThan(prev1.toolSchemaTokens!);
 
     // Preview 3: invalidate: true on active live session must NOT evict live SessionPromptCache
     const prevInvalidate = (await (await fetch(`${url}/v1/prompt/compile`, {
@@ -232,6 +235,7 @@ describe('Side-effect-free /v1/prompt/compile parity with /v1/runs/stream', () =
     expect(prevAtRoot.activeToolNames).toContain('tool_search');
     expect(prevAtRoot.activeToolNames).not.toContain('bg_process');
     expect(prevAtRoot.deferredToolNames).toContain('bg_process');
+    expect(prevAtRoot.toolSchemaTokens).toBeGreaterThan(0);
     expect(server.productStore.promptCache.has(created.sessionId)).toBe(false);
   });
 

@@ -23,6 +23,7 @@ import {
   buildUnifiedDiffPatch,
   compileThreeTierSystemPrompt,
   dispatchExtendedProductionTool,
+  estimateToolSchemasTokens,
   formatHashlines,
   globToRegExp,
   initializeLoopToolSurface,
@@ -785,5 +786,14 @@ describe('@osmat/harness v2.0 — 19+1 Production Tools, Checkpoints, Recoverabl
     expect(activatedNames).toContain('extra__read_file');
     expect(observedToolOrders[0]).toEqual(initialActiveOrder);
     expect(observedToolOrders[1]).toEqual([...initialActiveOrder, ...activatedNames]);
+  });
+
+  it('populates CompiledSystemPrompt.toolSchemaTokens without altering 3-layer totalTokens', () => {
+    const decision = routeTaskAndModel(CLAUDE_MODEL, analyzeTaskPrompt('inspect workspace', 'desktop'), makeDiy(), 'pi-sovereign');
+    const [tieredTools, fullTools] = [true, false].map((tiered) => buildHarnessToolSchemas(decision, { tiered, surface: 'desktop' }));
+    const [tieredPrompt, fullPrompt] = [tieredTools!, fullTools!].map((toolSchemas) => compileThreeTierSystemPrompt({ model: CLAUDE_MODEL, decision, toolSchemas, activeToolNames: toolSchemas.map((t) => t.name) }));
+    expect([tieredPrompt!.toolSchemaTokens, fullPrompt!.toolSchemaTokens]).toEqual([estimateToolSchemasTokens(tieredTools), estimateToolSchemasTokens(fullTools)]);
+    expect(fullPrompt!.toolSchemaTokens!).toBeGreaterThan(tieredPrompt!.toolSchemaTokens!);
+    expect(tieredPrompt!.totalTokens).toBe(tieredPrompt!.layers.reduce((sum, l) => sum + l.tokenEstimate, 0));
   });
 });

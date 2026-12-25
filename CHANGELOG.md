@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 统一工具 Schema Token 估算与会话级提示词同步：在 `@osmat/harness` 新增并导出同构 `estimateToolSchemasTokens` 供 `contextMeter`、`prepareCheckpoint` 与 `compileThreeTierSystemPrompt` 共用，在 `@osmat/protocol` 的 `CompiledSystemPrompt` 新增可选 `toolSchemaTokens` 字段（保持 `totalTokens` 仅计三层文本向后兼容），在 `agent-loop.ts`、`routes-product-runtime.ts` 与 `productSseClient.ts` 传入 `toolSchemas: activeTools`（`stageCompaction` 同步传入 `tools: activeTools`）；Web 端 `ComposerContextRing` 将 `toolSchemaTokens` 纳入 `System & Tools` 与压缩后基线计算，抽离 `useCompiledPromptSync` 在切换会话与重置网关地址时立即清空旧提示词并按序作废在途编译，在 `bootstrapped` 后无需打开提示词侧栏即可防抖水合活跃会话，并在 `productRunStreamProcessor` 为 `prompt_compiled` 增加 `ctx.sid === activeSessionIdRef.current` 守卫防止后台会话串台。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

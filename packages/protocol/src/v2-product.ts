@@ -55,6 +55,7 @@ export interface CompiledSystemPrompt {
   combinedText: string;
   systemBlocks: string[];
   totalTokens: number;
+  toolSchemaTokens?: number;
   stablePrefixHash: string;
   configurationHash?: string;
   cachePrefixPreserved: boolean;

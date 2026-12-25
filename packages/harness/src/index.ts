@@ -128,6 +128,8 @@ export {
 export type { BuildToolSchemaOptions } from './agent-tools.js';
 export { initializeLoopToolSurface } from './agent-loop-tool-surface.js';
 
+export { estimateToolSchemasTokens } from './agent-context.js';
+
 export {
   estimateTranscriptTokens,
   runAdaptiveAgentLoop,
