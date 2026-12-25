@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复聊天底边内层滚动暂停与过滚穿透：将 `.remote-md-table-wrapper` 与 `.ah-swarm-board-list` 纳入 `DETAIL_SCROLL_SELECTOR`（`apps/web/src/utils/chatViewportStage.ts`），使纵向溢出的 Markdown 表格与 Swarm 看板在底边滚动时暂停自动跟随（保持 `shouldPauseFollowForInnerScroll` 对纯横向表格滚动不误停），并在既有样式表中就地为 `.ah-diff-viewer`、`.remote-bg-task-cmd` 与 `.ah-swarm-board-list` 补齐 `overscroll-behavior: contain`（零新增补丁表、零新增 `!important`）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
