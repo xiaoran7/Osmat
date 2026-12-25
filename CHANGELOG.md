@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Web 平台网关模式下侧栏底部连接状态误报与错误横幅分类漏判：`OsmatRemoteSidebar` 改为按 `agentHub.gatewayPhase` 渲染状态点与文案，仅在 `live` 阶段显示绿色在线圆点与在线工作站计数，离线缓存/重连/异常/连接中/未配置均通过 `formatGatewayPhaseLabel` 显示对应中英文状态（避免离线缓存陈旧工作站时误显在线）；扩展 `formatAgentHubBannerError` 识别 HTTP 408（`408`、`REQUEST_TIMEOUT`、`请求超时`）及浏览器网络错误（`Failed to fetch`、`Load failed`、`NetworkError`、`网络连接失败`、`网关离线`），英文摘要不再泄漏原始中文传输文案，并补充回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
