@@ -319,21 +319,57 @@ describe('Osmat v2.7.5 — Local-First Sync & Snapshot Cache', () => {
   async function startRouteHarness(opts: {
     cloudBaseUrl: string;
     runnerId?: string;
+    snapshotCursor?: number;
+    snapshotFail?: boolean;
+    snapshotDelayMs?: number;
+    conversationDelayMs?: number;
+    conversationItems?: Array<Record<string, unknown>>;
+    onRunnerPath?: (path: string) => void;
   }) {
     const runnerId = opts.runnerId ?? 'runner_local_empty';
+    const snapshotCursor = opts.snapshotCursor ?? 0;
     const mockRunner = createServer((req, res) => {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-      if (url.pathname === '/api/snapshot') {
+      opts.onRunnerPath?.(url.pathname);
+      if (url.pathname === '/api/status') {
         res.writeHead(200, JSON_HEADERS);
-        res.end(JSON.stringify({
-          cursor: 0,
-          sessions: [{ hub_session_id: 'hub_new', agent: 'codex', execution_state: 'idle' }],
-        }));
+        res.end(JSON.stringify({ result: { host_generation: 'gen-local', workspaces: [] } }));
+        return;
+      }
+      if (url.pathname === '/api/discover' || url.pathname === '/api/models') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({ result: url.pathname === '/api/models' ? { agents: {} } : { candidates: [], available_agents: [] } }));
+        return;
+      }
+      if (url.pathname === '/api/snapshot') {
+        const reply = () => {
+          if (opts.snapshotFail) {
+            res.writeHead(503, JSON_HEADERS);
+            res.end(JSON.stringify({ error: 'snapshot_unavailable' }));
+            return;
+          }
+          res.writeHead(200, JSON_HEADERS);
+          res.end(JSON.stringify({
+            cursor: snapshotCursor,
+            sessions: [{ hub_session_id: 'hub_new', agent: 'codex', execution_state: 'idle' }],
+          }));
+        };
+        if (opts.snapshotDelayMs) setTimeout(reply, opts.snapshotDelayMs);
+        else reply();
+        return;
+      }
+      if (url.pathname === '/api/conversation' && opts.conversationItems) {
+        const reply = () => {
+          res.writeHead(200, JSON_HEADERS);
+          res.end(JSON.stringify({ result: opts.conversationItems }));
+        };
+        if (opts.conversationDelayMs) setTimeout(reply, opts.conversationDelayMs);
+        else reply();
         return;
       }
       if (url.pathname === '/api/events') {
         res.writeHead(200, JSON_HEADERS);
-        res.end(JSON.stringify({ events: [], next_cursor: 0, has_more: false }));
+        res.end(JSON.stringify({ events: [], next_cursor: snapshotCursor, has_more: false }));
         return;
       }
       res.writeHead(404, JSON_HEADERS);
@@ -352,6 +388,7 @@ describe('Osmat v2.7.5 — Local-First Sync & Snapshot Cache', () => {
         agentHubCfClientId: '',
         agentHubCfClientSecret: '',
       }),
+      listSessionSummaries: () => [],
     } as unknown as ConstructorParameters<typeof AgentHubGatewayClient>[0];
 
     const runnerSidecar = {
@@ -362,6 +399,7 @@ describe('Osmat v2.7.5 — Local-First Sync & Snapshot Cache', () => {
         hostGeneration: 'gen-local',
       }),
       getCandidateLocalWebTokens: () => [],
+      hasConfirmedBindingFor: () => ({ bound: false, deviceId: null, boundGateway: null, routes: [] }),
     } as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'];
 
     const localDirect = new LocalOsmatRunnerDirectClient({
@@ -593,5 +631,166 @@ describe('Osmat v2.7.5 — Local-First Sync & Snapshot Cache', () => {
       current_turn_id: 'turn-1',
       host_generation: 'gen-old',
     });
+  });
+
+  it('bounds local /hello cloud timeout with maxRetries: 0, surfaces 401/403/429/5xx/network metadata + Retry-After, and suppresses osmat_local', async () => {
+    let cloudMode: '401' | '403' | '429' | '503' | 'slow' = '401';
+    let cloudHits = 0;
+    const pendingTimers: Array<ReturnType<typeof setTimeout>> = [];
+
+    const mockCloud = createServer((req, res) => {
+      cloudHits += 1;
+      if (cloudMode === '401' || cloudMode === '403') {
+        const status = Number(cloudMode);
+        res.writeHead(status, JSON_HEADERS);
+        res.end(JSON.stringify({ ok: false, error: status === 401 ? 'unauthorized' : 'forbidden', message: `Auth ${status}` }));
+        return;
+      }
+      if (cloudMode === '429') {
+        res.writeHead(429, { ...JSON_HEADERS, 'Retry-After': '17' });
+        res.end(JSON.stringify({ ok: false, error: 'rate_limited', message: 'Slow down' }));
+        return;
+      }
+      if (cloudMode === '503') {
+        res.writeHead(503, JSON_HEADERS);
+        res.end(JSON.stringify({ ok: false, error: 'gateway_down', message: 'Upstream down' }));
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, JSON_HEADERS);
+          res.end(JSON.stringify({ ok: true, hello: {} }));
+        }
+      }, 3_500);
+      timer.unref?.();
+      pendingTimers.push(timer);
+      req.once('close', () => clearTimeout(timer));
+    });
+    rawServers.push(mockCloud);
+    await new Promise<void>((done) => mockCloud.listen(0, '127.0.0.1', () => done()));
+    const cloudUrl = `http://127.0.0.1:${(mockCloud.address() as AddressInfo).port}`;
+
+    const harness = await startRouteHarness({ cloudBaseUrl: '' });
+    const helloUrl = `${harness.apiUrl}/v3/remote/runners/${harness.runnerId}/hello`;
+
+    try {
+      // 1) osmat_local preview & AGENTHUB_NOT_CONFIGURED suppress gateway_unavailable and never hit cloud
+      const previewBody = (await (await fetch(`${helloUrl}?osmat_local=1`)).json()) as Record<string, unknown>;
+      expect(previewBody).toMatchObject({ ok: true, local_direct: true, gateway_pending: true });
+      expect(previewBody.gateway_unavailable).toBeUndefined();
+      expect(previewBody.gateway_status).toBeUndefined();
+
+      const uncfgBody = (await (await fetch(helloUrl)).json()) as Record<string, unknown>;
+      expect(uncfgBody).toMatchObject({ ok: true, local_direct: true });
+      expect(uncfgBody.gateway_unavailable).toBeUndefined();
+      expect(cloudHits).toBe(0);
+
+      harness.setCloudBaseUrl(cloudUrl);
+
+      // 2) 401, 403, 429 (+ Retry-After header), and 503 surface structured gateway metadata with zero retries
+      for (const [mode, expected] of [
+        ['401', { gateway_status: 401, gateway_error: 'unauthorized', gateway_message: 'Auth 401', gateway_auth_error: true }],
+        ['403', { gateway_status: 403, gateway_error: 'forbidden', gateway_message: 'Auth 403', gateway_auth_error: true }],
+        ['429', { gateway_status: 429, gateway_error: 'rate_limited', gateway_message: 'Slow down', gateway_auth_error: false, gateway_retry_after_ms: 17_000 }],
+        ['503', { gateway_status: 503, gateway_error: 'gateway_down', gateway_message: 'Upstream down', gateway_auth_error: false }],
+      ] as const) {
+        cloudMode = mode;
+        cloudHits = 0;
+        const res = await fetch(helloUrl);
+        expect(res.status).toBe(200);
+        if (mode === '429') expect(res.headers.get('retry-after')).toBe('17');
+        expect(await res.json()).toMatchObject({ ok: true, local_direct: true, gateway_unavailable: true, ...expected });
+        expect(cloudHits).toBe(1);
+      }
+
+      // 3) Slow cloud (> 2500ms) is bounded to ~2500ms with maxRetries: 0
+      cloudMode = 'slow';
+      cloudHits = 0;
+      const t0 = Date.now();
+      const slowRes = await fetch(helloUrl);
+      const elapsedMs = Date.now() - t0;
+      expect(slowRes.status).toBe(200);
+      expect(await slowRes.json()).toMatchObject({
+        ok: true,
+        local_direct: true,
+        gateway_unavailable: true,
+        gateway_status: 502,
+        gateway_error: 'AGENTHUB_UNREACHABLE',
+        gateway_auth_error: false,
+      });
+      expect(cloudHits).toBe(1);
+      expect(elapsedMs).toBeLessThan(3_200);
+    } finally {
+      for (const timer of pendingTimers) clearTimeout(timer);
+    }
+  });
+
+  it('seeds real local cursor on cold osmat_snapshot=1 in parallel with /api/conversation and never fabricates 1', async () => {
+    const hits: string[] = [];
+    const harness = await startRouteHarness({
+      cloudBaseUrl: '',
+      snapshotCursor: 5000,
+      snapshotDelayMs: 60,
+      conversationDelayMs: 60,
+      conversationItems: [{ id: 'm1', kind: 'assistant', text: 'hello' }],
+      onRunnerPath: (p) => hits.push(p),
+    });
+
+    const t0 = Date.now();
+    const res = await fetch(
+      `${harness.apiUrl}/v3/remote/events?runner=${harness.runnerId}&hub=hub_new&provider=codex&native_id=01950000-0000-7000-8000-000000000501&osmat_snapshot=1`,
+    );
+    const elapsedMs = Date.now() - t0;
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { cursor: number; server_cursor: number; events: Array<{ cursor: number }> };
+    expect(body).toMatchObject({ ok: true, local_direct: true, cursor: 5000, server_cursor: 5000 });
+    expect(body.events[0]?.cursor).toBe(5000);
+    expect(hits.filter((p) => p === '/api/snapshot')).toHaveLength(1);
+    expect(hits.filter((p) => p === '/api/conversation')).toHaveLength(1);
+    expect(elapsedMs).toBeLessThan(200);
+
+    // When /api/snapshot is unavailable on cold cache, cursor stays 0 (never fabricated 1)
+    const degradedHarness = await startRouteHarness({
+      cloudBaseUrl: '',
+      snapshotFail: true,
+      conversationItems: [{ id: 'm2', kind: 'assistant', text: 'fallback' }],
+    });
+    const degradedRes = await fetch(
+      `${degradedHarness.apiUrl}/v3/remote/events?runner=${degradedHarness.runnerId}&hub=hub_new&provider=codex&native_id=01950000-0000-7000-8000-000000000502&osmat_snapshot=1`,
+    );
+    expect(degradedRes.status).toBe(200);
+    expect(await degradedRes.json()).toMatchObject({ ok: true, local_direct: true, cursor: 0, server_cursor: 0 });
+  });
+
+  it('refetches /api/conversation on cold fast-preview when matchedBinding overrides stale hint session_id or agent', async () => {
+    type SidecarArg = ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'];
+    type StoreArg = ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['productStore'];
+    const runCase = async (binding: Record<string, unknown>, staleStatus: number) => {
+      const convQueries: string[] = [];
+      const client = new LocalOsmatRunnerDirectClient({
+        runnerSidecar: {
+          getStatus: async () => ({ running: true, port: 4200, deviceId: 'runner', hostGeneration: 'gen' }),
+          getCandidateLocalWebTokens: () => [],
+        } as unknown as SidecarArg,
+        productStore: {} as StoreArg,
+        fetchImpl: async (url) => {
+          const u = new URL(String(url));
+          if (u.pathname === '/api/snapshot') return Response.json({ cursor: 5100, sessions: [binding] });
+          if (u.pathname !== '/api/conversation') return Response.json({}, { status: 404 });
+          convQueries.push(`${u.searchParams.get('agent')}:${u.searchParams.get('session_id')}`);
+          const matched = u.searchParams.get('session_id') === binding.provider_session_id && u.searchParams.get('agent') === binding.agent;
+          if (matched) return Response.json({ result: [{ id: 'auth', text: 'authoritative' }] });
+          return Response.json(staleStatus === 200 ? { result: [{ id: 'stale', text: 'wrong' }] } : { error: 'not_found' }, { status: staleStatus });
+        },
+      });
+      const res = await client.fetchLocalConversationSnapshotFallback('runner', 'hub_rebound', 'codex', 'sid_stale', true);
+      expect(res).toMatchObject({
+        status: 200,
+        body: { ok: true, cursor: 5100, server_cursor: 5100, events: [{ payload: { event: { raw: { params: { items: [{ id: 'auth', text: 'authoritative' }] } } } } }] },
+      });
+      return convQueries;
+    };
+    expect(await runCase({ hub_session_id: 'hub_rebound', provider_session_id: 'sid_new', agent: 'codex' }, 200)).toEqual(['codex:sid_stale', 'codex:sid_new']);
+    expect(await runCase({ hub_session_id: 'hub_rebound', provider_session_id: 'sid_stale', agent: 'claude_code' }, 404)).toEqual(['codex:sid_stale', 'claude_code:sid_stale']);
   });
 });

@@ -475,10 +475,7 @@ export async function handleEmbeddedAgentHubRoute(
       }
       const local = helloMatch
         ? await localDirect.enrichRemoteRunnerHelloResponse(
-          decodeURIComponent(helloMatch[1]!),
-          404,
-          unavailable,
-          await resolveLiveOsmatModels(ctx),
+          decodeURIComponent(helloMatch[1]!), 404, unavailable, await resolveLiveOsmatModels(ctx), true,
         )
         : await localDirect.enrichRemoteSessionsResponse(404, unavailable, reqUrl.searchParams.get('osmat_local') === 'live' ? 'live' : true);
       sendJson(res, local.status, { ...local.body, gateway_pending: true });
@@ -537,16 +534,15 @@ export async function handleEmbeddedAgentHubRoute(
       const isSyntheticLocal = isSyntheticLocalRunnerId(targetRunnerId);
       const localMatches = isSyntheticLocal || await localDirect.matchesLocalRunnerId(targetRunnerId);
       const unavailable = isSyntheticLocal ? syntheticRunnerUnavailableResult() : null;
+      const proxyOpts = localMatches ? { timeoutMs: LOCAL_FALLBACK_CLOUD_TIMEOUT_MS, maxRetries: 0 } : undefined;
       const [proxied, osmatModels] = await Promise.all([
-        unavailable ? Promise.resolve(unavailable) : agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`),
+        unavailable ? Promise.resolve(unavailable) : agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`, undefined, proxyOpts),
         resolveLiveOsmatModels(ctx),
         ...(localMatches ? [localDirect.fetchLiveSnapshot().catch(() => null)] : []),
       ]);
+      const retryAfterMs = 'retryAfterMs' in proxied ? proxied.retryAfterMs : undefined;
       const enriched = await localDirect.enrichRemoteRunnerHelloResponse(
-        targetRunnerId,
-        proxied.status,
-        proxied.body,
-        osmatModels,
+        targetRunnerId, proxied.status, proxied.body, osmatModels, isSyntheticLocal, retryAfterMs,
       );
       const summary = agentHubClient.getStatusSummary();
       const binding = summary.hasAuth
@@ -559,7 +555,8 @@ export async function handleEmbeddedAgentHubRoute(
         resolveEffectiveUpstreamBase(ctx.productStore.getSettings().upstreamBaseUrl || ctx.magpieUrl),
         osmatModels,
       ) : enriched.body;
-      const proxyHeaders = enriched.status === 429 && 'retryAfter' in proxied ? mergeProxyHeaders(proxied) : undefined;
+      const proxyHeaders = (enriched.status === 429 || proxied.status === 429) && 'retryAfter' in proxied
+        ? mergeProxyHeaders(proxied) : undefined;
       sendJson(res, enriched.status, body, proxyHeaders);
       return true;
     }
