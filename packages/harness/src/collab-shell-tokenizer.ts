@@ -10,11 +10,19 @@ import { isWindowsEnvDynamic, type ShellToken } from './collab-shell-windows.js'
 
 export type SegmentSeparator = 'start' | 'end' | ';' | '&&' | '||' | '|' | '&';
 
+export interface ParsedHeredoc {
+  body: string;
+  quoted: boolean;
+}
+
 export interface ParsedSegment {
   tokens: ShellToken[];
   redirections: ShellToken[];
   missingRedirTarget: boolean;
   nestedCommands: string[];
+  heredocs: ParsedHeredoc[];
+  hereStrings: ShellToken[];
+  processSubs: string[];
   prevOp: SegmentSeparator;
   nextOp: SegmentSeparator;
   subshellEnters: number;
@@ -108,77 +116,93 @@ function isCommandPosition(input: string, idx: number, minIdx: number, allowClos
   return word === 'then' || word === 'do' || word === 'else' || word === 'elif';
 }
 
+function consumeParenGroup(input: string, openParenIdx: number): { content: string; end: number } {
+  let depth = 1;
+  const caseDepths: number[] = [];
+  const bodyStart = openParenIdx + 1;
+  let i = bodyStart;
+  while (i < input.length && depth > 0) {
+    const c = input[i]!;
+    if (c === '\\') {
+      i += 2;
+      continue;
+    }
+    if (c === '#' && (i === bodyStart || isShellWordBoundary(input[i - 1]))) {
+      while (i < input.length && input[i] !== '\n') i += 1;
+      continue;
+    }
+    if (c === '$' && input[i + 1] === "'") {
+      i += 2;
+      while (i < input.length && input[i] !== "'") {
+        i += input[i] === '\\' ? 2 : 1;
+      }
+      if (i < input.length) i += 1;
+      continue;
+    }
+    if (c === "'") {
+      i += 1;
+      while (i < input.length && input[i] !== "'") i += 1;
+      if (i < input.length) i += 1;
+      continue;
+    }
+    if (c === '"') {
+      i += 1;
+      while (i < input.length && input[i] !== '"') {
+        if (input[i] === '\\' && i + 1 < input.length) {
+          i += 2;
+          continue;
+        }
+        if (input[i] === '$' && input[i + 1] === '(') {
+          i = consumeParenGroup(input, i + 1).end;
+          continue;
+        }
+        i += 1;
+      }
+      if (i < input.length) i += 1;
+      continue;
+    }
+    if (
+      input.startsWith('case', i) &&
+      isShellWordBoundary(input[i + 4]) &&
+      isCommandPosition(input, i, bodyStart, caseDepths.length > 0)
+    ) {
+      caseDepths.push(depth);
+      i += 4;
+      continue;
+    }
+    if (
+      caseDepths.length > 0 &&
+      input.startsWith('esac', i) &&
+      isShellWordBoundary(input[i + 4]) &&
+      isCommandPosition(input, i, bodyStart, true)
+    ) {
+      caseDepths.pop();
+      i += 4;
+      continue;
+    }
+    if (c === '(') {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (c === ')') {
+      if (caseDepths.length === 0 || caseDepths[caseDepths.length - 1] !== depth) {
+        depth -= 1;
+      }
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  return { content: input.slice(bodyStart, depth === 0 ? i - 1 : i), end: i };
+}
+
 function consumeCommandSub(input: string, start: number, nestedCommands: string[]): number | null {
   const ch = input[start]!;
   if (ch === '$' && input[start + 1] === '(') {
-    let depth = 1;
-    let caseDepth = 0;
-    const bodyStart = start + 2;
-    let i = bodyStart;
-    while (i < input.length && depth > 0) {
-      const c = input[i]!;
-      if (c === '\\') {
-        i += 2;
-        continue;
-      }
-      if (c === "'") {
-        i += 1;
-        while (i < input.length && input[i] !== "'") i += 1;
-        if (i < input.length) i += 1;
-        continue;
-      }
-      if (c === '"') {
-        i += 1;
-        while (i < input.length && input[i] !== '"') {
-          if (input[i] === '\\' && i + 1 < input.length) {
-            i += 2;
-            continue;
-          }
-          if (input[i] === '$' && input[i + 1] === '(') {
-            const innerEnd = consumeCommandSub(input, i, []);
-            if (innerEnd !== null) {
-              i = innerEnd;
-              continue;
-            }
-          }
-          i += 1;
-        }
-        if (i < input.length) i += 1;
-        continue;
-      }
-      if (
-        input.startsWith('case', i) &&
-        isShellWordBoundary(input[i + 4]) &&
-        isCommandPosition(input, i, bodyStart, caseDepth > 0)
-      ) {
-        caseDepth += 1;
-        i += 4;
-        continue;
-      }
-      if (
-        caseDepth > 0 &&
-        input.startsWith('esac', i) &&
-        (i === bodyStart || isShellWordBoundary(input[i - 1])) &&
-        isShellWordBoundary(input[i + 4])
-      ) {
-        caseDepth -= 1;
-        i += 4;
-        continue;
-      }
-      if (c === '(') {
-        depth += 1;
-        i += 1;
-        continue;
-      }
-      if (c === ')') {
-        if (depth > 1 || caseDepth === 0) depth -= 1;
-        i += 1;
-        continue;
-      }
-      i += 1;
-    }
-    nestedCommands.push(input.slice(bodyStart, depth === 0 ? i - 1 : i));
-    return i;
+    const grp = consumeParenGroup(input, start + 1);
+    nestedCommands.push(grp.content);
+    return grp.end;
   }
   if (ch === '`') {
     let i = start + 1;
@@ -187,6 +211,68 @@ function consumeCommandSub(input: string, start: number, nestedCommands: string[
     }
     nestedCommands.push(input.slice(start + 1, i));
     return i < input.length ? i + 1 : i;
+  }
+  return null;
+}
+
+function consumeArithmeticCommand(input: string, start: number, nestedCommands: string[]): number | null {
+  if (input[start] !== '(' || input[start + 1] !== '(') return null;
+  let depth = 2;
+  let i = start + 2;
+  const n = input.length;
+  const foundNested: string[] = [];
+  while (i < n) {
+    const c = input[i]!;
+    if (c === '\\') {
+      i += 2;
+      continue;
+    }
+    if (c === "'") {
+      i += 1;
+      while (i < n && input[i] !== "'") i += 1;
+      if (i < n) i += 1;
+      continue;
+    }
+    if (c === '"') {
+      i += 1;
+      while (i < n && input[i] !== '"') {
+        if (input[i] === '\\' && i + 1 < n) {
+          i += 2;
+          continue;
+        }
+        const subEnd = consumeCommandSub(input, i, foundNested);
+        if (subEnd !== null) {
+          i = subEnd;
+          continue;
+        }
+        i += 1;
+      }
+      if (i < n) i += 1;
+      continue;
+    }
+    const subEnd = consumeCommandSub(input, i, foundNested);
+    if (subEnd !== null) {
+      i = subEnd;
+      continue;
+    }
+    if (c === '(') {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (c === ')') {
+      if (depth > 2) {
+        depth -= 1;
+        i += 1;
+        continue;
+      }
+      if (input[i + 1] === ')') {
+        nestedCommands.push(...foundNested);
+        return i + 2;
+      }
+      return null;
+    }
+    i += 1;
   }
   return null;
 }
@@ -213,12 +299,16 @@ export function tokenizeSegments(input: string): {
 } {
   const segments: ParsedSegment[] = [];
   let nestedCommands: string[] = [];
+  let heredocs: ParsedHeredoc[] = [];
+  let hereStrings: ShellToken[] = [];
+  let processSubs: string[] = [];
   let unclosedQuote = false;
   let tokens: ShellToken[] = [];
   let redirections: ShellToken[] = [];
   let missingRedirTarget = false;
   let expectingRedirTarget = false;
   let expectingInputRedir = false;
+  let expectingHereString = false;
   let expectingHeredocDelim = false;
   let heredocStripTabs = false;
   const pendingHeredocs: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean; segIndex: number }> = [];
@@ -232,13 +322,25 @@ export function tokenizeSegments(input: string): {
       expectingRedirTarget = false;
     }
     expectingInputRedir = false;
+    expectingHereString = false;
     expectingHeredocDelim = false;
-    if (tokens.length > 0 || redirections.length > 0 || missingRedirTarget || nestedCommands.length > 0) {
+    if (
+      tokens.length > 0 ||
+      redirections.length > 0 ||
+      missingRedirTarget ||
+      nestedCommands.length > 0 ||
+      heredocs.length > 0 ||
+      hereStrings.length > 0 ||
+      processSubs.length > 0
+    ) {
       segments.push({
         tokens,
         redirections,
         missingRedirTarget,
         nestedCommands,
+        heredocs,
+        hereStrings,
+        processSubs,
         prevOp: pendingPrevOp,
         nextOp: op ?? 'end',
         subshellEnters: pendingEnters,
@@ -247,6 +349,9 @@ export function tokenizeSegments(input: string): {
       tokens = [];
       redirections = [];
       nestedCommands = [];
+      heredocs = [];
+      hereStrings = [];
+      processSubs = [];
       missingRedirTarget = false;
       pendingEnters = 0;
       pendingExits = 0;
@@ -278,6 +383,7 @@ export function tokenizeSegments(input: string): {
           const hd = pendingHeredocs.shift()!;
           const bodyStart = i;
           let bodyEnd = n;
+          let foundDelim = false;
           while (i < n) {
             const lineStart = i;
             let nl = input.indexOf('\n', i);
@@ -288,14 +394,23 @@ export function tokenizeSegments(input: string): {
             i = nl < n ? nl + 1 : n;
             if (candidate === hd.delimiter) {
               bodyEnd = lineStart;
+              foundDelim = true;
               break;
             }
           }
+          if (!foundDelim) {
+            i = bodyStart;
+            break;
+          }
+          const bodyText = input.slice(bodyStart, bodyEnd);
+          const owner = segments[hd.segIndex] ?? segments[segments.length - 1];
+          if (owner) {
+            owner.heredocs.push({ body: bodyText, quoted: hd.quoted });
+          }
           if (!hd.quoted && bodyEnd > bodyStart) {
             const bodyNested: string[] = [];
-            extractCommandSubsFromText(input.slice(bodyStart, bodyEnd), bodyNested);
+            extractCommandSubsFromText(bodyText, bodyNested);
             if (bodyNested.length > 0) {
-              const owner = segments[hd.segIndex] ?? segments[segments.length - 1];
               if (owner) {
                 owner.nestedCommands.push(...bodyNested);
               } else {
@@ -304,6 +419,9 @@ export function tokenizeSegments(input: string): {
                   redirections: [],
                   missingRedirTarget: false,
                   nestedCommands: bodyNested,
+                  heredocs: [],
+                  hereStrings: [],
+                  processSubs: [],
                   prevOp: ';',
                   nextOp: ';',
                   subshellEnters: 0,
@@ -317,6 +435,13 @@ export function tokenizeSegments(input: string): {
       continue;
     }
     if (ch === '(') {
+      if (input[i + 1] === '(') {
+        const arithEnd = consumeArithmeticCommand(input, i, nestedCommands);
+        if (arithEnd !== null) {
+          i = arithEnd;
+          continue;
+        }
+      }
       flushSegment();
       pendingEnters += 1;
       i += 1;
@@ -352,30 +477,49 @@ export function tokenizeSegments(input: string): {
       continue;
     }
     if (ch === '<') {
+      if (input[i + 1] === '(') {
+        const grp = consumeParenGroup(input, i + 1);
+        nestedCommands.push(grp.content);
+        processSubs.push(grp.content);
+        i = grp.end;
+        continue;
+      }
       if (input[i + 1] === '>') {
         expectingRedirTarget = true;
         i += 2;
-      } else if (input[i + 1] === '<' && input[i + 2] !== '<') {
+      } else if (input[i + 1] === '<' && input[i + 2] === '<') {
+        expectingHereString = true;
+        i += 3;
+      } else if (input[i + 1] === '<') {
         expectingHeredocDelim = true;
         heredocStripTabs = input[i + 2] === '-';
         i += heredocStripTabs ? 3 : 2;
       } else {
         expectingInputRedir = true;
-        i += input[i + 1] === '<' && input[i + 2] === '<' ? 3 : 1;
+        i += 1;
       }
       continue;
     }
     if (ch === '>' || (ch >= '0' && ch <= '9' && (input[i + 1] === '>' || input[i + 1] === '<'))) {
       const hasFd = ch !== '>';
       const opIdx = hasFd ? i + 1 : i;
+      if (!hasFd && input[opIdx + 1] === '(') {
+        const grp = consumeParenGroup(input, opIdx + 1);
+        nestedCommands.push(grp.content);
+        i = grp.end;
+        continue;
+      }
       if (input[opIdx] === '<') {
-        if (input[opIdx + 1] === '<' && input[opIdx + 2] !== '<') {
+        if (input[opIdx + 1] === '<' && input[opIdx + 2] === '<') {
+          expectingHereString = true;
+          i = opIdx + 3;
+        } else if (input[opIdx + 1] === '<') {
           expectingHeredocDelim = true;
           heredocStripTabs = input[opIdx + 2] === '-';
           i = opIdx + (heredocStripTabs ? 3 : 2);
         } else {
           expectingInputRedir = true;
-          i = opIdx + (input[opIdx + 1] === '<' && input[opIdx + 2] === '<' ? 3 : 1);
+          i = opIdx + 1;
         }
         continue;
       }
@@ -398,6 +542,37 @@ export function tokenizeSegments(input: string): {
     while (i < n) {
       const c = input[i]!;
       if (' \t\r\n;|&<>()'.includes(c)) break;
+      if (c === '$' && input[i + 1] === "'") {
+        quoted = true;
+        i += 2;
+        while (i < n && input[i] !== "'") {
+          if (input[i] === '\\' && i + 1 < n) {
+            const esc = input[i + 1]!;
+            if (esc === 'n') {
+              value += '\n';
+              i += 2;
+            } else if (esc === 'r') {
+              value += '\r';
+              i += 2;
+            } else if (esc === 't') {
+              value += '\t';
+              i += 2;
+            } else if (esc === 'x' && i + 3 < n && /^[0-9a-fA-F]{2}$/.test(input.slice(i + 2, i + 4))) {
+              value += String.fromCharCode(Number.parseInt(input.slice(i + 2, i + 4), 16));
+              i += 4;
+            } else {
+              value += esc;
+              i += 2;
+            }
+            continue;
+          }
+          value += input[i]!;
+          i += 1;
+        }
+        if (i >= n) unclosedQuote = true;
+        else i += 1;
+        continue;
+      }
       if (c === "'") {
         quoted = true;
         i += 1;
@@ -471,6 +646,9 @@ export function tokenizeSegments(input: string): {
           segIndex: segments.length,
         });
       }
+    } else if (expectingHereString) {
+      hereStrings.push(tok);
+      expectingHereString = false;
     } else if (expectingInputRedir) {
       expectingInputRedir = false;
     } else {

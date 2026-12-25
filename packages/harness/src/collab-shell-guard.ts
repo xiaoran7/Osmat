@@ -15,6 +15,7 @@ import {
   tokenizeSegments,
   unwrapCommand,
   type CwdState,
+  type ParsedSegment,
 } from './collab-shell-tokenizer.js';
 import {
   extractWindowsCdTarget,
@@ -127,8 +128,7 @@ function inspectCommandMutation(cmd: string, args: ShellToken[], viaXargs: boole
     const evalArgs = args[0]?.value === '--' ? args.slice(1) : args;
     if (evalArgs.length === 0) return NO_MUTATION;
     const script = evalArgs.map((t) => t.value).join(' ');
-    const hasDynamic =
-      viaXargs || evalArgs.some((t) => t.dynamic && (!t.quoted || /^\s*\$/.test(t.value)));
+    const hasDynamic = viaXargs || evalArgs.some((t) => t.dynamic);
     if (hasDynamic) {
       return {
         ...makeMutation('inline_eval', [], 'eval uses dynamic script expansion.'),
@@ -314,6 +314,74 @@ function validateScopedTargets(
   return { blocked: false };
 }
 
+function extractStaticStdoutScripts(seg: ParsedSegment | undefined): { scripts: string[]; opaque: boolean } {
+  if (!seg) return { scripts: [], opaque: true };
+  const up = unwrapCommand(seg.tokens);
+  if (!up) return { scripts: [], opaque: true };
+  if (up.cmd === 'cat') {
+    const hasFileArg = up.args.some((t) => t.value !== '-' && !t.value.startsWith('-'));
+    const scripts = [...seg.heredocs.map((h) => h.body), ...seg.hereStrings.map((t) => t.value)];
+    const opaque = hasFileArg || scripts.length === 0 || seg.hereStrings.some((t) => t.dynamic);
+    return { scripts, opaque };
+  }
+  if (up.cmd === 'echo') {
+    let idx = 0;
+    while (idx < up.args.length && /^-[neE]+$/.test(up.args[idx]!.value)) idx += 1;
+    const rest = up.args.slice(idx);
+    return { scripts: [rest.map((t) => t.value).join(' ')], opaque: rest.some((t) => t.dynamic) };
+  }
+  if (up.cmd === 'printf') {
+    const rest = up.args[0]?.value === '--' ? up.args.slice(1) : up.args;
+    if (rest.length === 0) return { scripts: [], opaque: false };
+    const opaque = rest.some((t) => t.dynamic);
+    if (rest.length >= 2 && /^%s(?:\\n|\n)?$/.test(rest[0]!.value)) {
+      return { scripts: [rest.slice(1).map((t) => t.value).join('\n')], opaque };
+    }
+    return { scripts: [rest.map((t) => t.value).join(' ')], opaque };
+  }
+  return { scripts: [], opaque: true };
+}
+
+function collectShellStdinScripts(
+  seg: ParsedSegment,
+  prevSeg: ParsedSegment | undefined,
+  cmd: string,
+  hasInlineScript: boolean,
+): { scripts: string[]; opaque: boolean } {
+  const isShell = SHELL_INTERPRETERS.has(cmd);
+  const isSource = cmd === 'source' || cmd === '.';
+  if (!isShell && !isSource) return { scripts: [], opaque: false };
+
+  const scripts: string[] = [];
+  let opaque = false;
+
+  if (isShell && !hasInlineScript) {
+    for (const hd of seg.heredocs) scripts.push(hd.body);
+    for (const hs of seg.hereStrings) {
+      scripts.push(hs.value);
+      if (hs.dynamic) opaque = true;
+    }
+    if (seg.prevOp === '|') {
+      const piped = extractStaticStdoutScripts(prevSeg);
+      scripts.push(...piped.scripts);
+      if (piped.opaque) opaque = true;
+    }
+  }
+
+  for (const ps of seg.processSubs) {
+    const subTok = tokenizeSegments(ps);
+    if (subTok.unclosedQuote || subTok.segments.length !== 1) {
+      opaque = true;
+    } else {
+      const extracted = extractStaticStdoutScripts(subTok.segments[0]);
+      scripts.push(...extracted.scripts);
+      if (extracted.opaque) opaque = true;
+    }
+  }
+
+  return { scripts, opaque };
+}
+
 export function detectGitPolicyGuard(command: string, mode: CollabDispatchMode, depth = 0): ShellGuardResult {
   if (depth > MAX_NESTED_DEPTH) {
     return {
@@ -332,7 +400,8 @@ export function detectGitPolicyGuard(command: string, mode: CollabDispatchMode, 
       reason: 'Shell command contains unclosed quotes and was blocked fail-closed.',
     };
   }
-  for (const seg of segments) {
+  for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
+    const seg = segments[segIdx]!;
     for (const sub of seg.nestedCommands) {
       const nested = detectGitPolicyGuard(sub, mode, depth + 1);
       if (nested.blocked) return nested;
@@ -348,6 +417,19 @@ export function detectGitPolicyGuard(command: string, mode: CollabDispatchMode, 
     if (inspection.nestedScript !== undefined) {
       const nested = detectGitPolicyGuard(inspection.nestedScript, mode, depth + 1);
       if (nested.blocked) return nested;
+    }
+    const stdinScripts = collectShellStdinScripts(seg, segments[segIdx - 1], unwrapped.cmd, inspection.nestedScript !== undefined);
+    for (const script of stdinScripts.scripts) {
+      const nested = detectGitPolicyGuard(script, mode, depth + 1);
+      if (nested.blocked) return nested;
+    }
+    if (stdinScripts.opaque) {
+      return {
+        blocked: true,
+        code: 'DESTRUCTIVE_GIT_BLOCKED',
+        matchedRule: 'unverifiable_shell_stdin',
+        reason: 'Shell interpreter reads unverifiable script content from stdin or process substitution and was blocked fail-closed.',
+      };
     }
   }
   return { blocked: false };
@@ -392,7 +474,8 @@ export function detectShellMutationGuard(
     cwdConditional: boolean;
   }> = [];
 
-  for (const seg of segments) {
+  for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
+    const seg = segments[segIdx]!;
     for (let e = 0; e < seg.subshellExits; e += 1) {
       const parent = subshellStack.pop();
       if (parent) {
@@ -543,6 +626,27 @@ export function detectShellMutationGuard(
       );
       if (nested.blocked) return nested;
       if (!inspection.mutating) continue;
+    }
+
+    const stdinScripts = collectShellStdinScripts(seg, segments[segIdx - 1], unwrapped.cmd, inspection.nestedScript !== undefined);
+    for (const script of stdinScripts.scripts) {
+      const nested = detectShellMutationGuard(
+        script,
+        mode,
+        writeScope,
+        evaluateScope,
+        depth + 1,
+        segCwd.invalid ? '..' : segCwd.prefix,
+      );
+      if (nested.blocked) return nested;
+    }
+    if (stdinScripts.opaque) {
+      return {
+        blocked: true,
+        code: mode === 'readonly' ? 'READONLY_MODE' : 'OUT_OF_SCOPE',
+        matchedRule: 'unverifiable_shell_stdin',
+        reason: 'Shell interpreter reads unverifiable script content from stdin or process substitution and was blocked fail-closed.',
+      };
     }
 
     if (!inspection.mutating) continue;

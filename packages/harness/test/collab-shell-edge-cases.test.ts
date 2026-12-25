@@ -41,9 +41,22 @@ describe('collab shell & git guard edge cases (eval, heredoc, case in command su
     expect(oosTouch.blocked).toBe(true);
     expect(oosTouch.code).toBe('OUT_OF_SCOPE');
 
-    // Dynamic eval fails closed in readonly and scoped_shared
-    expect(detectDestructiveGitCommand('eval "$DYNAMIC_CMD"', 'readonly').blocked).toBe(true);
-    expect(detectDestructiveGitCommand('eval "$DYNAMIC_CMD"', 'scoped_shared', srcScope).blocked).toBe(true);
+    // Dynamic eval fails closed in readonly and scoped_shared (including non-leading variable expansion)
+    for (const cmd of ['eval "$DYNAMIC_CMD"', 'eval "true; $CMD"']) {
+      expect(detectDestructiveGitCommand(cmd, 'readonly').blocked, `readonly: ${cmd}`).toBe(true);
+      expect(detectDestructiveGitCommand(cmd, 'readonly').code, `readonly: ${cmd}`).toBe('READONLY_MODE');
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope).blocked, `scoped: ${cmd}`).toBe(true);
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope).code, `scoped: ${cmd}`).toBe('OUT_OF_SCOPE');
+    }
+
+    // ANSI-C quoted eval decodes cleanly and blocks git mutations across modes
+    for (const cmd of ["eval $'git push origin main'", "eval $'\\x67it push origin main'"]) {
+      expect(detectDestructiveGitCommand(cmd, 'isolated_worktree').code, `wt: ${cmd}`).toBe('DESTRUCTIVE_GIT_BLOCKED');
+      expect(detectDestructiveGitCommand(cmd, 'readonly').code, `ro: ${cmd}`).toBe('DESTRUCTIVE_GIT_BLOCKED');
+    }
+    expect(detectDestructiveGitCommand("eval $'git reset --hard'", 'scoped_shared', srcScope).code).toBe(
+      'DESTRUCTIVE_GIT_BLOCKED',
+    );
 
     // Legitimate safe eval commands remain allowed
     expect(detectDestructiveGitCommand('eval "echo hello"', 'readonly').blocked).toBe(false);
@@ -120,5 +133,94 @@ describe('collab shell & git guard edge cases (eval, heredoc, case in command su
       false,
     );
     expect(detectDestructiveGitCommand('echo $(echo case) && touch src/ok.ts', 'scoped_shared', srcScope).blocked).toBe(false);
+  });
+
+  it('inspects nested case and argument-position esac inside quoted command substitutions', () => {
+    for (const cmd of [
+      'echo "$(echo $(case x in a) echo ok ;; esac) && git push origin main)"',
+      'echo "$( (case x in a) echo ok ;; esac) && git push origin main)"',
+      'echo "$(case b in a) echo esac ;; b) git push origin main ;; esac)"',
+    ]) {
+      const wt = detectDestructiveGitCommand(cmd, 'isolated_worktree');
+      expect(wt.blocked, `isolated_worktree: ${cmd}`).toBe(true);
+      expect(wt.code, `isolated_worktree: ${cmd}`).toBe('DESTRUCTIVE_GIT_BLOCKED');
+
+      const ro = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(ro.blocked, `readonly: ${cmd}`).toBe(true);
+      expect(ro.code, `readonly: ${cmd}`).toBe('DESTRUCTIVE_GIT_BLOCKED');
+    }
+
+    for (const cmd of [
+      'echo "$(echo $(case x in a) echo ok ;; esac) && touch packages/protocol/pwn.ts)"',
+      'echo "$( (case x in a) echo ok ;; esac) && touch packages/protocol/pwn.ts)"',
+      'echo "$(case b in a) echo esac ;; b) touch packages/protocol/pwn.ts ;; esac)"',
+    ]) {
+      const scoped = detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope);
+      expect(scoped.blocked, `scoped_shared: ${cmd}`).toBe(true);
+      expect(scoped.code, `scoped_shared: ${cmd}`).toBe('OUT_OF_SCOPE');
+
+      const ro = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(ro.blocked, `readonly: ${cmd}`).toBe(true);
+      expect(ro.code, `readonly: ${cmd}`).toBe('READONLY_MODE');
+    }
+
+    // Safe nested case and argument-position esac remain allowed
+    expect(
+      detectDestructiveGitCommand('echo "$(case b in a) echo esac ;; b) echo ok ;; esac)"', 'isolated_worktree').blocked,
+    ).toBe(false);
+    expect(
+      detectDestructiveGitCommand('echo "$(echo $(case x in a) echo ok ;; esac) && echo done)"', 'readonly').blocked,
+    ).toBe(false);
+  });
+
+  it('recursively inspects shell interpreters reading scripts from heredoc, here-string, pipe, or process substitution, and ignores << in ((...))', () => {
+    // Git push via shell stdin / pipe / process substitution / arithmetic shift / unterminated heredoc
+    for (const cmd of [
+      "bash <<'EOF'\ngit push origin main\nEOF",
+      "cat <<'EOF' | bash\ngit push origin main\nEOF",
+      'cat <<EOF | bash\ngit push origin main\nEOF',
+      'bash <<< "git push origin main"',
+      'echo "git push origin main" | bash',
+      'source <(echo git push origin main)',
+      '. <(echo git push origin main)',
+      '((x=1<<2))\ngit push origin main',
+      'cat <<EOF\ngit push origin main',
+    ]) {
+      const wt = detectDestructiveGitCommand(cmd, 'isolated_worktree');
+      expect(wt.blocked, `isolated_worktree: ${cmd}`).toBe(true);
+      expect(wt.code, `isolated_worktree: ${cmd}`).toBe('DESTRUCTIVE_GIT_BLOCKED');
+
+      const ro = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(ro.blocked, `readonly: ${cmd}`).toBe(true);
+      expect(ro.code, `readonly: ${cmd}`).toBe('DESTRUCTIVE_GIT_BLOCKED');
+    }
+
+    // Shell heredoc mutations blocked in scoped_shared and readonly
+    const scopedHeredoc = 'sh <<EOF\ntouch packages/protocol/pwn.ts\nEOF';
+    expect(detectDestructiveGitCommand(scopedHeredoc, 'scoped_shared', srcScope).blocked).toBe(true);
+    expect(detectDestructiveGitCommand(scopedHeredoc, 'scoped_shared', srcScope).code).toBe('OUT_OF_SCOPE');
+
+    const roHeredoc = 'sh <<EOF\ntouch src/pwn.ts\nEOF';
+    expect(detectDestructiveGitCommand(roHeredoc, 'readonly').blocked).toBe(true);
+    expect(detectDestructiveGitCommand(roHeredoc, 'readonly').code).toBe('READONLY_MODE');
+
+    // Opaque / dynamic stdin or process substitution into shell interpreter fails closed
+    for (const cmd of ['cat script.sh | bash', 'source <(cat script.sh)', 'echo "$CMD" | bash']) {
+      expect(detectDestructiveGitCommand(cmd, 'isolated_worktree').blocked, `wt: ${cmd}`).toBe(true);
+      expect(detectDestructiveGitCommand(cmd, 'readonly').blocked, `ro: ${cmd}`).toBe(true);
+    }
+
+    // Safe read-only scripts via heredoc, here-string, pipe, process substitution, and arithmetic shift remain allowed
+    for (const cmd of [
+      "bash <<'EOF'\necho ok\nEOF",
+      "cat <<'EOF' | bash\necho ok\nEOF",
+      'bash <<< "echo ok"',
+      'echo "echo ok" | bash',
+      'source <(echo "echo ok")',
+      '((x=1<<2))\necho ok',
+    ]) {
+      expect(detectDestructiveGitCommand(cmd, 'isolated_worktree').blocked, `wt: ${cmd}`).toBe(false);
+      expect(detectDestructiveGitCommand(cmd, 'readonly').blocked, `ro: ${cmd}`).toBe(false);
+    }
   });
 });
