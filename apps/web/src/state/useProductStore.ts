@@ -26,12 +26,13 @@ import { useSessionSearchJump } from './useSessionSearchJump';
 import { clearBootstrapSwrSnapshot, getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './productAndroidBridge';
 import {
   DEFAULT_BUILTIN_AGENTS, DEFAULT_HOST_CAPABILITIES, DEFAULT_PRODUCT_SETTINGS,
-  branchProductSession, compileProductPrompt, createProductSession, deleteProductSession,
+  compileProductPrompt, createProductSession, deleteProductSession,
   exportProductSessionMarkdown, fetchProductBootstrap, fetchProductSession, getActiveConnectionInfo,
   getStoredGatewayBaseUrl, readCachedProductBootstrap, resolveHubApiUrl,
   rollbackProductCheckpoint, setStoredGatewayBaseUrl, sortSessionsList,
   updateProductSession, updateProductSettings,
 } from './productApiClient';
+import { runGuardedBranchFromEntry } from './productBranchSwitcher';
 import { abortActiveProductRun, fetchActiveProductRuns } from './productSseClient';
 import { useProductRunActions, type SendPromptOptions } from './productRunActions';
 import {
@@ -157,6 +158,7 @@ export function useProductStore(options?: {
   const bootstrappedOnceRef = useRef<boolean>(false);
   const promptCompileSeqRef = useRef<number>(0);
   const selectSessionSeqRef = useRef<number>(0);
+  const gatewayScopeSeqRef = useRef<number>(0);
   const bootstrapSeqRef = useRef<number>(0);
   const settingsRef = useRef<ProductSettingsState>(DEFAULT_PRODUCT_SETTINGS);
   const workspaceExplicitlyClearedRef = useRef<boolean>(false);
@@ -411,6 +413,7 @@ export function useProductStore(options?: {
     selectSessionAbortRef.current?.abort();
     selectSessionAbortRef.current = null;
     selectSessionSeqRef.current += 1;
+    gatewayScopeSeqRef.current += 1;
     setStoredGatewayBaseUrl(url);
     clearBootstrapSwrSnapshot();
     setGatewayBaseUrl(getStoredGatewayBaseUrl());
@@ -698,10 +701,15 @@ export function useProductStore(options?: {
     pushToast('已删除该对话');
   }, [connectionMode, pushToast, setActiveSessionId, setPendingRestoreSessionId]);
   const branchFromEntry = useCallback(async (sessionId: string, entryId: string) => {
-    const branched = await branchProductSession(sessionId, entryId, sessionsRef.current.find((s) => s.sessionId === sessionId));
-    if (!branched) { pushToast('无法从此处创建分支'); return; }
-    setSessions((prev) => sortSessionsList([branched, ...prev.filter((s) => s.sessionId !== branched.sessionId)]));
-    setActiveSessionId(branched.sessionId); setActivePageState('chat'); pushToast('已创建分支对话');
+    await runGuardedBranchFromEntry({
+      sessionId, entryId, sessionsRef, activeSessionIdRef, selectSessionSeqRef, gatewayScopeSeqRef,
+      captureGatewayScope: () => ({
+        scopeKey: resolveBootstrapSwrScopeKey(),
+        scopeEpoch: getBootstrapSwrScopeEpoch(),
+        gatewayBaseUrl: getStoredGatewayBaseUrl(),
+      }),
+      setSessions, setActiveSessionId, setActivePageState, pushToast,
+    });
   }, [pushToast, setActiveSessionId]);
   const exportSessionMarkdown = useCallback(async (sessionId: string) => {
     const out = await exportProductSessionMarkdown(sessionId, sessionsRef.current.find((s) => s.sessionId === sessionId));

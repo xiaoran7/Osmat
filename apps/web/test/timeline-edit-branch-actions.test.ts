@@ -108,7 +108,8 @@ import type { PersistentChatSession, SessionTreeEntry } from '@osmat/protocol';
 import { OsmatRemoteTimeline } from '../src/components/OsmatRemoteTimeline';
 import { MessageActionRow, MessageMoreMenu } from '../src/components/TimelineMessageActions';
 import { I18nProvider } from '../src/i18n/messages';
-import type { OsmatProductStore } from '../src/types/product';
+import { useProductRunActions } from '../src/state/productRunActions';
+import type { ActiveStreamingRun, OsmatProductStore } from '../src/types/product';
 
 function createHarness(): HookHarness {
   return { states: [], refs: [], memos: [], stateIdx: 0, refIdx: 0, memoIdx: 0, effects: [], effectIdx: 0 };
@@ -179,9 +180,9 @@ function makeStore(overrides: Partial<OsmatProductStore> & { sessionId?: string;
     addQuote: vi.fn(),
     branchFromEntry: vi.fn().mockResolvedValue(undefined),
     switchSessionBranchLeaf: vi.fn().mockResolvedValue(undefined),
-    editUserEntryAndRerun: vi.fn().mockResolvedValue(undefined),
-    regenerateFromEntry: vi.fn().mockResolvedValue(undefined),
-    retryLastTurn: vi.fn().mockResolvedValue(undefined),
+    editUserEntryAndRerun: vi.fn().mockResolvedValue(true),
+    regenerateFromEntry: vi.fn().mockResolvedValue(true),
+    retryLastTurn: vi.fn().mockResolvedValue(true),
     ...overrides,
   } as unknown as OsmatProductStore;
 }
@@ -279,8 +280,8 @@ describe('TimelineMessageActions Edit & Branch wiring', () => {
     }
   });
 
-  it('opens inline editor on Edit click, submits editUserEntryAndRerun on Ctrl/Cmd+Enter, cancels on Escape, and clears on thread switch', () => {
-    const editUserEntryAndRerun = vi.fn().mockResolvedValue(undefined);
+  it('opens inline editor on Edit click, submits editUserEntryAndRerun on Ctrl/Cmd+Enter, cancels on Escape, and clears on thread switch', async () => {
+    const editUserEntryAndRerun = vi.fn().mockResolvedValue(undefined) as unknown as OsmatProductStore['editUserEntryAndRerun'];
     const branchFromEntry = vi.fn().mockResolvedValue(undefined);
     const store1 = makeStore({ sessionId: 'sess-1', editUserEntryAndRerun, branchFromEntry });
     const chatPrefs = { showReasoning: false, showToolActivity: true, mergeAdjacentTools: true, showTimestamps: false, suggestedReplies: false };
@@ -344,6 +345,8 @@ describe('TimelineMessageActions Edit & Branch wiring', () => {
     });
     expect(ctrlPrevent).toHaveBeenCalledTimes(1);
     expect(editUserEntryAndRerun).toHaveBeenCalledWith('u1', 'Edited via Ctrl');
+    await Promise.resolve();
+    await Promise.resolve();
     const treeAfterCtrl = renderWithHarness(OsmatRemoteTimeline, { store: store1, isMobile: false, chatPrefs }, h);
     expect(collectElements(treeAfterCtrl, 'textarea')).toHaveLength(0);
 
@@ -361,6 +364,8 @@ describe('TimelineMessageActions Edit & Branch wiring', () => {
       preventDefault: vi.fn(),
     });
     expect(editUserEntryAndRerun).toHaveBeenCalledWith('u1', 'Edited via Cmd');
+    await Promise.resolve();
+    await Promise.resolve();
 
     // Open Edit and switch active thread mid-edit -> clears editingEntryId cleanly
     userRowProps.onEditResend?.('u1', 'Original prompt');
@@ -405,5 +410,150 @@ describe('TimelineMessageActions Edit & Branch wiring', () => {
     menuProps.branch?.();
     expect(onBranchEntry).toHaveBeenCalledWith('u-compact');
     unmountHarness(h);
+  });
+
+  it('aligns timeline rerun controls to global streamingRun and preserves inline edit draft with toast feedback when locked', async () => {
+    const entriesB = makeEntries('b_');
+    const sessionB = {
+      sessionId: 'sess-b',
+      title: 'Session B',
+      pinned: false,
+      archived: false,
+      modelId: 'm1',
+      harnessMode: 'auto',
+      executionPlane: 'cloud-hub',
+      createdAt: '2026-12-24T00:00:00Z',
+      updatedAt: '2026-12-24T00:01:05Z',
+      entries: entriesB,
+      activeLeafId: 'b_a1',
+      todos: [],
+    } as unknown as PersistentChatSession;
+    const activeRunA: ActiveStreamingRun = {
+      runId: 'run-a',
+      sessionId: 'sess-a',
+      startedAtMs: Date.now(),
+      thinkingText: '',
+      assistantText: 'Streaming in A...',
+      activeTools: [],
+      todos: [],
+    };
+    const pushToast = vi.fn();
+    const sendPromptMock = vi.fn().mockResolvedValue(true);
+    const streamingRunRef = { current: activeRunA as ActiveStreamingRun | null };
+    const startingRunRef = { current: false };
+    const actionsHarness = createHarness();
+    const runActions = renderWithHarness(
+      () =>
+        useProductRunActions({
+          connectionMode: 'server-hub',
+          settings: {} as never,
+          hostCapabilities: {} as never,
+          models: [],
+          selectedWorkspacePath: '',
+          selectedAgentId: 'osmat',
+          strengthProfile: 'auto',
+          selectedModelId: 'm1',
+          harnessMode: 'auto',
+          executionPlane: 'cloud-hub',
+          effortLevel: '',
+          quotesByScopeRef: { current: {} },
+          imagesByScopeRef: { current: {} },
+          clearQuotes: vi.fn(),
+          clearImageAttachments: vi.fn(),
+          pendingApproval: null,
+          setPendingApproval: vi.fn(),
+          setActivePageState: vi.fn(),
+          setSessions: vi.fn(),
+          setStreamingRun: vi.fn(),
+          setLastRunAborted: vi.fn(),
+          setQueuedBySession: vi.fn(),
+          setCheckpoints: vi.fn(),
+          setCompiledPrompt: vi.fn(),
+          setActiveSessionId: vi.fn(),
+          enqueuePrompt: vi.fn(),
+          removeQueuedPrompt: vi.fn(),
+          pushToast,
+          refreshAgentHub: vi.fn().mockResolvedValue(undefined),
+          refreshBootstrap: vi.fn().mockResolvedValue(undefined),
+          activeSessionIdRef: { current: 'sess-b' },
+          sessionsRef: { current: [sessionB] },
+          streamingRunRef,
+          queuedBySessionRef: { current: {} },
+          runAbortRef: { current: null },
+          manualAbortedRef: { current: false },
+          startingRunRef,
+          runEpochRef: { current: 1 },
+          activeRunSettledRef: { current: null },
+          deletedSessionIdsRef: { current: new Set() },
+          sendPromptRef: { current: sendPromptMock },
+        }),
+      {},
+      actionsHarness,
+    ) as ReturnType<typeof useProductRunActions>;
+
+    const chatPrefs = { showReasoning: false, showToolActivity: true, mergeAdjacentTools: true, showTimestamps: false, suggestedReplies: false };
+    const timelineHarness = createHarness();
+    const makeCrossStore = (streamingRun: ActiveStreamingRun | null) =>
+      makeStore({
+        sessionId: 'sess-b',
+        entries: entriesB,
+        streamingRun,
+        editUserEntryAndRerun: runActions.editUserEntryAndRerun,
+        regenerateFromEntry: runActions.regenerateFromEntry,
+        retryLastTurn: runActions.retryLastTurn,
+      });
+
+    // Open inline editor while idle first, then session A starts streaming
+    const idleTree = renderWithHarness(OsmatRemoteTimeline, { store: makeCrossStore(null), isMobile: false, chatPrefs }, timelineHarness);
+    const userRow = collectElements(idleTree, MessageActionRow)[0]!;
+    (userRow.props as { onEditResend: (id: string, text: string) => void }).onEditResend('b_u1', 'Original prompt');
+    let editTree = renderWithHarness(OsmatRemoteTimeline, { store: makeCrossStore(null), isMobile: false, chatPrefs }, timelineHarness);
+    (collectElements(editTree, 'textarea')[0]!.props as { onChange: (e: { target: { value: string } }) => void }).onChange({
+      target: { value: 'Draft edited while A runs' },
+    });
+
+    // Re-render while session A is streaming: buttons disabled, shortcut blocked, race click preserves editor + draft
+    editTree = renderWithHarness(OsmatRemoteTimeline, { store: makeCrossStore(activeRunA), isMobile: false, chatPrefs }, timelineHarness);
+    const asstRowWhileLocked = collectElements(editTree, MessageActionRow)[0]!;
+    expect((asstRowWhileLocked.props as { retryDisabled?: boolean }).retryDisabled).toBe(true);
+    const saveBtn = collectElements(editTree, 'button').find(
+      (b) => (b.props as { children?: unknown }).children === '保存并重发',
+    )!;
+    expect((saveBtn.props as { disabled?: boolean }).disabled).toBe(true);
+
+    // Race window: direct click on Save & Resend while global lock is active
+    (saveBtn.props as { onClick: () => void }).onClick();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sendPromptMock).not.toHaveBeenCalled();
+    expect(pushToast).toHaveBeenCalledWith('当前已有对话正在运行，请稍候或先中止');
+
+    // Inline editor must remain open with the user's draft intact
+    const treeStillEditing = renderWithHarness(OsmatRemoteTimeline, { store: makeCrossStore(activeRunA), isMobile: false, chatPrefs }, timelineHarness);
+    const preservedTa = collectElements(treeStillEditing, 'textarea')[0];
+    expect(preservedTa).toBeDefined();
+    expect((preservedTa!.props as { value: string }).value).toBe('Draft edited while A runs');
+
+    // Regenerate & retryLastTurn also return false + toast while locked
+    expect(await runActions.regenerateFromEntry('b_a1')).toBe(false);
+    expect(await runActions.retryLastTurn()).toBe(false);
+    expect(sendPromptMock).not.toHaveBeenCalled();
+
+    // Once session A finishes, Save & Resend succeeds and closes the inline editor
+    streamingRunRef.current = null;
+    const unlockedTree = renderWithHarness(OsmatRemoteTimeline, { store: makeCrossStore(null), isMobile: false, chatPrefs }, timelineHarness);
+    const unlockedSaveBtn = collectElements(unlockedTree, 'button').find(
+      (b) => (b.props as { children?: unknown }).children === '保存并重发',
+    )!;
+    expect((unlockedSaveBtn.props as { disabled?: boolean }).disabled).toBe(false);
+    (unlockedSaveBtn.props as { onClick: () => void }).onClick();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sendPromptMock).toHaveBeenCalledWith('Draft edited while A runs', 'sess-b', { branchParentId: null });
+    const treeClosed = renderWithHarness(OsmatRemoteTimeline, { store: makeCrossStore(null), isMobile: false, chatPrefs }, timelineHarness);
+    expect(collectElements(treeClosed, 'textarea')).toHaveLength(0);
+
+    unmountHarness(timelineHarness);
+    unmountHarness(actionsHarness);
   });
 });

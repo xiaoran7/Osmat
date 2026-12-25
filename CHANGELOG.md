@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复跨会话流式输出期间时间线编辑重发静默丢稿及异步分支劫持会话/跨网关串台问题：`OsmatRemoteTimeline` 保留单会话 `isStreamingSession` 用于历史块缓存与流式视图，同时派生全局运行态 `isAnySessionStreaming = store.streamingRun !== null` 统一控制保存重发、重试与重新生成按钮禁用态，并在内联编辑提交时等待 `editUserEntryAndRerun` 返回非 `false` 后再关闭编辑框；`productRunActions` 与 `types/product.ts` 将 `editUserEntryAndRerun`、`regenerateFromEntry` 与 `retryLastTurn` 返回契约升级为 `Promise<boolean>`，命中全局运行锁时弹出明确提示并返回 `false`；抽离 `evaluateBranchCompletion` / `runGuardedBranchFromEntry`（`productBranchSwitcher.ts`）接入 `useProductStore.branchFromEntry` 与 `saveGatewayBaseUrl` 网关作用域代次，在途分支跨网关响应静默丢弃、同网关切会话后仅合并入列表而不覆盖 `activeSessionId`，并补齐跨模块 Vitest 回归测试（`timeline-edit-branch-actions.test.ts`、`branch-navigation-gateway-guards.test.ts`）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
