@@ -17,7 +17,7 @@ import type {
   MagpieUsageRequestRow,
   PublicMagpiePluginConfig,
 } from '@osmat/protocol';
-import { normalizeQuotaWindow, resolveUsageTotalTokens } from '@osmat/plugins';
+import { normalizeQuotaWindow, normalizeRequestRow, resolveUsageTotalTokens } from '@osmat/plugins';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
 
 export interface MagpieRequestOptions {
@@ -230,25 +230,7 @@ function normalizeRequestRows(raw: unknown): MagpieUsageRequestRow[] {
     : Array.isArray(obj.items) ? obj.items
     : Array.isArray(obj.requests) ? obj.requests
     : Array.isArray(obj.data) ? obj.data : [];
-  return arr.map((item, idx) => {
-    const o = asObj(item);
-    const routeId = o.route_id !== undefined && o.route_id !== null ? String(o.route_id) : '';
-    return {
-      id: String(o.id ?? o.request_id ?? (routeId || `req_${idx}`)),
-      timestamp: String(o.timestamp ?? o.created_at ?? o.ts ?? o.t ?? ''),
-      model: String(o.model_name ?? o.model ?? o.served ?? o.req ?? o.resolved_model ?? 'unknown'),
-      provider: typeof o.providerName === 'string' ? o.providerName : typeof o.provider === 'string' ? o.provider : undefined,
-      account: typeof o.account === 'string' ? o.account : typeof o.agentName === 'string' ? o.agentName : typeof o.agent === 'string' ? o.agent : undefined,
-      status: typeof o.status === 'number' ? o.status : typeof o.status_code === 'number' ? o.status_code : undefined,
-      inputTokens: asNum(o.inputTokens ?? o.input_tokens ?? o.prompt_tokens ?? o.in),
-      outputTokens: asNum(o.outputTokens ?? o.output_tokens ?? o.completion_tokens ?? o.out),
-      cacheReadTokens: asOptNum(o.cacheReadTokens ?? o.cache_read_tokens ?? o.cache_read),
-      costUsd: asOptNum(o.costUsd ?? o.cost_usd ?? o.cost),
-      latencyMs: asOptNum(o.latencyMs ?? o.latency_ms ?? o.ms),
-      ttftMs: asOptNum(o.ttftMs ?? o.ttft_ms),
-      error: typeof o.error === 'string' ? o.error : undefined,
-    };
-  });
+  return arr.map((item, idx) => normalizeRequestRow(item, idx));
 }
 
 function normalizeTrace(raw: unknown): MagpieTraceEntry[] {

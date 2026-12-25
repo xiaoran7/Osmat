@@ -87,6 +87,8 @@
 
 - 修复多工作区共享全局 MCP 配置禁用/轮换凭据后的会话与子进程泄漏及首字母大写 HTTP 请求头重复触发 415 的问题：`apps/server/src/mcp-pool.ts` 在 `scopeSignatures` 中按 `baseFile` 拆分追踪 `baseSigs` 与 `projectSigs` 来源，并在 `reconcileMcpPoolScope`（保持可选 `provenance` 向后兼容）中按最新 `baseFile` 快照立即清理同 `baseFile` 兄弟工作区的失效全局签名（保留项目级覆盖）与即时驱逐无引用 HTTP 会话（发 `DELETE`）及 stdio 子进程；`buildMcpServerSignature` 将请求头键名归一化为小写；`apps/server/src/mcp-client.ts` 由 `loadLocalMcpServers` 传入 `baseFile` 快照与分层签名，并新增 `mergeHttpHeaders` 在 `invokeHttpMcp` 与 `sendBoundedHttpSessionDelete` 中按大小写无关合并请求头，补充回归测试 `apps/server/test/mcp-pool-prune-and-headers.test.ts`。
 
+- 修复 `AgentHubInsightsPanel` 切换端点/工作区残留状态、Magpie 缺失遥测伪造 `0`/`$0.00` 与 Anthropic 缓存行少算及混合回合 `accumulateUsage` 丢缓存 Token 问题：在 `SettingsUsagePanel`、`OsmatSettingsPage` 与 `AgentHubRemoteCard` 三处挂载点统一绑定 `key={agentHub?.endpointKey ?? 'none'}` 并在 `AgentHubInsightsPanel` 补充失效 `scopeRunnerId` 重置守卫；将 Magpie 用量/并发归一化抽离至 `packages/plugins/src/magpie-cloud-normalizers.ts`（保持 `magpie-cloud-client.ts <= 800` 行），在协议与归一化层保留缺失指标为 `null` 并计算含 `cacheWriteTokens`/`cacheReadTokens` 的请求行 `totalTokens`，前端 `MagpieTelemetrySheet` 与 `MagpieStageTabs` 统一用 `formatMagpieOptional*` 诚实展示 `--`；修复 `packages/harness/src/agent-context.ts` 的 `accumulateUsage` 在混合回合保留 `cacheInputTokens`（消除 400 Token 漂移）。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。

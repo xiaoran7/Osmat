@@ -460,25 +460,34 @@ export function MagpieTelemetrySheet({
                   <div className="mp-empty">{m.mpNoRecentRequests}</div>
                 ) : (
                   <div className="mp-ledger-list">
-                    {requests.slice(0, 20).map((row) => (
-                      <div key={row.id} className="mp-ledger-row">
-                        <div className="mp-row-between">
-                          <strong className="mono" style={{ fontSize: 12.5 }}>{row.model}</strong>
-                          <span className="tabular muted-text" style={{ fontSize: 12 }}>
-                            {formatCompactTokens(row.inputTokens + row.outputTokens)} tok
-                            {typeof row.cacheReadTokens === 'number' && row.cacheReadTokens > 0
-                              ? `${m.mpCacheReadPrefix}${formatCompactTokens(row.cacheReadTokens)}`
-                              : ''}
-                            {row.costUsd !== undefined ? ` · ${formatUsd(row.costUsd)}` : ''}
-                          </span>
+                    {requests.slice(0, 20).map((row) => {
+                      const rowTotalTokens =
+                        row.totalTokens !== undefined
+                          ? row.totalTokens
+                          : row.inputTokens !== null || row.outputTokens !== null
+                            ? (row.inputTokens ?? 0) + (row.outputTokens ?? 0)
+                            : null;
+                      return (
+                        <div key={row.id} className="mp-ledger-row">
+                          <div className="mp-row-between">
+                            <strong className="mono" style={{ fontSize: 12.5 }}>{row.model}</strong>
+                            <span className="tabular muted-text" style={{ fontSize: 12 }}>
+                              {formatMagpieOptionalTokens(rowTotalTokens)}
+                              {rowTotalTokens !== null ? ' tok' : ''}
+                              {typeof row.cacheReadTokens === 'number' && row.cacheReadTokens > 0
+                                ? `${m.mpCacheReadPrefix}${formatCompactTokens(row.cacheReadTokens)}`
+                                : ''}
+                              {row.costUsd !== undefined ? ` · ${formatMagpieOptionalUsd(row.costUsd)}` : ''}
+                            </span>
+                          </div>
+                          <div className="mp-card-sub tabular">
+                            {row.provider ? <span>{row.provider}</span> : null}
+                            {row.latencyMs !== undefined ? <span>{Math.round(row.latencyMs)} ms</span> : null}
+                            <span>{row.status ? `HTTP ${row.status}` : '--'}</span>
+                          </div>
                         </div>
-                        <div className="mp-card-sub tabular">
-                          {row.provider ? <span>{row.provider}</span> : null}
-                          {row.latencyMs !== undefined ? <span>{Math.round(row.latencyMs)} ms</span> : null}
-                          <span>{row.status ? `HTTP ${row.status}` : '--'}</span>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
