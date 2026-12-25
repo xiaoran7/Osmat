@@ -11,6 +11,7 @@ import { isPlatformGatewayBuild } from '../lib/platformGateway';
 type LoaderMap = {
   settings: Promise<typeof import('../components/OsmatSettingsPage')> | null;
   commandPalette: Promise<typeof import('../components/CommandPaletteAndCheckpoints')> | null;
+  keyboardShortcuts: Promise<typeof import('../components/KeyboardShortcutsModal')> | null;
   magpieTelemetry: Promise<typeof import('../components/MagpieTelemetrySheet')> | null;
   magpieStage: Promise<typeof import('../components/MagpieStage')> | null;
   agentHubMain: Promise<typeof import('../components/AgentHubMainStage')> | null;
@@ -25,6 +26,7 @@ type LoaderMap = {
 const cache: LoaderMap = {
   settings: null,
   commandPalette: null,
+  keyboardShortcuts: null,
   magpieTelemetry: null,
   magpieStage: null,
   agentHubMain: null,
@@ -77,6 +79,16 @@ export function preloadCommandPalette(): Promise<typeof import('../components/Co
     });
   }
   return cache.commandPalette;
+}
+
+export function preloadKeyboardShortcuts(): Promise<typeof import('../components/KeyboardShortcutsModal')> {
+  if (!cache.keyboardShortcuts) {
+    cache.keyboardShortcuts = import('../components/KeyboardShortcutsModal').catch((err) => {
+      cache.keyboardShortcuts = null;
+      throw err;
+    });
+  }
+  return cache.keyboardShortcuts;
 }
 
 export function preloadMagpieTelemetry(): Promise<typeof import('../components/MagpieTelemetrySheet')> {
@@ -315,6 +327,7 @@ export function intentPreloadHandlers(loader: () => unknown) {
 export function resetViewPreloaderForTest(): void {
   cache.settings = null;
   cache.commandPalette = null;
+  cache.keyboardShortcuts = null;
   cache.magpieTelemetry = null;
   cache.magpieStage = null;
   cache.agentHubMain = null;

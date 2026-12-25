@@ -32,7 +32,7 @@ import {
   resolveAcpSession,
   resolveWireSessionId,
 } from './acp-session-helpers.js';
-import { buildBgProcessToolsRuntime } from './bg-process-manager.js';
+import { buildBgProcessToolsRuntime, stopAllBackgroundProcesses } from './bg-process-manager.js';
 import { bootstrapScopedAgentContext, type ScopedAgentContext } from './context-bootstrap.js';
 import { DesktopNativeBridge } from './desktop-bridge.js';
 import { composeExtraToolRuntimes } from './dovet-agent-tools.js';
@@ -131,6 +131,7 @@ export class OsmatAcpServer {
   private readonly activeAborts = new Map<string, AbortController>();
   private readonly cancelGenerations = new Map<string, number>();
   private readonly sessionLocks = new Map<string, Promise<unknown>>();
+  private disposePromise: Promise<void> | null = null;
   private readonly workspaces = new Map<string, NodeWorkspaceOperations>();
   private readonly sessionCwds = new Map<string, string>();
   private readonly protectedDataDir: string;
@@ -212,9 +213,16 @@ export class OsmatAcpServer {
     return abortedCount;
   }
 
-  dispose(): void {
+  dispose(): Promise<void> {
+    if (this.disposePromise) return this.disposePromise;
     this.abortAllActiveRuns();
-    disposeLocalMcpPool();
+    const activeLocks = [...this.sessionLocks.values()];
+    this.disposePromise = Promise.allSettled([
+      stopAllBackgroundProcesses(),
+      disposeLocalMcpPool(),
+      ...activeLocks,
+    ]).then(() => undefined);
+    return this.disposePromise;
   }
 
   async handleRpcLine(line: string, onEmit?: (jsonLine: string) => void): Promise<string[]> {

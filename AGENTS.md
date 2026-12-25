@@ -21,4 +21,4 @@
 - **单向依赖 DAG**：`@osmat/protocol`（零依赖）<- `@osmat/{harness,mobile-bridge,plugins}`（同构 TS ESM，零 `node:*`/DOM）<- `@osmat/{server,web}`。
 - **Android 端（`apps/android-edge`）**：`targetSdk = 28` 内置 Termux、`:4391` 回环 `OsmatKeepAliveService`（默认关闭常驻通知，可选前台保活防息屏冻结）、StrongBox EC P-256 逐次验签、`CashierHardFence` 收银台硬阻断移交主屏。
 - **Windows 端（`apps/desktop-win`）**：Tauri v2 关闭窗口即释放 WebView2、Win32 `FloorJobCage` 零孤儿笼（`windowsHide: true`），硬禁控 `KeePassXC`/UAC/`SelfSet`。
-- **网关与远控红线**：`Magpie` 插件严守只读边界（禁触 `:3430` 控制面）；当前 `RemoteDesktopStage` 经已鉴权 `osmat-runner` 隧道（`POST /v3/remote/runners/:id/desktop`）传输 JPEG 增量帧，后端远控 URL 校验硬禁公共中继与公共 STUN。架构分册见 [docs/00-INDEX.md](docs/00-INDEX.md)。
+- **网关与远控红线**：`Magpie` 插件严守只读边界（禁触 `:3430` 控制面）；当前 `RemoteDesktopStage` 经已鉴权 `osmat-runner` 隧道传输 H.264 推流（`GET /v3/remote/runners/:id/desktop/stream`），旧版 runner 使用 JPEG 增量帧（`POST /v3/remote/runners/:id/desktop`），后端远控 URL 校验硬禁公共中继与公共 STUN。架构分册见 [docs/00-INDEX.md](docs/00-INDEX.md)。
