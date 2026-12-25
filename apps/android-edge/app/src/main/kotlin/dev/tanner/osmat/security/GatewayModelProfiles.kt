@@ -57,6 +57,9 @@ object GatewayModelProfiles {
     private fun cleanLine(raw: String?): String =
         raw?.replace("\r", "")?.replace("\n", "")?.trim().orEmpty()
 
+    private fun cleanBaseUrl(raw: String?): String =
+        HttpOriginGuard.stripEmbeddedUrlCredentials(raw.orEmpty())
+
     fun hasValidOrigin(rawUrl: String?): Boolean =
         HttpOriginGuard.extractNormalizedOrigin(rawUrl).isNotEmpty()
 
@@ -195,7 +198,7 @@ object GatewayModelProfiles {
             val id = cleanLine(item.id)
             if (id.isEmpty() || !seen.add(id)) continue
             val prev = existingById[id]
-            val baseUrl = if (item.baseUrl != null) cleanLine(item.baseUrl) else prev?.baseUrl.orEmpty()
+            val baseUrl = if (item.baseUrl != null) cleanBaseUrl(item.baseUrl) else prev?.baseUrl.orEmpty()
             val presetId = normalizePresetId(item.presetId ?: prev?.presetId, baseUrl)
             val name = cleanLine(item.name).ifEmpty { prev?.name.orEmpty().ifEmpty { defaultProfileName(presetId, baseUrl) } }
             val defaultModelId = if (item.defaultModelId != null) cleanLine(item.defaultModelId) else prev?.defaultModelId.orEmpty()
@@ -270,7 +273,7 @@ object GatewayModelProfiles {
                     put("id", p.id)
                     put("name", p.name)
                     put("presetId", p.presetId)
-                    put("baseUrl", p.baseUrl)
+                    put("baseUrl", cleanBaseUrl(p.baseUrl))
                     put("apiKey", "")
                     put("hasApiKey", p.apiKey.isNotBlank())
                     put("apiKeyMasked", maskKey(p.apiKey))

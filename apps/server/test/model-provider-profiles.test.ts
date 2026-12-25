@@ -425,6 +425,20 @@ describe('Server model provider profiles persistence, migration & probe', () => 
     }
   });
 
+  it('strips credentials embedded in a profile base URL on save and in public responses', () => {
+    const [profile] = mergeModelProfilesPatch({
+      existingProfiles: [],
+      maskSecret: maskSecretKey,
+      extractOrigin: extractNormalizedOrigin,
+      incomingProfiles: [{ id: 'p1', baseUrl: 'https://user:p@ss@api.example.com/v1' }],
+    });
+    expect(profile!.baseUrl).toBe('https://api.example.com/v1');
+    const legacy = applyOriginSafeSettingsPatch(buildDefaultProductSettings('').defaultSettings, {
+      upstreamBaseUrl: 'https://user:hunter2@api.example.com',
+    });
+    expect(JSON.stringify(toPublicProductSettings(legacy))).not.toContain('hunter2');
+  });
+
   it('fails closed in pure profile helpers when stored or target origin is missing/invalid, while allowing valid same-origin reuse', () => {
     expect(extractValidProfileOrigin('')).toBe('');
     expect(extractValidProfileOrigin('not-a-url')).toBe('');

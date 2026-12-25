@@ -57,6 +57,11 @@ function cleanLine(value: unknown): string {
   return typeof value === 'string' ? value.replace(/[\r\n]+/g, '').trim() : '';
 }
 
+/** Drops `user:pass@` from an endpoint: profile URLs are returned and cached in clear text. */
+export function cleanBaseUrl(value: unknown): string {
+  return cleanLine(value).replace(/^(https?:\/\/)[^/?#\\]*@/i, '$1');
+}
+
 export function extractValidProfileOrigin(rawUrl: string | undefined): string {
   const trimmed = cleanLine(rawUrl);
   if (!trimmed) return '';
@@ -216,7 +221,7 @@ export function mergeModelProfilesPatch(params: {
     if (!id || seen.has(id)) continue;
     seen.add(id);
     const prev = existingById.get(id);
-    const baseUrl = typeof item.baseUrl === 'string' ? cleanLine(item.baseUrl) : (prev?.baseUrl ?? '');
+    const baseUrl = typeof item.baseUrl === 'string' ? cleanBaseUrl(item.baseUrl) : (prev?.baseUrl ?? '');
     const presetId = normalizePresetId(item.presetId ?? prev?.presetId, baseUrl);
     const name = cleanLine(item.name) || prev?.name || defaultProfileName(presetId, baseUrl);
     const defaultModelId =
@@ -333,7 +338,7 @@ export function toPublicModelProfiles(
     id: p.id,
     name: p.name,
     presetId: p.presetId,
-    baseUrl: p.baseUrl,
+    baseUrl: cleanBaseUrl(p.baseUrl),
     apiKey: '',
     hasApiKey: p.apiKey.trim().length > 0,
     apiKeyMasked: maskSecret(p.apiKey),

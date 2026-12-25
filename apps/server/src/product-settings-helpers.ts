@@ -10,6 +10,7 @@ import {
   mergeModelProfilesPatch,
   resolveUnifiedEndpointAndProfiles,
   syncLegacySingleEndpointIntoProfiles,
+  cleanBaseUrl,
   toPublicModelProfiles,
   type ModelProviderProfilePatch,
   type PublicModelProviderProfile,
@@ -163,7 +164,7 @@ export function toPublicProductSettings(settings: ProductSettings): PublicProduc
   });
   return {
     ...rest,
-    upstreamBaseUrl: unified.upstreamBaseUrl,
+    upstreamBaseUrl: cleanBaseUrl(unified.upstreamBaseUrl),
     defaultModelId: unified.defaultModelId,
     sidebarPages: [...rest.sidebarPages],
     upstreamApiKey: '',

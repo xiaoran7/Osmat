@@ -36,6 +36,11 @@ export interface ModelProviderProfilePatch {
 
 export const MIGRATED_PROFILE_ID = 'profile_migrated_default';
 
+/** Drops `user:pass@` from an endpoint: profile URLs are returned and cached in clear text. */
+function cleanBaseUrl(value: string | undefined): string {
+  return (value ?? '').trim().replace(/^(https?:\/\/)[^/?#\\]*@/i, '$1');
+}
+
 export function extractValidProfileOrigin(rawUrl: string | undefined): string {
   const trimmed = typeof rawUrl === 'string' ? rawUrl.replace(/[\r\n]+/g, '').trim() : '';
   if (!trimmed) return '';
@@ -129,7 +134,7 @@ export function normalizeModelProviderProfiles(params: {
     const id = typeof rec.id === 'string' ? rec.id.trim() : '';
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    const baseUrl = typeof rec.baseUrl === 'string' ? rec.baseUrl.trim() : '';
+    const baseUrl = typeof rec.baseUrl === 'string' ? cleanBaseUrl(rec.baseUrl) : '';
     const hasValidOrigin = Boolean(extractValidProfileOrigin(baseUrl));
     const presetId = getModelProviderPreset(
       typeof rec.presetId === 'string' && rec.presetId.trim() ? rec.presetId : inferPresetIdFromBaseUrl(baseUrl),
@@ -163,7 +168,7 @@ export function normalizeModelProviderProfiles(params: {
   }
 
   // Backward-compatible migration of legacy single-endpoint settings
-  const fallbackBaseUrl = params.fallback.upstreamBaseUrl.trim();
+  const fallbackBaseUrl = cleanBaseUrl(params.fallback.upstreamBaseUrl);
   const fallbackHasValidOrigin = Boolean(extractValidProfileOrigin(fallbackBaseUrl));
   const fallbackApiKey = fallbackHasValidOrigin ? params.fallback.upstreamApiKey : '';
   const fallbackHasApiKey =
@@ -208,6 +213,7 @@ export function sanitizeProfilesForStorage(
   if (!Array.isArray(profiles)) return [];
   return profiles.map((p) => ({
     ...p,
+    baseUrl: cleanBaseUrl(p.baseUrl),
     apiKey: '',
   }));
 }
@@ -306,7 +312,7 @@ export function toProfilePatches(
       id: p.id,
       name: p.name.trim(),
       presetId: p.presetId,
-      baseUrl: p.baseUrl.trim(),
+      baseUrl: cleanBaseUrl(p.baseUrl),
       defaultModelId: p.defaultModelId.trim(),
       ...(ov?.clearApiKey
         ? { clearApiKey: true }
@@ -335,7 +341,7 @@ export function mergeLocalProfilesPatch(
           !prev && typeof item.copyKeyFromProfileId === 'string' && item.copyKeyFromProfileId.trim()
             ? prevById.get(item.copyKeyFromProfileId.trim())
             : undefined;
-        const baseUrl = item.baseUrl.trim();
+        const baseUrl = cleanBaseUrl(item.baseUrl);
         const hasValidTarget = Boolean(extractValidProfileOrigin(baseUrl));
         const clear = item.clearApiKey === true || !hasValidTarget;
         const explicitKey = typeof item.apiKey === 'string' && item.apiKey.trim() ? item.apiKey.trim() : '';
@@ -416,7 +422,7 @@ export function resolveUnifiedWebEndpointAndProfiles(params: {
       defaultModelId: active.defaultModelId,
     };
   }
-  const cleanBase = params.fallback.upstreamBaseUrl.trim();
+  const cleanBase = cleanBaseUrl(params.fallback.upstreamBaseUrl);
   const hasValidOrigin = Boolean(extractValidProfileOrigin(cleanBase));
   const apiKey = hasValidOrigin ? params.fallback.upstreamApiKey : '';
   const hasApiKey = hasValidOrigin && (params.fallback.hasUpstreamApiKey || apiKey.trim().length > 0);
@@ -462,7 +468,7 @@ export function syncLegacySingleEndpointIntoLocalProfiles(
       defaultModelId: base.defaultModelId,
     },
   });
-  const nextBase = typeof patch.upstreamBaseUrl === 'string' ? patch.upstreamBaseUrl.trim() : current.upstreamBaseUrl;
+  const nextBase = typeof patch.upstreamBaseUrl === 'string' ? cleanBaseUrl(patch.upstreamBaseUrl) : current.upstreamBaseUrl;
   const nextModel = typeof patch.defaultModelId === 'string' ? patch.defaultModelId.trim() : current.defaultModelId;
   const hasValidTarget = Boolean(extractValidProfileOrigin(nextBase));
   const explicitKey = typeof patch.upstreamApiKey === 'string' ? patch.upstreamApiKey.trim() : '';
