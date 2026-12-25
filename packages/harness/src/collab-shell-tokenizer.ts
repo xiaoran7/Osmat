@@ -1,0 +1,380 @@
+/**
+ * Pure Isomorphic Shell Segment Tokenizer, Wrapper Unwrapper & CWD Normalizer (`collab-shell-tokenizer.ts`).
+ * - Single-pass O(n) shell tokenizer (quotes, escapes, redirections, command chains, segment-scoped `$()` / backticks)
+ * - Unwraps `env` / `sudo` / `doas` / `xargs` / etc. while capturing directory override flags (`-C`, `-D`, `--chdir`)
+ * - Normalizes and folds relative working directory transitions fail-closed
+ * - Zero `node:*` or DOM imports; runs identically on server, web, and mobile-bridge.
+ * Author: Tanner
+ */
+import { isWindowsEnvDynamic, type ShellToken } from './collab-shell-windows.js';
+
+export interface ParsedSegment {
+  tokens: ShellToken[];
+  redirections: ShellToken[];
+  missingRedirTarget: boolean;
+  nestedCommands: string[];
+}
+
+export interface CwdState {
+  prefix: string;
+  invalid: boolean;
+}
+
+export interface UnwrappedCommand {
+  cmd: string;
+  args: ShellToken[];
+  viaXargs: boolean;
+  cwdOverrides: ShellToken[];
+  cwdOverrideInvalid: boolean;
+}
+
+const WRAPPER_CMDS = new Set(['env', 'command', 'builtin', 'nohup', 'time', 'sudo', 'doas', 'exec', 'nice', 'timeout']);
+
+function cmdBasename(raw: string): string {
+  const norm = raw.replaceAll('\\', '/');
+  const slash = norm.lastIndexOf('/');
+  const base = (slash >= 0 ? norm.slice(slash + 1) : norm).toLowerCase();
+  return base.endsWith('.exe') ? base.slice(0, -4) : base;
+}
+
+function isEnvAssignment(tok: ShellToken): boolean {
+  return !tok.quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok.value);
+}
+
+export function joinRelativePrefix(prefix: string, target: string): string {
+  if (!prefix) return target;
+  const trimmed = target.trim();
+  if (!trimmed || trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[a-z]:/i.test(trimmed)) return trimmed;
+  return `${prefix}/${trimmed}`;
+}
+
+export function normalizeInitialCwd(raw?: string): CwdState {
+  const trimmed = (raw ?? '').trim().replaceAll('\\', '/');
+  if (!trimmed || trimmed === '.' || trimmed === './') return { prefix: '', invalid: false };
+  if (trimmed.includes('\0') || trimmed.startsWith('/') || trimmed.startsWith('~') || /^[a-z]:/i.test(trimmed)) {
+    return { prefix: '', invalid: true };
+  }
+  const stack: string[] = [];
+  for (const seg of trimmed.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length === 0) return { prefix: '', invalid: true };
+      stack.pop();
+      continue;
+    }
+    stack.push(seg);
+  }
+  return { prefix: stack.join('/'), invalid: false };
+}
+
+export function applyCwdTarget(current: CwdState, target: ShellToken | undefined): CwdState {
+  if (current.invalid || !target || target.dynamic || (!target.quoted && isWindowsEnvDynamic(target.value))) {
+    return { prefix: '', invalid: true };
+  }
+  const val = target.value.trim();
+  if (!val || val === '-') return { prefix: '', invalid: true };
+  return normalizeInitialCwd(joinRelativePrefix(current.prefix, val));
+}
+
+export function foldCwdTargets(base: CwdState, overrides: readonly ShellToken[], invalid = false): CwdState {
+  if (base.invalid || invalid) return { prefix: '', invalid: true };
+  let state = base;
+  for (const dirTok of overrides) {
+    state = applyCwdTarget(state, dirTok);
+    if (state.invalid) return state;
+  }
+  return state;
+}
+
+function consumeCommandSub(input: string, start: number, nestedCommands: string[]): number | null {
+  const ch = input[start]!;
+  if (ch === '$' && input[start + 1] === '(') {
+    let depth = 1;
+    let i = start + 2;
+    while (i < input.length && depth > 0) {
+      if (input[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (input[i] === '(') depth += 1;
+      else if (input[i] === ')') depth -= 1;
+      i += 1;
+    }
+    nestedCommands.push(input.slice(start + 2, depth === 0 ? i - 1 : i));
+    return i;
+  }
+  if (ch === '`') {
+    let i = start + 1;
+    while (i < input.length && input[i] !== '`') {
+      i += input[i] === '\\' ? 2 : 1;
+    }
+    nestedCommands.push(input.slice(start + 1, i));
+    return i < input.length ? i + 1 : i;
+  }
+  return null;
+}
+
+export function tokenizeSegments(input: string): {
+  segments: ParsedSegment[];
+  unclosedQuote: boolean;
+} {
+  const segments: ParsedSegment[] = [];
+  let nestedCommands: string[] = [];
+  let unclosedQuote = false;
+  let tokens: ShellToken[] = [];
+  let redirections: ShellToken[] = [];
+  let missingRedirTarget = false;
+  let expectingRedirTarget = false;
+  let expectingInputRedir = false;
+
+  const flushSegment = () => {
+    if (expectingRedirTarget) {
+      missingRedirTarget = true;
+      expectingRedirTarget = false;
+    }
+    expectingInputRedir = false;
+    if (tokens.length > 0 || redirections.length > 0 || missingRedirTarget || nestedCommands.length > 0) {
+      segments.push({ tokens, redirections, missingRedirTarget, nestedCommands });
+      tokens = [];
+      redirections = [];
+      nestedCommands = [];
+      missingRedirTarget = false;
+    }
+  };
+
+  let i = 0;
+  const n = input.length;
+  while (i < n) {
+    const ch = input[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      i += 1;
+      continue;
+    }
+    if (ch === '#') {
+      while (i < n && input[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '\n' || ch === ';' || ch === '(' || ch === ')' || ch === '{' || ch === '}') {
+      flushSegment();
+      i += 1;
+      continue;
+    }
+    if (ch === '|') {
+      flushSegment();
+      i += input[i + 1] === '|' || input[i + 1] === '&' ? 2 : 1;
+      continue;
+    }
+    if (ch === '&') {
+      if (input[i + 1] === '>') {
+        expectingRedirTarget = true;
+        i += input[i + 2] === '>' ? 3 : 2;
+      } else {
+        flushSegment();
+        i += input[i + 1] === '&' ? 2 : 1;
+      }
+      continue;
+    }
+    if (ch === '<') {
+      if (input[i + 1] === '>') {
+        expectingRedirTarget = true;
+        i += 2;
+      } else {
+        expectingInputRedir = true;
+        i += input[i + 1] === '<' ? (input[i + 2] === '<' || input[i + 2] === '-' ? 3 : 2) : 1;
+      }
+      continue;
+    }
+    if (ch === '>' || (ch >= '0' && ch <= '9' && (input[i + 1] === '>' || input[i + 1] === '<'))) {
+      const hasFd = ch !== '>';
+      const opIdx = hasFd ? i + 1 : i;
+      if (input[opIdx] === '<') {
+        expectingInputRedir = true;
+        i = opIdx + 1;
+        continue;
+      }
+      if (input[opIdx + 1] === '&') {
+        const after = input[opIdx + 2] ?? '';
+        if (after === '-' || (after >= '0' && after <= '9')) {
+          i = opIdx + 3;
+          continue;
+        }
+      }
+      expectingRedirTarget = true;
+      i = opIdx + (input[opIdx + 1] === '>' || input[opIdx + 1] === '|' ? 2 : 1);
+      continue;
+    }
+
+    let value = '';
+    let quoted = false;
+    let dynamic = false;
+    let hasGlob = false;
+    while (i < n) {
+      const c = input[i]!;
+      if (' \t\r\n;|&<>()'.includes(c)) break;
+      if (c === "'") {
+        quoted = true;
+        i += 1;
+        const start = i;
+        while (i < n && input[i] !== "'") i += 1;
+        value += input.slice(start, i);
+        if (i >= n) unclosedQuote = true;
+        else i += 1;
+        continue;
+      }
+      if (c === '"') {
+        quoted = true;
+        i += 1;
+        while (i < n && input[i] !== '"') {
+          const dc = input[i]!;
+          if (dc === '\\' && i + 1 < n && '"\\$`'.includes(input[i + 1]!)) {
+            value += input[i + 1]!;
+            i += 2;
+            continue;
+          }
+          const subEnd = consumeCommandSub(input, i, nestedCommands);
+          if (subEnd !== null) {
+            dynamic = true;
+            value += input.slice(i, subEnd);
+            i = subEnd;
+            continue;
+          }
+          if (dc === '$') dynamic = true;
+          value += dc;
+          i += 1;
+        }
+        if (i >= n) unclosedQuote = true;
+        else i += 1;
+        continue;
+      }
+      if (c === '\\' && i + 1 < n && ' \t\r\n\'"\\$`;&|<>()#*?[]{}!'.includes(input[i + 1]!)) {
+        value += input[i + 1]!;
+        i += 2;
+        continue;
+      }
+      const subEnd = consumeCommandSub(input, i, nestedCommands);
+      if (subEnd !== null) {
+        dynamic = true;
+        value += input.slice(i, subEnd);
+        i = subEnd;
+        continue;
+      }
+      if (c === '$') dynamic = true;
+      if (c === '*' || c === '?' || c === '[') hasGlob = true;
+      value += c;
+      i += 1;
+    }
+
+    const tok: ShellToken = { value, quoted, dynamic, hasGlob };
+    if (expectingRedirTarget) {
+      redirections.push(tok);
+      expectingRedirTarget = false;
+    } else if (expectingInputRedir) {
+      expectingInputRedir = false;
+    } else {
+      tokens.push(tok);
+    }
+  }
+  flushSegment();
+  return { segments, unclosedQuote };
+}
+
+function sliceInlineFlagValue(tok: ShellToken, start: number): ShellToken {
+  const value = tok.value.slice(start);
+  return {
+    value,
+    quoted: tok.quoted,
+    dynamic: tok.dynamic || value.includes('$') || (!tok.quoted && isWindowsEnvDynamic(value)),
+    hasGlob: tok.hasGlob,
+  };
+}
+
+function skipFlagsWithValues(
+  tokens: ShellToken[],
+  start: number,
+  valueFlags: ReadonlySet<string>,
+  skipEnv = false,
+  chdirShortFlag?: string,
+  allowChdirLong = false,
+): { idx: number; cwdOverrides: ShellToken[]; cwdOverrideInvalid: boolean } {
+  let idx = start;
+  const cwdOverrides: ShellToken[] = [];
+  let cwdOverrideInvalid = false;
+  while (idx < tokens.length) {
+    const tok = tokens[idx]!;
+    if (skipEnv && isEnvAssignment(tok)) {
+      idx += 1;
+      continue;
+    }
+    const v = tok.value;
+    if (!v.startsWith('-') || v === '-') break;
+    if (v === '--') {
+      idx += 1;
+      break;
+    }
+    if ((chdirShortFlag && v === chdirShortFlag) || (allowChdirLong && v === '--chdir')) {
+      if (idx + 1 < tokens.length) {
+        cwdOverrides.push(tokens[idx + 1]!);
+        idx += 2;
+      } else {
+        cwdOverrideInvalid = true;
+        idx += 1;
+      }
+      continue;
+    }
+    if (chdirShortFlag && v.startsWith(chdirShortFlag) && v.length > chdirShortFlag.length) {
+      const inlineTok = sliceInlineFlagValue(tok, chdirShortFlag.length);
+      if (!inlineTok.value.trim()) cwdOverrideInvalid = true;
+      else cwdOverrides.push(inlineTok);
+      idx += 1;
+      continue;
+    }
+    if (allowChdirLong && v.startsWith('--chdir=')) {
+      const inlineTok = sliceInlineFlagValue(tok, '--chdir='.length);
+      if (!inlineTok.value.trim()) cwdOverrideInvalid = true;
+      else cwdOverrides.push(inlineTok);
+      idx += 1;
+      continue;
+    }
+    idx += 1;
+    if (valueFlags.has(v) && idx < tokens.length) idx += 1;
+  }
+  return { idx, cwdOverrides, cwdOverrideInvalid };
+}
+
+export function unwrapCommand(rawTokens: ShellToken[]): UnwrappedCommand | null {
+  let idx = 0;
+  let viaXargs = false;
+  const cwdOverrides: ShellToken[] = [];
+  let cwdOverrideInvalid = false;
+  while (idx < rawTokens.length) {
+    const tok = rawTokens[idx]!;
+    if (isEnvAssignment(tok)) {
+      idx += 1;
+      continue;
+    }
+    const base = cmdBasename(tok.value);
+    if (base === 'xargs') {
+      viaXargs = true;
+      idx = skipFlagsWithValues(rawTokens, idx + 1, new Set(['-I', '-n', '-L', '-P', '-d', '-E'])).idx;
+      continue;
+    }
+    if (WRAPPER_CMDS.has(base)) {
+      idx += 1;
+      let skipped: { idx: number; cwdOverrides: ShellToken[]; cwdOverrideInvalid: boolean };
+      if (base === 'env') skipped = skipFlagsWithValues(rawTokens, idx, new Set(['-u']), true, '-C', true);
+      else if (base === 'nice') skipped = skipFlagsWithValues(rawTokens, idx, new Set(['-n']));
+      else if (base === 'timeout') {
+        skipped = skipFlagsWithValues(rawTokens, idx, new Set(['-k', '-s']));
+        skipped.idx += 1;
+      } else if (base === 'sudo') skipped = skipFlagsWithValues(rawTokens, idx, new Set(['-u', '-g', '-C']), false, '-D', true);
+      else if (base === 'doas') skipped = skipFlagsWithValues(rawTokens, idx, new Set(['-u', '-g', '-C']));
+      else skipped = skipFlagsWithValues(rawTokens, idx, new Set());
+      idx = skipped.idx;
+      cwdOverrides.push(...skipped.cwdOverrides);
+      if (skipped.cwdOverrideInvalid) cwdOverrideInvalid = true;
+      continue;
+    }
+    return { cmd: base, args: rawTokens.slice(idx + 1), viaXargs, cwdOverrides, cwdOverrideInvalid };
+  }
+  return null;
+}
