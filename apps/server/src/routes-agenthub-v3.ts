@@ -23,7 +23,7 @@ import { tryHandleLocalRunnerFsRoute } from './local-runner-fs.js';
 import { listOsmatSessionCandidates, withLocalClaudeEfforts } from './local-runner-merge.js';
 import type { ProductStore } from './product-store.js';
 import { readJsonFileSafe } from './product-store-io.js';
-import { discoverMagpieModelsReadOnly, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
+import { discoverMagpieModelsReadOnly, hasSameUrlOrigin, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
 import { handleWorkspaceRoute } from './routes-workspaces.js';
 import { doesBindOutcomeMatchTarget, resolveAutoBindPreflightFailure } from './runner-status-probe.js';
 import type { OsmatHubStore } from './store.js';
@@ -63,7 +63,10 @@ async function resolveLiveOsmatModels(ctx: AgentHubRouteContext): Promise<Array<
   }
   try {
     const endpointBase = resolveEffectiveUpstreamBase(baseRaw);
-    const apiKey = settings.upstreamApiKey || 'magpie-osmat';
+    const sameOriginWithSaved = Boolean(
+      settings.upstreamBaseUrl.trim() && hasSameUrlOrigin(endpointBase, settings.upstreamBaseUrl),
+    );
+    const apiKey = (sameOriginWithSaved ? settings.upstreamApiKey : '') || 'magpie-osmat';
     const discovered = await discoverMagpieModelsReadOnly(ctx.store, endpointBase, apiKey, ctx.fetchImpl);
     if (!discovered.fallbackUsed && discovered.models.length > 0) {
       return discovered.models.map((m) => ({
@@ -543,7 +546,12 @@ export async function handleEmbeddedAgentHubRoute(
         return true;
       }
       const local = helloMatch
-        ? await localDirect.enrichRemoteRunnerHelloResponse(decodeURIComponent(helloMatch[1]!), 404, unavailable, [])
+        ? await localDirect.enrichRemoteRunnerHelloResponse(
+          decodeURIComponent(helloMatch[1]!),
+          404,
+          unavailable,
+          await resolveLiveOsmatModels(ctx),
+        )
         : await localDirect.enrichRemoteSessionsResponse(404, unavailable, reqUrl.searchParams.get('osmat_local') === 'live' ? 'live' : true);
       sendJson(res, local.status, { ...local.body, gateway_pending: true });
       return true;
