@@ -251,8 +251,11 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
 }
 
 pub(crate) fn spawn_release_main_webview(app: AppHandle) {
+    let Some(target_gen) = window_lifecycle::try_schedule_release() else {
+        return;
+    };
     thread::spawn(move || {
-        let _ = release_main_webview(&app);
+        let _ = release_main_webview_for_generation(&app, Some(target_gen));
     });
 }
 
@@ -261,8 +264,17 @@ pub fn release_main_webview(app: &AppHandle) -> bool {
         spawn_release_main_webview(app.clone());
         return true;
     }
+    release_main_webview_for_generation(app, None)
+}
+
+fn release_main_webview_for_generation(
+    app: &AppHandle,
+    expected_generation: Option<u64>,
+) -> bool {
     let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
-    window_lifecycle::on_release_window();
+    if window_lifecycle::begin_release_window(expected_generation).is_none() {
+        return false;
+    }
     reset_emitted_maximized_state();
     clear_caption_hit_rects();
     if let Some(win) = app.get_webview_window("main") {
@@ -270,16 +282,30 @@ pub fn release_main_webview(app: &AppHandle) -> bool {
         window_state::set_pending_restore_maximized(false);
         let _ = window_state::request_pre_release_flush(&win, window_state::PRE_RELEASE_FLUSH_TIMEOUT);
         let destroy_token = window_lifecycle::begin_main_window_destroy();
-        if win.destroy().is_ok() {
-            let _ = window_lifecycle::wait_for_main_window_destroyed(
-                destroy_token,
-                window_lifecycle::WINDOW_DESTROY_TIMEOUT,
-            );
-            true
-        } else {
-            window_lifecycle::cancel_main_window_destroy(destroy_token);
-            false
+        match win.destroy() {
+            Ok(()) => {
+                if window_lifecycle::wait_for_main_window_destroyed(
+                    destroy_token,
+                    window_lifecycle::WINDOW_DESTROY_TIMEOUT,
+                ) {
+                    return true;
+                }
+                eprintln!(
+                    "Osmat main window destroy timed out after {}ms (expected_gen={expected_generation:?})",
+                    window_lifecycle::WINDOW_DESTROY_TIMEOUT.as_millis()
+                );
+            }
+            Err(err) => {
+                window_lifecycle::cancel_main_window_destroy(destroy_token);
+                eprintln!(
+                    "Osmat main window destroy failed (expected_gen={expected_generation:?}): {err}"
+                );
+            }
         }
+        if app.get_webview_window("main").is_some() {
+            window_lifecycle::restore_alive_after_release_failure();
+        }
+        false
     } else {
         window_state::set_pending_restore_maximized(false);
         true
