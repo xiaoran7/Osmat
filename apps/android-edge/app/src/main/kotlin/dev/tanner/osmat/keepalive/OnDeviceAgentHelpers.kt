@@ -181,17 +181,28 @@ internal object OnDeviceAgentHelpers {
                         val expectedName = pendingCalls.remove(cid).orEmpty()
                         val resolvedName = m.toolName.ifBlank { expectedName }
                         val checkMsg = if (m.toolName.isBlank() && resolvedName.isNotBlank()) m.copy(toolName = resolvedName) else m
-                        if (PcSessionContextSupport.isToolMessageVisibleForAccount(checkMsg, activeAgentHubAccount)) {
-                            out.add(PhoneDirectWireClient.AgentMessage.ToolResult(cid, m.content, m.isError, resolvedName))
-                        } else {
-                            out.add(
-                                PhoneDirectWireClient.AgentMessage.ToolResult(
-                                    toolCallId = cid,
-                                    content = PcSessionContextSupport.redactedCrossAccountToolContent(resolvedName),
-                                    isError = true,
-                                    toolName = resolvedName,
-                                ),
-                            )
+                        when {
+                            PcSessionContextSupport.isContextCheckpointToolName(resolvedName) -> {
+                                val sanitized = PcSessionContextSupport.sanitizeContextCheckpointContentForAccount(
+                                    m.content,
+                                    m.isError,
+                                    activeAgentHubAccount,
+                                )
+                                out.add(PhoneDirectWireClient.AgentMessage.ToolResult(cid, sanitized.content, sanitized.isError, resolvedName))
+                            }
+                            PcSessionContextSupport.isToolMessageVisibleForAccount(checkMsg, activeAgentHubAccount) -> {
+                                out.add(PhoneDirectWireClient.AgentMessage.ToolResult(cid, m.content, m.isError, resolvedName))
+                            }
+                            else -> {
+                                out.add(
+                                    PhoneDirectWireClient.AgentMessage.ToolResult(
+                                        toolCallId = cid,
+                                        content = PcSessionContextSupport.redactedCrossAccountToolContent(resolvedName),
+                                        isError = true,
+                                        toolName = resolvedName,
+                                    ),
+                                )
+                            }
                         }
                     }
                 }
@@ -255,36 +266,57 @@ internal object OnDeviceAgentHelpers {
                 }
                 is PhoneDirectWireClient.AgentMessage.ToolResult -> {
                     val resolvedName = msg.toolName.ifBlank { toolCallNames[msg.toolCallId].orEmpty() }
-                    if (!PcSessionContextSupport.isRemotePcToolName(resolvedName)) {
-                        out.add(msg)
-                    } else {
-                        val visible = when {
-                            !activeAccount.isConfigured -> false
-                            toolResultAccounts.containsKey(msg.toolCallId) -> {
-                                val owner = toolResultAccounts[msg.toolCallId]
-                                owner != null && owner.isConfigured && owner == activeAccount
-                            }
-                            else -> PcSessionContextSupport.isToolMessageVisibleForAccount(
-                                SecureConfigStore.StoredSessionMessage(
-                                    role = "tool",
-                                    content = msg.content,
-                                    toolName = resolvedName,
-                                ),
+                    when {
+                        PcSessionContextSupport.isContextCheckpointToolName(resolvedName) -> {
+                            val sanitized = PcSessionContextSupport.sanitizeContextCheckpointContentForAccount(
+                                msg.content,
+                                msg.isError,
                                 activeAccount,
                             )
-                        }
-                        if (visible) {
-                            out.add(msg)
-                        } else {
                             out.add(
-                                PhoneDirectWireClient.AgentMessage.ToolResult(
-                                    toolCallId = msg.toolCallId,
-                                    content = PcSessionContextSupport.redactedCrossAccountToolContent(resolvedName),
-                                    isError = true,
-                                    toolName = resolvedName,
-                                    images = emptyList(),
-                                ),
+                                if (!sanitized.redacted) {
+                                    msg
+                                } else {
+                                    PhoneDirectWireClient.AgentMessage.ToolResult(
+                                        toolCallId = msg.toolCallId,
+                                        content = sanitized.content,
+                                        isError = sanitized.isError,
+                                        toolName = resolvedName,
+                                        images = emptyList(),
+                                    )
+                                },
                             )
+                        }
+                        !PcSessionContextSupport.isRemotePcToolName(resolvedName) -> out.add(msg)
+                        else -> {
+                            val visible = when {
+                                !activeAccount.isConfigured -> false
+                                toolResultAccounts.containsKey(msg.toolCallId) -> {
+                                    val owner = toolResultAccounts[msg.toolCallId]
+                                    owner != null && owner.isConfigured && owner == activeAccount
+                                }
+                                else -> PcSessionContextSupport.isToolMessageVisibleForAccount(
+                                    SecureConfigStore.StoredSessionMessage(
+                                        role = "tool",
+                                        content = msg.content,
+                                        toolName = resolvedName,
+                                    ),
+                                    activeAccount,
+                                )
+                            }
+                            if (visible) {
+                                out.add(msg)
+                            } else {
+                                out.add(
+                                    PhoneDirectWireClient.AgentMessage.ToolResult(
+                                        toolCallId = msg.toolCallId,
+                                        content = PcSessionContextSupport.redactedCrossAccountToolContent(resolvedName),
+                                        isError = true,
+                                        toolName = resolvedName,
+                                        images = emptyList(),
+                                    ),
+                                )
+                            }
                         }
                     }
                 }

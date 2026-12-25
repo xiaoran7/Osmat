@@ -453,7 +453,8 @@ class OnDeviceAgentRunner(
                     val repeatBlockThreshold = resolveRepeatCallBlockThreshold(call.name, call.arguments)
 
                     val isRemotePcCall = PcSessionContextSupport.isRemotePcToolName(call.name)
-                    val pcAccountBefore = if (isRemotePcCall) activeAgentHubAccount() else null
+                    val isContextCheckpointCall = PcSessionContextSupport.isContextCheckpointToolName(call.name)
+                    val pcAccountBefore = if (isRemotePcCall || isContextCheckpointCall) activeAgentHubAccount() else null
                     val (toolStatus, toolOk, toolOutputJson) = when {
                         resolvedMode != "pi-sovereign" && nextRepeats >= repeatBlockThreshold -> Triple("blocked", false, buildJsonObject {
                             put("ok", false); put("code", "REPEAT_CALL_CIRCUIT_BREAKER")
@@ -469,7 +470,7 @@ class OnDeviceAgentRunner(
                                 estimateTokens(),
                                 contextWindow,
                                 totalUsage(),
-                                activeAgentHubAccount = activeAgentHubAccount(),
+                                activeAgentHubAccount = pcAccountBefore,
                             ) {
                                 configStore.getSession(params.sessionId)?.messages.orEmpty() + pendingPersist
                             }
@@ -490,16 +491,22 @@ class OnDeviceAgentRunner(
                     }
 
                     val dur = System.currentTimeMillis() - t0
-                    val pcAccountChanged = isRemotePcCall && pcAccountBefore != activeAgentHubAccount()
+                    val activeAccountAfter = if (isRemotePcCall || isContextCheckpointCall) activeAgentHubAccount() else null
+                    val pcAccountChanged = isRemotePcCall && pcAccountBefore != activeAccountAfter
                     val sseOutput = if (isMemoryManageToolName(call.name)) {
                         buildRedactedMemoryEnvelope(call.arguments, toolOutputJson, toolOk).toString()
                     } else {
                         OnDeviceAgentHelpers.stripScreenshotBlobForSse(toolOutputJson)
                     }
-                    val emittedSseOutput = if (pcAccountChanged) {
-                        PcSessionContextSupport.redactedCrossAccountToolContent(call.name)
+                    val checkpointSanitizedAfter = if (isContextCheckpointCall && pcAccountBefore != activeAccountAfter) {
+                        PcSessionContextSupport.sanitizeContextCheckpointContentForAccount(sseOutput, !toolOk, activeAccountAfter)
                     } else {
-                        sseOutput
+                        null
+                    }
+                    val emittedSseOutput = when {
+                        pcAccountChanged -> PcSessionContextSupport.redactedCrossAccountToolContent(call.name)
+                        checkpointSanitizedAfter != null -> checkpointSanitizedAfter.content
+                        else -> sseOutput
                     }
                     emitToolEnd(emit, params.runId, params.sessionId, turn, call, toolStatus, toolOk, dur, emittedSseOutput)
 
@@ -511,6 +518,15 @@ class OnDeviceAgentRunner(
                                 toolCallId = call.id,
                                 content = PcSessionContextSupport.redactedCrossAccountToolContent(call.name),
                                 isError = true,
+                                toolName = call.name,
+                            ),
+                        )
+                    } else if (checkpointSanitizedAfter != null) {
+                        conversation.add(
+                            PhoneDirectWireClient.AgentMessage.ToolResult(
+                                toolCallId = call.id,
+                                content = checkpointSanitizedAfter.content,
+                                isError = checkpointSanitizedAfter.isError,
                                 toolName = call.name,
                             ),
                         )

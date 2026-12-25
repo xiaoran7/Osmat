@@ -7,6 +7,7 @@ import dev.tanner.osmat.security.PcSessionContextSupport
 import dev.tanner.osmat.security.PcSessionContextSupport.AgentHubAccountScope
 import dev.tanner.osmat.security.SecureConfigStore.StoredContext
 import dev.tanner.osmat.security.SecureConfigStore.StoredSessionMessage
+import dev.tanner.osmat.security.SessionStoreSupport
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -226,9 +227,24 @@ internal class OnDeviceContextTools(
                             if (!PcSessionContextSupport.isToolMessageVisibleForAccount(entry, activeAgentHubAccount)) continue
                             val at = entry.content.indexOf(query, ignoreCase = true)
                             if (at < 0) continue
+                            val isToolEntry = SessionStoreSupport.isToolRole(entry.role)
+                            val isRemotePcEntry = isToolEntry && PcSessionContextSupport.isRemotePcToolName(entry.toolName)
+                            val entryAccount = if (isRemotePcEntry) {
+                                activeAgentHubAccount?.takeIf { it.isConfigured }
+                                    ?: PcSessionContextSupport.extractAccountScopeFromJson(entry.content)
+                            } else {
+                                null
+                            }
                             add(buildJsonObject {
                                 put("id", entry.entryId)
                                 put("role", entry.role)
+                                if (isToolEntry && entry.toolName.isNotBlank()) {
+                                    put("toolName", entry.toolName)
+                                }
+                                if (entryAccount != null && entryAccount.isConfigured) {
+                                    put(PcSessionContextSupport.PC_SESSION_ORIGIN_KEY, entryAccount.origin)
+                                    put(PcSessionContextSupport.PC_SESSION_AUTH_FP_KEY, entryAccount.authFingerprint)
+                                }
                                 put("text", entry.content.substring(maxOf(0, at - 120), minOf(entry.content.length, at + 360)))
                             })
                             if (++matches == 6) break

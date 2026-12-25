@@ -754,9 +754,9 @@ internal object SessionStoreSupport {
             var projectedByMsgIdx: Map<Int, String>? = null
             for (idx in record.messages.indices.reversed()) {
                 val msg = record.messages[idx]
-                if (!PcSessionContextSupport.isToolMessageVisibleForAccount(msg, activeAccount)) continue
+                val visibleContent = PcSessionContextSupport.visibleToolContentForAccount(msg, activeAccount) ?: continue
                 val body = when {
-                    msg.content.contains(clean, ignoreCase = true) -> msg.content
+                    visibleContent.contains(clean, ignoreCase = true) -> visibleContent
                     extractEffectiveThinking(msg).contains(clean, ignoreCase = true) -> extractEffectiveThinking(msg)
                     else -> null
                 } ?: continue
