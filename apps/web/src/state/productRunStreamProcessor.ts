@@ -4,9 +4,10 @@
  * Author: Tanner
  */
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
+import { classifyRunError, isModelSettingsRecoverableError } from '@osmat/protocol';
 import type {
   CompiledSystemPrompt, ExecutionPlane, FileCheckpointRecord, HarnessMode, ModelStrengthProfile,
-  PermissionPolicy, PersistentChatSession, ResolvedHarnessMode, SessionTreeEntry,
+  PermissionPolicy, PersistentChatSession, ResolvedHarnessMode, RunErrorCode, SessionTreeEntry,
   TodoChecklistItem,
 } from '@osmat/protocol';
 import type { ActiveStreamingRun, PendingRuntimeApproval } from '../types/product';
@@ -48,7 +49,7 @@ export function resolveActiveLocale(): OsmatLocale {
 }
 
 export function isMissingModelRunError(ev: { code?: string; message?: string }): boolean {
-  return ev.code === 'no_model' || MISSING_MODEL_ERROR_RE.test(ev.message ?? '');
+  return classifyRunError(ev) === 'no_model';
 }
 
 export function isMissingModelErrorText(text: string): boolean {
@@ -160,6 +161,7 @@ export function mergeCompiledPromptEvent(
 
 export interface StreamEventProcessorDeps {
   activeSessionIdRef?: MutableRefObject<string>;
+  promptCompileSeqRef?: MutableRefObject<number>;
   liveEntriesRef: MutableRefObject<SessionTreeEntry[]>;
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
   streamingRunRef: MutableRefObject<ActiveStreamingRun | null>;
@@ -192,7 +194,7 @@ export function createRunStreamEventProcessor(
   ctx: StreamEventProcessorContext,
 ) {
   const {
-    activeSessionIdRef, liveEntriesRef, sessionsRef, streamingRunRef, runEpochRef, manualAbortedRef,
+    activeSessionIdRef, promptCompileSeqRef, liveEntriesRef, sessionsRef, streamingRunRef, runEpochRef, manualAbortedRef,
     deletedSessionIdsRef, setSessions, setStreamingRun, setLastRunAborted,
     setCheckpoints, setCompiledPrompt, setPendingApprovals, pushToast, onOpenModelSettings, getLocale,
   } = deps;
@@ -206,6 +208,7 @@ export function createRunStreamEventProcessor(
   let resolvedMode: ResolvedHarnessMode = ctx.initialMode;
   let mutatedStateTools = false;
   let sawRunError = false;
+  let runErrorCode: RunErrorCode | undefined;
   let assistantSegmentSeq = 0;
   let deltaRafId: number | null = null;
   let dirtyDelta = false;
@@ -303,6 +306,7 @@ export function createRunStreamEventProcessor(
       if (ev.turn > 1) flushCompletedAssistantSegment();
     } else if (ev.type === 'prompt_compiled') {
       if (!activeSessionIdRef || ctx.sid === activeSessionIdRef.current) {
+        if (promptCompileSeqRef) promptCompileSeqRef.current += 1;
         setCompiledPrompt((prev) =>
           mergeCompiledPromptEvent(prev, ev.prompt, {
             sessionId: ctx.sid,
@@ -417,8 +421,10 @@ export function createRunStreamEventProcessor(
         return setLastRunAborted(true);
       }
       sawRunError = true;
-      if (isMissingModelRunError(ev)) {
-        const catalog = MESSAGES[getLocale ? getLocale() : resolveActiveLocale()];
+      const code = classifyRunError({ code: ev.code, message: ev.message });
+      runErrorCode = code;
+      const catalog = MESSAGES[getLocale ? getLocale() : resolveActiveLocale()];
+      if (code === 'no_model') {
         pushToast(
           catalog.noModelErrorToast,
           onOpenModelSettings ? catalog.openModelSettingsAction : undefined,
@@ -426,8 +432,13 @@ export function createRunStreamEventProcessor(
         );
         if (!accText) accText = catalog.noModelErrorMessage;
       } else {
-        pushToast(`执行未完成：${ev.message}`);
-        if (!accText) accText = `执行遇到问题：${ev.message}`;
+        const toastMsg = `${catalog.runErrorToastPrefix}${ev.message}`;
+        if (onOpenModelSettings && isModelSettingsRecoverableError(code)) {
+          pushToast(toastMsg, catalog.openModelSettingsAction, onOpenModelSettings);
+        } else {
+          pushToast(toastMsg);
+        }
+        if (!accText) accText = `${catalog.runErrorMessagePrefix}${ev.message}`;
       }
     }
   };
@@ -455,11 +466,16 @@ export function createRunStreamEventProcessor(
           modelId: resolvedModel,
           ...(accThinking ? { thinking: accThinking } : {}),
           ...(liveDag && liveDag.length > 0 ? { dagSnapshot: liveDag } : {}),
+          ...(sawRunError ? { isError: true, ...(runErrorCode ? { errorCode: runErrorCode } : {}) } : {}),
           content: accText,
         });
       }
     },
-    appendErrorTextIfEmpty: (msg: string) => { sawRunError = true; if (!accText) accText = msg; },
+    appendErrorTextIfEmpty: (msg: string, code?: RunErrorCode) => {
+      sawRunError = true;
+      runErrorCode = code ?? classifyRunError({ message: msg });
+      if (!accText) accText = msg;
+    },
     getState: () => ({ effectiveRunId, liveEntries, accTodos, mutatedStateTools, sawRunError }),
   };
 }

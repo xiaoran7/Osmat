@@ -16,6 +16,11 @@ import { DynamicBackdrop } from '../src/components/DynamicBackdrop';
 import { SettingsAppearanceSection } from '../src/components/SettingsAppearanceSection';
 import { RangeSliderRow, SettingsBackgroundSheet } from '../src/components/SettingsBackgroundSheet';
 import { DEFAULT_UI_PREFS, type OsmatUiPreferences } from '../src/state/uiPreferences';
+import {
+  applyUiPrefsToDom,
+  probeCustomMediaLoadable,
+  setRuntimeBackdropMediaUnavailable,
+} from '../src/state/uiPrefsAppearance';
 
 type AnyEl = ReactElement<Record<string, unknown>>;
 
@@ -460,6 +465,247 @@ describe('SettingsAppearanceSection Pure Black backdrop conflict toasts', () => 
     expect(turnOff.currentPrefs.pureBlack).toBe(false);
     expect(turnOff.currentPrefs.background.mode).toBe('preset');
     expect(turnOff.toasts).toEqual([]);
+  });
+});
+
+describe('applyUiPrefsToDom runtime media backdrop synchronization', () => {
+  afterEach(() => {
+    setRuntimeBackdropMediaUnavailable(false);
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function stubDomRoot(theme: 'light' | 'dark' = 'dark') {
+    const dataset: Record<string, string> = { theme };
+    const styleProps = new Map<string, string>();
+    vi.stubGlobal('document', {
+      documentElement: {
+        lang: 'zh-CN',
+        dataset,
+        style: {
+          setProperty: (k: string, v: string) => {
+            styleProps.set(k, v);
+          },
+        },
+      },
+    });
+    return { dataset, styleProps };
+  }
+
+  it('sets hasBackdrop=false, backdropKind=none, and honors pureBlack when mode=media has no valid source', () => {
+    const { dataset } = stubDomRoot('dark');
+    const prefs = makePrefs({
+      pureBlack: true,
+      background: {
+        ...DEFAULT_UI_PREFS.background,
+        mode: 'media',
+        hasStoredBlob: false,
+        mediaExternalUrl: '',
+      },
+    });
+
+    applyUiPrefsToDom(prefs);
+    expect(dataset.hasBackdrop).toBe('false');
+    expect(dataset.backdropKind).toBe('none');
+    expect(dataset.pureBlack).toBe('true');
+
+    applyUiPrefsToDom({ ...prefs, pureBlack: false });
+    expect(dataset.hasBackdrop).toBe('false');
+    expect(dataset.backdropKind).toBe('none');
+    expect(dataset.pureBlack).toBe('false');
+  });
+
+  it('syncs runtime media failure into root DOM flags and recovers when media becomes available again', () => {
+    const { dataset } = stubDomRoot('dark');
+    const prefs = makePrefs({
+      pureBlack: true,
+      background: {
+        ...DEFAULT_UI_PREFS.background,
+        mode: 'media',
+        mediaKind: 'image',
+        hasStoredBlob: false,
+        mediaExternalUrl: 'http://127.0.0.1:1/broken-backdrop.png',
+      },
+    });
+
+    applyUiPrefsToDom(prefs);
+    expect(dataset.hasBackdrop).toBe('true');
+    expect(dataset.backdropKind).toBe('media');
+    expect(dataset.pureBlack).toBe('false');
+
+    // Runtime onError reported by DynamicBackdrop
+    setRuntimeBackdropMediaUnavailable(true, prefs);
+    expect(dataset.hasBackdrop).toBe('false');
+    expect(dataset.backdropKind).toBe('none');
+    expect(dataset.pureBlack).toBe('true');
+
+    // Subsequent applyUiPrefsToDom calls keep failed state intact
+    applyUiPrefsToDom(prefs);
+    expect(dataset.hasBackdrop).toBe('false');
+    expect(dataset.backdropKind).toBe('none');
+    expect(dataset.pureBlack).toBe('true');
+
+    // Recovery when media becomes available again
+    setRuntimeBackdropMediaUnavailable(false, prefs);
+    expect(dataset.hasBackdrop).toBe('true');
+    expect(dataset.backdropKind).toBe('media');
+    expect(dataset.pureBlack).toBe('false');
+  });
+});
+
+describe('probeCustomMediaLoadable and SettingsBackgroundSheet pre-apply validation', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('probes image loadability across onload, onerror, and bounded timeout', async () => {
+    let latestImg: { onload: (() => void) | null; onerror: (() => void) | null; src: string } | null = null;
+    class FakeImage {
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      private _src = '';
+      constructor() {
+        latestImg = this;
+      }
+      get src() { return this._src; }
+      set src(v: string) { this._src = v; }
+    }
+    vi.stubGlobal('Image', FakeImage);
+
+    const okPromise = probeCustomMediaLoadable('https://example.com/ok.png', 'image', 500);
+    latestImg!.onload?.();
+    await expect(okPromise).resolves.toBe(true);
+
+    const errPromise = probeCustomMediaLoadable('http://127.0.0.1:1/broken.png', 'image', 500);
+    latestImg!.onerror?.();
+    await expect(errPromise).resolves.toBe(false);
+
+    vi.useFakeTimers();
+    const timeoutPromise = probeCustomMediaLoadable('https://example.com/slow.png', 'image', 200);
+    vi.advanceTimersByTime(200);
+    await expect(timeoutPromise).resolves.toBe(false);
+    expect(latestImg!.src).toBe('');
+  });
+
+  it('probes video loadability via HTMLVideoElement metadata and error events', async () => {
+    const createdVideos: Array<{
+      preload: string;
+      muted: boolean;
+      playsInline: boolean;
+      src: string;
+      onloadedmetadata: (() => void) | null;
+      onerror: (() => void) | null;
+      load: ReturnType<typeof vi.fn>;
+      removeAttribute: ReturnType<typeof vi.fn>;
+    }> = [];
+    vi.stubGlobal('document', {
+      createElement: (tag: string) => {
+        expect(tag).toBe('video');
+        const vid = {
+          preload: '',
+          muted: false,
+          playsInline: false,
+          src: '',
+          onloadedmetadata: null as (() => void) | null,
+          onloadeddata: null as (() => void) | null,
+          oncanplay: null as (() => void) | null,
+          onerror: null as (() => void) | null,
+          load: vi.fn(),
+          removeAttribute: vi.fn(),
+        };
+        createdVideos.push(vid);
+        return vid;
+      },
+    });
+
+    const okPromise = probeCustomMediaLoadable('https://example.com/clip.mp4', 'video', 500);
+    createdVideos[0]!.onloadedmetadata?.();
+    await expect(okPromise).resolves.toBe(true);
+
+    const errPromise = probeCustomMediaLoadable('http://127.0.0.1:1/broken.mp4', 'video', 500);
+    createdVideos[1]!.onerror?.();
+    await expect(errPromise).resolves.toBe(false);
+  });
+
+  it('submits URL on Enter (respecting IME composition) and rejects unreachable URL without overwriting backdrop', async () => {
+    const probedUrls: string[] = [];
+    let shouldSucceed = false;
+    class FakeImage {
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(v: string) {
+        if (!v) return;
+        probedUrls.push(v);
+        queueMicrotask(() => {
+          if (shouldSucceed) this.onload?.();
+          else this.onerror?.();
+        });
+      }
+    }
+    vi.stubGlobal('Image', FakeImage);
+
+    const priorPrefs = makePrefs({
+      background: {
+        ...DEFAULT_UI_PREFS.background,
+        mode: 'media',
+        mediaKind: 'image',
+        mediaExternalUrl: 'http://127.0.0.1:1/broken-backdrop.png',
+      },
+    });
+    const toasts: string[] = [];
+    const updateUiPrefs = vi.fn();
+
+    let sheetTree: ReactNode = null;
+    function Inspector() {
+      sheetTree = SettingsBackgroundSheet({
+        open: true,
+        inline: true,
+        resolvedTheme: 'dark',
+        onClose: () => {},
+        prefs: priorPrefs,
+        updateUiPrefs,
+        customMediaObjectUrl: '',
+        setCustomMediaObjectUrl: () => {},
+        onToast: (msg) => { toasts.push(msg); },
+      });
+      return null;
+    }
+
+    renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en', setLocale: () => {} }, createElement(Inspector)),
+    );
+
+    const urlInput = collectElements(sheetTree, (el) => el.type === 'input' && el.props.type === 'url')[0]!;
+    expect(urlInput).toBeDefined();
+    expect(urlInput.props.onKeyDown).toBeTypeOf('function');
+
+    // IME composing Enter must be ignored
+    const imeEvt = { key: 'Enter', keyCode: 229, nativeEvent: { isComposing: true }, preventDefault: vi.fn() };
+    (urlInput.props.onKeyDown as (e: unknown) => void)(imeEvt);
+    expect(imeEvt.preventDefault).not.toHaveBeenCalled();
+    expect(probedUrls).toHaveLength(0);
+
+    // Real Enter triggers probe and rejects unreachable URL without calling updateUiPrefs
+    const enterEvt = { key: 'Enter', keyCode: 13, nativeEvent: { isComposing: false }, preventDefault: vi.fn() };
+    (urlInput.props.onKeyDown as (e: unknown) => void)(enterEvt);
+    expect(enterEvt.preventDefault).toHaveBeenCalledTimes(1);
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(probedUrls).toEqual(['http://127.0.0.1:1/broken-backdrop.png']);
+    expect(updateUiPrefs).not.toHaveBeenCalled();
+    expect(toasts).toEqual(['Failed to load media URL. Check the link and try again.']);
+
+    // When probe succeeds, updateUiPrefs persists and emits success toast
+    shouldSucceed = true;
+    toasts.length = 0;
+    const okEnterEvt = { key: 'Enter', keyCode: 13, nativeEvent: { isComposing: false }, preventDefault: vi.fn() };
+    (urlInput.props.onKeyDown as (e: unknown) => void)(okEnterEvt);
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(updateUiPrefs).toHaveBeenCalledTimes(1);
+    expect(toasts).toEqual(['Background URL applied']);
   });
 });
 

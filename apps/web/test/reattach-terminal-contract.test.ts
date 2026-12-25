@@ -147,15 +147,18 @@ function createHarness(connectionMode: ConnectionRuntimeMode, sessionId: string,
   };
 
   let reattach!: (sid: string) => Promise<boolean>;
+  let sendPrompt!: ProductRunActionsDeps['sendPromptRef']['current'];
   function Harness() {
     const actions = useProductRunActions(deps);
     reattach = actions.reattachActiveSessionRun;
+    sendPrompt = actions.sendPrompt;
     return null;
   }
   renderToStaticMarkup(createElement(Harness));
 
   return {
     reattach,
+    sendPrompt,
     deps,
     pushToast,
     sendPromptMock,
@@ -642,5 +645,139 @@ describe('reattachActiveSessionRun server-confirmed terminal contract', () => {
     const h = createHarness('browser-local', 'sess-local');
     expect(await h.reattach('sess-local')).toBe(false);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('sendPrompt skips error-entry injection and preserves pendingApproval when detached run is still active', async () => {
+    installMockWindow('4390');
+    let activeCalls = 0;
+    let sessionFetches = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/v1/product/bootstrap')) return Response.json({ ok: true, sessions: [], memory: {}, skills: [], settings: {} });
+      if (url.includes('/v1/runs/stream')) {
+        return makeSseResponse([
+          'id: 1\nevent: run_start\ndata: {"type":"run_start","runId":"run-sp-1","sessionId":"sess-sp-1","modelId":"gpt-5.4"}\n\n',
+          'id: 2\nevent: approval_required\ndata: {"type":"approval_required","runId":"run-sp-1","sessionId":"sess-sp-1","approvalId":"appr-sp-1","toolCallId":"tc-sp-1","toolName":"exec_shell","code":"shell","reason":"Run cmd","risk":"high"}\n\n',
+        ], 'run-sp-1');
+      }
+      if (url.includes('/v1/runs/run-sp-1/events')) return makeSseResponse([], 'run-sp-1');
+      if (url.includes('/v1/runs/active')) {
+        activeCalls += 1;
+        return Response.json({
+          ok: true,
+          runs: [{
+            runId: 'run-sp-1', sessionId: 'sess-sp-1', startedAt: '2026-12-23T00:00:10Z', finished: false, lastSeq: 2,
+            pendingApproval: { approvalId: 'appr-sp-1', toolCallId: 'tc-sp-1', toolName: 'exec_shell', code: 'shell', reason: 'Run cmd', risk: 'high' },
+          }],
+        });
+      }
+      if (url.includes('/v1/sessions/sess-sp-1')) { sessionFetches += 1; return Response.json({ ok: true, session: makeSession('sess-sp-1') }); }
+      return Response.json({ ok: false }, { status: 404 });
+    }));
+    expect((await fetchProductBootstrap()).connectionMode).toBe('server-hub');
+
+    vi.useFakeTimers();
+    const h = createHarness('server-hub', 'sess-sp-1', 'queued next');
+    const promise = h.sendPrompt('run shell tool', 'sess-sp-1');
+    await vi.runAllTimersAsync();
+    expect(await promise).toBe(true);
+
+    expect(activeCalls).toBe(1);
+    expect(sessionFetches).toBe(0);
+    expect(h.getSessions()[0]?.entries.filter((e) => e.kind === 'assistant')).toEqual([]);
+    expect(h.getPendingApproval()).toMatchObject({ approvalId: 'appr-sp-1', runId: 'run-sp-1', toolName: 'exec_shell' });
+    expect(h.deps.streamingRunRef.current).toBeNull();
+    expect(h.pushToast).toHaveBeenCalledWith(expect.stringContaining('后台运行'));
+    expect(h.sendPromptMock).not.toHaveBeenCalled();
+    expect(h.getQueued()).toEqual([expect.objectContaining({ id: 'q-1', paused: true })]);
+  });
+
+  it('sendPrompt finalizes, clears stale approval, and hydrates canonical session when server confirms run ended', async () => {
+    installMockWindow('4390');
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/v1/product/bootstrap')) return Response.json({ ok: true, sessions: [], memory: {}, skills: [], settings: {} });
+      if (url.includes('/v1/runs/stream')) {
+        return makeSseResponse([
+          'id: 1\nevent: approval_required\ndata: {"type":"approval_required","runId":"run-sp-2","sessionId":"sess-sp-2","approvalId":"appr-stale","toolCallId":"tc-2","toolName":"exec_shell","code":"shell","reason":"Run","risk":"high"}\n\n',
+        ], 'run-sp-2');
+      }
+      if (url.includes('/v1/runs/run-sp-2/events')) return Response.json({ ok: false, error: 'run_not_found' }, { status: 404 });
+      if (url.includes('/v1/runs/active')) return Response.json({ ok: true, runs: [] });
+      if (url.includes('/v1/sessions/sess-sp-2')) {
+        return Response.json({
+          ok: true,
+          session: {
+            ...makeSession('sess-sp-2'),
+            activeLeafId: 'a-done',
+            entries: [
+              ...makeSession('sess-sp-2').entries,
+              { id: 'a-done', parentId: 'u1', kind: 'assistant', timestamp: '2026-12-23T00:01:00Z', harnessMode: 'pi-sovereign', content: 'Canonical answer' },
+            ],
+          },
+        });
+      }
+      return Response.json({ ok: false }, { status: 404 });
+    }));
+    expect((await fetchProductBootstrap()).connectionMode).toBe('server-hub');
+
+    const h = createHarness('server-hub', 'sess-sp-2');
+    expect(await h.sendPrompt('finish prompt', 'sess-sp-2')).toBe(true);
+    expect(h.getPendingApproval()).toBeNull();
+    expect(h.getSessions()[0]?.entries.some((e) => e.content === 'Canonical answer')).toBe(true);
+  });
+
+  it('reattachActiveSessionRun resyncs canonical session on Android HTTP 410 replay_gap and resumes from latestSeq', async () => {
+    installMockWindow('4391');
+    const seenEventUrls: string[] = [];
+    let sessionFetches = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/v1/android/status')) return Response.json({ ok: true, version: '2.10.9', config: {} });
+      if (url.includes('/v1/memory')) return Response.json({ ok: true, memoryMd: '', userMd: '' });
+      if (url.includes('/v1/skills')) return Response.json({ ok: true, skills: [] });
+      if (url.endsWith('/v1/sessions') || url.includes('/v1/sessions?')) return Response.json({ ok: true, sessions: [] });
+      if (url.includes('/v1/runs/active')) {
+        return Response.json({
+          ok: true,
+          runs: [{ runId: 'run-410', sessionId: 'sess-410', startedAt: '2026-12-23T00:00:10Z', finished: false, lastSeq: 1200 }],
+        });
+      }
+      if (url.includes('/v1/runs/run-410/events')) {
+        seenEventUrls.push(url);
+        if (seenEventUrls.length === 1) {
+          return Response.json({
+            ok: false, error: 'replay_gap', resyncRequired: true, runId: 'run-410',
+            afterSeq: 0, oldestRetainedSeq: 177, latestSeq: 1200,
+          }, { status: 410 });
+        }
+        return makeSseResponse([
+          'id: 1201\nevent: text_delta\ndata: {"type":"text_delta","runId":"run-410","sessionId":"sess-410","turn":2,"delta":"live tail"}\n\n',
+          'id: 1202\nevent: run_done\ndata: {"type":"run_done","runId":"run-410","sessionId":"sess-410","turnsExecuted":2,"resolvedModel":"gpt-5.4"}\n\n',
+        ], 'run-410');
+      }
+      if (url.includes('/v1/sessions/sess-410')) {
+        sessionFetches += 1;
+        return Response.json({
+          ok: true,
+          session: {
+            id: 'sess-410', title: 'Long Android Run', createdAt: 1_700_000_000_000, updatedAt: 1_700_000_060_000,
+            activeLeafId: sessionFetches === 1 ? 'a-snap' : 'a-final',
+            entries: [
+              { id: 'u1', parentId: null, kind: 'user', content: 'start task', timestampMs: 1_700_000_000_000 },
+              { id: sessionFetches === 1 ? 'a-snap' : 'a-final', parentId: 'u1', kind: 'assistant', content: sessionFetches === 1 ? 'Resynced snapshot' : 'Final live tail', timestampMs: 1_700_000_060_000 },
+            ],
+          },
+        });
+      }
+      return Response.json({ ok: false }, { status: 404 });
+    }));
+    expect((await fetchProductBootstrap()).connectionMode).toBe('android-standalone');
+
+    const h = createHarness('android-standalone', 'sess-410');
+    expect(await h.reattach('sess-410')).toBe(true);
+    expect(seenEventUrls).toEqual(['/v1/runs/run-410/events?after=0', '/v1/runs/run-410/events?after=1200']);
+    expect(sessionFetches).toBe(2);
+    expect(h.getSessions()[0]?.entries.some((e) => e.content === 'Final live tail')).toBe(true);
   });
 });
