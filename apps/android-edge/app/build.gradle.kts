@@ -242,6 +242,9 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        unitTests.all {
+            it.systemProperty("sun.net.http.allowRestrictedHeaders", "true")
+        }
     }
 }
 
