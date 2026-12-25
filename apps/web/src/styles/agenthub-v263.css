@@ -604,6 +604,7 @@
 .ah-diff-viewer {
   max-height: 260px;
   overflow: auto;
+  overscroll-behavior: contain;
   border-radius: 9px;
   border: 1px solid var(--remote-line);
   background: var(--remote-code-bg);
