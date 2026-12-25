@@ -62,14 +62,22 @@ describe('SkillInstaller', () => {
     expect(installer.origins()).toMatchObject([{ id: 'report', repo: REPO, commit: head }]);
   });
 
-  it('reads only top-level frontmatter keys, and runs no content filter of this machine', async () => {
+  it('reads only top-level frontmatter keys, and ignores this machine\'s Git filters, template and submodule settings', async () => {
     write('skills/report/SKILL.md', '---\nname: 周报\ndescription: >\n  用法如下\n  name: 别的\nmetadata:\n  id: other\n  autoLoad: true\n---\n正文\n');
     write('skills/report/.gitattributes', '*.sh filter=lfs\n*.txt filter=other\n');
     write('skills/report/note.txt', '原文\n');
-    const head = commit();
+    write('.gitmodules', '[submodule "sub"]\n\tpath = sub\n\turl = https://example.com/sub.git\n');
+    git('add', '-A');
+    git('update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},sub`);
+    git('commit', '-qm', 'x');
+    const head = git('rev-parse', 'HEAD');
     const config = join(dir, 'gitconfig');
     const ran = join(dir, 'ran');
-    writeFileSync(config, `[filter "lfs"]\n\tsmudge = echo ran\n\trequired = true\n[filter "other"]\n\tprocess = touch '${ran}'\n\trequired = true\n`);
+    const template = join(dir, 'template');
+    // Copied into a clone, this folder would be in the way of the file written there.
+    mkdirSync(join(template, 'info/attributes'), { recursive: true });
+    writeFileSync(join(template, 'info/attributes/x'), '');
+    writeFileSync(config, `[filter "lfs"]\n\tsmudge = echo ran\n\trequired = true\n[filter "other"]\n\tprocess = touch '${ran}'\n\trequired = true\n[init]\n\ttemplateDir = ${template}\n[submodule]\n\trecurse = true\n\tactive = .\n`);
     vi.stubEnv('GIT_CONFIG_GLOBAL', config);
     vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
     try {

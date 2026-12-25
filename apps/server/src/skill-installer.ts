@@ -269,7 +269,7 @@ export class SkillInstaller {
     busy = true;
     try {
       const root = join(dir, 'repo');
-      const cloned = await this.git(dir, repo, ['clone', '--quiet', '--no-checkout', '--depth', '1', '--no-tags', '--no-recurse-submodules', '--', this.cloneUrl(repo), root], CLONE_TIMEOUT_MS);
+      const cloned = await this.git(dir, repo, ['clone', '--quiet', '--no-checkout', '--template=', '--depth', '1', '--no-tags', '--no-recurse-submodules', '--', this.cloneUrl(repo), root], CLONE_TIMEOUT_MS);
       if (/ENOENT/.test(cloned.stderr)) throw new SkillInstallError('这台机器没有安装 Git，安装后才能从仓库安装技能。');
       if (!cloned.ok) throw new SkillInstallError(`无法下载仓库：${cloned.stderr.trim().split('\n').at(-1)?.slice(0, 300) || '未知错误'}`);
       const head = await execGit(root, ['rev-parse', 'HEAD']);
@@ -293,7 +293,7 @@ export class SkillInstaller {
   private git(cwd: string, repo: string, args: string[], timeoutMs: number) {
     const scheme = new URL(this.cloneUrl(repo)).protocol.slice(0, -1);
     const config = [
-      'core.symlinks=false', 'core.autocrlf=false', 'core.fsmonitor=false', 'core.hooksPath=/dev/null',
+      'core.symlinks=false', 'core.autocrlf=false', 'core.fsmonitor=false', 'core.hooksPath=/dev/null', 'submodule.recurse=false',
       'protocol.allow=never', `protocol.${scheme}.allow=always`,
     ].flatMap((entry) => ['-c', entry]);
     return execGit(cwd, [...config, ...args], timeoutMs, { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' });
