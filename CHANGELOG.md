@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复语音听写生命周期与双轨输入框自适应/快捷键对齐：`useComposerVoice`（`apps/web/src/components/ComposerToolbar.tsx`）在调用 `startDictation` 前分配单调会话令牌并按令牌校验回调（同步触发 `error`/`final` 复位时不再回写过期句柄至 `session.current`，避免 UI 卡死在 `starting`），同时在捕获期 `keydown` 监听中为 `Escape`/`Enter` 补齐 IME 组合态守卫（覆盖 `isComposing`、`keyCode === 229`、`key === "Process"` 及可选共享 `ImeCompositionGuard`）；抽离共享 `useTextareaAutoResize`（`apps/web/src/utils/useTextareaAutoResize.ts`）并在 `OsmatRemoteComposer` 与 `AgentHubComposer` 双轨接入，跳过不可见与 `scrollHeight === 0` 写入以修复非 `field-sizing` 浏览器下恢复多行草稿被锁死在 `30px` 的问题；为 `OsmatRemoteComposer` 补齐 `Cmd+Enter`（`event.metaKey`）移动端发送与运行中引导/排队切换对齐，新增回归测试 `apps/web/test/composer-voice-and-resize.test.ts`。
+
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

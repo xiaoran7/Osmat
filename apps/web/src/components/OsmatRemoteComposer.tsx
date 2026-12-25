@@ -29,6 +29,7 @@ import { isMobilePlatformContext } from '../utils/tauriHostBridge';
 import { useDraftPersistence, writeSessionDraft } from '../utils/experienceContinuity';
 import { useComboboxAria } from '../utils/useAccessibleOverlay';
 import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
+import { useTextareaAutoResize } from '../utils/useTextareaAutoResize';
 import {
   ComposerApprovalBanner, ComposerDelegateFolderModal,
   ComposerFoldedPill, ComposerImageTray, ComposerQueuedBar, ComposerQuotesTray,
@@ -55,9 +56,6 @@ import { IconBranch, IconChevronDown, IconFolder, IconMonitor, IconPlus } from '
 import { registerOverlayBackHandler } from './Primitives';
 
 export { resetComposerDraftScopeForTest, syncComposerDraftScope };
-
-const SUPPORTS_FIELD_SIZING =
-  typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
 
 export interface OsmatRemoteComposerProps {
   store: OsmatProductStore;
@@ -282,15 +280,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     };
   }, [openMenu]);
 
-  useEffect(() => {
-    if (SUPPORTS_FIELD_SIZING) return;
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    const rawH = el.scrollHeight;
-    el.style.height = `${Math.min(168, Math.max(30, rawH))}px`;
-    el.style.overflowY = rawH > 168 ? 'auto' : 'hidden';
-  }, [composerText]);
+  useTextareaAutoResize(textareaRef, composerText, stageVisible && !collapsed);
 
   const visibleApproval =
     store.pendingApproval &&
@@ -413,12 +403,13 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
         return;
       }
     }
-    if ((isMobile && !event.ctrlKey) || voice.active) return;
+    const modKey = event.ctrlKey || event.metaKey;
+    if ((isMobile && !modKey) || voice.active) return;
     if (event.key === 'Enter' && !event.shiftKey && !event.altKey) {
       event.preventDefault();
       if (event.repeat) return;
       if (!isCurrentSessionRunning && canSendIdle) formRef.current?.requestSubmit();
-      else if (isCurrentSessionRunning && canSendIdle) dispatchMidRunPrompt(composerText, event.ctrlKey);
+      else if (isCurrentSessionRunning && canSendIdle) dispatchMidRunPrompt(composerText, modKey);
     }
   };
 

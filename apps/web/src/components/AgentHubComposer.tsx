@@ -40,6 +40,7 @@ import type { SendRemotePromptOptions } from '../state/useAgentHubActions';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { useComboboxAria } from '../utils/useAccessibleOverlay';
 import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
+import { useTextareaAutoResize } from '../utils/useTextareaAutoResize';
 import { useComposerPopoverStyle } from './ComposerModelPopover';
 import { isTextAttachment } from './ComposerAuxiliaryBars';
 import {
@@ -320,6 +321,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   const intakeQueueRef = useRef<SerializedAttachmentQueue | null>(null);
   if (!intakeQueueRef.current) intakeQueueRef.current = createSerializedAttachmentQueue();
   const imeGuard = useImeCompositionGuard({ scopeKey: stageVisible ? sessionScopeKey : null });
+  useTextareaAutoResize(textareaRef, promptDraft, stageVisible);
   const voiceActiveRef = useRef(voice.active);
   voiceActiveRef.current = voice.active;
   useEffect(() => {
