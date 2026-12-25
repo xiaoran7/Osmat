@@ -13,7 +13,7 @@ import {
 import { applySmartEdit, checkPostEditSyntaxAndLines, extractCodeOutlineFromText, searchWorkspaceSymbols } from '../src/code-intel-and-edit.js';
 import { loadDiskSkillsFromOsmatHome, removeCustomSkillFromOsmatHome } from '../src/osmat-home.js';
 import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
-import { executeInteractiveTerminal } from '../src/production-executors.js';
+import { createServerHostToolHandlers, executeInteractiveTerminal } from '../src/production-executors.js';
 import { createDetachedRunEventSink, sanitizeIncomingImages } from '../src/product-run-stream.js';
 import { ProductStore } from '../src/product-store.js';
 import { OsmatHubStore } from '../src/store.js';
@@ -749,5 +749,45 @@ describe('@osmat/server desktop agent runtime parity', () => {
     } finally {
       await acp.dispose();
     }
+  });
+
+  it('fails fast on invalid grep_search regex (desktop & Codemode) and rejects binary/oversized code_outline files', async () => {
+    const dir = await makeTmp();
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    mkdirSync(join(dir, 'assets'), { recursive: true });
+    writeFileSync(join(dir, 'src/sample.ts'), 'export function alpha() { return 1; }\nexport function beta() { return 2; }\n', 'utf8');
+    writeFileSync(join(dir, 'src/empty.ts'), '', 'utf8');
+    writeFileSync(join(dir, 'assets/bin.dat'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]));
+    writeFileSync(join(dir, 'assets/huge.ts'), Buffer.alloc(8 * 1024 * 1024 + 16, 0x61));
+
+    const ws = new NodeWorkspaceOperations(dir);
+    const handlers = createServerHostToolHandlers({ workspace: ws, skipAdbProbe: true });
+
+    const truncRes = await handlers.grepSearch!({ query: 'export function', maxResults: 1 });
+    expect(truncRes).toMatchObject({ truncated: true });
+    expect(Array.isArray(truncRes) ? truncRes : truncRes.matches).toHaveLength(1);
+    await expect(handlers.grepSearch!({ query: '[unclosed', isRegex: true })).rejects.toThrow(/Invalid regex/);
+
+    const cm = await executeQuickJsWasiCodemode(
+      `return await tools.grep_search({ query: "[unclosed", isRegex: true });`,
+      { workspace: ws, productionOnly: true, hostHandlers: handlers },
+    );
+    expect(cm.ok).toBe(false);
+    expect(cm.errorHint).toContain('Invalid regex');
+
+    const binRes = await handlers.codeOutline!({ path: 'assets/bin.dat' });
+    expect(binRes).toMatchObject({ ok: false, path: 'assets/bin.dat', symbols: [] });
+    expect(binRes.error).toContain('binary');
+
+    const hugeRes = await handlers.codeOutline!({ path: 'assets/huge.ts' });
+    expect(hugeRes).toMatchObject({ ok: false, path: 'assets/huge.ts', symbols: [] });
+    expect(hugeRes.error).toContain('8 MiB');
+
+    const emptyRes = await handlers.codeOutline!({ path: 'src/empty.ts' });
+    expect(emptyRes).toMatchObject({ ok: true, path: 'src/empty.ts', totalLines: 0, symbols: [] });
+
+    const okRes = await handlers.codeOutline!({ path: 'src/sample.ts' });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.symbols.map((s) => s.name)).toEqual(['alpha', 'beta']);
   });
 });
