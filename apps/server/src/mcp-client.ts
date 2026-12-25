@@ -14,20 +14,22 @@ import type { WireToolSchema } from '@osmat/protocol';
 import {
   acquireStdioConnection,
   armHttpSessionIdleTimer,
+  attachStdioJsonRpcReader,
   buildMcpServerSignature,
   configureLocalMcpPool,
   deleteHttpSessionEntry,
   disposeLocalMcpPool,
   extractMcpTextContent,
-  formatMcpRpcError,
   getHttpSessionPool,
   getHttpSignatureVersion,
   getLocalMcpPoolStats,
+  isMcpJsonRpcResponse,
   isPlainRecord,
   normalizeMcpCallResponse,
   reconcileMcpPoolScope,
   setHttpSessionEntry,
   terminateMcpChildTree,
+  validateMcpInitializeResponse,
   type CachedHttpSession,
   type McpInvokeResult,
 } from './mcp-pool.js';
@@ -262,7 +264,6 @@ async function invokeOneShotStdioMcp(
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
-    let stdoutBuf = '';
     let stderrTail = '';
     const pending = new Map<number, (msg: Record<string, unknown>) => void>();
 
@@ -294,25 +295,11 @@ async function invokeOneShotStdioMcp(
         sendFrame({ jsonrpc: '2.0', id, method: rpcMethod, params: rpcParams });
       });
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutBuf += chunk.toString('utf8');
-      let nl = stdoutBuf.indexOf('\n');
-      while (nl !== -1) {
-        const line = stdoutBuf.slice(0, nl).trim();
-        stdoutBuf = stdoutBuf.slice(nl + 1);
-        if (line.startsWith('{')) {
-          try {
-            const msg = JSON.parse(line);
-            if (isPlainRecord(msg) && typeof msg.id === 'number') {
-              const handler = pending.get(msg.id);
-              if (handler) {
-                pending.delete(msg.id);
-                handler(msg);
-              }
-            }
-          } catch { /* ignore log lines on stdout */ }
-        }
-        nl = stdoutBuf.indexOf('\n');
+    attachStdioJsonRpcReader(child.stdout, (msg) => {
+      const handler = pending.get(msg.id);
+      if (handler) {
+        pending.delete(msg.id);
+        handler(msg);
       }
     });
     child.stderr?.on('data', (chunk: Buffer) => {
@@ -332,8 +319,9 @@ async function invokeOneShotStdioMcp(
           capabilities: {},
           clientInfo: { name: 'osmat', version: '2.6.8' },
         });
-        if (isPlainRecord(initRes.error)) {
-          finish({ ok: false, error: formatMcpRpcError(initRes.error, 'MCP initialize failed') });
+        const initError = validateMcpInitializeResponse(initRes);
+        if (initError) {
+          finish({ ok: false, error: initError });
           return;
         }
         sendFrame({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
@@ -464,7 +452,10 @@ async function invokeHttpMcp(
     if (ct.includes('text/event-stream')) {
       if (isNotification) return { ok: true, status: res.status, sessionId: nextSessionId };
       const msgs = parseSseJsonRpcMessages(text);
-      const target = msgs.find((m) => m.id === payload.id);
+      const target =
+        typeof payload.id === 'number'
+          ? msgs.find((m) => isMcpJsonRpcResponse(m, payload.id as number))
+          : undefined;
       if (target) return { ok: true, status: res.status, msg: target, sessionId: nextSessionId };
       return {
         ok: false,
@@ -488,9 +479,6 @@ async function invokeHttpMcp(
     if (!call.msg) {
       return { ok: false, error: 'Missing JSON-RPC response payload from HTTP MCP server.' };
     }
-    if (!isPlainRecord(call.msg.error) && !Object.prototype.hasOwnProperty.call(call.msg, 'result')) {
-      return { ok: false, error: 'Malformed JSON-RPC response from HTTP MCP server: missing result.' };
-    }
     return normalizeMcpCallResponse(call.msg);
   };
 
@@ -505,9 +493,8 @@ async function invokeHttpMcp(
       }, undefined, signal);
       if (init.sessionId) activeSessionId = init.sessionId;
       if (!init.ok) return { ok: false, error: init.error };
-      if (init.msg && isPlainRecord(init.msg.error)) {
-        return { ok: false, error: formatMcpRpcError(init.msg.error) };
-      }
+      const initError = validateMcpInitializeResponse(init.msg);
+      if (initError) return { ok: false, error: initError };
       const initialized = await postRpc(
         { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
         activeSessionId,
@@ -558,9 +545,10 @@ async function invokeHttpMcp(
         });
         if (init.sessionId) activeSessionId = init.sessionId;
         if (!init.ok) return { ok: false, error: init.error };
-        if (init.msg && isPlainRecord(init.msg.error)) {
+        const initError = validateMcpInitializeResponse(init.msg);
+        if (initError) {
           if (activeSessionId) teardown(activeSessionId);
-          return { ok: false, error: formatMcpRpcError(init.msg.error) };
+          return { ok: false, error: initError };
         }
         const initialized = await postRpc(
           { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
