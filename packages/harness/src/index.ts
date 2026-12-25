@@ -164,6 +164,8 @@ export {
   evaluateToolApprovalRequirement,
   findFirstKeptEntryId,
   isContextOverflowError,
+  isManualCompactUserEntry,
+  isGuardNudgeEntry,
   rehydratePriorReadState,
   resolveEffectiveLeafId,
   resolvePermissionPolicy,

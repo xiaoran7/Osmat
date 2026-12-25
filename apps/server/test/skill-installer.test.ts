@@ -77,7 +77,7 @@ describe('SkillInstaller', () => {
     // Copied into a clone, this folder would be in the way of the file written there.
     mkdirSync(join(template, 'info/attributes'), { recursive: true });
     writeFileSync(join(template, 'info/attributes/x'), '');
-    writeFileSync(config, `[filter "lfs"]\n\tsmudge = echo ran\n\trequired = true\n[filter "other"]\n\tprocess = touch '${ran}'\n\trequired = true\n[init]\n\ttemplateDir = ${template}\n[submodule]\n\trecurse = true\n\tactive = .\n`);
+    writeFileSync(config, `[filter "lfs"]\n\tsmudge = echo ran\n\trequired = true\n[filter "other"]\n\tprocess = touch '${ran.replace(/\\/g, '/')}'\n\trequired = true\n[init]\n\ttemplateDir = ${template.replace(/\\/g, '/')}\n[submodule]\n\trecurse = true\n\tactive = .\n`);
     vi.stubEnv('GIT_CONFIG_GLOBAL', config);
     vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
     try {
