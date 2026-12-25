@@ -31,6 +31,7 @@ export class TeamError extends Error {}
 export interface TeamHost {
   createSession(team: AgentTeam, name: string, modelId?: string): string;
   sessionExists(sessionId: string): boolean;
+  replies(sessionId: string, limit: number): string[];
   sessionState(sessionId: string): 'idle' | 'running' | 'awaiting_approval';
   /** The registered directory for `path`, or the default one without a path; null when it is not registered. */
   resolveWorkspace(path?: string): string | null;
@@ -86,7 +87,7 @@ export class TeamService {
     return null;
   }
 
-  create(sessionId: string, input: { title: string; workspacePath?: string }): AgentTeam {
+  create(sessionId: string, input: { title: string; workspacePath?: string; leadOnly?: boolean }): AgentTeam {
     if (this.membership(sessionId)) throw new TeamError('这个会话已经在一个团队里。');
     if (this.teams.filter((team) => team.status !== 'ended').length >= MAX_OPEN_TEAMS) throw new TeamError(`最多同时保留 ${MAX_OPEN_TEAMS} 个团队，请先结束不用的团队。`);
     const title = input.title.trim().slice(0, 80);
@@ -95,7 +96,7 @@ export class TeamService {
     if (!workspacePath) throw new TeamError('这个会话的工作区没有登记，无法建立团队。');
     const stamp = this.stamp();
     const team: AgentTeam = {
-      id: `team_${randomUUID().slice(0, 8)}`, title, workspacePath, status: 'active',
+      id: `team_${randomUUID().slice(0, 8)}`, title, workspacePath, status: 'active', leadOnly: input.leadOnly === true,
       members: [{ name: COORDINATOR, role: 'coordinator', sessionId, task: title, state: 'idle', seenSeq: 0 }],
       posts: [], runsLeft: RUN_BUDGET, createdAt: stamp, updatedAt: stamp,
     };
@@ -147,12 +148,29 @@ export class TeamService {
 
   stopMember(teamId: string, rawName: string): void {
     const team = this.requireOpen(teamId);
-    const member = team.members.find((item) => item.name === rawName.trim().replace(/^@/, '').toLowerCase());
-    if (!member || member.role === 'coordinator') throw new TeamError('找不到这个成员。');
+    const member = this.memberNamed(team, rawName);
     member.state = 'stopped';
     this.host.abort(member.sessionId);
     this.append(team, 'system', `${member.name} 已停止。`, [], 'message');
     this.commit();
+  }
+
+  /** Takes effect from the coordinator's next run. */
+  setLeadOnly(teamId: string, leadOnly: boolean): void {
+    this.requireOpen(teamId).leadOnly = leadOnly;
+    this.save();
+  }
+
+  /** The member's latest replies, oldest first; the conversation itself stays where it is. */
+  replies(teamId: string, rawName: string, limit: number): string[] {
+    const member = this.memberNamed(this.require(teamId), rawName);
+    return this.host.replies(member.sessionId, limit);
+  }
+
+  private memberNamed(team: AgentTeam, rawName: string): TeamMember {
+    const member = team.members.find((item) => item.name === rawName.trim().replace(/^@/, '').toLowerCase());
+    if (!member || member.role === 'coordinator') throw new TeamError('找不到这个成员。');
+    return member;
   }
 
   resume(teamId: string): AgentTeam {

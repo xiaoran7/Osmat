@@ -2,10 +2,10 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AgentTeam, WireStreamFn } from '@osmat/protocol';
+import type { AgentTeam, SessionTreeEntry, WireStreamFn } from '@osmat/protocol';
 import type { HeadlessRunResult } from '../src/headless-run.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
-import { buildTeamToolsRuntime } from '../src/routes-teams.js';
+import { buildTeamToolsRuntime, finalReplies, leadRunLimits } from '../src/routes-teams.js';
 import { TeamService, type TeamHost } from '../src/team-service.js';
 
 let dir: string;
@@ -21,6 +21,7 @@ function harness() {
   const host: TeamHost = {
     createSession: (_team, name) => `s-${name}`,
     sessionExists: (id) => !deleted.has(id),
+    replies: (id, limit) => [`${id} 最近 ${limit} 条`],
     sessionState: (id) => (running.has(id) || busy.has(id) ? 'running' : 'idle'),
     resolveWorkspace: (path) => (path === '/gone' ? null : path ?? '/default'),
     run: (sessionId, runId, prompt, workspacePath) => new Promise((resolve) => {
@@ -306,6 +307,50 @@ describe('TeamService', () => {
   });
 });
 
+describe('lead mode', () => {
+  it('reads only final answers on the current branch of a member conversation', () => {
+    const entry = (id: string, parentId: string | null, content: string, extra: Partial<SessionTreeEntry> = {}): SessionTreeEntry =>
+      ({ id, parentId, timestamp: '', kind: 'assistant', harnessMode: 'pi-sovereign', content, ...extra });
+    const entries = [
+      entry('u', null, '任务', { kind: 'user' }),
+      entry('p', 'u', '我先看看', { toolCalls: [{ id: 'c', name: 'read_file', input: {} }] }),
+      entry('a', 'p', '答复'),
+      entry('u2', 'a', '继续', { kind: 'user' }),
+      entry('p2', 'u2', '完整汇报', { toolCalls: [{ id: 'c2', name: 'team', input: {} }] }),
+      entry('z2', 'p2', ''),
+      entry('u3', 'z2', '再来', { kind: 'user' }),
+      entry('p3', 'u3', '开始处理', { toolCalls: [{ id: 'c3', name: 'read_file', input: {} }] }),
+      entry('e', 'p3', '模型报错', { toolStatus: 'failed' }),
+      entry('old', 'u', '另一分支'),
+    ];
+    expect(finalReplies({ entries, activeLeafId: 'e' }, 3)).toEqual(['答复', '完整汇报']);
+    // Stopped or out of turns: the run ends on a turn that still called a tool.
+    expect(finalReplies({ entries, activeLeafId: 'p3' }, 1)).toEqual(['完整汇报']);
+    const steered = [
+      ...entries,
+      entry('s', 'p3', '只改接口', { kind: 'user', title: 'Live Steer Instruction' }),
+      entry('f', 's', '只改了接口'),
+    ];
+    expect(finalReplies({ entries: steered, activeLeafId: 'f' }, 3)).toEqual(['答复', '完整汇报', '只改了接口']);
+  });
+
+  it('limits only the coordinator, and only while it is switched on', async () => {
+    const h = harness();
+    const service = h.open();
+    const team = service.create('lead', { title: 'x', leadOnly: true });
+    service.spawn(team.id, { name: 'a', task: 't' });
+    const limits = leadRunLimits(service, 'lead')!;
+    expect(limits.toolNames.has('team')).toBe(true);
+    for (const name of ['write_file', 'edit_file', 'exec_shell', 'bg_process', 'codemode', 'delegate_subagent', 'desktop_act', 'schedule_manage']) expect(limits.toolNames.has(name)).toBe(false);
+    expect(leadRunLimits(service, 's-a')).toBeNull();
+    const read = await buildTeamToolsRuntime(service, 'lead')!.execute({ name: 'team', input: { action: 'transcript', name: '@a' } });
+    expect(JSON.parse(read!.content).replies).toEqual(['s-a 最近 3 条']);
+    service.setLeadOnly(team.id, false);
+    expect(leadRunLimits(service, 'lead')).toBeNull();
+    service.dispose();
+  });
+});
+
 describe('hub integration', () => {
   let hub: OsmatServerHandle | undefined;
   afterEach(async () => { await hub?.shutdown(); hub = undefined; });
@@ -341,16 +386,18 @@ describe('hub integration', () => {
   }, 30_000);
 
   it('runs a member through the real agent loop and wakes the coordinator conversation', async () => {
-    const script = [
+    const offered: string[][] = [];
+    const script: Array<Record<string, string>> = [
       { action: 'start', title: '目标' },
       { action: 'spawn', name: 'docs', task: '写文档' },
     ];
     const streamTurnOverride: WireStreamFn = async (request) => {
+      offered.push((request.tools ?? []).map((tool) => tool.name));
       const input = script.shift();
       if (!input) request.onEvent?.({ type: 'text_delta', delta: '成员回复' });
       return {
         ok: true, text: input ? '' : '成员回复', thinking: '',
-        toolCalls: input ? [{ id: `call-${input.action}`, name: 'team', input }] : [],
+        toolCalls: input ? [{ id: `call-${input.action}`, name: input.command ? 'exec_shell' : 'team', input }] : [],
         stopReason: input ? 'tool_use' : 'end_turn',
         usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
       } as unknown as Awaited<ReturnType<WireStreamFn>>;
@@ -371,6 +418,15 @@ describe('hub integration', () => {
       const wake = hub!.productStore.getSession(lead)!.entries.filter((entry) => entry.kind === 'user');
       expect(wake.at(-1)!.content).toContain('docs: 成员回复');
     }, { timeout: 15_000 });
+    const lead1 = await fetch(`${url}/v1/teams/${team.id}/lead`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"enabled":true}' });
+    expect(lead1.status).toBe(200);
+    script.push({ command: 'echo hi' });
+    const events = await (await fetch(`${url}/v1/runs/stream`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId: lead, prompt: '直接改吧', permissionPolicy: 'full' }),
+    })).text();
+    expect(events).toContain('[UNAUTHORIZED_TOOL] Tool \\"exec_shell\\"');
+    expect(offered.at(-1)).toContain('team');
+    expect(offered.at(-1)).not.toContain('exec_shell');
     expect((await fetch(`${url}/v1/teams/${team.id}/end`, { method: 'POST' })).status).toBe(200);
     expect(JSON.parse(await readFile(join(dir, 'teams.json'), 'utf8')).teams[0].status).toBe('ended');
   }, 30_000);

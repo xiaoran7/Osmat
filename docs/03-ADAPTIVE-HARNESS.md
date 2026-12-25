@@ -74,6 +74,8 @@
 
 `TeamService` 保存成员名单和留言板，并每 2 秒检查是否有成员需要唤醒。成员会话空闲且有写给它的新留言时，通过 `headless-run.ts` 启动一次运行，把上次之后的全部留言一并交给它；忙碌时留言会留到下一次运行。协调者就是发起团队的会话，只有它能增减成员。团队成员共用同一工作区，写入由现有的冲突检查保护，需要隔离时仍应使用独立 worktree。一次性的独立查询继续使用 `delegate_subagent`。
 
+团队开启 lead 模式后，协调者的运行只带 `LEAD_TOOLS` 里的工具，由 `allowedToolNames` 在工具注册处过滤，因此未列出的工具即使被调用也会返回 `UNAUTHORIZED_TOOL`。
+
 ## 设计参考
 
 Osmat 独立实现了运行循环和工具协议。桌面参考 [Pi](https://github.com/earendil-works/pi) 的会话分支与压缩方式，以及 [Microsoft FreeHand](https://github.com/microsoft/FreeHand) 的模型自主决策与用量反馈。手机参考 [dsh-android-phone](https://github.com/Lovepeace-art/dsh-android-phone) 的读屏和操作工具。检查点保留用户规则和标识符、中断续跑以及子任务报告轮次参考 [Alma](https://github.com/yetone/alma)（MIT）。委派参考 [dsh-Go 的子代理和团队](https://github.com/ccch1mneyyy/dsh-Go/blob/main/docs/guide/zh/15-agents.md) 的独立上下文与任务回执。跨设备传输沿用 AgentHub Remote v3。

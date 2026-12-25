@@ -33,7 +33,7 @@ import {
   createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
 } from './production-executors.js';
 import { buildScheduleToolsRuntime } from './routes-schedules.js';
-import { buildTeamToolsRuntime } from './routes-teams.js';
+import { buildTeamToolsRuntime, leadRunLimits } from './routes-teams.js';
 import { parseDispatchMode, type PrepareRunWorkspaceResult } from './routes-collab.js';
 import { buildBgProcessToolsRuntime } from './bg-process-manager.js';
 import { readWorkspaceAgentsMd } from './context-bootstrap.js';
@@ -250,7 +250,7 @@ export async function handleProductRuntimeRoute(
     const { activeTools, deferredToolPool, toolSchemaMap } = initializeLoopToolSurface({
       decision, surface: decision.executionPlane === 'phone-direct-api' ? 'android' : 'desktop', adbConnected,
       subagentDepth: 0, readonlySubagent: false,
-      options: { tieredTools: useTieredTools, extraTools, priorEntries: existingSession?.entries, activeLeafId: effectiveActiveLeafId },
+      options: { tieredTools: useTieredTools, extraTools, allowedToolNames: leadRunLimits(options.teams, sessionId ?? '')?.toolNames, priorEntries: existingSession?.entries, activeLeafId: effectiveActiveLeafId },
     });
     const deferredTools = deferredToolPool.filter((tool) => !toolSchemaMap.has(tool.name));
     const deferredToolNames = deferredTools.map((tool) => tool.name);
@@ -501,8 +501,9 @@ export async function handleProductRuntimeRoute(
       }
       releaseCollabLease = collabPrep?.release;
       const effectiveWorkspace = baseWorkspace;
+      const lead = leadRunLimits(options.teams, session.sessionId);
       const guardedWorkspace = collabPrep?.workspace ?? baseWorkspace;
-      const coordinationContext = collabPrep?.coordinationContext || undefined;
+      const coordinationContext = [collabPrep?.coordinationContext, lead?.context].filter(Boolean).join('\n\n') || undefined;
 
       // External CLIs (Claude Code / Codex / Gemini CLI / OpenCode) run through the official
       // AgentHub Remote v3 runner (`/v3/remote/runners/:id/commands`), never via ad-hoc local subprocesses.
@@ -694,7 +695,7 @@ export async function handleProductRuntimeRoute(
         ...(availableModels ? { availableModels } : {}),
         ...(effectiveActiveLeafId !== undefined ? { activeLeafId: effectiveActiveLeafId } : {}),
         ...(enableLiveApprovals ? { awaitToolApproval: sink.createApprovalWaiter(() => currentTurnNum, runCtrl.abortController.signal) } : {}),
-        extraTools: composedExtras.extraTools,
+        extraTools: composedExtras.extraTools, allowedToolNames: lead?.toolNames,
         extraToolExecutor: composedExtras.extraToolExecutor,
         streamTurn: streamTurnWithMagpie,
         workspace: guardedWorkspace,

@@ -129,6 +129,13 @@ export function ContextTeamPanel({ store, active }: { store: OsmatProductStore; 
         </div>
       ) : null}
 
+      {!ended ? (
+        <label className="ctx-collab-check">
+          <input type="checkbox" checked={team.leadOnly === true} disabled={busy} onChange={(event) => void send('lead', { enabled: event.target.checked })} />
+          <span>{isEn ? 'Coordinator only assigns work: no editing or commands, from its next run' : '协调者只派活：从下次运行起不改文件、不执行命令'}</span>
+        </label>
+      ) : null}
+
       <ul className="ctx-team-list" aria-label={isEn ? 'Members' : '成员'}>{team.members.map(renderMember)}</ul>
 
       <span className="ctx-section-title">{isEn ? 'Board' : '留言板'}</span>
