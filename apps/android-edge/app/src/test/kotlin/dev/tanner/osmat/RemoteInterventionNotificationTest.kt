@@ -20,6 +20,7 @@ import java.nio.file.Files
 import javax.crypto.KeyGenerator
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
@@ -499,6 +500,70 @@ class RemoteInterventionNotificationTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `FCM question and cancel_question use scoped notification ids across sessions and clean legacy ids on cancel`() {
+        val postA = assertIs<AgentHubFcmPayloadHandler.ParsedAction.Post>(
+            AgentHubFcmPayloadHandler.parsePayload(
+                mapOf(
+                    "type" to "question",
+                    "runner_id" to "pc-1",
+                    "hub_session_id" to "hub-1",
+                    "turn_id" to "turn-1",
+                    "question_id" to "q-dup",
+                    "body" to "Session A question",
+                ),
+            ),
+        )
+        val postB = assertIs<AgentHubFcmPayloadHandler.ParsedAction.Post>(
+            AgentHubFcmPayloadHandler.parsePayload(
+                mapOf(
+                    "type" to "question",
+                    "runner_id" to "pc-1",
+                    "hub_session_id" to "hub-2",
+                    "turn_id" to "turn-1",
+                    "question_id" to "q-dup",
+                    "body" to "Session B question",
+                ),
+            ),
+        )
+        val expectedA = AgentHubFcmPayloadHandler.questionNotificationId("q-dup", "ah:pc-1::hub-1", "turn-1")
+        val expectedB = AgentHubFcmPayloadHandler.questionNotificationId("q-dup", "ah:pc-1::hub-2", "turn-1")
+        val sessionOnlyA = AgentHubFcmPayloadHandler.questionNotificationId("q-dup", "ah:pc-1::hub-1")
+        val legacyId = AgentHubFcmPayloadHandler.questionNotificationId("q-dup")
+        assertEquals(expectedA, postA.notifId)
+        assertEquals(expectedB, postB.notifId)
+        assertNotEquals(postA.notifId, postB.notifId)
+
+        // Simulating post-restart cancel_question when RemoteWorkMonitor.watching is empty:
+        // must cancel Session A's scoped id (matching polled notification), session-only id, and legacy unscoped id,
+        // without canceling Session B's scoped notification id.
+        val ctx = TestQuestionActivity(InMemoryQuestionPrefs())
+        AgentHubFcmPayloadHandler.trackActiveInterventionNotification(expectedA)
+        AgentHubFcmPayloadHandler.trackActiveInterventionNotification(expectedB)
+        AgentHubFcmPayloadHandler.trackActiveInterventionNotification(legacyId)
+        val canceledIds = mutableListOf<Int>()
+        val handled = AgentHubFcmPayloadHandler.handleIncoming(
+            context = ctx,
+            data = mapOf(
+                "type" to "cancel_question",
+                "runner_id" to "pc-1",
+                "hub_session_id" to "hub-1",
+                "turn_id" to "turn-1",
+                "question_id" to "q-dup",
+            ),
+            onRemoteQuestionCancelled = { _, _, _ -> },
+            cancelNotification = { _, id ->
+                canceledIds.add(id)
+                true
+            },
+        )
+        assertTrue(handled)
+        assertEquals(listOf(expectedA, sessionOnlyA, legacyId), canceledIds)
+        assertFalse(AgentHubFcmPayloadHandler.isActiveInterventionNotification(expectedA))
+        assertFalse(AgentHubFcmPayloadHandler.isActiveInterventionNotification(legacyId))
+        assertTrue(AgentHubFcmPayloadHandler.isActiveInterventionNotification(expectedB))
     }
 
     private class TestQuestionActivity(private val prefs: SharedPreferences) : Activity() {

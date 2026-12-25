@@ -495,6 +495,7 @@ internal object AgentHubFcmPayloadHandler {
             nativeSessionId.isNotEmpty() -> nativeSessionId
             else -> null
         }
+        val turnId = readTurnId(data)
 
         if (type == "cancel_approval") {
             val approvalId = readApprovalId(data)
@@ -513,7 +514,7 @@ internal object AgentHubFcmPayloadHandler {
             val questionId = data["question_id"]?.trim().orEmpty()
             return if (questionId.isNotEmpty()) {
                 ParsedAction.Cancel(
-                    notifId = questionNotificationId(questionId),
+                    notifId = questionNotificationId(questionId, sessionKey, turnId),
                     kind = "question",
                     targetId = questionId,
                     sessionKey = sessionKey,
@@ -543,7 +544,7 @@ internal object AgentHubFcmPayloadHandler {
 
         val notifId = when {
             type == "approval" && approvalId.isNotEmpty() -> approvalNotificationId(approvalId)
-            type == "question" && questionId.isNotEmpty() -> questionNotificationId(questionId)
+            type == "question" && questionId.isNotEmpty() -> questionNotificationId(questionId, sessionKey, turnId)
             !eventId.isNullOrEmpty() -> notificationIdForKey("evt:$eventId")
             !sessionKey.isNullOrEmpty() -> notificationIdForKey("sess:$sessionKey:$type")
             else -> notificationIdForKey("msg:$title:$body")
@@ -573,6 +574,12 @@ internal object AgentHubFcmPayloadHandler {
         )
     }
 
+    private fun cancelSystemNotification(context: Context, notifId: Int): Boolean = runCatching {
+        val nm = OsmatNotificationHelper.ensureAlertChannel(context)
+        nm?.cancel(notifId)
+        nm != null
+    }.getOrDefault(false)
+
     fun handleIncoming(
         context: Context,
         data: Map<String, String>,
@@ -583,6 +590,7 @@ internal object AgentHubFcmPayloadHandler {
         deliverNotification: (Context, Int, String, String, String?, String, Boolean) -> Boolean = ::postNotification,
         onRemoteQuestionCancelled: (String, String?, String) -> Unit = OsmatWorkOverlayManager::onRemoteQuestionCancelled,
         playAlertSound: (Context) -> Boolean = OsmatNotificationHelper::playAlertSound,
+        cancelNotification: (Context, Int) -> Boolean = ::cancelSystemNotification,
     ): Boolean {
         val type = data["type"]?.trim()?.lowercase()
         val completion = type == "reply" || type == "desktop_idle" || type == "error"
@@ -597,17 +605,26 @@ internal object AgentHubFcmPayloadHandler {
             ParsedAction.Ignore -> false
             is ParsedAction.Cancel -> {
                 recordCancelTombstone(action.kind, action.targetId, sessionKey = action.sessionKey, turnId = turnId)
-                untrackActiveInterventionNotification(action.notifId)
-                untrackActiveAgentHubNotification(action.notifId)
+                val cancelIds = linkedSetOf(action.notifId)
+                if (action.kind == "question") {
+                    if (!action.sessionKey.isNullOrBlank() && turnId.isNotEmpty()) {
+                        cancelIds.add(questionNotificationId(action.targetId, action.sessionKey))
+                    }
+                    cancelIds.add(questionNotificationId(action.targetId))
+                }
+                cancelIds.forEach { id ->
+                    untrackActiveInterventionNotification(id)
+                    untrackActiveAgentHubNotification(id)
+                }
                 when (action.kind) {
                     "approval" -> OsmatWorkOverlayManager.onRemoteApprovalCancelled(action.targetId, action.sessionKey)
                     "question" -> onRemoteQuestionCancelled(action.targetId, action.sessionKey, turnId)
                 }
-                runCatching {
-                    val nm = OsmatNotificationHelper.ensureAlertChannel(context)
-                    nm?.cancel(action.notifId)
-                    nm != null
-                }.getOrDefault(false)
+                var canceled = false
+                cancelIds.forEach { id ->
+                    if (cancelNotification(context, id)) canceled = true
+                }
+                canceled
             }
             is ParsedAction.Post -> {
                 if (isCanceledTombstone(action.kind, action.targetId, sessionKey = action.sessionKey, turnId = turnId)) return false
