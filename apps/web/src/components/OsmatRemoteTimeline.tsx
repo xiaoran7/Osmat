@@ -5,7 +5,7 @@
  * Author: Tanner
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { MagpieSessionRouteResponse } from '@osmat/protocol';
+import { classifyRunError, isModelSettingsRecoverableError, type MagpieSessionRouteResponse } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { buildSiblingBranchIndex, getSessionActiveBranchEntries, type BranchSiblingInfo } from '../state/productSessionTree';
 import { isMissingModelErrorText } from '../state/productRunStreamProcessor';
@@ -17,7 +17,7 @@ import { groupVisibleIntoTurns } from '../utils/chatViewportStage';
 import { readHistoryStart } from '../utils/experienceContinuity';
 import { labelDagCategory, labelDagStatus } from '../utils/copyLabels';
 import { useOsmatChatViewportStage } from '../utils/useChatViewportStage';
-import { IconChevronRight, IconClose } from './Icons';
+import { IconAlertFence, IconChevronRight, IconClose, IconRefresh, IconSliders } from './Icons';
 import { LiveTurnProgress, TurnDuration } from './LiveTurnProgress';
 import { MarkdownView } from './MarkdownView';
 import { RemoteMessageImages } from './RemoteMessageImages';
@@ -455,9 +455,24 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     const modelName = modelObj?.displayName ?? entry.modelId ?? 'Osmat Agent';
     const bodyText = entry.content ?? '';
     const isLatestAssistant = !isStreamingSession && entry.id === lastAssistantEntryId;
+    const isFailedEntry = Boolean(
+      entry.isError || entry.toolStatus === 'failed' || isMissingModelErrorText(bodyText),
+    );
+    const resolvedErrorCode = isFailedEntry
+      ? classifyRunError({ code: entry.errorCode, message: bodyText })
+      : null;
+    const diagnosis = resolvedErrorCode ? t.runErrorDiagnosis[resolvedErrorCode] : null;
+    const inlineRetry = stableAssistantRegenerateEntry
+      ? () => stableAssistantRegenerateEntry(entry.id)
+      : isLatestAssistant && stableRetryLastTurn
+        ? stableRetryLastTurn
+        : undefined;
+    const showModelSettings = Boolean(
+      onOpenModelSettings && resolvedErrorCode && isModelSettingsRecoverableError(resolvedErrorCode),
+    );
 
     const showInlineThinking = showReasoning && !block.omitThinking && Boolean(entry.thinking?.trim());
-    if (!bodyText.trim() && !showInlineThinking && !(entry.dagSnapshot && entry.dagSnapshot.length > 0)) {
+    if (!bodyText.trim() && !showInlineThinking && !isFailedEntry && !(entry.dagSnapshot && entry.dagSnapshot.length > 0)) {
       return null;
     }
 
@@ -471,11 +486,40 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
             <ThinkingBlock title={locale === 'en' ? 'Reasoning' : '思考过程'} text={entry.thinking} />
           ) : null}
           {bodyText.trim() ? <MarkdownView content={bodyText} findQuery={entryHighlightQuery} keyPrefix={entry.id} /> : null}
-          {onOpenModelSettings && isMissingModelErrorText(bodyText) ? (
-            <div style={{ display: 'flex', justifyContent: 'flex-start', marginTop: 8 }}>
-              <button type="button" className="btn btn-compact btn-primary" onClick={onOpenModelSettings}>
-                {t.openModelSettingsAction}
-              </button>
+          {diagnosis && resolvedErrorCode ? (
+            <div className="run-error-recovery" data-error-code={resolvedErrorCode} role="status">
+              <div className="run-error-diagnosis">
+                <span className="run-error-title">
+                  <IconAlertFence size={14} className="run-error-icon" />
+                  <span>{diagnosis.label}</span>
+                </span>
+                <span className="run-error-hint">{diagnosis.hint}</span>
+              </div>
+              {inlineRetry || showModelSettings ? (
+                <div className="run-error-actions">
+                  {inlineRetry ? (
+                    <button
+                      type="button"
+                      className={`btn btn-compact ${showModelSettings && resolvedErrorCode === 'no_model' ? 'btn-subtle' : 'btn-primary'}`}
+                      disabled={isAnySessionStreaming}
+                      onClick={inlineRetry}
+                    >
+                      <IconRefresh size={13} />
+                      <span>{t.runErrorRetryAction}</span>
+                    </button>
+                  ) : null}
+                  {showModelSettings && onOpenModelSettings ? (
+                    <button
+                      type="button"
+                      className={`btn btn-compact ${resolvedErrorCode === 'no_model' || !inlineRetry ? 'btn-primary' : 'btn-subtle'}`}
+                      onClick={onOpenModelSettings}
+                    >
+                      <IconSliders size={13} />
+                      <span>{t.openModelSettingsAction}</span>
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           ) : null}
           {entry.dagSnapshot && entry.dagSnapshot.length > 0 ? (
@@ -519,7 +563,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
             {durationMs !== undefined && showActions ? <TurnDuration durationMs={durationMs} isEn={locale === 'en'} /> : null}
             {isJumpHit ? renderSearchHitBadge() : null}
           </footer>}
-          {showSuggestedReplies && isLatestAssistant && !findQuery ? (
+          {showSuggestedReplies && isLatestAssistant && !isFailedEntry && !findQuery ? (
             <div className="timeline-followup-row">
               {buildContextualFollowups(bodyText, locale, t.suggestedFollowups).map((chip) => (
                 <button key={chip} type="button" className="timeline-followup-chip" onClick={() => void store.sendPrompt(chip)}>

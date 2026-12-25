@@ -490,6 +490,23 @@ dialog.local-int-dialog::backdrop {
   margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--remote-line);
 }
 
+/* Inline Run Error Diagnosis & Recovery Actions */
+.run-error-recovery {
+  margin-top: 10px; padding: 10px 12px; border-radius: 12px;
+  border: 1px solid var(--danger-border);
+  background: color-mix(in oklab, var(--danger-tint) 65%, var(--remote-surface));
+  display: flex; flex-direction: column; gap: 8px;
+}
+.run-error-diagnosis { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.run-error-title {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 0.84375rem; font-weight: 600; line-height: 1.4; color: var(--danger-ink);
+}
+.run-error-icon { flex-shrink: 0; }
+.run-error-hint { font-size: 0.8125rem; font-weight: 400; line-height: 1.5; color: var(--remote-secondary); overflow-wrap: anywhere; }
+.run-error-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.run-error-actions .btn { display: inline-flex; align-items: center; gap: 5px; }
+
 @media (max-width: 900px) { .capability-grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 700px) {
   .product-subpage { padding: 14px 14px 28px; }

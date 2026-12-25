@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 为本地运行错误补充结构化分类与行内恢复操作（`packages/protocol/src/run-error.ts`、`packages/harness/src/agent-loop.ts`、`apps/server/src/routes-product-runtime.ts`、`apps/web/src/state/productRunStreamProcessor.ts`、`apps/web/src/components/OsmatRemoteTimeline.tsx`）：在 `@osmat/protocol` 新增零依赖 `classifyRunError`（`no_model`、`auth`、`rate_limit`、`timeout_network`、`context_limit`、`unknown`）与可选 `SessionTreeEntry.errorCode`；服务端与 harness 在非主动中止的 `run_error` 事件与失败条目中附带错误码并标记 `isError: true`；Web 端按当前中英文语言展示诊断说明并在失败消息下方直接提供"重试"与（针对 `no_model`/`auth`/`rate_limit`）"前往模型设置"行内按钮，保留流式中断前的已输出正文并兼容旧版无 `errorCode` 历史条目。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
