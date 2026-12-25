@@ -42,6 +42,7 @@ export const MODAL_MESSAGES_ZH = {
   cmdkRefreshGateway: '刷新工作站与会话状态',
   cmdkRefreshLocal: '重新同步控制面与端侧状态',
   cmdkOpenSettings: '打开系统与网关设置',
+  cmdkKeyboardShortcuts: '查看快捷键列表',
   cmdkFindInChat: '在当前对话中搜索关键词',
   cmdkExportMarkdown: '导出当前会话为 Markdown (.md)',
 
@@ -66,6 +67,14 @@ export const MODAL_MESSAGES_ZH = {
   checkpointsRestored: '已还原',
   checkpointsRollingBack: '回滚中…',
   checkpointsRollbackBtn: '一键回滚文件',
+
+  // Keyboard Shortcuts Modal (Ctrl/Cmd+/)
+  shortcutsTitle: '快捷键',
+  shortcutsSearchPlaceholder: '搜索快捷键、功能或按键（支持中英文）…',
+  shortcutsSearchAria: '搜索快捷键',
+  shortcutsClearSearchAria: '清除搜索',
+  shortcutsCloseAria: '关闭快捷键窗口',
+  shortcutsEmptyResult: (query: string) => `未找到与 "${query}" 匹配的快捷键`,
 } as const;
 
 export const MODAL_MESSAGES_EN = {
@@ -106,6 +115,7 @@ export const MODAL_MESSAGES_EN = {
   cmdkRefreshGateway: 'Refresh workstation & session status',
   cmdkRefreshLocal: 'Resync control plane & device status',
   cmdkOpenSettings: 'Open system & gateway settings',
+  cmdkKeyboardShortcuts: 'Keyboard Shortcuts',
   cmdkFindInChat: 'Find in current conversation',
   cmdkExportMarkdown: 'Export current session as Markdown (.md)',
 
@@ -130,4 +140,12 @@ export const MODAL_MESSAGES_EN = {
   checkpointsRestored: 'Restored',
   checkpointsRollingBack: 'Rolling back…',
   checkpointsRollbackBtn: 'Rollback file',
+
+  // Keyboard Shortcuts Modal (Ctrl/Cmd+/)
+  shortcutsTitle: 'Keyboard Shortcuts',
+  shortcutsSearchPlaceholder: 'Search shortcuts, actions, or keys (EN / 中文)…',
+  shortcutsSearchAria: 'Search keyboard shortcuts',
+  shortcutsClearSearchAria: 'Clear search',
+  shortcutsCloseAria: 'Close keyboard shortcuts dialog',
+  shortcutsEmptyResult: (query: string) => `No shortcuts matching "${query}"`,
 } as const;

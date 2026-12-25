@@ -5,6 +5,7 @@
  */
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import '../styles/magpie-plugin.css';
+import { useI18n } from '../i18n/messages';
 import type { MagpieProbeOutcome } from '../lib/magpiePluginClient';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import { IconCheck, IconRefresh, IconShieldKey, IconSpark } from './Icons';
@@ -36,6 +37,7 @@ export function MagpiePluginSheet({
   onToast,
   onOpenTelemetry,
 }: MagpiePluginSheetProps) {
+  const { m } = useI18n();
   const { config, savingConfig } = magpiePlugin;
   const [enabled, setEnabled] = useState(config.enabled);
   const [reusePrimary, setReusePrimary] = useState(config.reusePrimaryEndpoint);
@@ -90,7 +92,7 @@ export function MagpiePluginSheet({
     e.preventDefault();
     const trimmedBaseUrl = baseUrl.trim();
     if (enabled && !reusePrimary && (!trimmedBaseUrl || !isValidHttpUrl(trimmedBaseUrl))) {
-      onToast('请输入有效的 http:// 或 https:// Magpie 网关地址');
+      onToast(m.mpInvalidUrlToast);
       return;
     }
     const ok = await magpiePlugin.saveConfig({
@@ -108,7 +110,7 @@ export function MagpiePluginSheet({
       dirtyRef.current = false;
       setApiKeyDraft('');
       setClearApiKey(false);
-      onToast(enabled ? 'Magpie 云端插件已保存并启用' : 'Magpie 云端插件已关闭');
+      onToast(enabled ? m.mpSavedEnabledToast : m.mpSavedDisabledToast);
     }
   };
 
@@ -135,7 +137,7 @@ export function MagpiePluginSheet({
       );
       if (seq !== probeSeqRef.current || controller.signal.aborted) return;
       setProbeResult(res);
-      onToast(res.ok ? `已连通云端 Magpie（${res.modelsCount ?? 0} 个模型）` : (res.message ?? '探测失败'));
+      onToast(res.ok ? m.mpProbeConnectedToast(res.modelsCount ?? 0) : (res.message ?? m.mpProbeFailedFallback));
     } finally {
       if (seq === probeSeqRef.current) {
         setProbing(false);
@@ -150,19 +152,19 @@ export function MagpiePluginSheet({
       <div className="ht-settings-group">
         <SettingsSwitchRow
           icon={<IconSpark size={15} />}
-          title="启用 Magpie 云端只读插件"
-          detail="连接云端 Magpie 网关查询配额、用量、路由追踪与云端 MCP"
+          title={m.mpEnableTitle}
+          detail={m.mpEnableDetail}
           checked={enabled}
           onChange={(next) => { dirtyRef.current = true; setEnabled(next); invalidateProbe(); }}
         />
         <SettingsDivider />
         <SettingsSwitchRow
           icon={<IconShieldKey size={15} />}
-          title="复用主模型网关地址与 Key"
+          title={m.mpReusePrimaryTitle}
           detail={
             config.effectiveBaseUrl
-              ? `当前生效：${config.effectiveBaseUrl}`
-              : '当 Osmat 主模型接口已指向 Magpie 时可直接复用，无需重复填写'
+              ? m.mpReusePrimaryEffective(config.effectiveBaseUrl)
+              : m.mpReusePrimaryDetail
           }
           checked={reusePrimary}
           onChange={(next) => {
@@ -178,13 +180,13 @@ export function MagpiePluginSheet({
         <div className="mp-field-grid">
           <label className="mp-field">
             <span className="mp-field-label">
-              <span>Magpie 网关地址</span>
+              <span>{m.mpGatewayUrlLabel}</span>
             </span>
             <div className="field-shell">
               <input
                 type="url"
                 className="field-input mono"
-                placeholder="https://api.example.com 或内网网关地址"
+                placeholder={m.mpGatewayUrlPlaceholder}
                 value={baseUrl}
                 onChange={(e) => { dirtyRef.current = true; setBaseUrl(e.target.value); invalidateProbe(); }}
               />
@@ -193,7 +195,7 @@ export function MagpiePluginSheet({
 
           <label className="mp-field">
             <span className="mp-field-label">
-              <span>访问密钥 (API Key)</span>
+              <span>{m.mpApiKeyLabel}</span>
               {hasSavedCustomKey ? (
                 <span className="mp-field-label-actions">
                   {config.apiKeyMasked ? <span className="pill pill-ok mono">{config.apiKeyMasked}</span> : null}
@@ -207,7 +209,7 @@ export function MagpiePluginSheet({
                       invalidateProbe();
                     }}
                   >
-                    清除已存密钥
+                    {m.mpClearSavedKey}
                   </button>
                 </span>
               ) : null}
@@ -216,7 +218,7 @@ export function MagpiePluginSheet({
               <input
                 type="password"
                 className="field-input mono"
-                placeholder={hasSavedCustomKey ? '留空保持已保存的 Key 不变' : '粘贴 Magpie 访问密钥'}
+                placeholder={hasSavedCustomKey ? m.mpApiKeyKeepPlaceholder : m.mpApiKeyPastePlaceholder}
                 value={apiKeyDraft}
                 onChange={(e) => {
                   dirtyRef.current = true;
@@ -231,12 +233,12 @@ export function MagpiePluginSheet({
       ) : null}
 
       <label className="mp-field">
-        <span className="mp-field-label">指定路由账号（可选）</span>
+        <span className="mp-field-label">{m.mpPinnedAccountLabel}</span>
         <div className="field-shell">
           <input
             type="text"
             className="field-input"
-            placeholder="留空按网关自动路由"
+            placeholder={m.mpPinnedAccountPlaceholder}
             value={pinnedAccount}
             onChange={(e) => { dirtyRef.current = true; setPinnedAccount(e.target.value); }}
           />
@@ -250,17 +252,17 @@ export function MagpiePluginSheet({
           role={probeResult.ok ? 'status' : 'alert'}
         >
           <div className="mp-probe-head">
-            <strong>{probeResult.ok ? '云端 Magpie 连接正常' : '连接探测失败'}</strong>
+            <strong>{probeResult.ok ? m.mpProbeOkTitle : m.mpProbeErrTitle}</strong>
             {probeResult.ok ? (
               <span className={`pill ${probeResult.heldKey ? 'pill-muted' : 'pill-ok'}`}>
-                {probeResult.heldKey ? '受限只读模式' : '完整只读遥测'}
+                {probeResult.heldKey ? m.mpHeldKeyBadge : m.mpFullTelemetryBadge}
               </span>
             ) : null}
           </div>
           <div className="muted-text mono" style={{ fontSize: '0.75rem', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
             {probeResult.ok
-              ? `${probeResult.hello?.version ? `v${probeResult.hello.version} · ` : ''}${probeResult.modelsCount ?? 0} 个可用模型 · ${probeResult.baseUrl ?? ''}`
-              : (probeResult.message ?? probeResult.error ?? '无法连接')}
+              ? m.mpProbeModelsSummary(probeResult.hello?.version ?? '', probeResult.modelsCount ?? 0, probeResult.baseUrl ?? '')
+              : (probeResult.message ?? probeResult.error ?? m.mpUnableToConnect)}
           </div>
         </div>
       ) : null}
@@ -273,7 +275,7 @@ export function MagpiePluginSheet({
           onClick={() => void handleProbe()}
         >
           <IconRefresh size={14} />
-          <span>{probing ? '探测中…' : '测试连接'}</span>
+          <span>{probing ? m.mpProbing : m.mpTestConnection}</span>
         </button>
 
         {config.enabled ? (
@@ -285,13 +287,13 @@ export function MagpiePluginSheet({
               onOpenTelemetry();
             }}
           >
-            <span>查看配额看板</span>
+            <span>{m.mpOpenQuotaBoard}</span>
           </button>
         ) : null}
 
         <button type="submit" className="btn btn-primary" style={{ marginLeft: 'auto' }} disabled={savingConfig}>
           <IconCheck size={14} />
-          <span>{savingConfig ? '保存中…' : '保存配置'}</span>
+          <span>{savingConfig ? m.mpSavingConfig : m.mpSaveConfig}</span>
         </button>
       </div>
     </form>
@@ -300,7 +302,7 @@ export function MagpiePluginSheet({
   if (inline) return formBody;
 
   return (
-    <BottomSheet open={open} onClose={onClose} title="Magpie 云端网关插件">
+    <BottomSheet open={open} onClose={onClose} title={m.mpPluginSheetTitle}>
       {formBody}
     </BottomSheet>
   );
