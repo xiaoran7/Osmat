@@ -261,9 +261,11 @@ export class TeamService {
     // A stop or an ended team already settled this member; its aborted run is not news.
     if (this.stateOf(member) !== 'stopped' && team.status !== 'ended') {
       if (result.superseded) {
-        // Its board messages are delivered again once the conversation is free.
-        if (this.stateOf(member) === 'running') member.state = 'idle';
-        redeliver();
+        const state = this.stateOf(member);
+        const posted = team.posts.some((post) => post.seq > before && post.from === member.name);
+        if (state === 'running') member.state = 'idle';
+        // Redeliver only when the superseded run made no board progress and has not completed.
+        if (state === 'running' && !posted) redeliver();
       } else if (!result.ok) {
         member.state = 'failed';
         this.append(team, 'system', `${member.name} 运行失败：${result.error ?? '未知错误'}`, member.role === 'worker' ? [COORDINATOR] : [], 'error');

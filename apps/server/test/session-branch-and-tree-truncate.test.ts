@@ -610,4 +610,83 @@ describe('Branch allowedTools/activeLeafId persistence & tree-aware truncation (
       store3.close();
     }
   });
+
+  it('validates session and entry boundaries before aborting active runs or bumping session epochs', async () => {
+    const dataDir = makeTempDir('osmat-truncate-guard-data-');
+    const workspaceDir = makeTempDir('osmat-truncate-guard-ws-');
+    const now = '2026-12-25T00:00:00.000Z';
+
+    const srv = createOsmatServer({ port: 0, dataDir, workspaceDir, skipAdbProbe: true });
+    activeServers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+    const store = srv.productStore;
+
+    store.createSession({ sessionId: 'sess_guard', title: 'Guard Session' });
+    store.appendSessionEntries('sess_guard', [
+      { id: 'e1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'first' },
+      { id: 'e2', parentId: 'e1', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'second' },
+    ]);
+
+    const activeRun = store.registerRun('run_guard', 'sess_guard');
+    const initialEpoch = store.getSessionEpoch('sess_guard');
+
+    // 1. Missing session: returns undefined without creating orphan epoch or aborting any run
+    const missingRun = store.registerRun('run_missing', 'sess_missing');
+    expect(store.truncateSessionEntries('sess_missing', { beforeEntryId: 'e1' })).toBeUndefined();
+    expect(store.getSessionEpoch('sess_missing')).toBe(0);
+    expect(missingRun.abortController.signal.aborted).toBe(false);
+    expect(store.getActiveRun('sess_missing')).toBe(missingRun);
+    store.finishRun('run_missing', missingRun);
+
+    // 2. Nonexistent beforeEntryId / afterEntryId leave active run unaborted and epoch unchanged
+    expect(store.truncateSessionEntries('sess_guard', { beforeEntryId: 'missing-before' })).toBeUndefined();
+    expect(store.truncateSessionEntries('sess_guard', { afterEntryId: 'missing-after' })).toBeUndefined();
+    expect(activeRun.abortController.signal.aborted).toBe(false);
+    expect(store.getActiveRun('sess_guard')).toBe(activeRun);
+    expect(store.getSessionEpoch('sess_guard')).toBe(initialEpoch);
+
+    // HTTP POST /v1/sessions/:id/truncate returns 404 without aborting active run or bumping epoch
+    const resBefore = await fetch(`${url}/v1/sessions/sess_guard/truncate`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ beforeEntryId: 'missing-http-before' }),
+    });
+    expect(resBefore.status).toBe(404);
+    const resAfter = await fetch(`${url}/v1/sessions/sess_guard/truncate`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ afterEntryId: 'missing-http-after' }),
+    });
+    expect(resAfter.status).toBe(404);
+    expect(activeRun.abortController.signal.aborted).toBe(false);
+    expect(store.getActiveRun('sess_guard')).toBe(activeRun);
+    expect(store.getSessionEpoch('sess_guard')).toBe(initialEpoch);
+
+    // Active run can still append with its original expectedEpoch after rejected truncations
+    expect(
+      store.appendSessionEntriesFast(
+        'sess_guard',
+        [{ id: 'e3', parentId: 'e2', timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'still-alive' }],
+        undefined,
+        initialEpoch,
+      ),
+    ).toBe(true);
+
+    // 3. Valid truncation aborts active run, increments epoch, and fences stale appendSessionEntriesFast writes
+    const truncated = store.truncateSessionEntries('sess_guard', { beforeEntryId: 'e2' });
+    expect(truncated?.entries.map((e) => e.id)).toEqual(['e1']);
+    expect(activeRun.abortController.signal.aborted).toBe(true);
+    expect(store.getActiveRun('sess_guard')).toBeUndefined();
+    expect(store.getSessionEpoch('sess_guard')).toBe(initialEpoch + 1);
+
+    expect(
+      store.appendSessionEntriesFast(
+        'sess_guard',
+        [{ id: 'stale', parentId: 'e1', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'stale-write' }],
+        undefined,
+        initialEpoch,
+      ),
+    ).toBe(false);
+    expect(store.getSession('sess_guard')?.entries.map((e) => e.id)).toEqual(['e1']);
+  });
 });
