@@ -4,6 +4,7 @@
  * Author: Tanner
  */
 import { useCallback, useEffect, useId, useRef, useState, type CSSProperties } from 'react';
+import { useI18n } from '../i18n/messages';
 import { IconHelp } from './Icons';
 import { registerOverlayBackHandler } from './Primitives';
 
@@ -116,8 +117,9 @@ export function DetailHelpToggletip({
     };
   }, [open]);
 
+  const { locale } = useI18n();
   const resolvedEn =
-    isEn ?? (typeof document !== 'undefined' && document.documentElement.lang.toLowerCase().startsWith('en'));
+    isEn ?? (locale === 'en' || (typeof document !== 'undefined' && document.documentElement.lang.toLowerCase().startsWith('en')));
   const ariaLabel = resolvedEn ? `More details about ${title}` : `查看“${title}”完整说明`;
   const triggerAnchorStyle = { anchorName: anchorToken } as CSSProperties;
   const popoverAnchorStyle = { positionAnchor: anchorToken } as CSSProperties;

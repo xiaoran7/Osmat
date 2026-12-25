@@ -637,6 +637,52 @@ class ShizukuAndCashierFenceTest {
     }
 
     @Test
+    fun shizukuShellUserService_validateAllowedArgvRejectsDisallowedCmdAndDumpsys() {
+        val svc = ShizukuShellUserService()
+        for (disallowed in listOf(
+            listOf("cmd"),
+            listOf("cmd", "input", "tap", "100", "200"),
+            listOf("cmd", "activity", "start", "-n", "a/.B"),
+            listOf("cmd", "appops", "set", "dev.tanner.osmat", "SYSTEM_ALERT_WINDOW", "allow"),
+            listOf("cmd", "lock_settings", "clear"),
+            listOf("cmd", "settings", "put", "global", "stay_on_while_plugged_in", "0"),
+            listOf("cmd", "package"),
+            listOf("cmd", "package", "uninstall", "com.example.app"),
+            listOf("/system/bin/cmd", "input", "keyevent", "26"),
+            listOf("dumpsys"),
+            listOf("dumpsys", "notification", "--noredact"),
+            listOf("dumpsys", "-T", "5000", "notification"),
+            listOf("dumpsys", "-T", "5000", "clipboard"),
+            listOf("dumpsys", "--timeout", "5", "notification"),
+            listOf("dumpsys", "--skip", "battery", "meminfo"),
+            listOf("dumpsys", "--skip=battery", "meminfo"),
+            listOf("dumpsys", "--unknown", "5000", "notification"),
+            listOf("dumpsys", "5000", "notification"),
+            listOf("dumpsys", "isms"),
+        )) {
+            val err = runCatching { svc.validateAllowedArgv(disallowed) }.exceptionOrNull()
+            assertTrue("Expected IllegalArgumentException for $disallowed, got $err", err is IllegalArgumentException)
+        }
+
+        for (allowed in listOf(
+            listOf("cmd", "package", "resolve-activity", "--brief", "dev.tanner.osmat"),
+            listOf("/system/bin/cmd", "package", "resolve-activity", "--brief", "dev.tanner.osmat"),
+            listOf("cmd", "package", "list", "packages"),
+            listOf("cmd", "package", "path", "dev.tanner.osmat"),
+            listOf("cmd", "package", "dump", "dev.tanner.osmat"),
+        )) {
+            assertEquals("cmd", svc.validateAllowedArgv(allowed))
+        }
+        for (allowedDumpsys in listOf(
+            listOf("dumpsys", "activity", "activities"),
+            listOf("dumpsys", "-T", "5000", "activity", "activities"),
+            listOf("dumpsys", "battery"),
+        )) {
+            assertEquals("dumpsys", svc.validateAllowedArgv(allowedDumpsys))
+        }
+    }
+
+    @Test
     fun assistCaptureRedactsNativeAndHtmlPasswordNodesAndClearsPasswordScreenTexts() {
         val outTexts = mutableListOf<String>()
 

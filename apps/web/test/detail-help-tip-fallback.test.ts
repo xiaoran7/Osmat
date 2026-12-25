@@ -102,6 +102,7 @@ vi.mock('react', async () => {
       const idx = harness.hookIndex++;
       return `:tip-${idx}:`;
     },
+    useContext: <T,>(ctx: { _currentValue?: T }) => ctx._currentValue as T,
   };
 });
 

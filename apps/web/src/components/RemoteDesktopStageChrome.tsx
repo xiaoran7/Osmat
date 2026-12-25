@@ -74,7 +74,7 @@ export function RemoteDesktopTopbar({
               type="button"
               className="rd-dock-btn"
               onClick={() => onSendShortcut('win')}
-              title="Windows 键"
+              title={isEn ? 'Windows key' : 'Windows 键'}
             >
               Win
             </button>
