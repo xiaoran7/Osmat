@@ -11,7 +11,7 @@ import {
   inspectPlatformWebPush,
 } from '../src/lib/platformPush';
 import { clearPlatformTenantCaches } from '../src/lib/platformCacheReset';
-import { fetchPlatformAccount } from '../src/lib/platformGateway';
+import { fetchPlatformAccount, switchPlatformWorkspace } from '../src/lib/platformGateway';
 import { applyFetchedPlatformAccount } from '../src/components/PlatformGatewayShell';
 
 const VAPID_KEY_V1 = 'BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFg';
@@ -243,9 +243,14 @@ describe('cold-boot 401 cleanup, push owner binding, and VAPID key verification'
     expect(await inspectPlatformWebPush('user-a')).toBe('subscribed');
     expect(await inspectPlatformWebPush('user-b')).toBe('unsubscribed');
 
-    // Clearing tenant caches wipes owner key so inspect reports unsubscribed even if browser sub remains
+    // Clearing tenant caches preserves user-scoped push owner metadata across same-user workspace switches
     clearPlatformTenantCaches();
-    expect(env.localStorage.getItem(PLATFORM_PUSH_OWNER_STORAGE_KEY)).toBeNull();
+    expect(JSON.parse(env.localStorage.getItem(PLATFORM_PUSH_OWNER_STORAGE_KEY) ?? 'null')).toEqual(stored);
+    expect(await inspectPlatformWebPush('user-a')).toBe('subscribed');
+    expect(await inspectPlatformWebPush('user-b')).toBe('unsubscribed');
+
+    // Missing owner metadata must still report unsubscribed even if browser sub remains
+    env.localStorage.removeItem(PLATFORM_PUSH_OWNER_STORAGE_KEY);
     expect(await inspectPlatformWebPush('user-a')).toBe('unsubscribed');
 
     // Re-enabling as user-b claims ownership; disablePlatformWebPush clears owner key
@@ -254,6 +259,66 @@ describe('cold-boot 401 cleanup, push owner binding, and VAPID key verification'
     expect(await inspectPlatformWebPush('user-a')).toBe('unsubscribed');
     expect(await disablePlatformWebPush()).toBe('unsubscribed');
     expect(env.localStorage.getItem(PLATFORM_PUSH_OWNER_STORAGE_KEY)).toBeNull();
+  });
+
+  it('preserves Web Push owner and disable path across a same-user workspace switch', async () => {
+    const env = setupGatewayPushEnv();
+    const calls: string[] = [];
+    const deletedEndpoints: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      calls.push(`${method} ${url}`);
+      if (url === '/v1/push/key') {
+        return new Response(JSON.stringify({ public_key: VAPID_KEY_V1 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url === '/v1/push/subscriptions' && method === 'POST') {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url === '/v1/team/workspace' && method === 'POST') {
+        return new Response(JSON.stringify({
+          switched: true,
+          workspaces: [{ workspace_owner_id: 'ws-2', name: 'Workspace 2', role: 'member', current: true }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url === '/v1/push/subscriptions' && method === 'DELETE') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { endpoint?: string };
+        if (body.endpoint) deletedEndpoints.push(body.endpoint);
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    }));
+
+    expect(await enablePlatformWebPush('user-a')).toBe('subscribed');
+    const activeSub = env.getActiveSub();
+    expect(activeSub).not.toBeNull();
+    env.localStorage.setItem('osmat.v25.agenthub-snapshot-cache', '{"runners":[{"id":"r-ws1"}]}');
+    env.localStorage.setItem('osmat.v25.stage-state', '{"stage":"remote"}');
+
+    const workspaces = await switchPlatformWorkspace('ws-2');
+    clearPlatformTenantCaches();
+
+    expect(workspaces).toEqual([{ workspace_owner_id: 'ws-2', name: 'Workspace 2', role: 'member', current: true }]);
+    expect(env.localStorage.getItem('osmat.v25.agenthub-snapshot-cache')).toBeNull();
+    expect(env.localStorage.getItem('osmat.v25.stage-state')).toBeNull();
+    expect(JSON.parse(env.localStorage.getItem(PLATFORM_PUSH_OWNER_STORAGE_KEY) ?? 'null')).toEqual({
+      userId: 'user-a',
+      endpoint: activeSub?.endpoint,
+    });
+    expect(activeSub?.unsubscribe).not.toHaveBeenCalled();
+    expect(deletedEndpoints).toEqual([]);
+    expect(await inspectPlatformWebPush('user-a')).toBe('subscribed');
+
+    expect(await disablePlatformWebPush()).toBe('unsubscribed');
+    expect(activeSub?.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(env.getActiveSub()).toBeNull();
+    expect(deletedEndpoints).toEqual([activeSub?.endpoint]);
+    expect(env.localStorage.getItem(PLATFORM_PUSH_OWNER_STORAGE_KEY)).toBeNull();
+    expect(await inspectPlatformWebPush('user-a')).toBe('unsubscribed');
+    expect(calls).toContain('POST /v1/team/workspace');
+    expect(calls).toContain('DELETE /v1/push/subscriptions');
   });
 
   it('reports unsubscribed on VAPID key mismatch or null applicationServerKey and re-subscribes on enable', async () => {

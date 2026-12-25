@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Osmat Cloud 网关模式下同账号切换工作区后 `clearPlatformTenantCaches` 误删用户级 `PLATFORM_PUSH_OWNER_STORAGE_KEY`（`osmat.v26.platform-push-owner`）导致设置页 Web Push 开关显示关闭而浏览器订阅仍生效的问题（`apps/web/src/lib/platformCacheReset.ts`）：将该键移出 `TENANT_LOCAL_STORAGE_KEYS`，保持登出、会话过期与冷启动 401 仍由 `disablePlatformWebPush` 同步清理并退订，同步更新与补充 `apps/web/test/platform-push-owner-vapid.test.ts` 回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
