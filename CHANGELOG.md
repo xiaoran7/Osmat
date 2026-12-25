@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `@osmat/plugins` 协议层三项流式解析与请求构建缺陷：`wire-sse-parsers.ts` 的 `resolvePendingItem` 仅在显式允许且 `item_id`/`output_index` 均缺失时启用单待决项回退，并在 `response.completed`/`response.incomplete` 跳过已发 `callId` 的待决项删除，防止并行工具调用中 `fc_1` 抢删 `fc_2` 导致流式参数清空为 `{}`；`wire-gemini.ts` 在非思考文本与 `functionCall` 分支清空 `pendingThoughtText`、为非思考文本 `thoughtSignature` 写入 `thinking: ""` 以回放至文本部件，同时按 `model.supportedEfforts` 门控 `thinkingConfig`、将 `minimal` 映射为 `512` 并将 `maxOutputTokens` 钳位至 `model.maxOutputTokens`（小上限 `<= 1024` 时自动关闭思考预算）；`wire-client.ts` 将 Anthropic 思考块校验改为 `typeof ... === "string"` 以保留 `tool_use` 前合法空文本已签名 `thinking` 块并将 `minimal` 预算映射为 `1024`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
