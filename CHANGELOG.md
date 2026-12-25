@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复远程桌面触控 `scroll` 模式下亚阈值轻点抖动（`<= 6px`）仍触发滚轮事件的问题（`apps/web/src/lib/remoteDesktopInput.ts`）：在 `advanceTouchMove()` 中按 `moveThresholdPx` 门控 `scroll` 动作并在未越过阈值前保持 `state.lastX`/`state.lastY` 不变，确保轻点仅发出左键点击、真实拖拽（含渐进起步与折返）保留 100% 滚动位移并补充回归测试（`apps/web/test/remote-desktop-input.test.ts`）。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
