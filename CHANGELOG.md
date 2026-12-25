@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `@osmat/harness` 在最新 assistant 批次包含超大工具输出、超长失败命令日志或带图 `tool_result` 触发上下文溢出时直接失败且零重试的问题：在 `prepareCheckpoint`（`packages/harness/src/agent-context.ts`）中为 `overflow-recovery`（非 `foldOnly`）补充第三级回退，当前两级裁剪均未满足 `tokensAfter < tokensBefore` 时折叠保留区间内全部超大/带图/失败 `tool_result`（失败输出保留首尾 120 字符摘要、省略提示与 `isError: true` 并清空 `images`），保持全部 `assistant` 条目、签名思考块与 `tool_call`/`tool_result` 配对完整，且不改变 `threshold`/`manual`/`model-self-checkpoint` 保护语义与 `agent-loop.ts` 事务回滚门禁。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

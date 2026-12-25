@@ -1,11 +1,113 @@
 import { describe, expect, it } from 'vitest';
-import type { CompactionPayload, SessionTreeEntry, WireToolCall } from '@osmat/protocol';
-import { canCommitStagedCompaction, prepareCheckpoint } from '../src/agent-context.js';
+import type {
+  CompactionPayload,
+  ModelDescriptor,
+  OsmatDiyProfile,
+  SessionTreeEntry,
+  WireStreamFn,
+  WireToolCall,
+  WireTurnRequest,
+  WireTurnResult,
+  WorkspaceOperations,
+} from '@osmat/protocol';
+import { analyzeTaskPrompt, routeTaskAndModel, runAdaptiveAgentLoop } from '../src/index.js';
+import { canCommitStagedCompaction, prepareCheckpoint, recallSession } from '../src/agent-context.js';
 import {
   findAssistantCutEntryId,
   findFirstKeptEntryId,
   messagesFromProjection,
+  seedPriorMessages,
 } from '../src/agent-loop-helpers.js';
+
+const TEST_MODEL: ModelDescriptor = {
+  id: 'anthropic/claude-opus-4-6',
+  displayName: 'Claude Opus 4.6',
+  provider: 'anthropic',
+  tier: 'frontier',
+  tierScore: 98,
+  tierReasons: ['frontier'],
+  contextWindow: 8_000,
+  maxOutputTokens: 2_048,
+  reasoning: true,
+  supportedEfforts: ['low', 'medium', 'high'],
+  preferredWireApi: 'anthropic-messages',
+  modalities: { input: ['text', 'image'], output: ['text'] },
+};
+
+function makeDiy(): OsmatDiyProfile {
+  return {
+    profileName: 'Test',
+    selfHostedSiteUrl: 'https://osmat.example.test',
+    defaultExecutionPlane: 'hybrid-auto',
+    defaultHarnessMode: 'auto',
+    liveApiEndpoint: 'https://api.example.test',
+    liveApiKey: 'test-key',
+    compactionThresholdPct: 0,
+    enableModelSelfCompaction: true,
+    enableHashlineOnWeakModels: false,
+    customSystemPreamble: '',
+    tierOverrides: {},
+    forcedGuards: [],
+    enabledPlugins: [],
+  };
+}
+
+function makeWorkspace(initialFiles: Record<string, string> = {}): WorkspaceOperations {
+  const files = new Map<string, string>(Object.entries(initialFiles));
+  return {
+    rootDir: '/mem-workspace',
+    async listFiles() {
+      return Array.from(files.entries()).map(([path, text]) => ({ path, sizeBytes: text.length }));
+    },
+    async readFile(req) {
+      const content = files.get(req.path);
+      if (content === undefined) {
+        return { ok: false, path: req.path, content: '', totalLines: 0, truncated: false, notFound: true, error: 'not found' };
+      }
+      return { ok: true, path: req.path, content, totalLines: content.split('\n').length, truncated: false };
+    },
+    async writeFile(req) {
+      files.set(req.path, req.content);
+      return { ok: true, path: req.path, bytesWritten: req.content.length };
+    },
+    async editFile() {
+      return { ok: false, path: '', replacements: 0, error: 'unused' };
+    },
+    async deleteFile(path) {
+      files.delete(path);
+      return { ok: true, path };
+    },
+    async execShell() {
+      return { ok: true, exitCode: 0, stdout: 'ok', stderr: '', durationMs: 1, timedOut: false };
+    },
+  };
+}
+
+function makeScriptedStream(turns: Array<(req: WireTurnRequest) => Partial<WireTurnResult>>) {
+  const requests: WireTurnRequest[] = [];
+  let idx = 0;
+  const streamTurn: WireStreamFn = async (req) => {
+    requests.push(req);
+    const partial = turns[idx++]?.(req) ?? {};
+    return {
+      ok: partial.ok ?? true,
+      protocolUsed: partial.protocolUsed ?? req.model.preferredWireApi,
+      stopReason: partial.stopReason ?? (partial.toolCalls?.length ? 'tool_use' : 'end_turn'),
+      text: partial.text ?? '',
+      thinking: partial.thinking ?? '',
+      ...(partial.thinkingSignature ? { thinkingSignature: partial.thinkingSignature } : {}),
+      ...(partial.redactedThinking ? { redactedThinking: partial.redactedThinking } : {}),
+      ...(partial.thinkingBlocks ? { thinkingBlocks: partial.thinkingBlocks } : {}),
+      toolCalls: partial.toolCalls ?? [],
+      resolvedModel: req.model.id,
+      resolvedProvider: req.model.provider,
+      ttftMs: 2,
+      usage: partial.usage ?? { inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      errorMessage: partial.errorMessage,
+    };
+  };
+  return { requests, streamTurn };
+}
 
 function mk(
   id: string,
@@ -149,5 +251,184 @@ describe('@osmat/harness — assistant-batch compaction fallback', () => {
     expect(findAssistantCutEntryId(entries, 2)).toBeNull();
     // 1024-token image on t2 satisfies a 900-token keepRecentTokens budget at a2.
     expect(findAssistantCutEntryId(entries, 4, 900)).toBe('a2');
+  });
+});
+
+describe('@osmat/harness — overflow latest-batch tool_result folding fallback', () => {
+  it('recovers single-turn oversized tool_result overflow with one retry, preserving signed thinking and seedPriorMessages parity', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(TEST_MODEL, analyzeTaskPrompt('inspect huge log'), diy, 'pi-sovereign');
+    const workspace = makeWorkspace({ 'huge.log': 'LOG_LINE '.repeat(2500) });
+    const signedCalls = [
+      call('c1', 'read_file', { path: 'huge.log' }, { thoughtSignature: 'gem-sig-1' }),
+    ];
+    const { requests, streamTurn } = makeScriptedStream([
+      () => ({
+        toolCalls: signedCalls,
+        thinkingBlocks: [
+          { type: 'thinking', thinking: 'inspect log', signature: 'anth-sig-1' },
+          { type: 'redacted_thinking', data: 'redacted-blob' },
+        ],
+      }),
+      () => ({ ok: false, stopReason: 'error', errorMessage: 'prompt is too long: 9500 tokens > 8000 maximum' }),
+      () => ({ text: 'Recovered after folding oversized tool result.' }),
+    ]);
+
+    const result = await runAdaptiveAgentLoop({
+      sessionId: 'ovf-single-normal',
+      prompt: 'inspect huge log',
+      model: TEST_MODEL,
+      decision,
+      workspace,
+      diy,
+      streamTurn,
+      contextPolicy: { thresholdPct: 0 },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(requests).toHaveLength(3);
+    expect(result.compactionsTriggered).toBe(1);
+    const edits = result.entries.filter((e) => e.kind === 'context_edit');
+    expect(edits).toHaveLength(1);
+    expect(edits[0]?.contextEdit?.action).toBe('fold');
+    const retryMsgs = requests[2]!.messages;
+    expect(retryMsgs).toMatchObject([
+      { role: 'user', content: expect.stringContaining('[Context Checkpoint Summary]') },
+      { role: 'user', content: 'inspect huge log' },
+      {
+        role: 'assistant',
+        toolCalls: [{ id: 'c1', name: 'read_file', thoughtSignature: 'gem-sig-1' }],
+        thinkingBlocks: [
+          { type: 'thinking', thinking: 'inspect log', signature: 'anth-sig-1' },
+          { type: 'redacted_thinking', data: 'redacted-blob' },
+        ],
+      },
+      { role: 'tool_result', toolCallId: 'c1', toolName: 'read_file', isError: false, content: expect.stringContaining('[Folded by context_checkpoint:') },
+    ]);
+    expect(seedPriorMessages(result.entries).slice(0, -1)).toEqual(retryMsgs);
+  });
+
+  it('folds oversized failed command logs with head-and-tail excerpt, preserves isError and recallSession, and matches reload projection', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(TEST_MODEL, analyzeTaskPrompt('run failing build'), diy, 'pi-sovereign');
+    const workspace = makeWorkspace();
+    const headMarker = 'HEAD_ERROR_START: TypeError in auth.ts:42 ';
+    const tailMarker = ' TAIL_ERROR_END: 18 tests failed with exit code 1';
+    const hugeErrorLog = `${headMarker}${'MIDDLE_TRACE_NEEDLE_42 '.repeat(800)}${tailMarker}`;
+    const { requests, streamTurn } = makeScriptedStream([
+      () => ({ toolCalls: [call('err1', 'run_build', {})] }),
+      () => ({ ok: false, stopReason: 'error', errorMessage: '400 maximum context length exceeded' }),
+      () => ({ text: 'Saw auth.ts:42 failure and exit code 1.' }),
+    ]);
+
+    const result = await runAdaptiveAgentLoop({
+      sessionId: 'ovf-single-failed',
+      prompt: 'run failing build',
+      model: TEST_MODEL,
+      decision,
+      workspace,
+      diy,
+      streamTurn,
+      contextPolicy: { thresholdPct: 0 },
+      extraTools: [{ name: 'run_build', description: 'run build', inputSchema: { type: 'object', properties: {} } }],
+      extraToolExecutor: async () => ({ ok: false, content: hugeErrorLog }),
+    });
+
+    expect(result.ok).toBe(true);
+    expect(requests).toHaveLength(3);
+    expect(result.compactionsTriggered).toBe(1);
+    const retryMsgs = requests[2]!.messages;
+    const foldedToolMsg = retryMsgs.find((m) => m.role === 'tool_result');
+    expect(foldedToolMsg).toMatchObject({
+      role: 'tool_result',
+      toolCallId: 'err1',
+      toolName: 'run_build',
+      isError: true,
+    });
+    expect(foldedToolMsg?.content).toContain('[Folded failed tool_result]');
+    expect(foldedToolMsg?.content).toContain(headMarker.trim());
+    expect(foldedToolMsg?.content).toContain(tailMarker.trim());
+    expect(foldedToolMsg?.content).toContain('context_checkpoint recall');
+    expect(foldedToolMsg?.content.length).toBeLessThan(400);
+    expect(seedPriorMessages(result.entries).slice(0, -1)).toEqual(retryMsgs);
+
+    const recalled = recallSession(result.entries, result.entries.at(-1)!.id, 'MIDDLE_TRACE_NEEDLE_42');
+    expect(recalled).toHaveLength(1);
+    expect(recalled[0]?.tool).toBe('run_build');
+  });
+
+  it('folds image-bearing latest-batch tool_results (normal and failed) on overflow-recovery while keeping other triggers protected', () => {
+    const shot = { mediaType: 'image/png' as const, dataBase64: 'AAAA', name: 'shot.png' };
+    const entries: SessionTreeEntry[] = [
+      mk('u1', null, 'user', 'inspect screenshot'),
+      mk('a1', 'u1', 'assistant', 'capturing', {
+        toolCalls: [
+          call('img_ok', 'desktop_screenshot', {}, { thoughtSignature: 'gem-img' }),
+          call('img_err', 'desktop_screenshot'),
+        ],
+        thinkingBlocks: [{ type: 'thinking', thinking: 'look', signature: 'anth-img' }],
+      }),
+      mk('t_ok', 'a1', 'tool_result', 'ok', { toolCallId: 'img_ok', toolName: 'desktop_screenshot', images: [shot] }),
+      mk('t_err', 't_ok', 'tool_result', 'capture warning', {
+        toolCallId: 'img_err', toolName: 'desktop_screenshot', isError: true, toolStatus: 'failed', images: [shot],
+      }),
+    ];
+
+    const ovf = stage(entries, 'overflow-recovery', 1, 'u1');
+    expect(canCommitStagedCompaction(ovf)).toBe(true);
+    expect(ovf.edits).toHaveLength(2);
+    expect(ovf.projected).toMatchObject([
+      { role: 'user', content: expect.stringContaining('[Context Checkpoint Summary]') },
+      { role: 'user', content: 'fix' },
+      {
+        role: 'assistant',
+        toolCalls: [{ id: 'img_ok', thoughtSignature: 'gem-img' }, { id: 'img_err' }],
+        thinkingBlocks: [{ signature: 'anth-img' }],
+      },
+      { role: 'tool_result', toolCallId: 'img_ok', isError: false },
+      { role: 'tool_result', toolCallId: 'img_err', isError: true, content: expect.stringContaining('capture warning') },
+    ]);
+    for (const msg of ovf.projected) {
+      if (msg.role === 'tool_result') expect(msg.images).toBeUndefined();
+    }
+
+    // Non-overflow triggers and foldOnly must retain latest-batch & failed-result protections.
+    for (const [trigger, foldOnly] of [
+      ['threshold', false],
+      ['manual', false],
+      ['model-self-checkpoint', false],
+      ['overflow-recovery', true],
+    ] as const) {
+      const blocked = stage(entries, trigger, 1, 'u1', foldOnly);
+      expect(blocked.edits).toHaveLength(0);
+      expect(canCommitStagedCompaction(blocked)).toBe(false);
+    }
+  });
+
+  it('rolls back cleanly with zero compaction or context_edit entries when the overflow retry still fails', async () => {
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(TEST_MODEL, analyzeTaskPrompt('inspect huge file'), diy, 'pi-sovereign');
+    const workspace = makeWorkspace({ 'huge.log': 'DATA '.repeat(3000) });
+    const { requests, streamTurn } = makeScriptedStream([
+      () => ({ toolCalls: [call('c1', 'read_file', { path: 'huge.log' })] }),
+      () => ({ ok: false, stopReason: 'error', errorMessage: '400 maximum context length exceeded' }),
+      () => ({ ok: false, stopReason: 'error', errorMessage: '400 maximum context length exceeded' }),
+    ]);
+
+    const result = await runAdaptiveAgentLoop({
+      sessionId: 'ovf-retry-fail-rollback',
+      prompt: 'inspect huge file',
+      model: TEST_MODEL,
+      decision,
+      workspace,
+      diy,
+      streamTurn,
+      contextPolicy: { thresholdPct: 0 },
+    });
+
+    expect(result.ok).toBe(false);
+    expect(requests).toHaveLength(3);
+    expect(result.compactionsTriggered).toBe(0);
+    expect(result.entries.filter((e) => e.kind === 'compaction' || e.kind === 'context_edit')).toHaveLength(0);
   });
 });
