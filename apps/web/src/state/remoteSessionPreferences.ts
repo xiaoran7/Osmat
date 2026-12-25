@@ -132,6 +132,12 @@ export function useRemoteComposerSyncStatus(scope?: RemotePreferenceScope | stri
   return useSyncExternalStore(subscribeRemoteComposerSyncStatus, getSnapshot, getSnapshot);
 }
 
+export function resetRemoteComposerCapabilities(): void {
+  if (capabilityByScope.size === 0) return;
+  capabilityByScope.clear();
+  notifyCapabilityListeners();
+}
+
 export function resetRemotePreferenceStateForTest() {
   const scopeChanged = activeScopeKey !== 'default' || activeExplicitAccount !== false;
   const capabilityChanged = activeScopeKey !== 'default' || capabilityByScope.size > 0;
@@ -244,7 +250,11 @@ export function rememberRemoteSession(
   writeLocalJson(key, { ...choice, revision: existing.revision });
 
   if (options?.observeCapability) {
-    setRemoteComposerCapability(scopeKey, options.composer === undefined ? 'unsupported' : 'supported');
+    if (options.composer === undefined) {
+      setRemoteComposerCapability(scopeKey, 'unsupported');
+    } else if (options.composer !== null) {
+      setRemoteComposerCapability(scopeKey, 'supported');
+    }
   }
   if (capabilityByScope.get(scopeKey) === 'unsupported') return;
 
@@ -276,7 +286,11 @@ export async function syncSessionChoice(
     setRemoteComposerCapability(scopeKey, 'unsupported');
     return;
   }
-  setRemoteComposerCapability(scopeKey, 'supported');
+  if (session.composer === null) {
+    if (capabilityByScope.get(scopeKey) === 'unsupported') return;
+  } else {
+    setRemoteComposerCapability(scopeKey, 'supported');
+  }
   if (inFlight.has(lockKey)) return;
   const initialEntry = readPendingStore(scopeKey).entries[entryId];
   if (!initialEntry || !Object.keys(initialEntry.patch).length) return;
@@ -290,6 +304,7 @@ export async function syncSessionChoice(
     );
     const shared = parseSharedComposer(result.composer);
     if (!shared) throw new Error('invalid_composer');
+    setRemoteComposerCapability(scopeKey, 'supported');
     const store = readPendingStore(scopeKey);
     const currentEntry = store.entries[entryId];
     if (currentEntry) {
@@ -323,9 +338,8 @@ export async function syncSessionChoice(
     if (isUnsupportedComposerGatewayError(error)) {
       setRemoteComposerCapability(scopeKey, 'unsupported');
       const store = readPendingStore(scopeKey);
-      if (store.entries[entryId]) {
-        delete store.entries[entryId];
-        writePendingStore(scopeKey, store);
+      if (Object.keys(store.entries).length > 0) {
+        writePendingStore(scopeKey, { seq: store.seq, entries: {} });
       }
       return;
     }
@@ -342,10 +356,14 @@ export async function syncSessionChoice(
 export function syncPendingChoices(sessions: readonly RemoteSessionInfo[], scope?: RemotePreferenceScope | string) {
   const scopeKey = scope === undefined ? activeScopeKey : normalizePreferenceScopeKey(scope);
   if (sessions.length > 0) {
-    const anySupported = sessions.some((session) => session.composer !== undefined);
-    setRemoteComposerCapability(scopeKey, anySupported ? 'supported' : 'unsupported');
-    if (!anySupported) return;
+    if (sessions.some((session) => session.composer != null)) {
+      setRemoteComposerCapability(scopeKey, 'supported');
+    } else if (sessions.every((session) => session.composer === undefined)) {
+      setRemoteComposerCapability(scopeKey, 'unsupported');
+      return;
+    }
   }
+  if (capabilityByScope.get(scopeKey) === 'unsupported') return;
   const { entries } = readPendingStore(scopeKey);
   if (!Object.keys(entries).length) return;
   for (const session of sessions) {
