@@ -7,7 +7,9 @@
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import type { ModelStrengthProfile } from '@osmat/protocol';
+import { getModelProviderPreset } from '../constants/modelProviderPresets';
 import { useI18n } from '../i18n/messages';
+import type { ModelProviderProfile } from '../state/modelProviderProfiles';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { getActiveCssZoom } from '../utils/tauriHostBridge';
@@ -430,8 +432,84 @@ export function ComposerModelList({
   onClose,
 }: ComposerModelListProps) {
   const { locale, t } = useI18n();
+  const savedProfiles = store.settings.modelProfiles ?? [];
+  const activeProfileId = store.settings.activeModelProfileId || savedProfiles[0]?.id || '';
+  const [switchingProfileId, setSwitchingProfileId] = useState<string | null>(null);
+  const switchingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const storeRef = useRef(store);
+  storeRef.current = store;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const handleSelectProfile = async (target: ModelProviderProfile) => {
+    if (switchingRef.current || target.id === activeProfileId) return;
+    switchingRef.current = true;
+    setSwitchingProfileId(target.id);
+    try {
+      const saved = await storeRef.current.updateSettings({
+        activeModelProfileId: target.id,
+      });
+      if (!saved) return;
+      await storeRef.current.refreshBootstrap();
+      if (target.defaultModelId) {
+        storeRef.current.setSelectedModelId(target.defaultModelId);
+      }
+    } catch {
+      // Preserve current state; store layer handles error surfacing.
+    } finally {
+      switchingRef.current = false;
+      if (mountedRef.current) setSwitchingProfileId(null);
+    }
+  };
+
+  const isSwitchingProfile = switchingProfileId !== null;
+
   return (
     <>
+      {savedProfiles.length >= 2 ? (
+        <div className="composer-profile-section">
+          <div className="composer-profile-head">
+            <span className="composer-tier-section-label">{t.providerProfilesLabel}</span>
+            {isSwitchingProfile ? (
+              <span className="composer-profile-status" role="status" aria-live="polite">
+                {t.switchingProviderProfile}
+              </span>
+            ) : null}
+          </div>
+          <div
+            className="ctx-agent-chips composer-profile-chips"
+            role="group"
+            aria-label={t.providerProfilesLabel}
+          >
+            {savedProfiles.map((profile) => {
+              const active = profile.id === activeProfileId;
+              const preset = getModelProviderPreset(profile.presetId);
+              return (
+                <button
+                  key={profile.id}
+                  type="button"
+                  className={`ctx-agent-pill composer-profile-pill${active ? ' active' : ''}`}
+                  aria-pressed={active}
+                  disabled={isSwitchingProfile}
+                  title={profile.name}
+                  onClick={() => void handleSelectProfile(profile)}
+                >
+                  <ModelVendorIcon provider={preset.vendorIconKey} size={13} />
+                  <span className="composer-profile-pill-name">{profile.name}</span>
+                  {active ? <IconCheck size={12} /> : null}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
       {store.models.length > 0 ? (
         <div className="composer-model-scroll">
           {store.models.map((m) => {
@@ -442,6 +520,7 @@ export function ComposerModelList({
                 type="button"
                 className="composer-tier-option"
                 aria-pressed={selected}
+                disabled={isSwitchingProfile}
                 onClick={() => {
                   store.setSelectedModelId(m.id);
                   onBack();
