@@ -523,6 +523,42 @@ class OnDeviceWebToolsSecurityAndAbortTest {
     }
 
     @Test
+    fun trickledResponseBodyStopsAtTotalDeadline() {
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            runCatching {
+                server.accept().use { s ->
+                    val reader = BufferedReader(InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8))
+                    while (!reader.readLine().isNullOrEmpty()) Unit
+                    val out = s.getOutputStream()
+                    out.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 60\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+                    repeat(60) {
+                        out.write('x'.code)
+                        out.flush()
+                        Thread.sleep(50)
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        val config = OnDeviceWebAndSearchTools.HttpRequestConfig(
+            resolveHost = { arrayOf(InetAddress.getByName("93.184.216.34")) },
+            openConnection = { pinnedUrl, _ ->
+                URL(pinnedUrl.protocol, "127.0.0.1", server.localPort, pinnedUrl.file)
+                    .openConnection(Proxy.NO_PROXY) as HttpURLConnection
+            },
+        )
+
+        val error = server.use {
+            runCatching {
+                OnDeviceWebAndSearchTools.readBoundedHttp("http://trickle.example.test/", timeoutMs = 500, config = config)
+            }.exceptionOrNull()
+        }
+        serverThread.join(5_000)
+
+        assertTrue("Expected timeout, got: $error", error is java.net.SocketTimeoutException)
+    }
+
+    @Test
     fun abortStopsBeforeFollowingFurtherRedirects() {
         val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
         val cancelled = AtomicBoolean(false)
