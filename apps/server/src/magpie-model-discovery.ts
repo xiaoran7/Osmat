@@ -7,6 +7,7 @@ import {
   isGeminiEndpointBase,
   isOpenAiCompatEndpointBase,
   redactUrlSecretsInMessage,
+  resolveModelListUrl,
   sanitizeUrlForError,
   validateMagpieEndpoint,
   type RawMagpieModel,
@@ -143,15 +144,18 @@ export function isMaskedApiKeyPlaceholder(rawKey: string | undefined, savedMaske
   return /^.{0,8}(?:\u2022{4,}|\*{4,}).{0,8}$/.test(trimmed);
 }
 
-export function resolveEffectiveUpstreamBase(configuredMagpieUrl?: string): string {
-  const rawBase = (
+function resolveConfiguredUpstreamUrl(configuredMagpieUrl?: string): string {
+  return (
     configuredMagpieUrl?.trim() ||
     process.env.OSMAT_MAGPIE_URL?.trim() ||
     process.env.MAGPIE_BASE_URL?.trim() ||
     process.env.MAGPIE_URL?.trim() ||
     ''
   ).trim();
-  return rawBase
+}
+
+export function resolveEffectiveUpstreamBase(configuredMagpieUrl?: string): string {
+  return resolveConfiguredUpstreamUrl(configuredMagpieUrl)
     .replace(/\/+$/, '')
     .replace(/\/v1(?:\/(?:models|chat\/completions|responses|messages))?$/i, '')
     .replace(/\/+$/, '');
@@ -246,7 +250,7 @@ export async function discoverMagpieModelsReadOnly(
   }
   const endpointValidation = validateMagpieEndpoint(magpieBase);
   if (!endpointValidation.ok) {
-    const safeEndpoint = redactUrlSecretsInMessage(sanitizeUrlForError(`${magpieBase}/v1/models`));
+    const safeEndpoint = redactUrlSecretsInMessage(sanitizeUrlForError(resolveModelListUrl(magpieBase)));
     return {
       connected: false,
       endpoint: safeEndpoint,
@@ -258,7 +262,7 @@ export async function discoverMagpieModelsReadOnly(
       models: [],
     };
   }
-  const endpoint = `${endpointValidation.normalizedBaseUrl}/v1/models`;
+  const endpoint = resolveModelListUrl(resolveConfiguredUpstreamUrl(configuredMagpieUrl));
   const safeEndpoint = redactUrlSecretsInMessage(sanitizeUrlForError(endpoint));
   const diyProfile = store.getDiyProfile();
   const explicitKey = (configuredApiKey ?? '').replace(/[\r\n]+/g, '').trim();
@@ -529,7 +533,7 @@ export async function resolveModelDescriptor(params: {
   if (builtin) {
     return {
       ...builtin,
-      preferredWireApi: resolveFallbackWireApi(builtin, params.upstreamBaseUrl, discovered),
+      preferredWireApi: resolveFallbackWireApi(builtin, resolveEffectiveUpstreamBase(params.upstreamBaseUrl), discovered),
     };
   }
   return classifyMagpieModel({ id: params.requestedModelId }, diy.tierOverrides[params.requestedModelId]);

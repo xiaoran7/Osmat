@@ -193,7 +193,7 @@ describe('Local mid-run steering acceptance-gated draft clear & promoting serial
       clearQuotes: vi.fn(),
       clearImageAttachments: vi.fn(),
       pendingApproval: null,
-      setPendingApproval: vi.fn(),
+      setPendingApprovals: vi.fn(),
       setActivePageState: vi.fn(),
       setSessions: (updater) => {
         sessionsState = typeof updater === 'function' ? updater(sessionsState) : updater;
