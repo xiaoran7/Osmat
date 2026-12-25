@@ -533,7 +533,7 @@ export async function resolveModelDescriptor(params: {
   if (builtin) {
     return {
       ...builtin,
-      preferredWireApi: resolveFallbackWireApi(builtin, params.upstreamBaseUrl, discovered),
+      preferredWireApi: resolveFallbackWireApi(builtin, resolveEffectiveUpstreamBase(params.upstreamBaseUrl), discovered),
     };
   }
   return classifyMagpieModel({ id: params.requestedModelId }, diy.tierOverrides[params.requestedModelId]);
