@@ -31,6 +31,7 @@ internal class AndroidDreams(
     private val moveFile: (Path, Path, Array<out CopyOption>) -> Path = { src, dst, opts ->
         Files.move(src, dst, *opts)
     },
+    private val logWarning: (String, String) -> Unit = { tag, msg -> runCatching { Log.w(tag, msg) } },
 ) : AutoCloseable {
     @Serializable
     private data class Topic(val fact: String, val keys: List<String>, val since: Long)
@@ -65,8 +66,8 @@ internal class AndroidDreams(
         return try {
             codec.decodeFromString<State>(file.readText(StandardCharsets.UTF_8))
         } catch (err: Exception) {
-            val reason = err.message ?: err.javaClass.simpleName
-            AtomicFileSupport.quarantineCorruptFile(file, reason, LOG_TAG)
+            val reason = err.javaClass.simpleName.ifBlank { ERROR_SUMMARY_CORRUPTED }
+            AtomicFileSupport.quarantineCorruptFile(file, reason, LOG_TAG, logWarning)
             failure = ERROR_SUMMARY_CORRUPTED
             State()
         }
@@ -162,7 +163,7 @@ internal class AndroidDreams(
         try {
             save(next)
         } catch (err: IOException) {
-            runCatching { Log.w(LOG_TAG, "Failed to save workspace summary", err) }
+            logWarning(LOG_TAG, "Failed to save workspace summary (${err.javaClass.simpleName})")
             failure = ERROR_SUMMARY_SAVE_FAILED
             return failure
         }
@@ -249,7 +250,7 @@ internal class AndroidDreams(
                 try {
                     save(next)
                 } catch (err: IOException) {
-                    runCatching { Log.w(LOG_TAG, "Failed to save workspace summary after dream run", err) }
+                    logWarning(LOG_TAG, "Failed to save workspace summary after dream run (${err.javaClass.simpleName})")
                     failure = ERROR_SUMMARY_SAVE_FAILED
                     return failure
                 }

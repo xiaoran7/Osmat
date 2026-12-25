@@ -326,4 +326,71 @@ class AndroidDreamsTest {
             assertEquals("second save", recoveredMem["text"]?.jsonPrimitive?.content)
         }
     }
+
+    @Test fun corruptSummaryQuarantineLogOmitsSummaryContent() = withStore { store, wire, root ->
+        val marker = "SYNTHETIC_SUMMARY_MARKER_7C4E91"
+        val corruptPayload = """{"automatic":true,"text":"$marker","topics":[{"fact":"topic-$marker"""
+        val summaryFile = File(store.storageDir, "workspace-summary.json")
+        summaryFile.writeText(corruptPayload, StandardCharsets.UTF_8)
+
+        val warnings = CopyOnWriteArrayList<String>()
+        AndroidDreams(
+            store = store,
+            wire = wire,
+            workspace = root,
+            busy = { false },
+            headers = { _, _ -> emptyList() },
+            logWarning = { tag, msg -> warnings.add("$tag: $msg") },
+        ).use { dreams ->
+            assertTrue("Expected quarantine warning log", warnings.isNotEmpty())
+            assertTrue(
+                "Quarantine log must not leak corrupt summary content: $warnings",
+                warnings.none { it.contains(marker) },
+            )
+            assertTrue(
+                "Quarantine log should record backup name and exception category: $warnings",
+                warnings.any { it.contains("workspace-summary.json.corrupt.") && it.contains("Exception") },
+            )
+            val backups = store.storageDir.listFiles { f ->
+                f.name.startsWith("workspace-summary.json.corrupt.") && f.name.endsWith(".bak")
+            }.orEmpty()
+            assertEquals(1, backups.size)
+            assertEquals(corruptPayload, backups.single().readText(StandardCharsets.UTF_8))
+
+            val (code, body) = dreams.handle(LoopbackHttpCodec.ParsedHttpRequest("GET", "/v1/memory/dream", emptyMap(), emptyMap(), ""))
+            assertEquals(200, code)
+            assertEquals("summary_corrupted", Json.parseToJsonElement(body).jsonObject["memory"]!!.jsonObject["error"]?.jsonPrimitive?.content)
+        }
+
+        val roDir = Files.createTempDirectory("osmat-dream-log-ro-").toFile()
+        try {
+            val roStore = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = roDir)
+            val roSummary = File(roDir, "workspace-summary.json")
+            roSummary.writeText(corruptPayload, StandardCharsets.UTF_8)
+            if (roDir.setWritable(false) && !roDir.canWrite()) {
+                val roWarnings = CopyOnWriteArrayList<String>()
+                try {
+                    AndroidDreams(
+                        store = roStore,
+                        wire = wire,
+                        workspace = root,
+                        busy = { false },
+                        headers = { _, _ -> emptyList() },
+                        logWarning = { tag, msg -> roWarnings.add("$tag: $msg") },
+                    ).use {
+                        assertTrue("Expected quarantine failure warning log", roWarnings.isNotEmpty())
+                        assertTrue(
+                            "Quarantine failure log must not leak corrupt summary content: $roWarnings",
+                            roWarnings.none { it.contains(marker) },
+                        )
+                    }
+                } finally {
+                    roDir.setWritable(true)
+                }
+            }
+        } finally {
+            roDir.setWritable(true)
+            roDir.deleteRecursively()
+        }
+    }
 }

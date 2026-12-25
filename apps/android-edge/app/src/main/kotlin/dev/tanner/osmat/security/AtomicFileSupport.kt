@@ -67,6 +67,7 @@ internal object AtomicFileSupport {
         file: File,
         reason: String,
         logTag: String,
+        logWarning: (String, String) -> Unit = { tag, msg -> runCatching { Log.w(tag, msg) } },
     ): File? {
         if (!file.isFile) return null
         val parentDir = file.parentFile ?: return null
@@ -77,7 +78,7 @@ internal object AtomicFileSupport {
         }
         try {
             Files.move(file.toPath(), backup.toPath())
-            runCatching { Log.w(logTag, "Preserved corrupt ${file.name} ($reason) at ${backup.name}") }
+            logWarning(logTag, "Preserved corrupt ${file.name} ($reason) at ${backup.name}")
             return backup
         } catch (_: FileAlreadyExistsException) {
             backup = uniqueBackupFile(parentDir, file.name, timestamp)
@@ -87,16 +88,14 @@ internal object AtomicFileSupport {
         return try {
             Files.copy(file.toPath(), backup.toPath())
             Files.delete(file.toPath())
-            runCatching { Log.w(logTag, "Preserved corrupt ${file.name} ($reason) at ${backup.name}") }
+            logWarning(logTag, "Preserved corrupt ${file.name} ($reason) at ${backup.name}")
             backup
         } catch (err: Throwable) {
             if (file.exists() && backup.isFile) {
                 runCatching { Files.deleteIfExists(backup.toPath()) }
             }
             val detail = err.message ?: err.javaClass.simpleName
-            runCatching {
-                Log.w(logTag, "Failed to back up corrupt ${file.name} ($reason); leaving original intact: $detail")
-            }
+            logWarning(logTag, "Failed to back up corrupt ${file.name} ($reason); leaving original intact: $detail")
             null
         }
     }
