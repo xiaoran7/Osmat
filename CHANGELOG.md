@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Remote v3 回放 SSE 回执覆写活跃回合与未知结果重试对账复活已完成回合的两项状态围栏缺陷：`useAgentHubStore` 的 SSE `onEvent` 保持按 `client_cmd_id` 在游标围栏前调用 `applyPromptReceipt` 清理匹配乐观提示，但将 `receipt.result.binding` 的 `applyBindings` 与 `refreshActiveHistory` 移至 `frame.cursor > 0 && frame.cursor <= snapshotCursorRef.current` 游标围栏之后；在 `remoteCommandRetry.ts` 抽离 `createUnknownOutcomeRetryCallbacks` 并由 `useAgentHubActions.retryOptimisticPrompt` 将 `onReconciled` 与 `onResentAccepted` 分离，对账命中 `detail.data.binding` 时直接通过 `applyBindingUpdatesToSessions` 落盘服务端权威绑定并同步 `controlPhase`（跨会话切换时不污染新会话 `controlPhase`），仅在缺失 `binding` 且指令仍在途（非 `succeeded`）时回退 `applyAcceptedTurnStartToSessions`，补充回归测试。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

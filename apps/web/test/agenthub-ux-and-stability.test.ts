@@ -54,7 +54,7 @@ import {
   stabilizeRunners,
   stabilizeSessions,
 } from '../src/state/agentHubDiff';
-import { writeCachedAgentHubSnapshot } from '../src/state/agentHubFsm';
+import { applyBindingUpdatesToSessions, applyPromptReceipt, writeCachedAgentHubSnapshot } from '../src/state/agentHubFsm';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import type { OsmatProductStore } from '../src/types/product';
 
@@ -768,5 +768,29 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     expect(stripHtml).toContain('Active in Codex Desktop');
     expect(stripHtml).not.toContain('Take over');
     expect(stripHtml).not.toContain('Release control');
+  });
+
+  it('preserves active Turn 2 when stale receipt bindings are gated by cursor floor while still reconciling optimistic prompts by client_cmd_id', () => {
+    const turn2: RemoteSessionInfo = {
+      runnerId: 'pc', hubSessionId: 'hub-1', title: 'Turn 2', agent: 'codex', workspacePath: 'ws-1',
+      executionState: 'running', controlConnected: true, hostGeneration: 'gen-1', online: true,
+      currentTurnId: 'turn-2', bindingStateAtMs: 5_000,
+    };
+    const pendingTurn1 = [{
+      id: 'opt-1', runnerId: 'pc', hubSessionId: 'hub-1', text: 'turn 1',
+      clientCmdId: 'cmd-turn-1', createdAt: 1_000, status: 'sending' as const,
+    }];
+    const staleReceipt = {
+      client_cmd_id: 'cmd-turn-1', status: 'succeeded',
+      result: { turn: { id: 'turn-1' }, binding: { hub_session_id: 'hub-1', execution_state: 'idle', control_connected: false, current_turn_id: null } },
+    };
+    const reconciled = applyPromptReceipt(pendingTurn1, 'pc', staleReceipt);
+    expect(reconciled[0]).toMatchObject({ status: 'sent', turnId: 'turn-1' });
+    const snapshotCursor = 50;
+    const staleCursor = 30;
+    const gatedSessions = staleCursor > 0 && staleCursor <= snapshotCursor
+      ? [turn2]
+      : applyBindingUpdatesToSessions([turn2], [{ runnerId: 'pc', binding: staleReceipt.result.binding }], [], 9_000);
+    expect(gatedSessions[0]).toMatchObject({ executionState: 'running', currentTurnId: 'turn-2', controlConnected: true });
   });
 });

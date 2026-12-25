@@ -13,7 +13,7 @@ import {
   type RemoteSessionDetail,
   type RemoteSessionInfo,
 } from './agenthubRemoteClient';
-import type { OptimisticRemotePrompt } from '../state/agentHubFsm';
+import type { AgentHubControlPhase, ControlFsmEvent, OptimisticRemotePrompt } from '../state/agentHubFsm';
 import { resolveEffectiveBindingStateAtMs } from '../state/sessionStateFence';
 import { readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
 
@@ -465,7 +465,7 @@ export interface ExecuteUnknownOutcomeRetryParams {
   onHaptic?: (kind: 'confirm' | 'reject') => void;
   onToast?: (message: string) => void;
   onResentAccepted?: (turnId?: string) => void;
-  onReconciled?: (turnId?: string, binding?: RemoteSessionDetail['binding']) => void;
+  onReconciled?: (turnId?: string, binding?: RemoteSessionDetail['binding'], status?: string) => void;
   fetchDetail?: typeof fetchRemoteSessionDetail;
   dispatchCommand?: typeof dispatchRemoteCommand;
 }
@@ -552,7 +552,12 @@ export async function executeUnknownOutcomeRetry(
         ),
       );
       onHaptic?.('confirm');
-      onReconciled?.(decision.turnId, detail.ok ? detail.data?.binding : undefined);
+      const binding = detail.ok ? detail.data?.binding : undefined;
+      if (!binding && decision.status === 'succeeded') {
+        onReconciled?.(decision.turnId, binding, decision.status);
+      } else {
+        onReconciled?.(decision.turnId, binding);
+      }
       if (isConnectionCurrent() && canRefreshActiveHistory()) {
         await refreshActiveHistory(true);
       }
@@ -630,3 +635,70 @@ export async function executeUnknownOutcomeRetry(
     inFlightIds.delete(prompt.id);
   }
 }
+
+export interface UnknownOutcomeRetryCallbacksParams {
+  prompt: Pick<OptimisticRemotePrompt, 'runnerId' | 'hubSessionId' | 'acquireControl' | 'rawText' | 'text'>;
+  draftScopeKey: string;
+  hostGen: string;
+  startedAt: number;
+  runners: readonly RemoteRunnerInfo[];
+  isConnectionCurrent: () => boolean;
+  canRefreshActiveHistory: () => boolean;
+  setSessions: (updater: (prev: RemoteSessionInfo[]) => RemoteSessionInfo[]) => void;
+  setControlPhase: (updater: (prev: AgentHubControlPhase) => AgentHubControlPhase) => void;
+  applyBindingUpdates: (
+    prev: RemoteSessionInfo[],
+    updates: ReadonlyArray<{ runnerId: string; binding: NonNullable<RemoteSessionDetail['binding']> }>,
+    runners: readonly RemoteRunnerInfo[],
+    observedAtMs: number,
+  ) => RemoteSessionInfo[];
+  transitionControl: (current: AgentHubControlPhase, event: ControlFsmEvent) => AgentHubControlPhase;
+  scheduleSnapshot: () => void;
+}
+
+export function createUnknownOutcomeRetryCallbacks(params: UnknownOutcomeRetryCallbacksParams): {
+  onResentAccepted: (turnId?: string) => void;
+  onReconciled: (turnId?: string, binding?: RemoteSessionDetail['binding'], status?: string) => void;
+} {
+  const {
+    prompt, draftScopeKey, hostGen, startedAt, runners, isConnectionCurrent,
+    canRefreshActiveHistory, setSessions, setControlPhase, applyBindingUpdates, transitionControl, scheduleSnapshot,
+  } = params;
+  const applyTurnStartFallback = (turnId?: string) => {
+    if (!prompt.acquireControl) return;
+    if (canRefreshActiveHistory()) {
+      setControlPhase((p) => (p === 'interrupting' ? p : transitionControl(p, { type: 'CMD_OK', action: 'acquire' })));
+    }
+    setSessions((prev) => applyAcceptedTurnStartToSessions(prev, prompt.runnerId, prompt.hubSessionId, hostGen, startedAt, turnId, canApplyTurnStart));
+  };
+  return {
+    onResentAccepted: (turnId?: string) => {
+      if (!isConnectionCurrent()) return;
+      clearMatchingSessionDraft(draftScopeKey, prompt.rawText ?? prompt.text);
+      applyTurnStartFallback(turnId);
+      scheduleSnapshot();
+    },
+    onReconciled: (turnId?: string, binding?: RemoteSessionDetail['binding'], status?: string) => {
+      if (!isConnectionCurrent()) return;
+      clearMatchingSessionDraft(draftScopeKey, prompt.rawText ?? prompt.text);
+      if (binding) {
+        setSessions((prev) => applyBindingUpdates(prev, [{ runnerId: prompt.runnerId, binding }], runners, Date.now()));
+        if (canRefreshActiveHistory()) {
+          setControlPhase((p) => (
+            p === 'interrupting'
+              ? p
+              : transitionControl(p, {
+                  type: 'SYNC_HOST',
+                  controlConnected: Boolean(binding.control_connected),
+                  releasingControl: binding.execution_state === 'releasing_control',
+                })
+          ));
+        }
+      } else if (status !== 'succeeded') {
+        applyTurnStartFallback(turnId);
+      }
+      scheduleSnapshot();
+    },
+  };
+}
+
