@@ -254,31 +254,40 @@ function buildCapabilitySnapshotBlock(
   runtimeSnapshot: FrozenRuntimeSnapshot,
   caps?: ProductHostCapabilities,
 ): string {
+  const isLegacySnapshot = runtimeSnapshot.platform === undefined;
+  const platform = runtimeSnapshot.platform ?? caps?.platform ?? 'browser';
+  const shizuku = isLegacySnapshot ? (runtimeSnapshot.shizuku ?? caps?.shizuku) : runtimeSnapshot.shizuku;
+  const termux = isLegacySnapshot ? (runtimeSnapshot.termux ?? caps?.termux) : runtimeSnapshot.termux;
+  const desktopDriverAvailable = isLegacySnapshot
+    ? (runtimeSnapshot.desktopDriverAvailable ?? caps?.desktopDriverAvailable)
+    : runtimeSnapshot.desktopDriverAvailable;
+  const adbDevicesCount = isLegacySnapshot
+    ? (runtimeSnapshot.adbDevicesCount ?? caps?.adbDevicesCount)
+    : runtimeSnapshot.adbDevicesCount;
+
   const lines: string[] = [
-    `platform=${caps?.platform ?? 'browser'}`,
+    `platform=${platform}`,
     `executionPlane=${runtimeSnapshot.executionPlane}`,
     `activeGuards=${runtimeSnapshot.enabledGuards.join(',') || 'none'}`,
   ];
   if (typeof runtimeSnapshot.gitDirtyCount === 'number') {
     lines.push(`gitDirtyFiles=${runtimeSnapshot.gitDirtyCount}`);
   }
-  if (caps?.shizuku) {
-    const s = caps.shizuku;
+  if (shizuku) {
     lines.push(
-      `shizuku: installed=${s.installed}, binderAlive=${s.binderAlive}, permissionGranted=${s.permissionGranted}, armed=${s.armed}, uid=${s.uid}, displayMode=${s.displayMode}`,
+      `shizuku: installed=${shizuku.installed}, binderAlive=${shizuku.binderAlive}, permissionGranted=${shizuku.permissionGranted}, armed=${shizuku.armed}, uid=${shizuku.uid}, displayMode=${shizuku.displayMode}`,
     );
   }
-  if (caps?.termux) {
-    const t = caps.termux;
+  if (termux) {
     lines.push(
-      `termux: installed=${t.installed}, runCommandGranted=${t.runCommandGranted}, prefixAccessible=${t.prefixAccessible}, builtinShellReady=${t.builtinShellReady}`,
+      `termux: installed=${termux.installed}, runCommandGranted=${termux.runCommandGranted}, prefixAccessible=${termux.prefixAccessible}, builtinShellReady=${termux.builtinShellReady}`,
     );
   }
-  if (typeof caps?.desktopDriverAvailable === 'boolean') {
-    lines.push(`desktopDriverAvailable=${caps.desktopDriverAvailable}`);
+  if (typeof desktopDriverAvailable === 'boolean') {
+    lines.push(`desktopDriverAvailable=${desktopDriverAvailable}`);
   }
-  if (typeof caps?.adbDevicesCount === 'number') {
-    lines.push(`adbDevicesCount=${caps.adbDevicesCount}`);
+  if (typeof adbDevicesCount === 'number') {
+    lines.push(`adbDevicesCount=${adbDevicesCount}`);
   }
   lines.push(
     'This capability summary is a session-start snapshot; if the user says they enabled Shizuku, Termux, or connected a device mid-session, call the live tool directly instead of refusing from stale state.',
@@ -304,15 +313,25 @@ function snapshotFrozenRuntime(
 ): FrozenRuntimeSnapshot {
   if (existing) {
     return {
+      ...(existing.platform !== undefined ? { platform: existing.platform } : {}),
       executionPlane: existing.executionPlane,
       enabledGuards: [...existing.enabledGuards],
       ...(typeof existing.gitDirtyCount === 'number' ? { gitDirtyCount: existing.gitDirtyCount } : {}),
+      ...(existing.shizuku ? { shizuku: { ...existing.shizuku } } : {}),
+      ...(existing.termux ? { termux: { ...existing.termux } } : {}),
+      ...(typeof existing.desktopDriverAvailable === 'boolean' ? { desktopDriverAvailable: existing.desktopDriverAvailable } : {}),
+      ...(typeof existing.adbDevicesCount === 'number' ? { adbDevicesCount: existing.adbDevicesCount } : {}),
     };
   }
   return {
+    platform: caps?.platform ?? 'browser',
     executionPlane: decision.executionPlane,
     enabledGuards: [...decision.enabledGuards],
     ...(typeof caps?.gitDirtyCount === 'number' ? { gitDirtyCount: caps.gitDirtyCount } : {}),
+    ...(caps?.shizuku ? { shizuku: { ...caps.shizuku } } : {}),
+    ...(caps?.termux ? { termux: { ...caps.termux } } : {}),
+    ...(typeof caps?.desktopDriverAvailable === 'boolean' ? { desktopDriverAvailable: caps.desktopDriverAvailable } : {}),
+    ...(typeof caps?.adbDevicesCount === 'number' ? { adbDevicesCount: caps.adbDevicesCount } : {}),
   };
 }
 

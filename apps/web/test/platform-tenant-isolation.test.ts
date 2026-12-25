@@ -192,6 +192,19 @@ import {
   getQuestionDraft,
   setQuestionDraft,
 } from '../src/state/questionDraftStore';
+import {
+  getRemoteComposerSyncStatus,
+  rememberRemoteSession,
+  resetRemotePreferenceStateForTest,
+  setRemotePreferenceScope,
+  syncSessionChoice,
+} from '../src/state/remoteSessionPreferences';
+import {
+  buildDraftStorageKey,
+  createSharedDraftSync,
+  getDraftEndpointCapability,
+  resetDraftEndpointCapabilities,
+} from '../src/state/useSharedDraft';
 import { useAgentHubEndpoint } from '../src/state/useAgentHubEndpoint';
 
 function createMemoryStorage(): Storage {
@@ -379,6 +392,8 @@ describe('Platform gateway tenant cache isolation', () => {
     clearCachedRemoteSessionEvents();
     clearAllQuestionDrafts();
     resetArchivedRemoteSessionCacheForTests();
+    resetRemotePreferenceStateForTest();
+    resetDraftEndpointCapabilities();
   });
 
   afterEach(() => {
@@ -387,6 +402,8 @@ describe('Platform gateway tenant cache isolation', () => {
     clearCachedRemoteSessionEvents();
     clearAllQuestionDrafts();
     resetArchivedRemoteSessionCacheForTests();
+    resetRemotePreferenceStateForTest();
+    resetDraftEndpointCapabilities();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -580,5 +597,80 @@ describe('Platform gateway tenant cache isolation', () => {
     expectZeroUserAData(localStorage, sessionStorage);
 
     unmountHarness(shellHarness);
+  });
+
+  it('ignores stale in-flight composer sync 404 after clearPlatformTenantCaches() and isolates in-flight locks across generations', async () => {
+    const endpoint = 'https://inflight-reset.example.test';
+    const scopeA = { endpoint, account: 'acct-alice', explicitAccount: true };
+    const session = { runnerId: 'pc', hubSessionId: 'hub-inflight', composer: null };
+    const choice = { model: 'o3', custom: false, effort: 'high', permissionMode: 'auto' as const };
+
+    let resolveOld!: (res: Response) => void;
+    let resolveNew!: (res: Response) => void;
+    const oldFetchPromise = new Promise<Response>((resolve) => { resolveOld = resolve; });
+    const newFetchPromise = new Promise<Response>((resolve) => { resolveNew = resolve; });
+    const fetchMock = vi.fn()
+      .mockReturnValueOnce(oldFetchPromise)
+      .mockReturnValueOnce(newFetchPromise);
+    vi.stubGlobal('fetch', fetchMock);
+
+    setRemotePreferenceScope(scopeA);
+    rememberRemoteSession('pc', 'hub-inflight', choice, { effort: 'high' });
+    const onOldFailure = vi.fn();
+    const oldSync = syncSessionChoice(session, onOldFailure, scopeA);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Tenant cache reset runs while the previous generation's composer sync is still in-flight.
+    clearPlatformTenantCaches();
+    expect(getRemoteComposerSyncStatus(scopeA)).toBe('unknown');
+
+    // Re-login to the same logical scope and start a new sync before the old request settles.
+    setRemotePreferenceScope(scopeA);
+    rememberRemoteSession('pc', 'hub-inflight', choice, { effort: 'high' });
+    const newSync = syncSessionChoice(session, undefined, scopeA);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Late 404 from the previous generation must not mark unsupported, invoke onFailure, or release the new in-flight lock.
+    resolveOld(Response.json({ error: 'route_not_found' }, { status: 404 }));
+    await oldSync;
+    expect(getRemoteComposerSyncStatus(scopeA)).toBe('unknown');
+    expect(onOldFailure).not.toHaveBeenCalled();
+
+    // New generation's in-flight lock must still deduplicate concurrent calls until newSync finishes.
+    await syncSessionChoice(session, undefined, scopeA);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    resolveNew(Response.json({
+      composer: { revision: 2, model: 'o3', effort: 'high', permissionMode: 'auto' },
+    }));
+    await newSync;
+    expect(getRemoteComposerSyncStatus(scopeA)).toBe('supported');
+  });
+
+  it('ignores stale in-flight draft sync 404 after clearPlatformTenantCaches()', async () => {
+    const endpoint = 'https://inflight-draft-reset.example.test';
+    const scopeA = { endpoint, account: 'acct-alice', explicitAccount: true };
+    const path = '/sessions/pc/hub-draft-inflight/queue';
+    let rejectOld!: (err: unknown) => void;
+    const oldRequest = new Promise<{ revision: number; text: string }>((_resolve, reject) => {
+      rejectOld = reject;
+    });
+    const noop = () => {};
+    const eng = createSharedDraftSync({
+      path,
+      storageKey: buildDraftStorageKey(path, scopeA),
+      endpoint,
+      getText: () => 'draft text',
+      setText: noop,
+      onConflict: noop,
+      onStatus: noop,
+      requestFn: () => oldRequest,
+    });
+    const reconcilePromise = eng.reconcile();
+    clearPlatformTenantCaches();
+    rejectOld(Object.assign(new Error('HTTP_404'), { status: 404, code: 'HTTP_404' }));
+    await reconcilePromise;
+    expect(getDraftEndpointCapability(endpoint)).toBe('unknown');
+    eng.stop();
   });
 });
