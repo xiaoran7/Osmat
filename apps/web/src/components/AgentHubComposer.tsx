@@ -775,6 +775,13 @@ export const AgentHubComposer = memo(function AgentHubComposer({
         onUploadImages={() => { setOpenPopover(null); imageInputRef.current?.click(); }}
         onUploadFiles={() => { setOpenPopover(null); fileInputRef.current?.click(); }}
         onStop={canInterruptTurn && turnTransition !== 'stopping' && canSend && (!cmdBusy || turnTransition === 'starting') ? onInterrupt : undefined}
+        memoryWorkspace={session.workspacePath}
+        onInsertMemory={text => {
+          const next = [promptDraftRef.current, text].filter(Boolean).join('\n\n');
+          onPromptDraftChange(next);
+          setCursorIndex(next.length);
+          setOpenPopover(null);
+        }}
         onOpenSlash={openSlashMenu}
         onSelectPermission={setPermissionMode}
         onClose={() => setOpenPopover(null)}

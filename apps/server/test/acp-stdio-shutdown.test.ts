@@ -3,8 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { fileURLToPath } from 'node:url';
-import { build as esbuild } from 'esbuild';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { OsmatAcpServer } from '../src/acp-server.js';
@@ -428,29 +427,14 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
   ])(
     'keeps the event loop alive until shutdownTimeoutMs and exits with $expectedCode on real $signal when dispose() hangs',
     async ({ signal, expectedCode }) => {
+      const serverDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+      const moduleUrl = pathToFileURL(join(serverDir, 'dist/acp-session-helpers.js')).href;
       const root = makeTempDir('osmat-acp-real-signal-');
-      const testDir = dirname(fileURLToPath(import.meta.url));
-      const srcDir = resolve(testDir, '../src');
-      const repoRoot = resolve(testDir, '../../..');
-      await esbuild({
-        entryPoints: [join(srcDir, 'acp-session-helpers.ts')],
-        bundle: true,
-        platform: 'node',
-        format: 'esm',
-        outfile: join(root, 'acp-session-helpers.mjs'),
-        alias: {
-          '@osmat/protocol': resolve(repoRoot, 'packages/protocol/src/index.ts'),
-          '@osmat/mobile-bridge': resolve(repoRoot, 'packages/mobile-bridge/src/index.ts'),
-          '@osmat/harness': resolve(repoRoot, 'packages/harness/src/index.ts'),
-          '@osmat/plugins': resolve(repoRoot, 'packages/plugins/src/index.ts'),
-        },
-      });
-
       const runnerScript = join(root, 'runner.mjs');
       writeFileSync(
         runnerScript,
         [
-          "import { attachAcpStdioServer } from './acp-session-helpers.mjs';",
+          `import { attachAcpStdioServer } from ${JSON.stringify(moduleUrl)};`,
           'attachAcpStdioServer(',
           '  {',
           '    handleRpcLine: async () => [],',
@@ -467,6 +451,7 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
       );
 
       const child = spawn(process.execPath, [runnerScript], {
+        cwd: serverDir,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       if (child.pid) spawnedPids.add(child.pid);

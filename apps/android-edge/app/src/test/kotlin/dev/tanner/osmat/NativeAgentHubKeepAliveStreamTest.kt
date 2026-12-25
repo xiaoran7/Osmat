@@ -582,7 +582,7 @@ class NativeAgentHubKeepAliveStreamTest {
                         out.flush()
                     }
                     3 -> {
-                        // The format drops milliseconds, so up to a second of the delay is lost.
+                        // RFC 1123 discards subsecond precision. Leave at least one full second after truncation.
                         val rfcDate = DateTimeFormatter.RFC_1123_DATE_TIME.format(
                             Instant.ofEpochMilli(System.currentTimeMillis() + 2_000L).atZone(ZoneOffset.UTC),
                         )
