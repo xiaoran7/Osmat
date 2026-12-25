@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-25 · 本地 MCP 服务按钮
+
+- 设置页"本地 MCP 服务"可以直接添加、启停和删除服务，不必手改 `mcp.json`。每次改动前重新读取磁盘上的文件，只改对应的一项，其余配置保留；保存后立即重连并显示结果。
+- 编辑器里有未保存的改动时，不会写入同一份文件，会提示先保存或还原。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
