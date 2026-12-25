@@ -4,7 +4,9 @@ import { mkdir, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import type { BrowserContext, Dialog, Page } from 'playwright-core';
-import { hasForbiddenSegment } from './workspace-jail.js';
+import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
+import { createProtectedDataDirContext, isProtectedDataPath } from './workspace-jail.js';
+import { hasForbiddenPathSegment, hasInvalidPathChars, isAbsoluteWorkspacePath, isProtectedSystemPath, isSensitivePreviewFile } from './workspace-path-guard.js';
 
 // Only available inside page.evaluate. The Hub compiles against Node without lib.dom.
 declare const window: { scrollY: number; scrollBy(options: { top: number; behavior: 'instant' }): void };
@@ -230,14 +232,25 @@ function pageUrl(value: unknown) {
   return url.href;
 }
 
+const NETWORK_PATH = /^[\\/]{2}/;
+
+/** Credentials, system files and the hub's own data never leave through a web page. */
+function isPrivateFile(path: string): boolean {
+  return hasForbiddenPathSegment(path) || isSensitivePreviewFile(path) || isProtectedSystemPath(path)
+    || /[\\/]\.(?:codex|claude|gemini)[. ]*[\\/]/i.test(path)
+    || [process.env.OSMAT_DATA_DIR, resolveDefaultOsmatHomeDir()].some(dir => isProtectedDataPath(createProtectedDataDirContext(dir), path, true));
+}
+
 async function uploadFiles(value: unknown): Promise<string[]> {
   if (!Array.isArray(value) || !value.length || value.length > 10) throw invalidInput('请提供 1 到 10 个文件路径。');
   return Promise.all(value.map(async (path: unknown) => {
     // Merely looking up a network path makes Windows sign in to that server.
-    if (typeof path !== 'string' || !isAbsolute(path) || /^[\\/]{2}/.test(path)) throw invalidInput('文件路径须为本机的绝对路径。');
+    if (typeof path !== 'string' || !isAbsoluteWorkspacePath(path) || NETWORK_PATH.test(path) || hasInvalidPathChars(path)) throw invalidInput('文件路径须为本机的绝对路径。');
+    // Refused before the lookup, so the answer does not tell whether the file exists.
+    if (isPrivateFile(path)) throw invalidInput(`不能上传受保护的文件：${path}`);
     const real = await realpath(path).catch(() => undefined);
+    if (real && (NETWORK_PATH.test(real) || isPrivateFile(real))) throw invalidInput(`不能上传受保护的文件：${path}`);
     if (!real || !(await stat(real)).isFile()) throw invalidInput(`找不到文件：${path}`);
-    if (hasForbiddenSegment(path) || hasForbiddenSegment(real)) throw invalidInput(`不能上传受保护目录里的文件：${path}`);
     return real;
   }));
 }
@@ -612,11 +625,11 @@ export class ControlBrowser {
         const cdp = await page.context().newCDPSession(page);
         const { currentIndex, entries } = await cdp.send('Page.getNavigationHistory').finally(() => cdp.detach());
         if (!entries[currentIndex + (action === 'back' ? -1 : 1)]) throw invalidInput(action === 'back' ? '没有可以后退的页面。' : '没有可以前进的页面。');
-        await (action === 'back' ? page.goBack({ waitUntil: 'domcontentloaded' }) : page.goForward({ waitUntil: 'domcontentloaded' }));
         actionDispatched = true;
+        await (action === 'back' ? page.goBack({ waitUntil: 'domcontentloaded' }) : page.goForward({ waitUntil: 'domcontentloaded' }));
       } catch (error) {
         // The history entry may already have changed; going again would skip one.
-        if (isTimeoutError(error)) throw indeterminateReceipt(action, page, error);
+        if (actionDispatched && this.context?.browser()?.isConnected()) throw indeterminateReceipt(action, page, error);
         this.rethrowActionError(action, page, error);
       }
     } else if (action === 'wait') {

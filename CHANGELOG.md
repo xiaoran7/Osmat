@@ -11,7 +11,7 @@
 
 - `browser` 工具新增 `select`（按值或文字选下拉项）、`wait`（等文字出现或消失，最长 30 秒）、`back` 和 `forward`。
 - 网页弹窗仍默认取消，现在会在结果的 `dialogs` 里列出类型和内容；`click`、`press`、`select` 可用 `onDialog=accept` 确认，`promptText` 填写输入框弹窗。
-- 新增独立工具 `browser_upload`，把本机文件交给网页的文件框，便于客户端单独审批。只接受绝对路径的普通文件，拒绝 `.ssh`、`.git`、`.osmat` 等受保护目录。
+- 新增独立工具 `browser_upload`，把本机文件交给网页的文件框，便于客户端单独审批。只接受绝对路径的普通文件，拒绝密钥与凭据（如 `.env`、`*.pem`、`.ssh`、`.aws`、`.codex`）、系统目录和 Osmat 数据目录，指向它们的链接也一样。
 
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

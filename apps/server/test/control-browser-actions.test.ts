@@ -2,13 +2,13 @@
  * Waiting, selecting, history, dialogs and uploads of the isolated browser (`control-browser-actions.test.ts`).
  * Author: Tanner
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ControlBrowser, findControlBrowser } from '../src/control-browser.js';
 
 const hasBrowser = Boolean(await findControlBrowser());
@@ -49,6 +49,30 @@ it('rejects invalid input before touching a page', async () => {
   }
 });
 
+it('refuses to upload credentials, system files and hub data, whether or not they exist', async () => {
+  vi.stubEnv('OSMAT_DATA_DIR', join(dir, 'hub-data'));
+  mkdirSync(join(dir, 'hub-data'));
+  for (const name of ['.env', 'server.pem', 'hub-data/state.json']) writeFileSync(join(dir, name), 'secret');
+  const files = [
+    '.env', '.env.local', 'server.pem', 'id_ed25519', 'hub-data/state.json', 'notes.txt:stream',
+    ...['.aws/credentials', '.kube/config', '.config/gcloud/x.db', '.codex/auth.json', '.claude/settings.json', '.gemini/oauth.json'],
+  ].map(name => join(dir, name));
+  files.push(process.platform === 'win32' ? 'C:\\Windows\\win.ini' : '/etc/passwd');
+  if (process.platform !== 'win32') {
+    for (const [name, target] of [['env-link.txt', join(dir, '.env')], ['data-link.txt', join(dir, 'hub-data/state.json')], ['system-link.txt', '/etc/passwd']] as const) {
+      symlinkSync(target, join(dir, name));
+      files.push(join(dir, name));
+    }
+  }
+  try {
+    for (const file of files) {
+      await expect(browser.upload({ tabId: 1, ref: 'e1', files: [file] }), file).rejects.toMatchObject({ message: expect.stringContaining('受保护') });
+    }
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 /** A browser whose only tab is `page`; nothing is launched. */
 function withPage(page: Record<string, unknown>) {
   const mocked = new ControlBrowser();
@@ -68,6 +92,17 @@ it('does not invite a second jump when the page cannot be read after going back'
   });
   await expect(mocked.run({ action: 'back', tabId: 1 })).rejects.toMatchObject(DO_NOT_REPLAY);
   expect(jumps).toBe(1);
+});
+
+it('does not invite a second jump when going back fails half way, but does when it never started', async () => {
+  const back = (entries: unknown[], message: string) => withPage({
+    context: () => ({ newCDPSession: async () => ({ send: async () => ({ currentIndex: 1, entries }), detach: async () => undefined }) }),
+    goBack: async () => { throw new Error(message); },
+  }).run({ action: 'back', tabId: 1 });
+  for (const message of ['page.goBack: net::ERR_ABORTED', 'Execution context was destroyed']) {
+    await expect(back([{}, {}], message)).rejects.toMatchObject(DO_NOT_REPLAY);
+  }
+  await expect(back([], '')).rejects.toMatchObject({ code: 'INVALID_INPUT', doNotReplay: false });
 });
 
 it('does not invite a second click when an upload button opens no file chooser', async () => {
