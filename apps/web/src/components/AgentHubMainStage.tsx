@@ -225,7 +225,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   };
 
   const resolvedRunner =
-    agentHub.activeRunner ?? agentHub.runners.find((r) => r.id === session.runnerId) ?? null;
+    agentHub.activeRunner ?? agentHub.runners?.find((r) => r.id === session.runnerId) ?? null;
   const composerDraftHandoffRef = useRef<ComposerDraftHandoff | null>(null);
   const control = useSessionControl(agentHub, session, stageVisible, isEn, composerDraftHandoffRef);
   const cmdBusy = agentHub.cmdBusy || control.pending;
@@ -330,7 +330,8 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     latestActionRef.current.agentHub.dismissOptimisticPrompt(optId);
   }, []);
 
-  const runnerLabel = buildRunnerDeviceLabelMap(agentHub.runners, isEn, agentHub?.verifiedLocalRunnerId).get(session.runnerId) || session.runnerId;
+  const runnerLabel = buildRunnerDeviceLabelMap([...(agentHub.runners ?? []), ...(resolvedRunner?.id === session.runnerId ? [resolvedRunner] : [])],
+    isEn, agentHub.verifiedLocalRunnerId).get(session.runnerId) || session.runnerId;
   const sameDevice = resolvedRunner?.id === session.runnerId && resolvedRunner.localDirect && typeof window !== 'undefined' &&
     localPageUrl(new URL(resolveHubApiUrl('/'), window.location.href).href);
   const remoteLinks = useMemo(() => sameDevice ? null : { runnerId: session.runnerId, showPage: setPageUrl },
