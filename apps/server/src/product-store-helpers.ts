@@ -142,6 +142,8 @@ export function cloneEntry(entry: SessionTreeEntry): SessionTreeEntry {
           compaction: {
             ...entry.compaction,
             constraints: [...entry.compaction.constraints],
+            ...(entry.compaction.userRules ? { userRules: [...entry.compaction.userRules] } : {}),
+            ...(entry.compaction.identifiers ? { identifiers: [...entry.compaction.identifiers] } : {}),
             done: [...entry.compaction.done],
             inProgress: [...entry.compaction.inProgress],
             keyDecisions: [...entry.compaction.keyDecisions],

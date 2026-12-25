@@ -1,41 +1,46 @@
 import { useEffect, useState } from 'react';
+import { useI18n, type OsmatMessageBundle } from '../i18n/messages';
 import { probeDesktopControl } from '../utils/desktopDriverClient';
 import { invokeTauriCommand, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import { IconRefresh } from './Icons';
 
-const cliLabels = {
-  absent: '未注册',
-  ready: '已注册',
-  disabled: '已禁用',
-  external: '已有自定义同名服务',
-  outdated: '组件待更新',
-  incomplete: '组件缺失',
-};
-
-type CliState = keyof typeof cliLabels;
+type CliState = 'absent' | 'ready' | 'disabled' | 'external' | 'outdated' | 'incomplete';
 type Report = Awaited<ReturnType<typeof probeDesktopControl>>;
 
-function sessionLabel(session: Report['session']) {
-  switch (session?.state) {
-    case 'ready': return '已加载全部 4 项工具';
-    case 'partial': return '仅加载 ' + session.tools?.join('、');
-    case 'missing': return '未加载控制工具，请检查注册后新建会话';
-    case 'disabled': return '已禁用控制服务';
-    case 'select': return '请选中要检测的 Codex 会话';
-    case 'remote': return '当前会话在其他工作站';
-    case 'offline': return '本机执行器离线';
-    case 'idle': return '暂无已连接的 Codex 会话';
-    default: return '无法读取工具列表，请检查执行器版本和连接';
+function cliStateLabel(cli: CliState, m: OsmatMessageBundle): string {
+  switch (cli) {
+    case 'absent': return m.winCtrlCliAbsent;
+    case 'ready': return m.winCtrlCliReady;
+    case 'disabled': return m.winCtrlCliDisabled;
+    case 'external': return m.winCtrlCliExternal;
+    case 'outdated': return m.winCtrlCliOutdated;
+    case 'incomplete': return m.winCtrlCliIncomplete;
   }
 }
 
-function componentLabel(item: Report['browser']) {
-  return item?.ok ? '可用' : item?.error?.replace(/^[A-Z_]+: /, '') ?? '检测失败';
+function sessionLabel(session: Report['session'], m: OsmatMessageBundle, isEn: boolean) {
+  switch (session?.state) {
+    case 'ready': return m.winCtrlSessionReady;
+    case 'partial': return m.winCtrlSessionPartial(session.tools?.join(isEn ? ', ' : '、') ?? '');
+    case 'missing': return m.winCtrlSessionMissing;
+    case 'disabled': return m.winCtrlSessionDisabled;
+    case 'select': return m.winCtrlSessionSelect;
+    case 'remote': return m.winCtrlSessionRemote;
+    case 'offline': return m.winCtrlSessionOffline;
+    case 'idle': return m.winCtrlSessionIdle;
+    default: return m.winCtrlSessionFallback;
+  }
+}
+
+function componentLabel(item: Report['browser'], m: OsmatMessageBundle) {
+  return item?.ok ? m.winCtrlAvailable : item?.error?.replace(/^[A-Z_]+: /, '') ?? m.winCtrlProbeFailed;
 }
 
 export function WindowsControlPanel({ target }: {
   target?: { runnerId: string; hubSessionId: string } | null;
 }) {
+  const { locale, m } = useI18n();
+  const isEn = locale === 'en';
   const native = isTauriDesktopHost();
   const [cli, setCli] = useState<CliState>();
   const [error, setError] = useState('');
@@ -65,7 +70,7 @@ export function WindowsControlPanel({ target }: {
     setChanged(false);
     try {
       if (action === 'probe') {
-        const [result] = await Promise.all([probeDesktopControl(target), native && manage('status')]);
+        const [result] = await Promise.all([probeDesktopControl(target, locale), native && manage('status')]);
         setReport(result);
       } else {
         await manage(action);
@@ -79,38 +84,38 @@ export function WindowsControlPanel({ target }: {
   return (
     <div style={{ display: 'grid', gap: 6, fontSize: 12.5, minWidth: 0, overflowWrap: 'anywhere' }} aria-live="polite">
       <div style={style}>
-        <span>桌面和隔离浏览器</span>
+        <span>{m.winCtrlTitle}</span>
         <button className="btn btn-compact btn-subtle" type="button" disabled={busy} onClick={() => void run('probe')}>
           <IconRefresh size={13} className={busy ? 'is-spinning' : undefined} />
-          {busy ? '处理中…' : report ? '重新检测' : '检测连接'}
+          {busy ? m.winCtrlBusy : report ? m.winCtrlReprobe : m.winCtrlProbe}
         </button>
       </div>
       {native && cli && (
         <div style={style}>
-          <span>Codex CLI · {cliLabels[cli]}</span>
+          <span>Codex CLI · {cliStateLabel(cli, m)}</span>
           {cli !== 'external' && (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
               {cli === 'absent' || cli === 'disabled' ? (
-                <button className="btn btn-compact btn-subtle" type="button" disabled={busy} onClick={() => void run('enable')}>为 CLI 启用</button>
+                <button className="btn btn-compact btn-subtle" type="button" disabled={busy} onClick={() => void run('enable')}>{m.winCtrlEnableCli}</button>
               ) : (
-                <button className="btn btn-compact btn-subtle" type="button" disabled={busy} onClick={() => void run('repair')}>修复 CLI</button>
+                <button className="btn btn-compact btn-subtle" type="button" disabled={busy} onClick={() => void run('repair')}>{m.winCtrlRepairCli}</button>
               )}
               {cli !== 'absent' && (
-                <button className="btn btn-compact btn-subtle" type="button" disabled={busy} onClick={() => void run('remove')}>移除 CLI 注册</button>
+                <button className="btn btn-compact btn-subtle" type="button" disabled={busy} onClick={() => void run('remove')}>{m.winCtrlRemoveCli}</button>
               )}
             </div>
           )}
         </div>
       )}
       {error && <span role="alert">{error}</span>}
-      {changed && <span>请新开 CLI 进程使用更新后的配置。</span>}
+      {changed && <span>{m.winCtrlRestartCliHint}</span>}
       {report && !busy && (
         <>
-          <span>Codex 会话{report.session?.shared ? '（共享）' : ''} · {sessionLabel(report.session)}</span>
+          <span>{m.winCtrlCodexSession}{report.session?.shared ? m.winCtrlSharedSuffix : ''} · {sessionLabel(report.session, m, isEn)}</span>
           {report.error ? <span>{report.error}</span> : (
             <>
-              <span>本机桌面 · {componentLabel(report.desktop)}</span>
-              <span>本机隔离浏览器 · {componentLabel(report.browser)}</span>
+              <span>{m.winCtrlLocalDesktop} · {componentLabel(report.desktop, m)}</span>
+              <span>{m.winCtrlLocalBrowser} · {componentLabel(report.browser, m)}</span>
             </>
           )}
         </>
