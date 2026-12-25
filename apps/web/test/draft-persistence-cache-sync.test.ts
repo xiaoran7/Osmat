@@ -72,6 +72,7 @@ vi.mock('react', async (importOriginal) => {
 });
 
 import {
+  flushPreReleaseSync,
   migrateSessionDraft,
   readSessionDraft,
   resetSessionDraftCacheForTest,
@@ -93,6 +94,8 @@ interface TestEnv {
   getItemSpy: ReturnType<typeof vi.fn>;
   setItemSpy: ReturnType<typeof vi.fn>;
   dispatchStorage: (event: StorageEventLike) => void;
+  dispatchPageHide: () => void;
+  dispatchVisibilityHidden: () => void;
 }
 
 function installTestBrowserEnv(): TestEnv {
@@ -138,7 +141,7 @@ function installTestBrowserEnv(): TestEnv {
       winListeners.get(type)?.delete(fn);
     },
   };
-  (globalThis as { document?: unknown }).document = {
+  const doc = {
     hidden: false,
     addEventListener: (type: string, fn: (event?: unknown) => void) => {
       let set = docListeners.get(type);
@@ -152,6 +155,7 @@ function installTestBrowserEnv(): TestEnv {
       docListeners.get(type)?.delete(fn);
     },
   };
+  (globalThis as { document?: unknown }).document = doc;
 
   return {
     store,
@@ -161,6 +165,18 @@ function installTestBrowserEnv(): TestEnv {
       for (const fn of Array.from(winListeners.get('storage') ?? [])) {
         fn(event);
       }
+    },
+    dispatchPageHide: () => {
+      for (const fn of Array.from(winListeners.get('pagehide') ?? [])) {
+        fn();
+      }
+    },
+    dispatchVisibilityHidden: () => {
+      doc.hidden = true;
+      for (const fn of Array.from(docListeners.get('visibilitychange') ?? [])) {
+        fn();
+      }
+      doc.hidden = false;
     },
   };
 }
@@ -549,5 +565,82 @@ describe('shared draft cache sync and unmount flush regressions', () => {
     unmountHarness(harness);
     harness = null;
     expect(readSessionDraft(postFlushScope)).toBe('first chunk + tail');
+  });
+
+  it('skips non-unmount flushes (pagehide, visibilitychange, pre-release, in-flight debounce) after external clear unless new input arrives', () => {
+    // 1. Saved draft A (no debounce) -> external clear -> pagehide / visibilitychange / pre-release / unrelated re-render must not resurrect A
+    const cleanScope = 'local:ext-clear-non-unmount';
+    writeSessionDraft(cleanScope, 'saved draft A');
+    harness = createHookHarness();
+    const cleanLatest = { current: 'saved draft A' };
+    renderHook(harness, cleanScope, 'saved draft A', cleanLatest);
+
+    writeSessionDraft(cleanScope, '');
+    env.setItemSpy.mockClear();
+
+    env.dispatchPageHide();
+    env.dispatchVisibilityHidden();
+    flushPreReleaseSync();
+    // Unrelated parent re-render with unchanged text must not re-arm stale text
+    renderHook(harness, cleanScope, 'saved draft A', cleanLatest);
+    env.dispatchPageHide();
+    expect(env.setItemSpy).not.toHaveBeenCalled();
+    expect(readSessionDraft(cleanScope)).toBe('');
+
+    // Genuine new local edit (React state update) after external clear MUST persist on pagehide / visibilitychange / pre-release
+    cleanLatest.current = 'fresh input B';
+    renderHook(harness, cleanScope, 'fresh input B', cleanLatest);
+    env.dispatchPageHide();
+    expect(readSessionDraft(cleanScope)).toBe('fresh input B');
+
+    // Cross-tab clear -> visibilitychange & pre-release skip stale B, then synchronous ref edit before re-render persists
+    env.store.set(DRAFTS_KEY, JSON.stringify({}));
+    env.dispatchStorage({ key: DRAFTS_KEY, newValue: JSON.stringify({}) });
+    env.setItemSpy.mockClear();
+
+    env.dispatchVisibilityHidden();
+    flushPreReleaseSync();
+    expect(env.setItemSpy).not.toHaveBeenCalled();
+    expect(readSessionDraft(cleanScope)).toBe('');
+
+    cleanLatest.current = 'fresh input C';
+    flushPreReleaseSync();
+    expect(readSessionDraft(cleanScope)).toBe('fresh input C');
+
+    // Another external clear after ref flush must not resurrect C on visibilitychange
+    writeSessionDraft(cleanScope, '');
+    env.setItemSpy.mockClear();
+    env.dispatchVisibilityHidden();
+    expect(env.setItemSpy).not.toHaveBeenCalled();
+    expect(readSessionDraft(cleanScope)).toBe('');
+
+    unmountHarness(harness);
+    harness = null;
+
+    // 2. In-flight 180 ms debounce -> external clear -> debounce expiry must not resurrect, but new typing persists
+    const debounceScope = 'ah:runner-1::ext-clear-debounce';
+    harness = createHookHarness();
+    const debounceLatest = { current: '' };
+    renderHook(harness, debounceScope, '', debounceLatest);
+
+    debounceLatest.current = 'in-flight typing';
+    renderHook(harness, debounceScope, 'in-flight typing', debounceLatest);
+    vi.advanceTimersByTime(60);
+
+    writeSessionDraft(debounceScope, '');
+    env.setItemSpy.mockClear();
+
+    vi.advanceTimersByTime(180);
+    expect(env.setItemSpy).not.toHaveBeenCalled();
+    expect(readSessionDraft(debounceScope)).toBe('');
+
+    // New input after in-flight debounce was suppressed still saves via debounce and visibilitychange
+    debounceLatest.current = 'typed after clear';
+    renderHook(harness, debounceScope, 'typed after clear', debounceLatest);
+    env.dispatchVisibilityHidden();
+    expect(readSessionDraft(debounceScope)).toBe('typed after clear');
+
+    unmountHarness(harness);
+    harness = null;
   });
 });

@@ -387,7 +387,7 @@ export function useDraftPersistence(
     text,
     revision: getDraftScopeRevision(scopeKey),
   });
-  if (scopeKeyRef.current === scopeKey) {
+  if (scopeKeyRef.current === scopeKey && scopeSnapshotRef.current.text !== text) {
     scopeSnapshotRef.current = {
       scopeKey,
       text,
@@ -409,13 +409,17 @@ export function useDraftPersistence(
   const flushScope = (targetScope: string, nextText: string) => {
     clearTimer();
     if (!targetScope || isInvalidated()) return;
+    const snapshot = scopeSnapshotRef.current;
+    if (snapshot.scopeKey !== targetScope) return;
+    if (snapshot.revision !== getDraftScopeRevision(targetScope) && snapshot.text === nextText) {
+      return;
+    }
     if (getMirroredSessionDraft(targetScope) === nextText) {
       return;
     }
     writeSessionDraft(targetScope, nextText);
-    if (scopeSnapshotRef.current.scopeKey === targetScope) {
-      scopeSnapshotRef.current.revision = getDraftScopeRevision(targetScope);
-    }
+    snapshot.text = nextText;
+    snapshot.revision = getDraftScopeRevision(targetScope);
   };
 
   const flush = () => {
@@ -440,19 +444,10 @@ export function useDraftPersistence(
     window.addEventListener('pagehide', flush);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      if (isInvalidated()) {
-        clearTimer();
-      } else if (
-        scopeSnapshotRef.current.scopeKey === scopeKey &&
-        scopeSnapshotRef.current.revision === getDraftScopeRevision(scopeKey)
-      ) {
-        flushScope(
-          scopeKey,
-          scopeKeyRef.current === scopeKey ? latestRef.current.current : scopeSnapshotRef.current.text,
-        );
-      } else {
-        clearTimer();
-      }
+      flushScope(
+        scopeKey,
+        scopeKeyRef.current === scopeKey ? latestRef.current.current : scopeSnapshotRef.current.text,
+      );
       window.removeEventListener('pagehide', flush);
       document.removeEventListener('visibilitychange', onVisibility);
       unregisterPreRelease();
