@@ -142,9 +142,12 @@ function stubBrowserWindow(origin = 'http://127.0.0.1:4390') {
     removeEventListener: () => {},
     setTimeout: globalThis.setTimeout.bind(globalThis),
     clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
     requestAnimationFrame: (cb: FrameRequestCallback) => { cb(0); return 1; },
   });
   vi.stubGlobal('document', {
+    hidden: false,
     visibilityState: 'visible',
     addEventListener: () => {},
     removeEventListener: () => {},
