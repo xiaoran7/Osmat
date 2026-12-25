@@ -6,7 +6,17 @@
 
 ## [Unreleased]
 
-- 修复 AgentHub 远端审批在跨轮次/工作站重启复用 `approvalId` 及重试失败后的状态错乱问题：新增复合尝试键 `approvalAttemptKey`（含 `runnerId`、`hubSessionId`、`approvalId`、`hostGeneration`、`turnId`）与带代次/轮次围栏的 `removeApproval`，同步接入流帧回执/事件清理、`mergeGlobalPendingApprovals` 指令合并、`useVisibleApprovals`、`useAgentHubActions`（幂等锁、指令 ID 与移除）及 `AgentHubMainStage`/`AgentHubApprovalCard`（兼容省略 `turn_id`/`host_generation` 的旧版 Runner 帧，无 `hub_session_id` 时仅清理唯一匹配）；为审批 `decision` 附带 `clientCmdId` 并改用值与指令 ID 比较，消除快照刷新将重试等待态误重置回失败态的问题，补充 `apps/web/test/approval-attempt-fencing.test.ts` 回归测试。
+- 修复 AgentHub 远端审批在跨轮次/工作站重启复用 `approvalId` 及重试失败后的状态错乱问题：新增复合尝试键 `approvalAttemptKey`（含 `runnerId`、`hubSessionId`、`approvalId`、`hostGeneration`、`turnId`）、本地发送尝试元数据记录（`rememberApprovalCommandAttempt` / `clearApprovalCommandAttempts`）与带代次/轮次围栏的 `removeApproval`，同步接入流帧回执/事件清理、`mergeGlobalPendingApprovals` 指令合并（对缺失 `turn` 的历史成功回执改为不可确认时不删当前轮次待审批、以权威快照为准）、`useVisibleApprovals`、`useAgentHubActions`（幂等锁、指令 ID、尝试记录与移除）及 `AgentHubMainStage`/`AgentHubApprovalCard`（兼容省略 `turn_id`/`host_generation` 的旧版 Runner 帧，无 `hub_session_id` 时仅清理唯一匹配）；为审批 `decision` 附带 `clientCmdId` 并改用值与指令 ID 比较，消除快照刷新将重试等待态误重置回失败态的问题，补充 `apps/web/test/approval-attempt-fencing.test.ts` 回归测试。
+
+### 2026-12-25 · 工作区记忆与手机梦游
+
+- 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。
+- 独立 Android 端支持工作区记忆、自动梦游、手动总结与跨会话召回。手机的工作区摘要保存在应用私有目录。
+- 手机和 Hub 在摘要以外保留最多 12 条带主题词和同义词的细节，按命中词数和时间选取最多 3 条。支持单独关闭引用记忆，手动设为通用偏好，或在远端会话的附件菜单中预览并插入草稿。
+- 修正 Android 断线重连测试的 HTTP 日期精度。503 的 Retry-After 取整秒后仍留足一秒，保留原有 800 毫秒断言。
+
+- Osmat Hub 新增按工作区隔离的记忆摘要。可立即总结或开启空闲 2 分钟后的自动梦游，支持来源回看、编辑、清除和跨会话召回。只向已配置的模型发送筛选后的用户文字和已有摘要，默认关闭自动整理。
+- 视口回归在每个场景启动前清理上个场景保存的会话选择，确保欢迎页和已打开会话按顺序验收。
 
 ### 2026-12-25 · 审查整合批次（Batch 10，共 4 项）
 
