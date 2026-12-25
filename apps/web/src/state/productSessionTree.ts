@@ -428,6 +428,13 @@ export function recordHydratedSession(lruOrder: string[], sessionId: string): vo
   if (lruOrder.length > 64) lruOrder.splice(0, lruOrder.length - 64);
 }
 
+/** Returns the best-known timeline entry count across summary-only, hydrated, and LRU-pruned sessions. */
+export function getSessionEntryCount(session: PersistentChatSession): number {
+  const raw = (session as PersistentChatSession & { entryCount?: unknown }).entryCount;
+  const validEntryCount = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? raw : 0;
+  return Math.max(session.entries.length, validEntryCount);
+}
+
 /** Pure helper keeping full message arrays for the active, streaming, and 10 most recent hydrated sessions (metadata preserved). */
 export function pruneCachedSessionEntries(
   lruOrder: readonly string[],
@@ -456,7 +463,7 @@ export function pruneCachedSessionEntries(
   const pruned = sessions.map((s) => {
     if (s.entries.length === 0 || keep.has(s.sessionId)) return s;
     changed = true;
-    return { ...s, entries: [] };
+    return { ...s, entryCount: getSessionEntryCount(s), entries: [] };
   });
   return changed ? pruned : sessions;
 }
