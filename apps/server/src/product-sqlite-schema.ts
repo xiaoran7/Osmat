@@ -3,7 +3,7 @@
  * Extracted from `product-sqlite.ts` to keep every module focused and comfortably below line limits.
  * Author: Tanner
  */
-import { closeSync, existsSync, fsyncSync, openSync, renameSync, rmSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, fsyncSync, openSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
@@ -454,6 +454,80 @@ export function quarantineCorruptSqliteFiles(
     rollbackMoved();
     throw err;
   }
+}
+
+export function sanitizeSqliteErrorMessage(err: unknown): string {
+  let raw: string;
+  if (err instanceof Error) {
+    const extra = err as { errstr?: unknown; code?: unknown };
+    const prefix = typeof extra.errstr === 'string' && extra.errstr && !err.message.includes(extra.errstr)
+      ? `${extra.errstr}: `
+      : typeof extra.code === 'string' && extra.code && !err.message.includes(extra.code)
+        ? `${extra.code}: `
+        : '';
+    raw = `${prefix}${err.message}`;
+  } else {
+    raw = String(err);
+  }
+  const cleaned = raw.replace(/[\r\n\t]+/g, ' ').trim();
+  return cleaned.length > 240 ? `${cleaned.slice(0, 237)}...` : cleaned;
+}
+
+export interface OpenSqliteWithCorruptRecoveryOptions {
+  sqlite: NodeSqliteModule;
+  dbPath: string;
+  label: string;
+  init: (db: SqliteDatabaseLike) => void;
+}
+
+export function openSqliteWithCorruptRecovery(
+  options: OpenSqliteWithCorruptRecoveryOptions,
+): SqliteDatabaseLike {
+  const { sqlite, dbPath, label, init } = options;
+  if (dbPath === ':memory:') {
+    const db = new sqlite.DatabaseSync(dbPath);
+    try {
+      init(db);
+      return db;
+    } catch (err) {
+      try { db.close(); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let db: SqliteDatabaseLike | null = null;
+    let closed = false;
+    const closeDb = (): void => {
+      if (!db || closed) return;
+      closed = true;
+      try { db.close(); } catch { /* ignore */ }
+    };
+    try {
+      db = new sqlite.DatabaseSync(dbPath);
+      try {
+        chmodSync(dbPath, 0o600);
+      } catch { /* ignore on platforms without POSIX chmod */ }
+      init(db);
+      return db;
+    } catch (err) {
+      if (attempt === 0 && isCorruptSqliteError(err)) {
+        let backupPath: string;
+        try {
+          ({ backupPath } = quarantineCorruptSqliteFiles(dbPath, closeDb));
+        } catch (quarantineErr) {
+          closeDb();
+          throw quarantineErr;
+        }
+        console.error(
+          `[${label}] Quarantined corrupt SQLite database to "${backupPath}" (${sanitizeSqliteErrorMessage(err)}); initializing clean database.`,
+        );
+        continue;
+      }
+      closeDb();
+      throw err;
+    }
+  }
+  throw new Error(`[${label}] Failed to open SQLite database "${dbPath}"`);
 }
 
 export const LEGACY_JSON_SKIPPED = 'skipped';
