@@ -508,4 +508,148 @@ describe('ContextReviewPanel & OsmatContextSidebar integration', () => {
     expect(reviewHtml).toContain('2 changes');
     expect(reviewHtml).not.toContain('src/rejected.ts');
   });
+
+  it('aggregates repeated edits to the same file with exact header stripping, status transitions, and patch joining', () => {
+    const first: universalDiffParser.ParsedDiffStats = {
+      filePath: 'src/app.ts',
+      status: 'added',
+      added: 1,
+      removed: 0,
+      patch: '--- /dev/null\n+++ b/src/app.ts\n@@ -0,0 +1,1 @@\n+const v = 1;',
+      lines: [
+        { kind: 'meta', text: '--- /dev/null' },
+        { kind: 'meta', text: '+++ b/src/app.ts' },
+        { kind: 'hunk', text: '@@ -0,0 +1,1 @@' },
+        { kind: 'add', text: '+const v = 1;', newLine: 1 },
+      ],
+    };
+    const second: universalDiffParser.ParsedDiffStats = {
+      filePath: './src/app.ts',
+      status: 'modified',
+      added: 1,
+      removed: 1,
+      patch: '--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,1 +1,1 @@\n-const v = 1;\n+const v = 2;',
+      lines: [
+        { kind: 'meta', text: 'diff --git a/src/app.ts b/src/app.ts' },
+        { kind: 'meta', text: '--- a/src/app.ts' },
+        { kind: 'meta', text: '+++ b/src/app.ts' },
+        { kind: 'hunk', text: '@@ -1,1 +1,1 @@' },
+        { kind: 'del', text: '-const v = 1;', oldLine: 1 },
+        { kind: 'add', text: '+const v = 2;', newLine: 1 },
+        { kind: 'meta', text: '\\ No newline at end of file' },
+      ],
+    };
+    const third: universalDiffParser.ParsedDiffStats = {
+      filePath: 'src\\app.ts',
+      status: 'deleted',
+      added: 0,
+      removed: 1,
+      patch: '--- a/src/app.ts\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-const v = 2;',
+      lines: [
+        { kind: 'meta', text: '--- a/src/app.ts' },
+        { kind: 'meta', text: '+++ /dev/null' },
+        { kind: 'hunk', text: '@@ -1,1 +0,0 @@' },
+        { kind: 'del', text: '-const v = 2;', oldLine: 1 },
+      ],
+    };
+
+    const firstLinesSnapshot = [...first.lines];
+    const addedThenModified = universalDiffParser.aggregateFileDiffs([first, second]);
+    expect(addedThenModified).toHaveLength(1);
+    expect(addedThenModified[0]).toMatchObject({
+      filePath: 'src/app.ts',
+      status: 'added',
+      added: 2,
+      removed: 1,
+      patch: `${first.patch}\n${second.patch}`,
+    });
+    expect(addedThenModified[0]!.lines.map((l) => l.text)).toEqual([
+      '--- /dev/null',
+      '+++ b/src/app.ts',
+      '@@ -0,0 +1,1 @@',
+      '+const v = 1;',
+      'diff --git a/src/app.ts b/src/app.ts',
+      '@@ -1,1 +1,1 @@',
+      '-const v = 1;',
+      '+const v = 2;',
+      '\\ No newline at end of file',
+    ]);
+
+    const allThree = universalDiffParser.aggregateFileDiffs([first, second, third]);
+    expect(allThree).toHaveLength(1);
+    expect(allThree[0]).toMatchObject({
+      filePath: 'src/app.ts',
+      status: 'deleted',
+      added: 2,
+      removed: 2,
+      patch: `${first.patch}\n${second.patch}\n${third.patch}`,
+    });
+    expect(allThree[0]!.lines.filter((l) => l.text.startsWith('--- ') || l.text.startsWith('+++ '))).toHaveLength(2);
+    // Input arrays must remain unmutated
+    expect(first.lines).toEqual(firstLinesSnapshot);
+  });
+
+  it('reuses precomputed remoteSessionDiffs in ContextReviewPanel without rerunning extractSessionDiffsFromItems', () => {
+    const store = makeMockStore({ rightSidebarOpen: true, rightSidebarTab: 'overview' });
+    const activeItems = [
+      {
+        id: 't1',
+        kind: 'tool' as const,
+        title: 'Edit: src/demo.ts',
+        command: JSON.stringify({ file_path: 'src/demo.ts', old_string: 'a', new_string: 'b' }),
+      },
+    ];
+    const agentHub = {
+      activeSession: {
+        runnerId: 'runner-1',
+        hubSessionId: 'hub-1',
+        workspacePath: '/remote/repo',
+      },
+      activeRunner: {
+        id: 'runner-1',
+        online: true,
+        hostGeneration: 'gen-1',
+        workspaces: ['/remote/repo'],
+        remoteFsSupported: true,
+        codexTurnSteer: false,
+      },
+      runners: [],
+      activeItems,
+    } as unknown as AgentHubGlobalStore;
+
+    const spy = vi.spyOn(universalDiffParser, 'extractSessionDiffsFromItems');
+    try {
+      const precomputed = universalDiffParser.extractSessionDiffsFromItems(activeItems);
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      const sidebarHtml = renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'en' },
+          createElement(OsmatContextSidebar, { store, agentHub, isMobile: false }),
+        ),
+      );
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(sidebarHtml).toContain('<span class="sidebar-count-badge tabular">1</span>');
+
+      // Passing precomputed remoteSessionDiffs into ContextReviewPanel must trigger 0 extra extractions
+      const reviewHtml = renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'en' },
+          createElement(ContextReviewPanel, {
+            store,
+            agentHub,
+            active: true,
+            remoteSessionDiffs: precomputed,
+          }),
+        ),
+      );
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(reviewHtml).toContain('src/demo.ts');
+      expect(reviewHtml).toContain('1 files changed');
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

@@ -12,6 +12,7 @@
 - 优化 Android 端会话检索延迟（`SessionSearchSupport.kt`、`SessionStoreSupport.kt`）：`extractSearchSnippet` 改用原串归一化匹配与匹配点前后有界窗口裁剪（仅对有界切片做空白折叠与共享 `BreakIterator` 字素边界校准，避免 256 KB 长消息整串正则替换与全量断字）；在 `SessionStoreSupport` 新增 `resolveSearchEntryId` 按目标消息索引短路解析跳转 `entryId`（零 JSON 分配且不投影尾随消息，保持重复 ID 消歧与 `tool_result` 配对语义一致），并补充 256 KB 摘要、跨空白词组与 `entryId` 等价性回归单测。
 - Android 会话检索摘要继续折叠不换行空格、全角空格等 Unicode 空白，长串空白不再把命中附近的文字挤出预览。
 - 修复只读协作模式下 `bg_process(action="start" | "stop")` 缺少完整只读守卫导致只读会话可拉起非变异长驻进程占满后台槽位或终止同工作区写会话后台进程的问题（`apps/server/src/bg-process-manager.ts`）：在 `buildBgProcessToolsRuntime` 的 `start`（`shellError` 之后）与 `stop` 分支补齐 `options.readonly` 校验，返回与 `write_stdin` 一致的 `BLOCKED (READONLY_MODE)` 错误并保留只读 `list`/`logs`、写会话 `start`/`stop`、破坏性 Git 优先拦截及服务端关闭回收语义；在 `apps/server/test/collab-shell.test.ts` 补齐运行时、HTTP `/v1/runs/stream` 与 ACP `session/prompt` 回归测试。
+- 优化长会话差异聚合与右侧审查面板渲染性能：重构 `aggregateFileDiffs`（`apps/web/src/lib/universalDiffParser.ts`）改为原地 `push` 累积行并用数组收集补丁段最终单次 `join("\n")`（线性 `O(K)` 复杂度，保持逐行与补丁输出完全一致）；在 `OsmatContextSidebar` 统一缓存 `remoteSessionDiffs` 并透传 `active` 与预计算结果至 `React.memo` 包装的 `ContextReviewPanel`（同步将回退 `useMemo` 依赖收窄至 `agentHub?.activeItems` 并按 `active` 门控隐藏页签的 Git 差异拉取），消除每次流式 tick 的重复提取与无关 `agentHub` 轮询触发的无效重算，补充回归测试。
 - **整合并修复 7 个遗留 PR（#541、#555、#496、#503、#561、#420、#483）**：
   - 数据库损坏恢复后，未导入过的旧会话文件 `product-sessions.json` 不再在后续启动时被删除（`product-sqlite.ts` 以 `skipped` 标记区分"跳过"与"已迁移"）。
   - Android 仅在主密钥永久失效或损坏时重建密钥并清空密文；密钥库临时故障保留已存凭据。
