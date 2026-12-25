@@ -204,7 +204,7 @@ export function stripHtmlToCleanText(rawHtml: string): string {
     .trim();
 }
 
-async function verifyResolvedDnsIsPublic(
+export async function verifyResolvedDnsIsPublic(
   parsedUrl: URL,
   customLookup?: DnsLookupAllFn,
 ): Promise<{ ok: true; pinned: PinnedIpTarget; targets: PinnedIpTarget[] } | { ok: false; error: string }> {

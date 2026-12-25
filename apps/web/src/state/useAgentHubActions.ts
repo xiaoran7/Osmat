@@ -30,6 +30,7 @@ import {
   createUnknownOutcomeRetryFences,
   executeUnknownOutcomeRetry,
   getOrCreateApprovalCmdId,
+  getSendPromptBlockReason,
   hasPendingAsyncStart,
   isUnknownOutcomeError,
   resolveLiveRetryHostGeneration,
@@ -104,6 +105,7 @@ export interface SendRemotePromptOptions {
     encoding: 'base64' | 'utf8';
     data: string;
   }>;
+  replaceOptimisticId?: string;
 }
 
 export interface UseAgentHubActionsParams {
@@ -503,16 +505,16 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const acquireControl = !opts.expectedTurnId && opts.acquireControl !== false;
       const text = rawText.trim();
       const hasAttachments = Boolean(opts.attachments && opts.attachments.length > 0);
-      if ((!text && !hasAttachments) || !target || target.executionState === 'releasing_control') return false;
+      if ((!text && !hasAttachments) || !target) return false;
       const runner = runners.find(item => item.id === target.runnerId);
       const hostGen = runner?.hostGeneration || target.hostGeneration || '';
-      if (!hostGen) {
-        onToastRef.current('该 Runner 尚未就绪（缺少 host_generation），请稍候自动同步');
-        return false;
-      }
       const { runnerId, hubSessionId } = target;
       const sessionLockKey = `${runnerId}::${hubSessionId}`;
-      if (sendingPromptSessionsRef.current.has(sessionLockKey)) return false;
+      const blockReason = getSendPromptBlockReason(target.executionState, hostGen, sendingPromptSessionsRef.current.has(sessionLockKey));
+      if (blockReason) {
+        onToastRef.current(blockReason);
+        return false;
+      }
       const connEpoch = activeConnectionEpochRef.current;
       sendingPromptSessionsRef.current.add(sessionLockKey);
       try {
@@ -533,7 +535,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         });
         rememberSentImages(runnerId, hubSessionId, clientCmdId, opts.attachments);
         setOptimisticPrompts((prev) => [
-          ...retainUnreconciled(prev),
+          ...retainUnreconciled(prev, opts.replaceOptimisticId),
           {
             id: optId,
             runnerId,
@@ -646,8 +648,10 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         const liveSession = sessionsRef.current.find(
           (s) => s.runnerId === found.runnerId && s.hubSessionId === found.hubSessionId,
         ) ?? activeSession;
-        dismissOptimisticPrompt(optimisticId);
-        return sendOptimisticPrompt(found.rawText ?? found.text, resolveRetryPromptOptions(found, liveSession));
+        return await sendOptimisticPrompt(found.rawText ?? found.text, {
+          ...resolveRetryPromptOptions(found, liveSession),
+          replaceOptimisticId: optimisticId,
+        });
       } finally {
         retryingPromptIdsRef.current.delete(optimisticId);
       }

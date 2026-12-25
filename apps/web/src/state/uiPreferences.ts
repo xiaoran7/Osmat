@@ -15,10 +15,17 @@ import {
   ACCENT_PALETTES,
   applyUiPrefsToDom,
   computeEffectiveGlassBlurPx,
+  isValidExternalMediaUrl,
   type AccentPaletteTokens,
 } from './uiPrefsAppearance';
 
-export { ACCENT_PALETTES, applyUiPrefsToDom, computeEffectiveGlassBlurPx, type AccentPaletteTokens };
+export {
+  ACCENT_PALETTES,
+  applyUiPrefsToDom,
+  computeEffectiveGlassBlurPx,
+  isValidExternalMediaUrl,
+  type AccentPaletteTokens,
+};
 
 export {
   dispatchOsmatNotification,
@@ -233,17 +240,6 @@ export function applySurfaceMaterialChoice(
       glassSchemaVer: CURRENT_GLASS_SCHEMA_VER,
     },
   };
-}
-
-export function isValidExternalMediaUrl(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return false;
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
 }
 
 let cachedHapticsEnabled: boolean | null = null;

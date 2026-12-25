@@ -234,6 +234,8 @@ export interface MergedRemoteTranscriptItem extends RemoteTranscriptItem {
   optimisticId?: string;
   optimisticError?: string;
   optimisticErrorCode?: string;
+  optimisticRawText?: string;
+  optimisticAttachments?: OptimisticRemoteAttachment[];
 }
 
 function normalizeOptimisticMatchText(raw: string): string {
@@ -361,6 +363,8 @@ export function mergeOptimisticTranscript(
       optimisticId: opt.id,
       optimisticErrorCode: opt.errorCode,
       ...(opt.errorMessage ? { optimisticError: opt.errorMessage } : {}),
+      ...(opt.rawText !== undefined ? { optimisticRawText: opt.rawText } : {}),
+      ...(opt.attachments?.length ? { optimisticAttachments: opt.attachments } : {}),
     });
   }
 

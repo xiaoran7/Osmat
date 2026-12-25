@@ -7,7 +7,7 @@
  * - 6 Curated Presets, 3-Color Live Mesh Mixer, and Local Photo / MP4 Video Upload (IndexedDB)
  * Author: Tanner
  */
-import { useEffect, useRef, useState, type CSSProperties, type ChangeEvent } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type ChangeEvent, type KeyboardEvent } from 'react';
 import { useI18n } from '../i18n/messages';
 import { isAndroidLoopbackHostRuntime } from '../state/productAndroidBridge';
 import {
@@ -26,6 +26,7 @@ import {
   type OsmatUiPreferences,
   type UpdateUiPrefsFn,
 } from '../state/uiPreferences';
+import { probeCustomMediaLoadable } from '../state/uiPrefsAppearance';
 import { IconClose, IconPlus } from './Icons';
 import { BottomSheet, SegmentedControl } from './Primitives';
 
@@ -112,13 +113,24 @@ export function SettingsBackgroundSheet({
   const { locale, t } = useI18n();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const probeSeqRef = useRef<number>(0);
+  const mountedRef = useRef<boolean>(true);
   const [urlDraft, setUrlDraft] = useState<string>(prefs.background.mediaExternalUrl);
   const [failedMediaSrc, setFailedMediaSrc] = useState<string>('');
+  const [verifyingMedia, setVerifyingMedia] = useState<boolean>(false);
   const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
       : false,
   );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      probeSeqRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     setUrlDraft(prefs.background.mediaExternalUrl);
@@ -180,6 +192,8 @@ export function SettingsBackgroundSheet({
   };
 
   const handleModeChange = (mode: BackgroundMode) => {
+    probeSeqRef.current += 1;
+    setVerifyingMedia(false);
     updateUiPrefs((prev) => ({
       ...prev,
       background: {
@@ -193,24 +207,51 @@ export function SettingsBackgroundSheet({
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file) return;
+    if (!file || verifyingMedia) return;
     if (file.size > 28 * 1024 * 1024) {
       onToast(locale === 'en' ? 'Media file must be under 28 MB' : '本地壁纸或视频请控制在 28 MB 以内');
       return;
     }
     const isVideo = file.type.startsWith('video/') || /\.(mp4|webm|mov)$/i.test(file.name);
-    try {
-      await saveCustomBackdropBlob(file);
-    } catch {
+    const objectUrl = URL.createObjectURL(file);
+    const seq = ++probeSeqRef.current;
+    setVerifyingMedia(true);
+    const loadable = await probeCustomMediaLoadable(objectUrl, isVideo ? 'video' : 'image');
+    if (!mountedRef.current || seq !== probeSeqRef.current) {
+      URL.revokeObjectURL(objectUrl);
+      return;
+    }
+    if (!loadable) {
+      URL.revokeObjectURL(objectUrl);
+      setVerifyingMedia(false);
       onToast(
         locale === 'en'
-          ? 'Failed to save local media (browser storage quota or private mode)'
-          : '保存本地壁纸失败（存储空间不足或当前处于无痕模式）',
+          ? 'Failed to load selected media file. Please choose a valid image or video.'
+          : '所选壁纸媒体无法加载，请选择有效的图片或视频文件',
       );
       return;
     }
+    try {
+      await saveCustomBackdropBlob(file);
+    } catch {
+      URL.revokeObjectURL(objectUrl);
+      if (mountedRef.current && seq === probeSeqRef.current) {
+        setVerifyingMedia(false);
+        onToast(
+          locale === 'en'
+            ? 'Failed to save local media (browser storage quota or private mode)'
+            : '保存本地壁纸失败（存储空间不足或当前处于无痕模式）',
+        );
+      }
+      return;
+    }
+    if (!mountedRef.current || seq !== probeSeqRef.current) {
+      URL.revokeObjectURL(objectUrl);
+      return;
+    }
+    setVerifyingMedia(false);
     setFailedMediaSrc('');
-    setCustomMediaObjectUrl(URL.createObjectURL(file));
+    setCustomMediaObjectUrl(objectUrl);
     updateUiPrefs((prev) => ({
       ...prev,
       background: {
@@ -226,9 +267,9 @@ export function SettingsBackgroundSheet({
     onToast(locale === 'en' ? 'Custom background applied' : '已应用本地壁纸');
   };
 
-  const handleApplyUrl = () => {
+  const handleApplyUrl = async () => {
     const clean = urlDraft.trim();
-    if (!clean) return;
+    if (!clean || verifyingMedia) return;
     if (!isValidExternalMediaUrl(clean)) {
       onToast(
         locale === 'en'
@@ -238,6 +279,19 @@ export function SettingsBackgroundSheet({
       return;
     }
     const isVideo = /\.(mp4|webm|mov)(\?.*)?$/i.test(clean);
+    const seq = ++probeSeqRef.current;
+    setVerifyingMedia(true);
+    const loadable = await probeCustomMediaLoadable(clean, isVideo ? 'video' : 'image');
+    if (!mountedRef.current || seq !== probeSeqRef.current) return;
+    setVerifyingMedia(false);
+    if (!loadable) {
+      onToast(
+        locale === 'en'
+          ? 'Failed to load media URL. Check the link and try again.'
+          : '背景链接无法加载，请检查地址后重试',
+      );
+      return;
+    }
     setFailedMediaSrc('');
     void clearCustomBackdropBlob();
     setCustomMediaObjectUrl('');
@@ -256,7 +310,18 @@ export function SettingsBackgroundSheet({
     onToast(locale === 'en' ? 'Background URL applied' : '已应用在线背景链接');
   };
 
+  const handleUrlKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== 'Enter') return;
+    if (e.nativeEvent?.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    if (!verifyingMedia) {
+      void handleApplyUrl();
+    }
+  };
+
   const handleClearMedia = async () => {
+    probeSeqRef.current += 1;
+    setVerifyingMedia(false);
     setFailedMediaSrc('');
     await clearCustomBackdropBlob();
     setCustomMediaObjectUrl('');
@@ -598,6 +663,7 @@ export function SettingsBackgroundSheet({
                     type="button"
                     className="btn btn-primary btn-compact"
                     style={{ flex: 1 }}
+                    disabled={verifyingMedia}
                     onClick={() => fileInputRef.current?.click()}
                   >
                     <IconPlus size={14} />
@@ -619,10 +685,17 @@ export function SettingsBackgroundSheet({
                       placeholder={t.mediaUrlPlaceholder}
                       value={urlDraft}
                       onChange={(e) => setUrlDraft(e.target.value)}
+                      onKeyDown={handleUrlKeyDown}
                     />
                   </div>
-                  <button type="button" className="btn btn-compact btn-subtle" onClick={handleApplyUrl}>
-                    {t.applyUrlBtn}
+                  <button
+                    type="button"
+                    className="btn btn-compact btn-subtle"
+                    disabled={verifyingMedia}
+                    aria-busy={verifyingMedia || undefined}
+                    onClick={() => void handleApplyUrl()}
+                  >
+                    {verifyingMedia ? (locale === 'en' ? 'Checking…' : '验证中…') : t.applyUrlBtn}
                   </button>
                 </div>
               </div>
