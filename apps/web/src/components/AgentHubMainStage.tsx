@@ -169,10 +169,11 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     () => (hiddenEarlierCount > 0 ? allTurns.slice(hiddenEarlierCount) : allTurns),
     [allTurns, hiddenEarlierCount],
   );
+  const waiting = isLiveWaitingExecutionState(session.executionState) || activePendingApprovals.length > 0 || activePendingQuestions.length > 0;
   const activeTurnKey = session.currentTurnId || '';
   const remoteTurnStartedAtMs = useMemo(
-    () => resolveAnchoredRemoteTurnStart(sessionScopeKey, activeTurnKey, isRemoteRunning, session.lastActivityAtMs),
-    [activeTurnKey, isRemoteRunning, session.lastActivityAtMs, sessionScopeKey],
+    () => resolveAnchoredRemoteTurnStart(sessionScopeKey, activeTurnKey, isRemoteRunning, session.lastActivityAtMs, undefined, { isWaiting: waiting }),
+    [activeTurnKey, isRemoteRunning, session.lastActivityAtMs, sessionScopeKey, waiting],
   );
 
   const getScrollHost = useCallback(() => scrollRef.current, []);
@@ -230,7 +231,6 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
       !cmdBusy,
   );
   const releasing = session.executionState === 'releasing_control' || (control.pending && controlPhase === 'releasing');
-  const waiting = isLiveWaitingExecutionState(session.executionState) || activePendingApprovals.length > 0 || activePendingQuestions.length > 0;
   const {
     desktopOccupied,
     canDeliverNow,

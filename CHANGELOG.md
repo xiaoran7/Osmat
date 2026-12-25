@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复远端 AgentHub 回合计时锚点（`resolveAnchoredRemoteTurnStart`）在超过 5 秒审批/输入等待暂停、后台切换回访新回合以及短时 `turnKey` 为空抖动时归零 `0s` 的问题：`AgentHubMainStage` 透传 `isWaiting` 状态保留等待前起始锚点，空闲态记录同机 `lastIdleActivityMs` 以便回访时采信更新的 `lastActivityAtMs`（不跨端时钟比较），并为双空 `turnKey` 增加 1.5 秒短抖动宽限，真实完成与新回合仍即时收敛。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
