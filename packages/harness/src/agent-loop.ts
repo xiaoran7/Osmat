@@ -423,7 +423,11 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         resolvedProvider = activeModel.provider;
         protocolUsed = activeModel.preferredWireApi;
         branchSlot.detachForPromptChange(entries, lastEntryId);
-        activePrompt = resolveSystemPrompt().prompt;
+        const refreshed = resolveSystemPrompt();
+        activePrompt = refreshed.prompt;
+        if (!refreshed.fromCache) {
+          onLoopEvent?.({ type: 'prompt_compiled', sessionId, prompt: activePrompt, fromCache: false });
+        }
       }
     }
   }

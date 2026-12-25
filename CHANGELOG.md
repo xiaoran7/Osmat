@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `omo-dag` 模式在直连单服务商端点与 ACP 会话中跨服务商调度模型导致 HTTP 404 与协议失配的问题：`apps/server/src/routes-product-runtime.ts` 在 `/v1/models` 发现失败或返回空列表时回退为 `[model]`，`apps/server/src/acp-server.ts` 改为仅向 `runAdaptiveAgentLoop` 传入 `[model]` 而不再透传静态多服务商内置目录；`packages/harness/src/omo-dag.ts` 新增纯同构模型兼容性过滤（默认排除 `termux-local` / `local/*` 与 `group/*` 虚拟组，除非主模型本身归属该类型；在 `api.openai.com`、`api.anthropic.com`、`generativelanguage.googleapis.com`、`*.openai.azure.com` 及 `/openai` 兼容路径等直连单服务商端点上按归一化服务商与兼容 `preferredWireApi` 过滤并安全回退 `primaryModel`，保留多服务商 Magpie 网关跨层升级能力），`packages/harness/src/agent-loop-subagents.ts` 透传有效端点地址，`packages/harness/src/agent-loop.ts` 在 Wave 2 切换模型重编系统提示词时同步发出 `prompt_compiled` 事件，并补充 `packages/harness/test/omo-dag-lifecycle.test.ts` 与 `apps/server/test/omo-dag-provider-isolation.test.ts` 回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
