@@ -7,7 +7,8 @@
 ## [Unreleased]
 
 - 修复 Android 远端提问漏报、默认设置下审批/提问重复弹窗及通知栏卡片残留问题（`useAppNotifications.ts`、`RemoteWorkMonitor.kt`、`OsmatWorkOverlayManager.kt`、`AgentHubFcmPayloadHandler.kt`）：`syncAndroidWork` 纳入未选中远端会话的待回答提问并开启 `notifyOnFinish`，Android WebView 在 `syncRemoteWork` 或 FCM 已接管原生干预通知时抑制未标记的 `postAlertNotification` 兜底弹窗；`RemoteWorkMonitor` 与 `OsmatWorkOverlayManager` 补齐轮询提问通知（`onQuestion` / `handlePolledQuestion`）、按 `session/turn + questionId` 复合键进行 FCM/轮询双向提问去重与通知栏撤回（`duplicateQuestion` / `clearQuestionDedup` / `onRetractNotification`），以及无 `sessionKey` 的 `cancel_question` 推送仅在唯一匹配时清除、多会话同名冲突时刷新权威状态。
-
+- 修复 `TeamService.execute`（`apps/server/src/team-service.ts`）在团队成员已发布 `[done]` 或已向团队看板发送进度留言后被并发事件取代（`result.superseded`）仍无条件触发 `redeliver()` 导致丢失 `done` 状态或重复派活的问题：已完成的成员保持 `done` 状态并跳过重投，已发非 `[done]` 看板留言的成员收敛为 `idle` 并跳过重投，未发看板留言的被取代运行仍保留原有重投与 `runsLeft` 退回语义，同时保持协调者通过新 `@name` 留言继续唤醒 `done` 成员；补充 `apps/server/test/team.test.ts` 回归测试。
+- 修复 Dovet 实时 SSE 桥接（`apps/server/src/routes-dovet-plugin.ts`）中已替换旧 WebSocket 干扰活跃连接的问题：`scheduleReconnect` 先校验 `closed || authFailed || activeWs !== ws` 再清理 `connectTimer`，`open` 监听遇到陈旧连接时关闭旧套接字并直接返回，`message` 监听补齐 `authFailed || activeWs !== ws` 守卫，防止迟到事件取消新连接超时定时器、重复推送或误置鉴权失败状态，并在 `apps/server/test/dovet-plugin-routes.test.ts` 补充回归测试。
 - 修复 GitHub bug report 模板无法直接附加截图的问题：将日志与截图字段分离，扩充凭据与本地信息脱敏提醒（#592）。
 
 - **集成 62 个已审查 PR（2026-12-25）**：
