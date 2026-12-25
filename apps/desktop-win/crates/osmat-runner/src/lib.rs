@@ -88,3 +88,5 @@ pub fn build_osmat_runner_doctor() -> OsmatRunnerDoctorReport {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_migration;

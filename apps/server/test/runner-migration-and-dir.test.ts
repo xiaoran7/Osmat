@@ -226,6 +226,33 @@ describe('@osmat/server atomic legacy runner JSON validation and exact OSMAT_RUN
     expect(sidecar.migrateLegacyConfig().migratedFiles).toEqual([]);
     expect(sidecar.hasConfirmedBindingFor('https://hub.example.test').routes).toEqual(['https://tailnet.example.test:3443']);
 
+    // 2b. When local identity exists but legacy identity.json is missing/corrupt and legacy files omit device_id,
+    // unproven legacy files must be skipped, preserved on disk, and never shadow or overwrite local config
+    rmSync(join(legacyDir, 'identity.json'), { force: true });
+    writeWithMtime(join(legacyDir, 'device.json'), JSON.stringify({ device_name: 'Unattributed-PC' }), 12_000);
+    writeWithMtime(join(legacyDir, 'binding.json'), JSON.stringify({ server: 'https://unattributed.example.test' }), 12_000);
+
+    const statusUnattributed = await sidecar.getStatus(true);
+    expect(statusUnattributed.deviceName).toBe('Osmat-PC');
+    expect(statusUnattributed.boundGateway).toBe('https://hub.example.test');
+    expect(statusUnattributed.legacyMigrationAvailable).toBe(false);
+    const migUnattributed = sidecar.migrateLegacyConfig();
+    expect(migUnattributed.migratedFiles).toEqual([]);
+    expect(migUnattributed.skippedFiles).toEqual(['device.json', 'binding.json']);
+    expect(existsSync(join(legacyDir, 'device.json'))).toBe(true);
+    expect(existsSync(join(legacyDir, 'binding.json'))).toBe(true);
+    expect(JSON.parse(readFileSync(join(osmatRunnerDir, 'device.json'), 'utf8'))).toEqual({
+      device_id: 'dev-osmat',
+      device_name: 'Osmat-PC',
+    });
+
+    // First-time empty-dir migration is unaffected even when legacy identity.json is missing
+    const emptyOsmatDir = join(root, 'empty-osmat');
+    mkdirSync(emptyOsmatDir, { recursive: true });
+    const emptyMig = migrateLegacyRunnerConfigToDir(emptyOsmatDir, legacyDir);
+    expect(emptyMig.migratedFiles).toEqual(['device.json', 'binding.json']);
+    expect(emptyMig.skippedFiles).toEqual([]);
+
     // 3. Same-device newer legacy files still refresh cleanly
     writeWithMtime(join(legacyDir, 'identity.json'), JSON.stringify({ device_id: 'dev-osmat' }), 15_000);
     writeWithMtime(join(legacyDir, 'device.json'), JSON.stringify({ device_id: 'dev-osmat', device_name: 'Osmat-PC-v2' }), 15_000);

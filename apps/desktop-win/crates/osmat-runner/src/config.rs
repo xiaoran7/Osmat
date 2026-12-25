@@ -223,18 +223,17 @@ fn is_legacy_runner_file_compatible(
     let Some(osmat_id) = read_non_empty_str(osmat_identity.as_ref(), &["device_id", "deviceId"]) else {
         return true;
     };
-    if let Some(file_id) = read_non_empty_str(Some(legacy_obj), &["device_id", "deviceId"]) {
-        if file_id != osmat_id {
-            return false;
-        }
+    let file_id = read_non_empty_str(Some(legacy_obj), &["device_id", "deviceId"]);
+    if file_id.as_deref().is_some_and(|id| id != osmat_id) {
+        return false;
     }
     let legacy_identity = read_valid_runner_json(&legacy_dir.join("identity.json"), true);
-    if let Some(legacy_id) = read_non_empty_str(legacy_identity.as_ref(), &["device_id", "deviceId"]) {
-        if legacy_id != osmat_id {
-            return false;
-        }
+    let legacy_id = read_non_empty_str(legacy_identity.as_ref(), &["device_id", "deviceId"]);
+    if legacy_id.as_deref().is_some_and(|id| id != osmat_id) {
+        return false;
     }
-    true
+    file_id.as_deref() == Some(osmat_id.as_str())
+        || legacy_id.as_deref() == Some(osmat_id.as_str())
 }
 
 fn read_freshest_json(
@@ -601,17 +600,17 @@ pub fn build_unified_runner_launch_spec(
     }
 }
 
-const WINDOWS_TRIPLE_SUFFIXES: [&str; 2] = if cfg!(target_arch = "aarch64") {
-    ["aarch64-pc-windows-msvc.exe", "x86_64-pc-windows-msvc.exe"]
+const HOST_WINDOWS_TRIPLE_SUFFIX: &str = if cfg!(target_arch = "aarch64") {
+    "aarch64-pc-windows-msvc.exe"
 } else {
-    ["x86_64-pc-windows-msvc.exe", "aarch64-pc-windows-msvc.exe"]
+    "x86_64-pc-windows-msvc.exe"
 };
 
 fn join_parts(base: &Path, parts: &[&str]) -> PathBuf {
     parts.iter().fold(base.to_path_buf(), |acc, part| acc.join(part))
 }
 
-fn find_dev_staged_runner(start: &Path) -> Option<PathBuf> {
+fn find_dev_staged_runner_for_triple(start: &Path, triple_suffix: &str) -> Option<PathBuf> {
     let mut cur = Some(start);
     for _ in 0..8 {
         let dir = cur?;
@@ -620,11 +619,9 @@ fn find_dev_staged_runner(start: &Path) -> Option<PathBuf> {
             join_parts(dir, &["src-tauri", "resources", "runner", "osmat-runner.exe"]),
         ];
         for prefix in ["osmat-runner", "agenthub-runner"] {
-            for triple in WINDOWS_TRIPLE_SUFFIXES {
-                let bin = format!("{prefix}-{triple}");
-                candidates.push(join_parts(dir, &["apps", "desktop-win", "src-tauri", "binaries", &bin]));
-                candidates.push(join_parts(dir, &["src-tauri", "binaries", &bin]));
-            }
+            let bin = format!("{prefix}-{triple_suffix}");
+            candidates.push(join_parts(dir, &["apps", "desktop-win", "src-tauri", "binaries", &bin]));
+            candidates.push(join_parts(dir, &["src-tauri", "binaries", &bin]));
         }
         for candidate in candidates {
             if candidate.is_file() {
@@ -636,10 +633,15 @@ fn find_dev_staged_runner(start: &Path) -> Option<PathBuf> {
     None
 }
 
-pub fn discover_osmat_runner_binary_in(
+fn find_dev_staged_runner(start: &Path) -> Option<PathBuf> {
+    find_dev_staged_runner_for_triple(start, HOST_WINDOWS_TRIPLE_SUFFIX)
+}
+
+pub(crate) fn discover_osmat_runner_binary_in_for_triple(
     exe_dir: Option<&Path>,
     osmat_runner_dir: &Path,
     legacy_dir: &Path,
+    triple_suffix: &str,
 ) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(dir) = exe_dir {
@@ -647,27 +649,23 @@ pub fn discover_osmat_runner_binary_in(
         candidates.push(join_parts(dir, &["resources", "runner", "osmat-runner.exe"]));
         candidates.push(dir.join("osmat-runner.exe"));
         candidates.push(join_parts(dir, &["binaries", "osmat-runner.exe"]));
-        for triple in WINDOWS_TRIPLE_SUFFIXES {
-            let bin = format!("osmat-runner-{triple}");
-            candidates.push(join_parts(dir, &["binaries", &bin]));
-            candidates.push(dir.join(&bin));
-        }
+        let osmat_bin = format!("osmat-runner-{triple_suffix}");
+        candidates.push(join_parts(dir, &["binaries", &osmat_bin]));
+        candidates.push(dir.join(&osmat_bin));
     }
     candidates.push(osmat_runner_dir.join("osmat-runner.exe"));
     if let Some(dir) = exe_dir {
         candidates.push(dir.join("agenthub-runner.exe"));
         candidates.push(join_parts(dir, &["binaries", "agenthub-runner.exe"]));
-        for triple in WINDOWS_TRIPLE_SUFFIXES {
-            let bin = format!("agenthub-runner-{triple}");
-            candidates.push(join_parts(dir, &["binaries", &bin]));
-            candidates.push(dir.join(&bin));
-        }
+        let legacy_bin = format!("agenthub-runner-{triple_suffix}");
+        candidates.push(join_parts(dir, &["binaries", &legacy_bin]));
+        candidates.push(dir.join(&legacy_bin));
     }
     if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
         return Some(found);
     }
     if let Some(dir) = exe_dir {
-        if let Some(dev_bin) = find_dev_staged_runner(dir) {
+        if let Some(dev_bin) = find_dev_staged_runner_for_triple(dir, triple_suffix) {
             return Some(dev_bin);
         }
     }
@@ -680,6 +678,19 @@ pub fn discover_osmat_runner_binary_in(
         }
     }
     None
+}
+
+pub fn discover_osmat_runner_binary_in(
+    exe_dir: Option<&Path>,
+    osmat_runner_dir: &Path,
+    legacy_dir: &Path,
+) -> Option<PathBuf> {
+    discover_osmat_runner_binary_in_for_triple(
+        exe_dir,
+        osmat_runner_dir,
+        legacy_dir,
+        HOST_WINDOWS_TRIPLE_SUFFIX,
+    )
 }
 
 pub fn discover_osmat_runner_binary_full(

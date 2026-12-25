@@ -91,7 +91,8 @@ export function isLegacyRunnerFileCompatible(
   const fileId = extractRunnerDeviceId(legacyData);
   if (fileId && fileId !== osmatId) return false;
   const legacyId = extractRunnerDeviceId(readValidRunnerJson(join(legacyDir, 'identity.json'), true)?.data);
-  return !legacyId || legacyId === osmatId;
+  if (legacyId && legacyId !== osmatId) return false;
+  return fileId === osmatId || legacyId === osmatId;
 }
 
 export function migrateLegacyRunnerConfigToDir(
