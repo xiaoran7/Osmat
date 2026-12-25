@@ -133,3 +133,55 @@
   gap: 4px;
   font-size: 0.8125rem;
 }
+.local-mcp-import-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.local-mcp-import-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+.local-mcp-import-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--remote-hover);
+}
+.local-mcp-import-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+}
+.local-mcp-import-check input[type='checkbox'] {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+.local-mcp-import-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.local-mcp-import-target {
+  font-size: 0.78125rem;
+  color: var(--remote-secondary);
+  overflow-wrap: anywhere;
+}
+.local-mcp-import-conflict-row {
+  display: flex;
+  justify-content: flex-end;
+  padding-left: 24px;
+}
+

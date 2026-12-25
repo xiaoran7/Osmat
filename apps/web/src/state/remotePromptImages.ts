@@ -50,46 +50,103 @@ export function promptWithFiles(text: string, attachments?: readonly RemoteAttac
   return [files?.join(' '), text].filter(Boolean).join('\n');
 }
 
+const normalizeMatchText = (raw: string) => raw.trim().replace(/\s+/g, ' ');
+
+function matchesImageNames(
+  expected: readonly string[] | undefined,
+  actual: readonly { name?: string }[] | undefined,
+): boolean {
+  if (!expected) return true;
+  return Boolean(
+    actual &&
+    actual.length === expected.length &&
+    actual.every((image, offset) => !image.name || expected[offset] === image.name),
+  );
+}
+
+interface CandidateCommand {
+  prompt: NonNullable<ReturnType<typeof commandPrompt>>;
+  clientCmdId: string;
+  turnId?: string;
+  normText: string;
+  rasterNames: Array<string | undefined>;
+}
+
 export function restorePromptImages(
   items: readonly MergedRemoteTranscriptItem[], runner: string, hub: string, commands: readonly RemoteCommandRecord[],
   matchedImages?: ReadonlyMap<MergedRemoteTranscriptItem, MessageImage[]>,
 ) {
-  const byTurn = new Map<string, RemoteCommandRecord[]>();
+  const candidates: CandidateCommand[] = [];
   for (const record of commands) {
-    const turn = record.receipt?.result?.turn?.id;
-    if (!turn || record.receipt?.status !== 'accepted' || record.command.hub_session_id !== hub) continue;
-    if (!commandPrompt(record)) continue;
-    const prompts = byTurn.get(turn) ?? [];
-    prompts.push(record);
-    byTurn.set(turn, prompts);
+    if (record.receipt?.status !== 'accepted' || record.command.hub_session_id !== hub) continue;
+    const prompt = commandPrompt(record);
+    if (!prompt?.attachments?.some(isRasterImageAttachment)) continue;
+    const action = record.command.command;
+    const expectedTurnId = action.action === 'send_prompt' && 'expected_turn_id' in action &&
+      typeof action.expected_turn_id === 'string' ? action.expected_turn_id : undefined;
+    candidates.push({
+      prompt,
+      clientCmdId: record.command.client_cmd_id,
+      turnId: record.receipt.result?.turn?.id ?? expectedTurnId,
+      normText: normalizeMatchText(promptWithFiles(prompt.text, prompt.attachments)),
+      rasterNames: prompt.attachments.filter(isRasterImageAttachment).map(file => file.name),
+    });
   }
+  const claimed = new Set<number>();
+  const claimCandidate = (item: MergedRemoteTranscriptItem, display: MergedRemoteTranscriptItem): CandidateCommand | undefined => {
+    const directIdx = candidates.findIndex((c, idx) => !claimed.has(idx) && c.clientCmdId === item.id);
+    if (directIdx >= 0) {
+      claimed.add(directIdx);
+      return candidates[directIdx];
+    }
+    if (!display.missingImageCount && !item.images?.length) return undefined;
+    const displayNormText = normalizeMatchText(display.text);
+    const matchesContent = (c: CandidateCommand) =>
+      c.normText === displayNormText &&
+      (!display.imageNames || (c.rasterNames.length === display.imageNames.length &&
+        display.imageNames.every((name, offset) => !name || !c.rasterNames[offset] || name === c.rasterNames[offset])));
+    if (item.turnId) {
+      const sameTurnIdx = candidates.findIndex((c, idx) =>
+        !claimed.has(idx) && c.turnId === item.turnId && matchesContent(c));
+      if (sameTurnIdx >= 0) {
+        claimed.add(sameTurnIdx);
+        return candidates[sameTurnIdx];
+      }
+    }
+    const fallbackIdx = candidates.findIndex((c, idx) =>
+      !claimed.has(idx) && (!item.turnId || !c.turnId) && matchesContent(c));
+    if (fallbackIdx >= 0) {
+      claimed.add(fallbackIdx);
+      return candidates[fallbackIdx];
+    }
+    return undefined;
+  };
   const seen = new Map<string, number>();
+  let turnlessPosition = 0;
   let result: MergedRemoteTranscriptItem[] | undefined;
   items.forEach((item, index) => {
     if (item.kind !== 'user' || item.optimisticId) return;
     const turn = item.turnId;
-    const position = turn ? seen.get(turn) ?? 0 : 0;
+    const position = turn ? seen.get(turn) ?? 0 : turnlessPosition++;
     if (turn) seen.set(turn, position + 1);
-    const record = turn ? byTurn.get(turn)?.[position] : undefined;
-    const prompt = record && commandPrompt(record);
     const display = codexDisplayItem(item);
-    const samePrompt = record && prompt?.attachments?.some(isRasterImageAttachment) &&
-      (record.command.client_cmd_id === item.id || ((display.missingImageCount || item.images?.length) &&
-        display.text.trim() === promptWithFiles(prompt.text, prompt.attachments).trim()));
-    const commandKey = JSON.stringify([runner, hub, samePrompt ? record.command.client_cmd_id : item.id]);
-    const key = turn ? JSON.stringify([runner, hub, turn, position, display.imageNames ?? item.id]) : commandKey;
+    const matched = claimCandidate(item, display);
+    const commandKey = JSON.stringify([runner, hub, matched ? matched.clientCmdId : item.id]);
+    const key = turn
+      ? JSON.stringify([runner, hub, turn, position, display.imageNames ?? item.id])
+      : JSON.stringify([runner, hub, 'turnless', item.id || position, display.imageNames ?? normalizeMatchText(display.text)]);
     const cached = imagesByMessage.get(key);
     const sent = matchedImages?.get(item) ?? imagesByMessage.get(commandKey) ??
-      (samePrompt ? extractCommandAttachmentImages(prompt?.attachments).images : undefined);
+      (matched ? extractCommandAttachmentImages(matched.prompt.attachments).images : undefined);
     const images = (sent?.length ?? 0) > (cached?.length ?? 0) ? sent : cached;
-    const matchesNames = !display.imageNames || images?.every((image, offset) => !image.name || display.imageNames?.[offset] === image.name);
+    const matchesNames = matchesImageNames(display.imageNames, images);
     if (matchesNames && images && images.length > (item.images?.length ?? 0)) {
       result ??= [...items];
       result[index] = { ...item, images };
     }
     const visible = result?.[index]?.images ?? item.images;
-    if (visible?.length && turn) {
-      if (matchesNames && sent) forget(commandKey);
+    if (visible?.length) {
+      if (matchesNames && sent && commandKey !== key) forget(commandKey);
       remember(key, visible);
     }
   });
