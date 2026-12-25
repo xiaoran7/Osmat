@@ -66,28 +66,14 @@ import {
 } from './utils/viewPreloader';
 import type { SettingsCategoryId, SettingsExternalNavTarget } from './components/OsmatSettingsPage';
 
-const AgentHubMainStage = lazy(() =>
-  preloadAgentHubMain().then((m) => ({ default: m.AgentHubMainStage })),
-);
-const DovetStage = lazy(() =>
-  preloadDovetStage().then((m) => ({ default: m.DovetStage })),
-);
-const MagpieStage = lazy(() =>
-  preloadMagpieStage().then((m) => ({ default: m.MagpieStage })),
-);
-const OsmatContextSidebar = lazy(() =>
-  preloadContextSidebar().then((m) => ({ default: m.OsmatContextSidebar })),
-);
-const CommandPaletteModal = lazy(() =>
-  preloadCommandPalette().then((m) => ({ default: m.CommandPaletteModal })),
-);
-const CheckpointsModal = lazy(() =>
-  preloadCommandPalette().then((m) => ({ default: m.CheckpointsModal })),
-);
+const AgentHubMainStage = lazy(() => preloadAgentHubMain().then((m) => ({ default: m.AgentHubMainStage })));
+const DovetStage = lazy(() => preloadDovetStage().then((m) => ({ default: m.DovetStage })));
+const MagpieStage = lazy(() => preloadMagpieStage().then((m) => ({ default: m.MagpieStage })));
+const OsmatContextSidebar = lazy(() => preloadContextSidebar().then((m) => ({ default: m.OsmatContextSidebar })));
+const CommandPaletteModal = lazy(() => preloadCommandPalette().then((m) => ({ default: m.CommandPaletteModal })));
+const CheckpointsModal = lazy(() => preloadCommandPalette().then((m) => ({ default: m.CheckpointsModal })));
 const KeyboardShortcutsModal = lazy(() => preloadKeyboardShortcuts().then((m) => ({ default: m.KeyboardShortcutsModal })));
-const OsmatSettingsPage = lazy(() =>
-  preloadSettingsPage().then((m) => ({ default: m.OsmatSettingsPage })),
-);
+const OsmatSettingsPage = lazy(() => preloadSettingsPage().then((m) => ({ default: m.OsmatSettingsPage })));
 
 export function resolveEffectiveDesktopZoom(
   hostPlatform: string | undefined,
@@ -281,30 +267,33 @@ export function App() {
   const openRemoteSessionWithTransition = useCallback(
     (runnerId: string, hubSessionId: string) => {
       store.setSettingsOpen(false);
+      remoteDesktop.dismissAllOverlays();
       stageTrail.current = [];
       setPrimaryStage('local');
       agentHub.selectRemoteSession(runnerId, hubSessionId);
       if (isMobile) store.setDrawerOpen(false);
     },
-    [agentHub, isMobile, store],
+    [agentHub, isMobile, remoteDesktop.dismissAllOverlays, store],
   );
 
   const openLocalSessionWithTransition = useCallback(
     (sessionId: string) => {
       store.setSettingsOpen(false);
+      remoteDesktop.dismissAllOverlays();
       stageTrail.current = [];
       setPrimaryStage('local');
       agentHub.clearRemoteTarget();
       store.selectSession(sessionId);
       if (isMobile) store.setDrawerOpen(false);
     },
-    [agentHub, isMobile, store],
+    [agentHub, isMobile, remoteDesktop.dismissAllOverlays, store],
   );
 
   const openAgentHubSidebar = useCallback(() => {
+    remoteDesktop.dismissAllOverlays();
     if (isMobile) store.setDrawerOpen(true);
     else if (store.sidebarCollapsed) store.toggleSidebarCollapsed();
-  }, [isMobile, store]);
+  }, [isMobile, remoteDesktop.dismissAllOverlays, store]);
 
   useEffect(() => {
     const mq = window.matchMedia(MOBILE_LAYOUT_QUERY);
@@ -501,14 +490,18 @@ export function App() {
     !store.checkpointsModalOpen && !shortcutsModalOpen && !remoteDesktop.activeDesktopTarget && !remoteDesktop.detailTarget &&
     !(isMobile && (store.drawerOpen || store.rightSidebarOpen));
   const activeKey = agentHub.activeSession ? `ah:${agentHub.activeSession.runnerId}::${agentHub.activeSession.hubSessionId}` : localChatId ?? '';
+  const closeSettingsAndOverlays = useCallback(() => {
+    storeRef.current.setSettingsOpen(false);
+    remoteDesktop.dismissAllOverlays();
+  }, [remoteDesktop.dismissAllOverlays]);
   useAndroidPushAndDeepLink({
     floatingSessionKey: chatVisible ? activeKey : '', activeSessionKey: activeKey,
     connectionMode: store.connectionMode, agentHubAccountScope: store.settings,
     agentHubConfigured: agentHub.configured, agentHubFcmEnabled: Boolean(prefs.notifications.agentHubFcmEnabled),
     agentHubSessions: agentHub.sessions, agentHubHydrated: agentHub.lastSyncedAt !== null && !agentHub.loading && !agentHub.fromCache,
     onOpenRemoteSession: openRemoteSessionWithTransition, onOpenAgentHubLobby: openAgentHubSidebar,
-    onOpenLocalSession: (sid) => { switchStageRef.current('local', { clearRemote: true }); storeRef.current.selectSession(sid); },
-    onCloseSettings: () => storeRef.current.setSettingsOpen(false),
+    onOpenLocalSession: openLocalSessionWithTransition,
+    onCloseSettings: closeSettingsAndOverlays,
   });
   useWebPushDeepLink({
     connectionMode: store.connectionMode,
@@ -521,7 +514,7 @@ export function App() {
     onRefreshSnapshot: agentHub.refreshSnapshot,
     onOpenRemoteSession: openRemoteSessionWithTransition,
     onClearRemoteTarget: agentHub.clearRemoteTarget,
-    onCloseSettings: () => storeRef.current.setSettingsOpen(false),
+    onCloseSettings: closeSettingsAndOverlays,
   });
 
   const agentHubRef = useRef(agentHub);
@@ -766,7 +759,7 @@ export function App() {
             dovetPlugin={dovetPlugin}
             remoteDesktop={remoteDesktop}
             onOpenDovetStage={() => switchPrimaryStage('dovet')}
-            onOpenLocalSession={(sid) => { store.setSettingsOpen(false); switchPrimaryStage('local', { clearRemote: true }); store.selectSession(sid); }}
+            onOpenLocalSession={openLocalSessionWithTransition}
             onOpenShortcuts={() => setShortcutsModalOpen(true)}
             isMobile={isMobile}
             inTauriHost={inTauriHost}
