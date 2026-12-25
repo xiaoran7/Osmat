@@ -31,7 +31,7 @@ import {
   type RemoteQualityPreset,
   type TouchGestureMode,
 } from '../lib/remoteDesktopInput';
-import { DesktopStream } from '../lib/remoteDesktopStream';
+import { DesktopStream, guardDesktopStreamCallbacks, untilVisible } from '../lib/remoteDesktopStream';
 import type { ActiveDeviceDetailTarget } from '../state/useRemoteDesktopStore';
 import { registerOverlayBackHandler } from './Primitives';
 import { useRemoteLandscape } from './useRemoteLandscape';
@@ -255,6 +255,16 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
 
   // Zero-config auto-connect + adaptive capture loop over authenticated Runner WS tunnel.
   useEffect(() => {
+    const resetSessionState = () => {
+      activeHwndRef.current = null;
+      setActiveHwnd(null);
+      setWindows([]);
+      setStreaming(false);
+      setReconnecting(false);
+      setRttMs(0);
+    };
+    resetSessionState();
+
     if (!runnerId) {
       setConnecting(false);
       setConnected(false);
@@ -288,24 +298,6 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
           wakeResolverRef.current = null;
           resolve();
         }, ms);
-      });
-
-    const waitUntilVisible = () =>
-      new Promise<void>((resolve) => {
-        if (cancelled || typeof document === 'undefined' || !document.hidden) {
-          resolve();
-          return;
-        }
-        const done = () => {
-          document.removeEventListener('visibilitychange', onVisible);
-          ctrl.signal.removeEventListener('abort', done);
-          resolve();
-        };
-        const onVisible = () => {
-          if (!document.hidden) done();
-        };
-        document.addEventListener('visibilitychange', onVisible);
-        ctrl.signal.addEventListener('abort', done, { once: true });
       });
 
     const onVisibilityChange = () => {
@@ -347,22 +339,24 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
         signal: ctrl.signal,
         config: { hwnd: activeHwndRef.current ?? 0, max_width: streamMaxWidth(qualityRef.current), fps: 60 },
         getCanvas: () => canvasRef.current,
-        onReady: () => {
-          setConnecting(false);
-          setConnected(true);
-          setStreaming(true);
-          setStatusText('');
-        },
-        onReconnecting: setReconnecting,
-        onStats: ({ fps, rttMs: rtt }) => {
-          setHudFps(fps);
-          setRttMs(rtt);
-        },
-        onInputError: (code) => setInputError(describeDesktopError(code)),
-        onWindowLost: () => {
-          leaveClosedWindow();
-          void refreshWindows();
-        },
+        ...guardDesktopStreamCallbacks(() => !cancelled, {
+          onReady: () => {
+            setConnecting(false);
+            setConnected(true);
+            setStreaming(true);
+            setStatusText('');
+          },
+          onReconnecting: setReconnecting,
+          onStats: ({ fps, rttMs: rtt }) => {
+            setHudFps(fps);
+            setRttMs(rtt);
+          },
+          onInputError: (code) => setInputError(describeDesktopError(code)),
+          onWindowLost: () => {
+            leaveClosedWindow();
+            void refreshWindows();
+          },
+        }),
       });
       streamRef.current = stream;
       const outcome = await stream.run();
@@ -385,7 +379,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
 
       while (!cancelled) {
         if (typeof document !== 'undefined' && document.hidden) {
-          await waitUntilVisible();
+          await untilVisible(ctrl.signal);
           if (cancelled) break;
           idleStreakRef.current = 0;
           continue;
@@ -542,9 +536,11 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       windowsRefreshAbortRef.current?.abort();
       windowsRefreshAbortRef.current = null;
       ctrl.abort();
+      streamRef.current = null;
       wakeCaptureLoop();
       cancelPendingInputs();
       surfaceControlRef.current?.releaseAllInputs();
+      resetSessionState();
     };
   }, [cancelPendingInputs, cancelPendingWindowSwitch, isEn, mobileControls, refreshWindows, releaseInputsBeforeTransition, runnerId, sessionNonce, syncHudFps, wakeCaptureLoop]);
 

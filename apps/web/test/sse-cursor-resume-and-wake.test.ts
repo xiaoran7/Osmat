@@ -336,6 +336,81 @@ describe('SSE cursor resume in streamProductRun and attachActiveProductRunStream
       vi.useRealTimers();
     }
   });
+
+  it('recovers from HTTP 410 replay_gap by invoking onReplayGap, advancing cursor to latestSeq, and resuming stream', async () => {
+    const calls: Array<{ url: string; lastEventId: string | null }> = [];
+    const gapCalls: Array<{ afterSeq: number; nextSeq: number; resyncAttempt: number }> = [];
+    const events: NormalizedRunStreamEvent[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      calls.push({ url: String(input), lastEventId: headers.get('Last-Event-ID') });
+      if (calls.length === 1) {
+        return Response.json({
+          ok: false, error: 'replay_gap', resyncRequired: true, runId: 'run-gap',
+          afterSeq: 0, oldestRetainedSeq: 205, latestSeq: 1228,
+        }, { status: 410 });
+      }
+      return makeResettingSseResponse([
+        sseFrame(1229, 'text_delta', { type: 'text_delta', runId: 'run-gap', sessionId: 'sess-1', delta: 'resumed' }),
+        sseFrame(1230, 'run_done', { type: 'run_done', runId: 'run-gap', sessionId: 'sess-1', turnsExecuted: 1, resolvedModel: 'gpt-5.4' }),
+      ], { 'X-Osmat-Run-Id': 'run-gap' });
+    }));
+
+    const ok = await attachActiveProductRunStream({
+      eventsUrl: 'http://127.0.0.1:4391/v1/runs/run-gap/events?after=0',
+      sessionId: 'sess-1',
+      modelId: 'gpt-5.4',
+      signal: new AbortController().signal,
+      onEvent: (ev) => events.push(ev),
+      onReplayGap: async (info) => {
+        gapCalls.push({ afterSeq: info.afterSeq, nextSeq: info.nextSeq, resyncAttempt: info.resyncAttempt });
+      },
+    });
+    expect(ok).toBe(true);
+    expect(gapCalls).toEqual([{ afterSeq: 0, nextSeq: 1228, resyncAttempt: 1 }]);
+    expect(calls).toEqual([
+      { url: 'http://127.0.0.1:4391/v1/runs/run-gap/events?after=0', lastEventId: null },
+      { url: 'http://127.0.0.1:4391/v1/runs/run-gap/events?after=1228', lastEventId: '1228' },
+    ]);
+    expect(events.map((e) => e.type)).toEqual(['text_delta', 'run_done']);
+  });
+
+  it('bounds HTTP 410 replay_gap resyncs to 2 attempts and fails fast on non-replay_gap 410', async () => {
+    let seq = 1100;
+    const resyncs: number[] = [];
+    const fetchGap = vi.fn(async () => {
+      seq += 1100;
+      return Response.json({
+        ok: false, error: 'replay_gap', resyncRequired: true,
+        oldestRetainedSeq: seq - 500, latestSeq: seq,
+      }, { status: 410 });
+    });
+    vi.stubGlobal('fetch', fetchGap);
+    const capped = await attachActiveProductRunStream({
+      eventsUrl: 'http://127.0.0.1:4391/v1/runs/run-fast/events?after=0',
+      sessionId: 'sess-1',
+      modelId: 'gpt-5.4',
+      signal: new AbortController().signal,
+      onEvent: () => {},
+      onReplayGap: (info) => { resyncs.push(info.nextSeq); },
+    });
+    expect(capped).toBe(false);
+    expect(resyncs).toEqual([2200, 3300]);
+    expect(fetchGap).toHaveBeenCalledTimes(3);
+
+    const onNonGap = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ok: false, error: 'gone' }, { status: 410 })));
+    const nonGap = await attachActiveProductRunStream({
+      eventsUrl: 'http://127.0.0.1:4391/v1/runs/run-gone/events?after=0',
+      sessionId: 'sess-1',
+      modelId: 'gpt-5.4',
+      signal: new AbortController().signal,
+      onEvent: () => {},
+      onReplayGap: onNonGap,
+    });
+    expect(nonGap).toBe(false);
+    expect(onNonGap).not.toHaveBeenCalled();
+  });
 });
 
 describe('Stale summary invalidation and wake freshness re-hydration', () => {

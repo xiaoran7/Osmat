@@ -1,4 +1,5 @@
 import type { ExecutionPlane, ModelCapabilityTier, ReasoningEffort } from './model.js';
+import type { RunErrorCode } from './run-error.js';
 import type { WireImageAttachment, WireThinkingBlock, WireToolCall } from './m1.js';
 
 /**
@@ -160,6 +161,7 @@ export interface SessionTreeEntry {
   toolInput?: Record<string, unknown>;
   toolStatus?: 'running' | 'completed' | 'blocked' | 'failed';
   isError?: boolean;
+  errorCode?: RunErrorCode;
   diffStat?: { additions: number; deletions: number; patch?: string };
   systemDelta?: SystemPromptDelta;
   compaction?: CompactionPayload;

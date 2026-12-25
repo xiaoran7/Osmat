@@ -455,15 +455,22 @@ describe('Wake freshness summary merge keeps active entries visible until loadHi
     });
 
     // Direct merge unit check: active session keeps entries even on updatedAt/activeLeafId bump,
-    // while inactive session invalidates stale entries as before.
+    // while inactive session invalidates stale entries and deletedSessionIds are still excluded.
+    const deletedSession = makeSession({
+      sessionId: 'sess_deleted',
+      updatedAt: '2026-12-25T00:01:00Z',
+      entries: [],
+    });
     const merged = mergeBootstrapSessionsPreservingEntries(
       [localAfterPatch, inactiveOther],
       [
         { ...localAfterPatch, updatedAt: '2026-12-25T00:09:00Z', activeLeafId: 'e2', entries: [] },
         { ...inactiveOther, updatedAt: '2026-12-25T00:09:00Z', activeLeafId: 'e2', entries: [] },
+        deletedSession,
       ],
-      { preserveEntriesSessionId: 'sess_1' },
+      { preserveEntriesSessionId: 'sess_1', deletedSessionIds: new Set(['sess_deleted']) },
     );
+    expect(merged.map((s) => s.sessionId)).toEqual(['sess_1', 'sess_other']);
     expect(merged[0]?.entries).toEqual([e1]);
     expect(merged[0]?.updatedAt).toBe('2026-12-25T00:09:00Z');
     expect(merged[1]?.entries).toEqual([]);

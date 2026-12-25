@@ -437,7 +437,7 @@ describe('Server ProductSettings FCM gating and post-delivery dedup', () => {
     await runStream('error while enabled');
     expect(sentPayloads).toHaveLength(2);
     expect(sentPayloads[0]!.message.data.type).toBe('reply');
-    expect(sentPayloads[1]!.message.data.type).toBe('alert');
+    expect(sentPayloads[1]!.message.data.type).toBe('error');
   });
 
   it('gates approval_needed FCM pushes in createDetachedRunEventSink on fcmEnabled and notificationsEnabled', async () => {

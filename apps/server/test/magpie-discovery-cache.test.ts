@@ -366,4 +366,232 @@ describe('@osmat/server Magpie discovery cache (per-store, positive-only)', () =
       rmSync(wsDir, { recursive: true, force: true });
     }
   });
+
+  it('forwards Cloudflare Access headers across all discovery routes when enabled and omits them when disabled', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'osmat-cf-headers-data-'));
+    const wsDir = mkdtempSync(join(tmpdir(), 'osmat-cf-headers-ws-'));
+    const upstreamBase = 'https://cf-gw.example.com';
+    const seenAuthRequests: Array<{ url: string; cfId: string | null; cfSec: string | null }> = [];
+    const streamedModels: string[] = [];
+
+    const mockFetch: typeof fetch = (async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      const cfId = headers.get('CF-Access-Client-Id');
+      const cfSec = headers.get('CF-Access-Client-Secret');
+      seenAuthRequests.push({ url, cfId, cfSec });
+      if (cfId !== 'cf-id-live' || cfSec !== 'cf-sec-live') {
+        return new Response(JSON.stringify({ error: 'cf_access_required' }), { status: 403 });
+      }
+      return new Response(
+        JSON.stringify({
+          data: [{ id: 'custom/cf-live-model', owned_by: 'custom', context_window: 200_000 }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const srv = createOsmatServer({
+      port: 0,
+      workspaceDir: wsDir,
+      dataDir,
+      magpieUrl: upstreamBase,
+      skipAdbProbe: true,
+      autoStartRunner: false,
+      fetchImpl: mockFetch,
+      streamTurnOverride: async (req) => {
+        streamedModels.push(req.model.id);
+        return {
+          ok: true,
+          protocolUsed: 'openai-completions',
+          stopReason: 'end_turn',
+          text: 'ok',
+          thinking: '',
+          toolCalls: [],
+          resolvedModel: req.model.id,
+          resolvedProvider: 'custom',
+          ttftMs: 1,
+          usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+    const { url } = await srv.start(0, '127.0.0.1');
+    try {
+      const saveRes = await origFetch(`${url}/v1/plugins/magpie/config`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: true,
+          reusePrimaryEndpoint: true,
+          cfClientId: 'cf-id-live',
+          cfClientSecret: 'cf-sec-live',
+        }),
+      });
+      expect(saveRes.status).toBe(200);
+
+      // 1) GET /v1/product/bootstrap
+      const bootRes = await origFetch(`${url}/v1/product/bootstrap?refresh=1`);
+      expect(bootRes.status).toBe(200);
+      const bootJson = (await bootRes.json()) as { magpieConnected: boolean; models: Array<{ id: string }> };
+      expect(bootJson.magpieConnected).toBe(true);
+      expect(bootJson.models.map((m) => m.id)).toEqual(['custom/cf-live-model']);
+
+      // 2) GET /v1/magpie/discover
+      const discRes = await origFetch(`${url}/v1/magpie/discover`);
+      expect(discRes.status).toBe(200);
+      const discJson = (await discRes.json()) as { connected: boolean; models: Array<{ id: string }> };
+      expect(discJson.connected).toBe(true);
+      expect(discJson.models.map((m) => m.id)).toEqual(['custom/cf-live-model']);
+
+      // 3) POST /v1/prompt/compile (prompt preview)
+      const prevCount = seenAuthRequests.length;
+      const compileRes = await origFetch(`${url}/v1/prompt/compile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ modelId: 'custom/cf-live-model', workspacePath: wsDir }),
+      });
+      expect(compileRes.status).toBe(200);
+      expect(seenAuthRequests.length).toBeGreaterThan(prevCount);
+      expect(seenAuthRequests.at(-1)?.cfId).toBe('cf-id-live');
+      expect(seenAuthRequests.at(-1)?.cfSec).toBe('cf-sec-live');
+
+      // 4) POST /v1/runs/stream (auto-model discovery + explicit model resolution)
+      const autoRunRes = await origFetch(`${url}/v1/runs/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: 'cf-auto', prompt: 'hello', modelId: '' }),
+      });
+      expect(autoRunRes.status).toBe(200);
+      expect(await autoRunRes.text()).not.toContain('run_error');
+      expect(streamedModels[0]).toBe('custom/cf-live-model');
+
+      const explicitRunRes = await origFetch(`${url}/v1/runs/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: 'cf-explicit', prompt: 'hello', modelId: 'custom/cf-live-model' }),
+      });
+      expect(explicitRunRes.status).toBe(200);
+      expect(await explicitRunRes.text()).not.toContain('run_error');
+      expect(streamedModels[1]).toBe('custom/cf-live-model');
+
+      // 5) GET /v1/osmat-runner/models
+      const runnerModelsRes = await origFetch(`${url}/v1/osmat-runner/models`);
+      expect(runnerModelsRes.status).toBe(200);
+      const runnerModelsJson = (await runnerModelsRes.json()) as { models: Array<{ id: string }> };
+      expect(runnerModelsJson.models.map((m) => m.id)).toEqual(['custom/cf-live-model']);
+
+      expect(seenAuthRequests.every((r) => r.cfId === 'cf-id-live' && r.cfSec === 'cf-sec-live')).toBe(true);
+
+      // 6) Disabled plugin must NOT send Access headers on any discovery route
+      const disableRes = await origFetch(`${url}/v1/plugins/magpie/config`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: false }),
+      });
+      expect(disableRes.status).toBe(200);
+      seenAuthRequests.length = 0;
+
+      const disabledBoot = (await (await origFetch(`${url}/v1/product/bootstrap?refresh=1`)).json()) as {
+        magpieConnected: boolean;
+        models: Array<{ id: string }>;
+      };
+      expect(disabledBoot.magpieConnected).toBe(false);
+      expect(disabledBoot.models).toEqual([]);
+
+      const disabledDisc = (await (await origFetch(`${url}/v1/magpie/discover`)).json()) as { connected: boolean };
+      expect(disabledDisc.connected).toBe(false);
+
+      await origFetch(`${url}/v1/osmat-runner/models`);
+      expect(seenAuthRequests.length).toBeGreaterThanOrEqual(3);
+      expect(seenAuthRequests.every((r) => r.cfId === null && r.cfSec === null)).toBe(true);
+    } finally {
+      await srv.shutdown();
+      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(wsDir, { recursive: true, force: true });
+    }
+  });
+
+  it('invalidates bootstrap ETag on same-count model swap and writes through or evicts discovery cache on forced refresh', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'osmat-boot-refresh-data-'));
+    const wsDir = mkdtempSync(join(tmpdir(), 'osmat-boot-refresh-ws-'));
+    const upstreamBase = 'https://boot-refresh.example.com';
+    let upstreamCalls = 0;
+    let mode: 'alpha' | 'beta' | 'down' = 'alpha';
+
+    globalThis.fetch = (async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith(`${upstreamBase}/v1/models`)) {
+        upstreamCalls += 1;
+        if (mode === 'down') {
+          return new Response(JSON.stringify({ error: { message: 'upstream down' } }), { status: 503 });
+        }
+        return modelsResponse([mode === 'alpha' ? 'openai/model-alpha' : 'openai/model-beta']);
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const srv = createOsmatServer({
+      port: 0,
+      workspaceDir: wsDir,
+      dataDir,
+      magpieUrl: upstreamBase,
+      skipAdbProbe: true,
+      autoStartRunner: false,
+    });
+    const { url: base } = await srv.start(0, '127.0.0.1');
+    try {
+      // 1) Initial bootstrap populates discovery cache and response ETag
+      const boot1Res = await origFetch(`${base}/v1/product/bootstrap`);
+      expect(boot1Res.status).toBe(200);
+      const etag1 = boot1Res.headers.get('etag');
+      const boot1 = (await boot1Res.json()) as { magpieConnected: boolean; models: Array<{ id: string }> };
+      expect(boot1.magpieConnected).toBe(true);
+      expect(boot1.models.map((m) => m.id)).toEqual(['openai/model-alpha']);
+      expect(upstreamCalls).toBe(1);
+
+      // 2) Same-count catalog swap + forced refresh returns new model IDs and new ETag
+      mode = 'beta';
+      const refreshRes = await origFetch(`${base}/v1/product/bootstrap?refresh=1`, {
+        headers: etag1 ? { 'If-None-Match': etag1 } : {},
+      });
+      expect(refreshRes.status).toBe(200);
+      const etag2 = refreshRes.headers.get('etag');
+      expect(etag2).not.toBe(etag1);
+      const refreshed = (await refreshRes.json()) as { magpieConnected: boolean; models: Array<{ id: string }> };
+      expect(refreshed.magpieConnected).toBe(true);
+      expect(refreshed.models.map((m) => m.id)).toEqual(['openai/model-beta']);
+      expect(upstreamCalls).toBe(2);
+
+      // 3) Subsequent normal bootstrap reads updated catalog from cache (no extra upstream call)
+      const bootAfterRefresh = (await (await origFetch(`${base}/v1/product/bootstrap`)).json()) as {
+        magpieConnected: boolean;
+        models: Array<{ id: string }>;
+      };
+      expect(bootAfterRefresh.magpieConnected).toBe(true);
+      expect(bootAfterRefresh.models.map((m) => m.id)).toEqual(['openai/model-beta']);
+      expect(upstreamCalls).toBe(2);
+
+      // 4) Failed forced refresh evicts stale cache entry instead of serving stale beta on next bootstrap
+      mode = 'down';
+      const failedRefresh = (await (await origFetch(`${base}/v1/product/bootstrap?refresh=1`)).json()) as {
+        magpieConnected: boolean;
+        models: Array<{ id: string }>;
+      };
+      expect(failedRefresh.magpieConnected).toBe(false);
+      expect(failedRefresh.models).toEqual([]);
+      expect(upstreamCalls).toBe(3);
+
+      const bootAfterEvict = (await (await origFetch(`${base}/v1/product/bootstrap`)).json()) as {
+        magpieConnected: boolean;
+        models: Array<{ id: string }>;
+      };
+      expect(bootAfterEvict.magpieConnected).toBe(false);
+      expect(bootAfterEvict.models).toEqual([]);
+      expect(upstreamCalls).toBe(4);
+    } finally {
+      await srv.shutdown();
+      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(wsDir, { recursive: true, force: true });
+    }
+  });
 });
