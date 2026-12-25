@@ -76,6 +76,10 @@
 
 团队开启 lead 模式后，协调者的运行只带 `LEAD_TOOLS` 里的工具，由 `allowedToolNames` 在工具注册处过滤，因此未列出的工具即使被调用也会返回 `UNAUTHORIZED_TOOL`。
 
+## 任务看板
+
+`BoardService` 保存卡片并每 2 秒核对一次。卡片在 `doing` 时通过 `headless-run.ts` 在自己的会话里运行，结束或失败都进入 `review`；失败不退回 `todo`，否则自动开始会反复重试同一张卡片。用户直接在卡片会话里继续工作时，`doing` 与 `review` 会跟着会话状态变化，`done` 不变。`board` 工具没有移动到 `done` 的操作。
+
 ## 设计参考
 
 Osmat 独立实现了运行循环和工具协议。桌面参考 [Pi](https://github.com/earendil-works/pi) 的会话分支与压缩方式，以及 [Microsoft FreeHand](https://github.com/microsoft/FreeHand) 的模型自主决策与用量反馈。手机参考 [dsh-android-phone](https://github.com/Lovepeace-art/dsh-android-phone) 的读屏和操作工具。检查点保留用户规则和标识符、中断续跑以及子任务报告轮次参考 [Alma](https://github.com/yetone/alma)（MIT）。委派参考 [dsh-Go 的子代理和团队](https://github.com/ccch1mneyyy/dsh-Go/blob/main/docs/guide/zh/15-agents.md) 的独立上下文与任务回执。跨设备传输沿用 AgentHub Remote v3。

@@ -19,6 +19,7 @@ type LoaderMap = {
   contextSidebar: Promise<typeof import('../components/OsmatContextSidebar')> | null;
   collab: Promise<typeof import('../components/ContextCollabPanel')> | null;
   team: Promise<typeof import('../components/ContextTeamPanel')> | null;
+  board: Promise<typeof import('../components/ContextBoardPanel')> | null;
   filesReview: Promise<typeof import('../components/ContextFilesAndReview')> | null;
   prompts: Promise<typeof import('../components/PromptSkillsMemoryPage')> | null;
   devices: Promise<typeof import('../components/DevicesAndNodesPage')> | null;
@@ -35,6 +36,7 @@ const cache: LoaderMap = {
   contextSidebar: null,
   collab: null,
   team: null,
+  board: null,
   filesReview: null,
   prompts: null,
   devices: null,
@@ -151,6 +153,15 @@ export function preloadContextPanel(tab: RightSidebarTabId): Promise<unknown> | 
       });
     }
     return cache.team;
+  }
+  if (tab === 'board') {
+    if (!cache.board) {
+      cache.board = import('../components/ContextBoardPanel').catch((err) => {
+        cache.board = null;
+        throw err;
+      });
+    }
+    return cache.board;
   }
   if (tab === 'files' || tab === 'review') {
     if (!cache.filesReview) {

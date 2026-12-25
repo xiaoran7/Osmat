@@ -102,7 +102,7 @@ const ANDROID_NATIVE_TOOL_SCHEMAS: ReadonlyArray<CompiledPromptToolDescriptor> =
 
 function classifyToolGroup(name: string): string {
   if (['list_files', 'glob_files', 'grep_search', 'code_outline', 'symbol_search', 'read_file', 'write_file', 'edit_file', 'delete_file'].includes(name)) return '工作区代码';
-  if (['exec_shell', 'bg_process', 'schedule_manage', 'team', 'termux_exec', 'codemode', 'delegate_subagent'].includes(name)) return '终端与沙箱';
+  if (['exec_shell', 'bg_process', 'schedule_manage', 'team', 'board', 'termux_exec', 'codemode', 'delegate_subagent'].includes(name)) return '终端与沙箱';
   if (name.startsWith('phone_screen_') || name.startsWith('android_') || name === 'phone_assist_read') return '手机控屏';
   if (name.startsWith('desktop_')) return 'Windows 桌面';
   if (name === 'pc_list_devices' || name === 'pc_control' || name === 'remote_phone_list' || name === 'remote_phone_control') return '跨端工作站';

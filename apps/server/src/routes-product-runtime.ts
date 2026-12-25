@@ -33,6 +33,7 @@ import {
   createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
 } from './production-executors.js';
 import { buildScheduleToolsRuntime } from './routes-schedules.js';
+import { buildBoardToolsRuntime } from './routes-board.js';
 import { buildTeamToolsRuntime, leadRunLimits } from './routes-teams.js';
 import { parseDispatchMode, type PrepareRunWorkspaceResult } from './routes-collab.js';
 import { buildBgProcessToolsRuntime } from './bg-process-manager.js';
@@ -73,6 +74,7 @@ function sessionToolRuntimes(
     buildCrossDeviceAgentToolsRuntime(crossDeviceBridge),
     buildScheduleToolsRuntime(options.schedules, sessionId, productStore.getSession(sessionId) ?? undefined),
     buildTeamToolsRuntime(options.teams, sessionId, productStore.getSession(sessionId) ?? undefined),
+    buildBoardToolsRuntime(options.board, productStore.getSession(sessionId) ?? undefined),
   ];
 }
 

@@ -506,6 +506,16 @@ export function evaluateToolApprovalRequirement(params: {
     };
   }
 
+  // Cards run unattended, and with automatic runs on an added card starts at once.
+  if (call.name === 'board' && policy !== 'full' && call.input.action !== 'list') {
+    const cards = Array.isArray(call.input.cards) ? call.input.cards.map((card) => String(card?.title ?? '')).join(', ') : '';
+    return {
+      code: 'BOARD_CARD_APPROVAL',
+      risk: 'high',
+      reason: `Confirm task board ${String(call.input.action)}: ${(cards || String(call.input.text ?? call.input.title ?? call.input.id ?? '')).slice(0, 160)}`,
+    };
+  }
+
   if (policy === 'strict' && STRICT_APPROVAL_TOOLS.has(call.name)) {
     const target =
       typeof call.input.path === 'string'

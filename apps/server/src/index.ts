@@ -54,6 +54,7 @@ import { handleOsmatM4Route } from './routes-m4.js';
 import { handleOsmatProductRoute, type OsmatProductRouteOptions } from './routes-product.js';
 import { createScheduleService } from './routes-schedules.js';
 import { createTeamService } from './routes-teams.js';
+import { createBoardService } from './routes-board.js';
 import { CollabRuntime, handleCollabRoute } from './routes-collab.js';
 import { HttpPayloadError, SERVER_VERSION, enforceCookieFreeOriginSafety, handleOsmatV2Route, invalidateMagpieDiscoveryCache, isAllowedLocalOrTauriOrigin, isAllowedRequestHost, isApiTokenAuthorized, readJsonBody, sendJson } from './routes-v2.js';
 import { OsmatHubStore, computeCanonicalSha256, normalizeCreateRunInput, type OsmatHubEvent, type StoredRunRecord } from './store.js';
@@ -252,9 +253,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
   });
   const collab = new CollabRuntime({ dataDir: options.dataDir, workspace, workspaceBrowser });
   const magpiePluginStore = new MagpiePluginStore({
-    dataDir: options.dataDir,
-    productStore,
-    fallbackMagpieUrl: options.magpieUrl,
+    dataDir: options.dataDir, productStore, fallbackMagpieUrl: options.magpieUrl,
   });
   const dovetPluginStore = new DovetPluginStore({
     dataDir: options.dataDir,
@@ -375,6 +374,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
   };
   const schedules = productOptions.schedules = createScheduleService(store, productOptions, options.dataDir ?? null);
   const teams = productOptions.teams = createTeamService(store, productOptions, options.dataDir ?? null);
+  const board = productOptions.board = createBoardService(store, productOptions, options.dataDir ?? null);
   const m1Options = {
     workspace, desktopBridge, magpieUrl: options.magpieUrl,
     skipAdbProbe: options.skipAdbProbe,
@@ -691,7 +691,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     shutdownPromise = (async () => {
       stopRemoteControlAnnounce?.();
       stopRemoteControlAnnounce = null;
-      schedules.dispose(); teams.dispose(); productStore.abortAllActiveRuns();
+      schedules.dispose(); teams.dispose(); board.dispose(); productStore.abortAllActiveRuns();
       removeLocalHubRuntimeFile(options.dataDir);
       for (const cleanup of [...sseCleanups]) cleanup();
       server.closeAllConnections?.();
@@ -752,7 +752,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
           if (!process.env.VITEST) {
             stopRemoteControlAnnounce = crossDeviceBridge.startPeriodicRemoteControlAnnounce(async () => (await runnerSidecar.getStatus()).deviceId);
           }
-          schedules.start(); teams.start();
+          schedules.start(); teams.start(); board.start();
           resolveStart({ port: boundPort, url: boundUrl });
         });
       }),
