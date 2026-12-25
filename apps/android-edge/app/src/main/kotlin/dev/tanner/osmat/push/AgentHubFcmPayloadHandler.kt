@@ -36,6 +36,8 @@ internal object AgentHubFcmPayloadHandler {
     internal const val NOTIF_ID_RANGE = 100_000
     internal const val FCM_TAP_PI_BASE = 1_200_000
     private const val EXTRA_AGENTHUB_INTERVENTION = "osmat_agenthub_intervention"
+    internal const val EXTRA_AGENTHUB_QUESTION_ID = "osmat_agenthub_question_id"
+    internal const val EXTRA_AGENTHUB_TURN_ID = "osmat_agenthub_turn_id"
 
     sealed class ParsedAction {
         data class Post(
@@ -64,6 +66,8 @@ internal object AgentHubFcmPayloadHandler {
         val tag: String?,
         val sessionId: String?,
         val isIntervention: Boolean,
+        val questionId: String? = null,
+        val turnId: String? = null,
     )
 
     private val seenEventIds = LinkedHashMap<String, Long>(DEDUP_MAX_ENTRIES + 1, 0.75f, true)
@@ -179,6 +183,25 @@ internal object AgentHubFcmPayloadHandler {
         return canceledCount
     }
 
+    internal fun queryActiveNotifications(context: Context?): List<ActiveNotificationEntry> {
+        val nm = context?.let {
+            runCatching { it.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager }.getOrNull()
+        } ?: return emptyList()
+        return runCatching {
+            nm.activeNotifications?.map { sbn ->
+                val extras = sbn.notification?.extras
+                ActiveNotificationEntry(
+                    id = sbn.id,
+                    tag = sbn.tag,
+                    sessionId = extras?.getString(OsmatNotificationHelper.EXTRA_SESSION_ID),
+                    isIntervention = extras?.getBoolean(EXTRA_AGENTHUB_INTERVENTION, false) == true,
+                    questionId = extras?.getString(EXTRA_AGENTHUB_QUESTION_ID),
+                    turnId = extras?.getString(EXTRA_AGENTHUB_TURN_ID),
+                )
+            }.orEmpty()
+        }.getOrDefault(emptyList())
+    }
+
     fun cancelActiveAgentHubNotifications(context: Context?) {
         val nm = context?.let {
             runCatching { it.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager }.getOrNull()
@@ -190,19 +213,7 @@ internal object AgentHubFcmPayloadHandler {
         cancelActiveAgentHubNotifications(
             cancelById = { id -> runCatching { nm.cancel(id) } },
             cancelByTagAndId = { tag, id -> runCatching { nm.cancel(tag, id) } },
-            activeNotifications = {
-                runCatching {
-                    nm.activeNotifications?.map { sbn ->
-                        val extras = sbn.notification?.extras
-                        ActiveNotificationEntry(
-                            id = sbn.id,
-                            tag = sbn.tag,
-                            sessionId = extras?.getString(OsmatNotificationHelper.EXTRA_SESSION_ID),
-                            isIntervention = extras?.getBoolean(EXTRA_AGENTHUB_INTERVENTION, false) == true,
-                        )
-                    }.orEmpty()
-                }.getOrDefault(emptyList())
-            },
+            activeNotifications = { queryActiveNotifications(context) },
         )
     }
 
@@ -587,10 +598,14 @@ internal object AgentHubFcmPayloadHandler {
         fallbackBody: String? = null,
         sentAtMs: Long = 0L,
         onRemotePushFinished: (String, String, Long) -> Unit = OsmatWorkOverlayManager::onRemotePushFinished,
-        deliverNotification: (Context, Int, String, String, String?, String, Boolean) -> Boolean = ::postNotification,
+        deliverNotification: ((Context, Int, String, String, String?, String, Boolean) -> Boolean)? = null,
         onRemoteQuestionCancelled: (String, String?, String) -> Unit = OsmatWorkOverlayManager::onRemoteQuestionCancelled,
         playAlertSound: (Context) -> Boolean = OsmatNotificationHelper::playAlertSound,
         cancelNotification: (Context, Int) -> Boolean = ::cancelSystemNotification,
+        activeNotifications: () -> Iterable<ActiveNotificationEntry> = { queryActiveNotifications(context) },
+        onAmbiguousQuestionCancel: (Context, String, List<ActiveNotificationEntry>) -> Unit = { ctx, targetId, entries ->
+            QuestionNotificationReconciler.reconcileAsync(ctx, targetId, entries, cancelNotification)
+        },
     ): Boolean {
         val type = data["type"]?.trim()?.lowercase()
         val completion = type == "reply" || type == "desktop_idle" || type == "error"
@@ -604,13 +619,29 @@ internal object AgentHubFcmPayloadHandler {
         return when (action) {
             ParsedAction.Ignore -> false
             is ParsedAction.Cancel -> {
-                recordCancelTombstone(action.kind, action.targetId, sessionKey = action.sessionKey, turnId = turnId)
                 val cancelIds = linkedSetOf(action.notifId)
+                var tombstoneSessionKey = action.sessionKey
+                var ambiguousQuestionEntries: List<ActiveNotificationEntry> = emptyList()
                 if (action.kind == "question") {
+                    val resolution = QuestionNotificationReconciler.resolveCancelTargets(
+                        questionId = action.targetId,
+                        sessionKey = action.sessionKey,
+                        turnId = turnId,
+                        activeEntries = activeNotifications(),
+                    )
+                    cancelIds.addAll(resolution.cancelIds)
                     if (!action.sessionKey.isNullOrBlank() && turnId.isNotEmpty()) {
                         cancelIds.add(questionNotificationId(action.targetId, action.sessionKey))
                     }
                     cancelIds.add(questionNotificationId(action.targetId))
+                    if (resolution.ambiguousEntries.isNotEmpty()) {
+                        ambiguousQuestionEntries = resolution.ambiguousEntries
+                    } else if (tombstoneSessionKey.isNullOrBlank() && !resolution.matchedSessionKey.isNullOrBlank()) {
+                        tombstoneSessionKey = resolution.matchedSessionKey
+                    }
+                }
+                if (ambiguousQuestionEntries.isEmpty()) {
+                    recordCancelTombstone(action.kind, action.targetId, sessionKey = tombstoneSessionKey, turnId = turnId)
                 }
                 cancelIds.forEach { id ->
                     untrackActiveInterventionNotification(id)
@@ -623,6 +654,9 @@ internal object AgentHubFcmPayloadHandler {
                 var canceled = false
                 cancelIds.forEach { id ->
                     if (cancelNotification(context, id)) canceled = true
+                }
+                if (ambiguousQuestionEntries.isNotEmpty()) {
+                    onAmbiguousQuestionCancel(context, action.targetId, ambiguousQuestionEntries)
                 }
                 canceled
             }
@@ -652,7 +686,7 @@ internal object AgentHubFcmPayloadHandler {
                 val delivered = if (type != "test" && OsmatNotificationHelper.isSessionInForeground(action.sessionKey)) {
                     playAlertSound(context)
                     true
-                } else {
+                } else if (deliverNotification != null) {
                     deliverNotification(
                         context,
                         action.notifId,
@@ -661,6 +695,18 @@ internal object AgentHubFcmPayloadHandler {
                         action.sessionKey,
                         action.category,
                         type == "approval" || type == "question",
+                    )
+                } else {
+                    postNotification(
+                        context = context,
+                        notifId = action.notifId,
+                        title = action.title,
+                        body = action.body,
+                        sessionKey = action.sessionKey,
+                        category = action.category,
+                        isIntervention = type == "approval" || type == "question",
+                        questionId = if (isQuestion) action.targetId else null,
+                        turnId = if (isQuestion) turnId else null,
                     )
                 }
                 if (!delivered) {
@@ -680,6 +726,8 @@ internal object AgentHubFcmPayloadHandler {
         sessionKey: String?,
         category: String = NotificationCompat.CATEGORY_MESSAGE,
         isIntervention: Boolean = false,
+        questionId: String? = null,
+        turnId: String? = null,
     ): Boolean = runCatching {
         val nm = OsmatNotificationHelper.ensureAlertChannel(context) ?: return false
         val tapIntent = Intent(context, MainActivity::class.java).apply {
@@ -695,6 +743,8 @@ internal object AgentHubFcmPayloadHandler {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val cleanSession = sessionKey?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanQuestionId = questionId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanTurnId = turnId?.trim()?.takeIf { it.isNotEmpty() }
         val notification = OsmatNotificationHelper.applyOsmaBrand(
             context,
             NotificationCompat.Builder(context, OsmatNotificationHelper.ALERT_CHANNEL_ID),
@@ -714,10 +764,12 @@ internal object AgentHubFcmPayloadHandler {
             .setAutoCancel(true)
             .setContentIntent(pending)
             .apply {
-                if (isIntervention || cleanSession != null) {
+                if (isIntervention || cleanSession != null || cleanQuestionId != null || cleanTurnId != null) {
                     addExtras(Bundle().apply {
                         if (isIntervention) putBoolean(EXTRA_AGENTHUB_INTERVENTION, true)
                         if (cleanSession != null) putString(OsmatNotificationHelper.EXTRA_SESSION_ID, cleanSession)
+                        if (cleanQuestionId != null) putString(EXTRA_AGENTHUB_QUESTION_ID, cleanQuestionId)
+                        if (cleanTurnId != null) putString(EXTRA_AGENTHUB_TURN_ID, cleanTurnId)
                     })
                 }
             }

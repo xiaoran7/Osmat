@@ -168,6 +168,8 @@ object OsmatWorkOverlayManager {
                 body = body,
                 sessionKey = sessionKey,
                 isIntervention = true,
+                questionId = questionId,
+                turnId = work.turnId,
             )
         },
     ): PolledApprovalResult {

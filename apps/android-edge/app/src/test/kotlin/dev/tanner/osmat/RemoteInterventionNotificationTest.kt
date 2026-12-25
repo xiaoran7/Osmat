@@ -9,6 +9,7 @@ import dev.tanner.osmat.keepalive.RemoteWork
 import dev.tanner.osmat.keepalive.RemoteWorkMonitor
 import dev.tanner.osmat.keepalive.WorkApproval
 import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
+import dev.tanner.osmat.push.QuestionNotificationReconciler
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -564,6 +565,132 @@ class RemoteInterventionNotificationTest {
         assertFalse(AgentHubFcmPayloadHandler.isActiveInterventionNotification(expectedA))
         assertFalse(AgentHubFcmPayloadHandler.isActiveInterventionNotification(legacyId))
         assertTrue(AgentHubFcmPayloadHandler.isActiveInterventionNotification(expectedB))
+    }
+
+    @Test
+    fun `upstream sessionless cancel_question retracts unique scoped notification across restart without clearing ambiguous multi-session cards`() {
+        val ctx = TestQuestionActivity(InMemoryQuestionPrefs())
+        // Real upstream AgentHub question payload: runner_id + hub_session_id + question_id (no turn_id)
+        val postA = assertIs<AgentHubFcmPayloadHandler.ParsedAction.Post>(
+            AgentHubFcmPayloadHandler.parsePayload(
+                mapOf(
+                    "type" to "question",
+                    "runner_id" to "pc-1",
+                    "hub_session_id" to "hub-1",
+                    "question_id" to "q-dup",
+                    "body" to "Session A question",
+                ),
+            ),
+        )
+        val postB = assertIs<AgentHubFcmPayloadHandler.ParsedAction.Post>(
+            AgentHubFcmPayloadHandler.parsePayload(
+                mapOf(
+                    "type" to "question",
+                    "runner_id" to "pc-1",
+                    "hub_session_id" to "hub-2",
+                    "question_id" to "q-dup",
+                    "body" to "Session B question",
+                ),
+            ),
+        )
+        val legacyId = AgentHubFcmPayloadHandler.questionNotificationId("q-dup")
+        assertNotEquals(postA.notifId, legacyId)
+        assertNotEquals(postA.notifId, postB.notifId)
+
+        // Case 1: App restarted (watching empty, in-memory tracked sets cleared), only Session A's card is active in shade.
+        // Real upstream cancel_question carries only {type: "cancel_question", question_id: "q-dup"}.
+        AgentHubFcmPayloadHandler.clearDedupCacheForTest()
+        val entryA = AgentHubFcmPayloadHandler.ActiveNotificationEntry(
+            id = postA.notifId,
+            tag = null,
+            sessionId = "ah:pc-1::hub-1",
+            isIntervention = true,
+            questionId = "q-dup",
+            turnId = null,
+        )
+        val canceledSingle = mutableListOf<Int>()
+        var ambiguousCalls = 0
+        val handledSingle = AgentHubFcmPayloadHandler.handleIncoming(
+            context = ctx,
+            data = mapOf("type" to "cancel_question", "question_id" to "q-dup"),
+            onRemoteQuestionCancelled = { _, _, _ -> },
+            cancelNotification = { _, id -> canceledSingle.add(id); true },
+            activeNotifications = { listOf(entryA) },
+            onAmbiguousQuestionCancel = { _, _, _ -> ambiguousCalls++ },
+        )
+        assertTrue(handledSingle)
+        assertEquals(0, ambiguousCalls)
+        assertTrue(postA.notifId in canceledSingle)
+        assertTrue(legacyId in canceledSingle)
+        assertTrue(AgentHubFcmPayloadHandler.isCanceledTombstone("question", "q-dup", sessionKey = "ah:pc-1::hub-1"))
+        assertFalse(AgentHubFcmPayloadHandler.isCanceledTombstone("question", "q-dup", sessionKey = "ah:pc-1::hub-2"))
+
+        // Case 2: App restarted with BOTH Session A and Session B active for the same question_id="q-dup".
+        // Sessionless cancel_question MUST NOT blindly cancel either scoped card; it must trigger authoritative reconciliation.
+        AgentHubFcmPayloadHandler.clearDedupCacheForTest()
+        val entryB = AgentHubFcmPayloadHandler.ActiveNotificationEntry(
+            id = postB.notifId,
+            tag = null,
+            sessionId = "ah:pc-1::hub-2",
+            isIntervention = true,
+            questionId = "q-dup",
+            turnId = "turn-2",
+        )
+        val canceledAmbiguous = mutableListOf<Int>()
+        val reconciledBatches = mutableListOf<List<AgentHubFcmPayloadHandler.ActiveNotificationEntry>>()
+        AgentHubFcmPayloadHandler.handleIncoming(
+            context = ctx,
+            data = mapOf("type" to "cancel_question", "question_id" to "q-dup"),
+            onRemoteQuestionCancelled = { _, _, _ -> },
+            cancelNotification = { _, id -> canceledAmbiguous.add(id); true },
+            activeNotifications = { listOf(entryA, entryB) },
+            onAmbiguousQuestionCancel = { _, _, entries -> reconciledBatches.add(entries) },
+        )
+        assertFalse(postA.notifId in canceledAmbiguous)
+        assertFalse(postB.notifId in canceledAmbiguous)
+        assertEquals(listOf(legacyId), canceledAmbiguous)
+        assertEquals(1, reconciledBatches.size)
+        assertEquals(listOf(entryA, entryB), reconciledBatches.single())
+        assertFalse(AgentHubFcmPayloadHandler.isCanceledTombstone("question", "q-dup", sessionKey = "ah:pc-1::hub-2"))
+
+        // Case 3: Authoritative snapshot confirms Session A resolved (running) while Session B still awaits q-dup -> retracts ONLY Session A
+        val sessionsPayload = """
+            {
+              "ok": true,
+              "has_more": false,
+              "runners": [
+                {
+                  "runner_id": "pc-1",
+                  "online": true,
+                  "hello": {
+                    "host_generation": "gen-1",
+                    "pending_questions": [
+                      { "hub_session_id": "hub-2", "host_generation": "gen-1", "turn_id": "turn-2", "question_id": "q-dup" }
+                    ]
+                  }
+                }
+              ],
+              "sessions": [
+                { "runner_id": "pc-1", "online": true, "binding": { "hub_session_id": "hub-1", "execution_state": "running", "current_turn_id": "turn-1", "host_generation": "gen-1" } },
+                { "runner_id": "pc-1", "online": true, "binding": { "hub_session_id": "hub-2", "execution_state": "waiting_input", "current_turn_id": "turn-2", "host_generation": "gen-1" } }
+              ]
+            }
+        """.trimIndent()
+        val resolved = QuestionNotificationReconciler.resolveCanceledEntriesFromSnapshot(
+            questionId = "q-dup",
+            entries = listOf(entryA, entryB),
+            sessionsPayload = sessionsPayload,
+        )
+        assertEquals(listOf(entryA), resolved)
+
+        // Failed snapshot must be fail-safe (cancel nothing)
+        assertTrue(
+            QuestionNotificationReconciler.resolveCanceledEntriesFromSnapshot(
+                questionId = "q-dup",
+                entries = listOf(entryA, entryB),
+                sessionsPayload = """{"ok":false}""",
+            ).isEmpty(),
+        )
     }
 
     private class TestQuestionActivity(private val prefs: SharedPreferences) : Activity() {

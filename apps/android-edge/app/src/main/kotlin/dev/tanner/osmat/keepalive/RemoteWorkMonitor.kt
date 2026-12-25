@@ -403,6 +403,12 @@ internal class RemoteWorkMonitor(
         if (previous.state == "waiting_input" && previous.approval == null && prevQuestionId.isNotEmpty() && !sameQuestion) {
             val scopedId = AgentHubFcmPayloadHandler.questionNotificationId(prevQuestionId, previous.key, previous.turnId)
             onRetractNotification(scopedId)
+            if (previous.turnId.isNotBlank()) {
+                val sessionOnlyId = AgentHubFcmPayloadHandler.questionNotificationId(prevQuestionId, previous.key)
+                if (sessionOnlyId != scopedId && AgentHubFcmPayloadHandler.isActiveInterventionNotification(sessionOnlyId)) {
+                    onRetractNotification(sessionOnlyId)
+                }
+            }
             val legacyId = AgentHubFcmPayloadHandler.questionNotificationId(prevQuestionId)
             val otherHasSameQuestion = watching.values.any { other ->
                 other.key != previous.key &&
