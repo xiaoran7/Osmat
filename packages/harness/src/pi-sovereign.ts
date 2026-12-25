@@ -1,11 +1,12 @@
-import type {
-  ContextEditPayload,
-  HarnessDecision,
-  ModelDescriptor,
-  OsmatDiyProfile,
-  SessionTreeEntry,
-  SystemPromptDelta,
-  TaskProfile
+import {
+  ESTIMATED_TOKENS_PER_IMAGE,
+  type ContextEditPayload,
+  type HarnessDecision,
+  type ModelDescriptor,
+  type OsmatDiyProfile,
+  type SessionTreeEntry,
+  type SystemPromptDelta,
+  type TaskProfile
 } from '@osmat/protocol';
 import { PI_CORE_TOOLS } from './adaptive-router.js';
 import { verifyClaimReceipt } from './omo-guards.js';
@@ -94,7 +95,7 @@ export function buildPiSystemDelta(
   };
 }
 
-export const ESTIMATED_TOKENS_PER_IMAGE = 1024;
+export { ESTIMATED_TOKENS_PER_IMAGE };
 
 export function estimateEntryTokens(entry: SessionTreeEntry): number {
   if (typeof entry.tokenEstimate === 'number' && entry.tokenEstimate >= 0) {
