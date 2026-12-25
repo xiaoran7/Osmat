@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复切换会话兄弟分支（不等长或等长分支、行内及折叠菜单分页器）时视口自动滚底导致分叉消息与 `.msg-branch-pager` 跳出可视区的问题：将 `.msg-branch-pager button` 纳入 `DETAIL_CLICK_SELECTOR`（保持非展开类按钮不暂停跟随）；在 `useOsmatChatViewportStage` 将 `contentVersion` 放宽为 `number | string` 并新增 `keepAnchorPosition`，切换分支前优先锚定已挂载的共享 `parentId` 或将当前分叉行偏移映射至目标兄弟 `entryId`；`OsmatRemoteTimeline` 将 `session.activeLeafId` 纳入 `contentVersion` 并在 `handleSwitchBranch` 中先锚定再切叶节点（`MessageActionRow` 同步透传分叉与目标 `entryId`），同时保持 `showScrollToBottom` 滞回与单会话单条滚动位置存储。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

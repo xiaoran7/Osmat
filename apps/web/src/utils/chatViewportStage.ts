@@ -15,7 +15,7 @@ export {
 export const BOTTOM_EPSILON_PX = 2;
 
 export const DETAIL_CLICK_SELECTOR =
-  'summary, button[aria-expanded], .ah-activity-unified [role="tab"]';
+  'summary, button[aria-expanded], .ah-activity-unified [role="tab"], .msg-branch-pager button';
 
 export const DETAIL_SCROLL_SELECTOR =
   '.ah-activity-unified, .cds-thinking, .md-code-card, .remote-bg-tasks-block';
@@ -30,7 +30,7 @@ export function resolveBottomEpsilon(zoom = 1): number {
   return Math.max(BOTTOM_EPSILON_PX, Math.ceil(2 / zoom));
 }
 
-// Only disclosure controls and tool activity tabs pause live follow on click;
+// Only disclosure controls, tool activity tabs, and branch pagers pause live follow on click;
 // non-disclosure actions (Copy, Wrap, Quote, inert text) inside cards keep following.
 export function shouldPauseFollowForClick(target: Pick<Element, 'closest'> | null | undefined): boolean {
   return Boolean(target?.closest(DETAIL_CLICK_SELECTOR));
