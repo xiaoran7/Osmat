@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import {
   computeRetryDelayMs,
   DEFAULT_RETRY_AFTER_CAP_MS,
+  describeFetchError,
   parseRetryAfterMs,
 } from '../src/http-resilience.js';
 
@@ -44,5 +45,40 @@ describe('parseRetryAfterMs', () => {
     expect(computeRetryDelayMs(0, 250, '0')).toBe(50);
     expect(computeRetryDelayMs(0, 250, '60')).toBe(10_000);
     expect(computeRetryDelayMs(0, 250, '2')).toBe(2_000);
+  });
+});
+
+describe('describeFetchError truncated gzip & stream drop classification', () => {
+  it('classifies Z_BUF_ERROR and ERR_STREAM_PREMATURE_CLOSE as retryable', () => {
+    const zbufCause = Object.assign(new Error('unexpected end of file'), { code: 'Z_BUF_ERROR' });
+    const wrapped = new TypeError('terminated', { cause: zbufCause });
+    expect(describeFetchError(wrapped)).toMatchObject({ code: 'Z_BUF_ERROR', retryable: true, timedOut: false });
+
+    const premature = Object.assign(new Error('Premature close'), { code: 'ERR_STREAM_PREMATURE_CLOSE' });
+    expect(describeFetchError(premature)).toMatchObject({
+      code: 'ERR_STREAM_PREMATURE_CLOSE',
+      retryable: true,
+      timedOut: false,
+    });
+  });
+
+  it('classifies premature close and unexpected end messages as retryable without code', () => {
+    expect(describeFetchError(new Error('Stream ended with premature close'))).toMatchObject({
+      retryable: true,
+      timedOut: false,
+    });
+    expect(describeFetchError(new Error('Unexpected end of JSON input'))).toMatchObject({
+      retryable: true,
+      timedOut: false,
+    });
+  });
+
+  it('keeps non-retryable TLS certificate errors non-retryable', () => {
+    const tlsErr = Object.assign(new Error('certificate has expired'), { code: 'CERT_HAS_EXPIRED' });
+    expect(describeFetchError(tlsErr)).toMatchObject({
+      code: 'CERT_HAS_EXPIRED',
+      retryable: false,
+      timedOut: false,
+    });
   });
 });
