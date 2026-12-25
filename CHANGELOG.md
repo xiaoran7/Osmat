@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 收紧远端 Codex 会话控制权切换与回执围栏契约（`apps/web/src/lib/codexControlView.ts`、`apps/web/src/lib/codexTakeover.ts`、`apps/web/src/components/AgentHubControlStrip.tsx`、`apps/web/src/state/useAgentHubActions.ts`）：为 `SessionControlEffectSnapshot` 补充 `executionState` 并在 `resolveSessionControlTransition` 透传在途请求模式（`acquire`/`release`），当 SSE 先于 HTTP 回执收敛目标控制权且非 `releasing_control` 时静默中止在途等待并解锁输入，不误弹取消提示或迟到错误横幅；为 `releaseSessionControl` 增加可选中间态绑定回调，在进入 `settling` 轮询前将 `releasing_control` 绑定同步写入 `sessionsRef.current` 与 `setSessions`，使取消等待后保持 `releasing` 而非回退 `controlled`；新增 `applyConfirmedControlWithOutcome` / `commitConfirmedControl` 判定确认回执是否被围栏拦截，被拦截时跳过草稿与失败消息迁移、`CMD_OK` 派发及成功提示并按实时会话重建 `controlPhase`，补充回归测试 `apps/web/test/codex-control-transition-fencing.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

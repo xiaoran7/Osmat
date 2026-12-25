@@ -16,8 +16,8 @@ import {
   type RemoteSessionInfo,
   type RemoteTranscriptItem,
 } from '../lib/agenthubRemoteClient';
-import { releaseSessionControl, takeOverIdleCodex, type ControlProgress } from '../lib/codexTakeover';
-import { applyConfirmedControlToSessions, resolveControlPhaseAfterCancel } from '../lib/codexControlView';
+import { releaseSessionControl, takeOverIdleCodex, type ConfirmedControlSession, type ControlProgress } from '../lib/codexTakeover';
+import { commitConfirmedControl, migrateNativeWriterBusyPrompts, resolveControlPhaseAfterCancel } from '../lib/codexControlView';
 import {
   applyAcceptedTurnStartToSessions,
   applyDispatchOutcomeToOptimisticPrompt,
@@ -401,20 +401,22 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     const { runnerId, hubSessionId } = activeSession;
     setControlPhase(p => transitionControlFsm(p, { type: mode === 'release' ? 'BEGIN_RELEASE' : 'BEGIN_ACQUIRE' }));
     try {
-      const { confirmedAt, ...confirmed } = mode === 'release'
-        ? await releaseSessionControl(activeSession, signal, progress)
+      const applyControl = (item: ConfirmedControlSession) => commitConfirmedControl(sessionsRef, setSessions, runnerId, item);
+      const result = mode === 'release'
+        ? await releaseSessionControl(activeSession, signal, progress, item => {
+            if (epoch === navigationEpochRef.current && !signal.aborted) applyControl(item);
+          })
         : await takeOverIdleCodex(activeSession, signal, progress, activeRunner.localDirect);
       signal.throwIfAborted();
       if (epoch !== navigationEpochRef.current) return;
-      const ownerId = confirmed.hubSessionId;
-      sessionsRef.current = applyConfirmedControlToSessions(sessionsRef.current, runnerId, confirmed, confirmedAt);
-      setSessions(prev => applyConfirmedControlToSessions(prev, runnerId, confirmed, confirmedAt));
+      if (!applyControl(result)) {
+        setControlPhase(resolveControlPhaseAfterCancel(sessionsRef.current, runnerId, hubSessionId));
+        return;
+      }
+      const ownerId = result.hubSessionId;
       if (ownerId !== hubSessionId) {
-        // An idle sibling can already own this native thread. Keep cached transcript, unsent messages, drafts, and attachments.
         migrateRemoteHubIdentityState({ runnerId, fromHubSessionId: hubSessionId, toHubSessionId: ownerId, draftScope, flushDraft, migrateAttachments });
-        setOptimisticPrompts(prev => prev.map(item =>
-          item.runnerId === runnerId && item.hubSessionId === hubSessionId && item.status === 'failed' &&
-          item.errorCode === 'native_writer_busy' ? { ...item, hubSessionId: ownerId } : item));
+        setOptimisticPrompts(prev => migrateNativeWriterBusyPrompts(prev, runnerId, hubSessionId, ownerId));
       }
       setControlPhase(p => transitionControlFsm(p, { type: 'CMD_OK', action: mode }));
       return ownerId;
