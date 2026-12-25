@@ -11,6 +11,7 @@ import {
   fetchPlatformDevices,
   platformAccountErrorMessage,
   revokePlatformDevice,
+  usePlatformGateway,
   type PlatformAuditEvent,
   type PlatformAuditScope,
   type PlatformDeviceRecord,
@@ -355,19 +356,22 @@ export function PlatformNotificationsPanel({
 }) {
   const { locale } = useI18n();
   const isEn = locale === 'en';
+  const { account } = usePlatformGateway();
+  const currentUserId = account?.user.user_id;
   const [pushStatus, setPushStatus] = useState<PlatformWebPushStatus | 'loading'>('loading');
   const [pushBusy, setPushBusy] = useState(false);
 
   useEffect(() => {
     let active = true;
-    void inspectPlatformWebPush().then((st) => { if (active) setPushStatus(st); });
+    setPushStatus('loading');
+    void inspectPlatformWebPush(currentUserId).then((st) => { if (active) setPushStatus(st); });
     return () => { active = false; };
-  }, []);
+  }, [currentUserId]);
 
   const togglePush = async (next: boolean) => {
     setPushBusy(true);
     try {
-      const result = next ? await enablePlatformWebPush() : await disablePlatformWebPush();
+      const result = next ? await enablePlatformWebPush(currentUserId) : await disablePlatformWebPush();
       setPushStatus(result);
       store.pushToast(
         result === 'subscribed'

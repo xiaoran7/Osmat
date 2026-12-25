@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复网关冷启动 401 未清理租户缓存与本地 Web Push 订阅，以及浏览器推送未校验归属账号与 VAPID 公钥的问题：`PlatformGatewayShell` 在 `refreshAccount`（经 `applyFetchedPlatformAccount`）收到 `fetchPlatformAccount() === null`（HTTP 401）时立即执行 `clearPlatformTenantCaches()` 与 `disablePlatformWebPush({ skipServerDelete: true })`（不发无鉴权 `DELETE /v1/push/subscriptions`）；`platformPush.ts` 通过纳入租户清理清单的 `osmat.v26.platform-push-owner` 记录订阅归属 `user_id` 与 `endpoint`，`inspectPlatformWebPush(currentUserId?)` 与 `enablePlatformWebPush(currentUserId?)` 校验归属及 `applicationServerKey` 字节并在 VAPID 轮换时自动退订重订阅，`PlatformNotificationsPanel` 透传当前 `account.user.user_id`，补充回归测试 `apps/web/test/platform-push-owner-vapid.test.ts`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
