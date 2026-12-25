@@ -545,7 +545,9 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       const wasAborted = manualAbortedRef.current || abortCtrl.signal.aborted || wasDeleted;
       let stillActive: ActiveRunDescriptor | undefined;
       let probeFailed = false;
+      let probeSnapshotId = 0;
       if (myEpoch === runEpochRef.current && !sawTerminal && !wasAborted) {
+        probeSnapshotId = ++snapshots.issued;
         try {
           const runs = await fetchActiveProductRuns(base, cleanId, true);
           stillActive = runs.find((r) => r.runId === live.runId && !r.finished)
@@ -564,7 +566,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         setStreamingDeltaSnapshot(null);
         setStreamingRun(null);
         if (keepActiveState) {
-          if (stillActive) {
+          if (stillActive && probeSnapshotId >= (snapshots.settled.get(cleanId) ?? 0)) {
+            snapshots.settled.set(cleanId, probeSnapshotId);
             if (stillActive.pendingApproval) {
               upsertApproval(toPendingRuntimeApproval(stillActive.runId, cleanId, stillActive.pendingApproval));
             } else {

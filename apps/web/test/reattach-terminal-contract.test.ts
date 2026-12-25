@@ -82,6 +82,7 @@ function makeSession(sessionId: string): PersistentChatSession {
 function createHarness(connectionMode: ConnectionRuntimeMode, sessionId: string, queuedText?: string) {
   let sessionsState: PersistentChatSession[] = [makeSession(sessionId)];
   let approvalMap: NativeApprovalMap = {};
+  const pendingApprovalsList: PendingRuntimeApproval[] = [];
   let streamingRunState: ActiveStreamingRun | null = null;
   const queuedItem: QueuedFollowUpItem | null = queuedText
     ? { id: 'q-1', sessionId, text: queuedText, createdAt: '2026-12-23T00:01:00Z' }
@@ -111,9 +112,10 @@ function createHarness(connectionMode: ConnectionRuntimeMode, sessionId: string,
     clearQuotes: vi.fn(),
     clearImageAttachments: vi.fn(),
     pendingApproval: null,
-    pendingApprovals: [],
+    pendingApprovals: pendingApprovalsList,
     setPendingApprovals: (updater) => {
       approvalMap = typeof updater === 'function' ? updater(approvalMap) : updater;
+      pendingApprovalsList.splice(0, pendingApprovalsList.length, ...listNativeApprovals(approvalMap));
     },
     setActivePageState: vi.fn(),
     setSessions: (updater) => {
@@ -147,15 +149,18 @@ function createHarness(connectionMode: ConnectionRuntimeMode, sessionId: string,
   };
 
   let reattach!: (sid: string) => Promise<boolean>;
+  let resolvePendingApproval!: (approved: boolean, allowInSession?: boolean, targetApprovalId?: string) => Promise<void>;
   function Harness() {
     const actions = useProductRunActions(deps);
     reattach = actions.reattachActiveSessionRun;
+    resolvePendingApproval = actions.resolvePendingApproval;
     return null;
   }
   renderToStaticMarkup(createElement(Harness));
 
   return {
     reattach,
+    resolvePendingApproval,
     deps,
     pushToast,
     sendPromptMock,
@@ -634,6 +639,76 @@ describe('reattachActiveSessionRun server-confirmed terminal contract', () => {
     expect(h.deps.streamingRunRef.current).toBeNull();
     expect(h.sendPromptMock).not.toHaveBeenCalled();
     expect(h.getQueued()).toEqual([expect.objectContaining({ id: 'q-1', paused: true })]);
+  });
+
+  it.each([true, false])('does not resurrect approval resolved locally (approved=%s) while disconnect confirmation probe is in flight', async (approved) => {
+    installMockWindow('4390');
+    let activeCalls = 0;
+    let releaseFinallyProbe!: (res: Response) => void;
+    let resolveFinallyProbeStarted!: () => void;
+    const finallyProbeStarted = new Promise<void>((r) => { resolveFinallyProbeStarted = r; });
+    const runDescriptor = (pendingApproval: Record<string, unknown> | null) => Response.json({
+      ok: true,
+      runs: [{
+        runId: 'run-fence-1',
+        sessionId: 'sess-fence-1',
+        startedAt: '2026-12-23T00:00:10Z',
+        finished: false,
+        lastSeq: activeCalls,
+        pendingApproval,
+      }],
+    });
+    const appr1 = { approvalId: 'appr-fence-1', toolCallId: 'tc-f1', toolName: 'exec_shell', code: 'shell', reason: 'Run command', risk: 'high' };
+    const appr2 = { approvalId: 'appr-fence-2', toolCallId: 'tc-f2', toolName: 'edit_file', code: 'write', reason: 'Edit file', risk: 'medium' };
+
+    let seenAppr2: PendingRuntimeApproval | null = null;
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/v1/product/bootstrap')) return Response.json({ ok: true, sessions: [], memory: {}, skills: [], settings: {} });
+      if (url.includes('/v1/approvals/')) return Response.json({ ok: true });
+      if (url.includes('/v1/runs/run-fence-1/events')) return makeSseResponse([], 'run-fence-1');
+      if (url.includes('/v1/runs/active')) {
+        activeCalls += 1;
+        if (activeCalls === 1) return runDescriptor(appr1);
+        if (activeCalls === 2) {
+          resolveFinallyProbeStarted();
+          return new Promise<Response>((resolve) => { releaseFinallyProbe = resolve; });
+        }
+        if (activeCalls === 3) return runDescriptor(appr2);
+        seenAppr2 = h.getPendingApproval();
+        return runDescriptor(null);
+      }
+      return Response.json({ ok: false }, { status: 404 });
+    }));
+    expect((await fetchProductBootstrap()).connectionMode).toBe('server-hub');
+
+    vi.useFakeTimers();
+    const h = createHarness('server-hub', 'sess-fence-1');
+    const reattachPromise = h.reattach('sess-fence-1');
+    await vi.runAllTimersAsync();
+    await finallyProbeStarted;
+    expect(h.getPendingApproval()).toMatchObject({ approvalId: 'appr-fence-1', runId: 'run-fence-1' });
+
+    // User resolves the approval while the disconnect confirmation probe is still in flight.
+    await h.resolvePendingApproval(approved, false, 'appr-fence-1');
+    expect(h.getPendingApproval()).toBeNull();
+
+    // Stale confirmation probe returns with appr-fence-1: must NOT resurrect the resolved approval,
+    // while still releasing streamingRunRef and surfacing the disconnect toast.
+    releaseFinallyProbe(runDescriptor(appr1));
+    expect(await reattachPromise).toBe(true);
+    expect(h.getPendingApproval()).toBeNull();
+    expect(h.deps.streamingRunRef.current).toBeNull();
+    expect(h.getStreamingRun()).toBeNull();
+    expect(h.pushToast).toHaveBeenCalledTimes(1);
+
+    // Subsequent reattach obtains a newer snapshotId and displays appr-fence-2, then unstale null clears it.
+    const nextPromise = h.reattach('sess-fence-1');
+    await vi.runAllTimersAsync();
+    expect(await nextPromise).toBe(true);
+    expect(activeCalls).toBe(4);
+    expect(seenAppr2).toMatchObject({ approvalId: 'appr-fence-2', runId: 'run-fence-1' });
+    expect(h.getPendingApproval()).toBeNull();
   });
 
   it('leaves browser-local mode unaffected', async () => {
