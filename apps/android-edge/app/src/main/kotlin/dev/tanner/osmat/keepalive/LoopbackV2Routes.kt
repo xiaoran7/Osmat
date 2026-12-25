@@ -558,6 +558,18 @@ internal class LoopbackV2Routes(
                 return true
             }
 
+            AgentHubGatewayClient.isDesktopStream(method, path) -> {
+                val desktopPath = AgentHubGatewayClient.normalizeRemoteV3Path(path)
+                if (desktopPath == null || !AgentHubGatewayClient.isDesktopStream(method, desktopPath)) {
+                    respond(400, """{"ok":false,"error":"INVALID_REMOTE_PATH"}""")
+                    return true
+                }
+                sock.soTimeout = 0
+                sock.tcpNoDelay = true
+                agentHubClient.proxySseStream(req.rawQuery, null, output, loopbackHost, boundPort, desktopPath)
+                return true
+            }
+
             path.startsWith("/v3/remote/") -> {
                 val normalizedPath = AgentHubGatewayClient.normalizeRemoteV3Path(path)
                 if (normalizedPath == null) {

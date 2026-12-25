@@ -46,7 +46,7 @@ internal object OnDeviceAgentHelpers {
     )
 
     private val HIGH_RISK_SHELL_RE = Regex(
-        """(?:\brm\s+-[a-z]*(?:r[a-z]*f|f[a-z]*r)\b|\bdd\s+[^\n]*\bof=|\bdd\s+|\bmkfs(?:\.[a-z0-9]+)?\b|\breboot\b|\bpoweroff\b|\bshutdown\b|\bpm\s+uninstall\b|\bam\s+force-stop\b|\bchmod\s+-R\s+777\b|\bgit\s+(?:push\s+--force|reset\s+--hard|clean\s+-[a-z]*f)\b|(?:curl|wget)[^\n|]*\|\s*(?:sh|bash|ash|zsh)\b)""",
+        """(?:\brm\s+-[a-z]*(?:r[a-z]*f|f[a-z]*r)\b|\bdd\s+[^\n]*\bof=|\bdd\s+|\bmkfs(?:\.[a-z0-9]+)?\b|\breboot\b|\bpoweroff\b|\bshutdown\b|\bpm\s+uninstall\b|\bam\s+force-stop\b|\bchmod\s+-R\s+777\b|\bgit\s+(?:push\s+--force|reset\s+--hard|clean\s+-[a-z]*f)\b|(?:curl|wget)[^\n|]*\|\s*(?:sh|bash|ash|zsh)\b|\bsettings\s+(?:-\S+\s+\S+\s+)*(?:put|delete|reset)\b|\bdevice_config\s+(?:put|delete|reset)\b|\bcmd\s+(?!package\s+(?:resolve-activity|list|path|dump)(?:\s|$))\S+)""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -371,7 +371,12 @@ internal object OnDeviceAgentHelpers {
         val policy = permissionPolicy.trim().lowercase(Locale.US).ifEmpty { "auto" }
         if (policy == "full" || policy == "bypass") return null
         val cmd = if (toolName == "exec_shell" || toolName == "termux_exec") args["command"].strOrNull().orEmpty() else ""
-        if (cmd.isNotBlank() && HIGH_RISK_SHELL_RE.containsMatchIn(cmd)) {
+        val isShizukuShell = toolName == "exec_shell" &&
+            args["engine"].strOrNull()?.trim()?.lowercase(Locale.US) == EmbeddedPosixShell.ENGINE_SHIZUKU_SHELL
+        val mutatingShizuku = isShizukuShell && cmd.isNotBlank() && runCatching {
+            !EmbeddedPosixShell.isReadOnlyShizukuTokens(EmbeddedPosixShell.tokenizeAllowlistedShizukuCommand(cmd))
+        }.getOrDefault(false)
+        if (cmd.isNotBlank() && (HIGH_RISK_SHELL_RE.containsMatchIn(cmd) || mutatingShizuku)) {
             return ToolApprovalRequirement("HIGH_RISK_SHELL_APPROVAL", "high", "高危终端命令需手动确认：${cmd.trim().take(140)}")
         }
         if (toolName in sessionAllowedTools) return null
