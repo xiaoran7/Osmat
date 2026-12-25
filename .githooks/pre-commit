@@ -4,3 +4,25 @@ set -eu
 npm run check:lines
 npm run check:css
 npm run check:versions
+
+STAGED_RUST_FILES=$(git diff --cached --name-only --diff-filter=ACM -- 'apps/desktop-win/' | grep '\.rs$' || true)
+if [ -n "$STAGED_RUST_FILES" ]; then
+  if command -v rustfmt >/dev/null 2>&1; then
+    FMT_FAILED=0
+    while IFS= read -r rs_file; do
+      [ -n "$rs_file" ] || continue
+      if ! rustfmt --edition 2021 --check "$rs_file"; then
+        FMT_FAILED=1
+      fi
+    done <<EOF
+$STAGED_RUST_FILES
+EOF
+    if [ "$FMT_FAILED" -ne 0 ]; then
+      echo "[FAIL] Unformatted Rust files detected under apps/desktop-win/." >&2
+      echo "       Run: cd apps/desktop-win && npm run fmt:rust" >&2
+      exit 1
+    fi
+  else
+    echo "[WARN] rustfmt not found in PATH; skipping Rust format check." >&2
+  fi
+fi

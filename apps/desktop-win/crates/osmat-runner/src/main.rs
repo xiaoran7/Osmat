@@ -54,9 +54,12 @@ fn main() -> ExitCode {
         "launch-spec" => {
             let osmat_dir = osmat_runner_home_dir();
             let legacy_dir = legacy_agenthub_home_dir();
-            let exe_dir = env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
-            let bin = discover_osmat_runner_binary_full(exe_dir.as_deref(), &osmat_dir, &legacy_dir)
-                .unwrap_or_else(|| osmat_dir.join("osmat-runner.exe"));
+            let exe_dir = env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(PathBuf::from));
+            let bin =
+                discover_osmat_runner_binary_full(exe_dir.as_deref(), &osmat_dir, &legacy_dir)
+                    .unwrap_or_else(|| osmat_dir.join("osmat-runner.exe"));
             let ws_arg: Vec<PathBuf> = env::args().skip(2).map(PathBuf::from).collect();
             let spec = build_unified_runner_launch_spec(
                 &bin,
@@ -69,7 +72,8 @@ fn main() -> ExitCode {
         "system-status" => print_json(&collect_system_snapshot()),
         "remote-control-status" => print_json(&collect_remote_control_status()),
         "discover" => {
-            let report = discover_local_agent_providers(&default_user_home_dir(), &osmat_home_root());
+            let report =
+                discover_local_agent_providers(&default_user_home_dir(), &osmat_home_root());
             print_json(&report)
         }
         "migrate-legacy" => {

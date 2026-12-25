@@ -1,8 +1,8 @@
 // Author: Tanner
 // Osmat v2.4.4 — Lightweight Tauri v2 + WebView2 Host (Single-Instance Wakeup, Hub Auto-Boot, SW_SHOWNORMAL Reveal)
 
-mod dictation;
 mod desktop_actions;
+mod dictation;
 mod file_links;
 pub mod host_runtime;
 pub mod hub_auth;
@@ -19,14 +19,13 @@ pub mod window_theme;
 pub use tray_and_selftest::SelfTestBenchmarkReport;
 
 use host_runtime::{
-    cached_verify_floor_job, ensure_local_hub_online, osmat_local_data_dir,
-    stop_managed_hub_child, LocalHubBootStatus,
+    cached_verify_floor_job, ensure_local_hub_online, osmat_local_data_dir, stop_managed_hub_child,
+    LocalHubBootStatus,
 };
-use single_instance::{
-    load_or_create_instance_token, notify_single_instance_handoff_failed,
-    register_active_single_instance_server, send_single_instance_command_with_ack_retry,
-    should_notify_handoff_failure, shutdown_active_single_instance_server, SingleInstanceServer,
-    SINGLE_INSTANCE_PORT,
+use osmat_win_driver::{
+    build_doctor_report, capture_window_printwindow, init_per_monitor_dpi_v2, inspect_window_uia,
+    list_desktop_windows, DesktopHostDoctorReport, DesktopPrintWindowResult,
+    DesktopUiaInspectionResult, FloorJobVerificationResult, LiveDesktopWindowInfo,
 };
 use runner_runtime::{
     ensure_osmat_runner_online_if_enabled, get_launch_at_login, get_osmat_runner_status,
@@ -34,11 +33,11 @@ use runner_runtime::{
     stop_managed_runner, stop_osmat_runner_interactive, takeover_legacy_runner,
     LegacyMigrationOutcome, OsmatRunnerStatus, RunnerActionOutcome,
 };
-use tray_and_selftest::{parse_launch_options, setup_tray_icon, spawn_self_test_runner};
-use osmat_win_driver::{
-    build_doctor_report, capture_window_printwindow, init_per_monitor_dpi_v2, inspect_window_uia,
-    list_desktop_windows, DesktopHostDoctorReport, DesktopPrintWindowResult,
-    DesktopUiaInspectionResult, FloorJobVerificationResult, LiveDesktopWindowInfo,
+use single_instance::{
+    load_or_create_instance_token, notify_single_instance_handoff_failed,
+    register_active_single_instance_server, send_single_instance_command_with_ack_retry,
+    should_notify_handoff_failure, shutdown_active_single_instance_server, SingleInstanceServer,
+    SINGLE_INSTANCE_PORT,
 };
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
@@ -47,12 +46,12 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tray_and_selftest::{parse_launch_options, setup_tray_icon, spawn_self_test_runner};
 use win32_shell::{
     allow_host_set_foreground, clear_caption_hit_rects, force_reveal_and_focus_hwnd_raw,
     get_zoom_factor, install_window_shell_hooks_raw, sanitize_zoom_factor, set_caption_hit_rects,
     set_zoom_factor, CssRect,
 };
-use window_theme::{init_theme_preference, initial_window_bg_color};
 use window_events::{
     emit_window_zoom_event, handle_main_window_metric_event, notify_maximized_state_if_changed,
     reset_emitted_maximized_state, resolve_toggled_maximized_state,
@@ -60,6 +59,7 @@ use window_events::{
 use window_lifecycle::{
     write_recovery_crash_log, ExistingWindowAction, FALLBACK_UNCLOAK_TIMEOUT_MS,
 };
+use window_theme::{init_theme_preference, initial_window_bg_color};
 
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static QUIT_CLEANUP_STARTED: AtomicBool = AtomicBool::new(false);
@@ -142,7 +142,9 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
     if QUIT_REQUESTED.load(Ordering::SeqCst) {
         return Ok(false);
     }
-    let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = window_create_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if QUIT_REQUESTED.load(Ordering::SeqCst) {
         return Ok(false);
     }
@@ -164,16 +166,23 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
     let saved_placement = window_state::load_saved_window_placement();
     let init_script = format!("window.__OSMAT_WINDOW_GEN__ = {gen};");
     let build_once = || {
-        let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-            .title("Osmat")
-            .disable_drag_drop_handler()
-            .decorations(false)
-            .inner_size(window_state::DEFAULT_INNER_WIDTH, window_state::DEFAULT_INNER_HEIGHT)
-            .min_inner_size(window_state::MIN_INNER_WIDTH, window_state::MIN_INNER_HEIGHT)
-            .visible(false)
-            .focused(activate_focus)
-            .background_color(initial_bg)
-            .initialization_script(&init_script);
+        let mut builder =
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                .title("Osmat")
+                .disable_drag_drop_handler()
+                .decorations(false)
+                .inner_size(
+                    window_state::DEFAULT_INNER_WIDTH,
+                    window_state::DEFAULT_INNER_HEIGHT,
+                )
+                .min_inner_size(
+                    window_state::MIN_INNER_WIDTH,
+                    window_state::MIN_INNER_HEIGHT,
+                )
+                .visible(false)
+                .focused(activate_focus)
+                .background_color(initial_bg)
+                .initialization_script(&init_script);
         if saved_placement.is_none() {
             builder = builder.center();
         }
@@ -238,11 +247,16 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
     let fallback_handle = app.clone();
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(FALLBACK_UNCLOAK_TIMEOUT_MS));
-        let _g = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _g = window_create_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !QUIT_REQUESTED.load(Ordering::SeqCst) {
             if let Some(claim) = window_lifecycle::claim_initial_reveal(Some(gen)) {
-                let _ =
-                    uncloak_and_reveal_main(&fallback_handle, claim.generation, claim.activate_focus);
+                let _ = uncloak_and_reveal_main(
+                    &fallback_handle,
+                    claim.generation,
+                    claim.activate_focus,
+                );
             }
         }
     });
@@ -261,14 +275,17 @@ pub fn release_main_webview(app: &AppHandle) -> bool {
         spawn_release_main_webview(app.clone());
         return true;
     }
-    let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = window_create_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     window_lifecycle::on_release_window();
     reset_emitted_maximized_state();
     clear_caption_hit_rects();
     if let Some(win) = app.get_webview_window("main") {
         window_state::capture_and_persist_window_placement(&win);
         window_state::set_pending_restore_maximized(false);
-        let _ = window_state::request_pre_release_flush(&win, window_state::PRE_RELEASE_FLUSH_TIMEOUT);
+        let _ =
+            window_state::request_pre_release_flush(&win, window_state::PRE_RELEASE_FLUSH_TIMEOUT);
         let destroy_token = window_lifecycle::begin_main_window_destroy();
         if win.destroy().is_ok() {
             let _ = window_lifecycle::wait_for_main_window_destroyed(
@@ -293,7 +310,9 @@ async fn osmat_first_frame_ready(
     window_gen: Option<u64>,
 ) -> Result<u64, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = window_create_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let next = seq.unwrap_or_else(|| FIRST_FRAME_SEQ.fetch_add(1, Ordering::SeqCst) + 1);
         FIRST_FRAME_SEQ.store(next, Ordering::SeqCst);
         if !QUIT_REQUESTED.load(Ordering::SeqCst) {
@@ -350,7 +369,11 @@ fn osmat_window_is_maximized(app: AppHandle) -> bool {
 fn osmat_window_toggle_maximize(app: AppHandle) -> bool {
     if let Some(win) = app.get_webview_window("main") {
         let maximized = win.is_maximized().unwrap_or(false);
-        let toggle_res = if maximized { win.unmaximize() } else { win.maximize() };
+        let toggle_res = if maximized {
+            win.unmaximize()
+        } else {
+            win.maximize()
+        };
         let actual = resolve_toggled_maximized_state(maximized, toggle_res, win.is_maximized());
         notify_maximized_state_if_changed(&win, actual);
         return actual;

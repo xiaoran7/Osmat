@@ -314,6 +314,12 @@ impl WindowDestroyGate {
     }
 }
 
+impl Default for WindowDestroyGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn main_window_destroy_gate() -> &'static WindowDestroyGate {
     static GATE: OnceLock<WindowDestroyGate> = OnceLock::new();
     GATE.get_or_init(WindowDestroyGate::new)
@@ -451,7 +457,11 @@ mod tests {
             "OSMAT_ACK 4294967295\n",
             "OSMAT_ACK 999999999999\n",
         ] {
-            assert_eq!(parse_single_instance_ack(invalid), None, "should reject {invalid:?}");
+            assert_eq!(
+                parse_single_instance_ack(invalid),
+                None,
+                "should reject {invalid:?}"
+            );
         }
     }
 
@@ -470,7 +480,10 @@ mod tests {
                 activate_focus: true,
             })
         );
-        assert_eq!(machine.state(), WindowRevealState::Revealed { generation: gen1 });
+        assert_eq!(
+            machine.state(),
+            WindowRevealState::Revealed { generation: gen1 }
+        );
         assert_eq!(machine.claim_initial_reveal(Some(gen1)), None);
         assert_eq!(machine.claim_initial_reveal(None), None);
 
@@ -488,7 +501,7 @@ mod tests {
         assert_eq!(machine.claim_initial_reveal(None), None);
 
         assert_eq!(FALLBACK_UNCLOAK_TIMEOUT_MS, 1200);
-        assert!(FALLBACK_UNCLOAK_TIMEOUT_MS < 1500);
+        const { assert!(FALLBACK_UNCLOAK_TIMEOUT_MS < 1500) };
     }
 
     #[test]

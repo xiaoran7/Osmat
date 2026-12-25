@@ -262,7 +262,11 @@ fn auto_ensure_state_machine_aborts_when_manual_stop_arrives_during_status_probe
                     MockStatus {
                         binary_found: true,
                         running: probed_running,
-                        state: if probed_running { "managed_running" } else { "stopped" },
+                        state: if probed_running {
+                            "managed_running"
+                        } else {
+                            "stopped"
+                        },
                     }
                 } else {
                     MockStatus {
@@ -294,10 +298,22 @@ fn auto_ensure_state_machine_aborts_when_manual_stop_arrives_during_status_probe
         assert_eq!(action, AutoEnsureAction::Skipped);
         assert_eq!(status.state, "stopped");
         assert!(!status.running);
-        assert_eq!(arm_calls, 0, "auto-ensure must not arm watchdog after concurrent stop");
-        assert_eq!(start_calls, 0, "auto-ensure must not start runner after concurrent stop");
-        assert!(stop_requested.load(Ordering::SeqCst), "auto path must never clear manual stop");
-        assert!(!watchdog_armed.load(Ordering::SeqCst), "watchdog must remain disarmed");
+        assert_eq!(
+            arm_calls, 0,
+            "auto-ensure must not arm watchdog after concurrent stop"
+        );
+        assert_eq!(
+            start_calls, 0,
+            "auto-ensure must not start runner after concurrent stop"
+        );
+        assert!(
+            stop_requested.load(Ordering::SeqCst),
+            "auto path must never clear manual stop"
+        );
+        assert!(
+            !watchdog_armed.load(Ordering::SeqCst),
+            "watchdog must remain disarmed"
+        );
     }
 
     // Automatic arming helper must never clear `stop_requested` even if invoked directly
@@ -425,7 +441,10 @@ fn watchdog_starting_grace_allows_brief_startup_but_reaps_permanently_stuck_pid(
             "expired starting grace must fall through to probe failure"
         );
         let reached_threshold = wd.record_managed_probe_failure();
-        assert_eq!(reached_threshold, step + 1 == MANAGED_PROBE_FAILURE_THRESHOLD);
+        assert_eq!(
+            reached_threshold,
+            step + 1 == MANAGED_PROBE_FAILURE_THRESHOLD
+        );
     }
 
     // Lock-held confirm still observing `starting` for the same PID must NOT suppress reap

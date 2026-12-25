@@ -1,7 +1,9 @@
 // Author: Tanner
 // Osmat v2.6.5 — Per-Launch Hub Auth Token, Graceful WAL Shutdown, Watchdog, Driver Lookup & Desktop Notifications
 
-use crate::host_runtime::{ensure_local_hub_online, generate_csprng_hex_token, is_local_hub_healthy};
+use crate::host_runtime::{
+    ensure_local_hub_online, generate_csprng_hex_token, is_local_hub_healthy,
+};
 use crate::power_wake::{global_wake, PowerWakeSignal};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -20,7 +22,9 @@ pub fn local_hub_api_token() -> &'static str {
 
 pub fn local_hub_shutdown_token() -> &'static str {
     static SHUTDOWN_TOKEN: OnceLock<String> = OnceLock::new();
-    SHUTDOWN_TOKEN.get_or_init(generate_csprng_hex_token).as_str()
+    SHUTDOWN_TOKEN
+        .get_or_init(generate_csprng_hex_token)
+        .as_str()
 }
 
 fn http_status_is_200(raw: &[u8]) -> bool {
@@ -213,7 +217,9 @@ mod tests {
             let mut req_buf = [0u8; 1024];
             let n = conn.read(&mut req_buf).unwrap_or(0);
             let req = String::from_utf8_lossy(&req_buf[..n]).to_string();
-            let resp = if req.contains("X-Osmat-Token: api123") && req.contains("X-Osmat-Shutdown-Token: shut456") {
+            let resp = if req.contains("X-Osmat-Token: api123")
+                && req.contains("X-Osmat-Shutdown-Token: shut456")
+            {
                 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
             } else {
                 "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"

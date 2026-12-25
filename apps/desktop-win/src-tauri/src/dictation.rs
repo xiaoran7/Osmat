@@ -42,7 +42,7 @@ pub(crate) fn osmat_start_dictation(
     std::thread::spawn(move || {
         let emit = |phase: &str, text: &str| {
             let detail = json!({ "id": id, "phase": phase, "text": text });
-            let _ = window.eval(&format!(
+            let _ = window.eval(format!(
                 "window.dispatchEvent(new CustomEvent('osmat-dictation',{{detail:{detail}}}))"
             ));
         };

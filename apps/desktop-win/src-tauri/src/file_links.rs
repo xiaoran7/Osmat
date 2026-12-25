@@ -421,10 +421,7 @@ mod tests {
     fn unique_test_dir(tag: &str) -> PathBuf {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "osmat-file-links-{tag}-{}-{n}",
-            std::process::id()
-        ))
+        std::env::temp_dir().join(format!("osmat-file-links-{tag}-{}-{n}", std::process::id()))
     }
 
     #[test]
@@ -525,10 +522,7 @@ mod tests {
         let existing = dir.join("existing.html");
         fs::write(&existing, b"keep-me").expect("write existing");
         assert!(!is_same_file(&src, &existing));
-        assert_eq!(
-            copy_saved_file(&src, &existing, true),
-            Err("save".into())
-        );
+        assert_eq!(copy_saved_file(&src, &existing, true), Err("save".into()));
         assert_eq!(fs::read(&existing).expect("read existing"), b"keep-me");
 
         // Copying to a non-existent target reports false for is_same_file and creates the file.
@@ -555,7 +549,10 @@ mod tests {
             assert!(!cs_lower.exists());
             assert!(!is_same_file(&cs_src, &cs_lower));
             assert_eq!(copy_saved_file(&cs_src, &cs_lower, false), Ok(()));
-            assert_eq!(fs::read(&cs_lower).expect("read cs target"), b"<html>case</html>");
+            assert_eq!(
+                fs::read(&cs_lower).expect("read cs target"),
+                b"<html>case</html>"
+            );
             assert!(!is_same_file(&cs_src, &cs_lower));
         }
 

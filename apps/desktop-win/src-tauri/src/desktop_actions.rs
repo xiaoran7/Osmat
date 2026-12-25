@@ -246,7 +246,11 @@ pub(crate) const MAX_RECENT_BMP_CAPTURES: usize = 16;
 const RUN_REG_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_REG_VALUE_NAME: &str = "OsmatDesktop";
 
-pub(crate) fn prune_recent_bmp_captures(captures_dir: &Path, keep_path: Option<&Path>, max_files: usize) {
+pub(crate) fn prune_recent_bmp_captures(
+    captures_dir: &Path,
+    keep_path: Option<&Path>,
+    max_files: usize,
+) {
     let Ok(entries) = fs::read_dir(captures_dir) else {
         return;
     };
@@ -291,12 +295,14 @@ pub fn format_launch_at_login_command(exe_path: &Path) -> String {
 
 #[cfg(any(windows, test))]
 fn decode_reg_sz_utf16(bytes: &[u8]) -> Option<String> {
-    if bytes.len() < 2 || bytes.len() % 2 != 0 {
+    if bytes.len() < 2 || !bytes.len().is_multiple_of(2) {
         return None;
     }
     let mut units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_le_bytes(*chunk))
         .collect();
     if let Some(nul_pos) = units.iter().position(|&unit| unit == 0) {
         units.truncate(nul_pos);
@@ -436,7 +442,9 @@ pub fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
             )
         };
         if open_res.is_err() {
-            return Err(format!("Failed to open or create HKCU Run key: {open_res:?}"));
+            return Err(format!(
+                "Failed to open or create HKCU Run key: {open_res:?}"
+            ));
         }
         let cmd_str = format_launch_at_login_command(&exe);
         let wide = to_wide_null(&cmd_str);
@@ -447,7 +455,13 @@ pub fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
             )
         };
         let res = unsafe {
-            RegSetValueExW(hkey, PCWSTR(value_name.as_ptr()), Some(0), REG_SZ, Some(bytes))
+            RegSetValueExW(
+                hkey,
+                PCWSTR(value_name.as_ptr()),
+                Some(0),
+                REG_SZ,
+                Some(bytes),
+            )
         };
         unsafe {
             let _ = RegCloseKey(hkey);
@@ -599,15 +613,27 @@ mod tests {
         let missing_exe = dir.join("removed.exe");
 
         let valid_cmd = format_launch_at_login_command(&existing_exe);
-        assert_eq!(parse_launch_at_login_exe(&valid_cmd), Some(existing_exe.clone()));
-        assert!(is_valid_launch_at_login_entry(true, &encode_utf16_le_nul(&valid_cmd)));
+        assert_eq!(
+            parse_launch_at_login_exe(&valid_cmd),
+            Some(existing_exe.clone())
+        );
+        assert!(is_valid_launch_at_login_entry(
+            true,
+            &encode_utf16_le_nul(&valid_cmd)
+        ));
         // Non-REG_SZ type must be rejected even when the binary exists.
-        assert!(!is_valid_launch_at_login_entry(false, &encode_utf16_le_nul(&valid_cmd)));
+        assert!(!is_valid_launch_at_login_entry(
+            false,
+            &encode_utf16_le_nul(&valid_cmd)
+        ));
 
         // Relocated or deleted portable binary must report disabled.
         let missing_cmd = format_launch_at_login_command(&missing_exe);
         assert_eq!(parse_launch_at_login_exe(&missing_cmd), Some(missing_exe));
-        assert!(!is_valid_launch_at_login_entry(true, &encode_utf16_le_nul(&missing_cmd)));
+        assert!(!is_valid_launch_at_login_entry(
+            true,
+            &encode_utf16_le_nul(&missing_cmd)
+        ));
 
         // Malformed commands and invalid UTF-16 byte lengths must be rejected.
         for bad in [
@@ -617,7 +643,11 @@ mod tests {
             "\"C:\\Osmat\\osmat-desktop.exe\"",
             "\"C:\\Osmat\\osmat-desktop.exe\" --other",
         ] {
-            assert_eq!(parse_launch_at_login_exe(bad), None, "should reject {bad:?}");
+            assert_eq!(
+                parse_launch_at_login_exe(bad),
+                None,
+                "should reject {bad:?}"
+            );
         }
         assert!(!is_valid_launch_at_login_entry(true, &[0u8; 3]));
 

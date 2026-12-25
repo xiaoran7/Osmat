@@ -7,10 +7,7 @@ use std::thread;
 
 #[test]
 fn placement_atomic_roundtrip_and_corrupt_fallback() {
-    let dir = std::env::temp_dir().join(format!(
-        "osmat-window-state-test-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("osmat-window-state-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let path = dir.join(WINDOW_STATE_FILENAME);
 
@@ -156,25 +153,47 @@ fn clamp_rescales_physical_size_across_dpi_downscale_and_upscale() {
         scale_factor: 0.1,
     };
     let clamped_extreme = clamp_placement_to_monitors(&extreme_saved, &[uhd_200]).expect("extreme");
-    assert_eq!((clamped_extreme.width, clamped_extreme.height), (3840, 2080));
+    assert_eq!(
+        (clamped_extreme.width, clamped_extreme.height),
+        (3840, 2080)
+    );
+}
+
+fn test_bounds(x: i32, y: i32, width: u32, height: u32, scale_factor: f64) -> MonitorWorkArea {
+    MonitorWorkArea {
+        x,
+        y,
+        width,
+        height,
+        scale_factor,
+    }
 }
 
 #[test]
 fn tracker_preserves_normal_bounds_when_maximized_and_ignores_minimized() {
     let mut tracker = PlacementTracker::default();
     let normal = tracker
-        .update(120, 90, 1320, 860, false, false, 1.0)
+        .update(test_bounds(120, 90, 1320, 860, 1.0), false, false)
         .expect("normal");
     assert!(!normal.maximized);
 
     let maxed = tracker
-        .update(0, 0, 1920, 1040, true, false, 1.0)
+        .update(test_bounds(0, 0, 1920, 1040, 1.0), true, false)
         .expect("maximized");
     assert!(maxed.maximized);
-    assert_eq!((maxed.x, maxed.y, maxed.width, maxed.height), (120, 90, 1320, 860));
+    assert_eq!(
+        (maxed.x, maxed.y, maxed.width, maxed.height),
+        (120, 90, 1320, 860)
+    );
 
-    assert_eq!(tracker.update(-32000, -32000, 160, 28, false, true, 1.0), None);
-    assert_eq!(tracker.update(0, 0, 0, 0, false, false, 1.0), None);
+    assert_eq!(
+        tracker.update(test_bounds(-32000, -32000, 160, 28, 1.0), false, true),
+        None
+    );
+    assert_eq!(
+        tracker.update(test_bounds(0, 0, 0, 0, 1.0), false, false),
+        None
+    );
     assert_eq!(tracker.current, Some(maxed));
 }
 
@@ -182,10 +201,10 @@ fn tracker_preserves_normal_bounds_when_maximized_and_ignores_minimized() {
 fn tracker_rescales_and_reanchors_maximized_window_on_monitor_or_dpi_change() {
     let mut tracker = PlacementTracker::default();
     tracker
-        .update(120, 90, 1280, 820, false, false, 1.0)
+        .update(test_bounds(120, 90, 1280, 820, 1.0), false, false)
         .expect("normal");
     let same = tracker
-        .update(0, 0, 1920, 1040, true, false, 1.0)
+        .update(test_bounds(0, 0, 1920, 1040, 1.0), true, false)
         .expect("same monitor max");
     assert_eq!(
         (same.x, same.y, same.width, same.height, same.scale_factor),
@@ -193,7 +212,7 @@ fn tracker_rescales_and_reanchors_maximized_window_on_monitor_or_dpi_change() {
     );
 
     let moved_200 = tracker
-        .update(1920, 0, 3840, 2080, true, false, 2.0)
+        .update(test_bounds(1920, 0, 3840, 2080, 2.0), true, false)
         .expect("move to 200% monitor");
     assert!(moved_200.maximized);
     assert_eq!(moved_200.width, 2560);
@@ -203,7 +222,7 @@ fn tracker_rescales_and_reanchors_maximized_window_on_monitor_or_dpi_change() {
     assert!(moved_200.y >= 0 && moved_200.y + moved_200.height as i32 <= 2080);
 
     let moved_back = tracker
-        .update(0, 0, 1920, 1040, true, false, 1.0)
+        .update(test_bounds(0, 0, 1920, 1040, 1.0), true, false)
         .expect("move back to 100% monitor");
     assert!(moved_back.maximized);
     assert_eq!(moved_back.width, 1280);
@@ -213,14 +232,21 @@ fn tracker_rescales_and_reanchors_maximized_window_on_monitor_or_dpi_change() {
     assert!(moved_back.y >= 0 && moved_back.y + moved_back.height as i32 <= 1040);
 
     let same_dpi_other = tracker
-        .update(-1920, 0, 1920, 1040, true, false, 1.0)
+        .update(test_bounds(-1920, 0, 1920, 1040, 1.0), true, false)
         .expect("move to left 100% monitor");
     assert!(same_dpi_other.maximized);
-    assert_eq!((same_dpi_other.width, same_dpi_other.height, same_dpi_other.scale_factor), (1280, 820, 1.0));
+    assert_eq!(
+        (
+            same_dpi_other.width,
+            same_dpi_other.height,
+            same_dpi_other.scale_factor
+        ),
+        (1280, 820, 1.0)
+    );
     assert!(same_dpi_other.x >= -1920 && same_dpi_other.x + same_dpi_other.width as i32 <= 0);
 
     let dpi_only = tracker
-        .update(-1920, 0, 2880, 1560, true, false, 1.5)
+        .update(test_bounds(-1920, 0, 2880, 1560, 1.5), true, false)
         .expect("same monitor dpi change");
     assert!(dpi_only.maximized);
     assert_eq!(dpi_only.width, 1920);
@@ -270,7 +296,7 @@ fn pending_restore_maximized_guards_events_until_ui_thread_maximize_finishes() {
         false
     ));
     if !should_skip_window_event_update(false, is_pending_restore_maximized(), false) {
-        let _ = tracker.update(120, 80, 1280, 820, false, false, 1.0);
+        let _ = tracker.update(test_bounds(120, 80, 1280, 820, 1.0), false, false);
     }
     assert_eq!(tracker.current, Some(saved.clone()));
 
@@ -281,7 +307,7 @@ fn pending_restore_maximized_guards_events_until_ui_thread_maximize_finishes() {
         true
     ));
     let after_max = tracker
-        .update(0, 0, 1920, 1040, true, false, 1.0)
+        .update(test_bounds(0, 0, 1920, 1040, 1.0), true, false)
         .expect("maximized update");
     assert!(after_max.maximized);
 
@@ -321,14 +347,14 @@ fn placement_guard_preserves_maximized_during_initial_setup_and_pending_restore(
     // While reveal has not maximized the window yet, non-maximized move/resize events are skipped.
     assert!(should_skip_window_event_update(false, true, false));
     if !should_skip_window_event_update(false, true, false) {
-        let _ = tracker.update(100, 60, 1280, 820, false, false, 1.25);
+        let _ = tracker.update(test_bounds(100, 60, 1280, 820, 1.25), false, false);
     }
     assert_eq!(tracker.current, Some(seeded.clone()));
 
     // Once reveal completes and pending_restore_maximized is cleared, normal updates record.
     assert!(!should_skip_window_event_update(false, false, false));
     let updated = tracker
-        .update(180, 110, 1400, 900, false, false, 1.25)
+        .update(test_bounds(180, 110, 1400, 900, 1.25), false, false)
         .expect("normal update after reveal");
     assert!(!updated.maximized);
     assert_eq!(
@@ -381,7 +407,10 @@ fn reveal_plan_covers_all_maximized_and_focus_pairs() {
 fn flush_gate_completes_on_matching_token_and_bounds_timeout() {
     let gate = Arc::new(PreReleaseFlushGate::new());
     let tok1 = gate.begin();
-    assert!(!gate.complete(tok1 + 99), "stale or future token must be rejected");
+    assert!(
+        !gate.complete(tok1 + 99),
+        "stale or future token must be rejected"
+    );
 
     let gate_bg = Arc::clone(&gate);
     let waiter = thread::spawn(move || gate_bg.wait_for(tok1, Duration::from_millis(250)));

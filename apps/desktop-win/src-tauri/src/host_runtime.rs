@@ -1,9 +1,7 @@
 // Author: Tanner
 // Osmat v2.4.4 — Hub FloorJobCage Lifecycle, /v1/health Readiness & Authenticated Single-Instance IPC
 
-use osmat_win_driver::{
-    verify_floor_job_kernel_reap, FloorJobCage, FloorJobVerificationResult,
-};
+use osmat_win_driver::{verify_floor_job_kernel_reap, FloorJobCage, FloorJobVerificationResult};
 use serde::Serialize;
 use std::env;
 use std::fs;
@@ -97,7 +95,11 @@ fn reap_registered_hub_child() {
 
 pub fn stop_managed_hub_child() {
     HUB_STOP_REQUESTED.store(true, Ordering::SeqCst);
-    let has_managed = managed_hub_child().lock().ok().map(|g| g.is_some()).unwrap_or(false);
+    let has_managed = managed_hub_child()
+        .lock()
+        .ok()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
     if has_managed {
         let token = crate::hub_auth::local_hub_api_token();
         let shutdown_token = crate::hub_auth::local_hub_shutdown_token();
@@ -163,7 +165,11 @@ pub(crate) fn discover_dev_hub_entry(start: &Path) -> Option<(PathBuf, PathBuf)>
     let mut cur = Some(start);
     for _ in 0..8 {
         let dir = cur?;
-        let candidate = dir.join("apps").join("server").join("dist").join("index.js");
+        let candidate = dir
+            .join("apps")
+            .join("server")
+            .join("dist")
+            .join("index.js");
         if candidate.is_file() {
             return Some((candidate, dir.to_path_buf()));
         }
@@ -175,8 +181,14 @@ pub(crate) fn discover_dev_hub_entry(start: &Path) -> Option<(PathBuf, PathBuf)>
 fn parse_node_version_supports_use_env_proxy(raw: &str) -> bool {
     let trimmed = raw.trim().trim_start_matches('v');
     let mut parts = trimmed.split('.');
-    let major = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-    let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let major = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
     major >= 24 || (major == 22 && minor >= 16)
 }
 
@@ -254,7 +266,11 @@ pub(crate) fn resolve_node_binary(exe_dir: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-fn push_unique_candidate(candidates: &mut Vec<(PathBuf, PathBuf)>, entry: PathBuf, work_dir: PathBuf) {
+fn push_unique_candidate(
+    candidates: &mut Vec<(PathBuf, PathBuf)>,
+    entry: PathBuf,
+    work_dir: PathBuf,
+) {
     if !candidates.iter().any(|(e, _)| e == &entry) {
         candidates.push((entry, work_dir));
     }
@@ -299,7 +315,15 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
     let _boot_guard = hub_boot_lock().lock().unwrap_or_else(|e| e.into_inner());
     let hub_token = crate::hub_auth::local_hub_api_token().to_string();
     if HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
-        return LocalHubBootStatus { ok: false, healthy: false, port: LOCAL_HUB_PORT, node_path: None, entry_path: None, api_token: None, error: Some("Hub stop requested".to_string()) };
+        return LocalHubBootStatus {
+            ok: false,
+            healthy: false,
+            port: LOCAL_HUB_PORT,
+            node_path: None,
+            entry_path: None,
+            api_token: None,
+            error: Some("Hub stop requested".to_string()),
+        };
     }
     if is_local_hub_healthy(1200) {
         if !crate::hub_auth::verify_local_hub_token_accepted(LOCAL_HUB_PORT, &hub_token, 800) {
@@ -320,7 +344,15 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
             };
         }
         crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
-        return LocalHubBootStatus { ok: true, healthy: true, port: LOCAL_HUB_PORT, node_path: None, entry_path: None, api_token: Some(hub_token), error: None };
+        return LocalHubBootStatus {
+            ok: true,
+            healthy: true,
+            port: LOCAL_HUB_PORT,
+            node_path: None,
+            entry_path: None,
+            api_token: Some(hub_token),
+            error: None,
+        };
     }
 
     let existing_alive = managed_hub_child()
@@ -333,19 +365,47 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
         while Instant::now() < wait_until && !HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
             if is_local_hub_healthy(400) {
                 crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
-                return LocalHubBootStatus { ok: true, healthy: true, port: LOCAL_HUB_PORT, node_path: None, entry_path: None, api_token: Some(hub_token), error: None };
+                return LocalHubBootStatus {
+                    ok: true,
+                    healthy: true,
+                    port: LOCAL_HUB_PORT,
+                    node_path: None,
+                    entry_path: None,
+                    api_token: Some(hub_token),
+                    error: None,
+                };
             }
             thread::sleep(Duration::from_millis(50));
         }
     }
     reap_registered_hub_child();
     if HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
-        return LocalHubBootStatus { ok: false, healthy: false, port: LOCAL_HUB_PORT, node_path: None, entry_path: None, api_token: None, error: Some("Hub stop requested".to_string()) };
+        return LocalHubBootStatus {
+            ok: false,
+            healthy: false,
+            port: LOCAL_HUB_PORT,
+            node_path: None,
+            entry_path: None,
+            api_token: None,
+            error: Some("Hub stop requested".to_string()),
+        };
     }
 
-    let exe_dir = env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
     let Some(node_bin) = resolve_node_binary(exe_dir.as_deref()) else {
-        return LocalHubBootStatus { ok: false, healthy: false, port: LOCAL_HUB_PORT, node_path: None, entry_path: None, api_token: None, error: Some("Node.js runtime not found on PATH or standard install locations".to_string()) };
+        return LocalHubBootStatus {
+            ok: false,
+            healthy: false,
+            port: LOCAL_HUB_PORT,
+            node_path: None,
+            entry_path: None,
+            api_token: None,
+            error: Some(
+                "Node.js runtime not found on PATH or standard install locations".to_string(),
+            ),
+        };
     };
 
     let data_root = osmat_local_data_dir();
@@ -354,7 +414,10 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
     if let Some(env_entry) = env::var_os("OSMAT_HUB_ENTRY") {
         let p = PathBuf::from(env_entry);
         if p.is_file() {
-            let wd = p.parent().map(PathBuf::from).unwrap_or_else(|| data_root.clone());
+            let wd = p
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| data_root.clone());
             push_unique_candidate(&mut candidates, p, wd);
         }
     }
@@ -380,10 +443,21 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
     }
 
     if candidates.is_empty() {
-        return LocalHubBootStatus { ok: false, healthy: false, port: LOCAL_HUB_PORT, node_path: Some(node_bin.display().to_string()), entry_path: None, api_token: None, error: Some("Bundled hub/osmat-hub.mjs not found alongside osmat-desktop.exe".to_string()) };
+        return LocalHubBootStatus {
+            ok: false,
+            healthy: false,
+            port: LOCAL_HUB_PORT,
+            node_path: Some(node_bin.display().to_string()),
+            entry_path: None,
+            api_token: None,
+            error: Some(
+                "Bundled hub/osmat-hub.mjs not found alongside osmat-desktop.exe".to_string(),
+            ),
+        };
     }
 
-    let runner_sidecar_bin = crate::runner_runtime::discover_osmat_runner_binary(exe_dir.as_deref());
+    let runner_sidecar_bin =
+        crate::runner_runtime::discover_osmat_runner_binary(exe_dir.as_deref());
     let runner_home_dir = osmat_runner::osmat_runner_home_dir();
     let win_driver_bin = crate::hub_auth::resolve_win_driver_binary(exe_dir.as_deref());
     let osmat_home_dir = env::var_os("OSMAT_HOME")
@@ -404,7 +478,15 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
     for (entry, work_dir) in candidates {
         if HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
             reap_registered_hub_child();
-            return LocalHubBootStatus { ok: false, healthy: false, port: LOCAL_HUB_PORT, node_path: Some(node_bin.display().to_string()), entry_path: Some(entry.display().to_string()), api_token: None, error: Some("Hub stop requested".to_string()) };
+            return LocalHubBootStatus {
+                ok: false,
+                healthy: false,
+                port: LOCAL_HUB_PORT,
+                node_path: Some(node_bin.display().to_string()),
+                entry_path: Some(entry.display().to_string()),
+                api_token: None,
+                error: Some("Hub stop requested".to_string()),
+            };
         }
         last_entry = Some(entry.display().to_string());
         let Ok(cage) = FloorJobCage::new() else {
@@ -422,7 +504,10 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
             .current_dir(&work_dir)
             .env("OSMAT_HOST_PID", &host_pid_str)
             .env("OSMAT_API_TOKEN", &hub_token)
-            .env("OSMAT_HOST_SHUTDOWN_TOKEN", crate::hub_auth::local_hub_shutdown_token())
+            .env(
+                "OSMAT_HOST_SHUTDOWN_TOKEN",
+                crate::hub_auth::local_hub_shutdown_token(),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr_cfg)
@@ -497,13 +582,11 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
         let tail = fs::read_to_string(&boot_log_path)
             .ok()
             .and_then(|s| summarize_hub_boot_log(&s));
-        last_err = tail.unwrap_or_else(|| "Local hub did not become healthy on :4390 within 8s".to_string());
+        last_err = tail
+            .unwrap_or_else(|| "Local hub did not become healthy on :4390 within 8s".to_string());
     }
 
-    if should_arm_hub_watchdog_after_failed_boot(
-        HUB_STOP_REQUESTED.load(Ordering::SeqCst),
-        false,
-    ) {
+    if should_arm_hub_watchdog_after_failed_boot(HUB_STOP_REQUESTED.load(Ordering::SeqCst), false) {
         crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
     }
 
@@ -514,7 +597,11 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
         node_path: Some(node_bin.display().to_string()),
         entry_path: last_entry,
         api_token: None,
-        error: Some(if last_err.is_empty() { "Local hub failed to start".to_string() } else { last_err }),
+        error: Some(if last_err.is_empty() {
+            "Local hub failed to start".to_string()
+        } else {
+            last_err
+        }),
     }
 }
 
@@ -545,7 +632,8 @@ mod tests {
         let foreign_200 = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"healthy\",\"service\":\"other-app\"}";
         assert!(!is_valid_osmat_health_http_response(foreign_200));
 
-        let non_200 = b"HTTP/1.1 503 Service Unavailable\r\n\r\n{\"ok\":false,\"service\":\"osmat-hub\"}";
+        let non_200 =
+            b"HTTP/1.1 503 Service Unavailable\r\n\r\n{\"ok\":false,\"service\":\"osmat-hub\"}";
         assert!(!is_valid_osmat_health_http_response(non_200));
     }
 

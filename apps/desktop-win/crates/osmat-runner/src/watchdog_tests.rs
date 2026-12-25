@@ -132,7 +132,10 @@ fn cooldown_error_preserves_root_cause_without_duplication() {
     assert_eq!(idempotent, with_cause);
 
     assert_eq!(format_cooldown_last_error(None), COOLDOWN_LAST_ERROR_MSG);
-    assert_eq!(format_cooldown_last_error(Some("   ")), COOLDOWN_LAST_ERROR_MSG);
+    assert_eq!(
+        format_cooldown_last_error(Some("   ")),
+        COOLDOWN_LAST_ERROR_MSG
+    );
 }
 
 #[test]
@@ -150,7 +153,10 @@ fn interruptible_sleep_wakes_promptly_on_epoch_bump() {
     let elapsed = start.elapsed();
     let _ = handle.join();
     assert!(woke);
-    assert!(elapsed < Duration::from_secs(2), "cooldown sleep must wake promptly: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "cooldown sleep must wake promptly: {elapsed:?}"
+    );
 }
 
 #[test]

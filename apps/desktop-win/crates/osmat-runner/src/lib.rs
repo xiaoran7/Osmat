@@ -38,12 +38,12 @@ pub use remote_control::{collect_remote_control_status, OsmatRunnerRemoteControl
 pub use watchdog::{
     classify_runner_lifecycle_state, format_cooldown_last_error, resolve_runner_status_last_error,
     run_auto_ensure_runner_online, should_auto_ensure_runner_online,
-    should_reap_unresponsive_managed_pid, sleep_interruptible,
-    try_arm_watchdog_after_failed_boot, try_arm_watchdog_and_clear_stop,
-    try_arm_watchdog_if_not_stopped, try_clear_stop_on_auto_start, try_disarm_watchdog_for_stop,
-    AutoEnsureAction, RunnerWatchdogState, WatchdogRestartDecision, COOLDOWN_LAST_ERROR_MSG,
-    COOLDOWN_RETRY_SECS, FAST_BACKOFFS_MS, HEALTHY_RESET_SECS, MANAGED_PROBE_FAILURE_THRESHOLD,
-    MANAGED_STARTING_GRACE_SECS, MANAGED_UNRESPONSIVE_LAST_ERROR_MSG,
+    should_reap_unresponsive_managed_pid, sleep_interruptible, try_arm_watchdog_after_failed_boot,
+    try_arm_watchdog_and_clear_stop, try_arm_watchdog_if_not_stopped, try_clear_stop_on_auto_start,
+    try_disarm_watchdog_for_stop, AutoEnsureAction, RunnerWatchdogState, WatchdogRestartDecision,
+    COOLDOWN_LAST_ERROR_MSG, COOLDOWN_RETRY_SECS, FAST_BACKOFFS_MS, HEALTHY_RESET_SECS,
+    MANAGED_PROBE_FAILURE_THRESHOLD, MANAGED_STARTING_GRACE_SECS,
+    MANAGED_UNRESPONSIVE_LAST_ERROR_MSG,
 };
 
 use serde::Serialize;
