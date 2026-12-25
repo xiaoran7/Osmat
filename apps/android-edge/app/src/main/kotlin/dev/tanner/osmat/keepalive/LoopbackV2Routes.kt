@@ -620,14 +620,26 @@ internal class LoopbackV2Routes(
                     respond(if (ok) 200 else 400, res.toString())
                     return true
                 }
-                body["memoryMd"].strOrNull()?.let { nextMem ->
-                    configStore.writeMemoryMd(nextMem).onFailure { err ->
+                val nextMem = body["memoryMd"].strOrNull()
+                val nextUsr = body["userMd"].strOrNull()
+                if (nextMem != null && nextMem.length > SecureConfigStore.MAX_MEMORY_CHARS) {
+                    val msg = "MEMORY.md length (${nextMem.length}) exceeds cap (${SecureConfigStore.MAX_MEMORY_CHARS} chars)."
+                    respond(400, buildJsonObject { put("ok", false); put("error", msg) }.toString())
+                    return true
+                }
+                if (nextUsr != null && nextUsr.length > SecureConfigStore.MAX_USER_CHARS) {
+                    val msg = "USER.md length (${nextUsr.length}) exceeds cap (${SecureConfigStore.MAX_USER_CHARS} chars)."
+                    respond(400, buildJsonObject { put("ok", false); put("error", msg) }.toString())
+                    return true
+                }
+                nextMem?.let { memText ->
+                    configStore.writeMemoryMd(memText).onFailure { err ->
                         respond(400, buildJsonObject { put("ok", false); put("error", err.message ?: "memory_cap_exceeded") }.toString())
                         return true
                     }
                 }
-                body["userMd"].strOrNull()?.let { nextUsr ->
-                    configStore.writeUserMd(nextUsr).onFailure { err ->
+                nextUsr?.let { usrText ->
+                    configStore.writeUserMd(usrText).onFailure { err ->
                         respond(400, buildJsonObject { put("ok", false); put("error", err.message ?: "user_cap_exceeded") }.toString())
                         return true
                     }

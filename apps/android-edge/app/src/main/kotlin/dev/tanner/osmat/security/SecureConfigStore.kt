@@ -14,6 +14,8 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
+import java.io.FileDescriptor
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.security.InvalidAlgorithmParameterException
@@ -39,6 +41,7 @@ class SecureConfigStore private constructor(
     private val writer: (String, String?) -> Unit,
     val storageDir: File,
     sessionDiskStoreFactory: (File, Json) -> SessionDiskStore = { dir, j -> SessionDiskStore(dir, j) },
+    private val syncFd: (FileDescriptor) -> Unit = { it.sync() },
 ) {
     private constructor(appContext: Context, prefs: SharedPreferences) : this(
         keyProvider = { getOrCreateAndroidMasterKey() },
@@ -67,6 +70,7 @@ class SecureConfigStore private constructor(
         secretKey: SecretKey,
         backingMap: MutableMap<String, String>,
         storageDir: File,
+        syncFd: (FileDescriptor) -> Unit = { it.sync() },
         sessionDiskStoreFactory: (File, Json) -> SessionDiskStore,
     ) : this(
         keyProvider = { secretKey },
@@ -74,6 +78,7 @@ class SecureConfigStore private constructor(
         writer = { k, v -> if (v == null) backingMap.remove(k) else backingMap[k] = v },
         storageDir = storageDir,
         sessionDiskStoreFactory = sessionDiskStoreFactory,
+        syncFd = syncFd,
     )
 
     data class StandaloneGatewayConfig(
@@ -466,8 +471,8 @@ class SecureConfigStore private constructor(
 
     fun writeMemoryMd(content: String): Result<String> = synchronized(memoryFileLock) {
         if (content.length > MAX_MEMORY_CHARS) return@synchronized Result.failure(IllegalArgumentException("MEMORY.md length (${content.length}) exceeds cap ($MAX_MEMORY_CHARS chars)."))
-        storageDir.mkdirs(); val f = File(storageDir, FILE_MEMORY_MD)
-        f.writeText(content, StandardCharsets.UTF_8)
+        val f = File(storageDir, FILE_MEMORY_MD)
+        AtomicFileSupport.writeAtomically(f, content.toByteArray(StandardCharsets.UTF_8), syncFd)
         cachedMemoryMd = content; cachedMemoryStamp = fileStamp(f); Result.success(content)
     }
 
@@ -480,8 +485,8 @@ class SecureConfigStore private constructor(
 
     fun writeUserMd(content: String): Result<String> = synchronized(memoryFileLock) {
         if (content.length > MAX_USER_CHARS) return@synchronized Result.failure(IllegalArgumentException("USER.md length (${content.length}) exceeds cap ($MAX_USER_CHARS chars)."))
-        storageDir.mkdirs(); val f = File(storageDir, FILE_USER_MD)
-        f.writeText(content, StandardCharsets.UTF_8)
+        val f = File(storageDir, FILE_USER_MD)
+        AtomicFileSupport.writeAtomically(f, content.toByteArray(StandardCharsets.UTF_8), syncFd)
         cachedUserMd = content; cachedUserStamp = fileStamp(f); Result.success(content)
     }
 
@@ -627,6 +632,7 @@ class SecureConfigStore private constructor(
         synchronized(sessionStateLock) {
             sessionsSnapshot = filtered
         }
+        sessionDiskStore.reconcilePendingEvictions()
         true
     }
 
@@ -648,13 +654,18 @@ class SecureConfigStore private constructor(
         if (updated.id in nextIds) {
             sessionDiskStore.writeSession(updated)
         }
-        for (old in previous) {
-            if (old.id !in nextIds) {
-                sessionDiskStore.deleteSession(old.id)
-            }
+        val evictedIds = previous.mapNotNull { old -> old.id.takeIf { it !in nextIds } }
+        val unpersistedFailures = sessionDiskStore.evictSessions(evictedIds)
+        val published = if (unpersistedFailures.isEmpty()) {
+            next
+        } else {
+            next + previous.filter { it.id in unpersistedFailures }
         }
         synchronized(sessionStateLock) {
-            sessionsSnapshot = next
+            sessionsSnapshot = published
+        }
+        if (unpersistedFailures.isNotEmpty()) {
+            throw IOException("Failed to persist eviction state for sessions: ${unpersistedFailures.joinToString()}")
         }
     }
 
