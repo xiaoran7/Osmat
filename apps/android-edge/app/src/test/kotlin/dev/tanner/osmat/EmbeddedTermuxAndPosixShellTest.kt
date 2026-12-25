@@ -351,6 +351,138 @@ class EmbeddedTermuxAndPosixShellTest {
     }
 
     @Test
+    fun posixShell_shizukuShellRejectsNonPackageCmdAndSensitiveDumpsysWhileAllowingSafeQueries() = runTest {
+        val tempRoot = Files.createTempDirectory("osmat-shizuku-allowlist-").toFile()
+        var keyguardLocked = false
+        val kp = KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }.generateKeyPair()
+        val controller = ShizukuController(
+            isKeyguardLockedProvider = { keyguardLocked },
+            hardwarePublicKeyProvider = { kp.public },
+        )
+        val manager = ShizukuBinderManager(context = null, controller = controller)
+        val capturedArgv = ArrayList<List<String>>()
+        val shell = EmbeddedPosixShell(
+            workspaceRoot = tempRoot,
+            shizukuRunner = { argv, _, idempotent ->
+                capturedArgv.add(argv)
+                ShizukuBinderManager.ShizukuExecResult(
+                    exitCode = 0,
+                    stdout = "uid=2000 idempotent=$idempotent argv=${argv.joinToString(" ")}",
+                )
+            },
+            shizukuManager = manager,
+            shizukuController = controller,
+        )
+        try {
+            // 1. Non-package cmd services and disallowed cmd package ops fail closed
+            for (badCmd in listOf(
+                "cmd",
+                "cmd input tap 100 200",
+                "cmd activity start -n a/.B",
+                "cmd appops set dev.tanner.osmat SYSTEM_ALERT_WINDOW allow",
+                "cmd lock_settings clear",
+                "cmd settings put global stay_on_while_plugged_in 0",
+                "cmd package uninstall com.example.app",
+            )) {
+                val res = shell.execute(badCmd, engine = "shizuku-shell")
+                assertFalse("Expected '$badCmd' rejected", res.ok)
+                assertEquals("DISALLOWED_SHIZUKU_COMMAND", res.errorCode)
+            }
+
+            // 2. Allowlisted cmd package resolve-activity remains permitted while disarmed
+            val resolveRes = shell.execute("cmd package resolve-activity --brief dev.tanner.osmat", engine = "shizuku-shell")
+            assertTrue("Expected cmd package resolve-activity allowed, stderr=${resolveRes.stderr}", resolveRes.ok)
+            assertEquals(
+                listOf("cmd", "package", "resolve-activity", "--brief", "dev.tanner.osmat"),
+                capturedArgv.last(),
+            )
+            assertTrue(resolveRes.stdout.contains("idempotent=true"))
+
+            // 3. Diagnostic dumpsys services are read-only; unlisted and sensitive services are not
+            for (safe in listOf(
+                listOf("dumpsys", "activity", "activities"),
+                listOf("dumpsys", "battery"),
+                listOf("dumpsys", "display"),
+                listOf("dumpsys", "gfxinfo", "dev.tanner.osmat"),
+                listOf("dumpsys", "meminfo"),
+                listOf("dumpsys", "cpuinfo"),
+                listOf("dumpsys", "power"),
+                listOf("dumpsys", "thermalservice"),
+                listOf("dumpsys", "wifi"),
+                listOf("dumpsys", "connectivity"),
+                listOf("dumpsys", "package", "dev.tanner.osmat"),
+                listOf("dumpsys", "diskstats"),
+            )) {
+                assertTrue("Expected $safe read-only", EmbeddedPosixShell.isReadOnlyShizukuTokens(safe))
+            }
+            for (nonReadOnly in listOf(
+                listOf("dumpsys"),
+                listOf("dumpsys", "window"),
+                listOf("dumpsys", "deviceidle"),
+                listOf("dumpsys", "notification", "--noredact"),
+                listOf("dumpsys", "--skip", "battery", "meminfo"),
+                listOf("dumpsys", "isms"),
+                listOf("dumpsys", "clipboard"),
+                listOf("dumpsys", "autofill"),
+            )) {
+                assertFalse("Expected $nonReadOnly not read-only", EmbeddedPosixShell.isReadOnlyShizukuTokens(nonReadOnly))
+            }
+
+            val diagRes = shell.execute("dumpsys battery", engine = "shizuku-shell")
+            assertTrue("Expected diagnostic dumpsys battery allowed while disarmed", diagRes.ok)
+            val diagTimeoutRes = shell.execute("dumpsys -T 5000 activity activities", engine = "shizuku-shell")
+            assertTrue("Expected diagnostic dumpsys -T 5000 activity allowed while disarmed", diagTimeoutRes.ok)
+
+            // 4. Sensitive dumpsys targets (including -T/-t/--timeout/unknown flag forms) are rejected
+            val sensitiveDumpsys = listOf(
+                "dumpsys",
+                "dumpsys notification --noredact",
+                "dumpsys -t 5 notification --noredact",
+                "dumpsys -T 5000 notification",
+                "dumpsys -T 5000 clipboard",
+                "dumpsys -T5000 notification",
+                "dumpsys --timeout 5 notification",
+                "dumpsys --skip battery meminfo",
+                "dumpsys --skip=battery meminfo",
+                "dumpsys --unknown 5000 notification",
+                "dumpsys 5000 notification",
+                "dumpsys clipboard",
+                "dumpsys autofill",
+                "dumpsys account",
+                "dumpsys credential",
+                "dumpsys trust",
+                "dumpsys sms",
+                "dumpsys isms",
+                "dumpsys telecom",
+                "dumpsys iphonesubinfo",
+            )
+            // Disarmed + locked
+            keyguardLocked = true
+            for (cmd in sensitiveDumpsys) {
+                val res = shell.execute(cmd, engine = "shizuku-shell")
+                assertFalse("Expected '$cmd' rejected while disarmed+locked", res.ok)
+                assertEquals("DISALLOWED_SHIZUKU_COMMAND", res.errorCode)
+            }
+            // Armed + unlocked
+            keyguardLocked = false
+            val ch = controller.issueArmChallenge()
+            val sigHex = Signature.getInstance("SHA256withECDSA").run {
+                initSign(kp.private); update(ch.challengeBytes); sign()
+            }.joinToString("") { "%02x".format(it) }
+            assertTrue(controller.armWithSignature(sigHex))
+            for (cmd in sensitiveDumpsys) {
+                val res = shell.execute(cmd, engine = "shizuku-shell")
+                assertFalse("Expected '$cmd' rejected even while armed+unlocked", res.ok)
+                assertEquals("DISALLOWED_SHIZUKU_COMMAND", res.errorCode)
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
     fun posixShell_preservesCwdAcrossLargeStdoutAndCjkSpacesWhileCappingStdoutAndCleaningTmpFiles() = runBlocking {
         val tempRoot = Files.createTempDirectory("osmat-posix-large-cwd-").toFile()
         try {
