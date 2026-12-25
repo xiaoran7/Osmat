@@ -10,7 +10,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { IncomingMessage } from 'node:http';
 import { readJsonBody } from '../src/http-security.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
@@ -366,11 +366,10 @@ describe('Track A P0 security, auth, host/origin/CORS, workspace jail, remote pr
     sseReq.end();
     await streamConnected;
     sseReq.destroy();
-    await new Promise((r) => setTimeout(r, 80));
+    await vi.waitFor(() => expect(gatewayStreamAborted).toBe(true), { timeout: 5_000 });
     expect(seenGatewayPaths).toContain('/v3/remote/sessions?runnerId=r1');
     expect(seenGatewayPaths).toContain('/v3/remote/stream?after=7');
     expect(seenGatewayPaths.some((p) => p.includes('osmat_token') || p.includes('secret-hub-query-token'))).toBe(false);
-    expect(gatewayStreamAborted).toBe(true);
 
     // Reject forged approval body injection (404, never arms Shizuku); allow real recorded cashier approval
     const forgedRes = await fetch(`${url2}/v1/approvals/apr_forged_999`, {

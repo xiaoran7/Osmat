@@ -6,7 +6,11 @@
 
 ## [Unreleased]
 
-- 新增模块化存储提示词典与共享语言解析器（`apps/web/src/i18n/storeToastMessages.ts`、`apps/web/src/i18n/messages.ts`）：抽离 `resolveActiveLocale()` 与 `getActiveStoreMessages()` 并将 `STORE_TOAST_MESSAGES_ZH`/`STORE_TOAST_MESSAGES_EN` 合并进 `MESSAGES`，替换 7 个核心状态模块中全部 36 处硬编码中文 `pushToast`（含归档提示的 "Undo"/"撤销" 按钮及技能/工作区兜底错误），并接入 `useI18n()` 本地化 `ContextWorkspaceFilesPanel.tsx` 的远端文件错误与引用提示（保留精确文件路径、技能名、分支名与服务端报错原文），补充 EN/ZH 行为回归测试 `apps/web/test/store-toast-i18n.test.ts` 与 `apps/web/test/panel-i18n-en-guard.test.ts` 词典零中文泄漏守卫。
+- 新增模块化存储提示词典与共享语言解析器（`apps/web/src/i18n/storeToastMessages.ts`、`apps/web/src/i18n/messages.ts`）：抽离 `resolveActiveLocale()` 与 `getActiveStoreMessages()` 并将 `STORE_TOAST_MESSAGES_ZH`/`STORE_TOAST_MESSAGES_EN` 合并进 `MESSAGES`，替换 7 个核心状态模块中全部 36 处硬编码中文 `pushToast`（含归档提示的 "Undo"/"撤销" 按钮及技能/工作区兜底错误），并接入 `useI18n()` 本地化 `ContextWorkspaceFilesPanel.tsx` 的远端文件错误、引用到对话按钮与引用提示（保留精确文件路径、技能名、分支名与服务端报错原文），补充 EN/ZH 行为回归测试 `apps/web/test/store-toast-i18n.test.ts` 与 `apps/web/test/panel-i18n-en-guard.test.ts` 词典零中文泄漏守卫。
+
+## [2.11.1] - 2026-12-25
+
+- 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
