@@ -3,7 +3,7 @@
 
 use std::env;
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +35,62 @@ pub fn merge_pending_activate_focus(activate_focus: bool) {
 
 pub fn take_pending_activate_focus() -> bool {
     PENDING_ACTIVATE_FOCUS.swap(false, Ordering::SeqCst)
+}
+
+pub fn resolve_reveal_focus(activate_focus: bool) -> bool {
+    let pending = take_pending_activate_focus();
+    activate_focus || pending
+}
+
+/// Tracks which `WINDOW_GEN` has already been scheduled for reveal so late
+/// `osmat_first_frame_ready` signals or fallback timers never unminimize a revealed window.
+pub struct RevealGuard {
+    revealed_gen: AtomicU64,
+}
+
+impl RevealGuard {
+    pub const fn new() -> Self {
+        Self {
+            revealed_gen: AtomicU64::new(0),
+        }
+    }
+
+    pub fn reset(&self) {
+        self.revealed_gen.store(0, Ordering::SeqCst);
+    }
+
+    pub fn is_revealed(&self, window_gen: u64) -> bool {
+        window_gen != 0 && self.revealed_gen.load(Ordering::SeqCst) == window_gen
+    }
+
+    pub fn mark_revealed(&self, window_gen: u64) -> bool {
+        if window_gen == 0 {
+            return false;
+        }
+        self.revealed_gen.swap(window_gen, Ordering::SeqCst) != window_gen
+    }
+
+    pub fn should_skip_initial_reveal(&self, quit_requested: bool, window_gen: u64) -> bool {
+        quit_requested || window_gen == 0 || self.is_revealed(window_gen)
+    }
+}
+
+static MAIN_REVEAL_GUARD: RevealGuard = RevealGuard::new();
+
+pub fn reset_revealed_window_gen() {
+    MAIN_REVEAL_GUARD.reset();
+}
+
+pub fn is_window_gen_revealed(window_gen: u64) -> bool {
+    MAIN_REVEAL_GUARD.is_revealed(window_gen)
+}
+
+pub fn mark_window_gen_revealed(window_gen: u64) -> bool {
+    MAIN_REVEAL_GUARD.mark_revealed(window_gen)
+}
+
+pub fn should_skip_initial_reveal(quit_requested: bool, window_gen: u64) -> bool {
+    MAIN_REVEAL_GUARD.should_skip_initial_reveal(quit_requested, window_gen)
 }
 
 pub fn write_recovery_crash_log(reason: &str) {
@@ -303,5 +359,49 @@ mod tests {
         assert!(is_ui_thread());
         let worker_saw_ui = thread::spawn(is_ui_thread).join().expect("worker thread");
         assert!(!worker_saw_ui);
+    }
+
+    #[test]
+    fn reveal_guard_fences_late_first_frame_per_generation_and_respects_quit() {
+        let guard = RevealGuard::new();
+        assert!(guard.should_skip_initial_reveal(false, 0));
+        assert!(!guard.should_skip_initial_reveal(false, 1));
+        assert!(guard.should_skip_initial_reveal(true, 1));
+
+        // First reveal for generation 1 succeeds; subsequent late first-frame/reload is skipped.
+        assert!(guard.mark_revealed(1));
+        assert!(guard.is_revealed(1));
+        assert!(guard.should_skip_initial_reveal(false, 1));
+        assert!(!guard.mark_revealed(1));
+
+        // New window generation is not yet revealed until explicitly marked.
+        assert!(!guard.is_revealed(2));
+        assert!(!guard.should_skip_initial_reveal(false, 2));
+        assert!(guard.mark_revealed(2));
+        assert!(guard.is_revealed(2));
+        assert!(!guard.is_revealed(1));
+
+        // Reset clears revealed state (e.g. on webview release).
+        guard.reset();
+        assert!(!guard.is_revealed(2));
+        assert!(!guard.should_skip_initial_reveal(false, 2));
+    }
+
+    #[test]
+    fn resolve_reveal_focus_merges_caller_and_concurrent_pending_focus() {
+        // Concurrent open_or_focus_main_window(&app, true) merges focus before UI closure runs.
+        reset_pending_activate_focus(false);
+        merge_pending_activate_focus(true);
+        assert!(resolve_reveal_focus(false));
+        assert!(!take_pending_activate_focus());
+
+        // Explicit caller focus still consumes and clears pending flag.
+        reset_pending_activate_focus(true);
+        assert!(resolve_reveal_focus(true));
+        assert!(!take_pending_activate_focus());
+
+        // Unfocused open with no concurrent focus stays unfocused.
+        reset_pending_activate_focus(false);
+        assert!(!resolve_reveal_focus(false));
     }
 }

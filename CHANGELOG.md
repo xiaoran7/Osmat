@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Windows 桌面端退出期重启丢实例与窗口显现/最大化状态竞态：`SingleInstanceServer` 新增 `shutdown()`，在 `request_app_quit()` 开头同步关闭 `127.0.0.1:4392` 监听并拒绝继续回复 `OSMAT_ACK`，`open_or_focus_main_window` 在 `QUIT_REQUESTED` 置位后立即返回 `Ok(false)`；在 `window_lifecycle.rs` 中按 `WINDOW_GEN` 同步追踪代次显现守卫，阻止迟到或重载触发的 `osmat_first_frame_ready` 与 1200ms 兜底定时器误恢复已最小化窗口；将 `take_pending_activate_focus()` 与 `take_pending_restore_maximized()` 移入 `run_on_main_thread` 闭包（后者延后至 `unminimize()` 与 `maximize()` 完成后清除），避免并发聚焦丢失与中间 `Moved`/`Resized` 事件覆写已保存最大化状态。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。

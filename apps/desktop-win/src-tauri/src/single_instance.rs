@@ -11,8 +11,8 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -276,6 +276,9 @@ enum DispatchState {
 /// buffering early `SHOW`/`QUIT` requests until Tauri `.setup()` attaches live callbacks.
 pub struct SingleInstanceServer {
     state: Arc<Mutex<DispatchState>>,
+    shutdown: Arc<AtomicBool>,
+    local_addr: Option<SocketAddr>,
+    accept_thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl SingleInstanceServer {
@@ -284,10 +287,16 @@ impl SingleInstanceServer {
             show_pending: false,
             quit_pending: false,
         }));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let local_addr = listener.local_addr().ok();
         let accept_state = Arc::clone(&state);
+        let accept_shutdown = Arc::clone(&shutdown);
 
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             for incoming in listener.incoming() {
+                if accept_shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
                 let Ok(mut stream) = incoming else { continue };
                 let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
@@ -296,9 +305,15 @@ impl SingleInstanceServer {
                 if reader.read_line(&mut line).is_err() {
                     continue;
                 }
+                if accept_shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
                 let Some(cmd) = parse_authenticated_ipc_line(&line, &expected_token) else {
                     continue;
                 };
+                if accept_shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
                 let mut deferred_quit_cb = None;
                 let mut should_break = false;
                 if cmd.eq_ignore_ascii_case("QUIT") {
@@ -337,7 +352,33 @@ impl SingleInstanceServer {
             }
         });
 
-        Self { state }
+        Self {
+            state,
+            shutdown,
+            local_addr,
+            accept_thread: Mutex::new(Some(handle)),
+        }
+    }
+
+    /// Stops accepting single-instance IPC immediately so an exiting host never sends `OSMAT_ACK`
+    /// to `PING`/`SHOW` probes and releases the bound loopback port before off-thread teardown.
+    pub fn shutdown(&self) {
+        let already_shutdown = self.shutdown.swap(true, Ordering::SeqCst);
+        let handle = self
+            .accept_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            if handle.thread().id() != thread::current().id() {
+                if !already_shutdown {
+                    if let Some(addr) = self.local_addr {
+                        let _ = TcpStream::connect_timeout(&addr, IPC_IO_TIMEOUT);
+                    }
+                }
+                let _ = handle.join();
+            }
+        }
     }
 
     pub fn attach_callbacks<S, Q>(&self, mut on_show: S, on_quit: Q)
@@ -345,6 +386,9 @@ impl SingleInstanceServer {
         S: FnMut() + Send + 'static,
         Q: FnOnce() + Send + 'static,
     {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
         let (show_tx, show_rx) = mpsc::sync_channel::<()>(1);
         thread::spawn(move || {
             while show_rx.recv().is_ok() {
@@ -383,6 +427,27 @@ impl SingleInstanceServer {
         if let Some(cb) = deferred_quit {
             cb();
         }
+    }
+}
+
+fn active_single_instance_server() -> &'static Mutex<Option<Arc<SingleInstanceServer>>> {
+    static SERVER: OnceLock<Mutex<Option<Arc<SingleInstanceServer>>>> = OnceLock::new();
+    SERVER.get_or_init(|| Mutex::new(None))
+}
+
+pub fn register_active_single_instance_server(server: Arc<SingleInstanceServer>) {
+    *active_single_instance_server()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(server);
+}
+
+pub fn shutdown_active_single_instance_server() {
+    if let Some(server) = active_single_instance_server()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        server.shutdown();
     }
 }
 
@@ -582,5 +647,27 @@ mod tests {
         assert!(title.contains("Osmat"));
         assert!(body.contains(&SINGLE_INSTANCE_PORT.to_string()));
         assert!(body.contains("instance.token"));
+    }
+
+    #[test]
+    fn shutdown_immediately_stops_acks_and_releases_listener_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        let tok = generate_instance_token();
+        let server = SingleInstanceServer::start(listener, tok.clone());
+
+        assert!(send_authenticated_command_to_port(port, "PING", &tok).is_some());
+
+        server.shutdown();
+        // Second call is idempotent.
+        server.shutdown();
+
+        assert_eq!(send_authenticated_command_to_port(port, "PING", &tok), None);
+        assert_eq!(send_authenticated_command_to_port(port, "SHOW", &tok), None);
+
+        // Port must be immediately rebindable by a relaunched host instance.
+        let rebound = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
+            .expect("port should be released immediately after shutdown");
+        drop(rebound);
     }
 }
