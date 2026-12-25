@@ -8,6 +8,9 @@
 
 - 修复多设备硬件遥测解析校验、离线本机状态误报、缓存错误前台恢复及 Windows 诊断面板折叠生命周期（`remoteDesktopClient.ts`、`DeviceDetailSheet.tsx`、`contextHostTelemetryHelpers.ts`、`ContextHostTelemetryCard.tsx`、`RemoteDesktopOverlayHost.tsx`、`DevicesAndNodesPage.tsx`、`WindowsLiveDriverCard.tsx`）：在 `sanitizeDeviceSystemSnapshot` 解析边界校验 `power` 字段（`source` 限定 `'ac'|'battery'|'unknown'`、`batteryPct` 走 `optPct`、`charging` 归一为 `boolean | null`）；移除 `formatPowerLabel`/`formatActivityLabel`/`formatCompactPower`/`formatCompactActivity` 中缺失电量显示 `undefined%` 与 `idleSeconds` 为空伪造 `Idle 5m` 的兜底逻辑；在 `buildHostTelemetryTargets` 与 `resolveLiveDeviceDetailTarget` 中如实透传 `matchedLocalRunner.online`（保留 `targetIsLocalHost` 本机探测能力）；调整 `DeviceDetailSheet` 与 `ContextHostTelemetryCard` 的 `handleResume` 在存在缓存快照且处于 `errorMsg` 时切回前台/恢复联网即自动重试；将 `winDisclosureOpen` 透传至 `WindowsLiveDriverCard` 在折叠时递增强制代次并中止在途 `/v1/desktop/*` 探测，同时对截图回执 `outputPath` 仅展示脱敏文件名并补充回归测试 `apps/web/test/telemetry-sanitization-and-lifecycles.test.ts`。
 
+## [2.11.1] - 2026-12-25
+
+- 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
