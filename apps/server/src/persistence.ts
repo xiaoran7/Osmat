@@ -9,7 +9,7 @@ import type {
   ParkedRunTicket,
 } from '@osmat/protocol';
 import type { OsmatHubEvent, StoredRunRecord } from './store.js';
-import { CorruptJsonFileError, quarantineCorruptJsonFile } from './product-store-io.js';
+import { CorruptJsonFileError, preserveCorruptJsonBackup } from './product-store-io.js';
 
 export interface PersistedHubSnapshot {
   schemaVersion: 1;
@@ -47,7 +47,7 @@ async function renameAtomically(tmpPath: string, targetPath: string): Promise<vo
 function parseSnapshotText(raw: string, filePath: string): PersistedHubSnapshot {
   const trimmed = raw.trim();
   if (!trimmed) {
-    const backupPath = quarantineCorruptJsonFile(filePath, 'empty file', 'state.json');
+    const backupPath = preserveCorruptJsonBackup(filePath, 'empty file', 'state.json');
     throw new CorruptJsonFileError(filePath, 'empty file', backupPath);
   }
   let parsed: unknown;
@@ -56,11 +56,11 @@ function parseSnapshotText(raw: string, filePath: string): PersistedHubSnapshot 
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     const reason = `malformed JSON: ${detail}`;
-    const backupPath = quarantineCorruptJsonFile(filePath, reason, 'state.json');
+    const backupPath = preserveCorruptJsonBackup(filePath, reason, 'state.json');
     throw new CorruptJsonFileError(filePath, reason, backupPath);
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    const backupPath = quarantineCorruptJsonFile(filePath, 'expected JSON object', 'state.json');
+    const backupPath = preserveCorruptJsonBackup(filePath, 'expected JSON object', 'state.json');
     throw new CorruptJsonFileError(filePath, 'expected JSON object', backupPath);
   }
   return parsed as PersistedHubSnapshot;
@@ -108,7 +108,7 @@ export class OsmatDiskPersistence {
       if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return null;
       const detail = err instanceof Error ? err.message : String(err);
       const reason = `unreadable file: ${detail}`;
-      const backupPath = quarantineCorruptJsonFile(this.statePath, reason, 'state.json');
+      const backupPath = preserveCorruptJsonBackup(this.statePath, reason, 'state.json');
       throw new CorruptJsonFileError(this.statePath, reason, backupPath);
     }
     return parseSnapshotText(raw, this.statePath);
@@ -122,7 +122,7 @@ export class OsmatDiskPersistence {
       if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return null;
       const detail = err instanceof Error ? err.message : String(err);
       const reason = `unreadable file: ${detail}`;
-      const backupPath = quarantineCorruptJsonFile(this.statePath, reason, 'state.json');
+      const backupPath = preserveCorruptJsonBackup(this.statePath, reason, 'state.json');
       throw new CorruptJsonFileError(this.statePath, reason, backupPath);
     }
     return parseSnapshotText(raw, this.statePath);

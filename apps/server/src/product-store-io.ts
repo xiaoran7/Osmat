@@ -6,9 +6,9 @@
  * Author: Tanner
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { FileCheckpointRecord, PersistentChatSession, SkillDocument } from '@osmat/protocol';
 
 const toPureLf = (text: string): string => (text.indexOf('\r') === -1 ? text : text.replace(/\r\n/g, '\n').replace(/\r/g, '\n'));
@@ -91,13 +91,73 @@ export class CorruptJsonFileError extends Error {
 
   constructor(filePath: string, reason: string, backupPath: string | null) {
     const location = backupPath
-      ? `quarantined to ${backupPath}`
-      : 'quarantine backup failed; original file left intact';
+      ? `backup preserved at ${backupPath}; repair or remove ${filePath} before restarting`
+      : `backup failed; original file left intact; repair or remove ${filePath} before restarting`;
     super(`Corrupt JSON file ${filePath} (${reason}); ${location}`);
     this.name = 'CorruptJsonFileError';
     this.filePath = filePath;
     this.backupPath = backupPath;
     this.reason = reason;
+  }
+}
+
+function findMatchingCorruptBackup(filePath: string, srcBuf: Buffer): string | null {
+  const dir = dirname(filePath);
+  const prefix = `${basename(filePath)}.corrupt.`;
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return null;
+  }
+  const candidates = entries
+    .filter((name) => name.startsWith(prefix) && name.endsWith('.bak'))
+    .sort()
+    .reverse();
+  for (const name of candidates) {
+    const candidatePath = join(dir, name);
+    try {
+      const st = statSync(candidatePath);
+      if (!st.isFile() || st.size !== srcBuf.length) continue;
+      if (Buffer.compare(readFileSync(candidatePath), srcBuf) === 0) {
+        return candidatePath;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+export function preserveCorruptJsonBackup(filePath: string, reason: string, label?: string): string | null {
+  const tag = label || filePath;
+  let srcBuf: Buffer;
+  try {
+    srcBuf = readFileSync(filePath);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.warn(`[product-store-io] Failed to back up corrupt ${tag} (${reason}); leaving original intact: ${detail}`);
+    return null;
+  }
+  const existingBackup = findMatchingCorruptBackup(filePath, srcBuf);
+  if (existingBackup) {
+    try { chmodSync(existingBackup, 0o600); } catch { /* ignore */ }
+    console.warn(`[product-store-io] Corrupt ${tag} (${reason}) still pending recovery; existing backup at ${existingBackup}`);
+    return existingBackup;
+  }
+  const baseBackupPath = `${filePath}.corrupt.${Date.now()}.bak`;
+  const backupPath = existsSync(baseBackupPath)
+    ? `${filePath}.corrupt.${Date.now()}.${randomUUID().slice(0, 8)}.bak`
+    : baseBackupPath;
+  try {
+    writeFileSync(backupPath, srcBuf, { mode: 0o600, flag: 'wx' });
+    try { chmodSync(backupPath, 0o600); } catch { /* ignore */ }
+    console.warn(`[product-store-io] Preserved backup of corrupt ${tag} (${reason}) at ${backupPath}; original kept until repaired or removed`);
+    return backupPath;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.warn(`[product-store-io] Failed to back up corrupt ${tag} (${reason}); leaving original intact: ${detail}`);
+    return null;
   }
 }
 
@@ -163,12 +223,12 @@ export function readJsonFileStrict<T>(
     if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return null;
     const detail = err instanceof Error ? err.message : String(err);
     const reason = `unreadable file: ${detail}`;
-    const backupPath = quarantineCorruptJsonFile(filePath, reason, label);
+    const backupPath = preserveCorruptJsonBackup(filePath, reason, label);
     throw new CorruptJsonFileError(filePath, reason, backupPath);
   }
   const trimmed = raw.trim();
   if (!trimmed) {
-    const backupPath = quarantineCorruptJsonFile(filePath, 'empty file', label);
+    const backupPath = preserveCorruptJsonBackup(filePath, 'empty file', label);
     throw new CorruptJsonFileError(filePath, 'empty file', backupPath);
   }
   let parsed: unknown;
@@ -177,12 +237,12 @@ export function readJsonFileStrict<T>(
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     const reason = `malformed JSON: ${detail}`;
-    const backupPath = quarantineCorruptJsonFile(filePath, reason, label);
+    const backupPath = preserveCorruptJsonBackup(filePath, reason, label);
     throw new CorruptJsonFileError(filePath, reason, backupPath);
   }
   const checked = validate(parsed);
   if (!checked.ok) {
-    const backupPath = quarantineCorruptJsonFile(filePath, checked.reason, label);
+    const backupPath = preserveCorruptJsonBackup(filePath, checked.reason, label);
     throw new CorruptJsonFileError(filePath, checked.reason, backupPath);
   }
   return checked.value;
