@@ -370,10 +370,19 @@ export async function dispatchExtendedProductionTool(params: {
     const subPath = typeof input.subPath === 'string' ? normalizeSearchSubPath(input.subPath) || undefined : undefined;
     const maxResults = Math.max(1, Math.min(500, typeof input.maxResults === 'number' ? input.maxResults : 50));
 
+    if (isRegex) {
+      try {
+        new RegExp(query);
+      } catch (err) {
+        return { toolStatus: 'failed', isError: true, content: `Invalid regex "${query}": ${err instanceof Error ? err.message : String(err)}` };
+      }
+    }
+
     if (hostHandlers?.grepSearch) {
       const hostRes = await hostHandlers.grepSearch({ query, isRegex, subPath, maxResults, signal });
       const matches = Array.isArray(hostRes) ? hostRes : hostRes.matches;
-      return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: true, query, count: matches.length, matches }) };
+      const truncated = Array.isArray(hostRes) ? false : Boolean(hostRes.truncated);
+      return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: true, query, count: matches.length, truncated, matches }) };
     }
 
     if (!isRegex && query.indexOf('\n') !== -1) {
