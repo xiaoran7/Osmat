@@ -591,7 +591,7 @@ export function useAgentHubStore(params: {
           }
         }
         if (batch.events.some(event => event.payload.event?.kind === 'turn/completed' && isRemoteFrameForSession(event, curTarget))) {
-          void refreshActiveHistory(false, { background: true, preferLocal: true });
+          void refreshActiveHistory(false, { background: true, preferLocal: true, reconcileGap: batch.needsDetailReconcile });
         } else if (batch.needsDetailReconcile) {
           timersRef.current.schedule(
             `reconcile:${curTarget.runnerId}::${curTarget.hubSessionId}`,
