@@ -152,4 +152,45 @@ class SessionHistoryTrimmerTest {
         assertEquals("user", trimmedSynthLoggedOut.first().role)
         assertTrue(sessionContext(trimmedSynthLoggedOut, activeAccount = loggedOut).pcSessions.isEmpty())
     }
+
+    @Test
+    fun trimMessagesAtTurnBoundaryPreservesDroppedToolSearchWithoutPcControl() {
+        fun toolPair(id: String): List<SecureConfigStore.StoredSessionMessage> = listOf(
+            SecureConfigStore.StoredSessionMessage(
+                role = "assistant",
+                content = "",
+                toolCalls = listOf(SecureConfigStore.StoredToolCall(id, "exec_shell")),
+            ),
+            SecureConfigStore.StoredSessionMessage("tool", "ok-$id", toolCallId = id, toolName = "exec_shell"),
+        )
+
+        val pureOnDeviceHistory = listOf(
+            SecureConfigStore.StoredSessionMessage("user", "Inspect workspace without PC control"),
+            SecureConfigStore.StoredSessionMessage(
+                role = "assistant",
+                content = "",
+                toolCalls = listOf(SecureConfigStore.StoredToolCall("ts_1", "tool_search", """{"query":"web_fetch"}""")),
+            ),
+            SecureConfigStore.StoredSessionMessage(
+                role = "tool",
+                content = """{"activated":["web_fetch","grep_search"]}""",
+                toolCallId = "ts_1",
+                toolName = "tool_search",
+            ),
+        ) + (1..79).flatMap { toolPair("p$it") } + listOf(
+            SecureConfigStore.StoredSessionMessage("user", "continue"),
+            SecureConfigStore.StoredSessionMessage("assistant", "done"),
+        )
+        assertTrue(pureOnDeviceHistory.size > SessionStoreSupport.MAX_STRUCTURED_MESSAGES_PER_SESSION)
+
+        val trimmed = SessionStoreSupport.trimMessagesAtTurnBoundary(pureOnDeviceHistory, activeAccount = null)
+        assertTrue("Expected <= 160 retained messages, got ${trimmed.size}", trimmed.size <= SessionStoreSupport.MAX_STRUCTURED_MESSAGES_PER_SESSION)
+        assertEquals("compaction", trimmed.first().role)
+        assertEquals("assistant", trimmed[1].role)
+
+        val ctx = sessionContext(trimmed, activeAccount = null)
+        assertEquals("Inspect workspace without PC control", ctx.initialRequest)
+        assertTrue("Expected web_fetch and grep_search retained, got ${ctx.tools}", ctx.tools.containsAll(listOf("web_fetch", "grep_search")))
+        assertTrue("Expected no pcSessions on pure on-device trim", ctx.pcSessions.isEmpty())
+    }
 }

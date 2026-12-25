@@ -3,6 +3,7 @@
  * Author: Tanner
  */
 import { classifyMagpieModel, resolveModelListUrl, type RawMagpieModel } from '@osmat/plugins';
+import { resolveBranchTodos } from '@osmat/protocol';
 import type {
   CompiledSystemPrompt, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
   FileCheckpointRecord, HarnessMode, MemoryMutationResult, MemoryTargetFile,
@@ -600,6 +601,7 @@ export async function branchProductSession(sessionId: string, entryId: string, f
   const sliced = src ? sliceEntriesForBranch(src.entries, entryId) : null;
   if (!src || !sliced) return null;
   const resolvedEntryId = entryId?.trim() || sliced.at(-1)?.id;
+  const branchTodos = resolveBranchTodos(src.entries, resolvedEntryId ?? null, src.todos);
   const created = await createProductSession({
     title: `${src.title} (分支)`,
     modelId: src.modelId,
@@ -610,10 +612,10 @@ export async function branchProductSession(sessionId: string, entryId: string, f
     ...(resolvedEntryId ? { branchedFromEntryId: resolvedEntryId, activeLeafId: resolvedEntryId } : {}),
     ...(src.allowedTools && src.allowedTools.length > 0 ? { allowedTools: [...src.allowedTools] } : {}),
   });
-  return persistLocalSessionTurn(created.sessionId, sliced, src.todos) ?? {
+  return persistLocalSessionTurn(created.sessionId, sliced, branchTodos) ?? {
     ...created,
     entries: sliced,
-    todos: src.todos,
+    todos: branchTodos,
     ...(resolvedEntryId ? { activeLeafId: resolvedEntryId } : {}),
   };
 }

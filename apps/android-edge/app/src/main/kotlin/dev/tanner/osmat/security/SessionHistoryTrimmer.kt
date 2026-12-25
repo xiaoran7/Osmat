@@ -75,25 +75,30 @@ internal object SessionHistoryTrimmer {
             return listOf(anchorMsg) + tail
         }
 
-        if (checkpoint < 0 && maxMessages > 1 && PcSessionContextSupport.hasFoldablePcControl(messages, 0, start, activeAccount)) {
-            if (messages.size - start >= maxMessages) {
-                var nextStart = (messages.size - maxMessages + 1).coerceAtLeast(start + 1)
-                val nextUser = findBoundedUserTurn(messages, nextStart, maxMessages)
-                if (nextUser != null) nextStart = nextUser
-                while (nextStart < messages.size && SessionStoreSupport.isToolRole(messages[nextStart].role)) nextStart++
-                start = nextStart
+        if (checkpoint < 0 && maxMessages > 1) {
+            val initialHasPcControl = PcSessionContextSupport.hasFoldablePcControl(messages, 0, start, activeAccount)
+            val initialDroppedTools = extractDroppedActivatedTools(messages, 0, start)
+            if (initialHasPcControl || initialDroppedTools.isNotEmpty()) {
+                if (messages.size - start >= maxMessages) {
+                    var nextStart = (messages.size - maxMessages + 1).coerceAtLeast(start + 1)
+                    val nextUser = findBoundedUserTurn(messages, nextStart, maxMessages)
+                    if (nextUser != null) nextStart = nextUser
+                    while (nextStart < messages.size && SessionStoreSupport.isToolRole(messages[nextStart].role)) nextStart++
+                    start = nextStart
+                }
+                val hasPcControl = initialHasPcControl || PcSessionContextSupport.hasFoldablePcControl(messages, 0, start, activeAccount)
+                val droppedTools = extractDroppedActivatedTools(messages, 0, start)
+                val compactAnchor = foldCheckpointAnchor(
+                    existingAnchor = null,
+                    messages = messages,
+                    droppedFrom = 0,
+                    droppedTo = start,
+                    activeAccount = activeAccount,
+                    hasPcControl = hasPcControl,
+                    droppedTools = droppedTools,
+                )
+                return listOf(compactAnchor) + messages.drop(start)
             }
-            val droppedTools = extractDroppedActivatedTools(messages, 0, start)
-            val compactAnchor = foldCheckpointAnchor(
-                existingAnchor = null,
-                messages = messages,
-                droppedFrom = 0,
-                droppedTo = start,
-                activeAccount = activeAccount,
-                hasPcControl = true,
-                droppedTools = droppedTools,
-            )
-            return listOf(compactAnchor) + messages.drop(start)
         }
 
         val tail = messages.drop(start)
@@ -143,16 +148,26 @@ internal object SessionHistoryTrimmer {
         hasPcControl: Boolean,
         droppedTools: List<String>,
     ): SecureConfigStore.StoredSessionMessage {
-        val base = if (hasPcControl) {
-            PcSessionContextSupport.foldDroppedPcControlAnchor(
+        val base = when {
+            hasPcControl -> PcSessionContextSupport.foldDroppedPcControlAnchor(
                 existingAnchor,
                 messages,
                 droppedFrom,
                 droppedTo,
                 activeAccount,
             )
-        } else {
-            requireNotNull(existingAnchor)
+            existingAnchor != null -> existingAnchor
+            else -> {
+                val anchorTs = messages[(droppedTo - 1).coerceIn(0, messages.lastIndex)].timestampMs
+                SecureConfigStore.StoredSessionMessage(
+                    role = "compaction",
+                    content = "Preserved activated tools across history trim.",
+                    timestampMs = anchorTs,
+                    entryId = "trim_tools_$anchorTs",
+                    keepRecentTurns = 2,
+                    foldOnly = false,
+                )
+            }
         }
         if (droppedTools.isEmpty()) return base
         val prevCtx = base.checkpointContext

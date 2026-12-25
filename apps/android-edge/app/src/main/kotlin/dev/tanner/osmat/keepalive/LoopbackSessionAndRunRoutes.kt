@@ -82,6 +82,10 @@ internal class LoopbackSessionAndRunRoutes(
                     ?: generateSessionId()
                 val title = body["title"].strOrNull()?.trim()?.ifEmpty { "New Session" } ?: "New Session"
                 val modelId = body["modelId"].strOrNull() ?: configStore.getGatewayConfig().defaultModel
+                val allowedToolsList = body["allowedTools"].arrOrNull()
+                    ?.mapNotNull { it.strOrNull()?.trim()?.takeIf(String::isNotEmpty) }
+                    ?.distinct()
+                    .orEmpty()
                 val saved = configStore.createSessionIfAbsent(
                     SecureConfigStore.StoredSessionRecord(
                         id = id,
@@ -91,6 +95,7 @@ internal class LoopbackSessionAndRunRoutes(
                         executionPlane = body["executionPlane"].strOrNull()?.trim()?.ifEmpty { "phone-direct-api" } ?: "phone-direct-api",
                         strengthProfile = body["strengthProfile"].strOrNull()?.trim().orEmpty(),
                         effort = body["effort"].strOrNull()?.trim().orEmpty(),
+                        allowedTools = allowedToolsList,
                     ),
                 )
                 if (saved == null) {
@@ -248,6 +253,9 @@ internal class LoopbackSessionAndRunRoutes(
                         return true
                     }
                     val todosList = body["todos"].arrOrNull()?.let(OnDeviceAgentHelpers::toStoredTodos)
+                    val allowedToolsList = body["allowedTools"].arrOrNull()
+                        ?.mapNotNull { it.strOrNull()?.trim()?.takeIf(String::isNotEmpty) }
+                        ?.distinct()
                     val updated = configStore.patchSessionMetadata(
                         sessionId = sessionId,
                         title = body["title"].strOrNull(),
@@ -259,6 +267,7 @@ internal class LoopbackSessionAndRunRoutes(
                         strengthProfile = body["strengthProfile"].strOrNull(),
                         effort = body["effort"].strOrNull()?.trim(),
                         todos = todosList,
+                        allowedTools = allowedToolsList,
                     )
                     respond(200, buildJsonObject { put("ok", true); put("session", updated.toJson()) }.toString())
                     return true

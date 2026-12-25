@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 端侧会话工具授权跨轮次丢失、分支/截断待办串台及纯端侧长会话 `tool_search` 工具裁剪丢失问题：`StoredSessionRecord` 新增向后兼容的 `allowedTools` 字段，在 `OnDeviceAgentRunner`（抽离 `OnDeviceRunnerSupport` 保持单文件低于 800 行门禁）、`SessionStoreSupport`、`LoopbackSessionAndRunRoutes` 与 Web `productAndroidBridge` 全链路持久化与透传；Android `branchSession`/`truncateSession` 与 Web `browser-local` `branchProductSession` 改为按保留前缀最近一次有效 `todo_write` 投影待办（无 `todo_write` 的旧会话保留回退待办）；`SessionHistoryTrimmer` 在 `hasFoldablePcControl` 为 `false` 时也折叠被裁掉的 `tool_search` 激活工具至合成压缩锚点，并补齐 Android JVM 与 Web Vitest 回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
