@@ -698,6 +698,11 @@ class OsmatNotificationAndPushTest {
             assertFalse(OsmatNotificationHelper.isSessionInForeground("ah:pc-1::hub-99"))
             assertFalse(OsmatNotificationHelper.isSessionInForeground("   "))
             assertFalse(OsmatNotificationHelper.isSessionInForeground(null))
+
+            OsmatNotificationHelper.activeSessionKey = "ah:pc-1::hub-99"
+            assertTrue(OsmatNotificationHelper.isSessionInForeground("ah::hub-99"))
+            assertFalse(OsmatNotificationHelper.isSessionInForeground("ah:pc-2::hub-99"))
+            assertFalse(OsmatNotificationHelper.isSessionInForeground("ah::"))
         } finally {
             OsmatNotificationHelper.isForegroundVisible = prevVisible
             OsmatNotificationHelper.activeSessionKey = prevSession
@@ -709,6 +714,10 @@ class OsmatNotificationAndPushTest {
         val alertId = OsmatNotificationHelper.LOCAL_ALERT_NOTIF_ID_BASE + 7
         assertTrue(shouldCancelSessionNotification(alertId, "sess_alpha", "sess_alpha"))
         assertTrue(shouldCancelSessionNotification(alertId, "  ah:pc-1::hub-99  ", "ah:pc-1::hub-99"))
+        assertTrue(shouldCancelSessionNotification(alertId, "ah::hub-99", "ah:pc-1::hub-99"))
+        assertTrue(shouldCancelSessionNotification(alertId, "ah:pc-1::hub-99", "ah::hub-99"))
+        assertFalse(shouldCancelSessionNotification(alertId, "ah:pc-2::hub-99", "ah:pc-1::hub-99"))
+        assertFalse(shouldCancelSessionNotification(alertId, "ah::", "ah::"))
 
         // Other sessions, untagged notifications, and blank targets must be spared
         assertFalse(shouldCancelSessionNotification(alertId, "sess_beta", "sess_alpha"))

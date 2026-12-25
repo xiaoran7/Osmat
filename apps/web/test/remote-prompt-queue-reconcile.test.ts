@@ -68,7 +68,7 @@ vi.mock('react', async (importOriginal) => {
 });
 
 import { AgentHubComposer, type AgentHubComposerProps } from '../src/components/AgentHubComposer';
-import { AgentHubComposerDock } from '../src/components/AgentHubComposerDock';
+import { AgentHubComposerDock, type AgentHubComposerDockProps } from '../src/components/AgentHubComposerDock';
 import { I18nProvider } from '../src/i18n/messages';
 import type { RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
@@ -76,9 +76,11 @@ import {
   executeRemoteQueueRequest,
   remoteQueuePath,
   useRemotePromptQueue,
+  type RemoteDraft,
   type RemoteQueueEntry,
   type RemoteQueueScope,
 } from '../src/state/useRemotePromptQueue';
+import { readSessionDraft } from '../src/utils/experienceContinuity';
 
 const target = { runnerId: 'pc', hubSessionId: 'hub' };
 
@@ -424,5 +426,259 @@ describe('Remote prompt queue reconnect sync and composer Send gating', () => {
     expect(onSubmitPrompt).toHaveBeenCalledTimes(0);
     (findNode(renderRaw(false), 'textarea')?.props.onKeyDown as (e: unknown) => void)(enterEvent);
     expect(onSubmitPrompt).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Cross-module queued attachment restoration on session and endpoint switch', () => {
+  const createHarness = (): HookHarness => ({ cursor: 0, states: [], refs: [], memos: [], effects: [], pendingEffects: [] });
+  const runHarness = <T,>(h: HookHarness, render: () => T): T => {
+    activeHarness = h;
+    h.cursor = 0;
+    h.pendingEffects = [];
+    try {
+      const out = render();
+      for (const eff of h.pendingEffects) {
+        const prev = h.effects[eff.idx];
+        if (!prev || depsChanged(prev.deps, eff.deps)) {
+          prev?.cleanup?.();
+          const cleanup = eff.create();
+          h.effects[eff.idx] = { deps: eff.deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined };
+        }
+      }
+      return out;
+    } finally {
+      activeHarness = null;
+    }
+  };
+  const cleanupHarness = (h: HookHarness) => {
+    for (const eff of h.effects) eff?.cleanup?.();
+  };
+  const findComposerProps = (node: unknown): AgentHubComposerProps => {
+    if (!node || typeof node !== 'object') throw new Error('AgentHubComposer not found');
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        try { return findComposerProps(child); } catch { /* continue */ }
+      }
+      throw new Error('AgentHubComposer not found');
+    }
+    const el = node as ReactElement<Record<string, unknown>>;
+    if (el.type === AgentHubComposer) return el.props as unknown as AgentHubComposerProps;
+    return findComposerProps(el.props?.children);
+  };
+  const stubStorageEnv = () => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, String(v)); },
+      removeItem: (k: string) => { store.delete(k); },
+    };
+    vi.stubGlobal('localStorage', storage);
+    vi.stubGlobal('document', { hidden: false, addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    vi.stubGlobal('window', {
+      location: { origin: 'http://localhost', protocol: 'http:', hostname: 'localhost', port: '', pathname: '/', href: 'http://localhost/', search: '' },
+      localStorage: storage,
+      setInterval: vi.fn(() => 1),
+      clearInterval: vi.fn(),
+      setTimeout: vi.fn(() => 1),
+      clearTimeout: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+  };
+  const makeSession = (hubSessionId: string): RemoteSessionInfo => ({
+    hubSessionId, runnerId: 'pc', title: hubSessionId, agent: 'codex', workspacePath: '/repo',
+    executionState: 'running', controlConnected: true, hostGeneration: 'g1', online: true, currentTurnId: 'turn-1',
+  });
+  const DockComp = (AgentHubComposerDock as unknown as { type: (p: AgentHubComposerDockProps) => ReactElement }).type;
+  const renderDock = (
+    h: HookHarness,
+    session: RemoteSessionInfo,
+    queue: ReturnType<typeof useRemotePromptQueue>,
+    items: RemoteQueueEntry[],
+    onDispatchPayload: AgentHubComposerDockProps['onDispatchPayload'] = async () => true,
+  ) => findComposerProps(runHarness(h, () => DockComp({
+    agentHub: {
+      startingTurn: false, controlPhase: 'controlled', activeItems: [],
+      queue: { ...queue, items },
+      sendSessionCommand: async () => true,
+    } as unknown as AgentHubGlobalStore,
+    session,
+    sessionScopeKey: `ah:${session.runnerId}::${session.hubSessionId}`,
+    runnerLabel: 'pc', modelOptions: [], codexGoal: false, canSendGoalNow: false,
+    isMobile: false, isEn: false, isRemoteRunning: true, cmdBusy: false, controlPending: false, browserOnline: true,
+    canDeliverNow: true, canEnqueuePrompt: true, canSteer: false, syncDrafts: false, onDispatchPayload,
+  })));
+
+  const att = (name: string): NonNullable<RemoteDraft['attachments']>[number] => ({
+    name, media_type: 'image/png', encoding: 'base64', data: 'AAAA',
+  });
+
+  afterEach(() => {
+    activeHarness = null;
+    vi.unstubAllGlobals();
+  });
+
+  it('restores queued text and attachments to original session on handleEditQueued during session switch or unmount', async () => {
+    stubStorageEnv();
+    const sessionA = makeSession('hub-a');
+    const sessionB = makeSession('hub-b');
+    const attA1 = att('edit-switch.png');
+    const attA2 = att('edit-unmount.png');
+
+    let resolveRemove: (() => void) | null = null;
+    let rev = 1;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => {
+      resolveRemove = () => {
+        resolveRemove = null;
+        resolve(jsonResponse({ revision: String(++rev), items: [] }));
+      };
+    })));
+
+    const qh = createHarness();
+    const dh = createHarness();
+    const queueA = runHarness(qh, () => useRemotePromptQueue('ep-1', false, sessionA, [], () => {}));
+    const propsA = renderDock(dh, sessionA, queueA, [
+      { id: 'q-edit-1', state: 'waiting', command: { text: 'draft from A1', attachments: [attA1] } },
+    ]);
+
+    const editPromise = propsA.onEditQueued();
+    await vi.waitFor(() => expect(resolveRemove).not.toBeNull());
+    // Switch active session to B while remove is in-flight
+    const queueB = runHarness(qh, () => useRemotePromptQueue('ep-1', false, sessionB, [], () => {}));
+    renderDock(dh, sessionB, queueB, []);
+
+    resolveRemove!();
+    await editPromise;
+
+    expect(runHarness(qh, () => useRemotePromptQueue('ep-1', false, sessionB, [], () => {})).attachments).toEqual([]);
+    expect(runHarness(qh, () => useRemotePromptQueue('ep-1', false, sessionA, [], () => {})).attachments).toEqual([attA1]);
+    expect(readSessionDraft('ah:pc::hub-a')).toBe('draft from A1');
+
+    // Unmount dock while second handleEditQueued remove is in-flight
+    const dh2 = createHarness();
+    const queueA2 = runHarness(qh, () => useRemotePromptQueue('ep-1', false, sessionA, [], () => {}));
+    const propsA2 = renderDock(dh2, sessionA, queueA2, [
+      { id: 'q-edit-2', state: 'waiting', command: { text: 'draft from A2', attachments: [attA2] } },
+    ]);
+    const editUnmountPromise = propsA2.onEditQueued();
+    await vi.waitFor(() => expect(resolveRemove).not.toBeNull());
+    cleanupHarness(dh2);
+
+    resolveRemove!();
+    await editUnmountPromise;
+
+    expect(runHarness(qh, () => useRemotePromptQueue('ep-1', false, sessionA, [], () => {})).attachments).toEqual([attA1, attA2]);
+    expect(runHarness(qh, () => useRemotePromptQueue('ep-1', false, sessionB, [], () => {})).attachments).toEqual([]);
+    expect(readSessionDraft('ah:pc::hub-a')).toBe('draft from A1\ndraft from A2');
+
+    cleanupHarness(dh);
+    cleanupHarness(qh);
+  });
+
+  it('appends restored attachments to original session on handleRetryQueued when switching during remove or failed dispatch', async () => {
+    stubStorageEnv();
+    const sessionA = makeSession('hub-a');
+    const sessionB = makeSession('hub-b');
+    const existingAtt = att('existing-a.png');
+    const retryAtt1 = att('retry-remove.png');
+    const retryAtt2 = att('retry-dispatch.png');
+
+    let resolveRemove: (() => void) | null = null;
+    let deferRemove = true;
+    let rev = 1;
+    vi.stubGlobal('fetch', vi.fn(() => {
+      if (!deferRemove) return Promise.resolve(jsonResponse({ revision: String(++rev), items: [] }));
+      return new Promise<Response>((resolve) => {
+        resolveRemove = () => {
+          resolveRemove = null;
+          resolve(jsonResponse({ revision: String(++rev), items: [] }));
+        };
+      });
+    }));
+
+    const qh = createHarness();
+    const dh = createHarness();
+    let queueA = runHarness(qh, () => useRemotePromptQueue('ep-1', false, sessionA, [], () => {}));
+    queueA.setAttachments([existingAtt]);
+    queueA = runHarness(qh, () => useRemotePromptQueue('ep-1', false, sessionA, [], () => {}));
+
+    // Case 1: switch to session B while queue.remove is in-flight
+    const dispatch1 = vi.fn(async () => true);
+    const props1 = renderDock(dh, sessionA, queueA, [
+      { id: 'q-retry-1', state: 'failed', error: 'runner_offline', command: { text: 'retry text 1', attachments: [retryAtt1] } },
+    ], dispatch1);
+    const retry1 = props1.onRetryQueued!();
+    await vi.waitFor(() => expect(resolveRemove).not.toBeNull());
+    const queueB = runHarness(qh, () => useRemotePromptQueue('ep-1', false, sessionB, [], () => {}));
+    renderDock(dh, sessionB, queueB, [], dispatch1);
+    resolveRemove!();
+    await retry1;
+
+    expect(dispatch1).not.toHaveBeenCalled();
+    expect(runHarness(qh, () => useRemotePromptQueue('ep-1', false, sessionB, [], () => {})).attachments).toEqual([]);
+    expect(runHarness(qh, () => useRemotePromptQueue('ep-1', false, sessionA, [], () => {})).attachments).toEqual([existingAtt, retryAtt1]);
+    expect(readSessionDraft('ah:pc::hub-a')).toBe('retry text 1');
+
+    // Case 2: remove completes on A, then switch to B while onDispatchPayload is in-flight and fails
+    deferRemove = false;
+    let resolveDispatch!: (ok: boolean) => void;
+    const dispatch2 = vi.fn(() => new Promise<boolean>((resolve) => { resolveDispatch = resolve; }));
+    const dh2 = createHarness();
+    queueA = runHarness(qh, () => useRemotePromptQueue('ep-1', false, sessionA, [], () => {}));
+    const props2 = renderDock(dh2, sessionA, queueA, [
+      { id: 'q-retry-2', state: 'failed', error: 'runner_offline', command: { text: 'retry text 2', attachments: [retryAtt2] } },
+    ], dispatch2);
+    const retry2 = props2.onRetryQueued!();
+    await vi.waitFor(() => expect(dispatch2).toHaveBeenCalledTimes(1));
+
+    const queueB2 = runHarness(qh, () => useRemotePromptQueue('ep-1', false, sessionB, [], () => {}));
+    renderDock(dh2, sessionB, queueB2, [], dispatch2);
+    resolveDispatch(false);
+    await retry2;
+
+    expect(runHarness(qh, () => useRemotePromptQueue('ep-1', false, sessionB, [], () => {})).attachments).toEqual([]);
+    expect(runHarness(qh, () => useRemotePromptQueue('ep-1', false, sessionA, [], () => {})).attachments).toEqual([
+      existingAtt, retryAtt1, retryAtt2,
+    ]);
+    expect(readSessionDraft('ah:pc::hub-a')).toBe('retry text 1\nretry text 2');
+
+    cleanupHarness(dh2);
+    cleanupHarness(dh);
+    cleanupHarness(qh);
+  });
+
+  it('blocks stale in-flight rollback from writing old attachments after endpoint/account switch', async () => {
+    stubStorageEnv();
+    const sessionA = makeSession('hub-a');
+    const oldAtt = att('old-account.png');
+
+    let resolveRemove: (() => void) | null = null;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => {
+      resolveRemove = () => {
+        resolveRemove = null;
+        resolve(jsonResponse({ revision: '2', items: [] }));
+      };
+    })));
+
+    const qh = createHarness();
+    const dh = createHarness();
+    const queueEp1 = runHarness(qh, () => useRemotePromptQueue('ep-account-1', false, sessionA, [], () => {}));
+    const propsEp1 = renderDock(dh, sessionA, queueEp1, [
+      { id: 'q-ep-1', state: 'waiting', command: { text: 'old account draft', attachments: [oldAtt] } },
+    ]);
+
+    const editPromise = propsEp1.onEditQueued();
+    await vi.waitFor(() => expect(resolveRemove).not.toBeNull());
+    // Switch endpoint/account while remove is in-flight
+    runHarness(qh, () => useRemotePromptQueue('ep-account-2', false, sessionA, [], () => {}));
+    cleanupHarness(dh);
+
+    resolveRemove!();
+    await editPromise;
+
+    expect(runHarness(qh, () => useRemotePromptQueue('ep-account-2', false, sessionA, [], () => {})).attachments).toEqual([]);
+    expect(runHarness(qh, () => useRemotePromptQueue('ep-account-1', false, sessionA, [], () => {})).attachments).toEqual([]);
+
+    cleanupHarness(qh);
   });
 });

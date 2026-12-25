@@ -40,6 +40,7 @@ export interface FileChangeLedgerEntry {
   prevHash: string;
   nextHash: string;
   authorRunId: string;
+  authorSessionId?: string;
   authorLabel: string;
   taskTitle: string;
   intentSummary: string;

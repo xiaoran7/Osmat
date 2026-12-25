@@ -6,6 +6,7 @@ import { Suspense, lazy, useEffect, useMemo, useRef, useState, type CSSPropertie
 import '../styles/context-sidebar.css';
 import { useI18n } from '../i18n/messages';
 import { workspaceLeafLabel } from '../lib/agenthubSessionTree';
+import { extractNativeFallbackToolDiffs } from '../lib/reviewPanelHelpers';
 import { extractSessionDiffsFromItems } from '../lib/universalDiffParser';
 import {
   RIGHT_SIDEBAR_DEFAULT_WIDTH,
@@ -124,6 +125,20 @@ export function OsmatContextSidebar({
         : 0,
     [activeRemoteItems, activeRemoteSession, store.rightSidebarOpen],
   );
+  const sessionCheckpoints = useMemo(
+    () =>
+      store.activeSession
+        ? store.checkpoints.filter((c) => c.sessionId === store.activeSession!.sessionId)
+        : store.checkpoints,
+    [store.activeSession, store.checkpoints],
+  );
+  const nativeReviewCount = useMemo(() => {
+    if (!store.rightSidebarOpen || activeRemoteSession) return 0;
+    const fallbackCount = store.activeSession
+      ? extractNativeFallbackToolDiffs(store.activeSession.entries, sessionCheckpoints).length
+      : 0;
+    return sessionCheckpoints.length + fallbackCount;
+  }, [activeRemoteSession, sessionCheckpoints, store.activeSession, store.rightSidebarOpen]);
 
   if (!store.rightSidebarOpen) return null;
 
@@ -143,10 +158,7 @@ export function OsmatContextSidebar({
     devices: t.tabDevices,
   };
 
-  const sessionCheckpoints = store.activeSession
-    ? store.checkpoints.filter((c) => c.sessionId === store.activeSession!.sessionId)
-    : store.checkpoints;
-  const reviewCount = activeRemoteSession ? remoteDiffCount : sessionCheckpoints.length;
+  const reviewCount = activeRemoteSession ? remoteDiffCount : nativeReviewCount;
   const activeTodos =
     store.streamingRun && store.streamingRun.todos.length > 0
       ? store.streamingRun.todos

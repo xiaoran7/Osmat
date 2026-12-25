@@ -251,7 +251,8 @@ describe('@osmat/harness v2.0 — 3-Tier System Prompt & SessionPromptCache', ()
         return {
           toolCalls: [
             makeCall('cp1', 'context_checkpoint', {
-              action: 'fold_outputs',
+              action: 'handoff_phase',
+              keepRecentTurns: 1,
               summary: 'Finished verbose log phase and ready to refresh session prompt',
             }),
           ],

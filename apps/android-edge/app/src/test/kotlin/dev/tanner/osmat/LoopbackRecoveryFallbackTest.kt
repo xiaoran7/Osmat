@@ -7,6 +7,8 @@ import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.security.SecureConfigStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedReader
@@ -147,6 +149,218 @@ class LoopbackRecoveryFallbackTest {
         } finally {
             tempRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun surfaceRecoveryPlanAlwaysRecreatesAndShowsFallbackWhenRendererDiesUnderThrottle() {
+        // First crash: auto-recover and recreate
+        val first = WebViewRecoveryHelper.planSurfaceRecovery(
+            nowMs = 10_000L,
+            lastRecoveryAtMs = 0L,
+            consecutiveRecoveries = 0,
+            recreateRequested = true,
+            rendererGone = true,
+        )
+        assertEquals(WebViewRecoveryHelper.SurfaceRecoveryMode.AUTO_RECOVER, first.mode)
+        assertTrue(first.recreateWebView)
+        assertEquals(1, first.nextConsecutiveRecoveries)
+        assertEquals(10_000L, first.nextLastRecoveryAtMs)
+
+        // Second renderer crash within 2.5s cooldown: still recreate dead WebView and render fallback
+        val cooldownCrash = WebViewRecoveryHelper.planSurfaceRecovery(
+            nowMs = 11_000L,
+            lastRecoveryAtMs = 10_000L,
+            consecutiveRecoveries = 1,
+            recreateRequested = true,
+            rendererGone = true,
+        )
+        assertEquals(WebViewRecoveryHelper.SurfaceRecoveryMode.FALLBACK_ONLY, cooldownCrash.mode)
+        assertTrue(cooldownCrash.recreateWebView)
+        assertEquals(1, cooldownCrash.nextConsecutiveRecoveries)
+        assertEquals(10_000L, cooldownCrash.nextLastRecoveryAtMs)
+
+        // Fifth renderer crash within 120s budget window: still recreate dead WebView and render fallback
+        val budgetExhaustedCrash = WebViewRecoveryHelper.planSurfaceRecovery(
+            nowMs = 50_000L,
+            lastRecoveryAtMs = 10_000L,
+            consecutiveRecoveries = WebViewRecoveryHelper.MAX_CONSECUTIVE_RECOVERIES,
+            recreateRequested = false,
+            rendererGone = true,
+        )
+        assertEquals(WebViewRecoveryHelper.SurfaceRecoveryMode.FALLBACK_ONLY, budgetExhaustedCrash.mode)
+        assertTrue(budgetExhaustedCrash.recreateWebView)
+        assertEquals(WebViewRecoveryHelper.MAX_CONSECUTIVE_RECOVERIES, budgetExhaustedCrash.nextConsecutiveRecoveries)
+
+        // Throttled non-renderer-gone probe (e.g. onResume probe) skips cleanly
+        val throttledProbe = WebViewRecoveryHelper.planSurfaceRecovery(
+            nowMs = 11_000L,
+            lastRecoveryAtMs = 10_000L,
+            consecutiveRecoveries = 1,
+            recreateRequested = true,
+            rendererGone = false,
+        )
+        assertEquals(WebViewRecoveryHelper.SurfaceRecoveryMode.SKIP, throttledProbe.mode)
+        assertFalse(throttledProbe.recreateWebView)
+    }
+
+    @Test
+    fun liveLoopbackTargetRequiresPositivePortAndNonBlankToken() {
+        val valid = WebViewRecoveryHelper.resolveLiveLoopbackTarget(4391, "  tok_live_123  ")
+        assertNotNull(valid)
+        assertEquals(4391, valid!!.port)
+        assertEquals("tok_live_123", valid.token)
+        assertEquals("http://127.0.0.1:4391/index.html?osmat_token=tok_live_123", valid.buildBootUrl())
+
+        // Reject null/zero/negative ports and null/blank tokens
+        assertNull(WebViewRecoveryHelper.resolveLiveLoopbackTarget(null, "tok_live_123"))
+        assertNull(WebViewRecoveryHelper.resolveLiveLoopbackTarget(0, "tok_live_123"))
+        assertNull(WebViewRecoveryHelper.resolveLiveLoopbackTarget(-1, "tok_live_123"))
+        assertNull(WebViewRecoveryHelper.resolveLiveLoopbackTarget(4391, null))
+        assertNull(WebViewRecoveryHelper.resolveLiveLoopbackTarget(4391, ""))
+        assertNull(WebViewRecoveryHelper.resolveLiveLoopbackTarget(4391, "   "))
+    }
+
+    @Test
+    fun loopbackRecoveryDecisionRejectsStalePortAndTriggersRebindOrRestart() {
+        // Bound service with live port and non-blank token loads authenticated loopback target
+        val live = WebViewRecoveryHelper.resolveLoopbackRecoveryDecision(
+            serviceBound = true,
+            hasService = true,
+            boundPort = 4391,
+            loopbackToken = "live-token",
+        )
+        assertEquals(WebViewRecoveryHelper.LoopbackRecoveryAction.LOAD_LIVE_TARGET, live.action)
+        assertEquals(4391, live.target?.port)
+        assertEquals("live-token", live.target?.token)
+
+        // Unbound service (service == null) renders fallback immediately and rebinds service
+        val unbound = WebViewRecoveryHelper.resolveLoopbackRecoveryDecision(
+            serviceBound = false,
+            hasService = false,
+            boundPort = null,
+            loopbackToken = null,
+        )
+        assertEquals(WebViewRecoveryHelper.LoopbackRecoveryAction.RENDER_FALLBACK_AND_BIND_SERVICE, unbound.action)
+        assertNull(unbound.target)
+
+        // Bound service with boundPort == 0 renders fallback and restarts loopback server off UI thread
+        val stoppedServer = WebViewRecoveryHelper.resolveLoopbackRecoveryDecision(
+            serviceBound = true,
+            hasService = true,
+            boundPort = 0,
+            loopbackToken = "live-token",
+        )
+        assertEquals(WebViewRecoveryHelper.LoopbackRecoveryAction.RENDER_FALLBACK_AND_RESTART_SERVER, stoppedServer.action)
+        assertNull(stoppedServer.target)
+
+        // Bound service with live port but blank token refuses unauthenticated navigation
+        val blankToken = WebViewRecoveryHelper.resolveLoopbackRecoveryDecision(
+            serviceBound = true,
+            hasService = true,
+            boundPort = 4391,
+            loopbackToken = "   ",
+        )
+        assertEquals(WebViewRecoveryHelper.LoopbackRecoveryAction.RENDER_FALLBACK_ONLY, blankToken.action)
+        assertNull(blankToken.target)
+    }
+
+    @Test
+    fun packagedWebAssetInterceptionRequiresLiveBoundPortAndBlocksApiOrTraversal() {
+        // Never serve assets with 200 OK on DEFAULT_PORT when no live boundPort is active
+        assertFalse(
+            WebViewRecoveryHelper.shouldInterceptPackagedWebAsset(
+                method = "GET",
+                scheme = "http",
+                host = LoopbackControlServer.LOOPBACK_HOST,
+                port = LoopbackControlServer.DEFAULT_PORT,
+                rawPath = "/index.html",
+                liveBoundPort = 0,
+            ),
+        )
+        assertFalse(
+            WebViewRecoveryHelper.shouldInterceptPackagedWebAsset(
+                method = "GET",
+                scheme = "http",
+                host = LoopbackControlServer.LOOPBACK_HOST,
+                port = LoopbackControlServer.DEFAULT_PORT,
+                rawPath = "/index.html",
+                liveBoundPort = null,
+            ),
+        )
+
+        // Serves GET packaged assets on the live boundPort
+        assertTrue(
+            WebViewRecoveryHelper.shouldInterceptPackagedWebAsset(
+                method = "GET",
+                scheme = "http",
+                host = LoopbackControlServer.LOOPBACK_HOST,
+                port = 45123,
+                rawPath = "/index.html",
+                liveBoundPort = 45123,
+            ),
+        )
+        assertTrue(
+            WebViewRecoveryHelper.shouldInterceptPackagedWebAsset(
+                method = "GET",
+                scheme = "http",
+                host = LoopbackControlServer.LOOPBACK_HOST,
+                port = 45123,
+                rawPath = "/assets/app.js",
+                liveBoundPort = 45123,
+            ),
+        )
+
+        // Rejects mismatched ports, non-GET, API routes, and path traversal
+        assertFalse(
+            WebViewRecoveryHelper.shouldInterceptPackagedWebAsset(
+                method = "GET",
+                scheme = "http",
+                host = LoopbackControlServer.LOOPBACK_HOST,
+                port = LoopbackControlServer.DEFAULT_PORT,
+                rawPath = "/index.html",
+                liveBoundPort = 45123,
+            ),
+        )
+        assertFalse(
+            WebViewRecoveryHelper.shouldInterceptPackagedWebAsset(
+                method = "POST",
+                scheme = "http",
+                host = LoopbackControlServer.LOOPBACK_HOST,
+                port = 45123,
+                rawPath = "/index.html",
+                liveBoundPort = 45123,
+            ),
+        )
+        assertFalse(
+            WebViewRecoveryHelper.shouldInterceptPackagedWebAsset(
+                method = "GET",
+                scheme = "http",
+                host = LoopbackControlServer.LOOPBACK_HOST,
+                port = 45123,
+                rawPath = "/v1/health",
+                liveBoundPort = 45123,
+            ),
+        )
+        assertFalse(
+            WebViewRecoveryHelper.shouldInterceptPackagedWebAsset(
+                method = "GET",
+                scheme = "http",
+                host = LoopbackControlServer.LOOPBACK_HOST,
+                port = 45123,
+                rawPath = "/v3/remote/runners",
+                liveBoundPort = 45123,
+            ),
+        )
+        assertFalse(
+            WebViewRecoveryHelper.shouldInterceptPackagedWebAsset(
+                method = "GET",
+                scheme = "http",
+                host = LoopbackControlServer.LOOPBACK_HOST,
+                port = 45123,
+                rawPath = "/../secret.txt",
+                liveBoundPort = 45123,
+            ),
+        )
     }
 
     private fun fetchHealthStatus(port: Int): Int {

@@ -4,10 +4,12 @@
  * Author: Tanner
  */
 import type {
+  MagpieConcurrencyResponse,
   MagpieQuotaCard,
   MagpieQuotaWindow,
   MagpieUsageBucket,
   MagpieUsageRequestRow,
+  MagpieUsageSummaryResponse,
 } from '@osmat/protocol';
 
 export function asObj(v: unknown): Record<string, unknown> {
@@ -141,21 +143,40 @@ export function resolveUsageTotalTokens(
   return input + output;
 }
 
+export function resolveOptionalUsageTotalTokens(
+  raw: Record<string, unknown>,
+  input: number | null,
+  output: number | null,
+  cacheRead: number | null,
+  cacheWrite: number | null = null,
+): number | null {
+  const explicit = asOptNum(raw.total_tokens ?? raw.totalTokens ?? raw.tokens);
+  if (explicit !== undefined) return explicit;
+  if (input === null && output === null && cacheRead === null && cacheWrite === null) {
+    return null;
+  }
+  return resolveUsageTotalTokens(raw, input ?? 0, output ?? 0, cacheRead ?? 0, cacheWrite ?? 0);
+}
+
+function addOptionalMetric(acc: number | null, next: number | null): number | null {
+  return next === null ? acc : (acc ?? 0) + next;
+}
+
 function normalizeBucketItem(key: string, val: unknown): MagpieUsageBucket {
   const o = asObj(val);
-  const input = asNum(o.input_tokens ?? o.inputTokens ?? o.input);
-  const output = asNum(o.output_tokens ?? o.outputTokens ?? o.output);
-  const cacheRead = asNum(o.cache_read_tokens ?? o.cacheReadTokens ?? o.cache_read);
-  const cacheWrite = asNum(o.cache_write_tokens ?? o.cacheWriteTokens ?? o.cache_write);
+  const input = asOptNum(o.input_tokens ?? o.inputTokens ?? o.input) ?? null;
+  const output = asOptNum(o.output_tokens ?? o.outputTokens ?? o.output) ?? null;
+  const cacheRead = asOptNum(o.cache_read_tokens ?? o.cacheReadTokens ?? o.cache_read) ?? null;
+  const cacheWrite = asOptNum(o.cache_write_tokens ?? o.cacheWriteTokens ?? o.cache_write) ?? null;
   return {
     key,
     label: asStr(o.label ?? o.name, key),
-    requests: asNum(o.requests ?? o.calls ?? o.count),
+    requests: asOptNum(o.requests ?? o.calls ?? o.count) ?? null,
     inputTokens: input,
     outputTokens: output,
     cacheReadTokens: cacheRead,
-    totalTokens: resolveUsageTotalTokens(o, input, output, cacheRead, cacheWrite),
-    costUsd: asNum(o.cost_usd ?? o.costUsd ?? o.cost),
+    totalTokens: resolveOptionalUsageTotalTokens(o, input, output, cacheRead, cacheWrite),
+    costUsd: asOptNum(o.cost_usd ?? o.costUsd ?? o.cost) ?? null,
     errors: asOptNum(o.errors),
   };
 }
@@ -237,6 +258,17 @@ export function normalizeRequestRow(raw: unknown, idx: number): MagpieUsageReque
     nonEmptyStr(o.account_label) ||
     nonEmptyStr(o.agentName) ||
     nonEmptyStr(o.agent);
+  const inputTokens = asOptNum(o.input_tokens ?? o.inputTokens ?? o.prompt_tokens ?? o.in) ?? null;
+  const outputTokens = asOptNum(o.output_tokens ?? o.outputTokens ?? o.completion_tokens ?? o.out) ?? null;
+  const cacheReadTokens = asOptNum(o.cache_read_tokens ?? o.cacheReadTokens ?? o.cache_read);
+  const cacheWriteTokens = asOptNum(o.cache_write_tokens ?? o.cacheWriteTokens ?? o.cache_write);
+  const totalTokens = resolveOptionalUsageTotalTokens(
+    o,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens ?? null,
+    cacheWriteTokens ?? null,
+  );
   return {
     id: asStr(o.id ?? o.request_id ?? o.req_id, routeId || `req_${idx}`),
     timestamp: asStr(o.timestamp ?? o.created_at ?? o.ts ?? o.time ?? o.t),
@@ -244,13 +276,15 @@ export function normalizeRequestRow(raw: unknown, idx: number): MagpieUsageReque
     provider: providerLabel || undefined,
     account: accountLabel || undefined,
     status: asOptNum(o.status ?? o.status_code),
-    inputTokens: asNum(o.input_tokens ?? o.inputTokens ?? o.prompt_tokens ?? o.in),
-    outputTokens: asNum(o.output_tokens ?? o.outputTokens ?? o.completion_tokens ?? o.out),
-    cacheReadTokens: asOptNum(o.cache_read_tokens ?? o.cacheReadTokens ?? o.cache_read),
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    totalTokens,
     costUsd: asOptNum(o.cost_usd ?? o.costUsd ?? o.cost),
-    latencyMs: asOptNum(o.latency_ms ?? o.duration_ms ?? o.ms),
+    latencyMs: asOptNum(o.latencyMs ?? o.latency_ms ?? o.duration_ms ?? o.ms),
     ttftMs: asOptNum(o.ttft_ms ?? o.ttftMs),
-    sessionId: asStr(o.session_id ?? o.session ?? o.native_session) || undefined,
+    sessionId: asStr(o.sessionId ?? o.session_id ?? o.session ?? o.native_session) || undefined,
     error: asStr(o.error) || undefined,
   };
 }
@@ -277,14 +311,14 @@ export function summarizeUsageWindowFromSeries(
   rawUsage: Record<string, unknown>,
   window: string,
 ): {
-  requests: number;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-  totalTokens: number;
-  costUsd: number;
-  errors: number;
+  requests: number | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens: number | null;
+  cacheWriteTokens: number | null;
+  totalTokens: number | null;
+  costUsd: number | null;
+  errors: number | null;
   byModel: MagpieUsageBucket[];
   byProvider: MagpieUsageBucket[];
   byAccount: MagpieUsageBucket[];
@@ -308,15 +342,30 @@ export function summarizeUsageWindowFromSeries(
     return ts + 24 * 60 * 60 * 1000 >= cutoffMs;
   });
   if (parseableCount === 0) return null;
+  if (selected.length === 0) {
+    return {
+      requests: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 0,
+      costUsd: 0,
+      errors: 0,
+      byModel: [],
+      byProvider: [],
+      byAccount: [],
+    };
+  }
 
-  let requests = 0;
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cacheReadTokens = 0;
-  let cacheWriteTokens = 0;
-  let totalTokens = 0;
-  let costUsd = 0;
-  let errors = 0;
+  let requests: number | null = null;
+  let inputTokens: number | null = null;
+  let outputTokens: number | null = null;
+  let cacheReadTokens: number | null = null;
+  let cacheWriteTokens: number | null = null;
+  let totalTokens: number | null = null;
+  let costUsd: number | null = null;
+  let errors: number | null = null;
   const modelMap = new Map<string, MagpieUsageBucket>();
   const providerMap = new Map<string, MagpieUsageBucket>();
   const accountMap = new Map<string, MagpieUsageBucket>();
@@ -330,42 +379,48 @@ export function summarizeUsageWindowFromSeries(
     const prev = map.get(key) ?? {
       key,
       label: asStr(bo.label ?? bo.name, key),
-      requests: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      cacheReadTokens: 0,
-      totalTokens: 0,
-      costUsd: 0,
+      requests: null,
+      inputTokens: null,
+      outputTokens: null,
+      cacheReadTokens: null,
+      totalTokens: null,
+      costUsd: null,
     };
-    const input = asNum(bo.input_tokens ?? bo.inputTokens ?? bo.input);
-    const output = asNum(bo.output_tokens ?? bo.outputTokens ?? bo.output);
-    const cacheRead = asNum(bo.cache_read_tokens ?? bo.cacheReadTokens ?? bo.cache_read);
-    const cacheWrite = asNum(bo.cache_write_tokens ?? bo.cacheWriteTokens ?? bo.cache_write);
+    const input = asOptNum(bo.input_tokens ?? bo.inputTokens ?? bo.input) ?? null;
+    const output = asOptNum(bo.output_tokens ?? bo.outputTokens ?? bo.output) ?? null;
+    const cacheRead = asOptNum(bo.cache_read_tokens ?? bo.cacheReadTokens ?? bo.cache_read) ?? null;
+    const cacheWrite = asOptNum(bo.cache_write_tokens ?? bo.cacheWriteTokens ?? bo.cache_write) ?? null;
     const bucketErrors = asOptNum(bo.errors);
-    prev.requests += asNum(bo.calls ?? bo.requests ?? bo.count);
-    prev.inputTokens += input;
-    prev.outputTokens += output;
-    prev.cacheReadTokens += cacheRead;
-    prev.totalTokens += resolveUsageTotalTokens(bo, input, output, cacheRead, cacheWrite);
-    prev.costUsd += asNum(bo.cost ?? bo.costUsd ?? bo.cost_usd);
+    prev.requests = addOptionalMetric(prev.requests, asOptNum(bo.calls ?? bo.requests ?? bo.count) ?? null);
+    prev.inputTokens = addOptionalMetric(prev.inputTokens, input);
+    prev.outputTokens = addOptionalMetric(prev.outputTokens, output);
+    prev.cacheReadTokens = addOptionalMetric(prev.cacheReadTokens, cacheRead);
+    prev.totalTokens = addOptionalMetric(
+      prev.totalTokens,
+      resolveOptionalUsageTotalTokens(bo, input, output, cacheRead, cacheWrite),
+    );
+    prev.costUsd = addOptionalMetric(prev.costUsd, asOptNum(bo.cost ?? bo.costUsd ?? bo.cost_usd) ?? null);
     if (bucketErrors !== undefined) prev.errors = (prev.errors ?? 0) + bucketErrors;
     map.set(key, prev);
   };
 
   for (const item of selected) {
     const eo = asObj(item);
-    const bInput = asNum(eo.input ?? eo.input_tokens ?? eo.inputTokens);
-    const bOutput = asNum(eo.output ?? eo.output_tokens ?? eo.outputTokens);
-    const bCacheRead = asNum(eo.cache_read ?? eo.cache_read_tokens ?? eo.cacheReadTokens);
-    const bCacheWrite = asNum(eo.cache_write ?? eo.cache_write_tokens ?? eo.cacheWriteTokens);
-    requests += asNum(eo.calls ?? eo.requests);
-    inputTokens += bInput;
-    outputTokens += bOutput;
-    cacheReadTokens += bCacheRead;
-    cacheWriteTokens += bCacheWrite;
-    totalTokens += resolveUsageTotalTokens(eo, bInput, bOutput, bCacheRead, bCacheWrite);
-    costUsd += asNum(eo.cost ?? eo.cost_usd);
-    errors += asNum(eo.errors);
+    const bInput = asOptNum(eo.input ?? eo.input_tokens ?? eo.inputTokens) ?? null;
+    const bOutput = asOptNum(eo.output ?? eo.output_tokens ?? eo.outputTokens) ?? null;
+    const bCacheRead = asOptNum(eo.cache_read ?? eo.cache_read_tokens ?? eo.cacheReadTokens) ?? null;
+    const bCacheWrite = asOptNum(eo.cache_write ?? eo.cache_write_tokens ?? eo.cacheWriteTokens) ?? null;
+    requests = addOptionalMetric(requests, asOptNum(eo.calls ?? eo.requests) ?? null);
+    inputTokens = addOptionalMetric(inputTokens, bInput);
+    outputTokens = addOptionalMetric(outputTokens, bOutput);
+    cacheReadTokens = addOptionalMetric(cacheReadTokens, bCacheRead);
+    cacheWriteTokens = addOptionalMetric(cacheWriteTokens, bCacheWrite);
+    totalTokens = addOptionalMetric(
+      totalTokens,
+      resolveOptionalUsageTotalTokens(eo, bInput, bOutput, bCacheRead, bCacheWrite),
+    );
+    costUsd = addOptionalMetric(costUsd, asOptNum(eo.cost ?? eo.cost_usd ?? eo.costUsd) ?? null);
+    errors = addOptionalMetric(errors, asOptNum(eo.errors) ?? null);
     const by = asObj(eo.by);
     const byMod = asObj(by.model);
     for (const [k, v] of Object.entries(byMod)) accumulateBucket(modelMap, k, v);
@@ -375,6 +430,7 @@ export function summarizeUsageWindowFromSeries(
     for (const [k, v] of Object.entries(byAcc)) accumulateBucket(accountMap, k, v);
   }
 
+  const byTokensDesc = (a: MagpieUsageBucket, b: MagpieUsageBucket) => (b.totalTokens ?? -1) - (a.totalTokens ?? -1);
   return {
     requests,
     inputTokens,
@@ -384,8 +440,60 @@ export function summarizeUsageWindowFromSeries(
     totalTokens,
     costUsd,
     errors,
-    byModel: Array.from(modelMap.values()).sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 20),
-    byProvider: Array.from(providerMap.values()).sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 20),
-    byAccount: Array.from(accountMap.values()).sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 20),
+    byModel: Array.from(modelMap.values()).sort(byTokensDesc).slice(0, 20),
+    byProvider: Array.from(providerMap.values()).sort(byTokensDesc).slice(0, 20),
+    byAccount: Array.from(accountMap.values()).sort(byTokensDesc).slice(0, 20),
+  };
+}
+
+export function normalizeUsageSummary(raw: unknown, window: string): MagpieUsageSummaryResponse {
+  const o = asObj(raw);
+  const windowed = summarizeUsageWindowFromSeries(o, window);
+  if (windowed) {
+    return {
+      ok: true,
+      window,
+      ...windowed,
+    };
+  }
+  const totals = asObj(o.totals ?? o.summary ?? o);
+  const input = asOptNum(totals.input_tokens ?? totals.inputTokens ?? totals.input) ?? null;
+  const output = asOptNum(totals.output_tokens ?? totals.outputTokens ?? totals.output) ?? null;
+  const cacheRead = asOptNum(totals.cache_read_tokens ?? totals.cacheReadTokens ?? totals.cache_read) ?? null;
+  const cacheWrite = asOptNum(totals.cache_write_tokens ?? totals.cacheWriteTokens ?? totals.cache_write) ?? null;
+  return {
+    ok: true,
+    window,
+    requests: asOptNum(totals.requests ?? totals.calls ?? totals.count) ?? null,
+    inputTokens: input,
+    outputTokens: output,
+    cacheReadTokens: cacheRead,
+    cacheWriteTokens: cacheWrite,
+    totalTokens: resolveOptionalUsageTotalTokens(totals, input, output, cacheRead, cacheWrite),
+    costUsd: asOptNum(totals.cost_usd ?? totals.costUsd ?? totals.cost) ?? null,
+    errors: asOptNum(totals.errors) ?? null,
+    byModel: normalizeBucketList(o.by_model ?? o.byModel ?? o.models).slice(0, 24),
+    byProvider: normalizeBucketList(o.by_provider ?? o.byProvider ?? o.providers).slice(0, 24),
+    byAccount: normalizeBucketList(o.by_account ?? o.byAccount ?? o.accounts).slice(0, 24),
+  };
+}
+
+export function normalizeConcurrencyPayload(raw: unknown): MagpieConcurrencyResponse {
+  const o = asObj(raw);
+  const activeItems = Array.isArray(o.active)
+    ? (o.active as Array<Record<string, unknown>>)
+    : Array.isArray(o.requests)
+      ? (o.requests as Array<Record<string, unknown>>)
+      : [];
+  const activeCount = Array.isArray(o.active)
+    ? o.active.length
+    : (asOptNum(o.active) ?? asOptNum(o.requests) ?? (Array.isArray(o.requests) ? activeItems.length : null));
+  return {
+    ok: true,
+    active: activeCount,
+    waiting: asOptNum(o.waiting) ?? null,
+    requests: activeItems,
+    keys: Array.isArray(o.keys) ? (o.keys as Array<Record<string, unknown>>) : [],
+    tools: Array.isArray(o.tools) ? (o.tools as Array<Record<string, unknown>>) : [],
   };
 }
