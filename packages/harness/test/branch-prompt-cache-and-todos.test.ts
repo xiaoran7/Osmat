@@ -322,31 +322,56 @@ describe('Branch-lineage prompt cache and tree-derived branch todos', () => {
     expect(a1.prompt.systemBlocks[2]).toContain('EPOCH_1_ROOT');
     expect(a1.prompt.systemBlocks[2]).toContain('gitDirtyFiles=0');
 
-    // Mid-epoch memory mutation + volatile-only tail refresh on Branch A (gitDirtyCount 0 -> 2)
+    // Mid-epoch memory mutation + gitDirtyCount drift on Branch A (0 -> 2) hits cache without invalidating systemBlocks[2]
     memoryStore.add('MEMORY.md', 'MID_EPOCH_DRIFT_SHOULD_STAY_FROZEN');
     const a2 = cache.getOrCompile(
       'sess-pin-branch',
       { ...base, capabilities: { platform: 'linux', workspaceRoot: '/tmp/ws', gitDirtyCount: 2 }, memory: memoryStore.getState() },
       'leaf-a',
     );
-    expect(a2.fromCache).toBe(false);
-    expect(a2.prompt.systemBlocks[2]).toContain('gitDirtyFiles=2');
+    expect(a2.fromCache).toBe(true);
+    expect(a2.prompt.systemBlocks).toEqual(a1.prompt.systemBlocks);
+    expect(a2.prompt.systemBlocks[2]).toContain('gitDirtyFiles=0');
     expect(a2.prompt.systemBlocks[2]).toContain('EPOCH_1_ROOT');
     expect(a2.prompt.systemBlocks[2]).not.toContain('MID_EPOCH_DRIFT_SHOULD_STAY_FROZEN');
-    expect(a2.prompt.cachePrefixPreserved).toBe(true);
 
-    // Read-only preview on Branch A with another tail change also stays pinned without mutating cache
+    // Hashed config change on Branch A recompiles while keeping both memory and runtime snapshots pinned
+    const a3 = cache.getOrCompile(
+      'sess-pin-branch',
+      {
+        ...base,
+        startInstruction: 'branch-a-focus',
+        capabilities: { platform: 'linux', workspaceRoot: '/tmp/ws', gitDirtyCount: 2 },
+        memory: memoryStore.getState(),
+      },
+      'leaf-a',
+    );
+    expect(a3.fromCache).toBe(false);
+    expect(a3.prompt.systemBlocks[2]).toContain('branch-a-focus');
+    expect(a3.prompt.systemBlocks[2]).toContain('gitDirtyFiles=0');
+    expect(a3.prompt.systemBlocks[2]).toContain('EPOCH_1_ROOT');
+    expect(a3.prompt.systemBlocks[2]).not.toContain('MID_EPOCH_DRIFT_SHOULD_STAY_FROZEN');
+    expect(a3.prompt.cachePrefixPreserved).toBe(true);
+
+    // Read-only preview on Branch A stays pinned without mutating cache
     const prevA = previewSessionPrompt(
       cache,
       'sess-pin-branch',
-      { ...base, capabilities: { platform: 'linux', workspaceRoot: '/tmp/ws', gitDirtyCount: 5 }, memory: memoryStore.getState() },
+      {
+        ...base,
+        startInstruction: 'preview-only-focus',
+        capabilities: { platform: 'linux', workspaceRoot: '/tmp/ws', gitDirtyCount: 5 },
+        memory: memoryStore.getState(),
+      },
       'leaf-a',
     );
     expect(prevA.fromCache).toBe(false);
-    expect(prevA.prompt.systemBlocks[2]).toContain('gitDirtyFiles=5');
+    expect(prevA.prompt.systemBlocks[2]).toContain('preview-only-focus');
+    expect(prevA.prompt.systemBlocks[2]).toContain('gitDirtyFiles=0');
     expect(prevA.prompt.systemBlocks[2]).toContain('EPOCH_1_ROOT');
     expect(prevA.prompt.systemBlocks[2]).not.toContain('MID_EPOCH_DRIFT_SHOULD_STAY_FROZEN');
-    expect(cache.get('sess-pin-branch', 'leaf-a')?.systemBlocks[2]).toContain('gitDirtyFiles=2');
+    expect(cache.get('sess-pin-branch', 'leaf-a')?.systemBlocks[2]).toContain('branch-a-focus');
+    expect(cache.get('sess-pin-branch', 'leaf-a')?.systemBlocks[2]).not.toContain('preview-only-focus');
 
     // Sibling Branch B starts fresh with current live memory (EPOCH_1_ROOT + MID_EPOCH_DRIFT...) and stays isolated from Branch A
     const b1 = cache.getOrCompile(

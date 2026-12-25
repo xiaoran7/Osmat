@@ -71,7 +71,7 @@
 
 ### 2. Osmat Agent 与 AgentHub Remote v3 验收清单（2026-12-18）
 
-Server、Android 与 Web 统一消费 `@xiaoran7/agenthub-remote-core@2.8.79`（源自 `vendor/agenthub`），覆盖 `/v1/auth/login`、`/v3/remote/*`、`fs_guard` 目录启动、审批、提问与控制权围栏。桌面由 Rust `runner_runtime.rs` 与服务端 `AgentHubRunnerSidecarManager` 只读复用已有 `:4200` 实例（`external_running`）。
+Server、Android 与 Web 统一消费 `@xiaoran7/agenthub-remote-core@2.8.81`（源自 `vendor/agenthub`），覆盖 `/v1/auth/login`、`/v3/remote/*`、`fs_guard` 目录启动、审批、提问与控制权围栏。桌面由 Rust `runner_runtime.rs` 与服务端 `AgentHubRunnerSidecarManager` 只读复用已有 `:4200` 实例（`external_running`）。
 
 2026-12-18 从 `b841cd6`（2.9.5）开始，用 `f43f6fa`（2.9.6）复验修复。手机为上述 vivo，Windows 使用独立 Hub、浏览器和内置 Runner，配套 AgentHub 开发分支从 `64b6358` 更新至 `cb419df`。真机与桌面经 USB 访问独立的 SQLite 网关，测试账号、工作区和 WebView 数据隔离。模型请求由 Magpie 实际处理，异常场景注明注入方式。
 

@@ -1,24 +1,20 @@
 use std::{
     collections::VecDeque,
-    io::{BufReader, BufWriter, Read, Write},
+    io::BufWriter,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Stdio},
-    sync::{
-        Arc, Mutex,
-        mpsc::{self, Receiver, TryRecvError},
-    },
-    thread::{self, JoinHandle},
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
 
 use super::{
-    BoundedLine, ChildJob, CollectorError, MAX_PROTOCOL_LINE_BYTES, ProtocolRead, TurnOptions,
-    configure_process_group, read_bounded_line,
+    ChildJob, CollectorError, MAX_PROTOCOL_LINE_BYTES, ProtocolRead, TurnOptions,
+    configure_process_group,
+    stdio_transport::{StderrCapture, spawn_json_line_reader, write_json_line},
 };
-
-const MAX_STDERR_CAPTURE_BYTES: usize = 8192;
 
 /// A persistent, bidirectional Claude Code session running via:
 /// `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages`
@@ -31,8 +27,7 @@ pub struct ClaudeProcessSession {
     stdin: BufWriter<ChildStdin>,
     receiver: Receiver<ProtocolRead>,
     _reader: Option<JoinHandle<()>>,
-    _stderr_reader: Option<JoinHandle<()>>,
-    stderr_buf: Arc<Mutex<String>>,
+    stderr: StderrCapture,
     job: Option<ChildJob>,
     session_id: String,
     cwd: PathBuf,
@@ -158,65 +153,8 @@ impl ClaudeProcessSession {
                 }
             };
 
-        let stderr_buf = Arc::new(Mutex::new(String::new()));
-        let stderr_clone = stderr_buf.clone();
-        let stderr_reader = thread::spawn(move || {
-            let mut reader = BufReader::new(stderr);
-            let mut chunk = [0_u8; 1024];
-            while let Ok(n) = reader.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                let piece = String::from_utf8_lossy(&chunk[..n]);
-                if let Ok(mut guard) = stderr_clone.lock()
-                    && guard.len() < MAX_STDERR_CAPTURE_BYTES
-                {
-                    let remaining = MAX_STDERR_CAPTURE_BYTES - guard.len();
-                    if piece.len() <= remaining {
-                        guard.push_str(&piece);
-                    } else {
-                        let end = piece.floor_char_boundary(remaining);
-                        guard.push_str(&piece[..end]);
-                    }
-                }
-            }
-        });
-
-        let (sender, receiver) = mpsc::channel();
-        let reader = thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                match read_bounded_line(&mut reader) {
-                    BoundedLine::Line(line) => {
-                        let parsed: Result<Value, _> = serde_json::from_str(&line);
-                        match parsed {
-                            Ok(msg) => {
-                                if sender.send(ProtocolRead::Message(msg)).is_err() {
-                                    break;
-                                }
-                                crate::remote_host::wake::notify();
-                            }
-                            Err(source) => {
-                                let _ = sender.send(ProtocolRead::InvalidJson(source));
-                                break;
-                            }
-                        }
-                    }
-                    BoundedLine::TooLarge => {
-                        let _ = sender.send(ProtocolRead::LineTooLarge);
-                        break;
-                    }
-                    BoundedLine::Io(source) => {
-                        let _ = sender.send(ProtocolRead::Io(source));
-                        break;
-                    }
-                    BoundedLine::Eof => {
-                        let _ = sender.send(ProtocolRead::Eof);
-                        break;
-                    }
-                }
-            }
-        });
+        let stderr = StderrCapture::spawn(stderr);
+        let (receiver, reader) = spawn_json_line_reader(stdout, false);
 
         let mut session = Self {
             program: program.clone(),
@@ -224,8 +162,7 @@ impl ClaudeProcessSession {
             stdin: BufWriter::new(stdin),
             receiver,
             _reader: Some(reader),
-            _stderr_reader: Some(stderr_reader),
-            stderr_buf,
+            stderr,
             job,
             session_id: validated_resume_id.unwrap_or_default().to_string(),
             cwd: cwd_path,
@@ -334,17 +271,7 @@ impl ClaudeProcessSession {
     }
 
     pub fn last_stderr(&self) -> String {
-        let raw = self
-            .stderr_buf
-            .lock()
-            .ok()
-            .map(|g| g.trim().to_string())
-            .unwrap_or_default();
-        if raw.is_empty() {
-            return String::new();
-        }
-        let scrubbed = crate::privacy::redact_paths_inside_text(&raw);
-        scrubbed.chars().take(512).collect()
+        self.stderr.last_stderr()
     }
 
     pub fn is_turn_in_progress(&self) -> bool {
@@ -402,19 +329,7 @@ impl ClaudeProcessSession {
     }
 
     fn send_json(&mut self, message: &Value) -> Result<(), CollectorError> {
-        serde_json::to_writer(&mut self.stdin, message).map_err(|source| {
-            CollectorError::InvalidJson {
-                program: self.program.clone(),
-                source,
-            }
-        })?;
-        self.stdin
-            .write_all(b"\n")
-            .and_then(|_| self.stdin.flush())
-            .map_err(|source| CollectorError::Io {
-                program: self.program.clone(),
-                source,
-            })
+        write_json_line(&mut self.stdin, &self.program, message)
     }
 
     /// Drains raw stdout messages collected so far.

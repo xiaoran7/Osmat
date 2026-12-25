@@ -321,20 +321,30 @@ export async function fetchPlatformAudit(scope: PlatformAuditScope, before?: str
   return (await res.json()) as PlatformAuditPage;
 }
 
-export function consumeUrlHashToken(): string {
+export function readUrlHashToken(): string {
   if (typeof window === 'undefined') return '';
   const rawHash = window.location.hash.replace(/^#/, '');
   const hashParams = new URLSearchParams(rawHash);
   const queryParams = new URLSearchParams(window.location.search);
-  const token = (hashParams.get('token') ?? queryParams.get('token') ?? '').trim();
-  if (rawHash || queryParams.has('token')) {
-    queryParams.delete('token');
-    const cleanSearch = queryParams.toString();
-    const cleanUrl = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}`;
-    try {
-      window.history.replaceState(null, '', cleanUrl);
-    } catch { /* ignore */ }
-  }
+  return (hashParams.get('token') ?? queryParams.get('token') ?? '').trim();
+}
+
+export function scrubUrlHashToken(): void {
+  if (typeof window === 'undefined') return;
+  const rawHash = window.location.hash.replace(/^#/, '');
+  const queryParams = new URLSearchParams(window.location.search);
+  if (!rawHash && !queryParams.has('token')) return;
+  queryParams.delete('token');
+  const cleanSearch = queryParams.toString();
+  const cleanUrl = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}`;
+  try {
+    window.history.replaceState(null, '', cleanUrl);
+  } catch { /* ignore */ }
+}
+
+export function consumeUrlHashToken(): string {
+  const token = readUrlHashToken();
+  scrubUrlHashToken();
   return token;
 }
 

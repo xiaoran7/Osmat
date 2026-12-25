@@ -26,6 +26,22 @@ export interface LocalFallbackEventFrame {
   payload: Record<string, unknown>;
 }
 
+export const LOCAL_UNBOUND_RUNNER_ID = 'local-osmat-runner';
+
+const PRE_DELIVERY_LOCAL_ERROR_CODES = new Set(['daemon_starting', 'host_queue_timeout', 'host_not_running']);
+
+export function isSyntheticLocalRunnerId(runnerId: string | null | undefined): boolean {
+  return typeof runnerId === 'string' && runnerId.trim() === LOCAL_UNBOUND_RUNNER_ID;
+}
+
+export function syntheticRunnerUnavailableResult(): LocalDirectHttpResult {
+  return {
+    handled: true,
+    status: 503,
+    body: { ok: false, local_direct: true, error: 'runner_offline' },
+  };
+}
+
 export function isHostGenerationMismatchCode(code: string | null | undefined): boolean {
   return code === 'host_generation_mismatch' || code === 'stale_host_generation';
 }
@@ -40,6 +56,39 @@ export function translateLocalExecuteResponse(
   if (envelope?.type === 'error') {
     const errObj = asObj(envelope.result);
     const code = typeof errObj?.code === 'string' ? errObj.code : 'local_runner_error';
+    if (code === 'command_timeout') {
+      const commandId =
+        typeof fallbackCommandId === 'string' && fallbackCommandId.trim()
+          ? fallbackCommandId.trim()
+          : undefined;
+      return {
+        result: {
+          handled: true,
+          status: 504,
+          body: {
+            ok: false,
+            local_direct: true,
+            indeterminate: true,
+            error: 'command_timeout',
+            message: 'command_timeout',
+            ...(commandId ? { commandId } : {}),
+          },
+        },
+        invalidateRunnerStatus: false,
+        invalidateSnapshots: true,
+      };
+    }
+    if (PRE_DELIVERY_LOCAL_ERROR_CODES.has(code)) {
+      return {
+        result: {
+          handled: true,
+          status: 503,
+          body: { ok: false, local_direct: true, error: code, message: code },
+        },
+        invalidateRunnerStatus: true,
+        invalidateSnapshots: true,
+      };
+    }
     const mismatch = isHostGenerationMismatchCode(code);
     return {
       result: {

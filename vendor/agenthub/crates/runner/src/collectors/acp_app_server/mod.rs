@@ -1,18 +1,18 @@
 use std::{
     collections::{HashMap, VecDeque},
-    io::{BufReader, BufWriter, Read, Write},
+    io::BufWriter,
     path::Path,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
-    thread::{self, JoinHandle},
+    sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
 
 use super::{
-    BoundedLine, ChildJob, CollectorError, ProtocolRead, configure_process_group,
-    read_bounded_line, sanitize_protocol_message,
+    ChildJob, CollectorError, ProtocolRead, configure_process_group, sanitize_protocol_message,
+    stdio_transport::{StderrCapture, spawn_json_line_reader, write_json_line},
 };
 
 pub mod types;

@@ -1,4 +1,9 @@
 import type { RemoteCommand } from "./protocol.js";
+import {
+  getVerifiedAppendNode,
+  isNonEmptyHistorySnapshot,
+  recordAppendNode,
+} from "./remote-event-lineage.js";
 import { trimSupersededEvents } from "./remote-fold-helpers.js";
 import type { RemoteEvent } from "./remote-types.js";
 
@@ -78,11 +83,51 @@ export function mergeMonotonicEvents(
   batch: RemoteEvent[],
   cursor: number,
 ): { nextEvents: RemoteEvent[]; nextCursor: number; changed: boolean } {
+  const accNode = getVerifiedAppendNode(accumulated);
+  if (accNode !== undefined && accNode.trimmed) {
+    const maxAccCursor = Math.max(cursor, accNode.maxCursor);
+    let prevCursor = accNode.maxCursor;
+    let canFastAppend = true;
+    let hasSnapshot = false;
+    const fresh: RemoteEvent[] = [];
+    for (let i = 0; i < batch.length; i++) {
+      const ev = batch[i]!;
+      if (ev.cursor <= cursor) continue;
+      if (ev.cursor <= prevCursor) {
+        canFastAppend = false;
+        break;
+      }
+      if (isNonEmptyHistorySnapshot(ev)) {
+        hasSnapshot = true;
+      }
+      prevCursor = ev.cursor;
+      fresh.push(ev);
+    }
+    if (canFastAppend && fresh.length === 0) {
+      return {
+        nextEvents: accumulated,
+        nextCursor: maxAccCursor,
+        changed: false,
+      };
+    }
+    if (canFastAppend && !hasSnapshot) {
+      const nextEvents = accumulated.concat(fresh);
+      recordAppendNode(nextEvents, accNode, prevCursor, true);
+      return {
+        nextEvents,
+        nextCursor: Math.max(maxAccCursor, prevCursor),
+        changed: true,
+      };
+    }
+  }
+
   const seenCursors = new Set<number>();
   let maxAccCursor = cursor;
+  let actualMaxEventCursor = -Infinity;
   for (const ev of accumulated) {
     seenCursors.add(ev.cursor);
     if (ev.cursor > maxAccCursor) maxAccCursor = ev.cursor;
+    if (ev.cursor > actualMaxEventCursor) actualMaxEventCursor = ev.cursor;
   }
 
   const fresh: RemoteEvent[] = [];
@@ -108,6 +153,7 @@ export function mergeMonotonicEvents(
       : -Infinity;
   for (const ev of fresh) {
     if (ev.cursor > maxCursor) maxCursor = ev.cursor;
+    if (ev.cursor > actualMaxEventCursor) actualMaxEventCursor = ev.cursor;
     if (ev.cursor < prevCursor) needsSort = true;
     prevCursor = ev.cursor;
   }
@@ -117,6 +163,14 @@ export function mergeMonotonicEvents(
     combined.sort((a, b) => a.cursor - b.cursor);
   }
   const merged = trimSupersededEvents(combined);
+  let mergedMaxCursor = actualMaxEventCursor;
+  if (merged !== combined) {
+    mergedMaxCursor = -Infinity;
+    for (const ev of merged) {
+      if (ev.cursor > mergedMaxCursor) mergedMaxCursor = ev.cursor;
+    }
+  }
+  recordAppendNode(merged, null, mergedMaxCursor, true);
   return { nextEvents: merged, nextCursor: maxCursor, changed: true };
 }
 

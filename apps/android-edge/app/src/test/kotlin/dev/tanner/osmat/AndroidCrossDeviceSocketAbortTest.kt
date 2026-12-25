@@ -2,6 +2,7 @@ package dev.tanner.osmat
 
 import dev.tanner.osmat.agenthub.AgentHubGatewayClient
 import dev.tanner.osmat.agenthub.AndroidCrossDeviceBridge
+import dev.tanner.osmat.keepalive.LoopbackControlServer
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.buildJsonObject
@@ -168,6 +169,165 @@ class AndroidCrossDeviceSocketAbortTest {
             runCatching { server.close() }
             serverThread.join(1_000)
             pool.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun notifyNetworkChangedPropagatesToRelayWorkerAndAbortsWedgedLongPollUnderOneSecond() {
+        val firstPollEntered = CountDownLatch(1)
+        val secondPollEntered = CountDownLatch(1)
+        val pollCount = AtomicInteger(0)
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val alive = AtomicBoolean(true)
+        val serverThread = Thread {
+            while (alive.get() && !server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                Thread {
+                    sock.use { s ->
+                        val ins = s.getInputStream()
+                        val headerBuf = StringBuilder()
+                        while (true) {
+                            val b = ins.read()
+                            if (b < 0) break
+                            headerBuf.append(b.toChar())
+                            if (headerBuf.length >= 4 && headerBuf.endsWith("\r\n\r\n")) break
+                        }
+                        val firstLine = headerBuf.toString().lineSequence().firstOrNull().orEmpty()
+                        val target = firstLine.split(' ').getOrNull(1).orEmpty()
+                        val out = s.getOutputStream()
+                        if (target.startsWith("/v3/remote/mobile-nodes/heartbeat")) {
+                            val body = """{"ok":true}""".toByteArray(StandardCharsets.UTF_8)
+                            out.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+                            out.write(body)
+                            out.flush()
+                            return@use
+                        }
+                        if (target.startsWith("/v3/remote/mobile-nodes/") && target.contains("/poll")) {
+                            val n = pollCount.incrementAndGet()
+                            if (n == 1) {
+                                firstPollEntered.countDown()
+                                // Simulate wedged 35-second long-poll on stale Wi-Fi socket
+                                Thread.sleep(15_000)
+                            } else {
+                                secondPollEntered.countDown()
+                                val body = """{"ok":true,"command":null}""".toByteArray(StandardCharsets.UTF_8)
+                                out.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+                                out.write(body)
+                                out.flush()
+                            }
+                            return@use
+                        }
+                        // Reject keepalive stream cleanly so test focuses on relay worker
+                        out.write("HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val tempDir = Files.createTempDirectory("osmat-relay-handover-").toFile()
+        val secretKey = SecretKeySpec(ByteArray(32) { 0x45 }, "AES")
+        val configStore = SecureConfigStore(secretKey = secretKey, storageDir = tempDir)
+        configStore.saveAgentHubConfig(baseUrl = "http://127.0.0.1:${server.localPort}", token = "tok-handover")
+        val loopback = LoopbackControlServer(
+            context = null,
+            requestedPort = 0,
+            configStore = configStore,
+            posixShell = EmbeddedPosixShell(workspaceRoot = tempDir),
+        )
+        try {
+            loopback.crossDeviceBridge.updateConfig(buildJsonObject { put("allowRemoteDeviceControl", true) })
+            loopback.startNativeKeepAliveStream()
+
+            assertTrue("Expected first wedged long-poll to reach server", firstPollEntered.await(3, TimeUnit.SECONDS))
+            val handoverStartMs = System.currentTimeMillis()
+            loopback.notifyNetworkChanged()
+
+            assertTrue("Expected relay to abort wedged poll and reconnect promptly", secondPollEntered.await(1, TimeUnit.SECONDS))
+            val handoverElapsedMs = System.currentTimeMillis() - handoverStartMs
+            assertTrue("Handover abort + reconnect must complete in < 1000ms, took ${handoverElapsedMs}ms", handoverElapsedMs < 1_000L)
+        } finally {
+            loopback.close()
+            alive.set(false)
+            runCatching { server.close() }
+            serverThread.join(1_000)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun relayWorkerHonorsRetryAfterOn429Responses() {
+        val secondPollEntered = CountDownLatch(1)
+        val pollTimesMs = java.util.Collections.synchronizedList(mutableListOf<Long>())
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val alive = AtomicBoolean(true)
+        val serverThread = Thread {
+            while (alive.get() && !server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                Thread {
+                    sock.use { s ->
+                        val ins = s.getInputStream()
+                        val headerBuf = StringBuilder()
+                        while (true) {
+                            val b = ins.read()
+                            if (b < 0) break
+                            headerBuf.append(b.toChar())
+                            if (headerBuf.length >= 4 && headerBuf.endsWith("\r\n\r\n")) break
+                        }
+                        val target = headerBuf.toString().lineSequence().firstOrNull().orEmpty().split(' ').getOrNull(1).orEmpty()
+                        val out = s.getOutputStream()
+                        if (target.startsWith("/v3/remote/mobile-nodes/heartbeat")) {
+                            val body = """{"ok":true}""".toByteArray(StandardCharsets.UTF_8)
+                            out.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+                            out.write(body)
+                            out.flush()
+                            return@use
+                        }
+                        if (target.startsWith("/v3/remote/mobile-nodes/") && target.contains("/poll")) {
+                            pollTimesMs.add(System.currentTimeMillis())
+                            if (pollTimesMs.size == 1) {
+                                val body = """{"ok":false,"error":"rate_limited"}""".toByteArray(StandardCharsets.UTF_8)
+                                out.write("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0.6\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+                                out.write(body)
+                                out.flush()
+                            } else {
+                                secondPollEntered.countDown()
+                                val body = """{"ok":true,"command":null}""".toByteArray(StandardCharsets.UTF_8)
+                                out.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+                                out.write(body)
+                                out.flush()
+                            }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val tempDir = Files.createTempDirectory("osmat-relay-429-").toFile()
+        val secretKey = SecretKeySpec(ByteArray(32) { 0x46 }, "AES")
+        val configStore = SecureConfigStore(secretKey = secretKey, storageDir = tempDir)
+        configStore.saveAgentHubConfig(baseUrl = "http://127.0.0.1:${server.localPort}", token = "tok-429")
+        val gatewayClient = AgentHubGatewayClient(configStore = configStore)
+        val bridge = AndroidCrossDeviceBridge(
+            context = null,
+            configStore = configStore,
+            agentHubClient = gatewayClient,
+            posixShell = EmbeddedPosixShell(workspaceRoot = tempDir),
+            shizukuExecutor = null,
+            nowPlayingController = null,
+        )
+        try {
+            bridge.updateConfig(buildJsonObject { put("allowRemoteDeviceControl", true) })
+            bridge.startMobileNodeRelay()
+            assertTrue("Expected second poll after 0.6s Retry-After (faster than 4s default backoff)", secondPollEntered.await(2_500, TimeUnit.MILLISECONDS))
+            val gapMs = pollTimesMs[1] - pollTimesMs[0]
+            assertTrue("Expected Retry-After delay ~600ms (450..2000ms), got ${gapMs}ms", gapMs in 450L..2_000L)
+        } finally {
+            bridge.close()
+            alive.set(false)
+            runCatching { server.close() }
+            serverThread.join(1_000)
             tempDir.deleteRecursively()
         }
     }

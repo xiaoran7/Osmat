@@ -1,35 +1,64 @@
 import { execFile } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import type { BrowserContext, Page } from 'playwright-core';
+import type { BrowserContext, Dialog, Page } from 'playwright-core';
+import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
+import { createProtectedDataDirContext, isProtectedDataPath } from './workspace-jail.js';
+import { hasForbiddenPathSegment, hasInvalidPathChars, isAbsoluteWorkspacePath, isProtectedSystemPath, isSensitivePreviewFile } from './workspace-path-guard.js';
 
 // Only available inside page.evaluate. The Hub compiles against Node without lib.dom.
 declare const window: { scrollY: number; scrollBy(options: { top: number; behavior: 'instant' }): void };
 
+const DEFAULT_WAIT_MS = 10_000;
+const MAX_WAIT_MS = 30_000;
+
 export const browserTool = {
   name: 'browser',
-  description: 'Operate isolated Chrome or Edge. Open HTTP(S), use tabId and refs from the latest snapshot. Continue long snapshots with offset=nextOffset and snapshotId. Scroll to a ref or by deltaY pixels. Retry open after disconnect. Never replay a failed submission automatically.',
+  description: 'Operate isolated Chrome or Edge. Open HTTP(S), use tabId and refs from the latest snapshot. Continue long snapshots with offset=nextOffset and snapshotId. Scroll to a ref or by deltaY pixels. Retry open after disconnect. Never replay a failed submission automatically. Page dialogs are dismissed and listed in dialogs; pass onDialog=accept only when the user wants what the dialog asks.',
   inputSchema: {
     type: 'object',
     properties: {
-      action: { type: 'string', enum: ['open', 'tabs', 'navigate', 'snapshot', 'scroll', 'screenshot', 'click', 'fill', 'press', 'close'] },
+      action: { type: 'string', enum: ['open', 'tabs', 'navigate', 'snapshot', 'scroll', 'screenshot', 'click', 'fill', 'press', 'select', 'wait', 'back', 'forward', 'close'] },
       tabId: { type: 'number', description: 'Required except for open and tabs.' },
       url: { type: 'string', description: 'HTTP(S) URL for open or navigate.' },
-      ref: { type: 'string', description: 'Element reference, for example e3, for click, fill, press or scroll.' },
+      ref: { type: 'string', description: 'Element reference, for example e3, for click, fill, press, select or scroll.' },
       deltaY: { type: 'integer', description: 'For scroll without ref. Positive pixels scroll down, negative up.' },
       offset: { type: 'integer', minimum: 0, description: 'For snapshot, pass nextOffset to continue. Omit to refresh.' },
       snapshotId: { type: 'integer', description: 'Required with nextOffset. Optional with ref to reject stale actions.' },
-      text: { type: 'string', description: 'Literal text for fill or key name for press. For supplied Unicode code points use codePoints instead.' },
+      text: { type: 'string', description: 'Literal text for fill, key name for press, or page text for wait. For supplied Unicode code points use codePoints instead.' },
       codePoints: {
         type: 'array', items: { type: 'string' }, minItems: 1,
         description: 'Exact fill from U+XXXX strings, e.g. ["U+0041","U+1F600"]. Omit text. Check exactMatch before submitting.',
       },
+      values: { type: 'array', items: { type: 'string' }, minItems: 1, description: 'For select, option values or labels.' },
+      state: { type: 'string', enum: ['visible', 'hidden'], description: 'For wait, whether the text should appear or go away. Default visible.' },
+      timeoutMs: { type: 'integer', minimum: 1, maximum: MAX_WAIT_MS, description: `For wait. Default ${DEFAULT_WAIT_MS}.` },
+      onDialog: { type: 'string', enum: ['accept', 'dismiss'], description: 'For click, press or select, how to answer a dialog it opens. Default dismiss.' },
+      promptText: { type: 'string', description: 'With onDialog=accept, the answer to a prompt dialog.' },
     },
     required: ['action'],
     additionalProperties: false,
   },
+};
+
+/** A tool of its own, so a client can approve sending local files to a page separately from browsing. */
+export const browserUploadTool = {
+  name: 'browser_upload',
+  description: 'Put local files into a file field of a page opened with browser. The site can read them at once. Only upload files the user asked to send there.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      tabId: { type: 'number' },
+      ref: { type: 'string', description: 'File field, or the button that opens the file chooser, from the latest snapshot.' },
+      files: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 10, description: 'Absolute file paths.' },
+      snapshotId: { type: 'integer', description: 'Optional, to reject stale actions.' },
+    },
+    required: ['tabId', 'ref', 'files'],
+    additionalProperties: false,
+  },
+  annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
 };
 
 async function registeredBrowsers(): Promise<string[]> {
@@ -203,6 +232,31 @@ function pageUrl(value: unknown) {
   return url.href;
 }
 
+const NETWORK_PATH = /^[\\/]{2}/;
+
+const WINDOWS_CREDENTIALS = /[\\/]AppData[\\/](?:Local|LocalLow|Roaming)[\\/](?:gcloud|GitHub CLI|Microsoft[\\/](?:Credentials|Protect|Vault|UserSecrets)|Mozilla[\\/]Firefox|(?:[^\\/]+[\\/]){1,2}User Data)(?:[\\/]|$)/i;
+
+/** Credentials, system files and the hub's own data never leave through a web page. */
+function isPrivateFile(path: string): boolean {
+  return hasForbiddenPathSegment(path) || isSensitivePreviewFile(path) || isProtectedSystemPath(path)
+    || /[\\/]\.(?:codex|claude|gemini)[. ]*[\\/]/i.test(path) || WINDOWS_CREDENTIALS.test(path)
+    || [process.env.OSMAT_DATA_DIR, resolveDefaultOsmatHomeDir()].some(dir => isProtectedDataPath(createProtectedDataDirContext(dir), path, true));
+}
+
+async function uploadFiles(value: unknown): Promise<string[]> {
+  if (!Array.isArray(value) || !value.length || value.length > 10) throw invalidInput('请提供 1 到 10 个文件路径。');
+  return Promise.all(value.map(async (path: unknown) => {
+    // Merely looking up a network path makes Windows sign in to that server.
+    if (typeof path !== 'string' || !isAbsoluteWorkspacePath(path) || NETWORK_PATH.test(path) || hasInvalidPathChars(path)) throw invalidInput('文件路径须为本机的绝对路径。');
+    // Refused before the lookup, so the answer does not tell whether the file exists.
+    if (isPrivateFile(path)) throw invalidInput(`不能上传受保护的文件：${path}`);
+    const real = await realpath(path).catch(() => undefined);
+    if (real && (NETWORK_PATH.test(real) || isPrivateFile(real))) throw invalidInput(`不能上传受保护的文件：${path}`);
+    if (!real || !(await stat(real)).isFile()) throw invalidInput(`找不到文件：${path}`);
+    return real;
+  }));
+}
+
 async function removeProfile(dir: string) {
   await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
 }
@@ -233,6 +287,9 @@ export class ControlBrowser {
   private nextId = 1;
   private snapshots = new WeakMap<Page, { id: number; text: string }>();
   private nextSnapshotId = 1;
+  private dialogs = new WeakMap<Page, Array<{ type: string; message: string; accepted: boolean }>>();
+  /** Set only while an action that asked to accept its dialog is running. */
+  private acceptDialog?: { page: Page; promptText?: string };
   private newPageLock: Promise<void> = Promise.resolve();
   private probingNewPage = false;
   private deferredProbePages: Page[] = [];
@@ -274,7 +331,22 @@ export class ControlBrowser {
     page.on('framenavigated', frame => {
       if (frame === page.mainFrame()) this.snapshots.delete(page);
     });
+    page.on('dialog', dialog => { void this.answerDialog(page, dialog); });
     return id;
+  }
+
+  private async answerDialog(page: Page, dialog: Dialog): Promise<void> {
+    // Leaving the page was asked for by the action itself, so its warning does not hold it back.
+    const answer: { promptText?: string } | undefined = dialog.type() === 'beforeunload' ? {} : this.acceptDialog?.page === page ? this.acceptDialog : undefined;
+    const seen = this.dialogs.get(page) ?? [];
+    seen.push({ type: dialog.type(), message: dialog.message().slice(0, 1_000), accepted: Boolean(answer) });
+    this.dialogs.set(page, seen.slice(-10));
+    // The page may close or navigate before the answer arrives.
+    await (answer ? dialog.accept(answer.promptText) : dialog.dismiss()).catch(() => undefined);
+  }
+
+  upload(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.perform({ ...input, action: 'upload' });
   }
 
   private async connect() {
@@ -410,10 +482,26 @@ export class ControlBrowser {
   }
 
   async run(input: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const { action, ref, text } = input;
-    if (typeof action !== 'string' || !browserTool.inputSchema.properties.action.enum.includes(action)) {
+    if (typeof input.action !== 'string' || !browserTool.inputSchema.properties.action.enum.includes(input.action)) {
       throw invalidInput('未知的浏览器操作。');
     }
+    return this.perform(input);
+  }
+
+  private async perform(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const { action, ref, text, values, state = 'visible', timeoutMs = DEFAULT_WAIT_MS, onDialog = 'dismiss', promptText } = input;
+    if (action === 'select' && (!Array.isArray(values) || !values.length || values.some(item => typeof item !== 'string'))) {
+      throw invalidInput('select 需要非空的 values 数组。');
+    }
+    if (action === 'wait' && (typeof text !== 'string' || !text.trim() || (state !== 'visible' && state !== 'hidden') ||
+        typeof timeoutMs !== 'number' || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_WAIT_MS)) {
+      throw invalidInput(`wait 需要 text，state 为 visible 或 hidden，timeoutMs 为 1 到 ${MAX_WAIT_MS}。`);
+    }
+    if ((onDialog !== 'accept' && onDialog !== 'dismiss') || (promptText !== undefined && (typeof promptText !== 'string' || onDialog !== 'accept')) ||
+        (onDialog === 'accept' && action !== 'click' && action !== 'press' && action !== 'select')) {
+      throw invalidInput('onDialog 须为 accept 或 dismiss，accept 只用于 click、press 和 select，promptText 须与 accept 一起使用。');
+    }
+    const files = action === 'upload' ? await uploadFiles(input.files) : undefined;
     const { offset = 0 } = input;
     if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 ||
         (input.offset !== undefined && action !== 'snapshot')) throw invalidInput('Invalid snapshot offset.');
@@ -533,15 +621,51 @@ export class ControlBrowser {
       } catch (error) {
         this.rethrowActionError('scroll', page, error);
       }
-    } else if (action === 'click' || action === 'fill' || action === 'press' || action === 'scroll') {
+    } else if (action === 'back' || action === 'forward') {
+      this.snapshots.delete(page);
+      try {
+        const cdp = await page.context().newCDPSession(page);
+        const { currentIndex, entries } = await cdp.send('Page.getNavigationHistory').finally(() => cdp.detach());
+        if (!entries[currentIndex + (action === 'back' ? -1 : 1)]) throw invalidInput(action === 'back' ? '没有可以后退的页面。' : '没有可以前进的页面。');
+        actionDispatched = true;
+        await (action === 'back' ? page.goBack({ waitUntil: 'domcontentloaded' }) : page.goForward({ waitUntil: 'domcontentloaded' }));
+      } catch (error) {
+        // The history entry may already have changed; going again would skip one.
+        if (actionDispatched && this.context?.browser()?.isConnected()) throw indeterminateReceipt(action, page, error);
+        this.rethrowActionError(action, page, error);
+      }
+    } else if (action === 'wait') {
+      this.snapshots.delete(page);
+      try {
+        await page.getByText(text as string).filter({ visible: true }).first().waitFor({ state: state as 'visible' | 'hidden', timeout: timeoutMs as number });
+      } catch (error) {
+        this.rethrowActionError('wait', page, error);
+      }
+    } else if (action === 'click' || action === 'fill' || action === 'press' || action === 'select' || action === 'upload' || action === 'scroll') {
       if (typeof ref !== 'string' || !/^(f\d+)?e\d+$/.test(ref)) throw invalidInput('请提供最近一次快照中的 ref。');
       if (action === 'press' && (typeof text !== 'string' || !text)) throw invalidInput('请提供按键名称 text。');
       const target = page.getByRef(ref);
       this.snapshots.delete(page);
+      if (onDialog === 'accept') this.acceptDialog = { page, promptText: promptText as string | undefined };
       try {
         if (action === 'scroll') await target.scrollIntoViewIfNeeded();
         else if (action === 'click') {
           await target.click();
+          actionDispatched = true;
+        } else if (action === 'select') {
+          await target.selectOption(values as string[]);
+          actionDispatched = true;
+        } else if (files) {
+          if (await target.evaluate(element => element.tagName === 'INPUT' && (element as unknown as { type: string }).type === 'file')) {
+            await target.setInputFiles(files);
+          } else {
+            const opened = page.waitForEvent('filechooser');
+            opened.catch(() => undefined);
+            await target.click();
+            // The button may have done something else than open a chooser.
+            actionDispatched = true;
+            await (await opened).setFiles(files);
+          }
           actionDispatched = true;
         } else if (value !== undefined) {
           await target.fill(value);
@@ -569,6 +693,8 @@ export class ControlBrowser {
           });
         }
         this.rethrowSessionError(page, error);
+      } finally {
+        this.acceptDialog = undefined;
       }
     } else if (action === 'screenshot') {
       try {
@@ -599,8 +725,10 @@ export class ControlBrowser {
       }
       const scrollY = action === 'scroll' ? await page.evaluate(() => window.scrollY) : undefined;
       const title = await page.title();
+      const dialogs = this.dialogs.get(page);
+      this.dialogs.delete(page);
       return {
-        ok: true, tabId, title, url: page.url(), scrollY, exactMatch,
+        ok: true, tabId, title, url: page.url(), scrollY, exactMatch, dialogs,
         snapshotId: record.id, offset, total, nextOffset: end < total ? end : null,
         snapshot: record.text.slice(offset, end),
       };

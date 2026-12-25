@@ -205,6 +205,10 @@ async function runScenario(cdp, baseUrl, spec, failures) {
       source: `
         localStorage.setItem('osmat-theme', ${JSON.stringify(spec.theme)});
         localStorage.removeItem('osmat.v24.ui-prefs');
+        // Each scenario starts in the welcome composer, before opening the seeded chat.
+        localStorage.removeItem('osmat.v25.stage-state');
+        localStorage.removeItem('osmat.v25.session-drafts');
+        localStorage.removeItem('osmat.v25.scroll-positions');
       `,
     }, sessionId);
 
