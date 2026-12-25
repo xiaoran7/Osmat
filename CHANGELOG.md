@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复启动探测清空模型目录、URL 凭据泄露与配置草稿串台问题：`GET /v1/product/bootstrap` 复用同源 HTTPS 校验透传 Magpie 插件的 `CF-Access-Client-Id`/`CF-Access-Client-Secret` 请求头；`PATCH /v1/product/settings` 改为标记模型发现缓存过期而非整表清空，后台 SWR 刷新采用常规超时，前端在快速探测超时（`UPSTREAM_TIMEOUT`）时保留同端点既有模型目录与 `effortLevel`；`model-provider-profiles.ts` 全路径改用 `cleanBaseUrl` 剥离 `user:pass@` 并让 `discoverMagpieModelsReadOnly` 全分支返回脱敏 `safeEndpoint`；设置页 `SettingsModelConfigSubView` 将新建/非激活/改源草稿与 `store.models` 隔离并在切换预设时清空 `upstreamKeyDraft` 与 `defaultModelDraft`；`applyRestoredSessionConfig` 按模型能力校验恢复的 `effort`，并将 `fallbackOsmatModels` 透传至 `rememberedFolderLaunch` 与远端 `osmat` 努力度解析，补充服务端与前端回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

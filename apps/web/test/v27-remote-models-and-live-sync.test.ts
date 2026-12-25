@@ -684,4 +684,49 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
     expect(mini?.reasoningEfforts).toBeUndefined();
     expect(supportedReasoningEffort('high', mini?.reasoningEfforts)).toBe('');
   });
+
+  it('preserves remembered osmat model and effort on folder reopen via fallbackOsmatModels', () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, v: string) => storage.set(k, v),
+      },
+      sessionStorage: {
+        getItem: () => null,
+        setItem: () => {},
+      },
+      location: new URL('http://localhost/'),
+    });
+    const runner = makeRunner({ id: 'dev_osmat-pc' });
+    const fallbackOsmatModels = [
+      { id: 'openai/gpt-5.4', displayName: 'GPT-5.4', supportedEfforts: ['low', 'medium', 'high'] },
+      { id: 'openai/gpt-4.1-mini', displayName: 'GPT-4.1 Mini', supportedEfforts: [] },
+    ];
+    writeRememberedRemoteAgent(runner.id, 'osmat');
+    window.localStorage.setItem(
+      composerKey('remote', runner.id, 'osmat'),
+      JSON.stringify({ model: 'openai/gpt-5.4', effort: 'high' }),
+    );
+    window.localStorage.setItem(composerKey('permission', runner.id, 'osmat', 'ws-demospace-12345678'), 'auto');
+
+    // Without fallbackOsmatModels, runner.models has no osmat catalog -> model & effort are dropped
+    expect(rememberedFolderLaunch(runner, 'ws-demospace-12345678')).toEqual({
+      agentType: 'osmat',
+      model: '',
+      effort: '',
+      permissionMode: 'auto',
+    });
+
+    // With fallbackOsmatModels, remembered osmat model and supported effort survive folder reopen
+    expect(rememberedFolderLaunch(runner, 'ws-demospace-12345678', fallbackOsmatModels)).toEqual({
+      agentType: 'osmat',
+      model: 'openai/gpt-5.4',
+      effort: 'high',
+      permissionMode: 'auto',
+    });
+    expect(resolveRemoteEffort(runner, 'osmat', 'openai/gpt-5.4', 'high', fallbackOsmatModels)).toBe('high');
+    expect(resolveRemoteEffort(runner, 'osmat', 'openai/gpt-4.1-mini', 'high', fallbackOsmatModels)).toBe('');
+    vi.unstubAllGlobals();
+  });
 });

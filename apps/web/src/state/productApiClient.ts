@@ -303,7 +303,7 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
         ? { ...baseCaps, ...(androidStatus.shizuku ? { shizuku: androidStatus.shizuku as NativeShizukuLiveStatus } : {}), ...(androidStatus.termux ? { termux: androidStatus.termux as NativeTermuxLiveStatus } : {}) }
         : baseCaps;
       const settings = normalizeProductSettings(res.data.settings as Record<string, unknown>);
-      const discoveryObj = (res.data.magpieDiscovery as { fallbackUsed?: boolean } | undefined) ?? {};
+      const discoveryObj = (res.data.magpieDiscovery as { fallbackUsed?: boolean; errorCode?: string } | undefined) ?? {};
       const rawModels = Array.isArray(res.data.models) && !discoveryObj.fallbackUsed
         ? (res.data.models as ModelDescriptor[])
         : [];
@@ -320,7 +320,9 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
         skills: skillsList,
         checkpoints: Array.isArray(res.data.checkpoints) ? (res.data.checkpoints as FileCheckpointRecord[]) : [],
         settings, hostCapabilities, models: rawModels,
-        magpieConnected: Boolean(res.data.magpieConnected), androidStatus,
+        magpieConnected: Boolean(res.data.magpieConnected),
+        ...(typeof discoveryObj.errorCode === 'string' && discoveryObj.errorCode ? { discoveryErrorCode: discoveryObj.errorCode } : {}),
+        androidStatus,
         agents: rawAgents.length > 0 ? rawAgents : DEFAULT_BUILTIN_AGENTS,
         workspaces: rawWorkspaces,
         osmatHome: (res.data.osmatHome as OsmatHomeMetadata | undefined) ?? null,

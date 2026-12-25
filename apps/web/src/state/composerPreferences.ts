@@ -41,7 +41,18 @@ export function reconcileModelAndEffort(params: {
   selectedModelId: string;
   effortLevel: ProductEffortLevel;
   fallbackModelId: string;
+  preserveOnEmptyCatalog?: boolean;
 }): { modelId: string; effort: ProductEffortLevel; modelChanged: boolean; effortChanged: boolean } {
+  if (params.preserveOnEmptyCatalog && params.models.length === 0) {
+    const modelId = params.selectedModelId || params.fallbackModelId;
+    const effort: ProductEffortLevel = isReasoningEffort(params.effortLevel) ? params.effortLevel : '';
+    return {
+      modelId,
+      effort,
+      modelChanged: modelId !== params.selectedModelId,
+      effortChanged: effort !== params.effortLevel,
+    };
+  }
   const matched = params.models.find((item) => item.id === params.selectedModelId);
   const resolvedModel =
     matched ??
@@ -66,6 +77,7 @@ export function reconcileModelAndEffort(params: {
 export function applyBootstrapModelReconciliation(params: {
   models: readonly ModelDescriptor[];
   fallbackModelId: string;
+  preserveOnEmptyCatalog?: boolean;
   composerRef: { current: { agentId: string; modelId: string; effort: ProductEffortLevel } };
   activeSessionId: string;
   lastUsageBySession: Map<string, unknown>;
@@ -77,6 +89,7 @@ export function applyBootstrapModelReconciliation(params: {
     selectedModelId: params.composerRef.current.modelId,
     effortLevel: params.composerRef.current.effort,
     fallbackModelId: params.fallbackModelId,
+    preserveOnEmptyCatalog: params.preserveOnEmptyCatalog,
   });
   if (!rec.modelChanged && !rec.effortChanged) return;
   if (rec.modelChanged && params.activeSessionId) params.lastUsageBySession.delete(params.activeSessionId);

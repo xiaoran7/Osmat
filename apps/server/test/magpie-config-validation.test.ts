@@ -8,7 +8,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
@@ -231,7 +231,7 @@ describe('@osmat/server Magpie config validation and credential safety', () => {
     servers.push(srv);
     const { url } = await srv.start(0, '127.0.0.1');
 
-    // 1. Seed valid standalone config, then point primary gateway to URL with embedded userinfo
+    // 1. Seed valid standalone config, then simulate a primary URL with embedded userinfo (e.g. env/legacy)
     const standaloneRes = await fetch(`${url}/v1/plugins/magpie/config`, {
       method: 'PATCH',
       headers: JSON_HEADERS,
@@ -243,9 +243,13 @@ describe('@osmat/server Magpie config validation and credential safety', () => {
     });
     expect(standaloneRes.status).toBe(200);
 
-    srv.productStore.updateSettings({
-      upstreamBaseUrl: 'https://demo:placeholder@relay.example/v1',
-      upstreamApiKey: 'sk-primary-userinfo',
+    const origGetSettings = srv.productStore.getSettings.bind(srv.productStore);
+    let forcedPrimaryUrl: string | null = 'https://demo:placeholder@relay.example/v1';
+    vi.spyOn(srv.productStore, 'getSettings').mockImplementation(() => {
+      const base = origGetSettings();
+      return forcedPrimaryUrl === null
+        ? base
+        : { ...base, upstreamBaseUrl: forcedPrimaryUrl, upstreamApiKey: 'sk-primary-userinfo' };
     });
 
     // Switching standalone -> reusePrimaryEndpoint=true must be rejected with sanitized 400
@@ -272,7 +276,7 @@ describe('@osmat/server Magpie config validation and credential safety', () => {
     expect(afterSwitchCfg.config.baseUrl).toBe('http://127.0.0.1:3425');
 
     // 2. When already reusing primary (disabled), enabling must be rejected with sanitized 400
-    srv.productStore.updateSettings({ upstreamBaseUrl: '' });
+    forcedPrimaryUrl = '';
     const resetReuseRes = await fetch(`${url}/v1/plugins/magpie/config`, {
       method: 'PATCH',
       headers: JSON_HEADERS,
@@ -280,7 +284,7 @@ describe('@osmat/server Magpie config validation and credential safety', () => {
     });
     expect(resetReuseRes.status).toBe(200);
 
-    srv.productStore.updateSettings({ upstreamBaseUrl: 'https://demo:placeholder@relay.example/v1' });
+    forcedPrimaryUrl = 'https://demo:placeholder@relay.example/v1';
     const enableRes = await fetch(`${url}/v1/plugins/magpie/config`, {
       method: 'PATCH',
       headers: JSON_HEADERS,
@@ -310,7 +314,7 @@ describe('@osmat/server Magpie config validation and credential safety', () => {
     expect(disableRes.status).toBe(200);
 
     // Also allow disabling when previously enabled on a valid primary URL that was later mutated to embed userinfo
-    srv.productStore.updateSettings({ upstreamBaseUrl: 'https://valid-relay.example/v1' });
+    forcedPrimaryUrl = 'https://valid-relay.example/v1';
     expect(
       (
         await fetch(`${url}/v1/plugins/magpie/config`, {
@@ -320,7 +324,7 @@ describe('@osmat/server Magpie config validation and credential safety', () => {
         })
       ).status,
     ).toBe(200);
-    srv.productStore.updateSettings({ upstreamBaseUrl: 'https://demo:placeholder@relay.example/v1' });
+    forcedPrimaryUrl = 'https://demo:placeholder@relay.example/v1';
     const disableFromEnabledRes = await fetch(`${url}/v1/plugins/magpie/config`, {
       method: 'PATCH',
       headers: JSON_HEADERS,

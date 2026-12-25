@@ -128,6 +128,7 @@ export interface UseAgentHubActionsParams {
   onToastRef: MutableRefObject<(message: string) => void>;
   migrateAttachments?: (fromTarget: ActiveRemoteTarget, toTarget: ActiveRemoteTarget) => void;
   draftScope?: DraftScopeIdentity;
+  fallbackOsmatModels?: ReadonlyArray<{ id: string; displayName?: string; supportedEfforts?: ReadonlyArray<string> }>;
 }
 
 export function useAgentHubActions(params: UseAgentHubActionsParams) {
@@ -135,7 +136,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     runners, sessionsRef, navigationEpochRef, connectionEpochRef, activeTargetRef, activeSession, activeRunner,
     canonicalItems, optimisticPrompts, setOptimisticPrompts, setSessions, setActiveTarget, setControlPhase,
     setGlobalApprovals, setGlobalQuestions, refreshSnapshot, refreshActiveHistory, idempotencyRef, timersRef,
-    onToastRef, migrateAttachments, draftScope,
+    onToastRef, migrateAttachments, draftScope, fallbackOsmatModels,
   } = params;
 
   const [launchingKey, setLaunchingKey] = useState<string | null>(null);
@@ -187,7 +188,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       runner: RemoteRunnerInfo,
       workspacePath: string,
       label: string,
-      opts: LaunchWorkspaceOptions | undefined = rememberedFolderLaunch(runner, workspacePath),
+      opts: LaunchWorkspaceOptions | undefined = rememberedFolderLaunch(runner, workspacePath, fallbackOsmatModels),
     ) => {
       if (!runner.hostGeneration) {
         onToastRef.current('该 Runner 尚未就绪（缺少 host_generation）');
@@ -202,7 +203,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const cleanPrompt = opts?.initialPrompt?.trim() ?? '';
       const attachments = opts?.attachments?.length ? opts.attachments : undefined;
       const cleanModel = opts?.model?.trim() ?? '';
-      const cleanEffort = resolveRemoteEffort(runner, opts?.agentType, cleanModel, opts?.effort);
+      const cleanEffort = resolveRemoteEffort(runner, opts?.agentType, cleanModel, opts?.effort, fallbackOsmatModels);
       const cleanPerm = opts?.permissionMode ?? DEFAULT_PERMISSION;
       const permissions = remotePermissionSettings(cleanPerm);
       const supportsAtomicInitialPrompt = runner.connectInitialPrompt !== false;
@@ -234,7 +235,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         const open = () => {
           if (navEpoch !== navigationEpochRef.current) return;
           const custom = Boolean(cleanModel && explicitAgent &&
-            !findRemoteModel(resolveRemoteAgentModelOptions(runner, explicitAgent), cleanModel));
+            !findRemoteModel(resolveRemoteAgentModelOptions(runner, explicitAgent, { fallbackOsmatModels }), cleanModel));
           rememberRemoteSession(runner.id, newHubId, { model: cleanModel, custom, effort: cleanEffort, permissionMode: cleanPerm });
           if (opts?.onOpen) opts.onOpen(runner.id, newHubId);
           else setActiveTarget({ runnerId: runner.id, hubSessionId: newHubId });
@@ -298,7 +299,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         }
       }
     },
-    [activeConnectionEpochRef, dispatch, idempotencyRef, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, setActiveTarget, setOptimisticPrompts, timersRef],
+    [activeConnectionEpochRef, dispatch, fallbackOsmatModels, idempotencyRef, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, setActiveTarget, setOptimisticPrompts, timersRef],
   );
 
   const resumeCandidate = useCallback(
@@ -520,7 +521,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         const selected = activeSession?.runnerId === runnerId && activeSession.hubSessionId === hubSessionId;
         const epoch = navigationEpochRef.current;
         const startedAt = Date.now();
-        const effort = opts.expectedTurnId ? undefined : resolveRemoteEffort(runner, target.agent, opts.model || target.model, opts.effort);
+        const effort = opts.expectedTurnId ? undefined : resolveRemoteEffort(runner, target.agent, opts.model || target.model, opts.effort, fallbackOsmatModels);
         const command = buildSendPromptCommand({
           text,
           acquireControl,
@@ -584,7 +585,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         if (connEpoch === activeConnectionEpochRef.current) sendingPromptSessionsRef.current.delete(sessionLockKey);
       }
     },
-    [activeConnectionEpochRef, canonicalItems, runners, activeSession, dispatch, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, sessionsRef, setControlPhase, setOptimisticPrompts, setSessions, timersRef],
+    [activeConnectionEpochRef, canonicalItems, fallbackOsmatModels, runners, activeSession, dispatch, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, sessionsRef, setControlPhase, setOptimisticPrompts, setSessions, timersRef],
   );
 
   const dismissOptimisticPrompt = useCallback(

@@ -4,6 +4,7 @@
  * Author: Tanner
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { maskSecretKey } from './product-store.js';
 import { resolveProfileApiKeyForProbe } from './model-provider-profiles.js';
 import type { OsmatProductRouteOptions } from './routes-product.js';
@@ -15,6 +16,29 @@ import {
   sendJson,
 } from './routes-v2.js';
 import type { OsmatHubStore } from './store.js';
+
+export function resolveOriginMatchedCfAccessHeaders(
+  effectiveBase: string | undefined,
+  magpiePluginStore?: MagpiePluginStore,
+): Record<string, string> | undefined {
+  const base = (effectiveBase ?? '').trim();
+  if (!base || !base.toLowerCase().startsWith('https://')) return undefined;
+  const effMagpie = magpiePluginStore?.getRawConfig().enabled
+    ? magpiePluginStore.resolveEffectiveConnection()
+    : undefined;
+  if (
+    effMagpie?.baseUrl &&
+    hasSameUrlOrigin(base, effMagpie.baseUrl) &&
+    effMagpie.cfClientId &&
+    effMagpie.cfClientSecret
+  ) {
+    return {
+      'CF-Access-Client-Id': effMagpie.cfClientId,
+      'CF-Access-Client-Secret': effMagpie.cfClientSecret,
+    };
+  }
+  return undefined;
+}
 
 export async function handleModelProbeRoute(
   req: IncomingMessage,
@@ -77,18 +101,7 @@ export async function handleModelProbeRoute(
             ? effMagpie.apiKey
             : '';
 
-  let extraHeaders: Record<string, string> | undefined;
-  if (
-    sameOriginWithPlugin &&
-    effectiveBase.toLowerCase().startsWith('https://') &&
-    effMagpie?.cfClientId &&
-    effMagpie?.cfClientSecret
-  ) {
-    extraHeaders = {
-      'CF-Access-Client-Id': effMagpie.cfClientId,
-      'CF-Access-Client-Secret': effMagpie.cfClientSecret,
-    };
-  }
+  const extraHeaders = resolveOriginMatchedCfAccessHeaders(effectiveBase, options.magpiePluginStore);
 
   const discovery = await discoverMagpieModelsReadOnly(store, effectiveBase, effectiveKey, options.fetchImpl, {
     useCache: false,

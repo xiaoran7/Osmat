@@ -113,7 +113,7 @@ export function App() {
   const inTauriHost = isTauriDesktopHost();
   const agentHub = useAgentHubStore({
     native: inTauriHost && localPageUrl(new URL(resolveHubApiUrl('/'), window.location.href).href) ? store : undefined,
-    gatewayBaseUrl: store.gatewayBaseUrl,
+    fallbackOsmatModels: store.models, gatewayBaseUrl: store.gatewayBaseUrl,
     agentHubBaseUrl: store.settings.agentHubBaseUrl,
     hasAgentHubAuth: store.settings.hasAgentHubAuth,
     agentHubTokenMasked: store.settings.agentHubTokenMasked, agentHubAuthFingerprint: store.settings.agentHubAuthFingerprint,

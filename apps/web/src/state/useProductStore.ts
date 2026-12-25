@@ -270,8 +270,9 @@ export function useProductStore(options?: {
   }, []);
 
   const applyRestoredSessionConfig = useCallback((s: PersistentChatSession, trackClearedWorkspace = false) => {
+    const nextModelId = (s.modelId || trackClearedWorkspace) ? s.modelId : composerRef.current.modelId;
     if (s.modelId || trackClearedWorkspace) setSelectedModelIdState(s.modelId);
-    setEffortLevelState(s.effort ?? '');
+    setEffortLevelState(resolveSelectedModelEffort(composerRef.current.models, nextModelId, s.effort ?? ''));
     setHarnessModeState(s.harnessMode);
     setExecutionPlaneState(s.executionPlane);
     setSelectedAgentIdState(s.agentId || 'osmat');
@@ -311,10 +312,17 @@ export function useProductStore(options?: {
     setBootstrapSeq((n) => n + 1);
     setCheckpoints(boot.checkpoints); setSettings(boot.settings); setHostCapabilities(boot.hostCapabilities);
     setOsmatHome(boot.osmatHome ?? null);
-    composerRef.current.models = boot.models;
-    setModels(boot.models); setMagpieConnected(boot.magpieConnected); setAndroidStatus(boot.androidStatus);
+    const isTransientTimeout = boot.models.length === 0 && boot.discoveryErrorCode === 'UPSTREAM_TIMEOUT';
+    const keepPriorCatalog = isTransientTimeout
+      && composerRef.current.models.length > 0
+      && boot.settings.upstreamBaseUrl === settingsRef.current.upstreamBaseUrl;
+    const effectiveModels = keepPriorCatalog ? composerRef.current.models : boot.models;
+    composerRef.current.models = effectiveModels;
+    setModels(effectiveModels);
+    if (!keepPriorCatalog) setMagpieConnected(boot.magpieConnected);
+    setAndroidStatus(boot.androidStatus);
     setAgents(boot.agents); setWorkspaces(boot.workspaces);
-    const defaults = localComposerDefaults(boot);
+    const defaults = localComposerDefaults({ ...boot, models: effectiveModels });
     const defaultWs = defaults.workspacePath;
     if (defaultWs) setTerminalCwd(defaultWs);
     const firstBootstrap = !bootstrappedOnceRef.current;
@@ -328,8 +336,9 @@ export function useProductStore(options?: {
       if (boot.hostCapabilities.platform === 'android') setTerminalEngine('builtin-shell');
     } else {
       applyBootstrapModelReconciliation({
-        models: boot.models,
+        models: effectiveModels,
         fallbackModelId: defaults.modelId,
+        preserveOnEmptyCatalog: isTransientTimeout,
         composerRef,
         activeSessionId: activeSessionIdRef.current,
         lastUsageBySession,

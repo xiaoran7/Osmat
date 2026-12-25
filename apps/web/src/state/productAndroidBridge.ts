@@ -30,6 +30,7 @@ export interface ProductBootstrapPayload {
   hostCapabilities: ProductHostCapabilities;
   models: ModelDescriptor[];
   magpieConnected: boolean;
+  discoveryErrorCode?: string;
   androidStatus: Record<string, unknown> | null;
   agents: EmbeddedAgentDescriptor[];
   workspaces: WorkspaceDirectoryEntry[];

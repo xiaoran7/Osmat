@@ -52,10 +52,14 @@ export function findRemoteModel(options: readonly RemoteAgentModelChoice[], mode
 }
 
 export function resolveRemoteEffort(
-  runner: RemoteRunnerInfo | null | undefined, agent: string | undefined, modelId: string | undefined, effort: string | undefined,
+  runner: RemoteRunnerInfo | null | undefined,
+  agent: string | undefined,
+  modelId: string | undefined,
+  effort: string | undefined,
+  fallbackOsmatModels?: ReadonlyArray<{ id: string; displayName?: string; supportedEfforts?: ReadonlyArray<string> }>,
 ) {
   if (!effort || !agent) return '';
-  const model = findRemoteModel(resolveRemoteAgentModelOptions(runner, agent), modelId);
+  const model = findRemoteModel(resolveRemoteAgentModelOptions(runner, agent, { fallbackOsmatModels }), modelId);
   return supportedReasoningEffort(effort, model?.reasoningEfforts);
 }
 

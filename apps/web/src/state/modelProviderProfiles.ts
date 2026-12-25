@@ -62,6 +62,24 @@ export function hasSameProfileOrigin(urlA: string | undefined, urlB: string | un
   return Boolean(a && b && a === b);
 }
 
+export function resolveDraftProfileModels<T>(params: {
+  isNewDraft: boolean;
+  editingProfileId: string;
+  activeProfileId: string;
+  editingProfileBaseUrl?: string;
+  draftBaseUrl: string;
+  probedModels: readonly T[] | null;
+  storeModels: readonly T[];
+}): readonly T[] {
+  if (params.probedModels !== null) return params.probedModels;
+  const isEditingActive = !params.isNewDraft && Boolean(params.editingProfileId) && params.editingProfileId === params.activeProfileId;
+  if (!isEditingActive) return [];
+  if (params.editingProfileBaseUrl && !hasSameProfileOrigin(params.editingProfileBaseUrl, params.draftBaseUrl)) {
+    return [];
+  }
+  return params.storeModels;
+}
+
 export type ProfileSaveOriginIssue = 'missing_origin_for_key' | 'origin_changed_key_not_reused' | null;
 
 export function checkProfileSaveOriginBinding(params: {

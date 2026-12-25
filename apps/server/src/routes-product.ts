@@ -25,7 +25,7 @@ import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { invalidateMagpieDashboardCache } from './routes-magpie-plugin.js';
 import { maskSecretKey, type ProductSettings, type ProductStore } from './product-store.js';
 import { MAX_PROFILES, parseModelProfilesPatchFromBody } from './model-provider-profiles.js';
-import { handleModelProbeRoute } from './routes-product-models.js';
+import { handleModelProbeRoute, resolveOriginMatchedCfAccessHeaders } from './routes-product-models.js';
 import { handleWorkspaceDreams } from './routes-workspace-dreams.js';
 import { handleProductSkillsRoute } from './routes-skills.js';
 import { openOsmatHomeInExplorer, resolveDefaultOsmatHomeDir } from './osmat-home.js';
@@ -130,11 +130,13 @@ export async function handleOsmatProductRoute(
     const forceRefresh = parseBoolParam(reqUrl.searchParams.get('refresh'));
     const summaryMode = parseBoolParam(reqUrl.searchParams.get('summary'));
     const fastMode = parseBoolParam(reqUrl.searchParams.get('fast'));
+    const extraHeaders = resolveOriginMatchedCfAccessHeaders(effectiveMagpieUrl, options.magpiePluginStore);
     const [discovery, hostCapabilities, workspaces] = await Promise.all([
       discoverMagpieModelsReadOnly(store, effectiveMagpieUrl, effectiveApiKey, options.fetchImpl, {
         useCache: !forceRefresh,
         allowStale: !forceRefresh,
         timeoutMs: fastMode ? 800 : 3_500,
+        ...(extraHeaders ? { extraHeaders } : {}),
       }),
       probeHostCapabilities(fastMode ? { ...options, skipAdbProbe: true } : options),
       options.workspaceBrowser ? options.workspaceBrowser.listWorkspaces() : Promise.resolve([]),
@@ -343,7 +345,7 @@ export async function handleOsmatProductRoute(
     if (agentHubAccountChanged) {
       options.onAgentHubAccountChanged?.();
     }
-    invalidateMagpieDiscoveryCache(store);
+    invalidateMagpieDiscoveryCache(store, { preserveStale: true });
     invalidateMagpieDashboardCache(options.magpiePluginStore);
     sendJson(res, 200, { ok: true, settings: productStore.getPublicSettings() });
     return true;
