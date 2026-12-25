@@ -451,6 +451,12 @@
   border-color: color-mix(in oklab, var(--cds-clay) 42%, var(--remote-line));
   font-weight: 500;
 }
+.ctx-board-parallel { width: auto; }
+.ctx-team-list { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.ctx-team-task, .ctx-team-post p { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--remote-secondary); overflow-wrap: anywhere; }
+.ctx-team-task { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.ctx-team-post { padding-top: 8px; border-top: 1px solid var(--remote-line); }
+.ctx-team-post p { margin-top: 3px; color: var(--remote-ink); white-space: pre-wrap; }
 .ctx-collab-group { display: flex; flex-direction: column; gap: 8px; }
 .ctx-collab-slot-card { display: flex; flex-direction: column; gap: 7px; }
 .ctx-collab-slot-card.is-conflict {

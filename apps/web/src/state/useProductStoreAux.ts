@@ -354,11 +354,14 @@ export function registerWakeFreshnessListeners(params: {
         }
       });
   };
+  // Runs and conversations the hub starts itself reach an already focused window this way.
+  const timer = params.connectionMode === 'server-hub' ? setInterval(onWake, 30_000) : undefined;
   window.addEventListener('focus', onWake);
   window.addEventListener('online', onWake);
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onWake);
   return () => {
     disposed = true;
+    clearInterval(timer);
     window.removeEventListener('focus', onWake);
     window.removeEventListener('online', onWake);
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onWake);
