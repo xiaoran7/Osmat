@@ -2,6 +2,7 @@ package dev.tanner.osmat
 
 import dev.tanner.osmat.keepalive.HttpOriginGuard
 import dev.tanner.osmat.keepalive.KeepAliveStateLatch
+import dev.tanner.osmat.keepalive.OnDeviceAgentHelpers
 import dev.tanner.osmat.keepalive.OnDeviceAgentRunner
 import dev.tanner.osmat.keepalive.OnDeviceContextTools
 import dev.tanner.osmat.keepalive.PhoneDirectWireClient
@@ -380,6 +381,68 @@ class OnDeviceRuntimeAndSecurityTest {
         assertTrue(ok)
         val hits = Json.parseToJsonElement(outputJson).jsonArray
         assertEquals(listOf("e3", "e2", "e1"), hits.map { it.jsonObject["id"]?.jsonPrimitive?.contentOrNull })
+    }
+
+    @Test
+    fun onDeviceContextTools_toolSearchSupportsTokenizedQueriesSelectAndWildcard() {
+        val catalog = OnDeviceAgentHelpers.buildToolSpecs()
+        fun runSearch(ctxTools: OnDeviceContextTools, query: String): List<String> {
+            val call = PhoneDirectWireClient.AgentToolCall(
+                id = "call_search_$query",
+                name = "tool_search",
+                argumentsJson = buildJsonObject { put("query", query) }.toString(),
+                arguments = buildJsonObject { put("query", query) },
+            )
+            val (status, ok, outputJson) = ctxTools.execute(
+                call = call,
+                estimatedTokens = 100,
+                contextWindow = 32_000,
+                usage = PhoneDirectWireClient.AgentTokenUsage(),
+            ) { emptyList() }
+            assertEquals("completed", status)
+            assertTrue(ok)
+            return Json.parseToJsonElement(outputJson)
+                .jsonObject["activated"]!!
+                .jsonArray
+                .mapNotNull { it.jsonPrimitive.contentOrNull }
+        }
+
+        val expectedHits = listOf(
+            "termux git" to listOf("termux_exec"),
+            "web search" to listOf("web_search"),
+            "web fetch" to listOf("web_fetch"),
+            "read notifications" to listOf("android_notifications_read"),
+            "media play" to listOf("android_media_control"),
+            "select:termux_exec,web_search" to listOf("termux_exec", "web_search"),
+        )
+        for ((query, expectedTools) in expectedHits) {
+            val ctxTools = OnDeviceContextTools(catalog, minimal = true, keepRecentTurns = 2)
+            val activated = runSearch(ctxTools, query)
+            for (toolName in expectedTools) {
+                assertTrue("Query '$query' should activate '$toolName', got $activated", toolName in activated)
+                assertTrue("Tool '$toolName' should be added to active set", ctxTools.active.any { it.name == toolName })
+            }
+        }
+
+        val selectCtx = OnDeviceContextTools(catalog, minimal = true, keepRecentTurns = 2)
+        val selectNormalized = runSearch(selectCtx, "SELECT: Termux_Exec , , web_search , ")
+        assertEquals(listOf("web_search", "termux_exec"), selectNormalized)
+        // Re-selecting an already active tool must not duplicate entries in active
+        val activeCountBefore = selectCtx.active.size
+        runSearch(selectCtx, "select:termux_exec")
+        assertEquals(activeCountBefore, selectCtx.active.size)
+
+        val edgeCtx = OnDeviceContextTools(catalog, minimal = true, keepRecentTurns = 2)
+        assertTrue(runSearch(edgeCtx, "select:").isEmpty())
+        assertTrue(runSearch(edgeCtx, "select: , , ").isEmpty())
+        assertTrue(runSearch(edgeCtx, "___").isEmpty())
+        assertTrue(runSearch(edgeCtx, "---").isEmpty())
+        assertTrue(runSearch(edgeCtx, "nonexistent_capability_xyz").isEmpty())
+
+        val wildcardCtx = OnDeviceContextTools(catalog, minimal = true, keepRecentTurns = 2)
+        val allActivated = runSearch(wildcardCtx, "*")
+        assertEquals(catalog.map { it.name }, allActivated)
+        assertEquals(catalog.size, wildcardCtx.active.size)
     }
 
     @Test
