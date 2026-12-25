@@ -1,5 +1,10 @@
 package dev.tanner.osmat
 
+import android.content.ComponentName
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.content.SharedPreferences
 import dev.tanner.osmat.agenthub.AgentHubGatewayClient
 import dev.tanner.osmat.keepalive.AndroidRunRegistry
 import dev.tanner.osmat.keepalive.ApprovalActionReceiver
@@ -8,6 +13,8 @@ import dev.tanner.osmat.keepalive.OsmatNotificationHelper
 import dev.tanner.osmat.keepalive.RemoteWork
 import dev.tanner.osmat.keepalive.RemoteWorkMonitor
 import dev.tanner.osmat.keepalive.WorkApproval
+import dev.tanner.osmat.keepalive.shouldCancelSessionNotification
+import dev.tanner.osmat.privilege.OsmatQuickTileService
 import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.coroutines.CompletableDeferred
@@ -504,5 +511,169 @@ class ApprovalNotificationIsolationTest {
         val afterNewQuestionPoll = monitor.visibleWork().first { it.key == workCancelled.key }
         assertEquals("waiting_input", afterNewQuestionPoll.state)
         assertEquals("q-C", afterNewQuestionPoll.questionId)
+    }
+
+    @Test
+    fun `inline approval extras attach trimmed EXTRA_SESSION_ID for session shade cancellation and omit blank sessionId`() {
+        val notifId = OsmatKeepAliveService.inlineApprovalNotificationId("appr-inline-1")
+
+        // Non-blank sessionId is trimmed and tagged under EXTRA_SESSION_ID so cancelSessionNotifications clears it
+        val taggedExtras = OsmatKeepAliveService.buildInlineApprovalExtrasMap("  ah:pc-1::sess-a  ")
+        assertEquals(mapOf(OsmatNotificationHelper.EXTRA_SESSION_ID to "ah:pc-1::sess-a"), taggedExtras)
+        assertTrue(
+            shouldCancelSessionNotification(
+                notificationId = notifId,
+                notificationSessionId = taggedExtras[OsmatNotificationHelper.EXTRA_SESSION_ID],
+                targetSessionKey = "ah:pc-1::sess-a",
+            ),
+        )
+        assertFalse(
+            shouldCancelSessionNotification(
+                notificationId = notifId,
+                notificationSessionId = taggedExtras[OsmatNotificationHelper.EXTRA_SESSION_ID],
+                targetSessionKey = "ah:pc-1::sess-b",
+            ),
+        )
+
+        // Null or blank sessionId omits EXTRA_SESSION_ID so untagged notifications never match any session
+        val nullExtras = OsmatKeepAliveService.buildInlineApprovalExtrasMap(null)
+        val blankExtras = OsmatKeepAliveService.buildInlineApprovalExtrasMap("   ")
+        assertTrue(nullExtras.isEmpty())
+        assertTrue(blankExtras.isEmpty())
+        assertFalse(
+            shouldCancelSessionNotification(
+                notificationId = notifId,
+                notificationSessionId = nullExtras[OsmatNotificationHelper.EXTRA_SESSION_ID],
+                targetSessionKey = "ah:pc-1::sess-a",
+            ),
+        )
+        assertFalse(
+            shouldCancelSessionNotification(
+                notificationId = notifId,
+                notificationSessionId = blankExtras[OsmatNotificationHelper.EXTRA_SESSION_ID],
+                targetSessionKey = "ah:pc-1::sess-a",
+            ),
+        )
+    }
+
+    @Test
+    fun `OsmatKeepAliveService start skips FGS launch when persistent keepalive is disabled and starts when enabled`() {
+        val ctx = FakeKeepAliveContext()
+        OsmatKeepAliveService.stateLatch.onDestroyed()
+        try {
+            assertFalse(OsmatNotificationHelper.isPersistentKeepAliveEnabled(ctx))
+            assertFalse(
+                OsmatKeepAliveService.start(ctx),
+                "start() must return false when persistent keepalive is disabled",
+            )
+            assertEquals(0, ctx.startCalls, "Disabled keepalive must not call startForegroundService/startService")
+            assertFalse(OsmatKeepAliveService.stateLatch.snapshot().isStarting)
+
+            // Enabling persistent keepalive allows start() to launch the FGS once
+            OsmatNotificationHelper.setPersistentKeepAliveEnabled(ctx, true)
+            assertTrue(OsmatKeepAliveService.start(ctx))
+            assertEquals(1, ctx.startCalls)
+            assertTrue(OsmatKeepAliveService.stateLatch.snapshot().isStarting)
+        } finally {
+            OsmatKeepAliveService.stateLatch.onDestroyed()
+        }
+    }
+
+    @Test
+    fun `OsmatQuickTileService toggleKeepAliveFromTile syncs persistent keepalive preference and service lifecycle`() {
+        val ctx = FakeKeepAliveContext()
+        OsmatKeepAliveService.stateLatch.onDestroyed()
+        try {
+            // Inactive -> tap enables preference and starts FGS
+            assertFalse(OsmatNotificationHelper.isPersistentKeepAliveEnabled(ctx))
+            assertTrue(OsmatQuickTileService.toggleKeepAliveFromTile(ctx))
+            assertTrue(OsmatNotificationHelper.isPersistentKeepAliveEnabled(ctx))
+            assertEquals(1, ctx.startCalls)
+            assertTrue(OsmatKeepAliveService.stateLatch.snapshot().isStarting)
+
+            // Tapping again while still starting persists disabled and defers stop safely until onForegroundEntered
+            assertFalse(OsmatQuickTileService.toggleKeepAliveFromTile(ctx))
+            assertFalse(OsmatNotificationHelper.isPersistentKeepAliveEnabled(ctx))
+            assertEquals(0, ctx.stopCalls, "Must not call stopService prematurely while FGS start is in flight")
+            assertTrue(OsmatKeepAliveService.stateLatch.snapshot().stopRequested)
+            assertFalse(OsmatKeepAliveService.stateLatch.onForegroundEntered())
+
+            // Re-enable, enter foreground, then tap to disable -> stops immediately
+            assertTrue(OsmatQuickTileService.toggleKeepAliveFromTile(ctx))
+            assertTrue(OsmatKeepAliveService.stateLatch.onForegroundEntered())
+            assertTrue(OsmatKeepAliveService.stateLatch.snapshot().isRunning)
+            assertFalse(OsmatQuickTileService.toggleKeepAliveFromTile(ctx))
+            assertFalse(OsmatNotificationHelper.isPersistentKeepAliveEnabled(ctx))
+            assertEquals(1, ctx.stopCalls)
+            assertFalse(OsmatKeepAliveService.stateLatch.snapshot().isRunning)
+        } finally {
+            OsmatKeepAliveService.stateLatch.onDestroyed()
+        }
+    }
+
+    private class FakeKeepAliveContext : ContextWrapper(null) {
+        private val prefs = InMemorySharedPreferences()
+        var startCalls: Int = 0
+        var stopCalls: Int = 0
+
+        override fun getApplicationContext(): Context = this
+        override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = prefs
+        override fun startForegroundService(service: Intent?): ComponentName? {
+            startCalls++
+            return null
+        }
+
+        override fun startService(service: Intent?): ComponentName? {
+            startCalls++
+            return null
+        }
+
+        override fun stopService(name: Intent?): Boolean {
+            stopCalls++
+            return true
+        }
+
+        override fun getSystemService(name: String): Any? = null
+    }
+
+    private class InMemorySharedPreferences : SharedPreferences {
+        private val data = LinkedHashMap<String, Any?>()
+
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
+        override fun getString(key: String?, defValue: String?): String? = data[key] as? String ?: defValue
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            (data[key] as? Set<String>)?.toMutableSet() ?: defValues
+        override fun getInt(key: String?, defValue: Int): Int = data[key] as? Int ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = data[key] as? Long ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = data[key] as? Float ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = data[key] as? Boolean ?: defValue
+        override fun contains(key: String?): Boolean = data.containsKey(key)
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val pending = LinkedHashMap<String, Any?>()
+            private var clearAll = false
+
+            override fun putString(key: String?, value: String?) = apply { if (key != null) pending[key] = value }
+            override fun putStringSet(key: String?, values: MutableSet<String>?) = apply {
+                if (key != null) pending[key] = values?.toSet()
+            }
+            override fun putInt(key: String?, value: Int) = apply { if (key != null) pending[key] = value }
+            override fun putLong(key: String?, value: Long) = apply { if (key != null) pending[key] = value }
+            override fun putFloat(key: String?, value: Float) = apply { if (key != null) pending[key] = value }
+            override fun putBoolean(key: String?, value: Boolean) = apply { if (key != null) pending[key] = value }
+            override fun remove(key: String?) = apply { if (key != null) pending[key] = null }
+            override fun clear() = apply { clearAll = true }
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+            override fun apply() {
+                if (clearAll) data.clear()
+                pending.forEach { (k, v) -> if (v == null) data.remove(k) else data[k] = v }
+            }
+        }
     }
 }

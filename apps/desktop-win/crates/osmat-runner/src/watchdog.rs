@@ -7,8 +7,59 @@ use std::time::{Duration, Instant};
 pub const FAST_BACKOFFS_MS: [u64; 4] = [2_000, 5_000, 15_000, 30_000];
 pub const COOLDOWN_RETRY_SECS: u64 = 300;
 pub const HEALTHY_RESET_SECS: u64 = 60;
+pub const MANAGED_PROBE_FAILURE_THRESHOLD: u32 = 3;
 pub const COOLDOWN_LAST_ERROR_MSG: &str =
     "osmat-runner 连续重启 4 次均未就绪，已进入 300 秒冷却期（可点击手动启动立即重置）";
+pub const MANAGED_UNRESPONSIVE_LAST_ERROR_MSG: &str =
+    "osmat-runner 进程存活但本地 HTTP 状态接口无响应";
+
+/// Classifies the desktop runner lifecycle state into the 4 stable protocol values
+/// (`managed_running`, `external_running`, `stopped`, `binary_missing`).
+/// A live managed PID requires HTTP reachability to be classified as `managed_running`;
+/// when `managed_pid.is_some()` and `!http_reachable`, it returns `stopped` so callers
+/// surface `running: false` and can reap/restart the hung child.
+pub fn classify_runner_lifecycle_state(
+    managed_pid: Option<u32>,
+    http_reachable: bool,
+    external_pid: Option<u32>,
+    binary_found: bool,
+) -> &'static str {
+    if managed_pid.is_some() {
+        if http_reachable {
+            "managed_running"
+        } else {
+            "stopped"
+        }
+    } else if http_reachable || external_pid.is_some() {
+        "external_running"
+    } else if binary_found {
+        "stopped"
+    } else {
+        "binary_missing"
+    }
+}
+
+/// Resolves `last_error` for desktop runner status, returning `(effective_last_error, should_clear_stored)`.
+pub fn resolve_runner_status_last_error(
+    managed_pid: Option<u32>,
+    http_reachable: bool,
+    port_conflict: bool,
+    conflict_msg: &str,
+    prev_error: Option<String>,
+) -> (Option<String>, bool) {
+    if port_conflict {
+        return (Some(conflict_msg.to_string()), false);
+    }
+    if managed_pid.is_some() && !http_reachable {
+        return (Some(MANAGED_UNRESPONSIVE_LAST_ERROR_MSG.to_string()), false);
+    }
+    if prev_error.as_deref() == Some(conflict_msg)
+        || prev_error.as_deref() == Some(MANAGED_UNRESPONSIVE_LAST_ERROR_MSG)
+    {
+        return (None, true);
+    }
+    (prev_error, false)
+}
 
 /// Preserves the underlying failure root cause when entering cooldown without duplicating the prefix.
 pub fn format_cooldown_last_error(root_cause: Option<&str>) -> String {
@@ -44,6 +95,33 @@ pub fn sleep_interruptible(
     true
 }
 
+/// Clears `stop_requested` when auto-start is re-enabled, unless the app is shutting down.
+pub fn try_clear_stop_on_auto_start(
+    enabled: bool,
+    shutting_down: &AtomicBool,
+    stop_requested: &AtomicBool,
+) -> bool {
+    if !enabled || shutting_down.load(Ordering::SeqCst) {
+        return false;
+    }
+    stop_requested.store(false, Ordering::SeqCst);
+    true
+}
+
+/// Arms the watchdog and clears `stop_requested`, unless the app is shutting down.
+pub fn try_arm_watchdog_and_clear_stop(
+    shutting_down: &AtomicBool,
+    stop_requested: &AtomicBool,
+    watchdog_armed: &AtomicBool,
+) -> bool {
+    if shutting_down.load(Ordering::SeqCst) {
+        return false;
+    }
+    stop_requested.store(false, Ordering::SeqCst);
+    watchdog_armed.store(true, Ordering::SeqCst);
+    true
+}
+
 /// Disarms the watchdog and records a user stop request unless the active runner
 /// is an externally started process (`external_running`), which must stay protected
 /// without losing future automatic takeover once it exits.
@@ -58,6 +136,25 @@ pub fn try_disarm_watchdog_for_stop(
     stop_requested.store(true, Ordering::SeqCst);
     watchdog_armed.store(false, Ordering::SeqCst);
     true
+}
+
+/// Verifies under `runner_lock` that the watchdog is still allowed to reap the exact
+/// managed child PID that failed HTTP liveness probing.
+pub fn should_reap_unresponsive_managed_pid(
+    probed_pid: u32,
+    current_managed_pid: Option<u32>,
+    shutting_down: bool,
+    stop_requested: bool,
+    watchdog_armed: bool,
+    auto_start_enabled: bool,
+    epoch_changed: bool,
+) -> bool {
+    !shutting_down
+        && !stop_requested
+        && watchdog_armed
+        && auto_start_enabled
+        && !epoch_changed
+        && current_managed_pid == Some(probed_pid)
 }
 
 /// Arms the watchdog after a failed auto-start boot so transient errors
@@ -92,6 +189,7 @@ pub struct WatchdogRestartDecision {
 pub struct RunnerWatchdogState {
     consecutive_restarts: usize,
     idle_streak: u32,
+    managed_probe_failures: u32,
     healthy_since: Instant,
     last_seen_gen: u64,
     in_cooldown: bool,
@@ -102,6 +200,7 @@ impl RunnerWatchdogState {
         Self {
             consecutive_restarts: 0,
             idle_streak: 0,
+            managed_probe_failures: 0,
             healthy_since: now,
             last_seen_gen: initial_gen,
             in_cooldown: false,
@@ -118,6 +217,10 @@ impl RunnerWatchdogState {
 
     pub fn idle_streak(&self) -> u32 {
         self.idle_streak
+    }
+
+    pub fn managed_probe_failures(&self) -> u32 {
+        self.managed_probe_failures
     }
 
     pub fn last_seen_gen(&self) -> u64 {
@@ -142,6 +245,7 @@ impl RunnerWatchdogState {
         if reset_gen != self.last_seen_gen {
             self.last_seen_gen = reset_gen;
             self.consecutive_restarts = 0;
+            self.managed_probe_failures = 0;
             self.in_cooldown = false;
             self.healthy_since = now;
             return true;
@@ -151,12 +255,14 @@ impl RunnerWatchdogState {
 
     /// Called when watchdog is disarmed, stop was requested, or auto-start is disabled.
     pub fn record_idle(&mut self) {
+        self.managed_probe_failures = 0;
         self.idle_streak = self.idle_streak.saturating_add(1);
     }
 
     /// Called when the runner is observed healthy (managed or external).
     /// Returns `true` if the watchdog transitioned out of cooldown and should clear cooldown `last_error`.
     pub fn record_healthy(&mut self, now: Instant, is_managed: bool) -> bool {
+        self.managed_probe_failures = 0;
         let exited_cooldown = self.in_cooldown;
         if exited_cooldown {
             self.in_cooldown = false;
@@ -172,15 +278,26 @@ impl RunnerWatchdogState {
         exited_cooldown
     }
 
+    /// Records a failed HTTP liveness probe while the managed child PID is still alive.
+    /// Drops `idle_streak` to `0` to tighten polling to 5s for confirmation, and returns
+    /// `true` once consecutive failures reach `MANAGED_PROBE_FAILURE_THRESHOLD`.
+    pub fn record_managed_probe_failure(&mut self) -> bool {
+        self.idle_streak = 0;
+        self.managed_probe_failures = self.managed_probe_failures.saturating_add(1);
+        self.managed_probe_failures >= MANAGED_PROBE_FAILURE_THRESHOLD
+    }
+
     /// Called when the managed child is no longer alive and we must probe/recover.
     pub fn record_unmanaged_check(&mut self) {
         self.idle_streak = 0;
+        self.managed_probe_failures = 0;
     }
 
     /// Computes the next restart delay. Uses fast backoffs (2s, 5s, 15s, 30s) for the first
     /// four consecutive failures, then switches to a 300-second cooldown retry interval.
     pub fn next_restart_decision(&mut self, now: Instant, reset_gen: u64) -> WatchdogRestartDecision {
         self.sync_reset_epoch(reset_gen, now);
+        self.managed_probe_failures = 0;
         if self.consecutive_restarts < FAST_BACKOFFS_MS.len() {
             let delay = Duration::from_millis(FAST_BACKOFFS_MS[self.consecutive_restarts]);
             self.consecutive_restarts += 1;
@@ -216,6 +333,7 @@ impl RunnerWatchdogState {
         if ok {
             self.healthy_since = now;
             self.in_cooldown = false;
+            self.managed_probe_failures = 0;
             return None;
         }
         if self.consecutive_restarts >= FAST_BACKOFFS_MS.len() {
@@ -445,5 +563,186 @@ mod tests {
         ));
         assert!(watchdog_armed.load(Ordering::SeqCst));
         assert!(!stop_requested.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn transient_managed_probe_failures_tighten_polling_and_reset_on_recovery() {
+        let t0 = Instant::now();
+        let mut wd = RunnerWatchdogState::new(t0, 0);
+        for _ in 0..3 {
+            let _ = wd.record_healthy(t0, true);
+        }
+        assert_eq!(wd.poll_interval(), Duration::from_secs(30));
+
+        // 1st and 2nd failures tighten polling to 5s without triggering reap
+        assert!(!wd.record_managed_probe_failure());
+        assert_eq!(wd.managed_probe_failures(), 1);
+        assert_eq!(wd.idle_streak(), 0);
+        assert_eq!(wd.poll_interval(), Duration::from_secs(5));
+
+        assert!(!wd.record_managed_probe_failure());
+        assert_eq!(wd.managed_probe_failures(), 2);
+        assert_eq!(wd.poll_interval(), Duration::from_secs(5));
+
+        // Healthy probe resets consecutive failure counter
+        let _ = wd.record_healthy(t0 + Duration::from_secs(5), true);
+        assert_eq!(wd.managed_probe_failures(), 0);
+        assert_eq!(wd.poll_interval(), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn consecutive_managed_probe_failures_reach_threshold_and_enter_bounded_backoff() {
+        let t0 = Instant::now();
+        let mut wd = RunnerWatchdogState::new(t0, 0);
+
+        for expected in 1..MANAGED_PROBE_FAILURE_THRESHOLD {
+            assert!(!wd.record_managed_probe_failure());
+            assert_eq!(wd.managed_probe_failures(), expected);
+        }
+        assert!(wd.record_managed_probe_failure());
+        assert_eq!(wd.managed_probe_failures(), MANAGED_PROBE_FAILURE_THRESHOLD);
+
+        // Entering recovery resets probe failure counter and uses bounded fast backoff
+        wd.record_unmanaged_check();
+        assert_eq!(wd.managed_probe_failures(), 0);
+        let dec = wd.next_restart_decision(t0, 0);
+        assert_eq!(dec.delay, Duration::from_millis(FAST_BACKOFFS_MS[0]));
+        assert!(!dec.is_cooldown_retry);
+    }
+
+    #[test]
+    fn reset_epoch_bump_clears_managed_probe_failures() {
+        let t0 = Instant::now();
+        let mut wd = RunnerWatchdogState::new(t0, 1);
+        assert!(!wd.record_managed_probe_failure());
+        assert!(!wd.record_managed_probe_failure());
+        assert_eq!(wd.managed_probe_failures(), 2);
+
+        assert!(wd.sync_reset_epoch(2, t0));
+        assert_eq!(wd.managed_probe_failures(), 0);
+    }
+
+    #[test]
+    fn classifies_hung_managed_child_as_stopped_while_preserving_external_running() {
+        assert_eq!(
+            classify_runner_lifecycle_state(Some(100), true, Some(100), true),
+            "managed_running"
+        );
+        assert_eq!(
+            classify_runner_lifecycle_state(Some(100), false, Some(100), true),
+            "stopped"
+        );
+        assert_eq!(
+            classify_runner_lifecycle_state(Some(100), false, None, false),
+            "stopped"
+        );
+        assert_eq!(
+            classify_runner_lifecycle_state(None, false, Some(47524), true),
+            "external_running"
+        );
+        assert_eq!(
+            classify_runner_lifecycle_state(None, true, None, true),
+            "external_running"
+        );
+        assert_eq!(
+            classify_runner_lifecycle_state(None, false, None, true),
+            "stopped"
+        );
+        assert_eq!(
+            classify_runner_lifecycle_state(None, false, None, false),
+            "binary_missing"
+        );
+
+        // Status last_error surfaces unresponsive error for hung managed child and clears once healthy
+        let (hung_err, clear_hung) =
+            resolve_runner_status_last_error(Some(100), false, false, "conflict", None);
+        assert_eq!(
+            hung_err.as_deref(),
+            Some(MANAGED_UNRESPONSIVE_LAST_ERROR_MSG)
+        );
+        assert!(!clear_hung);
+
+        let (healthy_err, clear_healthy) = resolve_runner_status_last_error(
+            Some(100),
+            true,
+            false,
+            "conflict",
+            Some(MANAGED_UNRESPONSIVE_LAST_ERROR_MSG.to_string()),
+        );
+        assert!(healthy_err.is_none());
+        assert!(clear_healthy);
+    }
+
+    #[test]
+    fn watchdog_reap_guard_requires_matching_pid_epoch_and_active_supervision() {
+        assert!(should_reap_unresponsive_managed_pid(
+            100,
+            Some(100),
+            false,
+            false,
+            true,
+            true,
+            false
+        ));
+        // Concurrent Start/Restart replaced PID or bumped reset epoch -> must NOT reap new child
+        assert!(!should_reap_unresponsive_managed_pid(
+            100,
+            Some(200),
+            false,
+            false,
+            true,
+            true,
+            false
+        ));
+        assert!(!should_reap_unresponsive_managed_pid(
+            100,
+            Some(100),
+            false,
+            false,
+            true,
+            true,
+            true
+        ));
+        // Managed child already exited -> nothing to reap
+        assert!(!should_reap_unresponsive_managed_pid(
+            100, None, false, false, true, true, false
+        ));
+        // Shutdown, manual stop, disarmed watchdog, or auto-start disabled -> must NOT reap
+        assert!(!should_reap_unresponsive_managed_pid(
+            100,
+            Some(100),
+            true,
+            false,
+            true,
+            true,
+            false
+        ));
+        assert!(!should_reap_unresponsive_managed_pid(
+            100,
+            Some(100),
+            false,
+            true,
+            true,
+            true,
+            false
+        ));
+        assert!(!should_reap_unresponsive_managed_pid(
+            100,
+            Some(100),
+            false,
+            false,
+            false,
+            true,
+            false
+        ));
+        assert!(!should_reap_unresponsive_managed_pid(
+            100,
+            Some(100),
+            false,
+            false,
+            true,
+            false,
+            false
+        ));
     }
 }

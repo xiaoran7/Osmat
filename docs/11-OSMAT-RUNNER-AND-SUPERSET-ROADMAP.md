@@ -7,7 +7,7 @@
 
 ## 1. 当前实现（基于源码）
 
-Windows 桌面与 Web/Server 共用仓内 `vendor/agenthub`（npm workspace + Rust Runner，由 `agenthub-compat.json` 锁定同提交版本与 SHA-256，当前 `2.8.79`）：
+Windows 桌面与 Web/Server 共用仓内 `vendor/agenthub`（npm workspace + Rust Runner，由 `agenthub-compat.json` 锁定同提交版本与 SHA-256，当前 `2.8.81`）：
 
 - **单包捆绑与随启托管**。Tauri 和 Windows ZIP 携带 Hub、控制服务、Node.js、QuickJS、Windows 驱动、Runner 和各自的许可文件。宿主通过独立的 Win32 `FloorJobCage` 托管 Hub 与 Runner，支持 `--headless-tray` 启动并在退出时整树清理。
 - **精确输入**。收到 Unicode 码点时，在 `browser` 的 `fill` 操作中传 `codePoints` 数组，例如 `["U+4E2D","U+6587"]`，省略 `text`。工具在本地构造字符串，填入后读取实际值并返回 `exactMatch`。提交前核对码点和读回结果。无效码点、空字符和矛盾的输入会在填写前被拒绝。
@@ -20,7 +20,7 @@ Windows 桌面与 Web/Server 共用仓内 `vendor/agenthub`（npm workspace + Ru
 - **防双 Runner 撞车**：`runner_runtime.rs` 与服务端 `AgentHubRunnerSidecarManager` 启动前探测 `127.0.0.1:4200`；若已有外部 Runner 运行，进入只读复用态（`external_running`），拒绝停止外部实例（`409 EXTERNAL_RUNNER_PROTECTED`），并提供迁移入口。
 - **目录与登录收敛**：Runner 身份与绑定统一迁至 `~/.Osmat/runner/`（`osmat-home.ts`，支持 `/v1/desktop/osmat-runner/migrate-legacy` 从旧 `~/.agenthub/` 无损迁移，保留 `device_id`）；登录后经 `/v1/desktop/osmat-runner/auto-bind` 自动向本机 Runner 下发绑定。
 - **原生 Rust `osmat-runner` crate**：`apps/desktop-win/crates/osmat-runner/`（`config.rs`、`discovery.rs`、`lib.rs`、`main.rs`、`process_probe.rs`、`remote_control.rs`）静态链接 `osmat-win-driver` 提供配置/探测/远控元数据，并构建 `osmat-runner-native.exe`。实际被管工作站守护进程仍由 `vendor/agenthub` 编译为 `runner/osmat-runner.exe`（`cargo build --locked --release --no-default-features --bin agenthub-runner`）。
-- **本机会话与远程操控**：`routes-agenthub-v3.ts` 提供 `/v1/osmat-runner/local-sessions` 与 `/v1/osmat-runner/models`，由内置 ACP 桥暴露本机 Osmat 会话。远程操控当前由 `RemoteDesktopStage.tsx` 经已鉴权 `osmat-runner` 网关隧道（`POST /v3/remote/runners/:id/desktop`）传输自适应 JPEG 增量帧，无需单独配置端口、设备码或 PIN（详见 [10-DEVICE-TELEMETRY-AND-REMOTE-DESKTOP.md](10-DEVICE-TELEMETRY-AND-REMOTE-DESKTOP.md)）。
+- **本机会话与远程操控**：`routes-agenthub-v3.ts` 提供 `/v1/osmat-runner/local-sessions` 与 `/v1/osmat-runner/models`，由内置 ACP 桥暴露本机 Osmat 会话。远程操控当前由 `RemoteDesktopStage.tsx` 经已鉴权 `osmat-runner` 网关隧道接收 H.264 推流（旧版 runner 使用自适应 JPEG 增量帧），无需单独配置端口、设备码或 PIN（详见 [10-DEVICE-TELEMETRY-AND-REMOTE-DESKTOP.md](10-DEVICE-TELEMETRY-AND-REMOTE-DESKTOP.md)）。
 - **防打扰与双向跨端互控**：`routes-agenthub-v3.ts` 提供 `/v1/desktop/presence`，`fcm-push.ts` 支持 `suppressWhenPcActive`（PC 活跃时抑制手机重复 FCM）。`cross-device-bridge.ts` 与 `AndroidCrossDeviceBridge.kt` 提供可开关的跨端工具（`pc_list_devices` / `pc_control` / `remote_phone_list` / `remote_phone_control`）。Android 端 `OsmatKeepAliveService` 默认 `DEFAULT_PERSISTENT_KEEPALIVE = false`（零常驻通知栏图标），用户开启后才维持前台常驻通知与 `NativeAgentHubKeepAliveStream` 原生上游 SSE 保活流。
 
 ---

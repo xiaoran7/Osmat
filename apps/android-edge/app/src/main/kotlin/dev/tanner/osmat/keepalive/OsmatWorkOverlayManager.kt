@@ -122,6 +122,7 @@ object OsmatWorkOverlayManager {
         if (AgentHubFcmPayloadHandler.duplicateApproval(approvalId)) return PolledApprovalResult.DEDUPED
         val delivered = if (isForeground(work.key)) {
             playSound(ctx)
+            true
         } else {
             val title = work.title.ifBlank {
                 runCatching { ctx.getString(R.string.work_remote) }.getOrNull().orEmpty().ifBlank { "AgentHub 等待审批放行" }
