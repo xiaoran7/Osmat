@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复本机直连（local-direct）三处边界契约问题：`resolveMergedDesktopActive`（`apps/server/src/local-runner-merge.ts`）引入 `incomingNewer` 新鲜度判定，当本地较新已释放绑定省略 `desktop_active` 时清除陈旧云端 `desktop_active: true`（本地陈旧、同时间戳或缺少云端时间戳时继续保留）；`translateLocalExecuteResponse`（`apps/server/src/local-runner-protocol.ts`）将派发后 `command_timeout` 映射为 HTTP 504（`ok: false`、`indeterminate: true`、透传 `commandId` 并失效快照），将 `daemon_starting`/`host_queue_timeout`/`host_not_running` 映射为 HTTP 503 并失效 Runner 状态与快照，同步在 `apps/web/src/lib/remoteCommandRetry.ts` 的 `PRE_DELIVERY_5XX_CODES` 中纳入三类错误以归类为 `not_delivered`；在 `apps/server/src/routes-agenthub-v3.ts` 的 `/commands`、`/hello`、`/sessions/:runner/:hub` 与 `/events` 代理前短路合成 `local-osmat-runner`（本地可用时直接提供 `/hello` 与 `/events`，不可用时返回 HTTP 503 `runner_offline`，永不透传至 Cloud Gateway）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

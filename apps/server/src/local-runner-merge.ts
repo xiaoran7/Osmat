@@ -450,9 +450,11 @@ function resolveMergedDesktopActive(
   binding: Record<string, unknown>,
   controlConnected: unknown,
   incomingStale: boolean,
+  incomingNewer = false,
 ): boolean | undefined {
   if (controlConnected === true) return false;
   if (!incomingStale && typeof binding.desktop_active === 'boolean') return binding.desktop_active;
+  if (incomingNewer) return false;
   if (typeof prevBinding.desktop_active === 'boolean') return prevBinding.desktop_active;
   if (typeof prev.desktop_active === 'boolean') return prev.desktop_active;
   if (typeof binding.desktop_active === 'boolean') return binding.desktop_active;
@@ -548,6 +550,7 @@ export function mergeDedupedRemoteSessions(
       const incomingActivityMs = readActivityAtMs(binding);
       // Treat live local snapshot as stale ONLY when it carries an explicit older timestamp.
       const incomingStale = prevActivityMs > 0 && incomingActivityMs > 0 && incomingActivityMs < prevActivityMs;
+      const incomingNewer = prevActivityMs > 0 && incomingActivityMs > prevActivityMs;
       const maxActivityMs = Math.max(prevActivityMs, incomingActivityMs);
       if (
         !sameHubId &&
@@ -589,6 +592,7 @@ export function mergeDedupedRemoteSessions(
         binding,
         resolvedControlConnected,
         incomingStale,
+        incomingNewer,
       );
       setAt(existingIdx, {
         ...prev,
