@@ -82,9 +82,13 @@ export function accumulateUsage(total: WireTokenUsage, turn: WireTokenUsage) {
   }
 }
 
+export function estimateToolSchemasTokens(tools?: readonly WireToolSchema[]): number {
+  return tools?.length ? Math.ceil(JSON.stringify(tools).length / 4) : 0;
+}
+
 export function contextMeter(system: string[], tools: WireToolSchema[], messages: WireConversationMessage[],
   window: number, usage: WireTokenUsage, protocol: WireProtocol) {
-  const estimatedTokens = estimateTranscriptTokens(system, messages, protocol) + Math.ceil(JSON.stringify(tools).length / 4);
+  const estimatedTokens = estimateTranscriptTokens(system, messages, protocol) + estimateToolSchemasTokens(tools);
   return {
     estimatedTokens,
     window,
@@ -243,6 +247,7 @@ export function prepareCheckpoint(params: {
   leaf: string | null;
   messages: WireConversationMessage[];
   system: string[];
+  tools?: readonly WireToolSchema[];
   protocol: WireProtocol;
   currentPromptId: string;
   currentPrompt: string;
@@ -274,7 +279,8 @@ export function prepareCheckpoint(params: {
   ];
   const nextSteps = [...new Set((request.nextSteps ?? []).map((s) => s.trim()).filter(Boolean))];
   const baseResume = pcSessionNotes(branch);
-  const tokensBefore = estimateTranscriptTokens(system, messages, protocol);
+  const toolSchemaTokens = estimateToolSchemasTokens(params.tools);
+  const tokensBefore = estimateTranscriptTokens(system, messages, protocol) + toolSchemaTokens;
 
   const stageForCut = (cutEntryId: string | null, foldAllKeptToolResults = false) => {
     const cut = Math.max(0, history.findIndex(entry => entry.id === cutEntryId));
@@ -357,7 +363,7 @@ export function prepareCheckpoint(params: {
       ...(identifiers.length > 0 ? { identifiers } : {}),
       done, inProgress, keyDecisions, nextSteps,
       readFiles: [...params.readFiles], modifiedFiles: mergedModifiedFiles,
-      tokensBefore, tokensAfter, firstKeptEntryId: cutEntryId,
+      tokensBefore, tokensAfter: tokensAfter + toolSchemaTokens, firstKeptEntryId: cutEntryId,
     };
     return { projected, edits, summary, compaction };
   };

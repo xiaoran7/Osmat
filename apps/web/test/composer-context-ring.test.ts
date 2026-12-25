@@ -13,6 +13,7 @@ import {
   ContextBreakdown,
   computeContextUsageBreakdown,
 } from '../src/components/ComposerContextRing';
+import { createRunStreamEventProcessor } from '../src/state/productRunStreamProcessor';
 import {
   buildLiveCompactionEntries,
   clearSessionRunUsage,
@@ -283,5 +284,77 @@ describe('ComposerContextRing fold/compaction math and usage separation', () => 
     expect(msgDiff).toBe(ESTIMATED_TOKENS_PER_IMAGE);
     expect(toolDiff).toBe(2 * ESTIMATED_TOKENS_PER_IMAGE);
     expect(attachedDiff).toBe(2 * ESTIMATED_TOKENS_PER_IMAGE);
+  });
+
+  it('includes compiledPrompt.toolSchemaTokens in System & Tools and matches compaction.tokensAfter without double-counting', () => {
+    const compaction: CompactionPayload = {
+      trigger: 'manual', goal: 'Unify tool schema tokens', constraints: [], done: ['Step 1'], inProgress: [],
+      keyDecisions: [], nextSteps: [], readFiles: [], modifiedFiles: [],
+      tokensBefore: 6500, tokensAfter: 3500, firstKeptEntryId: null,
+    };
+    const compiledPrompt = {
+      layers: [], combinedText: '', systemBlocks: [], totalTokens: 2000, toolSchemaTokens: 781,
+      stablePrefixHash: 'h-tools', cachePrefixPreserved: true, compiledAt: '2026-12-24T00:00:00Z',
+      activeSkillIds: [], activeToolNames: ['read_file', 'tool_search'],
+    };
+
+    const preCompaction = computeContextUsageBreakdown(makeStore({ compiledPrompt }), '');
+    expect(preCompaction.segments.find((s) => s.id === 'system')!.tokens).toBe(2781);
+    expect(preCompaction.usedTokens).toBe(2781);
+
+    const postCompaction = computeContextUsageBreakdown(makeStore({
+      compiledPrompt,
+      activeSession: {
+        sessionId: 'sess-compact-tools', title: 'Compact Tools', activeLeafId: 'c1', todos: [],
+        entries: [{ id: 'c1', parentId: null, timestamp: '2026-12-24T00:00:00Z', kind: 'compaction', harnessMode: 'pi-sovereign', content: 'Summary', compaction }],
+      } as never,
+    }), '');
+    expect(postCompaction.segments.find((s) => s.id === 'system')!.tokens).toBe(2781);
+    expect(postCompaction.segments.find((s) => s.id === 'messages')!.tokens).toBe(3500 - 2781);
+    expect(postCompaction.usedTokens).toBe(3500);
+  });
+
+  it('ignores background session prompt_compiled SSE events when activeSessionIdRef points to another session', () => {
+    const activeSessionIdRef = { current: 'sess-active' };
+    let currentPrompt: OsmatProductStore['compiledPrompt'] = null;
+    const setCompiledPrompt: React.Dispatch<React.SetStateAction<OsmatProductStore['compiledPrompt']>> = (next) => {
+      currentPrompt = typeof next === 'function' ? next(currentPrompt) : next;
+    };
+    const mkPrompt = (hash: string, tokens: number) => ({
+      layers: [], combinedText: '', systemBlocks: [], totalTokens: tokens, toolSchemaTokens: 781,
+      stablePrefixHash: hash, cachePrefixPreserved: true, compiledAt: '2026-12-24T00:00:00Z',
+      activeSkillIds: [], activeToolNames: [],
+    });
+
+    const baseDeps = {
+      activeSessionIdRef,
+      liveEntriesRef: { current: [] },
+      sessionsRef: { current: [] },
+      streamingRunRef: { current: null },
+      runEpochRef: { current: 1 },
+      manualAbortedRef: { current: false },
+      deletedSessionIdsRef: { current: new Set<string>() },
+      setSessions: () => {},
+      setStreamingRun: () => {},
+      setLastRunAborted: () => {},
+      setCheckpoints: () => {},
+      setCompiledPrompt,
+      setPendingApproval: () => {},
+      pushToast: () => {},
+    };
+
+    const activeProc = createRunStreamEventProcessor(baseDeps, {
+      sid: 'sess-active', initialRunId: 'run-a', myEpoch: 1, initialModel: 'm', initialMode: 'pi-sovereign', initialEntries: [],
+    });
+    const bgProc = createRunStreamEventProcessor(baseDeps, {
+      sid: 'sess-bg', initialRunId: 'run-b', myEpoch: 1, initialModel: 'm', initialMode: 'pi-sovereign', initialEntries: [],
+    });
+
+    activeProc.handleEvent({ type: 'prompt_compiled', sessionId: 'sess-active', fromCache: false, prompt: mkPrompt('active-hash', 500) });
+    expect(currentPrompt?.stablePrefixHash).toBe('active-hash');
+
+    bgProc.handleEvent({ type: 'prompt_compiled', sessionId: 'sess-bg', fromCache: false, prompt: mkPrompt('bg-hash', 6804) });
+    expect(currentPrompt?.stablePrefixHash).toBe('active-hash');
+    expect(currentPrompt?.totalTokens).toBe(500);
   });
 });

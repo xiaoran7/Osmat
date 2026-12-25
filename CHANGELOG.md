@@ -24,6 +24,8 @@
 
 - 修复本机 `GET /v3/remote/runners/:id/system` 在网关故障时绕过本机遥测触发 3 次网关重试、远端并发 `/system` 探测未去重且默认 20s×3 次重试以及 5 条服务端路由未透传客户端 `AbortSignal` 的问题：抽离 `apps/server/src/routes-agenthub-v3-helpers.ts`（`createClientAbort`/`withClientAbort`、跨设备/远控与本机/远端 `/system` 遥测路由）并将 `inFlightGets` 并发合并辅助下沉至 `apps/server/src/agenthub-client-helpers.ts`，为本机 Runner 优先直读 `ctx.systemTelemetry.getSnapshot(force)`（缺失遥测服务时回退有界网关代理），为 `/v1/desktop/system-status`、`/v1/cross-device/peers`、`/v1/cross-device/invoke`、`/v1/remote-control/session` 与 `/v1/agenthub/status` 补齐 `AbortSignal` 透传与响应可写守卫（POST 路由在读取请求体后绑定），在 `agenthub-client.ts` 将非强制 `/system` 纳入 `inFlightGets` 并发合并（默认 `timeoutMs=10_000`、`maxRetries=0` 且不绑定首个调用方信号，`?force=1`/`?force=true` 跳过合并），并将 `crossDeviceToolErrorStatus` 的 `CLIENT_ABORTED` 映射为 HTTP `499`。
 
+- 统一工具 Schema Token 估算与会话级提示词同步：在 `@osmat/harness` 新增并导出同构 `estimateToolSchemasTokens` 供 `contextMeter`、`prepareCheckpoint` 与 `compileThreeTierSystemPrompt` 共用，在 `@osmat/protocol` 的 `CompiledSystemPrompt` 新增可选 `toolSchemaTokens` 字段（保持 `totalTokens` 仅计三层文本向后兼容），在 `agent-loop.ts`、`routes-product-runtime.ts` 与 `productSseClient.ts` 传入 `toolSchemas: activeTools`（`stageCompaction` 同步传入 `tools: activeTools`）；Web 端 `ComposerContextRing` 将 `toolSchemaTokens` 纳入 `System & Tools` 与压缩后基线计算，抽离 `useCompiledPromptSync` 在切换会话与重置网关地址时立即清空旧提示词并按序作废在途编译，在 `bootstrapped` 后无需打开提示词侧栏即可防抖水合活跃会话，并在 `productRunStreamProcessor` 为 `prompt_compiled` 增加 `ctx.sid === activeSessionIdRef.current` 守卫防止后台会话串台。
+
 ### 2026-12-25 · 工作区记忆与手机梦游
 
 - 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。

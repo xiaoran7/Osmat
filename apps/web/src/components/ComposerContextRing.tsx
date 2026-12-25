@@ -67,10 +67,11 @@ function computeBaseSessionContext(store: OsmatProductStore): BaseSessionContext
   const memoryTokens = Math.ceil(memoryChars / 3.0) + autoLoadSkillsTokens;
 
   const compiledTotal = store.compiledPrompt?.totalTokens ?? 0;
+  const toolSchemaTokens = store.compiledPrompt?.toolSchemaTokens ?? 0;
   const enabledSkillCount = (store.skills ?? []).filter((s) => s.enabled).length;
   const systemTokens = compiledTotal > 0
-    ? Math.max(400, compiledTotal - Math.min(memoryTokens, Math.round(compiledTotal * 0.4)))
-    : Math.max(1_200, 1_400 + enabledSkillCount * 140);
+    ? Math.max(400, compiledTotal - Math.min(memoryTokens, Math.round(compiledTotal * 0.4))) + toolSchemaTokens
+    : Math.max(1_200, 1_400 + enabledSkillCount * 140) + toolSchemaTokens;
 
   const entries = getSessionActiveBranchEntries(store.activeSession?.entries ?? [], store.activeSession?.activeLeafId);
   let startIndex = 0;
@@ -85,7 +86,7 @@ function computeBaseSessionContext(store: OsmatProductStore): BaseSessionContext
 
   if (latestCompactionIdx >= 0) {
     const compactionEntry = entries[latestCompactionIdx]!;
-    const promptBaseTokens = compiledTotal > 0 ? compiledTotal : systemTokens + memoryTokens;
+    const promptBaseTokens = compiledTotal > 0 ? compiledTotal + toolSchemaTokens : systemTokens + memoryTokens;
     const tokensAfter = compactionEntry.compaction?.tokensAfter;
     const hasValidTokensAfter = typeof tokensAfter === 'number' && Number.isFinite(tokensAfter) && tokensAfter > 0;
     const firstKeptId = compactionEntry.compaction?.firstKeptEntryId ?? null;

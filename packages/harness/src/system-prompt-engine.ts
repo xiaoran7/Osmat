@@ -14,7 +14,9 @@ import type {
   PromptTierArchitecture,
   SkillDocument,
   TieredArchitectureSummary,
+  WireToolSchema,
 } from '@osmat/protocol';
+import { estimateToolSchemasTokens } from './agent-context.js';
 import { computeDeterministicPrefixHash } from './prefix-hash.js';
 import { PI_STRONG_CORE_TOOLS } from './adaptive-router.js';
 import { PRODUCTION_CODEMODE_DTS } from './production-tool-schemas.js';
@@ -38,6 +40,7 @@ export interface CompileSystemPromptParams {
   memory?: Partial<DeclarativeMemoryState>;
   startInstruction?: string;
   activeToolNames?: string[];
+  toolSchemas?: readonly WireToolSchema[];
   deferredToolNames?: string[];
   registeredTools?: CompiledPromptToolDescriptor[];
   strengthProfile?: ModelStrengthProfile;
@@ -417,6 +420,7 @@ export function compileThreeTierSystemPrompt(
   const systemBlocks = layers.map((l) => l.content).filter((text) => text.length > 0);
   const combinedText = systemBlocks.join('\n\n');
   const totalTokens = layers.reduce((acc, layer) => acc + layer.tokenEstimate, 0);
+  const toolSchemaTokens = estimateToolSchemasTokens(params.toolSchemas);
 
   const pinnedPrefixText = `${stableLayer.content}\n\n${contextLayer.content}`;
   const stablePrefixHash = computeDeterministicPrefixHash(pinnedPrefixText);
@@ -449,6 +453,7 @@ export function compileThreeTierSystemPrompt(
     combinedText,
     systemBlocks,
     totalTokens,
+    toolSchemaTokens,
     stablePrefixHash,
     cachePrefixPreserved,
     compiledAt: params.compiledAt ?? new Date().toISOString(),
