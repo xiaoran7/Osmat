@@ -7,6 +7,8 @@
 ## [Unreleased]
 
 - 修复切换网关地址（`saveGatewayBaseUrl`）时在途异步会话、分支、检查点与设置变更回写到新网关的问题：在 `apps/web/src/state/productGatewaySwitch.ts` 新增共享 `captureGatewayScopeGuard` 守卫并统一接入 `productBranchSwitcher.ts`、`useProductStoreAux.ts`、`useProductSessionActions.ts`、`useProductStore.ts` 与 `sidebarArchiveController.ts`（同步在 `SidebarAgentHubPanel.tsx` 切网关时清空 `undoStackRef`），同时在 `apps/web/src/state/productApiClient.ts` 异步持久化边界下沉网关作用域校验，阻断迟到响应覆盖本地设置/会话缓存、失败回滚、初始提示词派发、陈旧归档撤销与导出下载，补充 `apps/web/test/gateway-switch-mutation-guards.test.ts` 与 `apps/web/test/v274-archive-dom-slash-and-alignment.test.ts` 回归测试。
+- 修复 `TeamService.execute`（`apps/server/src/team-service.ts`）在团队成员已发布 `[done]` 或已向团队看板发送进度留言后被并发事件取代（`result.superseded`）仍无条件触发 `redeliver()` 导致丢失 `done` 状态或重复派活的问题：已完成的成员保持 `done` 状态并跳过重投，已发非 `[done]` 看板留言的成员收敛为 `idle` 并跳过重投，未发看板留言的被取代运行仍保留原有重投与 `runsLeft` 退回语义，同时保持协调者通过新 `@name` 留言继续唤醒 `done` 成员；补充 `apps/server/test/team.test.ts` 回归测试。
+- 修复 Dovet 实时 SSE 桥接（`apps/server/src/routes-dovet-plugin.ts`）中已替换旧 WebSocket 干扰活跃连接的问题：`scheduleReconnect` 先校验 `closed || authFailed || activeWs !== ws` 再清理 `connectTimer`，`open` 监听遇到陈旧连接时关闭旧套接字并直接返回，`message` 监听补齐 `authFailed || activeWs !== ws` 守卫，防止迟到事件取消新连接超时定时器、重复推送或误置鉴权失败状态，并在 `apps/server/test/dovet-plugin-routes.test.ts` 补充回归测试。
 - 修复 GitHub bug report 模板无法直接附加截图的问题：将日志与截图字段分离，扩充凭据与本地信息脱敏提醒（#592）。
 - **集成 62 个已审查 PR（2026-12-25）**：
   - **Harness / 安全与工具执行（#598、#599、#600、#608、#610、#644、#669）**：工作区越狱路径与 `ELOOP`/`ENOTDIR` 脱敏及 POSIX 权限保留；Windows 桌面操作 `hwnd` 校验与未附着显式报错；动作超时引入 `ACTION_RECEIPT_INDETERMINATE` 防重放；ACP `awaitToolApproval` 失败闭合与 `HIGH_RISK_SHELL_RE` 修正；`grep_search` 正则与 `code_outline` 二进制/8MiB 上限快速失败；CodeMode 崩溃回放安全前缀与稳定参数键；移动端桥接 `Bearer`/`Basic`/`Token` 行内脱敏。
