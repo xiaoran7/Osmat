@@ -13,7 +13,7 @@
     "@osmat/harness": "*",
     "@osmat/mobile-bridge": "*",
     "@osmat/plugins": "*",
-    "@xiaoran7/agenthub-remote-core": "2.8.79",
+    "@xiaoran7/agenthub-remote-core": "2.8.81",
     "katex": "^0.16.21",
     "lucide-react": "1.90.0"
   },

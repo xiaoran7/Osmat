@@ -7,12 +7,14 @@
  */
 import { clearBootstrapSwrSnapshot, LS_PRODUCT_KEYS } from '../state/productAndroidBridge';
 import { invalidateSessionDraftMirror, resetScrollPositionMemory } from '../utils/experienceContinuity';
+import { PLATFORM_PUSH_OWNER_STORAGE_KEY } from './platformPush';
 
 const TENANT_LOCAL_STORAGE_KEYS: readonly string[] = [
   'osmat.v25.agenthub-snapshot-cache',
   'osmat.v25.stage-state',
   'osmat.v25.session-drafts',
   'osmat.v26.remote-launch-agent',
+  PLATFORM_PUSH_OWNER_STORAGE_KEY,
   ...Object.values(LS_PRODUCT_KEYS),
 ];
 

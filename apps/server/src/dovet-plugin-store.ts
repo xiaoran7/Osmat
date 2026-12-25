@@ -30,7 +30,11 @@ import { extractNormalizedOrigin, stripCredentialCrLf } from './product-store-he
 import { readJsonFileSafe, writeAtomicUtf8Sync } from './product-store-io.js';
 import { hasSameUrlOrigin } from './routes-v2.js';
 
-const DEFAULT_DOVET_PLUGIN_CONFIG: DovetPluginConfig = {
+type StoredDovetPluginConfig = DovetPluginConfig & {
+  credentialOrigin: string;
+};
+
+const DEFAULT_DOVET_PLUGIN_CONFIG: StoredDovetPluginConfig = {
   enabled: false,
   serverUrl: '',
   authCode: '',
@@ -39,6 +43,7 @@ const DEFAULT_DOVET_PLUGIN_CONFIG: DovetPluginConfig = {
   senderName: DOVET_DEFAULT_SENDER_NAME,
   autoDiscoverLocalConfig: true,
   enableAgentTools: true,
+  credentialOrigin: '',
 };
 
 interface DiscoveredLocalConfig {
@@ -61,11 +66,22 @@ function safeNormalizeRoom(raw: unknown, fallback = DOVET_DEFAULT_ROOM): string 
   }
 }
 
+function safeNormalizeDovetServerUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = stripCredentialCrLf(raw);
+  if (!cleaned) return '';
+  try {
+    return normalizeDovetServerUrl(cleaned);
+  } catch {
+    return '';
+  }
+}
+
 export class DovetPluginStore {
   private readonly configFile: string | null;
   private readonly localConfigPaths: string[];
   private readonly env: NodeJS.ProcessEnv;
-  private config: DovetPluginConfig;
+  private config: StoredDovetPluginConfig;
 
   constructor(options: DovetPluginStoreOptions = {}) {
     this.configFile = options.dataDir?.trim()
@@ -80,20 +96,20 @@ export class DovetPluginStore {
     this.config = this.load();
   }
 
-  private load(): DovetPluginConfig {
+  private load(): StoredDovetPluginConfig {
     const envEnabled = this.env.OSMAT_DOVET_ENABLED?.trim().toLowerCase();
     const defaultEnabled = envEnabled === '1' || envEnabled === 'true';
     if (!this.configFile) {
       return { ...DEFAULT_DOVET_PLUGIN_CONFIG, enabled: defaultEnabled };
     }
-    const raw = readJsonFileSafe<Partial<DovetPluginConfig>>(this.configFile);
+    const raw = readJsonFileSafe<Partial<StoredDovetPluginConfig>>(this.configFile);
     if (!raw || typeof raw !== 'object') {
       return { ...DEFAULT_DOVET_PLUGIN_CONFIG, enabled: defaultEnabled };
     }
-    return {
+    const loaded: StoredDovetPluginConfig = {
       enabled: typeof raw.enabled === 'boolean' ? raw.enabled : defaultEnabled,
-      serverUrl: typeof raw.serverUrl === 'string' ? normalizeDovetServerUrl(raw.serverUrl) : '',
-      authCode: typeof raw.authCode === 'string' ? raw.authCode.replace(/[\r\n]/g, '').trim() : '',
+      serverUrl: safeNormalizeDovetServerUrl(raw.serverUrl),
+      authCode: typeof raw.authCode === 'string' ? stripCredentialCrLf(raw.authCode) : '',
       defaultRoom: safeNormalizeRoom(raw.defaultRoom, DOVET_DEFAULT_ROOM),
       senderId: normalizeDovetSender(typeof raw.senderId === 'string' ? raw.senderId : undefined, DOVET_DEFAULT_SENDER),
       senderName:
@@ -102,22 +118,37 @@ export class DovetPluginStore {
           : DOVET_DEFAULT_SENDER_NAME,
       autoDiscoverLocalConfig: raw.autoDiscoverLocalConfig !== false,
       enableAgentTools: raw.enableAgentTools !== false,
+      credentialOrigin: '',
     };
+    if (typeof raw.credentialOrigin === 'string') {
+      loaded.credentialOrigin = extractNormalizedOrigin(raw.credentialOrigin);
+    } else if (loaded.authCode && loaded.serverUrl) {
+      const migratedOrigin = extractNormalizedOrigin(loaded.serverUrl);
+      if (migratedOrigin) {
+        loaded.credentialOrigin = migratedOrigin;
+        try {
+          this.persist(loaded);
+        } catch {
+          /* ignore migration I/O error; in-memory binding remains enforced */
+        }
+      }
+    }
+    return loaded;
   }
 
-  private persist(): void {
+  private persist(cfg: StoredDovetPluginConfig = this.config): void {
     if (!this.configFile) return;
-    writeAtomicUtf8Sync(this.configFile, `${JSON.stringify(this.config, null, 2)}\n`);
+    writeAtomicUtf8Sync(this.configFile, `${JSON.stringify(cfg, null, 2)}\n`);
   }
 
-  private discoverLocalConfig(): DiscoveredLocalConfig | null {
-    if (!this.config.autoDiscoverLocalConfig) return null;
+  private discoverLocalConfig(autoDiscover = this.config.autoDiscoverLocalConfig): DiscoveredLocalConfig | null {
+    if (!autoDiscover) return null;
     for (const candidate of this.localConfigPaths) {
       if (!candidate || !existsSync(candidate)) continue;
       try {
         const parsed = JSON.parse(readFileSync(candidate, 'utf8')) as Record<string, unknown>;
         if (!parsed || typeof parsed !== 'object') continue;
-        const serverUrl = normalizeDovetServerUrl(
+        const serverUrl = safeNormalizeDovetServerUrl(
           typeof parsed.server_url === 'string'
             ? parsed.server_url
             : typeof parsed.serverUrl === 'string'
@@ -135,24 +166,18 @@ export class DovetPluginStore {
     return null;
   }
 
-  public getRawConfig(): DovetPluginConfig {
-    return { ...this.config };
-  }
-
-  public resolveEffectiveConnection(): {
+  private resolveTargetServerUrl(
+    cfg: Pick<DovetPluginConfig, 'serverUrl' | 'autoDiscoverLocalConfig'>,
+  ): {
     serverUrl: string;
-    authCode: string;
-    defaultRoom: string;
-    senderId: string;
-    senderName: string;
     configSource: DovetConfigSource;
-    discoveredLocalPath?: string;
+    envUrl: string;
+    local: DiscoveredLocalConfig | null;
   } {
-    const envUrl = normalizeDovetServerUrl(this.env.OSMAT_DOVET_URL || this.env.DOVET_SERVER_URL || '');
-    const envAuth = String(this.env.OSMAT_DOVET_AUTH_CODE || this.env.DOVET_AUTH_CODE || '').replace(/[\r\n]/g, '').trim();
-    const local = this.discoverLocalConfig();
+    const envUrl = safeNormalizeDovetServerUrl(this.env.OSMAT_DOVET_URL || this.env.DOVET_SERVER_URL || '');
+    const local = this.discoverLocalConfig(cfg.autoDiscoverLocalConfig);
 
-    let serverUrl = this.config.serverUrl.trim();
+    let serverUrl = cfg.serverUrl.trim();
     let configSource: DovetConfigSource = 'saved';
     if (!serverUrl) {
       if (envUrl) {
@@ -166,12 +191,48 @@ export class DovetPluginStore {
         configSource = 'default';
       }
     }
+    return { serverUrl, configSource, envUrl, local };
+  }
+
+  public getRawConfig(): DovetPluginConfig {
+    return {
+      enabled: this.config.enabled,
+      serverUrl: this.config.serverUrl,
+      authCode: this.config.authCode,
+      defaultRoom: this.config.defaultRoom,
+      senderId: this.config.senderId,
+      senderName: this.config.senderName,
+      autoDiscoverLocalConfig: this.config.autoDiscoverLocalConfig,
+      enableAgentTools: this.config.enableAgentTools,
+    };
+  }
+
+  public resolveEffectiveConnection(): {
+    serverUrl: string;
+    authCode: string;
+    defaultRoom: string;
+    senderId: string;
+    senderName: string;
+    configSource: DovetConfigSource;
+    discoveredLocalPath?: string;
+  } {
+    const envAuth = stripCredentialCrLf(this.env.OSMAT_DOVET_AUTH_CODE || this.env.DOVET_AUTH_CODE || '');
+    const resolved = this.resolveTargetServerUrl(this.config);
+    const { serverUrl, envUrl, local } = resolved;
+    let { configSource } = resolved;
+
+    const currentOrigin = extractNormalizedOrigin(serverUrl);
+    const storedCredsMatchOrigin = Boolean(
+      currentOrigin &&
+        this.config.credentialOrigin &&
+        this.config.credentialOrigin === currentOrigin,
+    );
 
     const hasCustomServerOverride = Boolean(this.config.serverUrl.trim());
     const canUseUnpairedAuth =
       !hasCustomServerOverride &&
       (serverUrl === DOVET_DEFAULT_SERVER_URL || hasSameUrlOrigin(serverUrl, DOVET_DEFAULT_SERVER_URL));
-    let authCode = this.config.authCode.trim();
+    let authCode = storedCredsMatchOrigin ? this.config.authCode.trim() : '';
     if (!authCode) {
       if (envAuth && (envUrl ? hasSameUrlOrigin(serverUrl, envUrl) : canUseUnpairedAuth)) {
         authCode = envAuth;
@@ -212,32 +273,63 @@ export class DovetPluginStore {
   }
 
   public updateConfig(patch: DovetPluginConfigPatch): PublicDovetPluginConfig {
-    const prevOrigin = extractNormalizedOrigin(this.resolveEffectiveConnection().serverUrl);
-    const prevAuthCode = this.config.authCode;
+    const prevOrigin = extractNormalizedOrigin(this.resolveTargetServerUrl(this.config).serverUrl);
 
-    if (typeof patch.enabled === 'boolean') this.config.enabled = patch.enabled;
-    if (typeof patch.autoDiscoverLocalConfig === 'boolean') this.config.autoDiscoverLocalConfig = patch.autoDiscoverLocalConfig;
-    if (typeof patch.enableAgentTools === 'boolean') this.config.enableAgentTools = patch.enableAgentTools;
-    if (typeof patch.serverUrl === 'string') this.config.serverUrl = normalizeDovetServerUrl(stripCredentialCrLf(patch.serverUrl));
-    if (typeof patch.defaultRoom === 'string') this.config.defaultRoom = safeNormalizeRoom(patch.defaultRoom, DOVET_DEFAULT_ROOM);
-    if (typeof patch.senderId === 'string') this.config.senderId = normalizeDovetSender(patch.senderId, DOVET_DEFAULT_SENDER);
-    if (typeof patch.senderName === 'string' && stripCredentialCrLf(patch.senderName)) {
-      this.config.senderName = stripCredentialCrLf(patch.senderName).slice(0, 48);
-    }
+    const nextEnabled = typeof patch.enabled === 'boolean' ? patch.enabled : this.config.enabled;
+    const nextAutoDiscover =
+      typeof patch.autoDiscoverLocalConfig === 'boolean'
+        ? patch.autoDiscoverLocalConfig
+        : this.config.autoDiscoverLocalConfig;
+    const nextEnableAgentTools =
+      typeof patch.enableAgentTools === 'boolean' ? patch.enableAgentTools : this.config.enableAgentTools;
+    const nextServerUrl =
+      typeof patch.serverUrl === 'string'
+        ? normalizeDovetServerUrl(stripCredentialCrLf(patch.serverUrl))
+        : this.config.serverUrl;
+    const nextDefaultRoom =
+      typeof patch.defaultRoom === 'string'
+        ? safeNormalizeRoom(patch.defaultRoom, DOVET_DEFAULT_ROOM)
+        : this.config.defaultRoom;
+    const nextSenderId =
+      typeof patch.senderId === 'string'
+        ? normalizeDovetSender(patch.senderId, DOVET_DEFAULT_SENDER)
+        : this.config.senderId;
+    const cleanSenderName = typeof patch.senderName === 'string' ? stripCredentialCrLf(patch.senderName) : '';
+    const nextSenderName = cleanSenderName ? cleanSenderName.slice(0, 48) : this.config.senderName;
 
-    const nextOrigin = extractNormalizedOrigin(this.resolveEffectiveConnection().serverUrl);
+    const nextOrigin = extractNormalizedOrigin(
+      this.resolveTargetServerUrl({
+        serverUrl: nextServerUrl,
+        autoDiscoverLocalConfig: nextAutoDiscover,
+      }).serverUrl,
+    );
     const originChanged = prevOrigin !== nextOrigin;
+    const credOriginMismatch = Boolean(this.config.authCode && this.config.credentialOrigin !== nextOrigin);
+    const clearStaleAuth = originChanged || credOriginMismatch;
     const cleanPatchAuth = typeof patch.authCode === 'string' ? stripCredentialCrLf(patch.authCode) : '';
 
+    let nextAuthCode = this.config.authCode;
     if (patch.clearAuthCode === true) {
-      this.config.authCode = '';
+      nextAuthCode = '';
     } else if (cleanPatchAuth) {
-      this.config.authCode = cleanPatchAuth;
-    } else if (originChanged) {
-      this.config.authCode = '';
-    } else {
-      this.config.authCode = prevAuthCode;
+      nextAuthCode = cleanPatchAuth;
+    } else if (clearStaleAuth) {
+      nextAuthCode = '';
     }
+
+    const nextCredentialOrigin = nextAuthCode ? nextOrigin : '';
+
+    this.config = {
+      enabled: nextEnabled,
+      serverUrl: nextServerUrl,
+      authCode: nextAuthCode,
+      defaultRoom: nextDefaultRoom,
+      senderId: nextSenderId,
+      senderName: nextSenderName,
+      autoDiscoverLocalConfig: nextAutoDiscover,
+      enableAgentTools: nextEnableAgentTools,
+      credentialOrigin: nextCredentialOrigin,
+    };
 
     this.persist();
     return this.getPublicConfig();
