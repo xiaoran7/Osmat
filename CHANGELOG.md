@@ -56,6 +56,8 @@
 
 - 修复 Android 端跨账号/登出后远端 PC 输出泄漏、AgentHub 配置并发读写撕裂与登录清理顺序缺陷：在 `PcSessionContextSupport` 新增 `isRemotePcToolName`/`isToolMessageVisibleForAccount`/`redactedCrossAccountToolContent`，覆盖未压缩历史重放（`OnDeviceAgentHelpers.rehydrateConversation` 原地脱敏并保持 OpenAI/Anthropic/Gemini 工具调用 1:1 配对）、`context_checkpoint` `recall`（`OnDeviceContextTools.execute`）、会话检索（`SessionSearchSupport.searchSessions` / `SessionStoreSupport.searchSessions` / `GET /v1/sessions/search`）及运行中切号（`OnDeviceAgentRunner` 对 `pc_control`/`pc_list_devices` 按 `pcAccountBefore` 落盘标记并在内存原地脱敏）；`SecureConfigStore` 对 `getAgentHubConfig`/`saveAgentHubConfig` 加 `configLock` 并先清旧凭据再写新 URL 与凭据；`AgentHubGatewayClient.login` 改经可注入 `openConnection` 并在校验通过后、写盘前触发 `beforeSave`（`LoopbackV2Routes` 先清理旧账号状态，登录失败不误清）。
 
+- 修复 Android 端 WebView 渲染进程连续崩溃被节流时遗留空白页以及 `OsmatKeepAliveService` 断连时复用过期端口无 `osmat_token` 启动导致受保护接口持续返回 `401` 的问题：抽离 `WebViewRecoveryHelper` 恢复决策、活端口与非空令牌校验及本地静态资源拦截门控，节流崩溃仍重建 WebView 并展示带"重新连接"按钮的回退页，恢复与加载仅接受活跃 `(boundPort, loopbackToken)` 目标并在服务解绑或端口未就绪时自动重绑或后台重启回环服务。
+
 ### 2026-12-25 · 审查整合批次（Batch 10，共 4 项）
 
 - **切源凭据隔离与思考强度契约（`#475`）**：`applyOriginSafeSettingsPatch` 对历史凭据来源判定改为 fail-closed（切源/置空同步清理 `upstreamApiKey` 与全部 AgentHub 凭据，兼容无协议头 URL）；`GET /v1/product/bootstrap` 与 `resolveLiveOsmatModels` 接入 `hasSameUrlOrigin` 守卫；保留 `POST /v1/runs/stream` 显式 `effort: ""` 重置与回退模型 `supportedEfforts`。
@@ -94,6 +96,7 @@
 - 修复多工作区共享全局 MCP 配置禁用/轮换凭据后的会话与子进程泄漏及首字母大写 HTTP 请求头重复触发 415 的问题：`apps/server/src/mcp-pool.ts` 在 `scopeSignatures` 中按 `baseFile` 拆分追踪 `baseSigs` 与 `projectSigs` 来源，并在 `reconcileMcpPoolScope`（保持可选 `provenance` 向后兼容）中按最新 `baseFile` 快照立即清理同 `baseFile` 兄弟工作区的失效全局签名（保留项目级覆盖）与即时驱逐无引用 HTTP 会话（发 `DELETE`）及 stdio 子进程；`buildMcpServerSignature` 将请求头键名归一化为小写；`apps/server/src/mcp-client.ts` 由 `loadLocalMcpServers` 传入 `baseFile` 快照与分层签名，并新增 `mergeHttpHeaders` 在 `invokeHttpMcp` 与 `sendBoundedHttpSessionDelete` 中按大小写无关合并请求头，补充回归测试 `apps/server/test/mcp-pool-prune-and-headers.test.ts`。
 
 - 修复 `AgentHubInsightsPanel` 切换端点/工作区残留状态、Magpie 缺失遥测伪造 `0`/`$0.00` 与 Anthropic 缓存行少算及混合回合 `accumulateUsage` 丢缓存 Token 问题：在 `SettingsUsagePanel`、`OsmatSettingsPage` 与 `AgentHubRemoteCard` 三处挂载点统一绑定 `key={agentHub?.endpointKey ?? 'none'}` 并在 `AgentHubInsightsPanel` 补充失效 `scopeRunnerId` 重置守卫；将 Magpie 用量/并发归一化抽离至 `packages/plugins/src/magpie-cloud-normalizers.ts`（保持 `magpie-cloud-client.ts <= 800` 行），在协议与归一化层保留缺失指标为 `null` 并计算含 `cacheWriteTokens`/`cacheReadTokens` 的请求行 `totalTokens`，前端 `MagpieTelemetrySheet` 与 `MagpieStageTabs` 统一用 `formatMagpieOptional*` 诚实展示 `--`；修复 `packages/harness/src/agent-context.ts` 的 `accumulateUsage` 在混合回合保留 `cacheInputTokens`（消除 400 Token 漂移）。
+>>>>>>> origin/main
 
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
