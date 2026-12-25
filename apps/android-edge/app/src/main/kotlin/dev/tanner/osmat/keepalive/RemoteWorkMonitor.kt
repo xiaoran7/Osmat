@@ -265,12 +265,30 @@ internal class RemoteWorkMonitor(
         val cleanSession = sessionKey?.trim().orEmpty()
         if (cleanId.isEmpty() && cleanSession.isEmpty()) return
         val cleanTurn = turnId.trim()
+        val eligible = watching.entries.toList().filter { (_, work) ->
+            (cleanSession.isEmpty() || work.matchesSessionKey(cleanSession)) &&
+                work.matchesTurn(cleanTurn) &&
+                work.state == "waiting_input" &&
+                work.approval == null
+        }
+        if (eligible.isEmpty()) return
+        if (cleanSession.isEmpty()) {
+            val exactMatches = eligible.filter { (_, work) -> work.questionId.trim() == cleanId }
+            val hasBlankQuestionId = eligible.any { (_, work) -> work.questionId.trim().isEmpty() }
+            if (exactMatches.size == 1 && !hasBlankQuestionId) {
+                val (key, work) = exactMatches.single()
+                val updated = work.copy(state = "running", questionId = "")
+                watching[key] = updated
+                retractClearedInterventions(work, updated)
+                sync()
+            } else if (exactMatches.size > 1 || (exactMatches.isNotEmpty() && hasBlankQuestionId)) {
+                refreshAuthoritativeState()
+            }
+            return
+        }
         var changed = false
         var needsRefresh = false
-        for ((key, work) in watching.entries.toList()) {
-            if (cleanSession.isNotEmpty() && !work.matchesSessionKey(cleanSession)) continue
-            if (!work.matchesTurn(cleanTurn)) continue
-            if (work.state != "waiting_input" || work.approval != null) continue
+        for ((key, work) in eligible) {
             val currentQuestionId = work.questionId.trim()
             if (cleanId.isNotEmpty() && currentQuestionId.isNotEmpty()) {
                 if (currentQuestionId == cleanId) {
@@ -279,7 +297,7 @@ internal class RemoteWorkMonitor(
                     retractClearedInterventions(work, updated)
                     changed = true
                 }
-            } else if (cleanSession.isNotEmpty()) {
+            } else {
                 needsRefresh = true
             }
         }
@@ -358,12 +376,17 @@ internal class RemoteWorkMonitor(
         }
     }
 
+    private fun questionNotificationKey(work: RemoteWork, questionId: String): String =
+        "${work.key}:${work.turnId.trim()}:${questionId.trim()}"
+
     private fun notifyQuestionIfNeeded(work: RemoteWork) {
         if (work.state != "waiting_input" || work.approval != null) return
         val questionId = work.questionId.trim()
-        if (questionId.isEmpty() || questionId in notifiedQuestionIds) return
+        if (questionId.isEmpty()) return
+        val dedupKey = questionNotificationKey(work, questionId)
+        if (dedupKey in notifiedQuestionIds) return
         if (onQuestion(work, questionId)) {
-            notifiedQuestionIds.add(questionId)
+            notifiedQuestionIds.add(dedupKey)
         }
     }
 
@@ -375,8 +398,21 @@ internal class RemoteWorkMonitor(
         }
         val prevQuestionId = previous.questionId.trim()
         val nextQuestionId = if (next?.state == "waiting_input" && next.approval == null) next.questionId.trim() else ""
-        if (previous.state == "waiting_input" && previous.approval == null && prevQuestionId.isNotEmpty() && prevQuestionId != nextQuestionId) {
-            onRetractNotification(AgentHubFcmPayloadHandler.questionNotificationId(prevQuestionId))
+        val sameQuestion = prevQuestionId == nextQuestionId &&
+            (next == null || previous.turnId.trim() == next.turnId.trim())
+        if (previous.state == "waiting_input" && previous.approval == null && prevQuestionId.isNotEmpty() && !sameQuestion) {
+            val scopedId = AgentHubFcmPayloadHandler.questionNotificationId(prevQuestionId, previous.key, previous.turnId)
+            onRetractNotification(scopedId)
+            val legacyId = AgentHubFcmPayloadHandler.questionNotificationId(prevQuestionId)
+            val otherHasSameQuestion = watching.values.any { other ->
+                other.key != previous.key &&
+                    other.state == "waiting_input" &&
+                    other.approval == null &&
+                    other.questionId.trim() == prevQuestionId
+            }
+            if (legacyId != scopedId && !otherHasSameQuestion && AgentHubFcmPayloadHandler.isActiveInterventionNotification(legacyId)) {
+                onRetractNotification(legacyId)
+            }
         }
     }
 

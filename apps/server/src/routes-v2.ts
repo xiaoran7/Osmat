@@ -40,6 +40,7 @@ import {
   resolveEffectiveUpstreamBase,
   type MagpieDiscoveryOutcome,
 } from './magpie-model-discovery.js';
+import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { SERVER_VERSION } from './server-version.js';
 import type { OsmatHubStore } from './store.js';
 
@@ -64,6 +65,7 @@ export interface OsmatV2RouteOptions {
   magpieUrl?: string;
   workspace?: WorkspaceOperations;
   productStore?: { getSettings: () => { upstreamBaseUrl: string; upstreamApiKey: string } };
+  magpiePluginStore?: MagpiePluginStore;
   fetchImpl?: typeof fetch;
 }
 
@@ -111,7 +113,11 @@ export async function handleOsmatV2Route(
     const saved = options?.productStore?.getSettings();
     const effectiveUrl = saved?.upstreamBaseUrl || options?.magpieUrl;
     const allowCache = reqUrl.searchParams.get('cached') === '1';
-    const discovery = await discoverMagpieModelsReadOnly(store, effectiveUrl, saved?.upstreamApiKey, options?.fetchImpl, { useCache: allowCache });
+    const extraHeaders = options?.magpiePluginStore?.modelHeaders(resolveEffectiveUpstreamBase(effectiveUrl));
+    const discovery = await discoverMagpieModelsReadOnly(store, effectiveUrl, saved?.upstreamApiKey, options?.fetchImpl, {
+      useCache: allowCache,
+      extraHeaders,
+    });
     sendJson(res, 200, { ok: true, ...discovery, discovery });
     return true;
   }

@@ -173,9 +173,13 @@ object OsmatWorkOverlayManager {
     ): PolledApprovalResult {
         val cleanId = questionId.trim()
         if (cleanId.isEmpty()) return PolledApprovalResult.RETRY
-        if (AgentHubFcmPayloadHandler.isCanceledTombstone("question", cleanId)) return PolledApprovalResult.DEDUPED
+        if (AgentHubFcmPayloadHandler.isCanceledTombstone("question", cleanId, sessionKey = work.key, turnId = work.turnId)) {
+            return PolledApprovalResult.DEDUPED
+        }
         if (!shouldNotify(ctx)) return PolledApprovalResult.RETRY
-        if (AgentHubFcmPayloadHandler.duplicateQuestion(cleanId)) return PolledApprovalResult.DEDUPED
+        if (AgentHubFcmPayloadHandler.duplicateQuestion(cleanId, sessionKey = work.key, turnId = work.turnId)) {
+            return PolledApprovalResult.DEDUPED
+        }
         val delivered = if (isForeground(work.key)) {
             playSound(ctx)
             true
@@ -184,11 +188,11 @@ object OsmatWorkOverlayManager {
                 runCatching { ctx.getString(R.string.work_remote) }.getOrNull().orEmpty().ifBlank { "AgentHub 等待你的回答" }
             }
             val body = runCatching { ctx.getString(R.string.work_waiting) }.getOrNull().orEmpty().ifBlank { "等待你回答" }
-            val notifId = AgentHubFcmPayloadHandler.questionNotificationId(cleanId)
+            val notifId = AgentHubFcmPayloadHandler.questionNotificationId(cleanId, work.key, work.turnId)
             postNotification(ctx, notifId, title, body, work.key)
         }
         if (!delivered) {
-            AgentHubFcmPayloadHandler.clearQuestionDedup(cleanId)
+            AgentHubFcmPayloadHandler.clearQuestionDedup(cleanId, sessionKey = work.key, turnId = work.turnId)
             return PolledApprovalResult.RETRY
         }
         return PolledApprovalResult.NOTIFIED

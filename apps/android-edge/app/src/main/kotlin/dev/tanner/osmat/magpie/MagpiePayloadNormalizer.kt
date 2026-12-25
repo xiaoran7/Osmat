@@ -8,6 +8,7 @@ import dev.tanner.osmat.keepalive.strOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
@@ -43,6 +44,7 @@ internal object MagpiePayloadNormalizer {
         rawText: String,
         contentType: String,
         allowMcpSse: Boolean,
+        allowPlainText: Boolean = false,
     ): MagpieCloudGatewayClient.GatewayCallResult? {
         val trimmed = rawText.trim()
         val parsed = if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
@@ -53,9 +55,10 @@ internal object MagpiePayloadNormalizer {
         if (parsed is JsonObject || parsed is JsonArray) return null
         val ct = contentType.lowercase()
         val isHtml = ct.contains("html") || HTML_PREFIX_REGEX.containsMatchIn(trimmed)
+        val validPlainText = allowPlainText && ct.startsWith("text/") && !isHtml && trimmed.isNotEmpty()
         val validMcpSse = allowMcpSse && !isHtml &&
             (ct.contains("text/event-stream") || (ct.isBlank() && "data:" in trimmed))
-        if (validMcpSse) return null
+        if (validPlainText || validMcpSse) return null
         return MagpieCloudGatewayClient.GatewayCallResult(
             ok = false,
             status = 502,
@@ -70,26 +73,48 @@ internal object MagpiePayloadNormalizer {
         )
     }
 
+    fun normalizeStatuslinePayload(
+        json: Json,
+        bodyJson: String,
+        rawText: String = bodyJson,
+    ): JsonObject {
+        val parsedObj = json.parseObjectOrNull(bodyJson)
+        parsedObj?.get("statusline").objOrNull()?.let { return it }
+        val txt = parsedObj?.let { firstNonEmptyStr(it, "text", "line", "summary") }
+            ?: if (parsedObj != null) "" else rawText.trim()
+        val compact = parsedObj?.let { firstNonEmptyStr(it, "compact", "short") } ?: txt.take(64)
+        return buildJsonObject {
+            put("ok", true)
+            put("text", txt)
+            put("compact", compact)
+            if (parsedObj != null) {
+                for ((k, v) in parsedObj) {
+                    if (k != "ok" && k != "text" && k != "compact") put(k, v)
+                }
+            }
+        }
+    }
+
     private data class MutableUsageBucket(
         val key: String,
         val label: String,
-        var requests: Double = 0.0,
-        var inputTokens: Double = 0.0,
-        var outputTokens: Double = 0.0,
-        var cacheReadTokens: Double = 0.0,
-        var totalTokens: Double = 0.0,
-        var costUsd: Double = 0.0,
+        var requests: Double? = null,
+        var inputTokens: Double? = null,
+        var outputTokens: Double? = null,
+        var cacheReadTokens: Double? = null,
+        var totalTokens: Double? = null,
+        var costUsd: Double? = null,
         var errors: Double? = null,
     ) {
         fun toJson(): JsonObject = buildJsonObject {
             put("key", key)
             put("label", label)
-            putNumber("requests", requests)
-            putNumber("inputTokens", inputTokens)
-            putNumber("outputTokens", outputTokens)
-            putNumber("cacheReadTokens", cacheReadTokens)
-            putNumber("totalTokens", totalTokens)
-            putNumber("costUsd", costUsd)
+            putOptionalNumber("requests", requests)
+            putOptionalNumber("inputTokens", inputTokens)
+            putOptionalNumber("outputTokens", outputTokens)
+            putOptionalNumber("cacheReadTokens", cacheReadTokens)
+            putOptionalNumber("totalTokens", totalTokens)
+            putOptionalNumber("costUsd", costUsd)
             errors?.let { putNumber("errors", it) }
         }
     }
@@ -153,6 +178,21 @@ internal object MagpiePayloadNormalizer {
         return input + output
     }
 
+    internal fun resolveOptionalUsageTotalTokens(
+        raw: JsonObject,
+        input: Double?,
+        output: Double?,
+        cacheRead: Double?,
+        cacheWrite: Double? = null,
+    ): Double? {
+        firstOptNum(raw, "total_tokens", "totalTokens", "tokens")?.let { return it }
+        if (input == null && output == null && cacheRead == null && cacheWrite == null) return null
+        return resolveUsageTotalTokens(raw, input ?: 0.0, output ?: 0.0, cacheRead ?: 0.0, cacheWrite ?: 0.0)
+    }
+
+    private fun addOptionalMetric(acc: Double?, next: Double?): Double? =
+        if (next == null) acc else (acc ?: 0.0) + next
+
     fun normalizeUsageSummary(
         raw: JsonObject?,
         window: String = "24h",
@@ -169,29 +209,37 @@ internal object MagpiePayloadNormalizer {
             }
         }
         val totals = o["totals"].objOrNull() ?: o["summary"].objOrNull() ?: o
-        val input = firstNum(totals, "input_tokens", "inputTokens", "input")
-        val output = firstNum(totals, "output_tokens", "outputTokens", "output")
-        val cacheRead = firstNum(totals, "cache_read_tokens", "cacheReadTokens", "cache_read")
-        val cacheWrite = firstNum(totals, "cache_write_tokens", "cacheWriteTokens", "cache_write")
-        val totalTokens = resolveUsageTotalTokens(totals, input, output, cacheRead, cacheWrite)
+        val input = firstOptNum(totals, "input_tokens", "inputTokens", "input")
+        val output = firstOptNum(totals, "output_tokens", "outputTokens", "output")
+        val cacheRead = firstOptNum(totals, "cache_read_tokens", "cacheReadTokens", "cache_read")
+        val cacheWrite = firstOptNum(totals, "cache_write_tokens", "cacheWriteTokens", "cache_write")
+        val totalTokens = resolveOptionalUsageTotalTokens(totals, input, output, cacheRead, cacheWrite)
         val byModel = normalizeBucketList(o["by_model"] ?: o["byModel"] ?: o["models"]).take(24)
         val byProvider = normalizeBucketList(o["by_provider"] ?: o["byProvider"] ?: o["providers"]).take(24)
         val byAccount = normalizeBucketList(o["by_account"] ?: o["byAccount"] ?: o["accounts"]).take(24)
         return buildJsonObject {
             put("ok", true)
             put("window", cleanWin)
-            putNumber("requests", firstNum(totals, "requests", "calls", "count"))
-            putNumber("inputTokens", input)
-            putNumber("outputTokens", output)
-            putNumber("cacheReadTokens", cacheRead)
-            putNumber("cacheWriteTokens", cacheWrite)
-            putNumber("totalTokens", totalTokens)
-            putNumber("costUsd", firstNum(totals, "cost_usd", "costUsd", "cost"))
-            putNumber("errors", firstNum(totals, "errors"))
+            putOptionalNumber("requests", firstOptNum(totals, "requests", "calls", "count"))
+            putOptionalNumber("inputTokens", input)
+            putOptionalNumber("outputTokens", output)
+            putOptionalNumber("cacheReadTokens", cacheRead)
+            putOptionalNumber("cacheWriteTokens", cacheWrite)
+            putOptionalNumber("totalTokens", totalTokens)
+            putOptionalNumber("costUsd", firstOptNum(totals, "cost_usd", "costUsd", "cost"))
+            putOptionalNumber("errors", firstOptNum(totals, "errors"))
             put("byModel", JsonArray(byModel))
             put("byProvider", JsonArray(byProvider))
             put("byAccount", JsonArray(byAccount))
         }
+    }
+
+    internal fun extractMcpRpcError(rawError: JsonElement?, fallback: String): String {
+        rawError.strOrNull()?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        rawError.objOrNull()?.let { obj ->
+            firstNonEmptyStr(obj, "message", "error")?.let { return it }
+        }
+        return fallback
     }
 
     fun normalizeMcpToolsResult(
@@ -229,8 +277,8 @@ internal object MagpiePayloadNormalizer {
             )
         }
         val errEl = rpcObj["error"]
-        val errMsg = errEl.objOrNull()?.get("message").strOrNull() ?: errEl.strOrNull()
-        if (errMsg != null) {
+        if (errEl != null && errEl !is JsonNull) {
+            val errMsg = extractMcpRpcError(errEl, "MCP tools/list error")
             return MagpieCloudGatewayClient.GatewayCallResult(
                 ok = false,
                 status = 502,
@@ -278,8 +326,8 @@ internal object MagpiePayloadNormalizer {
             )
         }
         val errEl = rpcObj["error"]
-        val errMsg = errEl.objOrNull()?.get("message").strOrNull() ?: errEl.strOrNull()
-        if (errMsg != null) {
+        if (errEl != null && errEl !is JsonNull) {
+            val errMsg = extractMcpRpcError(errEl, "MCP error")
             return MagpieCloudGatewayClient.GatewayCallResult(
                 ok = false,
                 status = 502,
@@ -407,7 +455,8 @@ internal object MagpiePayloadNormalizer {
         val usageObj = if (usage.ok) normalizeUsageSummary(json.parseObjectOrNull(usage.bodyJson), window) else null
         fun parseEl(raw: String): JsonElement? = runCatching { json.parseToJsonElement(raw.trim()) }.getOrNull()
 
-        val anyOk = hello.ok || limit.ok || statusline.ok || quotas.ok || usage.ok || requests.ok || mcp.ok
+        val anyOk = hello.ok || limit.ok || statusline.ok || quotas.ok || accounts.ok ||
+            usage.ok || requests.ok || concurrency.ok || trace.ok || mcp.ok
         val invalidResponse = !anyOk && resMap.values.any { it.errorCode == "MAGPIE_INVALID_RESPONSE" }
         val snapshot = buildJsonObject {
             put("ok", anyOk)
@@ -426,7 +475,9 @@ internal object MagpiePayloadNormalizer {
             }
             if (hello.ok) parseEl(hello.bodyJson)?.let { put("hello", it) }
             if (limitObj != null) put("limit", limitObj)
-            if (statusline.ok) parseEl(statusline.bodyJson)?.let { put("statusline", it) }
+            if (statusline.ok) {
+                put("statusline", normalizeStatuslinePayload(json, statusline.bodyJson, statusline.rawText.ifBlank { statusline.bodyJson }))
+            }
             if (quotas.ok) parseEl(quotas.bodyJson)?.let { put("quotas", it) }
             if (accounts.ok) parseEl(accounts.bodyJson)?.let { put("accounts", it) }
             if (usageObj != null) put("usage", usageObj)
@@ -473,15 +524,30 @@ internal object MagpiePayloadNormalizer {
             ts + DAY_MS >= cutoffMs
         }
         if (parseableCount == 0) return null
+        if (selected.isEmpty()) {
+            return buildJsonObject {
+                putNumber("requests", 0.0)
+                putNumber("inputTokens", 0.0)
+                putNumber("outputTokens", 0.0)
+                putNumber("cacheReadTokens", 0.0)
+                putNumber("cacheWriteTokens", 0.0)
+                putNumber("totalTokens", 0.0)
+                putNumber("costUsd", 0.0)
+                putNumber("errors", 0.0)
+                put("byModel", JsonArray(emptyList()))
+                put("byProvider", JsonArray(emptyList()))
+                put("byAccount", JsonArray(emptyList()))
+            }
+        }
 
-        var requests = 0.0
-        var inputTokens = 0.0
-        var outputTokens = 0.0
-        var cacheReadTokens = 0.0
-        var cacheWriteTokens = 0.0
-        var totalTokens = 0.0
-        var costUsd = 0.0
-        var errors = 0.0
+        var requests: Double? = null
+        var inputTokens: Double? = null
+        var outputTokens: Double? = null
+        var cacheReadTokens: Double? = null
+        var cacheWriteTokens: Double? = null
+        var totalTokens: Double? = null
+        var costUsd: Double? = null
+        var errors: Double? = null
         val modelMap = LinkedHashMap<String, MutableUsageBucket>()
         val providerMap = LinkedHashMap<String, MutableUsageBucket>()
         val accountMap = LinkedHashMap<String, MutableUsageBucket>()
@@ -491,17 +557,20 @@ internal object MagpiePayloadNormalizer {
             val prev = map.getOrPut(key) {
                 MutableUsageBucket(key = key, label = firstNonEmptyStr(bo, "label", "name") ?: key)
             }
-            val input = firstNum(bo, "input_tokens", "inputTokens", "input")
-            val output = firstNum(bo, "output_tokens", "outputTokens", "output")
-            val cacheRead = firstNum(bo, "cache_read_tokens", "cacheReadTokens", "cache_read")
-            val cacheWrite = firstNum(bo, "cache_write_tokens", "cacheWriteTokens", "cache_write")
+            val input = firstOptNum(bo, "input_tokens", "inputTokens", "input")
+            val output = firstOptNum(bo, "output_tokens", "outputTokens", "output")
+            val cacheRead = firstOptNum(bo, "cache_read_tokens", "cacheReadTokens", "cache_read")
+            val cacheWrite = firstOptNum(bo, "cache_write_tokens", "cacheWriteTokens", "cache_write")
             val bucketErrors = firstOptNum(bo, "errors")
-            prev.requests += firstNum(bo, "calls", "requests", "count")
-            prev.inputTokens += input
-            prev.outputTokens += output
-            prev.cacheReadTokens += cacheRead
-            prev.totalTokens += resolveUsageTotalTokens(bo, input, output, cacheRead, cacheWrite)
-            prev.costUsd += firstNum(bo, "cost", "costUsd", "cost_usd")
+            prev.requests = addOptionalMetric(prev.requests, firstOptNum(bo, "calls", "requests", "count"))
+            prev.inputTokens = addOptionalMetric(prev.inputTokens, input)
+            prev.outputTokens = addOptionalMetric(prev.outputTokens, output)
+            prev.cacheReadTokens = addOptionalMetric(prev.cacheReadTokens, cacheRead)
+            prev.totalTokens = addOptionalMetric(
+                prev.totalTokens,
+                resolveOptionalUsageTotalTokens(bo, input, output, cacheRead, cacheWrite),
+            )
+            prev.costUsd = addOptionalMetric(prev.costUsd, firstOptNum(bo, "cost", "costUsd", "cost_usd"))
             if (bucketErrors != null) {
                 prev.errors = (prev.errors ?: 0.0) + bucketErrors
             }
@@ -509,37 +578,40 @@ internal object MagpiePayloadNormalizer {
 
         for (item in selected) {
             val eo = item.objOrNull() ?: continue
-            val bInput = firstNum(eo, "input", "input_tokens", "inputTokens")
-            val bOutput = firstNum(eo, "output", "output_tokens", "outputTokens")
-            val bCacheRead = firstNum(eo, "cache_read", "cache_read_tokens", "cacheReadTokens")
-            val bCacheWrite = firstNum(eo, "cache_write", "cache_write_tokens", "cacheWriteTokens")
-            requests += firstNum(eo, "calls", "requests")
-            inputTokens += bInput
-            outputTokens += bOutput
-            cacheReadTokens += bCacheRead
-            cacheWriteTokens += bCacheWrite
-            totalTokens += resolveUsageTotalTokens(eo, bInput, bOutput, bCacheRead, bCacheWrite)
-            costUsd += firstNum(eo, "cost", "cost_usd")
-            errors += firstNum(eo, "errors")
+            val bInput = firstOptNum(eo, "input", "input_tokens", "inputTokens")
+            val bOutput = firstOptNum(eo, "output", "output_tokens", "outputTokens")
+            val bCacheRead = firstOptNum(eo, "cache_read", "cache_read_tokens", "cacheReadTokens")
+            val bCacheWrite = firstOptNum(eo, "cache_write", "cache_write_tokens", "cacheWriteTokens")
+            requests = addOptionalMetric(requests, firstOptNum(eo, "calls", "requests"))
+            inputTokens = addOptionalMetric(inputTokens, bInput)
+            outputTokens = addOptionalMetric(outputTokens, bOutput)
+            cacheReadTokens = addOptionalMetric(cacheReadTokens, bCacheRead)
+            cacheWriteTokens = addOptionalMetric(cacheWriteTokens, bCacheWrite)
+            totalTokens = addOptionalMetric(
+                totalTokens,
+                resolveOptionalUsageTotalTokens(eo, bInput, bOutput, bCacheRead, bCacheWrite),
+            )
+            costUsd = addOptionalMetric(costUsd, firstOptNum(eo, "cost", "cost_usd", "costUsd"))
+            errors = addOptionalMetric(errors, firstOptNum(eo, "errors"))
             val by = eo["by"].objOrNull() ?: continue
             by["model"].objOrNull()?.forEach { (k, v) -> accumulateBucket(modelMap, k, v) }
             by["provider"].objOrNull()?.forEach { (k, v) -> accumulateBucket(providerMap, k, v) }
             by["account"].objOrNull()?.forEach { (k, v) -> accumulateBucket(accountMap, k, v) }
         }
 
-        val byModel = modelMap.values.sortedByDescending { it.totalTokens }.take(20).map { it.toJson() }
-        val byProvider = providerMap.values.sortedByDescending { it.totalTokens }.take(20).map { it.toJson() }
-        val byAccount = accountMap.values.sortedByDescending { it.totalTokens }.take(20).map { it.toJson() }
+        val byModel = modelMap.values.sortedByDescending { it.totalTokens ?: -1.0 }.take(20).map { it.toJson() }
+        val byProvider = providerMap.values.sortedByDescending { it.totalTokens ?: -1.0 }.take(20).map { it.toJson() }
+        val byAccount = accountMap.values.sortedByDescending { it.totalTokens ?: -1.0 }.take(20).map { it.toJson() }
 
         return buildJsonObject {
-            putNumber("requests", requests)
-            putNumber("inputTokens", inputTokens)
-            putNumber("outputTokens", outputTokens)
-            putNumber("cacheReadTokens", cacheReadTokens)
-            putNumber("cacheWriteTokens", cacheWriteTokens)
-            putNumber("totalTokens", totalTokens)
-            putNumber("costUsd", costUsd)
-            putNumber("errors", errors)
+            putOptionalNumber("requests", requests)
+            putOptionalNumber("inputTokens", inputTokens)
+            putOptionalNumber("outputTokens", outputTokens)
+            putOptionalNumber("cacheReadTokens", cacheReadTokens)
+            putOptionalNumber("cacheWriteTokens", cacheWriteTokens)
+            putOptionalNumber("totalTokens", totalTokens)
+            putOptionalNumber("costUsd", costUsd)
+            putOptionalNumber("errors", errors)
             put("byModel", JsonArray(byModel))
             put("byProvider", JsonArray(byProvider))
             put("byAccount", JsonArray(byAccount))
@@ -547,20 +619,20 @@ internal object MagpiePayloadNormalizer {
     }
 
     private fun normalizeBucketItem(key: String, o: JsonObject): JsonObject {
-        val input = firstNum(o, "input_tokens", "inputTokens", "input")
-        val output = firstNum(o, "output_tokens", "outputTokens", "output")
-        val cacheRead = firstNum(o, "cache_read_tokens", "cacheReadTokens", "cache_read")
-        val cacheWrite = firstNum(o, "cache_write_tokens", "cacheWriteTokens", "cache_write")
-        val total = resolveUsageTotalTokens(o, input, output, cacheRead, cacheWrite)
+        val input = firstOptNum(o, "input_tokens", "inputTokens", "input")
+        val output = firstOptNum(o, "output_tokens", "outputTokens", "output")
+        val cacheRead = firstOptNum(o, "cache_read_tokens", "cacheReadTokens", "cache_read")
+        val cacheWrite = firstOptNum(o, "cache_write_tokens", "cacheWriteTokens", "cache_write")
+        val total = resolveOptionalUsageTotalTokens(o, input, output, cacheRead, cacheWrite)
         return MutableUsageBucket(
             key = key,
             label = firstNonEmptyStr(o, "label", "name") ?: key,
-            requests = firstNum(o, "requests", "calls", "count"),
+            requests = firstOptNum(o, "requests", "calls", "count"),
             inputTokens = input,
             outputTokens = output,
             cacheReadTokens = cacheRead,
             totalTokens = total,
-            costUsd = firstNum(o, "cost_usd", "costUsd", "cost"),
+            costUsd = firstOptNum(o, "cost_usd", "costUsd", "cost"),
             errors = firstOptNum(o, "errors"),
         ).toJson()
     }
@@ -591,7 +663,9 @@ internal object MagpiePayloadNormalizer {
         return null
     }
 
-    private fun firstNum(o: JsonObject, vararg keys: String): Double = firstOptNum(o, *keys) ?: 0.0
+    private fun JsonObjectBuilder.putOptionalNumber(key: String, value: Double?) {
+        if (value == null) put(key, JsonNull) else putNumber(key, value)
+    }
 
     private fun JsonObjectBuilder.putNumber(key: String, value: Double) {
         if (!value.isFinite()) {

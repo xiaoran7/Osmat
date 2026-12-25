@@ -1,9 +1,9 @@
 /**
  * Osmat — Searchable, Localized Keyboard Shortcuts Cheatsheet Modal (`KeyboardShortcutsModal.tsx`).
- * Built with native <dialog> + registerOverlayBackHandler so Escape dismisses this modal before underlying panels.
+ * Built with native <dialog> + useNativeModalDialog so Escape dismisses this modal before underlying panels.
  * Author: Tanner
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   detectShortcutPlatform,
   filterShortcutGroups,
@@ -11,25 +11,27 @@ import {
   type ShortcutPlatform,
 } from '../constants/keyboardShortcuts';
 import { useI18n } from '../i18n/messages';
+import { useNativeModalDialog } from '../utils/useNativeModalDialog';
 import { IconClose, IconKeyboard, IconSearch } from './Icons';
-import { registerOverlayBackHandler } from './Primitives';
 
 export interface KeyboardShortcutsModalProps {
   open: boolean;
   onClose: () => void;
   platform?: ShortcutPlatform;
+  dovetEnabled?: boolean;
+  hasLocalChat?: boolean;
 }
 
 export function KeyboardShortcutsModal({
   open,
   onClose,
   platform,
+  dovetEnabled = true,
+  hasLocalChat = true,
 }: KeyboardShortcutsModalProps) {
   const { locale, t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
 
   const [query, setQuery] = useState<string>('');
   const resolvedPlatform = useMemo(
@@ -37,55 +39,11 @@ export function KeyboardShortcutsModal({
     [platform],
   );
   const filteredGroups = useMemo(
-    () => filterShortcutGroups(query),
-    [query],
+    () => filterShortcutGroups(query, { dovetEnabled, hasLocalChat }),
+    [query, dovetEnabled, hasLocalChat],
   );
 
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    else if (!open && dialog.open) dialog.close();
-  }, [open]);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    const handleClose = () => {
-      dialog.returnValue = '';
-      onCloseRef.current();
-    };
-    dialog.addEventListener('close', handleClose);
-
-    let pressedOutside = false;
-    const isOutside = (e: PointerEvent) => {
-      const r = dialog.getBoundingClientRect();
-      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-    };
-    let onDown: ((e: PointerEvent) => void) | undefined;
-    let onUp: ((e: PointerEvent) => void) | undefined;
-    if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
-      onDown = (e: PointerEvent) => { pressedOutside = e.target === dialog && isOutside(e); };
-      onUp = (e: PointerEvent) => { if (pressedOutside && isOutside(e)) dialog.close(); pressedOutside = false; };
-      dialog.addEventListener('pointerdown', onDown);
-      dialog.addEventListener('pointerup', onUp);
-    }
-
-    return () => {
-      dialog.removeEventListener('close', handleClose);
-      if (onDown) dialog.removeEventListener('pointerdown', onDown);
-      if (onUp) dialog.removeEventListener('pointerup', onUp);
-    };
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!open) return;
-    return registerOverlayBackHandler(() => {
-      const dialog = dialogRef.current;
-      if (dialog?.open) dialog.close();
-      else onCloseRef.current();
-    });
-  }, [open]);
+  useNativeModalDialog(dialogRef, open, onClose, { resetReturnValue: true });
 
   useEffect(() => {
     if (!open) return;
@@ -97,7 +55,7 @@ export function KeyboardShortcutsModal({
   const dismiss = () => {
     const dialog = dialogRef.current;
     if (dialog?.open) dialog.close();
-    else onCloseRef.current();
+    else onClose();
   };
 
   return (
@@ -148,7 +106,12 @@ export function KeyboardShortcutsModal({
         ) : null}
       </div>
 
-      <div className="shortcuts-body">
+      <div
+        className="shortcuts-body"
+        tabIndex={0}
+        role="region"
+        aria-label={t.shortcutsListAria}
+      >
         {filteredGroups.length > 0 ? (
           filteredGroups.map(({ group, entries }) => (
             <section
