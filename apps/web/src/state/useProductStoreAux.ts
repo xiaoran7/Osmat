@@ -230,11 +230,15 @@ export function upsertDeduplicatedToast(
 export function mergeBootstrapSessionsPreservingEntries(
   prev: PersistentChatSession[],
   incoming: PersistentChatSession[],
+  deletedSessionIds?: ReadonlySet<string>,
 ): PersistentChatSession[] {
-  if (prev.length === 0) return incoming;
+  const filteredIncoming = deletedSessionIds && deletedSessionIds.size > 0
+    ? incoming.filter((s) => !deletedSessionIds.has(s.sessionId))
+    : incoming;
+  if (prev.length === 0) return filteredIncoming;
   const prevById = new Map(prev.map((s) => [s.sessionId, s]));
-  let anyChanged = prev.length !== incoming.length;
-  const merged = incoming.map((item, idx) => {
+  let anyChanged = prev.length !== filteredIncoming.length;
+  const merged = filteredIncoming.map((item, idx) => {
     const existing = prevById.get(item.sessionId);
     const canPreserveEntries =
       item.entries.length === 0 &&
@@ -341,7 +345,7 @@ export function registerWakeFreshnessListeners(params: {
         if (disposed) return;
         if (rows) {
           params.setSessions((prev) => (prev === before && !params.streamingRunRef.current
-            ? mergeBootstrapSessionsPreservingEntries(prev, rows)
+            ? mergeBootstrapSessionsPreservingEntries(prev, rows, params.deletedSessionIdsRef.current)
             : prev));
         }
         const attached = await reattachPromise;

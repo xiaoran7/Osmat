@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复已删除会话在 Android 端因迟到 `PATCH /v1/sessions/:id` 复活为空会话、以及在 Web 端因在途 `refreshBootstrap`/唤醒刷新重现侧栏的问题：`SessionStoreSupport.patchMetadataInList` 与 `SecureConfigStore.patchSessionMetadata` 在目标会话不存在时改为返回 `null` 且跳过写盘，Android 回环 `PATCH /v1/sessions/:id` 对齐桌面端返回 HTTP 404（`{"ok":false,"error":"session_not_found"}`）；Web 端 `mergeBootstrapSessionsPreservingEntries` 支持按 `deletedSessionIds` 过滤待合并会话列表，并在 `refreshBootstrap` 与唤醒刷新中传入 `deletedSessionIdsRef.current`，同时保持删除失败回滚后的正常恢复与回归测试覆盖。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
