@@ -10,8 +10,7 @@ import { resolve } from 'node:path';
 import type {
   EmbeddedAgentDescriptor, ExecutionPlane, HarnessMode, MemoryTargetFile, ModelStrengthProfile, WireStreamFn,
 } from '@osmat/protocol';
-import { sessionBranch } from '@osmat/harness';
-import { estimateTextTokens, isReasoningEffort } from '@osmat/protocol';
+import { estimateTextTokens, isReasoningEffort, projectActiveBranchEntries } from '@osmat/protocol';
 import type { AdbCommandRunner } from './android-apk-inspector.js';
 import type { CollabRuntime } from './routes-collab.js';
 import type { CrossDeviceBridge } from './cross-device-bridge.js';
@@ -444,8 +443,7 @@ export async function handleOsmatProductRoute(
       cache.send(req, res, cacheKey, etag, () => {
         const session = productStore.getSession(sid)!;
         if (!activeBranchOnly) return { ok: true, session };
-        const leaf = session.activeLeafId === undefined ? session.entries.at(-1)?.id ?? null : session.activeLeafId;
-        return { ok: true, session: { ...session, entries: sessionBranch(session.entries, leaf) } };
+        return { ok: true, session: { ...session, entries: projectActiveBranchEntries(session.entries, session.activeLeafId) } };
       });
       return true;
     }
