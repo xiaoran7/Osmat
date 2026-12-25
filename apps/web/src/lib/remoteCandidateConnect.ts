@@ -23,7 +23,12 @@ import {
   type RemoteCommandRetryDecision,
 } from './remoteCommandRetry';
 import { migrateCachedRemoteSessionEvents } from '../state/agentHubPreload';
-import { buildSessionDraftScopeKey, type DraftScopeIdentity } from '../state/useSharedDraft';
+import { migrateRemoteSessionPreference } from '../state/remoteSessionPreferences';
+import {
+  buildSessionDraftScopeKey,
+  migrateSharedDraftSyncState,
+  type DraftScopeIdentity,
+} from '../state/useSharedDraft';
 import { migrateSessionDraft } from '../utils/experienceContinuity';
 
 export function createOptimisticCandidateSession(
@@ -131,6 +136,8 @@ export function migrateRemoteHubIdentityState(params: {
   const draftKey = (id: string) =>
     draftScope ? buildSessionDraftScopeKey({ runnerId, hubSessionId: id }, draftScope) : `ah:${runnerId}::${id}`;
   migrateSessionDraft(draftKey(fromHubSessionId), draftKey(toHubSessionId));
+  migrateSharedDraftSyncState(runnerId, fromHubSessionId, toHubSessionId, draftScope);
+  migrateRemoteSessionPreference(runnerId, fromHubSessionId, toHubSessionId, draftScope);
   migrateAttachments?.(
     { runnerId, hubSessionId: fromHubSessionId },
     { runnerId, hubSessionId: toHubSessionId },
