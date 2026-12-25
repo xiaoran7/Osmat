@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 统一服务端本机直连实时快照与合并会话信封格式（`apps/server/src/local-runner-merge.ts`、`apps/server/src/local-runner-direct.ts`）：抽离共享纯函数 `buildLocalSessionEnvelope`，在 `enrichRemoteSessionsResponse(..., 'live')`（保持不去重的多绑定输出）与 `mergeDedupedRemoteSessions` 本机前置分支统一提升顶层 `desktop_active`、`last_activity_at_ms` 与经 `pathToWsId` 映射的 `workspace_path`（同步规范化 `binding` 字段，且 `control_connected: true` 时强制 `desktop_active: false`）；同时在未匹配云端会话回落 `idle` 对账时清除陈旧 `desktop_active: false`，补充回归测试 `apps/server/test/local-runner-envelope-normalization.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

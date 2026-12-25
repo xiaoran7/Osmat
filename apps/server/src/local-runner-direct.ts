@@ -11,6 +11,7 @@ import {
   buildGatewayDegradationMeta,
   buildLiveOsmatCandidates,
   buildLocalDirectDiscovery,
+  buildLocalSessionEnvelope,
   buildWorkspacePathToIdMap,
   inferFallbackConversationAgent,
   inferProviderFromBinding,
@@ -411,9 +412,9 @@ export class LocalOsmatRunnerDirectClient {
     const pathToWsId = new Map([...buildWorkspacePathToIdMap(local?.workspaceLabels), ...this.cachedPathToWsId]);
     // Sidebar deduplication can hide a busy binding behind an idle preview of the same thread.
     const sessions = fresh
-      ? fresh.sessions.map(binding => ({
-          runner_id: fresh.runnerId, online: true, provider: inferProviderFromBinding(binding), binding,
-        }))
+      ? fresh.sessions.map((binding) =>
+          buildLocalSessionEnvelope(fresh.runnerId, fresh.hostGeneration, binding, pathToWsId),
+        )
       : mergeDedupedRemoteSessions(baseSessions, live.runnerId, live.hostGeneration, live.sessions, pathToWsId);
 
     const localOnly = mode === true || mode === 'live';
