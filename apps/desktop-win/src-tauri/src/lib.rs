@@ -9,6 +9,7 @@ pub mod hub_auth;
 pub mod power_wake;
 pub mod runner_runtime;
 pub mod single_instance;
+mod toast_activation;
 pub(crate) mod tray_and_selftest;
 pub mod win32_shell;
 mod window_events;
@@ -88,6 +89,7 @@ pub(crate) fn request_app_quit(app: &AppHandle) {
     }
     let handle = app.clone();
     thread::spawn(move || {
+        toast_activation::shutdown_toast_activator();
         let _ = release_main_webview(&handle);
         power_wake::unregister_system_power_listener();
         stop_managed_runner();
@@ -687,6 +689,14 @@ pub fn run_desktop_host() {
                 eprintln!("Osmat power resume listener registration failed: win32 error {code}");
             }
             if let Some(server) = instance_server {
+                if let Err(err) =
+                    toast_activation::register_toast_activator_registry(&handle.config().identifier)
+                {
+                    eprintln!("Osmat toast activator registry setup failed: {err}");
+                }
+                if let Err(err) = toast_activation::start_toast_activator(handle.clone()) {
+                    eprintln!("Osmat toast COM activator registration failed: {err}");
+                }
                 let show_app = handle.clone();
                 let quit_app = handle.clone();
                 server.attach_callbacks(
@@ -722,9 +732,13 @@ pub fn run_desktop_host() {
                     let _ = ensure_local_hub_online();
                 });
                 if !opts.headless_tray {
-                    thread::spawn(move || {
-                        let _ = open_or_focus_main_window(&handle, true);
-                    });
+                    if opts.toast_activated {
+                        toast_activation::spawn_cold_start_fallback(handle);
+                    } else {
+                        thread::spawn(move || {
+                            let _ = open_or_focus_main_window(&handle, true);
+                        });
+                    }
                 }
             }
             Ok(())
@@ -741,6 +755,7 @@ pub fn run_desktop_host() {
             ) {
                 window_lifecycle::ExitRequestedAction::PreventExit => api.prevent_exit(),
                 window_lifecycle::ExitRequestedAction::RunCleanupAndAllowExit => {
+                    toast_activation::shutdown_toast_activator();
                     shutdown_active_single_instance_server();
                     power_wake::unregister_system_power_listener();
                     stop_managed_runner();
@@ -749,11 +764,13 @@ pub fn run_desktop_host() {
                     QUIT_CLEANUP_DONE.store(true, Ordering::SeqCst);
                 }
                 window_lifecycle::ExitRequestedAction::AllowExit => {
+                    toast_activation::shutdown_toast_activator();
                     shutdown_active_single_instance_server();
                 }
             }
         }
         RunEvent::Exit => {
+            toast_activation::shutdown_toast_activator();
             shutdown_active_single_instance_server();
             power_wake::unregister_system_power_listener();
             if !QUIT_CLEANUP_STARTED.swap(true, Ordering::SeqCst) {
