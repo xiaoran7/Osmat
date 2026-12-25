@@ -503,8 +503,9 @@ describe('Remote history recovery: tool confirmation and binding order', () => {
     expect(mergeHistoryWithLiveEvents(makeHistoryResult([completeSnap], 106), cached, live)).toEqual([completeSnap]);
     expect(mergeStreamFrames(cached, live, [completeSnap]).at(-1)).toEqual(completeSnap);
 
-    // Snapshot that has already advanced to a newer turn t3 is still accepted
+    // Snapshot that includes t2 before advancing to a newer turn t3 is still accepted
     const newerTurnSnap = makeSnapshot(107, [
+      { kind: 'message', role: 'assistant', id: 'a2', turn_id: 't2', text: 'Done building' },
       { kind: 'message', role: 'user', id: 'u3', turn_id: 't3', text: 'Next task' },
       { kind: 'message', role: 'assistant', id: 'a3', turn_id: 't3', text: 'Completed next task' },
     ]);
