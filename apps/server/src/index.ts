@@ -249,7 +249,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     defaultWorkspaceRoot: workspace.rootDir,
     dataDir: options.dataDir,
   });
-  const collab = new CollabRuntime({ dataDir: options.dataDir, workspace, workspaceBrowser });
+  const collab = new CollabRuntime({ dataDir: options.dataDir, workspace, workspaceBrowser, isRunActive: (runId) => Boolean(productStore.getActiveRun(runId)) });
   const magpiePluginStore = new MagpiePluginStore({
     dataDir: options.dataDir, productStore, fallbackMagpieUrl: options.magpieUrl,
   });

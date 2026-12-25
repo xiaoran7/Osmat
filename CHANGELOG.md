@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `RepoArbiter` 与 `CollabRuntime` 在服务端崩溃重启、优雅关停或同会话运行被取代时遗留僵尸租约/资源锁及误删新租约的问题（`apps/server/src/repo-arbiter-schema.ts`、`apps/server/src/repo-arbiter.ts`、`apps/server/src/routes-collab.ts`、`apps/server/src/index.ts`）：为 `write_leases` 与 `resource_locks` 增量迁移可空列 `owner_pid`、`owner_instance_id` 与 `heartbeat_at`（兼容旧库无 `owner_pid` 行按 TTL 过期）；在构造与 `pruneExpired()` 中通过 `process.kill(pid, 0)`（`ESRCH` 清理、`EPERM`/存活保留）及进程内 `isRunActive`（经 `ProductStore.getActiveRun` 仅校验当前实例自持租约，不误清外部 HTTP CLI 与独立 ACP 进程租约）清理失活记录与关联读快照；每次 `acquireLease()` 生成新 `leaseId` 并在 `releaseLease(runId, expectedLeaseId?)` 中按令牌校验（仅实际删除租约时同步清理快照与资源锁），防止被取代旧运行的延迟 `finally` 误删替换运行租约；新增 `renewLease`/`renewResourceLock` 心跳续期并将默认资源锁 TTL 调整为 3 分钟（保留显式 `ttlMs` 覆盖）；`CollabRuntime.close()` 关闭前调用 `releaseInstanceOwned()` 清理本实例租约与资源锁，新增回归测试 `apps/server/test/v276-collab-lease-liveness.test.ts`。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
