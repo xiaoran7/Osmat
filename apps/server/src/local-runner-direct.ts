@@ -402,9 +402,19 @@ export class LocalOsmatRunnerDirectClient {
     }
     const needsCatalog = mode === 'catalog' || (!mode && !hasLocalRunner);
     const liveSnap = fresh ?? (needsCatalog ? await this.fetchLiveSnapshot(verifiedStatus) : undefined);
-    if (liveSnap === null) return { status: cloudStatus, body: cloudBody };
+    if (liveSnap === null && (mode || !cloudOk)) return { status: cloudStatus, body: cloudBody };
     const live = liveSnap ?? await this.fetchLocalSnapshotLight(false, verifiedStatus);
     if (!live) return { status: cloudStatus, body: cloudBody };
+    // A normal listing can use the lightweight snapshot even if the richer catalog timed out.
+    if (liveSnap === null) {
+      const generation = this.snapGeneration;
+      const current = await this.getVerifiedLocalRunnerStatus();
+      if (generation !== this.snapGeneration || !current || live.runnerId !== (current.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID) ||
+          live.hostGeneration !== current.hostGeneration || live.port !== current.port ||
+          detectBindingHostGenerationMismatch(live.hostGeneration, live.sessions)) {
+        return { status: cloudStatus, body: cloudBody };
+      }
+    }
     const catalog = liveSnap ?? getFreshCachedLiveCatalog(this.cachedLiveSnap);
     const local = catalog?.runnerId === live.runnerId && catalog.hostGeneration === live.hostGeneration ? catalog : undefined;
     const baseSessions = cloudOk && Array.isArray(cloudBody.sessions)
