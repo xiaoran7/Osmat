@@ -536,7 +536,7 @@ export async function handleEmbeddedAgentHubRoute(
         return true;
       }
       const local = helloMatch
-        ? await localDirect.enrichRemoteRunnerHelloResponse(decodeURIComponent(helloMatch[1]!), 404, unavailable, [])
+        ? await localDirect.enrichRemoteRunnerHelloResponse(decodeURIComponent(helloMatch[1]!), 404, unavailable, [], true)
         : await localDirect.enrichRemoteSessionsResponse(404, unavailable, reqUrl.searchParams.get('osmat_local') === 'live' ? 'live' : true);
       sendJson(res, local.status, { ...local.body, gateway_pending: true });
       return true;
@@ -594,7 +594,12 @@ export async function handleEmbeddedAgentHubRoute(
       const targetRunnerId = decodeURIComponent(helloMatch[1]!);
       const localMatches = await localDirect.matchesLocalRunnerId(targetRunnerId);
       const [proxied, osmatModels] = await Promise.all([
-        agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`),
+        agentHubClient.proxyJson(
+          'GET',
+          `${safePath}${forwardSearch}`,
+          undefined,
+          localMatches ? { timeoutMs: LOCAL_FALLBACK_CLOUD_TIMEOUT_MS, maxRetries: 0 } : undefined,
+        ),
         resolveLiveOsmatModels(ctx),
         ...(localMatches ? [localDirect.fetchLiveSnapshot().catch(() => null)] : []),
       ]);
@@ -603,6 +608,8 @@ export async function handleEmbeddedAgentHubRoute(
         proxied.status,
         proxied.body,
         osmatModels,
+        false,
+        proxied.retryAfterMs,
       );
       const summary = agentHubClient.getStatusSummary();
       const binding = summary.hasAuth
@@ -615,7 +622,12 @@ export async function handleEmbeddedAgentHubRoute(
         resolveEffectiveUpstreamBase(ctx.productStore.getSettings().upstreamBaseUrl || ctx.magpieUrl),
         osmatModels,
       ) : enriched.body;
-      sendJson(res, enriched.status, body, enriched.status === 429 ? mergeProxyHeaders(proxied) : undefined);
+      sendJson(
+        res,
+        enriched.status,
+        body,
+        enriched.status === 429 || proxied.status === 429 ? mergeProxyHeaders(proxied) : undefined,
+      );
       return true;
     }
 

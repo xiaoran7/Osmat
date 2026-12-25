@@ -8,6 +8,7 @@
 import type { AgentHubRunnerSidecarManager, DesktopRunnerStatus } from './agenthub-runner-sidecar.js';
 import {
   asObj,
+  buildGatewayDegradationMeta,
   buildLiveOsmatCandidates,
   buildLocalDirectDiscovery,
   buildWorkspacePathToIdMap,
@@ -512,10 +513,7 @@ export class LocalOsmatRunnerDirectClient {
       : mergeDedupedRemoteSessions(baseSessions, live.runnerId, live.hostGeneration, live.sessions, pathToWsId);
 
     const localOnly = mode === true || mode === 'live';
-    const gatewayUnavailable = !localOnly && !cloudOk && cloudBody.error !== 'AGENTHUB_NOT_CONFIGURED';
-    const gatewayMessage = typeof cloudBody.message === 'string' && cloudBody.message.trim()
-      ? cloudBody.message.trim()
-      : undefined;
+    const gatewayMeta = buildGatewayDegradationMeta(cloudStatus, cloudBody, localOnly, cloudRetryAfterMs);
     const cloudCursor = cloudOk && typeof cloudBody.cursor === 'number' ? cloudBody.cursor : 0;
     return {
       status: 200,
@@ -523,18 +521,7 @@ export class LocalOsmatRunnerDirectClient {
         ...(cloudOk ? cloudBody : {}),
         ok: true,
         local_direct: true,
-        ...(gatewayUnavailable
-          ? {
-              gateway_unavailable: true,
-              gateway_status: cloudStatus,
-              gateway_error: String(cloudBody.error ?? ''),
-              ...(gatewayMessage ? { gateway_message: gatewayMessage } : {}),
-              gateway_auth_error: cloudStatus === 401 || cloudStatus === 403,
-              ...(typeof cloudRetryAfterMs === 'number' && Number.isFinite(cloudRetryAfterMs) && cloudRetryAfterMs >= 0
-                ? { gateway_retry_after_ms: Math.round(cloudRetryAfterMs) }
-                : {}),
-            }
-          : { cursor: cloudCursor }),
+        ...(gatewayMeta ?? { cursor: cloudCursor }),
         runners: baseRunners,
         sessions,
       },
@@ -546,6 +533,8 @@ export class LocalOsmatRunnerDirectClient {
     cloudStatus: number,
     cloudBody: Record<string, unknown>,
     osmatModels: Array<Record<string, unknown>>,
+    localOnly = false,
+    cloudRetryAfterMs?: number,
   ): Promise<{ status: number; body: Record<string, unknown> }> {
     if (!(await this.matchesLocalRunnerId(runnerId))) {
       return { status: cloudStatus, body: cloudBody };
@@ -599,12 +588,14 @@ export class LocalOsmatRunnerDirectClient {
       osmatModels,
     );
 
+    const gatewayMeta = buildGatewayDegradationMeta(cloudStatus, cloudBody, localOnly, cloudRetryAfterMs);
     return {
       status: 200,
       body: {
         ...(cloudOk ? cloudBody : {}),
         ok: true,
         local_direct: true,
+        ...(gatewayMeta ?? {}),
         runner_id: live.runnerId,
         online: true,
         ...projectLocalRunnerCapabilities(live.codexTurnSteer),
@@ -674,12 +665,31 @@ export class LocalOsmatRunnerDirectClient {
     let providerSessionId = hintProviderSessionId?.trim() || '';
     let provider = normalizeProviderHint(hintProvider);
     let matchedBinding: Record<string, unknown> | null = null;
-    let liveCursor = 1;
+    let liveCursor = 0;
 
     const cachedSnap = this.getFreshCachedLight(Date.now());
-    const light = cachedSnap ?? (fastPreviewOnly && provider && providerSessionId ? (this.inFlightLightSnap ? await this.inFlightLightSnap : null) : await this.fetchLocalSnapshotLight());
+    const canParallelFastPreview = !cachedSnap && fastPreviewOnly && Boolean(provider && providerSessionId);
+    let convRes: { ok: boolean; status: number; json: unknown } | null = null;
+    let light: LocalRunnerLightSnapshot | null = cachedSnap;
+    if (canParallelFastPreview) {
+      const normalizedAgent = inferFallbackConversationAgent(provider, providerSessionId);
+      const [fetchedLight, fetchedConv] = await Promise.all([
+        this.fetchLocalSnapshotLight(),
+        this.requestLocalApi(
+          status.port,
+          'GET',
+          `/api/conversation?agent=${encodeURIComponent(normalizedAgent)}&session_id=${encodeURIComponent(providerSessionId)}`,
+          undefined,
+          6_000,
+        ),
+      ]);
+      light = fetchedLight;
+      convRes = fetchedConv;
+    } else if (!light) {
+      light = await this.fetchLocalSnapshotLight();
+    }
     if (light) {
-      liveCursor = Math.max(1, light.cursor);
+      liveCursor = light.cursor;
       matchedBinding = light.sessions.find((session) => session.hub_session_id === cleanHub) ?? null;
       if (matchedBinding) {
         if (typeof matchedBinding.provider_session_id === 'string' && matchedBinding.provider_session_id.trim()) {
@@ -691,7 +701,7 @@ export class LocalOsmatRunnerDirectClient {
     if (!providerSessionId || !provider) {
       const live = await this.fetchLiveSnapshot();
       if (live) {
-        liveCursor = Math.max(1, live.cursor);
+        liveCursor = live.cursor;
         const targetId = providerSessionId || cleanHub;
         const cand = live.candidates?.find(
           (candidate) => typeof candidate.provider_session_id === 'string' && candidate.provider_session_id.trim() === targetId,
@@ -703,14 +713,16 @@ export class LocalOsmatRunnerDirectClient {
       }
     }
     if (!providerSessionId) return { handled: false, status: 404, body: {} };
-    const normalizedAgent = inferFallbackConversationAgent(provider, providerSessionId);
-    const convRes = await this.requestLocalApi(
-      status.port,
-      'GET',
-      `/api/conversation?agent=${encodeURIComponent(normalizedAgent)}&session_id=${encodeURIComponent(providerSessionId)}`,
-      undefined,
-      6_000,
-    );
+    if (!convRes) {
+      const normalizedAgent = inferFallbackConversationAgent(provider, providerSessionId);
+      convRes = await this.requestLocalApi(
+        status.port,
+        'GET',
+        `/api/conversation?agent=${encodeURIComponent(normalizedAgent)}&session_id=${encodeURIComponent(providerSessionId)}`,
+        undefined,
+        6_000,
+      );
+    }
     if (!convRes.ok || !convRes.json) return { handled: false, status: convRes.status || 502, body: {} };
     const rawResult = asObj(convRes.json)?.result;
     const items = Array.isArray(rawResult) ? rawResult : (Array.isArray(convRes.json) ? convRes.json : []);

@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复本机 `/v3/remote/runners/:id/hello` 云端降级长阻塞、错误元数据缺失与冷缓存 `osmat_snapshot=1` 伪造游标问题：`routes-agenthub-v3.ts` 对命中本机 Runner 的 `/hello` 云端代理收敛为 `LOCAL_FALLBACK_CLOUD_TIMEOUT_MS`（2500ms）与 `maxRetries: 0`，并在云端返回 429 时保留 `Retry-After` 响应头；抽离共享纯函数 `buildGatewayDegradationMeta`（`local-runner-merge.ts`）接入 `/sessions` 与 `/hello` 丰富路径，在 401/403/429/5xx 与网络异常时透传 `gateway_unavailable`/`gateway_status`/`gateway_error`/`gateway_message`/`gateway_auth_error`/`gateway_retry_after_ms`（`osmat_local` 预览与 `AGENTHUB_NOT_CONFIGURED` 不误报）；`fetchLocalConversationSnapshotFallback` 在冷缓存 `osmat_snapshot=1` 场景下并行解析 `fetchLocalSnapshotLight()` 与 `/api/conversation`，回传真实本地游标 `light.cursor` 而非硬编码 `1`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
