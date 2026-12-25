@@ -6,6 +6,7 @@ import { useCallback, useEffect, useId, useRef, useState, type ChangeEvent, type
 import { useI18n } from '../i18n/messages';
 import { clearPlatformTenantCaches } from '../lib/platformCacheReset';
 import {
+  PlatformAccountError,
   changePlatformPassword,
   fetchPlatformWebSessions,
   platformAccountErrorMessage,
@@ -71,18 +72,23 @@ export function PlatformInlineErrorBanner({
   );
 }
 
-async function resizeAvatarToDataUrl(file: File): Promise<string> {
+export async function resizeAvatarToDataUrl(file: File): Promise<string> {
   const allowed = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
-  if (!allowed.has(file.type)) throw new Error('invalid_avatar');
-  if (file.size > 4 * 1024 * 1024) throw new Error('avatar_too_large');
-  const bitmap = await createImageBitmap(file);
+  if (!allowed.has(file.type)) throw new PlatformAccountError(400, 'invalid_avatar');
+  if (file.size > 4 * 1024 * 1024) throw new PlatformAccountError(400, 'avatar_too_large');
+  let bitmap: ImageBitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    throw new PlatformAccountError(400, 'invalid_avatar');
+  }
   try {
     const size = Math.min(256, Math.max(bitmap.width, bitmap.height));
     const canvas = document.createElement('canvas');
     canvas.width = size;
     canvas.height = size;
     const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('invalid_avatar');
+    if (!ctx) throw new PlatformAccountError(400, 'invalid_avatar');
     const minSide = Math.min(bitmap.width, bitmap.height);
     const sx = Math.floor((bitmap.width - minSide) / 2);
     const sy = Math.floor((bitmap.height - minSide) / 2);
