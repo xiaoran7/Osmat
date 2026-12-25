@@ -3,66 +3,39 @@
  * Extracted from `product-store.ts` to keep every source module clean and below 800 lines.
  * Author: Tanner
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { basename, resolve } from 'node:path';
 import { isReasoningEffort, resolveBranchTodos, resolveEffectiveSessionLeafId } from '@osmat/protocol';
 import type {
-  ExecutionPlane, FileCheckpointRecord, HarnessMode, ModelStrengthProfile,
+  FileCheckpointRecord,
   PersistentChatSession, RunStreamSseEvent, SessionTreeEntry, SkillDocument, ToolApprovalDecision, WireUserMessage,
 } from '@osmat/protocol';
 import { getBuiltinSkills } from '@osmat/harness';
 import type { SessionSearchHit, SessionSummaryRow } from './product-sqlite.js';
 import { extractRawSnippet } from './product-sqlite-schema.js';
 import {
-  extractValidProfileOrigin,
-  mergeModelProfilesPatch,
-  resolveUnifiedEndpointAndProfiles,
-  syncLegacySingleEndpointIntoProfiles,
-  toPublicModelProfiles,
-  type ModelProviderProfilePatch,
-  type PublicModelProviderProfile,
-  type StoredModelProviderProfile,
-} from './model-provider-profiles.js';
+  VALID_MODES,
+  VALID_PLANES,
+  VALID_STRENGTH_PROFILES,
+  type ProductSettings,
+} from './product-settings-helpers.js';
 
-export const DEFAULT_SIDEBAR_PAGES = ['chat', 'terminal', 'prompts', 'devices'] as const;
-export const VALID_MODES = new Set<HarnessMode>(['auto', 'pi-sovereign', 'omo-guarded', 'omo-dag']);
-export const VALID_PLANES = new Set<ExecutionPlane>(['phone-direct-api', 'cloud-hub', 'workstation-remote', 'hybrid-auto']);
-export const VALID_STRENGTH_PROFILES = new Set<ModelStrengthProfile>(['auto', 'strong-pi', 'weak-omo']);
-
-export interface ProductSettings {
-  startInstruction: string;
-  defaultModelId: string;
-  defaultHarnessMode: HarnessMode;
-  defaultExecutionPlane: ExecutionPlane;
-  upstreamBaseUrl: string;
-  upstreamApiKey: string;
-  modelProfiles?: StoredModelProviderProfile[];
-  activeModelProfileId?: string;
-  agentHubBaseUrl: string;
-  agentHubToken: string;
-  agentHubCookie: string;
-  agentHubCfClientId: string;
-  agentHubCfClientSecret: string;
-  sidebarPages: string[];
-  smartPcActiveMute: boolean;
-  fcmEnabled: boolean;
-  notificationsEnabled: boolean;
-}
-
-export interface PublicProductSettings extends Omit<ProductSettings, 'upstreamApiKey' | 'modelProfiles' | 'agentHubToken' | 'agentHubCookie' | 'agentHubCfClientSecret'> {
-  upstreamApiKey: '';
-  hasUpstreamApiKey: boolean;
-  upstreamApiKeyMasked: string;
-  modelProfiles: PublicModelProviderProfile[];
-  activeModelProfileId: string;
-  agentHubToken: '';
-  agentHubCookie: '';
-  agentHubCfClientSecret: '';
-  hasAgentHubAuth: boolean;
-  agentHubTokenMasked: string;
-  agentHubAuthFingerprint: string;
-  hasAgentHubCfSecret: boolean;
-}
+export {
+  DEFAULT_SIDEBAR_PAGES,
+  VALID_MODES,
+  VALID_PLANES,
+  VALID_STRENGTH_PROFILES,
+  applyOriginSafeSettingsPatch,
+  buildDefaultProductSettings,
+  computeAgentHubAuthFingerprint,
+  extractNormalizedOrigin,
+  maskSecretKey,
+  normalizeProductSettings,
+  stripCredentialCrLf,
+  toPublicProductSettings,
+  type ProductSettings,
+  type PublicProductSettings,
+} from './product-settings-helpers.js';
 
 export interface PendingRunApprovalState {
   approvalId: string;
@@ -114,6 +87,12 @@ export type CreateSessionInput = Partial<Pick<
   | 'activeLeafId' | 'allowedTools'
 >>;
 
+/** What a run of a conversation takes from it. "Always allow" grants are left out: they belong to that one conversation. */
+export type SessionRunSettings = Pick<
+  PersistentChatSession,
+  'modelId' | 'workspacePath' | 'agentId' | 'strengthProfile' | 'effort' | 'harnessMode' | 'executionPlane'
+>;
+
 export type UpdateSessionPatch = Partial<Pick<
   PersistentChatSession,
   'title' | 'pinned' | 'archived' | 'workspaceLabel' | 'workspacePath' | 'agentId' | 'strengthProfile'
@@ -126,26 +105,6 @@ export type PersistentChatSessionSummary = PersistentChatSession & {
   summaryOnly?: boolean;
 };
 
-const toPureLf = (text: string): string => (text.indexOf('\r') === -1 ? text : text.replace(/\r\n/g, '\n').replace(/\r/g, '\n'));
-export const stripCredentialCrLf = (raw: string): string => raw.replace(/[\r\n]+/g, '').trim();
-
-export function extractNormalizedOrigin(rawUrl: string | undefined): string {
-  const trimmed = rawUrl ? stripCredentialCrLf(rawUrl) : '';
-  if (!trimmed) return '';
-  try {
-    return new URL(trimmed).origin.toLowerCase();
-  } catch {
-    return '';
-  }
-}
-
-export function maskSecretKey(rawKey: string): string {
-  const trimmed = rawKey.trim();
-  if (!trimmed) return '';
-  if (trimmed.length <= 8) return '••••';
-  return `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
-}
-
 export function cloneEntry(entry: SessionTreeEntry): SessionTreeEntry {
   return {
     ...entry,
@@ -156,6 +115,8 @@ export function cloneEntry(entry: SessionTreeEntry): SessionTreeEntry {
           compaction: {
             ...entry.compaction,
             constraints: [...entry.compaction.constraints],
+            ...(entry.compaction.userRules ? { userRules: [...entry.compaction.userRules] } : {}),
+            ...(entry.compaction.identifiers ? { identifiers: [...entry.compaction.identifiers] } : {}),
             done: [...entry.compaction.done],
             inProgress: [...entry.compaction.inProgress],
             keyDecisions: [...entry.compaction.keyDecisions],
@@ -379,198 +340,6 @@ export function mergeSeedSkills(
 export function stripCheckpointBlobs(cp: FileCheckpointRecord): FileCheckpointRecord {
   if (!cp.beforeContent && !cp.afterContent) return { ...cp };
   return { ...cp, beforeContent: '', afterContent: '' };
-}
-
-export function normalizeProductSettings(base: ProductSettings, patch: Partial<ProductSettings>): ProductSettings {
-  const mode = patch.defaultHarnessMode && VALID_MODES.has(patch.defaultHarnessMode) ? patch.defaultHarnessMode : base.defaultHarnessMode;
-  const plane = patch.defaultExecutionPlane && VALID_PLANES.has(patch.defaultExecutionPlane) ? patch.defaultExecutionPlane : base.defaultExecutionPlane;
-  const pages = Array.isArray(patch.sidebarPages) && patch.sidebarPages.length > 0
-    ? patch.sidebarPages.map((p) => String(p).trim()).filter(Boolean)
-    : [...base.sidebarPages];
-  const nextUpstreamBaseUrl = typeof patch.upstreamBaseUrl === 'string' ? stripCredentialCrLf(patch.upstreamBaseUrl) : base.upstreamBaseUrl;
-  const nextUpstreamApiKey = typeof patch.upstreamApiKey === 'string' ? stripCredentialCrLf(patch.upstreamApiKey) : base.upstreamApiKey;
-  const nextDefaultModelId = typeof patch.defaultModelId === 'string' ? stripCredentialCrLf(patch.defaultModelId) : base.defaultModelId;
-  const unified = resolveUnifiedEndpointAndProfiles(
-    patch.modelProfiles !== undefined ? patch.modelProfiles : base.modelProfiles,
-    patch.activeModelProfileId !== undefined ? patch.activeModelProfileId : base.activeModelProfileId,
-    { upstreamBaseUrl: nextUpstreamBaseUrl, upstreamApiKey: nextUpstreamApiKey, defaultModelId: nextDefaultModelId },
-  );
-  return {
-    startInstruction: typeof patch.startInstruction === 'string' ? toPureLf(patch.startInstruction) : base.startInstruction,
-    defaultModelId: unified.defaultModelId,
-    defaultHarnessMode: mode,
-    defaultExecutionPlane: plane,
-    upstreamBaseUrl: unified.upstreamBaseUrl,
-    upstreamApiKey: unified.upstreamApiKey,
-    modelProfiles: unified.modelProfiles,
-    activeModelProfileId: unified.activeModelProfileId,
-    agentHubBaseUrl: typeof patch.agentHubBaseUrl === 'string' ? stripCredentialCrLf(patch.agentHubBaseUrl) : base.agentHubBaseUrl,
-    agentHubToken: typeof patch.agentHubToken === 'string' ? stripCredentialCrLf(patch.agentHubToken) : base.agentHubToken,
-    agentHubCookie: typeof patch.agentHubCookie === 'string' ? stripCredentialCrLf(patch.agentHubCookie) : base.agentHubCookie,
-    agentHubCfClientId: typeof patch.agentHubCfClientId === 'string' ? stripCredentialCrLf(patch.agentHubCfClientId) : base.agentHubCfClientId,
-    agentHubCfClientSecret: typeof patch.agentHubCfClientSecret === 'string' ? stripCredentialCrLf(patch.agentHubCfClientSecret) : base.agentHubCfClientSecret,
-    sidebarPages: pages,
-    smartPcActiveMute: typeof patch.smartPcActiveMute === 'boolean' ? patch.smartPcActiveMute : base.smartPcActiveMute,
-    fcmEnabled: typeof patch.fcmEnabled === 'boolean' ? patch.fcmEnabled : base.fcmEnabled,
-    notificationsEnabled: typeof patch.notificationsEnabled === 'boolean' ? patch.notificationsEnabled : base.notificationsEnabled,
-  };
-}
-
-export function buildDefaultProductSettings(magpieUrl?: string): {
-  defaultSettings: ProductSettings;
-  defaultUpstreamBaseUrl: string;
-  defaultAgentHubBaseUrl: string;
-} {
-  const defaultUpstreamBaseUrl = stripCredentialCrLf(
-    magpieUrl || process.env.MAGPIE_BASE_URL || process.env.OSMAT_MAGPIE_URL || '',
-  );
-  const defaultAgentHubBaseUrl = stripCredentialCrLf(
-    process.env.OSMAT_AGENTHUB_URL || process.env.AGENTHUB_URL || '',
-  );
-  return {
-    defaultUpstreamBaseUrl,
-    defaultAgentHubBaseUrl,
-    defaultSettings: {
-      startInstruction: '',
-      defaultModelId: '',
-      defaultHarnessMode: 'pi-sovereign',
-      defaultExecutionPlane: 'hybrid-auto',
-      upstreamBaseUrl: defaultUpstreamBaseUrl,
-      upstreamApiKey: extractValidProfileOrigin(defaultUpstreamBaseUrl) ? stripCredentialCrLf(process.env.MAGPIE_API_KEY ?? '') : '',
-      agentHubBaseUrl: defaultAgentHubBaseUrl,
-      agentHubToken: stripCredentialCrLf(process.env.OSMAT_AGENTHUB_TOKEN || process.env.AGENTHUB_TOKEN || ''),
-      agentHubCookie: '',
-      agentHubCfClientId: stripCredentialCrLf(process.env.AGENTHUB_CF_CLIENT_ID || ''),
-      agentHubCfClientSecret: stripCredentialCrLf(process.env.AGENTHUB_CF_CLIENT_SECRET || ''),
-      sidebarPages: [...DEFAULT_SIDEBAR_PAGES],
-      smartPcActiveMute: true,
-      fcmEnabled: true,
-      notificationsEnabled: true,
-    },
-  };
-}
-
-export function computeAgentHubAuthFingerprint(agentHubToken: string, agentHubCookie: string): string {
-  const token = stripCredentialCrLf(agentHubToken);
-  const cookie = stripCredentialCrLf(agentHubCookie);
-  if (!token && !cookie) return '';
-  return createHash('sha256').update(`${token}\0${cookie}`).digest('hex').slice(0, 16);
-}
-
-export function toPublicProductSettings(settings: ProductSettings): PublicProductSettings {
-  const { upstreamApiKey, modelProfiles, activeModelProfileId, agentHubToken, agentHubCookie, agentHubCfClientSecret, ...rest } = settings;
-  const unified = resolveUnifiedEndpointAndProfiles(modelProfiles, activeModelProfileId, {
-    upstreamBaseUrl: settings.upstreamBaseUrl, upstreamApiKey, defaultModelId: settings.defaultModelId,
-  });
-  return {
-    ...rest,
-    upstreamBaseUrl: unified.upstreamBaseUrl,
-    defaultModelId: unified.defaultModelId,
-    sidebarPages: [...rest.sidebarPages],
-    upstreamApiKey: '',
-    hasUpstreamApiKey: unified.upstreamApiKey.trim().length > 0,
-    upstreamApiKeyMasked: maskSecretKey(unified.upstreamApiKey),
-    modelProfiles: toPublicModelProfiles(unified.modelProfiles, maskSecretKey),
-    activeModelProfileId: unified.activeModelProfileId,
-    agentHubToken: '',
-    agentHubCookie: '',
-    agentHubCfClientSecret: '',
-    hasAgentHubAuth: agentHubToken.trim().length > 0 || agentHubCookie.trim().length > 0,
-    agentHubTokenMasked: maskSecretKey(agentHubToken || agentHubCookie),
-    agentHubAuthFingerprint: computeAgentHubAuthFingerprint(agentHubToken, agentHubCookie),
-    hasAgentHubCfSecret: agentHubCfClientSecret.trim().length > 0,
-  };
-}
-
-export function applyOriginSafeSettingsPatch(
-  current: ProductSettings,
-  patch: Partial<ProductSettings> & { modelProfilePatches?: ModelProviderProfilePatch[] },
-  defaults: { defaultUpstreamBaseUrl: string; defaultAgentHubBaseUrl: string },
-): ProductSettings {
-  const { modelProfilePatches, ...restPatch } = patch;
-  const sanitizedPatch: Partial<ProductSettings> = { ...restPatch };
-  const currentUnified = resolveUnifiedEndpointAndProfiles(current.modelProfiles, current.activeModelProfileId, {
-    upstreamBaseUrl: current.upstreamBaseUrl,
-    upstreamApiKey: current.upstreamApiKey,
-    defaultModelId: current.defaultModelId,
-  });
-
-  const hasProfileUpdate = Array.isArray(modelProfilePatches) || typeof patch.activeModelProfileId === 'string';
-  if (hasProfileUpdate) {
-    const mergedProfiles = Array.isArray(modelProfilePatches)
-      ? mergeModelProfilesPatch({
-          existingProfiles: currentUnified.modelProfiles,
-          incomingProfiles: modelProfilePatches,
-          maskSecret: maskSecretKey,
-          extractOrigin: extractNormalizedOrigin,
-        })
-      : currentUnified.modelProfiles;
-    const requestedActiveId =
-      typeof patch.activeModelProfileId === 'string'
-        ? patch.activeModelProfileId.trim()
-        : currentUnified.activeModelProfileId;
-    const activeProfile =
-      mergedProfiles.find((p) => p.id === requestedActiveId) ?? mergedProfiles[0] ?? null;
-    sanitizedPatch.modelProfiles = mergedProfiles;
-    sanitizedPatch.activeModelProfileId = activeProfile?.id ?? '';
-    if (activeProfile) {
-      sanitizedPatch.upstreamBaseUrl = activeProfile.baseUrl;
-      sanitizedPatch.upstreamApiKey = activeProfile.apiKey;
-      sanitizedPatch.defaultModelId = activeProfile.defaultModelId;
-    } else {
-      sanitizedPatch.upstreamBaseUrl = '';
-      sanitizedPatch.upstreamApiKey = '';
-      sanitizedPatch.defaultModelId = '';
-    }
-  } else if (typeof patch.upstreamBaseUrl === 'string') {
-    const prevOrigin = extractValidProfileOrigin(currentUnified.upstreamBaseUrl);
-    const nextOrigin = extractValidProfileOrigin(stripCredentialCrLf(patch.upstreamBaseUrl));
-    const hasExplicitKey = typeof patch.upstreamApiKey === 'string' && stripCredentialCrLf(patch.upstreamApiKey).length > 0;
-    if (!nextOrigin || (prevOrigin !== nextOrigin && !hasExplicitKey)) {
-      sanitizedPatch.upstreamApiKey = '';
-    }
-  }
-
-  if (!hasProfileUpdate && (typeof patch.upstreamBaseUrl === 'string' || typeof patch.upstreamApiKey === 'string' || typeof patch.defaultModelId === 'string')) {
-    const synced = syncLegacySingleEndpointIntoProfiles(
-      currentUnified.modelProfiles,
-      currentUnified.activeModelProfileId,
-      {
-        upstreamBaseUrl: typeof sanitizedPatch.upstreamBaseUrl === 'string' ? stripCredentialCrLf(sanitizedPatch.upstreamBaseUrl) : currentUnified.upstreamBaseUrl,
-        upstreamApiKey: typeof sanitizedPatch.upstreamApiKey === 'string' ? stripCredentialCrLf(sanitizedPatch.upstreamApiKey) : currentUnified.upstreamApiKey,
-        defaultModelId: typeof sanitizedPatch.defaultModelId === 'string' ? stripCredentialCrLf(sanitizedPatch.defaultModelId) : currentUnified.defaultModelId,
-      },
-    );
-    sanitizedPatch.modelProfiles = synced.modelProfiles;
-    sanitizedPatch.activeModelProfileId = synced.activeModelProfileId;
-    sanitizedPatch.upstreamBaseUrl = synced.upstreamBaseUrl;
-    sanitizedPatch.upstreamApiKey = synced.upstreamApiKey;
-    sanitizedPatch.defaultModelId = synced.defaultModelId;
-  }
-
-  if (typeof patch.agentHubBaseUrl === 'string') {
-    const prevHubOrigin = extractNormalizedOrigin(current.agentHubBaseUrl || defaults.defaultAgentHubBaseUrl);
-    const nextHubUrl = stripCredentialCrLf(patch.agentHubBaseUrl);
-    const nextHubOrigin = extractNormalizedOrigin(nextHubUrl || defaults.defaultAgentHubBaseUrl);
-    if (prevHubOrigin !== nextHubOrigin) {
-      if (!(typeof patch.agentHubToken === 'string' && stripCredentialCrLf(patch.agentHubToken).length > 0)) {
-        sanitizedPatch.agentHubToken = '';
-      }
-      if (!(typeof patch.agentHubCookie === 'string' && stripCredentialCrLf(patch.agentHubCookie).length > 0)) {
-        sanitizedPatch.agentHubCookie = '';
-      }
-      if (!(typeof patch.agentHubCfClientSecret === 'string' && stripCredentialCrLf(patch.agentHubCfClientSecret).length > 0)) {
-        sanitizedPatch.agentHubCfClientSecret = '';
-      }
-    }
-  }
-
-  const nextToken = typeof sanitizedPatch.agentHubToken === 'string' ? stripCredentialCrLf(sanitizedPatch.agentHubToken) : '';
-  const nextCookie = typeof sanitizedPatch.agentHubCookie === 'string' ? stripCredentialCrLf(sanitizedPatch.agentHubCookie) : '';
-  if (nextToken) sanitizedPatch.agentHubCookie = '';
-  else if (nextCookie) sanitizedPatch.agentHubToken = '';
-
-  return normalizeProductSettings(current, sanitizedPatch);
 }
 
 export function buildNewSessionRecord(
