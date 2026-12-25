@@ -182,7 +182,6 @@ describe('Global shortcut modal dialog guard', () => {
 
     const remoteShortcuts = [
       { key: 'k', code: 'KeyK', ctrlKey: true },
-      { key: '/', code: 'Slash', ctrlKey: true },
       { key: 'b', code: 'KeyB', ctrlKey: true },
       { key: 'i', code: 'KeyI', ctrlKey: true },
       { key: 'f', code: 'KeyF', ctrlKey: true },
@@ -209,6 +208,9 @@ describe('Global shortcut modal dialog guard', () => {
         meta: false,
       });
     }
+    const slash = { key: '/', code: 'Slash', ctrlKey: true };
+    expect(resolveGlobalShortcutAction(makeKeyEvent(slash), ctx, rdOverlayDoc)).toBeNull();
+    expect(buildCanvasKeyInputPayload({ ...slash, altKey: false, shiftKey: false, metaKey: false })).toBeNull();
     for (const { event } of SHELL_SHORTCUTS) {
       expect(resolveGlobalShortcutAction(event, ctx, rdOverlayDoc)).toBeNull();
     }
