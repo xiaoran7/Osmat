@@ -14,14 +14,21 @@ import { normalizeRemoteV3Path, stripOsmatTokenFromSearch, type AgentHubGatewayC
 import type { AgentHubRunnerSidecarManager } from './agenthub-runner-sidecar.js';
 import { findAntigravitySwarmForConversation, listAntigravitySwarms } from './antigravity-swarm.js';
 import type { CrossDeviceBridge } from './cross-device-bridge.js';
-import { crossDeviceToolErrorStatus } from './cross-device-session-helpers.js';
 import { handleDesktopPresenceRoute, type DesktopActivityTracker } from './desktop-activity-tracker.js';
 import type { DesktopSystemTelemetryService } from './desktop-system-telemetry.js';
+import { rejectUntrustedOrigin } from './http-security.js';
 import { isRemoteWorkspaceId, type LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
 import { tryHandleLocalRunnerFsRoute } from './local-runner-fs.js';
 import { listOsmatSessionCandidates, withLocalClaudeEfforts } from './local-runner-merge.js';
 import type { ProductStore } from './product-store.js';
 import { readJsonFileSafe } from './product-store-io.js';
+import {
+  handleCrossDeviceRoute,
+  handleDesktopSystemStatusRoute,
+  handleRemoteRunnerSystemRoute,
+  mergeProxyHeaders,
+  withClientAbort,
+} from './routes-agenthub-v3-helpers.js';
 import { discoverMagpieModelsReadOnly, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
 import { handleWorkspaceRoute } from './routes-workspaces.js';
 import { doesBindOutcomeMatchTarget, resolveAutoBindPreflightFailure } from './runner-status-probe.js';
@@ -29,36 +36,6 @@ import type { OsmatHubStore } from './store.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 
 const LOCAL_FALLBACK_CLOUD_TIMEOUT_MS = 2_500;
-
-function mergeProxyHeaders(
-  proxied: { retryAfter?: string },
-  extraHeaders?: Record<string, string>,
-): Record<string, string> | undefined {
-  if (!proxied.retryAfter) return extraHeaders;
-  return { ...(extraHeaders ?? {}), 'Retry-After': proxied.retryAfter };
-}
-
-function createClientAbort(res: ServerResponse): { signal: AbortSignal; cleanup: () => void } {
-  const controller = new AbortController();
-  const onClose = (): void => {
-    if (!res.writableEnded) controller.abort();
-  };
-  if (res.destroyed || res.writableEnded) controller.abort();
-  else res.once('close', onClose);
-  return {
-    signal: controller.signal,
-    cleanup: () => { res.off('close', onClose); },
-  };
-}
-
-async function withClientAbort<T>(res: ServerResponse, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
-  const clientAbort = createClientAbort(res);
-  try {
-    return await run(clientAbort.signal);
-  } finally {
-    clientAbort.cleanup();
-  }
-}
 
 export interface AgentHubRouteContext {
   workspaceBrowser: RegisteredWorkspaceBrowser;
@@ -117,17 +94,7 @@ export async function handleEmbeddedAgentHubRoute(
   // =========================================================================
 
   if (method === 'GET' && pathname === '/v1/desktop/system-status') {
-    if (!ctx.systemTelemetry) {
-      sendJson(res, 501, { ok: false, error: 'NOT_IMPLEMENTED', message: 'Host telemetry service is unavailable.' });
-      return true;
-    }
-    return withClientAbort(res, async (signal) => {
-      if (signal.aborted) return true;
-      const force = reqUrl.searchParams.get('force') === '1' || reqUrl.searchParams.get('force') === 'true';
-      const snapshot = await ctx.systemTelemetry!.getSnapshot(force);
-      if (!res.writableEnded && !res.destroyed && !signal.aborted) sendJson(res, 200, snapshot);
-      return true;
-    });
+    return handleDesktopSystemStatusRoute(res, reqUrl, ctx);
   }
 
   if (await handleDesktopPresenceRoute(req, res, pathname, method, ctx)) return true;
@@ -291,86 +258,7 @@ export async function handleEmbeddedAgentHubRoute(
     return true;
   }
 
-  if (method === 'GET' && pathname === '/v1/cross-device/config') {
-    const cfg = ctx.crossDeviceBridge?.getConfig() ?? {
-      enablePcControlTools: true,
-      enablePhoneControlTools: true,
-      allowRemoteDeviceControl: true,
-      reuseRunnerForRemoteControl: true,
-    };
-    sendJson(res, 200, { ok: true, config: cfg });
-    return true;
-  }
-
-  if (method === 'PUT' && pathname === '/v1/cross-device/config') {
-    const body = await readJsonBody(req);
-    if (!ctx.crossDeviceBridge) {
-      sendJson(res, 501, { ok: false, error: 'NOT_IMPLEMENTED', message: 'Cross-device bridge is unavailable.' });
-      return true;
-    }
-    const updated = ctx.crossDeviceBridge.updateConfig({
-      ...(typeof body.enablePcControlTools === 'boolean' ? { enablePcControlTools: body.enablePcControlTools } : {}),
-      ...(typeof body.enablePhoneControlTools === 'boolean' ? { enablePhoneControlTools: body.enablePhoneControlTools } : {}),
-      ...(typeof body.allowRemoteDeviceControl === 'boolean' ? { allowRemoteDeviceControl: body.allowRemoteDeviceControl } : {}),
-      ...(typeof body.reuseRunnerForRemoteControl === 'boolean' ? { reuseRunnerForRemoteControl: body.reuseRunnerForRemoteControl } : {}),
-    });
-    sendJson(res, 200, { ok: true, config: updated });
-    return true;
-  }
-
-  if (method === 'GET' && pathname === '/v1/cross-device/peers') {
-    if (!ctx.crossDeviceBridge) {
-      sendJson(res, 200, { ok: true, pcs: [], phones: [] });
-      return true;
-    }
-    return withClientAbort(res, async (signal) => {
-      if (signal.aborted) return true;
-      const peers = await ctx.crossDeviceBridge!.listPeers({ signal });
-      if (!res.writableEnded && !res.destroyed && !signal.aborted) sendJson(res, 200, peers);
-      return true;
-    });
-  }
-
-  if (method === 'POST' && pathname === '/v1/cross-device/invoke') {
-    const body = await readJsonBody(req);
-    if (!ctx.crossDeviceBridge) {
-      sendJson(res, 501, { ok: false, error: 'NOT_IMPLEMENTED', message: 'Cross-device bridge is unavailable.' });
-      return true;
-    }
-    const toolName = typeof body.tool === 'string' ? body.tool.trim() : '';
-    const input = body.input && typeof body.input === 'object' && !Array.isArray(body.input)
-      ? (body.input as Record<string, unknown>)
-      : {};
-    if (!toolName) {
-      sendJson(res, 400, { ok: false, error: 'TOOL_REQUIRED', message: 'tool name is required.' });
-      return true;
-    }
-    return withClientAbort(res, async (signal) => {
-      if (signal.aborted) return true;
-      const result = await ctx.crossDeviceBridge!.executeTool(toolName, input, { signal });
-      if (!res.writableEnded && !res.destroyed && !signal.aborted) sendJson(res, crossDeviceToolErrorStatus(result), result);
-      return true;
-    });
-  }
-
-  if (method === 'POST' && pathname === '/v1/remote-control/session') {
-    const body = await readJsonBody(req);
-    if (!ctx.crossDeviceBridge) {
-      sendJson(res, 501, { ok: false, error: 'NOT_IMPLEMENTED', message: 'Remote control session resolver unavailable.' });
-      return true;
-    }
-    return withClientAbort(res, async (signal) => {
-      if (signal.aborted) return true;
-      const plan = await ctx.crossDeviceBridge!.resolveRunnerRemoteControlSession({
-        runnerId: typeof body.runnerId === 'string' ? body.runnerId : undefined,
-        deviceName: typeof body.deviceName === 'string' ? body.deviceName : undefined,
-        isLocalHost: body.isLocalHost === true,
-        signal,
-      });
-      if (!res.writableEnded && !res.destroyed && !signal.aborted) sendJson(res, 200, plan);
-      return true;
-    });
-  }
+  if (await handleCrossDeviceRoute(req, res, pathname, method, ctx)) return true;
 
   if (
     method === 'POST' &&
@@ -557,6 +445,12 @@ export async function handleEmbeddedAgentHubRoute(
         error: 'INVALID_REMOTE_PATH',
         message: 'Path traversal outside /v3/remote/ is forbidden.',
       });
+      return true;
+    }
+
+    if (method === 'GET' && /^\/v3\/remote\/runners\/[^/]+\/desktop\/stream$/.test(safePath)) {
+      if (rejectUntrustedOrigin(req, res)) return true;
+      await agentHubClient.proxySseStream(req, res, forwardSearch, safePath);
       return true;
     }
 
@@ -747,22 +641,7 @@ export async function handleEmbeddedAgentHubRoute(
 
     const systemMatch = method === 'GET' ? /^\/v3\/remote\/runners\/([^/]+)\/system$/i.exec(safePath) : null;
     if (systemMatch) {
-      const targetRunnerId = decodeURIComponent(systemMatch[1]!);
-      return withClientAbort(res, async (signal) => {
-        if (signal.aborted) return true;
-        if (localDirect && ctx.systemTelemetry && await localDirect.matchesLocalRunnerId(targetRunnerId)) {
-          const force = reqUrl.searchParams.get('force') === '1' || reqUrl.searchParams.get('force') === 'true';
-          const snapshot = await ctx.systemTelemetry.getSnapshot(force);
-          if (!res.writableEnded && !res.destroyed) sendJson(res, 200, snapshot);
-          return true;
-        }
-        if (signal.aborted) return true;
-        const proxied = await agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`, undefined, { signal });
-        if (!res.writableEnded && !res.destroyed && !signal.aborted) {
-          sendJson(res, proxied.status, proxied.body, mergeProxyHeaders(proxied));
-        }
-        return true;
-      });
+      return handleRemoteRunnerSystemRoute(res, reqUrl, safePath, forwardSearch, decodeURIComponent(systemMatch[1]!), ctx);
     }
 
     if (method === 'GET' || method === 'DELETE') {
