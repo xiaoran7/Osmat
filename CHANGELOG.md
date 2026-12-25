@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Windows 桌面端 `osmat_set_window_theme` 主线程闭包缺少代次守卫导致乱序主题切换回写陈旧 `IS_DARK`、DWM 深色外观与 WebView2 背景色的问题（`apps/desktop-win/src-tauri/src/window_theme.rs`）：`record_theme_preference` 始终返回当前 `state.gen`（保持未变化时跳过落盘的去重语义），新增 `run_if_latest_theme_gen` 门控 `app.run_on_main_thread` 回调跳过过期代次，并补充对应 Rust 单元测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
