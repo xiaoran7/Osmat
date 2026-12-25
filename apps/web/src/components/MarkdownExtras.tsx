@@ -19,7 +19,8 @@ export interface MarkdownBlockSplitResult {
 const BLOCK_LIST_START_RE = /^(?:[-*+]|\d+[.)])\s+/;
 const BLOCK_HEADING_OR_HR_RE = /^(?:#{1,6}\s+|(?:---|\*\*\*|___)\s*$)/;
 const BLOCK_SETEXT_H1_RE = /^={3,}\s*$/;
-const BLOCK_DETAILS_OPEN_RE = /^<details(?:\s[^>]*)?>$/i;
+const BLOCK_DETAILS_OPEN_RE = /^<details(?:\s[^>]*)?>(?:\s*<summary(?:\s[^>]*)?>[\s\S]*?<\/summary>.*|[\s\S]*<\/details>)?$/i;
+const BLOCK_DETAILS_INLINE_CLOSE_RE = /<\/details>$/i;
 const BLOCK_DETAILS_CLOSE_RE = /^<\/details>\s*$/i;
 
 export function normalizeMarkdownLineEndings(raw: string): string {
@@ -123,7 +124,8 @@ export function splitMarkdownBlocksWithSettleOffset(
   let fenceMarker: string | null = null;
   let inMathBlock = false;
   let inHtmlComment = false;
-  let inDetailsBlock = false;
+  let detailsDepth = 0;
+  let detailsFenceMarker: string | null = null;
   let cursor = 0;
   let settledOffset = 0;
   let settledCount = 0;
@@ -168,12 +170,29 @@ export function splitMarkdownBlocksWithSettleOffset(
       continue;
     }
 
-    if (inDetailsBlock) {
+    if (detailsDepth > 0) {
       buf.push(line);
-      if (BLOCK_DETAILS_CLOSE_RE.test(trimmed)) {
-        inDetailsBlock = false;
-        flush();
-        if (hasNewline) markSettled(nextCursor);
+      if (detailsFenceMarker) {
+        if (
+          fenceHit &&
+          fenceHit[1]![0] === detailsFenceMarker[0] &&
+          fenceHit[1]!.length >= detailsFenceMarker.length &&
+          trimmed.slice(fenceHit[1]!.length).trim() === ''
+        ) {
+          detailsFenceMarker = null;
+        }
+      } else if (fenceHit) {
+        detailsFenceMarker = fenceHit[1]!;
+      } else if (BLOCK_DETAILS_OPEN_RE.test(lineTrimmed)) {
+        if (!BLOCK_DETAILS_INLINE_CLOSE_RE.test(lineTrimmed)) {
+          detailsDepth += 1;
+        }
+      } else if (BLOCK_DETAILS_CLOSE_RE.test(lineTrimmed)) {
+        detailsDepth -= 1;
+        if (detailsDepth === 0) {
+          flush();
+          if (hasNewline) markSettled(nextCursor);
+        }
       }
       cursor = nextCursor;
       continue;
@@ -250,11 +269,16 @@ export function splitMarkdownBlocksWithSettleOffset(
       }
     }
 
-    if (BLOCK_DETAILS_OPEN_RE.test(trimmed)) {
+    if (BLOCK_DETAILS_OPEN_RE.test(lineTrimmed)) {
       flush();
       if (hasNewline && blocks.length > settledCount) markSettled(cursor);
-      inDetailsBlock = true;
       buf.push(line);
+      if (BLOCK_DETAILS_INLINE_CLOSE_RE.test(lineTrimmed)) {
+        flush();
+        if (hasNewline) markSettled(nextCursor);
+      } else {
+        detailsDepth = 1;
+      }
       cursor = nextCursor;
       continue;
     }
@@ -337,6 +361,21 @@ export const EXTENDED_LANG_LABELS: Record<string, string> = {
   txt: 'Text', text: 'Text', plaintext: 'Text',
 };
 
+function hasMatchingClosingBackticks(str: string, fromIndex: number, tickLen: number): boolean {
+  let j = fromIndex;
+  while (j < str.length) {
+    if (str[j] === '`') {
+      let k = j;
+      while (k < str.length && str[k] === '`') k += 1;
+      if (k - j === tickLen) return true;
+      j = k;
+    } else {
+      j += 1;
+    }
+  }
+  return false;
+}
+
 /** Splits a GFM table row while preserving `\|` escapes and pipes inside inline backtick code spans. */
 export function splitTableCells(row: string): string[] {
   const trimmed = row.trim();
@@ -354,18 +393,44 @@ export function splitTableCells(row: string): string[] {
 
   for (let i = 0; i < clean.length; i += 1) {
     const ch = clean[i]!;
+    if (ch === '\\') {
+      let slashes = 1;
+      while (i + slashes < clean.length && clean[i + slashes] === '\\') slashes += 1;
+      const nextCh = clean[i + slashes];
+      if (nextCh === '|') {
+        if (slashes % 2 === 1) {
+          cur += `${'\\'.repeat(slashes - 1)}|`;
+        } else if (inTickLen === 0) {
+          cur += '\\'.repeat(slashes);
+          cells.push(cur.trim());
+          cur = '';
+        } else {
+          cur += `${'\\'.repeat(slashes)}|`;
+        }
+        i += slashes;
+        continue;
+      }
+      if (nextCh === '`' && inTickLen === 0 && slashes % 2 === 1) {
+        cur += clean.slice(i, i + slashes + 1);
+        i += slashes;
+        continue;
+      }
+      cur += '\\'.repeat(slashes);
+      i += slashes - 1;
+      continue;
+    }
     if (ch === '`') {
       let run = 1;
       while (i + run < clean.length && clean[i + run] === '`') run += 1;
-      if (inTickLen === 0) inTickLen = run;
-      else if (inTickLen === run) inTickLen = 0;
+      if (inTickLen === 0) {
+        if (hasMatchingClosingBackticks(clean, i + run, run)) {
+          inTickLen = run;
+        }
+      } else if (inTickLen === run) {
+        inTickLen = 0;
+      }
       cur += clean.slice(i, i + run);
       i += run - 1;
-      continue;
-    }
-    if (inTickLen === 0 && ch === '\\' && clean[i + 1] === '|') {
-      cur += '|';
-      i += 1;
       continue;
     }
     if (inTickLen === 0 && ch === '|') {
