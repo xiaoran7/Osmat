@@ -25,18 +25,24 @@ import {
 import { killProcessTreeSafe } from './process-tree.js';
 import { controlMcpEntry } from './control-entry.js';
 import {
+  backupInvalidRunnerIdentityFile,
+  buildExternalRunnerProtectedResult,
   buildExternalRunnerReusedResult,
   buildHostSupervisedNotRunningResult,
   buildHostSupervisedStartBlockedResult,
+  buildManagedRunnerRunningResult,
   buildRunnerBindKey,
   buildRunnerPortConflictResult,
   buildRunnerStartFailedResult,
   classifyManagedRunnerStatus,
   isRunnerSupervisedByHost,
+  isValidRunnerIdentityFile,
   KeyedSerialQueue,
   probeLocalRunnerStatus,
+  readPlainJsonFile,
   resolveHostSupervisedWaitMs,
   resolveRunnerSupervisor,
+  stripRunnerIdentityEnv,
   waitForHostSupervisedRunner,
   waitForStartingRunner,
   type DesktopRunnerState,
@@ -67,16 +73,6 @@ interface PublicRunnerMeta {
   configSource: 'osmat-home' | 'agenthub-legacy' | 'none';
   unifiedHomeActive: boolean;
   legacyMigrationAvailable: boolean;
-}
-
-function safeReadJson(filePath: string): Record<string, unknown> | null {
-  try {
-    if (!existsSync(filePath)) return null;
-    const raw = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
-    return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
 }
 
 function locateOnPath(binName: string): string | null {
@@ -185,10 +181,10 @@ export class AgentHubRunnerSidecarManager {
     const osmatExists = existsSync(osmatPath);
     const legacyExists = existsSync(legacyPath);
     if (osmatExists && legacyExists && isFileStrictlyNewer(legacyPath, osmatPath)) {
-      return safeReadJson(legacyPath) ?? safeReadJson(osmatPath);
+      return readPlainJsonFile(legacyPath) ?? readPlainJsonFile(osmatPath);
     }
-    if (osmatExists) return safeReadJson(osmatPath) ?? safeReadJson(legacyPath);
-    if (legacyExists) return safeReadJson(legacyPath);
+    if (osmatExists) return readPlainJsonFile(osmatPath) ?? readPlainJsonFile(legacyPath);
+    if (legacyExists) return readPlainJsonFile(legacyPath);
     return null;
   }
 
@@ -327,6 +323,11 @@ export class AgentHubRunnerSidecarManager {
     this.cachedStatus = null;
   }
 
+  private setLastError(msg: string | null): void {
+    this.lastError = msg;
+    this.cachedStatus = null;
+  }
+
   public async getStatus(forceRefresh = false): Promise<DesktopRunnerStatus> {
     const now = Date.now();
     if (!forceRefresh && this.cachedStatus && now - this.cachedStatus.at < 3_000) {
@@ -389,13 +390,15 @@ export class AgentHubRunnerSidecarManager {
     return this.shuttingDown || this.lifecycleGen !== gen;
   }
 
-  private async reapManagedChild(target: ChildProcess | null = this.managedChild): Promise<void> {
+  private async reapManagedChild(target: ChildProcess | null = this.managedChild): Promise<boolean> {
+    const hadTarget = Boolean(target && target.exitCode === null);
     if (target && target.exitCode === null) {
       this.intentionallyReaped.add(target);
       await killProcessTreeSafe(target.pid ?? null, target);
     }
     if (target && this.managedChild === target) this.managedChild = null;
     this.cachedStatus = null;
+    return hadTarget;
   }
 
   private async abortCancelledStart(child: ChildProcess | null = null): Promise<RunnerActionResult> {
@@ -428,14 +431,14 @@ export class AgentHubRunnerSidecarManager {
     const current = await this.getStatus(true);
     if (this.isStartCancelled(gen)) return this.abortCancelledStart();
     if (current.state === 'managed_running') {
-      return { ok: true, statusCode: 200, status: current, message: 'Osmat 托管的 osmat-runner 已在运行' };
+      return buildManagedRunnerRunningResult(current);
     }
     if (current.state === 'external_running') {
       return buildExternalRunnerReusedResult(current);
     }
     if (this.portOccupiedByOther || current.portOccupiedByOther) {
       const conflict = buildRunnerPortConflictResult(current);
-      this.lastError = conflict.message ?? null;
+      this.setLastError(conflict.message ?? null);
       return conflict;
     }
     if (isRunnerSupervisedByHost()) {
@@ -448,9 +451,8 @@ export class AgentHubRunnerSidecarManager {
         refreshStatus: () => this.getStatus(true),
         isCancelled: () => this.isStartCancelled(gen),
         onCancelled: () => this.abortCancelledStart(),
-        onLastError: (msg) => {
-          this.lastError = msg;
-        },
+        onLastError: (msg) => this.setLastError(msg),
+        onTimeout: () => this.reapManagedChild(),
       });
     }
     if (this.isManagedAlive()) {
@@ -459,7 +461,7 @@ export class AgentHubRunnerSidecarManager {
     }
     if (!current.binaryPath) {
       const msg = '未在本机找到 osmat-runner 可执行文件。请将其放在 ~/.Osmat/runner/、系统 PATH 或通过 OSMAT_RUNNER_BIN 指定路径。';
-      this.lastError = msg;
+      this.setLastError(msg);
       return { ok: false, statusCode: 503, status: { ...current, lastError: msg }, error: 'RUNNER_BINARY_NOT_FOUND', message: msg };
     }
 
@@ -483,9 +485,15 @@ export class AgentHubRunnerSidecarManager {
     }
     const binLower = basename(current.binaryPath).toLowerCase();
     const isRealRunnerBin = binLower.includes('osmat-runner') || binLower.includes('agenthub-runner');
-    if (!existsSync(osmatIdentityPath) && isRealRunnerBin) {
+    const cleanBaseEnv = stripRunnerIdentityEnv(process.env);
+    let hasValidIdentity = isValidRunnerIdentityFile(osmatIdentityPath);
+    if (!hasValidIdentity && existsSync(osmatIdentityPath)) {
+      backupInvalidRunnerIdentityFile(osmatIdentityPath);
+    }
+    if (!hasValidIdentity && isRealRunnerBin) {
       try {
         execFileSync(current.binaryPath, ['device', 'init', '--identity', osmatIdentityPath], {
+          env: cleanBaseEnv,
           windowsHide: true,
           stdio: 'ignore',
           timeout: 5_000,
@@ -493,18 +501,19 @@ export class AgentHubRunnerSidecarManager {
       } catch {
         /* non-fatal: runner will fall back cleanly */
       }
+      hasValidIdentity = isValidRunnerIdentityFile(osmatIdentityPath);
     }
 
     const ws = workspaceDir?.trim() || this.defaultWorkspaceRoot;
     this.lastError = null;
     let stderrTail = '';
     const spawnEnv: NodeJS.ProcessEnv = {
-      ...process.env,
+      ...cleanBaseEnv,
       OSMAT_RUNNER_HOME: this.osmatRunnerDir,
       OSMAT_EMBEDDED_RUNNER: '1',
       ...(process.platform === 'win32' ? { OSMAT_CONTROL_MCP: controlMcpEntry(), NODE_BINARY: process.execPath } : {}),
       AGENTHUB_NO_TRAY: 'true',
-      ...(existsSync(osmatIdentityPath) ? { AGENT_PLATFORM_IDENTITY: osmatIdentityPath } : {}),
+      ...(hasValidIdentity ? { AGENT_PLATFORM_IDENTITY: osmatIdentityPath } : {}),
     };
     const spawnArgs = [
       'web', '--port', String(this.port), '--open-browser', 'false',
@@ -522,12 +531,12 @@ export class AgentHubRunnerSidecarManager {
       if (stderrTail.length < 2048) stderrTail += chunk.toString('utf8');
     });
     child.once('error', (err) => {
-      this.lastError = err.message;
+      this.setLastError(err.message);
       if (this.managedChild === child) this.managedChild = null;
     });
     child.once('exit', (code) => {
       if (code && code !== 0 && !this.intentionallyReaped.has(child)) {
-        this.lastError = stderrTail.trim() || `osmat-runner exited with code ${code}`;
+        this.setLastError(stderrTail.trim() || `osmat-runner exited with code ${code}`);
       }
       if (this.managedChild === child) this.managedChild = null;
     });
@@ -557,28 +566,21 @@ export class AgentHubRunnerSidecarManager {
     await this.reapManagedChild(child);
     const finalStatus = await this.getStatus(true);
     const errMsg = this.lastError || stderrTail.trim() || 'agenthub-runner 启动后未在预期时间内就绪';
-    this.lastError = errMsg;
+    this.setLastError(errMsg);
     return buildRunnerStartFailedResult(finalStatus, errMsg);
   }
 
   public async stop(): Promise<RunnerActionResult> {
     this.lifecycleGen += 1;
-    const hadManaged = this.isManagedAlive() || Boolean(this.startInFlight);
-    await this.reapManagedChild();
+    let reapedManaged = await this.reapManagedChild();
     if (this.startInFlight) {
       await this.startInFlight.catch(() => undefined);
-      await this.reapManagedChild();
+      reapedManaged = (await this.reapManagedChild()) || reapedManaged;
     }
-    if (!hadManaged) {
+    if (!reapedManaged) {
       const current = await this.getStatus(true);
       if (current.state === 'external_running') {
-        return {
-          ok: false,
-          statusCode: 409,
-          status: current,
-          error: 'EXTERNAL_RUNNER_PROTECTED',
-          message: '当前运行的 Runner 由外部独立启动，Osmat 不会强行终止非自身托管进程。',
-        };
+        return buildExternalRunnerProtectedResult(current);
       }
       return { ok: true, statusCode: 200, status: current, message: '本机托管 Runner 未在运行' };
     }
@@ -669,7 +671,7 @@ export class AgentHubRunnerSidecarManager {
     if (!current.running) {
       if (this.portOccupiedByOther || current.portOccupiedByOther) {
         const conflict = buildRunnerPortConflictResult(current);
-        this.lastError = conflict.message ?? null;
+        this.setLastError(conflict.message ?? null);
         return conflict;
       }
       if (isRunnerSupervisedByHost()) {
@@ -681,7 +683,7 @@ export class AgentHubRunnerSidecarManager {
         if (!current.running) {
           if (this.portOccupiedByOther || current.portOccupiedByOther) {
             const conflict = buildRunnerPortConflictResult(current);
-            this.lastError = conflict.message ?? null;
+            this.setLastError(conflict.message ?? null);
             return conflict;
           }
           return buildHostSupervisedNotRunningResult(current);

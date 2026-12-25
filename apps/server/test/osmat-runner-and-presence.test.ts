@@ -9,6 +9,7 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { liveCodexEndpoint } from '../src/osmat-home.js';
+import { makeSyntheticRunnerIdentity } from './helpers/synthetic-identity.js';
 import {
   AgentHubRunnerSidecarManager,
   FcmPushService,
@@ -325,7 +326,8 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
     const osmatRunnerDir = join(osmatHome, 'runner');
     const legacyDir = join(root, '.agenthub');
     mkdirSync(legacyDir, { recursive: true });
-    writeFileSync(join(legacyDir, 'identity.json'), JSON.stringify({ device_id: 'dev-unified-777' }), 'utf8');
+    const legacyIdentity = makeSyntheticRunnerIdentity();
+    writeFileSync(join(legacyDir, 'identity.json'), JSON.stringify(legacyIdentity), 'utf8');
     writeFileSync(join(legacyDir, 'device.json'), JSON.stringify({ device_name: 'demo-pc' }), 'utf8');
     writeFileSync(join(legacyDir, 'binding.json'), JSON.stringify({ gateway: 'https://platform.example.com' }), 'utf8');
     writeFileSync(join(legacyDir, 'local-web.token'), 'tok-live-999\n', 'utf8');
@@ -383,7 +385,7 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
       expect(started.status.state).toBe('managed_running');
       expect(started.status.unifiedHomeActive).toBe(true);
       expect(started.status.configSource).toBe('osmat-home');
-      expect(started.status.deviceId).toBe('dev-unified-777');
+      expect(started.status.deviceId).toBe(legacyIdentity.device_id);
       expect(started.status.remoteConnected).toBe(true);
       expect(started.status.remoteTransport).toBe('tailnet');
       expect(started.status.hostGeneration).toBe('gen-unified-1');
