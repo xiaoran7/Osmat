@@ -12,6 +12,7 @@
 | **Oh My OpenAgent** | `code-yeongyu/oh-my-openagent` | SUL-1.0 | **严格净室独立重实现**：仅提炼 `LINE#HASH|` 行锚、先读后写锁、3 次重复熔断、Todo 停滞守卫、Claim-Receipt 验真与前沿 DAG 状态机规律 |
 | **ClawMobile** | `ClawMobile/ClawMobile` | MIT | `/v1/runs` 任务信封、`dump_id` 紧凑树检索、Trace Induction 快路径编译，并根治其 5 项生产缺口 |
 | **Hermes Mobile** | `hermes-mobile v0.1.29` (Tanner) | MIT | 继承真机验证的 Shizuku 虚拟副屏、StrongBox EC P-256、`MediaSession` 与 `VoiceInteractionService`；废弃 `+30.14 MB` Chaquopy Python |
+| **Alma** | `yetone/alma`（调研提交 `9ff5db52`） | MIT | 独立实现压缩后保留用户规则与标识符、断流有限续跑、预告未执行提醒与子任务报告轮次；不引入其 MyGo 界面、中继与"禁止内置工具"约束 |
 
 ---
 
