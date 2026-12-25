@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Android Edge Magpie 载荷归一化与网关客户端与 Node 端的三项语义漂移（`MagpiePayloadNormalizer.kt`、`MagpieCloudGatewayClient.kt`、`LoopbackMagpieRoutes.kt`）：缺失的用量指标（含汇总、时间窗序列与分桶）改为保留 `null`（同时保留显式 `0`、补读 `costUsd`、空时间窗继续返回 `0` 并按 `totalTokens ?: -1.0` 排序）；为 `/v1/magpie/statusline?format=json` 在 `/statusline`、`/probe` 与 `/dashboard` 开启非 HTML `text/*` 纯文本放行并通过共享 `normalizeStatuslinePayload` 归一化为 `{ ok, text, compact }`（HTML 错误页仍返回 `502 MAGPIE_INVALID_RESPONSE`）；`buildDashboardSnapshot` 的 `anyOk` 补齐 `accounts`、`concurrency` 与 `trace` 全部 10 个端点；MCP `tools/list` 与 `tools/call` 改为按非空 `error` 字段门控并经 `extractMcpRpcError` 提取 `error.message`/`error.error`/兜底文案统一返回 `502 MCP_RPC_ERROR`，并补充 JVM 单元与本地 HTTP 回归测试。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
