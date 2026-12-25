@@ -197,8 +197,66 @@ pub(crate) fn prune_recent_bmp_captures(captures_dir: &Path, keep_path: Option<&
     }
 }
 
+#[cfg(any(windows, test))]
+const WIN32_ERROR_SUCCESS: u32 = 0;
+#[cfg(any(windows, test))]
+const WIN32_ERROR_FILE_NOT_FOUND: u32 = 2;
+
 pub fn format_launch_at_login_command(exe_path: &Path) -> String {
     format!("\"{}\" --headless-tray", exe_path.display())
+}
+
+#[cfg(any(windows, test))]
+fn decode_reg_sz_utf16(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 2 || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect();
+    if let Some(nul_pos) = units.iter().position(|&unit| unit == 0) {
+        units.truncate(nul_pos);
+    }
+    String::from_utf16(&units).ok()
+}
+
+#[cfg(any(windows, test))]
+fn parse_launch_at_login_exe(command: &str) -> Option<PathBuf> {
+    let trimmed = command.trim();
+    let rest = trimmed.strip_prefix('"')?;
+    let end_quote = rest.find('"')?;
+    let exe_str = &rest[..end_quote];
+    if exe_str.is_empty() {
+        return None;
+    }
+    if rest[end_quote + 1..].trim() != "--headless-tray" {
+        return None;
+    }
+    Some(PathBuf::from(exe_str))
+}
+
+#[cfg(any(windows, test))]
+fn is_valid_launch_at_login_entry(is_reg_sz: bool, raw_utf16: &[u8]) -> bool {
+    if !is_reg_sz {
+        return false;
+    }
+    let Some(command) = decode_reg_sz_utf16(raw_utf16) else {
+        return false;
+    };
+    let Some(exe_path) = parse_launch_at_login_exe(&command) else {
+        return false;
+    };
+    exe_path.is_file()
+}
+
+#[cfg(any(windows, test))]
+fn map_disable_registry_error(code: u32, op: &str) -> Result<bool, String> {
+    if code == WIN32_ERROR_SUCCESS || code == WIN32_ERROR_FILE_NOT_FOUND {
+        Ok(false)
+    } else {
+        Err(format!("{op} failed with Win32 error {code}"))
+    }
 }
 
 #[cfg(windows)]
@@ -215,20 +273,54 @@ pub fn get_launch_at_login() -> bool {
     let value_name = to_wide_null(RUN_REG_VALUE_NAME);
     let mut hkey = HKEY::default();
     let open_res = unsafe {
-        RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), Some(0), KEY_READ, &mut hkey)
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
     };
     if open_res.is_err() {
         return false;
     }
     let mut val_type = REG_VALUE_TYPE(0);
     let mut size: u32 = 0;
+    let size_res = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut val_type),
+            None,
+            Some(&mut size),
+        )
+    };
+    if size_res.is_err() || val_type != REG_SZ || size < 2 {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        return false;
+    }
+    let mut buf = vec![0u8; size as usize];
     let query_res = unsafe {
-        RegQueryValueExW(hkey, PCWSTR(value_name.as_ptr()), None, Some(&mut val_type), None, Some(&mut size))
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut size),
+        )
     };
     unsafe {
         let _ = RegCloseKey(hkey);
     }
-    query_res.is_ok() && size >= 4
+    if query_res.is_err() {
+        return false;
+    }
+    buf.truncate(size as usize);
+    is_valid_launch_at_login_entry(val_type == REG_SZ, &buf)
 }
 
 #[cfg(not(windows))]
@@ -239,34 +331,68 @@ pub fn get_launch_at_login() -> bool {
 #[cfg(windows)]
 pub fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, KEY_SET_VALUE,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+        KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
     };
     let subkey = to_wide_null(RUN_REG_SUBKEY);
     let value_name = to_wide_null(RUN_REG_VALUE_NAME);
     let mut hkey = HKEY::default();
-    let open_res = unsafe {
-        RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), Some(0), KEY_SET_VALUE, &mut hkey)
-    };
-    if open_res.is_err() {
-        return Err(format!("Failed to open HKCU Run key: {open_res:?}"));
-    }
-    let result = if enabled {
+    if enabled {
         let exe = env::current_exe().map_err(|e| format!("Failed to resolve current_exe: {e}"))?;
+        let open_res = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+        };
+        if open_res.is_err() {
+            return Err(format!("Failed to open or create HKCU Run key: {open_res:?}"));
+        }
         let cmd_str = format_launch_at_login_command(&exe);
         let wide = to_wide_null(&cmd_str);
         let bytes = unsafe {
-            std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * std::mem::size_of::<u16>())
+            std::slice::from_raw_parts(
+                wide.as_ptr() as *const u8,
+                wide.len() * std::mem::size_of::<u16>(),
+            )
         };
-        let res = unsafe { RegSetValueExW(hkey, PCWSTR(value_name.as_ptr()), Some(0), REG_SZ, Some(bytes)) };
-        if res.is_ok() { Ok(true) } else { Err(format!("RegSetValueExW failed: {res:?}")) }
+        let res = unsafe {
+            RegSetValueExW(hkey, PCWSTR(value_name.as_ptr()), Some(0), REG_SZ, Some(bytes))
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        if res.is_ok() {
+            Ok(true)
+        } else {
+            Err(format!("RegSetValueExW failed: {res:?}"))
+        }
     } else {
-        let _ = unsafe { RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr())) };
-        Ok(false)
-    };
-    unsafe {
-        let _ = RegCloseKey(hkey);
+        let open_res = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if open_res.is_err() {
+            return map_disable_registry_error(open_res.0, "RegOpenKeyExW");
+        }
+        let del_res = unsafe { RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr())) };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        map_disable_registry_error(del_res.0, "RegDeleteValueW")
     }
-    result
 }
 
 #[cfg(not(windows))]
@@ -329,5 +455,62 @@ mod tests {
         assert!(non_bmp.is_file(), "Non-bmp file must not be deleted");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn encode_utf16_le_nul(s: &str) -> Vec<u8> {
+        s.encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn launch_at_login_command_parsing_and_file_existence_check() {
+        let dir = env::temp_dir().join(format!("osmat-autostart-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let existing_exe = dir.join("osmat desktop.exe");
+        fs::write(&existing_exe, b"MZ").expect("write dummy exe");
+        let missing_exe = dir.join("removed.exe");
+
+        let valid_cmd = format_launch_at_login_command(&existing_exe);
+        assert_eq!(parse_launch_at_login_exe(&valid_cmd), Some(existing_exe.clone()));
+        assert!(is_valid_launch_at_login_entry(true, &encode_utf16_le_nul(&valid_cmd)));
+        // Non-REG_SZ type must be rejected even when the binary exists.
+        assert!(!is_valid_launch_at_login_entry(false, &encode_utf16_le_nul(&valid_cmd)));
+
+        // Relocated or deleted portable binary must report disabled.
+        let missing_cmd = format_launch_at_login_command(&missing_exe);
+        assert_eq!(parse_launch_at_login_exe(&missing_cmd), Some(missing_exe));
+        assert!(!is_valid_launch_at_login_entry(true, &encode_utf16_le_nul(&missing_cmd)));
+
+        // Malformed commands and invalid UTF-16 byte lengths must be rejected.
+        for bad in [
+            "",
+            "\"\" --headless-tray",
+            "C:\\Osmat\\osmat-desktop.exe --headless-tray",
+            "\"C:\\Osmat\\osmat-desktop.exe\"",
+            "\"C:\\Osmat\\osmat-desktop.exe\" --other",
+        ] {
+            assert_eq!(parse_launch_at_login_exe(bad), None, "should reject {bad:?}");
+        }
+        assert!(!is_valid_launch_at_login_entry(true, &[0u8; 3]));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disable_launch_at_login_maps_success_and_not_found_to_ok_and_propagates_real_errors() {
+        assert_eq!(
+            map_disable_registry_error(WIN32_ERROR_SUCCESS, "RegDeleteValueW"),
+            Ok(false)
+        );
+        assert_eq!(
+            map_disable_registry_error(WIN32_ERROR_FILE_NOT_FOUND, "RegDeleteValueW"),
+            Ok(false)
+        );
+        let access_denied = map_disable_registry_error(5, "RegDeleteValueW");
+        assert!(access_denied.is_err());
+        assert!(access_denied.unwrap_err().contains("5"));
     }
 }

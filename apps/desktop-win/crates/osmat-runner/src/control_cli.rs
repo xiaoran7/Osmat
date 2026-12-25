@@ -52,6 +52,43 @@ pub fn manage(action: &str) -> io::Result<State> {
     apply(action, &codex.join("config.toml"), &root, install)
 }
 
+#[cfg(any(windows, test))]
+fn normalize_windows_path(path: &Path) -> String {
+    let mut normalized = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    while normalized.len() > 3 && normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    normalized
+}
+
+#[cfg(any(windows, test))]
+fn paths_match_windows(a: &Path, b: &Path) -> bool {
+    normalize_windows_path(a) == normalize_windows_path(b)
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        paths_match_windows(a, b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn is_cli_runtime_name(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        name.get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("cli-"))
+    }
+    #[cfg(not(windows))]
+    {
+        name.starts_with("cli-")
+    }
+}
+
 fn registration(doc: &DocumentMut, root: &Path) -> (State, Option<PathBuf>) {
     let Some(server) = doc.get("mcp_servers").and_then(|servers| servers.get(NAME)) else {
         return (State::Absent, None);
@@ -66,16 +103,20 @@ fn registration(doc: &DocumentMut, root: &Path) -> (State, Option<PathBuf>) {
     let Some(args) = server.get("args").and_then(Item::as_array) else {
         return external;
     };
-    let legacy = dir == root;
-    let managed = dir.parent() == Some(root)
+    let legacy = paths_match(dir, root);
+    let managed = dir.parent().is_some_and(|parent| paths_match(parent, root))
         && dir
             .file_name()
-            .is_some_and(|s| s.to_string_lossy().starts_with("cli-"));
+            .is_some_and(|s| is_cli_runtime_name(&s.to_string_lossy()));
     if !(managed || legacy)
-        || command != dir.join("node.exe")
+        || !paths_match(command, &dir.join("node.exe"))
         || server.get("url").is_some()
         || args.len() != 1
-        || args.get(0).and_then(|v| v.as_str()).map(Path::new) != Some(&dir.join(ENTRY))
+        || !args
+            .get(0)
+            .and_then(|v| v.as_str())
+            .map(Path::new)
+            .is_some_and(|entry| paths_match(entry, &dir.join(ENTRY)))
     {
         return external;
     }
@@ -191,9 +232,19 @@ fn apply(action: &str, path: &Path, root: &Path, install: &Path) -> io::Result<S
     let (state, previous) = registration(&doc, root);
     let runtime = match action {
         "status" => return Ok(state),
+        "update" if state == State::Ready => {
+            sweep_unused_runtimes(root, previous.as_deref());
+            return Ok(state);
+        }
         "update" if !matches!(state, State::Outdated | State::Incomplete) => return Ok(state),
-        "enable" if state == State::Ready => return Ok(state),
-        "remove" if state == State::Absent => return Ok(state),
+        "enable" if state == State::Ready => {
+            sweep_unused_runtimes(root, previous.as_deref());
+            return Ok(state);
+        }
+        "remove" if state == State::Absent => {
+            sweep_unused_runtimes(root, None);
+            return Ok(state);
+        }
         _ if state == State::External => {
             return Err(io::Error::other("同名 MCP 服务由其他配置管理"))
         }
@@ -222,14 +273,45 @@ fn apply(action: &str, path: &Path, root: &Path, install: &Path) -> io::Result<S
         return Err(io::Error::other("Codex 配置已变化，请重新检测"));
     }
     file.persist(path).map_err(|err| err.error)?;
-    if let Some(runtime) = runtime {
-        let _ = runtime.keep();
-    }
-    // A running Windows CLI holds node.exe open. Keep its entire runtime in that case.
-    if let Some(dir) = previous.filter(|p| p != root && p.join("osmat-version").is_file()) {
-        remove_unused_runtime(root, &dir);
-    }
+    let active = runtime.map(|rt| rt.keep());
+    // Sweep orphaned cli-* runtimes except the active one; skip any runtime whose node.exe is locked.
+    sweep_unused_runtimes(root, active.as_deref());
     Ok(registration(&doc, root).0)
+}
+
+fn sweep_unused_runtimes(root: &Path, active: Option<&Path>) {
+    let Ok(canonical_root) = root.canonicalize() else {
+        return;
+    };
+    let canonical_active = match active {
+        Some(path) => match path.canonicalize() {
+            Ok(canonical) => Some(canonical),
+            Err(_) => return,
+        },
+        None => None,
+    };
+    let Ok(entries) = fs::read_dir(&canonical_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() {
+            continue;
+        }
+        if !is_cli_runtime_name(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        let path = entry.path();
+        if canonical_active
+            .as_deref()
+            .is_some_and(|active_dir| paths_match(&path, active_dir))
+        {
+            continue;
+        }
+        remove_unused_runtime(&canonical_root, &path);
+    }
 }
 
 fn remove_unused_runtime(root: &Path, dir: &Path) {
@@ -238,8 +320,19 @@ fn remove_unused_runtime(root: &Path, dir: &Path) {
     else {
         return;
     };
-    if path == root.join(name) && fs::remove_file(path.join("node.exe")).is_ok() {
-        let _ = fs::remove_dir_all(path);
+    if !paths_match(&path, &root.join(name)) {
+        return;
+    }
+    match fs::remove_file(path.join("node.exe")) {
+        Ok(()) => {
+            let _ = fs::remove_dir_all(path);
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let _ = fs::remove_dir_all(path);
+        }
+        Err(_) => {
+            // A running Windows CLI holds node.exe open. Keep its entire runtime in that case.
+        }
     }
 }
 
@@ -350,5 +443,87 @@ mod tests {
         assert!(run("enable").is_err());
         assert_eq!(read_config(&path).unwrap(), "# preserved\n");
         assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn windows_path_matching_is_case_insensitive_and_normalizes_separators() {
+        assert!(paths_match_windows(
+            Path::new(r"C:\Users\Alice\.Osmat\control\cli-abc\node.exe"),
+            Path::new(r"c:\users\alice\.osmat\control\CLI-ABC\NODE.EXE"),
+        ));
+        assert!(paths_match_windows(
+            Path::new(r"C:/Users/Alice/.Osmat/control/cli-abc/osmat-control.mjs"),
+            Path::new(r"c:\Users\Alice\.Osmat\control\cli-abc\OSMAT-CONTROL.MJS"),
+        ));
+        assert!(paths_match_windows(
+            Path::new(r"C:\Users\Alice\.Osmat\control\"),
+            Path::new(r"c:\users\alice\.osmat\control"),
+        ));
+        assert!(!paths_match_windows(
+            Path::new(r"C:\Users\Alice\.Osmat\control\cli-abc\node.exe"),
+            Path::new(r"D:\Other\control\cli-abc\node.exe"),
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registration_classifies_windows_path_casing_variants_as_managed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("control");
+        let path = temp.path().join("config.toml");
+        make_bundle(temp.path(), true);
+        assert_eq!(apply("enable", &path, &root, temp.path()).unwrap(), State::Ready);
+
+        let mut doc = read_config(&path).unwrap().parse::<DocumentMut>().unwrap();
+        let active_dir = registration(&doc, &root).1.unwrap();
+        let upper_command = active_dir
+            .join("NODE.EXE")
+            .to_string_lossy()
+            .to_uppercase();
+        let lower_entry = active_dir
+            .join(ENTRY)
+            .to_string_lossy()
+            .to_lowercase();
+        doc["mcp_servers"][NAME]["command"] = value(upper_command);
+        doc["mcp_servers"][NAME]["args"] = value(Array::from_iter([lower_entry]));
+        assert_eq!(registration(&doc, &root).0, State::Ready);
+    }
+
+    #[test]
+    fn apply_sweeps_orphaned_cli_dirs_including_missing_node_exe_without_touching_status() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("control");
+        let path = temp.path().join("config.toml");
+        make_bundle(temp.path(), true);
+
+        assert_eq!(apply("enable", &path, &root, temp.path()).unwrap(), State::Ready);
+        let doc = read_config(&path).unwrap().parse::<DocumentMut>().unwrap();
+        let active = registration(&doc, &root).1.unwrap();
+
+        // Create two orphaned cli-* directories: one with node.exe and one missing node.exe,
+        // plus an unrelated directory that must never be deleted.
+        let orphan_with_node = root.join("cli-orphan-with-node");
+        fs::create_dir_all(&orphan_with_node).unwrap();
+        fs::write(orphan_with_node.join("node.exe"), b"node").unwrap();
+        fs::write(orphan_with_node.join("stale.txt"), b"stale").unwrap();
+
+        let orphan_missing_node = root.join("cli-orphan-missing-node");
+        fs::create_dir_all(&orphan_missing_node).unwrap();
+        fs::write(orphan_missing_node.join("leftover.txt"), b"leftover").unwrap();
+
+        let unrelated = root.join("keep-user-dir");
+        fs::create_dir_all(&unrelated).unwrap();
+
+        // Read-only status must not perform cleanup scans.
+        assert_eq!(apply("status", &path, &root, temp.path()).unwrap(), State::Ready);
+        assert!(orphan_with_node.exists());
+        assert!(orphan_missing_node.exists());
+
+        // Mutating/maintenance apply sweeps all orphaned cli-* dirs while keeping active and unrelated.
+        assert_eq!(apply("update", &path, &root, temp.path()).unwrap(), State::Ready);
+        assert!(active.exists());
+        assert!(unrelated.exists());
+        assert!(!orphan_with_node.exists());
+        assert!(!orphan_missing_node.exists());
     }
 }

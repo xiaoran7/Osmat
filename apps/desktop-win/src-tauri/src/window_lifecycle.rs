@@ -37,6 +37,36 @@ pub fn take_pending_activate_focus() -> bool {
     PENDING_ACTIVATE_FOCUS.swap(false, Ordering::SeqCst)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitRequestedAction {
+    PreventExit,
+    RunCleanupAndAllowExit,
+    AllowExit,
+}
+
+/// Evaluates whether `RunEvent::ExitRequested` should prevent exit while background
+/// quit teardown is still running, run synchronous fallback cleanup, or allow exit.
+pub fn decide_exit_requested(
+    quit_requested: &AtomicBool,
+    cleanup_started: &AtomicBool,
+    cleanup_done: &AtomicBool,
+) -> ExitRequestedAction {
+    if !quit_requested.load(Ordering::SeqCst) {
+        return ExitRequestedAction::PreventExit;
+    }
+    if cleanup_done.load(Ordering::SeqCst) {
+        return ExitRequestedAction::AllowExit;
+    }
+    if !cleanup_started.swap(true, Ordering::SeqCst) {
+        return ExitRequestedAction::RunCleanupAndAllowExit;
+    }
+    if cleanup_done.load(Ordering::SeqCst) {
+        ExitRequestedAction::AllowExit
+    } else {
+        ExitRequestedAction::PreventExit
+    }
+}
+
 pub fn write_recovery_crash_log(reason: &str) {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -303,5 +333,54 @@ mod tests {
         assert!(is_ui_thread());
         let worker_saw_ui = thread::spawn(is_ui_thread).join().expect("worker thread");
         assert!(!worker_saw_ui);
+    }
+
+    #[test]
+    fn exit_requested_prevents_exit_until_quit_cleanup_done_and_allows_after() {
+        let quit_requested = AtomicBool::new(false);
+        let cleanup_started = AtomicBool::new(false);
+        let cleanup_done = AtomicBool::new(false);
+
+        // Close-to-tray window destroy without app quit must prevent exit.
+        assert_eq!(
+            decide_exit_requested(&quit_requested, &cleanup_started, &cleanup_done),
+            ExitRequestedAction::PreventExit
+        );
+        assert!(!cleanup_started.load(Ordering::SeqCst));
+
+        // Background quit teardown in flight (e.g. win.destroy() inside release_main_webview)
+        // must prevent premature exit until QUIT_CLEANUP_DONE becomes true.
+        quit_requested.store(true, Ordering::SeqCst);
+        cleanup_started.store(true, Ordering::SeqCst);
+        assert_eq!(
+            decide_exit_requested(&quit_requested, &cleanup_started, &cleanup_done),
+            ExitRequestedAction::PreventExit
+        );
+
+        // Once background teardown completes and sets QUIT_CLEANUP_DONE, exit is allowed.
+        cleanup_done.store(true, Ordering::SeqCst);
+        assert_eq!(
+            decide_exit_requested(&quit_requested, &cleanup_started, &cleanup_done),
+            ExitRequestedAction::AllowExit
+        );
+    }
+
+    #[test]
+    fn exit_requested_runs_synchronous_cleanup_when_quit_requested_without_worker() {
+        let quit_requested = AtomicBool::new(true);
+        let cleanup_started = AtomicBool::new(false);
+        let cleanup_done = AtomicBool::new(false);
+
+        assert_eq!(
+            decide_exit_requested(&quit_requested, &cleanup_started, &cleanup_done),
+            ExitRequestedAction::RunCleanupAndAllowExit
+        );
+        assert!(cleanup_started.load(Ordering::SeqCst));
+
+        // A second ExitRequested while synchronous cleanup has not finished still blocks exit.
+        assert_eq!(
+            decide_exit_requested(&quit_requested, &cleanup_started, &cleanup_done),
+            ExitRequestedAction::PreventExit
+        );
     }
 }

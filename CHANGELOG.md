@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-25 · 加固 Windows 退出门控、开机自启校验与控制 CLI 清理
+
+- **退出清理门控**：`apps/desktop-win/src-tauri/src/lib.rs` 新增 `QUIT_CLEANUP_DONE` 原子门控并与 `window_lifecycle::decide_exit_requested` 协同，确保 `release_main_webview` 触发 `win.destroy()` 后 `RunEvent::ExitRequested` 持续拦截提前退出，直到注销电源监听、停止 `osmat-runner` 与本地 Hub 优雅停机完成后再退出进程。
+- **开机自启注册表校验**：`apps/desktop-win/src-tauri/src/desktop_actions.rs` 的 `get_launch_at_login` 改为读取并解码 `REG_SZ` UTF-16 命令、校验格式与可执行文件在磁盘上真实存在；`set_launch_at_login` 启用时改用 `RegCreateKeyExW` 自动创建缺失的 `HKCU\...\Run` 子键，关闭时仅对成功或 `ERROR_FILE_NOT_FOUND` 返回 `Ok(false)`，其余注册表错误如实上抛。
+- **控制 CLI 路径大小写与孤儿目录清理**：`apps/desktop-win/crates/osmat-runner/src/control_cli.rs` 在 Windows 上按大小写不敏感与分隔符归一化匹配 `root`/`dir`/`command`/`args[0]`，避免误将 Osmat 自管 MCP 项判为 `External`；`apply` 改为清扫除当前活跃目录外的所有孤儿 `cli-*` 运行目录，并在 `node.exe` 已缺失（`NotFound`）时继续回收目录，同时保留被运行中进程锁定的 `node.exe` 目录与只读 `status` 零清扫边界。
+
 ### 2026-12-25 · 同步 AgentHub 2.8.81
 
 - `vendor/agenthub` 升级到上游 `65c675a6`（`2.8.81`）：随包 Runner 新增 Windows 桌面 H.264 推流（DXGI 截屏、码率与分辨率自适应、输入执行回执），配合新版网关后远程操控不再逐帧拉取 JPEG；同时带入上游 `2.8.80`、`2.8.81` 的会话与状态修复，以及单窗口截图卡住时无法松键或断开、重发冲突命令拒绝回执时断线的修复。Osmat 独有的 Codex 控制注入、命令输出合并和会话分段识别均保留。
