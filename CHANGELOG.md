@@ -18,6 +18,8 @@
 - 拒绝上传 `AppData` 下的 gcloud、GitHub CLI、Windows 凭据，以及 Chrome、Edge、Firefox 等浏览器的用户数据。
 - `osmat_control.rs` 是 Osmat 在 `vendor/agenthub` 内的专有文件，上游没有；`agenthub-compat.json` 只更新校验值，上游提交不变。
 
+- 修复远端会话接管迁移、悬停预热合并与在途预载采纳中的三处状态一致性缺陷（`agentHubPreload.ts`、`agentHubHistory.ts`、`useAgentHubStore.ts`）：`rewriteMigratedEvent` 对 `cursor !== 0` 的迁移事件统一克隆置零并在 `migrateCachedRemoteSessionEvents` 清空目标条目的 `bindingSnapshot`，避免源会话高游标污染合并记录并保持后续轮询的快速路径跳过；`createRemotePreloader.load()` 在 `inFlight.has(key)` 命中在途 `warm()` 时无条件置位 `refreshPending`，不再丢弃非补洞指纹变更刷新；`fetchAndCommit` 在请求前捕获客户端 `detailRequestedAt` 并持久化 `bindingSnapshot`，经抽离至 `agentHubHistory.ts` 的纯函数 `resolvePreloadedAdoption` 按 `resolveEffectiveBindingStateAtMs(currentSession) <= requestedAt` 围栏校验后于 `waitInFlight` 早退前调用 `applyBindings` 即时同步会话状态，补充回归测试（`apps/web/test/remote-preload-migration.test.ts`）。
+
 ### 2026-12-25 · 工作区记忆与手机梦游
 
 - 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。
