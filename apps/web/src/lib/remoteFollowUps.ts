@@ -3,7 +3,7 @@ import type { RemoteTranscriptItem } from './agenthubRemoteFold';
 import { isCodexInterruptContext } from './codexTranscript';
 
 export function commandPrompt(record: RemoteCommandRecord) {
-  const action = record.command?.command;
+  const action = record?.command?.command;
   return action?.action === 'send_prompt' ? action : action?.action === 'connect' ? action.initial_prompt : undefined;
 }
 
@@ -20,7 +20,7 @@ export function interruptedTurnIds(event: RemoteEvent['payload']['event']): stri
 }
 
 export function acceptedTurnPrompt(commands: readonly RemoteCommandRecord[], hub: string, turnId: string): RemoteTranscriptItem | undefined {
-  const accepted = commands.find(record => record.command.hub_session_id === hub &&
+  const accepted = commands.find(record => record?.command?.hub_session_id === hub &&
     record.receipt?.status === 'accepted' && record.receipt.result?.turn?.id === turnId);
   if (!accepted) return;
   const prompt = commandPrompt(accepted);
@@ -42,11 +42,11 @@ export function sameTranscriptImages(left?: MessageImage[], right?: MessageImage
 }
 
 export function replayUserSlots(commands: readonly RemoteCommandRecord[]) {
-  const originalsById = new Set(commands.filter(({ command, receipt }) => receipt?.status === 'accepted' &&
-    (command.command?.action === 'connect' || (command.command?.action === 'send_prompt' && !('expected_turn_id' in command.command))))
+  const originalsById = new Set(commands.filter((record) => record?.command && record.receipt?.status === 'accepted' &&
+    (record.command.command?.action === 'connect' || (record.command.command?.action === 'send_prompt' && !('expected_turn_id' in record.command.command))))
     .map(({ command }) => command.client_cmd_id));
-  const followUps = new Set(commands.filter(({ command }) =>
-    command?.command?.action === 'send_prompt' && 'expected_turn_id' in command.command,
+  const followUps = new Set(commands.filter((record) =>
+    record?.command?.command?.action === 'send_prompt' && 'expected_turn_id' in record.command.command,
   ).map(({ command }) => command.client_cmd_id));
   const originals = new Map<string, { position: number; synthetic: boolean }>();
   const messages = new Map<string, number>();
@@ -67,13 +67,14 @@ export function replayUserSlots(commands: readonly RemoteCommandRecord[]) {
 }
 
 export function commandsForTranscript(events: RemoteEvent[], commands: readonly RemoteCommandRecord[]) {
+  const valid = commands.filter((record): record is RemoteCommandRecord => Boolean(record?.command?.command));
   const steered = new Set<string>();
-  for (const { command, receipt } of commands) {
+  for (const { command, receipt } of valid) {
     const action = command.command;
     if (action.action === 'send_prompt' && 'expected_turn_id' in action &&
       typeof action.expected_turn_id === 'string' && receipt?.status === 'accepted') steered.add(action.expected_turn_id);
   }
-  if (!steered.size) return [...commands];
+  if (!steered.size) return valid;
   const nativeUsers = new Map<string, Set<string>>();
   for (const { payload } of events) {
     const params = payload.event?.raw?.params;
@@ -84,7 +85,7 @@ export function commandsForTranscript(events: RemoteEvent[], commands: readonly 
     ids.add(item.id);
     nativeUsers.set(params.turnId, ids);
   }
-  return commands.filter(({ command, receipt }) => {
+  return valid.filter(({ command, receipt }) => {
     const action = command.command;
     if (action.action !== 'send_prompt' || receipt?.status !== 'accepted') return true;
     if ('expected_turn_id' in action) return false;

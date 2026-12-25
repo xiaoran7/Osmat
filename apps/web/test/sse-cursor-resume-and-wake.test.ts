@@ -589,10 +589,10 @@ describe('Stale summary invalidation and wake freshness re-hydration', () => {
     for (const fn of winListeners.get('focus') ?? []) fn({ type: 'focus' } as Event);
     await flush();
     expect(hubReattach).toHaveBeenCalledWith('hub-1');
-    expect(hubSessionsRef.current[0]?.entries).toEqual([]);
+    expect(hubSessionsRef.current[0]?.entries).toEqual([e1]);
     expect(hubLoadHistory).toHaveBeenCalledWith('hub-1');
 
-    // online bypasses 1s throttle and reloads when entries remain empty
+    // online bypasses 1s throttle and reloads while activeLeafId is still missing from preserved entries
     for (const fn of winListeners.get('online') ?? []) fn({ type: 'online' } as Event);
     await flush();
     expect(hubLoadHistory).toHaveBeenCalledTimes(2);
@@ -647,7 +647,7 @@ describe('Stale summary invalidation and wake freshness re-hydration', () => {
     for (const fn of docListeners.get('visibilitychange') ?? []) fn({ type: 'visibilitychange' } as Event);
     await flush();
     expect(androidReattach).toHaveBeenCalledWith('and-1');
-    expect(androidSessionsRef.current[0]?.entries).toEqual([]);
+    expect(androidSessionsRef.current[0]?.entries).toEqual([e1]);
     expect(androidLoadHistory).toHaveBeenCalledWith('and-1');
     disposeAndroid();
   });

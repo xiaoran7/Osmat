@@ -304,8 +304,46 @@ export async function fetchPlatformDevices(signal?: AbortSignal): Promise<Platfo
   return Array.isArray(body.devices) ? body.devices : [];
 }
 
-export async function createPlatformDeviceBinding(): Promise<{ binding_code: string; expires_at: string }> {
-  return postJson<{ binding_code: string; expires_at: string }>('/v1/device-bindings', {});
+export interface PlatformDeviceBinding {
+  binding_code: string;
+  expires_at: string;
+  ttlMs: number | null;
+}
+
+interface RawPlatformDeviceBinding {
+  binding_code: string;
+  expires_at: string;
+  expires_in_seconds?: unknown;
+  ttl_seconds?: unknown;
+}
+
+function resolveBindingTtlMs(body: RawPlatformDeviceBinding, dateHeader: string | null): number | null {
+  for (const seconds of [body.expires_in_seconds, body.ttl_seconds]) {
+    if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0) {
+      return Math.round(seconds * 1000);
+    }
+  }
+  const expiresMs = Date.parse(body.expires_at);
+  const serverNowMs = dateHeader ? Date.parse(dateHeader) : Number.NaN;
+  if (Number.isFinite(expiresMs) && Number.isFinite(serverNowMs)) {
+    return Math.max(0, expiresMs - serverNowMs);
+  }
+  return null;
+}
+
+export async function createPlatformDeviceBinding(): Promise<PlatformDeviceBinding> {
+  const res = await platformFetch('/v1/device-bindings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({}),
+  });
+  if (!res.ok) throw await toError(res);
+  const body = (await res.json()) as RawPlatformDeviceBinding;
+  return {
+    binding_code: body.binding_code,
+    expires_at: body.expires_at,
+    ttlMs: resolveBindingTtlMs(body, res.headers.get('date')),
+  };
 }
 
 export async function revokePlatformDevice(deviceId: string): Promise<void> {
