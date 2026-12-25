@@ -445,6 +445,9 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     activeRunSettledRef, deletedSessionIdsRef,
   ]);
 
+  // Active-run queries overlap; a snapshot older than the last applied one, or than a local decision, is stale.
+  const approvalSnapshotRef = useRef({ issued: 0, settled: new Map<string, number>() });
+
   const reattachActiveSessionRun = useCallback(async (sessionId: string): Promise<boolean> => {
     const cleanId = sessionId.trim();
     if (!cleanId || (connectionMode !== 'server-hub' && connectionMode !== 'android-standalone')) return false;
@@ -453,6 +456,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     const anotherRunBusy = Boolean(streamingRunRef.current || startingRunRef.current);
     const entryEpoch = runEpochRef.current;
     const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
+    const snapshots = approvalSnapshotRef.current;
+    const snapshotId = ++snapshots.issued;
     let activeRuns: ActiveRunDescriptor[];
     try {
       activeRuns = await fetchActiveProductRuns(base, cleanId, true);
@@ -460,6 +465,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       return false;
     }
     if (runEpochRef.current !== entryEpoch || deletedSessionIdsRef.current.has(cleanId)) return false;
+    if (snapshotId < (snapshots.settled.get(cleanId) ?? 0)) return false;
+    snapshots.settled.set(cleanId, snapshotId);
     const live = activeRuns.find((r) => r.sessionId === cleanId && !r.finished);
     if (!live) {
       clearSessionApproval(cleanId);
@@ -669,6 +676,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         { sessionId: cur.sessionId, runId: cur.runId },
       ).catch(() => ({ ok: false, status: 0 }));
       const clear = res.ok || res.status === 404 || res.status === 409;
+      if (clear && cur.sessionId) approvalSnapshotRef.current.settled.set(cur.sessionId, ++approvalSnapshotRef.current.issued);
       setPendingApprovals((prev) => (clear ? removeNativeApprovalById(prev, cur.id) : markNativeApprovalFailed(prev, cur.id)));
     } finally {
       submittingApprovalIdsRef.current.delete(cur.id);

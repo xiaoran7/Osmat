@@ -230,6 +230,66 @@ describe('concurrent native reattach hydration and targeted approval resolution'
     expect(listNativeApprovals(approvalMap)).toEqual([]);
   });
 
+  it.each(['a newer response', 'a local decision'])('ignores a late active-run response superseded by %s', async (supersededBy) => {
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    const queries: Array<(res: Response) => void> = [];
+    await activateServerHubMode(async (input) => {
+      const url = String(input);
+      if (url.includes('/v1/runs/active')) return new Promise<Response>((resolve) => { queries.push(resolve); });
+      if (url.includes('/v1/product/bootstrap')) return json({ ok: true, sessions: [], models: [], settings: {} });
+      if (url.includes('/v1/approvals')) return json({ ok: true });
+      return new Response('{}', { status: 404 });
+    });
+
+    const old = makePending({ id: 'apr_old', approvalId: 'apr_old', runId: 'run_bg', sessionId: 'sess_bg' });
+    const listed = (pendingApproval?: object) => json({
+      ok: true,
+      runs: [{ runId: 'run_bg', sessionId: 'sess_bg', startedAt: '2026-01-01T00:00:00.000Z', finished: false, lastEventId: 1, pendingApproval }],
+    });
+    const stale = () => listed({ approvalId: 'apr_old', toolCallId: 'call_old', toolName: 'exec_shell', reason: old.detail, risk: 'high' });
+    let approvalMap: NativeApprovalMap = upsertNativeApproval({}, old);
+    let api!: ReturnType<typeof useProductRunActions>;
+    function Harness() {
+      const list = listNativeApprovals(approvalMap);
+      api = useProductRunActions({
+        connectionMode: 'server-hub',
+        settings: {},
+        pendingApproval: list[0] ?? null,
+        pendingApprovals: list,
+        setPendingApprovals: (updater) => {
+          approvalMap = typeof updater === 'function' ? updater(approvalMap) : updater;
+        },
+        activeSessionIdRef: { current: 'sess_open' },
+        sessionsRef: { current: [] },
+        streamingRunRef: { current: null },
+        startingRunRef: { current: false },
+        runEpochRef: { current: 1 },
+        deletedSessionIdsRef: { current: new Set<string>() },
+      } as unknown as ProductRunActionsDeps);
+      return null;
+    }
+    renderToStaticMarkup(createElement(Harness));
+
+    const first = api.reattachActiveSessionRun('sess_bg');
+    if (supersededBy === 'a newer response') {
+      const second = api.reattachActiveSessionRun('sess_bg');
+      queries[1]!(listed());
+      await second;
+    } else {
+      await api.resolvePendingApproval(true, false, 'apr_old');
+    }
+    expect(approvalMap.sess_bg).toBeUndefined();
+
+    queries[0]!(stale());
+    await first;
+    expect(approvalMap.sess_bg).toBeUndefined();
+
+    const next = api.reattachActiveSessionRun('sess_bg');
+    queries.at(-1)!(stale());
+    await next;
+    expect(approvalMap.sess_bg?.id).toBe('apr_old');
+  });
+
   it('resolves targeted approval by targetApprovalId while preserving other pending approvals and surfacing failures', async () => {
     const resolvedCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
     let statusForTarget = 500;
