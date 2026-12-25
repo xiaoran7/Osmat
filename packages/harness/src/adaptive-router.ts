@@ -313,11 +313,13 @@ export function routeTaskAndModel(
     pushUniqueGuard(enabledGuards, 'repeat-call-circuit-breaker');
     pushUniqueGuard(enabledGuards, 'no-sleep-polling-guard');
     pushUniqueGuard(enabledGuards, 'boulder-todo-continuation');
+    pushUniqueGuard(enabledGuards, 'announced-step-continuation');
     pushUniqueGuard(enabledGuards, 'claim-receipt-verifier');
     pushUniqueGuard(enabledGuards, 'truncated-tool-reject');
   } else if (resolvedMode === 'omo-dag') {
     pushUniqueGuard(enabledGuards, 'claim-receipt-verifier');
     pushUniqueGuard(enabledGuards, 'boulder-todo-continuation');
+    pushUniqueGuard(enabledGuards, 'announced-step-continuation');
     pushUniqueGuard(enabledGuards, 'repeat-call-circuit-breaker');
     pushUniqueGuard(enabledGuards, 'truncated-tool-reject');
     if (effectiveTier === 'fast_weak' && diy.enableHashlineOnWeakModels) {
