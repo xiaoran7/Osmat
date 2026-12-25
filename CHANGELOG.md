@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固 Windows 桌面端本地 Hub 鉴权探活、托盘重启报错与 `osmat-runner` 锁与启动状态机（`apps/desktop-win`）：`host_runtime.rs` 的已有子进程等待循环与拉起就绪循环同步校验 `is_local_hub_healthy` 与 `verify_local_hub_token_accepted`，`/v1/health` 返回 200 但令牌被拒时返回明确的令牌不匹配错误；托盘 `"restart_runner"` 捕获 `RunnerActionOutcome` 并在失败时经 `desktop_actions::notify` 弹出系统通知且持久化 `lastError`（含 `EXTERNAL_RUNNER_PROTECTED`）；抽离 `osmat-runner/src/lifecycle.rs` 使 `restart_osmat_runner` 跨停启原子持有 `runner_lock()` 并在自动启动开启时对瞬态失败重武装看门狗，兜底就绪探测先校验 `is_managed_runner_alive().is_some()`、超时前优先识别 `RUNNER_STOP_REQUESTED`，且 `set_runner_auto_start` 在偏好写盘失败时返回 `Err` 并保留原停止标记。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

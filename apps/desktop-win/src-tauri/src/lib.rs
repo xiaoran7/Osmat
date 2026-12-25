@@ -500,7 +500,7 @@ async fn osmat_runner_stop() -> Result<RunnerActionOutcome, String> {
 async fn osmat_runner_set_auto_start(enabled: bool) -> Result<OsmatRunnerStatus, String> {
     tauri::async_runtime::spawn_blocking(move || set_runner_auto_start(enabled))
         .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
+        .map_err(|e| format!("spawn_blocking failed: {e}"))?
 }
 
 #[tauri::command]
