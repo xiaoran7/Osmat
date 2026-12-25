@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Android 切换 AgentHub 账号或登出时仅清理审批/提问干预通知而遗留 AgentHub FCM 回复（`reply`/`desktop_idle`/`error`）与本地轮询 `ah:` 完成提醒的问题（`AgentHubFcmPayloadHandler.kt`、`OsmatNotificationHelper.kt`）：新增 `shouldCancelAgentHubAccountNotification` 判定（保护 `OsmatKeepAliveService.NOTIFICATION_ID`、本地会话与空会话通知）与有界 AgentHub 通知 ID 追踪，在 `postNotification` 与本地 `ah:` 告警投递时登记，并在 `resetForAccountSwitch` 时统一取消已追踪 ID 及 Android M+ `activeNotifications` 中全部匹配项，新增回归测试 `AgentHubAccountSwitchNotificationCleanupTest.kt`。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
