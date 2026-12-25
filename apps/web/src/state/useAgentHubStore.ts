@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { clearAgentHubInsightsCache, preloadRemoteUsageSummary } from '../lib/agenthubInsightsCache';
+import { preloadRemoteUsageSummary } from '../lib/agenthubInsightsCache';
 import { enrichSessionsWithRunners, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { syncControlPhaseForSession } from '../lib/codexControlView';
 import { nativeSessionId } from '../lib/conversationList';
@@ -18,8 +18,8 @@ import {
 } from './agentHubDiff';
 import { createIdempotencyGuard, useNetworkStatus } from '../utils/experienceContinuity';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
-import { syncRemoteArchives, disconnectArchiveSync, formatArchiveSyncFailureToast } from './archivedSessionsStore';
-import { syncPendingChoices } from './remoteSessionPreferences';
+import { syncRemoteArchives, formatArchiveSyncFailureToast } from './archivedSessionsStore';
+import { resetRemoteComposerCapabilities, syncPendingChoices } from './remoteSessionPreferences';
 import {
   applyBindingUpdatesToSessions, applyGlobalStreamFrameToInterventions, applyPromptReceipt,
   isRemoteFrameForSession, interventionKey, questionKey,
@@ -29,13 +29,13 @@ import {
   type GlobalRemoteQuestion, type MergedRemoteTranscriptItem, type OptimisticRemotePrompt,
 } from './agentHubFsm';
 import {
-  clearCachedRemoteSessionEvents, createRemotePreloader, flushTaggedRemoteFrames,
+  createRemotePreloader, flushTaggedRemoteFrames,
   getCachedRemoteSessionEvents, peekRemoteSession, remoteSessionCacheKey, setActiveRemoteCacheKey, setCachedRemoteSessionEvents,
   type TaggedRemoteFrame,
 } from './agentHubPreload';
 import {
   applyHistoryRetryDecision, canReadPureLocalHistory, hasLoadedHistory, isAcceptedReceiptForTarget, reconcileHistoryRefresh,
-  readRemoteHistory, resolveActiveContextUsage, resolveActiveFoldedTranscript, resolveFailedHistoryRetry, resolveLoadedHistoryRetry, shouldPreferLocalBackgroundPoll,
+  readRemoteHistory, resolveActiveContextUsage, resolveActiveFoldedTranscript, resolveFailedHistoryRetry, resolveLoadedHistoryRetry, resolvePreloadedAdoption, shouldPreferLocalBackgroundPoll,
   type HistoryRetryDecision,
 } from './agentHubHistory';
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
@@ -44,7 +44,7 @@ import { resolveGatewaySnapshotFeedback } from './agentHubGatewayFeedback';
 import { createAuthPauseGuard, startAuthGuardedInterval, startAuthGuardedPoller } from '../lib/remoteStreamGuard';
 import { bindRateLimitCooldown, createRateLimitCooldownTracker, resolveRateLimitedPollDelayMs, syncRateLimitFromFeedback } from '../lib/rateLimitCooldown';
 import { createRunnerHelloTracker } from './agentHubHelloTracker';
-import { useAgentHubEndpoint } from './useAgentHubEndpoint';
+import { resetRemoteConnectionCaches, useAgentHubEndpoint } from './useAgentHubEndpoint';
 import { androidWorkBridge, isAppInBackground } from './notificationsBridge';
 import { useStablePendingCount, useVisibleApprovals } from './useVisibleApprovals';
 import { titleKey, usePromptTitleVersion, useRemoteSessionTitles } from './remoteSessionTitles';
@@ -55,7 +55,7 @@ import {
 } from './useAgentHubActions';
 import { createAgentHubWakeController } from './agentHubWake';
 import { applyExplicitRemoteSelection } from './agentHubNativeHandoff';
-import { clearAllQuestionDrafts, pruneQuestionDraftsForRunners } from './questionDraftStore';
+import { pruneQuestionDraftsForRunners } from './questionDraftStore';
 
 export type {
   ActiveRemoteTarget, AgentHubControlPhase, AgentHubGatewayPhase, AgentHubGlobalStore,
@@ -168,7 +168,8 @@ export function useAgentHubStore(params: {
   useEffect(() => preloader.clear, [preloader, endpointKey]);
 
   const resetConnection = useCallback(() => {
-    disconnectArchiveSync();
+    resetRemoteConnectionCaches();
+    resetRemoteComposerCapabilities();
     connectionEpochRef.current += 1;
     navigationEpochRef.current += 1;
     helloEpochRef.current += 1;
@@ -180,9 +181,6 @@ export function useAgentHubStore(params: {
     snapshotRunner.current.abort();
     historyRequest.current?.abort();
     pendingRefresh.current = null;
-    clearCachedRemoteSessionEvents();
-    clearAgentHubInsightsCache();
-    clearAllQuestionDrafts();
     backoffAttemptRef.current = 0;
     globalCursorRef.current = 0;
     snapshotCursorRef.current = 0;
@@ -393,11 +391,12 @@ export function useAgentHubStore(params: {
       if (!forceFull && !opts?.reconcileGap && await preloader.waitInFlight(target, request.signal)) {
         if (request.signal.aborted || activeTargetRef.current !== target) return;
         cachedHit = getCachedRemoteSessionEvents(target.runnerId, target.hubSessionId);
-        const currentSession = sessionsRef.current.find((s) => s.runnerId === target.runnerId && s.hubSessionId === target.hubSessionId);
-        if (cachedHit && hasLoadedHistory(cachedHit.events) && !cachedHit.direct && cachedHit.cursorMeta.lastPolledGlobalCursor >= 0 && !cachedHit.commands.some(c => !c.receipt) && currentSession?.providerSessionId && Date.now() - cachedHit.fetchedAt < 2_500) {
-          const nextEvents = stabilizeEvents(activeEventsRef.current, cachedHit.events);
+        const adopted = resolvePreloadedAdoption({ cachedHit, currentSession: sessionsRef.current.find((s) => s.runnerId === target.runnerId && s.hubSessionId === target.hubSessionId) });
+        if (adopted) {
+          if (adopted.bindingUpdate) applyBindings([adopted.bindingUpdate], adopted.requestedAt);
+          const nextEvents = stabilizeEvents(activeEventsRef.current, adopted.events);
           if (nextEvents !== activeEventsRef.current) { activeEventsRef.current = nextEvents; setActiveEvents(nextEvents); }
-          setActiveCommands(prev => stabilizeCommands(prev, cachedHit!.commands));
+          setActiveCommands(prev => stabilizeCommands(prev, adopted.commands));
           outcome = 'ready';
           return;
         }
@@ -522,13 +521,11 @@ export function useAgentHubStore(params: {
       (frame) => {
         if (disposed) return;
         if (frame.cursor > globalCursorRef.current) globalCursorRef.current = frame.cursor;
-        if (frame.payload.receipt) {
-          const receipt = toCoreRemoteEvent(frame).payload.receipt;
-          setOptimisticPrompts(prev => applyPromptReceipt(prev, frame.runner_id, receipt));
-          if (receipt?.result?.binding) applyBindings([{ runnerId: frame.runner_id, binding: receipt.result.binding }], Date.now());
-          if (isAcceptedReceiptForTarget(activeTargetRef.current, frame.runner_id, receipt)) void refreshActiveHistory(false, { background: true });
-        }
+        const receipt = frame.payload.receipt ? toCoreRemoteEvent(frame).payload.receipt : undefined;
+        if (receipt) setOptimisticPrompts(prev => applyPromptReceipt(prev, frame.runner_id, receipt));
         if (frame.cursor > 0 && frame.cursor <= snapshotCursorRef.current) return;
+        if (receipt?.result?.binding) applyBindings([{ runnerId: frame.runner_id, binding: receipt.result.binding }], Date.now());
+        if (receipt && isAcceptedReceiptForTarget(activeTargetRef.current, frame.runner_id, receipt)) void refreshActiveHistory(false, { background: true });
         applyGlobalStreamFrameToInterventions(
           frame,
           setGlobalApprovals,
@@ -719,11 +716,11 @@ export function useAgentHubStore(params: {
   }, [activeCommands, activeFolded, activeTarget, optimisticPrompts]);
 
   const selectRemoteSession = useCallback((runnerId: string, hubSessionId: string) => {
-    navigationEpochRef.current += 1;
-    applyExplicitRemoteSelection({ runnerId, hubSessionId }, {
+    const result = applyExplicitRemoteSelection({ runnerId, hubSessionId }, {
       nativeIds: nativeRef.current.ids, runners: runnersRef.current, sessions: sessionsRef.current,
-      fromCache: fromCacheRef.current, onSelectNative: nativeRef.current.select, setActiveTarget,
+      fromCache: fromCacheRef.current, activeTargetRef, onSelectNative: nativeRef.current.select, setActiveTarget,
     });
+    if (result.changed) navigationEpochRef.current += 1;
   }, []);
   const warmRemoteSession = useCallback((runnerId: string, hubSessionId: string) => preloader.warm({ runnerId, hubSessionId }), [preloader]);
   const clearRemoteTarget = useCallback(() => {

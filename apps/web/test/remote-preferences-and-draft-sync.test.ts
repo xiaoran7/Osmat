@@ -17,6 +17,7 @@ import {
   getRemoteComposerSyncStatus,
   isUnsupportedComposerGatewayError,
   rememberRemoteSession,
+  resetRemoteComposerCapabilities,
   resetRemotePreferenceStateForTest,
   sessionChoice,
   setRemotePreferenceScope,
@@ -25,7 +26,7 @@ import {
   syncSessionChoice,
 } from '../src/state/remoteSessionPreferences';
 import { DEFAULT_UI_PREFS } from '../src/state/uiPreferences';
-import { computeRemoteEndpointScope } from '../src/state/useAgentHubEndpoint';
+import { computeRemoteEndpointScope, resetRemoteConnectionCaches } from '../src/state/useAgentHubEndpoint';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import { readRemoteChoice } from '../src/state/useRemoteComposerPreferences';
 import {
@@ -284,6 +285,104 @@ describe('Remote preferences (#90) — partitioning, revision/ABA guards & 404 b
     const callsAfterUnsub = listener.mock.calls.length;
     setRemotePreferenceScope({ endpoint: 'https://other.example', account: 'acct-2' });
     expect(listener.mock.calls.length).toBe(callsAfterUnsub);
+  });
+
+  it('keeps unsupported sticky across composer: null snapshots/edits, clears scope queue on 404/405/501, and recovers on non-null composer or reset', async () => {
+    const makeNullSession = (hubSessionId: string): RemoteSessionInfo => ({
+      runnerId: 'pc',
+      hubSessionId,
+      agent: 'codex',
+      workspacePath: '/repo',
+      title: `Session ${hubSessionId}`,
+      online: true,
+      controlConnected: true,
+      executionState: 'idle',
+      composer: null,
+    });
+
+    // Legacy gateway serializing composer: null and rejecting POST /composer with 404/405/501
+    for (const [status, code] of [[404, 'route_not_found'], [405, 'method_not_allowed'], [501, 'not_implemented']] as const) {
+      const scope = { endpoint: `https://null-legacy-${status}.example`, account: 'acct-1' };
+      setRemotePreferenceScope(scope);
+      const s1 = makeNullSession('s1');
+      const s2 = makeNullSession('s2');
+      const fetchMock = vi.fn().mockResolvedValue(Response.json({ error: code }, { status }));
+      vi.stubGlobal('fetch', fetchMock);
+
+      // Snapshot with composer: null on an unknown gateway stays unknown (no false unsupported)
+      syncPendingChoices([s1, s2]);
+      expect(getRemoteComposerSyncStatus()).toBe('unknown');
+
+      // Queue edits on both sibling sessions before POST fails
+      rememberRemoteSession('pc', 's1', { model: 'o3', custom: false, effort: 'high', permissionMode: 'auto' }, { effort: 'high' }, { composer: null, observeCapability: true });
+      rememberRemoteSession('pc', 's2', { model: 'gpt-5.4', custom: false, effort: 'medium', permissionMode: 'bypassPermissions' }, { effort: 'medium' }, { composer: null, observeCapability: true });
+      expect(getRemoteComposerSyncStatus()).toBe('unknown');
+      expect(getPendingPreferenceCount()).toBe(2);
+
+      // First POST on s1 fails with unsupported status -> marks unsupported and clears entire scope queue
+      await syncSessionChoice(s1);
+      expect(getRemoteComposerSyncStatus()).toBe('unsupported');
+      expect(getPendingPreferenceCount()).toBe(0);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Subsequent 20s snapshot polls with composer: null never fire sibling POSTs or flip status back to supported
+      syncPendingChoices([s1, s2]);
+      syncPendingChoices([s1, s2]);
+      await Promise.resolve();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(getRemoteComposerSyncStatus()).toBe('unsupported');
+
+      // Subsequent local edits with composer: null stay local-only, never re-enqueue, and never flip status
+      rememberRemoteSession('pc', 's2', { model: 'gpt-5.4', custom: false, effort: 'low', permissionMode: 'bypassPermissions' }, { effort: 'low' }, { composer: null, observeCapability: true });
+      await syncSessionChoice(s2);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(getPendingPreferenceCount()).toBe(0);
+      expect(getRemoteComposerSyncStatus()).toBe('unsupported');
+
+      // Local per-session preferences remain intact
+      expect(readRemoteChoice(s1)).toMatchObject({ model: 'o3', effort: 'high', permissionMode: 'auto' });
+      expect(readRemoteChoice(s2)).toMatchObject({ model: 'gpt-5.4', effort: 'low', permissionMode: 'bypassPermissions' });
+    }
+
+    // Recovery 1: Upgraded gateway returning a non-null SharedComposer promotes back to supported
+    const upgradedScope = { endpoint: 'https://null-legacy-501.example', account: 'acct-1' };
+    setRemotePreferenceScope(upgradedScope);
+    expect(getRemoteComposerSyncStatus()).toBe('unsupported');
+    syncPendingChoices([{
+      ...makeNullSession('s1'),
+      composer: { revision: 1, model: 'o3', effort: 'high', permissionMode: 'auto' },
+    }]);
+    expect(getRemoteComposerSyncStatus()).toBe('supported');
+
+    // Recovery 2: resetRemoteComposerCapabilities clears cached unsupported state and notifies listeners
+    setRemotePreferenceScope({ endpoint: 'https://null-legacy-405.example', account: 'acct-1' });
+    expect(getRemoteComposerSyncStatus()).toBe('unsupported');
+    const listener = vi.fn();
+    const unsub = subscribeRemoteComposerSyncStatus(listener);
+    resetRemoteComposerCapabilities();
+    expect(getRemoteComposerSyncStatus()).toBe('unknown');
+    expect(listener).toHaveBeenCalledTimes(1);
+    resetRemoteComposerCapabilities();
+    expect(listener).toHaveBeenCalledTimes(1);
+    unsub();
+
+    // Modern gateway with initial composer: null stays unknown on business 404 and promotes only after valid POST response
+    setRemotePreferenceScope({ endpoint: 'https://modern-null.example', account: 'acct-1' });
+    const sModern = makeNullSession('s-modern');
+    for (const code of ['session_not_found', 'device_not_found', 'runner_not_found']) {
+      const onFail = vi.fn();
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ error: code }, { status: 404 })));
+      rememberRemoteSession('pc', 's-modern', { model: 'o3', custom: false, effort: 'high', permissionMode: 'auto' }, { effort: 'high' }, { composer: null, observeCapability: true });
+      await syncSessionChoice(sModern, onFail);
+      expect(getRemoteComposerSyncStatus()).toBe('unknown');
+      expect(onFail).toHaveBeenCalledTimes(1);
+    }
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(
+      Response.json({ composer: { revision: 1, model: 'o3', effort: 'high', permissionMode: 'auto' } }),
+    ));
+    await syncSessionChoice(sModern);
+    expect(getRemoteComposerSyncStatus()).toBe('supported');
+    expect(getPendingPreferenceCount()).toBe(0);
   });
 });
 
@@ -570,5 +669,71 @@ describe('Shared draft sync (#94) — scoped isolation, single-POST writes & 404
     unsub();
     setDraftEndpointCapability(endpoint, 'unsupported');
     expect(listener).toHaveBeenCalledTimes(2);
+  });
+
+  it('clears unsupported draft capability on resetRemoteConnectionCaches() so upgraded gateways resume sync on reconnect', async () => {
+    vi.useFakeTimers();
+    const endpoint = 'https://upgraded-gw.example.com';
+    const path = '/sessions/pc/hub-reconnect/queue';
+    const scope = { endpoint, account: 'user:alice', explicitAccount: true };
+    const storageKey = buildDraftStorageKey(path, scope);
+    let serverUpgraded = false;
+    let text = 'draft before upgrade';
+    let lastStatus: SharedDraftStatus = 'idle';
+    let serverDraft: SharedDraftSnapshot = { revision: 0, text: '' };
+    const calls: object[] = [];
+
+    const requestFn = async (_p: string, body: object): Promise<SharedDraftSnapshot> => {
+      calls.push(body);
+      if (!serverUpgraded) {
+        throw Object.assign(new Error('HTTP_404'), { status: 404, code: 'HTTP_404' });
+      }
+      const req = body as { action: string; text?: string; revision?: number };
+      if (req.action === 'draft') return { ...serverDraft };
+      serverDraft = { revision: serverDraft.revision + 1, text: req.text ?? '' };
+      return { ...serverDraft };
+    };
+
+    const legacyEngine = createSharedDraftSync({
+      path,
+      storageKey,
+      endpoint,
+      getText: () => text,
+      setText: (v) => { text = v; },
+      onConflict: () => {},
+      onStatus: (s) => { lastStatus = s; },
+      requestFn,
+    });
+    legacyEngine.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getDraftEndpointCapability(endpoint)).toBe('unsupported');
+    expect(lastStatus).toBe('unsupported');
+    legacyEngine.stop();
+
+    // Gateway upgrades and client reconnects via resetConnection() -> resetRemoteConnectionCaches()
+    serverUpgraded = true;
+    resetRemoteConnectionCaches();
+    expect(getDraftEndpointCapability(endpoint)).toBe('unknown');
+
+    calls.length = 0;
+    const reconnectedEngine = createSharedDraftSync({
+      path,
+      storageKey,
+      endpoint,
+      getText: () => text,
+      setText: (v) => { text = v; },
+      onConflict: () => {},
+      onStatus: (s) => { lastStatus = s; },
+      requestFn,
+    });
+    reconnectedEngine.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getDraftEndpointCapability(endpoint)).toBe('supported');
+    expect(lastStatus).toBe('synced');
+    expect(calls).toEqual([
+      { action: 'draft' },
+      { action: 'save_draft', text: 'draft before upgrade', revision: 0 },
+    ]);
+    reconnectedEngine.stop();
   });
 });

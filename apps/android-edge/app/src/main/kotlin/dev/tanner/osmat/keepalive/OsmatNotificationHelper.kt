@@ -97,13 +97,9 @@ internal fun shouldCancelSessionNotification(
     notificationId: Int,
     notificationSessionId: String?,
     targetSessionKey: String?,
-): Boolean {
-    if (notificationId == OsmatKeepAliveService.NOTIFICATION_ID) return false
-    val target = targetSessionKey?.trim().orEmpty()
-    if (target.isEmpty()) return false
-    val tagged = notificationSessionId?.trim().orEmpty()
-    return tagged.isNotEmpty() && tagged == target
-}
+): Boolean =
+    notificationId != OsmatKeepAliveService.NOTIFICATION_ID &&
+        matchesAgentHubSessionKey(notificationSessionId, targetSessionKey)
 
 /**
  * Shared Osma notification channel manager and heads-up alert dispatcher for [MainActivity]
@@ -217,13 +213,8 @@ internal object OsmatNotificationHelper {
             screenInteractive = screenInteractiveProvider(),
         )
 
-    fun isSessionInForeground(sessionKey: String?): Boolean {
-        if (!taskInForeground) return false
-        val target = sessionKey?.trim().orEmpty()
-        if (target.isEmpty()) return false
-        val visible = activeSessionKey.trim()
-        return visible.isNotEmpty() && visible == target
-    }
+    fun isSessionInForeground(sessionKey: String?): Boolean =
+        taskInForeground && matchesAgentHubSessionKey(activeSessionKey, sessionKey)
 
     fun shouldNotifyTask(context: Context, approval: Boolean = false): Boolean =
         isAlertsEnabled(context) &&

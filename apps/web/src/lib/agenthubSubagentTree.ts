@@ -234,16 +234,51 @@ function deriveSubagentStatus(
   isEn: boolean,
 ): SessionLiveStatus {
   const st = (executionState ?? '').trim().toLowerCase();
-  if (pendingCount > 0 || st === 'awaiting_permission' || st === 'waiting_approval') {
+  if (pendingCount > 0 || (runnerOnline && (st === 'awaiting_permission' || st === 'waiting_approval'))) {
     return { dotClass: 'waiting', badgeLabel: isEn ? 'Approval' : '待审批', badgeKind: 'waiting' };
   }
-  if (st === 'awaiting_input' || st === 'waiting_input') {
+  if (runnerOnline && (st === 'awaiting_input' || st === 'waiting_input')) {
     return { dotClass: 'waiting', badgeLabel: isEn ? 'Input' : '待输入', badgeKind: 'waiting' };
   }
   if (runnerOnline && /^(?:running|active|streaming|executing|thinking|working|busy|in_progress|inprogress|generating)$/i.test(st)) {
     return { dotClass: 'running', badgeLabel: isEn ? 'Working' : '运行中', badgeKind: 'shimmer' };
   }
   return { dotClass: 'idle', badgeLabel: '', badgeKind: 'none' };
+}
+
+function liveStatusRank(status: SessionLiveStatus, pendingCount: number, executionState?: string): number {
+  if (pendingCount > 0) return 4;
+  if (status.dotClass === 'waiting') {
+    const st = (executionState ?? '').trim().toLowerCase();
+    if (st === 'awaiting_permission' || st === 'waiting_approval' || status.badgeLabel === 'Approval' || status.badgeLabel === '待审批') {
+      return 4;
+    }
+    return 3;
+  }
+  if (status.dotClass === 'running') return 2;
+  if (status.dotClass === 'reconnecting') return 1;
+  return 0;
+}
+
+function elevateParentStatus(
+  parent: AgentHubSidebarItem,
+  children: ReadonlyArray<AgentHubSidebarSubItem>,
+  isEn: boolean,
+): SessionLiveStatus {
+  const parentRank = liveStatusRank(parent.status, parent.pendingCount, parent.executionState);
+  let bestChildRank = 0;
+  for (const child of children) {
+    const rank = liveStatusRank(child.status, child.pendingCount, child.executionState);
+    if (rank >= 2 && rank > bestChildRank) bestChildRank = rank;
+  }
+  if (bestChildRank <= parentRank) return parent.status;
+  if (bestChildRank === 4) {
+    return { dotClass: 'waiting', badgeLabel: isEn ? 'Approval' : '待审批', badgeKind: 'waiting' };
+  }
+  if (bestChildRank === 3) {
+    return { dotClass: 'waiting', badgeLabel: isEn ? 'Input' : '待输入', badgeKind: 'waiting' };
+  }
+  return { dotClass: 'running', badgeLabel: isEn ? 'Working' : '正在工作', badgeKind: 'shimmer' };
 }
 
 function subItemPriority(sub: AgentHubSidebarSubItem): number {
@@ -392,34 +427,50 @@ export function nestSubagentSidebarItems(
     childCanonicalsByRootKey.set(link.rootKey, seen);
   }
 
-  // Build final top-level items, synthesizing any declared parent.subagents not already represented
-  const out: AgentHubSidebarItem[] = [];
-  for (const item of items) {
-    if (resolvedParentByItemKey.has(item.key)) continue;
-    const list = [...(childrenByRootKey.get(item.key) ?? [])];
-    const seen = childCanonicalsByRootKey.get(item.key) ?? new Set<string>();
+  const rootCanonicalsByKey = new Map<string, Set<string>>();
+  const getRootCanonicals = (rootKey: string): Set<string> => {
+    let keys = rootCanonicalsByKey.get(rootKey);
+    if (!keys) {
+      const rootItem = itemByKey.get(rootKey);
+      keys = new Set(
+        rootItem ? canonicalSubagentLookupKeys(rootItem.runnerId, rootItem.providerSessionId, rootItem.agent) : [],
+      );
+      rootCanonicalsByKey.set(rootKey, keys);
+    }
+    return keys;
+  };
 
-    for (const sub of item.subagents) {
-      const childKeys = canonicalSubagentLookupKeys(item.runnerId, sub.providerSessionId, item.agent, sub.id);
-      if (childKeys.some((ck) => seen.has(ck))) continue;
+  const appendSynthesizedSubagents = (
+    ownerItem: AgentHubSidebarItem,
+    rootKey: string,
+    list: AgentHubSidebarSubItem[],
+    seen: Set<string>,
+    baseDepth: number,
+  ) => {
+    if (ownerItem.subagents.length === 0) return;
+    const rootCanonicals = getRootCanonicals(rootKey);
+    for (const sub of ownerItem.subagents) {
+      const childKeys = canonicalSubagentLookupKeys(ownerItem.runnerId, sub.providerSessionId, ownerItem.agent, sub.id);
+      if (childKeys.some((ck) => seen.has(ck) || rootCanonicals.has(ck))) continue;
       for (const ck of childKeys) seen.add(ck);
-      const status = deriveSubagentStatus(sub.executionState, item.runnerOnline, 0, isEn);
+      const status = deriveSubagentStatus(sub.executionState, ownerItem.runnerOnline, 0, isEn);
+      const depth = Math.min(8, Math.max(baseDepth + 1, sub.depth ?? baseDepth + 1));
       const synthCandidate: RemoteDiscoveryCandidate = {
         providerSessionId: sub.providerSessionId,
-        workspacePath: item.boundSession?.workspacePath ?? item.candidate?.workspacePath ?? item.workspacePath,
+        workspacePath: ownerItem.boundSession?.workspacePath ?? ownerItem.candidate?.workspacePath ?? ownerItem.workspacePath,
         title: sub.description || sub.title || sub.kind || sub.providerSessionId.slice(0, 12),
-        provider: item.agent,
+        provider: ownerItem.agent,
         model: sub.model,
         totalTokens: sub.totalTokens,
         executionState: sub.executionState ?? 'idle',
         lastActivityAtMs: sub.lastActivityAtMs,
         resumable: true,
-        parentProviderSessionId: item.providerSessionId,
+        parentProviderSessionId: ownerItem.providerSessionId,
       };
       list.push({
-        key: `sub:${item.runnerId}:${sub.providerSessionId}`,
+        key: `sub:${ownerItem.runnerId}:${sub.providerSessionId}`,
         kind: 'candidate',
-        runnerId: item.runnerId,
+        runnerId: ownerItem.runnerId,
         providerSessionId: sub.providerSessionId,
         ...(sub.id ? { rawId: sub.id } : {}),
         title: synthCandidate.title,
@@ -430,11 +481,32 @@ export function nestSubagentSidebarItems(
         status,
         pendingCount: 0,
         canOpen: true,
-        depth: sub.depth ?? 1,
+        depth,
         ...(sub.parent ? { parentSubagentId: sub.parent } : {}),
         candidate: synthCandidate,
       });
     }
+  };
+
+  // Synthesize declared subagents belonging to nested items (e.g. depth-2+ grandchildren)
+  for (const item of items) {
+    const link = resolvedParentByItemKey.get(item.key);
+    if (!link || item.subagents.length === 0) continue;
+    const list = childrenByRootKey.get(link.rootKey) ?? [];
+    const seen = childCanonicalsByRootKey.get(link.rootKey) ?? new Set<string>();
+    appendSynthesizedSubagents(item, link.rootKey, list, seen, link.depth);
+    childrenByRootKey.set(link.rootKey, list);
+    childCanonicalsByRootKey.set(link.rootKey, seen);
+  }
+
+  // Build final top-level items, synthesizing any declared parent.subagents not already represented
+  const out: AgentHubSidebarItem[] = [];
+  for (const item of items) {
+    if (resolvedParentByItemKey.has(item.key)) continue;
+    const list = [...(childrenByRootKey.get(item.key) ?? [])];
+    const seen = childCanonicalsByRootKey.get(item.key) ?? new Set<string>();
+
+    appendSynthesizedSubagents(item, item.key, list, seen, 0);
 
     if (list.length === 0) {
       out.push(item);
@@ -452,9 +524,7 @@ export function nestSubagentSidebarItems(
     const totalPending = item.pendingCount + childPending;
     const maxChildActivity = list.reduce((max, c) => Math.max(max, c.lastActivityAtMs ?? 0), 0);
     const mergedActivity = Math.max(item.lastActivityAtMs ?? 0, maxChildActivity) || item.lastActivityAtMs;
-    const status = totalPending > item.pendingCount
-      ? { dotClass: 'waiting' as const, badgeLabel: isEn ? 'Approval' : '待审批', badgeKind: 'waiting' as const }
-      : item.status;
+    const status = elevateParentStatus(item, list, isEn);
 
     out.push({
       ...item,

@@ -4,7 +4,7 @@
  * and non-blocking stale error banner without adding test-only production wrappers.
  * Author: Tanner
  */
-import { createElement } from 'react';
+import { createElement, isValidElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -23,6 +23,10 @@ vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
   return {
     ...actual,
+    useId: () => 'test-id',
+    useContext(ctx: { _currentValue?: unknown }) {
+      return harnessBox.current ? ctx._currentValue : actual.useContext(ctx as never);
+    },
     useState(init: unknown) {
       const h = harnessBox.current;
       if (!h) return actual.useState(init);
@@ -51,6 +55,7 @@ vi.mock('react', async (importOriginal) => {
       if (!h) return actual.useEffect(fn, deps);
       h.effects.push(fn);
     },
+    useLayoutEffect: (fn: () => void | (() => void), deps?: unknown[]) => (harnessBox.current ? harnessBox.current.effects.push(fn) : actual.useLayoutEffect(fn, deps)),
   };
 });
 
@@ -680,5 +685,106 @@ describe('AgentHubInsightsPanel scoped state, unmount guard, plugin flattening &
     h.states[0] = 'capabilities';
     const capHtml = renderToStaticMarkup(render());
     expect(capHtml).toContain('默认工作站：Workstation-A (111111)');
+  });
+
+  it('resets scopeRunnerId to all when runners no longer contains the selected runner without firing an orphaned runner request', async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes('/runners/runner-b/usage')) return Promise.resolve(jsonResponse(makeRunnerUsage('runner-b', 1400)));
+      return Promise.resolve(jsonResponse(makeSummary(3100)));
+    }));
+
+    const h: HookHarness = { states: [], refs: [], stateIdx: 0, refIdx: 0, effects: [], cleanups: [] };
+    harnessBox.current = h;
+    const renderAndRun = (activeRunners: RemoteRunnerInfo[]) => {
+      h.stateIdx = 0; h.refIdx = 0; h.effects = [];
+      AgentHubInsightsPanel({ runners: activeRunners, onToast: () => {} });
+      for (const fx of h.effects) { const c = fx(); if (typeof c === 'function') h.cleanups.push(c); }
+    };
+
+    // Select runner-b while present
+    renderAndRun(runners);
+    h.states[2] = 'runner-b';
+    renderAndRun(runners);
+    await Promise.resolve();
+    requestedUrls.length = 0;
+
+    // Clear cache (simulating endpoint switch) & remove runner-b -> guard resets scopeRunnerId to 'all' with ZERO orphaned /runners/runner-b/usage requests
+    clearAgentHubInsightsCache();
+    renderAndRun([runners[0]!]);
+    expect(h.states[2]).toBe('all');
+    expect(requestedUrls).toEqual([]);
+
+    // Next render fetches 'all' summary cleanly
+    renderAndRun([runners[0]!]);
+    await Promise.resolve();
+    expect(requestedUrls).toEqual(['/v3/remote/usage/summary?period=7d']);
+  });
+
+  it('keys AgentHubInsightsPanel / PlatformInsightsPanel by agentHub.endpointKey across all three mount sites', async () => {
+    const { SettingsUsagePanel } = await import('../src/components/SettingsUsagePanel');
+    const { AgentHubRemoteCard } = await import('../src/components/AgentHubRemoteCard');
+    const { OsmatSettingsPage } = await import('../src/components/OsmatSettingsPage');
+
+    const findKeyedInsights = (node: ReactNode, targetType?: unknown): string | null => {
+      if (!node || typeof node !== 'object') return null;
+      if (Array.isArray(node)) {
+        for (const child of node) {
+          const hit = findKeyedInsights(child, targetType);
+          if (hit !== null) return hit;
+        }
+        return null;
+      }
+      if (!isValidElement(node)) {
+        const portal = node as { children?: ReactNode };
+        return portal.children ? findKeyedInsights(portal.children, targetType) : null;
+      }
+      const props = node.props as { children?: ReactNode; runners?: unknown; onToast?: unknown };
+      if ((targetType && node.type === targetType) || ('runners' in props && 'onToast' in props && node.key !== null)) {
+        return node.key;
+      }
+      return findKeyedInsights(props.children, targetType);
+    };
+
+    const baseStore = {
+      sessions: [], checkpoints: [], models: [], connectionMode: 'platform-gateway',
+      settings: { hasAgentHubAuth: true, agentHubBaseUrl: 'https://hub-a.example.com' },
+      pushToast: () => {}, setRightSidebarOpen: () => {},
+    } as never;
+    const makeAgentHub = (endpointKey: string) => ({
+      endpointKey, configured: true, loading: false, error: '', runners, onlineRunners: runners, sessions: [],
+      refreshSnapshot: async () => {}, clearRemoteTarget: () => {}, selectRemoteSession: () => {}, pendingCountForSession: () => 0,
+    }) as never;
+
+    const h: HookHarness = { states: [], refs: [], stateIdx: 0, refIdx: 0, effects: [], cleanups: [] };
+    harnessBox.current = h;
+    const run = <T,>(fn: () => T) => { h.stateIdx = 0; h.refIdx = 0; h.effects = []; return fn(); };
+
+    // 1. SettingsUsagePanel
+    const usageA = run(() => SettingsUsagePanel({ store: baseStore, agentHub: makeAgentHub('ep-a'), subView: 'workstations', onNavigate: () => {} }));
+    const usageB = run(() => SettingsUsagePanel({ store: baseStore, agentHub: makeAgentHub('ep-b'), subView: 'workstations', onNavigate: () => {} }));
+    expect(findKeyedInsights(usageA)).toBe('ep-a');
+    expect(findKeyedInsights(usageB)).toBe('ep-b');
+
+    // 2. AgentHubRemoteCard
+    h.states = [];
+    const cardA = run(() => AgentHubRemoteCard({ store: baseStore, agentHub: makeAgentHub('ep-a') }));
+    const cardB = run(() => AgentHubRemoteCard({ store: baseStore, agentHub: makeAgentHub('ep-b') }));
+    expect(findKeyedInsights(cardA, AgentHubInsightsPanel)).toBe('ep-a');
+    expect(findKeyedInsights(cardB, AgentHubInsightsPanel)).toBe('ep-b');
+
+    // 3. OsmatSettingsPage (platform-gateway usage tab)
+    vi.stubGlobal('document', { body: { nodeType: 1 } });
+    const renderSettings = (OsmatSettingsPage as unknown as { type: (p: Record<string, unknown>) => ReactNode }).type;
+    h.states = ['usage'];
+    const settingsProps = (ep: string) => ({
+      isOpen: true, onClose: () => {}, store: baseStore, agentHub: makeAgentHub(ep),
+      themeMode: 'light', onThemeModeChange: () => {}, prefs: { notifications: { ntfyEnabled: false } } as never, updateUiPrefs: () => {},
+      customMediaObjectUrl: null, onUploadCustomMedia: async () => {}, onClearCustomMedia: async () => {},
+    });
+    expect(findKeyedInsights(run(() => renderSettings(settingsProps('ep-a'))))).toBe('ep-a');
+    expect(findKeyedInsights(run(() => renderSettings(settingsProps('ep-b'))))).toBe('ep-b');
   });
 });

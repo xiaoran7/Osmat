@@ -9,6 +9,7 @@ import type { RemoteSessionInfo } from '../lib/agenthubRemoteFold';
 import { getAgentBrandMeta, isLiveWaitingExecutionState, isRemoteSessionRunning, isTerminalExecutionState } from '../lib/agenthubSessionTree';
 import { collectCurrentTurnTools, extractLivePlanSteps, overlayToolLabel, resolveAnchoredRemoteTurnStart } from '../lib/liveTurnProgress';
 import { androidWorkBridge } from './notificationsBridge';
+import { questionKey } from './agentHubInterventions';
 import { peekRemoteSession } from './agentHubPreload';
 import { approvalKey } from './useVisibleApprovals';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
@@ -171,8 +172,9 @@ export function useAppNotifications(params: {
   notifications: OsmatNotificationPrefs;
   showToolActivity: boolean;
   onOpenRemoteSession: (runnerId: string, hubSessionId: string) => void;
+  onOpenLocalSession?: (sessionId: string) => void;
 }): void {
-  const { store, agentHub, locale, notifications, showToolActivity, onOpenRemoteSession } = params;
+  const { store, agentHub, locale, notifications, showToolActivity, onOpenRemoteSession, onOpenLocalSession } = params;
   const nativeTaskAlerts = store.connectionMode === 'android-standalone' && !!androidWorkBridge()?.setTaskAlerts;
   const localNotifPrefs = useMemo(
     () => resolveLocalNotificationPrefs(store.connectionMode, notifications),
@@ -200,18 +202,19 @@ export function useAppNotifications(params: {
   useEffect(() => {
     const cur = store.pendingApproval;
     if (cur && cur.id !== prevApprovalIdRef.current && notifications.notifyApprovals) {
+      const targetSessionId = cur.sessionId;
       void dispatchOsmatNotification(
         locale === 'en' ? `Approval Needed: ${cur.toolName}` : `等待确认：${cur.toolName}`,
         cur.detail || cur.title,
         localNotifPrefs,
         false,
-        undefined,
+        targetSessionId && onOpenLocalSession ? () => onOpenLocalSession(targetSessionId) : undefined,
         nativeTaskAlerts,
         { type: 'approval', sessionId: cur.sessionId, approvalId: cur.approvalId || cur.id },
       );
     }
     prevApprovalIdRef.current = cur?.id ?? null;
-  }, [store.pendingApproval, locale, notifications.notifyApprovals, localNotifPrefs, nativeTaskAlerts]);
+  }, [store.pendingApproval, locale, notifications.notifyApprovals, localNotifPrefs, nativeTaskAlerts, onOpenLocalSession]);
 
   // Global AgentHub Remote Approval OS Notifications
   const seenRemoteApprovalsRef = useRef<Set<string>>(new Set());
@@ -235,10 +238,49 @@ export function useAppNotifications(params: {
         false,
         () => onOpenRemoteSession(app.runnerId, app.hubSessionId),
         nativeTaskAlerts && notifications.agentHubFcmEnabled,
-        { type: 'approval', sessionId: `ah:${app.runnerId}::${app.hubSessionId}`, approvalId: app.approvalId },
+        {
+          type: 'approval',
+          sessionId: `ah:${app.runnerId}::${app.hubSessionId}`,
+          approvalId: app.approvalId,
+          runnerId: app.runnerId,
+          hubSessionId: app.hubSessionId,
+        },
       );
     }
   }, [agentHub.allPendingApprovals, onOpenRemoteSession, locale, notifications, nativeTaskAlerts]);
+
+  // Global AgentHub Remote Question OS Notifications
+  const seenRemoteQuestionsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const activeIds = new Set(agentHub.allPendingQuestions.map((q) => questionKey(q.runnerId, q)));
+    for (const id of Array.from(seenRemoteQuestionsRef.current)) {
+      if (!activeIds.has(id)) seenRemoteQuestionsRef.current.delete(id);
+    }
+    if (!notifications.notifyApprovals) return;
+    for (const q of agentHub.allPendingQuestions) {
+      const key = questionKey(q.runnerId, q);
+      if (seenRemoteQuestionsRef.current.has(key)) continue;
+      seenRemoteQuestionsRef.current.add(key);
+      triggerTactileFeedback('warning');
+      void dispatchOsmatNotification(
+        locale === 'en'
+          ? `Question · ${q.header || q.sessionTitle || 'Workstation'}`
+          : `等待回答 · ${q.header || q.sessionTitle || '工作站'}`,
+        q.prompt || q.sessionTitle || (locale === 'en' ? 'Open conversation to answer' : '打开对话回复提问'),
+        notifications.agentHubFcmEnabled ? { ...notifications, fcmEnabled: false } : notifications,
+        false,
+        () => onOpenRemoteSession(q.runnerId, q.hubSessionId),
+        nativeTaskAlerts && notifications.agentHubFcmEnabled,
+        {
+          type: 'approval',
+          sessionId: `ah:${q.runnerId}::${q.hubSessionId}`,
+          runnerId: q.runnerId,
+          hubSessionId: q.hubSessionId,
+          questionId: q.questionId,
+        },
+      );
+    }
+  }, [agentHub.allPendingQuestions, onOpenRemoteSession, locale, notifications, nativeTaskAlerts]);
 
   // Reply Completion Notification
   const prevRunRef = useRef<{ runId: string; sessionId: string } | null>(null);
@@ -250,14 +292,15 @@ export function useAppNotifications(params: {
         const finishedSession = store.sessions.find((s) => s.sessionId === prevRun.sessionId);
         if (finishedSession) {
           const title = finishedSession.title || (locale === 'en' ? 'Reply Ready' : '回复已完成');
+          const targetSessionId = prevRun.sessionId;
           void dispatchOsmatNotification(
             `Osmat · ${title}`,
             locale === 'en' ? 'Your task reply has finished.' : '智能体已完成本轮任务回复。',
             localNotifPrefs,
             false,
-            undefined,
+            onOpenLocalSession ? () => onOpenLocalSession(targetSessionId) : undefined,
             nativeTaskAlerts,
-            { type: 'reply', sessionId: prevRun.sessionId },
+            { type: 'reply', sessionId: targetSessionId },
           );
         }
       }
@@ -267,5 +310,5 @@ export function useAppNotifications(params: {
     if (curRun) {
       prevRunRef.current = { runId: curRun.runId, sessionId: curRun.sessionId };
     }
-  }, [store.streamingRun, store.lastRunAborted, store.sessions, nativeTaskAlerts, locale, notifications.notifyReplies, localNotifPrefs]);
+  }, [store.streamingRun, store.lastRunAborted, store.sessions, nativeTaskAlerts, locale, notifications.notifyReplies, localNotifPrefs, onOpenLocalSession]);
 }
