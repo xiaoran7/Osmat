@@ -67,10 +67,13 @@ export function accumulateUsage(total: WireTokenUsage, turn: WireTokenUsage) {
   total.outputTokens += turn.outputTokens;
   total.cacheReadTokens += turn.cacheReadTokens;
   total.cacheWriteTokens += turn.cacheWriteTokens;
-  if (turn.totalInputTokens !== undefined) {
-    total.totalInputTokens = (total.totalInputTokens ?? Math.max(0, prevInputTokens)) + turn.totalInputTokens;
-  } else if (total.totalInputTokens !== undefined) {
-    total.totalInputTokens += turn.inputTokens;
+  const turnTotalInput =
+    turn.totalInputTokens ??
+    (turn.cacheInputTokens !== undefined ? Math.max(turn.inputTokens, turn.cacheInputTokens) : turn.inputTokens);
+  if (total.totalInputTokens !== undefined) {
+    total.totalInputTokens += turnTotalInput;
+  } else if (turn.totalInputTokens !== undefined || turnTotalInput > turn.inputTokens) {
+    total.totalInputTokens = Math.max(0, prevInputTokens) + turnTotalInput;
   }
   if (turn.cacheInputTokens !== undefined) {
     total.cacheInputTokens = (total.cacheInputTokens ?? 0) + turn.cacheInputTokens;
