@@ -307,18 +307,6 @@ dialog.osmat-dialog:has(.session-link-detail) {
   line-height: 1.5;
 }
 
-@media (max-width: 700px) {
-  .remote-md-content { font-size: 0.96875rem; line-height: 1.66; }
-  .md-code-card pre { font-size: 0.84375rem; padding-inline: 10px; }
-  .remote-md-table { font-size: 0.875rem; }
-  .md-code-head { padding: 3px 8px; gap: 4px; }
-  .md-code-actions { gap: 4px; }
-}
-
-@media (pointer: coarse) {
-  .md-code-actions .remote-card-mini-copy { height: 40px; min-width: 40px; }
-}
-
 .remote-md-table th,
 .remote-md-table td {
   padding: 8px 12px;
@@ -330,6 +318,33 @@ dialog.osmat-dialog:has(.session-link-detail) {
   color: var(--remote-ink);
   background: color-mix(in srgb, var(--remote-chip) 70%, var(--remote-card));
   white-space: nowrap;
+}
+
+.remote-md-table td {
+  min-width: 7.5rem;
+  max-width: 24rem;
+  overflow-wrap: break-word;
+}
+
+.remote-md-table td.tabular {
+  min-width: 4.5rem;
+  white-space: nowrap;
+}
+
+@media (max-width: 700px) {
+  .remote-md-content { font-size: 0.96875rem; line-height: 1.66; }
+  .md-code-card pre { font-size: 0.84375rem; padding-inline: 10px; }
+  .remote-md-table { font-size: 0.875rem; }
+  .remote-md-table th,
+  .remote-md-table td { padding: 7px 10px; }
+  .remote-md-table td { max-width: 18rem; }
+  .remote-md-table td.tabular { min-width: 4rem; }
+  .md-code-head { padding: 3px 8px; gap: 4px; }
+  .md-code-actions { gap: 4px; }
+}
+
+@media (pointer: coarse) {
+  .md-code-actions .remote-card-mini-copy { height: 40px; min-width: 40px; }
 }
 
 .remote-md-table tbody tr:last-child td {

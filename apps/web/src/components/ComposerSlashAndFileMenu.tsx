@@ -191,6 +191,7 @@ export function useComposerAutocompleteController(params: {
     acMatch,
     acIndex,
     setAcIndex,
+    setCursorIndex,
     dismissAutocomplete,
     syncCursorFromTextarea,
     applyAutocompleteItem,
