@@ -401,14 +401,18 @@ describe('Remote approval & question card submit guard, retry polling, cross-dev
     unmountHarness(cardHarness);
   });
 
-  it('keeps approval key and visibility stable across late turnId/hostGeneration updates while hiding genuinely stale approvals', () => {
+  it('fences approval key and visibility by composite attempt identity while keeping non-identity metadata updates stable', () => {
     vi.useFakeTimers();
-    const initial = makeApproval({ turnId: '', hostGeneration: '' });
-    const withLateMeta = makeApproval({ turnId: 'turn-1', hostGeneration: 'gen-1' });
+    const initial = makeApproval({ turnId: 'turn-1', hostGeneration: 'gen-1', description: 'Run npm test' });
+    const withUpdatedDesc = makeApproval({ turnId: 'turn-1', hostGeneration: 'gen-1', description: 'Run npm test --watch=false' });
+    const nextTurn = makeApproval({ turnId: 'turn-2', hostGeneration: 'gen-1' });
+    const nextGen = makeApproval({ turnId: 'turn-1', hostGeneration: 'gen-2' });
     const differentApproval = makeApproval({ approvalId: 'appr-2' });
 
-    // Stable identity is strictly (runnerId, hubSessionId, approvalId).
-    expect(approvalKey(initial)).toBe(approvalKey(withLateMeta));
+    // Composite identity is (runnerId, hubSessionId, approvalId, hostGeneration, turnId).
+    expect(approvalKey(initial)).toBe(approvalKey(withUpdatedDesc));
+    expect(approvalKey(initial)).not.toBe(approvalKey(nextTurn));
+    expect(approvalKey(initial)).not.toBe(approvalKey(nextGen));
     expect(approvalKey(initial)).not.toBe(approvalKey(differentApproval));
 
     const harness = createHookHarness();
@@ -427,10 +431,9 @@ describe('Remote approval & question card submit guard, retry polling, cross-dev
     vi.advanceTimersByTime(450);
     expect(renderVisible([initial])).toHaveLength(1);
 
-    // Late turnId & hostGeneration arrival must NOT hide the card for 450ms.
-    expect(renderVisible([withLateMeta])).toHaveLength(1);
-    expect(renderVisible([withLateMeta])[0]?.turnId).toBe('turn-1');
-    expect(renderVisible([withLateMeta])[0]?.hostGeneration).toBe('gen-1');
+    // Non-identity metadata update on the same attempt must NOT hide the card for 450ms.
+    expect(renderVisible([withUpdatedDesc])).toHaveLength(1);
+    expect(renderVisible([withUpdatedDesc])[0]?.description).toBe('Run npm test --watch=false');
     unmountHarness(harness);
 
     // Genuinely stale turnId or hostGeneration still hides immediately in AgentHubApprovalCard.
