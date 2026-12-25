@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 优化 SQLite 会话检索中含下划线（`snake_case`）、`%` 及混合 Emoji 查询的性能（`apps/server/src/product-sqlite.ts`、`apps/server/src/product-sqlite-search.ts`）：抽离 `buildSessionSearchPlan` 与 `rowToLikeSearchHit`，在启用 FTS5 且查询包含字母/数字分词时新增 `stSearchFtsLike` 预编译查询先经 `session_fts` 预过滤候选条目再做精确 `LIKE ... ESCAPE '\'` 校验并覆盖 `sessions.title` / `last_preview`，保持排序、分页、单会话最新命中去重与摘要提取完全一致；纯符号/纯 Emoji、禁用 FTS 或 FTS 异常时继续回退 `stSearchLike`，不升级 `PRODUCT_SQLITE_SCHEMA_VERSION`，并补充回归测试（`apps/server/test/product-sqlite-fts-migration.test.ts`）。
+- 优化 SQLite 会话检索中含下划线（`snake_case`）、`%` 及混合 Emoji 查询的性能（`apps/server/src/product-sqlite.ts`、`apps/server/src/product-sqlite-search.ts`）：抽离 `buildFtsLikePrefilterQuery`、`buildSessionSearchPlan` 与 `rowToLikeSearchHit`，仅对具备确定 `unicode61` 分词边界锚点（分隔符后长度 >= 2 的 ASCII 词元前缀/精确词或 CJK 词组）的符号查询经 `stSearchFtsLike` 预过滤候选条目再做精确 `LIKE ... ESCAPE '\'` 校验，保证候选集严格为 `LIKE` 超集（历史消息中嵌于较长词元内的子串如 `prefix_abc` 搜 `fix_abc` 不漏检且保留 `entryId`）；无安全边界锚点（如 `100%`、`abc_`）、纯符号/纯 Emoji、禁用 FTS 或 FTS 异常时继续回退完整 `stSearchLike`，不升级 `PRODUCT_SQLITE_SCHEMA_VERSION`，并补充回归测试（`apps/server/test/product-sqlite-fts-migration.test.ts`）。
 
 - **整合并修复 7 个遗留 PR（#541、#555、#496、#503、#561、#420、#483）**：
   - 数据库损坏恢复后，未导入过的旧会话文件 `product-sessions.json` 不再在后续启动时被删除（`product-sqlite.ts` 以 `skipped` 标记区分"跳过"与"已迁移"）。

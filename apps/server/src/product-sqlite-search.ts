@@ -110,16 +110,62 @@ export function requiresLikeFallback(raw: string): boolean {
   return /[%_]|[\p{Extended_Pictographic}]/u.test(raw);
 }
 
+const GUARANTEED_FTS_BOUNDARY_RE = /^[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f\u3400-\u9fff\uf900-\ufaff]$/;
+const ASCII_TOKEN_RE = /[A-Za-z0-9]+/g;
+const CJK_ANCHOR_RE = /[\u4e00-\u9fcc]+/g;
+
+function isGuaranteedFtsBoundary(ch: string | undefined): boolean {
+  return ch !== undefined && GUARANTEED_FTS_BOUNDARY_RE.test(ch);
+}
+
+/**
+ * Builds an FTS5 `unicode61` pre-filter query that is a guaranteed superset of
+ * `lower(content) LIKE '%raw%' ESCAPE '\'`.
+ *
+ * Only ASCII tokens (`[A-Za-z0-9]{2,}`) preceded by a guaranteed `unicode61`
+ * boundary (ASCII non-alphanumeric or CJK ideograph spaced by `tokenizeForFts`)
+ * and BMP CJK runs (`U+4E00..U+9FCC`, always space-isolated by `tokenizeForFts`)
+ * are used as anchors. Returns `''` when no safe anchor exists (e.g. `100%`,
+ * `abc_`, `🚀`, `%%`) so callers fall back to full `stSearchLike`.
+ */
+export function buildFtsLikePrefilterQuery(raw: string): string {
+  const anchors: string[] = [];
+  const seen = new Set<string>();
+  const addAnchor = (term: string): void => {
+    if (seen.has(term)) return;
+    seen.add(term);
+    anchors.push(term);
+  };
+
+  for (const match of raw.matchAll(ASCII_TOKEN_RE)) {
+    const token = match[0];
+    const start = match.index ?? 0;
+    const end = start + token.length;
+    if (token.length < 2 || start === 0 || !isGuaranteedFtsBoundary(raw[start - 1])) continue;
+    const exact = end < raw.length && isGuaranteedFtsBoundary(raw[end]);
+    const lower = token.toLowerCase();
+    addAnchor(exact ? `"${lower}"` : `"${lower}"*`);
+  }
+
+  for (const match of raw.matchAll(CJK_ANCHOR_RE)) {
+    addAnchor(`"${match[0].split('').join(' ')}"`);
+  }
+
+  return anchors.join(' ');
+}
+
 export function buildSessionSearchPlan(cleanQuery: string, ftsEnabled: boolean): SessionSearchPlan {
   const likePattern = `%${escapeLikePattern(cleanQuery.toLowerCase())}%`;
   if (!ftsEnabled) return { mode: 'like', ftsQuery: '', likePattern };
+  if (requiresLikeFallback(cleanQuery)) {
+    const ftsQuery = buildFtsLikePrefilterQuery(cleanQuery);
+    return ftsQuery
+      ? { mode: 'fts-like', ftsQuery, likePattern }
+      : { mode: 'like', ftsQuery: '', likePattern };
+  }
   const ftsQuery = buildFtsMatchQuery(cleanQuery);
   if (!ftsQuery) return { mode: 'like', ftsQuery: '', likePattern };
-  return {
-    mode: requiresLikeFallback(cleanQuery) ? 'fts-like' : 'fts',
-    ftsQuery,
-    likePattern,
-  };
+  return { mode: 'fts', ftsQuery, likePattern };
 }
 
 export function extractEntryContent(payloadJson: unknown): string {
