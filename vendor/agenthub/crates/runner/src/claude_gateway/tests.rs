@@ -490,8 +490,13 @@ fn gateway_reachability_and_host_classification_cover_ipv4_ipv6_and_tailnet() {
     assert!(!is_gateway_url_reachable(&url));
 }
 
+static UPSTREAM_CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn fetch_live_upstream_models_caches_per_token_and_never_caches_401() {
+    let _cache_guard = UPSTREAM_CACHE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use std::io::{BufRead, BufReader, Write};
     use std::sync::{
         Arc,
@@ -750,6 +755,9 @@ fn enforces_https_for_public_gateways_and_bounds_models_body_and_cache() {
     let _ = srv.join();
 
     // Cache must remain bounded at <= 64 entries even after 80 distinct insertions.
+    let _cache_guard = UPSTREAM_CACHE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     invalidate_claude_gateway_cache();
     for idx in 0..80_u64 {
         if let Ok(mut guard) = UPSTREAM_MODELS_CACHE.write() {
