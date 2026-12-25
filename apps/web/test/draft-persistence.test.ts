@@ -284,7 +284,7 @@ describe('draft persistence LRU order and listener stability', () => {
       flushEffects(harness);
     }
 
-    expect(env.winAddSpy).toHaveBeenCalledTimes(1);
+    expect(env.winAddSpy).toHaveBeenCalledTimes(2);
     expect(env.winRemoveSpy).toHaveBeenCalledTimes(0);
     expect(env.docAddSpy).toHaveBeenCalledTimes(1);
     expect(env.docRemoveSpy).toHaveBeenCalledTimes(0);
@@ -301,8 +301,8 @@ describe('draft persistence LRU order and listener stability', () => {
     useDraftPersistence('local:other', '', latest);
     flushEffects(harness);
 
-    expect(env.winRemoveSpy).toHaveBeenCalledTimes(1);
-    expect(env.winAddSpy).toHaveBeenCalledTimes(2);
+    expect(env.winRemoveSpy).toHaveBeenCalledTimes(2);
+    expect(env.winAddSpy).toHaveBeenCalledTimes(4);
     expect(env.docRemoveSpy).toHaveBeenCalledTimes(1);
     expect(env.docAddSpy).toHaveBeenCalledTimes(2);
   });

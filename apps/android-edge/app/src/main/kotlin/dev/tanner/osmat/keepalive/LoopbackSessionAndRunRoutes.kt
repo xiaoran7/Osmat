@@ -260,7 +260,8 @@ internal class LoopbackSessionAndRunRoutes(
                         effort = body["effort"].strOrNull()?.trim(),
                         todos = todosList,
                     )
-                    respond(200, buildJsonObject { put("ok", true); put("session", updated.toJson()) }.toString())
+                    if (updated == null) respond(404, """{"ok":false,"error":"session_not_found"}""")
+                    else respond(200, buildJsonObject { put("ok", true); put("session", updated.toJson()) }.toString())
                     return true
                 }
                 "DELETE" -> {
