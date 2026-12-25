@@ -587,7 +587,7 @@ describe('Gateway-scope guard across async web store mutations', () => {
       if (url.startsWith(`${GW_A}/v1/checkpoints/cp_shared/rollback`) && init?.method === 'POST') {
         return deferredRollback.promise;
       }
-      if (url.startsWith(`${GW_A}/v1/settings`) && init?.method === 'PUT') {
+      if (url.startsWith(`${GW_A}/v1/product/settings`) && init?.method === 'PATCH') {
         return deferredSettings.promise;
       }
       return Promise.resolve(Response.json({ ok: true }));
@@ -603,6 +603,9 @@ describe('Gateway-scope guard across async web store mutations', () => {
     const settingsPromise = store.updateSettings({ startInstruction: 'stale-A-instruction' });
     await store.saveGatewayBaseUrl(GW_B);
 
+    const cachedBeforeLateSettle = JSON.parse(window.localStorage.getItem('osmat.v2.settings') ?? '{}') as Record<string, unknown>;
+    expect(cachedBeforeLateSettle.startInstruction).toBe('prompt-B');
+
     deferredRollback.resolve(Response.json({
       ok: true,
       checkpoint: makeCheckpoint('cp_shared', '/repo-A/a.ts', { restoredAt: '2026-12-25T00:00:00Z' }),
@@ -615,11 +618,86 @@ describe('Gateway-scope guard across async web store mutations', () => {
     const [_, settingsOk] = await Promise.all([rollbackPromise, settingsPromise]);
     store = renderStore();
 
+    const cachedAfterLateSettle = JSON.parse(window.localStorage.getItem('osmat.v2.settings') ?? '{}') as Record<string, unknown>;
     expect(settingsOk).toBe(false);
     expect(store.checkpoints.find((c) => c.checkpointId === 'cp_shared')?.filePath).toBe('/repo-B/b.ts');
     expect(store.checkpoints.find((c) => c.checkpointId === 'cp_shared')?.restoredAt).toBeUndefined();
     expect(store.settings.startInstruction).toBe('prompt-B');
+    expect(cachedAfterLateSettle.startInstruction).toBe('prompt-B');
+    expect(cachedAfterLateSettle.defaultModelId).toBe('model-B');
     expect(store.toasts.some((t) => t.message.includes('已恢复文件'))).toBe(false);
     expect(store.toasts.some((t) => t.message === '设置已保存')).toBe(false);
+  });
+
+  it('prevents late updateProductSettings responses from overwriting local settings cache in server-hub and android-standalone modes', async () => {
+    stubBrowserWindow();
+    const deferredHubSettings = Promise.withResolvers<Response>();
+    const deferredAndroidConfig = Promise.withResolvers<Response>();
+
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith(`${GW_A}/v1/product/bootstrap`)) {
+        return Promise.resolve(makeBootstrapJson('A', []));
+      }
+      if (url.startsWith(`${GW_A}/v1/product/settings`) && init?.method === 'PATCH') {
+        return deferredHubSettings.promise;
+      }
+      if (url.startsWith(`${GW_B}/v1/product/bootstrap`)) {
+        return Promise.resolve(Response.json({ ok: false }, { status: 404 }));
+      }
+      if (url.startsWith(`${GW_B}/v1/android/status`)) {
+        return Promise.resolve(Response.json({
+          ok: true,
+          version: '2.11.1',
+          config: { defaultModelId: 'android-model-B', startInstruction: 'android-prompt-B' },
+        }));
+      }
+      if (url.startsWith(`${GW_B}/v1/sessions`)) {
+        return Promise.resolve(Response.json({ ok: true, sessions: [] }));
+      }
+      if (url.startsWith(`${GW_B}/v1/memory`)) {
+        return Promise.resolve(Response.json({ ok: true, memoryMd: '', userMd: '' }));
+      }
+      if (url.startsWith(`${GW_B}/v1/skills`)) {
+        return Promise.resolve(Response.json({ ok: true, skills: [] }));
+      }
+      if (url.startsWith(`${GW_B}/v1/config`) && init?.method === 'POST') {
+        return deferredAndroidConfig.promise;
+      }
+      return Promise.resolve(Response.json({ ok: true }));
+    });
+
+    const apiMod = await import('../src/state/productApiClient');
+
+    // 1. server-hub late success after gateway switch must not overwrite osmat.v2.settings
+    apiMod.setStoredGatewayBaseUrl(GW_A);
+    await apiMod.fetchProductBootstrap();
+    const pendingHub = apiMod.updateProductSettings({ startInstruction: 'stale-hub-A' });
+
+    apiMod.setStoredGatewayBaseUrl(GW_B);
+    await apiMod.fetchProductBootstrap();
+    expect(JSON.parse(window.localStorage.getItem('osmat.v2.settings') ?? '{}').startInstruction).toBe('android-prompt-B');
+
+    deferredHubSettings.resolve(Response.json({
+      ok: true,
+      settings: { defaultModelId: 'model-A', startInstruction: 'stale-hub-A' },
+    }));
+    const hubOutcome = await pendingHub;
+    expect(hubOutcome.ok).toBe(true);
+    expect(JSON.parse(window.localStorage.getItem('osmat.v2.settings') ?? '{}').startInstruction).toBe('android-prompt-B');
+
+    // 2. android-standalone late success after gateway switch must not overwrite osmat.v2.settings
+    const pendingAndroid = apiMod.updateProductSettings({ startInstruction: 'stale-android-B' });
+    apiMod.setStoredGatewayBaseUrl(GW_A);
+    await apiMod.fetchProductBootstrap();
+    expect(JSON.parse(window.localStorage.getItem('osmat.v2.settings') ?? '{}').startInstruction).toBe('prompt-A');
+
+    deferredAndroidConfig.resolve(Response.json({
+      ok: true,
+      config: { defaultModel: 'android-model-B', startInstruction: 'stale-android-B' },
+    }));
+    const androidOutcome = await pendingAndroid;
+    expect(androidOutcome.ok).toBe(true);
+    expect(JSON.parse(window.localStorage.getItem('osmat.v2.settings') ?? '{}').startInstruction).toBe('prompt-A');
   });
 });

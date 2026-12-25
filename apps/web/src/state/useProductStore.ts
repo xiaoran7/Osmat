@@ -636,7 +636,7 @@ export function useProductStore(options?: {
 
   const updateSettings = useCallback(async (patch: ProductSettingsPatch): Promise<boolean> => {
     const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
-    const outcome = await updateProductSettings(patch, settingsRef.current);
+    const outcome = await updateProductSettings(patch, settingsRef.current, scopeGuard.isCurrent);
     if (!scopeGuard.isCurrent()) return false;
     setSettings(outcome.settings);
     if (outcome.ok) {
