@@ -8,6 +8,7 @@ import {
   normalizeBucketList,
   normalizeQuotaCard,
   normalizeQuotaWindow,
+  normalizeUsageSummary,
   parseMcpRpcResponse,
   summarizeUsageWindowFromSeries,
 } from '../src/magpie-cloud-normalizers.js';
@@ -136,5 +137,139 @@ describe('@osmat/plugins Magpie pure payload normalizers', () => {
         'req-1',
       ),
     ).toEqual({});
+  });
+
+  it('aggregates 30d and all windows from series-only usage payloads while preserving explicit top-level totals', () => {
+    const day2Iso = new Date(Date.now() - 2 * 86400_000).toISOString();
+    const day20Iso = new Date(Date.now() - 20 * 86400_000).toISOString();
+    const day45Iso = new Date(Date.now() - 45 * 86400_000).toISOString();
+
+    const seriesOnlyPayload = {
+      series: [
+        {
+          time: day2Iso,
+          calls: 3,
+          input: 1000,
+          output: 500,
+          cost: 0.3,
+          errors: 0,
+          by: {
+            model: { 'gpt-5': { calls: 3, input: 1000, output: 500, cost: 0.3 } },
+            provider: { openai: { calls: 3, input: 1000, output: 500, cost: 0.3 } },
+            account: { 'acc-a': { calls: 3, input: 1000, output: 500, cost: 0.3 } },
+          },
+        },
+        {
+          time: day20Iso,
+          calls: 4,
+          input: 2000,
+          output: 1000,
+          cost: 0.7,
+          errors: 1,
+          by: {
+            model: { 'claude-sonnet': { calls: 4, input: 2000, output: 1000, cost: 0.7, errors: 1 } },
+            provider: { anthropic: { calls: 4, input: 2000, output: 1000, cost: 0.7, errors: 1 } },
+            account: { 'acc-b': { calls: 4, input: 2000, output: 1000, cost: 0.7, errors: 1 } },
+          },
+        },
+        {
+          time: day45Iso,
+          calls: 10,
+          input: 5000,
+          output: 2000,
+          cost: 2.0,
+          errors: 2,
+          by: {
+            model: { 'legacy-model': { calls: 10, input: 5000, output: 2000, cost: 2.0, errors: 2 } },
+            provider: { legacy: { calls: 10, input: 5000, output: 2000, cost: 2.0, errors: 2 } },
+            account: { 'acc-old': { calls: 10, input: 5000, output: 2000, cost: 2.0, errors: 2 } },
+          },
+        },
+      ],
+    };
+
+    const agg30d = summarizeUsageWindowFromSeries(seriesOnlyPayload, '30d');
+    expect(agg30d).toMatchObject({
+      requests: 7,
+      inputTokens: 3000,
+      outputTokens: 1500,
+      totalTokens: 4500,
+      errors: 1,
+    });
+    expect(agg30d?.costUsd).toBeCloseTo(1.0, 6);
+    expect(agg30d?.byModel.map((b) => b.key)).toEqual(['claude-sonnet', 'gpt-5']);
+    expect(agg30d?.byProvider.map((b) => b.key)).toEqual(['anthropic', 'openai']);
+    expect(agg30d?.byAccount.map((b) => b.key)).toEqual(['acc-b', 'acc-a']);
+
+    const norm30d = normalizeUsageSummary(seriesOnlyPayload, '30d');
+    expect(norm30d).toMatchObject({
+      ok: true,
+      window: '30d',
+      requests: 7,
+      totalTokens: 4500,
+    });
+    expect(norm30d.byModel).toHaveLength(2);
+
+    const aggAll = summarizeUsageWindowFromSeries(seriesOnlyPayload, 'all');
+    expect(aggAll).toMatchObject({
+      requests: 17,
+      inputTokens: 8000,
+      outputTokens: 3500,
+      totalTokens: 11500,
+      errors: 3,
+    });
+    expect(aggAll?.costUsd).toBeCloseTo(3.0, 6);
+    expect(aggAll?.byModel.map((b) => b.key)).toEqual(['legacy-model', 'claude-sonnet', 'gpt-5']);
+
+    const normAll = normalizeUsageSummary(seriesOnlyPayload, 'all');
+    expect(normAll).toMatchObject({
+      ok: true,
+      window: 'all',
+      requests: 17,
+      totalTokens: 11500,
+    });
+    expect(normAll.byProvider).toHaveLength(3);
+    expect(normAll.byAccount).toHaveLength(3);
+
+    // Explicit top-level totals/summary take precedence on 30d and all responses
+    const withTotalsPayload = {
+      ...seriesOnlyPayload,
+      totals: { requests: 99, input_tokens: 40_000, output_tokens: 10_000, cost_usd: 9.5, errors: 0 },
+      by_model: [{ model: 'explicit-top-model', requests: 99, input_tokens: 40_000, output_tokens: 10_000, cost_usd: 9.5 }],
+    };
+    const norm30dTotals = normalizeUsageSummary(withTotalsPayload, '30d');
+    expect(norm30dTotals).toMatchObject({ requests: 99, totalTokens: 50_000, costUsd: 9.5 });
+    expect(norm30dTotals.byModel.map((b) => b.key)).toEqual(['explicit-top-model']);
+
+    const withSummaryPayload = {
+      ...seriesOnlyPayload,
+      summary: { calls: 120, input: 60_000, output: 15_000, cost: 12.0 },
+    };
+    const normAllSummary = normalizeUsageSummary(withSummaryPayload, 'all');
+    expect(normAllSummary).toMatchObject({ requests: 120, totalTokens: 75_000, costUsd: 12.0 });
+  });
+
+  it('derives consistent usedPct from remaining_pct in quota windows and card-level overrides', () => {
+    expect(normalizeQuotaWindow({ label: '5h', remaining_pct: 65 })).toMatchObject({
+      label: '5h',
+      usedPct: 35,
+      remainingPct: 65,
+    });
+    expect(normalizeQuotaWindow({ label: 'clamped-high', remaining_pct: 125 })).toMatchObject({
+      usedPct: 0,
+      remainingPct: 125,
+    });
+    expect(normalizeQuotaWindow({ label: 'clamped-low', remaining_pct: -10 })).toMatchObject({
+      usedPct: 100,
+      remainingPct: -10,
+    });
+
+    const overrideCard = normalizeQuotaCard({ remaining_pct: 80, windows: [{ used: 50 }] }, 0);
+    expect(overrideCard.usedPct).toBe(20);
+    expect(overrideCard.remainingPct).toBe(80);
+
+    const derivedFromWinCard = normalizeQuotaCard({ windows: [{ label: '5h', remaining_pct: 65 }] }, 1);
+    expect(derivedFromWinCard.usedPct).toBe(35);
+    expect(derivedFromWinCard.remainingPct).toBe(65);
   });
 });

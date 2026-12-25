@@ -7,7 +7,6 @@
  */
 import {
   classifyMagpieModel,
-  isAnthropicEndpointBase,
   redactUrlSecretsInMessage,
   resolveModelListUrl,
   type RawMagpieModel,
@@ -27,6 +26,7 @@ import {
   updateProductSettings,
   withAndroidLoopbackAuth,
 } from './productApiClient';
+import { buildDirectModelProbeHeaders } from './productModelProbe';
 import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBridge';
 
 export function normalizeModelEndpointBase(rawUrl: string): string {
@@ -313,14 +313,7 @@ export async function probeEndpointModels(params: {
   if (!cleanBase) {
     return { ok: false, models: [], error: '请先填写模型接口地址' };
   }
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (cleanKey) {
-    headers.Authorization = `Bearer ${cleanKey}`;
-    if (isAnthropicEndpointBase(cleanBase)) {
-      headers['x-api-key'] = cleanKey;
-      headers['anthropic-version'] = '2023-06-01';
-    }
-  }
+  const headers = buildDirectModelProbeHeaders(cleanBase, cleanKey);
   const res = await fetchJsonWithTimeout(resolveModelListUrl(cleanBase), { headers, signal: params.signal }, 8_000);
   if (res.aborted) return { ok: false, models: [], aborted: true };
   if (res.ok) {
@@ -700,7 +693,7 @@ export async function removeFcmDeviceToken(deviceId: string): Promise<{ ok: bool
 export async function sendFcmPushNotification(params: {
   title?: string;
   body?: string;
-  type?: 'reply' | 'approval' | 'test' | 'alert';
+  type?: 'reply' | 'approval' | 'error' | 'test' | 'alert';
   sessionId?: string;
   runId?: string;
   approvalId?: string;
@@ -734,26 +727,4 @@ export async function sendFcmPushNotification(params: {
       ? 'Firebase 推送请求超时，请检查网络或代理状态后重试'
       : res.networkError || 'Firebase 推送请求失败',
   };
-}
-
-let lastAutoSyncedFcmKey = '';
-
-export async function syncAndroidFcmTokenToHubIfReady(force = false): Promise<boolean> {
-  const conn = getActiveConnectionInfo();
-  if (conn.mode !== 'server-hub') return false;
-  const androidFcm = readAndroidFcmBridgeStatus();
-  if (!androidFcm?.hasToken || !androidFcm.token) {
-    if (androidFcm?.configured) requestAndroidFcmTokenRefresh();
-    return false;
-  }
-  const syncKey = `${conn.hubOrigin || ''}|${androidFcm.token}`;
-  if (!force && syncKey === lastAutoSyncedFcmKey) return true;
-  const res = await registerFcmDeviceToken({
-    token: androidFcm.token,
-    deviceName: androidFcm.deviceName,
-    platform: 'android',
-    appVersion: androidFcm.appVersion,
-  });
-  if (res.ok) lastAutoSyncedFcmKey = syncKey;
-  return res.ok;
 }

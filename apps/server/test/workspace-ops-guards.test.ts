@@ -2,11 +2,12 @@
  * Regression tests for NodeWorkspaceOperations guards, empty anchor-range deletion, and shell cache invalidation.
  * Author: Tanner
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { computeLineHash2 } from '@osmat/harness';
+import { createProtectedDataDirContext, hasForbiddenSegment, resolveJailedWorkspacePath } from '../src/workspace-jail.js';
 import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
 
 const tempDirs: string[] = [];
@@ -160,4 +161,91 @@ describe('NodeWorkspaceOperations guards, range deletion, and shell cache', () =
     expect(timeoutRes.timedOut).toBe(true);
     expect(await ws.listFilePaths()).toEqual(['before-timeout.txt', 'initial.txt']);
   }, 15_000);
+
+  it('blocks all 7 cloud and agent credential paths via canonical workspace-path-guard', async () => {
+    const { root, ws } = createWorkspace();
+    const ctx = createProtectedDataDirContext();
+    const forbiddenPaths = [
+      '.aws/credentials',
+      '.kube/config',
+      '.gnupg/secring.gpg',
+      '.docker/config.json',
+      '.azure/accessTokens.json',
+      '.agenthub/token',
+      '.config/gcloud/credentials.db',
+    ];
+
+    for (const relPath of forbiddenPaths) {
+      expect(hasForbiddenSegment(relPath)).toBe(true);
+      expect(() => resolveJailedWorkspacePath(ws.rootDir, relPath, ctx)).toThrow(/WorkspaceBoundaryError.*forbidden/i);
+
+      const readRes = await ws.readFile({ path: relPath });
+      expect(readRes.ok).toBe(false);
+      expect(readRes.error).toMatch(/WorkspaceBoundaryError.*forbidden/i);
+      expect(readRes.error).not.toContain(root);
+      expect(readRes.error).not.toContain(ws.rootDir);
+
+      const writeRes = await ws.writeFile({ path: relPath, content: 'redacted-fixture\n' });
+      expect(writeRes.ok).toBe(false);
+      expect(writeRes.error).toMatch(/WorkspaceBoundaryError.*forbidden/i);
+    }
+  });
+
+  it('sanitizes ELOOP and ENOTDIR errors without leaking host paths while keeping broken symlink rejection', async () => {
+    const { root, ws } = createWorkspace();
+    const ctx = createProtectedDataDirContext();
+
+    writeFileSync(join(root, 'plain.txt'), 'content\n', 'utf8');
+    let enotdirMsg = '';
+    try {
+      resolveJailedWorkspacePath(ws.rootDir, 'plain.txt/nested', ctx);
+    } catch (err) {
+      enotdirMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(enotdirMsg).toMatch(/^WorkspaceBoundaryError:.*non-directory/i);
+    expect(enotdirMsg).toContain('plain.txt/nested');
+    expect(enotdirMsg).not.toContain(root);
+    expect(enotdirMsg).not.toContain(ws.rootDir);
+
+    if (process.platform !== 'win32') {
+      symlinkSync('cycle-b', join(root, 'cycle-a'));
+      symlinkSync('cycle-a', join(root, 'cycle-b'));
+      let eloopMsg = '';
+      try {
+        resolveJailedWorkspacePath(ws.rootDir, 'cycle-a/sub', ctx);
+      } catch (err) {
+        eloopMsg = err instanceof Error ? err.message : String(err);
+      }
+      expect(eloopMsg).toMatch(/^WorkspaceBoundaryError:.*ELOOP/i);
+      expect(eloopMsg).toContain('cycle-a/sub');
+      expect(eloopMsg).not.toContain(root);
+      expect(eloopMsg).not.toContain(ws.rootDir);
+
+      symlinkSync('does-not-exist', join(root, 'dangling-link'));
+      expect(() => resolveJailedWorkspacePath(ws.rootDir, 'dangling-link', ctx)).toThrow(
+        'WorkspaceBoundaryError: broken symlink "dangling-link" rejected.',
+      );
+    }
+  });
+
+  it('preserves POSIX 0o755 file mode across writeFile and editFile while leaving new files at default mode', async () => {
+    if (process.platform === 'win32') return;
+    const { root, ws } = createWorkspace();
+    const scriptPath = join(root, 'deploy.sh');
+    writeFileSync(scriptPath, '#!/bin/sh\necho v1\n', 'utf8');
+    chmodSync(scriptPath, 0o755);
+
+    const writeRes = await ws.writeFile({ path: 'deploy.sh', content: '#!/bin/sh\necho v2\n' });
+    expect(writeRes.ok).toBe(true);
+    expect(statSync(scriptPath).mode & 0o777).toBe(0o755);
+
+    const editRes = await ws.editFile({ path: 'deploy.sh', oldText: 'echo v2', newText: 'echo v3' });
+    expect(editRes.ok).toBe(true);
+    expect(statSync(scriptPath).mode & 0o777).toBe(0o755);
+    expect(readFileSync(scriptPath, 'utf8')).toBe('#!/bin/sh\necho v3\n');
+
+    const createRes = await ws.writeFile({ path: 'fresh.txt', content: 'hello\n' });
+    expect(createRes.ok).toBe(true);
+    expect(statSync(join(root, 'fresh.txt')).mode & 0o111).toBe(0);
+  });
 });

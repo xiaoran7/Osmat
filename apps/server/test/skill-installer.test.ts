@@ -4,13 +4,20 @@
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { extractFrontmatterSkillId, loadDiskSkillsFromOsmatHome, parseSkillMarkdownFile } from '../src/osmat-home.js';
 import { ProductStore } from '../src/product-store.js';
-import { normalizeSkillRepo, SkillInstaller } from '../src/skill-installer.js';
+import { normalizeSkillRepo, SkillInstaller, SkillInstallError } from '../src/skill-installer.js';
+import { execGit } from '../src/worktree-git-helpers.js';
+
+vi.mock('../src/worktree-git-helpers.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/worktree-git-helpers.js')>();
+  return { ...actual, execGit: vi.fn(actual.execGit) };
+});
 
 const REPO = 'https://example.com/me/skills';
 let dir = '';
@@ -215,6 +222,115 @@ describe('SkillInstaller', () => {
     expect(normalizeSkillRepo('https://github.com/me/skills.git/')).toBe('https://github.com/me/skills');
     for (const bad of ['', 'file:///etc', 'http://github.com/a/b', 'https://u:p@github.com/a/b', 'https://github.com/a/b/tree/main/x', '--upload-pack=x', 'git@github.com:a/b.git']) {
       expect(() => normalizeSkillRepo(bad)).toThrow();
+    }
+  });
+
+  it('rejects loopback, private, link-local, Tailnet, and local-domain URLs', async () => {
+    const blocked = [
+      'https://127.0.0.1:8443/org/repo',
+      'https://[::1]/org/repo',
+      'https://10.0.0.1/org/repo',
+      'https://172.16.0.1/org/repo',
+      'https://192.168.1.1/org/repo',
+      'https://169.254.169.254/org/repo',
+      'https://100.64.0.1/org/repo',
+      'https://host.local/org/repo',
+      'https://localhost/org/repo',
+      'https://metadata.google.internal/org/repo',
+    ];
+    for (const url of blocked) {
+      expect(() => normalizeSkillRepo(url)).toThrow(SkillInstallError);
+    }
+
+    let probeConnections = 0;
+    const probe = createServer((socket) => {
+      probeConnections += 1;
+      socket.destroy();
+    });
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const addr = probe.address();
+    const probePort = typeof addr === 'object' && addr ? addr.port : 0;
+    try {
+      const publicInstaller = new SkillInstaller({
+        getSkill: (id) => store.getSkill(id),
+        reload: () => store.syncDiskSkillsIfStaleAsync(true),
+      }, store.skillsDir);
+      await expect(publicInstaller.preview(`https://127.0.0.1:${probePort}/org/repo`)).rejects.toThrow(SkillInstallError);
+      expect(probeConnections).toBe(0);
+    } finally {
+      await new Promise<void>((resolve) => probe.close(() => resolve()));
+    }
+  });
+
+  it('blocks hostnames resolving to non-public IPs before invoking git', async () => {
+    const mockedGit = vi.mocked(execGit);
+    for (const ip of [
+      { address: '127.0.0.1', family: 4 },
+      { address: '10.0.0.5', family: 4 },
+      { address: '100.64.0.1', family: 4 },
+      { address: '::1', family: 6 },
+    ]) {
+      mockedGit.mockClear();
+      const dnsInstaller = new SkillInstaller(
+        { getSkill: (id) => store.getSkill(id), reload: () => store.syncDiskSkillsIfStaleAsync(true) },
+        store.skillsDir,
+        (repo) => repo,
+        async () => [ip],
+      );
+      await expect(dnsInstaller.preview('https://evil.example/org/repo')).rejects.toThrow(SkillInstallError);
+      expect(mockedGit).not.toHaveBeenCalled();
+    }
+
+    await installer.install(REPO, commit(), ['skills/report']);
+    mockedGit.mockClear();
+    const checkInstaller = new SkillInstaller(
+      { getSkill: (id) => store.getSkill(id), reload: () => store.syncDiskSkillsIfStaleAsync(true) },
+      store.skillsDir,
+      (repo) => repo,
+      async () => [{ address: '127.0.0.1', family: 4 }],
+    );
+    expect(await checkInstaller.latestCommits()).toEqual({ [REPO]: { error: '无法读取仓库。' } });
+    expect(mockedGit).not.toHaveBeenCalled();
+  });
+
+  it('disables git HTTP redirects and does not echo raw git stderr to clients', async () => {
+    const mockedGit = vi.mocked(execGit);
+    const head = commit();
+    mockedGit.mockClear();
+    await installer.preview(REPO);
+    const cloneCall = mockedGit.mock.calls.find(([, args]) => args.includes('clone'));
+    expect(cloneCall).toBeDefined();
+    const cloneArgs = cloneCall![1];
+    expect(cloneArgs).toContain('http.followRedirects=false');
+
+    await installer.install(REPO, head, ['skills/report']);
+    mockedGit.mockClear();
+    await installer.latestCommits();
+    const lsRemoteCall = mockedGit.mock.calls.find(([, args]) => args.includes('ls-remote'));
+    expect(lsRemoteCall).toBeDefined();
+    expect(lsRemoteCall![1]).toContain('http.followRedirects=false');
+
+    const missingPath = join(dir, 'does-not-exist-secret-path');
+    const failingInstaller = new SkillInstaller(
+      { getSkill: (id) => store.getSkill(id), reload: () => store.syncDiskSkillsIfStaleAsync(true) },
+      store.skillsDir,
+      () => pathToFileURL(missingPath).href,
+    );
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      let caught: unknown;
+      try {
+        await failingInstaller.preview(REPO);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(SkillInstallError);
+      const message = (caught as Error).message;
+      expect(message).not.toContain('fatal:');
+      expect(message).not.toContain('does-not-exist-secret-path');
+      expect(warnSpy).toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
     }
   });
 });

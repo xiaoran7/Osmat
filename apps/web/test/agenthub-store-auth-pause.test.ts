@@ -187,16 +187,26 @@ vi.mock('../src/state/agentHubWake', () => ({
 
 const streamSpy = vi.hoisted(() => ({
   onEvent: null as ((env: Record<string, unknown>) => void) | null,
+  onReady: null as ((runnerIds: readonly string[]) => void) | null,
 }));
 
 vi.mock('../src/lib/agenthubRemoteClient', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/lib/agenthubRemoteClient')>();
   return {
     ...actual,
-    subscribeRemoteStream: (_after: number, onEvent: (env: Record<string, unknown>) => void) => {
+    subscribeRemoteStream: (
+      _after: number,
+      onEvent: (env: Record<string, unknown>) => void,
+      _onState?: unknown,
+      _onResync?: unknown,
+      _onBindings?: unknown,
+      onReady?: (runnerIds: readonly string[]) => void,
+    ) => {
       streamSpy.onEvent = onEvent;
+      streamSpy.onReady = onReady ?? null;
       return () => {
         if (streamSpy.onEvent === onEvent) streamSpy.onEvent = null;
+        if (streamSpy.onReady === onReady) streamSpy.onReady = null;
       };
     },
     reviveRemoteStreams: vi.fn(() => true),
@@ -262,6 +272,7 @@ describe('useAgentHubStore auth-expired polling pause', () => {
     preloaderSpy.clear.mockReset();
     preloaderSpy.update.mockReset();
     wakeSpy.trigger = null;
+    streamSpy.onReady = null;
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -565,6 +576,83 @@ describe('useAgentHubStore auth-expired polling pause', () => {
     preloaderSpy.resync.mockClear();
     await vi.advanceTimersByTimeAsync(4_000);
     expect(preloaderSpy.resync).toHaveBeenCalled();
+
+    mounted.unmount();
+  });
+
+  it('forwards localOnly on throttled trailing /hello retries during 401 auth pause, blocks cloud /hello, and resumes on osmat:hub-token-ready', async () => {
+    vi.useFakeTimers();
+    const mockWin = setupBrowserGlobals();
+
+    let authPaused = true;
+    const localHelloUrls: string[] = [];
+    const cloudHelloUrls: string[] = [];
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'https://osmat.example.test');
+      if (url.pathname === '/v3/remote/sessions') {
+        if (authPaused) {
+          return Response.json({
+            ok: true,
+            local_direct: true,
+            gateway_unavailable: true,
+            gateway_status: 401,
+            gateway_error: 'unauthorized',
+            gateway_auth_error: true,
+            runners: [{ runner_id: 'runner-local', local_direct: true, online: true }],
+            sessions: [],
+          });
+        }
+        return Response.json({
+          ok: true,
+          cursor: 55,
+          runners: [
+            { runner_id: 'runner-local', local_direct: true, online: true },
+            { runner_id: 'cloud-1', online: true },
+          ],
+          sessions: [],
+        });
+      }
+      if (url.pathname.endsWith('/hello')) {
+        if (url.searchParams.get('osmat_local') === '1') localHelloUrls.push(url.pathname + url.search);
+        else cloudHelloUrls.push(url.pathname + url.search);
+        return Response.json({ ok: true, runner: { runner_id: 'runner-local', online: true, local_direct: true } });
+      }
+      return Response.json({ ok: true }, { status: 200 });
+    }));
+
+    const mounted = reactHarness.mount(() => useAgentHubStore({
+      agentHubBaseUrl: 'https://hub-hello-401.example.test',
+      hasAgentHubAuth: true,
+      agentHubAuthFingerprint: 'fp-hello-401',
+      onToast: () => {},
+    }));
+
+    // Initial mount hits gateway 401 with local-direct runner -> localOnly /hello succeeds
+    await vi.advanceTimersByTimeAsync(0);
+    expect(localHelloUrls.length).toBe(1);
+    expect(cloudHelloUrls).toEqual([]);
+
+    // Rapid localOnly hydration cycles within HELLO_READY_THROTTLE_MS (1500ms) trigger trailing timers
+    for (let i = 0; i < 3; i += 1) {
+      await mounted.get().refreshSnapshot({ silent: true });
+      await vi.advanceTimersByTimeAsync(100);
+      await mounted.get().refreshSnapshot({ silent: true });
+      await vi.advanceTimersByTimeAsync(1_700);
+    }
+    expect(localHelloUrls.length).toBeGreaterThanOrEqual(4);
+    expect(cloudHelloUrls).toEqual([]);
+
+    // Non-local SSE-triggered /hello is blocked while auth pause is active
+    streamSpy.onReady?.(['cloud-1']);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(cloudHelloUrls).toEqual([]);
+
+    // Re-authentication via osmat:hub-token-ready resumes normal cloud /hello hydration
+    authPaused = false;
+    mockWin.dispatchEvent(new Event('osmat:hub-token-ready'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cloudHelloUrls).toContain('/v3/remote/runners/cloud-1/hello');
 
     mounted.unmount();
   });
