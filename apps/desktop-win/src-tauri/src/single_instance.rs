@@ -442,11 +442,13 @@ pub fn register_active_single_instance_server(server: Arc<SingleInstanceServer>)
 }
 
 pub fn shutdown_active_single_instance_server() {
-    if let Some(server) = active_single_instance_server()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
+    let server = {
+        active_single_instance_server()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    };
+    if let Some(server) = server {
         server.shutdown();
     }
 }
@@ -668,6 +670,58 @@ mod tests {
         // Port must be immediately rebindable by a relaunched host instance.
         let rebound = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
             .expect("port should be released immediately after shutdown");
+        drop(rebound);
+    }
+
+    #[test]
+    fn concurrent_quit_callback_and_external_shutdown_do_not_deadlock() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        let tok = generate_instance_token();
+        let server = Arc::new(SingleInstanceServer::start(listener, tok.clone()));
+        register_active_single_instance_server(Arc::clone(&server));
+
+        let (quit_entered_tx, quit_entered_rx) = mpsc::channel();
+        let (shutdown_started_tx, shutdown_started_rx) = mpsc::channel();
+        let (shutdown_done_tx, shutdown_done_rx) = mpsc::channel();
+        let quit_completed = Arc::new(AtomicBool::new(false));
+        let quit_completed_cb = Arc::clone(&quit_completed);
+
+        server.attach_callbacks(
+            || {},
+            move || {
+                let _ = quit_entered_tx.send(());
+                let _ = shutdown_started_rx.recv_timeout(Duration::from_secs(2));
+                // Give the external thread time to enter `shutdown_active_single_instance_server()`
+                // and block on `handle.join()` before the accept thread calls it too.
+                thread::sleep(Duration::from_millis(30));
+                shutdown_active_single_instance_server();
+                quit_completed_cb.store(true, Ordering::SeqCst);
+            },
+        );
+
+        let external_shutdown = thread::spawn(move || {
+            quit_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("accept thread should enter QUIT callback");
+            let _ = shutdown_started_tx.send(());
+            shutdown_active_single_instance_server();
+            let _ = shutdown_done_tx.send(());
+        });
+
+        assert!(send_authenticated_command_to_port(port, "QUIT", &tok).is_some());
+
+        shutdown_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("external shutdown must not deadlock with accept-thread QUIT callback");
+        external_shutdown
+            .join()
+            .expect("external shutdown thread should exit cleanly");
+        assert!(quit_completed.load(Ordering::SeqCst));
+
+        // Port must be released and immediately rebindable after concurrent quit/shutdown.
+        let rebound = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
+            .expect("port should be released after concurrent quit/shutdown");
         drop(rebound);
     }
 }
