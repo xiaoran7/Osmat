@@ -22,6 +22,78 @@ export function deriveBranchPromptKey(
   return leafId ?? ROOT_BRANCH_PROMPT_KEY;
 }
 
+function hasNonEmptyParentId(entry: SessionTreeEntry): boolean {
+  return typeof entry.parentId === 'string' && entry.parentId.trim().length > 0;
+}
+
+/**
+ * Pure active-branch projection shared across protocol consumers:
+ * - Returns `[]` when `entries` is empty or `activeLeafId === null` (explicit root).
+ * - Preserves legacy flat sessions (`!hasTreeLinks && activeLeafId === undefined`) as a shallow copy.
+ * - Walks `parentId` links from `effectiveLeafId` with cycle protection, returns `[]` if missing,
+ *   and preserves any leading flat legacy prefix before the walked root.
+ */
+export function projectActiveBranchEntries(
+  entries: readonly SessionTreeEntry[],
+  activeLeafId?: string | null,
+): SessionTreeEntry[] {
+  if (entries.length === 0 || activeLeafId === null) return [];
+  const hasTreeLinks = entries.some(hasNonEmptyParentId);
+  if (!hasTreeLinks && activeLeafId === undefined) {
+    return entries.slice();
+  }
+
+  const effectiveLeafId = resolveEffectiveSessionLeafId(entries, activeLeafId);
+  if (!effectiveLeafId) return [];
+
+  const byId = new Map<string, SessionTreeEntry>();
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    byId.set(entry.id, entry);
+  }
+  const leaf = byId.get(effectiveLeafId);
+  if (!leaf) return [];
+
+  const chain: SessionTreeEntry[] = [];
+  const seen = new Set<string>();
+  let cursor: SessionTreeEntry | undefined = leaf;
+  while (cursor && !seen.has(cursor.id)) {
+    seen.add(cursor.id);
+    chain.push(cursor);
+    const parentId: string = typeof cursor.parentId === 'string' ? cursor.parentId.trim() : '';
+    cursor = parentId ? byId.get(parentId) : undefined;
+  }
+  chain.reverse();
+
+  const head = chain[0];
+  if (head && !hasNonEmptyParentId(head) && head.kind !== 'user') {
+    const headIdx = entries.findIndex((e) => e.id === head.id);
+    if (headIdx > 0 && entries.slice(0, headIdx).every((e) => !hasNonEmptyParentId(e))) {
+      return [...entries.slice(0, headIdx), ...chain];
+    }
+  }
+  return chain;
+}
+
+/**
+ * Derives a single-line sidebar preview (max 140 chars) from the latest non-empty
+ * `assistant` or `user` message on the active branch.
+ */
+export function deriveBranchPreview(
+  entries: readonly SessionTreeEntry[],
+  activeLeafId?: string | null,
+): string {
+  const branchEntries = projectActiveBranchEntries(entries, activeLeafId);
+  for (let i = branchEntries.length - 1; i >= 0; i -= 1) {
+    const entry = branchEntries[i]!;
+    if ((entry.kind === 'assistant' || entry.kind === 'user') && entry.content) {
+      const normalized = entry.content.replace(/\s+/g, ' ').trim();
+      if (normalized) return normalized.slice(0, 140);
+    }
+  }
+  return '';
+}
+
 function parseTodoWriteToolResult(content: string | undefined): TodoChecklistItem[] | null {
   if (!content) return null;
   try {

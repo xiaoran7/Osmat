@@ -124,6 +124,97 @@ class LoopbackSessionSearchTest {
         }
     }
 
+    @Test
+    fun getSessionsSearchExcludesArchivedByDefaultAndDeduplicatesMultiMatchSessions() {
+        val tempRoot = Files.createTempDirectory("osmat-loopback-search-arch-").toFile()
+        val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(tempRoot, "store"))
+        try {
+            val now = System.currentTimeMillis()
+            store.upsertSession(
+                SecureConfigStore.StoredSessionRecord(
+                    id = "sess-active-heavy",
+                    title = "多条命中活跃会话",
+                    updatedAt = now - 5_000,
+                    messages = (0 until 25).map { idx ->
+                        SecureConfigStore.StoredSessionMessage(
+                            role = if (idx % 2 == 0) "user" else "assistant",
+                            content = "消息 #$idx 提及了 loopback-dedup 关键字",
+                            timestampMs = now - 30_000 + idx * 500L,
+                            entryId = "heavy-$idx",
+                        )
+                    },
+                ),
+            )
+            store.upsertSession(
+                SecureConfigStore.StoredSessionRecord(
+                    id = "sess-active-second",
+                    title = "第二条活跃会话",
+                    updatedAt = now - 10_000,
+                    messages = listOf(
+                        SecureConfigStore.StoredSessionMessage(
+                            role = "user",
+                            content = "单条 loopback-dedup 记录",
+                            timestampMs = now - 10_000,
+                            entryId = "second-0",
+                        ),
+                    ),
+                ),
+            )
+            store.upsertSession(
+                SecureConfigStore.StoredSessionRecord(
+                    id = "sess-archived-only",
+                    title = "已归档会话",
+                    updatedAt = now - 1_000,
+                    archived = true,
+                    messages = listOf(
+                        SecureConfigStore.StoredSessionMessage(
+                            role = "assistant",
+                            content = "归档中的 loopback-dedup 记录",
+                            timestampMs = now - 1_000,
+                            entryId = "arch-0",
+                        ),
+                    ),
+                ),
+            )
+
+            LoopbackControlServer(
+                requestedPort = 0,
+                assetLoader = { null },
+                configStore = store,
+                posixShell = EmbeddedPosixShell(workspaceRoot = File(tempRoot, "ws")),
+                authToken = "search-secret",
+            ).use { server ->
+                val port = server.start()
+                val headers = mapOf("X-Osmat-Token" to "search-secret")
+
+                // Default: archived excluded, heavy session deduplicated to 1 hit (newest message)
+                val (codeDefault, bodyDefault) = rawGet(port, "/v1/sessions/search?q=loopback-dedup&limit=20&offset=0", headers)
+                assertEquals(200, codeDefault)
+                val defaultObj = json.parseToJsonElement(bodyDefault).jsonObject
+                assertEquals(2, defaultObj["count"]?.jsonPrimitive?.intOrNull)
+                val defaultIds = defaultObj["hits"]!!.jsonArray.map { it.jsonObject["sessionId"]!!.jsonPrimitive.content }
+                assertEquals(listOf("sess-active-heavy", "sess-active-second"), defaultIds)
+                assertEquals("heavy-24", defaultObj["hits"]!!.jsonArray[0].jsonObject["entryId"]?.jsonPrimitive?.content)
+
+                // includeArchived=true includes archived session
+                val (codeTrue, bodyTrue) = rawGet(port, "/v1/sessions/search?q=loopback-dedup&includeArchived=true", headers)
+                assertEquals(200, codeTrue)
+                val trueIds = json.parseToJsonElement(bodyTrue).jsonObject["hits"]!!.jsonArray
+                    .map { it.jsonObject["sessionId"]!!.jsonPrimitive.content }
+                assertEquals(listOf("sess-archived-only", "sess-active-heavy", "sess-active-second"), trueIds)
+
+                // includeArchived=1 also includes archived session
+                val (codeOne, bodyOne) = rawGet(port, "/v1/sessions/search?q=loopback-dedup&includeArchived=1", headers)
+                assertEquals(200, codeOne)
+                val oneIds = json.parseToJsonElement(bodyOne).jsonObject["hits"]!!.jsonArray
+                    .map { it.jsonObject["sessionId"]!!.jsonPrimitive.content }
+                assertEquals(listOf("sess-archived-only", "sess-active-heavy", "sess-active-second"), oneIds)
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
     private fun rawGet(port: Int, path: String, headers: Map<String, String>): Pair<Int, String> {
         Socket().use { sock ->
             sock.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 3_000)

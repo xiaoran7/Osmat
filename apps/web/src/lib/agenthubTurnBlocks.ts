@@ -30,9 +30,33 @@ function mergeAssistantTextSegments(prevText: string, nextText: string): string 
   return `${a}\n\n${b}`;
 }
 
+function sameActivityEntries(
+  prev: ReadonlyArray<ConversationActivityEntry>,
+  next: ReadonlyArray<ConversationActivityEntry>,
+): boolean {
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i]!;
+    const b = next[i]!;
+    if (a.type !== b.type) return false;
+    if (a.type === 'tool') {
+      if (b.type !== 'tool' || a.item !== b.item) return false;
+    } else if (b.type !== 'thinking' || a.id !== b.id || a.text !== b.text || a.unclosed !== b.unclosed) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function buildTurnRenderBlocks(
   items: ReadonlyArray<MergedRemoteTranscriptItem>,
-  options: { mergeAdjacentTools?: boolean; showReasoning?: boolean; showToolActivity?: boolean; isStreaming?: boolean } = {},
+  options: {
+    mergeAdjacentTools?: boolean;
+    showReasoning?: boolean;
+    showToolActivity?: boolean;
+    isStreaming?: boolean;
+    previousBlocks?: ReadonlyArray<TurnRenderBlock>;
+  } = {},
 ): TurnRenderBlock[] {
   const mergeAdjacent = options.mergeAdjacentTools !== false;
   const includeReasoning = options.showReasoning !== false;
@@ -179,5 +203,24 @@ export function buildTurnRenderBlocks(
     }
   }
   flushBuffer(true);
+
+  if (options.previousBlocks && options.previousBlocks.length > 0) {
+    const prevActivityByKey = new Map<string, ConversationActivityEntry[]>();
+    for (const prev of options.previousBlocks) {
+      if (prev.kind === 'activity') {
+        prevActivityByKey.set(prev.key, prev.entries);
+      }
+    }
+    if (prevActivityByKey.size > 0) {
+      for (const block of blocks) {
+        if (block.kind !== 'activity') continue;
+        const prevEntries = prevActivityByKey.get(block.key);
+        if (prevEntries && sameActivityEntries(prevEntries, block.entries)) {
+          block.entries = prevEntries;
+        }
+      }
+    }
+  }
+
   return blocks;
 }

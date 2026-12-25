@@ -38,6 +38,7 @@ import {
 import {
   createOptimisticCandidateSession,
   executeCandidateConnect,
+  migrateRemoteHubIdentityState,
   prunePendingCandidateSessions,
   resolvePendingCandidatePlan,
   upsertCandidateSession,
@@ -47,7 +48,7 @@ import { resolveWireWorkspaceId } from '../lib/agenthubSessionTree';
 import { findRemoteModel, resolveRemoteAgentModelOptions, resolveRemoteEffort } from '../lib/agenthubWorkspaceFormat';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { rememberSentImages } from './remotePromptImages';
-import { migrateSessionDraft, type createIdempotencyGuard } from '../utils/experienceContinuity';
+import type { createIdempotencyGuard } from '../utils/experienceContinuity';
 import type { createTimerBag } from './ephemeralStores';
 import {
   interventionKey, questionAttemptKey, removeApprovalFromMap, removeQuestion, remoteUserKey,
@@ -61,7 +62,6 @@ import { DEFAULT_PERMISSION, remotePermissionSettings, type ComposerPermission }
 import { isLaunchWorkspaceOversized, REMOTE_PAYLOAD_TOO_LARGE_ZH } from '../lib/composerSubmitPreflight';
 import { rememberedFolderLaunch, rememberRemoteSession } from './useRemoteComposerPreferences';
 import { buildSessionDraftScopeKey, type DraftScopeIdentity } from './useSharedDraft';
-import { migrateCachedRemoteSessionEvents } from './agentHubPreload';
 import {
   clearAllQuestionDrafts, deleteQuestionDraft, getOrCreateQuestionCmdId, settleQuestionDispatch,
   type QuestionAnswerOutcome,
@@ -141,6 +141,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   const [commands, setCommands] = useState<PendingCommand[]>([]);
   const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
   const retryingPromptIdsRef = useRef<Set<string>>(new Set());
+  const sendingPromptSessionsRef = useRef<Set<string>>(new Set());
   const approvalCmdIdsRef = useRef<Map<string, string>>(new Map());
   const candidateCmdIdsRef = useRef<Map<string, PendingCandidateConnect>>(new Map());
   const fallbackConnectionEpochRef = useRef<number>(0);
@@ -156,6 +157,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     setResolvingIds((prev) => (prev.size === 0 ? prev : new Set()));
     setLaunchingKey(null);
     retryingPromptIdsRef.current.clear();
+    sendingPromptSessionsRef.current.clear();
     approvalCmdIdsRef.current.clear();
     clearAllQuestionDrafts();
     if (candidateCmdIdsRef.current.size > 0) {
@@ -355,6 +357,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           succeeded = true;
           triggerTactileFeedback('confirm');
           updateSessions((prev) => upsertCandidateSession(prev, outcome.resolvedSession, targetHubId, candPidLower));
+          migrateRemoteHubIdentityState({ runnerId: runner.id, fromHubSessionId: targetHubId, toHubSessionId: outcome.authoritativeHubId, draftScope, migrateAttachments });
           scheduleSnap();
           if (navEpoch !== navigationEpochRef.current) return null;
           if (outcome.authoritativeHubId !== targetHubId) {
@@ -379,11 +382,11 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       } finally {
         if (connEpoch === activeConnectionEpochRef.current) {
           idempotencyRef.current.release(guardKey, succeeded);
-          setLaunchingKey(null);
+          setLaunchingKey((prev) => (prev === cand.providerSessionId ? null : prev));
         }
       }
     },
-    [activeConnectionEpochRef, idempotencyRef, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, sessionsRef, setActiveTarget, setSessions, timersRef],
+    [activeConnectionEpochRef, draftScope, idempotencyRef, migrateAttachments, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, sessionsRef, setActiveTarget, setSessions, timersRef],
   );
 
   const changeSessionControl = useCallback(async (
@@ -407,11 +410,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       setSessions(prev => applyConfirmedControlToSessions(prev, runnerId, confirmed, observedAt));
       if (ownerId !== hubSessionId) {
         // An idle sibling can already own this native thread. Keep cached transcript, unsent messages, drafts, and attachments.
-        migrateCachedRemoteSessionEvents(runnerId, hubSessionId, ownerId);
-        flushDraft?.();
-        const draftKey = (id: string) => draftScope ? buildSessionDraftScopeKey({ runnerId, hubSessionId: id }, draftScope) : `ah:${runnerId}::${id}`;
-        migrateSessionDraft(draftKey(hubSessionId), draftKey(ownerId));
-        migrateAttachments?.({ runnerId, hubSessionId }, { runnerId, hubSessionId: ownerId });
+        migrateRemoteHubIdentityState({ runnerId, fromHubSessionId: hubSessionId, toHubSessionId: ownerId, draftScope, flushDraft, migrateAttachments });
         setOptimisticPrompts(prev => prev.map(item =>
           item.runnerId === runnerId && item.hubSessionId === hubSessionId && item.status === 'failed' &&
           item.errorCode === 'native_writer_busy' ? { ...item, hubSessionId: ownerId } : item));
@@ -509,75 +508,80 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         onToastRef.current('该 Runner 尚未就绪（缺少 host_generation），请稍候自动同步');
         return false;
       }
-
-      const optId = `opt_${makeClientCmdId().replace(/-/g, '').slice(0, 10)}`;
-      const clientCmdId = makeClientCmdId();
-      const runnerId = target.runnerId;
-      const hubSessionId = target.hubSessionId;
-      const selected = activeSession?.runnerId === runnerId && activeSession.hubSessionId === hubSessionId;
+      const { runnerId, hubSessionId } = target;
+      const sessionLockKey = `${runnerId}::${hubSessionId}`;
+      if (sendingPromptSessionsRef.current.has(sessionLockKey)) return false;
       const connEpoch = activeConnectionEpochRef.current;
-      const epoch = navigationEpochRef.current;
-      const startedAt = Date.now();
-      const effort = opts.expectedTurnId ? undefined : resolveRemoteEffort(runner, target.agent, opts.model || target.model, opts.effort);
-      const command = buildSendPromptCommand({
-        text,
-        acquireControl,
-        expectedTurnId: opts.expectedTurnId,
-        permissionMode: remotePermissionSettings(opts.permissionMode).permission_mode,
-        model: opts.model,
-        effort,
-        attachments: opts.attachments,
-      });
-      rememberSentImages(runnerId, hubSessionId, clientCmdId, opts.attachments);
-      setOptimisticPrompts((prev) => [
-        ...retainUnreconciled(prev),
-        {
-          id: optId,
-          runnerId,
-          hubSessionId,
+      sendingPromptSessionsRef.current.add(sessionLockKey);
+      try {
+        const optId = `opt_${makeClientCmdId().replace(/-/g, '').slice(0, 10)}`;
+        const clientCmdId = makeClientCmdId();
+        const selected = activeSession?.runnerId === runnerId && activeSession.hubSessionId === hubSessionId;
+        const epoch = navigationEpochRef.current;
+        const startedAt = Date.now();
+        const effort = opts.expectedTurnId ? undefined : resolveRemoteEffort(runner, target.agent, opts.model || target.model, opts.effort);
+        const command = buildSendPromptCommand({
           text,
-          rawText: text,
-          clientCmdId,
-          createdAt: startedAt,
-          status: 'sending',
-          retryCommand: { hostGeneration: hostGen, command },
           acquireControl,
           expectedTurnId: opts.expectedTurnId,
-          priorUserKeys: selected ? new Set(canonicalItems.filter(item => item.kind === 'user')
-            .map(item => opts.expectedTurnId ? item.id : remoteUserKey(item))) : undefined,
-          ...(opts.permissionMode ? { permissionMode: opts.permissionMode } : {}),
-          ...(opts.model ? { model: opts.model } : {}),
-          ...(effort ? { effort } : {}),
-          ...(hasAttachments ? { attachments: opts.attachments } : {}),
-        },
-      ]);
-      if (selected && acquireControl && !target.controlConnected) {
-        setControlPhase((p) => transitionControlFsm(p, { type: 'BEGIN_ACQUIRE' }));
-      }
-      triggerTactileFeedback('tick');
-      const res = await dispatch(runnerId, hubSessionId, hostGen, command, clientCmdId);
-      if (connEpoch !== activeConnectionEpochRef.current) return false;
-      const stillSelected = selected && epoch === navigationEpochRef.current;
-      const errMsg = res.errorMessage ?? '发送远端指令失败';
-      setOptimisticPrompts((prev) => applyDispatchOutcomeToOptimisticPrompt(prev, (it) => it.id === optId, res, { hostGeneration: hostGen, command }, errMsg));
-      if (res.ok) {
-        triggerTactileFeedback('confirm');
-        const turnId = res.data?.receipt?.result?.turn?.id;
-        if (acquireControl && res.status !== 202) {
-          if (stillSelected) setControlPhase(p => p === 'interrupting' ? p : transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
-          setSessions((prev) => applyAcceptedTurnStartToSessions(prev, runnerId, hubSessionId, hostGen, startedAt, turnId, canApplyTurnStart));
+          permissionMode: remotePermissionSettings(opts.permissionMode).permission_mode,
+          model: opts.model,
+          effort,
+          attachments: opts.attachments,
+        });
+        rememberSentImages(runnerId, hubSessionId, clientCmdId, opts.attachments);
+        setOptimisticPrompts((prev) => [
+          ...retainUnreconciled(prev),
+          {
+            id: optId,
+            runnerId,
+            hubSessionId,
+            text,
+            rawText: text,
+            clientCmdId,
+            createdAt: startedAt,
+            status: 'sending',
+            retryCommand: { hostGeneration: hostGen, command },
+            acquireControl,
+            expectedTurnId: opts.expectedTurnId,
+            priorUserKeys: selected ? new Set(canonicalItems.filter(item => item.kind === 'user')
+              .map(item => opts.expectedTurnId ? item.id : remoteUserKey(item))) : undefined,
+            ...(opts.permissionMode ? { permissionMode: opts.permissionMode } : {}),
+            ...(opts.model ? { model: opts.model } : {}),
+            ...(effort ? { effort } : {}),
+            ...(hasAttachments ? { attachments: opts.attachments } : {}),
+          },
+        ]);
+        if (selected && acquireControl && !target.controlConnected) {
+          setControlPhase((p) => transitionControlFsm(p, { type: 'BEGIN_ACQUIRE' }));
         }
-        timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 600);
-        return true;
+        triggerTactileFeedback('tick');
+        const res = await dispatch(runnerId, hubSessionId, hostGen, command, clientCmdId);
+        if (connEpoch !== activeConnectionEpochRef.current) return false;
+        const stillSelected = selected && epoch === navigationEpochRef.current;
+        const errMsg = res.errorMessage ?? '发送远端指令失败';
+        setOptimisticPrompts((prev) => applyDispatchOutcomeToOptimisticPrompt(prev, (it) => it.id === optId, res, { hostGeneration: hostGen, command }, errMsg));
+        if (res.ok) {
+          triggerTactileFeedback('confirm');
+          const turnId = res.data?.receipt?.result?.turn?.id;
+          if (acquireControl && res.status !== 202) {
+            if (stillSelected) setControlPhase(p => p === 'interrupting' ? p : transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
+            setSessions((prev) => applyAcceptedTurnStartToSessions(prev, runnerId, hubSessionId, hostGen, startedAt, turnId, canApplyTurnStart));
+          }
+          timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 600);
+          return true;
+        }
+        triggerTactileFeedback('reject');
+        if (stillSelected && isUnknownOutcomeError(res.errorCode)) void refreshActiveHistory(true, { background: true });
+        if (stillSelected) {
+          const current = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId);
+          setControlPhase(p => transitionControlFsm(p, { type: 'CMD_FAIL', fallbackControlled: Boolean(current?.controlConnected) }));
+        }
+        onToastRef.current(errMsg);
+        return false;
+      } finally {
+        if (connEpoch === activeConnectionEpochRef.current) sendingPromptSessionsRef.current.delete(sessionLockKey);
       }
-      triggerTactileFeedback('reject');
-      if (stillSelected && isUnknownOutcomeError(res.errorCode)) void refreshActiveHistory(true, { background: true });
-      if (stillSelected) {
-        const current = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId);
-        setControlPhase(p => transitionControlFsm(p, { type: 'CMD_FAIL', fallbackControlled: Boolean(current?.controlConnected) }));
-      }
-      onToastRef.current(errMsg);
-      return false;
     },
     [activeConnectionEpochRef, canonicalItems, runners, activeSession, dispatch, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, sessionsRef, setControlPhase, setOptimisticPrompts, setSessions, timersRef],
   );
