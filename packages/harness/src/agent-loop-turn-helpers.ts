@@ -24,6 +24,7 @@ import { resolveToolSchemaForCall } from './agent-loop-tool-surface.js';
 import { dispatchWorkspaceOrCodemodeTool, stableJson } from './agent-tools.js';
 import { verifyClaimReceipt } from './omo-guards.js';
 import { sessionBranch } from './pi-sovereign.js';
+import { ANNOUNCED_STEP_NUDGE, announcesNextStep, MAX_ANNOUNCED_STEP_NUDGES } from './turn-continuation.js';
 
 /**
  * Osmat Agent Loop Turn Helpers (`agent-loop-turn-helpers.ts`).
@@ -277,6 +278,7 @@ export interface PostTurnGuardState {
   activeRunTodosUpdated: boolean;
   todoContinuationNudgesUsed: number;
   lastIncompleteTodoCount: number;
+  announcedStepNudgesUsed: number;
 }
 
 export function evaluatePostTurnCompletionGuards(params: {
@@ -329,6 +331,17 @@ export function evaluatePostTurnCompletionGuards(params: {
       messages.push({ role: 'user', content: nudge });
       return true;
     }
+  }
+
+  if (
+    decision.enabledGuards.includes('announced-step-continuation') && turn < maxTurns &&
+    state.announcedStepNudgesUsed < MAX_ANNOUNCED_STEP_NUDGES && announcesNextStep(turnText)
+  ) {
+    state.announcedStepNudgesUsed += 1;
+    recordGuard('announced-step-continuation');
+    appendEntry({ kind: 'user', title: 'Announced Step Gate', content: ANNOUNCED_STEP_NUDGE, toolStatus: 'blocked' });
+    messages.push({ role: 'user', content: ANNOUNCED_STEP_NUDGE });
+    return true;
   }
 
   return false;
@@ -467,4 +480,37 @@ export async function handlePostToolApprovalPause(params: {
     code: pauseForApproval.code, reason: pauseForApproval.reason,
   });
   return 'paused';
+}
+
+export function recordAssistantTurn(params: {
+  turn: number;
+  resolvedModel: string;
+  turnRes: Pick<
+    Awaited<ReturnType<LiveAgentLoopOptions['streamTurn']>>,
+    'text' | 'thinking' | 'thinkingSignature' | 'redactedThinking' | 'thinkingBlocks' | 'toolCalls'
+  >;
+  appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
+  messages: WireConversationMessage[];
+}): SessionTreeEntry {
+  const { turn, resolvedModel, turnRes, appendEntry, messages } = params;
+  const optionalFields = {
+    ...(turnRes.thinking ? { thinking: turnRes.thinking } : {}),
+    ...(turnRes.thinkingSignature ? { thinkingSignature: turnRes.thinkingSignature } : {}),
+    ...(turnRes.redactedThinking ? { redactedThinking: turnRes.redactedThinking } : {}),
+    ...(turnRes.thinkingBlocks && turnRes.thinkingBlocks.length > 0 ? { thinkingBlocks: turnRes.thinkingBlocks } : {}),
+    ...(turnRes.toolCalls.length > 0 ? { toolCalls: turnRes.toolCalls } : {}),
+  };
+  const assistantEntry = appendEntry({
+    kind: 'assistant',
+    title: `Turn #${turn} (${resolvedModel})`,
+    content: turnRes.text,
+    ...optionalFields,
+    modelId: resolvedModel,
+  });
+  messages.push({
+    role: 'assistant',
+    content: turnRes.text,
+    ...optionalFields,
+  });
+  return assistantEntry;
 }

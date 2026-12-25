@@ -55,6 +55,7 @@ import {
   executeExtraToolSafely,
   handlePostToolApprovalPause,
   planConcurrentReadonlyPrefetch,
+  recordAssistantTurn,
   skipRemainingBatchToolCalls,
   type PostTurnGuardState,
   type PrefetchedToolMap,
@@ -64,6 +65,7 @@ import { DeclarativeMemoryStore, SkillsRegistry } from './memory-and-skills.js';
 import { cloneDagNodes, finalizeDagNodes } from './omo-dag.js';
 import { buildPiSystemDelta, estimateEntryTokens } from './pi-sovereign.js';
 import { createBranchPromptSlotTracker } from './prompt-branch-slot.js';
+import { canResumeInterruptedTurn, describeTurnFailure, FINAL_REPORT_NUDGE, STREAM_RESUME_NUDGE } from './turn-continuation.js';
 import { getOrCompileSessionPrompt, SessionPromptCache } from './system-prompt-engine.js';
 
 export { estimateTranscriptTokens, runCompressionCommitFence, type CompressionCommitOutcome } from './agent-loop-helpers.js';
@@ -225,9 +227,11 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     activeRunTodosUpdated: false,
     todoContinuationNudgesUsed: 0,
     lastIncompleteTodoCount: -1,
+    announcedStepNudgesUsed: 0,
   };
   let lastCheckSize = 0;
   let overflowRecoveriesUsed = 0;
+  let streamResumesUsed = 0;
   let liveDagNodes: DagNodeState[] | null = null;
 
   const recordGuard = (guardId: string): void => {
@@ -315,6 +319,10 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     return true;
   };
 
+  const injectGuardNudge = (title: string, content: string): void => {
+    appendEntry({ kind: 'user', title, content, toolStatus: 'blocked' });
+    messages.push({ role: 'user', content });
+  };
   const meter = () => contextMeter(activePrompt.systemBlocks, activeTools, messages, activeModel.contextWindow, totalUsage, protocolUsed);
   const stageCompaction = (request: CheckpointRequest, baselineMessages: WireConversationMessage[] = messages): StagedCheckpoint =>
     prepareCheckpoint({
@@ -445,6 +453,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         lastCheckSize = meter().estimatedTokens;
       }
     }
+    if (subagentDepth > 0 && turn > 1 && turn === maxTurns) injectGuardNudge('Final Report Turn', FINAL_REPORT_NUDGE);
+    let streamedText = '';
     const invokeWireTurn = (overrideMessages?: WireConversationMessage[]) =>
       streamTurn({
         endpointBase, apiKey, sessionId, model: activeModel, effort: decision.recommendedEffort,
@@ -455,6 +465,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
             onStreamDelta?.({ kind: 'thinking', text: event.delta, turn });
             onLoopEvent?.({ type: 'thinking_delta', sessionId, turn, delta: event.delta });
           } else if (event.type === 'text_delta') {
+            streamedText += event.delta;
             onStreamDelta?.({ kind: 'text', text: event.delta, turn });
             onLoopEvent?.({ type: 'text_delta', sessionId, turn, delta: event.delta });
           }
@@ -486,33 +497,26 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
 
     if (signal?.aborted) return finishAborted(turn);
     if (!turnRes.ok) {
-      const errMsg = turnRes.errorMessage ?? 'Wire stream turn failed.';
+      if (turnRes.streamInterrupted && streamedText.trim()) {
+        appendEntry({ kind: 'assistant', title: `Turn #${turn} (interrupted)`, content: streamedText, modelId: resolvedModel });
+        messages.push({ role: 'assistant', content: streamedText });
+      }
+      if (canResumeInterruptedTurn(turnRes, streamResumesUsed, turn, maxTurns)) {
+        streamResumesUsed += 1;
+        recordGuard('stream-interruption-resume');
+        injectGuardNudge('Stream Interruption Resume', STREAM_RESUME_NUDGE);
+        continue;
+      }
+      const errMsg = describeTurnFailure(turnRes, streamResumesUsed);
       const errEntry = appendEntry({ kind: 'assistant', title: `Turn #${turn} Error`, content: errMsg, modelId: resolvedModel, toolStatus: 'failed' });
       finalizeLiveDag('failed', errEntry);
       onLoopEvent?.({ type: 'run_error', sessionId, turn, message: errMsg });
       return buildResult(false, turnsExecuted > 1, errMsg);
     }
 
-    const assistantEntry = appendEntry({
-      kind: 'assistant',
-      title: `Turn #${turn} (${resolvedModel})`,
-      content: turnRes.text,
-      ...(turnRes.thinking ? { thinking: turnRes.thinking } : {}),
-      ...(turnRes.thinkingSignature ? { thinkingSignature: turnRes.thinkingSignature } : {}),
-      ...(turnRes.redactedThinking ? { redactedThinking: turnRes.redactedThinking } : {}),
-      ...(turnRes.thinkingBlocks && turnRes.thinkingBlocks.length > 0 ? { thinkingBlocks: turnRes.thinkingBlocks } : {}),
-      ...(turnRes.toolCalls.length > 0 ? { toolCalls: turnRes.toolCalls } : {}),
-      modelId: resolvedModel,
-    });
-
-    messages.push({
-      role: 'assistant',
-      content: turnRes.text,
-      ...(turnRes.thinking ? { thinking: turnRes.thinking } : {}),
-      ...(turnRes.thinkingSignature ? { thinkingSignature: turnRes.thinkingSignature } : {}),
-      ...(turnRes.redactedThinking ? { redactedThinking: turnRes.redactedThinking } : {}),
-      ...(turnRes.thinkingBlocks && turnRes.thinkingBlocks.length > 0 ? { thinkingBlocks: turnRes.thinkingBlocks } : {}),
-      ...(turnRes.toolCalls.length > 0 ? { toolCalls: turnRes.toolCalls } : {}),
+    streamResumesUsed = 0;
+    const assistantEntry = recordAssistantTurn({
+      turn, resolvedModel, turnRes, appendEntry, messages,
     });
 
     if (turnRes.toolCalls.length === 0) {
@@ -763,7 +767,6 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       appendEntry({ kind: 'user', title: 'Owner Approval Note', content: note });
       messages.push({ role: 'user', content: note });
     }
-
     if (signal?.aborted) return finishAborted(turn);
 
     if (pendingCheckpoint) {

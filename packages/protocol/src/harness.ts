@@ -50,6 +50,7 @@ export type GuardrailId =
   | 'repeat-call-circuit-breaker'
   | 'no-sleep-polling-guard'
   | 'boulder-todo-continuation'
+  | 'announced-step-continuation'
   | 'claim-receipt-verifier'
   | 'multimodal-context-firewall'
   | 'financial-checkout-fence';
@@ -80,6 +81,10 @@ export interface CompactionPayload {
   foldOnly?: boolean;
   goal: string;
   constraints: string[];
+  /** Standing user rules in their original wording, oldest first. */
+  userRules?: string[];
+  /** Paths, URLs, versions and similar handles mentioned in compacted messages. */
+  identifiers?: string[];
   done: string[];
   inProgress: string[];
   keyDecisions: string[];
