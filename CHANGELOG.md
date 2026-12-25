@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-25 · Android 会话键对称匹配与静音态浮窗清理
+
+- 抽离共享对称会话键匹配器 `matchesAgentHubSessionKey`（`apps/android-edge`），统一 `isSessionInForeground`、`shouldCancelSessionNotification`、`RemoteWork.matchesSessionKey` 与 `AgentHubFcmPayloadHandler.duplicateCompletion`：支持无 `runner_id` 的 `ah::<hubSessionId>` 与带 `runner_id` 的 `ah:<runnerId>::<hubSessionId>` 对称匹配，同时拒绝不同显式 Runner 碰撞与非法空键 `ah::`。
+- `AgentHubFcmPayloadHandler.handleIncoming` 对完成类推送（`reply`/`desktop_idle`/`error`）在去重后、通知静音/权限门控前先触发 `onRemotePushFinished` 清理悬浮窗状态，同时保持静音或拒权时不弹出通知、不播提示音并返回 `false`，非完成类推送门控与既有去重/墓碑语义不变。
+
 ### 2026-12-25 · 同步 AgentHub 2.8.81
 
 - `vendor/agenthub` 升级到上游 `65c675a6`（`2.8.81`）：随包 Runner 新增 Windows 桌面 H.264 推流（DXGI 截屏、码率与分辨率自适应、输入执行回执），配合新版网关后远程操控不再逐帧拉取 JPEG；同时带入上游 `2.8.80`、`2.8.81` 的会话与状态修复，以及单窗口截图卡住时无法松键或断开、重发冲突命令拒绝回执时断线的修复。Osmat 独有的 Codex 控制注入、命令输出合并和会话分段识别均保留。
