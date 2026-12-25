@@ -7,6 +7,10 @@
 ## [Unreleased]
 
 - 修复 Windows 桌面操作超时未附带防重放元数据的问题（`apps/server/src/desktop-bridge.ts`）：`runDriverSubcommand` 识别 `execFile` 子进程超时（`err.killed`、`SIGTERM`、`ETIMEDOUT`）并透传 `timedOut`，`actuateWindow` 在无有效 JSON 回执的超时场景返回 `code: "ACTION_RECEIPT_INDETERMINATE"`、`actionDispatched: true`、`doNotReplay: true` 与 `nextStep: "desktop_inspect"`（保留已输出有效 JSON 回执、非超时错误及只读子命令原有结构），新增回归测试 `apps/server/test/desktop-bridge-timeout.test.ts`。
+
+## [2.11.1] - 2026-12-25
+
+- 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
