@@ -227,7 +227,7 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
       if (!mountedRef.current || seq !== screenSeqRef.current) return;
       const msg = err instanceof Error && err.message.trim()
         ? err.message.trim()
-        : '手机屏幕指令执行失败，请确认 Shizuku 与设备连接正常';
+        : m.devScreenIpcFailed;
       setScreenError(msg);
       store.pushToast(msg);
     } finally {
@@ -272,7 +272,7 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
       if (!mountedRef.current || seq !== mediaSeqRef.current) return;
       const msg = err instanceof Error && err.message.trim()
         ? err.message.trim()
-        : `媒体控制失败：${label}`;
+        : m.devMediaFailed(label);
       setMediaError(msg);
       store.pushToast(msg);
     } finally {
@@ -403,17 +403,18 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
                   </span>
                   {observed.observedAt !== undefined ? (
                     <span className="muted-text tabular" style={{ fontSize: 12 }}>
-                      观测 {formatLocalClockTime(observed.observedAt)}
+                      {m.devObservedAt(formatLocalClockTime(observed.observedAt))}
                     </span>
                   ) : null}
                   {observed.screenshotStale ? (
                     <span className="pill pill-warn" role="status">
                       <IconAlertFence size={12} />
                       <span className="tabular">
-                        截图为旧画面
-                        {observed.screenshotSampledAt !== undefined
-                          ? `（${formatLocalClockTime(observed.screenshotSampledAt)}）`
-                          : ''}
+                        {m.devScreenshotStaleBadge(
+                          observed.screenshotSampledAt !== undefined
+                            ? formatLocalClockTime(observed.screenshotSampledAt)
+                            : undefined,
+                        )}
                       </span>
                     </span>
                   ) : null}

@@ -163,6 +163,29 @@ function extractDesktopError(data: unknown, fallback: string): string {
   return fallback;
 }
 
+function raceBodyWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 async function fetchDesktopJson(
   path: string,
   init?: RequestInit,
@@ -193,10 +216,16 @@ async function fetchDesktopJson(
     let data: Record<string, unknown> | unknown[] | null = null;
     if (ctype.includes('application/json')) {
       try {
-        data = (await res.json()) as Record<string, unknown> | unknown[];
-      } catch {
+        data = (await raceBodyWithSignal(res.json(), ctrl.signal)) as Record<string, unknown> | unknown[];
+      } catch (jsonErr) {
+        if (callerAborted || callerSignal?.aborted || timedOut || ctrl.signal.aborted) {
+          throw jsonErr;
+        }
         return { ok: false, status: res.status, data: null, error: res.ok ? '响应 JSON 解析失败' : `HTTP ${res.status}` };
       }
+    }
+    if (callerAborted || callerSignal?.aborted || timedOut || ctrl.signal.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
     }
     if (res.ok && data !== null) {
       return { ok: true, status: res.status, data };

@@ -45,7 +45,7 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
   const [windowsError, setWindowsError] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(!isNonWindowsHost);
   const [sampledAt, setSampledAt] = useState<number | null>(null);
-  const [refreshError, setRefreshError] = useState<string>('');
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [driverUnavailable, setDriverUnavailable] = useState<boolean>(false);
   const [floorBusy, setFloorBusy] = useState<boolean>(false);
   const [floorReceipt, setFloorReceipt] = useState<FloorJobVerificationResult | null>(null);
@@ -77,12 +77,12 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
       setSource(bundle.source);
       setDriverUnavailable(unavailable);
       if (disconnected) {
-        const reason = unavailable
+        const customReason = unavailable
           ? (bundle.hostStatus?.error && !/crates\/win-driver|osmat-win-driver/i.test(bundle.hostStatus.error)
               ? bundle.hostStatus.error
-              : '桌面协同组件暂未就绪，已保留上次读取的窗口与回执。')
-          : (bundle.error || '本机桌面驱动暂未连接，已保留上次读取的窗口与回执。');
-        setRefreshError(reason);
+              : '')
+          : (bundle.error || '');
+        setRefreshError(customReason);
         setWindowsError(null);
         setHostStatus((prev) => prev ?? bundle.hostStatus);
       } else if (listFailed) {
@@ -90,7 +90,7 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
         windowActionSeqRef.current += 1;
         windowActionAbortRef.current?.abort();
         setBusyHwnd(null);
-        setRefreshError('');
+        setRefreshError(null);
         setHostStatus(bundle.hostStatus);
         setWindows([]);
         setWindowsError(bundle.windowsError?.trim() ?? '');
@@ -99,7 +99,7 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
         const nextHwnds = new Set(bundle.windows.map((w) => w.hwnd));
         activeHwndsRef.current = nextHwnds;
         setBusyHwnd((prev) => (prev !== null && nextHwnds.has(prev) ? prev : null));
-        setRefreshError('');
+        setRefreshError(null);
         setWindowsError(null);
         setSampledAt(Date.now());
         setHostStatus(bundle.hostStatus);
@@ -192,6 +192,10 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
   };
 
   const windowsErrorText = windowsError === null ? null : (windowsError || m.winListFailedFallback);
+  const refreshErrorText =
+    refreshError === null
+      ? ''
+      : (refreshError || (driverUnavailable ? m.winDriverNotReadyCached : m.winDisconnectedCached));
   const isStatusError =
     source === 'disconnected' ||
     driverUnavailable ||
@@ -234,7 +238,7 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
         </div>
       </div>
 
-      {refreshError && hasCachedDiagnostics ? (
+      {refreshErrorText && hasCachedDiagnostics ? (
         <div
           role="alert"
           style={{
@@ -253,17 +257,17 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, overflowWrap: 'anywhere' }}>
             <IconAlertFence size={13} style={{ flexShrink: 0 }} />
-            <span>{refreshError}</span>
+            <span>{refreshErrorText}</span>
           </span>
           {sampledAt !== null ? (
             <span className="pill pill-warn tabular" style={{ flexShrink: 0 }}>
-              缓存采样 {formatLocalClockTime(sampledAt)}
+              {m.winCachedSampleAt(formatLocalClockTime(sampledAt))}
             </span>
           ) : null}
         </div>
       ) : sampledAt !== null ? (
         <div className="muted-text tabular" style={{ fontSize: '0.75rem' }}>
-          最近采样 {formatLocalClockTime(sampledAt)}
+          {m.winRecentSampleAt(formatLocalClockTime(sampledAt))}
         </div>
       ) : null}
 

@@ -183,7 +183,6 @@ export async function executeAutoBindRunner(deps: AutoBindRunnerDeps): Promise<v
 }
 
 const RUNNER_STATUS_TIMEOUT_MS = 8_000;
-const RUNNER_STATUS_TIMEOUT_MSG = '查询本机 osmat-runner 状态超时，请确认本机控制面正常后重试';
 
 function formatLocalClockTime(ms: number): string {
   const d = new Date(ms);
@@ -193,6 +192,7 @@ function formatLocalClockTime(ms: number): string {
 
 function raceWithAbortSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) {
+    void promise.catch(() => undefined);
     return Promise.reject(new DOMException('Aborted', 'AbortError'));
   }
   return new Promise<T>((resolve, reject) => {
@@ -266,12 +266,20 @@ export function AgentHubRunnerSidecarCard({
       }
       const url = resolveHubApiUrl('/v1/desktop/osmat-runner/status');
       const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: ctrl.signal }));
-      const data = (await res.json().catch(() => null)) as {
+      const data = (await raceWithAbortSignal(res.json(), ctrl.signal).catch((jsonErr) => {
+        if (ctrl.signal.aborted || timedOut) throw jsonErr;
+        return null;
+      })) as {
         ok?: boolean;
         runner?: DesktopOsmatRunnerStatus;
         message?: string;
       } | null;
-      if (!mountedRef.current || ctrl.signal.aborted || seq !== loadSeqRef.current) return;
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+      if (timedOut) {
+        setErrorMsg(m.ahRunnerStatusTimeout);
+        return;
+      }
+      if (ctrl.signal.aborted) return;
       if (res.ok && data?.runner) {
         applyFreshStatus(data.runner);
       } else {
@@ -281,7 +289,7 @@ export function AgentHubRunnerSidecarCard({
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
       if (ctrl.signal.aborted && !timedOut) return;
       if (timedOut) {
-        setErrorMsg(RUNNER_STATUS_TIMEOUT_MSG);
+        setErrorMsg(m.ahRunnerStatusTimeout);
         return;
       }
       const raw = err instanceof Error ? err.message : '';
@@ -535,13 +543,13 @@ export function AgentHubRunnerSidecarCard({
             </span>
             {status && sampledAt !== null ? (
               <span className="pill pill-warn tabular" style={{ flexShrink: 0 }}>
-                缓存采样 {formatLocalClockTime(sampledAt)}
+                {m.ahRunnerCachedSampleAt(formatLocalClockTime(sampledAt))}
               </span>
             ) : null}
           </div>
         ) : sampledAt !== null ? (
           <div className="muted-text tabular" style={{ fontSize: 11.5 }}>
-            最近采样 {formatLocalClockTime(sampledAt)}
+            {m.ahRunnerRecentSampleAt(formatLocalClockTime(sampledAt))}
           </div>
         ) : null}
 
