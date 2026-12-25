@@ -53,6 +53,7 @@ import { handleOsmatM3Route } from './routes-m3.js';
 import { handleOsmatM4Route } from './routes-m4.js';
 import { handleOsmatProductRoute, type OsmatProductRouteOptions } from './routes-product.js';
 import { createScheduleService } from './routes-schedules.js';
+import { createTeamService } from './routes-teams.js';
 import { CollabRuntime, handleCollabRoute } from './routes-collab.js';
 import { HttpPayloadError, SERVER_VERSION, enforceCookieFreeOriginSafety, handleOsmatV2Route, invalidateMagpieDiscoveryCache, isAllowedLocalOrTauriOrigin, isAllowedRequestHost, isApiTokenAuthorized, readJsonBody, sendJson } from './routes-v2.js';
 import { OsmatHubStore, computeCanonicalSha256, normalizeCreateRunInput, type OsmatHubEvent, type StoredRunRecord } from './store.js';
@@ -373,10 +374,9 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     ...(options.onShutdownRequested || process.env.OSMAT_HOST_SHUTDOWN_TOKEN?.trim() ? { onShutdownRequested: () => { options.onShutdownRequested?.(); if (shutdownHubFn) shutdownAndExit(shutdownHubFn); } } : {}),
   };
   const schedules = productOptions.schedules = createScheduleService(store, productOptions, options.dataDir ?? null);
+  const teams = productOptions.teams = createTeamService(store, productOptions, options.dataDir ?? null);
   const m1Options = {
-    workspace,
-    desktopBridge,
-    magpieUrl: options.magpieUrl,
+    workspace, desktopBridge, magpieUrl: options.magpieUrl,
     skipAdbProbe: options.skipAdbProbe,
     adbBinPath: options.adbBinPath,
     adbRunner: options.adbRunner,
@@ -691,7 +691,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     shutdownPromise = (async () => {
       stopRemoteControlAnnounce?.();
       stopRemoteControlAnnounce = null;
-      schedules.dispose(); productStore.abortAllActiveRuns();
+      schedules.dispose(); teams.dispose(); productStore.abortAllActiveRuns();
       removeLocalHubRuntimeFile(options.dataDir);
       for (const cleanup of [...sseCleanups]) cleanup();
       server.closeAllConnections?.();
@@ -752,7 +752,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
           if (!process.env.VITEST) {
             stopRemoteControlAnnounce = crossDeviceBridge.startPeriodicRemoteControlAnnounce(async () => (await runnerSidecar.getStatus()).deviceId);
           }
-          schedules.start();
+          schedules.start(); teams.start();
           resolveStart({ port: boundPort, url: boundUrl });
         });
       }),

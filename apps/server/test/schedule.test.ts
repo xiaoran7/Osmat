@@ -89,7 +89,7 @@ describe('ScheduleService', () => {
     expect(finishers).toHaveLength(1);
     expect(service.list()[0]!.nextRunAt).toBe('2026-12-25T06:00:00.000Z');
     expect(service.isScheduledSession('new-session')).toBe(true);
-    finishers[0]!({ ok: true, summary: '完成' });
+    finishers[0]!({ ok: true, reply: '完成' });
     await settle();
     expect(service.history(task.id)).toMatchObject([{ status: 'ok', summary: '完成', trigger: 'schedule', sessionId: 'new-session' }]);
     service.dispose();

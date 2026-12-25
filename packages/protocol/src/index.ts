@@ -15,3 +15,4 @@ export * from './collaboration.js';
 export * from './session-tree.js';
 
 export * from './schedule.js';
+export * from './team.js';

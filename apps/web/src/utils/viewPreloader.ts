@@ -18,6 +18,7 @@ type LoaderMap = {
   dovetStage: Promise<typeof import('../components/DovetStage')> | null;
   contextSidebar: Promise<typeof import('../components/OsmatContextSidebar')> | null;
   collab: Promise<typeof import('../components/ContextCollabPanel')> | null;
+  team: Promise<typeof import('../components/ContextTeamPanel')> | null;
   filesReview: Promise<typeof import('../components/ContextFilesAndReview')> | null;
   prompts: Promise<typeof import('../components/PromptSkillsMemoryPage')> | null;
   devices: Promise<typeof import('../components/DevicesAndNodesPage')> | null;
@@ -33,6 +34,7 @@ const cache: LoaderMap = {
   dovetStage: null,
   contextSidebar: null,
   collab: null,
+  team: null,
   filesReview: null,
   prompts: null,
   devices: null,
@@ -140,6 +142,15 @@ export function preloadContextPanel(tab: RightSidebarTabId): Promise<unknown> | 
       });
     }
     return cache.collab;
+  }
+  if (tab === 'team') {
+    if (!cache.team) {
+      cache.team = import('../components/ContextTeamPanel').catch((err) => {
+        cache.team = null;
+        throw err;
+      });
+    }
+    return cache.team;
   }
   if (tab === 'files' || tab === 'review') {
     if (!cache.filesReview) {
@@ -333,6 +344,7 @@ export function resetViewPreloaderForTest(): void {
   cache.agentHubMain = null;
   cache.contextSidebar = null;
   cache.collab = null;
+  cache.team = null;
   cache.filesReview = null;
   cache.prompts = null;
   cache.devices = null;
