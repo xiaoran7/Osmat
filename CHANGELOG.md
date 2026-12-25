@@ -86,6 +86,12 @@
 - **本机直连边界契约修复（`#493`）**：较新本地绑定省略 `desktop_active` 时清除陈旧云端占用；映射 `command_timeout` -> HTTP 504（`indeterminate: true`）与派发前守护进程异常 -> HTTP 503（`not_delivered`）；阻断合成 `local-osmat-runner` 透传至云端网关。
 - **跨会话搜索跳转视口与命中标记（`#499`）**：仅页内查找时暂停 `useOsmatChatViewportStage`，新增一次性 `jumpToMessage` 定位移交与早期条目 `windowLimit` 展开，抽离共享 `SearchHitBadge` 并补齐浅/深色 `>= 4.5:1` 对比度样式。
 
+### 2026-12-25 · Web 启动分包与网关按需加载
+
+- 将 `ESTIMATED_TOKENS_PER_IMAGE` 常量下沉至 `@osmat/protocol`（`@osmat/harness` 保留重导出），`ComposerContextRing` 改从 `@osmat/protocol` 引入，彻底移除入口包中的 `@osmat/harness` 静态桶依赖。
+- 拆分默认构建与云网关构建入口：云网关构建按需懒加载 `App`（认证前仅加载网关壳与鉴权样式，认证后经与 `BootSkeleton` 同几何的 `Suspense` 骨架平滑加载工作台）；非网关构建保持 `App` 直连并排除 `platform-gateway.css` 与网关壳代码。
+- 扩展 `apps/web/vite.config.ts` 的 `manualChunks`，将 `@xiaoran7/agenthub-remote-core` 与 `lucide-react` 拆分为独立可缓存的 `vendor-remote-core` 与 `vendor-lucide` 分包。
+
 ### 2026-12-25 · 审查整合批次（Batch 9，共 65 项）
 
 - **服务端、隔离浏览器与 ACP 加固（`#402`、`#436`、`#440`、`#441`、`#445`、`#448`、`#451`、`#452`、`#454`、`#455`、`#456`、`#457`、`#459`、`#477`、`#478`、`#490`、`#498`、`#501`、`#517`、`#534`、`#537`）**：新增隔离浏览器等待/下拉/前进后退/弹窗/路径守卫上传；设置页补齐本地 MCP 服务直接增删启停；修复工作树锁文件 CRLF/LF 归一化、Dovet 凭据源站持久化与本地令牌鉴权、损坏 `state.json` 保留与去重备份、FTS5 中文短语分词、ACP 私有记忆白名单重建与图片附件转发、活跃分支导出投影、多协议工具调用回放、编辑后 TS 语法检查与长任务提示词缓存冻结。
