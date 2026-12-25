@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 优化 `WorkspaceDreams.run`（`apps/server/src/workspace-dreams.ts`）的源会话快照与冲突检测路径：直接从 `this.sessions(key)` 返回的内存 `PersistentChatSessionSummary` 读取 `activeLeafId`，并以 `Map<string, string | null>` 替代元组数组和 O(S^2) `current.some(...)` 扫描，消除快照与 `isSourceUnchanged` 阶段对 `store.getSession` 的全量同步 SQLite 读取与 `hotSessions` LRU 驱逐（保留 `evidence` 的 8 会话增量分页及会话增删、切工作区与 `activeLeafId` 分支切换冲突语义），补充回归测试 `apps/server/test/workspace-dreams.test.ts`。
 - **整合并修复 7 个遗留 PR（#541、#555、#496、#503、#561、#420、#483）**：
   - 数据库损坏恢复后，未导入过的旧会话文件 `product-sessions.json` 不再在后续启动时被删除（`product-sqlite.ts` 以 `skipped` 标记区分"跳过"与"已迁移"）。
   - Android 仅在主密钥永久失效或损坏时重建密钥并清空密文；密钥库临时故障保留已存凭据。
