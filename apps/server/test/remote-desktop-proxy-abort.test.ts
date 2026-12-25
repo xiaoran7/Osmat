@@ -8,6 +8,7 @@
  * Author: Tanner
  */
 import { createServer, request as httpRequest, type Server } from 'node:http';
+import { createServer as createNetServer } from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -63,6 +64,11 @@ function startSlowGateway(opts: FakeGatewayOptions = {}): Promise<{
         if (method === 'GET' && url === '/v3/remote/sessions') {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ runners: [], sessions: [] }));
+          return;
+        }
+        if (method === 'POST' && url === '/v1/device-bindings') {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'not_found' }));
           return;
         }
 
@@ -137,6 +143,18 @@ describe('Remote desktop POST proxy client-abort propagation', () => {
     }
   });
 
+  async function reserveUnusedPort(): Promise<number> {
+    return new Promise((resolvePort, rejectPort) => {
+      const probe = createNetServer();
+      probe.once('error', rejectPort);
+      probe.listen(0, '127.0.0.1', () => {
+        const addr = probe.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        probe.close((err) => (err ? rejectPort(err) : resolvePort(port)));
+      });
+    });
+  }
+
   async function bootHubWithGateway(opts?: FakeGatewayOptions) {
     const tempDir = mkdtempSync(join(tmpdir(), 'osmat-desktop-abort-'));
     cleanups.push(async () => rmSync(tempDir, { recursive: true, force: true }));
@@ -144,13 +162,25 @@ describe('Remote desktop POST proxy client-abort propagation', () => {
     const gateway = await startSlowGateway(opts);
     cleanups.push(gateway.close);
 
-    const hub = createOsmatServer({
-      workspaceDir: tempDir,
-      dataDir: tempDir,
-      agentHubHomeDir: join(tempDir, 'legacy-agenthub'),
-      autoStartRunner: false,
-      skipAdbProbe: true,
-    });
+    const unusedRunnerPort = await reserveUnusedPort();
+    const isolatedRunnerDir = join(tempDir, 'runner');
+    const prevRunnerDir = process.env.OSMAT_RUNNER_DIR;
+    process.env.OSMAT_RUNNER_DIR = isolatedRunnerDir;
+    let hub: ReturnType<typeof createOsmatServer>;
+    try {
+      hub = createOsmatServer({
+        workspaceDir: tempDir,
+        dataDir: join(tempDir, 'data'),
+        agentHubHomeDir: join(tempDir, 'legacy-agenthub'),
+        agentHubRunnerBin: join(tempDir, 'nonexistent-osmat-runner'),
+        agentHubRunnerPort: unusedRunnerPort,
+        autoStartRunner: false,
+        skipAdbProbe: true,
+      });
+    } finally {
+      if (prevRunnerDir === undefined) delete process.env.OSMAT_RUNNER_DIR;
+      else process.env.OSMAT_RUNNER_DIR = prevRunnerDir;
+    }
     const started = await hub.start(0, '127.0.0.1');
     cleanups.push(() => hub.shutdown());
 
