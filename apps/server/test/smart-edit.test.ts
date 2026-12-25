@@ -77,6 +77,16 @@ describe('smart edits', () => {
       ok: true,
       nextLf: 'reset()\n  if flag:\n    return 2\n',
     });
+
+    const blankTabSource = "def f(flag):\n    if flag:\n        return 1\n\t\n    return 0\n    print('kept')\n";
+    const blankTabRes = applySmartEdit(blankTabSource, 'blank_tab.py', [{
+      oldText: '  if flag:\n      return 1\n\n  return 0',
+      newText: '  if flag:\n      return 2\n\n  return 0',
+    }]);
+    expect(blankTabRes).toEqual({
+      ok: true,
+      nextLf: "def f(flag):\n    if flag:\n        return 2\n\n    return 0\n    print('kept')\n",
+    });
   });
 
   it('checks TS/JS/JSX syntax without false TS6046 warnings and surfaces real syntax errors', () => {

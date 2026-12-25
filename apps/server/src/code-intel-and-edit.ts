@@ -55,7 +55,7 @@ function leadingIndentPrefix(line: string): string {
 }
 
 function blockUsesTabs(lines: string[]): boolean {
-  return lines.some((line) => leadingIndentPrefix(line).includes('\t'));
+  return lines.some((line) => line.trim().length > 0 && leadingIndentPrefix(line).includes('\t'));
 }
 
 // A tab is two columns here. Emit pure tabs or pure spaces matching the matched block style.
