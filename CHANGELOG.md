@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 AgentHub 远端未知结果重试（`apps/web/src/lib/remoteCommandRetry.ts` 的 `executeUnknownOutcomeRetry`）的两处 `clientCmdId` 幂等缺陷：当会话详情查单未确认原指令结果（`detail_unavailable` 或 `indeterminate`）且重发遭遇投递前失败（无工作站终态回执，如 `503 runner_offline`、`network_offline`）时，保留未知结果错误码（`prompt.errorCode ?? "command_outcome_unknown"`）与 `retryCommand` 并照常弹出本次失败提示，确保下次重试沿用原 `clientCmdId` 对账而不再生成新 ID 导致重复执行；当会话详情确认原指令已终态失败（`terminal_failure`，即 `rejected` 或 `failed` 回执）时，通过可注入 `makeCmdId`（默认 `makeClientCmdId`）生成新 `clientCmdId` 并在发送中、成功、失败与异常回滚状态同步更新乐观消息记录，避免复用已消耗 ID 触发工作站 `command_id_conflict` 或重放缓存拒绝回执，补充回归测试 `apps/web/test/remote-unknown-outcome-retry.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
