@@ -629,6 +629,7 @@ class AndroidAccountScopeLeakRegressionTest {
         val hubPort = hubServer.address.port
         val hubBaseUrl = "http://127.0.0.1:$hubPort"
         val switchedToB = AtomicBoolean(false)
+        val loggedOutDuringControl = AtomicBoolean(false)
         hubServer.createContext("/v3/remote/sessions") { ex ->
             // Simulate account switch completing while pc_list_devices is in flight
             if (switchedToB.compareAndSet(false, true)) {
@@ -640,9 +641,11 @@ class AndroidAccountScopeLeakRegressionTest {
             ex.sendResponseHeaders(200, bytes.size.toLong())
             ex.responseBody.use { it.write(bytes) }
         }
-        hubServer.createContext("/v3/remote/runners/pc-a/command") { ex ->
-            // Switch again (Account B -> logout) while pc_control is in flight
-            store.saveAgentHubConfig(clearAuth = true)
+        hubServer.createContext("/v3/remote/runners/pc-a/system") { ex ->
+            // Switch again (Account B -> logout) while pc_control (system_status) is in flight
+            if (loggedOutDuringControl.compareAndSet(false, true)) {
+                store.saveAgentHubConfig(clearAuth = true)
+            }
             val body = """{"ok":true,"status":"completed","result":{"summary":"$secretSessionOut"}}"""
             val bytes = body.toByteArray(StandardCharsets.UTF_8)
             ex.responseHeaders.add("Content-Type", "application/json")
@@ -689,6 +692,8 @@ class AndroidAccountScopeLeakRegressionTest {
             )
             assertTrue("Run should finish cleanly: ${summary.errorMessage}", summary.ok)
             assertEquals(2, turnBodies.size)
+            assertTrue("Expected mid-flight switch to Account B during pc_list_devices", switchedToB.get())
+            assertTrue("Expected mid-flight logout during pc_control", loggedOutDuringControl.get())
 
             // Turn 2 wire request must contain redacted ToolResults and ZERO leaked secrets from Account A/B
             val turn2Body = turnBodies[1]
