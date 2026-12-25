@@ -64,7 +64,7 @@ export type ControlFsmEvent =
   | { type: 'BEGIN_RELEASE' }
   | { type: 'BEGIN_INTERRUPT' }
   | { type: 'CMD_OK'; action: 'acquire' | 'release' | 'interrupt' }
-  | { type: 'CMD_FAIL'; fallbackControlled: boolean };
+  | { type: 'CMD_FAIL'; action?: 'acquire' | 'release' | 'interrupt' | 'prompt' | 'command'; fallbackControlled: boolean };
 
 export interface OptimisticRemoteAttachment {
   name: string;
@@ -137,6 +137,9 @@ export function transitionControlFsm(
       if (event.action === 'release') return 'readonly';
       return current === 'interrupting' ? 'controlled' : current;
     case 'CMD_FAIL':
+      if (current === 'interrupting' && event.action && event.action !== 'interrupt') {
+        return current;
+      }
       return event.fallbackControlled ? 'controlled' : 'readonly';
   }
 }

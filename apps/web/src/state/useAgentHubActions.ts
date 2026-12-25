@@ -33,6 +33,7 @@ import {
   hasPendingAsyncStart,
   isUnknownOutcomeError,
   resolveLiveRetryHostGeneration,
+  resolveRetryPromptOptions,
   retainUnreconciled,
   settleApprovalDispatch,
 } from '../lib/remoteCommandRetry';
@@ -482,7 +483,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         triggerTactileFeedback('reject');
         if (epoch === navigationEpochRef.current) {
           const current = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId);
-          setControlPhase(p => transitionControlFsm(p, { type: 'CMD_FAIL', fallbackControlled: Boolean(current?.controlConnected) }));
+          setControlPhase(p => transitionControlFsm(p, { type: 'CMD_FAIL', action: interrupt ? 'interrupt' : 'command', fallbackControlled: Boolean(current?.controlConnected) }));
         }
         onToastRef.current(res.errorMessage ?? `${label}失败`);
         return false;
@@ -576,7 +577,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         if (stillSelected && isUnknownOutcomeError(res.errorCode)) void refreshActiveHistory(true, { background: true });
         if (stillSelected) {
           const current = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId);
-          setControlPhase(p => transitionControlFsm(p, { type: 'CMD_FAIL', fallbackControlled: Boolean(current?.controlConnected) }));
+          setControlPhase(p => transitionControlFsm(p, { type: 'CMD_FAIL', action: 'prompt', fallbackControlled: Boolean(current?.controlConnected) }));
         }
         onToastRef.current(errMsg);
         return false;
@@ -642,22 +643,18 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
             ? { ...item, status: 'failed', errorCode: found.errorCode, errorMessage: found.errorMessage } : item));
           return Boolean(hubId);
         }
+        const liveSession = sessionsRef.current.find(
+          (s) => s.runnerId === found.runnerId && s.hubSessionId === found.hubSessionId,
+        ) ?? activeSession;
         dismissOptimisticPrompt(optimisticId);
-        return sendOptimisticPrompt(found.rawText ?? found.text, {
-          acquireControl: found.acquireControl ?? true,
-          expectedTurnId: found.expectedTurnId,
-          ...(found.permissionMode ? { permissionMode: found.permissionMode } : {}),
-          ...(found.model ? { model: found.model } : {}),
-          ...(found.effort ? { effort: found.effort } : {}),
-          ...(found.attachments && found.attachments.length > 0 ? { attachments: found.attachments } : {}),
-        });
+        return sendOptimisticPrompt(found.rawText ?? found.text, resolveRetryPromptOptions(found, liveSession));
       } finally {
         retryingPromptIdsRef.current.delete(optimisticId);
       }
     },
     [activeConnectionEpochRef, activeRunner, activeSession, currentTargetRef, dispatch, dismissOptimisticPrompt, draftScope, launchWorkspaceSession,
       navigationEpochRef, onToastRef, optimisticPrompts, refreshActiveHistory, refreshSnapshot, runners, sendOptimisticPrompt,
-      setControlPhase, setOptimisticPrompts, setSessions, timersRef],
+      sessionsRef, setControlPhase, setOptimisticPrompts, setSessions, timersRef],
   );
 
   const resolveApproval = useCallback(

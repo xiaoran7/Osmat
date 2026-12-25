@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复远端会话并发指令失败覆盖停止态（`controlPhase === 'interrupting'`）及插话（steer）失败后回合结束重试仍携带过期 `expected_turn_id` 导致永久 `turn_changed` 拒绝的问题：为 `ControlFsmEvent` 的 `CMD_FAIL` 增加可选 `action` 字段并在 `transitionControlFsm` 中保护 `'interrupting'` 态不被非 `'interrupt'` 失败覆写（`sendSessionCommand` 与 `sendOptimisticPrompt` 分别透传对应 `action`）；抽离纯函数 `resolveRetryPromptOptions`（`apps/web/src/lib/remoteCommandRetry.ts`），在 `retryOptimisticPrompt` 基于 `sessionsRef.current` 最新会话剥离已过期 `expectedTurnId` 并置 `acquireControl: true`（同回合仍活跃时保持原插话参数），新增回归测试 `apps/web/test/remote-stop-and-steer-retry.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
