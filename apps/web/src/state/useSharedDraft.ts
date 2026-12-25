@@ -393,7 +393,18 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       const remote = await request(path, { action: 'draft' });
       if (!active || resetGen !== capabilityResetGen) return;
       setDraftEndpointCapability(endpoint, 'supported');
-      if (initial !== getText()) return;
+      if (initial !== getText()) {
+        const latestSync = refreshFromStorage();
+        if (
+          remote.text === initial
+          && remote.revision > 0
+          && (currentSync === null || currentSync.revision === 0)
+          && (latestSync === null || latestSync.revision === 0)
+        ) {
+          remember(remote.revision, true);
+        }
+        return;
+      }
       const action = draftAction(initial, remote, refreshFromStorage());
       if (action === 'conflict') {
         blocked = true;
