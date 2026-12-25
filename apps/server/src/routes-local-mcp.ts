@@ -163,7 +163,7 @@ export async function handleLocalMcpRoute(
       workspaceRoot: ws.workspaceRoot,
     });
     if ('ok' in result && result.ok === false) {
-      sendJson(res, 400, result);
+      sendJson(res, result.status ?? 400, result);
       return true;
     }
     sendJson(res, 200, { ok: true, ...result });
