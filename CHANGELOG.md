@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复移动端浅色模式下默认深色壁纸欢迎页标题（`h1.welcome-minimal-title`）对比度不足问题：将 `apps/web/src/styles/acrylic-and-backdrop.css` 默认壁纸高对比规则扩展至 `.remote-welcome h1` 与 `.welcome-minimal-title`（保持 `#f8fbf9` 与双层 `text-shadow` 且零新增 `!important`），同步将 `apps/web/src/styles/remote-timeline-composer.css` 基础标题选择器对齐为 `.remote-welcome :is(h1, h2)`，并在 `apps/web/test/preload-and-mobile-ux.test.ts` 补充移动端/桌面端回归测试。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
