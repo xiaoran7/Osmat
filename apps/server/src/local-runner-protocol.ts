@@ -28,7 +28,13 @@ export interface LocalFallbackEventFrame {
 
 export const LOCAL_UNBOUND_RUNNER_ID = 'local-osmat-runner';
 
-const PRE_DELIVERY_LOCAL_ERROR_CODES = new Set(['daemon_starting', 'host_queue_timeout', 'host_not_running']);
+const PRE_DELIVERY_LOCAL_ERROR_CODES = new Set([
+  'daemon_starting',
+  'host_queue_timeout',
+  'host_not_running',
+  'runner_not_running',
+  'local_runner_unavailable',
+]);
 
 export function isSyntheticLocalRunnerId(runnerId: string | null | undefined): boolean {
   return typeof runnerId === 'string' && runnerId.trim() === LOCAL_UNBOUND_RUNNER_ID;
@@ -83,7 +89,7 @@ export function translateLocalExecuteResponse(
         result: {
           handled: true,
           status: 503,
-          body: { ok: false, local_direct: true, error: code, message: code },
+          body: { ok: false, local_direct: true, pre_delivery: true, error: code, message: code },
         },
         invalidateRunnerStatus: true,
         invalidateSnapshots: true,

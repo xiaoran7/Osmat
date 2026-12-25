@@ -458,6 +458,20 @@ class ShizukuStepExecutor(
                 put("screen", redactedScreen)
             }
         }
+        if (displayId == 0 && parsed.uiTreeNote?.startsWith(NOTE_UI_DUMP_ERROR_PREFIX) == true) {
+            cachedScreen = null
+            return buildJsonObject {
+                put("ok", false)
+                put("code", "UNVERIFIED_MAIN_DISPLAY_SURFACE")
+                put("armed", controller.isArmed)
+                put("recoverable", true)
+                put("activePackage", parsed.packageName)
+                put(
+                    "detail",
+                    "Main display UI tree dump failed (${parsed.uiTreeNote}); refusing unverified observation.",
+                )
+            }
+        }
         cachedScreen = parsed
 
         var screenshotB64: String? = null

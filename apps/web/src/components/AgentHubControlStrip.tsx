@@ -5,6 +5,7 @@ import {
   resolveSessionControlTransition,
   workstationRestartNotice,
   type SessionControlEffectSnapshot,
+  type SessionControlMode,
 } from '../lib/codexControlView';
 import type { ControlProgress } from '../lib/codexTakeover';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
@@ -19,6 +20,7 @@ export function useSessionControl(
   draftHandoffRef?: MutableRefObject<ComposerDraftHandoff | null>,
 ) {
   const request = useRef<AbortController | null>(null);
+  const requestModeRef = useRef<SessionControlMode | null>(null);
   const prevSnapshotRef = useRef<SessionControlEffectSnapshot | null>(null);
   const [progress, setProgress] = useState<ControlProgress | 'releaseQueued' | null>(null);
   const [notice, setNotice] = useState('');
@@ -35,28 +37,38 @@ export function useSessionControl(
       visible,
       generation,
       controlConnected: session.controlConnected,
+      executionState: session.executionState,
       currentTurnId: session.currentTurnId,
       desktopActive: session.desktopActive,
     };
-    const transition = resolveSessionControlTransition(prevSnapshotRef.current, next, Boolean(request.current));
+    const activeMode = requestModeRef.current;
+    const transition = resolveSessionControlTransition(
+      prevSnapshotRef.current,
+      next,
+      Boolean(request.current),
+      activeMode,
+    );
     prevSnapshotRef.current = next;
     if (transition.abortActive) {
       const active = request.current;
       request.current = null;
+      requestModeRef.current = null;
       active?.abort();
     }
     if (transition.clearProgress) setProgress(null);
     if (transition.notice === 'restart') setNotice(workstationRestartNotice(isEn));
     else if (transition.notice === 'clear') setNotice('');
     if (transition.clearReleased) setReleased(false);
+    else if (transition.converged && activeMode === 'release') setReleased(true);
   }, [
     session.runnerId, session.hubSessionId, session.providerSessionId, visible, generation,
-    session.controlConnected, session.currentTurnId, session.desktopActive, isEn,
+    session.controlConnected, session.executionState, session.currentTurnId, session.desktopActive, isEn,
   ]);
 
   useEffect(() => () => {
     const active = request.current;
     request.current = null;
+    requestModeRef.current = null;
     active?.abort();
   }, []);
 
@@ -64,6 +76,7 @@ export function useSessionControl(
     if (request.current || hub.cmdBusy) return;
     const current = new AbortController();
     request.current = current;
+    requestModeRef.current = mode;
     const signal = AbortSignal.any([current.signal, AbortSignal.timeout(90_000)]);
     setNotice('');
     setReleased(false);
@@ -95,6 +108,7 @@ export function useSessionControl(
     } finally {
       if (request.current === current) {
         request.current = null;
+        requestModeRef.current = null;
         setProgress(null);
       }
     }

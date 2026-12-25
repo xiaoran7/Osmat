@@ -60,6 +60,8 @@ export interface AgentHubGlobalStore {
   controlPhase: AgentHubControlPhase;
   lastSyncedAt: number | null;
   fromCache: boolean;
+  /** Display-only identity from the last complete local snapshot, never persisted. */
+  verifiedLocalRunnerId?: string | null;
   snapshotPartial?: boolean;
   runners: RemoteRunnerInfo[];
   onlineRunners: RemoteRunnerInfo[];
