@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固 `@osmat/harness` 严格模式审批与别名解析：将 `CATASTROPHIC_SHELL_RE`、`HIGH_RISK_SHELL_RE`、`resolvePermissionPolicy`、`resolveCanonicalToolName` 与 `evaluateToolApprovalRequirement` 抽离至同构子模块 `packages/harness/src/agent-loop-approval.ts`（并从 `agent-loop-helpers.ts` 与 `index.ts` 重新导出）；`runAdaptiveAgentLoop` 将 `extraToolAliases` 透传至 `gateAndActivateToolCall`/`enforcePreToolApprovalGate` 在审批前解析规范工具名（无映射表时自动剥离 `extra__` 前缀与 `__<n>` 冲突后缀），并将 `strict` 模式由 8 工具白名单改为默认失败闭合的只读豁免模型（覆盖 `pc_control`、`magpie_mcp`/`local_mcp`、`phone_screen_act`/`phone_screen_launch`、`remote_phone_control`、`dovet_deliver`/`dovet_pull`、别名工具及未知工具，同时保留只读工具与多动作只读操作免审及 `sessionAllowedTools` 语义），补充 `packages/harness/test/strict-approval-fail-closed.test.ts` 回归单测。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

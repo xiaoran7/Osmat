@@ -349,8 +349,8 @@ describe('ACP Scoped Workspace Registration, Context Bootstrap & Memory Redactio
       },
     });
 
-    const s1 = (JSON.parse((await acp1.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: proj1, harnessMode: 'omo-guarded' } })))[0]!) as { result: { sessionId: string } }).result.sessionId;
-    const s2 = (JSON.parse((await acp2.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: proj2, harnessMode: 'omo-guarded' } })))[0]!) as { result: { sessionId: string } }).result.sessionId;
+    const s1 = (JSON.parse((await acp1.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: proj1 } })))[0]!) as { result: { sessionId: string } }).result.sessionId;
+    const s2 = (JSON.parse((await acp2.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: proj2 } })))[0]!) as { result: { sessionId: string } }).result.sessionId;
     await acp1.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: s1, prompt: 'Check project 1 context' } }));
     await acp2.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: s2, prompt: 'Check project 2 context' } }));
 
