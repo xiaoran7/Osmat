@@ -127,7 +127,10 @@ export interface DesktopStreamOptions {
   onWindowLost: () => void;
 }
 
-export type DesktopStreamOutcome = { kind: 'aborted' } | { kind: 'unsupported' } | { kind: 'failed'; code: string };
+export type DesktopStreamOutcome =
+  | { kind: 'aborted' }
+  | { kind: 'unsupported'; reason?: string }
+  | { kind: 'failed'; code: string };
 
 export function isDesktopStreamSupported(): boolean {
   return typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function';
@@ -172,7 +175,7 @@ export class DesktopStream {
   }
 
   async run(): Promise<DesktopStreamOutcome> {
-    if (!isDesktopStreamSupported()) return { kind: 'unsupported' };
+    if (!isDesktopStreamSupported()) return { kind: 'unsupported', reason: 'h264_decoder_unavailable' };
     let failures = 0;
     let mediaTimeouts = 0;
     try {
@@ -183,8 +186,10 @@ export class DesktopStream {
         const code = await this.connectOnce();
         if (this.opts.signal.aborted) break;
         if (code === 'hidden') continue;
-        if (UNSUPPORTED_CODES.has(code)) return { kind: 'unsupported' };
-        if (code === 'media_connect_timeout' && ++mediaTimeouts >= MAX_MEDIA_TIMEOUTS) return { kind: 'unsupported' };
+        if (UNSUPPORTED_CODES.has(code)) return { kind: 'unsupported', reason: code };
+        if (code === 'media_connect_timeout' && ++mediaTimeouts >= MAX_MEDIA_TIMEOUTS) {
+          return { kind: 'unsupported', reason: code };
+        }
         if (code === 'access_revoked' || code === 'device_revoked') return { kind: 'failed', code };
         if (WINDOW_LOST_CODES.has(code) && this.config.hwnd > 0) {
           this.config = { ...this.config, hwnd: 0 };
@@ -200,9 +205,7 @@ export class DesktopStream {
       return { kind: 'aborted' };
     } finally {
       this.closeDecoder();
-      cancelAnimationFrame(this.paintHandle);
-      this.frame?.close();
-      this.frame = null;
+      this.clearPendingFrame();
     }
   }
 
@@ -320,6 +323,7 @@ export class DesktopStream {
       this.clockOffsetMs = null;
       this.ackedSeq = 0;
       this.closeDecoder();
+      this.clearPendingFrame();
       connection.abort();
     }
   }
@@ -334,8 +338,7 @@ export class DesktopStream {
     this.clockOffsetMs ??= travel;
     this.travelMs = Math.round(travel - this.clockOffsetMs);
     this.scheduleAck();
-    this.decode(record);
-    return null;
+    return this.decode(record);
   }
 
   private acceptMeta(meta: Record<string, unknown>): string | null {
@@ -368,30 +371,38 @@ export class DesktopStream {
     return null;
   }
 
-  private decode(record: DesktopStreamRecord): void {
+  private decode(record: DesktopStreamRecord): string | null {
     const isKey = record.kind === RECORD_KEY;
-    if (this.awaitingKey && !isKey) return;
+    if (this.awaitingKey && !isKey) return null;
     if (!isKey && (this.decoder?.decodeQueueSize ?? 0) > MAX_DECODE_QUEUE) {
+      this.closeDecoder();
       this.requestKeyframe();
-      return;
+      return null;
     }
-    if (!this.decoder) {
-      if (!this.decoderConfig) return;
-      this.decoder = new VideoDecoder({
-        output: (frame) => this.show(frame),
-        error: () => {
-          this.closeDecoder();
-          this.decoderErrors += 1;
-          if (this.decoderErrors >= MAX_DECODER_ERRORS) this.connection?.abort('h264_decoder_unavailable');
-          else this.requestKeyframe();
-        },
-      });
-      this.decoder.configure(this.decoderConfig);
+    try {
+      if (!this.decoder) {
+        if (!this.decoderConfig) return null;
+        this.decoder = new VideoDecoder({
+          output: (frame) => this.show(frame),
+          error: () => {
+            this.closeDecoder();
+            this.decoderErrors += 1;
+            if (this.decoderErrors >= MAX_DECODER_ERRORS) this.connection?.abort('h264_decoder_unavailable');
+            else this.requestKeyframe();
+          },
+        });
+        this.decoder.configure(this.decoderConfig);
+      }
+      this.awaitingKey = false;
+      this.decoder.decode(
+        new EncodedVideoChunk({ type: isKey ? 'key' : 'delta', timestamp: record.captureUs, data: record.data }),
+      );
+      return null;
+    } catch {
+      this.closeDecoder();
+      this.connection?.abort('h264_decoder_unavailable');
+      return 'h264_decoder_unavailable';
     }
-    this.awaitingKey = false;
-    this.decoder.decode(
-      new EncodedVideoChunk({ type: isKey ? 'key' : 'delta', timestamp: record.captureUs, data: record.data }),
-    );
   }
 
   private requestKeyframe(): void {
@@ -403,6 +414,15 @@ export class DesktopStream {
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
     this.decoder = null;
     this.awaitingKey = true;
+  }
+
+  private clearPendingFrame(): void {
+    if (this.paintHandle) {
+      cancelAnimationFrame(this.paintHandle);
+      this.paintHandle = 0;
+    }
+    this.frame?.close();
+    this.frame = null;
   }
 
   private show(frame: VideoFrame): void {

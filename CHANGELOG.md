@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复远程桌面 H.264 推流客户端（`apps/web/src/lib/remoteDesktopStream.ts`）中 `VideoDecoder` 构造、`configure()` 与 `decode()` 同步抛错未捕获导致回退 JPEG 失效并陷入重连循环、标签页隐藏断开时遗留待绘制 `VideoFrame` 与 `requestAnimationFrame` 句柄，以及解码队列溢出未先关闭解码器的问题：为 `VideoDecoder` 构造/配置/解码补齐 `try/catch` 并在异常时关闭解码器立即返回 `{ kind: 'unsupported', reason: 'h264_decoder_unavailable' }`；在 `connectOnce()` `finally` 统一取消 `paintHandle` 并释放 `frame`；解码队列超限（`decodeQueueSize > MAX_DECODE_QUEUE`）时先调用 `closeDecoder()` 再请求关键帧，并在 `apps/web/test/remote-desktop-stream.test.ts` 补齐对应回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
