@@ -17,6 +17,11 @@
 - Android 端加固与清理（`#396`、`#412`、`#418`）：`WorkspacePathGuard` 改用 `Path.toRealPath()` 统一防软链接与悬空软链接逃逸并去重目录循环；Android 回环 SSE 队列溢出快速断连与序号跳号守卫；移除未使用 `SignedMigrationImporter` 与过时路线图引用。
 - Windows 桌面与门禁（`#398`、`#401`、`#404`）：`check:lines` 升级 CRLF 为硬失败并新增 `check:css`（`!important <= 90`）与 `.githooks/pre-commit`；临时启动失败武装 Hub Watchdog；`win-driver` 抽离共享 `UiaPidGate` 安全门控模块。
 
+### 2026-12-25 · 远程桌面推流
+
+- 桌面服务（`apps/server/src/agenthub-client.ts`）与 Android 回环服务（`AgentHubGatewayClient.kt`）支持转发 AgentHub 桌面画面流 `GET /v3/remote/runners/:id/desktop/stream`：二进制数据边收边转，观看端断开即关闭上游；保留网关错误码，非视频响应返回 `desktop_stream_unsupported`，供前端改用逐帧 JPEG。开流有副作用，桌面服务会先拒绝不可信的浏览器来源，再连接网关。
+- 修复 `apps/server/src/outbound-http.ts` 直连或经代理读取响应时没有背压：读取方变慢时暂停接收，数据不再无上限堆积在内存中。
+
 ### 2026-12-24 · Stitch Batch 6 审查整合
 
 - 修复 `POST /v1/checkpoints/:id/rollback` 在异常捕获外调用 `getCheckpoint` 导致损坏压缩快照返回 HTTP 500 及缺失 SQLite `checkpoint_blobs` 行或外置 JSON 快照文件时静默回退空串覆盖工作区文件的问题：新增仅读元数据的 `ProductStore.getCheckpointMeta` 供路由做存在性与工作区鉴权，在 `ProductSqliteEngine.getCheckpointWithBlobs` 对非截断（`truncated !== 1`）缺失 blob 行快速抛错，在 `loadPersistedCheckpoints` 中对缺失/损坏外置 JSON 快照标记 `blobCorrupt` 并阻止 SQLite 迁移或异步落盘伪造空快照，统一返回 HTTP 409 `rollback_failed` 且不改写工作区文件。
