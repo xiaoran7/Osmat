@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 抽离通用序列围栏探测 Hook `useAbortableProbe`（`apps/web/src/utils/useAbortableProbe.ts`），统一收口 `DovetPluginSheet`、`MagpiePluginSheet`、`MagpieStage` 与 `MagpieTelemetrySheet` 中重复的 `AbortController` 取消、过期响应过滤、卸载清理与 `finally` 控制器引用清空逻辑，并补充 `apps/web/test/use-abortable-probe.test.ts` 回归单测。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
