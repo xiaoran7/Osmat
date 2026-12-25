@@ -3,7 +3,7 @@
  * Verifies `/v1/desktop/system-status`, `.wasm` MIME type, and zero secret/PIN leakage from OpenUU config files.
  * Author: Tanner
  */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -16,6 +16,7 @@ import { DesktopNativeBridge } from '../src/desktop-bridge.js';
 import {
   DEFAULT_TELEMETRY_STALE_AFTER_MS,
   DesktopSystemTelemetryService,
+  sampleLinuxPower,
   sampleNodeCpuUsagePct,
   sampleNodeDisk,
 } from '../src/desktop-system-telemetry.js';
@@ -364,6 +365,128 @@ describe('@osmat/server /v1/desktop/system-status & OpenUU non-secret discovery'
       expect(cached.sampledAt).toBe(forced1.sampledAt);
     } finally {
       globalThis.setTimeout = origSetTimeout;
+    }
+  });
+
+  it('sampleNodeDisk reports 0 free bytes and 100% used when bavail is 0 despite positive bfree, while preserving nullish fallback', () => {
+    const fullDisk = sampleNodeDisk(
+      () => ({ type: 0, bsize: 4096, blocks: 1_000_000, bfree: 50_000, bavail: 0, files: 0, ffree: 0 }),
+    );
+    expect(fullDisk.totalBytes).toBe(4_096_000_000);
+    expect(fullDisk.freeBytes).toBe(0);
+    expect(fullDisk.usedBytes).toBe(4_096_000_000);
+    expect(fullDisk.usedPct).toBe(100);
+
+    const fallbackDisk = sampleNodeDisk(
+      () =>
+        ({
+          type: 0,
+          bsize: 4096,
+          blocks: 1_000_000,
+          bfree: 50_000,
+          bavail: undefined as unknown as number,
+          files: 0,
+          ffree: 0,
+        }),
+    );
+    expect(fallbackDisk.freeBytes).toBe(204_800_000);
+    expect(fallbackDisk.usedPct).toBe(95);
+  });
+
+  it('sampleLinuxPower and DesktopSystemTelemetryService ignore scope=Device peripherals and OR multiple Mains supplies', async () => {
+    const writeSupply = (root: string, name: string, files: Record<string, string>) => {
+      const dir = join(root, name);
+      mkdirSync(dir, { recursive: true });
+      for (const [k, v] of Object.entries(files)) {
+        writeFileSync(join(dir, k), v, 'utf8');
+      }
+    };
+
+    const peripheralOnlyDir = makeDir('osmat-power-device-only-');
+    writeSupply(peripheralOnlyDir, 'hidpp_battery_0', {
+      type: 'Battery\n',
+      scope: 'Device\n',
+      capacity: '20\n',
+      status: 'Discharging\n',
+    });
+
+    const multiSupplyDir = makeDir('osmat-power-multi-');
+    // AC0 omits scope file (common for Linux host AC supplies) and is online; AC1 is offline.
+    writeSupply(multiSupplyDir, 'AC0', { type: 'Mains\n', online: '1\n' });
+    writeSupply(multiSupplyDir, 'AC1', { type: 'Mains\n', scope: 'System\n', online: '0\n' });
+    writeSupply(multiSupplyDir, 'BAT0', {
+      type: 'Battery\n',
+      scope: 'System\n',
+      capacity: '85\n',
+      status: 'Charging\n',
+    });
+    writeSupply(multiSupplyDir, 'hidpp_battery_0', {
+      type: 'Battery\n',
+      scope: 'Device\n',
+      capacity: '20\n',
+      status: 'Discharging\n',
+    });
+
+    const origPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    try {
+      expect(sampleLinuxPower(peripheralOnlyDir)).toEqual({
+        source: 'unknown',
+        batteryPct: null,
+        charging: null,
+      });
+
+      expect(sampleLinuxPower(multiSupplyDir)).toEqual({
+        source: 'ac',
+        batteryPct: 85,
+        charging: true,
+      });
+
+      const frozenCpu = [{ model: 'Linux CPU', speed: 3000, times: { user: 100, nice: 0, sys: 50, idle: 850, irq: 0 } }];
+      const svcDeviceOnly = new DesktopSystemTelemetryService({
+        serverVersion: '2.10.9',
+        probes: {
+          cpus: () => frozenCpu,
+          totalmem: () => 8 * 1024 ** 3,
+          freemem: () => 4 * 1024 ** 3,
+          statfsSync: () => ({ type: 0, bsize: 4096, blocks: 1_000_000, bfree: 50_000, bavail: 0, files: 0, ffree: 0 }),
+          powerSupplyDir: peripheralOnlyDir,
+        },
+      });
+      const deviceOnlySnap = await svcDeviceOnly.getSnapshot(true);
+      expect(deviceOnlySnap.disk.freeBytes).toBe(0);
+      expect(deviceOnlySnap.disk.usedPct).toBe(100);
+      expect(deviceOnlySnap.power).toEqual({
+        source: 'unknown',
+        batteryPct: null,
+        charging: null,
+      });
+
+      const svcMulti = new DesktopSystemTelemetryService({
+        serverVersion: '2.10.9',
+        probes: {
+          cpus: () => frozenCpu,
+          totalmem: () => 8 * 1024 ** 3,
+          freemem: () => 4 * 1024 ** 3,
+          statfsSync: () => ({ type: 0, bsize: 4096, blocks: 1_000_000, bfree: 500_000, bavail: 500_000, files: 0, ffree: 0 }),
+          powerSupplyDir: multiSupplyDir,
+        },
+      });
+      const multiSnap = await svcMulti.getSnapshot(true);
+      expect(multiSnap.power).toEqual({
+        source: 'ac',
+        batteryPct: 85,
+        charging: true,
+      });
+
+      Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+      expect(sampleLinuxPower(multiSupplyDir)).toEqual({
+        source: 'unknown',
+        batteryPct: null,
+        charging: null,
+      });
+    } finally {
+      Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
     }
   });
 });
