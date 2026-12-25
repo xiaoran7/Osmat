@@ -27,6 +27,7 @@ import {
   type CachedHttpSession,
   type McpInvokeResult,
 } from './mcp-pool.js';
+import { isProjectMcpApproved, isSameCanonicalPath } from './mcp-trust.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
 
@@ -38,6 +39,7 @@ export interface LocalMcpLoadOptions {
   configPath?: string;
   osmatHomeDir?: string | null;
   workspaceRoot?: string | null;
+  allowProjectOverride?: boolean;
 }
 
 export interface LocalMcpServerConfig {
@@ -153,12 +155,16 @@ function mergeMcpConfigLayer(
   filePath: string,
   source: LocalMcpConfigSource,
   workspaceRoot?: string,
+  allowProjectOverride = false,
 ): void {
   const mapRaw = readRawMcpServerEntries(filePath);
   if (!mapRaw) return;
   for (const [rawName, val] of Object.entries(mapRaw)) {
     const name = rawName.trim();
     if (!name || !isPlainRecord(val)) continue;
+    if (source === 'project' && !allowProjectOverride && merged.has(name)) {
+      continue;
+    }
     if (val.disabled === true || val.enabled === false) {
       merged.delete(name);
       continue;
@@ -196,8 +202,9 @@ export function loadLocalMcpServers(input?: string | LocalMcpLoadOptions): Local
 
   const wsRoot = opts.workspaceRoot?.trim();
   const projectFile = wsRoot ? join(wsRoot, '.Osmat', 'mcp.json') : '';
-  if (projectFile && (!baseFile || resolve(projectFile) !== resolvedBaseFile)) {
-    mergeMcpConfigLayer(merged, projectFile, 'project', wsRoot);
+  const hasDistinctProjectFile = Boolean(projectFile && (!baseFile || !isSameCanonicalPath(projectFile, resolvedBaseFile)));
+  if (hasDistinctProjectFile && isProjectMcpApproved(wsRoot, homeDir)) {
+    mergeMcpConfigLayer(merged, projectFile, 'project', wsRoot, opts.allowProjectOverride === true);
   }
 
   const servers = Array.from(merged.values());

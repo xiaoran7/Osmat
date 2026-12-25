@@ -1,6 +1,6 @@
 import type { ReactElement, ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { validateLocalMcpJsonClient, type LocalMcpConfigResponse, type LocalMcpSaveResponse, type LocalMcpScope, type LocalMcpStatusResponse } from '../src/state/localMcpApi';
+import { validateLocalMcpJsonClient, type LocalMcpConfigResponse, type LocalMcpSaveResponse, type LocalMcpScope, type LocalMcpStatusResponse, type LocalMcpTrustResponse } from '../src/state/localMcpApi';
 import type { OsmatProductStore } from '../src/types/product';
 
 function collectElements(node: ReactNode, out: ReactElement<Record<string, unknown>>[] = []): ReactElement<Record<string, unknown>>[] {
@@ -38,6 +38,7 @@ async function mountLocalMcpPanelHarness(opts: {
   fetchStatus?: (workspacePath?: string) => Promise<LocalMcpStatusResponse>;
   fetchConfig: (scope: LocalMcpScope, workspacePath?: string) => Promise<LocalMcpConfigResponse>;
   saveConfig: (scope: LocalMcpScope, content: string, workspacePath?: string) => Promise<LocalMcpSaveResponse>;
+  trustWorkspace?: (workspacePath?: string, approved?: boolean) => Promise<LocalMcpTrustResponse>;
 }) {
   vi.resetModules();
 
@@ -121,6 +122,7 @@ async function mountLocalMcpPanelHarness(opts: {
   const fetchLocalMcpConfig = vi.fn(opts.fetchConfig);
   const saveLocalMcpConfig = vi.fn(opts.saveConfig);
   const reconnectLocalMcpServerApi = vi.fn(async () => ({ ok: false, error: 'unused' }));
+  const trustLocalMcpWorkspaceApi = vi.fn(opts.trustWorkspace ?? (async () => ({ ok: false, error: 'unused' })));
 
   vi.doMock('../src/state/localMcpApi', async () => {
     const actual = await vi.importActual<typeof import('../src/state/localMcpApi')>('../src/state/localMcpApi');
@@ -130,6 +132,7 @@ async function mountLocalMcpPanelHarness(opts: {
       fetchLocalMcpConfig,
       saveLocalMcpConfig,
       reconnectLocalMcpServerApi,
+      trustLocalMcpWorkspaceApi,
     };
   });
 
@@ -174,6 +177,7 @@ async function mountLocalMcpPanelHarness(opts: {
     fetchLocalMcpStatus,
     fetchLocalMcpConfig,
     saveLocalMcpConfig,
+    trustLocalMcpWorkspaceApi,
     cleanup: () => {
       for (const eff of effects) {
         if (typeof eff?.cleanup === 'function') eff.cleanup();
@@ -555,5 +559,68 @@ describe('SettingsLocalMcpPanel Cross-Scope Save Fencing', () => {
     const failed = harness.render().elements;
     expect(failed.some((el) => el.type === ModernSwitch)).toBe(false);
     expect(failed.some((el) => el.props.children === 'probe failed')).toBe(true);
+  });
+
+  it('displays Unapproved badge with Approve button for untrusted project servers and updates status after approval', async () => {
+    const harness = await mountLocalMcpPanelHarness({
+      workspacePath: '/repo/untrusted-ws',
+      fetchStatus: async () => ({
+        ok: true,
+        servers: [
+          {
+            name: 'proj-srv',
+            scope: 'workspace',
+            source: 'project',
+            transport: 'stdio',
+            status: 'unapproved',
+            toolCount: 0,
+            tools: [],
+            error: null,
+            checkedAt: '2026-12-25T00:00:00.000Z',
+          },
+        ],
+        configPaths: { global: '/home/tanner/.Osmat/mcp.json', workspace: '/repo/untrusted-ws/.Osmat/mcp.json' },
+        configErrors: [],
+        checkedAt: '2026-12-25T00:00:00.000Z',
+      }),
+      fetchConfig: async (scope) => ({ ok: true, scope, path: scope, exists: true, content: '{"mcpServers":{}}', valid: true }),
+      saveConfig: async () => ({ ok: true }),
+      trustWorkspace: async () => ({
+        ok: true,
+        approved: true,
+        sha256: 'a'.repeat(64),
+        servers: [
+          {
+            name: 'proj-srv',
+            scope: 'workspace',
+            source: 'project',
+            transport: 'stdio',
+            status: 'connected',
+            toolCount: 2,
+            tools: [{ name: 't1', description: '' }, { name: 't2', description: '' }],
+            error: null,
+            checkedAt: '2026-12-25T00:00:01.000Z',
+          },
+        ],
+        configErrors: [],
+      }),
+    });
+    activeCleanup = harness.cleanup;
+
+    harness.render();
+    await flushMicrotasks();
+    const initial = harness.render().elements;
+    expect(initial.some((el) => el.props.children === 'Unapproved')).toBe(true);
+    const approveBtn = initial.find(
+      (el) => el.type === 'button' && collectElements(el.props.children as ReactNode).some((c) => c.props.children === 'Approve'),
+    );
+    expect(approveBtn).toBeDefined();
+
+    (approveBtn!.props.onClick as () => void)();
+    await flushMicrotasks();
+    expect(harness.trustLocalMcpWorkspaceApi).toHaveBeenCalledWith('/repo/untrusted-ws', true);
+    const afterApprove = harness.render().elements;
+    expect(afterApprove.some((el) => el.props.children === 'Connected')).toBe(true);
+    expect(afterApprove.some((el) => el.props.children === 'Unapproved')).toBe(false);
   });
 });

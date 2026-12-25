@@ -14,6 +14,7 @@ import {
   fetchLocalMcpStatus,
   reconnectLocalMcpServerApi,
   saveLocalMcpConfig,
+  trustLocalMcpWorkspaceApi,
   validateLocalMcpJsonClient,
   type LocalMcpConfigError,
   type LocalMcpScope,
@@ -54,6 +55,7 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
   const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
   const [statusError, setStatusError] = useState<string>('');
   const [reconnectingMap, setReconnectingMap] = useState<Record<string, boolean>>({});
+  const [approvingWorkspace, setApprovingWorkspace] = useState<boolean>(false);
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
 
   const [scope, setScope] = useState<LocalMcpScope>('global');
@@ -189,6 +191,29 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
     }
   };
 
+  const handleApproveWorkspace = async () => {
+    if (!isServerHub || approvingWorkspace) return;
+    const targetWorkspace = activeWorkspace;
+    const startStatusSeq = statusSeqRef.current;
+    setApprovingWorkspace(true);
+    try {
+      const res = await trustLocalMcpWorkspaceApi(targetWorkspace || undefined, true);
+      if (!mountedRef.current) return;
+      if (res.ok && res.servers) {
+        if (workspaceRef.current === targetWorkspace && statusSeqRef.current === startStatusSeq) {
+          setLoadedStatus({ workspace: targetWorkspace, servers: res.servers, configErrors: res.configErrors ?? [] });
+          setStatusError('');
+        }
+        store.pushToast(isEn ? 'Approved workspace .Osmat/mcp.json' : '已信任当前工作区 .Osmat/mcp.json');
+        void store.refreshCompiledPrompt(true);
+      } else {
+        store.pushToast(res.message || (isEn ? 'Failed to approve workspace MCP config.' : '信任工作区 MCP 配置失败。'));
+      }
+    } finally {
+      if (mountedRef.current) setApprovingWorkspace(false);
+    }
+  };
+
   const editorMatchesActiveScope =
     editorContext !== null &&
     editorContext.scope === scope &&
@@ -269,7 +294,7 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
 
   const validationErrorMessage = serverSaveError || (!clientValidation.ok ? (clientValidation.message ?? '') : '');
 
-  const editingBlocked = savingConfig || loadingConfig || loadingStatus;
+  const editingBlocked = savingConfig || loadingConfig || loadingStatus || approvingWorkspace;
 
   return (
     <div className="settings-pane-stack" data-testid="local-mcp-panel">
@@ -358,7 +383,9 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
                       ? 'pill pill-ok'
                       : srv.status === 'failed'
                         ? 'pill pill-danger'
-                        : 'pill pill-muted';
+                        : srv.status === 'unapproved'
+                          ? 'pill pill-warn'
+                          : 'pill pill-muted';
                   const statusLabel =
                     reconnecting
                       ? (isEn ? 'Reconnecting…' : '重连中…')
@@ -366,7 +393,9 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
                         ? (isEn ? 'Connected' : '已连接')
                         : srv.status === 'failed'
                           ? (isEn ? 'Failed' : '连接失败')
-                          : (isEn ? 'Disabled' : '已禁用');
+                          : srv.status === 'unapproved'
+                            ? (isEn ? 'Unapproved' : '待授权')
+                            : (isEn ? 'Disabled' : '已禁用');
                   const scopeLabel = srv.scope === 'workspace' ? (isEn ? 'Workspace' : '工作区') : (isEn ? 'Global' : '全局');
 
                   return (
@@ -388,7 +417,17 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
                             ) : null}
                           </div>
                           <div className="local-mcp-server-meta">
-                            {srv.status !== 'disabled' ? (
+                            {srv.status === 'unapproved' ? (
+                              <button
+                                type="button"
+                                className="btn btn-compact btn-primary"
+                                disabled={approvingWorkspace || editingBlocked}
+                                onClick={() => void handleApproveWorkspace()}
+                              >
+                                <IconCheck size={13} />
+                                <span>{approvingWorkspace ? (isEn ? 'Approving…' : '授权中…') : (isEn ? 'Approve' : '信任并启用')}</span>
+                              </button>
+                            ) : srv.status !== 'disabled' ? (
                               <button
                                 type="button"
                                 className="btn btn-compact btn-subtle"
@@ -409,8 +448,8 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
                               <IconTrash size={13} />
                             </button>
                             <ModernSwitch
-                              checked={srv.status !== 'disabled'}
-                              disabled={reconnecting || editingBlocked}
+                              checked={srv.status !== 'disabled' && srv.status !== 'unapproved'}
+                              disabled={reconnecting || editingBlocked || srv.status === 'unapproved'}
                               ariaLabel={isEn ? `Enable ${srv.name}` : `启用 ${srv.name}`}
                               onChange={(enabled) => void editServerFromRow(srv.scope, { type: 'toggle', name: srv.name, enabled })}
                             />

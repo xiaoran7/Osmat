@@ -11,6 +11,7 @@ import {
   loadLocalMcpServers,
   type LocalMcpServerConfig,
 } from '../src/mcp-client.js';
+import { approveProjectMcpConfig } from '../src/mcp-trust.js';
 
 const tempDirs: string[] = [];
 
@@ -538,6 +539,8 @@ describe('Managed Persistent MCP Connection Pool & HTTP Session Cache', () => {
       'utf8',
     );
 
+    approveProjectMcpConfig(projA, homeA);
+    approveProjectMcpConfig(projB, homeA);
     const serversA = loadLocalMcpServers({ osmatHomeDir: homeA, workspaceRoot: projA });
     const serversB = loadLocalMcpServers({ osmatHomeDir: homeA, workspaceRoot: projB });
     expect(serversA.find((s) => s.name === 'homeSrv')?.cwd).toBeUndefined();
@@ -621,6 +624,8 @@ describe('Managed Persistent MCP Connection Pool & HTTP Session Cache', () => {
       );
       writeFileSync(join(projB, '.Osmat', 'mcp.json'), JSON.stringify({ mcpServers: {} }), 'utf8');
 
+      approveProjectMcpConfig(projA, homeA);
+      approveProjectMcpConfig(projB, homeB);
       const listA = loadLocalMcpServers({ osmatHomeDir: homeA, workspaceRoot: projA });
       const listB = loadLocalMcpServers({ osmatHomeDir: homeB, workspaceRoot: projB });
       const stdioRes = await invokeLocalMcpServer(listA.find((s) => s.name === 'projStdio')!, 'tools/call', { name: 'probe', arguments: {} });
@@ -642,7 +647,8 @@ describe('Managed Persistent MCP Connection Pool & HTTP Session Cache', () => {
         }),
         'utf8',
       );
-      expect(loadLocalMcpServers({ osmatHomeDir: homeA, workspaceRoot: projA })).toEqual([]);
+      approveProjectMcpConfig(projA, homeA);
+      expect(loadLocalMcpServers({ osmatHomeDir: homeA, workspaceRoot: projA, allowProjectOverride: true })).toEqual([]);
       expect(getLocalMcpPoolStats()).toEqual({ stdioCount: 0, httpCount: 1 });
       await expect.poll(() => isPidAlive(stdioPid), { timeout: 2000 }).toBe(false);
       await expect.poll(() => deletedSessions, { timeout: 2000 }).toEqual(['evict-sid-1']);

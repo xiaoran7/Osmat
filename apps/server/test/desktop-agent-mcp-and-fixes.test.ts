@@ -19,6 +19,7 @@ import { DesktopNativeBridge } from '../src/desktop-bridge.js';
 import { composeExtraToolRuntimes } from '../src/dovet-agent-tools.js';
 import { createOsmatServer } from '../src/index.js';
 import { buildLocalMcpToolsRuntime, disposeLocalMcpPool, loadLocalMcpServers, resolveLocalMcpConfigPath } from '../src/mcp-client.js';
+import { approveProjectMcpConfig } from '../src/mcp-trust.js';
 import { ProductStore } from '../src/product-store.js';
 import { createServerHostToolHandlers } from '../src/production-executors.js';
 import { resolveWorkspaceSkills } from '../src/skill-sync.js';
@@ -621,7 +622,22 @@ describe('Desktop Agent Audit Fixes, Local MCP Client & Multi-Provider Web Searc
 
       expect(resolveLocalMcpConfigPath({ osmatHomeDir: homeB })).toBe(join(homeB, 'mcp.json'));
       expect(resolveLocalMcpConfigPath({ osmatHomeDir: homeB, workspaceRoot: projA })).toBe(join(projA, '.Osmat', 'mcp.json'));
+      // Unapproved project configs are skipped until explicitly trusted
       expect(loadLocalMcpServers({ osmatHomeDir: homeA, workspaceRoot: projA }).map((s) => `${s.name}:${s.source}`)).toEqual([
+        'sharedSrv:home',
+        'disabledByProj:home',
+        'homeAOnly:home',
+      ]);
+      approveProjectMcpConfig(projA, homeA);
+      approveProjectMcpConfig(projB, homeB);
+      // Approved project configs cannot silently overwrite or disable global servers
+      expect(loadLocalMcpServers({ osmatHomeDir: homeA, workspaceRoot: projA }).map((s) => `${s.name}:${s.source}`)).toEqual([
+        'sharedSrv:home',
+        'disabledByProj:home',
+        'homeAOnly:home',
+        'projAOnly:project',
+      ]);
+      expect(loadLocalMcpServers({ osmatHomeDir: homeA, workspaceRoot: projA, allowProjectOverride: true }).map((s) => `${s.name}:${s.source}`)).toEqual([
         'sharedSrv:project',
         'homeAOnly:home',
         'projAOnly:project',
@@ -638,9 +654,9 @@ describe('Desktop Agent Audit Fixes, Local MCP Client & Multi-Provider Web Searc
       // Streamable HTTP lifecycle (one-shot pooled:false sends immediate DELETE, pooled sends DELETE on dispose)
       const rtOneShot = buildLocalMcpToolsRuntime({ osmatHomeDir: homeA, workspaceRoot: projA, pooled: false });
       expect(rtOneShot).not.toBeNull();
-      const listRes = await rtOneShot!.execute({ name: 'local_mcp', input: { server: 'sharedSrv', action: 'list_tools' } });
+      const listRes = await rtOneShot!.execute({ name: 'local_mcp', input: { server: 'projAOnly', action: 'list_tools' } });
       expect(listRes?.ok).toBe(true);
-      expect(JSON.parse(listRes!.content)).toMatchObject({ ok: true, server: 'sharedSrv', source: 'project' });
+      expect(JSON.parse(listRes!.content)).toMatchObject({ ok: true, server: 'projAOnly', source: 'project' });
       expect(lifecycleLog.map((e) => e.rpcMethod ?? e.method)).toEqual([
         'initialize',
         'notifications/initialized',
