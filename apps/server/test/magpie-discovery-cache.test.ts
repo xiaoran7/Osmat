@@ -27,6 +27,23 @@ describe('@osmat/server Magpie discovery cache (per-store, positive-only)', () =
     invalidateMagpieDiscoveryCache();
   });
 
+  it('lists models from the path of the configured OpenAI-compatible base', async () => {
+    const requested: string[] = [];
+    globalThis.fetch = (async (input) => {
+      requested.push(String(input));
+      return modelsResponse(['openai/gpt-5']);
+    }) as typeof fetch;
+    for (const base of ['/openai', '/openai/v1/', '/v1beta/openai', '/v1/models']) {
+      await discoverMagpieModelsReadOnly(new OsmatHubStore(), `https://gw.example.com${base}`, 'sk-list', undefined, { useCache: false });
+    }
+    expect(requested).toEqual([
+      'https://gw.example.com/openai/models',
+      'https://gw.example.com/openai/v1/models',
+      'https://gw.example.com/v1beta/openai/models',
+      'https://gw.example.com/v1/models',
+    ]);
+  });
+
   it('does not poison normal 3500ms probes or other stores when a fast-mode 800ms probe times out, and does not coalesce across timeout tiers', async () => {
     let calls = 0;
     globalThis.fetch = (async (_input, init) => {

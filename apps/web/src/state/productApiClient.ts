@@ -150,7 +150,7 @@ async function probeDirectModelsIfConfigured(
     const parsed = probed.ok ? parseAndroidProbedModels(probed.data) : [];
     if (parsed.length > 0) return parsed;
   }
-  const base = settings.upstreamBaseUrl.trim().replace(/\/+$/, '').replace(/\/v1$/i, '');
+  const base = settings.upstreamBaseUrl.trim();
   if (!base) return [];
   const headers: Record<string, string> = { 'X-Magpie-Prices': '1', 'X-Magpie-Drawers': '1' };
   if (settings.upstreamApiKey.trim()) headers.Authorization = `Bearer ${settings.upstreamApiKey.trim()}`;

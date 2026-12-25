@@ -77,10 +77,14 @@ export function resolveWireEndpointUrl(endpointBase: string, protocol: WireProto
   }
 }
 
-/** Google's OpenAI-compatible base (`/v1beta/openai`) already carries its version and serves `/models` directly. */
+/** Takes the URL as configured: a bare `/openai` base serves `/models`, while `/openai/v1` keeps its version. */
 export function resolveModelListUrl(endpointBase: string): string {
-  const base = endpointBase.trim().replace(/\/+$/, '');
-  return /\/v1beta\/openai$/i.test(base) ? `${base}/models` : `${base}/v1/models`;
+  const base = endpointBase
+    .trim()
+    .replace(/[?#].*$/, '')
+    .replace(/\/+$/, '')
+    .replace(/\/v1\/(?:models|chat\/completions|responses|messages)$/i, '/v1');
+  return /\/openai$/i.test(base) ? `${base}/models` : `${base.replace(/\/v1$/i, '')}/v1/models`;
 }
 
 export function buildWireRequestHeaders(params: {
