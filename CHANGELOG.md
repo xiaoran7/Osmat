@@ -7,6 +7,10 @@
 ## [Unreleased]
 
 - 修复服务端诊断路由的错误状态码归因、客户端断连中止穿透与宿主遥测异常处理：`crossDeviceToolErrorStatus` 保留上游有效状态码（`400`/`401`/`403`/`404`/`429`/`499`/`501`/`503`/`504`）并将 `UNSUPPORTED_GATEWAY_FEATURE` 映射为 `501`、`RUNNER_NOT_FOUND`/`MOBILE_NODE_NOT_FOUND` 映射为 `404`；`CrossDeviceBridge` 在 `pc_list_devices`/`remote_phone_list` 断连时返回 `499 CLIENT_ABORTED` 并在 `enrichRemoteSessionsResponse` 与 `localPhoneAdapter.isAvailable` 前校验中止信号；从 `apps/server/src/index.ts` 抽离 `cross-device-local-phone-adapter.ts` 以透传逐请求 `AbortSignal`；为 `desktop-system-telemetry.ts` 的 `cpus()`/`totalmem()`/`freemem()` 补齐异常保护并对负值 `freemem`/`bavail` 及 `desktop-bridge.ts` 中越界百分比 `optPct` 返回 `null`；为 `GET /v1/mobile/apk-status`、`GET /v3/remote/sessions` 与 `GET /v3/remote/runners/:id/hello` 接入 `withClientAbort` 并向 `probeConnectedAdbDevices` 与 `agentHubClient.proxyJson` 透传 `signal`；限制 `listConnectedAdbDevicesFast` 仅缓存 `exitCode === 0` 结果，并对 `adb-screen-executor.ts` 中 `statusBanner` 与媒体控制详情的 USB 序列号执行 `redactAdbSerial` 脱敏。
+
+## [2.11.1] - 2026-12-25
+
+- 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
