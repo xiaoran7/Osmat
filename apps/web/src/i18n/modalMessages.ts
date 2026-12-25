@@ -74,6 +74,7 @@ export const MODAL_MESSAGES_ZH = {
   shortcutsSearchAria: '搜索快捷键',
   shortcutsClearSearchAria: '清除搜索',
   shortcutsCloseAria: '关闭快捷键窗口',
+  shortcutsListAria: '快捷键列表',
   shortcutsEmptyResult: (query: string) => `未找到与 "${query}" 匹配的快捷键`,
 } as const;
 
@@ -147,5 +148,6 @@ export const MODAL_MESSAGES_EN = {
   shortcutsSearchAria: 'Search keyboard shortcuts',
   shortcutsClearSearchAria: 'Clear search',
   shortcutsCloseAria: 'Close keyboard shortcuts dialog',
+  shortcutsListAria: 'Keyboard shortcuts list',
   shortcutsEmptyResult: (query: string) => `No shortcuts matching "${query}"`,
 } as const;
