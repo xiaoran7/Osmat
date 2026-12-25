@@ -17,7 +17,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 private val PC_CONTROL_PERSIST_KEYS = listOf(
-    "ok", "runnerId", "hubSessionId", "cursor", "reset", "commandId", "status", "state", "code", "local",
+    "ok", "runnerId", "hubSessionId", "cursor", "reset", "has_more", "commandId", "status", "state", "code", "local",
     PcSessionContextSupport.PC_SESSION_ORIGIN_KEY, PcSessionContextSupport.PC_SESSION_AUTH_FP_KEY,
 )
 private val REPLY_PREVIEW_TEXT_KEYS = listOf("text", "content", "message")

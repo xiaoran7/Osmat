@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 对齐 Android 远端 PC 控制与桌面端四项协议边界：`AndroidCrossDevicePcClient.executeSystemStatus` 拆分 HTTP `501`（`UNSUPPORTED_GATEWAY_FEATURE`）与 `404`（保留上游错误码或默认 `RUNNER_NOT_FOUND` 及上游消息）；`AgentHubHttpCancelSupport.clientAbortedResult` 新增 `preSend` 参数并在 `AgentHubGatewayClient` 发送前取消路径标记 `"pre_send_abort":true`，`submitRunnerCommand` 对发送前 `499` 直接返回 `CLIENT_ABORTED`（保留发包中 `499` 为 `indeterminate`/`COMMAND_OUTCOME_UNKNOWN`）并在指令回执中显式输出 `"ok"` 布尔字段；`OnDeviceContextTools.PC_CONTROL_PERSIST_KEYS` 补充 `"has_more"` 以在超 16,000 字符压缩后保留分页状态；`AndroidCrossDeviceBridge.handleLoopbackInvoke` 将 `RUNNER_OFFLINE`/`NO_ONLINE_PHONE_NODE` 映射为 HTTP `404`，将 `NO_AUTHORIZED_WORKSPACE`/`MISSING_HOST_GENERATION` 落回 HTTP `502`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
