@@ -22,6 +22,7 @@ export interface RemoteDesktopStore {
   closeDeviceDetail: () => void;
   openRemoteDesktop: (target: ActiveDeviceDetailTarget) => void;
   closeRemoteDesktop: () => void;
+  dismissAllOverlays: () => void;
 }
 
 export function useRemoteDesktopStore(): RemoteDesktopStore {
@@ -45,6 +46,11 @@ export function useRemoteDesktopStore(): RemoteDesktopStore {
     setActiveDesktopTarget(null);
   }, []);
 
+  const dismissAllOverlays = useCallback(() => {
+    setDetailTarget(null);
+    setActiveDesktopTarget(null);
+  }, []);
+
   return {
     detailTarget,
     activeDesktopTarget,
@@ -52,5 +58,6 @@ export function useRemoteDesktopStore(): RemoteDesktopStore {
     closeDeviceDetail,
     openRemoteDesktop,
     closeRemoteDesktop,
+    dismissAllOverlays,
   };
 }
