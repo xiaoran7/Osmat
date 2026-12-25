@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 对齐桌面端 `osmat-runner` 状态字段与 Tauri IPC 结果封装（`runner_runtime.rs`、`tauriRunnerBridge.ts`、`AgentHubRunnerSidecarCard.tsx`）：Rust `OsmatRunnerStatus` 补齐 `portOccupiedByOther` 字段并同步至 TypeScript `DesktopOsmatRunnerStatus`（含 `runningBinaryPath`、`runningBinaryKind`、`unifiedHomeActive`、`legacyAutostartEntries`），抽离 `apps/web/src/utils/tauriRunnerBridge.ts` 返回类型化 `{ ok: true, data } | { ok: false, error }` 结果并保留后台非抛错 `getDesktopOsmatRunnerStatus()`；端口被非 Runner 进程占用时展示 `pill-warn` 告警徽章并禁用启动按钮，仅在 `runningBinaryKind === 'legacy-agenthub-runner'` 时显示旧版接管按钮，Tauri IPC 失败直接展示错误提示且不再回退至 Node Hub HTTP 路由。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
