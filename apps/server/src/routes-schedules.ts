@@ -5,6 +5,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ExtraToolRuntime } from './dovet-agent-tools.js';
 import { executeHeadlessRun, unattendedPolicy } from './headless-run.js';
+import { formatCollabIsolationError, type CollabToolRestriction } from './routes-collab.js';
 import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
 import { ScheduleError } from './schedule-core.js';
@@ -55,7 +56,11 @@ export async function handleScheduleRoute(
   return true;
 }
 
-export function buildScheduleToolsRuntime(service: ScheduleService | undefined, sessionId: string, defaults: { workspacePath?: string; modelId?: string; target?: 'session' } = {}): ExtraToolRuntime | null {
+export function buildScheduleToolsRuntime(
+  service: ScheduleService | undefined,
+  sessionId: string,
+  defaults: { workspacePath?: string; modelId?: string; target?: 'session'; collabRestriction?: CollabToolRestriction } = {},
+): ExtraToolRuntime | null {
   if (!service) return null;
   return {
     runtimeId: 'schedule',
@@ -85,6 +90,9 @@ export function buildScheduleToolsRuntime(service: ScheduleService | undefined, 
       const fields: Record<string, unknown> = Object.fromEntries(Object.entries(call.input).filter(([key]) => TOOL_FIELDS.includes(key)));
       const id = typeof rawId === 'string' ? rawId : '';
       try {
+        if (action !== 'list' && action !== 'history' && defaults.collabRestriction) {
+          throw new ScheduleError(formatCollabIsolationError('schedule_manage', String(action), defaults.collabRestriction));
+        }
         if (action !== 'list' && action !== 'history' && service.isScheduledSession(sessionId)) {
           throw new ScheduleError('定时任务运行期间不能新建或修改定时任务。');
         }

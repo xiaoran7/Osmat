@@ -16,6 +16,10 @@ import {
   type LocalDirectHttpResult,
   type LocalExecuteTranslation,
 } from './local-runner-protocol.js';
+import {
+  collectRepliesAndLatestState,
+  type LocalReplyDeltaCache,
+} from './local-runner-reply-assembler.js';
 
 export type LocalReceiptStatus = 'accepted' | 'rejected' | 'indeterminate';
 
@@ -24,6 +28,8 @@ export interface LocalCommandReceiptRecord {
   hub_session_id: string;
   runner_id: string;
   status: LocalReceiptStatus;
+  host_generation?: string | null;
+  command?: Record<string, unknown>;
   code?: string;
   message?: string;
   recorded_at: number;
@@ -79,14 +85,25 @@ export class LocalCommandReceiptBuffer {
   public record(entry: Omit<LocalCommandReceiptRecord, 'recorded_at'> & { recorded_at?: number }): void {
     const cmdId = entry.client_cmd_id.trim();
     if (!cmdId) return;
+    const existing = this.byCmdId.get(cmdId);
     const normalized: LocalCommandReceiptRecord = {
       ...entry,
       client_cmd_id: cmdId,
       hub_session_id: entry.hub_session_id.trim(),
       runner_id: entry.runner_id.trim(),
+      ...(entry.host_generation !== undefined
+        ? { host_generation: entry.host_generation }
+        : existing?.host_generation !== undefined
+          ? { host_generation: existing.host_generation }
+          : {}),
+      ...(entry.command !== undefined
+        ? { command: entry.command }
+        : existing?.command !== undefined
+          ? { command: existing.command }
+          : {}),
       recorded_at: entry.recorded_at ?? Date.now(),
     };
-    if (this.byCmdId.has(cmdId)) {
+    if (existing) {
       this.byCmdId.delete(cmdId);
     }
     this.byCmdId.set(cmdId, normalized);
@@ -111,14 +128,23 @@ export class LocalCommandReceiptBuffer {
     for (const rec of this.byCmdId.values()) {
       if (rec.hub_session_id !== cleanHub) continue;
       if (cleanRunner && rec.runner_id && rec.runner_id !== cleanRunner) continue;
+      const receiptObj = rec.receipt;
+      const receiptResult = receiptObj ? asObj(receiptObj.result) : null;
+      const receiptCode =
+        rec.code ??
+        (typeof receiptObj?.code === 'string' && receiptObj.code.trim() ? receiptObj.code.trim() : undefined);
       out.push({
-        client_cmd_id: rec.client_cmd_id,
-        hub_session_id: rec.hub_session_id,
-        status: rec.status,
-        ...(rec.code ? { code: rec.code } : {}),
-        ...(rec.message ? { message: rec.message } : {}),
-        recorded_at: rec.recorded_at,
-        ...(rec.receipt ? { receipt: rec.receipt } : {}),
+        command: {
+          client_cmd_id: rec.client_cmd_id,
+          hub_session_id: rec.hub_session_id,
+          host_generation: rec.host_generation ?? null,
+          command: rec.command ? { ...rec.command } : { action: 'unknown' },
+        },
+        receipt: {
+          status: rec.status,
+          ...(receiptCode ? { code: receiptCode } : {}),
+          ...(receiptResult ? { result: receiptResult } : {}),
+        },
       });
     }
     return out;
@@ -134,6 +160,8 @@ export function recordTranslatedLocalExecuteReceipt(params: {
   runnerId: string;
   hubSessionId: unknown;
   clientCmdId: unknown;
+  hostGeneration?: unknown;
+  command?: unknown;
   result: LocalDirectHttpResult;
 }): void {
   const cmdId = typeof params.clientCmdId === 'string' ? params.clientCmdId.trim() : '';
@@ -146,6 +174,15 @@ export function recordTranslatedLocalExecuteReceipt(params: {
       : typeof params.hubSessionId === 'string'
         ? params.hubSessionId.trim()
         : '';
+  const hostGeneration =
+    typeof params.hostGeneration === 'string' && params.hostGeneration.trim()
+      ? params.hostGeneration.trim()
+      : null;
+  const commandObj = asObj(params.command);
+  const meta = {
+    ...(params.hostGeneration !== undefined ? { host_generation: hostGeneration } : {}),
+    ...(commandObj ? { command: { ...commandObj } } : {}),
+  };
 
   if (body.ok === true) {
     params.buffer.record({
@@ -153,17 +190,20 @@ export function recordTranslatedLocalExecuteReceipt(params: {
       hub_session_id: hubSessionId,
       runner_id: params.runnerId,
       status: 'accepted',
+      ...meta,
       ...(receiptObj ? { receipt: receiptObj } : {}),
     });
     return;
   }
 
+  const isPreDeliveryRejection = params.result.status === 503 && body.pre_delivery === true;
   const isIndeterminate =
-    body.indeterminate === true ||
-    body.error === 'indeterminate' ||
-    body.error === 'command_outcome_unknown' ||
-    params.result.status === 499 ||
-    params.result.status >= 500;
+    !isPreDeliveryRejection &&
+    (body.indeterminate === true ||
+      body.error === 'indeterminate' ||
+      body.error === 'command_outcome_unknown' ||
+      params.result.status === 499 ||
+      params.result.status >= 500);
   const code =
     typeof receiptObj?.code === 'string' && receiptObj.code.trim()
       ? receiptObj.code.trim()
@@ -177,6 +217,7 @@ export function recordTranslatedLocalExecuteReceipt(params: {
     hub_session_id: hubSessionId,
     runner_id: params.runnerId,
     status: isIndeterminate ? 'indeterminate' : 'rejected',
+    ...meta,
     ...(code ? { code } : {}),
     ...(message ? { message } : {}),
     ...(receiptObj ? { receipt: receiptObj } : {}),
@@ -212,108 +253,6 @@ function findReceiptInRawEvents(
   return matched;
 }
 
-function extractReplyFromEventFrame(
-  cursor: number,
-  event: Record<string, unknown>,
-): { cursor: number; text: string; itemId?: string; isDelta?: boolean } | null {
-  const kind = typeof event.kind === 'string' ? event.kind.trim() : '';
-  const raw = asObj(event.raw);
-  const params = asObj(raw?.params) ?? asObj(event.params) ?? event;
-  const item = asObj(params?.item) ?? asObj(event.item);
-  const itemId =
-    typeof params?.itemId === 'string' && params.itemId.trim()
-      ? params.itemId.trim()
-      : typeof item?.id === 'string' && item.id.trim()
-        ? item.id.trim()
-        : undefined;
-
-  if (
-    kind === 'item/agentMessage/delta' ||
-    kind === 'agent_message_delta' ||
-    kind === 'text_delta' ||
-    kind === 'assistant/delta'
-  ) {
-    const delta =
-      typeof params?.delta === 'string'
-        ? params.delta
-        : typeof event.delta === 'string'
-          ? event.delta
-          : typeof event.text === 'string'
-            ? event.text
-            : '';
-    if (!delta) return null;
-    return { cursor, text: delta, ...(itemId ? { itemId } : {}), isDelta: true };
-  }
-
-  if (
-    (kind === 'item/completed' && item?.type === 'agentMessage') ||
-    kind === 'item/agentMessage/completed' ||
-    kind === 'assistant/message' ||
-    kind === 'assistant_message' ||
-    kind === 'reply'
-  ) {
-    const text =
-      typeof item?.text === 'string'
-        ? item.text
-        : typeof params?.text === 'string'
-          ? params.text
-          : typeof event.text === 'string'
-            ? event.text
-            : '';
-    if (!text) return null;
-    return { cursor, text, ...(itemId ? { itemId } : {}), isDelta: false };
-  }
-
-  return null;
-}
-
-function collectRepliesAndLatestState(
-  frames: Array<{ cursor: number; payload: Record<string, unknown> }>,
-): { replies: Array<Record<string, unknown>>; inferredState: string | null } {
-  const replies: Array<Record<string, unknown>> = [];
-  const deltaByItemId = new Map<string, number>();
-  let inferredState: string | null = null;
-
-  for (const frame of frames) {
-    if (frame.payload.type !== 'event') continue;
-    const event = asObj(frame.payload.event);
-    if (!event) continue;
-    const kind = typeof event.kind === 'string' ? event.kind.trim() : '';
-    if (kind === 'turn/started') inferredState = 'running';
-    else if (kind === 'turn/completed') inferredState = 'idle';
-    else if (kind === 'turn/failed' || kind === 'error') inferredState = 'error';
-    else if (kind === 'approval/requested') inferredState = 'waiting_approval';
-    else if (kind === 'question/requested') inferredState = 'waiting_question';
-
-    const extracted = extractReplyFromEventFrame(frame.cursor, event);
-    if (!extracted) continue;
-    if (extracted.isDelta && extracted.itemId) {
-      const existingIdx = deltaByItemId.get(extracted.itemId);
-      if (existingIdx !== undefined) {
-        const prev = replies[existingIdx]!;
-        prev.text = `${String(prev.text ?? '')}${extracted.text}`;
-        prev.cursor = extracted.cursor;
-        continue;
-      }
-      deltaByItemId.set(extracted.itemId, replies.length);
-      replies.push({ cursor: extracted.cursor, text: extracted.text, itemId: extracted.itemId });
-      continue;
-    }
-    if (!extracted.isDelta && extracted.itemId && deltaByItemId.has(extracted.itemId)) {
-      const existingIdx = deltaByItemId.get(extracted.itemId)!;
-      replies[existingIdx] = { cursor: extracted.cursor, text: extracted.text, itemId: extracted.itemId };
-      continue;
-    }
-    replies.push({
-      cursor: extracted.cursor,
-      text: extracted.text,
-      ...(extracted.itemId ? { itemId: extracted.itemId } : {}),
-    });
-  }
-
-  return { replies, inferredState };
-}
-
 function resolveBindingState(binding: Record<string, unknown> | null, inferredState: string | null): string {
   if (binding) {
     for (const candidate of [binding.execution_state, binding.state, binding.status]) {
@@ -332,6 +271,7 @@ function resolveBindingState(binding: Record<string, unknown> | null, inferredSt
 export async function readSessionDirect(params: {
   requestLocalApi: LocalApiRequester;
   receiptBuffer: LocalCommandReceiptBuffer;
+  replyDeltaCache?: LocalReplyDeltaCache;
   port: number;
   runnerId: string;
   hubSessionId: string;
@@ -339,7 +279,7 @@ export async function readSessionDirect(params: {
   commandId?: string;
   signal?: AbortSignal;
 }): Promise<LocalDirectHttpResult> {
-  const { requestLocalApi, receiptBuffer, port, runnerId, hubSessionId, after, commandId, signal } = params;
+  const { requestLocalApi, receiptBuffer, replyDeltaCache, port, runnerId, hubSessionId, after, commandId, signal } = params;
   if (signal?.aborted) return clientAbortedHttpResult(true);
 
   const cleanHub = hubSessionId.trim();
@@ -381,10 +321,18 @@ export async function readSessionDirect(params: {
     : [];
   const binding = sessions.find((s) => String(s.hub_session_id ?? '') === cleanHub) ?? null;
 
+  const isSnapshotReset =
+    eventsTranslated?.body.snapshot_required === true ||
+    eventsTranslated?.body.truncated === true;
   const frames = Array.isArray(eventsTranslated?.body.events)
     ? (eventsTranslated.body.events as Array<{ cursor: number; payload: Record<string, unknown> }>)
     : [];
-  const { replies, inferredState } = collectRepliesAndLatestState(frames);
+  const { replies, inferredState } = collectRepliesAndLatestState(frames, {
+    runnerId,
+    hubSessionId: cleanHub,
+    deltaCache: replyDeltaCache,
+    after,
+  });
 
   let receiptMatch: { status: LocalReceiptStatus; code?: string } | null = null;
   if (cleanCmdId) {
@@ -422,9 +370,6 @@ export async function readSessionDirect(params: {
     };
   }
 
-  const isSnapshotReset =
-    eventsTranslated?.body.snapshot_required === true ||
-    eventsTranslated?.body.truncated === true;
   const eventsCursor =
     eventsTranslated?.body.truncated === true && typeof eventsTranslated.body.cursor === 'number' && Number.isSafeInteger(eventsTranslated.body.cursor)
       ? eventsTranslated.body.cursor
@@ -632,9 +577,11 @@ export function finalizeLocalExecuteResult(params: {
   localId: string;
   hubSessionId: unknown;
   clientCmdId: unknown;
+  hostGeneration?: unknown;
+  command?: unknown;
   buffer: LocalCommandReceiptBuffer;
 }): LocalExecuteTranslation {
-  const { res, localId, hubSessionId, clientCmdId, buffer } = params;
+  const { res, localId, hubSessionId, clientCmdId, hostGeneration, command, buffer } = params;
   const resObj = asObj(res.json);
   if (res.status === 499 && resObj?.pre_send_abort === true) {
     return {
@@ -659,7 +606,15 @@ export function finalizeLocalExecuteResult(params: {
         message: 'Client aborted while local command was in flight.',
       },
     };
-    recordTranslatedLocalExecuteReceipt({ buffer, runnerId: localId, hubSessionId, clientCmdId, result });
+    recordTranslatedLocalExecuteReceipt({
+      buffer,
+      runnerId: localId,
+      hubSessionId,
+      clientCmdId,
+      hostGeneration,
+      command,
+      result,
+    });
     return { result, invalidateRunnerStatus: false, invalidateSnapshots: true };
   }
   const translated = translateLocalExecuteResponse(res, localId, hubSessionId, clientCmdId);
@@ -668,6 +623,8 @@ export function finalizeLocalExecuteResult(params: {
     runnerId: localId,
     hubSessionId,
     clientCmdId,
+    hostGeneration,
+    command,
     result: translated.result,
   });
   return translated;
