@@ -344,7 +344,56 @@ class MagpieParityValidationTest {
                 )
             }
 
-            // 5. Defense-in-depth read stripping: legacy stored credentials in URL are never echoed by GET /config
+            // 5. Switching standalone -> reusePrimaryEndpoint=true against a primary URL containing userinfo
+            // must be rejected on save with sanitized 400 (instead of saving 200 and failing at runtime)
+            store.saveGatewayConfig(
+                apiBaseUrl = "https://demo:placeholder@relay.example/v1",
+                apiKey = "sk-primary-userinfo",
+            )
+            val (reuseUserinfoCode, reuseUserinfoBody) = httpRequest(
+                port,
+                "PATCH",
+                "/v1/plugins/magpie/config",
+                """{"reusePrimaryEndpoint":true}""",
+            )
+            assertEquals(400, reuseUserinfoCode)
+            assertEquals(
+                "MAGPIE_INVALID_OR_INSECURE_URL",
+                Json.parseToJsonElement(reuseUserinfoBody).jsonObject["code"]?.jsonPrimitive?.content,
+            )
+            assertFalse(reuseUserinfoBody.contains("demo"))
+            assertFalse(reuseUserinfoBody.contains("placeholder"))
+            val afterReuseReject = store.getMagpiePluginConfig()
+            assertFalse(afterReuseReject.reusePrimaryEndpoint)
+            assertEquals("http://127.0.0.1:3425", afterReuseReject.baseUrl)
+
+            // Enabling while already reusing a primary URL with userinfo is also rejected, while disabling still succeeds
+            store.saveMagpiePluginConfig(enabled = false, reusePrimaryEndpoint = true)
+            val (enableUserinfoCode, enableUserinfoBody) = httpRequest(
+                port,
+                "PATCH",
+                "/v1/plugins/magpie/config",
+                """{"enabled":true}""",
+            )
+            assertEquals(400, enableUserinfoCode)
+            assertEquals(
+                "MAGPIE_INVALID_OR_INSECURE_URL",
+                Json.parseToJsonElement(enableUserinfoBody).jsonObject["code"]?.jsonPrimitive?.content,
+            )
+            assertFalse(enableUserinfoBody.contains("demo"))
+            assertFalse(enableUserinfoBody.contains("placeholder"))
+            assertFalse(store.getMagpiePluginConfig().enabled)
+
+            val (disableCode, _) = httpRequest(
+                port,
+                "PATCH",
+                "/v1/plugins/magpie/config",
+                """{"enabled":false}""",
+            )
+            assertEquals(200, disableCode)
+
+            // 6. Defense-in-depth read stripping: legacy stored credentials in URL are never echoed by GET /config
+            store.saveGatewayConfig(apiBaseUrl = "http://127.0.0.1:3425", apiKey = "sk-primary-local")
             store.saveMagpiePluginConfig(
                 reusePrimaryEndpoint = false,
                 baseUrl = "https://legacyuser:legacypass@magpie-legacy.example.com:3425/v1",
