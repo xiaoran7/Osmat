@@ -27,7 +27,7 @@ const GENERIC_ENTRY_NAV_ALLOWLIST = new Set<string>([
 const INTERNAL_PACKAGE_PREFIX = /^(com\.internal\.|cn\.corp\.)/i;
 
 const URL_OR_INLINE_SECRET_PATTERN =
-  /["']?(token|key|api[_-]?key|sig|code|secret|auth|password|passwd|pwd|cookie|session|sk_live)["']?\s*[=:]\s*["']?([^\s&"',;)}]+)/gi;
+  /["']?(token|key|api[_-]?key|sig|code|secret|auth|password|passwd|pwd|cookie|session|sk_live)["']?\s*[=:]\s*["']?(?:(?:Bearer|Basic|Token)[ \t]+)?([^\s&"',;)}]+)/gi;
 
 const BASIC_AUTH_URL_PATTERN = /(https?:\/\/)([^\s/:@]+:[^@\s/]+@)/gi;
 
@@ -252,6 +252,21 @@ function scrubFreeText(
     });
   }
 
+  current = current.replace(
+    STANDALONE_API_TOKEN_PATTERN,
+    (_match: string, ...groups: unknown[]) => {
+      const prefix = groups.slice(0, 6).find((g) => typeof g === 'string' && g.length > 0) as string | undefined;
+      const replacement = `${prefix ?? 'token'}=[REDACTED_SECRET]`;
+      findings.push({
+        field,
+        category: 'url_secret_token',
+        originalSnippet: '',
+        replacement,
+      });
+      return replacement;
+    },
+  );
+
   if (current.indexOf('=') !== -1 || current.indexOf(':') !== -1) {
     current = current.replace(
       URL_OR_INLINE_SECRET_PATTERN,
@@ -267,21 +282,6 @@ function scrubFreeText(
       },
     );
   }
-
-  current = current.replace(
-    STANDALONE_API_TOKEN_PATTERN,
-    (_match: string, ...groups: unknown[]) => {
-      const prefix = groups.slice(0, 6).find((g) => typeof g === 'string' && g.length > 0) as string | undefined;
-      const replacement = `${prefix ?? 'token'}=[REDACTED_SECRET]`;
-      findings.push({
-        field,
-        category: 'url_secret_token',
-        originalSnippet: '',
-        replacement,
-      });
-      return replacement;
-    },
-  );
 
   current = scrubEmailsLinear(current, field, findings);
 
