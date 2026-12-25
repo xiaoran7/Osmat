@@ -7,6 +7,10 @@
 ## [Unreleased]
 
 - 优化多工作站大列表侧边栏渲染性能（100–1000 会话）：抽离 `sidebarStoreSlice` 窄切片适配器并在 `OsmatRemoteSidebar` 缓存 `openLocal`/`openLocalEntry` 回调，避免活跃会话流式输出（`activeItems`/`activeContext`/`streamingRun` 文本增量）触发侧边栏面板与会话行无效重渲染；新增 `sidebarRowStability` 结构共享对账以保持 `SidebarSessionRow` 的 `React.memo` 命中（单会话变更复用 >= 99.8% 行引用）；新增零依赖滚动窗口化 Hook 与列表封装（`useSidebarWindowing` / `SidebarVirtualList`），超过 48 项时按视口 + 上下 8 行缓冲裁剪 DOM 并通过 `ResizeObserver` 缓存行高与锚点补偿，同步在 `useAgentHubStore` 补齐按端点作用域隔离的 `verifiedLocalRunnerId` 生产者与单测、100–1000 会话基准验证。
+- 修复 `ProductStore.truncateSessionEntries`（`apps/server/src/product-store.ts`）在校验会话存在性与 `beforeEntryId`/`afterEntryId` 边界之前就递增会话代次并中止在途运行的问题：将 `bumpSessionEpoch` 与 `runRegistry.abortSessionRun` 移至 `if (!pruned) return undefined` 之后，避免无效截断请求（HTTP 404）误杀活跃运行或产生孤儿代次键，同时保持有效截断的中止与代次围栏语义，并在 `apps/server/test/session-branch-and-tree-truncate.test.ts` 补充回归测试。
+- 清理 Android 端（`minSdk = 26`）过时的 Android M/O 运行时 SDK 版本守卫与不可达兼容分支（`OsmatNotificationHelper.kt`、`AgentHubFcmPayloadHandler.kt`），保留 API 28/30/33+ 守卫与渠道设置打开失败回退逻辑。
+- 修复 `TeamService.execute`（`apps/server/src/team-service.ts`）在团队成员已发布 `[done]` 或已向团队看板发送进度留言后被并发事件取代（`result.superseded`）仍无条件触发 `redeliver()` 导致丢失 `done` 状态或重复派活的问题：已完成的成员保持 `done` 状态并跳过重投，已发非 `[done]` 看板留言的成员收敛为 `idle` 并跳过重投，未发看板留言的被取代运行仍保留原有重投与 `runsLeft` 退回语义，同时保持协调者通过新 `@name` 留言继续唤醒 `done` 成员；补充 `apps/server/test/team.test.ts` 回归测试。
+- 修复 Dovet 实时 SSE 桥接（`apps/server/src/routes-dovet-plugin.ts`）中已替换旧 WebSocket 干扰活跃连接的问题：`scheduleReconnect` 先校验 `closed || authFailed || activeWs !== ws` 再清理 `connectTimer`，`open` 监听遇到陈旧连接时关闭旧套接字并直接返回，`message` 监听补齐 `authFailed || activeWs !== ws` 守卫，防止迟到事件取消新连接超时定时器、重复推送或误置鉴权失败状态，并在 `apps/server/test/dovet-plugin-routes.test.ts` 补充回归测试。
 - 修复 GitHub bug report 模板无法直接附加截图的问题：将日志与截图字段分离，扩充凭据与本地信息脱敏提醒（#592）。
 
 - **集成 62 个已审查 PR（2026-12-25）**：
