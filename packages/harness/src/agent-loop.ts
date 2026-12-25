@@ -1,12 +1,12 @@
 import {
   accumulateUsage,
-  canCommitStagedCompaction,
   commitStagedCompaction,
   contextMeter,
   estimateThresholdContextTokens,
   evaluateContextCheckpointCall,
   hasUsageMetrics,
   prepareCheckpoint,
+  recoverContextOverflow,
   type CheckpointRequest,
   type StagedCheckpoint,
 } from './agent-context.js';
@@ -30,7 +30,6 @@ import {
 import {
   ABORTED_LOOP_MESSAGE,
   buildEarlyAbortedLoopResult,
-  isContextOverflowError,
   mergeLoopHostHandlers,
   rehydratePriorReadState,
   resolveEffectiveLeafId,
@@ -494,18 +493,20 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
 
     let turnUsageBaselineEstimated = meter().estimatedTokens;
     let turnRes = await invokeWireTurn();
-    if (!turnRes.ok && isContextOverflowError(turnRes.errorMessage) && !signal?.aborted && overflowRecoveriesUsed < 2) {
-      protocolUsed = turnRes.protocolUsed;
-      const staged = stageCompaction({ trigger: 'overflow-recovery', summary: 'Context limit', goal: prompt, keepRecentTurns: 1 });
-      if (canCommitStagedCompaction(staged, signal)) {
-        overflowRecoveriesUsed += 1;
-        const retryRes = await invokeWireTurn(staged.projected);
-        if (retryRes.ok && !signal?.aborted) {
-          commitCompaction(staged);
-          turnUsageBaselineEstimated = meter().estimatedTokens;
-        }
-        turnRes = retryRes;
-      }
+    if (!turnRes.ok) {
+      const recovery = await recoverContextOverflow({
+        initialResult: turnRes,
+        goal: prompt,
+        overflowRecoveriesUsed,
+        signal,
+        onProtocolUsed: (protocol) => { protocolUsed = protocol; },
+        stageCompaction,
+        invokeWireTurn,
+        commitCompaction,
+      });
+      turnRes = recovery.turnRes;
+      overflowRecoveriesUsed = recovery.overflowRecoveriesUsed;
+      if (recovery.committed) turnUsageBaselineEstimated = meter().estimatedTokens;
     }
 
     turnsExecuted += 1;
