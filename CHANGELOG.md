@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复模型服务商配置页在浅色超透玻璃（`data-ultra-glass="true"`）下控件对比度不足与未定义 CSS 变量回退问题（`apps/web/src/styles/settings-page.css`）：将 `.model-profile-delete-btn`、`.model-profile-draft-tag`、`.model-profile-item` 与 `.model-preset-chip` 迁移至 `--danger-ink`、`--cds-clay-ink`、`--cds-clay`、`--cds-clay-soft` 与 `--cds-alpha-1` 语义变量（清除未定义的 `--danger`/`--accent`/`--remote-surface-soft` 引用），并为 `.model-profile-badge`、`.model-conn-status.is-ok` 与 `.model-conn-status.is-fail` 补齐 `:root[data-ultra-glass="true"]` 适配，确保浅色纯色、浅色超透玻璃与深色模式下全部控件对比度 `>= 4.5:1`，同步在 `apps/web/test/product-invariants.test.ts` 补充回归测试。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
