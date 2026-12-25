@@ -205,13 +205,14 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
           : (res.messageZh || res.message || '保存 mcp.json 失败。');
       }
       if (!mountedRef.current) return '';
-      if (scopeRef.current === targetScope && workspaceRef.current === targetWorkspace && configSeqRef.current === startConfigSeq) {
+      const isOpenFile = scopeRef.current === targetScope || (Boolean(res.path) && res.path === configPath);
+      if (isOpenFile && workspaceRef.current === targetWorkspace && configSeqRef.current === startConfigSeq) {
         const nextText = res.content ?? submittedText;
         setEditorText(nextText);
         setSavedText(nextText);
         setConfigExists(true);
         if (res.path) setConfigPath(res.path);
-        setEditorContext({ scope: targetScope, workspace: targetWorkspace });
+        setEditorContext({ scope: scopeRef.current, workspace: targetWorkspace });
       }
       if (workspaceRef.current === targetWorkspace && statusSeqRef.current === startStatusSeq) {
         if (res.servers) setServers(res.servers);
@@ -241,14 +242,15 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
 
   /** Applies one edit to the file as it is on disk now. Returns what went wrong, or an empty string once saved. */
   const editServer = async (targetScope: LocalMcpScope, edit: LocalMcpEdit): Promise<string> => {
-    if (targetScope === scope && isDirty) {
-      return isEn ? 'Save or reset your changes in the editor below first.' : '下方编辑器里有未保存的改动，请先保存或还原。';
-    }
     const targetWorkspace = activeWorkspace;
     setSavingConfig(true);
     try {
       const current = await fetchLocalMcpConfig(targetScope, targetWorkspace || undefined);
       if (!current.ok) return current.error || (isEn ? 'Failed to read mcp.json.' : '读取 mcp.json 失败。');
+      // Both scopes are the same file when the workspace is the home directory.
+      if (isDirty && (targetScope === scope || current.path === configPath)) {
+        return isEn ? 'Save or reset your changes in the editor below first.' : '下方编辑器里有未保存的改动，请先保存或还原。';
+      }
       const edited = editLocalMcpJson(current.content, edit, isEn);
       return edited.ok ? await commitConfig(targetScope, targetWorkspace, edited.content) : edited.message;
     } finally {

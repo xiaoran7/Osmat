@@ -411,7 +411,7 @@ describe('SettingsLocalMcpPanel Cross-Scope Save Fencing', () => {
         servers: [{ name: 'w', scope: 'workspace', source: 'project', transport: 'stdio', status: 'connected', toolCount: 0, tools: [], error: null, checkedAt: '' }],
         configPaths: { global: '', workspace: '' }, configErrors: [], checkedAt: '',
       }),
-      fetchConfig: async (scope) => ({ ok: true, scope, path: '', exists: true, content: files[scope]!, valid: true }),
+      fetchConfig: async (scope) => ({ ok: true, scope, path: scope, exists: true, content: files[scope]!, valid: true }),
       saveConfig: async (scope, content) => { files[scope] = content; return { ok: true, content, servers: [], configErrors: [] }; },
     });
     activeCleanup = harness.cleanup;
@@ -450,5 +450,36 @@ describe('SettingsLocalMcpPanel Cross-Scope Save Fencing', () => {
     expect(harness.saveLocalMcpConfig).not.toHaveBeenCalled();
     expect(harness.store.pushToast).toHaveBeenCalledWith(expect.stringContaining('Save or reset'));
     expect(harness.render().textarea?.props.value).toBe('{"mcpServers":{}}');
+  });
+
+  it('treats both scopes as one file when they resolve to the same path', async () => {
+    let file = '{"mcpServers":{"g":{"command":"node"}}}';
+    const harness = await mountLocalMcpPanelHarness({
+      fetchStatus: async () => ({
+        ok: true,
+        servers: [{ name: 'g', scope: 'workspace', source: 'project', transport: 'stdio', status: 'connected', toolCount: 0, tools: [], error: null, checkedAt: '' }],
+        configPaths: { global: '/h/mcp.json', workspace: '/h/mcp.json' }, configErrors: [], checkedAt: '',
+      }),
+      fetchConfig: async (scope) => ({ ok: true, scope, path: '/h/mcp.json', exists: true, content: file, valid: true }),
+      saveConfig: async (scope, content) => { file = content; return { ok: true, scope, path: '/h/mcp.json', content, servers: [], configErrors: [] }; },
+    });
+    activeCleanup = harness.cleanup;
+    const { ModernSwitch } = await import('../src/components/Primitives');
+    const edit = (value: string) => (harness.render().textarea!.props.onChange as (event: unknown) => void)({ target: { value } });
+    const flip = () => (harness.render().elements.find((el) => el.type === ModernSwitch)!.props.onChange as (next: boolean) => void)(false);
+    harness.render();
+    await flushMicrotasks();
+    const original = file;
+    edit('{"mcpServers":{}}');
+    flip();
+    await flushMicrotasks(20);
+    expect(harness.saveLocalMcpConfig).not.toHaveBeenCalled();
+    edit(original);
+    flip();
+    await flushMicrotasks(20);
+    expect(JSON.parse(file).mcpServers.g.disabled).toBe(true);
+    const view = harness.render();
+    expect(view.textarea?.props.value).toBe(file);
+    expect(view.saveButton?.props.disabled).toBe(false);
   });
 });
