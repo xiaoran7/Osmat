@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 扩展 CI（`.github/workflows/ci.yml`）`changes` 任务的 `desktop` 路径过滤规则，将 `apps/server/`、`scripts/bundle-desktop-hub.mjs`、根目录 `package.json` 与 `package-lock.json` 纳入 `test-desktop-rust` 的 PR 触发范围，并同步更新 `AGENTS.md` 中的原生门禁触发路径说明，避免涉及桌面 Hub 打包输入的 PR 跳过 Windows 构建验证。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
