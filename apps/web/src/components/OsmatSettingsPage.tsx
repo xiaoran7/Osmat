@@ -68,6 +68,7 @@ export interface OsmatSettingsPageProps {
   dovetPlugin?: DovetPluginStore;
   remoteDesktop?: RemoteDesktopStore;
   onOpenDovetStage?: () => void;
+  onOpenLocalSession?: (sessionId: string) => void;
   onOpenShortcuts?: () => void;
   isMobile?: boolean;
   inTauriHost?: boolean;
@@ -97,6 +98,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
   dovetPlugin,
   remoteDesktop,
   onOpenDovetStage,
+  onOpenLocalSession,
   onOpenShortcuts,
   isMobile = false,
   inTauriHost = isTauriDesktopHost(),
@@ -348,7 +350,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
         label: isEn ? 'Runner, Devices & Plugins' : '执行器、跨端与插件',
         summary: isEn ? 'Runner · Local MCP · Plugins' : 'osmat-runner · 本地 MCP · 插件',
         icon: <IconPlugins size={16} />,
-        keywords: 'plugin 插件 mcp local_mcp mcp.json 本地 magpie dovet runner osmat-runner 跨端 远程操控 手机操控电脑 电脑操控手机 本机电脑状态 cpu 内存 磁盘 硬件 窗口巡检',
+        keywords: 'plugin 插件 mcp local_mcp mcp.json 本地 magpie dovet runner osmat-runner 跨端 远程操控 手机操控电脑 电脑操控手机 定时任务 schedule cron 自动化 本机电脑状态 cpu 内存 磁盘 硬件 窗口巡检',
       },
       {
         id: 'chat',
@@ -532,6 +534,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
             updateUiPrefs={updateUiPrefs}
             isMobile={isMobile}
             onOpenDovetStage={onOpenDovetStage}
+            onOpenLocalSession={onOpenLocalSession}
             settingsOpen={isOpen}
             initialSubView={pluginSubTarget.view}
             initialSubViewSeq={pluginSubTarget.seq}
