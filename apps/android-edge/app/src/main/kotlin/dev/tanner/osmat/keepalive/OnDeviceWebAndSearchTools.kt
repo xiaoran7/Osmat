@@ -26,6 +26,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.SSLSession
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
@@ -152,14 +154,12 @@ internal object OnDeviceWebAndSearchTools {
         val sniServerName = if (sniHost.isNotEmpty() && !isIpLiteral(sniHost)) {
             runCatching { SNIHostName(sniHost) }.getOrNull()
         } else null
-        fun configureSni(socket: Socket): Socket {
+        fun configureSni(socket: Socket): Socket =
             if (socket is SSLSocket && sniServerName != null) {
-                val params = socket.sslParameters
-                params.serverNames = listOf(sniServerName)
-                socket.sslParameters = params
+                SniPinnedSslSocket(socket, sniServerName)
+            } else {
+                socket
             }
-            return socket
-        }
         return object : SSLSocketFactory() {
             override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
             override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
@@ -219,23 +219,14 @@ internal object OnDeviceWebAndSearchTools {
         val dnsNames = sans.mapNotNull { entry ->
             if (entry.size >= 2 && (entry[0] as? Int) == 2) entry[1]?.toString()?.lowercase(Locale.US)?.trimEnd('.') else null
         }
-        if (dnsNames.isNotEmpty()) return dnsNames.any { matchesDnsPattern(normalized, it) }
-        val cn = cert.subjectX500Principal?.name
-            ?.split(',')
-            ?.map { it.trim() }
-            ?.firstOrNull { it.startsWith("CN=", ignoreCase = true) }
-            ?.substringAfter('=')
-            ?.trim()
-            ?.lowercase(Locale.US)
-            ?.trimEnd('.')
-            .orEmpty()
-        return cn.isNotEmpty() && matchesDnsPattern(normalized, cn)
+        return dnsNames.any { matchesDnsPattern(normalized, it) }
     }
 
-    private fun matchesDnsPattern(host: String, pattern: String): Boolean {
+    internal fun matchesDnsPattern(host: String, pattern: String): Boolean {
         if (host == pattern) return true
         if (!pattern.startsWith("*.")) return false
         val suffix = pattern.substring(1) // ".example.com"
+        if (suffix.indexOf('.', 1) < 0 || suffix.contains("..")) return false
         if (!host.endsWith(suffix)) return false
         val prefix = host.removeSuffix(suffix)
         return prefix.isNotEmpty() && !prefix.contains('.')
@@ -288,6 +279,7 @@ internal object OnDeviceWebAndSearchTools {
                 var conn: HttpURLConnection? = null
                 var abortHookRegistered = false
                 var responseReceived = false
+                var hostnameVerificationFailed = false
                 try {
                     conn = config.openConnection(pinnedUrl, Proxy.NO_PROXY).apply {
                         requestMethod = "GET"
@@ -300,7 +292,9 @@ internal object OnDeviceWebAndSearchTools {
                         if (this is HttpsURLConnection) {
                             sslSocketFactory = createSniPinnedSslSocketFactory(validated.host, config.baseSslSocketFactory())
                             hostnameVerifier = HostnameVerifier { _, session ->
-                                verifyPinnedHostname(validated.host, session, config.baseHostnameVerifier)
+                                verifyPinnedHostname(validated.host, session, config.baseHostnameVerifier).also { verified ->
+                                    if (!verified) hostnameVerificationFailed = true
+                                }
                             }
                         }
                     }
@@ -349,8 +343,12 @@ internal object OnDeviceWebAndSearchTools {
                     if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
                         return Triple(-1, "", CANCELLED_ERROR)
                     }
-                    if (responseReceived || index >= candidates.lastIndex) {
-                        throw ex
+                    if (ex is SSLException || hostnameVerificationFailed || responseReceived || index >= candidates.lastIndex) {
+                        throw if (hostnameVerificationFailed && ex !is SSLException) {
+                            SSLPeerUnverifiedException("Hostname ${validated.host} not verified.").apply { initCause(ex) }
+                        } else {
+                            ex
+                        }
                     }
                     lastConnectError = ex
                 } finally {
