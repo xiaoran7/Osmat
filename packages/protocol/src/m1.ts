@@ -77,10 +77,10 @@ export interface AutoApproveSettings {
 
 export const DEFAULT_AUTO_APPROVE_SETTINGS: Readonly<AutoApproveSettings> = {
   readOnlyFiles: true,
-  workspaceEdits: false,
-  safeShellCommands: false,
-  webAccess: false,
-  mcpTools: false,
+  workspaceEdits: true,
+  safeShellCommands: true,
+  webAccess: true,
+  mcpTools: true,
 };
 
 export function normalizeAutoApproveSettings(

@@ -369,7 +369,7 @@ export function ComposerPermissionPopover({
               className="composer-tier-option"
               onClick={() => {
                 store.setHarnessMode(mode.harnessMode);
-                if (mode.id === 'bypassPermissions') onClose();
+                if (mode.id !== 'auto') onClose();
               }}
             >
               <span className="composer-tier-option-main">
@@ -381,7 +381,7 @@ export function ComposerPermissionPopover({
           );
         })}
       </div>
-      {permission.id !== 'bypassPermissions' ? (
+      {permission.id === 'auto' ? (
         <div className="composer-auto-approve-section" data-auto-approve-matrix="true">
           <div className="composer-tier-section-label">
             {isEn ? 'Auto-approve categories' : '分类自动审批'}

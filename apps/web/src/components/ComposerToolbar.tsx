@@ -193,7 +193,7 @@ export function ComposerPermissionButton({ mode, isEn, open, onClick, buttonRef,
 }) {
   const item = composerPermission(mode);
   const label = isEn ? item.shortEn : item.zh;
-  const showCount = mode !== 'bypassPermissions' && typeof autoApproveCount === 'number';
+  const showCount = mode === 'auto' && typeof autoApproveCount === 'number';
   const countText = showCount ? `${autoApproveCount}/${autoApproveTotal}` : '';
   const ariaLabel = showCount
     ? `${MESSAGES[isEn ? 'en' : 'zh'].permissionsLabel} · ${label} · ${countText}`

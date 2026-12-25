@@ -52,7 +52,7 @@ describe('@osmat/web — composer strict mode and auto-approve matrix', () => {
       'webAccess',
       'mcpTools',
     ]);
-    expect(countEnabledAutoApprove(undefined)).toBe(1);
+    expect(countEnabledAutoApprove(undefined)).toBe(5);
     expect(
       countEnabledAutoApprove({
         readOnlyFiles: true,
@@ -64,7 +64,7 @@ describe('@osmat/web — composer strict mode and auto-approve matrix', () => {
     ).toBe(3);
   });
 
-  it('renders category count badge on ComposerPermissionButton only when not in bypassPermissions', () => {
+  it('renders category count badge on ComposerPermissionButton only in auto mode', () => {
     const autoHtml = renderToStaticMarkup(
       createElement(ComposerPermissionButton, {
         mode: 'auto',
@@ -81,7 +81,7 @@ describe('@osmat/web — composer strict mode and auto-approve matrix', () => {
     const strictHtml = renderToStaticMarkup(
       createElement(ComposerPermissionButton, {
         mode: 'strict',
-        autoApproveCount: 1,
+        autoApproveCount: 5,
         autoApproveTotal: 5,
         isEn: false,
         open: false,
@@ -89,7 +89,8 @@ describe('@osmat/web — composer strict mode and auto-approve matrix', () => {
       }),
     );
     expect(strictHtml).toContain('严格模式');
-    expect(strictHtml).toContain('1/5');
+    expect(strictHtml).not.toContain('5/5');
+    expect(strictHtml).toContain('aria-label="权限 · 严格模式"');
 
     const bypassHtml = renderToStaticMarkup(
       createElement(ComposerPermissionButton, {

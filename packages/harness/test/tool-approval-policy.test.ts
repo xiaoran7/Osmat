@@ -80,38 +80,81 @@ describe('@osmat/harness — tool approval policy & auto-approve matrix', () => 
     expect(classifyToolApprovalCategory(makeCall('todo_write', {}))).toBeNull();
   });
 
-  it('auto-approves matching categories when enabled and prompts when disabled in auto and strict modes', () => {
+  it('preserves default auto mode no-prompt behavior and prompts only when a category is disabled', () => {
     const cases: Array<{ call: WireToolCall; category: keyof AutoApproveSettings }> = [
       { call: makeCall('read_file', { path: 'README.md' }), category: 'readOnlyFiles' },
       { call: makeCall('write_file', { path: 'out.txt', content: 'hi' }), category: 'workspaceEdits' },
+      { call: makeCall('edit_file', { path: 'out.txt' }), category: 'workspaceEdits' },
       { call: makeCall('exec_shell', { command: 'npm test' }), category: 'safeShellCommands' },
       { call: makeCall('web_fetch', { url: 'https://example.com' }), category: 'webAccess' },
       { call: makeCall('magpie_mcp', { action: 'call_tool', server: 'docs', tool: 'search' }), category: 'mcpTools' },
     ];
 
-    for (const policy of ['auto', 'strict'] as const) {
-      for (const { call, category } of cases) {
-        const enabledMatrix: AutoApproveSettings = { ...ALL_DISABLED, [category]: true };
-        expect(
-          evaluateToolApprovalRequirement({
-            call,
-            policy,
-            autoApprove: enabledMatrix,
-            sessionAllowedTools: new Set(),
-          }),
-          `${policy} enabled ${category}`,
-        ).toBeNull();
-
-        const disabledMatrix: AutoApproveSettings = { ...ALL_ENABLED, [category]: false };
-        const req = evaluateToolApprovalRequirement({
+    for (const { call, category } of cases) {
+      expect(
+        evaluateToolApprovalRequirement({
           call,
-          policy,
+          policy: 'auto',
+          autoApprove: DEFAULT_AUTO_APPROVE_SETTINGS,
+          sessionAllowedTools: new Set(),
+        }),
+        `default auto ${call.name}`,
+      ).toBeNull();
+
+      const disabledMatrix: AutoApproveSettings = { ...ALL_ENABLED, [category]: false };
+      expect(
+        evaluateToolApprovalRequirement({
+          call,
+          policy: 'auto',
           autoApprove: disabledMatrix,
           sessionAllowedTools: new Set(),
-        });
-        expect(req, `${policy} disabled ${category}`).not.toBeNull();
-      }
+        }),
+        `auto disabled ${category}`,
+      ).toMatchObject({ code: 'CATEGORY_APPROVAL_REQUIRED' });
     }
+  });
+
+  it('unconditionally enforces STRICT_APPROVAL_TOOLS in strict mode even when all autoApprove categories are enabled', () => {
+    const strictCalls: WireToolCall[] = [
+      makeCall('write_file', { path: 'out.txt', content: 'hi' }),
+      makeCall('edit_file', { path: 'out.txt' }),
+      makeCall('delete_file', { path: 'out.txt' }),
+      makeCall('exec_shell', { command: 'npm test' }),
+      makeCall('bg_process', { action: 'start', command: 'vite' }),
+      makeCall('termux_exec', { command: 'ls' }),
+      makeCall('codemode', { code: '1+1' }),
+      makeCall('desktop_act', { action: 'click', hwnd: 1 }),
+    ];
+
+    for (const call of strictCalls) {
+      expect(
+        evaluateToolApprovalRequirement({
+          call,
+          policy: 'strict',
+          autoApprove: ALL_ENABLED,
+          sessionAllowedTools: new Set(),
+        }),
+        `strict ${call.name}`,
+      ).toMatchObject({ code: 'STRICT_MODE_APPROVAL' });
+    }
+
+    expect(
+      evaluateToolApprovalRequirement({
+        call: makeCall('read_file', { path: 'README.md' }),
+        policy: 'strict',
+        autoApprove: ALL_ENABLED,
+        sessionAllowedTools: new Set(),
+      }),
+    ).toBeNull();
+
+    expect(
+      evaluateToolApprovalRequirement({
+        call: makeCall('web_fetch', { url: 'https://example.com' }),
+        policy: 'strict',
+        autoApprove: { ...ALL_ENABLED, webAccess: false },
+        sessionAllowedTools: new Set(),
+      }),
+    ).toMatchObject({ code: 'CATEGORY_APPROVAL_REQUIRED' });
   });
 
   it('keeps CATASTROPHIC_SHELL_RE non-bypassable even with all categories enabled and sessionAllowedTools', () => {
@@ -129,15 +172,28 @@ describe('@osmat/harness — tool approval policy & auto-approve matrix', () => 
     }
   });
 
-  it('keeps high-risk shell, delete_file, and desktop_act gated even when categories are enabled', () => {
-    expect(
-      evaluateToolApprovalRequirement({
-        call: makeCall('exec_shell', { command: 'git push origin main' }),
-        policy: 'auto',
-        autoApprove: ALL_ENABLED,
-        sessionAllowedTools: new Set(),
-      }),
-    ).toMatchObject({ code: 'HIGH_RISK_SHELL_APPROVAL', risk: 'high' });
+  it('keeps high-risk shell (including #608 rm -rf / git clean -fd), delete_file, and desktop_act gated even when categories are enabled', () => {
+    for (const command of ['git push origin main', 'rm -rf victim_dir', 'git clean -fd']) {
+      expect(
+        evaluateToolApprovalRequirement({
+          call: makeCall('exec_shell', { command }),
+          policy: 'auto',
+          autoApprove: ALL_ENABLED,
+          sessionAllowedTools: new Set(),
+        }),
+        `auto high-risk: ${command}`,
+      ).toMatchObject({ code: 'HIGH_RISK_SHELL_APPROVAL', risk: 'high' });
+
+      expect(
+        evaluateToolApprovalRequirement({
+          call: makeCall('exec_shell', { command }),
+          policy: 'strict',
+          autoApprove: ALL_ENABLED,
+          sessionAllowedTools: new Set(),
+        }),
+        `strict high-risk: ${command}`,
+      ).toMatchObject({ code: 'STRICT_MODE_APPROVAL', risk: 'high' });
+    }
 
     expect(
       evaluateToolApprovalRequirement({
@@ -160,9 +216,9 @@ describe('@osmat/harness — tool approval policy & auto-approve matrix', () => 
 
   it('normalizes partial autoApprove payloads with safe defaults', () => {
     expect(normalizeAutoApproveSettings(undefined)).toEqual(DEFAULT_AUTO_APPROVE_SETTINGS);
-    expect(normalizeAutoApproveSettings({ workspaceEdits: true, mcpTools: 'yes' })).toEqual({
+    expect(normalizeAutoApproveSettings({ workspaceEdits: false, mcpTools: 'yes' })).toEqual({
       ...DEFAULT_AUTO_APPROVE_SETTINGS,
-      workspaceEdits: true,
+      workspaceEdits: false,
     });
   });
 

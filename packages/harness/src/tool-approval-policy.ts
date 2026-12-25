@@ -18,7 +18,7 @@ export const CATASTROPHIC_SHELL_RE =
   /(?:\b(?:format-volume|diskpart|mkfs(?:\.[a-z0-9]+)?|shutdown\s+(?:\/[sr]|-[hr])|reboot|poweroff|reg\s+delete\s+hklm|bcdedit|cipher\s+\/w)\b|\bformat\s+[a-z]:|\brm\s+(?:-[a-z]*[rf][a-z]*\s+-[a-z]*[rf][a-z]*|-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*|--recursive\s+--force|--force\s+--recursive)\s+(?:\/(?:\s|$|\*)|\*|[a-z]:\\?(?:\s|$))|\bdel\s+(?:\/[fsq]\s+){2,}[a-z]:\\|\bremove-item\b[^\n]*(?:-recurse[^\n]*[a-z]:\\|[a-z]:\\[^\n]*-recurse))/i;
 
 export const HIGH_RISK_SHELL_RE =
-  /(?:\b(?:rm\s+-[a-z]*r|remove-item\b[^\n]*-recurse|del\s+\/s|rmdir\s+\/s|git\s+push\b|git\s+reset\s+--hard\b|git\s+clean\s+-[a-z]*f|reg\s+(?:add|delete)|sc(?:\.exe)?\s+(?:stop|delete|config)|stop-process\b|taskkill\b|netsh\b|icacls\b|takeown\b|schtasks\b|curl\b[^\n]*(?:-X\s*(?:POST|PUT|DELETE|PATCH)|--data|-d\s)|invoke-webrequest\b[^\n]*-method\s+(?:post|put|delete|patch))\b)/i;
+  /(?:\b(?:rm\s+-[a-z]*r[a-z]*|remove-item\b[^\n]*-recurse|del\s+\/s|rmdir\s+\/s|git\s+push\b|git\s+reset\s+--hard\b|git\s+clean\s+-[a-z]*f[a-z]*|reg\s+(?:add|delete)|sc(?:\.exe)?\s+(?:stop|delete|config)|stop-process\b|taskkill\b|netsh\b|icacls\b|takeown\b|schtasks\b|curl\b[^\n]*(?:-X\s*(?:POST|PUT|DELETE|PATCH)|--data|-d\s)|invoke-webrequest\b[^\n]*-method\s+(?:post|put|delete|patch))\b)/i;
 
 export const STRICT_APPROVAL_TOOLS = new Set([
   'write_file',
@@ -205,32 +205,23 @@ export function evaluateToolApprovalRequirement(params: {
     };
   }
 
-  if (autoApprove) {
-    const category = classifyToolApprovalCategory(call);
-    if (category) {
-      if (autoApprove[category]) return null;
-      const target = formatApprovalTarget(call, cmd);
-      if (policy === 'strict' && STRICT_APPROVAL_TOOLS.has(call.name)) {
-        return {
-          code: 'STRICT_MODE_APPROVAL',
-          risk: call.name === 'exec_shell' ? 'high' : 'medium',
-          reason: `Strict mode requires confirmation before ${call.name}: ${target}`,
-        };
-      }
-      return {
-        code: 'CATEGORY_APPROVAL_REQUIRED',
-        risk: category === 'mcpTools' || call.name === 'exec_shell' ? 'high' : 'medium',
-        reason: `Auto-approve for ${category} is off; confirm ${call.name}: ${target}`,
-      };
-    }
-  }
-
   if (policy === 'strict' && STRICT_APPROVAL_TOOLS.has(call.name)) {
     return {
       code: 'STRICT_MODE_APPROVAL',
       risk: call.name === 'exec_shell' ? 'high' : 'medium',
       reason: `Strict mode requires confirmation before ${call.name}: ${formatApprovalTarget(call, cmd)}`,
     };
+  }
+
+  if (autoApprove) {
+    const category = classifyToolApprovalCategory(call);
+    if (category && !autoApprove[category]) {
+      return {
+        code: 'CATEGORY_APPROVAL_REQUIRED',
+        risk: category === 'mcpTools' || call.name === 'exec_shell' ? 'high' : 'medium',
+        reason: `Auto-approve for ${category} is off; confirm ${call.name}: ${formatApprovalTarget(call, cmd)}`,
+      };
+    }
   }
 
   return null;
