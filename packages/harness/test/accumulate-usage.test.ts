@@ -17,7 +17,7 @@ describe('accumulateUsage mixed-turn cacheInputTokens preservation', () => {
       cacheWriteTokens: 0,
     };
 
-    // Turn 1 omits totalInputTokens but includes cacheInputTokens (100 uncached + 400 cached = 500)
+    // Turn 1 omits totalInputTokens but includes cacheInputTokens > inputTokens (100 uncached + 400 cached = 500)
     accumulateUsage(total, {
       inputTokens: 100,
       outputTokens: 40,
@@ -26,7 +26,7 @@ describe('accumulateUsage mixed-turn cacheInputTokens preservation', () => {
       cacheInputTokens: 500,
       reported: true,
     });
-    expect(total.totalInputTokens).toBeUndefined();
+    expect(total.totalInputTokens).toBe(500);
     expect(total.cacheInputTokens).toBe(500);
 
     // Turn 2 provides explicit totalInputTokens (850) -> total must be 500 + 850 = 1350 (not 950)
@@ -43,6 +43,88 @@ describe('accumulateUsage mixed-turn cacheInputTokens preservation', () => {
     expect(total.cacheInputTokens).toBe(1350);
     expect(total.inputTokens).toBe(950);
     expect(total.outputTokens).toBe(100);
+  });
+
+  it('preserves prior uncached turn inputTokens when followed by a cached turn and then an explicit totalInputTokens turn', () => {
+    const total: WireTokenUsage = {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    };
+
+    // Turn 1: uncached turn (cacheInputTokens === undefined, totalInputTokens === undefined)
+    accumulateUsage(total, {
+      inputTokens: 1000,
+      outputTokens: 50,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reported: true,
+    });
+    expect(total.totalInputTokens).toBeUndefined();
+
+    // Turn 2: cached turn with cacheInputTokens > inputTokens -> initializes from prevInputTokens (1000) + 500 = 1500
+    accumulateUsage(total, {
+      inputTokens: 100,
+      outputTokens: 30,
+      cacheReadTokens: 400,
+      cacheWriteTokens: 0,
+      cacheInputTokens: 500,
+      reported: true,
+    });
+    expect(total.totalInputTokens).toBe(1500);
+    expect(total.cacheInputTokens).toBe(500);
+
+    // Turn 3: explicit totalInputTokens (200) -> 1500 + 200 = 1700 (must not drop Turn 1's 1000)
+    accumulateUsage(total, {
+      inputTokens: 200,
+      outputTokens: 20,
+      totalInputTokens: 200,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reported: true,
+    });
+    expect(total.totalInputTokens).toBe(1700);
+    expect(total.inputTokens).toBe(1300);
+  });
+
+  it('preserves uncached tokens when merging an aggregated child usage whose cacheInputTokens < inputTokens', () => {
+    const child: WireTokenUsage = {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    };
+    accumulateUsage(child, {
+      inputTokens: 1000,
+      outputTokens: 10,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reported: true,
+    });
+    accumulateUsage(child, {
+      inputTokens: 200,
+      outputTokens: 10,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      cacheInputTokens: 200,
+      reported: true,
+    });
+    expect(child.totalInputTokens).toBeUndefined();
+    expect(child.inputTokens).toBe(1200);
+    expect(child.cacheInputTokens).toBe(200);
+
+    const parent: WireTokenUsage = {
+      inputTokens: 500,
+      outputTokens: 20,
+      totalInputTokens: 500,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reported: true,
+    };
+    accumulateUsage(parent, child);
+    expect(parent.totalInputTokens).toBe(1700);
+    expect(parent.inputTokens).toBe(1700);
   });
 
   it('preserves later turn cacheInputTokens when adding an implicit turn after an explicit totalInputTokens turn', () => {
