@@ -5,12 +5,14 @@ import java.io.FileDescriptor
 import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.CopyOption
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 
 /**
  * Shared atomic file writer (`<target>.tmp` -> `flush` -> `fsync` -> atomic replace)
- * for [SessionDiskStore] and [SecureConfigStore].
+ * for [SessionDiskStore], [SecureConfigStore], and [dev.tanner.osmat.keepalive.AndroidDreams].
  *
  * Author: Tanner
  */
@@ -20,6 +22,9 @@ internal object AtomicFileSupport {
         target: File,
         bytes: ByteArray,
         syncFd: (FileDescriptor) -> Unit = { it.sync() },
+        moveFile: (Path, Path, Array<out CopyOption>) -> Path = { src, dst, opts ->
+            Files.move(src, dst, *opts)
+        },
     ) {
         val parentDir = target.parentFile
             ?: throw IOException("Target file has no parent directory: ${target.path}")
@@ -34,14 +39,13 @@ internal object AtomicFileSupport {
                 syncFd(fos.fd)
             }
             try {
-                Files.move(
+                moveFile(
                     tmp.toPath(),
                     target.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
+                    arrayOf(StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE),
                 )
             } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                moveFile(tmp.toPath(), target.toPath(), arrayOf(StandardCopyOption.REPLACE_EXISTING))
             }
         } catch (t: Throwable) {
             if (tmp.isFile) runCatching { Files.deleteIfExists(tmp.toPath()) }
