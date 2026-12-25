@@ -357,9 +357,7 @@ unsafe fn verify_safe_point_in_window(hwnd: HWND, hwnd_val: usize, x: i32, y: i3
             root_under_pt.0 as usize, hwnd_val
         ));
     }
-    check_hwnd_safety_gate_with_snapshot(root_under_pt)
-        .map(|_| ())
-        .map_err(|reason| format!("Two-hop barrier blocked input at ({x},{y}): {reason}"))
+    crate::l2_safety_gate::verify_point_hwnds_safety(root_under_pt, under_pt, x, y)
 }
 
 pub fn click_window_point(
@@ -642,15 +640,11 @@ pub fn send_window_keys(hwnd_val: usize, keys: &str, mode: &str) -> DesktopActua
     if inputs.is_empty() {
         return fail_act("send_keys", hwnd_val, "No keyboard input events to send.");
     }
-    if let Err(reason) = check_hwnd_safety_gate_with_snapshot(hwnd) {
+    if let Err(reason) = crate::l2_safety_gate::verify_keyboard_send_safety(
+        hwnd,
+        is_hwnd_or_descendant_foreground,
+    ) {
         return fail_act("send_keys", hwnd_val, reason);
-    }
-    if unsafe { !is_hwnd_or_descendant_foreground(hwnd) } {
-        return fail_act(
-            "send_keys",
-            hwnd_val,
-            "FOREGROUND_CHANGED_BEFORE_SEND: Target window lost foreground focus before SendInput.",
-        );
     }
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {

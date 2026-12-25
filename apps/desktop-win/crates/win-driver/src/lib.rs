@@ -5,6 +5,7 @@ pub mod actuation;
 pub mod desktop_session;
 mod drag;
 pub mod floor_job;
+mod l2_safety_gate;
 pub mod safety_gate;
 pub mod system_telemetry;
 pub mod uia_and_capture;

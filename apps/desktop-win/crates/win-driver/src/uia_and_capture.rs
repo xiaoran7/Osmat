@@ -378,10 +378,12 @@ pub(crate) fn check_hwnd_safety_gate(hwnd: HWND) -> Result<(), String> {
     check_hwnd_safety_gate_with_snapshot(hwnd).map(|_| ())
 }
 
-pub(crate) fn check_hwnd_safety_gate_with_snapshot(
+pub(crate) fn check_hwnd_with_existing_snapshot(
     hwnd: HWND,
-) -> Result<(Vec<u32>, HashMap<u32, String>), String> {
-    crate::desktop_session::DesktopSession::current().require_ready()?;
+    self_rid: u32,
+    self_set_pids: &[u32],
+    exe_by_pid: &HashMap<u32, String>,
+) -> Result<(), String> {
     if hwnd.0.is_null() {
         return Err("HWND 0x0 is not a valid live window".to_string());
     }
@@ -389,8 +391,6 @@ pub(crate) fn check_hwnd_safety_gate_with_snapshot(
         if !IsWindow(Some(hwnd)).as_bool() {
             return Err(format!("HWND 0x{:x} is not a valid live window", hwnd.0 as usize));
         }
-        let (_, self_rid) = get_self_pid_and_integrity_cached();
-        let (self_set_pids, exe_by_pid) = collect_self_set_and_exe_map();
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let exe_name = exe_by_pid
@@ -399,7 +399,7 @@ pub(crate) fn check_hwnd_safety_gate_with_snapshot(
             .unwrap_or_else(|| query_process_exe_name(pid));
         let class_name = read_hwnd_class_name(hwnd);
         let (_, target_rid) = resolve_target_integrity(pid);
-        let gate = evaluate_window_gate(&exe_name, &class_name, pid, target_rid, self_rid, &self_set_pids);
+        let gate = evaluate_window_gate(&exe_name, &class_name, pid, target_rid, self_rid, self_set_pids);
         if !gate.gate_allowed {
             return Err(gate
                 .blocked_reason
@@ -418,7 +418,7 @@ pub(crate) fn check_hwnd_safety_gate_with_snapshot(
                     child_pid,
                     child_rid,
                     self_rid,
-                    &self_set_pids,
+                    self_set_pids,
                 );
                 if !child_gate.gate_allowed {
                     return Err(child_gate
@@ -427,8 +427,24 @@ pub(crate) fn check_hwnd_safety_gate_with_snapshot(
                 }
             }
         }
-        Ok((self_set_pids, exe_by_pid))
+        Ok(())
     }
+}
+
+pub(crate) fn check_hwnd_safety_gate_with_snapshot(
+    hwnd: HWND,
+) -> Result<(Vec<u32>, HashMap<u32, String>), String> {
+    crate::desktop_session::DesktopSession::current().require_ready()?;
+    if hwnd.0.is_null() {
+        return Err("HWND 0x0 is not a valid live window".to_string());
+    }
+    if unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+        return Err(format!("HWND 0x{:x} is not a valid live window", hwnd.0 as usize));
+    }
+    let (_, self_rid) = get_self_pid_and_integrity_cached();
+    let (self_set_pids, exe_by_pid) = collect_self_set_and_exe_map();
+    check_hwnd_with_existing_snapshot(hwnd, self_rid, &self_set_pids, &exe_by_pid)?;
+    Ok((self_set_pids, exe_by_pid))
 }
 
 fn uia_control_type_label(id: i32) -> String {
