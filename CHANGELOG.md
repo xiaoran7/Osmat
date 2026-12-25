@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Magpie 只读模型发现缺失 Cloudflare Access 请求头、强制刷新返回旧模型目录以及同源切换主配置复用触发 401 鉴权失败的问题：为 `resolveModelDescriptor` 补充可选 `extraHeaders` 并向 `GET /v1/product/bootstrap`、`GET /v1/magpie/discover`、`POST /v1/prompt/compile`、`POST /v1/runs/stream`、`GET /v1/osmat-runner/models` 及 `dreamSummarizer` 透传 `magpiePluginStore?.modelHeaders(endpointBase)`（在 `index.ts` 将 `magpiePluginStore` 接入 `handleEmbeddedAgentHubRoute` 与 `handleOsmatV2Route`，保持禁用插件不附带 Access 头）；`discoverMagpieModelsReadOnly` 在默认 `fetch` 的强制刷新（`useCache: false`）返回同代成功结果时写穿更新 `cacheState.cache`、失败时驱逐陈旧条目，且 `GET /v1/product/bootstrap` 将发现的模型 ID 纳入 `dynHash` 以在同数量换模型时刷新 ETag；`MagpiePluginStore.resolveEffectiveConnection` 改为按 `effectiveReusePrimary` 优先采用同源 `primary.upstreamApiKey`，`updateConfig` 在开启 `reusePrimaryEndpoint` 且未提供新显式密钥时清理陈旧独立 `apiKey`（保留同源 Access 凭据），并补充回归测试。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。

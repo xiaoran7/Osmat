@@ -229,11 +229,12 @@ export async function handleProductRuntimeRoute(
       (candidateWs ? resolveStrictRegisteredWorkspace(candidateWs, options) : null)
       ?? workspace.rootDir;
 
+    const upstreamBaseUrl = settings.upstreamBaseUrl || options.magpieUrl || '';
     const model = await resolveModelDescriptor({
-      requestedModelId, store,
-      upstreamBaseUrl: settings.upstreamBaseUrl || options.magpieUrl || '',
+      requestedModelId, store, upstreamBaseUrl,
       upstreamApiKey: settings.upstreamApiKey,
-      probeLiveMagpie: Boolean(options.magpieUrl || settings.upstreamBaseUrl),
+      probeLiveMagpie: Boolean(upstreamBaseUrl),
+      extraHeaders: options.magpiePluginStore?.modelHeaders(resolveEffectiveUpstreamBase(upstreamBaseUrl)),
       fetchImpl: options.fetchImpl,
     });
     const diy = { ...store.getDiyProfile(), defaultExecutionPlane: executionPlane };
@@ -545,11 +546,12 @@ export async function handleProductRuntimeRoute(
         ? rawRunKey
         : ((allowStoredKey ? settings.upstreamApiKey : '') || 'magpie-osmat');
 
+      const magpieExtraHeaders = options.magpiePluginStore?.modelHeaders(endpointBase);
       const manual = parseManualCompactSlashCommand(effectivePrompt);
       let effectiveModelId = requestedModelId;
       let preDiscoveredModel: ModelDescriptor | undefined;
       if (!manual && !effectiveModelId) {
-        const discovered = await waitSetup(discoverMagpieModelsReadOnly(store, configuredBase, apiKey, options.fetchImpl));
+        const discovered = await waitSetup(discoverMagpieModelsReadOnly(store, configuredBase, apiKey, options.fetchImpl, { extraHeaders: magpieExtraHeaders }));
         preDiscoveredModel = discovered.models[0];
         effectiveModelId = preDiscoveredModel?.id ?? '';
       }
@@ -570,7 +572,7 @@ export async function handleProductRuntimeRoute(
           : resolveModelDescriptor({
               requestedModelId: effectiveModelId, store, upstreamBaseUrl: configuredBase ?? '', upstreamApiKey: apiKey,
               probeLiveMagpie: !manual && Boolean(options.magpieUrl || body.upstreamBaseUrl || settings.upstreamBaseUrl),
-              fetchImpl: options.fetchImpl,
+              extraHeaders: magpieExtraHeaders, fetchImpl: options.fetchImpl,
             }),
         probeHostCapabilities(options, effectiveWsRoot),
       ]));
@@ -600,7 +602,6 @@ export async function handleProductRuntimeRoute(
       });
 
       const baseStreamTurn = createMultiProtocolWireStreamer(options.streamTurnOverride, options.fetchImpl);
-      const magpieExtraHeaders = options.magpiePluginStore?.modelHeaders(endpointBase);
       let magpieExtraTools: WireToolSchema[] | undefined;
       let magpieExtraToolExecutor:
         | ((call: { name: string; input: Record<string, unknown> }) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>)
@@ -671,7 +672,7 @@ export async function handleProductRuntimeRoute(
         (effectivePermissionPolicy === 'strict' || effectivePermissionPolicy === 'auto' || body.enableApprovals === true);
       let availableModels: ModelDescriptor[] | undefined;
       if (!manual && decision.resolvedMode === 'omo-dag') {
-        const discovered = await waitSetup(discoverMagpieModelsReadOnly(store, configuredBase, apiKey, options.fetchImpl).catch(() => null));
+        const discovered = await waitSetup(discoverMagpieModelsReadOnly(store, configuredBase, apiKey, options.fetchImpl, { extraHeaders: magpieExtraHeaders }).catch(() => null));
         availableModels = discovered && discovered.models.length > 0 ? discovered.models : getBuiltinModelCatalog(effectiveDiy.tierOverrides);
       }
       if (runSignal.aborted) {
