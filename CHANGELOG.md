@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复服务端关闭时存储刷盘失败跳过资源关闭钩子的问题（`apps/server/src/server-shutdown.ts`、`apps/server/src/index.ts`）：将 `createOsmatServer().shutdown()` 拆入独立模块并改用 `Promise.allSettled` 等待 `store.flush()` 与 `productStore.flush()`，对 `productStore.close()`、`collab.close()` 与 `disposeQuickJsWarmPool()` 逐个隔离执行并在全部关闭钩子完成后按序重抛首个错误，确保 SQLite WAL 在刷盘异常时仍可靠执行 `wal_checkpoint(TRUNCATE)` 并释放句柄，补充回归测试 `apps/server/test/server-shutdown.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
