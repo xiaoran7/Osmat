@@ -3,7 +3,13 @@ import { computeDeterministicPrefixHash } from '@osmat/harness/prefix-hash';
 import { clearAgentHubInsightsCache } from '../lib/agenthubInsightsCache';
 import { usePlatformGateway } from '../lib/platformGateway';
 import { getStoredGatewayBaseUrl } from './productApiClient';
-import { readCachedAgentHubSnapshot, writeCachedAgentHubSnapshot, type CachedAgentHubSnapshot } from './agentHubFsm';
+import {
+  clearApprovalCommandAttempts,
+  clearQuestionCommandAttempts,
+  readCachedAgentHubSnapshot,
+  writeCachedAgentHubSnapshot,
+  type CachedAgentHubSnapshot,
+} from './agentHubFsm';
 import { clearCachedRemoteSessionEvents } from './agentHubPreload';
 import { disconnectArchiveSync } from './archivedSessionsStore';
 import { clearAllQuestionDrafts } from './questionDraftStore';
@@ -120,5 +126,7 @@ export function resetRemoteConnectionCaches(): void {
   resetDraftEndpointCapabilities();
   clearCachedRemoteSessionEvents();
   clearAgentHubInsightsCache();
+  clearApprovalCommandAttempts();
+  clearQuestionCommandAttempts();
   clearAllQuestionDrafts();
 }

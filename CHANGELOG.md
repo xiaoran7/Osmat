@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复远端追问（`answer_question`）在复用 `request_id`、无 `turn_id` 回执与卡片重建时的串轮及状态失步问题（`agentHubInterventions.ts`、`useAgentHubActions.ts`、`AgentHubQuestionCard.tsx`、`platformCacheReset.ts`、`useAgentHubEndpoint.ts`）：为 `answer_question` 补齐本地尝试元数据围栏（`rememberQuestionCommandAttempt`/`clearQuestionCommandAttempts`），SSE 回执与 `mergeGlobalPendingQuestions` 改为按已确认代次与轮次围栏失败闭合，防止旧轮次无围栏回执误隐藏新轮次追问或误清空 `questionDraftStore` 草稿；`question_resolved` 同步支持读取 `native.host_generation`、`native.turn_id` 与 `native.turn?.id`；将 `activeCommands` 中的 `pending`/`failed`/`rejected` 状态投影为 `RemotePendingQuestion.answerState`，`AgentHubQuestionCard` 据此在终端拒绝/失败时立即解除 15 秒同步锁并保留草稿、重挂载时保持同步锁定并补齐 `confirmed`/`already_resolved`/过期隐藏守卫；在 `clearPlatformTenantCaches` 与 `resetRemoteConnectionCaches` 统一清理审批与追问尝试缓存。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
