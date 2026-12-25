@@ -7,6 +7,10 @@
 ## [Unreleased]
 
 - 加固 AgentHub Insights 请求中止围栏、插件跨范围缓存失效与图表/设备标签对齐（`agenthubRemoteClient.ts`、`agenthubInsightsCache.ts`、`AgentHubInsightsPanel.tsx`、`AgentHubInsightsCharts.tsx`）：为四个 Insights 远端拉取函数透传可选 `AbortSignal`；`commitIfLatest` 在代次落后或 `cacheEpoch` 不一致时返回显式 `{ ok: false, status: 0, data: null, fresh: false, superseded: true, errorCode: "SUPERSEDED" }`；`coalesce` 为每个在途键维护引用计数与内部 `AbortController`，单订阅者取消时立即剥离而不中断其他订阅者的共享上游请求，末位订阅者取消或 `clearAgentHubInsightsCache()` 时中止上游请求；新增 `invalidateRemotePluginsCache()` 并在切换/同步插件后同时失效 `"__all__"` 与单工作站插件缓存并推进代次；`AgentHubInsightsPanel` 为每次加载建立独立 `AbortController`、在切换范围/周期/页签或卸载时中止旧请求并静默忽略 `superseded`/`aborted` 响应；设备显示名改用 `buildDeviceDisplayLabelMap` 升级同后缀冲突为完整 ID；趋势图 `seriesMaxVal` 与热力图 `heatMaxTokens` 按可见 28 桶与 90 天切片计算，热力图标题改为展示可见 `days.length`，新增回归测试 `apps/web/test/agenthub-insights-abort-and-scope.test.ts`。
+
+## [2.11.1] - 2026-12-25
+
+- 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
