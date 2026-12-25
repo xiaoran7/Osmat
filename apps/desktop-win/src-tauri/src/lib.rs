@@ -64,6 +64,7 @@ use window_lifecycle::{
 
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static QUIT_CLEANUP_STARTED: AtomicBool = AtomicBool::new(false);
+static QUIT_CLEANUP_DONE: AtomicBool = AtomicBool::new(false);
 static CLOSE_TO_TRAY_ENABLED: AtomicBool = AtomicBool::new(true);
 static FIRST_FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
 static RECOVERY_RETRIES_USED: AtomicU32 = AtomicU32::new(0);
@@ -100,6 +101,7 @@ pub(crate) fn request_app_quit(app: &AppHandle) {
         stop_managed_runner();
         stop_managed_hub_child();
         power_wake::notify_watchdog_wake();
+        QUIT_CLEANUP_DONE.store(true, Ordering::SeqCst);
         handle.exit(0);
     });
 }
@@ -754,13 +756,20 @@ pub fn run_desktop_host() {
 
     app.run(|_app_handle, event| match event {
         RunEvent::ExitRequested { api, .. } => {
-            if !QUIT_REQUESTED.load(Ordering::SeqCst) {
-                api.prevent_exit();
-            } else if !QUIT_CLEANUP_STARTED.swap(true, Ordering::SeqCst) {
-                power_wake::unregister_system_power_listener();
-                stop_managed_runner();
-                stop_managed_hub_child();
-                power_wake::notify_watchdog_wake();
+            match window_lifecycle::decide_exit_requested(
+                &QUIT_REQUESTED,
+                &QUIT_CLEANUP_STARTED,
+                &QUIT_CLEANUP_DONE,
+            ) {
+                window_lifecycle::ExitRequestedAction::PreventExit => api.prevent_exit(),
+                window_lifecycle::ExitRequestedAction::RunCleanupAndAllowExit => {
+                    power_wake::unregister_system_power_listener();
+                    stop_managed_runner();
+                    stop_managed_hub_child();
+                    power_wake::notify_watchdog_wake();
+                    QUIT_CLEANUP_DONE.store(true, Ordering::SeqCst);
+                }
+                window_lifecycle::ExitRequestedAction::AllowExit => {}
             }
         }
         RunEvent::Exit => {
@@ -769,6 +778,7 @@ pub fn run_desktop_host() {
                 stop_managed_runner();
                 stop_managed_hub_child();
                 power_wake::notify_watchdog_wake();
+                QUIT_CLEANUP_DONE.store(true, Ordering::SeqCst);
             }
         }
         _ => {}
