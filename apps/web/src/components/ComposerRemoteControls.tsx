@@ -307,7 +307,7 @@ export function AgentHubComposerPopover({
   onUploadImages: () => void;
   onUploadFiles: () => void;
   onStop?: () => void;
-  onOpenSlash: () => void;
+  onOpenSlash?: () => void;
   onSelectPermission: (next: ComposerPermission) => void;
   onClose: () => void;
 }) {
@@ -341,10 +341,10 @@ export function AgentHubComposerPopover({
           <IconPaperclip size={14} />
           <span>{isEn ? 'Upload files' : '上传文件'}</span>
         </button>
-        <button type="button" className="ah-composer-popover-item" role="menuitem" onClick={onOpenSlash}>
+        {onOpenSlash && <button type="button" className="ah-composer-popover-item" role="menuitem" onClick={onOpenSlash}>
           <IconSlash size={14} />
           <span>{isEn ? 'Native slash commands (/)' : '原生斜杠命令 (/)'}</span>
-        </button>
+        </button>}
         {onStop && <button type="button" className="ah-composer-popover-item" role="menuitem" onClick={() => { onClose(); onStop(); }}>
           <IconStop size={14} />
           <span>{isEn ? 'Stop current task' : '停止当前任务'}</span>

@@ -12,14 +12,22 @@
  */
 import { createElement, type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WorkspaceTreeFileItem } from '@osmat/protocol';
+
+vi.mock('react-dom', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react-dom')>();
+  return { ...actual, createPortal: (children: unknown) => children };
+});
+
 import { AgentHubComposer, computeOpenSlashDraft } from '../src/components/AgentHubComposer';
+import { AgentHubComposerPopover } from '../src/components/ComposerRemoteControls';
 import { ComposerRemoteTargetPicker } from '../src/components/ComposerRemoteTargetPicker';
 import {
   applyAutocompleteSelectionWithCursor,
   ComposerSlashAndFileMenu,
   createWorkspaceFilesCacheController,
+  hasAvailableSlashCommands,
   resolveComposerAutocomplete,
   type WorkspaceFilesState,
 } from '../src/components/ComposerSlashAndFileMenu';
@@ -108,6 +116,10 @@ function makeRunner(overrides: Partial<RemoteRunnerInfo> = {}): RemoteRunnerInfo
   };
 }
 
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
 describe('Composer autocomplete boundaries, cache invalidation & target picker fallback (#101)', () => {
   it('merges codexGoal with nativeCommands, replaces full mid-word tokens without double space, and computes openSlashMenu caret', () => {
     const codexSlash = resolveComposerAutocomplete({
@@ -149,6 +161,165 @@ describe('Composer autocomplete boundaries, cache invalidation & target picker f
     expect(computeOpenSlashDraft('/rev')).toEqual({ nextText: '/rev', nextCursor: 4 });
     expect(computeOpenSlashDraft('  /rev foo')).toEqual({ nextText: '/rev foo', nextCursor: 4 });
     expect(computeOpenSlashDraft('')).toEqual({ nextText: '/', nextCursor: 1 });
+    expect(computeOpenSlashDraft('   ')).toEqual({ nextText: '/', nextCursor: 1 });
+  });
+
+  it('preserves multi-word and single-word non-slash drafts when opening slash menu and selecting a command', () => {
+    const multiDraft = computeOpenSlashDraft('fix the login bug');
+    expect(multiDraft).toEqual({ nextText: '/ fix the login bug', nextCursor: 1 });
+    const multiMatch = resolveComposerAutocomplete({
+      text: multiDraft.nextText,
+      cursorIndex: multiDraft.nextCursor,
+      skills: [],
+      workspaceFiles: [],
+      isEn: true,
+      agentId: 'codex',
+      codexGoal: true,
+      disableFileMention: true,
+    });
+    expect(multiMatch?.items[0]?.label).toBe('/goal');
+    const multiApplied = applyAutocompleteSelectionWithCursor(multiDraft.nextText, multiMatch!, multiMatch!.items[0]!);
+    expect(multiApplied).toEqual({ nextText: '/goal fix the login bug', nextCursor: '/goal '.length });
+
+    const indentedDraft = computeOpenSlashDraft('  fix the login bug');
+    expect(indentedDraft).toEqual({ nextText: '/ fix the login bug', nextCursor: 1 });
+
+    const singleDraft = computeOpenSlashDraft('hello');
+    expect(singleDraft).toEqual({ nextText: '/ hello', nextCursor: 1 });
+    const singleMatch = resolveComposerAutocomplete({
+      text: singleDraft.nextText,
+      cursorIndex: singleDraft.nextCursor,
+      skills: [],
+      workspaceFiles: [],
+      isEn: true,
+      agentId: 'codex',
+      codexGoal: true,
+      disableFileMention: true,
+    });
+    const singleApplied = applyAutocompleteSelectionWithCursor(singleDraft.nextText, singleMatch!, singleMatch!.items[0]!);
+    expect(singleApplied).toEqual({ nextText: '/goal hello', nextCursor: '/goal '.length });
+  });
+
+  it('excludes exact @dir/ self-entry on trailing-slash queries while ranking child files and deeper subdirectories', () => {
+    const files: WorkspaceTreeFileItem[] = [
+      { path: 'src', name: 'src', isDir: true, sizeBytes: 0, updatedAt: '' },
+      { path: 'src/components', name: 'components', isDir: true, sizeBytes: 0, updatedAt: '' },
+      { path: 'src/index.ts', name: 'index.ts', isDir: false, sizeBytes: 100, updatedAt: '' },
+      { path: 'src/components/App.tsx', name: 'App.tsx', isDir: false, sizeBytes: 200, updatedAt: '' },
+      { path: 'README.md', name: 'README.md', isDir: false, sizeBytes: 50, updatedAt: '' },
+    ];
+
+    // Without trailing slash, `@src` still offers the `src/` directory for drilling in
+    const dirMatch = resolveComposerAutocomplete({
+      text: 'Inspect @src',
+      cursorIndex: 12,
+      skills: [],
+      workspaceFiles: files,
+      isEn: true,
+    });
+    expect(dirMatch?.items.some((item) => item.id === 'dir:src')).toBe(true);
+
+    // With trailing slash, `@src/` skips `dir:src` and ranks child entries at the top (no self-loop)
+    const drillMatch = resolveComposerAutocomplete({
+      text: 'Inspect @src/',
+      cursorIndex: 13,
+      skills: [],
+      workspaceFiles: files,
+      isEn: true,
+    });
+    expect(drillMatch).not.toBeNull();
+    expect(drillMatch!.items.some((item) => item.id === 'dir:src')).toBe(false);
+    expect(drillMatch!.items[0]?.id).toBe('file:src/index.ts');
+    expect(drillMatch!.items.some((item) => item.id === 'dir:src/components')).toBe(true);
+
+    // Case-insensitive trailing-slash query also excludes `dir:src`
+    const upperDrillMatch = resolveComposerAutocomplete({
+      text: 'Inspect @SRC/',
+      cursorIndex: 13,
+      skills: [],
+      workspaceFiles: files,
+      isEn: true,
+    });
+    expect(upperDrillMatch?.items.some((item) => item.id === 'dir:src')).toBe(false);
+  });
+
+  it('gates remote attach popover slash shortcut via hasAvailableSlashCommands', () => {
+    expect(hasAvailableSlashCommands({ agentId: 'osmat' })).toBe(true);
+    expect(hasAvailableSlashCommands({ agentId: 'codex', codexGoal: true, nativeCommands: [], disableFileMention: true })).toBe(true);
+    expect(hasAvailableSlashCommands({
+      agentId: 'claude',
+      codexGoal: false,
+      nativeCommands: [{ name: 'compact', description: 'Compact' }],
+      disableFileMention: true,
+    })).toBe(true);
+    expect(hasAvailableSlashCommands({ agentId: 'claude', codexGoal: false, nativeCommands: [], disableFileMention: true })).toBe(false);
+    expect(hasAvailableSlashCommands({
+      agentId: 'claude',
+      codexGoal: false,
+      nativeCommands: [{ name: '   ', description: 'Blank' }],
+      disableFileMention: true,
+    })).toBe(false);
+
+    vi.stubGlobal('document', { body: {} });
+    const popoverWithoutSlash = renderToStaticMarkup(
+      createElement(AgentHubComposerPopover, {
+        openPopover: 'attach',
+        popoverRef: { current: null },
+        popoverStyle: { position: 'fixed', bottom: 80, left: 12 },
+        isEn: true,
+        permissionMode: 'auto',
+        onUploadImages: () => {},
+        onUploadFiles: () => {},
+        onOpenSlash: undefined,
+        onSelectPermission: () => {},
+        onClose: () => {},
+      }),
+    );
+    expect(popoverWithoutSlash).not.toContain('Native slash commands (/)');
+
+    const popoverWithSlash = renderToStaticMarkup(
+      createElement(AgentHubComposerPopover, {
+        openPopover: 'attach',
+        popoverRef: { current: null },
+        popoverStyle: { position: 'fixed', bottom: 80, left: 12 },
+        isEn: true,
+        permissionMode: 'auto',
+        onUploadImages: () => {},
+        onUploadFiles: () => {},
+        onOpenSlash: () => {},
+        onSelectPermission: () => {},
+        onClose: () => {},
+      }),
+    );
+    expect(popoverWithSlash).toContain('Native slash commands (/)');
+
+    // Verify AgentHubComposer omits onOpenSlash when no commands exist and passes it when commands exist
+    const session: RemoteSessionInfo = {
+      hubSessionId: 'hub_gate', runnerId: 'dev_1', title: 'Gate', agent: 'claude',
+      workspacePath: 'ws-1', executionState: 'idle', controlConnected: true,
+      hostGeneration: 'gen-1', online: true,
+    };
+    const RawAh = (AgentHubComposer as unknown as { type: (props: Record<string, unknown>) => ReactNode }).type;
+    let treeWithout: ReactNode = null;
+    let treeWith: ReactNode = null;
+    const baseProps = {
+      session, runnerLabel: 'pc', isMobile: false, isEn: true,
+      isRemoteRunning: false, cmdBusy: false, browserOnline: true,
+      promptDraft: 'hello', queuedPrompt: '', attachments: [],
+      setAttachments: vi.fn(), onPromptDraftChange: vi.fn(),
+      onSubmitPrompt: vi.fn(async () => {}), onInterrupt: vi.fn(), onFlushQueuedNow: vi.fn(),
+      onEditQueued: vi.fn(), onCancelQueued: vi.fn(),
+    };
+    function GateInspector() {
+      treeWithout = RawAh({ ...baseProps, codexGoal: false, nativeCommands: [] });
+      treeWith = RawAh({ ...baseProps, codexGoal: false, nativeCommands: [{ name: 'review', description: 'Review' }] });
+      return null;
+    }
+    renderToStaticMarkup(createElement(GateInspector));
+    const popWithout = findElement(treeWithout, (el) => el.type === AgentHubComposerPopover);
+    const popWith = findElement(treeWith, (el) => el.type === AgentHubComposerPopover);
+    expect(popWithout?.props.onOpenSlash).toBeUndefined();
+    expect(popWith?.props.onOpenSlash).toBeTypeOf('function');
   });
 
   it('isolates workspace file cache per path, discards stale responses on switch, and retries after root/subdir rejections', async () => {

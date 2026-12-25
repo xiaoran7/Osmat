@@ -1,0 +1,390 @@
+/**
+ * Osmat — Pure `/` Slash Command & `@file` Workspace Autocomplete Engine (`composerAutocompleteEngine.ts`).
+ * Hosts deterministic matching, draft/cursor helpers, workspace file cache controller, and slash capability gating.
+ * Author: Tanner
+ */
+import type { SkillDocument, WorkspaceTreeFileItem } from '@osmat/protocol';
+import type { NativeSlashCommand } from './agentSlashCommands';
+import type { OsmatProductStore } from '../types/product';
+
+export type ComposerAutocompleteMode = 'slash' | 'file';
+
+export interface ComposerAutocompleteItem {
+  id: string;
+  mode: ComposerAutocompleteMode;
+  label: string;
+  description: string;
+  badge?: string;
+  action?: 'compact' | 'new_session' | 'open_review' | 'focus_tree' | 'insert_text';
+  insertText?: string;
+}
+
+export interface ComposerAutocompleteMatch {
+  mode: ComposerAutocompleteMode;
+  tokenStart: number;
+  tokenEnd: number;
+  query: string;
+  items: ComposerAutocompleteItem[];
+}
+
+export function hasAvailableSlashCommands(params: {
+  agentId?: string;
+  codexGoal?: boolean;
+  nativeCommands?: ReadonlyArray<NativeSlashCommand>;
+  disableFileMention?: boolean;
+}): boolean {
+  const { agentId, codexGoal, nativeCommands, disableFileMention = false } = params;
+  const localOsmat = !disableFileMention && (!agentId || agentId === 'osmat');
+  if (localOsmat) return true;
+  if (codexGoal) return true;
+  return Boolean(nativeCommands?.some((cmd) => cmd.name.trim().length > 0));
+}
+
+function fuzzyScore(candidate: string, query: string): number {
+  if (!query) return 100;
+  const lower = candidate.toLowerCase();
+  const q = query.toLowerCase();
+  if (lower === q) return 1000;
+  const slashIdx = lower.lastIndexOf('/');
+  const base = slashIdx >= 0 ? lower.slice(slashIdx + 1) : lower;
+  if (base.startsWith(q)) return 800 - base.length;
+  if (lower.startsWith(q)) return 650 - lower.length;
+  const idx = lower.indexOf(q);
+  if (idx >= 0) return 500 - idx - lower.length * 0.1;
+  let qi = 0;
+  for (let i = 0; i < lower.length && qi < q.length; i += 1) {
+    if (lower[i] === q[qi]) qi += 1;
+  }
+  return qi === q.length ? 200 - lower.length * 0.2 : -1;
+}
+
+function findTokenEnd(text: string, cursor: number): number {
+  let end = cursor;
+  while (end < text.length) {
+    const ch = text.charCodeAt(end);
+    if (ch === 32 || (ch >= 9 && ch <= 13) || (ch >= 0x80 && /\s/.test(text[end]!))) break;
+    end += 1;
+  }
+  return end;
+}
+
+export function resolveComposerAutocomplete(params: {
+  text: string;
+  cursorIndex?: number;
+  skills: ReadonlyArray<SkillDocument>;
+  workspaceFiles: ReadonlyArray<WorkspaceTreeFileItem>;
+  isEn: boolean;
+  agentId?: string;
+  codexGoal?: boolean;
+  nativeCommands?: ReadonlyArray<NativeSlashCommand>;
+  disableFileMention?: boolean;
+}): ComposerAutocompleteMatch | null {
+  const { text, skills, workspaceFiles, isEn, agentId, codexGoal, nativeCommands, disableFileMention = false } = params;
+  const cursor = typeof params.cursorIndex === 'number' ? Math.max(0, Math.min(text.length, params.cursorIndex)) : text.length;
+  const beforeCursor = text.slice(0, cursor);
+  const localOsmat = !disableFileMention && (!agentId || agentId === 'osmat');
+
+  // 1. Slash command mode: leading `/...` on the first line before any whitespace.
+  const slashMatch = /^\/([^\s]*)$/.exec(beforeCursor);
+  if (slashMatch) {
+    const query = (slashMatch[1] ?? '').trim().toLowerCase();
+    const rawRemoteCommands: NativeSlashCommand[] = [
+      ...(codexGoal ? [{
+        name: 'goal',
+        description: isEn ? 'View or set a goal. Use pause, resume, edit or clear to manage it.'
+          : '查看或设置任务目标，可暂停、恢复、编辑或清除',
+      }] : []),
+      ...(nativeCommands ?? []),
+    ];
+    const seenRemoteCommands = new Set<string>();
+    const remoteCommands = rawRemoteCommands.filter((cmd) => {
+      const key = cmd.name.trim().toLowerCase();
+      if (!key || seenRemoteCommands.has(key)) return false;
+      seenRemoteCommands.add(key);
+      return true;
+    });
+    const builtins: ComposerAutocompleteItem[] =
+      !localOsmat
+        ? remoteCommands.map((cmd) => ({
+            id: `native:${cmd.name}`,
+            mode: 'slash' as const,
+            label: `/${cmd.name}`,
+            description: cmd.description,
+            badge: isEn ? 'Native' : '原生',
+            action: 'insert_text' as const,
+            insertText: `/${cmd.name} `,
+          }))
+        : [
+            {
+              id: 'cmd:compact',
+              mode: 'slash',
+              label: '/compact',
+              description: isEn ? 'Compact conversation context (optional focus prompt)' : '立即压缩上下文（可在后面追加保留重点）',
+              badge: isEn ? 'Context' : '上下文',
+              action: 'compact',
+              insertText: '/compact ',
+            },
+            {
+              id: 'cmd:new',
+              mode: 'slash',
+              label: '/new',
+              description: isEn ? 'Start a fresh conversation' : '新建空白对话',
+              badge: isEn ? 'Session' : '会话',
+              action: 'new_session',
+            },
+            {
+              id: 'cmd:review',
+              mode: 'slash',
+              label: '/review',
+              description: isEn ? 'Open file change checkpoints & rollback panel' : '打开文件变更检查点与回滚面板',
+              badge: isEn ? 'Diff' : '变更',
+              action: 'open_review',
+            },
+            {
+              id: 'cmd:tree',
+              mode: 'slash',
+              label: '/tree',
+              description: isEn ? 'Inspect or switch conversation sibling branches' : '查看并切换当前对话的历史分支',
+              badge: isEn ? 'Branch' : '分支',
+              action: 'focus_tree',
+            },
+          ];
+
+    const skillItems: ComposerAutocompleteItem[] = (localOsmat ? skills : [])
+      .filter((s) => s.enabled)
+      .map((s) => ({
+        id: `skill:${s.id}`,
+        mode: 'slash' as const,
+        label: `/${s.id}`,
+        description: s.summary || s.name,
+        badge: isEn ? 'Skill' : '技能',
+        action: 'insert_text' as const,
+        insertText: `[Skill: ${s.name}] `,
+      }));
+
+    const all = [...builtins, ...skillItems];
+    const scored = all
+      .map((item, orderIdx) => {
+        const key = `${item.label.slice(1)} ${item.description}`;
+        const score = query
+          ? Math.max(fuzzyScore(item.label.slice(1), query), fuzzyScore(key, query) - 120)
+          : 500 - orderIdx;
+        return { item, score };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 10)
+      .map((x) => x.item);
+
+    if (scored.length === 0) return null;
+    return { mode: 'slash', tokenStart: 0, tokenEnd: findTokenEnd(text, cursor), query, items: scored };
+  }
+
+  // 2. `@file` fuzzy workspace path & directory mention anywhere after start-of-string or whitespace.
+  if (disableFileMention) return null;
+  const atMatch = /(^|\s)@([^\s@]*)$/.exec(beforeCursor);
+  if (atMatch) {
+    const query = atMatch[2] ?? '';
+    const trailingSlash = query.endsWith('/');
+    const queryLower = trailingSlash ? query.toLowerCase() : '';
+    const leadingLen = atMatch[1]?.length ?? 0;
+    const tokenStart = atMatch.index + leadingLen;
+    const matched: Array<{ item: WorkspaceTreeFileItem; score: number }> = [];
+    for (let i = 0; i < workspaceFiles.length; i += 1) {
+      const f = workspaceFiles[i]!;
+      const candidate = f.isDir ? (f.path.endsWith('/') ? f.path : `${f.path}/`) : f.path;
+      if (trailingSlash && f.isDir && candidate.toLowerCase() === queryLower) continue;
+      const baseScore = fuzzyScore(candidate, query);
+      if (baseScore > 0) matched.push({ item: f, score: baseScore + (f.isDir ? 0 : 10) });
+    }
+    const scored = matched
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 8)
+      .map<ComposerAutocompleteItem>(({ item }) => ({
+        id: `${item.isDir ? 'dir' : 'file'}:${item.path}`,
+        mode: 'file',
+        label: item.isDir ? `@${item.path}/` : `@${item.path}`,
+        description: item.name,
+        badge: item.isDir ? (isEn ? 'Dir' : '目录') : (isEn ? 'File' : '文件'),
+        action: 'insert_text',
+        insertText: item.isDir ? `@${item.path}/` : `@${item.path} `,
+      }));
+
+    if (scored.length === 0) return null;
+    return { mode: 'file', tokenStart, tokenEnd: findTokenEnd(text, cursor), query, items: scored };
+  }
+
+  return null;
+}
+
+export function applyAutocompleteSelectionWithCursor(
+  text: string,
+  match: ComposerAutocompleteMatch,
+  item: ComposerAutocompleteItem,
+): { nextText: string; nextCursor: number } {
+  const replacement = item.insertText ?? `${item.label} `;
+  const afterStart = replacement.endsWith(' ') && text[match.tokenEnd] === ' '
+    ? match.tokenEnd + 1
+    : match.tokenEnd;
+  const nextText = `${text.slice(0, match.tokenStart)}${replacement}${text.slice(afterStart)}`;
+  return { nextText, nextCursor: match.tokenStart + replacement.length };
+}
+
+export function computeAcceptedSlashDismissKey(nextText: string, nextCursor: number): string | null {
+  const before = nextText.slice(0, Math.max(0, Math.min(nextText.length, nextCursor)));
+  const m = /^\/([^\s]*)$/.exec(before);
+  return m ? `slash:0:${(m[1] ?? '').trim().toLowerCase()}` : null;
+}
+
+export function computeOpenSlashDraft(draft: string): { nextText: string; nextCursor: number } {
+  const trimmedStart = draft.trimStart();
+  if (!trimmedStart) return { nextText: '/', nextCursor: 1 };
+  if (trimmedStart.startsWith('/')) {
+    const wsIdx = trimmedStart.search(/\s/);
+    return {
+      nextText: trimmedStart,
+      nextCursor: wsIdx >= 0 ? wsIdx : trimmedStart.length,
+    };
+  }
+  return { nextText: `/ ${trimmedStart}`, nextCursor: 1 };
+}
+
+export function applyAutocompleteSelectionToText(
+  text: string,
+  match: ComposerAutocompleteMatch,
+  item: ComposerAutocompleteItem,
+): string {
+  return applyAutocompleteSelectionWithCursor(text, match, item).nextText;
+}
+
+export interface WorkspaceFilesState {
+  path: string;
+  files: WorkspaceTreeFileItem[];
+}
+
+export interface WorkspaceFilesCacheController {
+  getFiles(workspacePath: string): WorkspaceTreeFileItem[];
+  resetForWorkspace(workspacePath: string): void;
+  ensureLoaded(params: {
+    workspacePath: string;
+    cacheKey: string;
+    activeAtQuery: string;
+    listWorkspaceTree: OsmatProductStore['listWorkspaceTree'];
+  }): Promise<void>;
+}
+
+function mergeWorkspaceFilesByPath(
+  primary: WorkspaceTreeFileItem[],
+  secondary: WorkspaceTreeFileItem[],
+): WorkspaceTreeFileItem[] {
+  if (secondary.length === 0) return primary;
+  if (primary.length === 0) return secondary;
+  const seen = new Set(primary.map((item) => item.path));
+  const extra = secondary.filter((item) => !seen.has(item.path));
+  return extra.length > 0 ? [...primary, ...extra] : primary;
+}
+
+export function createWorkspaceFilesCacheController(
+  initialPath: string,
+  onChange: (next: WorkspaceFilesState) => void,
+): WorkspaceFilesCacheController {
+  let state: WorkspaceFilesState = { path: initialPath, files: [] };
+  let activeWorkspacePath = initialPath;
+  let workspaceEpoch = 0;
+  let rootReqSeq = 0;
+  let loadedCacheKey = '';
+  let inFlightRootKey = '';
+  const fetchedSubDirs = new Set<string>();
+  const subDirSeqs = new Map<string, number>();
+
+  const setState = (next: WorkspaceFilesState) => {
+    state = next;
+    onChange(next);
+  };
+
+  const resetTracking = (nextWorkspacePath: string) => {
+    workspaceEpoch += 1;
+    activeWorkspacePath = nextWorkspacePath;
+    loadedCacheKey = '';
+    inFlightRootKey = '';
+    fetchedSubDirs.clear();
+    subDirSeqs.clear();
+  };
+
+  return {
+    getFiles(workspacePath: string) {
+      return state.path === workspacePath ? state.files : [];
+    },
+    resetForWorkspace(workspacePath: string) {
+      resetTracking(workspacePath);
+      setState({ path: workspacePath, files: [] });
+    },
+    async ensureLoaded({ workspacePath, cacheKey, activeAtQuery, listWorkspaceTree }) {
+      if (!workspacePath) {
+        resetTracking('');
+        if (state.files.length > 0 || state.path !== '') setState({ path: '', files: [] });
+        return;
+      }
+      if (activeWorkspacePath !== workspacePath) {
+        resetTracking(workspacePath);
+      }
+      const epoch = workspaceEpoch;
+      const tasks: Promise<void>[] = [];
+
+      if (loadedCacheKey !== cacheKey && inFlightRootKey !== cacheKey) {
+        inFlightRootKey = cacheKey;
+        fetchedSubDirs.clear();
+        subDirSeqs.clear();
+        const rootSeq = ++rootReqSeq;
+        tasks.push(
+          (async () => {
+            try {
+              const files = await listWorkspaceTree('', { recursive: true, workspacePath, throwOnError: true });
+              if (epoch !== workspaceEpoch || rootSeq !== rootReqSeq) return;
+              if (inFlightRootKey === cacheKey) inFlightRootKey = '';
+              if (!Array.isArray(files)) return;
+              loadedCacheKey = cacheKey;
+              setState({ path: workspacePath, files });
+            } catch {
+              if (epoch === workspaceEpoch && rootSeq === rootReqSeq && inFlightRootKey === cacheKey) {
+                inFlightRootKey = '';
+              }
+            }
+          })(),
+        );
+      }
+
+      const slashIdx = activeAtQuery.lastIndexOf('/');
+      if (slashIdx > 0) {
+        const subDir = activeAtQuery.slice(0, slashIdx).replace(/^\/+/, '');
+        const currentFiles = state.path === workspacePath ? state.files : [];
+        if (subDir && !fetchedSubDirs.has(subDir) && !currentFiles.some((f) => f.path.startsWith(`${subDir}/`))) {
+          fetchedSubDirs.add(subDir);
+          const subSeq = (subDirSeqs.get(subDir) ?? 0) + 1;
+          subDirSeqs.set(subDir, subSeq);
+          tasks.push(
+            (async () => {
+              try {
+                const more = await listWorkspaceTree(subDir, { recursive: false, workspacePath, throwOnError: true });
+                if (epoch !== workspaceEpoch || subDirSeqs.get(subDir) !== subSeq || !Array.isArray(more) || more.length === 0) return;
+                const base = state.path === workspacePath ? state.files : [];
+                const merged = mergeWorkspaceFilesByPath(base, more);
+                if (merged !== base || state.path !== workspacePath) {
+                  setState({ path: workspacePath, files: merged });
+                }
+              } catch {
+                if (epoch === workspaceEpoch && subDirSeqs.get(subDir) === subSeq) {
+                  fetchedSubDirs.delete(subDir);
+                }
+              }
+            })(),
+          );
+        }
+      }
+
+      if (tasks.length > 0) {
+        await Promise.all(tasks);
+      }
+    },
+  };
+}

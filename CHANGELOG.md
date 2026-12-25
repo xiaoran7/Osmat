@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 抽离纯自动补全引擎与远端斜杠能力门控（`apps/web/src/lib/composerAutocompleteEngine.ts`）：修复非斜杠草稿触发 `/` 菜单缺少空格导致选中命令误删首词的问题（改为 `/ ${trimmedStart}` 且光标置 `1`）、`@dir/` 目录提及自匹配置顶循环问题（尾斜杠查询跳过当前目录自身）、检查点切换 `cacheKey` 刷新仍保留已删文件的问题（根快照整表替换，仅同 `cacheKey` 子目录懒加载保留路径合并），并在 `AgentHubComposer` 与 `AgentHubComposerPopover` 通过 `hasAvailableSlashCommands` 按需隐藏无可用命令时的原生斜杠入口。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
