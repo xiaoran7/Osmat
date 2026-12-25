@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 加固 Dovet 插件凭据同源绑定、原子配置更新与重定向拦截（`apps/server/src/dovet-plugin-store.ts`、`packages/plugins/src/dovet-client.ts`）：在内部持久化配置 `StoredDovetPluginConfig` 中记录 `credentialOrigin`（兼容旧版无该字段的 `dovet-plugin.json` 启动推断），`resolveEffectiveConnection` 仅在有效源站与 `credentialOrigin` 匹配时附带已保存 `authCode`，防止切换 `~/.config/dovet/config.json` 或 `OSMAT_DOVET_URL` 时跨源泄漏 Bearer 令牌；`updateConfig` 改为全字段本地暂存并在修改内存或落盘前严格校验 `patch.serverUrl`，消除 HTTP 400 拒绝请求导致的内存与磁盘漂移；为非交互 URL 解析新增 `safeNormalizeDovetServerUrl`，避免非法 `OSMAT_DOVET_URL`/`DOVET_SERVER_URL` 阻断 `GET`/`PATCH /v1/plugins/dovet/config`；`DovetRelayClient.request` 同步识别 `resp.type === "opaqueredirect"` 并统一抛出 HTTP 502 `DOVET_REDIRECT_BLOCKED`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

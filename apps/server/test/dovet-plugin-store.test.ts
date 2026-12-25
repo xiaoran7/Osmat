@@ -1,0 +1,266 @@
+/**
+ * Unit & integration tests for DovetPluginStore origin-bound credentials, legacy config compatibility,
+ * atomic updateConfig staging, and invalid OSMAT_DOVET_URL resilience (`dovet-plugin-store.test.ts`).
+ * Author: Tanner
+ */
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { DovetPluginStore, createOsmatServer, type OsmatServerHandle } from '../src/index.js';
+import { handleDovetPluginRoute } from '../src/routes-dovet-plugin.js';
+
+const JSON_HEADERS = { 'Content-Type': 'application/json' };
+
+describe('DovetPluginStore origin binding, atomic updates & env URL resilience', () => {
+  const servers: OsmatServerHandle[] = [];
+  const rawServers: Server[] = [];
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    while (servers.length > 0) await servers.pop()!.shutdown();
+    while (rawServers.length > 0) {
+      const s = rawServers.pop()!;
+      await new Promise<void>((resolve) => s.close(() => resolve()));
+    }
+    while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  });
+
+  function makeDir(prefix: string): string {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  it('withholds saved authCode when local config or OSMAT_DOVET_URL switches origin and sends zero Authorization headers', async () => {
+    const dataDir = makeDir('osmat-dovet-origin-data-');
+    const wsDir = makeDir('osmat-dovet-origin-ws-');
+    const localDir = makeDir('osmat-dovet-origin-local-');
+    const localCfgPath = join(localDir, 'config.json');
+
+    writeFileSync(localCfgPath, JSON.stringify({ server_url: 'https://relay-a.example.com' }), 'utf8');
+
+    const seenRequests: Array<{ url: string; auth: string | null }> = [];
+    const srv = createOsmatServer({
+      port: 0,
+      dataDir,
+      workspaceDir: wsDir,
+      skipAdbProbe: true,
+      dovetLocalConfigPaths: [localCfgPath],
+      fetchImpl: (async (input, init) => {
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        seenRequests.push({ url: String(input), auth: hdrs.Authorization ?? null });
+        return new Response(
+          JSON.stringify({ code: 200, result: { rooms: [{ room: 'osmat', count: 0 }] } }),
+          { status: 200 },
+        );
+      }) as typeof fetch,
+    });
+    servers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    // Save authCode bound to discovered origin A (no explicit serverUrl override)
+    const patchRes = await fetch(`${url}/v1/plugins/dovet/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ enabled: true, authCode: 'secret-token-for-origin-A' }),
+    });
+    expect(patchRes.status).toBe(200);
+
+    // Same-origin request includes Bearer token
+    seenRequests.length = 0;
+    const roomsA = await fetch(`${url}/v1/plugins/dovet/rooms`);
+    expect(roomsA.status).toBe(200);
+    expect(seenRequests).toEqual([
+      { url: 'https://relay-a.example.com/rooms', auth: 'Bearer secret-token-for-origin-A' },
+    ]);
+
+    // Switch local config externally from origin A to origin B
+    writeFileSync(localCfgPath, JSON.stringify({ server_url: 'https://relay-b.example.com' }), 'utf8');
+
+    seenRequests.length = 0;
+    const roomsB = await fetch(`${url}/v1/plugins/dovet/rooms`);
+    expect(roomsB.status).toBe(200);
+    expect(seenRequests).toEqual([
+      { url: 'https://relay-b.example.com/rooms', auth: null },
+    ]);
+
+    // Env origin switch also withholds stored authCode
+    const envDataDir = makeDir('osmat-dovet-env-switch-');
+    const env: NodeJS.ProcessEnv = { OSMAT_DOVET_URL: 'https://relay-env-a.example.com' };
+    const envStore = new DovetPluginStore({ dataDir: envDataDir, localConfigPaths: [], env });
+    envStore.updateConfig({ enabled: true, authCode: 'env-bound-secret-A' });
+    expect(envStore.resolveEffectiveConnection().authCode).toBe('env-bound-secret-A');
+
+    env.OSMAT_DOVET_URL = 'https://relay-env-b.example.com';
+    const effEnvB = envStore.resolveEffectiveConnection();
+    expect(effEnvB.serverUrl).toBe('https://relay-env-b.example.com');
+    expect(effEnvB.authCode).toBe('');
+
+    // Subsequent unrelated PATCH clears stale authCode bound to origin A
+    envStore.updateConfig({ senderName: 'UpdatedHost' });
+    expect(envStore.getRawConfig().authCode).toBe('');
+    const persisted = JSON.parse(readFileSync(join(envDataDir, 'dovet-plugin.json'), 'utf8')) as Record<string, unknown>;
+    expect(persisted.authCode).toBe('');
+    expect(persisted.credentialOrigin).toBe('');
+  });
+
+  it('loads legacy dovet-plugin.json without credentialOrigin, preserves same-origin authCode, and isolates origin switches', () => {
+    // 1. Legacy file with saved serverUrl and no credentialOrigin
+    const savedDir = makeDir('osmat-dovet-legacy-saved-');
+    writeFileSync(
+      join(savedDir, 'dovet-plugin.json'),
+      JSON.stringify({
+        enabled: true,
+        serverUrl: 'https://relay-legacy.example.com/base',
+        authCode: 'legacy-saved-token',
+      }),
+      'utf8',
+    );
+    const savedStore = new DovetPluginStore({ dataDir: savedDir, localConfigPaths: [], env: {} });
+    expect(savedStore.resolveEffectiveConnection().authCode).toBe('legacy-saved-token');
+    expect(savedStore.getRawConfig()).not.toHaveProperty('credentialOrigin');
+
+    // 2. Legacy file with empty serverUrl relying on discovered local config
+    const localDir = makeDir('osmat-dovet-legacy-local-');
+    const localCfgPath = join(localDir, 'config.json');
+    writeFileSync(localCfgPath, JSON.stringify({ server_url: 'https://relay-a.example.com' }), 'utf8');
+    writeFileSync(
+      join(localDir, 'dovet-plugin.json'),
+      JSON.stringify({
+        enabled: true,
+        serverUrl: '',
+        authCode: 'legacy-discovered-token',
+        autoDiscoverLocalConfig: true,
+      }),
+      'utf8',
+    );
+    const discoveredStore = new DovetPluginStore({ dataDir: localDir, localConfigPaths: [localCfgPath], env: {} });
+    expect(discoveredStore.resolveEffectiveConnection().authCode).toBe('legacy-discovered-token');
+
+    // Switching local config to origin B immediately withholds the legacy token
+    writeFileSync(localCfgPath, JSON.stringify({ server_url: 'https://relay-b.example.com' }), 'utf8');
+    expect(discoveredStore.resolveEffectiveConnection().serverUrl).toBe('https://relay-b.example.com');
+    expect(discoveredStore.resolveEffectiveConnection().authCode).toBe('');
+
+    // 3. Explicit credentialOrigin is normalized on load
+    const normDir = makeDir('osmat-dovet-norm-origin-');
+    writeFileSync(
+      join(normDir, 'dovet-plugin.json'),
+      JSON.stringify({
+        enabled: true,
+        serverUrl: 'https://relay-norm.example.com',
+        authCode: 'norm-token',
+        credentialOrigin: 'HTTPS://RELAY-NORM.EXAMPLE.COM:443/extra',
+      }),
+      'utf8',
+    );
+    const normStore = new DovetPluginStore({ dataDir: normDir, localConfigPaths: [], env: {} });
+    expect(normStore.resolveEffectiveConnection().authCode).toBe('norm-token');
+  });
+
+  it('keeps in-memory state, disk file, and onConfigChanged unchanged when PATCH /v1/plugins/dovet/config fails validation', async () => {
+    const dataDir = makeDir('osmat-dovet-atomic-data-');
+    const wsDir = makeDir('osmat-dovet-atomic-ws-');
+    const store = new DovetPluginStore({ dataDir, localConfigPaths: [], env: {} });
+    store.updateConfig({
+      enabled: false,
+      serverUrl: 'https://relay-safe.example.com',
+      authCode: 'safe-token',
+      enableAgentTools: true,
+      autoDiscoverLocalConfig: true,
+    });
+
+    const configPath = join(dataDir, 'dovet-plugin.json');
+    const diskBefore = readFileSync(configPath, 'utf8');
+    const rawBefore = store.getRawConfig();
+    const publicBefore = store.getPublicConfig();
+    let onConfigChangedCalls = 0;
+
+    const httpServer = createServer((req, res) => {
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+      void handleDovetPluginRoute(req, res, reqUrl, {
+        dovetPluginStore: store,
+        workspaceRoot: wsDir,
+        dataDir,
+        onConfigChanged: () => {
+          onConfigChangedCalls += 1;
+        },
+      });
+    });
+    rawServers.push(httpServer);
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const addr = httpServer.address();
+    const baseUrl = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
+
+    const badPatch = await fetch(`${baseUrl}/v1/plugins/dovet/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        enabled: true,
+        enableAgentTools: false,
+        autoDiscoverLocalConfig: false,
+        serverUrl: 'http://public-relay.example.com',
+      }),
+    });
+    expect(badPatch.status).toBe(400);
+    const badJson = (await badPatch.json()) as { code?: string };
+    expect(badJson.code).toBe('DOVET_HTTPS_REQUIRED');
+
+    expect(onConfigChangedCalls).toBe(0);
+    expect(store.getRawConfig()).toEqual(rawBefore);
+    expect(store.getPublicConfig()).toEqual(publicBefore);
+    expect(readFileSync(configPath, 'utf8')).toBe(diskBefore);
+  });
+
+  it('tolerates invalid OSMAT_DOVET_URL on GET and PATCH /v1/plugins/dovet/config when a valid saved serverUrl exists', async () => {
+    const dataDir = makeDir('osmat-dovet-bad-env-data-');
+    const wsDir = makeDir('osmat-dovet-bad-env-ws-');
+    writeFileSync(
+      join(dataDir, 'dovet-plugin.json'),
+      JSON.stringify({
+        enabled: false,
+        serverUrl: 'https://relay-saved.example.com',
+        authCode: 'saved-token',
+      }),
+      'utf8',
+    );
+
+    const store = new DovetPluginStore({
+      dataDir,
+      localConfigPaths: [],
+      env: { OSMAT_DOVET_URL: 'http://public-relay.example.com' },
+    });
+
+    const httpServer = createServer((req, res) => {
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+      void handleDovetPluginRoute(req, res, reqUrl, {
+        dovetPluginStore: store,
+        workspaceRoot: wsDir,
+        dataDir,
+      });
+    });
+    rawServers.push(httpServer);
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const addr = httpServer.address();
+    const baseUrl = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
+
+    const getRes = await fetch(`${baseUrl}/v1/plugins/dovet/config`);
+    expect(getRes.status).toBe(200);
+    const getJson = (await getRes.json()) as { config: Record<string, unknown> };
+    expect(getJson.config.effectiveServerUrl).toBe('https://relay-saved.example.com');
+    expect(getJson.config.hasAuthCode).toBe(true);
+
+    const patchRes = await fetch(`${baseUrl}/v1/plugins/dovet/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ enabled: true, senderName: 'ResilientHost' }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patchJson = (await patchRes.json()) as { config: Record<string, unknown> };
+    expect(patchJson.config.enabled).toBe(true);
+    expect(patchJson.config.senderName).toBe('ResilientHost');
+    expect(patchJson.config.effectiveServerUrl).toBe('https://relay-saved.example.com');
+  });
+});
