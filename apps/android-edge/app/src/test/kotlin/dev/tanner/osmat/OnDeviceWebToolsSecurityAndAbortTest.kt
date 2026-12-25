@@ -19,10 +19,12 @@ import org.junit.Test
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.Proxy
 import java.net.ServerSocket
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
@@ -31,6 +33,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.ExtendedSSLSession
@@ -160,6 +163,224 @@ class OnDeviceWebToolsSecurityAndAbortTest {
         assertEquals("/items?q=a%20b", observedUrl.get().file)
         assertEquals(Proxy.NO_PROXY, observedProxy.get())
         assertEquals("rebind.example.test:8080", capturedHostHeader.get())
+    }
+
+    @Test
+    fun readBoundedHttpFallsBackToNextValidatedAddressOnConnectFailure() {
+        val capturedHostHeader = AtomicReference<String>()
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            server.use { srv ->
+                val sock = srv.accept()
+                sock.use { s ->
+                    val reader = BufferedReader(InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8))
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Host:", ignoreCase = true)) {
+                            capturedHostHeader.set(line.substringAfter(':').trim())
+                        }
+                    }
+                    val body = "Dual-stack failover OK"
+                    val resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                    s.getOutputStream().write(resp.toByteArray(StandardCharsets.UTF_8))
+                    s.getOutputStream().flush()
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val dnsCalls = AtomicInteger(0)
+        val attemptedHosts = mutableListOf<String>()
+        val observedProxies = mutableListOf<Proxy>()
+        val secondConnRef = AtomicReference<HttpURLConnection>()
+        val fakeNowMs = AtomicLong(1_000L)
+        val config = OnDeviceWebAndSearchTools.HttpRequestConfig(
+            resolveHost = {
+                dnsCalls.incrementAndGet()
+                arrayOf(
+                    InetAddress.getByName("2606:2800:220:1:248:1893:25c8:1946"),
+                    InetAddress.getByName("93.184.216.34"),
+                )
+            },
+            openConnection = { pinnedUrl, proxy ->
+                attemptedHosts.add(pinnedUrl.host)
+                observedProxies.add(proxy)
+                if (pinnedUrl.host.contains(':')) {
+                    fakeNowMs.addAndGet(200L)
+                    throw ConnectException("IPv6 unreachable")
+                }
+                val conn = URL(pinnedUrl.protocol, "127.0.0.1", server.localPort, pinnedUrl.file)
+                    .openConnection(Proxy.NO_PROXY) as HttpURLConnection
+                secondConnRef.set(conn)
+                conn
+            },
+            nowMs = { fakeNowMs.get() },
+        )
+
+        val (status, _, body) = OnDeviceWebAndSearchTools.readBoundedHttp(
+            rawUrl = "http://dualstack.example.test:8080/health",
+            timeoutMs = 4_000,
+            config = config,
+        )
+        serverThread.join(3_000)
+
+        assertEquals(200, status)
+        assertEquals("Dual-stack failover OK", body)
+        assertEquals(1, dnsCalls.get())
+        assertEquals(listOf("[2606:2800:220:1:248:1893:25c8:1946]", "93.184.216.34"), attemptedHosts)
+        assertEquals(listOf(Proxy.NO_PROXY, Proxy.NO_PROXY), observedProxies)
+        assertEquals("dualstack.example.test:8080", capturedHostHeader.get())
+        assertEquals(3_800, secondConnRef.get().connectTimeout)
+        assertEquals(3_800, secondConnRef.get().readTimeout)
+    }
+
+    @Test
+    fun readBoundedHttpRespectsUnifiedTimeoutBudgetAndCancelAcrossMultipleAddresses() {
+        // 1) Exhausting the unified timeout budget stops attempting remaining validated addresses
+        val fakeNowMs = AtomicLong(10_000L)
+        val timeoutAttempts = mutableListOf<String>()
+        val timeoutConfig = OnDeviceWebAndSearchTools.HttpRequestConfig(
+            resolveHost = {
+                arrayOf(
+                    InetAddress.getByName("93.184.216.34"),
+                    InetAddress.getByName("93.184.216.35"),
+                    InetAddress.getByName("93.184.216.36"),
+                )
+            },
+            openConnection = { pinnedUrl, _ ->
+                timeoutAttempts.add(pinnedUrl.host)
+                fakeNowMs.addAndGet(1_100L)
+                throw ConnectException("slow connect failure")
+            },
+            nowMs = { fakeNowMs.get() },
+        )
+        val timeoutFailure = runCatching {
+            OnDeviceWebAndSearchTools.readBoundedHttp(
+                rawUrl = "http://budget.example.test/",
+                timeoutMs = 1_000,
+                config = timeoutConfig,
+            )
+        }.exceptionOrNull()
+        assertTrue("Expected SocketTimeoutException when budget exhausted, got $timeoutFailure", timeoutFailure is SocketTimeoutException)
+        assertEquals(listOf("93.184.216.34"), timeoutAttempts)
+
+        // 2) Cancellation during first address failure stops before attempting the second address
+        val cancelled = AtomicBoolean(false)
+        val cancelAttempts = mutableListOf<String>()
+        val cancelDnsCalls = AtomicInteger(0)
+        val cancelConfig = OnDeviceWebAndSearchTools.HttpRequestConfig(
+            resolveHost = {
+                cancelDnsCalls.incrementAndGet()
+                arrayOf(
+                    InetAddress.getByName("93.184.216.34"),
+                    InetAddress.getByName("93.184.216.35"),
+                )
+            },
+            openConnection = { pinnedUrl, _ ->
+                cancelAttempts.add(pinnedUrl.host)
+                cancelled.set(true)
+                throw ConnectException("aborted during connect")
+            },
+        )
+        val (cancelStatus, _, cancelErr) = OnDeviceWebAndSearchTools.readBoundedHttp(
+            rawUrl = "http://cancel-multi.example.test/",
+            timeoutMs = 5_000,
+            isCancelled = { cancelled.get() },
+            config = cancelConfig,
+        )
+        assertEquals(-1, cancelStatus)
+        assertEquals("Request cancelled.", cancelErr)
+        assertEquals(1, cancelDnsCalls.get())
+        assertEquals(listOf("93.184.216.34"), cancelAttempts)
+    }
+
+    @Test
+    fun ipPinnedHttpsMultiAddressFailoverPreservesSniAndHostnameVerification() {
+        val tempDir = createTempDirectory("osmat-tls-multi-addr").toFile()
+        try {
+            val sslContext = createSelfSignedSslContext(tempDir, "multi.example.test")
+            val serverSocket = (sslContext.serverSocketFactory.createServerSocket(0, 4, InetAddress.getByName("127.0.0.1")) as SSLServerSocket)
+            val observedSniNames = mutableListOf<String?>()
+            val expectedConnections = 2
+            val serverDone = CountDownLatch(expectedConnections)
+            val serverThread = Thread {
+                serverSocket.use { srv ->
+                    repeat(expectedConnections) {
+                        runCatching {
+                            val sock = srv.accept() as SSLSocket
+                            sock.use { s ->
+                                s.startHandshake()
+                                val session = s.session as? ExtendedSSLSession
+                                val sni = session?.requestedServerNames
+                                    ?.filterIsInstance<SNIHostName>()
+                                    ?.firstOrNull()
+                                    ?.asciiName
+                                synchronized(observedSniNames) { observedSniNames.add(sni) }
+                                val reader = BufferedReader(InputStreamReader(s.inputStream, StandardCharsets.UTF_8))
+                                while (true) {
+                                    val line = reader.readLine() ?: break
+                                    if (line.isEmpty()) break
+                                }
+                                val body = "TLS Failover OK"
+                                val resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                                s.outputStream.write(resp.toByteArray(StandardCharsets.UTF_8))
+                                s.outputStream.flush()
+                            }
+                        }
+                        serverDone.countDown()
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            val attemptedHosts = mutableListOf<String>()
+            val config = OnDeviceWebAndSearchTools.HttpRequestConfig(
+                resolveHost = {
+                    arrayOf(
+                        InetAddress.getByName("93.184.216.34"),
+                        InetAddress.getByName("93.184.216.35"),
+                    )
+                },
+                openConnection = { pinnedUrl, proxy ->
+                    assertEquals(Proxy.NO_PROXY, proxy)
+                    attemptedHosts.add(pinnedUrl.host)
+                    if (pinnedUrl.host == "93.184.216.34") {
+                        throw ConnectException("primary edge unreachable")
+                    }
+                    URL("https", "127.0.0.1", serverSocket.localPort, pinnedUrl.file)
+                        .openConnection(Proxy.NO_PROXY) as HttpURLConnection
+                },
+                baseSslSocketFactory = { sslContext.socketFactory },
+                baseHostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier(),
+            )
+
+            // Matching hostname fails over from .34 to .35 and succeeds with SNI = multi.example.test
+            val (okStatus, _, okBody) = OnDeviceWebAndSearchTools.readBoundedHttp(
+                rawUrl = "https://multi.example.test/tls-failover",
+                timeoutMs = 5_000,
+                config = config,
+            )
+            assertEquals(200, okStatus)
+            assertEquals("TLS Failover OK", okBody)
+            assertEquals(listOf("93.184.216.34", "93.184.216.35"), attemptedHosts)
+
+            // Mismatched hostname still fails verification even after failing over to the second address
+            val mismatchResult = runCatching {
+                OnDeviceWebAndSearchTools.readBoundedHttp(
+                    rawUrl = "https://wrong.example.test/tls-failover-mismatch",
+                    timeoutMs = 5_000,
+                    config = config,
+                )
+            }
+            assertTrue("Expected mismatched certificate hostname to fail after failover", mismatchResult.isFailure)
+
+            serverDone.await(5, TimeUnit.SECONDS)
+            serverThread.join(3_000)
+            synchronized(observedSniNames) {
+                assertTrue("Expected server to observe SNI multi.example.test, got $observedSniNames", observedSniNames.contains("multi.example.test"))
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 
     @Test

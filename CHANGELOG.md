@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 加固 Android 端 `web_fetch` 与 `web_search` 的防 SSRF 与运行取消能力（`OnDeviceWebAndSearchTools.kt`、`OnDeviceAgentHelpers.kt`、`OnDeviceAgentRunner.kt`）：`validateSafePublicUrl` 保留并返回已校验的公网 `InetAddress` 列表，`readBoundedHttp` 强制通过 `Proxy.NO_PROXY` 直连已校验 IP（IPv6 自动加方括号）、保留原始 `Host` 请求头（含非默认端口）、对 HTTPS 注入自定义 `SSLSocketFactory` 透传原始域名 TLS SNI 并按原始域名校验服务端证书，且在每次重定向跳转前重新校验并固定目标 IP，阻断二次 DNS 重绑定与系统代理绕过；同时将 `isCancelled` 与 `runControl?.onAbortableConnection` 透传至 `executeWebFetch`/`executeWebSearch`，在建连后即时注册并在 `finally` 清理 `conn.disconnect()` 中止钩子，取消运行时毫秒级中断在途慢请求并跳过后续重定向，新增回归测试 `OnDeviceWebToolsSecurityAndAbortTest.kt`。
+- 加固 Android 端 `web_fetch` 与 `web_search` 的防 SSRF 与运行取消能力（`OnDeviceWebAndSearchTools.kt`、`OnDeviceAgentHelpers.kt`、`OnDeviceAgentRunner.kt`）：`validateSafePublicUrl` 保留并返回已校验的公网 `InetAddress` 列表，`readBoundedHttp` 在统一超时预算与取消检查内按顺序逐个尝试全部已校验公网 IP，强制通过 `Proxy.NO_PROXY` 直连（IPv6 自动加方括号）、保留原始 `Host` 请求头（含非默认端口）、对 HTTPS 注入自定义 `SSLSocketFactory` 透传原始域名 TLS SNI 并按原始域名校验服务端证书，且在每次重定向跳转前重新校验并固定目标 IP，阻断二次 DNS 重绑定与系统代理绕过且不回退到未验证 DNS；同时将 `isCancelled` 与 `runControl?.onAbortableConnection` 透传至 `executeWebFetch`/`executeWebSearch`，在建连后即时注册并在 `finally` 清理 `conn.disconnect()` 中止钩子，取消运行时毫秒级中断在途慢请求并跳过后续重定向，新增回归测试 `OnDeviceWebToolsSecurityAndAbortTest.kt`。
 - **整合并修复 7 个遗留 PR（#541、#555、#496、#503、#561、#420、#483）**：
   - 数据库损坏恢复后，未导入过的旧会话文件 `product-sessions.json` 不再在后续启动时被删除（`product-sqlite.ts` 以 `skipped` 标记区分"跳过"与"已迁移"）。
   - Android 仅在主密钥永久失效或损坏时重建密钥并清空密文；密钥库临时故障保留已存凭据。

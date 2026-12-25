@@ -14,6 +14,7 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.Proxy
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URL
 import java.net.URLDecoder
@@ -50,6 +51,7 @@ internal object OnDeviceWebAndSearchTools {
         val openConnection: (URL, Proxy) -> HttpURLConnection = { url, proxy -> url.openConnection(proxy) as HttpURLConnection },
         val baseSslSocketFactory: () -> SSLSocketFactory = { SSLSocketFactory.getDefault() as SSLSocketFactory },
         val baseHostnameVerifier: HostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier(),
+        val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
     )
 
     private const val MAX_FETCH_RAW_BYTES = 512 * 1024
@@ -246,6 +248,7 @@ internal object OnDeviceWebAndSearchTools {
         onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
         config: HttpRequestConfig = DEFAULT_HTTP_CONFIG,
     ): Triple<Int, String, String> {
+        val deadlineMs = config.nowMs() + timeoutMs.coerceAtLeast(1).toLong()
         var current = rawUrl
         for (hop in 0..MAX_REDIRECTS) {
             if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled)) {
@@ -256,72 +259,112 @@ internal object OnDeviceWebAndSearchTools {
             if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled)) {
                 return Triple(-1, "", CANCELLED_ERROR)
             }
-            val pinnedUrl = buildPinnedUrl(validated.uri, validated.addresses.first())
-            val conn = config.openConnection(pinnedUrl, Proxy.NO_PROXY).apply {
-                requestMethod = "GET"
-                instanceFollowRedirects = false
-                connectTimeout = timeoutMs
-                readTimeout = timeoutMs
-                setRequestProperty("Host", formatHostHeader(validated.uri))
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) Osmat/${LoopbackControlServer.SERVER_VERSION}")
-                setRequestProperty("Accept", "text/html,application/json,text/plain;q=0.9,*/*;q=0.8")
-                if (this is HttpsURLConnection) {
-                    sslSocketFactory = createSniPinnedSslSocketFactory(validated.host, config.baseSslSocketFactory())
-                    hostnameVerifier = HostnameVerifier { _, session ->
-                        verifyPinnedHostname(validated.host, session, config.baseHostnameVerifier)
-                    }
-                }
-            }
-            val abortedByHook = AtomicBoolean(false)
-            try {
-                if (!AgentHubHttpCancelSupport.registerAbortableConnection(conn, isCancelled, onAbortableConnection, abortedByHook) ||
-                    AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)
-                ) {
+            val candidates = validated.addresses.distinct()
+            var nextRedirectUrl: String? = null
+            var lastConnectError: IOException? = null
+            for ((index, address) in candidates.withIndex()) {
+                if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled)) {
                     return Triple(-1, "", CANCELLED_ERROR)
                 }
-                val code = conn.responseCode
-                if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
-                    return Triple(-1, "", CANCELLED_ERROR)
-                }
-                if (code in 300..399) {
-                    val loc = conn.getHeaderField("Location")?.trim().orEmpty()
-                    if (loc.isEmpty() || hop >= MAX_REDIRECTS) {
-                        return Triple(code, "", "Redirect limit exceeded or missing Location header.")
-                    }
-                    current = validated.uri.resolve(loc).toString()
-                    continue
-                }
-                val contentType = conn.contentType.orEmpty()
-                val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
-                val baos = ByteArrayOutputStream(8192)
-                if (stream != null) {
-                    val buf = ByteArray(8192)
-                    var total = 0
-                    stream.use { ins ->
-                        while (total < MAX_FETCH_RAW_BYTES) {
-                            if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
-                                return Triple(-1, "", CANCELLED_ERROR)
-                            }
-                            val n = ins.read(buf, 0, minOf(buf.size, MAX_FETCH_RAW_BYTES - total))
-                            if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
-                                return Triple(-1, "", CANCELLED_ERROR)
-                            }
-                            if (n <= 0) break
-                            baos.write(buf, 0, n)
-                            total += n
+                val remainingMs = deadlineMs - config.nowMs()
+                if (remainingMs <= 0L) {
+                    throw if (lastConnectError is SocketTimeoutException) {
+                        lastConnectError
+                    } else {
+                        SocketTimeoutException("Timed out connecting to ${validated.host}.").apply {
+                            if (lastConnectError != null) initCause(lastConnectError)
                         }
                     }
                 }
-                return Triple(code, contentType, baos.toString(StandardCharsets.UTF_8.name()))
-            } catch (ex: IOException) {
-                if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
-                    return Triple(-1, "", CANCELLED_ERROR)
+                val remainingAttempts = candidates.size - index
+                val attemptConnectTimeoutMs = (remainingMs / remainingAttempts)
+                    .coerceIn(1L, Int.MAX_VALUE.toLong())
+                    .toInt()
+                val attemptReadTimeoutMs = remainingMs
+                    .coerceIn(1L, Int.MAX_VALUE.toLong())
+                    .toInt()
+                val pinnedUrl = buildPinnedUrl(validated.uri, address)
+                val abortedByHook = AtomicBoolean(false)
+                var conn: HttpURLConnection? = null
+                var abortHookRegistered = false
+                var responseReceived = false
+                try {
+                    conn = config.openConnection(pinnedUrl, Proxy.NO_PROXY).apply {
+                        requestMethod = "GET"
+                        instanceFollowRedirects = false
+                        connectTimeout = attemptConnectTimeoutMs
+                        readTimeout = attemptReadTimeoutMs
+                        setRequestProperty("Host", formatHostHeader(validated.uri))
+                        setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) Osmat/${LoopbackControlServer.SERVER_VERSION}")
+                        setRequestProperty("Accept", "text/html,application/json,text/plain;q=0.9,*/*;q=0.8")
+                        if (this is HttpsURLConnection) {
+                            sslSocketFactory = createSniPinnedSslSocketFactory(validated.host, config.baseSslSocketFactory())
+                            hostnameVerifier = HostnameVerifier { _, session ->
+                                verifyPinnedHostname(validated.host, session, config.baseHostnameVerifier)
+                            }
+                        }
+                    }
+                    abortHookRegistered = true
+                    if (!AgentHubHttpCancelSupport.registerAbortableConnection(conn, isCancelled, onAbortableConnection, abortedByHook) ||
+                        AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)
+                    ) {
+                        return Triple(-1, "", CANCELLED_ERROR)
+                    }
+                    val code = conn.responseCode
+                    responseReceived = true
+                    if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
+                        return Triple(-1, "", CANCELLED_ERROR)
+                    }
+                    if (code in 300..399) {
+                        val loc = conn.getHeaderField("Location")?.trim().orEmpty()
+                        if (loc.isEmpty() || hop >= MAX_REDIRECTS) {
+                            return Triple(code, "", "Redirect limit exceeded or missing Location header.")
+                        }
+                        nextRedirectUrl = validated.uri.resolve(loc).toString()
+                        break
+                    }
+                    val contentType = conn.contentType.orEmpty()
+                    val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+                    val baos = ByteArrayOutputStream(8192)
+                    if (stream != null) {
+                        val buf = ByteArray(8192)
+                        var total = 0
+                        stream.use { ins ->
+                            while (total < MAX_FETCH_RAW_BYTES) {
+                                if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
+                                    return Triple(-1, "", CANCELLED_ERROR)
+                                }
+                                val n = ins.read(buf, 0, minOf(buf.size, MAX_FETCH_RAW_BYTES - total))
+                                if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
+                                    return Triple(-1, "", CANCELLED_ERROR)
+                                }
+                                if (n <= 0) break
+                                baos.write(buf, 0, n)
+                                total += n
+                            }
+                        }
+                    }
+                    return Triple(code, contentType, baos.toString(StandardCharsets.UTF_8.name()))
+                } catch (ex: IOException) {
+                    if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
+                        return Triple(-1, "", CANCELLED_ERROR)
+                    }
+                    if (responseReceived || index >= candidates.lastIndex) {
+                        throw ex
+                    }
+                    lastConnectError = ex
+                } finally {
+                    if (abortHookRegistered) {
+                        AgentHubHttpCancelSupport.clearAbortableConnection(onAbortableConnection)
+                    }
+                    runCatching { conn?.disconnect() }
                 }
-                throw ex
-            } finally {
-                AgentHubHttpCancelSupport.clearAbortableConnection(onAbortableConnection)
-                runCatching { conn.disconnect() }
             }
+            if (nextRedirectUrl != null) {
+                current = nextRedirectUrl
+                continue
+            }
+            throw lastConnectError ?: IOException("Failed to connect to ${validated.host}.")
         }
         return Triple(-1, "", "Too many redirects.")
     }
