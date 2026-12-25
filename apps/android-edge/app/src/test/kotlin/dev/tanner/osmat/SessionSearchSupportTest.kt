@@ -438,6 +438,19 @@ class SessionSearchSupportTest {
         assertEquals(null, SessionStoreSupport.resolveSearchEntryId(record, messages.size))
     }
 
+    @Test
+    fun extractSearchSnippetHandlesExtremeMaxLenWithoutOverflow() {
+        val raw = "  alpha   beta\n\tgamma  "
+        assertEquals(
+            "alpha beta gamma",
+            SessionSearchSupport.extractSearchSnippet(raw, "beta", maxLen = Int.MAX_VALUE),
+        )
+        assertEquals(
+            "alpha beta gamma",
+            SessionSearchSupport.extractSearchSnippet(raw, "missing", maxLen = Int.MAX_VALUE),
+        )
+    }
+
     private fun assertNoUnpairedSurrogates(text: String) {
         var i = 0
         while (i < text.length) {
