@@ -350,6 +350,26 @@ describe('AgentHubRunnerSidecarCard offline badge and gateway re-bind', () => {
     hookHarness.reset();
   });
 
+  const findButtons = (node: unknown, out: Array<{ props: Record<string, unknown> }> = []) => {
+    if (!node || typeof node !== 'object') return out;
+    if (Array.isArray(node)) {
+      for (const item of node) findButtons(item, out);
+      return out;
+    }
+    const el = node as { type?: unknown; props?: Record<string, unknown> };
+    if (el.type === 'button' && el.props) out.push({ props: el.props });
+    if (el.props?.children) findButtons(el.props.children, out);
+    return out;
+  };
+  const extractText = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map(extractText).join('');
+    if (node && typeof node === 'object' && 'props' in node) {
+      return extractText((node as { props?: { children?: unknown } }).props?.children);
+    }
+    return '';
+  };
+
   it('renders rebind button with forceRebind: true for same-gateway offline runner and refreshes on agentHubAuthFingerprint/agentHubBaseUrl changes', async () => {
     hookHarness.reset();
     const offlineRunner = makeStatus({
@@ -389,26 +409,6 @@ describe('AgentHubRunnerSidecarCard offline badge and gateway re-bind', () => {
         },
       }) as unknown as OsmatProductStore;
 
-    const findButtons = (node: unknown, out: Array<{ props: Record<string, unknown> }> = []) => {
-      if (!node || typeof node !== 'object') return out;
-      if (Array.isArray(node)) {
-        for (const item of node) findButtons(item, out);
-        return out;
-      }
-      const el = node as { type?: unknown; props?: Record<string, unknown> };
-      if (el.type === 'button' && el.props) out.push({ props: el.props });
-      if (el.props?.children) findButtons(el.props.children, out);
-      return out;
-    };
-    const extractText = (node: unknown): string => {
-      if (typeof node === 'string' || typeof node === 'number') return String(node);
-      if (Array.isArray(node)) return node.map(extractText).join('');
-      if (node && typeof node === 'object' && 'props' in node) {
-        return extractText((node as { props?: { children?: unknown } }).props?.children);
-      }
-      return '';
-    };
-
     // Initial mount loads status
     hookHarness.beginRender();
     AgentHubRunnerSidecarCard({ store: makeStore('fp-account-a', 'https://hub.example.test') });
@@ -444,6 +444,69 @@ describe('AgentHubRunnerSidecarCard offline badge and gateway re-bind', () => {
     await new Promise((r) => setTimeout(r, 0));
     const statusCountAfterUrl = fetchMock.mock.calls.filter(([u]) => String(u).includes('/v1/desktop/osmat-runner/status')).length;
     expect(statusCountAfterUrl).toBe(statusCountAfterFp + 1);
+  });
+
+  it('keeps Stop Managed Runner button visible for hung managed child even with autoStartWithOsmat=false', async () => {
+    hookHarness.reset();
+    const hungManaged = makeStatus({
+      state: 'stopped',
+      running: false,
+      managedByOsmat: true,
+      autoStartWithOsmat: false,
+      pid: 42001,
+      lastError: 'osmat-runner 进程存活但本地 HTTP 状态接口无响应',
+    });
+    const afterStop = makeStatus({
+      state: 'stopped',
+      running: false,
+      managedByOsmat: false,
+      autoStartWithOsmat: false,
+      pid: null,
+      lastError: null,
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/v1/desktop/osmat-runner/status')) {
+        return new Response(JSON.stringify({ ok: true, runner: hungManaged }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/v1/desktop/osmat-runner/stop')) {
+        return new Response(JSON.stringify({ ok: true, status: afterStop, message: 'stopped' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url} (${init?.method ?? 'GET'})`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = {
+      connectionMode: 'server-hub',
+      hostCapabilities: { platform: 'linux' },
+      selectedWorkspacePath: '',
+      pushToast: vi.fn(),
+      settings: {
+        hasAgentHubAuth: true,
+        agentHubAuthFingerprint: 'fp-hung',
+        agentHubBaseUrl: 'https://hub.example.test',
+      },
+    } as unknown as OsmatProductStore;
+
+    hookHarness.beginRender();
+    AgentHubRunnerSidecarCard({ store });
+    hookHarness.flushEffect();
+    await new Promise((r) => setTimeout(r, 0));
+
+    hookHarness.beginRender();
+    const tree = AgentHubRunnerSidecarCard({ store });
+    hookHarness.flushEffect();
+    const buttons = findButtons(tree);
+    const stopBtn = buttons.find((b) => extractText(b.props.children).includes('停止托管 Runner'));
+    expect(stopBtn).toBeDefined();
+    await (stopBtn!.props.onClick as () => Promise<void>)();
+    expect(fetchMock.mock.calls.some(([u]) => String(u).includes('/v1/desktop/osmat-runner/stop'))).toBe(true);
   });
 });
 
