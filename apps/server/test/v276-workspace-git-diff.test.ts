@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -248,5 +248,132 @@ describe('collectWorkspaceGitDiff', () => {
     expect(smallRes.ok).toBe(true);
     expect(smallRes.files).toHaveLength(1);
     expect(smallRes.truncated).toBe(false);
+  });
+
+  it('returns HTTP 403 forbidden_path for out-of-root subPath traversal while keeping HTTP 200 empty for in-root missing or non-dir paths', async () => {
+    const root = makeTempDir();
+    const dataDir = join(root, 'data');
+    const wsDir = join(root, 'ws');
+    const outsideDir = join(root, 'outside');
+    mkdirSync(wsDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(join(wsDir, 'plain.txt'), 'hello\n', 'utf8');
+    writeFileSync(join(outsideDir, 'secret.txt'), 'nope\n', 'utf8');
+    symlinkSync(outsideDir, join(wsDir, 'escape-link'), 'dir');
+
+    const srv = createOsmatServer({ dataDir, workspaceDir: wsDir, port: 0, skipAdbProbe: true });
+    servers.push(srv);
+    const { url } = await srv.start(0);
+
+    for (const badSubPath of ['../../etc', '../outside', '../../nonexistent-dir', 'escape-link']) {
+      const resp = await fetch(
+        `${url}/v1/workspaces/files?workspacePath=${encodeURIComponent(wsDir)}&subPath=${encodeURIComponent(badSubPath)}`,
+      );
+      expect(resp.status).toBe(403);
+      const body = await resp.json() as { ok: boolean; error?: string; files: unknown[] };
+      expect(body.ok).toBe(false);
+      expect(body.error).toBe('forbidden_path');
+      expect(body.files).toEqual([]);
+    }
+
+    for (const okEmptySubPath of ['missing-sub', 'plain.txt']) {
+      const resp = await fetch(
+        `${url}/v1/workspaces/files?workspacePath=${encodeURIComponent(wsDir)}&subPath=${encodeURIComponent(okEmptySubPath)}`,
+      );
+      expect(resp.status).toBe(200);
+      const body = await resp.json() as { ok: boolean; files: unknown[]; truncated: boolean };
+      expect(body.ok).toBe(true);
+      expect(body.files).toEqual([]);
+      expect(body.truncated).toBe(false);
+    }
+  });
+
+  it('preserves logical paths and keeps recursive symlink listing strictly inside subPath', async () => {
+    const root = makeTempDir();
+    const dataDir = join(root, 'data');
+    const wsDir = join(root, 'ws');
+    const subDir = join(wsDir, 'sub');
+    const nestedDir = join(subDir, 'nested');
+    mkdirSync(nestedDir, { recursive: true });
+    mkdirSync(join(wsDir, '.git'), { recursive: true });
+    writeFileSync(join(wsDir, 'root.txt'), 'root\n', 'utf8');
+    writeFileSync(join(wsDir, '.env'), 'SECRET=1\n', 'utf8');
+    writeFileSync(join(nestedDir, 'inside.txt'), 'inside\n', 'utf8');
+    symlinkSync('.', join(subDir, 'self-link'), 'dir');
+    symlinkSync('..', join(subDir, 'root-link'), 'dir');
+    symlinkSync('../root.txt', join(subDir, 'alias.txt'), 'file');
+    symlinkSync('../.git', join(subDir, 'git-link'), 'dir');
+
+    const srv = createOsmatServer({ dataDir, workspaceDir: wsDir, port: 0, skipAdbProbe: true });
+    servers.push(srv);
+    const { url } = await srv.start(0);
+
+    const resp = await fetch(
+      `${url}/v1/workspaces/files?workspacePath=${encodeURIComponent(wsDir)}&subPath=sub&recursive=1`,
+    );
+    expect(resp.status).toBe(200);
+    const body = await resp.json() as { ok: boolean; files: Array<{ path: string; name: string; isDir: boolean }> };
+    expect(body.ok).toBe(true);
+
+    const paths = body.files.map((f) => f.path);
+    expect(paths).toContain('sub/nested');
+    expect(paths).toContain('sub/nested/inside.txt');
+    expect(paths).toContain('sub/self-link');
+    expect(paths).toContain('sub/root-link');
+    expect(paths).toContain('sub/alias.txt');
+    expect(paths).not.toContain('sub/git-link');
+    expect(paths).not.toContain('root.txt');
+    expect(paths.some((p) => p.startsWith('/'))).toBe(false);
+    expect(paths.some((p) => p.includes('.env'))).toBe(false);
+    expect(paths.some((p) => p.startsWith('sub/root-link/'))).toBe(false);
+    expect(paths.some((p) => p.startsWith('sub/self-link/'))).toBe(false);
+  });
+
+  it('emits full combined diff for AM files in an unborn-HEAD repository', async () => {
+    const dir = makeTempDir();
+    initGitRepo(dir);
+
+    writeFileSync(join(dir, 'am.ts'), 'const a = 1;\nconst b = 2;\n', 'utf8');
+    execFileSync('git', ['add', 'am.ts'], { cwd: dir, windowsHide: true });
+    writeFileSync(join(dir, 'am.ts'), 'const a = 1;\nconst b = 2;\nconst c = 3;\n', 'utf8');
+
+    const res = await collectWorkspaceGitDiff(dir);
+    expect(res.ok).toBe(true);
+    expect(res.isGitRepo).toBe(true);
+    const am = res.files.find((f) => f.filePath === 'am.ts');
+    expect(am).toMatchObject({ status: 'added', added: 3, removed: 0 });
+    expect(am?.patch).toContain('+const a = 1;');
+    expect(am?.patch).toContain('+const b = 2;');
+    expect(am?.patch).toContain('+const c = 3;');
+  });
+
+  it('parses binary filenames containing " and " without emitting phantom entries', async () => {
+    const dir = makeTempDir();
+    initGitRepo(dir);
+
+    writeFileSync(join(dir, 'foo and bar.bin'), Buffer.from([0x00, 0x01, 0x02, 0x03]));
+    execFileSync('git', ['add', '.'], { cwd: dir, windowsHide: true });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, windowsHide: true });
+
+    writeFileSync(join(dir, 'foo and bar.bin'), Buffer.from([0x00, 0x01, 0x02, 0x04, 0x05]));
+
+    const res = await collectWorkspaceGitDiff(dir);
+    expect(res.files).toHaveLength(1);
+    expect(res.files[0]).toMatchObject({ filePath: 'foo and bar.bin', status: 'modified', added: 0, removed: 0 });
+    expect(res.files[0]?.patch).toContain('(binary file)');
+    expect(res.files.some((f) => f.filePath === 'bar.bin')).toBe(false);
+  });
+
+  it('sets truncated=true when an untracked file exceeds the 320-line patch limit', async () => {
+    const dir = makeTempDir();
+    initGitRepo(dir);
+
+    const lines = Array.from({ length: 400 }, (_, i) => `line-${i + 1}`).join('\n') + '\n';
+    writeFileSync(join(dir, 'long-untracked.txt'), lines, 'utf8');
+
+    const res = await collectWorkspaceGitDiff(dir);
+    const entry = res.files.find((f) => f.filePath === 'long-untracked.txt');
+    expect(entry).toMatchObject({ status: 'untracked', added: 400, removed: 0, truncated: true });
+    expect(entry?.patch.endsWith('\n... (diff patch truncated)')).toBe(true);
   });
 });

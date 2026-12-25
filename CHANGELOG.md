@@ -98,6 +98,8 @@
 
 - 修复 `ContextReviewPanel` 对远端 AgentHub Runner（`localDirect` 未置 `true`）及非 `server-hub` 连接模式放行本地 Git 工作区检查（`/v1/workspaces/diff`）的越界问题；新增共享模块 `apps/web/src/lib/reviewPanelHelpers.ts`，按 `toolCallId`/`parentId`/`${id}_res` 配对原生会话 `tool_call` 与 `tool_result`、过滤 `isError`/`failed`/`blocked`/`running` 状态、统一 `./` 路径去重并复用 `WeakMap` 缓存，同时对齐 `OsmatContextSidebar` 审查计数徽章与审查面板数量。
 
+- **工作区文件列举与 Git Diff 边界加固**：`listWorkspaceFiles` 对越界 `subPath`（含词法 `..` 与逃逸软链）返回 `forbidden_path`（HTTP 403），仅对工作区内不存在或非目录路径保留 HTTP 200 空列表；软链条目保留逻辑路径并校验目标安全边界，递归列举严格限定在 `subPath` 目录内且防自指/父指循环。`workspace-git-diff` 对无提交（unborn HEAD）仓库改用 Git 空树 `4b825dc642cb6eb9a060e54bf8d69288fbee4904` 对比并支持非 SHA-1 无覆写回退及溢出强制逐文件回退，修复含 `" and "` 的二进制文件名被误拆产生幽灵条目的问题，并补齐超 320 行未跟踪文件的 `truncated: true` 标记。
+
 ### 2026-12-25 · 审查整合批次（Batch 9，共 65 项）
 
 - **服务端、隔离浏览器与 ACP 加固（`#402`、`#436`、`#440`、`#441`、`#445`、`#448`、`#451`、`#452`、`#454`、`#455`、`#456`、`#457`、`#459`、`#477`、`#478`、`#490`、`#498`、`#501`、`#517`、`#534`、`#537`）**：新增隔离浏览器等待/下拉/前进后退/弹窗/路径守卫上传；设置页补齐本地 MCP 服务直接增删启停；修复工作树锁文件 CRLF/LF 归一化、Dovet 凭据源站持久化与本地令牌鉴权、损坏 `state.json` 保留与去重备份、FTS5 中文短语分词、ACP 私有记忆白名单重建与图片附件转发、活跃分支导出投影、多协议工具调用回放、编辑后 TS 语法检查与长任务提示词缓存冻结。
