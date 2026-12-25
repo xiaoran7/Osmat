@@ -118,12 +118,13 @@ pub fn set_theme_preference_only(dark: bool) {
     IS_DARK.store(dark, Ordering::Relaxed);
 }
 
-/// Updates in-memory theme state atomically under `theme_sync_state()` and returns
-/// `(resolved_dark, Some((gen, persisted)))` only when `(mode, dark)` changed.
+/// Updates in-memory theme state atomically under `theme_sync_state()` and always returns
+/// `(resolved_dark, current_gen, pending_persist)`, where `pending_persist` is `Some` only
+/// when `(mode, dark)` changed.
 pub fn record_theme_preference(
     dark: bool,
     mode: Option<&str>,
-) -> (bool, Option<(u64, PersistedWindowTheme)>) {
+) -> (bool, u64, Option<PersistedWindowTheme>) {
     let resolved_mode = WindowThemeMode::parse_optional(mode, dark);
     let resolved_dark = match resolved_mode {
         WindowThemeMode::Light => false,
@@ -137,11 +138,28 @@ pub fn record_theme_preference(
     let mut state = theme_sync_state().lock().unwrap_or_else(|e| e.into_inner());
     IS_DARK.store(resolved_dark, Ordering::Relaxed);
     if state.latest == Some(next) {
-        return (resolved_dark, None);
+        return (resolved_dark, state.gen, None);
     }
     state.latest = Some(next);
     state.gen = state.gen.saturating_add(1);
-    (resolved_dark, Some((state.gen, next)))
+    (resolved_dark, state.gen, Some(next))
+}
+
+/// Runs `apply` only if `gen` still matches the latest recorded theme generation.
+/// Returns `true` when `apply` ran and `false` when skipped as stale.
+pub fn run_if_latest_theme_gen<F>(gen: u64, apply: F) -> bool
+where
+    F: FnOnce(),
+{
+    let current_gen = theme_sync_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .gen;
+    if current_gen != gen {
+        return false;
+    }
+    apply();
+    true
 }
 
 pub fn load_persisted_window_theme_from(base_dir: &Path) -> Option<PersistedWindowTheme> {
@@ -340,26 +358,28 @@ pub fn init_theme_preference() -> bool {
 
 #[tauri::command]
 pub async fn osmat_set_window_theme(app: AppHandle, dark: bool, mode: Option<String>) -> bool {
-    let (resolved_dark, pending_persist) = record_theme_preference(dark, mode.as_deref());
+    let (resolved_dark, gen, pending_persist) = record_theme_preference(dark, mode.as_deref());
     let window_ok = if app.get_webview_window("main").is_some() {
         let (r, g, b, a) = initial_window_bg_rgba(resolved_dark);
         let handle = app.clone();
         app.run_on_main_thread(move || {
-            if let Some(live_win) = handle.get_webview_window("main") {
-                if let Ok(hwnd) = live_win.hwnd() {
-                    let _ = crate::win32_shell::set_window_dark_theme_raw(
-                        hwnd.0 as usize,
-                        resolved_dark,
-                    );
+            run_if_latest_theme_gen(gen, || {
+                if let Some(live_win) = handle.get_webview_window("main") {
+                    if let Ok(hwnd) = live_win.hwnd() {
+                        let _ = crate::win32_shell::set_window_dark_theme_raw(
+                            hwnd.0 as usize,
+                            resolved_dark,
+                        );
+                    }
+                    let _ = live_win.set_background_color(Some(Color(r, g, b, a)));
                 }
-                let _ = live_win.set_background_color(Some(Color(r, g, b, a)));
-            }
+            });
         })
         .is_ok()
     } else {
         false
     };
-    let persist_ok = if let Some((gen, persisted)) = pending_persist {
+    let persist_ok = if let Some(persisted) = pending_persist {
         tauri::async_runtime::spawn_blocking(move || persist_window_theme_if_latest(gen, persisted))
             .await
             .unwrap_or(false)
@@ -504,9 +524,10 @@ mod tests {
         assert!(init_theme_preference_from_with(&dir, || Some(true)));
         assert!(is_dark_theme_enabled());
 
-        // Redundant sync with identical (system, true) skips persistence.
-        let (resolved_dark, pending) = record_theme_preference(true, Some("system"));
+        // Redundant sync with identical (system, true) skips persistence but returns active gen.
+        let (resolved_dark, dup_gen, pending) = record_theme_preference(true, Some("system"));
         assert!(resolved_dark);
+        assert_eq!(dup_gen, 0);
         assert!(pending.is_none());
 
         // OS switches to light before tray reopen; repeated init re-probes and updates IS_DARK.
@@ -514,9 +535,9 @@ mod tests {
         assert!(!is_dark_theme_enabled());
 
         // Syncing the new (system, false) schedules a write because state still holds (system, true).
-        let (resolved_dark, pending) = record_theme_preference(false, Some("system"));
+        let (resolved_dark, gen, pending) = record_theme_preference(false, Some("system"));
         assert!(!resolved_dark);
-        let (gen, next_theme) = pending.expect("should schedule write for updated system dark");
+        let next_theme = pending.expect("should schedule write for updated system dark");
         assert_eq!(
             next_theme,
             PersistedWindowTheme {
@@ -532,9 +553,9 @@ mod tests {
         assert!(is_dark_theme_enabled());
 
         // Optional mode defaults to explicit light/dark for legacy callers.
-        let (resolved_dark, pending) = record_theme_preference(true, None);
+        let (resolved_dark, _gen, pending) = record_theme_preference(true, None);
         assert!(resolved_dark);
-        let (_, explicit_dark) = pending.expect("legacy caller should persist explicit dark");
+        let explicit_dark = pending.expect("legacy caller should persist explicit dark");
         assert_eq!(
             explicit_dark,
             PersistedWindowTheme {
@@ -560,16 +581,17 @@ mod tests {
         assert!(!init_theme_preference_from_with(&dir, || Some(false)));
 
         // Runtime switches to dark, but async persistence has not flushed to disk yet.
-        let (resolved_dark, pending) = record_theme_preference(true, Some("dark"));
+        let (resolved_dark, gen, pending) = record_theme_preference(true, Some("dark"));
         assert!(resolved_dark);
-        let (gen, pending_dark) = pending.expect("should schedule dark write");
+        let pending_dark = pending.expect("should schedule dark write");
 
         // Re-running init while disk still has Light must preserve in-memory Dark.
         assert!(init_theme_preference_from_with(&dir, || Some(false)));
         assert!(is_dark_theme_enabled());
 
         // Redundant sync with Dark still skips write because in-memory state was not clobbered.
-        let (_, dup) = record_theme_preference(true, Some("dark"));
+        let (_, dup_gen, dup) = record_theme_preference(true, Some("dark"));
+        assert_eq!(dup_gen, gen);
         assert!(dup.is_none());
 
         // Pending write now flushes cleanly.
@@ -585,10 +607,10 @@ mod tests {
         let dir = unique_test_dir("gen-order");
         let _ = fs::remove_dir_all(&dir);
 
-        let (_, pending1) = record_theme_preference(true, Some("dark"));
-        let (gen1, dark1) = pending1.expect("first dark");
-        let (_, pending2) = record_theme_preference(false, Some("light"));
-        let (gen2, light2) = pending2.expect("second light");
+        let (_, gen1, pending1) = record_theme_preference(true, Some("dark"));
+        let dark1 = pending1.expect("first dark");
+        let (_, gen2, pending2) = record_theme_preference(false, Some("light"));
+        let light2 = pending2.expect("second light");
         assert!(gen2 > gen1);
 
         // Stale gen1 must not write over newer gen2.
@@ -601,8 +623,8 @@ mod tests {
 
         // Transition back to Dark (gen3) with same value as gen1; a failed write for stale gen1
         // or a write to a non-directory path for gen3 only clears state when gen matches.
-        let (_, pending3) = record_theme_preference(true, Some("dark"));
-        let (gen3, dark3) = pending3.expect("third dark");
+        let (_, gen3, pending3) = record_theme_preference(true, Some("dark"));
+        let dark3 = pending3.expect("third dark");
         assert!(gen3 > gen2);
 
         // Failing write on current gen3 (blocking path is a regular file) resets latest so retry works.
@@ -614,11 +636,95 @@ mod tests {
             gen3,
             dark3
         ));
-        let (_, retry) = record_theme_preference(true, Some("dark"));
-        let (gen4, dark4) = retry.expect("failed latest write should allow retry");
+        let (_, gen4, retry) = record_theme_preference(true, Some("dark"));
+        let dark4 = retry.expect("failed latest write should allow retry");
         assert!(gen4 > gen3);
         assert!(persist_window_theme_to_if_latest(&dir, gen4, dark4));
         assert_eq!(load_persisted_window_theme_from(&dir), Some(dark4));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_theme_gen_skips_ui_callback_while_latest_gen_executes() {
+        let _serial = test_state_lock();
+
+        let (dark1, gen1, pending1) = record_theme_preference(true, Some("dark"));
+        assert!(dark1);
+        assert!(pending1.is_some());
+
+        let (dark2, gen2, pending2) = record_theme_preference(false, Some("light"));
+        assert!(!dark2);
+        assert!(pending2.is_some());
+        assert!(gen2 > gen1);
+
+        // Out-of-order stale gen1 UI callback must be skipped and must not revert IS_DARK.
+        let mut applied: Vec<bool> = Vec::new();
+        let ran_stale_before = run_if_latest_theme_gen(gen1, || {
+            set_theme_preference_only(dark1);
+            applied.push(dark1);
+        });
+        assert!(!ran_stale_before);
+        assert!(applied.is_empty());
+        assert!(!is_dark_theme_enabled());
+
+        // Latest gen2 UI callback runs normally.
+        let ran_latest = run_if_latest_theme_gen(gen2, || {
+            set_theme_preference_only(dark2);
+            applied.push(dark2);
+        });
+        assert!(ran_latest);
+        assert_eq!(applied, vec![false]);
+        assert!(!is_dark_theme_enabled());
+
+        // Even if stale gen1 arrives after gen2 finished, it still skips without reverting state.
+        let ran_stale_after = run_if_latest_theme_gen(gen1, || {
+            set_theme_preference_only(dark1);
+            applied.push(dark1);
+        });
+        assert!(!ran_stale_after);
+        assert_eq!(applied, vec![false]);
+        assert!(!is_dark_theme_enabled());
+    }
+
+    #[test]
+    fn unchanged_preference_returns_active_gen_for_ui_sync_without_disk_write() {
+        let _serial = test_state_lock();
+        let dir = unique_test_dir("unchanged-gen");
+        let _ = fs::remove_dir_all(&dir);
+
+        let disk_light = PersistedWindowTheme {
+            mode: WindowThemeMode::Light,
+            dark: false,
+        };
+        assert!(save_persisted_window_theme_to(&dir, disk_light));
+        assert!(!init_theme_preference_from_with(&dir, || Some(false)));
+
+        // Unchanged initial sync keeps gen == 0, skips disk write, and still permits UI sync.
+        let (resolved_dark, init_gen, pending) = record_theme_preference(false, Some("light"));
+        assert!(!resolved_dark);
+        assert_eq!(init_gen, 0);
+        assert!(pending.is_none());
+        let mut ui_runs = 0usize;
+        assert!(run_if_latest_theme_gen(init_gen, || ui_runs += 1));
+        assert_eq!(ui_runs, 1);
+
+        // Advance to Dark (gen1), then repeat Dark: returns active gen1 with no pending write.
+        let (_, gen1, pending1) = record_theme_preference(true, Some("dark"));
+        assert!(pending1.is_some());
+        assert!(gen1 > init_gen);
+
+        // Earlier init_gen is now stale.
+        assert!(!run_if_latest_theme_gen(init_gen, || ui_runs += 1));
+        assert_eq!(ui_runs, 1);
+
+        // Repeated Dark returns active gen1 without scheduling disk persistence, and UI sync runs.
+        let (dup_dark, dup_gen, dup_pending) = record_theme_preference(true, Some("dark"));
+        assert!(dup_dark);
+        assert_eq!(dup_gen, gen1);
+        assert!(dup_pending.is_none());
+        assert!(run_if_latest_theme_gen(dup_gen, || ui_runs += 1));
+        assert_eq!(ui_runs, 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { buildAcpBridgeRedactionSnippet } from './acp-memory-redaction.js';
-import { buildAcpBridgePromptSnippet } from './acp-session-helpers.js';
+import { buildAcpBridgeHistoryFilterSnippet, buildAcpBridgePromptSnippet } from './acp-session-helpers.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { writeAtomicUtf8Sync } from './product-store-io.js';
 
@@ -213,22 +213,7 @@ const addPrefix = (sid) => (typeof sid === 'string' && sid.startsWith('osmat_') 
 
 ${buildAcpBridgeRedactionSnippet()}
 
-function normalizeHistoryStatus(status, isError) {
-  if (isError === true) return 'failed';
-  const s = typeof status === 'string' ? status.trim().toLowerCase() : '';
-  if (s === 'failed' || s === 'blocked' || s === 'error') return 'failed';
-  if (s === 'running' || s === 'in_progress' || s === 'pending') return 'running';
-  return 'completed';
-}
-
-function formatToolEntryContent(entry) {
-  const rawContent = typeof entry?.content === 'string' ? entry.content : '';
-  if (entry?.kind === 'tool_call' && !rawContent.trim() && entry?.toolInput !== undefined) {
-    const serialized = typeof entry.toolInput === 'string' ? entry.toolInput : JSON.stringify(entry.toolInput);
-    return formatToolContentForAcp(entry.toolName, serialized);
-  }
-  return formatToolContentForAcp(entry?.toolName, rawContent);
-}
+${buildAcpBridgeHistoryFilterSnippet()}
 
 async function abortOwnedRun(runId, rec) {
   const cleanRunId = typeof runId === 'string' ? runId.trim() : '';
@@ -254,6 +239,18 @@ async function abortOwnedRun(runId, rec) {
       rec.abortInFlight.delete(cleanRunId);
     }
   }
+}
+
+async function abortOwnedStreamOnError(runState, resolvedRunId, responseBody) {
+  runState.denialFailed = true;
+  const targetRunId = (typeof resolvedRunId === 'string' && resolvedRunId.trim())
+    ? resolvedRunId.trim()
+    : (runState.runId || runState.requestedRunId);
+  try {
+    await abortOwnedRun(targetRunId, runState);
+  } catch { /* ignore */ }
+  try { await responseBody?.cancel?.(); } catch { /* ignore */ }
+  runState.ac.abort();
 }
 
 async function cancelActiveRun(sid, rec, immediate = false) {
@@ -372,45 +369,7 @@ async function handleRequest(req) {
       const r = await hubFetch('/v1/sessions/' + encodeURIComponent(sid) + '?branch=active', { method: 'GET' }, 3500);
       const data = r.ok ? await r.json().catch(() => null) : null;
       const entries = Array.isArray(data?.session?.entries) ? data.session.entries : [];
-      const items = [];
-      for (const entry of entries) {
-        if (!entry) continue;
-        const role = entry.kind === 'message' ? entry.role : entry.kind;
-        if (role === 'assistant' && typeof entry.thinking === 'string' && entry.thinking) {
-          items.push({
-            ...(typeof entry.id === 'string' && entry.id ? { id: entry.id + '_th' } : {}),
-            role: 'assistant',
-            kind: 'thinking',
-            text: entry.thinking,
-            content: entry.thinking,
-            status: 'completed',
-          });
-        }
-        if ((role === 'user' || role === 'assistant') && entry.content && entry.toolStatus !== 'failed') {
-          items.push({
-            ...(typeof entry.id === 'string' && entry.id ? { id: entry.id } : {}),
-            role,
-            kind: 'message',
-            text: entry.content,
-            content: entry.content,
-            status: 'completed',
-          });
-        } else if (entry.kind === 'tool_call' || entry.kind === 'tool_result') {
-          const text = formatToolEntryContent(entry);
-          const toolLabel = entry.toolName || 'tool';
-          items.push({
-            ...(typeof entry.id === 'string' && entry.id ? { id: entry.id } : {}),
-            role: 'tool',
-            kind: 'tool',
-            label: toolLabel,
-            title: toolLabel,
-            toolName: entry.toolName,
-            text,
-            content: text,
-            status: normalizeHistoryStatus(entry.toolStatus, entry.isError),
-          });
-        }
-      }
+      const items = projectEntriesToAcpHistory(entries);
       sendRes(id, { sessionId: addPrefix(sid), items });
     } catch {
       sendRes(id, { sessionId: addPrefix(sid), items: [] });
@@ -481,7 +440,7 @@ async function handleRequest(req) {
     }
     const ac = new AbortController();
     const requestedRunId = 'run_acp_' + randomUUID().replace(/-/g, '').slice(0, 12);
-    const runState = { ac, requestedRunId, runId: '', cancelled: false, abortedRunIds: new Set(), abortInFlight: new Map(), headerAbortTimer: null };
+    const runState = { ac, requestedRunId, runId: '', cancelled: false, denialFailed: false, abortedRunIds: new Set(), abortInFlight: new Map(), headerAbortTimer: null };
     activeRuns.set(sid, runState);
     const toolNamesByCallId = new Map();
     const pushUpdate = (sessionUpdate, extra) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: wireSid, update: { sessionUpdate, ...extra } } });
@@ -575,7 +534,10 @@ async function handleRequest(req) {
                 throw new Error('Failed to deny approval ' + approvalId + ' (HTTP ' + denyRes.status + ')');
               }
             } catch (denyErr) {
-              if (!runState.cancelled && !ac.signal.aborted) throw denyErr;
+              if (!runState.cancelled && !ac.signal.aborted) {
+                await abortOwnedStreamOnError(runState, resolvedRunId, r.body);
+                throw denyErr;
+              }
             }
           }
         } else if (evType === 'run_done') {
@@ -616,7 +578,7 @@ async function handleRequest(req) {
           }
         }
       }
-      if (ac.signal.aborted || runState.cancelled || abortedExternally) {
+      if (!runState.denialFailed && (ac.signal.aborted || runState.cancelled || abortedExternally)) {
         sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) });
       } else if (!runDone) {
         sendErr(id, -32000, 'Osmat stream ended before run_done');
@@ -624,8 +586,11 @@ async function handleRequest(req) {
         sendRes(id, { stopReason: 'end_turn', sessionId: addPrefix(sid) });
       }
     } catch (err) {
-      if (ac.signal.aborted || runState.cancelled) { sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) }); }
-      else { sendErr(id, -32000, err instanceof Error ? err.message : String(err)); }
+      if (!runState.denialFailed && (ac.signal.aborted || runState.cancelled)) {
+        sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) });
+      } else {
+        sendErr(id, -32000, err instanceof Error ? err.message : String(err));
+      }
     } finally {
       if (runState.headerAbortTimer) { clearTimeout(runState.headerAbortTimer); runState.headerAbortTimer = null; }
       if (activeRuns.get(sid) === runState) activeRuns.delete(sid);
