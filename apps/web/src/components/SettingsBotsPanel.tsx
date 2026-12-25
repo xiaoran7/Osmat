@@ -145,7 +145,7 @@ export function SettingsBotsPanel({ store, onBack, onOpenSession }: {
                   {bot.memory.length === 0 ? <li>{isEn ? 'Nothing remembered yet' : '还没有记住什么'}</li> : bot.memory.map((entry) => (
                     <li key={entry}>
                       <p>{entry}</p>
-                      <button type="button" className="btn btn-compact btn-subtle" disabled={busy} aria-label={`${isEn ? 'Forget' : '忘掉'}：${entry}`} onClick={() => { void send(`/${bot.id}/forget`, jsonPost('POST', { entry })); }}>{isEn ? 'Forget' : '忘掉'}</button>
+                      <button type="button" className="btn btn-compact btn-subtle" disabled={busy || bot.running} aria-label={`${isEn ? 'Forget' : '忘掉'}：${entry}`} onClick={() => { void send(`/${bot.id}/forget`, jsonPost('POST', { entry })); }}>{isEn ? 'Forget' : '忘掉'}</button>
                     </li>
                   ))}
                 </ul>

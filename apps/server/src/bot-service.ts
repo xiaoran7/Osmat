@@ -114,6 +114,8 @@ export class BotService {
 
   forget(id: string, entry: unknown): BotView {
     const bot = this.require(id);
+    // A run keeps the memory it started with and would write it back into later prompts.
+    if (bot.sessionId && this.host.session(bot.sessionId)?.running) throw new BotError('这个助手正在运行，请等它结束。');
     if (typeof entry !== 'string' || !this.memoryOf(bot).getState().memoryEntries.includes(entry)) throw new BotError('找不到这条记忆，可能已被改动。');
     const result = this.memoryOf(bot).mutate({ action: 'remove', target: 'MEMORY.md', oldText: entry });
     if (!result.ok) throw new BotError(result.error ?? '删除失败。');

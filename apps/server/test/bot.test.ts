@@ -15,10 +15,12 @@ let dir = '';
 let hub: OsmatServerHandle;
 let url = '';
 let requests: Request[] = [];
+let whileRunning: (() => Promise<void>) | undefined;
 let toolCalls: Array<{ name: string; input: Record<string, unknown> }> = [];
 
 const streamTurnOverride: WireStreamFn = async (request) => {
   requests.push(request);
+  await whileRunning?.();
   const calls = toolCalls.splice(0).map((call, index) => ({ id: `call_${requests.length}_${index}`, ...call }));
   const text = calls.length ? '' : '好的';
   if (text) request.onEvent?.({ type: 'text_delta', delta: text });
@@ -41,6 +43,7 @@ beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'osmat-bot-'));
   requests = [];
   toolCalls = [];
+  whileRunning = undefined;
   await start();
 });
 afterEach(async () => { await hub.shutdown(); rmSync(dir, { recursive: true, force: true }); });
@@ -128,6 +131,21 @@ describe('standing assistants', () => {
     expect(system()).not.toContain('旧事二');
     expect(system()).not.toContain('先给结论');
   }, 30_000);
+
+  it('does not forget while it is running, so the memory cannot come back', async () => {
+    const bot = await create();
+    toolCalls = [{ name: 'memory_manage', input: { action: 'add', target: 'MEMORY.md', content: '旧事' } }];
+    await chat(bot.sessionId, '记一下');
+    const forget = () => send(`/v1/bots/${bot.id}/forget`, 'POST', { entry: '旧事' });
+    let refused: Awaited<ReturnType<typeof forget>> | undefined;
+    whileRunning = async () => { refused = await forget(); };
+    await chat(bot.sessionId, '在吗');
+    whileRunning = undefined;
+    expect(refused).toMatchObject({ status: 400 });
+    expect((await send('/v1/bots')).data.bots[0].memory).toEqual(['旧事']);
+    expect((await forget()).data.bot.memory).toEqual([]);
+    expect(JSON.stringify(JSON.parse(await chat(bot.sessionId, '再说')).systemBlocks)).not.toContain('旧事');
+  });
 
   it('edits, forgets and deletes; deleting switches its schedules off and keeps the conversation', async () => {
     const bot = await create();
