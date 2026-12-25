@@ -16,7 +16,6 @@ import kotlinx.serialization.json.longOrNull
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
-import java.io.IOException
 import java.io.SyncFailedException
 import java.net.HttpURLConnection
 import java.net.URL
@@ -191,34 +190,49 @@ class AndroidDreamsTest {
         }
     }
 
-    @Test fun quarantineFallsBackToCopyAndDeleteWhenRenameFails() = withStore { store, wire, root ->
+    @Test fun emptySummaryAndReadOnlyQuarantineFailureKeepStartupSafe() = withStore { store, wire, root ->
         val summaryFile = File(store.storageDir, "workspace-summary.json")
-        summaryFile.writeText("{not-valid-json", StandardCharsets.UTF_8)
-        val renameAttempts = AtomicInteger(0)
+        summaryFile.writeText("", StandardCharsets.UTF_8)
 
-        AndroidDreams(
-            store = store,
-            wire = wire,
-            workspace = root,
-            busy = { false },
-            headers = { _, _ -> emptyList() },
-            moveFile = { _, _, _ ->
-                renameAttempts.incrementAndGet()
-                throw IOException("simulated rename lock")
-            },
-        ).use { dreams ->
-            assertEquals(1, renameAttempts.get())
-            assertFalse("Copy-and-delete fallback should remove original corrupt file", summaryFile.exists())
+        AndroidDreams(store, wire, root, { false }, { _, _ -> emptyList() }).use { dreams ->
+            assertFalse("Empty corrupt summary should be quarantined", summaryFile.exists())
             val backups = store.storageDir.listFiles { f ->
                 f.name.startsWith("workspace-summary.json.corrupt.") && f.name.endsWith(".bak")
             }.orEmpty()
             assertEquals(1, backups.size)
-            assertEquals("{not-valid-json", backups.single().readText(StandardCharsets.UTF_8))
+            assertEquals("", backups.single().readText(StandardCharsets.UTF_8))
 
             val (code, body) = dreams.handle(LoopbackHttpCodec.ParsedHttpRequest("GET", "/v1/memory/dream", emptyMap(), emptyMap(), ""))
             assertEquals(200, code)
             val mem = Json.parseToJsonElement(body).jsonObject["memory"]!!.jsonObject
             assertEquals("summary_corrupted", mem["error"]?.jsonPrimitive?.content)
+        }
+
+        val roDir = Files.createTempDirectory("osmat-dream-ro-").toFile()
+        try {
+            val roStore = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = roDir)
+            val roSummary = File(roDir, "workspace-summary.json")
+            roSummary.writeText("{not-valid-json", StandardCharsets.UTF_8)
+            if (roDir.setWritable(false) && !roDir.canWrite()) {
+                try {
+                    AndroidDreams(roStore, wire, root, { false }, { _, _ -> emptyList() }).use { dreams ->
+                        assertTrue("Original corrupt file must remain intact when quarantine fails", roSummary.isFile)
+                        assertEquals("{not-valid-json", roSummary.readText(StandardCharsets.UTF_8))
+                        val roBackups = roDir.listFiles { f -> f.name.endsWith(".bak") }.orEmpty()
+                        assertTrue("No partial backup should remain when quarantine fails", roBackups.isEmpty())
+
+                        val (code, body) = dreams.handle(LoopbackHttpCodec.ParsedHttpRequest("GET", "/v1/memory/dream", emptyMap(), emptyMap(), ""))
+                        assertEquals(200, code)
+                        val mem = Json.parseToJsonElement(body).jsonObject["memory"]!!.jsonObject
+                        assertEquals("summary_corrupted", mem["error"]?.jsonPrimitive?.content)
+                    }
+                } finally {
+                    roDir.setWritable(true)
+                }
+            }
+        } finally {
+            roDir.setWritable(true)
+            roDir.deleteRecursively()
         }
     }
 

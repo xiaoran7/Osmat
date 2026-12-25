@@ -13,7 +13,6 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.CopyOption
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ScheduledFuture
@@ -66,27 +65,10 @@ internal class AndroidDreams(
         return try {
             codec.decodeFromString<State>(file.readText(StandardCharsets.UTF_8))
         } catch (err: Exception) {
-            runCatching { Log.w(LOG_TAG, "Quarantining corrupt workspace summary at ${file.absolutePath}", err) }
-            quarantineCorruptFile(file)
+            val reason = err.message ?: err.javaClass.simpleName
+            AtomicFileSupport.quarantineCorruptFile(file, reason, LOG_TAG)
             failure = ERROR_SUMMARY_CORRUPTED
             State()
-        }
-    }
-
-    private fun quarantineCorruptFile(target: File) {
-        val parent = target.parentFile ?: return
-        val backup = File(parent, "${target.name}.corrupt.${System.currentTimeMillis()}.bak")
-        try {
-            moveFile(target.toPath(), backup.toPath(), arrayOf(StandardCopyOption.REPLACE_EXISTING))
-            return
-        } catch (moveErr: Exception) {
-            runCatching { Log.w(LOG_TAG, "Rename quarantine failed; falling back to copy-and-delete", moveErr) }
-        }
-        try {
-            Files.copy(target.toPath(), backup.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            Files.deleteIfExists(target.toPath())
-        } catch (copyErr: Exception) {
-            runCatching { Log.w(LOG_TAG, "Copy-and-delete quarantine failed; leaving original file intact", copyErr) }
         }
     }
 

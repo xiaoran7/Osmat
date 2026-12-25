@@ -1,18 +1,22 @@
 package dev.tanner.osmat.security
 
+import android.util.Log
 import java.io.File
 import java.io.FileDescriptor
 import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.CopyOption
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.util.UUID
 
 /**
  * Shared atomic file writer (`<target>.tmp` -> `flush` -> `fsync` -> atomic replace)
- * for [SessionDiskStore], [SecureConfigStore], and [dev.tanner.osmat.keepalive.AndroidDreams].
+ * and corrupt-file quarantine helper for [SessionDiskStore], [SecureConfigStore],
+ * and [dev.tanner.osmat.keepalive.AndroidDreams].
  *
  * Author: Tanner
  */
@@ -52,4 +56,51 @@ internal object AtomicFileSupport {
             throw t
         }
     }
+
+    /**
+     * Moves a corrupt file to `<filename>.corrupt.<timestamp>.bak` (with a unique suffix on
+     * collision) so recoverable data is never silently discarded or overwritten in place.
+     * Falls back to copy-and-delete if rename fails; on read-only storage or backup failure,
+     * logs a warning and leaves the original file intact.
+     */
+    fun quarantineCorruptFile(
+        file: File,
+        reason: String,
+        logTag: String,
+    ): File? {
+        if (!file.isFile) return null
+        val parentDir = file.parentFile ?: return null
+        val timestamp = System.currentTimeMillis()
+        var backup = File(parentDir, "${file.name}.corrupt.$timestamp.bak")
+        if (backup.exists()) {
+            backup = uniqueBackupFile(parentDir, file.name, timestamp)
+        }
+        try {
+            Files.move(file.toPath(), backup.toPath())
+            runCatching { Log.w(logTag, "Preserved corrupt ${file.name} ($reason) at ${backup.name}") }
+            return backup
+        } catch (_: FileAlreadyExistsException) {
+            backup = uniqueBackupFile(parentDir, file.name, timestamp)
+        } catch (_: Throwable) {
+            // Fall back to copy-and-delete when rename fails (e.g., cross-device or transient lock).
+        }
+        return try {
+            Files.copy(file.toPath(), backup.toPath())
+            Files.delete(file.toPath())
+            runCatching { Log.w(logTag, "Preserved corrupt ${file.name} ($reason) at ${backup.name}") }
+            backup
+        } catch (err: Throwable) {
+            if (file.exists() && backup.isFile) {
+                runCatching { Files.deleteIfExists(backup.toPath()) }
+            }
+            val detail = err.message ?: err.javaClass.simpleName
+            runCatching {
+                Log.w(logTag, "Failed to back up corrupt ${file.name} ($reason); leaving original intact: $detail")
+            }
+            null
+        }
+    }
+
+    private fun uniqueBackupFile(parentDir: File, fileName: String, timestamp: Long): File =
+        File(parentDir, "$fileName.corrupt.$timestamp.${UUID.randomUUID().toString().take(8)}.bak")
 }
