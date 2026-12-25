@@ -57,7 +57,7 @@ export function localWorkspaces(raw: unknown) {
 }
 
 export function normalizePathSlashes(raw: string): string {
-  let out = raw.trim().replace(/\\/g, '/');
+  let out = raw.trim().replace(/\\/g, '/').replace(/^\/\/\?\//, '');
   out = out.replace(/^([A-Za-z]):\s+/, '$1:/');
   out = out.replace(/^([A-Za-z]):\/+/, '$1:/');
   out = out.replace(/\/{2,}/g, '/');
