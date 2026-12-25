@@ -501,10 +501,14 @@ describe('@osmat/server /v1/desktop/system-status & OpenUU non-secret discovery'
     const invalidSnap = await runWith({
       idleSeconds: -5,
       power: { source: 'battery', batteryPct: 255, charging: false },
+      memory: { totalBytes: 34359738368, availableBytes: 17179869184, usedBytes: 17179869184, usedPct: -1 },
+      disk: { mount: 'C:\\', totalBytes: 1000000000, freeBytes: 500000000, usedBytes: 500000000, usedPct: 150 },
     });
     expect(invalidSnap?.idleSeconds).toBeNull();
     expect(invalidSnap?.power.batteryPct).toBeNull();
-    expect(invalidSnap?.cpu.usagePct).toBe(100);
+    expect(invalidSnap?.cpu.usagePct).toBeNull();
+    expect(invalidSnap?.memory.usedPct).toBeNull();
+    expect(invalidSnap?.disk.usedPct).toBeNull();
     expect(invalidSnap?.remoteDesktop?.openuu?.coordUrl).toBeNull();
     expect(invalidSnap?.remoteDesktop?.openuu?.relayUrl).toBeNull();
 
@@ -655,5 +659,75 @@ describe('@osmat/server /v1/desktop/system-status & OpenUU non-secret discovery'
     } finally {
       Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
     }
+  });
+
+  it('survives throwing OS probes and returns null instead of clamping negative freemem or bavail to 0', async () => {
+    const validCpu = [{ model: 'Host CPU', speed: 3000, times: { user: 100, nice: 0, sys: 50, idle: 850, irq: 0 } }];
+    const validStatfs = () => ({ type: 0, bsize: 4096, blocks: 1_000_000, bfree: 500_000, bavail: 500_000, files: 0, ffree: 0 });
+
+    // Throwing cpus() must not crash snapshot; memory and disk remain intact.
+    const cpuThrowSvc = new DesktopSystemTelemetryService({
+      serverVersion: '2.10.9',
+      probes: {
+        cpus: () => { throw new Error('EPERM cpus'); },
+        totalmem: () => 8 * 1024 ** 3,
+        freemem: () => 4 * 1024 ** 3,
+        statfsSync: validStatfs,
+      },
+    });
+    const cpuThrowSnap = await cpuThrowSvc.getSnapshot(true);
+    expect(cpuThrowSnap.ok).toBe(true);
+    expect(cpuThrowSnap.cpu.logicalCores).toBeNull();
+    expect(cpuThrowSnap.cpu.usagePct).toBeNull();
+    expect(cpuThrowSnap.memory.totalBytes).toBe(8 * 1024 ** 3);
+    expect(cpuThrowSnap.memory.usedPct).toBe(50);
+    expect(cpuThrowSnap.disk.usedPct).toBe(50);
+
+    // Throwing totalmem() and freemem() degrade memory fields cleanly without crashing snapshot.
+    const totalMemThrowSvc = new DesktopSystemTelemetryService({
+      serverVersion: '2.10.9',
+      probes: {
+        cpus: () => validCpu,
+        totalmem: () => { throw new Error('EIO totalmem'); },
+        freemem: () => 4 * 1024 ** 3,
+        statfsSync: validStatfs,
+      },
+    });
+    const totalMemThrowSnap = await totalMemThrowSvc.getSnapshot(true);
+    expect(totalMemThrowSnap.ok).toBe(true);
+    expect(totalMemThrowSnap.memory).toEqual({ totalBytes: null, availableBytes: null, usedBytes: null, usedPct: null });
+    expect(totalMemThrowSnap.cpu.logicalCores).toBe(1);
+
+    const freeMemThrowSvc = new DesktopSystemTelemetryService({
+      serverVersion: '2.10.9',
+      probes: {
+        cpus: () => validCpu,
+        totalmem: () => 8 * 1024 ** 3,
+        freemem: () => { throw new Error('EIO freemem'); },
+        statfsSync: validStatfs,
+      },
+    });
+    const freeMemThrowSnap = await freeMemThrowSvc.getSnapshot(true);
+    expect(freeMemThrowSnap.ok).toBe(true);
+    expect(freeMemThrowSnap.memory).toEqual({ totalBytes: 8 * 1024 ** 3, availableBytes: null, usedBytes: null, usedPct: null });
+
+    // Negative freemem and negative bavail return null instead of clamping to 0 (which falsely reports 100% used).
+    const negFreeSvc = new DesktopSystemTelemetryService({
+      serverVersion: '2.10.9',
+      probes: {
+        cpus: () => validCpu,
+        totalmem: () => 8 * 1024 ** 3,
+        freemem: () => -1024,
+        statfsSync: () => ({ type: 0, bsize: 4096, blocks: 1_000_000, bfree: 500_000, bavail: -10, files: 0, ffree: 0 }),
+      },
+    });
+    const negFreeSnap = await negFreeSvc.getSnapshot(true);
+    expect(negFreeSnap.memory).toEqual({ totalBytes: 8 * 1024 ** 3, availableBytes: null, usedBytes: null, usedPct: null });
+    expect(negFreeSnap.disk.totalBytes).toBe(4_096_000_000);
+    expect(negFreeSnap.disk.freeBytes).toBeNull();
+    expect(negFreeSnap.disk.usedBytes).toBeNull();
+    expect(negFreeSnap.disk.usedPct).toBeNull();
+
+    expect(await sampleNodeCpuUsagePct(5, () => { throw new Error('EACCES'); })).toBeNull();
   });
 });

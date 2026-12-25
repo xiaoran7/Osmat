@@ -227,4 +227,145 @@ describe('WorktreeSlotManager overlap radar batching, write skipping, and parity
       { relPath: 'src/shared.ts', severity: 'critical', count: 3 },
     ]);
   });
+
+  it('isolates deleted baseBranch errors, excludes errored slots from overlaps, fails getSlotDiff, and recovers when restored', async () => {
+    const repo = initGitRepo();
+    gitIn(repo, ['branch', 'feature-base']);
+    const arbiter = new RepoArbiter();
+    const worktreesRoot = makeTempDir('osmat-radar-base-del-');
+    const mgr = new WorktreeSlotManager({ arbiter, worktreesRoot });
+    closables.push(arbiter, mgr);
+
+    const broken = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Broken Base', baseBranch: 'feature-base' })).slot!;
+    const healthy = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Healthy Sibling' })).slot!;
+
+    writeFileSync(join(broken.worktreePath, 'src', 'shared.ts'), 'export const VERSION = 11;\n', 'utf8');
+    writeFileSync(join(healthy.worktreePath, 'src', 'shared.ts'), 'export const VERSION = 12;\n', 'utf8');
+
+    const initial = await mgr.scanOverlapRadar(repo);
+    expect(initial.overlaps.map((o) => o.relPath)).toEqual(['src/shared.ts']);
+
+    // Delete the baseBranch referenced by `broken`
+    gitIn(repo, ['branch', '-D', 'feature-base']);
+
+    const degraded = await mgr.scanOverlapRadar(repo);
+    expect(degraded.slots).toHaveLength(2);
+    const degradedBroken = degraded.slots.find((s) => s.slotId === broken.slotId)!;
+    const degradedHealthy = degraded.slots.find((s) => s.slotId === healthy.slotId)!;
+    expect(degradedBroken.status).toBe('error');
+    expect(degradedBroken.lastError).toBeTruthy();
+    expect(mgr.getSlot(broken.slotId)?.status).toBe('error');
+    expect(degradedHealthy.status).toBe('active');
+    expect(degradedHealthy.changedFiles).toEqual(['src/shared.ts']);
+    // Stale changedFiles on errored slot must not trigger false overlap alerts
+    expect(degraded.overlaps).toEqual([]);
+
+    const diffRes = await mgr.getSlotDiff(broken.slotId);
+    expect(diffRes.ok).toBe(false);
+    expect(diffRes.error).toBeTruthy();
+    expect(diffRes.diff).toBeUndefined();
+
+    // Restoring baseBranch recovers the errored slot back to active and clears lastError
+    gitIn(repo, ['branch', 'feature-base']);
+    const recovered = await mgr.scanOverlapRadar(repo);
+    const recoveredBroken = recovered.slots.find((s) => s.slotId === broken.slotId)!;
+    expect(recoveredBroken.status).toBe('active');
+    expect(recoveredBroken.lastError).toBeUndefined();
+    expect(mgr.getSlot(broken.slotId)?.status).toBe('active');
+    expect(mgr.getSlot(broken.slotId)?.lastError).toBeUndefined();
+    expect(recovered.overlaps.map((o) => o.relPath)).toEqual(['src/shared.ts']);
+  });
+
+  it('isolates deleted <slot>/.git metadata errors so healthy siblings still appear in overlap radar', async () => {
+    const repo = initGitRepo();
+    const arbiter = new RepoArbiter();
+    const worktreesRoot = makeTempDir('osmat-radar-nogit-');
+    const mgr = new WorktreeSlotManager({ arbiter, worktreesRoot });
+    closables.push(arbiter, mgr);
+
+    const corrupt = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Corrupt Worktree' })).slot!;
+    const healthy = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Healthy Worktree' })).slot!;
+    writeFileSync(join(healthy.worktreePath, 'src', 'app.ts'), 'export const APP = false;\n', 'utf8');
+
+    // Remove .git pointer file inside corrupt worktree while leaving directory present
+    rmSync(join(corrupt.worktreePath, '.git'), { force: true });
+
+    const radar = await mgr.scanOverlapRadar(repo);
+    expect(radar.slots).toHaveLength(2);
+    const corruptView = radar.slots.find((s) => s.slotId === corrupt.slotId)!;
+    const healthyView = radar.slots.find((s) => s.slotId === healthy.slotId)!;
+    expect(corruptView.status).toBe('error');
+    expect(corruptView.lastError).toBeTruthy();
+    expect(healthyView.status).toBe('active');
+    expect(healthyView.changedFiles).toEqual(['src/app.ts']);
+
+    const diffRes = await mgr.getSlotDiff(corrupt.slotId);
+    expect(diffRes.ok).toBe(false);
+    expect(diffRes.error).toBeTruthy();
+  });
+
+  it('reclaims leases, prunes git worktrees, and deletes osmat/slot/* branches when slot folders are deleted externally', async () => {
+    const repo = initGitRepo();
+    const arbiter = new RepoArbiter();
+    const worktreesRoot = makeTempDir('osmat-radar-missing-cleanup-');
+    const mgr = new WorktreeSlotManager({ arbiter, worktreesRoot });
+    closables.push(arbiter, mgr);
+
+    const s1 = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Deleted Via Radar', ownerRunId: 'run-missing-1' })).slot!;
+    const s2 = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Deleted Via Inspect', ownerRunId: 'run-missing-2' })).slot!;
+    const healthy = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Healthy Keeper', ownerRunId: 'run-healthy' })).slot!;
+
+    expect(arbiter.listActiveLeases(s1.repoKey).map((l) => l.runId).sort()).toEqual([
+      'run-healthy',
+      'run-missing-1',
+      'run-missing-2',
+    ]);
+
+    // Externally delete s1 folder and trigger scanOverlapRadar
+    rmSync(s1.worktreePath, { recursive: true, force: true });
+    const radar = await mgr.scanOverlapRadar(repo);
+    expect(radar.slots.map((s) => s.slotId).sort()).toEqual([healthy.slotId, s2.slotId].sort());
+    expect(mgr.getSlot(s1.slotId)?.status).toBe('removed');
+    expect(arbiter.listActiveLeases(s1.repoKey).map((l) => l.runId).sort()).toEqual(['run-healthy', 'run-missing-2']);
+
+    const wtListAfterRadar = execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repo, encoding: 'utf8' });
+    expect(wtListAfterRadar).not.toContain(s1.slotId);
+    expect(wtListAfterRadar).not.toContain('prunable');
+    const branchAfterRadar = execFileSync('git', ['branch', '--list', s1.branchName], { cwd: repo, encoding: 'utf8' }).trim();
+    expect(branchAfterRadar).toBe('');
+
+    // Externally delete s2 folder and trigger inspectSlotChanges directly
+    rmSync(s2.worktreePath, { recursive: true, force: true });
+    const inspected = await mgr.inspectSlotChanges(s2);
+    expect(inspected.status).toBe('removed');
+    expect(arbiter.listActiveLeases(s2.repoKey).map((l) => l.runId)).toEqual(['run-healthy']);
+    const wtListAfterInspect = execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repo, encoding: 'utf8' });
+    expect(wtListAfterInspect).not.toContain(s2.slotId);
+    expect(wtListAfterInspect).not.toContain('prunable');
+    const branchAfterInspect = execFileSync('git', ['branch', '--list', s2.branchName], { cwd: repo, encoding: 'utf8' }).trim();
+    expect(branchAfterInspect).toBe('');
+  });
+
+  it('skips missing-slot cleanup when guarded SQLite update affects 0 rows due to concurrent merge', async () => {
+    const repo = initGitRepo();
+    const arbiter = new RepoArbiter();
+    const worktreesRoot = makeTempDir('osmat-radar-merge-guard-');
+    const mgr = new WorktreeSlotManager({ arbiter, worktreesRoot });
+    closables.push(arbiter, mgr);
+
+    const slot = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Merged Before Missing', ownerRunId: 'run-merge-guard' })).slot!;
+    writeFileSync(join(slot.worktreePath, 'src', 'merged.ts'), 'export const M = 1;\n', 'utf8');
+    expect((await mgr.mergeSlot(slot.slotId, { cleanupAfterMerge: false })).ok).toBe(true);
+    expect(mgr.getSlot(slot.slotId)?.status).toBe('merged');
+
+    // Remove worktree directory externally while keeping branch; stale pre-merge snapshot sees missing path
+    rmSync(slot.worktreePath, { recursive: true, force: true });
+    const inspected = await mgr.inspectSlotChanges(slot);
+    expect(inspected.status).toBe('merged');
+    expect(mgr.getSlot(slot.slotId)?.status).toBe('merged');
+
+    // Because guarded UPDATE affected 0 rows, missing-slot cleanup must not delete the retained merged branch
+    const retainedBranch = execFileSync('git', ['branch', '--list', slot.branchName], { cwd: repo, encoding: 'utf8' }).trim();
+    expect(retainedBranch).toContain(slot.branchName);
+  });
 });

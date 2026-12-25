@@ -293,4 +293,111 @@ describe('tauriHostBridge host DPI, zoom, and maximize events', () => {
     expect(listeners.get(OSMAT_WINDOW_DPI_EVENT)?.size ?? 0).toBe(0);
     expect(listeners.get(OSMAT_WINDOW_ZOOM_EVENT)?.size ?? 0).toBe(0);
   });
+
+  it('re-syncs caption hit rects when .remote-drawer-backdrop toggles .open or mounts/unmounts', () => {
+    const { win, invoke, flushRaf } = createWindowHarness(1);
+    const { doc, topbar } = createCaptionDocumentHarness();
+    let drawerBackdropOpen = false;
+    doc.querySelector = (selector: string) => {
+      if (selector === '.remote-main > header' || selector === '.topbar') return topbar;
+      if (selector.includes('.remote-drawer-backdrop.open')) {
+        return drawerBackdropOpen ? ({ nodeName: 'DIV' } as never) : null;
+      }
+      return null;
+    };
+
+    const observerCallbacks: Array<{ target: unknown; cb: MutationCallback }> = [];
+    (globalThis as { window?: unknown }).window = win;
+    (globalThis as { document?: unknown }).document = doc;
+    (globalThis as { ResizeObserver?: unknown }).ResizeObserver = class {
+      observe() {}
+      disconnect() {}
+    };
+    (globalThis as { MutationObserver?: unknown }).MutationObserver = class {
+      private readonly cb: MutationCallback;
+      constructor(cb: MutationCallback) {
+        this.cb = cb;
+      }
+      observe(target: unknown) {
+        observerCallbacks.push({ target, cb: this.cb });
+      }
+      disconnect() {}
+    };
+
+    useTauriDesktopLifecycle('default');
+    const bodyObs = observerCallbacks.find((entry) => entry.target === doc.body);
+    expect(bodyObs).toBeDefined();
+
+    const captionCalls = () =>
+      invoke.mock.calls.filter(([cmd]) => cmd === 'osmat_update_caption_hit_rects');
+
+    expect(captionCalls()).toHaveLength(1);
+    expect(captionCalls()[0]?.[1]).toEqual({
+      topBarHeight: 52,
+      rects: [{ x: 900, y: 8, width: 32, height: 32 }],
+    });
+
+    const backdropNode = {
+      nodeType: 1,
+      nodeName: 'DIV',
+      tagName: 'DIV',
+      firstElementChild: null,
+      classList: { contains: (cls: string) => cls === 'remote-drawer-backdrop' || (drawerBackdropOpen && cls === 'open') },
+      querySelector: () => null,
+    };
+
+    // 1. Class toggle on persistent .remote-drawer-backdrop (OsmatRemoteSidebar)
+    drawerBackdropOpen = true;
+    bodyObs!.cb(
+      [{ type: 'attributes', attributeName: 'class', target: backdropNode } as unknown as MutationRecord],
+      {} as MutationObserver,
+    );
+    flushRaf();
+    expect(captionCalls()).toHaveLength(2);
+    expect(captionCalls()[1]?.[1]).toEqual({ topBarHeight: 0, rects: [] });
+
+    drawerBackdropOpen = false;
+    bodyObs!.cb(
+      [{ type: 'attributes', attributeName: 'class', target: backdropNode } as unknown as MutationRecord],
+      {} as MutationObserver,
+    );
+    flushRaf();
+    expect(captionCalls()).toHaveLength(3);
+    expect(captionCalls()[2]?.[1]).toEqual({
+      topBarHeight: 52,
+      rects: [{ x: 900, y: 8, width: 32, height: 32 }],
+    });
+
+    // 2. Dynamic mount/unmount of .remote-drawer-backdrop.open (OsmatContextSidebar)
+    drawerBackdropOpen = true;
+    bodyObs!.cb(
+      [{
+        type: 'childList',
+        target: doc.body,
+        addedNodes: [backdropNode],
+        removedNodes: [],
+      } as unknown as MutationRecord],
+      {} as MutationObserver,
+    );
+    flushRaf();
+    expect(captionCalls()).toHaveLength(4);
+    expect(captionCalls()[3]?.[1]).toEqual({ topBarHeight: 0, rects: [] });
+
+    drawerBackdropOpen = false;
+    bodyObs!.cb(
+      [{
+        type: 'childList',
+        target: doc.body,
+        addedNodes: [],
+        removedNodes: [backdropNode],
+      } as unknown as MutationRecord],
+      {} as MutationObserver,
+    );
+    flushRaf();
+    expect(captionCalls()).toHaveLength(5);
+    expect(captionCalls()[4]?.[1]).toEqual({
+      topBarHeight: 52,
+      rects: [{ x: 900, y: 8, width: 32, height: 32 }],
+    });
+  });
 });

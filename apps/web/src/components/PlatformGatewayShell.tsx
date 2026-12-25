@@ -23,6 +23,7 @@ import {
   type PlatformAccountView,
 } from '../lib/platformGateway';
 import { clearPlatformTenantCaches } from '../lib/platformCacheReset';
+import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT } from '../utils/experienceContinuity';
 import { attachPreAppWebPushDeepLinkSync } from '../lib/remoteDeepLink';
 import {
   applyFetchedPlatformAccount,
@@ -614,11 +615,14 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!isGatewayErrorView || typeof window === 'undefined') return;
-    const onOnline = () => {
-      void loadBootAccount();
-    };
+    const onOnline = () => { void loadBootAccount(); };
+    const onPowerResumed = () => { if (isBrowserOnline()) void loadBootAccount(); };
     window.addEventListener('online', onOnline);
-    return () => window.removeEventListener('online', onOnline);
+    window.addEventListener(OSMAT_POWER_RESUMED_EVENT, onPowerResumed);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener(OSMAT_POWER_RESUMED_EVENT, onPowerResumed);
+    };
   }, [isGatewayErrorView, loadBootAccount]);
 
   const prevAccountRef = useRef<PlatformAccountView | null | undefined>(account);
