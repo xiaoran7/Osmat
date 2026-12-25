@@ -17,14 +17,21 @@ import type {
 } from '@osmat/protocol';
 import {
   getAndroidLoopbackToken,
+  getDesktopHubToken,
+  isAndroidLoopbackHostRuntime,
   isAndroidLoopbackRequestUrl,
+  isDesktopLocalHubRequestUrl,
   resolveHubApiUrl,
   withAndroidLoopbackAuth,
 } from '../state/productApiClient';
 
-function appendAndroidLoopbackTokenIfNeeded(url: string): string {
-  if (!isAndroidLoopbackRequestUrl(url)) return url;
-  const token = getAndroidLoopbackToken();
+function appendLocalHubTokenIfNeeded(url: string): string {
+  let token = '';
+  if (isAndroidLoopbackRequestUrl(url)) {
+    token = getAndroidLoopbackToken();
+  } else if (!isAndroidLoopbackHostRuntime() && isDesktopLocalHubRequestUrl(url)) {
+    token = getDesktopHubToken();
+  }
   if (!token) return url;
   const sep = url.includes('?') ? '&' : '?';
   return `${url}${sep}osmat_token=${encodeURIComponent(token)}`;
@@ -255,7 +262,7 @@ export async function revokeDovetMessageRemote(
 
 export function buildDovetFileProxyUrl(cache: string, fileName: string, download = false): string {
   const path = `/v1/plugins/dovet/file/${encodeURIComponent(cache)}/${encodeURIComponent(fileName)}${download ? '?download=1' : ''}`;
-  return appendAndroidLoopbackTokenIfNeeded(resolveHubApiUrl(path));
+  return appendLocalHubTokenIfNeeded(resolveHubApiUrl(path));
 }
 
 export function subscribeDovetLiveStream(handlers: {
@@ -265,7 +272,7 @@ export function subscribeDovetLiveStream(handlers: {
   if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
     return () => {};
   }
-  const url = appendAndroidLoopbackTokenIfNeeded(resolveHubApiUrl('/v1/plugins/dovet/stream'));
+  const url = appendLocalHubTokenIfNeeded(resolveHubApiUrl('/v1/plugins/dovet/stream'));
   const es = new EventSource(url);
   const handleTyped = (evt: MessageEvent) => {
     try {

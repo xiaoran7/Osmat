@@ -352,6 +352,7 @@ internal object AgentHubFcmPayloadHandler {
         onRemotePushFinished: (String, String, Long) -> Unit = OsmatWorkOverlayManager::onRemotePushFinished,
         deliverNotification: (Context, Int, String, String, String?, String, Boolean) -> Boolean = ::postNotification,
         onRemoteQuestionCancelled: (String, String?, String) -> Unit = OsmatWorkOverlayManager::onRemoteQuestionCancelled,
+        playAlertSound: (Context) -> Boolean = OsmatNotificationHelper::playAlertSound,
     ): Boolean {
         val type = data["type"]?.trim()?.lowercase()
         val completion = type == "reply" || type == "desktop_idle" || type == "error"
@@ -394,7 +395,8 @@ internal object AgentHubFcmPayloadHandler {
                     onRemotePushFinished(action.sessionKey, turnId, sentAtMs)
                 }
                 val delivered = if (type != "test" && OsmatNotificationHelper.isSessionInForeground(action.sessionKey)) {
-                    OsmatNotificationHelper.playAlertSound(context)
+                    playAlertSound(context)
+                    true
                 } else {
                     deliverNotification(
                         context,
