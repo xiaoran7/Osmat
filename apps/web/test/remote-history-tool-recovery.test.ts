@@ -4,7 +4,7 @@
  * Author: Tanner
  */
 import { describe, expect, it } from 'vitest';
-import type { RemoteEventEnvelope, RemoteRunnerInfo, RemoteSessionDetail, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
+import { foldRemoteEvents, type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionDetail, type RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
 import { mergeHistoryWithLiveEvents, mergeStreamFrames, reconcileHistoryRefresh } from '../src/state/agentHubHistory';
 import type { CachedRemoteSessionEntry } from '../src/state/agentHubPreload';
@@ -445,5 +445,129 @@ describe('Remote history recovery: tool confirmation and binding order', () => {
       { kind: 'tool', turn_id: 't6', label: 'Bash', command: 'npm test', output: '' },
     ]);
     expect(mergeHistoryWithLiveEvents(makeHistoryResult([warmCompleteSnap], 87), warmCached, warmLive)).toEqual([warmCompleteSnap]);
+  });
+
+  it('Repro 1A: preserves earlier running slow tool when a later fast tool completes and partial snapshot omits the slow tool', () => {
+    const base = makeSnapshot(100, [
+      { kind: 'message', role: 'user', id: 'u1', turn_id: 't1', text: 'Build and list files' },
+      { kind: 'message', role: 'assistant', id: 'a1', turn_id: 't1', text: 'Starting' },
+    ]);
+    const cached = makeCached([base], 100);
+    const live = mergeStreamFrames(cached, cached.events, [
+      makeEvent(101, 'item/started', {
+        turnId: 't2',
+        item: { type: 'commandExecution', id: 'tool-slow', toolName: 'Bash', command: 'npm run build' },
+      }),
+      makeEvent(102, 'item/commandExecution/outputDelta', {
+        turnId: 't2',
+        itemId: 'tool-slow',
+        delta: 'compiling packages...\n',
+      }),
+      makeEvent(103, 'item/started', {
+        turnId: 't2',
+        item: { type: 'commandExecution', id: 'tool-fast', toolName: 'Bash', command: 'ls' },
+      }),
+      makeEvent(104, 'item/completed', {
+        turnId: 't2',
+        item: { type: 'commandExecution', id: 'tool-fast', toolName: 'Bash', command: 'ls', output: 'README.md\n', status: 'completed' },
+      }),
+    ]);
+
+    // Partial recovery snapshot only includes the completed fast tool and omits still-running tool-slow
+    const partialSnap = makeSnapshot(105, [
+      { kind: 'message', role: 'user', id: 'u1', turn_id: 't1', text: 'Build and list files' },
+      { kind: 'message', role: 'assistant', id: 'a1', turn_id: 't1', text: 'Starting' },
+      { kind: 'tool', id: 'tool-fast', turn_id: 't2', label: 'Bash', command: 'ls', output: 'README.md\n', status: 'completed' },
+    ]);
+
+    // Both HTTP history merge and SSE snapshot replay must reject the partial snapshot
+    const httpMerged = mergeHistoryWithLiveEvents(makeHistoryResult([partialSnap], 105), cached, live);
+    expect(httpMerged).toBeNull();
+    const sseMerged = mergeStreamFrames(cached, live, [partialSnap]);
+    expect(sseMerged).toEqual(live);
+
+    // Folded transcript retains both concurrent tools (100% retention) and live output
+    const foldedHttpTools = foldRemoteEvents(httpMerged ?? live, 'hub-1').items.filter(item => item.kind === 'tool');
+    const foldedSseTools = foldRemoteEvents(sseMerged, 'hub-1').items.filter(item => item.kind === 'tool');
+    expect(foldedHttpTools.map(t => t.id)).toEqual(['tool-slow', 'tool-fast']);
+    expect(foldedSseTools.map(t => t.id)).toEqual(['tool-slow', 'tool-fast']);
+    expect(foldedSseTools[0]?.output).toContain('compiling packages...');
+
+    // Complete snapshot containing both tool-slow and tool-fast is accepted
+    const completeSnap = makeSnapshot(106, [
+      { kind: 'message', role: 'user', id: 'u1', turn_id: 't1', text: 'Build and list files' },
+      { kind: 'message', role: 'assistant', id: 'a1', turn_id: 't1', text: 'Starting' },
+      { kind: 'tool', id: 'tool-slow', turn_id: 't2', label: 'Bash', command: 'npm run build', output: 'compiling packages...\ndone', status: 'completed' },
+      { kind: 'tool', id: 'tool-fast', turn_id: 't2', label: 'Bash', command: 'ls', output: 'README.md\n', status: 'completed' },
+    ]);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([completeSnap], 106), cached, live)).toEqual([completeSnap]);
+    expect(mergeStreamFrames(cached, live, [completeSnap]).at(-1)).toEqual(completeSnap);
+
+    // Snapshot that has already advanced to a newer turn t3 is still accepted
+    const newerTurnSnap = makeSnapshot(107, [
+      { kind: 'message', role: 'user', id: 'u3', turn_id: 't3', text: 'Next task' },
+      { kind: 'message', role: 'assistant', id: 'a3', turn_id: 't3', text: 'Completed next task' },
+    ]);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([newerTurnSnap], 107), cached, live)).toEqual([newerTurnSnap]);
+    expect(mergeStreamFrames(cached, live, [newerTurnSnap]).at(-1)).toEqual(newerTurnSnap);
+  });
+
+  it('Repro 1B: rejects partial snapshot replay when two concurrent tools are streaming output in the same turn', () => {
+    const base = makeSnapshot(120, [
+      { kind: 'message', role: 'user', id: 'u1', turn_id: 't1', text: 'Run parallel checks' },
+      { kind: 'message', role: 'assistant', id: 'a1', turn_id: 't1', text: 'Running' },
+    ]);
+    const cached = makeCached([base], 120);
+    const live = mergeStreamFrames(cached, cached.events, [
+      makeEvent(121, 'item/started', {
+        turnId: 't2',
+        item: { type: 'commandExecution', id: 'tool-1', toolName: 'Bash', command: 'npm run lint' },
+      }),
+      makeEvent(122, 'item/commandExecution/outputDelta', {
+        turnId: 't2',
+        itemId: 'tool-1',
+        delta: 'linting src...\n',
+      }),
+      makeEvent(123, 'item/started', {
+        turnId: 't2',
+        item: { type: 'commandExecution', id: 'tool-2', toolName: 'Bash', command: 'npm run test' },
+      }),
+      makeEvent(124, 'item/commandExecution/outputDelta', {
+        turnId: 't2',
+        itemId: 'tool-2',
+        delta: 'running unit tests...\n',
+      }),
+    ]);
+
+    // Partial snapshot contains only tool-1 and omits still-streaming tool-2
+    const partialSnap = makeSnapshot(125, [
+      { kind: 'message', role: 'user', id: 'u1', turn_id: 't1', text: 'Run parallel checks' },
+      { kind: 'message', role: 'assistant', id: 'a1', turn_id: 't1', text: 'Running' },
+      { kind: 'tool', id: 'tool-1', turn_id: 't2', label: 'Bash', command: 'npm run lint', output: 'linting src...\n' },
+    ]);
+
+    // Both HTTP history merge and SSE snapshot replay must reject the partial snapshot
+    const httpMerged = mergeHistoryWithLiveEvents(makeHistoryResult([partialSnap], 125), cached, live);
+    expect(httpMerged).toBeNull();
+    const sseMerged = mergeStreamFrames(cached, live, [partialSnap]);
+    expect(sseMerged).toEqual(live);
+
+    // Folded transcript keeps both streaming tools and their live outputs intact
+    const foldedHttpTools = foldRemoteEvents(httpMerged ?? live, 'hub-1').items.filter(item => item.kind === 'tool');
+    const foldedSseTools = foldRemoteEvents(sseMerged, 'hub-1').items.filter(item => item.kind === 'tool');
+    expect(foldedHttpTools.map(t => t.id)).toEqual(['tool-1', 'tool-2']);
+    expect(foldedSseTools.map(t => t.id)).toEqual(['tool-1', 'tool-2']);
+    expect(foldedSseTools[0]?.output).toContain('linting src...');
+    expect(foldedSseTools[1]?.output).toContain('running unit tests...');
+
+    // Complete snapshot confirming both tool-1 and tool-2 is accepted
+    const completeSnap = makeSnapshot(126, [
+      { kind: 'message', role: 'user', id: 'u1', turn_id: 't1', text: 'Run parallel checks' },
+      { kind: 'message', role: 'assistant', id: 'a1', turn_id: 't1', text: 'Running' },
+      { kind: 'tool', id: 'tool-1', turn_id: 't2', label: 'Bash', command: 'npm run lint', output: 'linting src...\nok' },
+      { kind: 'tool', id: 'tool-2', turn_id: 't2', label: 'Bash', command: 'npm run test', output: 'running unit tests...\nok' },
+    ]);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([completeSnap], 126), cached, live)).toEqual([completeSnap]);
+    expect(mergeStreamFrames(cached, live, [completeSnap]).at(-1)).toEqual(completeSnap);
   });
 });
