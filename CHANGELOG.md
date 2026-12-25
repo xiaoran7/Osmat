@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 加固 `BackgroundProcessManager`（`apps/server/src/bg-process-manager.ts`）的 POSIX 进程组清理与 `cwd` 目录校验：为 `ManagedBackgroundTask` 新增 `needsGroupCleanup` 追踪标记（POSIX 仅在 `killProcessTreeSafe` 成功或 `-pid` 探测确认无存活成员后清零），使 `stopTask`、`stopTasksForWorkspace` 与 `stopAll` 在父 Shell 提前退出后仍能彻底回收孙进程且重复停止幂等防 PID 复用，并在 `pruneHistory` 中保留进程组仍存活的任务；为 `resolveConfinedCwd` 补齐 `realpathSync.native`/`statSync().isDirectory()` 异常捕获与 `startTask` 同步 `spawn()` 容错，普通文件、悬空软链接与无效目录统一返回结构化 `{ ok: false, error }` 而不再抛出未处理 `ENOTDIR`，新增回归测试 `apps/server/test/bg-process-manager.test.ts`。
+- 加固 `BackgroundProcessManager`（`apps/server/src/bg-process-manager.ts`）的 POSIX 进程组清理与 `cwd` 目录校验：为 POSIX 任务引入轻量 `/bin/sh` 进程组守护句柄（`PosixProcessGroupHandle`），通过状态管道（fd 3）即时回报内层 Shell 退出码、通过继承哨兵管道（fd 5）持续持有该进程组直至全部后代自然收尾后释放所有权，使 `stopTask`、`stopTasksForWorkspace` 与 `stopAll` 在父 Shell 提前退出后仍能彻底回收孙进程且在后代自然退出与 PGID 复用后绝不误杀无关进程，并在 `pruneHistory` 中保留句柄仍活跃的任务；为 `resolveConfinedCwd` 补齐 `realpathSync.native`/`statSync().isDirectory()` 异常捕获与 `startTask` 同步 `spawn()` 容错，普通文件、悬空软链接与无效目录统一返回结构化 `{ ok: false, error }` 而不再抛出未处理 `ENOTDIR`，新增回归测试 `apps/server/test/bg-process-manager.test.ts`。
 
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 

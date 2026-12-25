@@ -5,9 +5,12 @@
  *
  * Author: Tanner
  */
+import type { ChildProcess, spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BackgroundProcessManager, buildBgProcessToolsRuntime } from '../src/bg-process-manager.js';
 
@@ -250,6 +253,63 @@ describe.skipIf(process.platform === 'win32')('BackgroundProcessManager POSIX pr
           // ignore
         }
       }
+    }
+  });
+});
+
+describe('BackgroundProcessManager POSIX process-group ownership (pure mock)', () => {
+  it('does not send any termination signal after parent exit, natural descendant exit, and PGID reuse', async () => {
+    const ws = makeUnicodeTempDir('osmat-bg-mock-');
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+
+    try {
+      const reusedPid = 42424;
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const statusPipe = new PassThrough();
+      const fakeGuardian = Object.assign(new EventEmitter(), {
+        pid: reusedPid,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        stdin,
+        stdout,
+        stderr,
+        stdio: [stdin, stdout, stderr, statusPipe],
+      }) as unknown as ChildProcess;
+
+      const mockSpawn = vi.fn(() => fakeGuardian) as unknown as typeof spawn;
+      const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
+
+      const mgr = new BackgroundProcessManager({ spawnProcess: mockSpawn });
+      const started = mgr.startTask({ workspaceRoot: ws, command: 'worker &', label: 'mock-launcher' });
+      expect(started.ok).toBe(true);
+      if (!started.ok) throw new Error(started.error);
+      expect(started.task.pid).toBe(reusedPid);
+
+      // 1. Parent launcher shell exits while descendants are still alive (guardian stays alive).
+      statusPipe.write('0\n');
+      const afterParentExit = mgr.listTasks(ws).find((t) => t.taskId === started.task.taskId);
+      expect(afterParentExit?.status).toBe('exited');
+      expect(afterParentExit?.exitCode).toBe(0);
+
+      // 2. Descendants exit naturally -> sentinel pipe closes -> guardian exits and releases ownership.
+      (fakeGuardian as unknown as { exitCode: number | null }).exitCode = 0;
+      statusPipe.end();
+      fakeGuardian.emit('exit', 0, null);
+      fakeGuardian.emit('close', 0, null);
+
+      // 3. OS reuses numeric PID/PGID 42424 for an unrelated live process (killSpy returns true for -42424 / 42424).
+      killSpy.mockClear();
+
+      // 4. Stopping the old task (via stopTask and stopAll) must NOT send any signal to the reused PGID.
+      const stopRes = await mgr.stopTask(started.task.taskId, ws);
+      expect(stopRes.ok).toBe(true);
+      await mgr.stopAll();
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(process, 'platform', originalPlatform);
     }
   });
 });
