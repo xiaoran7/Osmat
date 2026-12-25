@@ -108,10 +108,12 @@ fn host_rpc_err(request_id: &str, error: &str) -> Value {
 pub(crate) fn execute_host_rpc_command(cmd: &HostRpcCommand) -> Value {
     let req_id = cmd.request_id.as_str();
     match cmd.action.as_str() {
-        "workspace_files" => match workspace_files::execute(cmd.workspace.as_deref(), &cmd.params) {
-            Ok(data) => host_rpc_ok(req_id, data),
-            Err(code) => host_rpc_err(req_id, code),
-        },
+        "workspace_files" => {
+            match workspace_files::execute(cmd.workspace.as_deref(), &cmd.params) {
+                Ok(data) => host_rpc_ok(req_id, data),
+                Err(code) => host_rpc_err(req_id, code),
+            }
+        }
         "system_status" => match collect_system_status() {
             Ok(system) => host_rpc_ok(req_id, json!({ "system": system })),
             Err(err) => host_rpc_err(req_id, &err),
@@ -121,6 +123,10 @@ pub(crate) fn execute_host_rpc_command(cmd: &HostRpcCommand) -> Value {
         "desktop_capture" => desktop_dispatch(req_id, "capture", &cmd.params),
         "desktop_focus_window" => desktop_dispatch(req_id, "focus_window", &cmd.params),
         "desktop_input" => desktop_dispatch(req_id, "input", &cmd.params),
+        "desktop_stream_open" => match super::desktop_stream::open(&cmd.params) {
+            Ok(data) => host_rpc_ok(req_id, data),
+            Err(code) => host_rpc_err(req_id, &code),
+        },
         "desktop_open_local_page" => match cmd.params["url"].as_str().and_then(local_page) {
             Some(page) => {
                 desktop_dispatch(req_id, "open_local_page", &json!({"url": page.as_str()}))
