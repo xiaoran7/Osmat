@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复自托管 Web 网关模式登出、会话过期或切换账号/工作区时 `clearPlatformTenantCaches` 仅清理浏览器存储而遗留四个模块级内存缓存导致跨账号串台的问题：扩展 `clearPlatformTenantCaches`（`apps/web/src/lib/platformCacheReset.ts`）同步调用 `clearAgentHubInsightsCache`、`clearCachedRemoteSessionEvents`、`clearAllQuestionDrafts` 与 `disconnectArchiveSync`（并补齐 `archivedSessionsStore` 遗留作用域内存缓存清理，同时保留 `osmat.v24.ui-prefs`/`osmat-theme`/侧栏布局偏好）；在 `PlatformGatewayShell` 追踪租户作用域切换并清理缓存，在 `useAgentHubEndpoint` 网关模式卸载时兜底清理，新增回归测试 `apps/web/test/platform-tenant-isolation.test.ts`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

@@ -1,6 +1,7 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { computeDeterministicPrefixHash } from '@osmat/harness/prefix-hash';
-import { usePlatformGateway } from '../lib/platformGateway';
+import { clearPlatformTenantCaches } from '../lib/platformCacheReset';
+import { isPlatformGatewayBuild, usePlatformGateway } from '../lib/platformGateway';
 import { getStoredGatewayBaseUrl } from './productApiClient';
 import { readCachedAgentHubSnapshot, writeCachedAgentHubSnapshot, type CachedAgentHubSnapshot } from './agentHubFsm';
 import { setRemotePreferenceScope } from './remoteSessionPreferences';
@@ -98,6 +99,13 @@ export function useAgentHubEndpoint(settings: AgentHubEndpointSettings, onEndpoi
   );
   const onEndpointChangeRef = useRef(onEndpointChange);
   onEndpointChangeRef.current = onEndpointChange;
+  const gatewayEnabledRef = useRef(gateway.enabled);
+  gatewayEnabledRef.current = gateway.enabled;
+  useEffect(() => () => {
+    if (gatewayEnabledRef.current || isPlatformGatewayBuild()) {
+      clearPlatformTenantCaches();
+    }
+  }, []);
   useLayoutEffect(() => {
     const prevRevision = previous.current.revision;
     previous.current = { hub, account: stableAccount, revision };

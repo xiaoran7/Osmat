@@ -43,10 +43,8 @@ import {
 
 export { VerifyEmailView };
 
-function syncBootstrapTenantScope(account: PlatformAccountView | null | undefined): void {
-  setBootstrapSwrTenantScope(
-    account ? `${account.user.user_id}:${account.workspace?.workspace_owner_id ?? ''}` : '',
-  );
+export function resolvePlatformTenantScope(account: PlatformAccountView | null | undefined): string {
+  return account ? `${account.user.user_id}:${account.workspace?.workspace_owner_id ?? ''}` : '';
 }
 
 export async function performPlatformSignOut(): Promise<void> {
@@ -562,6 +560,17 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
   const [bootError, setBootError] = useState<unknown>(null);
   const [authNoticeKey, setAuthNoticeKey] = useState<'' | 'expired'>('');
   const recheckingRef = useRef(false);
+  const lastTenantScopeRef = useRef<string>('');
+
+  const applyAccountScope = useCallback((next: PlatformAccountView | null | undefined) => {
+    const nextScope = resolvePlatformTenantScope(next);
+    const prevScope = lastTenantScopeRef.current;
+    if (prevScope && prevScope !== nextScope) {
+      clearPlatformTenantCaches();
+    }
+    lastTenantScopeRef.current = nextScope;
+    setBootstrapSwrTenantScope(nextScope);
+  }, []);
 
   const toggleLocale = useCallback(() => {
     setLocaleState((prev) => {
@@ -618,11 +627,11 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
 
   const refreshAccount = useCallback(async (): Promise<PlatformAccountView | null> => {
     const next = await fetchPlatformAccount();
-    syncBootstrapTenantScope(next);
+    applyAccountScope(next);
     setBootError(null);
     setAccount(next);
     return next;
-  }, []);
+  }, [applyAccountScope]);
 
   const loadBootAccount = useCallback(async (): Promise<void> => {
     setBootError(null);
@@ -648,11 +657,12 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
   }, [isGatewayErrorView, loadBootAccount]);
 
   useEffect(() => {
-    syncBootstrapTenantScope(account);
-  }, [account]);
+    applyAccountScope(account);
+  }, [account, applyAccountScope]);
 
   const signOut = useCallback(async () => {
     await performPlatformSignOut();
+    lastTenantScopeRef.current = '';
     setLocaleState(readStoredLocale());
     setAuthNoticeKey('');
     setBootError(null);
@@ -665,6 +675,7 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
     void recheckPlatformAuthSession()
       .then((expired) => {
         if (expired) {
+          lastTenantScopeRef.current = '';
           setLocaleState(readStoredLocale());
           setAuthNoticeKey('expired');
           setBootError(null);
@@ -687,14 +698,14 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
       enabled,
       account: account ?? null,
       setAccount: (next: PlatformAccountView | null) => {
-        syncBootstrapTenantScope(next);
+        applyAccountScope(next);
         setAccount(next);
       },
       refreshAccount,
       signOut,
       notifyAuthExpired,
     }),
-    [account, enabled, notifyAuthExpired, refreshAccount, signOut],
+    [account, applyAccountScope, enabled, notifyAuthExpired, refreshAccount, signOut],
   );
 
   if (!enabled) return <>{children}</>;
@@ -759,7 +770,8 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
         onToggleTheme={toggleTheme}
         notice={authNotice}
         onAuthenticated={(signedIn) => {
-          syncBootstrapTenantScope(signedIn);
+          clearPlatformTenantCaches();
+          applyAccountScope(signedIn);
           setAuthNoticeKey('');
           setBootError(null);
           setAccount(signedIn);

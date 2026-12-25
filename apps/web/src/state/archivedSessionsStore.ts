@@ -380,9 +380,12 @@ export function disconnectArchiveSync(): void {
   }
   activeGatewayOrigin = '';
   if (storageKey === LEGACY_KEY) {
+    const hadMemory = Boolean(memoryCache?.size);
     shared = undefined;
     sendPatch = undefined;
+    memoryCache = null;
     refreshCapabilitySnapshot(true);
+    if (hadMemory) notifyAll();
     return;
   }
   shared = undefined;
