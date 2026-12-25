@@ -255,6 +255,7 @@ export class AgentHubGatewayClient {
       skipRetryableBody?: boolean;
     },
   ): Promise<BufferedRemoteResponse> {
+    const isGet = request.method === 'GET';
     const callerSignal = request.signal;
     const overallTimeout = AbortSignal.timeout(request.timeoutMs);
     const reqSignal = callerSignal ? AbortSignal.any([callerSignal, overallTimeout]) : overallTimeout;
@@ -270,25 +271,30 @@ export class AgentHubGatewayClient {
       const headers = { ...request.headers };
       delete headers['CF-Access-Client-Id'];
       delete headers['CF-Access-Client-Secret'];
-      const routeAbort = new AbortController();
-      const routeSignal = AbortSignal.any([reqSignal, routeAbort.signal]);
-      let timer = setTimeout(() => routeAbort.abort(new DOMException('Gateway connect timeout', 'TimeoutError')), connectTimeoutMs);
-      timer.unref?.();
+      const routeAbort = isGet ? new AbortController() : undefined;
+      const routeSignal = routeAbort ? AbortSignal.any([reqSignal, routeAbort.signal]) : reqSignal;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      if (routeAbort) {
+        timer = setTimeout(() => routeAbort.abort(new DOMException('Gateway connect timeout', 'TimeoutError')), connectTimeoutMs);
+        timer.unref?.();
+      }
 
       const consumeTailnetResponse = async (response: Response): Promise<BufferedRemoteResponse | null> => {
-        clearTimeout(timer);
+        if (timer) { clearTimeout(timer); timer = undefined; }
         if (response.status >= 300 && response.status < 400) {
           void response.body?.cancel().catch(() => undefined);
           this.markTailnetHealthy(route);
           return { ok: response.ok, status: response.status, retryAfter: null, text: '' };
         }
-        if (request.method === 'GET' && RETRYABLE_GATEWAY_STATUSES.has(response.status)) {
+        if (isGet && RETRYABLE_GATEWAY_STATUSES.has(response.status)) {
           void response.body?.cancel().catch(() => undefined);
           this.markTailnetCooldown(route);
           return null;
         }
-        timer = setTimeout(() => routeAbort.abort(new DOMException('Gateway body timeout', 'TimeoutError')), bodyTimeoutMs);
-        timer.unref?.();
+        if (routeAbort) {
+          timer = setTimeout(() => routeAbort.abort(new DOMException('Gateway body timeout', 'TimeoutError')), bodyTimeoutMs);
+          timer.unref?.();
+        }
         const isAuthError = response.status === 401 || response.status === 403;
         try {
           const text = await readResponseTextWithSignal(response, routeSignal);
@@ -325,14 +331,15 @@ export class AgentHubGatewayClient {
         if (buffered) return buffered;
       } catch (err) {
         if (callerSignal?.aborted) throw err;
+        const routeAborted = Boolean(routeAbort?.signal.aborted);
         const retryable = headersReceived
-          ? isRetryableBodyError(err, routeAbort.signal.aborted)
-          : (routeAbort.signal.aborted || describeGatewayFetchError(err).retryable);
+          ? isRetryableBodyError(err, routeAborted)
+          : (routeAborted || describeGatewayFetchError(err).retryable);
         if (!retryable) throw err;
         this.markTailnetCooldown(route);
-        if (request.method !== 'GET' || (overallTimeout.aborted && !routeAbort.signal.aborted)) throw err;
+        if (!isGet || (overallTimeout.aborted && !routeAborted)) throw err;
       } finally {
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         if (gate.releaseProbe) this.probing.delete(route);
       }
     }
