@@ -2,10 +2,28 @@
  * Osmat — Pure Helpers & Formatting Utilities for Magpie Gateway Console (`magpieStageHelpers.ts`).
  * Author: Tanner
  */
-import type { MagpieQuotaCard, MagpieQuotaWindow } from '@osmat/protocol';
+import type { MagpieDashboardSnapshot, MagpieQuotaCard, MagpieQuotaWindow } from '@osmat/protocol';
 import { formatCompactTokens, formatUsd } from './agenthubRemoteClient';
 
 export type MagpieStageTabId = 'quotas' | 'usage' | 'accounts' | 'models' | 'settings';
+
+export function isMagpieAccountsHealthy(
+  dashboard: MagpieDashboardSnapshot | null,
+  degradedSet: ReadonlySet<string>,
+): boolean {
+  if (!dashboard || degradedSet.has('accounts')) return false;
+  return Boolean(
+    dashboard.hello != null ||
+    dashboard.statusline != null ||
+    dashboard.usage != null ||
+    dashboard.concurrency != null ||
+    dashboard.limit != null ||
+    (dashboard.accounts?.length ?? 0) > 0 ||
+    (dashboard.recentRequests?.length ?? 0) > 0 ||
+    (dashboard.trace?.length ?? 0) > 0 ||
+    (dashboard.mcpServers?.length ?? 0) > 0,
+  );
+}
 
 export function formatMagpieResetTime(iso?: string): string {
   if (!iso) return '';
