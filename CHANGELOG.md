@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复工作区 Git Diff 采集对复合状态条目的处理缺陷（`apps/server/src/workspace-git-diff.ts`）：分离状态去重映射与 `parsedDiffs` 消费集合，使 `RD`（暂存重命名后工作区删除）按 `oldGitPath` 匹配真实删除块并输出单条 `deleted` 记录且不重复追加 `oldPath` 幽灵条目；对 `D  ` 与 `??`（`git rm --cached` 后工作区仍存在或重建文件）合并为单条 `modified` 记录，在安全边界与 48 KiB 上限内对比 `HEAD` 与工作区内容（支持二进制、内容一致 0 增删与越界软链过滤），补充 `apps/server/test/v276-workspace-git-diff.test.ts` 回归测试。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
