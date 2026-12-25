@@ -25,6 +25,7 @@ import {
   formatMagpieResetTime,
   getMagpieQuotaTone,
   getMagpieQuotaWidthPct,
+  isMagpieAccountsHealthy,
   partitionMagpieQuotaCards,
   resolveMagpieQuotaRemainingPct,
   selectMagpieDisplayWindows,
@@ -62,9 +63,12 @@ export function MagpieTelemetrySheet({
   const mcpProbeSeqRef = useRef<number>(0);
 
   const { config, dashboard, loadingDashboard, refreshingQuotas, savingConfig, window: win } = magpiePlugin;
+  const telemetryVersion = magpiePlugin.telemetryVersion ?? 0;
   const refreshError = magpiePlugin.dashboardError || magpiePlugin.statuslineError || null;
-  const isConnected = Boolean(dashboard?.ok) && !refreshError;
+  const hasHealthySnapshot = Boolean(dashboard?.ok);
   const errorMessage = refreshError || dashboard?.error || null;
+  const isConnected = hasHealthySnapshot && !errorMessage;
+  const hasErrorState = Boolean(errorMessage) || Boolean(dashboard && !dashboard.ok);
 
   useEffect(() => {
     mcpProbeSeqRef.current += 1;
@@ -72,7 +76,7 @@ export function MagpieTelemetrySheet({
     mcpProbeAbortRef.current = null;
     setTestingServer(null);
     setMcpTestOutput('');
-  }, [config.enabled, config.effectiveBaseUrl]);
+  }, [config.enabled, config.effectiveBaseUrl, telemetryVersion]);
 
   useEffect(() => () => {
     mcpProbeSeqRef.current += 1;
@@ -83,7 +87,7 @@ export function MagpieTelemetrySheet({
   useEffect(() => {
     if (!inline || !config.enabled) return;
     void magpiePlugin.refreshDashboard(win);
-  }, [inline, config.enabled, config.effectiveBaseUrl, win, magpiePlugin.refreshDashboard]);
+  }, [inline, config.enabled, config.effectiveBaseUrl, win, telemetryVersion, magpiePlugin.refreshDashboard]);
 
   const handleTabKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, idx: number) => {
     let nextIdx: number | null = null;
@@ -131,7 +135,7 @@ export function MagpieTelemetrySheet({
   const limit = dashboard?.limit ?? null;
   const usageHealthy = Boolean(dashboard && usage && usage.ok !== false && !degradedSet.has('usage'));
   const concurrencyHealthy = Boolean(dashboard && concurrency && concurrency.ok !== false && !degradedSet.has('concurrency'));
-  const accountsHealthy = Boolean(dashboard && !degradedSet.has('accounts'));
+  const accountsHealthy = isMagpieAccountsHealthy(dashboard, degradedSet);
   const usageWindowMismatch = Boolean(usage?.window && usage.window !== win);
   const usageMismatchSuffix = usageWindowMismatch ? m.mpStaleSnapshotSuffix(usage!.window) : '';
 
@@ -142,8 +146,8 @@ export function MagpieTelemetrySheet({
           <div className="mp-telemetry-host">
             <span className={`remote-status-dot ${isConnected ? 'online' : ''}`} />
             <span className="mono">{config.effectiveBaseUrl || m.mpUnconfiguredAddress}</span>
-            {refreshError ? (
-              <span className="pill pill-warn">{dashboard ? m.mpStaleData : m.mpSyncFailed}</span>
+            {hasErrorState ? (
+              <span className="pill pill-warn">{hasHealthySnapshot ? m.mpStaleData : m.mpSyncFailed}</span>
             ) : null}
             {dashboard?.hello?.version ? <span className="pill pill-muted mono">v{dashboard.hello.version}</span> : null}
             {dashboard?.probedAt ? <span className="muted-text tabular" style={{ fontSize: 11.5 }}>{m.mpSyncedAt(formatMagpieProbedAt(dashboard.probedAt))}</span> : null}

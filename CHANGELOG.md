@@ -58,6 +58,8 @@
 
 - 修复多轮同会话跨回合误报 `STALE_READ_CONFLICT` 与未读写入覆盖未提交人工修改的问题：`file_change_ledger` 新增可空 `author_session_id` 列及 `ensureCollabSchema` 幂等迁移（同步扩展 `FileChangeLedgerEntry`、`RecordChangeInput`、`ArbiterWorkspaceOpsOptions` 与 `/v1/arbiter/read|check|record` 透传 `sessionId`），`RepoArbiter.checkWriteAllowed` 仅在最新账本条目归属同一 `sessionId` 且磁盘哈希匹配 `nextHash` 时放行同会话续写（磁盘被外部修改、跨会话或缺失 `sessionId` 仍严格阻断）；并在 `ArbiterWorkspaceOps.checkWrite` 与 `POST /v1/arbiter/check` 增加仅针对未读已存在文件的单文件 Git 脏状态守卫（`git --literal-pathspecs status --porcelain=v1 -z -- <relPath>`），拦截未读覆盖已追踪未提交本地改动并提示先调用 `read_file` 保留人工修改（非 Git 目录与已有读快照路径零子进程开销）。
 
+- 修复 Web Magpie 遥测在非 2xx 网关错误、手动配额恢复与同地址凭据轮换下的状态失真：`fetchMagpieDashboard` 新增非 2xx 结构化快照判定，对通用错误 JSON 响应返回 `null`（保留结构化降级快照兼容）；`useMagpiePluginStore` 在 `null` 或 `snap.ok === false` 时保留上一份健康快照并记录 `dashboardError`，`MagpieStage` 与 `MagpieTelemetrySheet` 准确展示"数据过期"/"同步失败"且不再误显"待同步"；`refreshQuotas` 成功时从 `degradedEndpoints` 清除 `quotas`、更新 `probedAt`，并在无历史快照水合时经 `isMagpieAccountsHealthy` 令未拉取账号展示 `--`；新增单调 `telemetryVersion` 计数器并在同 URL 凭据变更时递增，驱动状态摘要、仪表盘与模型目录自动重拉。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。

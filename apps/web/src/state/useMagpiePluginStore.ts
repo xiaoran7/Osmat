@@ -68,6 +68,7 @@ export interface MagpiePluginStore {
   dashboard: MagpieDashboardSnapshot | null;
   statuslineError?: string | null;
   dashboardError?: string | null;
+  telemetryVersion?: number;
   window: MagpieUsageWindow;
   setWindow: (win: MagpieUsageWindow) => void;
   sheetOpen: boolean;
@@ -102,6 +103,7 @@ export function useMagpiePluginStore(params: {
   const [dashboard, setDashboard] = useState<MagpieDashboardSnapshot | null>(null);
   const [statuslineError, setStatuslineError] = useState<string | null>(null);
   const [dashboardError, setDashboardError] = useState<string | null>(null);
+  const [telemetryVersion, setTelemetryVersion] = useState<number>(0);
   const [windowVal, setWindowVal] = useState<MagpieUsageWindow>('24h');
   const [sheetOpen, setSheetOpen] = useState<boolean>(false);
   const [loadingDashboard, setLoadingDashboard] = useState<boolean>(false);
@@ -240,7 +242,7 @@ export function useMagpiePluginStore(params: {
       }
       window.clearInterval(timer);
     };
-  }, [config.enabled, config.effectiveBaseUrl, connectionMode]);
+  }, [config.enabled, config.effectiveBaseUrl, connectionMode, telemetryVersion]);
 
   const refreshDashboard = useCallback(async (winOverride?: MagpieUsageWindow, options?: { forceRefresh?: boolean }) => {
     if (!enabledRef.current || !effectiveBaseUrlRef.current || isMagpieModeBlocked(connectionModeRef.current)) {
@@ -259,7 +261,7 @@ export function useMagpiePluginStore(params: {
         ...(options?.forceRefresh === true ? { forceRefresh: true } : {}),
       });
       if (gen !== dashboardGenRef.current || controller.signal.aborted || !enabledRef.current) return;
-      if (snap) {
+      if (snap && snap.ok) {
         setDashboard(snap);
         setDashboardError(null);
         if (snap.statusline) {
@@ -267,7 +269,7 @@ export function useMagpiePluginStore(params: {
           if (snap.statusline.ok) setStatuslineError(null);
         }
       } else {
-        setDashboardError('网关遥测刷新失败，当前显示可能已过期');
+        setDashboardError(snap?.error?.trim() || '网关遥测刷新失败，当前显示可能已过期');
       }
     } finally {
       if (gen === dashboardGenRef.current) {
@@ -280,7 +282,7 @@ export function useMagpiePluginStore(params: {
     if (sheetOpen && config.enabled && config.effectiveBaseUrl && !isMagpieModeBlocked(connectionMode)) {
       void refreshDashboard(windowVal);
     }
-  }, [sheetOpen, config.enabled, config.effectiveBaseUrl, connectionMode, windowVal, refreshDashboard]);
+  }, [sheetOpen, config.enabled, config.effectiveBaseUrl, connectionMode, windowVal, telemetryVersion, refreshDashboard]);
 
   const saveConfig = useCallback(async (patch: MagpiePluginConfigPatch) => {
     const seq = ++saveSeqRef.current;
@@ -305,6 +307,7 @@ export function useMagpiePluginStore(params: {
         abortAndInvalidateTelemetry();
         setDashboard(null);
         setStatusline(null);
+        setTelemetryVersion((v) => v + 1);
       }
       if (!updated.enabled) {
         setSheetOpen(false);
@@ -347,7 +350,12 @@ export function useMagpiePluginStore(params: {
         const nowIso = new Date().toISOString();
         setDashboard((prev) =>
           prev
-            ? { ...prev, quotas: { ok: true, updatedAt: nowIso, cards } }
+            ? {
+                ...prev,
+                probedAt: nowIso,
+                degradedEndpoints: (prev.degradedEndpoints ?? []).filter((ep) => ep !== 'quotas'),
+                quotas: { ok: true, updatedAt: nowIso, cards },
+              }
             : {
                 ok: true,
                 configured: true,
@@ -412,6 +420,7 @@ export function useMagpiePluginStore(params: {
     dashboard,
     statuslineError,
     dashboardError,
+    telemetryVersion,
     window: windowVal,
     setWindow: setWindowVal,
     sheetOpen,
@@ -429,7 +438,7 @@ export function useMagpiePluginStore(params: {
     invokeMcpTool,
     fetchSessionRoute,
   }), [
-    config, configLoaded, statusline, dashboard, statuslineError, dashboardError, windowVal, sheetOpen, loadingDashboard,
+    config, configLoaded, statusline, dashboard, statuslineError, dashboardError, telemetryVersion, windowVal, sheetOpen, loadingDashboard,
     refreshingQuotas, savingConfig, reloadConfig, saveConfig, probeConnection,
     refreshDashboard, refreshQuotas, toggleMcpServer, listMcpTools, invokeMcpTool, fetchSessionRoute,
   ]);
