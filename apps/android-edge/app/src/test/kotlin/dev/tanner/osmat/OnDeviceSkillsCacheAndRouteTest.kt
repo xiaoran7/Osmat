@@ -22,6 +22,8 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
+import java.util.Locale
 
 /**
  * Regression tests for [OnDeviceFileAndSkillTools] in-memory skills cache,
@@ -117,13 +119,19 @@ class OnDeviceSkillsCacheAndRouteTest {
             assertTrue(promptAfterExternal.contains("- beta (Beta): External edit"))
             assertFalse(promptAfterExternal.contains("alpha"))
 
-            // 1b. Same-length, identical-mtime atomic replace (mv) invalidates cache via fileKey (inode)
+            // 1b. Same-length atomic replace (mv) invalidates cache via fileKey (inode) on POSIX,
+            // or via mtime on filesystems where BasicFileAttributes.fileKey() is null (e.g. Windows NTFS).
             val originalAttrs = Files.readAttributes(skillsFile.toPath(), BasicFileAttributes::class.java)
             val sameLenJson = """[{"id":"zeta","name":"Zeta","description":"External edit","category":"custom","content":"v2 body","enabled":true,"builtIn":false,"source":"user","updatedAt":"2026-12-25T00:00:00Z"}]"""
             assertEquals(externalJson.toByteArray(StandardCharsets.UTF_8).size, sameLenJson.toByteArray(StandardCharsets.UTF_8).size)
             val replacementTmp = File(dir, "skills.external.tmp")
             replacementTmp.writeText(sameLenJson, StandardCharsets.UTF_8)
-            Files.setLastModifiedTime(replacementTmp.toPath(), originalAttrs.lastModifiedTime())
+            val replacementMtime = if (originalAttrs.fileKey() != null) {
+                originalAttrs.lastModifiedTime()
+            } else {
+                FileTime.from(originalAttrs.lastModifiedTime().toInstant().plusSeconds(1))
+            }
+            Files.setLastModifiedTime(replacementTmp.toPath(), replacementMtime)
             Files.move(replacementTmp.toPath(), skillsFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
             val afterAtomicReplace = OnDeviceFileAndSkillTools.listSkills(store)
             assertEquals(listOf("zeta"), afterAtomicReplace.map { it.id })
@@ -286,9 +294,11 @@ class OnDeviceSkillsCacheAndRouteTest {
             val cachedBefore = OnDeviceFileAndSkillTools.listSkills(store)
             assertSame(cachedBefore, OnDeviceFileAndSkillTools.listSkills(store))
 
-            // 1. Make storageDir read-only so write fails while skills.json keeps the exact same fingerprint
-            assertTrue(dir.setWritable(false))
-            var threwOnDirReadOnly = false
+            // 1. Cross-platform mandatory check: occupy skills.json.tmp with a directory so FileOutputStream(tmp)
+            // throws IOException on all OSes (Windows/Linux/macOS/Android) while skills.json keeps the exact same fingerprint.
+            val tmpBlockingDir = File(dir, "skills.json.tmp")
+            assertTrue(tmpBlockingDir.mkdir())
+            var threwOnTmpDirConflict = false
             try {
                 OnDeviceFileAndSkillTools.upsertSkill(
                     configStore = store,
@@ -300,16 +310,42 @@ class OnDeviceSkillsCacheAndRouteTest {
                     enabled = true,
                 )
             } catch (_: IOException) {
-                threwOnDirReadOnly = true
+                threwOnTmpDirConflict = true
             } finally {
-                dir.setWritable(true)
+                tmpBlockingDir.deleteRecursively()
             }
-            assertTrue("Expected IOException when storageDir is read-only", threwOnDirReadOnly)
+            assertTrue("Expected IOException when skills.json.tmp is a directory", threwOnTmpDirConflict)
 
             // Cache must have been cleared even though skills.json on disk has the identical fingerprint
-            val reloadedAfterWriteFail = OnDeviceFileAndSkillTools.listSkills(store)
-            assertNotSame("skillsCache must be invalidated on persist failure", cachedBefore, reloadedAfterWriteFail)
-            assertEquals(listOf("alpha"), reloadedAfterWriteFail.map { it.id })
+            val reloadedAfterTmpFail = OnDeviceFileAndSkillTools.listSkills(store)
+            assertNotSame("skillsCache must be invalidated on persist failure", cachedBefore, reloadedAfterTmpFail)
+            assertEquals(listOf("alpha"), reloadedAfterTmpFail.map { it.id })
+
+            // 1b. POSIX-only extra check: make storageDir read-only (Windows NTFS ignores directory read-only bit for child creation)
+            val isWindows = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT).contains("win")
+            if (!isWindows && dir.setWritable(false)) {
+                var threwOnDirReadOnly = false
+                try {
+                    OnDeviceFileAndSkillTools.upsertSkill(
+                        configStore = store,
+                        id = "beta-ro",
+                        name = "Beta RO",
+                        description = "Should fail",
+                        category = "custom",
+                        content = "fail",
+                        enabled = true,
+                    )
+                } catch (_: IOException) {
+                    threwOnDirReadOnly = true
+                } finally {
+                    dir.setWritable(true)
+                }
+                assertTrue("Expected IOException when storageDir is read-only", threwOnDirReadOnly)
+
+                val reloadedAfterReadOnlyFail = OnDeviceFileAndSkillTools.listSkills(store)
+                assertNotSame("skillsCache must be invalidated on read-only dir failure", reloadedAfterTmpFail, reloadedAfterReadOnlyFail)
+                assertEquals(listOf("alpha"), reloadedAfterReadOnlyFail.map { it.id })
+            }
 
             // 2. Replace target with a directory so tmp.renameTo(target) fails and fallback target.writeBytes throws
             val skillsFile = File(dir, "skills.json")
