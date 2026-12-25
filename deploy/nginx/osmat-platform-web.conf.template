@@ -228,6 +228,22 @@ server {
     }
 
     location ^~ /v3/remote/ {
+        location ~ ^/v3/remote/runners/[^/]+/desktop/stream$ {
+            proxy_pass ${GATEWAY_ORIGIN};
+            proxy_buffering off;
+            proxy_cache off;
+            gzip off;
+            chunked_transfer_encoding on;
+            proxy_read_timeout 1h;
+            proxy_send_timeout 1h;
+            add_header Cache-Control "no-store" always;
+            add_header X-Accel-Buffering no always;
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header X-Frame-Options "DENY" always;
+            add_header Referrer-Policy "no-referrer" always;
+            add_header Content-Security-Policy "default-src 'none'; frame-ancestors 'none'" always;
+        }
+
         proxy_pass ${GATEWAY_ORIGIN};
         proxy_read_timeout 60s;
         proxy_send_timeout 60s;
