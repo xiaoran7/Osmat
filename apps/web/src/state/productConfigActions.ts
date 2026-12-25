@@ -5,7 +5,7 @@
  * - `.Osmat` standard local agent directory reveal action
  * Author: Tanner
  */
-import { classifyMagpieModel, type RawMagpieModel } from '@osmat/plugins';
+import { classifyMagpieModel, resolveModelListUrl, type RawMagpieModel } from '@osmat/plugins';
 import type {
   FcmPushSendResult,
   FcmPushStatusResponse,
@@ -14,6 +14,7 @@ import type {
   LocalIntegrationsDiscoveryResult,
   ModelDescriptor,
 } from '@osmat/protocol';
+import { cleanBaseUrl } from './modelProviderProfiles';
 import {
   getActiveConnectionInfo,
   resolveHubApiUrl,
@@ -23,10 +24,10 @@ import {
 import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBridge';
 
 export function normalizeModelEndpointBase(rawUrl: string): string {
-  return rawUrl
-    .trim()
+  return cleanBaseUrl(rawUrl)
     .replace(/\/+$/, '')
-    .replace(/\/v1(?:\/(?:models|chat\/completions|responses|messages))?$/i, '')
+    .replace(/\/v1\/(?:models|chat\/completions|responses|messages)$/i, '/v1')
+    .replace(/(?<!\/openai)\/v1$/i, '')
     .replace(/\/+$/, '');
 }
 
@@ -248,6 +249,7 @@ export async function probeEndpointModels(params: {
   apiKey?: string;
   clearApiKey?: boolean;
   savedMaskedKey?: string;
+  profileId?: string;
   signal?: AbortSignal;
 }): Promise<{ ok: boolean; models: ModelDescriptor[]; error?: string; aborted?: boolean }> {
   const conn = getActiveConnectionInfo();
@@ -266,6 +268,7 @@ export async function probeEndpointModels(params: {
           ...(cleanBase ? { baseUrl: cleanBase } : {}),
           ...(cleanKey ? { apiKey: cleanKey } : {}),
           ...(params.clearApiKey ? { clearApiKey: true } : {}),
+          ...(params.profileId?.trim() ? { profileId: params.profileId.trim() } : {}),
         }),
       },
       10_000,
@@ -305,7 +308,7 @@ export async function probeEndpointModels(params: {
   }
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (cleanKey) headers.Authorization = `Bearer ${cleanKey}`;
-  const res = await fetchJsonWithTimeout(`${cleanBase}/v1/models`, { headers, signal: params.signal }, 8_000);
+  const res = await fetchJsonWithTimeout(resolveModelListUrl(cleanBase), { headers, signal: params.signal }, 8_000);
   if (res.aborted) return { ok: false, models: [], aborted: true };
   if (res.ok) {
     const list = extractModelsFromProbePayload(res.rawJson ?? res.data);

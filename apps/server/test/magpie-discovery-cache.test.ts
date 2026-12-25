@@ -27,6 +27,57 @@ describe('@osmat/server Magpie discovery cache (per-store, positive-only)', () =
     invalidateMagpieDiscoveryCache();
   });
 
+  it('lists models from the path of the configured OpenAI-compatible base', async () => {
+    const requested: string[] = [];
+    globalThis.fetch = (async (input) => {
+      requested.push(String(input));
+      return modelsResponse(['openai/gpt-5']);
+    }) as typeof fetch;
+    for (const base of ['/openai', '/openai/v1/', '/v1beta/openai', '/v1/models']) {
+      await discoverMagpieModelsReadOnly(new OsmatHubStore(), `https://gw.example.com${base}`, 'sk-list', undefined, { useCache: false });
+    }
+    expect(requested).toEqual([
+      'https://gw.example.com/openai/models',
+      'https://gw.example.com/openai/v1/models',
+      'https://gw.example.com/v1beta/openai/models',
+      'https://gw.example.com/v1/models',
+    ]);
+  });
+
+  it('AgentHub and chat discover models on gateways that only serve /openai/v1/models', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'osmat-openai-v1-'));
+    const usedModels: string[] = [];
+    const srv = createOsmatServer({
+      port: 0, skipAdbProbe: true, workspaceDir: dir, dataDir: join(dir, 'data'), magpieUrl: 'https://gw.example.com/openai/v1',
+      fetchImpl: async (input) =>
+        String(input) === 'https://gw.example.com/openai/v1/models' ? modelsResponse(['openai/gpt-live']) : new Response('', { status: 404 }),
+      streamTurnOverride: async (req) => {
+        usedModels.push(req.model.id);
+        return {
+          ok: true, protocolUsed: 'openai-completions', stopReason: 'end_turn', text: 'ok', thinking: '', toolCalls: [],
+          resolvedModel: req.model.id, resolvedProvider: 'openai', ttftMs: 1,
+          usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+    const { url } = await srv.start(0, '127.0.0.1');
+    try {
+      const listed = (await (await fetch(`${url}/v1/osmat-runner/models`)).json()) as { models: Array<{ id: string }> };
+      expect(listed.models.map((m) => m.id)).toEqual(['openai/gpt-live']);
+      invalidateMagpieDiscoveryCache();
+      const run = await fetch(`${url}/v1/runs/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: 'openai-v1', prompt: 'hi', modelId: '' }),
+      });
+      expect(await run.text()).not.toContain('run_error');
+      expect(usedModels[0]).toBe('openai/gpt-live');
+    } finally {
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('does not poison normal 3500ms probes or other stores when a fast-mode 800ms probe times out, and does not coalesce across timeout tiers', async () => {
     let calls = 0;
     globalThis.fetch = (async (_input, init) => {
