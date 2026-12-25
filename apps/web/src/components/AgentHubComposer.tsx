@@ -330,7 +330,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
     isInputActiveRef.current = () => {
       if (imeGuard.isComposing() || voiceActiveRef.current) return true;
       const el = textareaRef.current;
-      return Boolean(el && typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number' && el.selectionStart !== el.selectionEnd);
+      return Boolean(el && typeof document !== 'undefined' && document.activeElement === el);
     };
     return () => { isInputActiveRef.current = () => false; };
   }, [imeGuard, isInputActiveRef]);

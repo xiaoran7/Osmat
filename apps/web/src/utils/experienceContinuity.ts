@@ -147,12 +147,16 @@ export function safeGetStorage(kind: 'local' | 'session', key: string): string |
   }
 }
 
-export function safeSetStorage(kind: 'local' | 'session', key: string, value: string): void {
-  if (typeof window === 'undefined') return;
+export function safeSetStorage(kind: 'local' | 'session', key: string, value: string): boolean {
+  if (typeof window === 'undefined') return false;
   try {
     const store = kind === 'local' ? window.localStorage : window.sessionStorage;
-    store?.setItem(key, value);
-  } catch { /* ignore quota or private mode */ }
+    if (!store) return false;
+    store.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /* ==========================================================================
@@ -308,15 +312,15 @@ export function readSessionDraft(scopeKey: string): string {
   return typeof map[scopeKey] === 'string' ? map[scopeKey]! : '';
 }
 
-export function writeSessionDraft(scopeKey: string, text: string): void {
-  if (!scopeKey) return;
+export function writeSessionDraft(scopeKey: string, text: string): boolean {
+  if (!scopeKey) return false;
   ensureDraftStorageListener();
   const map = readDraftMap();
-  bumpDraftScopeRevision(scopeKey);
   if (!text) {
     if (!(scopeKey in map)) {
+      bumpDraftScopeRevision(scopeKey);
       syncDraftMirrorFromMap(map);
-      return;
+      return true;
     }
     delete map[scopeKey];
   } else {
@@ -326,8 +330,9 @@ export function writeSessionDraft(scopeKey: string, text: string): void {
       existingKeys[existingKeys.length - 1] === scopeKey &&
       existingKeys.length <= MAX_STORED_DRAFTS
     ) {
+      bumpDraftScopeRevision(scopeKey);
       syncDraftMirrorFromMap(map);
-      return;
+      return true;
     }
     delete map[scopeKey];
     map[scopeKey] = text;
@@ -338,8 +343,14 @@ export function writeSessionDraft(scopeKey: string, text: string): void {
       }
     }
   }
-  safeSetStorage('local', DRAFTS_STORAGE_KEY, JSON.stringify(map));
+  const wrote = safeSetStorage('local', DRAFTS_STORAGE_KEY, JSON.stringify(map));
+  if (!wrote) {
+    syncDraftMirrorFromMap(readDraftMap());
+    return false;
+  }
+  bumpDraftScopeRevision(scopeKey);
   syncDraftMirrorFromMap(map);
+  return true;
 }
 
 export function migrateSessionDraft(fromKey: string, toKey: string): boolean {
@@ -365,7 +376,11 @@ export function migrateSessionDraft(fromKey: string, toKey: string): boolean {
       delete map[oldKey];
     }
   }
-  safeSetStorage('local', DRAFTS_STORAGE_KEY, JSON.stringify(map));
+  const wrote = safeSetStorage('local', DRAFTS_STORAGE_KEY, JSON.stringify(map));
+  if (!wrote) {
+    syncDraftMirrorFromMap(readDraftMap());
+    return false;
+  }
   bumpDraftScopeRevision(fromKey);
   bumpDraftScopeRevision(toKey);
   syncDraftMirrorFromMap(map);
@@ -417,9 +432,10 @@ export function useDraftPersistence(
     if (getMirroredSessionDraft(targetScope) === nextText) {
       return;
     }
-    writeSessionDraft(targetScope, nextText);
-    snapshot.text = nextText;
-    snapshot.revision = getDraftScopeRevision(targetScope);
+    if (writeSessionDraft(targetScope, nextText)) {
+      snapshot.text = nextText;
+      snapshot.revision = getDraftScopeRevision(targetScope);
+    }
   };
 
   const flush = () => {
@@ -441,6 +457,7 @@ export function useDraftPersistence(
       if (document.hidden) flush();
     };
     const unregisterPreRelease = registerPreReleaseFlushHandler(flush);
+    window.addEventListener('beforeunload', flush);
     window.addEventListener('pagehide', flush);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
@@ -448,6 +465,7 @@ export function useDraftPersistence(
         scopeKey,
         scopeKeyRef.current === scopeKey ? latestRef.current.current : scopeSnapshotRef.current.text,
       );
+      window.removeEventListener('beforeunload', flush);
       window.removeEventListener('pagehide', flush);
       document.removeEventListener('visibilitychange', onVisibility);
       unregisterPreRelease();
