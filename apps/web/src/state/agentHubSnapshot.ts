@@ -7,9 +7,38 @@ import { resolveHubApiUrl } from './productApiClient';
 type Snapshot = Awaited<ReturnType<typeof fetchRemoteSessionsSnapshot>>;
 type SessionList = Pick<RemoteSessionsSnapshot, 'cursor' | 'runners' | 'sessions'>;
 
+export interface VerifiedLocalDeviceProof {
+  endpointKey: string;
+  id: string | null;
+}
+
 export function canReadLocalRunner() {
   return typeof window !== 'undefined' && !isPlatformGatewayBuild() && !isAndroidLoopbackHostRuntime() &&
     Boolean(localPageUrl(new URL(resolveHubApiUrl('/'), window.location.href).href));
+}
+
+export function resolveVerifiedLocalDeviceProof(
+  endpointKey: string,
+  snap: Pick<Snapshot, 'gateway' | 'error' | 'runners'>,
+): VerifiedLocalDeviceProof | null {
+  if (snap.gateway || snap.error) return null;
+  return {
+    endpointKey,
+    id: canReadLocalRunner() ? snap.runners.find((r) => r.localDirect && r.online)?.id ?? null : null,
+  };
+}
+
+export function selectRunnersNeedingHello(
+  runners: readonly RemoteSessionsSnapshot['runners'][number][],
+  opts: { pending: boolean; forceHello: boolean; isStale: (runnerId: string) => boolean },
+): string[] {
+  return runners
+    .filter((r) => {
+      if (!r.online || (opts.pending && !r.localDirect)) return false;
+      if (opts.forceHello || !r.hasFullDiscovery || !r.models) return true;
+      return opts.isStale(r.id);
+    })
+    .map((r) => r.id);
 }
 
 export async function readSessionSnapshots(
