@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复全局 `Alt+1/2/3` 快捷键在可编辑控件/IME 组合态下误拦截输入及 macOS `Option+1/2/3` 失效的问题，并统一快捷键徽标与可用能力过滤（`apps/web/src/utils/globalShortcutGuard.ts`、`CommandPaletteAndCheckpoints.tsx`、`keyboardShortcuts.ts`、`KeyboardShortcutsModal.tsx`、`App.tsx`）：为 `Alt+1/2/3` 补齐 `isComposing` 与 `isEditableShortcutTarget` 守卫并兼容 `event.code`（`Digit1`/`Digit2`/`Digit3`），命令面板改用 `formatShortcutLabel` 按平台渲染 `Option+1`/`Cmd+I`/`Cmd+F`/`Cmd+/` 与 `Alt+1`/`Ctrl+I`/`Ctrl+F`/`Ctrl+/`，快捷键弹窗按 `dovetEnabled` 与 `hasLocalChat` 隐藏当前不可用的 Dovet 与会话内查找条目。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
