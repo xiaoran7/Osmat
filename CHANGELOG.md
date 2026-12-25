@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复云端网关初始化管理员表单在并发已完成初始化（`/v1/auth/setup` 返回 `admin_already_exists`）后仍停留在初始化模式的问题（`apps/web/src/components/PlatformGatewayShell.tsx`）：`AccountGateView.submitSignIn` 检测到 `PlatformAccountError` 且 `code === "admin_already_exists"` 时自动将 `needsSetup` 切为 `false`，保留已填邮箱与密码并展示既有登录提示（不自动提交登录），其余初始化错误继续保留初始化表单；在 `apps/web/test/platform-gateway-auth-recovery.test.ts` 补齐行为回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
