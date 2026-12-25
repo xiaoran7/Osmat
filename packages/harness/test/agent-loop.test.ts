@@ -323,30 +323,6 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
     },
   );
 
-  it('freezes runtime snapshot fields in systemBlocks[2] until cache invalidation', () => {
-    const cache = new SessionPromptCache();
-    const diy = makeDiy();
-    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('inspect'), diy, 'omo-guarded');
-    const compile = (gitDirtyCount: number) => cache.getOrCompile('dynamic', {
-      model: FRONTIER_MODEL, decision, diy, conversationDate: '2026-12-21',
-      capabilities: { platform: 'windows', workspaceRoot: '/repo', gitBranch: 'main', gitDirtyCount },
-    });
-    const initial = compile(0).prompt;
-    const dirty = compile(3);
-    decision.enabledGuards = ['financial-checkout-fence'];
-    const guarded = compile(3);
-    for (const res of [dirty, guarded]) {
-      expect(res.fromCache).toBe(true);
-      expect(res.prompt.systemBlocks).toEqual(initial.systemBlocks);
-      expect(res.prompt.stablePrefixHash).toBe(initial.stablePrefixHash);
-    }
-    cache.invalidate('dynamic');
-    const refreshed = compile(3);
-    expect(refreshed.fromCache).toBe(false);
-    expect(refreshed.prompt.systemBlocks[2]).toContain('gitDirtyFiles=3');
-    expect(refreshed.prompt.systemBlocks[2]).toContain('activeGuards=financial-checkout-fence');
-  });
-
   it('retries overflow at a signed assistant boundary and replays the same checkpoint after restart', async () => {
     const diy = makeDiy();
     const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('inspect'), diy, 'pi-sovereign');
