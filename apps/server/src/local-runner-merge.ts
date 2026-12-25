@@ -6,6 +6,7 @@
  */
 import { createHash } from 'node:crypto';
 import { readReasoningEfforts } from '@osmat/protocol';
+import { resolveCrossIdSessionPrecedence } from './local-runner-protocol.js';
 import type { ProductStore } from './product-store.js';
 
 export const REMOTE_WORKSPACE_ID_RE = /^ws-[A-Za-z0-9_-]{1,24}-[0-9a-f]{16}$/u;
@@ -577,11 +578,19 @@ export function mergeDedupedRemoteSessions(
       const incomingStale = prevActivityMs > 0 && incomingActivityMs > 0 && incomingActivityMs < prevActivityMs;
       const incomingNewer = prevActivityMs > 0 && incomingActivityMs > prevActivityMs;
       const maxActivityMs = Math.max(prevActivityMs, incomingActivityMs);
-      if (
-        !sameHubId &&
-        (incomingStale ||
-          remoteSessionPriorityScore({ ...binding, online: true }) < remoteSessionPriorityScore(prev))
-      ) {
+      const rawPrevGen = prevBinding.host_generation ?? prev.host_generation;
+      const prevHostGen = typeof rawPrevGen === 'string' ? rawPrevGen.trim() : '';
+      const crossIdPrecedence = sameHubId
+        ? null
+        : resolveCrossIdSessionPrecedence({
+            prevHostGen,
+            liveHostGen,
+            incomingStale,
+            incomingNewer,
+            prevPriorityScore: remoteSessionPriorityScore(prev),
+            incomingPriorityScore: remoteSessionPriorityScore({ ...binding, online: true }),
+          });
+      if (crossIdPrecedence?.keepExisting) {
         const prevControlConnected = Boolean(prevBinding.control_connected ?? prev.control_connected);
         const clearPrevDesktopActive =
           prevControlConnected && (prev.desktop_active === true || prevBinding.desktop_active === true);
@@ -590,13 +599,13 @@ export function mergeDedupedRemoteSessions(
           provider: typeof prev.provider === 'string' && prev.provider ? prev.provider : provider,
           online: true,
           ...(clearPrevDesktopActive ? { desktop_active: false } : {}),
-          ...(liveHostGen ? { host_generation: liveHostGen } : {}),
+          ...(crossIdPrecedence.stampLiveHostGen ? { host_generation: liveHostGen } : {}),
           ...(maxActivityMs > 0 ? { last_activity_at_ms: maxActivityMs } : {}),
           ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
           binding: {
             ...prevBinding,
             ...(clearPrevDesktopActive ? { desktop_active: false } : {}),
-            ...(liveHostGen ? { host_generation: liveHostGen } : {}),
+            ...(crossIdPrecedence.stampLiveHostGen ? { host_generation: liveHostGen } : {}),
             ...(maxActivityMs > 0 ? { last_activity_at_ms: maxActivityMs } : {}),
             ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
           },
@@ -605,10 +614,11 @@ export function mergeDedupedRemoteSessions(
         if (provKey) sessionIdxByProviderKey.set(provKey, existingIdx);
         continue;
       }
+      const effectiveIncomingStale = incomingStale && !crossIdPrecedence?.prevGenerationStale;
       const freshExecState = prevBinding.execution_state ?? prev.execution_state;
       const freshControl = prevBinding.control_connected ?? prev.control_connected;
       const freshTurnId = prevBinding.current_turn_id !== undefined ? prevBinding.current_turn_id : prev.current_turn_id;
-      const resolvedControlConnected = incomingStale
+      const resolvedControlConnected = effectiveIncomingStale
         ? (prev.control_connected ?? prevBinding.control_connected ?? binding.control_connected)
         : (binding.control_connected ?? prev.control_connected);
       const resolvedDesktopActive = resolveMergedDesktopActive(
@@ -616,9 +626,14 @@ export function mergeDedupedRemoteSessions(
         prevBinding,
         binding,
         resolvedControlConnected,
-        incomingStale,
+        effectiveIncomingStale,
         incomingNewer,
       );
+      const clearStaleTurnId =
+        !effectiveIncomingStale &&
+        !sameHubId &&
+        binding.current_turn_id === undefined &&
+        (prev.current_turn_id !== undefined || prevBinding.current_turn_id !== undefined);
       setAt(existingIdx, {
         ...prev,
         gateway_history: prev.gateway_history === true && sameHubId,
@@ -626,26 +641,32 @@ export function mergeDedupedRemoteSessions(
         provider: typeof prev.provider === 'string' && prev.provider ? prev.provider : provider,
         online: true,
         ...(liveHostGen ? { host_generation: liveHostGen } : {}),
-        execution_state: incomingStale
+        execution_state: effectiveIncomingStale
           ? (prev.execution_state ?? prevBinding.execution_state ?? binding.execution_state)
           : (binding.execution_state ?? prev.execution_state),
         control_connected: resolvedControlConnected,
         ...(resolvedDesktopActive !== undefined ? { desktop_active: resolvedDesktopActive } : {}),
-        ...(incomingStale && freshTurnId !== undefined
+        ...(effectiveIncomingStale && freshTurnId !== undefined
           ? { current_turn_id: freshTurnId }
-          : !incomingStale && binding.current_turn_id !== undefined
+          : !effectiveIncomingStale && binding.current_turn_id !== undefined
             ? { current_turn_id: binding.current_turn_id }
-            : {}),
+            : clearStaleTurnId
+              ? { current_turn_id: null }
+              : {}),
         ...(maxActivityMs > 0 ? { last_activity_at_ms: maxActivityMs } : {}),
         ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
         binding: {
           ...prevBinding,
           ...binding,
           ...(liveHostGen ? { host_generation: liveHostGen } : {}),
-          ...(incomingStale && freshExecState !== undefined ? { execution_state: freshExecState } : {}),
-          ...(incomingStale && freshControl !== undefined ? { control_connected: freshControl } : {}),
+          ...(effectiveIncomingStale && freshExecState !== undefined ? { execution_state: freshExecState } : {}),
+          ...(effectiveIncomingStale && freshControl !== undefined ? { control_connected: freshControl } : {}),
           ...(resolvedDesktopActive !== undefined ? { desktop_active: resolvedDesktopActive } : {}),
-          ...(incomingStale && freshTurnId !== undefined ? { current_turn_id: freshTurnId } : {}),
+          ...(effectiveIncomingStale && freshTurnId !== undefined
+            ? { current_turn_id: freshTurnId }
+            : clearStaleTurnId
+              ? { current_turn_id: null }
+              : {}),
           ...(maxActivityMs > 0 ? { last_activity_at_ms: maxActivityMs } : {}),
           ...(prevBinding.title ? { title: prevBinding.title } : {}),
           ...(safeWsPath ? { workspace_path: safeWsPath } : {}),

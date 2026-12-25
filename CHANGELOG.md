@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复本地直连 `GET /v3/remote/events?after=0` 在未携带 `osmat_snapshot=1` 时跳过 `/api/events` 直接返回磁盘快照并加盖 `liveCursor` 导致在途轮次事件丢失，以及 `mergeDedupedRemoteSessions` 在跨 `hub_session_id` 去重时让旧代次云端死会话压过新代次本地绑定并伪造 `host_generation` 的问题（`routes-agenthub-v3.ts`、`local-runner-direct.ts`、`local-runner-protocol.ts`、`local-runner-merge.ts`）：将 `after=0` 首跳磁盘快照收敛至显式 `osmat_snapshot=1` 预览，普通追赶先查 `/api/events` 且仅在返回为空且本地绑定空闲（非 `running`/`awaiting_permission`/`awaiting_input` 且无 `current_turn_id`）时回退磁盘快照；抽离代次优先判定辅助函数 `resolveCrossIdSessionPrecedence`，在比较优先级分前优先按 `host_generation` 与新近度裁决且不再向不同代次云端会话覆写 `liveHostGen`，补充服务端回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
