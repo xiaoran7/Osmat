@@ -6,6 +6,7 @@
  */
 import { memo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { useI18n } from '../i18n/messages';
+import { buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';
 import { getAgentBrandMeta, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { humanizeToolStatusLabel } from '../lib/liveTurnProgress';
 import { reconnectLabel } from '../lib/remoteTurnRetry';
@@ -177,9 +178,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
   const isRemoteRunning = isRemoteSessionRunning(remoteSession);
   const reconnecting = isRemoteRunning && agentHub && reconnectLabel(agentHub, isEn);
   const remoteHostName = remoteSession
-    ? (agentHub?.activeRunner?.deviceName ||
-      agentHub?.runners.find((r) => r.id === remoteSession.runnerId)?.deviceName ||
-      remoteSession.runnerId)
+    ? (buildRunnerDeviceLabelMap(agentHub?.runners ?? [], isEn, agentHub?.verifiedLocalRunnerId).get(remoteSession.runnerId) || remoteSession.runnerId)
     : '';
   const showHeaderNewChat = isMobile || store.sidebarCollapsed;
 

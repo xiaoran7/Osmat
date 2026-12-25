@@ -64,8 +64,7 @@ export function RemoteDesktopCanvasSurface({
   const focusHintId = useId();
   const touchGapMs = streaming ? STREAM_MOVE_THROTTLE_MS : TOUCH_THROTTLE_MS;
   const multiTouchRef = useRef(false);
-  const draggingRef = useRef(false);
-  const dragButtonRef = useRef<RunnerMouseButton>('left');
+  const pressedButtonsRef = useRef<Set<RunnerMouseButton>>(new Set());
   const activePointerIdRef = useRef<number | null>(null);
   const lastNormPtRef = useRef<{ x: number; y: number } | null>(null);
   const lastMoveSentAtRef = useRef(0);
@@ -284,14 +283,16 @@ export function RemoteDesktopCanvasSurface({
   const releaseAllInputs = useCallback(() => {
     cancelPendingInputs();
     releaseActivePointerCapture();
-    if (draggingRef.current) {
-      draggingRef.current = false;
-      if (lastNormPtRef.current) {
+    const pressed = Array.from(pressedButtonsRef.current);
+    pressedButtonsRef.current.clear();
+    const pt = lastNormPtRef.current;
+    if (pt) {
+      for (const button of pressed) {
         onSendInput({
           kind: 'mouseup',
-          x: lastNormPtRef.current.x,
-          y: lastNormPtRef.current.y,
-          button: dragButtonRef.current,
+          x: pt.x,
+          y: pt.y,
+          button,
         });
       }
     }
@@ -315,10 +316,21 @@ export function RemoteDesktopCanvasSurface({
 
   useEffect(() => {
     const onMouseUp = (e?: MouseEvent) => {
-      if (!draggingRef.current) return;
+      if (pressedButtonsRef.current.size === 0) return;
+      let buttonsToRelease: RunnerMouseButton[];
+      if (e && typeof e.button === 'number') {
+        const btn = mapDomButtonToRunner(e.button);
+        if (!pressedButtonsRef.current.has(btn)) return;
+        pressedButtonsRef.current.delete(btn);
+        buttonsToRelease = [btn];
+      } else {
+        buttonsToRelease = Array.from(pressedButtonsRef.current);
+        pressedButtonsRef.current.clear();
+      }
       resetPendingDesktopMove();
-      releaseActivePointerCapture();
-      draggingRef.current = false;
+      if (pressedButtonsRef.current.size === 0) {
+        releaseActivePointerCapture();
+      }
       const mapped =
         e && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)
           ? mapClientToNorm(e.clientX, e.clientY)
@@ -326,12 +338,14 @@ export function RemoteDesktopCanvasSurface({
       const pt = mapped ?? lastNormPtRef.current;
       if (pt) {
         lastNormPtRef.current = pt;
-        onSendInput({
-          kind: 'mouseup',
-          x: pt.x,
-          y: pt.y,
-          button: dragButtonRef.current,
-        });
+        for (const button of buttonsToRelease) {
+          onSendInput({
+            kind: 'mouseup',
+            x: pt.x,
+            y: pt.y,
+            button,
+          });
+        }
       }
     };
     const onBlur = () => releaseAllInputs();
@@ -488,8 +502,8 @@ export function RemoteDesktopCanvasSurface({
           }
           const btn = mapDomButtonToRunner(e.button);
           lastNormPtRef.current = pt;
-          draggingRef.current = true;
-          dragButtonRef.current = btn;
+          if (pressedButtonsRef.current.has(btn)) return;
+          pressedButtonsRef.current.add(btn);
           onSendInput({ kind: 'mousedown', x: pt.x, y: pt.y, button: btn });
         }}
         onPointerMove={(e) => {
@@ -497,7 +511,11 @@ export function RemoteDesktopCanvasSurface({
           const pt = mapClientToNorm(e.clientX, e.clientY);
           if (!pt) return;
           const now = performance.now();
-          const minGap = streaming ? STREAM_MOVE_THROTTLE_MS : draggingRef.current ? DESKTOP_DRAG_MOVE_THROTTLE_MS : DESKTOP_HOVER_MOVE_THROTTLE_MS;
+          const minGap = streaming
+            ? STREAM_MOVE_THROTTLE_MS
+            : pressedButtonsRef.current.size > 0
+              ? DESKTOP_DRAG_MOVE_THROTTLE_MS
+              : DESKTOP_HOVER_MOVE_THROTTLE_MS;
           const elapsed = now - lastMoveSentAtRef.current;
           if (elapsed < minGap) {
             pendingDesktopMoveRef.current = pt;
@@ -513,13 +531,20 @@ export function RemoteDesktopCanvasSurface({
         onPointerUp={(e) => {
           if (e.pointerType === 'touch') return;
           flushPendingDesktopWheel();
+          const btn = mapDomButtonToRunner(e.button);
+          if (!pressedButtonsRef.current.has(btn)) {
+            if (pressedButtonsRef.current.size === 0) {
+              releaseActivePointerCapture(e.currentTarget);
+            }
+            return;
+          }
           const fallbackPt = pendingDesktopMoveRef.current ?? lastNormPtRef.current;
           resetPendingDesktopMove();
-          releaseActivePointerCapture(e.currentTarget);
-          if (!draggingRef.current) return;
+          pressedButtonsRef.current.delete(btn);
+          if (pressedButtonsRef.current.size === 0) {
+            releaseActivePointerCapture(e.currentTarget);
+          }
           const pt = mapClientToNorm(e.clientX, e.clientY) ?? fallbackPt;
-          const btn = mapDomButtonToRunner(e.button);
-          draggingRef.current = false;
           if (!pt) return;
           lastNormPtRef.current = pt;
           onSendInput({ kind: 'mouseup', x: pt.x, y: pt.y, button: btn });
