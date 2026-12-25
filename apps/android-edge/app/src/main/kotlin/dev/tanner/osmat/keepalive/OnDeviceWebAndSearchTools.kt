@@ -351,6 +351,12 @@ internal object OnDeviceWebAndSearchTools {
                         }
                     }
                     lastConnectError = ex
+                } catch (ex: RuntimeException) {
+                    // A concurrent disconnect() can surface as an NPE inside HttpURLConnection.
+                    if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
+                        return Triple(-1, "", CANCELLED_ERROR)
+                    }
+                    throw ex
                 } finally {
                     if (abortHookRegistered) {
                         AgentHubHttpCancelSupport.clearAbortableConnection(onAbortableConnection)
