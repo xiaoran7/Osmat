@@ -98,9 +98,14 @@ internal object PhoneWireSseProcessors {
             onTextDelta(delta)
         }
 
-        fun resolvePendingResponseTool(itemId: String?, outputIdx: Int?): ToolAccumulator? {
+        fun resolvePendingResponseTool(
+            itemId: String?,
+            outputIdx: Int?,
+            allowSingleFallback: Boolean = true,
+        ): ToolAccumulator? {
             if (!itemId.isNullOrBlank()) pendingResponses[itemId]?.let { return it }
             if (outputIdx != null) pendingResponses["idx_$outputIdx"]?.let { return it }
+            if (!allowSingleFallback || !itemId.isNullOrBlank() || outputIdx != null) return null
             val unique = pendingResponses.values.distinct()
             return if (unique.size == 1) unique[0] else null
         }
@@ -201,9 +206,10 @@ internal object PhoneWireSseProcessors {
                 if (item != null && item["type"].strOrNull() == "function_call") {
                     st.onFirstDelta()
                     val itemId = item["id"].strOrNull().orEmpty()
-                    val outIdx = payload["output_index"].intOrNull() ?: st.emittedCalls.size
-                    val pending = st.resolvePendingResponseTool(itemId.ifEmpty { null }, outIdx)
+                    val rawOutIdx = payload["output_index"].intOrNull()
+                    val pending = st.resolvePendingResponseTool(itemId.ifEmpty { null }, rawOutIdx)
                     pending?.keys?.forEach { st.pendingResponses.remove(it) }
+                    val outIdx = rawOutIdx ?: st.emittedCalls.size
                     val callId = resolveResponsesCallId(st, item, itemId, outIdx, pending)
                     val rawArgs = resolveResponsesToolArgs(item["arguments"].strOrNull(), pending)
                     st.finalizeCall(callId, item["name"].strOrNull()?.ifBlank { null } ?: pending?.name.orEmpty(), rawArgs, null, "")
@@ -216,9 +222,10 @@ internal object PhoneWireSseProcessors {
                     val item = el.objOrNull() ?: return@forEachIndexed
                     if (item["type"].strOrNull() == "function_call") {
                         val itemId = item["id"].strOrNull().orEmpty()
-                        val pending = st.resolvePendingResponseTool(itemId.ifEmpty { null }, outIdx)
-                        pending?.keys?.forEach { st.pendingResponses.remove(it) }
+                        val pending = st.resolvePendingResponseTool(itemId.ifEmpty { null }, outIdx, allowSingleFallback = false)
                         val cid = resolveResponsesCallId(st, item, itemId, outIdx, pending)
+                        if (st.emittedCalls.any { it.id == cid }) return@forEachIndexed
+                        pending?.keys?.forEach { st.pendingResponses.remove(it) }
                         val rawArgs = resolveResponsesToolArgs(item["arguments"].strOrNull(), pending)
                         st.finalizeCall(cid, item["name"].strOrNull()?.ifBlank { null } ?: pending?.name.orEmpty(), rawArgs, null, "")
                     } else if (item["type"].strOrNull() == "message" && st.textBuf.isEmpty()) {
@@ -297,18 +304,22 @@ internal object PhoneWireSseProcessors {
                     st.pendingGeminiThought.setLength(0)
                 }
             } else {
-                part["text"].strOrNull()?.takeIf { it.isNotEmpty() }?.let(st::emitText)
+                part["text"].strOrNull()?.takeIf { it.isNotEmpty() }?.let { txt ->
+                    st.pendingGeminiThought.setLength(0)
+                    st.emitText(txt)
+                }
                 if (!hasFnCall && partThoughtSig != null) {
+                    st.pendingGeminiThought.setLength(0)
                     st.thinkingBlocks.add(
                         PhoneDirectWireClient.AgentThinkingBlock(
-                            thinking = st.pendingGeminiThought.toString(),
+                            thinking = "",
                             signature = partThoughtSig,
                         ),
                     )
-                    st.pendingGeminiThought.setLength(0)
                 }
             }
             if (hasFnCall) {
+                st.pendingGeminiThought.setLength(0)
                 st.onFirstDelta()
                 st.geminiCallSeq += 1
                 val callId = fc["id"].strOrNull()?.takeIf { it.isNotBlank() } ?: "gemini_call_${st.geminiCallSeq}"

@@ -178,8 +178,14 @@ describe('translateLocalExecuteResponse error classification and synthetic runne
     expect('commandId' in withoutCmd.result.body).toBe(false);
   });
 
-  it('maps daemon_starting, host_queue_timeout, and host_not_running to HTTP 503 with status and snapshot invalidation', () => {
-    for (const code of ['daemon_starting', 'host_queue_timeout', 'host_not_running']) {
+  it('maps pre-delivery local runner error codes to HTTP 503 with pre_delivery: true and status/snapshot invalidation', () => {
+    for (const code of [
+      'daemon_starting',
+      'host_queue_timeout',
+      'host_not_running',
+      'runner_not_running',
+      'local_runner_unavailable',
+    ]) {
       const translated = translateLocalExecuteResponse(
         { ok: true, status: 200, json: { type: 'error', result: { code } } },
         'runner_1',
@@ -189,7 +195,7 @@ describe('translateLocalExecuteResponse error classification and synthetic runne
       expect(translated.result).toEqual({
         handled: true,
         status: 503,
-        body: { ok: false, local_direct: true, error: code, message: code },
+        body: { ok: false, local_direct: true, pre_delivery: true, error: code, message: code },
       });
       expect(translated.invalidateRunnerStatus).toBe(true);
       expect(translated.invalidateSnapshots).toBe(true);

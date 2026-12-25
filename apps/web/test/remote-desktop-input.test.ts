@@ -8,7 +8,13 @@ import type { ReactElement } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RunnerDesktopInputPayload } from '../src/lib/remoteDesktopClient';
 import {
+  advanceTouchMove,
   buildCanvasKeyInputPayload,
+  coalesceTouchActions,
+  createPendingTouchDispatch,
+  createTouchGestureState,
+  drainPendingTouchActions,
+  finishTouchGesture,
   isCanvasFocusReleaseShortcut,
   type CanvasKeyEventLike,
 } from '../src/lib/remoteDesktopInput';
@@ -329,5 +335,78 @@ describe('RemoteDesktopCanvasSurface onKeyDown handler integration', () => {
     expect(releaseEv.preventDefault).toHaveBeenCalledTimes(1);
     expect(releaseEv.stopPropagation).toHaveBeenCalledTimes(1);
     expect(sent).toHaveLength(3);
+  });
+});
+
+describe('advanceTouchMove & finishTouchGesture scroll threshold', () => {
+  const surface = { width: 360, height: 240 };
+  const norm = { x: 0.5, y: 0.5 };
+
+  it('suppresses scroll actions for sub-threshold taps (dy = 1..6px) while preserving left click and touchcancel', () => {
+    for (let dy = 1; dy <= 6; dy += 1) {
+      const state = createTouchGestureState(180, 400);
+      const { actions, nextTrackpadNorm } = advanceTouchMove(state, 180, 400 + dy, 'scroll', norm, surface);
+      expect(actions).toEqual([]);
+      expect(nextTrackpadNorm).toEqual(norm);
+      expect(state.moved).toBe(false);
+      expect(state.lastX).toBe(180);
+      expect(state.lastY).toBe(400);
+
+      const endActions = finishTouchGesture(state, 180, 400 + dy, 'scroll', norm, false);
+      expect(endActions).toEqual([
+        { kind: 'mouse_client', clientX: 180, clientY: 400 + dy, phase: 'click', button: 'left' },
+      ]);
+    }
+
+    const cancelledState = createTouchGestureState(180, 400);
+    expect(advanceTouchMove(cancelledState, 180, 404, 'scroll', norm, surface).actions).toEqual([]);
+    expect(finishTouchGesture(cancelledState, 180, 404, 'scroll', norm, true)).toEqual([]);
+  });
+
+  it('retains 100% scroll delta (-500 for dy = -200px) across sub-threshold onset and suppresses tap click', () => {
+    const state = createTouchGestureState(180, 400);
+    const pending = createPendingTouchDispatch();
+    const dispatched: number[] = [];
+
+    for (const dy of [-2, -4, -6]) {
+      const { actions } = advanceTouchMove(state, 180, 400 + dy, 'scroll', norm, surface);
+      expect(actions).toEqual([]);
+      expect(state.moved).toBe(false);
+    }
+
+    for (let step = 1; step <= 20; step += 1) {
+      const y = 400 - step * 10;
+      const { actions } = advanceTouchMove(state, 180, y, 'scroll', norm, surface);
+      expect(actions).toHaveLength(1);
+      expect(coalesceTouchActions(pending, actions)).toHaveLength(0);
+      if (step % 4 === 0) {
+        for (const act of drainPendingTouchActions(pending, { clientX: state.startX, clientY: state.startY })) {
+          if (act.kind === 'scroll') dispatched.push(act.deltaY);
+        }
+      }
+    }
+
+    for (const act of drainPendingTouchActions(pending, { clientX: state.startX, clientY: state.startY })) {
+      if (act.kind === 'scroll') dispatched.push(act.deltaY);
+    }
+
+    expect(dispatched.reduce((sum, v) => sum + v, 0)).toBe(-500);
+    expect(finishTouchGesture(state, 180, 200, 'scroll', norm, false)).toEqual([]);
+  });
+
+  it('keeps scrolling smoothly when a drag crosses the threshold and reverses back inside 6px', () => {
+    const state = createTouchGestureState(180, 400);
+    const cross = advanceTouchMove(state, 180, 390, 'scroll', norm, surface);
+    expect(state.moved).toBe(true);
+    expect(cross.actions).toEqual([
+      { kind: 'scroll', clientX: 180, clientY: 400, deltaX: 0, deltaY: -25 },
+    ]);
+
+    const reverse = advanceTouchMove(state, 180, 396, 'scroll', norm, surface);
+    expect(state.moved).toBe(true);
+    expect(reverse.actions).toEqual([
+      { kind: 'scroll', clientX: 180, clientY: 400, deltaX: 0, deltaY: 15 },
+    ]);
+    expect(finishTouchGesture(state, 180, 396, 'scroll', norm, false)).toEqual([]);
   });
 });
