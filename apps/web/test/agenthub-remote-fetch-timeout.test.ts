@@ -37,13 +37,15 @@ function createBlackholeFetch(opts?: { rejectWithAbortError?: boolean }) {
   return { mock, getCalls: () => calls };
 }
 
-function createDelayedBodyFetch() {
+function createDelayedBodyFetch(opts?: { status?: number; headers?: Record<string, string> }) {
+  const status = opts?.status ?? 200;
+  const ok = status >= 200 && status < 300;
   return vi.fn<typeof fetch>((_input, init) => {
     const signal = init?.signal;
     const response = {
-      ok: true,
-      status: 200,
-      headers: new Headers({ 'content-type': 'application/json' }),
+      ok,
+      status,
+      headers: new Headers({ 'content-type': 'application/json', ...opts?.headers }),
       json: () =>
         new Promise<unknown>((_resolve, reject) => {
           const fail = () => {
@@ -315,6 +317,48 @@ describe('agenthubRemoteFetch timeout composition and REQUEST_TIMEOUT classifica
     await vi.advanceTimersByTimeAsync(500);
     composedAc.abort();
     await composedRejection;
+  });
+
+  it('preserves parsed retryAfterMs when 429 headers arrive before delayed response body times out', async () => {
+    vi.useFakeTimers();
+    installFakeAbortSignalTimeout();
+    vi.stubGlobal('fetch', createDelayedBodyFetch({ status: 429, headers: { 'retry-after': '45' } }));
+
+    const getPromise = fetchRemoteJson('/v3/remote/sessions', {
+      method: 'GET',
+      signal: AbortSignal.timeout(5_000),
+    });
+    const postPromise = fetchRemoteJson('/v3/remote/commands', {
+      method: 'POST',
+      signal: AbortSignal.timeout(5_000),
+    });
+    const eventsPromise = fetchRemoteEvents('runner-1', 'sess-429', 0, {
+      signal: new AbortController().signal,
+    });
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await getPromise).toMatchObject({
+      ok: false,
+      status: 408,
+      data: null,
+      errorCode: 'REQUEST_TIMEOUT',
+      retryAfterMs: 45_000,
+    });
+    expect(await postPromise).toMatchObject({
+      ok: false,
+      status: 0,
+      data: null,
+      errorCode: 'REQUEST_TIMEOUT',
+      retryAfterMs: 45_000,
+    });
+
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(await eventsPromise).toMatchObject({
+      ok: false,
+      status: 408,
+      errorCode: 'REQUEST_TIMEOUT',
+      retryAfterMs: 45_000,
+    });
   });
 
   it('still returns INVALID_JSON for non-aborted malformed JSON body parse errors', async () => {

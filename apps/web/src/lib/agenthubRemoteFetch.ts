@@ -35,6 +35,7 @@ function classifyAbortOrTimeout<T>(
   init: RequestInit,
   callerSignal: AbortSignal | undefined,
   internalTimeout: AbortSignal,
+  retryAfterMs?: number,
 ): RemoteJsonResult<T> | null {
   const timedOut =
     internalTimeout.aborted ||
@@ -51,6 +52,7 @@ function classifyAbortOrTimeout<T>(
       errorMessage: internalTimeout.aborted
         ? '请求超时（30s），请检查网络连接或网关状态后重试'
         : '请求超时，请检查网络连接或网关状态后重试',
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     };
   }
   if (callerSignal && (callerSignal.aborted || isErrorNamed(err, 'AbortError'))) {
@@ -106,7 +108,7 @@ export async function fetchRemoteJson<T>(
   try {
     raw = (await res.json()) as Record<string, unknown> | null;
   } catch (err) {
-    const classified = classifyAbortOrTimeout<T>(err, init, callerSignal, internalTimeout);
+    const classified = classifyAbortOrTimeout<T>(err, init, callerSignal, internalTimeout, retryAfterMs);
     if (classified) return classified;
     raw = null;
   }
