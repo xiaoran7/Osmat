@@ -79,6 +79,7 @@ import {
   writeSessionDraft,
 } from '../src/utils/experienceContinuity';
 import { clearAcceptedLocalDraft } from '../src/lib/composerSubmitPreflight';
+import { clearPlatformTenantCaches } from '../src/lib/platformCacheReset';
 
 const DRAFTS_KEY = 'osmat.v25.session-drafts';
 
@@ -106,12 +107,18 @@ function installTestBrowserEnv(): TestEnv {
 
   (globalThis as { window?: unknown }).window = {
     localStorage: {
+      get length() {
+        return store.size;
+      },
+      key: (index: number) => Array.from(store.keys())[index] ?? null,
       getItem: getItemSpy,
       setItem: setItemSpy,
       removeItem: (key: string) => { store.delete(key); },
       clear: () => { store.clear(); },
     },
     sessionStorage: {
+      length: 0,
+      key: () => null,
       getItem: () => null,
       setItem: () => {},
       removeItem: () => {},
@@ -405,5 +412,60 @@ describe('shared draft cache sync and unmount flush regressions', () => {
     vi.advanceTimersByTime(1);
     expect(env.setItemSpy).toHaveBeenCalledTimes(1);
     expect(readSessionDraft(scopeKey)).toBe(text);
+  });
+
+  it('hard-fences stale mounts after clearPlatformTenantCaches so unmount and delayed debounce never resurrect tenant drafts', () => {
+    // 1. Persisted draft + clearPlatformTenantCaches -> same-scope unmount must not write back
+    const unmountScope = 'local:tenant-a-unmount';
+    harness = createHookHarness();
+    const unmountLatest = { current: 'tenant A confidential draft' };
+    renderHook(harness, unmountScope, unmountLatest.current, unmountLatest);
+    vi.advanceTimersByTime(180);
+    expect(readSessionDraft(unmountScope)).toBe('tenant A confidential draft');
+
+    clearPlatformTenantCaches();
+    expect(env.store.has(DRAFTS_KEY)).toBe(false);
+    env.setItemSpy.mockClear();
+
+    unmountHarness(harness);
+    harness = null;
+    expect(env.setItemSpy).not.toHaveBeenCalled();
+    expect(env.store.has(DRAFTS_KEY)).toBe(false);
+    expect(readSessionDraft(unmountScope)).toBe('');
+
+    // 2. Pending 180 ms debounce + clearPlatformTenantCaches -> delayed timer & subsequent unmount must not write back
+    const debounceScope = 'ah:runner-a::tenant-a-debounce';
+    harness = createHookHarness();
+    const debounceLatest = { current: '' };
+    renderHook(harness, debounceScope, '', debounceLatest);
+
+    debounceLatest.current = 'tenant A unsaved typing';
+    renderHook(harness, debounceScope, debounceLatest.current, debounceLatest);
+    vi.advanceTimersByTime(60);
+
+    clearPlatformTenantCaches();
+    expect(env.store.has(DRAFTS_KEY)).toBe(false);
+    env.setItemSpy.mockClear();
+
+    vi.advanceTimersByTime(200);
+    expect(env.setItemSpy).not.toHaveBeenCalled();
+    expect(env.store.has(DRAFTS_KEY)).toBe(false);
+
+    unmountHarness(harness);
+    harness = null;
+    expect(env.setItemSpy).not.toHaveBeenCalled();
+    expect(readSessionDraft(debounceScope)).toBe('');
+
+    // 3. Newly mounted composer after tenant switch persists normally
+    harness = createHookHarness();
+    const nextTenantScope = 'local:tenant-b-fresh';
+    const nextLatest = { current: '' };
+    renderHook(harness, nextTenantScope, '', nextLatest);
+    nextLatest.current = 'tenant B fresh draft';
+    renderHook(harness, nextTenantScope, nextLatest.current, nextLatest);
+    vi.advanceTimersByTime(100);
+    unmountHarness(harness);
+    harness = null;
+    expect(readSessionDraft(nextTenantScope)).toBe('tenant B fresh draft');
   });
 });

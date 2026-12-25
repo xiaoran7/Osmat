@@ -202,6 +202,7 @@ const persistedDraftMirror = new Map<string, string>();
 let persistedDraftMirrorHydrated = false;
 let draftMirrorRevision = 0;
 let draftGlobalRevision = 0;
+let draftInvalidationEpoch = 0;
 const draftScopeRevisions = new Map<string, number>();
 let boundDraftStorageWindow: Window | null = null;
 
@@ -229,12 +230,17 @@ function syncDraftMirrorFromMap(map: Record<string, string>): void {
   persistedDraftMirrorHydrated = true;
 }
 
-export function invalidateSessionDraftMirror(): void {
+function clearDraftMirrorCache(): void {
   persistedDraftMirror.clear();
   persistedDraftMirrorHydrated = false;
   draftMirrorRevision += 1;
   draftGlobalRevision = draftMirrorRevision;
   draftScopeRevisions.clear();
+}
+
+export function invalidateSessionDraftMirror(): void {
+  clearDraftMirrorCache();
+  draftInvalidationEpoch += 1;
 }
 
 function handleDraftStorageEvent(event: StorageEvent): void {
@@ -251,7 +257,7 @@ function handleDraftStorageEvent(event: StorageEvent): void {
       }
     } catch { /* fall through to invalidate */ }
   }
-  invalidateSessionDraftMirror();
+  clearDraftMirrorCache();
 }
 
 function ensureDraftStorageListener(): void {
@@ -270,6 +276,7 @@ export function resetSessionDraftCacheForTest(): void {
   persistedDraftMirrorHydrated = false;
   draftMirrorRevision = 0;
   draftGlobalRevision = 0;
+  draftInvalidationEpoch = 0;
   draftScopeRevisions.clear();
 }
 
@@ -373,6 +380,7 @@ export function useDraftPersistence(
 ) {
   const latestRef = useRef(latest);
   latestRef.current = latest;
+  const mountInvalidationEpochRef = useRef(draftInvalidationEpoch);
   const scopeKeyRef = useRef(scopeKey);
   const scopeSnapshotRef = useRef<{ scopeKey: string; text: string; revision: number }>({
     scopeKey,
@@ -389,6 +397,8 @@ export function useDraftPersistence(
   scopeKeyRef.current = scopeKey;
   const timerRef = useRef<number | null>(null);
 
+  const isInvalidatedMount = () => mountInvalidationEpochRef.current !== draftInvalidationEpoch;
+
   const clearTimer = () => {
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
@@ -398,7 +408,7 @@ export function useDraftPersistence(
 
   const flushScope = (targetScope: string, nextText: string) => {
     clearTimer();
-    if (!targetScope) return;
+    if (!targetScope || isInvalidatedMount()) return;
     if (getMirroredSessionDraft(targetScope) === nextText) {
       return;
     }
@@ -412,7 +422,7 @@ export function useDraftPersistence(
   };
 
   useEffect(() => {
-    if (!enabled || !scopeKey) return;
+    if (!enabled || !scopeKey || isInvalidatedMount()) return;
     readSessionDraft(scopeKey);
     scopeSnapshotRef.current = {
       scopeKey,
@@ -426,7 +436,9 @@ export function useDraftPersistence(
     window.addEventListener('pagehide', flush);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      if (scopeKeyRef.current === scopeKey) {
+      if (isInvalidatedMount()) {
+        clearTimer();
+      } else if (scopeKeyRef.current === scopeKey) {
         flushScope(scopeKey, latestRef.current.current);
       } else if (
         scopeSnapshotRef.current.scopeKey === scopeKey &&
@@ -443,7 +455,10 @@ export function useDraftPersistence(
   }, [scopeKey, enabled]);
 
   useEffect(() => {
-    if (!enabled || !scopeKey) return;
+    if (!enabled || !scopeKey || isInvalidatedMount()) {
+      clearTimer();
+      return;
+    }
     if (getMirroredSessionDraft(scopeKey) === text) {
       clearTimer();
       return;
