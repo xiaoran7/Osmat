@@ -19,7 +19,8 @@ import { collectTurnRetries, type TurnRetries } from '../lib/remoteTurnRetry';
 import { shouldRejectRegressiveBackgroundSnapshot } from './agentHubDiff';
 import { isRemoteFrameForSession } from './agentHubFsm';
 import { clearPromptImages, restorePromptImages } from './remotePromptImages';
-import { hasLoadedHistory, mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory, type HistorySource } from './agentHubHistory';
+import { canReadPureLocalHistory, hasLoadedHistory, mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory, type HistorySource } from './agentHubHistory';
+import type { BoundRateLimitCooldown } from '../lib/rateLimitCooldown';
 import type { ActiveRemoteTarget } from './useAgentHubActions';
 
 export interface CachedRemoteSessionEntry {
@@ -455,17 +456,33 @@ function isSaveDataEnabled(): boolean {
 
 type InFlightPreload = { promise: Promise<boolean>; controller: AbortController; kind: 'pool' | 'warm' };
 
-export function createRemotePreloader(source: HistorySource) {
+export function createRemotePreloader(
+  source: HistorySource,
+  rateLimit?: Pick<BoundRateLimitCooldown, 'isCoolingDown'> & { onRateLimited?: (retryAfterMs: number) => void },
+) {
   const targets = new Map<string, WarmSession>();
   const inFlight = new Map<string, InFlightPreload>();
   const queue: string[] = [];
   let activeCount = 0;
   let lastActiveKey = '';
 
+  function resolveRateLimitGate(target: ActiveRemoteTarget): { blocked: boolean; localOnly: boolean } {
+    const coolingDown = Boolean(rateLimit?.isCoolingDown());
+    if (!coolingDown) return { blocked: false, localOnly: false };
+    const context = source();
+    const localOnly = canReadPureLocalHistory(target, context.runners, context.sessions);
+    return { blocked: !localOnly, localOnly };
+  }
+
   async function fetchAndCommit(target: ActiveRemoteTarget, turn: string | null, signal: AbortSignal, reconcileGap = false): Promise<boolean> {
+    const { blocked, localOnly } = resolveRateLimitGate(target);
+    if (blocked) return false;
     const epoch = cacheEpoch;
     const cached = peekRemoteSession(target) ?? null;
-    const result = await readRemoteHistory(target, cached, signal, source, undefined, false, true, reconcileGap);
+    const result = await readRemoteHistory(target, cached, signal, source, undefined, false, true, reconcileGap, {
+      localOnly,
+      onRateLimited: rateLimit?.onRateLimited,
+    });
     if (!result || signal.aborted || epoch !== cacheEpoch) return false;
     const live = peekRemoteSession(target)?.events ?? [];
     const events = mergeHistoryWithLiveEvents(result, cached, live);
@@ -519,6 +536,10 @@ export function createRemotePreloader(source: HistorySource) {
   }
 
   function load(target: WarmSession, reconcileGap = false) {
+    if (resolveRateLimitGate(target).blocked) {
+      target.fingerprint = '';
+      return;
+    }
     if (target.request) {
       target.refreshPending = true;
       if (reconcileGap) target.reconcileGapPending = true;
@@ -577,7 +598,7 @@ export function createRemotePreloader(source: HistorySource) {
   }
 
   function warm(target: ActiveRemoteTarget) {
-    if (isSaveDataEnabled()) return;
+    if (isSaveDataEnabled() || resolveRateLimitGate(target).blocked) return;
     const key = remoteSessionCacheKey(target.runnerId, target.hubSessionId);
     if (inFlight.has(key) || targets.get(key)?.request) return;
     const cached = peekRemoteSession(target);
@@ -647,7 +668,7 @@ export function createRemotePreloader(source: HistorySource) {
           payload?.type === 'event' ? payload.event?.hub_session_id
             : payload?.type === 'receipt' ? payload.receipt?.hub_session_id
               : undefined;
-        if (typeof runnerId === 'string' && typeof hubSessionId === 'string') {
+        if (typeof runnerId === 'string' && typeof hubSessionId === 'string' && hubSessionId) {
           seenTargetKeys.add(remoteSessionCacheKey(runnerId, hubSessionId));
         } else {
           mustPassAll = true; break;

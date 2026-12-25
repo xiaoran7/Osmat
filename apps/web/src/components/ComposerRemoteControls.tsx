@@ -10,6 +10,7 @@ import {
   formatRemoteModelTriggerLabel,
   type RemoteAgentModelChoice,
 } from '../lib/agenthubWorkspaceFormat';
+import { getActiveConnectionInfo, resolveHubApiUrl, fetchProductJson } from '../state/productApiClient';
 import { useComposerPopoverFocus, useComposerPopoverStyle } from './ComposerModelPopover';
 import { ComposerModelControl } from './ComposerEffortOptions';
 import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
@@ -284,6 +285,38 @@ export function ComposerRemoteLaunchPermissionControl({
   );
 }
 
+function MemoryDraftItem({ root, isEn, insert }: { root?: string; isEn: boolean; insert: (text: string) => void }) {
+  const [preview, setPreview] = useState('');
+  const [status, setStatus] = useState('');
+  const mode = getActiveConnectionInfo().mode;
+  const phone = mode === 'android-standalone';
+  if (!phone && (mode !== 'server-hub' || !root)) return null;
+  const label = phone ? (isEn ? 'Phone summary' : '手机记忆摘要') : (isEn ? 'Workspace summary' : '工作区记忆摘要');
+  async function load() {
+    setStatus(isEn ? 'Loading…' : '加载中…');
+    const url = resolveHubApiUrl('/v1/memory/dream?workspacePath=' + encodeURIComponent(phone ? '' : root!));
+    const response = await fetchProductJson(url);
+    const memory = response.data?.memory as { text?: string } | undefined;
+    if (!response.ok || !memory?.text) {
+      setStatus(isEn ? 'No matching summary' : '本机没有匹配的摘要');
+      return;
+    }
+    setStatus('');
+    setPreview(memory.text);
+  }
+  return <>
+    <button type="button" className="ah-composer-popover-item" role="menuitem" onClick={() => void load()}>
+      <IconSpark size={14} /><span>{status || label}</span>
+    </button>
+    {preview && <>
+      <div style={{ maxHeight: 140, overflow: 'auto', overflowWrap: 'anywhere', padding: 8 }}>{preview}</div>
+      <button type="button" className="ah-composer-popover-item" role="menuitem" onClick={() => insert(label + '\n' + preview)}>
+        <IconCheck size={14} /><span>{isEn ? 'Insert into draft' : '插入当前草稿'}</span>
+      </button>
+    </>}
+  </>;
+}
+
 export function AgentHubComposerPopover({
   openPopover,
   popoverRef,
@@ -293,6 +326,8 @@ export function AgentHubComposerPopover({
   permissionMode,
   onUploadImages,
   onUploadFiles,
+  memoryWorkspace,
+  onInsertMemory,
   onStop,
   onOpenSlash,
   onSelectPermission,
@@ -306,6 +341,8 @@ export function AgentHubComposerPopover({
   permissionMode: ComposerPermission;
   onUploadImages: () => void;
   onUploadFiles: () => void;
+  memoryWorkspace?: string;
+  onInsertMemory?: (text: string) => void;
   onStop?: () => void;
   onOpenSlash: () => void;
   onSelectPermission: (next: ComposerPermission) => void;
@@ -341,6 +378,7 @@ export function AgentHubComposerPopover({
           <IconPaperclip size={14} />
           <span>{isEn ? 'Upload files' : '上传文件'}</span>
         </button>
+        {onInsertMemory && <MemoryDraftItem key={memoryWorkspace} root={memoryWorkspace} isEn={isEn} insert={onInsertMemory} />}
         <button type="button" className="ah-composer-popover-item" role="menuitem" onClick={onOpenSlash}>
           <IconSlash size={14} />
           <span>{isEn ? 'Native slash commands (/)' : '原生斜杠命令 (/)'}</span>

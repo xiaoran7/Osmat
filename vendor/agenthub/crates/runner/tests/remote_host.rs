@@ -1541,3 +1541,85 @@ fn interrupt_near_completion_treats_already_finished_native_error_as_idempotent_
     assert_eq!(binding.execution_state, ExecutionState::Idle);
     assert!(binding.current_turn_id.is_none());
 }
+
+#[test]
+fn already_connected_connect_guards_mid_turn_snapshot_and_idle_initial_prompt() {
+    let (dir, fake, mut host) = setup();
+    bind(&dir, &fake, &mut host);
+    start_turn(&fake, &mut host, "turn-active-1");
+    let _ = host.poll().unwrap();
+
+    // 1. Mid-turn reconnect without initial_prompt preserves active status and does not re-queue history/snapshot.
+    let mut mid_turn_connect = connect(&dir, "hub", host.generation());
+    mid_turn_connect.client_cmd_id = "reconnect-mid-turn".into();
+    if let RemoteAction::Connect {
+        mode,
+        provider_session_id,
+        ..
+    } = &mut mid_turn_connect.command
+    {
+        *mode = ConnectMode::Resume;
+        *provider_session_id = Some("native-real".into());
+    }
+    let mid_receipt = host.handle_command(mid_turn_connect.clone());
+    assert_eq!(mid_receipt.status, "accepted", "{mid_receipt:?}");
+    let mid_result = mid_receipt.result.unwrap();
+    assert_eq!(
+        mid_result["provider_response"]["thread"]["status"]["type"],
+        "active"
+    );
+    assert_eq!(mid_result["binding"]["execution_state"], "running");
+    let mid_events = host.poll().unwrap();
+    assert!(
+        !mid_events.iter().any(|e| e.kind == "history/snapshot"),
+        "mid-turn reconnect must not re-enqueue history/snapshot"
+    );
+
+    // 2. Mid-turn reconnect with initial_prompt is rejected as busy instead of silently dropped.
+    let mut busy_init = mid_turn_connect.clone();
+    busy_init.client_cmd_id = "reconnect-mid-turn-init".into();
+    if let RemoteAction::Connect { initial_prompt, .. } = &mut busy_init.command {
+        *initial_prompt = Some(Box::new(
+            serde_json::from_value(json!({"text": "too early"})).unwrap(),
+        ));
+    }
+    let busy_receipt = host.handle_command(busy_init);
+    assert_eq!(busy_receipt.status, "rejected");
+    assert_eq!(
+        busy_receipt.code.as_deref(),
+        Some("session_busy_or_unknown")
+    );
+
+    // Complete the active turn so the connected session becomes idle.
+    fake.event(json!({
+        "method": "turn/completed",
+        "params": {
+            "threadId": "native-real",
+            "turn": { "id": "turn-active-1", "status": "completed" }
+        }
+    }));
+    let _ = host.poll().unwrap();
+
+    // 3. Idle already-connected Connect with initial_prompt dispatches turn/start and preserves status.
+    let mut idle_init = mid_turn_connect;
+    idle_init.client_cmd_id = "reconnect-idle-init".into();
+    if let RemoteAction::Connect { initial_prompt, .. } = &mut idle_init.command {
+        *initial_prompt = Some(Box::new(
+            serde_json::from_value(json!({"text": "follow-up via connect"})).unwrap(),
+        ));
+    }
+    fake.expect(
+        "turn/start",
+        json!({"turn": {"id": "turn-active-2", "status": "inProgress"}}),
+    );
+    let idle_receipt = host.handle_command(idle_init);
+    assert_eq!(idle_receipt.status, "accepted", "{idle_receipt:?}");
+    let idle_result = idle_receipt.result.unwrap();
+    assert_eq!(idle_result["turn"]["id"], "turn-active-2");
+    assert_eq!(idle_result["binding"]["current_turn_id"], "turn-active-2");
+    assert_eq!(idle_result["binding"]["execution_state"], "running");
+    assert_eq!(
+        idle_result["provider_response"]["thread"]["status"]["type"],
+        "completed"
+    );
+}

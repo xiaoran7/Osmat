@@ -3,6 +3,8 @@
  * Covers single-icon consolidation, system-first gateway font gating, and interaction-deferred idle preloads.
  * Author: Tanner
  */
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -11,12 +13,41 @@ import { getAgentBrandMeta } from '../src/lib/agenthubSessionTree';
 import { shouldLoadRemoteWebFonts } from '../src/lib/platformGateway';
 import { intentPreloadHandlers, resetViewPreloaderForTest, scheduleIdlePreloads } from '../src/utils/viewPreloader';
 
+const WEB_ROOT = resolve(import.meta.dirname, '..');
+const PUBLIC_DIR = resolve(WEB_ROOT, 'public');
+
 describe('Gateway cold-boot asset and preload diet', () => {
   afterEach(() => {
     resetViewPreloaderForTest();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it('declares 192x192 any maskable icon in manifest.webmanifest and aligns index.html and sw.js icons with public assets', () => {
+    const manifest = JSON.parse(readFileSync(resolve(PUBLIC_DIR, 'manifest.webmanifest'), 'utf8')) as {
+      icons?: Array<{ src?: string; sizes?: string; type?: string; purpose?: string }>;
+    };
+    const icons = manifest.icons ?? [];
+    expect(icons).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ src: '/icons/osma-icon-64.png', sizes: '64x64', type: 'image/png' }),
+        expect.objectContaining({ src: '/icons/osma-icon-128.png', sizes: '128x128', type: 'image/png', purpose: 'any maskable' }),
+        expect.objectContaining({ src: '/icons/osma-icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any maskable' }),
+      ]),
+    );
+    for (const icon of icons) {
+      expect(icon.src).toMatch(/^\/icons\/.+\.png$/);
+      expect(existsSync(resolve(PUBLIC_DIR, icon.src!.replace(/^\//, '')))).toBe(true);
+    }
+
+    const indexHtml = readFileSync(resolve(WEB_ROOT, 'index.html'), 'utf8');
+    expect(indexHtml).toContain('<link rel="icon" type="image/png" sizes="64x64" href="./icons/osma-icon-64.png" />');
+    expect(indexHtml).not.toContain('rel="icon" type="image/png" sizes="128x128"');
+
+    const swSource = readFileSync(resolve(PUBLIC_DIR, 'sw.js'), 'utf8');
+    expect(swSource).toContain("icon: '/icons/osma-icon-192.png'");
+    expect(swSource).toContain("badge: '/icons/osma-icon-64.png'");
   });
 
   it('uses one shared osma-icon-128.png asset across BrandLogo sizes and agenthubSessionTree', () => {

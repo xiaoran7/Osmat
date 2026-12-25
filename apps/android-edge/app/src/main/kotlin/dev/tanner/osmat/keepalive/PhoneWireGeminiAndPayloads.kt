@@ -37,7 +37,11 @@ internal object PhoneWireGeminiAndPayloads {
     private val ANTHROPIC_TOOL_ID_INVALID_CHARS_REGEX = Regex("[^a-zA-Z0-9_-]+")
     private const val ANTHROPIC_TOOL_ID_BASE_MAX_LEN = 48
     private val GEMINI_MODEL_REGEX = Regex("(?:^|/)gemini-", RegexOption.IGNORE_CASE)
-    private val OPENAI_REASONING_MODEL_REGEX = Regex("^(?:o1|o3|o4|gpt-5|deepseek-r1|qwq)", RegexOption.IGNORE_CASE)
+    private val OPENAI_MAX_COMPLETION_TOKENS_MODEL_REGEX = Regex("^(?:o[134](?:$|[-._])|gpt-5)", RegexOption.IGNORE_CASE)
+    private val OPENAI_REASONING_EFFORT_MODEL_REGEX = Regex("^(?:o[134](?:$|[-._])|gpt-5|deepseek-r1|qwq)", RegexOption.IGNORE_CASE)
+
+    fun isBareOpenAiBase(rawBaseUrl: String): Boolean =
+        rawBaseUrl.trim().trimEnd('/').endsWith("/openai", ignoreCase = true)
 
     fun resolveCleanBase(rawBaseUrl: String): String = rawBaseUrl.trim()
         .trimEnd('/')
@@ -46,7 +50,7 @@ internal object PhoneWireGeminiAndPayloads {
         .trimEnd('/')
 
     fun stripProviderPrefix(modelId: String): String {
-        val idx = modelId.indexOf('/')
+        val idx = modelId.lastIndexOf('/')
         return if (idx == -1) modelId.trim() else modelId.substring(idx + 1).trim()
     }
 
@@ -54,9 +58,10 @@ internal object PhoneWireGeminiAndPayloads {
         validatedBaseUrl: String,
         protocol: PhoneDirectWireClient.WireProtocol,
         modelId: String,
+        bareOpenAiBase: Boolean = isBareOpenAiBase(validatedBaseUrl),
     ): String {
         val trimmedBase = validatedBaseUrl.trimEnd('/')
-        if (protocol == PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS && trimmedBase.endsWith("/openai", ignoreCase = true)) {
+        if (protocol == PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS && bareOpenAiBase) {
             return "$trimmedBase/chat/completions"
         }
         if (protocol != PhoneDirectWireClient.WireProtocol.GEMINI) return trimmedBase + protocol.endpointPath
@@ -136,13 +141,21 @@ internal object PhoneWireGeminiAndPayloads {
         val model = stripProviderPrefix(req.modelId).lowercase()
         val eff = req.reasoningEffort?.trim()?.lowercase()
         when (eff) { "minimal", "max", "ultra", "persistent" -> return eff }
-        if (req.thinkingBudgetTokens <= 0 && !OPENAI_REASONING_MODEL_REGEX.containsMatchIn(model)) return null
+        if (req.thinkingBudgetTokens <= 0 && !OPENAI_REASONING_EFFORT_MODEL_REGEX.containsMatchIn(model)) return null
         return when (eff) {
             "none" -> if (model.startsWith("o")) null else eff
             "xhigh" -> if (model.startsWith("o")) "high" else eff
             "low", "medium", "high" -> eff
             else -> null
         }
+    }
+
+    internal fun supportsGeminiThinking(modelId: String): Boolean {
+        val lower = modelId.trim().lowercase()
+        return lower.contains("gemini-2.5") ||
+            lower.contains("gemini-3") ||
+            lower.contains("gemini-4") ||
+            lower.contains("thinking")
     }
 
     internal fun supportsOpenAiReasoningContent(modelId: String, baseUrl: String): Boolean {
@@ -157,7 +170,7 @@ internal object PhoneWireGeminiAndPayloads {
             host.endsWith(".openai.azure.com")
         ) return false
         val path = (uri?.path ?: raw.substringBefore('?').substringBefore('#')).trimEnd('/').lowercase()
-        return !path.endsWith("/openai")
+        return !path.endsWith("/openai") && !path.contains("/openai/")
     }
 
     private fun toAnthropicImageBlock(img: PhoneDirectWireClient.WireImageAttachment): JsonObject = buildJsonObject {
@@ -424,14 +437,14 @@ internal object PhoneWireGeminiAndPayloads {
     private fun buildChatCompletionsPayload(req: PhoneDirectWireClient.AgentWireRequest): String {
         val effort = openAiEffort(req)
         val allowReasoningContent = supportsOpenAiReasoningContent(req.modelId, req.baseUrl)
-        val isReasoningModel = OPENAI_REASONING_MODEL_REGEX.containsMatchIn(stripProviderPrefix(req.modelId))
+        val usesMaxCompletionTokens = OPENAI_MAX_COMPLETION_TOKENS_MODEL_REGEX.containsMatchIn(stripProviderPrefix(req.modelId))
         return buildJsonObject {
             put("model", req.modelId)
             put("stream", true)
             put("stream_options", buildJsonObject { put("include_usage", true) })
             if (effort != null) put("reasoning_effort", effort)
             if (req.maxOutputTokens > 0) {
-                put(if (isReasoningModel) "max_completion_tokens" else "max_tokens", req.maxOutputTokens)
+                put(if (usesMaxCompletionTokens) "max_completion_tokens" else "max_tokens", req.maxOutputTokens)
             }
             if (req.tools.isNotEmpty()) {
                 put("tools", buildJsonArray {
@@ -636,7 +649,8 @@ internal object PhoneWireGeminiAndPayloads {
         val eff = req.reasoningEffort?.trim()?.lowercase().orEmpty()
         val thinkingBudget = when {
             req.thinkingBudgetTokens > 0 -> req.thinkingBudgetTokens
-            eff.isNotEmpty() && eff != "none" -> when (eff) { "low" -> 1024; "medium" -> 4096; "xhigh" -> 16384; else -> 8192 }
+            eff.isNotEmpty() && eff != "none" && supportsGeminiThinking(req.modelId) ->
+                when (eff) { "low" -> 1024; "medium" -> 4096; "xhigh" -> 16384; else -> 8192 }
             else -> 0
         }
 

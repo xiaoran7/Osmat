@@ -125,7 +125,7 @@ export class DovetRelayClient {
       const info = describeFetchError(err, timeout);
       throw new DovetRelayError('DOVET_UNREACHABLE', `${action} 网络连接失败: ${info.detail}`, 502, info.detail, info.code);
     }
-    if (resp.status >= 300 && resp.status < 400) {
+    if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
       await resp.body?.cancel().catch(() => undefined);
       throw new DovetRelayError(
         'DOVET_REDIRECT_BLOCKED',

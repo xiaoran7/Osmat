@@ -6,6 +6,7 @@
  */
 import { Suspense, lazy, useMemo } from 'react';
 import { useI18n } from '../i18n/messages';
+import { buildDeviceDisambiguatorMap } from '../lib/agenthubRunnerLabels';
 import { isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { ActiveDeviceDetailTarget, RemoteDesktopStore } from '../state/useRemoteDesktopStore';
@@ -22,10 +23,12 @@ export type LiveTelemetryAgentHubSource = Pick<AgentHubGlobalStore, 'runners' | 
 export function resolveLiveDeviceDetailTarget(
   detailTarget: ActiveDeviceDetailTarget | null,
   agentHub?: LiveTelemetryAgentHubSource,
+  isEn?: boolean,
 ): ActiveDeviceDetailTarget | null {
   if (!detailTarget || !agentHub) return detailTarget;
   const runners = agentHub.runners ?? [];
   const sessions = agentHub.sessions ?? [];
+  const localEn = isEn ?? detailTarget.disambiguator === 'Local';
   const matchedRunner = runners.find(
     (r) =>
       (detailTarget.runnerId && r.id === detailTarget.runnerId) ||
@@ -36,8 +39,21 @@ export function resolveLiveDeviceDetailTarget(
       const runningTaskCount = detailTarget.runnerId
         ? sessions.filter((s) => s.runnerId === detailTarget.runnerId && isRemoteSessionRunning(s)).length
         : 0;
-      if (runningTaskCount === detailTarget.runningTaskCount) return detailTarget;
-      return { ...detailTarget, runningTaskCount };
+      const disambiguators = buildDeviceDisambiguatorMap(
+        [
+          { id: detailTarget.deviceKey, name: detailTarget.deviceName, isLocalHost: true },
+          ...runners.map((r) => ({ id: r.id, name: r.deviceName || r.id, isLocalHost: Boolean(r.localDirect) })),
+        ],
+        localEn,
+      );
+      const nextDisambiguator = disambiguators.get(detailTarget.deviceKey);
+      if (
+        runningTaskCount === detailTarget.runningTaskCount &&
+        detailTarget.disambiguator === nextDisambiguator
+      ) {
+        return detailTarget;
+      }
+      return { ...detailTarget, runningTaskCount, disambiguator: nextDisambiguator };
     }
     const hasLastSyncedAt = 'lastSyncedAt' in agentHub && agentHub.lastSyncedAt !== undefined;
     const inventoryLoaded =
@@ -53,11 +69,21 @@ export function resolveLiveDeviceDetailTarget(
   const nextOnline = detailTarget.isLocalHost ? true : matchedRunner.online;
   const nextDeviceName = matchedRunner.deviceName || detailTarget.deviceName;
   const nextRunnerId = matchedRunner.id;
+  const disambiguators = buildDeviceDisambiguatorMap(
+    runners.map((r) => ({
+      id: r.id,
+      name: r.id === matchedRunner.id ? nextDeviceName : (r.deviceName || r.id),
+      isLocalHost: r.id === matchedRunner.id ? Boolean(detailTarget.isLocalHost) : Boolean(r.localDirect),
+    })),
+    localEn,
+  );
+  const nextDisambiguator = disambiguators.get(matchedRunner.id);
   if (
     detailTarget.online === nextOnline &&
     detailTarget.runningTaskCount === runningTaskCount &&
     detailTarget.deviceName === nextDeviceName &&
-    detailTarget.runnerId === nextRunnerId
+    detailTarget.runnerId === nextRunnerId &&
+    detailTarget.disambiguator === nextDisambiguator
   ) {
     return detailTarget;
   }
@@ -65,6 +91,7 @@ export function resolveLiveDeviceDetailTarget(
     ...detailTarget,
     runnerId: nextRunnerId,
     deviceName: nextDeviceName,
+    disambiguator: nextDisambiguator,
     online: nextOnline,
     runningTaskCount,
   };
@@ -88,8 +115,8 @@ export function RemoteDesktopOverlayHost({
   const { locale } = useI18n();
   const isEn = locale === 'en';
   const resolvedTarget = useMemo(
-    () => resolveLiveDeviceDetailTarget(remoteDesktop.detailTarget, agentHub),
-    [agentHub?.lastSyncedAt, agentHub?.loading, agentHub?.runners, agentHub?.sessions, remoteDesktop.detailTarget],
+    () => resolveLiveDeviceDetailTarget(remoteDesktop.detailTarget, agentHub, isEn),
+    [agentHub?.lastSyncedAt, agentHub?.loading, agentHub?.runners, agentHub?.sessions, isEn, remoteDesktop.detailTarget],
   );
 
   return (

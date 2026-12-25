@@ -1,27 +1,6 @@
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
+use std::collections::BTreeMap;
 
 use super::*;
-
-const MAX_ACP_STDERR_CAPTURE_BYTES: usize = 8192;
-
-fn append_bounded_stderr(buf: &mut String, piece: &str, max_bytes: usize) {
-    let remaining = max_bytes.saturating_sub(buf.len());
-    if remaining == 0 {
-        return;
-    }
-    if piece.len() <= remaining {
-        buf.push_str(piece);
-        return;
-    }
-    let mut end = remaining;
-    while end > 0 && !piece.is_char_boundary(end) {
-        end -= 1;
-    }
-    buf.push_str(&piece[..end]);
-}
 
 fn convert_image_block_to_acp(block: &Value) -> Option<Value> {
     if let (Some(mime), Some(data)) = (
@@ -121,33 +100,15 @@ impl AcpAppServer {
                 });
             }
         };
-        let stderr_buf = Arc::new(Mutex::new(String::new()));
-        let stderr_reader = child.stderr.take().map(|stderr| {
-            let buf = stderr_buf.clone();
-            thread::spawn(move || {
-                let mut reader = BufReader::new(stderr);
-                let mut chunk = [0_u8; 1024];
-                while let Ok(n) = reader.read(&mut chunk) {
-                    if n == 0 {
-                        break;
-                    }
-                    let piece = String::from_utf8_lossy(&chunk[..n]);
-                    if let Ok(mut guard) = buf.lock() {
-                        append_bounded_stderr(&mut guard, &piece, MAX_ACP_STDERR_CAPTURE_BYTES);
-                    }
-                }
-            })
-        });
-        let (sender, receiver) = mpsc::channel();
-        let reader = thread::spawn(move || read_acp_protocol(stdout, sender));
+        let stderr = StderrCapture::spawn_optional(child.stderr.take());
+        let (receiver, reader) = spawn_json_line_reader(stdout, true);
         let mut server = Self {
             program,
             child,
             stdin: BufWriter::new(stdin),
             receiver,
             reader: Some(reader),
-            stderr_reader,
-            stderr_buf,
+            stderr,
             pending_messages: VecDeque::new(),
             next_request_id: 1,
             response_timeout,
@@ -166,19 +127,7 @@ impl AcpAppServer {
     }
 
     pub fn last_stderr(&self) -> String {
-        let raw = self
-            .stderr_buf
-            .lock()
-            .ok()
-            .map(|g| g.trim().to_string())
-            .unwrap_or_default();
-        if raw.is_empty() {
-            return String::new();
-        }
-        crate::privacy::redact_paths_inside_text(&raw)
-            .chars()
-            .take(512)
-            .collect()
+        self.stderr.last_stderr()
     }
 
     fn initialize(&mut self) -> Result<Value, CollectorError> {
@@ -430,7 +379,11 @@ impl AcpAppServer {
         }))
     }
 
-    pub fn respond_by_key(&mut self, lookup_key: &str, result: Value) -> Result<(), CollectorError> {
+    pub fn respond_by_key(
+        &mut self,
+        lookup_key: &str,
+        result: Value,
+    ) -> Result<(), CollectorError> {
         let target_id = self
             .pending_permissions
             .remove(lookup_key)
@@ -453,22 +406,7 @@ impl AcpAppServer {
     }
 
     fn send_json(&mut self, payload: &Value) -> Result<(), CollectorError> {
-        serde_json::to_writer(&mut self.stdin, payload).map_err(|source| {
-            CollectorError::InvalidJson {
-                program: self.program.clone(),
-                source,
-            }
-        })?;
-        self.stdin
-            .write_all(b"\n")
-            .map_err(|source| CollectorError::Io {
-                program: self.program.clone(),
-                source,
-            })?;
-        self.stdin.flush().map_err(|source| CollectorError::Io {
-            program: self.program.clone(),
-            source,
-        })
+        write_json_line(&mut self.stdin, &self.program, payload)
     }
 
     pub fn drain_messages(&mut self) -> Result<Vec<Value>, CollectorError> {
@@ -615,47 +553,7 @@ impl Drop for AcpAppServer {
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
-        if let Some(stderr_reader) = self.stderr_reader.take() {
-            let _ = stderr_reader.join();
-        }
-    }
-}
-
-fn read_acp_protocol(stdout: impl Read, sender: mpsc::Sender<ProtocolRead>) {
-    let mut reader = BufReader::new(stdout);
-    loop {
-        match read_bounded_line(&mut reader) {
-            BoundedLine::Eof => {
-                let _ = sender.send(ProtocolRead::Eof);
-                return;
-            }
-            BoundedLine::TooLarge => {
-                let _ = sender.send(ProtocolRead::LineTooLarge);
-                return;
-            }
-            BoundedLine::Line(line) => {
-                let trimmed = line.trim();
-                if !trimmed.starts_with('{') {
-                    continue;
-                }
-                match serde_json::from_str(trimmed) {
-                    Ok(message) => {
-                        if sender.send(ProtocolRead::Message(message)).is_err() {
-                            return;
-                        }
-                        crate::remote_host::wake::notify();
-                    }
-                    Err(error) => {
-                        let _ = sender.send(ProtocolRead::InvalidJson(error));
-                        return;
-                    }
-                }
-            }
-            BoundedLine::Io(error) => {
-                let _ = sender.send(ProtocolRead::Io(error));
-                return;
-            }
-        }
+        self.stderr.join();
     }
 }
 

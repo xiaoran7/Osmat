@@ -657,4 +657,115 @@ describe('AgentHub multi-route reads', () => {
       await Promise.all([close(tailnetServer), close(publicServer)]);
     }
   });
+
+  it('exempts non-GET Tailnet writes from the 2s header timer while keeping GET failover and POST timeoutMs', async () => {
+    await start(async () => new Response(null, { status: 404 }));
+    let tailnetMode: 'slowPost' | 'stallGet' | 'stallPost' | 'ok' = 'slowPost';
+    let tailnetHits = 0;
+    let tailnetPostHits = 0;
+    let publicHits = 0;
+    let publicPostHits = 0;
+    const pendingRes = new Set<import('node:http').ServerResponse>();
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+
+    const tailnetServer = createServer((req, res) => {
+      tailnetHits += 1;
+      if (req.method === 'POST') tailnetPostHits += 1;
+      req.resume();
+      if (tailnetMode === 'slowPost' && req.method === 'POST') {
+        const delayMs = req.url?.includes('/queue') ? 2_400 : 2_300;
+        const t = setTimeout(() => {
+          timers.delete(t);
+          if (res.writableEnded || res.destroyed) return;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ origin: 'tailnet', method: req.method, path: req.url }));
+        }, delayMs);
+        timers.add(t);
+        res.on('close', () => {
+          if (!res.writableEnded) { clearTimeout(t); timers.delete(t); }
+        });
+        return;
+      }
+      if ((tailnetMode === 'stallGet' && req.method === 'GET') || (tailnetMode === 'stallPost' && req.method === 'POST')) {
+        pendingRes.add(res);
+        res.on('close', () => { pendingRes.delete(res); });
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ origin: 'tailnet', method: req.method, path: req.url }));
+    });
+    const publicServer = createServer((req, res) => {
+      publicHits += 1;
+      if (req.method === 'POST') publicPostHits += 1;
+      req.resume();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ origin: 'public', method: req.method, path: req.url }));
+    });
+
+    const listen = (srv: Server) => new Promise<string>(resolve => {
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        if (!addr || typeof addr === 'string') throw new Error('expected tcp address');
+        resolve(`http://127.0.0.1:${addr.port}`);
+      });
+    });
+    const close = (srv: Server) => new Promise<void>(resolve => srv.close(() => resolve()));
+
+    const [tailnetLocal, publicLocal] = await Promise.all([listen(tailnetServer), listen(publicServer)]);
+    const makeClient = () => new AgentHubGatewayClient(
+      server!.productStore,
+      (input, init) => {
+        const url = new URL(String(input));
+        const target = url.origin === tailnet ? tailnetLocal : publicLocal;
+        return fetch(`${target}${url.pathname}${url.search}`, init);
+      },
+      () => [tailnet],
+    );
+
+    try {
+      // 1. Slow Tailnet POST command & queue writes (2.3s-2.4s > 2s TAILNET_CONNECT_MS) succeed without public fallback or cooldown
+      const client = makeClient();
+      const [cmdRes, queueRes] = await Promise.all([
+        client.proxyJson('POST', '/v3/remote/runners/desk/commands', { op: 'slow-cmd' }, { timeoutMs: 8_000 }),
+        client.proxyJson('POST', '/v3/remote/sessions/desk/chat/queue', { text: 'slow-queue' }, { timeoutMs: 8_000 }),
+      ]);
+      expect(cmdRes).toMatchObject({ ok: true, status: 200, body: { origin: 'tailnet', path: '/v3/remote/runners/desk/commands' } });
+      expect(queueRes).toMatchObject({ ok: true, status: 200, body: { origin: 'tailnet', path: '/v3/remote/sessions/desk/chat/queue' } });
+      expect(tailnetPostHits).toBe(2);
+      expect(publicPostHits).toBe(0);
+      expect(publicHits).toBe(0);
+
+      // Follow-up GET still routes to Tailnet (not placed on cooldown)
+      tailnetMode = 'ok';
+      const afterWriteGet = await client.proxyJson('GET', '/v3/remote/sessions', undefined, { maxRetries: 0 });
+      expect(afterWriteGet).toMatchObject({ ok: true, status: 200, body: { origin: 'tailnet' } });
+      expect(publicHits).toBe(0);
+
+      // 2. Stalled Tailnet GET still fails over to public gateway within ~2.0s
+      tailnetMode = 'stallGet';
+      const getStart = Date.now();
+      const getRes = await makeClient().proxyJson('GET', '/v3/remote/sessions', undefined, { timeoutMs: 10_000, maxRetries: 0 });
+      const getElapsed = Date.now() - getStart;
+      expect(getRes).toMatchObject({ ok: true, status: 200, body: { origin: 'public' } });
+      expect(getElapsed).toBeGreaterThanOrEqual(1_800);
+      expect(getElapsed).toBeLessThan(3_500);
+      expect(publicHits).toBe(1);
+
+      // 3. Tailnet POST exceeding request.timeoutMs aborts cleanly with AGENTHUB_TIMEOUT without public failover
+      tailnetMode = 'stallPost';
+      const postStart = Date.now();
+      const timedOutPost = await makeClient().proxyJson('POST', '/v3/remote/runners/desk/commands', { op: 'hang' }, { timeoutMs: 1_000 });
+      const postElapsed = Date.now() - postStart;
+      expect(timedOutPost).toMatchObject({ ok: false, status: 502, code: 'AGENTHUB_UNREACHABLE', body: { causeCode: 'AGENTHUB_TIMEOUT' } });
+      expect(postElapsed).toBeGreaterThanOrEqual(900);
+      expect(postElapsed).toBeLessThan(2_500);
+      expect(tailnetPostHits).toBe(3);
+      expect(publicPostHits).toBe(0);
+      expect(tailnetHits).toBe(5);
+    } finally {
+      for (const t of timers) clearTimeout(t);
+      for (const res of pendingRes) res.destroy();
+      await Promise.all([close(tailnetServer), close(publicServer)]);
+    }
+  }, 15_000);
 });

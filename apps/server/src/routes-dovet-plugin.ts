@@ -664,7 +664,8 @@ export async function handleDovetPluginRoute(
         'Content-Disposition': `${dispType}; filename*=UTF-8''${encodeURIComponent(downloaded.fileName)}`,
         'X-Content-Type-Options': 'nosniff',
         'Content-Security-Policy': "default-src 'none'; sandbox",
-        'Cache-Control': 'private, max-age=300',
+        'Referrer-Policy': 'no-referrer',
+        'Cache-Control': 'private, no-store',
       });
       res.end(Buffer.from(downloaded.bytes));
       return true;
