@@ -1,10 +1,11 @@
-import { createElement } from 'react';
+import { createElement, isValidElement, type ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { PersistentChatSession } from '@osmat/protocol';
 import { I18nProvider } from '../src/i18n/messages';
 import { AgentHubSwarmPanel } from '../src/components/AgentHubSwarmPanel';
-import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
+import { resolveParentExpanded, SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
+import { SidebarSessionRow, type SidebarSessionRowProps } from '../src/components/SidebarSessionRow';
 import {
   parseRunnerHelloData,
   type RemoteDiscoveryCandidate,
@@ -507,5 +508,274 @@ describe('Subagent session tree nesting & swarm navigation', () => {
       [],
     );
     expect(merged[0]!.subagents).toEqual([{ id: 's1' }]);
+  });
+
+  it('synthesizes depth-2 declared subagents, clamps multi-hop depth to 8, deduplicates, and guards cycles', () => {
+    const rootCand: RemoteDiscoveryCandidate = {
+      providerSessionId: 'antigravity_root-deep',
+      workspacePath: 'ws-repo-0123456789abcdef',
+      title: 'Deep Root',
+      provider: 'antigravity',
+      executionState: 'idle',
+      lastActivityAtMs: 1_000,
+      subagents: [{ id: 'child-1', providerSessionId: 'antigravity_child-1', title: 'Depth 1 Child', executionState: 'idle' }],
+    };
+    const childCand: RemoteDiscoveryCandidate = {
+      providerSessionId: 'antigravity_child-1',
+      parentProviderSessionId: 'antigravity_root-deep',
+      workspacePath: 'ws-repo-0123456789abcdef',
+      title: 'Depth 1 Child',
+      provider: 'antigravity',
+      executionState: 'idle',
+      lastActivityAtMs: 1_100,
+      subagents: [
+        { id: 'grandchild-1', providerSessionId: 'antigravity_grandchild-1', title: 'Depth 2 Grandchild', executionState: 'awaiting_input', lastActivityAtMs: 1_500 },
+        { id: 'deep-clamped', providerSessionId: 'antigravity_deep-clamped', title: 'Depth Clamped', depth: 12, executionState: 'idle' },
+        // Self-reference must be deduplicated and never duplicated under root
+        { id: 'child-1', providerSessionId: 'antigravity_child-1', title: 'Duplicate Self', executionState: 'running' },
+      ],
+    };
+    const idleSibling: RemoteDiscoveryCandidate = {
+      providerSessionId: 'antigravity_idle-sibling',
+      workspacePath: 'ws-repo-0123456789abcdef',
+      title: 'Newer Idle Sibling',
+      provider: 'antigravity',
+      executionState: 'idle',
+      lastActivityAtMs: 9_000,
+    };
+
+    const model = buildAgentHubSidebarModel({
+      runners: [makeRunner('pc-1', 'PC 1', [rootCand, childCand, idleSibling])],
+      sessions: [],
+      selectedRunnerId: 'all',
+      selectedAgentId: 'all',
+      searchQuery: '',
+      pendingCountForSession: () => 0,
+      isEn: true,
+    });
+
+    expect(model.items).toHaveLength(2);
+    // Elevated root is pinned above the newer idle sibling and counted in activeCount
+    expect(model.items[0]!.providerSessionId).toBe('antigravity_root-deep');
+    expect(model.items[0]!.status).toEqual({ dotClass: 'waiting', badgeLabel: 'Input', badgeKind: 'waiting' });
+    expect(model.activeCount).toBe(1);
+
+    const children = model.items[0]!.childItems ?? [];
+    expect(children).toHaveLength(3);
+    expect(children.map((c) => c.providerSessionId)).toContain('antigravity_grandchild-1');
+    const grandchild = children.find((c) => c.providerSessionId === 'antigravity_grandchild-1')!;
+    expect(grandchild.depth).toBe(2);
+    expect(grandchild.status).toEqual({ dotClass: 'waiting', badgeLabel: 'Input', badgeKind: 'waiting' });
+    expect(children.find((c) => c.providerSessionId === 'antigravity_deep-clamped')!.depth).toBe(8);
+  });
+
+  it('elevates parent status with precedence (approval > input > running > reconnecting/idle) and preserves higher parent status', () => {
+    const runningParent: RemoteDiscoveryCandidate = {
+      providerSessionId: 'antigravity_p-run',
+      workspacePath: 'ws-repo-0123456789abcdef',
+      title: 'Idle Parent With Running Child',
+      provider: 'antigravity',
+      executionState: 'idle',
+      lastActivityAtMs: 2_000,
+      subagents: [{ id: 'c-run', providerSessionId: 'antigravity_c-run', title: 'Running Sub', executionState: 'running' }],
+    };
+    const precedenceParent: RemoteDiscoveryCandidate = {
+      providerSessionId: 'antigravity_p-prec',
+      workspacePath: 'ws-repo-0123456789abcdef',
+      title: 'Reconnecting Parent With Waiting Children',
+      provider: 'antigravity',
+      executionState: 'reconnecting',
+      lastActivityAtMs: 2_100,
+      subagents: [
+        { id: 'c-r', providerSessionId: 'antigravity_c-r', title: 'Running', executionState: 'running' },
+        { id: 'c-in', providerSessionId: 'antigravity_c-in', title: 'Input', executionState: 'awaiting_input' },
+        { id: 'c-ap', providerSessionId: 'antigravity_c-ap', title: 'Approval', executionState: 'awaiting_permission' },
+      ],
+    };
+    const preserveHigherParent: RemoteDiscoveryCandidate = {
+      providerSessionId: 'antigravity_p-keep',
+      workspacePath: 'ws-repo-0123456789abcdef',
+      title: 'Parent Already Running On PC',
+      provider: 'antigravity',
+      executionState: 'running',
+      desktopActive: true,
+      lastActivityAtMs: 2_200,
+      subagents: [{ id: 'c-k', providerSessionId: 'antigravity_c-k', title: 'Running Child', executionState: 'running' }],
+    };
+
+    const model = buildAgentHubSidebarModel({
+      runners: [makeRunner('pc-1', 'PC 1', [runningParent, precedenceParent, preserveHigherParent])],
+      sessions: [],
+      selectedRunnerId: 'all',
+      selectedAgentId: 'all',
+      searchQuery: '',
+      pendingCountForSession: () => 0,
+      isEn: true,
+    });
+
+    expect(model.activeCount).toBe(3);
+    expect(model.items.find((it) => it.providerSessionId === 'antigravity_p-run')!.status.dotClass).toBe('running');
+    expect(model.items.find((it) => it.providerSessionId === 'antigravity_p-prec')!.status).toEqual({
+      dotClass: 'waiting',
+      badgeLabel: 'Approval',
+      badgeKind: 'waiting',
+    });
+    expect(model.items.find((it) => it.providerSessionId === 'antigravity_p-keep')!.status).toEqual({
+      dotClass: 'running',
+      badgeLabel: 'Running on PC',
+      badgeKind: 'shimmer',
+    });
+  });
+
+  it('suppresses waiting badges on offline runners when pendingCount is 0 while keeping pendingCount > 0 waiting', () => {
+    const offlineCand: RemoteDiscoveryCandidate = {
+      providerSessionId: 'antigravity_off-root',
+      workspacePath: 'ws-repo-0123456789abcdef',
+      title: 'Offline Root',
+      provider: 'antigravity',
+      executionState: 'idle',
+      lastActivityAtMs: 3_000,
+      subagents: [
+        { id: 'off-in', providerSessionId: 'antigravity_off-in', title: 'Stale Input', executionState: 'awaiting_input' },
+        { id: 'off-ap', providerSessionId: 'antigravity_off-ap', title: 'Stale Approval', executionState: 'awaiting_permission' },
+      ],
+    };
+    const offlineRunner = makeRunner('pc-off', 'Offline PC', [offlineCand], { online: false });
+
+    const withoutPending = buildAgentHubSidebarModel({
+      runners: [offlineRunner],
+      sessions: [],
+      selectedRunnerId: 'all',
+      selectedAgentId: 'all',
+      searchQuery: '',
+      pendingCountForSession: () => 0,
+      isEn: true,
+    });
+
+    expect(withoutPending.activeCount).toBe(0);
+    expect(withoutPending.items[0]!.status).toEqual({ dotClass: 'idle', badgeLabel: '', badgeKind: 'none' });
+    for (const sub of withoutPending.items[0]!.childItems ?? []) {
+      expect(sub.status).toEqual({ dotClass: 'idle', badgeLabel: '', badgeKind: 'none' });
+    }
+
+    const boundPendingSub = makeSession({
+      runnerId: 'pc-off',
+      hubSessionId: 'hub-off-sub',
+      providerSessionId: 'antigravity_off-ap',
+      online: false,
+      executionState: 'awaiting_permission',
+    });
+    const withPending = buildAgentHubSidebarModel({
+      runners: [offlineRunner],
+      sessions: [boundPendingSub],
+      selectedRunnerId: 'all',
+      selectedAgentId: 'all',
+      searchQuery: '',
+      pendingCountForSession: (rid, hid) => (rid === 'pc-off' && hid === 'hub-off-sub' ? 1 : 0),
+      isEn: true,
+    });
+    expect(withPending.activeCount).toBe(1);
+    expect(withPending.items[0]!.status).toEqual({ dotClass: 'waiting', badgeLabel: 'Approval', badgeKind: 'waiting' });
+  });
+
+  it('keeps manual expand state stable when a candidate parent transitions to a bound session', () => {
+    const parentCand: RemoteDiscoveryCandidate = {
+      providerSessionId: 'antigravity_parent-bind',
+      workspacePath: 'ws-repo-0123456789abcdef',
+      title: 'Bindable Parent',
+      provider: 'antigravity',
+      lastActivityAtMs: 4_000,
+      subagents: [{ id: 'sub-b1', providerSessionId: 'antigravity_sub-b1', title: 'Child B1', executionState: 'idle' }],
+    };
+    const runner = makeRunner('pc-1', 'PC 1', [parentCand]);
+
+    const candModel = buildAgentHubSidebarModel({
+      runners: [runner],
+      sessions: [],
+      selectedRunnerId: 'all',
+      selectedAgentId: 'all',
+      searchQuery: '',
+      pendingCountForSession: () => 0,
+      isEn: true,
+    });
+    const candItem = candModel.items[0]!;
+    expect(candItem.key.startsWith('cand:')).toBe(true);
+
+    const findToggleButton = (node: unknown): ReactElement<{ onClick?: (e: { stopPropagation: () => void }) => void }> | null => {
+      if (!node) return null;
+      if (Array.isArray(node)) {
+        for (const child of node) {
+          const hit = findToggleButton(child);
+          if (hit) return hit;
+        }
+        return null;
+      }
+      if (!isValidElement(node)) return null;
+      const props = node.props as { className?: string; children?: unknown; onClick?: (e: { stopPropagation: () => void }) => void };
+      if (typeof props.className === 'string' && props.className.includes('ah-tree-sub-toggle')) {
+        return node as ReactElement<{ onClick?: (e: { stopPropagation: () => void }) => void }>;
+      }
+      return findToggleButton(props.children);
+    };
+
+    const expandedOverrides = new Map<string, boolean>();
+    const rowFn = (SidebarSessionRow as unknown as { type: (props: SidebarSessionRowProps) => ReactElement }).type;
+    const baseRowProps: Omit<SidebarSessionRowProps, 'item' | 'isExpanded'> = {
+      isSelected: false,
+      isChecked: false,
+      reconnecting: false,
+      isRenaming: false,
+      batchMode: false,
+      showArchived: false,
+      showDeviceTagOnRow: false,
+      isEn: true,
+      filterPinnedLabel: 'Pinned',
+      localActions: {
+        renameSession: async () => {},
+        togglePinSession: async () => {},
+        exportSessionMarkdown: async () => {},
+        archiveSession: async () => true,
+        deleteSession: async () => {},
+      },
+      onToggleExpand: (parentKey, nextExpanded) => {
+        expandedOverrides.set(parentKey, nextExpanded);
+      },
+      onOpen: () => {},
+      onWarm: () => {},
+      onCancelWarm: () => {},
+      onToggleArchive: () => {},
+      onStartRename: () => {},
+      onCloseRename: () => {},
+    };
+
+    const candToggle = findToggleButton(rowFn({ ...baseRowProps, item: candItem, isExpanded: false }));
+    expect(candToggle).not.toBeNull();
+    candToggle!.props.onClick!({ stopPropagation: () => {} });
+    expect(expandedOverrides.get('pc-1/antigravity_parent-bind')).toBe(true);
+    expect(resolveParentExpanded(candItem, expandedOverrides, false)).toBe(true);
+
+    // Transition candidate -> bound session (item.key changes from cand:... to bound:...)
+    const boundSessions = enrichSessionsWithRunners(
+      [makeSession({ runnerId: 'pc-1', hubSessionId: 'hub-parent-bind', providerSessionId: 'antigravity_parent-bind' })],
+      [runner],
+    );
+    const boundModel = buildAgentHubSidebarModel({
+      runners: [runner],
+      sessions: boundSessions,
+      selectedRunnerId: 'all',
+      selectedAgentId: 'all',
+      searchQuery: '',
+      pendingCountForSession: () => 0,
+      isEn: true,
+    });
+    const boundItem = boundModel.items[0]!;
+    expect(boundItem.key.startsWith('bound:')).toBe(true);
+    expect(resolveParentExpanded(boundItem, expandedOverrides, false)).toBe(true);
+
+    // Collapsing on the bound row updates the same stable key
+    const boundToggle = findToggleButton(rowFn({ ...baseRowProps, item: boundItem, isExpanded: true }));
+    expect(boundToggle).not.toBeNull();
+    boundToggle!.props.onClick!({ stopPropagation: () => {} });
+    expect(resolveParentExpanded(boundItem, expandedOverrides, false)).toBe(false);
   });
 });
