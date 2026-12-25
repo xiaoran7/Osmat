@@ -319,6 +319,33 @@ export function buildSendPromptCommand(opts: {
   };
 }
 
+export function resolveRetryPromptOptions(
+  prompt: Pick<
+    OptimisticRemotePrompt,
+    'acquireControl' | 'expectedTurnId' | 'permissionMode' | 'model' | 'effort' | 'attachments'
+  >,
+  liveSession?: Pick<RemoteSessionInfo, 'currentTurnId'> | null,
+): {
+  acquireControl: boolean;
+  expectedTurnId?: string;
+  permissionMode?: OptimisticRemotePrompt['permissionMode'];
+  model?: string;
+  effort?: string;
+  attachments?: OptimisticRemotePrompt['attachments'];
+} {
+  const expectedTurnId = prompt.expectedTurnId?.trim() || undefined;
+  const liveTurnId = liveSession?.currentTurnId?.trim() || undefined;
+  const staleExpectedTurn = Boolean(expectedTurnId && expectedTurnId !== liveTurnId);
+  return {
+    acquireControl: staleExpectedTurn ? true : (prompt.acquireControl ?? true),
+    expectedTurnId: staleExpectedTurn ? undefined : expectedTurnId,
+    ...(prompt.permissionMode ? { permissionMode: prompt.permissionMode } : {}),
+    ...(prompt.model ? { model: prompt.model } : {}),
+    ...(prompt.effort ? { effort: prompt.effort } : {}),
+    ...(prompt.attachments && prompt.attachments.length > 0 ? { attachments: prompt.attachments } : {}),
+  };
+}
+
 export function isUnknownOutcomeError(errorCode?: string): boolean {
   return errorCode === 'command_outcome_unknown' || errorCode === 'indeterminate';
 }
