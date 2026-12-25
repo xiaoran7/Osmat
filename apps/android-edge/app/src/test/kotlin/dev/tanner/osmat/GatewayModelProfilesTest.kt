@@ -755,6 +755,17 @@ class GatewayModelProfilesTest {
             assertEquals("synth-local-valid-key", updatedModel.apiKey)
             assertEquals("synth-local-valid-key", updatedModel.modelProfiles.first { it.id == updatedModel.activeModelProfileId }.apiKey)
             assertEquals("m2", updatedModel.defaultModel)
+
+            // 4. Empty gateway_api_base_url + raw orphan gateway_api_key must NEVER revive on legacy save to a new domain
+            store.removeSecret("gateway_model_profiles")
+            store.removeSecret("gateway_active_model_profile_id")
+            store.putSecret("gateway_api_base_url", "")
+            store.putSecret("gateway_api_key", "synth-orphan-revive-attempt")
+            val savedNewDomain = store.saveGatewayConfig(apiBaseUrl = "https://other.example")
+            assertEquals("https://other.example", savedNewDomain.apiBaseUrl)
+            assertEquals("", savedNewDomain.apiKey)
+            assertNull(store.getSecret("gateway_api_key"))
+            assertEquals("", savedNewDomain.modelProfiles.first { it.id == savedNewDomain.activeModelProfileId }.apiKey)
         } finally {
             tempDir.deleteRecursively()
         }

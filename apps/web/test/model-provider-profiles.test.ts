@@ -521,4 +521,87 @@ describe('Model provider presets, saved profiles, and connection test', () => {
     expect(validTop.hasUpstreamApiKey).toBe(true);
     expect(validTop.modelProfiles[0]?.hasApiKey).toBe(true);
   });
+
+  it('derives top-level endpoint/key uniformly from active profile and syncs legacy single-endpoint updates into active profile', async () => {
+    mockBrowserLocalWindow();
+    globalThis.fetch = vi.fn(async () => {
+      throw new Error('offline');
+    }) as typeof fetch;
+    await fetchProductBootstrap();
+
+    // 1. normalizeProductSettings derives top-level endpoint & key from active profile instead of stale top-level values
+    const unified = normalizeProductSettings({
+      upstreamBaseUrl: 'https://stale.example.test',
+      upstreamApiKey: 'synth-stale-top-key',
+      hasUpstreamApiKey: true,
+      upstreamApiKeyMasked: 'synt••••top',
+      defaultModelId: 'stale-model',
+      activeModelProfileId: 'prof_b',
+      modelProfiles: [
+        {
+          id: 'prof_a',
+          name: 'Alpha',
+          presetId: 'openai',
+          baseUrl: 'https://api.openai.com',
+          apiKey: 'synth-alpha-key',
+          hasApiKey: true,
+          apiKeyMasked: 'synt••••ha',
+          defaultModelId: 'gpt-4o',
+        },
+        {
+          id: 'prof_b',
+          name: 'Beta',
+          presetId: 'ollama',
+          baseUrl: 'http://127.0.0.1:11434',
+          apiKey: '',
+          hasApiKey: false,
+          apiKeyMasked: '',
+          defaultModelId: 'llama3.2',
+        },
+      ],
+    });
+    expect(unified.upstreamBaseUrl).toBe('http://127.0.0.1:11434');
+    expect(unified.upstreamApiKey).toBe('');
+    expect(unified.hasUpstreamApiKey).toBe(false);
+    expect(unified.upstreamApiKeyMasked).toBe('');
+    expect(unified.defaultModelId).toBe('llama3.2');
+
+    // 2. Legacy single-endpoint updateProductSettings without modelProfiles syncs active profile & clears key on cross-origin change
+    const seeded = await updateProductSettings(
+      {
+        activeModelProfileId: 'prof_a',
+        modelProfiles: [
+          {
+            id: 'prof_a',
+            name: 'Alpha',
+            presetId: 'openai',
+            baseUrl: 'https://api.openai.com/v1',
+            apiKey: 'synth-alpha-key-1234',
+            defaultModelId: 'gpt-4o',
+          },
+        ],
+      },
+      DEFAULT_PRODUCT_SETTINGS,
+    );
+    const sameOriginUpdated = await updateProductSettings(
+      { upstreamBaseUrl: 'https://api.openai.com/v2', defaultModelId: 'gpt-4.1' },
+      seeded.settings,
+    );
+    expect(sameOriginUpdated.settings.upstreamBaseUrl).toBe('https://api.openai.com/v2');
+    expect(sameOriginUpdated.settings.upstreamApiKey).toBe('synth-alpha-key-1234');
+    expect(sameOriginUpdated.settings.modelProfiles?.[0]?.baseUrl).toBe('https://api.openai.com/v2');
+    expect(sameOriginUpdated.settings.modelProfiles?.[0]?.apiKey).toBe('synth-alpha-key-1234');
+    expect(sameOriginUpdated.settings.modelProfiles?.[0]?.defaultModelId).toBe('gpt-4.1');
+
+    const crossOriginUpdated = await updateProductSettings(
+      { upstreamBaseUrl: 'https://other.example.test/v1' },
+      sameOriginUpdated.settings,
+    );
+    expect(crossOriginUpdated.settings.upstreamBaseUrl).toBe('https://other.example.test/v1');
+    expect(crossOriginUpdated.settings.upstreamApiKey).toBe('');
+    expect(crossOriginUpdated.settings.hasUpstreamApiKey).toBe(false);
+    expect(crossOriginUpdated.settings.modelProfiles?.[0]?.baseUrl).toBe('https://other.example.test/v1');
+    expect(crossOriginUpdated.settings.modelProfiles?.[0]?.apiKey).toBe('');
+    expect(crossOriginUpdated.settings.modelProfiles?.[0]?.hasApiKey).toBe(false);
+  });
 });

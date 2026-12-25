@@ -379,3 +379,136 @@ export function mergeLocalProfilesPatch(
     activeProfile: merged.find((p) => p.id === nextActiveId) ?? null,
   };
 }
+
+export interface UnifiedWebEndpointProfiles {
+  modelProfiles: ModelProviderProfile[];
+  activeModelProfileId: string;
+  upstreamBaseUrl: string;
+  upstreamApiKey: string;
+  hasUpstreamApiKey: boolean;
+  upstreamApiKeyMasked: string;
+  defaultModelId: string;
+}
+
+export function resolveUnifiedWebEndpointAndProfiles(params: {
+  rawProfiles: unknown;
+  rawActiveId: unknown;
+  savedProfiles?: unknown;
+  savedActiveId?: unknown;
+  fallback: {
+    upstreamBaseUrl: string;
+    upstreamApiKey: string;
+    hasUpstreamApiKey: boolean;
+    upstreamApiKeyMasked: string;
+    defaultModelId: string;
+  };
+}): UnifiedWebEndpointProfiles {
+  const { modelProfiles, activeModelProfileId } = normalizeModelProviderProfiles(params);
+  const active = modelProfiles.find((p) => p.id === activeModelProfileId) ?? null;
+  if (active) {
+    return {
+      modelProfiles,
+      activeModelProfileId,
+      upstreamBaseUrl: active.baseUrl,
+      upstreamApiKey: active.apiKey,
+      hasUpstreamApiKey: active.hasApiKey,
+      upstreamApiKeyMasked: active.apiKeyMasked,
+      defaultModelId: active.defaultModelId,
+    };
+  }
+  const cleanBase = params.fallback.upstreamBaseUrl.trim();
+  const hasValidOrigin = Boolean(extractValidProfileOrigin(cleanBase));
+  const apiKey = hasValidOrigin ? params.fallback.upstreamApiKey : '';
+  const hasApiKey = hasValidOrigin && (params.fallback.hasUpstreamApiKey || apiKey.trim().length > 0);
+  const apiKeyMasked = hasApiKey
+    ? (params.fallback.upstreamApiKeyMasked || (apiKey.trim() ? maskLocalApiKey(apiKey) : ''))
+    : '';
+  return {
+    modelProfiles,
+    activeModelProfileId,
+    upstreamBaseUrl: cleanBase,
+    upstreamApiKey: apiKey,
+    hasUpstreamApiKey: hasApiKey,
+    upstreamApiKeyMasked: apiKeyMasked,
+    defaultModelId: params.fallback.defaultModelId.trim(),
+  };
+}
+
+export function syncLegacySingleEndpointIntoLocalProfiles(
+  base: {
+    modelProfiles?: ReadonlyArray<ModelProviderProfile>;
+    activeModelProfileId?: string;
+    upstreamBaseUrl: string;
+    upstreamApiKey: string;
+    hasUpstreamApiKey?: boolean;
+    upstreamApiKeyMasked?: string;
+    defaultModelId: string;
+  },
+  patch: {
+    upstreamBaseUrl?: string;
+    upstreamApiKey?: string;
+    clearUpstreamApiKey?: boolean;
+    defaultModelId?: string;
+  },
+): UnifiedWebEndpointProfiles {
+  const current = resolveUnifiedWebEndpointAndProfiles({
+    rawProfiles: base.modelProfiles,
+    rawActiveId: base.activeModelProfileId,
+    fallback: {
+      upstreamBaseUrl: base.upstreamBaseUrl,
+      upstreamApiKey: base.upstreamApiKey,
+      hasUpstreamApiKey: Boolean(base.hasUpstreamApiKey),
+      upstreamApiKeyMasked: base.upstreamApiKeyMasked ?? '',
+      defaultModelId: base.defaultModelId,
+    },
+  });
+  const nextBase = typeof patch.upstreamBaseUrl === 'string' ? patch.upstreamBaseUrl.trim() : current.upstreamBaseUrl;
+  const nextModel = typeof patch.defaultModelId === 'string' ? patch.defaultModelId.trim() : current.defaultModelId;
+  const hasValidTarget = Boolean(extractValidProfileOrigin(nextBase));
+  const explicitKey = typeof patch.upstreamApiKey === 'string' ? patch.upstreamApiKey.trim() : '';
+  const sameValidOrigin = hasSameProfileOrigin(current.upstreamBaseUrl, nextBase);
+  const clear = patch.clearUpstreamApiKey === true || !hasValidTarget;
+  const nextApiKey = clear ? '' : explicitKey || (sameValidOrigin ? current.upstreamApiKey : '');
+  const nextHasApiKey = clear ? false : Boolean(nextApiKey || (sameValidOrigin && current.hasUpstreamApiKey));
+  const nextApiKeyMasked = clear
+    ? ''
+    : nextApiKey
+      ? maskLocalApiKey(nextApiKey)
+      : (sameValidOrigin ? current.upstreamApiKeyMasked : '');
+
+  if (current.modelProfiles.length === 0) {
+    return resolveUnifiedWebEndpointAndProfiles({
+      rawProfiles: [],
+      rawActiveId: '',
+      fallback: {
+        upstreamBaseUrl: nextBase,
+        upstreamApiKey: nextApiKey,
+        hasUpstreamApiKey: nextHasApiKey,
+        upstreamApiKeyMasked: nextApiKeyMasked,
+        defaultModelId: nextModel,
+      },
+    });
+  }
+  const list = current.modelProfiles.map((p) => ({ ...p }));
+  const idx = list.findIndex((p) => p.id === current.activeModelProfileId);
+  const targetIdx = idx >= 0 ? idx : 0;
+  const target = list[targetIdx]!;
+  list[targetIdx] = {
+    ...target,
+    baseUrl: nextBase,
+    apiKey: nextApiKey,
+    hasApiKey: nextHasApiKey,
+    apiKeyMasked: nextApiKeyMasked,
+    defaultModelId: nextModel,
+    updatedAt: new Date().toISOString(),
+  };
+  return {
+    modelProfiles: list,
+    activeModelProfileId: target.id,
+    upstreamBaseUrl: nextBase,
+    upstreamApiKey: nextApiKey,
+    hasUpstreamApiKey: nextHasApiKey,
+    upstreamApiKeyMasked: nextApiKeyMasked,
+    defaultModelId: nextModel,
+  };
+}

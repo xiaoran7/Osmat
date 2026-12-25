@@ -16,7 +16,7 @@ import type {
 } from '@osmat/protocol';
 import type { ConnectionRuntimeMode, MainPageId, ProductEffortLevel, ProductSettingsState } from '../types/product';
 import { getSessionActiveBranchEntries } from './productSessionTree';
-import { extractValidProfileOrigin, normalizeModelProviderProfiles, sanitizeProfilesForStorage } from './modelProviderProfiles';
+import { resolveUnifiedWebEndpointAndProfiles, sanitizeProfilesForStorage } from './modelProviderProfiles';
 import {
   LS_PRODUCT_KEYS, type AndroidSessionOverlay,
   getAndroidLoopbackToken, getDesktopHubToken, isAndroidLoopbackHostRuntime,
@@ -202,26 +202,29 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
           : '';
   const upstreamBaseUrl = pickExactStr(src.upstreamBaseUrl, src.apiBaseUrl, savedStr(saved.upstreamBaseUrl, DEFAULT_PRODUCT_SETTINGS.upstreamBaseUrl));
   const defaultModelId = pickExactStr(src.defaultModelId, src.defaultModel, savedStr(saved.defaultModelId, DEFAULT_PRODUCT_SETTINGS.defaultModelId));
-  const hasValidTopOrigin = Boolean(extractValidProfileOrigin(upstreamBaseUrl));
-  const boundUpstreamApiKey = hasValidTopOrigin ? upstreamApiKey : '';
-  const boundHasUpstreamApiKey = hasValidTopOrigin ? hasKeyFromSrc : false;
-  const boundUpstreamApiKeyMasked = hasValidTopOrigin ? maskedFromSrc : '';
-  const { modelProfiles, activeModelProfileId } = normalizeModelProviderProfiles({
+  const hasExplicitTopEndpoint =
+    !Array.isArray(src.modelProfiles) && typeof src.activeModelProfileId !== 'string' &&
+    (typeof src.upstreamBaseUrl === 'string' || typeof src.apiBaseUrl === 'string' || typeof src.upstreamApiKey === 'string' ||
+      typeof src.apiKey === 'string' || typeof src.hasUpstreamApiKey === 'boolean' || typeof src.hasApiKey === 'boolean' ||
+      typeof src.defaultModelId === 'string' || typeof src.defaultModel === 'string');
+  const unified = resolveUnifiedWebEndpointAndProfiles({
     rawProfiles: src.modelProfiles, rawActiveId: src.activeModelProfileId,
-    savedProfiles: saved.modelProfiles, savedActiveId: saved.activeModelProfileId,
-    fallback: { upstreamBaseUrl, upstreamApiKey: boundUpstreamApiKey, hasUpstreamApiKey: boundHasUpstreamApiKey, upstreamApiKeyMasked: boundUpstreamApiKeyMasked, defaultModelId },
+    savedProfiles: hasExplicitTopEndpoint ? undefined : saved.modelProfiles,
+    savedActiveId: hasExplicitTopEndpoint ? undefined : saved.activeModelProfileId,
+    fallback: { upstreamBaseUrl, upstreamApiKey, hasUpstreamApiKey: hasKeyFromSrc, upstreamApiKeyMasked: maskedFromSrc, defaultModelId },
   });
   return {
     startInstruction: typeof src.startInstruction === 'string' ? src.startInstruction : savedStr(saved.startInstruction, DEFAULT_PRODUCT_SETTINGS.startInstruction),
-    defaultModelId,
+    defaultModelId: unified.defaultModelId,
     defaultHarnessMode: isHarnessMode(src.defaultHarnessMode) ? src.defaultHarnessMode
       : isHarnessMode(saved.defaultHarnessMode) ? saved.defaultHarnessMode : DEFAULT_PRODUCT_SETTINGS.defaultHarnessMode,
     defaultExecutionPlane: typeof src.defaultExecutionPlane === 'string' && VALID_PLANES.has(src.defaultExecutionPlane as ExecutionPlane)
       ? (src.defaultExecutionPlane as ExecutionPlane)
       : typeof saved.defaultExecutionPlane === 'string' && VALID_PLANES.has(saved.defaultExecutionPlane as ExecutionPlane)
         ? (saved.defaultExecutionPlane as ExecutionPlane) : DEFAULT_PRODUCT_SETTINGS.defaultExecutionPlane,
-    upstreamBaseUrl, upstreamApiKey: boundUpstreamApiKey, hasUpstreamApiKey: boundHasUpstreamApiKey, upstreamApiKeyMasked: boundUpstreamApiKeyMasked,
-    modelProfiles, activeModelProfileId,
+    upstreamBaseUrl: unified.upstreamBaseUrl, upstreamApiKey: unified.upstreamApiKey,
+    hasUpstreamApiKey: unified.hasUpstreamApiKey, upstreamApiKeyMasked: unified.upstreamApiKeyMasked,
+    modelProfiles: unified.modelProfiles, activeModelProfileId: unified.activeModelProfileId,
     agentHubBaseUrl: pickExactStr(src.agentHubBaseUrl, undefined, savedStr(saved.agentHubBaseUrl, '')),
     agentHubToken, hasAgentHubAuth, agentHubTokenMasked, agentHubAuthFingerprint,
     sidebarPages: pages.length > 0 ? pages : [...DEFAULT_PRODUCT_SETTINGS.sidebarPages],

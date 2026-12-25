@@ -13,7 +13,7 @@ import type {
 import type {
   ConnectionRuntimeMode, OsmatHomeMetadata, ProductSettingsPatch, ProductSettingsState, ShizukuControlAction, TermuxControlAction,
 } from '../types/product';
-import { mergeLocalProfilesPatch } from './modelProviderProfiles';
+import { mergeLocalProfilesPatch, syncLegacySingleEndpointIntoLocalProfiles } from './modelProviderProfiles';
 import {
   LS_PRODUCT_KEYS, type AndroidSessionOverlay, type ProductBootstrapPayload, type ProductTerminalExecParams,
   buildAndroidConfigUpdatePayload, buildAndroidHostCapabilities, bumpBootstrapSwrScopeEpoch,
@@ -386,10 +386,25 @@ export async function updateProductSettings(
 ): Promise<{ ok: boolean; settings: ProductSettingsState; error?: string }> {
   const base = currentSettings ?? normalizeProductSettings(null);
   const { clearUpstreamApiKey, clearAgentHubToken, clearAgentHubCookie, ...restPatch } = patch;
-  const profileMerge =
-    Array.isArray(restPatch.modelProfiles) || typeof restPatch.activeModelProfileId === 'string'
-      ? mergeLocalProfilesPatch(base.modelProfiles, restPatch.modelProfiles, restPatch.activeModelProfileId ?? base.activeModelProfileId)
-      : null;
+  const hasProfileUpdate =
+    Array.isArray(restPatch.modelProfiles) || typeof restPatch.activeModelProfileId === 'string';
+  const hasLegacyEndpointUpdate =
+    !hasProfileUpdate &&
+    (typeof restPatch.upstreamBaseUrl === 'string' ||
+      typeof restPatch.upstreamApiKey === 'string' ||
+      typeof restPatch.defaultModelId === 'string' ||
+      clearUpstreamApiKey === true);
+  const profileMerge = hasProfileUpdate
+    ? mergeLocalProfilesPatch(base.modelProfiles, restPatch.modelProfiles, restPatch.activeModelProfileId ?? base.activeModelProfileId)
+    : null;
+  const legacySync = hasLegacyEndpointUpdate
+    ? syncLegacySingleEndpointIntoLocalProfiles(base, {
+        upstreamBaseUrl: restPatch.upstreamBaseUrl,
+        upstreamApiKey: restPatch.upstreamApiKey,
+        clearUpstreamApiKey,
+        defaultModelId: restPatch.defaultModelId,
+      })
+    : null;
   const nextLocal = normalizeProductSettings({
     ...base,
     ...restPatch,
@@ -403,7 +418,9 @@ export async function updateProductSettings(
           upstreamApiKeyMasked: profileMerge.activeProfile?.apiKeyMasked ?? '',
           defaultModelId: profileMerge.activeProfile?.defaultModelId ?? '',
         }
-      : {}),
+      : legacySync
+        ? legacySync
+        : {}),
     ...(clearUpstreamApiKey ? { upstreamApiKey: '', hasUpstreamApiKey: false, upstreamApiKeyMasked: '' } : {}),
     ...(clearAgentHubToken || clearAgentHubCookie ? { agentHubToken: '', hasAgentHubAuth: false, agentHubTokenMasked: '', agentHubAuthFingerprint: '' } : {}),
   });

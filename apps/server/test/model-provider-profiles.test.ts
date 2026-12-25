@@ -578,5 +578,24 @@ describe('Server model provider profiles persistence, migration & probe', () => 
     expect(
       clearedToEmptyUrl.modelProfiles?.find((p) => p.id === clearedToEmptyUrl.activeModelProfileId)?.apiKey ?? '',
     ).toBe('');
+
+    // 4. Empty current.upstreamBaseUrl + orphan upstreamApiKey must NOT bind when saving defaults.defaultUpstreamBaseUrl
+    const rawOrphanCurrent = {
+      ...emptyDefaults.defaultSettings,
+      upstreamBaseUrl: '',
+      upstreamApiKey: 'synth-orphan-default-bind',
+      modelProfiles: [],
+      activeModelProfileId: '',
+    };
+    const savedToDefaultUrl = applyOriginSafeSettingsPatch(
+      rawOrphanCurrent,
+      { upstreamBaseUrl: 'http://127.0.0.1:3425' },
+      { defaultUpstreamBaseUrl: 'http://127.0.0.1:3425', defaultAgentHubBaseUrl: '' },
+    );
+    expect(savedToDefaultUrl.upstreamBaseUrl).toBe('http://127.0.0.1:3425');
+    expect(savedToDefaultUrl.upstreamApiKey).toBe('');
+    expect(
+      savedToDefaultUrl.modelProfiles?.find((p) => p.id === savedToDefaultUrl.activeModelProfileId)?.apiKey ?? '',
+    ).toBe('');
   });
 });

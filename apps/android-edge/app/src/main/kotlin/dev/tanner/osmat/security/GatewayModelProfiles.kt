@@ -445,11 +445,7 @@ object GatewayModelProfiles {
     }
 
     internal fun applyLegacyGatewaySave(
-        prevPrimaryBase: String,
-        existingKey: String,
-        existingDefaultModel: String,
-        existingProfiles: List<StoredModelProfile>,
-        existingActiveId: String,
+        current: SecureConfigStore.StandaloneGatewayConfig,
         apiBaseUrl: String?,
         hasApiKeyParam: Boolean,
         effKey: String?,
@@ -470,21 +466,23 @@ object GatewayModelProfiles {
         keyDefaultModel: String,
         keyStartInstruction: String,
     ) {
+        val prevPrimaryBase = current.apiBaseUrl
         val originChanged = if (apiBaseUrl != null) handleOriginChange(apiBaseUrl.trim()) else false
         if (wireProtocol != null) putSecret(keyWireProtocol, wireProtocol.trim().ifEmpty { defaultWireProtocol })
         else if (originChanged) putSecret(keyWireProtocol, defaultWireProtocol)
         startInstruction?.let { putSecret(keyStartInstruction, it.take(4_000)) }
         if (apiBaseUrl != null || hasApiKeyParam || defaultModel != null || clearApiKey) {
             val nextBase = apiBaseUrl?.trim() ?: prevPrimaryBase
-            val nextModel = defaultModel?.trim()?.ifEmpty { defaultModelId } ?: existingDefaultModel
+            val nextModel = defaultModel?.trim()?.ifEmpty { defaultModelId } ?: current.defaultModel
+            val canReuseExistingKey = hasValidOrigin(prevPrimaryBase) && HttpOriginGuard.isSameOrigin(prevPrimaryBase, nextBase)
             val candidateKey = when {
                 clearApiKey || !hasValidOrigin(nextBase) -> ""
                 !effKey.isNullOrBlank() -> effKey.trim()
-                originChanged -> ""
-                else -> existingKey
+                canReuseExistingKey -> current.apiKey
+                else -> ""
             }
             val (synced, activeId) = syncLegacyEndpointIntoProfiles(
-                existingProfiles, existingActiveId, nextBase, candidateKey, nextModel,
+                current.modelProfiles, current.activeModelProfileId, nextBase, candidateKey, nextModel,
             )
             val unified = normalizeUnifiedGatewayEndpoint(synced, activeId, nextBase, candidateKey, nextModel)
             if (apiBaseUrl != null) putSecret(keyApiBaseUrl, unified.apiBaseUrl)

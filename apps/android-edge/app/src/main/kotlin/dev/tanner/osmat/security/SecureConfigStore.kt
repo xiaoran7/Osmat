@@ -431,7 +431,8 @@ class SecureConfigStore private constructor(
         modelProfiles: List<ModelProfilePatch>? = null, activeModelProfileId: String? = null,
     ): StandaloneGatewayConfig = synchronized(configLock) {
         putSecret(KEY_LEGACY_DEFAULT_CLEANED, "true")
-        val prevPrimaryBase = getSecret(KEY_API_BASE_URL)?.trim().orEmpty()
+        val current = getGatewayConfig()
+        val prevPrimaryBase = current.apiBaseUrl
         fun handleOriginChange(nextBase: String): Boolean {
             val changed = prevPrimaryBase.isNotEmpty() && !HttpOriginGuard.isSameOrigin(prevPrimaryBase, nextBase)
             val m = if (changed) readMagpiePluginConfigUnlocked() else null
@@ -442,7 +443,7 @@ class SecureConfigStore private constructor(
         }
         if (modelProfiles != null || activeModelProfileId != null) {
             GatewayModelProfiles.applyProfileGatewaySave(
-                getGatewayConfig(), modelProfiles, activeModelProfileId, wireProtocol, startInstruction,
+                current, modelProfiles, activeModelProfileId, wireProtocol, startInstruction,
                 DEFAULT_WIRE_PROTOCOL, DEFAULT_MODEL_ID, ::putSecret, ::removeSecret, ::handleOriginChange,
                 KEY_MODEL_PROFILES, KEY_ACTIVE_MODEL_PROFILE_ID, KEY_API_BASE_URL, KEY_API_KEY,
                 KEY_WIRE_PROTOCOL, KEY_DEFAULT_MODEL, KEY_START_INSTRUCTION,
@@ -450,8 +451,7 @@ class SecureConfigStore private constructor(
             return@synchronized getGatewayConfig()
         }
         GatewayModelProfiles.applyLegacyGatewaySave(
-            prevPrimaryBase, getSecret(KEY_API_KEY).orEmpty(), getSecret(KEY_DEFAULT_MODEL)?.trim().orEmpty(),
-            GatewayModelProfiles.decodeStoredProfiles(getSecret(KEY_MODEL_PROFILES)), getSecret(KEY_ACTIVE_MODEL_PROFILE_ID).orEmpty(),
+            current,
             apiBaseUrl, apiKey != null, unmaskedSecret(apiKey), clearApiKey, wireProtocol, defaultModel, startInstruction,
             DEFAULT_WIRE_PROTOCOL, DEFAULT_MODEL_ID, ::putSecret, ::removeSecret, ::handleOriginChange,
             KEY_MODEL_PROFILES, KEY_ACTIVE_MODEL_PROFILE_ID, KEY_API_BASE_URL, KEY_API_KEY,

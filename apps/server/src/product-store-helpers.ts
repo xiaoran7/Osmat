@@ -16,7 +16,6 @@ import { extractRawSnippet } from './product-sqlite-schema.js';
 import {
   extractValidProfileOrigin,
   mergeModelProfilesPatch,
-  normalizeStoredProfiles,
   resolveUnifiedEndpointAndProfiles,
   syncLegacySingleEndpointIntoProfiles,
   toPublicModelProfiles,
@@ -490,7 +489,7 @@ export function applyOriginSafeSettingsPatch(
 ): ProductSettings {
   const { modelProfilePatches, ...restPatch } = patch;
   const sanitizedPatch: Partial<ProductSettings> = { ...restPatch };
-  const currentProfiles = normalizeStoredProfiles(current.modelProfiles, current.activeModelProfileId, {
+  const currentUnified = resolveUnifiedEndpointAndProfiles(current.modelProfiles, current.activeModelProfileId, {
     upstreamBaseUrl: current.upstreamBaseUrl,
     upstreamApiKey: current.upstreamApiKey,
     defaultModelId: current.defaultModelId,
@@ -500,16 +499,16 @@ export function applyOriginSafeSettingsPatch(
   if (hasProfileUpdate) {
     const mergedProfiles = Array.isArray(modelProfilePatches)
       ? mergeModelProfilesPatch({
-          existingProfiles: currentProfiles.modelProfiles,
+          existingProfiles: currentUnified.modelProfiles,
           incomingProfiles: modelProfilePatches,
           maskSecret: maskSecretKey,
           extractOrigin: extractNormalizedOrigin,
         })
-      : currentProfiles.modelProfiles;
+      : currentUnified.modelProfiles;
     const requestedActiveId =
       typeof patch.activeModelProfileId === 'string'
         ? patch.activeModelProfileId.trim()
-        : currentProfiles.activeModelProfileId;
+        : currentUnified.activeModelProfileId;
     const activeProfile =
       mergedProfiles.find((p) => p.id === requestedActiveId) ?? mergedProfiles[0] ?? null;
     sanitizedPatch.modelProfiles = mergedProfiles;
@@ -524,7 +523,7 @@ export function applyOriginSafeSettingsPatch(
       sanitizedPatch.defaultModelId = '';
     }
   } else if (typeof patch.upstreamBaseUrl === 'string') {
-    const prevOrigin = extractValidProfileOrigin(current.upstreamBaseUrl || defaults.defaultUpstreamBaseUrl);
+    const prevOrigin = extractValidProfileOrigin(currentUnified.upstreamBaseUrl);
     const nextOrigin = extractValidProfileOrigin(stripCredentialCrLf(patch.upstreamBaseUrl));
     const hasExplicitKey = typeof patch.upstreamApiKey === 'string' && stripCredentialCrLf(patch.upstreamApiKey).length > 0;
     if (!nextOrigin || (prevOrigin !== nextOrigin && !hasExplicitKey)) {
@@ -534,12 +533,12 @@ export function applyOriginSafeSettingsPatch(
 
   if (!hasProfileUpdate && (typeof patch.upstreamBaseUrl === 'string' || typeof patch.upstreamApiKey === 'string' || typeof patch.defaultModelId === 'string')) {
     const synced = syncLegacySingleEndpointIntoProfiles(
-      currentProfiles.modelProfiles,
-      currentProfiles.activeModelProfileId,
+      currentUnified.modelProfiles,
+      currentUnified.activeModelProfileId,
       {
-        upstreamBaseUrl: typeof sanitizedPatch.upstreamBaseUrl === 'string' ? stripCredentialCrLf(sanitizedPatch.upstreamBaseUrl) : current.upstreamBaseUrl,
-        upstreamApiKey: typeof sanitizedPatch.upstreamApiKey === 'string' ? stripCredentialCrLf(sanitizedPatch.upstreamApiKey) : current.upstreamApiKey,
-        defaultModelId: typeof sanitizedPatch.defaultModelId === 'string' ? stripCredentialCrLf(sanitizedPatch.defaultModelId) : current.defaultModelId,
+        upstreamBaseUrl: typeof sanitizedPatch.upstreamBaseUrl === 'string' ? stripCredentialCrLf(sanitizedPatch.upstreamBaseUrl) : currentUnified.upstreamBaseUrl,
+        upstreamApiKey: typeof sanitizedPatch.upstreamApiKey === 'string' ? stripCredentialCrLf(sanitizedPatch.upstreamApiKey) : currentUnified.upstreamApiKey,
+        defaultModelId: typeof sanitizedPatch.defaultModelId === 'string' ? stripCredentialCrLf(sanitizedPatch.defaultModelId) : currentUnified.defaultModelId,
       },
     );
     sanitizedPatch.modelProfiles = synced.modelProfiles;
