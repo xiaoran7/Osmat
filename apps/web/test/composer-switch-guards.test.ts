@@ -133,7 +133,7 @@ vi.mock('react', async () => {
 import { AgentHubComposer } from '../src/components/AgentHubComposer';
 import { RemoteModelControl } from '../src/components/ComposerRemoteControls';
 import { ComposerSlashAndFileMenu, useComposerAutocompleteController } from '../src/components/ComposerSlashAndFileMenu';
-import { OsmatRemoteComposer } from '../src/components/OsmatRemoteComposer';
+import { OsmatRemoteComposer, resetComposerDraftScopeForTest } from '../src/components/OsmatRemoteComposer';
 import { hasActiveOverlayBack } from '../src/components/Primitives';
 import type { RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import { setComposerTextValue } from '../src/state/ephemeralStores';
@@ -247,6 +247,7 @@ function makeStubStore(overrides: Partial<OsmatProductStore> = {}): OsmatProduct
 
 afterEach(() => {
   activeHarness = null;
+  resetComposerDraftScopeForTest();
   setComposerTextValue('');
   vi.unstubAllGlobals();
 });
@@ -330,6 +331,7 @@ describe('Composer switch cleanup & nativeCommands guards', () => {
       browserOnline: true, lastSyncedAt: Date.now(), runners: [localRunner],
     } as unknown as AgentHubGlobalStore;
     const storeLocal = makeStubStore({ selectedAgentId: 'codex' });
+    storeLocal.setSelectedAgentId = vi.fn((id: string) => { storeLocal.selectedAgentId = id; });
     const initialTarget = {
       runnerId: 'local_pc', runnerName: 'Local PC', workspacePath: 'ws-missing',
       label: 'Missing', agentType: 'osmat', agentLabel: 'Osmat',
@@ -344,6 +346,69 @@ describe('Composer switch cleanup & nativeCommands guards', () => {
     const wsBtn = findElement(treeAfterFallback, (el) => el.type === 'button' && typeof el.props.className === 'string' && el.props.className.includes('composer-workspace-pill'));
     expect(wsBtn?.props['aria-expanded']).toBe(true);
     unmountHarness(hFallback);
+  });
+
+  it('closes workspace menu when re-selecting the same remote runner/agent with empty workspace and then switching sessions', () => {
+    installFakeDom();
+    const RawOrc = (OsmatRemoteComposer as unknown as { type: (props: Record<string, unknown>) => ReactNode }).type;
+    const h = createHarness();
+    const multiWsRunner: RemoteRunnerInfo = {
+      id: 'dev_remote', online: true, localDirect: false, hostGeneration: 'g1', deviceName: 'Remote PC',
+      workspaces: ['ws-1', 'ws-2'], workspaceLabels: { 'ws-1': '/repo/a', 'ws-2': '/repo/b' },
+      remoteFsSupported: true, candidates: [],
+    };
+    const agentHub = {
+      configured: true, fromCache: false, loading: false, error: '', snapshotPartial: false,
+      browserOnline: true, lastSyncedAt: Date.now(), runners: [multiWsRunner],
+      refreshSnapshot: vi.fn(async () => {}),
+    } as unknown as AgentHubGlobalStore;
+    const initialTarget = {
+      runnerId: 'dev_remote', runnerName: 'Remote PC', workspacePath: '',
+      label: '选择工作区', agentType: 'codex', agentLabel: 'Codex',
+    };
+    const welcomeStore = makeStubStore({ selectedAgentId: 'osmat', activeSession: null });
+
+    // Initial render on Welcome with remote runner/agent already selected and workspacePath === ''
+    const tree1 = runHarness(h, () => RawOrc({
+      store: welcomeStore, agentHub, isMobile: true, stageVisible: true, initialRemoteLaunchTarget: initialTarget,
+    }));
+    const agentTrigger = findElement(tree1, (el) => el.type === 'button' && typeof el.props.className === 'string' && el.props.className.includes('is-remote-agent-trigger'));
+    expect(agentTrigger).not.toBeNull();
+    (agentTrigger!.props.onClick as () => void)();
+
+    // Re-select the exact same runner + agent while workspacePath is still ''
+    const tree2 = runHarness(h, () => RawOrc({
+      store: welcomeStore, agentHub, isMobile: true, stageVisible: true, initialRemoteLaunchTarget: initialTarget,
+    }));
+    const popover = findElement(tree2, (el) => typeof el.props?.onSelectRemote === 'function');
+    expect(popover).not.toBeNull();
+    (popover!.props.onSelectRemote as (runner: RemoteRunnerInfo, choice: { id: string; shortLabel: string }) => void)(
+      multiWsRunner,
+      { id: 'codex', shortLabel: 'Codex' },
+    );
+
+    const tree3 = runHarness(h, () => RawOrc({
+      store: welcomeStore, agentHub, isMobile: true, stageVisible: true, initialRemoteLaunchTarget: initialTarget,
+    }));
+    const wsBtnOpen = findElement(tree3, (el) => el.type === 'button' && typeof el.props.className === 'string' && el.props.className.includes('composer-workspace-pill') && !el.props.className.includes('is-remote-agent-trigger'));
+    expect(wsBtnOpen?.props['aria-expanded']).toBe(true);
+    expect(hasActiveOverlayBack()).toBe(true);
+
+    // Directly switch to another session without closing workspace menu -> menu must close and release back handler
+    const otherSessionStore = makeStubStore({
+      selectedAgentId: 'osmat',
+      activeSession: { sessionId: 'sess_other', title: 'Other', workspacePath: '/tmp/other' } as OsmatProductStore['activeSession'],
+    });
+    runHarness(h, () => RawOrc({
+      store: otherSessionStore, agentHub, isMobile: true, stageVisible: true, initialRemoteLaunchTarget: initialTarget,
+    }));
+    const treeAfterSwitch = runHarness(h, () => RawOrc({
+      store: otherSessionStore, agentHub, isMobile: true, stageVisible: true, initialRemoteLaunchTarget: initialTarget,
+    }));
+    const wsBtnClosed = findElement(treeAfterSwitch, (el) => el.type === 'button' && typeof el.props.className === 'string' && el.props.className.includes('composer-workspace-pill'));
+    expect(wsBtnClosed?.props['aria-expanded']).toBe(false);
+    expect(hasActiveOverlayBack()).toBe(false);
+    unmountHarness(h);
   });
 
   it('resets RemoteModelList search query when agentLabel or options change', () => {
