@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复本机直连 `read_session` 在 `osmat-runner` 返回 `snapshot_required`（日志重启回退或字节上限驱逐）时未透传 `reset: true` 且未失效本地快照缓存的问题：在 `apps/server/src/local-runner-readback.ts` 的 `readSessionDirect` 中依据 `snapshot_required`/`truncated` 写入 `reset: true`（普通增量页保持不含 `reset`），消除重启场景的 HTTP 502 `CURSOR_REGRESSION` 并向 `validateAndEnrichReadSessionPage`、`executePcControlAction` 与 `pcSessionNotes` 显式暴露驱逐缺口；同步在 `LocalOsmatRunnerDirectClient.readSessionDirect` 收到 2xx `reset: true` 响应时调用 `invalidateSnapshotCaches()`（与 `fetchLocalEventsFallback` 对齐），消除 2,000 ms 过期快照游标窗口，并补充 `apps/server/test/local-runner-readback.test.ts` 回归测试。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
