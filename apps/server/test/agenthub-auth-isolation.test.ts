@@ -6,7 +6,12 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentHubGatewayClient } from '../src/agenthub-client.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
-import { computeAgentHubAuthFingerprint } from '../src/product-store-helpers.js';
+import {
+  applyOriginSafeSettingsPatch,
+  buildDefaultProductSettings,
+  computeAgentHubAuthFingerprint,
+  normalizeProductSettings,
+} from '../src/product-store-helpers.js';
 import { changedEndpoint, computeAgentHubEndpoint } from '../../web/src/state/useAgentHubEndpoint.js';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
@@ -465,5 +470,104 @@ describe('AgentHub same-gateway credential isolation & SHA-256 auth fingerprint'
 
     expect(observedEffort).toBeUndefined();
     expect(server.productStore.getSession('sess_effort_reset')?.effort).toBe('');
+  });
+
+  it('fails closed for legacy persisted Upstream credentials with missing/invalid origin even when saving defaultUpstreamBaseUrl', () => {
+    const { defaultSettings } = buildDefaultProductSettings('http://127.0.0.1:3430');
+    const defaults = { defaultUpstreamBaseUrl: 'http://127.0.0.1:3430', defaultAgentHubBaseUrl: '' };
+
+    // Legacy persisted settings: empty upstreamBaseUrl + orphaned upstreamApiKey
+    const legacyEmpty = normalizeProductSettings(defaultSettings, {
+      upstreamBaseUrl: '',
+      upstreamApiKey: 'sk-legacy-orphan',
+    });
+    const savedFromEmpty = applyOriginSafeSettingsPatch(
+      legacyEmpty,
+      { upstreamBaseUrl: 'http://127.0.0.1:3430/v1' },
+      defaults,
+    );
+    expect(savedFromEmpty.upstreamBaseUrl).toBe('http://127.0.0.1:3430/v1');
+    expect(savedFromEmpty.upstreamApiKey).toBe('');
+
+    // Legacy persisted settings: invalid upstreamBaseUrl + orphaned upstreamApiKey
+    const legacyInvalid = normalizeProductSettings(defaultSettings, {
+      upstreamBaseUrl: 'http://[invalid',
+      upstreamApiKey: 'sk-legacy-invalid',
+    });
+    const savedFromInvalid = applyOriginSafeSettingsPatch(
+      legacyInvalid,
+      { upstreamBaseUrl: 'http://[invalid' },
+      defaults,
+    );
+    expect(savedFromInvalid.upstreamApiKey).toBe('');
+
+    // Proven same valid origin preserves existing key
+    const validCurrent = normalizeProductSettings(defaultSettings, {
+      upstreamBaseUrl: 'http://127.0.0.1:3430/v1',
+      upstreamApiKey: 'sk-valid-same-origin',
+    });
+    const savedSameOrigin = applyOriginSafeSettingsPatch(
+      validCurrent,
+      { upstreamBaseUrl: 'http://127.0.0.1:3430/v2' },
+      defaults,
+    );
+    expect(savedSameOrigin.upstreamApiKey).toBe('sk-valid-same-origin');
+  });
+
+  it('fails closed for legacy persisted AgentHub credentials with missing/invalid origin even when saving defaultAgentHubBaseUrl', () => {
+    const { defaultSettings } = buildDefaultProductSettings();
+    const defaults = { defaultUpstreamBaseUrl: '', defaultAgentHubBaseUrl: 'https://hub.example.com' };
+
+    // Legacy persisted settings: empty agentHubBaseUrl + orphaned credentials
+    const legacyEmpty = normalizeProductSettings(defaultSettings, {
+      agentHubBaseUrl: '',
+      agentHubToken: 'tok-legacy-orphan',
+      agentHubCookie: 'sid=legacy-orphan',
+      agentHubCfClientId: 'cf-id-legacy',
+      agentHubCfClientSecret: 'cf-sec-legacy',
+    });
+    const savedFromEmpty = applyOriginSafeSettingsPatch(
+      legacyEmpty,
+      { agentHubBaseUrl: 'https://hub.example.com' },
+      defaults,
+    );
+    expect(savedFromEmpty.agentHubBaseUrl).toBe('https://hub.example.com');
+    expect(savedFromEmpty.agentHubToken).toBe('');
+    expect(savedFromEmpty.agentHubCookie).toBe('');
+    expect(savedFromEmpty.agentHubCfClientId).toBe('');
+    expect(savedFromEmpty.agentHubCfClientSecret).toBe('');
+
+    // Legacy persisted settings: invalid agentHubBaseUrl + orphaned credentials
+    const legacyInvalid = normalizeProductSettings(defaultSettings, {
+      agentHubBaseUrl: 'https://[invalid',
+      agentHubToken: 'tok-legacy-invalid',
+      agentHubCfClientId: 'cf-id-invalid',
+      agentHubCfClientSecret: 'cf-sec-invalid',
+    });
+    const savedFromInvalid = applyOriginSafeSettingsPatch(
+      legacyInvalid,
+      { agentHubBaseUrl: 'https://[invalid' },
+      defaults,
+    );
+    expect(savedFromInvalid.agentHubToken).toBe('');
+    expect(savedFromInvalid.agentHubCfClientId).toBe('');
+    expect(savedFromInvalid.agentHubCfClientSecret).toBe('');
+
+    // Proven same valid origin (including scheme-less normalization) preserves existing credentials
+    const validCurrent = normalizeProductSettings(defaultSettings, {
+      agentHubBaseUrl: 'hub.example.com',
+      agentHubToken: 'tok-valid-same-origin',
+      agentHubCookie: '',
+      agentHubCfClientId: 'cf-id-valid',
+      agentHubCfClientSecret: 'cf-sec-valid',
+    });
+    const savedSameOrigin = applyOriginSafeSettingsPatch(
+      validCurrent,
+      { agentHubBaseUrl: 'https://hub.example.com/' },
+      defaults,
+    );
+    expect(savedSameOrigin.agentHubToken).toBe('tok-valid-same-origin');
+    expect(savedSameOrigin.agentHubCfClientId).toBe('cf-id-valid');
+    expect(savedSameOrigin.agentHubCfClientSecret).toBe('cf-sec-valid');
   });
 });

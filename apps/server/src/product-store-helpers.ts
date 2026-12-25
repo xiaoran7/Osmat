@@ -120,7 +120,9 @@ export function extractNormalizedOrigin(rawUrl: string | undefined): string {
   if (!trimmed) return '';
   const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   try {
-    const origin = new URL(candidate).origin.toLowerCase();
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    const origin = parsed.origin.toLowerCase();
     return origin === 'null' ? '' : origin;
   } catch {
     return '';
@@ -144,6 +146,8 @@ export function cloneEntry(entry: SessionTreeEntry): SessionTreeEntry {
           compaction: {
             ...entry.compaction,
             constraints: [...entry.compaction.constraints],
+            ...(entry.compaction.userRules ? { userRules: [...entry.compaction.userRules] } : {}),
+            ...(entry.compaction.identifiers ? { identifiers: [...entry.compaction.identifiers] } : {}),
             done: [...entry.compaction.done],
             inProgress: [...entry.compaction.inProgress],
             keyDecisions: [...entry.compaction.keyDecisions],
@@ -456,29 +460,25 @@ export function toPublicProductSettings(settings: ProductSettings): PublicProduc
 export function applyOriginSafeSettingsPatch(
   current: ProductSettings,
   patch: Partial<ProductSettings>,
-  defaults: { defaultUpstreamBaseUrl: string; defaultAgentHubBaseUrl: string },
+  _defaults?: { defaultUpstreamBaseUrl?: string; defaultAgentHubBaseUrl?: string },
 ): ProductSettings {
   const sanitizedPatch: Partial<ProductSettings> = { ...patch };
 
   if (typeof patch.upstreamBaseUrl === 'string') {
-    const prevUrl = stripCredentialCrLf(current.upstreamBaseUrl);
-    const prevOrigin = extractNormalizedOrigin(prevUrl || defaults.defaultUpstreamBaseUrl);
-    const nextUrl = stripCredentialCrLf(patch.upstreamBaseUrl);
-    const nextOrigin = extractNormalizedOrigin(nextUrl || defaults.defaultUpstreamBaseUrl);
-    const originChanged = !nextUrl || prevOrigin !== nextOrigin || (!nextOrigin && prevUrl !== nextUrl);
+    const prevOrigin = extractNormalizedOrigin(current.upstreamBaseUrl);
+    const nextOrigin = extractNormalizedOrigin(patch.upstreamBaseUrl);
+    const sameValidOrigin = Boolean(prevOrigin && nextOrigin && prevOrigin === nextOrigin);
     const hasExplicitKey = typeof patch.upstreamApiKey === 'string' && stripCredentialCrLf(patch.upstreamApiKey).length > 0;
-    if (originChanged && !hasExplicitKey) {
+    if (!sameValidOrigin && !hasExplicitKey) {
       sanitizedPatch.upstreamApiKey = '';
     }
   }
 
   if (typeof patch.agentHubBaseUrl === 'string') {
-    const prevHubUrl = stripCredentialCrLf(current.agentHubBaseUrl);
-    const prevHubOrigin = extractNormalizedOrigin(prevHubUrl || defaults.defaultAgentHubBaseUrl);
-    const nextHubUrl = stripCredentialCrLf(patch.agentHubBaseUrl);
-    const nextHubOrigin = extractNormalizedOrigin(nextHubUrl || defaults.defaultAgentHubBaseUrl);
-    const hubOriginChanged = !nextHubUrl || prevHubOrigin !== nextHubOrigin || (!nextHubOrigin && prevHubUrl !== nextHubUrl);
-    if (hubOriginChanged) {
+    const prevHubOrigin = extractNormalizedOrigin(current.agentHubBaseUrl);
+    const nextHubOrigin = extractNormalizedOrigin(patch.agentHubBaseUrl);
+    const sameValidHubOrigin = Boolean(prevHubOrigin && nextHubOrigin && prevHubOrigin === nextHubOrigin);
+    if (!sameValidHubOrigin) {
       if (!(typeof patch.agentHubToken === 'string' && stripCredentialCrLf(patch.agentHubToken).length > 0)) {
         sanitizedPatch.agentHubToken = '';
       }

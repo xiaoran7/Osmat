@@ -99,6 +99,60 @@ export function formatRunnerPortConflictMessage(port: number): string {
   return `端口 127.0.0.1:${port} 已被其他非 Runner 服务占用，无法启动或复用 osmat-runner；请释放该端口或通过 OSMAT_RUNNER_PORT 指定其他端口。`;
 }
 
+export const MANAGED_RUNNER_UNRESPONSIVE_ERROR = 'osmat-runner 进程存活但本地 HTTP 状态接口无响应';
+
+export interface ManagedRunnerStatusClassification {
+  state: DesktopRunnerState;
+  running: boolean;
+  managedByOsmat: boolean;
+  portConflict: boolean;
+  runnerStarting: boolean;
+  lastError: string | null;
+}
+
+export function classifyManagedRunnerStatus(input: {
+  managedAlive: boolean;
+  liveProbe: Pick<LocalStatusProbe, 'reachable' | 'portOccupiedByOther' | 'starting'>;
+  binaryFound: boolean;
+  port: number;
+  prevLastError: string | null;
+}): ManagedRunnerStatusClassification {
+  const { managedAlive, liveProbe, binaryFound, port, prevLastError } = input;
+  const portReachable = liveProbe.reachable;
+  const portConflict = !managedAlive && liveProbe.portOccupiedByOther;
+  const runnerStarting = !portReachable && !portConflict && liveProbe.starting;
+  const managedUnresponsive = managedAlive && !portReachable && !liveProbe.starting;
+  const conflictMsg = formatRunnerPortConflictMessage(port);
+
+  let lastError = prevLastError;
+  if (portConflict) {
+    lastError = conflictMsg;
+  } else if (managedUnresponsive) {
+    lastError = MANAGED_RUNNER_UNRESPONSIVE_ERROR;
+  } else if (prevLastError === conflictMsg || prevLastError === MANAGED_RUNNER_UNRESPONSIVE_ERROR) {
+    lastError = null;
+  }
+
+  const state: DesktopRunnerState = managedAlive
+    ? portReachable
+      ? 'managed_running'
+      : 'stopped'
+    : portReachable
+      ? 'external_running'
+      : binaryFound
+        ? 'stopped'
+        : 'binary_missing';
+
+  return {
+    state,
+    running: state === 'managed_running' || state === 'external_running',
+    managedByOsmat: managedAlive,
+    portConflict,
+    runnerStarting,
+    lastError,
+  };
+}
+
 export function buildRunnerPortConflictResult(status: DesktopRunnerStatus): RunnerActionResult {
   const message = formatRunnerPortConflictMessage(status.port);
   return {
