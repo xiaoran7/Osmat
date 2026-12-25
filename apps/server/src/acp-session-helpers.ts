@@ -4,11 +4,24 @@
  * Author: Tanner
  */
 import { createInterface, type Interface } from 'node:readline';
-import type { ResolvedHarnessMode, SessionTreeEntry } from '@osmat/protocol';
+import {
+  MAX_IMAGE_FILE_BYTES,
+  MAX_IMAGE_TOTAL_BYTES,
+  type ResolvedHarnessMode,
+  type SessionTreeEntry,
+  type WireImageAttachment,
+} from '@osmat/protocol';
 import { formatToolContentForAcp, redactMemoryToolInput } from './acp-memory-redaction.js';
 import type { AcpHistoryItem, AcpHistoryKind } from './acp-server.js';
+import { sanitizeIncomingImages } from './product-run-stream.js';
 
 export const OSMAT_SESSION_PREFIX = 'osmat_';
+export const DEFAULT_ACP_IMAGE_PROMPT = '请分析附带的图片。';
+
+export interface AcpPromptPayload {
+  text: string;
+  images?: WireImageAttachment[];
+}
 
 export function asObject(val: unknown): Record<string, unknown> {
   return val !== null && typeof val === 'object' && !Array.isArray(val)
@@ -30,22 +43,148 @@ export function readAcpMetaString(params: Record<string, unknown>, key: string):
   return typeof val === 'string' && val.trim() ? val.trim() : '';
 }
 
-export function extractPromptText(params: Record<string, unknown>): string {
-  if (typeof params.prompt === 'string') return params.prompt.trim();
-  if (Array.isArray(params.prompt)) {
-    return params.prompt
-      .map((item) => {
-        if (typeof item === 'string') return item;
-        if (item && typeof item === 'object' && typeof (item as { text?: unknown }).text === 'string') {
-          return (item as { text: string }).text;
-        }
-        return '';
-      })
-      .filter(Boolean)
-      .join('\n')
-      .trim();
+function normalizePromptImageBlock(
+  item: unknown,
+): { mediaType: string; dataBase64: string; name?: string } | null {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+  const rec = item as Record<string, unknown>;
+  const type = typeof rec.type === 'string' ? rec.type.trim().toLowerCase() : '';
+  if (type && type !== 'image') return null;
+  const source = asObject(rec.source);
+  const mediaType =
+    typeof rec.mediaType === 'string'
+      ? rec.mediaType
+      : typeof rec.mimeType === 'string'
+        ? rec.mimeType
+        : typeof source.media_type === 'string'
+          ? source.media_type
+          : typeof source.mediaType === 'string'
+            ? source.mediaType
+            : '';
+  const dataBase64 =
+    typeof rec.dataBase64 === 'string'
+      ? rec.dataBase64
+      : typeof rec.data === 'string'
+        ? rec.data
+        : typeof source.data === 'string'
+          ? source.data
+          : '';
+  if (!mediaType.trim() || !dataBase64.trim()) return null;
+  const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : undefined;
+  return { mediaType, dataBase64, ...(name ? { name } : {}) };
+}
+
+export function extractPromptPayload(params: Record<string, unknown>): AcpPromptPayload {
+  let text = '';
+  const rawImages: Array<{ mediaType: string; dataBase64: string; name?: string }> = [];
+  if (typeof params.prompt === 'string') {
+    text = params.prompt.trim();
+  } else if (Array.isArray(params.prompt)) {
+    const textParts: string[] = [];
+    for (const item of params.prompt) {
+      if (typeof item === 'string') {
+        if (item) textParts.push(item);
+        continue;
+      }
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.text === 'string' && rec.text) textParts.push(rec.text);
+        const img = normalizePromptImageBlock(rec);
+        if (img) rawImages.push(img);
+      }
+    }
+    text = textParts.join('\n').trim();
+  } else if (typeof params.text === 'string') {
+    text = params.text.trim();
   }
-  return typeof params.text === 'string' ? params.text.trim() : '';
+  if (Array.isArray(params.images)) {
+    for (const item of params.images) {
+      const img = normalizePromptImageBlock(item);
+      if (img) rawImages.push(img);
+    }
+  }
+  const images = rawImages.length > 0 ? sanitizeIncomingImages(rawImages) : undefined;
+  return images ? { text, images } : { text };
+}
+
+/**
+ * Generates the self-contained zero-dependency JS prompt/image extraction helpers embedded into
+ * the standalone ACP plugin bridge (`index.mjs`), mirroring `extractPromptPayload` + `sanitizeIncomingImages`.
+ */
+export function buildAcpBridgePromptSnippet(): string {
+  return `const VALID_ACP_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const MAX_ACP_IMAGE_FILE_BYTES = ${MAX_IMAGE_FILE_BYTES};
+const MAX_ACP_IMAGE_TOTAL_BYTES = ${MAX_IMAGE_TOTAL_BYTES};
+
+function normalizePromptImageBlock(item) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+  const type = typeof item.type === 'string' ? item.type.trim().toLowerCase() : '';
+  if (type && type !== 'image') return null;
+  const source = item.source && typeof item.source === 'object' && !Array.isArray(item.source) ? item.source : {};
+  const mediaType = typeof item.mediaType === 'string' ? item.mediaType
+    : typeof item.mimeType === 'string' ? item.mimeType
+      : typeof source.media_type === 'string' ? source.media_type
+        : typeof source.mediaType === 'string' ? source.mediaType : '';
+  const dataBase64 = typeof item.dataBase64 === 'string' ? item.dataBase64
+    : typeof item.data === 'string' ? item.data
+      : typeof source.data === 'string' ? source.data : '';
+  if (!mediaType.trim() || !dataBase64.trim()) return null;
+  const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : undefined;
+  return name ? { mediaType, dataBase64, name } : { mediaType, dataBase64 };
+}
+
+function sanitizeAcpImages(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out = [];
+  let total = 0;
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const mediaType = typeof item.mediaType === 'string' ? item.mediaType.trim().toLowerCase() : '';
+    const dataBase64 = typeof item.dataBase64 === 'string' ? item.dataBase64.replace(/\\s+/g, '') : '';
+    if (!VALID_ACP_IMAGE_MIMES.has(mediaType) || !dataBase64) continue;
+    const bytes = Buffer.byteLength(dataBase64, 'base64');
+    total += bytes;
+    if (bytes > MAX_ACP_IMAGE_FILE_BYTES || total > MAX_ACP_IMAGE_TOTAL_BYTES) return undefined;
+    out.push({
+      mediaType,
+      dataBase64,
+      ...(typeof item.name === 'string' && item.name.trim() ? { name: item.name.trim().slice(0, 120) } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function extractPromptPayload(params) {
+  let text = '';
+  const rawImages = [];
+  if (typeof params?.prompt === 'string') {
+    text = params.prompt.trim();
+  } else if (Array.isArray(params?.prompt)) {
+    const parts = [];
+    for (const item of params.prompt) {
+      if (typeof item === 'string') {
+        if (item) parts.push(item);
+        continue;
+      }
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        if (typeof item.text === 'string' && item.text) parts.push(item.text);
+        const img = normalizePromptImageBlock(item);
+        if (img) rawImages.push(img);
+      }
+    }
+    text = parts.join('\\n').trim();
+  } else if (typeof params?.text === 'string') {
+    text = params.text.trim();
+  }
+  if (Array.isArray(params?.images)) {
+    for (const item of params.images) {
+      const img = normalizePromptImageBlock(item);
+      if (img) rawImages.push(img);
+    }
+  }
+  const images = rawImages.length > 0 ? sanitizeAcpImages(rawImages) : undefined;
+  return images ? { text, images } : { text };
+}`;
 }
 
 export function isCancelRpcLine(line: string): boolean {

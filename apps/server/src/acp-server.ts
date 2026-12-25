@@ -20,10 +20,11 @@ import {
 } from '@osmat/plugins';
 import { formatToolContentForAcp, isMemoryToolName, redactMemoryToolInput } from './acp-memory-redaction.js';
 import {
+  DEFAULT_ACP_IMAGE_PROMPT,
   appendLoopEntriesToAcpHistory,
   asObject,
   attachAcpStdioServer,
-  extractPromptText,
+  extractPromptPayload,
   isCancelRpcLine,
   normalizeAcpSessionId,
   readAcpMetaString,
@@ -433,11 +434,12 @@ export class OsmatAcpServer {
       emit(formatRpcResult(reqId, { stopReason: 'cancelled', sessionId: session.sessionId }));
       return out;
     }
-    const promptText = extractPromptText(params);
-    if (!promptText) {
+    const { text: rawPromptText, images: promptImages } = extractPromptPayload(params);
+    if (!rawPromptText && !promptImages?.length) {
       emit(formatRpcError(reqId, -32602, 'Invalid params: non-empty prompt is required.'));
       return out;
     }
+    const promptText = rawPromptText || DEFAULT_ACP_IMAGE_PROMPT;
 
     const requestedBaseUrl = readStringParam(params, 'apiBaseUrl', 'baseUrl');
     const effectiveBaseUrl = requestedBaseUrl || this.apiBaseUrl;
@@ -587,6 +589,7 @@ export class OsmatAcpServer {
       ]);
       const loopRes = await runAdaptiveAgentLoop({
         prompt: promptText,
+        ...(promptImages ? { images: promptImages } : {}),
         sessionId: session.sessionId,
         model,
         decision,

@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 ACP `session/prompt` 丢弃图片附件并对纯图片回合返回 `-32602` 的问题：在 `apps/server/src/acp-session-helpers.ts` 新增共享 `extractPromptPayload`（复用 `sanitizeIncomingImages` 与 5 MiB / 20 MiB 限制，兼容 ACP `{ type: "image", mimeType, data }`、Anthropic `source.{media_type,data}` 与 `WireImageAttachment`）及零依赖 `buildAcpBridgePromptSnippet`，同步更新 `OsmatAcpServer`（无文本图片回合默认补齐 `请分析附带的图片。` 并向 `runAdaptiveAgentLoop` 透传 `images`）与 ACP 插件桥接（允许纯图片回合并在 `POST /v1/runs/stream` 携带 `images`），保持无文本且无有效图片输入继续返回 `-32602`，新增 `apps/server/test/acp-prompt-images.test.ts` 回归测试。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
