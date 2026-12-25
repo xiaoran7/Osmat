@@ -8,11 +8,11 @@
 import { clearAgentHubInsightsCache } from './agenthubInsightsCache';
 import { clearCachedRemoteSessionEvents } from '../state/agentHubPreload';
 import { disconnectArchiveSync } from '../state/archivedSessionsStore';
-import { resetEphemeralTenantStores } from '../state/ephemeralStores';
 import { clearBootstrapSwrSnapshot, LS_PRODUCT_KEYS } from '../state/productAndroidBridge';
 import { clearAllQuestionDrafts } from '../state/questionDraftStore';
 import { invalidateSessionDraftMirror, resetScrollPositionMemory } from '../utils/experienceContinuity';
 import { PLATFORM_PUSH_OWNER_STORAGE_KEY } from './platformPush';
+import { resetEphemeralTenantStores } from '../state/ephemeralStores';
 
 const TENANT_LOCAL_STORAGE_KEYS: readonly string[] = [
   'osmat.v25.agenthub-snapshot-cache',
