@@ -427,49 +427,14 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
   ])(
     'keeps the event loop alive until shutdownTimeoutMs and exits with $expectedCode on real $signal when dispose() hangs',
     async ({ signal, expectedCode }) => {
+      const serverDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+      const moduleUrl = pathToFileURL(join(serverDir, 'dist/acp-session-helpers.js')).href;
       const root = makeTempDir('osmat-acp-real-signal-');
-      const srcDir = resolve(dirname(fileURLToPath(import.meta.url)), '../src');
-      const helperUrl = pathToFileURL(join(srcDir, 'acp-session-helpers.ts')).href;
-
-      const loaderScript = join(root, 'ts-loader.mjs');
-      writeFileSync(
-        loaderScript,
-        [
-          "import { existsSync, readFileSync } from 'node:fs';",
-          "import { stripTypeScriptTypes } from 'node:module';",
-          "import { fileURLToPath } from 'node:url';",
-          'export async function resolve(specifier, context, nextResolve) {',
-          "  if (specifier.startsWith('.') && specifier.endsWith('.js') && context.parentURL?.startsWith('file:')) {",
-          "    const candidate = new URL(specifier.replace(/\\.js$/, '.ts'), context.parentURL);",
-          '    if (existsSync(fileURLToPath(candidate))) {',
-          '      return { url: candidate.href, shortCircuit: true };',
-          '    }',
-          '  }',
-          '  return nextResolve(specifier, context);',
-          '}',
-          'export async function load(url, context, nextLoad) {',
-          "  if (url.startsWith('file:') && url.endsWith('.ts')) {",
-          "    const source = readFileSync(fileURLToPath(url), 'utf8');",
-          "    return { format: 'module', source: stripTypeScriptTypes(source, { mode: 'transform' }), shortCircuit: true };",
-          '  }',
-          '  return nextLoad(url, context);',
-          '}',
-        ].join('\n'),
-        'utf8',
-      );
-
-      const registerScript = join(root, 'register-ts-loader.mjs');
-      writeFileSync(
-        registerScript,
-        `import { register } from 'node:module';\nregister(${JSON.stringify(pathToFileURL(loaderScript).href)});\n`,
-        'utf8',
-      );
-
       const runnerScript = join(root, 'runner.mjs');
       writeFileSync(
         runnerScript,
         [
-          `import { attachAcpStdioServer } from ${JSON.stringify(helperUrl)};`,
+          `import { attachAcpStdioServer } from ${JSON.stringify(moduleUrl)};`,
           'attachAcpStdioServer(',
           '  {',
           '    handleRpcLine: async () => [],',
@@ -485,7 +450,8 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
         'utf8',
       );
 
-      const child = spawn(process.execPath, ['--import', pathToFileURL(registerScript).href, runnerScript], {
+      const child = spawn(process.execPath, [runnerScript], {
+        cwd: serverDir,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       if (child.pid) spawnedPids.add(child.pid);

@@ -27,6 +27,7 @@ import {
 } from './local-runner-merge.js';
 import {
   detectBindingHostGenerationMismatch,
+  LOCAL_UNBOUND_RUNNER_ID,
   translateLocalEventsResponse,
   type LocalDirectHttpResult,
 } from './local-runner-protocol.js';
@@ -41,9 +42,7 @@ import {
 } from './local-runner-readback.js';
 import type { ProductStore } from './product-store.js';
 
-export { isRemoteWorkspaceId, type LocalDirectHttpResult };
-
-export const LOCAL_UNBOUND_RUNNER_ID = 'local-osmat-runner';
+export { isRemoteWorkspaceId, LOCAL_UNBOUND_RUNNER_ID, type LocalDirectHttpResult };
 
 export interface LocalRunnerDirectOptions {
   runnerSidecar: AgentHubRunnerSidecarManager;

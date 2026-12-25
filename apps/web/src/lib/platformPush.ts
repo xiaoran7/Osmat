@@ -18,6 +18,53 @@ export interface DisablePlatformWebPushOptions {
   skipServerDelete?: boolean;
 }
 
+export const PLATFORM_PUSH_OWNER_STORAGE_KEY = 'osmat.v26.platform-push-owner';
+
+interface StoredPushOwnerRecord {
+  userId: string;
+  endpoint: string;
+}
+
+function getLocalStorageSafe(): Storage | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function readStoredPushOwner(): StoredPushOwnerRecord | null {
+  const storage = getLocalStorageSafe();
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(PLATFORM_PUSH_OWNER_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { userId?: unknown; endpoint?: unknown };
+    const userId = typeof parsed.userId === 'string' ? parsed.userId.trim() : '';
+    const endpoint = typeof parsed.endpoint === 'string' ? parsed.endpoint.trim() : '';
+    return userId && endpoint ? { userId, endpoint } : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredPushOwner(userId: string, endpoint: string): void {
+  const storage = getLocalStorageSafe();
+  if (!storage) return;
+  try {
+    storage.setItem(PLATFORM_PUSH_OWNER_STORAGE_KEY, JSON.stringify({ userId, endpoint }));
+  } catch { /* ignore storage restrictions */ }
+}
+
+function clearStoredPushOwner(): void {
+  const storage = getLocalStorageSafe();
+  if (!storage) return;
+  try {
+    storage.removeItem(PLATFORM_PUSH_OWNER_STORAGE_KEY);
+  } catch { /* ignore storage restrictions */ }
+}
+
 function base64UrlToUint8Array(base64Url: string): Uint8Array<ArrayBuffer> {
   const padded = base64Url.padEnd(Math.ceil(base64Url.length / 4) * 4, '=');
   const raw = atob(padded.replace(/-/g, '+').replace(/_/g, '/'));
@@ -26,6 +73,39 @@ function base64UrlToUint8Array(base64Url: string): Uint8Array<ArrayBuffer> {
     bytes[i] = raw.charCodeAt(i);
   }
   return bytes;
+}
+
+function extractApplicationServerKeyBytes(sub: PushSubscription): Uint8Array | null | undefined {
+  const options = (sub as { options?: { applicationServerKey?: ArrayBuffer | ArrayBufferView | null } }).options;
+  if (options === undefined) return undefined;
+  const raw = options.applicationServerKey;
+  if (raw == null) return null;
+  if (raw instanceof ArrayBuffer || Object.prototype.toString.call(raw) === '[object ArrayBuffer]') {
+    return new Uint8Array(raw as ArrayBuffer);
+  }
+  if (ArrayBuffer.isView(raw)) {
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  return null;
+}
+
+function uint8ArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function subscriptionMatchesVapidKey(sub: PushSubscription, vapidKey: string): boolean {
+  const actual = extractApplicationServerKeyBytes(sub);
+  if (actual === undefined) return true;
+  if (actual === null) return false;
+  try {
+    return uint8ArraysEqual(actual, base64UrlToUint8Array(vapidKey));
+  } catch {
+    return false;
+  }
 }
 
 export function isWebPushSupported(): boolean {
@@ -45,7 +125,7 @@ async function fetchVapidPublicKey(): Promise<string | null> {
   return typeof data.public_key === 'string' && data.public_key.trim() ? data.public_key.trim() : null;
 }
 
-export async function inspectPlatformWebPush(): Promise<PlatformWebPushStatus> {
+export async function inspectPlatformWebPush(currentUserId?: string): Promise<PlatformWebPushStatus> {
   if (!isWebPushSupported()) return 'unsupported';
   if (Notification.permission === 'denied') return 'denied';
   try {
@@ -54,13 +134,22 @@ export async function inspectPlatformWebPush(): Promise<PlatformWebPushStatus> {
     const reg = await navigator.serviceWorker.getRegistration('/sw.js') ?? (await navigator.serviceWorker.getRegistration());
     if (!reg) return 'unsubscribed';
     const sub = await reg.pushManager.getSubscription();
-    return sub ? 'subscribed' : 'unsubscribed';
+    if (!sub) return 'unsubscribed';
+    if (!subscriptionMatchesVapidKey(sub, key)) return 'unsubscribed';
+    const cleanUserId = currentUserId?.trim() ?? '';
+    if (cleanUserId) {
+      const owner = readStoredPushOwner();
+      if (!owner || owner.userId !== cleanUserId || owner.endpoint !== sub.endpoint) {
+        return 'unsubscribed';
+      }
+    }
+    return 'subscribed';
   } catch {
     return 'error';
   }
 }
 
-export async function enablePlatformWebPush(): Promise<PlatformWebPushStatus> {
+export async function enablePlatformWebPush(currentUserId?: string): Promise<PlatformWebPushStatus> {
   if (!isWebPushSupported()) return 'unsupported';
   const perm = await Notification.requestPermission();
   if (perm !== 'granted') {
@@ -72,6 +161,11 @@ export async function enablePlatformWebPush(): Promise<PlatformWebPushStatus> {
   await navigator.serviceWorker.ready;
   let sub = await reg.pushManager.getSubscription();
   let createdLocally = false;
+  if (sub && !subscriptionMatchesVapidKey(sub, vapidKey)) {
+    await sub.unsubscribe().catch(() => {});
+    clearStoredPushOwner();
+    sub = null;
+  }
   if (!sub) {
     sub = await reg.pushManager.subscribe({
       userVisibleOnly: true,
@@ -81,8 +175,9 @@ export async function enablePlatformWebPush(): Promise<PlatformWebPushStatus> {
   }
   try {
     const serialized = sub.toJSON();
+    const endpoint = serialized.endpoint ?? sub.endpoint;
     const payload = {
-      endpoint: serialized.endpoint,
+      endpoint,
       keys: {
         p256dh: serialized.keys?.p256dh ?? '',
         auth: serialized.keys?.auth ?? '',
@@ -94,6 +189,12 @@ export async function enablePlatformWebPush(): Promise<PlatformWebPushStatus> {
       body: JSON.stringify(payload),
     });
     if (!res.ok) throw new Error(`push_save_${res.status}`);
+    const cleanUserId = currentUserId?.trim() ?? '';
+    if (cleanUserId && endpoint) {
+      writeStoredPushOwner(cleanUserId, endpoint);
+    } else {
+      clearStoredPushOwner();
+    }
     return 'subscribed';
   } catch (err) {
     if (createdLocally) {
@@ -106,6 +207,7 @@ export async function enablePlatformWebPush(): Promise<PlatformWebPushStatus> {
 export async function disablePlatformWebPush(
   options?: DisablePlatformWebPushOptions,
 ): Promise<PlatformWebPushStatus> {
+  clearStoredPushOwner();
   if (!isWebPushSupported()) return 'unsupported';
   const reg = await navigator.serviceWorker.getRegistration('/sw.js') ?? (await navigator.serviceWorker.getRegistration());
   const sub = reg ? await reg.pushManager.getSubscription() : null;
