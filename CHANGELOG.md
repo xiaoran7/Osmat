@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复 Windows 桌面端文件链接"另存为"（`apps/desktop-win/src-tauri/src/file_links.rs`）四字符及以上扩展名被 Win32 截断、大小写变体自覆盖及主线程同步文件 I/O 问题：为 `OPENFILENAMEW` 构造双 NUL 结尾 `lpstrFilter`（`*.<ext>\0*.<ext>\0\0`、`nFilterIndex = 1`；无扩展名源文件保持 `lpstrFilter`/`lpstrDefExt` 为空并拒绝追加扩展名），新增纯扩展名校验/补全与 `OFN_OVERWRITEPROMPT`/防静默覆写保护，按规范化路径在 Windows 上大小写不敏感判定同文件跳过复制，并将 `osmat_file_link` 转为 `async` 命令（Win32 菜单/对话框经 `run_on_main_thread` 执行，磁盘检查/复制/文本读取下沉至 `tauri::async_runtime::spawn_blocking`）。
+- 修复 Windows 桌面端文件链接"另存为"（`apps/desktop-win/src-tauri/src/file_links.rs`）四字符及以上扩展名被 Win32 截断、同文件自覆盖及主线程同步文件 I/O 问题：为 `OPENFILENAMEW` 构造双 NUL 结尾 `lpstrFilter`（`*.<ext>\0*.<ext>\0\0`、`nFilterIndex = 1`；无扩展名源文件保持 `lpstrFilter`/`lpstrDefExt` 为空并拒绝追加扩展名），新增纯扩展名校验/补全与 `OFN_OVERWRITEPROMPT`/防静默覆写保护，改用 Win32 句柄文件标识（`FILE_ID_INFO`，不支持时回退 `BY_HANDLE_FILE_INFORMATION`）判定同文件跳过复制（兼容 NTFS 目录级区分大小写与硬链接，目标不存在时正常创建），并将 `osmat_file_link` 转为 `async` 命令（Win32 菜单/对话框经 `run_on_main_thread` 执行，磁盘检查/复制/文本读取下沉至 `tauri::async_runtime::spawn_blocking`）。
 
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 

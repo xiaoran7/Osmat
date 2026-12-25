@@ -1,13 +1,17 @@
 use std::{
     fs, io,
-    os::windows::ffi::OsStrExt,
+    os::windows::{ffi::OsStrExt, io::AsRawHandle},
     path::{Path, PathBuf},
 };
 use tauri::WebviewWindow;
 use windows::{
     core::{HSTRING, PCWSTR, PWSTR},
     Win32::{
-        Foundation::{HWND, POINT},
+        Foundation::{HANDLE, HWND, POINT},
+        Storage::FileSystem::{
+            FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+            BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
+        },
         UI::{
             Controls::Dialogs::{
                 CommDlgExtendedError, GetSaveFileNameW, OFN_EXPLORER, OFN_NOCHANGEDIR,
@@ -158,23 +162,59 @@ fn resolve_save_target(source: &Path, raw_target: &Path) -> Result<(PathBuf, boo
     }
 }
 
-fn normalize_windows_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-    stripped.replace('/', "\\").to_lowercase()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileIdentity {
+    Id128 {
+        volume_serial: u64,
+        file_id: [u8; 16],
+    },
+    Index64 {
+        volume_serial: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    },
+}
+
+fn file_identity(file: &fs::File) -> Option<FileIdentity> {
+    let handle = HANDLE(file.as_raw_handle());
+    let mut id_info = FILE_ID_INFO::default();
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&mut id_info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    }
+    .is_ok()
+    {
+        return Some(FileIdentity::Id128 {
+            volume_serial: id_info.VolumeSerialNumber,
+            file_id: id_info.FileId.Identifier,
+        });
+    }
+    let mut legacy = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(handle, &mut legacy) }.is_ok() {
+        return Some(FileIdentity::Index64 {
+            volume_serial: legacy.dwVolumeSerialNumber,
+            file_index_high: legacy.nFileIndexHigh,
+            file_index_low: legacy.nFileIndexLow,
+        });
+    }
+    None
 }
 
 fn is_same_file(source: &Path, target: &Path) -> bool {
-    let src = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
-    let tgt = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-    #[cfg(windows)]
-    {
-        normalize_windows_path(&src) == normalize_windows_path(&tgt)
-    }
-    #[cfg(not(windows))]
-    {
-        src == tgt
-    }
+    let Ok(src_file) = fs::File::open(source) else {
+        return false;
+    };
+    let Ok(tgt_file) = fs::File::open(target) else {
+        return false;
+    };
+    matches!(
+        (file_identity(&src_file), file_identity(&tgt_file)),
+        (Some(src_id), Some(tgt_id)) if src_id == tgt_id
+    )
 }
 
 fn copy_saved_file(source: &Path, target: &Path, appended_ext: bool) -> Result<(), String> {
@@ -457,12 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_case_insensitive_same_file_and_guards_appended_overwrite() {
-        assert_eq!(
-            normalize_windows_path(Path::new(r"\\?\C:\Reports\Index.HTML")),
-            normalize_windows_path(Path::new(r"c:/reports/index.html"))
-        );
-
+    fn detects_same_file_by_file_identity_and_guards_appended_overwrite() {
         let dir = unique_test_dir("same-file");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create test dir");
@@ -470,30 +505,59 @@ mod tests {
         let src = dir.join("Report.html");
         fs::write(&src, b"<html>ok</html>").expect("write source");
 
-        // Same file (including case-variant on Windows) must be a no-op without failing.
+        // Same file (including case-variant in a default case-insensitive dir and hard links)
+        // must match by underlying file identity and be a no-op without failing.
         assert!(is_same_file(&src, &src));
         assert_eq!(copy_saved_file(&src, &src, false), Ok(()));
-        #[cfg(windows)]
-        {
-            let variant = dir.join("report.HTML");
-            assert!(is_same_file(&src, &variant));
-            assert_eq!(copy_saved_file(&src, &variant, false), Ok(()));
-            assert_eq!(copy_saved_file(&src, &variant, true), Ok(()));
-        }
+
+        let variant = dir.join("report.HTML");
+        assert!(is_same_file(&src, &variant));
+        assert_eq!(copy_saved_file(&src, &variant, false), Ok(()));
+        assert_eq!(copy_saved_file(&src, &variant, true), Ok(()));
+
+        let hardlink = dir.join("alias.html");
+        fs::hard_link(&src, &hardlink).expect("create hard link");
+        assert!(is_same_file(&src, &hardlink));
+        assert_eq!(copy_saved_file(&src, &hardlink, false), Ok(()));
+        assert_eq!(copy_saved_file(&src, &hardlink, true), Ok(()));
 
         // Post-dialog extension append must not silently overwrite an existing different file.
         let existing = dir.join("existing.html");
         fs::write(&existing, b"keep-me").expect("write existing");
+        assert!(!is_same_file(&src, &existing));
         assert_eq!(
             copy_saved_file(&src, &existing, true),
             Err("save".into())
         );
         assert_eq!(fs::read(&existing).expect("read existing"), b"keep-me");
 
-        // Copying to a new target with appended_ext succeeds.
+        // Copying to a non-existent target reports false for is_same_file and creates the file.
         let fresh = dir.join("fresh.html");
+        assert!(!is_same_file(&src, &fresh));
         assert_eq!(copy_saved_file(&src, &fresh, true), Ok(()));
         assert_eq!(fs::read(&fresh).expect("read fresh"), b"<html>ok</html>");
+        assert!(!is_same_file(&src, &fresh));
+
+        // If NTFS per-directory case sensitivity is available on this host, verify that
+        // saving Report.html to a non-existent report.html creates a distinct file.
+        let cs_dir = dir.join("case-sensitive");
+        fs::create_dir_all(&cs_dir).expect("create case-sensitive dir");
+        if std::process::Command::new("fsutil.exe")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(&cs_dir)
+            .arg("enable")
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            let cs_src = cs_dir.join("Report.html");
+            let cs_lower = cs_dir.join("report.html");
+            fs::write(&cs_src, b"<html>case</html>").expect("write cs source");
+            assert!(!cs_lower.exists());
+            assert!(!is_same_file(&cs_src, &cs_lower));
+            assert_eq!(copy_saved_file(&cs_src, &cs_lower, false), Ok(()));
+            assert_eq!(fs::read(&cs_lower).expect("read cs target"), b"<html>case</html>");
+            assert!(!is_same_file(&cs_src, &cs_lower));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
