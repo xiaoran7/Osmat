@@ -539,7 +539,6 @@ export function useAgentHubStore(params: {
         setStreamState((prev) => (prev === nextState ? prev : nextState));
         if (nextState === 'connected') {
           backoffAttemptRef.current = 0;
-          if (fromCacheRef.current) setFromCache(false);
         }
       },
       () => {
