@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type {
+  LiveLoopEvent,
   ModelDescriptor,
   OsmatDiyProfile,
   WireStreamFn,
@@ -12,7 +13,10 @@ import {
   routeTaskAndModel,
   runAdaptiveAgentLoop,
 } from '../src/index.js';
-import { runIsolatedDelegatedSubagent } from '../src/agent-loop-subagents.js';
+import {
+  executeDelegatedSubagentForLoop,
+  runIsolatedDelegatedSubagent,
+} from '../src/agent-loop-subagents.js';
 
 /**
  * Behavioral regression tests for subagent session approval propagation,
@@ -462,5 +466,253 @@ describe('@osmat/harness — subagent session approval & denial audit propagatio
     const gateEntries = result.entries.filter((e) => e.kind === 'approval_gate');
     expect(gateEntries).toHaveLength(1);
     expect(gateEntries[0]!.title).toBe('Approval Gate (CASHIER_HARD_FENCE_BLOCKED)');
+  });
+
+  it('converts a single readonly subagent rejection into a failed tool_end and lets parent finish cleanly', async () => {
+    const diy = makeDiy();
+    const prompt = 'Delegate a single readonly subagent that hits an upstream 502';
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt(prompt, 'desktop'), diy, 'pi-sovereign');
+    const { workspace } = createMemoryWorkspace();
+
+    const loopEvents: LiveLoopEvent[] = [];
+    let parentTurn = 0;
+
+    const streamTurn: WireStreamFn = async (req) => {
+      if (hasUserPrompt(req, 'READONLY_FAIL_502')) {
+        throw new Error('child upstream 502');
+      }
+      parentTurn += 1;
+      if (parentTurn === 1) {
+        return makeTurnResult({
+          toolCalls: [
+            makeCall('call_ro_fail', 'delegate_subagent', {
+              role: 'Scout',
+              task: 'READONLY_FAIL_502',
+              readonly: true,
+            }),
+          ],
+        });
+      }
+      return makeTurnResult({ text: 'Recovered from subagent failure.' });
+    };
+
+    const result = await runAdaptiveAgentLoop({
+      sessionId: 'sess-ro-subagent-reject',
+      prompt,
+      model: FRONTIER_MODEL,
+      decision,
+      diy,
+      workspace,
+      streamTurn,
+      permissionPolicy: 'auto',
+      onLoopEvent: (event) => {
+        loopEvents.push(event);
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    const toolEnds = loopEvents.filter(
+      (e): e is Extract<LiveLoopEvent, { type: 'tool_end' }> => e.type === 'tool_end' && e.toolCallId === 'call_ro_fail',
+    );
+    expect(toolEnds).toHaveLength(1);
+    expect(toolEnds[0]!.status).toBe('failed');
+    expect(toolEnds[0]!.isError).toBe(true);
+    expect(toolEnds[0]!.outputPreview).toContain('child upstream 502');
+
+    const toolResults = result.entries.filter((e) => e.kind === 'tool_result' && e.toolCallId === 'call_ro_fail');
+    expect(toolResults).toHaveLength(1);
+    expect(toolResults[0]!.toolStatus).toBe('failed');
+    expect(JSON.parse(toolResults[0]!.content)).toEqual({ ok: false, error: 'child upstream 502' });
+  });
+
+  it('clears readTokensByPath and lastKnownContentByPath when a writable subagent rejects and lets parent recover', async () => {
+    const diy = makeDiy({ forcedGuards: ['read-before-write-lock'] });
+    const prompt = 'Read target.txt, delegate a writable subagent that fails, then recover';
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt(prompt, 'desktop'), diy, 'pi-sovereign');
+    const { workspace } = createMemoryWorkspace({ 'target.txt': 'hello world\n' });
+
+    const lastKnownContentByPath = new Map<string, string>([['target.txt', 'hello world\n']]);
+    const readTokensByPath = new Map<string, string>([['target.txt', 'rtok-1']]);
+    const directRes = await executeDelegatedSubagentForLoop({
+      call: makeCall('call_rw_direct', 'delegate_subagent', {
+        role: 'Editor',
+        task: 'WRITABLE_FAIL',
+        readonly: false,
+      }),
+      callIdx: 0,
+      consumedSubagentIndices: new Set<number>(),
+      parentOptions: {
+        sessionId: 'sess-rw-direct',
+        prompt,
+        model: FRONTIER_MODEL,
+        decision,
+        diy,
+        workspace,
+        streamTurn: async () => makeTurnResult({ text: 'unused' }),
+      },
+      parentHostHandlers: {},
+      sessionAllowedTools: new Set<string>(),
+      subagentDepth: 0,
+      maxTurns: 8,
+      runLoop: async () => {
+        throw new Error('writable child crashed');
+      },
+      lastKnownContentByPath,
+      readTokensByPath,
+      totalUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      recordModified: () => {},
+      recordGuard: () => {},
+      checkpoints: [],
+      appendEntry: (partial) => ({
+        ...partial,
+        id: 'e1',
+        parentId: null,
+        timestamp: '2026-12-25T00:00:00.000Z',
+        harnessMode: 'pi-sovereign',
+      }),
+    });
+
+    expect(directRes.outcome.ok).toBe(false);
+    expect(JSON.parse(directRes.outcome.content)).toEqual({ ok: false, error: 'writable child crashed' });
+    expect(readTokensByPath.size).toBe(0);
+    expect(lastKnownContentByPath.size).toBe(0);
+
+    let parentTurn = 0;
+    const streamTurn: WireStreamFn = async (req) => {
+      if (hasUserPrompt(req, 'WRITABLE_FAIL_E2E')) {
+        throw new Error('writable child upstream error');
+      }
+      parentTurn += 1;
+      if (parentTurn === 1) {
+        return makeTurnResult({
+          toolCalls: [makeCall('parent_read', 'read_file', { path: 'target.txt' })],
+        });
+      }
+      if (parentTurn === 2) {
+        return makeTurnResult({
+          toolCalls: [
+            makeCall('call_rw_fail', 'delegate_subagent', {
+              role: 'Editor',
+              task: 'WRITABLE_FAIL_E2E',
+              readonly: false,
+            }),
+          ],
+        });
+      }
+      if (parentTurn === 3) {
+        return makeTurnResult({
+          toolCalls: [
+            makeCall('parent_edit_stale', 'edit_file', {
+              path: 'target.txt',
+              oldText: 'hello',
+              newText: 'hi',
+            }),
+          ],
+        });
+      }
+      return makeTurnResult({ text: 'Parent recovered after re-read requirement.' });
+    };
+
+    const result = await runAdaptiveAgentLoop({
+      sessionId: 'sess-rw-subagent-reject',
+      prompt,
+      model: FRONTIER_MODEL,
+      decision,
+      diy,
+      workspace,
+      streamTurn,
+      permissionPolicy: 'auto',
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.guardsTriggered).toContain('read-before-write-lock');
+  });
+
+  it('resolves runIsolatedDelegatedSubagent to a structured failure when runLoop throws', async () => {
+    const diy = makeDiy();
+    const prompt = 'Direct subagent rejection test';
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt(prompt, 'desktop'), diy, 'pi-sovereign');
+    const { workspace } = createMemoryWorkspace();
+
+    const outcome = await runIsolatedDelegatedSubagent({
+      call: makeCall('call_direct_reject', 'delegate_subagent', {
+        role: 'Analyst',
+        task: 'DIRECT_THROW',
+        readonly: true,
+      }),
+      parentOptions: {
+        sessionId: 'sess-direct-reject',
+        prompt,
+        model: FRONTIER_MODEL,
+        decision,
+        diy,
+        workspace,
+        streamTurn: async () => makeTurnResult({ text: 'unused' }),
+      },
+      parentHostHandlers: {},
+      sessionAllowedTools: new Set<string>(),
+      subagentDepth: 0,
+      maxTurns: 8,
+      runLoop: async () => {
+        throw new Error('child loop exploded');
+      },
+    });
+
+    expect(outcome.ok).toBe(false);
+    expect(JSON.parse(outcome.content)).toEqual({ ok: false, error: 'child loop exploded' });
+  });
+
+  it('routes parent abort during a rejecting subagent to finishAborted without emitting tool_end', async () => {
+    const diy = makeDiy();
+    const prompt = 'Abort parent while delegated subagent is running';
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt(prompt, 'desktop'), diy, 'pi-sovereign');
+    const { workspace } = createMemoryWorkspace();
+
+    const controller = new AbortController();
+    const loopEvents: LiveLoopEvent[] = [];
+    let parentTurn = 0;
+
+    const streamTurn: WireStreamFn = async (req) => {
+      if (hasUserPrompt(req, 'ABORT_CHILD')) {
+        controller.abort();
+        throw new Error('Request aborted');
+      }
+      parentTurn += 1;
+      if (parentTurn === 1) {
+        return makeTurnResult({
+          toolCalls: [
+            makeCall('call_abort_sub', 'delegate_subagent', {
+              role: 'Scout',
+              task: 'ABORT_CHILD',
+              readonly: true,
+            }),
+          ],
+        });
+      }
+      return makeTurnResult({ text: 'unreachable after abort' });
+    };
+
+    const result = await runAdaptiveAgentLoop({
+      sessionId: 'sess-subagent-abort',
+      prompt,
+      model: FRONTIER_MODEL,
+      decision,
+      diy,
+      workspace,
+      streamTurn,
+      permissionPolicy: 'auto',
+      signal: controller.signal,
+      onLoopEvent: (event) => {
+        loopEvents.push(event);
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    expect(loopEvents.some((e) => e.type === 'tool_end' && e.toolCallId === 'call_abort_sub')).toBe(false);
+    const runErrors = loopEvents.filter(
+      (e): e is Extract<LiveLoopEvent, { type: 'run_error' }> => e.type === 'run_error',
+    );
+    expect(runErrors).toHaveLength(1);
+    expect(runErrors[0]!.aborted).toBe(true);
   });
 });
