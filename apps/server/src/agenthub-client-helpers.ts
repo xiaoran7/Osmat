@@ -213,6 +213,16 @@ export function sanitizeRetryAfterHeader(raw?: string | null): string | undefine
   return cleaned ? cleaned : undefined;
 }
 
+/** Machine-readable `error` of an upstream JSON failure, or an empty string. */
+export function readErrorCode(text: string): string {
+  try {
+    const code = (JSON.parse(text) as { error?: unknown } | null)?.error;
+    return typeof code === 'string' && /^\w{1,64}$/.test(code) ? code : '';
+  } catch {
+    return '';
+  }
+}
+
 export function writeSseJsonError(
   res: ServerResponse,
   status: number,

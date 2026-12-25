@@ -6,7 +6,13 @@
 
 ## [Unreleased]
 
-- 修复 `AgentHubGatewayClient`（`apps/server/src/agenthub-client.ts`、`apps/server/src/agenthub-client-helpers.ts`）在 Tailnet SSE 响应头后卡死/空 EOF、流中意外断连未冷却以及冷启动并发 GET 未单飞探活的问题：新增 `readFirstStreamChunkWithSignal` 并在 Tailnet SSE 2xx 响应上等待首个非空分片（`TAILNET_SSE_FIRST_BYTE_MS = 2000ms`）后再向客户端冲刷 HTTP 200 并标记路由健康，首字节超时、空 EOF 或可重试读错时取消上游体、冷却 Tailnet 60s 并无缝切换至公网网关；在 `proxySseStream` 捕获 Tailnet 流中可重试读错（非客户端主动断开）并触发冷却，避免重连持续撞击故障路由；抽离 `verifiedRoutes` 与共享门控辅助函数 `tryAcquireTailnetRoute`/`markTailnetHealthy`/`markTailnetCooldown`，将冷态与冷却到期后的 Tailnet GET 探活收敛为单飞（同批并发 GET/POST 直走公网，保持冷态无探活时的既有非 GET 行为、401/403/3xx 不绕行与非幂等写零重放），并补充回归测试（`apps/server/test/agenthub-gateway-recovery.test.ts`）。
+- 修复 `AgentHubGatewayClient`（`apps/server/src/agenthub-client.ts`、`apps/server/src/agenthub-client-helpers.ts`）在 Tailnet SSE 响应头后卡死/空 EOF、流中意外断连未冷却以及冷启动并发 GET 未单飞探活的问题：新增 `readFirstStreamChunkWithSignal` 并在 Tailnet SSE 2xx 响应上等待首个非空分片（`TAILNET_SSE_FIRST_BYTE_MS = 2000ms`）后再向客户端冲刷 HTTP 200 并标记路由健康，首字节超时、空 EOF 或可重试读错时取消上游体、冷却 Tailnet 60s 并无缝切换至公网网关；在 `proxySseStream` 捕获 Tailnet 流中可重试读错（非客户端主动断开）并触发冷却，避免重连持续撞击故障路由；抽离 `verifiedRoutes` 与共享门控辅助函数 `tryAcquireTailnetRoute`/`markTailnetHealthy`/`markTailnetCooldown`，将冷态与冷却到期后的 Tailnet GET 探活收敛为单飞（同批并发 GET/POST 直走公网，保持冷态无探活时的既有非 GET 行为、401/403/3xx 不绕行与非幂等写零重放），并拆分为独立回归测试模块（`apps/server/test/agenthub-tailnet-sse-failover.test.ts`）。
+
+### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
+
+- **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
+- **Web 状态、本地 MCP、快捷键与国际化（`#406`、`#414`、`#417`、`#421`）**：串行化技能变更 FIFO 队列并加固空工作区与 Android 独立模式旧快照防污染；设置页新增本地 MCP 实时状态、单服重连、隔离只读探测（`pooled: false`）与跨作用域慢保存锁；新增统一快捷键注册表与可搜索双语速查弹窗（支持搜索框与设置页内 `Ctrl/Cmd+/` 关闭）；拆分多面板双语词典并新增英文渲染守卫（修复插件按钮 `Enable`/`Disable` 动词词条）。
+- **长任务连续性与远程桌面推流（`#424`、`#431`、`#432`）**：借鉴 Alma 补齐宣布步骤续行、流中断自动续接与压缩结转清单（无 `node:*`/DOM 耦合）；打通桌面服务/Android 回环/Web 端 H.264 桌面画面推流与自动重连（含来源校验、慢消费者背压、首帧输入门控、配置串行合并与 `input_result` 回执防丢草稿，旧端自动优雅回退 JPEG）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

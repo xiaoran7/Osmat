@@ -1,5 +1,5 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, type RequestListener, type Server, type ServerResponse } from 'node:http';
+import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -13,52 +13,6 @@ const settings = {
   agentHubCfClientId: 'public-only', agentHubCfClientSecret: 'test',
 };
 const unreachable = () => Object.assign(new Error('connect failed'), { code: 'ECONNREFUSED' });
-const listen = (srv: Server) => new Promise<string>(resolve => {
-  srv.listen(0, '127.0.0.1', () => {
-    const addr = srv.address();
-    if (!addr || typeof addr === 'string') throw new Error('expected tcp address');
-    resolve(`http://127.0.0.1:${addr.port}`);
-  });
-});
-const closeServer = (srv: Server) => new Promise<void>(resolve => {
-  srv.closeAllConnections?.();
-  srv.close(() => resolve());
-});
-const makeRouteFetch = (tailnetLocal: string, publicLocal: string): typeof fetch => (input, init) => {
-  const url = new URL(String(input));
-  const target = url.origin === tailnet ? tailnetLocal : publicLocal;
-  return fetch(`${target}${url.pathname}${url.search}`, init);
-};
-const sendJson = (res: ServerResponse, body: unknown, status = 200) => {
-  res.writeHead(status, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify(body));
-};
-async function withTwoGateways(
-  tailnetHandler: (req: import('node:http').IncomingMessage, res: ServerResponse, hold: () => void) => void,
-  publicHandler: RequestListener,
-  run: (ctx: {
-    routeFetch: typeof fetch;
-    makeClient: (store: OsmatServerHandle['productStore']) => AgentHubGatewayClient;
-  }) => Promise<void>,
-): Promise<void> {
-  const pendingRes = new Set<ServerResponse>();
-  const tailnetServer = createServer((req, res) => tailnetHandler(req, res, () => {
-    pendingRes.add(res);
-    req.on('close', () => { pendingRes.delete(res); });
-  }));
-  const publicServer = createServer(publicHandler);
-  const [tailnetLocal, publicLocal] = await Promise.all([listen(tailnetServer), listen(publicServer)]);
-  const routeFetch = makeRouteFetch(tailnetLocal, publicLocal);
-  try {
-    await run({
-      routeFetch,
-      makeClient: (store) => new AgentHubGatewayClient(store, routeFetch, () => [tailnet]),
-    });
-  } finally {
-    for (const res of pendingRes) res.destroy();
-    await Promise.all([closeServer(tailnetServer), closeServer(publicServer)]);
-  }
-}
 
 describe('AgentHub multi-route reads', () => {
   let server: OsmatServerHandle | undefined;
@@ -432,67 +386,105 @@ describe('AgentHub multi-route reads', () => {
     let tailnetHits = 0;
     let tailnetPostHits = 0;
     const publicPostOps: string[] = [];
+    const pendingRes = new Set<import('node:http').ServerResponse>();
 
-    await withTwoGateways(
-      (req, res, hold) => {
-        tailnetHits += 1;
-        if (req.method === 'POST') tailnetPostHits += 1;
-        if (tailnetMode === 'fail503') return sendJson(res, { error: 'unavailable' }, 503);
-        if (tailnetMode === 'hang') return hold();
-        sendJson(res, { origin: 'tailnet', method: req.method, path: req.url });
+    const tailnetServer = createServer((req, res) => {
+      tailnetHits += 1;
+      if (req.method === 'POST') tailnetPostHits += 1;
+      if (tailnetMode === 'fail503') {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'unavailable' }));
+        return;
+      }
+      if (tailnetMode === 'hang') {
+        pendingRes.add(res);
+        req.on('close', () => { pendingRes.delete(res); });
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ origin: 'tailnet', method: req.method, path: req.url }));
+    });
+    const publicServer = createServer((req, res) => {
+      let raw = '';
+      req.on('data', chunk => { raw += chunk; });
+      req.on('end', () => {
+        if (req.method === 'POST') {
+          publicPostOps.push(String((JSON.parse(raw || '{}') as { op?: string }).op ?? ''));
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ origin: 'public', method: req.method, path: req.url }));
+      });
+    });
+
+    const listen = (srv: Server) => new Promise<string>(resolve => {
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        if (!addr || typeof addr === 'string') throw new Error('expected tcp address');
+        resolve(`http://127.0.0.1:${addr.port}`);
+      });
+    });
+    const close = (srv: Server) => new Promise<void>(resolve => srv.close(() => resolve()));
+
+    const [tailnetLocal, publicLocal] = await Promise.all([listen(tailnetServer), listen(publicServer)]);
+    const client = new AgentHubGatewayClient(
+      server!.productStore,
+      (input, init) => {
+        const url = new URL(String(input));
+        const target = url.origin === tailnet ? tailnetLocal : publicLocal;
+        return fetch(`${target}${url.pathname}${url.search}`, init);
       },
-      (req, res) => {
-        let raw = '';
-        req.on('data', chunk => { raw += chunk; });
-        req.on('end', () => {
-          if (req.method === 'POST') publicPostOps.push(String((JSON.parse(raw || '{}') as { op?: string }).op ?? ''));
-          sendJson(res, { origin: 'public', method: req.method, path: req.url });
-        });
-      },
-      async ({ makeClient }) => {
-        const client = makeClient(server!.productStore);
-        // 1. Trigger 60s cooldown via retryable Tailnet 503
-        const warmup = await client.proxyJson('GET', '/v3/remote/sessions/desk/warmup', undefined, { maxRetries: 0 });
-        expect(warmup).toMatchObject({ ok: true, status: 200, body: { origin: 'public' } });
-        expect(tailnetHits).toBe(1);
-
-        // 2. Expire cooldown and hold the single half-open GET probe in flight on Tailnet
-        vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
-        tailnetMode = 'hang';
-        const probeAc = new AbortController();
-        const probePromise = client.proxyJson('GET', '/v3/remote/sessions', undefined, {
-          maxRetries: 0, signal: probeAc.signal,
-        });
-        await vi.waitFor(() => expect(tailnetHits).toBe(2));
-
-        // 3. Concurrent distinct GETs, signal-bearing /sessions GET, and POST writes all go directly to public
-        const peerAc = new AbortController();
-        const peers = await Promise.all([
-          client.proxyJson('GET', '/v3/remote/sessions/desk/a', undefined, { maxRetries: 0 }),
-          client.proxyJson('GET', '/v3/remote/sessions/desk/b', undefined, { maxRetries: 0 }),
-          client.proxyJson('GET', '/v3/remote/sessions', undefined, { maxRetries: 0, signal: peerAc.signal }),
-          client.proxyJson('POST', '/v3/remote/runners/desk/commands', { op: 'write-1' }),
-          client.proxyJson('POST', '/v3/remote/runners/desk/commands', { op: 'write-2' }),
-        ]);
-        for (const res of peers) expect(res).toMatchObject({ ok: true, status: 200, body: { origin: 'public' } });
-        expect([tailnetHits, tailnetPostHits]).toEqual([2, 0]);
-        expect(publicPostOps.sort()).toEqual(['write-1', 'write-2']);
-
-        // 4. Aborting the probe releases the gate while keeping retryAt expired so the next GET can probe
-        probeAc.abort();
-        expect((await probePromise).status).toBe(499);
-
-        // 5. Once Tailnet is healthy, a probe returns 200 and normal GET/POST traffic resumes on Tailnet
-        tailnetMode = 'ok';
-        const recovered = await client.proxyJson('GET', '/v3/remote/sessions/desk/recover', undefined, { maxRetries: 0 });
-        expect(recovered).toMatchObject({ ok: true, status: 200, body: { origin: 'tailnet' } });
-        const resumedGet = await client.proxyJson('GET', '/v3/remote/sessions/desk/after', undefined, { maxRetries: 0 });
-        const resumedPost = await client.proxyJson('POST', '/v3/remote/runners/desk/commands', { op: 'write-3' });
-        expect(resumedGet).toMatchObject({ ok: true, status: 200, body: { origin: 'tailnet' } });
-        expect(resumedPost).toMatchObject({ ok: true, status: 200, body: { origin: 'tailnet' } });
-        expect([tailnetHits, tailnetPostHits]).toEqual([5, 1]);
-      },
+      () => [tailnet],
     );
+
+    try {
+      // 1. Trigger 60s cooldown via retryable Tailnet 503
+      const warmup = await client.proxyJson('GET', '/v3/remote/sessions/desk/warmup', undefined, { maxRetries: 0 });
+      expect(warmup).toMatchObject({ ok: true, status: 200, body: { origin: 'public' } });
+      expect(tailnetHits).toBe(1);
+
+      // 2. Expire cooldown and hold the single half-open GET probe in flight on Tailnet
+      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
+      tailnetMode = 'hang';
+      const probeAc = new AbortController();
+      const probePromise = client.proxyJson('GET', '/v3/remote/sessions', undefined, {
+        maxRetries: 0, signal: probeAc.signal,
+      });
+      await vi.waitFor(() => expect(tailnetHits).toBe(2));
+
+      // 3. Concurrent distinct GETs, signal-bearing /sessions GET, and POST writes all go directly to public
+      const peerAc = new AbortController();
+      const [getA, getB, getSignal, post1, post2] = await Promise.all([
+        client.proxyJson('GET', '/v3/remote/sessions/desk/a', undefined, { maxRetries: 0 }),
+        client.proxyJson('GET', '/v3/remote/sessions/desk/b', undefined, { maxRetries: 0 }),
+        client.proxyJson('GET', '/v3/remote/sessions', undefined, { maxRetries: 0, signal: peerAc.signal }),
+        client.proxyJson('POST', '/v3/remote/runners/desk/commands', { op: 'write-1' }),
+        client.proxyJson('POST', '/v3/remote/runners/desk/commands', { op: 'write-2' }),
+      ]);
+      for (const res of [getA, getB, getSignal, post1, post2]) {
+        expect(res).toMatchObject({ ok: true, status: 200, body: { origin: 'public' } });
+      }
+      expect(tailnetHits).toBe(2);
+      expect(tailnetPostHits).toBe(0);
+      expect(publicPostOps.sort()).toEqual(['write-1', 'write-2']);
+
+      // 4. Aborting the probe releases the gate while keeping retryAt expired so the next GET can probe
+      probeAc.abort();
+      expect((await probePromise).status).toBe(499);
+
+      // 5. Once Tailnet is healthy, a probe returns 200 and normal GET/POST traffic resumes on Tailnet
+      tailnetMode = 'ok';
+      const recovered = await client.proxyJson('GET', '/v3/remote/sessions/desk/recover', undefined, { maxRetries: 0 });
+      expect(recovered).toMatchObject({ ok: true, status: 200, body: { origin: 'tailnet' } });
+      const resumedGet = await client.proxyJson('GET', '/v3/remote/sessions/desk/after', undefined, { maxRetries: 0 });
+      const resumedPost = await client.proxyJson('POST', '/v3/remote/runners/desk/commands', { op: 'write-3' });
+      expect(resumedGet).toMatchObject({ ok: true, status: 200, body: { origin: 'tailnet' } });
+      expect(resumedPost).toMatchObject({ ok: true, status: 200, body: { origin: 'tailnet' } });
+      expect(tailnetHits).toBe(5);
+      expect(tailnetPostHits).toBe(1);
+    } finally {
+      for (const res of pendingRes) res.destroy();
+      await Promise.all([close(tailnetServer), close(publicServer)]);
+    }
   });
 
   it('fails over GET on Tailnet mid-body TCP reset, cools down, and recovers after 60s', async () => {
@@ -501,38 +493,62 @@ describe('AgentHub multi-route reads', () => {
     let tailnetHits = 0;
     let publicHits = 0;
 
-    await withTwoGateways(
-      (req, res) => {
-        tailnetHits += 1;
-        if (tailnetMode === 'reset') {
-          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '200' });
-          res.write('{"partial":');
-          setTimeout(() => { res.socket?.destroy(); }, 5);
-          return;
-        }
-        sendJson(res, { origin: 'tailnet', path: req.url });
-      },
-      (req, res) => {
-        publicHits += 1;
-        sendJson(res, { origin: 'public', path: req.url });
-      },
-      async ({ makeClient }) => {
-        const client = makeClient(server!.productStore);
-        for (let i = 0; i < 5; i += 1) {
-          const res = await client.proxyJson('GET', '/v3/remote/sessions', undefined, { retryBaseDelayMs: 10 });
-          expect(res).toMatchObject({ ok: true, status: 200, body: { origin: 'public' } });
-        }
-        expect([tailnetHits, publicHits]).toEqual([1, 5]);
+    const tailnetServer = createServer((req, res) => {
+      tailnetHits += 1;
+      if (tailnetMode === 'reset') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '200' });
+        res.write('{"partial":');
+        setTimeout(() => { res.socket?.destroy(); }, 5);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ origin: 'tailnet', path: req.url }));
+    });
+    const publicServer = createServer((req, res) => {
+      publicHits += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ origin: 'public', path: req.url }));
+    });
 
-        tailnetMode = 'ok';
-        vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
-        const recovered = await client.proxyJson('GET', '/v3/remote/sessions', undefined, { retryBaseDelayMs: 10 });
-        expect(recovered).toMatchObject({ ok: true, status: 200, body: { origin: 'tailnet' } });
-        const steady = await client.proxyJson('GET', '/v3/remote/sessions/desk/chat', undefined, { retryBaseDelayMs: 10 });
-        expect(steady).toMatchObject({ ok: true, status: 200, body: { origin: 'tailnet' } });
-        expect([tailnetHits, publicHits]).toEqual([3, 5]);
+    const listen = (srv: Server) => new Promise<string>(resolve => {
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        if (!addr || typeof addr === 'string') throw new Error('expected tcp address');
+        resolve(`http://127.0.0.1:${addr.port}`);
+      });
+    });
+    const close = (srv: Server) => new Promise<void>(resolve => srv.close(() => resolve()));
+
+    const [tailnetLocal, publicLocal] = await Promise.all([listen(tailnetServer), listen(publicServer)]);
+    const client = new AgentHubGatewayClient(
+      server!.productStore,
+      (input, init) => {
+        const url = new URL(String(input));
+        const target = url.origin === tailnet ? tailnetLocal : publicLocal;
+        return fetch(`${target}${url.pathname}${url.search}`, init);
       },
+      () => [tailnet],
     );
+
+    try {
+      for (let i = 0; i < 5; i += 1) {
+        const res = await client.proxyJson('GET', '/v3/remote/sessions', undefined, { retryBaseDelayMs: 10 });
+        expect(res).toMatchObject({ ok: true, status: 200, body: { origin: 'public' } });
+      }
+      expect(tailnetHits).toBe(1);
+      expect(publicHits).toBe(5);
+
+      tailnetMode = 'ok';
+      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
+      const recovered = await client.proxyJson('GET', '/v3/remote/sessions', undefined, { retryBaseDelayMs: 10 });
+      expect(recovered).toMatchObject({ ok: true, status: 200, body: { origin: 'tailnet' } });
+      const steady = await client.proxyJson('GET', '/v3/remote/sessions/desk/chat', undefined, { retryBaseDelayMs: 10 });
+      expect(steady).toMatchObject({ ok: true, status: 200, body: { origin: 'tailnet' } });
+      expect(tailnetHits).toBe(3);
+      expect(publicHits).toBe(5);
+    } finally {
+      await Promise.all([close(tailnetServer), close(publicServer)]);
+    }
   });
 
   it('aborts Tailnet post-header body stall, preserves 401/403 and POST write safety, and honors caller abort', async () => {
@@ -542,243 +558,103 @@ describe('AgentHub multi-route reads', () => {
     let tailnetPostHits = 0;
     let publicHits = 0;
     let publicPostHits = 0;
+    const pendingRes = new Set<import('node:http').ServerResponse>();
 
-    await withTwoGateways(
-      (req, res, hold) => {
-        tailnetHits += 1;
-        if (req.method === 'POST') tailnetPostHits += 1;
-        if (tailnetMode === 'stall') {
-          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '200' });
-          res.write('{"stalled":');
-          return hold();
-        }
-        if (tailnetMode === 'reset401' || tailnetMode === 'reset403' || tailnetMode === 'reset200') {
-          const status = tailnetMode === 'reset401' ? 401 : tailnetMode === 'reset403' ? 403 : 200;
-          res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': '200' });
-          res.write('{"partial":');
-          setTimeout(() => { res.socket?.destroy(); }, 5);
-          return;
-        }
-        sendJson(res, { origin: 'tailnet', method: req.method });
+    const tailnetServer = createServer((req, res) => {
+      tailnetHits += 1;
+      if (req.method === 'POST') tailnetPostHits += 1;
+      if (tailnetMode === 'stall') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '200' });
+        res.write('{"stalled":');
+        pendingRes.add(res);
+        req.on('close', () => { pendingRes.delete(res); });
+        return;
+      }
+      if (tailnetMode === 'reset401' || tailnetMode === 'reset403' || tailnetMode === 'reset200') {
+        const status = tailnetMode === 'reset401' ? 401 : tailnetMode === 'reset403' ? 403 : 200;
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': '200' });
+        res.write('{"partial":');
+        setTimeout(() => { res.socket?.destroy(); }, 5);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ origin: 'tailnet', method: req.method }));
+    });
+    const publicServer = createServer((req, res) => {
+      publicHits += 1;
+      if (req.method === 'POST') publicPostHits += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ origin: 'public', method: req.method }));
+    });
+
+    const listen = (srv: Server) => new Promise<string>(resolve => {
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        if (!addr || typeof addr === 'string') throw new Error('expected tcp address');
+        resolve(`http://127.0.0.1:${addr.port}`);
+      });
+    });
+    const close = (srv: Server) => new Promise<void>(resolve => srv.close(() => resolve()));
+
+    const [tailnetLocal, publicLocal] = await Promise.all([listen(tailnetServer), listen(publicServer)]);
+    const makeClient = () => new AgentHubGatewayClient(
+      server!.productStore,
+      (input, init) => {
+        const url = new URL(String(input));
+        const target = url.origin === tailnet ? tailnetLocal : publicLocal;
+        return fetch(`${target}${url.pathname}${url.search}`, init);
       },
-      (req, res) => {
-        publicHits += 1;
-        if (req.method === 'POST') publicPostHits += 1;
-        sendJson(res, { origin: 'public', method: req.method });
-      },
-      async ({ makeClient }) => {
-        // 1. Post-header body stall fails over within clamped timeoutMs=1000 in a single pass
-        tailnetMode = 'stall';
-        const stallStart = Date.now();
-        const stallRes = await makeClient(server!.productStore).proxyJson('GET', '/v3/remote/sessions', undefined, {
-          timeoutMs: 1_000, retryBaseDelayMs: 10,
-        });
-        expect(stallRes).toMatchObject({ ok: true, status: 200, body: { origin: 'public' } });
-        expect(Date.now() - stallStart).toBeLessThan(950);
-        expect([tailnetHits, publicHits]).toEqual([1, 1]);
-
-        // 2. 401 and 403 mid-body resets never fail over to public gateway
-        const authClient = makeClient(server!.productStore);
-        tailnetMode = 'reset401';
-        expect((await authClient.proxyJson('GET', '/v3/remote/sessions')).status).toBe(401);
-        tailnetMode = 'reset403';
-        expect((await authClient.proxyJson('GET', '/v3/remote/sessions')).status).toBe(403);
-        expect(publicHits).toBe(1);
-
-        // 3. POST mid-body reset never replays on public (0 duplicate writes) and marks cooldown for future requests
-        const writeClient = makeClient(server!.productStore);
-        tailnetMode = 'reset200';
-        const postRes = await writeClient.proxyJson('POST', '/v3/remote/runners/desk/commands', { op: 'once' });
-        expect(postRes.status).toBe(502);
-        expect([tailnetPostHits, publicPostHits]).toEqual([1, 0]);
-        const afterPostGet = await writeClient.proxyJson('GET', '/v3/remote/sessions', undefined, { retryBaseDelayMs: 10 });
-        expect(afterPostGet).toMatchObject({ ok: true, status: 200, body: { origin: 'public' } });
-        expect(publicHits).toBe(2);
-
-        // 4. Caller abort during Tailnet body read returns 499 immediately without marking route cooldown
-        const abortClient = makeClient(server!.productStore);
-        tailnetMode = 'stall';
-        const ac = new AbortController();
-        const hitsBeforeAbort = tailnetHits;
-        const abortedPromise = abortClient.proxyJson('GET', '/v3/remote/sessions', undefined, { signal: ac.signal });
-        await vi.waitFor(() => expect(tailnetHits).toBe(hitsBeforeAbort + 1));
-        ac.abort();
-        expect(await abortedPromise).toMatchObject({ ok: false, status: 499, code: 'CLIENT_ABORTED' });
-
-        tailnetMode = 'ok';
-        const afterAbort = await abortClient.proxyJson('GET', '/v3/remote/sessions');
-        expect(afterAbort).toMatchObject({ ok: true, status: 200, body: { origin: 'tailnet' } });
-      },
+      () => [tailnet],
     );
-  });
 
-  it('fails over Tailnet SSE on post-header stall or empty EOF, cools down, and recovers after cooldown', async () => {
-    let tailnetMode: 'stall' | 'eof' | 'ok' = 'stall';
-    let tailnetHits = 0;
-    let publicHits = 0;
-    const seenHeaders: Array<{ origin: string; lastEventId: string | undefined; hasCf: boolean }> = [];
+    try {
+      // 1. Post-header body stall fails over within clamped timeoutMs=1000 in a single pass
+      tailnetMode = 'stall';
+      const stallClient = makeClient();
+      const stallStart = Date.now();
+      const stallRes = await stallClient.proxyJson('GET', '/v3/remote/sessions', undefined, {
+        timeoutMs: 1_000, retryBaseDelayMs: 10,
+      });
+      expect(stallRes).toMatchObject({ ok: true, status: 200, body: { origin: 'public' } });
+      expect(Date.now() - stallStart).toBeLessThan(950);
+      expect(tailnetHits).toBe(1);
+      expect(publicHits).toBe(1);
 
-    await withTwoGateways(
-      (req, res, hold) => {
-        tailnetHits += 1;
-        seenHeaders.push({
-          origin: 'tailnet',
-          lastEventId: typeof req.headers['last-event-id'] === 'string' ? req.headers['last-event-id'] : undefined,
-          hasCf: Boolean(req.headers['cf-access-client-id'] || req.headers['cf-access-client-secret']),
-        });
-        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'x-agenthub-replay-epoch': 'tailnet-epoch' });
-        res.flushHeaders();
-        if (tailnetMode === 'stall') return hold();
-        if (tailnetMode === 'eof') { res.end(); return; }
-        res.end('id: 99\ndata: {"origin":"tailnet"}\n\n');
-      },
-      (req, res) => {
-        publicHits += 1;
-        seenHeaders.push({
-          origin: 'public',
-          lastEventId: typeof req.headers['last-event-id'] === 'string' ? req.headers['last-event-id'] : undefined,
-          hasCf: Boolean(req.headers['cf-access-client-id'] && req.headers['cf-access-client-secret']),
-        });
-        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'x-agenthub-replay-epoch': 'public-epoch' });
-        res.end('id: 51\ndata: {"origin":"public"}\n\n');
-      },
-      async ({ routeFetch }) => {
-        const base = await start(routeFetch);
-        const t0 = Date.now();
-        const first = await fetch(base + '/stream?after=50', { headers: { 'Last-Event-ID': '50' } });
-        expect(first.status).toBe(200);
-        expect(first.headers.get('x-agenthub-replay-epoch')).toBe('public-epoch');
-        expect(await first.text()).toContain('"origin":"public"');
-        expect(Date.now() - t0).toBeLessThan(3_800);
-        expect([tailnetHits, publicHits]).toEqual([1, 1]);
-        expect(seenHeaders[0]).toEqual({ origin: 'tailnet', lastEventId: '50', hasCf: false });
-        expect(seenHeaders[1]).toEqual({ origin: 'public', lastEventId: '50', hasCf: true });
+      // 2. 401 and 403 mid-body resets never fail over to public gateway
+      const authClient = makeClient();
+      tailnetMode = 'reset401';
+      expect((await authClient.proxyJson('GET', '/v3/remote/sessions')).status).toBe(401);
+      tailnetMode = 'reset403';
+      expect((await authClient.proxyJson('GET', '/v3/remote/sessions')).status).toBe(403);
+      expect(publicHits).toBe(1);
 
-        const second = await fetch(base + '/stream?after=51', { headers: { 'Last-Event-ID': '51' } });
-        expect(await second.text()).toContain('"origin":"public"');
-        expect([tailnetHits, publicHits]).toEqual([1, 2]);
+      // 3. POST mid-body reset never replays on public (0 duplicate writes) and marks cooldown for future requests
+      const writeClient = makeClient();
+      tailnetMode = 'reset200';
+      const postRes = await writeClient.proxyJson('POST', '/v3/remote/runners/desk/commands', { op: 'once' });
+      expect(postRes.status).toBe(502);
+      expect(tailnetPostHits).toBe(1);
+      expect(publicPostHits).toBe(0);
+      const afterPostGet = await writeClient.proxyJson('GET', '/v3/remote/sessions', undefined, { retryBaseDelayMs: 10 });
+      expect(afterPostGet).toMatchObject({ ok: true, status: 200, body: { origin: 'public' } });
+      expect(publicHits).toBe(2);
 
-        tailnetMode = 'eof';
-        const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
-        const third = await fetch(base + '/stream?after=52', { headers: { 'Last-Event-ID': '52' } });
-        expect(await third.text()).toContain('"origin":"public"');
-        expect([tailnetHits, publicHits]).toEqual([2, 3]);
+      // 4. Caller abort during Tailnet body read returns 499 immediately without marking route cooldown
+      const abortClient = makeClient();
+      tailnetMode = 'stall';
+      const ac = new AbortController();
+      const hitsBeforeAbort = tailnetHits;
+      const abortedPromise = abortClient.proxyJson('GET', '/v3/remote/sessions', undefined, { signal: ac.signal });
+      await vi.waitFor(() => expect(tailnetHits).toBe(hitsBeforeAbort + 1));
+      ac.abort();
+      expect(await abortedPromise).toMatchObject({ ok: false, status: 499, code: 'CLIENT_ABORTED' });
 
-        tailnetMode = 'ok';
-        nowSpy.mockReturnValue(Date.now() + 122_000);
-        const fourth = await fetch(base + '/stream?after=98', { headers: { 'Last-Event-ID': '98' } });
-        expect(fourth.headers.get('x-agenthub-replay-epoch')).toBe('tailnet-epoch');
-        expect(await fourth.text()).toContain('"origin":"tailnet"');
-        expect([tailnetHits, publicHits]).toEqual([3, 3]);
-      },
-    );
-  });
-
-  it('cools down Tailnet on SSE mid-stream drop without penalizing client-initiated disconnects', async () => {
-    let tailnetMode: 'drop' | 'hold' | 'ok' = 'drop';
-    let tailnetHits = 0;
-    let publicHits = 0;
-
-    await withTwoGateways(
-      (_req, res, hold) => {
-        tailnetHits += 1;
-        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Transfer-Encoding': 'chunked' });
-        res.write('id: 1\ndata: {"origin":"tailnet"}\n\n');
-        if (tailnetMode === 'drop') { setTimeout(() => { res.socket?.destroy(); }, 15); return; }
-        if (tailnetMode === 'hold') return hold();
-        res.end('id: 2\ndata: {"origin":"tailnet-ok"}\n\n');
-      },
-      (_req, res) => {
-        publicHits += 1;
-        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-        res.end('id: 2\ndata: {"origin":"public"}\n\n');
-      },
-      async ({ routeFetch }) => {
-        const base = await start(routeFetch);
-        const dropped = await fetch(base + '/stream');
-        expect(dropped.status).toBe(200);
-        expect(await dropped.text()).toContain('"origin":"tailnet"');
-        expect([tailnetHits, publicHits]).toEqual([1, 0]);
-
-        for (let i = 0; i < 2; i += 1) {
-          const reconnect = await fetch(base + '/stream');
-          expect(reconnect.status).toBe(200);
-          expect(await reconnect.text()).toContain('"origin":"public"');
-        }
-        expect([tailnetHits, publicHits]).toEqual([1, 2]);
-
-        tailnetMode = 'hold';
-        vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
-        const ac = new AbortController();
-        const held = await fetch(base + '/stream', { signal: ac.signal });
-        const reader = held.body!.getReader();
-        const firstChunk = await reader.read();
-        expect(new TextDecoder().decode(firstChunk.value)).toContain('"origin":"tailnet"');
-        ac.abort();
-        await reader.cancel().catch(() => undefined);
-
-        tailnetMode = 'ok';
-        const afterAbort = await fetch(base + '/stream');
-        expect(await afterAbort.text()).toContain('"origin":"tailnet-ok"');
-        expect([tailnetHits, publicHits]).toEqual([3, 2]);
-      },
-    );
-  });
-
-  it('limits cold concurrent Tailnet GET probes to one in-flight request while routing peers to public', async () => {
-    await start(async () => new Response(null, { status: 404 }));
-    let tailnetMode: 'hang' | 'ok' = 'hang';
-    let tailnetHits = 0;
-    let tailnetPostHits = 0;
-    let publicHits = 0;
-    let publicPostHits = 0;
-
-    await withTwoGateways(
-      (req, res, hold) => {
-        tailnetHits += 1;
-        if (req.method === 'POST') tailnetPostHits += 1;
-        if (tailnetMode === 'hang') return hold();
-        sendJson(res, { origin: 'tailnet', method: req.method });
-      },
-      (req, res) => {
-        publicHits += 1;
-        if (req.method === 'POST') publicPostHits += 1;
-        sendJson(res, { origin: 'public', method: req.method });
-      },
-      async ({ makeClient }) => {
-        const client = makeClient(server!.productStore);
-        const probeAc = new AbortController();
-        const coldProbe = client.proxyJson('GET', '/v3/remote/sessions/desk/probe', undefined, {
-          maxRetries: 0, signal: probeAc.signal,
-        });
-        await vi.waitFor(() => expect(tailnetHits).toBe(1));
-
-        const peers = await Promise.all([
-          ...Array.from({ length: 5 }, (_, i) =>
-            client.proxyJson('GET', `/v3/remote/sessions/desk/peer-${i}`, undefined, { maxRetries: 0 })),
-          client.proxyJson('POST', '/v3/remote/runners/desk/commands', { op: 'cold-peer' }),
-        ]);
-        for (const res of peers) {
-          expect(res).toMatchObject({ ok: true, status: 200, body: { origin: 'public' } });
-        }
-        expect([tailnetHits, tailnetPostHits, publicHits, publicPostHits]).toEqual([1, 0, 6, 1]);
-
-        probeAc.abort();
-        expect((await coldProbe).status).toBe(499);
-
-        tailnetMode = 'ok';
-        const verified = await client.proxyJson('GET', '/v3/remote/sessions/desk/verify', undefined, { maxRetries: 0 });
-        expect(verified).toMatchObject({ ok: true, status: 200, body: { origin: 'tailnet' } });
-        const concurrentAfterVerify = await Promise.all([
-          client.proxyJson('GET', '/v3/remote/sessions/desk/fast-1', undefined, { maxRetries: 0 }),
-          client.proxyJson('GET', '/v3/remote/sessions/desk/fast-2', undefined, { maxRetries: 0 }),
-          client.proxyJson('POST', '/v3/remote/runners/desk/commands', { op: 'verified-write' }),
-        ]);
-        for (const res of concurrentAfterVerify) {
-          expect(res).toMatchObject({ ok: true, status: 200, body: { origin: 'tailnet' } });
-        }
-        expect([tailnetHits, tailnetPostHits, publicPostHits]).toEqual([5, 1, 1]);
-      },
-    );
+      tailnetMode = 'ok';
+      const afterAbort = await abortClient.proxyJson('GET', '/v3/remote/sessions');
+      expect(afterAbort).toMatchObject({ ok: true, status: 200, body: { origin: 'tailnet' } });
+    } finally {
+      for (const res of pendingRes) res.destroy();
+      await Promise.all([close(tailnetServer), close(publicServer)]);
+    }
   });
 });

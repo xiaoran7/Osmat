@@ -49,6 +49,7 @@ const VALID_GUARDS = new Set<GuardrailId>([
   'repeat-call-circuit-breaker',
   'no-sleep-polling-guard',
   'boulder-todo-continuation',
+  'announced-step-continuation',
   'claim-receipt-verifier',
   'multimodal-context-firewall',
   'financial-checkout-fence',

@@ -4,6 +4,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AndroidEdgeBuildReport, ApkZipBreakdown, ConnectedAdbDeviceInfo } from '@osmat/protocol';
+import { getMessages, useI18n, type OsmatLocale, type OsmatMessageBundle } from '../i18n/messages';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
 import { IconAlertFence, IconCheck, IconCompress, IconHash, IconPhone, IconRefresh } from './Icons';
 
@@ -46,27 +47,31 @@ function formatSampledAt(sampledAt?: string): string | null {
   return `${hh}:${mm}:${ss}`;
 }
 
-function describeAdbState(state: string): { label: string; toneClass: string; hint?: string } | null {
+function describeAdbState(state: string, m: OsmatMessageBundle): { label: string; toneClass: string; hint?: string } | null {
   if (state === 'device') return null;
   if (state === 'unauthorized') {
-    return { label: '未授权 USB 调试', toneClass: 'pill-warn', hint: '请在手机上允许 USB 调试' };
+    return { label: m.apkAdbUnauthorized, toneClass: 'pill-warn', hint: m.apkAdbUnauthorizedHint };
   }
   if (state === 'offline') {
-    return { label: 'ADB 离线', toneClass: 'pill-danger' };
+    return { label: m.apkAdbOffline, toneClass: 'pill-danger' };
   }
   return { label: `ADB ${state}`, toneClass: 'pill-warn' };
 }
 
-function describeInstallStatus(dev: ConnectedAdbDeviceInfo): { label: string; toneClass: string } {
+function describeInstallStatus(dev: ConnectedAdbDeviceInfo, m: OsmatMessageBundle): { label: string; toneClass: string } {
   if (dev.state !== 'device' || dev.osmatInstalled === undefined) {
-    return { label: '安装状态未知', toneClass: 'pill-muted' };
+    return { label: m.apkInstallUnknown, toneClass: 'pill-muted' };
   }
   return dev.osmatInstalled
-    ? { label: '已安装 Osmat', toneClass: 'pill-ok' }
-    : { label: '未安装', toneClass: '' };
+    ? { label: m.apkInstalled, toneClass: 'pill-ok' }
+    : { label: m.apkNotInstalled, toneClass: '' };
 }
 
-export async function fetchLiveApkAuditReport(signal?: AbortSignal): Promise<ApkAuditFetchResult> {
+export async function fetchLiveApkAuditReport(
+  signal?: AbortSignal,
+  locale: OsmatLocale = 'zh',
+): Promise<ApkAuditFetchResult> {
+  const m = getMessages(locale);
   if (signal?.aborted) return { ok: false, aborted: true };
   const ctrl = new AbortController();
   let timedOut = false;
@@ -81,35 +86,35 @@ export async function fetchLiveApkAuditReport(signal?: AbortSignal): Promise<Apk
     const res = await fetch(apkUrl, withAndroidLoopbackAuth(apkUrl, { signal: ctrl.signal }));
     if (signal?.aborted) return { ok: false, aborted: true };
     if (!res.ok) {
-      return { ok: false, aborted: false, error: `本机服务返回 ${res.status}` };
+      return { ok: false, aborted: false, error: m.apkHttpStatusErr(res.status) };
     }
     const ct = (res.headers.get('content-type') ?? '').toLowerCase();
     if (!ct.includes('application/json')) {
-      return { ok: false, aborted: false, error: '本机服务返回非 JSON 响应' };
+      return { ok: false, aborted: false, error: m.apkNonJsonErr };
     }
     const report = unwrapApkReport(await res.json());
     if (!report) {
-      return { ok: false, aborted: false, error: '本机服务返回无效诊断数据' };
+      return { ok: false, aborted: false, error: m.apkInvalidDataErr };
     }
     return { ok: true, report };
   } catch (err) {
     if (signal?.aborted) return { ok: false, aborted: true };
     if (timedOut || (err instanceof Error && err.name === 'AbortError')) {
-      return { ok: false, aborted: false, error: '请求超时' };
+      return { ok: false, aborted: false, error: m.apkTimeoutErr };
     }
-    return { ok: false, aborted: false, error: '无法连接本机服务' };
+    return { ok: false, aborted: false, error: m.apkConnectErr };
   } finally {
     globalThis.clearTimeout(timer);
     signal?.removeEventListener('abort', onParentAbort);
   }
 }
 
-function AbiBreakdownTile({ label, apk }: { label: string; apk?: ApkZipBreakdown }) {
+function AbiBreakdownTile({ label, apk, m }: { label: string; apk?: ApkZipBreakdown; m: OsmatMessageBundle }) {
   if (!apk) {
     return (
       <div className="stat-tile" style={{ gap: 6 }}>
         <strong style={{ fontSize: 13.5 }}>{label}</strong>
-        <span className="muted-text" style={{ fontSize: 12.5 }}>尚未读取到该架构构建产物。</span>
+        <span className="muted-text" style={{ fontSize: 12.5 }}>{m.apkNoArchArtifact}</span>
       </div>
     );
   }
@@ -128,9 +133,9 @@ function AbiBreakdownTile({ label, apk }: { label: string; apk?: ApkZipBreakdown
           <IconHash size={12} />
           <code className="sha-prefix-text">{apk.sha256.slice(0, 12)}</code>
         </span>
-        <span className="pill tabular">DEX {apk.dexCount} · Web 资源 {apk.webAssetCount} 项</span>
+        <span className="pill tabular">{m.apkDexAndWebAssets(apk.dexCount, apk.webAssetCount)}</span>
         <span className={`pill ${apk.hasEmbeddedTermuxBootstrap ? 'pill-ok' : 'pill-muted'}`}>
-          {apk.hasEmbeddedTermuxBootstrap ? '已内置 Termux' : '未含 Termux 压缩包'}
+          {apk.hasEmbeddedTermuxBootstrap ? m.apkTermuxEmbedded : m.apkTermuxNotIncluded}
         </span>
       </div>
     </div>
@@ -138,6 +143,7 @@ function AbiBreakdownTile({ label, apk }: { label: string; apk?: ApkZipBreakdown
 }
 
 export function AndroidApkAuditCard({ open = true }: AndroidApkAuditCardProps = {}) {
+  const { locale, m } = useI18n();
   const [loading, setLoading] = useState<boolean>(open);
   const [report, setReport] = useState<AndroidEdgeBuildReport | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
@@ -158,7 +164,7 @@ export function AndroidApkAuditCard({ open = true }: AndroidApkAuditCardProps = 
     activeControllerRef.current = ctrl;
     setLoading(true);
     try {
-      const result = await fetchLiveApkAuditReport(ctrl.signal);
+      const result = await fetchLiveApkAuditReport(ctrl.signal, locale);
       if (seq !== requestSeqRef.current || ctrl.signal.aborted) return;
       if (result.ok) {
         setReport(result.report);
@@ -174,7 +180,7 @@ export function AndroidApkAuditCard({ open = true }: AndroidApkAuditCardProps = 
         setLoading(false);
       }
     }
-  }, [abortInFlight]);
+  }, [abortInFlight, locale]);
 
   useEffect(() => {
     if (!open) {
@@ -207,18 +213,18 @@ export function AndroidApkAuditCard({ open = true }: AndroidApkAuditCardProps = 
         <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontWeight: 600, fontSize: 14.5 }}>
             <IconCompress size={15} />
-            <span>Android 安装包与在线设备核验</span>
+            <span>{m.apkCardTitle}</span>
           </span>
           {sampledTime ? (
-            <span className="muted-text tabular" style={{ fontSize: 12 }}>采样时间 {sampledTime}</span>
+            <span className="muted-text tabular" style={{ fontSize: 12 }}>{m.apkSampledAt(sampledTime)}</span>
           ) : null}
           {report && refreshError ? (
-            <span className="pill pill-muted">已缓存</span>
+            <span className="pill pill-muted">{m.apkCachedBadge}</span>
           ) : null}
         </div>
         <button type="button" className="btn btn-compact btn-subtle" disabled={loading} onClick={() => void refreshAudit()}>
           <IconRefresh size={13} />
-          <span>{loading ? '读取中…' : '刷新'}</span>
+          <span>{loading ? m.devReading : m.apkRefreshBtn}</span>
         </button>
       </div>
 
@@ -232,8 +238,8 @@ export function AndroidApkAuditCard({ open = true }: AndroidApkAuditCardProps = 
             <IconAlertFence size={15} />
             <span>
               {report
-                ? `刷新失败（${refreshError}），当前显示上次采样结果`
-                : `读取失败（${refreshError}），连接本机服务后可重试读取`}
+                ? m.apkRefreshFailedCached(refreshError)
+                : m.apkLoadFailedRetry(refreshError)}
             </span>
           </span>
           <button
@@ -242,7 +248,7 @@ export function AndroidApkAuditCard({ open = true }: AndroidApkAuditCardProps = 
             disabled={loading}
             onClick={() => void refreshAudit()}
           >
-            重试
+            {m.apkRetryBtn}
           </button>
         </div>
       ) : null}
@@ -250,9 +256,7 @@ export function AndroidApkAuditCard({ open = true }: AndroidApkAuditCardProps = 
       {!report ? (
         !refreshError ? (
           <div className="muted-text" style={{ fontSize: 12.5 }}>
-            {loading
-              ? '正在读取本机安装包与 USB 设备状态…'
-              : '未连接本机服务，连接后自动读取已构建 APK 体积、SHA-256 校验和与 USB 连接设备。'}
+            {loading ? m.apkLoadingStatus : m.apkDisconnectedHint}
           </div>
         ) : null
       ) : (
@@ -260,31 +264,31 @@ export function AndroidApkAuditCard({ open = true }: AndroidApkAuditCardProps = 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
             <code className="pill pill-indigo tabular">{report.applicationId} ({report.versionName} / {report.versionCode})</code>
             <span className={`pill ${report.built ? 'pill-ok' : 'pill-muted'}`}>
-              {report.built ? '已检测到构建产物（体积不限）' : '尚未构建 APK'}
+              {report.built ? m.apkBuiltBadge : m.apkNotBuiltBadge}
             </span>
             <span className={`pill ${report.embeddedTermuxBundled ? 'pill-ok' : 'pill-muted'}`}>
-              {report.embeddedTermuxBundled ? '已内置 Termux 发行版' : '待打入 Termux Bootstrap'}
+              {report.embeddedTermuxBundled ? m.apkTermuxDistroBundled : m.apkTermuxBootstrapPending}
             </span>
           </div>
 
           <div className="grid-2" style={{ gap: 10 }}>
-            <AbiBreakdownTile label="arm64-v8a 真机包" apk={report.arm64Apk} />
-            <AbiBreakdownTile label="x86_64 模拟器包" apk={report.x86_64Apk} />
+            <AbiBreakdownTile label={m.apkArm64Label} apk={report.arm64Apk} m={m} />
+            <AbiBreakdownTile label={m.apkX86Label} apk={report.x86_64Apk} m={m} />
           </div>
 
           {report.connectedDevices.length > 0 ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '0 2px' }}>
-                <span className="muted-text" style={{ fontSize: 12, fontWeight: 500 }}>已连接 USB 设备</span>
-                <span className="muted-text tabular" style={{ fontSize: 12 }}>{report.connectedDevices.length} 台设备</span>
+                <span className="muted-text" style={{ fontSize: 12, fontWeight: 500 }}>{m.apkConnectedUsbTitle}</span>
+                <span className="muted-text tabular" style={{ fontSize: 12 }}>{m.apkDeviceCount(report.connectedDevices.length)}</span>
               </div>
               {report.connectedDevices.map((dev, index) => {
                 const opaqueTag = formatOpaqueDeviceTag(dev.serial);
                 const trimmedModel = dev.model?.trim() ?? '';
-                const modelLabel = trimmedModel || '未识别型号';
+                const modelLabel = trimmedModel || m.apkUnknownModel;
                 const showOpaqueTag = !trimmedModel || (modelCounts.get(trimmedModel) ?? 0) > 1;
-                const adbBadge = describeAdbState(dev.state);
-                const installBadge = describeInstallStatus(dev);
+                const adbBadge = describeAdbState(dev.state, m);
+                const installBadge = describeInstallStatus(dev, m);
                 return (
                   <div
                     key={`${opaqueTag}-${index}`}
@@ -313,7 +317,7 @@ export function AndroidApkAuditCard({ open = true }: AndroidApkAuditCardProps = 
               })}
             </div>
           ) : (
-            <div className="muted-text" style={{ fontSize: 12 }}>当前未检测到已连接的 ADB 设备。</div>
+            <div className="muted-text" style={{ fontSize: 12 }}>{m.apkNoAdbDevices}</div>
           )}
         </>
       )}
