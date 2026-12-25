@@ -9,6 +9,7 @@ import { basename, dirname, join, relative, sep } from 'node:path';
 import { scanSkillContent } from '@osmat/harness';
 import type { SkillDocument, SkillGitOrigin, SkillInstallCandidate, SkillInstallPreview } from '@osmat/protocol';
 import { extractFrontmatterSkillId, parseSkillMarkdownFile, sanitizeSkillSlug, SKILL_ORIGIN_FILE, writeCustomSkillToOsmatHome } from './osmat-home.js';
+import { type DnsLookupAllFn, validateSafePublicUrl, verifyResolvedDnsIsPublic } from './ssrf-fetch.js';
 import { execGit } from './worktree-git-helpers.js';
 
 const CLONE_TIMEOUT_MS = 90_000;
@@ -40,6 +41,9 @@ export function normalizeSkillRepo(input: unknown): string {
   }
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
     throw new SkillInstallError('仓库地址须以 https:// 开头，且不能带账号、密码或参数。');
+  }
+  if (!validateSafePublicUrl(url.href).ok) {
+    throw new SkillInstallError('仓库地址必须是公开可访问的 https 地址，不能指向本机或内网。');
   }
   const path = url.pathname.replace(/\/+$/, '').replace(/\.git$/, '');
   if (path.split('/').length < 3 || (url.hostname === 'github.com' && path.split('/').length !== 3)) {
@@ -114,6 +118,7 @@ export class SkillInstaller {
     private readonly host: SkillInstallHost,
     private readonly skillsDir: string | null,
     private readonly cloneUrl: (repo: string) => string = (repo) => repo,
+    private readonly dnsLookup?: DnsLookupAllFn,
   ) {}
 
   /** Installed skills with where they came from. */
@@ -131,9 +136,16 @@ export class SkillInstaller {
   async latestCommits(): Promise<Record<string, { commit?: string; error?: string }>> {
     const repos = [...new Set(this.origins().map((origin) => origin.repo))];
     return Object.fromEntries(await Promise.all(repos.map(async (repo) => {
-      const res = await this.git(tmpdir(), repo, ['ls-remote', '--', this.cloneUrl(repo), 'HEAD'], 20_000);
-      const commit = /^([0-9a-f]{40,64})\s/.exec(res.stdout)?.[1];
-      return [repo, res.ok && commit ? { commit } : { error: '无法读取仓库。' }] as const;
+      try {
+        normalizeSkillRepo(repo);
+        const targetUrl = this.cloneUrl(repo);
+        await this.assertSafeRemoteUrl(targetUrl);
+        const res = await this.git(tmpdir(), targetUrl, ['ls-remote', '--', targetUrl, 'HEAD'], 20_000);
+        const commit = /^([0-9a-f]{40,64})\s/.exec(res.stdout)?.[1];
+        return [repo, res.ok && commit ? { commit } : { error: '无法读取仓库。' }] as const;
+      } catch {
+        return [repo, { error: '无法读取仓库。' }] as const;
+      }
     })));
   }
 
@@ -263,21 +275,45 @@ export class SkillInstaller {
     }
   }
 
+  private async assertSafeRemoteUrl(targetUrl: string): Promise<void> {
+    const parsed = new URL(targetUrl);
+    if (parsed.protocol !== 'https:') return;
+    const urlCheck = validateSafePublicUrl(targetUrl);
+    if (!urlCheck.ok) {
+      throw new SkillInstallError('仓库地址必须是公开可访问的 https 地址，不能指向本机或内网。');
+    }
+    // Pre-flight DNS validation plus http.followRedirects=false mitigates direct and redirect SSRF;
+    // full DNS-rebinding immunity would require curl --resolve pinning, which git does not expose directly.
+    const dnsCheck = await verifyResolvedDnsIsPublic(urlCheck.parsed, this.dnsLookup);
+    if (!dnsCheck.ok) {
+      throw new SkillInstallError(
+        dnsCheck.error.startsWith('SSRF protection')
+          ? '仓库地址解析到了本机或内网地址，已拒绝访问。'
+          : '无法解析仓库域名，请检查网络或仓库地址。',
+      );
+    }
+  }
+
   private async withClone<T>(repo: string, use: (root: string, commit: string) => Promise<T>): Promise<T> {
+    const targetUrl = this.cloneUrl(repo);
+    await this.assertSafeRemoteUrl(targetUrl);
     if (busy) throw new SkillInstallError('正在处理另一个仓库，请稍后再试。');
     const dir = mkdtempSync(join(tmpdir(), 'osmat-skill-'));
     busy = true;
     try {
       const root = join(dir, 'repo');
-      const cloned = await this.git(dir, repo, ['clone', '--quiet', '--no-checkout', '--template=', '--depth', '1', '--no-tags', '--no-recurse-submodules', '--', this.cloneUrl(repo), root], CLONE_TIMEOUT_MS);
+      const cloned = await this.git(dir, targetUrl, ['clone', '--quiet', '--no-checkout', '--template=', '--depth', '1', '--no-tags', '--no-recurse-submodules', '--', targetUrl, root], CLONE_TIMEOUT_MS);
       if (/ENOENT/.test(cloned.stderr)) throw new SkillInstallError('这台机器没有安装 Git，安装后才能从仓库安装技能。');
-      if (!cloned.ok) throw new SkillInstallError(`无法下载仓库：${cloned.stderr.trim().split('\n').at(-1)?.slice(0, 300) || '未知错误'}`);
+      if (!cloned.ok) {
+        console.warn(`[osmat-hub] git clone failed for ${repo}: ${cloned.stderr.trim().split('\n').at(-1)?.slice(0, 300) || 'unknown error'}`);
+        throw new SkillInstallError('无法下载仓库，请确认仓库地址可公开访问且网络连接正常。');
+      }
       const head = await execGit(root, ['rev-parse', 'HEAD']);
       if (!head.ok) throw new SkillInstallError('仓库是空的。');
       // This file outranks the repository's own .gitattributes: files are written as stored, and no content filter set up on this machine runs on them.
       mkdirSync(join(root, '.git/info'), { recursive: true });
       writeFileSync(join(root, '.git/info/attributes'), '* -filter -text -eol -ident -working-tree-encoding\n');
-      const checkedOut = await this.git(root, repo, ['reset', '--hard', '--quiet'], CLONE_TIMEOUT_MS);
+      const checkedOut = await this.git(root, targetUrl, ['reset', '--hard', '--quiet'], CLONE_TIMEOUT_MS);
       if (!checkedOut.ok) throw new SkillInstallError('无法取出仓库里的文件。');
       // Links are checked out as small text files on every system; drop them so they are neither shown nor installed.
       const tracked = await execGit(root, ['ls-files', '-s', '-z']);
@@ -290,11 +326,11 @@ export class SkillInstaller {
     }
   }
 
-  private git(cwd: string, repo: string, args: string[], timeoutMs: number) {
-    const scheme = new URL(this.cloneUrl(repo)).protocol.slice(0, -1);
+  private git(cwd: string, targetUrl: string, args: string[], timeoutMs: number) {
+    const scheme = new URL(targetUrl).protocol.slice(0, -1);
     const config = [
       'core.symlinks=false', 'core.autocrlf=false', 'core.fsmonitor=false', 'core.hooksPath=/dev/null', 'submodule.recurse=false',
-      'protocol.allow=never', `protocol.${scheme}.allow=always`,
+      'http.followRedirects=false', 'protocol.allow=never', `protocol.${scheme}.allow=always`,
     ].flatMap((entry) => ['-c', entry]);
     return execGit(cwd, [...config, ...args], timeoutMs, { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' });
   }

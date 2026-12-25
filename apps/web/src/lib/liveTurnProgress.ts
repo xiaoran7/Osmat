@@ -92,33 +92,6 @@ export function formatCompactToolDetail(item: LiveToolSnapshot): string | null {
   return raw;
 }
 
-export function parsePlanStepsFromParams(params: Record<string, unknown>): PlanStepEntry[] {
-  const rawPlan = Array.isArray(params.plan)
-    ? params.plan
-    : Array.isArray(params.steps)
-      ? params.steps
-      : Array.isArray(params.todos)
-        ? params.todos
-        : [];
-  const steps: PlanStepEntry[] = [];
-  for (const entry of rawPlan) {
-    if (!entry || typeof entry !== 'object') continue;
-    const rec = entry as Record<string, unknown>;
-    const rawTitle =
-      typeof rec.step === 'string'
-        ? rec.step
-        : typeof rec.title === 'string'
-          ? rec.title
-          : typeof rec.content === 'string'
-            ? rec.content
-            : '';
-    const title = rawTitle.trim();
-    if (!title) continue;
-    steps.push({ step: title, status: normalizePlanStepStatus(rec.status) });
-  }
-  return steps;
-}
-
 export function parsePlanStepsFromTool(item: LiveToolSnapshot): PlanStepEntry[] {
   if (item.kind && item.kind !== 'tool') return [];
   return parseCorePlanStepsFromTool({
@@ -370,9 +343,9 @@ export function resolveAnchoredRemoteTurnStart(
     return prev.startedAtMs;
   }
 
-  if (prev && prev.wasWaiting && prev.startedAtMs > 0 && (prev.turnKey === turnKey || !turnKey)) {
+  if (prev && prev.wasWaiting && prev.startedAtMs > 0 && (prev.turnKey === turnKey || !turnKey || !prev.turnKey)) {
     setRemoteTurnAnchor(scopeKey, {
-      turnKey: prev.turnKey || turnKey,
+      turnKey: turnKey || prev.turnKey,
       startedAtMs: prev.startedAtMs,
       wasRunning: true,
       wasWaiting: false,
