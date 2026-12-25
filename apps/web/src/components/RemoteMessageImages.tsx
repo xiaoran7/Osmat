@@ -4,8 +4,9 @@
  * `@xiaoran7/agenthub-remote-core/fold`.
  * Author: Tanner
  */
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import type { MessageImage } from '../lib/agenthubRemoteClient';
+import { useNativeModalDialog } from '../utils/useNativeModalDialog';
 import { IconClose } from './Icons';
 
 export interface RemoteMessageImagesProps {
@@ -42,17 +43,18 @@ export const RemoteMessageImages = memo(function RemoteMessageImages({
     return () => strip.removeEventListener('wheel', scroll);
   }, [align, count]);
 
-  const activeImage = activeIndex !== null && images ? images[activeIndex] ?? null : null;
-
   useEffect(() => {
-    const dlg = dialogRef.current;
-    if (!dlg) return;
-    if (activeImage) {
-      if (!dlg.open) dlg.showModal();
-    } else if (dlg.open) {
-      dlg.close();
-    }
-  }, [activeImage]);
+    setActiveIndex((prev) => {
+      if (prev === null) return null;
+      if (count === 0) return null;
+      return prev >= count ? count - 1 : prev;
+    });
+  }, [count]);
+
+  const safeActiveIndex = activeIndex !== null && count > 0 ? Math.min(activeIndex, count - 1) : null;
+  const activeImage = safeActiveIndex !== null && images ? images[safeActiveIndex] ?? null : null;
+  const closeLightbox = useCallback(() => setActiveIndex(null), []);
+  useNativeModalDialog(dialogRef, Boolean(activeImage), closeLightbox);
 
   if (!images || images.length === 0) return null;
   const previewLabel = isEn ? 'Image preview' : '图片预览';
@@ -100,9 +102,16 @@ export const RemoteMessageImages = memo(function RemoteMessageImages({
         ref={dialogRef}
         className="ah-image-lightbox"
         aria-label={previewLabel}
-        onClose={() => setActiveIndex(null)}
-        onClick={(e) => {
-          if (e.target === dialogRef.current) setActiveIndex(null);
+        {...({ closedby: 'any' } as Record<string, string>)}
+        onKeyDown={(e) => {
+          if (count <= 1 || safeActiveIndex === null) return;
+          if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            setActiveIndex((safeActiveIndex - 1 + count) % count);
+          } else if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            setActiveIndex((safeActiveIndex + 1) % count);
+          }
         }}
       >
         {activeImage ? (
