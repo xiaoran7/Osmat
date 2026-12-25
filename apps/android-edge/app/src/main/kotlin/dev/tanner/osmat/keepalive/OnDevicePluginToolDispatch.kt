@@ -69,12 +69,10 @@ internal object OnDevicePluginToolDispatch {
             "dovet_deliver" -> {
                 val room = args["room"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }?.let { "room=$it" }
                 val path = args["path"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }?.let { "path=$it" }
-                val text = if (path == null) {
-                    args["text"].strOrNull()?.replace('\n', ' ')?.trim()?.takeIf { it.isNotEmpty() }?.let { "text=${it.take(40)}" }
-                } else {
-                    null
-                }
-                listOfNotNull(room, path, text)
+                val text = args["text"].strOrNull()?.replace('\r', ' ')?.replace('\n', ' ')?.trim()
+                    ?.takeIf { it.isNotEmpty() }?.let { "text=${it.take(40)}" }
+                val allowSidecar = if (args["allowSidecar"].boolOrNull() == true) "allowSidecar=true" else null
+                listOfNotNull(room, path, text, allowSidecar)
             }
             "dovet_pull", "dovet_pull_file" -> listOfNotNull(
                 args["room"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }?.let { "room=$it" },

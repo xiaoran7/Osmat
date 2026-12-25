@@ -229,6 +229,25 @@ class AndroidDovetToolGateAndStrictApprovalTest {
         assertTrue(deliverReq.reason.contains("dovet_deliver"))
         assertTrue(deliverReq.reason.contains("room=osmat"))
         assertTrue(deliverReq.reason.contains("path=out/app-release.apk"))
+        assertFalse(deliverReq.reason.contains("allowSidecar=true"))
+
+        val dualDeliverReq = OnDeviceAgentHelpers.evaluateToolApproval(
+            toolName = "dovet_deliver",
+            args = buildJsonObject {
+                put("room", "osmat")
+                put("path", "out/readme.txt")
+                put("text", "sensitive\npayload")
+                put("allowSidecar", true)
+            },
+            permissionPolicy = "strict",
+            sessionAllowedTools = emptySet(),
+        )
+        assertNotNull(dualDeliverReq)
+        assertEquals("STRICT_MODE_APPROVAL", dualDeliverReq!!.code)
+        assertTrue(dualDeliverReq.reason.contains("room=osmat"))
+        assertTrue(dualDeliverReq.reason.contains("path=out/readme.txt"))
+        assertTrue(dualDeliverReq.reason.contains("text=sensitive payload"))
+        assertTrue(dualDeliverReq.reason.contains("allowSidecar=true"))
 
         val pullReq = OnDeviceAgentHelpers.evaluateToolApproval(
             toolName = "dovet_pull",
