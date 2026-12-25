@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 端 WebView 渲染进程连续崩溃被节流时遗留空白页以及 `OsmatKeepAliveService` 断连时复用过期端口无 `osmat_token` 启动导致受保护接口持续返回 `401` 的问题：抽离 `WebViewRecoveryHelper` 恢复决策、活端口与非空令牌校验及本地静态资源拦截门控，节流崩溃仍重建 WebView 并展示带"重新连接"按钮的回退页，恢复与加载仅接受活跃 `(boundPort, loopbackToken)` 目标并在服务解绑或端口未就绪时自动重绑或后台重启回环服务。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
