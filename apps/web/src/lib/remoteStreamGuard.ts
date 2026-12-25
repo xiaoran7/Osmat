@@ -17,7 +17,7 @@ export const HUB_TOKEN_READY_EVENT = 'osmat:hub-token-ready';
 type AuthWaitOutcome = 'abort' | 'token-ready' | 'timeout';
 
 function endsUnknownSession(frame: StreamFrame, runnerId: string): boolean {
-  if (/"hub_session_id"\s*:\s*"/.test(frame.data)) return false;
+  if (/"hub_session_id"\s*:\s*"[^"]/.test(frame.data)) return false;
   try {
     const { runner_id, payload } = JSON.parse(frame.data);
     return runner_id === runnerId &&
