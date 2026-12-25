@@ -6,7 +6,7 @@
  * - Live local Git working-tree diff (`/v1/workspaces/diff`) for both Osmat & local AgentHub sessions
  * Author: Tanner
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
 import {
   extractNativeFallbackToolDiffs,
@@ -45,13 +45,55 @@ function statusBadgeLabel(status: string, isEn: boolean): string {
   }
 }
 
-export function ContextReviewPanel({
-  store,
-  agentHub,
-}: {
+export interface ContextReviewPanelProps {
   store: OsmatProductStore;
   agentHub?: AgentHubGlobalStore;
-}) {
+  active?: boolean;
+  remoteSessionDiffs?: ReadonlyArray<ParsedDiffStats>;
+}
+
+function areContextReviewPanelPropsEqual(
+  prev: ContextReviewPanelProps,
+  next: ContextReviewPanelProps,
+): boolean {
+  const prevActive = prev.active ?? true;
+  const nextActive = next.active ?? true;
+  if (!prevActive && !nextActive) return true;
+  if (prevActive !== nextActive) return false;
+  if (prev.remoteSessionDiffs !== next.remoteSessionDiffs) return false;
+  if (
+    prev.store !== next.store &&
+    (prev.store.connectionMode !== next.store.connectionMode ||
+      prev.store.selectedWorkspacePath !== next.store.selectedWorkspacePath ||
+      prev.store.activeSession !== next.store.activeSession ||
+      prev.store.checkpoints !== next.store.checkpoints ||
+      prev.store.hostCapabilities.workspaceRoot !== next.store.hostCapabilities.workspaceRoot ||
+      prev.store.rollbackCheckpoint !== next.store.rollbackCheckpoint)
+  ) {
+    return false;
+  }
+  if (prev.agentHub === next.agentHub) return true;
+  if (prev.agentHub?.activeSession !== next.agentHub?.activeSession) return false;
+  if (prev.agentHub?.activeRunner !== next.agentHub?.activeRunner) return false;
+  if (next.remoteSessionDiffs === undefined && prev.agentHub?.activeItems !== next.agentHub?.activeItems) {
+    return false;
+  }
+  const prevSession = prev.agentHub?.activeSession;
+  const nextSession = next.agentHub?.activeSession;
+  if (prevSession && !prev.agentHub?.activeRunner && !next.agentHub?.activeRunner) {
+    const prevRunner = prev.agentHub?.runners.find((r) => r.id === prevSession.runnerId) ?? null;
+    const nextRunner = next.agentHub?.runners.find((r) => r.id === nextSession?.runnerId) ?? null;
+    if (prevRunner !== nextRunner) return false;
+  }
+  return true;
+}
+
+function ContextReviewPanelImpl({
+  store,
+  agentHub,
+  active = true,
+  remoteSessionDiffs: precomputedRemoteSessionDiffs,
+}: ContextReviewPanelProps) {
   const { locale } = useI18n();
   const isEn = locale === 'en';
   const [sourceTab, setSourceTab] = useState<'session' | 'git'>('session');
@@ -142,7 +184,7 @@ export function ContextReviewPanel({
   }, [canInspectGit]);
 
   useEffect(() => {
-    if (sourceTab === 'git' && canInspectGit) {
+    if (active && sourceTab === 'git' && canInspectGit) {
       void loadGitDiff();
     }
     return () => {
@@ -150,13 +192,15 @@ export function ContextReviewPanel({
       gitAbortRef.current = null;
       gitReqSeqRef.current += 1;
     };
-  }, [activeSessionKey, canInspectGit, loadGitDiff, sourceTab]);
+  }, [active, activeSessionKey, canInspectGit, loadGitDiff, sourceTab]);
 
   // 1. AgentHub remote session diffs (ALL agents: Claude / Codex / Antigravity / Gemini / OpenCode / Cursor / Qwen / ACP / Osmat)
-  const remoteSessionDiffs = useMemo<ParsedDiffStats[]>(() => {
-    if (!activeRemote || !agentHub) return [];
-    return extractSessionDiffsFromItems(agentHub.activeItems);
-  }, [activeRemote, agentHub]);
+  const activeRemoteItems = agentHub?.activeItems;
+  const fallbackRemoteSessionDiffs = useMemo<ReadonlyArray<ParsedDiffStats>>(() => {
+    if (precomputedRemoteSessionDiffs !== undefined || !activeRemote || !activeRemoteItems) return [];
+    return extractSessionDiffsFromItems(activeRemoteItems);
+  }, [activeRemote, activeRemoteItems, precomputedRemoteSessionDiffs]);
+  const remoteSessionDiffs = precomputedRemoteSessionDiffs ?? fallbackRemoteSessionDiffs;
 
   // 2. Osmat native session checkpoints + inline tool diffs
   const osmatCheckpoints = useMemo(
@@ -523,5 +567,7 @@ export function ContextReviewPanel({
     </div>
   );
 }
+
+export const ContextReviewPanel = memo(ContextReviewPanelImpl, areContextReviewPanelPropsEqual);
 
 export { ContextWorkspaceFilesPanel } from './ContextWorkspaceFilesPanel';

@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 优化长会话差异聚合与右侧审查面板渲染性能：重构 `aggregateFileDiffs`（`apps/web/src/lib/universalDiffParser.ts`）改为原地 `push` 累积行并用数组收集补丁段最终单次 `join("\n")`（线性 `O(K)` 复杂度，保持逐行与补丁输出完全一致）；在 `OsmatContextSidebar` 统一缓存 `remoteSessionDiffs` 并透传 `active` 与预计算结果至 `React.memo` 包装的 `ContextReviewPanel`（同步将回退 `useMemo` 依赖收窄至 `agentHub?.activeItems` 并按 `active` 门控隐藏页签的 Git 差异拉取），消除每次流式 tick 的重复提取与无关 `agentHub` 轮询触发的无效重算，补充回归测试。
 - 优化开源项目入口：英文 README 默认展示使用场景、发布版下载、安装与权限边界；保留完整中文说明，新增 Android 与 Harness 英文使用指南，避免将开发分支功能误作已发布版本或宣称未经测量的性能收益。
 - 为 Dovet 新建频道弹窗（`DovetCreateChannelDialog`）的频道类型与标识色选择器补齐 `role="radiogroup"` / `aria-labelledby` / `role="radio"` / `aria-checked`、漫游 `tabIndex`、`ArrowLeft`/`ArrowRight`/`Home`/`End` 键盘焦点切换与中英文双语色标名称；为输入框 Dovet 收件箱选择器（`DovetComposerPicker`）的频道切换器补齐 `role="tablist"` / `role="tab"` / `aria-selected` / `aria-controls` / `role="tabpanel"` / `aria-labelledby` 与方向键导航，并新增无障碍回归测试 `apps/web/test/a11y-dovet-pickers.test.ts`。
 - 修复远程桌面只读 `POST /v3/remote/runners/:id/desktop` 代理未透传客户端中止信号的问题（`apps/server/src/routes-agenthub-v3.ts`）：抽离共享 `withClientAbort` 辅助函数并在 `GET` 代理路径与只读桌面 `POST` 操作（`capture`、`screen_info`、`list_windows`、`clipboard_get`）复用，客户端断连时立即取消上游 `agentHubClient.proxyJson` 请求并释放连接；保留变更类 `POST`/`PUT`/`PATCH`（如 `input`、`focus_window`、`/queue`）上游自然完成语义并为全部分支补齐 `!res.writableEnded` 写响应守卫，同步保持 `x-osmat-no-compress: 1` 与 `Retry-After` 透传，新增回归测试 `apps/server/test/remote-desktop-proxy-abort.test.ts`。

@@ -7,7 +7,7 @@ import '../styles/context-sidebar.css';
 import { useI18n } from '../i18n/messages';
 import { workspaceLeafLabel } from '../lib/agenthubSessionTree';
 import { extractNativeFallbackToolDiffs } from '../lib/reviewPanelHelpers';
-import { extractSessionDiffsFromItems } from '../lib/universalDiffParser';
+import { extractSessionDiffsFromItems, type ParsedDiffStats } from '../lib/universalDiffParser';
 import {
   RIGHT_SIDEBAR_DEFAULT_WIDTH,
   clampRightSidebarWidth,
@@ -59,6 +59,8 @@ const DevicesAndNodesPage = lazy(() =>
 const PromptSkillsMemoryPage = lazy(() =>
   (preloadContextPanel('prompts') as Promise<typeof import('./PromptSkillsMemoryPage')>).then((m) => ({ default: m.PromptSkillsMemoryPage })),
 );
+
+const EMPTY_REMOTE_DIFFS: readonly ParsedDiffStats[] = [];
 
 function ContextPanelSkeleton() {
   return (
@@ -118,11 +120,11 @@ export function OsmatContextSidebar({
 
   const activeRemoteSession = agentHub?.activeSession ?? null;
   const activeRemoteItems = agentHub?.activeItems;
-  const remoteDiffCount = useMemo(
+  const remoteSessionDiffs = useMemo<readonly ParsedDiffStats[]>(
     () =>
       store.rightSidebarOpen && activeRemoteSession && activeRemoteItems
-        ? extractSessionDiffsFromItems(activeRemoteItems).length
-        : 0,
+        ? extractSessionDiffsFromItems(activeRemoteItems)
+        : EMPTY_REMOTE_DIFFS,
     [activeRemoteItems, activeRemoteSession, store.rightSidebarOpen],
   );
   const sessionCheckpoints = useMemo(
@@ -158,7 +160,7 @@ export function OsmatContextSidebar({
     devices: t.tabDevices,
   };
 
-  const reviewCount = activeRemoteSession ? remoteDiffCount : nativeReviewCount;
+  const reviewCount = activeRemoteSession ? remoteSessionDiffs.length : nativeReviewCount;
   const activeTodos =
     store.streamingRun && store.streamingRun.todos.length > 0
       ? store.streamingRun.todos
@@ -413,7 +415,14 @@ export function OsmatContextSidebar({
                   {mountedTab === 'collab' ? <ContextCollabPanel store={store} /> : null}
                   {mountedTab === 'team' ? <ContextTeamPanel store={store} active={active} /> : null}
                   {mountedTab === 'board' ? <ContextBoardPanel store={store} active={active} /> : null}
-                  {mountedTab === 'review' ? <ContextReviewPanel store={store} agentHub={agentHub} /> : null}
+                  {mountedTab === 'review' ? (
+                    <ContextReviewPanel
+                      store={store}
+                      agentHub={agentHub}
+                      active={active}
+                      remoteSessionDiffs={remoteSessionDiffs}
+                    />
+                  ) : null}
                   {mountedTab === 'files' ? (
                     <ContextWorkspaceFilesPanel
                       key={activeRemoteSession ? `${activeRemoteSession.runnerId}:${activeRemoteSession.hubSessionId}` : rawWs}
