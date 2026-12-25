@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复输入框切换本地引擎、会话或远端目标时的状态残留与语音听写边界问题：`OsmatRemoteComposer` 改为向自动补全控制器与命令菜单传入当前激活的本地引擎 ID（而非硬编码 `"osmat"`）并在可用时经 `useComposerAutocompleteController` 透传 `nativeCommands`，避免非 Osmat 本地引擎泄漏 Osmat 专属 `/` 命令与技能；在 `OsmatRemoteComposer` 目标作用域切换及 `AgentHubComposer` 会话切换（`sessionScopeKey`）时自动关闭已打开菜单/浮层并注销 Android 返回键拦截（保留 `localDirect` 缺省工作区选择兜底），同时在 `RemoteModelList` 切换引擎或模型列表时清空搜索词；在 `dictation.ts` 中为 Android WebView `finishDictation` 增加 `try/catch` 保护（`cancel` 时静默兜底避免 `useLayoutEffect` 清理崩溃，`stop` 时清理 6 秒定时器并回吐已有预览或错误提示），并扩展 `insertDictation` 与 `ComposerToolbar` 支持按 `selectionStart`/`selectionEnd` 替换选中文本。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
