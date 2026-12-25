@@ -54,6 +54,8 @@
 
 - 修复 `context_checkpoint`（`action: "fold_outputs"`）在阶段内折叠旧工具输出时向 `msg[0]` 前置 `[Context Checkpoint Summary]` 并分离 `SessionPromptCache` 导致对话前缀偏移、出现连续前导 `user` 轮次及缓存失效的问题：在 `CompactionPayload` 新增可选 `foldOnly?: boolean`；`prepareCheckpoint` 在 `foldOnly` 路径跳过索引 0 摘要前置并保留已有非 `foldOnly` 检查点摘要，`canCommitStagedCompaction` 要求 `foldOnly` 至少存在一条 `context_edit`；`projectBranchEntries` 与 `messagesFromProjection` 跳过 `foldOnly` 边界与摘要提升以保证冷重载一致；`runAdaptiveAgentLoop` 在 `foldOnly` 提交后保持 `frozenMemory`/`frozenSkills` 冻结与 `SessionPromptCache` 命中（不触发 `detachForCompaction` 或额外 `prompt_compiled`），并新增回归测试 `packages/harness/test/fold-outputs-prefix-cache.test.ts`。
 
+- 修复 `DetailHelpToggletip` 在支持 Popover API 但不支持 CSS `position-area` 的浏览器（Firefox、旧版 WebView）中受 UA `[popover]` 默认 `inset: 0; margin: auto` 影响被居中到视口中央的问题：在 `apps/web/src/styles/remote-modals.css` 补齐 `@supports not (position-area: block-start)` 回退规则（默认重置 `inset: auto; margin: 0` 并底边居中兜底，`[data-fallback-pos="anchored"]` 清除 `bottom`/`transform`），在 `apps/web/src/components/DetailHelpTip.tsx` 中对不支持 `position-area: block-start` 的环境按触发器与浮层尺寸计算带 14px 视口边距钳制的上优先/下翻转坐标（支持 `resize` 与捕获阶段 `scroll` 重算，关闭或零尺寸时清理回退坐标；原生支持 `position-area` 的浏览器保持零开销无操作），并补充行为回归测试 `apps/web/test/detail-help-tip-fallback.test.ts`。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
