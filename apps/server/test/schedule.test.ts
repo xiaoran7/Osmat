@@ -212,8 +212,11 @@ describe('ScheduleService', () => {
     const base = { action: 'create', prompt: 'x', kind: 'every', schedule: '1h' };
     expect(await call({ ...base, ...foreign })).toMatchObject({ target: 'isolated', workspacePath: '/mine', modelId: 'm' });
     const bound = await call({ ...base, ...foreign, target: 'session' });
-    expect(bound).toMatchObject({ sessionId: 'chat', workspacePath: '/mine' });
-    expect(await call({ ...foreign, action: 'update', id: bound.id, name: 'n' })).toMatchObject({ name: 'n', sessionId: 'chat', workspacePath: '/mine' });
+    expect(bound).toMatchObject({ sessionId: 'chat' });
+    expect(bound.workspacePath).toBeUndefined();
+    const updated = await call({ ...foreign, action: 'update', id: bound.id, name: 'n' });
+    expect(updated).toMatchObject({ name: 'n', sessionId: 'chat' });
+    expect(updated.workspacePath).toBeUndefined();
     service.dispose();
   });
 

@@ -100,6 +100,12 @@ export type CreateSessionInput = Partial<Pick<
   | 'activeLeafId' | 'allowedTools'
 >>;
 
+/** What a run of a conversation takes from it. "Always allow" grants are left out: they belong to that one conversation. */
+export type SessionRunSettings = Pick<
+  PersistentChatSession,
+  'modelId' | 'workspacePath' | 'agentId' | 'strengthProfile' | 'effort' | 'harnessMode' | 'executionPlane'
+>;
+
 export type UpdateSessionPatch = Partial<Pick<
   PersistentChatSession,
   'title' | 'pinned' | 'archived' | 'workspaceLabel' | 'workspacePath' | 'agentId' | 'strengthProfile'

@@ -34,6 +34,7 @@ import {
 } from './production-executors.js';
 import { buildScheduleToolsRuntime } from './routes-schedules.js';
 import { buildBoardToolsRuntime } from './routes-board.js';
+import { botRunContext } from './routes-bots.js';
 import { buildTeamToolsRuntime, leadRunLimits } from './routes-teams.js';
 import { parseDispatchMode, type PrepareRunWorkspaceResult } from './routes-collab.js';
 import { buildBgProcessToolsRuntime } from './bg-process-manager.js';
@@ -72,7 +73,7 @@ function sessionToolRuntimes(
     buildBgProcessToolsRuntime({ workspaceRoot, shellError: lease?.shellError, readonly: lease?.mode === 'readonly' }),
     buildDovetAgentToolsRuntime({ dovetPluginStore, workspaceRoot, sessionId, dataDir: productStore.dataDir, fetchImpl, workspace: lease?.workspace }),
     buildCrossDeviceAgentToolsRuntime(crossDeviceBridge),
-    buildScheduleToolsRuntime(options.schedules, sessionId, productStore.getSession(sessionId) ?? undefined),
+    buildScheduleToolsRuntime(options.schedules, sessionId, { ...productStore.getSession(sessionId), ...(options.bots?.forSession(sessionId) ? { target: 'session' } : {}) }),
     buildTeamToolsRuntime(options.teams, sessionId, productStore.getSession(sessionId) ?? undefined),
     buildBoardToolsRuntime(options.board, productStore.getSession(sessionId) ?? undefined),
   ];
@@ -257,14 +258,14 @@ export async function handleProductRuntimeRoute(
     const deferredTools = deferredToolPool.filter((tool) => !toolSchemaMap.has(tool.name));
     const deferredToolNames = deferredTools.map((tool) => tool.name);
     const registeredTools = [...activeTools, ...deferredTools].map(({ name, description }) => ({ name, description }));
-    const startInstruction = typeof body.startInstruction === 'string' ? body.startInstruction : settings.startInstruction;
+    const own = botRunContext(options, sessionId ?? '', typeof body.startInstruction === 'string' ? body.startInstruction : settings.startInstruction);
     const agentsMdContent = readWorkspaceAgentsMd(resolvedWsRoot);
 
     const compileParams = {
       model, decision, diy, strengthProfile, capabilities, agentsMdContent,
       skills: (await resolveWorkspaceSkillsAsync(productStore, resolvedWsRoot)).skills,
-      memory: productStore.getMemoryState(),
-      startInstruction, activeToolNames: activeTools.map(tool => tool.name), conversationDate: conversationDate(existingSession?.createdAt),
+      memory: own.memoryStore.getState(),
+      startInstruction: own.startInstruction, activeToolNames: activeTools.map(tool => tool.name), conversationDate: conversationDate(existingSession?.createdAt),
     };
     const branchKey = deriveBranchPromptKey(existingSession?.entries ?? [], effectiveActiveLeafId);
     const { prompt: basePrompt, fromCache } = resolvePreviewPrompt({
@@ -504,6 +505,7 @@ export async function handleProductRuntimeRoute(
       releaseCollabLease = collabPrep?.release;
       const effectiveWorkspace = baseWorkspace;
       const lead = leadRunLimits(options.teams, session.sessionId);
+      const own = botRunContext(options, session.sessionId, settings.startInstruction);
       const guardedWorkspace = collabPrep?.workspace ?? baseWorkspace;
       const coordinationContext = [collabPrep?.coordinationContext, lead?.context].filter(Boolean).join('\n\n') || undefined;
 
@@ -708,14 +710,14 @@ export async function handleProductRuntimeRoute(
             productionOnly: true,
             signal: cmOpts?.signal ?? runCtrl.abortController.signal,
             hostHandlers,
-            memoryStore: productStore.memoryStore,
+            memoryStore: own.memoryStore,
             sessionId: session!.sessionId,
           }),
         endpointBase, apiKey: apiKey || 'magpie-osmat', maxTurns,
         priorEntries: session.entries, initialTodos: resolveBranchTodos(session.entries, effectiveActiveLeafId, session.todos),
         conversationDate: conversationDate(session.createdAt),
-        promptCache: productStore.promptCache, memoryStore: productStore.memoryStore, skillsRegistry: scopedSkills.registry,
-        startInstruction: settings.startInstruction, ...(coordinationContext ? { coordinationContext } : {}), agentsMdContent, hostCapabilities, hostHandlers,
+        promptCache: productStore.promptCache, memoryStore: own.memoryStore, skillsRegistry: scopedSkills.registry,
+        startInstruction: own.startInstruction, ...(coordinationContext ? { coordinationContext } : {}), agentsMdContent, hostCapabilities, hostHandlers,
         signal: runCtrl.abortController.signal,
         onEntry: (entry) => {
           if (isRunStillAuthoritative()) {
