@@ -111,6 +111,45 @@ export function requiresLikeFallback(raw: string): boolean {
   return /[%_]|[\p{Extended_Pictographic}]/u.test(raw);
 }
 
+export interface SessionSearchPlan {
+  mode: 'fts' | 'fts-like' | 'like';
+  ftsQuery: string;
+  likePattern: string;
+}
+
+export function buildSessionSearchPlan(cleanQuery: string, ftsEnabled: boolean): SessionSearchPlan {
+  const likePattern = `%${escapeLikePattern(cleanQuery.toLowerCase())}%`;
+  if (!ftsEnabled) return { mode: 'like', ftsQuery: '', likePattern };
+  const ftsQuery = buildFtsMatchQuery(cleanQuery);
+  if (!ftsQuery) return { mode: 'like', ftsQuery: '', likePattern };
+  return {
+    mode: requiresLikeFallback(cleanQuery) ? 'fts-like' : 'fts',
+    ftsQuery,
+    likePattern,
+  };
+}
+
+export function rowToLikeSearchHit(row: Record<string, unknown>, cleanQuery: string): SessionSearchHit {
+  const title = String(row.title ?? '');
+  const preview = String(row.last_preview ?? '');
+  const matchedEntryId = typeof row.matched_entry_id === 'string' && row.matched_entry_id
+    ? row.matched_entry_id
+    : undefined;
+  const matchedContent = typeof row.matched_content === 'string' ? row.matched_content : '';
+  const rawText = matchedEntryId && matchedContent
+    ? matchedContent
+    : title.toLowerCase().includes(cleanQuery.toLowerCase())
+      ? title
+      : preview || title;
+  return {
+    sessionId: String(row.session_id),
+    title,
+    updatedAt: String(row.updated_at ?? ''),
+    ...(matchedEntryId ? { entryId: matchedEntryId } : {}),
+    snippet: extractRawSnippet(rawText, cleanQuery, 180),
+  };
+}
+
 export function extractEntryContent(payloadJson: unknown): string {
   if (typeof payloadJson !== 'string' || !payloadJson) return '';
   try {

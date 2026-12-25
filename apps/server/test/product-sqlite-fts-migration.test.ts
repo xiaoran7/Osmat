@@ -3,10 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProductSqliteEngine, tryLoadNodeSqlite } from '../src/product-sqlite.js';
-import { buildFtsMatchQuery } from '../src/product-sqlite-schema.js';
+import { buildFtsMatchQuery, buildSessionSearchPlan, rowToLikeSearchHit } from '../src/product-sqlite-schema.js';
 
 type InternalSqlite = {
   db: { prepare: (sql: string) => { all: (...args: unknown[]) => Array<Record<string, unknown>>; get: (...args: unknown[]) => Record<string, unknown> | undefined } };
+  ftsMode: 'trigram' | 'unicode61' | 'none';
+  stSearchFtsLike: { all: (...args: unknown[]) => Array<Record<string, unknown>> };
   stSearchLike: { all: (...args: unknown[]) => Array<Record<string, unknown>> };
 };
 
@@ -256,11 +258,165 @@ describe('ProductSqliteEngine FTS5 pagination & one-time index repair migrations
     ]);
     expect(likeSpy).not.toHaveBeenCalled();
 
-    // Emoji and literal % / _ still route through LIKE fallback accurately
+    // Pure emoji routes through LIKE fallback; literal % / _ with alphanumeric tokens route through FTS5 pre-filter + LIKE
+    const ftsLikeSpy = vi.spyOn(internal.stSearchFtsLike, 'all');
     expect(engine.searchSessions('🚀', 10).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed']);
+    expect(likeSpy).toHaveBeenCalledTimes(1);
+    expect(ftsLikeSpy).not.toHaveBeenCalled();
+
     expect(engine.searchSessions('100%', 10).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed']);
     expect(engine.searchSessions('snake_case', 10).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed']);
-    expect(likeSpy).toHaveBeenCalledTimes(3);
+    expect(ftsLikeSpy).toHaveBeenCalledTimes(2);
+    expect(likeSpy).toHaveBeenCalledTimes(1);
+    ftsLikeSpy.mockRestore();
+    likeSpy.mockRestore();
+  });
+
+  it('classifies search plans across plain text, symbol+alphanumeric, pure symbols, and disabled FTS', () => {
+    expect(buildSessionSearchPlan('alpha beta', true)).toEqual({
+      mode: 'fts',
+      ftsQuery: '"alpha" "beta"',
+      likePattern: '%alpha beta%',
+    });
+    expect(buildSessionSearchPlan('session_entries', true)).toEqual({
+      mode: 'fts-like',
+      ftsQuery: '"session_entries"',
+      likePattern: '%session\\_entries%',
+    });
+    expect(buildSessionSearchPlan('100%', true)).toEqual({
+      mode: 'fts-like',
+      ftsQuery: '"100%"',
+      likePattern: '%100\\%%',
+    });
+    expect(buildSessionSearchPlan('🚀 deploy_prod', true)).toEqual({
+      mode: 'fts-like',
+      ftsQuery: '"deploy_prod"',
+      likePattern: '%🚀 deploy\\_prod%',
+    });
+    expect(buildSessionSearchPlan('🚀', true)).toEqual({
+      mode: 'like',
+      ftsQuery: '',
+      likePattern: '%🚀%',
+    });
+    expect(buildSessionSearchPlan('%%', true)).toEqual({
+      mode: 'like',
+      ftsQuery: '',
+      likePattern: '%\\%\\%%',
+    });
+    expect(buildSessionSearchPlan('session_entries', false)).toEqual({
+      mode: 'like',
+      ftsQuery: '',
+      likePattern: '%session\\_entries%',
+    });
+  });
+
+  it('matches stSearchLike identically for snake_case, percent signs, mixed emoji+word, title hits, pagination, and fallbacks', async () => {
+    if (!tryLoadNodeSqlite()) return;
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-sqlite-fts-like-equiv-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const engine = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    cleanups.push(async () => { engine.close(); });
+
+    engine.scheduleCreateSession({
+      ...makeSqliteSession('sess_pinned_snake', '置顶会话', '2026-12-20T00:00:01Z', [
+        { id: 'e_old', content: 'early reference to session_entries table' },
+        { id: 'e_latest', content: 'latest reference to session_entries and workspace_path with 100% pass' },
+      ]),
+      pinned: true,
+    });
+    engine.scheduleCreateSession(makeSqliteSession('sess_title_snake', 'Fix workspace_path sync', '2026-12-20T00:05:00Z', [
+      { id: 'e_title_1', content: 'unrelated body text only' },
+    ]));
+    engine.scheduleCreateSession(makeSqliteSession('sess_false_pos', 'Regular discussion', '2026-12-20T00:06:00Z', [
+      { id: 'e_fp_1', content: 'session entries without underscore and workspace path spaced and 100 dollars and deploy_prod without rocket' },
+    ]));
+    engine.scheduleCreateSession(makeSqliteSession('sess_mixed_emoji', 'Release notes', '2026-12-20T00:04:00Z', [
+      { id: 'e_em_1', content: 'shipped 🚀 deploy_prod with 100% coverage and %% literal' },
+    ]));
+    engine.scheduleCreateSession(makeSqliteSession('sess_entry_snake', 'Second match', '2026-12-20T00:03:00Z', [
+      { id: 'e_s2_1', content: 'checked workspace_path and session_entries again' },
+    ]));
+    engine.flushSync();
+
+    const internal = engine as unknown as InternalSqlite;
+    const directLike = (query: string, limit = 20, offset = 0) => {
+      const clean = query.trim();
+      const plan = buildSessionSearchPlan(clean, false);
+      return internal.stSearchLike
+        .all(plan.likePattern, plan.likePattern, plan.likePattern, limit, offset)
+        .map((row) => rowToLikeSearchHit(row, clean));
+    };
+
+    const prefilterQueries = [
+      'session_entries',
+      'workspace_path',
+      '100%',
+      '🚀 deploy_prod',
+    ];
+    const expectedByQuery = new Map(prefilterQueries.map((q) => [q, directLike(q, 20, 0)]));
+    const expectedPage0 = directLike('workspace_path', 2, 0);
+    const expectedPage1 = directLike('workspace_path', 2, 2);
+    const expectedPage2 = directLike('workspace_path', 2, 4);
+
+    const likeSpy = vi.spyOn(internal.stSearchLike, 'all');
+    const ftsLikeSpy = vi.spyOn(internal.stSearchFtsLike, 'all');
+
+    for (const q of prefilterQueries) {
+      likeSpy.mockClear();
+      ftsLikeSpy.mockClear();
+      const actual = engine.searchSessions(q, 20, 0);
+      expect(ftsLikeSpy).toHaveBeenCalledTimes(1);
+      expect(likeSpy).not.toHaveBeenCalled();
+      expect(actual).toEqual(expectedByQuery.get(q));
+    }
+
+    // Verify latest-entry deduplication and false-positive rejection explicitly
+    const snakeHits = engine.searchSessions('session_entries', 20, 0);
+    expect(snakeHits.map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['sess_pinned_snake', 'e_latest'],
+      ['sess_entry_snake', 'e_s2_1'],
+    ]);
+
+    // Verify pagination equivalence on workspace_path (pinned, title hit, entry hit)
+    expect(engine.searchSessions('workspace_path', 2, 0)).toEqual(expectedPage0);
+    expect(engine.searchSessions('workspace_path', 2, 2)).toEqual(expectedPage1);
+    expect(engine.searchSessions('workspace_path', 2, 4)).toEqual(expectedPage2);
+
+    // Pure symbol / pure emoji queries fall back to stSearchLike
+    likeSpy.mockClear();
+    ftsLikeSpy.mockClear();
+    expect(engine.searchSessions('🚀', 10).map((h) => h.sessionId)).toEqual(['sess_mixed_emoji']);
+    expect(engine.searchSessions('%%', 10).map((h) => h.sessionId)).toEqual(['sess_mixed_emoji']);
+    expect(ftsLikeSpy).not.toHaveBeenCalled();
+    expect(likeSpy).toHaveBeenCalledTimes(2);
+
+    // Falls back to stSearchLike when stSearchFtsLike throws
+    ftsLikeSpy.mockImplementationOnce(() => {
+      throw new Error('simulated fts error');
+    });
+    likeSpy.mockClear();
+    expect(engine.searchSessions('session_entries', 10).map((h) => h.sessionId)).toEqual([
+      'sess_pinned_snake',
+      'sess_entry_snake',
+    ]);
+    expect(likeSpy).toHaveBeenCalledTimes(1);
+
+    // Falls back to stSearchLike when ftsMode is 'none'
+    const prevMode = internal.ftsMode;
+    internal.ftsMode = 'none';
+    ftsLikeSpy.mockClear();
+    likeSpy.mockClear();
+    expect(engine.searchSessions('workspace_path', 10).map((h) => h.sessionId)).toEqual([
+      'sess_pinned_snake',
+      'sess_title_snake',
+      'sess_entry_snake',
+    ]);
+    expect(ftsLikeSpy).not.toHaveBeenCalled();
+    expect(likeSpy).toHaveBeenCalledTimes(1);
+    internal.ftsMode = prevMode;
+
+    ftsLikeSpy.mockRestore();
     likeSpy.mockRestore();
   });
 });

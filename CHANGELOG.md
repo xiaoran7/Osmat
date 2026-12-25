@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 优化 SQLite 会话检索中含下划线（`snake_case`）、`%` 及混合 Emoji 查询的性能（`apps/server/src/product-sqlite.ts`、`apps/server/src/product-sqlite-schema.ts`）：抽离 `buildSessionSearchPlan` 与 `rowToLikeSearchHit`，在启用 FTS5 且查询包含字母/数字分词时新增 `stSearchFtsLike` 预编译查询先经 `session_fts` 预过滤候选条目再做精确 `LIKE ... ESCAPE '\'` 校验并覆盖 `sessions.title` / `last_preview`，保持排序、分页、单会话最新命中去重与摘要提取完全一致；纯符号/纯 Emoji、禁用 FTS 或 FTS 异常时继续回退 `stSearchLike`，不升级 `PRODUCT_SQLITE_SCHEMA_VERSION`，并补充回归测试（`apps/server/test/product-sqlite-fts-migration.test.ts`）。
 - 优化开源项目入口：英文 README 默认展示使用场景、发布版下载、安装与权限边界；保留完整中文说明，新增 Android 与 Harness 英文使用指南，避免将开发分支功能误作已发布版本或宣称未经测量的性能收益。
 - 为 Dovet 新建频道弹窗（`DovetCreateChannelDialog`）的频道类型与标识色选择器补齐 `role="radiogroup"` / `aria-labelledby` / `role="radio"` / `aria-checked`、漫游 `tabIndex`、`ArrowLeft`/`ArrowRight`/`Home`/`End` 键盘焦点切换与中英文双语色标名称；为输入框 Dovet 收件箱选择器（`DovetComposerPicker`）的频道切换器补齐 `role="tablist"` / `role="tab"` / `aria-selected` / `aria-controls` / `role="tabpanel"` / `aria-labelledby` 与方向键导航，并新增无障碍回归测试 `apps/web/test/a11y-dovet-pickers.test.ts`。
 - 修复远程桌面只读 `POST /v3/remote/runners/:id/desktop` 代理未透传客户端中止信号的问题（`apps/server/src/routes-agenthub-v3.ts`）：抽离共享 `withClientAbort` 辅助函数并在 `GET` 代理路径与只读桌面 `POST` 操作（`capture`、`screen_info`、`list_windows`、`clipboard_get`）复用，客户端断连时立即取消上游 `agentHubClient.proxyJson` 请求并释放连接；保留变更类 `POST`/`PUT`/`PATCH`（如 `input`、`focus_window`、`/queue`）上游自然完成语义并为全部分支补齐 `!res.writableEnded` 写响应守卫，同步保持 `x-osmat-no-compress: 1` 与 `Retry-After` 透传，新增回归测试 `apps/server/test/remote-desktop-proxy-abort.test.ts`。
