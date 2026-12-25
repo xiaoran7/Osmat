@@ -24,8 +24,8 @@ import {
   withAndroidLoopbackAuth, writeBootstrapSwrSnapshot, writeLocalJson,
 } from './productAndroidBridge';
 import {
-  DEFAULT_PRODUCT_SETTINGS, compileStandalonePrompt, formatSessionMarkdown,
-  getStandaloneMemoryStore, getStandaloneSkillsRegistry, mutateStandaloneMemory,
+  DEFAULT_PRODUCT_SETTINGS, EMPTY_DECLARATIVE_MEMORY, clearStandaloneMemoryStorage, compileStandalonePrompt,
+  formatSessionMarkdown, getStandaloneMemoryStore, getStandaloneSkillsRegistry, mutateStandaloneMemory,
   normalizeProductSettings, sanitizeSettingsForStorage,
   saveStandaloneSessionTurn, sliceEntriesForBranch,
 } from './productSseClient';
@@ -282,6 +282,7 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
         };
         if (isScopeCurrent()) {
           setActiveConnectionInfo({ mode: 'android-standalone', hubOrigin: origin, androidOrigin: origin });
+          clearStandaloneMemoryStorage();
           writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(settings));
           if (rawList) writeCachedProductBootstrap(androidPayload, requestScope, requestEpoch);
         }
@@ -317,7 +318,7 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
         : [];
       const rawAgents = Array.isArray(res.data.agents) ? (res.data.agents as EmbeddedAgentDescriptor[]) : DEFAULT_BUILTIN_AGENTS;
       const rawWorkspaces = Array.isArray(res.data.workspaces) ? (res.data.workspaces as WorkspaceDirectoryEntry[]) : [];
-      const memoryState = (res.data.memory as DeclarativeMemoryState | undefined) ?? (await getStandaloneMemoryStore()).getState();
+      const memoryState = (res.data.memory as DeclarativeMemoryState | undefined) ?? EMPTY_DECLARATIVE_MEMORY;
       const skillsList = Array.isArray(res.data.skills) ? (res.data.skills as SkillDocument[]) : (await getStandaloneSkillsRegistry()).list();
       const hubPayload: ProductBootstrapPayload = {
         serverVersion: typeof res.data.version === 'string' ? res.data.version : '',
@@ -336,6 +337,7 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
       };
       if (isScopeCurrent()) {
         setActiveConnectionInfo({ mode: 'server-hub', hubOrigin: origin, androidOrigin: onAndroid ? '' : null });
+        clearStandaloneMemoryStorage();
         writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(settings));
         writeCachedProductBootstrap(hubPayload, requestScope, requestEpoch);
       }
@@ -696,7 +698,7 @@ export async function mutateProductMemory(params: {
     const res = await fetchJson(resolveHubApiUrl('/v1/memory'), jsonPost('POST', params));
     if (res.data && typeof res.data.ok === 'boolean' && res.data.state) return res.data as unknown as MemoryMutationResult;
   }
-  const { result, memoryMd, userMd } = await mutateStandaloneMemory(params);
+  const { result, memoryMd, userMd } = await mutateStandaloneMemory(params, mode);
   if (result.ok && mode === 'android-standalone') {
     await fetchJson(resolveHubApiUrl('/v1/memory'), jsonPost('POST', params.target === 'USER.md' ? { userMd } : { memoryMd }));
   }

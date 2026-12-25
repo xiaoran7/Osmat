@@ -12,6 +12,7 @@ import { clearApprovalCommandAttempts, clearQuestionCommandAttempts } from '../s
 import { clearCachedRemoteSessionEvents } from '../state/agentHubPreload';
 import { disconnectArchiveSync, resetArchiveCapabilities } from '../state/archivedSessionsStore';
 import { clearBootstrapSwrSnapshot, LS_PRODUCT_KEYS } from '../state/productAndroidBridge';
+import { resetStandaloneMemoryStore } from '../state/productSseClient';
 import { clearAllQuestionDrafts } from '../state/questionDraftStore';
 import { resetRemoteComposerCapabilities } from '../state/remoteSessionPreferences';
 import { resetDraftEndpointCapabilities } from '../state/useSharedDraft';
@@ -83,6 +84,7 @@ export function clearPlatformTenantCaches(): void {
   resetScrollPositionMemory();
   invalidateSessionDraftMirror();
   clearBootstrapSwrSnapshot();
+  resetStandaloneMemoryStore();
   clearAgentHubInsightsCache();
   clearCachedRemoteSessionEvents();
   clearApprovalCommandAttempts();
