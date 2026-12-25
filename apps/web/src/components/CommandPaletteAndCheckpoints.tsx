@@ -51,6 +51,11 @@ export interface PaletteEntry {
   run: () => void;
 }
 
+export function clampPaletteActiveIndex(activeIndex: number, itemCount: number): number {
+  if (itemCount <= 0) return -1;
+  return activeIndex >= 0 && activeIndex < itemCount ? activeIndex : 0;
+}
+
 export function filterPaletteEntries(entries: readonly PaletteEntry[], query: string): PaletteEntry[] {
   const q = query.trim().toLowerCase();
   const matched = q
@@ -354,9 +359,11 @@ export function CommandPaletteModal({
     [allItems, query, messageEntries],
   );
 
+  const safeActiveIdx = clampPaletteActiveIndex(activeIdx, filtered.length);
+
   const combobox = useComboboxAria({
     open: store.commandPaletteOpen && filtered.length > 0,
-    activeIndex: activeIdx,
+    activeIndex: safeActiveIdx,
     itemCount: filtered.length,
   });
 
@@ -376,22 +383,29 @@ export function CommandPaletteModal({
 
   useEffect(() => { setActiveIdx(0); }, [query]);
 
+  useEffect(() => {
+    if (activeIdx !== 0 && (filtered.length === 0 || activeIdx >= filtered.length || activeIdx < 0)) {
+      setActiveIdx(0);
+    }
+  }, [filtered.length, activeIdx]);
+
   useLayoutEffect(() => {
-    listRef.current?.querySelector<HTMLElement>(`[data-cmdk-idx="${activeIdx}"]`)?.scrollIntoView({ block: 'nearest' });
-  }, [activeIdx]);
+    if (safeActiveIdx < 0) return;
+    listRef.current?.querySelector<HTMLElement>(`[data-cmdk-idx="${safeActiveIdx}"]`)?.scrollIntoView({ block: 'nearest' });
+  }, [safeActiveIdx]);
 
   const handleInputKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
     if (isImeComposingEvent(e)) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      if (filtered.length > 0) setActiveIdx((p) => (p + 1) % filtered.length);
+      if (filtered.length > 0) setActiveIdx((p) => (clampPaletteActiveIndex(p, filtered.length) + 1) % filtered.length);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      if (filtered.length > 0) setActiveIdx((p) => (p - 1 + filtered.length) % filtered.length);
+      if (filtered.length > 0) setActiveIdx((p) => (clampPaletteActiveIndex(p, filtered.length) - 1 + filtered.length) % filtered.length);
     } else if (e.key === 'Enter') {
       e.preventDefault();
       if (lastCompEndRef.current !== null && Math.abs(e.timeStamp - lastCompEndRef.current) < 50) return;
-      filtered[activeIdx]?.run();
+      if (safeActiveIdx >= 0) filtered[safeActiveIdx]?.run();
     }
   };
 
@@ -430,10 +444,10 @@ export function CommandPaletteModal({
                   id={combobox.getOptionId(idx)}
                   type="button"
                   role="option"
-                  aria-selected={idx === activeIdx}
+                  aria-selected={idx === safeActiveIdx}
                   data-cmdk-idx={idx}
                   className={`cmdk-item${item.snippet ? ' cmdk-item-with-snippet' : ''}`}
-                  data-active={idx === activeIdx ? 'true' : 'false'}
+                  data-active={idx === safeActiveIdx ? 'true' : 'false'}
                   onMouseEnter={() => setActiveIdx(idx)}
                   onClick={item.run}
                 >
@@ -479,7 +493,8 @@ export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
   const isEn = locale === 'en';
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [scope, setScope] = useState<'session' | 'all'>('session');
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
+  const inFlightRollbackIdsRef = useRef<Set<string>>(new Set());
 
   useNativeModalDialog(dialogRef, store.checkpointsModalOpen, () => store.setCheckpointsModalOpen(false), {
     resetReturnValue: true,
@@ -494,8 +509,26 @@ export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
   const diffs = useCheckpointDiffs(effectiveList, scope === 'session' ? sessionId : '', store.checkpointsModalOpen);
 
   const handleRollback = async (checkpointId: string) => {
-    setBusyId(checkpointId);
-    try { await store.rollbackCheckpoint(checkpointId); } finally { setBusyId(null); }
+    if (inFlightRollbackIdsRef.current.has(checkpointId)) return;
+    inFlightRollbackIdsRef.current.add(checkpointId);
+    setBusyIds((prev) => {
+      const next = new Set(prev);
+      next.add(checkpointId);
+      return next;
+    });
+    try {
+      await store.rollbackCheckpoint(checkpointId);
+    } catch {
+      // Store handles user-facing error feedback; prevent unhandled rejection on click handler.
+    } finally {
+      inFlightRollbackIdsRef.current.delete(checkpointId);
+      setBusyIds((prev) => {
+        if (!prev.has(checkpointId)) return prev;
+        const next = new Set(prev);
+        next.delete(checkpointId);
+        return next;
+      });
+    }
   };
 
   return (
@@ -542,8 +575,8 @@ export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
                   </span>
                   {cp.rolledBack ? <span className="pill pill-muted">{t.checkpointsRolledBack}</span> : null}
                 </div>
-                <button type="button" className="btn btn-compact btn-primary" disabled={cp.rolledBack || busyId === cp.checkpointId} onClick={() => void handleRollback(cp.checkpointId)}>
-                  <span>{cp.rolledBack ? t.checkpointsRestored : busyId === cp.checkpointId ? t.checkpointsRollingBack : t.checkpointsRollbackBtn}</span>
+                <button type="button" className="btn btn-compact btn-primary" disabled={cp.rolledBack || busyIds.has(cp.checkpointId)} onClick={() => void handleRollback(cp.checkpointId)}>
+                  <span>{cp.rolledBack ? t.checkpointsRestored : busyIds.has(cp.checkpointId) ? t.checkpointsRollingBack : t.checkpointsRollbackBtn}</span>
                 </button>
               </div>
               {diffs.patch(cp) ? (

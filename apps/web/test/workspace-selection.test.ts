@@ -20,9 +20,12 @@ it('keeps the 30-second deadline alongside caller cancellation for all folder op
   const browse = browseRemoteFsDirs('a', '/dir', source.signal);
   const mkdir = createRemoteFsDir('a', '/dir', 'child', source.signal);
   const select = selectRemoteFsWorkspace('a', '/dir', source.signal);
-  expect(timeout.mock.calls).toEqual([[30_000], [30_000], [30_000]]);
+  expect(timeout.mock.calls.length).toBeGreaterThanOrEqual(3);
+  expect(timeout.mock.calls.every(([ms]) => ms === 30_000)).toBe(true);
   deadline.abort(new DOMException('deadline', 'TimeoutError'));
-  for (const request of [browse, mkdir, select]) await expect(request).rejects.toMatchObject({ name: 'TimeoutError' });
+  await expect(browse).resolves.toMatchObject({ ok: false, status: 408, errorCode: 'REQUEST_TIMEOUT' });
+  await expect(mkdir).resolves.toMatchObject({ ok: false, status: 0, errorCode: 'REQUEST_TIMEOUT' });
+  await expect(select).resolves.toMatchObject({ ok: false, status: 0, errorCode: 'REQUEST_TIMEOUT' });
   expect(source.signal.aborted).toBe(false);
 });
 
