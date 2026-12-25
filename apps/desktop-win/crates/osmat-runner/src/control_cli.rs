@@ -299,7 +299,12 @@ mod tests {
             let names = doc["mcp_servers"][NAME]["env_vars"].as_array().unwrap();
             assert_eq!(
                 names.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>(),
-                ["OSMAT_CONTROL_BROWSER", "MINE", "OSMAT_HOME", "OSMAT_DATA_DIR"]
+                [
+                    "OSMAT_CONTROL_BROWSER",
+                    "MINE",
+                    "OSMAT_HOME",
+                    "OSMAT_DATA_DIR"
+                ]
             );
             fs::remove_file(current().join(DRIVER)).unwrap();
             assert_eq!(run("status"), State::Incomplete);
