@@ -45,6 +45,11 @@ import {
   syncDesktopWindowZoom,
   useTauriDesktopLifecycle,
 } from './utils/tauriHostBridge';
+import {
+  subscribeDesktopNotificationClick,
+  takePendingDesktopNotificationTarget,
+  type DesktopNotificationTarget,
+} from './utils/tauriNotificationBridge';
 import { resolveEffectivePrimaryStage, useDisabledPluginStageReset } from './utils/pluginStageGuard';
 import { MOBILE_LAYOUT_QUERY, useMobileGesturesAndViewport } from './utils/useMobileGesturesAndViewport';
 import { resolveWorkspaceDocumentTitle, useDocumentMetadata } from './utils/useDocumentMetadata';
@@ -266,9 +271,22 @@ export function App() {
 
   const openRemoteSessionWithTransition = useCallback(
     (runnerId: string, hubSessionId: string) => {
+      store.setSettingsOpen(false);
       stageTrail.current = [];
       setPrimaryStage('local');
       agentHub.selectRemoteSession(runnerId, hubSessionId);
+      if (isMobile) store.setDrawerOpen(false);
+    },
+    [agentHub, isMobile, store],
+  );
+
+  const openLocalSessionWithTransition = useCallback(
+    (sessionId: string) => {
+      store.setSettingsOpen(false);
+      stageTrail.current = [];
+      setPrimaryStage('local');
+      agentHub.clearRemoteTarget();
+      store.selectSession(sessionId);
       if (isMobile) store.setDrawerOpen(false);
     },
     [agentHub, isMobile, store],
@@ -357,7 +375,33 @@ export function App() {
     notifications: prefs.notifications,
     showToolActivity: prefs.chat.showToolActivity,
     onOpenRemoteSession: openRemoteSessionWithTransition,
+    onOpenLocalSession: openLocalSessionWithTransition,
   });
+
+  const openRemoteRef = useRef(openRemoteSessionWithTransition);
+  openRemoteRef.current = openRemoteSessionWithTransition;
+  const openLocalRef = useRef(openLocalSessionWithTransition);
+  openLocalRef.current = openLocalSessionWithTransition;
+
+  useEffect(() => {
+    if (!inTauriHost) return;
+    let cancelled = false;
+    const handleTarget = (target: DesktopNotificationTarget) => {
+      if (target.runnerId && target.hubSessionId) {
+        openRemoteRef.current(target.runnerId, target.hubSessionId);
+      } else if (target.sessionId) {
+        openLocalRef.current(target.sessionId);
+      }
+    };
+    const unsubscribe = subscribeDesktopNotificationClick(handleTarget);
+    void takePendingDesktopNotificationTarget().then((pending) => {
+      if (!cancelled && pending) handleTarget(pending);
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [inTauriHost]);
 
   useEffect(() => {
     setComposerFolded(false);

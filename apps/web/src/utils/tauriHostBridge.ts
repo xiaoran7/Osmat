@@ -276,14 +276,7 @@ export async function getDesktopLocalHubToken(): Promise<string> {
   }
 }
 
-export async function notifyDesktopNative(title: string, body: string): Promise<boolean> {
-  if (!isTauriDesktopHost()) return false;
-  try {
-    return Boolean(await invokeTauriCommand<boolean>('osmat_notify_desktop', { title, body }));
-  } catch {
-    return false;
-  }
-}
+export { notifyDesktopNative, type DesktopNotificationTarget } from './tauriNotificationBridge';
 
 export interface DesktopOsmatRunnerStatus {
   state: 'external_running' | 'managed_running' | 'stopped' | 'binary_missing';

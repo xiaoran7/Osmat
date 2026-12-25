@@ -28,6 +28,9 @@ export interface OsmatNotificationMetadata {
   type?: 'reply' | 'approval' | 'test' | 'alert';
   sessionId?: string;
   approvalId?: string;
+  runnerId?: string;
+  hubSessionId?: string;
+  questionId?: string;
 }
 
 export type NotificationPermissionState = 'granted' | 'prompt' | 'blocked' | 'unsupported';
@@ -207,7 +210,12 @@ export async function dispatchOsmatNotification(
         localShown = Boolean(bridge.postAlertNotification(title, body));
       }
     } else if (inTauri) {
-      localShown = await notifyDesktopNative(title, body);
+      localShown = await notifyDesktopNative(title, body, {
+        sessionId: meta?.sessionId,
+        runnerId: meta?.runnerId,
+        hubSessionId: meta?.hubSessionId,
+        questionId: meta?.questionId,
+      });
     } else if ('Notification' in window && Notification.permission === 'granted') {
       try {
         const notif = new Notification(title, {
