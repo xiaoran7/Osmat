@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复服务端 `checkPostEditSyntaxAndLines` 与 Tier 3 模糊缩进编辑缺陷（`apps/server/src/code-intel-and-edit.ts`）：仅在 `.tsx`/`.jsx` 文件向 `ts.transpileModule` 传入 `jsx: ts.JsxEmit.ReactJSX`，非 JSX 文件（`.ts`/`.js`/`.mjs`/`.cjs`）省略 `jsx` 选项以消除 TypeScript 5.9.3 误报 `TS6046` 并正常透出真实语法错误；Tier 3（`indent-fuzzy`）改为按命中代码块（含顶层空前缀块的嵌套行）检测制表符/空格风格并在 `reindentLine` 中输出纯 `\t` 或纯空格（保留空行、反缩进归零钳位、制表符块正偏移向上/负偏移向下取整），避免 Python/Go/Makefile 出现混用缩进，补充对应回归测试（`apps/server/test/smart-edit.test.ts`）。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。

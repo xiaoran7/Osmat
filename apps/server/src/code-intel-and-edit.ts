@@ -54,22 +54,22 @@ function leadingIndentPrefix(line: string): string {
   return m ? m[0] : '';
 }
 
-// A tab is two columns here. Preserve the remaining column when a cut splits a tab.
-function reindentLine(line: string, oldWidth: number, targetPrefix: string): string {
+function blockUsesTabs(lines: string[]): boolean {
+  return lines.some((line) => leadingIndentPrefix(line).includes('\t'));
+}
+
+// A tab is two columns here. Emit pure tabs or pure spaces matching the matched block style.
+function reindentLine(line: string, oldWidth: number, targetPrefix: string, useTabs: boolean): string {
   if (!line.trim()) return '';
-  const width = leadingIndentWidth(line);
-  if (width < oldWidth) {
-    let remove = oldWidth - width;
-    let end = targetPrefix.length;
-    while (end > 0 && remove > 0) {
-      remove -= targetPrefix[--end] === '\t' ? 2 : 1;
-    }
-    return targetPrefix.slice(0, end) + (remove < 0 ? ' ' : '') + line.trimStart();
+  const baseWidth = leadingIndentWidth(targetPrefix);
+  const delta = leadingIndentWidth(line) - oldWidth;
+  if (useTabs) {
+    const deltaTabs = delta > 0 ? Math.ceil(delta / 2) : delta < 0 ? Math.floor(delta / 2) : 0;
+    const targetTabs = Math.max(0, Math.floor(baseWidth / 2) + deltaTabs);
+    return '\t'.repeat(targetTabs) + line.trimStart();
   }
-  let start = 0;
-  let remove = oldWidth;
-  while (remove > 0) remove -= line[start++] === '\t' ? 2 : 1;
-  return targetPrefix + (remove < 0 ? ' ' : '') + line.slice(start);
+  const targetWidth = Math.max(0, baseWidth + delta);
+  return ' '.repeat(targetWidth) + line.trimStart();
 }
 
 function findClosestSnippet(fileLines: string[], needleRaw: string): string {
@@ -189,8 +189,13 @@ function applySingleSmartHunk(
       for (const at of hits) {
         if (at < cursor) continue;
         while (cursor < at) merged.push(fileLines[cursor++]!);
-        const prefix = base >= 0 ? leadingIndentPrefix(fileLines[at + base]!) : '';
-        for (const line of newLines) merged.push(base >= 0 ? reindentLine(line, oldWidth, prefix) : line);
+        if (base >= 0) {
+          const prefix = leadingIndentPrefix(fileLines[at + base]!);
+          const useTabs = blockUsesTabs(fileLines.slice(at, at + winLen));
+          for (const line of newLines) merged.push(reindentLine(line, oldWidth, prefix, useTabs));
+        } else {
+          for (const line of newLines) merged.push(line);
+        }
         cursor = at + winLen;
       }
       while (cursor < fileLines.length) merged.push(fileLines[cursor++]!);
@@ -263,7 +268,7 @@ export function checkPostEditSyntaxAndLines(
           compilerOptions: {
             target: ts.ScriptTarget.ESNext,
             module: ts.ModuleKind.ESNext,
-            jsx: ext.endsWith('x') ? ts.JsxEmit.ReactJSX : ts.JsxEmit.None,
+            ...(ext.endsWith('x') ? { jsx: ts.JsxEmit.ReactJSX } : {}),
           },
         });
         const firstErr = res.diagnostics?.find((d) => d.category === ts.DiagnosticCategory.Error);
