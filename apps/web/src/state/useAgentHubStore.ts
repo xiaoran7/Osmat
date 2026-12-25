@@ -523,13 +523,11 @@ export function useAgentHubStore(params: {
       (frame) => {
         if (disposed) return;
         if (frame.cursor > globalCursorRef.current) globalCursorRef.current = frame.cursor;
-        if (frame.payload.receipt) {
-          const receipt = toCoreRemoteEvent(frame).payload.receipt;
-          setOptimisticPrompts(prev => applyPromptReceipt(prev, frame.runner_id, receipt));
-          if (receipt?.result?.binding) applyBindings([{ runnerId: frame.runner_id, binding: receipt.result.binding }], Date.now());
-          if (isAcceptedReceiptForTarget(activeTargetRef.current, frame.runner_id, receipt)) void refreshActiveHistory(false, { background: true });
-        }
+        const receipt = frame.payload.receipt ? toCoreRemoteEvent(frame).payload.receipt : undefined;
+        if (receipt) setOptimisticPrompts(prev => applyPromptReceipt(prev, frame.runner_id, receipt));
         if (frame.cursor > 0 && frame.cursor <= snapshotCursorRef.current) return;
+        if (receipt?.result?.binding) applyBindings([{ runnerId: frame.runner_id, binding: receipt.result.binding }], Date.now());
+        if (receipt && isAcceptedReceiptForTarget(activeTargetRef.current, frame.runner_id, receipt)) void refreshActiveHistory(false, { background: true });
         applyGlobalStreamFrameToInterventions(
           frame,
           setGlobalApprovals,
