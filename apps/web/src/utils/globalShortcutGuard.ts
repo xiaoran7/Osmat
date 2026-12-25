@@ -18,6 +18,7 @@ export interface GlobalShortcutKeyEventLike {
   metaKey: boolean;
   altKey: boolean;
   shiftKey: boolean;
+  defaultPrevented?: boolean;
   isComposing?: boolean;
   repeat?: boolean;
   target?: EventTarget | null;
@@ -38,9 +39,10 @@ export type GlobalShortcutAction =
   | 'toggle-find-in-chat'
   | null;
 
-export const OTHER_OPEN_DIALOG_SELECTOR = 'dialog[open]:not(.cmdk-dialog)';
-export const OTHER_NON_SHORTCUTS_DIALOG_SELECTOR = 'dialog[open]:not(.shortcuts-dialog)';
-export const ANY_OPEN_DIALOG_SELECTOR = 'dialog[open]';
+export const NATIVE_OPEN_DIALOG_SELECTOR = 'dialog[open]';
+export const OTHER_OPEN_DIALOG_SELECTOR = 'dialog[open]:not(.cmdk-dialog), .rd-overlay, .ht-sheet-backdrop';
+export const OTHER_NON_SHORTCUTS_DIALOG_SELECTOR = 'dialog[open]:not(.shortcuts-dialog), .rd-overlay, .ht-sheet-backdrop';
+export const ANY_OPEN_DIALOG_SELECTOR = 'dialog[open], .rd-overlay, .ht-sheet-backdrop';
 
 export function isEditableShortcutTarget(target: EventTarget | null | undefined): boolean {
   if (!target || typeof target !== 'object') return false;
@@ -88,7 +90,7 @@ export function handleGlobalEscapePrecheck(
   doc: ModalShortcutDocLike | null = getDefaultDocument(),
 ): boolean {
   if (event.defaultPrevented || event.isComposing) return true;
-  if (doc?.querySelector(ANY_OPEN_DIALOG_SELECTOR)) return true;
+  if (doc?.querySelector(NATIVE_OPEN_DIALOG_SELECTOR)) return true;
   if (consumeTopOverlayBack()) {
     event.preventDefault();
     return true;
@@ -101,6 +103,7 @@ export function resolveGlobalShortcutAction(
   context: GlobalShortcutContext,
   doc: ModalShortcutDocLike | null = getDefaultDocument(),
 ): GlobalShortcutAction {
+  if (event.defaultPrevented) return null;
   const mod = event.ctrlKey || event.metaKey;
   const key = event.key.toLowerCase();
   const gate = evaluateModalShortcutGate(context, doc);

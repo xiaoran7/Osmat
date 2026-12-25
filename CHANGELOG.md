@@ -62,6 +62,8 @@
 
 - 修复 Web Magpie 遥测在非 2xx 网关错误、手动配额恢复与同地址凭据轮换下的状态失真：`fetchMagpieDashboard` 新增非 2xx 结构化快照判定，对通用错误 JSON 响应返回 `null`（保留结构化降级快照兼容）；`useMagpiePluginStore` 在 `null` 或 `snap.ok === false` 时保留上一份健康快照并记录 `dashboardError`，`MagpieStage` 与 `MagpieTelemetrySheet` 准确展示"数据过期"/"同步失败"且不再误显"待同步"；`refreshQuotas` 成功时从 `degradedEndpoints` 清除 `quotas`、更新 `probedAt`，并在无历史快照水合时经 `isMagpieAccountsHealthy` 令未拉取账号展示 `--`；新增单调 `telemetryVersion` 计数器并在同 URL 凭据变更时递增，驱动状态摘要、仪表盘与模型目录自动重拉。
 
+- 修复远程桌面浮层（`.rd-overlay`）与底部抽屉（`.ht-sheet-backdrop`）激活时 `Ctrl+K/B/I/F`、`Ctrl/Cmd+/` 等全局快捷键穿透触发本地命令面板、快捷键速查窗或侧栏的问题：在 `apps/web/src/utils/globalShortcutGuard.ts` 中将 `OTHER_OPEN_DIALOG_SELECTOR`、`OTHER_NON_SHORTCUTS_DIALOG_SELECTOR` 与 `ANY_OPEN_DIALOG_SELECTOR` 扩展对齐 `.rd-overlay`/`.ht-sheet-backdrop`（与 `tauriHostBridge.ts` 保持一致），在 `handleGlobalEscapePrecheck` 中保留 `NATIVE_OPEN_DIALOG_SELECTOR = 'dialog[open]'` 以确保 `Escape` 仍可经 `consumeTopOverlayBack()` 关闭非原生浮层，并在 `resolveGlobalShortcutAction` 入口拦截 `event.defaultPrevented === true`；同步在 `apps/web/src/components/RemoteDesktopCanvasSurface.tsx` 转发常规远端按键时于 `e.preventDefault()` 后补齐 `e.stopPropagation()`，并补充跨模块回归测试。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
