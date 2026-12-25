@@ -413,6 +413,9 @@ export function useDraftPersistence(
       return;
     }
     writeSessionDraft(targetScope, nextText);
+    if (scopeSnapshotRef.current.scopeKey === targetScope) {
+      scopeSnapshotRef.current.revision = getDraftScopeRevision(targetScope);
+    }
   };
 
   const flush = () => {
@@ -439,13 +442,14 @@ export function useDraftPersistence(
     return () => {
       if (isInvalidated()) {
         clearTimer();
-      } else if (scopeKeyRef.current === scopeKey) {
-        flushScope(scopeKey, latestRef.current.current);
       } else if (
         scopeSnapshotRef.current.scopeKey === scopeKey &&
         scopeSnapshotRef.current.revision === getDraftScopeRevision(scopeKey)
       ) {
-        flushScope(scopeKey, scopeSnapshotRef.current.text);
+        flushScope(
+          scopeKey,
+          scopeKeyRef.current === scopeKey ? latestRef.current.current : scopeSnapshotRef.current.text,
+        );
       } else {
         clearTimer();
       }

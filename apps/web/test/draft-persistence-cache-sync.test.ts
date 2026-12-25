@@ -327,11 +327,13 @@ describe('shared draft cache sync and unmount flush regressions', () => {
     env.dispatchStorage({ key: null, newValue: null });
     env.setItemSpy.mockClear();
 
-    // Unmounting flushes live text because the mirror was invalidated
+    // Retyping after full storage clear detects the invalidated mirror and flushes on unmount
+    renderHook(harness, scopeKey, 'same text!', latest);
+    latest.current = 'same text!';
     unmountHarness(harness);
     harness = null;
     expect(env.setItemSpy).toHaveBeenCalledTimes(1);
-    expect(readSessionDraft(scopeKey)).toBe('same text');
+    expect(readSessionDraft(scopeKey)).toBe('same text!');
   });
 
   it('preserves migrated draft and performs zero redundant writes on AgentHub markMigrated handoff', () => {
@@ -499,5 +501,53 @@ describe('shared draft cache sync and unmount flush regressions', () => {
     unmountHarness(harness);
     harness = null;
     expect(readSessionDraft('local:ws-b-session')).toBe('workspace B draft');
+  });
+
+  it('skips unmount flush after external clear or cross-tab storage clear, yet flushes post-debounce ref edits', () => {
+    // 1. External writeSessionDraft(scope, '') (e.g. clearMatchingSessionDraft) before unmount must not resurrect
+    const externalScope = 'ah:runner-1::ext-clear';
+    harness = createHookHarness();
+    const extLatest = { current: 'queued message' };
+    renderHook(harness, externalScope, extLatest.current, extLatest);
+    vi.advanceTimersByTime(180);
+    expect(readSessionDraft(externalScope)).toBe('queued message');
+
+    writeSessionDraft(externalScope, '');
+    env.setItemSpy.mockClear();
+
+    unmountHarness(harness);
+    harness = null;
+    expect(env.setItemSpy).not.toHaveBeenCalled();
+    expect(readSessionDraft(externalScope)).toBe('');
+
+    // 2. Cross-tab storage clear before unmount must not resurrect
+    const storageScope = 'local:cross-tab-unmount';
+    harness = createHookHarness();
+    const tabLatest = { current: 'cleared in tab B' };
+    renderHook(harness, storageScope, tabLatest.current, tabLatest);
+    vi.advanceTimersByTime(180);
+    expect(readSessionDraft(storageScope)).toBe('cleared in tab B');
+
+    env.store.delete(DRAFTS_KEY);
+    env.dispatchStorage({ key: DRAFTS_KEY, newValue: null });
+    env.setItemSpy.mockClear();
+
+    unmountHarness(harness);
+    harness = null;
+    expect(env.setItemSpy).not.toHaveBeenCalled();
+    expect(readSessionDraft(storageScope)).toBe('');
+
+    // 3. After flushScope writes on debounce, revision is refreshed so subsequent dirty ref updates still flush on unmount
+    const postFlushScope = 'local:post-flush-unmount';
+    harness = createHookHarness();
+    const postFlushLatest = { current: 'first chunk' };
+    renderHook(harness, postFlushScope, postFlushLatest.current, postFlushLatest);
+    vi.advanceTimersByTime(180);
+    expect(readSessionDraft(postFlushScope)).toBe('first chunk');
+
+    postFlushLatest.current = 'first chunk + tail';
+    unmountHarness(harness);
+    harness = null;
+    expect(readSessionDraft(postFlushScope)).toBe('first chunk + tail');
   });
 });
