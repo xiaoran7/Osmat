@@ -23,6 +23,7 @@ import { DovetPluginSheet } from './DovetPluginSheet';
 import {
   IconArrowLeft,
   IconDovet,
+  IconHistory,
   IconMonitor,
   IconPhone,
   IconPlug,
@@ -43,6 +44,8 @@ import {
   registerOverlayBackHandler,
 } from './Primitives';
 import { SettingsCrossDevicePanel } from './SettingsCrossDevicePanel';
+import { SettingsBotsPanel } from './SettingsBotsPanel';
+import { SettingsSchedulesPanel } from './SettingsSchedulesPanel';
 import { SettingsLocalMcpPanel } from './SettingsLocalMcpPanel';
 import { ClientUpdateRow } from './ClientUpdateRow';
 
@@ -50,7 +53,7 @@ const MagpieTelemetrySheet = lazy(() =>
   import('./MagpieTelemetrySheet').then((m) => ({ default: m.MagpieTelemetrySheet })),
 );
 
-export type PluginSubView = 'root' | 'host-status' | 'runner' | 'cross-device' | 'local-mcp' | 'magpie' | 'magpie-telemetry' | 'dovet';
+export type PluginSubView = 'root' | 'host-status' | 'runner' | 'cross-device' | 'local-mcp' | 'magpie' | 'magpie-telemetry' | 'dovet' | 'schedules' | 'bots';
 
 interface AndroidSettingsBridge {
   openPowerWhitelistSettings?: () => boolean;
@@ -74,6 +77,7 @@ export function SettingsPluginsPanel({
   updateUiPrefs,
   isMobile = false,
   onOpenDovetStage,
+  onOpenLocalSession,
   settingsOpen = true,
   initialSubView,
   initialSubViewSeq = 0,
@@ -87,6 +91,7 @@ export function SettingsPluginsPanel({
   updateUiPrefs?: (fn: (prev: OsmatUiPreferences) => OsmatUiPreferences) => void;
   isMobile?: boolean;
   onOpenDovetStage?: () => void;
+  onOpenLocalSession?: (sessionId: string) => void;
   settingsOpen?: boolean;
   initialSubView?: PluginSubView;
   initialSubViewSeq?: number;
@@ -145,6 +150,17 @@ export function SettingsPluginsPanel({
           onOpenAgentHubRunner={!isAndroidHost ? () => { setRunnerParent('host-status'); setSubView('runner'); } : undefined}
         />
       </div>
+    );
+  }
+
+  if (subView === 'schedules' || subView === 'bots') {
+    const Panel = subView === 'bots' ? SettingsBotsPanel : SettingsSchedulesPanel;
+    return (
+      <Panel
+        store={store}
+        onBack={() => setSubView('root')}
+        onOpenSession={(sessionId) => { onOpenLocalSession?.(sessionId); }}
+      />
     );
   }
 
@@ -310,6 +326,24 @@ export function SettingsPluginsPanel({
           />
         ) : null}
       </SettingsSection>
+
+      {store.connectionMode === 'server-hub' ? (
+        <SettingsSection title={isEn ? 'Automation' : '自动化'}>
+          <SettingsNavRow
+            icon={<IconHistory size={15} />}
+            title={isEn ? 'Scheduled Tasks' : '定时任务'}
+            detail={isEn ? 'Run a prompt once, at an interval or on a cron schedule' : '按一次性时间、固定间隔或 cron 自动运行任务'}
+            onClick={() => setSubView('schedules')}
+          />
+          <SettingsDivider />
+          <SettingsNavRow
+            icon={<IconSpark size={15} />}
+            title={isEn ? 'Assistants' : '常驻助手'}
+            detail={isEn ? 'Assistants with their own persona, memory and conversation' : '有独立设定、记忆和对话的助手'}
+            onClick={() => setSubView('bots')}
+          />
+        </SettingsSection>
+      ) : null}
 
       <SettingsSection title={isEn ? 'Extension Modules & Local MCP' : '本地 MCP 与扩展插件'}>
         <SettingsNavRow
