@@ -189,14 +189,23 @@ export function isClipboardFileNameEcho(plainText: string, files: readonly File[
   if (names.length !== files.length) return false;
   return lines.every((line, idx) => {
     const name = names[idx]!;
-    if (line === name) return true;
-    if (/^file:\/\//i.test(line)) {
+    const unquoted = (
+      (line.startsWith('"') && line.endsWith('"')) ||
+      (line.startsWith("'") && line.endsWith("'"))
+    ) && line.length >= 2
+      ? line.slice(1, -1).trim()
+      : line;
+    if (unquoted === name) return true;
+    const endsWithName = (value: string) => value.endsWith(`/${name}`) || value.endsWith(`\\${name}`);
+    if (/^file:\/\//i.test(unquoted)) {
       try {
-        const decoded = decodeURIComponent(line);
-        return decoded.endsWith(`/${name}`) || decoded.endsWith(`\\${name}`);
+        return endsWithName(decodeURIComponent(unquoted));
       } catch {
-        return line.endsWith(`/${name}`);
+        return endsWithName(unquoted);
       }
+    }
+    if (/^(?:[a-zA-Z]:[\\/]|(?:\\\\|\/\/)[^\\/\s]+[\\/]|\/)/.test(unquoted)) {
+      return endsWithName(unquoted);
     }
     return false;
   });
