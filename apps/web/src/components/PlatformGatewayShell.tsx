@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
   PLATFORM_AUTH_EXPIRED_EVENT,
+  PlatformAccountError,
   PlatformGatewayContext,
   confirmPlatformPasswordReset,
   fetchPlatformAccount,
@@ -330,6 +331,9 @@ export function AccountGateView({
         : await loginPlatformAccount({ email: cleanEmail, password });
       onAuthenticated(acc);
     } catch (err) {
+      if (needsSetup && err instanceof PlatformAccountError && err.code === 'admin_already_exists') {
+        setNeedsSetup(false);
+      }
       setError(platformAccountErrorMessage(err, isEn));
       setErrorField('form');
     } finally {
