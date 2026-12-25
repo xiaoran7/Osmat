@@ -10,6 +10,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import type { WireToolSchema } from '@osmat/protocol';
 import {
   acquireStdioConnection,
@@ -264,6 +265,8 @@ async function invokeOneShotStdioMcp(
 
     let stdoutBuf = '';
     let stderrTail = '';
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
     const pending = new Map<number, (msg: Record<string, unknown>) => void>();
 
     const cleanup = () => {
@@ -284,39 +287,71 @@ async function invokeOneShotStdioMcp(
     }, timeoutMs);
     timer.unref?.();
 
-    const sendFrame = (obj: Record<string, unknown>) => {
-      if (!child.stdin || child.stdin.destroyed) return;
-      child.stdin.write(`${JSON.stringify(obj)}\n`);
+    const sendFrame = (obj: Record<string, unknown>): boolean => {
+      if (!child.stdin || child.stdin.destroyed || !child.stdin.writable) {
+        finish({ ok: false, error: `Failed to write to MCP stdio server "${cfg.name}".` });
+        return false;
+      }
+      try {
+        child.stdin.write(`${JSON.stringify(obj)}\n`);
+        return true;
+      } catch (err) {
+        finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
+        return false;
+      }
     };
     const requestRpc = (id: number, rpcMethod: string, rpcParams: Record<string, unknown>): Promise<Record<string, unknown>> =>
       new Promise((res) => {
         pending.set(id, res);
-        sendFrame({ jsonrpc: '2.0', id, method: rpcMethod, params: rpcParams });
+        if (!sendFrame({ jsonrpc: '2.0', id, method: rpcMethod, params: rpcParams })) {
+          pending.delete(id);
+        }
       });
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutBuf += chunk.toString('utf8');
+    const dispatchStdoutLine = (line: string) => {
+      if (!line.startsWith('{')) return;
+      try {
+        const msg = JSON.parse(line);
+        if (isPlainRecord(msg) && typeof msg.id === 'number') {
+          const handler = pending.get(msg.id);
+          if (handler) {
+            pending.delete(msg.id);
+            handler(msg);
+          }
+        }
+      } catch { /* ignore log lines on stdout */ }
+    };
+    const consumeStdout = (text: string, flushRemainder: boolean) => {
+      if (text) stdoutBuf += text;
       let nl = stdoutBuf.indexOf('\n');
       while (nl !== -1) {
         const line = stdoutBuf.slice(0, nl).trim();
         stdoutBuf = stdoutBuf.slice(nl + 1);
-        if (line.startsWith('{')) {
-          try {
-            const msg = JSON.parse(line);
-            if (isPlainRecord(msg) && typeof msg.id === 'number') {
-              const handler = pending.get(msg.id);
-              if (handler) {
-                pending.delete(msg.id);
-                handler(msg);
-              }
-            }
-          } catch { /* ignore log lines on stdout */ }
-        }
+        dispatchStdoutLine(line);
         nl = stdoutBuf.indexOf('\n');
       }
-    });
+      if (flushRemainder && stdoutBuf.length > 0) {
+        const line = stdoutBuf.trim();
+        stdoutBuf = '';
+        dispatchStdoutLine(line);
+      }
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => consumeStdout(stdoutDecoder.write(chunk), false));
+    child.stdout?.on('end', () => consumeStdout(stdoutDecoder.end(), true));
     child.stderr?.on('data', (chunk: Buffer) => {
-      stderrTail = `${stderrTail}${chunk.toString('utf8')}`.slice(-2000);
+      const text = stderrDecoder.write(chunk);
+      if (text) stderrTail = `${stderrTail}${text}`.slice(-2000);
+    });
+    child.stderr?.on('end', () => {
+      const tail = stderrDecoder.end();
+      if (tail) stderrTail = `${stderrTail}${tail}`.slice(-2000);
+    });
+    child.stdin?.on('error', (err) => {
+      finish({ ok: false, error: `MCP stdio stdin error for "${cfg.name}": ${err.message}` });
+    });
+    child.stdout?.on('error', (err) => {
+      finish({ ok: false, error: `MCP stdio stdout error for "${cfg.name}": ${err.message}` });
     });
     child.once('error', (err) => finish({ ok: false, error: `Failed to spawn MCP server "${cfg.name}": ${err.message}` }));
     child.once('close', (code) => {
@@ -336,7 +371,7 @@ async function invokeOneShotStdioMcp(
           finish({ ok: false, error: formatMcpRpcError(initRes.error, 'MCP initialize failed') });
           return;
         }
-        sendFrame({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
+        if (!sendFrame({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })) return;
         const callRes = await requestRpc(2, method, params);
         finish(normalizeMcpCallResponse(callRes));
       } catch (err) {

@@ -7,6 +7,7 @@
  * Author: Tanner
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { killProcessTreeSafe } from './process-tree.js';
 
 export interface McpPoolServerConfig {
@@ -125,6 +126,8 @@ export class PooledStdioConnection {
   readonly child: ChildProcess;
   private stdoutBuf = '';
   private stderrTail = '';
+  private readonly stdoutDecoder = new StringDecoder('utf8');
+  private readonly stderrDecoder = new StringDecoder('utf8');
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -148,29 +151,19 @@ export class PooledStdioConnection {
     });
 
     this.child.stdout?.on('data', (chunk: Buffer) => {
-      this.stdoutBuf += chunk.toString('utf8');
-      let nl = this.stdoutBuf.indexOf('\n');
-      while (nl !== -1) {
-        const line = this.stdoutBuf.slice(0, nl).trim();
-        this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
-        if (line.startsWith('{')) {
-          try {
-            const msg = JSON.parse(line);
-            if (isPlainRecord(msg) && typeof msg.id === 'number') {
-              const handler = this.pending.get(msg.id);
-              if (handler) {
-                this.pending.delete(msg.id);
-                handler.resolve(msg);
-              }
-            }
-          } catch { /* ignore log lines on stdout */ }
-        }
-        nl = this.stdoutBuf.indexOf('\n');
-      }
+      this.consumeStdout(this.stdoutDecoder.write(chunk), false);
+    });
+    this.child.stdout?.on('end', () => {
+      this.consumeStdout(this.stdoutDecoder.end(), true);
     });
 
     this.child.stderr?.on('data', (chunk: Buffer) => {
-      this.stderrTail = `${this.stderrTail}${chunk.toString('utf8')}`.slice(-2000);
+      const text = this.stderrDecoder.write(chunk);
+      if (text) this.stderrTail = `${this.stderrTail}${text}`.slice(-2000);
+    });
+    this.child.stderr?.on('end', () => {
+      const tail = this.stderrDecoder.end();
+      if (tail) this.stderrTail = `${this.stderrTail}${tail}`.slice(-2000);
     });
     this.child.stdin?.on('error', (err) => {
       this.failAndEvict(`MCP stdio stdin error for "${this.serverName}": ${err.message}`);
@@ -189,6 +182,36 @@ export class PooledStdioConnection {
     this.initPromise = this.runInitialize(cfg.timeoutMs ?? DEFAULT_INIT_TIMEOUT_MS);
     // Prevent unhandled rejection when all callers aborted before init failed.
     this.initPromise.catch(() => undefined);
+  }
+
+  private dispatchStdoutLine(line: string): void {
+    if (!line.startsWith('{')) return;
+    try {
+      const msg = JSON.parse(line);
+      if (isPlainRecord(msg) && typeof msg.id === 'number') {
+        const handler = this.pending.get(msg.id);
+        if (handler) {
+          this.pending.delete(msg.id);
+          handler.resolve(msg);
+        }
+      }
+    } catch { /* ignore log lines on stdout */ }
+  }
+
+  private consumeStdout(text: string, flushRemainder: boolean): void {
+    if (text) this.stdoutBuf += text;
+    let nl = this.stdoutBuf.indexOf('\n');
+    while (nl !== -1) {
+      const line = this.stdoutBuf.slice(0, nl).trim();
+      this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
+      this.dispatchStdoutLine(line);
+      nl = this.stdoutBuf.indexOf('\n');
+    }
+    if (flushRemainder && this.stdoutBuf.length > 0) {
+      const line = this.stdoutBuf.trim();
+      this.stdoutBuf = '';
+      this.dispatchStdoutLine(line);
+    }
   }
 
   isAlive(): boolean {
