@@ -7,7 +7,7 @@ import type {
   CompiledSystemPrompt, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
   FileCheckpointRecord, HarnessMode, MemoryMutationResult, MemoryTargetFile,
   ModelDescriptor, ModelStrengthProfile, NativeShizukuLiveStatus, NativeTermuxLiveStatus,
-  PersistentChatSession, ProductHostCapabilities, SessionTreeEntry, SkillCategory, SkillDocument,
+  PersistentChatSession, ProductHostCapabilities, SessionTreeEntry, SkillDocument,
   TerminalExecResult, TodoChecklistItem, WorkspaceDirectoryEntry,
 } from '@osmat/protocol';
 import type {
@@ -26,7 +26,7 @@ import {
 import {
   DEFAULT_PRODUCT_SETTINGS, compileStandalonePrompt, formatSessionMarkdown,
   getStandaloneMemoryStore, getStandaloneSkillsRegistry, mutateStandaloneMemory,
-  mutateStandaloneSkills, normalizeProductSettings, sanitizeSettingsForStorage,
+  normalizeProductSettings, sanitizeSettingsForStorage,
   saveStandaloneSessionTurn, sliceEntriesForBranch,
 } from './productSseClient';
 import {
@@ -394,10 +394,23 @@ export {
   selectProductWorkspace,
 } from './productWorkspaceApi';
 
+const captureApiScopeCheck = (extraCheck?: () => boolean): (() => boolean) => {
+  const scope = resolveBootstrapSwrScopeKey();
+  const epoch = getBootstrapSwrScopeEpoch();
+  const base = getStoredGatewayBaseUrl();
+  return () =>
+    resolveBootstrapSwrScopeKey() === scope &&
+    getBootstrapSwrScopeEpoch() === epoch &&
+    getStoredGatewayBaseUrl() === base &&
+    (!extraCheck || extraCheck());
+};
+
 export async function updateProductSettings(
   patch: ProductSettingsPatch,
   currentSettings?: ProductSettingsState,
+  isScopeCurrent?: () => boolean,
 ): Promise<{ ok: boolean; settings: ProductSettingsState; error?: string }> {
+  const canPersist = captureApiScopeCheck(isScopeCurrent);
   const base = currentSettings ?? normalizeProductSettings(null);
   const { clearUpstreamApiKey, clearAgentHubToken, clearAgentHubCookie, ...restPatch } = patch;
   const hasProfileUpdate =
@@ -458,7 +471,7 @@ export async function updateProductSettings(
     const res = await fetchJson(resolveHubApiUrl('/v1/product/settings'), jsonPost('PATCH', serverPayload));
     if (res.ok && res.data?.settings) {
       const synced = normalizeProductSettings(res.data.settings as Record<string, unknown>);
-      writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(synced));
+      if (canPersist()) writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(synced));
       return { ok: true, settings: synced };
     }
     return { ok: false, settings: base, error: String(res.data?.message ?? res.data?.error ?? '保存设置失败') };
@@ -478,13 +491,13 @@ export async function updateProductSettings(
         upstreamApiKey: '',
         agentHubToken: '',
       });
-      writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(synced));
+      if (canPersist()) writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(synced));
       return { ok: true, settings: synced };
     }
     return { ok: false, settings: base, error: String(res.data?.message ?? res.data?.error ?? '保存手机配置失败') };
   }
 
-  writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(nextLocal));
+  if (canPersist()) writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(nextLocal));
   return { ok: true, settings: nextLocal };
 }
 
@@ -513,6 +526,7 @@ export async function createProductSession(opts?: {
   strengthProfile?: ModelStrengthProfile; modelId?: string; harnessMode?: HarnessMode; executionPlane?: ExecutionPlane;
   allowedTools?: string[]; activeLeafId?: string | null; parentSessionId?: string; branchedFromEntryId?: string;
 }): Promise<PersistentChatSession> {
+  const canPersist = captureApiScopeCheck();
   const cfg = normalizeProductSettings(null);
   const sessionId = opts?.sessionId?.trim() || `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   const title = opts?.title?.trim() || '新建对话';
@@ -535,6 +549,7 @@ export async function createProductSession(opts?: {
       id: sessionId, title, modelId, effort, harnessMode, executionPlane, strengthProfile,
     }));
     if (res.ok && res.data?.session) {
+      if (!canPersist()) return mapAndroidRecordToSession(res.data.session as Record<string, unknown>, {});
       const overlay = patchAndroidSessionOverlay(sessionId, {
         title, workspacePath, agentId, ...(modelId ? { modelId } : {}), harnessMode, executionPlane, strengthProfile,
       });
@@ -557,7 +572,7 @@ export async function createProductSession(opts?: {
     ...(opts?.activeLeafId !== undefined ? { activeLeafId: opts.activeLeafId } : {}),
     ...(allowedTools.length > 0 ? { allowedTools } : {}),
   };
-  if (mode === 'browser-local') {
+  if (mode === 'browser-local' && canPersist()) {
     writeLocalJson(LS_PRODUCT_KEYS.sessions, [created, ...readLocalJson<PersistentChatSession[]>(LS_PRODUCT_KEYS.sessions, []).filter((s) => s.sessionId !== sessionId)]);
   }
   return created;
@@ -567,6 +582,7 @@ export async function updateProductSession(
   sessionId: string,
   patch: Partial<Pick<PersistentChatSession, 'title' | 'pinned' | 'archived' | 'workspacePath' | 'workspaceLabel' | 'agentId' | 'strengthProfile' | 'modelId' | 'effort' | 'harnessMode' | 'executionPlane' | 'todos' | 'activeLeafId' | 'allowedTools'>>,
 ): Promise<PersistentChatSession | null> {
+  const canPersist = captureApiScopeCheck();
   const mode = getActiveConnectionInfo().mode;
   if (mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), jsonPost('PATCH', patch));
@@ -574,7 +590,7 @@ export async function updateProductSession(
   }
   if (mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), jsonPost('PATCH', patch));
-    if (!res.ok || !res.data?.session) return null;
+    if (!res.ok || !res.data?.session || !canPersist()) return null;
     const { activeLeafId, ...overlayPatch } = patch;
     const overlay = Object.keys(overlayPatch).length > 0 ? patchAndroidSessionOverlay(sessionId, overlayPatch)
       : readLocalJson<Record<string, AndroidSessionOverlay>>(LS_PRODUCT_KEYS.androidOverlay, {});
@@ -591,17 +607,19 @@ export async function updateProductSession(
 }
 
 export async function deleteProductSession(sessionId: string): Promise<boolean> {
+  const canPersist = captureApiScopeCheck();
   const mode = getActiveConnectionInfo().mode;
   if (mode === 'server-hub' || mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), { method: 'DELETE' });
-    if (res.ok && mode === 'android-standalone') removeAndroidSessionOverlay(sessionId);
+    if (res.ok && mode === 'android-standalone' && canPersist()) removeAndroidSessionOverlay(sessionId);
     return res.ok;
   }
   writeLocalJson(LS_PRODUCT_KEYS.sessions, readLocalJson<PersistentChatSession[]>(LS_PRODUCT_KEYS.sessions, []).filter((s) => s.sessionId !== sessionId));
   return true;
 }
 
-export async function branchProductSession(sessionId: string, entryId: string, fallbackSource?: PersistentChatSession | null): Promise<PersistentChatSession | null> {
+export async function branchProductSession(sessionId: string, entryId: string, fallbackSource?: PersistentChatSession | null, isScopeCurrent?: () => boolean): Promise<PersistentChatSession | null> {
+  const canPersist = captureApiScopeCheck(isScopeCurrent);
   const mode = getActiveConnectionInfo().mode;
   if (mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}/branch`), jsonPost('POST', { entryId }));
@@ -610,12 +628,15 @@ export async function branchProductSession(sessionId: string, entryId: string, f
   if (mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}/branch`), jsonPost('POST', { entryId }));
     if (res.ok && res.data?.session) {
+      if (!canPersist()) return null;
       const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, readLocalJson(LS_PRODUCT_KEYS.androidOverlay, {}));
       syncAndroidSessionOverlay(mapped);
       return mapped;
     }
   }
+  if (!canPersist()) return null;
   const src = fallbackSource ?? (await fetchProductSession(sessionId));
+  if (!canPersist()) return null;
   const sliced = src ? sliceEntriesForBranch(src.entries, entryId) : null;
   if (!src || !sliced) return null;
   const resolvedEntryId = entryId?.trim() || sliced.at(-1)?.id;
@@ -629,6 +650,7 @@ export async function branchProductSession(sessionId: string, entryId: string, f
     ...(resolvedEntryId ? { branchedFromEntryId: resolvedEntryId, activeLeafId: resolvedEntryId } : {}),
     ...(src.allowedTools && src.allowedTools.length > 0 ? { allowedTools: [...src.allowedTools] } : {}),
   });
+  if (!canPersist()) return null;
   return persistLocalSessionTurn(created.sessionId, sliced, src.todos) ?? {
     ...created,
     entries: sliced,
@@ -683,34 +705,13 @@ export async function mutateProductMemory(params: {
   return result;
 }
 
-export async function loadSkillForEdit(skill: SkillDocument, signal: AbortSignal): Promise<SkillDocument | null> {
-  if (skill.content?.trim()) return skill;
-  if (getActiveConnectionInfo().mode !== 'server-hub') return null;
-  const res = await fetchJson(resolveHubApiUrl('/v1/skills'), { signal }, 8_000);
-  if (!res.ok || signal.aborted || !Array.isArray(res.data?.skills)) return null;
-  return (res.data.skills as SkillDocument[]).find(item =>
-    item?.id === skill.id && !item.builtin && typeof item.content === 'string' && item.content.trim()) ?? null;
-}
-
-async function sendHubSkillMutation(path: string, init: RequestInit): Promise<{ ok: boolean; skills: SkillDocument[]; error?: string } | null> {
-  const mode = getActiveConnectionInfo().mode;
-  if (mode !== 'server-hub' && mode !== 'android-standalone') return null;
-  const res = await fetchJson(resolveHubApiUrl(path), init);
-  if (!res.data || !Array.isArray(res.data.skills)) {
-    if (mode !== 'server-hub') return null;
-    return { ok: false, error: '技能更新失败，请检查服务连接', skills: [] };
-  }
-  return { ok: res.ok && res.data.ok === true, skills: res.data.skills as SkillDocument[], ...(typeof res.data.error === 'string' ? { error: res.data.error } : {}) };
-}
-
-export const toggleProductSkill = async (id: string, enabled: boolean) =>
-  (await sendHubSkillMutation(`/v1/skills/${encodeURIComponent(id)}`, jsonPost('PATCH', { enabled }))) ?? (await mutateStandaloneSkills({ kind: 'toggle', id, enabled }));
-export const createProductSkill = async (input: { name: string; category: SkillCategory; summary: string; content: string; autoLoad?: boolean }) =>
-  (await sendHubSkillMutation('/v1/skills', jsonPost('POST', input))) ?? (await mutateStandaloneSkills({ kind: 'create', input }));
-export const patchProductSkill = async (id: string, patch: Partial<SkillDocument>) =>
-  (await sendHubSkillMutation(`/v1/skills/${encodeURIComponent(id)}`, jsonPost('PATCH', patch))) ?? (await mutateStandaloneSkills({ kind: 'patch', id, patch }));
-export const deleteProductSkill = async (id: string) =>
-  (await sendHubSkillMutation(`/v1/skills/${encodeURIComponent(id)}`, { method: 'DELETE' })) ?? (await mutateStandaloneSkills({ kind: 'delete', id }));
+export {
+  createProductSkill,
+  deleteProductSkill,
+  loadSkillForEdit,
+  patchProductSkill,
+  toggleProductSkill,
+} from './productSkillsApi';
 
 export async function compileProductPrompt(params: {
   sessionId?: string; activeLeafId?: string | null; modelId: string; strengthProfile?: ModelStrengthProfile; workspacePath?: string;

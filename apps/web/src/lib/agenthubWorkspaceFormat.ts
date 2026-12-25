@@ -374,18 +374,13 @@ export function formatAgentHubBannerError(rawError: string, isEn = false): Forma
     };
   }
   if (
-    lower.includes('unreachable') ||
-    lower.includes('fetch failed') ||
-    lower.includes('econnrefused') ||
-    lower.includes('enotfound') ||
-    lower.includes('network')
+    /(?:^|\D)408(?:\D|$)/.test(lower) ||
+    lower.includes('request_timeout') ||
+    detail.includes('请求超时') ||
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('abort')
   ) {
-    return {
-      summary: isEn ? `${brand} Gateway unreachable · retrying…` : `${brand} 网关暂时不可达，正在后台重试`,
-      detail,
-    };
-  }
-  if (lower.includes('timeout') || lower.includes('timed out') || lower.includes('abort')) {
     return {
       summary: isEn ? `${brand} Gateway timed out · retrying…` : `${brand} 网关连接超时，正在后台重试`,
       detail,
@@ -394,6 +389,23 @@ export function formatAgentHubBannerError(rawError: string, isEn = false): Forma
   if (lower.includes('http 5') || lower.includes('http_5') || lower.includes('502') || lower.includes('503') || lower.includes('504')) {
     return {
       summary: isEn ? `${brand} Gateway temporarily unavailable` : `${brand} 网关暂时异常，正在后台重试`,
+      detail,
+    };
+  }
+  if (
+    lower.includes('unreachable') ||
+    lower.includes('fetch failed') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('load failed') ||
+    lower.includes('networkerror') ||
+    lower.includes('econnrefused') ||
+    lower.includes('enotfound') ||
+    lower.includes('network') ||
+    detail.includes('网络连接失败') ||
+    detail.includes('网关离线')
+  ) {
+    return {
+      summary: isEn ? `${brand} Gateway unreachable · retrying…` : `${brand} 网关暂时不可达，正在后台重试`,
       detail,
     };
   }

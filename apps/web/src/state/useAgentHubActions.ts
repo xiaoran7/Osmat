@@ -5,7 +5,7 @@
  * - Never resurrects already-resolved approvals on HTTP command error.
  * Author: Tanner
  */
-import { useCallback, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import {
   dispatchRemoteCommand,
   makeClientCmdId,
@@ -14,10 +14,9 @@ import {
   type RemotePendingQuestion,
   type RemoteRunnerInfo,
   type RemoteSessionInfo,
-  type RemoteTranscriptItem,
 } from '../lib/agenthubRemoteClient';
-import { releaseSessionControl, takeOverIdleCodex, type ControlProgress } from '../lib/codexTakeover';
-import { applyConfirmedControlToSessions, resolveControlPhaseAfterCancel } from '../lib/codexControlView';
+import { releaseSessionControl, takeOverIdleCodex, type ConfirmedControlSession, type ControlProgress } from '../lib/codexTakeover';
+import { commitConfirmedControl, migrateNativeWriterBusyPrompts, resolveControlPhaseAfterCancel } from '../lib/codexControlView';
 import {
   applyAcceptedTurnStartToSessions,
   applyDispatchOutcomeToOptimisticPrompt,
@@ -50,87 +49,38 @@ import { resolveWireWorkspaceId } from '../lib/agenthubSessionTree';
 import { findRemoteModel, resolveRemoteAgentModelOptions, resolveRemoteEffort } from '../lib/agenthubWorkspaceFormat';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { rememberSentImages } from './remotePromptImages';
-import type { createIdempotencyGuard } from '../utils/experienceContinuity';
-import type { createTimerBag } from './ephemeralStores';
 import {
-  applyBindingUpdatesToSessions, approvalAttemptKey, clearApprovalCommandAttempts, questionAttemptKey, rememberApprovalCommandAttempt, removeApproval, removeQuestion, remoteUserKey,
+  applyBindingUpdatesToSessions, approvalAttemptKey, clearApprovalCommandAttempts, clearQuestionCommandAttempts,
+  questionAttemptKey, rememberApprovalCommandAttempt, rememberQuestionCommandAttempt, removeApproval, removeQuestion, remoteUserKey,
   transitionControlFsm,
-  type AgentHubControlPhase,
-  type GlobalRemoteApproval,
-  type GlobalRemoteQuestion,
   type OptimisticRemotePrompt,
 } from './agentHubFsm';
-import { DEFAULT_PERMISSION, remotePermissionSettings, type ComposerPermission } from '../lib/composerPermissions';
+import { DEFAULT_PERMISSION, remotePermissionSettings } from '../lib/composerPermissions';
 import { isLaunchWorkspaceOversized, REMOTE_PAYLOAD_TOO_LARGE_ZH } from '../lib/composerSubmitPreflight';
 import { rememberedFolderLaunch, rememberRemoteSession } from './useRemoteComposerPreferences';
-import { buildSessionDraftScopeKey, type DraftScopeIdentity } from './useSharedDraft';
+import { buildSessionDraftScopeKey } from './useSharedDraft';
 import {
   clearAllQuestionDrafts, deleteQuestionDraft, getOrCreateQuestionCmdId, settleQuestionDispatch,
   type QuestionAnswerOutcome,
 } from './questionDraftStore';
+import type {
+  ActiveRemoteTarget,
+  LaunchWorkspaceOptions,
+  SendRemotePromptOptions,
+  UseAgentHubActionsParams,
+} from './agentHubActionTypes';
 
 export { canApplyTurnStart };
-
-export interface ActiveRemoteTarget {
-  runnerId: string;
-  hubSessionId: string;
-}
+export type {
+  ActiveRemoteTarget,
+  LaunchWorkspaceOptions,
+  SendRemotePromptOptions,
+  UseAgentHubActionsParams,
+};
 
 interface PendingCommand extends ActiveRemoteTarget {
   startId?: string;
   request: ReturnType<typeof dispatchRemoteCommand>;
-}
-
-export interface LaunchWorkspaceOptions {
-  agentType?: string;
-  initialPrompt?: string;
-  onOpen?: (runnerId: string, hubSessionId: string) => void;
-  onPromptDispatched?: () => void;
-  attachments?: SendRemotePromptOptions['attachments'];
-  model?: string;
-  effort?: string;
-  permissionMode?: ComposerPermission;
-}
-
-export interface SendRemotePromptOptions {
-  acquireControl?: boolean;
-  expectedTurnId?: string;
-  permissionMode?: ComposerPermission;
-  model?: string;
-  effort?: string;
-  attachments?: Array<{
-    name: string;
-    media_type: string;
-    encoding: 'base64' | 'utf8';
-    data: string;
-  }>;
-  replaceOptimisticId?: string;
-}
-
-export interface UseAgentHubActionsParams {
-  runners: RemoteRunnerInfo[];
-  sessionsRef: MutableRefObject<RemoteSessionInfo[]>;
-  navigationEpochRef: MutableRefObject<number>;
-  connectionEpochRef?: MutableRefObject<number>;
-  activeTargetRef?: MutableRefObject<ActiveRemoteTarget | null>;
-  activeSession: RemoteSessionInfo | null;
-  activeRunner: RemoteRunnerInfo | null;
-  canonicalItems: readonly RemoteTranscriptItem[];
-  optimisticPrompts: OptimisticRemotePrompt[];
-  setOptimisticPrompts: Dispatch<SetStateAction<OptimisticRemotePrompt[]>>;
-  setSessions: Dispatch<SetStateAction<RemoteSessionInfo[]>>;
-  setActiveTarget: Dispatch<SetStateAction<ActiveRemoteTarget | null>>;
-  setControlPhase: Dispatch<SetStateAction<AgentHubControlPhase>>;
-  setGlobalApprovals: Dispatch<SetStateAction<Record<string, GlobalRemoteApproval>>>;
-  setGlobalQuestions: Dispatch<SetStateAction<Record<string, GlobalRemoteQuestion>>>;
-  refreshSnapshot: (opts?: { silent?: boolean; forceHello?: boolean }) => Promise<void>;
-  refreshActiveHistory: (forceFull?: boolean, opts?: { background?: boolean }) => Promise<void>;
-  idempotencyRef: MutableRefObject<ReturnType<typeof createIdempotencyGuard>>;
-  timersRef: MutableRefObject<Pick<ReturnType<typeof createTimerBag>, 'schedule' | 'clearAll'>>;
-  onToastRef: MutableRefObject<(message: string) => void>;
-  migrateAttachments?: (fromTarget: ActiveRemoteTarget, toTarget: ActiveRemoteTarget) => void;
-  draftScope?: DraftScopeIdentity;
-  fallbackOsmatModels?: ReadonlyArray<{ id: string; displayName?: string; supportedEfforts?: ReadonlyArray<string> }>;
 }
 
 export function useAgentHubActions(params: UseAgentHubActionsParams) {
@@ -164,6 +114,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     sendingPromptSessionsRef.current.clear();
     approvalCmdIdsRef.current.clear();
     clearApprovalCommandAttempts();
+    clearQuestionCommandAttempts();
     clearAllQuestionDrafts();
     if (candidateCmdIdsRef.current.size > 0) {
       sessionsRef.current = prunePendingCandidateSessions(sessionsRef.current, candidateCmdIdsRef.current);
@@ -404,20 +355,22 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     const { runnerId, hubSessionId } = activeSession;
     setControlPhase(p => transitionControlFsm(p, { type: mode === 'release' ? 'BEGIN_RELEASE' : 'BEGIN_ACQUIRE' }));
     try {
-      const { confirmedAt, ...confirmed } = mode === 'release'
-        ? await releaseSessionControl(activeSession, signal, progress)
+      const applyControl = (item: ConfirmedControlSession) => commitConfirmedControl(sessionsRef, setSessions, runnerId, item);
+      const result = mode === 'release'
+        ? await releaseSessionControl(activeSession, signal, progress, item => {
+            if (epoch === navigationEpochRef.current && !signal.aborted) applyControl(item);
+          })
         : await takeOverIdleCodex(activeSession, signal, progress, activeRunner.localDirect);
       signal.throwIfAborted();
       if (epoch !== navigationEpochRef.current) return;
-      const ownerId = confirmed.hubSessionId;
-      sessionsRef.current = applyConfirmedControlToSessions(sessionsRef.current, runnerId, confirmed, confirmedAt);
-      setSessions(prev => applyConfirmedControlToSessions(prev, runnerId, confirmed, confirmedAt));
+      if (!applyControl(result)) {
+        setControlPhase(resolveControlPhaseAfterCancel(sessionsRef.current, runnerId, hubSessionId));
+        return;
+      }
+      const ownerId = result.hubSessionId;
       if (ownerId !== hubSessionId) {
-        // An idle sibling can already own this native thread. Keep cached transcript, unsent messages, drafts, and attachments.
         migrateRemoteHubIdentityState({ runnerId, fromHubSessionId: hubSessionId, toHubSessionId: ownerId, draftScope, flushDraft, migrateAttachments });
-        setOptimisticPrompts(prev => prev.map(item =>
-          item.runnerId === runnerId && item.hubSessionId === hubSessionId && item.status === 'failed' &&
-          item.errorCode === 'native_writer_busy' ? { ...item, hubSessionId: ownerId } : item));
+        setOptimisticPrompts(prev => migrateNativeWriterBusyPrompts(prev, runnerId, hubSessionId, ownerId));
       }
       setControlPhase(p => transitionControlFsm(p, { type: 'CMD_OK', action: mode }));
       return ownerId;
@@ -727,6 +680,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       if (!idempotencyRef.current.tryAcquire(guardKey)) return 'failed';
 
       const clientCmdId = getOrCreateQuestionCmdId(guardKey, answer, makeClientCmdId);
+      rememberQuestionCommandAttempt(clientCmdId, { runnerId: rid, hubSessionId: question.hubSessionId, questionId: question.questionId, hostGeneration: hostGen, turnId: question.turnId });
       setResolvingIds((prev) => new Set(prev).add(guardKey));
       const epoch = activeConnectionEpochRef.current;
       let succeeded = false;
