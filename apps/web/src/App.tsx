@@ -584,7 +584,10 @@ export function App() {
             >
               {agentHub.activeSession ? (
                 <div className={`osmat-stage-pane${showRemoteSession ? '' : ' is-cached-hidden'}`} inert={!showRemoteSession || undefined} aria-hidden={!showRemoteSession}>
-                  <LazyStageSlot scope="agenthub-stage" locale={prefs.locale} loadingLabel={msg.lazyLoadingSession} onDismiss={agentHub.clearRemoteTarget}>
+                  <LazyStageSlot
+                    scope="agenthub-stage" locale={prefs.locale} loadingLabel={msg.lazyLoadingSession} onDismiss={agentHub.clearRemoteTarget}
+                    resetKey={`${agentHub.activeSession.runnerId}:${agentHub.activeSession.hubSessionId}`}
+                  >
                     <AgentHubMainStage
                       key={`${agentHub.activeSession.runnerId}:${agentHub.activeSession.hubSessionId}`}
                       stageVisible={showRemoteSession && !store.settingsOpen}

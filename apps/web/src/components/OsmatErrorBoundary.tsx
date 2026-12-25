@@ -36,6 +36,7 @@ export interface OsmatErrorBoundaryProps {
   onDismiss?: () => void;
   dismissLabel?: string;
   variant?: ErrorBoundaryVariant;
+  resetKey?: string | number | null;
 }
 
 export interface OsmatErrorBoundaryState {
@@ -103,6 +104,13 @@ export class OsmatErrorBoundary extends Component<OsmatErrorBoundaryProps, Osmat
           autoRetryCount: prev.autoRetryCount + 1,
         }));
       }, 220);
+    }
+  }
+
+  override componentDidUpdate(prevProps: OsmatErrorBoundaryProps): void {
+    if ((this.state.hasError || this.state.autoRetryCount > 0) && prevProps.resetKey !== this.props.resetKey) {
+      this.clearTimers();
+      this.setState({ ...INITIAL_STATE });
     }
   }
 

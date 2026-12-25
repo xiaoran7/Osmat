@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复远端会话舞台错误边界跨会话锁死问题：为 `OsmatErrorBoundary` 新增可选 `resetKey` 属性并在 `componentDidUpdate` 中检测会话切换以清理 220ms 重试定时器与重置错误态，经 `LazyStageSlot` 透传并在 `App.tsx` 的 `agenthub-stage` 槽位绑定 `${runnerId}:${hubSessionId}`，同时补充跨会话恢复与倒计时清理 Vitest 回归测试（`apps/web/test/lazy-stage-slot-recovery.test.ts`）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
