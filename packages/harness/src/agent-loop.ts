@@ -34,6 +34,7 @@ import {
   rehydratePriorReadState,
   resolveEffectiveLeafId,
   resolvePermissionPolicy,
+  resolveUserTextForWire,
   seedPriorMessages,
 } from './agent-loop-helpers.js';
 import {
@@ -184,7 +185,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   };
 
   const allowImages = !decision.enabledGuards.includes('multimodal-context-firewall');
-  const validUserImages = images?.length && allowImages ? images : undefined;
+  const hasUserImages = Boolean(images?.length);
+  const validUserImages = hasUserImages && allowImages ? images : undefined;
   const currentPrompt = appendEntry({ kind: 'user', title: 'User Prompt', content: prompt, ...(validUserImages ? { images: validUserImages } : {}) });
   appendEntry({
     kind: 'system_delta',
@@ -193,11 +195,12 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     content: `Activated ${decision.resolvedMode} with ${activeTools.length} tools (prefix=${activePrompt.stablePrefixHash}).`,
   });
 
+  const basePromptContent = resolveUserTextForWire(prompt, hasUserImages, allowImages);
   const wirePromptContent = options.coordinationContext?.trim()
-    ? `${prompt}\n\n${options.coordinationContext.trim()}`
-    : prompt;
+    ? `${basePromptContent}\n\n${options.coordinationContext.trim()}`
+    : basePromptContent;
   const messages: WireConversationMessage[] = [
-    ...seedPriorMessages(options.priorEntries, options.activeLeafId),
+    ...seedPriorMessages(options.priorEntries, options.activeLeafId, allowImages),
     { role: 'user', content: wirePromptContent, ...(validUserImages ? { images: validUserImages } : {}) },
   ];
   const totalUsage: WireTokenUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
@@ -276,7 +279,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       toolName: call.name,
       content,
       isError,
-      ...(toolImages && toolImages.length > 0 ? { images: toolImages } : {}),
+      ...(allowImages && toolImages && toolImages.length > 0 ? { images: toolImages } : {}),
     });
   };
 
@@ -304,13 +307,16 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   };
 
   const injectSteerMessages = (turn: number, cleaned: WireUserMessage[]): void => {
+    const appliedTexts: string[] = [];
     for (const message of cleaned) {
-      const { content } = message;
-      const attachment = allowImages && message.images?.length ? { images: message.images } : {};
+      const hasImages = Boolean(message.images?.length);
+      const content = resolveUserTextForWire(message.content, hasImages, allowImages);
+      const attachment = allowImages && hasImages ? { images: message.images } : {};
       appendEntry({ kind: 'user', title: 'Live Steer Instruction', content, ...attachment });
       messages.push({ role: 'user', content, ...attachment });
+      appliedTexts.push(content);
     }
-    onLoopEvent?.({ type: 'steer_applied', sessionId, turn, messages: cleaned.map(message => message.content) });
+    onLoopEvent?.({ type: 'steer_applied', sessionId, turn, messages: appliedTexts });
   };
 
   const drainCleanSteers = () => (hostHandlers.drainSteerMessages?.() ?? []).filter(message => Boolean(message.content.trim()) || (allowImages && Boolean(message.images?.length)));

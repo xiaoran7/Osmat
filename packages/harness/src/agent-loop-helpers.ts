@@ -193,6 +193,12 @@ export function resolveEffectiveLeafId(
   return trimmed.length > 0 ? trimmed : null;
 }
 
+export const IMAGE_OMITTED_PLACEHOLDER = '[Image omitted: model does not support image input]';
+
+export function resolveUserTextForWire(content: string, hasImages: boolean, allowImages: boolean): string {
+  return !allowImages && hasImages && content.trim().length === 0 ? IMAGE_OMITTED_PLACEHOLDER : content;
+}
+
 /**
  * Reconstructs lossless multi-turn history from persisted `SessionTreeEntry[]`,
  * keeping `user` (with images), `assistant` (with `thinkingSignature` & `toolCalls`),
@@ -201,14 +207,19 @@ export function resolveEffectiveLeafId(
 export function seedPriorMessages(
   priorEntries?: SessionTreeEntry[],
   activeLeafId?: string | null,
+  allowImages = true,
 ): WireConversationMessage[] {
   if (!priorEntries || priorEntries.length === 0) return [];
   const leafId = resolveEffectiveLeafId(priorEntries, activeLeafId);
   if (leafId === null) return [];
-  return messagesFromProjection(projectSessionBranch(priorEntries, leafId).activeEntries);
+  return messagesFromProjection(projectSessionBranch(priorEntries, leafId).activeEntries, true, allowImages);
 }
 
-export function messagesFromProjection(activeEntries: SessionTreeEntry[], ensureLeadingUser = true): WireConversationMessage[] {
+export function messagesFromProjection(
+  activeEntries: SessionTreeEntry[],
+  ensureLeadingUser = true,
+  allowImages = true,
+): WireConversationMessage[] {
   const seeded: WireConversationMessage[] = [];
   let pendingCallIds = new Map<string, string>(); // callId -> toolName
 
@@ -274,7 +285,7 @@ export function messagesFromProjection(activeEntries: SessionTreeEntry[], ensure
           toolName: entry.toolName || expectedName,
           content: entry.content ?? '',
           isError: entry.isError ?? entry.toolStatus === 'failed',
-          ...(entry.images && entry.images.length > 0 ? { images: entry.images } : {}),
+          ...(allowImages && entry.images && entry.images.length > 0 ? { images: entry.images } : {}),
         });
       }
       continue;
@@ -286,12 +297,13 @@ export function messagesFromProjection(activeEntries: SessionTreeEntry[], ensure
 
     // Preserve guard user nudges as well so Anthropic signed-thinking assistant turns never merge adjacently.
     if (entry.kind === 'user') {
-      if (!entry.content && !(entry.images && entry.images.length > 0)) continue;
+      const hasImages = Boolean(entry.images && entry.images.length > 0);
+      if (!entry.content && !hasImages) continue;
       flushDanglingToolCalls();
       seeded.push({
         role: 'user',
-        content: entry.content ?? '',
-        ...(entry.images && entry.images.length > 0 ? { images: entry.images } : {}),
+        content: resolveUserTextForWire(entry.content ?? '', hasImages, allowImages),
+        ...(allowImages && hasImages ? { images: entry.images } : {}),
       });
       continue;
     }

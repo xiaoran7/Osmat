@@ -631,4 +631,66 @@ describe('@osmat/plugins Gemini thoughtSignature, multimodal batching & Anthropi
       { type: 'tool_use', id: 'toolu_2', name: 'read_file', input: { path: 'b.ts' } },
     ]);
   });
+
+  it('strips user and tool_result images across all four wire builders for explicit text-only models and preserves them for vision or modalitiesUnknown', () => {
+    const img = { mediaType: 'image/png' as const, dataBase64: 'iVBORw0KGgo=', name: 'screen.png' };
+    const messages: WireTurnRequest['messages'] = [
+      { role: 'user', content: '', images: [img] },
+      { role: 'assistant', content: 'Checking', toolCalls: [{ id: 'tc_1', name: 'phone_screen_observe', input: {}, inputJson: '{}' }] },
+      { role: 'tool_result', toolCallId: 'tc_1', toolName: 'phone_screen_observe', content: 'ok', images: [img] },
+      { role: 'user', content: 'Follow up', images: [img] },
+    ];
+    const textOnlyModel: ModelDescriptor = {
+      ...OPENAI_MODEL,
+      id: 'deepseek-chat',
+      modalities: { input: ['text'], output: ['text'] },
+      modalitiesUnknown: false,
+    };
+    const unknownModalityModel: ModelDescriptor = { ...textOnlyModel, modalitiesUnknown: true };
+
+    const makeReq = (model: ModelDescriptor): WireTurnRequest => ({
+      endpointBase: 'https://example.invalid/v1',
+      apiKey: 'k',
+      sessionId: 's_strip',
+      model,
+      systemBlocks: ['sys'],
+      tools: [],
+      messages,
+    });
+
+    // 1. Explicit text-only model: zero image blocks across all 4 protocols + non-empty placeholder for image-only user turn
+    const anthropicTextOnly = buildAnthropicMessagesBody(makeReq(textOnlyModel));
+    const responsesTextOnly = buildOpenAiResponsesBody(makeReq(textOnlyModel));
+    const completionsTextOnly = buildOpenAiCompletionsBody(makeReq(textOnlyModel));
+    const geminiTextOnly = buildGeminiGenerateContentBody(makeReq(textOnlyModel));
+
+    expect(JSON.stringify(anthropicTextOnly)).not.toContain('"type":"image"');
+    expect(JSON.stringify(responsesTextOnly)).not.toContain('input_image');
+    expect(JSON.stringify(responsesTextOnly)).not.toContain('[Visual output from tool');
+    expect(JSON.stringify(completionsTextOnly)).not.toContain('image_url');
+    expect(JSON.stringify(completionsTextOnly)).not.toContain('[Visual output from tool');
+    expect(JSON.stringify(geminiTextOnly)).not.toContain('inlineData');
+    expect(JSON.stringify(geminiTextOnly)).not.toContain('[Visual output from tool');
+
+    const anthMsgs = anthropicTextOnly.messages as Array<{ role: string; content: string | Array<Record<string, unknown>> }>;
+    expect(typeof anthMsgs[0]!.content === 'string' && anthMsgs[0]!.content.trim().length > 0).toBe(true);
+    const respInput = responsesTextOnly.input as Array<{ role?: string; content?: unknown }>;
+    expect(typeof respInput[0]!.content === 'string' && respInput[0]!.content.trim().length > 0).toBe(true);
+    const compMsgs = completionsTextOnly.messages as Array<{ role: string; content: unknown }>;
+    expect(typeof compMsgs[1]!.content === 'string' && compMsgs[1]!.content.trim().length > 0).toBe(true);
+    const gemContents = geminiTextOnly.contents as Array<{ role: string; parts: Array<{ text?: string }> }>;
+    expect((gemContents[0]!.parts[0]!.text ?? '').trim().length).toBeGreaterThan(0);
+
+    // 2. modalitiesUnknown: true preserves all image payloads across all 4 protocols
+    expect(JSON.stringify(buildAnthropicMessagesBody(makeReq(unknownModalityModel)))).toContain('"type":"image"');
+    expect(JSON.stringify(buildOpenAiResponsesBody(makeReq(unknownModalityModel)))).toContain('input_image');
+    expect(JSON.stringify(buildOpenAiCompletionsBody(makeReq(unknownModalityModel)))).toContain('image_url');
+    expect(JSON.stringify(buildGeminiGenerateContentBody(makeReq(unknownModalityModel)))).toContain('inlineData');
+
+    // 3. Vision-capable models preserve all image payloads unchanged
+    expect(JSON.stringify(buildAnthropicMessagesBody(makeReq(CLAUDE_MODEL)))).toContain('"type":"image"');
+    expect(JSON.stringify(buildOpenAiResponsesBody(makeReq(OPENAI_MODEL)))).toContain('input_image');
+    expect(JSON.stringify(buildOpenAiCompletionsBody(makeReq(OPENAI_MODEL)))).toContain('image_url');
+    expect(JSON.stringify(buildGeminiGenerateContentBody(makeReq(GEMINI_MODEL)))).toContain('inlineData');
+  });
 });

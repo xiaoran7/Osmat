@@ -22,6 +22,8 @@ import {
   isGeminiEndpointBase,
   isOpenAiCompatEndpointBase,
   isOpenAiReasoningModel,
+  modelSupportsImageInput,
+  resolveWireUserText,
   supportsAnthropicExtendedThinking,
   supportsOpenAiReasoningContentField,
 } from './wire-protocol-helpers.js';
@@ -133,6 +135,7 @@ function toAnthropicBlocks(content: string | Array<Record<string, unknown>>): Ar
 
 function formatAnthropicMessages(
   messages: WireConversationMessage[],
+  allowImages = true,
 ): Array<Record<string, unknown>> {
   const rawToolIds: string[] = [];
   for (const msg of messages) {
@@ -166,7 +169,7 @@ function formatAnthropicMessages(
       const blocks: Array<Record<string, unknown>> = [];
       while (i < messages.length && messages[i]?.role === 'tool_result') {
         const tr = messages[i] as Extract<WireConversationMessage, { role: 'tool_result' }>;
-        const imgBlocks = toAnthropicImageBlocks(tr.images);
+        const imgBlocks = allowImages ? toAnthropicImageBlocks(tr.images) : [];
         blocks.push({
           type: 'tool_result',
           tool_use_id: normalizeToolId(tr.toolCallId),
@@ -180,14 +183,16 @@ function formatAnthropicMessages(
       }
       pushOrMerge('user', blocks);
     } else if (msg.role === 'user') {
-      const imgBlocks = toAnthropicImageBlocks(msg.images);
+      const hasImages = Boolean(msg.images?.length);
+      const imgBlocks = allowImages ? toAnthropicImageBlocks(msg.images) : [];
       if (imgBlocks.length > 0) {
         const userBlocks: Array<Record<string, unknown>> = [];
         if (msg.content.trim().length > 0) userBlocks.push({ type: 'text', text: msg.content });
         userBlocks.push(...imgBlocks);
         pushOrMerge('user', userBlocks);
-      } else if (msg.content.length > 0 || out.length === 0) {
-        pushOrMerge('user', msg.content);
+      } else {
+        const text = resolveWireUserText(msg.content, hasImages, allowImages);
+        if (text.length > 0 || out.length === 0) pushOrMerge('user', text);
       }
       i += 1;
     } else {
@@ -316,26 +321,28 @@ export function buildAnthropicMessagesBody(request: WireTurnRequest): Record<str
     stream: true,
     ...(enableThinking ? { thinking: { type: 'enabled', budget_tokens: budgetTokens } } : {}),
     ...(systemBlocks.length > 0 ? { system: systemBlocks } : {}),
-    messages: formatAnthropicMessages(request.messages),
+    messages: formatAnthropicMessages(request.messages, modelSupportsImageInput(request.model)),
     ...(tools.length > 0 ? { tools } : {}),
   };
 }
 
 export function buildOpenAiResponsesBody(request: WireTurnRequest): Record<string, unknown> {
+  const allowImages = modelSupportsImageInput(request.model);
   const input: Array<Record<string, unknown>> = [];
   let idx = 0;
   while (idx < request.messages.length) {
     const msg = request.messages[idx]!;
     if (msg.role === 'user') {
-      if (msg.images && msg.images.length > 0) {
+      const hasImages = Boolean(msg.images?.length);
+      if (allowImages && hasImages) {
         const parts: Array<Record<string, unknown>> = [];
         if (msg.content.length > 0) parts.push({ type: 'input_text', text: msg.content });
-        for (const img of msg.images) {
+        for (const img of msg.images!) {
           parts.push({ type: 'input_image', image_url: `data:${img.mediaType};base64,${img.dataBase64}` });
         }
         input.push({ role: 'user', content: parts });
       } else {
-        input.push({ role: 'user', content: msg.content });
+        input.push({ role: 'user', content: resolveWireUserText(msg.content, hasImages, allowImages) });
       }
       idx += 1;
     } else if (msg.role === 'assistant') {
@@ -354,7 +361,7 @@ export function buildOpenAiResponsesBody(request: WireTurnRequest): Record<strin
       while (idx < request.messages.length && request.messages[idx]?.role === 'tool_result') {
         const tr = request.messages[idx] as Extract<WireConversationMessage, { role: 'tool_result' }>;
         input.push({ type: 'function_call_output', call_id: tr.toolCallId, output: tr.content });
-        if (tr.images && tr.images.length > 0) {
+        if (allowImages && tr.images && tr.images.length > 0) {
           deferredVisualParts.push({ type: 'input_text', text: `[Visual output from tool ${tr.toolName}]` });
           for (const img of tr.images) {
             deferredVisualParts.push({
@@ -396,6 +403,7 @@ export function buildOpenAiResponsesBody(request: WireTurnRequest): Record<strin
 }
 
 export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<string, unknown> {
+  const allowImages = modelSupportsImageInput(request.model);
   const messages: Array<Record<string, unknown>> = [];
   const systemContent = request.systemBlocks.filter(Boolean).join('\n\n');
   if (systemContent.length > 0) messages.push({ role: 'system', content: systemContent });
@@ -404,15 +412,16 @@ export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<str
   while (idx < request.messages.length) {
     const msg = request.messages[idx]!;
     if (msg.role === 'user') {
-      if (msg.images && msg.images.length > 0) {
+      const hasImages = Boolean(msg.images?.length);
+      if (allowImages && hasImages) {
         const parts: Array<Record<string, unknown>> = [];
         if (msg.content.length > 0) parts.push({ type: 'text', text: msg.content });
-        for (const img of msg.images) {
+        for (const img of msg.images!) {
           parts.push({ type: 'image_url', image_url: { url: `data:${img.mediaType};base64,${img.dataBase64}` } });
         }
         messages.push({ role: 'user', content: parts });
       } else {
-        messages.push({ role: 'user', content: msg.content });
+        messages.push({ role: 'user', content: resolveWireUserText(msg.content, hasImages, allowImages) });
       }
       idx += 1;
     } else if (msg.role === 'assistant') {
@@ -450,7 +459,7 @@ export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<str
       while (idx < request.messages.length && request.messages[idx]?.role === 'tool_result') {
         const tr = request.messages[idx] as Extract<WireConversationMessage, { role: 'tool_result' }>;
         messages.push({ role: 'tool', tool_call_id: tr.toolCallId, content: tr.content });
-        if (tr.images && tr.images.length > 0) {
+        if (allowImages && tr.images && tr.images.length > 0) {
           deferredVisualParts.push({ type: 'text', text: `[Visual output from tool ${tr.toolName}]` });
           for (const img of tr.images) {
             deferredVisualParts.push({

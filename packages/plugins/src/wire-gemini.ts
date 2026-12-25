@@ -6,7 +6,11 @@ import {
   type ProtocolParseOutcome,
   type SseParserContext,
 } from './wire-sse-parsers.js';
-import { forEachJsonSsePayload } from './wire-protocol-helpers.js';
+import {
+  forEachJsonSsePayload,
+  modelSupportsImageInput,
+  resolveWireUserText,
+} from './wire-protocol-helpers.js';
 
 /**
  * Native Google Gemini `/v1beta/models/{model}:streamGenerateContent?alt=sse` protocol adapter.
@@ -52,6 +56,7 @@ function toGeminiFunctionDeclarations(tools: WireToolSchema[]): Array<Record<str
 }
 
 export function buildGeminiGenerateContentBody(request: WireTurnRequest): Record<string, unknown> {
+  const allowImages = modelSupportsImageInput(request.model);
   const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>>; isFunctionResponse?: boolean }> = [];
   const pushOrMerge = (role: 'user' | 'model', parts: Array<Record<string, unknown>>, isFunctionResponse = false): void => {
     if (parts.length === 0) return;
@@ -67,10 +72,14 @@ export function buildGeminiGenerateContentBody(request: WireTurnRequest): Record
   while (idx < request.messages.length) {
     const msg = request.messages[idx]!;
     if (msg.role === 'user') {
+      const hasImages = Boolean(msg.images?.length);
+      const text = resolveWireUserText(msg.content, hasImages, allowImages);
       const parts: Array<Record<string, unknown>> = [];
-      if (msg.content.length > 0) parts.push({ text: msg.content });
-      for (const img of msg.images ?? []) {
-        parts.push({ inlineData: { mimeType: img.mediaType, data: img.dataBase64 } });
+      if (text.length > 0) parts.push({ text });
+      if (allowImages) {
+        for (const img of msg.images ?? []) {
+          parts.push({ inlineData: { mimeType: img.mediaType, data: img.dataBase64 } });
+        }
       }
       if (parts.length === 0) parts.push({ text: '' });
       pushOrMerge('user', parts, false);
@@ -127,7 +136,7 @@ export function buildGeminiGenerateContentBody(request: WireTurnRequest): Record
             response: tr.isError ? { error: tr.content } : { result: tr.content },
           },
         });
-        if (tr.images && tr.images.length > 0) {
+        if (allowImages && tr.images && tr.images.length > 0) {
           visualParts.push({ text: `[Visual output from tool ${tr.toolName}]` });
           for (const img of tr.images) {
             visualParts.push({ inlineData: { mimeType: img.mediaType, data: img.dataBase64 } });
