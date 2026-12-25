@@ -5,6 +5,10 @@
  * Author: Tanner
  */
 import { createContext, createElement, useContext, useMemo, type ReactNode } from 'react';
+import { AGENTHUB_PANEL_MESSAGES_EN, AGENTHUB_PANEL_MESSAGES_ZH } from './agentHubPanelMessages';
+import { COLLAB_WORKSPACE_MESSAGES_EN, COLLAB_WORKSPACE_MESSAGES_ZH } from './collabWorkspaceMessages';
+import { DEVICES_TERMINAL_MESSAGES_EN, DEVICES_TERMINAL_MESSAGES_ZH } from './devicesTerminalMessages';
+import { MAGPIE_MESSAGES_EN, MAGPIE_MESSAGES_ZH } from './magpieMessages';
 import { MODAL_MESSAGES_EN, MODAL_MESSAGES_ZH } from './modalMessages';
 
 export type OsmatLocale = 'zh' | 'en';
@@ -336,6 +340,10 @@ export const MESSAGES = {
     lazyLoadingCheckpoints: '正在加载检查点…',
     lazyLoadingSettings: '正在加载设置…',
     ...MODAL_MESSAGES_ZH,
+    ...COLLAB_WORKSPACE_MESSAGES_ZH,
+    ...DEVICES_TERMINAL_MESSAGES_ZH,
+    ...AGENTHUB_PANEL_MESSAGES_ZH,
+    ...MAGPIE_MESSAGES_ZH,
   },
   en: {
     // Shell & Sidebar
@@ -663,23 +671,34 @@ export const MESSAGES = {
     lazyLoadingCheckpoints: 'Loading checkpoints…',
     lazyLoadingSettings: 'Loading settings…',
     ...MODAL_MESSAGES_EN,
+    ...COLLAB_WORKSPACE_MESSAGES_EN,
+    ...DEVICES_TERMINAL_MESSAGES_EN,
+    ...AGENTHUB_PANEL_MESSAGES_EN,
+    ...MAGPIE_MESSAGES_EN,
   },
 } as const;
 
 export type MessageCatalog = (typeof MESSAGES)['zh'];
+export type OsmatMessageBundle = MessageCatalog;
 
-interface I18nContextValue {
+export function getMessages(locale: OsmatLocale): MessageCatalog {
+  return MESSAGES[locale] as MessageCatalog;
+}
+
+export interface I18nContextValue {
   locale: OsmatLocale;
   t: MessageCatalog;
+  m: MessageCatalog;
   setLocale: (next: OsmatLocale) => void;
 }
 
 const defaultI18n: I18nContextValue = {
   locale: 'zh',
   t: MESSAGES.zh,
+  m: MESSAGES.zh,
   setLocale: () => {},
 };
-const I18nContext = createContext(defaultI18n);
+export const I18nContext = createContext<I18nContextValue | null>(null);
 
 export function I18nProvider({
   locale = defaultI18n.locale,
@@ -691,10 +710,14 @@ export function I18nProvider({
   children: ReactNode;
 }) {
   const catalog = MESSAGES[locale] as MessageCatalog;
-  const value = useMemo(() => ({ locale, t: catalog, setLocale }), [locale, catalog, setLocale]);
+  const value = useMemo(() => ({ locale, t: catalog, m: catalog, setLocale }), [locale, catalog, setLocale]);
   return createElement(I18nContext.Provider, { value }, children);
 }
 
 export function useI18n(): I18nContextValue {
-  return useContext(I18nContext);
+  try {
+    return useContext(I18nContext) ?? defaultI18n;
+  } catch {
+    return defaultI18n;
+  }
 }

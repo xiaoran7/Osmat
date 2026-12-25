@@ -715,6 +715,7 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
           ttftMs,
           usage: outcome.usage,
           errorMessage: safeStreamError,
+          ...(firstDeltaMs !== undefined && outcome.streamError.startsWith('Unexpected EOF:') ? { streamInterrupted: true } : {}),
         };
       }
 
@@ -755,13 +756,16 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
         ? `Wire request aborted: ${safeDetail}`
         : `Wire network error (${protocol}): ${safeDetail}`;
       request.onEvent?.({ type: 'error', message: errorMessage });
-      return createErrorTurnResult(
+      const failed = createErrorTurnResult(
         protocol,
         request.model.id,
         request.model.provider,
         errorMessage,
         firstDeltaMs ?? 0,
       );
+      const interrupted = !request.signal?.aborted && firstDeltaMs !== undefined &&
+        (isTransientWireNetworkError(err) || /idle timeout|terminated/i.test(info.detail));
+      return interrupted ? { ...failed, streamInterrupted: true } : failed;
     }
   }
   return createErrorTurnResult(protocol, request.model.id, request.model.provider, 'Wire request failed after retries.');

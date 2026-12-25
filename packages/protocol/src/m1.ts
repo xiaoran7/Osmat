@@ -177,6 +177,8 @@ export interface WireTurnResult {
   ttftMs: number;
   usage: WireTokenUsage;
   errorMessage?: string;
+  /** The connection dropped after output started; `text` holds only what arrived. */
+  streamInterrupted?: boolean;
 }
 
 export type WireStreamFn = (request: WireTurnRequest) => Promise<WireTurnResult>;
