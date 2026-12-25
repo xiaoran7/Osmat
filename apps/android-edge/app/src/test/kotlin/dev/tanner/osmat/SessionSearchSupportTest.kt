@@ -268,6 +268,176 @@ class SessionSearchSupportTest {
         }
     }
 
+    @Test
+    fun extractSearchSnippetHandles256KbMessagesAndWhitespaceSpanningQueries() {
+        val family = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66"
+        val block = "tool output chunk $family 0123456789 abcdefghijklmnopqrstuvwxyz\n"
+        val half = block.repeat(2048) // ~140 KB
+
+        // 1. Middle match in >256 KB body
+        val midRaw = "${half}needle_mid_256k$half"
+        assertTrue(midRaw.length > 256 * 1024)
+        val midSnippet = SessionSearchSupport.extractSearchSnippet(midRaw, "NEEDLE_MID_256K", maxLen = 180)
+        assertTrue(midSnippet.length <= 180)
+        assertTrue(midSnippet.startsWith("…"))
+        assertTrue(midSnippet.endsWith("…"))
+        assertTrue(midSnippet.contains("needle_mid_256k"))
+        assertNoUnpairedSurrogates(midSnippet)
+        assertNoBrokenEmojiBoundaries(midSnippet)
+
+        // 2. Start match and end match in >256 KB body
+        val startSnippet = SessionSearchSupport.extractSearchSnippet("needle_start_256k $half$half", "needle_start_256k", maxLen = 180)
+        assertTrue(startSnippet.length <= 180)
+        assertFalse(startSnippet.startsWith("…"))
+        assertTrue(startSnippet.endsWith("…"))
+        assertTrue(startSnippet.startsWith("needle_start_256k"))
+        assertNoUnpairedSurrogates(startSnippet)
+        assertNoBrokenEmojiBoundaries(startSnippet)
+
+        val endSnippet = SessionSearchSupport.extractSearchSnippet("$half${half}needle_end_256k", "needle_end_256k", maxLen = 180)
+        assertTrue(endSnippet.length <= 180)
+        assertTrue(endSnippet.startsWith("…"))
+        assertFalse(endSnippet.endsWith("…"))
+        assertTrue(endSnippet.endsWith("needle_end_256k"))
+        assertNoUnpairedSurrogates(endSnippet)
+        assertNoBrokenEmojiBoundaries(endSnippet)
+
+        // 3. Unmatched query in >256 KB body returns prefix with trailing ellipsis only
+        val missSnippet = SessionSearchSupport.extractSearchSnippet("$half$half", "definitely_absent_token", maxLen = 180)
+        assertTrue(missSnippet.length <= 180)
+        assertFalse(missSnippet.startsWith("…"))
+        assertTrue(missSnippet.endsWith("…"))
+        assertNoUnpairedSurrogates(missSnippet)
+        assertNoBrokenEmojiBoundaries(missSnippet)
+
+        // 4. Multi-word query spanning mixed whitespace prefers first normalized match
+        val spaced256k = "${half}FIRST_HIT\n\t  marker   token$half SECOND_HIT marker token $half"
+        val spacedSnippet = SessionSearchSupport.extractSearchSnippet(spaced256k, "marker\n  token", maxLen = 180)
+        assertTrue(spacedSnippet.length <= 180)
+        assertTrue(spacedSnippet.startsWith("…"))
+        assertTrue(spacedSnippet.endsWith("…"))
+        assertTrue("Should match first normalized occurrence: $spacedSnippet", spacedSnippet.contains("FIRST_HIT marker token"))
+
+        // 5. Fallback to longest individual term when full multi-word phrase is absent
+        val fallbackRaw = "${half}longest_term_match$half"
+        val fallbackSnippet = SessionSearchSupport.extractSearchSnippet(fallbackRaw, "tiny longest_term_match absent", maxLen = 180)
+        assertTrue(fallbackSnippet.length <= 180)
+        assertTrue(fallbackSnippet.contains("longest_term_match"))
+
+        // 6. Short body padded with abundant whitespace does not emit spurious ellipses
+        val paddedShort = " \n\t ".repeat(500) + "compact   value" + " \r\n ".repeat(500)
+        assertEquals("compact value", SessionSearchSupport.extractSearchSnippet(paddedShort, "compact value", maxLen = 180))
+    }
+
+    @Test
+    fun resolveSearchEntryIdMatchesProjectEntriesAcrossAllMessageKindsAndDuplicates() {
+        val baseTs = 1_760_000_000_000L
+        val messages = listOf(
+            SecureConfigStore.StoredSessionMessage(
+                role = "user",
+                content = "first user prompt",
+                timestampMs = baseTs,
+                entryId = "dup-id",
+            ),
+            SecureConfigStore.StoredSessionMessage(
+                role = "assistant",
+                content = "assistant reply with duplicate id and tool call",
+                timestampMs = baseTs + 1_000L,
+                entryId = "dup-id",
+                toolCalls = listOf(
+                    SecureConfigStore.StoredToolCall(id = "call-1", name = "shell", argumentsJson = "{}"),
+                    SecureConfigStore.StoredToolCall(id = "dup-id", name = "read", argumentsJson = "{}"),
+                ),
+            ),
+            SecureConfigStore.StoredSessionMessage(
+                role = "tool_result",
+                content = "paired tool output",
+                timestampMs = baseTs + 2_000L,
+                entryId = "tr-1",
+                toolCallId = "call-1",
+                toolName = "shell",
+            ),
+            SecureConfigStore.StoredSessionMessage(
+                role = "assistant",
+                content = "",
+                timestampMs = baseTs + 3_000L,
+                entryId = "tool-only-assistant",
+                toolCalls = listOf(
+                    SecureConfigStore.StoredToolCall(id = "call-2", name = "fetch", argumentsJson = "{}"),
+                    SecureConfigStore.StoredToolCall(id = "call-3", name = "write", argumentsJson = "{}"),
+                ),
+            ),
+            SecureConfigStore.StoredSessionMessage(
+                role = "tool",
+                content = "paired tool role output with colliding call id",
+                timestampMs = baseTs + 4_000L,
+                entryId = "dup-id",
+                toolCallId = "call-2",
+                toolName = "fetch",
+            ),
+            SecureConfigStore.StoredSessionMessage(
+                role = "tool_result",
+                content = "unpaired tool output",
+                timestampMs = baseTs + 5_000L,
+                entryId = "",
+                toolCallId = "unknown-call",
+                toolName = "misc",
+            ),
+            SecureConfigStore.StoredSessionMessage(
+                role = "assistant",
+                content = "",
+                thinkingBlocks = listOf(SecureConfigStore.StoredThinkingBlock(thinking = "hidden reasoning block")),
+                timestampMs = baseTs + 6_000L,
+                entryId = "think-only",
+                toolCalls = listOf(SecureConfigStore.StoredToolCall(id = "call-4", name = "grep", argumentsJson = "{}")),
+            ),
+            SecureConfigStore.StoredSessionMessage(
+                role = "compaction",
+                content = "checkpoint summary",
+                timestampMs = baseTs + 7_000L,
+                entryId = "dup-id",
+            ),
+            SecureConfigStore.StoredSessionMessage(
+                role = "system",
+                content = "custom non-projected role",
+                timestampMs = baseTs + 8_000L,
+                entryId = "",
+            ),
+            SecureConfigStore.StoredSessionMessage(
+                role = "user",
+                content = "trailing user message after target",
+                timestampMs = baseTs + 9_000L,
+                entryId = "tail-user",
+            ),
+        )
+        val record = SecureConfigStore.StoredSessionRecord(
+            id = "sess-parity",
+            title = "EntryId Parity Session",
+            updatedAt = baseTs + 9_000L,
+            messages = messages,
+        )
+
+        val refs = SessionStoreSupport.projectEntries(record)
+        for (idx in messages.indices) {
+            var fallbackRef: SessionStoreSupport.ProjectedEntryRef? = null
+            var nonToolRef: SessionStoreSupport.ProjectedEntryRef? = null
+            for (ref in refs) {
+                if (ref.messageIndex != idx) continue
+                if (fallbackRef == null) fallbackRef = ref
+                if (ref.kind != "tool_call") {
+                    nonToolRef = ref
+                    break
+                }
+            }
+            val expected = (nonToolRef ?: fallbackRef)?.entryId
+                ?: messages[idx].entryId.ifBlank { "${record.id}_msg_$idx" }
+            val actual = SessionStoreSupport.resolveSearchEntryId(record, idx)
+            assertEquals("Mismatch at message index $idx (role=${messages[idx].role})", expected, actual)
+        }
+        assertEquals(null, SessionStoreSupport.resolveSearchEntryId(record, -1))
+        assertEquals(null, SessionStoreSupport.resolveSearchEntryId(record, messages.size))
+    }
+
     private fun assertNoUnpairedSurrogates(text: String) {
         var i = 0
         while (i < text.length) {
