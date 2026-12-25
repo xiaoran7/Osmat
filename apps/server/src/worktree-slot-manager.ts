@@ -29,6 +29,7 @@ import {
   mapWithConcurrency,
   parsePorcelainPaths,
   probeSlotChanges,
+  reconcileInterruptedMerges,
   removeWorktreeDirectory,
   rowToSlot,
   safeUnlinkJunctionOrSymlink,
@@ -97,6 +98,7 @@ export class WorktreeSlotManager {
       try { chmodSync(this.dbPath, 0o600); } catch { /* Windows */ }
     }
     ensureSlotsSchema(this.db);
+    reconcileInterruptedMerges(this.db);
   }
 
   close(): void {
@@ -237,6 +239,7 @@ export class WorktreeSlotManager {
     mkdirSync(repoWorktreeContainer, { recursive: true });
     const worktreePath = join(repoWorktreeContainer, slotId);
 
+    await execGit(identity.repoRoot, ['worktree', 'prune']);
     const addRes = await execGit(identity.repoRoot, ['worktree', 'add', '-b', branchName, worktreePath, baseBranch]);
     if (!addRes.ok) {
       return {
@@ -298,7 +301,15 @@ export class WorktreeSlotManager {
 
   async inspectSlotChanges(slot: WorktreeSlotRecord): Promise<WorktreeSlotRecord> {
     const probe = await probeSlotChanges(slot);
-    return applySlotProbeUpdates(this.db, [probe], { readUnchanged: true })[0]!;
+    const removedSlots: WorktreeSlotRecord[] = [];
+    const updated = applySlotProbeUpdates(this.db, [probe], {
+      readUnchanged: true,
+      onMarkedRemoved: (removed) => removedSlots.push(...removed),
+    })[0]!;
+    if (removedSlots.length > 0) {
+      await this.cleanupRemovedSlots(removedSlots);
+    }
+    return updated;
   }
 
   async getSlotDiff(slotId: string): Promise<{ ok: boolean; diff?: WorktreeSlotDiffPayload; error?: string }> {
@@ -307,6 +318,12 @@ export class WorktreeSlotManager {
       return { ok: false, error: `Worktree slot "${slotId}" not found.` };
     }
     const fresh = await this.inspectSlotChanges(slot);
+    if (fresh.status === 'error' || fresh.status === 'removed') {
+      return {
+        ok: false,
+        error: fresh.lastError || `Worktree slot "${slotId}" is ${fresh.status}.`,
+      };
+    }
     const [committedDiff, workingDiff] = await Promise.all([
       execGit(slot.worktreePath, ['diff', `${slot.baseBranch}...HEAD`]),
       execGit(slot.worktreePath, ['diff', 'HEAD']),
@@ -356,8 +373,16 @@ export class WorktreeSlotManager {
 
     const rawSlots = this.listSlots(identity.repoKey, false);
     const probes = await mapWithConcurrency(rawSlots, SLOT_SCAN_CONCURRENCY, probeSlotChanges);
-    const slots = applySlotProbeUpdates(this.db, probes, { batch: true });
-    const activeSlots = slots.filter((s) => s.status !== 'removed' && s.status !== 'merged');
+    const removedSlots: WorktreeSlotRecord[] = [];
+    const slots = applySlotProbeUpdates(this.db, probes, {
+      batch: true,
+      onMarkedRemoved: (removed) => removedSlots.push(...removed),
+    });
+    if (removedSlots.length > 0) {
+      await this.cleanupRemovedSlots(removedSlots);
+    }
+    const visibleSlots = slots.filter((s) => s.status !== 'removed' && s.status !== 'merged');
+    const activeSlots = visibleSlots.filter((s) => s.status !== 'error');
 
     const byFile = new Map<string, OverlapConflictHolder[]>();
     const addHolder = (relPath: string, holder: OverlapConflictHolder) => {
@@ -421,7 +446,7 @@ export class WorktreeSlotManager {
       isGitRepo: identity.isGitRepo,
       baseBranch,
       mainDirtyFiles,
-      slots: activeSlots,
+      slots: visibleSlots,
       overlaps,
     };
   }
@@ -472,14 +497,24 @@ export class WorktreeSlotManager {
       }
     }
     if (!result.ok) {
+      const current = this.getSlot(slotId);
       if (result.code !== 'MAIN_BRANCH_MISMATCH' && result.code !== 'MAIN_WORKING_TREE_DIRTY') {
-        const conflict = result.code === 'REBASE_CONFLICT' || result.code === 'MERGE_FAILED';
+        if (current) {
+          const conflict = result.code === 'REBASE_CONFLICT' || result.code === 'MERGE_FAILED';
+          this.saveSlot({
+            ...current,
+            status: result.code === 'SLOT_DIRTY' ? 'active' : conflict ? 'conflict' : 'error',
+            linkedNodeModules: slot.linkedNodeModules,
+            conflictFiles: result.conflictFiles,
+            conflictIntents: result.conflictIntents,
+            lastError: result.error,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      } else if (current?.status === 'merging') {
         this.saveSlot({
-          ...this.getSlot(slotId)!,
-          status: result.code === 'SLOT_DIRTY' ? 'active' : conflict ? 'conflict' : 'error',
-          linkedNodeModules: slot.linkedNodeModules,
-          conflictFiles: result.conflictFiles,
-          conflictIntents: result.conflictIntents,
+          ...current,
+          status: 'active',
           lastError: result.error,
           updatedAt: new Date().toISOString(),
         });
@@ -679,14 +714,7 @@ export class WorktreeSlotManager {
       });
       return { ok: false, error };
     }
-    await execGit(slot.mainRepoPath, ['worktree', 'prune']);
-
-    if (slot.branchName.startsWith('osmat/slot/')) {
-      await execGit(slot.mainRepoPath, ['branch', '-D', slot.branchName]);
-    }
-    if (slot.ownerRunId) {
-      this.arbiter.releaseLease(slot.ownerRunId);
-    }
+    await this.cleanupRemovedSlots([slot]);
 
     const nextStatus = opts?.markStatus ?? (slot.status === 'merged' ? 'merged' : 'removed');
     this.saveSlot({
@@ -698,6 +726,31 @@ export class WorktreeSlotManager {
       updatedAt: new Date().toISOString(),
     });
     return { ok: true };
+  }
+
+  private async cleanupRemovedSlots(slots: readonly WorktreeSlotRecord[]): Promise<void> {
+    if (slots.length === 0) return;
+    const prunedRepos = new Set<string>();
+    for (const slot of slots) {
+      if (slot.mainRepoPath && !prunedRepos.has(slot.mainRepoPath)) {
+        prunedRepos.add(slot.mainRepoPath);
+        if (existsSync(slot.mainRepoPath)) {
+          try {
+            await execGit(slot.mainRepoPath, ['worktree', 'prune']);
+          } catch { /* best effort prune */ }
+        }
+      }
+      if (slot.branchName.startsWith('osmat/slot/') && slot.mainRepoPath && existsSync(slot.mainRepoPath)) {
+        try {
+          await execGit(slot.mainRepoPath, ['branch', '-D', slot.branchName]);
+        } catch { /* ignore already-deleted branch or missing repo */ }
+      }
+      if (slot.ownerRunId) {
+        try {
+          this.arbiter.releaseLease(slot.ownerRunId);
+        } catch { /* best effort lease release */ }
+      }
+    }
   }
 }
 
