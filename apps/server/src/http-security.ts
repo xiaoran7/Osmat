@@ -302,6 +302,26 @@ export function isApiTokenAuthorized(
 }
 
 /**
+ * For GET routes with side effects, which `enforceCookieFreeOriginSafety` treats as plain reads.
+ * Browsers omit `Origin` on no-cors GETs, so `Sec-Fetch-Site` decides when it is absent.
+ */
+export function rejectUntrustedOrigin(req: IncomingMessage, res: ServerResponse): boolean {
+  const origin = String(req.headers.origin ?? '').trim();
+  const site = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase();
+  const trusted = origin
+    ? isAllowedLocalOrTauriOrigin(origin, req.socket.localPort, req.headers.host)
+    : site === '' || site === 'same-origin' || site === 'none';
+  if (trusted) return false;
+  sendJson(res, 403, {
+    ok: false,
+    error: 'cross_site_blocked',
+    code: 'cross_site_blocked',
+    message: 'Untrusted Origin blocked.',
+  });
+  return true;
+}
+
+/**
  * Cookie-Free Localhost Origin & Host Safety (`p4` defense):
  * 1. Strips incoming `Cookie` headers completely so `127.0.0.1` cross-port cookies never pollute auth.
  * 2. Validates `Host` header against loopback/LAN/Tailnet/`OSMAT_ALLOWED_HOSTS` to block DNS rebinding.

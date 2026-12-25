@@ -12,30 +12,33 @@ import type {
 } from '@osmat/protocol';
 import { LOCAL_HUB_ORIGIN, resolveHubApiUrl } from '../state/productApiClient';
 import { withAndroidLoopbackAuth } from '../state/productAndroidBridge';
+import type { OsmatLocale } from '../i18n/messages';
 import { invokeTauriCommand, isTauriDesktopHost } from './tauriHostBridge';
 
 export type DesktopTelemetrySource = 'tauri-ipc' | 'http-hub' | 'disconnected';
 
-export function describeWindowGateBadge(win: LiveDesktopWindowInfo): {
+export function describeWindowGateBadge(win: LiveDesktopWindowInfo, locale: OsmatLocale = 'zh'): {
   label: string;
   pillClass: string;
 } {
-  if (win.inSelfSet) return { label: '当前工作台受保护', pillClass: 'pill-muted' };
+  const isEn = locale === 'en';
+  if (win.inSelfSet) return { label: isEn ? 'Current workspace protected' : '当前工作台受保护', pillClass: 'pill-muted' };
   if (win.isProtectedBlacklisted || win.normalizedClass === 'ProtectedVaultWindow') {
-    return { label: '密码库保护跳过', pillClass: 'pill-danger' };
+    return { label: isEn ? 'Vault protected (skipped)' : '密码库保护跳过', pillClass: 'pill-danger' };
   }
-  if (!win.gateAllowed) return { label: win.blockedReason ?? '系统保护窗口', pillClass: 'pill-muted' };
-  if (win.selectedRoute === 'L0_CDP_DOM_Ref') return { label: '浏览器直连', pillClass: 'pill-ok' };
+  if (!win.gateAllowed) return { label: win.blockedReason ?? (isEn ? 'System protected window' : '系统保护窗口'), pillClass: 'pill-muted' };
+  if (win.selectedRoute === 'L0_CDP_DOM_Ref') return { label: isEn ? 'Direct browser link' : '浏览器直连', pillClass: 'pill-ok' };
   if (win.selectedRoute === 'L1_UIA_InvokePattern_PrintWindow') {
-    return { label: '可免打扰读取', pillClass: 'pill-ok' };
+    return { label: isEn ? 'Non-intrusive read' : '可免打扰读取', pillClass: 'pill-ok' };
   }
-  return { label: '可安全协同', pillClass: 'pill-gold' };
+  return { label: isEn ? 'Safe collaboration' : '可安全协同', pillClass: 'pill-gold' };
 }
 
-export function formatDesktopSourceLabel(source: DesktopTelemetrySource): string {
-  if (source === 'tauri-ipc') return '桌面客户端直连';
-  if (source === 'http-hub') return '本机服务已连接';
-  return '未连接桌面驱动';
+export function formatDesktopSourceLabel(source: DesktopTelemetrySource, locale: OsmatLocale = 'zh'): string {
+  const isEn = locale === 'en';
+  if (source === 'tauri-ipc') return isEn ? 'Desktop client direct' : '桌面客户端直连';
+  if (source === 'http-hub') return isEn ? 'Local hub connected' : '本机服务已连接';
+  return isEn ? 'Desktop driver disconnected' : '未连接桌面驱动';
 }
 
 export interface DesktopSnapshotBundle {
@@ -54,14 +57,20 @@ interface ControlProbe {
   session?: { state: string; shared?: boolean; tools?: string[] };
 }
 
-export async function probeDesktopControl(target?: { runnerId: string; hubSessionId: string } | null): Promise<ControlProbe> {
+export async function probeDesktopControl(
+  target?: { runnerId: string; hubSessionId: string } | null,
+  locale: OsmatLocale = 'zh',
+): Promise<ControlProbe> {
   const base = isTauriDesktopHost() ? LOCAL_HUB_ORIGIN : '';
   const query = target ? '?' + new URLSearchParams({ runnerId: target.runnerId, hubSessionId: target.hubSessionId }) : '';
   const { data: report } = await fetchDesktopJson(base + '/v1/desktop/control-status' + query, { method: 'POST' }, 22_000);
   if (report && !Array.isArray(report) && typeof report.ok === 'boolean') {
     return { ...report, ok: report.ok };
   }
-  return { ok: false, error: '无法连接本机控制组件，请重试。' };
+  return {
+    ok: false,
+    error: locale === 'en' ? 'Unable to reach local control service. Please retry.' : '无法连接本机控制组件，请重试。',
+  };
 }
 
 async function tryTauriCandidates<T>(

@@ -258,3 +258,31 @@
   .settings-md-detail { padding: 14px calc(14px + var(--safe-right)) calc(32px + var(--safe-bottom)) calc(14px + var(--safe-left)); }
   .settings-two-col { grid-template-columns: 1fr; }
 }
+
+.settings-schedule-actions {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.settings-schedule-runs {
+  margin: 0;
+  padding: 0 16px 12px;
+  list-style: none;
+  font-size: 13px;
+  color: var(--remote-ink);
+}
+
+.settings-schedule-runs li {
+  padding: 8px 0;
+}
+
+.settings-schedule-runs p,
+.settings-schedule-empty,
+.settings-form-error {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-form-error {
+  color: var(--danger-ink);
+}

@@ -7,6 +7,7 @@
  * Author: Tanner
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { getMessages, useI18n, type OsmatLocale } from '../i18n/messages';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
 import type { OsmatProductStore } from '../types/product';
 import { WindowsControlPanel } from './WindowsControlPanel';
@@ -47,23 +48,27 @@ export function isGatewayMismatch(
   return Boolean(bound && configured && bound !== configured);
 }
 
-export function resolveRunnerStateBadge(status: DesktopOsmatRunnerStatus | null): { cls: string; label: string } {
+export function resolveRunnerStateBadge(
+  status: DesktopOsmatRunnerStatus | null,
+  locale: OsmatLocale = 'zh',
+): { cls: string; label: string } {
+  const m = getMessages(locale);
   if (status?.state === 'managed_running') {
     if (status.remoteConnected === false) {
-      return { cls: 'pill-warn', label: '本地运行 · 远程离线' };
+      return { cls: 'pill-warn', label: m.ahRunnerLocalOffline };
     }
-    return { cls: 'pill-ok', label: '内置运行中' };
+    return { cls: 'pill-ok', label: m.ahRunnerManagedRunning };
   }
   if (status?.state === 'external_running') {
     if (status.remoteConnected === false) {
-      return { cls: 'pill-warn', label: '外部运行 · 远程离线' };
+      return { cls: 'pill-warn', label: m.ahRunnerExternalOffline };
     }
-    return { cls: 'pill-warn', label: '检测到外部独立 Runner' };
+    return { cls: 'pill-warn', label: m.ahRunnerExternalRunning };
   }
   if (status?.state === 'stopped') {
-    return { cls: 'pill-muted', label: '已内置 · 待启动' };
+    return { cls: 'pill-muted', label: m.ahRunnerStopped };
   }
-  return { cls: 'pill-danger', label: '未检测到 osmat-runner' };
+  return { cls: 'pill-danger', label: m.ahRunnerMissing };
 }
 
 export interface RunnerBindActionState {
@@ -76,13 +81,15 @@ export function resolveRunnerBindAction(
   status: DesktopOsmatRunnerStatus | null,
   hasAgentHubAuth: boolean | undefined,
   configuredBaseUrl: string | null | undefined,
+  locale: OsmatLocale = 'zh',
 ): RunnerBindActionState | null {
   if (!hasAgentHubAuth || !status) return null;
+  const m = getMessages(locale);
   if (!status.boundGateway) {
-    return { forceRebind: false, idleLabel: '复用平台账号一键绑定', busyLabel: '绑定中…' };
+    return { forceRebind: false, idleLabel: m.ahRunnerBindIdle, busyLabel: m.ahRunnerBindBusy };
   }
   if (isGatewayMismatch(status.boundGateway, configuredBaseUrl) || status.remoteConnected === false) {
-    return { forceRebind: true, idleLabel: '重新绑定当前网关', busyLabel: '重新绑定中…' };
+    return { forceRebind: true, idleLabel: m.ahRunnerRebindIdle, busyLabel: m.ahRunnerRebindBusy };
   }
   return null;
 }
@@ -126,6 +133,7 @@ export interface AutoBindRunnerDeps {
   currentStatus: DesktopOsmatRunnerStatus | null;
   workspacePath?: string;
   forceRebind: boolean;
+  locale?: OsmatLocale;
   startDesktopRunner: (workspacePath?: string) => Promise<DesktopRunnerActionOutcome | null>;
   requestAutoBind: (forceRebind: boolean) => Promise<Awaited<ReturnType<typeof requestAutoBindRunner>>>;
   setStatus: (status: DesktopOsmatRunnerStatus) => void;
@@ -139,17 +147,19 @@ export async function executeAutoBindRunner(deps: AutoBindRunnerDeps): Promise<v
     currentStatus,
     workspacePath,
     forceRebind,
+    locale = 'zh',
     startDesktopRunner,
     requestAutoBind,
     setStatus,
     loadStatus,
     pushToast,
   } = deps;
+  const m = getMessages(locale);
   if (inTauri && !currentStatus?.running) {
     const started = await startDesktopRunner(workspacePath);
     if (started?.status) setStatus(started.status);
     if (!started || !started.ok || !started.status.running) {
-      pushToast(started?.message || started?.error || '启动 osmat-runner 失败');
+      pushToast(started?.message || started?.error || m.ahRunnerStartFailed);
       return;
     }
   }
@@ -166,13 +176,14 @@ export async function executeAutoBindRunner(deps: AutoBindRunnerDeps): Promise<v
       data.error ??
       (data.ok
         ? forceRebind
-          ? '已重新绑定本机 osmat-runner 至当前平台网关'
-          : '已复用平台账号绑定本机 osmat-runner'
-        : `绑定失败 (HTTP ${data.statusCode})`),
+          ? m.ahRunnerReboundToast
+          : m.ahRunnerBoundToast
+        : m.ahRunnerBindHttpFailed(data.statusCode)),
   );
 }
 
 const RUNNER_STATUS_TIMEOUT_MS = 8_000;
+const RUNNER_STATUS_TIMEOUT_MSG = '查询本机 osmat-runner 状态超时，请确认本机控制面正常后重试';
 
 function formatLocalClockTime(ms: number): string {
   const d = new Date(ms);
@@ -189,6 +200,7 @@ export function AgentHubRunnerSidecarCard({
   target?: { runnerId: string; hubSessionId: string } | null;
   onInspectLocalHost?: (deviceName: string) => void;
 }) {
+  const { locale, m } = useI18n();
   const [loading, setLoading] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [status, setStatus] = useState<DesktopOsmatRunnerStatus | null>(null);
@@ -224,7 +236,12 @@ export function AgentHubRunnerSidecarCard({
     try {
       if (inTauri) {
         const nativeStatus = await getDesktopOsmatRunnerStatus();
-        if (!mountedRef.current || ctrl.signal.aborted || seq !== loadSeqRef.current) return;
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
+        if (timedOut) {
+          setErrorMsg(RUNNER_STATUS_TIMEOUT_MSG);
+          return;
+        }
+        if (ctrl.signal.aborted) return;
         if (nativeStatus) {
           applyFreshStatus(nativeStatus);
           return;
@@ -241,21 +258,21 @@ export function AgentHubRunnerSidecarCard({
       if (res.ok && data?.runner) {
         applyFreshStatus(data.runner);
       } else {
-        setErrorMsg(data?.message ?? `无法查询本机 osmat-runner 状态 (HTTP ${res.status})`);
+        setErrorMsg(data?.message ?? m.ahRunnerQueryFailed(res.status));
       }
     } catch (err) {
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
       if (ctrl.signal.aborted && !timedOut) return;
       if (timedOut) {
-        setErrorMsg('查询本机 osmat-runner 状态超时，请确认本机控制面正常后重试');
+        setErrorMsg(RUNNER_STATUS_TIMEOUT_MSG);
         return;
       }
       const raw = err instanceof Error ? err.message : '';
       const isNetErr = /failed to fetch|networkerror|load failed/i.test(raw);
       setErrorMsg(
         isNetErr
-          ? '未连接到本机桌面服务，请确认 Osmat 本地控制面已启动后重试'
-          : raw || '无法连接本机桌面服务',
+          ? m.ahRunnerLocalServiceDisconnected
+          : raw || m.ahRunnerLocalServiceUnreachable,
       );
     } finally {
       globalThis.clearTimeout(timer);
@@ -263,7 +280,7 @@ export function AgentHubRunnerSidecarCard({
         setLoading(false);
       }
     }
-  }, [applyFreshStatus, inTauri, isAndroidStandalone]);
+  }, [applyFreshStatus, inTauri, isAndroidStandalone, m]);
 
   const agentHubAuthFingerprint = store.settings.agentHubAuthFingerprint ?? '';
   const agentHubBaseUrl = store.settings.agentHubBaseUrl ?? '';
@@ -307,13 +324,13 @@ export function AgentHubRunnerSidecarCard({
         error?: string;
       };
       if (data.runner) applyFreshStatus(data.runner);
-      store.pushToast(data.message ?? data.error ?? (res.ok ? '操作成功' : `操作失败 (HTTP ${res.status})`));
+      store.pushToast(data.message ?? data.error ?? (res.ok ? m.ahRunnerActionOk : m.ahRunnerActionHttpFailed(res.status)));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       store.pushToast(
         action === 'start'
-          ? `启动 osmat-runner 失败：${msg || '无法连接本机服务'}`
-          : `停止 osmat-runner 失败：${msg || '无法连接本机服务'}`,
+          ? m.ahRunnerStartErrToast(msg || m.ahRunnerLocalUnreachableShort)
+          : m.ahRunnerStopErrToast(msg || m.ahRunnerLocalUnreachableShort),
       );
     } finally {
       setActionBusy(false);
@@ -328,6 +345,7 @@ export function AgentHubRunnerSidecarCard({
         currentStatus: status,
         workspacePath: store.selectedWorkspacePath || undefined,
         forceRebind,
+        locale,
         startDesktopRunner: startDesktopOsmatRunner,
         requestAutoBind: requestAutoBindRunner,
         setStatus: applyFreshStatus,
@@ -336,7 +354,7 @@ export function AgentHubRunnerSidecarCard({
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      store.pushToast(`复用平台账号绑定失败：${msg || '无法连接本机服务'}`);
+      store.pushToast(m.ahRunnerBindErrToast(msg || m.ahRunnerLocalUnreachableShort));
     } finally {
       setActionBusy(false);
     }
@@ -360,10 +378,10 @@ export function AgentHubRunnerSidecarCard({
         message?: string;
       };
       if (data.runner) applyFreshStatus(data.runner);
-      store.pushToast(data.message ?? (res.ok ? '已迁移配置至 ~/.Osmat/runner/' : '迁移失败'));
+      store.pushToast(data.message ?? (res.ok ? m.ahRunnerMigratedToast : m.ahRunnerMigrateFailed));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      store.pushToast(`迁移旧版 Runner 配置失败：${msg || '无法连接本机服务'}`);
+      store.pushToast(m.ahRunnerMigrateErrToast(msg || m.ahRunnerLocalUnreachableShort));
     } finally {
       setActionBusy(false);
     }
@@ -377,13 +395,13 @@ export function AgentHubRunnerSidecarCard({
       if (res.ok && res.status) {
         applyFreshStatus(res.status);
         const applied = res.status.autoStartWithOsmat !== false;
-        store.pushToast(applied ? '已开启：随 Osmat 启动自动拉起 osmat-runner' : '已关闭自动拉起，可随时手动启动');
+        store.pushToast(applied ? m.ahRunnerAutoStartOn : m.ahRunnerAutoStartOff);
       } else {
-        store.pushToast(`更新自动启动配置失败：${res.error || '桌面端调用异常'}`);
+        store.pushToast(m.ahRunnerAutoStartErr(res.error || m.ahRunnerDesktopCallErr));
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      store.pushToast(`更新自动启动配置失败：${msg || '桌面端调用异常'}`);
+      store.pushToast(m.ahRunnerAutoStartErr(msg || m.ahRunnerDesktopCallErr));
     } finally {
       setActionBusy(false);
     }
@@ -396,17 +414,13 @@ export function AgentHubRunnerSidecarCard({
       const res = await setDesktopLaunchAtLogin(next);
       if (res.ok) {
         setStatus((prev) => (prev ? { ...prev, launchAtLogin: res.enabled } : prev));
-        store.pushToast(
-          res.enabled
-            ? '已开启开机静默进入托盘（自动保持工作站在线，< 20 MB 内存）'
-            : '已取消开机自启',
-        );
+        store.pushToast(res.enabled ? m.ahRunnerLoginAutostartOn : m.ahRunnerLoginAutostartOff);
       } else {
-        store.pushToast(`更新开机自启设置失败：${res.error || '桌面端调用异常'}`);
+        store.pushToast(m.ahRunnerLoginAutostartErr(res.error || m.ahRunnerDesktopCallErr));
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      store.pushToast(`更新开机自启设置失败：${msg || '桌面端调用异常'}`);
+      store.pushToast(m.ahRunnerLoginAutostartErr(msg || m.ahRunnerDesktopCallErr));
     } finally {
       setActionBusy(false);
     }
@@ -423,7 +437,7 @@ export function AgentHubRunnerSidecarCard({
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      store.pushToast(`接管内置执行器失败：${msg || '桌面端调用异常'}`);
+      store.pushToast(m.ahRunnerTakeoverErr(msg || m.ahRunnerDesktopCallErr));
     } finally {
       setActionBusy(false);
     }
@@ -432,36 +446,37 @@ export function AgentHubRunnerSidecarCard({
   if (isAndroidStandalone) {
     return (
       <div className="stat-tile" style={{ gap: 6 }}>
-        <strong style={{ fontSize: 13 }}>osmat-runner 桌面执行器（PC / 工作站专属）</strong>
+        <strong style={{ fontSize: 13 }}>{m.ahRunnerPcOnlyTitle}</strong>
         <span className="muted-text" style={{ fontSize: 12.5 }}>
-          电脑端启动 Osmat 后内置 osmat-runner 会自动上线；在手机端左侧 AgentHub 列表即可查看并操作该工作站的会话。
+          {m.ahRunnerPcOnlyDesc}
         </span>
       </div>
     );
   }
 
-  const stateBadge = resolveRunnerStateBadge(status);
+  const stateBadge = resolveRunnerStateBadge(status, locale);
   const gatewayMismatch = isGatewayMismatch(status?.boundGateway, store.settings.agentHubBaseUrl);
   const configuredGateway = normalizeGatewayUrl(store.settings.agentHubBaseUrl);
   const bindAction = resolveRunnerBindAction(
     status,
     store.settings.hasAgentHubAuth,
     store.settings.agentHubBaseUrl,
+    locale,
   );
 
   const configSourceText =
     status?.configSource === 'osmat-home'
-      ? '~/.Osmat/runner/（统一主目录）'
+      ? m.ahRunnerConfigOsmatHome
       : status?.configSource === 'agenthub-legacy'
-        ? '~/.agenthub/（旧版兼容读取）'
-        : '~/.Osmat/runner/（待首次绑定）';
+        ? m.ahRunnerConfigLegacy
+        : m.ahRunnerConfigPending;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
       <div className="stat-tile" style={{ gap: 10 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <strong style={{ fontSize: 13.5 }}>本机内置执行器 (osmat-runner)</strong>
+            <strong style={{ fontSize: 13.5 }}>{m.ahRunnerCardTitle}</strong>
             {status ? (
               <span className={`pill ${stateBadge.cls}`}>
                 {status.running && stateBadge.cls === 'pill-ok' ? (
@@ -475,7 +490,7 @@ export function AgentHubRunnerSidecarCard({
           </div>
           <button type="button" className="btn btn-compact btn-subtle" disabled={loading} onClick={() => void loadStatus()}>
             <IconRefresh size={13} className={loading ? 'is-spinning' : undefined} />
-            <span>{loading ? '检测中…' : '刷新'}</span>
+            <span>{loading ? m.ahRunnerChecking : m.ahRefresh}</span>
           </button>
         </div>
 
@@ -523,13 +538,13 @@ export function AgentHubRunnerSidecarCard({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12.5, minWidth: 0 }}>
             {nodeLabel ? (
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
-                <span className="muted-text" style={{ flexShrink: 0 }}>本机节点</span>
+                <span className="muted-text" style={{ flexShrink: 0 }}>{m.ahRunnerLocalNodeLabel}</span>
                 <span className="mono" style={{ minWidth: 0, overflowWrap: 'anywhere', textAlign: 'right' }}>{nodeLabel}</span>
               </div>
             ) : null}
             {status.boundGateway ? (
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
-                <span className="muted-text" style={{ flexShrink: 0 }}>绑定网关</span>
+                <span className="muted-text" style={{ flexShrink: 0 }}>{m.ahRunnerBoundGatewayLabel}</span>
                 <span className="mono" style={{ minWidth: 0, overflowWrap: 'anywhere', textAlign: 'right' }}>{status.boundGateway}</span>
               </div>
             ) : null}
@@ -537,28 +552,28 @@ export function AgentHubRunnerSidecarCard({
               <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, color: 'var(--warn-ink)', fontSize: 12, minWidth: 0 }}>
                 <IconAlertFence size={13} style={{ flexShrink: 0, marginTop: 2 }} />
                 <span style={{ minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
-                  当前平台网关（{configuredGateway}）与已绑定网关不一致，请点击下方按钮重新绑定。
+                  {m.ahRunnerGatewayMismatch(configuredGateway)}
                 </span>
               </div>
             ) : null}
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
-              <span className="muted-text" style={{ flexShrink: 0 }}>配置目录</span>
+              <span className="muted-text" style={{ flexShrink: 0 }}>{m.ahRunnerConfigDirLabel}</span>
               <span className="mono" style={{ minWidth: 0, overflowWrap: 'anywhere', textAlign: 'right' }}>{configSourceText}</span>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
-              <span className="muted-text" style={{ flexShrink: 0 }}>本地控制端口</span>
+              <span className="muted-text" style={{ flexShrink: 0 }}>{m.ahRunnerConsoleUrlLabel}</span>
               <span className="mono" style={{ minWidth: 0, overflowWrap: 'anywhere', textAlign: 'right' }}>{status.consoleUrl}</span>
             </div>
             {status.binaryPath ? (
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                <span className="muted-text">执行器程序</span>
+                <span className="muted-text">{m.ahRunnerBinaryLabel}</span>
                 <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '68%' }} title={status.binaryPath}>
                   {status.binaryName || status.binaryPath}
                 </span>
               </div>
             ) : (
               <div className="muted-text" style={{ fontSize: 12 }}>
-                请确认安装包内的 <code>runner/osmat-runner.exe</code> 完整，或将其放置于 <code>~/.Osmat/runner/</code> 目录。
+                {m.ahRunnerMissingBinaryPrefix}<code>runner/osmat-runner.exe</code>{m.ahRunnerMissingBinaryMid}<code>~/.Osmat/runner/</code>{m.ahRunnerMissingBinarySuffix}
               </div>
             )}
             {status.lastError ? (
@@ -577,7 +592,7 @@ export function AgentHubRunnerSidecarCard({
         {inTauri && status ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 6, borderTop: '1px solid var(--remote-line)' }}>
             <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, fontSize: 12.5, cursor: 'pointer' }}>
-              <span>随 Osmat 自动启动 osmat-runner（推荐，电脑只开一个 Osmat）</span>
+              <span>{m.ahRunnerAutoStartCheckbox}</span>
               <input
                 type="checkbox"
                 checked={status.autoStartWithOsmat !== false}
@@ -586,7 +601,7 @@ export function AgentHubRunnerSidecarCard({
               />
             </label>
             <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, fontSize: 12.5, cursor: 'pointer' }}>
-              <span>开机静默启动到系统托盘（手机随时远程唤醒，空载 &lt; 20 MB）</span>
+              <span>{m.ahRunnerLoginAutostartCheckbox}</span>
               <input
                 type="checkbox"
                 checked={Boolean(status.launchAtLogin)}
@@ -606,7 +621,7 @@ export function AgentHubRunnerSidecarCard({
               onClick={() => void triggerAction('start')}
             >
               <IconPlay size={13} />
-              <span>{actionBusy ? '启动中…' : '启动 osmat-runner'}</span>
+              <span>{actionBusy ? m.ahRunnerStarting : m.ahRunnerStartBtn}</span>
             </button>
           ) : null}
           {status?.managedByOsmat ? (
@@ -617,7 +632,7 @@ export function AgentHubRunnerSidecarCard({
               onClick={() => void triggerAction('stop')}
             >
               <IconStop size={13} />
-              <span>{actionBusy ? '停止中…' : '停止托管 Runner'}</span>
+              <span>{actionBusy ? m.ahRunnerStopping : m.ahRunnerStopBtn}</span>
             </button>
           ) : null}
           {bindAction && status ? (
@@ -637,7 +652,7 @@ export function AgentHubRunnerSidecarCard({
               disabled={actionBusy}
               onClick={() => void handleMigrateLegacy()}
             >
-              <span>无损迁移 ~/.agenthub 配置</span>
+              <span>{m.ahRunnerMigrateBtn}</span>
             </button>
           ) : null}
           {inTauri && status?.state === 'external_running' && status.binaryFound ? (
@@ -647,17 +662,17 @@ export function AgentHubRunnerSidecarCard({
               disabled={actionBusy}
               onClick={() => void handleTakeoverLegacy()}
             >
-              <span>{actionBusy ? '切换中…' : '切换为 Osmat 内置执行器'}</span>
+              <span>{actionBusy ? m.ahRunnerSwitching : m.ahRunnerTakeoverBtn}</span>
             </button>
           ) : null}
           {onInspectLocalHost ? (
             <button
               type="button"
               className="btn btn-compact btn-subtle"
-              onClick={() => onInspectLocalHost(status?.deviceName || '本机工作站')}
+              onClick={() => onInspectLocalHost(status?.deviceName || m.ahRunnerLocalWorkstationFallback)}
             >
               <IconMonitor size={13} />
-              <span>本机状态与远程操控</span>
+              <span>{m.ahRunnerInspectLocalHost}</span>
             </button>
           ) : null}
         </div>

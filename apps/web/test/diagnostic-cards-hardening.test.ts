@@ -406,6 +406,35 @@ describe('WindowsLiveDriverCard hardening', () => {
     expect(view.html).not.toContain('stale.exe');
     expect(view.html).toContain('最近采样');
   });
+
+  it('shows driver-not-ready detail instead of no-windows detail when a zero-window session loses driver availability', async () => {
+    let driverReady = true;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('host-status')) {
+        const host = makeHostStatus({ ok: driverReady, driverAvailable: driverReady });
+        return jsonRes({ ...host, report: host }, driverReady ? 200 : 503);
+      }
+      return jsonRes({ ok: driverReady, driverAvailable: driverReady, windows: [] }, driverReady ? 200 : 503);
+    }) as typeof fetch;
+
+    let view = renderWithHarness(() => WindowsLiveDriverCard({ hostPlatform: 'win32' }));
+    flushEffects();
+    await flushMicrotasks();
+
+    view = renderWithHarness(() => WindowsLiveDriverCard({ hostPlatform: 'win32' }));
+    expect(view.html).toContain('当前未检出可协同的可见桌面窗口');
+
+    driverReady = false;
+    const refreshBtn = findButton(view.tree, (b) => extractText(b.props.children).includes('刷新窗口'));
+    expect(refreshBtn).not.toBeNull();
+    refreshBtn!.props.onClick?.();
+    await flushMicrotasks();
+
+    view = renderWithHarness(() => WindowsLiveDriverCard({ hostPlatform: 'win32' }));
+    expect(view.html).toContain('桌面组件未就绪');
+    expect(view.html).not.toContain('当前未检出可协同的可见桌面窗口');
+  });
 });
 
 describe('DevicesAndNodesPage Android IPC hardening', () => {
@@ -579,6 +608,34 @@ describe('AgentHubRunnerSidecarCard hardening', () => {
     expect(view.html).toContain('Workstation-Solo');
     expect(view.html).toContain('http://127.0.0.1:4200');
     expect(view.html.indexOf('role="alert"')).toBeLessThan(view.html.indexOf('Workstation-Solo'));
+  });
+
+  it('surfaces timeout error on Tauri getDesktopOsmatRunnerStatus path instead of swallowing abort', async () => {
+    vi.useFakeTimers();
+    try {
+      const ipcDeferred = createDeferred<DesktopOsmatRunnerStatus>();
+      const win = (globalThis as { window: Record<string, unknown> }).window;
+      win.__TAURI_INTERNALS__ = { invoke: vi.fn(() => ipcDeferred.promise) };
+
+      const store = makeRunnerStore();
+      renderWithHarness(() => AgentHubRunnerSidecarCard({ store }));
+      flushEffects();
+
+      // Advance past 8s RUNNER_STATUS_TIMEOUT_MS before Tauri IPC resolves
+      vi.advanceTimersByTime(8_000);
+      ipcDeferred.resolve(makeRunnerStatus());
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+
+      const view = renderWithHarness(() => AgentHubRunnerSidecarCard({ store }));
+      expect(view.html).toContain('role="alert"');
+      expect(view.html).toContain('查询本机 osmat-runner 状态超时');
+      const refreshBtn = findButton(view.tree, (b) => extractText(b.props.children).includes('刷新'));
+      expect(refreshBtn?.props.disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

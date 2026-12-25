@@ -6,6 +6,7 @@
  * Author: Tanner
  */
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useI18n } from '../i18n/messages';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import { AgentHubRemoteCard } from './AgentHubRemoteCard';
@@ -51,7 +52,10 @@ function formatLocalClockTime(ms: number): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-function normalizeObservePayload(raw: Record<string, unknown> | null): NormalizedObserveView | null {
+function normalizeObservePayload(
+  raw: Record<string, unknown> | null,
+  copy: { noTextNode: string; unknownFgPkg: string },
+): NormalizedObserveView | null {
   if (!raw) return null;
   const screenObj = (raw.screen && typeof raw.screen === 'object' ? (raw.screen as Record<string, unknown>) : null);
   const pkg = String(
@@ -90,7 +94,7 @@ function normalizeObservePayload(raw: Record<string, unknown> | null): Normalize
     const text = String(item.text ?? '').trim();
     const desc = String(item.desc ?? '').trim();
     const fallbackLabel = String(item.label ?? '').trim();
-    const label = text || desc || fallbackLabel || '(无文本节点)';
+    const label = text || desc || fallbackLabel || copy.noTextNode;
     const role = String(item.cls ?? item.role ?? 'View').trim();
     let boundsText = '';
     if (Array.isArray(item.bounds) && item.bounds.length === 4) {
@@ -124,7 +128,7 @@ function normalizeObservePayload(raw: Record<string, unknown> | null): Normalize
   const observedAt = typeof raw._observedAt === 'number' ? raw._observedAt : undefined;
 
   return {
-    foregroundPackage: pkg || '未识别前台包名',
+    foregroundPackage: pkg || copy.unknownFgPkg,
     displayId: Number.isFinite(displayId) ? displayId : 0,
     ...(resolution ? { resolution } : {}),
     fenceBlocked,
@@ -144,6 +148,7 @@ export interface DevicesAndNodesPageProps {
 }
 
 export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProps) {
+  const { m } = useI18n();
   const captionId = useId().replace(/:/g, '');
   const isWindowsDesktop = store.hostCapabilities.platform === 'windows' && store.connectionMode !== 'android-standalone';
   const isAndroidMobileFrontend =
@@ -177,7 +182,10 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
     };
   }, []);
 
-  const observed = useMemo(() => normalizeObservePayload(rawObserve), [rawObserve]);
+  const observed = useMemo(
+    () => normalizeObservePayload(rawObserve, { noTextNode: m.devNoTextNode, unknownFgPkg: m.devUnknownFgPkg }),
+    [rawObserve, m.devNoTextNode, m.devUnknownFgPkg],
+  );
 
   const runScreenOp = async (key: string, fn: () => Promise<Record<string, unknown>>) => {
     const seq = ++screenSeqRef.current;
@@ -211,7 +219,7 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
         return prev ? { ...prev, statusBanner: res.message ?? res.detail ?? res.hint ?? prev.statusBanner } : res;
       });
       if (res.ok === false) {
-        const msg = String(res.detail ?? res.message ?? res.hint ?? res.error ?? '控屏指令未完成');
+        const msg = String(res.detail ?? res.message ?? res.hint ?? res.error ?? m.devScreenOpFailed);
         setScreenError(msg);
         store.pushToast(msg);
       }
@@ -235,7 +243,7 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
   const handleKeyNav = (keyCmd: 'key back' | 'key home', label: string) =>
     runScreenOp(keyCmd, async () => {
       const res = await store.invokeShizukuAction('act', { actions: [keyCmd], includeScreenshot: true });
-      if (mountedRef.current && res.ok) store.pushToast(`已发送${label}`);
+      if (mountedRef.current && res.ok) store.pushToast(m.devKeySent(label));
       return res;
     });
 
@@ -245,7 +253,7 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
         actions: [`tap #${nodeId}`],
         includeScreenshot: true,
       });
-      if (mountedRef.current && res.ok) store.pushToast(`已触控节点 #${nodeId}`);
+      if (mountedRef.current && res.ok) store.pushToast(m.devTappedNode(nodeId));
       return res;
     });
 
@@ -257,9 +265,9 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
       const res = await store.invokeMediaAction(action);
       if (!mountedRef.current || seq !== mediaSeqRef.current) return;
       const ok = res.ok !== false;
-      const detail = String(res.trackTitle ?? res.detail ?? res.message ?? (ok ? `已执行媒体控制：${label}` : '未检出活动播放会话'));
+      const detail = String(res.trackTitle ?? res.detail ?? res.message ?? (ok ? m.devMediaExecuted(label) : m.devMediaNoActiveSession));
       setMediaReceipt(detail);
-      store.pushToast(ok ? `媒体控制已执行：${label}` : detail);
+      store.pushToast(ok ? m.devMediaToastOk(label) : detail);
     } catch (err) {
       if (!mountedRef.current || seq !== mediaSeqRef.current) return;
       const msg = err instanceof Error && err.message.trim()
@@ -281,14 +289,14 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
 
       {/* 1. Live Android Screen Observer & Media Transport Console (Android host or ADB-connected Desktop) */}
       {showAndroidScreenSection ? (
-      <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }} aria-label="Android 屏幕实时观测与快捷操控">
+      <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }} aria-label={m.devAndroidSectionTitle}>
         <div className="card-header-row" style={{ marginBottom: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
             <IconPhone size={16} />
-            <h2 className="section-title">Android 屏幕实时观测与快捷操控</h2>
+            <h2 className="section-title">{m.devAndroidSectionTitle}</h2>
             <HelpTip
-              label="屏幕观测与收银台硬围栏说明"
-              content="通过 Shizuku 采集 #1..#60 高优先级交互控件树；一旦检测到收银台、确认支付或密码输入框，CashierHardFence 立即阻断自动点击并移交物理主屏。"
+              label={m.devScreenHelpLabel}
+              content={m.devScreenHelpContent}
             />
           </div>
 
@@ -300,23 +308,23 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
               onClick={() => void handleObserve()}
             >
               <IconRefresh size={13} />
-              <span>{busyAction === 'observe' ? '读取中…' : '刷新手机屏幕'}</span>
+              <span>{busyAction === 'observe' ? m.devReading : m.devRefreshPhoneScreen}</span>
             </button>
             <button
               type="button"
               className="btn btn-compact"
               disabled={busyAction !== null}
-              onClick={() => void handleKeyNav('key back', '返回键')}
+              onClick={() => void handleKeyNav('key back', m.devKeyBack)}
             >
-              返回键
+              {m.devKeyBack}
             </button>
             <button
               type="button"
               className="btn btn-compact"
               disabled={busyAction !== null}
-              onClick={() => void handleKeyNav('key home', '桌面键')}
+              onClick={() => void handleKeyNav('key home', m.devKeyHome)}
             >
-              桌面键
+              {m.devKeyHome}
             </button>
           </div>
         </div>
@@ -328,19 +336,19 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: '0.875rem' }}>
             <IconMusic size={15} />
-            <strong>锁屏免打扰媒体控制</strong>
+            <strong>{m.devMediaTitle}</strong>
             {mediaReceipt ? <span className="muted-text">· {mediaReceipt}</span> : null}
           </div>
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <button type="button" className="btn btn-compact btn-subtle" disabled={busyAction !== null} onClick={() => void handleMedia('previous', '上一曲')}>
-              上一曲
+            <button type="button" className="btn btn-compact btn-subtle" disabled={busyAction !== null} onClick={() => void handleMedia('previous', m.devMediaPrev)}>
+              {m.devMediaPrev}
             </button>
-            <button type="button" className="btn btn-compact btn-primary" disabled={busyAction !== null} onClick={() => void handleMedia('play_pause', '播放 / 暂停')}>
+            <button type="button" className="btn btn-compact btn-primary" disabled={busyAction !== null} onClick={() => void handleMedia('play_pause', m.devMediaPlayPause)}>
               <IconPlay size={12} />
-              <span>播放 / 暂停</span>
+              <span>{m.devMediaPlayPause}</span>
             </button>
-            <button type="button" className="btn btn-compact btn-subtle" disabled={busyAction !== null} onClick={() => void handleMedia('next', '下一曲')}>
-              下一曲
+            <button type="button" className="btn btn-compact btn-subtle" disabled={busyAction !== null} onClick={() => void handleMedia('next', m.devMediaNext)}>
+              {m.devMediaNext}
             </button>
           </div>
         </div>
@@ -367,7 +375,7 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
           <div className="gate-callout gate-callout-danger" role="alert">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <IconCartFence size={16} />
-              <strong>检测到支付或密码输入界面：自动点击已暂停，请在手机上亲自确认</strong>
+              <strong>{m.devFenceBlockedAlert}</strong>
             </div>
           </div>
         ) : null}
@@ -378,7 +386,7 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
 
         {!observed ? (
           <div className="muted-text" style={{ padding: '8px 2px' }}>
-            点击上方“刷新手机屏幕”即可读取当前手机画面与可点击控件（遇到支付与密码页面会自动暂停保护）。
+            {m.devObserveHint}
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -386,12 +394,12 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
               <div className="stat-tile" style={{ alignItems: 'center', gap: 8 }}>
                 <img
                   src={observed.screenshotDataUrl}
-                  alt="手机屏幕实时快照"
+                  alt={m.devScreenshotAlt}
                   style={{ width: '100%', maxHeight: 360, objectFit: 'contain', borderRadius: 12, border: '1px solid var(--remote-line)' }}
                 />
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', flexWrap: 'wrap', gap: 8 }}>
                   <span className="muted-text" style={{ fontSize: 12.5 }}>
-                    前台应用：{observed.foregroundPackage}
+                    {m.devForegroundApp(observed.foregroundPackage)}
                   </span>
                   {observed.observedAt !== undefined ? (
                     <span className="muted-text tabular" style={{ fontSize: 12 }}>
@@ -416,7 +424,7 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
             {observed.elements.length > 0 ? (
               <details className="workspace-disclosure" open>
                 <summary className="workspace-summary">
-                  <strong style={{ fontSize: 14 }}>当前画面可操作控件（{observed.elements.length} 项）</strong>
+                  <strong style={{ fontSize: 14 }}>{m.devInteractiveControls(observed.elements.length)}</strong>
                   <span className="pill">{observed.foregroundPackage}</span>
                 </summary>
                 <div className="workspace-body" style={{ padding: 0 }}>
@@ -428,12 +436,12 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
                     style={{ maxBlockSize: 320, border: 0, borderRadius: 0 }}
                   >
                     <table className="clean-table">
-                      <caption id={captionId} className="visually-hidden">手机屏幕控件列表</caption>
+                      <caption id={captionId} className="visually-hidden">{m.devControlsTableCaption}</caption>
                       <thead>
                         <tr>
-                          <th scope="col">序号</th>
-                          <th scope="col">文字说明</th>
-                          <th scope="col">操作</th>
+                          <th scope="col">{m.devColIndex}</th>
+                          <th scope="col">{m.devColLabel}</th>
+                          <th scope="col">{m.devColAction}</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -445,7 +453,7 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
                             <td>
                               <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
                                 <span style={{ fontWeight: 500 }}>{el.label}</span>
-                                {el.editable ? <span className="pill pill-gold">输入框</span> : null}
+                                {el.editable ? <span className="pill pill-gold">{m.devInputBadge}</span> : null}
                               </div>
                             </td>
                             <td>
@@ -458,10 +466,10 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
                                 {observed.fenceBlocked ? (
                                   <>
                                     <IconAlertFence size={12} />
-                                    <span>已暂停</span>
+                                    <span>{m.devPausedBadge}</span>
                                   </>
                                 ) : (
-                                  <span>点击</span>
+                                  <span>{m.devTapBtn}</span>
                                 )}
                               </button>
                             </td>
@@ -492,8 +500,8 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
             }}
           >
             <summary className="workspace-summary">
-              <strong style={{ fontSize: 14.5 }}>电脑桌面窗口巡检</strong>
-              <span className="pill">{isWindowsDesktop ? '已就绪' : '按需展开'}</span>
+              <strong style={{ fontSize: 14.5 }}>{m.devWinInspectTitle}</strong>
+              <span className="pill">{isWindowsDesktop ? m.devReadyBadge : m.devExpandOnDemand}</span>
             </summary>
             <div className="workspace-body" style={{ padding: 14 }}>
               {winDisclosureOpened ? <WindowsLiveDriverCard hostPlatform={store.hostCapabilities.platform} /> : null}
@@ -512,9 +520,9 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
             <summary className="workspace-summary">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                 <IconPhone size={16} />
-                <strong style={{ fontSize: 14.5 }}>手机安装包与 USB 连接诊断</strong>
+                <strong style={{ fontSize: 14.5 }}>{m.devApkDiagnosticsTitle}</strong>
               </span>
-              <span className="pill">按需展开</span>
+              <span className="pill">{m.devExpandOnDemand}</span>
             </summary>
             <div className="workspace-body" style={{ padding: 14 }}>
               {apkDisclosureOpened ? <AndroidApkAuditCard open={apkDisclosureOpen} /> : null}
