@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android Display 0 识屏在 `uiautomator dump` 失败时仍截取并返回未验证截图的问题（`ShizukuStepExecutor.observeInternal`）：在 `evaluateFence(parsed)` 之后、`cachedScreen = parsed` 之前增加 Display 0 `ui_dump_error:` 失败闭合守卫，触发时清空 `cachedScreen`、跳过截图采集并保持 `lastScreenshotSha256` 不变，返回 `ok: false` / `code: "UNVERIFIED_MAIN_DISPLAY_SURFACE"` / `recoverable: true` 结构化错误，同时保留 `CashierHardFence` 优先阻断与 `executeActions` 的 `steps` 汇报；新增回归单测 `ShizukuObserveFailClosedTest.kt`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
