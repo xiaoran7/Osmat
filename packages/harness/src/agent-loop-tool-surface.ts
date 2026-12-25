@@ -7,6 +7,7 @@ import type {
   WireToolSchema,
 } from '@osmat/protocol';
 import {
+  ABORTED_LOOP_MESSAGE,
   evaluateToolApprovalRequirement,
   resolveEffectiveLeafId,
   validateToolCallArguments,
@@ -193,6 +194,24 @@ export function maybeAutoActivateDeferredTool(params: {
   });
 }
 
+export function settleAbortedToolCall(params: {
+  call: WireToolCall;
+  content?: string;
+  diffStat?: { additions: number; deletions: number; patch?: string };
+  emitToolExchange: (
+    call: WireToolCall,
+    status: 'completed' | 'blocked' | 'failed',
+    content: string,
+    isError: boolean,
+    diffStat?: { additions: number; deletions: number; patch?: string },
+  ) => void;
+  emitToolEnd: (call: WireToolCall, status: 'completed' | 'blocked' | 'failed', isError: boolean, content: string) => void;
+}): void {
+  const message = params.content?.trim() ? params.content : ABORTED_LOOP_MESSAGE;
+  params.emitToolExchange(params.call, 'failed', message, true, params.diffStat);
+  params.emitToolEnd(params.call, 'failed', true, message);
+}
+
 export async function enforcePreToolApprovalGate(params: {
   call: WireToolCall;
   options: LiveAgentLoopOptions;
@@ -216,7 +235,16 @@ export async function enforcePreToolApprovalGate(params: {
     input: params.call.input,
     ...approvalReq,
   });
-  if (params.signal?.aborted) return 'aborted';
+  if (params.signal?.aborted) {
+    const abortReason = (!decisionRes.approved && decisionRes.reason?.trim()) || ABORTED_LOOP_MESSAGE;
+    settleAbortedToolCall({
+      call: params.call,
+      content: abortReason,
+      emitToolExchange: params.emitToolExchange,
+      emitToolEnd: params.emitToolEnd,
+    });
+    return 'aborted';
+  }
   if (!decisionRes.approved) {
     const deniedMsg = `[USER_DENIED_APPROVAL] ${decisionRes.reason || `User declined "${params.call.name}". Adjust your approach or ask the user how to proceed.`}`;
     params.appendEntry({
