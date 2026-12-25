@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 端 `OnDeviceAgentHelpers.compactConversation` 在工具批次后追加实时 steer 消息时误将截断边界折叠为 `0` 导致阈值压缩与 HTTP 413 溢出恢复失效的问题：`requestedCut` 改为仅在 `userCut > 0` 时选用用户截断点（避免 `userCut == 0` 阻塞 `assistants.size > preserveRecentTurns` 分支），尾部未送达工具批次的 steer 保护边界改为 `minOf(protectedStart, latest)`，确保保留最近工具批次、待回传 `ToolResult`、尾部 steer 及检查点重放一致性，并补齐四协议载荷与含/无既有检查点的回归单测（`OnDeviceRuntimeAndSecurityTest`）。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。

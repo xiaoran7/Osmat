@@ -305,15 +305,17 @@ internal object OnDeviceAgentHelpers {
         val userCut = users.getOrNull(users.size - preserveRecentTurns)
         val requestedCut = when {
             !aggressive -> 0
-            userCut != null && (userCut > 0 || users.size > 1) -> userCut
+            userCut != null && userCut > 0 -> userCut
             assistants.size > preserveRecentTurns -> protectedStart
             else -> 0
         }
         // A steer can follow tool results that have not reached the model yet.
         val cut = if (latest != null && latest < requestedCut && !lastBatch?.toolCalls.isNullOrEmpty()) {
-            users.lastOrNull { it < latest } ?: 0
+            minOf(protectedStart, latest)
         } else requestedCut
-        val summary = if (replay) focus else buildString {
+        val summary = if (replay) {
+            focus.ifBlank { if (cut > 0) "Earlier turns compacted." else "" }
+        } else buildString {
             previous?.takeLast(1200)?.let { appendLine(it) }
             history.take(cut).mapNotNull {
                 when (it) {
