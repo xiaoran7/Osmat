@@ -182,18 +182,11 @@ class MagpieCloudGatewayClient(
             }.toString()
             return GatewayCallResult(false, if (explicitProbe) 400 else 200, errBody, errorCode = "invalid_api_url")
         }
-        val endpointUrl = "${validated.baseUrl}/v1/models"
-        val extra = LinkedHashMap<String, String>().apply {
-            put("X-Magpie-Prices", "1")
-            put("X-Magpie-Drawers", "1")
-            if (effectiveKey.isNotBlank()) {
-                put("x-api-key", effectiveKey)
-                put("anthropic-version", "2023-06-01")
-            }
-        }
-        val res = executeRaw(validated, conn, "GET", "/v1/models", null, extra, 8_000)
+        val probeSpec = MagpieModelProbeSupport.resolveModelProbeSpec(conn.baseUrl, effectiveKey)
+        val endpointUrl = "${validated.baseUrl}${probeSpec.path}"
+        val res = executeRaw(validated, conn, "GET", probeSpec.path, null, probeSpec.extraHeaders, 8_000, probeSpec.omitBearerAuth)
         if (!res.ok) {
-            val errMessage = MagpieModelProbeSupport.formatModelProbeFailure(json, endpointUrl, res, effectiveKey)
+            val errMessage = MagpieModelProbeSupport.formatModelProbeFailure(json, endpointUrl, res, effectiveKey, conn.cfClientSecret)
             val errCode = res.errorCode ?: "UPSTREAM_HTTP_${res.status}"
             val out = buildJsonObject {
                 put("ok", false)
@@ -566,6 +559,7 @@ class MagpieCloudGatewayClient(
         bodyJson: String?,
         extraHeaders: Map<String, String>,
         timeoutMs: Int,
+        omitBearerAuth: Boolean = false,
     ): GatewayCallResult {
         var conn: HttpURLConnection? = null
         var shouldDisconnect = false
@@ -578,7 +572,7 @@ class MagpieCloudGatewayClient(
                 readTimeout = timeoutMs
                 setRequestProperty("Accept", extraHeaders["Accept"] ?: "application/json")
                 setRequestProperty("User-Agent", "osmat-android-magpie/${LoopbackControlServer.SERVER_VERSION}")
-                if (connCfg.apiKey.isNotBlank()) setRequestProperty("Authorization", "Bearer ${connCfg.apiKey}")
+                if (!omitBearerAuth && connCfg.apiKey.isNotBlank()) setRequestProperty("Authorization", "Bearer ${connCfg.apiKey}")
                 if (validated.isHttps && connCfg.cfClientId.isNotBlank() && connCfg.cfClientSecret.isNotBlank()) {
                     setRequestProperty("CF-Access-Client-Id", connCfg.cfClientId)
                     setRequestProperty("CF-Access-Client-Secret", connCfg.cfClientSecret)
@@ -708,7 +702,7 @@ class MagpieCloudGatewayClient(
             """{"ok":false,"code":"MAGPIE_PLUGIN_DISABLED","error":"MAGPIE_PLUGIN_DISABLED","enabled":false,"message":"Magpie 云网关插件尚未启用，请先在「设置 -> Magpie 网关」开启。"}"""
         private val SAFE_MCP_SERVER_REGEX = Regex("^[A-Za-z0-9_-]{1,48}$")
         private val TRAILING_MODEL_PATH_REGEX =
-            Regex("/v1(?:/(?:models|chat/completions|responses|messages))?$", RegexOption.IGNORE_CASE)
+            Regex("/(?:v1(?:/(?:models|chat/completions|responses|messages))?|v1beta(?:/models)?)$", RegexOption.IGNORE_CASE)
         private val fanoutPool = ThreadPoolExecutor(
             10, 10, 30L, TimeUnit.SECONDS, LinkedBlockingQueue(),
         ) { r ->
