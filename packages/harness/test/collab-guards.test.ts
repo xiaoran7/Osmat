@@ -506,6 +506,68 @@ describe('Multi-Agent Collaboration Guardrails (isomorphic)', () => {
     }
   });
 
+  it('distinguishes optional attached-only, required separate-value, combined, and unknown git commit/checkout flags', () => {
+    // Optional attached-only flags (-S/--gpg-sign, -u/--untracked-files) must NEVER swallow a following -a/--all
+    for (const cmd of [
+      'git commit -S -a -m "all"',
+      'git commit --gpg-sign -a -m "all"',
+      'git commit --gpg-sign=KEY123 -a -m "all"',
+      'git commit -SKEY123 -a -m "all"',
+      'git commit -u -a -m "all"',
+      'git commit --untracked-files -a -m "all"',
+      'git commit -uno -a -m "all"',
+      'git commit -S --all -m "all"',
+      'git commit -u --all -m "all"',
+      'git commit -vS -a -m "all"',
+      'git commit -aS -m "all"',
+      'git commit -vam "all"',
+      'git commit -mfix -a',
+      'git commit --message=fix -a',
+      // Unknown flags fail closed: never swallow subsequent -a/--all or trailing `a` in a cluster
+      'git commit --unknown-flag -a -m "all"',
+      'git commit --unknown-flag --all -m "all"',
+      'git commit -X -a -m "all"',
+      'git commit -Xa -m "all"',
+      'git commit -Xm -a',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared');
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('DESTRUCTIVE_GIT_BLOCKED');
+      expect(res.matchedRule, cmd).toBe('git_commit_all');
+    }
+
+    // Legitimate git commit invocations with required-value or attached-value flags remain allowed
+    for (const cmd of [
+      'git commit -S -m "signed"',
+      'git commit -Sa -m "key-id-a"',
+      'git commit --gpg-sign -m "signed"',
+      'git commit -u -m "show-untracked"',
+      'git commit -m "-a"',
+      'git commit --message "-a"',
+      'git commit -vm "-a"',
+      'git commit -ma',
+      'git commit -- -a',
+    ]) {
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared').blocked, cmd).toBe(false);
+    }
+
+    // Optional attached-only -t/--track on checkout/switch must not swallow main/master in isolated_worktree
+    for (const cmd of [
+      'git checkout -t main',
+      'git switch --track main',
+      'git checkout -b main',
+      'git switch -c master',
+      'git checkout --conflict diff3 main',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'isolated_worktree');
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('DESTRUCTIVE_GIT_BLOCKED');
+      expect(res.matchedRule, cmd).toBe('git_switch_main_from_slot');
+    }
+    expect(detectDestructiveGitCommand('git checkout -b slot-feature', 'isolated_worktree').blocked).toBe(false);
+    expect(detectDestructiveGitCommand('git switch -c slot-feature', 'isolated_worktree').blocked).toBe(false);
+  });
+
   it('formats Intent-CAS anti-revert feedback and tail decision deltas cleanly', () => {
     const entries: FileChangeLedgerEntry[] = [
       {

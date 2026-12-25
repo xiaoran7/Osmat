@@ -81,30 +81,41 @@ const READONLY_MUTATING_SUBCOMMANDS = new Set([
 
 const SHARED_HISTORY_REWRITE_SUBCOMMANDS = new Set(['rebase', 'merge', 'pull', 'cherry-pick']);
 
-const COMMIT_VALUE_FLAGS = new Set([
-  '-m',
+// `git commit` options that require a value (separate next token or attached via `=` / trailing short chars)
+const COMMIT_REQUIRED_VALUE_LONG_FLAGS = new Set([
   '--message',
-  '-F',
   '--file',
-  '-C',
   '--reuse-message',
-  '-c',
   '--reedit-message',
   '--fixup',
   '--squash',
   '--author',
   '--date',
-  '-t',
   '--template',
   '--cleanup',
-  '-u',
-  '--untracked-files',
-  '-S',
-  '--gpg-sign',
   '--trailer',
+  '--unified',
+  '--inter-hunk-context',
+  '--pathspec-from-file',
 ]);
 
-const CHECKOUT_VALUE_FLAGS = new Set(['-b', '-B', '-c', '-C', '--orphan', '-t', '--track', '--conflict']);
+const COMMIT_REQUIRED_VALUE_SHORT_FLAGS = new Set(['m', 'F', 'C', 'c', 't', 'U']);
+
+// `git commit` options whose value is optional and MUST be attached (`--opt=val` / `-Xval`), never a separate token
+const COMMIT_OPTIONAL_ATTACHED_LONG_FLAGS = new Set(['--gpg-sign', '--untracked-files']);
+const COMMIT_OPTIONAL_ATTACHED_SHORT_FLAGS = new Set(['S', 'u']);
+
+// `git commit` known valueless short flags (excluding `-a`, which is blocked directly)
+const COMMIT_VALUELESS_SHORT_FLAGS = new Set(['q', 'v', 's', 'e', 'i', 'p', 'o', 'n', 'z', 'h']);
+
+// `git checkout` / `git switch` non-branch options that require a separate value (excludes optional `-t`/`--track`)
+const CHECKOUT_REQUIRED_VALUE_FLAGS = new Set([
+  '--conflict',
+  '-U',
+  '--unified',
+  '--inter-hunk-context',
+  '--pathspec-from-file',
+]);
 
 function sliceAttachedToken(tok: ShellToken, start: number): ShellToken {
   const value = tok.value.slice(start);
@@ -223,11 +234,45 @@ function hasGitCommitAll(args: readonly ShellToken[]): boolean {
   for (let i = 0; i < args.length; i += 1) {
     const v = args[i]!.value;
     if (v === '--') break;
-    if (COMMIT_VALUE_FLAGS.has(v)) {
-      i += 1;
+    if (!v.startsWith('-') || v === '-') continue;
+
+    if (v.startsWith('--')) {
+      if (v === '--all') return true;
+      // Attached values (`--opt=val`), optional attached-only flags (`--gpg-sign`, `--untracked-files`),
+      // and unknown long flags never consume the next token (fail-closed).
+      if (v.includes('=') || COMMIT_OPTIONAL_ATTACHED_LONG_FLAGS.has(v)) continue;
+      if (COMMIT_REQUIRED_VALUE_LONG_FLAGS.has(v)) {
+        i += 1;
+      }
       continue;
     }
-    if (v === '--all' || /^-[a-zA-Z]*a[a-zA-Z]*$/.test(v)) return true;
+
+    // Short option or combined short-option cluster (`-a`, `-am`, `-vS`, `-mfix`, `-Skey`, `-Xa`, etc.)
+    let consumesNext = false;
+    let sawUnknownShort = false;
+    for (let j = 1; j < v.length; j += 1) {
+      const ch = v[j]!;
+      if (ch === 'a') return true;
+      if (COMMIT_VALUELESS_SHORT_FLAGS.has(ch)) continue;
+      if (COMMIT_REQUIRED_VALUE_SHORT_FLAGS.has(ch)) {
+        // Consume the next token only when this required-value flag ends the cluster and no unknown flag preceded it.
+        if (!sawUnknownShort && j === v.length - 1) {
+          consumesNext = true;
+        }
+        if (!sawUnknownShort) break;
+        continue;
+      }
+      if (COMMIT_OPTIONAL_ATTACHED_SHORT_FLAGS.has(ch)) {
+        // Optional attached-only value (e.g. `-Skey`, `-uno`): never consumes the next token.
+        if (!sawUnknownShort) break;
+        continue;
+      }
+      // Unknown short flag: fail-closed (never swallow remaining chars or the next token as its value).
+      sawUnknownShort = true;
+    }
+    if (consumesNext) {
+      i += 1;
+    }
   }
   return false;
 }
@@ -303,7 +348,7 @@ export function evaluateGitCommandPolicy(parsed: ParsedGitInvocation, mode: Coll
       'Worktree slot workers may not push directly; finish changes and submit via Osmat sequential Merge Queue.',
     );
   }
-  if ((sub === 'checkout' || sub === 'switch') && hasMainBranchTarget(args, CHECKOUT_VALUE_FLAGS)) {
+  if ((sub === 'checkout' || sub === 'switch') && hasMainBranchTarget(args, CHECKOUT_REQUIRED_VALUE_FLAGS)) {
     return blockedGit(
       'git_switch_main_from_slot',
       'Worktree slot workers must remain on their isolated slot branch instead of switching to main/master.',
