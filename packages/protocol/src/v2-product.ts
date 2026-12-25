@@ -121,6 +121,8 @@ export interface SkillDocument {
   autoLoad: boolean;
   builtin: boolean;
   source?: SkillSource;
+  /** Folder on disk holding the skill's scripts and reference files. */
+  directory?: string;
   requiresTools: string[];
   content: string;
   contentTokenEstimate?: number;
