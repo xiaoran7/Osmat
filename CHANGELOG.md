@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复无 `turn_id` 快照守卫未区分消息角色导致仅含新用户消息的延迟快照覆盖已完成实时助手回复的问题（`apps/web/src/state/agentHubSnapshotGuard.ts`）：在 `missingStreamContent` 的 `!lastTurn` 分支中识别未确认尾部是否包含已完成的 `agentMessage`，存在未确认助手回复时仅在延迟快照出现新的非工具 `role: "assistant"` 条目时才放行，并改用键计数比对避免无稳定 `id` 的重复文本助手回复被误拒；同步在 `apps/web/test/history-merge-guards.test.ts` 补齐 HTTP 刷新与 SSE 重放回归测试。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
