@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复本机 `osmat-runner` 直连会话增强与 Windows 路径规范化缺陷：在多工作站场景下，`enrichRemoteSessionsResponse` 改为按本机 `runnerId` 是否存在于云端 `runners` 判定是否拉取本机目录快照，并对 `cachedLiveSnap` 统一执行 2000ms TTL 校验防止过期工作区与 Agent 列表复活；`normalizePathSlashes` 同步剥离 Windows verbatim 前缀（`\\?\` / `//?/`），确保 `ws-*` 工作区 ID 映射与合并去重一致。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。

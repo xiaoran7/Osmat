@@ -239,7 +239,10 @@ export class LocalOsmatRunnerDirectClient {
     return null;
   }
 
-  private async fetchLocalSnapshotLight(bypassCache = false): Promise<LocalRunnerLightSnapshot | null> {
+  private async fetchLocalSnapshotLight(
+    bypassCache = false,
+    verifiedStatus?: DesktopRunnerStatus & { hostGeneration: string },
+  ): Promise<LocalRunnerLightSnapshot | null> {
     if (!bypassCache) {
       const cached = this.getFreshCachedLight(Date.now());
       if (cached) return cached;
@@ -247,7 +250,7 @@ export class LocalOsmatRunnerDirectClient {
     }
     let cacheGen = this.snapGeneration;
     const run = (async (): Promise<LocalRunnerLightSnapshot | null> => {
-      const status = await this.getVerifiedLocalRunnerStatus();
+      const status = verifiedStatus ?? await this.getVerifiedLocalRunnerStatus();
       if (!status) return null;
       const snapRes = await this.requestLocalApi(status.port, 'GET', '/api/snapshot', undefined, 4_000);
       if (!snapRes.ok) return null;
@@ -279,7 +282,9 @@ export class LocalOsmatRunnerDirectClient {
     return run;
   }
 
-  public async fetchLiveSnapshot(): Promise<LocalRunnerLiveSnapshot | null> {
+  public async fetchLiveSnapshot(
+    verifiedStatus?: DesktopRunnerStatus & { hostGeneration: string },
+  ): Promise<LocalRunnerLiveSnapshot | null> {
     const now = Date.now();
     if (this.cachedLiveSnap && now - this.cachedLiveSnap.at < 2_000) {
       return this.cachedLiveSnap.snap;
@@ -288,7 +293,7 @@ export class LocalOsmatRunnerDirectClient {
       return this.inFlightLiveSnap;
     }
     const gen = this.snapGeneration;
-    const run = this.fetchLiveSnapshotUncached().then((snap) => {
+    const run = this.fetchLiveSnapshotUncached(verifiedStatus).then((snap) => {
       if (snap && gen === this.snapGeneration) this.cachedLiveSnap = { at: Date.now(), snap };
       return snap;
     }).finally(() => {
@@ -298,8 +303,10 @@ export class LocalOsmatRunnerDirectClient {
     return run;
   }
 
-  private async fetchLiveSnapshotUncached(): Promise<LocalRunnerLiveSnapshot | null> {
-    const status = await this.getVerifiedLocalRunnerStatus();
+  private async fetchLiveSnapshotUncached(
+    verifiedStatus?: DesktopRunnerStatus & { hostGeneration: string },
+  ): Promise<LocalRunnerLiveSnapshot | null> {
+    const status = verifiedStatus ?? await this.getVerifiedLocalRunnerStatus();
     if (!status) return null;
     const port = status.port;
     const [statusRes, snapRes, discoverRes, modelsRes] = await Promise.all([
@@ -445,10 +452,24 @@ export class LocalOsmatRunnerDirectClient {
     // A takeover needs bindings, pending requests and discovery from the same uncached read.
     const fresh = mode === 'live' ? await this.fetchLiveSnapshotUncached() : undefined;
     if (fresh === null) return { status: cloudStatus, body: cloudBody };
-    const needsCatalog = mode === 'catalog' || (!mode && !baseRunners.length);
-    const live = fresh ?? await (needsCatalog ? this.fetchLiveSnapshot() : this.fetchLocalSnapshotLight());
+    let verifiedStatus: (DesktopRunnerStatus & { hostGeneration: string }) | undefined;
+    let hasLocalRunner = false;
+    if (!mode && baseRunners.length > 0) {
+      const status = await this.getVerifiedLocalRunnerStatus();
+      if (!status) return { status: cloudStatus, body: cloudBody };
+      verifiedStatus = status;
+      const localRunnerId = status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID;
+      hasLocalRunner = baseRunners.some((r) => String(r.runner_id ?? r.id ?? '') === localRunnerId);
+    }
+    const needsCatalog = mode === 'catalog' || (!mode && !hasLocalRunner);
+    const liveSnap = fresh ?? (needsCatalog ? await this.fetchLiveSnapshot(verifiedStatus) : undefined);
+    if (liveSnap === null) return { status: cloudStatus, body: cloudBody };
+    const live = liveSnap ?? await this.fetchLocalSnapshotLight(false, verifiedStatus);
     if (!live) return { status: cloudStatus, body: cloudBody };
-    const catalog = fresh ?? this.cachedLiveSnap?.snap;
+    const cachedCatalog = this.cachedLiveSnap && Date.now() - this.cachedLiveSnap.at < 2_000
+      ? this.cachedLiveSnap.snap
+      : undefined;
+    const catalog = liveSnap ?? cachedCatalog;
     const local = catalog?.runnerId === live.runnerId && catalog.hostGeneration === live.hostGeneration ? catalog : undefined;
     const baseSessions = cloudOk && Array.isArray(cloudBody.sessions)
       ? (cloudBody.sessions as Array<Record<string, unknown>>).map(session => ({
