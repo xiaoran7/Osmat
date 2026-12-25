@@ -29,6 +29,10 @@ import {
   validateAgentHubBaseUrl,
   readErrorCode,
   writeSseJsonError,
+  failProxyResponse,
+  type InFlightGetEntry,
+  resolveProxyGetCoalescePolicy,
+  runWithInFlightGetCoalescing,
 } from './agenthub-client-helpers.js';
 import { OSMAT_REUSED_SOCKET_ERROR_SYMBOL, requestViaFreshNodeHttp, resolveEnvProxyUrl } from './outbound-http.js';
 import type { ProductStore } from './product-store.js';
@@ -47,6 +51,7 @@ export type { AgentHubProxyResponse, GatewayFetchErrorInfo };
 
 const NATIVE_GLOBAL_FETCH = globalThis.fetch;
 const REQUEST_TIMEOUT_MS = 20_000;
+const SYSTEM_TIMEOUT_MS = 10_000;
 const LARGE_PAYLOAD_TIMEOUT_MS = 30_000;
 const SSE_CONNECT_TIMEOUT_MS = 25_000;
 const DEFAULT_GET_MAX_RETRIES = 2;
@@ -70,7 +75,7 @@ interface UpstreamRequest {
 export class AgentHubGatewayClient {
   private readonly fetchImpl: typeof fetch;
   private readonly hasCustomFetch: boolean;
-  private readonly inFlightGets = new Map<string, Promise<AgentHubProxyResponse>>();
+  private readonly inFlightGets = new Map<string, InFlightGetEntry>();
   private readonly retryAt = new Map<string, number>();
   private readonly probing = new Set<string>();
 
@@ -84,7 +89,7 @@ export class AgentHubGatewayClient {
   }
 
   private fail(status: number, code: string, message: string, extra?: Record<string, unknown>): AgentHubProxyResponse {
-    return { ok: false, status, code, body: { ok: false, error: code, ...(extra ?? {}), message } };
+    return failProxyResponse(status, code, message, extra);
   }
 
   private resolveValidatedConfig() {
@@ -444,60 +449,6 @@ export class AgentHubGatewayClient {
     }
   }
 
-  private async awaitSharedInFlightGet(
-    sharedPromise: Promise<AgentHubProxyResponse>,
-    host: string,
-    safePath: string,
-    options: { timeoutMs?: number; signal?: AbortSignal },
-  ): Promise<AgentHubProxyResponse> {
-    if (options.signal?.aborted) {
-      return this.fail(499, 'CLIENT_ABORTED', 'Client disconnected before upstream response.');
-    }
-    const boundedTimeoutMs =
-      typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
-        ? Math.max(1_000, Math.min(60_000, Math.round(options.timeoutMs)))
-        : undefined;
-    if (!options.signal && boundedTimeoutMs === undefined) {
-      const shared = await sharedPromise;
-      return { ...shared, body: { ...shared.body } };
-    }
-    return new Promise<AgentHubProxyResponse>((resolve) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const finish = (result: AgentHubProxyResponse): void => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        options.signal?.removeEventListener('abort', onAbort);
-        resolve(result);
-      };
-      const onAbort = (): void => {
-        finish(this.fail(499, 'CLIENT_ABORTED', 'Client disconnected.'));
-      };
-      options.signal?.addEventListener('abort', onAbort, { once: true });
-      if (boundedTimeoutMs !== undefined) {
-        timer = setTimeout(() => {
-          finish(this.fail(
-            502,
-            'AGENTHUB_UNREACHABLE',
-            `AgentHub Gateway unreachable (${host}${safePath}): request timed out after ${boundedTimeoutMs}ms`,
-            { causeCode: 'AGENTHUB_TIMEOUT', host, path: safePath, attempts: 1 },
-          ));
-        }, boundedTimeoutMs);
-        timer.unref?.();
-      }
-      void sharedPromise.then(
-        (shared) => finish({ ...shared, body: { ...shared.body } }),
-        (err) => {
-          const info = describeGatewayFetchError(err, boundedTimeoutMs);
-          finish(this.fail(502, 'AGENTHUB_UNREACHABLE', `AgentHub Gateway unreachable (${host}${safePath}): ${info.detail}`, {
-            causeCode: info.code, host, path: safePath, attempts: 1,
-          }));
-        },
-      );
-    });
-  }
-
   public async proxyJson(
     method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     pathWithQuery: string,
@@ -512,43 +463,38 @@ export class AgentHubGatewayClient {
     const safePath = normalizeRemoteV3Path(rawPathPart);
     if (!safePath) return this.fail(400, 'INVALID_REMOTE_PATH', 'Path traversal outside /v3/remote/ is forbidden.');
 
-    const isCoalescablePath =
-      method === 'GET' &&
-      (safePath === '/v3/remote/sessions' || /^\/v3\/remote\/runners\/[^/]+\/hello$/i.test(safePath));
+    const { isSystemPath, isCoalescablePath } = resolveProxyGetCoalescePolicy(method, safePath, querySuffix);
     const sharedKey = isCoalescablePath
       ? `${cfg.baseUrl}\0${cfg.token}\0${cfg.cookie}\0${cfg.cfClientId}\0${safePath}${querySuffix}`
       : '';
-    const existing = sharedKey ? this.inFlightGets.get(sharedKey) : undefined;
-    if (existing) {
-      return this.awaitSharedInFlightGet(existing, safeHostLabel(cfg.baseUrl), safePath, options);
-    }
     const canCoalesce =
       isCoalescablePath &&
-      !options.signal &&
       options.timeoutMs === undefined && options.maxRetries === undefined && options.retryBaseDelayMs === undefined;
-    const coalesceKey = canCoalesce ? sharedKey : '';
 
-    const run = async (): Promise<AgentHubProxyResponse> => {
+    const run = async (upstreamSignal?: AbortSignal): Promise<AgentHubProxyResponse> => {
       const host = safeHostLabel(cfg.baseUrl);
       const headers = this.buildHeaders(cfg, payload !== undefined ? { 'Content-Type': 'application/json' } : {});
       const bodyStr = payload !== undefined ? JSON.stringify(payload) : undefined;
-      const defaultTimeout = /\/(?:hello|events)$|\/usage\//i.test(safePath) ? LARGE_PAYLOAD_TIMEOUT_MS : REQUEST_TIMEOUT_MS;
+      const defaultTimeout = isSystemPath
+        ? SYSTEM_TIMEOUT_MS
+        : (/\/(?:hello|events)$|\/usage\//i.test(safePath) ? LARGE_PAYLOAD_TIMEOUT_MS : REQUEST_TIMEOUT_MS);
       const timeoutMs =
         typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
           ? Math.max(1_000, Math.min(60_000, Math.round(options.timeoutMs)))
           : defaultTimeout;
-      const maxRetries = method === 'GET' ? Math.max(0, Math.min(3, Math.floor(options.maxRetries ?? DEFAULT_GET_MAX_RETRIES))) : 0;
+      const defaultMaxRetries = isSystemPath ? 0 : DEFAULT_GET_MAX_RETRIES;
+      const maxRetries = method === 'GET' ? Math.max(0, Math.min(3, Math.floor(options.maxRetries ?? defaultMaxRetries))) : 0;
       const baseDelayMs =
         typeof options.retryBaseDelayMs === 'number' && Number.isFinite(options.retryBaseDelayMs)
           ? Math.max(0, Math.min(5_000, Math.round(options.retryBaseDelayMs)))
           : DEFAULT_RETRY_BASE_DELAY_MS;
 
       for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-        if (options.signal?.aborted) return this.fail(499, 'CLIENT_ABORTED', 'Client disconnected before upstream response.');
+        if (upstreamSignal?.aborted) return this.fail(499, 'CLIENT_ABORTED', 'Client disconnected before upstream response.');
         try {
           const response = await this.sendRemoteText(cfg.baseUrl, safePath + querySuffix, {
             method, headers, body: bodyStr,
-            signal: options.signal,
+            signal: upstreamSignal,
             timeoutMs,
             forceFreshSocket: attempt > 0,
             skipRetryableBody: method === 'GET' && attempt < maxRetries,
@@ -558,7 +504,7 @@ export class AgentHubGatewayClient {
           }
           if (method === 'GET' && RETRYABLE_GATEWAY_STATUSES.has(response.status) && attempt < maxRetries) {
             const waitMs = computeRetryDelayMs(attempt, baseDelayMs, response.retryAfter);
-            if (waitMs > 0) await delayWithAbort(waitMs, options.signal);
+            if (waitMs > 0) await delayWithAbort(waitMs, upstreamSignal);
             continue;
           }
           const parsed = parseJsonObject(response.text, 1024);
@@ -573,12 +519,12 @@ export class AgentHubGatewayClient {
             body: response.ok ? { ok: true, ...parsed } : { ok: false, ...parsed },
           };
         } catch (err) {
-          if (options.signal?.aborted) return this.fail(499, 'CLIENT_ABORTED', 'Client disconnected.');
+          if (upstreamSignal?.aborted) return this.fail(499, 'CLIENT_ABORTED', 'Client disconnected.');
           const info = describeGatewayFetchError(err, timeoutMs);
           if (method === 'GET' && info.retryable && attempt < maxRetries && (!info.timedOut || attempt === 0)) {
             const waitMs = computeRetryDelayMs(attempt, baseDelayMs);
             if (waitMs > 0) {
-              try { await delayWithAbort(waitMs, options.signal); }
+              try { await delayWithAbort(waitMs, upstreamSignal); }
               catch { return this.fail(499, 'CLIENT_ABORTED', 'Client disconnected.'); }
             }
             continue;
@@ -591,15 +537,15 @@ export class AgentHubGatewayClient {
       return this.fail(502, 'AGENTHUB_UNREACHABLE', `AgentHub Gateway unreachable (${host}${safePath})`, { host, path: safePath });
     };
 
-    if (!coalesceKey) return run();
-    const promise = run();
-    this.inFlightGets.set(coalesceKey, promise);
-    try {
-      const result = await promise;
-      return { ...result, body: { ...result.body } };
-    } finally {
-      if (this.inFlightGets.get(coalesceKey) === promise) this.inFlightGets.delete(coalesceKey);
-    }
+    return runWithInFlightGetCoalescing(
+      this.inFlightGets,
+      sharedKey,
+      canCoalesce,
+      safeHostLabel(cfg.baseUrl),
+      safePath,
+      options,
+      run,
+    );
   }
 
   /** Relays one long response: session events, or desktop video when `desktopPath` is given. */
