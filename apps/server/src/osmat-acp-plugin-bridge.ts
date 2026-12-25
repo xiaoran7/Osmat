@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { buildAcpBridgeRedactionSnippet } from './acp-memory-redaction.js';
+import { buildAcpBridgePromptSnippet } from './acp-session-helpers.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { writeAtomicUtf8Sync } from './product-store-io.js';
 
@@ -310,13 +311,7 @@ async function registerSessionWorkspace(cwd) {
   return { ok: true, path: resolvedPath };
 }
 
-function extractPromptText(params) {
-  if (typeof params?.prompt === 'string') return params.prompt.trim();
-  if (Array.isArray(params?.prompt)) {
-    return params.prompt.map((p) => (typeof p === 'string' ? p : (p && typeof p.text === 'string' ? p.text : ''))).filter(Boolean).join('\\n').trim();
-  }
-  return typeof params?.text === 'string' ? params.text.trim() : '';
-}
+${buildAcpBridgePromptSnippet()}
 
 async function handleRequest(req) {
   const id = req.id ?? null;
@@ -465,9 +460,9 @@ async function handleRequest(req) {
       : (typeof params.session_id === 'string' && params.session_id.trim() ? params.session_id.trim() : '');
     const sid = stripPrefix(rawWireSid);
     const wireSid = rawWireSid || addPrefix(sid);
-    const prompt = extractPromptText(params);
+    const { text: prompt, images } = extractPromptPayload(params);
     const effort = typeof params._meta?.effort === 'string' ? params._meta.effort.trim() : '';
-    if (!sid || !prompt) { sendErr(id, -32602, 'sessionId and prompt are required'); return; }
+    if (!sid || (!prompt && !images?.length)) { sendErr(id, -32602, 'sessionId and prompt are required'); return; }
     const expectedCancelGen = typeof req._cancelGen === 'number' ? req._cancelGen : (cancelGenerations.get(sid) || 0);
     if (stdinClosed || (cancelGenerations.get(sid) || 0) !== expectedCancelGen) {
       sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) });
@@ -498,6 +493,7 @@ async function handleRequest(req) {
           runId: requestedRunId,
           sessionId: sid,
           prompt,
+          ...(images?.length ? { images } : {}),
           contextPolicy: params.contextPolicy,
           collabMode: params.collabMode,
           writeScope: params.writeScope,

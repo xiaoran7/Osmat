@@ -307,9 +307,10 @@ class AndroidCrossDeviceBridge(
                 "INVALID_SESSION_CURSOR",
                 "UNSUPPORTED_ACTION",
                 "INVALID_WORKSPACE",
-                "NO_AUTHORIZED_WORKSPACE",
-                "MISSING_HOST_GENERATION",
                 -> 400
+                "RUNNER_OFFLINE",
+                "NO_ONLINE_PHONE_NODE",
+                -> 404
                 else -> 502
             }
         }
@@ -326,7 +327,8 @@ class AndroidCrossDeviceBridge(
 
     internal fun relayResetGeneration(): Long = relayWorker.currentResetGeneration()
 
-    fun setNetworkAvailable(available: Boolean) = relayWorker.setNetworkAvailable(available)
+    fun setNetworkAvailable(available: Boolean, networkChanged: Boolean = false) =
+        relayWorker.setNetworkAvailable(available, networkChanged)
 
     internal fun handlePollBody(
         pollBodyJson: String,

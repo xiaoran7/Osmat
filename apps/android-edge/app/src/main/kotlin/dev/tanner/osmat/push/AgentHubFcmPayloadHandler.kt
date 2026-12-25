@@ -419,6 +419,7 @@ internal object AgentHubFcmPayloadHandler {
                 if (isApproval && duplicateApproval(action.targetId)) return false
                 val delivered = if (type != "test" && OsmatNotificationHelper.isSessionInForeground(action.sessionKey)) {
                     playAlertSound(context)
+                    true
                 } else {
                     deliverNotification(
                         context,

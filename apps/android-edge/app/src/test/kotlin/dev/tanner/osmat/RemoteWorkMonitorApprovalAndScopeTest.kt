@@ -189,6 +189,76 @@ class RemoteWorkMonitorApprovalAndScopeTest {
     }
 
     @Test
+    fun `silent foreground approval settles without retry loop or duplicate banner on background switch`() {
+        val ctx = TestActivity(InMemoryPrefs())
+        var inForeground = true
+        var retryCount = 0
+        var soundAttempts = 0
+        var bannerCount = 0
+        val monitor = RemoteWorkMonitor(
+            onChange = {},
+            onFinish = {},
+            onApproval = { work, approval ->
+                val result = OsmatWorkOverlayManager.handlePolledApproval(
+                    ctx = ctx,
+                    work = work,
+                    approval = approval,
+                    shouldNotify = { true },
+                    isForeground = { inForeground && it == work.key },
+                    playSound = { soundAttempts++; false },
+                    postNotification = { _, _, _, _, _ -> bannerCount++; true },
+                )
+                if (result == OsmatWorkOverlayManager.PolledApprovalResult.RETRY) retryCount++
+                result != OsmatWorkOverlayManager.PolledApprovalResult.RETRY
+            },
+        )
+
+        val running = RemoteWork("pc-1", "hub-1", "t-1", 100L, title = "Build", state = "running", start = true)
+        monitor.update(running)
+        val waitingSnapshot = """{"runners":[{"runner_id":"pc-1","hello":{"pending_approvals":[
+          {"hub_session_id":"hub-1","turn_id":"t-1","host_generation":"g1","approval_id":"ap-fg-bg",
+           "tool_name":"bash","command_preview":"npm test"}]}}],
+          "sessions":[{"runner_id":"pc-1","binding":{"hub_session_id":"hub-1","current_turn_id":"t-1",
+          "host_generation":"g1","execution_state":"awaiting_permission"}}]}"""
+
+        repeat(5) {
+            val current = monitor.visibleWork().single()
+            val req = mapOf(current.key to current)
+            monitor.applyPollUpdates(req, RemoteWorkMonitor.reconcile(req, waitingSnapshot))
+        }
+        inForeground = false
+        val afterBg = monitor.visibleWork().single()
+        val reqBg = mapOf(afterBg.key to afterBg)
+        monitor.applyPollUpdates(reqBg, RemoteWorkMonitor.reconcile(reqBg, waitingSnapshot))
+
+        val metrics = "retryCount=$retryCount soundAttempts=$soundAttempts bannerCount=$bannerCount"
+        assertEquals(0, retryCount, metrics)
+        assertEquals(1, soundAttempts, metrics)
+        assertEquals(0, bannerCount, metrics)
+        assertTrue(AgentHubFcmPayloadHandler.duplicateApproval("ap-fg-bg"), metrics)
+
+        val directWork = RemoteWork("pc-1", "hub-7", "turn-1", 100L, title = "Build", state = "waiting")
+        val directApproval = WorkApproval("ap-fg-silent", "exec_shell", "npm test", "")
+        var directSounds = 0
+        var directBanners = 0
+        assertEquals(
+            OsmatWorkOverlayManager.PolledApprovalResult.NOTIFIED,
+            OsmatWorkOverlayManager.handlePolledApproval(
+                ctx = ctx,
+                work = directWork,
+                approval = directApproval,
+                shouldNotify = { true },
+                isForeground = { it == directWork.key },
+                playSound = { directSounds++; false },
+                postNotification = { _, _, _, _, _ -> directBanners++; true },
+            ),
+        )
+        assertEquals(1, directSounds)
+        assertEquals(0, directBanners)
+        assertTrue(AgentHubFcmPayloadHandler.duplicateApproval("ap-fg-silent"))
+    }
+
+    @Test
     fun `waiting approval retries across polls after notifications re-enabled or delivery fails`() {
         val ctx = TestActivity(InMemoryPrefs())
         var notificationsEnabled = false
