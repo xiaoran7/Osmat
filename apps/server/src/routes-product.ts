@@ -28,7 +28,7 @@ import { MAX_PROFILES, parseModelProfilesPatchFromBody } from './model-provider-
 import { handleModelProbeRoute } from './routes-product-models.js';
 import { handleWorkspaceDreams } from './routes-workspace-dreams.js';
 import { handleProductSkillsRoute } from './routes-skills.js';
-import { openOsmatHomeInExplorer, resolveDefaultOsmatHomeDir } from './osmat-home.js';
+import { openOsmatHomeInExplorer, resolveDefaultOsmatHomeDir, serializeOsmatHomeMetadata } from './osmat-home.js';
 import { connectLocalIntegration, discoverLocalIntegrations } from './local-integrations.js';
 import { getOrCreateWorkspaceOps, handleProductRuntimeRoute, probeHostCapabilities } from './routes-product-runtime.js';
 import { handleLocalMcpRoute } from './routes-local-mcp.js';
@@ -166,49 +166,15 @@ export async function handleOsmatProductRoute(
       magpieDiscovery: summaryMode ? { ...discovery, models: undefined } : discovery,
       agents: [getBuiltinOsmatAgent()],
       workspaces,
-      osmatHome: productStore.osmatHome
-        ? {
-            rootDir: productStore.osmatHome.rootDir,
-            configFile: productStore.osmatHome.configFile,
-            memoryDir: productStore.osmatHome.memoryDir,
-            skillsDir: productStore.osmatHome.skillsDir,
-            memoryPrivacy: productStore.osmatHome.memoryPrivacy,
-            initialized: productStore.osmatHome.initialized,
-          }
-        : {
-            rootDir: resolveDefaultOsmatHomeDir(),
-            configFile: `${resolveDefaultOsmatHomeDir()}/config.json`,
-            memoryDir: `${resolveDefaultOsmatHomeDir()}/memory`,
-            skillsDir: `${resolveDefaultOsmatHomeDir()}/skills`,
-            memoryPrivacy: 'file-only' as const,
-            initialized: false,
-          },
+      osmatHome: serializeOsmatHomeMetadata(productStore.osmatHome),
     }));
     return true;
   }
 
   if (method === 'GET' && pathname === '/v1/osmat-home') {
-    const layout = productStore.osmatHome;
-    const fallbackRoot = resolveDefaultOsmatHomeDir();
     sendJson(res, 200, {
       ok: true,
-      osmatHome: layout
-        ? {
-            rootDir: layout.rootDir,
-            configFile: layout.configFile,
-            memoryDir: layout.memoryDir,
-            skillsDir: layout.skillsDir,
-            memoryPrivacy: layout.memoryPrivacy,
-            initialized: layout.initialized,
-          }
-        : {
-            rootDir: fallbackRoot,
-            configFile: `${fallbackRoot}/config.json`,
-            memoryDir: `${fallbackRoot}/memory`,
-            skillsDir: `${fallbackRoot}/skills`,
-            memoryPrivacy: 'file-only' as const,
-            initialized: false,
-          },
+      osmatHome: serializeOsmatHomeMetadata(productStore.osmatHome),
     });
     return true;
   }

@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 加固 `.Osmat/config.json` 校验并暴露结构化配置诊断（`apps/server/src/osmat-home.ts`、`apps/server/src/routes-product.ts`）：在 `validateConfigBaseUrl` 拒绝 Magpie 控制面保留端口 `:3430`（`FORBIDDEN_CONTROL_PLANE_PORT`），在 `readOsmatConfigOverrides` 检测未知顶层键并记录 `UNKNOWN_CONFIG_KEY`（不打印原始值、保留合法同级字段），将解析/校验诊断持久化至 `OsmatHomeLayout.configDiagnostics` 并在 `syncOsmatConfigFile` 保存有效配置后清空；通过 `serializeOsmatHomeMetadata` 在 `GET /v1/osmat-home` 与 `GET /v1/product/bootstrap` 返回 `configDiagnostics`（`product-store.ts` 保持 797 行不变且零额外启动读盘），补充回归测试 `apps/server/test/osmat-home-and-auth.test.ts`。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
