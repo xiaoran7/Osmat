@@ -96,6 +96,35 @@ export interface ProductRunActionsDeps {
   >;
 }
 
+function dispatchPromptAndWaitForAcceptance(
+  sendPromptFn: ProductRunActionsDeps['sendPromptRef']['current'],
+  text: string,
+  sid: string,
+  opts: Omit<SendPromptOptions, 'onAccepted'>,
+): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (accepted: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve(accepted);
+    };
+    try {
+      Promise.resolve(
+        sendPromptFn(text, sid, {
+          ...opts,
+          onAccepted: () => finish(true),
+        }),
+      ).then(
+        (result) => finish(result === true),
+        () => finish(false),
+      );
+    } catch {
+      finish(false);
+    }
+  });
+}
+
 function toPendingRuntimeApproval(
   runId: string,
   sessionId: string,
@@ -623,11 +652,10 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     const branchOpts = connectionMode === 'server-hub'
       ? { branchParentId: userEntry.parentId ?? null }
       : { truncateBeforeEntryId: userEntry.id };
-    void sendPromptRef.current(userEntry.content ?? '', sid, {
+    return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, userEntry.content ?? '', sid, {
       ...(userEntry.images && userEntry.images.length > 0 ? { images: userEntry.images } : {}),
       ...branchOpts,
     });
-    return true;
   }, [activeSessionIdRef, connectionMode, pushToast, sendPromptRef, sessionsRef, startingRunRef, streamingRunRef]);
 
   const editUserEntryAndRerun = useCallback(async (userEntryId: string, nextText: string): Promise<boolean> => {
@@ -644,11 +672,10 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     const branchOpts = connectionMode === 'server-hub'
       ? { branchParentId: target.parentId ?? null }
       : { truncateBeforeEntryId: target.id };
-    void sendPromptRef.current(clean, sid, {
+    return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, clean, sid, {
       ...(target.images && target.images.length > 0 ? { images: target.images } : {}),
       ...branchOpts,
     });
-    return true;
   }, [activeSessionIdRef, connectionMode, pushToast, sendPromptRef, sessionsRef, startingRunRef, streamingRunRef]);
 
   const retryLastTurn = useCallback(async (): Promise<boolean> => {
@@ -667,11 +694,10 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         const branchOpts = connectionMode === 'server-hub'
           ? { branchParentId: e.parentId ?? null }
           : { truncateBeforeEntryId: e.id };
-        void sendPromptRef.current(e.content ?? '', sid, {
+        return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, e.content ?? '', sid, {
           ...(e.images && e.images.length > 0 ? { images: e.images } : {}),
           ...branchOpts,
         });
-        return true;
       }
     }
     return false;

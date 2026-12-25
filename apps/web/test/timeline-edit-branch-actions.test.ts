@@ -547,11 +547,146 @@ describe('TimelineMessageActions Edit & Branch wiring', () => {
     )!;
     expect((unlockedSaveBtn.props as { disabled?: boolean }).disabled).toBe(false);
     (unlockedSaveBtn.props as { onClick: () => void }).onClick();
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(sendPromptMock).toHaveBeenCalledWith('Draft edited while A runs', 'sess-b', { branchParentId: null });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sendPromptMock).toHaveBeenCalledWith(
+      'Draft edited while A runs',
+      'sess-b',
+      expect.objectContaining({ branchParentId: null, onAccepted: expect.any(Function) }),
+    );
     const treeClosed = renderWithHarness(OsmatRemoteTimeline, { store: makeCrossStore(null), isMobile: false, chatPrefs }, timelineHarness);
     expect(collectElements(treeClosed, 'textarea')).toHaveLength(0);
+
+    unmountHarness(timelineHarness);
+    unmountHarness(actionsHarness);
+  });
+
+  it('keeps inline editor open when sendPrompt rejects (mock false, thrown error, or real deleted session) and closes immediately on onAccepted without waiting for stream completion', async () => {
+    const entriesB = makeEntries('r_');
+    const sessionB = {
+      sessionId: 'sess-r',
+      title: 'Session R',
+      pinned: false,
+      archived: false,
+      modelId: 'm1',
+      harnessMode: 'auto',
+      executionPlane: 'cloud-hub',
+      createdAt: '2026-12-24T00:00:00Z',
+      updatedAt: '2026-12-24T00:01:05Z',
+      entries: entriesB,
+      activeLeafId: 'r_a1',
+      todos: [],
+    } as unknown as PersistentChatSession;
+    const deletedSessionIdsRef = { current: new Set<string>() };
+    const sendPromptRef = { current: vi.fn().mockResolvedValue(false) as ReturnType<typeof useProductRunActions>['sendPrompt'] };
+    const actionsHarness = createHarness();
+    const runActions = renderWithHarness(
+      () =>
+        useProductRunActions({
+          connectionMode: 'server-hub',
+          settings: {} as never,
+          hostCapabilities: {} as never,
+          models: [],
+          selectedWorkspacePath: '',
+          selectedAgentId: 'osmat',
+          strengthProfile: 'auto',
+          selectedModelId: 'm1',
+          harnessMode: 'auto',
+          executionPlane: 'cloud-hub',
+          effortLevel: '',
+          quotesByScopeRef: { current: {} },
+          imagesByScopeRef: { current: {} },
+          clearQuotes: vi.fn(),
+          clearImageAttachments: vi.fn(),
+          pendingApproval: null,
+          setPendingApproval: vi.fn(),
+          setActivePageState: vi.fn(),
+          setSessions: vi.fn(),
+          setStreamingRun: vi.fn(),
+          setLastRunAborted: vi.fn(),
+          setQueuedBySession: vi.fn(),
+          setCheckpoints: vi.fn(),
+          setCompiledPrompt: vi.fn(),
+          setActiveSessionId: vi.fn(),
+          enqueuePrompt: vi.fn(),
+          removeQueuedPrompt: vi.fn(),
+          pushToast: vi.fn(),
+          refreshAgentHub: vi.fn().mockResolvedValue(undefined),
+          refreshBootstrap: vi.fn().mockResolvedValue(undefined),
+          activeSessionIdRef: { current: 'sess-r' },
+          sessionsRef: { current: [sessionB] },
+          streamingRunRef: { current: null },
+          queuedBySessionRef: { current: {} },
+          runAbortRef: { current: null },
+          manualAbortedRef: { current: false },
+          startingRunRef: { current: false },
+          runEpochRef: { current: 1 },
+          activeRunSettledRef: { current: null },
+          deletedSessionIdsRef,
+          sendPromptRef,
+        }),
+      {},
+      actionsHarness,
+    ) as ReturnType<typeof useProductRunActions>;
+
+    const chatPrefs = { showReasoning: false, showToolActivity: true, mergeAdjacentTools: true, showTimestamps: false, suggestedReplies: false };
+    const timelineHarness = createHarness();
+    const store = makeStore({
+      sessionId: 'sess-r',
+      entries: entriesB,
+      streamingRun: null,
+      editUserEntryAndRerun: runActions.editUserEntryAndRerun,
+      regenerateFromEntry: runActions.regenerateFromEntry,
+      retryLastTurn: runActions.retryLastTurn,
+    });
+
+    // Open inline editor and enter draft
+    const initialTree = renderWithHarness(OsmatRemoteTimeline, { store, isMobile: false, chatPrefs }, timelineHarness);
+    (collectElements(initialTree, MessageActionRow)[0]!.props as { onEditResend: (id: string, text: string) => void })
+      .onEditResend('r_u1', 'Original prompt');
+    let editTree = renderWithHarness(OsmatRemoteTimeline, { store, isMobile: false, chatPrefs }, timelineHarness);
+    (collectElements(editTree, 'textarea')[0]!.props as { onChange: (e: { target: { value: string } }) => void }).onChange({
+      target: { value: 'Draft that must survive rejection' },
+    });
+    editTree = renderWithHarness(OsmatRemoteTimeline, { store, isMobile: false, chatPrefs }, timelineHarness);
+
+    // 1) Mock sendPrompt returns false -> edit/regenerate/retry all return false and editor stays open with draft
+    const saveBtn = collectElements(editTree, 'button').find((b) => (b.props as { children?: unknown }).children === '保存并重发')!;
+    (saveBtn.props as { onClick: () => void }).onClick();
+    await new Promise((r) => setTimeout(r, 0));
+    let stillEditingTree = renderWithHarness(OsmatRemoteTimeline, { store, isMobile: false, chatPrefs }, timelineHarness);
+    expect((collectElements(stillEditingTree, 'textarea')[0]?.props as { value?: string } | undefined)?.value)
+      .toBe('Draft that must survive rejection');
+    expect(await runActions.regenerateFromEntry('r_a1')).toBe(false);
+    expect(await runActions.retryLastTurn()).toBe(false);
+
+    // 2) Mock sendPrompt rejects -> editUserEntryAndRerun returns false and editor stays open
+    sendPromptRef.current = vi.fn().mockRejectedValue(new Error('network down'));
+    expect(await runActions.editUserEntryAndRerun('r_u1', 'Draft that must survive rejection')).toBe(false);
+
+    // 3) Real sendPrompt rejects when session is being deleted -> returns false and preserves draft
+    sendPromptRef.current = runActions.sendPrompt;
+    deletedSessionIdsRef.current.add('sess-r');
+    const saveBtnDeleted = collectElements(stillEditingTree, 'button').find((b) => (b.props as { children?: unknown }).children === '保存并重发')!;
+    (saveBtnDeleted.props as { onClick: () => void }).onClick();
+    await new Promise((r) => setTimeout(r, 0));
+    stillEditingTree = renderWithHarness(OsmatRemoteTimeline, { store, isMobile: false, chatPrefs }, timelineHarness);
+    expect((collectElements(stillEditingTree, 'textarea')[0]?.props as { value?: string } | undefined)?.value)
+      .toBe('Draft that must survive rejection');
+
+    // 4) sendPrompt triggers onAccepted while SSE stream promise remains pending -> closes editor immediately without waiting for stream end
+    let resolveStream!: (ok: boolean) => void;
+    sendPromptRef.current = vi.fn((_text, _sid, opts) => {
+      opts?.onAccepted?.();
+      return new Promise<boolean>((resolve) => {
+        resolveStream = resolve;
+      });
+    });
+    const saveBtnAccept = collectElements(stillEditingTree, 'button').find((b) => (b.props as { children?: unknown }).children === '保存并重发')!;
+    (saveBtnAccept.props as { onClick: () => void }).onClick();
+    await new Promise((r) => setTimeout(r, 0));
+    const closedTree = renderWithHarness(OsmatRemoteTimeline, { store, isMobile: false, chatPrefs }, timelineHarness);
+    expect(collectElements(closedTree, 'textarea')).toHaveLength(0);
+    resolveStream(true);
 
     unmountHarness(timelineHarness);
     unmountHarness(actionsHarness);
