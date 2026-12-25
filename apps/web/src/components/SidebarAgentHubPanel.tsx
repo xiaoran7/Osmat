@@ -28,6 +28,11 @@ import {
   createSidebarArchiveController,
   type SidebarArchiveDeps,
 } from '../state/sidebarArchiveController';
+import {
+  openSidebarConversation,
+  openSidebarSubagent,
+  type SidebarOpenSessionDeps,
+} from '../state/sidebarSessionOpen';
 import { getNativeApprovalsList } from '../state/nativeApprovalStore';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
@@ -274,18 +279,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     });
   }, []);
 
-  const openDepsRef = useRef({
-    batchMode,
-    isMobile,
-    onOpenLocalSession,
-    onOpenRemoteSession,
-    selectLocalSession: store.selectSession,
-    setDrawerOpen: store.setDrawerOpen,
-    selectRemoteSession: agentHub.selectRemoteSession,
-    runners: agentHub.runners,
-    resumeCandidate: agentHub.resumeCandidate,
-  });
-  openDepsRef.current = {
+  const openDeps: SidebarOpenSessionDeps = {
     batchMode,
     isMobile,
     onOpenLocalSession,
@@ -296,6 +290,8 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     runners: agentHub.runners,
     resumeCandidate: agentHub.resumeCandidate,
   };
+  const openDepsRef = useRef(openDeps);
+  openDepsRef.current = openDeps;
 
   const handleToggleExpandParent = useCallback((parentKey: string, nextExpanded: boolean) => {
     triggerTactileFeedback('tick');
@@ -307,59 +303,11 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   }, []);
 
   const handleOpenSubagent = useCallback((sub: AgentHubSidebarSubItem) => {
-    const deps = openDepsRef.current;
-    if (!sub.canOpen) return;
-    triggerTactileFeedback('tick');
-    if (sub.kind === 'bound' && sub.hubSessionId) {
-      if (deps.onOpenRemoteSession) deps.onOpenRemoteSession(sub.runnerId, sub.hubSessionId);
-      else deps.selectRemoteSession(sub.runnerId, sub.hubSessionId);
-      if (deps.isMobile) deps.setDrawerOpen(false);
-      return;
-    }
-    if (sub.candidate) {
-      const runner = deps.runners.find((r) => r.id === sub.runnerId);
-      if (!runner) return;
-      if (deps.isMobile) deps.setDrawerOpen(false);
-      void deps.resumeCandidate(runner, sub.candidate, {
-        onOptimisticOpen: (rid, hid) => {
-          if (deps.onOpenRemoteSession) deps.onOpenRemoteSession(rid, hid);
-          else deps.selectRemoteSession(rid, hid);
-        },
-      });
-    }
+    openSidebarSubagent(sub, openDepsRef.current);
   }, []);
 
   const handleOpenItem = useCallback((item: Conversation) => {
-    const deps = openDepsRef.current;
-    if (deps.batchMode) {
-      triggerTactileFeedback('tick');
-      toggleBatchKey(conversationSelectionKey(item));
-      return;
-    }
-    if (!item.canOpen) return;
-    triggerTactileFeedback('tick');
-    if (item.kind === 'local') {
-      if (deps.onOpenLocalSession) deps.onOpenLocalSession(item.session.sessionId);
-      else deps.selectLocalSession(item.session.sessionId);
-      return;
-    }
-    if (item.kind === 'bound' && item.hubSessionId) {
-      if (deps.onOpenRemoteSession) deps.onOpenRemoteSession(item.runnerId, item.hubSessionId);
-      else deps.selectRemoteSession(item.runnerId, item.hubSessionId);
-      if (deps.isMobile) deps.setDrawerOpen(false);
-      return;
-    }
-    if (item.kind === 'candidate' && item.candidate) {
-      const runner = deps.runners.find((r) => r.id === item.runnerId);
-      if (!runner) return;
-      if (deps.isMobile) deps.setDrawerOpen(false);
-      void deps.resumeCandidate(runner, item.candidate, {
-        onOptimisticOpen: (rid, hid) => {
-          if (deps.onOpenRemoteSession) deps.onOpenRemoteSession(rid, hid);
-          else deps.selectRemoteSession(rid, hid);
-        },
-      });
-    }
+    openSidebarConversation(item, openDepsRef.current, toggleBatchKey);
   }, [toggleBatchKey]);
 
   const archiveLocation = archiveStore.localOnly ? (isEn ? ' on this device' : '（本机）') : '';
