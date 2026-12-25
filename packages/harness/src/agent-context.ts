@@ -1,12 +1,13 @@
 import type {
   CompactionPayload, ContextEditPayload, RunStreamSseEvent, SessionTreeEntry, TodoChecklistItem,
-  WireConversationMessage, WireProtocol, WireTokenUsage, WireToolSchema,
+  WireConversationMessage, WireProtocol, WireTokenUsage, WireToolSchema, WireTurnResult,
 } from '@osmat/protocol';
 import {
   buildStructuredCompactionSummary,
   estimateTranscriptTokens,
   findAssistantCutEntryId,
   findFirstKeptEntryId,
+  isContextOverflowError,
   isCountedUserTurnEntry,
   MAX_SUMMARY_READ_FILES,
   isManualCompactMetaEntry,
@@ -28,6 +29,7 @@ export interface CheckpointRequest {
   goal: string;
   keepRecentTurns: number;
   foldOnly?: boolean;
+  forceFoldAllToolResults?: boolean;
   nextSteps?: string[];
   keyDecisions?: string[];
 }
@@ -398,6 +400,16 @@ export function prepareCheckpoint(params: {
     return { projected, edits, summary, compaction };
   };
 
+  const tightestAssistantCutId = () => {
+    const assistantCutId = findAssistantCutEntryId(history, request.keepRecentTurns, params.keepRecentTokens);
+    const initialCutIdx = Math.max(0, history.findIndex(entry => entry.id === firstKeptEntryId));
+    const assistantCutIdx = assistantCutId ? history.findIndex(entry => entry.id === assistantCutId) : -1;
+    return assistantCutId && assistantCutIdx > initialCutIdx ? assistantCutId : firstKeptEntryId;
+  };
+  if (request.trigger === 'overflow-recovery' && !request.foldOnly && request.forceFoldAllToolResults) {
+    return stageForCut(tightestAssistantCutId(), true);
+  }
+
   let candidateCutId = firstKeptEntryId;
   let staged = stageForCut(firstKeptEntryId);
   if (
@@ -405,10 +417,8 @@ export function prepareCheckpoint(params: {
     !request.foldOnly &&
     staged.compaction.tokensAfter >= staged.compaction.tokensBefore
   ) {
-    const assistantCutId = findAssistantCutEntryId(history, request.keepRecentTurns, params.keepRecentTokens);
-    const initialCutIdx = Math.max(0, history.findIndex(entry => entry.id === firstKeptEntryId));
-    const assistantCutIdx = assistantCutId ? history.findIndex(entry => entry.id === assistantCutId) : -1;
-    if (assistantCutId && assistantCutIdx > initialCutIdx) {
+    const assistantCutId = tightestAssistantCutId();
+    if (assistantCutId !== firstKeptEntryId) {
       candidateCutId = assistantCutId;
       staged = stageForCut(assistantCutId);
     }
@@ -494,4 +504,59 @@ export function commitStagedCompaction(params: {
   });
   params.onCommitted(compaction);
   return compaction;
+}
+
+export async function recoverContextOverflow(params: {
+  initialResult: WireTurnResult;
+  goal: string;
+  overflowRecoveriesUsed: number;
+  signal?: AbortSignal;
+  onProtocolUsed?: (protocol: WireProtocol) => void;
+  stageCompaction: (request: CheckpointRequest) => StagedCheckpoint;
+  invokeWireTurn: (overrideMessages: WireConversationMessage[]) => Promise<WireTurnResult>;
+  commitCompaction: (staged: StagedCheckpoint) => CompactionPayload | undefined;
+}): Promise<{ turnRes: WireTurnResult; overflowRecoveriesUsed: number; committed: boolean }> {
+  const maxRecoveries = 2;
+  let turnRes = params.initialResult;
+  let used = params.overflowRecoveriesUsed;
+
+  if (turnRes.ok || !isContextOverflowError(turnRes.errorMessage) || params.signal?.aborted || used >= maxRecoveries) {
+    return { turnRes, overflowRecoveriesUsed: used, committed: false };
+  }
+
+  params.onProtocolUsed?.(turnRes.protocolUsed);
+  const baseRequest: CheckpointRequest = {
+    trigger: 'overflow-recovery',
+    summary: 'Context limit',
+    goal: params.goal,
+    keepRecentTurns: 1,
+  };
+
+  const stage1 = params.stageCompaction(baseRequest);
+  if (!canCommitStagedCompaction(stage1, params.signal)) {
+    return { turnRes, overflowRecoveriesUsed: used, committed: false };
+  }
+
+  used += 1;
+  turnRes = await params.invokeWireTurn(stage1.projected);
+  if (turnRes.ok && !params.signal?.aborted) {
+    return { turnRes, overflowRecoveriesUsed: used, committed: Boolean(params.commitCompaction(stage1)) };
+  }
+
+  if (!turnRes.ok && isContextOverflowError(turnRes.errorMessage) && !params.signal?.aborted && used < maxRecoveries) {
+    params.onProtocolUsed?.(turnRes.protocolUsed);
+    const stage2 = params.stageCompaction({ ...baseRequest, forceFoldAllToolResults: true });
+    if (
+      canCommitStagedCompaction(stage2, params.signal) &&
+      stage2.compaction.tokensAfter < stage1.compaction.tokensAfter
+    ) {
+      used += 1;
+      turnRes = await params.invokeWireTurn(stage2.projected);
+      if (turnRes.ok && !params.signal?.aborted) {
+        return { turnRes, overflowRecoveriesUsed: used, committed: Boolean(params.commitCompaction(stage2)) };
+      }
+    }
+  }
+
+  return { turnRes, overflowRecoveriesUsed: used, committed: false };
 }
