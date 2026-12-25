@@ -241,6 +241,46 @@ export function locateActiveFindMark(
   return marks[match.localOccurrenceIndex] ?? null;
 }
 
+export function revealCollapsedDetailsAncestors(
+  mark: HTMLElement,
+  stopAt?: HTMLElement | null,
+): boolean {
+  let openedAny = false;
+  let child: HTMLElement | null = mark;
+  let current: HTMLElement | null = mark.parentElement;
+  while (current && current !== stopAt) {
+    if (current.tagName.toUpperCase() === 'DETAILS') {
+      const isInOwnSummary = child !== null && child.tagName.toUpperCase() === 'SUMMARY';
+      if (!isInOwnSummary) {
+        const details = current as HTMLDetailsElement;
+        if (!details.open) {
+          details.open = true;
+          openedAny = true;
+        }
+      }
+    }
+    child = current;
+    current = current.parentElement;
+  }
+  return openedAny;
+}
+
+export function scrollFindMarkIntoHost(
+  mark: HTMLElement,
+  host: HTMLElement,
+  zoom: number,
+): boolean {
+  if (!host.clientHeight) return false;
+  const hostRect = host.getBoundingClientRect();
+  const markRect = mark.getBoundingClientRect();
+  if (markRect.height <= 0 && markRect.width <= 0) return false;
+  const maxTop = Math.max(0, host.scrollHeight - host.clientHeight);
+  const markTopInHost = host.scrollTop + (markRect.top - hostRect.top) / zoom;
+  const centeredTop = markTopInHost - Math.max(0, (host.clientHeight - markRect.height / zoom) / 2);
+  host.scrollTop = Math.max(0, Math.min(Math.round(centeredTop), maxTop));
+  return true;
+}
+
 export function resolveMatchAnchorMessageId(match: TimelineFindMatch): string {
   if (match.toolItemId) return `tool:${match.toolItemId}`;
   if (match.blockKind === 'tool_group') return `activity:${match.entryId}`;

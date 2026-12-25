@@ -19,6 +19,7 @@ import {
   isClipboardFileNameEcho,
 } from '../src/lib/composerAttachmentIntake';
 import { createImeCompositionGuard } from '../src/utils/useImeCompositionGuard';
+import { assertPostCompositionEscapeTabAndIdempotency } from './ime-guard-test-helpers';
 import type { ComposerImageAttachment } from '../src/types/product';
 import { LiveTurnProgress } from '../src/components/LiveTurnProgress';
 import { OsmatErrorBoundary } from '../src/components/OsmatErrorBoundary';
@@ -781,5 +782,6 @@ describe('Osmat v2.7.7 — Mobile UX, Replay Dedupe, Silent Queue, Progressive T
     guard.onCompositionEnd({ timeStamp: 4000 });
     nowMs = 4120;
     expect(guard.isComposingKeyEvent({ key: 'Enter', timeStamp: 4120, nativeEvent: { isComposing: false } })).toBe(false);
+    assertPostCompositionEscapeTabAndIdempotency();
   });
 });

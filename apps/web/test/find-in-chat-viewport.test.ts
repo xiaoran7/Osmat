@@ -78,6 +78,8 @@ import { OsmatRemoteTimeline } from '../src/components/OsmatRemoteTimeline';
 import {
   buildTimelineFindIndex,
   locateActiveFindMark,
+  revealCollapsedDetailsAncestors,
+  scrollFindMarkIntoHost,
   stepFindMatchIndex,
 } from '../src/utils/timelineFindIndex';
 import {
@@ -304,6 +306,129 @@ describe('@osmat/web timelineFindIndex pure match indexer', () => {
     expect(locateActiveFindMark(root, repeatedIndex.matches[0]!)).toBe(mark0);
     expect(locateActiveFindMark(root, repeatedIndex.matches[1]!)).toBe(mark1);
     expect(locateActiveFindMark(root, { ...repeatedIndex.matches[1]!, localOccurrenceIndex: 2 })).toBeNull();
+  });
+
+  it('reveals only collapsed ancestor Markdown <details> on demand before measuring and scrolling, keeping siblings and manual collapse intact', () => {
+    const markdown = [
+      '<details>',
+      '<summary>More</summary>',
+      '',
+      'needle',
+      '',
+      '</details>',
+      '',
+      '<details>',
+      '<summary>Sibling</summary>',
+      '',
+      'unrelated body',
+      '',
+      '</details>',
+    ].join('\n');
+
+    const entry: SessionTreeEntry = {
+      id: 'md-details-entry',
+      parentId: null,
+      timestamp: '2026-12-25T00:00:00Z',
+      kind: 'assistant',
+      harnessMode: 'auto',
+      content: markdown,
+    };
+    const index = buildTimelineFindIndex(buildTimelineBlocks([entry], false, true), 'needle', true);
+    expect(index.totalCount).toBe(1);
+
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(MarkdownView, { content: markdown, findQuery: 'needle', keyPrefix: 'details-test' }),
+      ),
+    );
+    expect(html).toContain('<details class="md-details"><summary class="md-details-summary"><span>More</span></summary><div class="md-details-body">');
+    expect(html).not.toContain('<details class="md-details" open=');
+    expect(html).toContain('<mark class="chat-find-mark">needle</mark>');
+
+    type FakeEl = {
+      tagName: string;
+      open?: boolean;
+      parentElement: FakeEl | null;
+      getBoundingClientRect?: () => { top: number; height: number; width: number };
+    };
+    const link = (parent: FakeEl | null, el: Omit<FakeEl, 'parentElement'>): FakeEl => ({
+      ...el,
+      parentElement: parent,
+    });
+    const isHiddenByClosedDetails = (node: FakeEl): boolean => {
+      let child: FakeEl = node;
+      let cur = node.parentElement;
+      while (cur) {
+        if (cur.tagName === 'DETAILS' && child.tagName !== 'SUMMARY' && !cur.open) return true;
+        child = cur;
+        cur = cur.parentElement;
+      }
+      return false;
+    };
+
+    const root = link(null, { tagName: 'DIV' });
+    const firstDetails = link(root, { tagName: 'DETAILS', open: false });
+    const firstSummary = link(firstDetails, { tagName: 'SUMMARY' });
+    const firstSummaryMark = link(firstSummary, { tagName: 'MARK' });
+    const firstBody = link(firstDetails, { tagName: 'DIV' });
+    const firstBodyMark = link(firstBody, { tagName: 'MARK' });
+    firstBodyMark.getBoundingClientRect = () => (
+      isHiddenByClosedDetails(firstBodyMark)
+        ? { top: 0, height: 0, width: 0 }
+        : { top: 620, height: 20, width: 48 }
+    );
+
+    const siblingDetails = link(root, { tagName: 'DETAILS', open: false });
+    const siblingBody = link(siblingDetails, { tagName: 'DIV' });
+    const siblingMark = link(siblingBody, { tagName: 'MARK' });
+
+    const host = {
+      clientHeight: 400,
+      scrollHeight: 1600,
+      scrollTop: 0,
+      getBoundingClientRect: () => ({ top: 0, height: 400, width: 800 }),
+    } as unknown as HTMLElement;
+
+    // Collapsed details hides body mark (0x0 rect), so scroll cannot center until revealed
+    expect(scrollFindMarkIntoHost(firstBodyMark as unknown as HTMLElement, host, 1)).toBe(false);
+    expect(host.scrollTop).toBe(0);
+
+    // Revealing active mark opens only its ancestor <details>, leaving sibling closed, then scrolls to center
+    expect(revealCollapsedDetailsAncestors(firstBodyMark as unknown as HTMLElement, root as unknown as HTMLElement)).toBe(true);
+    expect(firstDetails.open).toBe(true);
+    expect(siblingDetails.open).toBe(false);
+    expect(scrollFindMarkIntoHost(firstBodyMark as unknown as HTMLElement, host, 1)).toBe(true);
+    expect(host.scrollTop).toBe(430);
+
+    // User manually collapses firstDetails; stepping to sibling does not re-open firstDetails
+    firstDetails.open = false;
+    expect(revealCollapsedDetailsAncestors(siblingMark as unknown as HTMLElement, root as unknown as HTMLElement)).toBe(true);
+    expect(siblingDetails.open).toBe(true);
+    expect(firstDetails.open).toBe(false);
+
+    // A mark inside <summary> is already visible and must not expand its own <details>
+    expect(revealCollapsedDetailsAncestors(firstSummaryMark as unknown as HTMLElement, root as unknown as HTMLElement)).toBe(false);
+    expect(firstDetails.open).toBe(false);
+
+    // Nested <details>: inner summary mark opens outer only; inner body mark opens both
+    const outerDetails = link(root, { tagName: 'DETAILS', open: false });
+    const outerBody = link(outerDetails, { tagName: 'DIV' });
+    const innerDetails = link(outerBody, { tagName: 'DETAILS', open: false });
+    const innerSummary = link(innerDetails, { tagName: 'SUMMARY' });
+    const innerSummaryMark = link(innerSummary, { tagName: 'MARK' });
+    const innerBody = link(innerDetails, { tagName: 'DIV' });
+    const innerBodyMark = link(innerBody, { tagName: 'MARK' });
+
+    expect(revealCollapsedDetailsAncestors(innerSummaryMark as unknown as HTMLElement, root as unknown as HTMLElement)).toBe(true);
+    expect(outerDetails.open).toBe(true);
+    expect(innerDetails.open).toBe(false);
+
+    outerDetails.open = false;
+    expect(revealCollapsedDetailsAncestors(innerBodyMark as unknown as HTMLElement, root as unknown as HTMLElement)).toBe(true);
+    expect(outerDetails.open).toBe(true);
+    expect(innerDetails.open).toBe(true);
   });
 });
 

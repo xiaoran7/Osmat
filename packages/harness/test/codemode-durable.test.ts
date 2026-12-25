@@ -13,6 +13,7 @@ import {
   parseSpecWeightGrams,
   resumeParkedRunWithSignal,
   sliceTranscriptWithGap,
+  stableJson,
 } from '../src/index.js';
 
 function makeEntries(count: number): SessionTreeEntry[] {
@@ -133,8 +134,11 @@ describe('@osmat/harness — Custom Codemode Sandbox, Crash Replay & Security Gu
 
     const vscreenReplay = await executeCustomCodemodeScript(vscreenSource, { simulateCrashReplay: true });
     expect(vscreenReplay.ok).toBe(true);
-    expect(vscreenReplay.journal.slice(0, -1).every((j) => j.replayedFromJournal && j.durationMs === 0.4)).toBe(true);
-    expect(vscreenReplay.journal.at(-1)?.replayedFromJournal).toBe(false);
+    expect(vscreenReplay.journal[0]?.toolName).toBe('ui_compact_query');
+    expect(vscreenReplay.journal[0]?.replayedFromJournal).toBe(true);
+    expect(vscreenReplay.journal[0]?.durationMs).toBe(0.4);
+    expect(vscreenReplay.journal.slice(1).every((j) => j.replayedFromJournal === false)).toBe(true);
+    expect(vscreenReplay.journal.filter((j) => j.replaySafety === 'unsafe' && j.replayedFromJournal)).toHaveLength(0);
     expect(vscreenReplay.totalDurationMs).toBeLessThan(vscreenFresh.totalDurationMs);
 
     const typoCustom = await executeCustomCodemodeScript(getPresetCodemodeSource('typo_proxy_guard'));
@@ -372,6 +376,148 @@ describe('@osmat/harness — Custom Codemode Sandbox, Crash Replay & Security Gu
     const runtimeFetchAttempt = await executeCustomCodemodeScript("return await fetch('https://example.com');");
     expect(runtimeFetchAttempt.ok).toBe(false);
     expect(runtimeFetchAttempt.errorHint).toContain('TypeError');
+  });
+
+  it('re-executes instead of returning stale cache when argsKey diverges and matches canonical key order', async () => {
+    const readSpy = vi.fn((args: Record<string, unknown>) => ({
+      result: { content: `fresh:${String(args.path)}`, totalLines: 1 },
+      durationMs: 2.5,
+    }));
+    const journal: CodemodeJournalEntry[] = [];
+    const proxy = createGuardedToolsProxy(
+      getDefaultCodemodeTools(),
+      { read_file: readSpy },
+      journal,
+      new Map([
+        [1, {
+          seq: 1,
+          toolName: 'read_file',
+          argsKey: stableJson({ path: 'a.ts', startLine: 1 }),
+          result: { content: 'cached:a.ts', totalLines: 1 },
+          resultPreview: '{"content":"cached:a.ts"}',
+        }],
+        [2, {
+          seq: 2,
+          toolName: 'read_file',
+          argsKey: stableJson({ path: 'b.ts', startLine: 1 }),
+          result: { content: 'cached:b.ts', totalLines: 1 },
+          resultPreview: '{"content":"cached:b.ts"}',
+        }],
+      ]),
+    );
+
+    // Same arguments with different key order still hit the canonical argsKey cache.
+    const sameOrderRes = proxy.read_file!({ startLine: 1, path: 'a.ts' }) as { content: string };
+    expect(sameOrderRes.content).toBe('cached:a.ts');
+    expect(journal[0]?.replayedFromJournal).toBe(true);
+    expect(readSpy).not.toHaveBeenCalled();
+
+    // Diverged arguments must bypass priorJournal and execute fresh.
+    const divergedRes = proxy.read_file!({ path: 'c.ts', startLine: 1 }) as { content: string };
+    expect(divergedRes.content).toBe('fresh:c.ts');
+    expect(journal[1]?.replayedFromJournal).toBe(false);
+    expect(readSpy).toHaveBeenCalledTimes(1);
+
+    const originalBuildHandlers = codemodeModule.buildDefaultCodemodeHandlers;
+    let customReadCalls = 0;
+    const spy = vi.spyOn(codemodeModule, 'buildDefaultCodemodeHandlers').mockImplementation(() => {
+      const base = originalBuildHandlers();
+      return {
+        ...base,
+        read_file: (args) => {
+          customReadCalls += 1;
+          return { result: { content: `run-${customReadCalls}:${String(args.path)}`, totalLines: 1 }, durationMs: 2.5 };
+        },
+      };
+    });
+    try {
+      const customDiverged = await executeCustomCodemodeScript(
+        "const r = await tools.read_file({ path: 'dynamic-' + String(Math.random()) }); return r.content;",
+        { simulateCrashReplay: true },
+      );
+      expect(customDiverged.ok).toBe(true);
+      expect(customReadCalls).toBe(2);
+      expect(customDiverged.journal[0]?.replayedFromJournal).toBe(false);
+      expect(customDiverged.finalOutput).toContain('run-2:dynamic-');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('stops simulateCrashReplay dry passes before unsafe tools across custom scripts, presets, first-call unsafe, and Promise.all', async () => {
+    const originalBuildHandlers = codemodeModule.buildDefaultCodemodeHandlers;
+    const tapSpy = vi.fn((args: Record<string, unknown>) => ({
+      result: { tapped: true, target: String(args.target ?? 'btn') },
+      durationMs: 6.1,
+    }));
+    const mediaSpy = vi.fn((args: Record<string, unknown>) => ({
+      result: { ok: true, trackTitle: String(args.action ?? 'play') },
+      durationMs: 3.2,
+    }));
+    const spy = vi.spyOn(codemodeModule, 'buildDefaultCodemodeHandlers').mockImplementation(() => {
+      const base = originalBuildHandlers();
+      return {
+        ...base,
+        tap_norm_anchor: tapSpy,
+        media_transport: mediaSpy,
+      };
+    });
+
+    try {
+      // 1. Safe prefix + trailing unsafe tap_norm_anchor: safe call replays, unsafe executes exactly once.
+      const trailingTap = await executeCustomCodemodeScript(
+        [
+          "const snap = await tools.ui_compact_query({ surface: 'vscreen', attempt: 1 });",
+          "return await tools.tap_norm_anchor({ x: 0.5, y: 0.5, target: snap.popup ? snap.popup.id : 'btn' });",
+        ].join('\n'),
+        { simulateCrashReplay: true },
+      );
+      expect(trailingTap.ok).toBe(true);
+      expect(tapSpy).toHaveBeenCalledTimes(1);
+      expect(trailingTap.journal.map((j) => j.replayedFromJournal)).toEqual([true, false]);
+
+      // 2. First call is unsafe (media_transport): dry pass stops with empty journal, executes once.
+      const firstUnsafe = await executeCustomCodemodeScript(
+        "return await tools.media_transport({ action: 'pause' });",
+        { simulateCrashReplay: true },
+      );
+      expect(firstUnsafe.ok).toBe(true);
+      expect(mediaSpy).toHaveBeenCalledTimes(1);
+      expect(firstUnsafe.journal.map((j) => j.replayedFromJournal)).toEqual([false]);
+
+      // 3. Parallel Promise.all mixing safe and unsafe calls: zero unsafe execution during dry pass.
+      tapSpy.mockClear();
+      const parallelMix = await executeCustomCodemodeScript(
+        [
+          'const [readRes, tapRes] = await Promise.all([',
+          "  tools.read_file({ path: 'a.ts' }),",
+          "  tools.tap_norm_anchor({ x: 0.2, y: 0.3, target: 'parallel-btn' }),",
+          ']);',
+          'return { readRes, tapRes };',
+        ].join('\n'),
+        { simulateCrashReplay: true },
+      );
+      expect(parallelMix.ok).toBe(true);
+      expect(tapSpy).toHaveBeenCalledTimes(1);
+      expect(parallelMix.journal.map((j) => j.replayedFromJournal)).toEqual([true, false]);
+
+      // 4. executeCodemodePreset('vscreen_scroll_anchor', { simulateCrashReplay: true }) replays only safe prefix.
+      const presetReplay = executeCodemodePreset('vscreen_scroll_anchor', { simulateCrashReplay: true });
+      expect(presetReplay.ok).toBe(true);
+      expect(presetReplay.journal[0]?.toolName).toBe('ui_compact_query');
+      expect(presetReplay.journal[0]?.replayedFromJournal).toBe(true);
+      expect(presetReplay.journal.slice(1).every((j) => j.replayedFromJournal === false)).toBe(true);
+      expect(presetReplay.journal.filter((j) => j.replaySafety === 'unsafe' && j.replayedFromJournal)).toHaveLength(0);
+      expect(presetReplay.journal.filter((j) => j.toolName === 'tap_norm_anchor')).toHaveLength(2);
+      expect(presetReplay.journal.filter((j) => j.toolName === 'ui_scroll_vscreen')).toHaveLength(3);
+
+      // 5. All-safe preset keeps Math.max(1, dryJournal.length - 1) checkpoint so final safe call runs fresh.
+      const skuPresetReplay = executeCodemodePreset('sku_unit_price_compare', { simulateCrashReplay: true });
+      expect(skuPresetReplay.ok).toBe(true);
+      expect(skuPresetReplay.journal.map((j) => j.replayedFromJournal)).toEqual([true, true, false]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 
