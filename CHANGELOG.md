@@ -7,6 +7,10 @@
 ## [Unreleased]
 
 - 加固工作区级本地 MCP 配置信任边界（`apps/server/src/mcp-trust.ts`、`mcp-client.ts`、`local-mcp-management.ts`、`routes-local-mcp.ts`、`SettingsLocalMcpPanel.tsx`）：新增 `<osmatHomeDir>/mcp-trust.json` 信任存储（按工作区 `realpath` 与 `.Osmat/mcp.json` 原始字节 SHA-256 精确键控），未显式信任的项目级 MCP 配置在 `GET /v1/mcp/local/status` 中仅展示为 `unapproved` 且不拉起子进程、`POST /v1/mcp/local/reconnect` 返回 `403`，同时阻断 `buildLocalMcpToolsRuntime` 加载未信任项目服务及项目配置静默覆盖/禁用全局（`home`/`env`）同名服务；新增 `POST /v1/mcp/local/trust` 与设置页"信任并启用"按钮，修改 `.Osmat/mcp.json` 自动失效旧授权，通过 `PUT /v1/mcp/local/config` 主动保存工作区配置时自动登记信任，并补充服务端与前端回归测试。
+
+## [2.11.1] - 2026-12-25
+
+- 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
