@@ -122,7 +122,9 @@ function buildBootstrapWorkspacesSig(workspaces: ReadonlyArray<WorkspaceDirector
       w.gitDirtyCount ?? '',
       w.gitAhead ?? '',
       w.gitBehind ?? '',
+      w.gitRepoName ?? '',
       w.gitLastCommitHash ?? '',
+      w.gitLastCommitSubject ?? '',
     ].join('\x1f'))
     .join('\x1e');
 }

@@ -8,12 +8,19 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { DeclarativeMemoryState, WorkspaceDirectoryEntry } from '@osmat/protocol';
+import { DesktopNativeBridge } from '../src/desktop-bridge.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 import { ProductStore } from '../src/product-store.js';
+import { handleOsmatProductRoute } from '../src/routes-product.js';
+import { OsmatHubStore } from '../src/store.js';
+import type { RegisteredWorkspaceBrowser } from '../src/workspace-browser.js';
+import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
 
 const jsonHeaders = { 'Content-Type': 'application/json' };
 
@@ -197,6 +204,105 @@ describe('GET /v1/product/bootstrap ETag invalidation', () => {
     expect(etag4).not.toBe(etag3);
     const body4 = (await missingRefresh.json()) as BootstrapPayload;
     expect(body4.workspaces.find((w) => w.path === nonGitWs)?.exists).toBe(false);
+  });
+
+  it('invalidates conditional and cached bootstrap responses when only gitRepoName or gitLastCommitSubject changes', async () => {
+    const workspaceDir = await makeDir('osmat-etag-reponame-ws-');
+    let currentWorkspaces: WorkspaceDirectoryEntry[] = [
+      {
+        id: 'ws-synthetic-1',
+        path: workspaceDir,
+        label: 'Synthetic Repo',
+        exists: true,
+        isGitRepo: true,
+        gitBranch: 'main',
+        gitDirtyCount: 0,
+        gitAhead: 0,
+        gitBehind: 0,
+        gitRepoName: 'example/old',
+        gitLastCommitHash: 'abc1234',
+        gitLastCommitSubject: 'initial commit',
+      },
+    ];
+    const refreshCalls: boolean[] = [];
+    const workspaceBrowser = {
+      listWorkspaces: async (forceRefresh = false) => {
+        refreshCalls.push(forceRefresh);
+        return currentWorkspaces.map((w) => ({ ...w }));
+      },
+    } as unknown as RegisteredWorkspaceBrowser;
+
+    const store = new OsmatHubStore();
+    const productStore = new ProductStore();
+    const options = {
+      productStore,
+      workspace: new NodeWorkspaceOperations(workspaceDir),
+      desktopBridge: new DesktopNativeBridge(),
+      workspaceBrowser,
+      sessionCwds: new Map<string, string>(),
+      skipAdbProbe: true,
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ data: [] }), { status: 200, headers: jsonHeaders })) as typeof fetch,
+    };
+
+    const server = createServer((req, res) => {
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+      void handleOsmatProductRoute(req, res, reqUrl, store, options);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const res1 = await fetch(`${baseUrl}/v1/product/bootstrap`);
+      expect(res1.status).toBe(200);
+      const etag1 = res1.headers.get('etag')!;
+      expect(etag1).toBeTruthy();
+      const body1 = (await res1.json()) as BootstrapPayload;
+      expect(body1.workspaces[0]?.gitRepoName).toBe('example/old');
+      expect(body1.workspaces[0]?.gitLastCommitSubject).toBe('initial commit');
+
+      // Unchanged state hits 304.
+      const unchanged304 = await fetch(`${baseUrl}/v1/product/bootstrap`, {
+        headers: { 'If-None-Match': etag1 },
+      });
+      expect(unchanged304.status).toBe(304);
+
+      // Change ONLY gitRepoName (example/old -> example/new), keeping all other fields identical.
+      currentWorkspaces = [{ ...currentWorkspaces[0]!, gitRepoName: 'example/new' }];
+      const condRepoName = await fetch(`${baseUrl}/v1/product/bootstrap?refresh=1`, {
+        headers: { 'If-None-Match': etag1 },
+      });
+      expect(condRepoName.status).toBe(200);
+      const etag2 = condRepoName.headers.get('etag')!;
+      expect(etag2).not.toBe(etag1);
+      const body2 = (await condRepoName.json()) as BootstrapPayload;
+      expect(body2.workspaces[0]?.gitRepoName).toBe('example/new');
+      expect(refreshCalls.at(-1)).toBe(true);
+
+      // Unconditional ?refresh=1 after another gitRepoName-only change must NOT serve stale cached 200 JSON.
+      currentWorkspaces = [{ ...currentWorkspaces[0]!, gitRepoName: 'example/renamed' }];
+      const uncondRepoName = await fetch(`${baseUrl}/v1/product/bootstrap?refresh=1`);
+      expect(uncondRepoName.status).toBe(200);
+      const etag3 = uncondRepoName.headers.get('etag')!;
+      expect(etag3).not.toBe(etag2);
+      const body3 = (await uncondRepoName.json()) as BootstrapPayload;
+      expect(body3.workspaces[0]?.gitRepoName).toBe('example/renamed');
+
+      // Change ONLY gitLastCommitSubject, keeping gitLastCommitHash and all other fields identical.
+      currentWorkspaces = [{ ...currentWorkspaces[0]!, gitLastCommitSubject: 'amended subject' }];
+      const condSubject = await fetch(`${baseUrl}/v1/product/bootstrap?refresh=1`, {
+        headers: { 'If-None-Match': etag3 },
+      });
+      expect(condSubject.status).toBe(200);
+      const etag4 = condSubject.headers.get('etag')!;
+      expect(etag4).not.toBe(etag3);
+      const body4 = (await condSubject.json()) as BootstrapPayload;
+      expect(body4.workspaces[0]?.gitLastCommitSubject).toBe('amended subject');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      productStore.close();
+    }
   });
 
   it('invalidates bootstrap ETag on memory-only POST /v1/memory edits without writing files', async () => {
