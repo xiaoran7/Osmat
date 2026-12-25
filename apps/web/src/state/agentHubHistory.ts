@@ -1,6 +1,6 @@
 import {
   dispatchRemoteCommand, fetchRemoteEvents, fetchRemoteEventsPage, fetchRemoteSessionDetail, foldRemoteEvents, mergeTranscriptEvents,
-  type RemoteCommandRecord, type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionInfo,
+  type RemoteCommandRecord, type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionInfo, type SnapshotBindingUpdate,
 } from '../lib/agenthubRemoteClient';
 import { isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { extractEventTurnId, latestContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
@@ -10,8 +10,7 @@ import {
   extractSnapshotItemsArray, finalAnswerTurn, hasTranscriptContent, historyFetchWindow, resolveAutoPreviewPlan,
   resolveEffectiveBindingStateAtMs, shouldRejectRegressiveBackgroundSnapshot, type AutoPreviewPlan, type HistoryItem,
 } from './agentHubDiff';
-import { hasLoadedSnapshot, isToolItemPayload } from './agentHubSnapshotGuard';
-import { sameEventValue } from './agentHubEventCompare';
+import { confirmedMessageIndex, hasLoadedSnapshot, missingStreamContent } from './agentHubSnapshotGuard';
 import { cachePreparedTranscript, peekRemoteSession, type CachedRemoteSessionEntry } from './agentHubPreload';
 import type { ActiveRemoteTarget } from './useAgentHubActions';
 
@@ -334,317 +333,6 @@ function keepVisibleWindow(frame: RemoteEventEnvelope, items: HistoryItem[]) {
   return { ...frame, payload: { ...frame.payload, event: { ...event, raw } } };
 }
 
-function isCompletedMessageItem(item: Record<string, unknown> | undefined): boolean {
-  return Boolean(item && (item.type === 'agentMessage' || item.type === 'userMessage'));
-}
-
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => a.localeCompare(b));
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
-}
-
-function normalizeArgsString(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (parsed && typeof parsed === 'object') {
-        if (!Array.isArray(parsed) && Object.keys(parsed).length === 0) return null;
-        return canonicalJson(parsed);
-      }
-    } catch {
-      // Fall through to raw trimmed string when not valid JSON.
-    }
-  }
-  return trimmed;
-}
-
-function toolNameTokens(value: Record<string, unknown>): Set<string> {
-  const names = new Set<string>();
-  const push = (v: unknown) => {
-    if (typeof v === 'string' && v.trim()) names.add(v.trim());
-  };
-  push(value.label);
-  push(value.title);
-  push(value.toolName);
-  push(value.name);
-  push(value.tool);
-  const server = typeof value.server === 'string' && value.server.trim() ? value.server.trim() : '';
-  const toolPart = [value.tool, value.name, value.toolName].find(
-    (part): part is string => typeof part === 'string' && part.trim().length > 0,
-  )?.trim();
-  if (server && toolPart) names.add(`${server} · ${toolPart}`);
-  return names;
-}
-
-function toolArgsSignature(value: Record<string, unknown>, isSnapshotEntry: boolean): string | null {
-  if (typeof value.command === 'string' && value.command.trim()) {
-    return normalizeArgsString(value.command);
-  }
-  if (typeof value.input === 'string' && value.input.trim()) {
-    return normalizeArgsString(value.input);
-  }
-  if (value.input && typeof value.input === 'object') {
-    const inputObj = value.input as Record<string, unknown>;
-    if (typeof inputObj.command === 'string' && inputObj.command.trim()) {
-      return normalizeArgsString(inputObj.command);
-    }
-    if (Array.isArray(value.input) ? value.input.length > 0 : Object.keys(inputObj).length > 0) {
-      return canonicalJson(value.input);
-    }
-  }
-  if (typeof value.arguments === 'string' && value.arguments.trim()) {
-    return normalizeArgsString(value.arguments);
-  }
-  if (value.arguments && typeof value.arguments === 'object') {
-    if (Array.isArray(value.arguments) ? value.arguments.length > 0 : Object.keys(value.arguments as Record<string, unknown>).length > 0) {
-      return canonicalJson(value.arguments);
-    }
-  }
-  if (typeof value.path === 'string' && value.path.trim()) {
-    return value.path.trim();
-  }
-  if (isSnapshotEntry && typeof value.text === 'string' && value.text.trim()) {
-    const text = value.text.trim();
-    const markerIdx = text.indexOf('\n--- ');
-    if (markerIdx > 0) return normalizeArgsString(text.slice(0, markerIdx));
-    if ((text.startsWith('{') && text.endsWith('}')) || (text.startsWith('[') && text.endsWith(']'))) {
-      return normalizeArgsString(text);
-    }
-  }
-  return null;
-}
-
-function toolIdentityMatches(item: Record<string, unknown>, entry: HistoryItem): boolean {
-  const itemArgs = toolArgsSignature(item, false);
-  const entryArgs = toolArgsSignature(entry as Record<string, unknown>, true);
-  if (itemArgs !== entryArgs) return false;
-  const itemNames = toolNameTokens(item);
-  const entryNames = toolNameTokens(entry as Record<string, unknown>);
-  if (itemNames.size > 0 && entryNames.size > 0) {
-    for (const name of itemNames) {
-      if (entryNames.has(name)) return true;
-    }
-    return false;
-  }
-  return itemArgs !== null;
-}
-
-// Legacy snapshots may omit message/tool IDs. Match only within the same turn,
-// never override explicitly differing non-empty tool IDs, and claim snapshot tool
-// entries 1-to-1 so repeated same-turn calls are not collapsed into one entry.
-function confirmedMessageIndex(
-  events: RemoteEventEnvelope[],
-  items: HistoryItem[],
-  before?: HistoryItem[] | null,
-): number {
-  const claimedToolIndices = new Set<number>();
-  if (before?.length) {
-    for (const prevEntry of before) {
-      if (prevEntry.kind !== 'tool' || prevEntry.status === 'running') continue;
-      if (prevEntry.id) {
-        const byId = items.findIndex((entry, idx) =>
-          !claimedToolIndices.has(idx) && entry.kind === 'tool' && entry.status !== 'running' && entry.id === prevEntry.id,
-        );
-        if (byId >= 0) {
-          claimedToolIndices.add(byId);
-          continue;
-        }
-      }
-      if (!prevEntry.turn_id) continue;
-      const bySig = items.findIndex((entry, idx) =>
-        !claimedToolIndices.has(idx) &&
-        entry.kind === 'tool' &&
-        entry.status !== 'running' &&
-        (!prevEntry.id || !entry.id) &&
-        entry.turn_id === prevEntry.turn_id &&
-        toolIdentityMatches(prevEntry as Record<string, unknown>, entry),
-      );
-      if (bySig >= 0) claimedToolIndices.add(bySig);
-    }
-  }
-
-  let lastConfirmed = -1;
-  for (let i = 0; i < events.length; i++) {
-    const event = toCoreRemoteEvent(events[i]!).payload.event;
-    if (event?.kind !== 'item/completed') continue;
-    const params = event.raw?.params;
-    const item = params?.item as Record<string, unknown> | undefined;
-    if (!params || !item) continue;
-    const turn = extractEventTurnId(params);
-    const itemId =
-      (typeof item.id === 'string' && item.id ? item.id : undefined)
-      ?? (typeof params.itemId === 'string' && params.itemId ? params.itemId : undefined)
-      ?? (typeof params.item_id === 'string' && params.item_id ? params.item_id : undefined);
-    if (isCompletedMessageItem(item)) {
-      const role = item.type === 'agentMessage' ? 'assistant' : 'user';
-      const text = typeof item.text === 'string' ? item.text : '';
-      const matched = items.some(entry => (itemId && entry.id === itemId) ||
-        (turn && entry.turn_id === turn && entry.role === role && text && entry.text === text));
-      if (matched) lastConfirmed = i;
-      continue;
-    }
-    if (!isToolItemPayload(item)) continue;
-    if (itemId) {
-      const byId = items.findIndex(entry =>
-        entry.kind === 'tool' && entry.status !== 'running' && entry.id === itemId,
-      );
-      if (byId >= 0) {
-        claimedToolIndices.add(byId);
-        lastConfirmed = i;
-        continue;
-      }
-    }
-    if (!turn) continue;
-    const byFallback = items.findIndex((entry, idx) =>
-      !claimedToolIndices.has(idx) &&
-      entry.kind === 'tool' &&
-      entry.status !== 'running' &&
-      (!itemId || !entry.id) &&
-      entry.turn_id === turn &&
-      toolIdentityMatches(item, entry),
-    );
-    if (byFallback >= 0) {
-      claimedToolIndices.add(byFallback);
-      lastConfirmed = i;
-    }
-  }
-  return lastConfirmed;
-}
-
-function hasNonEmptyBody(entry: HistoryItem): boolean {
-  if (entry.kind === 'tool') return true;
-  const hasText = typeof entry.text === 'string' && entry.text.trim().length > 0;
-  const hasOutput = typeof entry.output === 'string' && entry.output.trim().length > 0;
-  return hasText || hasOutput;
-}
-
-function snapshotConfirmsStreamingTail(
-  before: HistoryItem[] | null,
-  after: HistoryItem[],
-  missing: RemoteEventEnvelope[],
-): boolean {
-  const streamTurns = new Set<string>();
-  const streamItemIds = new Set<string>();
-  let streamDeltaText = '';
-  for (const frame of missing) {
-    const params = toCoreRemoteEvent(frame).payload.event?.raw?.params;
-    if (!params) continue;
-    const turnId = extractEventTurnId(params);
-    if (turnId) streamTurns.add(turnId);
-    const item = params.item as { id?: string } | undefined;
-    const itemId = item?.id
-      ?? (typeof params.itemId === 'string' ? params.itemId : undefined)
-      ?? (typeof params.item_id === 'string' ? params.item_id : undefined);
-    if (itemId) streamItemIds.add(itemId);
-    if (typeof params.delta === 'string') streamDeltaText += params.delta;
-  }
-
-  if (streamItemIds.size > 0) {
-    for (const entry of after) {
-      if (!entry.id || !streamItemIds.has(entry.id)) continue;
-      const prior = before?.find(item => item.id === entry.id);
-      if (!prior && hasNonEmptyBody(entry)) return true;
-      if (prior && !sameEventValue(entry, prior)) return true;
-    }
-  }
-
-  if (streamTurns.size > 0) {
-    for (const turnId of streamTurns) {
-      const afterTurnAssistants = after.filter(item => item.turn_id === turnId && item.role === 'assistant' && item.text?.trim());
-      if (afterTurnAssistants.length) {
-        const beforeTurnAssistants = before?.filter(item => item.turn_id === turnId && item.role === 'assistant' && item.text?.trim()) ?? [];
-        if (afterTurnAssistants.length > beforeTurnAssistants.length) return true;
-        const lastAfter = afterTurnAssistants.at(-1);
-        const lastBefore = beforeTurnAssistants.at(-1);
-        if (lastAfter && lastBefore && !sameEventValue(lastAfter, lastBefore)) return true;
-      }
-      const afterTurnTools = after.filter(item => item.turn_id === turnId && item.kind === 'tool');
-      if (afterTurnTools.length) {
-        const beforeTurnTools = before?.filter(item => item.turn_id === turnId && item.kind === 'tool') ?? [];
-        const lastAfterTool = afterTurnTools.at(-1)!;
-        const lastBeforeTool = beforeTurnTools.at(-1);
-        if (afterTurnTools.length > beforeTurnTools.length && hasNonEmptyBody(lastAfterTool)) return true;
-        if (lastBeforeTool && !sameEventValue(lastAfterTool, lastBeforeTool)) return true;
-      }
-    }
-    if (before) {
-      const beforeTurns = new Set(before.map(item => item.turn_id).filter((id): id is string => Boolean(id)));
-      const lastAfterTurn = after.findLast(item => item.turn_id)?.turn_id;
-      if (lastAfterTurn && !beforeTurns.has(lastAfterTurn) && !streamTurns.has(lastAfterTurn)) return true;
-    }
-    return false;
-  }
-
-  if (streamItemIds.size > 0) {
-    if (before) {
-      const beforeIds = new Set(before.map(item => item.id).filter((id): id is string => Boolean(id)));
-      const lastAfterMsg = after.findLast(item =>
-        (item.role === 'assistant' && item.text?.trim()) || (item.kind === 'tool' && hasNonEmptyBody(item)),
-      );
-      if (lastAfterMsg?.id && !beforeIds.has(lastAfterMsg.id)) return true;
-    }
-    return false;
-  }
-
-  const trimmedDelta = streamDeltaText.trim();
-  if (!before) {
-    return Boolean(trimmedDelta && after.some(item =>
-      (item.role === 'assistant' && item.text?.includes(trimmedDelta)) ||
-      (item.kind === 'tool' && (item.output?.includes(trimmedDelta) || item.text?.includes(trimmedDelta))),
-    ));
-  }
-  const beforeOutputs = before.filter(item => (item.role === 'assistant' && item.text?.trim()) || item.kind === 'tool');
-  const afterOutputs = after.filter(item => (item.role === 'assistant' && item.text?.trim()) || item.kind === 'tool');
-  if (afterOutputs.length > beforeOutputs.length) return true;
-  const lastBefore = beforeOutputs.at(-1);
-  const lastAfter = afterOutputs.at(-1);
-  return Boolean(lastAfter && (!lastBefore || !sameEventValue(lastAfter, lastBefore)));
-}
-
-function historyEntryKey(item: HistoryItem): string {
-  return item.id || `${item.kind ?? ''}:${item.role ?? ''}:${item.label ?? item.title ?? item.command ?? ''}:${item.text ?? ''}`;
-}
-
-function missingStreamContent(events: RemoteEventEnvelope[], snapshot: RemoteEventEnvelope) {
-  const after = extractSnapshotItemsArray(snapshot);
-  if (!after) return false;
-  const index = events.findLastIndex(event => extractSnapshotItemsArray(event));
-  if (index >= 0 && index === events.length - 1) return false;
-  const tail = index < 0 ? events : events.slice(index + 1);
-  if (!hasTranscriptContent(tail)) return false;
-  const before = index >= 0 ? extractSnapshotItemsArray(events[index]) : null;
-  const missing = tail.slice(confirmedMessageIndex(tail, after, before) + 1);
-  if (!hasTranscriptContent(missing)) return false;
-  if (before && sameEventValue(before, after)) return true;
-  const completed = missing.some(frame => toCoreRemoteEvent(frame).payload.event?.kind === 'item/completed');
-  if (!completed) return !snapshotConfirmsStreamingTail(before, after, missing);
-  if (!before) return true;
-  const lastTurn = after.findLast(item => item.turn_id)?.turn_id;
-  if (lastTurn && before.some(item => item.turn_id === lastTurn)) return true;
-  if (lastTurn && missing.some(frame => {
-    const ev = toCoreRemoteEvent(frame).payload.event;
-    return ev?.kind === 'item/completed' && ev.raw?.params && extractEventTurnId(ev.raw.params) === lastTurn;
-  })) return true;
-  if (!lastTurn) {
-    const hasCompletedMessage = missing.some(frame => {
-      const event = toCoreRemoteEvent(frame).payload.event;
-      return event?.kind === 'item/completed' && isCompletedMessageItem(event.raw?.params?.item as Record<string, unknown> | undefined);
-    });
-    const beforeKeys = new Set(before.map(historyEntryKey));
-    const hasNewEntry = after.some(item =>
-      (!hasCompletedMessage || item.kind !== 'tool') && !beforeKeys.has(historyEntryKey(item)),
-    );
-    if (!hasNewEntry) return true;
-  }
-  return false;
-}
-
 export function mergeStreamFrames(
   cached: CachedRemoteSessionEntry | null | undefined, events: RemoteEventEnvelope[], incoming: RemoteEventEnvelope[],
 ) {
@@ -731,4 +419,41 @@ export function reconcileHistoryRefresh(params: {
       ? merged
       : null;
   return { bindingUpdate, nextEvents };
+}
+
+export interface PreloadedAdoptionResult {
+  events: RemoteEventEnvelope[];
+  commands: RemoteCommandRecord[];
+  bindingUpdate: SnapshotBindingUpdate | null;
+  requestedAt: number | undefined;
+}
+
+export function resolvePreloadedAdoption(params: {
+  cachedHit: CachedRemoteSessionEntry | null;
+  currentSession: RemoteSessionInfo | undefined;
+  now?: number;
+}): PreloadedAdoptionResult | null {
+  const { cachedHit, currentSession, now = Date.now() } = params;
+  if (
+    !cachedHit ||
+    !hasLoadedHistory(cachedHit.events) ||
+    cachedHit.direct ||
+    cachedHit.cursorMeta.lastPolledGlobalCursor < 0 ||
+    cachedHit.commands.some(c => !c.receipt) ||
+    !currentSession?.providerSessionId ||
+    now - cachedHit.fetchedAt >= 2_500
+  ) {
+    return null;
+  }
+  const snapshot = cachedHit.bindingSnapshot;
+  const bindingUpdate =
+    snapshot && resolveEffectiveBindingStateAtMs(currentSession) <= snapshot.requestedAt
+      ? { runnerId: snapshot.runnerId, binding: snapshot.binding, provider: snapshot.provider }
+      : null;
+  return {
+    events: cachedHit.events,
+    commands: cachedHit.commands,
+    bindingUpdate,
+    requestedAt: bindingUpdate ? snapshot!.requestedAt : undefined,
+  };
 }

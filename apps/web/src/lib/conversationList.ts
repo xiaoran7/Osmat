@@ -94,8 +94,9 @@ export function resolveDeviceFilter(params: {
   if (runners.some(runner => runner.id === selectedRunnerId)) {
     return selectedRunnerId;
   }
-  if (!localRunner && hasSeparateLocal && lastLocalRunnerId && selectedRunnerId === lastLocalRunnerId) {
-    return LOCAL_DEVICE;
+  if (lastLocalRunnerId && selectedRunnerId === lastLocalRunnerId) {
+    if (localRunner) return localRunner.id;
+    if (hasSeparateLocal) return LOCAL_DEVICE;
   }
   return selectedRunnerId;
 }

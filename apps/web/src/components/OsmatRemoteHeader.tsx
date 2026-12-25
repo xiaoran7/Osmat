@@ -99,6 +99,14 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
           (a.runnerId && a.runnerId !== remoteSession.runnerId),
       ) ?? null
     : null;
+  const bannerRemoteQuestion = !store.pendingApproval && !bannerRemoteApproval
+    ? agentHub?.allPendingQuestions.find(
+        (q) =>
+          !remoteSession ||
+          q.hubSessionId !== remoteSession.hubSessionId ||
+          (q.runnerId && q.runnerId !== remoteSession.runnerId),
+      ) ?? null
+    : null;
 
   const liveRunForSession =
     activeSession && store.streamingRun?.sessionId === activeSession.sessionId
@@ -470,6 +478,30 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
             onClick={() => onOpenRemoteSession(bannerRemoteApproval.runnerId, bannerRemoteApproval.hubSessionId)}
           >
             {isEn ? 'Review' : '前往审批'}
+          </button>
+        </div>
+      ) : showInAppBanner && !store.drawerOpen && bannerRemoteQuestion && agentHub ? (
+        <div
+          className="remote-mobile-attention-banner is-urgent"
+          role="region"
+          aria-label={isEn ? 'Workstation question pending' : '电脑工作站待回复提问'}
+          inert={inert || undefined}
+        >
+          <span className="remote-mobile-attention-dot" aria-hidden="true" />
+          <span className="remote-mobile-attention-text">
+            {isEn ? 'Workstation question: ' : '电脑工作站待回复：'}
+            {bannerRemoteQuestion.header ||
+              bannerRemoteQuestion.prompt ||
+              bannerRemoteQuestion.sessionTitle ||
+              agentHub.runners.find((r) => r.id === bannerRemoteQuestion.runnerId)?.deviceName ||
+              bannerRemoteQuestion.runnerId}
+          </span>
+          <button
+            type="button"
+            className="remote-mobile-attention-btn"
+            onClick={() => onOpenRemoteSession(bannerRemoteQuestion.runnerId, bannerRemoteQuestion.hubSessionId)}
+          >
+            {isEn ? 'Answer' : '前往回复'}
           </button>
         </div>
       ) : null}

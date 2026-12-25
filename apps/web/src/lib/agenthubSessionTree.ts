@@ -464,12 +464,13 @@ export function enrichSessionsWithRunners(
     const candState = (cand?.executionState || '').trim().toLowerCase();
     const candidateAt = cand?.lastActivityAtMs;
     const codexTurnKnown = cand?.provider === 'codex' && typeof cand.desktopActive === 'boolean';
-    const bindingAt = staleBinding ? undefined : sess.bindingStateAtMs ?? sess.lastActivityAtMs;
+    const sessionActivityAt = staleBinding ? undefined : sess.lastActivityAtMs;
+    const hasBindingFence = !staleBinding && sess.bindingStateAtMs !== undefined;
     const candCanDriveStatus = !controlConnected && !currentTurnId && rawState !== 'releasing_control';
-    const candIsNewer = bindingAt === undefined
-      ? !isTerminalExecutionState(rawState) && !(codexTurnKnown && isAnyLiveExecutionState(rawState))
-      : candidateAt !== undefined && (candidateAt > bindingAt ||
-        (codexTurnKnown && sess.bindingStateAtMs === undefined && candidateAt === bindingAt && !isTerminalExecutionState(rawState)));
+    const candIsNewer = sessionActivityAt === undefined
+      ? !hasBindingFence && !isTerminalExecutionState(rawState) && !(codexTurnKnown && isAnyLiveExecutionState(rawState))
+      : candidateAt !== undefined && (candidateAt > sessionActivityAt ||
+        (codexTurnKnown && !hasBindingFence && candidateAt === sessionActivityAt && !isTerminalExecutionState(rawState)));
     const candIsTerminal = isTerminalExecutionState(candState);
     const candExplicitlySettled = candIsTerminal || cand?.desktopActive === false
       || (candState === 'idle' && cand?.desktopActive !== true && cand?.provider === 'antigravity');

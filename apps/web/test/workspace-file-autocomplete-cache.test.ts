@@ -350,4 +350,90 @@ describe('workspace file autocomplete cache sequences and error propagation', ()
     expect(latestState).toEqual({ path: '/ws-b', files: [] });
     expect(cache.getFiles('/ws-b')).toEqual([]);
   });
+
+  it('replaces root snapshot on new cacheKey refresh so deleted files disappear while preserving same-cacheKey subdir merges', async () => {
+    let latestState: WorkspaceFilesState = { path: '/ws', files: [] };
+    const cache = createWorkspaceFilesCacheController('/ws', (next) => { latestState = next; });
+
+    const initialTree = vi.fn<OsmatProductStore['listWorkspaceTree']>(async (subPath) => {
+      if (!subPath) return [mkFile('keep.ts'), mkFile('deleted.ts'), mkFile('src', true)];
+      return [mkFile('src/lazy.ts')];
+    });
+
+    await cache.ensureLoaded({
+      workspacePath: '/ws',
+      cacheKey: '/ws|server-hub|0',
+      activeAtQuery: '',
+      listWorkspaceTree: initialTree,
+    });
+    expect(latestState.files.map((f) => f.path)).toEqual(['keep.ts', 'deleted.ts', 'src']);
+
+    // Lazy subdirectory load within the same cacheKey still merges into state.files
+    await cache.ensureLoaded({
+      workspacePath: '/ws',
+      cacheKey: '/ws|server-hub|0',
+      activeAtQuery: 'src/',
+      listWorkspaceTree: initialTree,
+    });
+    expect(latestState.files.map((f) => f.path)).toEqual(['keep.ts', 'deleted.ts', 'src', 'src/lazy.ts']);
+
+    // New cacheKey (e.g. checkpoint updated after deleting `deleted.ts`) replaces state.files cleanly
+    const refreshedTree = vi.fn<OsmatProductStore['listWorkspaceTree']>(async () => [
+      mkFile('keep.ts'),
+      mkFile('added.ts'),
+    ]);
+    await cache.ensureLoaded({
+      workspacePath: '/ws',
+      cacheKey: '/ws|server-hub|1',
+      activeAtQuery: '',
+      listWorkspaceTree: refreshedTree,
+    });
+    expect(latestState.files.map((f) => f.path)).toEqual(['keep.ts', 'added.ts']);
+    expect(cache.getFiles('/ws').some((f) => f.path === 'deleted.ts')).toBe(false);
+  });
+
+  it('retains concurrent lazy subdirectory entries when a truncated root scan resolves later under the same cacheKey', async () => {
+    let latestState: WorkspaceFilesState = { path: '/ws', files: [] };
+    const cache = createWorkspaceFilesCacheController('/ws', (next) => { latestState = next; });
+
+    let resolveRoot!: (items: WorkspaceTreeFileItem[]) => void;
+    let resolveSub!: (items: WorkspaceTreeFileItem[]) => void;
+    const listTree = vi.fn<OsmatProductStore['listWorkspaceTree']>((subPath) => {
+      if (!subPath) return new Promise((resolve) => { resolveRoot = resolve; });
+      return new Promise((resolve) => { resolveSub = resolve; });
+    });
+
+    // Root scan and lazy subdirectory load run concurrently under the same cacheKey
+    const req = cache.ensureLoaded({
+      workspacePath: '/ws',
+      cacheKey: '/ws|server-hub|0',
+      activeAtQuery: 'deep/foo',
+      listWorkspaceTree: listTree,
+    });
+
+    expect(listTree).toHaveBeenCalledTimes(2);
+    expect(listTree).toHaveBeenNthCalledWith(1, '', { recursive: true, workspacePath: '/ws', throwOnError: true });
+    expect(listTree).toHaveBeenNthCalledWith(2, 'deep', { recursive: false, workspacePath: '/ws', throwOnError: true });
+
+    // Subdirectory resolves first
+    resolveSub([mkFile('deep/foo.ts'), mkFile('deep/bar.ts')]);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(latestState.files.map((f) => f.path)).toEqual(['deep/foo.ts', 'deep/bar.ts']);
+
+    // Truncated root scan resolves later without deep/* entries — must preserve same-generation subdir entries
+    resolveRoot([mkFile('README.md'), mkFile('deep', true)]);
+    await req;
+    expect(latestState.files.map((f) => f.path)).toEqual(['README.md', 'deep', 'deep/foo.ts', 'deep/bar.ts']);
+
+    // Subsequent cacheKey refresh clears previous generation's subDirEntries so stale entries do not leak
+    const nextTree = vi.fn<OsmatProductStore['listWorkspaceTree']>(async () => [mkFile('README.md')]);
+    await cache.ensureLoaded({
+      workspacePath: '/ws',
+      cacheKey: '/ws|server-hub|1',
+      activeAtQuery: '',
+      listWorkspaceTree: nextTree,
+    });
+    expect(latestState.files.map((f) => f.path)).toEqual(['README.md']);
+  });
 });

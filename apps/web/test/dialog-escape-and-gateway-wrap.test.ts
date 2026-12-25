@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  ANY_OPEN_DIALOG_SELECTOR,
+  NATIVE_OPEN_DIALOG_SELECTOR,
   handleGlobalEscapePrecheck,
   type EscapeKeyEventLike,
   type ModalShortcutDocLike,
@@ -26,7 +26,7 @@ function makeDoc(hasOpenDialog: boolean): ModalShortcutDocLike {
   const fakeDialog = {} as Element;
   return {
     querySelector(selector: string): Element | null {
-      return selector === ANY_OPEN_DIALOG_SELECTOR && hasOpenDialog ? fakeDialog : null;
+      return selector === NATIVE_OPEN_DIALOG_SELECTOR && hasOpenDialog ? fakeDialog : null;
     },
   };
 }

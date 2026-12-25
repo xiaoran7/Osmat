@@ -3,7 +3,7 @@
  * Author: Tanner
  */
 import { describe, expect, it } from 'vitest';
-import { mergeDedupedRemoteSessions, mergeDiscoveryCandidates } from '../src/local-runner-merge.js';
+import { buildWorkspacePathToIdMap, mergeDedupedRemoteSessions, mergeDiscoveryCandidates } from '../src/local-runner-merge.js';
 
 describe('mergeDiscoveryCandidates', () => {
   it('merges case-variant provider_session_id rows into one entry while preserving workspace IDs and non-attachment titles', () => {
@@ -720,5 +720,37 @@ describe('mergeDedupedRemoteSessions', () => {
       current_turn_id: null,
       host_generation: 'gen-new',
     });
+  });
+
+  it('maps Windows verbatim workspace paths to opaque ws-* IDs during session deduplication', () => {
+    const wsId = 'ws-project-0123456789abcdef';
+    const pathToWsId = buildWorkspacePathToIdMap({ [wsId]: 'D:\\WorkSpace\\Project' });
+    const merged = mergeDedupedRemoteSessions(
+      [],
+      'dev_1',
+      'gen-1',
+      [
+        {
+          hub_session_id: 'hub-win-backslash',
+          provider_session_id: 'codex_win_1',
+          provider: 'codex',
+          workspace_path: '\\\\?\\D:\\WorkSpace\\Project',
+          execution_state: 'idle',
+        },
+        {
+          hub_session_id: 'hub-win-slash',
+          provider_session_id: 'codex_win_2',
+          provider: 'codex',
+          workspace_path: '//?/D:/WorkSpace/Project',
+          execution_state: 'idle',
+        },
+      ],
+      pathToWsId,
+    );
+    expect(merged).toHaveLength(2);
+    for (const session of merged) {
+      expect(session.workspace_path).toBe(wsId);
+      expect((session.binding as Record<string, unknown>)?.workspace_path).toBe(wsId);
+    }
   });
 });

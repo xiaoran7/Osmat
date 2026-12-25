@@ -6,12 +6,32 @@
  */
 import { useCallback, useMemo, useState } from 'react';
 import type { OsmatProductStore, PendingRuntimeApproval } from '../types/product';
+import type { ActiveRunDescriptor } from './productSseClient';
 import { useVisibleApprovals } from './useVisibleApprovals';
 
 export type NativeApprovalMap = Readonly<Record<string, PendingRuntimeApproval>>;
 
 export function nativeApprovalKey(approval: Pick<PendingRuntimeApproval, 'sessionId' | 'runId' | 'id'>): string {
   return approval.sessionId || approval.runId || approval.id;
+}
+
+export function toPendingRuntimeApproval(
+  runId: string,
+  sessionId: string,
+  pa: NonNullable<ActiveRunDescriptor['pendingApproval']>,
+): PendingRuntimeApproval {
+  return {
+    id: pa.approvalId || pa.toolCallId,
+    approvalId: pa.approvalId,
+    runId,
+    sessionId,
+    toolName: pa.toolName,
+    title: `${pa.toolName} 需要你的确认`,
+    detail: pa.reason,
+    risk: pa.risk || pa.code,
+    code: pa.code,
+    ...(pa.input ? { input: pa.input } : {}),
+  };
 }
 
 function isSameApprovalPayload(a: PendingRuntimeApproval, b: PendingRuntimeApproval): boolean {

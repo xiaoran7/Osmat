@@ -227,7 +227,11 @@ export function DeviceDetailSheet({
     const win = typeof window !== 'undefined' ? window : null;
     const handleResume = () => {
       if (doc && doc.visibilityState !== 'visible') return;
-      if (syncFreshness() && (targetIsLocalHost || (Boolean(targetRunnerId) && targetOnline))) {
+      if (
+        (syncFreshness() || (!activeSnapshot && Boolean(errorMsg))) &&
+        !loading &&
+        (targetIsLocalHost || (Boolean(targetRunnerId) && targetOnline))
+      ) {
         void loadTelemetry(false);
       }
     };
@@ -238,7 +242,7 @@ export function DeviceDetailSheet({
       doc?.removeEventListener?.('visibilitychange', handleResume);
       win?.removeEventListener?.('online', handleResume);
     };
-  }, [activeReceivedAtMs, activeSnapshot, hasTarget, loadTelemetry, targetIsLocalHost, targetOnline, targetRunnerId]);
+  }, [activeReceivedAtMs, activeSnapshot, errorMsg, hasTarget, loadTelemetry, loading, targetIsLocalHost, targetOnline, targetRunnerId]);
 
   useNativeModalDialog(dialogRef, hasTarget, onClose);
 
@@ -454,7 +458,9 @@ export function DeviceDetailSheet({
                   />
                   <div className="dev-metric-foot">
                     <span>
-                      {activeSnapshot.cpu.logicalCores} {isEn ? 'cores' : '核'}
+                      {activeSnapshot.cpu.logicalCores !== null
+                        ? `${activeSnapshot.cpu.logicalCores} ${isEn ? 'cores' : '核'}`
+                        : (isEn ? 'Cores unavailable' : '核心数暂不可用')}
                       {cpuPct === null ? ` · ${unavailableText}` : ''}
                     </span>
                     <span className="dev-task-pill">
