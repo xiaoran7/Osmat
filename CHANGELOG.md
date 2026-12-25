@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复当前激活远程会话在 SSE 批次同时收到 `turn/completed` 与 `history/snapshot_updated`（游标 `0`）或需补齐帧时漏传 `reconcileGap` 导致 `/v3/remote/events` 尾部消息被缓存快路径跳过的问题（`apps/web/src/state/useAgentHubStore.ts`）：在 `turn/completed` 分支调用 `refreshActiveHistory` 时透传 `reconcileGap: batch.needsDetailReconcile`（与后台预加载 `agentHubPreload.ts` 对齐，保留本地直连快路径且不引入重复轮询），并新增回归测试 `apps/web/test/turn-completed-reconcile-gap.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
