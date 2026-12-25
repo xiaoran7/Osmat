@@ -7,7 +7,47 @@
 ## [Unreleased]
 
 - 修复本机直连（local-direct）三处边界契约问题：`resolveMergedDesktopActive`（`apps/server/src/local-runner-merge.ts`）引入 `incomingNewer` 新鲜度判定，当本地较新已释放绑定省略 `desktop_active` 时清除陈旧云端 `desktop_active: true`（本地陈旧、同时间戳或缺少云端时间戳时继续保留）；`translateLocalExecuteResponse`（`apps/server/src/local-runner-protocol.ts`）将派发后 `command_timeout` 映射为 HTTP 504（`ok: false`、`indeterminate: true`、透传 `commandId` 并失效快照），将 `daemon_starting`/`host_queue_timeout`/`host_not_running` 映射为 HTTP 503 并失效 Runner 状态与快照，同步在 `apps/web/src/lib/remoteCommandRetry.ts` 的 `PRE_DELIVERY_5XX_CODES` 中纳入三类错误以归类为 `not_delivered`；在 `apps/server/src/routes-agenthub-v3.ts` 的 `/commands`、`/hello`、`/sessions/:runner/:hub` 与 `/events` 代理前短路合成 `local-osmat-runner`（本地可用时直接提供 `/hello` 与 `/events`，不可用时返回 HTTP 503 `runner_offline`，永不透传至 Cloud Gateway）。
+
+### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
+
+- **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
+- **Web 状态、本地 MCP、快捷键与国际化（`#406`、`#414`、`#417`、`#421`）**：串行化技能变更 FIFO 队列并加固空工作区与 Android 独立模式旧快照防污染；设置页新增本地 MCP 实时状态、单服重连、隔离只读探测（`pooled: false`）与跨作用域慢保存锁；新增统一快捷键注册表与可搜索双语速查弹窗（支持搜索框与设置页内 `Ctrl/Cmd+/` 关闭）；拆分多面板双语词典并新增英文渲染守卫（修复插件按钮 `Enable`/`Disable` 动词词条）。
+- **长任务连续性与远程桌面推流（`#424`、`#431`、`#432`）**：借鉴 Alma 补齐宣布步骤续行、流中断自动续接与压缩结转清单（无 `node:*`/DOM 耦合）；打通桌面服务/Android 回环/Web 端 H.264 桌面画面推流与自动重连（含来源校验、慢消费者背压、首帧输入门控、配置串行合并与 `input_result` 回执防丢草稿，旧端自动优雅回退 JPEG）。
+
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
+
+### 2026-12-25 · 常驻助手
+
+- 设置里的"执行器、跨端与插件"新增"常驻助手"：每个助手有自己的设定、对话和 `MEMORY.md`，`USER.md` 与其他会话共用。模型和工作区以它的对话为准。
+- 可以重开对话，设定、记忆、运行模式和定时任务会跟过去，旧对话保留为普通会话；"始终允许"的工具授权不带走。旧对话已被删除时，定时任务会跟过去但先停用，由用户重新开启。删除助手会删掉它的记忆并停用它的定时任务，对话保留。助手运行时不能忘掉记忆，避免旧内容被写回。
+- 在助手的对话里新建定时任务，默认在这个对话里运行。
+- 新增 `/v1/bots` 接口；定时任务、团队、看板和助手的服务统一由 `createAutomation` 创建。
+
+### 2026-12-25 · 任务看板
+
+- 新增任务看板：待办、进行中、待验收、已完成四列。每张卡片在自己的后台会话里运行，停下后进入待验收；可以继续追问、打开会话，只有用户能验收为已完成。运行失败的卡片也进入待验收并显示原因，不会自动重试。
+- 可设置自动开始待办卡片，同时最多 4 张，默认关闭。卡片在创建时固定工作区；服务重启时仍在运行的卡片会标明结果未确认。
+- 新增 `/v1/board` 接口、右侧栏"任务看板"面板和 `board` 工具。工具新增、修改和运行卡片前需用户确认（完全访问模式除外）。
+- 看板流程借鉴 [Alma](https://github.com/yetone/alma)（MIT），代码按 Osmat 结构独立实现。
+
+### 2026-12-25 · 团队 lead 模式
+
+- Agent 团队新增 lead 模式：协调者只拆分任务、派活和汇报。开启后，协调者从下一次运行起只有读取、搜索、待办、记忆和 `team` 工具，写文件、执行命令、后台进程、桌面操作和 MCP 工具既不提供也拒绝执行，完全访问模式下同样如此。可由 Agent 在建队时开启，也可在"Agent 团队"面板随时切换。
+- `team` 工具新增 `transcript`，读取成员最近 3 条完整回复。
+
+### 2026-12-25 · 多 Agent 团队
+
+- 新增 Agent 团队：发起会话作为协调者，用 `team` 工具添加最多 8 个成员。每个成员有自己的持续会话，通过共享留言板协作；留言里的 `@成员名` 或 `@all` 会在对方空闲后唤醒它，以 `[done]` 开头的留言标记完成并通知协调者。成员没写 `@` 的留言会送达协调者。团队在建立时固定工作区，所有自动运行都在其中进行，协调者会话中途切换工作区也不影响；工作区未登记时拒绝建队。成员没有留言时，最终回复会自动转给协调者；运行失败也会通知。
+- 新增 `/v1/teams` 接口和右侧栏"Agent 团队"面板，可查看成员状态与留言、发言、停止成员、结束团队。添加成员前需用户确认（完全访问模式除外），成员使用与定时任务相同的 `auto`/`strict` 权限策略。
+- 所有团队合计最多同时运行 4 个成员。每个团队自动运行 60 次后暂停，等用户继续；超过 3 分钟无人运行且仍有成员未报完成时提醒协调者，最多 3 次。团队保存在数据目录的 `teams.json`，服务停止时中断的运行标为失败并通知协调者。
+- 打开的会话现在会在 4 秒内接上由服务端自行启动的运行（定时任务、团队唤醒），避免此时发消息把它顶掉；会话列表和已结束的短运行每 30 秒同步一次。
+- 留言板、`@` 唤醒与停滞提醒借鉴 [Alma](https://github.com/yetone/alma)（MIT）的公开机制，代码为独立实现。
+
+### 2026-12-25 · 定时任务
+
+- 新增本机定时任务：支持一次性、固定间隔和带时区的 5 字段 cron，可新建会话运行或续写指定会话，提供暂停、立即运行、超时停止和每个任务最近 20 次运行记录。任务保存在数据目录的 `schedules.json`；服务停止期间错过的多次触发合并为一次补跑，运行中断记为"已中断"。一次性任务会拒绝不存在的日期（如 2 月 30 日）。
+- 新增 `/v1/schedules` 接口、`schedule_manage` 工具和设置页"定时任务"面板。工具新建、修改、删除和立即运行任务前需用户确认（完全访问模式除外），定时运行使用 `auto` 权限策略（`omo-guarded` 会话使用 `strict`），且不能再新建或修改定时任务。工具只能把任务放在当前会话或当前工作区，传入其他会话、工作区或模型会被忽略。
+
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
 - 同步 `Osmat v2.10.9` 各端版本号（`#422`）：对齐工作区 `package.json`/`package-lock.json`、Tauri/Cargo、Android `versionCode`/`versionName` 与 `docs/00-INDEX.md`。
