@@ -27,6 +27,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import dev.tanner.osmat.MainActivity
 import dev.tanner.osmat.R
+import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
 import dev.tanner.osmat.push.OsmatPushManager
 import kotlinx.serialization.json.JsonPrimitive
 import java.util.concurrent.atomic.AtomicInteger
@@ -382,8 +383,7 @@ internal object OsmatNotificationHelper {
             StartupNotificationPromptAction.COMPAT_CHANNEL_AND_GUIDE -> {
                 onMarkRequestedThisLaunch()
                 val nm = activity.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                val channelExistedBefore = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                    nm?.getNotificationChannel(ALERT_CHANNEL_ID) != null
+                val channelExistedBefore = nm?.getNotificationChannel(ALERT_CHANNEL_ID) != null
                 ensureAlertChannel(activity)
                 if (!channelExistedBefore) {
                     // First channel creation while RESUMED may trigger Android 13+ OS compat prompt.
@@ -550,32 +550,29 @@ internal object OsmatNotificationHelper {
 
     fun ensureAlertChannel(context: Context): NotificationManager? {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return null
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            LEGACY_ALERT_CHANNEL_IDS.forEach { legacyId ->
-                runCatching { nm.deleteNotificationChannel(legacyId) }
-            }
-            val ch = NotificationChannel(
-                ALERT_CHANNEL_ID,
-                "Osmat 消息与提醒",
-                NotificationManager.IMPORTANCE_HIGH,
-            ).apply {
-                description = "回复完成、审批确认与跨端消息弹窗提醒（响铃 + 顶部横幅）"
-                setSound(defaultAlertSoundUri(), defaultAlertAudioAttributes())
-                enableVibration(true)
-                vibrationPattern = ALERT_VIBRATION_PATTERN
-                enableLights(true)
-                setShowBadge(true)
-                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-            }
-            nm.createNotificationChannel(ch)
+        LEGACY_ALERT_CHANNEL_IDS.forEach { legacyId ->
+            runCatching { nm.deleteNotificationChannel(legacyId) }
         }
+        val ch = NotificationChannel(
+            ALERT_CHANNEL_ID,
+            "Osmat 消息与提醒",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "回复完成、审批确认与跨端消息弹窗提醒（响铃 + 顶部横幅）"
+            setSound(defaultAlertSoundUri(), defaultAlertAudioAttributes())
+            enableVibration(true)
+            vibrationPattern = ALERT_VIBRATION_PATTERN
+            enableLights(true)
+            setShowBadge(true)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
+        nm.createNotificationChannel(ch)
         return nm
     }
 
     fun isAlertChannelHeadsUpReady(context: Context): Boolean {
         val hasPerm = isNotificationPermissionGranted(context)
         if (!hasPerm) return false
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
         val nm = ensureAlertChannel(context) ?: return false
         val ch = runCatching { nm.getNotificationChannel(ALERT_CHANNEL_ID) }.getOrNull() ?: return false
         return evaluateOsmatAlertChannelReady(
@@ -586,19 +583,17 @@ internal object OsmatNotificationHelper {
     }
 
     fun openAlertChannelSettings(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ensureAlertChannel(context)
-            val opened = runCatching {
-                val intent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
-                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                    putExtra(Settings.EXTRA_CHANNEL_ID, ALERT_CHANNEL_ID)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(intent)
-                true
-            }.getOrDefault(false)
-            if (opened) return true
-        }
+        ensureAlertChannel(context)
+        val opened = runCatching {
+            val intent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                putExtra(Settings.EXTRA_CHANNEL_ID, ALERT_CHANNEL_ID)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        }.getOrDefault(false)
+        if (opened) return true
         return openAppNotificationSettings(context)
     }
 
@@ -616,10 +611,8 @@ internal object OsmatNotificationHelper {
 
     fun playAlertSound(context: Context): Boolean {
         if (!isAlertsEnabled(context) || !isNotificationPermissionGranted(context)) return false
-        val sound = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = ensureAlertChannel(context)?.getNotificationChannel(ALERT_CHANNEL_ID) ?: return false
-            channelSound(channel) ?: return false
-        } else defaultAlertSoundUri()
+        val channel = ensureAlertChannel(context)?.getNotificationChannel(ALERT_CHANNEL_ID) ?: return false
+        val sound = channelSound(channel) ?: return false
         return playAlertTone(context, sound)
     }
 
@@ -683,7 +676,7 @@ internal object OsmatNotificationHelper {
 
     fun cancelSessionNotifications(context: Context, sessionKey: String?): Int {
         val target = sessionKey?.trim().orEmpty()
-        if (target.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return 0
+        if (target.isEmpty()) return 0
         return runCatching {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return 0
             var canceled = 0
@@ -744,7 +737,11 @@ internal object OsmatNotificationHelper {
                 }
             }
             .build()
-        nm.notify(nextLocalAlertNotifId(), notification)
+        val notifId = nextLocalAlertNotifId()
+        if (cleanSessionId?.startsWith("ah:") == true) {
+            AgentHubFcmPayloadHandler.trackActiveAgentHubNotification(notifId)
+        }
+        nm.notify(notifId, notification)
         playFallbackSoundIfChannelMuted(context, nm)
         true
     }.getOrDefault(false)
