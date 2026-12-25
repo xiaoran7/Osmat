@@ -244,6 +244,33 @@ pub enum ExecutionState {
     Terminated,
 }
 
+impl ExecutionState {
+    pub(crate) fn is_active_turn(self) -> bool {
+        matches!(
+            self,
+            Self::Running | Self::AwaitingPermission | Self::AwaitingInput
+        )
+    }
+
+    pub(crate) fn provider_status(self) -> Value {
+        match self {
+            Self::Idle => json!({ "type": "idle" }),
+            Self::Running => json!({ "type": "active", "activeFlags": [] }),
+            Self::AwaitingPermission => {
+                json!({ "type": "active", "activeFlags": ["waitingOnApproval"] })
+            }
+            Self::AwaitingInput => {
+                json!({ "type": "active", "activeFlags": ["waitingOnUserInput"] })
+            }
+            Self::Completed => json!({ "type": "completed" }),
+            Self::Error => json!({ "type": "systemError" }),
+            Self::ReleasingControl => json!({ "type": "releasing" }),
+            Self::Terminated => json!({ "type": "terminated" }),
+            Self::Unknown => json!({ "type": "unknown" }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionBinding {
     pub hub_session_id: String,

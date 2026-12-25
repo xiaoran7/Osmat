@@ -68,6 +68,7 @@ pub(crate) fn build_cached_dashboard_payload(
         port,
         identity_path,
         crate::remote_host::is_local_store_ready(),
+        dashboard_summary_cache(),
     )
 }
 
@@ -76,10 +77,11 @@ pub(crate) fn build_cached_dashboard_payload_with_store_ready(
     port: u16,
     identity_path: &Path,
     local_store_ready: bool,
+    cache: &RwLock<Option<CachedDashboardEntry>>,
 ) -> (Arc<Vec<u8>>, String) {
     let current_scan_gen = crate::remote_host::local_store_scan_generation();
     let current_plugin_gen = crate::plugins::state_generation();
-    if let Ok(guard) = dashboard_summary_cache().read()
+    if let Ok(guard) = cache.read()
         && let Some(ref entry) = *guard
     {
         let ttl = if entry.sessions_loading {
@@ -194,7 +196,7 @@ pub(crate) fn build_cached_dashboard_payload_with_store_ready(
 
     if total_sessions == 0
         && (sessions_loading || is_starting)
-        && let Ok(guard) = dashboard_summary_cache().read()
+        && let Ok(guard) = cache.read()
         && let Some(ref prev) = *guard
         && prev.has_sessions
         && let Ok(mut v) = serde_json::from_slice::<Value>(&prev.json_bytes)
@@ -224,16 +226,16 @@ pub(crate) fn build_cached_dashboard_payload_with_store_ready(
     let out = (Arc::clone(&entry.json_bytes), entry.etag.clone());
 
     if is_ready && (total_sessions > 0 || !sessions_loading) {
-        if let Ok(mut guard) = dashboard_summary_cache().write() {
+        if let Ok(mut guard) = cache.write() {
             *guard = Some(entry);
         }
     } else if is_ready && total_sessions == 0 {
-        let prev_had_sessions = dashboard_summary_cache()
+        let prev_had_sessions = cache
             .read()
             .ok()
             .and_then(|g| g.as_ref().map(|e| e.has_sessions))
             .unwrap_or(false);
-        if !prev_had_sessions && let Ok(mut guard) = dashboard_summary_cache().write() {
+        if !prev_had_sessions && let Ok(mut guard) = cache.write() {
             *guard = Some(entry);
         }
     }

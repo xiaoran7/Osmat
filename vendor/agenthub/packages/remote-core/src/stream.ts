@@ -11,6 +11,15 @@ export interface StreamFrame {
   id?: string;
 }
 
+export interface StreamChangeMeta {
+  /**
+   * True when an empty resync notification came from a successful reconnect
+   * that sent a positive `after` cursor so the server replays events after it.
+   * Omitted on `after === 0` reconnects, HTTP 400 resets, or cursor rollbacks.
+   */
+  readonly replayableReconnect?: boolean;
+}
+
 const MAX_BACKOFF_MS = 15_000;
 export const STREAM_IDLE_TIMEOUT_MS = 28_000;
 export const DEFAULT_FOREGROUND_STALE_MS = 20_000;
@@ -129,7 +138,10 @@ export function openContentStream(options: {
   readonly gatewayBase: string;
   /** Text of the `event:` line that means "re-read now". */
   readonly event: string;
-  readonly onChange: (frames: readonly StreamFrame[]) => void;
+  readonly onChange: (
+    frames: readonly StreamFrame[],
+    meta?: StreamChangeMeta,
+  ) => void;
   readonly onConnected?: ((connected: boolean) => void) | undefined;
   readonly initialAfter?: number | undefined;
   /** Idle watchdog timeout (ms) above the 10s server heartbeat; 0 disables it. */
@@ -186,10 +198,12 @@ export function openContentStream(options: {
         }, idleTimeoutMs);
       };
       try {
+        const requestedAfter = after;
         const epochQuery = replayEpoch
           ? `&epoch=${encodeURIComponent(replayEpoch)}`
           : "";
-        const query = after > 0 ? `?after=${after}${epochQuery}` : "";
+        const query =
+          requestedAfter > 0 ? `?after=${requestedAfter}${epochQuery}` : "";
         const extraHeaders =
           typeof options.headers === "function"
             ? options.headers()
@@ -227,7 +241,10 @@ export function openContentStream(options: {
         attempt = 0;
         options.onConnected?.(true);
         if (isReconnect) {
-          options.onChange([]);
+          options.onChange(
+            [],
+            requestedAfter > 0 ? { replayableReconnect: true } : undefined,
+          );
         }
         const reader = response.body.getReader();
         const bytes = new TextDecoder();
@@ -410,7 +427,7 @@ const activeOpenStreams = new Set<ContentStreamHandle>();
 
 type ContentFrameListener = {
   event: string;
-  onChange: (frames: readonly StreamFrame[]) => void;
+  onChange: (frames: readonly StreamFrame[], meta?: StreamChangeMeta) => void;
   onConnected?: ((connected: boolean) => void) | undefined;
 };
 
@@ -449,7 +466,10 @@ export function reviveContentStreams(options?: {
 export function followContentStream(options: {
   readonly gatewayBase: string;
   readonly event: string;
-  readonly onChange: (frames?: readonly StreamFrame[]) => void;
+  readonly onChange: (
+    frames?: readonly StreamFrame[],
+    meta?: StreamChangeMeta,
+  ) => void;
   readonly onConnected?: ((connected: boolean) => void) | undefined;
   readonly initialAfter?: number | undefined;
   readonly idleTimeoutMs?: number | undefined;
@@ -484,10 +504,10 @@ export function followContentStream(options: {
       fetchImpl: options.fetchImpl,
       headers: options.headers,
       streamPath,
-      onChange: (frames) => {
+      onChange: (frames, meta) => {
         if (frames.length === 0) {
           for (const listener of [...listeners]) {
-            listener.onChange([]);
+            listener.onChange([], meta);
           }
           return;
         }
@@ -496,7 +516,7 @@ export function followContentStream(options: {
             listener.event === "*"
               ? frames
               : frames.filter((f) => f.event === listener.event);
-          if (filtered.length > 0) listener.onChange(filtered);
+          if (filtered.length > 0) listener.onChange(filtered, meta);
         }
       },
     });
@@ -506,7 +526,7 @@ export function followContentStream(options: {
   const current = entry;
   const wrapped: ContentFrameListener = {
     event: options.event,
-    onChange: (frames) => options.onChange(frames),
+    onChange: (frames, meta) => options.onChange(frames, meta),
     onConnected: options.onConnected,
   };
   current.listeners.add(wrapped);
