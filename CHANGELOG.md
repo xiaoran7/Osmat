@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复共享草稿首次拉取在途时本地抢先输入触发误报 HTTP 409 `draft_conflict` 的问题（`apps/web/src/state/useSharedDraft.ts`）：当本地尚未与服务端同步（基准修订号为 `0`）且远端返回的 `remote.text` 与编辑前 `initial` 一致时，采纳 `remote.revision` 作为脏草稿基准修订号（保留 `dirty: true` 与当前本地输入）以正常提交 `save_draft`；当 `remote.text !== initial` 时仍保留真实冲突检测，并补充回归测试（`apps/web/test/shared-draft-pull-guard-and-clear.test.ts`）。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
