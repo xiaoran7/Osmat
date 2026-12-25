@@ -8,6 +8,13 @@
 
 - 修复本机 `/v3/remote/runners/:id/hello` 云端降级长阻塞、错误元数据缺失与冷缓存 `osmat_snapshot=1` 伪造游标问题：`routes-agenthub-v3.ts` 对命中本机 Runner 的 `/hello` 云端代理收敛为 `LOCAL_FALLBACK_CLOUD_TIMEOUT_MS`（2500ms）与 `maxRetries: 0`，并在云端返回 429 时保留 `Retry-After` 响应头；抽离共享纯函数 `buildGatewayDegradationMeta`（`local-runner-merge.ts`）接入 `/sessions` 与 `/hello` 丰富路径，在 401/403/429/5xx 与网络异常时透传 `gateway_unavailable`/`gateway_status`/`gateway_error`/`gateway_message`/`gateway_auth_error`/`gateway_retry_after_ms`（`osmat_local` 预览与 `AGENTHUB_NOT_CONFIGURED` 不误报）；`fetchLocalConversationSnapshotFallback` 在冷缓存 `osmat_snapshot=1` 场景下并行解析 `fetchLocalSnapshotLight()` 与 `/api/conversation`，回传真实本地游标 `light.cursor` 而非硬编码 `1`，并在权威 `matchedBinding` 改绑 `provider_session_id` 或 `agent` 时按权威绑定重拉 `/api/conversation`。
 
+### 2026-12-25 · 补齐 Windows 浏览器上传防护
+
+- 用 `OSMAT_HOME` 或 `OSMAT_DATA_DIR` 自定义数据目录并经 Codex 启动时，隔离浏览器现在能收到这两个变量，拒绝上传该目录里的文件。已启用的 CLI 配置在 Osmat 升级后首次启动时补上，保留用户自己加的变量。
+- 数据目录写成 8.3 短名或 `subst` 盘符时，也能认出真实路径下的文件。
+- 拒绝上传 `AppData` 下的 gcloud、GitHub CLI、Windows 凭据，以及 Chrome、Edge、Firefox 等浏览器的用户数据。
+- `osmat_control.rs` 是 Osmat 在 `vendor/agenthub` 内的专有文件，上游没有；`agenthub-compat.json` 只更新校验值，上游提交不变。
+
 ### 2026-12-25 · 工作区记忆与手机梦游
 
 - 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。

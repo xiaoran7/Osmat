@@ -56,6 +56,8 @@ it('refuses to upload credentials, system files and hub data, whether or not the
   const files = [
     '.env', '.env.local', 'server.pem', 'id_ed25519', 'hub-data/state.json', 'notes.txt:stream',
     ...['.aws/credentials', '.kube/config', '.config/gcloud/x.db', '.codex/auth.json', '.claude/settings.json', '.gemini/oauth.json'],
+    ...['Roaming/gcloud/credentials.db', 'Roaming/GitHub CLI/hosts.yml', 'Roaming/Microsoft/Credentials/ABC', 'Roaming/Mozilla/Firefox/Profiles/x/logins.json',
+      'Local/Google/Chrome/User Data/Default/Login Data', 'Local/Microsoft/Edge/User Data/Default/Network/Cookies', 'Local/Chromium/User Data/Local State'].map(name => `AppData/${name}`),
   ].map(name => join(dir, name));
   files.push(process.platform === 'win32' ? 'C:\\Windows\\win.ini' : '/etc/passwd');
   if (process.platform !== 'win32') {
