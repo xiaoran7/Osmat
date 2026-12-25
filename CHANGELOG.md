@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `SkillPiiScrubber`（`packages/mobile-bridge/src/doctor-and-pii.ts`）脱敏 `auth: Bearer <jwt>`、`x-auth: Bearer <jwt>`、`{"auth": "Bearer <jwt>"}`、`token=Bearer <jwt>` 与 `auth: Basic <b64>` 时仅替换方案词而残留原始凭据的问题：`URL_OR_INLINE_SECRET_PATTERN` 支持可选的 `(?:(?:Bearer|Basic|Token)[ \t]+)?` 前缀并在 `scrubFreeText` 中先执行 `STANDALONE_API_TOKEN_PATTERN`，保持线性 `O(n)` 执行与零 `node:*`/DOM 依赖，在 `packages/mobile-bridge/test/security-guards.test.ts` 补齐 5 类方案前缀凭据及边界回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
