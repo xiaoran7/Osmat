@@ -18,16 +18,10 @@ import java.io.FileDescriptor
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
-import java.security.InvalidAlgorithmParameterException
 import java.security.KeyStore
-import java.security.MessageDigest
-import java.security.SecureRandom
-import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
-import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 
 /**
  * AES-256-GCM authenticated configuration store + bounded structured local file store (`sessions/`,
@@ -207,6 +201,7 @@ class SecureConfigStore private constructor(
     private val memoryFileLock = Any()
     private val sessionStateLock = Any()
     private val sessionIoLock = Any()
+    private val sessionEpochs = SessionEpochTracker()
     private val configLock = Any()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val sessionDiskStore = sessionDiskStoreFactory(storageDir, json)
@@ -543,16 +538,20 @@ class SecureConfigStore private constructor(
         session
     }
 
+    internal fun getSessionEpoch(sessionId: String): Long = synchronized(sessionIoLock) {
+        sessionEpochs.current(sessionId)
+    }
+
     fun appendSessionTurn(sessionId: String, modelId: String, userText: String, assistantText: String): StoredSessionRecord {
         val now = System.currentTimeMillis()
-        return appendStructuredMessages(
+        return (appendStructuredMessages(
             sessionId = sessionId, modelId = modelId,
             newMessages = listOf(
                 StoredSessionMessage(role = "user", content = userText, timestampMs = now),
                 StoredSessionMessage(role = "assistant", content = assistantText, timestampMs = now + 1),
             ),
             titleHint = userText,
-        )
+        ) as SessionAppendResult.Appended).session
     }
 
     internal fun appendStructuredMessages(
@@ -562,11 +561,15 @@ class SecureConfigStore private constructor(
         todos: List<StoredTodoItem>? = null,
         titleHint: String? = null,
         activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
-    ): StoredSessionRecord = synchronized(sessionIoLock) {
+        expectedEpoch: Long? = null,
+    ): SessionAppendResult = synchronized(sessionIoLock) {
+        if (expectedEpoch != null && !sessionEpochs.matches(sessionId, expectedEpoch)) {
+            return@synchronized SessionAppendResult.Fenced(expectedEpoch, sessionEpochs.current(sessionId))
+        }
         val previous = ensureSessionsLoaded()
         val (updated, all) = SessionStoreSupport.appendStructuredMessagesToList(previous, sessionId, modelId, newMessages, todos, titleHint, activeAccount)
         commitSessionUpdate(updated, previous, all)
-        updated
+        SessionAppendResult.Appended(updated)
     }
 
     fun patchSessionMetadata(
@@ -598,37 +601,54 @@ class SecureConfigStore private constructor(
         keepCount: Int? = null,
         beforeEntryId: String? = null,
         afterEntryId: String? = null,
-    ): StoredSessionRecord? = synchronized(sessionIoLock) {
+    ): StoredSessionRecord? = (truncateSessionWithEpoch(sessionId, keepCount, beforeEntryId, afterEntryId) as? SessionTruncateResult.Truncated)?.session
+
+    internal fun truncateSessionWithEpoch(
+        sessionId: String,
+        keepCount: Int? = null,
+        beforeEntryId: String? = null,
+        afterEntryId: String? = null,
+        expectedEpoch: Long? = null,
+    ): SessionTruncateResult = synchronized(sessionIoLock) {
+        if (expectedEpoch != null && !sessionEpochs.matches(sessionId, expectedEpoch)) {
+            return@synchronized SessionTruncateResult.Fenced(expectedEpoch, sessionEpochs.current(sessionId))
+        }
         val previous = ensureSessionsLoaded()
         val existing = previous.toMutableList()
         val idx = existing.indexOfFirst { it.id == sessionId }
-        if (idx < 0) return@synchronized null
+        if (idx < 0) return@synchronized SessionTruncateResult.NotFound(sessionEpochs.current(sessionId))
         val current = existing[idx]
-        val sliced = SessionStoreSupport.resolveTruncatedMessages(current, keepCount, beforeEntryId, afterEntryId) ?: return@synchronized null
+        val sliced = SessionStoreSupport.resolveTruncatedMessages(current, keepCount, beforeEntryId, afterEntryId)
+            ?: return@synchronized SessionTruncateResult.NotFound(sessionEpochs.current(sessionId))
         val updated = current.copy(messages = sliced, updatedAt = maxOf(System.currentTimeMillis(), current.updatedAt))
         existing[idx] = updated
         val next = SessionStoreSupport.retainSessions(existing)
         commitSessionUpdate(updated, previous, next)
-        updated
+        SessionTruncateResult.Truncated(updated, sessionEpochs.bump(sessionId))
     }
 
-    fun branchSession(
+    fun branchSession(sourceSessionId: String, entryId: String, newSessionId: String? = null, newTitle: String? = null): StoredSessionRecord? =
+        (branchSessionWithResult(sourceSessionId, entryId, newSessionId, newTitle) as? BranchSessionResult.Success)?.session
+
+    fun branchSessionWithResult(
         sourceSessionId: String,
         entryId: String,
         newSessionId: String? = null,
         newTitle: String? = null,
-    ): StoredSessionRecord? = synchronized(sessionIoLock) {
+    ): BranchSessionResult = synchronized(sessionIoLock) {
         val previous = ensureSessionsLoaded()
-        val (branched, all) = SessionStoreSupport.branchSessionInList(previous, sourceSessionId, entryId, newSessionId, newTitle)
-            ?: return@synchronized null
-        commitSessionUpdate(branched, previous, all)
-        branched
+        val result = SessionStoreSupport.branchSessionInList(previous, sourceSessionId, entryId, newSessionId, newTitle)
+        if (result is BranchSessionResult.Success) {
+            commitSessionUpdate(result.session, previous, result.allSessions)
+        }
+        result
     }
 
     fun exportSessionMarkdown(sessionId: String): Pair<String, String>? =
         getSession(sessionId)?.let(SessionStoreSupport::exportSessionMarkdown)
 
     fun deleteSession(sessionId: String): Boolean = synchronized(sessionIoLock) {
+        sessionEpochs.bump(sessionId)
         val previous = ensureSessionsLoaded()
         val filtered = previous.filterNot { it.id == sessionId }
         if (filtered.size == previous.size) return@synchronized false
@@ -709,64 +729,27 @@ class SecureConfigStore private constructor(
         private const val KEY_MAGPIE_CREDENTIAL_ORIGIN = "magpie_plugin_credential_origin"
 
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-        private const val TRANSFORMATION = "AES/GCM/NoPadding"
-        private const val GCM_IV_BYTES = 12
-        private const val GCM_TAG_BITS = 128
-        private val secureRandom = SecureRandom()
 
-        private fun maskApiKey(key: String): String {
-            val t = key.trim()
-            return when { t.isEmpty() -> ""; t.length <= 8 -> "••••"; else -> "${t.take(4)}••••${t.takeLast(4)}" }
-        }
+        private fun maskApiKey(key: String): String = SecureConfigCrypto.maskApiKey(key)
 
         @JvmStatic
-        fun computeAgentHubAuthFingerprint(token: String, cookie: String): String {
-            val cleanToken = token.replace("\r", "").replace("\n", "").trim()
-            val cleanCookie = cookie.replace("\r", "").replace("\n", "").trim()
-            if (cleanToken.isEmpty() && cleanCookie.isEmpty()) return ""
-            val digest = MessageDigest.getInstance("SHA-256")
-                .digest("$cleanToken\u0000$cleanCookie".toByteArray(StandardCharsets.UTF_8))
-            return digest.take(8).joinToString("") { "%02x".format(it) }
-        }
+        fun computeAgentHubAuthFingerprint(token: String, cookie: String): String =
+            SecureConfigCrypto.computeAgentHubAuthFingerprint(token, cookie)
 
         @JvmStatic
         fun shouldSuppressDuplicatePush(hermesInstalled: Boolean, handoffCompleted: Boolean): Boolean =
             NotificationOwnerHandoff.shouldSuppressDuplicatePush(hermesInstalled, handoffCompleted)
 
         @JvmStatic
-        fun generateJvmTestKey(): SecretKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        fun generateJvmTestKey(): SecretKey = SecureConfigCrypto.generateJvmTestKey()
 
         @JvmStatic
-        fun encryptValue(plaintext: String, key: SecretKey, aad: String = OSMAT_PACKAGE): String {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            fun initFallbackIv(): ByteArray = ByteArray(GCM_IV_BYTES).also {
-                secureRandom.nextBytes(it)
-                cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, it))
-            }
-            val iv = try {
-                cipher.init(Cipher.ENCRYPT_MODE, key)
-                cipher.iv?.takeIf { it.isNotEmpty() } ?: initFallbackIv()
-            } catch (_: InvalidAlgorithmParameterException) {
-                initFallbackIv()
-            } catch (_: UnsupportedOperationException) {
-                initFallbackIv()
-            }
-            cipher.updateAAD(aad.toByteArray(StandardCharsets.UTF_8))
-            val ciphertext = cipher.doFinal(plaintext.toByteArray(StandardCharsets.UTF_8))
-            val enc = Base64.getUrlEncoder().withoutPadding()
-            return "v1:${enc.encodeToString(iv)}:${enc.encodeToString(ciphertext)}"
-        }
+        fun encryptValue(plaintext: String, key: SecretKey, aad: String = OSMAT_PACKAGE): String =
+            SecureConfigCrypto.encryptValue(plaintext, key, aad)
 
         @JvmStatic
-        fun decryptValue(envelope: String, key: SecretKey, aad: String = OSMAT_PACKAGE): String {
-            val parts = envelope.split(':')
-            require(parts.size == 3 && parts[0] == "v1") { "Malformed AES-GCM envelope" }
-            val dec = Base64.getUrlDecoder()
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, dec.decode(parts[1])))
-            cipher.updateAAD(aad.toByteArray(StandardCharsets.UTF_8))
-            return String(cipher.doFinal(dec.decode(parts[2])), StandardCharsets.UTF_8)
-        }
+        fun decryptValue(envelope: String, key: SecretKey, aad: String = OSMAT_PACKAGE): String =
+            SecureConfigCrypto.decryptValue(envelope, key, aad)
 
         private val singletonLock = Any()
         @Volatile private var sharedInstance: SecureConfigStore? = null

@@ -9,6 +9,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -425,6 +426,25 @@ class AndroidRunRegistry(
     fun abortSessionRun(sessionId: String): Boolean {
         val target = synchronized(lock) { activeRunsBySession[sessionId.trim()] } ?: return false
         cancelEntryExecution(target, "Session run aborted.")
+        return true
+    }
+
+    fun abortSessionRunAndAwait(
+        sessionId: String,
+        reason: String = "Session run aborted.",
+        timeoutMs: Long = 1_500L,
+    ): Boolean {
+        val target = synchronized(lock) { activeRunsBySession[sessionId.trim()] } ?: return false
+        cancelEntryExecution(target, reason)
+        val job = target.job
+        val boundedTimeout = timeoutMs.coerceAtLeast(0L)
+        if (job != null && boundedTimeout > 0L && !job.isCompleted) {
+            runCatching {
+                runBlocking {
+                    withTimeoutOrNull(boundedTimeout) { job.join() }
+                }
+            }
+        }
         return true
     }
 
