@@ -292,10 +292,12 @@ export function createWorkspaceFilesCacheController(
   let activeWorkspacePath = initialPath;
   let workspaceEpoch = 0;
   let rootReqSeq = 0;
+  let subDirReqSeq = 0;
   let loadedCacheKey = '';
   let inFlightRootKey = '';
   const fetchedSubDirs = new Set<string>();
   const subDirSeqs = new Map<string, number>();
+  const subDirEntries = new Map<string, WorkspaceTreeFileItem[]>();
 
   const setState = (next: WorkspaceFilesState) => {
     state = next;
@@ -309,6 +311,7 @@ export function createWorkspaceFilesCacheController(
     inFlightRootKey = '';
     fetchedSubDirs.clear();
     subDirSeqs.clear();
+    subDirEntries.clear();
   };
 
   return {
@@ -335,6 +338,7 @@ export function createWorkspaceFilesCacheController(
         inFlightRootKey = cacheKey;
         fetchedSubDirs.clear();
         subDirSeqs.clear();
+        subDirEntries.clear();
         const rootSeq = ++rootReqSeq;
         tasks.push(
           (async () => {
@@ -344,7 +348,8 @@ export function createWorkspaceFilesCacheController(
               if (inFlightRootKey === cacheKey) inFlightRootKey = '';
               if (!Array.isArray(files)) return;
               loadedCacheKey = cacheKey;
-              setState({ path: workspacePath, files });
+              const merged = mergeWorkspaceFilesByPath(files, [...subDirEntries.values()].flat());
+              setState({ path: workspacePath, files: merged });
             } catch {
               if (epoch === workspaceEpoch && rootSeq === rootReqSeq && inFlightRootKey === cacheKey) {
                 inFlightRootKey = '';
@@ -360,13 +365,14 @@ export function createWorkspaceFilesCacheController(
         const currentFiles = state.path === workspacePath ? state.files : [];
         if (subDir && !fetchedSubDirs.has(subDir) && !currentFiles.some((f) => f.path.startsWith(`${subDir}/`))) {
           fetchedSubDirs.add(subDir);
-          const subSeq = (subDirSeqs.get(subDir) ?? 0) + 1;
+          const subSeq = ++subDirReqSeq;
           subDirSeqs.set(subDir, subSeq);
           tasks.push(
             (async () => {
               try {
                 const more = await listWorkspaceTree(subDir, { recursive: false, workspacePath, throwOnError: true });
                 if (epoch !== workspaceEpoch || subDirSeqs.get(subDir) !== subSeq || !Array.isArray(more) || more.length === 0) return;
+                subDirEntries.set(subDir, more);
                 const base = state.path === workspacePath ? state.files : [];
                 const merged = mergeWorkspaceFilesByPath(base, more);
                 if (merged !== base || state.path !== workspacePath) {
