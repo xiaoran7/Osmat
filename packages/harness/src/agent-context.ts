@@ -61,6 +61,32 @@ export function hasUsageMetrics(usage: WireTokenUsage): boolean {
   );
 }
 
+export function resolveReportedPromptTokens(usage?: WireTokenUsage): number | undefined {
+  if (!usage || !hasUsageMetrics(usage)) return undefined;
+  const nonNeg = (value: number | undefined): number =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+  const totalInput = nonNeg(usage.totalInputTokens);
+  if (totalInput > 0) return totalInput;
+  const cacheInput = nonNeg(usage.cacheInputTokens);
+  const input = nonNeg(usage.inputTokens);
+  const cacheTotal = nonNeg(usage.cacheReadTokens) + nonNeg(usage.cacheWriteTokens);
+  const resolved = Math.max(input, cacheInput, cacheTotal);
+  return resolved > 0 ? resolved : undefined;
+}
+
+export function estimateThresholdContextTokens(params: {
+  currentEstimatedTokens: number;
+  lastTurnUsage?: WireTokenUsage;
+  lastUsageBaselineEstimated?: number;
+}): number {
+  const currentEstimated = Math.max(0, params.currentEstimatedTokens);
+  const reportedPromptTokens = resolveReportedPromptTokens(params.lastTurnUsage);
+  if (reportedPromptTokens === undefined) return currentEstimated;
+  const baseline = Math.max(0, params.lastUsageBaselineEstimated ?? currentEstimated);
+  const postTurnDelta = Math.max(0, currentEstimated - baseline);
+  return Math.max(currentEstimated, reportedPromptTokens + postTurnDelta);
+}
+
 export function accumulateUsage(total: WireTokenUsage, turn: WireTokenUsage) {
   const prevInputTokens = total.inputTokens;
   total.inputTokens += turn.inputTokens;

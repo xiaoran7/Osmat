@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `@osmat/harness` 自动压缩阈值计量忽略模型服务商上报用量导致中文等非拉丁长会话错过主动压缩并撞击上下文上限的问题（`packages/harness/src/agent-context.ts`、`packages/harness/src/agent-loop.ts`）：在 `agent-context.ts` 新增纯函数 `resolveReportedPromptTokens` 与 `estimateThresholdContextTokens`，按 `totalInputTokens` / `cacheInputTokens` / 不重复计数的 `inputTokens` 与缓存字段解析服务商上报输入规模，并与非负轮次后估算增量（`Math.max(0, currentEstimated - lastUsageBaselineEstimated)`）及当前估算值取较大值用于阈值判断；严格保留 `compactionThresholdPct === 0` 禁用守卫，在任意压缩提交（含 `manual`、`threshold`、`overflow-recovery`、`pendingCheckpoint` 与 `foldOnly`）时清空阈值计量锚点（`lastThresholdUsage` 与 `lastUsageBaselineEstimated`，同时保留 `run_done` 的 `lastTurnUsage` 上报）并同步 `lastCheckSize` 为压缩后规模，在阈值压缩跳过时将 `lastCheckSize` 更新为当次评估规模防止重复抖动，并补充行为回归测试 `packages/harness/test/threshold-usage-metering.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
