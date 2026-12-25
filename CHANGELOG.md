@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `skill_manage(action="list")` 返回完整技能正文（含已禁用技能正文）、`skill_manage(action="patch")` 丢弃 `requiresTools` 及服务端 `/v1/skills` 写路由忽略 `workspacePath` 导致静默改写被项目覆盖的全局技能的问题：`packages/harness/src/skill-tools.ts` 将 `list` 投影为不含 `content` 的精简元数据摘要（正文继续统一经 `skill_view` 鉴权加载），在 `patch` 中透传清洗后的 `requiresTools`（含传 `[]` 清空）并在 `production-tool-schemas.ts` 补齐 `skill_manage` 的 `requiresTools` Schema；从 `routes-product.ts` 抽离 `apps/server/src/routes-skills.ts`，为 `POST`/`PATCH`/`DELETE /v1/skills` 接入可选 `workspacePath` 与 `scope` 校验（未注册工作区返回 HTTP 400、项目覆盖技能与 `scope="project"` 写操作复用 `resolveWorkspaceSkillsAsync` 快速返回 HTTP 409 且不改动被遮蔽全局技能，传入 `workspacePath` 的写响应返回分层工作区技能列表）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
