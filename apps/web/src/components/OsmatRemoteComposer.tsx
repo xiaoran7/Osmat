@@ -242,18 +242,21 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     effectiveRemoteEffort, remotePermissionMode,
   });
   const canSendIdle = Boolean(composerText.trim() || store.quotes.length || attachedImages.length);
+  const imeGuard = useImeCompositionGuard({ scopeKey: stageVisible ? draftScopeKey : null });
   const voice = useComposerVoice(
     stageVisible && !launchingRemote
       ? JSON.stringify([draftScopeKey, activeRemoteLaunch?.runnerId, activeRemoteLaunch?.workspacePath ?? currentWsPath,
         activeRemoteLaunch ? activeRemoteAgentId : store.selectedAgentId])
       : null,
-    textareaRef, locale, store.setComposerText, store.pushToast,
+    textareaRef, locale, store.setComposerText, store.pushToast, imeGuard,
   );
   const collapsed = folded && isMobile && !canSendIdle && !isCurrentSessionRunning && !voice.active;
-  const imeGuard = useImeCompositionGuard({ scopeKey: stageVisible && !collapsed ? draftScopeKey : null });
   useEffect(() => {
-    if (!stageVisible || collapsed) setOpenMenu(null);
-  }, [stageVisible, collapsed]);
+    if (!stageVisible || collapsed) {
+      imeGuard.reset();
+      setOpenMenu(null);
+    }
+  }, [stageVisible, collapsed, imeGuard]);
 
   useEffect(() => {
     if (!openMenu) return;

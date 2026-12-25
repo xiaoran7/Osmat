@@ -390,6 +390,95 @@ describe('useComposerVoice lifecycle & IME capture-phase guard', () => {
     expect(onChange).toHaveBeenCalledWith('你好世界');
     unmountHarness(h);
   });
+
+  it('wires production imeGuard into useComposerVoice in both OsmatRemoteComposer and AgentHubComposer', () => {
+    const dom = installFakeDomEvents();
+
+    const verifyComposerImeWiring = (
+      renderTree: () => ReactNode,
+      textarea: HTMLTextAreaElement,
+      harness: HookHarness,
+    ) => {
+      const cancelSpy = vi.fn();
+      startDictationMock.mockImplementationOnce((_lang: string, notify: (ev: { phase: string; text?: string }) => void) => {
+        notify({ phase: 'listening' });
+        return { stop: vi.fn(), cancel: cancelSpy };
+      });
+
+      const attachAndRender = () => runHarness(harness, () => {
+        const tree = renderTree();
+        const ta = findElement(tree, (node) => node.type === 'textarea');
+        const refObj = ta?.props.ref as { current: HTMLTextAreaElement | null } | undefined;
+        if (refObj) refObj.current = textarea;
+        return tree;
+      });
+
+      let tree = attachAndRender();
+      const toolbar = findElement(tree, (el) => Boolean(el.props?.voice))!;
+      expect(toolbar).not.toBeNull();
+      const voiceControls = (toolbar.props.voice as { controls: ReactNode }).controls;
+      const micBtn = findElement(voiceControls, (el) => el.type === 'button' && el.props['aria-label'] === MESSAGES.zh.dictation.start)!;
+      expect(micBtn).not.toBeNull();
+      (micBtn.props.onClick as () => void)();
+      tree = attachAndRender();
+
+      const taEl = findElement(tree, (node) => node.type === 'textarea')!;
+      // Start composition through the real textarea prop wired to the component's imeGuard
+      (taEl.props.onCompositionStart as () => void)();
+
+      // Native isComposing=false & keyCode=27 -> ONLY the wired imeGuard can block cancellation
+      const escDuringComp = { key: 'Escape', isComposing: false, keyCode: 27, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+      dom.dispatchDocumentKeydown(escDuringComp);
+      expect(escDuringComp.preventDefault).not.toHaveBeenCalled();
+      expect(cancelSpy).not.toHaveBeenCalled();
+
+      // Safari post-compositionend trailing Enter within 100ms window -> blocked only by wired imeGuard
+      (taEl.props.onCompositionEnd as (e: { timeStamp: number }) => void)({ timeStamp: 100 });
+      const enterPostEnd = {
+        key: 'Enter', target: textarea, shiftKey: false, isComposing: false, keyCode: 13, timeStamp: 120,
+        preventDefault: vi.fn(),
+      };
+      dom.dispatchDocumentKeydown(enterPostEnd);
+      expect(enterPostEnd.preventDefault).not.toHaveBeenCalled();
+
+      // Plain Escape outside composition still cancels dictation
+      const escPlain = { key: 'Escape', isComposing: false, keyCode: 27, timeStamp: 500, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+      dom.dispatchDocumentKeydown(escPlain);
+      expect(escPlain.preventDefault).toHaveBeenCalledTimes(1);
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      unmountHarness(harness);
+    };
+
+    // 1. OsmatRemoteComposer production wiring
+    const RawOrc = (OsmatRemoteComposer as unknown as { type: (props: Record<string, unknown>) => ReactNode }).type;
+    const orcStore = makeStubStore();
+    verifyComposerImeWiring(
+      () => RawOrc({ store: orcStore, isMobile: false, stageVisible: true }),
+      makeFakeTextarea(40, '草稿'),
+      createHarness(),
+    );
+
+    // 2. AgentHubComposer production wiring
+    const RawAh = (AgentHubComposer as unknown as { type: (props: Record<string, unknown>) => ReactNode }).type;
+    const session: RemoteSessionInfo = {
+      hubSessionId: 'hub_ime', runnerId: 'dev_1', title: 'IME', agent: 'codex',
+      workspacePath: 'ws-1', executionState: 'idle', controlConnected: true,
+      hostGeneration: 'gen-1', online: true,
+    };
+    const ahProps = {
+      session, runnerLabel: 'pc', isMobile: false, isEn: false, stageVisible: true,
+      isRemoteRunning: false, cmdBusy: false, browserOnline: true,
+      promptDraft: '草稿', queuedPrompt: '', attachments: [],
+      setAttachments: vi.fn(), onPromptDraftChange: vi.fn(),
+      onSubmitPrompt: vi.fn(async () => {}), onInterrupt: vi.fn(), onFlushQueuedNow: vi.fn(),
+      onEditQueued: vi.fn(), onCancelQueued: vi.fn(),
+    };
+    verifyComposerImeWiring(
+      () => RawAh(ahProps),
+      makeFakeTextarea(40, '草稿'),
+      createHarness(),
+    );
+  });
 });
 
 describe('useTextareaAutoResize & dual-composer hidden-to-visible expansion', () => {
