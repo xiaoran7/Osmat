@@ -370,6 +370,27 @@ export function clearCachedRemoteSessionEvents(): void {
   bumpPromptTitleVersion();
 }
 
+export function remoteTargetCacheKey(target: ActiveRemoteTarget | null | undefined): string | null {
+  return target ? remoteSessionCacheKey(target.runnerId, target.hubSessionId) : null;
+}
+
+export function resolveActiveEventsOwnerKey(
+  activeTarget: ActiveRemoteTarget | null,
+  historyOwner: ActiveRemoteTarget | null,
+  hasSelectedCache: boolean,
+): string | null {
+  return remoteTargetCacheKey(hasSelectedCache ? activeTarget : historyOwner);
+}
+
+export function syncActiveEventsRefs(
+  nextTarget: ActiveRemoteTarget | null,
+  activeEventsRef: { current: RemoteEventEnvelope[] },
+  activeEventsOwnerKeyRef: { current: string | null },
+): void {
+  activeEventsRef.current = nextTarget ? (peekRemoteSession(nextTarget)?.events ?? []) : [];
+  activeEventsOwnerKeyRef.current = remoteTargetCacheKey(nextTarget);
+}
+
 export interface TaggedRemoteFrame {
   runnerId: string;
   hubSessionId: string;
@@ -377,14 +398,29 @@ export interface TaggedRemoteFrame {
   frame: RemoteEventEnvelope;
 }
 
+export function enqueueTaggedRemoteFrames(
+  events: readonly { runner_id?: string; runnerId?: string; payload?: Record<string, unknown> }[],
+  target: ActiveRemoteTarget,
+  push: (frame: TaggedRemoteFrame) => void,
+): void {
+  if (events.length === 0) return;
+  const targetKey = remoteSessionCacheKey(target.runnerId, target.hubSessionId);
+  for (const ev of events) {
+    if (isRemoteFrameForSession(ev, target)) {
+      push({ runnerId: target.runnerId, hubSessionId: target.hubSessionId, targetKey, frame: ev as unknown as RemoteEventEnvelope });
+    }
+  }
+}
+
 export function flushTaggedRemoteFrames(
   batch: readonly TaggedRemoteFrame[],
   activeTarget: ActiveRemoteTarget | null,
   activeEvents: RemoteEventEnvelope[],
   globalCursor: number,
+  activeEventsOwnerKey?: string | null,
 ): RemoteEventEnvelope[] | null {
   if (batch.length === 0) return null;
-  const activeKey = activeTarget ? remoteSessionCacheKey(activeTarget.runnerId, activeTarget.hubSessionId) : null;
+  const activeKey = remoteTargetCacheKey(activeTarget);
   const grouped = new Map<string, { runnerId: string; hubSessionId: string; frames: RemoteEventEnvelope[] }>();
   for (const item of batch) {
     let group = grouped.get(item.targetKey);
@@ -398,8 +434,12 @@ export function flushTaggedRemoteFrames(
   for (const [targetKey, group] of grouped) {
     if (targetKey === activeKey) {
       const cached = getCachedRemoteSessionEvents(group.runnerId, group.hubSessionId);
-      const next = mergeStreamFrames(cached, activeEvents, group.frames);
-      if (next !== activeEvents) {
+      const activeEventsOwned = activeEventsOwnerKey !== undefined
+        ? activeEventsOwnerKey === targetKey
+        : activeEvents.length > 0 && isRemoteFrameForSession(activeEvents[0]!, group);
+      const baseEvents = activeEventsOwned ? activeEvents : (cached?.events ?? []);
+      const next = mergeStreamFrames(cached, baseEvents, group.frames);
+      if (next !== baseEvents) {
         // Preserve HTTP-verified cursorMeta.cursor so live SSE bursts never advance httpCursor past an unfetched snapshot.
         setCachedRemoteSessionEvents(group.runnerId, group.hubSessionId, next, globalCursor, {
           preserveHttpCursor: true,

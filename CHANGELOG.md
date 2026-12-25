@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复快速切换至未缓存远端会话期间 rAF 帧合批冲刷发生跨会话事件串台的问题（`apps/web/src/state/agentHubPreload.ts`、`apps/web/src/state/useAgentHubStore.ts`）：在 `flushTaggedRemoteFrames` 中校验 `activeEvents` 归属会话键（不归属 `targetKey` 时回退到 `cached?.events ?? []`），在 `useAgentHubStore` 中维护 `activeEventsOwnerKeyRef` 并在显式切换会话、原生会话交接与 `clearRemoteTarget()` 时同步刷新/清空 `activeEventsRef` 与归属键，补充 `apps/web/test/raf-batcher-session-isolation.test.ts` 回归测试（含未缓存切换、已缓存切换、清空目标/原生交接及 N=50 零污染验证）。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
