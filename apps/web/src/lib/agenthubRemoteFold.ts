@@ -218,6 +218,7 @@ export interface RemoteSessionInfo {
   parentProviderSessionId?: string;
   currentTurnId?: string | null;
   bindingStateAtMs?: number;
+  bindingCursor?: number;
   model?: string;
   totalTokens?: number;
   lastActivityAtMs?: number;

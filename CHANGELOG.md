@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固 AgentHub 远端 SSE 绑定更新的单调游标与所有权围栏（`apps/web/src/state/sessionStateFence.ts`、`apps/web/src/state/agentHubFsm.ts`、`apps/web/src/state/agentHubDiff.ts`、`apps/web/src/lib/agenthubRemoteClient.ts`、`apps/web/src/state/useAgentHubStore.ts`）：在 `extractCursorBindingUpdates` 提取 SSE 绑定更新与回执绑定时保留网关帧 `cursor`，在 `RemoteSessionInfo` 维护单调 `bindingCursor`；`applyBindingUpdatesToSessions` 拒绝游标未推进或缺失游标的延迟 `idle` 帧覆写活跃 `running` 轮次，`reconcileSessionSnapshot` 在双侧均具游标时优先按 `snap.cursor` 与 `bindingCursor` 判定因果顺序，避免延迟 SSE 阻断更新的在途快照（同时在本地乐观发轮次时清空旧 `bindingCursor` 保留时间围栏）；将 `bindingStateAtMs` 落戳严格收窄至已控权（`controlConnected`）、含活跃轮次（`currentTurnId`）或 `releasing_control` 迁移，确保未控权空闲会话经历断连/唤醒（`online: true -> false -> true`）后保持未落戳，`/hello` 发现运行中线程时即时恢复 `desktopActive` 指示，并新增回归测试 `apps/web/test/sse-binding-cursor-and-ownership-fence.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

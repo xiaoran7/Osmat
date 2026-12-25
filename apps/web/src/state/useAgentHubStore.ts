@@ -295,7 +295,7 @@ export function useAgentHubStore(params: {
       const merged = mergeSlimRunnersWithoutFlash(prevRunners, snap.runners);
       const nextRunners = stabilizeRunners(prevRunners, merged);
       const prevSessions = sessionsRef.current;
-      const previewSessions = stabilizeSessions(prevSessions, snap.sessions, snapshotStartedAt);
+      const previewSessions = stabilizeSessions(prevSessions, snap.sessions, snapshotStartedAt, snap.cursor);
       const runnersChanged = nextRunners !== prevRunners;
       let sessionsChanged = previewSessions !== prevSessions;
       let committedSessions = previewSessions;
@@ -305,7 +305,7 @@ export function useAgentHubStore(params: {
         pruneQuestionDraftsForRunners(nextRunners);
       }
       setSessions((prev) => {
-        const next = prev === prevSessions ? previewSessions : stabilizeSessions(prev, snap.sessions, snapshotStartedAt);
+        const next = prev === prevSessions ? previewSessions : stabilizeSessions(prev, snap.sessions, snapshotStartedAt, snap.cursor);
         if (next !== prev) sessionsChanged = true;
         committedSessions = next;
         sessionsRef.current = next;
@@ -524,7 +524,7 @@ export function useAgentHubStore(params: {
         const receipt = frame.payload.receipt ? toCoreRemoteEvent(frame).payload.receipt : undefined;
         if (receipt) setOptimisticPrompts(prev => applyPromptReceipt(prev, frame.runner_id, receipt));
         if (frame.cursor > 0 && frame.cursor <= snapshotCursorRef.current) return;
-        if (receipt?.result?.binding) applyBindings([{ runnerId: frame.runner_id, binding: receipt.result.binding }], Date.now());
+        if (receipt?.result?.binding) applyBindings([{ runnerId: frame.runner_id, binding: receipt.result.binding, cursor: frame.cursor > 0 ? frame.cursor : undefined }], Date.now());
         if (receipt && isAcceptedReceiptForTarget(activeTargetRef.current, frame.runner_id, receipt)) void refreshActiveHistory(false, { background: true });
         applyGlobalStreamFrameToInterventions(
           frame,
