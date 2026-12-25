@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 在对话输入框模型浮层（`ComposerModelList`）新增已保存模型服务商配置切换条：当已保存 2 个及以上服务商配置时，在模型列表上方以紧凑胶囊展示厂商图标、配置名称与当前勾选态，点击即可经 `PATCH /v1/settings` 切换 `activeModelProfileId` 并刷新模型目录（保留浮层开启、切换期间锁定防重入，并在存在 `defaultModelId` 时自动同步选中模型）；补充中英文文案、浅/深/玻璃主题对比度与限高滚动样式及行为单测（`apps/web/test/composer-provider-profile-switcher.test.ts`）。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
