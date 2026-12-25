@@ -3,6 +3,7 @@ import { Mic, ShieldOff } from 'lucide-react';
 import { MESSAGES, type OsmatLocale } from '../i18n/messages';
 import { composerPermission, type ComposerPermission } from '../lib/composerPermissions';
 import { dictationLanguage, insertDictation, startDictation, type DictationPhase, type DictationSession } from '../utils/dictation';
+import type { ImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { IconArrowUp, IconCheck, IconChevronDown, IconClose, IconShieldKey, IconStop } from './Icons';
 import { registerOverlayBackHandler } from './Primitives';
 
@@ -39,9 +40,11 @@ export function visibilityDictationAction(
 export function useComposerVoice(
   scope: string | null, textareaRef: RefObject<HTMLTextAreaElement | null>, locale: OsmatLocale,
   onChange: (value: string) => void, onToast?: (message: string) => void,
+  imeGuard?: ImeCompositionGuard,
 ) {
   const copy = MESSAGES[locale].dictation;
   const session = useRef<DictationSession | null>(null);
+  const sessionToken = useRef(0);
   const previewRef = useRef<HTMLSpanElement | null>(null);
   const previewTextRef = useRef('');
   const [phase, setPhase] = useState<DictationPhase | null>(null);
@@ -49,6 +52,7 @@ export function useComposerVoice(
   const active = phase !== null;
 
   const reset = useCallback(() => {
+    sessionToken.current += 1;
     const current = session.current;
     session.current = null;
     previewTextRef.current = '';
@@ -71,7 +75,17 @@ export function useComposerVoice(
     if (!active) return;
     const back = registerOverlayBackHandler(cancel);
     const onKey = (event: KeyboardEvent) => {
-      if (event.target === textareaRef.current && event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      const isImeEvent =
+        event.isComposing ||
+        event.keyCode === 229 ||
+        event.key === 'Process' ||
+        Boolean(
+          imeGuard &&
+            (event.key === 'Enter' || event.key === 'Escape') &&
+            (imeGuard.isComposing() || imeGuard.isComposingKeyEvent(event)),
+        );
+      if (isImeEvent) return;
+      if (event.target === textareaRef.current && event.key === 'Enter' && !event.shiftKey) {
         event.preventDefault();
       }
       if (event.key === 'Escape') {
@@ -99,14 +113,15 @@ export function useComposerVoice(
       document.removeEventListener('keydown', onKey, true);
       window.removeEventListener('pagehide', cancel);
     };
-  }, [active, phase, cancel, finish, textareaRef]);
+  }, [active, phase, cancel, finish, textareaRef, imeGuard]);
 
   const start = () => {
     if (!scope || session.current) return;
+    const token = ++sessionToken.current;
     setPhase('starting');
     try {
       const current = startDictation(dictationLanguage(locale, navigator.languages), event => {
-        if (session.current !== current) return;
+        if (sessionToken.current !== token) return;
         if (event.phase === 'partial') {
           previewTextRef.current = event.text;
           setPreview(event.text);
@@ -133,9 +148,11 @@ export function useComposerVoice(
           setPhase(event.phase);
         }
       });
-      session.current = current;
+      if (sessionToken.current === token) {
+        session.current = current;
+      }
     } catch (error) {
-      reset();
+      if (sessionToken.current === token) reset();
       const code = error instanceof Error ? error.message : '';
       if (code === 'unsupported') textareaRef.current?.focus();
       onToast?.(copy[voiceError(code)]);
