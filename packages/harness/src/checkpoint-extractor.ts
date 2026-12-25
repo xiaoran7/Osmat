@@ -1,5 +1,5 @@
 import type { SessionTreeEntry } from '@osmat/protocol';
-import { isManualCompactMetaEntry } from './agent-loop-helpers.js';
+import { isGuardNudgeEntry, isManualCompactMetaEntry } from './agent-loop-helpers.js';
 
 /**
  * Deterministic, synchronous checkpoint signal extractor and line-bounded carryover
@@ -171,7 +171,7 @@ export function extractAgedCheckpointSignals(params: {
   const modifiedFiles = new Set<string>();
 
   for (const entry of oldEntries) {
-    if (isManualCompactMetaEntry(entry)) continue;
+    if (isManualCompactMetaEntry(entry) || isGuardNudgeEntry(entry)) continue;
 
     if (entry.kind === 'mode_handoff') {
       const title = entry.title?.trim() ?? '';
@@ -222,7 +222,7 @@ function dedupeTrimmed(items: string[]): string[] {
   return out;
 }
 
-function selectRecentWholeItems(items: string[], maxItems: number, maxChars: number): string[] {
+export function selectRecentWholeItems(items: string[], maxItems: number, maxChars: number): string[] {
   if (items.length === 0 || maxItems <= 0 || maxChars <= 0) return [];
   const chosenReversed: string[] = [];
   let usedChars = 0;
