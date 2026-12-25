@@ -464,4 +464,12 @@ class SessionSearchSupportTest {
         assertFalse("Snippet starts with orphan VS16: '$text'", firstCp == 0xFE0F || firstCp == 0xFE0E)
         assertFalse("Snippet starts with orphan skin-tone modifier: '$text'", firstCp in 0x1F3FB..0x1F3FF)
     }
+
+    @Test
+    fun collapsesUnicodeSpacePaddingAroundMatch() {
+        for (space in listOf("\u00A0", "\u3000", "\u2003")) {
+            val raw = "前文" + space.repeat(400) + "needle" + space.repeat(400) + "后文"
+            assertEquals("前文 needle 后文", SessionSearchSupport.extractSearchSnippet(raw, "needle"))
+        }
+    }
 }

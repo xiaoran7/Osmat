@@ -47,8 +47,8 @@ internal object SessionSearchSupport {
         val hasSuffixOutside: Boolean,
     )
 
-    private fun isRegexWhitespace(ch: Char): Boolean =
-        ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\u000C' || ch == '\u000B'
+    // Android's `\s` also matches Unicode spaces (NBSP, U+3000), unlike the desktop JVM.
+    private fun isCollapsibleWhitespace(ch: Char): Boolean = ch.isWhitespace()
 
     private fun indexOfIgnoreCase(haystack: String, needle: String, startIndex: Int = 0): Int {
         val needleLen = needle.length
@@ -106,11 +106,11 @@ internal object SessionSearchSupport {
             var cursor = start + first.length
             var matched = true
             for (t in 1 until tokens.size) {
-                if (cursor >= raw.length || !isRegexWhitespace(raw[cursor])) {
+                if (cursor >= raw.length || !isCollapsibleWhitespace(raw[cursor])) {
                     matched = false
                     break
                 }
-                while (cursor < raw.length && isRegexWhitespace(raw[cursor])) {
+                while (cursor < raw.length && isCollapsibleWhitespace(raw[cursor])) {
                     cursor += 1
                 }
                 val token = tokens[t]
@@ -137,7 +137,7 @@ internal object SessionSearchSupport {
         var inWs = false
         while (i < raw.length && sb.length < limit) {
             val ch = raw[i]
-            if (isRegexWhitespace(ch)) {
+            if (isCollapsibleWhitespace(ch)) {
                 if (!inWs) {
                     sb.append(' ')
                     inWs = true
@@ -170,7 +170,7 @@ internal object SessionSearchSupport {
         var idx = rawMatchStart - 1
         while (idx >= 0 && leftCollapsed < sideBudget) {
             val ch = raw[idx]
-            if (isRegexWhitespace(ch)) {
+            if (isCollapsibleWhitespace(ch)) {
                 if (!inWsBack) {
                     leftCollapsed += 1
                     inWsBack = true
@@ -195,7 +195,7 @@ internal object SessionSearchSupport {
         var inWs = false
         while (i < rawMatchStart) {
             val ch = raw[i]
-            if (isRegexWhitespace(ch)) {
+            if (isCollapsibleWhitespace(ch)) {
                 if (!inWs) {
                     sb.append(' ')
                     inWs = true
@@ -215,7 +215,7 @@ internal object SessionSearchSupport {
                 matchEndInWindow = sb.length
             }
             val ch = raw[i]
-            if (isRegexWhitespace(ch)) {
+            if (isCollapsibleWhitespace(ch)) {
                 if (!inWs) {
                     sb.append(' ')
                     inWs = true
@@ -369,7 +369,7 @@ internal object SessionSearchSupport {
 
         val pageHits = ArrayList<SessionSearchHit>(capped)
         var matchedCount = 0
-        val singleTokenQuery = clean.none(::isRegexWhitespace)
+        val singleTokenQuery = clean.none(::isCollapsibleWhitespace)
 
         for (record in ordered) {
             var matchedIdx = -1
