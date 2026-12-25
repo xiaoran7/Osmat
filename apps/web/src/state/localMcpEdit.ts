@@ -66,6 +66,8 @@ export function editLocalMcpJson(text: string, edit: LocalMcpEdit, isEn: boolean
         if (key.trim() !== name) return [[key, value] as const];
         if (edit.type === 'remove') return [];
         const { disabled: _disabled, enabled: _enabled, ...rest } = value;
+        // An entry that only switches off a global server has nothing left once enabled.
+        if (edit.enabled && Object.keys(rest).length === 0) return [];
         return [[key, edit.enabled ? rest : { ...rest, disabled: true }] as const];
       });
   const content = `${JSON.stringify({ ...config, mcpServers: Object.fromEntries(next) }, null, 2)}\n`;

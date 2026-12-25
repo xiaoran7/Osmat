@@ -21,6 +21,13 @@ describe('editLocalMcpJson', () => {
     expect(Object.keys(edited(FILE, { type: 'remove', name: 'a' }, true).mcpServers)).toEqual(['b']);
   });
 
+  it('handles a file that switches off a global server by name alone', () => {
+    const file = JSON.stringify({ mcpServers: { off: { disabled: true }, a: { command: 'node' } } });
+    expect(edited(file, { type: 'toggle', name: 'a', enabled: false }, true).mcpServers).toEqual({ off: { disabled: true }, a: { command: 'node', disabled: true } });
+    expect(edited(file, { type: 'toggle', name: 'off', enabled: true }, true).mcpServers).toEqual({ a: { command: 'node' } });
+    expect(edited(file, { type: 'remove', name: 'off' }, true).mcpServers).toEqual({ a: { command: 'node' } });
+  });
+
   it('refuses a taken name, a missing server, an invalid entry and a broken file', () => {
     expect(editLocalMcpJson(FILE, { type: 'add', name: 'a', entry: { command: 'node' } }, true)).toMatchObject({ ok: false, message: expect.stringContaining('already exists') });
     expect(editLocalMcpJson(FILE, { type: 'remove', name: 'gone' }, true).ok).toBe(false);
