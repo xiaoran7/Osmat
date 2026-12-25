@@ -165,13 +165,13 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     (ctx: StreamEventProcessorContext) =>
       createRunStreamEventProcessor(
         {
-          liveEntriesRef, sessionsRef, streamingRunRef, runEpochRef, manualAbortedRef,
+          activeSessionIdRef, liveEntriesRef, sessionsRef, streamingRunRef, runEpochRef, manualAbortedRef,
           deletedSessionIdsRef, setSessions, setStreamingRun, setLastRunAborted,
           setCheckpoints, setCompiledPrompt, setPendingApproval, pushToast, onOpenModelSettings,
         },
         ctx,
       ),
-    [deletedSessionIdsRef, manualAbortedRef, onOpenModelSettings, pushToast, runEpochRef, sessionsRef, setCheckpoints, setCompiledPrompt, setLastRunAborted, setPendingApproval, setSessions, setStreamingRun, streamingRunRef],
+    [activeSessionIdRef, deletedSessionIdsRef, manualAbortedRef, onOpenModelSettings, pushToast, runEpochRef, sessionsRef, setCheckpoints, setCompiledPrompt, setLastRunAborted, setPendingApproval, setSessions, setStreamingRun, streamingRunRef],
   );
 
   const promoting = useRef<Promise<boolean> | null>(null);
