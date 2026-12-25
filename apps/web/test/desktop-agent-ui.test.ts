@@ -9,8 +9,11 @@ import {
   resolveComposerAutocomplete,
 } from '../src/components/ComposerSlashAndFileMenu';
 import { LiveTurnProgress } from '../src/components/LiveTurnProgress';
+import { SettingsSystemPanel } from '../src/components/SettingsPluginsAndSystemPanels';
 import { buildTimelineBlocks, ToolGroupCard } from '../src/components/TimelineToolGroupCard';
 import { I18nProvider } from '../src/i18n/messages';
+import { DEFAULT_UI_PREFS } from '../src/state/uiPreferences';
+import type { OsmatProductStore } from '../src/types/product';
 import { dispatchOsmatNotification } from '../src/state/notificationsBridge';
 import {
   appendQueuedItemToRecord,
@@ -348,5 +351,54 @@ describe('@osmat/web desktop agent UI parity', () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it('keeps Desktop Window & Display settings visible when isMobile is true on desktop hosts and hides them on Android/mobile browsers', () => {
+    const makeSystemStore = (platform: string, connectionMode: OsmatProductStore['connectionMode']): OsmatProductStore =>
+      ({
+        hostCapabilities: { platform },
+        connectionMode,
+        androidStatus: null,
+        pushToast: () => {},
+      }) as unknown as OsmatProductStore;
+
+    const renderSystem = (store: OsmatProductStore, inTauriHost: boolean, isMobile: boolean) =>
+      renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'zh', setLocale: () => {} },
+          createElement(SettingsSystemPanel, {
+            store,
+            inTauriHost,
+            isMobile,
+            prefs: DEFAULT_UI_PREFS,
+            updateUiPrefs: () => {},
+            resetAppearance: async () => {},
+          }),
+        ),
+      );
+
+    // 1. Tauri desktop host with isMobile === true keeps Desktop Window & Display visible
+    (globalThis as { window?: unknown }).window = {
+      __TAURI_INTERNALS__: { invoke: vi.fn() },
+    };
+    const tauriNarrowHtml = renderSystem(makeSystemStore('windows', 'server-hub'), true, true);
+    expect(tauriNarrowHtml).toContain('桌面窗口与显示');
+    expect(tauriNarrowHtml).toContain('随 Osmat 自动启动 osmat-runner');
+    expect(tauriNarrowHtml).toContain('110%');
+
+    // 2. Desktop OS browser without mobile UA with isMobile === true keeps Desktop Window & Display visible
+    (globalThis as { window?: unknown }).window = {};
+    const desktopBrowserNarrowHtml = renderSystem(makeSystemStore('windows', 'server-hub'), false, true);
+    expect(desktopBrowserNarrowHtml).toContain('桌面窗口与显示');
+    expect(desktopBrowserNarrowHtml).toContain('110%');
+
+    // 3. Android standalone host hides Desktop Window & Display
+    const androidHtml = renderSystem(makeSystemStore('android', 'android-standalone'), false, true);
+    expect(androidHtml).not.toContain('桌面窗口与显示');
+
+    // 4. Mobile browser hides Desktop Window & Display
+    const mobileBrowserHtml = renderSystem(makeSystemStore('browser', 'browser-local'), false, true);
+    expect(mobileBrowserHtml).not.toContain('桌面窗口与显示');
   });
 });

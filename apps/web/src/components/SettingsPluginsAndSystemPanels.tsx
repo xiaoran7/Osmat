@@ -369,6 +369,7 @@ export function SettingsSystemPanel({
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
   const isAndroidHost = store.hostCapabilities.platform === 'android' || store.connectionMode === 'android-standalone';
+  const isMobileHost = isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
   const [runnerAutoStart, setRunnerAutoStart] = useState(true);
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
   const [runnerAutoStartPending, setRunnerAutoStartPending] = useState(false);
@@ -474,7 +475,7 @@ export function SettingsSystemPanel({
 
   return (
     <div className="settings-pane-stack">
-      {!isAndroidHost && !isMobile ? (
+      {!isAndroidHost && !isMobileHost ? (
         <SettingsSection title={isEn ? 'Desktop Window & Display' : '桌面窗口与显示'}>
           {inTauriHost ? (
             <>

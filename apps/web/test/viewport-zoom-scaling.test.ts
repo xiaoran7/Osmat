@@ -16,6 +16,7 @@ vi.mock('react', async (importOriginal) => {
   };
 });
 
+import { resolveEffectiveDesktopZoom } from '../src/App';
 import {
   OSMAT_WINDOW_ZOOM_EVENT,
   getActiveCssZoom,
@@ -191,5 +192,29 @@ describe('CSS zoom viewport height (--vvh) and --osmat-css-zoom scaling', () => 
 
     useMobileGesturesAndViewport(dummyStore, false);
     expect(cssVars.has('--vvh')).toBe(false);
+  });
+
+  it('keeps 110% desktop zoom on narrow or coarse-pointer Tauri and desktop hosts while resetting on Android and mobile browsers', async () => {
+    const { win, doc } = createDomHarness(680);
+    const invoke = vi.fn(async (cmd: string) => cmd === 'osmat_window_set_zoom');
+    win.__TAURI_INTERNALS__ = { invoke };
+    (globalThis as { window?: unknown }).window = win;
+    (globalThis as { document?: unknown }).document = doc;
+
+    // Tauri desktop host with isMobile === true (e.g. coarse-pointer <= 700px height at 110% zoom)
+    const tauriZoom = resolveEffectiveDesktopZoom('windows', 'server-hub', true, 110);
+    expect(tauriZoom).toBe(1.1);
+    await syncDesktopWindowZoom(tauriZoom);
+    expect(invoke).toHaveBeenCalledWith('osmat_window_set_zoom', { factor: 1.1 });
+
+    // Non-Tauri desktop OS browser with narrow viewport still preserves desktop zoom
+    delete win.__TAURI_INTERNALS__;
+    expect(resolveEffectiveDesktopZoom('windows', 'server-hub', true, 110)).toBe(1.1);
+    expect(resolveEffectiveDesktopZoom('linux', 'server-hub', true, 90)).toBe(0.9);
+
+    // Android host and mobile browser still reset zoom to 1
+    expect(resolveEffectiveDesktopZoom('android', 'android-standalone', false, 110)).toBe(1);
+    expect(resolveEffectiveDesktopZoom('android', 'android-standalone', true, 110)).toBe(1);
+    expect(resolveEffectiveDesktopZoom('browser', 'browser-local', true, 110)).toBe(1);
   });
 });
