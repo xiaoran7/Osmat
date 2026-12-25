@@ -20,9 +20,9 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GetClientRect, IsIconic, IsZoomed,
-    SetForegroundWindow, ShowWindow, ASFW_ANY, HTCAPTION, HTCLIENT, SW_RESTORE, SW_SHOWMAXIMIZED,
-    SW_SHOWNORMAL, WM_DPICHANGED, LoadIconW, SendMessageW, ICON_BIG, IDI_APPLICATION, WM_SETICON,
-    WM_ERASEBKGND, WM_NCDESTROY, WM_NCHITTEST,
+    SetForegroundWindow, ShowWindow, ASFW_ANY, HTCAPTION, HTCLIENT, SHOW_WINDOW_CMD, SW_RESTORE,
+    SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_DPICHANGED, LoadIconW, SendMessageW,
+    ICON_BIG, IDI_APPLICATION, WM_SETICON, WM_ERASEBKGND, WM_NCDESTROY, WM_NCHITTEST,
 };
 
 const OSMAT_SUBCLASS_ID: usize = 0x054D_4154;
@@ -256,17 +256,32 @@ pub fn allow_host_set_foreground(host_pid: Option<u32>) -> bool {
     unsafe { AllowSetForegroundWindow(target_pid).is_ok() }
 }
 
+pub fn select_show_window_cmd(
+    is_iconic: bool,
+    is_zoomed: bool,
+    activate_focus: bool,
+) -> Option<SHOW_WINDOW_CMD> {
+    if !activate_focus {
+        return (!is_iconic).then_some(SW_SHOWNOACTIVATE);
+    }
+    if is_iconic {
+        Some(SW_RESTORE)
+    } else if is_zoomed {
+        Some(SW_SHOWMAXIMIZED)
+    } else {
+        Some(SW_SHOWNORMAL)
+    }
+}
+
 /// Uncloaks and guarantees `WS_VISIBLE` while preserving maximized (`IsZoomed`) state,
 /// even if the launcher passed `STARTUPINFO.wShowWindow = SW_HIDE` (unlike `SW_SHOWDEFAULT`).
 pub fn force_reveal_and_focus_hwnd(hwnd: HWND, activate_focus: bool) {
     let _ = set_window_cloak(hwnd, false);
     unsafe {
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else if IsZoomed(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
-        } else {
-            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        let is_iconic = IsIconic(hwnd).as_bool();
+        let is_zoomed = IsZoomed(hwnd).as_bool();
+        if let Some(cmd) = select_show_window_cmd(is_iconic, is_zoomed, activate_focus) {
+            let _ = ShowWindow(hwnd, cmd);
         }
         if activate_focus {
             let _ = BringWindowToTop(hwnd);
@@ -509,5 +524,18 @@ mod tests {
 
         assert_eq!(sync_window_dpi(0), 96);
         assert_eq!(TOP_BAR_PX.load(Ordering::Relaxed), 52);
+    }
+
+    #[test]
+    fn select_show_window_cmd_preserves_focus_and_avoids_activating_unfocused_reveals() {
+        assert_eq!(select_show_window_cmd(false, false, true), Some(SW_SHOWNORMAL));
+        assert_eq!(select_show_window_cmd(false, true, true), Some(SW_SHOWMAXIMIZED));
+        assert_eq!(select_show_window_cmd(true, false, true), Some(SW_RESTORE));
+        assert_eq!(select_show_window_cmd(true, true, true), Some(SW_RESTORE));
+
+        assert_eq!(select_show_window_cmd(false, false, false), Some(SW_SHOWNOACTIVATE));
+        assert_eq!(select_show_window_cmd(false, true, false), Some(SW_SHOWNOACTIVATE));
+        assert_eq!(select_show_window_cmd(true, false, false), None);
+        assert_eq!(select_show_window_cmd(true, true, false), None);
     }
 }

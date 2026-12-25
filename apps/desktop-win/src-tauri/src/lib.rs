@@ -59,15 +59,12 @@ use window_events::{
     reset_emitted_maximized_state, resolve_toggled_maximized_state,
 };
 use window_lifecycle::{
-    merge_pending_activate_focus, reset_pending_activate_focus, take_pending_activate_focus,
-    write_recovery_crash_log, FALLBACK_UNCLOAK_TIMEOUT_MS,
+    write_recovery_crash_log, ExistingWindowAction, FALLBACK_UNCLOAK_TIMEOUT_MS,
 };
 
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static QUIT_CLEANUP_STARTED: AtomicBool = AtomicBool::new(false);
 static CLOSE_TO_TRAY_ENABLED: AtomicBool = AtomicBool::new(true);
-static UNCLOAKED_READY: AtomicBool = AtomicBool::new(false);
-static WINDOW_GEN: AtomicU64 = AtomicU64::new(0);
 static FIRST_FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
 static RECOVERY_RETRIES_USED: AtomicU32 = AtomicU32::new(0);
 
@@ -134,30 +131,30 @@ fn parse_launch_options() -> HostLaunchOptions {
     opts
 }
 
-fn uncloak_and_reveal_main(app: &AppHandle, activate_focus: bool) -> bool {
+fn uncloak_and_reveal_main(app: &AppHandle, expected_gen: u64, activate_focus: bool) -> bool {
     if app.get_webview_window("main").is_none() {
-        UNCLOAKED_READY.store(false, Ordering::SeqCst);
         return false;
     }
-    let expected_gen = WINDOW_GEN.load(Ordering::SeqCst);
-    let plan = window_state::plan_window_reveal(
-        window_state::take_pending_restore_maximized(),
-        activate_focus,
-    );
     let handle = app.clone();
     app.run_on_main_thread(move || {
-        if WINDOW_GEN.load(Ordering::SeqCst) != expected_gen {
+        if window_lifecycle::current_window_generation() != expected_gen {
             return;
         }
         let Some(live_win) = handle.get_webview_window("main") else {
-            UNCLOAKED_READY.store(false, Ordering::SeqCst);
             return;
         };
-        let _ = live_win.unminimize();
+        let plan = window_state::plan_window_reveal(
+            window_state::is_pending_restore_maximized(),
+            activate_focus,
+        );
+        if plan.focus {
+            let _ = live_win.unminimize();
+        }
         if plan.maximize {
             let _ = live_win.maximize();
+            window_state::set_pending_restore_maximized(false);
         }
-        if plan.show {
+        if plan.show && plan.focus {
             let _ = live_win.show();
         }
         if plan.uncloak {
@@ -168,7 +165,6 @@ fn uncloak_and_reveal_main(app: &AppHandle, activate_focus: bool) -> bool {
         if plan.focus {
             let _ = live_win.set_focus();
         }
-        UNCLOAKED_READY.store(true, Ordering::SeqCst);
     })
     .is_ok()
 }
@@ -177,20 +173,21 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
     let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _ = init_theme_preference();
     if app.get_webview_window("main").is_some() {
-        if !UNCLOAKED_READY.load(Ordering::SeqCst) {
-            merge_pending_activate_focus(activate_focus);
-            return Ok(true);
+        if let ExistingWindowAction::RevealNow {
+            generation,
+            activate_focus: focus,
+        } = window_lifecycle::on_open_or_focus_existing(activate_focus)
+        {
+            let _ = uncloak_and_reveal_main(app, generation, focus);
         }
-        let _ = uncloak_and_reveal_main(app, activate_focus);
         return Ok(true);
     }
 
-    let gen = WINDOW_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    UNCLOAKED_READY.store(false, Ordering::SeqCst);
-    reset_pending_activate_focus(activate_focus);
+    let gen = window_lifecycle::begin_window_create(activate_focus);
     window_state::set_pending_restore_maximized(false);
     let initial_bg = initial_window_bg_color();
     let saved_placement = window_state::load_saved_window_placement();
+    let init_script = format!("window.__OSMAT_WINDOW_GEN__ = {gen};");
     let build_once = || {
         let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
             .title("Osmat")
@@ -200,7 +197,8 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
             .min_inner_size(window_state::MIN_INNER_WIDTH, window_state::MIN_INNER_HEIGHT)
             .visible(false)
             .focused(activate_focus)
-            .background_color(initial_bg);
+            .background_color(initial_bg)
+            .initialization_script(&init_script);
         if saved_placement.is_none() {
             builder = builder.center();
         }
@@ -212,6 +210,7 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
         Err(first_err) => {
             let prev = RECOVERY_RETRIES_USED.fetch_add(1, Ordering::SeqCst);
             if prev >= 1 {
+                window_lifecycle::on_release_window();
                 let msg = format!("WebView2 create failed after retry: {first_err}");
                 write_recovery_crash_log(&msg);
                 return Err(msg);
@@ -220,6 +219,7 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
             match build_once() {
                 Ok(w) => w,
                 Err(second_err) => {
+                    window_lifecycle::on_release_window();
                     let msg = format!("WebView2 retry failed: {second_err}");
                     write_recovery_crash_log(&msg);
                     return Err(msg);
@@ -260,18 +260,12 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
         }
     }
 
-    if UNCLOAKED_READY.load(Ordering::SeqCst) {
-        let should_focus = take_pending_activate_focus() || activate_focus;
-        let _ = uncloak_and_reveal_main(app, should_focus);
-    }
-
     let fallback_handle = app.clone();
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(FALLBACK_UNCLOAK_TIMEOUT_MS));
         let _g = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
-        if WINDOW_GEN.load(Ordering::SeqCst) == gen && !UNCLOAKED_READY.load(Ordering::SeqCst) {
-            let should_focus = take_pending_activate_focus();
-            let _ = uncloak_and_reveal_main(&fallback_handle, should_focus);
+        if let Some(claim) = window_lifecycle::claim_initial_reveal(Some(gen)) {
+            let _ = uncloak_and_reveal_main(&fallback_handle, claim.generation, claim.activate_focus);
         }
     });
 
@@ -290,9 +284,7 @@ pub fn release_main_webview(app: &AppHandle) -> bool {
         return true;
     }
     let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
-    WINDOW_GEN.fetch_add(1, Ordering::SeqCst);
-    UNCLOAKED_READY.store(false, Ordering::SeqCst);
-    reset_pending_activate_focus(false);
+    window_lifecycle::on_release_window();
     reset_emitted_maximized_state();
     clear_caption_hit_rects();
     if let Some(win) = app.get_webview_window("main") {
@@ -317,13 +309,18 @@ pub fn release_main_webview(app: &AppHandle) -> bool {
 }
 
 #[tauri::command]
-async fn osmat_first_frame_ready(app: AppHandle, seq: Option<u64>) -> Result<u64, String> {
+async fn osmat_first_frame_ready(
+    app: AppHandle,
+    seq: Option<u64>,
+    window_gen: Option<u64>,
+) -> Result<u64, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
         let next = seq.unwrap_or_else(|| FIRST_FRAME_SEQ.fetch_add(1, Ordering::SeqCst) + 1);
         FIRST_FRAME_SEQ.store(next, Ordering::SeqCst);
-        let activate_focus = take_pending_activate_focus();
-        let _ = uncloak_and_reveal_main(&app, activate_focus);
+        if let Some(claim) = window_lifecycle::claim_initial_reveal(window_gen) {
+            let _ = uncloak_and_reveal_main(&app, claim.generation, claim.activate_focus);
+        }
         next
     })
     .await
