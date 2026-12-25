@@ -67,6 +67,8 @@
 - **Web 状态、稳定性、远程与交互体验（`#439`、`#443`、`#444`、`#446`、`#447`、`#450`、`#458`、`#461`、`#462`、`#465`、`#467`、`#468`、`#470`、`#473`、`#476`、`#479`、`#481`、`#484`、`#491`、`#504`、`#506`、`#512`、`#515`、`#519`、`#521`、`#526`、`#536`）**：加固网关切换/错误边界/断流 rAF/429 冷却/超时组合/发送去重锁/暂停队列出队/快照退化守卫与离线收敛围栏；优化活动块引用对账、差异块行预算渐进展开、内联文件路径解析、设备防碰撞消歧标签、首帧主题防闪烁、StrictMode URL 令牌清理与 Android WebView 前台提醒委派。
 - **Windows 桌面与 Android 端加固（`#438`、`#500`、`#502`、`#510`、`#511`、`#513`、`#514`、`#520`、`#522`、`#523`、`#527`、`#528`、`#530`、`#531`、`#532`、`#533`、`#535`）**：Windows 侧加固 UIA 合取选择器、UTF-16 读回、锁屏门控、桌面缩放缓存同步与另存为句柄同文件检测；Android 侧统一 Dovet 路由门控与拉取越狱防护、原子写盘与回环 IO 隔离、单调会话代次与 409 冲突校验、网关 429/网络切换恢复、悬浮窗 IME/旋转/拖拽修复、历史裁剪与压缩边界保护、会话搜索摘要与前台静默审批处理。
 
+- 加固本机 `osmat-runner` Sidecar 生命周期安全（`apps/server/src/runner-status-probe.ts`、`apps/server/src/agenthub-runner-sidecar.ts`、`apps/server/src/process-tree.ts`）：在 `stop()` 中按是否实际回收托管子进程判定外部保护，避免并发 `startInFlight` 绕过 `409 EXTERNAL_RUNNER_PROTECTED`（若并发启动已拉起托管子进程仍正常回收并返回 `200`）；新增 `setLastError` 同步失效 `cachedStatus` 使 `GET /v1/desktop/osmat-runner/status` 即刻暴露启动失败；`waitForStartingRunner` 正确返回托管运行态并在超时时通过 `onTimeout` 回收滞留托管子进程；`doStart()` 改用 `isValidRunnerIdentityFile` 按随包 Rust Runner 完整契约（版本、Ed25519 公私钥与 `device_id` 一致性、RFC 3339 `created_at`）校验身份文件，损坏时先原子重命名备份再重初始化，并显式清除继承的 `AGENT_PLATFORM_IDENTITY` 环境变量（仅在托管身份文件校验通过时设置）；`killProcessTreeSafe` 在 Windows 下优先解析 `%SystemRoot%\System32\taskkill.exe` 绝对路径，避免最小 `PATH` 环境下杀进程树报 `ENOENT`。
+
 ### 2026-12-25 · 同步 AgentHub 2.8.81
 
 - `vendor/agenthub` 升级到上游 `65c675a6`（`2.8.81`）：随包 Runner 新增 Windows 桌面 H.264 推流（DXGI 截屏、码率与分辨率自适应、输入执行回执），配合新版网关后远程操控不再逐帧拉取 JPEG；同时带入上游 `2.8.80`、`2.8.81` 的会话与状态修复，以及单窗口截图卡住时无法松键或断开、重发冲突命令拒绝回执时断线的修复。Osmat 独有的 Codex 控制注入、命令输出合并和会话分段识别均保留。
