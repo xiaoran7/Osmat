@@ -35,15 +35,14 @@ export function createRateLimitCooldownTracker(
 
   const record = (endpointKey: string, retryAfterMs: number | null | undefined, nowMs = Date.now()): number | null => {
     if (typeof retryAfterMs !== 'number' || !Number.isFinite(retryAfterMs) || retryAfterMs <= 0) {
-      deadlines.delete(endpointKey);
-      return null;
+      return getRetryUntilMs(endpointKey, nowMs);
     }
     const clamped = Math.min(cap, Math.round(retryAfterMs));
     if (clamped <= 0) {
-      deadlines.delete(endpointKey);
-      return null;
+      return getRetryUntilMs(endpointKey, nowMs);
     }
-    const until = nowMs + clamped;
+    const existingUntil = getRetryUntilMs(endpointKey, nowMs) ?? 0;
+    const until = Math.max(existingUntil, nowMs + clamped);
     deadlines.set(endpointKey, until);
     return until;
   };
@@ -75,7 +74,7 @@ export function syncRateLimitFromFeedback(
 ): void {
   if (feedback.offline && typeof feedback.retryAfterMs === 'number' && feedback.retryAfterMs > 0) {
     tracker.record(endpointKey, feedback.retryAfterMs);
-  } else if (!feedback.pending) {
+  } else if (!feedback.pending && !feedback.offline) {
     tracker.clear(endpointKey);
   }
 }
@@ -87,7 +86,7 @@ export function resolveRateLimitedPollDelayMs(
   nowMs = Date.now(),
 ): number {
   const remainingMs = tracker.getRemainingMs(endpointKey, nowMs);
-  return remainingMs > 0 ? remainingMs : baseDelayMs;
+  return remainingMs > 0 ? Math.max(baseDelayMs, remainingMs) : baseDelayMs;
 }
 
 export interface BoundRateLimitCooldown {

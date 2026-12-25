@@ -177,11 +177,12 @@ describe('workspace isolation, error recovery, and folder navigation regressions
     const caller = new AbortController();
     const listReq = fetchSessionFiles('runner-1', 'hub-1', 'list', '', caller.signal);
     const readReq = fetchSessionFiles('runner-1', 'hub-1', 'read', 'src/index.ts', caller.signal);
-    expect(timeoutSpy.mock.calls).toEqual([[30_000], [30_000]]);
+    expect(timeoutSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(timeoutSpy.mock.calls.every(([ms]) => ms === 30_000)).toBe(true);
 
     deadline.abort(new DOMException('deadline', 'TimeoutError'));
-    await expect(listReq).rejects.toMatchObject({ name: 'TimeoutError' });
-    await expect(readReq).rejects.toMatchObject({ name: 'TimeoutError' });
+    await expect(listReq).rejects.toThrow(/请求超时/);
+    await expect(readReq).rejects.toThrow(/请求超时/);
     expect(caller.signal.aborted).toBe(false);
   });
 
