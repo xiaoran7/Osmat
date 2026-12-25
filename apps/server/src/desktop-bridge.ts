@@ -440,6 +440,10 @@ export class DesktopNativeBridge {
       const n = optNum(v);
       return n === undefined || n < 0 ? null : n;
     };
+    const optBatteryPct = (v: unknown): number | null => {
+      const n = optNum(v);
+      return n !== undefined && n >= 0 && n <= 100 ? n : null;
+    };
     const memTotal = optNonNeg(mem.totalBytes);
     const hasMemTotal = memTotal !== null && memTotal > 0;
     const diskTotal = optNonNeg(disk.totalBytes);
@@ -457,10 +461,10 @@ export class DesktopNativeBridge {
       arch: optStr(json.arch) ?? process.arch,
       activityState:
         json.activityState === 'active' || json.activityState === 'idle' ? json.activityState : 'unknown',
-      idleSeconds: optNum(json.idleSeconds) ?? null,
+      idleSeconds: optNonNeg(json.idleSeconds),
       power: {
         source: power.source === 'ac' || power.source === 'battery' ? power.source : 'unknown',
-        batteryPct: optNum(power.batteryPct) ?? null,
+        batteryPct: optBatteryPct(power.batteryPct),
         charging: typeof power.charging === 'boolean' ? power.charging : null,
       },
       cpu: {
