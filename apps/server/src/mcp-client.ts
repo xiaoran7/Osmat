@@ -608,12 +608,20 @@ async function invokeHttpMcp(
         deleteHttpSessionEntry(pool.sessions, key, false);
       }
       if (usedWarmSession && !isCallInvalidated()) {
-        const reinit = await awaitWithCallerAbort(initializeSession(), signal);
-        if (!reinit.ok || !reinit.session) return { ok: false, error: reinit.error };
-        if (isCallInvalidated()) {
-          return { ok: false, error: `MCP HTTP session invalidated for "${cfg.name}".` };
+        const replacement = pool.sessions.get(key);
+        if (replacement && replacement !== session) {
+          session = replacement;
+          pool.sessions.delete(key);
+          pool.sessions.set(key, session);
+          armHttpSessionIdleTimer(pool.sessions, key, session);
+        } else {
+          const reinit = await awaitWithCallerAbort(initializeSession(), signal);
+          if (!reinit.ok || !reinit.session) return { ok: false, error: reinit.error };
+          if (isCallInvalidated()) {
+            return { ok: false, error: `MCP HTTP session invalidated for "${cfg.name}".` };
+          }
+          session = reinit.session;
         }
-        session = reinit.session;
         call = await postRpc({ jsonrpc: '2.0', id: session.nextId++, method, params }, session.sessionId, signal);
         if (!call.ok && call.status === 404 && session.sessionId && pool.sessions.get(key) === session) {
           deleteHttpSessionEntry(pool.sessions, key, false);
