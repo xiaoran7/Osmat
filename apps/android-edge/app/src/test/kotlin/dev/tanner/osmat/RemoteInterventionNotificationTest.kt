@@ -481,6 +481,21 @@ class RemoteInterventionNotificationTest {
             assertEquals("", afterTurnMatch[workA.key]?.questionId)
             assertEquals("waiting_input", afterTurnMatch[workB.key]?.state)
             assertEquals("q-shared", afterTurnMatch[workB.key]?.questionId)
+
+            // When the sole waiting_input session has a blank questionId, sessionless cancel must still refresh authoritative state
+            monitor.resetForAccountSwitch()
+            val blankQuestionWork = RemoteWork("pc-1", "hub-blank", "turn-3", 2_000L, state = "waiting_input", start = true, questionId = "")
+            monitor.update(blankQuestionWork)
+            monitor.cancelQuestionFromPush("q-unknown", null, "")
+            advanceUntilIdle()
+            assertEquals(2, pollCount)
+            assertEquals("waiting_input", monitor.visibleWork().first { it.key == blankQuestionWork.key }.state)
+
+            // Non-matching non-blank questionId without any blank-questionId session must NOT trigger refresh
+            monitor.update(blankQuestionWork.copy(start = false, questionId = "q-other"))
+            monitor.cancelQuestionFromPush("q-unrelated", null, "")
+            advanceUntilIdle()
+            assertEquals(2, pollCount)
         } finally {
             tempDir.deleteRecursively()
         }

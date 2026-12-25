@@ -281,7 +281,7 @@ internal class RemoteWorkMonitor(
                 watching[key] = updated
                 retractClearedInterventions(work, updated)
                 sync()
-            } else if (exactMatches.size > 1 || (exactMatches.isNotEmpty() && hasBlankQuestionId)) {
+            } else if (exactMatches.size > 1 || hasBlankQuestionId) {
                 refreshAuthoritativeState()
             }
             return

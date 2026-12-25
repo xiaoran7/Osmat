@@ -298,17 +298,28 @@ export function useAppNotifications(params: {
 
   // Global AgentHub Remote Question OS Notifications
   const seenRemoteQuestionsRef = useRef<Set<string>>(new Set());
+  const agentHubFcmHandled = hasAndroidBridge && Boolean(notifications.agentHubFcmEnabled);
   useEffect(() => {
     const activeIds = new Set(agentHub.allPendingQuestions.map((q) => questionKey(q.runnerId, q)));
     for (const id of Array.from(seenRemoteQuestionsRef.current)) {
       if (!activeIds.has(id)) seenRemoteQuestionsRef.current.delete(id);
     }
     if (!notifications.notifyApprovals) return;
+    const scopeCounts = new Map<string, number>();
+    const questionScope = (q: AgentHubGlobalStore['allPendingQuestions'][number]) =>
+      `${q.runnerId}::${q.hubSessionId}::${q.hostGeneration ?? ''}::${q.turnId ?? ''}`;
+    for (const q of agentHub.allPendingQuestions) {
+      const scope = questionScope(q);
+      scopeCounts.set(scope, (scopeCounts.get(scope) ?? 0) + 1);
+    }
     for (const q of agentHub.allPendingQuestions) {
       const key = questionKey(q.runnerId, q);
       if (seenRemoteQuestionsRef.current.has(key)) continue;
       seenRemoteQuestionsRef.current.add(key);
       triggerTactileFeedback('warning');
+      const multiQuestionTurn = (scopeCounts.get(questionScope(q)) ?? 0) > 1;
+      const questionAlreadyHandled =
+        agentHubFcmHandled || (agentHubRemoteAlreadyHandled && !multiQuestionTurn && Boolean(q.questionId?.trim()));
       void dispatchOsmatNotification(
         locale === 'en'
           ? `Question · ${q.header || q.sessionTitle || 'Workstation'}`
@@ -317,7 +328,7 @@ export function useAppNotifications(params: {
         notifications.agentHubFcmEnabled ? { ...notifications, fcmEnabled: false } : notifications,
         false,
         () => onOpenRemoteSession(q.runnerId, q.hubSessionId),
-        agentHubRemoteAlreadyHandled,
+        questionAlreadyHandled,
         {
           type: 'approval',
           sessionId: `ah:${q.runnerId}::${q.hubSessionId}`,
@@ -327,7 +338,7 @@ export function useAppNotifications(params: {
         },
       );
     }
-  }, [agentHub.allPendingQuestions, onOpenRemoteSession, locale, notifications, agentHubRemoteAlreadyHandled]);
+  }, [agentHub.allPendingQuestions, onOpenRemoteSession, locale, notifications, agentHubFcmHandled, agentHubRemoteAlreadyHandled]);
 
   // Reply Completion Notification
   const prevRunRef = useRef<{ runId: string; sessionId: string } | null>(null);

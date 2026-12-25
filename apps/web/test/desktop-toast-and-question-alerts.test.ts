@@ -575,4 +575,105 @@ describe('useAppNotifications remote question alerts and Web click navigation', 
     expect(postAlertNotification).not.toHaveBeenCalled();
     expect(playAlertSound).not.toHaveBeenCalled();
   });
+
+  it('does not suppress Android WebView question fallback on multi-question turns when AgentHub FCM is disabled', () => {
+    const syncPayloads: Array<Record<string, unknown>> = [];
+    const postAlertNotification = vi.fn(() => true);
+    vi.stubGlobal('window', {
+      OsmatAndroidBridge: {
+        syncRemoteWork: (payload: string) => syncPayloads.push(JSON.parse(payload)),
+        postAlertNotification,
+        playAlertSound: vi.fn(() => true),
+        setTaskAlerts: vi.fn(),
+        isWorkOverlayEnabled: () => false,
+        isAppInForeground: () => false,
+      },
+      focus: vi.fn(),
+    });
+    vi.stubGlobal('document', { hidden: true, hasFocus: () => false });
+
+    const multiSession = {
+      runnerId: 'pc-1',
+      hubSessionId: 'hub-multi',
+      title: 'Multi Question Task',
+      agent: 'codex',
+      workspacePath: '.',
+      online: true,
+      controlConnected: true,
+      executionState: 'awaiting_input',
+      currentTurnId: 'turn-m1',
+      hostGeneration: 'gen-1',
+    };
+    const q1 = {
+      questionId: 'q-m1',
+      hubSessionId: 'hub-multi',
+      runnerId: 'pc-1',
+      hostGeneration: 'gen-1',
+      turnId: 'turn-m1',
+      header: 'First question',
+      prompt: 'Pick target?',
+      options: [],
+      multiSelect: false,
+      sessionTitle: 'Multi Question Task',
+    };
+    const q2 = {
+      ...q1,
+      questionId: 'q-m2',
+      header: 'Second question',
+      prompt: 'Pick region?',
+    };
+    const prefs = {
+      ...DEFAULT_UI_PREFS.notifications,
+      enabled: true,
+      notifyApprovals: true,
+      fcmEnabled: false,
+      agentHubFcmEnabled: false,
+      ntfyEnabled: false,
+    };
+
+    renderHookPass(() => {
+      useAppNotifications({
+        store: createFakeStore({ connectionMode: 'android-standalone' }),
+        agentHub: createFakeAgentHub({
+          sessions: [multiSession] as never,
+          activeSession: multiSession as never,
+          runners: [{ id: 'pc-1', deviceName: 'Workstation', online: true }] as never,
+          allPendingQuestions: [q1, q2] as never,
+        }),
+        locale: 'en',
+        notifications: prefs,
+        showToolActivity: true,
+        onOpenRemoteSession: vi.fn(),
+        onOpenLocalSession: vi.fn(),
+      });
+    });
+
+    // syncRemoteWork omits questionId when multiple questions share a turn
+    const multiSync = syncPayloads.find((p) => p.hubSessionId === 'hub-multi');
+    expect(multiSync?.state).toBe('waiting_input');
+    expect(multiSync?.questionId).toBeUndefined();
+    // Without FCM, WebView fallback must still fire so multi-question turns are not silently dropped
+    expect(postAlertNotification).toHaveBeenCalledTimes(2);
+
+    // When AgentHub FCM is enabled, multi-question turns remain suppressed on WebView
+    resetHookHarness();
+    postAlertNotification.mockClear();
+    renderHookPass(() => {
+      useAppNotifications({
+        store: createFakeStore({ connectionMode: 'android-standalone' }),
+        agentHub: createFakeAgentHub({
+          sessions: [multiSession] as never,
+          activeSession: multiSession as never,
+          runners: [{ id: 'pc-1', deviceName: 'Workstation', online: true }] as never,
+          allPendingQuestions: [q1, q2] as never,
+        }),
+        locale: 'en',
+        notifications: { ...prefs, agentHubFcmEnabled: true },
+        showToolActivity: true,
+        onOpenRemoteSession: vi.fn(),
+        onOpenLocalSession: vi.fn(),
+      });
+    });
+    expect(postAlertNotification).not.toHaveBeenCalled();
+  });
 });
