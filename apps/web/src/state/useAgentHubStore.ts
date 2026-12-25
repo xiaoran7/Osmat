@@ -128,6 +128,7 @@ export function useAgentHubStore(params: {
 
   const globalCursorRef = useRef<number>(resolveInitialStreamAfterCursor(cached?.cachedAt, cached?.cursor));
   const snapshotCursorRef = useRef<number>(0);
+  const cursorRegressionRef = useRef<{ armed: boolean; regressedWatermark: number | null }>({ armed: false, regressedWatermark: null });
   useEffect(() => () => snapshotRunner.current.abort(), []);
   const historyRequest = useRef<AbortController | null>(null);
   const pendingRefresh = useRef<{ background: true; preferLocal?: boolean; reconcileGap?: boolean } | null>(null);
@@ -184,6 +185,7 @@ export function useAgentHubStore(params: {
     backoffAttemptRef.current = 0;
     globalCursorRef.current = 0;
     snapshotCursorRef.current = 0;
+    cursorRegressionRef.current = { armed: false, regressedWatermark: null };
     activeTargetRef.current = null;
     lastSyncedAtRef.current = null;
     runnersRef.current = [];
@@ -276,7 +278,8 @@ export function useAgentHubStore(params: {
       setSnapshotPartial(Boolean(snap.gateway));
       const feedback = resolveGatewaySnapshotFeedback({
         gateway: snap.gateway, error: snap.error, currentBackoffAttempt: backoffAttemptRef.current,
-        currentGlobalCursor: globalCursorRef.current, currentSnapshotCursor: snapshotCursorRef.current, incomingCursor: snap.cursor,
+        currentGlobalCursor: globalCursorRef.current, currentSnapshotCursor: snapshotCursorRef.current,
+        incomingCursor: snap.cursor, regression: cursorRegressionRef.current,
       });
       const { pending, offline } = feedback;
       if (feedback.nextError !== null) {
@@ -312,6 +315,7 @@ export function useAgentHubStore(params: {
         return next;
       });
 
+      if (feedback.cursorReset) globalCursorRef.current = feedback.nextGlobalCursor;
       const snapOpts = { snapshotStale: snap.cursor < globalCursorRef.current, gatewayPartial: Boolean(snap.gateway) };
       setGlobalApprovals((prev) => stabilizeRecordMap(prev, reconcileSnapshotInterventions(prev, prevRunners, snap.runners, nextRunners, snapOpts,
         (r) => (r.pendingApprovals ?? []).map((app) => [interventionKey(r.id, app.hubSessionId, app.approvalId), { ...app, runnerId: r.id }]))));
@@ -326,7 +330,7 @@ export function useAgentHubStore(params: {
       }
       globalCursorRef.current = feedback.nextGlobalCursor;
       snapshotCursorRef.current = feedback.nextSnapshotCursor;
-      if (runnersChanged || sessionsChanged || fromCacheRef.current) {
+      if (runnersChanged || sessionsChanged || fromCacheRef.current || feedback.cursorReset) {
         writeCache({
           cachedAt: now, configured: snap.configured, cursor: feedback.cacheCursor,
           runners: nextRunners, sessions: committedSessions,
@@ -544,6 +548,7 @@ export function useAgentHubStore(params: {
       },
       () => {
         if (disposed || rateLimitRef.current.isCoolingDown(endpointKey)) return;
+        cursorRegressionRef.current.armed = true;
         preloader.resync();
         void refreshSnapshot({ silent: true, forceHello: true });
         if (activeTargetRef.current) {

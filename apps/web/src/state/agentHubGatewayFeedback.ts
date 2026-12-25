@@ -130,6 +130,11 @@ export function formatGatewayFeedbackMessage(gateway: RemoteGatewayStatus, fallb
   return 'AgentHub 网关离线';
 }
 
+export interface GatewayCursorRegressionState {
+  armed: boolean;
+  regressedWatermark: number | null;
+}
+
 export interface GatewaySnapshotFeedbackInput {
   gateway?: RemoteGatewayStatus;
   error?: string;
@@ -137,6 +142,7 @@ export interface GatewaySnapshotFeedbackInput {
   currentGlobalCursor: number;
   currentSnapshotCursor: number;
   incomingCursor: number;
+  regression?: GatewayCursorRegressionState;
 }
 
 export interface GatewaySnapshotFeedbackResult {
@@ -149,12 +155,50 @@ export interface GatewaySnapshotFeedbackResult {
   nextGlobalCursor: number;
   nextSnapshotCursor: number;
   cacheCursor: number;
+  cursorReset?: boolean;
+}
+
+function clearCursorRegression(regression?: GatewayCursorRegressionState): void {
+  if (!regression) return;
+  regression.armed = false;
+  regression.regressedWatermark = null;
+}
+
+function shouldResetRegressedCursor(
+  incomingCursor: number,
+  currentGlobalCursor: number,
+  currentSnapshotCursor: number,
+  regression?: GatewayCursorRegressionState,
+): boolean {
+  if (!regression) return false;
+  if (incomingCursor >= currentGlobalCursor) {
+    clearCursorRegression(regression);
+    return false;
+  }
+  if (regression.regressedWatermark !== null) {
+    const confirmed = currentGlobalCursor === regression.regressedWatermark;
+    clearCursorRegression(regression);
+    return confirmed;
+  }
+  if (regression.armed && currentSnapshotCursor > 0 && incomingCursor < currentSnapshotCursor) {
+    clearCursorRegression(regression);
+    return true;
+  }
+  if (currentSnapshotCursor === 0 || incomingCursor < currentSnapshotCursor) {
+    regression.armed = false;
+    regression.regressedWatermark = currentGlobalCursor;
+    return false;
+  }
+  clearCursorRegression(regression);
+  return false;
 }
 
 export function resolveGatewaySnapshotFeedback(
   input: GatewaySnapshotFeedbackInput,
 ): GatewaySnapshotFeedbackResult {
-  const { gateway, error, currentBackoffAttempt, currentGlobalCursor, currentSnapshotCursor, incomingCursor } = input;
+  const {
+    gateway, error, currentBackoffAttempt, currentGlobalCursor, currentSnapshotCursor, incomingCursor, regression,
+  } = input;
   const pending = gateway?.state === 'pending';
   const offline = gateway?.state === 'unavailable';
   if (pending) {
@@ -170,6 +214,7 @@ export function resolveGatewaySnapshotFeedback(
     };
   }
   if (offline && gateway) {
+    if (regression) regression.armed = true;
     return {
       pending: false,
       offline: true,
@@ -192,6 +237,19 @@ export function resolveGatewaySnapshotFeedback(
       nextGlobalCursor: currentGlobalCursor,
       nextSnapshotCursor: currentSnapshotCursor,
       cacheCursor: currentGlobalCursor,
+    };
+  }
+  if (shouldResetRegressedCursor(incomingCursor, currentGlobalCursor, currentSnapshotCursor, regression)) {
+    return {
+      pending: false,
+      offline: false,
+      authError: false,
+      nextBackoffAttempt: 0,
+      nextError: '',
+      nextGlobalCursor: incomingCursor,
+      nextSnapshotCursor: incomingCursor,
+      cacheCursor: incomingCursor,
+      cursorReset: true,
     };
   }
   const nextGlobalCursor = Math.max(currentGlobalCursor, incomingCursor);
