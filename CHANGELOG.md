@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 React `<StrictMode>` 下 `/verify-email` 与 `/reset-password` 路由在 `useState` 初始化器内同步调用 `consumeUrlHashToken()` 触发 `window.history.replaceState` 导致第二次初始化读取空令牌的问题：在 `apps/web/src/lib/platformGateway.ts` 拆出纯读取辅助函数 `readUrlHashToken()` 与副作用清理函数 `scrubUrlHashToken()`（保留 `consumeUrlHashToken()` 委托兼容，保留无关查询参数并容错受限框架内 `replaceState` 抛错），在 `VerifyEmailView` 与 `ResetPasswordView` 改为 `useState(() => readUrlHashToken())` 配合挂载 `useEffect(() => { scrubUrlHashToken(); }, [])`，并补充 StrictMode 回归测试（`apps/web/test/url-hash-token-strictmode.test.ts`）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

@@ -11,14 +11,15 @@ import {
   PLATFORM_AUTH_EXPIRED_EVENT,
   PlatformGatewayContext,
   confirmPlatformPasswordReset,
-  consumeUrlHashToken,
   fetchPlatformAccount,
   fetchPlatformAuthStatus,
   isPlatformGatewayBuild,
   loginPlatformAccount,
   logoutPlatformAccount,
   platformAccountErrorMessage,
+  readUrlHashToken,
   requestPlatformPasswordReset,
+  scrubUrlHashToken,
   setupPlatformAdmin,
   type PlatformAccountView,
 } from '../lib/platformGateway';
@@ -89,7 +90,7 @@ export function ResetPasswordView({
   onToggleTheme: () => void;
 }) {
   const isEn = locale === 'en';
-  const [token] = useState(() => consumeUrlHashToken());
+  const [token] = useState(() => readUrlHashToken());
   const validToken = /^[A-Za-z0-9_-]{43}$/.test(token);
   const [password, setPassword] = useState('');
   const [showPw, setShowPw] = useState(false);
@@ -98,6 +99,10 @@ export function ResetPasswordView({
   const pwRef = useRef<HTMLInputElement | null>(null);
 
   useDocumentMetadata({ locale, title: resolveGatewayDocumentTitle('reset-password', locale) });
+
+  useEffect(() => {
+    scrubUrlHashToken();
+  }, []);
 
   const onSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
