@@ -19,6 +19,12 @@ import {
 } from './product-store-helpers.js';
 import { readJsonFileSafe, writeAtomicUtf8Sync } from './product-store-io.js';
 
+export interface OsmatConfigDiagnostic {
+  code: string;
+  field?: string;
+  message: string;
+}
+
 export interface OsmatHomeLayout {
   rootDir: string;
   configFile: string;
@@ -26,9 +32,11 @@ export interface OsmatHomeLayout {
   memoryFile: string;
   userMemoryFile: string;
   skillsDir: string;
+  commandsDir: string;
   runnerDir: string;
   memoryPrivacy: 'file-only';
   initialized: boolean;
+  configDiagnostics: OsmatConfigDiagnostic[];
 }
 
 export type { LegacyRunnerMigrationResult } from './osmat-runner-migration.js';
@@ -83,6 +91,7 @@ export function buildOsmatHomeLayout(rootDir: string): OsmatHomeLayout {
   const absRoot = resolve(rootDir);
   const memoryDir = join(absRoot, 'memory');
   const skillsDir = join(absRoot, 'skills');
+  const commandsDir = join(absRoot, 'commands');
   const runnerDir = join(absRoot, 'runner');
   return {
     rootDir: absRoot,
@@ -91,26 +100,72 @@ export function buildOsmatHomeLayout(rootDir: string): OsmatHomeLayout {
     memoryFile: join(memoryDir, 'MEMORY.md'),
     userMemoryFile: join(memoryDir, 'USER.md'),
     skillsDir,
+    commandsDir,
     runnerDir,
     memoryPrivacy: 'file-only',
     initialized: true,
+    configDiagnostics: [],
+  };
+}
+
+export function serializeOsmatHomeMetadata(layout: OsmatHomeLayout | null) {
+  if (layout) {
+    return {
+      rootDir: layout.rootDir,
+      configFile: layout.configFile,
+      memoryDir: layout.memoryDir,
+      skillsDir: layout.skillsDir,
+      memoryPrivacy: layout.memoryPrivacy,
+      initialized: layout.initialized,
+      configDiagnostics: layout.configDiagnostics.map((d) => ({ ...d })),
+    };
+  }
+  const fallbackRoot = resolveDefaultOsmatHomeDir();
+  return {
+    rootDir: fallbackRoot,
+    configFile: `${fallbackRoot}/config.json`,
+    memoryDir: `${fallbackRoot}/memory`,
+    skillsDir: `${fallbackRoot}/skills`,
+    memoryPrivacy: 'file-only' as const,
+    initialized: false,
+    configDiagnostics: [] as OsmatConfigDiagnostic[],
   };
 }
 
 const ASCII_CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 
+const KNOWN_OSMAT_CONFIG_KEYS = new Set<string>([
+  '$schema',
+  'version',
+  'defaultModelId',
+  'defaultHarnessMode',
+  'defaultExecutionPlane',
+  'upstreamBaseUrl',
+  'agentHubBaseUrl',
+  'smartPcActiveMute',
+  'fcmEnabled',
+  'notificationsEnabled',
+  'memoryPrivacy',
+  'paths',
+  'updatedAt',
+]);
+
+function formatConfigDiagnostic(d: OsmatConfigDiagnostic): string {
+  return d.field ? `${d.field} (${d.code}): ${d.message}` : `${d.code}: ${d.message}`;
+}
+
 function validateConfigBaseUrl(
   field: 'upstreamBaseUrl' | 'agentHubBaseUrl',
   value: unknown,
-  warnings: string[],
+  diagnostics: OsmatConfigDiagnostic[],
 ): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== 'string') {
-    warnings.push(`${field} (INVALID_URL_TYPE): must be a string`);
+    diagnostics.push({ code: 'INVALID_URL_TYPE', field, message: 'must be a string' });
     return undefined;
   }
   if (ASCII_CONTROL_CHAR_RE.test(value)) {
-    warnings.push(`${field} (INVALID_URL_CONTROL_CHARS): must not contain ASCII control characters`);
+    diagnostics.push({ code: 'INVALID_URL_CONTROL_CHARS', field, message: 'must not contain ASCII control characters' });
     return undefined;
   }
   const trimmed = value.trim();
@@ -119,98 +174,131 @@ function validateConfigBaseUrl(
   try {
     parsed = new URL(trimmed);
   } catch {
-    warnings.push(`${field} (INVALID_URL): must be a valid http(s) URL`);
+    diagnostics.push({ code: 'INVALID_URL', field, message: 'must be a valid http(s) URL' });
     return undefined;
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    warnings.push(`${field} (INVALID_URL_SCHEME): must use http: or https: scheme`);
+    diagnostics.push({ code: 'INVALID_URL_SCHEME', field, message: 'must use http: or https: scheme' });
     return undefined;
   }
   if (parsed.username !== '' || parsed.password !== '') {
-    warnings.push(`${field} (INVALID_URL_CREDENTIALS): must not contain embedded credentials`);
+    diagnostics.push({ code: 'INVALID_URL_CREDENTIALS', field, message: 'must not contain embedded credentials' });
+    return undefined;
+  }
+  if (parsed.port === '3430') {
+    diagnostics.push({
+      code: 'FORBIDDEN_CONTROL_PLANE_PORT',
+      field,
+      message: 'port 3430 is reserved for the Magpie control plane and cannot be used',
+    });
     return undefined;
   }
   return trimmed;
 }
 
 export function readOsmatConfigOverrides(layout: OsmatHomeLayout): Partial<ProductSettings> | null {
+  layout.configDiagnostics = [];
   if (!existsSync(layout.configFile)) return null;
+  const recordFatal = (diagnostic: OsmatConfigDiagnostic): null => {
+    layout.configDiagnostics = [diagnostic];
+    console.warn(`[osmat-home] config.json validation warning (${layout.configFile}): ${formatConfigDiagnostic(diagnostic)}`);
+    return null;
+  };
   let rawText: string;
   try {
     rawText = readFileSync(layout.configFile, 'utf8').trim();
   } catch {
-    console.warn(`[osmat-home] config.json validation warning (${layout.configFile}): CONFIG_READ_ERROR: Failed to read config.json`);
-    return null;
+    return recordFatal({ code: 'CONFIG_READ_ERROR', message: 'Failed to read config.json' });
   }
   if (!rawText) {
-    console.warn(`[osmat-home] config.json validation warning (${layout.configFile}): CONFIG_INVALID_JSON: config.json is empty`);
-    return null;
+    return recordFatal({ code: 'CONFIG_INVALID_JSON', message: 'config.json is empty' });
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);
   } catch {
-    console.warn(`[osmat-home] config.json validation warning (${layout.configFile}): CONFIG_INVALID_JSON: Failed to parse config.json as JSON`);
-    return null;
+    return recordFatal({ code: 'CONFIG_INVALID_JSON', message: 'Failed to parse config.json as JSON' });
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    console.warn(`[osmat-home] config.json validation warning (${layout.configFile}): CONFIG_INVALID_ROOT: Expected JSON object`);
-    return null;
+    return recordFatal({ code: 'CONFIG_INVALID_ROOT', message: 'Expected JSON object' });
   }
 
   const raw = parsed as Record<string, unknown>;
-  const warnings: string[] = [];
+  const diagnostics: OsmatConfigDiagnostic[] = [];
   const out: Partial<ProductSettings> = {};
+
+  for (const key of Object.keys(raw)) {
+    if (!KNOWN_OSMAT_CONFIG_KEYS.has(key)) {
+      diagnostics.push({
+        code: 'UNKNOWN_CONFIG_KEY',
+        field: key,
+        message: 'unknown top-level config key is ignored',
+      });
+    }
+  }
 
   if (raw.defaultModelId !== undefined) {
     if (typeof raw.defaultModelId === 'string' && !ASCII_CONTROL_CHAR_RE.test(raw.defaultModelId)) {
       out.defaultModelId = raw.defaultModelId.trim();
     } else {
-      warnings.push('defaultModelId (INVALID_MODEL_ID): must be a string without ASCII control characters');
+      diagnostics.push({
+        code: 'INVALID_MODEL_ID',
+        field: 'defaultModelId',
+        message: 'must be a string without ASCII control characters',
+      });
     }
   }
   if (raw.defaultHarnessMode !== undefined) {
     if (typeof raw.defaultHarnessMode === 'string' && VALID_MODES.has(raw.defaultHarnessMode as HarnessMode)) {
       out.defaultHarnessMode = raw.defaultHarnessMode as HarnessMode;
     } else {
-      warnings.push(`defaultHarnessMode (INVALID_HARNESS_MODE): must be one of ${Array.from(VALID_MODES).join(', ')}`);
+      diagnostics.push({
+        code: 'INVALID_HARNESS_MODE',
+        field: 'defaultHarnessMode',
+        message: `must be one of ${Array.from(VALID_MODES).join(', ')}`,
+      });
     }
   }
   if (raw.defaultExecutionPlane !== undefined) {
     if (typeof raw.defaultExecutionPlane === 'string' && VALID_PLANES.has(raw.defaultExecutionPlane as ExecutionPlane)) {
       out.defaultExecutionPlane = raw.defaultExecutionPlane as ExecutionPlane;
     } else {
-      warnings.push(`defaultExecutionPlane (INVALID_EXECUTION_PLANE): must be one of ${Array.from(VALID_PLANES).join(', ')}`);
+      diagnostics.push({
+        code: 'INVALID_EXECUTION_PLANE',
+        field: 'defaultExecutionPlane',
+        message: `must be one of ${Array.from(VALID_PLANES).join(', ')}`,
+      });
     }
   }
-  const upstreamBaseUrl = validateConfigBaseUrl('upstreamBaseUrl', raw.upstreamBaseUrl, warnings);
+  const upstreamBaseUrl = validateConfigBaseUrl('upstreamBaseUrl', raw.upstreamBaseUrl, diagnostics);
   if (upstreamBaseUrl !== undefined) out.upstreamBaseUrl = upstreamBaseUrl;
-  const agentHubBaseUrl = validateConfigBaseUrl('agentHubBaseUrl', raw.agentHubBaseUrl, warnings);
+  const agentHubBaseUrl = validateConfigBaseUrl('agentHubBaseUrl', raw.agentHubBaseUrl, diagnostics);
   if (agentHubBaseUrl !== undefined) out.agentHubBaseUrl = agentHubBaseUrl;
   if (raw.smartPcActiveMute !== undefined) {
     if (typeof raw.smartPcActiveMute === 'boolean') {
       out.smartPcActiveMute = raw.smartPcActiveMute;
     } else {
-      warnings.push('smartPcActiveMute (INVALID_BOOLEAN): must be a boolean');
+      diagnostics.push({ code: 'INVALID_BOOLEAN', field: 'smartPcActiveMute', message: 'must be a boolean' });
     }
   }
   if (raw.fcmEnabled !== undefined) {
     if (typeof raw.fcmEnabled === 'boolean') {
       out.fcmEnabled = raw.fcmEnabled;
     } else {
-      warnings.push('fcmEnabled (INVALID_BOOLEAN): must be a boolean');
+      diagnostics.push({ code: 'INVALID_BOOLEAN', field: 'fcmEnabled', message: 'must be a boolean' });
     }
   }
   if (raw.notificationsEnabled !== undefined) {
     if (typeof raw.notificationsEnabled === 'boolean') {
       out.notificationsEnabled = raw.notificationsEnabled;
     } else {
-      warnings.push('notificationsEnabled (INVALID_BOOLEAN): must be a boolean');
+      diagnostics.push({ code: 'INVALID_BOOLEAN', field: 'notificationsEnabled', message: 'must be a boolean' });
     }
   }
 
-  if (warnings.length > 0) {
-    console.warn(`[osmat-home] config.json validation warning (${layout.configFile}): ${warnings.join('; ')}`);
+  layout.configDiagnostics = diagnostics;
+  if (diagnostics.length > 0) {
+    console.warn(`[osmat-home] config.json validation warning (${layout.configFile}): ${diagnostics.map(formatConfigDiagnostic).join('; ')}`);
   }
   return out;
 }
@@ -235,6 +323,7 @@ export function syncOsmatConfigFile(layout: OsmatHomeLayout, settings: ProductSe
     updatedAt: new Date().toISOString(),
   };
   writeAtomicUtf8Sync(layout.configFile, `${JSON.stringify(payload, null, 2)}\n`, false);
+  layout.configDiagnostics = [];
 }
 
 export function ensureOsmatHomeLayout(
@@ -245,6 +334,7 @@ export function ensureOsmatHomeLayout(
   mkdirSync(layout.rootDir, { recursive: true });
   mkdirSync(layout.memoryDir, { recursive: true });
   mkdirSync(layout.skillsDir, { recursive: true });
+  mkdirSync(layout.commandsDir, { recursive: true });
   mkdirSync(layout.runnerDir, { recursive: true });
 
   // Migrate legacy root MEMORY.md / USER.md into memory/ if present

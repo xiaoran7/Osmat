@@ -33,11 +33,11 @@ let poolIdleTtlMs = DEFAULT_POOL_IDLE_TTL_MS;
 let maxStdioPoolEntries = DEFAULT_MAX_STDIO_POOL_ENTRIES;
 let maxHttpSessionEntries = DEFAULT_MAX_HTTP_SESSION_ENTRIES;
 
-function isPlainRecord(v: unknown): v is Record<string, unknown> {
+export function isPlainRecord(v: unknown): v is Record<string, unknown> {
   return Boolean(v && typeof v === 'object' && !Array.isArray(v));
 }
 
-function extractMcpTextContent(result: unknown): string {
+export function extractMcpTextContent(result: unknown): string {
   if (!isPlainRecord(result)) return JSON.stringify(result ?? null);
   const content = result.content;
   if (Array.isArray(content)) {
@@ -51,6 +51,22 @@ function extractMcpTextContent(result: unknown): string {
     if (parts.length > 0) return parts.join('\n');
   }
   return JSON.stringify(result);
+}
+
+export function formatMcpRpcError(error: Record<string, unknown>, fallback?: string): string {
+  return String(error.message ?? fallback ?? JSON.stringify(error));
+}
+
+export function normalizeMcpCallResponse(msg: Record<string, unknown>): McpInvokeResult {
+  if (isPlainRecord(msg.error)) {
+    return { ok: false, error: formatMcpRpcError(msg.error) };
+  }
+  const isToolErr = isPlainRecord(msg.result) && msg.result.isError === true;
+  return {
+    ok: !isToolErr,
+    result: msg.result,
+    ...(isToolErr ? { error: extractMcpTextContent(msg.result) } : {}),
+  };
 }
 
 function canonicalEntries(rec?: Record<string, string>): [string, string][] {
@@ -257,7 +273,7 @@ export class PooledStdioConnection {
       });
       const initRes = await promise;
       if (isPlainRecord(initRes.error)) {
-        const msg = String(initRes.error.message ?? 'MCP initialize failed');
+        const msg = formatMcpRpcError(initRes.error, 'MCP initialize failed');
         this.failAndEvict(msg);
         throw new Error(msg);
       }
@@ -324,16 +340,7 @@ export class PooledStdioConnection {
           const callRes = await rpc.promise;
           activeRpcId = null;
           if (settled) return;
-          if (isPlainRecord(callRes.error)) {
-            finish({ ok: false, error: String(callRes.error.message ?? JSON.stringify(callRes.error)) });
-            return;
-          }
-          const isToolErr = isPlainRecord(callRes.result) && callRes.result.isError === true;
-          finish({
-            ok: !isToolErr,
-            result: callRes.result,
-            ...(isToolErr ? { error: extractMcpTextContent(callRes.result) } : {}),
-          });
+          finish(normalizeMcpCallResponse(callRes));
         } catch (err) {
           finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
         }

@@ -4,17 +4,22 @@ import dev.tanner.osmat.privilege.EmbeddedTermuxBootstrap
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -327,6 +332,212 @@ class EmbeddedTermuxBootstrapEdgeCasesTest {
                 }
             }
             assertEquals(EmbeddedTermuxBootstrap.STATE_FAILED, wrongAbiSha.ensureInstalled().state)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun freshInstallStaysInstallingUntilSecondStageCompletesAndWritesLock() {
+        val root = Files.createTempDirectory("osmat-bootstrap-stage2-gate-").toFile()
+        try {
+            val secondStageRel = "etc/termux/termux-bootstrap/second-stage/termux-bootstrap-second-stage.sh"
+            val zip = buildZip(
+                mapOf(
+                    "bin/bash" to "#!/bin/sh\necho ok\n",
+                    secondStageRel to "#!/bin/sh\necho second-stage\n",
+                ),
+            )
+            val enteredSecondStage = CountDownLatch(1)
+            val allowFinish = CountDownLatch(1)
+            val runs = AtomicInteger(0)
+            val bootstrap = EmbeddedTermuxBootstrap(File(root, "files"), "aarch64") { name ->
+                if (name == "bootstrap-aarch64.zip") ByteArrayInputStream(zip) else null
+            }
+            bootstrap.secondStageRunner = { _, script, _ ->
+                runs.incrementAndGet()
+                enteredSecondStage.countDown()
+                assertTrue("Timed out waiting for test release", allowFinish.await(5, TimeUnit.SECONDS))
+                File(script.parentFile, "${script.name}.lock").writeText("done\n", StandardCharsets.UTF_8)
+                null
+            }
+
+            val asyncStart = bootstrap.ensureInstalledAsync()
+            assertFalse("Must not be ready before second-stage finishes", asyncStart.ready)
+            assertEquals(EmbeddedTermuxBootstrap.STATE_INSTALLING, asyncStart.state)
+            assertTrue("Expected second-stage runner to start", enteredSecondStage.await(5, TimeUnit.SECONDS))
+
+            // Even though swapStagingIntoPrefix() already exposed bin/bash, status() must stay INSTALLING
+            assertNotNull("Expected bin/bash already swapped into prefix", bootstrap.resolveShellBinary())
+            val midInstall = bootstrap.status()
+            assertFalse("Must not report ready while second-stage is active", midInstall.ready)
+            assertEquals(EmbeddedTermuxBootstrap.STATE_INSTALLING, midInstall.state)
+            assertNull(midInstall.bashPath)
+
+            allowFinish.countDown()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            var finalStatus = bootstrap.status()
+            while (!finalStatus.ready && System.nanoTime() < deadline) {
+                Thread.sleep(10)
+                finalStatus = bootstrap.status()
+            }
+            assertTrue("Expected READY after second-stage lock created, got $finalStatus", finalStatus.ready)
+            assertEquals(EmbeddedTermuxBootstrap.STATE_READY, finalStatus.state)
+            assertNotNull(finalStatus.bashPath)
+            assertNull(finalStatus.lastError)
+            assertEquals(1, runs.get())
+
+            // Re-running ensureInstalled() after .lock exists must skip second-stage
+            val again = bootstrap.ensureInstalled()
+            assertTrue(again.ready)
+            assertEquals(EmbeddedTermuxBootstrap.STATE_READY, again.state)
+            assertEquals("Completed .lock must skip second-stage", 1, runs.get())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun pendingSecondStageOnRestartReportsNotExtractedAndRecoversViaPrepareInstalledPrefix() {
+        val root = Files.createTempDirectory("osmat-bootstrap-stage2-restart-").toFile()
+        try {
+            val files = File(root, "files")
+            val bash = File(files, "usr/bin/bash").apply {
+                parentFile?.mkdirs()
+                writeText("#!/bin/sh\necho ok\n", StandardCharsets.UTF_8)
+                setExecutable(true, true)
+            }
+            assertTrue(bash.canExecute())
+            val script = File(files, "usr/etc/termux/termux-bootstrap/second-stage/termux-bootstrap-second-stage.sh").apply {
+                parentFile?.mkdirs()
+                writeText("#!/bin/sh\necho init\n", StandardCharsets.UTF_8)
+                setExecutable(true, true)
+            }
+            val lockFile = File(script.parentFile, "${script.name}.lock")
+            assertFalse(lockFile.exists())
+
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val runs = AtomicInteger(0)
+            val restarted = EmbeddedTermuxBootstrap(files, "aarch64") {
+                error("Recovery of installed prefix must not re-read bootstrap archive")
+            }
+            restarted.secondStageRunner = { _, s, _ ->
+                runs.incrementAndGet()
+                entered.countDown()
+                assertTrue(release.await(5, TimeUnit.SECONDS))
+                File(s.parentFile, "${s.name}.lock").writeText("ok\n", StandardCharsets.UTF_8)
+                null
+            }
+
+            // Crash/restart state without .lock and with null lastError reports NOT_EXTRACTED for auto-trigger
+            val before = restarted.status()
+            assertFalse(before.ready)
+            assertEquals(EmbeddedTermuxBootstrap.STATE_NOT_EXTRACTED, before.state)
+            assertNull(before.bashPath)
+            assertNull(before.lastError)
+
+            val triggered = restarted.ensureInstalledAsync()
+            assertFalse(triggered.ready)
+            assertEquals(EmbeddedTermuxBootstrap.STATE_INSTALLING, triggered.state)
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertEquals(EmbeddedTermuxBootstrap.STATE_INSTALLING, restarted.status().state)
+
+            release.countDown()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            var recovered = restarted.status()
+            while (!recovered.ready && System.nanoTime() < deadline) {
+                Thread.sleep(10)
+                recovered = restarted.status()
+            }
+            assertTrue("Expected READY after restart recovery, got $recovered", recovered.ready)
+            assertEquals(EmbeddedTermuxBootstrap.STATE_READY, recovered.state)
+            assertTrue(lockFile.exists())
+            assertEquals(1, runs.get())
+
+            // Already-ready prefix with .lock stays READY immediately
+            assertEquals(EmbeddedTermuxBootstrap.STATE_READY, restarted.ensureInstalled().state)
+            assertEquals(1, runs.get())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun secondStageFailuresRecordLastErrorAndRecoverOnRetry() {
+        val root = Files.createTempDirectory("osmat-bootstrap-stage2-fail-").toFile()
+        try {
+            val secondStageRel = "etc/termux/termux-bootstrap/second-stage/termux-bootstrap-second-stage.sh"
+            val zip = buildZip(
+                mapOf(
+                    "bin/bash" to "#!/bin/sh\necho ok\n",
+                    secondStageRel to "#!/bin/sh\nexit 7\n",
+                ),
+            )
+            var archiveReads = 0
+            val bootstrap = EmbeddedTermuxBootstrap(File(root, "files"), "aarch64") { name ->
+                if (name == "bootstrap-aarch64.zip") {
+                    archiveReads++
+                    ByteArrayInputStream(zip)
+                } else {
+                    null
+                }
+            }
+
+            // 1. Fresh install with exit-0 script that forgets to create .lock -> STATE_FAILED
+            bootstrap.secondStageRunner = { _, _, _ -> null }
+            val missingLock = bootstrap.ensureInstalled()
+            assertFalse(missingLock.ready)
+            assertEquals(EmbeddedTermuxBootstrap.STATE_FAILED, missingLock.state)
+            assertTrue("Expected lock error, got ${missingLock.lastError}", missingLock.lastError.orEmpty().contains(".lock"))
+            assertEquals(1, archiveReads)
+
+            // 2. Non-zero exit code via real process on POSIX (or simulated on non-POSIX) -> STATE_FAILED
+            if (File.separatorChar == '/' && File("/bin/sh").exists()) {
+                bootstrap.secondStageRunner = { _, script, env ->
+                    bootstrap.runSecondStageProcess(File("/bin/sh"), script, env, timeoutSeconds = 5L)
+                }
+            } else {
+                bootstrap.secondStageRunner = { _, _, _ -> "Termux second-stage setup failed with exit code 7." }
+            }
+            val exitFail = bootstrap.ensureInstalled()
+            assertFalse(exitFail.ready)
+            assertEquals(EmbeddedTermuxBootstrap.STATE_FAILED, exitFail.state)
+            assertTrue("Expected exit code 7 in lastError, got ${exitFail.lastError}", exitFail.lastError.orEmpty().contains("7"))
+            assertEquals("Retry must reuse extracted prefix", 1, archiveReads)
+
+            // 3. Timeout via real process on POSIX (or simulated on non-POSIX) -> STATE_FAILED
+            val scriptFile = File(bootstrap.prefixDir, secondStageRel)
+            if (File.separatorChar == '/' && File("/bin/sh").exists()) {
+                scriptFile.writeText("#!/bin/sh\nsleep 5\n", StandardCharsets.UTF_8)
+                bootstrap.secondStageRunner = { _, script, env ->
+                    bootstrap.runSecondStageProcess(File("/bin/sh"), script, env, timeoutSeconds = 1L)
+                }
+            } else {
+                bootstrap.secondStageRunner = { _, _, _ -> "Termux second-stage setup timed out after 1s." }
+            }
+            val timedOut = bootstrap.ensureInstalled()
+            assertFalse(timedOut.ready)
+            assertEquals(EmbeddedTermuxBootstrap.STATE_FAILED, timedOut.state)
+            assertTrue("Expected timeout in lastError, got ${timedOut.lastError}", timedOut.lastError.orEmpty().contains("timed out"))
+
+            // 4. Process exception -> STATE_FAILED
+            bootstrap.secondStageRunner = { _, _, _ -> throw IOException("execve denied") }
+            val threw = bootstrap.ensureInstalled()
+            assertFalse(threw.ready)
+            assertEquals(EmbeddedTermuxBootstrap.STATE_FAILED, threw.state)
+            assertTrue("Expected exception message, got ${threw.lastError}", threw.lastError.orEmpty().contains("execve denied"))
+
+            // 5. Retry succeeds and writes .lock -> clears lastError and transitions to STATE_READY
+            bootstrap.secondStageRunner = { _, script, _ ->
+                File(script.parentFile, "${script.name}.lock").writeText("recovered\n", StandardCharsets.UTF_8)
+                null
+            }
+            val recovered = bootstrap.ensureInstalled()
+            assertTrue("Expected READY after retry recovery, got $recovered", recovered.ready)
+            assertEquals(EmbeddedTermuxBootstrap.STATE_READY, recovered.state)
+            assertNull(recovered.lastError)
+            assertEquals("Retry recovery must not re-read archive", 1, archiveReads)
         } finally {
             root.deleteRecursively()
         }

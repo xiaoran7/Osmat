@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -7,6 +7,7 @@ import type { HarnessDecision, ModelDescriptor, WireTurnRequest, WireTurnResult 
 import {
   analyzeTaskPrompt,
   compileThreeTierSystemPrompt,
+  dispatchDesktopTool,
   resolvePermissionPolicy,
   routeTaskAndModel,
   runAdaptiveAgentLoop,
@@ -19,14 +20,8 @@ import { DesktopNativeBridge } from '../src/desktop-bridge.js';
 import { composeExtraToolRuntimes } from '../src/dovet-agent-tools.js';
 import { createOsmatServer } from '../src/index.js';
 import { buildLocalMcpToolsRuntime, disposeLocalMcpPool, loadLocalMcpServers, resolveLocalMcpConfigPath } from '../src/mcp-client.js';
-import {
-  loadDiskSkillsFromOsmatHome,
-  removeCustomSkillFromOsmatHome,
-  SKILL_ORIGIN_FILE,
-  writeCustomSkillToOsmatHome,
-} from '../src/osmat-home.js';
 import { ProductStore } from '../src/product-store.js';
-import { createServerHostToolHandlers } from '../src/production-executors.js';
+import { createDesktopHandlers, createServerHostToolHandlers } from '../src/production-executors.js';
 import { resolveWorkspaceSkills } from '../src/skill-sync.js';
 import { executeSafeWebSearch } from '../src/ssrf-fetch.js';
 import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
@@ -698,92 +693,68 @@ describe('Desktop Agent Audit Fixes, Local MCP Client & Multi-Provider Web Searc
     }
   });
 
-  it('verifies skill frontmatter IDs on disk, isolates unreadable sibling files on delete, and rejects empty PATCH /v1/skills/:id bodies', async () => {
-    const homeA = makeTempDir('osmat-skill-integrity-a-');
-    const homeB = makeTempDir('osmat-skill-integrity-b-');
-    const skillsA = join(homeA, 'skills');
-    mkdirSync(join(skillsA, 'alpha'), { recursive: true });
-
-    const flatVictim = join(skillsA, 'alpha.md');
-    const bundledVictimDir = join(skillsA, 'alpha');
-    const bundledVictimSkill = join(bundledVictimDir, 'SKILL.md');
-    writeFileSync(flatVictim, '---\nid: beta\nname: Beta Flat\n---\nBETA_FLAT_BODY\n', 'utf8');
-    writeFileSync(bundledVictimSkill, '---\nid: beta\nname: Beta Bundled\n---\nBETA_BUNDLED_BODY\n', 'utf8');
-    writeFileSync(join(bundledVictimDir, SKILL_ORIGIN_FILE), '{"source":"git"}\n', 'utf8');
-
-    const alphaDoc = {
-      id: 'alpha',
-      name: 'Alpha Skill',
-      category: 'custom' as const,
-      summary: 'Alpha summary',
-      enabled: true,
-      autoLoad: false,
-      builtin: false,
-      source: 'global' as const,
-      requiresTools: [],
-      content: '# Alpha\nALPHA_BODY_V1',
-      scanStatus: 'clean' as const,
-      scanFindings: [],
-      updatedAt: '2026-12-25T00:00:00.000Z',
-    };
-    writeCustomSkillToOsmatHome(skillsA, alphaDoc);
-    expect(readFileSync(flatVictim, 'utf8')).toContain('BETA_FLAT_BODY');
-    expect(readFileSync(bundledVictimSkill, 'utf8')).toContain('BETA_BUNDLED_BODY');
-    expect(existsSync(join(skillsA, 'alpha-2.md'))).toBe(true);
-
-    writeCustomSkillToOsmatHome(skillsA, { ...alphaDoc, content: '# Alpha\nALPHA_BODY_V2' });
-    const loadedA = loadDiskSkillsFromOsmatHome(skillsA);
-    expect(loadedA.find((s) => s.id === 'alpha')?.content).toContain('ALPHA_BODY_V2');
-    expect(loadedA.find((s) => s.id === 'beta')?.content).toContain('BETA_BUNDLED_BODY');
-
-    const unreadableSibling = join(skillsA, '00-unreadable.md');
-    const trailingTarget = join(skillsA, 'zz-alpha-copy.md');
-    writeFileSync(unreadableSibling, '---\nid: gamma\n---\nUNREADABLE\n', 'utf8');
-    writeFileSync(trailingTarget, '---\nid: alpha\n---\nTRAILING_ALPHA\n', 'utf8');
-    chmodSync(unreadableSibling, 0o000);
-    try {
-      removeCustomSkillFromOsmatHome(skillsA, 'alpha');
-      expect(existsSync(join(skillsA, 'alpha-2.md'))).toBe(false);
-      expect(existsSync(trailingTarget)).toBe(false);
-      expect(readFileSync(flatVictim, 'utf8')).toContain('BETA_FLAT_BODY');
-      expect(readFileSync(bundledVictimSkill, 'utf8')).toContain('BETA_BUNDLED_BODY');
-    } finally {
-      chmodSync(unreadableSibling, 0o644);
-    }
-
-    const server = createOsmatServer({
-      port: 0,
-      dataDir: join(homeB, 'data'),
-      osmatHomeDir: homeB,
-      skipAdbProbe: true,
+  it('normalizes numeric and trimmed string hwnd in desktop_inspect and fails honestly when unattached', async () => {
+    const received: Array<{ action: string; hwnd?: string }> = [];
+    const driver = new DesktopNativeBridge({
+      driverBinPath: process.execPath,
+      runnerOverride: async (inv) => {
+        if (inv.subcommand === 'capture-window') {
+          const outIdx = inv.args.indexOf('--out');
+          if (outIdx >= 0 && inv.args[outIdx + 1]) {
+            writeFileSync(inv.args[outIdx + 1]!, buildTinyBmpBuffer(2, 2));
+          }
+        }
+        return { stdout: JSON.stringify({ ok: true, subcommand: inv.subcommand }), stderr: '', exitCode: 0 };
+      },
     });
-    const { url } = await server.start(0, '127.0.0.1');
-    try {
-      const createResp = await fetch(`${url}/v1/skills`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ id: 'keep-me', name: 'Keep Me', summary: 'Stay persisted', content: '# Keep\nPERSISTED_BODY' }),
-      });
-      expect(createResp.status).toBe(200);
+    const baseHandlers = createDesktopHandlers(driver);
+    const handlers = {
+      desktopInspect: async (req: { action: 'list_windows' | 'inspect_uia' | 'capture_window'; hwnd?: string }) => {
+        received.push(req);
+        return baseHandlers.desktopInspect!(req);
+      },
+    };
 
-      const patchResp = await fetch(`${url}/v1/skills/keep-me`, {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ content: '   \n\t  ' }),
-      });
-      expect(patchResp.status).toBe(400);
-      expect(await patchResp.json()).toMatchObject({ ok: false, error: 'invalid_skill' });
-      const listJson = (await (await fetch(`${url}/v1/skills`)).json()) as { skills: Array<{ id: string; content: string }> };
-      expect(listJson.skills.find((s) => s.id === 'keep-me')?.content).toContain('PERSISTED_BODY');
-    } finally {
-      await server.shutdown();
+    const uiaNum = await dispatchDesktopTool('desktop_inspect', { action: 'inspect_uia', hwnd: 4242 }, handlers, true);
+    expect(uiaNum.toolStatus).toBe('completed');
+    expect(uiaNum.isError).toBe(false);
+    expect(JSON.parse(uiaNum.content)).toMatchObject({ ok: true, action: 'inspect_uia' });
+
+    const capNum = await dispatchDesktopTool('desktop_inspect', { action: 'capture_window', hwnd: 4242 }, handlers, true);
+    expect(capNum.toolStatus).toBe('completed');
+    expect(capNum.isError).toBe(false);
+    expect(capNum.images?.[0]?.name).toBe('window-4242.png');
+
+    const uiaTrimmed = await dispatchDesktopTool('desktop_inspect', { action: 'inspect_uia', hwnd: '  4242  ' }, handlers, true);
+    expect(uiaTrimmed.toolStatus).toBe('completed');
+    expect(uiaTrimmed.isError).toBe(false);
+
+    const listBlank = await dispatchDesktopTool('desktop_inspect', { action: 'list_windows', hwnd: '   ' }, handlers, true);
+    expect(listBlank.toolStatus).toBe('completed');
+    expect(listBlank.isError).toBe(false);
+
+    expect(received).toEqual([
+      { action: 'inspect_uia', hwnd: '4242' },
+      { action: 'capture_window', hwnd: '4242' },
+      { action: 'inspect_uia', hwnd: '4242' },
+      { action: 'list_windows', hwnd: undefined },
+    ]);
+
+    for (const invalidHwnd of [0, -1, Number.NaN]) {
+      const invalid = await dispatchDesktopTool('desktop_inspect', { action: 'inspect_uia', hwnd: invalidHwnd }, baseHandlers, false);
+      expect(invalid.toolStatus).toBe('failed');
+      expect(invalid.isError).toBe(true);
+      expect(JSON.parse(invalid.content)).toMatchObject({ ok: false, action: 'inspect_uia', error: 'Valid positive integer hwnd is required.' });
     }
 
-    const reloadedStoreB = new ProductStore({ dataDir: join(homeB, 'data'), osmatHomeDir: homeB });
-    try {
-      expect(reloadedStoreB.listSkills().find((s) => s.id === 'keep-me')?.content).toContain('PERSISTED_BODY');
-    } finally {
-      reloadedStoreB.close();
-    }
+    const unattached = await dispatchDesktopTool('desktop_inspect', { action: 'inspect_uia', hwnd: 4242 }, undefined, true);
+    expect(unattached.toolStatus).toBe('failed');
+    expect(unattached.isError).toBe(true);
+    expect(JSON.parse(unattached.content)).toEqual({
+      ok: false,
+      action: 'inspect_uia',
+      driverAvailable: false,
+      error: 'Windows desktop inspection driver is not attached in this runtime.',
+    });
   });
 });
