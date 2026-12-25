@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复窄屏下多列中文 Markdown 表格列宽被压扁与流式图片错误态不恢复的问题：在 `apps/web/src/styles/markdown.css` 中为 `.remote-md-table td` 补充 `overflow-wrap: break-word` 与可读 `min-width`/`max-width`（并为数值单元格 `td.tabular` 与 `<= 700px` 移动端规则单独调优），使多列表格在 `.remote-md-table-wrapper` 内顺滑横向滚动且不触发整页溢出；在 `apps/web/src/components/MarkdownExtras.tsx` 的 `MarkdownSafeImage` 中通过 `useEffect` 在 `src` 变化时重置 `failed` 状态，确保流式不完整图片 URL 补全后自动恢复渲染，并新增 `apps/web/test/markdown-table-and-image-reset.test.ts` 回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
