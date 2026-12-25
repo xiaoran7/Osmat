@@ -248,10 +248,11 @@ describe('hub integration', () => {
   afterEach(async () => { await hub?.shutdown(); hub = undefined; });
 
   it('runs a task through the real agent loop and stores the conversation', async () => {
+    let text = '定时回复';
     const streamTurnOverride: WireStreamFn = async (request) => {
-      request.onEvent?.({ type: 'text_delta', delta: '定时回复' });
+      request.onEvent?.({ type: 'text_delta', delta: text });
       return {
-        ok: true, text: '定时回复', thinking: '', toolCalls: [], stopReason: 'end_turn',
+        ok: true, text, thinking: '', toolCalls: [], stopReason: 'end_turn',
         usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
       } as unknown as Awaited<ReturnType<WireStreamFn>>;
     };
@@ -273,6 +274,15 @@ describe('hub integration', () => {
     expect(session.title).toBe('晨报');
     expect(session.entries.map((entry) => entry.kind)).toEqual(expect.arrayContaining(['user', 'assistant']));
     expect(JSON.parse(await readFile(join(dir, 'schedules.json'), 'utf8')).tasks).toHaveLength(1);
+    // A run that says nothing must not report what an earlier run said.
+    text = '';
+    const { data: { task: silent } } = await send('/v1/schedules', 'POST', { prompt: '再来', target: 'session', sessionId: runs[0].sessionId, kind: 'every', schedule: '1h' });
+    await send(`/v1/schedules/${silent.id}/run`, 'POST');
+    await vi.waitFor(async () => {
+      expect((await send(`/v1/schedules/${silent.id}/runs`)).data.runs[0]).toMatchObject({ status: 'ok', sessionId: runs[0].sessionId });
+    }, { timeout: 15_000 });
+    expect((await send(`/v1/schedules/${silent.id}/runs`)).data.runs[0].summary).toBeUndefined();
+    await send(`/v1/schedules/${silent.id}`, 'DELETE');
     expect((await send(`/v1/schedules/${task.id}`, 'DELETE')).status).toBe(200);
     expect((await send('/v1/schedules')).data.tasks).toEqual([]);
   }, 30_000);
