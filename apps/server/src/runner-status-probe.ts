@@ -236,8 +236,31 @@ export function readPlainJsonFile(filePath: string): Record<string, unknown> | n
 
 const IDENTITY_VERSION = 1;
 const HEX_32_BYTES_RE = /^[0-9a-fA-F]{64}$/;
-const RFC3339_UTC_RE = /^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$/;
+const RFC3339_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
 const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+
+function isValidRfc3339Timestamp(value: string): boolean {
+  const match = RFC3339_TIMESTAMP_RE.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12) return false;
+  const isLeapYear = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDay = month === 2 ? (isLeapYear ? 29 : 28) : [4, 6, 9, 11].includes(month) ? 30 : 31;
+  if (day < 1 || day > maxDay) return false;
+  if (hour > 23 || minute > 59 || second > 59) return false;
+  if (match[7]) {
+    const tzHour = Number(match[8]);
+    const tzMinute = Number(match[9]);
+    if (tzHour > 23 || tzMinute > 59) return false;
+  }
+  return true;
+}
 
 /**
  * Validates `identity.json` against the bundled Rust runner's `DeviceIdentity::load` contract
@@ -250,8 +273,7 @@ export function isValidRunnerIdentityFile(filePath: string): boolean {
   if (typeof raw.device_id !== 'string' || !raw.device_id) return false;
   if (typeof raw.public_key !== 'string' || !HEX_32_BYTES_RE.test(raw.public_key)) return false;
   if (typeof raw.private_key !== 'string' || !HEX_32_BYTES_RE.test(raw.private_key)) return false;
-  if (typeof raw.created_at !== 'string' || !RFC3339_UTC_RE.test(raw.created_at)) return false;
-  if (!Number.isFinite(Date.parse(raw.created_at))) return false;
+  if (typeof raw.created_at !== 'string' || !isValidRfc3339Timestamp(raw.created_at)) return false;
 
   const privateKeyBytes = Buffer.from(raw.private_key, 'hex');
   const expectedPublicKey = Buffer.from(raw.public_key, 'hex');

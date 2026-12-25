@@ -622,6 +622,13 @@ describe('@osmat/server managed runner HTTP liveness & hung-child recovery', () 
     expect(isValidRunnerIdentityFile(writeJson('pub-mismatch.json', { ...validIdentity, public_key: otherIdentity.public_key }))).toBe(false);
     expect(isValidRunnerIdentityFile(writeJson('id-mismatch.json', { ...validIdentity, device_id: otherIdentity.device_id }))).toBe(false);
     expect(isValidRunnerIdentityFile(writeJson('bad-ts.json', { ...validIdentity, created_at: 'not-a-timestamp' }))).toBe(false);
+    expect(isValidRunnerIdentityFile(writeJson('bad-cal-feb30.json', { ...validIdentity, created_at: '2026-02-30T12:00:00Z' }))).toBe(false);
+    expect(isValidRunnerIdentityFile(writeJson('bad-cal-nonleap.json', { ...validIdentity, created_at: '2026-02-29T12:00:00Z' }))).toBe(false);
+    expect(isValidRunnerIdentityFile(writeJson('bad-cal-apr31.json', { ...validIdentity, created_at: '2026-04-31T12:00:00Z' }))).toBe(false);
+    expect(isValidRunnerIdentityFile(writeJson('bad-hour24.json', { ...validIdentity, created_at: '2026-01-01T24:00:00Z' }))).toBe(false);
+    expect(isValidRunnerIdentityFile(writeJson('bad-tz.json', { ...validIdentity, created_at: '2026-01-01T12:00:00+24:00' }))).toBe(false);
+    expect(isValidRunnerIdentityFile(writeJson('valid-leap.json', { ...validIdentity, created_at: '2024-02-29T12:00:00Z' }))).toBe(true);
+    expect(isValidRunnerIdentityFile(writeJson('valid-offset.json', { ...validIdentity, created_at: '2026-01-01T12:00:00+08:00' }))).toBe(true);
     expect(isValidRunnerIdentityFile(writeJson('valid.json', validIdentity))).toBe(true);
 
     if (process.platform === 'win32') return;
