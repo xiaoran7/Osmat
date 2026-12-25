@@ -66,9 +66,10 @@ export function accumulateUsage(total: WireTokenUsage, turn: WireTokenUsage) {
   total.cacheReadTokens += turn.cacheReadTokens;
   total.cacheWriteTokens += turn.cacheWriteTokens;
   if (turn.totalInputTokens !== undefined) {
-    total.totalInputTokens = (total.totalInputTokens ?? Math.max(0, prevInputTokens)) + turn.totalInputTokens;
+    total.totalInputTokens =
+      (total.totalInputTokens ?? Math.max(0, total.cacheInputTokens ?? prevInputTokens)) + turn.totalInputTokens;
   } else if (total.totalInputTokens !== undefined) {
-    total.totalInputTokens += turn.inputTokens;
+    total.totalInputTokens += turn.cacheInputTokens ?? turn.inputTokens;
   }
   if (turn.cacheInputTokens !== undefined) {
     total.cacheInputTokens = (total.cacheInputTokens ?? 0) + turn.cacheInputTokens;

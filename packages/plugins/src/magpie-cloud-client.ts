@@ -32,19 +32,17 @@ import {
   sanitizeUrlForError,
 } from './http-resilience.js';
 import {
-  asNum,
   asObj,
   asOptNum,
   asStr,
   clampQueryLimit,
   extractMcpRpcError,
   nonEmptyStr,
-  normalizeBucketList,
+  normalizeConcurrencyPayload,
   normalizeQuotaCard,
   normalizeRequestRow,
+  normalizeUsageSummary,
   parseMcpRpcResponse,
-  resolveUsageTotalTokens,
-  summarizeUsageWindowFromSeries,
 } from './magpie-cloud-normalizers.js';
 
 export interface MagpieCloudClientOptions {
@@ -396,35 +394,7 @@ export class MagpieCloudClient {
   public async getUsage(window = '24h', signal?: AbortSignal): Promise<MagpieUsageSummaryResponse> {
     const qs = `?window=${encodeURIComponent(window)}`;
     const res = await this.requestRaw('GET', `/v1/magpie/usage${qs}`, { signal });
-    const o = asObj(res.json);
-    const windowed = summarizeUsageWindowFromSeries(o, window);
-    if (windowed) {
-      return {
-        ok: true,
-        window,
-        ...windowed,
-      };
-    }
-    const totals = asObj(o.totals ?? o.summary ?? o);
-    const input = asNum(totals.input_tokens ?? totals.inputTokens ?? totals.input);
-    const output = asNum(totals.output_tokens ?? totals.outputTokens ?? totals.output);
-    const cacheRead = asNum(totals.cache_read_tokens ?? totals.cacheReadTokens ?? totals.cache_read);
-    const cacheWrite = asNum(totals.cache_write_tokens ?? totals.cacheWriteTokens ?? totals.cache_write);
-    return {
-      ok: true,
-      window,
-      requests: asNum(totals.requests ?? totals.calls ?? totals.count),
-      inputTokens: input,
-      outputTokens: output,
-      cacheReadTokens: cacheRead,
-      cacheWriteTokens: cacheWrite,
-      totalTokens: resolveUsageTotalTokens(totals, input, output, cacheRead, cacheWrite),
-      costUsd: asNum(totals.cost_usd ?? totals.costUsd ?? totals.cost),
-      errors: asNum(totals.errors),
-      byModel: normalizeBucketList(o.by_model ?? o.byModel ?? o.models).slice(0, 24),
-      byProvider: normalizeBucketList(o.by_provider ?? o.byProvider ?? o.providers).slice(0, 24),
-      byAccount: normalizeBucketList(o.by_account ?? o.byAccount ?? o.accounts).slice(0, 24),
-    };
+    return normalizeUsageSummary(res.json, window);
   }
 
   public async getUsageRequests(params?: { limit?: number; cursor?: string; model?: string; signal?: AbortSignal }): Promise<MagpieUsageLedgerPage> {
@@ -477,23 +447,7 @@ export class MagpieCloudClient {
 
   public async getConcurrency(signal?: AbortSignal): Promise<MagpieConcurrencyResponse> {
     const res = await this.requestRaw('GET', '/v1/magpie/concurrency', { signal });
-    const o = asObj(res.json);
-    const activeItems = Array.isArray(o.active)
-      ? (o.active as Array<Record<string, unknown>>)
-      : Array.isArray(o.requests)
-        ? (o.requests as Array<Record<string, unknown>>)
-        : [];
-    const activeCount = Array.isArray(o.active)
-      ? o.active.length
-      : asNum(o.active, typeof o.requests === 'number' ? o.requests : activeItems.length);
-    return {
-      ok: true,
-      active: activeCount,
-      waiting: asNum(o.waiting),
-      requests: activeItems,
-      keys: Array.isArray(o.keys) ? (o.keys as Array<Record<string, unknown>>) : [],
-      tools: Array.isArray(o.tools) ? (o.tools as Array<Record<string, unknown>>) : [],
-    };
+    return normalizeConcurrencyPayload(res.json);
   }
 
   public async getKeyLimit(signal?: AbortSignal): Promise<MagpieKeyLimitResponse> {

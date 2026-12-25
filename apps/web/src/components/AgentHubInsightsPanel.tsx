@@ -125,12 +125,18 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
   const [isStale, setIsStale] = useState<boolean>(() => (initialSummary ? !initialSummary.fresh : false));
   const loadSeqRef = useRef<number>(0);
 
+  const scopeRunnerExists = useMemo(
+    () => scopeRunnerId === 'all' || runners.some((r) => r.id === scopeRunnerId),
+    [scopeRunnerId, runners],
+  );
+
   const selectedCapRunner = useMemo(() => {
     if (scopeRunnerId !== 'all') return scopeRunnerId;
     return runners.find((r) => r.online)?.id ?? runners[0]?.id ?? '';
   }, [scopeRunnerId, runners]);
 
   const loadData = useCallback(async (force = false) => {
+    if (!scopeRunnerExists) return;
     const seq = ++loadSeqRef.current;
     // Hydrate immediately from SWR cache (AgentHub v2.8.37 zero-wait switching)
     let hadCached = false;
@@ -238,7 +244,7 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
     } finally {
       if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, [subTab, period, scopeRunnerId, selectedCapRunner]);
+  }, [subTab, period, scopeRunnerId, scopeRunnerExists, selectedCapRunner]);
 
   useEffect(() => {
     void loadData(false);
@@ -278,6 +284,12 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
   }, [lastFetchedAt, isStale]);
 
   useEffect(() => () => { loadSeqRef.current += 1; }, []);
+
+  useEffect(() => {
+    if (!scopeRunnerExists) {
+      setScopeRunnerId('all');
+    }
+  }, [scopeRunnerExists]);
 
   const handleTogglePlugin = async (plugin: RemotePluginItem) => {
     setPluginBusyId(plugin.id);

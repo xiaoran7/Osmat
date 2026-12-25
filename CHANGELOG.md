@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `AgentHubInsightsPanel` 切换端点/工作区残留状态、Magpie 缺失遥测伪造 `0`/`$0.00` 与 Anthropic 缓存行少算及混合回合 `accumulateUsage` 丢缓存 Token 问题：在 `SettingsUsagePanel`、`OsmatSettingsPage` 与 `AgentHubRemoteCard` 三处挂载点统一绑定 `key={agentHub?.endpointKey ?? 'none'}` 并在 `AgentHubInsightsPanel` 补充失效 `scopeRunnerId` 重置守卫；将 Magpie 用量/并发归一化抽离至 `packages/plugins/src/magpie-cloud-normalizers.ts`（保持 `magpie-cloud-client.ts <= 800` 行），在协议与归一化层保留缺失指标为 `null` 并计算含 `cacheWriteTokens`/`cacheReadTokens` 的请求行 `totalTokens`，前端 `MagpieTelemetrySheet` 与 `MagpieStageTabs` 统一用 `formatMagpieOptional*` 诚实展示 `--`；修复 `packages/harness/src/agent-context.ts` 的 `accumulateUsage` 在混合回合保留 `cacheInputTokens`（消除 400 Token 漂移）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

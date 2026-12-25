@@ -131,7 +131,7 @@ export function AgentHubRemoteCard({
           尚未配置外部 AgentHub 网关。请前往「设置 → 连接与模型 → AgentHub」填写网关地址并登录账号或配置 Token，即可在左侧栏和主舞台直接操控电脑工作站并查看多机用量。
         </div>
       ) : activeTab === 'insights' ? (
-        <AgentHubInsightsPanel runners={runners} onToast={store.pushToast} />
+        <AgentHubInsightsPanel key={agentHub?.endpointKey ?? 'none'} runners={runners} onToast={store.pushToast} />
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           {errorMsg ? (
