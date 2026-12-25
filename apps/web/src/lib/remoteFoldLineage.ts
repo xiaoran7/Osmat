@@ -268,7 +268,7 @@ function applyNativeMetadata(
   }
 }
 
-function isBoundaryPrefix(
+function isVerifiedPrefix(
   prevEvents: ReadonlyArray<RemoteEventEnvelope>,
   prevLength: number,
   firstEvent: RemoteEventEnvelope | undefined,
@@ -277,11 +277,14 @@ function isBoundaryPrefix(
 ): boolean {
   if (nextEvents.length < prevLength) return false;
   if (prevEvents.length !== prevLength) return false;
-  if (prevLength > 0) {
-    if (prevEvents[0] !== firstEvent || prevEvents[prevLength - 1] !== lastEvent) return false;
-    if (nextEvents[0] !== firstEvent || nextEvents[prevLength - 1] !== lastEvent) return false;
+  if (prevLength === 0) return true;
+  if (prevEvents[0] !== firstEvent || prevEvents[prevLength - 1] !== lastEvent) return false;
+  if (nextEvents === prevEvents) return true;
+  if (nextEvents[0] !== firstEvent || nextEvents[prevLength - 1] !== lastEvent) return false;
+  for (let i = 1; i < prevLength - 1; i += 1) {
+    if (prevEvents[i] !== nextEvents[i]) return false;
   }
-  return nextEvents.length > prevLength || nextEvents === prevEvents;
+  return true;
 }
 
 function toSnapshot(cache: SessionFoldCache): IncrementalFoldSnapshot {
@@ -311,9 +314,10 @@ export function advanceRemoteFoldState(
   if (
     prev &&
     prev.monotonic &&
-    isBoundaryPrefix(prev.prevEvents, prev.prevLength, prev.firstEvent, prev.lastEvent, events)
+    isVerifiedPrefix(prev.prevEvents, prev.prevLength, prev.firstEvent, prev.lastEvent, events)
   ) {
     if (events.length === prev.prevLength) {
+      prev.prevEvents = events;
       touchLru(sessionFoldCaches, hubSessionId, prev);
       return toSnapshot(prev);
     }
@@ -534,9 +538,10 @@ export function resolveIncrementalContextUsage(
   if (
     prev &&
     prev.candidateKey === candidateKey &&
-    isBoundaryPrefix(prev.prevEvents, prev.prevLength, prev.firstEvent, prev.lastEvent, events)
+    isVerifiedPrefix(prev.prevEvents, prev.prevLength, prev.firstEvent, prev.lastEvent, events)
   ) {
     if (events.length === prev.prevLength) {
+      prev.prevEvents = events;
       touchLru(contextUsageCaches, cacheKey, prev);
       return prev.usage;
     }

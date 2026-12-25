@@ -360,6 +360,73 @@ describe('remoteFoldLineage incremental fold & stabilization', () => {
     expect(afterClear.items).toHaveLength(2);
   });
 
+  it('falls back to full rebuild when an interior event is replaced while first/last references stay identical and a tail frame is appended', () => {
+    const sid = 'sess-interior-replace';
+    const a = makeEnvelope(
+      1,
+      {
+        kind: 'item/started',
+        binding: { hub_session_id: sid, current_turn_id: 'turn-1' },
+        raw: { params: { turnId: 'turn-1', item: { id: 'msg-1', type: 'agentMessage', phase: 'final_answer' } } },
+      },
+      true,
+    );
+    const usage100 = makeEnvelope(
+      2,
+      {
+        kind: 'thread/tokenUsage/updated',
+        binding: { hub_session_id: sid },
+        raw: { params: { tokenUsage: { used: 100, window: 1000 } } },
+      },
+      true,
+    );
+    const usage900 = makeEnvelope(
+      2,
+      {
+        kind: 'thread/tokenUsage/updated',
+        binding: { hub_session_id: sid },
+        raw: { params: { tokenUsage: { used: 900, window: 1000 } } },
+      },
+      true,
+    );
+    const midOldDelta = makeDelta(3, sid, 'turn-1', 'msg-1', 'OLD ', true);
+    const midNewDelta = makeDelta(3, sid, 'turn-1', 'msg-1', 'NEW ', true);
+    const c = makeDelta(4, sid, 'turn-1', 'msg-1', 'tail', true);
+    const tailText = makeDelta(5, sid, 'turn-1', 'msg-1', '!', true);
+
+    const session = {
+      hubSessionId: sid,
+      runnerId: 'runner-1',
+      providerSessionId: 'prov-1',
+      currentTurnId: 'turn-1',
+    } as RemoteSessionInfo;
+    const runner = { id: 'runner-1', candidates: [] } as unknown as RemoteRunnerInfo;
+    const target = { runnerId: 'runner-1', hubSessionId: sid };
+
+    // Context usage: prev=[a, usage(100/1000), c] -> next=[a, usage(900/1000), c, tailText]
+    const prevUsageEvents: readonly RemoteEventEnvelope[] = [a, usage100, c];
+    const nextUsageEvents: readonly RemoteEventEnvelope[] = [a, usage900, c, tailText];
+    expect(resolveActiveContextUsage(session, runner, target, true, prevUsageEvents)).toEqual({
+      used: 100,
+      window: 1000,
+      source: 'reported',
+    });
+    expect(resolveActiveContextUsage(session, runner, target, true, nextUsageEvents)).toEqual({
+      used: 900,
+      window: 1000,
+      source: 'reported',
+    });
+
+    // Fold state: prev=[a, midOldDelta, c] -> next=[a, midNewDelta, c, tailText]
+    const prevFoldEvents: RemoteEventEnvelope[] = [a, midOldDelta, c];
+    const nextFoldEvents: RemoteEventEnvelope[] = [a, midNewDelta, c, tailText];
+    const firstFold = foldRemoteEvents(prevFoldEvents, sid, [], 'turn-1');
+    expect(firstFold.items.find((it) => it.kind === 'assistant')?.text).toBe('OLD tail');
+
+    const rebuiltFold = foldRemoteEvents(nextFoldEvents, sid, [], 'turn-1');
+    expect(rebuiltFold.items.find((it) => it.kind === 'assistant')?.text).toBe('NEW tail!');
+  });
+
   it('stabilizes liveProgressItems on text-only assistant deltas and triggers updates on meaningful transitions', () => {
     const userItem: RemoteTranscriptItem = { id: 'u1', kind: 'user', text: 'do work', turnId: 't1' };
     const toolItem: RemoteTranscriptItem = {
