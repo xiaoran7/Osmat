@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复工具列表渐进展开/筛选按钮（`.ah-activity-progressive-btn`）与差异折叠按钮（`.ah-diff-more-row button`）点击后未暂停聊天视口自动跟随的问题（保留差异复制按钮 `.ah-mini-copy-btn` 不暂停跟随），并为 AgentHub 远端与 Osmat 原生双轨中的独立思考过程卡片补齐 `data-message-id="thinking:<id>"` 锚点以防止加载历史与移动端缩放时阅读位置漂移。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

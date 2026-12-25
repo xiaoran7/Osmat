@@ -100,12 +100,13 @@ interface ActivityProps<T extends ActivityItem> {
 }
 
 export function ToolActivityGroup<T extends ActivityItem>({
-  thoughts, isThinkingLive, defaultExpanded, describe, ...props
+  thoughts, isThinkingLive, defaultExpanded, describe, anchorId, ...props
 }: ActivityProps<T> & {
   thoughts: readonly string[];
   isThinkingLive?: boolean;
   defaultExpanded: boolean;
   describe: (item: T) => { name: string; detail?: string };
+  anchorId?: string;
 }) {
   const { tools, isEn } = props;
   const [expanded, setExpanded] = useState(defaultExpanded);
@@ -113,6 +114,7 @@ export function ToolActivityGroup<T extends ActivityItem>({
   const [readingThought, setReadingThought] = useState(false);
   const thinking = thoughts.length ? (
     <AgentHubThinkingAccordion text={thoughts.join('\n\n---\n\n')} segmentCount={thoughts.length}
+      anchorId={!tools.length && anchorId ? `thinking:${anchorId}` : undefined}
       isLive={isThinkingLive} isEn={isEn} defaultOpen={readingThought}
       onOpenChange={open => {
         setReadingThought(open);

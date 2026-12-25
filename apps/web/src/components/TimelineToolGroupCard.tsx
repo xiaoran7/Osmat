@@ -474,6 +474,7 @@ export const ToolGroupCard = memo(function ToolGroupCard({
   showReasoning = true,
   showToolActivity = true,
   defaultExpanded = false,
+  anchorId,
   onQuote,
 }: {
   items: MergedToolItem[];
@@ -481,6 +482,7 @@ export const ToolGroupCard = memo(function ToolGroupCard({
   showReasoning?: boolean;
   showToolActivity?: boolean;
   defaultExpanded?: boolean;
+  anchorId?: string;
   onQuote: (label: string, text: string) => void;
 }) {
   const { locale, t } = useI18n();
@@ -509,6 +511,7 @@ export const ToolGroupCard = memo(function ToolGroupCard({
       thoughts={visibleThinking}
       isEn={isEn}
       includeBlocked
+      anchorId={anchorId}
       defaultExpanded={defaultExpanded}
       describe={describeMergedToolItem}
       renderTool={renderTool}

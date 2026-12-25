@@ -17,6 +17,7 @@ export interface AgentHubThinkingAccordionProps {
   defaultOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
   isEn?: boolean;
+  anchorId?: string;
 }
 
 export const AgentHubThinkingAccordion = memo(function AgentHubThinkingAccordion({
@@ -27,6 +28,7 @@ export const AgentHubThinkingAccordion = memo(function AgentHubThinkingAccordion
   defaultOpen = false,
   onOpenChange,
   isEn = false,
+  anchorId,
 }: AgentHubThinkingAccordionProps) {
   const [open, setOpen] = useState(defaultOpen);
   const [copied, setCopied] = useState(false);
@@ -51,7 +53,7 @@ export const AgentHubThinkingAccordion = memo(function AgentHubThinkingAccordion
   };
 
   return (
-    <div className="cds-thinking ah-thinking-accordion">
+    <div className="cds-thinking ah-thinking-accordion" data-message-id={anchorId}>
       <div className="cds-thinking-header">
         <button
           type="button"
