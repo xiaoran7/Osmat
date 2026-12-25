@@ -389,7 +389,7 @@ export async function searchWorkspaceSymbols(params: {
         try {
           const st = await stat(full);
           if (!st.isFile() || st.size === 0 || st.size > 512 * 1024) return null;
-          const raw = await readFile(full, 'utf8');
+          const raw = await readFile(full, { encoding: 'utf8', signal: params.signal });
           if (!matchesSymbolQueryPrefilter(raw, queryTokens)) return null;
           return { relPath, raw };
         } catch {
