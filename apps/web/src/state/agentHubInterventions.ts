@@ -17,15 +17,24 @@ import {
 } from '../lib/agenthubRemoteClient';
 import { isTerminalExecutionState } from '../lib/agenthubSessionTree';
 import { clearQuestionDraftsForResolved, clearQuestionDraftsForTurn } from './questionDraftStore';
+import {
+  ensurePrevFirstSeenOrder,
+  preserveFirstSeenAtMs,
+  sortPendingApprovals,
+  sortPendingQuestions,
+  stampFirstSeenAtMs,
+} from './agentHubInterventionOrder';
 
 export interface GlobalRemoteApproval extends RemotePendingApproval {
   runnerId: string;
   sessionTitle?: string;
+  firstSeenAtMs?: number;
 }
 
 export interface GlobalRemoteQuestion extends RemotePendingQuestion {
   runnerId: string;
   sessionTitle?: string;
+  firstSeenAtMs?: number;
 }
 
 export function interventionKey(runnerId: string, hubSessionId: string, id: string): string {
@@ -134,7 +143,9 @@ function extractCommandTurnId(
   return typeof turn === 'string' && turn ? turn : undefined;
 }
 
-export function reconcileSnapshotInterventions<T extends { runnerId: string; hostGeneration?: string }>(
+export function reconcileSnapshotInterventions<
+  T extends { runnerId: string; hostGeneration?: string; turnId?: string; firstSeenAtMs?: number },
+>(
   prev: Record<string, T>,
   prevRunners: ReadonlyArray<RemoteRunnerInfo>,
   incomingRunners: ReadonlyArray<RemoteRunnerInfo>,
@@ -142,6 +153,7 @@ export function reconcileSnapshotInterventions<T extends { runnerId: string; hos
   opts: { snapshotStale: boolean; gatewayPartial: boolean },
   extractEntries: (runner: RemoteRunnerInfo) => Array<[string, T]>,
 ): Record<string, T> {
+  const stampedPrev = ensurePrevFirstSeenOrder(prev);
   const prevById = new Map(prevRunners.map((r) => [r.id, r]));
   const rawById = new Map(incomingRunners.map((r) => [r.id, r]));
   const nextById = new Map(nextRunners.map((r) => [r.id, r]));
@@ -155,7 +167,7 @@ export function reconcileSnapshotInterventions<T extends { runnerId: string; hos
     else if (!opts.snapshotStale && !opts.gatewayPartial && rawR?.hasFullDiscovery) authoritative.add(runner.id);
   }
   const next: Record<string, T> = {};
-  for (const [key, item] of Object.entries(prev)) {
+  for (const [key, item] of Object.entries(stampedPrev)) {
     const nextR = nextById.get(item.runnerId);
     if (!nextR && !opts.gatewayPartial) continue;
     if (clearRunner.has(item.runnerId) || authoritative.has(item.runnerId)) continue;
@@ -167,10 +179,17 @@ export function reconcileSnapshotInterventions<T extends { runnerId: string; hos
     const rawR = rawById.get(runner.id);
     if (!rawR) continue;
     for (const [key, entry] of extractEntries(rawR)) {
-      if (authoritative.has(runner.id) || !(key in next)) next[key] = entry;
+      if (authoritative.has(runner.id) || !(key in next)) {
+        next[key] = preserveFirstSeenAtMs(stampedPrev[key], entry);
+      }
     }
   }
   return next;
+}
+
+function readRawCreatedAtMs(raw: Record<string, unknown>): number | undefined {
+  const candidate = raw.created_at_ms ?? raw.createdAtMs;
+  return typeof candidate === 'number' && Number.isFinite(candidate) ? candidate : undefined;
 }
 
 export function parseRawApproval(
@@ -179,7 +198,9 @@ export function parseRawApproval(
   fallbackHubId = '',
 ): GlobalRemoteApproval | null {
   const base = mapCoreApproval(raw, fallbackHubId);
-  return base ? { ...base, runnerId } : null;
+  if (!base) return null;
+  const createdAtMs = base.createdAtMs ?? readRawCreatedAtMs(raw);
+  return { ...base, runnerId, ...(createdAtMs !== undefined ? { createdAtMs } : {}) };
 }
 
 export function parseRawQuestion(
@@ -188,7 +209,9 @@ export function parseRawQuestion(
   fallbackHubId = '',
 ): GlobalRemoteQuestion | null {
   const base = mapCoreQuestion(raw, fallbackHubId);
-  return base ? { ...base, runnerId } : null;
+  if (!base) return null;
+  const createdAtMs = base.createdAtMs ?? readRawCreatedAtMs(raw);
+  return { ...base, runnerId, ...(createdAtMs !== undefined ? { createdAtMs } : {}) };
 }
 
 export function extractInitialGlobalInterventions(
@@ -201,10 +224,11 @@ export function extractInitialGlobalInterventions(
   const questions: Record<string, GlobalRemoteQuestion> = {};
   for (const runner of runners) {
     for (const app of runner.pendingApprovals ?? []) {
-      approvals[interventionKey(runner.id, app.hubSessionId, app.approvalId)] = { ...app, runnerId: runner.id };
+      approvals[interventionKey(runner.id, app.hubSessionId, app.approvalId)] =
+        stampFirstSeenAtMs<GlobalRemoteApproval>({ ...app, runnerId: runner.id });
     }
     for (const q of runner.pendingQuestions ?? []) {
-      questions[questionKey(runner.id, q)] = { ...q, runnerId: runner.id };
+      questions[questionKey(runner.id, q)] = stampFirstSeenAtMs<GlobalRemoteQuestion>({ ...q, runnerId: runner.id });
     }
   }
   return { approvals, questions };
@@ -287,15 +311,19 @@ export function applyGlobalStreamFrameToInterventions(
     if (Array.isArray(payload.pending_approvals)) {
       const incoming = payload.pending_approvals as Array<Record<string, unknown>>;
       setApprovals((prev) => {
+        const stampedPrev = ensurePrevFirstSeenOrder(prev);
         const next: Record<string, GlobalRemoteApproval> = {};
         if (frameRunner) {
-          for (const [id, item] of Object.entries(prev)) {
+          for (const [id, item] of Object.entries(stampedPrev)) {
             if (item.runnerId !== frameRunner) next[id] = item;
           }
         }
         for (const raw of incoming) {
           const parsed = parseRawApproval(raw, String(raw.runner_id ?? frameRunner));
-          if (parsed) next[interventionKey(parsed.runnerId, parsed.hubSessionId, parsed.approvalId)] = parsed;
+          if (parsed) {
+            const key = interventionKey(parsed.runnerId, parsed.hubSessionId, parsed.approvalId);
+            next[key] = preserveFirstSeenAtMs(stampedPrev[key], parsed);
+          }
         }
         return next;
       });
@@ -303,15 +331,19 @@ export function applyGlobalStreamFrameToInterventions(
     if (Array.isArray(payload.pending_questions)) {
       const incoming = payload.pending_questions as Array<Record<string, unknown>>;
       setQuestions((prev) => {
+        const stampedPrev = ensurePrevFirstSeenOrder(prev);
         const next: Record<string, GlobalRemoteQuestion> = {};
         if (frameRunner) {
-          for (const [id, item] of Object.entries(prev)) {
+          for (const [id, item] of Object.entries(stampedPrev)) {
             if (item.runnerId !== frameRunner) next[id] = item;
           }
         }
         for (const raw of incoming) {
           const parsed = parseRawQuestion(raw, String(raw.runner_id ?? frameRunner));
-          if (parsed) next[questionKey(parsed.runnerId, parsed)] = parsed;
+          if (parsed) {
+            const key = questionKey(parsed.runnerId, parsed);
+            next[key] = preserveFirstSeenAtMs(stampedPrev[key], parsed);
+          }
         }
         return next;
       });
@@ -365,7 +397,10 @@ export function applyGlobalStreamFrameToInterventions(
   if (kind === 'approval_requested' && native.approval && typeof native.approval === 'object') {
     const parsed = parseRawApproval(native.approval as Record<string, unknown>, evRunnerId, hubSid);
     if (parsed) {
-      setApprovals((prev) => ({ ...prev, [interventionKey(parsed.runnerId, parsed.hubSessionId, parsed.approvalId)]: parsed }));
+      setApprovals((prev) => {
+        const key = interventionKey(parsed.runnerId, parsed.hubSessionId, parsed.approvalId);
+        return { ...prev, [key]: preserveFirstSeenAtMs(prev[key], parsed) };
+      });
     }
   } else if (kind === 'approval_resolved' && typeof native.approval_id === 'string') {
     const id = native.approval_id;
@@ -379,7 +414,10 @@ export function applyGlobalStreamFrameToInterventions(
     const parsed = parseRawQuestion(native.question as Record<string, unknown>, evRunnerId, hubSid);
     if (parsed) {
       onWarnHaptic();
-      setQuestions((prev) => ({ ...prev, [questionKey(evRunnerId, parsed)]: parsed }));
+      setQuestions((prev) => {
+        const key = questionKey(evRunnerId, parsed);
+        return { ...prev, [key]: preserveFirstSeenAtMs(prev[key], parsed) };
+      });
     }
   } else if (kind === 'question_resolved' && typeof native.question_id === 'string') {
     const id = native.question_id;
@@ -509,7 +547,7 @@ export function mergeGlobalPendingApprovals(
       }
     }
   }
-  return Array.from(merged.values());
+  return sortPendingApprovals(Array.from(merged.values()));
 }
 
 export function mergeGlobalPendingQuestions(
@@ -549,7 +587,9 @@ export function mergeGlobalPendingQuestions(
       if (!replay || replay.turnId === current.turnId) merged.delete(key);
     }
   }
-  return Array.from(merged.values(), q => ({
-    ...q, sessionTitle: sessionTitleMap.get(`${q.runnerId}::${q.hubSessionId}`),
-  }));
+  return sortPendingQuestions(
+    Array.from(merged.values(), q => ({
+      ...q, sessionTitle: sessionTitleMap.get(`${q.runnerId}::${q.hubSessionId}`),
+    })),
+  );
 }

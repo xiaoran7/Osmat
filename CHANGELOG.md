@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复远端待审批与待回复队列在后台工作站刷新后顺序跳变及部分入口遗漏待回复提问的问题：新增 `apps/web/src/state/agentHubInterventionOrder.ts` 提供不跨时钟比较的确定性排序（按 `createdAtMs` 或客户端单调 `firstSeenAtMs` 升序并以 `runnerId`、`hubSessionId`、条目 ID 稳定破平）、`runnerEqual`/`stabilizeRunners` 顺序无关归一化比较及统一紧急条目选择；`agentHubDiff.ts` 与 `agentHubInterventions.ts` 在刷新与快照对账时保留既有 `firstSeenAtMs` 并按确定顺序输出合并结果，避免 `HashMap` 仅顺序变化触发工作站状态抖动；抽离 `SidebarAttentionStrip.tsx` 并同步更新 `SidebarAgentHubPanel.tsx` 与 `OsmatWelcome.tsx` 在紧急提示条中展示远端待回复提问及跳转入口；对齐 `OsmatRemoteHeader.tsx` 中 `bannerRemoteQuestion` 的原生审批门控为 `!primaryNativeApproval && !bannerRemoteApproval`，补充 `apps/web/test/remote-intervention-order-and-questions.test.ts` 与 `desktop-header-question-banner.test.ts` 回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
