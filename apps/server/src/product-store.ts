@@ -195,6 +195,7 @@ export class ProductStore {
     return this.skillSync.reconcileIfStaleAsync(this.skillsRegistry, this.commitGlobalSkills, force);
   }
 
+  get skillsDir(): string | null { return this.osmatHome?.skillsDir ?? null; }
   getRevision(): number { return this.revision; }
   isSqliteEnabled(): boolean { return this.sqlite !== null; }
   private bumpRevision(): void { this.revision += 1; }
