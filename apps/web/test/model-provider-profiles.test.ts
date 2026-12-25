@@ -496,5 +496,29 @@ describe('Model provider presets, saved profiles, and connection test', () => {
     expect(merged.modelProfiles.find((p) => p.id === 'p_copy_unbound')?.hasApiKey).toBe(false);
     expect(merged.modelProfiles.find((p) => p.id === 'p_valid')?.apiKey).toBe('synth-valid');
     expect(merged.modelProfiles.find((p) => p.id === 'p_copy_valid')?.apiKey).toBe('synth-valid');
+
+    // normalizeProductSettings keeps top-level and migrated profile credential state unified
+    const invalidTop = normalizeProductSettings({
+      upstreamBaseUrl: 'not-a-url',
+      upstreamApiKey: 'synth-top-orphan',
+      hasUpstreamApiKey: true,
+      upstreamApiKeyMasked: 'synt••••phan',
+      defaultModelId: 'gpt-4o',
+    });
+    expect(invalidTop.upstreamApiKey).toBe('');
+    expect(invalidTop.hasUpstreamApiKey).toBe(false);
+    expect(invalidTop.upstreamApiKeyMasked).toBe('');
+    expect(invalidTop.modelProfiles[0]?.hasApiKey).toBe(false);
+
+    const validTop = normalizeProductSettings({
+      upstreamBaseUrl: 'https://api.example.test/v1',
+      upstreamApiKey: 'synth-top-valid',
+      hasUpstreamApiKey: true,
+      upstreamApiKeyMasked: 'synt••••alid',
+      defaultModelId: 'gpt-4o',
+    });
+    expect(validTop.upstreamApiKey).toBe('synth-top-valid');
+    expect(validTop.hasUpstreamApiKey).toBe(true);
+    expect(validTop.modelProfiles[0]?.hasApiKey).toBe(true);
   });
 });

@@ -716,4 +716,47 @@ class GatewayModelProfilesTest {
         assertEquals("", GatewayModelProfiles.resolveProfileApiKeyForProbe(unboundExisting, "p_valid", "https://other.example.test/v1"))
         assertEquals("synth-valid-7", GatewayModelProfiles.resolveProfileApiKeyForProbe(unboundExisting, "p_valid", "https://api.example.test/v2"))
     }
+
+    @Test
+    fun legacyGatewaySaveAndLoadUnifyTopLevelAndProfileCredentials() {
+        val tempDir = Files.createTempDirectory("osmat-legacy-unified-").toFile()
+        try {
+            val key = SecureConfigStore.generateJvmTestKey()
+            val backing = LinkedHashMap<String, String>()
+            val store = SecureConfigStore(secretKey = key, backingMap = backing, storageDir = tempDir)
+
+            // 1. Legacy persisted orphan key with missing/invalid URL is cleared in BOTH top-level and active profile on read
+            store.putSecret("gateway_api_base_url", "not-a-url")
+            store.putSecret("gateway_api_key", "synth-legacy-orphan-read")
+            store.putSecret("gateway_default_model", "m1")
+            val loadedBad = store.getGatewayConfig()
+            assertEquals("", loadedBad.apiKey)
+            assertEquals("", loadedBad.modelProfiles.firstOrNull { it.id == loadedBad.activeModelProfileId }?.apiKey.orEmpty())
+            assertEquals("false", loadedBad.toPublicJson()["hasApiKey"].toString())
+
+            // 2. Legacy saveGatewayConfig with empty or invalid URL clears BOTH top-level secret and profile key
+            val savedEmpty = store.saveGatewayConfig(apiBaseUrl = "", apiKey = "synth-orphan-save")
+            assertEquals("", savedEmpty.apiKey)
+            assertNull(store.getSecret("gateway_api_key"))
+            assertEquals("", savedEmpty.modelProfiles.firstOrNull { it.id == savedEmpty.activeModelProfileId }?.apiKey.orEmpty())
+
+            val savedInvalid = store.saveGatewayConfig(apiBaseUrl = "ftp://bad.example.test", apiKey = "synth-ftp-save")
+            assertEquals("", savedInvalid.apiKey)
+            assertNull(store.getSecret("gateway_api_key"))
+            assertEquals("", savedInvalid.modelProfiles.firstOrNull { it.id == savedInvalid.activeModelProfileId }?.apiKey.orEmpty())
+
+            // 3. Valid legacy localhost/HTTPS save keeps top-level and active profile in sync and preserves key on model update
+            val savedValid = store.saveGatewayConfig(apiBaseUrl = "http://127.0.0.1:3425", apiKey = "synth-local-valid-key", defaultModel = "m1")
+            assertEquals("http://127.0.0.1:3425", savedValid.apiBaseUrl)
+            assertEquals("synth-local-valid-key", savedValid.apiKey)
+            assertEquals("synth-local-valid-key", savedValid.modelProfiles.first { it.id == savedValid.activeModelProfileId }.apiKey)
+
+            val updatedModel = store.saveGatewayConfig(defaultModel = "m2", apiKey = "")
+            assertEquals("synth-local-valid-key", updatedModel.apiKey)
+            assertEquals("synth-local-valid-key", updatedModel.modelProfiles.first { it.id == updatedModel.activeModelProfileId }.apiKey)
+            assertEquals("m2", updatedModel.defaultModel)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

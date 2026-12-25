@@ -16,7 +16,7 @@ import type {
 } from '@osmat/protocol';
 import type { ConnectionRuntimeMode, MainPageId, ProductEffortLevel, ProductSettingsState } from '../types/product';
 import { getSessionActiveBranchEntries } from './productSessionTree';
-import { normalizeModelProviderProfiles, sanitizeProfilesForStorage } from './modelProviderProfiles';
+import { extractValidProfileOrigin, normalizeModelProviderProfiles, sanitizeProfilesForStorage } from './modelProviderProfiles';
 import {
   LS_PRODUCT_KEYS, type AndroidSessionOverlay,
   getAndroidLoopbackToken, getDesktopHubToken, isAndroidLoopbackHostRuntime,
@@ -202,10 +202,14 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
           : '';
   const upstreamBaseUrl = pickExactStr(src.upstreamBaseUrl, src.apiBaseUrl, savedStr(saved.upstreamBaseUrl, DEFAULT_PRODUCT_SETTINGS.upstreamBaseUrl));
   const defaultModelId = pickExactStr(src.defaultModelId, src.defaultModel, savedStr(saved.defaultModelId, DEFAULT_PRODUCT_SETTINGS.defaultModelId));
+  const hasValidTopOrigin = Boolean(extractValidProfileOrigin(upstreamBaseUrl));
+  const boundUpstreamApiKey = hasValidTopOrigin ? upstreamApiKey : '';
+  const boundHasUpstreamApiKey = hasValidTopOrigin ? hasKeyFromSrc : false;
+  const boundUpstreamApiKeyMasked = hasValidTopOrigin ? maskedFromSrc : '';
   const { modelProfiles, activeModelProfileId } = normalizeModelProviderProfiles({
     rawProfiles: src.modelProfiles, rawActiveId: src.activeModelProfileId,
     savedProfiles: saved.modelProfiles, savedActiveId: saved.activeModelProfileId,
-    fallback: { upstreamBaseUrl, upstreamApiKey, hasUpstreamApiKey: hasKeyFromSrc, upstreamApiKeyMasked: maskedFromSrc, defaultModelId },
+    fallback: { upstreamBaseUrl, upstreamApiKey: boundUpstreamApiKey, hasUpstreamApiKey: boundHasUpstreamApiKey, upstreamApiKeyMasked: boundUpstreamApiKeyMasked, defaultModelId },
   });
   return {
     startInstruction: typeof src.startInstruction === 'string' ? src.startInstruction : savedStr(saved.startInstruction, DEFAULT_PRODUCT_SETTINGS.startInstruction),
@@ -216,7 +220,7 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
       ? (src.defaultExecutionPlane as ExecutionPlane)
       : typeof saved.defaultExecutionPlane === 'string' && VALID_PLANES.has(saved.defaultExecutionPlane as ExecutionPlane)
         ? (saved.defaultExecutionPlane as ExecutionPlane) : DEFAULT_PRODUCT_SETTINGS.defaultExecutionPlane,
-    upstreamBaseUrl, upstreamApiKey, hasUpstreamApiKey: hasKeyFromSrc, upstreamApiKeyMasked: maskedFromSrc,
+    upstreamBaseUrl, upstreamApiKey: boundUpstreamApiKey, hasUpstreamApiKey: boundHasUpstreamApiKey, upstreamApiKeyMasked: boundUpstreamApiKeyMasked,
     modelProfiles, activeModelProfileId,
     agentHubBaseUrl: pickExactStr(src.agentHubBaseUrl, undefined, savedStr(saved.agentHubBaseUrl, '')),
     agentHubToken, hasAgentHubAuth, agentHubTokenMasked, agentHubAuthFingerprint,

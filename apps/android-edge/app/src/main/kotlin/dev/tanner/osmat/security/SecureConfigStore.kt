@@ -267,22 +267,22 @@ class SecureConfigStore private constructor(
             putSecret(KEY_LEGACY_DEFAULT_CLEANED, "true")
         }
         val hub = getAgentHubConfig()
-        val (profiles, activeId) = GatewayModelProfiles.normalizeProfiles(
+        val unified = GatewayModelProfiles.normalizeUnifiedGatewayEndpoint(
             GatewayModelProfiles.decodeStoredProfiles(getSecret(KEY_MODEL_PROFILES)),
             getSecret(KEY_ACTIVE_MODEL_PROFILE_ID), rawUrl, rawKey, rawModel,
         )
         StandaloneGatewayConfig(
-            apiBaseUrl = rawUrl.ifEmpty { DEFAULT_API_BASE_URL },
-            apiKey = rawKey,
+            apiBaseUrl = unified.apiBaseUrl.ifEmpty { DEFAULT_API_BASE_URL },
+            apiKey = unified.apiKey,
             wireProtocol = getSecret(KEY_WIRE_PROTOCOL)?.trim()?.ifEmpty { DEFAULT_WIRE_PROTOCOL } ?: DEFAULT_WIRE_PROTOCOL,
-            defaultModel = rawModel.ifEmpty { DEFAULT_MODEL_ID },
+            defaultModel = unified.defaultModel.ifEmpty { DEFAULT_MODEL_ID },
             startInstruction = getSecret(KEY_START_INSTRUCTION).orEmpty(),
             agentHubBaseUrl = hub.baseUrl,
             hasAgentHubAuth = hub.token.isNotBlank() || hub.cookie.isNotBlank(),
             agentHubTokenMasked = maskApiKey(hub.token.ifBlank { hub.cookie }),
             agentHubAuthFingerprint = computeAgentHubAuthFingerprint(hub.token, hub.cookie),
-            modelProfiles = profiles,
-            activeModelProfileId = activeId,
+            modelProfiles = unified.profiles,
+            activeModelProfileId = unified.activeId,
         )
     }
 
@@ -449,21 +449,14 @@ class SecureConfigStore private constructor(
             )
             return@synchronized getGatewayConfig()
         }
-        val originChanged = if (apiBaseUrl != null) handleOriginChange(apiBaseUrl.trim()) else false
-        val effKey = unmaskedSecret(apiKey)
-        apiBaseUrl?.let { putSecret(KEY_API_BASE_URL, it.trim()) }
-        updateSecretField(KEY_API_KEY, effKey, clearApiKey || (originChanged && effKey.isNullOrBlank()))
-        if (wireProtocol != null) putSecret(KEY_WIRE_PROTOCOL, wireProtocol.trim().ifEmpty { DEFAULT_WIRE_PROTOCOL })
-        else if (originChanged) putSecret(KEY_WIRE_PROTOCOL, DEFAULT_WIRE_PROTOCOL)
-        defaultModel?.let { putSecret(KEY_DEFAULT_MODEL, it.trim().ifEmpty { DEFAULT_MODEL_ID }) }
-        startInstruction?.let { putSecret(KEY_START_INSTRUCTION, it.take(4_000)) }
-        if (apiBaseUrl != null || apiKey != null || defaultModel != null || clearApiKey) {
-            val (synced, activeId) = GatewayModelProfiles.syncLegacyEndpointIntoProfiles(
-                GatewayModelProfiles.decodeStoredProfiles(getSecret(KEY_MODEL_PROFILES)), getSecret(KEY_ACTIVE_MODEL_PROFILE_ID).orEmpty(),
-                getSecret(KEY_API_BASE_URL).orEmpty(), getSecret(KEY_API_KEY).orEmpty(), getSecret(KEY_DEFAULT_MODEL).orEmpty(),
-            )
-            putSecret(KEY_MODEL_PROFILES, GatewayModelProfiles.encodeStoredProfiles(synced)); putSecret(KEY_ACTIVE_MODEL_PROFILE_ID, activeId)
-        }
+        GatewayModelProfiles.applyLegacyGatewaySave(
+            prevPrimaryBase, getSecret(KEY_API_KEY).orEmpty(), getSecret(KEY_DEFAULT_MODEL)?.trim().orEmpty(),
+            GatewayModelProfiles.decodeStoredProfiles(getSecret(KEY_MODEL_PROFILES)), getSecret(KEY_ACTIVE_MODEL_PROFILE_ID).orEmpty(),
+            apiBaseUrl, apiKey != null, unmaskedSecret(apiKey), clearApiKey, wireProtocol, defaultModel, startInstruction,
+            DEFAULT_WIRE_PROTOCOL, DEFAULT_MODEL_ID, ::putSecret, ::removeSecret, ::handleOriginChange,
+            KEY_MODEL_PROFILES, KEY_ACTIVE_MODEL_PROFILE_ID, KEY_API_BASE_URL, KEY_API_KEY,
+            KEY_WIRE_PROTOCOL, KEY_DEFAULT_MODEL, KEY_START_INSTRUCTION,
+        )
         getGatewayConfig()
     }
 

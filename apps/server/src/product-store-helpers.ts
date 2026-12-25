@@ -14,8 +14,10 @@ import { getBuiltinSkills } from '@osmat/harness';
 import type { SessionSearchHit, SessionSummaryRow } from './product-sqlite.js';
 import { extractRawSnippet } from './product-sqlite-schema.js';
 import {
+  extractValidProfileOrigin,
   mergeModelProfilesPatch,
   normalizeStoredProfiles,
+  resolveUnifiedEndpointAndProfiles,
   syncLegacySingleEndpointIntoProfiles,
   toPublicModelProfiles,
   type ModelProviderProfilePatch,
@@ -389,24 +391,20 @@ export function normalizeProductSettings(base: ProductSettings, patch: Partial<P
   const nextUpstreamBaseUrl = typeof patch.upstreamBaseUrl === 'string' ? stripCredentialCrLf(patch.upstreamBaseUrl) : base.upstreamBaseUrl;
   const nextUpstreamApiKey = typeof patch.upstreamApiKey === 'string' ? stripCredentialCrLf(patch.upstreamApiKey) : base.upstreamApiKey;
   const nextDefaultModelId = typeof patch.defaultModelId === 'string' ? stripCredentialCrLf(patch.defaultModelId) : base.defaultModelId;
-  const normalizedProfiles = normalizeStoredProfiles(
+  const unified = resolveUnifiedEndpointAndProfiles(
     patch.modelProfiles !== undefined ? patch.modelProfiles : base.modelProfiles,
     patch.activeModelProfileId !== undefined ? patch.activeModelProfileId : base.activeModelProfileId,
-    {
-      upstreamBaseUrl: nextUpstreamBaseUrl,
-      upstreamApiKey: nextUpstreamApiKey,
-      defaultModelId: nextDefaultModelId,
-    },
+    { upstreamBaseUrl: nextUpstreamBaseUrl, upstreamApiKey: nextUpstreamApiKey, defaultModelId: nextDefaultModelId },
   );
   return {
     startInstruction: typeof patch.startInstruction === 'string' ? toPureLf(patch.startInstruction) : base.startInstruction,
-    defaultModelId: nextDefaultModelId,
+    defaultModelId: unified.defaultModelId,
     defaultHarnessMode: mode,
     defaultExecutionPlane: plane,
-    upstreamBaseUrl: nextUpstreamBaseUrl,
-    upstreamApiKey: nextUpstreamApiKey,
-    modelProfiles: normalizedProfiles.modelProfiles,
-    activeModelProfileId: normalizedProfiles.activeModelProfileId,
+    upstreamBaseUrl: unified.upstreamBaseUrl,
+    upstreamApiKey: unified.upstreamApiKey,
+    modelProfiles: unified.modelProfiles,
+    activeModelProfileId: unified.activeModelProfileId,
     agentHubBaseUrl: typeof patch.agentHubBaseUrl === 'string' ? stripCredentialCrLf(patch.agentHubBaseUrl) : base.agentHubBaseUrl,
     agentHubToken: typeof patch.agentHubToken === 'string' ? stripCredentialCrLf(patch.agentHubToken) : base.agentHubToken,
     agentHubCookie: typeof patch.agentHubCookie === 'string' ? stripCredentialCrLf(patch.agentHubCookie) : base.agentHubCookie,
@@ -439,7 +437,7 @@ export function buildDefaultProductSettings(magpieUrl?: string): {
       defaultHarnessMode: 'pi-sovereign',
       defaultExecutionPlane: 'hybrid-auto',
       upstreamBaseUrl: defaultUpstreamBaseUrl,
-      upstreamApiKey: stripCredentialCrLf(process.env.MAGPIE_API_KEY ?? ''),
+      upstreamApiKey: extractValidProfileOrigin(defaultUpstreamBaseUrl) ? stripCredentialCrLf(process.env.MAGPIE_API_KEY ?? '') : '',
       agentHubBaseUrl: defaultAgentHubBaseUrl,
       agentHubToken: stripCredentialCrLf(process.env.OSMAT_AGENTHUB_TOKEN || process.env.AGENTHUB_TOKEN || ''),
       agentHubCookie: '',
@@ -462,19 +460,19 @@ export function computeAgentHubAuthFingerprint(agentHubToken: string, agentHubCo
 
 export function toPublicProductSettings(settings: ProductSettings): PublicProductSettings {
   const { upstreamApiKey, modelProfiles, activeModelProfileId, agentHubToken, agentHubCookie, agentHubCfClientSecret, ...rest } = settings;
-  const normalizedProfiles = normalizeStoredProfiles(modelProfiles, activeModelProfileId, {
-    upstreamBaseUrl: settings.upstreamBaseUrl,
-    upstreamApiKey: settings.upstreamApiKey,
-    defaultModelId: settings.defaultModelId,
+  const unified = resolveUnifiedEndpointAndProfiles(modelProfiles, activeModelProfileId, {
+    upstreamBaseUrl: settings.upstreamBaseUrl, upstreamApiKey, defaultModelId: settings.defaultModelId,
   });
   return {
     ...rest,
+    upstreamBaseUrl: unified.upstreamBaseUrl,
+    defaultModelId: unified.defaultModelId,
     sidebarPages: [...rest.sidebarPages],
     upstreamApiKey: '',
-    hasUpstreamApiKey: upstreamApiKey.trim().length > 0,
-    upstreamApiKeyMasked: maskSecretKey(upstreamApiKey),
-    modelProfiles: toPublicModelProfiles(normalizedProfiles.modelProfiles, maskSecretKey),
-    activeModelProfileId: normalizedProfiles.activeModelProfileId,
+    hasUpstreamApiKey: unified.upstreamApiKey.trim().length > 0,
+    upstreamApiKeyMasked: maskSecretKey(unified.upstreamApiKey),
+    modelProfiles: toPublicModelProfiles(unified.modelProfiles, maskSecretKey),
+    activeModelProfileId: unified.activeModelProfileId,
     agentHubToken: '',
     agentHubCookie: '',
     agentHubCfClientSecret: '',
@@ -526,28 +524,29 @@ export function applyOriginSafeSettingsPatch(
       sanitizedPatch.defaultModelId = '';
     }
   } else if (typeof patch.upstreamBaseUrl === 'string') {
-    const prevOrigin = extractNormalizedOrigin(current.upstreamBaseUrl || defaults.defaultUpstreamBaseUrl);
-    const nextUrl = stripCredentialCrLf(patch.upstreamBaseUrl);
-    const nextOrigin = extractNormalizedOrigin(nextUrl || defaults.defaultUpstreamBaseUrl);
+    const prevOrigin = extractValidProfileOrigin(current.upstreamBaseUrl || defaults.defaultUpstreamBaseUrl);
+    const nextOrigin = extractValidProfileOrigin(stripCredentialCrLf(patch.upstreamBaseUrl));
     const hasExplicitKey = typeof patch.upstreamApiKey === 'string' && stripCredentialCrLf(patch.upstreamApiKey).length > 0;
-    if (prevOrigin !== nextOrigin && !hasExplicitKey) {
+    if (!nextOrigin || (prevOrigin !== nextOrigin && !hasExplicitKey)) {
       sanitizedPatch.upstreamApiKey = '';
     }
   }
 
   if (!hasProfileUpdate && (typeof patch.upstreamBaseUrl === 'string' || typeof patch.upstreamApiKey === 'string' || typeof patch.defaultModelId === 'string')) {
-    const nextEndpoint = {
-      upstreamBaseUrl: typeof sanitizedPatch.upstreamBaseUrl === 'string' ? stripCredentialCrLf(sanitizedPatch.upstreamBaseUrl) : current.upstreamBaseUrl,
-      upstreamApiKey: typeof sanitizedPatch.upstreamApiKey === 'string' ? stripCredentialCrLf(sanitizedPatch.upstreamApiKey) : current.upstreamApiKey,
-      defaultModelId: typeof sanitizedPatch.defaultModelId === 'string' ? stripCredentialCrLf(sanitizedPatch.defaultModelId) : current.defaultModelId,
-    };
     const synced = syncLegacySingleEndpointIntoProfiles(
       currentProfiles.modelProfiles,
       currentProfiles.activeModelProfileId,
-      nextEndpoint,
+      {
+        upstreamBaseUrl: typeof sanitizedPatch.upstreamBaseUrl === 'string' ? stripCredentialCrLf(sanitizedPatch.upstreamBaseUrl) : current.upstreamBaseUrl,
+        upstreamApiKey: typeof sanitizedPatch.upstreamApiKey === 'string' ? stripCredentialCrLf(sanitizedPatch.upstreamApiKey) : current.upstreamApiKey,
+        defaultModelId: typeof sanitizedPatch.defaultModelId === 'string' ? stripCredentialCrLf(sanitizedPatch.defaultModelId) : current.defaultModelId,
+      },
     );
     sanitizedPatch.modelProfiles = synced.modelProfiles;
     sanitizedPatch.activeModelProfileId = synced.activeModelProfileId;
+    sanitizedPatch.upstreamBaseUrl = synced.upstreamBaseUrl;
+    sanitizedPatch.upstreamApiKey = synced.upstreamApiKey;
+    sanitizedPatch.defaultModelId = synced.defaultModelId;
   }
 
   if (typeof patch.agentHubBaseUrl === 'string') {

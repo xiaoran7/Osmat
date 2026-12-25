@@ -16,7 +16,14 @@ import {
   syncLegacySingleEndpointIntoProfiles,
   type StoredModelProviderProfile,
 } from '../src/model-provider-profiles.js';
-import { extractNormalizedOrigin, maskSecretKey } from '../src/product-store-helpers.js';
+import {
+  applyOriginSafeSettingsPatch,
+  buildDefaultProductSettings,
+  extractNormalizedOrigin,
+  maskSecretKey,
+  normalizeProductSettings,
+  toPublicProductSettings,
+} from '../src/product-store-helpers.js';
 
 describe('Server model provider profiles persistence, migration & probe', () => {
   const dirs: string[] = [];
@@ -498,5 +505,78 @@ describe('Server model provider profiles persistence, migration & probe', () => 
         hasSameOrigin: hasSameUrlOrigin,
       }),
     ).toBe('synth-valid-7777');
+  });
+
+  it('keeps top-level and active profile credentials unified across legacy save, load/migration, and valid defaults', () => {
+    const emptyDefaults = buildDefaultProductSettings('');
+    const defaultsArg = {
+      defaultUpstreamBaseUrl: emptyDefaults.defaultUpstreamBaseUrl,
+      defaultAgentHubBaseUrl: emptyDefaults.defaultAgentHubBaseUrl,
+    };
+
+    // 1. Legacy load/migration with missing or invalid baseUrl clears BOTH top-level and active profile keys
+    for (const badUrl of ['', 'not-a-url', 'ftp://bad.example.test']) {
+      const migrated = normalizeProductSettings(emptyDefaults.defaultSettings, {
+        upstreamBaseUrl: badUrl,
+        upstreamApiKey: 'synth-legacy-orphan-key',
+        defaultModelId: 'gpt-4o',
+      });
+      expect(migrated.upstreamApiKey).toBe('');
+      const active = migrated.modelProfiles?.find((p) => p.id === migrated.activeModelProfileId);
+      expect(active?.apiKey ?? '').toBe('');
+      const pub = toPublicProductSettings(migrated);
+      expect(pub.hasUpstreamApiKey).toBe(false);
+      expect(pub.upstreamApiKeyMasked).toBe('');
+      expect(pub.modelProfiles.find((p) => p.id === pub.activeModelProfileId)?.hasApiKey ?? false).toBe(false);
+    }
+
+    // 2. Legacy single-endpoint save via applyOriginSafeSettingsPatch rejects invalid/missing origin uniformly
+    const orphanOnlySave = applyOriginSafeSettingsPatch(
+      emptyDefaults.defaultSettings,
+      { upstreamApiKey: 'synth-orphan-only' },
+      defaultsArg,
+    );
+    expect(orphanOnlySave.upstreamApiKey).toBe('');
+    expect(orphanOnlySave.modelProfiles).toEqual([]);
+
+    const badUrlSave = applyOriginSafeSettingsPatch(
+      emptyDefaults.defaultSettings,
+      { upstreamBaseUrl: 'not-a-url', upstreamApiKey: 'synth-bad-url-key', defaultModelId: 'm1' },
+      defaultsArg,
+    );
+    expect(badUrlSave.upstreamApiKey).toBe('');
+    expect(badUrlSave.modelProfiles?.find((p) => p.id === badUrlSave.activeModelProfileId)?.apiKey).toBe('');
+
+    // 3. Valid default/legacy endpoint preserves BOTH top-level and active profile credentials, and clears both if URL becomes invalid
+    const validDefaults = buildDefaultProductSettings('http://127.0.0.1:3425');
+    const validMigrated = normalizeProductSettings(validDefaults.defaultSettings, {
+      upstreamApiKey: 'synth-valid-default-key',
+      defaultModelId: 'local-model',
+    });
+    expect(validMigrated.upstreamBaseUrl).toBe('http://127.0.0.1:3425');
+    expect(validMigrated.upstreamApiKey).toBe('synth-valid-default-key');
+    expect(validMigrated.modelProfiles?.find((p) => p.id === validMigrated.activeModelProfileId)?.apiKey).toBe(
+      'synth-valid-default-key',
+    );
+
+    const sameOriginPathUpdate = applyOriginSafeSettingsPatch(
+      validMigrated,
+      { upstreamBaseUrl: 'http://127.0.0.1:3425/v1', defaultModelId: 'local-model-v2' },
+      { defaultUpstreamBaseUrl: validDefaults.defaultUpstreamBaseUrl, defaultAgentHubBaseUrl: '' },
+    );
+    expect(sameOriginPathUpdate.upstreamApiKey).toBe('synth-valid-default-key');
+    expect(
+      sameOriginPathUpdate.modelProfiles?.find((p) => p.id === sameOriginPathUpdate.activeModelProfileId)?.apiKey,
+    ).toBe('synth-valid-default-key');
+
+    const clearedToEmptyUrl = applyOriginSafeSettingsPatch(
+      sameOriginPathUpdate,
+      { upstreamBaseUrl: '', upstreamApiKey: 'synth-must-not-stick' },
+      { defaultUpstreamBaseUrl: validDefaults.defaultUpstreamBaseUrl, defaultAgentHubBaseUrl: '' },
+    );
+    expect(clearedToEmptyUrl.upstreamApiKey).toBe('');
+    expect(
+      clearedToEmptyUrl.modelProfiles?.find((p) => p.id === clearedToEmptyUrl.activeModelProfileId)?.apiKey ?? '',
+    ).toBe('');
   });
 });

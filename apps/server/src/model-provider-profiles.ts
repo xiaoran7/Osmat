@@ -261,28 +261,69 @@ export function mergeModelProfilesPatch(params: {
   return next;
 }
 
+export interface UnifiedEndpointProfiles {
+  modelProfiles: StoredModelProviderProfile[];
+  activeModelProfileId: string;
+  upstreamBaseUrl: string;
+  upstreamApiKey: string;
+  defaultModelId: string;
+}
+
+export function resolveUnifiedEndpointAndProfiles(
+  rawProfiles: unknown,
+  activeId: unknown,
+  fallback: { upstreamBaseUrl: string; upstreamApiKey: string; defaultModelId: string },
+): UnifiedEndpointProfiles {
+  const { modelProfiles, activeModelProfileId } = normalizeStoredProfiles(rawProfiles, activeId, fallback);
+  const active = modelProfiles.find((p) => p.id === activeModelProfileId) ?? null;
+  if (active) {
+    return {
+      modelProfiles,
+      activeModelProfileId,
+      upstreamBaseUrl: active.baseUrl,
+      upstreamApiKey: active.apiKey,
+      defaultModelId: active.defaultModelId,
+    };
+  }
+  const cleanBase = cleanLine(fallback.upstreamBaseUrl);
+  return {
+    modelProfiles,
+    activeModelProfileId,
+    upstreamBaseUrl: cleanBase,
+    upstreamApiKey: extractValidProfileOrigin(cleanBase) ? cleanLine(fallback.upstreamApiKey) : '',
+    defaultModelId: cleanLine(fallback.defaultModelId),
+  };
+}
+
 export function syncLegacySingleEndpointIntoProfiles(
   profiles: ReadonlyArray<StoredModelProviderProfile>,
   activeProfileId: string,
   nextEndpoint: { upstreamBaseUrl: string; upstreamApiKey: string; defaultModelId: string },
-): { modelProfiles: StoredModelProviderProfile[]; activeModelProfileId: string } {
+): UnifiedEndpointProfiles {
   const list = profiles.map((p) => ({ ...p }));
   if (list.length === 0) {
-    return normalizeStoredProfiles([], '', nextEndpoint);
+    return resolveUnifiedEndpointAndProfiles([], '', nextEndpoint);
   }
   const idx = list.findIndex((p) => p.id === activeProfileId);
   const targetIdx = idx >= 0 ? idx : 0;
   const target = list[targetIdx]!;
   const cleanBase = cleanLine(nextEndpoint.upstreamBaseUrl);
   const cleanKey = extractValidProfileOrigin(cleanBase) ? cleanLine(nextEndpoint.upstreamApiKey) : '';
+  const cleanModel = cleanLine(nextEndpoint.defaultModelId);
   list[targetIdx] = {
     ...target,
     baseUrl: cleanBase,
     apiKey: cleanKey,
-    defaultModelId: cleanLine(nextEndpoint.defaultModelId),
+    defaultModelId: cleanModel,
     updatedAt: new Date().toISOString(),
   };
-  return { modelProfiles: list, activeModelProfileId: target.id };
+  return {
+    modelProfiles: list,
+    activeModelProfileId: target.id,
+    upstreamBaseUrl: cleanBase,
+    upstreamApiKey: cleanKey,
+    defaultModelId: cleanModel,
+  };
 }
 
 export function toPublicModelProfiles(

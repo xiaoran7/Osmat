@@ -374,6 +374,45 @@ object GatewayModelProfiles {
             prevMagpieOrigin != nextMagpieOrigin
     }
 
+    data class UnifiedGatewayEndpoint(
+        val profiles: List<StoredModelProfile>,
+        val activeId: String,
+        val apiBaseUrl: String,
+        val apiKey: String,
+        val defaultModel: String,
+    )
+
+    fun normalizeUnifiedGatewayEndpoint(
+        rawProfiles: List<StoredModelProfile>,
+        activeId: String?,
+        fallbackBaseUrl: String,
+        fallbackApiKey: String,
+        fallbackModel: String,
+    ): UnifiedGatewayEndpoint {
+        val (profiles, resolvedActiveId) = normalizeProfiles(
+            rawProfiles, activeId, fallbackBaseUrl, fallbackApiKey, fallbackModel,
+        )
+        val active = profiles.firstOrNull { it.id == resolvedActiveId }
+        if (active != null) {
+            return UnifiedGatewayEndpoint(
+                profiles = profiles,
+                activeId = resolvedActiveId,
+                apiBaseUrl = active.baseUrl,
+                apiKey = active.apiKey,
+                defaultModel = active.defaultModelId,
+            )
+        }
+        val cleanBase = cleanLine(fallbackBaseUrl)
+        val cleanKey = if (hasValidOrigin(cleanBase)) cleanLine(fallbackApiKey) else ""
+        return UnifiedGatewayEndpoint(
+            profiles = profiles,
+            activeId = resolvedActiveId,
+            apiBaseUrl = cleanBase,
+            apiKey = cleanKey,
+            defaultModel = cleanLine(fallbackModel),
+        )
+    }
+
     internal fun applyProfileGatewaySave(
         current: SecureConfigStore.StandaloneGatewayConfig,
         modelProfiles: List<ModelProfilePatch>?,
@@ -403,5 +442,56 @@ object GatewayModelProfiles {
         else if (originChanged) putSecret(keyWireProtocol, defaultWireProtocol)
         putSecret(keyDefaultModel, res.activeDefaultModel.ifEmpty { defaultModelId })
         startInstruction?.let { putSecret(keyStartInstruction, it.take(4_000)) }
+    }
+
+    internal fun applyLegacyGatewaySave(
+        prevPrimaryBase: String,
+        existingKey: String,
+        existingDefaultModel: String,
+        existingProfiles: List<StoredModelProfile>,
+        existingActiveId: String,
+        apiBaseUrl: String?,
+        hasApiKeyParam: Boolean,
+        effKey: String?,
+        clearApiKey: Boolean,
+        wireProtocol: String?,
+        defaultModel: String?,
+        startInstruction: String?,
+        defaultWireProtocol: String,
+        defaultModelId: String,
+        putSecret: (String, String) -> Unit,
+        removeSecret: (String) -> Unit,
+        handleOriginChange: (String) -> Boolean,
+        keyProfiles: String,
+        keyActiveProfileId: String,
+        keyApiBaseUrl: String,
+        keyApiKey: String,
+        keyWireProtocol: String,
+        keyDefaultModel: String,
+        keyStartInstruction: String,
+    ) {
+        val originChanged = if (apiBaseUrl != null) handleOriginChange(apiBaseUrl.trim()) else false
+        if (wireProtocol != null) putSecret(keyWireProtocol, wireProtocol.trim().ifEmpty { defaultWireProtocol })
+        else if (originChanged) putSecret(keyWireProtocol, defaultWireProtocol)
+        startInstruction?.let { putSecret(keyStartInstruction, it.take(4_000)) }
+        if (apiBaseUrl != null || hasApiKeyParam || defaultModel != null || clearApiKey) {
+            val nextBase = apiBaseUrl?.trim() ?: prevPrimaryBase
+            val nextModel = defaultModel?.trim()?.ifEmpty { defaultModelId } ?: existingDefaultModel
+            val candidateKey = when {
+                clearApiKey || !hasValidOrigin(nextBase) -> ""
+                !effKey.isNullOrBlank() -> effKey.trim()
+                originChanged -> ""
+                else -> existingKey
+            }
+            val (synced, activeId) = syncLegacyEndpointIntoProfiles(
+                existingProfiles, existingActiveId, nextBase, candidateKey, nextModel,
+            )
+            val unified = normalizeUnifiedGatewayEndpoint(synced, activeId, nextBase, candidateKey, nextModel)
+            if (apiBaseUrl != null) putSecret(keyApiBaseUrl, unified.apiBaseUrl)
+            if (unified.apiKey.isBlank()) removeSecret(keyApiKey) else putSecret(keyApiKey, unified.apiKey)
+            if (defaultModel != null) putSecret(keyDefaultModel, unified.defaultModel.ifEmpty { defaultModelId })
+            putSecret(keyProfiles, encodeStoredProfiles(unified.profiles))
+            putSecret(keyActiveProfileId, unified.activeId)
+        }
     }
 }
