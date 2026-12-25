@@ -20,6 +20,8 @@ export interface UnifiedDiffViewerProps {
   compact?: boolean;
 }
 
+const DIFF_EXPAND_STEP = 200;
+
 export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
   lines,
   patch,
@@ -28,7 +30,8 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
   showCopy = false,
   compact = false,
 }: UnifiedDiffViewerProps) {
-  const [expandedAll, setExpandedAll] = useState(false);
+  const initialVisible = Math.max(1, maxInitialLines);
+  const [visibleCount, setVisibleCount] = useState(initialVisible);
   const [copied, setCopied] = useState(false);
   const copyCtrlRef = useRef<ReturnType<typeof createCopyFeedbackController> | null>(null);
   useEffect(() => {
@@ -39,11 +42,16 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
       if (copyCtrlRef.current === ctrl) copyCtrlRef.current = null;
     };
   }, []);
+  useEffect(() => {
+    setVisibleCount(initialVisible);
+  }, [lines, initialVisible]);
 
-  const visibleLines = expandedAll || lines.length <= maxInitialLines
-    ? lines
-    : lines.slice(0, maxInitialLines);
+  const effectiveVisible = Math.min(lines.length, Math.max(initialVisible, visibleCount));
+  const visibleLines = effectiveVisible >= lines.length ? lines : lines.slice(0, effectiveVisible);
   const hiddenCount = Math.max(0, lines.length - visibleLines.length);
+  const canCollapse = lines.length > initialVisible && visibleLines.length > initialVisible;
+  const nextStep = Math.min(DIFF_EXPAND_STEP, hiddenCount);
+  const hasMultipleBatches = hiddenCount > DIFF_EXPAND_STEP;
   const hasLineNums = visibleLines.some((l) => l.oldLine !== undefined || l.newLine !== undefined);
 
   const handleCopy = () => {
@@ -81,19 +89,51 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
             <span className="ah-diff-code">{line.text || ' '}</span>
           </div>
         ))}
-        {hiddenCount > 0 ? (
+        {hiddenCount > 0 || canCollapse ? (
           <div className="ah-diff-more-row">
-            <button
-              type="button"
-              className="ah-mini-copy-btn"
-              onClick={() => setExpandedAll(true)}
-            >
-              <span>
-                {isEn
-                  ? `Show remaining ${hiddenCount} lines`
-                  : `展开剩余 ${hiddenCount} 行`}
-              </span>
-            </button>
+            {hiddenCount > 0 ? (
+              <button
+                type="button"
+                className="ah-mini-copy-btn"
+                onClick={() =>
+                  setVisibleCount((prev) =>
+                    Math.min(lines.length, Math.max(initialVisible, prev) + DIFF_EXPAND_STEP),
+                  )
+                }
+              >
+                <span>
+                  {hasMultipleBatches
+                    ? (isEn
+                        ? `Show next ${nextStep} lines (${hiddenCount} left)`
+                        : `展开下 ${nextStep} 行（剩余 ${hiddenCount} 行）`)
+                    : (isEn
+                        ? `Show remaining ${hiddenCount} lines`
+                        : `展开剩余 ${hiddenCount} 行`)}
+                </span>
+              </button>
+            ) : null}
+            {hasMultipleBatches ? (
+              <button
+                type="button"
+                className="ah-mini-copy-btn"
+                onClick={() => setVisibleCount(lines.length)}
+              >
+                <span>
+                  {isEn ? `Show all ${lines.length} lines` : `展开全部 ${lines.length} 行`}
+                </span>
+              </button>
+            ) : null}
+            {canCollapse ? (
+              <button
+                type="button"
+                className="ah-mini-copy-btn"
+                onClick={() => setVisibleCount(initialVisible)}
+              >
+                <span>
+                  {isEn ? `Collapse to ${initialVisible} lines` : `收起至前 ${initialVisible} 行`}
+                </span>
+              </button>
+            ) : null}
           </div>
         ) : null}
       </ScrollableCodeRegion>

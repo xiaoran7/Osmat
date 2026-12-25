@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
+import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
 import {
   buildCleanRunnerWorkspaces,
   resolveEffectiveRemoteAgent,
@@ -74,6 +75,11 @@ export function ComposerRemoteTargetPicker({
       return (a.deviceName || a.id).localeCompare(b.deviceName || b.id);
     });
   }, [agentHub?.runners]);
+
+  const runnerLabelById = useMemo(
+    () => buildDeviceDisplayLabelMap(allRunners.map((r) => ({ id: r.id, name: r.deviceName }))),
+    [allRunners],
+  );
 
   const [pickedRunnerId, setPickedRunnerId] = useState<string>(
     () => currentTarget?.runnerId || allRunners[0]?.id || '',
@@ -194,7 +200,7 @@ export function ComposerRemoteTargetPicker({
     );
   }
 
-  const runnerName = activeRunner.deviceName || activeRunner.id;
+  const runnerName = runnerLabelById.get(activeRunner.id) ?? (activeRunner.deviceName || activeRunner.id);
 
   const handleSelectDevice = (runner: RemoteRunnerInfo) => {
     setPickedRunnerId(runner.id);
@@ -251,7 +257,7 @@ export function ComposerRemoteTargetPicker({
               onClick={() => handleSelectDevice(runner)}
             >
               <span className={`remote-status-dot ${runner.online ? 'online' : ''}`} />
-              <span>{runner.deviceName || runner.id}</span>
+              <span>{runnerLabelById.get(runner.id) ?? (runner.deviceName || runner.id)}</span>
               {active ? <IconCheck size={13} /> : null}
               {!runner.online ? (
                 <span className="composer-remote-chip-state">{isEn ? 'Offline' : '离线'}</span>
@@ -448,6 +454,10 @@ export function ComposerRemoteAgentPopover({
   });
   const devices = [...runners].sort((left, right) =>
     Number(Boolean(right.localDirect)) - Number(Boolean(left.localDirect)) || Number(right.online) - Number(left.online));
+  const runnerLabelById = useMemo(
+    () => buildDeviceDisplayLabelMap(devices.map((r) => ({ id: r.id, name: r.deviceName }))),
+    [devices],
+  );
   const runnerGroups = devices.flatMap((runner) => {
     const choices = resolveRunnerRemoteAgents(runner, { excludeOsmat: desktop && runner.localDirect, includeUnavailable: true });
     if (!choices.length && runner.localDirect) return [];
@@ -493,14 +503,15 @@ export function ComposerRemoteAgentPopover({
           ) : null}
           {populatedRunners.map(({ runner, choices, offline }) => {
             const labelId = `${listboxId}-grp-${runner.id}`;
+            const runnerLabel = runnerLabelById.get(runner.id) ?? (runner.deviceName || runner.id);
             return (
               <div
                 key={runner.id}
                 role="group"
                 aria-labelledby={!runner.localDirect ? labelId : undefined}
-                aria-label={runner.localDirect ? (runner.deviceName || runner.id) : undefined}
+                aria-label={runner.localDirect ? runnerLabel : undefined}
               >
-                {!runner.localDirect ? <div id={labelId} className="composer-tier-section-label" role="presentation">{runner.deviceName || runner.id}</div> : null}
+                {!runner.localDirect ? <div id={labelId} className="composer-tier-section-label" role="presentation">{runnerLabel}</div> : null}
                 {choices.map(choice => option(choice.id, choice.label, offline ?? unavailableReason(choice, isEn),
                   () => onSelectRemote(runner, choice), runner.id))}
               </div>
@@ -510,7 +521,11 @@ export function ComposerRemoteAgentPopover({
       ) : null}
       {emptyRunners.map(({ runner, offline }) => (
         <div key={`empty-${runner.id}`} className="composer-tier-list">
-          {!runner.localDirect ? <div className="composer-tier-section-label">{runner.deviceName || runner.id}</div> : null}
+          {!runner.localDirect ? (
+            <div className="composer-tier-section-label">
+              {runnerLabelById.get(runner.id) ?? (runner.deviceName || runner.id)}
+            </div>
+          ) : null}
           <div className="composer-ctx-empty">{offline ?? (isEn ? 'No agents reported' : '尚未获取到 Agent 列表')}</div>
         </div>
       ))}

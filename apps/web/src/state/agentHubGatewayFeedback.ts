@@ -44,8 +44,8 @@ export function retainMissingSessions(current: SessionList, previous: SessionLis
     const fresh = byHub.get(hubKey(old)) ?? (old.providerSessionId && byNative.get(nativeKey(old)));
     if (!fresh) {
       sessions.push(offline ? {
-        ...old, online: false, controlConnected: false, desktopActive: false,
-        ...(isAnyLiveExecutionState(old.executionState) ? { executionState: 'idle', currentTurnId: null } : {}),
+        ...old, online: false, controlConnected: false, desktopActive: false, currentTurnId: null,
+        ...(isAnyLiveExecutionState(old.executionState) ? { executionState: 'idle' } : {}),
       } : old);
       continue;
     }
