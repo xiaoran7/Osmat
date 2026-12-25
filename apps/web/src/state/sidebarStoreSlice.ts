@@ -1,0 +1,261 @@
+/**
+ * Narrow sidebar store slice adapter (`sidebarStoreSlice.ts`).
+ * Decouples `SidebarAgentHubPanel` from monolithic `OsmatProductStore` and `AgentHubGlobalStore`
+ * references so high-frequency streaming updates (`activeItems`, `activeContext`, `streamingRun.assistantText`)
+ * do not invalidate memoized sidebar props.
+ * Author: Tanner
+ */
+import { useMemo, useRef } from 'react';
+import type { PersistentChatSession } from '@osmat/protocol';
+import type { RemoteRunnerInfo, RemoteSessionInfo } from '../lib/agenthubRemoteClient';
+import type { ActiveRemoteTarget, AgentHubGlobalStore, GlobalRemoteApproval } from './useAgentHubStore';
+import type { ConnectionRuntimeMode, OsmatProductStore, PendingRuntimeApproval, SessionFilterKind } from '../types/product';
+
+const EMPTY_SESSIONS: readonly PersistentChatSession[] = [];
+const EMPTY_REMOTE_RUNNERS: readonly RemoteRunnerInfo[] = [];
+const EMPTY_REMOTE_SESSIONS: readonly RemoteSessionInfo[] = [];
+const EMPTY_APPROVALS: PendingRuntimeApproval[] = [];
+const EMPTY_REMOTE_APPROVALS: readonly GlobalRemoteApproval[] = [];
+const NOOP = () => {};
+const ASYNC_NOOP = async () => {};
+const ASYNC_NULL = async () => null;
+const ASYNC_FALSE = async () => false;
+const ZERO_PENDING = () => 0;
+
+export interface SidebarProductSlice {
+  sessions: readonly PersistentChatSession[];
+  sessionsUnavailable?: boolean;
+  activeSessionId: string;
+  sessionFilter: SessionFilterKind;
+  sessionSearchQuery: string;
+  connectionMode: ConnectionRuntimeMode;
+  streamingSessionId?: string;
+  pendingApproval: PendingRuntimeApproval | null;
+  pendingApprovals: PendingRuntimeApproval[];
+  searchJumpEntryId?: string;
+  hasJumpToSessionEntry: boolean;
+  setSessionSearchQuery: (query: string) => void;
+  setSessionFilter: (filter: SessionFilterKind) => void;
+  selectSession: (id: string) => void;
+  setDrawerOpen: (open: boolean) => void;
+  pushToast: (message: string, actionLabel?: string, onAction?: () => void) => void;
+  archiveSession: (id: string, archived?: boolean, fromMirror?: boolean) => Promise<boolean>;
+  renameSession: (id: string, title: string) => Promise<void>;
+  togglePinSession: (id: string) => Promise<void>;
+  exportSessionMarkdown: (sessionId: string) => Promise<void>;
+  deleteSession: (id: string) => Promise<void>;
+  refreshBootstrap: () => Promise<void>;
+  jumpToSessionEntry: (sessionId: string, entryId?: string, query?: string) => Promise<void>;
+}
+
+export interface SidebarAgentHubSlice {
+  loading: boolean;
+  hydratingRunnerIds?: ReadonlySet<string>;
+  error: string;
+  runners: readonly RemoteRunnerInfo[];
+  onlineRunnerCount: number;
+  sessions: readonly RemoteSessionInfo[];
+  activeTarget: ActiveRemoteTarget | null;
+  activeSessionProviderId?: string;
+  activeSessionAgent?: string;
+  hasActiveRetry: boolean;
+  allPendingApprovals: readonly GlobalRemoteApproval[];
+  pendingCountForSession: (runnerId: string, hubSessionId: string) => number;
+  warmRemoteSession: (runnerId: string, hubSessionId: string) => void;
+  selectRemoteSession: (runnerId: string, hubSessionId: string) => void;
+  resumeCandidate: AgentHubGlobalStore['resumeCandidate'];
+  clearRemoteTarget: () => void;
+}
+
+export function extractSidebarProductSlice(store: OsmatProductStore): SidebarProductSlice {
+  return {
+    sessions: store.sessions ?? EMPTY_SESSIONS,
+    sessionsUnavailable: store.sessionsUnavailable,
+    activeSessionId: store.activeSessionId ?? '',
+    sessionFilter: store.sessionFilter ?? 'all',
+    sessionSearchQuery: store.sessionSearchQuery ?? '',
+    connectionMode: store.connectionMode ?? 'browser-local',
+    streamingSessionId: store.streamingRun?.sessionId,
+    pendingApproval: store.pendingApproval ?? null,
+    pendingApprovals: store.pendingApprovals ?? EMPTY_APPROVALS,
+    searchJumpEntryId: store.searchJumpTarget?.entryId,
+    hasJumpToSessionEntry: typeof store.jumpToSessionEntry === 'function',
+    setSessionSearchQuery: store.setSessionSearchQuery ?? NOOP,
+    setSessionFilter: store.setSessionFilter ?? NOOP,
+    selectSession: store.selectSession ?? NOOP,
+    setDrawerOpen: store.setDrawerOpen ?? NOOP,
+    pushToast: store.pushToast ?? NOOP,
+    archiveSession: store.archiveSession ?? ASYNC_FALSE,
+    renameSession: store.renameSession ?? ASYNC_NOOP,
+    togglePinSession: store.togglePinSession ?? ASYNC_NOOP,
+    exportSessionMarkdown: store.exportSessionMarkdown ?? ASYNC_NOOP,
+    deleteSession: store.deleteSession ?? ASYNC_NOOP,
+    refreshBootstrap: store.refreshBootstrap ?? ASYNC_NOOP,
+    jumpToSessionEntry: store.jumpToSessionEntry ?? (async (id: string) => { store.selectSession?.(id); }),
+  };
+}
+
+export function extractSidebarAgentHubSlice(agentHub: AgentHubGlobalStore): SidebarAgentHubSlice {
+  return {
+    loading: Boolean(agentHub.loading),
+    hydratingRunnerIds: agentHub.hydratingRunnerIds,
+    error: agentHub.error ?? '',
+    runners: agentHub.runners ?? EMPTY_REMOTE_RUNNERS,
+    onlineRunnerCount: agentHub.onlineRunners?.length ?? 0,
+    sessions: agentHub.sessions ?? EMPTY_REMOTE_SESSIONS,
+    activeTarget: agentHub.activeTarget ?? null,
+    activeSessionProviderId: agentHub.activeSession?.providerSessionId,
+    activeSessionAgent: agentHub.activeSession?.agent,
+    hasActiveRetry: agentHub.activeRetry?.sinceMs !== undefined,
+    allPendingApprovals: agentHub.allPendingApprovals ?? EMPTY_REMOTE_APPROVALS,
+    pendingCountForSession: agentHub.pendingCountForSession ?? ZERO_PENDING,
+    warmRemoteSession: agentHub.warmRemoteSession ?? NOOP,
+    selectRemoteSession: agentHub.selectRemoteSession ?? NOOP,
+    resumeCandidate: agentHub.resumeCandidate ?? ASYNC_NULL,
+    clearRemoteTarget: agentHub.clearRemoteTarget ?? NOOP,
+  };
+}
+
+export function useSidebarStoreSlice(
+  store: OsmatProductStore,
+  agentHub: AgentHubGlobalStore,
+): { productSlice: SidebarProductSlice; agentHubSlice: SidebarAgentHubSlice } {
+  const storeRef = useRef(store);
+  storeRef.current = store;
+  const agentHubRef = useRef(agentHub);
+  agentHubRef.current = agentHub;
+
+  const productActions = useMemo(
+    () => ({
+      setSessionSearchQuery: (query: string) => storeRef.current.setSessionSearchQuery?.(query),
+      setSessionFilter: (filter: SessionFilterKind) => storeRef.current.setSessionFilter?.(filter),
+      selectSession: (id: string) => storeRef.current.selectSession?.(id),
+      setDrawerOpen: (open: boolean) => storeRef.current.setDrawerOpen?.(open),
+      pushToast: (message: string, actionLabel?: string, onAction?: () => void) =>
+        storeRef.current.pushToast?.(message, actionLabel, onAction),
+      archiveSession: (id: string, archived?: boolean, fromMirror?: boolean) =>
+        storeRef.current.archiveSession ? storeRef.current.archiveSession(id, archived, fromMirror) : Promise.resolve(false),
+      renameSession: (id: string, title: string) =>
+        storeRef.current.renameSession ? storeRef.current.renameSession(id, title) : Promise.resolve(),
+      togglePinSession: (id: string) =>
+        storeRef.current.togglePinSession ? storeRef.current.togglePinSession(id) : Promise.resolve(),
+      exportSessionMarkdown: (sessionId: string) =>
+        storeRef.current.exportSessionMarkdown ? storeRef.current.exportSessionMarkdown(sessionId) : Promise.resolve(),
+      deleteSession: (id: string) =>
+        storeRef.current.deleteSession ? storeRef.current.deleteSession(id) : Promise.resolve(),
+      refreshBootstrap: () =>
+        storeRef.current.refreshBootstrap ? storeRef.current.refreshBootstrap() : Promise.resolve(),
+      jumpToSessionEntry: (sessionId: string, entryId?: string, query?: string) =>
+        storeRef.current.jumpToSessionEntry
+          ? storeRef.current.jumpToSessionEntry(sessionId, entryId, query)
+          : (storeRef.current.selectSession?.(sessionId), Promise.resolve()),
+    }),
+    [],
+  );
+
+  const hubActions = useMemo(
+    () => ({
+      warmRemoteSession: (runnerId: string, hubSessionId: string) =>
+        agentHubRef.current.warmRemoteSession?.(runnerId, hubSessionId),
+      selectRemoteSession: (runnerId: string, hubSessionId: string) =>
+        agentHubRef.current.selectRemoteSession?.(runnerId, hubSessionId),
+      resumeCandidate: ((...args: Parameters<AgentHubGlobalStore['resumeCandidate']>) =>
+        agentHubRef.current.resumeCandidate
+          ? agentHubRef.current.resumeCandidate(...args)
+          : Promise.resolve(null)) as AgentHubGlobalStore['resumeCandidate'],
+      clearRemoteTarget: () => agentHubRef.current.clearRemoteTarget?.(),
+    }),
+    [],
+  );
+
+  const sessions = store.sessions ?? EMPTY_SESSIONS;
+  const sessionsUnavailable = store.sessionsUnavailable;
+  const activeSessionId = store.activeSessionId ?? '';
+  const sessionFilter = store.sessionFilter ?? 'all';
+  const sessionSearchQuery = store.sessionSearchQuery ?? '';
+  const connectionMode = store.connectionMode ?? 'browser-local';
+  const streamingSessionId = store.streamingRun?.sessionId;
+  const pendingApproval = store.pendingApproval ?? null;
+  const pendingApprovals = store.pendingApprovals ?? EMPTY_APPROVALS;
+  const searchJumpEntryId = store.searchJumpTarget?.entryId;
+  const hasJumpToSessionEntry = typeof store.jumpToSessionEntry === 'function';
+
+  const productSlice = useMemo<SidebarProductSlice>(
+    () => ({
+      sessions,
+      sessionsUnavailable,
+      activeSessionId,
+      sessionFilter,
+      sessionSearchQuery,
+      connectionMode,
+      streamingSessionId,
+      pendingApproval,
+      pendingApprovals,
+      searchJumpEntryId,
+      hasJumpToSessionEntry,
+      ...productActions,
+    }),
+    [
+      sessions,
+      sessionsUnavailable,
+      activeSessionId,
+      sessionFilter,
+      sessionSearchQuery,
+      connectionMode,
+      streamingSessionId,
+      pendingApproval,
+      pendingApprovals,
+      searchJumpEntryId,
+      hasJumpToSessionEntry,
+      productActions,
+    ],
+  );
+
+  const loading = Boolean(agentHub.loading);
+  const hydratingRunnerIds = agentHub.hydratingRunnerIds;
+  const error = agentHub.error ?? '';
+  const runners = agentHub.runners ?? EMPTY_REMOTE_RUNNERS;
+  const onlineRunnerCount = agentHub.onlineRunners?.length ?? 0;
+  const remoteSessions = agentHub.sessions ?? EMPTY_REMOTE_SESSIONS;
+  const activeTarget = agentHub.activeTarget ?? null;
+  const activeSessionProviderId = agentHub.activeSession?.providerSessionId;
+  const activeSessionAgent = agentHub.activeSession?.agent;
+  const hasActiveRetry = agentHub.activeRetry?.sinceMs !== undefined;
+  const allPendingApprovals = agentHub.allPendingApprovals ?? EMPTY_REMOTE_APPROVALS;
+  const pendingCountForSession = agentHub.pendingCountForSession ?? ZERO_PENDING;
+
+  const agentHubSlice = useMemo<SidebarAgentHubSlice>(
+    () => ({
+      loading,
+      hydratingRunnerIds,
+      error,
+      runners,
+      onlineRunnerCount,
+      sessions: remoteSessions,
+      activeTarget,
+      activeSessionProviderId,
+      activeSessionAgent,
+      hasActiveRetry,
+      allPendingApprovals,
+      pendingCountForSession,
+      ...hubActions,
+    }),
+    [
+      loading,
+      hydratingRunnerIds,
+      error,
+      runners,
+      onlineRunnerCount,
+      remoteSessions,
+      activeTarget,
+      activeSessionProviderId,
+      activeSessionAgent,
+      hasActiveRetry,
+      allPendingApprovals,
+      pendingCountForSession,
+      hubActions,
+    ],
+  );
+
+  return { productSlice, agentHubSlice };
+}

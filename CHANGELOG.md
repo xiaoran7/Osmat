@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 优化多工作站大列表侧边栏渲染性能（100–1000 会话）：抽离 `sidebarStoreSlice` 窄切片适配器并在 `OsmatRemoteSidebar` 缓存 `openLocal`/`openLocalEntry` 回调，避免活跃会话流式输出（`activeItems`/`activeContext`/`streamingRun` 文本增量）触发侧边栏面板与会话行无效重渲染；新增 `sidebarRowStability` 结构共享对账以保持 `SidebarSessionRow` 的 `React.memo` 命中（单会话变更复用 >= 99.8% 行引用）；新增零依赖滚动窗口化 Hook 与列表封装（`useSidebarWindowing` / `SidebarVirtualList`），超过 48 项时按视口 + 上下 8 行缓冲裁剪 DOM 并通过 `ResizeObserver` 缓存行高与锚点补偿，同步补充单测与 100–1000 会话基准验证。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
