@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { GlobalRemoteApproval, GlobalRemoteQuestion } from './agentHubFsm';
+import { approvalAttemptKey, type GlobalRemoteApproval, type GlobalRemoteQuestion } from './agentHubFsm';
 import type { PendingRuntimeApproval } from '../types/product';
 
 const APPROVAL_SETTLE_MS = 450;
 
 export function approvalKey(approval: GlobalRemoteApproval | PendingRuntimeApproval) {
   return 'runnerId' in approval
-    ? JSON.stringify([approval.runnerId, approval.hubSessionId, approval.approvalId])
+    ? approvalAttemptKey(approval.runnerId, approval)
     : JSON.stringify([approval.runId, approval.id]);
 }
 
