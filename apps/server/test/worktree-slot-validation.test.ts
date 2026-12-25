@@ -12,6 +12,7 @@ import type { WireStreamFn } from '@osmat/protocol';
 import { OsmatAcpServer } from '../src/acp-server.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 import { RepoArbiter, resolveCanonicalRepoIdentity } from '../src/repo-arbiter.js';
+import { tryLinkNodeModules } from '../src/worktree-git-helpers.js';
 import { WorktreeSlotManager } from '../src/worktree-slot-manager.js';
 
 const tempDirs: string[] = [];
@@ -521,6 +522,8 @@ describe('WorktreeSlotManager merge persistence and contained rmSync fallback', 
     closables.push(arbiter, mgr);
 
     const slot = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Locked Slot', ownerRunId: 'run-locked-wt' })).slot!;
+    expect(slot.linkedNodeModules).toBe(true);
+    expect(existsSync(join(slot.worktreePath, 'node_modules', 'sentinel'))).toBe(true);
     const sentinelFile = join(slot.worktreePath, 'uncommitted-sentinel.txt');
     writeFileSync(sentinelFile, 'must-not-be-deleted', 'utf8');
     git(['worktree', 'lock', '--reason', 'active external session', slot.worktreePath]);
@@ -545,5 +548,25 @@ describe('WorktreeSlotManager merge persistence and contained rmSync fallback', 
     expect(git(['branch', '--list', slot.branchName]).trim()).toBe('');
     expect(arbiter.getLease('run-locked-wt')).toBeNull();
     expect(mgr.getSlot(slot.slotId)?.status).toBe('removed');
+  });
+
+  it('links node_modules when lockfile differs only by CRLF vs LF line endings and skips when content diverges', () => {
+    const mainDir = makeTempDir('osmat-nm-crlf-main-');
+    const sameContentSlot = makeTempDir('osmat-nm-crlf-same-');
+    const divergedSlot = makeTempDir('osmat-nm-crlf-diff-');
+
+    mkdirSync(join(mainDir, 'node_modules'), { recursive: true });
+    writeFileSync(join(mainDir, 'node_modules', 'sentinel'), 'keep-main', 'utf8');
+    writeFileSync(join(mainDir, 'package-lock.json'), '{\n  "v": 1\n}\n', 'utf8');
+
+    // Windows core.autocrlf=true checks out CRLF in worktree while main repo may have LF
+    writeFileSync(join(sameContentSlot, 'package-lock.json'), '{\r\n  "v": 1\r\n}\r\n', 'utf8');
+    expect(tryLinkNodeModules(mainDir, sameContentSlot)).toBe(true);
+    expect(existsSync(join(sameContentSlot, 'node_modules', 'sentinel'))).toBe(true);
+
+    // Genuinely different lockfile content must still refuse to link
+    writeFileSync(join(divergedSlot, 'package-lock.json'), '{\r\n  "v": 2\r\n}\r\n', 'utf8');
+    expect(tryLinkNodeModules(mainDir, divergedSlot)).toBe(false);
+    expect(existsSync(join(divergedSlot, 'node_modules'))).toBe(false);
   });
 });

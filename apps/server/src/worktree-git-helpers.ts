@@ -60,10 +60,14 @@ export function execGit(cwd: string, args: string[], timeoutMs = 20_000): Promis
   });
 }
 
-export function sha256FileSafe(filePath: string): string | null {
+export function sha256FileSafe(filePath: string, opts?: { normalizeLineEndings?: boolean }): string | null {
   try {
     if (!existsSync(filePath) || !statSync(filePath).isFile()) return null;
-    return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+    const raw = readFileSync(filePath);
+    const content = opts?.normalizeLineEndings
+      ? raw.toString('utf8').replace(/\r\n/g, '\n')
+      : raw;
+    return createHash('sha256').update(content).digest('hex');
   } catch {
     return null;
   }
@@ -362,8 +366,8 @@ export function tryLinkNodeModules(mainRepoPath: string, worktreePath: string): 
   try {
     if (!statSync(mainNm).isDirectory()) return false;
     for (const lockName of ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock']) {
-      const mainHash = sha256FileSafe(join(mainRepoPath, lockName));
-      const slotHash = sha256FileSafe(join(worktreePath, lockName));
+      const mainHash = sha256FileSafe(join(mainRepoPath, lockName), { normalizeLineEndings: true });
+      const slotHash = sha256FileSafe(join(worktreePath, lockName), { normalizeLineEndings: true });
       if (mainHash && slotHash && mainHash !== slotHash) return false;
     }
     symlinkSync(mainNm, slotNm, process.platform === 'win32' ? 'junction' : 'dir');
