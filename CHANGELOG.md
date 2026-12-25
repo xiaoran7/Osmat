@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 新增模型服务商预设目录、多配置档案持久化与一键测试连接能力：新增 `apps/web/src/constants/modelProviderPresets.ts`（内置 OpenAI、Anthropic、Gemini、DeepSeek、OpenRouter、Ollama、LM Studio 与自定义 OpenAI 兼容接口的默认地址、密钥可选标记与中英提示）、`apps/server/src/model-provider-profiles.ts` 与 `apps/web/src/state/modelProviderProfiles.ts`（支持多配置档案保存、新建/编辑/复制/切换/删除，自动将既有单端点配置平滑迁移为初始激活配置且切换时互不覆盖凭据，服务端与本地持久化均对 API Key 掩码脱敏并保留同源保护）；新增 `apps/web/src/state/modelConnectionTest.ts` 与 `apps/web/src/components/ModelProviderProfileBar.tsx` 接入 `SettingsModelConfigSubView.tsx`，支持一键测试连通性与鉴权并展示毫秒级延迟与中英可操作诊断。
+
 - **多会话原生审批跟踪与中止推送修复**：将前端原生工具审批状态抽离至按 `sessionId` 索引的独立模块（`apps/web/src/state/nativeApprovalStore.ts`），并在其他会话流式输出时仍通过 `/v1/runs/active` 同步目标会话待审批项而不抢占现有 SSE 流；侧边栏审批卡片补齐多审批同时展示、`aria-busy`、提交中状态文案、失败行内告警（`role="alert"`）及按目标 `approvalId` 审批，并同步更新顶栏角标、会话等待态与输入框审批条；服务端 `ProductRunRegistry` 在 `abortRun` 与 `terminateRunWithError` 中改为先 `abort()` 再 `cancelPendingApproval()`，确保中止/替换/删除会话时可靠触发 `cancel_approval` 推送撤回移动端陈旧通知。
 - 修复草稿持久化外部写入与卸载未刷盘导致的草稿复活、重输丢失及切页丢字问题（`apps/web/src/utils/experienceContinuity.ts`、`apps/web/src/components/AgentHubComposerDock.tsx`、`apps/web/src/lib/platformCacheReset.ts`）：在 `experienceContinuity.ts` 维护模块级 `persistedDraftMirror` 与作用域修订号，在 `readSessionDraft`、`writeSessionDraft` 与 `migrateSessionDraft` 每次调用时同步镜像，监听跨标签页 `storage` 事件即时同步或失效镜像，并在登出/切工作区缓存清理时同步失效内存镜像；更新 `useDraftPersistence` 改为对比共享镜像（保持 180 ms 防抖且键入期零同步 `localStorage` 读），并在所有刷盘入口（卸载、切作用域、`pagehide`、`visibilitychange`、pre-release 与在途防抖）统一校验外部修订号与本地新编辑，移除 `AgentHubComposerDock` 中冗余的手工卸载 `useEffect`（保留 `draftHandoffRef.markMigrated` 安全交接），并补充行为回归测试 `apps/web/test/draft-persistence-cache-sync.test.ts`。
 
@@ -172,7 +174,6 @@
 
 - 新增本机定时任务：支持一次性、固定间隔和带时区的 5 字段 cron，可新建会话运行或续写指定会话，提供暂停、立即运行、超时停止和每个任务最近 20 次运行记录。任务保存在数据目录的 `schedules.json`；服务停止期间错过的多次触发合并为一次补跑，运行中断记为"已中断"。一次性任务会拒绝不存在的日期（如 2 月 30 日）。
 - 新增 `/v1/schedules` 接口、`schedule_manage` 工具和设置页"定时任务"面板。工具新建、修改、删除和立即运行任务前需用户确认（完全访问模式除外），定时运行使用 `auto` 权限策略（`omo-guarded` 会话使用 `strict`），且不能再新建或修改定时任务。工具只能把任务放在当前会话或当前工作区，传入其他会话、工作区或模型会被忽略。
-
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
 - 同步 `Osmat v2.10.9` 各端版本号（`#422`）：对齐工作区 `package.json`/`package-lock.json`、Tauri/Cargo、Android `versionCode`/`versionName` 与 `docs/00-INDEX.md`。

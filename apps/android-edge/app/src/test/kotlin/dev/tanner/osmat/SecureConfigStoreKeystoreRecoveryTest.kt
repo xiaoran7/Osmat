@@ -321,7 +321,7 @@ class SecureConfigStoreKeystoreRecoveryTest {
                 store.getSecret("gateway_api_key")
             }
             assertTrue("Reader must reach decrypt barrier", readEnteredDecrypt.await(5, TimeUnit.SECONDS))
-            val saved = store.saveGatewayConfig(apiKey = "sk-fresh-concurrent-123456")
+            val saved = store.saveGatewayConfig(apiBaseUrl = "https://gateway.example", apiKey = "sk-fresh-concurrent-123456")
             assertEquals("sk-fresh-concurrent-123456", saved.apiKey)
             allowDecryptToProceed.countDown()
 

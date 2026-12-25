@@ -248,6 +248,7 @@ export async function probeEndpointModels(params: {
   apiKey?: string;
   clearApiKey?: boolean;
   savedMaskedKey?: string;
+  profileId?: string;
   signal?: AbortSignal;
 }): Promise<{ ok: boolean; models: ModelDescriptor[]; error?: string; aborted?: boolean }> {
   const conn = getActiveConnectionInfo();
@@ -266,6 +267,7 @@ export async function probeEndpointModels(params: {
           ...(cleanBase ? { baseUrl: cleanBase } : {}),
           ...(cleanKey ? { apiKey: cleanKey } : {}),
           ...(params.clearApiKey ? { clearApiKey: true } : {}),
+          ...(params.profileId?.trim() ? { profileId: params.profileId.trim() } : {}),
         }),
       },
       10_000,

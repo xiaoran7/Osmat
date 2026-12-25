@@ -712,13 +712,19 @@ export class ProductStore {
     return this.skillSync.mutate(this.skillsRegistry, this.commitGlobalSkills, (list) => this.commitSkillList(list), { kind: 'delete', id });
   }
 
-  getSettings(): ProductSettings { return { ...this.settings, sidebarPages: [...this.settings.sidebarPages] }; }
+  getSettings(): ProductSettings {
+    return {
+      ...this.settings,
+      sidebarPages: [...this.settings.sidebarPages],
+      ...(this.settings.modelProfiles ? { modelProfiles: this.settings.modelProfiles.map((p) => ({ ...p })) } : {}),
+    };
+  }
 
   getPublicSettings(): PublicProductSettings {
     return toPublicProductSettings(this.settings);
   }
 
-  updateSettings(patch: Partial<ProductSettings>): ProductSettings {
+  updateSettings(patch: Parameters<typeof applyOriginSafeSettingsPatch>[1]): ProductSettings {
     this.settings = applyOriginSafeSettingsPatch(this.settings, patch, {
       defaultUpstreamBaseUrl: this.defaultUpstreamBaseUrl,
       defaultAgentHubBaseUrl: this.defaultAgentHubBaseUrl,
