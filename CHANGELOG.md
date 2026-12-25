@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 优化 AgentHub 远端流式转录折叠与进度渲染性能：抽离 `apps/web/src/lib/remoteFoldLineage.ts`（将 `agenthubRemoteFold.ts` 压降至 800 行红线以下），按 `hubSessionId` 经 `mergeMonotonicEvents` 维护增量 `coreEvents` 以保留 `@xiaoran7/agenthub-remote-core` 的 `AppendNode` 血缘快路径，使用 `WeakMap` 缓存缺失 `payload.type` 的事件归一化对象，仅对追加尾部事件更新元数据并按需重算失败与待审批/待提问列表（无变化复用原数组引用，在非前缀、`history/snapshot`、截断或非单调游标时安全回退全量重建）；将 `resolveActiveContextUsage`（`apps/web/src/state/agentHubHistory.ts`）改为尾部增量检测并在租户缓存重置时同步清理；在 `AgentHubMainStage.tsx` 通过 `stabilizeLiveProgressItems` 稳定纯文本流式增量下的 `liveProgressItems` 引用，避免 `memo(LiveTurnProgress)` 逐 token 无效重渲染，新增回归测试 `apps/web/test/remote-streaming-fold-perf.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
