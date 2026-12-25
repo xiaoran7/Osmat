@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复本地 Hub 启动/关闭竞态、运行时地址规范化与 Rust 发现端 UTF-8 越界崩溃（`apps/server/src/hub-lifecycle.ts`、`apps/server/src/index.ts`、`apps/desktop-win/crates/osmat-runner/src/discovery.rs`）：抽离 `createHubLifecycle`、`formatLocalHubRuntimeUrl` 与 `isMatchingEntryPath` 保持 `index.ts` 低于 800 行门禁；在 `server.listen()` 异步绑定期间调用 `shutdown()` 会等待绑定结束并关闭监听套接字，跳过 `local-hub-runtime.json` 写入与后续后台任务，已开始关闭后再次 `start()` 立即拒绝；规范化回环运行时 URL（`0.0.0.0` -> `127.0.0.1`、`::`/`[::]` -> `[::1]`、裸 IPv6 自动加方括号）并在 Windows 上对 CLI 入口路径做大小写不敏感比较；将 `parse_loopback_hub_endpoint` 的 `&trimmed[..7]` 改为 UTF-8 安全的 `trimmed.get(..7)` 前缀校验并维持严格回环校验，补充 Node 与 Rust 回归测试。
+- 修复本地 Hub 启动/关闭竞态、服务端关闭刷盘异常跳过关闭钩子、运行时地址规范化与 Rust 发现端 UTF-8 越界崩溃（`apps/server/src/server-shutdown.ts`、`apps/server/src/hub-lifecycle.ts`、`apps/server/src/index.ts`、`apps/desktop-win/crates/osmat-runner/src/discovery.rs`）：抽离 `createServerShutdown` 与 `createHubLifecycle`、`formatLocalHubRuntimeUrl`、`isMatchingEntryPath` 保持 `index.ts` 低于 800 行门禁；在 `server.listen()` 异步绑定期间调用 `shutdown()` 会等待绑定结束并关闭监听套接字，跳过 `local-hub-runtime.json` 写入与后续后台任务，已开始关闭后再次 `start()` 立即拒绝；关闭卸载统一复用 `createServerShutdown` 的 `Promise.allSettled` 等待 `store.flush()` 与 `productStore.flush()`，对 `productStore.close()`、`collab.close()` 与 `disposeQuickJsWarmPool()` 逐个隔离执行并在全部关闭钩子完成后按序重抛首个错误，确保 SQLite WAL 在刷盘异常时仍可靠执行 `wal_checkpoint(TRUNCATE)` 并释放句柄；规范化回环运行时 URL（`0.0.0.0` -> `127.0.0.1`、`::`/`[::]` -> `[::1]`、裸 IPv6 自动加方括号）并在 Windows 上对 CLI 入口路径做大小写不敏感比较；将 `parse_loopback_hub_endpoint` 的 `&trimmed[..7]` 改为 UTF-8 安全的 `trimmed.get(..7)` 前缀校验并维持严格回环校验，补充 `server-shutdown.test.ts`、`hub-shutdown-race-and-runtime-url.test.ts` 与 Rust 回归测试。
 
 ## [2.11.1] - 2026-12-25
 

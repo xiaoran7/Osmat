@@ -7,15 +7,12 @@
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { posix, win32 } from 'node:path';
-import { stopAllBackgroundProcesses } from './bg-process-manager.js';
-import { disposeLocalMcpPool } from './mcp-client.js';
 import {
   ensureOsmatAcpPluginInstalled,
-  removeLocalHubRuntimeFile,
   writeLocalHubRuntimeFile,
 } from './osmat-acp-plugin-bridge.js';
-import { disposeQuickJsWarmPool } from './quickjs-runner.js';
 import { SERVER_VERSION } from './routes-v2.js';
+import { createServerShutdown } from './server-shutdown.js';
 
 export function formatLocalHubRuntimeUrl(host: string, port: number): string {
   const trimmed = host.trim();
@@ -76,54 +73,33 @@ export function createHubLifecycle(deps: HubLifecycleDeps): {
 } {
   let stopRemoteControlAnnounce: (() => void) | null = null;
   let pendingListen: Promise<void> | null = null;
-  let shutdownPromise: Promise<void> | null = null;
+  let shuttingDown = false;
 
-  const shutdown = (): Promise<void> => {
-    if (shutdownPromise) return shutdownPromise;
-    shutdownPromise = (async () => {
+  const runShutdown = createServerShutdown({
+    server: deps.server,
+    dataDir: deps.dataDir,
+    sseCleanups: deps.sseCleanups,
+    stopRemoteControlAnnounce: () => {
       stopRemoteControlAnnounce?.();
       stopRemoteControlAnnounce = null;
-      deps.automation.dispose();
-      deps.productStore.abortAllActiveRuns();
+    },
+    automation: deps.automation,
+    runnerSidecar: deps.runnerSidecar,
+    store: deps.store,
+    productStore: deps.productStore,
+    collab: deps.collab,
+    waitForPendingStart: async () => {
       if (pendingListen) await pendingListen;
-      removeLocalHubRuntimeFile(deps.dataDir);
-      for (const cleanup of [...deps.sseCleanups]) cleanup();
-      deps.server.closeAllConnections?.();
-      let closeErr: unknown = null;
-      try {
-        if (deps.server.listening) {
-          await new Promise<void>((resolveStop, rejectStop) => {
-            deps.server.close((err) => (
-              err && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING'
-                ? rejectStop(err)
-                : resolveStop()
-            ));
-          });
-        }
-      } catch (err) {
-        closeErr = err;
-      } finally {
-        deps.productStore.abortAllActiveRuns();
-        const cleanupResults = await Promise.allSettled([
-          deps.runnerSidecar.shutdown(),
-          stopAllBackgroundProcesses(),
-          disposeLocalMcpPool(),
-        ]);
-        await Promise.all([deps.store.flush(), deps.productStore.flush()]);
-        deps.productStore.close();
-        deps.collab.close();
-        disposeQuickJsWarmPool();
-        if (closeErr) throw closeErr;
-        for (const result of cleanupResults) {
-          if (result.status === 'rejected') throw result.reason;
-        }
-      }
-    })();
-    return shutdownPromise;
+    },
+  });
+
+  const shutdown = (): Promise<void> => {
+    shuttingDown = true;
+    return runShutdown();
   };
 
   const start = (port = deps.configuredPort, host = '127.0.0.1'): Promise<{ port: number; url: string }> => {
-    if (shutdownPromise) {
+    if (shuttingDown) {
       return Promise.reject(new Error('Osmat server is shutting down'));
     }
     if (pendingListen) {
@@ -147,7 +123,7 @@ export function createHubLifecycle(deps: HubLifecycleDeps): {
         deps.server.listen(port, host, () => {
           deps.server.removeListener('error', onError);
           finishListen();
-          if (shutdownPromise) {
+          if (shuttingDown) {
             rejectStart(new Error('Osmat server shutdown during startup'));
             return;
           }

@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { formatLocalHubRuntimeUrl, isMatchingEntryPath } from '../src/hub-lifecycle.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 
@@ -117,6 +117,33 @@ describe('hub startup/shutdown race and runtime URL integration', () => {
     if (observedPort !== null) {
       await expect(fetch(`http://127.0.0.1:${observedPort}/v1/health`)).rejects.toThrow();
     }
+  });
+
+  it('still closes socket and runs productStore.close and collab.close when shutdown during start hits store.flush rejection', async () => {
+    const dataDir = makeTempDir('osmat-hub-race-flush-err-data-');
+    const wsDir = makeTempDir('osmat-hub-race-flush-err-ws-');
+    const hub = createIsolatedHub(dataDir, wsDir);
+
+    const flushErr = new Error('store.flush failure during startup race');
+    vi.spyOn(hub.store, 'flush').mockRejectedValueOnce(flushErr);
+    const productFlushSpy = vi.spyOn(hub.productStore, 'flush');
+    const productCloseSpy = vi.spyOn(hub.productStore, 'close');
+    const collabCloseSpy = vi.spyOn(hub.collab, 'close');
+
+    const startPromise = hub.start(0, '127.0.0.1');
+    const shutdownPromise = hub.shutdown();
+
+    const [startResult, shutdownResult] = await Promise.allSettled([startPromise, shutdownPromise]);
+    expect(startResult.status).toBe('rejected');
+    expect(shutdownResult.status).toBe('rejected');
+    if (shutdownResult.status === 'rejected') {
+      expect(shutdownResult.reason).toBe(flushErr);
+    }
+    expect(hub.listening).toBe(false);
+    expect(existsSync(join(dataDir, 'local-hub-runtime.json'))).toBe(false);
+    expect(productFlushSpy).toHaveBeenCalledTimes(1);
+    expect(productCloseSpy).toHaveBeenCalledTimes(1);
+    expect(collabCloseSpy).toHaveBeenCalledTimes(1);
   });
 
   it('rejects start immediately after shutdown has already begun', async () => {
