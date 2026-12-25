@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复用量未知态展示、按服务商区分的缓存命中/Token 核算、滚动时间窗边界、降级追踪守卫与 Android 端对等解析：抽离 `apps/web/src/lib/agenthubInsightsFormatting.ts` 将 `AgentHubInsightsPanel` 与 `AgentHubInsightsCharts` 中缺失的 Token/费用/调用/错误/缓存字段诚实渲染为 `--` 未知态，将趋势柱状图 `.is-empty` 绑定至当前选中指标并按独占/包含输入语义计算缓存命中率（不改动 `vendor/agenthub`）；修复 `packages/plugins/src/magpie-cloud-normalizers.ts` 与 `MagpiePayloadNormalizer.kt` 对 Anthropic 暖缓存读漏计、OpenAI/Gemini 含写缓存双计以及 `24h`/`7d` 滚动窗口多计一天（`+ 86_400_000`）的问题；为 `MagpieStageUsageTab` 透传 `usageHealthy`/`usageWindowMismatch`、为 `MagpieTelemetrySheet` 补齐估算费用与缓存命中旧快照后缀、移除 `magpie-cloud-client.ts` 在 `/trace` 降级时静默用 `recentRequests` 替代 `trace` 的回退，并补齐 Android 端 UTF-8 BOM 剥离、驼峰 `costUsd` 解析与回归单测。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

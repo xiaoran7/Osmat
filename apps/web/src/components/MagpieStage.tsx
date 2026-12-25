@@ -397,6 +397,8 @@ export function MagpieStage({
               win={win}
               onChangeWindow={magpiePlugin.setWindow}
               usage={usage}
+              usageHealthy={usageHealthy}
+              usageWindowMismatch={usageWindowMismatch}
               requests={requests}
             />
           ) : null}

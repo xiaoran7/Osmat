@@ -460,22 +460,23 @@ class MagpiePayloadNormalizerTest {
         assertEquals(1200L, gpt5["inputTokens"]!!.jsonPrimitive.longOrNull)
         assertEquals(300L, gpt5["outputTokens"]!!.jsonPrimitive.longOrNull)
         assertEquals(550L, gpt5["cacheReadTokens"]!!.jsonPrimitive.longOrNull)
-        // Day1 inclusive: 1000+200=1200; Day2 cache_write>0: 200+100+150+50=500 => 1700
-        assertEquals(1700L, gpt5["totalTokens"]!!.jsonPrimitive.longOrNull)
+        // Day1 inclusive: 1000+200=1200; Day2 inclusive gpt-5 (cache_write ignored): 200+100=300 => 1500
+        assertEquals(1500L, gpt5["totalTokens"]!!.jsonPrimitive.longOrNull)
         assertEquals(0.75, gpt5["costUsd"]!!.jsonPrimitive.doubleOrNull!!, 0.0001)
         assertEquals(3L, gpt5["errors"]!!.jsonPrimitive.longOrNull)
 
         val claude = models7d[1].jsonObject
         assertEquals("claude-sonnet", claude["key"]!!.jsonPrimitive.content)
         assertEquals("Claude Sonnet", claude["label"]!!.jsonPrimitive.content)
-        assertEquals(500L, claude["totalTokens"]!!.jsonPrimitive.longOrNull)
+        // Exclusive claude-sonnet warm cache read: 300+200+100=600
+        assertEquals(600L, claude["totalTokens"]!!.jsonPrimitive.longOrNull)
         assertNull(claude["errors"])
 
         val providers7d = summary7d["byProvider"]!!.jsonArray
         assertEquals(2, providers7d.size)
         assertEquals("openai", providers7d[0].jsonObject["key"]!!.jsonPrimitive.content)
         assertEquals("OpenAI", providers7d[0].jsonObject["label"]!!.jsonPrimitive.content)
-        assertEquals(1700L, providers7d[0].jsonObject["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(1500L, providers7d[0].jsonObject["totalTokens"]!!.jsonPrimitive.longOrNull)
         assertEquals(3L, providers7d[0].jsonObject["errors"]!!.jsonPrimitive.longOrNull)
 
         val accounts7d = summary7d["byAccount"]!!.jsonArray
@@ -644,5 +645,96 @@ class MagpiePayloadNormalizerTest {
         assertFalse(normalizedMismatch.ok)
         assertEquals(502, normalizedMismatch.status)
         assertEquals("MAGPIE_INVALID_RESPONSE", normalizedMismatch.errorCode)
+    }
+
+    @Test
+    fun stripsLeadingUtf8BomForJsonAndSse_readsCamelCaseCostUsd_andMirrorsCacheAndWindowBoundaries() {
+        val json = Json { ignoreUnknownKeys = true }
+
+        // 1. UTF-8 BOM before JSON & SSE
+        val bomJson = "\uFEFF{\"ok\":true,\"service\":\"magpie\"}"
+        assertNull(MagpiePayloadNormalizer.validateSuccessBody(json, bomJson, "application/json", allowMcpSse = false))
+        val bomRpcJson = "\uFEFF{\"jsonrpc\":\"2.0\",\"id\":\"req-bom\",\"result\":{\"tools\":[]}}"
+        val parsedBomJson = MagpiePayloadNormalizer.parseMcpRpcEnvelope(json, bomRpcJson, expectedId = "req-bom")
+        assertNotNull(parsedBomJson)
+        assertEquals("req-bom", parsedBomJson!!["id"]!!.jsonPrimitive.content)
+
+        val bomSse = "\uFEFFdata: {\"jsonrpc\":\"2.0\",\"id\":\"req-sse-bom\",\"result\":{\"ok\":true}}\n\n"
+        assertNull(MagpiePayloadNormalizer.validateSuccessBody(json, bomSse, "text/event-stream", allowMcpSse = true))
+        val parsedBomSse = MagpiePayloadNormalizer.parseMcpRpcEnvelope(json, bomSse, expectedId = "req-sse-bom")
+        assertNotNull(parsedBomSse)
+        assertEquals("req-sse-bom", parsedBomSse!!["id"]!!.jsonPrimitive.content)
+
+        // 2. Provider-aware cache accounting parity (Anthropic 7500, OpenAI/Gemini 5000)
+        assertEquals(
+            7500.0,
+            MagpiePayloadNormalizer.resolveUsageTotalTokens(buildJsonObject { put("provider", "anthropic") }, 4000.0, 500.0, 3000.0, 0.0),
+            0.0001,
+        )
+        assertEquals(
+            5000.0,
+            MagpiePayloadNormalizer.resolveUsageTotalTokens(buildJsonObject { put("provider", "openai") }, 4000.0, 1000.0, 0.0, 1000.0),
+            0.0001,
+        )
+        assertEquals(
+            5000.0,
+            MagpiePayloadNormalizer.resolveUsageTotalTokens(buildJsonObject { put("provider", "gemini") }, 4000.0, 1000.0, 500.0, 1000.0),
+            0.0001,
+        )
+
+        // 3. Exact 24h/7d cutoffs (no + DAY_MS) and camelCase costUsd in series
+        val nowMs = Instant.parse("2026-12-25T12:00:00Z").toEpochMilli()
+        val raw = buildJsonObject {
+            put(
+                "series",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("time", "2026-12-18T11:59:59Z")
+                            put("calls", 5)
+                            put("input", 500)
+                            put("output", 50)
+                            put("costUsd", 0.5)
+                        },
+                    )
+                    add(
+                        buildJsonObject {
+                            put("time", "2026-12-18T12:00:00Z")
+                            put("calls", 2)
+                            put("input", 200)
+                            put("output", 20)
+                            put("costUsd", 0.2)
+                        },
+                    )
+                    add(
+                        buildJsonObject {
+                            put("time", "2026-12-24T11:59:59Z")
+                            put("calls", 3)
+                            put("input", 300)
+                            put("output", 30)
+                            put("costUsd", 0.3)
+                        },
+                    )
+                    add(
+                        buildJsonObject {
+                            put("time", "2026-12-24T12:00:00Z")
+                            put("calls", 1)
+                            put("input", 100)
+                            put("output", 10)
+                            put("costUsd", 0.1)
+                        },
+                    )
+                },
+            )
+        }
+        val summary24h = MagpiePayloadNormalizer.normalizeUsageSummary(raw, window = "24h", nowMs = nowMs)
+        assertEquals(1L, summary24h["requests"]!!.jsonPrimitive.longOrNull)
+        assertEquals(110L, summary24h["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(0.1, summary24h["costUsd"]!!.jsonPrimitive.doubleOrNull!!, 0.0001)
+
+        val summary7d = MagpiePayloadNormalizer.normalizeUsageSummary(raw, window = "7d", nowMs = nowMs)
+        assertEquals(6L, summary7d["requests"]!!.jsonPrimitive.longOrNull)
+        assertEquals(660L, summary7d["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(0.6, summary7d["costUsd"]!!.jsonPrimitive.doubleOrNull!!, 0.0001)
     }
 }

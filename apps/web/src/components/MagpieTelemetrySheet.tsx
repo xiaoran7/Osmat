@@ -445,11 +445,11 @@ export function MagpieTelemetrySheet({
                   <strong className="mp-kpi-num">{formatMagpieOptionalTokens(usageHealthy ? usage?.totalTokens : null)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
-                  <span className="mp-kpi-label">{m.mpKpiEstCost}</span>
+                  <span className="mp-kpi-label">{m.mpKpiEstCost}{usageMismatchSuffix}</span>
                   <strong className="mp-kpi-num">{formatMagpieOptionalUsd(usageHealthy ? usage?.costUsd : null)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
-                  <span className="mp-kpi-label">{m.mpKpiCacheHit}</span>
+                  <span className="mp-kpi-label">{m.mpKpiCacheHit}{usageMismatchSuffix}</span>
                   <strong className="mp-kpi-num">{formatMagpieOptionalTokens(usageHealthy ? usage?.cacheReadTokens : null)}</strong>
                 </div>
               </div>

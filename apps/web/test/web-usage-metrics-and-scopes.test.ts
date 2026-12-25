@@ -88,6 +88,7 @@ import {
   resolveMagpieQuotaRemainingPct,
 } from '../src/lib/magpieStageHelpers';
 import { MagpieStage } from '../src/components/MagpieStage';
+import { MagpieStageUsageTab } from '../src/components/MagpieStageTabs';
 import { MagpieTelemetrySheet } from '../src/components/MagpieTelemetrySheet';
 import { AgentHubInsightsPanel, formatInsightsCacheHitRate } from '../src/components/AgentHubInsightsPanel';
 import { I18nProvider } from '../src/i18n/messages';
@@ -347,6 +348,194 @@ describe('Web usage unknown metrics, ledger cache reads, and scope race guards',
     expect(formatInsightsCacheHitRate(Number.NaN, 100, 0)).toBe('--');
     expect(formatInsightsCacheHitRate(1000, 0, 0)).toBe('0%');
     expect(formatInsightsCacheHitRate(1000, 500, 0)).toBe('33.3%');
+    // Provider-aware inclusive-input (OpenAI / Gemini) can exceed 50%
+    expect(formatInsightsCacheHitRate(1000, 800, 0, { provider: 'openai' })).toBe('80.0%');
+    expect(formatInsightsCacheHitRate(1000, 900, 0, { provider: 'gemini' })).toBe('90.0%');
+    expect(formatInsightsCacheHitRate(4000, 3000, 0, { provider: 'anthropic' })).toBe('42.9%');
+    expect(
+      formatInsightsCacheHitRate(1000, 800, 0, {
+        digest: makeDigest({
+          input: 1000,
+          cache_read: 800,
+          by: {
+            provider: [
+              {
+                id: 'openai',
+                name: 'OpenAI',
+                calls: 2,
+                input: 1000,
+                output: 100,
+                cache_read: 800,
+                cache_write: 0,
+                tokens: 1100,
+                cost: 0.1,
+                errors: 0,
+                floor_out: 0,
+                floor_ms: 0,
+                floor_n: 0,
+              },
+            ],
+            model: [],
+            agent: [],
+          },
+        }),
+      }),
+    ).toBe('80.0%');
+  });
+
+  it('renders omitted AgentHubInsightsPanel metrics as unknown (--) and guards MagpieStageUsageTab / MagpieTelemetrySheet', async () => {
+    const partialDigest = {
+      period: '7d',
+      from: '2026-12-18',
+      to: '2026-12-25',
+      heat_from: '2026-10-01',
+      heat_to: '2026-12-25',
+      series: [],
+      by: {
+        model: [{ id: 'gpt-5', name: 'gpt-5' }],
+        agent: [],
+        provider: [],
+      },
+      heat: [],
+      session_rows: [],
+    } as unknown as agenthubRemoteClient.RemoteUsageDigest;
+
+    vi.spyOn(agenthubRemoteClient, 'fetchRemoteUsageSummary').mockResolvedValue({
+      ok: true,
+      status: 200,
+      data: {
+        period: '7d',
+        aggregate: partialDigest,
+        runners: [{ runner: 'r1', device_name: 'PC-1', online: true, usage: partialDigest }],
+      },
+    });
+    await fetchCachedUsageSummary('7d', true);
+
+    const panelHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(AgentHubInsightsPanel, {
+          runners: [{ id: 'r1', deviceName: 'PC-1', online: true, agents: ['codex'], workspaces: [] }],
+          onToast: () => {},
+        }),
+      ),
+    );
+    expect(panelHtml).toContain('-- / --');
+    expect(panelHtml).toContain('错误 --');
+    expect(panelHtml).not.toContain('$0.00');
+    expect(panelHtml).not.toContain('undefined');
+
+    const usageSnapshot = {
+      ok: true,
+      window: '7d',
+      requests: 12,
+      inputTokens: 4000,
+      outputTokens: 500,
+      cacheReadTokens: 3000,
+      cacheWriteTokens: 0,
+      totalTokens: 7500,
+      costUsd: 1.25,
+      errors: 0,
+      byModel: [{ key: 'claude-sonnet', label: 'claude-sonnet', requests: 12, inputTokens: 4000, outputTokens: 500, cacheReadTokens: 3000, totalTokens: 7500, costUsd: 1.25 }],
+      byProvider: [{ key: 'anthropic', label: 'anthropic', requests: 12, inputTokens: 4000, outputTokens: 500, cacheReadTokens: 3000, totalTokens: 7500, costUsd: 1.25 }],
+      byAccount: [],
+    };
+
+    // Unhealthy usage hides breakdowns and shows -- placeholders
+    const unhealthyTabHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(MagpieStageUsageTab, {
+          win: '24h',
+          onChangeWindow: () => {},
+          usage: usageSnapshot,
+          usageHealthy: false,
+          usageWindowMismatch: true,
+          requests: [],
+        }),
+      ),
+    );
+    expect(unhealthyTabHtml).not.toContain('claude-sonnet');
+    expect(unhealthyTabHtml).not.toContain('4.0K');
+    expect(unhealthyTabHtml).toContain('--');
+
+    // Healthy usage with window mismatch appends stale snapshot suffix
+    const mismatchTabHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh', setLocale: () => {} },
+        createElement(MagpieStageUsageTab, {
+          win: '24h',
+          onChangeWindow: () => {},
+          usage: usageSnapshot,
+          usageHealthy: true,
+          usageWindowMismatch: true,
+          requests: [],
+        }),
+      ),
+    );
+    expect(mismatchTabHtml).toContain('(7d · 旧快照)');
+    expect(mismatchTabHtml).toContain('claude-sonnet');
+
+    // MagpieTelemetrySheet applies usageMismatchSuffix to all 4 KPI tiles
+    const stubMismatchMagpie = {
+      config: makeBaseConfig(),
+      statusline: null,
+      dashboard: {
+        ok: true,
+        configured: true,
+        enabled: true,
+        probedAt: '2026-12-25T10:00:00Z',
+        effectiveBaseUrl: 'https://gw.example.com',
+        heldKeyMode: false,
+        degradedEndpoints: [],
+        hello: { ok: true, service: 'magpie' },
+        statusline: null,
+        limit: null,
+        quotas: { ok: true, cards: [] },
+        accounts: [],
+        usage: usageSnapshot,
+        recentRequests: [],
+        concurrency: null,
+        trace: [],
+        mcpServers: [],
+      },
+      window: '24h',
+      sheetOpen: true,
+      loadingDashboard: false,
+      refreshingQuotas: false,
+      savingConfig: false,
+      setWindow: () => {},
+      setSheetOpen: () => {},
+      refreshDashboard: async () => {},
+      refreshQuotas: async () => {},
+      toggleMcpServer: async () => {},
+      listMcpTools: async () => ({ ok: true, server: '', tools: [] }),
+      invokeMcpTool: async () => ({ ok: true, server: '', tool: '', contentText: '' }),
+      fetchSessionRoute: async () => null,
+      reloadConfig: async () => {},
+      saveConfig: async () => true,
+      probeConnection: async () => ({ ok: true }),
+    } as unknown as MagpiePluginStore;
+
+    harnessBox.current = { states: [], refs: [], stateIdx: 0, refIdx: 0, effects: [], initialTabOverride: 'usage' };
+    try {
+      const sheetMismatchHtml = renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'zh', setLocale: () => {} },
+          createElement(MagpieTelemetrySheet, { magpiePlugin: stubMismatchMagpie, onOpenSettings: () => {}, inline: true }),
+        ),
+      );
+      expect(sheetMismatchHtml).toContain('请求数 (7d · 旧快照)');
+      expect(sheetMismatchHtml).toContain('总 Token (7d · 旧快照)');
+      expect(sheetMismatchHtml).toContain('估算费用 (7d · 旧快照)');
+      expect(sheetMismatchHtml).toContain('缓存命中 (7d · 旧快照)');
+    } finally {
+      harnessBox.current = null;
+    }
   });
 
   it('detects Magpie config changes including same-origin credential updates that must clear stale telemetry', () => {

@@ -34,9 +34,17 @@ import kotlin.math.abs
 internal object MagpiePayloadNormalizer {
 
     private const val DAY_MS = 86_400_000L
+    private const val UTF8_BOM = '\uFEFF'
     private val HTML_PREFIX_REGEX = Regex("^<(?:!doctype\\s+html|html\\b)", RegexOption.IGNORE_CASE)
     private val SSE_BLOCK_SPLIT_REGEX = Regex("\\r?\\n\\r?\\n")
     private val SSE_LINE_SPLIT_REGEX = Regex("\\r?\\n")
+    private val EXCLUSIVE_CACHE_REGEX = Regex("(?:^|[\\s/_:.-])(?:anthropic|claude)(?:$|[\\s/_:.-])|^claude-", RegexOption.IGNORE_CASE)
+    private val INCLUSIVE_CACHE_REGEX = Regex(
+        "(?:^|[\\s/_:.-])(?:openai|gemini|google|codex|chatgpt|deepseek|qwen|mistral|xai|grok|groq|moonshot|kimi|glm|zhipu|minimax|doubao)(?:$|[\\s/_:.-])|^(?:gpt-|o[134](?:-|$)|gemini-|codex)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private fun stripLeadingBom(raw: String): String = raw.trimStart(UTF8_BOM)
 
     fun validateSuccessBody(
         json: Json,
@@ -44,7 +52,7 @@ internal object MagpiePayloadNormalizer {
         contentType: String,
         allowMcpSse: Boolean,
     ): MagpieCloudGatewayClient.GatewayCallResult? {
-        val trimmed = rawText.trim()
+        val trimmed = stripLeadingBom(rawText).trim()
         val parsed = if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
             runCatching { json.parseToJsonElement(trimmed) }.getOrNull()
         } else {
@@ -135,22 +143,55 @@ internal object MagpiePayloadNormalizer {
         else -> emptyList()
     }
 
+    private fun resolveCacheAccountingMode(raw: JsonObject, contextHint: String? = null): String {
+        val sep = raw["separate_cache"].boolOrNull() ?: raw["separateCache"].boolOrNull()
+        if (sep == true) return "exclusive"
+        if (sep == false) return "inclusive"
+        val explicitMode = firstNonEmptyStr(raw, "cache_accounting", "cacheAccounting")?.lowercase()
+        if (explicitMode == "exclusive" || explicitMode == "separate") return "exclusive"
+        if (explicitMode == "inclusive") return "inclusive"
+
+        val hints = listOf(
+            raw["provider"].strOrNull(),
+            raw["providerName"].strOrNull(),
+            raw["resolved_provider"].strOrNull(),
+            raw["vendor"].strOrNull(),
+            raw["model"].strOrNull(),
+            raw["model_name"].strOrNull(),
+            raw["served"].strOrNull(),
+            raw["req"].strOrNull(),
+            raw["resolved_model"].strOrNull(),
+            contextHint,
+            raw["id"].strOrNull(),
+            raw["key"].strOrNull(),
+        )
+        for (h in hints) {
+            val s = h?.trim().orEmpty()
+            if (s.isEmpty()) continue
+            if (EXCLUSIVE_CACHE_REGEX.containsMatchIn(s)) return "exclusive"
+            if (INCLUSIVE_CACHE_REGEX.containsMatchIn(s)) return "inclusive"
+        }
+        return "unknown"
+    }
+
     internal fun resolveUsageTotalTokens(
         raw: JsonObject,
         input: Double,
         output: Double,
         cacheRead: Double,
         cacheWrite: Double = 0.0,
+        contextHint: String? = null,
     ): Double {
         firstOptNum(raw, "total_tokens", "totalTokens", "tokens")?.let { return it }
-        if (raw["separate_cache"].boolOrNull() == true ||
-            raw["separateCache"].boolOrNull() == true ||
-            cacheWrite > 0.0 ||
-            cacheRead > input
-        ) {
-            return input + output + cacheRead + cacheWrite
+        return when (resolveCacheAccountingMode(raw, contextHint)) {
+            "exclusive" -> input + output + cacheRead + cacheWrite
+            "inclusive" -> input + output
+            else -> if (cacheWrite > 0.0 || cacheRead > input) {
+                input + output + cacheRead + cacheWrite
+            } else {
+                input + output
+            }
         }
-        return input + output
     }
 
     fun normalizeUsageSummary(
@@ -173,7 +214,9 @@ internal object MagpiePayloadNormalizer {
         val output = firstNum(totals, "output_tokens", "outputTokens", "output")
         val cacheRead = firstNum(totals, "cache_read_tokens", "cacheReadTokens", "cache_read")
         val cacheWrite = firstNum(totals, "cache_write_tokens", "cacheWriteTokens", "cache_write")
-        val totalTokens = resolveUsageTotalTokens(totals, input, output, cacheRead, cacheWrite)
+        val summaryHint = firstNonEmptyStr(totals, "provider", "providerName", "model")
+            ?: firstNonEmptyStr(o, "provider", "providerName", "model")
+        val totalTokens = resolveUsageTotalTokens(totals, input, output, cacheRead, cacheWrite, summaryHint)
         val byModel = normalizeBucketList(o["by_model"] ?: o["byModel"] ?: o["models"]).take(24)
         val byProvider = normalizeBucketList(o["by_provider"] ?: o["byProvider"] ?: o["providers"]).take(24)
         val byAccount = normalizeBucketList(o["by_account"] ?: o["byAccount"] ?: o["accounts"]).take(24)
@@ -329,12 +372,13 @@ internal object MagpiePayloadNormalizer {
     }
 
     fun parseMcpRpcEnvelope(json: Json, raw: String, expectedId: String? = null): JsonObject? {
-        val trimmed = raw.trim()
+        val cleaned = stripLeadingBom(raw)
+        val trimmed = cleaned.trim()
         if (trimmed.startsWith("{")) return json.parseObjectOrNull(trimmed)
-        if ("data:" !in raw) return null
+        if ("data:" !in cleaned) return null
 
         val candidates = ArrayList<JsonObject>()
-        for (block in raw.split(SSE_BLOCK_SPLIT_REGEX)) {
+        for (block in cleaned.split(SSE_BLOCK_SPLIT_REGEX)) {
             val dataLines = block
                 .split(SSE_LINE_SPLIT_REGEX)
                 .filter { it.startsWith("data:") }
@@ -400,12 +444,12 @@ internal object MagpiePayloadNormalizer {
         val trace = resMap["trace"]!!
         val mcp = resMap["mcp"]!!
 
-        val limitObj = if (limit.ok) normalizeKeyLimit(json.parseObjectOrNull(limit.bodyJson)) else null
+        val limitObj = if (limit.ok) normalizeKeyLimit(json.parseObjectOrNull(stripLeadingBom(limit.bodyJson))) else null
         if (limitObj?.get("held").boolOrNull() == true || limitObj?.get("full").boolOrNull() == false) {
             heldKeyMode = true
         }
-        val usageObj = if (usage.ok) normalizeUsageSummary(json.parseObjectOrNull(usage.bodyJson), window) else null
-        fun parseEl(raw: String): JsonElement? = runCatching { json.parseToJsonElement(raw.trim()) }.getOrNull()
+        val usageObj = if (usage.ok) normalizeUsageSummary(json.parseObjectOrNull(stripLeadingBom(usage.bodyJson)), window) else null
+        fun parseEl(raw: String): JsonElement? = runCatching { json.parseToJsonElement(stripLeadingBom(raw).trim()) }.getOrNull()
 
         val anyOk = hello.ok || limit.ok || statusline.ok || quotas.ok || usage.ok || requests.ok || mcp.ok
         val invalidResponse = !anyOk && resMap.values.any { it.errorCode == "MAGPIE_INVALID_RESPONSE" }
@@ -470,7 +514,7 @@ internal object MagpiePayloadNormalizer {
             val ts = parseIsoTimestampMs(entry.objOrNull()?.get("time").strOrNull())
             if (ts == null) return@filter false
             parseableCount += 1
-            ts + DAY_MS >= cutoffMs
+            ts >= cutoffMs
         }
         if (parseableCount == 0) return null
 
@@ -500,7 +544,7 @@ internal object MagpiePayloadNormalizer {
             prev.inputTokens += input
             prev.outputTokens += output
             prev.cacheReadTokens += cacheRead
-            prev.totalTokens += resolveUsageTotalTokens(bo, input, output, cacheRead, cacheWrite)
+            prev.totalTokens += resolveUsageTotalTokens(bo, input, output, cacheRead, cacheWrite, key)
             prev.costUsd += firstNum(bo, "cost", "costUsd", "cost_usd")
             if (bucketErrors != null) {
                 prev.errors = (prev.errors ?: 0.0) + bucketErrors
@@ -518,8 +562,10 @@ internal object MagpiePayloadNormalizer {
             outputTokens += bOutput
             cacheReadTokens += bCacheRead
             cacheWriteTokens += bCacheWrite
-            totalTokens += resolveUsageTotalTokens(eo, bInput, bOutput, bCacheRead, bCacheWrite)
-            costUsd += firstNum(eo, "cost", "cost_usd")
+            val entryHint = firstNonEmptyStr(eo, "provider", "providerName", "model")
+                ?: firstNonEmptyStr(rawUsage, "provider", "providerName", "model")
+            totalTokens += resolveUsageTotalTokens(eo, bInput, bOutput, bCacheRead, bCacheWrite, entryHint)
+            costUsd += firstNum(eo, "cost", "cost_usd", "costUsd")
             errors += firstNum(eo, "errors")
             val by = eo["by"].objOrNull() ?: continue
             by["model"].objOrNull()?.forEach { (k, v) -> accumulateBucket(modelMap, k, v) }
@@ -551,7 +597,7 @@ internal object MagpiePayloadNormalizer {
         val output = firstNum(o, "output_tokens", "outputTokens", "output")
         val cacheRead = firstNum(o, "cache_read_tokens", "cacheReadTokens", "cache_read")
         val cacheWrite = firstNum(o, "cache_write_tokens", "cacheWriteTokens", "cache_write")
-        val total = resolveUsageTotalTokens(o, input, output, cacheRead, cacheWrite)
+        val total = resolveUsageTotalTokens(o, input, output, cacheRead, cacheWrite, key)
         return MutableUsageBucket(
             key = key,
             label = firstNonEmptyStr(o, "label", "name") ?: key,

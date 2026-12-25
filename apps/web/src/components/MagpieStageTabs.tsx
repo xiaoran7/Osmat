@@ -193,6 +193,8 @@ export interface MagpieStageUsageTabProps {
   win: MagpieUsageWindow;
   onChangeWindow: (win: MagpieUsageWindow) => void;
   usage: MagpieUsageSummaryResponse | null;
+  usageHealthy?: boolean;
+  usageWindowMismatch?: boolean;
   requests: MagpieUsageRequestRow[];
 }
 
@@ -200,9 +202,16 @@ export function MagpieStageUsageTab({
   win,
   onChangeWindow,
   usage,
+  usageHealthy,
+  usageWindowMismatch,
   requests,
 }: MagpieStageUsageTabProps) {
   const { m } = useI18n();
+  const effectiveUsageHealthy = usageHealthy ?? Boolean(usage && usage.ok !== false);
+  const effectiveWindowMismatch = usageWindowMismatch ?? Boolean(usage?.window && usage.window !== win);
+  const mismatchSuffix = effectiveUsageHealthy && effectiveWindowMismatch && usage?.window
+    ? m.mpStaleSnapshotSuffix(usage.window)
+    : '';
   return (
     <div className="mp-pane">
       <div className="mp-pane-head">
@@ -220,15 +229,16 @@ export function MagpieStageUsageTab({
         {usage ? (
           <span className="mp-muted tabular">
             {m.mpUsageLineSummary(
-              formatMagpieOptionalTokens(usage.ok !== false ? usage.inputTokens : null),
-              formatMagpieOptionalTokens(usage.ok !== false ? usage.outputTokens : null),
-              formatMagpieOptionalTokens(usage.ok !== false ? usage.cacheReadTokens : null),
+              formatMagpieOptionalTokens(effectiveUsageHealthy ? usage.inputTokens : null),
+              formatMagpieOptionalTokens(effectiveUsageHealthy ? usage.outputTokens : null),
+              formatMagpieOptionalTokens(effectiveUsageHealthy ? usage.cacheReadTokens : null),
             )}
+            {mismatchSuffix}
           </span>
         ) : null}
       </div>
 
-      {usage && (usage.byModel.length > 0 || usage.byProvider.length > 0) ? (
+      {effectiveUsageHealthy && usage && (usage.byModel.length > 0 || usage.byProvider.length > 0) ? (
         <div className="mp-breakdown-grid">
           {usage.byModel.length > 0 ? (
             <div className="mp-card">
