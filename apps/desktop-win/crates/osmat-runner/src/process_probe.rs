@@ -24,6 +24,7 @@ pub struct DetectedRunnerProcess {
 #[serde(rename_all = "camelCase")]
 pub struct RunnerHttpStatusProbe {
     pub reachable: bool,
+    pub starting: bool,
     pub port_occupied_by_other: bool,
     pub status_code: Option<u16>,
     pub remote_connected: Option<bool>,
@@ -39,6 +40,7 @@ pub struct RunnerHttpStatusProbe {
 pub struct LocalRunnerLiveProbe {
     pub port: u16,
     pub http_reachable: bool,
+    pub http_starting: bool,
     pub port_occupied_by_other: bool,
     pub remote_connected: Option<bool>,
     pub remote_enabled: Option<bool>,
@@ -270,6 +272,7 @@ pub fn probe_runner_http_api_status(
                 return probe;
             }
             if is_runner_daemon_starting_json(&val) {
+                probe.starting = true;
                 return probe;
             }
             let result = val
@@ -313,9 +316,9 @@ pub fn probe_runner_http_api_status(
             probe
         }
         Some(401 | 403) => {
-            if is_runner_auth_error_json(&raw) {
-                probe.reachable = true;
-            } else if !(read_timed_out && decode_http_body(&raw).is_none()) {
+            if !is_runner_auth_error_json(&raw)
+                && !(read_timed_out && decode_http_body(&raw).is_none())
+            {
                 probe.port_occupied_by_other = true;
             }
             probe
@@ -566,23 +569,39 @@ pub fn disable_legacy_startup_after_start(
     backup_and_disable_legacy_startup_files(dir, backup_dir)
 }
 
-pub fn probe_local_runner_live(
+pub fn probe_runner_http_api_status_with_tokens(
     port: u16,
     osmat_dir: &Path,
     legacy_dir: &Path,
-) -> LocalRunnerLiveProbe {
-    const LIVE_HTTP_TIMEOUT_MS: u64 = 1500;
+    timeout_ms: u64,
+) -> RunnerHttpStatusProbe {
     let tokens = read_candidate_local_web_tokens(osmat_dir, legacy_dir);
-    let mut http = probe_runner_http_api_status(port, tokens.first().map(String::as_str), LIVE_HTTP_TIMEOUT_MS);
+    let mut http =
+        probe_runner_http_api_status(port, tokens.first().map(String::as_str), timeout_ms);
     if matches!(http.status_code, Some(401 | 403)) && tokens.len() > 1 {
         for alt in &tokens[1..] {
-            let retry = probe_runner_http_api_status(port, Some(alt.as_str()), LIVE_HTTP_TIMEOUT_MS);
+            let retry = probe_runner_http_api_status(port, Some(alt.as_str()), timeout_ms);
             if retry.status_code == Some(200) {
                 http = retry;
                 break;
             }
         }
     }
+    http
+}
+
+pub fn probe_local_runner_live(
+    port: u16,
+    osmat_dir: &Path,
+    legacy_dir: &Path,
+) -> LocalRunnerLiveProbe {
+    const LIVE_HTTP_TIMEOUT_MS: u64 = 1500;
+    let http = probe_runner_http_api_status_with_tokens(
+        port,
+        osmat_dir,
+        legacy_dir,
+        LIVE_HTTP_TIMEOUT_MS,
+    );
     let procs = list_running_runner_processes();
     let preferred = procs
         .iter()
@@ -599,6 +618,7 @@ pub fn probe_local_runner_live(
     LocalRunnerLiveProbe {
         port,
         http_reachable: http.reachable,
+        http_starting: http.starting,
         port_occupied_by_other: http.port_occupied_by_other && running_pid.is_none(),
         remote_connected: http.remote_connected,
         remote_enabled: http.remote_enabled,
@@ -699,6 +719,7 @@ mod tests {
             0,
         );
         assert!(!bare.reachable);
+        assert!(bare.starting);
         assert!(!bare.port_occupied_by_other);
         assert_eq!(bare.status_code, Some(200));
 
@@ -707,6 +728,7 @@ mod tests {
             0,
         );
         assert!(!enriched.reachable);
+        assert!(enriched.starting);
         assert!(!enriched.port_occupied_by_other);
         assert_eq!(enriched.status_code, Some(200));
     }

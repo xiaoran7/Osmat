@@ -8,6 +8,8 @@
  * - Enforces single-supervisor ownership when Tauri manages `osmat-runner` under `FloorJobCage`.
  * Author: Tanner
  */
+import { createHash, createPrivateKey, createPublicKey, randomBytes } from 'node:crypto';
+import { existsSync, readFileSync, renameSync } from 'node:fs';
 
 export type DesktopRunnerState = 'external_running' | 'managed_running' | 'stopped' | 'binary_missing';
 
@@ -203,6 +205,119 @@ export function buildExternalRunnerReusedResult(status: DesktopRunnerStatus): Ru
   };
 }
 
+export function buildExternalRunnerProtectedResult(status: DesktopRunnerStatus): RunnerActionResult {
+  return {
+    ok: false,
+    statusCode: 409,
+    status,
+    error: 'EXTERNAL_RUNNER_PROTECTED',
+    message: '当前运行的 Runner 由外部独立启动，Osmat 不会强行终止非自身托管进程。',
+  };
+}
+
+export function buildManagedRunnerRunningResult(status: DesktopRunnerStatus): RunnerActionResult {
+  return {
+    ok: true,
+    statusCode: 200,
+    status,
+    message: 'Osmat 托管的 osmat-runner 已在运行',
+  };
+}
+
+export function readPlainJsonFile(filePath: string): Record<string, unknown> | null {
+  try {
+    if (!existsSync(filePath)) return null;
+    const raw = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
+    return isPlainObject(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+const IDENTITY_VERSION = 1;
+const HEX_32_BYTES_RE = /^[0-9a-fA-F]{64}$/;
+const RFC3339_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
+const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+
+function isValidRfc3339Timestamp(value: string): boolean {
+  const match = RFC3339_TIMESTAMP_RE.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12) return false;
+  const isLeapYear = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDay = month === 2 ? (isLeapYear ? 29 : 28) : [4, 6, 9, 11].includes(month) ? 30 : 31;
+  if (day < 1 || day > maxDay) return false;
+  if (hour > 23 || minute > 59 || second > 59) return false;
+  if (match[7]) {
+    const tzHour = Number(match[8]);
+    const tzMinute = Number(match[9]);
+    if (tzHour > 23 || tzMinute > 59) return false;
+  }
+  return true;
+}
+
+/**
+ * Validates `identity.json` against the bundled Rust runner's `DeviceIdentity::load` contract
+ * (`vendor/agenthub/crates/runner/src/device.rs:37-45,65-82`). Never logs identity material.
+ */
+export function isValidRunnerIdentityFile(filePath: string): boolean {
+  const raw = readPlainJsonFile(filePath);
+  if (!raw) return false;
+  if (raw.version !== IDENTITY_VERSION) return false;
+  if (typeof raw.device_id !== 'string' || !raw.device_id) return false;
+  if (typeof raw.public_key !== 'string' || !HEX_32_BYTES_RE.test(raw.public_key)) return false;
+  if (typeof raw.private_key !== 'string' || !HEX_32_BYTES_RE.test(raw.private_key)) return false;
+  if (typeof raw.created_at !== 'string' || !isValidRfc3339Timestamp(raw.created_at)) return false;
+
+  const privateKeyBytes = Buffer.from(raw.private_key, 'hex');
+  const expectedPublicKey = Buffer.from(raw.public_key, 'hex');
+  try {
+    const privateKeyObj = createPrivateKey({
+      key: Buffer.concat([ED25519_PKCS8_PREFIX, privateKeyBytes]),
+      format: 'der',
+      type: 'pkcs8',
+    });
+    const spki = createPublicKey(privateKeyObj).export({ format: 'der', type: 'spki' });
+    const actualPublicKey = spki.subarray(spki.length - 32);
+    if (!actualPublicKey.equals(expectedPublicKey)) return false;
+    const expectedDeviceId = `dev_${createHash('sha256').update(actualPublicKey).digest('hex').slice(0, 32)}`;
+    return raw.device_id === expectedDeviceId;
+  } catch {
+    return false;
+  } finally {
+    privateKeyBytes.fill(0);
+  }
+}
+
+export function backupInvalidRunnerIdentityFile(filePath: string): string | null {
+  try {
+    if (!existsSync(filePath)) return null;
+    const ts = Date.now();
+    let backupPath = `${filePath}.corrupt-${ts}.bak`;
+    if (existsSync(backupPath)) {
+      backupPath = `${filePath}.corrupt-${ts}-${randomBytes(4).toString('hex')}.bak`;
+    }
+    renameSync(filePath, backupPath);
+    return backupPath;
+  } catch {
+    return null;
+  }
+}
+
+export function stripRunnerIdentityEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const cleaned: NodeJS.ProcessEnv = { ...env };
+  for (const key of Object.keys(cleaned)) {
+    if (key.toUpperCase() === 'AGENT_PLATFORM_IDENTITY') delete cleaned[key];
+  }
+  return cleaned;
+}
+
 export function buildRunnerStartFailedResult(
   status: DesktopRunnerStatus,
   message: string,
@@ -223,16 +338,28 @@ export async function waitForStartingRunner(options: {
   isCancelled: () => boolean;
   onCancelled: () => Promise<RunnerActionResult>;
   onLastError: (message: string | null) => void;
+  onTimeout?: () => Promise<unknown> | unknown;
   pollIntervalMs?: number;
 }): Promise<RunnerActionResult> {
-  const { timeoutMs, probe, refreshStatus, isCancelled, onCancelled, onLastError, pollIntervalMs = 120 } = options;
+  const {
+    timeoutMs,
+    probe,
+    refreshStatus,
+    isCancelled,
+    onCancelled,
+    onLastError,
+    onTimeout,
+    pollIntervalMs = 120,
+  } = options;
   const deadline = Date.now() + Math.max(0, timeoutMs);
   const handleOutcome = async (next: LocalStatusProbe): Promise<RunnerActionResult | null> => {
     if (isCancelled()) return onCancelled();
     if (next.reachable) {
       const status = await refreshStatus();
       if (isCancelled()) return onCancelled();
-      return buildExternalRunnerReusedResult(status);
+      return status.state === 'managed_running' || status.managedByOsmat
+        ? buildManagedRunnerRunningResult(status)
+        : buildExternalRunnerReusedResult(status);
     }
     if (next.portOccupiedByOther) {
       const status = await refreshStatus();
@@ -258,6 +385,10 @@ export async function waitForStartingRunner(options: {
   if (isCancelled()) return onCancelled();
   const finalDone = await handleOutcome(await probe(600));
   if (finalDone) return finalDone;
+  if (onTimeout) {
+    await onTimeout();
+    if (isCancelled()) return onCancelled();
+  }
   const finalStatus = await refreshStatus();
   const errMsg = 'agenthub-runner 启动后未在预期时间内就绪';
   onLastError(errMsg);

@@ -369,6 +369,19 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
     z-index: 260;
   }
 }
+@supports not (position-area: block-start) {
+  .ht-detail-help-popover[popover] {
+    inset: auto;
+    margin: 0;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+  }
+  .ht-detail-help-popover[popover][data-fallback-pos="anchored"] {
+    bottom: auto;
+    transform: none;
+  }
+}
 
 /* Progressive Disclosure HelpTip */
 .helptip-inline-wrap { position: relative; display: inline-flex; align-items: center; }

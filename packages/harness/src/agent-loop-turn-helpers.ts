@@ -481,3 +481,36 @@ export async function handlePostToolApprovalPause(params: {
   });
   return 'paused';
 }
+
+export function recordAssistantTurn(params: {
+  turn: number;
+  resolvedModel: string;
+  turnRes: Pick<
+    Awaited<ReturnType<LiveAgentLoopOptions['streamTurn']>>,
+    'text' | 'thinking' | 'thinkingSignature' | 'redactedThinking' | 'thinkingBlocks' | 'toolCalls'
+  >;
+  appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
+  messages: WireConversationMessage[];
+}): SessionTreeEntry {
+  const { turn, resolvedModel, turnRes, appendEntry, messages } = params;
+  const optionalFields = {
+    ...(turnRes.thinking ? { thinking: turnRes.thinking } : {}),
+    ...(turnRes.thinkingSignature ? { thinkingSignature: turnRes.thinkingSignature } : {}),
+    ...(turnRes.redactedThinking ? { redactedThinking: turnRes.redactedThinking } : {}),
+    ...(turnRes.thinkingBlocks && turnRes.thinkingBlocks.length > 0 ? { thinkingBlocks: turnRes.thinkingBlocks } : {}),
+    ...(turnRes.toolCalls.length > 0 ? { toolCalls: turnRes.toolCalls } : {}),
+  };
+  const assistantEntry = appendEntry({
+    kind: 'assistant',
+    title: `Turn #${turn} (${resolvedModel})`,
+    content: turnRes.text,
+    ...optionalFields,
+    modelId: resolvedModel,
+  });
+  messages.push({
+    role: 'assistant',
+    content: turnRes.text,
+    ...optionalFields,
+  });
+  return assistantEntry;
+}

@@ -65,9 +65,10 @@ function sameBinding(binding: RemoteBinding, session: RemoteSessionInfo) {
 
 async function controlCommand(
   session: RemoteSessionInfo, command: Record<string, unknown>, signal: AbortSignal, progress: (phase: ControlProgress) => void,
-) {
+): Promise<{ binding: RemoteBinding; confirmedAt: number } | string> {
   const { runnerId, hubSessionId, hostGeneration } = session;
   const cmdId = makeClientCmdId();
+  let confirmedAt = Date.now();
   const response = await dispatchRemoteCommand(runnerId, hubSessionId, hostGeneration, command, cmdId, signal);
   signal.throwIfAborted();
   let receipt = response.data?.receipt;
@@ -82,6 +83,7 @@ async function controlCommand(
       await pause(800, signal);
       let detail;
       try {
+        confirmedAt = Date.now();
         detail = await fetchRemoteSessionDetail(runnerId, hubSessionId, signal, true);
       } catch (err) {
         if (isAbortError(err, signal)) throw err;
@@ -102,7 +104,7 @@ async function controlCommand(
   if (receipt?.status !== 'accepted') return 'command_outcome_unknown';
   const binding = receipt.result?.binding;
   if (!binding || !sameBinding(binding, session)) return 'command_outcome_unknown';
-  return binding;
+  return { binding, confirmedAt };
 }
 
 export async function releaseSessionControl(
@@ -111,13 +113,14 @@ export async function releaseSessionControl(
   const unknown = '尚未确认释放结果，请刷新会话查看控制权';
   const result = await controlCommand(session, { action: 'release_control' }, signal, progress);
   if (typeof result === 'string') throw Error(result === 'command_outcome_unknown' ? unknown : formatRemoteErrorCode(result));
-  let binding = result;
+  let { binding, confirmedAt } = result;
   // Codex clears control_connected on unsubscribe, before the thread actually closes.
   if (binding.execution_state === 'releasing_control') progress('settling');
   while (binding.execution_state === 'releasing_control') {
     await pause(1_500, signal);
     let detail;
     try {
+      confirmedAt = Date.now();
       detail = await fetchRemoteSessionDetail(session.runnerId, session.hubSessionId, signal);
     } catch (err) {
       if (isAbortError(err, signal)) throw err;
@@ -127,7 +130,7 @@ export async function releaseSessionControl(
     binding = detail.data.binding;
   }
   if (binding.control_connected !== false || !binding.execution_state) throw Error(unknown);
-  return { ...session, controlConnected: false, executionState: binding.execution_state, currentTurnId: binding.current_turn_id };
+  return { ...session, controlConnected: false, executionState: binding.execution_state, currentTurnId: binding.current_turn_id, confirmedAt };
 }
 
 function isSettleablePreview(session: RemoteSessionInfo, runner: RemoteRunnerInfo): boolean {
@@ -162,6 +165,7 @@ export async function takeOverIdleCodex(
   let waiting = false;
   for (;;) {
     signal.throwIfAborted();
+    const snapshotStartedAt = Date.now();
     let snapshot;
     try {
       snapshot = await fetchRemoteSessionsSnapshot(undefined, localDirect ? 'live' : false, signal);
@@ -198,15 +202,15 @@ export async function takeOverIdleCodex(
     const binding = idleCodexBinding(active, runner, enriched.filter(item => item !== active));
     if (!binding) throw Error('无法确认会话空闲，已停止接管');
     signal.throwIfAborted();
-    if (binding.controlConnected) return binding;
+    if (binding.controlConnected) return { ...binding, confirmedAt: snapshotStartedAt };
     if (!waiting) progress('acquiring');
     const result = await controlCommand(
       binding, buildTakeControlCommand(binding, runner), signal, phase => { if (!waiting) progress(phase); },
     );
     signal.throwIfAborted();
     if (typeof result !== 'string') {
-      if (result.control_connected && isIdleState(result.execution_state) && !result.current_turn_id) {
-        return { ...binding, controlConnected: true, executionState: result.execution_state };
+      if (result.binding.control_connected && isIdleState(result.binding.execution_state) && !result.binding.current_turn_id) {
+        return { ...binding, controlConnected: true, executionState: result.binding.execution_state, confirmedAt: result.confirmedAt };
       }
       throw Error('接管回执与空闲状态不符，请刷新会话查看控制权');
     }

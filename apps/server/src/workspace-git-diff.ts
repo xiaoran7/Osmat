@@ -52,6 +52,7 @@ const MAX_FALLBACK_STREAM_BYTES = 64 * 1024;
 const MAX_FALLBACK_LINE_CHARS = 4096;
 const UNTRACKED_READ_CONCURRENCY = 12;
 const FALLBACK_DIFF_CONCURRENCY = 4;
+const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
 function isSensitiveRelPath(relPath: string): boolean {
   return hasForbiddenPathSegment(relPath) || isSensitivePreviewFile(relPath);
@@ -173,14 +174,25 @@ function splitMultiFileGitDiff(rawDiff: string): Map<string, ParsedDiffEntry> {
         }
         if (line.startsWith('Binary files ') && line.endsWith(' differ')) {
           isBinary = true;
-          const binMatch = /^Binary files (.+) and (.+) differ$/.exec(line);
-          if (binMatch) {
-            const left = unquoteGitPath(binMatch[1]!);
-            const right = unquoteGitPath(binMatch[2]!);
-            if (left === '/dev/null') binaryAdded = true;
-            if (right === '/dev/null') binaryDeleted = true;
-            if (right && right !== '/dev/null') filePath = right.replace(/^b\//, '');
-            else if (left && left !== '/dev/null') filePath = left.replace(/^a\//, '');
+          const body = line.slice('Binary files '.length, -' differ'.length);
+          if (body.startsWith('/dev/null and ')) {
+            binaryAdded = true;
+            if (!filePath) {
+              const right = unquoteGitPath(body.slice('/dev/null and '.length));
+              if (right && right !== '/dev/null') filePath = right.replace(/^b\//, '');
+            }
+          } else if (body.endsWith(' and /dev/null')) {
+            binaryDeleted = true;
+            if (!filePath) {
+              const left = unquoteGitPath(body.slice(0, -' and /dev/null'.length));
+              if (left && left !== '/dev/null') filePath = left.replace(/^a\//, '');
+            }
+          } else if (!filePath) {
+            const binMatch = /^(.+?) and (b\/.+|"b\/(?:[^"\\]|\\.)+")$/.exec(body);
+            if (binMatch?.[2]) {
+              const right = unquoteGitPath(binMatch[2]);
+              if (right && right !== '/dev/null') filePath = right.replace(/^b\//, '');
+            }
           }
           continue;
         }
@@ -298,40 +310,48 @@ async function collectSingleFileFallbackDiff(
   oldGitRelPath?: string,
 ): Promise<ParsedDiffEntry | null> {
   const pathArgs = oldGitRelPath && oldGitRelPath !== gitRelPath ? ['--', oldGitRelPath, gitRelPath] : ['--', gitRelPath];
-  const baseArgs = hasHead
-    ? ['diff', 'HEAD', '--unified=3', '--no-color', '--no-ext-diff', ...pathArgs]
-    : ['diff', '--unified=3', '--no-color', '--no-ext-diff', ...pathArgs];
+  const baseRef = hasHead ? 'HEAD' : EMPTY_TREE_SHA;
+  const refDiffArgs = ['diff', baseRef, '--unified=3', '--no-color', '--no-ext-diff', ...pathArgs];
+  const unstagedArgs = ['diff', '--unified=3', '--no-color', '--no-ext-diff', ...pathArgs];
   const cachedArgs = ['diff', '--cached', '--unified=3', '--no-color', '--no-ext-diff', ...pathArgs];
 
-  let raw = '';
+  let useRefDiff = true;
   let overflowed = false;
   let stagedOverflowed = false;
-  if (hasHead) {
-    const res = await execGit(gitRoot, baseArgs);
-    if (res.ok) raw = res.stdout;
-    else overflowed = Boolean(res.maxBufferExceeded);
-  } else {
+
+  const refRes = await execGit(gitRoot, refDiffArgs);
+  if (refRes.ok) {
+    const parsed = splitMultiFileGitDiff(refRes.stdout);
+    return parsed.get(gitRelPath) ?? parsed.values().next().value ?? null;
+  }
+  if (refRes.maxBufferExceeded) {
+    overflowed = true;
+  } else if (!hasHead) {
+    useRefDiff = false;
     const [staged, unstaged] = await Promise.all([
       execGit(gitRoot, cachedArgs),
-      execGit(gitRoot, baseArgs),
+      execGit(gitRoot, unstagedArgs),
     ]);
-    if (staged.ok || unstaged.ok) {
-      raw = [staged.ok ? staged.stdout : '', unstaged.ok ? unstaged.stdout : ''].filter(Boolean).join('\n');
-    }
     stagedOverflowed = Boolean(staged.maxBufferExceeded);
     overflowed = stagedOverflowed || Boolean(unstaged.maxBufferExceeded);
-  }
-
-  if (raw && !overflowed) {
-    const parsed = splitMultiFileGitDiff(raw);
-    return parsed.get(gitRelPath) ?? parsed.values().next().value ?? null;
+    if (!overflowed && (staged.ok || unstaged.ok)) {
+      const stagedParsed = staged.ok ? splitMultiFileGitDiff(staged.stdout) : new Map<string, ParsedDiffEntry>();
+      const unstagedParsed = unstaged.ok ? splitMultiFileGitDiff(unstaged.stdout) : new Map<string, ParsedDiffEntry>();
+      const hit =
+        stagedParsed.get(gitRelPath) ??
+        unstagedParsed.get(gitRelPath) ??
+        stagedParsed.values().next().value ??
+        unstagedParsed.values().next().value ??
+        null;
+      if (hit) return hit;
+    }
   }
 
   // Oversized single file: fetch accurate line counts via --numstat and a bounded diff preview
-  const streamArgs = hasHead ? baseArgs : (stagedOverflowed ? cachedArgs : baseArgs);
+  const streamArgs = useRefDiff ? refDiffArgs : (stagedOverflowed ? cachedArgs : unstagedArgs);
   const [numResList, snippet] = await Promise.all([
-    hasHead
-      ? execGit(gitRoot, ['diff', 'HEAD', '--numstat', '--no-ext-diff', ...pathArgs]).then((r) => [r])
+    useRefDiff
+      ? execGit(gitRoot, ['diff', baseRef, '--numstat', '--no-ext-diff', ...pathArgs]).then((r) => [r])
       : Promise.all([
         execGit(gitRoot, ['diff', '--cached', '--numstat', '--no-ext-diff', ...pathArgs]),
         execGit(gitRoot, ['diff', '--numstat', '--no-ext-diff', ...pathArgs]),
@@ -404,13 +424,14 @@ async function readUntrackedFileDiff(
   const built = buildUnifiedDiffPatch(normRel, '', text, false, {
     maxPatchLines: MAX_PATCH_LINES_PER_FILE,
   });
+  const isTruncated = truncated || built.patch.endsWith('\n... (diff patch truncated)');
   return {
     filePath: normRel,
     status: 'untracked',
     added: built.additions,
     removed: built.deletions,
     patch: built.patch,
-    ...(truncated ? { truncated: true } : {}),
+    ...(isTruncated ? { truncated: true } : {}),
   };
 }
 
@@ -447,22 +468,31 @@ export async function collectWorkspaceGitDiff(workspaceDir: string): Promise<Wor
   ]);
   const branch = branchRes.ok && branchRes.stdout.trim() ? branchRes.stdout.trim() : undefined;
 
-  let diffText = '';
+  const baseRef = headCheck.ok ? 'HEAD' : EMPTY_TREE_SHA;
   let bulkMaxBufferExceeded = false;
-  if (headCheck.ok) {
-    const diffRes = await execGit(gitRoot, ['diff', 'HEAD', '--unified=3', '--no-color', '--no-ext-diff', ...pathspecArgs]);
-    if (diffRes.ok) diffText = diffRes.stdout;
-    else if (diffRes.maxBufferExceeded) bulkMaxBufferExceeded = true;
-  } else {
+  let forcePerFileFallback = false;
+  let parsedDiffs = new Map<string, ParsedDiffEntry>();
+  const diffRes = await execGit(gitRoot, ['diff', baseRef, '--unified=3', '--no-color', '--no-ext-diff', ...pathspecArgs]);
+  if (diffRes.ok) {
+    parsedDiffs = splitMultiFileGitDiff(diffRes.stdout);
+  } else if (diffRes.maxBufferExceeded) {
+    bulkMaxBufferExceeded = true;
+  } else if (!headCheck.ok) {
     const [unstaged, staged] = await Promise.all([
       execGit(gitRoot, ['diff', '--unified=3', '--no-color', '--no-ext-diff', ...pathspecArgs]),
       execGit(gitRoot, ['diff', '--cached', '--unified=3', '--no-color', '--no-ext-diff', ...pathspecArgs]),
     ]);
-    if (unstaged.maxBufferExceeded || staged.maxBufferExceeded) bulkMaxBufferExceeded = true;
-    diffText = [staged.ok ? staged.stdout : '', unstaged.ok ? unstaged.stdout : ''].filter(Boolean).join('\n');
+    if (unstaged.maxBufferExceeded || staged.maxBufferExceeded) {
+      bulkMaxBufferExceeded = true;
+      forcePerFileFallback = true;
+    }
+    const stagedDiffs = staged.ok ? splitMultiFileGitDiff(staged.stdout) : new Map<string, ParsedDiffEntry>();
+    const unstagedDiffs = unstaged.ok ? splitMultiFileGitDiff(unstaged.stdout) : new Map<string, ParsedDiffEntry>();
+    parsedDiffs = stagedDiffs;
+    for (const [k, v] of unstagedDiffs.entries()) {
+      if (!parsedDiffs.has(k)) parsedDiffs.set(k, v);
+    }
   }
-
-  const parsedDiffs = splitMultiFileGitDiff(diffText);
   const files: WorkspaceGitFileDiff[] = [];
   const seenGitPaths = new Set<string>();
   let truncatedFiles = 0;
@@ -497,7 +527,7 @@ export async function collectWorkspaceGitDiff(workspaceDir: string): Promise<Wor
     });
     if (bulkMaxBufferExceeded) {
       await mapWithConcurrency(slice, FALLBACK_DIFF_CONCURRENCY, async (item, i) => {
-        if (item.xy !== '??' && !parsedDiffs.has(item.gitPath)) {
+        if (item.xy !== '??' && (forcePerFileFallback || !parsedDiffs.has(item.gitPath))) {
           fallbackResults[i] = await collectSingleFileFallbackDiff(gitRoot, headCheck.ok, item.gitPath, item.oldGitPath);
         }
       });
@@ -509,7 +539,7 @@ export async function collectWorkspaceGitDiff(workspaceDir: string): Promise<Wor
         if (untracked) files.push(untracked);
         continue;
       }
-      const hit = parsedDiffs.get(item.gitPath) ?? fallbackResults[i] ?? undefined;
+      const hit = (forcePerFileFallback ? fallbackResults[i] : undefined) ?? parsedDiffs.get(item.gitPath) ?? fallbackResults[i] ?? undefined;
       const status: WorkspaceGitFileDiff['status'] =
         item.xy.includes('D')
           ? 'deleted'

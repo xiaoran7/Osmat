@@ -87,7 +87,7 @@ function cleanFilePath(raw: string | undefined, fallback = ''): string {
   return fb.replace(REDACTED_RE, '').trim() || 'file';
 }
 
-function normalizePathKey(filePath: string): string {
+export function normalizePathKey(filePath: string): string {
   return filePath.replace(/\\/g, '/').replace(/^\.\//, '').trim().toLowerCase();
 }
 

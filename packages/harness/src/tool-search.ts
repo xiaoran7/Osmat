@@ -37,8 +37,23 @@ const TOOL_SEARCH_ALIASES = new Map<string, string>([
   ['playbook', 'skill'], ['workflow', 'skill'],
   ['spawn', 'delegate'], ['child', 'delegate'], ['worker', 'delegate'], ['agent', 'subagent'],
   ['bash', 'shell'], ['terminal', 'shell'], ['cmd', 'command'], ['exec', 'execute'], ['run', 'execute'],
+  ['bg', 'background'],
   ['script', 'codemode'], ['sandbox', 'codemode'], ['js', 'codemode'], ['javascript', 'codemode'],
   ['note', 'memory'], ['remember', 'memory'], ['fact', 'memory'],
+  // Curated Chinese domain aliases mapped directly to canonical normalized tokens
+  ['天气', 'weather'], ['气象', 'weather'], ['预报', 'weather'],
+  ['查询', 'search'], ['检索', 'search'], ['搜索', 'search'], ['查找', 'search'],
+  ['桌面', 'desktop'], ['窗口', 'window'],
+  ['截图', 'capture'], ['截屏', 'capture'], ['屏幕', 'screen'],
+  ['后台', 'background'], ['进程', 'process'],
+  ['网页', 'web'], ['网络', 'web'], ['网站', 'web'], ['联网', 'web'], ['抓取', 'fetch'],
+  ['文件', 'file'], ['目录', 'list'], ['读取', 'view'], ['删除', 'delete'],
+  ['终端', 'shell'], ['命令', 'command'], ['执行', 'execute'],
+  ['手机', 'phone'], ['安卓', 'android'], ['设备', 'phone'], ['媒体', 'media'], ['音乐', 'media'],
+  ['记忆', 'memory'], ['笔记', 'memory'], ['记住', 'memory'],
+  ['技能', 'skill'], ['工作流', 'skill'],
+  ['待办', 'todo'], ['清单', 'todo'], ['计划', 'todo'],
+  ['子代理', 'subagent'], ['代理', 'subagent'], ['委派', 'delegate'], ['分派', 'delegate'],
 ]);
 
 function stemSearchToken(token: string): string {
@@ -66,8 +81,22 @@ function normalizeSearchToken(rawToken: string): string {
 }
 
 function splitSearchTokens(text: string): string[] {
-  const spaced = text.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase();
-  return spaced.match(/[a-z0-9]+|[\u4e00-\u9fff]+/g) ?? [];
+  const spaced = text
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase();
+  const spans = spaced.match(/[a-z0-9]+|[\u4e00-\u9fff]+/g);
+  if (!spans) return [];
+  const tokens: string[] = [];
+  for (const span of spans) {
+    tokens.push(span);
+    if (span.length > 2 && span.charCodeAt(0) >= 0x4e00 && span.charCodeAt(0) <= 0x9fff) {
+      for (let i = 0; i <= span.length - 2; i += 1) {
+        tokens.push(span.slice(i, i + 2));
+      }
+    }
+  }
+  return tokens;
 }
 
 function buildTokenSets(text: string): { raw: Set<string>; norm: Set<string> } {
@@ -146,7 +175,8 @@ export function rankDeferredTools(
   rawQuery: string,
   limit?: number,
 ): WireToolSchema[] {
-  const q = rawQuery.trim().toLowerCase();
+  const trimmed = rawQuery.trim();
+  const q = trimmed.toLowerCase();
   if (!q || q === '*' || q === 'all') {
     return deferredToolPool.filter((s) => !activeSchemaMap.has(s.name));
   }
@@ -156,7 +186,7 @@ export function rankDeferredTools(
       ? Math.trunc(limit)
       : DEFAULT_TOOL_SEARCH_LIMIT;
 
-  const rawTokens = splitSearchTokens(q);
+  const rawTokens = splitSearchTokens(trimmed);
   const filteredTokens = rawTokens.filter((tok) => !TOOL_SEARCH_STOPWORDS.has(tok));
   const effectiveTokens = filteredTokens.length > 0 ? filteredTokens : rawTokens;
   const seen = new Set<string>();

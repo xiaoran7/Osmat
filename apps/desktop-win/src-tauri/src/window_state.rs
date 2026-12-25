@@ -41,6 +41,10 @@ pub fn set_pending_restore_maximized(maximized: bool) {
     PENDING_RESTORE_MAXIMIZED.store(maximized, Ordering::SeqCst);
 }
 
+pub fn is_pending_restore_maximized() -> bool {
+    PENDING_RESTORE_MAXIMIZED.load(Ordering::SeqCst)
+}
+
 pub fn take_pending_restore_maximized() -> bool {
     PENDING_RESTORE_MAXIMIZED.swap(false, Ordering::SeqCst)
 }

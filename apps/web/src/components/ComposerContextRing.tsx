@@ -8,8 +8,7 @@
 import type { ContextEditPayload, SessionTreeEntry, WireTokenUsage } from '@osmat/protocol';
 import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import { ESTIMATED_TOKENS_PER_IMAGE } from '@osmat/harness';
-import { estimateTextTokens } from '@osmat/protocol';
+import { ESTIMATED_TOKENS_PER_IMAGE, estimateTextTokens } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { getSessionActiveBranchEntries } from '../state/productSessionTree';
 import { getSessionRunUsage, getStreamingDeltaSnapshot, subscribeStreamingDelta } from '../state/ephemeralStores';

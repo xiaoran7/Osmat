@@ -64,6 +64,180 @@ describe('workspace skills reload and plugin prompt cache invalidation', () => {
     }
   });
 
+  it('guards /v1/skills write routes with workspacePath, rejects unregistered workspaces (400) and project overrides (409), and returns layered workspace skills', async () => {
+    const dataDir = makeTempDir('osmat-skills-write-data-');
+    const ws = makeTempDir('osmat-skills-write-ws-');
+    const unregisteredWs = makeTempDir('osmat-skills-unregistered-');
+
+    mkdirSync(join(ws, '.Osmat', 'skills', 'shared-override'), { recursive: true });
+    writeFileSync(
+      join(ws, '.Osmat', 'skills', 'shared-override', 'SKILL.md'),
+      '---\nname: Project Shared Override\ndescription: Project version\n---\nProject instructions.\n',
+      'utf8',
+    );
+
+    const srv = createOsmatServer({ port: 0, workspaceDir: ws, dataDir, skipAdbProbe: true });
+    const { url: base } = await srv.start(0, '127.0.0.1');
+    try {
+      // Seed a global skill with the same ID as the project override (without workspacePath)
+      const seedRes = await fetch(`${base}/v1/skills`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'shared-override',
+          name: 'Global Shared Skill',
+          summary: 'Global summary',
+          content: '# Global Shared Skill\nGlobal instructions.',
+          enabled: true,
+        }),
+      });
+      expect(seedRes.status).toBe(200);
+      const seedJson = (await seedRes.json()) as { ok: boolean; skills: Array<{ id: string; source?: string }> };
+      expect(seedJson.ok).toBe(true);
+      // Without workspacePath, response remains global-only (project override not overlaid)
+      expect(seedJson.skills.find((s) => s.id === 'shared-override')?.source).toBe('global');
+
+      // 1. Unregistered workspacePath on POST, PATCH, DELETE -> HTTP 400 without mutating global state
+      const unregPost = await fetch(`${base}/v1/skills`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'should-not-create',
+          name: 'Should Not Create',
+          content: 'Body',
+          workspacePath: unregisteredWs,
+        }),
+      });
+      expect(unregPost.status).toBe(400);
+      expect(srv.productStore.getSkill('should-not-create')).toBeUndefined();
+
+      const unregPatch = await fetch(`${base}/v1/skills/shared-override?workspacePath=${encodeURIComponent(unregisteredWs)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: false }),
+      });
+      expect(unregPatch.status).toBe(400);
+      expect(srv.productStore.getSkill('shared-override')?.enabled).toBe(true);
+
+      const unregDelete = await fetch(`${base}/v1/skills/shared-override?workspacePath=${encodeURIComponent(unregisteredWs)}`, {
+        method: 'DELETE',
+      });
+      expect(unregDelete.status).toBe(400);
+      expect(srv.productStore.getSkill('shared-override')).toBeDefined();
+
+      // 2. Explicit scope="project" -> HTTP 409, invalid scope -> HTTP 400
+      const projectScopePost = await fetch(`${base}/v1/skills`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'project-scope-attempt',
+          name: 'Project Scope Attempt',
+          content: 'Body',
+          workspacePath: ws,
+          scope: 'project',
+        }),
+      });
+      expect(projectScopePost.status).toBe(409);
+      expect(srv.productStore.getSkill('project-scope-attempt')).toBeUndefined();
+
+      const invalidScopePatch = await fetch(`${base}/v1/skills/shared-override`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: false, scope: 'invalid-scope' }),
+      });
+      expect(invalidScopePatch.status).toBe(400);
+
+      // 3. Project-overridden ID with registered workspacePath -> HTTP 409 on POST, PATCH (toggle & edit), DELETE
+      //    and shadowed global skill remains completely untouched
+      const conflictPost = await fetch(`${base}/v1/skills`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'shared-override',
+          name: 'Duplicate Override',
+          content: 'Attempted overwrite',
+          workspacePath: ws,
+        }),
+      });
+      expect(conflictPost.status).toBe(409);
+
+      const conflictToggle = await fetch(`${base}/v1/skills/shared-override`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: false, workspacePath: ws }),
+      });
+      expect(conflictToggle.status).toBe(409);
+      expect(srv.productStore.getSkill('shared-override')?.enabled).toBe(true);
+
+      const conflictPatch = await fetch(`${base}/v1/skills/shared-override?workspacePath=${encodeURIComponent(ws)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ summary: 'Mutated global summary' }),
+      });
+      expect(conflictPatch.status).toBe(409);
+      expect(srv.productStore.getSkill('shared-override')?.summary).toBe('Global summary');
+
+      const conflictDelete = await fetch(`${base}/v1/skills/shared-override?workspacePath=${encodeURIComponent(ws)}`, {
+        method: 'DELETE',
+      });
+      expect(conflictDelete.status).toBe(409);
+      expect(srv.productStore.getSkill('shared-override')).toBeDefined();
+
+      // 4. Non-overridden global skill writes with registered workspacePath succeed and return layered workspace list
+      const createGlobalRes = await fetch(`${base}/v1/skills`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'ws-global-helper',
+          name: 'Workspace Global Helper',
+          summary: 'Helper summary',
+          content: '# Helper\nCheck lint.',
+          requiresTools: ['read_file'],
+          workspacePath: ws,
+          scope: 'global',
+        }),
+      });
+      expect(createGlobalRes.status).toBe(200);
+      const createGlobalJson = (await createGlobalRes.json()) as {
+        ok: boolean;
+        skills: Array<{ id: string; source?: string; requiresTools?: string[]; enabled?: boolean }>;
+      };
+      expect(createGlobalJson.ok).toBe(true);
+      expect(createGlobalJson.skills.find((s) => s.id === 'shared-override')?.source).toBe('project');
+      expect(createGlobalJson.skills.find((s) => s.id === 'ws-global-helper')?.source).toBe('global');
+
+      const patchGlobalRes = await fetch(`${base}/v1/skills/ws-global-helper`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: false, workspacePath: ws }),
+      });
+      expect(patchGlobalRes.status).toBe(200);
+      const patchGlobalJson = (await patchGlobalRes.json()) as {
+        ok: boolean;
+        skills: Array<{ id: string; source?: string; enabled?: boolean }>;
+      };
+      expect(patchGlobalJson.skills.find((s) => s.id === 'shared-override')?.source).toBe('project');
+      expect(patchGlobalJson.skills.find((s) => s.id === 'ws-global-helper')?.enabled).toBe(false);
+
+      const deleteGlobalRes = await fetch(`${base}/v1/skills/ws-global-helper`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspacePath: ws }),
+      });
+      expect(deleteGlobalRes.status).toBe(200);
+      const deleteGlobalJson = (await deleteGlobalRes.json()) as {
+        ok: boolean;
+        deleted?: boolean;
+        skills: Array<{ id: string; source?: string }>;
+      };
+      expect(deleteGlobalJson.deleted).toBe(true);
+      expect(deleteGlobalJson.skills.find((s) => s.id === 'shared-override')?.source).toBe('project');
+      expect(deleteGlobalJson.skills.find((s) => s.id === 'ws-global-helper')).toBeUndefined();
+    } finally {
+      await srv.close();
+    }
+  });
+
   it('invalidates promptCache and updates registeredTools when Magpie or Dovet plugin config changes', async () => {
     const dataDir = makeTempDir('osmat-plugin-cache-data-');
     const ws = makeTempDir('osmat-plugin-cache-ws-');
