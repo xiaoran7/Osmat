@@ -27,8 +27,7 @@ export interface AgentHubTenantScope {
 }
 
 export function changedEndpoint(previous: Endpoint, next: Endpoint) {
-  return previous.hub !== next.hub ||
-    (previous.account !== undefined && next.account !== undefined && previous.account !== next.account);
+  return previous.hub !== next.hub || (previous.account ?? null) !== (next.account ?? null);
 }
 
 export function computeAgentHubAccountIdentity(
@@ -99,7 +98,15 @@ export function useAgentHubEndpoint(settings: AgentHubEndpointSettings, onEndpoi
   const stableAccount = changed ? account : account ?? previous.current.account;
   const draftScope = useMemo(
     () => computeRemoteEndpointScope(settings, tenant, stableAccount),
-    [settings.agentHubBaseUrl, settings.gatewayBaseUrl, settings.hasAgentHubAuth, tenant.enabled, tenant.userId, stableAccount],
+    [
+      settings.agentHubBaseUrl,
+      settings.gatewayBaseUrl,
+      settings.hasAgentHubAuth,
+      tenant.enabled,
+      tenant.userId,
+      tenant.workspaceOwnerId,
+      stableAccount,
+    ],
   );
   const onEndpointChangeRef = useRef(onEndpointChange);
   onEndpointChangeRef.current = onEndpointChange;

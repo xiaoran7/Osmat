@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复平台账号设置水合过渡期间远端输入框跨作用域覆盖已保存草稿的问题（`apps/web/src/state/useAgentHubEndpoint.ts`、`apps/web/src/utils/experienceContinuity.ts`）：`changedEndpoint` 将账号身份 `undefined <-> accountHash` 变化视为端点变更以递增 `endpointKey` 触发远端输入栏按新账号作用域干净重挂，`draftScope` 的 `useMemo` 依赖补齐 `tenant.workspaceOwnerId`；`useDraftPersistence` 在挂载态 `scopeKey` 切换后拒绝把旧作用域残留文本刷入新作用域（保留新作用域内后续真实编辑持久化与旧作用域脏草稿退出刷盘语义），并补充单元测试与行为回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
