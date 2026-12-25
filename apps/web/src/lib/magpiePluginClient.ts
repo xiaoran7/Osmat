@@ -341,6 +341,23 @@ export async function fetchMagpieStatusline(options?: MagpieRequestOptions): Pro
   };
 }
 
+function hasStructuredDashboardSnapshot(d: Record<string, unknown>): boolean {
+  return (
+    typeof d.configured === 'boolean' ||
+    typeof d.enabled === 'boolean' ||
+    typeof d.probedAt === 'string' ||
+    Array.isArray(d.degradedEndpoints) ||
+    (d.quotas !== undefined && d.quotas !== null) ||
+    (d.usage !== undefined && d.usage !== null) ||
+    (d.statusline !== undefined && d.statusline !== null) ||
+    (d.concurrency !== undefined && d.concurrency !== null) ||
+    Array.isArray(d.accounts) ||
+    Array.isArray(d.recentRequests) ||
+    Array.isArray(d.trace) ||
+    Array.isArray(d.mcpServers)
+  );
+}
+
 export async function fetchMagpieDashboard(
   window = '24h',
   options?: MagpieDashboardRequestOptions,
@@ -352,6 +369,7 @@ export async function fetchMagpieDashboard(
   );
   if (!res.data) return null;
   const d = res.data;
+  if (!res.ok && !hasStructuredDashboardSnapshot(d)) return null;
   const cards = normalizeQuotaCards(d.quotas);
   const quotasObj = d.quotas && typeof d.quotas === 'object' && !Array.isArray(d.quotas) ? asObj(d.quotas) : null;
   const statusObj = d.statusline ? asObj(d.statusline) : null;

@@ -21,6 +21,7 @@ import {
   formatMagpieOptionalTokens,
   formatMagpieOptionalUsd,
   formatMagpieProbedAt,
+  isMagpieAccountsHealthy,
   partitionMagpieQuotaCards,
   type MagpieStageTabId,
 } from '../lib/magpieStageHelpers';
@@ -73,9 +74,12 @@ export function MagpieStage({
   const mcpProbeSeqRef = useRef<number>(0);
 
   const { config, dashboard, loadingDashboard, refreshingQuotas, savingConfig, window: win } = magpiePlugin;
+  const telemetryVersion = magpiePlugin.telemetryVersion ?? 0;
   const refreshError = magpiePlugin.dashboardError || magpiePlugin.statuslineError || null;
-  const isConnected = Boolean(dashboard?.ok) && !refreshError;
+  const hasHealthySnapshot = Boolean(dashboard?.ok);
   const errorMessage = refreshError || dashboard?.error || null;
+  const isConnected = hasHealthySnapshot && !errorMessage;
+  const hasErrorState = Boolean(errorMessage) || Boolean(dashboard && !dashboard.ok);
 
   useEffect(() => {
     setModels([]);
@@ -86,7 +90,7 @@ export function MagpieStage({
     mcpProbeAbortRef.current = null;
     setTestingServer(null);
     setMcpTestOutput('');
-  }, [config.effectiveBaseUrl, config.enabled]);
+  }, [config.effectiveBaseUrl, config.enabled, telemetryVersion]);
 
   useEffect(() => () => {
     mcpProbeSeqRef.current += 1;
@@ -97,14 +101,14 @@ export function MagpieStage({
   useEffect(() => {
     if (!visible || !config.enabled) return;
     void magpiePlugin.refreshDashboard(win);
-  }, [visible, config.enabled, config.effectiveBaseUrl, win, magpiePlugin.refreshDashboard]);
+  }, [visible, config.enabled, config.effectiveBaseUrl, win, telemetryVersion, magpiePlugin.refreshDashboard]);
 
   useEffect(() => {
     if (!visible || !config.enabled || activeTab !== 'models') {
       setLoadingModels(false);
       return;
     }
-    const reqKey = `${config.effectiveBaseUrl || ''}#${modelsRefreshSeq}`;
+    const reqKey = `${config.effectiveBaseUrl || ''}#${telemetryVersion}#${modelsRefreshSeq}`;
     if (loadedModelsKeyRef.current === reqKey) return;
     const controller = new AbortController();
     setLoadingModels(true);
@@ -125,7 +129,7 @@ export function MagpieStage({
         if (!controller.signal.aborted) setLoadingModels(false);
       });
     return () => { controller.abort(); };
-  }, [visible, activeTab, config.enabled, config.effectiveBaseUrl, modelsRefreshSeq]);
+  }, [visible, activeTab, config.enabled, config.effectiveBaseUrl, telemetryVersion, modelsRefreshSeq]);
 
   const { unreadCards, activeQuotaCards, issueCards } = partitionMagpieQuotaCards(dashboard?.quotas?.cards ?? []);
   const degradedSet = useMemo(() => new Set(dashboard?.degradedEndpoints ?? []), [dashboard?.degradedEndpoints]);
@@ -139,7 +143,7 @@ export function MagpieStage({
   const quotasHealthy = Boolean(dashboard && dashboard.quotas && dashboard.quotas.ok !== false && !degradedSet.has('quotas'));
   const usageHealthy = Boolean(dashboard && usage && usage.ok !== false && !degradedSet.has('usage'));
   const concurrencyHealthy = Boolean(dashboard && concurrency && concurrency.ok !== false && !degradedSet.has('concurrency'));
-  const accountsHealthy = Boolean(dashboard && !degradedSet.has('accounts'));
+  const accountsHealthy = isMagpieAccountsHealthy(dashboard, degradedSet);
   const usageWindowMismatch = Boolean(usage?.window && usage.window !== win);
   const usageWindowLabel = usageWindowMismatch
     ? (isEn ? `${usage!.window} · stale` : `${usage!.window} · 旧快照`)
@@ -230,13 +234,13 @@ export function MagpieStage({
                     <span className={`pill ${isConnected ? 'pill-ok' : config.enabled ? 'pill-warn' : 'pill-muted'}`}>
                       <span className={`remote-status-dot ${isConnected ? 'online' : ''}`} />
                       <span>
-                        {isConnected
-                          ? (isEn ? 'Connected' : '已连通')
-                          : refreshError
-                            ? (dashboard ? (isEn ? 'Stale' : '数据过期') : (isEn ? 'Sync failed' : '同步失败'))
-                            : config.enabled
-                              ? (isEn ? 'Pending sync' : '待同步')
-                              : (isEn ? 'Disabled' : '未启用')}
+                        {!config.enabled
+                          ? (isEn ? 'Disabled' : '未启用')
+                          : isConnected
+                            ? (isEn ? 'Connected' : '已连通')
+                            : hasErrorState
+                              ? (hasHealthySnapshot ? (isEn ? 'Stale' : '数据过期') : (isEn ? 'Sync failed' : '同步失败'))
+                              : (isEn ? 'Pending sync' : '待同步')}
                       </span>
                     </span>
                     {dashboard?.hello?.version ? (

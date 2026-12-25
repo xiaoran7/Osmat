@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Web Magpie 遥测在非 2xx 网关错误、手动配额恢复与同地址凭据轮换下的状态失真：`fetchMagpieDashboard` 新增非 2xx 结构化快照判定，对通用错误 JSON 响应返回 `null`（保留结构化降级快照兼容）；`useMagpiePluginStore` 在 `null` 或 `snap.ok === false` 时保留上一份健康快照并记录 `dashboardError`，`MagpieStage` 与 `MagpieTelemetrySheet` 准确展示"数据过期"/"同步失败"且不再误显"待同步"；`refreshQuotas` 成功时从 `degradedEndpoints` 清除 `quotas`、更新 `probedAt`，并在无历史快照水合时经 `isMagpieAccountsHealthy` 令未拉取账号展示 `--`；新增单调 `telemetryVersion` 计数器并在同 URL 凭据变更时递增，驱动状态摘要、仪表盘与模型目录自动重拉。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
