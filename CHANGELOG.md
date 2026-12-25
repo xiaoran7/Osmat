@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复自定义背景媒体未校验可加载性即落盘且运行时加载失败后根 DOM 状态残留的问题（`SettingsBackgroundSheet.tsx`、`DynamicBackdrop.tsx`、`uiPrefsAppearance.ts`）：在 `SettingsBackgroundSheet` 应用在线链接与本地文件前通过离屏 `Image`/`HTMLVideoElement`（带超时上限与单调请求序号守卫）预检可加载性，校验期间禁用重复提交，失败时弹出中英文错误提示并保留既有背景不写入偏好；为在线链接输入框补齐 `Enter` 键提交（含输入法组合态保护）；将 `DynamicBackdrop` 运行时媒体不可用/加载失败状态同步至 `uiPrefsAppearance.ts`，在 `background.mode === "media"` 无有效源或加载失败时将 `data-has-backdrop` 置为 `"false"`、`data-backdrop-kind` 置为 `"none"` 并按 `prefs.pureBlack` 恢复 `data-pure-black`，同时保留设置页内联错误告警与一键移除入口，补充单元测试与无头 Chrome 回归验证。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
