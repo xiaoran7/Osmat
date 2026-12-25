@@ -291,6 +291,15 @@ describe('Workspace memory', () => {
       release('{"summary":"Moved session"}');
       expect(await pending).toBe('conflict');
       expect(store.dreams.view(root).text).toBe('');
+
+      // Mid-run activeLeafId transition from undefined (follow latest) to null (explicit empty root)
+      store.updateSession('branch-src', { activeLeafId: '' });
+      expect(store.listSessionSummaries().find(s => s.sessionId === 'branch-src')?.activeLeafId).toBeUndefined();
+      pending = store.dreams.run(root, () => new Promise<string>(resolve => { release = resolve; }));
+      store.updateSession('branch-src', { activeLeafId: null });
+      release('{"summary":"Stale root switch"}');
+      expect(await pending).toBe('conflict');
+      expect(store.dreams.view(root).text).toBe('');
     } finally {
       store.close();
       rmSync(dataDir, { recursive: true, force: true });

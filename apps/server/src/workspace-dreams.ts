@@ -184,11 +184,11 @@ export class WorkspaceDreams {
     const key = scopeKey(root);
     const state = this.summaries.get(key) ?? EMPTY;
     if (this.running.has(key) || this.store.listActiveRuns().length) return 'busy';
-    const sourceSnapshot = new Map<string, string | null>(this.sessions(key).map(s => [s.sessionId, s.activeLeafId ?? null]));
+    const sourceSnapshot = new Map<string, string | null | undefined>(this.sessions(key).map(s => [s.sessionId, s.activeLeafId]));
     const isSourceUnchanged = () => {
       const current = this.sessions(key);
       return current.length === sourceSnapshot.size
-        && current.every(s => sourceSnapshot.get(s.sessionId) === (s.activeLeafId ?? null));
+        && current.every(s => sourceSnapshot.has(s.sessionId) && sourceSnapshot.get(s.sessionId) === s.activeLeafId);
     };
     const rows = this.evidence(key, state.updatedAt);
     if (!rows.length) return 'no_new_turns';
