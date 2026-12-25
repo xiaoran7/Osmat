@@ -93,3 +93,5 @@ pub fn build_osmat_runner_doctor() -> OsmatRunnerDoctorReport {
 mod probe_watchdog_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_migration;

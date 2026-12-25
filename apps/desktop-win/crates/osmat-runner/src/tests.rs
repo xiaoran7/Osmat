@@ -642,7 +642,8 @@ fn rejects_corrupt_legacy_json_preserves_valid_identity_and_honors_osmat_runner_
         r#"{"device_id":"dev-canonical-1"}"#
     );
 
-    // Newer valid legacy device.json still refreshes atomically without leaving temp files
+    // Same-device newer valid legacy device.json still refreshes atomically without leaving temp files
+    write_newer(&legacy_dir.join("identity.json"), r#"{"device_id":"dev-canonical-1"}"#);
     write_newer(&legacy_dir.join("device.json"), r#"{"device_name":"Updated-PC"}"#);
     let (migrated_dev, _) = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
     assert_eq!(migrated_dev, vec!["device.json".to_string()]);

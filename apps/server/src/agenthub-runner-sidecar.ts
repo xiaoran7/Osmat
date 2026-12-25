@@ -14,6 +14,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   isFileStrictlyNewer,
+  isLegacyRunnerFileCompatible,
   liveCodexEndpoint,
   migrateLegacyRunnerConfigToDir,
   readRunnerGatewayHintFromDir,
@@ -178,14 +179,11 @@ export class AgentHubRunnerSidecarManager {
     if (file === 'identity.json') {
       return readValidRunnerJson(osmatPath, true)?.data ?? readValidRunnerJson(legacyPath, true)?.data ?? null;
     }
-    const osmatExists = existsSync(osmatPath);
-    const legacyExists = existsSync(legacyPath);
-    if (osmatExists && legacyExists && isFileStrictlyNewer(legacyPath, osmatPath)) {
-      return readPlainJsonFile(legacyPath) ?? readPlainJsonFile(osmatPath);
-    }
-    if (osmatExists) return readPlainJsonFile(osmatPath) ?? readPlainJsonFile(legacyPath);
-    if (legacyExists) return readPlainJsonFile(legacyPath);
-    return null;
+    const osmatData = readPlainJsonFile(osmatPath);
+    const rawLegacy = readPlainJsonFile(legacyPath);
+    const legacyData = rawLegacy && isLegacyRunnerFileCompatible(this.osmatRunnerDir, this.agentHubHomeDir, rawLegacy) ? rawLegacy : null;
+    if (osmatData && legacyData && isFileStrictlyNewer(legacyPath, osmatPath)) return legacyData;
+    return osmatData ?? legacyData;
   }
 
   private readCandidateRunnerTexts(file: string): string[] {
@@ -226,9 +224,11 @@ export class AgentHubRunnerSidecarManager {
       const legacyPath = join(this.agentHubHomeDir, f);
       const osmatPath = join(this.osmatRunnerDir, f);
       const isIdentity = f === 'identity.json';
-      if (!readValidRunnerJson(legacyPath, isIdentity)) return false;
+      const legacyValid = readValidRunnerJson(legacyPath, isIdentity);
+      if (!legacyValid) return false;
       const osmatValid = Boolean(readValidRunnerJson(osmatPath, isIdentity));
       if (isIdentity) return !osmatValid;
+      if (!isLegacyRunnerFileCompatible(this.osmatRunnerDir, this.agentHubHomeDir, legacyValid.data)) return false;
       return !osmatValid || isFileStrictlyNewer(legacyPath, osmatPath);
     });
     const configSource: PublicRunnerMeta['configSource'] = osmatHasAny
