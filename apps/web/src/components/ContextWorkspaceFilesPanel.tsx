@@ -189,7 +189,7 @@ export function ContextWorkspaceFilesPanel({
                   store.pushToast(t.toastFileQuoted(preview.path));
                 }}
               >
-                <span>引用到对话</span>
+                <span>{t.workspaceFilesQuoteToChat}</span>
               </button> : null}
               <button type="button" className="remote-search-clear" onClick={closePreview} aria-label="关闭文件预览">
                 <IconClose size={12} />

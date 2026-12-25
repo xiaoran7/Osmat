@@ -73,6 +73,7 @@ export const STORE_TOAST_MESSAGES_ZH = {
   workspaceFilesReadDirFailed: '无法读取目录',
   workspaceFilesMissingFileContent: '工作站未返回文件内容',
   workspaceFilesReadFileFailed: '无法读取文件',
+  workspaceFilesQuoteToChat: '引用到对话',
   toastFileQuoted: (filePath: string) => `已引用 ${filePath}`,
 } as const;
 
@@ -151,6 +152,7 @@ export const STORE_TOAST_MESSAGES_EN = {
   workspaceFilesReadDirFailed: 'Unable to read directory',
   workspaceFilesMissingFileContent: 'Workstation did not return file contents',
   workspaceFilesReadFileFailed: 'Unable to read file',
+  workspaceFilesQuoteToChat: 'Quote in chat',
   toastFileQuoted: (filePath: string) => `Quoted ${filePath}`,
 } as const satisfies StoreToastMessages;
 

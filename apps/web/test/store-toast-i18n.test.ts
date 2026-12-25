@@ -684,10 +684,12 @@ describe('Shared locale resolver & modular store toast catalog', () => {
       )[0];
       await (fileTrigger!.props.onClick as () => Promise<void>)();
       tree2 = renderLocal();
+      const expectedQuoteLabel = locale === 'en' ? 'Quote in chat' : '引用到对话';
       const quoteBtn = collectElements(
         tree2,
-        (el) => el.type === 'button' && collectText(el).includes('引用到对话'),
+        (el) => el.type === 'button' && collectText(el).includes(expectedQuoteLabel),
       )[0];
+      expect(quoteBtn).toBeDefined();
       (quoteBtn!.props.onClick as () => void)();
 
       expect(toasts).toHaveLength(1);
