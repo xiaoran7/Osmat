@@ -344,10 +344,14 @@ export function runWithInFlightGetCoalescing(
   safePath: string,
   options: { timeoutMs?: number; signal?: AbortSignal },
   run: (upstreamSignal?: AbortSignal) => Promise<AgentHubProxyResponse>,
+  fallbackReadKey?: string,
 ): Promise<AgentHubProxyResponse> {
-  const existing = sharedKey ? inFlightGets.get(sharedKey) : undefined;
-  if (existing) {
-    return awaitSharedInFlightGet(inFlightGets, sharedKey, existing, host, safePath, options);
+  const existingKey =
+    (fallbackReadKey && inFlightGets.has(fallbackReadKey) ? fallbackReadKey : undefined) ??
+    (sharedKey && inFlightGets.has(sharedKey) ? sharedKey : undefined);
+  const existing = existingKey ? inFlightGets.get(existingKey) : undefined;
+  if (existing && existingKey) {
+    return awaitSharedInFlightGet(inFlightGets, existingKey, existing, host, safePath, options);
   }
   if (!canCoalesce || !sharedKey) return run(options.signal);
   if (options.signal?.aborted) {
