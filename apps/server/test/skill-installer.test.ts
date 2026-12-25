@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { loadDiskSkillsFromOsmatHome } from '../src/osmat-home.js';
+import { extractFrontmatterSkillId, loadDiskSkillsFromOsmatHome, parseSkillMarkdownFile } from '../src/osmat-home.js';
 import { ProductStore } from '../src/product-store.js';
 import { normalizeSkillRepo, SkillInstaller } from '../src/skill-installer.js';
 
@@ -77,6 +77,19 @@ describe('SkillInstaller', () => {
       vi.unstubAllEnvs();
     }
     expect(readFileSync(join(store.skillsDir!, 'report/scripts/run.sh'), 'utf8')).toBe('echo ok\n');
+  });
+
+  it('refuses a skill whose files are kept in Git LFS instead of installing pointers', async () => {
+    write('skills/report/logo.png', 'version https://git-lfs.github.com/spec/v1\noid sha256:00\nsize 5\n');
+    const head = commit();
+    expect((await installer.preview(REPO)).skills[0]!.problem).toContain('Git LFS');
+    await expect(installer.install(REPO, head, ['skills/report'])).rejects.toThrow('Git LFS');
+  });
+
+  it('reads frontmatter that is indented as a whole', () => {
+    const raw = '---\n  id: weekly\n  name: 周报\n  metadata:\n    id: other\n---\n正文\n';
+    expect(extractFrontmatterSkillId(raw, 'x')).toBe('weekly');
+    expect(parseSkillMarkdownFile(raw, 'x', '')).toMatchObject({ id: 'weekly', name: '周报' });
   });
 
   it('updates in place, keeps the switch, and reports local edits', async () => {

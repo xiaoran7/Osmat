@@ -186,6 +186,7 @@ export class SkillInstaller {
       const parsed = parseSkillMarkdownFile(raw, id, '');
       const findings: string[] = [];
       let totalBytes = 0;
+      let lfs = false;
       if (files.length <= MAX_FILES) {
         for (const file of files) {
           const { size } = statSync(join(dir, file));
@@ -193,6 +194,7 @@ export class SkillInstaller {
           if (totalBytes > MAX_TOTAL_BYTES) break;
           // UTF-16 scripts and padded ones carry NUL bytes and still run; without them their commands are readable here.
           const content = readFileSync(join(dir, file), 'utf8').replaceAll('\0', '');
+          lfs ||= content.startsWith('version https://git-lfs.github.com/spec/');
           findings.push(...scanSkillContent(content).findings.map((finding) => `${file}: ${finding}`));
         }
       }
@@ -203,6 +205,7 @@ export class SkillInstaller {
       const existing = this.host.getSkill(id);
       const problem = !parsed ? 'SKILL.md 是空的。'
         : files.length > MAX_FILES || totalBytes > MAX_TOTAL_BYTES ? `文件超过 ${MAX_FILES} 个或 ${MAX_TOTAL_BYTES / 1024 / 1024} MB。`
+          : lfs ? '包含 Git LFS 文件，暂不支持。'
           : blocked ? '安全扫描发现危险内容。'
             : seen.has(id) ? '仓库里有同名技能。'
               : existing?.builtin ? '与内置技能同名。'

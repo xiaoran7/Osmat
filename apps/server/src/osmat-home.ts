@@ -447,12 +447,18 @@ export function sanitizeSkillSlug(raw: string): string {
   return raw.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'custom-skill';
 }
 
+/** Lines with the indentation of the first one removed; what is still indented belongs to the key above it. */
+function frontmatterLines(frontmatter: string): string[] {
+  const indent = /^[ \t]*/.exec(frontmatter)![0];
+  return frontmatter.split('\n').map((line) => (line.startsWith(indent) ? line.slice(indent.length) : line));
+}
+
 export function extractFrontmatterSkillId(raw: string, fallbackId: string): string {
   const lf = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   if (lf.startsWith('---\n')) {
     const endIdx = lf.indexOf('\n---', 4);
     if (endIdx !== -1) {
-      for (const line of lf.slice(4, endIdx).split('\n')) {
+      for (const line of frontmatterLines(lf.slice(4, endIdx))) {
         if (/^\s/.test(line)) continue;
         const colon = line.indexOf(':');
         if (colon <= 0) continue;
@@ -480,9 +486,8 @@ export function parseSkillMarkdownFile(
     if (endIdx !== -1) {
       const fm = lf.slice(4, endIdx);
       body = lf.slice(endIdx + 4).trim();
-      const lines = fm.split('\n');
+      const lines = frontmatterLines(fm);
       for (const [index, line] of lines.entries()) {
-        // Indented lines belong to the key above them.
         if (/^\s/.test(line)) continue;
         const colon = line.indexOf(':');
         if (colon <= 0) continue;
