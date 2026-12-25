@@ -103,17 +103,17 @@ describe('Deleted session resurrection guards', () => {
     ];
 
     const deleted = new Set(['s1']);
-    const merged = mergeBootstrapSessionsPreservingEntries(prev, incoming, deleted);
+    const merged = mergeBootstrapSessionsPreservingEntries(prev, incoming, { deletedSessionIds: deleted });
     expect(merged).toBe(prev);
     expect(merged.map((s) => s.sessionId)).toEqual(['s2']);
     expect(merged[0]?.entries).toBe(s2Cached.entries);
 
     // When prev is empty (last session was deleted optimistically), deleted IDs are still filtered out
-    expect(mergeBootstrapSessionsPreservingEntries([], [makeSession('s1', 'Deleted Chat', [])], deleted)).toEqual([]);
+    expect(mergeBootstrapSessionsPreservingEntries([], [makeSession('s1', 'Deleted Chat', [])], { deletedSessionIds: deleted })).toEqual([]);
 
     // Once removed from deletedSessionIds (e.g. after rollback), incoming session is included again
     deleted.delete('s1');
-    const restored = mergeBootstrapSessionsPreservingEntries(prev, incoming, deleted);
+    const restored = mergeBootstrapSessionsPreservingEntries(prev, incoming, { deletedSessionIds: deleted });
     expect(restored.map((s) => s.sessionId)).toEqual(['s1', 's2']);
     expect(restored[1]?.entries).toBe(s2Cached.entries);
   });

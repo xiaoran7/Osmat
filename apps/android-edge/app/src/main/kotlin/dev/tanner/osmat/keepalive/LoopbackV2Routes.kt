@@ -533,7 +533,7 @@ internal class LoopbackV2Routes(
                 if (res.ok) {
                     nativeAgentHubStream?.refreshConnection(clearBuffer = true)
                 }
-                respond(res.status, res.bodyJson)
+                respond(res.status, res.bodyJson, retryAfter = res.retryAfter)
                 return true
             }
 

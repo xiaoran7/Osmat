@@ -16,8 +16,8 @@ import {
   type RemoteSessionInfo,
   type RemoteTranscriptItem,
 } from '../lib/agenthubRemoteClient';
-import { releaseSessionControl, takeOverIdleCodex, type ControlProgress } from '../lib/codexTakeover';
-import { applyConfirmedControlToSessions, resolveControlPhaseAfterCancel } from '../lib/codexControlView';
+import { releaseSessionControl, takeOverIdleCodex, type ConfirmedControlSession, type ControlProgress } from '../lib/codexTakeover';
+import { commitConfirmedControl, migrateNativeWriterBusyPrompts, resolveControlPhaseAfterCancel } from '../lib/codexControlView';
 import {
   applyAcceptedTurnStartToSessions,
   applyDispatchOutcomeToOptimisticPrompt,
@@ -34,6 +34,7 @@ import {
   hasPendingAsyncStart,
   isUnknownOutcomeError,
   resolveLiveRetryHostGeneration,
+  resolveRetryPromptOptions,
   retainUnreconciled,
   settleApprovalDispatch,
 } from '../lib/remoteCommandRetry';
@@ -53,7 +54,8 @@ import { rememberSentImages } from './remotePromptImages';
 import type { createIdempotencyGuard } from '../utils/experienceContinuity';
 import type { createTimerBag } from './ephemeralStores';
 import {
-  applyBindingUpdatesToSessions, approvalAttemptKey, clearApprovalCommandAttempts, questionAttemptKey, rememberApprovalCommandAttempt, removeApproval, removeQuestion, remoteUserKey,
+  applyBindingUpdatesToSessions, approvalAttemptKey, clearApprovalCommandAttempts, clearQuestionCommandAttempts,
+  questionAttemptKey, rememberApprovalCommandAttempt, rememberQuestionCommandAttempt, removeApproval, removeQuestion, remoteUserKey,
   transitionControlFsm,
   type AgentHubControlPhase,
   type GlobalRemoteApproval,
@@ -163,6 +165,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     sendingPromptSessionsRef.current.clear();
     approvalCmdIdsRef.current.clear();
     clearApprovalCommandAttempts();
+    clearQuestionCommandAttempts();
     clearAllQuestionDrafts();
     if (candidateCmdIdsRef.current.size > 0) {
       sessionsRef.current = prunePendingCandidateSessions(sessionsRef.current, candidateCmdIdsRef.current);
@@ -403,20 +406,22 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     const { runnerId, hubSessionId } = activeSession;
     setControlPhase(p => transitionControlFsm(p, { type: mode === 'release' ? 'BEGIN_RELEASE' : 'BEGIN_ACQUIRE' }));
     try {
-      const { confirmedAt, ...confirmed } = mode === 'release'
-        ? await releaseSessionControl(activeSession, signal, progress)
+      const applyControl = (item: ConfirmedControlSession) => commitConfirmedControl(sessionsRef, setSessions, runnerId, item);
+      const result = mode === 'release'
+        ? await releaseSessionControl(activeSession, signal, progress, item => {
+            if (epoch === navigationEpochRef.current && !signal.aborted) applyControl(item);
+          })
         : await takeOverIdleCodex(activeSession, signal, progress, activeRunner.localDirect);
       signal.throwIfAborted();
       if (epoch !== navigationEpochRef.current) return;
-      const ownerId = confirmed.hubSessionId;
-      sessionsRef.current = applyConfirmedControlToSessions(sessionsRef.current, runnerId, confirmed, confirmedAt);
-      setSessions(prev => applyConfirmedControlToSessions(prev, runnerId, confirmed, confirmedAt));
+      if (!applyControl(result)) {
+        setControlPhase(resolveControlPhaseAfterCancel(sessionsRef.current, runnerId, hubSessionId));
+        return;
+      }
+      const ownerId = result.hubSessionId;
       if (ownerId !== hubSessionId) {
-        // An idle sibling can already own this native thread. Keep cached transcript, unsent messages, drafts, and attachments.
         migrateRemoteHubIdentityState({ runnerId, fromHubSessionId: hubSessionId, toHubSessionId: ownerId, draftScope, flushDraft, migrateAttachments });
-        setOptimisticPrompts(prev => prev.map(item =>
-          item.runnerId === runnerId && item.hubSessionId === hubSessionId && item.status === 'failed' &&
-          item.errorCode === 'native_writer_busy' ? { ...item, hubSessionId: ownerId } : item));
+        setOptimisticPrompts(prev => migrateNativeWriterBusyPrompts(prev, runnerId, hubSessionId, ownerId));
       }
       setControlPhase(p => transitionControlFsm(p, { type: 'CMD_OK', action: mode }));
       return ownerId;
@@ -484,7 +489,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         triggerTactileFeedback('reject');
         if (epoch === navigationEpochRef.current) {
           const current = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId);
-          setControlPhase(p => transitionControlFsm(p, { type: 'CMD_FAIL', fallbackControlled: Boolean(current?.controlConnected) }));
+          setControlPhase(p => transitionControlFsm(p, { type: 'CMD_FAIL', action: interrupt ? 'interrupt' : 'command', fallbackControlled: Boolean(current?.controlConnected) }));
         }
         onToastRef.current(res.errorMessage ?? `${label}失败`);
         return false;
@@ -578,7 +583,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         if (stillSelected && isUnknownOutcomeError(res.errorCode)) void refreshActiveHistory(true, { background: true });
         if (stillSelected) {
           const current = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId);
-          setControlPhase(p => transitionControlFsm(p, { type: 'CMD_FAIL', fallbackControlled: Boolean(current?.controlConnected) }));
+          setControlPhase(p => transitionControlFsm(p, { type: 'CMD_FAIL', action: 'prompt', fallbackControlled: Boolean(current?.controlConnected) }));
         }
         onToastRef.current(errMsg);
         return false;
@@ -644,14 +649,12 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
             ? { ...item, status: 'failed', errorCode: found.errorCode, errorMessage: found.errorMessage } : item));
           return Boolean(hubId);
         }
+        const liveSession = sessionsRef.current.find(
+          (s) => s.runnerId === found.runnerId && s.hubSessionId === found.hubSessionId,
+        ) ?? activeSession;
         return await sendOptimisticPrompt(found.rawText ?? found.text, {
-          acquireControl: found.acquireControl ?? true,
-          expectedTurnId: found.expectedTurnId,
+          ...resolveRetryPromptOptions(found, liveSession),
           replaceOptimisticId: optimisticId,
-          ...(found.permissionMode ? { permissionMode: found.permissionMode } : {}),
-          ...(found.model ? { model: found.model } : {}),
-          ...(found.effort ? { effort: found.effort } : {}),
-          ...(found.attachments && found.attachments.length > 0 ? { attachments: found.attachments } : {}),
         });
       } finally {
         retryingPromptIdsRef.current.delete(optimisticId);
@@ -659,7 +662,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     },
     [activeConnectionEpochRef, activeRunner, activeSession, currentTargetRef, dispatch, dismissOptimisticPrompt, draftScope, launchWorkspaceSession,
       navigationEpochRef, onToastRef, optimisticPrompts, refreshActiveHistory, refreshSnapshot, runners, sendOptimisticPrompt,
-      setControlPhase, setOptimisticPrompts, setSessions, timersRef],
+      sessionsRef, setControlPhase, setOptimisticPrompts, setSessions, timersRef],
   );
 
   const resolveApproval = useCallback(
@@ -726,6 +729,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       if (!idempotencyRef.current.tryAcquire(guardKey)) return 'failed';
 
       const clientCmdId = getOrCreateQuestionCmdId(guardKey, answer, makeClientCmdId);
+      rememberQuestionCommandAttempt(clientCmdId, { runnerId: rid, hubSessionId: question.hubSessionId, questionId: question.questionId, hostGeneration: hostGen, turnId: question.turnId });
       setResolvingIds((prev) => new Set(prev).add(guardKey));
       const epoch = activeConnectionEpochRef.current;
       let succeeded = false;
