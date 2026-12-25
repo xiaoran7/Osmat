@@ -38,7 +38,7 @@ import {
   writeSessionDraft,
 } from '../utils/experienceContinuity';
 import { AgentHubRemoteFolderModal } from './AgentHubRemoteFolderModal';
-import { IconClose, IconPlus, IconShieldKey } from './Icons';
+import { IconClose, IconPlus, IconQuote, IconShieldKey } from './Icons';
 import { RemoteMessageImages } from './RemoteMessageImages';
 
 const TEXT_ATTACHMENT_EXT_RE =
@@ -72,7 +72,7 @@ export async function readImageFilesAsAttachments(
 ): Promise<{ images: ComposerImageAttachment[]; rejected: Array<{ name: string; reason: string }> }> {
   const images: ComposerImageAttachment[] = [];
   const rejected: Array<{ name: string; reason: string }> = [];
-  let total = existingBytes;
+  let total = remote ? 4 * Math.ceil(Math.max(0, existingBytes) / 3) : existingBytes;
   const maxBytes = remote ? MAX_REMOTE_COMMAND_BYTES : MAX_IMAGE_TOTAL_BYTES;
   const budgetTracker = remote && remoteEnvelope
     ? createRemoteEnvelopeBudgetTracker(
@@ -275,8 +275,11 @@ export function useOsmatComposerAttachmentIntake(params: {
   attachedImages: ReadonlyArray<ComposerImageAttachment>;
   draftScopeKey: string;
   draftScopeKeyRef: MutableRefObject<string>;
+  intakeScopeKey?: string;
+  intakeScopeKeyRef?: MutableRefObject<string>;
   composerTextRef: MutableRefObject<string>;
   textareaRef: MutableRefObject<HTMLTextAreaElement | null>;
+  onPasteCursorChange?: (nextCursor: number) => void;
   activeRemoteLaunch: RemoteLaunchTarget | null;
   activeRemoteRunner: RemoteRunnerInfo | null;
   activeRemoteAgentId: string;
@@ -285,7 +288,8 @@ export function useOsmatComposerAttachmentIntake(params: {
   remotePermissionMode: ComposerPermission;
 }) {
   const {
-    store, isEn, attachedImages, draftScopeKey, draftScopeKeyRef, composerTextRef, textareaRef,
+    store, isEn, attachedImages, draftScopeKey, draftScopeKeyRef, intakeScopeKey, intakeScopeKeyRef,
+    composerTextRef, textareaRef, onPasteCursorChange,
     activeRemoteLaunch, activeRemoteRunner, activeRemoteAgentId, remoteModelId, effectiveRemoteEffort,
     remotePermissionMode,
   } = params;
@@ -294,13 +298,22 @@ export function useOsmatComposerAttachmentIntake(params: {
   if (!intakeQueueRef.current) intakeQueueRef.current = createSerializedAttachmentQueue();
   const intakeStateRef = useRef({ attachedImages, quotes: store.quotes });
   intakeStateRef.current = { attachedImages, quotes: store.quotes };
+  const resolvedIntakeScopeKey =
+    intakeScopeKey ??
+    (activeRemoteLaunch
+      ? `${draftScopeKey}|remote:${activeRemoteLaunch.runnerId}|${activeRemoteLaunch.workspacePath}|${activeRemoteLaunch.agentType}`
+      : `${draftScopeKey}|local`);
+  const fallbackIntakeScopeKeyRef = useRef<string>(resolvedIntakeScopeKey);
+  fallbackIntakeScopeKeyRef.current = resolvedIntakeScopeKey;
+  const activeIntakeScopeKeyRef = intakeScopeKeyRef ?? fallbackIntakeScopeKeyRef;
 
   const enqueueComposerFiles = (files: FileList | File[]) => {
-    const expectedScopeKey = draftScopeKeyRef.current;
+    const expectedScopeKey = activeIntakeScopeKeyRef.current;
     return attachFilesToComposerQuotes(files, store, isEn, Boolean(activeRemoteLaunch), {
       queue: intakeQueueRef.current!,
       expectedScopeKey,
-      getCurrentScopeKey: () => draftScopeKeyRef.current,
+      getCurrentScopeKey: () =>
+        intakeScopeKeyRef ? intakeScopeKeyRef.current : `${draftScopeKeyRef.current}|${activeIntakeScopeKeyRef.current.slice(draftScopeKey.length + 1)}`,
       getLiveState: () => ({
         attachedImages: intakeStateRef.current.attachedImages,
         quotes: intakeStateRef.current.quotes,
@@ -346,10 +359,11 @@ export function useOsmatComposerAttachmentIntake(params: {
     handleComposerPasteEvent(e, {
       currentText: composerTextRef.current,
       textarea: textareaRef.current,
-      onTextChange: (nextText) => {
+      onTextChange: (nextText, nextCursor) => {
         composerTextRef.current = nextText;
         writeSessionDraft(draftScopeKey, nextText);
         store.setComposerText(nextText);
+        onPasteCursorChange?.(nextCursor);
       },
       onFiles: (files) => { void enqueueComposerFiles(files); },
     });
@@ -454,6 +468,7 @@ export function ComposerQuotesTray({
     <div className="composer-quote-tray" aria-label="Quoted snippets">
       {quotes.map((q) => (
         <span key={q.id} className="composer-quote-chip">
+          <IconQuote size={12} aria-hidden="true" style={{ flexShrink: 0, color: 'var(--cds-clay-ink)' }} />
           <strong style={{ color: 'var(--cds-clay-ink)', flexShrink: 0 }}>{q.label}</strong>
           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {q.text.replace(/\s+/g, ' ').slice(0, 48)}

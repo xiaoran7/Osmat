@@ -527,6 +527,7 @@ interface WasmPassParams {
 interface WasmPassOutcome {
   ok: boolean; interrupted: boolean; wasmFingerprint: string;
   consoleLogs: string[]; journal: CodemodeJournalEntry[]; finalOutput: string; errorHint?: string;
+  memoryTainted?: boolean; memoryTargets?: Array<'MEMORY.md' | 'USER.md'>;
 }
 
 async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcome> {
@@ -551,12 +552,20 @@ async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcom
 
   const consoleLogs: string[] = [], textOutputs: string[] = [], journal: CodemodeJournalEntry[] = [];
   const outboundCalls: Array<{ id: number; name: string; argsJson: string }> = [];
+  const memoryTargets = new Set<'MEMORY.md' | 'USER.md'>();
+  let memoryTainted = false;
   let textOutputBytes = 0;
   let doneResult: { ok: boolean; payload?: string } | null = null;
   const { wasmFingerprint } = tmpl;
   const exports = vm._getExports();
   const haltedMsg = 'Blocked or halted by Osmat QuickJS-WASI sandbox guard.';
-  const failOut = (errorHint: string, finalOutput = haltedMsg) => ({ ok: false, interrupted, wasmFingerprint, consoleLogs, journal, finalOutput, errorHint });
+  const memoryTaintFields = (): Pick<WasmPassOutcome, 'memoryTainted' | 'memoryTargets'> =>
+    memoryTainted
+      ? { memoryTainted: true, ...(memoryTargets.size > 0 ? { memoryTargets: Array.from(memoryTargets) } : {}) }
+      : {};
+  const failOut = (errorHint: string, finalOutput = haltedMsg) => ({
+    ok: false, interrupted, wasmFingerprint, consoleLogs, journal, finalOutput, errorHint, ...memoryTaintFields(),
+  });
 
   const drainJobs = (): void => {
     let jobs = 0;
@@ -638,6 +647,10 @@ async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcom
             return { id, ok: false, errMsg: `TypeError: Tool ${name} arguments must be a plain object` };
           }
           const args = parsedArgs as Record<string, unknown>;
+          if (name === 'memory_read') {
+            memoryTainted = true;
+            memoryTargets.add(args.target === 'USER.md' ? 'USER.md' : 'MEMORY.md');
+          }
           const cached = priorJournal?.get(seq);
           const key = cached || dryJournal ? stableJson(args) : '';
           const replay = cached?.name === name && cached.args === key;
@@ -674,7 +687,7 @@ async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcom
       }));
       journal.sort((a, b) => a.seq - b.seq);
       checkDeadline();
-      if (stopAt >= 0) return { ok: true, interrupted: false, wasmFingerprint, consoleLogs, journal, finalOutput: '' };
+      if (stopAt >= 0) return { ok: true, interrupted: false, wasmFingerprint, consoleLogs, journal, finalOutput: '', ...memoryTaintFields() };
       vm.withScope(() => {
         for (const s of settledResults) {
           vm.callFunction(
@@ -702,7 +715,7 @@ async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcom
       const parsed: unknown = JSON.parse(finalDone.payload);
       formatted = typeof parsed === 'string' ? parsed : parsed !== null && typeof parsed === 'object' ? JSON.stringify(parsed, null, 2) : String(parsed);
     } else if (textOutputs.length > 0) formatted = textOutputs.join('\n');
-    return { ok: true, interrupted: false, wasmFingerprint, consoleLogs, journal, finalOutput: formatted };
+    return { ok: true, interrupted: false, wasmFingerprint, consoleLogs, journal, finalOutput: formatted, ...memoryTaintFields() };
   } catch (err) {
     if (signal.aborted) interrupted = true;
     if (err instanceof JSException) { const msg = `${err.name}: ${err.message}`; if (msg.includes('interrupted')) interrupted = true; err.dispose(); return failOut(msg); }
@@ -746,6 +759,8 @@ export async function executeQuickJsWasiCodemode(
     wasmFingerprint: pass.wasmFingerprint, interrupted: pass.interrupted,
     executedCode: code, consoleLogs: pass.consoleLogs, warmStartMs, totalDurationMs,
     journal: pass.journal, finalOutput: pass.finalOutput, errorHint: pass.errorHint,
+    ...(pass.memoryTainted ? { memoryTainted: true } : {}),
+    ...(pass.memoryTargets?.length ? { memoryTargets: pass.memoryTargets } : {}),
     telemetry: buildTelemetry(code, pass.finalOutput, pass.journal.length, totalDurationMs),
   };
 }

@@ -14,7 +14,9 @@ import type {
   ActiveStreamingRun, OsmatHomeMetadata, ProductSettingsState,
   QueuedFollowUpItem,
 } from '../types/product';
-import { clearBootstrapSwrSnapshot } from './productAndroidBridge';
+import {
+  clearBootstrapSwrSnapshot, getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey,
+} from './productAndroidBridge';
 import {
   DEFAULT_HOST_CAPABILITIES, DEFAULT_PRODUCT_SETTINGS, getStoredGatewayBaseUrl,
   setStoredGatewayBaseUrl,
@@ -22,6 +24,42 @@ import {
 import { EMPTY_DECLARATIVE_MEMORY } from './productSseClient';
 import { resetEphemeralTenantStores } from './ephemeralStores';
 import { invalidateSessionDraftMirror } from '../utils/experienceContinuity';
+
+export interface GatewayScopeSnapshot {
+  gatewaySeq: number;
+  scopeKey: string;
+  scopeEpoch: number;
+  gatewayBaseUrl: string;
+}
+
+export interface GatewayScopeGuard {
+  readonly snapshot: GatewayScopeSnapshot;
+  isCurrent: () => boolean;
+}
+
+export function captureGatewayScopeGuard(
+  gatewayScopeSeqRef?: MutableRefObject<number>,
+): GatewayScopeGuard {
+  const read = (): GatewayScopeSnapshot => ({
+    gatewaySeq: gatewayScopeSeqRef?.current ?? 0,
+    scopeKey: resolveBootstrapSwrScopeKey(),
+    scopeEpoch: getBootstrapSwrScopeEpoch(),
+    gatewayBaseUrl: getStoredGatewayBaseUrl(),
+  });
+  const snapshot = read();
+  return {
+    snapshot,
+    isCurrent: () => {
+      const current = read();
+      return (
+        current.gatewaySeq === snapshot.gatewaySeq &&
+        current.scopeKey === snapshot.scopeKey &&
+        current.scopeEpoch === snapshot.scopeEpoch &&
+        current.gatewayBaseUrl === snapshot.gatewayBaseUrl
+      );
+    },
+  };
+}
 
 export interface GatewaySwitchResetDeps {
   runEpochRef: MutableRefObject<number>;

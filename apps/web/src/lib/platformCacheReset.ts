@@ -2,16 +2,20 @@
  * Platform Gateway Tenant Cache Reset (`platformCacheReset.ts`).
  * Clears tenant-scoped remote caches from browser storage on workspace switch,
  * sign-out, or confirmed auth expiration while preserving non-tenant UI preferences
- * (`osmat.v24.ui-prefs`, `osmat-theme`, sidebar layout keys).
+ * (`osmat.v24.ui-prefs`, `osmat-theme`, sidebar layout keys) and user-scoped
+ * `PLATFORM_PUSH_OWNER_STORAGE_KEY` (cleared by `disablePlatformWebPush` on
+ * sign-out, auth expiry, or cold-boot 401).
  * Author: Tanner
  */
 import { clearAgentHubInsightsCache } from './agenthubInsightsCache';
+import { clearApprovalCommandAttempts, clearQuestionCommandAttempts } from '../state/agentHubFsm';
 import { clearCachedRemoteSessionEvents } from '../state/agentHubPreload';
-import { disconnectArchiveSync } from '../state/archivedSessionsStore';
+import { disconnectArchiveSync, resetArchiveCapabilities } from '../state/archivedSessionsStore';
 import { clearBootstrapSwrSnapshot, LS_PRODUCT_KEYS } from '../state/productAndroidBridge';
 import { clearAllQuestionDrafts } from '../state/questionDraftStore';
+import { resetRemoteComposerCapabilities } from '../state/remoteSessionPreferences';
+import { resetDraftEndpointCapabilities } from '../state/useSharedDraft';
 import { invalidateSessionDraftMirror, resetScrollPositionMemory } from '../utils/experienceContinuity';
-import { PLATFORM_PUSH_OWNER_STORAGE_KEY } from './platformPush';
 import { resetEphemeralTenantStores } from '../state/ephemeralStores';
 
 const TENANT_LOCAL_STORAGE_KEYS: readonly string[] = [
@@ -20,7 +24,6 @@ const TENANT_LOCAL_STORAGE_KEYS: readonly string[] = [
   'osmat.v25.session-drafts',
   'osmat.draft-sync-lru',
   'osmat.v26.remote-launch-agent',
-  PLATFORM_PUSH_OWNER_STORAGE_KEY,
   ...Object.values(LS_PRODUCT_KEYS),
 ];
 
@@ -84,9 +87,14 @@ export function clearPlatformTenantCaches(): void {
   clearBootstrapSwrSnapshot();
   clearAgentHubInsightsCache();
   clearCachedRemoteSessionEvents();
+  clearApprovalCommandAttempts();
+  clearQuestionCommandAttempts();
   clearAllQuestionDrafts();
   if (typeof window === 'undefined') {
     disconnectArchiveSync();
+    resetArchiveCapabilities();
+    resetDraftEndpointCapabilities();
+    resetRemoteComposerCapabilities();
     return;
   }
   const local = (() => {
@@ -100,5 +108,8 @@ export function clearPlatformTenantCaches(): void {
   safeRemoveStorageKeys(session, TENANT_SESSION_STORAGE_KEYS);
   safeRemoveStorageKeys(session, collectTenantDynamicKeys(session));
   disconnectArchiveSync();
+  resetArchiveCapabilities();
+  resetDraftEndpointCapabilities();
+  resetRemoteComposerCapabilities();
   safeRemoveStorageKeys(local, [ARCHIVED_REMOTE_SCOPE_KEY]);
 }
