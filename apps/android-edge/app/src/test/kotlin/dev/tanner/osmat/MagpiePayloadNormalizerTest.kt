@@ -736,5 +736,39 @@ class MagpiePayloadNormalizerTest {
         assertEquals(6L, summary7d["requests"]!!.jsonPrimitive.longOrNull)
         assertEquals(660L, summary7d["totalTokens"]!!.jsonPrimitive.longOrNull)
         assertEquals(0.6, summary7d["costUsd"]!!.jsonPrimitive.doubleOrNull!!, 0.0001)
+
+        // 4. Inclusive provider missing input_tokens preserves verifiable cache lower bound
+        assertEquals(200.0, MagpiePayloadNormalizer.resolveUsageTotalTokens(buildJsonObject { put("provider", "openai") }, 0.0, 0.0, 200.0, 0.0), 0.0001)
+        assertEquals(230.0, MagpiePayloadNormalizer.resolveUsageTotalTokens(buildJsonObject { put("provider", "openai") }, 0.0, 30.0, 200.0, 0.0), 0.0001)
+        assertEquals(150.0, MagpiePayloadNormalizer.resolveUsageTotalTokens(buildJsonObject { put("provider", "gemini") }, 0.0, 0.0, 0.0, 150.0), 0.0001)
+        assertEquals(100.0, MagpiePayloadNormalizer.resolveUsageTotalTokens(buildJsonObject { put("provider", "openai") }, 100.0, 0.0, 50.0, 0.0), 0.0001)
+        val missingInputBuckets = MagpiePayloadNormalizer.normalizeBucketList(
+            buildJsonArray {
+                add(
+                    buildJsonObject {
+                        put("provider", "openai")
+                        put("cache_read_tokens", 200)
+                    },
+                )
+                add(
+                    buildJsonObject {
+                        put("model", "gpt-5")
+                        put("output_tokens", 30)
+                        put("cache_read_tokens", 200)
+                    },
+                )
+                add(
+                    buildJsonObject {
+                        put("model", "gemini-2.5-pro")
+                        put("input_tokens", 100)
+                        put("output_tokens", 30)
+                        put("cache_read_tokens", 50)
+                    },
+                )
+            },
+        )
+        assertEquals(200L, missingInputBuckets[0]["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(230L, missingInputBuckets[1]["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(130L, missingInputBuckets[2]["totalTokens"]!!.jsonPrimitive.longOrNull)
     }
 }

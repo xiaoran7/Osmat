@@ -185,7 +185,7 @@ internal object MagpiePayloadNormalizer {
         firstOptNum(raw, "total_tokens", "totalTokens", "tokens")?.let { return it }
         return when (resolveCacheAccountingMode(raw, contextHint)) {
             "exclusive" -> input + output + cacheRead + cacheWrite
-            "inclusive" -> input + output
+            "inclusive" -> maxOf(input, cacheRead, cacheWrite) + output
             else -> if (cacheWrite > 0.0 || cacheRead > input) {
                 input + output + cacheRead + cacheWrite
             } else {

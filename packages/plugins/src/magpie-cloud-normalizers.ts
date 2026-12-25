@@ -180,7 +180,7 @@ export function resolveUsageTotalTokens(
     return input + output + cacheRead + cacheWrite;
   }
   if (mode === 'inclusive') {
-    return input + output;
+    return Math.max(input, cacheRead, cacheWrite) + output;
   }
   if (cacheWrite > 0 || cacheRead > input) {
     return input + output + cacheRead + cacheWrite;

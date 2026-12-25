@@ -218,4 +218,45 @@ describe('@osmat/plugins Magpie pure payload normalizers', () => {
     expect(agg7d).toMatchObject({ requests: 6, totalTokens: 660 });
     expect(agg7d?.costUsd).toBeCloseTo(0.6, 6);
   });
+
+  it('preserves verifiable cache lower bound when inclusive providers omit input_tokens', () => {
+    // Missing input & output with non-zero cacheRead on inclusive provider must not become 0
+    expect(resolveOptionalUsageTotalTokens({ provider: 'openai' }, null, null, 200, null)).toBe(200);
+    // Missing input with output=30 and cacheRead=200 must not drop below known cacheRead (200 + 30 = 230)
+    expect(resolveOptionalUsageTotalTokens({ provider: 'openai' }, null, 30, 200, null)).toBe(230);
+    // Missing input with cacheWrite only on inclusive provider preserves verifiable lower bound
+    expect(resolveOptionalUsageTotalTokens({ provider: 'gemini' }, null, null, null, 150)).toBe(150);
+    // Known input >= cacheRead still uses inclusive input + output without double-counting
+    expect(resolveOptionalUsageTotalTokens({ provider: 'openai' }, 100, 0, 50, null)).toBe(100);
+    expect(resolveOptionalUsageTotalTokens({ provider: 'openai' }, 100, 30, 50, null)).toBe(130);
+    // All token fields omitted still resolves to null (unknown)
+    expect(resolveOptionalUsageTotalTokens({ provider: 'openai' }, null, null, null, null)).toBeNull();
+
+    // Provider-specific fixtures through normalizeRequestRow & normalizeBucketList
+    const openaiMissingInputReq = normalizeRequestRow(
+      { id: 'req-openai-no-in', provider: 'openai', model: 'gpt-5', cache_read_tokens: 200 },
+      0,
+    );
+    expect(openaiMissingInputReq.inputTokens).toBeNull();
+    expect(openaiMissingInputReq.totalTokens).toBe(200);
+
+    const openaiOutOnlyReq = normalizeRequestRow(
+      { id: 'req-openai-out-only', provider: 'openai', model: 'gpt-5', output_tokens: 30, cache_read_tokens: 200 },
+      1,
+    );
+    expect(openaiOutOnlyReq.totalTokens).toBe(230);
+
+    const buckets = normalizeBucketList([
+      { provider: 'openai', cache_read_tokens: 200 },
+      { model: 'gpt-5', output_tokens: 30, cache_read_tokens: 200 },
+      { model: 'gemini-2.5-pro', input_tokens: 100, output_tokens: 30, cache_read_tokens: 50 },
+      { model: 'claude-sonnet-4-6', output_tokens: 30, cache_read_tokens: 200 },
+    ]);
+    expect(buckets.map((b) => [b.key, b.totalTokens])).toEqual([
+      ['openai', 200],
+      ['gpt-5', 230],
+      ['gemini-2.5-pro', 130],
+      ['claude-sonnet-4-6', 230],
+    ]);
+  });
 });
