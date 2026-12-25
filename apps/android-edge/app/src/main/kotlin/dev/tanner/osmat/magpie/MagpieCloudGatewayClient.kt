@@ -458,9 +458,10 @@ class MagpieCloudGatewayClient(
         if (!clean.matches(SAFE_MCP_SERVER_REGEX)) {
             return GatewayCallResult(false, 400, """{"ok":false,"server":"","tools":[],"error":"invalid_mcp_server"}""")
         }
+        val requestId = "osmat_list_${System.currentTimeMillis()}"
         val rpcBody = buildJsonObject {
             put("jsonrpc", "2.0")
-            put("id", "osmat_list_${System.currentTimeMillis()}")
+            put("id", requestId)
             put("method", "tools/list")
             put("params", buildJsonObject {})
         }.toString()
@@ -471,7 +472,7 @@ class MagpieCloudGatewayClient(
             extraHeaders = mapOf("Accept" to "application/json, text/event-stream"),
             timeoutMs = 10_000,
         )
-        return MagpiePayloadNormalizer.normalizeMcpToolsResult(json, clean, res)
+        return MagpiePayloadNormalizer.normalizeMcpToolsResult(json, clean, res, requestId)
     }
 
     fun callMcpTool(server: String, tool: String, arguments: JsonElement = buildJsonObject {}): GatewayCallResult {
@@ -480,9 +481,10 @@ class MagpieCloudGatewayClient(
         if (!cleanServer.matches(SAFE_MCP_SERVER_REGEX) || cleanTool.isEmpty()) {
             return GatewayCallResult(false, 400, """{"ok":false,"server":"","tool":"","contentText":"","error":"invalid_mcp_call"}""")
         }
+        val requestId = "osmat_${System.currentTimeMillis()}"
         val rpcBody = buildJsonObject {
             put("jsonrpc", "2.0")
-            put("id", "osmat_${System.currentTimeMillis()}")
+            put("id", requestId)
             put("method", "tools/call")
             put("params", buildJsonObject {
                 put("name", cleanTool)
@@ -510,7 +512,7 @@ class MagpieCloudGatewayClient(
                 errorCode = res.errorCode,
             )
         }
-        val rpcObj = MagpiePayloadNormalizer.parseMcpRpcEnvelope(json, res.rawText.ifBlank { res.bodyJson })
+        val rpcObj = MagpiePayloadNormalizer.parseMcpRpcEnvelope(json, res.rawText.ifBlank { res.bodyJson }, requestId)
         return MagpiePayloadNormalizer.normalizeMcpCallResult(cleanServer, cleanTool, rpcObj, res.bodyJson)
     }
 
