@@ -267,6 +267,15 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       void reconcile();
     }, debounceMs);
   };
+  const persistSavedRevision = (saved: SharedDraftSnapshot, initial: string): boolean => {
+    if (typeof saved.text === 'string' && saved.text !== initial) return false;
+    const latestStored = readLocalJson<Sync | null>(storageKey, null);
+    if (latestStored && latestStored.revision > saved.revision) return true;
+    const dirty = getText() !== initial
+      || Boolean(latestStored && latestStored.revision === saved.revision && latestStored.dirty);
+    remember(saved.revision, dirty);
+    return true;
+  };
   const handleConflictSnapshot = (remote: SharedDraftSnapshot, initial: string) => {
     if (remote.text === initial) {
       remember(remote.revision, getText() !== initial);
@@ -297,13 +306,13 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
     try {
       if (currentSync !== null && currentSync.dirty) {
         const saved = await request(path, { action: 'save_draft', text: initial, revision: currentSync.revision });
+        const matched = persistSavedRevision(saved, initial);
         if (!active) return;
         setDraftEndpointCapability(endpoint, 'supported');
-        if (typeof saved.text === 'string' && saved.text !== initial) {
+        if (!matched) {
           handleConflictSnapshot(saved, initial);
           return;
         }
-        remember(saved.revision, getText() !== initial);
         resetPollInterval();
         onConflict(null);
         onStatus('synced', null);
@@ -335,12 +344,12 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       }
       if (action === 'push') {
         const saved = await request(path, { action: 'save_draft', text: initial, revision: remote.revision });
+        const matched = persistSavedRevision(saved, initial);
         if (!active) return;
-        if (typeof saved.text === 'string' && saved.text !== initial) {
+        if (!matched) {
           handleConflictSnapshot(saved, initial);
           return;
         }
-        remember(saved.revision, getText() !== initial);
         onConflict(null);
         onStatus('synced', null);
         return;

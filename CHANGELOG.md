@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复草稿同步在切换会话卸载时丢弃在途 `save_draft` 回执及重连后未重置草稿能力缓存的问题：`createSharedDraftSync` 在 `!active` 早退前先以单调修订号守卫落盘已确认的 `saved.revision`（保留卸载后本地编辑或 `clear()` 产生的 `dirty: true`，并跳过文本不匹配或低修订号迟到回执且不触发已卸载 UI 回调），消除返回续写时的误报 409 冲突；`useAgentHubStore` 的 `resetConnection()` 通过 `useAgentHubEndpoint.ts` 抽离的 `resetRemoteConnectionCaches()` 同步调用 `resetDraftEndpointCapabilities()`，使升级后的网关在重连时无需刷新页面即可恢复草稿同步。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。

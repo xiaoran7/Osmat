@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { clearAgentHubInsightsCache, preloadRemoteUsageSummary } from '../lib/agenthubInsightsCache';
+import { preloadRemoteUsageSummary } from '../lib/agenthubInsightsCache';
 import { enrichSessionsWithRunners, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { syncControlPhaseForSession } from '../lib/codexControlView';
 import { nativeSessionId } from '../lib/conversationList';
@@ -18,7 +18,7 @@ import {
 } from './agentHubDiff';
 import { createIdempotencyGuard, useNetworkStatus } from '../utils/experienceContinuity';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
-import { syncRemoteArchives, disconnectArchiveSync, formatArchiveSyncFailureToast } from './archivedSessionsStore';
+import { syncRemoteArchives, formatArchiveSyncFailureToast } from './archivedSessionsStore';
 import { syncPendingChoices } from './remoteSessionPreferences';
 import {
   applyBindingUpdatesToSessions, applyGlobalStreamFrameToInterventions, applyPromptReceipt,
@@ -29,7 +29,7 @@ import {
   type GlobalRemoteQuestion, type MergedRemoteTranscriptItem, type OptimisticRemotePrompt,
 } from './agentHubFsm';
 import {
-  clearCachedRemoteSessionEvents, createRemotePreloader, flushTaggedRemoteFrames,
+  createRemotePreloader, flushTaggedRemoteFrames,
   getCachedRemoteSessionEvents, peekRemoteSession, remoteSessionCacheKey, setActiveRemoteCacheKey, setCachedRemoteSessionEvents,
   type TaggedRemoteFrame,
 } from './agentHubPreload';
@@ -44,7 +44,7 @@ import { resolveGatewaySnapshotFeedback } from './agentHubGatewayFeedback';
 import { createAuthPauseGuard, startAuthGuardedInterval, startAuthGuardedPoller } from '../lib/remoteStreamGuard';
 import { createRateLimitCooldownTracker, resolveRateLimitedPollDelayMs, syncRateLimitFromFeedback } from '../lib/rateLimitCooldown';
 import { createRunnerHelloTracker } from './agentHubHelloTracker';
-import { useAgentHubEndpoint } from './useAgentHubEndpoint';
+import { resetRemoteConnectionCaches, useAgentHubEndpoint } from './useAgentHubEndpoint';
 import { androidWorkBridge, isAppInBackground } from './notificationsBridge';
 import { useStablePendingCount, useVisibleApprovals } from './useVisibleApprovals';
 import { titleKey, usePromptTitleVersion, useRemoteSessionTitles } from './remoteSessionTitles';
@@ -55,7 +55,7 @@ import {
 } from './useAgentHubActions';
 import { createAgentHubWakeController } from './agentHubWake';
 import { applyExplicitRemoteSelection } from './agentHubNativeHandoff';
-import { clearAllQuestionDrafts, pruneQuestionDraftsForRunners } from './questionDraftStore';
+import { pruneQuestionDraftsForRunners } from './questionDraftStore';
 
 export type {
   ActiveRemoteTarget, AgentHubControlPhase, AgentHubGatewayPhase, AgentHubGlobalStore,
@@ -168,7 +168,7 @@ export function useAgentHubStore(params: {
   useEffect(() => preloader.clear, [preloader, endpointKey]);
 
   const resetConnection = useCallback(() => {
-    disconnectArchiveSync();
+    resetRemoteConnectionCaches();
     connectionEpochRef.current += 1;
     navigationEpochRef.current += 1;
     helloEpochRef.current += 1;
@@ -180,9 +180,6 @@ export function useAgentHubStore(params: {
     snapshotRunner.current.abort();
     historyRequest.current?.abort();
     pendingRefresh.current = null;
-    clearCachedRemoteSessionEvents();
-    clearAgentHubInsightsCache();
-    clearAllQuestionDrafts();
     backoffAttemptRef.current = 0;
     globalCursorRef.current = 0;
     snapshotCursorRef.current = 0;
