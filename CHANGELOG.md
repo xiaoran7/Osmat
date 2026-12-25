@@ -6,7 +6,11 @@
 
 ## [Unreleased]
 
-- 加固 Android 工作区长期记忆文件（`workspace-summary.json`）的启动容错与原子落盘（`AndroidDreams.kt`、`AtomicFileSupport.kt`）：启动读取遇到空文件、截断或畸形 JSON 时不再抛出未捕获异常导致服务启动崩溃，而是将其隔离备份为 `workspace-summary.json.corrupt.<timestamp>.bak`（重命名失败时降级为复制后删除，仍失败则保留原文件并记录告警）、暴露 `summary_corrupted` 错误并在后续有效写入成功后清除；所有摘要保存统一经 `AtomicFileSupport.writeAtomically` 执行 `flush` + `fsync` + `AtomicMoveNotSupportedException` 降级替换，磁盘写入 `IOException` 显式返回 HTTP `500`（`summary_save_failed`）且不污染内存状态，补充 `AndroidDreamsTest.kt` 回归单测。
+- 加固 Android 工作区长期记忆文件（`workspace-summary.json`）的启动容错与原子落盘（`AndroidDreams.kt`、`AtomicFileSupport.kt`）：启动读取遇到空文件、截断或畸形 JSON 时不再抛出未捕获异常导致服务启动崩溃，而是复用共享 `AtomicFileSupport.quarantineCorruptFile` 将受损文件隔离备份为 `workspace-summary.json.corrupt.<timestamp>.bak`（重命名失败时降级为复制后删除，仍失败则清理半成品备份、保留原文件并记录告警）、暴露 `summary_corrupted` 错误并在后续有效写入成功后清除；所有摘要保存统一经 `AtomicFileSupport.writeAtomically` 执行 `flush` + `fsync` + `AtomicMoveNotSupportedException` 降级替换，磁盘写入 `IOException` 显式返回 HTTP `500`（`summary_save_failed`）且不污染内存状态，补充 `AndroidDreamsTest.kt` 回归单测。
+
+## [2.11.1] - 2026-12-25
+
+- 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
