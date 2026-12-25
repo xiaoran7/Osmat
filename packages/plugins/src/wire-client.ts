@@ -84,7 +84,7 @@ export function resolveModelListUrl(endpointBase: string): string {
     .replace(/[?#].*$/, '')
     .replace(/\/+$/, '')
     .replace(/\/v1\/(?:models|chat\/completions|responses|messages)$/i, '/v1');
-  return /\/openai$/i.test(base) ? `${base}/models` : `${base.replace(/\/v1$/i, '')}/v1/models`;
+  return /[^/]\/openai$/i.test(base) ? `${base}/models` : `${base.replace(/\/v1$/i, '')}/v1/models`;
 }
 
 export function buildWireRequestHeaders(params: {
