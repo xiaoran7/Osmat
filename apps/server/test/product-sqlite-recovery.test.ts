@@ -5,6 +5,27 @@ import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const fsHooks = vi.hoisted(() => ({
+  renameSync: null as null | ((oldPath: string, newPath: string, realRenameSync: (a: string, b: string) => void) => void),
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const wrappedRenameSync: typeof actual.renameSync = (oldPath, newPath) => {
+    if (fsHooks.renameSync) {
+      fsHooks.renameSync(String(oldPath), String(newPath), actual.renameSync);
+      return;
+    }
+    actual.renameSync(oldPath, newPath);
+  };
+  return {
+    ...actual,
+    default: { ...actual.default, renameSync: wrappedRenameSync },
+    renameSync: wrappedRenameSync,
+  };
+});
+
 import { createOsmatServer, ProductStore } from '../src/index.js';
 import {
   isCorruptSqliteError,
@@ -13,6 +34,8 @@ import {
 } from '../src/product-sqlite.js';
 import {
   initProductSqliteSchema,
+  quarantineCorruptSqliteFiles,
+  type QuarantineFsOps,
   type SqliteDatabaseLike,
 } from '../src/product-sqlite-schema.js';
 
@@ -20,6 +43,7 @@ describe('SQLite corruption quarantine and server startup recovery', () => {
   const cleanups: Array<() => Promise<void> | void> = [];
 
   afterEach(async () => {
+    fsHooks.renameSync = null;
     vi.restoreAllMocks();
     while (cleanups.length > 0) {
       await cleanups.pop()?.();
@@ -98,6 +122,137 @@ describe('SQLite corruption quarantine and server startup recovery', () => {
     recovered.setKvJson('fresh', { recovered: true });
     recovered.flushSync();
     expect(recovered.getKvJson<{ recovered: boolean }>('fresh')).toEqual({ recovered: true });
+  });
+
+  it('rolls back partial moves with a pure filesystem mock when stage-2 sidecar or main rename fails, then quarantines as one group on next startup', () => {
+    const dbPath = '/mock/data/osmat-product.db';
+    const walPath = `${dbPath}-wal`;
+    const shmPath = `${dbPath}-shm`;
+    const files = new Map<string, string>([
+      [dbPath, 'corrupt-main-bytes'],
+      [walPath, 'corrupt-wal-bytes'],
+      [shmPath, 'corrupt-shm-bytes'],
+    ]);
+
+    let walRenameAttempts = 0;
+    let failMainRename = false;
+    const mockFs: QuarantineFsOps = {
+      existsSync: (p) => files.has(p),
+      renameSync: (from, to) => {
+        if (from === walPath) {
+          walRenameAttempts += 1;
+          if (walRenameAttempts === 1) {
+            throw Object.assign(new Error('EBUSY: wal locked before close'), { code: 'EBUSY' });
+          }
+          if (walRenameAttempts === 2) {
+            throw Object.assign(new Error('EPERM: wal still locked in stage 2'), { code: 'EPERM' });
+          }
+        }
+        if (failMainRename && from === dbPath) {
+          throw Object.assign(new Error('EACCES: main db rename denied'), { code: 'EACCES' });
+        }
+        const payload = files.get(from);
+        if (payload === undefined) {
+          throw Object.assign(new Error(`ENOENT: ${from}`), { code: 'ENOENT' });
+        }
+        files.delete(from);
+        files.set(to, payload);
+      },
+    };
+
+    // Attempt 1: stage-1 -wal EBUSY (ignored), -shm succeeds, handle closes, stage-2 -wal throws EPERM.
+    const onBeforeMainRename = vi.fn();
+    expect(() => quarantineCorruptSqliteFiles(dbPath, onBeforeMainRename, mockFs)).toThrow(/EPERM: wal still locked in stage 2/);
+    expect(onBeforeMainRename).toHaveBeenCalledTimes(1);
+    expect([...files.keys()].sort()).toEqual([dbPath, shmPath, walPath].sort());
+    expect(files.get(dbPath)).toBe('corrupt-main-bytes');
+    expect(files.get(walPath)).toBe('corrupt-wal-bytes');
+    expect(files.get(shmPath)).toBe('corrupt-shm-bytes');
+
+    // Attempt 2: both sidecars move cleanly, then main DB rename throws EACCES -> both sidecars roll back.
+    failMainRename = true;
+    expect(() => quarantineCorruptSqliteFiles(dbPath, onBeforeMainRename, mockFs)).toThrow(/EACCES: main db rename denied/);
+    expect([...files.keys()].sort()).toEqual([dbPath, shmPath, walPath].sort());
+    expect(files.get(dbPath)).toBe('corrupt-main-bytes');
+    expect(files.get(walPath)).toBe('corrupt-wal-bytes');
+    expect(files.get(shmPath)).toBe('corrupt-shm-bytes');
+
+    // Attempt 3 (next startup after transient lock clears): all three move together under one backup suffix.
+    failMainRename = false;
+    const { backupPath, quarantinedFiles } = quarantineCorruptSqliteFiles(dbPath, onBeforeMainRename, mockFs);
+    const suffix = backupPath.slice(`${dbPath}.corrupt.`.length);
+    expect(suffix.length).toBeGreaterThan(0);
+    expect(files.has(dbPath)).toBe(false);
+    expect(files.has(walPath)).toBe(false);
+    expect(files.has(shmPath)).toBe(false);
+    expect(quarantinedFiles.sort()).toEqual([
+      `${dbPath}.corrupt.${suffix}`,
+      `${walPath}.corrupt.${suffix}`,
+      `${shmPath}.corrupt.${suffix}`,
+    ].sort());
+    expect(files.get(`${dbPath}.corrupt.${suffix}`)).toBe('corrupt-main-bytes');
+    expect(files.get(`${walPath}.corrupt.${suffix}`)).toBe('corrupt-wal-bytes');
+    expect(files.get(`${shmPath}.corrupt.${suffix}`)).toBe('corrupt-shm-bytes');
+  });
+
+  it('keeps corrupt DB and sidecars intact when quarantine rename fails during ProductSqliteEngine startup, preventing empty-DB restart and recovering as one group next boot', async () => {
+    const sqlite = tryLoadNodeSqlite();
+    if (!sqlite) return;
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-sqlite-stage2-fail-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const dbPath = join(dataDir, 'osmat-product.db');
+    const walPath = `${dbPath}-wal`;
+    const shmPath = `${dbPath}-shm`;
+    const garbage = Buffer.from('not-a-valid-sqlite-database-payload-stage2-fail');
+    writeFileSync(dbPath, garbage);
+    writeFileSync(walPath, Buffer.from('corrupt-wal-bytes'));
+    writeFileSync(shmPath, Buffer.from('corrupt-shm-bytes'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    let mainRenameAttempts = 0;
+    fsHooks.renameSync = (from, to, realRenameSync) => {
+      if (from === dbPath) {
+        mainRenameAttempts += 1;
+        if (mainRenameAttempts === 1) {
+          throw Object.assign(new Error('EPERM: main db locked in stage 2'), { code: 'EPERM' });
+        }
+      }
+      realRenameSync(from, to);
+    };
+
+    // First startup: stage-1 moves -wal and -shm, closeDb runs, stage-2 main dbPath rename throws EPERM -> rolls back sidecars.
+    expect(() => new ProductSqliteEngine(dataDir, { debounceMs: 0 })).toThrow(/EPERM: main db locked in stage 2/);
+    expect(mainRenameAttempts).toBe(1);
+
+    // Original corrupt DB and both sidecars must remain in place with zero split .corrupt.* artifacts.
+    expect(readFileSync(dbPath)).toEqual(garbage);
+    expect(readFileSync(walPath, 'utf8')).toBe('corrupt-wal-bytes');
+    expect(existsSync(shmPath)).toBe(true);
+    expect(readdirSync(dataDir).filter((f) => f.includes('.corrupt.'))).toHaveLength(0);
+
+    // Next automatic restart (after lock clears): quarantines all three files under one matching backup suffix.
+    fsHooks.renameSync = null;
+    const recovered = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    cleanups.push(() => { recovered.close(); });
+
+    const files = readdirSync(dataDir);
+    const dbBackups = files.filter((f) => f.startsWith('osmat-product.db.corrupt.'));
+    const walBackups = files.filter((f) => f.startsWith('osmat-product.db-wal.corrupt.'));
+    const shmBackups = files.filter((f) => f.startsWith('osmat-product.db-shm.corrupt.'));
+    expect(dbBackups).toHaveLength(1);
+    expect(walBackups).toHaveLength(1);
+    expect(shmBackups).toHaveLength(1);
+    const suffix = dbBackups[0]!.slice('osmat-product.db.corrupt.'.length);
+    expect(walBackups[0]).toBe(`osmat-product.db-wal.corrupt.${suffix}`);
+    expect(shmBackups[0]).toBe(`osmat-product.db-shm.corrupt.${suffix}`);
+    expect(readFileSync(join(dataDir, dbBackups[0]!))).toEqual(garbage);
+    expect(readFileSync(join(dataDir, walBackups[0]!), 'utf8')).toBe('corrupt-wal-bytes');
+    expect(existsSync(join(dataDir, shmBackups[0]!))).toBe(true);
+
+    recovered.setKvJson('afterStage2Recovery', { ok: true });
+    recovered.flushSync();
+    expect(recovered.getKvJson<{ ok: boolean }>('afterStage2Recovery')).toEqual({ ok: true });
   });
 
   it('recovers ProductStore when a corrupt B-tree page fails during initial listSessionMeta read', async () => {

@@ -470,27 +470,49 @@ export function isCorruptSqliteError(err: unknown): boolean {
   );
 }
 
+export interface QuarantineFsOps {
+  existsSync: (path: string) => boolean;
+  renameSync: (oldPath: string, newPath: string) => void;
+}
+
 export function quarantineCorruptSqliteFiles(
   dbPath: string,
   onBeforeMainRename?: () => void,
+  fsOps: QuarantineFsOps = { existsSync, renameSync },
 ): { backupPath: string; quarantinedFiles: string[] } {
   const baseTs = Date.now();
   let suffix = String(baseTs);
   let seq = 0;
-  while (existsSync(`${dbPath}.corrupt.${suffix}`)) {
+  const hasSuffixCollision = (candidate: string): boolean =>
+    fsOps.existsSync(`${dbPath}.corrupt.${candidate}`) ||
+    fsOps.existsSync(`${dbPath}-wal.corrupt.${candidate}`) ||
+    fsOps.existsSync(`${dbPath}-shm.corrupt.${candidate}`);
+  while (hasSuffixCollision(suffix)) {
     seq += 1;
     suffix = `${baseTs}-${seq}`;
   }
   const backupPath = `${dbPath}.corrupt.${suffix}`;
-  const quarantinedFiles: string[] = [];
+  const moved: Array<{ from: string; to: string }> = [];
+  const movedSources = new Set<string>();
+  const rollbackMoved = (): void => {
+    for (let i = moved.length - 1; i >= 0; i -= 1) {
+      const { from, to } = moved[i]!;
+      try {
+        if (fsOps.existsSync(to) && !fsOps.existsSync(from)) {
+          fsOps.renameSync(to, from);
+        }
+      } catch { /* best-effort rollback; preserve original error */ }
+    }
+  };
   const moveSidecars = (ignoreBusy: boolean): void => {
     for (const ext of ['-wal', '-shm']) {
       const sidecarPath = `${dbPath}${ext}`;
-      if (!existsSync(sidecarPath)) continue;
+      if (movedSources.has(sidecarPath) || !fsOps.existsSync(sidecarPath)) continue;
       const targetPath = `${sidecarPath}.corrupt.${suffix}`;
       try {
-        renameSync(sidecarPath, targetPath);
-        quarantinedFiles.push(targetPath);
+        fsOps.renameSync(sidecarPath, targetPath);
+        moved.push({ from: sidecarPath, to: targetPath });
+        movedSources.add(sidecarPath);
       } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code;
         if (code === 'ENOENT' || (ignoreBusy && (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES'))) continue;
@@ -498,19 +520,26 @@ export function quarantineCorruptSqliteFiles(
       }
     }
   };
-  if (onBeforeMainRename) {
-    try {
-      moveSidecars(true);
-    } finally {
-      onBeforeMainRename();
+  try {
+    if (onBeforeMainRename) {
+      try {
+        moveSidecars(true);
+      } finally {
+        onBeforeMainRename();
+      }
     }
+    // Move all remaining sidecars before renaming the main DB file so a stage-2
+    // sidecar failure never leaves dbPath missing or splits the recovery group.
+    moveSidecars(false);
+    if (fsOps.existsSync(dbPath)) {
+      fsOps.renameSync(dbPath, backupPath);
+      moved.push({ from: dbPath, to: backupPath });
+    }
+    return { backupPath, quarantinedFiles: moved.map((item) => item.to) };
+  } catch (err) {
+    rollbackMoved();
+    throw err;
   }
-  if (existsSync(dbPath)) {
-    renameSync(dbPath, backupPath);
-    quarantinedFiles.push(backupPath);
-  }
-  moveSidecars(false);
-  return { backupPath, quarantinedFiles };
 }
 
 function rebuildSessionFtsIndex(db: SqliteDatabaseLike): void {
