@@ -11,6 +11,7 @@
 - 修复 `TeamService`（`apps/server/src/team-service.ts`）中`[done]` 汇报在运行结束后重复追加 `system` `result` 汇报以及用户插话抢占（`result.superseded`）永久消耗 `runsLeft` 预算的问题：`execute()` 把 `[done]` 汇报与显式 `@` 留言视为已汇报，未提及任何人的进度留言仍会追加最终回复；按团队维护随 `resume()` 递增的预算周期代次 `budgetGeneration`，`wake()` 的 `redeliver()` 回调在运行被抢占时始终重投未读消息并仅在同一预算周期内退回 1 次 `runsLeft`（封顶于 `RUN_BUDGET`，不自动恢复已暂停或已结束团队，也不向新 `resume()` 周期误退旧周期预算），同步更新与补充 `apps/server/test/team.test.ts` 回归测试。
 - 优化 Android 端会话检索延迟（`SessionSearchSupport.kt`、`SessionStoreSupport.kt`）：`extractSearchSnippet` 改用原串归一化匹配与匹配点前后有界窗口裁剪（仅对有界切片做空白折叠与共享 `BreakIterator` 字素边界校准，避免 256 KB 长消息整串正则替换与全量断字）；在 `SessionStoreSupport` 新增 `resolveSearchEntryId` 按目标消息索引短路解析跳转 `entryId`（零 JSON 分配且不投影尾随消息，保持重复 ID 消歧与 `tool_result` 配对语义一致），并补充 256 KB 摘要、跨空白词组与 `entryId` 等价性回归单测。
 - Android 会话检索摘要继续折叠不换行空格、全角空格等 Unicode 空白，长串空白不再把命中附近的文字挤出预览。
+- 修复只读协作模式下 `bg_process(action="start" | "stop")` 缺少完整只读守卫导致只读会话可拉起非变异长驻进程占满后台槽位或终止同工作区写会话后台进程的问题（`apps/server/src/bg-process-manager.ts`）：在 `buildBgProcessToolsRuntime` 的 `start`（`shellError` 之后）与 `stop` 分支补齐 `options.readonly` 校验，返回与 `write_stdin` 一致的 `BLOCKED (READONLY_MODE)` 错误并保留只读 `list`/`logs`、写会话 `start`/`stop`、破坏性 Git 优先拦截及服务端关闭回收语义；在 `apps/server/test/collab-shell.test.ts` 补齐运行时、HTTP `/v1/runs/stream` 与 ACP `session/prompt` 回归测试。
 - **整合并修复 7 个遗留 PR（#541、#555、#496、#503、#561、#420、#483）**：
   - 数据库损坏恢复后，未导入过的旧会话文件 `product-sessions.json` 不再在后续启动时被删除（`product-sqlite.ts` 以 `skipped` 标记区分"跳过"与"已迁移"）。
   - Android 仅在主密钥永久失效或损坏时重建密钥并清空密文；密钥库临时故障保留已存凭据。
