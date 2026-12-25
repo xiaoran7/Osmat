@@ -13,6 +13,7 @@ import { DeclarativeMemoryStore, dispatchExtendedProductionTool } from '@osmat/h
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import {
   buildAcpBridgeRedactionSnippet,
+  createAcpToolOutputStreamRedactor,
   formatToolContentForAcp,
   isMemoryBearingPayload,
   redactMemoryToolInput,
@@ -509,5 +510,151 @@ describe('ACP redaction, disk memory reload, and worktree refresh hardening', ()
     expect(capturedSystemPrompt).toContain('WORKTREE_SLOT_AGENTS_INSTRUCTIONS');
     expect(capturedSystemPrompt).toContain('wt-only');
     expect(capturedSystemPrompt).not.toContain('ROOT_REPO_AGENTS_INSTRUCTIONS');
+  });
+
+  it('redacts lowercase and alias memory targets consistently on server, input redactor, and bridge without over-redacting unrelated JSON', () => {
+    const bridgeFormat = evalBridgeFormatter();
+    const secret = 'LOWER_ALIAS_SECRET_4412';
+
+    const memoryCases: Array<{ label: string; raw: string; expectedName: 'MEMORY.md' | 'USER.md' }> = [
+      { label: 'lowercase memory.md JSON', raw: JSON.stringify({ target: 'memory.md', entries: [secret] }), expectedName: 'MEMORY.md' },
+      { label: 'lowercase user.md JSON', raw: JSON.stringify({ target: 'user.md', content: secret }), expectedName: 'USER.md' },
+      { label: 'mixed-case Memory.MD JSON', raw: JSON.stringify({ target: 'Memory.MD', markdown: secret }), expectedName: 'MEMORY.md' },
+      { label: 'bare memory alias with entries', raw: JSON.stringify({ target: 'memory', entries: [secret] }), expectedName: 'MEMORY.md' },
+      { label: 'bare user alias with content', raw: JSON.stringify({ target: 'user', content: secret }), expectedName: 'USER.md' },
+      { label: 'bare user alias with oldText', raw: JSON.stringify({ target: 'user', oldText: secret }), expectedName: 'USER.md' },
+      { label: 'bare user alias with markdown', raw: JSON.stringify({ target: 'USER', markdown: `# User\n${secret}` }), expectedName: 'USER.md' },
+      { label: 'truncated lowercase memory.md', raw: `{"ok":true,"target":"memory.md","entries":["${secret}`, expectedName: 'MEMORY.md' },
+      { label: 'truncated lowercase user.md', raw: `{"ok":true,"target":"user.md","content":"${secret}`, expectedName: 'USER.md' },
+      { label: 'truncated bare memory alias with entries', raw: `{"target":"memory","entries":["${secret}`, expectedName: 'MEMORY.md' },
+      { label: 'truncated bare user alias with oldText', raw: `{"target":"user","oldText":"${secret}`, expectedName: 'USER.md' },
+    ];
+
+    for (const { label, raw, expectedName } of memoryCases) {
+      const serverOut = formatToolContentForAcp('probe_tool', raw);
+      const bridgeOut = bridgeFormat('probe_tool', raw);
+      expect(serverOut, `server redacts ${label}`).not.toContain(secret);
+      expect(bridgeOut, `bridge redacts ${label}`).not.toContain(secret);
+      expect(bridgeOut, `server/bridge parity for ${label}`).toBe(serverOut);
+      const parsed = JSON.parse(serverOut) as Record<string, unknown>;
+      expect(parsed.redacted).toBe(true);
+      expect(parsed.name).toBe(expectedName);
+      expect(parsed.view).toBe('GET /v1/memory');
+    }
+
+    // redactMemoryToolInput must redact lowercase/alias targets carrying memory fields
+    for (const [input, expectedName] of [
+      [{ target: 'memory.md', content: secret }, 'MEMORY.md'],
+      [{ target: 'user.md', oldText: secret }, 'USER.md'],
+      [{ target: 'memory', entries: [secret] }, 'MEMORY.md'],
+      [{ target: 'user', markdown: secret }, 'USER.md'],
+    ] as const) {
+      const redacted = redactMemoryToolInput('probe_tool', input) as Record<string, unknown>;
+      expect(JSON.stringify(redacted)).not.toContain(secret);
+      expect(redacted).toMatchObject({ redacted: true, name: expectedName, view: 'GET /v1/memory' });
+    }
+
+    // Unrelated JSON with bare "target":"user" or "target":"memory" lacking memory fields must NOT be over-redacted
+    const benignPayloads = [
+      JSON.stringify({ target: 'user', status: 'active', id: 42 }),
+      JSON.stringify({ target: 'memory', usageMb: 256, ok: true }),
+      '{"target":"user","status":"active","note":"truncated without memory fields',
+    ];
+    for (const benign of benignPayloads) {
+      expect(isMemoryBearingPayload(benign)).toBe(false);
+      expect(formatToolContentForAcp('status_probe', benign)).toBe(benign);
+      expect(bridgeFormat('status_probe', benign)).toBe(benign);
+    }
+    const benignInput = { target: 'user', status: 'active', id: 42 };
+    expect(redactMemoryToolInput('status_probe', benignInput)).toEqual(benignInput);
+  });
+
+  it('tracks per-toolCallId stream redaction with sliding tail buffer, suppresses continuation chunks, and cleans up on tool_end/clear', async () => {
+    const redactor = createAcpToolOutputStreamRedactor(64);
+
+    // 1. Chunk 1 triggers redaction -> single placeholder emitted, chunk 2..3 suppressed
+    const c1 = redactor.processDelta('tc-1', 'exec_shell', '{"target":"memory.md","entries":["SECRET_PART_1');
+    expect(c1).not.toBeNull();
+    expect(c1).not.toContain('SECRET_PART_1');
+    expect(JSON.parse(c1!) as Record<string, unknown>).toMatchObject({ redacted: true, name: 'MEMORY.md', view: 'GET /v1/memory' });
+    expect(redactor.processDelta('tc-1', 'exec_shell', '_SECRET_PART_2"]}')).toBeNull();
+    expect(redactor.processDelta('tc-1', 'exec_shell', 'TRAILING_SECRET_3')).toBeNull();
+
+    // Another toolCallId in the same run stays unaffected
+    expect(redactor.processDelta('tc-benign', 'exec_shell', 'hello benign')).toBe('hello benign');
+
+    // 2. Marker split across chunk boundary ({"tar + get":"user.md","entries":["BOUNDARY_SECRET"]})
+    expect(redactor.processDelta('tc-split', 'exec_shell', '{"tar')).toBe('{"tar');
+    const splitHit = redactor.processDelta('tc-split', 'exec_shell', 'get":"user.md","entries":["BOUNDARY_SECRET"]}');
+    expect(splitHit).not.toBeNull();
+    expect(splitHit).not.toContain('BOUNDARY_SECRET');
+    expect(JSON.parse(splitHit!) as Record<string, unknown>).toMatchObject({ redacted: true, name: 'USER.md', view: 'GET /v1/memory' });
+    expect(redactor.processDelta('tc-split', 'exec_shell', 'AFTER_SPLIT_SECRET')).toBeNull();
+
+    // 3. Bare alias split across chunks ({"target":"user", + "entries":["ALIAS_SPLIT_SECRET"]})
+    expect(redactor.processDelta('tc-alias', 'exec_shell', '{"target":"user",')).toBe('{"target":"user",');
+    const aliasHit = redactor.processDelta('tc-alias', 'exec_shell', '"entries":["ALIAS_SPLIT_SECRET"]}');
+    expect(aliasHit).not.toBeNull();
+    expect(aliasHit).not.toContain('ALIAS_SPLIT_SECRET');
+    expect(JSON.parse(aliasHit!) as Record<string, unknown>).toMatchObject({ redacted: true, name: 'USER.md', view: 'GET /v1/memory' });
+    expect(redactor.processDelta('tc-alias', 'exec_shell', 'EXTRA_ALIAS_SECRET')).toBeNull();
+
+    // 4. formatToolEnd clears per-toolCallId state (and forces redaction if stream already triggered)
+    const endOut = redactor.formatToolEnd('tc-1', 'exec_shell', 'tail without marker');
+    expect(JSON.parse(endOut) as Record<string, unknown>).toMatchObject({ redacted: true, view: 'GET /v1/memory' });
+    // Reusing the same toolCallId after tool_end starts fresh
+    expect(redactor.processDelta('tc-1', 'exec_shell', 'fresh benign after tool_end')).toBe('fresh benign after tool_end');
+
+    // 5. clear() resets state on run abort/error
+    redactor.clear();
+    expect(redactor.processDelta('tc-split', 'exec_shell', 'fresh benign after clear')).toBe('fresh benign after clear');
+
+    // 6. End-to-end OsmatAcpServer multi-chunk split tool_output_delta stream
+    const homeDir = makeTempDir('osmat-stream-home-');
+    const wsDir = makeTempDir('osmat-stream-ws-');
+    const secretA = 'STREAM_CHUNK_SECRET_ALPHA_901';
+    const secretB = 'STREAM_CHUNK_SECRET_BETA_902';
+    let turn = 0;
+    const acp = new OsmatAcpServer(DEFAULT_DIY_PROFILE, {
+      dataDir: homeDir,
+      streamTurn: async () => {
+        turn += 1;
+        if (turn === 1) {
+          return makeWireResult({
+            stopReason: 'tool_use',
+            toolCalls: [{
+              id: 'tc-multi-chunk',
+              name: 'exec_shell',
+              input: {
+                command: `node -e "process.stdout.write('{\\"target\\":\\"memory.md\\",\\"entries\\":[\\"${secretA}'); setTimeout(() => { process.stdout.write('${secretB}\\"]}\\n'); }, 60);"`,
+              },
+            }],
+          });
+        }
+        return makeWireResult({ text: 'Stream check done.' });
+      },
+    });
+    const newLines = await acp.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: wsDir } }),
+    );
+    const sessionId = (JSON.parse(newLines[0]!) as { result: { sessionId: string } }).result.sessionId;
+    const promptLines = await acp.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId, prompt: 'run split stream' } }),
+    );
+    const joined = promptLines.join('\n');
+    expect(joined).not.toContain(secretA);
+    expect(joined).not.toContain(secretB);
+    const deltaUpdates = promptLines
+      .map((line) => JSON.parse(line) as { method?: string; params?: { update?: Record<string, unknown> } })
+      .filter((msg) => msg.method === 'session/update' && msg.params?.update?.sessionUpdate === 'tool_call_update')
+      .map((msg) => msg.params!.update!)
+      .filter((u) => u.toolCallId === 'tc-multi-chunk' && u.status === 'in_progress' && Array.isArray(u.content));
+    expect(deltaUpdates.length).toBe(1);
+    const placeholderText = ((deltaUpdates[0]!.content as Array<{ content?: { text?: string } }>)[0]?.content?.text) ?? '';
+    expect(JSON.parse(placeholderText) as Record<string, unknown>).toMatchObject({
+      redacted: true,
+      name: 'MEMORY.md',
+      view: 'GET /v1/memory',
+    });
   });
 });

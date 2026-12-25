@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 ACP 私有记忆脱敏在小写/别名目标与流式分块输出中的泄漏问题（`apps/server/src/acp-memory-redaction.ts`、`apps/server/src/acp-server.ts`）：服务端与内置桥接脚本（`buildAcpBridgeRedactionSnippet`）统一复用 `normalizeKnownMemoryTarget` 识别 `memory.md`/`user.md` 及带记忆正文键（`entries`/`content`/`oldText`/`markdown`）的裸别名 `memory`/`user`（含截断 JSON 标记），同时避免误脱敏不含记忆字段的普通 JSON（如 `{"target":"user","status":"active"}`）；新增 `createAcpToolOutputStreamRedactor` 在 `tool_output_delta` 中按 `toolCallId` 维护已脱敏集合与 64 字符滑动尾窗缓冲，命中或跨块边界触发后仅输出单次脱敏占位符并抑制后续原始增量，并在 `tool_end` 与运行结束/中止/异常 `finally` 中清理状态，补充回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

@@ -14,6 +14,12 @@ import {
 } from '@osmat/harness';
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { createHardwareApprovalRequest } from '@osmat/mobile-bridge';
+import {
+  buildAcpBridgeRedactionSnippet,
+  formatToolContentForAcp,
+  redactMemoryToolInput,
+} from '../src/acp-memory-redaction.js';
+import { OsmatAcpServer } from '../src/acp-server.js';
 import { BackgroundProcessManager, buildBgProcessToolsRuntime } from '../src/bg-process-manager.js';
 import { DesktopNativeBridge } from '../src/desktop-bridge.js';
 import { composeExtraToolRuntimes } from '../src/dovet-agent-tools.js';
@@ -690,5 +696,95 @@ describe('Desktop Agent Audit Fixes, Local MCP Client & Multi-Provider Web Searc
     } finally {
       try { httpSrv.close(); } catch { /* already closed */ }
     }
+  });
+
+  it('redacts lowercase/alias memory targets and multi-chunk split tool_output_delta streams across isolated ACP homes', async () => {
+    const bridgeFormat = new Function(`${buildAcpBridgeRedactionSnippet()}\nreturn formatToolContentForAcp;`)() as (
+      toolName: string | undefined,
+      rawText: string | undefined,
+    ) => string;
+    const secret = 'ISO_HOME_SECRET_8821';
+    for (const [raw, expectedName] of [
+      [JSON.stringify({ target: 'memory.md', entries: [secret] }), 'MEMORY.md'],
+      [JSON.stringify({ target: 'user.md', content: secret }), 'USER.md'],
+      [JSON.stringify({ target: 'memory', entries: [secret] }), 'MEMORY.md'],
+      [JSON.stringify({ target: 'user', oldText: secret }), 'USER.md'],
+    ] as const) {
+      const serverOut = formatToolContentForAcp('probe', raw);
+      expect(serverOut).not.toContain(secret);
+      expect(bridgeFormat('probe', raw)).toBe(serverOut);
+      expect(JSON.parse(serverOut)).toMatchObject({ redacted: true, name: expectedName, view: 'GET /v1/memory' });
+    }
+    expect(redactMemoryToolInput('probe', { target: 'user', content: secret })).toMatchObject({
+      redacted: true,
+      name: 'USER.md',
+      view: 'GET /v1/memory',
+    });
+    const benign = JSON.stringify({ target: 'user', status: 'active' });
+    expect(formatToolContentForAcp('probe', benign)).toBe(benign);
+    expect(bridgeFormat('probe', benign)).toBe(benign);
+
+    const runSplitStreamInHome = async (homeDir: string, wsDir: string, chunk1: string, chunk2: string) => {
+      let turn = 0;
+      const acp = new OsmatAcpServer(DEFAULT_DIY_PROFILE, {
+        dataDir: homeDir,
+        streamTurn: async () => {
+          turn += 1;
+          if (turn === 1) {
+            return {
+              ok: true,
+              protocolUsed: 'openai-responses',
+              stopReason: 'tool_use',
+              text: '',
+              thinking: '',
+              toolCalls: [{
+                id: 'tc-split-stream',
+                name: 'exec_shell',
+                input: {
+                  command: `node -e "process.stdout.write(Buffer.from('${Buffer.from(chunk1).toString('base64')}','base64').toString()); setTimeout(() => process.stdout.write(Buffer.from('${Buffer.from(chunk2).toString('base64')}','base64').toString()), 60);"`,
+                },
+              }],
+              resolvedModel: 'gpt-5.4',
+              resolvedProvider: 'openai',
+              ttftMs: 1,
+              usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
+            };
+          }
+          return {
+            ok: true,
+            protocolUsed: 'openai-responses',
+            stopReason: 'end_turn',
+            text: 'ok',
+            thinking: '',
+            toolCalls: [],
+            resolvedModel: 'gpt-5.4',
+            resolvedProvider: 'openai',
+            ttftMs: 1,
+            usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          };
+        },
+      });
+      const newRes = await acp.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: wsDir } }));
+      const sid = (JSON.parse(newRes[0]!) as { result: { sessionId: string } }).result.sessionId;
+      return acp.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: sid, prompt: 'test' } }));
+    };
+
+    const homeA = makeTempDir('osmat-acp-iso-a-');
+    const homeB = makeTempDir('osmat-acp-iso-b-');
+    const ws = makeTempDir('osmat-acp-iso-ws-');
+    const [linesA, linesB] = await Promise.all([
+      runSplitStreamInHome(homeA, ws, '{"target":"user","entries":["HOME_A_SECRET_1', '_HOME_A_SECRET_2"]}\n'),
+      runSplitStreamInHome(homeB, ws, '{"tar', 'get":"memory.md","entries":["HOME_B_SECRET_1"]}\n'),
+    ]);
+    expect(linesA.join('\n')).not.toContain('HOME_A_SECRET_');
+    expect(linesB.join('\n')).not.toContain('HOME_B_SECRET_');
+    const parseCompletedOutput = (lines: string[]) => {
+      const completed = lines
+        .map((l) => JSON.parse(l) as { method?: string; params?: { update?: Record<string, unknown> } })
+        .find((m) => m.method === 'session/update' && m.params?.update?.sessionUpdate === 'tool_call_update' && m.params?.update?.status === 'completed');
+      return JSON.parse(String(completed?.params?.update?.rawOutput ?? '{}')) as Record<string, unknown>;
+    };
+    expect(parseCompletedOutput(linesA)).toMatchObject({ redacted: true, name: 'USER.md', view: 'GET /v1/memory' });
+    expect(parseCompletedOutput(linesB)).toMatchObject({ redacted: true, name: 'MEMORY.md', view: 'GET /v1/memory' });
   });
 });

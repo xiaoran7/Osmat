@@ -18,7 +18,7 @@ import {
   cloneDiyProfile,
   getBuiltinModelCatalog,
 } from '@osmat/plugins';
-import { formatToolContentForAcp, isMemoryToolName, redactMemoryToolInput } from './acp-memory-redaction.js';
+import { createAcpToolOutputStreamRedactor, redactMemoryToolInput } from './acp-memory-redaction.js';
 import {
   DEFAULT_ACP_IMAGE_PROMPT,
   appendLoopEntriesToAcpHistory,
@@ -528,6 +528,11 @@ export class OsmatAcpServer {
     let pendingTurnText = '';
     let pendingTurnThinking = '';
     let release: (() => void) | undefined;
+    const streamRedactor = createAcpToolOutputStreamRedactor();
+    const isCancelled = (): boolean =>
+      session.cancelled ||
+      abort.signal.aborted ||
+      (this.cancelGenerations.get(session.sessionId) ?? 0) !== expectedCancelGen;
     try {
       const requestedSlotId = typeof params.slotId === 'string' && params.slotId.trim() ? params.slotId.trim() : undefined;
       const requestedCollabMode = parseDispatchMode(params.collabMode);
@@ -661,12 +666,13 @@ export class OsmatAcpServer {
               rawInput: redactMemoryToolInput(ev.toolName, ev.input),
             });
           } else if (ev.type === 'tool_output_delta' && ev.delta) {
-            if (!isMemoryToolName(ev.toolName)) {
+            const text = streamRedactor.processDelta(ev.toolCallId, ev.toolName, ev.delta);
+            if (text !== null) {
               pushUpdate('tool_call_update', {
                 toolCallId: ev.toolCallId,
                 toolName: ev.toolName,
                 status: 'in_progress',
-                content: [{ type: 'content', content: { type: 'text', text: formatToolContentForAcp(ev.toolName, ev.delta) } }],
+                content: [{ type: 'content', content: { type: 'text', text } }],
               });
             }
           } else if (ev.type === 'tool_end') {
@@ -674,16 +680,13 @@ export class OsmatAcpServer {
               toolCallId: ev.toolCallId,
               toolName: ev.toolName,
               status: ev.isError ? 'failed' : 'completed',
-              rawOutput: formatToolContentForAcp(ev.toolName, ev.outputPreview),
+              rawOutput: streamRedactor.formatToolEnd(ev.toolCallId, ev.toolName, ev.outputPreview),
             });
           }
         },
       });
 
-      const wasCancelled =
-        session.cancelled ||
-        abort.signal.aborted ||
-        (this.cancelGenerations.get(session.sessionId) ?? 0) !== expectedCancelGen;
+      const wasCancelled = isCancelled();
       if (loopRes.entries.length > priorCount) {
         session.entries = loopRes.entries;
       }
@@ -769,17 +772,14 @@ export class OsmatAcpServer {
       );
       return out;
     } catch (err) {
-      const wasCancelled =
-        session.cancelled ||
-        abort.signal.aborted ||
-        (this.cancelGenerations.get(session.sessionId) ?? 0) !== expectedCancelGen;
-      if (wasCancelled) {
+      if (isCancelled()) {
         emit(formatRpcResult(reqId, { stopReason: 'cancelled', sessionId: session.sessionId }));
       } else {
         emit(formatRpcError(reqId, -32603, err instanceof Error ? err.message : String(err)));
       }
       return out;
     } finally {
+      streamRedactor.clear();
       release?.();
       collab.close();
       if (this.activeAborts.get(session.sessionId) === abort) {

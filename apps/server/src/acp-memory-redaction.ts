@@ -8,8 +8,10 @@
 
 const MEMORY_MANAGE_TOOL_RE = /^(?:extra__)?memory_manage(?:__[a-z0-9_-]+)?$/i;
 const TRUNCATED_MEMORY_MARKER_RE =
-  /(?:\\*"target\\*"\s*:\s*\\*"(?:MEMORY|USER)\.md\\*"|\\*"(?:memoryMd|userMd|memories|memoryEntries|userEntries|memoryName|memoryBody)\\*"\s*:|\\*"redacted\\*"\s*:\s*true\b)/;
-const TRUNCATED_TARGET_RE = /\\*"target\\*"\s*:\s*\\*"(MEMORY\.md|USER\.md)\\*"/;
+  /(?:\\*"target\\*"\s*:\s*\\*"(?:memory|user)\.md\\*"|\\*"(?:memoryMd|userMd|memories|memoryEntries|userEntries|memoryName|memoryBody)\\*"\s*:|\\*"redacted\\*"\s*:\s*true\b)/i;
+const TRUNCATED_BARE_TARGET_RE = /\\*"target\\*"\s*:\s*\\*"(?:memory|user)\\*"/i;
+const TRUNCATED_MEMORY_FIELD_RE = /\\*"(?:entries|content|oldText|markdown)\\*"\s*:/;
+const TRUNCATED_TARGET_RE = /\\*"target\\*"\s*:\s*\\*"((?:memory|user)(?:\.md)?)\\*"/i;
 const ALLOWED_REDACTED_ENVELOPE_KEYS = new Set(['redacted', 'name', 'summary', 'view']);
 const SAFE_MEMORY_ACTION_RE = /^(?:read|add|patch|remove|list|search|update|delete|clear)$/i;
 const TRUSTED_REDACTED_SUMMARY_RE =
@@ -98,9 +100,20 @@ function rebuildTrustedRedactedEnvelope(
   };
 }
 
+function hasMemoryTargetField(rec: Record<string, unknown>): boolean {
+  if (!normalizeKnownMemoryTarget(rec.target)) return false;
+  if (typeof rec.target === 'string' && rec.target.trim().toLowerCase().endsWith('.md')) return true;
+  return (
+    Array.isArray(rec.entries) ||
+    typeof rec.content === 'string' ||
+    typeof rec.oldText === 'string' ||
+    typeof rec.markdown === 'string'
+  );
+}
+
 function hasDirectMemoryMarker(rec: Record<string, unknown>): boolean {
   if (rec.redacted === true) return true;
-  if (rec.target === 'MEMORY.md' || rec.target === 'USER.md') return true;
+  if (hasMemoryTargetField(rec)) return true;
   if (typeof rec.memoryMd === 'string' || typeof rec.userMd === 'string') return true;
   if (Array.isArray(rec.memories) || Array.isArray(rec.memoryEntries) || Array.isArray(rec.userEntries)) return true;
   if (typeof rec.memoryName === 'string' || typeof rec.memoryBody === 'string') return true;
@@ -111,7 +124,8 @@ function hasTruncatedMemoryMarker(rawText: string | undefined): boolean {
   if (!rawText) return false;
   const trimmed = rawText.trim();
   if (!trimmed) return false;
-  return TRUNCATED_MEMORY_MARKER_RE.test(trimmed);
+  if (TRUNCATED_MEMORY_MARKER_RE.test(trimmed)) return true;
+  return TRUNCATED_BARE_TARGET_RE.test(trimmed) && TRUNCATED_MEMORY_FIELD_RE.test(trimmed);
 }
 
 function extractTruncatedTarget(rawText: string | undefined): string | undefined {
@@ -121,7 +135,7 @@ function extractTruncatedTarget(rawText: string | undefined): string | undefined
 
 function buildResidualMemoryMarkerRecord(rawText: string | undefined): Record<string, unknown> | null {
   if (!hasTruncatedMemoryMarker(rawText)) return null;
-  const target = extractTruncatedTarget(rawText);
+  const target = normalizeKnownMemoryTarget(extractTruncatedTarget(rawText));
   return target ? { target } : { memoryBody: '' };
 }
 
@@ -314,14 +328,85 @@ export function redactMemoryToolInput(
   return buildRedactedMemoryEnvelope(toolName, memRec ?? topRec ?? undefined);
 }
 
+export interface AcpToolOutputStreamRedactor {
+  processDelta(toolCallId: string, toolName: string | undefined, delta: string): string | null;
+  formatToolEnd(toolCallId: string, toolName: string | undefined, outputPreview: string | undefined): string;
+  finishToolCall(toolCallId: string): void;
+  clear(): void;
+}
+
+const DEFAULT_STREAM_TAIL_BUFFER_CHARS = 64;
+
+/**
+ * Per-run stateful redactor for `tool_output_delta` streams. Tracks which `toolCallId`s have
+ * already triggered redaction and keeps a bounded sliding tail buffer per active `toolCallId`
+ * so markers split across chunk boundaries are caught and subsequent raw chunks are suppressed.
+ */
+export function createAcpToolOutputStreamRedactor(
+  tailBufferChars = DEFAULT_STREAM_TAIL_BUFFER_CHARS,
+): AcpToolOutputStreamRedactor {
+  const tailLimit = Math.max(16, Math.floor(tailBufferChars));
+  const redactedToolCalls = new Set<string>();
+  const tailBuffers = new Map<string, string>();
+
+  const finishToolCall = (toolCallId: string): void => {
+    redactedToolCalls.delete(toolCallId);
+    tailBuffers.delete(toolCallId);
+  };
+
+  return {
+    processDelta(toolCallId, toolName, delta) {
+      if (isMemoryToolName(toolName) || redactedToolCalls.has(toolCallId)) {
+        return null;
+      }
+      const prevTail = tailBuffers.get(toolCallId) ?? '';
+      const defaultName = resolveDefaultMemoryName(toolName);
+      const { topRecord, memoryRecord } = findMemoryBearingRecordFromRaw(delta, defaultName);
+      if (topRecord && isRedactedEnvelopeRecord(topRecord, defaultName)) {
+        redactedToolCalls.add(toolCallId);
+        tailBuffers.delete(toolCallId);
+        return JSON.stringify(rebuildTrustedRedactedEnvelope(topRecord, defaultName));
+      }
+      if (memoryRecord) {
+        redactedToolCalls.add(toolCallId);
+        tailBuffers.delete(toolCallId);
+        return JSON.stringify(buildRedactedMemoryEnvelope(toolName, delta));
+      }
+      const combined = prevTail ? prevTail + delta : delta;
+      if (prevTail && findMemoryBearingRecordFromRaw(combined, defaultName).memoryRecord !== null) {
+        redactedToolCalls.add(toolCallId);
+        tailBuffers.delete(toolCallId);
+        return JSON.stringify(buildRedactedMemoryEnvelope(toolName, combined));
+      }
+      tailBuffers.set(toolCallId, combined.slice(-tailLimit));
+      return delta;
+    },
+    formatToolEnd(toolCallId, toolName, outputPreview) {
+      const wasRedacted = redactedToolCalls.has(toolCallId);
+      finishToolCall(toolCallId);
+      if (wasRedacted) {
+        return JSON.stringify(buildRedactedMemoryEnvelope(toolName, outputPreview));
+      }
+      return formatToolContentForAcp(toolName, outputPreview);
+    },
+    finishToolCall,
+    clear() {
+      redactedToolCalls.clear();
+      tailBuffers.clear();
+    },
+  };
+}
+
 /**
  * Generates the self-contained zero-dependency JS redaction helpers embedded into
  * the standalone ACP plugin bridge (`index.mjs`), mirroring `formatToolContentForAcp`.
  */
 export function buildAcpBridgeRedactionSnippet(): string {
   return `const MEMORY_MANAGE_TOOL_RE = /^(?:extra__)?memory_manage(?:__[a-z0-9_-]+)?$/i;
-const TRUNCATED_MEMORY_MARKER_RE = /(?:\\\\*"target\\\\*"\\s*:\\s*\\\\*"(?:MEMORY|USER)\\.md\\\\*"|\\\\*"(?:memoryMd|userMd|memories|memoryEntries|userEntries|memoryName|memoryBody)\\\\*"\\s*:|\\\\*"redacted\\\\*"\\s*:\\s*true\\b)/;
-const TRUNCATED_TARGET_RE = /\\\\*"target\\\\*"\\s*:\\s*\\\\*"(MEMORY\\.md|USER\\.md)\\\\*"/;
+const TRUNCATED_MEMORY_MARKER_RE = /(?:\\\\*"target\\\\*"\\s*:\\s*\\\\*"(?:memory|user)\\.md\\\\*"|\\\\*"(?:memoryMd|userMd|memories|memoryEntries|userEntries|memoryName|memoryBody)\\\\*"\\s*:|\\\\*"redacted\\\\*"\\s*:\\s*true\\b)/i;
+const TRUNCATED_BARE_TARGET_RE = /\\\\*"target\\\\*"\\s*:\\s*\\\\*"(?:memory|user)\\\\*"/i;
+const TRUNCATED_MEMORY_FIELD_RE = /\\\\*"(?:entries|content|oldText|markdown)\\\\*"\\s*:/;
+const TRUNCATED_TARGET_RE = /\\\\*"target\\\\*"\\s*:\\s*\\\\*"((?:memory|user)(?:\\.md)?)\\\\*"/i;
 const ALLOWED_REDACTED_ENVELOPE_KEYS = new Set(['redacted', 'name', 'summary', 'view']);
 const SAFE_MEMORY_ACTION_RE = /^(?:read|add|patch|remove|list|search|update|delete|clear)$/i;
 const TRUSTED_REDACTED_SUMMARY_RE = /^Private memory(?: (?:(?:read|add|patch|remove|list|search|update|delete|clear) )?\\((?:(?:ok|failed)(?:, \\d+ entries)?|\\d+ (?:items|entries))(?:, body redacted)?\\)| (?:(?:read|add|patch|remove|list|search|update|delete|clear) )?\\(body redacted\\)| (?:output|call) redacted by default)$/;
@@ -385,10 +470,21 @@ function rebuildTrustedRedactedEnvelope(obj, defaultName) {
   return { redacted: true, name, summary, view: DEFAULT_MEMORY_VIEW };
 }
 
+function hasMemoryTargetField(obj) {
+  if (!normalizeKnownMemoryTarget(obj.target)) return false;
+  if (typeof obj.target === 'string' && obj.target.trim().toLowerCase().endsWith('.md')) return true;
+  return Boolean(
+    Array.isArray(obj.entries) ||
+    typeof obj.content === 'string' ||
+    typeof obj.oldText === 'string' ||
+    typeof obj.markdown === 'string',
+  );
+}
+
 function hasDirectMemoryMarker(obj) {
   return Boolean(
     obj.redacted === true ||
-    obj.target === 'MEMORY.md' || obj.target === 'USER.md' ||
+    hasMemoryTargetField(obj) ||
     typeof obj.memoryMd === 'string' || typeof obj.userMd === 'string' ||
     Array.isArray(obj.memories) || Array.isArray(obj.memoryEntries) || Array.isArray(obj.userEntries) ||
     typeof obj.memoryName === 'string' || typeof obj.memoryBody === 'string',
@@ -399,7 +495,8 @@ function hasTruncatedMemoryMarker(raw) {
   if (typeof raw !== 'string') return false;
   const trimmed = raw.trim();
   if (!trimmed) return false;
-  return TRUNCATED_MEMORY_MARKER_RE.test(trimmed);
+  if (TRUNCATED_MEMORY_MARKER_RE.test(trimmed)) return true;
+  return TRUNCATED_BARE_TARGET_RE.test(trimmed) && TRUNCATED_MEMORY_FIELD_RE.test(trimmed);
 }
 
 function extractTruncatedTarget(raw) {
@@ -409,7 +506,7 @@ function extractTruncatedTarget(raw) {
 
 function buildResidualMemoryMarkerRecord(raw) {
   if (!hasTruncatedMemoryMarker(raw)) return null;
-  const target = extractTruncatedTarget(raw);
+  const target = normalizeKnownMemoryTarget(extractTruncatedTarget(raw));
   return target ? { target } : { memoryBody: '' };
 }
 
