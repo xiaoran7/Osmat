@@ -370,9 +370,9 @@ export function resolveAnchoredRemoteTurnStart(
     return prev.startedAtMs;
   }
 
-  if (prev && prev.wasWaiting && prev.startedAtMs > 0 && (prev.turnKey === turnKey || !turnKey)) {
+  if (prev && prev.wasWaiting && prev.startedAtMs > 0 && (prev.turnKey === turnKey || !turnKey || !prev.turnKey)) {
     setRemoteTurnAnchor(scopeKey, {
-      turnKey: prev.turnKey || turnKey,
+      turnKey: turnKey || prev.turnKey,
       startedAtMs: prev.startedAtMs,
       wasRunning: true,
       wasWaiting: false,

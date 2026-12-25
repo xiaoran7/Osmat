@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 对齐远端多级子代理树展开与运行态识别并修复审批暂停恢复计时（`apps/web/src/lib/agenthubSubagentTree.ts`、`apps/web/src/lib/liveTurnProgress.ts`）：提取模块级 `RUNNING_EXECUTION_STATE_RE`（含 `inprogress`/`generating`）在侧边栏与 `resolveRemoteSubagentFamily` 中统一复用，修复 `parentBound.subagents = []` 遮蔽 `parentCand.subagents` 的回退问题，并为 `resolveRemoteSubagentFamily` 补齐防环且上限 8 层的向上寻根与广度遍历多级展开以对齐 `AgentHubSwarmPanel` 与侧边栏计数；同步在 `resolveAnchoredRemoteTurnStart` 的 `wasWaiting` 审批恢复分支补齐 `|| !prev.turnKey` 判定以保留无 `turnKey` 回合在审批暂停前的 `startedAtMs`，新增 `apps/web/test/subagent-family-resolution.test.ts` 并补充 `apps/web/test/remote-turn-anchor.test.ts` 回归测试。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。

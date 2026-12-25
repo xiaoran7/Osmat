@@ -34,6 +34,34 @@ describe('resolveAnchoredRemoteTurnStart waiting pauses, revisits, and empty-key
     expect(resolveAnchoredRemoteTurnStart(scope, 'turn-2', true, 20_000, 45_000, { isWaiting: false })).toBe(45_000);
   });
 
+  it('preserves startedAtMs when an empty-turnKey turn pauses for approval and resumes with a populated turnKey', () => {
+    const scope = 'ws-a::hub-wait-empty-prev-key';
+    const initialAnchor = 1_700_000_000_000;
+
+    expect(resolveAnchoredRemoteTurnStart(scope, '', true, initialAnchor, initialAnchor)).toBe(initialAnchor);
+    expect(
+      resolveAnchoredRemoteTurnStart(scope, '', false, initialAnchor + 20_000, initialAnchor + 20_000, { isWaiting: true }),
+    ).toBeNull();
+    // Resuming 50s after initial anchor with a newly assigned turnKey must keep original startedAtMs (0ms lost)
+    expect(
+      resolveAnchoredRemoteTurnStart(scope, 'turn-after-approval', true, initialAnchor + 50_000, initialAnchor + 50_000, {
+        isWaiting: false,
+      }),
+    ).toBe(initialAnchor);
+
+    // Once turnKey is locked to 'turn-after-approval', a subsequent different non-empty turnKey after waiting resets
+    expect(
+      resolveAnchoredRemoteTurnStart(scope, 'turn-after-approval', false, initialAnchor + 55_000, initialAnchor + 55_000, {
+        isWaiting: true,
+      }),
+    ).toBeNull();
+    expect(
+      resolveAnchoredRemoteTurnStart(scope, 'turn-next', true, initialAnchor + 60_000, initialAnchor + 65_000, {
+        isWaiting: false,
+      }),
+    ).toBe(initialAnchor + 65_000);
+  });
+
   it('honors newer same-host lastActivityAtMs on background revisit after idle, but falls back safely on stale, null, or future timestamps', () => {
     const scope = 'ws-a::hub-revisit';
 
