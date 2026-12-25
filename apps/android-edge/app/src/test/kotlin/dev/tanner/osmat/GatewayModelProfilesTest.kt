@@ -784,6 +784,7 @@ class GatewayModelProfilesTest {
         )) {
             assertEquals("https://api.example.com/v1", strip(raw))
         }
+        assertEquals("https://api.example.com/v1?next=/a/", strip("https://user:pass@api.example.com/v1/?next=/a/"))
         assertEquals("", strip("user:pass@api.example.com"))
         assertEquals("https://api.example.com/@org/v1", strip("https://api.example.com/@org/v1"))
     }

@@ -22,7 +22,7 @@ class HttpOriginGuard {
     companion object {
         private val SAFE_READ_METHODS = setOf("GET", "HEAD", "OPTIONS")
         private val ALLOWED_FETCH_SITES = setOf("same-origin", "none")
-        private val HTTP_AUTHORITY_REGEX = Regex("^(https?):[/\\\\]*([^/\\\\?#]*)(.*)$", RegexOption.IGNORE_CASE)
+        private val HTTP_AUTHORITY_REGEX = Regex("^(https?):[/\\\\]*([^/\\\\?#]*)([^?#]*)(.*)$", RegexOption.IGNORE_CASE)
 
         /**
          * Splits the authority the way lenient URL parsers do, so `https:/user:pass@host` is covered as well.
@@ -31,10 +31,10 @@ class HttpOriginGuard {
         fun stripEmbeddedUrlCredentials(rawUrl: String): String {
             val clean = rawUrl.replace(Regex("[\\t\\r\\n]"), "").trim { it <= ' ' }
             val match = HTTP_AUTHORITY_REGEX.find(clean) ?: return if ('@' in clean) "" else clean
-            val (scheme, authority, rest) = match.destructured
+            val (scheme, authority, path, suffix) = match.destructured
             if ('@' !in authority) return clean
             val host = authority.substringAfterLast('@')
-            return if (host.isEmpty()) "" else "${scheme.lowercase(Locale.US)}://$host${rest.trimEnd('/')}"
+            return if (host.isEmpty()) "" else "${scheme.lowercase(Locale.US)}://$host${path.trimEnd('/')}$suffix"
         }
 
         fun isHostAllowed(hostHeader: String?, boundPort: Int): Boolean {
