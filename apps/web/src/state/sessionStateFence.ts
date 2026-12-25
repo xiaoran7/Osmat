@@ -75,6 +75,16 @@ export function reconcileSessionSnapshot(
       old.controlConnected !== incoming.controlConnected ||
       old.executionState !== incoming.executionState ||
       (old.currentTurnId ?? null) !== (incoming.currentTurnId ?? null);
+    const isUnownedDesktopPreview =
+      !old.controlConnected &&
+      !incoming.controlConnected &&
+      !old.currentTurnId?.trim() &&
+      !incoming.currentTurnId?.trim() &&
+      old.bindingStateAtMs === undefined &&
+      (Boolean(old.desktopActive) || Boolean(incoming.desktopActive));
+    if (isUnownedDesktopPreview) {
+      return incoming;
+    }
     if (changed || old.bindingStateAtMs !== undefined) {
       return {
         ...incoming,

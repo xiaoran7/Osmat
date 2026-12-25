@@ -592,12 +592,21 @@ export class RegisteredWorkspaceBrowser {
       return { ok: false, error: 'forbidden_path', files: [] };
     }
     const target = rel ? resolve(root, rel) : root;
+    if (rel && (!isPathInsideRoot(root, target) || this.isInsideProtectedDataDir(target))) {
+      return { ok: false, error: 'forbidden_path', files: [] };
+    }
     const realTarget = rel ? await safeRealpathAsync(target) : realRoot;
-    if (!realTarget || !isPathInsideRoot(realRoot, realTarget) || !(await isDirectoryAsync(realTarget))) {
+    if (!realTarget) {
       return { ok: true, workspacePath: root, files: [], truncated: false };
+    }
+    if (!isPathInsideRoot(realRoot, realTarget)) {
+      return { ok: false, error: 'forbidden_path', files: [] };
     }
     if (rel && (hasForbiddenPathSegment(relative(realRoot, realTarget)) || this.isInsideProtectedDataDir(realTarget))) {
       return { ok: false, error: 'forbidden_path', files: [] };
+    }
+    if (!(await isDirectoryAsync(realTarget))) {
+      return { ok: true, workspacePath: root, files: [], truncated: false };
     }
 
     const items: WorkspaceTreeFileItem[] = [];
@@ -631,19 +640,17 @@ export class RegisteredWorkspaceBrowser {
           const probed = new Array<{ item: WorkspaceTreeFileItem; childRealDir: string } | null>(slice.length).fill(null);
           await mapWithConcurrency(slice, TREE_STAT_CONCURRENCY, async (cand, idx) => {
             const full = join(curr.dir, cand.name);
-            if (this.isInsideProtectedDataDir(full) || hasForbiddenPathSegment(curr.prefix + cand.name)) return;
+            const itemRel = curr.prefix + cand.name;
+            if (this.isInsideProtectedDataDir(full) || hasForbiddenPathSegment(itemRel)) return;
             const st = await stat(full).catch(() => null);
             if (!st) return;
-            let itemRel: string;
             let childRealDir = full;
             if (cand.isSymlink) {
               const entReal = await safeRealpathAsync(full);
               if (!entReal || !isPathInsideRoot(realRoot, entReal) || this.isInsideProtectedDataDir(entReal)) return;
-              itemRel = relative(realRoot, entReal).replace(/\\/g, '/');
-              if (hasForbiddenPathSegment(itemRel)) return;
+              const targetRel = relative(realRoot, entReal).replace(/\\/g, '/');
+              if (hasForbiddenPathSegment(targetRel)) return;
               childRealDir = entReal;
-            } else {
-              itemRel = curr.prefix + cand.name;
             }
             const isDir = st.isDirectory();
             probed[idx] = {
@@ -664,7 +671,13 @@ export class RegisteredWorkspaceBrowser {
               break;
             }
             items.push(entry.item);
-            if (recursive && entry.item.isDir && curr.depth < maxDepth && !visitedDirs.has(entry.childRealDir)) {
+            if (
+              recursive &&
+              entry.item.isDir &&
+              curr.depth < maxDepth &&
+              isPathInsideRoot(realTarget, entry.childRealDir) &&
+              !visitedDirs.has(entry.childRealDir)
+            ) {
               visitedDirs.add(entry.childRealDir);
               queue.push({ dir: entry.childRealDir, prefix: `${entry.item.path}/`, depth: curr.depth + 1 });
             }

@@ -1,8 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { App } from './App';
+import { AppEntry } from './AppEntry';
 import { OsmatErrorBoundary } from './components/OsmatErrorBoundary';
-import { PlatformGatewayShell } from './components/PlatformGatewayShell';
 import { shouldLoadRemoteWebFonts } from './lib/platformGateway';
 import './styles/cds-tokens.css';
 import './styles/remote-shell.css';
@@ -23,7 +22,6 @@ import './styles/shell-settings-v26.css';
 import './styles/mchose-glass.css';
 import './styles/ux-v264.css';
 import './styles/ux-v269.css';
-import './styles/platform-gateway.css';
 
 const rootElement = document.getElementById('root');
 if (!rootElement) {
@@ -33,9 +31,7 @@ if (!rootElement) {
 createRoot(rootElement).render(
   <StrictMode>
     <OsmatErrorBoundary scope="root">
-      <PlatformGatewayShell>
-        <App />
-      </PlatformGatewayShell>
+      <AppEntry />
     </OsmatErrorBoundary>
   </StrictMode>
 );

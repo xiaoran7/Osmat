@@ -12,7 +12,6 @@ pub const FALLBACK_UNCLOAK_TIMEOUT_MS: u64 = 1200;
 pub const WINDOW_DESTROY_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const SINGLE_INSTANCE_ACK_PREFIX: &str = "OSMAT_ACK";
 
-static PENDING_ACTIVATE_FOCUS: AtomicBool = AtomicBool::new(false);
 static UI_THREAD_ID: OnceLock<ThreadId> = OnceLock::new();
 
 pub fn register_ui_thread() {
@@ -25,16 +24,196 @@ pub fn is_ui_thread() -> bool {
         .is_some_and(|&id| id == std::thread::current().id())
 }
 
-pub fn reset_pending_activate_focus(activate_focus: bool) {
-    PENDING_ACTIVATE_FOCUS.store(activate_focus, Ordering::SeqCst);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowRevealState {
+    Closed,
+    Cloaked {
+        generation: u64,
+        pending_activate_focus: bool,
+    },
+    Revealed {
+        generation: u64,
+    },
 }
 
-pub fn merge_pending_activate_focus(activate_focus: bool) {
-    PENDING_ACTIVATE_FOCUS.fetch_or(activate_focus, Ordering::SeqCst);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExistingWindowAction {
+    MergedIntoPendingReveal,
+    RevealNow {
+        generation: u64,
+        activate_focus: bool,
+    },
 }
 
-pub fn take_pending_activate_focus() -> bool {
-    PENDING_ACTIVATE_FOCUS.swap(false, Ordering::SeqCst)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InitialRevealClaim {
+    pub generation: u64,
+    pub activate_focus: bool,
+}
+
+#[derive(Debug)]
+pub struct WindowRevealMachine {
+    next_generation: u64,
+    state: WindowRevealState,
+}
+
+impl Default for WindowRevealMachine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WindowRevealMachine {
+    pub fn new() -> Self {
+        Self {
+            next_generation: 0,
+            state: WindowRevealState::Closed,
+        }
+    }
+
+    pub fn state(&self) -> WindowRevealState {
+        self.state
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.next_generation
+    }
+
+    pub fn begin_window_create(&mut self, activate_focus: bool) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        let generation = self.next_generation;
+        self.state = WindowRevealState::Cloaked {
+            generation,
+            pending_activate_focus: activate_focus,
+        };
+        generation
+    }
+
+    pub fn on_open_or_focus_existing(&mut self, activate_focus: bool) -> ExistingWindowAction {
+        match self.state {
+            WindowRevealState::Cloaked {
+                generation,
+                pending_activate_focus,
+            } => {
+                self.state = WindowRevealState::Cloaked {
+                    generation,
+                    pending_activate_focus: pending_activate_focus || activate_focus,
+                };
+                ExistingWindowAction::MergedIntoPendingReveal
+            }
+            WindowRevealState::Revealed { generation } => ExistingWindowAction::RevealNow {
+                generation,
+                activate_focus,
+            },
+            WindowRevealState::Closed => {
+                let generation = self.next_generation;
+                self.state = WindowRevealState::Revealed { generation };
+                ExistingWindowAction::RevealNow {
+                    generation,
+                    activate_focus,
+                }
+            }
+        }
+    }
+
+    pub fn claim_initial_reveal(
+        &mut self,
+        expected_generation: Option<u64>,
+    ) -> Option<InitialRevealClaim> {
+        let WindowRevealState::Cloaked {
+            generation,
+            pending_activate_focus,
+        } = self.state
+        else {
+            return None;
+        };
+        if let Some(expected) = expected_generation {
+            if expected != generation {
+                return None;
+            }
+        }
+        self.state = WindowRevealState::Revealed { generation };
+        Some(InitialRevealClaim {
+            generation,
+            activate_focus: pending_activate_focus,
+        })
+    }
+
+    pub fn on_release_window(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.state = WindowRevealState::Closed;
+        self.next_generation
+    }
+}
+
+fn main_window_reveal_machine() -> &'static Mutex<WindowRevealMachine> {
+    static MACHINE: OnceLock<Mutex<WindowRevealMachine>> = OnceLock::new();
+    MACHINE.get_or_init(|| Mutex::new(WindowRevealMachine::new()))
+}
+
+pub fn begin_window_create(activate_focus: bool) -> u64 {
+    main_window_reveal_machine()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .begin_window_create(activate_focus)
+}
+
+pub fn on_open_or_focus_existing(activate_focus: bool) -> ExistingWindowAction {
+    main_window_reveal_machine()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .on_open_or_focus_existing(activate_focus)
+}
+
+pub fn claim_initial_reveal(expected_generation: Option<u64>) -> Option<InitialRevealClaim> {
+    main_window_reveal_machine()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .claim_initial_reveal(expected_generation)
+}
+
+pub fn on_release_window() -> u64 {
+    main_window_reveal_machine()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .on_release_window()
+}
+
+pub fn current_window_generation() -> u64 {
+    main_window_reveal_machine()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .current_generation()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitRequestedAction {
+    PreventExit,
+    RunCleanupAndAllowExit,
+    AllowExit,
+}
+
+/// Evaluates whether `RunEvent::ExitRequested` should prevent exit while background
+/// quit teardown is still running, run synchronous fallback cleanup, or allow exit.
+pub fn decide_exit_requested(
+    quit_requested: &AtomicBool,
+    cleanup_started: &AtomicBool,
+    cleanup_done: &AtomicBool,
+) -> ExitRequestedAction {
+    if !quit_requested.load(Ordering::SeqCst) {
+        return ExitRequestedAction::PreventExit;
+    }
+    if cleanup_done.load(Ordering::SeqCst) {
+        return ExitRequestedAction::AllowExit;
+    }
+    if !cleanup_started.swap(true, Ordering::SeqCst) {
+        return ExitRequestedAction::RunCleanupAndAllowExit;
+    }
+    if cleanup_done.load(Ordering::SeqCst) {
+        ExitRequestedAction::AllowExit
+    } else {
+        ExitRequestedAction::PreventExit
+    }
 }
 
 pub fn write_recovery_crash_log(reason: &str) {
@@ -277,24 +456,113 @@ mod tests {
     }
 
     #[test]
-    fn pending_activate_focus_consumes_once_and_merges_with_logical_or() {
-        reset_pending_activate_focus(true);
-        assert!(take_pending_activate_focus());
-        assert!(!take_pending_activate_focus());
+    fn reveal_state_machine_blocks_late_callbacks_and_webview_reloads() {
+        let mut machine = WindowRevealMachine::new();
+        assert_eq!(machine.state(), WindowRevealState::Closed);
+        assert_eq!(machine.claim_initial_reveal(None), None);
 
-        // Background open followed by foreground wake while still cloaked preserves focus.
-        reset_pending_activate_focus(false);
-        merge_pending_activate_focus(true);
-        merge_pending_activate_focus(false);
-        assert!(take_pending_activate_focus());
-        assert!(!take_pending_activate_focus());
+        // Fallback claims initial reveal after 1200ms; late first-frame callback is ignored.
+        let gen1 = machine.begin_window_create(true);
+        assert_eq!(
+            machine.claim_initial_reveal(Some(gen1)),
+            Some(InitialRevealClaim {
+                generation: gen1,
+                activate_focus: true,
+            })
+        );
+        assert_eq!(machine.state(), WindowRevealState::Revealed { generation: gen1 });
+        assert_eq!(machine.claim_initial_reveal(Some(gen1)), None);
+        assert_eq!(machine.claim_initial_reveal(None), None);
 
-        // Self-test unfocused open stays unfocused.
-        reset_pending_activate_focus(false);
-        assert!(!take_pending_activate_focus());
+        // WebView reload after initial first-frame reveal is also ignored.
+        let gen2 = machine.begin_window_create(false);
+        assert!(gen2 > gen1);
+        assert_eq!(
+            machine.claim_initial_reveal(Some(gen2)),
+            Some(InitialRevealClaim {
+                generation: gen2,
+                activate_focus: false,
+            })
+        );
+        assert_eq!(machine.claim_initial_reveal(Some(gen2)), None);
+        assert_eq!(machine.claim_initial_reveal(None), None);
 
         assert_eq!(FALLBACK_UNCLOAK_TIMEOUT_MS, 1200);
         assert!(FALLBACK_UNCLOAK_TIMEOUT_MS < 1500);
+    }
+
+    #[test]
+    fn reveal_state_machine_rejects_stale_cross_generation_callbacks() {
+        let mut machine = WindowRevealMachine::new();
+        let gen1 = machine.begin_window_create(true);
+        let release_gen = machine.on_release_window();
+        assert!(release_gen > gen1);
+        assert_eq!(machine.state(), WindowRevealState::Closed);
+        assert_eq!(machine.claim_initial_reveal(Some(gen1)), None);
+
+        let gen2 = machine.begin_window_create(false);
+        assert!(gen2 > release_gen);
+        // Stale gen1 callback must not reveal or mutate gen2's Cloaked state.
+        assert_eq!(machine.claim_initial_reveal(Some(gen1)), None);
+        assert_eq!(
+            machine.state(),
+            WindowRevealState::Cloaked {
+                generation: gen2,
+                pending_activate_focus: false,
+            }
+        );
+        assert_eq!(
+            machine.claim_initial_reveal(Some(gen2)),
+            Some(InitialRevealClaim {
+                generation: gen2,
+                activate_focus: false,
+            })
+        );
+    }
+
+    #[test]
+    fn reveal_state_machine_merges_cloaked_wakes_and_forwards_post_claim_wakes() {
+        let mut machine = WindowRevealMachine::new();
+        let gen = machine.begin_window_create(false);
+
+        // Background open followed by foreground tray wake while cloaked merges focus.
+        assert_eq!(
+            machine.on_open_or_focus_existing(true),
+            ExistingWindowAction::MergedIntoPendingReveal
+        );
+        assert_eq!(
+            machine.on_open_or_focus_existing(false),
+            ExistingWindowAction::MergedIntoPendingReveal
+        );
+        assert_eq!(
+            machine.claim_initial_reveal(Some(gen)),
+            Some(InitialRevealClaim {
+                generation: gen,
+                activate_focus: true,
+            })
+        );
+
+        // Concurrent tray wake arriving immediately after claim transitions synchronously to Revealed.
+        assert_eq!(
+            machine.on_open_or_focus_existing(true),
+            ExistingWindowAction::RevealNow {
+                generation: gen,
+                activate_focus: true,
+            }
+        );
+        assert_eq!(
+            machine.on_open_or_focus_existing(false),
+            ExistingWindowAction::RevealNow {
+                generation: gen,
+                activate_focus: false,
+            }
+        );
+
+        // Release resets state to Closed and invalidates the old generation.
+        let next_gen = machine.on_release_window();
+        assert!(next_gen > gen);
+        assert_eq!(machine.current_generation(), next_gen);
+        assert_eq!(machine.state(), WindowRevealState::Closed);
     }
 
     #[test]
@@ -303,5 +571,54 @@ mod tests {
         assert!(is_ui_thread());
         let worker_saw_ui = thread::spawn(is_ui_thread).join().expect("worker thread");
         assert!(!worker_saw_ui);
+    }
+
+    #[test]
+    fn exit_requested_prevents_exit_until_quit_cleanup_done_and_allows_after() {
+        let quit_requested = AtomicBool::new(false);
+        let cleanup_started = AtomicBool::new(false);
+        let cleanup_done = AtomicBool::new(false);
+
+        // Close-to-tray window destroy without app quit must prevent exit.
+        assert_eq!(
+            decide_exit_requested(&quit_requested, &cleanup_started, &cleanup_done),
+            ExitRequestedAction::PreventExit
+        );
+        assert!(!cleanup_started.load(Ordering::SeqCst));
+
+        // Background quit teardown in flight (e.g. win.destroy() inside release_main_webview)
+        // must prevent premature exit until QUIT_CLEANUP_DONE becomes true.
+        quit_requested.store(true, Ordering::SeqCst);
+        cleanup_started.store(true, Ordering::SeqCst);
+        assert_eq!(
+            decide_exit_requested(&quit_requested, &cleanup_started, &cleanup_done),
+            ExitRequestedAction::PreventExit
+        );
+
+        // Once background teardown completes and sets QUIT_CLEANUP_DONE, exit is allowed.
+        cleanup_done.store(true, Ordering::SeqCst);
+        assert_eq!(
+            decide_exit_requested(&quit_requested, &cleanup_started, &cleanup_done),
+            ExitRequestedAction::AllowExit
+        );
+    }
+
+    #[test]
+    fn exit_requested_runs_synchronous_cleanup_when_quit_requested_without_worker() {
+        let quit_requested = AtomicBool::new(true);
+        let cleanup_started = AtomicBool::new(false);
+        let cleanup_done = AtomicBool::new(false);
+
+        assert_eq!(
+            decide_exit_requested(&quit_requested, &cleanup_started, &cleanup_done),
+            ExitRequestedAction::RunCleanupAndAllowExit
+        );
+        assert!(cleanup_started.load(Ordering::SeqCst));
+
+        // A second ExitRequested while synchronous cleanup has not finished still blocks exit.
+        assert_eq!(
+            decide_exit_requested(&quit_requested, &cleanup_started, &cleanup_done),
+            ExitRequestedAction::PreventExit
+        );
     }
 }

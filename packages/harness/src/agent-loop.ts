@@ -55,6 +55,7 @@ import {
   executeExtraToolSafely,
   handlePostToolApprovalPause,
   planConcurrentReadonlyPrefetch,
+  recordAssistantTurn,
   skipRemainingBatchToolCalls,
   type PostTurnGuardState,
   type PrefetchedToolMap,
@@ -333,8 +334,9 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   const commitCompaction = (staged: StagedCheckpoint) =>
     commitStagedCompaction({
       staged, signal, sessionId, messages, appendEntry, onLoopEvent,
-      onCommitted: () => {
+      onCommitted: (compaction) => {
         compactionsTriggered++;
+        if (compaction.foldOnly) return;
         frozenMemory = memoryStore.getState();
         frozenSkills = skillsRegistry.list();
         skillsDirty = false;
@@ -513,26 +515,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     }
 
     streamResumesUsed = 0;
-    const assistantEntry = appendEntry({
-      kind: 'assistant',
-      title: `Turn #${turn} (${resolvedModel})`,
-      content: turnRes.text,
-      ...(turnRes.thinking ? { thinking: turnRes.thinking } : {}),
-      ...(turnRes.thinkingSignature ? { thinkingSignature: turnRes.thinkingSignature } : {}),
-      ...(turnRes.redactedThinking ? { redactedThinking: turnRes.redactedThinking } : {}),
-      ...(turnRes.thinkingBlocks && turnRes.thinkingBlocks.length > 0 ? { thinkingBlocks: turnRes.thinkingBlocks } : {}),
-      ...(turnRes.toolCalls.length > 0 ? { toolCalls: turnRes.toolCalls } : {}),
-      modelId: resolvedModel,
-    });
-
-    messages.push({
-      role: 'assistant',
-      content: turnRes.text,
-      ...(turnRes.thinking ? { thinking: turnRes.thinking } : {}),
-      ...(turnRes.thinkingSignature ? { thinkingSignature: turnRes.thinkingSignature } : {}),
-      ...(turnRes.redactedThinking ? { redactedThinking: turnRes.redactedThinking } : {}),
-      ...(turnRes.thinkingBlocks && turnRes.thinkingBlocks.length > 0 ? { thinkingBlocks: turnRes.thinkingBlocks } : {}),
-      ...(turnRes.toolCalls.length > 0 ? { toolCalls: turnRes.toolCalls } : {}),
+    const assistantEntry = recordAssistantTurn({
+      turn, resolvedModel, turnRes, appendEntry, messages,
     });
 
     if (turnRes.toolCalls.length === 0) {

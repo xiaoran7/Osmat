@@ -17,7 +17,7 @@ export interface DevicePowerTelemetry {
 
 export interface DeviceCpuTelemetry {
   model: string;
-  logicalCores: number;
+  logicalCores: number | null;
   physicalCores?: number | null;
   usagePct: number | null;
 }

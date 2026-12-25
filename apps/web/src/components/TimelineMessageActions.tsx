@@ -145,7 +145,7 @@ interface MessageActionRowProps {
   onRetry?: () => void;
   onRetryEntry?: (entryId: string, content: string) => void;
   branchSiblingInfo?: BranchSiblingInfo | null;
-  onSwitchBranch?: (leafId: string) => void;
+  onSwitchBranch?: (leafId: string, forkEntryId?: string, targetEntryId?: string) => void;
   align?: 'start' | 'end';
   compact?: boolean;
   timestampLabel?: string;
@@ -233,7 +233,12 @@ export const MessageActionRow = memo(function MessageActionRow({
             className="msg-action-btn is-icon-only"
             disabled={!branchSiblingInfo.prevLeafId}
             aria-label={isEn ? 'Previous branch' : '上一个分支'}
-            onClick={() => { if (branchSiblingInfo.prevLeafId) onSwitchBranch(branchSiblingInfo.prevLeafId); }}
+            onClick={() => {
+              if (branchSiblingInfo.prevLeafId) {
+                const targetEntryId = branchSiblingInfo.siblings[branchSiblingInfo.index - 1]?.entryId;
+                onSwitchBranch(branchSiblingInfo.prevLeafId, entryId, targetEntryId);
+              }
+            }}
           >
             &lt;
           </button>
@@ -245,7 +250,12 @@ export const MessageActionRow = memo(function MessageActionRow({
             className="msg-action-btn is-icon-only"
             disabled={!branchSiblingInfo.nextLeafId}
             aria-label={isEn ? 'Next branch' : '下一个分支'}
-            onClick={() => { if (branchSiblingInfo.nextLeafId) onSwitchBranch(branchSiblingInfo.nextLeafId); }}
+            onClick={() => {
+              if (branchSiblingInfo.nextLeafId) {
+                const targetEntryId = branchSiblingInfo.siblings[branchSiblingInfo.index + 1]?.entryId;
+                onSwitchBranch(branchSiblingInfo.nextLeafId, entryId, targetEntryId);
+              }
+            }}
           >
             &gt;
           </button>

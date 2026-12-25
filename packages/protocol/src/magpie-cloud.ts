@@ -121,13 +121,13 @@ export interface MagpieAccountEntry {
 export interface MagpieUsageBucket {
   key: string;
   label: string;
-  requests: number;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  totalTokens: number;
-  costUsd: number;
-  errors?: number;
+  requests: number | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens: number | null;
+  totalTokens: number | null;
+  costUsd: number | null;
+  errors?: number | null;
 }
 
 export interface MagpieUsageSummaryResponse {
@@ -154,9 +154,11 @@ export interface MagpieUsageRequestRow {
   provider?: string;
   account?: string;
   status?: number;
-  inputTokens: number;
-  outputTokens: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
   cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  totalTokens?: number | null;
   costUsd?: number;
   latencyMs?: number;
   ttftMs?: number;

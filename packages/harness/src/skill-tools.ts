@@ -1,4 +1,4 @@
-import type { ExtendedHostToolHandlers, SkillCategory, SkillsRegistryPort, WireToolCall } from '@osmat/protocol';
+import type { ExtendedHostToolHandlers, SkillCategory, SkillDocument, SkillsRegistryPort, WireToolCall } from '@osmat/protocol';
 
 /**
  * Skill viewing and management tool dispatch (`skill_view`, `skill_manage`).
@@ -11,6 +11,29 @@ export interface SkillToolDispatchOutcome {
   toolStatus: 'completed' | 'failed';
   isError: boolean;
   content: string;
+}
+
+function sanitizeRequiresTools(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .map((item) => item.trim());
+}
+
+function toSkillMetadataSummary(skill: SkillDocument) {
+  return {
+    id: skill.id,
+    name: skill.name,
+    category: skill.category,
+    summary: skill.summary,
+    autoLoad: skill.autoLoad,
+    enabled: skill.enabled,
+    builtin: skill.builtin,
+    ...(skill.source !== undefined ? { source: skill.source } : {}),
+    requiresTools: [...skill.requiresTools],
+    scanStatus: skill.scanStatus,
+    updatedAt: skill.updatedAt,
+  };
 }
 
 export function dispatchSkillTool(params: {
@@ -55,13 +78,11 @@ export function dispatchSkillTool(params: {
   if (call.name === 'skill_manage') {
     const action = String(input.action ?? 'list');
     if (action === 'list') {
-      const skills = skillsRegistry.list();
+      const skills = skillsRegistry.list().map(toSkillMetadataSummary);
       return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: true, count: skills.length, skills }) };
     }
     if (action === 'create') {
-      const requiresTools = Array.isArray(input.requiresTools)
-        ? input.requiresTools.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-        : undefined;
+      const requiresTools = sanitizeRequiresTools(input.requiresTools);
       const res = skillsRegistry.create({
         id: typeof input.id === 'string' ? input.id : undefined,
         name: String(input.name ?? input.id ?? 'Custom Skill'),
@@ -70,12 +91,13 @@ export function dispatchSkillTool(params: {
         content: String(input.content ?? ''),
         ...(typeof input.autoLoad === 'boolean' ? { autoLoad: input.autoLoad } : {}),
         ...(typeof input.enabled === 'boolean' ? { enabled: input.enabled } : {}),
-        ...(requiresTools ? { requiresTools } : {}),
+        ...(requiresTools !== undefined ? { requiresTools } : {}),
       });
       if (res.ok) hostHandlers?.onSkillMutated?.(skillsRegistry.list());
       return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(res) };
     }
     if (action === 'patch') {
+      const requiresTools = sanitizeRequiresTools(input.requiresTools);
       const res = skillsRegistry.patch(String(input.id ?? ''), {
         ...(typeof input.name === 'string' ? { name: input.name } : {}),
         ...(typeof input.category === 'string' ? { category: input.category as SkillCategory } : {}),
@@ -83,6 +105,7 @@ export function dispatchSkillTool(params: {
         ...(typeof input.content === 'string' ? { content: input.content } : {}),
         ...(typeof input.enabled === 'boolean' ? { enabled: input.enabled } : {}),
         ...(typeof input.autoLoad === 'boolean' ? { autoLoad: input.autoLoad } : {}),
+        ...(requiresTools !== undefined ? { requiresTools } : {}),
       });
       if (res.ok) hostHandlers?.onSkillMutated?.(skillsRegistry.list());
       return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(res) };

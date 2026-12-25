@@ -78,6 +78,7 @@ export interface SystemPromptDelta {
 
 export interface CompactionPayload {
   trigger: 'model-self-checkpoint' | 'threshold-78pct' | 'threshold' | 'overflow-recovery' | 'manual';
+  foldOnly?: boolean;
   goal: string;
   constraints: string[];
   /** Standing user rules in their original wording, oldest first. */
