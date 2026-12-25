@@ -14,6 +14,7 @@ import type {
   WorktreeSlotDiffPayload,
   WorktreeSlotRecord,
 } from '@osmat/protocol';
+import { useI18n, type MessageCatalog } from '../i18n/messages';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
 import type { OsmatProductStore } from '../types/product';
 import {
@@ -45,21 +46,22 @@ async function collabFetchJson<T>(
   return { ok: res.ok, status: res.status, data };
 }
 
-function modeLabel(mode: string): string {
-  if (mode === 'isolated_worktree') return '隔离 Worktree';
-  if (mode === 'readonly') return '只读模式';
-  return '同目录领地锁';
+function modeLabel(mode: string, t: MessageCatalog): string {
+  if (mode === 'isolated_worktree') return t.collabModeIsolated;
+  if (mode === 'readonly') return t.collabModeReadonly;
+  return t.collabModeScoped;
 }
 
-function slotStatusLabel(status: WorktreeSlotRecord['status']): string {
-  if (status === 'conflict') return '合并冲突';
-  if (status === 'merging') return '合并中';
-  if (status === 'merged') return '已合并';
-  if (status === 'error') return '异常';
-  return '运行中';
+function slotStatusLabel(status: WorktreeSlotRecord['status'], t: MessageCatalog): string {
+  if (status === 'conflict') return t.collabStatusConflict;
+  if (status === 'merging') return t.collabStatusMerging;
+  if (status === 'merged') return t.collabStatusMerged;
+  if (status === 'error') return t.collabStatusError;
+  return t.collabStatusActive;
 }
 
 export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
+  const { t } = useI18n();
   const workspacePath = (
     store.selectedWorkspacePath ||
     store.activeSession?.workspacePath ||
@@ -102,15 +104,15 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
       if (res.ok && res.data?.overview) {
         setOverview(res.data.overview);
       } else {
-        setErrorMsg(res.data?.error || '无法加载并行协作状态');
+        setErrorMsg(res.data?.error || t.collabLoadFailed);
       }
     } catch (err) {
       if (seq !== reqSeqRef.current) return;
-      setErrorMsg(err instanceof Error ? err.message : '请求失败');
+      setErrorMsg(err instanceof Error ? err.message : t.collabRequestFailed);
     } finally {
       if (seq === reqSeqRef.current) setLoading(false);
     }
-  }, [store.connectionMode, workspacePath]);
+  }, [store.connectionMode, workspacePath, t]);
 
   useEffect(() => {
     void refreshOverview();
@@ -138,10 +140,10 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
       if (res.ok && res.data?.slot) {
         setTaskTitle('');
         setIntentSummary('');
-        store.pushToast(`已创建隔离槽位 ${res.data.slot.branchName}`);
+        store.pushToast(t.collabSlotCreated(res.data.slot.branchName));
         await refreshOverview();
       } else {
-        setErrorMsg(res.data?.message || '创建隔离 Worktree 槽位失败');
+        setErrorMsg(res.data?.message || t.collabSlotCreateFailed);
       }
     } finally {
       setCreating(false);
@@ -154,7 +156,7 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
       title: slot.taskTitle,
       workspacePath: slot.worktreePath,
     });
-    store.pushToast(`已切入隔离槽位：${slot.taskTitle}`);
+    store.pushToast(t.collabSwitchedToSlot(slot.taskTitle));
   };
 
   const handleMergeSlot = async (slot: WorktreeSlotRecord) => {
@@ -178,8 +180,8 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
         });
         store.pushToast(
           res.data.mergedCommit
-            ? `已顺序合并至 ${res.data.baseBranch ?? 'main'} (${res.data.mergedCommit}) 并清理槽位`
-            : '槽位无新增改动，已自动清理',
+            ? t.collabMergedAndCleaned(res.data.baseBranch ?? 'main', res.data.mergedCommit)
+            : t.collabSlotNoChangesCleaned,
         );
         await refreshOverview();
         await store.refreshWorkspaceGit?.(slot.mainRepoPath);
@@ -188,7 +190,7 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
         if (nextIntents && nextIntents.length > 0) {
           setLiveConflictIntents((prev) => ({ ...prev, [slot.slotId]: nextIntents }));
         }
-        setErrorMsg(res.data?.error || '顺序合并失败，请先查看冲突文件');
+        setErrorMsg(res.data?.error || t.collabMergeFailed);
         await refreshOverview({ preserveError: true });
       }
     } finally {
@@ -223,10 +225,10 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
         delete next[target.slotId];
         return next;
       });
-      store.pushToast(`已清理槽位 ${target.taskTitle}`);
+      store.pushToast(t.collabSlotCleaned(target.taskTitle));
       await refreshOverview();
     } else {
-      setErrorMsg(res.data?.error || '清理槽位失败');
+      setErrorMsg(res.data?.error || t.collabSlotCleanFailed);
     }
   };
 
@@ -261,7 +263,7 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
     });
     if (res.ok) {
       setDecisionDraft('');
-      store.pushToast('已登记防回滚决策，后续并行任务将自动遵守');
+      store.pushToast(t.collabDecisionRecorded);
       await refreshOverview();
     }
   };
@@ -277,8 +279,8 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
   if (store.connectionMode !== 'server-hub') {
     return (
       <div className="ctx-empty-box">
-        <strong>并行协作仅在本地桌面或自建服务端模式可用</strong>
-        <p>连接本机 Osmat Hub 后即可启用双轨 Intent-CAS 防撞锁与隔离 Git Worktree 合并台。</p>
+        <strong>{t.collabServerHubOnlyTitle}</strong>
+        <p>{t.collabServerHubOnlyDesc}</p>
       </div>
     );
   }
@@ -294,12 +296,12 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
         <div className="ctx-card-row">
           <span className="ctx-collab-head-title">
             <IconTopology size={14} />
-            <strong>{overview?.isGitRepo ? `分支 ${overview.baseBranch ?? 'HEAD'}` : '非 Git 目录'}</strong>
+            <strong>{overview?.isGitRepo ? t.collabBranchLabel(overview.baseBranch ?? 'HEAD') : t.collabNonGitDir}</strong>
           </span>
           <button
             type="button"
             className="ctx-host-refresh-btn"
-            aria-label="刷新协作状态"
+            aria-label={t.collabRefreshAria}
             disabled={loading}
             onClick={() => void refreshOverview()}
           >
@@ -310,12 +312,12 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
         <div className="ctx-collab-pills">
           <span className={`ctx-collab-pill${overview?.recommendation.recommendedMode === 'isolated_worktree' ? ' is-warn' : ' is-ok'}`}>
             <IconShieldKey size={11} />
-            <span>推荐：{modeLabel(overview?.recommendation.recommendedMode ?? 'scoped_shared')}</span>
+            <span>{t.collabRecommendedPrefix}{modeLabel(overview?.recommendation.recommendedMode ?? 'scoped_shared', t)}</span>
           </span>
-          <span className="ctx-collab-pill tabular">槽位 {slots.length}</span>
-          <span className="ctx-collab-pill tabular">租约 {leases.length}</span>
+          <span className="ctx-collab-pill tabular">{t.collabSlotsCount(slots.length)}</span>
+          <span className="ctx-collab-pill tabular">{t.collabLeasesCount(leases.length)}</span>
           {overlaps.length > 0 ? (
-            <span className="ctx-collab-pill is-danger tabular">撞车 {overlaps.length}</span>
+            <span className="ctx-collab-pill is-danger tabular">{t.collabOverlapsCount(overlaps.length)}</span>
           ) : null}
         </div>
 
@@ -327,8 +329,8 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
       {errorMsg ? (
         <div className="ctx-collab-alert is-danger" role="alert">
           <div className="ctx-card-row">
-            <strong>协作操作提示</strong>
-            <button type="button" className="remote-search-clear" aria-label="关闭提示" onClick={() => setErrorMsg('')}>
+            <strong>{t.collabAlertTitle}</strong>
+            <button type="button" className="remote-search-clear" aria-label={t.collabDismissAlertAria} onClick={() => setErrorMsg('')}>
               <IconClose size={12} />
             </button>
           </div>
@@ -337,10 +339,10 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
       ) : null}
 
       {overlaps.length > 0 ? (
-        <section className="ctx-collab-alert is-danger" aria-label="跨工作树文件重叠预警">
+        <section className="ctx-collab-alert is-danger" aria-label={t.collabOverlapRegionAria}>
           <div className="ctx-card-row">
-            <strong>检测到 {overlaps.length} 处文件重叠</strong>
-            <span className="ctx-collab-pill is-danger">合并前请确认</span>
+            <strong>{t.collabOverlapDetected(overlaps.length)}</strong>
+            <span className="ctx-collab-pill is-danger">{t.collabOverlapConfirmHint}</span>
           </div>
           <div className="ctx-collab-overlap-list">
             {overlaps.map((ov) => (
@@ -360,15 +362,15 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
       ) : null}
 
       {overview?.isGitRepo ? (
-        <section className="ctx-card ctx-collab-form" aria-label="新建隔离 Worktree 槽位">
+        <section className="ctx-card ctx-collab-form" aria-label={t.collabCreateFormAria}>
           <div className="ctx-section-head">
-            <span className="ctx-section-title">新建隔离任务槽（Worktree）</span>
+            <span className="ctx-section-title">{t.collabCreateFormTitle}</span>
           </div>
           <input
             type="text"
             className="ctx-collab-input"
-            placeholder="任务名称，如：重构登录态刷新"
-            aria-label="任务名称"
+            placeholder={t.collabTaskTitlePlaceholder}
+            aria-label={t.collabTaskTitleAria}
             value={taskTitle}
             onChange={(e) => setTaskTitle(e.target.value)}
             maxLength={120}
@@ -376,8 +378,8 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
           <input
             type="text"
             className="ctx-collab-input"
-            placeholder="改动意图（可选，防其他 Agent 误回滚）"
-            aria-label="改动意图（可选）"
+            placeholder={t.collabIntentPlaceholder}
+            aria-label={t.collabIntentAria}
             value={intentSummary}
             onChange={(e) => setIntentSummary(e.target.value)}
             maxLength={240}
@@ -389,7 +391,7 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
                 checked={linkNodeModules}
                 onChange={(e) => setLinkNodeModules(e.target.checked)}
               />
-              <span>复用主仓依赖</span>
+              <span>{t.collabReuseNodeModules}</span>
             </label>
             <button
               type="button"
@@ -397,16 +399,16 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
               disabled={!taskTitle.trim() || creating}
               onClick={() => void handleCreateSlot()}
             >
-              <span>{creating ? '建槽中…' : '创建隔离槽位'}</span>
+              <span>{creating ? t.collabCreatingSlot : t.collabCreateSlotBtn}</span>
             </button>
           </div>
         </section>
       ) : null}
 
       {slots.length > 0 ? (
-        <section className="ctx-collab-group" aria-label="活跃隔离槽位与合并队列">
+        <section className="ctx-collab-group" aria-label={t.collabSlotsGroupAria}>
           <div className="ctx-section-head">
-            <span className="ctx-section-title">隔离槽位与顺序合并台</span>
+            <span className="ctx-section-title">{t.collabSlotsGroupTitle}</span>
             <span className="ctx-muted-meta tabular">{slots.length}</span>
           </div>
           {slots.map((slot) => {
@@ -424,7 +426,7 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
                 <div className="ctx-card-row">
                   <strong className="ctx-collab-slot-title">{slot.taskTitle}</strong>
                   <span className={`ctx-collab-pill${hasConflict ? ' is-danger' : ' is-ok'}`}>
-                    {slotStatusLabel(slot.status)}
+                    {slotStatusLabel(slot.status, t)}
                   </span>
                 </div>
                 <div className="ctx-collab-slot-meta tabular">
@@ -439,20 +441,20 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
                       <code key={f} className="ctx-collab-file-chip">{f}</code>
                     ))}
                     {slot.changedFiles.length > 4 ? (
-                      <span className="ctx-muted-meta">+{slot.changedFiles.length - 4} 文件</span>
+                      <span className="ctx-muted-meta">{t.collabMoreFiles(slot.changedFiles.length - 4)}</span>
                     ) : null}
                   </div>
                 ) : (
-                  <span className="ctx-muted-meta">尚未产生文件改动</span>
+                  <span className="ctx-muted-meta">{t.collabNoFileChanges}</span>
                 )}
                 {slot.conflictFiles && slot.conflictFiles.length > 0 ? (
-                  <p className="ctx-collab-conflict-line">冲突文件：{slot.conflictFiles.join(', ')}</p>
+                  <p className="ctx-collab-conflict-line">{t.collabConflictFilesPrefix}{slot.conflictFiles.join(', ')}</p>
                 ) : null}
                 {conflictIntents.length > 0 ? (
                   <details className="ctx-collab-details ctx-collab-intent-details" open>
                     <summary className="ctx-collab-summary">
                       <IconShieldKey size={12} />
-                      <span>查看冲突意图 ({conflictIntents.length})</span>
+                      <span>{t.collabViewConflictIntents(conflictIntents.length)}</span>
                     </summary>
                     <div className="ctx-collab-details-body ctx-collab-intent-body">
                       {conflictIntents.map((item) => (
@@ -470,7 +472,7 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
                 ) : null}
                 {hasConflict ? (
                   <p className="ctx-collab-recovery-hint">
-                    在槽位内执行 <code>git merge {slot.baseBranch || 'main'}</code> 解决冲突后，再次点击顺序合并
+                    {t.collabRecoveryHintPrefix}<code>git merge {slot.baseBranch || 'main'}</code>{t.collabRecoveryHintSuffix}
                   </p>
                 ) : null}
 
@@ -480,7 +482,7 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
                     className="remote-card-mini-copy"
                     onClick={() => void handleOpenSlotChat(slot)}
                   >
-                    <span>切入对话</span>
+                    <span>{t.collabOpenSlotChat}</span>
                   </button>
                   <button
                     type="button"
@@ -489,7 +491,7 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
                     onClick={() => void handleMergeSlot(slot)}
                   >
                     <IconCheck size={12} />
-                    <span>{mergingId === slot.slotId ? '合并中…' : '顺序合并'}</span>
+                    <span>{mergingId === slot.slotId ? t.collabMergingBtn : t.collabSequentialMerge}</span>
                   </button>
                   <button
                     type="button"
@@ -497,7 +499,7 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
                     disabled={mergingId === slot.slotId}
                     onClick={() => requestDiscardSlot(slot)}
                   >
-                    <span>放弃</span>
+                    <span>{t.collabDiscardBtn}</span>
                   </button>
                 </div>
 
@@ -511,15 +513,15 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
                 >
                   <summary className="ctx-collab-summary">
                     <IconLayers size={12} />
-                    <span>查看 Diff 对比 ({slot.changedFiles.length})</span>
+                    <span>{t.collabViewDiff(slot.changedFiles.length)}</span>
                   </summary>
                   <div className="ctx-collab-details-body">
                     {diffState === 'loading' ? (
-                      <span className="ctx-muted-meta">正在计算补丁…</span>
+                      <span className="ctx-muted-meta">{t.collabDiffLoading}</span>
                     ) : diffState && diffState.patch ? (
-                      <ScrollableCodeRegion className="ctx-diff-pre" aria-label="协作槽位差异预览">{diffState.patch.slice(0, 12_000)}</ScrollableCodeRegion>
+                      <ScrollableCodeRegion className="ctx-diff-pre" aria-label={t.collabDiffPreviewAria}>{diffState.patch.slice(0, 12_000)}</ScrollableCodeRegion>
                     ) : (
-                      <span className="ctx-muted-meta">暂无可展示的文本补丁</span>
+                      <span className="ctx-muted-meta">{t.collabDiffEmpty}</span>
                     )}
                   </div>
                 </details>
@@ -529,17 +531,17 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
         </section>
       ) : null}
 
-      <section className="ctx-card ctx-collab-decisions" aria-label="防回滚架构决策账本">
+      <section className="ctx-card ctx-collab-decisions" aria-label={t.collabDecisionsRegionAria}>
         <div className="ctx-section-head">
-          <span className="ctx-section-title">防回滚决策（doNotRevert）</span>
+          <span className="ctx-section-title">{t.collabDecisionsTitle}</span>
           <span className="ctx-muted-meta tabular">{decisions.length}</span>
         </div>
         <div className="ctx-collab-decision-row">
           <input
             type="text"
             className="ctx-collab-input"
-            placeholder="登记不许其他 Agent 改回的约定…"
-            aria-label="防回滚决策内容"
+            placeholder={t.collabDecisionPlaceholder}
+            aria-label={t.collabDecisionAria}
             value={decisionDraft}
             onChange={(e) => setDecisionDraft(e.target.value)}
             onKeyDown={(e) => {
@@ -555,7 +557,7 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
             disabled={!decisionDraft.trim()}
             onClick={() => void handleAddDecision()}
           >
-            <span>登记</span>
+            <span>{t.collabDecisionAddBtn}</span>
           </button>
         </div>
         {decisions.length > 0 ? (
@@ -566,7 +568,7 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
                 <button
                   type="button"
                   className="remote-search-clear"
-                  aria-label="移除决策"
+                  aria-label={t.collabDecisionRemoveAria}
                   onClick={() => void handleRemoveDecision(dec.decisionId)}
                 >
                   <IconClose size={11} />
@@ -575,7 +577,7 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
             ))}
           </div>
         ) : (
-          <span className="ctx-muted-meta">合并槽位后会自动沉淀防回滚决策并注入后续会话。</span>
+          <span className="ctx-muted-meta">{t.collabDecisionsEmpty}</span>
         )}
       </section>
 
@@ -586,17 +588,17 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
         onClose={() => void handleDiscardDialogClose()}
       >
         <h2 id={discardTitleId} className="ctx-collab-dialog-title">
-          确认放弃隔离槽位？
+          {t.collabDiscardDialogTitle}
         </h2>
         <p className="ctx-collab-dialog-body">
-          将删除临时工作树并清理分支 <code>{pendingDiscardSlot?.branchName ?? ''}</code>，槽位内未合并改动不可恢复（主仓库文件与主依赖不受影响）。
+          {t.collabDiscardDialogPrefix}<code>{pendingDiscardSlot?.branchName ?? ''}</code>{t.collabDiscardDialogSuffix}
         </p>
         <form method="dialog" className="ctx-collab-dialog-actions">
           <button type="submit" value="cancel" className="remote-card-mini-copy" autoFocus>
-            保留槽位
+            {t.collabKeepSlotBtn}
           </button>
           <button type="submit" value="discard" className="remote-card-mini-copy is-danger">
-            确认放弃并清理
+            {t.collabConfirmDiscardBtn}
           </button>
         </form>
       </dialog>

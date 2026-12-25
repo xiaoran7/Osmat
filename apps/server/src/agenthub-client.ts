@@ -27,6 +27,7 @@ import {
   stripOsmatTokenFromSearch,
   tailnetOrigin,
   validateAgentHubBaseUrl,
+  readErrorCode,
   writeSseJsonError,
 } from './agenthub-client-helpers.js';
 import { OSMAT_REUSED_SOCKET_ERROR_SYMBOL, requestViaFreshNodeHttp, resolveEnvProxyUrl } from './outbound-http.js';
@@ -594,7 +595,9 @@ export class AgentHubGatewayClient {
     }
   }
 
-  public async proxySseStream(req: IncomingMessage, res: ServerResponse, search: string): Promise<void> {
+  /** Relays one long response: session events, or desktop video when `desktopPath` is given. */
+  public async proxySseStream(req: IncomingMessage, res: ServerResponse, search: string, desktopPath?: string): Promise<void> {
+    const mediaType = desktopPath ? 'application/octet-stream' : 'text/event-stream';
     const cfg = this.resolveValidatedConfig();
     if (!cfg.ok) {
       writeSseJsonError(res, cfg.code === 'AGENTHUB_NOT_CONFIGURED' ? 503 : 400, { ok: false, error: cfg.code, message: cfg.message });
@@ -610,7 +613,7 @@ export class AgentHubGatewayClient {
 
     const lastEventId = typeof req.headers['last-event-id'] === 'string' ? req.headers['last-event-id'] : '';
     const headers = this.buildHeaders(cfg, {
-      Accept: 'text/event-stream', 'Cache-Control': 'no-cache',
+      Accept: mediaType, 'Cache-Control': 'no-cache',
       ...(lastEventId ? { 'Last-Event-ID': lastEventId } : {}),
     });
     const cleanSearch = stripOsmatTokenFromSearch(search);
@@ -620,7 +623,7 @@ export class AgentHubGatewayClient {
     connectTimer.unref?.();
 
     try {
-      const upstream = await this.sendRemote(cfg.baseUrl, `/v3/remote/stream${cleanSearch}`, {
+      const upstream = await this.sendRemote(cfg.baseUrl, `${desktopPath ?? '/v3/remote/stream'}${cleanSearch}`, {
         method: 'GET',
         headers,
         signal: abort.signal,
@@ -639,16 +642,22 @@ export class AgentHubGatewayClient {
         writeSseJsonError(
           res,
           upstream.status || 502,
-          { ok: false, error: `HTTP_${upstream.status}`, message: text.slice(0, 400) || `AgentHub stream returned HTTP ${upstream.status}` },
+          { ok: false, error: (desktopPath && readErrorCode(text)) || `HTTP_${upstream.status}`, message: text.slice(0, 400) || `AgentHub stream returned HTTP ${upstream.status}` },
           retryAfter ? { 'Retry-After': retryAfter } : undefined,
         );
+        return;
+      }
+
+      if (desktopPath && !upstream.headers.get('content-type')?.startsWith(mediaType)) {
+        await upstream.body.cancel().catch(() => undefined);
+        writeSseJsonError(res, 501, { ok: false, error: 'desktop_stream_unsupported' });
         return;
       }
 
       const replayEpoch = upstream.headers.get('x-agenthub-replay-epoch');
       res.socket?.setNoDelay(true);
       res.writeHead(200, {
-        'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform',
+        'Content-Type': desktopPath ? mediaType : `${mediaType}; charset=utf-8`, 'Cache-Control': 'no-cache, no-transform',
         Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
         ...(replayEpoch ? { 'x-agenthub-replay-epoch': replayEpoch } : {}),
       });
