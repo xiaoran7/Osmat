@@ -526,7 +526,8 @@ describe('concurrent native reattach hydration and targeted approval resolution'
     expect(approvalSnapshotRef.current.settled.size).toBe(0);
     expect(approvalSnapshotRef.current.issued).toBe(4);
 
-    // Gateway B receives an approval with the same composite key; user clicks it immediately
+    // Gateway B completes bootstrap and receives an approval with the same composite key; user clicks it immediately
+    await fetchProductBootstrap();
     approvalMap = upsertNativeApproval({}, apprShared);
     const gwBPromise = captureActions().resolvePendingApproval(true, false, sharedKey);
     expect(resolvers).toHaveLength(2);
