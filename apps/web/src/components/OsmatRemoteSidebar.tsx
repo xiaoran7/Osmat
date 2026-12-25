@@ -4,7 +4,7 @@ import { getNativeApprovalsList } from '../state/nativeApprovalStore';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import type { PrimaryStageId } from '../utils/experienceContinuity';
-import { formatLocalizedConnectionLabel } from '../utils/copyLabels';
+import { formatGatewayPhaseLabel, formatLocalizedConnectionLabel } from '../utils/copyLabels';
 import { handleDesktopDragMouseDown, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import { intentPreloadHandlers, preloadCommandPalette, preloadSettingsPage } from '../utils/viewPreloader';
 import { BrandLogo } from './BrandLogo';
@@ -31,13 +31,16 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
   const hidden = isMobile ? !store.drawerOpen : store.sidebarCollapsed;
   const width = hidden ? 0 : clampWidth(store.sidebarWidth);
   const isPlatformGateway = store.connectionMode === 'platform-gateway';
+  const isGatewayLive = isPlatformGateway && agentHub.gatewayPhase === 'live';
   const online = isPlatformGateway
-    ? (agentHub.streamState === 'connected' || agentHub.onlineRunners.length > 0)
+    ? isGatewayLive
     : (store.connectionMode !== 'browser-local' || store.magpieConnected);
   const connection = isPlatformGateway
-    ? (agentHub.onlineRunners.length > 0
-      ? (isEn ? `${agentHub.onlineRunners.length} online` : `${agentHub.onlineRunners.length} 台工作站在线`)
-      : formatLocalizedConnectionLabel(store, locale, t))
+    ? (isGatewayLive
+      ? (agentHub.onlineRunners.length > 0
+        ? (isEn ? `${agentHub.onlineRunners.length} online` : `${agentHub.onlineRunners.length} 台工作站在线`)
+        : formatLocalizedConnectionLabel(store, locale, t))
+      : formatGatewayPhaseLabel(agentHub.gatewayPhase, locale))
     : formatLocalizedConnectionLabel(store, locale, t);
   const approvals = getNativeApprovalsList(store);
   const openLocal = (sessionId?: string) => {
