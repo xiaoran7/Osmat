@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Android 离线中文语音听写的三项生命周期与权限边界问题（`OsmatDictation.kt`、`MandarinDictation.kt`、`messages.ts`）：`MandarinDictationCoordinator.beginMandarin` 仅在非 flush 状态清理定时器，防止在途 `partial`/`listening` 回调误撤 2500 ms flush 看门狗导致音频焦点泄漏；`VoskModelCache.acquire` 跨冷加载记录 `acquireGen`，在 `loader(path)` 期间触发 `evict()` 时于 `release(model)` 立即释放原生模型而非滞留 60 秒；新增 `AudioPermissionGate` 持久化记录 `RECORD_AUDIO` 永久拒绝状态并在永久拒绝后跳转系统应用设置页，同步修正中英文 `dictation.denied` 麦克风权限引导文案并补充 JVM/Web 回归测试。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。

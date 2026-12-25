@@ -98,7 +98,7 @@ export const MESSAGES = {
     dictation: {
       start: '语音输入', cancel: '取消语音输入', finish: '结束并填入草稿',
       starting: '正在启动麦克风…', listening: '正在听…', processing: '正在转文字…',
-      denied: '请允许使用麦克风，并开启系统语音识别。',
+      denied: '请在系统设置中允许使用麦克风权限。',
       missing: '未找到可用的麦克风，请检查设备设置。',
       language: '当前语言暂时无法听写，请检查设备的语音识别设置。',
       unavailable: '当前环境没有可用的语音识别服务，可用键盘语音输入。',
@@ -430,7 +430,7 @@ export const MESSAGES = {
     dictation: {
       start: 'Voice input', cancel: 'Cancel dictation', finish: 'Finish and insert into draft',
       starting: 'Starting microphone…', listening: 'Listening…', processing: 'Transcribing…',
-      denied: 'Allow microphone access and enable speech recognition in system settings.',
+      denied: 'Allow microphone access in system settings to use voice input.',
       missing: 'No microphone available. Check your audio settings.',
       language: 'Dictation is unavailable for this language. Check your speech recognition settings.',
       unavailable: 'Speech recognition is unavailable here. Try dictating with your keyboard.',
