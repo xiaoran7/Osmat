@@ -6,7 +6,13 @@
 
 ## [Unreleased]
 
-- 加固 Dovet 插件凭据同源绑定、原子配置更新与重定向拦截（`apps/server/src/dovet-plugin-store.ts`、`packages/plugins/src/dovet-client.ts`）：在内部持久化配置 `StoredDovetPluginConfig` 中记录 `credentialOrigin`（兼容旧版无该字段的 `dovet-plugin.json` 启动推断），`resolveEffectiveConnection` 仅在有效源站与 `credentialOrigin` 匹配时附带已保存 `authCode`，防止切换 `~/.config/dovet/config.json` 或 `OSMAT_DOVET_URL` 时跨源泄漏 Bearer 令牌；`updateConfig` 改为全字段本地暂存并在修改内存或落盘前严格校验 `patch.serverUrl`，消除 HTTP 400 拒绝请求导致的内存与磁盘漂移；为非交互 URL 解析新增 `safeNormalizeDovetServerUrl`，避免非法 `OSMAT_DOVET_URL`/`DOVET_SERVER_URL` 阻断 `GET`/`PATCH /v1/plugins/dovet/config`；`DovetRelayClient.request` 同步识别 `resp.type === "opaqueredirect"` 并统一抛出 HTTP 502 `DOVET_REDIRECT_BLOCKED`。
+- 加固 Dovet 插件凭据同源绑定、原子配置更新与重定向拦截（`apps/server/src/dovet-plugin-store.ts`、`packages/plugins/src/dovet-client.ts`）：在内部持久化配置 `StoredDovetPluginConfig` 中记录 `credentialOrigin`（旧版无该字段的 `dovet-plugin.json` 仅在存在显式已保存 `serverUrl` 时迁移并原子持久化 `credentialOrigin`，缺失显式来源时失败关闭、不按当前环境/自动发现源站自动绑定），`resolveEffectiveConnection` 仅在有效源站与 `credentialOrigin` 匹配时附带已保存 `authCode`，防止切换 `~/.config/dovet/config.json` 或 `OSMAT_DOVET_URL`（含服务重启后）跨源泄漏 Bearer 令牌；`updateConfig` 改为全字段本地暂存并在修改内存或落盘前严格校验 `patch.serverUrl`，消除 HTTP 400 拒绝请求导致的内存与磁盘漂移；为非交互 URL 解析新增 `safeNormalizeDovetServerUrl`，避免非法 `OSMAT_DOVET_URL`/`DOVET_SERVER_URL` 阻断 `GET`/`PATCH /v1/plugins/dovet/config`；`DovetRelayClient.request` 同步识别 `resp.type === "opaqueredirect"` 并统一抛出 HTTP 502 `DOVET_REDIRECT_BLOCKED`。
+
+### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
+
+- **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
+- **Web 状态、本地 MCP、快捷键与国际化（`#406`、`#414`、`#417`、`#421`）**：串行化技能变更 FIFO 队列并加固空工作区与 Android 独立模式旧快照防污染；设置页新增本地 MCP 实时状态、单服重连、隔离只读探测（`pooled: false`）与跨作用域慢保存锁；新增统一快捷键注册表与可搜索双语速查弹窗（支持搜索框与设置页内 `Ctrl/Cmd+/` 关闭）；拆分多面板双语词典并新增英文渲染守卫（修复插件按钮 `Enable`/`Disable` 动词词条）。
+- **长任务连续性与远程桌面推流（`#424`、`#431`、`#432`）**：借鉴 Alma 补齐宣布步骤续行、流中断自动续接与压缩结转清单（无 `node:*`/DOM 耦合）；打通桌面服务/Android 回环/Web 端 H.264 桌面画面推流与自动重连（含来源校验、慢消费者背压、首帧输入门控、配置串行合并与 `input_result` 回执防丢草稿，旧端自动优雅回退 JPEG）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

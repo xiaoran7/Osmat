@@ -31,7 +31,7 @@ import {
   buildRunnerBindKey,
   buildRunnerPortConflictResult,
   buildRunnerStartFailedResult,
-  formatRunnerPortConflictMessage,
+  classifyManagedRunnerStatus,
   isRunnerSupervisedByHost,
   KeyedSerialQueue,
   probeLocalRunnerStatus,
@@ -101,6 +101,7 @@ export class AgentHubRunnerSidecarManager {
   private readonly hostSupervisedWaitMs: number;
   private readonly fetchImpl: typeof fetch;
   private managedChild: ChildProcess | null = null;
+  private readonly intentionallyReaped = new WeakSet<ChildProcess>();
   private lastError: string | null = null;
   private portOccupiedByOther = false;
   private runnerStarting = false;
@@ -339,31 +340,23 @@ export class AgentHubRunnerSidecarManager {
       const meta = this.readPublicMetadata();
       const managedAlive = this.isManagedAlive();
       const liveProbe = await this.probeLocalStatusDetailed();
-      const portReachable = liveProbe.reachable;
-      const portConflict = !managedAlive && liveProbe.portOccupiedByOther;
-      this.runnerStarting = !managedAlive && !portReachable && !portConflict && liveProbe.starting;
-      const conflictMsg = formatRunnerPortConflictMessage(this.port);
-      this.portOccupiedByOther = portConflict;
-      if (portConflict) {
-        this.lastError = conflictMsg;
-      } else if (this.lastError === conflictMsg) {
-        this.lastError = null;
-      }
-
-      const state: DesktopRunnerState = managedAlive
-        ? 'managed_running'
-        : portReachable
-          ? 'external_running'
-          : binaryPath
-            ? 'stopped'
-            : 'binary_missing';
+      const classified = classifyManagedRunnerStatus({
+        managedAlive,
+        liveProbe,
+        binaryFound: Boolean(binaryPath),
+        port: this.port,
+        prevLastError: this.lastError,
+      });
+      this.runnerStarting = classified.runnerStarting;
+      this.portOccupiedByOther = classified.portConflict;
+      this.lastError = classified.lastError;
 
       const result: DesktopRunnerStatus = {
-        state,
-        running: state === 'managed_running' || state === 'external_running',
-        managedByOsmat: state === 'managed_running',
+        state: classified.state,
+        running: classified.running,
+        managedByOsmat: classified.managedByOsmat,
         supervisedBy: resolveRunnerSupervisor(),
-        portOccupiedByOther: portConflict,
+        portOccupiedByOther: classified.portConflict,
         binaryFound: Boolean(binaryPath),
         binaryName: binaryPath ? basename(binaryPath) : null,
         binaryPath,
@@ -398,6 +391,7 @@ export class AgentHubRunnerSidecarManager {
 
   private async reapManagedChild(target: ChildProcess | null = this.managedChild): Promise<void> {
     if (target && target.exitCode === null) {
+      this.intentionallyReaped.add(target);
       await killProcessTreeSafe(target.pid ?? null, target);
     }
     if (target && this.managedChild === target) this.managedChild = null;
@@ -458,6 +452,10 @@ export class AgentHubRunnerSidecarManager {
           this.lastError = msg;
         },
       });
+    }
+    if (this.isManagedAlive()) {
+      await this.reapManagedChild();
+      if (this.isStartCancelled(gen)) return this.abortCancelledStart();
     }
     if (!current.binaryPath) {
       const msg = '未在本机找到 osmat-runner 可执行文件。请将其放在 ~/.Osmat/runner/、系统 PATH 或通过 OSMAT_RUNNER_BIN 指定路径。';
@@ -528,7 +526,7 @@ export class AgentHubRunnerSidecarManager {
       if (this.managedChild === child) this.managedChild = null;
     });
     child.once('exit', (code) => {
-      if (code && code !== 0) {
+      if (code && code !== 0 && !this.intentionallyReaped.has(child)) {
         this.lastError = stderrTail.trim() || `osmat-runner exited with code ${code}`;
       }
       if (this.managedChild === child) this.managedChild = null;
@@ -585,6 +583,7 @@ export class AgentHubRunnerSidecarManager {
       return { ok: true, statusCode: 200, status: current, message: '本机托管 Runner 未在运行' };
     }
 
+    this.lastError = null;
     const next = await this.getStatus(true);
     return { ok: true, statusCode: 200, status: next, message: '已停止 Osmat 托管的 osmat-runner' };
   }
