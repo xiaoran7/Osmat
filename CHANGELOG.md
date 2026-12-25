@@ -19,6 +19,8 @@
 
 - 修复客户端时钟领先工作站时钟时远端 Codex 桌面会话状态滞留问题：`reconcileSessionSnapshot` 保持非 Osmat 接管的桌面预览快照不打客户端 `bindingStateAtMs` 时间戳，`enrichSessionsWithRunners` 严格仅在工作站时钟域（`cand.lastActivityAtMs` 与 `sess.lastActivityAtMs`）内比较活动新鲜度，确保桌面回合结束即时回落空闲且释放控制后的新 PC 回合即时点亮"桌面端运行中"，同时保留既有防闪烁围栏。
 
+- 修复草稿同步在切换会话卸载时丢弃在途 `save_draft` 回执及重连后未重置草稿能力缓存的问题：`createSharedDraftSync` 在 `!active` 早退前先以单调修订号与作用域编辑代次守卫落盘已确认的 `saved.revision`（仅推进已确认修订号，保留卸载后同作用域新实例编辑或 `clear()` 产生的 `dirty: true`，并跳过文本不匹配或低修订号迟到回执且不触发已卸载 UI 回调），消除返回续写时的误报 409 冲突与未保存草稿被误覆盖问题；`useAgentHubStore` 的 `resetConnection()` 通过 `useAgentHubEndpoint.ts` 抽离的 `resetRemoteConnectionCaches()` 同步调用 `resetDraftEndpointCapabilities()`，使升级后的网关在重连时无需刷新页面即可恢复草稿同步。
+
 ### 2026-12-25 · 补齐 Windows 浏览器上传防护
 
 - 用 `OSMAT_HOME` 或 `OSMAT_DATA_DIR` 自定义数据目录并经 Codex 启动时，隔离浏览器现在能收到这两个变量，拒绝上传该目录里的文件。已启用的 CLI 配置在 Osmat 升级后首次启动时补上，保留用户自己加的变量。
