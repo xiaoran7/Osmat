@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `desktop_inspect` 丢弃数值型 `hwnd` 且未挂载驱动时误报成功的问题（`packages/harness/src/production-tools.ts`）：`dispatchDesktopTool` 现与 `desktop_act` 一致接受数值或去空白字符串 `hwnd`（空值归一化为 `undefined`），并在未挂载 `desktopInspect` 驱动时诚实返回 `toolStatus: "failed"`、`isError: true` 与含 `ok: false`、`driverAvailable: false`、`error` 的 JSON 结果；在 `apps/server/test/desktop-agent-mcp-and-fixes.test.ts` 补齐回归测试。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
