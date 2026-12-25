@@ -80,6 +80,7 @@ export interface OsmatBackgroundPrefs {
   mediaKind: 'image' | 'video' | null;
   mediaExternalUrl: string;
   hasStoredBlob: boolean;
+  mediaRevision?: number;
 }
 
 export interface OsmatNotificationPrefs {
@@ -148,10 +149,26 @@ export type UpdateUiPrefsFn = (
 ) => void;
 
 const PREFS_STORAGE_KEY = UI_PREFS_STORAGE_KEY;
+const THEME_STORAGE_KEY = 'osmat-theme';
 const PREFS_DEBOUNCE_MS = 150;
 const IDB_NAME = 'osmat_media_store_v1';
 const IDB_STORE = 'wallpapers';
 const IDB_KEY = 'custom_backdrop_blob';
+
+export function nextMediaRevision(current?: number): number {
+  return typeof current === 'number' && Number.isFinite(current) && current >= 0
+    ? Math.floor(current) + 1
+    : 1;
+}
+
+function readStorageThemeMode(): OsmatThemeMode {
+  if (typeof window === 'undefined') return 'light';
+  try {
+    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (raw === 'light' || raw === 'dark' || raw === 'system') return raw;
+  } catch { /* ignore */ }
+  return 'light';
+}
 
 export const DEFAULT_UI_PREFS: OsmatUiPreferences = {
   locale: 'zh',
@@ -176,6 +193,7 @@ export const DEFAULT_UI_PREFS: OsmatUiPreferences = {
     mediaKind: null,
     mediaExternalUrl: '',
     hasStoredBlob: false,
+    mediaRevision: 0,
   },
   notifications: {
     enabled: true,
@@ -348,6 +366,10 @@ export function readStoredUiPrefs(): OsmatUiPreferences {
         mode: migratedMode,
         mediaExternalUrl: cleanMediaUrl,
         hasStoredBlob: Boolean(rawBg.hasStoredBlob && (migratedMode === 'media' || rawBg.mediaKind)),
+        mediaRevision:
+          typeof rawBg.mediaRevision === 'number' && Number.isFinite(rawBg.mediaRevision) && rawBg.mediaRevision >= 0
+            ? Math.floor(rawBg.mediaRevision)
+            : 0,
         glassAlpha: migratedAlpha,
         acrylicBlurPx: migratedBlur,
         veilPct: typeof rawBg.veilPct === 'number' ? rawBg.veilPct : DEFAULT_UI_PREFS.background.veilPct,
@@ -516,16 +538,22 @@ export async function clearCustomBackdropBlob(): Promise<void> {
 
 /* Notification, Haptics & Remote Push helpers re-exported from ./notificationsBridge.ts */
 
-export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
+export function useUiPreferences(
+  themeMode: OsmatThemeMode = 'light',
+  onExternalThemeChange?: (nextTheme: OsmatThemeMode) => void,
+) {
   const [prefs, setPrefs] = useState<OsmatUiPreferences>(readStoredUiPrefs);
   const [customMediaObjectUrl, setCustomMediaObjectUrlState] = useState<string>('');
   const latestPrefsRef = useRef<OsmatUiPreferences>(prefs);
   latestPrefsRef.current = prefs;
+  const onExternalThemeChangeRef = useRef(onExternalThemeChange);
+  onExternalThemeChangeRef.current = onExternalThemeChange;
   const persisterRef = useRef<ReturnType<typeof createUiPrefsPersister> | null>(null);
   if (!persisterRef.current) {
     persisterRef.current = createUiPrefsPersister(PREFS_DEBOUNCE_MS);
   }
   const currentObjectUrlRef = useRef<string>('');
+  const loadedMediaRevisionRef = useRef<number | null>(null);
   const loadSeqRef = useRef<number>(0);
 
   const flushPendingUiPrefs = useCallback(() => {
@@ -550,6 +578,7 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
       URL.revokeObjectURL(currentObjectUrlRef.current);
     }
     currentObjectUrlRef.current = nextUrl;
+    loadedMediaRevisionRef.current = nextUrl ? (latestPrefsRef.current.background.mediaRevision ?? 0) : null;
     setCustomMediaObjectUrlState(nextUrl);
   }, []);
 
@@ -597,11 +626,23 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handleStorage = (event: StorageEvent) => {
-      if (event.key !== null && event.key !== PREFS_STORAGE_KEY) return;
-      persisterRef.current?.cancel();
-      const synced = readStoredUiPrefs();
-      latestPrefsRef.current = synced;
-      setPrefs(synced);
+      const isClear = event.key === null;
+      const isPrefs = isClear || event.key === PREFS_STORAGE_KEY;
+      const isTheme = isClear || event.key === THEME_STORAGE_KEY;
+      if (!isPrefs && !isTheme) return;
+
+      if (isPrefs) {
+        persisterRef.current?.cancel();
+        const synced = readStoredUiPrefs();
+        latestPrefsRef.current = synced;
+        setPrefs(synced);
+      }
+      if (isTheme) {
+        const syncedTheme = readStorageThemeMode();
+        applyOsmatTheme(syncedTheme, { persist: false });
+        applyUiPrefsToDom(latestPrefsRef.current);
+        onExternalThemeChangeRef.current?.(syncedTheme);
+      }
     };
     window.addEventListener('storage', handleStorage);
     return () => {
@@ -609,13 +650,20 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
     };
   }, []);
 
+  const mediaRevision = prefs.background.mediaRevision ?? 0;
+
   useEffect(() => {
     if (prefs.background.mode === 'media' && prefs.background.hasStoredBlob) {
-      if (currentObjectUrlRef.current) return;
+      if (currentObjectUrlRef.current && loadedMediaRevisionRef.current === mediaRevision) return;
       const seq = ++loadSeqRef.current;
       void loadCustomBackdropBlob().then((blob) => {
         if (seq !== loadSeqRef.current) return;
         if (!blob) {
+          if (currentObjectUrlRef.current) {
+            setCustomMediaObjectUrl('');
+          } else {
+            loadedMediaRevisionRef.current = null;
+          }
           if (!isValidExternalMediaUrl(prefs.background.mediaExternalUrl)) {
             updateUiPrefs((prev) =>
               prev.background.mode === 'media' && prev.background.hasStoredBlob
@@ -635,20 +683,25 @@ export function useUiPreferences(themeMode: OsmatThemeMode = 'light') {
           return;
         }
         const created = URL.createObjectURL(blob);
-        if (currentObjectUrlRef.current && currentObjectUrlRef.current !== created) {
-          URL.revokeObjectURL(currentObjectUrlRef.current);
-        }
+        const previousUrl = currentObjectUrlRef.current;
         currentObjectUrlRef.current = created;
+        loadedMediaRevisionRef.current = mediaRevision;
         setCustomMediaObjectUrlState(created);
+        if (previousUrl && previousUrl !== created) {
+          URL.revokeObjectURL(previousUrl);
+        }
       });
     } else if (currentObjectUrlRef.current) {
       setCustomMediaObjectUrl('');
+    } else {
+      loadedMediaRevisionRef.current = null;
     }
-  }, [prefs.background.mode, prefs.background.hasStoredBlob, prefs.background.mediaExternalUrl, setCustomMediaObjectUrl, updateUiPrefs]);
+  }, [prefs.background.mode, prefs.background.hasStoredBlob, prefs.background.mediaExternalUrl, mediaRevision, setCustomMediaObjectUrl, updateUiPrefs]);
 
   useEffect(
     () => () => {
       loadSeqRef.current += 1;
+      loadedMediaRevisionRef.current = null;
       if (currentObjectUrlRef.current) {
         URL.revokeObjectURL(currentObjectUrlRef.current);
         currentObjectUrlRef.current = '';
