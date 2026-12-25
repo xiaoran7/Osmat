@@ -496,6 +496,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
                 quoteLabel={modelName}
                 entryId={entry.id}
                 onQuote={store.addQuote}
+                compact={isMobile}
                 timestampLabel={formatEntryTime(entry.timestamp)}
                 modelLabel={modelName}
                 retryDisabled={isAnySessionStreaming}

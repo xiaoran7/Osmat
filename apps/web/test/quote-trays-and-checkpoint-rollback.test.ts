@@ -273,6 +273,21 @@ describe('Unified quote trays across Osmat native and AgentHub remote', () => {
       }
     });
     expect(emptyQuoteBtns).toHaveLength(0);
+
+    // ComposerQuotesTray renders an SVG quote icon inside each removable chip
+    const trayHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en' },
+        createElement(ComposerQuotesTray, {
+          quotes: [{ id: 'q-1', label: 'Codex', text: 'Quoted snippet text' }],
+          onRemove: () => {},
+        }),
+      ),
+    );
+    expect(trayHtml).toContain('composer-quote-chip');
+    expect(trayHtml).toContain('<svg');
+    expect(trayHtml).toContain('Codex');
   });
 
   it('wires Quote actions on AgentHubMessageCard, AgentHubToolCard, and AgentHubActivityGroup', () => {
