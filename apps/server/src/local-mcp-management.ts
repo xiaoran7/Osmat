@@ -461,13 +461,14 @@ function collectConfigErrorsAndDisabled(options: LocalMcpManagementOptions): Par
       const hasCommand = typeof val.command === 'string' && Boolean(val.command.trim());
       const transport: 'stdio' | 'http' = isHttp ? 'http' : 'stdio';
       if (val.disabled === true || val.enabled === false) {
-        disabledMap.set(name, { name, scope, source, transport });
-      } else if (source === 'project' && !workspaceApproved) {
-        if (hasCommand || isHttp) {
-          unapprovedMap.set(name, { name, scope, source, transport });
-          disabledMap.delete(name);
+        if (source !== 'project' || !disabledMap.has(name)) {
+          disabledMap.set(name, { name, scope, source, transport });
         }
-      } else {
+      } else if (source === 'project' && !workspaceApproved) {
+        if ((hasCommand || isHttp) && !disabledMap.has(name)) {
+          unapprovedMap.set(name, { name, scope, source, transport });
+        }
+      } else if (source !== 'project' || !disabledMap.has(name)) {
         disabledMap.delete(name);
       }
     }

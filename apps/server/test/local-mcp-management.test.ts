@@ -711,4 +711,52 @@ describe('Local MCP HTTP Management API (/v1/mcp/local/*)', () => {
       else process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
     }
   });
+
+  it('preserves global scope for disabled global servers even when workspace defines the same name', async () => {
+    const root = makeTempDir('osmat-mcp-disabled-scope-');
+    const homeDir = join(root, 'home');
+    const wsDir = join(root, 'ws');
+    mkdirSync(homeDir, { recursive: true });
+    mkdirSync(join(wsDir, '.Osmat'), { recursive: true });
+
+    const prevEnvMcp = process.env.OSMAT_MCP_CONFIG;
+    delete process.env.OSMAT_MCP_CONFIG;
+
+    try {
+      writeFileSync(
+        join(homeDir, 'mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            sharedDisabled: { url: 'http://127.0.0.1:9100/global', disabled: true },
+            sharedUnapproved: { url: 'http://127.0.0.1:9101/global', disabled: true },
+          },
+        }),
+        'utf8',
+      );
+      writeFileSync(
+        join(wsDir, '.Osmat', 'mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            sharedDisabled: { url: 'http://127.0.0.1:9200/proj', disabled: true },
+            sharedUnapproved: { url: 'http://127.0.0.1:9201/proj' },
+            projOnly: { url: 'http://127.0.0.1:9202/proj' },
+          },
+        }),
+        'utf8',
+      );
+
+      const snapshot = await probeLocalMcpServersStatus({ osmatHomeDir: homeDir, workspaceRoot: wsDir });
+      expect(snapshot.servers).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ name: 'sharedDisabled', scope: 'global', source: 'home', status: 'disabled' }),
+          expect.objectContaining({ name: 'sharedUnapproved', scope: 'global', source: 'home', status: 'disabled' }),
+          expect.objectContaining({ name: 'projOnly', scope: 'workspace', source: 'project', status: 'unapproved' }),
+        ]),
+      );
+      expect(snapshot.servers.filter((s) => s.name === 'sharedUnapproved')).toHaveLength(1);
+    } finally {
+      if (prevEnvMcp === undefined) delete process.env.OSMAT_MCP_CONFIG;
+      else process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
+    }
+  });
 });

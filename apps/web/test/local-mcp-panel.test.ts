@@ -579,7 +579,7 @@ describe('SettingsLocalMcpPanel Cross-Scope Save Fencing', () => {
             checkedAt: '2026-12-25T00:00:00.000Z',
           },
         ],
-        configPaths: { global: '/home/tanner/.Osmat/mcp.json', workspace: '/repo/untrusted-ws/.Osmat/mcp.json' },
+        configPaths: { global: '/home/example/.Osmat/mcp.json', workspace: '/repo/untrusted-ws/.Osmat/mcp.json' },
         configErrors: [],
         checkedAt: '2026-12-25T00:00:00.000Z',
       }),
