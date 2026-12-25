@@ -21,6 +21,7 @@ import {
   isRetryableBodyError,
   normalizeRemoteV3Path,
   parseJsonObject,
+  readFirstStreamChunkWithSignal,
   readResponseTextWithSignal,
   safeHostLabel,
   sanitizeRetryAfterHeader,
@@ -60,8 +61,16 @@ const RETRYABLE_GATEWAY_STATUSES = new Set(
   [...RETRYABLE_TRANSIENT_HTTP_STATUSES].filter((status) => status !== 429),
 );
 const TAILNET_CONNECT_MS = 2_000;
+const TAILNET_SSE_FIRST_BYTE_MS = 2_000;
 const TAILNET_BODY_TIMEOUT_MS = 5_000;
 const TAILNET_RETRY_MS = 60_000;
+
+interface RemoteStreamResult {
+  response: Response;
+  tailnetRoute?: string;
+  reader?: ReadableStreamDefaultReader<Uint8Array>;
+  firstChunk?: Uint8Array;
+}
 
 interface UpstreamRequest {
   method: string;
@@ -78,6 +87,7 @@ export class AgentHubGatewayClient {
   private readonly inFlightGets = new Map<string, InFlightGetEntry>();
   private readonly retryAt = new Map<string, number>();
   private readonly probing = new Set<string>();
+  private readonly verifiedRoutes = new Set<string>();
 
   constructor(
     private readonly productStore: ProductStore,
@@ -86,6 +96,35 @@ export class AgentHubGatewayClient {
   ) {
     this.hasCustomFetch = fetchImpl !== undefined;
     this.fetchImpl = fetchImpl ?? fetch;
+  }
+
+  private tryAcquireTailnetRoute(route: string, method: string): { allowed: boolean; releaseProbe: boolean } {
+    const retryUntil = this.retryAt.get(route);
+    if (retryUntil !== undefined) {
+      if (retryUntil > Date.now() || method !== 'GET' || this.probing.has(route)) {
+        return { allowed: false, releaseProbe: false };
+      }
+      this.probing.add(route);
+      return { allowed: true, releaseProbe: true };
+    }
+    if (!this.verifiedRoutes.has(route)) {
+      if (this.probing.has(route)) return { allowed: false, releaseProbe: false };
+      if (method === 'GET') {
+        this.probing.add(route);
+        return { allowed: true, releaseProbe: true };
+      }
+    }
+    return { allowed: true, releaseProbe: false };
+  }
+
+  private markTailnetHealthy(route: string): void {
+    this.retryAt.delete(route);
+    this.verifiedRoutes.add(route);
+  }
+
+  private markTailnetCooldown(route: string): void {
+    this.verifiedRoutes.delete(route);
+    this.retryAt.set(route, Date.now() + TAILNET_RETRY_MS);
   }
 
   private fail(status: number, code: string, message: string, extra?: Record<string, unknown>): AgentHubProxyResponse {
@@ -142,68 +181,74 @@ export class AgentHubGatewayClient {
     });
   }
 
-  private async sendRemote(base: string, path: string, request: UpstreamRequest): Promise<Response> {
+  private async sendRemote(base: string, path: string, request: UpstreamRequest): Promise<RemoteStreamResult> {
     const authFingerprint = this.getStatusSummary().authFingerprint;
     const routes = new Set(this.boundRoutes?.(base, authFingerprint).map(tailnetOrigin));
     for (const route of routes) {
       if (!route || route === base) continue;
-      const retryUntil = this.retryAt.get(route);
-      if (retryUntil !== undefined) {
-        if (retryUntil > Date.now()) continue;
-        if (request.method !== 'GET' || this.probing.has(route)) continue;
-        this.probing.add(route);
-      }
+      const gate = this.tryAcquireTailnetRoute(route, request.method);
+      if (!gate.allowed) continue;
       const headers = { ...request.headers };
       delete headers['CF-Access-Client-Id'];
       delete headers['CF-Access-Client-Secret'];
-      // Only time out the handshake. The caller owns the body and the lifetime of an SSE stream.
-      const connect = new AbortController();
-      const timer = setTimeout(() => connect.abort(new DOMException('Gateway connect timeout', 'TimeoutError')), TAILNET_CONNECT_MS);
+      const routeAbort = new AbortController();
+      const routeSignal = AbortSignal.any([request.signal, routeAbort.signal]);
+      let timer = setTimeout(() => routeAbort.abort(new DOMException('Gateway connect timeout', 'TimeoutError')), TAILNET_CONNECT_MS);
       timer.unref?.();
+      let headersReceived = false;
       try {
-        const response = await this.sendUpstream({
-          ...request, url: route + path, headers, direct: true,
-          signal: AbortSignal.any([request.signal, connect.signal]),
-        });
+        let response: Response;
+        try {
+          response = await this.sendUpstream({
+            ...request, url: route + path, headers, direct: true, signal: routeSignal,
+          });
+        } catch (err) {
+          if (request.signal.aborted) throw err;
+          const isStaleReused = Boolean(err && typeof err === 'object' && (err as Record<symbol, unknown>)[OSMAT_REUSED_SOCKET_ERROR_SYMBOL]);
+          if (!isStaleReused || request.forceFreshSocket) throw err;
+          response = await this.sendUpstream({
+            ...request, url: route + path, headers, direct: true, forceFreshSocket: true, signal: routeSignal,
+          });
+        }
+        headersReceived = true;
+        clearTimeout(timer);
         if (request.method === 'GET' && RETRYABLE_GATEWAY_STATUSES.has(response.status)) {
           void response.body?.cancel().catch(() => undefined);
-          this.retryAt.set(route, Date.now() + TAILNET_RETRY_MS);
+          this.markTailnetCooldown(route);
           continue;
         }
-        this.retryAt.delete(route);
-        return response;
-      } catch (err) {
-        if (request.signal.aborted) throw err;
-        const isStaleReused = Boolean(err && typeof err === 'object' && (err as Record<symbol, unknown>)[OSMAT_REUSED_SOCKET_ERROR_SYMBOL]);
-        if (isStaleReused && !request.forceFreshSocket) {
-          try {
-            const retried = await this.sendUpstream({
-              ...request, url: route + path, headers, direct: true, forceFreshSocket: true,
-              signal: AbortSignal.any([request.signal, connect.signal]),
-            });
-            if (request.method === 'GET' && RETRYABLE_GATEWAY_STATUSES.has(retried.status)) {
-              void retried.body?.cancel().catch(() => undefined);
-              this.retryAt.set(route, Date.now() + TAILNET_RETRY_MS);
-              continue;
-            }
-            this.retryAt.delete(route);
-            return retried;
-          } catch (retryErr) {
-            if (request.signal.aborted || !describeGatewayFetchError(retryErr).retryable) throw retryErr;
-            this.retryAt.set(route, Date.now() + TAILNET_RETRY_MS);
-            if (request.method !== 'GET') throw retryErr;
+        if (request.isSse && response.ok) {
+          if (!response.body) {
+            this.markTailnetCooldown(route);
             continue;
           }
+          timer = setTimeout(() => routeAbort.abort(new DOMException('Gateway SSE first-byte timeout', 'TimeoutError')), TAILNET_SSE_FIRST_BYTE_MS);
+          timer.unref?.();
+          const first = await readFirstStreamChunkWithSignal(response.body, routeSignal);
+          if (!first) {
+            this.markTailnetCooldown(route);
+            continue;
+          }
+          this.markTailnetHealthy(route);
+          return { response, tailnetRoute: route, reader: first.reader, firstChunk: first.firstChunk };
         }
-        if (!describeGatewayFetchError(err).retryable) throw err;
-        this.retryAt.set(route, Date.now() + TAILNET_RETRY_MS);
+        this.markTailnetHealthy(route);
+        return { response, tailnetRoute: route };
+      } catch (err) {
+        if (request.signal.aborted) throw err;
+        const retryable = headersReceived
+          ? isRetryableBodyError(err, routeAbort.signal.aborted)
+          : (routeAbort.signal.aborted || describeGatewayFetchError(err).retryable);
+        if (!retryable) throw err;
+        this.markTailnetCooldown(route);
         if (request.method !== 'GET') throw err;
       } finally {
         clearTimeout(timer);
-        if (retryUntil !== undefined) this.probing.delete(route);
+        if (gate.releaseProbe) this.probing.delete(route);
       }
     }
-    return this.sendUpstream({ ...request, url: base + path });
+    const response = await this.sendUpstream({ ...request, url: base + path });
+    return { response };
   }
 
   private async sendRemoteText(
@@ -226,12 +271,8 @@ export class AgentHubGatewayClient {
 
     for (const route of routes) {
       if (!route || route === base) continue;
-      const retryUntil = this.retryAt.get(route);
-      if (retryUntil !== undefined) {
-        if (retryUntil > Date.now()) continue;
-        if (!isGet || this.probing.has(route)) continue;
-        this.probing.add(route);
-      }
+      const gate = this.tryAcquireTailnetRoute(route, request.method);
+      if (!gate.allowed) continue;
       const headers = { ...request.headers };
       delete headers['CF-Access-Client-Id'];
       delete headers['CF-Access-Client-Secret'];
@@ -247,12 +288,12 @@ export class AgentHubGatewayClient {
         if (timer) { clearTimeout(timer); timer = undefined; }
         if (response.status >= 300 && response.status < 400) {
           void response.body?.cancel().catch(() => undefined);
-          this.retryAt.delete(route);
+          this.markTailnetHealthy(route);
           return { ok: response.ok, status: response.status, retryAfter: null, text: '' };
         }
         if (isGet && RETRYABLE_GATEWAY_STATUSES.has(response.status)) {
           void response.body?.cancel().catch(() => undefined);
-          this.retryAt.set(route, Date.now() + TAILNET_RETRY_MS);
+          this.markTailnetCooldown(route);
           return null;
         }
         if (routeAbort) {
@@ -262,7 +303,7 @@ export class AgentHubGatewayClient {
         const isAuthError = response.status === 401 || response.status === 403;
         try {
           const text = await readResponseTextWithSignal(response, routeSignal);
-          this.retryAt.delete(route);
+          this.markTailnetHealthy(route);
           return { ok: response.ok, status: response.status, retryAfter: isAuthError ? null : response.headers.get('retry-after'), text };
         } catch (err) {
           void response.body?.cancel().catch(() => undefined);
@@ -300,11 +341,11 @@ export class AgentHubGatewayClient {
           ? isRetryableBodyError(err, routeAborted)
           : (routeAborted || describeGatewayFetchError(err).retryable);
         if (!retryable) throw err;
-        this.retryAt.set(route, Date.now() + TAILNET_RETRY_MS);
+        this.markTailnetCooldown(route);
         if (!isGet || (overallTimeout.aborted && !routeAborted)) throw err;
       } finally {
         if (timer) clearTimeout(timer);
-        if (retryUntil !== undefined) this.probing.delete(route);
+        if (gate.releaseProbe) this.probing.delete(route);
       }
     }
 
@@ -576,20 +617,24 @@ export class AgentHubGatewayClient {
     connectTimer.unref?.();
 
     try {
-      const upstream = await this.sendRemote(cfg.baseUrl, `${desktopPath ?? '/v3/remote/stream'}${cleanSearch}`, {
-        method: 'GET',
-        headers,
-        signal: abort.signal,
-        forceFreshSocket: true,
-        isSse: true,
-      });
+      const { response: upstream, tailnetRoute, reader: initialReader, firstChunk } = await this.sendRemote(
+        cfg.baseUrl,
+        `${desktopPath ?? '/v3/remote/stream'}${cleanSearch}`,
+        {
+          method: 'GET',
+          headers,
+          signal: abort.signal,
+          forceFreshSocket: true,
+          isSse: true,
+        },
+      );
       clearTimeout(connectTimer);
       if (upstream.status >= 300 && upstream.status < 400) {
         await upstream.body?.cancel().catch(() => undefined);
         writeSseJsonError(res, 502, { ok: false, error: 'AGENTHUB_REDIRECT_BLOCKED', message: 'Refusing to follow HTTP redirect on AgentHub stream.' });
         return;
       }
-      if (!upstream.ok || !upstream.body) {
+      if (!upstream.ok || (!upstream.body && !initialReader)) {
         const text = await upstream.text().catch(() => '');
         const retryAfter = sanitizeRetryAfterHeader(upstream.headers.get('retry-after'));
         writeSseJsonError(
@@ -601,8 +646,15 @@ export class AgentHubGatewayClient {
         return;
       }
 
+      if (abort.signal.aborted || res.writableEnded) {
+        await (initialReader ? initialReader.cancel() : upstream.body?.cancel())?.catch(() => undefined);
+        initialReader?.releaseLock();
+        return;
+      }
+
       if (desktopPath && !upstream.headers.get('content-type')?.startsWith(mediaType)) {
-        await upstream.body.cancel().catch(() => undefined);
+        await (initialReader ? initialReader.cancel() : upstream.body?.cancel())?.catch(() => undefined);
+        initialReader?.releaseLock();
         writeSseJsonError(res, 501, { ok: false, error: 'desktop_stream_unsupported' });
         return;
       }
@@ -616,19 +668,31 @@ export class AgentHubGatewayClient {
       });
       res.flushHeaders?.();
 
-      const reader = upstream.body.getReader();
+      const writeChunk = async (chunk: Uint8Array): Promise<void> => {
+        if (chunk.byteLength > 0 && !res.write(chunk) && !abort.signal.aborted && !res.writableEnded) {
+          await new Promise<void>((resolveDrain) => {
+            const onDone = (): void => { res.off('drain', onDone); res.off('close', onDone); resolveDrain(); };
+            res.once('drain', onDone);
+            res.once('close', onDone);
+          });
+        }
+      };
+
+      const reader = initialReader ?? upstream.body!.getReader();
       try {
+        if (firstChunk && !abort.signal.aborted && !res.writableEnded) {
+          await writeChunk(firstChunk);
+        }
         while (!abort.signal.aborted && !res.writableEnded) {
           const { done, value } = await reader.read();
           if (done) break;
-          if (value && value.byteLength > 0 && !res.write(value) && !abort.signal.aborted && !res.writableEnded) {
-            await new Promise<void>((resolveDrain) => {
-              const onDone = (): void => { res.off('drain', onDone); res.off('close', onDone); resolveDrain(); };
-              res.once('drain', onDone);
-              res.once('close', onDone);
-            });
-          }
+          if (value) await writeChunk(value);
         }
+      } catch (streamErr) {
+        if (tailnetRoute && !abort.signal.aborted && !res.writableEnded && isRetryableBodyError(streamErr, false)) {
+          this.markTailnetCooldown(tailnetRoute);
+        }
+        throw streamErr;
       } finally {
         if (abort.signal.aborted || res.writableEnded) await reader.cancel().catch(() => undefined);
         reader.releaseLock();
