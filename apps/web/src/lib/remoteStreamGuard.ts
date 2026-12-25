@@ -3,9 +3,11 @@
  * Compensates for upstream `@xiaoran7/agenthub-remote-core` stream gaps without forking `vendor/agenthub`:
  * - Enforces a connect/header timeout cleared immediately once response headers arrive.
  * - Pauses 401/403 retry loops (both cookie-auth and token-auth) until `osmat:hub-token-ready` fires, auth headers change, or bounded wait elapses.
+ * - Still reconciles over HTTP when a receipt or turn end carries no session ID, which upstream drops.
  * Author: Tanner
  */
 import { parseRetryAfterMs } from '@osmat/plugins';
+import { parseDirectSseBatch as parseCoreSseBatch, type DirectSseBatchResult, type StreamFrame } from '@xiaoran7/agenthub-remote-core/transport';
 import { dispatchPlatformAuthExpired, isPlatformGatewayBuild } from './platformGateway';
 
 const STREAM_CONNECT_TIMEOUT_MS = 25_000;
@@ -13,6 +15,25 @@ const AUTH_RETRY_WAIT_MS = 45_000;
 export const HUB_TOKEN_READY_EVENT = 'osmat:hub-token-ready';
 
 type AuthWaitOutcome = 'abort' | 'token-ready' | 'timeout';
+
+function endsUnknownSession(frame: StreamFrame, runnerId: string): boolean {
+  if (/"hub_session_id"\s*:\s*"[^"]/.test(frame.data)) return false;
+  try {
+    const { runner_id, payload } = JSON.parse(frame.data);
+    return runner_id === runnerId &&
+      (payload?.type === 'receipt' || (payload?.type === 'event' && payload.event?.kind === 'turn/completed'));
+  } catch {
+    return false;
+  }
+}
+
+export function parseDirectSseBatch(
+  frames: readonly StreamFrame[] | undefined, runnerId: string, hubSessionId: string,
+): DirectSseBatchResult {
+  const batch = parseCoreSseBatch(frames, runnerId, hubSessionId);
+  if (batch.needsDetailReconcile || !frames?.some(frame => endsUnknownSession(frame, runnerId))) return batch;
+  return { ...batch, relevant: true, needsDetailReconcile: true };
+}
 
 export interface AuthPauseGuard {
   isPaused: () => boolean;
