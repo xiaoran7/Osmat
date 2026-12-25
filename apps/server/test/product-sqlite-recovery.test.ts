@@ -145,6 +145,163 @@ describe('SQLite corruption quarantine and server startup recovery', () => {
     expect(recoveredStore.getSession(created.sessionId)?.title).toBe('Fresh after quarantine');
   });
 
+  it('skips stale legacy JSON auto-import after engine-level corruption recovery on a previously migrated DB', async () => {
+    const sqlite = tryLoadNodeSqlite();
+    if (!sqlite) return;
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-sqlite-corrupt-no-remigrate-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const legacySession = {
+      sessionId: 'sess_deleted_in_sqlite',
+      title: 'Stale Legacy Session',
+      pinned: false,
+      archived: false,
+      workspaceLabel: 'legacy-ws',
+      modelId: 'openai/gpt-5.4',
+      harnessMode: 'auto',
+      executionPlane: 'hybrid-auto',
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+      todos: [],
+      entries: [],
+    };
+    mkdirSync(join(dataDir, 'sessions'), { recursive: true });
+    writeFileSync(join(dataDir, 'product-sessions.json'), JSON.stringify([legacySession]), 'utf8');
+    writeFileSync(join(dataDir, 'sessions', 'sess_deleted_in_sqlite.json'), JSON.stringify(legacySession), 'utf8');
+    writeFileSync(
+      join(dataDir, 'product-settings.json'),
+      JSON.stringify({ startInstruction: 'stale-legacy-instruction', defaultModelId: 'legacy/old-model' }),
+      'utf8',
+    );
+    writeFileSync(
+      join(dataDir, 'product-skills.json'),
+      JSON.stringify([{ id: 'sk_stale', name: 'Stale Skill', description: 'legacy', content: 'old', builtin: false, source: 'global' }]),
+      'utf8',
+    );
+    writeFileSync(
+      join(dataDir, 'product-checkpoints.json'),
+      JSON.stringify([{ checkpointId: 'cp_stale', sessionId: 'sess_deleted_in_sqlite', filePath: 'a.txt', existedBefore: false, createdAt: '2026-01-01T00:00:00Z' }]),
+      'utf8',
+    );
+
+    // 1. Legitimate first-time migration from legacy JSON into SQLite.
+    const initial = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    expect(initial.getSessionMeta('sess_deleted_in_sqlite')?.title).toBe('Stale Legacy Session');
+    expect(initial.getKvJson<{ startInstruction: string }>('settings')?.startInstruction).toBe('stale-legacy-instruction');
+    expect(initial.listCheckpointsMeta().map((c) => c.checkpointId)).toEqual(['cp_stale']);
+    expect(existsSync(join(dataDir, 'product-sessions.json'))).toBe(false);
+    // Leftover legacy snapshots remain on disk after first migration.
+    expect(existsSync(join(dataDir, 'sessions', 'sess_deleted_in_sqlite.json'))).toBe(true);
+    expect(existsSync(join(dataDir, 'product-settings.json'))).toBe(true);
+    expect(existsSync(join(dataDir, 'product-skills.json'))).toBe(true);
+    expect(existsSync(join(dataDir, 'product-checkpoints.json'))).toBe(true);
+
+    // 2. User deletes the migrated session and changes settings in the SQLite era.
+    initial.scheduleDeleteSession('sess_deleted_in_sqlite');
+    initial.setKvJson('settings', { startInstruction: 'live-sqlite-instruction', defaultModelId: 'live/new-model' });
+    initial.flushSync();
+    expect(initial.listSessionMeta(true)).toHaveLength(0);
+    initial.close();
+
+    // 3. Simulate corruption of osmat-product.db (64-byte truncation).
+    const dbPath = join(dataDir, 'osmat-product.db');
+    const truncated = readFileSync(dbPath).subarray(0, 64);
+    writeFileSync(dbPath, truncated);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    // 4. Corruption recovery must quarantine the corrupt DB and open a clean DB without resurrecting stale legacy JSON.
+    const recovered = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    const backups = readdirSync(dataDir).filter((f) => f.startsWith('osmat-product.db.corrupt.'));
+    expect(backups).toHaveLength(1);
+    expect(readFileSync(join(dataDir, backups[0]!))).toEqual(truncated);
+    expect(recovered.listSessionMeta(true)).toHaveLength(0);
+    expect(recovered.getKvJson('settings')).toBeNull();
+    expect(recovered.getKvJson('skills')).toBeNull();
+    expect(recovered.listCheckpointsMeta()).toHaveLength(0);
+    // Leftover legacy files remain untouched on disk for explicit manual recovery if needed.
+    expect(existsSync(join(dataDir, 'sessions', 'sess_deleted_in_sqlite.json'))).toBe(true);
+    expect(existsSync(join(dataDir, 'product-settings.json'))).toBe(true);
+    recovered.close();
+
+    // 5. Subsequent normal restart must also remain clean and not auto-import leftover legacy JSON.
+    const restarted = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    cleanups.push(() => { restarted.close(); });
+    expect(restarted.listSessionMeta(true)).toHaveLength(0);
+    expect(restarted.getKvJson('settings')).toBeNull();
+    expect(restarted.getKvJson('skills')).toBeNull();
+    expect(restarted.listCheckpointsMeta()).toHaveLength(0);
+  });
+
+  it('skips stale legacy JSON auto-import after ProductStore B-tree corruption recovery', async () => {
+    const sqlite = tryLoadNodeSqlite();
+    if (!sqlite) return;
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-store-corrupt-no-remigrate-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const legacySession = {
+      sessionId: 'sess_deleted_in_store',
+      title: 'Stale Store Session',
+      pinned: false,
+      archived: false,
+      workspaceLabel: 'legacy-ws',
+      modelId: 'openai/gpt-5.4',
+      harnessMode: 'auto',
+      executionPlane: 'hybrid-auto',
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+      todos: [],
+      entries: [],
+    };
+    mkdirSync(join(dataDir, 'sessions'), { recursive: true });
+    writeFileSync(join(dataDir, 'sessions', 'sess_deleted_in_store.json'), JSON.stringify(legacySession), 'utf8');
+    writeFileSync(
+      join(dataDir, 'product-settings.json'),
+      JSON.stringify({ startInstruction: 'stale-store-instruction' }),
+      'utf8',
+    );
+    writeFileSync(
+      join(dataDir, 'product-checkpoints.json'),
+      JSON.stringify([{ checkpointId: 'cp_store_stale', sessionId: 'sess_deleted_in_store', filePath: 'b.txt', existedBefore: false, createdAt: '2026-01-01T00:00:00Z' }]),
+      'utf8',
+    );
+
+    const initialStore = new ProductStore({ dataDir });
+    expect(initialStore.getSession('sess_deleted_in_store')?.title).toBe('Stale Store Session');
+    initialStore.deleteSession('sess_deleted_in_store');
+    initialStore.updateSettings({ startInstruction: 'live-store-instruction' });
+    initialStore.createSession({ title: 'Live session on leaf page' });
+    await initialStore.flush();
+    initialStore.close();
+
+    const dbPath = join(dataDir, 'osmat-product.db');
+    const inspectDb = new sqlite.DatabaseSync(dbPath);
+    const pageSize = Number(inspectDb.prepare('PRAGMA page_size').get()?.page_size ?? 4096);
+    const rootRow = inspectDb
+      .prepare("SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = 'sessions'")
+      .get();
+    const sessionsRootPage = Number(rootRow?.rootpage ?? 0);
+    inspectDb.close();
+    expect(sessionsRootPage).toBeGreaterThan(1);
+
+    const fd = openSync(dbPath, 'r+');
+    try {
+      writeSync(fd, Buffer.alloc(pageSize, 0xff), 0, pageSize, (sessionsRootPage - 1) * pageSize);
+    } finally {
+      closeSync(fd);
+    }
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const recoveredStore = new ProductStore({ dataDir });
+    cleanups.push(() => { recoveredStore.close(); });
+
+    expect(recoveredStore.isSqliteEnabled()).toBe(true);
+    expect(recoveredStore.listSessions()).toHaveLength(0);
+    expect(recoveredStore.listCheckpoints()).toHaveLength(0);
+    expect(recoveredStore.getSettings().startInstruction).not.toBe('stale-store-instruction');
+    expect(readdirSync(dataDir).filter((f) => f.startsWith('osmat-product.db.corrupt.'))).toHaveLength(1);
+    expect(existsSync(join(dataDir, 'sessions', 'sess_deleted_in_store.json'))).toBe(true);
+  });
+
   it('closes sqlite handle without quarantining when ProductStore startup read hits a non-corruption error', async () => {
     if (!tryLoadNodeSqlite()) return;
     const dataDir = await mkdtemp(join(tmpdir(), 'osmat-store-noncorrupt-'));

@@ -106,7 +106,7 @@ export class ProductStore {
     if (this.sqlite) {
       const boot = loadSqliteBootSnapshot(
         this.sqlite,
-        this.dataDir ? () => new ProductSqliteEngine(this.dataDir!, { maxCheckpoints: MAX_CHECKPOINTS }) : null,
+        this.dataDir ? () => new ProductSqliteEngine(this.dataDir!, { maxCheckpoints: MAX_CHECKPOINTS, skipLegacyMigration: true }) : null,
       );
       this.sqlite = boot.sqlite;
       loadedSettings = boot.settings;

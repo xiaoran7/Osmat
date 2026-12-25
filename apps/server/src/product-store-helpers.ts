@@ -757,7 +757,7 @@ export function loadSqliteBootSnapshot(
       const { backupPath } = quarantineCorruptSqliteFiles(sqlite.dbPath, () => {
         sqlite.close();
       });
-      console.error(`[ProductStore] Quarantined corrupt SQLite database to "${backupPath}" during startup read; reopening clean database.`);
+      console.error(`[ProductStore] Quarantined corrupt SQLite database to "${backupPath}" during startup read; reopening clean database (skipping legacy JSON auto-import).`);
       sqlite = reopenSqlite();
     }
   }
