@@ -128,8 +128,10 @@ class SecureConfigStore private constructor(
             effectiveCfClientId: String = cfClientId,
             effectiveHasCfSecret: Boolean = cfClientSecret.isNotBlank(),
         ): JsonObject = buildJsonObject {
-            put("enabled", enabled); put("reusePrimaryEndpoint", reusePrimaryEndpoint); put("baseUrl", baseUrl)
-            put("effectiveBaseUrl", effectiveBaseUrl); put("hasApiKey", effectiveApiKey.isNotBlank())
+            put("enabled", enabled); put("reusePrimaryEndpoint", reusePrimaryEndpoint)
+            put("baseUrl", HttpOriginGuard.stripEmbeddedUrlCredentials(baseUrl))
+            put("effectiveBaseUrl", HttpOriginGuard.stripEmbeddedUrlCredentials(effectiveBaseUrl))
+            put("hasApiKey", effectiveApiKey.isNotBlank())
             put("apiKeyMasked", maskApiKey(effectiveApiKey)); put("cfClientId", effectiveCfClientId)
             put("hasCfSecret", effectiveHasCfSecret); put("pinnedAccount", pinnedAccount)
             put("enabledMcpServers", buildJsonArray { enabledMcpServers.forEach { add(JsonPrimitive(it)) } })
@@ -316,7 +318,7 @@ class SecureConfigStore private constructor(
 
     private fun readMagpiePluginConfigUnlocked(): MagpiePluginConfig {
         val reusePrimary = getSecret(KEY_MAGPIE_REUSE_PRIMARY) != "false"
-        val baseUrl = getSecret(KEY_MAGPIE_BASE_URL)?.trim().orEmpty()
+        val baseUrl = HttpOriginGuard.stripEmbeddedUrlCredentials(getSecret(KEY_MAGPIE_BASE_URL).orEmpty())
         val apiKey = getSecret(KEY_MAGPIE_API_KEY)?.trim().orEmpty()
         val cfClientId = getSecret(KEY_MAGPIE_CF_ID)?.trim().orEmpty()
         val cfClientSecret = getSecret(KEY_MAGPIE_CF_SECRET)?.trim().orEmpty()
@@ -428,22 +430,24 @@ class SecureConfigStore private constructor(
         val effKey = unmaskedSecret(apiKey)
         if (originChanged) {
             val magpieCfg = readMagpiePluginConfigUnlocked()
-            val nextPrimaryBase = apiBaseUrl?.trim().orEmpty()
-            val oldPrimaryOrigin = HttpOriginGuard.extractNormalizedOrigin(prevPrimaryBase)
-            val prevMagpieOrigin = HttpOriginGuard.extractNormalizedOrigin(
-                resolveEffectiveMagpieUrl(magpieCfg.reusePrimaryEndpoint, magpieCfg.baseUrl, prevPrimaryBase),
-            )
-            val nextMagpieOrigin = HttpOriginGuard.extractNormalizedOrigin(
-                resolveEffectiveMagpieUrl(magpieCfg.reusePrimaryEndpoint, magpieCfg.baseUrl, nextPrimaryBase),
-            )
-            val boundToOldPrimary = (magpieCfg.reusePrimaryEndpoint && magpieCfg.baseUrl.isBlank()) ||
-                (oldPrimaryOrigin.isNotEmpty() && magpieCfg.credentialOrigin == oldPrimaryOrigin) ||
-                prevMagpieOrigin != nextMagpieOrigin
-            if (boundToOldPrimary) {
-                removeSecret(KEY_MAGPIE_API_KEY)
-                removeSecret(KEY_MAGPIE_CF_ID)
-                removeSecret(KEY_MAGPIE_CF_SECRET)
-                removeSecret(KEY_MAGPIE_CREDENTIAL_ORIGIN)
+            if (magpieCfg.reusePrimaryEndpoint) {
+                val nextPrimaryBase = apiBaseUrl?.trim().orEmpty()
+                val oldPrimaryOrigin = HttpOriginGuard.extractNormalizedOrigin(prevPrimaryBase)
+                val prevMagpieOrigin = HttpOriginGuard.extractNormalizedOrigin(
+                    resolveEffectiveMagpieUrl(true, magpieCfg.baseUrl, prevPrimaryBase),
+                )
+                val nextMagpieOrigin = HttpOriginGuard.extractNormalizedOrigin(
+                    resolveEffectiveMagpieUrl(true, magpieCfg.baseUrl, nextPrimaryBase),
+                )
+                val boundToOldPrimary = magpieCfg.baseUrl.isBlank() ||
+                    (oldPrimaryOrigin.isNotEmpty() && magpieCfg.credentialOrigin == oldPrimaryOrigin) ||
+                    prevMagpieOrigin != nextMagpieOrigin
+                if (boundToOldPrimary) {
+                    removeSecret(KEY_MAGPIE_API_KEY)
+                    removeSecret(KEY_MAGPIE_CF_ID)
+                    removeSecret(KEY_MAGPIE_CF_SECRET)
+                    removeSecret(KEY_MAGPIE_CREDENTIAL_ORIGIN)
+                }
             }
         }
         apiBaseUrl?.let { putSecret(KEY_API_BASE_URL, it.trim()) }

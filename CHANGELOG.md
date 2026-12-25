@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 加固 Node 与 Android Magpie 插件配置校验与凭据生命周期边界：Node `MagpiePluginStore.updateConfig()` 现无论是否携带 `patch.baseUrl` 均对候选有效目标 URL 执行 `validateMagpieEndpoint()`（拦截向既有 `http://` 端点追加 Cloudflare Access 请求头、`:3430` 控制端口及内嵌凭据 URL，返回 HTTP 400 `MAGPIE_CF_REQUIRES_HTTPS` 等错误并保留原有效配置）；Android `LoopbackMagpieRoutes` 在 `PATCH/PUT/POST /v1/plugins/magpie/config` 落盘前调用 `MagpieCloudGatewayClient.validateEndpoint()` 拒绝不安全或含 `user:pass@` 凭据的配置并返回 HTTP 400（`MAGPIE_CF_REQUIRES_HTTPS` / `MAGPIE_INVALID_OR_INSECURE_URL`），同时在读取侧剥离历史内嵌 URL 凭据；Android `SecureConfigStore.saveGatewayConfig()` 将 Magpie 凭据清理门控在 `reusePrimaryEndpoint == true`，避免主网关切源误清独立 Magpie 配置的 `apiKey`、`cfClientId`、`cfClientSecret` 与 `credentialOrigin`（新增 Node `magpie-config-validation.test.ts` 与 Android `MagpieParityValidationTest.kt` 回归测试）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
