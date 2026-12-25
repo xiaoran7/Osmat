@@ -21,6 +21,9 @@ const MAX_IDENTIFIER_LENGTH = 160;
 const RULE_CUE_ZH = /不要|不许|不允许|不能|不准|不得|不用|不必|无需|禁止|严禁|只能|只许|只允许|必须|务必|一定要|始终|每次都|以后都|千万|(?:^|[，,；;、\s])(?:请)?别(?!人|的|处|名)|现在可以|允许|可以[^，,]{0,20}了/;
 const RULE_CUE_EN = /\b(?:never|always|must|do not|don't|only|make sure|avoid|no longer|you may|you can now|allowed to)\b/i;
 const QUESTION_END = /(?:[?？]|吗|呢)[\s。.!！]*$/;
+const ALT_QUESTION_CLAUSE = /^(?:还是|或者|抑或|or\b)/i;
+const INTERROGATIVE_CLAUSE = /^(?:do\s+(?!not\b)|does|did|is|are|was|were|am|can|could|will|would|shall|should|may|might|have|has|had|what|which|who|whom|whose|when|where|why|how|whether|if|unless|whenever|since|because|assuming|suppose|must\s+(?:we|you|i|they|he|she|it|this|that|there))\b|^(?:是否|如果|要是|假如|若是|若|既然|假设)|(?:是不是|能否|能不能|可不可以|会不会|为什么|为何|怎么会|难道)/i;
+const TAG_QUESTION_CLAUSE = /^(?:(?:对|是|行|好|可以|没问题|没错)?(?:吗|吧|么|呢)|对不对|是不是|行不行|好不好|可不可以|right|correct|no|yes|ok|okay|yeah|huh|(?:do|does|did|is|are|was|were|can|could|will|would|shall|should|must|have|has|had)(?:n't|\s+not)?\s+(?:we|you|i|they|he|she|it|there))[\s?？。.!！]*$/i;
 const CODE_FENCE = /```[\s\S]*?(?:```|$)/g;
 
 const hasRuleCue = (text: string): boolean => RULE_CUE_ZH.test(text) || RULE_CUE_EN.test(text);
@@ -40,9 +43,15 @@ export function extractUserRules(text: string): string[] {
         rules.push(compactSingleLine(rule, MAX_RULE_LENGTH));
         continue;
       }
-      for (const clause of rule.split(/[，,]/)) {
-        const clean = clause.trim();
-        if (!clean || QUESTION_END.test(clean) || !hasRuleCue(clean)) continue;
+      const clauses = rule.split(/[，,]/).map((clause) => clause.trim()).filter(Boolean);
+      if (
+        clauses.length < 2
+        || INTERROGATIVE_CLAUSE.test(clauses[0]!)
+        || clauses.slice(1).some((clause) => ALT_QUESTION_CLAUSE.test(clause))
+        || TAG_QUESTION_CLAUSE.test(clauses.at(-1)!)
+      ) continue;
+      for (const clean of clauses.slice(0, -1)) {
+        if (QUESTION_END.test(clean) || INTERROGATIVE_CLAUSE.test(clean) || !hasRuleCue(clean)) continue;
         rules.push(compactSingleLine(clean, MAX_RULE_LENGTH));
       }
     }

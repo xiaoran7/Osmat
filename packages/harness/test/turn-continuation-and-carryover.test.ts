@@ -269,8 +269,15 @@ describe('compaction carryover', () => {
     expect(extractUserRules('Never force-push to main. Can you check the diff?')).toEqual(['Never force-push to main.']);
     expect(extractUserRules('不允许合并 PR，你能先看看日志吗？')).toEqual(['不允许合并 PR']);
     expect(extractUserRules("Don't touch vendor/agenthub, can you check the tests?")).toEqual(["Don't touch vendor/agenthub"]);
+    expect(extractUserRules('Do not touch vendor/agenthub, can you check the tests?')).toEqual(['Do not touch vendor/agenthub']);
     expect(extractUserRules('不允许合并，只允许留 comment')).toEqual(['不允许合并，只允许留 comment']);
     expect(extractUserRules('先看一下日志，能不能快一点？')).toEqual([]);
+    expect(extractUserRules('这个配置必须手动填写，还是可以自动生成？')).toEqual([]);
+    expect(extractUserRules('Do we always use the cached value, or can a newer value be used?')).toEqual([]);
+    expect(extractUserRules('We must always use the cached value, or can a newer value be used?')).toEqual([]);
+    expect(extractUserRules('这个配置必须手动填写，对吗？')).toEqual([]);
+    expect(extractUserRules('We must always use the cached value, right?')).toEqual([]);
+    expect(extractUserRules('Should we never force-push, even on feature branches?')).toEqual([]);
     expect(extractUserRules('Never change generated files; except when regeneration is explicitly requested.')).toEqual([
       'Never change generated files; except when regeneration is explicitly requested.',
     ]);
@@ -288,6 +295,8 @@ describe('compaction carryover', () => {
         content: [
           'Never force-push to main. Can you check the diff?',
           '不允许合并 PR，你能先看看日志吗？',
+          '这个配置必须手动填写，还是可以自动生成？',
+          'Do we always use the cached value, or can a newer value be used?',
           'Never change generated files; except when regeneration is explicitly requested.',
           '不允许改自动生成的文件；除非明确要求重新生成。',
         ].join('\n'),
