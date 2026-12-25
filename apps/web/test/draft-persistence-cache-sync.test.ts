@@ -95,6 +95,7 @@ interface TestEnv {
   getItemSpy: ReturnType<typeof vi.fn>;
   setItemSpy: ReturnType<typeof vi.fn>;
   dispatchStorage: (event: StorageEventLike) => void;
+  dispatchBeforeUnload: () => void;
   dispatchPageHide: () => void;
   dispatchVisibilityHidden: () => void;
 }
@@ -165,6 +166,11 @@ function installTestBrowserEnv(): TestEnv {
     dispatchStorage: (event: StorageEventLike) => {
       for (const fn of Array.from(winListeners.get('storage') ?? [])) {
         fn(event);
+      }
+    },
+    dispatchBeforeUnload: () => {
+      for (const fn of Array.from(winListeners.get('beforeunload') ?? [])) {
+        fn();
       }
     },
     dispatchPageHide: () => {
@@ -670,5 +676,71 @@ describe('shared draft cache sync and unmount flush regressions', () => {
 
     unmountHarness(harness);
     harness = null;
+  });
+
+  it('does not poison persistedDraftMirror on QuotaExceededError and retries flush once space returns', () => {
+    const scope = 'ah:runner-1::quota-recovery';
+    harness = createHookHarness();
+    const latest = { current: '' };
+    renderHook(harness, scope, '', latest);
+
+    let quotaFull = true;
+    env.setItemSpy.mockImplementation((key: string, value: string) => {
+      if (quotaFull) {
+        const err = new Error('QuotaExceededError');
+        err.name = 'QuotaExceededError';
+        throw err;
+      }
+      env.store.set(key, value);
+    });
+
+    latest.current = 'draft under quota pressure';
+    renderHook(harness, scope, 'draft under quota pressure', latest);
+    vi.advanceTimersByTime(180);
+    expect(readSessionDraft(scope)).toBe('');
+
+    // Free space and flush again without needing a new keystroke: mirror must not be poisoned
+    quotaFull = false;
+    env.dispatchPageHide();
+    expect(readSessionDraft(scope)).toBe('draft under quota pressure');
+
+    // migrateSessionDraft under quota failure returns false and preserves source draft in storage
+    quotaFull = true;
+    const moved = migrateSessionDraft(scope, 'ah:runner-1::quota-target');
+    expect(moved).toBe(false);
+    expect(readSessionDraft(scope)).toBe('draft under quota pressure');
+    expect(readSessionDraft('ah:runner-1::quota-target')).toBe('');
+
+    quotaFull = false;
+    expect(migrateSessionDraft(scope, 'ah:runner-1::quota-target')).toBe(true);
+    expect(readSessionDraft('ah:runner-1::quota-target')).toBe('draft under quota pressure');
+
+    unmountHarness(harness);
+    harness = null;
+  });
+
+  it('flushes pending edits on beforeunload and unregisters listener on unmount', () => {
+    const scope = 'ah:runner-1::beforeunload-flush';
+    harness = createHookHarness();
+    const latest = { current: '' };
+    renderHook(harness, scope, '', latest);
+
+    latest.current = 'unsaved before tab close';
+    renderHook(harness, scope, 'unsaved before tab close', latest);
+    vi.advanceTimersByTime(50);
+    expect(readSessionDraft(scope)).toBe('');
+
+    env.dispatchBeforeUnload();
+    expect(readSessionDraft(scope)).toBe('unsaved before tab close');
+
+    unmountHarness(harness);
+    harness = null;
+
+    // Listener must be cleaned up after unmount
+    writeSessionDraft(scope, '');
+    env.setItemSpy.mockClear();
+    latest.current = 'after unmount';
+    env.dispatchBeforeUnload();
+    expect(env.setItemSpy).not.toHaveBeenCalled();
   });
 });

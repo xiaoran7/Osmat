@@ -10,6 +10,7 @@ import {
   type StagedCheckpoint,
 } from './agent-context.js';
 import {
+  classifyRunError,
   resolveBranchTodos,
   type DagNodeState,
   type FileCheckpointRecord,
@@ -508,9 +509,10 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         continue;
       }
       const errMsg = describeTurnFailure(turnRes, streamResumesUsed);
-      const errEntry = appendEntry({ kind: 'assistant', title: `Turn #${turn} Error`, content: errMsg, modelId: resolvedModel, toolStatus: 'failed' });
+      const errCode = classifyRunError({ message: errMsg });
+      const errEntry = appendEntry({ kind: 'assistant', title: `Turn #${turn} Error`, content: errMsg, modelId: resolvedModel, toolStatus: 'failed', isError: true, errorCode: errCode });
       finalizeLiveDag('failed', errEntry);
-      onLoopEvent?.({ type: 'run_error', sessionId, turn, message: errMsg });
+      onLoopEvent?.({ type: 'run_error', sessionId, turn, message: errMsg, code: errCode });
       return buildResult(false, turnsExecuted > 1, errMsg);
     }
 

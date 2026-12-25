@@ -198,6 +198,7 @@ const stubRemoteDesktop: RemoteDesktopStore = {
   closeDeviceDetail: () => {},
   openRemoteDesktop: () => {},
   closeRemoteDesktop: () => {},
+  dismissAllOverlays: () => {},
 };
 
 const flush = () => new Promise((r) => setTimeout(r, 0));

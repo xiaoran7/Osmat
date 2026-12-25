@@ -41,6 +41,8 @@ import {
   resolveRemoteChoice, restoreRemoteTarget,
 } from '../src/state/useRemoteComposerPreferences';
 import { mergeHelloRunners, mergeSlimRunnersWithoutFlash, stabilizeSessions, type AgentHubGlobalStore } from '../src/state/agentHubDiff';
+import { computeAgentHubAccountIdentity } from '../src/state/useAgentHubEndpoint';
+import { buildDraftStorageKey, markSharedDraftDirty } from '../src/state/useSharedDraft';
 import type { OsmatProductStore } from '../src/types/product';
 import { createImeCompositionGuard } from '../src/utils/useImeCompositionGuard';
 
@@ -683,5 +685,56 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
     expect(mini?.source).toBe('osmat');
     expect(mini?.reasoningEfforts).toBeUndefined();
     expect(supportedReasoningEffort('high', mini?.reasoningEfforts)).toBe('');
+  });
+
+  it('derives stable platform-gateway account identity from tenant userId/workspaceOwnerId when direct AgentHub settings are unset', () => {
+    expect(computeAgentHubAccountIdentity({}, { enabled: true })).toBeUndefined();
+    const userA = computeAgentHubAccountIdentity({}, { enabled: true, userId: 'u_alice', workspaceOwnerId: 'w_team1' });
+    const userASame = computeAgentHubAccountIdentity({}, { enabled: true, userId: 'u_alice', workspaceOwnerId: 'w_team1' });
+    const userB = computeAgentHubAccountIdentity({}, { enabled: true, userId: 'u_bob', workspaceOwnerId: 'w_team1' });
+    const userAOtherWs = computeAgentHubAccountIdentity({}, { enabled: true, userId: 'u_alice', workspaceOwnerId: 'w_team2' });
+    const wsOnly = computeAgentHubAccountIdentity({}, { enabled: true, workspaceOwnerId: 'w_team1' });
+
+    expect(userA).toBeTruthy();
+    expect(userA).toBe(userASame);
+    expect(userB).toBeTruthy();
+    expect(userA).not.toBe(userB);
+    expect(userA).not.toBe(userAOtherWs);
+    expect(wsOnly).toBeTruthy();
+  });
+
+  it('caps osmat.draft-sync:* keys at 64 via LRU eviction while keeping legacy reads and markSharedDraftDirty compatible', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('window', {
+      localStorage: {
+        get length() { return store.size; },
+        key: (i: number) => Array.from(store.keys())[i] ?? null,
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, v); },
+        removeItem: (k: string) => { store.delete(k); },
+        clear: () => { store.clear(); },
+      },
+      sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      location: new URL('http://localhost/'),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    const scope = { endpoint: 'https://hub.example', account: 'acct_lru' };
+    const legacyKey = buildDraftStorageKey('/sessions/pc/legacy/queue', scope);
+    store.set(legacyKey, JSON.stringify({ revision: 7, dirty: false }));
+
+    // Backward-compatible read & dirty mark on legacy key
+    markSharedDraftDirty({ runnerId: 'pc', hubSessionId: 'legacy' }, scope);
+    expect(JSON.parse(store.get(legacyKey)!)).toEqual({ revision: 7, dirty: true });
+
+    // Write 70 distinct remote sessions -> must evict oldest and stay <= 64
+    for (let i = 0; i < 70; i += 1) {
+      markSharedDraftDirty({ runnerId: 'pc', hubSessionId: `sess_${i}` }, scope);
+    }
+    const syncKeys = Array.from(store.keys()).filter((k) => k.startsWith('osmat.draft-sync:'));
+    expect(syncKeys.length).toBeLessThanOrEqual(64);
+    expect(store.has(legacyKey)).toBe(false);
+    expect(store.has(buildDraftStorageKey('/sessions/pc/sess_69/queue', scope))).toBe(true);
+    expect(store.has(buildDraftStorageKey('/sessions/pc/sess_0/queue', scope))).toBe(false);
   });
 });

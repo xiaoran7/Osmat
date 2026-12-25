@@ -83,6 +83,7 @@ describe('@osmat/server — autoApprove settings persistence', () => {
     syncOsmatConfigFile(layout, updated);
 
     const loaded = readOsmatConfigOverrides(layout);
+    expect(layout.configDiagnostics).toEqual([]);
     expect(loaded?.autoApprove).toEqual({
       readOnlyFiles: false,
       workspaceEdits: true,
