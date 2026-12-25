@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 重构原生会话页内查找（Find-in-Chat）为无损匹配索引与视口锚定方案：抽离纯函数匹配索引模块 `apps/web/src/utils/timelineFindIndex.ts`；移除 `OsmatRemoteTimeline.tsx` 对 `visibleBlocks` 的破坏性过滤与 `isSearchActive` 对 `useOsmatChatViewportStage` 的关闭，改为在零占位吸顶浮层中展示查找栏并保留上下文消息，关闭查找时视口零回弹跳变；按需通过 `keepHistoryPosition` 惰性展开更早历史，键入状态收归局部并经 120ms 防抖延迟索引，仅向命中块透传 `findQuery` 且在 `FencedCodeBlock` 仅对含命中代码关闭高亮以保留未命中代码语法高亮；`TimelineToolGroupCard.tsx` 复用缓存版 `highlightFind`，为 `ToolGroupCard`/`ToolActivityGroup`/`NativeToolRow`/`ToolCodeSection`/`ThinkingBlock` 补齐按需展开与匹配高亮；查找栏新增 `tabular-nums` 当前/总命中计数、上一处/下一处（`IconArrowUp`/`IconArrowDown`）按钮、`Enter`/`Shift+Enter` 循环步进及浅/深色 `>= 4.5:1` 对比度当前命中样式，新增回归测试 `apps/web/test/find-in-chat-viewport.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

@@ -425,9 +425,10 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
     () => (isDiff ? annotateUnifiedLines(code.split('\n')).lines : null),
     [isDiff, code],
   );
+  const hasFindHit = Boolean(findQuery && code.toLowerCase().includes(findQuery.toLowerCase()));
   const highlightedNodes = useMemo(
-    () => (!isStreaming && !isDiff && !findQuery ? getCachedHighlightedTokens(code, cleanLang) : null),
-    [isStreaming, isDiff, findQuery, code, cleanLang],
+    () => (!isStreaming && !isDiff && !hasFindHit ? getCachedHighlightedTokens(code, cleanLang) : null),
+    [isStreaming, isDiff, hasFindHit, code, cleanLang],
   );
   const lineCount = annotatedDiffLines ? annotatedDiffLines.length : countLinesFast(code);
   const autoWrap = globalWrap === 'narrow' && !isDiff && !/^(logs?|csv|tsv|console|output)$/.test(cleanLang)
