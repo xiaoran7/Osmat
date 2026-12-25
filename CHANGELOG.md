@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 端侧长会话在 `foldOnly = true` 折叠标记后超过 160 条消息时丢失未摘要历史的问题（`SessionHistoryTrimmer.trimMessagesAtTurnBoundary`）：压缩检查点锚定筛选改为仅匹配 `role == "compaction" && !foldOnly`，避免 `fold_outputs` 标记触发 `jumpToPostCheckpoint` 或遮蔽更早的完整摘要检查点，同时保留尾随折叠标记以在重放时继续折叠冗长工具输出，并补充 `SessionHistoryTrimmerTest` 回归单测。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
