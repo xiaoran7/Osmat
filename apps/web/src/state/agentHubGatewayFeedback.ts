@@ -133,6 +133,7 @@ export function formatGatewayFeedbackMessage(gateway: RemoteGatewayStatus, fallb
 export interface GatewayCursorRegressionState {
   armed: boolean;
   regressedWatermark: number | null;
+  regressedSnapshotWatermark?: number;
 }
 
 export interface GatewaySnapshotFeedbackInput {
@@ -162,6 +163,7 @@ function clearCursorRegression(regression?: GatewayCursorRegressionState): void 
   if (!regression) return;
   regression.armed = false;
   regression.regressedWatermark = null;
+  delete regression.regressedSnapshotWatermark;
 }
 
 function shouldResetRegressedCursor(
@@ -176,7 +178,9 @@ function shouldResetRegressedCursor(
     return false;
   }
   if (regression.regressedWatermark !== null) {
-    const confirmed = currentGlobalCursor === regression.regressedWatermark;
+    const snapshotFloor = regression.regressedSnapshotWatermark ?? currentSnapshotCursor;
+    const stillBelowSnapshot = snapshotFloor === 0 || incomingCursor < snapshotFloor;
+    const confirmed = currentGlobalCursor === regression.regressedWatermark && stillBelowSnapshot;
     clearCursorRegression(regression);
     return confirmed;
   }
@@ -187,6 +191,7 @@ function shouldResetRegressedCursor(
   if (currentSnapshotCursor === 0 || incomingCursor < currentSnapshotCursor) {
     regression.armed = false;
     regression.regressedWatermark = currentGlobalCursor;
+    regression.regressedSnapshotWatermark = currentSnapshotCursor;
     return false;
   }
   clearCursorRegression(regression);

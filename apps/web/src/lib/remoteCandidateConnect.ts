@@ -150,7 +150,7 @@ export async function reconcileUnknownCandidateConnect(params: {
 > {
   const { runnerId, hubSessionId, clientCmdId, fetchDetail = fetchRemoteSessionDetail } = params;
   if (isBrowserOffline()) return { status: 'unknown' };
-  const detail = await fetchDetail(runnerId, hubSessionId, undefined, true).catch(() => ({
+  const detail = await fetchDetail(runnerId, hubSessionId, undefined, false).catch(() => ({
     ok: false as const,
     status: 0,
     data: null,

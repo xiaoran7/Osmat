@@ -29,7 +29,7 @@ internal object SessionHistoryTrimmer {
         if (maxMessages <= 0) return emptyList()
         if (messages.size <= maxMessages) return messages
 
-        val checkpoint = messages.indexOfLast { it.role == "compaction" }
+        val checkpoint = messages.indexOfLast { it.role == "compaction" && !it.foldOnly }
         val rawStart = messages.size - maxMessages
         var start = rawStart
         var anchor = checkpoint

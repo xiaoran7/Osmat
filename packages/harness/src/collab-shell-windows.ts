@@ -20,6 +20,7 @@ export interface MutationExtraction {
   unparseable?: string;
   nestedScript?: string;
   cwdPrefix?: string;
+  cwdTokens?: ShellToken[];
 }
 
 const NO_MUTATION: MutationExtraction = { mutating: false, rule: '', targets: [] };

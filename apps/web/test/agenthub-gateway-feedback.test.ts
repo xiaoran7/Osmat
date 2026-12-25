@@ -513,6 +513,56 @@ describe('AgentHub structured cloud error metadata & gateway feedback', () => {
     expect(secondLag.nextGlobalCursor).toBe(505);
     expect(secondLag.nextSnapshotCursor).toBe(495);
     expect(advancingRegression).toEqual({ armed: false, regressedWatermark: null });
+
+    // Out-of-order snapshot 350 followed by normally advancing snapshot 450 (still behind SSE global=500)
+    // must cancel the regression candidate instead of misclassifying as a gateway restart.
+    const advancingAfterStale: GatewayCursorRegressionState = { armed: false, regressedWatermark: null };
+    const stale350 = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: 400,
+      incomingCursor: 350,
+      regression: advancingAfterStale,
+    });
+    expect(stale350.cursorReset).toBeUndefined();
+    expect(stale350.nextGlobalCursor).toBe(500);
+    expect(stale350.nextSnapshotCursor).toBe(400);
+    expect(advancingAfterStale.regressedWatermark).toBe(500);
+    expect(advancingAfterStale.regressedSnapshotWatermark).toBe(400);
+
+    const advancing450 = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: stale350.nextSnapshotCursor,
+      incomingCursor: 450,
+      regression: advancingAfterStale,
+    });
+    expect(advancing450.cursorReset).toBeUndefined();
+    expect(advancing450.nextGlobalCursor).toBe(500);
+    expect(advancing450.nextSnapshotCursor).toBe(450);
+    expect(advancing450.cacheCursor).toBe(500);
+    expect(advancingAfterStale).toEqual({ armed: false, regressedWatermark: null });
+
+    // Equal-to-watermark second snapshot (350 -> 400 with global=500, snapshot=400) also cancels candidate
+    const equalAfterStale: GatewayCursorRegressionState = { armed: false, regressedWatermark: null };
+    resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: 400,
+      incomingCursor: 350,
+      regression: equalAfterStale,
+    });
+    const recovered400 = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: 400,
+      incomingCursor: 400,
+      regression: equalAfterStale,
+    });
+    expect(recovered400.cursorReset).toBeUndefined();
+    expect(recovered400.nextGlobalCursor).toBe(500);
+    expect(recovered400.nextSnapshotCursor).toBe(400);
+    expect(equalAfterStale).toEqual({ armed: false, regressedWatermark: null });
   });
 
   it('wires resolveGatewaySnapshotFeedback into useAgentHubStore.ts', () => {

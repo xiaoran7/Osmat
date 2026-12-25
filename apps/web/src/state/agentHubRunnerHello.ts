@@ -30,6 +30,7 @@ export interface RunnerHelloHydrationDeps {
   runnersRef: MutableRefObject<RemoteRunnerInfo[]>;
   sessionsRef: MutableRefObject<RemoteSessionInfo[]>;
   globalCursorRef: MutableRefObject<number>;
+  fromCacheRef: MutableRefObject<boolean>;
   shouldSkipRemote: () => boolean;
   setRunners: Dispatch<SetStateAction<RemoteRunnerInfo[]>>;
   setGlobalApprovals: Dispatch<SetStateAction<Record<string, GlobalRemoteApproval>>>;
@@ -61,7 +62,7 @@ export function hydrateRunnersHello(
 ): void {
   const {
     helloEpochRef, helloTrackerRef, timersRef, runnersRef, sessionsRef,
-    globalCursorRef, shouldSkipRemote, setRunners, setGlobalApprovals, setGlobalQuestions, writeCache,
+    globalCursorRef, fromCacheRef, shouldSkipRemote, setRunners, setGlobalApprovals, setGlobalQuestions, writeCache,
   } = deps;
   if (!localOnly && shouldSkipRemote()) return;
   const epoch = helloEpochRef.current;
@@ -94,7 +95,7 @@ export function hydrateRunnersHello(
         runnersRef.current = nextRunners;
         setRunners(nextRunners);
         pruneQuestionDraftsForRunners(nextRunners);
-        writeCache({
+        if (!localOnly && !fromCacheRef.current) writeCache({
           cachedAt: Date.now(),
           configured: true,
           cursor: globalCursorRef.current,
