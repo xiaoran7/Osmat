@@ -657,7 +657,7 @@ class OnDeviceAgentRunner(
                 ?: (false to """{"ok":false,"code":"CROSS_DEVICE_UNAVAILABLE","error":"Cross-device PC control bridge unavailable."}""")
         } else {
             OnDeviceAgentHelpers.executeOnDeviceTool(
-                toolDeps, call.name, call.arguments, params.sessionId, onTodoUpdated, onShellDelta, runControl?.onActiveProcess,
+                toolDeps, call.name, call.arguments, params.sessionId, onTodoUpdated, onShellDelta, runControl?.onActiveProcess, isCancelled, runControl?.onAbortableConnection,
             )
         }
         val status = when {

@@ -560,6 +560,8 @@ internal object OnDeviceAgentHelpers {
         onTodoUpdated: (JsonArray) -> Unit,
         onShellDelta: (stream: String, delta: String) -> Unit,
         onActiveProcess: ((Process?) -> Unit)?,
+        isCancelled: (() -> Boolean)? = null,
+        onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     ): Pair<Boolean, String> = when (name) {
         "list_files" -> OnDeviceFileAndSkillTools.executeListFiles(deps.posixShell.workspaceRoot, args)
         "read_file" -> OnDeviceFileAndSkillTools.executeReadFile(deps.posixShell.workspaceRoot, args)
@@ -567,8 +569,8 @@ internal object OnDeviceAgentHelpers {
         "edit_file" -> OnDeviceFileAndSkillTools.executeEditFile(deps.posixShell.workspaceRoot, args)
         "delete_file" -> OnDeviceWebAndSearchTools.executeDeleteFile(deps.posixShell.workspaceRoot, args)
         "grep_search" -> OnDeviceWebAndSearchTools.executeGrepSearch(deps.posixShell.workspaceRoot, args)
-        "web_fetch" -> OnDeviceWebAndSearchTools.executeWebFetch(args)
-        "web_search" -> OnDeviceWebAndSearchTools.executeWebSearch(args)
+        "web_fetch" -> OnDeviceWebAndSearchTools.executeWebFetch(args, isCancelled, onAbortableConnection)
+        "web_search" -> OnDeviceWebAndSearchTools.executeWebSearch(args, isCancelled, onAbortableConnection)
         "skill_view" -> OnDeviceFileAndSkillTools.executeSkillView(deps.configStore, args)
         "android_notifications_read" -> OnDeviceFileAndSkillTools.executeReadNotifications(args)
         "phone_assist_read" -> OnDeviceFileAndSkillTools.executeReadAssistSnapshot()

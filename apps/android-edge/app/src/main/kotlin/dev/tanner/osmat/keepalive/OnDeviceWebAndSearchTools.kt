@@ -1,25 +1,37 @@
 package dev.tanner.osmat.keepalive
 
+import dev.tanner.osmat.agenthub.AgentHubHttpCancelSupport
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.Proxy
+import java.net.Socket
 import java.net.URI
 import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.security.cert.X509Certificate
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLSession
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 /**
  * Isolated on-device Android web & code-search tools (`OnDeviceWebAndSearchTools.kt`):
- * - SSRF-guarded `web_fetch` (DNS private/CGNAT/fake-ip/ULA checks + manual redirect validation + 512 KiB cap)
+ * - SSRF-guarded `web_fetch` (DNS private/CGNAT/fake-ip/ULA checks + IP pinning + Proxy.NO_PROXY + TLS SNI/hostname verification + manual redirect validation + 512 KiB cap)
  * - Zero-config `web_search` via DuckDuckGo HTML extraction
  * - Confined workspace `grep_search` & `delete_file`
  *
@@ -27,9 +39,25 @@ import java.util.Locale
  */
 internal object OnDeviceWebAndSearchTools {
 
+    internal data class ValidatedPublicUrl(
+        val uri: URI,
+        val host: String,
+        val addresses: List<InetAddress>,
+    )
+
+    internal data class HttpRequestConfig(
+        val resolveHost: (String) -> Array<InetAddress> = { InetAddress.getAllByName(it) },
+        val openConnection: (URL, Proxy) -> HttpURLConnection = { url, proxy -> url.openConnection(proxy) as HttpURLConnection },
+        val baseSslSocketFactory: () -> SSLSocketFactory = { SSLSocketFactory.getDefault() as SSLSocketFactory },
+        val baseHostnameVerifier: HostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier(),
+    )
+
     private const val MAX_FETCH_RAW_BYTES = 512 * 1024
     private const val MAX_GREP_FILE_BYTES = 512 * 1024
     private const val MAX_REDIRECTS = 3
+    private const val CANCELLED_ERROR = "Request cancelled."
+    private val DEFAULT_HTTP_CONFIG = HttpRequestConfig()
+    private val IPV4_LITERAL_RE = Regex("^\\d+(?:\\.\\d+){3}$")
     private val BINARY_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "zip", "gz", "tar", "apk", "so", "bin", "wasm", "pdf", "mp3", "mp4", "db", "sqlite")
     private val SCRIPT_STYLE_RE = Regex("<(?:script|style|noscript)[^>]*>[\\s\\S]*?</(?:script|style|noscript)>", RegexOption.IGNORE_CASE)
     private val TAG_RE = Regex("<[^>]+>")
@@ -72,23 +100,79 @@ internal object OnDeviceWebAndSearchTools {
         return false
     }
 
-    internal fun validateSafePublicUrl(rawUrl: String): Pair<URI?, String?> {
+    internal fun validateSafePublicUrl(
+        rawUrl: String,
+        resolveHost: (String) -> Array<InetAddress> = DEFAULT_HTTP_CONFIG.resolveHost,
+    ): Pair<ValidatedPublicUrl?, String?> {
         val clean = rawUrl.trim()
         val uri = runCatching { URI(clean) }.getOrNull() ?: return null to "Invalid URL format."
         val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
         if (scheme != "http" && scheme != "https") return null to "Only http/https URLs are allowed."
         if (!uri.userInfo.isNullOrBlank()) return null to "Embedded URL credentials are forbidden."
-        val host = uri.host?.trim()?.lowercase(Locale.US)?.trimEnd('.').orEmpty()
+        val host = uri.host?.trim()?.removePrefix("[")?.removeSuffix("]")?.lowercase(Locale.US)?.trimEnd('.').orEmpty()
         if (host.isEmpty()) return null to "Missing URL hostname."
         if (host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
             return null to "Local/internal hostname is blocked by SSRF guard."
         }
-        val resolved = runCatching { InetAddress.getAllByName(host) }.getOrNull()
+        val resolved = runCatching { resolveHost(host) }.getOrNull()
             ?: return null to "DNS resolution failed for $host."
         if (resolved.isEmpty() || resolved.any(::isPrivateOrBlockedAddress)) {
             return null to "Target host resolves to a private, loopback, or reserved IP address."
         }
-        return uri to null
+        return ValidatedPublicUrl(uri = uri, host = host, addresses = resolved.toList()) to null
+    }
+
+    internal fun buildPinnedUrl(uri: URI, address: InetAddress): URL {
+        val scheme = uri.scheme.lowercase(Locale.US)
+        val rawIp = address.hostAddress?.substringBefore('%').orEmpty()
+        val hostPart = if (address is Inet6Address || rawIp.contains(':')) "[$rawIp]" else rawIp
+        val portPart = if (uri.port != -1) ":${uri.port}" else ""
+        val pathPart = uri.rawPath.orEmpty().ifEmpty { "/" }
+        val queryPart = uri.rawQuery?.let { "?$it" }.orEmpty()
+        return URL("$scheme://$hostPart$portPart$pathPart$queryPart")
+    }
+
+    internal fun formatHostHeader(uri: URI): String {
+        val rawHost = uri.host?.trim().orEmpty()
+        val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
+        val port = uri.port
+        val isDefaultPort = port == -1 || (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
+        return if (isDefaultPort) rawHost else "$rawHost:$port"
+    }
+
+    private fun isIpLiteral(host: String): Boolean =
+        host.contains(':') || IPV4_LITERAL_RE.matches(host)
+
+    internal fun createSniPinnedSslSocketFactory(
+        sniHost: String,
+        delegate: SSLSocketFactory = DEFAULT_HTTP_CONFIG.baseSslSocketFactory(),
+    ): SSLSocketFactory {
+        val sniServerName = if (sniHost.isNotEmpty() && !isIpLiteral(sniHost)) {
+            runCatching { SNIHostName(sniHost) }.getOrNull()
+        } else null
+        fun configureSni(socket: Socket): Socket {
+            if (socket is SSLSocket && sniServerName != null) {
+                val params = socket.sslParameters
+                params.serverNames = listOf(sniServerName)
+                socket.sslParameters = params
+            }
+            return socket
+        }
+        return object : SSLSocketFactory() {
+            override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+            override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+            override fun createSocket(): Socket = configureSni(delegate.createSocket())
+            override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket =
+                configureSni(delegate.createSocket(s, sniHost.ifEmpty { host }, port, autoClose))
+            override fun createSocket(host: String, port: Int): Socket =
+                configureSni(delegate.createSocket(host, port))
+            override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+                configureSni(delegate.createSocket(host, port, localHost, localPort))
+            override fun createSocket(host: InetAddress, port: Int): Socket =
+                configureSni(delegate.createSocket(host, port))
+            override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+                configureSni(delegate.createSocket(address, port, localAddress, localPort))
+        }
     }
 
     internal fun stripHtmlToText(raw: String): String {
@@ -107,27 +191,104 @@ internal object OnDeviceWebAndSearchTools {
         ).trim()
     }
 
-    private fun readBoundedHttp(rawUrl: String, timeoutMs: Int = 12_000): Triple<Int, String, String> {
+    internal fun verifyPinnedHostname(
+        expectedHost: String,
+        session: SSLSession,
+        baseVerifier: HostnameVerifier = DEFAULT_HTTP_CONFIG.baseHostnameVerifier,
+    ): Boolean {
+        if (baseVerifier.verify(expectedHost, session)) return true
+        // OpenJDK's default HostnameVerifier is a no-op stub returning false; verify the leaf X.509 cert directly.
+        if (baseVerifier.javaClass.name != "javax.net.ssl.HttpsURLConnection\$DefaultHostnameVerifier") return false
+        val leaf = runCatching { session.peerCertificates.firstOrNull() as? X509Certificate }.getOrNull() ?: return false
+        return verifyX509CertificateHostname(expectedHost, leaf)
+    }
+
+    private fun verifyX509CertificateHostname(expectedHost: String, cert: X509Certificate): Boolean {
+        val normalized = expectedHost.trim().removePrefix("[").removeSuffix("]").lowercase(Locale.US).trimEnd('.')
+        if (normalized.isEmpty()) return false
+        val sans = runCatching { cert.subjectAlternativeNames }.getOrNull().orEmpty()
+        if (isIpLiteral(normalized)) {
+            val expectedIp = runCatching { InetAddress.getByName(normalized) }.getOrNull() ?: return false
+            return sans.any { entry ->
+                entry.size >= 2 && (entry[0] as? Int) == 7 &&
+                    runCatching { InetAddress.getByName(entry[1].toString()) == expectedIp }.getOrDefault(false)
+            }
+        }
+        val dnsNames = sans.mapNotNull { entry ->
+            if (entry.size >= 2 && (entry[0] as? Int) == 2) entry[1]?.toString()?.lowercase(Locale.US)?.trimEnd('.') else null
+        }
+        if (dnsNames.isNotEmpty()) return dnsNames.any { matchesDnsPattern(normalized, it) }
+        val cn = cert.subjectX500Principal?.name
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.firstOrNull { it.startsWith("CN=", ignoreCase = true) }
+            ?.substringAfter('=')
+            ?.trim()
+            ?.lowercase(Locale.US)
+            ?.trimEnd('.')
+            .orEmpty()
+        return cn.isNotEmpty() && matchesDnsPattern(normalized, cn)
+    }
+
+    private fun matchesDnsPattern(host: String, pattern: String): Boolean {
+        if (host == pattern) return true
+        if (!pattern.startsWith("*.")) return false
+        val suffix = pattern.substring(1) // ".example.com"
+        if (!host.endsWith(suffix)) return false
+        val prefix = host.removeSuffix(suffix)
+        return prefix.isNotEmpty() && !prefix.contains('.')
+    }
+
+    internal fun readBoundedHttp(
+        rawUrl: String,
+        timeoutMs: Int = 12_000,
+        isCancelled: (() -> Boolean)? = null,
+        onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
+        config: HttpRequestConfig = DEFAULT_HTTP_CONFIG,
+    ): Triple<Int, String, String> {
         var current = rawUrl
         for (hop in 0..MAX_REDIRECTS) {
-            val (uri, err) = validateSafePublicUrl(current)
-            if (uri == null) return Triple(-1, "", err ?: "SSRF blocked.")
-            val conn = (URL(uri.toString()).openConnection() as HttpURLConnection).apply {
+            if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled)) {
+                return Triple(-1, "", CANCELLED_ERROR)
+            }
+            val (validated, err) = validateSafePublicUrl(current, config.resolveHost)
+            if (validated == null) return Triple(-1, "", err ?: "SSRF blocked.")
+            if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled)) {
+                return Triple(-1, "", CANCELLED_ERROR)
+            }
+            val pinnedUrl = buildPinnedUrl(validated.uri, validated.addresses.first())
+            val conn = config.openConnection(pinnedUrl, Proxy.NO_PROXY).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = false
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
+                setRequestProperty("Host", formatHostHeader(validated.uri))
                 setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) Osmat/${LoopbackControlServer.SERVER_VERSION}")
                 setRequestProperty("Accept", "text/html,application/json,text/plain;q=0.9,*/*;q=0.8")
+                if (this is HttpsURLConnection) {
+                    sslSocketFactory = createSniPinnedSslSocketFactory(validated.host, config.baseSslSocketFactory())
+                    hostnameVerifier = HostnameVerifier { _, session ->
+                        verifyPinnedHostname(validated.host, session, config.baseHostnameVerifier)
+                    }
+                }
             }
+            val abortedByHook = AtomicBoolean(false)
             try {
+                if (!AgentHubHttpCancelSupport.registerAbortableConnection(conn, isCancelled, onAbortableConnection, abortedByHook) ||
+                    AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)
+                ) {
+                    return Triple(-1, "", CANCELLED_ERROR)
+                }
                 val code = conn.responseCode
+                if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
+                    return Triple(-1, "", CANCELLED_ERROR)
+                }
                 if (code in 300..399) {
                     val loc = conn.getHeaderField("Location")?.trim().orEmpty()
                     if (loc.isEmpty() || hop >= MAX_REDIRECTS) {
                         return Triple(code, "", "Redirect limit exceeded or missing Location header.")
                     }
-                    current = uri.resolve(loc).toString()
+                    current = validated.uri.resolve(loc).toString()
                     continue
                 }
                 val contentType = conn.contentType.orEmpty()
@@ -138,7 +299,13 @@ internal object OnDeviceWebAndSearchTools {
                     var total = 0
                     stream.use { ins ->
                         while (total < MAX_FETCH_RAW_BYTES) {
+                            if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
+                                return Triple(-1, "", CANCELLED_ERROR)
+                            }
                             val n = ins.read(buf, 0, minOf(buf.size, MAX_FETCH_RAW_BYTES - total))
+                            if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
+                                return Triple(-1, "", CANCELLED_ERROR)
+                            }
                             if (n <= 0) break
                             baos.write(buf, 0, n)
                             total += n
@@ -146,19 +313,39 @@ internal object OnDeviceWebAndSearchTools {
                     }
                 }
                 return Triple(code, contentType, baos.toString(StandardCharsets.UTF_8.name()))
+            } catch (ex: IOException) {
+                if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
+                    return Triple(-1, "", CANCELLED_ERROR)
+                }
+                throw ex
             } finally {
-                conn.disconnect()
+                AgentHubHttpCancelSupport.clearAbortableConnection(onAbortableConnection)
+                runCatching { conn.disconnect() }
             }
         }
         return Triple(-1, "", "Too many redirects.")
     }
 
-    fun executeWebFetch(args: JsonObject): Pair<Boolean, String> {
+    fun executeWebFetch(
+        args: JsonObject,
+        isCancelled: (() -> Boolean)? = null,
+        onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
+    ): Pair<Boolean, String> = executeWebFetchInternal(args, isCancelled, onAbortableConnection, DEFAULT_HTTP_CONFIG)
+
+    internal fun executeWebFetchInternal(
+        args: JsonObject,
+        isCancelled: (() -> Boolean)? = null,
+        onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
+        config: HttpRequestConfig = DEFAULT_HTTP_CONFIG,
+    ): Pair<Boolean, String> {
         val url = args["url"].strOrNull().orEmpty().trim()
         val maxChars = (args["maxChars"].intOrNull() ?: 12_000).coerceIn(500, 32_000)
         if (url.isEmpty()) return false to """{"ok":false,"error":"url is required."}"""
-        val (status, contentType, body) = runCatching { readBoundedHttp(url) }
-            .getOrElse { return false to buildJsonObject { put("ok", false); put("url", url); put("error", it.message ?: "Network error") }.toString() }
+        val (status, contentType, body) = runCatching {
+            readBoundedHttp(url, isCancelled = isCancelled, onAbortableConnection = onAbortableConnection, config = config)
+        }.getOrElse {
+            return false to buildJsonObject { put("ok", false); put("url", url); put("error", it.message ?: "Network error") }.toString()
+        }
         if (status < 0) {
             return false to buildJsonObject { put("ok", false); put("url", url); put("error", body) }.toString()
         }
@@ -204,13 +391,30 @@ internal object OnDeviceWebAndSearchTools {
         return out
     }
 
-    fun executeWebSearch(args: JsonObject): Pair<Boolean, String> {
+    fun executeWebSearch(
+        args: JsonObject,
+        isCancelled: (() -> Boolean)? = null,
+        onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
+    ): Pair<Boolean, String> = executeWebSearchInternal(args, isCancelled, onAbortableConnection, DEFAULT_HTTP_CONFIG)
+
+    internal fun executeWebSearchInternal(
+        args: JsonObject,
+        isCancelled: (() -> Boolean)? = null,
+        onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
+        config: HttpRequestConfig = DEFAULT_HTTP_CONFIG,
+    ): Pair<Boolean, String> {
         val query = args["query"].strOrNull().orEmpty().trim()
         val maxResults = (args["maxResults"].intOrNull() ?: 6).coerceIn(1, 10)
         if (query.isEmpty()) return false to """{"ok":false,"error":"Non-empty query is required."}"""
         val url = "https://html.duckduckgo.com/html/?q=${URLEncoder.encode(query, "UTF-8")}"
-        val (status, _, html) = runCatching { readBoundedHttp(url, timeoutMs = 12_000) }
-            .getOrElse { return false to buildJsonObject { put("ok", false); put("query", query); put("error", it.message ?: "Search network error") }.toString() }
+        val (status, _, html) = runCatching {
+            readBoundedHttp(url, timeoutMs = 12_000, isCancelled = isCancelled, onAbortableConnection = onAbortableConnection, config = config)
+        }.getOrElse {
+            return false to buildJsonObject { put("ok", false); put("query", query); put("error", it.message ?: "Search network error") }.toString()
+        }
+        if (status < 0) {
+            return false to buildJsonObject { put("ok", false); put("query", query); put("error", html.ifBlank { "Search request failed." }) }.toString()
+        }
         if (status !in 200..299) {
             return false to buildJsonObject { put("ok", false); put("query", query); put("error", "Search upstream returned HTTP $status") }.toString()
         }
