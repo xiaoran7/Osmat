@@ -303,6 +303,52 @@ describe('TeamService', () => {
     service.dispose();
   });
 
+  it('does not refund an old budget cycle into a resumed cycle that already spent budget, while still redelivering', async () => {
+    const h = harness();
+    const service = h.open();
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: 'ta' });
+    service.spawn(team.id, { name: 'b', task: 'tb' });
+    const firstPromptB = h.started.find((run) => run.sessionId === 's-b')!.prompt;
+
+    // Exhaust the first budget cycle while worker `b` stays in-flight from generation 0.
+    for (let round = 0; round < 65 && service.get(team.id).status === 'active'; round += 1) {
+      const id = [...h.running.keys()].find((key) => key !== 's-b');
+      if (!id) {
+        service.post(team.id, 'coordinator', '@a 再来');
+        continue;
+      }
+      if (id === 'lead') service.post(team.id, 'coordinator', '@a 再来');
+      await h.finish(id);
+    }
+    expect(service.get(team.id).status).toBe('paused');
+    expect(service.get(team.id).runsLeft).toBe(0);
+    expect(h.running.has('s-b')).toBe(true);
+
+    // Resume starts a new budget cycle and immediately wakes the pending member (runsLeft: 60 -> 59).
+    service.resume(team.id);
+    expect(service.get(team.id).status).toBe('active');
+    expect(service.get(team.id).runsLeft).toBe(59);
+
+    // Old-cycle `s-b` is superseded: it must not refund into the new cycle (stays 59), but must redeliver once free.
+    h.busy.add('s-b');
+    await h.finish('s-b', { ok: false, superseded: true });
+    expect(service.get(team.id).runsLeft).toBe(59);
+
+    h.busy.delete('s-b');
+    service.tick();
+    expect(h.running.has('s-b')).toBe(true);
+    expect(h.started.filter((run) => run.sessionId === 's-b').at(-1)!.prompt).toContain(firstPromptB);
+    expect(service.get(team.id).runsLeft).toBe(58);
+
+    // A superseded run belonging to the new cycle still refunds its own budget slot (58 -> 59).
+    h.busy.add('s-b');
+    await h.finish('s-b', { ok: false, superseded: true });
+    expect(service.get(team.id).runsLeft).toBe(59);
+    h.busy.delete('s-b');
+    service.dispose();
+  });
+
   it('marks runs cut off by a restart as failed and tells the coordinator', () => {
     const h = harness();
     const first = h.open();

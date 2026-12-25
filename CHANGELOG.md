@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复 `TeamService`（`apps/server/src/team-service.ts`）中未显式 `@` 提及的成员留言在运行结束后重复追加 `system` `result` 汇报以及用户插话抢占（`result.superseded`）永久消耗 `runsLeft` 预算的问题：`execute()` 改为按实际路由收件人 `post.to.length > 0` 判定成员是否已汇报，无留言成员仍保留最终回复兜底；`wake()` 的 `redeliver()` 回调在运行被抢占时退回 1 次 `runsLeft` 并封顶于 `RUN_BUDGET`（不自动恢复已暂停或已结束团队），同步更新与补充 `apps/server/test/team.test.ts` 回归测试。
+- 修复 `TeamService`（`apps/server/src/team-service.ts`）中未显式 `@` 提及的成员留言在运行结束后重复追加 `system` `result` 汇报以及用户插话抢占（`result.superseded`）永久消耗 `runsLeft` 预算的问题：`execute()` 改为按实际路由收件人 `post.to.length > 0` 判定成员是否已汇报，无留言成员仍保留最终回复兜底；按团队维护随 `resume()` 递增的预算周期代次 `budgetGeneration`，`wake()` 的 `redeliver()` 回调在运行被抢占时始终重投未读消息并仅在同一预算周期内退回 1 次 `runsLeft`（封顶于 `RUN_BUDGET`，不自动恢复已暂停或已结束团队，也不向新 `resume()` 周期误退旧周期预算），同步更新与补充 `apps/server/test/team.test.ts` 回归测试。
 - **整合并修复 7 个遗留 PR（#541、#555、#496、#503、#561、#420、#483）**：
   - 数据库损坏恢复后，未导入过的旧会话文件 `product-sessions.json` 不再在后续启动时被删除（`product-sqlite.ts` 以 `skipped` 标记区分"跳过"与"已迁移"）。
   - Android 仅在主密钥永久失效或损坏时重建密钥并清空密文；密钥库临时故障保留已存凭据。

@@ -50,6 +50,7 @@ export class TeamService {
   private teams: AgentTeam[] = [];
   private readonly active = new Map<string, { runId: string; teamId: string }>();
   private readonly live = new Map<string, LiveTeam>();
+  private readonly budgetGeneration = new Map<string, number>();
   private readonly filePath: string | null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
@@ -177,6 +178,7 @@ export class TeamService {
     const team = this.requireOpen(teamId);
     team.status = 'active';
     team.runsLeft = RUN_BUDGET;
+    this.budgetGeneration.set(team.id, (this.budgetGeneration.get(team.id) ?? 0) + 1);
     this.live.delete(team.id);
     this.commit();
     return this.view(team);
@@ -196,6 +198,7 @@ export class TeamService {
       if (member.role === 'worker') this.host.abort(member.sessionId);
     }
     this.live.delete(team.id);
+    this.budgetGeneration.delete(team.id);
   }
 
   tick(): void {
@@ -226,6 +229,7 @@ export class TeamService {
       return;
     }
     team.runsLeft -= 1;
+    const generation = this.budgetGeneration.get(team.id) ?? 0;
     const firstRun = member.role === 'worker' && !member.briefed;
     const seenBefore = member.seenSeq;
     member.briefed = true;
@@ -237,7 +241,9 @@ export class TeamService {
     void this.execute(team, member, run.runId, this.wakePrompt(team, member, unread, firstRun), () => {
       member.seenSeq = seenBefore;
       if (firstRun) member.briefed = false;
-      team.runsLeft = Math.min(RUN_BUDGET, team.runsLeft + 1);
+      if ((this.budgetGeneration.get(team.id) ?? 0) === generation) {
+        team.runsLeft = Math.min(RUN_BUDGET, team.runsLeft + 1);
+      }
     });
   }
 
