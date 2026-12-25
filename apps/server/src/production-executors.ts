@@ -320,7 +320,7 @@ export async function executeInteractiveTerminal(
 
   const isWin = process.platform === 'win32';
   const wrappedScript = isWin
-    ? `$global:LASTEXITCODE = 0\n${command}\n$__osmat_ec = if ($global:LASTEXITCODE -ne 0) { [int]$global:LASTEXITCODE } elseif ($?) { 0 } else { 1 }\n[Console]::Out.WriteLine("${PWD_SENTINEL}$((Get-Location).Path)")\nexit $__osmat_ec`
+    ? `$__u8 = [System.Text.UTF8Encoding]::new($false); [Console]::InputEncoding = $__u8; [Console]::OutputEncoding = $__u8; $OutputEncoding = $__u8; $global:LASTEXITCODE = 0\n${command}\n$__osmat_ec = if ($global:LASTEXITCODE -ne 0) { [int]$global:LASTEXITCODE } elseif ($?) { 0 } else { 1 }\n[Console]::Out.WriteLine("${PWD_SENTINEL}$((Get-Location).Path)")\nexit $__osmat_ec`
     : `${command}\n__osmat_ec=$?\nprintf '\\n${PWD_SENTINEL}%s\\n' "$(pwd)"\nexit $__osmat_ec`;
 
   const child = spawn(

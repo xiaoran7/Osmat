@@ -119,6 +119,15 @@ describe('decodeUtf8Tail & Utf8TailRing', () => {
   });
 });
 
+function buildNodeEvalCommand(script: string): string {
+  if (process.platform === 'win32') {
+    const escapedBin = process.execPath.replaceAll("'", "''");
+    const escapedScript = script.replaceAll("'", "''");
+    return `& '${escapedBin}' -e '${escapedScript}'`;
+  }
+  return `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`;
+}
+
 describe('Server terminal UTF-8 decoding in Chinese workspace with spaces', () => {
   it('executeInteractiveTerminal decodes >256 KB CJK and emoji output without U+FFFD and preserves PWD tracking', async () => {
     const wsRoot = makeChineseSpaceWorkspace();
@@ -126,11 +135,15 @@ describe('Server terminal UTF-8 decoding in Chinese workspace with spaces', () =
     mkdirSync(subDir);
     const workspace = new NodeWorkspaceOperations(wsRoot);
     const sessionCwds = new Map<string, string>();
-    const nodeBin = JSON.stringify(process.execPath);
+    const payloadScript = `process.stdout.write('中'.repeat(100000) + '🚀'.repeat(2000));`;
+    const command =
+      process.platform === 'win32'
+        ? `Set-Location -LiteralPath '子目录 空间'; if ($?) { ${buildNodeEvalCommand(payloadScript)} }`
+        : `cd "子目录 空间" && ${buildNodeEvalCommand(payloadScript)}`;
 
     const res = await executeInteractiveTerminal(
       {
-        command: `cd "子目录 空间" && ${nodeBin} -e "process.stdout.write('中'.repeat(100000) + '🚀'.repeat(2000));"`,
+        command,
         sessionId: 'utf8-term',
         engine: 'host-shell',
       },
@@ -143,12 +156,11 @@ describe('Server terminal UTF-8 decoding in Chinese workspace with spaces', () =
     expect(countReplacementChars(res.stderr)).toBe(0);
     expect(res.stdout.endsWith('🚀'.repeat(2000))).toBe(true);
     expect(res.cwd).toBe(realpathSync(subDir));
-  });
+  }, 20_000);
 
   it('execShell streams split CJK/emoji deltas without U+FFFD and aligns >50 KB final tails', async () => {
     const wsRoot = makeChineseSpaceWorkspace();
     const workspace = new NodeWorkspaceOperations(wsRoot);
-    const nodeBin = JSON.stringify(process.execPath);
 
     const stdoutDeltas: string[] = [];
     const stderrDeltas: string[] = [];
@@ -161,7 +173,7 @@ describe('Server terminal UTF-8 decoding in Chinese workspace with spaces', () =
     ].join(' ');
 
     const res = await workspace.execShell({
-      command: `${nodeBin} -e ${JSON.stringify(script)}`,
+      command: buildNodeEvalCommand(script),
       onOutputDelta: (stream, chunk) => {
         if (stream === 'stdout') stdoutDeltas.push(chunk);
         else stderrDeltas.push(chunk);
@@ -179,17 +191,18 @@ describe('Server terminal UTF-8 decoding in Chinese workspace with spaces', () =
     expect(countReplacementChars(res.stdout)).toBe(0);
     expect(countReplacementChars(res.stderr)).toBe(0);
     expect(res.stdout.endsWith('中🚀'.repeat(100))).toBe(true);
-  });
+  }, 20_000);
 
   it('execShell flushes StringDecoder cleanly on timeout and abort without duplicate trailing deltas', async () => {
     const wsRoot = makeChineseSpaceWorkspace();
     const workspace = new NodeWorkspaceOperations(wsRoot);
-    const nodeBin = JSON.stringify(process.execPath);
 
     const timeoutDeltas: string[] = [];
     const timeoutRes = await workspace.execShell({
-      command: `${nodeBin} -e "process.stdout.write(Buffer.from('中', 'utf8').subarray(0, 2)); setTimeout(() => {}, 5000);"`,
-      timeoutMs: 120,
+      command: buildNodeEvalCommand(
+        `process.stdout.write(Buffer.from('中', 'utf8').subarray(0, 2)); setTimeout(() => {}, 10000);`,
+      ),
+      timeoutMs: process.platform === 'win32' ? 2000 : 250,
       onOutputDelta: (_s, chunk) => timeoutDeltas.push(chunk),
     });
     expect(timeoutRes.timedOut).toBe(true);
@@ -199,7 +212,7 @@ describe('Server terminal UTF-8 decoding in Chinese workspace with spaces', () =
     const controller = new AbortController();
     const abortDeltas: string[] = [];
     const abortPromise = workspace.execShell({
-      command: `${nodeBin} -e "process.stdout.write('正常中文'); setTimeout(() => {}, 5000);"`,
+      command: buildNodeEvalCommand(`process.stdout.write('正常中文'); setTimeout(() => {}, 10000);`),
       signal: controller.signal,
       onOutputDelta: (_s, chunk) => {
         abortDeltas.push(chunk);
@@ -209,7 +222,7 @@ describe('Server terminal UTF-8 decoding in Chinese workspace with spaces', () =
     const abortRes = await abortPromise;
     expect(abortRes.treeKilled).toBe(true);
     expect(abortDeltas.join('')).toBe('正常中文');
-  });
+  }, 20_000);
 
   it('BackgroundProcessManager aligns wrapped 256 KB ring tails and short maxChars emoji tails', async () => {
     const wsRoot = makeChineseSpaceWorkspace();
