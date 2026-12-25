@@ -61,9 +61,11 @@ export function extractDisplayMathBody(block: string): string | null {
 
 /**
  * Extracts the LaTeX body from a matched inline math token (`$$...$$` or `$...$`),
- * returning `null` for empty spans or pure numbers (e.g. `$10,000$`, `$$100$$`).
+ * returning `null` for pure dollar runs, empty spans, or pure numbers
+ * (e.g. `$$$$$`, `$10,000$`, `$$100$$`).
  */
 export function extractInlineMathBody(raw: string): string | null {
+  if (/^\$+$/.test(raw)) return null;
   let body: string;
   if (raw.startsWith('$$') && raw.endsWith('$$')) {
     if (raw.length < 5) return null;

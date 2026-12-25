@@ -266,18 +266,63 @@ describe('CJK currency lookahead & inline double-dollar math', () => {
     }
 
     expect(extractInlineMathBody('$$')).toBeNull();
+    expect(extractInlineMathBody('$$$')).toBeNull();
     expect(extractInlineMathBody('$$$$')).toBeNull();
+    expect(extractInlineMathBody('$$$$$')).toBeNull();
+    expect(extractInlineMathBody('$$$$$$')).toBeNull();
     expect(extractInlineMathBody('$$   $$')).toBeNull();
     expect(extractInlineMathBody('$$100$$')).toBeNull();
     expect(extractInlineMathBody('$10,000$')).toBeNull();
     expect(extractInlineMathBody('$$a$$')).toBe('a');
     expect(extractInlineMathBody('$x$')).toBe('x');
 
-    // Pure currency, empty spans, escaped $, and unclosed $$ stay safe
+    // Pure currency, empty spans, 5+ consecutive dollar runs, escaped $, and unclosed $$ stay safe
     expect(splitInlineMathSegments('Total price is $10 and $20')).toBeNull();
     expect(splitInlineMathSegments('原价$10元，现价$8元。')).toBeNull();
     expect(splitInlineMathSegments('空分隔 $$$$ 和 $$   $$')).toBeNull();
+    expect(splitInlineMathSegments('text $$$$$ here')).toBeNull();
+    expect(splitInlineMathSegments('text $$$$$$ here')).toBeNull();
     expect(splitInlineMathSegments('转义 \\$10 和 \\$x\\$')).toBeNull();
+
+    for (const rawDollars of ['text $$$$$ here', 'text $$$$$$ here']) {
+      const html = renderToStaticMarkup(
+        createElement(MarkdownView, { content: rawDollars, isStreaming: false }),
+      );
+      expect(html).toContain(rawDollars);
+      expect(html).not.toContain('md-math-inline');
+    }
+
+    const mixedDollarRuns: Array<{ input: string; expectedMath: string[]; expectedPlain: string }> = [
+      {
+        input: 'text $$$$$ here and $x+1$',
+        expectedMath: ['x+1'],
+        expectedPlain: 'text $$$$$ here and ',
+      },
+      {
+        input: '前文 $$$$$$ 与 $$E=mc^2$$ 以及 $x$$y$ 结尾',
+        expectedMath: ['E=mc^2', 'x', 'y'],
+        expectedPlain: '前文 $$$$$$ 与 ',
+      },
+      {
+        input: '前 $$a$$ $$$$$$ $$b$$ 后',
+        expectedMath: ['a', 'b'],
+        expectedPlain: ' $$$$$$ ',
+      },
+    ];
+    for (const tc of mixedDollarRuns) {
+      const segments = splitInlineMathSegments(tc.input);
+      expect(segments?.filter((s) => s.type === 'math').map((s) => s.value)).toEqual(tc.expectedMath);
+      expect(segments?.filter((s) => s.type === 'text').map((s) => s.value).join('')).toContain(tc.expectedPlain);
+
+      const html = renderToStaticMarkup(
+        createElement(MarkdownView, { content: tc.input, isStreaming: false }),
+      );
+      expect(html).toContain(tc.expectedPlain);
+      for (const math of tc.expectedMath) {
+        expect(html).toContain(`<code class="md-math-inline md-math-fallback">${math}</code>`);
+      }
+      expect(html).not.toContain('<code class="md-math-inline md-math-fallback">$');
+    }
 
     const unclosedInput = '未闭合 $$abc 和 $x + 1$ 后面';
     const unclosed = splitInlineMathSegments(unclosedInput);
