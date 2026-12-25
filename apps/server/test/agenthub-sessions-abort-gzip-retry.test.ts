@@ -205,6 +205,120 @@ describe('AgentHub sessions timeout, abort wiring, and gzip drop retries (dual-e
     expect(bodyHang).toMatchObject({ ok: true, local_direct: true, gateway_unavailable: true });
   });
 
+  it('coalesces concurrent local-fallback GET /sessions by policy and keeps per-waiter cancellation independent', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'osmat-local-sf-'));
+    tempDirs.push(root);
+    const runnerDir = join(root, 'data', 'runner');
+    mkdirSync(runnerDir, { recursive: true });
+    mkdirSync(join(root, 'ws'), { recursive: true });
+    writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify({ device_id: 'desk-local-sf' }));
+
+    const localRunnerSrv = createServer((req, res) => {
+      const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      if (pathname === '/api/status') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ host_generation: 'gen-sf-1', device_id: 'desk-local-sf' }));
+        return;
+      }
+      if (pathname === '/api/snapshot') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          sessions: [{ hub_session_id: 'local-sf-1', provider_session_id: 'nat-sf-1', workspace_path: 'ws' }],
+        }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false }));
+    });
+    servers.push(localRunnerSrv);
+    const localRunner = await listenServer(localRunnerSrv);
+
+    const records: RecordedUpstream[] = [];
+    const endpointA = createServer((req, res) => {
+      let resolveDone!: () => void;
+      const done = new Promise<void>((r) => { resolveDone = r; });
+      const rec: RecordedUpstream = {
+        method: req.method ?? 'GET',
+        url: req.url ?? '/',
+        aborted: false,
+        completed: false,
+        done,
+      };
+      records.push(rec);
+      const timer = setTimeout(() => {
+        if (res.writableEnded || res.destroyed) return;
+        rec.completed = true;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, runners: [{ runner_id: 'cloud-sf-1' }], sessions: [] }));
+        resolveDone();
+      }, 250);
+      timer.unref?.();
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          clearTimeout(timer);
+          rec.aborted = true;
+          resolveDone();
+        }
+      });
+    });
+    servers.push(endpointA);
+    const epA = await listenServer(endpointA);
+
+    writeFileSync(join(runnerDir, 'binding.json'), JSON.stringify({
+      device_id: 'desk-local-sf',
+      registered: true,
+      gateway: epA.url,
+    }));
+
+    const hub = createOsmatServer({
+      dataDir: join(root, 'data'),
+      workspaceDir: join(root, 'ws'),
+      agentHubHomeDir: join(root, 'legacy'),
+      agentHubRunnerPort: localRunner.port,
+      autoStartRunner: false,
+      skipAdbProbe: true,
+    });
+    hubs.push(hub);
+    hub.productStore.updateSettings({ agentHubBaseUrl: epA.url, agentHubToken: 'tok-sf', agentHubCookie: '' });
+    const osmatBase = (await hub.start(0, '127.0.0.1')).url;
+
+    // 1. Two concurrent local-fallback GET /v3/remote/sessions coalesce into 1 upstream request
+    const [r1, r2] = await Promise.all([
+      fetch(`${osmatBase}/v3/remote/sessions`),
+      fetch(`${osmatBase}/v3/remote/sessions`),
+    ]);
+    expect(records.length).toBe(1);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(await r1.json()).toMatchObject({ ok: true, local_direct: true });
+    expect(await r2.json()).toMatchObject({ ok: true, local_direct: true });
+
+    // 2. Partial disconnect: caller 1 aborts, caller 2 still completes on the single shared upstream request
+    records.length = 0;
+    const abortedCaller = startAbortedHttpGet(`${osmatBase}/v3/remote/sessions`, 50);
+    const survivingCaller = fetch(`${osmatBase}/v3/remote/sessions`);
+    const [, survivingRes] = await Promise.all([abortedCaller, survivingCaller]);
+    expect(records.length).toBe(1);
+    await records[0]!.done;
+    expect(records[0]!.aborted).toBe(false);
+    expect(records[0]!.completed).toBe(true);
+    expect(survivingRes.status).toBe(200);
+    expect(await survivingRes.json()).toMatchObject({ ok: true, local_direct: true });
+
+    // 3. Policy grouping: identical custom timeout/retry coalesce, distinct policies run separately
+    records.length = 0;
+    const client = new AgentHubGatewayClient(hub.productStore);
+    const [sameA, sameB, diffPolicy] = await Promise.all([
+      client.proxyJson('GET', '/v3/remote/sessions', undefined, { timeoutMs: 2_500, maxRetries: 0 }),
+      client.proxyJson('GET', '/v3/remote/sessions', undefined, { timeoutMs: 2_500, maxRetries: 0 }),
+      client.proxyJson('GET', '/v3/remote/sessions'),
+    ]);
+    expect(records.length).toBe(2);
+    expect(sameA.status).toBe(200);
+    expect(sameB.status).toBe(200);
+    expect(diffPolicy.status).toBe(200);
+  });
+
   it('propagates client abort on generic coalesced GET routes while preserving waiter ref-counting for concurrent callers', async () => {
     const root = mkdtempSync(join(tmpdir(), 'osmat-coalesce-abort-'));
     tempDirs.push(root);
