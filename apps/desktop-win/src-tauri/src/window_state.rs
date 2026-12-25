@@ -6,8 +6,8 @@ use crate::window_lifecycle;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, Window};
 
@@ -20,6 +20,9 @@ pub const MIN_INNER_HEIGHT: f64 = 620.0;
 pub const PRE_RELEASE_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 const PLACEMENT_APPLY_TIMEOUT: Duration = Duration::from_secs(2);
 const SCALE_FACTOR_EPSILON: f64 = 1e-6;
+const DISPATCH_PENDING: u8 = 0;
+const DISPATCH_CLAIMED: u8 = 1;
+const DISPATCH_CANCELLED: u8 = 2;
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static PENDING_RESTORE_MAXIMIZED: AtomicBool = AtomicBool::new(false);
@@ -394,6 +397,70 @@ fn apply_clamped_placement_on_ui_thread(win: &WebviewWindow, clamped: &WindowPla
     );
 }
 
+fn dispatch_placement_to_ui_thread<FDispatch, FGen, FApply>(
+    expected_gen: u64,
+    timeout: Duration,
+    dispatch: FDispatch,
+    current_gen: FGen,
+    apply_on_ui: FApply,
+) -> bool
+where
+    FDispatch: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> bool,
+    FGen: Fn() -> u64 + Send + 'static,
+    FApply: FnOnce() -> bool + Send + 'static,
+{
+    let state = Arc::new(AtomicU8::new(DISPATCH_PENDING));
+    let ui_state = Arc::clone(&state);
+    let (tx, rx) = mpsc::sync_channel(1);
+
+    let scheduled = dispatch(Box::new(move || {
+        if ui_state
+            .compare_exchange(
+                DISPATCH_PENDING,
+                DISPATCH_CLAIMED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let ok = if current_gen() == expected_gen {
+            apply_on_ui()
+        } else {
+            false
+        };
+        let _ = tx.send(ok);
+    }));
+
+    if !scheduled {
+        state.store(DISPATCH_CANCELLED, Ordering::SeqCst);
+        return false;
+    }
+
+    match rx.recv_timeout(timeout) {
+        Ok(ok) => ok,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            if state
+                .compare_exchange(
+                    DISPATCH_PENDING,
+                    DISPATCH_CANCELLED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                false
+            } else {
+                // UI thread already claimed execution right at the timeout boundary; wait for its
+                // result so caller never races win.center() against an active geometry apply.
+                rx.recv().unwrap_or(false)
+            }
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => false,
+    }
+}
+
 /// Applies saved normal bounds synchronously on the main UI thread while the window is
 /// hidden/cloaked, and defers `maximize()` until `uncloak_and_reveal_main` so Win32 never
 /// sets `WS_VISIBLE` early.
@@ -401,6 +468,7 @@ pub fn apply_saved_window_placement(
     app: &AppHandle,
     win: &WebviewWindow,
     saved: &WindowPlacement,
+    expected_gen: u64,
 ) -> bool {
     let monitors: Vec<MonitorWorkArea> = win
         .available_monitors()
@@ -430,29 +498,30 @@ pub fn apply_saved_window_placement(
     set_pending_restore_maximized(clamped.maximized);
 
     if window_lifecycle::is_ui_thread() {
+        if window_lifecycle::current_window_generation() != expected_gen {
+            set_pending_restore_maximized(false);
+            return false;
+        }
         apply_clamped_placement_on_ui_thread(win, &clamped);
         return true;
     }
 
     let handle = app.clone();
     let label = win.label().to_string();
-    let (tx, rx) = mpsc::sync_channel(1);
-    let applied = if app
-        .run_on_main_thread(move || {
-            let ok = if let Some(live_win) = handle.get_webview_window(&label) {
+    let applied = dispatch_placement_to_ui_thread(
+        expected_gen,
+        PLACEMENT_APPLY_TIMEOUT,
+        |task| app.run_on_main_thread(task).is_ok(),
+        window_lifecycle::current_window_generation,
+        move || {
+            if let Some(live_win) = handle.get_webview_window(&label) {
                 apply_clamped_placement_on_ui_thread(&live_win, &clamped);
                 true
             } else {
                 false
-            };
-            let _ = tx.send(ok);
-        })
-        .is_ok()
-    {
-        rx.recv_timeout(PLACEMENT_APPLY_TIMEOUT).unwrap_or(false)
-    } else {
-        false
-    };
+            }
+        },
+    );
 
     if !applied {
         set_pending_restore_maximized(false);

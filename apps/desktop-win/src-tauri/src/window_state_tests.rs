@@ -557,3 +557,146 @@ fn apply_placement_sequence_skips_reapply_when_scale_unchanged_or_invalid() {
         );
     }
 }
+
+#[test]
+fn dispatch_placement_to_ui_thread_skips_late_task_after_timeout() {
+    let apply_count = Arc::new(AtomicU64::new(0));
+    let ui_apply_count = Arc::clone(&apply_count);
+    let (gate_tx, gate_rx) = mpsc::sync_channel::<()>(1);
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    let worker_handle = RefCell::new(None);
+
+    let applied = dispatch_placement_to_ui_thread(
+        7,
+        Duration::from_millis(25),
+        |task| {
+            let handle = thread::spawn(move || {
+                // Hold the queued UI closure until after the caller has timed out.
+                let _ = gate_rx.recv();
+                task();
+                let _ = done_tx.send(());
+            });
+            *worker_handle.borrow_mut() = Some(handle);
+            true
+        },
+        || 7,
+        move || {
+            ui_apply_count.fetch_add(1, Ordering::SeqCst);
+            true
+        },
+    );
+
+    assert!(!applied, "caller must time out and fall back to center");
+    // Now let the late UI closure run and verify it does NOT touch window geometry.
+    let _ = gate_tx.send(());
+    done_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("late UI closure should complete");
+    if let Some(handle) = worker_handle.into_inner() {
+        handle.join().expect("ui thread");
+    }
+    assert_eq!(
+        apply_count.load(Ordering::SeqCst),
+        0,
+        "late UI closure after timeout must not modify window geometry"
+    );
+}
+
+#[test]
+fn dispatch_placement_to_ui_thread_rejects_stale_window_generation() {
+    let current_gen = Arc::new(AtomicU64::new(11));
+    let ui_gen = Arc::clone(&current_gen);
+    let apply_count = Arc::new(AtomicU64::new(0));
+    let ui_apply_count = Arc::clone(&apply_count);
+
+    let applied = dispatch_placement_to_ui_thread(
+        10,
+        Duration::from_millis(200),
+        |task| {
+            thread::spawn(task);
+            true
+        },
+        move || ui_gen.load(Ordering::SeqCst),
+        move || {
+            ui_apply_count.fetch_add(1, Ordering::SeqCst);
+            true
+        },
+    );
+
+    assert!(!applied, "stale window generation must fail placement apply");
+    assert_eq!(
+        apply_count.load(Ordering::SeqCst),
+        0,
+        "stale window generation must not modify replacement window geometry"
+    );
+}
+
+#[test]
+fn dispatch_placement_to_ui_thread_applies_timely_matching_generation_and_handles_failures() {
+    let apply_count = Arc::new(AtomicU64::new(0));
+    let ui_apply_count = Arc::clone(&apply_count);
+
+    let applied = dispatch_placement_to_ui_thread(
+        42,
+        Duration::from_millis(200),
+        |task| {
+            thread::spawn(task);
+            true
+        },
+        || 42,
+        move || {
+            ui_apply_count.fetch_add(1, Ordering::SeqCst);
+            true
+        },
+    );
+    assert!(applied);
+    assert_eq!(apply_count.load(Ordering::SeqCst), 1);
+
+    // Failed scheduling must return false without running apply.
+    let fail_count = Arc::new(AtomicU64::new(0));
+    let ui_fail_count = Arc::clone(&fail_count);
+    let scheduled_ok = dispatch_placement_to_ui_thread(
+        42,
+        Duration::from_millis(200),
+        |_task| false,
+        || 42,
+        move || {
+            ui_fail_count.fetch_add(1, Ordering::SeqCst);
+            true
+        },
+    );
+    assert!(!scheduled_ok);
+    assert_eq!(fail_count.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn dispatch_placement_to_ui_thread_waits_when_ui_already_claimed_at_timeout_boundary() {
+    let (claimed_tx, claimed_rx) = mpsc::sync_channel::<()>(1);
+    let apply_count = Arc::new(AtomicU64::new(0));
+    let ui_apply_count = Arc::clone(&apply_count);
+
+    let applied = dispatch_placement_to_ui_thread(
+        99,
+        Duration::from_millis(20),
+        |task| {
+            thread::spawn(task);
+            // Wait until the UI closure has entered apply_on_ui (i.e. claimed state).
+            let _ = claimed_rx.recv_timeout(Duration::from_secs(1));
+            true
+        },
+        || 99,
+        move || {
+            let _ = claimed_tx.send(());
+            // Hold execution past the caller's 20ms timeout after claiming.
+            thread::sleep(Duration::from_millis(50));
+            ui_apply_count.fetch_add(1, Ordering::SeqCst);
+            true
+        },
+    );
+
+    assert!(
+        applied,
+        "when UI thread already claimed execution before timeout, caller must observe its true outcome"
+    );
+    assert_eq!(apply_count.load(Ordering::SeqCst), 1);
+}
