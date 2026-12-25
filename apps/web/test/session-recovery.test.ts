@@ -414,11 +414,11 @@ describe('Remote session recovery', () => {
       { id: approval }, target, [approval], new Map(), [{
         command: { hub_session_id: hub, host_generation: 'gen', client_cmd_id: 'cmd',
           command: { action: 'resolve_approval', approval_id: 'id', approved: false } },
-        receipt: status ? { status } : null,
+        receipt: status ? { status, ...(status === 'accepted' ? { result: { turn: { id: 'turn' } } } : {}) } : null,
       }],
     );
-    expect(actions(null)[0]?.decision).toEqual({ approved: false, status: 'pending' });
-    expect(actions('indeterminate')[0]?.decision).toEqual({ approved: false, status: 'pending' });
+    expect(actions(null)[0]?.decision).toEqual({ approved: false, status: 'pending', clientCmdId: 'cmd' });
+    expect(actions('indeterminate')[0]?.decision).toEqual({ approved: false, status: 'pending', clientCmdId: 'cmd' });
     expect(actions('rejected')[0]?.decision?.status).toBe('failed');
     expect(actions('accepted')).toHaveLength(0);
     expect(actions('accepted', 'other')).toHaveLength(1);

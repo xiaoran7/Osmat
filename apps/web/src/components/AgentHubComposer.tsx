@@ -40,6 +40,7 @@ import type { SendRemotePromptOptions } from '../state/useAgentHubActions';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { useComboboxAria } from '../utils/useAccessibleOverlay';
 import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
+import { useTextareaAutoResize } from '../utils/useTextareaAutoResize';
 import { useComposerPopoverStyle } from './ComposerModelPopover';
 import { isTextAttachment } from './ComposerAuxiliaryBars';
 import {
@@ -66,6 +67,7 @@ import {
   ComposerSlashAndFileMenu,
   computeAcceptedSlashDismissKey,
   computeOpenSlashDraft,
+  hasAvailableSlashCommands,
   resolveComposerAutocomplete,
   type ComposerAutocompleteItem,
 } from './ComposerSlashAndFileMenu';
@@ -301,16 +303,17 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   const formRef = useRef<HTMLFormElement | null>(null);
   const submitting = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const sessionScopeKey = `${session.runnerId}\0${session.hubSessionId}\0${session.agent ?? ''}`;
+  const imeGuard = useImeCompositionGuard({ scopeKey: stageVisible ? sessionScopeKey : null });
   const voice = useComposerVoice(
     stageVisible ? JSON.stringify([session.runnerId, session.hubSessionId, session.agent]) : null,
-    textareaRef, locale, onPromptDraftChange, onToast,
+    textareaRef, locale, onPromptDraftChange, onToast, imeGuard,
   );
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const plusBtnRef = useRef<HTMLButtonElement | null>(null);
   const permBtnRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
-  const sessionScopeKey = `${session.runnerId}\0${session.hubSessionId}\0${session.agent ?? ''}`;
   const sessionScopeKeyRef = useRef<string>(sessionScopeKey);
   sessionScopeKeyRef.current = sessionScopeKey;
   const attachmentsRef = useRef<RemoteAttachmentPayload[]>(attachments);
@@ -319,7 +322,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   promptDraftRef.current = promptDraft;
   const intakeQueueRef = useRef<SerializedAttachmentQueue | null>(null);
   if (!intakeQueueRef.current) intakeQueueRef.current = createSerializedAttachmentQueue();
-  const imeGuard = useImeCompositionGuard({ scopeKey: stageVisible ? sessionScopeKey : null });
+  useTextareaAutoResize(textareaRef, promptDraft, stageVisible);
   const voiceActiveRef = useRef(voice.active);
   voiceActiveRef.current = voice.active;
   useEffect(() => {
@@ -571,8 +574,10 @@ export const AgentHubComposer = memo(function AgentHubComposer({
     session.executionState !== 'releasing_control' &&
     (turnTransition === 'starting' || turnTransition === 'stopping' || (isRemoteRunning && session.controlConnected));
 
+  const hasSlashCommands = hasAvailableSlashCommands({ agentId: session.agent, codexGoal, nativeCommands, disableFileMention: true });
   const openSlashMenu = () => {
     setOpenPopover(null);
+    if (!hasSlashCommands) return;
     if (slashMatch) {
       if (slashTokenKey) setDismissedSlashKey(slashTokenKey);
       return;
@@ -782,7 +787,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
           setCursorIndex(next.length);
           setOpenPopover(null);
         }}
-        onOpenSlash={openSlashMenu}
+        onOpenSlash={hasSlashCommands ? openSlashMenu : undefined}
         onSelectPermission={setPermissionMode}
         onClose={() => setOpenPopover(null)}
       />

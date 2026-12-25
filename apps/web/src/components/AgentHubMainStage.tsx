@@ -21,7 +21,7 @@ import { buildSessionDraftScopeKey } from '../state/useSharedDraft';
 import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import { groupVisibleIntoTurns } from '../utils/chatViewportStage';
 import { readHistoryStart } from '../utils/experienceContinuity';
-import { interventionKey, questionAttemptKey, type MergedRemoteTranscriptItem } from '../state/agentHubFsm';
+import { approvalAttemptKey, questionAttemptKey, type MergedRemoteTranscriptItem } from '../state/agentHubFsm';
 import { setQuestionDraft, useQuestionDrafts } from '../state/questionDraftStore';
 import { localPageUrl } from '../utils/externalLinks';
 import { resolveHubApiUrl } from '../state/productApiClient';
@@ -175,10 +175,11 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     () => (hiddenEarlierCount > 0 ? allTurns.slice(hiddenEarlierCount) : allTurns),
     [allTurns, hiddenEarlierCount],
   );
+  const waiting = isLiveWaitingExecutionState(session.executionState) || activePendingApprovals.length > 0 || activePendingQuestions.length > 0;
   const activeTurnKey = session.currentTurnId || '';
   const remoteTurnStartedAtMs = useMemo(
-    () => resolveAnchoredRemoteTurnStart(sessionScopeKey, activeTurnKey, isRemoteRunning, session.lastActivityAtMs),
-    [activeTurnKey, isRemoteRunning, session.lastActivityAtMs, sessionScopeKey],
+    () => resolveAnchoredRemoteTurnStart(sessionScopeKey, activeTurnKey, isRemoteRunning, session.lastActivityAtMs, undefined, { isWaiting: waiting }),
+    [activeTurnKey, isRemoteRunning, session.lastActivityAtMs, sessionScopeKey, waiting],
   );
 
   const getScrollHost = useCallback(() => scrollRef.current, []);
@@ -236,7 +237,6 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
       !cmdBusy,
   );
   const releasing = session.executionState === 'releasing_control' || (control.pending && controlPhase === 'releasing');
-  const waiting = isLiveWaitingExecutionState(session.executionState) || activePendingApprovals.length > 0 || activePendingQuestions.length > 0;
   const {
     desktopOccupied,
     canDeliverNow,
@@ -679,7 +679,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
       <div className="remote-composer-dock ah-composer-dock">
         <div className="ah-interventions">
           {activePendingApprovals.map(approval => (
-            <AgentHubApprovalCard key={interventionKey(session.runnerId, approval.hubSessionId, approval.approvalId)}
+            <AgentHubApprovalCard key={approvalAttemptKey(session.runnerId, approval)}
               approval={approval} session={session} agentHub={agentHub} isEn={isEn} busy={interventionsBlocked} />
           ))}
 

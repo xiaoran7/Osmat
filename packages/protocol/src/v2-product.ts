@@ -61,6 +61,7 @@ export interface CompiledSystemPrompt {
   combinedText: string;
   systemBlocks: string[];
   totalTokens: number;
+  toolSchemaTokens?: number;
   stablePrefixHash: string;
   configurationHash?: string;
   cachePrefixPreserved: boolean;
@@ -154,6 +155,8 @@ export interface FileCheckpointRecord {
   createdAt: string;
   rolledBack: boolean;
 }
+
+export const ESTIMATED_TOKENS_PER_IMAGE = 1024;
 
 export function estimateTextTokens(text: string | undefined): number {
   if (!text) return 0;

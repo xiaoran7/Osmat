@@ -272,9 +272,9 @@ export interface OsmatProductStore {
   abortRun: () => Promise<void>;
   pendingApproval: PendingRuntimeApproval | null;
   resolvePendingApproval: (approved: boolean, allowInSession?: boolean) => Promise<void>;
-  retryLastTurn?: () => Promise<void>;
-  regenerateFromEntry?: (assistantEntryId: string) => Promise<void>;
-  editUserEntryAndRerun?: (userEntryId: string, nextText: string) => Promise<void>;
+  retryLastTurn?: () => Promise<boolean>;
+  regenerateFromEntry?: (assistantEntryId: string) => Promise<boolean>;
+  editUserEntryAndRerun?: (userEntryId: string, nextText: string) => Promise<boolean>;
 
   // Checkpoints
   checkpoints: FileCheckpointRecord[];

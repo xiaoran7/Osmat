@@ -26,6 +26,7 @@ import {
   canApplyTurnStart,
   canInterruptAfterStart,
   clearMatchingSessionDraft,
+  createUnknownOutcomeRetryCallbacks,
   createUnknownOutcomeRetryFences,
   executeUnknownOutcomeRetry,
   getOrCreateApprovalCmdId,
@@ -51,7 +52,7 @@ import { rememberSentImages } from './remotePromptImages';
 import type { createIdempotencyGuard } from '../utils/experienceContinuity';
 import type { createTimerBag } from './ephemeralStores';
 import {
-  interventionKey, questionAttemptKey, removeApprovalFromMap, removeQuestion, remoteUserKey,
+  applyBindingUpdatesToSessions, approvalAttemptKey, clearApprovalCommandAttempts, questionAttemptKey, rememberApprovalCommandAttempt, removeApproval, removeQuestion, remoteUserKey,
   transitionControlFsm,
   type AgentHubControlPhase,
   type GlobalRemoteApproval,
@@ -159,6 +160,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     retryingPromptIdsRef.current.clear();
     sendingPromptSessionsRef.current.clear();
     approvalCmdIdsRef.current.clear();
+    clearApprovalCommandAttempts();
     clearAllQuestionDrafts();
     if (candidateCmdIdsRef.current.size > 0) {
       sessionsRef.current = prunePendingCandidateSessions(sessionsRef.current, candidateCmdIdsRef.current);
@@ -399,15 +401,14 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     const { runnerId, hubSessionId } = activeSession;
     setControlPhase(p => transitionControlFsm(p, { type: mode === 'release' ? 'BEGIN_RELEASE' : 'BEGIN_ACQUIRE' }));
     try {
-      const confirmed = mode === 'release'
+      const { confirmedAt, ...confirmed } = mode === 'release'
         ? await releaseSessionControl(activeSession, signal, progress)
         : await takeOverIdleCodex(activeSession, signal, progress, activeRunner.localDirect);
       signal.throwIfAborted();
       if (epoch !== navigationEpochRef.current) return;
       const ownerId = confirmed.hubSessionId;
-      const observedAt = Date.now();
-      sessionsRef.current = applyConfirmedControlToSessions(sessionsRef.current, runnerId, confirmed, observedAt);
-      setSessions(prev => applyConfirmedControlToSessions(prev, runnerId, confirmed, observedAt));
+      sessionsRef.current = applyConfirmedControlToSessions(sessionsRef.current, runnerId, confirmed, confirmedAt);
+      setSessions(prev => applyConfirmedControlToSessions(prev, runnerId, confirmed, confirmedAt));
       if (ownerId !== hubSessionId) {
         // An idle sibling can already own this native thread. Keep cached transcript, unsent messages, drafts, and attachments.
         migrateRemoteHubIdentityState({ runnerId, fromHubSessionId: hubSessionId, toHubSessionId: ownerId, draftScope, flushDraft, migrateAttachments });
@@ -607,21 +608,16 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         const hostGen = resolveLiveRetryHostGeneration(
           found.runnerId, runners, activeRunner, activeSession.hostGeneration, found.retryCommand?.hostGeneration,
         );
-        const onAccepted = (turnId?: string) => {
-          if (!isConnectionCurrent()) return;
-          clearMatchingSessionDraft(buildSessionDraftScopeKey(found, draftScope), found.rawText ?? found.text);
-          if (found.acquireControl) {
-            if (canRefreshActiveHistory()) {
-              setControlPhase(p => p === 'interrupting' ? p : transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
-            }
-            setSessions(prev => applyAcceptedTurnStartToSessions(prev, found.runnerId, found.hubSessionId, hostGen, startedAt, turnId, canApplyTurnStart));
-          }
-          timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 600);
-        };
+        const { onResentAccepted, onReconciled } = createUnknownOutcomeRetryCallbacks({
+          prompt: found, draftScopeKey: buildSessionDraftScopeKey(found, draftScope), hostGen, startedAt, runners,
+          isConnectionCurrent, canRefreshActiveHistory, setSessions, setControlPhase,
+          applyBindingUpdates: applyBindingUpdatesToSessions, transitionControl: transitionControlFsm,
+          scheduleSnapshot: () => timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 600),
+        });
         const outcome = await executeUnknownOutcomeRetry({
           prompt: found, currentHostGeneration: hostGen, inFlightIds: retryingPromptIdsRef.current, setOptimisticPrompts,
           refreshActiveHistory, isConnectionCurrent, canRefreshActiveHistory, dispatchCommand: dispatch, onHaptic: triggerTactileFeedback,
-          onToast: (message) => onToastRef.current(message), onResentAccepted: onAccepted, onReconciled: onAccepted,
+          onToast: (message) => onToastRef.current(message), onResentAccepted, onReconciled,
         });
         if (outcome === 'reconciled' || outcome === 'resent_ok') return true;
         if (outcome === 'fallback' && isConnectionCurrent()) {
@@ -673,11 +669,12 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         void refreshSnapshot({ silent: true, forceHello: true });
         return false;
       }
-      const key = interventionKey(rid, approval.hubSessionId, approval.approvalId);
+      const key = approvalAttemptKey(rid, approval);
       const guardKey = `approval:${key}`;
       if (!idempotencyRef.current.tryAcquire(guardKey)) return false;
 
       const clientCmdId = getOrCreateApprovalCmdId(approvalCmdIdsRef.current, key, approved, makeClientCmdId);
+      rememberApprovalCommandAttempt(clientCmdId, { runnerId: rid, hubSessionId: approval.hubSessionId, approvalId: approval.approvalId, hostGeneration: hostGen, turnId: approval.turnId });
       setResolvingIds((prev) => new Set(prev).add(key));
       const epoch = activeConnectionEpochRef.current;
       let succeeded = false;
@@ -696,7 +693,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         succeeded = settled.succeeded;
         triggerTactileFeedback(settled.tactile);
         if (settled.removeApproval) {
-          setGlobalApprovals((prev) => removeApprovalFromMap(prev, key, rid, approval.hubSessionId, approval.turnId));
+          setGlobalApprovals((prev) => removeApproval(prev, rid, approval.approvalId, (a) => approvalAttemptKey(rid, a) === key));
         }
         if (settled.toast) onToastRef.current(settled.toast);
         return settled.outcome;
