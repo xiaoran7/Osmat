@@ -37,9 +37,9 @@ dialog::backdrop {
   -webkit-backdrop-filter: blur(3px);
 }
 dialog.v2-dialog {
-  width: min(640px, calc(100vw - 28px));
-  max-height: 85dvh;
-  margin: 7dvh auto auto;
+  width: min(640px, calc(100vw / var(--osmat-css-zoom, 1) - 28px));
+  max-height: calc(85dvh / var(--osmat-css-zoom, 1));
+  margin: calc(7dvh / var(--osmat-css-zoom, 1)) auto auto;
   padding: 0;
   border-radius: 18px;
   border: 1px solid var(--remote-line-strong);
@@ -52,9 +52,9 @@ dialog.v2-dialog[open] {
   display: flex;
   flex-direction: column;
 }
-dialog.v2-dialog.checkpoints-dialog { width: min(780px, calc(100vw - 28px)); }
-dialog.v2-dialog.cmdk-dialog { width: min(600px, calc(100vw - 24px)); max-height: min(540px, 82dvh); margin: 9dvh auto auto; }
-dialog.v2-dialog.shortcuts-dialog { width: min(620px, calc(100vw - 24px)); max-height: min(600px, 84dvh); margin: 8dvh auto auto; }
+dialog.v2-dialog.checkpoints-dialog { width: min(780px, calc(100vw / var(--osmat-css-zoom, 1) - 28px)); }
+dialog.v2-dialog.cmdk-dialog { width: min(600px, calc(100vw / var(--osmat-css-zoom, 1) - 24px)); max-height: min(540px, calc(82dvh / var(--osmat-css-zoom, 1))); margin: calc(9dvh / var(--osmat-css-zoom, 1)) auto auto; }
+dialog.v2-dialog.shortcuts-dialog { width: min(620px, calc(100vw / var(--osmat-css-zoom, 1) - 24px)); max-height: min(600px, calc(84dvh / var(--osmat-css-zoom, 1))); margin: calc(8dvh / var(--osmat-css-zoom, 1)) auto auto; }
 
 /* W3 Shared Subpage Chrome, Zero-Shift Tablist, Terminal Wells & Cards */
 .product-subpage { flex: 1 1 0%; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; padding: 24px 28px 44px; }
@@ -432,7 +432,7 @@ mark.chat-find-mark { background: rgba(246, 200, 95, 0.45); color: #3b2600; padd
 .product-toast-viewport {
   position: fixed; right: calc(18px + var(--safe-right)); top: calc(58px + var(--safe-top)); z-index: 2200;
   display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
-  max-width: min(360px, calc(100vw - 28px)); pointer-events: none;
+  max-width: min(360px, calc(100vw / var(--osmat-css-zoom, 1) - 28px)); pointer-events: none;
 }
 .product-toast {
   pointer-events: auto; display: inline-flex; align-items: center; gap: 10px; box-sizing: border-box; max-width: 100%; overflow: hidden;
@@ -457,7 +457,7 @@ mark.chat-find-mark { background: rgba(246, 200, 95, 0.45); color: #3b2600; padd
 
 /* Local Magpie & CCS Auto-Discovery Native Dialog & Settings Cards */
 dialog.local-int-dialog {
-  width: min(472px, calc(100vw - 28px)); padding: 20px 22px 18px;
+  width: min(472px, calc(100vw / var(--osmat-css-zoom, 1) - 28px)); padding: 20px 22px 18px;
   border-radius: 18px; border: 1px solid var(--remote-line-strong);
   background: var(--cds-surface-popover); color: var(--remote-ink);
   box-shadow: var(--cds-shadow-lg);
@@ -513,5 +513,5 @@ dialog.local-int-dialog::backdrop {
   .product-subpage { padding: 14px 14px 28px; }
   .capability-grid-3, .welcome-grid-4 { grid-template-columns: 1fr; }
   .session-more-btn { opacity: 1; }
-  dialog.v2-dialog { width: 100%; max-width: 100%; max-height: 90dvh; margin: auto 0 0; border-radius: 20px 20px 0 0; }
+  dialog.v2-dialog { width: 100%; max-width: 100%; max-height: calc(90dvh / var(--osmat-css-zoom, 1)); margin: auto 0 0; border-radius: 20px 20px 0 0; }
 }
