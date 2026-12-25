@@ -26,6 +26,8 @@ declare global {
 
 const INTERACTIVE_TOPBAR_SELECTOR =
   'button, select, input, textarea, a, summary, [role="button"], [role="tab"], [data-no-drag="true"]';
+const CAPTION_SUPPRESS_OVERLAY_SELECTOR =
+  'dialog[open], .ht-sheet-backdrop, .rd-overlay, .remote-drawer-backdrop.open';
 
 export type DesktopWindowThemeMode = 'light' | 'dark' | 'system';
 
@@ -153,7 +155,7 @@ export function resolveActiveCaptionPayload(
   topbarEl: HTMLElement | null,
 ): { barHeight: number; interactiveRects: CssRect[] } | null {
   if (typeof document === 'undefined') return null;
-  if (document.querySelector('dialog[open], .ht-sheet-backdrop, .rd-overlay')) {
+  if (document.querySelector(CAPTION_SUPPRESS_OVERLAY_SELECTOR)) {
     return { barHeight: 0, interactiveRects: [] };
   }
   const settingsOpen = document.querySelector<HTMLElement>('.settings-page:not(.is-cached-hidden)');
@@ -596,7 +598,7 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
     const pushCaptionRects = () => {
       const payload = resolveActiveCaptionPayload(topbarEl);
       if (!payload) return;
-      overlayActive = payload.barHeight === 0 && Boolean(document.querySelector('dialog[open], .ht-sheet-backdrop, .rd-overlay'));
+      overlayActive = payload.barHeight === 0 && Boolean(document.querySelector(CAPTION_SUPPRESS_OVERLAY_SELECTOR));
       const dpr = Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
         ? window.devicePixelRatio
         : 1;
@@ -669,7 +671,7 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
       scheduleSync();
     }, 80);
 
-    const OVERLAY_SELECTOR = 'dialog, .ht-sheet-backdrop, .rd-overlay, .ht-settings-header';
+    const OVERLAY_SELECTOR = 'dialog, .ht-sheet-backdrop, .rd-overlay, .remote-drawer-backdrop, .ht-settings-header';
     const hasOverlayNode = (list: NodeList): boolean => {
       for (let i = 0; i < list.length; i += 1) {
         const node = list[i];
@@ -679,6 +681,7 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
           el.tagName === 'DIALOG' ||
           el.classList.contains('ht-sheet-backdrop') ||
           el.classList.contains('rd-overlay') ||
+          el.classList.contains('remote-drawer-backdrop') ||
           el.classList.contains('settings-page') ||
           (el.firstElementChild && el.querySelector(OVERLAY_SELECTOR))
         ) {
@@ -698,7 +701,8 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
           if (
             rec.target.nodeType === 1 &&
             ((rec.target as HTMLElement).classList.contains('settings-page') ||
-              (rec.target as HTMLElement).classList.contains('remote-sidebar'))
+              (rec.target as HTMLElement).classList.contains('remote-sidebar') ||
+              (rec.target as HTMLElement).classList.contains('remote-drawer-backdrop'))
           ) {
             relevant = true;
             break;
