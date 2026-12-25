@@ -86,6 +86,7 @@ vi.mock('react', async () => {
 
 import { MessageActionRow } from '../src/components/TimelineMessageActions';
 import type { BranchSiblingInfo } from '../src/state/productSessionTree';
+import { DETAIL_CLICK_SELECTOR, shouldPauseFollowForClick } from '../src/utils/chatViewportStage';
 import {
   readMessageAnchor,
   readScrollPosition,
@@ -220,6 +221,55 @@ describe('@osmat/web branch switch fork anchoring', () => {
   afterEach(() => {
     activeHarness = null;
     resetScrollMapCacheForTest();
+  });
+
+  it('pauses live follow on inline .msg-branch-pager button clicks (including nested icons) without pausing inert pager text', () => {
+    interface MockNode {
+      tag: string;
+      classes?: string[];
+      parent?: MockNode;
+    }
+    const matchesSimple = (node: MockNode, simple: string): boolean => {
+      const m = /^([a-z]*)(\.[a-z0-9_-]+)?$/i.exec(simple.trim());
+      if (!m) return false;
+      const [, tag, cls] = m;
+      if (tag && node.tag !== tag.toLowerCase()) return false;
+      if (cls && !(node.classes ?? []).includes(cls.slice(1))) return false;
+      return true;
+    };
+    const matchesComplex = (node: MockNode, clause: string): boolean => {
+      const parts = clause.trim().split(/\s+/);
+      if (!matchesSimple(node, parts[parts.length - 1])) return false;
+      let cursor = node.parent;
+      for (let i = parts.length - 2; i >= 0; i--) {
+        while (cursor && !matchesSimple(cursor, parts[i])) cursor = cursor.parent;
+        if (!cursor) return false;
+        cursor = cursor.parent;
+      }
+      return true;
+    };
+    const makeEl = (node: MockNode): Pick<Element, 'closest'> => ({
+      closest(selector: string): Element | null {
+        const clauses = selector.split(',').map((s) => s.trim()).filter(Boolean);
+        let cursor: MockNode | undefined = node;
+        while (cursor) {
+          if (clauses.some((clause) => matchesComplex(cursor!, clause))) {
+            return cursor as unknown as Element;
+          }
+          cursor = cursor.parent;
+        }
+        return null;
+      },
+    });
+
+    const branchPager: MockNode = { tag: 'span', classes: ['msg-branch-pager', 'tabular'] };
+    const pagerBtn: MockNode = { tag: 'button', classes: ['msg-action-btn', 'is-icon-only'], parent: branchPager };
+
+    expect(DETAIL_CLICK_SELECTOR).toContain('.msg-branch-pager button');
+    expect(shouldPauseFollowForClick(makeEl(pagerBtn))).toBe(true);
+    expect(shouldPauseFollowForClick(makeEl({ tag: 'svg', parent: pagerBtn }))).toBe(true);
+    expect(shouldPauseFollowForClick(makeEl({ tag: 'span', classes: ['msg-branch-count'], parent: branchPager }))).toBe(false);
+    expect(shouldPauseFollowForClick(makeEl({ tag: 'button', classes: ['msg-action-btn'] }))).toBe(false);
   });
 
   it('pins the shared parent row across a 2-entry to 30-entry sibling branch switch and enables jump-to-latest hysteresis', () => {
