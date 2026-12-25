@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildDovetAgentToolsRuntime, composeExtraToolRuntimes } from '../src/dovet-agent-tools.js';
 import { DovetPluginStore, createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 
@@ -578,5 +578,133 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
 
     // Tokenless SSE stream returns 401
     expect((await fetch(`${url}/v1/plugins/dovet/stream`)).status).toBe(401);
+  });
+
+  it('guards Dovet SSE bridge against delayed close, late open, and stale messages from replaced sockets', async () => {
+    const sockets: Array<EventTarget & { closeCount: number; close(): void }> = [];
+    const origWs = globalThis.WebSocket;
+    class ControlledWebSocket extends EventTarget {
+      public closeCount = 0;
+      constructor(public readonly url: string) {
+        super();
+        sockets.push(this);
+      }
+      close(): void {
+        this.closeCount += 1;
+      }
+    }
+
+    const wsSrv = createOsmatServer({
+      port: 0,
+      dataDir: makeDir('osmat-dovet-stale-ws-data-'),
+      workspaceDir: makeDir('osmat-dovet-stale-ws-work-'),
+      skipAdbProbe: true,
+      dovetLocalConfigPaths: [],
+    });
+    servers.push(wsSrv);
+    const { port, url } = await wsSrv.start(0, '127.0.0.1');
+    await fetch(`${url}/v1/plugins/dovet/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ enabled: true, serverUrl: 'https://clip-r2.example.com', authCode: 'valid-code' }),
+    });
+
+    const flushIo = async (ticks = 6): Promise<void> => {
+      for (let i = 0; i < ticks; i += 1) {
+        await new Promise<void>((r) => setImmediate(r));
+      }
+    };
+
+    const openStream = () => {
+      const chunks: string[] = [];
+      let req!: ReturnType<typeof httpRequest>;
+      const connected = new Promise<void>((resolveReady, rejectReady) => {
+        req = httpRequest({ host: '127.0.0.1', port, method: 'GET', path: '/v1/plugins/dovet/stream' }, (res) => {
+          res.on('data', (c: Buffer) => chunks.push(c.toString('utf8')));
+          resolveReady();
+        });
+        req.on('error', rejectReady);
+        req.end();
+      });
+      return { connected, chunks, destroy: () => req.destroy() };
+    };
+
+    (globalThis as unknown as { WebSocket: unknown }).WebSocket = ControlledWebSocket;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      // Scenario 1: delayed close + late open on timed-out ws1 must not clear ws2 connectTimer or reset attempt
+      const stream1 = openStream();
+      await stream1.connected;
+      await flushIo();
+      expect(sockets).toHaveLength(1);
+      const ws1 = sockets[0]!;
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(ws1.closeCount).toBe(1);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(sockets).toHaveLength(2);
+      const ws2 = sockets[1]!;
+
+      ws1.dispatchEvent(new Event('close'));
+      ws1.dispatchEvent(new Event('open'));
+      await flushIo();
+      expect(ws1.closeCount).toBe(2);
+      expect(stream1.chunks.join('')).not.toContain('"type":"connected"');
+
+      // ws2 keeps its 15s connectTimer and attempt backoff (3s, not reset to 1.5s)
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(ws2.closeCount).toBe(1);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(sockets).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(sockets).toHaveLength(3);
+      stream1.destroy();
+      await flushIo();
+
+      // Scenario 2: stale receive + stale forbidden on timed-out ws1 must not emit SSE events or poison auth,
+      // and active ws2 still opens and delivers live messages
+      sockets.length = 0;
+      const stream2 = openStream();
+      await stream2.connected;
+      await flushIo();
+      expect(sockets).toHaveLength(1);
+      const staleWs = sockets[0]!;
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(sockets).toHaveLength(2);
+      const activeWs = sockets[1]!;
+
+      staleWs.dispatchEvent(
+        new MessageEvent('message', {
+          data: JSON.stringify({ event: 'receive', data: { id: 101, room: 'default', type: 'text', content: 'stale-payload' } }),
+        }),
+      );
+      staleWs.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ event: 'forbidden' }) }));
+      await flushIo();
+
+      const beforeLive = stream2.chunks.join('');
+      expect(beforeLive).not.toContain('stale-payload');
+      expect(beforeLive).not.toContain('Dovet 实时通道鉴权失败');
+
+      activeWs.dispatchEvent(new Event('open'));
+      activeWs.dispatchEvent(
+        new MessageEvent('message', {
+          data: JSON.stringify({ event: 'receive', data: { id: 202, room: 'default', type: 'text', content: 'live-payload' } }),
+        }),
+      );
+      await flushIo();
+
+      const afterLive = stream2.chunks.join('');
+      expect(afterLive).toContain('"type":"connected","mode":"ws"');
+      expect(afterLive).toContain('live-payload');
+      expect(afterLive).not.toContain('stale-payload');
+      expect(afterLive).not.toContain('Dovet 实时通道鉴权失败');
+      stream2.destroy();
+      await flushIo();
+    } finally {
+      vi.useRealTimers();
+      (globalThis as unknown as { WebSocket: unknown }).WebSocket = origWs;
+    }
   });
 });
