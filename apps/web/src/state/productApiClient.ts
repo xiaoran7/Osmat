@@ -2,7 +2,7 @@
  * Osmat v2.1.1 Dual-Backend Product & Embedded AgentHub API Client (Zero Hardcoded Catalogs or Mock Paths).
  * Author: Tanner
  */
-import { classifyMagpieModel, type RawMagpieModel } from '@osmat/plugins';
+import { classifyMagpieModel, resolveModelListUrl, type RawMagpieModel } from '@osmat/plugins';
 import type {
   CompiledSystemPrompt, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
   FileCheckpointRecord, HarnessMode, MemoryMutationResult, MemoryTargetFile,
@@ -13,6 +13,7 @@ import type {
 import type {
   ConnectionRuntimeMode, OsmatHomeMetadata, ProductSettingsPatch, ProductSettingsState, ShizukuControlAction, TermuxControlAction,
 } from '../types/product';
+import { mergeLocalProfilesPatch, syncLegacySingleEndpointIntoLocalProfiles } from './modelProviderProfiles';
 import {
   LS_PRODUCT_KEYS, type AndroidSessionOverlay, type ProductBootstrapPayload, type ProductTerminalExecParams,
   buildAndroidConfigUpdatePayload, buildAndroidHostCapabilities, bumpBootstrapSwrScopeEpoch,
@@ -149,11 +150,11 @@ async function probeDirectModelsIfConfigured(
     const parsed = probed.ok ? parseAndroidProbedModels(probed.data) : [];
     if (parsed.length > 0) return parsed;
   }
-  const base = settings.upstreamBaseUrl.trim().replace(/\/+$/, '').replace(/\/v1$/i, '');
+  const base = settings.upstreamBaseUrl.trim();
   if (!base) return [];
   const headers: Record<string, string> = { 'X-Magpie-Prices': '1', 'X-Magpie-Drawers': '1' };
   if (settings.upstreamApiKey.trim()) headers.Authorization = `Bearer ${settings.upstreamApiKey.trim()}`;
-  const res = await fetchJson(`${base}/v1/models`, { headers }, 3_500);
+  const res = await fetchJson(resolveModelListUrl(base), { headers }, 3_500);
   if (res.ok && Array.isArray(res.data?.data)) {
     return (res.data.data as RawMagpieModel[])
       .filter((m) => m && typeof m.id === 'string' && m.id.trim())
@@ -388,9 +389,41 @@ export async function updateProductSettings(
 ): Promise<{ ok: boolean; settings: ProductSettingsState; error?: string }> {
   const base = currentSettings ?? normalizeProductSettings(null);
   const { clearUpstreamApiKey, clearAgentHubToken, clearAgentHubCookie, ...restPatch } = patch;
+  const hasProfileUpdate =
+    Array.isArray(restPatch.modelProfiles) || typeof restPatch.activeModelProfileId === 'string';
+  const hasLegacyEndpointUpdate =
+    !hasProfileUpdate &&
+    (typeof restPatch.upstreamBaseUrl === 'string' ||
+      typeof restPatch.upstreamApiKey === 'string' ||
+      typeof restPatch.defaultModelId === 'string' ||
+      clearUpstreamApiKey === true);
+  const profileMerge = hasProfileUpdate
+    ? mergeLocalProfilesPatch(base.modelProfiles, restPatch.modelProfiles, restPatch.activeModelProfileId ?? base.activeModelProfileId)
+    : null;
+  const legacySync = hasLegacyEndpointUpdate
+    ? syncLegacySingleEndpointIntoLocalProfiles(base, {
+        upstreamBaseUrl: restPatch.upstreamBaseUrl,
+        upstreamApiKey: restPatch.upstreamApiKey,
+        clearUpstreamApiKey,
+        defaultModelId: restPatch.defaultModelId,
+      })
+    : null;
   const nextLocal = normalizeProductSettings({
     ...base,
     ...restPatch,
+    ...(profileMerge
+      ? {
+          modelProfiles: profileMerge.modelProfiles,
+          activeModelProfileId: profileMerge.activeModelProfileId,
+          upstreamBaseUrl: profileMerge.activeProfile?.baseUrl ?? '',
+          upstreamApiKey: profileMerge.activeProfile?.apiKey ?? '',
+          hasUpstreamApiKey: profileMerge.activeProfile?.hasApiKey ?? false,
+          upstreamApiKeyMasked: profileMerge.activeProfile?.apiKeyMasked ?? '',
+          defaultModelId: profileMerge.activeProfile?.defaultModelId ?? '',
+        }
+      : legacySync
+        ? legacySync
+        : {}),
     ...(clearUpstreamApiKey ? { upstreamApiKey: '', hasUpstreamApiKey: false, upstreamApiKeyMasked: '' } : {}),
     ...(clearAgentHubToken || clearAgentHubCookie ? { agentHubToken: '', hasAgentHubAuth: false, agentHubTokenMasked: '', agentHubAuthFingerprint: '' } : {}),
   });
@@ -423,7 +456,16 @@ export async function updateProductSettings(
     const res = await fetchJson(resolveHubApiUrl('/v1/config'), jsonPost('POST', buildAndroidConfigUpdatePayload(patch, nextLocal)));
     if (res.ok && res.data) {
       const cfgObj = (res.data.config as Record<string, unknown> | undefined) ?? res.data;
-      const synced = normalizeProductSettings({ ...nextLocal, ...cfgObj, upstreamApiKey: '', agentHubToken: '' });
+      const synced = normalizeProductSettings({
+        ...nextLocal,
+        ...cfgObj,
+        ...(typeof cfgObj.apiBaseUrl === 'string' ? { upstreamBaseUrl: cfgObj.apiBaseUrl } : {}),
+        ...(typeof cfgObj.hasApiKey === 'boolean' ? { hasUpstreamApiKey: cfgObj.hasApiKey } : {}),
+        ...(typeof cfgObj.apiKeyMasked === 'string' ? { upstreamApiKeyMasked: cfgObj.apiKeyMasked } : {}),
+        ...(typeof cfgObj.defaultModel === 'string' ? { defaultModelId: cfgObj.defaultModel } : {}),
+        upstreamApiKey: '',
+        agentHubToken: '',
+      });
       writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(synced));
       return { ok: true, settings: synced };
     }

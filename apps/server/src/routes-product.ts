@@ -24,6 +24,8 @@ import type { FcmPushService } from './fcm-push.js';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { invalidateMagpieDashboardCache } from './routes-magpie-plugin.js';
 import { maskSecretKey, type ProductSettings, type ProductStore } from './product-store.js';
+import { MAX_PROFILES, parseModelProfilesPatchFromBody } from './model-provider-profiles.js';
+import { handleModelProbeRoute } from './routes-product-models.js';
 import { handleWorkspaceDreams } from './routes-workspace-dreams.js';
 import { handleProductSkillsRoute } from './routes-skills.js';
 import { openOsmatHomeInExplorer, resolveDefaultOsmatHomeDir } from './osmat-home.js';
@@ -259,82 +261,7 @@ export async function handleOsmatProductRoute(
   if (await handleNotificationsRoute(req, res, pathname, method, options.fcmPush)) return true;
 
   if (method === 'POST' && pathname === '/v1/models/probe') {
-    const body = await readJsonBody(req);
-    const saved = productStore.getSettings();
-    const overrideBase =
-      typeof body.baseUrl === 'string' && body.baseUrl.trim()
-        ? body.baseUrl.trim()
-        : typeof body.apiBaseUrl === 'string' && body.apiBaseUrl.trim()
-          ? body.apiBaseUrl.trim()
-          : '';
-    const effectiveBase = overrideBase || saved.upstreamBaseUrl || options.magpieUrl || '';
-    if (!effectiveBase.trim()) {
-      sendJson(res, 400, {
-        ok: false,
-        connected: false,
-        models: [],
-        count: 0,
-        error: 'MODEL_ENDPOINT_NOT_CONFIGURED',
-        message: '请先填写模型接口地址后再拉取模型列表。',
-      });
-      return true;
-    }
-    const savedPrimaryBase = saved.upstreamBaseUrl || options.magpieUrl;
-    const sameOriginWithPrimary = !overrideBase || hasSameUrlOrigin(effectiveBase, savedPrimaryBase);
-    const clearApiKey = body.clearApiKey === true || body.clearUpstreamApiKey === true;
-    const rawBodyKey =
-      typeof body.apiKey === 'string'
-        ? body.apiKey.trim()
-        : typeof body.upstreamApiKey === 'string'
-          ? body.upstreamApiKey.trim()
-          : '';
-    const hasExplicitKey =
-      rawBodyKey.length > 0 && !isMaskedApiKeyPlaceholder(rawBodyKey, maskSecretKey(saved.upstreamApiKey));
-
-    const effMagpie = options.magpiePluginStore?.getRawConfig().enabled
-      ? options.magpiePluginStore.resolveEffectiveConnection()
-      : undefined;
-    const sameOriginWithPlugin = Boolean(effMagpie?.baseUrl && hasSameUrlOrigin(effectiveBase, effMagpie.baseUrl));
-    const effectiveKey = hasExplicitKey
-      ? rawBodyKey
-      : clearApiKey
-        ? ''
-        : sameOriginWithPrimary && saved.upstreamApiKey
-          ? saved.upstreamApiKey
-          : sameOriginWithPlugin && effMagpie?.apiKey
-            ? effMagpie.apiKey
-            : '';
-
-    let extraHeaders: Record<string, string> | undefined;
-    if (
-      sameOriginWithPlugin &&
-      effectiveBase.toLowerCase().startsWith('https://') &&
-      effMagpie?.cfClientId &&
-      effMagpie?.cfClientSecret
-    ) {
-      extraHeaders = {
-        'CF-Access-Client-Id': effMagpie.cfClientId,
-        'CF-Access-Client-Secret': effMagpie.cfClientSecret,
-      };
-    }
-
-    const discovery = await discoverMagpieModelsReadOnly(store, effectiveBase, effectiveKey, options.fetchImpl, {
-      useCache: false,
-      timeoutMs: 8_000,
-      extraHeaders,
-      omitDefaultPlaceholderKey: true,
-    });
-    const status = discovery.connected ? 200 : discovery.invalidEndpoint ? 400 : 502;
-    sendJson(res, status, {
-      ok: discovery.connected,
-      connected: discovery.connected,
-      endpoint: discovery.endpoint,
-      models: discovery.models,
-      count: discovery.models.length,
-      message: discovery.note,
-      ...(discovery.errorCode ? { error: discovery.errorCode } : {}),
-      ...(discovery.upstreamStatus !== undefined ? { upstreamStatus: discovery.upstreamStatus } : {}),
-    });
+    await handleModelProbeRoute(req, res, store, options);
     return true;
   }
 
@@ -375,7 +302,16 @@ export async function handleOsmatProductRoute(
       rawHubCfSecret && !isMaskedApiKeyPlaceholder(rawHubCfSecret, maskSecretKey(current.agentHubCfClientSecret))
         ? rawHubCfSecret
         : '';
-    const patch: Partial<ProductSettings> = {
+    const profilesPatch = parseModelProfilesPatchFromBody(body);
+    if ((profilesPatch.modelProfiles?.length ?? 0) > MAX_PROFILES) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'too_many_model_profiles',
+        message: `最多保存 ${MAX_PROFILES} 个模型服务商配置，请先删除不用的配置`,
+      });
+      return true;
+    }
+    const patch: Partial<ProductSettings> & { modelProfilePatches?: ReturnType<typeof parseModelProfilesPatchFromBody>['modelProfiles'] } = {
       ...(typeof body.startInstruction === 'string' ? { startInstruction: body.startInstruction } : {}),
       ...(typeof body.defaultModelId === 'string' ? { defaultModelId: body.defaultModelId } : {}),
       ...(typeof body.defaultHarnessMode === 'string' ? { defaultHarnessMode: body.defaultHarnessMode as HarnessMode } : {}),
@@ -386,6 +322,8 @@ export async function handleOsmatProductRoute(
           ? { upstreamBaseUrl: body.apiBaseUrl }
           : {}),
       ...(clearKey ? { upstreamApiKey: '' } : nextUpstreamKey ? { upstreamApiKey: nextUpstreamKey } : {}),
+      ...(profilesPatch.modelProfiles !== undefined ? { modelProfilePatches: profilesPatch.modelProfiles } : {}),
+      ...(profilesPatch.activeModelProfileId !== undefined ? { activeModelProfileId: profilesPatch.activeModelProfileId } : {}),
       ...(typeof body.agentHubBaseUrl === 'string' ? { agentHubBaseUrl: body.agentHubBaseUrl } : {}),
       ...(clearHubToken ? { agentHubToken: '' } : nextHubToken ? { agentHubToken: nextHubToken } : {}),
       ...(clearHubCookie ? { agentHubCookie: '' } : nextHubCookie ? { agentHubCookie: nextHubCookie } : {}),

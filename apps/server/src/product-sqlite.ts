@@ -12,8 +12,10 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { deriveBranchPreview, type FileCheckpointRecord, type PersistentChatSession, type SessionTreeEntry, type TodoChecklistItem } from '@osmat/protocol';
 import {
+  beginCorruptSqliteQuarantine,
   buildFtsMatchQuery,
   cleanupLegacySessionsFile,
+  clearSqliteRecoveryPendingIfConfirmed,
   decodeBlob,
   encodeActiveLeafId,
   encodeAllowedTools,
@@ -21,9 +23,13 @@ import {
   escapeLikePattern,
   extractEntryContent,
   extractRawSnippet,
+  hasPendingSqliteRecovery,
   initProductSqliteSchema,
   inspectLegacyJsonFiles,
+  isCorruptSqliteError,
+  LEGACY_JSON_SKIPPED,
   loadLegacyJsonMigrationData,
+  quarantineCorruptSqliteFiles,
   requiresLikeFallback,
   rowToCheckpointMeta,
   rowToSessionMeta,
@@ -35,7 +41,7 @@ import {
   type SqliteStatementLike,
 } from './product-sqlite-schema.js';
 
-export { tryLoadNodeSqlite, type SessionSearchHit, type SessionSummaryRow };
+export { isCorruptSqliteError, quarantineCorruptSqliteFiles, tryLoadNodeSqlite, type SessionSearchHit, type SessionSummaryRow };
 
 const SQLITE_BUSY_CODE = 5;
 const SQLITE_LOCKED_CODE = 6;
@@ -103,7 +109,7 @@ function sanitizeErrorMessage(err: unknown): string {
 
 export class ProductSqliteEngine {
   readonly dbPath: string;
-  private db: SqliteDatabaseLike;
+  private db!: SqliteDatabaseLike;
   private closed = false;
   private ftsMode: 'trigram' | 'unicode61' | 'none' = 'none';
 
@@ -148,26 +154,40 @@ export class ProductSqliteEngine {
   private readonly debounceMs: number;
   private transientRetryCount = 0;
 
-  constructor(readonly dataDir: string, options?: { debounceMs?: number; maxCheckpoints?: number }) {
+  constructor(readonly dataDir: string, options?: { debounceMs?: number; maxCheckpoints?: number; skipLegacyMigration?: boolean }) {
     const sqlite = tryLoadNodeSqlite();
     if (!sqlite) throw new Error('node:sqlite is unavailable in this Node.js runtime');
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     this.dbPath = join(dataDir, 'osmat-product.db');
     this.debounceMs = Math.max(0, options?.debounceMs ?? 15);
-    this.db = new sqlite.DatabaseSync(this.dbPath);
-    try {
-      chmodSync(this.dbPath, 0o600);
-    } catch { /* ignore on platforms without POSIX chmod */ }
-    try {
-      this.initSchema();
-      this.prepareStatements();
-      this.migrateLegacyJsonIfNeeded(options?.maxCheckpoints ?? 100);
-    } catch (err) {
-      this.closed = true;
+    const maxCheckpoints = options?.maxCheckpoints ?? 100;
+    let recoveryPending = hasPendingSqliteRecovery(this.dbPath);
+    let skipLegacyMigration = options?.skipLegacyMigration === true || recoveryPending;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        this.db.close();
-      } catch { /* ignore */ }
-      throw err;
+        this.db = new sqlite.DatabaseSync(this.dbPath);
+        try {
+          chmodSync(this.dbPath, 0o600);
+        } catch { /* ignore on platforms without POSIX chmod */ }
+        this.initSchema();
+        this.prepareStatements();
+        this.migrateLegacyJsonIfNeeded(maxCheckpoints, skipLegacyMigration);
+        if (recoveryPending) clearSqliteRecoveryPendingIfConfirmed(this.dbPath, this.db, this.stGetKv);
+        return;
+      } catch (err) {
+        if (attempt === 0 && isCorruptSqliteError(err)) {
+          const { backupPath } = beginCorruptSqliteQuarantine(this.dbPath, () => this.closeWithoutCheckpoint());
+          this.closed = false;
+          console.error(
+            `[ProductSqliteEngine] Quarantined corrupt SQLite database to "${backupPath}" (${sanitizeErrorMessage(err)}); initializing clean database (skipping legacy JSON auto-import).`,
+          );
+          recoveryPending = true;
+          skipLegacyMigration = true;
+          continue;
+        }
+        this.closeWithoutCheckpoint();
+        throw err;
+      }
     }
   }
 
@@ -281,10 +301,15 @@ export class ProductSqliteEngine {
     this.stSetKv = this.db.prepare(`INSERT OR REPLACE INTO kv_store (k, v) VALUES (?, ?)`);
   }
 
-  private migrateLegacyJsonIfNeeded(maxCheckpoints: number): void {
+  private migrateLegacyJsonIfNeeded(maxCheckpoints: number, skipLegacyMigration = false): void {
     const migrated = this.stGetKv.get('legacy_json_migrated');
     if (migrated) {
-      cleanupLegacySessionsFile(this.dataDir);
+      if (migrated.v !== LEGACY_JSON_SKIPPED) cleanupLegacySessionsFile(this.dataDir);
+      return;
+    }
+    if (skipLegacyMigration) {
+      // The legacy files may never have been imported, so later boots must not delete them.
+      this.stSetKv.run('legacy_json_migrated', LEGACY_JSON_SKIPPED);
       return;
     }
     const { hasAnyLegacy } = inspectLegacyJsonFiles(this.dataDir);
@@ -754,6 +779,14 @@ export class ProductSqliteEngine {
     try {
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
     } catch { /* ignore */ }
+    try {
+      this.db.close();
+    } catch { /* ignore */ }
+  }
+
+  /** Releases the handle without flushing or checkpointing, so a quarantined WAL keeps its original bytes. */
+  closeWithoutCheckpoint(): void {
+    this.closed = true;
     try {
       this.db.close();
     } catch { /* ignore */ }

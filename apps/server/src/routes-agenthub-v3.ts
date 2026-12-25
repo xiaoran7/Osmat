@@ -73,7 +73,7 @@ async function resolveLiveOsmatModels(ctx: AgentHubRouteContext): Promise<Array<
       settings.upstreamBaseUrl.trim() && hasSameUrlOrigin(endpointBase, settings.upstreamBaseUrl),
     );
     const apiKey = (sameOriginWithSaved ? settings.upstreamApiKey : '') || 'magpie-osmat';
-    const discovered = await discoverMagpieModelsReadOnly(ctx.store, endpointBase, apiKey, ctx.fetchImpl);
+    const discovered = await discoverMagpieModelsReadOnly(ctx.store, baseRaw, apiKey, ctx.fetchImpl);
     if (!discovered.fallbackUsed && discovered.models.length > 0) {
       return discovered.models.map((m) => ({
         id: m.id,
