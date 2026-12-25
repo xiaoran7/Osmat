@@ -3,7 +3,7 @@
  * Verifies `/v1/desktop/system-status`, `.wasm` MIME type, and zero secret/PIN leakage from OpenUU config files.
  * Author: Tanner
  */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -12,10 +12,14 @@ import {
   probeOpenUuConfigMetadata,
   type OsmatServerHandle,
 } from '../src/index.js';
+import { sanitizeRemoteControlUrl } from '../src/cross-device-bridge.js';
 import { DesktopNativeBridge } from '../src/desktop-bridge.js';
 import {
   DEFAULT_TELEMETRY_STALE_AFTER_MS,
   DesktopSystemTelemetryService,
+  isBlockedOpenuuRelayHost,
+  normalizeHttpUrl,
+  sampleLinuxPower,
   sampleNodeCpuUsagePct,
   sampleNodeDisk,
 } from '../src/desktop-system-telemetry.js';
@@ -364,6 +368,292 @@ describe('@osmat/server /v1/desktop/system-status & OpenUU non-secret discovery'
       expect(cached.sampledAt).toBe(forced1.sampledAt);
     } finally {
       globalThis.setTimeout = origSetTimeout;
+    }
+  });
+
+  it('returns null for cpu.logicalCores when os.cpus() is empty or win-driver omits/invalidates core count', async () => {
+    const svc = new DesktopSystemTelemetryService({
+      serverVersion: '2.10.9',
+      probes: {
+        cpus: () => [],
+        totalmem: () => 8 * 1024 ** 3,
+        freemem: () => 4 * 1024 ** 3,
+        statfsSync: () => ({ type: 0, bsize: 4096, blocks: 1000, bfree: 500, bavail: 500, files: 0, ffree: 0 }),
+      },
+    });
+    const nodeSnap = await svc.getSnapshot(true);
+    expect(nodeSnap.cpu.logicalCores).toBeNull();
+
+    const dir = makeDir('osmat-driver-null-cores-');
+    const fakeBin = join(dir, 'osmat-win-driver.exe');
+    writeFileSync(fakeBin, 'stub', 'utf8');
+    for (const rawCores of [undefined, null, 0, -4, 'bad']) {
+      const bridge = new DesktopNativeBridge({
+        driverBinPath: fakeBin,
+        runnerOverride: async () => ({
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            ok: true,
+            source: 'osmat-win-driver',
+            hostname: 'WIN-NULL-CORES',
+            osName: 'Windows',
+            osVersion: '10.0.26100',
+            arch: 'x86_64',
+            activityState: 'active',
+            idleSeconds: 0,
+            power: { source: 'ac', batteryPct: null, charging: null },
+            cpu: { model: 'Ryzen 9', ...(rawCores !== undefined ? { logicalCores: rawCores } : {}), usagePct: 10 },
+            memory: { totalBytes: 16 * 1024 ** 3, availableBytes: 8 * 1024 ** 3, usedBytes: 8 * 1024 ** 3, usedPct: 50 },
+            disk: { mount: 'C:\\', totalBytes: 500 * 1024 ** 3, freeBytes: 250 * 1024 ** 3, usedBytes: 250 * 1024 ** 3, usedPct: 50 },
+            version: { component: 'osmat-desktop', currentVersion: '2.10.9' },
+            remoteDesktop: { openuu: { installed: false, running: false, serviceInstalled: false }, sunshineDetected: false, rdpEnabled: false },
+            sampledAt: '2026-12-24T10:00:00Z',
+          }),
+        }),
+      });
+      const driverSnap = await bridge.systemStatus();
+      expect(driverSnap).not.toBeNull();
+      expect(driverSnap?.cpu.logicalCores).toBeNull();
+    }
+  });
+
+  it('blocks trailing-dot, multi-dot, and dot-only public relay hosts across normalizeHttpUrl and sanitizeRemoteControlUrl', () => {
+    const blockedUrls = [
+      'https://relay.1kb.ren./',
+      'https://sub.openuu.org./',
+      'https://relay.1kb.ren../',
+      'HTTPS://RELAY.1KB.REN./relay',
+      'https://./',
+    ];
+    for (const url of blockedUrls) {
+      expect(normalizeHttpUrl(url)).toBeNull();
+      expect(sanitizeRemoteControlUrl(url, 'relay', 'public').normalized).toBe('');
+      expect(sanitizeRemoteControlUrl(url, 'coord').normalized).toBe('');
+    }
+    expect(isBlockedOpenuuRelayHost('relay.1kb.ren.')).toBe(true);
+    expect(isBlockedOpenuuRelayHost('sub.openuu.org..')).toBe(true);
+    expect(isBlockedOpenuuRelayHost('...')).toBe(true);
+    expect(isBlockedOpenuuRelayHost('')).toBe(true);
+    expect(isBlockedOpenuuRelayHost('coord.example.com')).toBe(false);
+
+    // Valid private, Tailnet, and self-hosted coord/relay URLs remain accepted.
+    expect(normalizeHttpUrl('https://coord.example.com/')).toBe('https://coord.example.com');
+    expect(normalizeHttpUrl('http://100.64.1.2:8787/')).toBe('http://100.64.1.2:8787');
+    expect(sanitizeRemoteControlUrl('http://100.64.1.2:8787/', 'coord', 'tailnet')).toEqual({
+      isTailnet: true,
+      normalized: 'http://100.64.1.2:8787',
+    });
+    expect(sanitizeRemoteControlUrl('https://host.tailnet.ts.net/', 'relay', 'tailnet')).toEqual({
+      isTailnet: true,
+      normalized: 'https://host.tailnet.ts.net',
+    });
+    expect(sanitizeRemoteControlUrl('wss://relay.internal.example:8443/', 'relay', 'public')).toEqual({
+      isTailnet: false,
+      normalized: 'wss://relay.internal.example:8443',
+    });
+  });
+
+  it('DesktopNativeBridge.systemStatus rejects trailing-dot relay URLs, negative idleSeconds, and out-of-range batteryPct to null', async () => {
+    const dir = makeDir('osmat-driver-bounds-');
+    const fakeBin = join(dir, 'osmat-win-driver.exe');
+    writeFileSync(fakeBin, 'stub', 'utf8');
+    const runWith = async (overrides: Record<string, unknown>) => {
+      const bridge = new DesktopNativeBridge({
+        driverBinPath: fakeBin,
+        runnerOverride: async () => ({
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            ok: true,
+            source: 'osmat-win-driver',
+            hostname: 'WIN-WORKSTATION',
+            osName: 'Windows',
+            osVersion: '10.0.26100',
+            arch: 'x86_64',
+            activityState: 'active',
+            idleSeconds: 0,
+            power: { source: 'battery', batteryPct: 85, charging: false },
+            cpu: { model: 'Ryzen 9', logicalCores: 16, usagePct: 120 },
+            memory: { totalBytes: 34359738368, availableBytes: 17179869184, usedBytes: 17179869184, usedPct: 50 },
+            disk: { mount: 'C:\\', totalBytes: 1000000000, freeBytes: 500000000, usedBytes: 500000000, usedPct: 50 },
+            version: { component: 'osmat-desktop', currentVersion: '2.10.9' },
+            remoteDesktop: {
+              openuu: {
+                installed: true,
+                running: true,
+                serviceInstalled: true,
+                deviceCode: '112233445',
+                coordUrl: 'https://relay.1kb.ren./',
+                relayUrl: 'https://sub.openuu.org../',
+              },
+              sunshineDetected: false,
+              rdpEnabled: false,
+            },
+            sampledAt: '2026-12-24T08:00:00Z',
+            ...overrides,
+          }),
+        }),
+      });
+      return bridge.systemStatus();
+    };
+
+    const invalidSnap = await runWith({
+      idleSeconds: -5,
+      power: { source: 'battery', batteryPct: 255, charging: false },
+    });
+    expect(invalidSnap?.idleSeconds).toBeNull();
+    expect(invalidSnap?.power.batteryPct).toBeNull();
+    expect(invalidSnap?.cpu.usagePct).toBe(100);
+    expect(invalidSnap?.remoteDesktop?.openuu?.coordUrl).toBeNull();
+    expect(invalidSnap?.remoteDesktop?.openuu?.relayUrl).toBeNull();
+
+    const negBatterySnap = await runWith({
+      power: { source: 'battery', batteryPct: -1, charging: false },
+    });
+    expect(negBatterySnap?.power.batteryPct).toBeNull();
+
+    const validBoundarySnap = await runWith({
+      idleSeconds: 0,
+      power: { source: 'battery', batteryPct: 100, charging: true },
+      remoteDesktop: {
+        openuu: {
+          installed: true,
+          running: true,
+          serviceInstalled: true,
+          deviceCode: '112233445',
+          coordUrl: 'https://coord.example.com/',
+          relayUrl: 'http://100.64.0.42:3340/',
+        },
+        sunshineDetected: false,
+        rdpEnabled: false,
+      },
+    });
+    expect(validBoundarySnap?.idleSeconds).toBe(0);
+    expect(validBoundarySnap?.power.batteryPct).toBe(100);
+    expect(validBoundarySnap?.remoteDesktop?.openuu?.coordUrl).toBe('https://coord.example.com');
+    expect(validBoundarySnap?.remoteDesktop?.openuu?.relayUrl).toBe('http://100.64.0.42:3340');
+  });
+
+  it('sampleNodeDisk reports 0 free bytes and 100% used when bavail is 0 despite positive bfree, while preserving nullish fallback', () => {
+    const fullDisk = sampleNodeDisk(
+      () => ({ type: 0, bsize: 4096, blocks: 1_000_000, bfree: 50_000, bavail: 0, files: 0, ffree: 0 }),
+    );
+    expect(fullDisk.totalBytes).toBe(4_096_000_000);
+    expect(fullDisk.freeBytes).toBe(0);
+    expect(fullDisk.usedBytes).toBe(4_096_000_000);
+    expect(fullDisk.usedPct).toBe(100);
+
+    const fallbackDisk = sampleNodeDisk(
+      () =>
+        ({
+          type: 0,
+          bsize: 4096,
+          blocks: 1_000_000,
+          bfree: 50_000,
+          bavail: undefined as unknown as number,
+          files: 0,
+          ffree: 0,
+        }),
+    );
+    expect(fallbackDisk.freeBytes).toBe(204_800_000);
+    expect(fallbackDisk.usedPct).toBe(95);
+  });
+
+  it('sampleLinuxPower and DesktopSystemTelemetryService ignore scope=Device peripherals and OR multiple Mains supplies', async () => {
+    const writeSupply = (root: string, name: string, files: Record<string, string>) => {
+      const dir = join(root, name);
+      mkdirSync(dir, { recursive: true });
+      for (const [k, v] of Object.entries(files)) {
+        writeFileSync(join(dir, k), v, 'utf8');
+      }
+    };
+
+    const peripheralOnlyDir = makeDir('osmat-power-device-only-');
+    writeSupply(peripheralOnlyDir, 'hidpp_battery_0', {
+      type: 'Battery\n',
+      scope: 'Device\n',
+      capacity: '20\n',
+      status: 'Discharging\n',
+    });
+
+    const multiSupplyDir = makeDir('osmat-power-multi-');
+    // AC0 omits scope file (common for Linux host AC supplies) and is online; AC1 is offline.
+    writeSupply(multiSupplyDir, 'AC0', { type: 'Mains\n', online: '1\n' });
+    writeSupply(multiSupplyDir, 'AC1', { type: 'Mains\n', scope: 'System\n', online: '0\n' });
+    writeSupply(multiSupplyDir, 'BAT0', {
+      type: 'Battery\n',
+      scope: 'System\n',
+      capacity: '85\n',
+      status: 'Charging\n',
+    });
+    writeSupply(multiSupplyDir, 'hidpp_battery_0', {
+      type: 'Battery\n',
+      scope: 'Device\n',
+      capacity: '20\n',
+      status: 'Discharging\n',
+    });
+
+    const origPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    try {
+      expect(sampleLinuxPower(peripheralOnlyDir)).toEqual({
+        source: 'unknown',
+        batteryPct: null,
+        charging: null,
+      });
+
+      expect(sampleLinuxPower(multiSupplyDir)).toEqual({
+        source: 'ac',
+        batteryPct: 85,
+        charging: true,
+      });
+
+      const frozenCpu = [{ model: 'Linux CPU', speed: 3000, times: { user: 100, nice: 0, sys: 50, idle: 850, irq: 0 } }];
+      const svcDeviceOnly = new DesktopSystemTelemetryService({
+        serverVersion: '2.10.9',
+        probes: {
+          cpus: () => frozenCpu,
+          totalmem: () => 8 * 1024 ** 3,
+          freemem: () => 4 * 1024 ** 3,
+          statfsSync: () => ({ type: 0, bsize: 4096, blocks: 1_000_000, bfree: 50_000, bavail: 0, files: 0, ffree: 0 }),
+          powerSupplyDir: peripheralOnlyDir,
+        },
+      });
+      const deviceOnlySnap = await svcDeviceOnly.getSnapshot(true);
+      expect(deviceOnlySnap.disk.freeBytes).toBe(0);
+      expect(deviceOnlySnap.disk.usedPct).toBe(100);
+      expect(deviceOnlySnap.power).toEqual({
+        source: 'unknown',
+        batteryPct: null,
+        charging: null,
+      });
+
+      const svcMulti = new DesktopSystemTelemetryService({
+        serverVersion: '2.10.9',
+        probes: {
+          cpus: () => frozenCpu,
+          totalmem: () => 8 * 1024 ** 3,
+          freemem: () => 4 * 1024 ** 3,
+          statfsSync: () => ({ type: 0, bsize: 4096, blocks: 1_000_000, bfree: 500_000, bavail: 500_000, files: 0, ffree: 0 }),
+          powerSupplyDir: multiSupplyDir,
+        },
+      });
+      const multiSnap = await svcMulti.getSnapshot(true);
+      expect(multiSnap.power).toEqual({
+        source: 'ac',
+        batteryPct: 85,
+        charging: true,
+      });
+
+      Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+      expect(sampleLinuxPower(multiSupplyDir)).toEqual({
+        source: 'unknown',
+        batteryPct: null,
+        charging: null,
+      });
+    } finally {
+      Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
     }
   });
 });

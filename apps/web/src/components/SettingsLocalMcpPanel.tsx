@@ -1,7 +1,8 @@
 /**
  * Osmat Local MCP Status & Validated JSON Editor Panel (`SettingsLocalMcpPanel.tsx`).
  * Standalone Settings sub-panel displaying:
- * - Live status list of local MCP servers (`~/.Osmat/mcp.json` & `.Osmat/mcp.json`) with per-server Reconnect
+ * - Live status list of local MCP servers (`~/.Osmat/mcp.json` & `.Osmat/mcp.json`) with per-server Reconnect,
+ *   and buttons to add, switch on or off, and delete a server
  * - Schema-validated raw JSON editor with Global and Workspace scope tabs and atomic Save & Reload
  *
  * Author: Tanner
@@ -18,9 +19,11 @@ import {
   type LocalMcpScope,
   type LocalMcpServerStatus,
 } from '../state/localMcpApi';
+import { editLocalMcpJson, type LocalMcpEdit } from '../state/localMcpEdit';
 import type { OsmatProductStore } from '../types/product';
-import { IconAlertFence, IconArrowLeft, IconCheck, IconPlug, IconRefresh } from './Icons';
-import { SegmentedControl, SettingsDivider, SettingsSection } from './Primitives';
+import { IconAlertFence, IconArrowLeft, IconCheck, IconPlug, IconPlus, IconRefresh, IconTrash } from './Icons';
+import { LocalMcpAddDialog, LocalMcpRemoveDialog } from './LocalMcpDialogs';
+import { ModernSwitch, SegmentedControl, SettingsDivider, SettingsSection } from './Primitives';
 import '../styles/local-mcp.css';
 
 const EMPTY_MCP_TEMPLATE = '{\n  "mcpServers": {}\n}\n';
@@ -29,6 +32,9 @@ export interface SettingsLocalMcpPanelProps {
   store: OsmatProductStore;
   onBack: () => void;
 }
+
+type LoadedStatus = { workspace: string; servers: LocalMcpServerStatus[]; configErrors: LocalMcpConfigError[] };
+const NO_STATUS: Omit<LoadedStatus, 'workspace'> = { servers: [], configErrors: [] };
 
 export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelProps) {
   const baseId = useId().replace(/:/g, '');
@@ -42,8 +48,9 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
     ''
   ).trim();
 
-  const [servers, setServers] = useState<LocalMcpServerStatus[]>([]);
-  const [configErrors, setConfigErrors] = useState<LocalMcpConfigError[]>([]);
+  const [loadedStatus, setLoadedStatus] = useState<LoadedStatus | null>(null);
+  // Row buttons write to the active workspace, so rows probed for another one must not be shown.
+  const { servers, configErrors } = loadedStatus?.workspace === activeWorkspace ? loadedStatus : NO_STATUS;
   const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
   const [statusError, setStatusError] = useState<string>('');
   const [reconnectingMap, setReconnectingMap] = useState<Record<string, boolean>>({});
@@ -58,6 +65,9 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
   const [loadingConfig, setLoadingConfig] = useState<boolean>(false);
   const [savingConfig, setSavingConfig] = useState<boolean>(false);
   const [serverSaveError, setServerSaveError] = useState<string>('');
+
+  const [addingFor, setAddingFor] = useState<string | null>(null);
+  const [removing, setRemoving] = useState<LocalMcpServerStatus | null>(null);
 
   const mountedRef = useRef(true);
   const scopeRef = useRef<LocalMcpScope>(scope);
@@ -96,9 +106,9 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
       const res = await fetchLocalMcpStatus(activeWorkspace || undefined, ctrl.signal);
       if (ctrl.signal.aborted || seq !== statusSeqRef.current) return;
       if (res.ok) {
-        setServers(res.servers);
-        setConfigErrors(res.configErrors);
+        setLoadedStatus({ workspace: activeWorkspace, servers: res.servers, configErrors: res.configErrors });
       } else {
+        setLoadedStatus(null);
         setStatusError(res.error || (isEn ? 'Failed to probe local MCP servers.' : '探测本地 MCP 服务状态失败。'));
       }
     } finally {
@@ -153,7 +163,7 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
   }, [loadConfig, scope]);
 
   const handleReconnect = async (serverName: string) => {
-    if (!isServerHub || reconnectingMap[serverName]) return;
+    if (!isServerHub || reconnectingMap[serverName] === true) return;
     const targetWorkspace = activeWorkspace;
     setReconnectingMap((prev) => ({ ...prev, [serverName]: true }));
     try {
@@ -162,7 +172,7 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
       if (res.ok && res.server) {
         const updated = res.server;
         if (workspaceRef.current === targetWorkspace) {
-          setServers((prev) => prev.map((s) => (s.name === updated.name ? updated : s)));
+          setLoadedStatus((prev) => prev && { ...prev, servers: prev.servers.map((s) => (s.name === updated.name ? updated : s)) });
         }
         store.pushToast(
           updated.status === 'connected'
@@ -184,15 +194,8 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
     editorContext.scope === scope &&
     editorContext.workspace === activeWorkspace;
 
-  const handleSaveAndReload = async () => {
-    if (!isServerHub || savingConfig || loadingConfig || !editorMatchesActiveScope) return;
-    if (!clientValidation.ok) {
-      setServerSaveError(clientValidation.message || (isEn ? 'Invalid JSON configuration.' : 'JSON 配置校验未通过。'));
-      return;
-    }
-    const targetScope = scope;
-    const targetWorkspace = activeWorkspace;
-    const submittedText = editorText;
+  /** Returns what went wrong, or an empty string once saved. */
+  const commitConfig = async (targetScope: LocalMcpScope, targetWorkspace: string, submittedText: string): Promise<string> => {
     const saveSeq = ++saveSeqRef.current;
     const startConfigSeq = configSeqRef.current;
     const startStatusSeq = statusSeqRef.current;
@@ -200,39 +203,28 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
     setServerSaveError('');
     try {
       const res = await saveLocalMcpConfig(targetScope, submittedText, targetWorkspace || undefined);
-      if (!mountedRef.current) return;
-      const isCurrentEditorContext =
-        scopeRef.current === targetScope &&
-        workspaceRef.current === targetWorkspace &&
-        configSeqRef.current === startConfigSeq;
-      const isCurrentWorkspaceStatus =
-        workspaceRef.current === targetWorkspace &&
-        statusSeqRef.current === startStatusSeq;
-      if (res.ok) {
-        if (isCurrentEditorContext) {
-          const nextText = res.content ?? submittedText;
-          setEditorText(nextText);
-          setSavedText(nextText);
-          setConfigExists(true);
-          if (res.path) setConfigPath(res.path);
-          setEditorContext({ scope: targetScope, workspace: targetWorkspace });
-        }
-        if (isCurrentWorkspaceStatus) {
-          if (res.servers) setServers(res.servers);
-          if (res.configErrors) setConfigErrors(res.configErrors);
-        }
-        store.pushToast(isEn ? 'Saved mcp.json and reloaded local MCP servers' : '已保存 mcp.json 并重载本地 MCP 服务');
-        void store.refreshCompiledPrompt(true);
-      } else {
-        const errText = isEn
+      if (!res.ok) {
+        return isEn
           ? (res.message || 'Failed to save mcp.json.')
           : (res.messageZh || res.message || '保存 mcp.json 失败。');
-        if (isCurrentEditorContext) {
-          setServerSaveError(errText);
-        } else {
-          store.pushToast(errText);
-        }
       }
+      if (!mountedRef.current) return '';
+      const isOpenFile = scopeRef.current === targetScope || (Boolean(res.path) && res.path === configPath);
+      if (isOpenFile && workspaceRef.current === targetWorkspace && configSeqRef.current === startConfigSeq) {
+        const nextText = res.content ?? submittedText;
+        setEditorText(nextText);
+        setSavedText(nextText);
+        setConfigExists(true);
+        if (res.path) setConfigPath(res.path);
+        setEditorContext({ scope: scopeRef.current, workspace: targetWorkspace });
+      }
+      if (res.servers && workspaceRef.current === targetWorkspace && statusSeqRef.current === startStatusSeq) {
+        setLoadedStatus({ workspace: targetWorkspace, servers: res.servers, configErrors: res.configErrors ?? [] });
+        setStatusError('');
+      }
+      store.pushToast(isEn ? 'Saved mcp.json and reloaded local MCP servers' : '已保存 mcp.json 并重载本地 MCP 服务');
+      void store.refreshCompiledPrompt(true);
+      return '';
     } finally {
       if (mountedRef.current && saveSeq === saveSeqRef.current) {
         setSavingConfig(false);
@@ -240,7 +232,44 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
     }
   };
 
+  const handleSaveAndReload = async () => {
+    if (!isServerHub || savingConfig || loadingConfig || !editorMatchesActiveScope) return;
+    if (!clientValidation.ok) {
+      setServerSaveError(clientValidation.message || (isEn ? 'Invalid JSON configuration.' : 'JSON 配置校验未通过。'));
+      return;
+    }
+    const problem = await commitConfig(scope, activeWorkspace, editorText);
+    if (!problem || !mountedRef.current) return;
+    if (scopeRef.current === scope && workspaceRef.current === activeWorkspace) setServerSaveError(problem);
+    else store.pushToast(problem);
+  };
+
+  /** Applies one edit to the file as it is on disk now. Returns what went wrong, or an empty string once saved. */
+  const editServer = async (targetScope: LocalMcpScope, edit: LocalMcpEdit): Promise<string> => {
+    const targetWorkspace = activeWorkspace;
+    setSavingConfig(true);
+    try {
+      const current = await fetchLocalMcpConfig(targetScope, targetWorkspace || undefined);
+      if (!current.ok) return current.error || (isEn ? 'Failed to read mcp.json.' : '读取 mcp.json 失败。');
+      // Both scopes are the same file when the workspace is the home directory.
+      if (isDirty && (targetScope === scope || current.path === configPath)) {
+        return isEn ? 'Save or reset your changes in the editor below first.' : '下方编辑器里有未保存的改动，请先保存或还原。';
+      }
+      const edited = editLocalMcpJson(current.content, edit, isEn);
+      return edited.ok ? await commitConfig(targetScope, targetWorkspace, edited.content) : edited.message;
+    } finally {
+      if (mountedRef.current) setSavingConfig(false);
+    }
+  };
+
+  const editServerFromRow = async (targetScope: LocalMcpScope, edit: LocalMcpEdit) => {
+    const problem = await editServer(targetScope, edit);
+    if (problem && mountedRef.current) store.pushToast(problem);
+  };
+
   const validationErrorMessage = serverSaveError || (!clientValidation.ok ? (clientValidation.message ?? '') : '');
+
+  const editingBlocked = savingConfig || loadingConfig || loadingStatus;
 
   return (
     <div className="settings-pane-stack" data-testid="local-mcp-panel">
@@ -253,15 +282,21 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
           <strong>{isEn ? 'Local MCP' : '本地 MCP 服务'}</strong>
         </div>
         {isServerHub ? (
-          <button
-            type="button"
-            className="btn btn-compact btn-subtle"
-            disabled={loadingStatus}
-            onClick={() => void refreshStatus()}
-          >
-            <IconRefresh size={13} />
-            <span>{loadingStatus ? (isEn ? 'Probing…' : '探测中…') : (isEn ? 'Refresh' : '刷新状态')}</span>
-          </button>
+          <div className="local-mcp-server-meta">
+            <button
+              type="button"
+              className="btn btn-compact btn-subtle"
+              disabled={loadingStatus || savingConfig}
+              onClick={() => void refreshStatus()}
+            >
+              <IconRefresh size={13} />
+              <span>{loadingStatus ? (isEn ? 'Probing…' : '探测中…') : (isEn ? 'Refresh' : '刷新状态')}</span>
+            </button>
+            <button type="button" className="btn btn-compact btn-subtle" disabled={editingBlocked} onClick={() => setAddingFor(activeWorkspace)}>
+              <IconPlus size={13} />
+              <span>{isEn ? 'Add' : '添加'}</span>
+            </button>
+          </div>
         ) : null}
       </div>
 
@@ -302,22 +337,22 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
               <div className="settings-inline-pad">
                 <div className="osmat-skeleton-card" style={{ height: 76 }} />
               </div>
-            ) : servers.length === 0 ? (
+            ) : servers.length === 0 ? statusError ? null : (
               <div className="settings-inline-pad">
                 <div className="local-mcp-empty">
                   <IconPlug size={16} />
                   <span>
                     {isEn
-                      ? 'No local MCP servers configured yet. Add entries under "mcpServers" below and save.'
-                      : '暂未配置本地 MCP 服务。请在下方编辑器的 "mcpServers" 中添加配置并保存重载。'}
+                      ? 'No local MCP servers configured yet. Use Add above, or edit mcp.json below.'
+                      : '暂未配置本地 MCP 服务。点右上角"添加"，或在下方直接编辑 mcp.json。'}
                   </span>
                 </div>
               </div>
             ) : (
               <div>
                 {servers.map((srv, idx) => {
-                  const reconnecting = Boolean(reconnectingMap[srv.name]);
-                  const toolsExpanded = Boolean(expandedTools[srv.name]);
+                  const reconnecting = reconnectingMap[srv.name] === true;
+                  const toolsExpanded = expandedTools[srv.name] === true;
                   const statusTone =
                     srv.status === 'connected'
                       ? 'pill pill-ok'
@@ -352,17 +387,34 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
                               </span>
                             ) : null}
                           </div>
-                          {srv.status !== 'disabled' ? (
+                          <div className="local-mcp-server-meta">
+                            {srv.status !== 'disabled' ? (
+                              <button
+                                type="button"
+                                className="btn btn-compact btn-subtle"
+                                disabled={reconnecting || editingBlocked}
+                                onClick={() => void handleReconnect(srv.name)}
+                              >
+                                <IconRefresh size={13} />
+                                <span>{reconnecting ? (isEn ? 'Reconnecting…' : '重连中…') : (isEn ? 'Reconnect' : '重连')}</span>
+                              </button>
+                            ) : null}
                             <button
                               type="button"
                               className="btn btn-compact btn-subtle"
-                              disabled={reconnecting || loadingStatus}
-                              onClick={() => void handleReconnect(srv.name)}
+                              aria-label={isEn ? `Delete ${srv.name}` : `删除 ${srv.name}`}
+                              disabled={reconnecting || editingBlocked}
+                              onClick={() => setRemoving(srv)}
                             >
-                              <IconRefresh size={13} />
-                              <span>{reconnecting ? (isEn ? 'Reconnecting…' : '重连中…') : (isEn ? 'Reconnect' : '重连')}</span>
+                              <IconTrash size={13} />
                             </button>
-                          ) : null}
+                            <ModernSwitch
+                              checked={srv.status !== 'disabled'}
+                              disabled={reconnecting || editingBlocked}
+                              ariaLabel={isEn ? `Enable ${srv.name}` : `启用 ${srv.name}`}
+                              onChange={(enabled) => void editServerFromRow(srv.scope, { type: 'toggle', name: srv.name, enabled })}
+                            />
+                          </div>
                         </div>
 
                         {srv.error ? (
@@ -378,7 +430,7 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
                               type="button"
                               className="local-mcp-tools-toggle"
                               aria-expanded={toolsExpanded}
-                              onClick={() => setExpandedTools((prev) => ({ ...prev, [srv.name]: !prev[srv.name] }))}
+                              onClick={() => setExpandedTools((prev) => ({ ...prev, [srv.name]: !toolsExpanded }))}
                             >
                               {toolsExpanded
                                 ? (isEn ? 'Hide discovered tools' : '收起已发现工具')
@@ -492,6 +544,21 @@ export function SettingsLocalMcpPanel({ store, onBack }: SettingsLocalMcpPanelPr
               </div>
             </div>
           </SettingsSection>
+          {addingFor === activeWorkspace ? (
+            <LocalMcpAddDialog
+              canUseWorkspace={Boolean(activeWorkspace)}
+              onClose={() => setAddingFor(null)}
+              onAdd={(targetScope, name, entry) => editServer(targetScope, { type: 'add', name, entry })}
+            />
+          ) : null}
+          {removing && servers.includes(removing) ? (
+            <LocalMcpRemoveDialog
+              name={removing.name}
+              scope={removing.scope}
+              onClose={() => setRemoving(null)}
+              onRemove={() => void editServerFromRow(removing.scope, { type: 'remove', name: removing.name })}
+            />
+          ) : null}
         </>
       )}
     </div>

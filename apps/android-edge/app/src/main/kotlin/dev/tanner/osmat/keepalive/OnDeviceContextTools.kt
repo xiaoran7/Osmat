@@ -7,6 +7,7 @@ import dev.tanner.osmat.security.PcSessionContextSupport
 import dev.tanner.osmat.security.PcSessionContextSupport.AgentHubAccountScope
 import dev.tanner.osmat.security.SecureConfigStore.StoredContext
 import dev.tanner.osmat.security.SecureConfigStore.StoredSessionMessage
+import dev.tanner.osmat.security.SessionStoreSupport
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -17,11 +18,15 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 private val PC_CONTROL_PERSIST_KEYS = listOf(
-    "ok", "runnerId", "hubSessionId", "cursor", "reset", "commandId", "status", "state", "code", "local",
+    "ok", "runnerId", "hubSessionId", "cursor", "reset", "has_more", "commandId", "status", "state", "code", "local",
     PcSessionContextSupport.PC_SESSION_ORIGIN_KEY, PcSessionContextSupport.PC_SESSION_AUTH_FP_KEY,
 )
 private val REPLY_PREVIEW_TEXT_KEYS = listOf("text", "content", "message")
 private val MEMORY_MANAGE_TOOL_RE = Regex("^(?:extra__)?memory_manage(?:__[a-z0-9_-]+)?$", RegexOption.IGNORE_CASE)
+private val TOOL_SEARCH_SEP_RE = Regex("[^\\p{L}\\p{N}]+")
+
+private fun tokenizeSearchText(text: String): List<String> =
+    text.lowercase().split(TOOL_SEARCH_SEP_RE).filter { it.isNotEmpty() }
 
 internal fun isMemoryManageToolName(toolName: String?): Boolean {
     val clean = toolName?.trim().orEmpty()
@@ -171,8 +176,30 @@ internal class OnDeviceContextTools(
         "phone_screen_observe", "phone_screen_act", "memory_manage", "tool_search", "context_checkpoint")
     val active = catalog.filterTo(mutableListOf()) { !minimal || it.name in core }
     private fun activate(query: String): List<AgentToolSpec> {
-        val matched = catalog.filter { tool ->
-            query == "*" || tool.name.contains(query, true) || tool.description.contains(query, true)
+        val trimmed = query.trim()
+        val matched = when {
+            trimmed == "*" -> catalog
+            trimmed.startsWith("select:", ignoreCase = true) -> {
+                val requested = trimmed.substring(7)
+                    .split(',')
+                    .map { it.trim().lowercase() }
+                    .filter { it.isNotEmpty() }
+                    .toSet()
+                if (requested.isEmpty()) emptyList()
+                else catalog.filter { it.name.lowercase() in requested }
+            }
+            else -> {
+                val queryTokens = tokenizeSearchText(trimmed)
+                if (queryTokens.isEmpty()) {
+                    emptyList()
+                } else {
+                    catalog.filter { tool ->
+                        if (tool.name.contains(trimmed, ignoreCase = true)) return@filter true
+                        val haystackTokens = tokenizeSearchText("${tool.name} ${tool.description}")
+                        queryTokens.all { token -> haystackTokens.any { it.contains(token) } }
+                    }
+                }
+            }
         }
         active.addAll(matched.filterNot { it in active })
         return matched
@@ -193,6 +220,7 @@ internal class OnDeviceContextTools(
         estimatedTokens: Int,
         contextWindow: Int,
         usage: AgentTokenUsage,
+        activeAgentHubAccount: AgentHubAccountScope? = null,
         history: () -> List<StoredSessionMessage>,
     ): Triple<String, Boolean, String> {
         fun failure(reason: String) = Triple("failed", false, buildJsonObject { put("error", reason) }.toString())
@@ -218,15 +246,34 @@ internal class OnDeviceContextTools(
                 }
                 "recall" -> {
                     if (query.isEmpty()) return failure("query required")
+                    val allHistory = history()
+                    val toolCallNames = PcSessionContextSupport.buildToolCallNameIndex(allHistory)
                     buildJsonArray {
                         var matches = 0
-                        for (entry in history().asReversed()) {
-                            if (entry.role == "compaction" || entry.toolName == "context_checkpoint" || isMemoryManageToolName(entry.toolName)) continue
+                        for (entry in allHistory.asReversed()) {
+                            val resolvedToolName = PcSessionContextSupport.resolveStoredToolName(entry, toolCallNames)
+                            if (entry.role == "compaction" || resolvedToolName == "context_checkpoint" || isMemoryManageToolName(resolvedToolName)) continue
+                            if (!PcSessionContextSupport.isToolMessageVisibleForAccount(entry, activeAgentHubAccount, toolCallNames)) continue
                             val at = entry.content.indexOf(query, ignoreCase = true)
                             if (at < 0) continue
+                            val isToolEntry = SessionStoreSupport.isToolRole(entry.role)
+                            val isRemotePcEntry = isToolEntry && PcSessionContextSupport.isRemotePcToolName(resolvedToolName)
+                            val entryAccount = when {
+                                isRemotePcEntry -> activeAgentHubAccount?.takeIf { it.isConfigured }
+                                    ?: PcSessionContextSupport.extractAccountScopeFromJson(entry.content)
+                                isToolEntry -> PcSessionContextSupport.extractAccountScopeFromJson(entry.content)
+                                else -> null
+                            }
                             add(buildJsonObject {
                                 put("id", entry.entryId)
                                 put("role", entry.role)
+                                if (isToolEntry && resolvedToolName.isNotBlank()) {
+                                    put("toolName", resolvedToolName)
+                                }
+                                if (entryAccount != null && entryAccount.isConfigured) {
+                                    put(PcSessionContextSupport.PC_SESSION_ORIGIN_KEY, entryAccount.origin)
+                                    put(PcSessionContextSupport.PC_SESSION_AUTH_FP_KEY, entryAccount.authFingerprint)
+                                }
                                 put("text", entry.content.substring(maxOf(0, at - 120), minOf(entry.content.length, at + 360)))
                             })
                             if (++matches == 6) break

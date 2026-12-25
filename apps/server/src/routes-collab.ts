@@ -22,7 +22,7 @@ import {
   recommendCollabDispatchMode,
 } from '@osmat/harness';
 import { stopBackgroundProcessesForWorkspace } from './bg-process-manager.js';
-import { probeArbiterFile } from './arbiter-workspace-ops.js';
+import { checkUnreadGitDirtyGuard, probeArbiterFile } from './arbiter-workspace-ops.js';
 import { ArbiterWorkspaceOps, RepoArbiter, resolveCanonicalRepoIdentity } from './repo-arbiter.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
 import { WorktreeSlotManager } from './worktree-slot-manager.js';
@@ -280,6 +280,7 @@ export class CollabRuntime {
     const wrapped = new ArbiterWorkspaceOps(input.baseWorkspace, {
       arbiter: this.arbiter,
       runId: input.runId,
+      sessionId: input.sessionId,
       repoKey: identity.repoKey,
       authorLabel: input.agentLabel,
       taskTitle: input.taskTitle,
@@ -545,6 +546,7 @@ export async function handleCollabRoute(
     }
     const id = resolveCanonicalRepoIdentity(authWs);
     const { relPath, hash } = disk;
+    const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
     if (action === 'read') {
       if (hash) {
         runtime.arbiter.recordReadSnapshot({
@@ -555,22 +557,43 @@ export async function handleCollabRoute(
           readHash: hash,
         });
       }
-      sendJson(res, 200, { ok: true, repoKey: id.repoKey, relPath, readHash: hash });
+      sendJson(res, 200, { ok: true, repoKey: id.repoKey, relPath, readHash: hash, ...(sessionId ? { sessionId } : {}) });
       return true;
     }
     if (action === 'check') {
-      const result = runtime.arbiter.checkWriteAllowed({
+      const expectedReadHash = typeof body.expectedReadHash === 'string' ? body.expectedReadHash : undefined;
+      let result = runtime.arbiter.checkWriteAllowed({
         runId,
+        sessionId,
         repoKey: id.repoKey,
         workspacePath: authWs,
         relPath,
         fileExists: disk.exists,
         currentDiskHash: hash || undefined,
-        expectedReadHash: typeof body.expectedReadHash === 'string' ? body.expectedReadHash : undefined,
+        expectedReadHash,
       });
+      if (result.allowed && disk.exists) {
+        const dirtyBlock = await checkUnreadGitDirtyGuard({
+          arbiter: runtime.arbiter,
+          runId,
+          sessionId,
+          repoKey: id.repoKey,
+          workspacePath: authWs,
+          relPath,
+          fileExists: disk.exists,
+          currentDiskHash: hash || undefined,
+          expectedReadHash,
+          isGitRepo: id.isGitRepo,
+        });
+        if (dirtyBlock) result = dirtyBlock;
+      }
       sendJson(res, result.allowed ? 200 : 409, { ok: result.allowed, ...result });
       return true;
     }
+    const authorSessionId =
+      typeof body.authorSessionId === 'string' && body.authorSessionId.trim()
+        ? body.authorSessionId.trim()
+        : sessionId;
     const entry = runtime.arbiter.recordFileChange({
       repoKey: id.repoKey,
       workspacePath: authWs,
@@ -578,6 +601,7 @@ export async function handleCollabRoute(
       prevHash: typeof body.prevHash === 'string' ? body.prevHash : '',
       nextHash: hash,
       authorRunId: runId,
+      authorSessionId,
       authorLabel: typeof body.authorLabel === 'string' ? body.authorLabel : undefined,
       taskTitle: typeof body.taskTitle === 'string' ? body.taskTitle : undefined,
       intentSummary: typeof body.intentSummary === 'string' ? body.intentSummary : undefined,

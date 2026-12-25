@@ -36,9 +36,9 @@ import {
   seedPriorMessages,
 } from './agent-loop-helpers.js';
 import {
+  executeDelegatedSubagentForLoop,
   parseManualCompactSlashCommand,
   planConcurrentReadonlySubagents,
-  runIsolatedDelegatedSubagent,
   runOmoDagPreludeForLoop,
   type PrefetchedSubagentMap,
 } from './agent-loop-subagents.js';
@@ -55,6 +55,7 @@ import {
   executeExtraToolSafely,
   handlePostToolApprovalPause,
   planConcurrentReadonlyPrefetch,
+  recordAssistantTurn,
   skipRemainingBatchToolCalls,
   type PostTurnGuardState,
   type PrefetchedToolMap,
@@ -155,7 +156,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     model: activeModel, decision, diy, strengthProfile: options.strengthProfile,
     capabilities: options.hostCapabilities ?? { platform: 'browser', workspaceRoot: workspace.rootDir },
     agentsMdContent: options.agentsMdContent, skills: frozenSkills, memory: frozenMemory,
-    startInstruction: options.startInstruction, activeToolNames: currentToolNames(),
+    startInstruction: options.startInstruction, activeToolNames: currentToolNames(), toolSchemas: activeTools,
     conversationDate: options.conversationDate,
   }, branchSlot.currentKey());
 
@@ -325,7 +326,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   const meter = () => contextMeter(activePrompt.systemBlocks, activeTools, messages, activeModel.contextWindow, totalUsage, protocolUsed);
   const stageCompaction = (request: CheckpointRequest, baselineMessages: WireConversationMessage[] = messages): StagedCheckpoint =>
     prepareCheckpoint({
-      request, entries, leaf: lastEntryId, messages: baselineMessages, system: activePrompt.systemBlocks, protocol: protocolUsed,
+      request, entries, leaf: lastEntryId, messages: baselineMessages, system: activePrompt.systemBlocks, tools: activeTools, protocol: protocolUsed,
       currentPromptId: currentPrompt.id, currentPrompt: wirePromptContent,
       keepRecentTokens: options.keepRecentTokens, readFiles: readFilesSet, todos, constraints: decision.enabledGuards,
       modifiedFiles: [...new Set([...priorModifiedPaths, ...workspaceFilesModified])],
@@ -333,8 +334,9 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   const commitCompaction = (staged: StagedCheckpoint) =>
     commitStagedCompaction({
       staged, signal, sessionId, messages, appendEntry, onLoopEvent,
-      onCommitted: () => {
+      onCommitted: (compaction) => {
         compactionsTriggered++;
+        if (compaction.foldOnly) return;
         frozenMemory = memoryStore.getState();
         frozenSkills = skillsRegistry.list();
         skillsDirty = false;
@@ -513,26 +515,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     }
 
     streamResumesUsed = 0;
-    const assistantEntry = appendEntry({
-      kind: 'assistant',
-      title: `Turn #${turn} (${resolvedModel})`,
-      content: turnRes.text,
-      ...(turnRes.thinking ? { thinking: turnRes.thinking } : {}),
-      ...(turnRes.thinkingSignature ? { thinkingSignature: turnRes.thinkingSignature } : {}),
-      ...(turnRes.redactedThinking ? { redactedThinking: turnRes.redactedThinking } : {}),
-      ...(turnRes.thinkingBlocks && turnRes.thinkingBlocks.length > 0 ? { thinkingBlocks: turnRes.thinkingBlocks } : {}),
-      ...(turnRes.toolCalls.length > 0 ? { toolCalls: turnRes.toolCalls } : {}),
-      modelId: resolvedModel,
-    });
-
-    messages.push({
-      role: 'assistant',
-      content: turnRes.text,
-      ...(turnRes.thinking ? { thinking: turnRes.thinking } : {}),
-      ...(turnRes.thinkingSignature ? { thinkingSignature: turnRes.thinkingSignature } : {}),
-      ...(turnRes.redactedThinking ? { redactedThinking: turnRes.redactedThinking } : {}),
-      ...(turnRes.thinkingBlocks && turnRes.thinkingBlocks.length > 0 ? { thinkingBlocks: turnRes.thinkingBlocks } : {}),
-      ...(turnRes.toolCalls.length > 0 ? { toolCalls: turnRes.toolCalls } : {}),
+    const assistantEntry = recordAssistantTurn({
+      turn, resolvedModel, turnRes, appendEntry, messages,
     });
 
     if (turnRes.toolCalls.length === 0) {
@@ -652,34 +636,18 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         emitToolExchange(call, 'completed', cp.content, false);
         emitToolEnd(turn, call, 'completed', false, cp.content, toolStartMs);
       } else if (call.name === 'delegate_subagent') {
-        if (prefetchedSub) consumedSubagentIndices.add(callIdx);
-        const subOutcome = prefetchedSub
-          ? await prefetchedSub.promise
-          : await runIsolatedDelegatedSubagent({
-              call,
-              parentOptions: options,
-              parentHostHandlers: hostHandlers,
-              sessionAllowedTools,
-              subagentDepth,
-              maxTurns,
-              runLoop: runAdaptiveAgentLoop,
-            });
-        if (call.input.readonly === false) {
-          lastKnownContentByPath.clear();
-          readTokensByPath.clear();
-        }
-        const child = subOutcome.subResult;
-        if (child) {
-          accumulateUsage(totalUsage, child.totalUsage);
-          for (const p of child.workspaceFilesModified) recordModified(p);
-          for (const guard of child.guardsTriggered) recordGuard(guard);
-          if (child.checkpoints) checkpoints.push(...child.checkpoints);
-          pauseForApproval = child.pausedForApproval;
-        }
+        const sub = await executeDelegatedSubagentForLoop({
+          call, callIdx, prefetchedSub, consumedSubagentIndices,
+          parentOptions: options, parentHostHandlers: hostHandlers,
+          sessionAllowedTools, subagentDepth, maxTurns, runLoop: runAdaptiveAgentLoop,
+          lastKnownContentByPath, readTokensByPath, totalUsage,
+          recordModified, recordGuard, checkpoints, appendEntry,
+        });
+        pauseForApproval = sub.pauseForApproval;
         if (signal?.aborted) break;
-        const st = pauseForApproval ? 'blocked' : subOutcome.ok ? 'completed' : 'failed';
-        emitToolExchange(call, st, subOutcome.content, !subOutcome.ok, subOutcome.diffStat);
-        emitToolEnd(turn, call, st, !subOutcome.ok, subOutcome.content, toolStartMs);
+        const st = pauseForApproval ? 'blocked' : sub.outcome.ok ? 'completed' : 'failed';
+        emitToolExchange(call, st, sub.outcome.content, !sub.outcome.ok, sub.outcome.diffStat);
+        emitToolEnd(turn, call, st, !sub.outcome.ok, sub.outcome.content, toolStartMs);
       } else {
         let extraHandled = false;
         if (options.extraToolExecutor && (extraToolNames.has(call.name) || hasCatchAllExtraExecutor)) {

@@ -8,7 +8,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
 import type {
-  EmbeddedAgentDescriptor, ExecutionPlane, HarnessMode, MemoryTargetFile, ModelStrengthProfile, SkillCategory, WireStreamFn,
+  EmbeddedAgentDescriptor, ExecutionPlane, HarnessMode, MemoryTargetFile, ModelStrengthProfile, WireStreamFn,
 } from '@osmat/protocol';
 import { sessionBranch } from '@osmat/harness';
 import { estimateTextTokens, isReasoningEffort } from '@osmat/protocol';
@@ -24,7 +24,8 @@ import type { FcmPushService } from './fcm-push.js';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { invalidateMagpieDashboardCache } from './routes-magpie-plugin.js';
 import { maskSecretKey, type ProductSettings, type ProductStore } from './product-store.js';
-import { resolveWorkspaceSkillsAsync } from './skill-sync.js';
+import { handleWorkspaceDreams } from './routes-workspace-dreams.js';
+import { handleProductSkillsRoute } from './routes-skills.js';
 import { openOsmatHomeInExplorer, resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { connectLocalIntegration, discoverLocalIntegrations } from './local-integrations.js';
 import { getOrCreateWorkspaceOps, handleProductRuntimeRoute, probeHostCapabilities } from './routes-product-runtime.js';
@@ -38,6 +39,7 @@ import {
   readJsonBody,
   sendJson,
 } from './routes-v2.js';
+import { handleSkillSourcesRoute } from './routes-skill-sources.js';
 import type { OsmatHubStore } from './store.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 import { NodeWorkspaceOperations } from './workspace-ops.js';
@@ -118,12 +120,16 @@ export async function handleOsmatProductRoute(
   if (method === 'GET' && pathname === '/v1/product/bootstrap') {
     const settings = productStore.getSettings();
     const effectiveMagpieUrl = settings.upstreamBaseUrl || options.magpieUrl;
+    const effectiveApiKey =
+      settings.upstreamBaseUrl.trim() && hasSameUrlOrigin(effectiveMagpieUrl, settings.upstreamBaseUrl)
+        ? settings.upstreamApiKey
+        : '';
     const includeArchived = parseBoolParam(reqUrl.searchParams.get('includeArchived'));
     const forceRefresh = parseBoolParam(reqUrl.searchParams.get('refresh'));
     const summaryMode = parseBoolParam(reqUrl.searchParams.get('summary'));
     const fastMode = parseBoolParam(reqUrl.searchParams.get('fast'));
     const [discovery, hostCapabilities, workspaces] = await Promise.all([
-      discoverMagpieModelsReadOnly(store, effectiveMagpieUrl, settings.upstreamApiKey, options.fetchImpl, {
+      discoverMagpieModelsReadOnly(store, effectiveMagpieUrl, effectiveApiKey, options.fetchImpl, {
         useCache: !forceRefresh,
         allowStale: !forceRefresh,
         timeoutMs: fastMode ? 800 : 3_500,
@@ -343,7 +349,7 @@ export async function handleOsmatProductRoute(
     const clearKey = body.clearUpstreamApiKey === true || body.clearApiKey === true;
     const clearHubToken = body.clearAgentHubToken === true;
     const clearHubCookie = body.clearAgentHubCookie === true;
-    const clearHubCfSecret = body.clearAgentHubCfSecret === true;
+    const clearHubCfSecret = body.clearAgentHubCfSecret === true || body.clearAgentHubCfClientSecret === true;
     const rawUpstreamKey =
       typeof body.upstreamApiKey === 'string' && body.upstreamApiKey.trim()
         ? body.upstreamApiKey.trim()
@@ -617,6 +623,14 @@ export async function handleOsmatProductRoute(
     return true;
   }
 
+  if ((method === 'GET' || method === 'POST') && pathname === '/v1/memory/dream') {
+    const path = reqUrl.searchParams.get('workspacePath')?.trim();
+    const root = path ? resolveStrictRegisteredWorkspace(path, options) : workspace.rootDir;
+    if (!root) sendJson(res, 403, { ok: false, error: 'workspace_not_registered' });
+    else await handleWorkspaceDreams(req, res, root, store, options);
+    return true;
+  }
+
   if (method === 'GET' && pathname === '/v1/memory') {
     const state = productStore.getMemoryState();
     sendJson(res, 200, {
@@ -649,74 +663,10 @@ export async function handleOsmatProductRoute(
     return true;
   }
 
-  if (method === 'GET' && pathname === '/v1/skills') {
-    const wsParam = reqUrl.searchParams.get('workspacePath')?.trim();
-    const resolvedWs = wsParam ? resolveStrictRegisteredWorkspace(wsParam, options) : null;
-    let skills;
-    if (resolvedWs) {
-      skills = (await resolveWorkspaceSkillsAsync(productStore, resolvedWs)).skills;
-    } else {
-      await productStore.syncDiskSkillsIfStaleAsync();
-      skills = productStore.listSkills({ skipSync: true });
-    }
-    sendJson(res, 200, { ok: true, skills });
-    return true;
-  }
-
-  if (method === 'POST' && pathname === '/v1/skills') {
-    const body = await readJsonBody(req);
-    if (typeof body.name !== 'string' || !body.name.trim() || typeof body.content !== 'string' || !body.content.trim()) {
-      sendJson(res, 400, { ok: false, error: 'invalid_skill', message: 'Non-empty skill name and content are required.' });
-      return true;
-    }
-    const created = productStore.createSkill({
-      id: typeof body.id === 'string' ? body.id : undefined,
-      name: body.name,
-      category: typeof body.category === 'string' ? (body.category as SkillCategory) : 'custom',
-      summary: typeof body.summary === 'string' ? body.summary : body.name,
-      content: body.content,
-      autoLoad: typeof body.autoLoad === 'boolean' ? body.autoLoad : undefined,
-      enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
-      requiresTools: Array.isArray(body.requiresTools) ? body.requiresTools.map((t) => String(t)) : undefined,
-    });
-    sendJson(res, created.ok ? 200 : 400, { ...created, skills: productStore.listSkills({ skipSync: true }) });
-    return true;
-  }
-
-  const skillItemMatch = /^\/v1\/skills\/([^/]+)$/.exec(pathname);
-  if (skillItemMatch) {
-    const skillId = decodeURIComponent(skillItemMatch[1]!);
-    if (method === 'PATCH') {
-      const body = await readJsonBody(req);
-      const onlyToggle =
-        typeof body.enabled === 'boolean' &&
-        body.name === undefined && body.summary === undefined && body.content === undefined &&
-        body.category === undefined && body.autoLoad === undefined && body.requiresTools === undefined;
-      const updated = onlyToggle
-        ? productStore.toggleSkill(skillId, Boolean(body.enabled))
-        : productStore.patchSkill(skillId, {
-            ...(typeof body.name === 'string' ? { name: body.name } : {}),
-            ...(typeof body.summary === 'string' ? { summary: body.summary } : {}),
-            ...(typeof body.content === 'string' ? { content: body.content } : {}),
-            ...(typeof body.category === 'string' ? { category: body.category as SkillCategory } : {}),
-            ...(typeof body.autoLoad === 'boolean' ? { autoLoad: body.autoLoad } : {}),
-            ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
-            ...(Array.isArray(body.requiresTools) ? { requiresTools: body.requiresTools.map((t) => String(t)) } : {}),
-          });
-      const status = updated.ok ? 200 : updated.error?.includes('not found') ? 404 : 400;
-      sendJson(res, status, { ...updated, skills: productStore.listSkills({ skipSync: true }) });
-      return true;
-    }
-    if (method === 'DELETE') {
-      const deleted = productStore.deleteSkill(skillId);
-      const status = deleted.ok ? 200 : deleted.error?.includes('not found') ? 404 : 400;
-      sendJson(res, status, { ...deleted, ...(deleted.ok ? { deleted: true, id: skillId } : {}), skills: productStore.listSkills({ skipSync: true }) });
-      return true;
-    }
-  }
-
   if (await handleAutomationRoute(req, res, pathname, method, options)) return true;
   if (await handleLocalMcpRoute(req, res, reqUrl, options)) return true;
+  if (await handleSkillSourcesRoute(req, res, reqUrl, productStore)) return true;
+  if (await handleProductSkillsRoute(req, res, reqUrl, options)) return true;
 
   return handleProductRuntimeRoute(req, res, pathname, method, store, options);
 }

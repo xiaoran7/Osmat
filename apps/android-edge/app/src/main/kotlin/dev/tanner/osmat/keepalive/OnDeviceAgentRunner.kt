@@ -11,6 +11,7 @@ import dev.tanner.osmat.privilege.ShizukuStepExecutor
 import dev.tanner.osmat.security.PcSessionContextSupport
 import dev.tanner.osmat.security.PcSessionContextSupport.AgentHubAccountScope
 import dev.tanner.osmat.security.SecureConfigStore
+import dev.tanner.osmat.security.SessionTruncateResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -45,7 +46,10 @@ class OnDeviceAgentRunner(
     private val magpieClient: MagpieCloudGatewayClient? = null,
     private val dovetClient: DovetGatewayClient? = null,
     private val crossDeviceBridge: AndroidCrossDeviceBridge? = null,
+    runsActive: () -> Boolean = { false },
 ) {
+
+    internal val dreams = AndroidDreams(configStore, wireClient, posixShell.workspaceRoot, runsActive, ::resolveMagpieHeadersAndMcp)
 
     data class AgentRunParams(
         val runId: String,
@@ -64,6 +68,7 @@ class OnDeviceAgentRunner(
         val enableApprovals: Boolean = true,
         val thresholdPct: Int = 78,
         val keepRecentTurns: Int = 2,
+        val initialSessionEpoch: Long? = null,
     )
 
     class AgentRunControl(
@@ -103,6 +108,12 @@ class OnDeviceAgentRunner(
         runControl: AgentRunControl? = null,
         onSseEvent: (event: String, dataJson: String) -> Unit,
     ): AgentRunSummary = withContext(Dispatchers.IO) {
+        var sessionEpoch = params.initialSessionEpoch ?: configStore.getSessionEpoch(params.sessionId)
+        val checkCancelled: suspend () -> Unit = {
+            if (runControl?.isCancelled?.invoke() == true) throw CancellationException("Run aborted by user.")
+            currentCoroutineContext().ensureActive()
+        }
+        checkCancelled()
         val storedCfg = configStore.getGatewayConfig()
         val explicitBaseUrl = params.apiBaseUrl?.trim()?.takeIf { it.isNotEmpty() }
         val resolvedBaseUrl = explicitBaseUrl ?: storedCfg.apiBaseUrl
@@ -147,8 +158,23 @@ class OnDeviceAgentRunner(
             return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, 0, "", JsonArray(emptyList()), msg)
         }
 
+        checkCancelled()
+        if (configStore.getSessionEpoch(params.sessionId) != sessionEpoch) {
+            throw CancellationException("Session mutated before run started.")
+        }
         if (!params.truncateBeforeEntryId.isNullOrBlank()) {
-            runCatching { configStore.truncateSession(params.sessionId, beforeEntryId = params.truncateBeforeEntryId) }
+            val trunc = runCatching {
+                configStore.truncateSessionWithEpoch(
+                    sessionId = params.sessionId,
+                    beforeEntryId = params.truncateBeforeEntryId,
+                    expectedEpoch = sessionEpoch,
+                )
+            }.getOrNull()
+            when (trunc) {
+                is SessionTruncateResult.Truncated -> sessionEpoch = trunc.newEpoch
+                is SessionTruncateResult.Fenced -> throw CancellationException("Session mutated before run started.")
+                is SessionTruncateResult.NotFound, null -> Unit
+            }
         }
 
         val existingSession = configStore.getSession(params.sessionId)
@@ -160,14 +186,28 @@ class OnDeviceAgentRunner(
         )
         val conversation = rehydrated.messages
         val usedToolCallIds = rehydrated.usedToolCallIds
+        val remotePcResultAccounts = HashMap<String, AgentHubAccountScope?>()
+        fun sanitizeLiveConversation(): List<PhoneDirectWireClient.AgentMessage> {
+            val sanitized = OnDeviceAgentHelpers.sanitizeConversationForAccount(
+                conversation,
+                activeAgentHubAccount(),
+                remotePcResultAccounts,
+            )
+            conversation.clear()
+            conversation.addAll(sanitized)
+            return sanitized
+        }
         var currentTodos: JsonArray = existingSession?.todos?.takeIf { it.isNotEmpty() }
             ?.let(OnDeviceAgentHelpers::toTodoJsonArray) ?: JsonArray(emptyList())
 
-        conversation.add(PhoneDirectWireClient.AgentMessage.User(content = effectivePrompt, images = params.images))
+        val useDreams = compactFocus == null && resolvedBaseUrl.trimEnd('/') == storedCfg.apiBaseUrl.trimEnd('/')
+            && resolvedApiKey == storedCfg.apiKey
+        val recall = if (useDreams) dreams.context(effectivePrompt) else ""
+        conversation.add(PhoneDirectWireClient.AgentMessage.User(content = effectivePrompt + recall, images = params.images))
         val pendingPersist = ArrayList<SecureConfigStore.StoredSessionMessage>(8)
         pendingPersist.add(SecureConfigStore.StoredSessionMessage(
             role = "user", content = effectivePrompt, timestampMs = System.currentTimeMillis(),
-            entryId = "${params.runId}_user", imageCount = params.images.size,
+            entryId = "${params.runId}_user", imageCount = params.images.size, dreamEligible = useDreams,
         ))
         fun flushPersistedMessages(): Throwable? {
             if (pendingPersist.isEmpty()) return null
@@ -177,6 +217,7 @@ class OnDeviceAgentRunner(
                     sessionId = params.sessionId, modelId = resolvedModel, newMessages = batch,
                     todos = OnDeviceAgentHelpers.toStoredTodos(currentTodos), titleHint = effectivePrompt,
                     activeAccount = activeAgentHubAccount(),
+                    expectedEpoch = sessionEpoch,
                 )
             }
             if (result.isSuccess) {
@@ -193,6 +234,7 @@ class OnDeviceAgentRunner(
         var systemPrompt = buildPrompt()
         var checkpointNumber = 0
         fun checkpoint(trigger: String, note: String, keep: Int, foldOnly: Boolean = false): OnDeviceAgentHelpers.CompactionOutcome {
+            sanitizeLiveConversation()
             val accountScope = activeAgentHubAccount()
             val snapshot = sessionContext(
                 configStore.getSession(params.sessionId)?.messages.orEmpty() + pendingPersist,
@@ -279,7 +321,7 @@ class OnDeviceAgentRunner(
                 steerSeq += 1
                 conversation.add(message)
                 pendingPersist.add(SecureConfigStore.StoredSessionMessage(
-                    "user", message.content, System.currentTimeMillis(), entryId = "${params.runId}_s$steerSeq", imageCount = message.images.size,
+                    "user", message.content, System.currentTimeMillis(), entryId = "${params.runId}_s$steerSeq", imageCount = message.images.size, dreamEligible = useDreams,
                 ))
             }
             emit("steer_applied", buildJsonObject {
@@ -295,11 +337,6 @@ class OnDeviceAgentRunner(
             if (msgs.isEmpty()) return false
             applySteerMessages(turn, msgs)
             return true
-        }
-
-        val checkCancelled: suspend () -> Unit = {
-            if (runControl?.isCancelled?.invoke() == true) throw CancellationException("Run aborted by user.")
-            currentCoroutineContext().ensureActive()
         }
 
         try {
@@ -319,7 +356,7 @@ class OnDeviceAgentRunner(
                 fun invokeTurn(): PhoneDirectWireClient.AgentWireOutcome = wireClient.streamAgentTurn(
                     request = PhoneDirectWireClient.AgentWireRequest(
                         baseUrl = resolvedBaseUrl, apiKey = resolvedApiKey, modelId = resolvedModel,
-                        systemPrompt = systemPrompt, messages = conversation.toList(), tools = contextTools.active.toList(),
+                        systemPrompt = systemPrompt, messages = sanitizeLiveConversation(), tools = contextTools.active.toList(),
                         protocol = resolvedProtocol, sessionId = params.sessionId, extraHeaders = mpExtraHeaders,
                         reasoningEffort = params.effort, thinkingBudgetTokens = thinkingBudget,
                         isCancelled = runControl?.isCancelled, onAbortableConnection = runControl?.onAbortableConnection,
@@ -440,7 +477,9 @@ class OnDeviceAgentRunner(
                     lastCallSig = callSig
                     val repeatBlockThreshold = resolveRepeatCallBlockThreshold(call.name, call.arguments)
 
-                    val pcAccountBefore = if (call.name == "pc_control") activeAgentHubAccount() else null
+                    val isRemotePcCall = PcSessionContextSupport.isRemotePcToolName(call.name)
+                    val isContextCheckpointCall = PcSessionContextSupport.isContextCheckpointToolName(call.name)
+                    val pcAccountBefore = if (isRemotePcCall || isContextCheckpointCall) activeAgentHubAccount() else null
                     val (toolStatus, toolOk, toolOutputJson) = when {
                         resolvedMode != "pi-sovereign" && nextRepeats >= repeatBlockThreshold -> Triple("blocked", false, buildJsonObject {
                             put("ok", false); put("code", "REPEAT_CALL_CIRCUIT_BREAKER")
@@ -451,7 +490,13 @@ class OnDeviceAgentRunner(
                             put("error", "Malformed JSON arguments for tool '${call.name}': ${call.parseError}")
                         }.toString())
                         call.name == "context_checkpoint" || call.name == "tool_search" ->
-                            contextTools.execute(call, estimateTokens(), contextWindow, totalUsage()) {
+                            contextTools.execute(
+                                call,
+                                estimateTokens(),
+                                contextWindow,
+                                totalUsage(),
+                                activeAgentHubAccount = pcAccountBefore,
+                            ) {
                                 configStore.getSession(params.sessionId)?.messages.orEmpty() + pendingPersist
                             }
                         else -> runGuardedToolCall(
@@ -471,29 +516,63 @@ class OnDeviceAgentRunner(
                     }
 
                     val dur = System.currentTimeMillis() - t0
+                    val activeAccountAfter = if (isRemotePcCall || isContextCheckpointCall) activeAgentHubAccount() else null
+                    val pcAccountChanged = isRemotePcCall && pcAccountBefore != activeAccountAfter
                     val sseOutput = if (isMemoryManageToolName(call.name)) {
                         buildRedactedMemoryEnvelope(call.arguments, toolOutputJson, toolOk).toString()
                     } else {
                         OnDeviceAgentHelpers.stripScreenshotBlobForSse(toolOutputJson)
                     }
-                    emitToolEnd(emit, params.runId, params.sessionId, turn, call, toolStatus, toolOk, dur, sseOutput)
+                    val checkpointSanitizedAfter = if (isContextCheckpointCall && pcAccountBefore != activeAccountAfter) {
+                        PcSessionContextSupport.sanitizeContextCheckpointContentForAccount(sseOutput, !toolOk, activeAccountAfter)
+                    } else {
+                        null
+                    }
+                    val emittedSseOutput = when {
+                        pcAccountChanged -> PcSessionContextSupport.redactedCrossAccountToolContent(call.name)
+                        checkpointSanitizedAfter != null -> checkpointSanitizedAfter.content
+                        else -> sseOutput
+                    }
+                    emitToolEnd(emit, params.runId, params.sessionId, turn, call, toolStatus, toolOk, dur, emittedSseOutput)
 
                     val (cleanedForModel, screenshotAttachment) = OnDeviceAgentHelpers.extractScreenshotAttachment(toolOutputJson, call.name)
-                    if (screenshotAttachment != null && !capturedScreen) {
-                        OnDeviceAgentHelpers.clearPriorToolImages(conversation)
-                        capturedScreen = true
+                    if (pcAccountChanged) {
+                        remotePcResultAccounts[call.id] = null
+                        conversation.add(
+                            PhoneDirectWireClient.AgentMessage.ToolResult(
+                                toolCallId = call.id,
+                                content = PcSessionContextSupport.redactedCrossAccountToolContent(call.name),
+                                isError = true,
+                                toolName = call.name,
+                            ),
+                        )
+                    } else if (checkpointSanitizedAfter != null) {
+                        conversation.add(
+                            PhoneDirectWireClient.AgentMessage.ToolResult(
+                                toolCallId = call.id,
+                                content = checkpointSanitizedAfter.content,
+                                isError = checkpointSanitizedAfter.isError,
+                                toolName = call.name,
+                            ),
+                        )
+                    } else {
+                        if (isRemotePcCall) remotePcResultAccounts[call.id] = pcAccountBefore
+                        if (screenshotAttachment != null && !capturedScreen) {
+                            OnDeviceAgentHelpers.clearPriorToolImages(conversation)
+                            capturedScreen = true
+                        }
+                        conversation.add(PhoneDirectWireClient.AgentMessage.ToolResult(
+                            toolCallId = call.id, content = cleanedForModel, isError = !toolOk, toolName = call.name,
+                            images = if (screenshotAttachment != null) listOf(screenshotAttachment) else emptyList(),
+                        ))
                     }
-                    conversation.add(PhoneDirectWireClient.AgentMessage.ToolResult(
-                        toolCallId = call.id, content = cleanedForModel, isError = !toolOk, toolName = call.name,
-                        images = if (screenshotAttachment != null) listOf(screenshotAttachment) else emptyList(),
-                    ))
-                    val persistedContent = if (call.name == "pc_control") {
-                        compactPcControlForPersistence(
+                    val persistedContent = when {
+                        call.name == "pc_control" -> compactPcControlForPersistence(
                             PcSessionContextSupport.tagPcControlOutputForAccount(sseOutput, pcAccountBefore),
                             16_000,
                         )
-                    } else {
-                        sseOutput.take(16_000)
+                        isRemotePcCall -> PcSessionContextSupport.tagPcControlOutputForAccount(sseOutput, pcAccountBefore).take(16_000)
+                        else -> sseOutput.take(16_000)
                     }
                     pendingPersist.add(SecureConfigStore.StoredSessionMessage(
                         role = "tool", content = persistedContent, timestampMs = System.currentTimeMillis(),
@@ -525,6 +604,7 @@ class OnDeviceAgentRunner(
                 emitRunError(emit, params.runId, params.sessionId, completedTurns, "SESSION_PERSIST_FAILED", errMsg)
                 return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, completedTurns, fullAssistantReply.toString(), currentTodos, errMsg, totalUsage())
             }
+            if (useDreams) dreams.schedule(resolvedModel)
             val usageObj = totalUsage()
             emit("run_done", buildJsonObject {
                 put("type", "run_done"); put("ok", true); put("runId", params.runId); put("sessionId", params.sessionId)

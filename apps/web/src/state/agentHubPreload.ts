@@ -11,6 +11,7 @@ import {
   foldRemoteEvents, parseDirectSseBatch,
   type RemoteEventEnvelope,
   type RemoteSessionInfo,
+  type SnapshotBindingUpdate,
 } from '../lib/agenthubRemoteClient';
 import { isAnyLiveExecutionState } from '../lib/agenthubSessionTree';
 import { firstPromptTitle } from '../lib/codexTranscript';
@@ -19,8 +20,13 @@ import { collectTurnRetries, type TurnRetries } from '../lib/remoteTurnRetry';
 import { shouldRejectRegressiveBackgroundSnapshot } from './agentHubDiff';
 import { isRemoteFrameForSession } from './agentHubFsm';
 import { clearPromptImages, restorePromptImages } from './remotePromptImages';
-import { hasLoadedHistory, mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory, type HistorySource } from './agentHubHistory';
+import { canReadPureLocalHistory, hasLoadedHistory, mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory, type HistorySource } from './agentHubHistory';
+import type { BoundRateLimitCooldown } from '../lib/rateLimitCooldown';
 import type { ActiveRemoteTarget } from './useAgentHubActions';
+
+export interface CachedRemoteBindingSnapshot extends SnapshotBindingUpdate {
+  requestedAt: number;
+}
 
 export interface CachedRemoteSessionEntry {
   direct?: boolean;
@@ -31,6 +37,7 @@ export interface CachedRemoteSessionEntry {
   cursor: number;
   cursorMeta: SessionCursorMeta;
   fetchedAt: number;
+  bindingSnapshot?: CachedRemoteBindingSnapshot;
   prepared?: { turn: string | null; transcript: ReturnType<typeof foldRemoteEvents> };
 }
 
@@ -151,6 +158,7 @@ export function setCachedRemoteSessionEvents(
     cursorMeta?: Partial<SessionCursorMeta>;
     /** Preserve HTTP-verified `cursorMeta.cursor` when updating cache from live SSE frames. */
     preserveHttpCursor?: boolean;
+    bindingSnapshot?: CachedRemoteBindingSnapshot;
   },
 ): void {
   const key = remoteSessionCacheKey(runnerId, hubSessionId);
@@ -186,6 +194,9 @@ export function setCachedRemoteSessionEvents(
   );
   const estBytes = prev?.events === events ? (prev.estBytes ?? estimateEventsBytes(events)) : estimateEventsBytes(events);
   const preservedPrepared = prev && prev.events === events && prev.commands === nextCommands ? prev.prepared : undefined;
+  const bindingSnapshot = options && 'bindingSnapshot' in options
+    ? options.bindingSnapshot
+    : (options?.preserveHttpCursor ? prev?.bindingSnapshot : undefined);
   if (prev) totalCacheBytes = Math.max(0, totalCacheBytes - (prev.estBytes ?? 0));
   sessionEventCache.delete(key);
   sessionEventCache.set(key, {
@@ -197,6 +208,7 @@ export function setCachedRemoteSessionEvents(
     cursor,
     cursorMeta: nextMeta,
     fetchedAt: options?.preserveHttpCursor ? (prev?.fetchedAt ?? 0) : Date.now(),
+    bindingSnapshot,
     prepared: preservedPrepared,
     estBytes,
   });
@@ -285,9 +297,11 @@ function rewriteMigratedEvent(
     }
     : payload;
   const topHubChanged = (env as RemoteEventEnvelope & { hub_session_id?: unknown }).hub_session_id === fromHubSessionId;
-  if (!topHubChanged && nextPayload === payload) return env;
+  const cursorChanged = env.cursor !== 0;
+  if (!topHubChanged && !cursorChanged && nextPayload === payload) return env;
   return {
     ...env,
+    ...(cursorChanged ? { cursor: 0 } : {}),
     ...(topHubChanged ? { hub_session_id: toHubSessionId } : {}),
     ...(nextPayload !== payload ? { payload: nextPayload } : {}),
   };
@@ -342,6 +356,7 @@ export function migrateCachedRemoteSessionEvents(
     direct: source.direct,
     cursorMeta: { cursor: 0, lastPolledGlobalCursor: -1, replayEpoch: undefined },
     preserveHttpCursor: true,
+    bindingSnapshot: undefined,
   });
   return sessionEventCache.has(targetKey);
 }
@@ -455,23 +470,48 @@ function isSaveDataEnabled(): boolean {
 
 type InFlightPreload = { promise: Promise<boolean>; controller: AbortController; kind: 'pool' | 'warm' };
 
-export function createRemotePreloader(source: HistorySource) {
+export function createRemotePreloader(
+  source: HistorySource,
+  rateLimit?: Pick<BoundRateLimitCooldown, 'isCoolingDown'> & { onRateLimited?: (retryAfterMs: number) => void },
+) {
   const targets = new Map<string, WarmSession>();
   const inFlight = new Map<string, InFlightPreload>();
   const queue: string[] = [];
   let activeCount = 0;
   let lastActiveKey = '';
 
+  function resolveRateLimitGate(target: ActiveRemoteTarget): { blocked: boolean; localOnly: boolean } {
+    const coolingDown = Boolean(rateLimit?.isCoolingDown());
+    if (!coolingDown) return { blocked: false, localOnly: false };
+    const context = source();
+    const localOnly = canReadPureLocalHistory(target, context.runners, context.sessions);
+    return { blocked: !localOnly, localOnly };
+  }
+
   async function fetchAndCommit(target: ActiveRemoteTarget, turn: string | null, signal: AbortSignal, reconcileGap = false): Promise<boolean> {
+    const { blocked, localOnly } = resolveRateLimitGate(target);
+    if (blocked) return false;
     const epoch = cacheEpoch;
     const cached = peekRemoteSession(target) ?? null;
-    const result = await readRemoteHistory(target, cached, signal, source, undefined, false, true, reconcileGap);
+    const detailRequestedAt = Date.now();
+    const result = await readRemoteHistory(target, cached, signal, source, undefined, false, true, reconcileGap, {
+      localOnly,
+      onRateLimited: rateLimit?.onRateLimited,
+    });
     if (!result || signal.aborted || epoch !== cacheEpoch) return false;
     const live = peekRemoteSession(target)?.events ?? [];
     const events = mergeHistoryWithLiveEvents(result, cached, live);
     if (!events || (!result.truncatedReset && shouldRejectRegressiveBackgroundSnapshot(live, events, result.direct || cached?.direct))) return false;
+    const bindingSnapshot: CachedRemoteBindingSnapshot | undefined = result.detail?.binding
+      ? { runnerId: target.runnerId, binding: result.detail.binding, provider: result.detail.provider, requestedAt: detailRequestedAt }
+      : undefined;
     setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, events,
-      Math.max(result.cursorMeta.cursor, events.at(-1)?.cursor ?? 0), result);
+      Math.max(result.cursorMeta.cursor, events.at(-1)?.cursor ?? 0), {
+        commands: result.commands,
+        direct: result.direct,
+        cursorMeta: result.cursorMeta,
+        bindingSnapshot,
+      });
     const entry = peekRemoteSession(target);
     if (!entry) return false;
     entry.prepared = {
@@ -519,6 +559,10 @@ export function createRemotePreloader(source: HistorySource) {
   }
 
   function load(target: WarmSession, reconcileGap = false) {
+    if (resolveRateLimitGate(target).blocked) {
+      target.fingerprint = '';
+      return;
+    }
     if (target.request) {
       target.refreshPending = true;
       if (reconcileGap) target.reconcileGapPending = true;
@@ -526,7 +570,8 @@ export function createRemotePreloader(source: HistorySource) {
     }
     const key = remoteSessionCacheKey(target.runnerId, target.hubSessionId);
     if (inFlight.has(key)) {
-      if (reconcileGap) { target.refreshPending = true; target.reconcileGapPending = true; }
+      target.refreshPending = true;
+      if (reconcileGap) target.reconcileGapPending = true;
       return;
     }
     if (activeCount >= MAX_PRELOAD_CONCURRENCY) {
@@ -577,7 +622,7 @@ export function createRemotePreloader(source: HistorySource) {
   }
 
   function warm(target: ActiveRemoteTarget) {
-    if (isSaveDataEnabled()) return;
+    if (isSaveDataEnabled() || resolveRateLimitGate(target).blocked) return;
     const key = remoteSessionCacheKey(target.runnerId, target.hubSessionId);
     if (inFlight.has(key) || targets.get(key)?.request) return;
     const cached = peekRemoteSession(target);

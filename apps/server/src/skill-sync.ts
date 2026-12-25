@@ -41,7 +41,8 @@ function skillsEqual(a: SkillDocument, b: SkillDocument): boolean {
     a.content !== b.content ||
     a.autoLoad !== b.autoLoad ||
     a.enabled !== b.enabled ||
-    a.scanStatus !== b.scanStatus
+    a.scanStatus !== b.scanStatus ||
+    a.directory !== b.directory
   ) {
     return false;
   }

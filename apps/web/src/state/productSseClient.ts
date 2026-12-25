@@ -296,10 +296,11 @@ export async function compileStandalonePrompt(params: {
       : params.strengthProfile === 'weak-omo' ? (params.harnessMode === 'omo-dag' ? 'omo-dag' : 'omo-guarded')
       : params.harnessMode;
   const decision = routeTaskAndModel(model, analyzeTaskPrompt('Inspect workspace and execute task.', surface), diy, effectiveMode);
+  const activeTools = buildHarnessToolSchemas(decision, { tiered: true, surface });
   const args = {
     model, decision, diy, strengthProfile: params.strengthProfile, capabilities: params.hostCapabilities, skills: params.skills,
     memory: params.memory, startInstruction: params.startInstruction,
-    activeToolNames: buildHarnessToolSchemas(decision, { tiered: true, surface }).map((t) => t.name),
+    activeToolNames: activeTools.map((t) => t.name), toolSchemas: activeTools,
   };
   if (params.sessionId) {
     if (params.invalidate) localPromptCache.invalidate(params.sessionId);
@@ -574,7 +575,7 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
       ...(params.branchParentId !== undefined ? { branchParentId: params.branchParentId } : {}),
       contextPolicy: parseContextPolicy(readStoredUiPrefs().chat.contextPolicy),
       enableApprovals: true,
-      harnessMode: params.harnessMode, executionPlane: params.executionPlane, effort: params.effort || undefined,
+      harnessMode: params.harnessMode, executionPlane: params.executionPlane, effort: params.effort ?? '',
       upstreamBaseUrl: params.settings.upstreamBaseUrl, apiBaseUrl: params.settings.upstreamBaseUrl,
       ...(params.settings.upstreamApiKey ? { upstreamApiKey: params.settings.upstreamApiKey, apiKey: params.settings.upstreamApiKey } : {}),
     }),

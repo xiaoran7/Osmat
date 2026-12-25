@@ -23,6 +23,31 @@ export function unwrapDaemonResult(raw: unknown): Record<string, unknown> | null
   return inner ?? obj;
 }
 
+export function buildGatewayDegradationMeta(
+  cloudStatus: number,
+  cloudBody: Record<string, unknown>,
+  localOnly = false,
+  cloudRetryAfterMs?: number,
+): Record<string, unknown> | null {
+  const cloudOk = cloudStatus >= 200 && cloudStatus < 300;
+  if (localOnly || cloudOk || cloudBody.error === 'AGENTHUB_NOT_CONFIGURED') {
+    return null;
+  }
+  const gatewayMessage = typeof cloudBody.message === 'string' && cloudBody.message.trim()
+    ? cloudBody.message.trim()
+    : undefined;
+  return {
+    gateway_unavailable: true,
+    gateway_status: cloudStatus,
+    gateway_error: String(cloudBody.error ?? ''),
+    ...(gatewayMessage ? { gateway_message: gatewayMessage } : {}),
+    gateway_auth_error: cloudStatus === 401 || cloudStatus === 403,
+    ...(typeof cloudRetryAfterMs === 'number' && Number.isFinite(cloudRetryAfterMs) && cloudRetryAfterMs >= 0
+      ? { gateway_retry_after_ms: Math.round(cloudRetryAfterMs) }
+      : {}),
+  };
+}
+
 export function isRemoteWorkspaceId(value: unknown): value is string {
   return typeof value === 'string' && REMOTE_WORKSPACE_ID_RE.test(value.trim());
 }
@@ -57,7 +82,7 @@ export function localWorkspaces(raw: unknown) {
 }
 
 export function normalizePathSlashes(raw: string): string {
-  let out = raw.trim().replace(/\\/g, '/');
+  let out = raw.trim().replace(/\\/g, '/').replace(/^\/\/\?\//, '');
   out = out.replace(/^([A-Za-z]):\s+/, '$1:/');
   out = out.replace(/^([A-Za-z]):\/+/, '$1:/');
   out = out.replace(/\/{2,}/g, '/');
@@ -450,9 +475,11 @@ function resolveMergedDesktopActive(
   binding: Record<string, unknown>,
   controlConnected: unknown,
   incomingStale: boolean,
+  incomingNewer = false,
 ): boolean | undefined {
   if (controlConnected === true) return false;
   if (!incomingStale && typeof binding.desktop_active === 'boolean') return binding.desktop_active;
+  if (incomingNewer) return false;
   if (typeof prevBinding.desktop_active === 'boolean') return prevBinding.desktop_active;
   if (typeof prev.desktop_active === 'boolean') return prev.desktop_active;
   if (typeof binding.desktop_active === 'boolean') return binding.desktop_active;
@@ -548,6 +575,7 @@ export function mergeDedupedRemoteSessions(
       const incomingActivityMs = readActivityAtMs(binding);
       // Treat live local snapshot as stale ONLY when it carries an explicit older timestamp.
       const incomingStale = prevActivityMs > 0 && incomingActivityMs > 0 && incomingActivityMs < prevActivityMs;
+      const incomingNewer = prevActivityMs > 0 && incomingActivityMs > prevActivityMs;
       const maxActivityMs = Math.max(prevActivityMs, incomingActivityMs);
       if (
         !sameHubId &&
@@ -589,6 +617,7 @@ export function mergeDedupedRemoteSessions(
         binding,
         resolvedControlConnected,
         incomingStale,
+        incomingNewer,
       );
       setAt(existingIdx, {
         ...prev,

@@ -11,6 +11,7 @@ import dev.tanner.osmat.MainActivity
 import dev.tanner.osmat.R
 import dev.tanner.osmat.keepalive.OsmatNotificationHelper
 import dev.tanner.osmat.keepalive.OsmatWorkOverlayManager
+import dev.tanner.osmat.keepalive.matchesAgentHubSessionKey
 
 /**
  * Unified FCM data-only payload dispatcher supporting both Osmat native Hub pushes
@@ -188,34 +189,51 @@ internal object AgentHubFcmPayloadHandler {
         seenEventIds.remove("approval:$clean")
     }
 
+    private fun matchesTurnDedupEntry(entryKey: String, sessionKey: String, turnId: String): Boolean {
+        if (!entryKey.startsWith("turn:")) return false
+        val suffix = ":$turnId"
+        if (entryKey.length <= "turn:".length + suffix.length || !entryKey.endsWith(suffix)) return false
+        val recordedSessionKey = entryKey.substring("turn:".length, entryKey.length - suffix.length)
+        return matchesAgentHubSessionKey(recordedSessionKey, sessionKey)
+    }
+
     @Synchronized
     fun duplicateCompletion(key: String, turnId: String, sentAtMs: Long? = null, nowMs: Long = System.currentTimeMillis()): Boolean {
         pruneExpiredLocked(nowMs)
-        val observedKey = "observed:$key"
-        val blankKey = "blank:$key"
-        if (turnId.isBlank()) {
-            val observed = seenEventIds[observedKey]
-            val duplicate = if (observed != null && nowMs - observed <= DEDUP_TTL_MS) {
-                if (sentAtMs != null && sentAtMs > 0L) {
-                    sentAtMs <= observed + COMPLETION_CLOCK_SKEW_MS && nowMs - sentAtMs <= DEDUP_TTL_MS
-                } else {
-                    nowMs >= observed && nowMs - observed <= COMPLETION_CLOCK_SKEW_MS
-                }
-            } else {
-                false
+        val cleanKey = key.trim()
+        val cleanTurnId = turnId.trim()
+        val observedKey = "observed:$cleanKey"
+        val blankKey = "blank:$cleanKey"
+        if (cleanTurnId.isBlank()) {
+            val duplicate = seenEventIds.entries.any { (entryKey, observed) ->
+                entryKey.startsWith("observed:") &&
+                    nowMs - observed <= DEDUP_TTL_MS &&
+                    matchesAgentHubSessionKey(entryKey.removePrefix("observed:"), cleanKey) &&
+                    if (sentAtMs != null && sentAtMs > 0L) {
+                        sentAtMs <= observed + COMPLETION_CLOCK_SKEW_MS && nowMs - sentAtMs <= DEDUP_TTL_MS
+                    } else {
+                        nowMs >= observed && nowMs - observed <= COMPLETION_CLOCK_SKEW_MS
+                    }
             }
             if (duplicate) return true
             recordSeenLocked(observedKey, nowMs)
             recordSeenLocked(blankKey, nowMs)
             return false
         }
-        val turnKey = "turn:$key:$turnId"
-        val seenTurn = seenEventIds[turnKey]
-        if (seenTurn != null && nowMs - seenTurn <= DEDUP_TTL_MS) return true
-        val blankObserved = seenEventIds[blankKey]
-        if (blankObserved != null && nowMs >= blankObserved && nowMs - blankObserved <= COMPLETION_CLOCK_SKEW_MS) {
+        val turnKey = "turn:$cleanKey:$cleanTurnId"
+        val seenTurn = seenEventIds.entries.any { (entryKey, ts) ->
+            nowMs - ts <= DEDUP_TTL_MS && matchesTurnDedupEntry(entryKey, cleanKey, cleanTurnId)
+        }
+        if (seenTurn) return true
+        val matchedBlankKey = seenEventIds.entries.lastOrNull { (entryKey, blankObserved) ->
+            entryKey.startsWith("blank:") &&
+                matchesAgentHubSessionKey(entryKey.removePrefix("blank:"), cleanKey) &&
+                nowMs >= blankObserved &&
+                nowMs - blankObserved <= COMPLETION_CLOCK_SKEW_MS
+        }?.key
+        if (matchedBlankKey != null) {
             recordSeenLocked(turnKey, nowMs)
-            seenEventIds.remove(blankKey)
+            seenEventIds.remove(matchedBlankKey)
             return true
         }
         seenEventIds.remove(blankKey)
@@ -352,6 +370,7 @@ internal object AgentHubFcmPayloadHandler {
         onRemotePushFinished: (String, String, Long) -> Unit = OsmatWorkOverlayManager::onRemotePushFinished,
         deliverNotification: (Context, Int, String, String, String?, String, Boolean) -> Boolean = ::postNotification,
         onRemoteQuestionCancelled: (String, String?, String) -> Unit = OsmatWorkOverlayManager::onRemoteQuestionCancelled,
+        playAlertSound: (Context) -> Boolean = OsmatNotificationHelper::playAlertSound,
     ): Boolean {
         val type = data["type"]?.trim()?.lowercase()
         val completion = type == "reply" || type == "desktop_idle" || type == "error"
@@ -385,16 +404,22 @@ internal object AgentHubFcmPayloadHandler {
                     else -> (type == "test" || (if (action.sessionKey != null) !OsmatNotificationHelper.isSessionInForeground(action.sessionKey) else !OsmatNotificationHelper.isForegroundVisible)) &&
                         OsmatNotificationHelper.isAlertsEnabled(context) && OsmatNotificationHelper.isNotificationPermissionGranted(context)
                 }
-                if (!allowed) return false
-                if (shouldDropDuplicate(action.eventId)) return false
+                if (completion) {
+                    if (shouldDropDuplicate(action.eventId)) return false
+                    if (action.sessionKey != null && duplicateCompletion(action.sessionKey, turnId, sentAtMs)) return false
+                    if (action.sessionKey != null) {
+                        onRemotePushFinished(action.sessionKey, turnId, sentAtMs)
+                    }
+                    if (!allowed) return false
+                } else {
+                    if (!allowed) return false
+                    if (shouldDropDuplicate(action.eventId)) return false
+                }
                 val isApproval = action.kind == "approval" && !action.targetId.isNullOrBlank()
                 if (isApproval && duplicateApproval(action.targetId)) return false
-                if (completion && action.sessionKey != null && duplicateCompletion(action.sessionKey, turnId, sentAtMs)) return false
-                if (completion && action.sessionKey != null) {
-                    onRemotePushFinished(action.sessionKey, turnId, sentAtMs)
-                }
                 val delivered = if (type != "test" && OsmatNotificationHelper.isSessionInForeground(action.sessionKey)) {
-                    OsmatNotificationHelper.playAlertSound(context)
+                    playAlertSound(context)
+                    true
                 } else {
                     deliverNotification(
                         context,

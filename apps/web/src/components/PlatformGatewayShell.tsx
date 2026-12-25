@@ -10,8 +10,6 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import {
   PLATFORM_AUTH_EXPIRED_EVENT,
   PlatformGatewayContext,
-  confirmPlatformPasswordReset,
-  consumeUrlHashToken,
   fetchPlatformAccount,
   fetchPlatformAuthStatus,
   isPlatformGatewayBuild,
@@ -32,7 +30,7 @@ import { disablePlatformWebPush } from '../lib/platformPush';
 import { readStoredOsmatTheme, applyOsmatTheme, resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
 import { BrandLogo } from './BrandLogo';
 import { IconExternalLink, IconEye, IconEyeOff, IconRefresh } from './Icons';
-import { AuthTopBar, VerifyEmailView } from './PlatformVerifyEmailView';
+import { AuthTopBar, ResetPasswordView, VerifyEmailView } from './PlatformVerifyEmailView';
 import {
   persistStoredLocale,
   readStoredLocale,
@@ -41,7 +39,7 @@ import {
   useDocumentMetadata,
 } from '../utils/useDocumentMetadata';
 
-export { VerifyEmailView };
+export { ResetPasswordView, VerifyEmailView };
 
 export function resolvePlatformTenantScope(account: PlatformAccountView | null | undefined): string {
   return account ? `${account.user.user_id}:${account.workspace?.workspace_owner_id ?? ''}` : '';
@@ -63,6 +61,15 @@ export async function recheckPlatformAuthSession(): Promise<boolean> {
   return true;
 }
 
+export function applyFetchedPlatformAccount(next: PlatformAccountView | null): PlatformAccountView | null {
+  setBootstrapSwrTenantScope(resolvePlatformTenantScope(next));
+  if (!next) {
+    clearPlatformTenantCaches();
+    void disablePlatformWebPush({ skipServerDelete: true }).catch(() => {});
+  }
+  return next;
+}
+
 const BASIC_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function validateGatewayEmail(raw: string, isEn: boolean, forgot = false): string {
@@ -75,119 +82,7 @@ export function validateGatewayEmail(raw: string, isEn: boolean, forgot = false)
   return '';
 }
 
-export function ResetPasswordView({
-  locale,
-  onToggleLocale,
-  themeMode,
-  onToggleTheme,
-}: {
-  locale: 'zh' | 'en';
-  onToggleLocale: () => void;
-  themeMode: OsmatThemeMode;
-  onToggleTheme: () => void;
-}) {
-  const isEn = locale === 'en';
-  const [token] = useState(() => consumeUrlHashToken());
-  const validToken = /^[A-Za-z0-9_-]{43}$/.test(token);
-  const [password, setPassword] = useState('');
-  const [showPw, setShowPw] = useState(false);
-  const [phase, setPhase] = useState<'ready' | 'saving' | 'changed' | 'invalid'>(validToken ? 'ready' : 'invalid');
-  const [error, setError] = useState('');
-  const pwRef = useRef<HTMLInputElement | null>(null);
-
-  useDocumentMetadata({ locale, title: resolveGatewayDocumentTitle('reset-password', locale) });
-
-  const onSubmit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (phase === 'saving') return;
-    setError('');
-    if (password.length < 10) {
-      setError(isEn ? 'Password must be at least 10 characters.' : '新密码至少需要 10 个字符');
-      pwRef.current?.focus();
-      return;
-    }
-    setPhase('saving');
-    try {
-      await confirmPlatformPasswordReset({ token, password });
-      setPhase('changed');
-    } catch (err) {
-      setError(platformAccountErrorMessage(err, isEn));
-      setPhase('ready');
-    }
-  };
-
-  return (
-    <div className="osmat-auth-page">
-      <AuthTopBar locale={locale} onToggleLocale={onToggleLocale} themeMode={themeMode} onToggleTheme={onToggleTheme} />
-      <main className="osmat-auth-main">
-        <section
-          className="osmat-auth-card"
-          aria-live={phase === 'ready' || phase === 'saving' ? undefined : 'polite'}
-        >
-          <div className="osmat-auth-head">
-            <BrandLogo size={42} variant="badge" />
-            <h1>
-              {phase === 'invalid'
-                ? (isEn ? 'Link unavailable' : '重置链接无效')
-                : phase === 'changed'
-                  ? (isEn ? 'Password updated' : '密码已更新')
-                  : (isEn ? 'Set a new password' : '设置新密码')}
-            </h1>
-            {phase === 'invalid' ? (
-              <p className="osmat-auth-sub">{isEn ? 'This reset link is invalid or incomplete.' : '重置链接无效或不完整。'}</p>
-            ) : phase === 'changed' ? (
-              <p className="osmat-auth-sub">{isEn ? 'All existing web sessions have been signed out. Sign in with your new password.' : '已有网页会话已全部撤销，请使用新密码重新登录。'}</p>
-            ) : null}
-          </div>
-
-          {phase === 'ready' || phase === 'saving' ? (
-            <form className="osmat-auth-form" method="post" noValidate onSubmit={(e) => void onSubmit(e)}>
-              <div className="osmat-auth-field">
-                <label htmlFor="osmat-reset-pw">{isEn ? 'New password (10+ characters)' : '新密码（至少 10 位）'}</label>
-                <div className="osmat-auth-pw-wrap">
-                  <input
-                    ref={pwRef}
-                    id="osmat-reset-pw"
-                    name="password"
-                    type={showPw ? 'text' : 'password'}
-                    className="osmat-auth-input"
-                    autoComplete="new-password"
-                    enterKeyHint="done"
-                    minLength={10}
-                    required
-                    value={password}
-                    onChange={(e) => { setPassword(e.target.value); if (error) setError(''); }}
-                    aria-invalid={error ? true : undefined}
-                    aria-describedby={error ? 'osmat-reset-pw-error' : undefined}
-                  />
-                  <button
-                    type="button"
-                    className="osmat-auth-pw-toggle"
-                    aria-pressed={showPw}
-                    aria-label={showPw ? (isEn ? 'Hide password' : '隐藏密码') : (isEn ? 'Show password' : '显示密码')}
-                    onClick={() => setShowPw((v) => !v)}
-                  >
-                    {showPw ? <IconEyeOff size={17} /> : <IconEye size={17} />}
-                  </button>
-                </div>
-              </div>
-              {error ? <p id="osmat-reset-pw-error" className="osmat-auth-alert is-error" role="alert">{error}</p> : null}
-              <button type="submit" className="osmat-auth-submit" disabled={phase === 'saving'}>
-                {phase === 'saving' ? (isEn ? 'Updating…' : '正在更新…') : (isEn ? 'Update password' : '更新密码')}
-              </button>
-            </form>
-          ) : (
-            <a className="osmat-auth-submit" href="/">
-              {isEn ? 'Back to sign in' : '返回登录'}
-            </a>
-          )}
-        </section>
-      </main>
-    </div>
-  );
-}
-
-function BootSkeleton({ locale }: { locale: 'zh' | 'en' }) {
+export function BootSkeleton({ locale }: { locale: 'zh' | 'en' }) {
   useDocumentMetadata({ locale, title: resolveGatewayDocumentTitle('boot', locale) });
   return (
     <div className="osmat-boot-shell" role="status" aria-label={locale === 'en' ? 'Connecting to Osmat' : '正在连接 Osmat'}>
@@ -204,7 +99,7 @@ function BootSkeleton({ locale }: { locale: 'zh' | 'en' }) {
           <div className="osmat-skeleton-card" style={{ height: 22, width: 180 }} />
         </div>
         <div className="osmat-boot-stage">
-          <BrandLogo size={46} variant="badge" />
+          <BrandLogo size={46} variant="mono" />
           <div className="osmat-skeleton-card" style={{ height: 26, width: 220 }} />
           <div className="osmat-skeleton-card" style={{ height: 96, width: 'min(680px, 100%)', borderRadius: 20 }} />
         </div>
@@ -626,7 +521,7 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
   });
 
   const refreshAccount = useCallback(async (): Promise<PlatformAccountView | null> => {
-    const next = await fetchPlatformAccount();
+    const next = applyFetchedPlatformAccount(await fetchPlatformAccount());
     applyAccountScope(next);
     setBootError(null);
     setAccount(next);

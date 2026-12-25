@@ -15,6 +15,7 @@ import {
   cardAccountIdentity,
   cleanMagpieCardTitle,
   formatMagpieHttpStatus,
+  formatMagpieOptionalCount,
   formatMagpieOptionalTokens,
   formatMagpieOptionalUsd,
   formatMagpieResetTime,
@@ -237,21 +238,26 @@ export function MagpieStageUsageTab({
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
                 {(() => {
-                  const top = [...usage.byModel].sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 8);
-                  const maxTok = Math.max(1, ...top.map((r) => r.totalTokens));
-                  return top.map((row) => (
-                    <div key={row.key} className="mp-bar-row">
-                      <div className="mp-bar-head">
-                        <span className="mp-bar-label mono" title={row.label || row.key}>{row.label || row.key}</span>
-                        <span className="mp-bar-val tabular">
-                          {m.mpRequestsCount(row.requests)} · {formatCompactTokens(row.totalTokens)} · {formatUsd(row.costUsd)}
-                        </span>
+                  const top = [...usage.byModel].sort((a, b) => (b.totalTokens ?? -1) - (a.totalTokens ?? -1)).slice(0, 8);
+                  const maxTok = Math.max(1, ...top.map((r) => r.totalTokens ?? 0));
+                  return top.map((row) => {
+                    const widthPct = row.totalTokens !== null && row.totalTokens > 0
+                      ? Math.max(4, Math.round((row.totalTokens / maxTok) * 100))
+                      : 0;
+                    return (
+                      <div key={row.key} className="mp-bar-row">
+                        <div className="mp-bar-head">
+                          <span className="mp-bar-label mono" title={row.label || row.key}>{row.label || row.key}</span>
+                          <span className="mp-bar-val tabular">
+                            {m.mpRequestsCount(formatMagpieOptionalCount(row.requests))} · {formatMagpieOptionalTokens(row.totalTokens)} · {formatMagpieOptionalUsd(row.costUsd)}
+                          </span>
+                        </div>
+                        <div className="mp-bar-track">
+                          <div className="mp-bar-fill" style={{ width: `${widthPct}%` }} />
+                        </div>
                       </div>
-                      <div className="mp-bar-track">
-                        <div className="mp-bar-fill" style={{ width: `${Math.max(4, Math.round((row.totalTokens / maxTok) * 100))}%` }} />
-                      </div>
-                    </div>
-                  ));
+                    );
+                  });
                 })()}
               </div>
             </div>
@@ -265,21 +271,26 @@ export function MagpieStageUsageTab({
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
                 {(() => {
-                  const top = [...usage.byProvider].sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 8);
-                  const maxTok = Math.max(1, ...top.map((r) => r.totalTokens));
-                  return top.map((row) => (
-                    <div key={row.key} className="mp-bar-row">
-                      <div className="mp-bar-head">
-                        <span className="mp-bar-label">{row.label || row.key}</span>
-                        <span className="mp-bar-val tabular">
-                          {m.mpRequestsCount(row.requests)} · {formatCompactTokens(row.totalTokens)} · {formatUsd(row.costUsd)}
-                        </span>
+                  const top = [...usage.byProvider].sort((a, b) => (b.totalTokens ?? -1) - (a.totalTokens ?? -1)).slice(0, 8);
+                  const maxTok = Math.max(1, ...top.map((r) => r.totalTokens ?? 0));
+                  return top.map((row) => {
+                    const widthPct = row.totalTokens !== null && row.totalTokens > 0
+                      ? Math.max(4, Math.round((row.totalTokens / maxTok) * 100))
+                      : 0;
+                    return (
+                      <div key={row.key} className="mp-bar-row">
+                        <div className="mp-bar-head">
+                          <span className="mp-bar-label">{row.label || row.key}</span>
+                          <span className="mp-bar-val tabular">
+                            {m.mpRequestsCount(formatMagpieOptionalCount(row.requests))} · {formatMagpieOptionalTokens(row.totalTokens)} · {formatMagpieOptionalUsd(row.costUsd)}
+                          </span>
+                        </div>
+                        <div className="mp-bar-track">
+                          <div className="mp-bar-fill" style={{ width: `${widthPct}%` }} />
+                        </div>
                       </div>
-                      <div className="mp-bar-track">
-                        <div className="mp-bar-fill" style={{ width: `${Math.max(4, Math.round((row.totalTokens / maxTok) * 100))}%` }} />
-                      </div>
-                    </div>
-                  ));
+                    );
+                  });
                 })()}
               </div>
             </div>
@@ -302,7 +313,7 @@ export function MagpieStageUsageTab({
                   <div className="mp-ledger-main">
                     <strong className="mono">{r.model}</strong>
                     <span className="mp-muted tabular">
-                      {r.account || r.provider || 'default'} · ↑{formatCompactTokens(r.inputTokens)} ↓{formatCompactTokens(r.outputTokens)}
+                      {r.account || r.provider || 'default'} · ↑{formatMagpieOptionalTokens(r.inputTokens)} ↓{formatMagpieOptionalTokens(r.outputTokens)}
                       {r.cacheReadTokens && r.cacheReadTokens > 0 ? `${m.mpCacheShortPrefix}${formatCompactTokens(r.cacheReadTokens)}` : ''}
                       {r.ttftMs !== undefined ? ` · TTFT ${r.ttftMs}ms` : ''}
                       {r.latencyMs !== undefined ? ` · ${r.latencyMs}ms` : ''}

@@ -268,6 +268,7 @@ describe('Remote desktop wheel deltaMode scaling, coalescing, and direct-drag fl
       props.onWheel!({ clientX: 480, clientY: 270, deltaX: 0, deltaY: 25, deltaMode: 0 });
       expect(sent).toHaveLength(0);
       const preventDefault = vi.fn();
+      const stopPropagation = vi.fn();
       props.onKeyDown!({
         key: 'a',
         code: 'KeyA',
@@ -277,8 +278,10 @@ describe('Remote desktop wheel deltaMode scaling, coalescing, and direct-drag fl
         metaKey: false,
         nativeEvent: { isComposing: false },
         preventDefault,
+        stopPropagation,
       });
       expect(preventDefault).toHaveBeenCalledTimes(1);
+      expect(stopPropagation).toHaveBeenCalledTimes(1);
       expect(sent).toEqual([
         { kind: 'wheel', x: 0.5, y: 0.5, delta_x: 0, delta_y: -25 },
         { kind: 'text', text: 'a' },

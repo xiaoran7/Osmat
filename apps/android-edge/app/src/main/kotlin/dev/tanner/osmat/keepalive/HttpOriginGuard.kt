@@ -22,6 +22,21 @@ class HttpOriginGuard {
     companion object {
         private val SAFE_READ_METHODS = setOf("GET", "HEAD", "OPTIONS")
         private val ALLOWED_FETCH_SITES = setOf("same-origin", "none")
+        private val EMBEDDED_URL_CREDS_REGEX = Regex("^([a-zA-Z][a-zA-Z0-9+.-]*://)[^@\\s/]+@")
+
+        fun stripEmbeddedUrlCredentials(rawUrl: String): String {
+            val clean = rawUrl.replace("\r", "").replace("\n", "").trim()
+            if (clean.isEmpty()) return ""
+            val uri = runCatching { URI(clean) }.getOrNull()
+            if (uri != null && !uri.rawUserInfo.isNullOrEmpty() && !uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) {
+                val portPart = if (uri.port > 0) ":${uri.port}" else ""
+                val pathPart = uri.rawPath.orEmpty().trimEnd('/')
+                val queryPart = uri.rawQuery?.let { "?$it" }.orEmpty()
+                val fragPart = uri.rawFragment?.let { "#$it" }.orEmpty()
+                return "${uri.scheme}://${uri.host}$portPart$pathPart$queryPart$fragPart"
+            }
+            return EMBEDDED_URL_CREDS_REGEX.replaceFirst(clean, "$1")
+        }
 
         fun isHostAllowed(hostHeader: String?, boundPort: Int): Boolean {
             if (hostHeader == null) return true

@@ -9,6 +9,13 @@
  * Author: Tanner
  */
 import { buildUnifiedDiffPatch } from '@osmat/harness/unified-diff';
+import {
+  consumeHunkBudget,
+  isGitExtendedHeader,
+  isOutsideHunkFileHeader,
+  parseHunkHeader,
+  type HunkBudget,
+} from './unifiedDiffHunkHelpers';
 
 export type DiffLineKind = 'add' | 'del' | 'hunk' | 'meta' | 'ctx';
 
@@ -54,7 +61,6 @@ const WRITE_TOOL_RE =
 const EDIT_TOOL_RE =
   /\b(?:edit|edit_file|multiedit|multi_edit|replace|replace_file_content|multi_replace_file_content|str_replace|str_replace_editor|patch|patch_file|apply_patch|apply_diff|search_replace|filechange|file_change|update_file|modify_file)\b|文件修改/i;
 const DELETE_TOOL_RE = /\b(?:delete_file|remove_file|rm_file|unlink_file)\b/i;
-const HUNK_HEADER_RE = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/;
 
 function cleanFilePath(raw: string | undefined, fallback = ''): string {
   const s = (raw ?? '')
@@ -81,7 +87,7 @@ function cleanFilePath(raw: string | undefined, fallback = ''): string {
   return fb.replace(REDACTED_RE, '').trim() || 'file';
 }
 
-function normalizePathKey(filePath: string): string {
+export function normalizePathKey(filePath: string): string {
   return filePath.replace(/\\/g, '/').replace(/^\.\//, '').trim().toLowerCase();
 }
 
@@ -114,36 +120,57 @@ export function annotateUnifiedLines(rawLines: readonly string[]): {
   let removed = 0;
   let oldNum: number | undefined;
   let newNum: number | undefined;
+  const budget: HunkBudget = { oldRemaining: 0, newRemaining: 0 };
   const lines: ParsedDiffLine[] = [];
 
-  for (const line of rawLines) {
-    if (line.startsWith('diff --git ') || line.startsWith('index ') || line.startsWith('--- ') || line.startsWith('+++ ')) {
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const line = rawLines[i]!;
+    if (line.startsWith('diff --git ')) {
+      budget.oldRemaining = 0;
+      budget.newRemaining = 0;
+      oldNum = undefined;
+      newNum = undefined;
       lines.push({ kind: 'meta', text: line });
       continue;
     }
     if (line.startsWith('@@')) {
-      const m = HUNK_HEADER_RE.exec(line);
-      if (m) {
-        oldNum = Number.parseInt(m[1]!, 10);
-        newNum = Number.parseInt(m[2]!, 10);
+      const h = parseHunkHeader(line);
+      if (h) {
+        oldNum = h.oldStart;
+        newNum = h.newStart;
+        budget.oldRemaining = h.oldCount;
+        budget.newRemaining = h.newCount;
+      } else {
+        budget.oldRemaining = 0;
+        budget.newRemaining = 0;
       }
       lines.push({ kind: 'hunk', text: line });
+      continue;
+    }
+    if (line.startsWith('\\ No newline') || line.startsWith('... (')) {
+      lines.push({ kind: 'meta', text: line });
+      continue;
+    }
+
+    const inHunk = budget.oldRemaining > 0 || budget.newRemaining > 0;
+    if (!inHunk && (line.startsWith('index ') || isGitExtendedHeader(line) || isOutsideHunkFileHeader(rawLines, i))) {
+      oldNum = undefined;
+      newNum = undefined;
+      lines.push({ kind: 'meta', text: line });
       continue;
     }
     if (line.startsWith('+')) {
       added += 1;
       lines.push({ kind: 'add', text: line, ...(newNum !== undefined ? { newLine: newNum } : {}) });
       if (newNum !== undefined) newNum += 1;
+      consumeHunkBudget(budget, line);
       continue;
     }
     if (line.startsWith('-')) {
       removed += 1;
       lines.push({ kind: 'del', text: line, ...(oldNum !== undefined ? { oldLine: oldNum } : {}) });
       if (oldNum !== undefined) oldNum += 1;
-      continue;
-    }
-    if (line.startsWith('\\ No newline') || line.startsWith('... (')) {
-      lines.push({ kind: 'meta', text: line });
+      consumeHunkBudget(budget, line);
       continue;
     }
     lines.push({
@@ -154,6 +181,7 @@ export function annotateUnifiedLines(rawLines: readonly string[]): {
     });
     if (oldNum !== undefined) oldNum += 1;
     if (newNum !== undefined) newNum += 1;
+    consumeHunkBudget(budget, line);
   }
 
   return { lines, added, removed };
@@ -184,6 +212,7 @@ function buildParsedFromUnified(rawPatch: string, fallbackTitle = ''): ParsedDif
   let oldPath = '';
   let newPath = '';
   for (const line of rawLines) {
+    if (line.startsWith('@@')) break;
     if (line.startsWith('--- ')) oldPath = extractDiffHeaderPath(line);
     else if (line.startsWith('+++ ')) newPath = extractDiffHeaderPath(line);
     if (oldPath && newPath) break;
@@ -222,11 +251,14 @@ export function parseAllUnifiedDiffs(raw: string | undefined, fallbackTitle = ''
 
   const sections: string[][] = [];
   let current: string[] = [];
+  const budget: HunkBudget = { oldRemaining: 0, newRemaining: 0 };
 
   for (let i = 0; i < rawLines.length; i += 1) {
     const line = rawLines[i]!;
     const isGitBoundary = line.startsWith('diff --git ');
     const isHeaderBoundary =
+      budget.oldRemaining === 0 &&
+      budget.newRemaining === 0 &&
       line.startsWith('--- ') &&
       i + 1 < rawLines.length &&
       rawLines[i + 1]!.startsWith('+++ ') &&
@@ -236,7 +268,19 @@ export function parseAllUnifiedDiffs(raw: string | undefined, fallbackTitle = ''
       sections.push(current);
       current = [];
     }
+    if (isGitBoundary) {
+      budget.oldRemaining = 0;
+      budget.newRemaining = 0;
+    }
     current.push(line);
+
+    if (line.startsWith('@@')) {
+      const h = parseHunkHeader(line);
+      budget.oldRemaining = h ? h.oldCount : 0;
+      budget.newRemaining = h ? h.newCount : 0;
+    } else if (budget.oldRemaining > 0 || budget.newRemaining > 0) {
+      consumeHunkBudget(budget, line);
+    }
   }
   if (current.length > 0) sections.push(current);
 

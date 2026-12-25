@@ -74,6 +74,7 @@ export function validateAndEnrichReadSessionPage(
 
 export function crossDeviceToolErrorStatus(result: { ok: boolean; code?: string }): number {
   if (result.ok) return 200;
+  if (result.code === 'CLIENT_ABORTED') return 499;
   if (result.code === 'CROSS_DEVICE_TOOL_DISABLED') return 403;
   if (result.code && BAD_REQUEST_TOOL_CODES.has(result.code)) return 400;
   if (result.code === 'RUNNER_OFFLINE' || result.code === 'NO_ONLINE_PHONE_NODE') return 404;

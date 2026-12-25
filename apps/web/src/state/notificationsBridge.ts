@@ -28,6 +28,9 @@ export interface OsmatNotificationMetadata {
   type?: 'reply' | 'approval' | 'test' | 'alert';
   sessionId?: string;
   approvalId?: string;
+  runnerId?: string;
+  hubSessionId?: string;
+  questionId?: string;
 }
 
 export type NotificationPermissionState = 'granted' | 'prompt' | 'blocked' | 'unsupported';
@@ -193,21 +196,35 @@ export async function dispatchOsmatNotification(
   const hasAndroidBridge = Boolean(bridge?.postAlertNotification);
   const inTauri = isTauriDesktopHost();
 
+  const sessionId = meta?.sessionId?.trim() || undefined;
   const focused = bridge?.isAppInForeground?.() ?? (typeof document !== 'undefined' && !document.hidden && document.hasFocus());
-  if (!nativeAlreadyHandlesAlert && typeof window !== 'undefined' && (forceEvenIfFocused || !focused)) {
+  const delegateSessionAlertToAndroid = hasAndroidBridge && Boolean(sessionId);
+  if (
+    !nativeAlreadyHandlesAlert &&
+    typeof window !== 'undefined' &&
+    (forceEvenIfFocused || !focused || delegateSessionAlertToAndroid)
+  ) {
     if (bridge?.postAlertNotification) {
-      const sessionId = meta?.sessionId?.trim() || undefined;
       if (sessionId) {
         try {
           localShown = Boolean(bridge.postAlertNotification(title, body, sessionId));
         } catch {
-          localShown = Boolean(bridge.postAlertNotification(title, body));
+          if (focused && !forceEvenIfFocused) {
+            bridge.playAlertSound?.();
+          } else {
+            localShown = Boolean(bridge.postAlertNotification(title, body));
+          }
         }
       } else {
         localShown = Boolean(bridge.postAlertNotification(title, body));
       }
     } else if (inTauri) {
-      localShown = await notifyDesktopNative(title, body);
+      localShown = await notifyDesktopNative(title, body, {
+        sessionId: meta?.sessionId,
+        runnerId: meta?.runnerId,
+        hubSessionId: meta?.hubSessionId,
+        questionId: meta?.questionId,
+      });
     } else if ('Notification' in window && Notification.permission === 'granted') {
       try {
         const notif = new Notification(title, {

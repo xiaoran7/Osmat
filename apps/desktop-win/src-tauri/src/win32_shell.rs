@@ -20,9 +20,9 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GetClientRect, IsIconic, IsZoomed,
-    SetForegroundWindow, ShowWindow, ASFW_ANY, HTCAPTION, HTCLIENT, SW_RESTORE, SW_SHOWMAXIMIZED,
-    SW_SHOWNORMAL, WM_DPICHANGED, LoadIconW, SendMessageW, ICON_BIG, IDI_APPLICATION, WM_SETICON,
-    WM_ERASEBKGND, WM_NCDESTROY, WM_NCHITTEST,
+    SetForegroundWindow, ShowWindow, ASFW_ANY, HTCAPTION, HTCLIENT, SHOW_WINDOW_CMD, SW_RESTORE,
+    SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNORMAL, WM_DPICHANGED, LoadIconW, SendMessageW,
+    ICON_BIG, IDI_APPLICATION, WM_SETICON, WM_ERASEBKGND, WM_NCDESTROY, WM_NCHITTEST,
 };
 
 const OSMAT_SUBCLASS_ID: usize = 0x054D_4154;
@@ -70,7 +70,7 @@ struct CaptionLayoutState {
     interactive_px_rects: Vec<RECT>,
 }
 
-fn sanitize_zoom_factor(raw: f64) -> f64 {
+pub fn sanitize_zoom_factor(raw: f64) -> f64 {
     if raw.is_finite() {
         raw.clamp(0.75, 1.35)
     } else {
@@ -256,17 +256,32 @@ pub fn allow_host_set_foreground(host_pid: Option<u32>) -> bool {
     unsafe { AllowSetForegroundWindow(target_pid).is_ok() }
 }
 
+pub fn select_show_window_cmd(
+    is_iconic: bool,
+    is_zoomed: bool,
+    activate_focus: bool,
+) -> Option<SHOW_WINDOW_CMD> {
+    if !activate_focus {
+        return (!is_iconic).then_some(SW_SHOWNA);
+    }
+    if is_iconic {
+        Some(SW_RESTORE)
+    } else if is_zoomed {
+        Some(SW_SHOWMAXIMIZED)
+    } else {
+        Some(SW_SHOWNORMAL)
+    }
+}
+
 /// Uncloaks and guarantees `WS_VISIBLE` while preserving maximized (`IsZoomed`) state,
 /// even if the launcher passed `STARTUPINFO.wShowWindow = SW_HIDE` (unlike `SW_SHOWDEFAULT`).
 pub fn force_reveal_and_focus_hwnd(hwnd: HWND, activate_focus: bool) {
     let _ = set_window_cloak(hwnd, false);
     unsafe {
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else if IsZoomed(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
-        } else {
-            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        let is_iconic = IsIconic(hwnd).as_bool();
+        let is_zoomed = IsZoomed(hwnd).as_bool();
+        if let Some(cmd) = select_show_window_cmd(is_iconic, is_zoomed, activate_focus) {
+            let _ = ShowWindow(hwnd, cmd);
         }
         if activate_focus {
             let _ = BringWindowToTop(hwnd);
@@ -399,6 +414,8 @@ unsafe extern "system" fn osmat_subclass_proc(
 mod tests {
     use super::*;
 
+    static TEST_GLOBAL_STATE_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn caption_hit_rects_clamp_non_finite_heights_and_bound_rect_count() {
         assert_eq!(sanitize_top_bar_height(f64::NAN), 0.0);
@@ -479,6 +496,9 @@ mod tests {
 
     #[test]
     fn scale_factor_to_dpi_and_sync_window_dpi_rescale_cached_rects() {
+        let _lock = TEST_GLOBAL_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert_eq!(scale_factor_to_dpi(1.0), 96);
         assert_eq!(scale_factor_to_dpi(1.25), 120);
         assert_eq!(scale_factor_to_dpi(1.5), 144);
@@ -509,5 +529,58 @@ mod tests {
 
         assert_eq!(sync_window_dpi(0), 96);
         assert_eq!(TOP_BAR_PX.load(Ordering::Relaxed), 52);
+    }
+
+    #[test]
+    fn select_show_window_cmd_preserves_focus_and_avoids_activating_unfocused_reveals() {
+        assert_eq!(select_show_window_cmd(false, false, true), Some(SW_SHOWNORMAL));
+        assert_eq!(select_show_window_cmd(false, true, true), Some(SW_SHOWMAXIMIZED));
+        assert_eq!(select_show_window_cmd(true, false, true), Some(SW_RESTORE));
+        assert_eq!(select_show_window_cmd(true, true, true), Some(SW_RESTORE));
+
+        assert_eq!(select_show_window_cmd(false, false, false), Some(SW_SHOWNA));
+        assert_eq!(select_show_window_cmd(false, true, false), Some(SW_SHOWNA));
+        assert_eq!(select_show_window_cmd(true, false, false), None);
+        assert_eq!(select_show_window_cmd(true, true, false), None);
+    }
+
+    #[test]
+    fn sanitize_zoom_factor_does_not_mutate_cache_and_keeps_dpi_only_scaling() {
+        let _lock = TEST_GLOBAL_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set_zoom_factor(1.0);
+        assert_eq!(CACHED_ZOOM_MILLIS.load(Ordering::Relaxed), 1000);
+
+        assert_eq!(sanitize_zoom_factor(f64::NAN), 1.0);
+        assert_eq!(sanitize_zoom_factor(f64::INFINITY), 1.0);
+        assert_eq!(sanitize_zoom_factor(0.4), 0.75);
+        assert_eq!(sanitize_zoom_factor(2.5), 1.35);
+        assert_eq!(sanitize_zoom_factor(1.1), 1.1);
+        assert_eq!(CACHED_ZOOM_MILLIS.load(Ordering::Relaxed), 1000);
+
+        assert_eq!(sync_window_dpi(144), 144);
+        set_caption_hit_rects(
+            52.0,
+            vec![CssRect {
+                x: 100.0,
+                y: 8.0,
+                width: 40.0,
+                height: 32.0,
+            }],
+        );
+        // At 150% DPI (144) with CACHED_ZOOM_MILLIS still at 1000, rects scale strictly by 1.5x.
+        assert_eq!(TOP_BAR_PX.load(Ordering::Relaxed), 78);
+        let guard = caption_state().lock().unwrap();
+        assert_eq!(guard.scaled_dpi, 144);
+        assert_eq!(guard.scaled_zoom_millis, 1000);
+        assert_eq!(guard.interactive_px_rects[0].left, 150);
+        assert_eq!(guard.interactive_px_rects[0].top, 12);
+        assert_eq!(guard.interactive_px_rects[0].right, 210);
+        assert_eq!(guard.interactive_px_rects[0].bottom, 60);
+        drop(guard);
+
+        assert_eq!(sync_window_dpi(96), 96);
+        set_zoom_factor(1.0);
     }
 }

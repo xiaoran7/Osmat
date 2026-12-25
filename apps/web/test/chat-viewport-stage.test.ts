@@ -214,6 +214,9 @@ describe('@osmat/web Chat Viewport Stage & Scroll Pacing', () => {
     expect(DETAIL_SCROLL_SELECTOR).toContain('.md-code-card');
     expect(DETAIL_SCROLL_SELECTOR).toContain('.ah-activity-unified');
     expect(DETAIL_SCROLL_SELECTOR).toContain('.cds-thinking');
+    expect(DETAIL_SCROLL_SELECTOR).toContain('.remote-bg-tasks-block');
+    expect(DETAIL_SCROLL_SELECTOR).toContain('.remote-md-table-wrapper');
+    expect(DETAIL_SCROLL_SELECTOR).toContain('.ah-swarm-board-list');
     expect(DETAIL_SCROLL_SELECTOR).not.toContain('summary');
   });
 
@@ -276,8 +279,8 @@ describe('@osmat/web Chat Viewport Stage & Scroll Pacing', () => {
     const thinkingCard: MockNode = { tag: 'div', classes: ['cds-thinking', 'ah-thinking-accordion'] };
     const bgTasksBlock: MockNode = { tag: 'div', classes: ['remote-bg-tasks-block'] };
 
-    // Positive: disclosure controls and tool activity tabs (including nested child spans/SVGs) pause follow.
-    expect(DETAIL_CLICK_SELECTOR).toBe('summary, button[aria-expanded], .ah-activity-unified [role="tab"]');
+    // Positive: disclosure controls, tool activity tabs, and branch pagers (including nested child spans/SVGs) pause follow.
+    expect(DETAIL_CLICK_SELECTOR).toBe('summary, button[aria-expanded], .ah-activity-unified [role="tab"], .msg-branch-pager button');
     expect(shouldPauseFollowForClick(makeEl({ tag: 'summary' }))).toBe(true);
     expect(shouldPauseFollowForClick(makeEl({
       tag: 'span',
@@ -349,6 +352,7 @@ function createMockScrollHost(initial: { clientHeight: number; scrollHeight: num
   let scrollHeight = initial.scrollHeight;
   let scrollTop = initial.scrollTop;
   let cards = initial.cards.map((c) => ({ ...c }));
+  const listeners: Array<{ type: string; fn: (e: Event) => void; capture: boolean }> = [];
 
   const makeCardEl = (card: MockCardSpec) => ({
     dataset: { messageId: card.id },
@@ -383,8 +387,20 @@ function createMockScrollHost(initial: { clientHeight: number; scrollHeight: num
       return null;
     },
     querySelectorAll: (selector: string) => (selector === '[data-message-id]' ? cards.map(makeCardEl) : []),
-    addEventListener: () => {},
-    removeEventListener: () => {},
+    addEventListener: (type: string, fn: (e: Event) => void, opts?: boolean | AddEventListenerOptions) => {
+      listeners.push({ type, fn, capture: typeof opts === 'boolean' ? opts : Boolean(opts?.capture) });
+    },
+    removeEventListener: (type: string, fn: (e: Event) => void, opts?: boolean | EventListenerOptions) => {
+      const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture);
+      const idx = listeners.findIndex((l) => l.type === type && l.fn === fn && l.capture === capture);
+      if (idx >= 0) listeners.splice(idx, 1);
+    },
+    dispatchCapture(type: string, target: unknown) {
+      const evt = { target } as unknown as Event;
+      for (const l of listeners) {
+        if (l.type === type && l.capture) l.fn(evt);
+      }
+    },
     shrinkLayout(nextScrollHeight: number, nextCards: MockCardSpec[]) {
       scrollHeight = nextScrollHeight;
       cards = nextCards.map((c) => ({ ...c }));
@@ -452,12 +468,15 @@ function mountViewportStage(getHost: () => ReturnType<typeof createMockScrollHos
 
 describe('@osmat/web useOsmatChatViewportStage shrink-clamp restoration & release', () => {
   const originalCSS = (globalThis as { CSS?: unknown }).CSS;
+  const originalElement = (globalThis as { Element?: unknown }).Element;
 
   afterEach(() => {
     activeHarness = null;
     resetScrollMapCacheForTest();
     if (originalCSS === undefined) delete (globalThis as { CSS?: unknown }).CSS;
     else (globalThis as { CSS?: unknown }).CSS = originalCSS;
+    if (originalElement === undefined) delete (globalThis as { Element?: unknown }).Element;
+    else (globalThis as { Element?: unknown }).Element = originalElement;
   });
 
   it('restores the anchored message on a browser shrink clamp when restoredTop stays above bottom', () => {
@@ -566,6 +585,55 @@ describe('@osmat/web useOsmatChatViewportStage shrink-clamp restoration & releas
     expect(host.scrollTop).toBe(1024);
     expect(984 - host.scrollTop).toBe(-40);
     mounted.unmount();
+  });
+
+  it('pauses live follow on vertical scroll in .remote-md-table-wrapper and .ah-swarm-board-list, ignoring horizontal-only table scroll', () => {
+    (globalThis as { CSS?: unknown }).CSS = { escape: (v: string) => v };
+    class MockScrollEl {
+      constructor(
+        public classes: string[],
+        public scrollHeight: number,
+        public clientHeight: number,
+      ) {}
+      closest(selector: string) {
+        const matched = selector.split(',').some((clause) => {
+          const trimmed = clause.trim();
+          return trimmed.startsWith('.') && this.classes.includes(trimmed.slice(1));
+        });
+        return matched ? this : null;
+      }
+    }
+    (globalThis as { Element?: unknown }).Element = MockScrollEl;
+
+    const runCase = (scope: string, target: MockScrollEl) => {
+      const host = createMockScrollHost({
+        clientHeight: 900,
+        scrollHeight: 1900,
+        scrollTop: 1000,
+        cards: [{ id: 'a_1', docTop: 1100, height: 800 }],
+      });
+      const mounted = mountViewportStage(() => host, scope);
+      mounted.render();
+      host.dispatchCapture('scroll', target);
+      const savedAfterScroll = readScrollPosition(scope);
+      host.scrollHeight = 2140;
+      mounted.render({ contentVersion: 2 });
+      const topAfterGrow = host.scrollTop;
+      mounted.unmount();
+      return { savedAfterScroll, topAfterGrow };
+    };
+
+    const verticalTable = runCase('local:inner-table-v', new MockScrollEl(['remote-md-table-wrapper'], 420, 200));
+    expect(verticalTable.savedAfterScroll).toBe(1000);
+    expect(verticalTable.topAfterGrow).toBe(1000);
+
+    const verticalSwarm = runCase('local:inner-swarm-v', new MockScrollEl(['ah-swarm-board-list'], 360, 220));
+    expect(verticalSwarm.savedAfterScroll).toBe(1000);
+    expect(verticalSwarm.topAfterGrow).toBe(1000);
+
+    const horizontalTable = runCase('local:inner-table-h', new MockScrollEl(['remote-md-table-wrapper'], 200, 200));
+    expect(horizontalTable.savedAfterScroll).toBeNull();
+    expect(horizontalTable.topAfterGrow).toBe(1240);
   });
 });
 

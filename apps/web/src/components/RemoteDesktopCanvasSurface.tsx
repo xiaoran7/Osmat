@@ -553,6 +553,7 @@ export function RemoteDesktopCanvasSurface({
             shiftKey: e.shiftKey,
             metaKey: e.metaKey,
             isComposing: e.nativeEvent.isComposing,
+            keyCode: e.nativeEvent.keyCode,
           };
           if (isCanvasFocusReleaseShortcut(keyEvent)) {
             e.preventDefault();
@@ -568,6 +569,7 @@ export function RemoteDesktopCanvasSurface({
           const payload = buildCanvasKeyInputPayload(keyEvent);
           if (!payload) return;
           e.preventDefault();
+          e.stopPropagation();
           flushPendingDesktopWheel();
           onSendInput(payload);
         }}

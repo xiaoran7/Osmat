@@ -67,10 +67,13 @@ export function accumulateUsage(total: WireTokenUsage, turn: WireTokenUsage) {
   total.outputTokens += turn.outputTokens;
   total.cacheReadTokens += turn.cacheReadTokens;
   total.cacheWriteTokens += turn.cacheWriteTokens;
-  if (turn.totalInputTokens !== undefined) {
-    total.totalInputTokens = (total.totalInputTokens ?? Math.max(0, prevInputTokens)) + turn.totalInputTokens;
-  } else if (total.totalInputTokens !== undefined) {
-    total.totalInputTokens += turn.inputTokens;
+  const turnTotalInput =
+    turn.totalInputTokens ??
+    (turn.cacheInputTokens !== undefined ? Math.max(turn.inputTokens, turn.cacheInputTokens) : turn.inputTokens);
+  if (total.totalInputTokens !== undefined) {
+    total.totalInputTokens += turnTotalInput;
+  } else if (turn.totalInputTokens !== undefined || turnTotalInput > turn.inputTokens) {
+    total.totalInputTokens = Math.max(0, prevInputTokens) + turnTotalInput;
   }
   if (turn.cacheInputTokens !== undefined) {
     total.cacheInputTokens = (total.cacheInputTokens ?? 0) + turn.cacheInputTokens;
@@ -82,9 +85,13 @@ export function accumulateUsage(total: WireTokenUsage, turn: WireTokenUsage) {
   }
 }
 
+export function estimateToolSchemasTokens(tools?: readonly WireToolSchema[]): number {
+  return tools?.length ? Math.ceil(JSON.stringify(tools).length / 4) : 0;
+}
+
 export function contextMeter(system: string[], tools: WireToolSchema[], messages: WireConversationMessage[],
   window: number, usage: WireTokenUsage, protocol: WireProtocol) {
-  const estimatedTokens = estimateTranscriptTokens(system, messages, protocol) + Math.ceil(JSON.stringify(tools).length / 4);
+  const estimatedTokens = estimateTranscriptTokens(system, messages, protocol) + estimateToolSchemasTokens(tools);
   return {
     estimatedTokens,
     window,
@@ -205,6 +212,37 @@ function pcSessionNotes(branch: SessionTreeEntry[]) {
   );
 }
 
+const FAILED_TOOL_FOLD_HEAD_CHARS = 120;
+const FAILED_TOOL_FOLD_TAIL_CHARS = 120;
+
+function formatFoldedToolResultSummary(
+  entry: SessionTreeEntry,
+  requestSummary: string,
+  allowFailed: boolean,
+): string | null {
+  if (entry.kind !== 'tool_result') return null;
+  const hasImages = Boolean(entry.images?.length);
+  const raw = entry.content ?? '';
+  if (!hasImages && raw.startsWith('[Folded ')) return null;
+  const isFailed = Boolean(entry.isError || entry.toolStatus === 'failed');
+  if (!isFailed) {
+    if (!hasImages && raw.length <= 240) return null;
+    return `[Folded by context_checkpoint: ${requestSummary.slice(0, 140)}]`;
+  }
+  if (!allowFailed) return null;
+  if (raw.length > FAILED_TOOL_FOLD_HEAD_CHARS + FAILED_TOOL_FOLD_TAIL_CHARS) {
+    const omitted = raw.length - FAILED_TOOL_FOLD_HEAD_CHARS - FAILED_TOOL_FOLD_TAIL_CHARS;
+    const head = raw.slice(0, FAILED_TOOL_FOLD_HEAD_CHARS).trimEnd();
+    const tail = raw.slice(raw.length - FAILED_TOOL_FOLD_TAIL_CHARS).trimStart();
+    const folded = `[Folded failed tool_result]\n${head}\n...[${omitted} chars omitted; use context_checkpoint recall for full output]...\n${tail}`;
+    if (folded.length < raw.length) return folded;
+  }
+  if (!hasImages) return null;
+  return raw
+    ? `${raw}\n[Images omitted by context_checkpoint; use context_checkpoint recall for full output]`
+    : '[Folded failed tool_result: images omitted; use context_checkpoint recall for full output]';
+}
+
 // A checkpoint is a view of the active branch. Original tool outputs remain searchable.
 export function prepareCheckpoint(params: {
   request: CheckpointRequest;
@@ -212,6 +250,7 @@ export function prepareCheckpoint(params: {
   leaf: string | null;
   messages: WireConversationMessage[];
   system: string[];
+  tools?: readonly WireToolSchema[];
   protocol: WireProtocol;
   currentPromptId: string;
   currentPrompt: string;
@@ -225,6 +264,7 @@ export function prepareCheckpoint(params: {
   const branch = sessionBranch(entries, leaf);
   const { activeEntries } = projectBranchEntries(branch);
   const previous = activeEntries.findLast(entry => entry.kind === 'compaction');
+  const previousFull = activeEntries.findLast(entry => entry.kind === 'compaction' && !entry.compaction?.foldOnly);
   const history = activeEntries.filter(entry => entry.kind !== 'compaction' && !isManualCompactMetaEntry(entry));
   const firstKeptEntryId = request.foldOnly ? history[0]?.id ?? null
     : findFirstKeptEntryId(history, request.keepRecentTurns, params.keepRecentTokens);
@@ -242,9 +282,10 @@ export function prepareCheckpoint(params: {
   ];
   const nextSteps = [...new Set((request.nextSteps ?? []).map((s) => s.trim()).filter(Boolean))];
   const baseResume = pcSessionNotes(branch);
-  const tokensBefore = estimateTranscriptTokens(system, messages, protocol);
+  const toolSchemaTokens = estimateToolSchemasTokens(params.tools);
+  const tokensBefore = estimateTranscriptTokens(system, messages, protocol) + toolSchemaTokens;
 
-  const stageForCut = (cutEntryId: string | null) => {
+  const stageForCut = (cutEntryId: string | null, foldAllKeptToolResults = false) => {
     const cut = Math.max(0, history.findIndex(entry => entry.id === cutEntryId));
     const kept = history.slice(cut);
     const old = history.slice(0, cut);
@@ -296,12 +337,12 @@ export function prepareCheckpoint(params: {
       }
     }
     if (batches < request.keepRecentTurns) protectedStart = 0;
+    const foldLimit = foldAllKeptToolResults ? kept.length : protectedStart;
     const edits: ContextEditPayload[] = [];
-    for (let index = 0; index < protectedStart; index++) {
+    for (let index = 0; index < foldLimit; index++) {
       const entry = kept[index]!;
-      if (entry.kind !== 'tool_result' || entry.isError || entry.toolStatus === 'failed') continue;
-      if (!entry.images?.length && (entry.content?.length ?? 0) <= 240) continue;
-      const foldedSummary = `[Folded by context_checkpoint: ${request.summary.slice(0, 140)}]`;
+      const foldedSummary = formatFoldedToolResultSummary(entry, request.summary, foldAllKeptToolResults);
+      if (!foldedSummary) continue;
       edits.push({ targetEntryId: entry.id, action: 'fold', foldedSummary,
         savedTokens: Math.max(0, estimateEntryTokens(entry) - Math.ceil(foldedSummary.length / 4)) });
       kept[index] = { ...entry, content: foldedSummary, images: undefined };
@@ -309,20 +350,29 @@ export function prepareCheckpoint(params: {
     const current = kept.findIndex(entry => entry.id === params.currentPromptId);
     if (current >= 0) kept[current] = { ...kept[current]!, content: params.currentPrompt };
     const projected = messagesFromProjection(kept, false);
-    projected.unshift({ role: 'user', content: `[Context Checkpoint Summary]\n${summary}` });
+    if (request.foldOnly) {
+      if (previousFull?.content) {
+        projected.unshift({ role: 'user', content: `[Context Checkpoint Summary]\n${previousFull.content}` });
+      }
+    } else {
+      projected.unshift({ role: 'user', content: `[Context Checkpoint Summary]\n${summary}` });
+    }
     const tokensAfter = estimateTranscriptTokens(system, projected, protocol);
     const compaction: CompactionPayload = {
-      trigger: request.trigger, goal: effectiveGoal, constraints: params.constraints,
+      trigger: request.trigger,
+      ...(request.foldOnly ? { foldOnly: true } : {}),
+      goal: effectiveGoal, constraints: params.constraints,
       ...(userRules.length > 0 ? { userRules } : {}),
       ...(identifiers.length > 0 ? { identifiers } : {}),
       done, inProgress, keyDecisions, nextSteps,
       readFiles: [...params.readFiles], modifiedFiles: mergedModifiedFiles,
-      tokensBefore, tokensAfter, firstKeptEntryId: cutEntryId,
+      tokensBefore, tokensAfter: tokensAfter + toolSchemaTokens, toolSchemaTokens, firstKeptEntryId: cutEntryId,
     };
     return { projected, edits, summary, compaction };
   };
 
-  const staged = stageForCut(firstKeptEntryId);
+  let candidateCutId = firstKeptEntryId;
+  let staged = stageForCut(firstKeptEntryId);
   if (
     (request.trigger === 'overflow-recovery' || request.trigger === 'threshold') &&
     !request.foldOnly &&
@@ -332,8 +382,16 @@ export function prepareCheckpoint(params: {
     const initialCutIdx = Math.max(0, history.findIndex(entry => entry.id === firstKeptEntryId));
     const assistantCutIdx = assistantCutId ? history.findIndex(entry => entry.id === assistantCutId) : -1;
     if (assistantCutId && assistantCutIdx > initialCutIdx) {
-      return stageForCut(assistantCutId);
+      candidateCutId = assistantCutId;
+      staged = stageForCut(assistantCutId);
     }
+  }
+  if (
+    request.trigger === 'overflow-recovery' &&
+    !request.foldOnly &&
+    staged.compaction.tokensAfter >= staged.compaction.tokensBefore
+  ) {
+    return stageForCut(candidateCutId, true);
   }
   return staged;
 }
@@ -372,7 +430,9 @@ export function evaluateContextCheckpointCall(params: {
 }
 
 export function canCommitStagedCompaction(staged: StagedCheckpoint, signal?: AbortSignal): boolean {
-  return !signal?.aborted && staged.compaction.tokensAfter < staged.compaction.tokensBefore;
+  if (signal?.aborted) return false;
+  if (staged.compaction.foldOnly && staged.edits.length === 0) return false;
+  return staged.compaction.tokensAfter < staged.compaction.tokensBefore;
 }
 
 export function commitStagedCompaction(params: {
@@ -382,7 +442,7 @@ export function commitStagedCompaction(params: {
   messages: WireConversationMessage[];
   appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
   onLoopEvent?: (event: RunStreamSseEvent) => void;
-  onCommitted: () => void;
+  onCommitted: (compaction: CompactionPayload) => void;
 }): CompactionPayload | undefined {
   if (!canCommitStagedCompaction(params.staged, params.signal)) return undefined;
   const { projected, edits, summary, compaction } = params.staged;
@@ -405,6 +465,6 @@ export function commitStagedCompaction(params: {
     compaction,
     edits,
   });
-  params.onCommitted();
+  params.onCommitted(compaction);
   return compaction;
 }

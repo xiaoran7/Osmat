@@ -320,7 +320,7 @@ export function buildExtendedDeviceAndStateSchemas(): WireToolSchema[] {
     },
     {
       name: 'skill_view',
-      description: 'Load the full Markdown playbook for an available skill by skillId.',
+      description: 'Load the full Markdown playbook for an available skill by skillId. Files the playbook mentions are under the returned `directory`; read or run them with a shell command, since file tools only reach the workspace.',
       inputSchema: {
         type: 'object',
         properties: { skillId: { type: 'string', description: 'Skill identifier from <available_skills>.' } },
@@ -341,6 +341,11 @@ export function buildExtendedDeviceAndStateSchemas(): WireToolSchema[] {
           content: { type: 'string' },
           enabled: { type: 'boolean', description: 'Enable or disable the skill (used with toggle or patch).' },
           autoLoad: { type: 'boolean', description: 'Whether to auto-load full skill content in prompts.' },
+          requiresTools: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional tool names required for this skill (pass [] on patch to clear).',
+          },
         },
         required: ['action'],
       },

@@ -45,6 +45,11 @@ import {
   syncDesktopWindowZoom,
   useTauriDesktopLifecycle,
 } from './utils/tauriHostBridge';
+import {
+  subscribeDesktopNotificationClick,
+  takePendingDesktopNotificationTarget,
+  type DesktopNotificationTarget,
+} from './utils/tauriNotificationBridge';
 import { resolveEffectivePrimaryStage, useDisabledPluginStageReset } from './utils/pluginStageGuard';
 import { MOBILE_LAYOUT_QUERY, useMobileGesturesAndViewport } from './utils/useMobileGesturesAndViewport';
 import { resolveWorkspaceDocumentTitle, useDocumentMetadata } from './utils/useDocumentMetadata';
@@ -83,6 +88,15 @@ const KeyboardShortcutsModal = lazy(() => preloadKeyboardShortcuts().then((m) =>
 const OsmatSettingsPage = lazy(() =>
   preloadSettingsPage().then((m) => ({ default: m.OsmatSettingsPage })),
 );
+
+export function resolveEffectiveDesktopZoom(
+  hostPlatform: string | undefined,
+  connectionMode: string | undefined,
+  isMobileViewport: boolean,
+  zoomPct: number,
+): number {
+  return isMobilePlatformContext(hostPlatform, connectionMode, isMobileViewport) ? 1 : zoomPct / 100;
+}
 
 export function App() {
   const [initialStage] = useState(readPersistedStageState);
@@ -266,9 +280,22 @@ export function App() {
 
   const openRemoteSessionWithTransition = useCallback(
     (runnerId: string, hubSessionId: string) => {
+      store.setSettingsOpen(false);
       stageTrail.current = [];
       setPrimaryStage('local');
       agentHub.selectRemoteSession(runnerId, hubSessionId);
+      if (isMobile) store.setDrawerOpen(false);
+    },
+    [agentHub, isMobile, store],
+  );
+
+  const openLocalSessionWithTransition = useCallback(
+    (sessionId: string) => {
+      store.setSettingsOpen(false);
+      stageTrail.current = [];
+      setPrimaryStage('local');
+      agentHub.clearRemoteTarget();
+      store.selectSession(sessionId);
       if (isMobile) store.setDrawerOpen(false);
     },
     [agentHub, isMobile, store],
@@ -313,12 +340,15 @@ export function App() {
   }, [inTauriHost, prefs.chat.closeToTray]);
 
   useEffect(() => {
-    if (isMobile) {
-      void syncDesktopWindowZoom(1);
-      return;
-    }
-    void syncDesktopWindowZoom(prefs.chat.zoomPct / 100);
-  }, [isMobile, prefs.chat.zoomPct]);
+    void syncDesktopWindowZoom(
+      resolveEffectiveDesktopZoom(
+        store.hostCapabilities.platform,
+        store.connectionMode,
+        isMobile,
+        prefs.chat.zoomPct,
+      ),
+    );
+  }, [store.hostCapabilities.platform, store.connectionMode, isMobile, prefs.chat.zoomPct]);
 
   useEffect(() => {
     try {
@@ -357,7 +387,33 @@ export function App() {
     notifications: prefs.notifications,
     showToolActivity: prefs.chat.showToolActivity,
     onOpenRemoteSession: openRemoteSessionWithTransition,
+    onOpenLocalSession: openLocalSessionWithTransition,
   });
+
+  const openRemoteRef = useRef(openRemoteSessionWithTransition);
+  openRemoteRef.current = openRemoteSessionWithTransition;
+  const openLocalRef = useRef(openLocalSessionWithTransition);
+  openLocalRef.current = openLocalSessionWithTransition;
+
+  useEffect(() => {
+    if (!inTauriHost) return;
+    let cancelled = false;
+    const handleTarget = (target: DesktopNotificationTarget) => {
+      if (target.runnerId && target.hubSessionId) {
+        openRemoteRef.current(target.runnerId, target.hubSessionId);
+      } else if (target.sessionId) {
+        openLocalRef.current(target.sessionId);
+      }
+    };
+    const unsubscribe = subscribeDesktopNotificationClick(handleTarget);
+    void takePendingDesktopNotificationTarget().then((pending) => {
+      if (!cancelled && pending) handleTarget(pending);
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [inTauriHost]);
 
   useEffect(() => {
     setComposerFolded(false);
@@ -536,7 +592,10 @@ export function App() {
             >
               {agentHub.activeSession ? (
                 <div className={`osmat-stage-pane${showRemoteSession ? '' : ' is-cached-hidden'}`} inert={!showRemoteSession || undefined} aria-hidden={!showRemoteSession}>
-                  <LazyStageSlot scope="agenthub-stage" locale={prefs.locale} loadingLabel={msg.lazyLoadingSession} onDismiss={agentHub.clearRemoteTarget}>
+                  <LazyStageSlot
+                    scope="agenthub-stage" locale={prefs.locale} loadingLabel={msg.lazyLoadingSession} onDismiss={agentHub.clearRemoteTarget}
+                    resetKey={`${agentHub.activeSession.runnerId}:${agentHub.activeSession.hubSessionId}`}
+                  >
                     <AgentHubMainStage
                       key={`${agentHub.activeSession.runnerId}:${agentHub.activeSession.hubSessionId}`}
                       stageVisible={showRemoteSession && !store.settingsOpen}

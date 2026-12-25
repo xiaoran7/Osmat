@@ -160,6 +160,7 @@ import {
   clearScopedSessionDraft,
   createSharedDraftSync,
   draftAction,
+  getDraftEndpointCapability,
   legacySessionDraftScopeKey,
   readScopedSessionDraft,
   resetDraftEndpointCapabilities,
@@ -463,5 +464,304 @@ describe('Shared draft pull guard & clear cleanup regressions', () => {
     // Unmount resets predicate safely
     unmountHarness(harness);
     expect(isInputActiveRef.current()).toBe(false);
+  });
+
+  it('persists saved.revision on unmount during in-flight save_draft (initial-push & dirty-save) without false 409 or stale UI callbacks', async () => {
+    vi.useFakeTimers();
+    const scope = { endpoint: 'https://gw.example.com', account: 'user:alice', explicitAccount: true };
+
+    for (const mode of ['initial-push', 'dirty-save'] as const) {
+      resetDraftEndpointCapabilities();
+      const { store } = stubStorageWindow();
+      const path = `/sessions/pc/hub-unmount-${mode}/queue`;
+      const storageKey = buildDraftStorageKey(path, scope);
+      if (mode === 'dirty-save') {
+        store.set(storageKey, JSON.stringify({ revision: 0, dirty: true }));
+      }
+
+      let serverDraft: SharedDraftSnapshot = { revision: 0, text: '' };
+      let text1 = 'hello';
+      let resolveSave!: (snap: SharedDraftSnapshot) => void;
+      const onStatus1 = vi.fn();
+      const onConflict1 = vi.fn();
+
+      const engine1 = createSharedDraftSync({
+        path,
+        storageKey,
+        endpoint: scope.endpoint,
+        getText: () => text1,
+        setText: (v) => { text1 = v; },
+        onConflict: onConflict1,
+        onStatus: onStatus1,
+        requestFn: async (_p, body) => {
+          const req = body as { action: string; text?: string; revision?: number };
+          if (req.action === 'draft') return { ...serverDraft };
+          return new Promise<SharedDraftSnapshot>((resolve) => {
+            resolveSave = resolve;
+          });
+        },
+      });
+
+      engine1.start();
+      await vi.advanceTimersByTimeAsync(0);
+      const statusCallsBeforeStop = onStatus1.mock.calls.length;
+      const conflictCallsBeforeStop = onConflict1.mock.calls.length;
+
+      // Switch sessions while save_draft is still in flight
+      engine1.stop();
+      serverDraft = { revision: 1, text: 'hello' };
+      resolveSave({ ...serverDraft });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Acknowledged revision persisted, while unmounted callbacks/capability were skipped
+      expect(JSON.parse(store.get(storageKey) ?? 'null')).toEqual({ revision: 1, dirty: false });
+      expect(onStatus1.mock.calls.length).toBe(statusCallsBeforeStop);
+      expect(onConflict1.mock.calls.length).toBe(conflictCallsBeforeStop);
+      if (mode === 'dirty-save') {
+        expect(getDraftEndpointCapability(scope.endpoint)).toBe('unknown');
+      }
+
+      // Return to the session and continue editing: saves cleanly in 1 request with zero 409 conflicts
+      let text2 = 'hello';
+      let conflict2: SharedDraftSnapshot | null = null;
+      let status2: SharedDraftStatus = 'idle';
+      const calls2: object[] = [];
+      let conflictCount = 0;
+
+      const engine2 = createSharedDraftSync({
+        path,
+        storageKey,
+        endpoint: scope.endpoint,
+        getText: () => text2,
+        setText: (v) => { text2 = v; },
+        onConflict: (c) => { conflict2 = c; },
+        onStatus: (s) => { status2 = s; },
+        requestFn: async (_p, body) => {
+          calls2.push(body);
+          const req = body as { action: string; text?: string; revision?: number };
+          if (req.action === 'draft') return { ...serverDraft };
+          if (req.revision !== serverDraft.revision) {
+            conflictCount += 1;
+            throw Object.assign(new Error('draft_conflict'), { status: 409, code: 'draft_conflict', payload: { ...serverDraft } });
+          }
+          serverDraft = { revision: serverDraft.revision + 1, text: req.text ?? '' };
+          return { ...serverDraft };
+        },
+      });
+
+      engine2.start();
+      await vi.advanceTimersByTimeAsync(0);
+      calls2.length = 0;
+
+      text2 = 'hello world';
+      engine2.notifyLocalChange(false);
+      await vi.advanceTimersByTimeAsync(650);
+
+      expect(conflictCount).toBe(0);
+      expect(conflict2).toBeNull();
+      expect(status2).toBe('synced');
+      expect(calls2).toEqual([{ action: 'save_draft', text: 'hello world', revision: 1 }]);
+      expect(JSON.parse(store.get(storageKey) ?? 'null')).toEqual({ revision: 2, dirty: false });
+      engine2.stop();
+    }
+  });
+
+  it('preserves dirty: true when local text changes or clears after unmount while save_draft is in flight', async () => {
+    vi.useFakeTimers();
+    const { store } = stubStorageWindow();
+    const scope = { endpoint: 'https://gw.example.com', account: 'user:alice', explicitAccount: true };
+    const path = '/sessions/pc/hub-unmount-dirty/queue';
+    const storageKey = buildDraftStorageKey(path, scope);
+    store.set(storageKey, JSON.stringify({ revision: 0, dirty: true }));
+
+    let text = 'hello';
+    let resolveSave!: (snap: SharedDraftSnapshot) => void;
+    const engine = createSharedDraftSync({
+      path,
+      storageKey,
+      endpoint: scope.endpoint,
+      getText: () => text,
+      setText: (v) => { text = v; },
+      onConflict: vi.fn(),
+      onStatus: vi.fn(),
+      requestFn: async () => new Promise<SharedDraftSnapshot>((resolve) => { resolveSave = resolve; }),
+    });
+
+    engine.start();
+    await vi.advanceTimersByTimeAsync(0);
+    engine.stop();
+
+    // User clears (or edits) the draft after unmount before save_draft settles
+    text = '';
+    resolveSave({ revision: 1, text: 'hello' });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const persisted = JSON.parse(store.get(storageKey) ?? 'null') as { revision: number; dirty: boolean } | null;
+    expect(persisted).toEqual({ revision: 1, dirty: true });
+    expect(draftAction('', { revision: 1, text: 'hello' }, persisted)).toBe('push');
+  });
+
+  it('enforces monotonic revision guard, preserves equal-revision dirty flag, and skips mismatched acks after unmount', async () => {
+    vi.useFakeTimers();
+    const { store } = stubStorageWindow();
+    const scope = { endpoint: 'https://gw.example.com', account: 'user:alice', explicitAccount: true };
+    const path = '/sessions/pc/hub-unmount-guard/queue';
+    const storageKey = buildDraftStorageKey(path, scope);
+
+    // 1. Stale late ack never regresses a higher revision already persisted in localStorage
+    store.set(storageKey, JSON.stringify({ revision: 0, dirty: true }));
+    let resolveStale!: (snap: SharedDraftSnapshot) => void;
+    const staleEngine = createSharedDraftSync({
+      path,
+      storageKey,
+      endpoint: scope.endpoint,
+      getText: () => 'v1',
+      setText: vi.fn(),
+      onConflict: vi.fn(),
+      onStatus: vi.fn(),
+      requestFn: async () => new Promise<SharedDraftSnapshot>((resolve) => { resolveStale = resolve; }),
+    });
+    staleEngine.start();
+    await vi.advanceTimersByTimeAsync(0);
+    staleEngine.stop();
+
+    store.set(storageKey, JSON.stringify({ revision: 3, dirty: false }));
+    resolveStale({ revision: 1, text: 'v1' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(JSON.parse(store.get(storageKey) ?? 'null')).toEqual({ revision: 3, dirty: false });
+
+    // 2. Existing dirty flag on the same revision is preserved
+    store.set(storageKey, JSON.stringify({ revision: 0, dirty: true }));
+    let resolveSameRev!: (snap: SharedDraftSnapshot) => void;
+    const sameRevEngine = createSharedDraftSync({
+      path,
+      storageKey,
+      endpoint: scope.endpoint,
+      getText: () => 'v1',
+      setText: vi.fn(),
+      onConflict: vi.fn(),
+      onStatus: vi.fn(),
+      requestFn: async () => new Promise<SharedDraftSnapshot>((resolve) => { resolveSameRev = resolve; }),
+    });
+    sameRevEngine.start();
+    await vi.advanceTimersByTimeAsync(0);
+    sameRevEngine.stop();
+
+    store.set(storageKey, JSON.stringify({ revision: 1, dirty: true }));
+    resolveSameRev({ revision: 1, text: 'v1' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(JSON.parse(store.get(storageKey) ?? 'null')).toEqual({ revision: 1, dirty: true });
+
+    // 3. Mismatched saved.text after unmount skips both remember(...) and UI conflict callbacks
+    store.set(storageKey, JSON.stringify({ revision: 0, dirty: true }));
+    const onConflict = vi.fn();
+    const onStatus = vi.fn();
+    let resolveMismatch!: (snap: SharedDraftSnapshot) => void;
+    const mismatchEngine = createSharedDraftSync({
+      path,
+      storageKey,
+      endpoint: scope.endpoint,
+      getText: () => 'local-v1',
+      setText: vi.fn(),
+      onConflict,
+      onStatus,
+      requestFn: async () => new Promise<SharedDraftSnapshot>((resolve) => { resolveMismatch = resolve; }),
+    });
+    mismatchEngine.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const statusCallsBeforeStop = onStatus.mock.calls.length;
+    mismatchEngine.stop();
+
+    resolveMismatch({ revision: 2, text: 'other-device-text' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(JSON.parse(store.get(storageKey) ?? 'null')).toEqual({ revision: 0, dirty: true });
+    expect(onConflict).not.toHaveBeenCalled();
+    expect(onStatus.mock.calls.length).toBe(statusCallsBeforeStop);
+  });
+
+  it('preserves dirty for a newly mounted same-scope edit when an unmounted save_draft receipt returns, and pushes on next reconcile', async () => {
+    vi.useFakeTimers();
+    const { store } = stubStorageWindow();
+    const scope = { endpoint: 'https://gw.example.com', account: 'user:alice', explicitAccount: true };
+    const path = '/sessions/pc/hub-remount-edit-race/queue';
+    const storageKey = buildDraftStorageKey(path, scope);
+    store.set(storageKey, JSON.stringify({ revision: 1, dirty: true }));
+
+    let serverDraft: SharedDraftSnapshot = { revision: 1, text: 'old' };
+    const text1 = 'A';
+    let resolveOldSave!: (snap: SharedDraftSnapshot) => void;
+    const engine1 = createSharedDraftSync({
+      path,
+      storageKey,
+      endpoint: scope.endpoint,
+      getText: () => text1,
+      setText: vi.fn(),
+      onConflict: vi.fn(),
+      onStatus: vi.fn(),
+      requestFn: async () => new Promise<SharedDraftSnapshot>((resolve) => { resolveOldSave = resolve; }),
+    });
+
+    engine1.start();
+    await vi.advanceTimersByTimeAsync(0);
+    // Unmount old instance while save_draft('A', rev=1) is still in flight; engine1's getText() stays 'A'
+    engine1.stop();
+
+    // New instance mounts on the same scope and user edits to 'B' before old receipt returns
+    let text2 = 'A';
+    let conflict2: SharedDraftSnapshot | null = null;
+    let status2: SharedDraftStatus = 'idle';
+    const calls2: object[] = [];
+    let conflictCount2 = 0;
+
+    const engine2 = createSharedDraftSync({
+      path,
+      storageKey,
+      endpoint: scope.endpoint,
+      getText: () => text2,
+      setText: (v) => { text2 = v; },
+      onConflict: (c) => { conflict2 = c; },
+      onStatus: (s) => { status2 = s; },
+      requestFn: async (_p, body) => {
+        calls2.push(body);
+        const req = body as { action: string; text?: string; revision?: number };
+        if (req.action === 'draft') return { ...serverDraft };
+        if (req.revision !== serverDraft.revision) {
+          conflictCount2 += 1;
+          throw Object.assign(new Error('draft_conflict'), { status: 409, code: 'draft_conflict', payload: { ...serverDraft } });
+        }
+        serverDraft = { revision: serverDraft.revision + 1, text: req.text ?? '' };
+        return { ...serverDraft };
+      },
+    });
+
+    text2 = 'B';
+    engine2.notifyLocalChange(false);
+    expect(JSON.parse(store.get(storageKey) ?? 'null')).toEqual({ revision: 1, dirty: true });
+
+    // Old in-flight save_draft('A', rev=1) settles with rev=2 while new instance holds unsaved 'B'
+    serverDraft = { revision: 2, text: 'A' };
+    resolveOldSave({ ...serverDraft });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const persistedAfterOldAck = JSON.parse(store.get(storageKey) ?? 'null') as { revision: number; dirty: boolean } | null;
+    expect(persistedAfterOldAck).toEqual({ revision: 2, dirty: true });
+    expect(draftAction(text2, serverDraft, persistedAfterOldAck)).toBe('push');
+
+    // Reconcile on the new instance pushes 'B' at rev=2 instead of pulling 'A' over 'B'
+    await engine2.reconcile();
+    expect(text2).toBe('B');
+    expect(conflictCount2).toBe(0);
+    expect(conflict2).toBeNull();
+    expect(status2).toBe('synced');
+    expect(calls2).toEqual([{ action: 'save_draft', text: 'B', revision: 2 }]);
+    expect(serverDraft).toEqual({ revision: 3, text: 'B' });
+    expect(JSON.parse(store.get(storageKey) ?? 'null')).toEqual({ revision: 3, dirty: false });
+    engine2.stop();
   });
 });

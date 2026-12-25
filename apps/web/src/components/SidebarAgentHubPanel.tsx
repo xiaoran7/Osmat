@@ -1,5 +1,6 @@
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
+import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
 import {
   buildAgentHubSidebarModel,
   type AgentHubSidebarItem,
@@ -52,6 +53,15 @@ const EXPAND_ALL_AFTER_CLICKS = 2;
 
 export function shouldOfferExpandAllOnly(expandClicks: number, remaining: number, pageSize = PAGE_SIZE): boolean {
   return remaining > 0 && (expandClicks >= EXPAND_ALL_AFTER_CLICKS || remaining <= pageSize);
+}
+
+export function resolveParentExpanded(
+  item: Conversation,
+  expandedOverrides: ReadonlyMap<string, boolean>,
+  autoExpand: boolean,
+): boolean {
+  const manualExpand = expandedOverrides.get(conversationSelectionKey(item));
+  return manualExpand !== undefined ? manualExpand : autoExpand;
 }
 
 export interface SidebarAgentHubPanelProps {
@@ -137,13 +147,13 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     selectedRunnerId,
     runners: sortedRunners,
     hasSeparateLocal,
-    lastLocalRunnerId: localRunner?.id ?? lastLocalRunnerIdRef.current,
+    lastLocalRunnerId: lastLocalRunnerIdRef.current,
   });
   useEffect(() => {
-    if (selectedRunnerId === LOCAL_DEVICE && localRunner?.id) {
+    if (localRunner?.id && device === localRunner.id && selectedRunnerId !== localRunner.id) {
       setSelectedRunnerId(localRunner.id);
     }
-  }, [localRunner?.id, selectedRunnerId]);
+  }, [device, localRunner?.id, selectedRunnerId]);
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const warmTimerRef = useRef<number | null>(null);
   useEffect(() => () => { if (warmTimerRef.current !== null) window.clearTimeout(warmTimerRef.current); }, []);
@@ -191,17 +201,19 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   const deviceOptions = useMemo<CdsSelectOption[]>(() => {
     const opts: CdsSelectOption[] = [];
     if (deviceCount > 1 || device !== 'all') {
-      const anyOnline = agentHub.onlineRunners.length > 0;
+      const onlineDeviceCount = agentHub.onlineRunners.length + Number(hasSeparateLocal);
+      const anyOnline = onlineDeviceCount > 0;
       opts.push({
         value: 'all',
         label: isEn ? 'All devices' : '全部设备',
-        badge: `${agentHub.onlineRunners.length}/${sortedRunners.length}`,
+        badge: `${onlineDeviceCount}/${deviceCount}`,
         icon: <span className={`remote-status-dot ${anyOnline ? 'online' : ''}`} />,
       });
     }
     if (hasSeparateLocal) opts.push({ value: LOCAL_DEVICE, label: isEn ? 'This device' : '本机', icon: <IconMonitor size={14} /> });
+    const runnerLabels = buildDeviceDisplayLabelMap(sortedRunners.map((r) => ({ id: r.id, name: r.deviceName })));
     for (const r of sortedRunners) {
-      const name = r.deviceName || r.id;
+      const name = runnerLabels.get(r.id) ?? (r.deviceName || r.id);
       const stateLabel = r.online ? (isEn ? 'Online' : '在线') : (isEn ? 'Offline' : '离线');
       opts.push({
         value: r.id,
@@ -657,10 +669,11 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                 const hasSearchMatchChild = Boolean(
                   searchLower && item.kind !== 'local' && item.childItems?.some((sub) => subItemMatchesQuery(sub, searchLower)),
                 );
-                const manualExpand = expandedOverrides.get(item.key);
-                const isExpanded = manualExpand !== undefined
-                  ? manualExpand
-                  : Boolean(selectedChild || hasSearchMatchChild);
+                const isExpanded = resolveParentExpanded(
+                  item,
+                  expandedOverrides,
+                  Boolean(selectedChild || hasSearchMatchChild),
+                );
                 const isChecked = batchMode && batchSelectedKeys.has(selectionKey);
                 const reconnecting = isSelected && item.status.dotClass === 'running' && hasActiveRetry;
                 const isRenaming = item.kind === 'local' && renamingId === item.session.sessionId;

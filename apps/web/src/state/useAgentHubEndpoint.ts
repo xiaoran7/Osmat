@@ -1,10 +1,14 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { computeDeterministicPrefixHash } from '@osmat/harness/prefix-hash';
+import { clearAgentHubInsightsCache } from '../lib/agenthubInsightsCache';
 import { usePlatformGateway } from '../lib/platformGateway';
 import { getStoredGatewayBaseUrl } from './productApiClient';
 import { readCachedAgentHubSnapshot, writeCachedAgentHubSnapshot, type CachedAgentHubSnapshot } from './agentHubFsm';
+import { clearCachedRemoteSessionEvents } from './agentHubPreload';
+import { disconnectArchiveSync } from './archivedSessionsStore';
+import { clearAllQuestionDrafts } from './questionDraftStore';
 import { setRemotePreferenceScope } from './remoteSessionPreferences';
-import { normalizeDraftEndpoint, type DraftScopeIdentity } from './useSharedDraft';
+import { normalizeDraftEndpoint, resetDraftEndpointCapabilities, type DraftScopeIdentity } from './useSharedDraft';
 
 type Endpoint = NonNullable<CachedAgentHubSnapshot['endpoint']>;
 
@@ -36,7 +40,7 @@ export function computeAgentHubAccountIdentity(
   }
   const authIdentity = settings.agentHubAuthFingerprint || settings.agentHubTokenMasked || '';
   const parts: unknown[] = [
-    settings.agentHubBaseUrl?.trim().replace(/\/+$/, ''),
+    normalizeDraftEndpoint(settings.agentHubBaseUrl),
     !!settings.hasAgentHubAuth,
     authIdentity,
   ];
@@ -50,7 +54,8 @@ export function computeAgentHubEndpoint(
   settings: AgentHubEndpointSettings,
   tenant?: AgentHubTenantScope,
 ): Endpoint {
-  const hub = computeDeterministicPrefixHash((settings.gatewayBaseUrl ?? getStoredGatewayBaseUrl()).trim());
+  const rawGateway = settings.gatewayBaseUrl?.trim() || getStoredGatewayBaseUrl();
+  const hub = computeDeterministicPrefixHash(normalizeDraftEndpoint(rawGateway));
   const account = computeAgentHubAccountIdentity(settings, tenant);
   return { hub, account };
 }
@@ -108,4 +113,12 @@ export function useAgentHubEndpoint(settings: AgentHubEndpointSettings, onEndpoi
     writeCachedAgentHubSnapshot({ ...snapshot, endpoint: { hub, account: stableAccount } });
   }, [hub, stableAccount]);
   return { initial, endpointKey: String(revision), draftScope, writeCache };
+}
+
+export function resetRemoteConnectionCaches(): void {
+  disconnectArchiveSync();
+  resetDraftEndpointCapabilities();
+  clearCachedRemoteSessionEvents();
+  clearAgentHubInsightsCache();
+  clearAllQuestionDrafts();
 }

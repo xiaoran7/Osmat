@@ -5,7 +5,7 @@
  */
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type {
-  CompiledSystemPrompt, FileCheckpointRecord, HarnessMode, ModelStrengthProfile,
+  CompiledSystemPrompt, ExecutionPlane, FileCheckpointRecord, HarnessMode, ModelStrengthProfile,
   PermissionPolicy, PersistentChatSession, ResolvedHarnessMode, SessionTreeEntry,
   TodoChecklistItem,
 } from '@osmat/protocol';
@@ -57,7 +57,105 @@ export function isMissingModelErrorText(text: string): boolean {
   );
 }
 
+export interface CompiledPromptScope {
+  sessionId?: string;
+  modelId?: string;
+  strengthProfile?: ModelStrengthProfile;
+  harnessMode?: HarnessMode;
+  executionPlane?: ExecutionPlane;
+  workspacePath?: string;
+}
+
+interface CompiledPromptOrigin {
+  source: 'preview' | 'run';
+  sessionId: string;
+  runId?: string;
+  scopeKey?: string;
+}
+
+const compiledPromptOrigins = new WeakMap<CompiledSystemPrompt, CompiledPromptOrigin>();
+
+export function buildCompiledPromptScopeKey(scope: CompiledPromptScope): string {
+  return JSON.stringify([
+    scope.sessionId ?? '',
+    scope.modelId ?? '',
+    scope.strengthProfile ?? 'auto',
+    scope.harnessMode ?? 'auto',
+    scope.executionPlane ?? '',
+    scope.workspacePath ?? '',
+  ]);
+}
+
+export function tagCompiledPromptPreview(
+  prompt: CompiledSystemPrompt | null,
+  scope: CompiledPromptScope,
+): CompiledSystemPrompt | null {
+  if (!prompt) return prompt;
+  compiledPromptOrigins.set(prompt, {
+    source: 'preview',
+    sessionId: scope.sessionId ?? '',
+    scopeKey: buildCompiledPromptScopeKey(scope),
+  });
+  return prompt;
+}
+
+function isToolCatalogCompatible(prev: CompiledSystemPrompt, next: CompiledSystemPrompt): boolean {
+  if (!prev.registeredTools) return true;
+  const known = new Set(prev.registeredTools.map((tool) => tool.name));
+  return next.activeToolNames.every((name) => known.has(name));
+}
+
+function canMergeCompiledPromptMetadata(
+  prev: CompiledSystemPrompt,
+  next: CompiledSystemPrompt,
+  current: { sessionId: string; runId: string; scopeKey?: string },
+): boolean {
+  const origin = compiledPromptOrigins.get(prev);
+  if (!origin || origin.sessionId !== current.sessionId) return false;
+  if (!isToolCatalogCompatible(prev, next)) return false;
+  if (origin.source === 'run') return origin.runId === current.runId;
+  return Boolean(
+    current.scopeKey &&
+    origin.scopeKey === current.scopeKey &&
+    prev.stablePrefixHash === next.stablePrefixHash,
+  );
+}
+
+export function mergeCompiledPromptEvent(
+  prev: CompiledSystemPrompt | null,
+  next: CompiledSystemPrompt,
+  current: { sessionId: string; runId: string; scopeKey?: string },
+): CompiledSystemPrompt {
+  const origin: CompiledPromptOrigin = {
+    source: 'run',
+    sessionId: current.sessionId,
+    runId: current.runId,
+    ...(current.scopeKey ? { scopeKey: current.scopeKey } : {}),
+  };
+  if (!prev || !canMergeCompiledPromptMetadata(prev, next, current)) {
+    compiledPromptOrigins.set(next, origin);
+    return next;
+  }
+  const registeredTools = next.registeredTools ?? prev.registeredTools;
+  let deferredToolNames = next.deferredToolNames;
+  if (deferredToolNames === undefined && prev.deferredToolNames !== undefined) {
+    const activeSet = new Set(next.activeToolNames);
+    deferredToolNames = prev.deferredToolNames.filter((name) => !activeSet.has(name));
+  }
+  const merged =
+    registeredTools === next.registeredTools && deferredToolNames === next.deferredToolNames
+      ? next
+      : {
+          ...next,
+          ...(registeredTools !== undefined ? { registeredTools } : {}),
+          ...(deferredToolNames !== undefined ? { deferredToolNames } : {}),
+        };
+  compiledPromptOrigins.set(merged, origin);
+  return merged;
+}
+
 export interface StreamEventProcessorDeps {
+  activeSessionIdRef?: MutableRefObject<string>;
   liveEntriesRef: MutableRefObject<SessionTreeEntry[]>;
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
   streamingRunRef: MutableRefObject<ActiveStreamingRun | null>;
@@ -82,6 +180,7 @@ export interface StreamEventProcessorContext {
   initialModel: string;
   initialMode: ResolvedHarnessMode;
   initialEntries: SessionTreeEntry[];
+  promptScopeKey?: string;
 }
 
 export function createRunStreamEventProcessor(
@@ -89,7 +188,7 @@ export function createRunStreamEventProcessor(
   ctx: StreamEventProcessorContext,
 ) {
   const {
-    liveEntriesRef, sessionsRef, streamingRunRef, runEpochRef, manualAbortedRef,
+    activeSessionIdRef, liveEntriesRef, sessionsRef, streamingRunRef, runEpochRef, manualAbortedRef,
     deletedSessionIdsRef, setSessions, setStreamingRun, setLastRunAborted,
     setCheckpoints, setCompiledPrompt, setPendingApproval, pushToast, onOpenModelSettings, getLocale,
   } = deps;
@@ -143,9 +242,9 @@ export function createRunStreamEventProcessor(
     if (!dirtyDelta) return;
     dirtyDelta = false;
     if (ctx.myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(ctx.sid)) return;
-    if (streamingRunRef.current && streamingRunRef.current.sessionId === ctx.sid) {
-      streamingRunRef.current = { ...streamingRunRef.current, thinkingText: accThinking, assistantText: accText };
-    }
+    const cur = streamingRunRef.current;
+    if (!cur || cur.sessionId !== ctx.sid) return;
+    streamingRunRef.current = { ...cur, thinkingText: accThinking, assistantText: accText };
     setStreamingDeltaSnapshot(buildDeltaSnapshot());
   };
 
@@ -199,7 +298,15 @@ export function createRunStreamEventProcessor(
     } else if (ev.type === 'turn_start') {
       if (ev.turn > 1) flushCompletedAssistantSegment();
     } else if (ev.type === 'prompt_compiled') {
-      setCompiledPrompt(ev.prompt);
+      if (!activeSessionIdRef || ctx.sid === activeSessionIdRef.current) {
+        setCompiledPrompt((prev) =>
+          mergeCompiledPromptEvent(prev, ev.prompt, {
+            sessionId: ctx.sid,
+            runId: effectiveRunId,
+            scopeKey: ctx.promptScopeKey,
+          }),
+        );
+      }
     } else if (ev.type === 'thinking_delta') {
       accThinking += ev.delta;
       scheduleStreamDelta();
@@ -330,6 +437,11 @@ export function createRunStreamEventProcessor(
 
   return {
     handleEvent,
+    cancelPendingDelta: () => {
+      if (deltaRafId !== null) { window.cancelAnimationFrame(deltaRafId); deltaRafId = null; }
+      dirtyDelta = false;
+      if (liveEntriesRef.current === liveEntries) liveEntriesRef.current = [];
+    },
     finalizeTail: () => {
       if (liveEntriesRef.current === liveEntries) liveEntriesRef.current = [];
       if (deltaRafId !== null) { window.cancelAnimationFrame(deltaRafId); deltaRafId = null; }
