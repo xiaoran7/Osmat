@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复本机直连实时快照（`fetchLiveSnapshot` / `fetchLiveSnapshotUncached`）未检测 `hostGeneration` 漂移与失效 Sidecar 状态缓存导致 Runner 重启后短时滞留旧代次、指令 409 及侧栏活跃会话误判空闲的问题（`apps/server/src/local-runner-direct.ts`）：对 `parsed.hostGeneration !== status.hostGeneration` 与 `detectBindingHostGenerationMismatch` 触发 `invalidateRunnerStatusCache()`，存在绑定代次失配时强刷已验证 Runner 状态并保留 `snapGeneration` 自失效并发安全，补充 `apps/server/test/local-runner-direct-events-gen.test.ts` 回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
