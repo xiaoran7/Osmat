@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复中文输入法候选期及 `compositionend` 后 100 ms 窗口内按 `Escape`/`Tab` 误关自动补全、误选首项、中止语音听写或关闭输入框浮层的问题：`createImeCompositionGuard`（`apps/web/src/utils/useImeCompositionGuard.ts`）扩展 `Escape`/`Tab` 后置抑制并保证同一 `KeyboardEvent` 实例跨捕获/冒泡阶段幂等；`useComposerPopoverFocus`（`apps/web/src/components/ComposerModelPopover.tsx`）新增容器级 `compositionstart`/`compositionend`/`focusout` 追踪替代无状态判断；`ComposerRemoteTargetPicker`（`apps/web/src/components/ComposerRemoteTargetPicker.tsx`）的 `wsSearch` 输入框接入 `useImeCompositionGuard` 与双轨组件对齐，并补充回归测试。
+
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
