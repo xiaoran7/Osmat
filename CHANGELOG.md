@@ -9,7 +9,7 @@
 ### 2026-12-25 · 同步 AgentHub 2.8.81
 
 - `vendor/agenthub` 升级到上游 `20343bec`（`2.8.81`）：随包 Runner 新增 Windows 桌面 H.264 推流（DXGI 截屏、码率与分辨率自适应、输入执行回执），配合新版网关后远程操控不再逐帧拉取 JPEG；同时带入上游 `2.8.80`、`2.8.81` 的会话与状态修复。Osmat 独有的 Codex 控制注入、命令输出合并和会话分段识别均保留。
-- 适配新版共享核心：历史消息 ID 继续带会话前缀，时间、耗时与去重不受影响，重复 ID 的消息各自显示正确时间（`apps/web/src/lib/remoteHistoryIds.ts`）；没有会话 ID 的回执或回合结束事件仍会触发历史核对（`apps/web/src/lib/remoteStreamGuard.ts`）。
+- 适配新版共享核心：历史消息按原始 ID 与实时更新合并，界面 ID 仍带会话前缀，时间与耗时不受影响，重复 ID 的消息各自显示正确时间（`apps/web/src/lib/agenthubRemoteFold.ts`、`remoteHistoryIds.ts`）；没有会话 ID 的回执或回合结束事件仍会触发历史核对（`apps/web/src/lib/remoteStreamGuard.ts`）。
 
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
