@@ -6,7 +6,8 @@
 
 ## [Unreleased]
 
-- 修复切换网关地址（`saveGatewayBaseUrl`）时在途异步会话、分支、检查点与设置变更回写到新网关的问题：在 `apps/web/src/state/productGatewaySwitch.ts` 新增共享 `captureGatewayScopeGuard` 守卫并统一接入 `productBranchSwitcher.ts`、`useProductStoreAux.ts`、`useProductSessionActions.ts` 与 `useProductStore.ts`，同时在 `apps/web/src/state/productApiClient.ts` 异步持久化边界下沉网关作用域校验，阻断迟到响应覆盖本地设置/会话缓存、失败回滚、初始提示词派发、陈旧归档撤销与导出下载，补充 `apps/web/test/gateway-switch-mutation-guards.test.ts` 回归测试。
+- 修复切换网关地址（`saveGatewayBaseUrl`）时在途异步会话、分支、检查点与设置变更回写到新网关的问题：在 `apps/web/src/state/productGatewaySwitch.ts` 新增共享 `captureGatewayScopeGuard` 守卫并统一接入 `productBranchSwitcher.ts`、`useProductStoreAux.ts`、`useProductSessionActions.ts`、`useProductStore.ts` 与 `sidebarArchiveController.ts`（同步在 `SidebarAgentHubPanel.tsx` 切网关时清空 `undoStackRef`），同时在 `apps/web/src/state/productApiClient.ts` 异步持久化边界下沉网关作用域校验，阻断迟到响应覆盖本地设置/会话缓存、失败回滚、初始提示词派发、陈旧归档撤销与导出下载，补充 `apps/web/test/gateway-switch-mutation-guards.test.ts` 与 `apps/web/test/v274-archive-dom-slash-and-alignment.test.ts` 回归测试。
+- 修复 GitHub bug report 模板无法直接附加截图的问题：将日志与截图字段分离，扩充凭据与本地信息脱敏提醒（#592）。
 - **集成 62 个已审查 PR（2026-12-25）**：
   - **Harness / 安全与工具执行（#598、#599、#600、#608、#610、#644、#669）**：工作区越狱路径与 `ELOOP`/`ENOTDIR` 脱敏及 POSIX 权限保留；Windows 桌面操作 `hwnd` 校验与未附着显式报错；动作超时引入 `ACTION_RECEIPT_INDETERMINATE` 防重放；ACP `awaitToolApproval` 失败闭合与 `HIGH_RISK_SHELL_RE` 修正；`grep_search` 正则与 `code_outline` 二进制/8MiB 上限快速失败；CodeMode 崩溃回放安全前缀与稳定参数键；移动端桥接 `Bearer`/`Basic`/`Token` 行内脱敏。
   - **服务端 / 协作 / MCP / 插件与命令（#596、#601、#603、#604、#605、#606、#613、#615、#616、#618、#649、#651、#655、#656、#671）**：`osmat-home` 配置诊断与 `:3430` 阻断；清理 13 个死导出；MCP 响应归一化收拢至 `mcp-pool.ts` 并修复 HTTP MCP 404 并发重建竞态；Worktree 探测隔离、异常合并对账、`RD`/`D+??` 复合状态与 RepoArbiter 租约活性清理；技能仓库 SSRF 校验与禁重定向；Magpie 发现链路 CF Access 头透传、强刷写穿与同源键修复，以及 `@osmat/plugins` 脱敏/中止/`30d`/`all` 归一化；抽离 `cross-device-local-phone-adapter.ts` 与 `server-shutdown.ts`；活跃分支条目投影；新增 `.Osmat/commands/*.md` 文件驱动斜杠命令。
