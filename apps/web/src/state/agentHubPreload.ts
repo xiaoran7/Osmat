@@ -668,7 +668,7 @@ export function createRemotePreloader(
           payload?.type === 'event' ? payload.event?.hub_session_id
             : payload?.type === 'receipt' ? payload.receipt?.hub_session_id
               : undefined;
-        if (typeof runnerId === 'string' && typeof hubSessionId === 'string') {
+        if (typeof runnerId === 'string' && typeof hubSessionId === 'string' && hubSessionId) {
           seenTargetKeys.add(remoteSessionCacheKey(runnerId, hubSessionId));
         } else {
           mustPassAll = true; break;

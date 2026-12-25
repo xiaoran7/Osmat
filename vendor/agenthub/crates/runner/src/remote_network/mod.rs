@@ -58,6 +58,7 @@ mod insights_commands;
 use insights_commands::*;
 mod host_rpc;
 use host_rpc::*;
+mod desktop_stream;
 #[cfg(windows)]
 mod host_desktop_win;
 mod plugin_commands;
